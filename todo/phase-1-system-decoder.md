@@ -6,7 +6,7 @@ Complete these tasks in exact numerical order (`T1.1` → `T1.6`). Do not start 
 
 ---
 
-## `[ ]` Task T1.1 — Add System-Level `bekern --measures` and `system-breaks` to `converter/assembly-serialize`
+## `[x]` Task T1.1 — Add System-Level `bekern --measures` and `system-breaks` to `converter/assembly-serialize`
 
 ### Objective
 Enable `assembly-serialize` to emit exact `bekern` token sequences for any measure span `START..END` (one staff system) and to list all `(page, system_idx_on_page, start_measure, end_measure)` breaks from `<print new-system="yes">` and `<print new-page="yes">` tags in MuseScore-rendered `.musicxml` files.

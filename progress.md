@@ -74,6 +74,14 @@ All numbers below are measured on disk, never projected.
   new `TestGroundingProbe` in `test_train_safety.py`; spec verification
   → `Ran 5 tests` `OK` exit `0`; task-reviewer subagent verdict READY
   (no Critical/Important findings).
+- **T1.1 (2026-11-07, verified):** `SystemSpan`/`system_breaks`,
+  `staff_headers_at_measure`, `bekern --measures START..END`,
+  `system-breaks` subcommand in `converter/assembly-serialize`
+  (2 files, +439/−16); `cargo test` → 61 lib + 6 bin pass, 0 fail;
+  release `system-breaks` on `ds0001.musicxml` prints exact spans
+  (p1: `1..5`,`6..9`,`10..13`; p2: `14..17`,`18..21`,`22..25`,`26..28`);
+  reviewer READY (2 deferred minors: page-number `.max(1)` clamp,
+  past-last-measure last-wins doc'd).
 
 ## 3. Retired / Frozen Lines (Do Not Spend Cycles Here)
 

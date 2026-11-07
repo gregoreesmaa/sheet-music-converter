@@ -41,7 +41,7 @@ Spec file: **[`todo/phase-0-safety.md`](todo/phase-0-safety.md)**
 ### Phase 1: Break the 0.00 Deadlock — Engraver-Exact System Dataset & Anisotropic `MvdNet` v2 (Gates 1 → 3)
 Spec file: **[`todo/phase-1-system-decoder.md`](todo/phase-1-system-decoder.md)**
 
-- [ ] **T1.1 — Add System-Level `bekern --measures` and `system-breaks` to `converter/assembly-serialize`** ([spec](todo/phase-1-system-decoder.md#task-t11--add-system-level-bekern---measures-and-system-breaks-to-converterassembly-serialize))
+- [x] **T1.1 — Add System-Level `bekern --measures` and `system-breaks` to `converter/assembly-serialize`** ([spec](todo/phase-1-system-decoder.md#task-t11--add-system-level-bekern---measures-and-system-breaks-to-converterassembly-serialize))
   - Parse `<print new-system="yes">` + `<print new-page="yes">` in `musicxml_import.rs`, carry `staff_headers` to `start_measure`, add `--measures START..END` to `bekern` and `system-breaks` subcommand to `main.rs`, and pass `cargo test`.
 - [ ] **T1.2 — Build Engraver-Exact System-Crop + Degraded Dataset (`tmp-train/mvd/build_sys_data.py`)** ([spec](todo/phase-1-system-decoder.md#task-t12--build-engraver-exact-system-crop--degraded-dataset-tmp-trainmvdbuild_sys_datapy))
   - Pair `system-breaks` with `big500-symbox` / `rownet_v2` system boxes (strictly enforcing `len(visual_systems) == len(xml_spans)` and `0` `gate20` leakage), crop clean system strips, generate 3 `photo-degrade` variants per strip (`1 clean : 3 degraded`), and verify 100% `bekern-decode` validity (`max_tokens <= 512`).

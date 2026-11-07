@@ -12,6 +12,8 @@
 
 use std::collections::HashMap;
 
+use serde::{Deserialize, Serialize};
+
 use crate::{NoteInput, PartInput, ScoreInput, TimeSig, SCORE_DIVISIONS};
 
 /// One page of a paginated import: 1-based page number plus its note list.
@@ -277,6 +279,7 @@ fn parse_document(xml: &str) -> Result<Doc, String> {
                     Item::NewPage(n) => {
                         page = n;
                     }
+                    Item::NewSystem => {}
                     Item::Backup(d) => {
                         for v in ends.values_mut() {
                             v.0 = (v.0 - d).max(mstart);
@@ -486,13 +489,88 @@ pub fn staff_headers(xml: &str) -> Result<Vec<StaffHeader>, String> {
         parts.push((staff_base, clefs, key, time, part_staves));
         staff_base += part_staves;
     }
+    Ok(emit_headers(&parts))
+}
+
+/// Collect [`StaffHeader`]s with clef, key and time signature changes in
+/// `measure <= start_measure` carried forward (last wins). Staff indexing
+/// matches [`staff_headers`] exactly (same full-score `staff_base`
+/// accumulation), so headers line up with [`bekern_events`] `staff`
+/// fields for any measure-span slice. `start_measure` is 1-based; values
+/// below 1 clamp to 1, values past the last measure behave like
+/// [`staff_headers`] except clefs are last-wins instead of first-wins.
+pub fn staff_headers_at_measure(
+    xml: &str,
+    start_measure: u32,
+) -> Result<Vec<StaffHeader>, String> {
+    let start = start_measure.max(1);
+    let mut parts: Vec<PartHeader> = Vec::new();
+    let mut staff_base = 0u32;
+    for part_xml in elements(xml, "part") {
+        let measures = elements(part_xml, "measure");
+        // Full-score staff count for stable global indexing (same as
+        // `staff_headers`): the header walk below only *applies*
+        // attributes from measures at or before `start`.
+        let mut part_staves = 1u32;
+        let mut probe_staff = 1u32;
+        for meas in &measures {
+            for it in measure_items(meas) {
+                match it {
+                    Item::Attributes(a) => {
+                        if let Some(s) = a.staves {
+                            part_staves = part_staves.max(s.max(1));
+                        }
+                    }
+                    Item::Note(n) => {
+                        let local = n.staff.unwrap_or(probe_staff).max(1);
+                        probe_staff = local;
+                        part_staves = part_staves.max(local);
+                    }
+                    _ => {}
+                }
+            }
+        }
+        let mut clefs: Vec<(u32, char, u32)> = Vec::new();
+        let mut key: Option<i32> = None;
+        let mut time: Option<TimeSig> = None;
+        for (ordinal0, meas) in measures.iter().enumerate() {
+            if ordinal0 as u32 + 1 > start {
+                break;
+            }
+            for it in measure_items(meas) {
+                if let Item::Attributes(a) = it {
+                    for (n, sign, line) in a.clefs {
+                        match clefs.iter_mut().find(|c| c.0 == n) {
+                            Some(slot) => *slot = (n, sign, line),
+                            None => clefs.push((n, sign, line)),
+                        }
+                    }
+                    if a.key_fifths.is_some() {
+                        key = a.key_fifths;
+                    }
+                    if a.time.is_some() {
+                        time = a.time;
+                    }
+                }
+            }
+        }
+        parts.push((staff_base, clefs, key, time, part_staves));
+        staff_base += part_staves;
+    }
+    Ok(emit_headers(&parts))
+}
+
+/// Expand per-part header state into document-global [`StaffHeader`]s.
+/// Shared by [`staff_headers`] and [`staff_headers_at_measure`] so both
+/// index staves identically.
+fn emit_headers(parts: &[PartHeader]) -> Vec<StaffHeader> {
     let mut out = Vec::new();
     for (base, clefs, key, time, max_staff) in parts {
         let t = time.unwrap_or(TimeSig {
             beats: 4,
             beat_type: 4,
         });
-        for local in 1..=max_staff {
+        for local in 1..=*max_staff {
             let (sign, line) = clefs
                 .iter()
                 .find(|c| c.0 == local)
@@ -508,7 +586,99 @@ pub fn staff_headers(xml: &str) -> Result<Vec<StaffHeader>, String> {
             });
         }
     }
-    Ok(out)
+    out
+}
+
+/// One engraved staff system: the measure span on one page between
+/// `<print new-system="yes">` / `<print new-page="yes">` markers.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SystemSpan {
+    /// 1-based page number (from `page-number`, else sequential).
+    pub page: u32,
+    /// 0-based system index within `page`.
+    pub system_idx: u32,
+    /// 1-based inclusive first measure of the system.
+    pub start_measure: u32,
+    /// 1-based inclusive last measure of the system.
+    pub end_measure: u32,
+}
+
+/// List the `(page, system, measure-span)` breaks of part 1, sourced
+/// from `<print new-system="yes">` and `<print new-page="yes">` tags.
+/// A new page also starts system 0 on that page. Breaks at measure 1
+/// are ignored (measure 1 always opens the first span); the final span
+/// closes at the last measure of part 1.
+pub fn system_breaks(xml: &str) -> Vec<SystemSpan> {
+    let part_xml = match elements(xml, "part").into_iter().next() {
+        Some(p) => p,
+        None => return Vec::new(),
+    };
+    let measures = elements(part_xml, "measure");
+    let total = measures.len() as u32;
+    if total == 0 {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    let mut cur_page = 1u32;
+    let mut sys_idx = 0u32;
+    let mut span_start = 1u32;
+    for (ordinal0, meas) in measures.iter().enumerate() {
+        let measure = ordinal0 as u32 + 1;
+        if measure <= 1 {
+            continue;
+        }
+        let mut is_page = false;
+        let mut is_system = false;
+        for it in measure_items(meas) {
+            match it {
+                Item::NewPage(_) => is_page = true,
+                Item::NewSystem => is_system = true,
+                _ => {}
+            }
+        }
+        if is_page {
+            out.push(SystemSpan {
+                page: cur_page,
+                system_idx: sys_idx,
+                start_measure: span_start,
+                end_measure: measure - 1,
+            });
+            // Prefer the engraved `page-number`; fall back to sequential.
+            cur_page = page_number_attr(meas).unwrap_or(cur_page + 1).max(1);
+            sys_idx = 0;
+            span_start = measure;
+        } else if is_system {
+            out.push(SystemSpan {
+                page: cur_page,
+                system_idx: sys_idx,
+                start_measure: span_start,
+                end_measure: measure - 1,
+            });
+            sys_idx += 1;
+            span_start = measure;
+        }
+    }
+    out.push(SystemSpan {
+        page: cur_page,
+        system_idx: sys_idx,
+        start_measure: span_start,
+        end_measure: total,
+    });
+    out
+}
+
+/// The `page-number` attribute of the first `<print ...>` tag in a
+/// measure body, if present and numeric.
+fn page_number_attr(meas: &str) -> Option<u32> {
+    let p = meas.find("<print")?;
+    let tag_end = meas[p..].find('>')? + p;
+    let tag = &meas[p..tag_end];
+    tag.split("page-number=\"")
+        .nth(1)?
+        .split('"')
+        .next()?
+        .parse::<u32>()
+        .ok()
 }
 
 /// One note or rest for bekern emission: document-global staff, beats,
@@ -569,7 +739,7 @@ pub fn bekern_events(xml: &str) -> Result<Vec<BekernNote>, String> {
             let mut last_staff = 1u32;
             for it in measure_items(meas) {
                 match it {
-                    Item::Attributes(_) | Item::NewPage(_) => {}
+                    Item::Attributes(_) | Item::NewPage(_) | Item::NewSystem => {}
                     Item::Backup(d) => {
                         cursor -= d;
                     }
@@ -796,7 +966,7 @@ pub fn score_events(xml: &str) -> Result<Vec<ScoreEvent>, String> {
             let mut last_staff = 1u32;
             for it in items {
                 match it {
-                    Item::Attributes(_) | Item::NewPage(_) => {}
+                    Item::Attributes(_) | Item::NewPage(_) | Item::NewSystem => {}
                     // No lower clamp: the reference lets the cursor go
                     // negative on over-long backups.
                     Item::Backup(d) => {
@@ -853,6 +1023,7 @@ pub fn score_events(xml: &str) -> Result<Vec<ScoreEvent>, String> {
 enum Item {
     Attributes(AttrEv),
     NewPage(u32),
+    NewSystem,
     Backup(i64),
     Forward(i64),
     Note(NoteEv),
@@ -897,6 +1068,8 @@ fn measure_items(meas: &str) -> Vec<Item> {
                     .unwrap_or(1);
                 out.push(Item::NewPage(n.max(1)));
                 // A print tag never carries notes; continue after it.
+            } else if tag.contains("new-system=\"yes\"") {
+                out.push(Item::NewSystem);
             }
             rest = &rest[e..];
         } else if rest.starts_with("<note") {
@@ -1098,7 +1271,8 @@ fn parse_note(s: &str) -> NoteEv {
 mod tests {
     use super::{
         bekern_events, page_breaks, parse_attributes, score_input_from_musicxml,
-        score_inputs_by_page, split_measures, staff_headers,
+        score_inputs_by_page, split_measures, staff_headers, staff_headers_at_measure,
+        system_breaks, SystemSpan,
     };
     use crate::SCORE_DIVISIONS;
 
@@ -1600,5 +1774,164 @@ mod tests {
         assert_eq!((h[1].staff, h[1].clef_sign, h[1].clef_line), (1, 'F', 4));
         assert_eq!((h[2].staff, h[2].clef_sign, h[2].clef_line), (2, 'C', 3));
         assert_eq!((h[2].key_fifths, h[2].beats, h[2].beat_type), (0, 3, 4));
+    }
+
+    /// Two pages, two systems each, with a key change at the page break:
+    /// system spans split at `new-system` / `new-page`, and headers at a
+    /// mid-score measure carry the change (score-initial headers do not).
+    const SYSTEMS: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
+<score-partwise version="3.1">
+<part-list><score-part id="P1"><part-name>Voice</part-name></score-part></part-list>
+<part id="P1">
+<measure number="1">
+<attributes><divisions>2</divisions><clef><sign>G</sign><line>2</line></clef><key><fifths>0</fifths></key><time><beats>4</beats><beat-type>4</beat-type></time></attributes>
+<note><pitch><step>C</step><octave>4</octave></pitch><duration>8</duration><voice>1</voice></note>
+</measure>
+<measure number="2">
+<print new-system="yes"/>
+<note><pitch><step>D</step><octave>4</octave></pitch><duration>8</duration><voice>1</voice></note>
+</measure>
+<measure number="3">
+<print new-page="yes" page-number="2"/>
+<attributes><key><fifths>2</fifths></key></attributes>
+<note><pitch><step>E</step><octave>4</octave></pitch><duration>8</duration><voice>1</voice></note>
+</measure>
+<measure number="4">
+<print new-system="yes"/>
+<note><pitch><step>F</step><octave>4</octave></pitch><duration>8</duration><voice>1</voice></note>
+</measure>
+</part>
+</score-partwise>"#;
+
+    #[test]
+    fn system_breaks_split_multi_page_multi_system_snippet() {
+        assert_eq!(
+            system_breaks(SYSTEMS),
+            vec![
+                SystemSpan {
+                    page: 1,
+                    system_idx: 0,
+                    start_measure: 1,
+                    end_measure: 1,
+                },
+                SystemSpan {
+                    page: 1,
+                    system_idx: 1,
+                    start_measure: 2,
+                    end_measure: 2,
+                },
+                SystemSpan {
+                    page: 2,
+                    system_idx: 0,
+                    start_measure: 3,
+                    end_measure: 3,
+                },
+                SystemSpan {
+                    page: 2,
+                    system_idx: 1,
+                    start_measure: 4,
+                    end_measure: 4,
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn staff_headers_at_measure_carries_mid_score_key_change() {
+        // Score-initial headers keep the opening key.
+        let h0 = staff_headers(SYSTEMS).expect("headers parse");
+        assert_eq!((h0[0].key_fifths, h0[0].beats, h0[0].beat_type), (0, 4, 4));
+        // Span starts carry changes at or before the span start.
+        let h1 = staff_headers_at_measure(SYSTEMS, 1).expect("headers parse");
+        assert_eq!(h1[0].key_fifths, 0);
+        let h3 = staff_headers_at_measure(SYSTEMS, 3).expect("headers parse");
+        assert_eq!((h3[0].key_fifths, h3[0].beats, h3[0].beat_type), (2, 4, 4));
+        // Clef from measure 1 still applies; staff indexing is unchanged.
+        assert_eq!((h3[0].staff, h3[0].clef_sign, h3[0].clef_line), (0, 'G', 2));
+        let h4 = staff_headers_at_measure(SYSTEMS, 4).expect("headers parse");
+        assert_eq!(h4[0].key_fifths, 2);
+    }
+
+    const DS0001: &str = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../data-gen/score-corpus/big500-renders/ds0001.musicxml"
+    );
+
+    #[test]
+    fn system_breaks_match_ds0001_engraving() {
+        let xml = std::fs::read_to_string(DS0001).expect("read ds0001.musicxml");
+        let spans = system_breaks(&xml);
+        let head: Vec<SystemSpan> = spans.into_iter().take(7).collect();
+        assert_eq!(
+            head,
+            vec![
+                SystemSpan {
+                    page: 1,
+                    system_idx: 0,
+                    start_measure: 1,
+                    end_measure: 5,
+                },
+                SystemSpan {
+                    page: 1,
+                    system_idx: 1,
+                    start_measure: 6,
+                    end_measure: 9,
+                },
+                SystemSpan {
+                    page: 1,
+                    system_idx: 2,
+                    start_measure: 10,
+                    end_measure: 13,
+                },
+                SystemSpan {
+                    page: 2,
+                    system_idx: 0,
+                    start_measure: 14,
+                    end_measure: 17,
+                },
+                SystemSpan {
+                    page: 2,
+                    system_idx: 1,
+                    start_measure: 18,
+                    end_measure: 21,
+                },
+                SystemSpan {
+                    page: 2,
+                    system_idx: 2,
+                    start_measure: 22,
+                    end_measure: 25,
+                },
+                SystemSpan {
+                    page: 2,
+                    system_idx: 3,
+                    start_measure: 26,
+                    end_measure: 28,
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn bekern_measures_six_to_nine_decodes_cleanly() {
+        use crate::bekern::to_bekern;
+        use crate::decode::decode_bekern;
+        let xml = std::fs::read_to_string(DS0001).expect("read ds0001.musicxml");
+        let events: Vec<_> = bekern_events(&xml)
+            .expect("events parse")
+            .into_iter()
+            .filter(|e| e.measure >= 6 && e.measure <= 9)
+            .collect();
+        assert!(!events.is_empty(), "measures 6..9 hold notes");
+        assert!(
+            events.iter().all(|e| (6..=9).contains(&e.measure)),
+            "span filter keeps only 6..9"
+        );
+        let headers = staff_headers_at_measure(&xml, 6).expect("headers parse");
+        assert!(!headers.is_empty());
+        let (toks, _) = to_bekern(&events, &headers).expect("bekern emits");
+        assert!(!toks.is_empty());
+        let decoded = decode_bekern(&toks.join(" ")).expect("measures 6..9 decode");
+        let n: usize = decoded.parts.iter().map(|p| p.notes.len()).sum();
+        assert!(n > 0, "decoded span holds notes");
     }
 }

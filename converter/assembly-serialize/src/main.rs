@@ -11,7 +11,7 @@ use assembly_serialize::{
     example_input, has_errors,
     musicxml_import::{
         bekern_events, page_breaks, score_input_from_musicxml, score_inputs_by_page,
-        split_measures, staff_headers,
+        split_measures, staff_headers, staff_headers_at_measure, system_breaks,
     },
     is_empty_score_input, pack_mscz, parse_score, score_pitched_count, score_stem,
     score_symbols, ser_for_symbols, to_mscx, to_musicxml, validate_mscz,
@@ -40,6 +40,9 @@ enum Cmd {
     Mscz(MsczArgs),
     /// Full pipeline: .musicxml + .mscx + .mscz + loss.json + validation.json.
     Pack(PackArgs),
+    /// List engraved system breaks (page, system, measure span) as JSON.
+    #[command(name = "system-breaks")]
+    SystemBreaks(SystemBreaksArgs),
     /// Write a small example note-list JSON file.
     Example(ExampleArgs),
     /// Symbol Error Rate of a hypothesis note-list against a reference.
@@ -134,11 +137,28 @@ struct BekernArgs {
     #[arg(long)]
     out: PathBuf,
     /// 1-based page number to emit (see page breaks in the score).
+    /// Exactly one of `--page` or `--measures` must be given.
     #[arg(long)]
-    page: u32,
+    page: Option<u32>,
+    /// 1-based inclusive measure span to emit, e.g. `6..9` (one staff
+    /// system; see `system-breaks`). Exactly one of `--page` or
+    /// `--measures` must be given.
+    #[arg(long)]
+    measures: Option<String>,
     /// Output file stem, e.g. `ds0001-1` for page image `ds0001-1.png`.
     #[arg(long)]
     stem: String,
+}
+
+#[derive(Args, Debug)]
+struct SystemBreaksArgs {
+    /// MusicXML Partwise input (e.g. MuseScore export).
+    #[arg(long)]
+    input: PathBuf,
+    /// Where to write the JSON array of system spans (prints to stdout
+    /// when omitted).
+    #[arg(long)]
+    out: Option<PathBuf>,
 }
 
 #[derive(Args, Debug)]
@@ -495,24 +515,68 @@ fn cmd_import(a: &ImportArgs) -> Result<(), Err> {
     Ok(())
 }
 
+/// Parse a `--measures START..END` span (1-based inclusive).
+fn parse_measures_span(s: &str) -> Result<(u32, u32), String> {
+    let (lo, hi) = s
+        .split_once("..")
+        .ok_or_else(|| format!("bad --measures {s:?}: want START..END, e.g. 6..9"))?;
+    let start: u32 = lo
+        .trim()
+        .parse()
+        .map_err(|_| format!("bad --measures {s:?}: want START..END, e.g. 6..9"))?;
+    let end: u32 = hi
+        .trim()
+        .parse()
+        .map_err(|_| format!("bad --measures {s:?}: want START..END, e.g. 6..9"))?;
+    if start < 1 || end < start {
+        return Err(format!(
+            "bad --measures {s:?}: need 1 <= START <= END"
+        ));
+    }
+    Ok((start, end))
+}
+
 fn cmd_bekern(a: &BekernArgs) -> Result<(), Err> {
     let xml =
         fs::read_to_string(&a.input).map_err(|e| format!("read {}: {e}", a.input.display()))?;
-    let breaks = page_breaks(&xml);
-    let idx = breaks
-        .iter()
-        .position(|(p, _)| *p == a.page)
-        .ok_or(format!("no page {} in {}", a.page, a.input.display()))?;
-    let start = breaks[idx].1;
-    let end = breaks.get(idx + 1).map(|(_, m)| m - 1).unwrap_or(u32::MAX);
+    let (start, end, scope) = match (&a.page, &a.measures) {
+        (Some(_), Some(_)) => {
+            return Err("give exactly one of --page or --measures".into());
+        }
+        (None, None) => {
+            return Err("give exactly one of --page or --measures".into());
+        }
+        (Some(page), None) => {
+            let breaks = page_breaks(&xml);
+            let idx = breaks
+                .iter()
+                .position(|(p, _)| *p == *page)
+                .ok_or(format!("no page {page} in {}", a.input.display()))?;
+            let lo = breaks[idx].1;
+            let hi = breaks.get(idx + 1).map(|(_, m)| m - 1).unwrap_or(u32::MAX);
+            (lo, hi, format!("page {page}"))
+        }
+        (None, Some(span)) => {
+            let (lo, hi) = parse_measures_span(span)
+                .map_err(|e| format!("{}: {e}", a.input.display()))?;
+            (lo, hi, format!("measures {lo}..{hi}"))
+        }
+    };
     let events: Vec<_> = bekern_events(&xml)
         .map_err(|e| format!("{}: {e}", a.input.display()))?
         .into_iter()
         .filter(|e| e.measure >= start && e.measure <= end)
         .collect();
-    let headers = staff_headers(&xml).map_err(|e| format!("{}: {e}", a.input.display()))?;
+    // Measure spans start mid-score: carry the clef/key/time signature
+    // in effect at the span start, not the score-initial header.
+    let headers = if a.measures.is_some() {
+        staff_headers_at_measure(&xml, start)
+            .map_err(|e| format!("{}: {e}", a.input.display()))?
+    } else {
+        staff_headers(&xml).map_err(|e| format!("{}: {e}", a.input.display()))?
+    };
     let (toks, graces) = to_bekern(&events, &headers)
-        .map_err(|e| format!("{} page {}: {e}", a.input.display(), a.page))?;
+        .map_err(|e| format!("{} {scope}: {e}", a.input.display()))?;
     fs::create_dir_all(&a.out).map_err(|e| format!("mkdir {}: {e}", a.out.display()))?;
     write_file(
         &a.out.join(format!("{}-bekern.txt", a.stem)),
@@ -525,6 +589,21 @@ fn cmd_bekern(a: &BekernArgs) -> Result<(), Err> {
         graces,
         a.out.display()
     );
+    Ok(())
+}
+
+fn cmd_system_breaks(a: &SystemBreaksArgs) -> Result<(), Err> {
+    let xml =
+        fs::read_to_string(&a.input).map_err(|e| format!("read {}: {e}", a.input.display()))?;
+    let spans = system_breaks(&xml);
+    let json = serde_json::to_string_pretty(&spans)?;
+    match &a.out {
+        Some(p) => {
+            write_file(p, json.as_bytes())?;
+            println!("wrote {} system spans -> {}", spans.len(), p.display());
+        }
+        None => println!("{json}"),
+    }
     Ok(())
 }
 
@@ -584,6 +663,7 @@ fn main() -> ExitCode {
         Cmd::Split(a) => cmd_split(a).map(|_| true),
         Cmd::BekernDecode(a) => cmd_bekern_decode(a).map(|_| true),
         Cmd::Bekern2Musicxml(a) => cmd_bekern2musicxml(a).map(|_| true),
+        Cmd::SystemBreaks(a) => cmd_system_breaks(a).map(|_| true),
     };
     match res {
         Ok(true) => ExitCode::SUCCESS,
@@ -670,6 +750,16 @@ mod cli_tests {
         // Chunk 2 carries the running headers despite having no
         // <attributes> of its own in the source score.
         assert!(c2.contains("<clef>") && c2.contains("<time>"));
+    }
+
+    #[test]
+    fn parse_measures_span_accepts_start_dot_dot_end() {
+        assert_eq!(parse_measures_span("6..9"), Ok((6, 9)));
+        assert_eq!(parse_measures_span("1..5"), Ok((1, 5)));
+        assert!(parse_measures_span("6-9").is_err());
+        assert!(parse_measures_span("9..6").is_err());
+        assert!(parse_measures_span("0..4").is_err());
+        assert!(parse_measures_span("abc").is_err());
     }
 
     #[test]
