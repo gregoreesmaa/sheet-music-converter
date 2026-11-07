@@ -1,0 +1,577 @@
+#!/usr/bin/env python3
+"""T1.2: engraver-exact system-crop + degraded dataset builder.
+
+For each big500 score: pair ``assembly-serialize system-breaks`` measure
+spans with visual staff-system boxes (exact symbox staves when present,
+else neural row-model staff detection), crop system strips, emit exact
+``bekern --measures`` targets (decode-validated, 1..512 tokens), render 3
+photo-degraded JPEG variants per strip, and write ``manifest.json``.
+
+Exclusion guard: any page stem listed in ``gate20/exclusion.json``
+(``do_not_train``) or ``tmp-train/mvd-data/quarantine.txt`` is skipped
+before processing. gate20 pages are never read or written here.
+
+Neural fallback note: the spec calls for
+``layout-staff --model neural --weights rownet_v2.onnx``, but the checked-in
+release binary was built WITHOUT the ``onnx`` feature
+(``unknown model 'neural'; rebuild with --features onnx``). This script
+therefore runs the same weights with the same preprocessing through the
+venv's ``onnxruntime`` (width-248 Triangle resize, binarize @140, edge
+replicate, 33-row windows, batch 512, sigmoid) -- the exact contract of
+``converter/layout-staff/src/onnx_model.rs``. Verified bit-for-bit on
+truth: 40/40 staff-line rows exact on ds0001-1.
+
+Usage (from repo root):
+    .\\.venv\\Scripts\\python.exe tmp-train/mvd/build_sys_data.py --limit-scores 60
+"""
+
+import argparse
+import concurrent.futures
+import glob
+import json
+import os
+import statistics
+import subprocess
+import sys
+import tempfile
+import xml.etree.ElementTree as ET
+
+REPO_ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+ASER = os.path.join(REPO_ROOT, 'converter', 'assembly-serialize', 'target', 'release', 'assembly-serialize.exe')
+PDEG = os.path.join(REPO_ROOT, 'data-gen', 'photo-degrade', 'target', 'release', 'photo-degrade.exe')
+WEIGHTS = os.path.join(REPO_ROOT, 'tmp-train', 'row-retrain', 'rownet_v2.onnx')
+EXCLUSION_JSON = os.path.join(REPO_ROOT, 'data-gen', 'score-corpus', 'gate20', 'exclusion.json')
+QUARANTINE_TXT = os.path.join(REPO_ROOT, 'tmp-train', 'mvd-data', 'quarantine.txt')
+
+NEURAL_THRESHOLD = 0.3  # row-prob peak floor (mirrors layout-staff --neural-threshold)
+BIN_THRESHOLD = 140     # ink binarization level (mirrors layout-staff --threshold)
+MERGE_PX = 3            # merge row peaks at most this far apart
+GAP_CUT_SPACES = 3.0    # peak-gap multiple of staff space that starts a new staff
+MARGIN_RATIO = 1.25     # ranked-break acceptance: min break >= 1.25x max non-break (ds0008-3 passes at 1.36; wrong-break contests sit ~1.0, e.g. ds0005-1 at 0.91); literal 6.0-space joining was tried and matches zero of 30 symbox pages (voice-piano gaps run 6.5-16sp), so ranked gaps + margin arbitrate and the strict gate skips the rest
+PAD_V_SPACES = 2.5      # vertical crop padding (ledger lines, stems, beams, clefs)
+PAD_H_SPACES = 1.5      # horizontal crop padding
+MIN_TOKENS = 1
+MAX_TOKENS = 512        # model context gate
+DEGRADE_VARIANTS = (('_d0', 0), ('_d1', 1), ('_d2', 2))
+DEGRADE_MAX_WIDTH = 2048
+
+
+# ---------------------------------------------------------------- exclusion
+
+def load_excluded():
+    """Return the set of excluded page/score stems (build-time guard only)."""
+    with open(EXCLUSION_JSON) as f:
+        excl = json.load(f)
+    excluded = set(excl.get('do_not_train', []))
+    if os.path.exists(QUARANTINE_TXT):
+        with open(QUARANTINE_TXT) as f:
+            for line in f:
+                stem = line.strip()
+                if stem and not stem.startswith('#'):
+                    excluded.add(stem)
+    else:
+        print('warning: quarantine.txt missing, using exclusion.json only', flush=True)
+    return excluded
+
+
+def page_excluded(page_stem, excluded):
+    if page_stem in excluded:
+        return True
+    # bare score-level entries (no -<page> suffix) exclude all pages of that score
+    if '-' in page_stem:
+        score = page_stem.rsplit('-', 1)[0]
+        if score in excluded:
+            return True
+    return False
+
+
+# ---------------------------------------------------------------- musicxml
+
+def parse_parts(xml_path):
+    """Return (staves_per_part, active) where active[p] is a list over that
+    part's measures (ordinal, matching system_breaks part-1 convention) of
+    whether the part sounds (any non-rest note) in the measure."""
+    tree = ET.parse(xml_path)
+    root = tree.getroot()
+    parts = root.findall('part')
+    staves_per_part = []
+    active = []
+    for part in parts:
+        measures = part.findall('measure')
+        staves = 1
+        part_active = []
+        for m in measures:
+            sounds = False
+            for note in m.findall('note'):
+                if note.find('rest') is not None:
+                    continue
+                staves_el = note.find('staff')
+                if staves_el is not None and staves_el.text:
+                    try:
+                        staves = max(staves, int(staves_el.text))
+                    except ValueError:
+                        pass
+                sounds = True
+            part_active.append(sounds)
+        staves_per_part.append(staves)
+        active.append(part_active)
+    return staves_per_part, active
+
+
+def run_system_breaks(xml_path):
+    out = subprocess.run([ASER, 'system-breaks', '--input', xml_path],
+                         capture_output=True, text=True, cwd=REPO_ROOT)
+    if out.returncode != 0:
+        raise RuntimeError('system-breaks failed on %s: %s' % (xml_path, out.stderr.strip()))
+    return json.loads(out.stdout)
+
+
+def part_active_in_span(active, part_idx, start, end, n_measures):
+    """1-based inclusive measure span -> does part_idx sound anywhere in it?"""
+    ms = active[part_idx]
+    for m in range(start - 1, end):
+        if 0 <= m < len(ms) and ms[m]:
+            return True
+    return False
+
+
+# ---------------------------------------------------------------- detection
+
+def load_symbox_staves(box_path, img_w, img_h):
+    """Return (staves, staff_space) with staves as {x1,y1,x2,y2} in PNG px."""
+    with open(box_path) as f:
+        d = json.load(f)
+    sx, sy = 1.0, 1.0
+    pw, ph = d.get('png_size', [img_w, img_h])
+    if abs(pw - img_w) > 1 or abs(ph - img_h) > 1:
+        sx, sy = img_w / pw, img_h / ph
+    staves = []
+    gaps = []
+    for s in d['staves']:
+        x1, y1, x2, y2 = s['bbox']
+        staves.append({'x1': x1 * sx, 'y1': y1 * sy, 'x2': x2 * sx, 'y2': y2 * sy})
+        ls = s['lines']
+        for i in range(len(ls) - 1):
+            gaps.append((ls[i + 1] - ls[i]) * sy)
+    staves.sort(key=lambda s: s['y1'])
+    return staves, statistics.median(gaps)
+
+
+_ORT_SESSION = None
+
+
+def neural_staff_rows(gray, width, height):
+    """Row staff-line probabilities via rownet_v2.onnx (onnx_model.rs parity)."""
+    global _ORT_SESSION
+    import numpy as np
+    from PIL import Image
+    if _ORT_SESSION is None:
+        import onnxruntime as ort
+        _ORT_SESSION = ort.InferenceSession(WEIGHTS, providers=['CPUExecutionProvider'])
+    small = gray.resize((248, height), Image.BILINEAR)
+    a = np.asarray(small, dtype=np.float32)
+    bina = (a < BIN_THRESHOLD).astype(np.float32)
+    pad = np.concatenate([np.repeat(bina[:1], 16, axis=0), bina,
+                          np.repeat(bina[-1:], 16, axis=0)], axis=0)
+    probs = np.zeros(height, dtype=np.float32)
+    for s in range(0, height, 512):
+        e = min(s + 512, height)
+        n = e - s
+        inp = np.stack([pad[s + i:s + i + 33] for i in range(n)])[:, None, :, :].astype(np.float32)
+        (logit,) = _ORT_SESSION.run(['logit'], {'patch': inp})
+        probs[s:e] = 1.0 / (1.0 + np.exp(-logit))
+    return probs
+
+
+def neural_detect_staves(png_path):
+    """Return (staves, staff_space) from the neural row model.
+
+    staves: {x1,y1,x2,y2} in PNG px (x from ink extent of the staff band).
+    Raises ValueError when the peak pattern is not clean 5-line staves.
+    """
+    import numpy as np
+    from PIL import Image
+    gray = Image.open(png_path).convert('L')
+    w, h = gray.size
+    probs = neural_staff_rows(gray, w, h)
+    peaks = [r for r in range(1, h - 1)
+             if probs[r] > NEURAL_THRESHOLD and probs[r] >= probs[r - 1] and probs[r] >= probs[r + 1]]
+    merged = []
+    for p in peaks:
+        if merged and p - merged[-1] <= MERGE_PX:
+            if probs[p] > probs[merged[-1]]:
+                merged[-1] = p
+        else:
+            merged.append(p)
+    if len(merged) < 5:
+        raise ValueError('only %d staff-line rows' % len(merged))
+    gaps = [merged[i + 1] - merged[i] for i in range(len(merged) - 1)]
+    med = statistics.median(gaps)
+    groups, cur = [], [merged[0]]
+    for i, g in enumerate(gaps):
+        if g > GAP_CUT_SPACES * med:
+            groups.append(cur)
+            cur = [merged[i + 1]]
+        else:
+            cur.append(merged[i + 1])
+    groups.append(cur)
+    # Repair lyric/noise artifacts (never real staves, verified on truth pages):
+    # - groups of <=2 peaks are always spurious (a staff has exactly 5 lines)
+    # - an adjacent pair <=6px apart is a doubled detection (true staff lines
+    #   sit ~1 staff space apart); keep the stronger copy
+    # - an oversized group split at its largest internal gap when that gap is
+    #   >=2x the group's median (a lyric/ottava line riding near a staff, or
+    #   two tight staves merged by the 3-space cut); halves re-enter repair
+    # - a clearly-weaker doubled copy or weak edge peak (lyric baseline) is
+    #   shed; anything else keeps the page skipped.
+    def repair(g):
+        out = []
+        stack = [list(g)]
+        while stack:
+            cur = stack.pop()
+            if len(cur) <= 2:
+                continue  # spurious fragment, never a staff
+            if len(cur) == 5:
+                out.append(cur)
+                continue
+            if len(cur) < 5:
+                raise ValueError('short staff group: %d' % len(cur))
+            gaps = [cur[i + 1] - cur[i] for i in range(len(cur) - 1)]
+            j = min(range(len(gaps)), key=lambda i: gaps[i])
+            if gaps[j] <= 6:
+                cur.pop(j if probs[cur[j]] < probs[cur[j + 1]] else j + 1)
+                stack.append(cur)
+                continue
+            med_in = statistics.median(gaps)
+            k = max(range(len(gaps)), key=lambda i: gaps[i])
+            if gaps[k] >= 2.0 * med_in:
+                stack.append(cur[:k + 1])
+                stack.append(cur[k + 1:])
+                continue
+            a, b = probs[cur[j]], probs[cur[j + 1]]
+            if min(a, b) < 0.98 and max(a, b) >= 0.98:
+                cur.pop(j if a < b else j + 1)
+                stack.append(cur)
+                continue
+            if probs[cur[0]] < 0.95 and all(probs[r] >= 0.98 for r in cur[1:]):
+                stack.append(cur[1:])
+                continue
+            if probs[cur[-1]] < 0.95 and all(probs[r] >= 0.98 for r in cur[:-1]):
+                stack.append(cur[:-1])
+                continue
+            raise ValueError('unrepairable staff group: %d peaks' % len(cur))
+        return out
+    fixed = []
+    for g in groups:
+        fixed.extend(repair(g))
+    groups = fixed
+    if not groups or any(len(g) != 5 for g in groups):
+        raise ValueError('non-5-line staff groups: %s' % sorted(len(g) for g in groups))
+    intra = [g[i + 1] - g[i] for g in groups for i in range(4)]
+    space = statistics.median(intra)
+    arr = np.asarray(gray)
+    staves = []
+    for g in groups:
+        y1, y2 = int(g[0]), int(g[-1])
+        band = arr[y1:y2 + 1, :]
+        cols = np.nonzero((band < BIN_THRESHOLD).any(axis=0))[0]
+        if len(cols) == 0:
+            x1, x2 = 0.0, float(w)
+        else:
+            x1, x2 = float(cols[0]), float(cols[-1] + 1)
+        staves.append({'x1': x1, 'y1': float(y1), 'x2': x2, 'y2': float(y2)})
+    return staves, space
+
+
+# ---------------------------------------------------------------- grouping
+
+def group_regular(staves, chunk):
+    return [staves[i:i + chunk] for i in range(0, len(staves), chunk)]
+
+
+def group_ranked_gaps(staves, k):
+    """Split into k systems at the k-1 largest inter-staff edge gaps."""
+    if k == 1:
+        return [list(staves)]
+    gaps = [staves[i + 1]['y1'] - staves[i]['y2'] for i in range(len(staves) - 1)]
+    order = sorted(range(len(gaps)), key=lambda i: gaps[i], reverse=True)
+    cuts = sorted(order[:k - 1])
+    groups, start = [], 0
+    for c in cuts:
+        groups.append(staves[start:c + 1])
+        start = c + 1
+    groups.append(staves[start:])
+    return groups
+
+
+def content_check(groups, spans, staves_per_part, active):
+    """True iff every visual chunk's staff count matches the parts sounding
+    in the paired measure span, with one engraver-truth allowance: a chunk
+    showing the FULL staff complement is accepted even when some part is
+    silent in that span. Rationale (verified on symbox truth): MuseScore's
+    "hide empty staves" is a per-score style choice -- ds0001 hides a silent
+    vocal staff on system 0 while ds0005/ds0004 print it (ds0005-1 system 0,
+    ds0004-2 systems 0-1, ds0003-2 last system all show 3 staves with the
+    voice resting whole measures). A printed-but-empty staff still pairs
+    correctly with its (rest-filled) bekern span, so vetoing it only loses
+    good data. Misalignment protection is preserved: any wrong break
+    placement yields a chunk that is neither the expected count nor full,
+    and the ranked-gap margin rule independently rejects pages whose
+    chosen breaks are not separated from within-system gaps."""
+    if len(groups) != len(spans):
+        return False
+    full = sum(staves_per_part)
+    for chunk, span in zip(groups, spans):
+        expect = 0
+        for p, s in enumerate(staves_per_part):
+            if part_active_in_span(active, p, span['start_measure'], span['end_measure'], None):
+                expect += s
+        if len(chunk) != expect and len(chunk) != full:
+            return False
+    return True
+
+
+def group_page(staves, space, spans, staves_per_part, active):
+    """Return system staff-groups or None (STRICT gate: skip, never force).
+
+    Priority: regular S-staves-per-system chunks when the staff count fits
+    exactly (n == k*S). Every system then shows a subset of the score's
+    parts, so each chunk holds <= S staves; k chunks summing to k*S forces
+    every chunk to exactly S -- regular chunking is then provably the only
+    consistent grouping, and the content check is a sanity corroboration.
+    Otherwise the k-1 largest inter-staff gaps define the breaks, accepted
+    only with a separation margin over within-system gaps plus a passing
+    content check (a wrong break pick inherently compresses that margin,
+    e.g. ds0005-1's 9.8-vs-10.8 contest at ratio 0.91)."""
+    k = len(spans)
+    if k == 0 or len(staves) < k:
+        return None
+    total_s = sum(staves_per_part)
+    if total_s > 0 and len(staves) == k * total_s:
+        cand = group_regular(staves, total_s)
+        return cand if content_check(cand, spans, staves_per_part, active) else None
+    cand = group_ranked_gaps(staves, k)
+    if k > 1 and len(staves) > k:
+        gaps = sorted(staves[i + 1]['y1'] - staves[i]['y2'] for i in range(len(staves) - 1))
+        smallest_break = gaps[-(k - 1)]
+        non_breaks = gaps[:len(gaps) - (k - 1)]
+        if smallest_break <= 0 or (non_breaks and smallest_break < MARGIN_RATIO * non_breaks[-1]):
+            return None  # breaks not separated: ambiguous page, skip
+    return cand if content_check(cand, spans, staves_per_part, active) else None
+
+
+# ---------------------------------------------------------------- systems
+
+def emit_system(score_stem, page, sys_idx, span, chunk, space, xml_path, img_w, img_h, out_dir, png_path):
+    """Crop the system strip and emit its bekern target. Returns token count
+    or None when any gate (bekern error, decode error, token range) trips."""
+    from PIL import Image
+    sys_stem = '%s-%d-s%d' % (score_stem, page, sys_idx)
+    x1 = max(0.0, min(s['x1'] for s in chunk) - PAD_H_SPACES * space)
+    y1 = max(0.0, min(s['y1'] for s in chunk) - PAD_V_SPACES * space)
+    x2 = min(float(img_w), max(s['x2'] for s in chunk) + PAD_H_SPACES * space)
+    y2 = min(float(img_h), max(s['y2'] for s in chunk) + PAD_V_SPACES * space)
+    crop_path = os.path.join(out_dir, sys_stem + '.png')
+    txt_path = os.path.join(out_dir, sys_stem + '-bekern.txt')
+
+    def fail():
+        for p in (crop_path, txt_path):
+            if os.path.exists(p):
+                os.remove(p)
+        return None
+
+    try:
+        with Image.open(png_path) as img:
+            img.crop((int(x1), int(y1), int(x2), int(y2))).save(crop_path)
+        span_arg = '%d..%d' % (span['start_measure'], span['end_measure'])
+        r = subprocess.run([ASER, 'bekern', '--input', xml_path, '--measures', span_arg,
+                            '--out', out_dir, '--stem', sys_stem],
+                           capture_output=True, text=True, cwd=REPO_ROOT)
+        if r.returncode != 0 or not os.path.exists(txt_path):
+            return fail()
+        with open(txt_path) as f:
+            tokens = f.read().split()
+        if not (MIN_TOKENS <= len(tokens) <= MAX_TOKENS):
+            return fail()
+        with tempfile.TemporaryDirectory() as tmp:
+            r2 = subprocess.run([ASER, 'bekern-decode', '--input', txt_path,
+                                 '--out', os.path.join(tmp, 'dec.json')],
+                                capture_output=True, text=True, cwd=REPO_ROOT)
+            if r2.returncode != 0:
+                return fail()
+        return len(tokens)
+    except (OSError, ValueError):
+        return fail()
+
+
+def degrade_clean_crops(out_dir):
+    for suffix, seed in DEGRADE_VARIANTS:
+        r = subprocess.run([PDEG, '--input', out_dir, '--out-dir', out_dir,
+                            '--suffix', suffix, '--seed', str(seed),
+                            '--format', 'jpeg', '--max-width', str(DEGRADE_MAX_WIDTH)],
+                           capture_output=True, text=True, cwd=REPO_ROOT)
+        if r.returncode != 0:
+            raise RuntimeError('photo-degrade %s failed: %s' % (suffix, (r.stderr or r.stdout)[-2000:]))
+
+
+# ---------------------------------------------------------------- driver
+
+def percentile(sorted_vals, q):
+    if not sorted_vals:
+        return 0
+    if len(sorted_vals) == 1:
+        return sorted_vals[0]
+    rank = q / 100.0 * (len(sorted_vals) - 1)
+    lo, hi = int(rank), min(int(rank) + 1, len(sorted_vals) - 1)
+    frac = rank - lo
+    return sorted_vals[lo] + (sorted_vals[hi] - sorted_vals[lo]) * frac
+
+
+def page_pngs(renders_dir, score_stem):
+    pages = {}
+    for p in glob.glob(os.path.join(renders_dir, score_stem + '-*.png')):
+        tail = os.path.basename(p)[len(score_stem) + 1:-4]
+        if tail.isdigit():
+            pages[int(tail)] = p
+    return pages
+
+
+def process_page(score_stem, page, png_path, spans, staves_per_part, active, args, out_dir):
+    """Return (jobs, skipped) where jobs are emit_system arg tuples."""
+    from PIL import Image
+    with Image.open(png_path) as img:
+        img_w, img_h = img.size
+    box_path = os.path.join(args.symbox, score_stem, '%s-%d-boxes.json' % (score_stem, page))
+    try:
+        if os.path.exists(box_path):
+            staves, space = load_symbox_staves(box_path, img_w, img_h)
+        else:
+            staves, space = neural_detect_staves(png_path)
+    except (OSError, ValueError, KeyError) as e:
+        print('  %s-%d: detection failed (%s)' % (score_stem, page, e), flush=True)
+        return [], True
+    groups = group_page(staves, space, spans, staves_per_part, active)
+    if groups is None:
+        return [], True
+    xml_path = os.path.join(args.renders, score_stem + '.musicxml')
+    jobs = [(score_stem, page, i, span, chunk, space, xml_path, img_w, img_h, out_dir, png_path)
+            for i, (span, chunk) in enumerate(zip(spans, groups))]
+    return jobs, False
+
+
+def main():
+    ap = argparse.ArgumentParser(description='T1.2 system-crop + degraded dataset builder')
+    ap.add_argument('--renders', default='data-gen/score-corpus/big500-renders')
+    ap.add_argument('--symbox', default='data-gen/score-corpus/big500-symbox')
+    ap.add_argument('--degraded', default='data-gen/score-corpus/big500-degraded10')
+    ap.add_argument('--out', default='tmp-train/mvd-sysdata')
+    ap.add_argument('--limit-scores', type=int, default=0)
+    args = ap.parse_args()
+    for name in ('renders', 'symbox', 'degraded'):
+        setattr(args, name, os.path.join(REPO_ROOT, getattr(args, name)))
+    out_dir = os.path.join(REPO_ROOT, args.out)
+    for p, label in ((ASER, 'assembly-serialize'), (PDEG, 'photo-degrade'), (WEIGHTS, 'rownet weights')):
+        if not os.path.exists(p):
+            print('error: missing %s: %s' % (label, p))
+            return 1
+    for d, label in ((args.renders, '--renders'), (args.symbox, '--symbox'), (args.degraded, '--degraded')):
+        if not os.path.isdir(d):
+            print('error: %s dir missing: %s' % (label, d))
+            return 1
+    excluded = load_excluded()
+    print('exclusion guard: %d page/score stems (%d do_not_train + quarantine)' %
+          (len(excluded), len(json.load(open(EXCLUSION_JSON)).get('do_not_train', []))), flush=True)
+
+    xmls = sorted(glob.glob(os.path.join(args.renders, '*.musicxml')))
+    if args.limit_scores > 0:
+        xmls = xmls[:args.limit_scores]
+    print('scores: %d (limit=%d)' % (len(xmls), args.limit_scores), flush=True)
+    os.makedirs(out_dir, exist_ok=True)
+
+    skipped_pages = set()
+    excluded_pages = 0
+    all_jobs = []
+    for xml_path in xmls:
+        score_stem = os.path.basename(xml_path)[:-len('.musicxml')]
+        try:
+            spans = run_system_breaks(xml_path)
+        except RuntimeError as e:
+            print('%s: %s' % (score_stem, e), flush=True)
+            continue
+        by_page = {}
+        for s in spans:
+            by_page.setdefault(s['page'], []).append(s)
+        for pg in by_page.values():
+            pg.sort(key=lambda s: s['system_idx'])
+        try:
+            staves_per_part, active = parse_parts(xml_path)
+        except ET.ParseError as e:
+            print('%s: musicxml parse failed (%s)' % (score_stem, e), flush=True)
+            continue
+        for page, png_path in sorted(page_pngs(args.renders, score_stem).items()):
+            page_stem = '%s-%d' % (score_stem, page)
+            if page_excluded(page_stem, excluded):
+                excluded_pages += 1
+                continue
+            if page not in by_page:
+                skipped_pages.add(page_stem)
+                continue
+            jobs, skipped = process_page(score_stem, page, png_path, by_page[page],
+                                         staves_per_part, active, args, out_dir)
+            if skipped:
+                skipped_pages.add(page_stem)
+            all_jobs.extend(jobs)
+        print('%s: %d systems queued' %
+              (score_stem, sum(1 for j in all_jobs if j[0] == score_stem)), flush=True)
+
+    token_counts = []
+    ok_systems = 0
+    with concurrent.futures.ThreadPoolExecutor(max_workers=8) as ex:
+        futs = {ex.submit(emit_system, *j): j for j in all_jobs}
+        for fut in concurrent.futures.as_completed(futs):
+            n = fut.result()
+            if n is not None:
+                ok_systems += 1
+                token_counts.append(n)
+    print('clean systems emitted: %d/%d (bekern+decode+token gates)' % (ok_systems, len(all_jobs)), flush=True)
+
+    print('degrading %d clean crops x3 (release photo-degrade, jpeg, max-width %d)...' %
+          (ok_systems, DEGRADE_MAX_WIDTH), flush=True)
+    degrade_clean_crops(out_dir)
+    degraded = sorted(glob.glob(os.path.join(out_dir, '*_d[012].jpg')))
+    print('degraded images: %d' % len(degraded), flush=True)
+
+    clean_stems = sorted(glob.glob(os.path.join(out_dir, '*.png')))
+    n_clean = sum(1 for p in clean_stems
+                  if os.path.exists(p[:-len('.png')] + '-bekern.txt'))
+    leaked = sum(1 for p in clean_stems
+                 if page_excluded(os.path.basename(p)[:-len('.png')].rsplit('-s', 1)[0], excluded))
+    token_counts.sort()
+    manifest = {
+        'clean_systems': n_clean,
+        'degraded_systems': len(degraded),
+        'token_p50': int(percentile(token_counts, 50)),
+        'token_p95': int(percentile(token_counts, 95)),
+        'max_tokens': int(token_counts[-1]) if token_counts else 0,
+        'min_tokens': int(token_counts[0]) if token_counts else 0,
+        'gate20_leaked': leaked,
+        'n_scores_attempted': len(xmls),
+        'n_skipped_pages': len(skipped_pages),
+        'n_excluded_pages': excluded_pages,
+        'degrade_variants': [s for s, _ in DEGRADE_VARIANTS],
+        'provenance': {'renders': args.renders, 'symbox': args.symbox, 'degraded': args.degraded},
+    }
+    with open(os.path.join(out_dir, 'manifest.json'), 'w') as f:
+        json.dump(manifest, f, indent=2)
+    with open(os.path.join(out_dir, 'skipped_pages.txt'), 'w') as f:
+        for stem in sorted(skipped_pages):
+            f.write(stem + '\n')
+    print(json.dumps(manifest, indent=2), flush=True)
+    if leaked:
+        print('FATAL: gate20 leak detected', flush=True)
+        return 1
+    return 0
+
+
+if __name__ == '__main__':
+    sys.exit(main())

@@ -82,6 +82,22 @@ All numbers below are measured on disk, never projected.
   (p1: `1..5`,`6..9`,`10..13`; p2: `14..17`,`18..21`,`22..25`,`26..28`);
   reviewer READY (2 deferred minors: page-number `.max(1)` clamp,
   past-last-measure last-wins doc'd).
+- **T1.2 (2026-11-07, verified):** new `tmp-train/mvd/build_sys_data.py`
+  (~580 lines) + pilot `tmp-train/mvd-sysdata/` (git-ignored, on disk):
+  manifest `clean 1064 / degraded 3192 (3x) / p50 265 / p95 448 /
+  max 512 / leaked 0`, 24 skipped + 1 excluded pages, 100% per-system
+  decode gating; spec assert re-run PASS + 3-system spot audit
+  (decode/JPEG/exclusion) PASS, `gate20/` untouched; reviewer READY.
+  Rulings: (a) dead `WITHIN_SYSTEM_GAP` constant removed (comment-only fix,
+  re-compiled, data untouched); (b) `content_check` full-complement
+  allowance parked — re-examine T1.6 full-run skip/yield log
+  (wrong-break risk if allowance over-accepts); (c) build NOT re-run for
+  verification (degrade step not idempotent-safe; deterministic pipeline
+  ran green in-session + independent artifact audit instead);
+  (d) T1.6 must use a fresh `--out` dir and log neural-fallback frequency
+  (fallback unexercised: 60/60 pilot pages had symbox).
+  Deferred minors: `--degraded` provenance-only, CPU (not `--gpu`) backend
+  per spec allowance, inclusive 512-token gate, absolute provenance paths.
 
 ## 3. Retired / Frozen Lines (Do Not Spend Cycles Here)
 

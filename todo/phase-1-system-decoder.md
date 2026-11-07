@@ -52,7 +52,7 @@ cargo build --release --manifest-path converter/assembly-serialize/Cargo.toml
 
 ---
 
-## `[ ]` Task T1.2 — Build Engraver-Exact System-Crop + Degraded Dataset (`tmp-train/mvd/build_sys_data.py`)
+## `[x]` Task T1.2 — Build Engraver-Exact System-Crop + Degraded Dataset (`tmp-train/mvd/build_sys_data.py`)
 
 ### Objective
 Generate ≥10,000 **100% aligned, zero-stub** `(system_strip_image, bekern_txt)` training pairs (1 clean + 3 degraded variants per system) by pairing `assembly-serialize system-breaks` with exact staff-system bounding boxes.
