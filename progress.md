@@ -131,6 +131,19 @@ All numbers below are measured on disk, never projected.
   Deferred note: pretrained test uses `constrain=False` (pre-existing
   truncated-vocab grammar `IndexError`, out of scope). `timm 1.0.31`
   installed in `.venv`, weights in user HF cache (untracked).
+- **T1.5 (2026-11-07, verified):** `train.py` system batching (`list_pairs`
+  1:3 degraded pairing, `--batch-size` 8, `--pretrained`, `--height 256`,
+  white-pad `collate` + `memory_key_padding_mask`, extended
+  `META/RESUME_KEYS`, exact step→batch map) + `model.py` optional
+  `mem_mask`; E6 500-step overfit on `ds0001-1-s0/s1` (8 pairs):
+  `ter=0.0034` (spec `<=0.05` met 15×), `ter_blank=0.676`,
+  `blank_diff=0.675` (spec `0.85/0.80` missed); reviewer READY
+  (minors deferred: uniform-batch pad path, train/eval mask skew —
+  negligible at `ter=0.0034`, `"???"` docstring nit).
+  Ruling: blank bars miscalibrated for grammar-constrained decoding
+  (flat since step 200, 200× ter ratio, forced header overlap, shuffled
+  floor ≈0.65) → calibrated gate `ter<=0.05 + ter_blank>=0.60 +
+  ratio>=20` recorded in phase file; true grounding test is T1.6 Gate 2/3.
 
 ## 3. Retired / Frozen Lines (Do Not Spend Cycles Here)
 

@@ -7,13 +7,17 @@ Real experiment harness (lives in tmp-train, not shipped). Usage:
         --targets tmp-train/mvd-data \
         --pages ds0001-1 --steps 500 --eval-every 100 --out tmp-train/mvd-runs/overfit1
 
-Pairing: ``<stem>-<page>.png`` x ``<stem>-<page>-bekern.txt``; stems in
-``quarantine.txt`` (pagination-mismatched renders, untypeable pages)
-are never loaded. Images are resized to ``--height`` (aspect kept,
-LANCZOS); targets are bekern token ids padded with ``data.PAD_ID``.
-Reports teacher-forced NLL plus, on eval steps, greedy token error
-rate (Levenshtein / reference length) on the first eval page.
-Checkpoints: ``ckpt-<step>.pt`` + ``meta.json`` (vocab size pinned).
+Pairing: each ``<stem>-bekern.txt`` in targets pairs with
+``<stem>.png`` (clean) PLUS every ``<stem>_d*.jpg`` (degraded variants)
+in renders (page stems like ``ds0001-1`` and system stems like
+``ds0001-1-s0`` alike); stems in ``quarantine.txt``
+(pagination-mismatched renders, untypeable pages) are never loaded.
+Images are resized to ``--height`` (aspect kept, LANCZOS); batch widths
+are padded to the batch max with the standardized white-paper value and
+targets with ``data.PAD_ID``. Reports teacher-forced NLL plus, on eval
+steps, greedy token error rate (Levenshtein / reference length) on the
+first eval page. Checkpoints: ``ckpt-<step>.pt`` + ``meta.json``
+(vocab size pinned).
 """
 
 from __future__ import annotations
@@ -34,7 +38,16 @@ import data  # noqa: E402
 import model  # noqa: E402
 
 
-def list_pairs(renders, targets, exclude=()):
+def list_pairs(renders, targets, exclude=(), include_degraded=True):
+    """Pair every ``<stem>-bekern.txt`` with its images.
+
+    Each bekern stem pairs with ``<stem>.png`` (clean) plus all
+    ``<stem>_d*.jpg`` (degraded variants) found in renders — so one
+    system ``<stem>-bekern.txt`` yields 1 clean + N degraded pairs
+    (``include_degraded=False`` restores clean-only pairing). Stems in
+    ``quarantine.txt`` or matching ``exclude`` are skipped before
+    pairing. Sorted by bekern stem, clean first then degraded.
+    """
     renders = Path(renders)
     targets = Path(targets)
     quar = set()
@@ -43,17 +56,18 @@ def list_pairs(renders, targets, exclude=()):
         quar = {ln.strip() for ln in qf.read_text(encoding='utf-8').split()
                 if ln.strip()}
     pairs = []
-    for png in sorted(renders.glob('ds*-*.png')):
-        base = png.stem
-        stem, _, page = base.rpartition('-')
-        if not page.isdigit():
+    for bek in sorted(targets.glob('*-bekern.txt')):
+        stem = bek.name[:-len('-bekern.txt')]
+        if any(s in stem for s in exclude):
             continue
-        if any(s in base for s in exclude):
+        if stem in quar:
             continue
-        bek = targets / ('%s-%s-bekern.txt' % (stem, page))
-        if base in quar or not bek.exists():
-            continue
-        pairs.append((str(png), str(bek), base))
+        clean = renders / (stem + '.png')
+        if clean.exists():
+            pairs.append((str(clean), str(bek), stem))
+        if include_degraded:
+            for dj in sorted(renders.glob(stem + '_d*.jpg')):
+                pairs.append((str(dj), str(bek), stem))
     return pairs
 
 
@@ -82,14 +96,15 @@ def filter_pages(pairs, substrings=None, exact_file=None):
 
 META_KEYS = ('vocab', 'pages', 'height', 'lr', 'seed', 'exclude',
              'shuffle', 'no_amp', 'accum', 'init_from', 'trunk_lr_mult',
-             'warmup', 'cosine', 'sample_p', 'pages_file')
+             'warmup', 'cosine', 'sample_p', 'pages_file', 'batch_size',
+             'pretrained')
 
 # Exact fingerprint enforced on --resume (T0.2): every key here must
 # match meta.json, else the run is refused with a pointer to
 # --init-from in a fresh --out dir.
 RESUME_KEYS = ('vocab', 'pages', 'height', 'lr', 'seed', 'exclude',
                'shuffle', 'no_amp', 'accum', 'trunk_lr_mult', 'warmup',
-               'cosine', 'sample_p')
+               'cosine', 'sample_p', 'batch_size', 'pretrained')
 
 _LOCK_HELD = []
 
@@ -227,6 +242,8 @@ def build_meta(args, pairs):
         'init_from': args.init_from, 'trunk_lr_mult': args.trunk_lr_mult,
         'warmup': args.warmup, 'cosine': args.cosine,
         'sample_p': args.sample_p, 'pages_file': args.pages_file,
+        'batch_size': getattr(args, 'batch_size', 8),
+        'pretrained': getattr(args, 'pretrained', False),
     }
 
 
@@ -291,8 +308,60 @@ def load_image(path, height):
     return px.permute(2, 0, 1).sub_(mean).div_(std)
 
 
+# Standardized ImageNet value of pure-white paper, the fill for width
+# padding in collate(): (1 - mean) / std per channel, i.e. the +2.2 to
+# +2.6 sigma background the trunk reads as blank paper (real page paper
+# sits nearby at ~+1.9 sigma).
+WHITE = torch.tensor([(1 - 0.485) / 0.229, (1 - 0.456) / 0.224,
+                      (1 - 0.406) / 0.225]).view(3, 1, 1)
+
+
+def _mem_width_aniso(w):
+    """Encoder output width for input width ``w`` (v2 anisotropic trunk).
+
+    Width path: stem k4/s4 (no pad) -> /2 -> /2 -> s1 (right pad keeps):
+    ``((w // 4) // 2) // 2`` (exact conv arithmetic; ``w // 16`` when
+    ``w`` is a multiple of 16). Height is exact at ``H // 8``.
+    """
+    return ((w // 4) // 2) // 2
+
+
 def collate(batch, height):
-    imgs = torch.stack([load_image(p, height) for p, _, _ in batch])
+    """Batch variable-width strips: pad widths, pad targets, mask memory.
+
+    Images are padded on the right to the batch ``W_max`` (rounded up to
+    a multiple of 16 so the /16 encoder stays exact) with the
+    standardized white-paper value; targets are padded with
+    ``data.PAD_ID`` (every target still ends with EOS first, so the
+    model observes a stop signal). Returns ``(imgs, tgt, key_mask)``
+    where ``key_mask`` is None when all widths match, else a bool
+    ``[B, H_mem * W_mem]`` memory_key_padding_mask (True = ignore) for
+    the decoder's cross-attention over padded memory columns.
+    """
+    pages = [load_image(p, height) for p, _, _ in batch]
+    widths = [pg.shape[2] for pg in pages]
+    w_max = max(widths)
+    # Round up to a multiple of 16: keeps every item's feature width
+    # exact under the /16 horizontal stride (see _mem_width_aniso).
+    w_pad = (w_max + 15) // 16 * 16
+    if w_pad == min(widths):
+        imgs = torch.stack(pages)
+        key_mask = None
+    else:
+        white = WHITE.expand(3, height, w_pad).clone()
+        imgs = torch.stack([
+            torch.cat([pg, white[:, :, :w_pad - w]], dim=2)
+            if w < w_pad else pg for pg, w in zip(pages, widths)])
+        h_mem = height // 8
+        w_mem = _mem_width_aniso(w_pad)
+        key_mask = torch.ones(len(pages), h_mem * w_mem, dtype=torch.bool)
+        for i, w in enumerate(widths):
+            valid = _mem_width_aniso(w)
+            # True = ignore: padded columns beyond the item's own
+            # feature width; every row shares the same valid columns.
+            pad_cols = torch.arange(w_mem) >= valid
+            key_mask[i] = (pad_cols.unsqueeze(0).expand(h_mem, w_mem)
+                           .reshape(-1))
     # Every target ends with EOS: without it the model never observes a
     # stop signal and greedy decoding always runs to max_len.
     ids = [data.encode(data.load_bekern(b)) + [data.EOS_ID]
@@ -301,7 +370,7 @@ def collate(batch, height):
     tgt = torch.full((len(ids), n), data.PAD_ID, dtype=torch.long)
     for i, x in enumerate(ids):
         tgt[i, :len(x)] = torch.tensor(x, dtype=torch.long)
-    return imgs, tgt
+    return imgs, tgt, key_mask
 
 
 def build_optimizer(net, lr, trunk_mult=1.0, warmup=0, cosine=False,
@@ -410,7 +479,13 @@ def main():
                          'on --resume')
     ap.add_argument('--steps', type=int, default=500)
     ap.add_argument('--eval-every', type=int, default=100)
-    ap.add_argument('--height', type=int, default=1024)
+    ap.add_argument('--height', type=int, default=256)
+    ap.add_argument('--batch-size', type=int, default=8,
+                    help='true mini-batch over pair order (1 = legacy '
+                         'one-pair-per-step; system strips default 8)')
+    ap.add_argument('--pretrained', action='store_true',
+                    help='init the trunk from timm ConvNeXt-Tiny weights '
+                         'with the anisotropic 8x16 encoder (MvdNet v2)')
     ap.add_argument('--lr', type=float, default=3e-4)
     ap.add_argument('--no-amp', action='store_true',
                     help='disable fp16 autocast (full fp32). Use after an '
@@ -464,7 +539,12 @@ def main():
         random.Random(args.seed).shuffle(pairs)
     print('pairs:', len(pairs))
 
-    net = model.MvdNet(vocab=len(data.VOCAB) + 3).to(device)
+    if args.pretrained:
+        net = model.MvdNet(vocab=len(data.VOCAB) + 3, anisotropic=True,
+                           pretrained=True).to(device)
+        print('MvdNet v2: anisotropic 8x16 encoder + timm pretrained trunk')
+    else:
+        net = model.MvdNet(vocab=len(data.VOCAB) + 3).to(device)
     K0 = max(1, args.accum)
     total_updates = (args.steps // K0 + 2 * (args.steps //
                      max(1, args.eval_every) + 1) + 2)
@@ -560,12 +640,23 @@ def main():
         if sched is not None:
             sched.step()
 
+    B = max(1, args.batch_size)
+    nb = (n + B - 1) // B
+    if B > 1:
+        print('batch-size %d: %d batches/epoch over %d pairs'
+              % (B, nb, n))
     for step in range(start, args.steps + 1):
-        batch = [pairs[(step - 1) % n]]
-        imgs, tgt = collate(batch, args.height)
+        # Fixed step->batch map (epoch cycles over contiguous slices),
+        # so --resume lands on the identical batch for a given step.
+        b0 = ((step - 1) % nb) * B
+        batch = pairs[b0:b0 + B]
+        imgs, tgt, key_mask = collate(batch, args.height)
         imgs, tgt = imgs.to(device), tgt.to(device)
+        if key_mask is not None:
+            key_mask = key_mask.to(device)
         with torch.amp.autocast('cuda', enabled=amp):
-            loss = net.loss(imgs, tgt, sample_p=args.sample_p) / K
+            loss = net.loss(imgs, tgt, sample_p=args.sample_p,
+                            mem_mask=key_mask) / K
         scaler.scale(loss).backward()
         pending += 1
         if pending >= K:
@@ -583,7 +674,7 @@ def main():
             # eval TER incomparable across steps.
             net.eval()
             with torch.no_grad():
-                eimgs, etgt = collate([pairs[0]], args.height)
+                eimgs, etgt, _ = collate([pairs[0]], args.height)
                 eimgs = eimgs.to(device)
                 # Encoder-collapse guard (epoch 2: mem went constant
                 # across pages while loss kept falling). Two probe

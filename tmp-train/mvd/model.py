@@ -283,18 +283,23 @@ class MvdNet(nn.Module):
         seq = proj.permute(0, 2, 3, 1).reshape(b, h * w, d) + pos.reshape(1, h * w, d)
         return seq
 
-    def forward(self, images, tgt_in):
-        """Logits [B, T, V], one per input position (causal)."""
+    def forward(self, images, tgt_in, mem_mask=None):
+        """Logits [B, T, V], one per input position (causal).
+
+        ``mem_mask`` is an optional bool [B, S] memory_key_padding_mask
+        (True = ignore) for batches with width-padded images.
+        """
         mem = self.encode(images)
         n = tgt_in.shape[1]
         emb = self.tok_emb(tgt_in) + _sinusoidal_1d(
             n, self.d_model, tgt_in.device)[None]
         mask = nn.Transformer.generate_square_subsequent_mask(
             n, device=tgt_in.device)
-        h = self.decoder(emb, mem, tgt_mask=mask)
+        h = self.decoder(emb, mem, tgt_mask=mask,
+                         memory_key_padding_mask=mem_mask)
         return self.out(h)
 
-    def loss(self, images, tgt, sample_p=0.0):
+    def loss(self, images, tgt, sample_p=0.0, mem_mask=None):
         """NLL with optional two-pass scheduled sampling.
 
         sample_p=0 (default) is pure teacher-forcing: input
@@ -309,12 +314,12 @@ class MvdNet(nn.Module):
         bos = torch.full_like(tgt[:, :1], self.bos_id)
         inp = torch.cat([bos, tgt[:, :-1]], dim=1)
         if sample_p <= 0.0:
-            logits = self(images, inp)
+            logits = self(images, inp, mem_mask)
             return nn.functional.cross_entropy(
                 logits.reshape(-1, self.vocab), tgt.reshape(-1),
                 ignore_index=self.pad_id)
         with torch.no_grad():
-            probe = self(images, inp)
+            probe = self(images, inp, mem_mask)
             pred = probe.argmax(-1)
             keep = (torch.rand_like(inp.float()) >= sample_p)
             keep[:, 0] = True  # BOS always teacher
@@ -323,7 +328,7 @@ class MvdNet(nn.Module):
             keep = keep | (prev == self.pad_id)
             keep = keep | (pred == self.pad_id) | (pred == self.bos_id)
             mixed = torch.where(keep, inp, pred)
-        logits = self(images, mixed)
+        logits = self(images, mixed, mem_mask)
         return nn.functional.cross_entropy(
             logits.reshape(-1, self.vocab), tgt.reshape(-1),
             ignore_index=self.pad_id)
