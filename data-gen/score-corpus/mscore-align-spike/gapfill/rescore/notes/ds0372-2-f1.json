@@ -1,0 +1,9 @@
+{
+  "empty_ref": true,
+  "exact_match": 0.0,
+  "hyp_empty": false,
+  "ref_len": 0,
+  "hyp_len": 3,
+  "reference_sha256": "536a629873c85993e7c5d3b0d35586a08e139818ea471429916bf4b7be69c474",
+  "hypothesis_sha256": "2e65e6f46e00f571f36d4b454c8d9932d2f645a5f465473ad5ead7bcd3b021c0"
+}

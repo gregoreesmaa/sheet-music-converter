@@ -1,0 +1,15 @@
+{
+  "source_file": "sample02.mscx",
+  "format": "mscx",
+  "renderer": "musescore",
+  "font": null,
+  "text_font": "Times New Roman",
+  "image": "sample02_TimesNewRoman.png",
+  "pages": ["sample02_TimesNewRoman-1.png", "sample02_TimesNewRoman-2.png", "sample02_TimesNewRoman-3.png", "sample02_TimesNewRoman-4.png"],
+  "musicxml": "sample02_TimesNewRoman.musicxml",
+  "image_width": 1000,
+  "image_height": 700,
+  "note_count": 436,
+  "symbols": [],
+  "warnings": []
+}

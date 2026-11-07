@@ -1,0 +1,15 @@
+{
+  "source_file": "ds0002lay_A.mscx",
+  "format": "mscx",
+  "renderer": "musescore-batch",
+  "font": null,
+  "text_font": null,
+  "image": "ds0002lay_A.png",
+  "pages": ["ds0002lay_A-1.png", "ds0002lay_A-2.png", "ds0002lay_A-3.png", "ds0002lay_A-4.png", "ds0002lay_A-5.png", "ds0002lay_A-6.png", "ds0002lay_A-7.png", "ds0002lay_A-8.png"],
+  "musicxml": "ds0002lay_A.musicxml",
+  "image_width": 1000,
+  "image_height": 700,
+  "note_count": 1608,
+  "symbols": [],
+  "warnings": []
+}

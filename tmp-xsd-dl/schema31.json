@@ -1,0 +1,466 @@
+[
+  {
+    "name": "attributes.mod",
+    "path": "schema/attributes.mod",
+    "sha": "6af9c0004568f68c19cdd4b2bf2d1c51b2ffb8b9",
+    "size": 20238,
+    "url": "https://api.github.com/repos/w3c-cg/musicxml/contents/schema/attributes.mod?ref=v3.1",
+    "html_url": "https://github.com/w3c-cg/musicxml/blob/v3.1/schema/attributes.mod",
+    "git_url": "https://api.github.com/repos/w3c-cg/musicxml/git/blobs/6af9c0004568f68c19cdd4b2bf2d1c51b2ffb8b9",
+    "download_url": "https://raw.githubusercontent.com/w3c-cg/musicxml/v3.1/schema/attributes.mod",
+    "type": "file",
+    "_links": {
+      "self": "https://api.github.com/repos/w3c-cg/musicxml/contents/schema/attributes.mod?ref=v3.1",
+      "git": "https://api.github.com/repos/w3c-cg/musicxml/git/blobs/6af9c0004568f68c19cdd4b2bf2d1c51b2ffb8b9",
+      "html": "https://github.com/w3c-cg/musicxml/blob/v3.1/schema/attributes.mod"
+    }
+  },
+  {
+    "name": "barline.mod",
+    "path": "schema/barline.mod",
+    "sha": "1fdf8ecb81dcccda348973c243f2576b8a8212a7",
+    "size": 4943,
+    "url": "https://api.github.com/repos/w3c-cg/musicxml/contents/schema/barline.mod?ref=v3.1",
+    "html_url": "https://github.com/w3c-cg/musicxml/blob/v3.1/schema/barline.mod",
+    "git_url": "https://api.github.com/repos/w3c-cg/musicxml/git/blobs/1fdf8ecb81dcccda348973c243f2576b8a8212a7",
+    "download_url": "https://raw.githubusercontent.com/w3c-cg/musicxml/v3.1/schema/barline.mod",
+    "type": "file",
+    "_links": {
+      "self": "https://api.github.com/repos/w3c-cg/musicxml/contents/schema/barline.mod?ref=v3.1",
+      "git": "https://api.github.com/repos/w3c-cg/musicxml/git/blobs/1fdf8ecb81dcccda348973c243f2576b8a8212a7",
+      "html": "https://github.com/w3c-cg/musicxml/blob/v3.1/schema/barline.mod"
+    }
+  },
+  {
+    "name": "common.mod",
+    "path": "schema/common.mod",
+    "sha": "89456e8b237f5f85fe76137fed9b78e3a5e40b00",
+    "size": 37932,
+    "url": "https://api.github.com/repos/w3c-cg/musicxml/contents/schema/common.mod?ref=v3.1",
+    "html_url": "https://github.com/w3c-cg/musicxml/blob/v3.1/schema/common.mod",
+    "git_url": "https://api.github.com/repos/w3c-cg/musicxml/git/blobs/89456e8b237f5f85fe76137fed9b78e3a5e40b00",
+    "download_url": "https://raw.githubusercontent.com/w3c-cg/musicxml/v3.1/schema/common.mod",
+    "type": "file",
+    "_links": {
+      "self": "https://api.github.com/repos/w3c-cg/musicxml/contents/schema/common.mod?ref=v3.1",
+      "git": "https://api.github.com/repos/w3c-cg/musicxml/git/blobs/89456e8b237f5f85fe76137fed9b78e3a5e40b00",
+      "html": "https://github.com/w3c-cg/musicxml/blob/v3.1/schema/common.mod"
+    }
+  },
+  {
+    "name": "container.dtd",
+    "path": "schema/container.dtd",
+    "sha": "718923795d4cf3c73377862f2a13413c3a1d5cb5",
+    "size": 5313,
+    "url": "https://api.github.com/repos/w3c-cg/musicxml/contents/schema/container.dtd?ref=v3.1",
+    "html_url": "https://github.com/w3c-cg/musicxml/blob/v3.1/schema/container.dtd",
+    "git_url": "https://api.github.com/repos/w3c-cg/musicxml/git/blobs/718923795d4cf3c73377862f2a13413c3a1d5cb5",
+    "download_url": "https://raw.githubusercontent.com/w3c-cg/musicxml/v3.1/schema/container.dtd",
+    "type": "file",
+    "_links": {
+      "self": "https://api.github.com/repos/w3c-cg/musicxml/contents/schema/container.dtd?ref=v3.1",
+      "git": "https://api.github.com/repos/w3c-cg/musicxml/git/blobs/718923795d4cf3c73377862f2a13413c3a1d5cb5",
+      "html": "https://github.com/w3c-cg/musicxml/blob/v3.1/schema/container.dtd"
+    }
+  },
+  {
+    "name": "direction.mod",
+    "path": "schema/direction.mod",
+    "sha": "7a18c5e6f134dd94c18c6bb4d8e98293869b213c",
+    "size": 41960,
+    "url": "https://api.github.com/repos/w3c-cg/musicxml/contents/schema/direction.mod?ref=v3.1",
+    "html_url": "https://github.com/w3c-cg/musicxml/blob/v3.1/schema/direction.mod",
+    "git_url": "https://api.github.com/repos/w3c-cg/musicxml/git/blobs/7a18c5e6f134dd94c18c6bb4d8e98293869b213c",
+    "download_url": "https://raw.githubusercontent.com/w3c-cg/musicxml/v3.1/schema/direction.mod",
+    "type": "file",
+    "_links": {
+      "self": "https://api.github.com/repos/w3c-cg/musicxml/contents/schema/direction.mod?ref=v3.1",
+      "git": "https://api.github.com/repos/w3c-cg/musicxml/git/blobs/7a18c5e6f134dd94c18c6bb4d8e98293869b213c",
+      "html": "https://github.com/w3c-cg/musicxml/blob/v3.1/schema/direction.mod"
+    }
+  },
+  {
+    "name": "identity.mod",
+    "path": "schema/identity.mod",
+    "sha": "944772c7a8f99fde6cb23e0a8d6bf9bca2b42236",
+    "size": 4097,
+    "url": "https://api.github.com/repos/w3c-cg/musicxml/contents/schema/identity.mod?ref=v3.1",
+    "html_url": "https://github.com/w3c-cg/musicxml/blob/v3.1/schema/identity.mod",
+    "git_url": "https://api.github.com/repos/w3c-cg/musicxml/git/blobs/944772c7a8f99fde6cb23e0a8d6bf9bca2b42236",
+    "download_url": "https://raw.githubusercontent.com/w3c-cg/musicxml/v3.1/schema/identity.mod",
+    "type": "file",
+    "_links": {
+      "self": "https://api.github.com/repos/w3c-cg/musicxml/contents/schema/identity.mod?ref=v3.1",
+      "git": "https://api.github.com/repos/w3c-cg/musicxml/git/blobs/944772c7a8f99fde6cb23e0a8d6bf9bca2b42236",
+      "html": "https://github.com/w3c-cg/musicxml/blob/v3.1/schema/identity.mod"
+    }
+  },
+  {
+    "name": "isolat1.ent",
+    "path": "schema/isolat1.ent",
+    "sha": "381bd0900ac95639c5218126506692e79283378e",
+    "size": 6244,
+    "url": "https://api.github.com/repos/w3c-cg/musicxml/contents/schema/isolat1.ent?ref=v3.1",
+    "html_url": "https://github.com/w3c-cg/musicxml/blob/v3.1/schema/isolat1.ent",
+    "git_url": "https://api.github.com/repos/w3c-cg/musicxml/git/blobs/381bd0900ac95639c5218126506692e79283378e",
+    "download_url": "https://raw.githubusercontent.com/w3c-cg/musicxml/v3.1/schema/isolat1.ent",
+    "type": "file",
+    "_links": {
+      "self": "https://api.github.com/repos/w3c-cg/musicxml/contents/schema/isolat1.ent?ref=v3.1",
+      "git": "https://api.github.com/repos/w3c-cg/musicxml/git/blobs/381bd0900ac95639c5218126506692e79283378e",
+      "html": "https://github.com/w3c-cg/musicxml/blob/v3.1/schema/isolat1.ent"
+    }
+  },
+  {
+    "name": "isolat2.ent",
+    "path": "schema/isolat2.ent",
+    "sha": "5978991f1059f3f613a850bc566b99bdfc4c409b",
+    "size": 11234,
+    "url": "https://api.github.com/repos/w3c-cg/musicxml/contents/schema/isolat2.ent?ref=v3.1",
+    "html_url": "https://github.com/w3c-cg/musicxml/blob/v3.1/schema/isolat2.ent",
+    "git_url": "https://api.github.com/repos/w3c-cg/musicxml/git/blobs/5978991f1059f3f613a850bc566b99bdfc4c409b",
+    "download_url": "https://raw.githubusercontent.com/w3c-cg/musicxml/v3.1/schema/isolat2.ent",
+    "type": "file",
+    "_links": {
+      "self": "https://api.github.com/repos/w3c-cg/musicxml/contents/schema/isolat2.ent?ref=v3.1",
+      "git": "https://api.github.com/repos/w3c-cg/musicxml/git/blobs/5978991f1059f3f613a850bc566b99bdfc4c409b",
+      "html": "https://github.com/w3c-cg/musicxml/blob/v3.1/schema/isolat2.ent"
+    }
+  },
+  {
+    "name": "layout.mod",
+    "path": "schema/layout.mod",
+    "sha": "80df2130f140c4c9bf59497dad874b11e4abb0f7",
+    "size": 10266,
+    "url": "https://api.github.com/repos/w3c-cg/musicxml/contents/schema/layout.mod?ref=v3.1",
+    "html_url": "https://github.com/w3c-cg/musicxml/blob/v3.1/schema/layout.mod",
+    "git_url": "https://api.github.com/repos/w3c-cg/musicxml/git/blobs/80df2130f140c4c9bf59497dad874b11e4abb0f7",
+    "download_url": "https://raw.githubusercontent.com/w3c-cg/musicxml/v3.1/schema/layout.mod",
+    "type": "file",
+    "_links": {
+      "self": "https://api.github.com/repos/w3c-cg/musicxml/contents/schema/layout.mod?ref=v3.1",
+      "git": "https://api.github.com/repos/w3c-cg/musicxml/git/blobs/80df2130f140c4c9bf59497dad874b11e4abb0f7",
+      "html": "https://github.com/w3c-cg/musicxml/blob/v3.1/schema/layout.mod"
+    }
+  },
+  {
+    "name": "link.mod",
+    "path": "schema/link.mod",
+    "sha": "fdc94e5f341a1cd2eb28fb82811aff19366610b9",
+    "size": 2833,
+    "url": "https://api.github.com/repos/w3c-cg/musicxml/contents/schema/link.mod?ref=v3.1",
+    "html_url": "https://github.com/w3c-cg/musicxml/blob/v3.1/schema/link.mod",
+    "git_url": "https://api.github.com/repos/w3c-cg/musicxml/git/blobs/fdc94e5f341a1cd2eb28fb82811aff19366610b9",
+    "download_url": "https://raw.githubusercontent.com/w3c-cg/musicxml/v3.1/schema/link.mod",
+    "type": "file",
+    "_links": {
+      "self": "https://api.github.com/repos/w3c-cg/musicxml/contents/schema/link.mod?ref=v3.1",
+      "git": "https://api.github.com/repos/w3c-cg/musicxml/git/blobs/fdc94e5f341a1cd2eb28fb82811aff19366610b9",
+      "html": "https://github.com/w3c-cg/musicxml/blob/v3.1/schema/link.mod"
+    }
+  },
+  {
+    "name": "midixml.dtd",
+    "path": "schema/midixml.dtd",
+    "sha": "f56bab788ad17fd45f409e0018e7a6c54f63630f",
+    "size": 6609,
+    "url": "https://api.github.com/repos/w3c-cg/musicxml/contents/schema/midixml.dtd?ref=v3.1",
+    "html_url": "https://github.com/w3c-cg/musicxml/blob/v3.1/schema/midixml.dtd",
+    "git_url": "https://api.github.com/repos/w3c-cg/musicxml/git/blobs/f56bab788ad17fd45f409e0018e7a6c54f63630f",
+    "download_url": "https://raw.githubusercontent.com/w3c-cg/musicxml/v3.1/schema/midixml.dtd",
+    "type": "file",
+    "_links": {
+      "self": "https://api.github.com/repos/w3c-cg/musicxml/contents/schema/midixml.dtd?ref=v3.1",
+      "git": "https://api.github.com/repos/w3c-cg/musicxml/git/blobs/f56bab788ad17fd45f409e0018e7a6c54f63630f",
+      "html": "https://github.com/w3c-cg/musicxml/blob/v3.1/schema/midixml.dtd"
+    }
+  },
+  {
+    "name": "midixml.xsl",
+    "path": "schema/midixml.xsl",
+    "sha": "7814e24791fad941880612631f4d1d61d7b12f23",
+    "size": 1427,
+    "url": "https://api.github.com/repos/w3c-cg/musicxml/contents/schema/midixml.xsl?ref=v3.1",
+    "html_url": "https://github.com/w3c-cg/musicxml/blob/v3.1/schema/midixml.xsl",
+    "git_url": "https://api.github.com/repos/w3c-cg/musicxml/git/blobs/7814e24791fad941880612631f4d1d61d7b12f23",
+    "download_url": "https://raw.githubusercontent.com/w3c-cg/musicxml/v3.1/schema/midixml.xsl",
+    "type": "file",
+    "_links": {
+      "self": "https://api.github.com/repos/w3c-cg/musicxml/contents/schema/midixml.xsl?ref=v3.1",
+      "git": "https://api.github.com/repos/w3c-cg/musicxml/git/blobs/7814e24791fad941880612631f4d1d61d7b12f23",
+      "html": "https://github.com/w3c-cg/musicxml/blob/v3.1/schema/midixml.xsl"
+    }
+  },
+  {
+    "name": "musicxml.xsd",
+    "path": "schema/musicxml.xsd",
+    "sha": "a331a03020a1f5a61620596f09b2514e4bb3fd16",
+    "size": 335762,
+    "url": "https://api.github.com/repos/w3c-cg/musicxml/contents/schema/musicxml.xsd?ref=v3.1",
+    "html_url": "https://github.com/w3c-cg/musicxml/blob/v3.1/schema/musicxml.xsd",
+    "git_url": "https://api.github.com/repos/w3c-cg/musicxml/git/blobs/a331a03020a1f5a61620596f09b2514e4bb3fd16",
+    "download_url": "https://raw.githubusercontent.com/w3c-cg/musicxml/v3.1/schema/musicxml.xsd",
+    "type": "file",
+    "_links": {
+      "self": "https://api.github.com/repos/w3c-cg/musicxml/contents/schema/musicxml.xsd?ref=v3.1",
+      "git": "https://api.github.com/repos/w3c-cg/musicxml/git/blobs/a331a03020a1f5a61620596f09b2514e4bb3fd16",
+      "html": "https://github.com/w3c-cg/musicxml/blob/v3.1/schema/musicxml.xsd"
+    }
+  },
+  {
+    "name": "note.mod",
+    "path": "schema/note.mod",
+    "sha": "3dd8bb89433fe01b408bdea6aad967077c0a1753",
+    "size": 51384,
+    "url": "https://api.github.com/repos/w3c-cg/musicxml/contents/schema/note.mod?ref=v3.1",
+    "html_url": "https://github.com/w3c-cg/musicxml/blob/v3.1/schema/note.mod",
+    "git_url": "https://api.github.com/repos/w3c-cg/musicxml/git/blobs/3dd8bb89433fe01b408bdea6aad967077c0a1753",
+    "download_url": "https://raw.githubusercontent.com/w3c-cg/musicxml/v3.1/schema/note.mod",
+    "type": "file",
+    "_links": {
+      "self": "https://api.github.com/repos/w3c-cg/musicxml/contents/schema/note.mod?ref=v3.1",
+      "git": "https://api.github.com/repos/w3c-cg/musicxml/git/blobs/3dd8bb89433fe01b408bdea6aad967077c0a1753",
+      "html": "https://github.com/w3c-cg/musicxml/blob/v3.1/schema/note.mod"
+    }
+  },
+  {
+    "name": "opus.dtd",
+    "path": "schema/opus.dtd",
+    "sha": "0bc2e01a48ea1358418cd577b5dd9217833d7a01",
+    "size": 2548,
+    "url": "https://api.github.com/repos/w3c-cg/musicxml/contents/schema/opus.dtd?ref=v3.1",
+    "html_url": "https://github.com/w3c-cg/musicxml/blob/v3.1/schema/opus.dtd",
+    "git_url": "https://api.github.com/repos/w3c-cg/musicxml/git/blobs/0bc2e01a48ea1358418cd577b5dd9217833d7a01",
+    "download_url": "https://raw.githubusercontent.com/w3c-cg/musicxml/v3.1/schema/opus.dtd",
+    "type": "file",
+    "_links": {
+      "self": "https://api.github.com/repos/w3c-cg/musicxml/contents/schema/opus.dtd?ref=v3.1",
+      "git": "https://api.github.com/repos/w3c-cg/musicxml/git/blobs/0bc2e01a48ea1358418cd577b5dd9217833d7a01",
+      "html": "https://github.com/w3c-cg/musicxml/blob/v3.1/schema/opus.dtd"
+    }
+  },
+  {
+    "name": "opus.xsd",
+    "path": "schema/opus.xsd",
+    "sha": "fabb82ac52fc6a7d2dbfe1708e46e208863f83e1",
+    "size": 5854,
+    "url": "https://api.github.com/repos/w3c-cg/musicxml/contents/schema/opus.xsd?ref=v3.1",
+    "html_url": "https://github.com/w3c-cg/musicxml/blob/v3.1/schema/opus.xsd",
+    "git_url": "https://api.github.com/repos/w3c-cg/musicxml/git/blobs/fabb82ac52fc6a7d2dbfe1708e46e208863f83e1",
+    "download_url": "https://raw.githubusercontent.com/w3c-cg/musicxml/v3.1/schema/opus.xsd",
+    "type": "file",
+    "_links": {
+      "self": "https://api.github.com/repos/w3c-cg/musicxml/contents/schema/opus.xsd?ref=v3.1",
+      "git": "https://api.github.com/repos/w3c-cg/musicxml/git/blobs/fabb82ac52fc6a7d2dbfe1708e46e208863f83e1",
+      "html": "https://github.com/w3c-cg/musicxml/blob/v3.1/schema/opus.xsd"
+    }
+  },
+  {
+    "name": "parttime.xsl",
+    "path": "schema/parttime.xsl",
+    "sha": "b7acd8ef320008000604be934b624fcaddf31efc",
+    "size": 5774,
+    "url": "https://api.github.com/repos/w3c-cg/musicxml/contents/schema/parttime.xsl?ref=v3.1",
+    "html_url": "https://github.com/w3c-cg/musicxml/blob/v3.1/schema/parttime.xsl",
+    "git_url": "https://api.github.com/repos/w3c-cg/musicxml/git/blobs/b7acd8ef320008000604be934b624fcaddf31efc",
+    "download_url": "https://raw.githubusercontent.com/w3c-cg/musicxml/v3.1/schema/parttime.xsl",
+    "type": "file",
+    "_links": {
+      "self": "https://api.github.com/repos/w3c-cg/musicxml/contents/schema/parttime.xsl?ref=v3.1",
+      "git": "https://api.github.com/repos/w3c-cg/musicxml/git/blobs/b7acd8ef320008000604be934b624fcaddf31efc",
+      "html": "https://github.com/w3c-cg/musicxml/blob/v3.1/schema/parttime.xsl"
+    }
+  },
+  {
+    "name": "partwise.dtd",
+    "path": "schema/partwise.dtd",
+    "sha": "5b45a2596035ebbf6e28df2080beb04b0f6acc34",
+    "size": 4239,
+    "url": "https://api.github.com/repos/w3c-cg/musicxml/contents/schema/partwise.dtd?ref=v3.1",
+    "html_url": "https://github.com/w3c-cg/musicxml/blob/v3.1/schema/partwise.dtd",
+    "git_url": "https://api.github.com/repos/w3c-cg/musicxml/git/blobs/5b45a2596035ebbf6e28df2080beb04b0f6acc34",
+    "download_url": "https://raw.githubusercontent.com/w3c-cg/musicxml/v3.1/schema/partwise.dtd",
+    "type": "file",
+    "_links": {
+      "self": "https://api.github.com/repos/w3c-cg/musicxml/contents/schema/partwise.dtd?ref=v3.1",
+      "git": "https://api.github.com/repos/w3c-cg/musicxml/git/blobs/5b45a2596035ebbf6e28df2080beb04b0f6acc34",
+      "html": "https://github.com/w3c-cg/musicxml/blob/v3.1/schema/partwise.dtd"
+    }
+  },
+  {
+    "name": "score.mod",
+    "path": "schema/score.mod",
+    "sha": "d28f871a4e7c229e537a29b599899b44a569e86c",
+    "size": 15476,
+    "url": "https://api.github.com/repos/w3c-cg/musicxml/contents/schema/score.mod?ref=v3.1",
+    "html_url": "https://github.com/w3c-cg/musicxml/blob/v3.1/schema/score.mod",
+    "git_url": "https://api.github.com/repos/w3c-cg/musicxml/git/blobs/d28f871a4e7c229e537a29b599899b44a569e86c",
+    "download_url": "https://raw.githubusercontent.com/w3c-cg/musicxml/v3.1/schema/score.mod",
+    "type": "file",
+    "_links": {
+      "self": "https://api.github.com/repos/w3c-cg/musicxml/contents/schema/score.mod?ref=v3.1",
+      "git": "https://api.github.com/repos/w3c-cg/musicxml/git/blobs/d28f871a4e7c229e537a29b599899b44a569e86c",
+      "html": "https://github.com/w3c-cg/musicxml/blob/v3.1/schema/score.mod"
+    }
+  },
+  {
+    "name": "sounds.dtd",
+    "path": "schema/sounds.dtd",
+    "sha": "4360cb1009f3dec964790f9d209428d409daed1d",
+    "size": 3044,
+    "url": "https://api.github.com/repos/w3c-cg/musicxml/contents/schema/sounds.dtd?ref=v3.1",
+    "html_url": "https://github.com/w3c-cg/musicxml/blob/v3.1/schema/sounds.dtd",
+    "git_url": "https://api.github.com/repos/w3c-cg/musicxml/git/blobs/4360cb1009f3dec964790f9d209428d409daed1d",
+    "download_url": "https://raw.githubusercontent.com/w3c-cg/musicxml/v3.1/schema/sounds.dtd",
+    "type": "file",
+    "_links": {
+      "self": "https://api.github.com/repos/w3c-cg/musicxml/contents/schema/sounds.dtd?ref=v3.1",
+      "git": "https://api.github.com/repos/w3c-cg/musicxml/git/blobs/4360cb1009f3dec964790f9d209428d409daed1d",
+      "html": "https://github.com/w3c-cg/musicxml/blob/v3.1/schema/sounds.dtd"
+    }
+  },
+  {
+    "name": "sounds.xml",
+    "path": "schema/sounds.xml",
+    "sha": "3191870a529d38358257c4aa200b8b026c40be94",
+    "size": 33391,
+    "url": "https://api.github.com/repos/w3c-cg/musicxml/contents/schema/sounds.xml?ref=v3.1",
+    "html_url": "https://github.com/w3c-cg/musicxml/blob/v3.1/schema/sounds.xml",
+    "git_url": "https://api.github.com/repos/w3c-cg/musicxml/git/blobs/3191870a529d38358257c4aa200b8b026c40be94",
+    "download_url": "https://raw.githubusercontent.com/w3c-cg/musicxml/v3.1/schema/sounds.xml",
+    "type": "file",
+    "_links": {
+      "self": "https://api.github.com/repos/w3c-cg/musicxml/contents/schema/sounds.xml?ref=v3.1",
+      "git": "https://api.github.com/repos/w3c-cg/musicxml/git/blobs/3191870a529d38358257c4aa200b8b026c40be94",
+      "html": "https://github.com/w3c-cg/musicxml/blob/v3.1/schema/sounds.xml"
+    }
+  },
+  {
+    "name": "timepart.xsl",
+    "path": "schema/timepart.xsl",
+    "sha": "212ea4196f6935780555a46e99c09d84df3511d0",
+    "size": 6015,
+    "url": "https://api.github.com/repos/w3c-cg/musicxml/contents/schema/timepart.xsl?ref=v3.1",
+    "html_url": "https://github.com/w3c-cg/musicxml/blob/v3.1/schema/timepart.xsl",
+    "git_url": "https://api.github.com/repos/w3c-cg/musicxml/git/blobs/212ea4196f6935780555a46e99c09d84df3511d0",
+    "download_url": "https://raw.githubusercontent.com/w3c-cg/musicxml/v3.1/schema/timepart.xsl",
+    "type": "file",
+    "_links": {
+      "self": "https://api.github.com/repos/w3c-cg/musicxml/contents/schema/timepart.xsl?ref=v3.1",
+      "git": "https://api.github.com/repos/w3c-cg/musicxml/git/blobs/212ea4196f6935780555a46e99c09d84df3511d0",
+      "html": "https://github.com/w3c-cg/musicxml/blob/v3.1/schema/timepart.xsl"
+    }
+  },
+  {
+    "name": "timewise.dtd",
+    "path": "schema/timewise.dtd",
+    "sha": "6db8dfca81a920b9b5f2c89ebaeef7cae7891275",
+    "size": 4239,
+    "url": "https://api.github.com/repos/w3c-cg/musicxml/contents/schema/timewise.dtd?ref=v3.1",
+    "html_url": "https://github.com/w3c-cg/musicxml/blob/v3.1/schema/timewise.dtd",
+    "git_url": "https://api.github.com/repos/w3c-cg/musicxml/git/blobs/6db8dfca81a920b9b5f2c89ebaeef7cae7891275",
+    "download_url": "https://raw.githubusercontent.com/w3c-cg/musicxml/v3.1/schema/timewise.dtd",
+    "type": "file",
+    "_links": {
+      "self": "https://api.github.com/repos/w3c-cg/musicxml/contents/schema/timewise.dtd?ref=v3.1",
+      "git": "https://api.github.com/repos/w3c-cg/musicxml/git/blobs/6db8dfca81a920b9b5f2c89ebaeef7cae7891275",
+      "html": "https://github.com/w3c-cg/musicxml/blob/v3.1/schema/timewise.dtd"
+    }
+  },
+  {
+    "name": "to10.xsl",
+    "path": "schema/to10.xsl",
+    "sha": "aa7d651d09d13b281b28ca235dfd1dc7cc7c2afc",
+    "size": 6217,
+    "url": "https://api.github.com/repos/w3c-cg/musicxml/contents/schema/to10.xsl?ref=v3.1",
+    "html_url": "https://github.com/w3c-cg/musicxml/blob/v3.1/schema/to10.xsl",
+    "git_url": "https://api.github.com/repos/w3c-cg/musicxml/git/blobs/aa7d651d09d13b281b28ca235dfd1dc7cc7c2afc",
+    "download_url": "https://raw.githubusercontent.com/w3c-cg/musicxml/v3.1/schema/to10.xsl",
+    "type": "file",
+    "_links": {
+      "self": "https://api.github.com/repos/w3c-cg/musicxml/contents/schema/to10.xsl?ref=v3.1",
+      "git": "https://api.github.com/repos/w3c-cg/musicxml/git/blobs/aa7d651d09d13b281b28ca235dfd1dc7cc7c2afc",
+      "html": "https://github.com/w3c-cg/musicxml/blob/v3.1/schema/to10.xsl"
+    }
+  },
+  {
+    "name": "to11.xsl",
+    "path": "schema/to11.xsl",
+    "sha": "6fa63ae19a5f3f6c662fb6f02b52182db6a47847",
+    "size": 7121,
+    "url": "https://api.github.com/repos/w3c-cg/musicxml/contents/schema/to11.xsl?ref=v3.1",
+    "html_url": "https://github.com/w3c-cg/musicxml/blob/v3.1/schema/to11.xsl",
+    "git_url": "https://api.github.com/repos/w3c-cg/musicxml/git/blobs/6fa63ae19a5f3f6c662fb6f02b52182db6a47847",
+    "download_url": "https://raw.githubusercontent.com/w3c-cg/musicxml/v3.1/schema/to11.xsl",
+    "type": "file",
+    "_links": {
+      "self": "https://api.github.com/repos/w3c-cg/musicxml/contents/schema/to11.xsl?ref=v3.1",
+      "git": "https://api.github.com/repos/w3c-cg/musicxml/git/blobs/6fa63ae19a5f3f6c662fb6f02b52182db6a47847",
+      "html": "https://github.com/w3c-cg/musicxml/blob/v3.1/schema/to11.xsl"
+    }
+  },
+  {
+    "name": "to20.xsl",
+    "path": "schema/to20.xsl",
+    "sha": "cbcfd798b7270780d7668d9efcafa705368132bd",
+    "size": 10515,
+    "url": "https://api.github.com/repos/w3c-cg/musicxml/contents/schema/to20.xsl?ref=v3.1",
+    "html_url": "https://github.com/w3c-cg/musicxml/blob/v3.1/schema/to20.xsl",
+    "git_url": "https://api.github.com/repos/w3c-cg/musicxml/git/blobs/cbcfd798b7270780d7668d9efcafa705368132bd",
+    "download_url": "https://raw.githubusercontent.com/w3c-cg/musicxml/v3.1/schema/to20.xsl",
+    "type": "file",
+    "_links": {
+      "self": "https://api.github.com/repos/w3c-cg/musicxml/contents/schema/to20.xsl?ref=v3.1",
+      "git": "https://api.github.com/repos/w3c-cg/musicxml/git/blobs/cbcfd798b7270780d7668d9efcafa705368132bd",
+      "html": "https://github.com/w3c-cg/musicxml/blob/v3.1/schema/to20.xsl"
+    }
+  },
+  {
+    "name": "to30.xsl",
+    "path": "schema/to30.xsl",
+    "sha": "91ef174e43faf8f0719b345e6658737925842f81",
+    "size": 12636,
+    "url": "https://api.github.com/repos/w3c-cg/musicxml/contents/schema/to30.xsl?ref=v3.1",
+    "html_url": "https://github.com/w3c-cg/musicxml/blob/v3.1/schema/to30.xsl",
+    "git_url": "https://api.github.com/repos/w3c-cg/musicxml/git/blobs/91ef174e43faf8f0719b345e6658737925842f81",
+    "download_url": "https://raw.githubusercontent.com/w3c-cg/musicxml/v3.1/schema/to30.xsl",
+    "type": "file",
+    "_links": {
+      "self": "https://api.github.com/repos/w3c-cg/musicxml/contents/schema/to30.xsl?ref=v3.1",
+      "git": "https://api.github.com/repos/w3c-cg/musicxml/git/blobs/91ef174e43faf8f0719b345e6658737925842f81",
+      "html": "https://github.com/w3c-cg/musicxml/blob/v3.1/schema/to30.xsl"
+    }
+  },
+  {
+    "name": "xlink.xsd",
+    "path": "schema/xlink.xsd",
+    "sha": "110a8574f63893dbe433253507d66f2de811da37",
+    "size": 2280,
+    "url": "https://api.github.com/repos/w3c-cg/musicxml/contents/schema/xlink.xsd?ref=v3.1",
+    "html_url": "https://github.com/w3c-cg/musicxml/blob/v3.1/schema/xlink.xsd",
+    "git_url": "https://api.github.com/repos/w3c-cg/musicxml/git/blobs/110a8574f63893dbe433253507d66f2de811da37",
+    "download_url": "https://raw.githubusercontent.com/w3c-cg/musicxml/v3.1/schema/xlink.xsd",
+    "type": "file",
+    "_links": {
+      "self": "https://api.github.com/repos/w3c-cg/musicxml/contents/schema/xlink.xsd?ref=v3.1",
+      "git": "https://api.github.com/repos/w3c-cg/musicxml/git/blobs/110a8574f63893dbe433253507d66f2de811da37",
+      "html": "https://github.com/w3c-cg/musicxml/blob/v3.1/schema/xlink.xsd"
+    }
+  },
+  {
+    "name": "xml.xsd",
+    "path": "schema/xml.xsd",
+    "sha": "eeb9db56093d2382951cbcd1b61c2ccd9d674c92",
+    "size": 5695,
+    "url": "https://api.github.com/repos/w3c-cg/musicxml/contents/schema/xml.xsd?ref=v3.1",
+    "html_url": "https://github.com/w3c-cg/musicxml/blob/v3.1/schema/xml.xsd",
+    "git_url": "https://api.github.com/repos/w3c-cg/musicxml/git/blobs/eeb9db56093d2382951cbcd1b61c2ccd9d674c92",
+    "download_url": "https://raw.githubusercontent.com/w3c-cg/musicxml/v3.1/schema/xml.xsd",
+    "type": "file",
+    "_links": {
+      "self": "https://api.github.com/repos/w3c-cg/musicxml/contents/schema/xml.xsd?ref=v3.1",
+      "git": "https://api.github.com/repos/w3c-cg/musicxml/git/blobs/eeb9db56093d2382951cbcd1b61c2ccd9d674c92",
+      "html": "https://github.com/w3c-cg/musicxml/blob/v3.1/schema/xml.xsd"
+    }
+  }
+]

@@ -1,0 +1,15 @@
+{
+  "input": "ds0223-10_d2.png",
+  "model": "classical",
+  "width": 2439,
+  "height": 3200,
+  "threshold": 170,
+  "min_fill": 0.3,
+  "staff_space_px": 400.0,
+  "systems": [],
+  "counts": {
+    "lines": 2,
+    "staves": 0,
+    "systems": 0
+  }
+}

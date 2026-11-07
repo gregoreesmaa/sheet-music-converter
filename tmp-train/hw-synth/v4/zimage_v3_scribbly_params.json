@@ -1,0 +1,10 @@
+{
+  "route": "Z-Image-Turbo img2img over v3 hand-ink anchor",
+  "model": "Tongyi-MAI/Z-Image-Turbo",
+  "input": "v3/v3_scribbly.png",
+  "level": "scribbly",
+  "strength": 0.3,
+  "num_inference_steps": 8,
+  "seed": 1234,
+  "seconds": 7.9
+}

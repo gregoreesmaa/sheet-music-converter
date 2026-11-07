@@ -1,0 +1,52 @@
+[
+  {
+    "severity": "warning",
+    "code": "notes-unsorted",
+    "message": "part \"decoded\" note 8: onsets not in order (converter sorts)"
+  },
+  {
+    "severity": "warning",
+    "code": "notes-unsorted",
+    "message": "part \"decoded\" note 41: onsets not in order (converter sorts)"
+  },
+  {
+    "severity": "warning",
+    "code": "notes-unsorted",
+    "message": "part \"decoded\" note 52: onsets not in order (converter sorts)"
+  },
+  {
+    "severity": "warning",
+    "code": "notes-unsorted",
+    "message": "part \"decoded\" note 64: onsets not in order (converter sorts)"
+  },
+  {
+    "severity": "warning",
+    "code": "notes-unsorted",
+    "message": "part \"decoded\" note 76: onsets not in order (converter sorts)"
+  },
+  {
+    "severity": "warning",
+    "code": "notes-unsorted",
+    "message": "part \"decoded\" note 90: onsets not in order (converter sorts)"
+  },
+  {
+    "severity": "warning",
+    "code": "notes-unsorted",
+    "message": "part \"decoded\" note 100: onsets not in order (converter sorts)"
+  },
+  {
+    "severity": "warning",
+    "code": "notes-unsorted",
+    "message": "part \"decoded\" note 106: onsets not in order (converter sorts)"
+  },
+  {
+    "severity": "warning",
+    "code": "notes-unsorted",
+    "message": "part \"decoded\" note 107: onsets not in order (converter sorts)"
+  },
+  {
+    "severity": "warning",
+    "code": "notes-gaps",
+    "message": "part \"decoded\": onset gaps will be filled with rests"
+  }
+]

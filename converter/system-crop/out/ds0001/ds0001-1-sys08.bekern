@@ -1,0 +1,4 @@
+# system-crop STUB - not training supervision (anchor: stub-cumulative-detected-barlines; headers carried forward).
+# page ds0001-1 system 8 layout_bbox [93, 3019, 2363, 3104] crop_bbox [74, 3000, 2382, 3123] bars 99-103
+clef-G-2 key-1 time-3-4
+span bars 99-103

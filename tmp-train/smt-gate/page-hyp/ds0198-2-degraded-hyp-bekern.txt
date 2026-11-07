@@ -1,0 +1,1 @@
+clef-G-2 key+0 time-4-4 clef-G-2 key+0 time-4-4 clef-F-4 key+0 time-4-4 voice-1 rest quarter voice-2 rest quarter voice-3 rest whole rest quarter bar

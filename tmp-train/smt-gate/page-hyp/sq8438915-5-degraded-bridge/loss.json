@@ -1,0 +1,143 @@
+{
+  "entries": [
+    {
+      "severity": "loss",
+      "kind": "note-dropped-overlap",
+      "message": "note fully covered by an earlier voice-1 note; dropped",
+      "part": "decoded",
+      "note_index": 15
+    },
+    {
+      "severity": "info",
+      "kind": "rest-inserted",
+      "message": "voice 1 measure 1: gap filled with rests",
+      "part": "decoded"
+    },
+    {
+      "severity": "info",
+      "kind": "rest-inserted",
+      "message": "voice 2 measure 1: gap filled with rests",
+      "part": "decoded"
+    },
+    {
+      "severity": "info",
+      "kind": "rest-inserted",
+      "message": "voice 1 measure 2: gap filled with rests",
+      "part": "decoded"
+    },
+    {
+      "severity": "info",
+      "kind": "rest-inserted",
+      "message": "voice 2 measure 2: gap filled with rests",
+      "part": "decoded"
+    },
+    {
+      "severity": "info",
+      "kind": "rest-inserted",
+      "message": "voice 1 measure 3: gap filled with rests",
+      "part": "decoded"
+    },
+    {
+      "severity": "info",
+      "kind": "rest-inserted",
+      "message": "voice 1 measure 5: gap filled with rests",
+      "part": "decoded"
+    },
+    {
+      "severity": "info",
+      "kind": "rest-inserted",
+      "message": "voice 2 measure 5: gap filled with rests",
+      "part": "decoded"
+    },
+    {
+      "severity": "info",
+      "kind": "rest-inserted",
+      "message": "voice 1 measure 6: gap filled with rests",
+      "part": "decoded"
+    },
+    {
+      "severity": "info",
+      "kind": "rest-inserted",
+      "message": "voice 2 measure 6: gap filled with rests",
+      "part": "decoded"
+    },
+    {
+      "severity": "info",
+      "kind": "rest-inserted",
+      "message": "voice 1 measure 9: gap filled with rests",
+      "part": "decoded"
+    },
+    {
+      "severity": "info",
+      "kind": "rest-inserted",
+      "message": "voice 2 measure 9: gap filled with rests",
+      "part": "decoded"
+    },
+    {
+      "severity": "info",
+      "kind": "rest-inserted",
+      "message": "voice 1 measure 1: gap filled with rests",
+      "part": "decoded"
+    },
+    {
+      "severity": "info",
+      "kind": "rest-inserted",
+      "message": "voice 2 measure 1: gap filled with rests",
+      "part": "decoded"
+    },
+    {
+      "severity": "info",
+      "kind": "rest-inserted",
+      "message": "voice 1 measure 2: gap filled with rests",
+      "part": "decoded"
+    },
+    {
+      "severity": "info",
+      "kind": "rest-inserted",
+      "message": "voice 2 measure 2: gap filled with rests",
+      "part": "decoded"
+    },
+    {
+      "severity": "info",
+      "kind": "rest-inserted",
+      "message": "voice 1 measure 3: gap filled with rests",
+      "part": "decoded"
+    },
+    {
+      "severity": "info",
+      "kind": "rest-inserted",
+      "message": "voice 1 measure 5: gap filled with rests",
+      "part": "decoded"
+    },
+    {
+      "severity": "info",
+      "kind": "rest-inserted",
+      "message": "voice 2 measure 5: gap filled with rests",
+      "part": "decoded"
+    },
+    {
+      "severity": "info",
+      "kind": "rest-inserted",
+      "message": "voice 1 measure 6: gap filled with rests",
+      "part": "decoded"
+    },
+    {
+      "severity": "info",
+      "kind": "rest-inserted",
+      "message": "voice 2 measure 6: gap filled with rests",
+      "part": "decoded"
+    },
+    {
+      "severity": "info",
+      "kind": "rest-inserted",
+      "message": "voice 1 measure 9: gap filled with rests",
+      "part": "decoded"
+    },
+    {
+      "severity": "info",
+      "kind": "rest-inserted",
+      "message": "voice 2 measure 9: gap filled with rests",
+      "part": "decoded"
+    }
+  ]
+}

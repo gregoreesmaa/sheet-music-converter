@@ -1,0 +1,79 @@
+{
+ "tool": "verovio-worker",
+ "verovio_version": "6.4.1[undefined]",
+ "options": {
+  "scale": 100,
+  "pageWidth": 2100,
+  "pageHeight": 2970,
+  "header": "none",
+  "footer": "none",
+  "xmlIdChecksum": true
+ },
+ "input": "ds0372.musicxml",
+ "page_count": 1,
+ "score_measures": 9,
+ "unmapped": [],
+ "pages": [
+  {
+   "page": 1,
+   "systems": [
+    {
+     "id": "k1yhclvq",
+     "measures": [
+      {
+       "id": "s1d58lpc",
+       "ordinal": 1,
+       "n": "1"
+      },
+      {
+       "id": "s1seh66v",
+       "ordinal": 2,
+       "n": "2"
+      },
+      {
+       "id": "i1frqbtw",
+       "ordinal": 3,
+       "n": "3"
+      },
+      {
+       "id": "qh8yto",
+       "ordinal": 4,
+       "n": "4"
+      },
+      {
+       "id": "f1ul6s5z",
+       "ordinal": 5,
+       "n": "5"
+      },
+      {
+       "id": "f9uayvm",
+       "ordinal": 6,
+       "n": "6"
+      }
+     ]
+    },
+    {
+     "id": "n1z11cq7",
+     "measures": [
+      {
+       "id": "u1hbk86u",
+       "ordinal": 7,
+       "n": "7"
+      },
+      {
+       "id": "duooj88",
+       "ordinal": 8,
+       "n": "8"
+      },
+      {
+       "id": "v5m1d41",
+       "ordinal": 9,
+       "n": "9"
+      }
+     ]
+    }
+   ],
+   "svg_bytes": 110986
+  }
+ ]
+}

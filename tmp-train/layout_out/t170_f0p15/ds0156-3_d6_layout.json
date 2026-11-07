@@ -1,0 +1,70 @@
+{
+  "input": "ds0156-3_d6.png",
+  "model": "classical",
+  "width": 1478,
+  "height": 1882,
+  "threshold": 170,
+  "min_fill": 0.15,
+  "staff_space_px": 12.0,
+  "systems": [
+    {
+      "id": 0,
+      "bbox": [
+        0,
+        399,
+        1478,
+        421
+      ],
+      "staves": [
+        {
+          "id": 0,
+          "bbox": [
+            0,
+            399,
+            1478,
+            421
+          ],
+          "lines": [
+            401,
+            409,
+            418
+          ],
+          "confidence": 0.10800001,
+          "complete": false
+        }
+      ]
+    },
+    {
+      "id": 1,
+      "bbox": [
+        0,
+        767,
+        1478,
+        786
+      ],
+      "staves": [
+        {
+          "id": 0,
+          "bbox": [
+            0,
+            767,
+            1478,
+            786
+          ],
+          "lines": [
+            769,
+            774,
+            783
+          ],
+          "confidence": 0.10800001,
+          "complete": false
+        }
+      ]
+    }
+  ],
+  "counts": {
+    "lines": 15,
+    "staves": 2,
+    "systems": 2
+  }
+}

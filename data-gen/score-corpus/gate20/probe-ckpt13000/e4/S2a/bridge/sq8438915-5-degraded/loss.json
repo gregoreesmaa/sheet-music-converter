@@ -1,0 +1,58 @@
+{
+  "entries": [
+    {
+      "severity": "loss",
+      "kind": "note-dropped-overlap",
+      "message": "note fully covered by an earlier voice-3 note; dropped",
+      "part": "decoded",
+      "note_index": 16
+    },
+    {
+      "severity": "loss",
+      "kind": "note-dropped-overlap",
+      "message": "note fully covered by an earlier voice-3 note; dropped",
+      "part": "decoded",
+      "note_index": 31
+    },
+    {
+      "severity": "loss",
+      "kind": "note-dropped-overlap",
+      "message": "note fully covered by an earlier voice-3 note; dropped",
+      "part": "decoded",
+      "note_index": 46
+    },
+    {
+      "severity": "loss",
+      "kind": "note-dropped-overlap",
+      "message": "note fully covered by an earlier voice-3 note; dropped",
+      "part": "decoded",
+      "note_index": 48
+    },
+    {
+      "severity": "loss",
+      "kind": "note-dropped-overlap",
+      "message": "note fully covered by an earlier voice-3 note; dropped",
+      "part": "decoded",
+      "note_index": 63
+    },
+    {
+      "severity": "loss",
+      "kind": "note-dropped-overlap",
+      "message": "note fully covered by an earlier voice-3 note; dropped",
+      "part": "decoded",
+      "note_index": 65
+    },
+    {
+      "severity": "info",
+      "kind": "rest-inserted",
+      "message": "voice 2 measure 6: gap filled with rests",
+      "part": "decoded"
+    },
+    {
+      "severity": "info",
+      "kind": "rest-inserted",
+      "message": "voice 2 measure 6: gap filled with rests",
+      "part": "decoded"
+    }
+  ]
+}

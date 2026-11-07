@@ -1,0 +1,22 @@
+{
+  "route": "low-strength img2img",
+  "model": "runwayml/stable-diffusion-v1-5",
+  "variant": "fp16",
+  "input": "ds0002-1.png (same 768x768 crop as probe, top=0.18h)",
+  "input_size": [
+    768,
+    768
+  ],
+  "output_size": [
+    768,
+    768
+  ],
+  "prompt": "handwritten sheet music manuscript, pen and ink on cream paper, hand-drawn staff lines, handwritten note heads and stems, slight ink bleed",
+  "negative_prompt": "printed score, engraved music font, digital text, typeface, blurry, watermark, low quality, photograph of people",
+  "seed": 1234,
+  "strength": 0.3,
+  "num_inference_steps": 20,
+  "guidance_scale": 7.5,
+  "sampler": "PNDMScheduler",
+  "seconds": 0.8
+}

@@ -1,0 +1,7 @@
+{
+  "v3_hand_ink": {
+    "edge_iou_vs_source": 0.6555,
+    "dark_pixel_recall": 0.9361,
+    "mean_abs_diff": 0.0187
+  }
+}

@@ -1,0 +1,102 @@
+{
+  "input": "ds0245-2_d5.png",
+  "model": "classical",
+  "width": 1496,
+  "height": 2065,
+  "threshold": 140,
+  "min_fill": 0.1,
+  "staff_space_px": 11.0,
+  "systems": [
+    {
+      "id": 0,
+      "bbox": [
+        0,
+        325,
+        1496,
+        353
+      ],
+      "staves": [
+        {
+          "id": 0,
+          "bbox": [
+            0,
+            325,
+            1496,
+            353
+          ],
+          "lines": [
+            327,
+            334,
+            342,
+            350
+          ],
+          "confidence": 0.066,
+          "complete": false
+        }
+      ]
+    },
+    {
+      "id": 1,
+      "bbox": [
+        0,
+        449,
+        1496,
+        493
+      ],
+      "staves": [
+        {
+          "id": 0,
+          "bbox": [
+            0,
+            449,
+            1496,
+            493
+          ],
+          "lines": [
+            451,
+            460,
+            468,
+            477,
+            490
+          ],
+          "confidence": 0.13,
+          "complete": true
+        }
+      ]
+    },
+    {
+      "id": 2,
+      "bbox": [
+        0,
+        911,
+        1496,
+        943
+      ],
+      "staves": [
+        {
+          "id": 0,
+          "bbox": [
+            0,
+            911,
+            1496,
+            943
+          ],
+          "lines": [
+            913,
+            921,
+            927,
+            935,
+            940
+          ],
+          "confidence": 0.11,
+          "complete": true
+        }
+      ]
+    }
+  ],
+  "counts": {
+    "lines": 24,
+    "staves": 3,
+    "systems": 3
+  }
+}

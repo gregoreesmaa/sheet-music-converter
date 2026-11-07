@@ -1,0 +1,143 @@
+{
+  "input": "p083.png",
+  "model": "classical",
+  "width": 2004,
+  "height": 1620,
+  "threshold": 140,
+  "min_fill": 0.1,
+  "staff_space_px": 17.0,
+  "systems": [
+    {
+      "id": 0,
+      "bbox": [
+        0,
+        46,
+        2004,
+        97
+      ],
+      "staves": [
+        {
+          "id": 0,
+          "bbox": [
+            0,
+            46,
+            2004,
+            78
+          ],
+          "lines": [
+            48,
+            55,
+            65,
+            69,
+            75
+          ],
+          "confidence": 0.99,
+          "complete": true
+        },
+        {
+          "id": 1,
+          "bbox": [
+            0,
+            80,
+            2004,
+            97
+          ],
+          "lines": [
+            82,
+            88,
+            94
+          ],
+          "confidence": 0.59400004,
+          "complete": false
+        }
+      ]
+    },
+    {
+      "id": 1,
+      "bbox": [
+        0,
+        384,
+        2004,
+        414
+      ],
+      "staves": [
+        {
+          "id": 0,
+          "bbox": [
+            0,
+            384,
+            2004,
+            414
+          ],
+          "lines": [
+            386,
+            399,
+            411
+          ],
+          "confidence": 0.072000004,
+          "complete": false
+        }
+      ]
+    },
+    {
+      "id": 2,
+      "bbox": [
+        3,
+        809,
+        2004,
+        869
+      ],
+      "staves": [
+        {
+          "id": 0,
+          "bbox": [
+            3,
+            809,
+            2004,
+            869
+          ],
+          "lines": [
+            811,
+            819,
+            845,
+            866
+          ],
+          "confidence": 0.072000004,
+          "complete": false
+        }
+      ]
+    },
+    {
+      "id": 3,
+      "bbox": [
+        0,
+        1188,
+        2004,
+        1217
+      ],
+      "staves": [
+        {
+          "id": 0,
+          "bbox": [
+            0,
+            1188,
+            2004,
+            1217
+          ],
+          "lines": [
+            1190,
+            1203,
+            1214
+          ],
+          "confidence": 0.078,
+          "complete": false
+        }
+      ]
+    }
+  ],
+  "counts": {
+    "lines": 28,
+    "staves": 5,
+    "systems": 4
+  }
+}

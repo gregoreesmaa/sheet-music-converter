@@ -1,0 +1,26 @@
+{
+  "route": "structure-guided ControlNet-canny img2img",
+  "model": "runwayml/stable-diffusion-v1-5",
+  "variant": "fp16",
+  "controlnet": "lllyasviel/sd-controlnet-canny",
+  "controlnet_license": "Open RAIL-M (not GPL; see model card)",
+  "control_image": "v2_cnny_control_canny.png (cv2.Canny 100/200 of same ds0002-1 crop)",
+  "input": "ds0002-1.png (same 768x768 crop as probe, top=0.18h)",
+  "input_size": [
+    768,
+    768
+  ],
+  "output_size": [
+    768,
+    768
+  ],
+  "prompt": "handwritten sheet music manuscript, pen and ink on cream paper, hand-drawn staff lines, handwritten note heads and stems, slight ink bleed",
+  "negative_prompt": "printed score, engraved music font, digital text, typeface, blurry, watermark, low quality, photograph of people",
+  "seed": 1234,
+  "strength": 0.5,
+  "controlnet_conditioning_scale": 1.0,
+  "num_inference_steps": 20,
+  "guidance_scale": 7.5,
+  "sampler": "PNDMScheduler",
+  "seconds": 1.8
+}

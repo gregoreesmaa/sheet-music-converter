@@ -1,0 +1,2422 @@
+{
+ "barline": 8,
+ "midstream-star-cell": 16,
+ "extra-cell": 257,
+ "tuplet-span-chunk": 90,
+ "later-crop-headers-stripped": 30,
+ "crops-assembled": 5,
+ "seconds_page": 59.2,
+ "ntokens_page": 6400,
+ "ncrops": 5,
+ "kind": "text-page",
+ "bridge_losses": {
+  "entries": [
+   {
+    "severity": "loss",
+    "kind": "overlap-clamped",
+    "message": "onset moved +80 ticks to resolve voice-1 overlap",
+    "part": "decoded",
+    "note_index": 44
+   },
+   {
+    "severity": "loss",
+    "kind": "note-dropped-overlap",
+    "message": "note fully covered by an earlier voice-1 note; dropped",
+    "part": "decoded",
+    "note_index": 28
+   },
+   {
+    "severity": "loss",
+    "kind": "note-dropped-overlap",
+    "message": "note fully covered by an earlier voice-1 note; dropped",
+    "part": "decoded",
+    "note_index": 29
+   },
+   {
+    "severity": "loss",
+    "kind": "note-dropped-overlap",
+    "message": "note fully covered by an earlier voice-1 note; dropped",
+    "part": "decoded",
+    "note_index": 30
+   },
+   {
+    "severity": "loss",
+    "kind": "note-dropped-overlap",
+    "message": "note fully covered by an earlier voice-1 note; dropped",
+    "part": "decoded",
+    "note_index": 31
+   },
+   {
+    "severity": "loss",
+    "kind": "note-dropped-overlap",
+    "message": "note fully covered by an earlier voice-1 note; dropped",
+    "part": "decoded",
+    "note_index": 32
+   },
+   {
+    "severity": "loss",
+    "kind": "overlap-clamped",
+    "message": "onset moved +80 ticks to resolve voice-1 overlap",
+    "part": "decoded",
+    "note_index": 46
+   },
+   {
+    "severity": "loss",
+    "kind": "note-dropped-overlap",
+    "message": "note fully covered by an earlier voice-1 note; dropped",
+    "part": "decoded",
+    "note_index": 34
+   },
+   {
+    "severity": "loss",
+    "kind": "note-dropped-overlap",
+    "message": "note fully covered by an earlier voice-1 note; dropped",
+    "part": "decoded",
+    "note_index": 35
+   },
+   {
+    "severity": "loss",
+    "kind": "note-dropped-overlap",
+    "message": "note fully covered by an earlier voice-1 note; dropped",
+    "part": "decoded",
+    "note_index": 36
+   },
+   {
+    "severity": "loss",
+    "kind": "note-dropped-overlap",
+    "message": "note fully covered by an earlier voice-1 note; dropped",
+    "part": "decoded",
+    "note_index": 37
+   },
+   {
+    "severity": "loss",
+    "kind": "note-dropped-overlap",
+    "message": "note fully covered by an earlier voice-1 note; dropped",
+    "part": "decoded",
+    "note_index": 38
+   },
+   {
+    "severity": "loss",
+    "kind": "overlap-clamped",
+    "message": "onset moved +80 ticks to resolve voice-1 overlap",
+    "part": "decoded",
+    "note_index": 49
+   },
+   {
+    "severity": "loss",
+    "kind": "note-dropped-overlap",
+    "message": "note fully covered by an earlier voice-1 note; dropped",
+    "part": "decoded",
+    "note_index": 40
+   },
+   {
+    "severity": "loss",
+    "kind": "overlap-clamped",
+    "message": "onset moved +80 ticks to resolve voice-1 overlap",
+    "part": "decoded",
+    "note_index": 51
+   },
+   {
+    "severity": "loss",
+    "kind": "overlap-clamped",
+    "message": "onset moved +80 ticks to resolve voice-1 overlap",
+    "part": "decoded",
+    "note_index": 42
+   },
+   {
+    "severity": "loss",
+    "kind": "note-dropped-overlap",
+    "message": "note fully covered by an earlier voice-1 note; dropped",
+    "part": "decoded",
+    "note_index": 53
+   },
+   {
+    "severity": "loss",
+    "kind": "overlap-clamped",
+    "message": "onset moved +80 ticks to resolve voice-1 overlap",
+    "part": "decoded",
+    "note_index": 54
+   },
+   {
+    "severity": "loss",
+    "kind": "overlap-clamped",
+    "message": "onset moved +160 ticks to resolve voice-1 overlap",
+    "part": "decoded",
+    "note_index": 70
+   },
+   {
+    "severity": "loss",
+    "kind": "note-dropped-overlap",
+    "message": "note fully covered by an earlier voice-2 note; dropped",
+    "part": "decoded",
+    "note_index": 71
+   },
+   {
+    "severity": "loss",
+    "kind": "note-dropped-overlap",
+    "message": "note fully covered by an earlier voice-1 note; dropped",
+    "part": "decoded",
+    "note_index": 43
+   },
+   {
+    "severity": "loss",
+    "kind": "note-dropped-overlap",
+    "message": "note fully covered by an earlier voice-1 note; dropped",
+    "part": "decoded",
+    "note_index": 56
+   },
+   {
+    "severity": "loss",
+    "kind": "note-dropped-overlap",
+    "message": "note fully covered by an earlier voice-2 note; dropped",
+    "part": "decoded",
+    "note_index": 72
+   },
+   {
+    "severity": "loss",
+    "kind": "note-dropped-overlap",
+    "message": "note fully covered by an earlier voice-1 note; dropped",
+    "part": "decoded",
+    "note_index": 57
+   },
+   {
+    "severity": "loss",
+    "kind": "note-dropped-overlap",
+    "message": "note fully covered by an earlier voice-2 note; dropped",
+    "part": "decoded",
+    "note_index": 73
+   },
+   {
+    "severity": "loss",
+    "kind": "note-dropped-overlap",
+    "message": "note fully covered by an earlier voice-2 note; dropped",
+    "part": "decoded",
+    "note_index": 74
+   },
+   {
+    "severity": "loss",
+    "kind": "note-dropped-overlap",
+    "message": "note fully covered by an earlier voice-2 note; dropped",
+    "part": "decoded",
+    "note_index": 75
+   },
+   {
+    "severity": "loss",
+    "kind": "note-dropped-overlap",
+    "message": "note fully covered by an earlier voice-2 note; dropped",
+    "part": "decoded",
+    "note_index": 76
+   },
+   {
+    "severity": "loss",
+    "kind": "note-dropped-overlap",
+    "message": "note fully covered by an earlier voice-2 note; dropped",
+    "part": "decoded",
+    "note_index": 77
+   },
+   {
+    "severity": "loss",
+    "kind": "note-dropped-overlap",
+    "message": "note fully covered by an earlier voice-2 note; dropped",
+    "part": "decoded",
+    "note_index": 78
+   },
+   {
+    "severity": "loss",
+    "kind": "note-dropped-overlap",
+    "message": "note fully covered by an earlier voice-2 note; dropped",
+    "part": "decoded",
+    "note_index": 79
+   },
+   {
+    "severity": "loss",
+    "kind": "note-dropped-overlap",
+    "message": "note fully covered by an earlier voice-2 note; dropped",
+    "part": "decoded",
+    "note_index": 80
+   },
+   {
+    "severity": "loss",
+    "kind": "note-dropped-overlap",
+    "message": "note fully covered by an earlier voice-2 note; dropped",
+    "part": "decoded",
+    "note_index": 81
+   },
+   {
+    "severity": "loss",
+    "kind": "note-dropped-overlap",
+    "message": "note fully covered by an earlier voice-2 note; dropped",
+    "part": "decoded",
+    "note_index": 82
+   },
+   {
+    "severity": "loss",
+    "kind": "note-dropped-overlap",
+    "message": "note fully covered by an earlier voice-2 note; dropped",
+    "part": "decoded",
+    "note_index": 83
+   },
+   {
+    "severity": "loss",
+    "kind": "overlap-clamped",
+    "message": "onset moved +320 ticks to resolve voice-2 overlap",
+    "part": "decoded",
+    "note_index": 141
+   },
+   {
+    "severity": "loss",
+    "kind": "note-dropped-overlap",
+    "message": "note fully covered by an earlier voice-2 note; dropped",
+    "part": "decoded",
+    "note_index": 84
+   },
+   {
+    "severity": "loss",
+    "kind": "note-dropped-overlap",
+    "message": "note fully covered by an earlier voice-2 note; dropped",
+    "part": "decoded",
+    "note_index": 85
+   },
+   {
+    "severity": "loss",
+    "kind": "note-dropped-overlap",
+    "message": "note fully covered by an earlier voice-2 note; dropped",
+    "part": "decoded",
+    "note_index": 86
+   },
+   {
+    "severity": "loss",
+    "kind": "overlap-clamped",
+    "message": "onset moved +160 ticks to resolve voice-2 overlap",
+    "part": "decoded",
+    "note_index": 66
+   },
+   {
+    "severity": "loss",
+    "kind": "note-dropped-overlap",
+    "message": "note fully covered by an earlier voice-2 note; dropped",
+    "part": "decoded",
+    "note_index": 87
+   },
+   {
+    "severity": "loss",
+    "kind": "note-dropped-overlap",
+    "message": "note fully covered by an earlier voice-2 note; dropped",
+    "part": "decoded",
+    "note_index": 88
+   },
+   {
+    "severity": "loss",
+    "kind": "note-dropped-overlap",
+    "message": "note fully covered by an earlier voice-2 note; dropped",
+    "part": "decoded",
+    "note_index": 89
+   },
+   {
+    "severity": "loss",
+    "kind": "overlap-clamped",
+    "message": "onset moved +160 ticks to resolve voice-2 overlap",
+    "part": "decoded",
+    "note_index": 145
+   },
+   {
+    "severity": "loss",
+    "kind": "note-dropped-overlap",
+    "message": "note fully covered by an earlier voice-2 note; dropped",
+    "part": "decoded",
+    "note_index": 90
+   },
+   {
+    "severity": "loss",
+    "kind": "note-dropped-overlap",
+    "message": "note fully covered by an earlier voice-2 note; dropped",
+    "part": "decoded",
+    "note_index": 67
+   },
+   {
+    "severity": "loss",
+    "kind": "note-dropped-overlap",
+    "message": "note fully covered by an earlier voice-2 note; dropped",
+    "part": "decoded",
+    "note_index": 91
+   },
+   {
+    "severity": "loss",
+    "kind": "note-dropped-overlap",
+    "message": "note fully covered by an earlier voice-2 note; dropped",
+    "part": "decoded",
+    "note_index": 92
+   },
+   {
+    "severity": "loss",
+    "kind": "note-dropped-overlap",
+    "message": "note fully covered by an earlier voice-2 note; dropped",
+    "part": "decoded",
+    "note_index": 93
+   },
+   {
+    "severity": "loss",
+    "kind": "note-dropped-overlap",
+    "message": "note fully covered by an earlier voice-2 note; dropped",
+    "part": "decoded",
+    "note_index": 94
+   },
+   {
+    "severity": "loss",
+    "kind": "note-dropped-overlap",
+    "message": "note fully covered by an earlier voice-2 note; dropped",
+    "part": "decoded",
+    "note_index": 95
+   },
+   {
+    "severity": "loss",
+    "kind": "overlap-clamped",
+    "message": "onset moved +120 ticks to resolve voice-2 overlap",
+    "part": "decoded",
+    "note_index": 150
+   },
+   {
+    "severity": "loss",
+    "kind": "note-dropped-overlap",
+    "message": "note fully covered by an earlier voice-2 note; dropped",
+    "part": "decoded",
+    "note_index": 96
+   },
+   {
+    "severity": "loss",
+    "kind": "note-dropped-overlap",
+    "message": "note fully covered by an earlier voice-2 note; dropped",
+    "part": "decoded",
+    "note_index": 69
+   },
+   {
+    "severity": "loss",
+    "kind": "note-dropped-overlap",
+    "message": "note fully covered by an earlier voice-2 note; dropped",
+    "part": "decoded",
+    "note_index": 97
+   },
+   {
+    "severity": "loss",
+    "kind": "note-dropped-overlap",
+    "message": "note fully covered by an earlier voice-2 note; dropped",
+    "part": "decoded",
+    "note_index": 98
+   },
+   {
+    "severity": "loss",
+    "kind": "note-dropped-overlap",
+    "message": "note fully covered by an earlier voice-2 note; dropped",
+    "part": "decoded",
+    "note_index": 99
+   },
+   {
+    "severity": "loss",
+    "kind": "note-dropped-overlap",
+    "message": "note fully covered by an earlier voice-2 note; dropped",
+    "part": "decoded",
+    "note_index": 100
+   },
+   {
+    "severity": "loss",
+    "kind": "note-dropped-overlap",
+    "message": "note fully covered by an earlier voice-1 note; dropped",
+    "part": "decoded",
+    "note_index": 214
+   },
+   {
+    "severity": "loss",
+    "kind": "overlap-clamped",
+    "message": "onset moved +80 ticks to resolve voice-2 overlap",
+    "part": "decoded",
+    "note_index": 157
+   },
+   {
+    "severity": "loss",
+    "kind": "note-dropped-overlap",
+    "message": "note fully covered by an earlier voice-2 note; dropped",
+    "part": "decoded",
+    "note_index": 215
+   },
+   {
+    "severity": "loss",
+    "kind": "note-dropped-overlap",
+    "message": "note fully covered by an earlier voice-2 note; dropped",
+    "part": "decoded",
+    "note_index": 102
+   },
+   {
+    "severity": "loss",
+    "kind": "overlap-clamped",
+    "message": "onset moved +80 ticks to resolve voice-1 overlap",
+    "part": "decoded",
+    "note_index": 216
+   },
+   {
+    "severity": "loss",
+    "kind": "overlap-clamped",
+    "message": "onset moved +80 ticks to resolve voice-2 overlap",
+    "part": "decoded",
+    "note_index": 159
+   },
+   {
+    "severity": "loss",
+    "kind": "note-dropped-overlap",
+    "message": "note fully covered by an earlier voice-2 note; dropped",
+    "part": "decoded",
+    "note_index": 217
+   },
+   {
+    "severity": "loss",
+    "kind": "note-dropped-overlap",
+    "message": "note fully covered by an earlier voice-1 note; dropped",
+    "part": "decoded",
+    "note_index": 160
+   },
+   {
+    "severity": "loss",
+    "kind": "note-dropped-overlap",
+    "message": "note fully covered by an earlier voice-2 note; dropped",
+    "part": "decoded",
+    "note_index": 104
+   },
+   {
+    "severity": "loss",
+    "kind": "overlap-clamped",
+    "message": "onset moved +80 ticks to resolve voice-2 overlap",
+    "part": "decoded",
+    "note_index": 218
+   },
+   {
+    "severity": "loss",
+    "kind": "note-dropped-overlap",
+    "message": "note fully covered by an earlier voice-1 note; dropped",
+    "part": "decoded",
+    "note_index": 219
+   },
+   {
+    "severity": "loss",
+    "kind": "note-dropped-overlap",
+    "message": "note fully covered by an earlier voice-2 note; dropped",
+    "part": "decoded",
+    "note_index": 105
+   },
+   {
+    "severity": "loss",
+    "kind": "note-dropped-overlap",
+    "message": "note fully covered by an earlier voice-1 note; dropped",
+    "part": "decoded",
+    "note_index": 220
+   },
+   {
+    "severity": "loss",
+    "kind": "note-dropped-overlap",
+    "message": "note fully covered by an earlier voice-2 note; dropped",
+    "part": "decoded",
+    "note_index": 221
+   },
+   {
+    "severity": "loss",
+    "kind": "note-dropped-overlap",
+    "message": "note fully covered by an earlier voice-1 note; dropped",
+    "part": "decoded",
+    "note_index": 222
+   },
+   {
+    "severity": "loss",
+    "kind": "note-dropped-overlap",
+    "message": "note fully covered by an earlier voice-2 note; dropped",
+    "part": "decoded",
+    "note_index": 223
+   },
+   {
+    "severity": "loss",
+    "kind": "note-dropped-overlap",
+    "message": "note fully covered by an earlier voice-1 note; dropped",
+    "part": "decoded",
+    "note_index": 224
+   },
+   {
+    "severity": "loss",
+    "kind": "note-dropped-overlap",
+    "message": "note fully covered by an earlier voice-2 note; dropped",
+    "part": "decoded",
+    "note_index": 225
+   },
+   {
+    "severity": "loss",
+    "kind": "note-dropped-overlap",
+    "message": "note fully covered by an earlier voice-1 note; dropped",
+    "part": "decoded",
+    "note_index": 226
+   },
+   {
+    "severity": "loss",
+    "kind": "note-dropped-overlap",
+    "message": "note fully covered by an earlier voice-2 note; dropped",
+    "part": "decoded",
+    "note_index": 227
+   },
+   {
+    "severity": "loss",
+    "kind": "note-dropped-overlap",
+    "message": "note fully covered by an earlier voice-1 note; dropped",
+    "part": "decoded",
+    "note_index": 228
+   },
+   {
+    "severity": "loss",
+    "kind": "note-dropped-overlap",
+    "message": "note fully covered by an earlier voice-2 note; dropped",
+    "part": "decoded",
+    "note_index": 229
+   },
+   {
+    "severity": "loss",
+    "kind": "note-dropped-overlap",
+    "message": "note fully covered by an earlier voice-2 note; dropped",
+    "part": "decoded",
+    "note_index": 230
+   },
+   {
+    "severity": "loss",
+    "kind": "note-dropped-overlap",
+    "message": "note fully covered by an earlier voice-1 note; dropped",
+    "part": "decoded",
+    "note_index": 231
+   },
+   {
+    "severity": "loss",
+    "kind": "note-dropped-overlap",
+    "message": "note fully covered by an earlier voice-2 note; dropped",
+    "part": "decoded",
+    "note_index": 232
+   },
+   {
+    "severity": "loss",
+    "kind": "note-dropped-overlap",
+    "message": "note fully covered by an earlier voice-1 note; dropped",
+    "part": "decoded",
+    "note_index": 233
+   },
+   {
+    "severity": "loss",
+    "kind": "note-dropped-overlap",
+    "message": "note fully covered by an earlier voice-2 note; dropped",
+    "part": "decoded",
+    "note_index": 234
+   },
+   {
+    "severity": "loss",
+    "kind": "overlap-clamped",
+    "message": "onset moved +80 ticks to resolve voice-1 overlap",
+    "part": "decoded",
+    "note_index": 235
+   },
+   {
+    "severity": "loss",
+    "kind": "note-dropped-overlap",
+    "message": "note fully covered by an earlier voice-2 note; dropped",
+    "part": "decoded",
+    "note_index": 236
+   },
+   {
+    "severity": "loss",
+    "kind": "note-dropped-overlap",
+    "message": "note fully covered by an earlier voice-1 note; dropped",
+    "part": "decoded",
+    "note_index": 178
+   },
+   {
+    "severity": "loss",
+    "kind": "note-dropped-overlap",
+    "message": "note fully covered by an earlier voice-2 note; dropped",
+    "part": "decoded",
+    "note_index": 237
+   },
+   {
+    "severity": "loss",
+    "kind": "note-dropped-overlap",
+    "message": "note fully covered by an earlier voice-1 note; dropped",
+    "part": "decoded",
+    "note_index": 238
+   },
+   {
+    "severity": "loss",
+    "kind": "overlap-clamped",
+    "message": "onset moved +80 ticks to resolve voice-2 overlap",
+    "part": "decoded",
+    "note_index": 239
+   },
+   {
+    "severity": "loss",
+    "kind": "overlap-clamped",
+    "message": "onset moved +80 ticks to resolve voice-1 overlap",
+    "part": "decoded",
+    "note_index": 240
+   },
+   {
+    "severity": "loss",
+    "kind": "note-dropped-overlap",
+    "message": "note fully covered by an earlier voice-2 note; dropped",
+    "part": "decoded",
+    "note_index": 124
+   },
+   {
+    "severity": "loss",
+    "kind": "note-dropped-overlap",
+    "message": "note fully covered by an earlier voice-1 note; dropped",
+    "part": "decoded",
+    "note_index": 181
+   },
+   {
+    "severity": "loss",
+    "kind": "overlap-clamped",
+    "message": "onset moved +80 ticks to resolve voice-2 overlap",
+    "part": "decoded",
+    "note_index": 241
+   },
+   {
+    "severity": "loss",
+    "kind": "overlap-clamped",
+    "message": "onset moved +80 ticks to resolve voice-1 overlap",
+    "part": "decoded",
+    "note_index": 242
+   },
+   {
+    "severity": "loss",
+    "kind": "note-dropped-overlap",
+    "message": "note fully covered by an earlier voice-2 note; dropped",
+    "part": "decoded",
+    "note_index": 126
+   },
+   {
+    "severity": "loss",
+    "kind": "note-dropped-overlap",
+    "message": "note fully covered by an earlier voice-1 note; dropped",
+    "part": "decoded",
+    "note_index": 183
+   },
+   {
+    "severity": "loss",
+    "kind": "overlap-clamped",
+    "message": "onset moved +80 ticks to resolve voice-2 overlap",
+    "part": "decoded",
+    "note_index": 243
+   },
+   {
+    "severity": "loss",
+    "kind": "overlap-clamped",
+    "message": "onset moved +80 ticks to resolve voice-1 overlap",
+    "part": "decoded",
+    "note_index": 244
+   },
+   {
+    "severity": "loss",
+    "kind": "note-dropped-overlap",
+    "message": "note fully covered by an earlier voice-2 note; dropped",
+    "part": "decoded",
+    "note_index": 128
+   },
+   {
+    "severity": "loss",
+    "kind": "note-dropped-overlap",
+    "message": "note fully covered by an earlier voice-1 note; dropped",
+    "part": "decoded",
+    "note_index": 185
+   },
+   {
+    "severity": "loss",
+    "kind": "overlap-clamped",
+    "message": "onset moved +80 ticks to resolve voice-2 overlap",
+    "part": "decoded",
+    "note_index": 245
+   },
+   {
+    "severity": "loss",
+    "kind": "overlap-clamped",
+    "message": "onset moved +80 ticks to resolve voice-1 overlap",
+    "part": "decoded",
+    "note_index": 246
+   },
+   {
+    "severity": "loss",
+    "kind": "note-dropped-overlap",
+    "message": "note fully covered by an earlier voice-2 note; dropped",
+    "part": "decoded",
+    "note_index": 130
+   },
+   {
+    "severity": "loss",
+    "kind": "note-dropped-overlap",
+    "message": "note fully covered by an earlier voice-1 note; dropped",
+    "part": "decoded",
+    "note_index": 187
+   },
+   {
+    "severity": "loss",
+    "kind": "overlap-clamped",
+    "message": "onset moved +80 ticks to resolve voice-2 overlap",
+    "part": "decoded",
+    "note_index": 247
+   },
+   {
+    "severity": "loss",
+    "kind": "overlap-clamped",
+    "message": "onset moved +80 ticks to resolve voice-1 overlap",
+    "part": "decoded",
+    "note_index": 248
+   },
+   {
+    "severity": "loss",
+    "kind": "overlap-clamped",
+    "message": "onset moved +80 ticks to resolve voice-2 overlap",
+    "part": "decoded",
+    "note_index": 132
+   },
+   {
+    "severity": "loss",
+    "kind": "note-dropped-overlap",
+    "message": "note fully covered by an earlier voice-1 note; dropped",
+    "part": "decoded",
+    "note_index": 189
+   },
+   {
+    "severity": "loss",
+    "kind": "overlap-clamped",
+    "message": "onset moved +40 ticks to resolve voice-2 overlap",
+    "part": "decoded",
+    "note_index": 249
+   },
+   {
+    "severity": "loss",
+    "kind": "note-dropped-overlap",
+    "message": "note fully covered by an earlier voice-2 note; dropped",
+    "part": "decoded",
+    "note_index": 133
+   },
+   {
+    "severity": "loss",
+    "kind": "overlap-clamped",
+    "message": "onset moved +80 ticks to resolve voice-1 overlap",
+    "part": "decoded",
+    "note_index": 250
+   },
+   {
+    "severity": "loss",
+    "kind": "note-dropped-overlap",
+    "message": "note fully covered by an earlier voice-1 note; dropped",
+    "part": "decoded",
+    "note_index": 191
+   },
+   {
+    "severity": "loss",
+    "kind": "note-dropped-overlap",
+    "message": "note fully covered by an earlier voice-2 note; dropped",
+    "part": "decoded",
+    "note_index": 134
+   },
+   {
+    "severity": "loss",
+    "kind": "overlap-clamped",
+    "message": "onset moved +80 ticks to resolve voice-1 overlap",
+    "part": "decoded",
+    "note_index": 252
+   },
+   {
+    "severity": "loss",
+    "kind": "overlap-clamped",
+    "message": "onset moved +40 ticks to resolve voice-2 overlap",
+    "part": "decoded",
+    "note_index": 135
+   },
+   {
+    "severity": "loss",
+    "kind": "note-dropped-overlap",
+    "message": "note fully covered by an earlier voice-1 note; dropped",
+    "part": "decoded",
+    "note_index": 193
+   },
+   {
+    "severity": "loss",
+    "kind": "overlap-clamped",
+    "message": "onset moved +80 ticks to resolve voice-1 overlap",
+    "part": "decoded",
+    "note_index": 275
+   },
+   {
+    "severity": "loss",
+    "kind": "note-dropped-overlap",
+    "message": "note fully covered by an earlier voice-2 note; dropped",
+    "part": "decoded",
+    "note_index": 253
+   },
+   {
+    "severity": "loss",
+    "kind": "overlap-clamped",
+    "message": "onset moved +80 ticks to resolve voice-2 overlap",
+    "part": "decoded",
+    "note_index": 276
+   },
+   {
+    "severity": "loss",
+    "kind": "note-dropped-overlap",
+    "message": "note fully covered by an earlier voice-1 note; dropped",
+    "part": "decoded",
+    "note_index": 194
+   },
+   {
+    "severity": "loss",
+    "kind": "overlap-clamped",
+    "message": "onset moved +80 ticks to resolve voice-1 overlap",
+    "part": "decoded",
+    "note_index": 255
+   },
+   {
+    "severity": "loss",
+    "kind": "note-dropped-overlap",
+    "message": "note fully covered by an earlier voice-2 note; dropped",
+    "part": "decoded",
+    "note_index": 254
+   },
+   {
+    "severity": "loss",
+    "kind": "overlap-clamped",
+    "message": "onset moved +80 ticks to resolve voice-2 overlap",
+    "part": "decoded",
+    "note_index": 136
+   },
+   {
+    "severity": "loss",
+    "kind": "note-dropped-overlap",
+    "message": "note fully covered by an earlier voice-1 note; dropped",
+    "part": "decoded",
+    "note_index": 195
+   },
+   {
+    "severity": "loss",
+    "kind": "overlap-clamped",
+    "message": "onset moved +80 ticks to resolve voice-1 overlap",
+    "part": "decoded",
+    "note_index": 277
+   },
+   {
+    "severity": "loss",
+    "kind": "overlap-clamped",
+    "message": "onset moved +40 ticks to resolve voice-2 overlap",
+    "part": "decoded",
+    "note_index": 256
+   },
+   {
+    "severity": "loss",
+    "kind": "overlap-clamped",
+    "message": "onset moved +80 ticks to resolve voice-2 overlap",
+    "part": "decoded",
+    "note_index": 278
+   },
+   {
+    "severity": "loss",
+    "kind": "note-dropped-overlap",
+    "message": "note fully covered by an earlier voice-2 note; dropped",
+    "part": "decoded",
+    "note_index": 137
+   },
+   {
+    "severity": "loss",
+    "kind": "note-dropped-overlap",
+    "message": "note fully covered by an earlier voice-1 note; dropped",
+    "part": "decoded",
+    "note_index": 196
+   },
+   {
+    "severity": "loss",
+    "kind": "overlap-clamped",
+    "message": "onset moved +80 ticks to resolve voice-1 overlap",
+    "part": "decoded",
+    "note_index": 258
+   },
+   {
+    "severity": "loss",
+    "kind": "note-dropped-overlap",
+    "message": "note fully covered by an earlier voice-2 note; dropped",
+    "part": "decoded",
+    "note_index": 257
+   },
+   {
+    "severity": "loss",
+    "kind": "note-dropped-overlap",
+    "message": "note fully covered by an earlier voice-1 note; dropped",
+    "part": "decoded",
+    "note_index": 197
+   },
+   {
+    "severity": "loss",
+    "kind": "note-dropped-overlap",
+    "message": "note fully covered by an earlier voice-1 note; dropped",
+    "part": "decoded",
+    "note_index": 279
+   },
+   {
+    "severity": "loss",
+    "kind": "overlap-clamped",
+    "message": "onset moved +80 ticks to resolve voice-2 overlap",
+    "part": "decoded",
+    "note_index": 280
+   },
+   {
+    "severity": "loss",
+    "kind": "note-dropped-overlap",
+    "message": "note fully covered by an earlier voice-2 note; dropped",
+    "part": "decoded",
+    "note_index": 138
+   },
+   {
+    "severity": "loss",
+    "kind": "overlap-clamped",
+    "message": "onset moved +80 ticks to resolve voice-1 overlap",
+    "part": "decoded",
+    "note_index": 261
+   },
+   {
+    "severity": "loss",
+    "kind": "note-dropped-overlap",
+    "message": "note fully covered by an earlier voice-1 note; dropped",
+    "part": "decoded",
+    "note_index": 281
+   },
+   {
+    "severity": "loss",
+    "kind": "note-dropped-overlap",
+    "message": "note fully covered by an earlier voice-2 note; dropped",
+    "part": "decoded",
+    "note_index": 260
+   },
+   {
+    "severity": "loss",
+    "kind": "overlap-clamped",
+    "message": "onset moved +40 ticks to resolve voice-2 overlap",
+    "part": "decoded",
+    "note_index": 139
+   },
+   {
+    "severity": "loss",
+    "kind": "note-dropped-overlap",
+    "message": "note fully covered by an earlier voice-1 note; dropped",
+    "part": "decoded",
+    "note_index": 199
+   },
+   {
+    "severity": "loss",
+    "kind": "note-dropped-overlap",
+    "message": "note fully covered by an earlier voice-1 note; dropped",
+    "part": "decoded",
+    "note_index": 282
+   },
+   {
+    "severity": "loss",
+    "kind": "note-dropped-overlap",
+    "message": "note fully covered by an earlier voice-2 note; dropped",
+    "part": "decoded",
+    "note_index": 262
+   },
+   {
+    "severity": "loss",
+    "kind": "overlap-clamped",
+    "message": "onset moved +80 ticks to resolve voice-2 overlap",
+    "part": "decoded",
+    "note_index": 283
+   },
+   {
+    "severity": "loss",
+    "kind": "overlap-clamped",
+    "message": "onset moved +80 ticks to resolve voice-1 overlap",
+    "part": "decoded",
+    "note_index": 264
+   },
+   {
+    "severity": "loss",
+    "kind": "note-dropped-overlap",
+    "message": "note fully covered by an earlier voice-1 note; dropped",
+    "part": "decoded",
+    "note_index": 284
+   },
+   {
+    "severity": "loss",
+    "kind": "note-dropped-overlap",
+    "message": "note fully covered by an earlier voice-2 note; dropped",
+    "part": "decoded",
+    "note_index": 263
+   },
+   {
+    "severity": "loss",
+    "kind": "note-dropped-overlap",
+    "message": "note fully covered by an earlier voice-1 note; dropped",
+    "part": "decoded",
+    "note_index": 201
+   },
+   {
+    "severity": "loss",
+    "kind": "note-dropped-overlap",
+    "message": "note fully covered by an earlier voice-2 note; dropped",
+    "part": "decoded",
+    "note_index": 285
+   },
+   {
+    "severity": "loss",
+    "kind": "overlap-clamped",
+    "message": "onset moved +80 ticks to resolve voice-1 overlap",
+    "part": "decoded",
+    "note_index": 266
+   },
+   {
+    "severity": "loss",
+    "kind": "note-dropped-overlap",
+    "message": "note fully covered by an earlier voice-2 note; dropped",
+    "part": "decoded",
+    "note_index": 286
+   },
+   {
+    "severity": "loss",
+    "kind": "note-dropped-overlap",
+    "message": "note fully covered by an earlier voice-1 note; dropped",
+    "part": "decoded",
+    "note_index": 203
+   },
+   {
+    "severity": "loss",
+    "kind": "note-dropped-overlap",
+    "message": "note fully covered by an earlier voice-2 note; dropped",
+    "part": "decoded",
+    "note_index": 287
+   },
+   {
+    "severity": "loss",
+    "kind": "note-dropped-overlap",
+    "message": "note fully covered by an earlier voice-1 note; dropped",
+    "part": "decoded",
+    "note_index": 269
+   },
+   {
+    "severity": "loss",
+    "kind": "overlap-clamped",
+    "message": "onset moved +80 ticks to resolve voice-1 overlap",
+    "part": "decoded",
+    "note_index": 270
+   },
+   {
+    "severity": "loss",
+    "kind": "note-dropped-overlap",
+    "message": "note fully covered by an earlier voice-1 note; dropped",
+    "part": "decoded",
+    "note_index": 206
+   },
+   {
+    "severity": "loss",
+    "kind": "note-dropped-overlap",
+    "message": "note fully covered by an earlier voice-1 note; dropped",
+    "part": "decoded",
+    "note_index": 271
+   },
+   {
+    "severity": "loss",
+    "kind": "note-dropped-overlap",
+    "message": "note fully covered by an earlier voice-1 note; dropped",
+    "part": "decoded",
+    "note_index": 272
+   },
+   {
+    "severity": "loss",
+    "kind": "overlap-clamped",
+    "message": "onset moved +80 ticks to resolve voice-1 overlap",
+    "part": "decoded",
+    "note_index": 273
+   },
+   {
+    "severity": "loss",
+    "kind": "note-dropped-overlap",
+    "message": "note fully covered by an earlier voice-1 note; dropped",
+    "part": "decoded",
+    "note_index": 210
+   },
+   {
+    "severity": "loss",
+    "kind": "note-dropped-overlap",
+    "message": "note fully covered by an earlier voice-1 note; dropped",
+    "part": "decoded",
+    "note_index": 274
+   },
+   {
+    "severity": "info",
+    "kind": "rest-inserted",
+    "message": "voice 1 measure 1: gap filled with rests",
+    "part": "decoded"
+   },
+   {
+    "severity": "info",
+    "kind": "rest-inserted",
+    "message": "voice 2 measure 2: gap filled with rests",
+    "part": "decoded"
+   },
+   {
+    "severity": "info",
+    "kind": "rest-inserted",
+    "message": "voice 1 measure 4: gap filled with rests",
+    "part": "decoded"
+   },
+   {
+    "severity": "info",
+    "kind": "rest-inserted",
+    "message": "voice 1 measure 9: gap filled with rests",
+    "part": "decoded"
+   },
+   {
+    "severity": "info",
+    "kind": "rest-inserted",
+    "message": "voice 1 measure 10: gap filled with rests",
+    "part": "decoded"
+   },
+   {
+    "severity": "info",
+    "kind": "rest-inserted",
+    "message": "voice 2 measure 10: gap filled with rests",
+    "part": "decoded"
+   },
+   {
+    "severity": "loss",
+    "kind": "note-type-approximated",
+    "message": "160 ticks shown as 16th. (180 ticks)",
+    "part": "decoded"
+   },
+   {
+    "severity": "loss",
+    "kind": "note-type-approximated",
+    "message": "160 ticks shown as 16th. (180 ticks)",
+    "part": "decoded"
+   },
+   {
+    "severity": "loss",
+    "kind": "note-type-approximated",
+    "message": "160 ticks shown as 16th. (180 ticks)",
+    "part": "decoded"
+   },
+   {
+    "severity": "loss",
+    "kind": "note-type-approximated",
+    "message": "160 ticks shown as 16th. (180 ticks)",
+    "part": "decoded"
+   },
+   {
+    "severity": "loss",
+    "kind": "note-type-approximated",
+    "message": "160 ticks shown as 16th. (180 ticks)",
+    "part": "decoded"
+   },
+   {
+    "severity": "loss",
+    "kind": "note-type-approximated",
+    "message": "80 ticks shown as 32nd. (90 ticks)",
+    "part": "decoded"
+   },
+   {
+    "severity": "loss",
+    "kind": "note-type-approximated",
+    "message": "80 ticks shown as 32nd. (90 ticks)",
+    "part": "decoded"
+   },
+   {
+    "severity": "loss",
+    "kind": "note-type-approximated",
+    "message": "80 ticks shown as 32nd. (90 ticks)",
+    "part": "decoded"
+   },
+   {
+    "severity": "loss",
+    "kind": "note-type-approximated",
+    "message": "400 ticks shown as eighth.. (420 ticks)",
+    "part": "decoded"
+   },
+   {
+    "severity": "loss",
+    "kind": "note-type-approximated",
+    "message": "160 ticks shown as 16th. (180 ticks)",
+    "part": "decoded"
+   },
+   {
+    "severity": "loss",
+    "kind": "note-type-approximated",
+    "message": "160 ticks shown as 16th. (180 ticks)",
+    "part": "decoded"
+   },
+   {
+    "severity": "loss",
+    "kind": "note-type-approximated",
+    "message": "80 ticks shown as 32nd. (90 ticks)",
+    "part": "decoded"
+   },
+   {
+    "severity": "loss",
+    "kind": "note-type-approximated",
+    "message": "80 ticks shown as 32nd. (90 ticks)",
+    "part": "decoded"
+   },
+   {
+    "severity": "loss",
+    "kind": "note-type-approximated",
+    "message": "80 ticks shown as 32nd. (90 ticks)",
+    "part": "decoded"
+   },
+   {
+    "severity": "loss",
+    "kind": "note-type-approximated",
+    "message": "80 ticks shown as 32nd. (90 ticks)",
+    "part": "decoded"
+   },
+   {
+    "severity": "loss",
+    "kind": "note-type-approximated",
+    "message": "80 ticks shown as 32nd. (90 ticks)",
+    "part": "decoded"
+   },
+   {
+    "severity": "loss",
+    "kind": "note-type-approximated",
+    "message": "80 ticks shown as 32nd. (90 ticks)",
+    "part": "decoded"
+   },
+   {
+    "severity": "loss",
+    "kind": "note-type-approximated",
+    "message": "80 ticks shown as 32nd. (90 ticks)",
+    "part": "decoded"
+   },
+   {
+    "severity": "loss",
+    "kind": "note-type-approximated",
+    "message": "80 ticks shown as 32nd. (90 ticks)",
+    "part": "decoded"
+   },
+   {
+    "severity": "loss",
+    "kind": "note-type-approximated",
+    "message": "80 ticks shown as 32nd. (90 ticks)",
+    "part": "decoded"
+   },
+   {
+    "severity": "loss",
+    "kind": "note-type-approximated",
+    "message": "80 ticks shown as 32nd. (90 ticks)",
+    "part": "decoded"
+   },
+   {
+    "severity": "loss",
+    "kind": "note-type-approximated",
+    "message": "80 ticks shown as 32nd. (90 ticks)",
+    "part": "decoded"
+   },
+   {
+    "severity": "loss",
+    "kind": "note-type-approximated",
+    "message": "80 ticks shown as 32nd. (90 ticks)",
+    "part": "decoded"
+   },
+   {
+    "severity": "loss",
+    "kind": "note-type-approximated",
+    "message": "80 ticks shown as 32nd. (90 ticks)",
+    "part": "decoded"
+   },
+   {
+    "severity": "loss",
+    "kind": "note-type-approximated",
+    "message": "80 ticks shown as 32nd. (90 ticks)",
+    "part": "decoded"
+   },
+   {
+    "severity": "loss",
+    "kind": "note-type-approximated",
+    "message": "80 ticks shown as 32nd. (90 ticks)",
+    "part": "decoded"
+   },
+   {
+    "severity": "loss",
+    "kind": "note-type-approximated",
+    "message": "400 ticks shown as eighth.. (420 ticks)",
+    "part": "decoded"
+   },
+   {
+    "severity": "loss",
+    "kind": "note-type-approximated",
+    "message": "80 ticks shown as 32nd. (90 ticks)",
+    "part": "decoded"
+   },
+   {
+    "severity": "loss",
+    "kind": "note-type-approximated",
+    "message": "400 ticks shown as eighth.. (420 ticks)",
+    "part": "decoded"
+   },
+   {
+    "severity": "loss",
+    "kind": "note-type-approximated",
+    "message": "80 ticks shown as 32nd. (90 ticks)",
+    "part": "decoded"
+   },
+   {
+    "severity": "loss",
+    "kind": "note-type-approximated",
+    "message": "80 ticks shown as 32nd. (90 ticks)",
+    "part": "decoded"
+   },
+   {
+    "severity": "loss",
+    "kind": "note-type-approximated",
+    "message": "80 ticks shown as 32nd. (90 ticks)",
+    "part": "decoded"
+   },
+   {
+    "severity": "loss",
+    "kind": "note-type-approximated",
+    "message": "80 ticks shown as 32nd. (90 ticks)",
+    "part": "decoded"
+   },
+   {
+    "severity": "loss",
+    "kind": "note-type-approximated",
+    "message": "160 ticks shown as 16th. (180 ticks)",
+    "part": "decoded"
+   },
+   {
+    "severity": "loss",
+    "kind": "note-type-approximated",
+    "message": "160 ticks shown as 16th. (180 ticks)",
+    "part": "decoded"
+   },
+   {
+    "severity": "loss",
+    "kind": "note-type-approximated",
+    "message": "320 ticks shown as eighth. (360 ticks)",
+    "part": "decoded"
+   },
+   {
+    "severity": "loss",
+    "kind": "note-type-approximated",
+    "message": "320 ticks shown as eighth. (360 ticks)",
+    "part": "decoded"
+   },
+   {
+    "severity": "loss",
+    "kind": "note-type-approximated",
+    "message": "160 ticks shown as 16th. (180 ticks)",
+    "part": "decoded"
+   },
+   {
+    "severity": "loss",
+    "kind": "note-type-approximated",
+    "message": "80 ticks shown as 32nd. (90 ticks)",
+    "part": "decoded"
+   },
+   {
+    "severity": "loss",
+    "kind": "note-type-approximated",
+    "message": "80 ticks shown as 32nd. (90 ticks)",
+    "part": "decoded"
+   },
+   {
+    "severity": "loss",
+    "kind": "note-type-approximated",
+    "message": "320 ticks shown as eighth. (360 ticks)",
+    "part": "decoded"
+   },
+   {
+    "severity": "loss",
+    "kind": "note-type-approximated",
+    "message": "160 ticks shown as 16th. (180 ticks)",
+    "part": "decoded"
+   },
+   {
+    "severity": "loss",
+    "kind": "note-type-approximated",
+    "message": "160 ticks shown as 16th. (180 ticks)",
+    "part": "decoded"
+   },
+   {
+    "severity": "loss",
+    "kind": "note-type-approximated",
+    "message": "160 ticks shown as 16th. (180 ticks)",
+    "part": "decoded"
+   },
+   {
+    "severity": "loss",
+    "kind": "note-type-approximated",
+    "message": "160 ticks shown as 16th. (180 ticks)",
+    "part": "decoded"
+   },
+   {
+    "severity": "loss",
+    "kind": "note-type-approximated",
+    "message": "320 ticks shown as eighth. (360 ticks)",
+    "part": "decoded"
+   },
+   {
+    "severity": "loss",
+    "kind": "note-type-approximated",
+    "message": "160 ticks shown as 16th. (180 ticks)",
+    "part": "decoded"
+   },
+   {
+    "severity": "loss",
+    "kind": "note-type-approximated",
+    "message": "320 ticks shown as eighth. (360 ticks)",
+    "part": "decoded"
+   },
+   {
+    "severity": "loss",
+    "kind": "note-type-approximated",
+    "message": "320 ticks shown as eighth. (360 ticks)",
+    "part": "decoded"
+   },
+   {
+    "severity": "loss",
+    "kind": "note-type-approximated",
+    "message": "320 ticks shown as eighth. (360 ticks)",
+    "part": "decoded"
+   },
+   {
+    "severity": "loss",
+    "kind": "note-type-approximated",
+    "message": "320 ticks shown as eighth. (360 ticks)",
+    "part": "decoded"
+   },
+   {
+    "severity": "loss",
+    "kind": "note-type-approximated",
+    "message": "160 ticks shown as 16th. (180 ticks)",
+    "part": "decoded"
+   },
+   {
+    "severity": "loss",
+    "kind": "note-type-approximated",
+    "message": "160 ticks shown as 16th. (180 ticks)",
+    "part": "decoded"
+   },
+   {
+    "severity": "loss",
+    "kind": "note-type-approximated",
+    "message": "160 ticks shown as 16th. (180 ticks)",
+    "part": "decoded"
+   },
+   {
+    "severity": "loss",
+    "kind": "note-type-approximated",
+    "message": "160 ticks shown as 16th. (180 ticks)",
+    "part": "decoded"
+   },
+   {
+    "severity": "loss",
+    "kind": "note-type-approximated",
+    "message": "160 ticks shown as 16th. (180 ticks)",
+    "part": "decoded"
+   },
+   {
+    "severity": "loss",
+    "kind": "note-type-approximated",
+    "message": "80 ticks shown as 32nd. (90 ticks)",
+    "part": "decoded"
+   },
+   {
+    "severity": "loss",
+    "kind": "note-type-approximated",
+    "message": "80 ticks shown as 32nd. (90 ticks)",
+    "part": "decoded"
+   },
+   {
+    "severity": "loss",
+    "kind": "note-type-approximated",
+    "message": "80 ticks shown as 32nd. (90 ticks)",
+    "part": "decoded"
+   },
+   {
+    "severity": "loss",
+    "kind": "note-type-approximated",
+    "message": "80 ticks shown as 32nd. (90 ticks)",
+    "part": "decoded"
+   },
+   {
+    "severity": "loss",
+    "kind": "note-type-approximated",
+    "message": "80 ticks shown as 32nd. (90 ticks)",
+    "part": "decoded"
+   },
+   {
+    "severity": "loss",
+    "kind": "note-type-approximated",
+    "message": "80 ticks shown as 32nd. (90 ticks)",
+    "part": "decoded"
+   },
+   {
+    "severity": "loss",
+    "kind": "note-type-approximated",
+    "message": "80 ticks shown as 32nd. (90 ticks)",
+    "part": "decoded"
+   },
+   {
+    "severity": "loss",
+    "kind": "note-type-approximated",
+    "message": "80 ticks shown as 32nd. (90 ticks)",
+    "part": "decoded"
+   },
+   {
+    "severity": "loss",
+    "kind": "note-type-approximated",
+    "message": "320 ticks shown as eighth. (360 ticks)",
+    "part": "decoded"
+   },
+   {
+    "severity": "loss",
+    "kind": "note-type-approximated",
+    "message": "160 ticks shown as 16th. (180 ticks)",
+    "part": "decoded"
+   },
+   {
+    "severity": "loss",
+    "kind": "note-type-approximated",
+    "message": "160 ticks shown as 16th. (180 ticks)",
+    "part": "decoded"
+   },
+   {
+    "severity": "loss",
+    "kind": "note-type-approximated",
+    "message": "320 ticks shown as eighth. (360 ticks)",
+    "part": "decoded"
+   },
+   {
+    "severity": "loss",
+    "kind": "note-type-approximated",
+    "message": "160 ticks shown as 16th. (180 ticks)",
+    "part": "decoded"
+   },
+   {
+    "severity": "loss",
+    "kind": "note-type-approximated",
+    "message": "80 ticks shown as 32nd. (90 ticks)",
+    "part": "decoded"
+   },
+   {
+    "severity": "loss",
+    "kind": "note-type-approximated",
+    "message": "80 ticks shown as 32nd. (90 ticks)",
+    "part": "decoded"
+   },
+   {
+    "severity": "loss",
+    "kind": "note-type-approximated",
+    "message": "80 ticks shown as 32nd. (90 ticks)",
+    "part": "decoded"
+   },
+   {
+    "severity": "loss",
+    "kind": "note-type-approximated",
+    "message": "80 ticks shown as 32nd. (90 ticks)",
+    "part": "decoded"
+   },
+   {
+    "severity": "loss",
+    "kind": "note-type-approximated",
+    "message": "80 ticks shown as 32nd. (90 ticks)",
+    "part": "decoded"
+   },
+   {
+    "severity": "loss",
+    "kind": "note-type-approximated",
+    "message": "80 ticks shown as 32nd. (90 ticks)",
+    "part": "decoded"
+   },
+   {
+    "severity": "loss",
+    "kind": "note-type-approximated",
+    "message": "80 ticks shown as 32nd. (90 ticks)",
+    "part": "decoded"
+   },
+   {
+    "severity": "loss",
+    "kind": "note-type-approximated",
+    "message": "80 ticks shown as 32nd. (90 ticks)",
+    "part": "decoded"
+   },
+   {
+    "severity": "loss",
+    "kind": "note-type-approximated",
+    "message": "80 ticks shown as 32nd. (90 ticks)",
+    "part": "decoded"
+   },
+   {
+    "severity": "loss",
+    "kind": "note-type-approximated",
+    "message": "80 ticks shown as 32nd. (90 ticks)",
+    "part": "decoded"
+   },
+   {
+    "severity": "loss",
+    "kind": "note-type-approximated",
+    "message": "80 ticks shown as 32nd. (90 ticks)",
+    "part": "decoded"
+   },
+   {
+    "severity": "loss",
+    "kind": "note-type-approximated",
+    "message": "80 ticks shown as 32nd. (90 ticks)",
+    "part": "decoded"
+   },
+   {
+    "severity": "loss",
+    "kind": "note-type-approximated",
+    "message": "80 ticks shown as 32nd. (90 ticks)",
+    "part": "decoded"
+   },
+   {
+    "severity": "loss",
+    "kind": "note-type-approximated",
+    "message": "80 ticks shown as 32nd. (90 ticks)",
+    "part": "decoded"
+   },
+   {
+    "severity": "loss",
+    "kind": "note-type-approximated",
+    "message": "80 ticks shown as 32nd. (90 ticks)",
+    "part": "decoded"
+   },
+   {
+    "severity": "loss",
+    "kind": "note-type-approximated",
+    "message": "80 ticks shown as 32nd. (90 ticks)",
+    "part": "decoded"
+   },
+   {
+    "severity": "loss",
+    "kind": "note-type-approximated",
+    "message": "80 ticks shown as 32nd. (90 ticks)",
+    "part": "decoded"
+   },
+   {
+    "severity": "loss",
+    "kind": "note-type-approximated",
+    "message": "80 ticks shown as 32nd. (90 ticks)",
+    "part": "decoded"
+   },
+   {
+    "severity": "loss",
+    "kind": "note-type-approximated",
+    "message": "80 ticks shown as 32nd. (90 ticks)",
+    "part": "decoded"
+   },
+   {
+    "severity": "loss",
+    "kind": "note-type-approximated",
+    "message": "80 ticks shown as 32nd. (90 ticks)",
+    "part": "decoded"
+   },
+   {
+    "severity": "loss",
+    "kind": "note-type-approximated",
+    "message": "80 ticks shown as 32nd. (90 ticks)",
+    "part": "decoded"
+   },
+   {
+    "severity": "loss",
+    "kind": "note-type-approximated",
+    "message": "80 ticks shown as 32nd. (90 ticks)",
+    "part": "decoded"
+   },
+   {
+    "severity": "loss",
+    "kind": "note-type-approximated",
+    "message": "80 ticks shown as 32nd. (90 ticks)",
+    "part": "decoded"
+   },
+   {
+    "severity": "loss",
+    "kind": "note-type-approximated",
+    "message": "80 ticks shown as 32nd. (90 ticks)",
+    "part": "decoded"
+   },
+   {
+    "severity": "loss",
+    "kind": "note-type-approximated",
+    "message": "80 ticks shown as 32nd. (90 ticks)",
+    "part": "decoded"
+   },
+   {
+    "severity": "loss",
+    "kind": "note-type-approximated",
+    "message": "80 ticks shown as 32nd. (90 ticks)",
+    "part": "decoded"
+   },
+   {
+    "severity": "loss",
+    "kind": "note-type-approximated",
+    "message": "80 ticks shown as 32nd. (90 ticks)",
+    "part": "decoded"
+   },
+   {
+    "severity": "loss",
+    "kind": "note-type-approximated",
+    "message": "80 ticks shown as 32nd. (90 ticks)",
+    "part": "decoded"
+   },
+   {
+    "severity": "loss",
+    "kind": "note-type-approximated",
+    "message": "80 ticks shown as 32nd. (90 ticks)",
+    "part": "decoded"
+   },
+   {
+    "severity": "loss",
+    "kind": "note-type-approximated",
+    "message": "80 ticks shown as 32nd. (90 ticks)",
+    "part": "decoded"
+   },
+   {
+    "severity": "loss",
+    "kind": "note-type-approximated",
+    "message": "80 ticks shown as 32nd. (90 ticks)",
+    "part": "decoded"
+   },
+   {
+    "severity": "loss",
+    "kind": "note-type-approximated",
+    "message": "80 ticks shown as 32nd. (90 ticks)",
+    "part": "decoded"
+   },
+   {
+    "severity": "loss",
+    "kind": "note-type-approximated",
+    "message": "80 ticks shown as 32nd. (90 ticks)",
+    "part": "decoded"
+   },
+   {
+    "severity": "loss",
+    "kind": "note-type-approximated",
+    "message": "80 ticks shown as 32nd. (90 ticks)",
+    "part": "decoded"
+   },
+   {
+    "severity": "loss",
+    "kind": "note-type-approximated",
+    "message": "80 ticks shown as 32nd. (90 ticks)",
+    "part": "decoded"
+   },
+   {
+    "severity": "loss",
+    "kind": "note-type-approximated",
+    "message": "80 ticks shown as 32nd. (90 ticks)",
+    "part": "decoded"
+   },
+   {
+    "severity": "loss",
+    "kind": "note-type-approximated",
+    "message": "80 ticks shown as 32nd. (90 ticks)",
+    "part": "decoded"
+   },
+   {
+    "severity": "loss",
+    "kind": "note-type-approximated",
+    "message": "80 ticks shown as 32nd. (90 ticks)",
+    "part": "decoded"
+   },
+   {
+    "severity": "loss",
+    "kind": "note-type-approximated",
+    "message": "80 ticks shown as 32nd. (90 ticks)",
+    "part": "decoded"
+   },
+   {
+    "severity": "loss",
+    "kind": "note-type-approximated",
+    "message": "80 ticks shown as 32nd. (90 ticks)",
+    "part": "decoded"
+   },
+   {
+    "severity": "loss",
+    "kind": "note-type-approximated",
+    "message": "80 ticks shown as 32nd. (90 ticks)",
+    "part": "decoded"
+   },
+   {
+    "severity": "loss",
+    "kind": "note-type-approximated",
+    "message": "80 ticks shown as 32nd. (90 ticks)",
+    "part": "decoded"
+   },
+   {
+    "severity": "loss",
+    "kind": "note-type-approximated",
+    "message": "80 ticks shown as 32nd. (90 ticks)",
+    "part": "decoded"
+   },
+   {
+    "severity": "loss",
+    "kind": "note-type-approximated",
+    "message": "80 ticks shown as 32nd. (90 ticks)",
+    "part": "decoded"
+   },
+   {
+    "severity": "loss",
+    "kind": "note-type-approximated",
+    "message": "80 ticks shown as 32nd. (90 ticks)",
+    "part": "decoded"
+   },
+   {
+    "severity": "loss",
+    "kind": "note-type-approximated",
+    "message": "80 ticks shown as 32nd. (90 ticks)",
+    "part": "decoded"
+   },
+   {
+    "severity": "loss",
+    "kind": "note-type-approximated",
+    "message": "80 ticks shown as 32nd. (90 ticks)",
+    "part": "decoded"
+   },
+   {
+    "severity": "loss",
+    "kind": "note-type-approximated",
+    "message": "80 ticks shown as 32nd. (90 ticks)",
+    "part": "decoded"
+   },
+   {
+    "severity": "loss",
+    "kind": "note-type-approximated",
+    "message": "80 ticks shown as 32nd. (90 ticks)",
+    "part": "decoded"
+   },
+   {
+    "severity": "loss",
+    "kind": "note-type-approximated",
+    "message": "80 ticks shown as 32nd. (90 ticks)",
+    "part": "decoded"
+   },
+   {
+    "severity": "loss",
+    "kind": "note-type-approximated",
+    "message": "80 ticks shown as 32nd. (90 ticks)",
+    "part": "decoded"
+   },
+   {
+    "severity": "loss",
+    "kind": "note-type-approximated",
+    "message": "80 ticks shown as 32nd. (90 ticks)",
+    "part": "decoded"
+   },
+   {
+    "severity": "loss",
+    "kind": "note-type-approximated",
+    "message": "80 ticks shown as 32nd. (90 ticks)",
+    "part": "decoded"
+   },
+   {
+    "severity": "loss",
+    "kind": "note-type-approximated",
+    "message": "80 ticks shown as 32nd. (90 ticks)",
+    "part": "decoded"
+   },
+   {
+    "severity": "loss",
+    "kind": "note-type-approximated",
+    "message": "80 ticks shown as 32nd. (90 ticks)",
+    "part": "decoded"
+   },
+   {
+    "severity": "loss",
+    "kind": "note-type-approximated",
+    "message": "80 ticks shown as 32nd. (90 ticks)",
+    "part": "decoded"
+   },
+   {
+    "severity": "loss",
+    "kind": "note-type-approximated",
+    "message": "80 ticks shown as 32nd. (90 ticks)",
+    "part": "decoded"
+   },
+   {
+    "severity": "loss",
+    "kind": "note-type-approximated",
+    "message": "80 ticks shown as 32nd. (90 ticks)",
+    "part": "decoded"
+   },
+   {
+    "severity": "loss",
+    "kind": "note-type-approximated",
+    "message": "80 ticks shown as 32nd. (90 ticks)",
+    "part": "decoded"
+   },
+   {
+    "severity": "loss",
+    "kind": "note-type-approximated",
+    "message": "80 ticks shown as 32nd. (90 ticks)",
+    "part": "decoded"
+   },
+   {
+    "severity": "loss",
+    "kind": "note-type-approximated",
+    "message": "80 ticks shown as 32nd. (90 ticks)",
+    "part": "decoded"
+   },
+   {
+    "severity": "loss",
+    "kind": "note-type-approximated",
+    "message": "80 ticks shown as 32nd. (90 ticks)",
+    "part": "decoded"
+   },
+   {
+    "severity": "loss",
+    "kind": "note-type-approximated",
+    "message": "80 ticks shown as 32nd. (90 ticks)",
+    "part": "decoded"
+   },
+   {
+    "severity": "loss",
+    "kind": "note-type-approximated",
+    "message": "80 ticks shown as 32nd. (90 ticks)",
+    "part": "decoded"
+   },
+   {
+    "severity": "loss",
+    "kind": "note-type-approximated",
+    "message": "80 ticks shown as 32nd. (90 ticks)",
+    "part": "decoded"
+   },
+   {
+    "severity": "loss",
+    "kind": "note-type-approximated",
+    "message": "80 ticks shown as 32nd. (90 ticks)",
+    "part": "decoded"
+   },
+   {
+    "severity": "loss",
+    "kind": "note-type-approximated",
+    "message": "40 ticks shown as 64th. (45 ticks)",
+    "part": "decoded"
+   },
+   {
+    "severity": "loss",
+    "kind": "note-type-approximated",
+    "message": "160 ticks shown as 16th. (180 ticks)",
+    "part": "decoded"
+   },
+   {
+    "severity": "loss",
+    "kind": "note-type-approximated",
+    "message": "80 ticks shown as 32nd. (90 ticks)",
+    "part": "decoded"
+   },
+   {
+    "severity": "loss",
+    "kind": "note-type-approximated",
+    "message": "80 ticks shown as 32nd. (90 ticks)",
+    "part": "decoded"
+   },
+   {
+    "severity": "loss",
+    "kind": "note-type-approximated",
+    "message": "80 ticks shown as 32nd. (90 ticks)",
+    "part": "decoded"
+   },
+   {
+    "severity": "loss",
+    "kind": "note-type-approximated",
+    "message": "80 ticks shown as 32nd. (90 ticks)",
+    "part": "decoded"
+   },
+   {
+    "severity": "loss",
+    "kind": "note-type-approximated",
+    "message": "80 ticks shown as 32nd. (90 ticks)",
+    "part": "decoded"
+   },
+   {
+    "severity": "loss",
+    "kind": "note-type-approximated",
+    "message": "80 ticks shown as 32nd. (90 ticks)",
+    "part": "decoded"
+   },
+   {
+    "severity": "loss",
+    "kind": "note-type-approximated",
+    "message": "80 ticks shown as 32nd. (90 ticks)",
+    "part": "decoded"
+   },
+   {
+    "severity": "loss",
+    "kind": "note-type-approximated",
+    "message": "80 ticks shown as 32nd. (90 ticks)",
+    "part": "decoded"
+   },
+   {
+    "severity": "loss",
+    "kind": "note-type-approximated",
+    "message": "80 ticks shown as 32nd. (90 ticks)",
+    "part": "decoded"
+   },
+   {
+    "severity": "loss",
+    "kind": "note-type-approximated",
+    "message": "80 ticks shown as 32nd. (90 ticks)",
+    "part": "decoded"
+   },
+   {
+    "severity": "loss",
+    "kind": "note-type-approximated",
+    "message": "80 ticks shown as 32nd. (90 ticks)",
+    "part": "decoded"
+   },
+   {
+    "severity": "loss",
+    "kind": "note-type-approximated",
+    "message": "80 ticks shown as 32nd. (90 ticks)",
+    "part": "decoded"
+   },
+   {
+    "severity": "loss",
+    "kind": "note-type-approximated",
+    "message": "80 ticks shown as 32nd. (90 ticks)",
+    "part": "decoded"
+   },
+   {
+    "severity": "loss",
+    "kind": "note-type-approximated",
+    "message": "80 ticks shown as 32nd. (90 ticks)",
+    "part": "decoded"
+   },
+   {
+    "severity": "loss",
+    "kind": "note-type-approximated",
+    "message": "80 ticks shown as 32nd. (90 ticks)",
+    "part": "decoded"
+   },
+   {
+    "severity": "loss",
+    "kind": "note-type-approximated",
+    "message": "80 ticks shown as 32nd. (90 ticks)",
+    "part": "decoded"
+   },
+   {
+    "severity": "loss",
+    "kind": "note-type-approximated",
+    "message": "80 ticks shown as 32nd. (90 ticks)",
+    "part": "decoded"
+   },
+   {
+    "severity": "loss",
+    "kind": "note-type-approximated",
+    "message": "80 ticks shown as 32nd. (90 ticks)",
+    "part": "decoded"
+   },
+   {
+    "severity": "loss",
+    "kind": "note-type-approximated",
+    "message": "80 ticks shown as 32nd. (90 ticks)",
+    "part": "decoded"
+   },
+   {
+    "severity": "loss",
+    "kind": "note-type-approximated",
+    "message": "80 ticks shown as 32nd. (90 ticks)",
+    "part": "decoded"
+   },
+   {
+    "severity": "loss",
+    "kind": "note-type-approximated",
+    "message": "40 ticks shown as 64th. (45 ticks)",
+    "part": "decoded"
+   },
+   {
+    "severity": "loss",
+    "kind": "note-type-approximated",
+    "message": "40 ticks shown as 64th. (45 ticks)",
+    "part": "decoded"
+   },
+   {
+    "severity": "loss",
+    "kind": "note-type-approximated",
+    "message": "80 ticks shown as 32nd. (90 ticks)",
+    "part": "decoded"
+   },
+   {
+    "severity": "loss",
+    "kind": "note-type-approximated",
+    "message": "80 ticks shown as 32nd. (90 ticks)",
+    "part": "decoded"
+   },
+   {
+    "severity": "loss",
+    "kind": "note-type-approximated",
+    "message": "80 ticks shown as 32nd. (90 ticks)",
+    "part": "decoded"
+   },
+   {
+    "severity": "loss",
+    "kind": "note-type-approximated",
+    "message": "80 ticks shown as 32nd. (90 ticks)",
+    "part": "decoded"
+   },
+   {
+    "severity": "loss",
+    "kind": "note-type-approximated",
+    "message": "80 ticks shown as 32nd. (90 ticks)",
+    "part": "decoded"
+   },
+   {
+    "severity": "loss",
+    "kind": "note-type-approximated",
+    "message": "80 ticks shown as 32nd. (90 ticks)",
+    "part": "decoded"
+   },
+   {
+    "severity": "loss",
+    "kind": "note-type-approximated",
+    "message": "80 ticks shown as 32nd. (90 ticks)",
+    "part": "decoded"
+   },
+   {
+    "severity": "loss",
+    "kind": "note-type-approximated",
+    "message": "80 ticks shown as 32nd. (90 ticks)",
+    "part": "decoded"
+   },
+   {
+    "severity": "loss",
+    "kind": "note-type-approximated",
+    "message": "80 ticks shown as 32nd. (90 ticks)",
+    "part": "decoded"
+   },
+   {
+    "severity": "loss",
+    "kind": "note-type-approximated",
+    "message": "80 ticks shown as 32nd. (90 ticks)",
+    "part": "decoded"
+   },
+   {
+    "severity": "loss",
+    "kind": "note-type-approximated",
+    "message": "80 ticks shown as 32nd. (90 ticks)",
+    "part": "decoded"
+   },
+   {
+    "severity": "loss",
+    "kind": "note-type-approximated",
+    "message": "80 ticks shown as 32nd. (90 ticks)",
+    "part": "decoded"
+   },
+   {
+    "severity": "loss",
+    "kind": "note-type-approximated",
+    "message": "80 ticks shown as 32nd. (90 ticks)",
+    "part": "decoded"
+   },
+   {
+    "severity": "loss",
+    "kind": "note-type-approximated",
+    "message": "80 ticks shown as 32nd. (90 ticks)",
+    "part": "decoded"
+   },
+   {
+    "severity": "loss",
+    "kind": "note-type-approximated",
+    "message": "80 ticks shown as 32nd. (90 ticks)",
+    "part": "decoded"
+   },
+   {
+    "severity": "loss",
+    "kind": "note-type-approximated",
+    "message": "80 ticks shown as 32nd. (90 ticks)",
+    "part": "decoded"
+   },
+   {
+    "severity": "loss",
+    "kind": "note-type-approximated",
+    "message": "80 ticks shown as 32nd. (90 ticks)",
+    "part": "decoded"
+   },
+   {
+    "severity": "loss",
+    "kind": "note-type-approximated",
+    "message": "80 ticks shown as 32nd. (90 ticks)",
+    "part": "decoded"
+   },
+   {
+    "severity": "loss",
+    "kind": "note-type-approximated",
+    "message": "1200 ticks shown as half (960 ticks)",
+    "part": "decoded"
+   },
+   {
+    "severity": "loss",
+    "kind": "note-type-approximated",
+    "message": "80 ticks shown as 32nd. (90 ticks)",
+    "part": "decoded"
+   },
+   {
+    "severity": "loss",
+    "kind": "note-type-approximated",
+    "message": "80 ticks shown as 32nd. (90 ticks)",
+    "part": "decoded"
+   },
+   {
+    "severity": "loss",
+    "kind": "note-type-approximated",
+    "message": "80 ticks shown as 32nd. (90 ticks)",
+    "part": "decoded"
+   },
+   {
+    "severity": "loss",
+    "kind": "note-type-approximated",
+    "message": "80 ticks shown as 32nd. (90 ticks)",
+    "part": "decoded"
+   },
+   {
+    "severity": "loss",
+    "kind": "note-type-approximated",
+    "message": "80 ticks shown as 32nd. (90 ticks)",
+    "part": "decoded"
+   },
+   {
+    "severity": "loss",
+    "kind": "note-type-approximated",
+    "message": "80 ticks shown as 32nd. (90 ticks)",
+    "part": "decoded"
+   },
+   {
+    "severity": "loss",
+    "kind": "note-type-approximated",
+    "message": "80 ticks shown as 32nd. (90 ticks)",
+    "part": "decoded"
+   },
+   {
+    "severity": "loss",
+    "kind": "note-type-approximated",
+    "message": "80 ticks shown as 32nd. (90 ticks)",
+    "part": "decoded"
+   },
+   {
+    "severity": "loss",
+    "kind": "note-type-approximated",
+    "message": "80 ticks shown as 32nd. (90 ticks)",
+    "part": "decoded"
+   },
+   {
+    "severity": "loss",
+    "kind": "note-type-approximated",
+    "message": "80 ticks shown as 32nd. (90 ticks)",
+    "part": "decoded"
+   },
+   {
+    "severity": "loss",
+    "kind": "note-type-approximated",
+    "message": "80 ticks shown as 32nd. (90 ticks)",
+    "part": "decoded"
+   },
+   {
+    "severity": "loss",
+    "kind": "note-type-approximated",
+    "message": "80 ticks shown as 32nd. (90 ticks)",
+    "part": "decoded"
+   },
+   {
+    "severity": "loss",
+    "kind": "note-type-approximated",
+    "message": "80 ticks shown as 32nd. (90 ticks)",
+    "part": "decoded"
+   },
+   {
+    "severity": "loss",
+    "kind": "note-type-approximated",
+    "message": "80 ticks shown as 32nd. (90 ticks)",
+    "part": "decoded"
+   },
+   {
+    "severity": "loss",
+    "kind": "note-type-approximated",
+    "message": "80 ticks shown as 32nd. (90 ticks)",
+    "part": "decoded"
+   },
+   {
+    "severity": "loss",
+    "kind": "note-type-approximated",
+    "message": "80 ticks shown as 32nd. (90 ticks)",
+    "part": "decoded"
+   },
+   {
+    "severity": "loss",
+    "kind": "note-type-approximated",
+    "message": "80 ticks shown as 32nd. (90 ticks)",
+    "part": "decoded"
+   },
+   {
+    "severity": "loss",
+    "kind": "note-type-approximated",
+    "message": "80 ticks shown as 32nd. (90 ticks)",
+    "part": "decoded"
+   },
+   {
+    "severity": "loss",
+    "kind": "note-type-approximated",
+    "message": "80 ticks shown as 32nd. (90 ticks)",
+    "part": "decoded"
+   },
+   {
+    "severity": "loss",
+    "kind": "note-type-approximated",
+    "message": "80 ticks shown as 32nd. (90 ticks)",
+    "part": "decoded"
+   },
+   {
+    "severity": "loss",
+    "kind": "note-type-approximated",
+    "message": "80 ticks shown as 32nd. (90 ticks)",
+    "part": "decoded"
+   },
+   {
+    "severity": "loss",
+    "kind": "note-type-approximated",
+    "message": "1200 ticks shown as half (960 ticks)",
+    "part": "decoded"
+   },
+   {
+    "severity": "info",
+    "kind": "rest-inserted",
+    "message": "voice 1 measure 1: gap filled with rests",
+    "part": "decoded"
+   },
+   {
+    "severity": "info",
+    "kind": "rest-inserted",
+    "message": "voice 2 measure 2: gap filled with rests",
+    "part": "decoded"
+   },
+   {
+    "severity": "info",
+    "kind": "rest-inserted",
+    "message": "voice 1 measure 4: gap filled with rests",
+    "part": "decoded"
+   },
+   {
+    "severity": "info",
+    "kind": "rest-inserted",
+    "message": "voice 1 measure 9: gap filled with rests",
+    "part": "decoded"
+   },
+   {
+    "severity": "info",
+    "kind": "rest-inserted",
+    "message": "voice 1 measure 10: gap filled with rests",
+    "part": "decoded"
+   },
+   {
+    "severity": "info",
+    "kind": "rest-inserted",
+    "message": "voice 2 measure 10: gap filled with rests",
+    "part": "decoded"
+   }
+  ]
+ }
+}

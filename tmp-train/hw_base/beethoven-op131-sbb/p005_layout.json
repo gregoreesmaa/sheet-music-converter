@@ -1,0 +1,72 @@
+{
+  "input": "p005.png",
+  "model": "classical",
+  "width": 1912,
+  "height": 1538,
+  "threshold": 140,
+  "min_fill": 0.1,
+  "staff_space_px": 14.0,
+  "systems": [
+    {
+      "id": 0,
+      "bbox": [
+        0,
+        21,
+        1912,
+        46
+      ],
+      "staves": [
+        {
+          "id": 0,
+          "bbox": [
+            0,
+            21,
+            1912,
+            46
+          ],
+          "lines": [
+            23,
+            37,
+            43
+          ],
+          "confidence": 0.59400004,
+          "complete": false
+        }
+      ]
+    },
+    {
+      "id": 1,
+      "bbox": [
+        165,
+        771,
+        1912,
+        834
+      ],
+      "staves": [
+        {
+          "id": 0,
+          "bbox": [
+            165,
+            771,
+            1912,
+            834
+          ],
+          "lines": [
+            773,
+            787,
+            798,
+            820,
+            831
+          ],
+          "confidence": 0.12,
+          "complete": true
+        }
+      ]
+    }
+  ],
+  "counts": {
+    "lines": 10,
+    "staves": 2,
+    "systems": 2
+  }
+}

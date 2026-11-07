@@ -1,0 +1,11 @@
+{
+  "route": "FLUX.2 klein 4B full-page hand redraw",
+  "model": "black-forest-labs/FLUX.2-klein-4B",
+  "input": "C:\\Users\\grego\\projects\\sheet-music-converter\\data-gen\\score-corpus\\big500-renders\\ds0002-2.png",
+  "input_resized_to": [
+    768,
+    1088
+  ],
+  "seed": 1234,
+  "seconds": 44.5
+}

@@ -1,0 +1,15 @@
+{
+  "source_file": "page-b.musicxml",
+  "format": "musicxml",
+  "renderer": "stub",
+  "font": null,
+  "text_font": null,
+  "image": "page-b.png",
+  "pages": ["page-b.png"],
+  "musicxml": null,
+  "image_width": 800,
+  "image_height": 1100,
+  "note_count": 8,
+  "symbols": [],
+  "warnings": ["stub renderer: placeholder image, not engraved notation"]
+}

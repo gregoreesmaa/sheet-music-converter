@@ -1,0 +1,43 @@
+{
+  "input": "ds0278-19_d8.png",
+  "model": "classical",
+  "width": 2557,
+  "height": 3461,
+  "threshold": 140,
+  "min_fill": 0.22,
+  "staff_space_px": 57.0,
+  "systems": [
+    {
+      "id": 0,
+      "bbox": [
+        0,
+        3044,
+        2557,
+        3061
+      ],
+      "staves": [
+        {
+          "id": 0,
+          "bbox": [
+            0,
+            3044,
+            2557,
+            3061
+          ],
+          "lines": [
+            3046,
+            3051,
+            3058
+          ],
+          "confidence": 0.13800001,
+          "complete": false
+        }
+      ]
+    }
+  ],
+  "counts": {
+    "lines": 6,
+    "staves": 1,
+    "systems": 1
+  }
+}

@@ -1,0 +1,136 @@
+{
+  "input": "ds0002-2_degraded.png",
+  "model": "classical",
+  "width": 944,
+  "height": 1312,
+  "threshold": 140,
+  "min_fill": 0.1,
+  "staff_space_px": 8.0,
+  "systems": [
+    {
+      "id": 0,
+      "bbox": [
+        0,
+        180,
+        944,
+        248
+      ],
+      "staves": [
+        {
+          "id": 0,
+          "bbox": [
+            0,
+            180,
+            944,
+            203
+          ],
+          "lines": [
+            182,
+            187,
+            192,
+            200
+          ],
+          "confidence": 0.102000006,
+          "complete": false
+        },
+        {
+          "id": 1,
+          "bbox": [
+            0,
+            213,
+            944,
+            248
+          ],
+          "lines": [
+            215,
+            220,
+            224,
+            232,
+            245
+          ],
+          "confidence": 0.15,
+          "complete": true
+        }
+      ]
+    },
+    {
+      "id": 1,
+      "bbox": [
+        0,
+        492,
+        944,
+        552
+      ],
+      "staves": [
+        {
+          "id": 0,
+          "bbox": [
+            0,
+            492,
+            944,
+            520
+          ],
+          "lines": [
+            494,
+            499,
+            508,
+            513,
+            517
+          ],
+          "confidence": 0.17,
+          "complete": true
+        },
+        {
+          "id": 1,
+          "bbox": [
+            0,
+            526,
+            944,
+            552
+          ],
+          "lines": [
+            528,
+            535,
+            540,
+            545,
+            549
+          ],
+          "confidence": 0.12,
+          "complete": true
+        }
+      ]
+    },
+    {
+      "id": 2,
+      "bbox": [
+        0,
+        774,
+        944,
+        796
+      ],
+      "staves": [
+        {
+          "id": 0,
+          "bbox": [
+            0,
+            774,
+            944,
+            796
+          ],
+          "lines": [
+            776,
+            788,
+            793
+          ],
+          "confidence": 0.10800001,
+          "complete": false
+        }
+      ]
+    }
+  ],
+  "counts": {
+    "lines": 32,
+    "staves": 5,
+    "systems": 3
+  }
+}

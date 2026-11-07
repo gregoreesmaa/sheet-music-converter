@@ -1,0 +1,12 @@
+[
+  {
+    "severity": "warning",
+    "code": "notes-unsorted",
+    "message": "part \"decoded\" note 18: onsets not in order (converter sorts)"
+  },
+  {
+    "severity": "warning",
+    "code": "notes-unsorted",
+    "message": "part \"decoded\" note 75: onsets not in order (converter sorts)"
+  }
+]

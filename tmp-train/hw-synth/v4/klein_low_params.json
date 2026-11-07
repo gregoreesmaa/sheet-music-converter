@@ -1,0 +1,8 @@
+{
+  "route": "FLUX.2 klein 4B edit of v3 hand-ink level",
+  "model": "black-forest-labs/FLUX.2-klein-4B",
+  "input": "v3/v3_hand_ink.png (ds0002-1 band, low)",
+  "level": "low",
+  "seed": 1234,
+  "seconds": 33.6
+}

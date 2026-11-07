@@ -1,0 +1,45 @@
+{
+  "input": "p036.png",
+  "model": "classical",
+  "width": 1931,
+  "height": 1533,
+  "threshold": 140,
+  "min_fill": 0.1,
+  "staff_space_px": 8.5,
+  "systems": [
+    {
+      "id": 0,
+      "bbox": [
+        0,
+        21,
+        1931,
+        62
+      ],
+      "staves": [
+        {
+          "id": 0,
+          "bbox": [
+            0,
+            21,
+            1931,
+            62
+          ],
+          "lines": [
+            23,
+            29,
+            33,
+            44,
+            59
+          ],
+          "confidence": 0.87,
+          "complete": true
+        }
+      ]
+    }
+  ],
+  "counts": {
+    "lines": 6,
+    "staves": 1,
+    "systems": 1
+  }
+}

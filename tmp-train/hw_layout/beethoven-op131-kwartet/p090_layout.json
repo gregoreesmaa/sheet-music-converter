@@ -1,0 +1,182 @@
+{
+  "input": "p090.png",
+  "model": "classical",
+  "width": 2004,
+  "height": 1620,
+  "threshold": 140,
+  "min_fill": 0.1,
+  "staff_space_px": 11.0,
+  "systems": [
+    {
+      "id": 0,
+      "bbox": [
+        0,
+        47,
+        2004,
+        82
+      ],
+      "staves": [
+        {
+          "id": 0,
+          "bbox": [
+            0,
+            47,
+            2004,
+            82
+          ],
+          "lines": [
+            49,
+            57,
+            66,
+            72,
+            79
+          ],
+          "confidence": 0.99,
+          "complete": true
+        }
+      ]
+    },
+    {
+      "id": 1,
+      "bbox": [
+        0,
+        437,
+        2003,
+        464
+      ],
+      "staves": [
+        {
+          "id": 0,
+          "bbox": [
+            0,
+            437,
+            2003,
+            464
+          ],
+          "lines": [
+            439,
+            451,
+            461
+          ],
+          "confidence": 0.09,
+          "complete": false
+        }
+      ]
+    },
+    {
+      "id": 2,
+      "bbox": [
+        0,
+        532,
+        2004,
+        561
+      ],
+      "staves": [
+        {
+          "id": 0,
+          "bbox": [
+            0,
+            532,
+            2004,
+            561
+          ],
+          "lines": [
+            534,
+            544,
+            554,
+            558
+          ],
+          "confidence": 0.08400001,
+          "complete": false
+        }
+      ]
+    },
+    {
+      "id": 3,
+      "bbox": [
+        0,
+        903,
+        2004,
+        931
+      ],
+      "staves": [
+        {
+          "id": 0,
+          "bbox": [
+            0,
+            903,
+            2004,
+            931
+          ],
+          "lines": [
+            905,
+            917,
+            928
+          ],
+          "confidence": 0.08400001,
+          "complete": false
+        }
+      ]
+    },
+    {
+      "id": 4,
+      "bbox": [
+        0,
+        995,
+        2004,
+        1021
+      ],
+      "staves": [
+        {
+          "id": 0,
+          "bbox": [
+            0,
+            995,
+            2004,
+            1021
+          ],
+          "lines": [
+            997,
+            1008,
+            1018
+          ],
+          "confidence": 0.09,
+          "complete": false
+        }
+      ]
+    },
+    {
+      "id": 5,
+      "bbox": [
+        0,
+        1084,
+        2004,
+        1120
+      ],
+      "staves": [
+        {
+          "id": 0,
+          "bbox": [
+            0,
+            1084,
+            2004,
+            1120
+          ],
+          "lines": [
+            1086,
+            1096,
+            1108,
+            1117
+          ],
+          "confidence": 0.096,
+          "complete": false
+        }
+      ]
+    }
+  ],
+  "counts": {
+    "lines": 34,
+    "staves": 6,
+    "systems": 6
+  }
+}

@@ -1,0 +1,8 @@
+{
+  "seed": 20261022,
+  "stages": ["ingest", "layout", "symbols", "serialize"],
+  "pages": [
+    {"page": "sample-page"},
+    {"page": "sample-page2"}
+  ]
+}

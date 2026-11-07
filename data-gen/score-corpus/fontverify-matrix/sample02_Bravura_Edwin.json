@@ -1,0 +1,15 @@
+{
+  "source_file": "sample02.mscx",
+  "format": "mscx",
+  "renderer": "musescore-batch",
+  "font": "Bravura",
+  "text_font": "Edwin",
+  "image": "sample02_Bravura_Edwin.png",
+  "pages": ["sample02_Bravura_Edwin-1.png", "sample02_Bravura_Edwin-2.png", "sample02_Bravura_Edwin-3.png", "sample02_Bravura_Edwin-4.png"],
+  "musicxml": "sample02_Bravura_Edwin.musicxml",
+  "image_width": 1000,
+  "image_height": 700,
+  "note_count": 436,
+  "symbols": [],
+  "warnings": []
+}

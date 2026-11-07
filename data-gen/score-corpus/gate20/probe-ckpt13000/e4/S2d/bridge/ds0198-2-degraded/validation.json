@@ -1,0 +1,27 @@
+[
+  {
+    "severity": "warning",
+    "code": "notes-unsorted",
+    "message": "part \"decoded\" note 12: onsets not in order (converter sorts)"
+  },
+  {
+    "severity": "warning",
+    "code": "notes-unsorted",
+    "message": "part \"decoded\" note 19: onsets not in order (converter sorts)"
+  },
+  {
+    "severity": "warning",
+    "code": "notes-unsorted",
+    "message": "part \"decoded\" note 26: onsets not in order (converter sorts)"
+  },
+  {
+    "severity": "warning",
+    "code": "notes-unsorted",
+    "message": "part \"decoded\" note 33: onsets not in order (converter sorts)"
+  },
+  {
+    "severity": "warning",
+    "code": "notes-unsorted",
+    "message": "part \"decoded\" note 40: onsets not in order (converter sorts)"
+  }
+]

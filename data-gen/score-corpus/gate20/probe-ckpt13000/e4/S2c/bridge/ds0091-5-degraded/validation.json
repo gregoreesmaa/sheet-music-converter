@@ -1,0 +1,97 @@
+[
+  {
+    "severity": "warning",
+    "code": "notes-unsorted",
+    "message": "part \"decoded\" note 128: onsets not in order (converter sorts)"
+  },
+  {
+    "severity": "warning",
+    "code": "notes-unsorted",
+    "message": "part \"decoded\" note 224: onsets not in order (converter sorts)"
+  },
+  {
+    "severity": "warning",
+    "code": "notes-unsorted",
+    "message": "part \"decoded\" note 435: onsets not in order (converter sorts)"
+  },
+  {
+    "severity": "warning",
+    "code": "notes-unsorted",
+    "message": "part \"decoded\" note 440: onsets not in order (converter sorts)"
+  },
+  {
+    "severity": "warning",
+    "code": "notes-unsorted",
+    "message": "part \"decoded\" note 447: onsets not in order (converter sorts)"
+  },
+  {
+    "severity": "warning",
+    "code": "notes-unsorted",
+    "message": "part \"decoded\" note 457: onsets not in order (converter sorts)"
+  },
+  {
+    "severity": "warning",
+    "code": "notes-unsorted",
+    "message": "part \"decoded\" note 470: onsets not in order (converter sorts)"
+  },
+  {
+    "severity": "warning",
+    "code": "notes-unsorted",
+    "message": "part \"decoded\" note 483: onsets not in order (converter sorts)"
+  },
+  {
+    "severity": "warning",
+    "code": "notes-unsorted",
+    "message": "part \"decoded\" note 492: onsets not in order (converter sorts)"
+  },
+  {
+    "severity": "warning",
+    "code": "notes-unsorted",
+    "message": "part \"decoded\" note 495: onsets not in order (converter sorts)"
+  },
+  {
+    "severity": "warning",
+    "code": "notes-unsorted",
+    "message": "part \"decoded\" note 510: onsets not in order (converter sorts)"
+  },
+  {
+    "severity": "warning",
+    "code": "notes-unsorted",
+    "message": "part \"decoded\" note 513: onsets not in order (converter sorts)"
+  },
+  {
+    "severity": "warning",
+    "code": "notes-unsorted",
+    "message": "part \"decoded\" note 514: onsets not in order (converter sorts)"
+  },
+  {
+    "severity": "warning",
+    "code": "notes-unsorted",
+    "message": "part \"decoded\" note 516: onsets not in order (converter sorts)"
+  },
+  {
+    "severity": "warning",
+    "code": "notes-unsorted",
+    "message": "part \"decoded\" note 517: onsets not in order (converter sorts)"
+  },
+  {
+    "severity": "warning",
+    "code": "notes-unsorted",
+    "message": "part \"decoded\" note 518: onsets not in order (converter sorts)"
+  },
+  {
+    "severity": "warning",
+    "code": "notes-unsorted",
+    "message": "part \"decoded\" note 522: onsets not in order (converter sorts)"
+  },
+  {
+    "severity": "warning",
+    "code": "notes-unsorted",
+    "message": "part \"decoded\" note 523: onsets not in order (converter sorts)"
+  },
+  {
+    "severity": "warning",
+    "code": "notes-gaps",
+    "message": "part \"decoded\": onset gaps will be filled with rests"
+  }
+]

@@ -1,0 +1,44 @@
+{
+  "input": "p079.png",
+  "model": "classical",
+  "width": 2004,
+  "height": 1620,
+  "threshold": 140,
+  "min_fill": 0.1,
+  "staff_space_px": 12.0,
+  "systems": [
+    {
+      "id": 0,
+      "bbox": [
+        0,
+        74,
+        2004,
+        107
+      ],
+      "staves": [
+        {
+          "id": 0,
+          "bbox": [
+            0,
+            74,
+            2004,
+            107
+          ],
+          "lines": [
+            76,
+            82,
+            92,
+            104
+          ],
+          "confidence": 0.59400004,
+          "complete": false
+        }
+      ]
+    }
+  ],
+  "counts": {
+    "lines": 8,
+    "staves": 1,
+    "systems": 1
+  }
+}

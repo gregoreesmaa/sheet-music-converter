@@ -1,0 +1,8 @@
+{
+  "route": "Qwen-Image-Edit probe",
+  "model": "Qwen/Qwen-Image-Edit-2511",
+  "input": "v3_med.png",
+  "steps": 10,
+  "seed": 1234,
+  "seconds": 171.6
+}

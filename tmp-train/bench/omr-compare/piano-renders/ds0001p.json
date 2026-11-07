@@ -1,0 +1,15 @@
+{
+  "source_file": "ds0001p.musicxml",
+  "format": "musicxml",
+  "renderer": "musescore-batch",
+  "font": null,
+  "text_font": null,
+  "image": "ds0001p.png",
+  "pages": ["ds0001p-1.png", "ds0001p-2.png", "ds0001p-3.png"],
+  "musicxml": "ds0001p.musicxml",
+  "image_width": 1000,
+  "image_height": 700,
+  "note_count": 501,
+  "symbols": [],
+  "warnings": []
+}

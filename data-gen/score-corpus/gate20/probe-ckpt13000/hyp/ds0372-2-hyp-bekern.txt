@@ -1,0 +1,1 @@
+clef-G-2 key-1 time-2-2 clef-G-2 key-1 time-2-2 clef-F-4 key-1 time-2-2 voice-1 bar-rest voice-2 rest half voice-3 half F 3 chord half A 3 chord half C 4 voice-2 rest half voice-3 rest half bar

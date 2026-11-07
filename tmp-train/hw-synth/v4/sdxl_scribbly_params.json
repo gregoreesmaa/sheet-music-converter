@@ -1,0 +1,11 @@
+{
+  "route": "SDXL img2img",
+  "model": "stabilityai/stable-diffusion-xl-base-1.0",
+  "input": "v2_source_crop.png (ds0002-1 768x768 band)",
+  "level": "scribbly",
+  "strength": 0.6,
+  "num_inference_steps": 25,
+  "guidance_scale": 7.5,
+  "seed": 1234,
+  "seconds": 4.0
+}

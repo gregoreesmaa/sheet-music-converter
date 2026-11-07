@@ -1,0 +1,168 @@
+{
+  "input": "sample01-2_degraded.png",
+  "model": "classical",
+  "width": 1506,
+  "height": 2170,
+  "threshold": 140,
+  "min_fill": 0.15,
+  "staff_space_px": 12.0,
+  "systems": [
+    {
+      "id": 0,
+      "bbox": [
+        0,
+        60,
+        1286,
+        118
+      ],
+      "staves": [
+        {
+          "id": 0,
+          "bbox": [
+            0,
+            60,
+            1286,
+            118
+          ],
+          "lines": [
+            62,
+            73,
+            86,
+            101,
+            115
+          ],
+          "confidence": 0.27,
+          "complete": true
+        }
+      ]
+    },
+    {
+      "id": 1,
+      "bbox": [
+        1,
+        224,
+        1506,
+        313
+      ],
+      "staves": [
+        {
+          "id": 0,
+          "bbox": [
+            1,
+            224,
+            1506,
+            257
+          ],
+          "lines": [
+            226,
+            237,
+            241,
+            248,
+            254
+          ],
+          "confidence": 0.27,
+          "complete": true
+        },
+        {
+          "id": 1,
+          "bbox": [
+            25,
+            260,
+            1506,
+            313
+          ],
+          "lines": [
+            262,
+            277,
+            289,
+            303,
+            310
+          ],
+          "confidence": 0.35,
+          "complete": true
+        }
+      ]
+    },
+    {
+      "id": 2,
+      "bbox": [
+        40,
+        596,
+        1501,
+        685
+      ],
+      "staves": [
+        {
+          "id": 0,
+          "bbox": [
+            40,
+            596,
+            1501,
+            639
+          ],
+          "lines": [
+            598,
+            610,
+            622,
+            630,
+            636
+          ],
+          "confidence": 0.25,
+          "complete": true
+        },
+        {
+          "id": 1,
+          "bbox": [
+            42,
+            645,
+            1499,
+            685
+          ],
+          "lines": [
+            647,
+            660,
+            669,
+            673,
+            682
+          ],
+          "confidence": 0.19,
+          "complete": true
+        }
+      ]
+    },
+    {
+      "id": 3,
+      "bbox": [
+        46,
+        744,
+        1488,
+        798
+      ],
+      "staves": [
+        {
+          "id": 0,
+          "bbox": [
+            46,
+            744,
+            1488,
+            798
+          ],
+          "lines": [
+            746,
+            759,
+            770,
+            783,
+            795
+          ],
+          "confidence": 0.22,
+          "complete": true
+        }
+      ]
+    }
+  ],
+  "counts": {
+    "lines": 36,
+    "staves": 6,
+    "systems": 4
+  }
+}

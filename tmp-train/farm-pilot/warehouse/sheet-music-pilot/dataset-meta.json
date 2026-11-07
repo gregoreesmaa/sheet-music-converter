@@ -1,0 +1,13 @@
+{
+  "name": "sheet-music-pilot",
+  "seed": 20261022,
+  "train_ratio": 0.8,
+  "val_ratio": 0.1,
+  "test_ratio": 0.1,
+  "counts": {
+    "test": 13,
+    "train": 77,
+    "val": 10
+  },
+  "total": 100
+}

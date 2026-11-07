@@ -1,0 +1,351 @@
+﻿[
+    {
+        "page":  "ds0091-p2",
+        "score":  "ds0091",
+        "render_page":  2,
+        "export":  {
+                       "ok":  true,
+                       "msg":  "exit=[] artifact=True",
+                       "attempts":  1,
+                       "secs":  0.8
+                   },
+        "convert":  {
+                        "ok":  true,
+                        "msg":  "exit=[] artifact=True",
+                        "attempts":  1,
+                        "secs":  0.6
+                    },
+        "split_mscx_measures":  39,
+        "split_musicxml_measures":  13,
+        "vbox_frames":  0,
+        "strip_newpage_present":  false,
+        "bekern_msg":  "page 1: untypeable rest gap 0.166 at measure 3 (split-m3); fingerprint gap 0.166/F4/staff(1,1)/tm None — same family as spike ds0091-p3/p5",
+        "disposition":  "noref-encoding-blocked",
+        "gap":  "0.166",
+        "gap_measure":  "3"
+    },
+    {
+        "page":  "ds0091-p4",
+        "score":  "ds0091",
+        "render_page":  4,
+        "export":  {
+                       "ok":  true,
+                       "msg":  "exit=[] artifact=True",
+                       "attempts":  1,
+                       "secs":  0.8
+                   },
+        "convert":  {
+                        "ok":  true,
+                        "msg":  "exit=[] artifact=True",
+                        "attempts":  1,
+                        "secs":  0.6
+                    },
+        "split_mscx_measures":  42,
+        "split_musicxml_measures":  14,
+        "vbox_frames":  0,
+        "strip_newpage_present":  false,
+        "bekern_bars":  14,
+        "bekern_tokens":  1046,
+        "disposition":  "ref",
+        "strip_hash_identical":  true
+    },
+    {
+        "page":  "ds0091-p6",
+        "score":  "ds0091",
+        "render_page":  6,
+        "export":  {
+                       "ok":  true,
+                       "msg":  "exit=[] artifact=True",
+                       "attempts":  1,
+                       "secs":  0.8
+                   },
+        "convert":  {
+                        "ok":  true,
+                        "msg":  "exit=[] artifact=True",
+                        "attempts":  1,
+                        "secs":  0.6
+                    },
+        "split_mscx_measures":  57,
+        "split_musicxml_measures":  19,
+        "vbox_frames":  0,
+        "strip_newpage_present":  false,
+        "bekern_msg":  "page 1: untypeable rest gap 0.166 at measure 9 (split-m9); fingerprint gap 0.166/F4/staff(1,1)/tm None — same family",
+        "disposition":  "noref-encoding-blocked",
+        "gap":  "0.166",
+        "gap_measure":  "9"
+    },
+    {
+        "page":  "ds0324-p2",
+        "score":  "ds0324",
+        "render_page":  2,
+        "export":  {
+                       "ok":  true,
+                       "msg":  "exit=[] artifact=True",
+                       "attempts":  1,
+                       "secs":  0.9
+                   },
+        "convert":  {
+                        "ok":  true,
+                        "msg":  "exit=[] artifact=True",
+                        "attempts":  1,
+                        "secs":  0.6
+                    },
+        "split_mscx_measures":  3,
+        "split_musicxml_measures":  1,
+        "vbox_frames":  0,
+        "strip_newpage_present":  false,
+        "bekern_bars":  1,
+        "bekern_tokens":  133,
+        "disposition":  "ref",
+        "strip_hash_identical":  true
+    },
+    {
+        "page":  "ds0324-p3",
+        "score":  "ds0324",
+        "render_page":  3,
+        "export":  {
+                       "ok":  true,
+                       "msg":  "exit=[] artifact=True",
+                       "attempts":  1,
+                       "secs":  0.9
+                   },
+        "convert":  {
+                        "ok":  true,
+                        "msg":  "exit=[] artifact=True",
+                        "attempts":  1,
+                        "secs":  0.6
+                    },
+        "split_mscx_measures":  45,
+        "split_musicxml_measures":  15,
+        "vbox_frames":  0,
+        "strip_newpage_present":  false,
+        "bekern_bars":  15,
+        "bekern_tokens":  1672,
+        "disposition":  "ref",
+        "strip_hash_identical":  true
+    },
+    {
+        "page":  "ds0324-p4",
+        "score":  "ds0324",
+        "render_page":  4,
+        "export":  {
+                       "ok":  true,
+                       "msg":  "exit=[] artifact=True",
+                       "attempts":  1,
+                       "secs":  0.9
+                   },
+        "convert":  {
+                        "ok":  true,
+                        "msg":  "exit=[] artifact=True",
+                        "attempts":  1,
+                        "secs":  0.6
+                    },
+        "split_mscx_measures":  51,
+        "split_musicxml_measures":  17,
+        "vbox_frames":  0,
+        "strip_newpage_present":  false,
+        "bekern_msg":  "page 1: unmatched tuplet-stop (number 1) at measure 8 (split-m8) — tuplet-typing variant, distinct from rest-gap family",
+        "disposition":  "noref-encoding-blocked",
+        "variant":  "tuplet-stop"
+    },
+    {
+        "page":  "ds0324-p5",
+        "score":  "ds0324",
+        "render_page":  5,
+        "export":  {
+                       "ok":  true,
+                       "msg":  "exit=[] artifact=True",
+                       "attempts":  1,
+                       "secs":  0.9
+                   },
+        "convert":  {
+                        "ok":  true,
+                        "msg":  "exit=[] artifact=True",
+                        "attempts":  1,
+                        "secs":  0.6
+                    },
+        "split_mscx_measures":  42,
+        "split_musicxml_measures":  14,
+        "vbox_frames":  0,
+        "strip_newpage_present":  false,
+        "bekern_bars":  14,
+        "bekern_tokens":  1397,
+        "disposition":  "ref",
+        "strip_hash_identical":  true
+    },
+    {
+        "page":  "ds0324-p6",
+        "score":  "ds0324",
+        "render_page":  6,
+        "export":  {
+                       "ok":  true,
+                       "msg":  "exit=[] artifact=True",
+                       "attempts":  1,
+                       "secs":  0.9
+                   },
+        "convert":  {
+                        "ok":  true,
+                        "msg":  "exit=[] artifact=True",
+                        "attempts":  1,
+                        "secs":  0.6
+                    },
+        "split_mscx_measures":  3,
+        "split_musicxml_measures":  1,
+        "vbox_frames":  0,
+        "strip_newpage_present":  false,
+        "bekern_bars":  1,
+        "bekern_tokens":  249,
+        "disposition":  "ref",
+        "strip_hash_identical":  true
+    },
+    {
+        "page":  "ds0324-p8",
+        "score":  "ds0324",
+        "render_page":  8,
+        "export":  {
+                       "ok":  true,
+                       "msg":  "exit=[] artifact=True",
+                       "attempts":  1,
+                       "secs":  0.8
+                   },
+        "convert":  {
+                        "ok":  true,
+                        "msg":  "exit=[] artifact=True",
+                        "attempts":  1,
+                        "secs":  0.6
+                    },
+        "split_mscx_measures":  12,
+        "split_musicxml_measures":  4,
+        "vbox_frames":  0,
+        "strip_newpage_present":  false,
+        "bekern_bars":  4,
+        "bekern_tokens":  250,
+        "disposition":  "ref",
+        "strip_hash_identical":  true
+    },
+    {
+        "page":  "ds0364-p1",
+        "score":  "ds0364",
+        "render_page":  1,
+        "export":  {
+                       "ok":  true,
+                       "msg":  "exit=[] artifact=True",
+                       "attempts":  1,
+                       "secs":  0.6
+                   },
+        "convert":  {
+                        "ok":  true,
+                        "msg":  "exit=[] artifact=True",
+                        "attempts":  1,
+                        "secs":  0.7
+                    },
+        "split_mscx_measures":  27,
+        "split_musicxml_measures":  9,
+        "vbox_frames":  2,
+        "strip_newpage_present":  false,
+        "bekern_bars":  9,
+        "bekern_tokens":  522,
+        "disposition":  "ref",
+        "strip_hash_identical":  true
+    },
+    {
+        "page":  "ds0364-p2",
+        "score":  "ds0364",
+        "render_page":  2,
+        "export":  {
+                       "ok":  true,
+                       "msg":  "exit=[] artifact=True",
+                       "attempts":  1,
+                       "secs":  0.6
+                   },
+        "convert":  {
+                        "ok":  true,
+                        "msg":  "exit=[] artifact=True",
+                        "attempts":  1,
+                        "secs":  0.6
+                    },
+        "split_mscx_measures":  15,
+        "split_musicxml_measures":  5,
+        "vbox_frames":  2,
+        "strip_newpage_present":  false,
+        "bekern_bars":  5,
+        "bekern_tokens":  275,
+        "disposition":  "ref",
+        "strip_hash_identical":  true
+    },
+    {
+        "page":  "ds0366-p1",
+        "score":  "ds0366",
+        "render_page":  1,
+        "export":  {
+                       "ok":  true,
+                       "msg":  "exit=[] artifact=True",
+                       "attempts":  1,
+                       "secs":  0.6
+                   },
+        "convert":  {
+                        "ok":  true,
+                        "msg":  "exit=[] artifact=True",
+                        "attempts":  1,
+                        "secs":  0.6
+                    },
+        "split_mscx_measures":  18,
+        "split_musicxml_measures":  6,
+        "vbox_frames":  2,
+        "strip_newpage_present":  false,
+        "bekern_bars":  6,
+        "bekern_tokens":  401,
+        "disposition":  "ref",
+        "strip_hash_identical":  true
+    },
+    {
+        "page":  "ds0366-p2",
+        "score":  "ds0366",
+        "render_page":  2,
+        "export":  {
+                       "ok":  true,
+                       "msg":  "exit=[] artifact=True",
+                       "attempts":  1,
+                       "secs":  0.6
+                   },
+        "convert":  {
+                        "ok":  true,
+                        "msg":  "exit=[] artifact=True",
+                        "attempts":  1,
+                        "secs":  0.6
+                    },
+        "split_mscx_measures":  18,
+        "split_musicxml_measures":  6,
+        "vbox_frames":  2,
+        "strip_newpage_present":  false,
+        "bekern_bars":  6,
+        "bekern_tokens":  459,
+        "disposition":  "ref",
+        "strip_hash_identical":  true
+    },
+    {
+        "page":  "ds0382-p1",
+        "score":  "ds0382",
+        "render_page":  1,
+        "export":  {
+                       "ok":  true,
+                       "msg":  "exit=[] artifact=True",
+                       "attempts":  1,
+                       "secs":  0.7
+                   },
+        "convert":  {
+                        "ok":  true,
+                        "msg":  "exit=[] artifact=True",
+                        "attempts":  1,
+                        "secs":  0.6
+                    },
+        "split_mscx_measures":  60,
+        "split_musicxml_measures":  20,
+        "vbox_frames":  1,
+        "strip_newpage_present":  false,
+        "bekern_bars":  20,
+        "bekern_tokens":  1073,
+        "disposition":  "ref",
+        "strip_hash_identical":  true
+    }
+]

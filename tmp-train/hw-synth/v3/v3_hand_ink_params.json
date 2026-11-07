@@ -1,0 +1,18 @@
+{
+  "route": "deterministic hand-ink wobble (no generative model)",
+  "input": "v2_source_crop.png (ds0002-1 768x768 band, top=0.18h)",
+  "seed": 1234,
+  "field_sigma_px": 18.0,
+  "max_abs_displacement_px": 1.6,
+  "ink_gain_range": [
+    0.92,
+    1.04
+  ],
+  "paper_tint_rgb": [
+    1.0,
+    0.986,
+    0.945
+  ],
+  "grain_sigma": 1.1,
+  "label_note": "topology-preserving: dark-pixel count ratio 0.9984 vs source (nothing deleted); positions wobbled at most 1.6px, so positional dark-recall reads 0.936 by design; ground-truth labels still apply"
+}

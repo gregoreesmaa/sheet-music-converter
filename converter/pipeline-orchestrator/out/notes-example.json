@@ -1,0 +1,83 @@
+{
+  "composer": "Converter",
+  "divisions": 480,
+  "key_fifths": 0,
+  "notes": [],
+  "part_name": null,
+  "parts": [
+    {
+      "name": "Piano",
+      "notes": [
+        {
+          "dur": 1.0,
+          "lyric": null,
+          "onset": 0.0,
+          "pitch": "C4",
+          "rest": false,
+          "voice": 1
+        },
+        {
+          "dur": 1.0,
+          "lyric": null,
+          "onset": 1.0,
+          "pitch": "E4",
+          "rest": false,
+          "voice": 1
+        },
+        {
+          "dur": 1.0,
+          "lyric": null,
+          "onset": 2.0,
+          "pitch": "G4",
+          "rest": false,
+          "voice": 1
+        },
+        {
+          "dur": 1.0,
+          "lyric": null,
+          "onset": 3.0,
+          "pitch": "C5",
+          "rest": false,
+          "voice": 1
+        },
+        {
+          "dur": 1.5,
+          "lyric": null,
+          "onset": 4.0,
+          "pitch": "G4",
+          "rest": false,
+          "voice": 1
+        },
+        {
+          "dur": 0.5,
+          "lyric": null,
+          "onset": 5.5,
+          "pitch": "E4",
+          "rest": false,
+          "voice": 1
+        },
+        {
+          "dur": 1.0,
+          "lyric": null,
+          "onset": 6.0,
+          "pitch": "D4",
+          "rest": false,
+          "voice": 1
+        },
+        {
+          "dur": 1.0,
+          "lyric": null,
+          "onset": 7.0,
+          "pitch": "C4",
+          "rest": false,
+          "voice": 1
+        }
+      ]
+    }
+  ],
+  "time": {
+    "beat_type": 4,
+    "beats": 4
+  },
+  "title": "Assembly Example"
+}

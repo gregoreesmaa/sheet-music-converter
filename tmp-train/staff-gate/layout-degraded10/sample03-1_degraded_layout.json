@@ -1,0 +1,15 @@
+{
+  "input": "sample03-1_degraded.jpg",
+  "model": "classical",
+  "width": 1547,
+  "height": 2182,
+  "threshold": 140,
+  "min_fill": 0.1,
+  "staff_space_px": 272.0,
+  "systems": [],
+  "counts": {
+    "lines": 4,
+    "staves": 0,
+    "systems": 0
+  }
+}

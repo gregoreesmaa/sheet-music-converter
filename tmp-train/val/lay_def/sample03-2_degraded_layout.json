@@ -1,0 +1,103 @@
+{
+  "input": "sample03-2_degraded.png",
+  "model": "classical",
+  "width": 1704,
+  "height": 2363,
+  "threshold": 140,
+  "min_fill": 0.3,
+  "staff_space_px": 10.0,
+  "systems": [
+    {
+      "id": 0,
+      "bbox": [
+        36,
+        1078,
+        1662,
+        1122
+      ],
+      "staves": [
+        {
+          "id": 0,
+          "bbox": [
+            36,
+            1078,
+            1662,
+            1122
+          ],
+          "lines": [
+            1080,
+            1090,
+            1100,
+            1110,
+            1119
+          ],
+          "confidence": 0.39,
+          "complete": true
+        }
+      ]
+    },
+    {
+      "id": 1,
+      "bbox": [
+        39,
+        1180,
+        1666,
+        1215
+      ],
+      "staves": [
+        {
+          "id": 0,
+          "bbox": [
+            39,
+            1180,
+            1666,
+            1215
+          ],
+          "lines": [
+            1182,
+            1187,
+            1192,
+            1202,
+            1212
+          ],
+          "confidence": 0.51,
+          "complete": true
+        }
+      ]
+    },
+    {
+      "id": 2,
+      "bbox": [
+        43,
+        1282,
+        1669,
+        1326
+      ],
+      "staves": [
+        {
+          "id": 0,
+          "bbox": [
+            43,
+            1282,
+            1669,
+            1326
+          ],
+          "lines": [
+            1284,
+            1294,
+            1303,
+            1313,
+            1323
+          ],
+          "confidence": 0.37,
+          "complete": true
+        }
+      ]
+    }
+  ],
+  "counts": {
+    "lines": 18,
+    "staves": 3,
+    "systems": 3
+  }
+}

@@ -1,0 +1,8 @@
+{
+  "empty_ref": true,
+  "exact_match": 0.0,
+  "hyp_empty": false,
+  "hyp_len": 69,
+  "note": "empty reference: excluded from SER aggregates; see exact_match",
+  "ref_len": 0
+}

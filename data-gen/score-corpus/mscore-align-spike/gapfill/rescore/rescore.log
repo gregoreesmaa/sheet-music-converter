@@ -1,0 +1,20 @@
+2026-11-07 11:00:49 gapfill rescore started
+2026-11-07 11:00:49 ds0198-2 clean empty=True exact=0.0 zero=[None] ser=None sec=4.59
+2026-11-07 11:00:49 ds0198-2 degraded empty=True exact=0.0 zero=[None] ser=None sec=7.678
+2026-11-07 11:00:49 ds0364-3 clean empty=True exact=0.0 zero=[None] ser=None sec=2.558
+2026-11-07 11:00:49 ds0364-3 degraded empty=True exact=0.0 zero=[None] ser=None sec=10.825
+2026-11-07 11:00:49 ds0366-3 clean empty=True exact=0.0 zero=[None] ser=None sec=8.586
+2026-11-07 11:00:49 ds0366-3 degraded empty=True exact=0.0 zero=[hyp-bekern-decode-fail] ser=None sec=24.311
+2026-11-07 11:00:49 ds0367-2 clean empty=True exact=0.0 zero=[None] ser=None sec=5.269
+2026-11-07 11:00:49 ds0367-2 degraded empty=True exact=0.0 zero=[None] ser=None sec=4.268
+2026-11-07 11:00:49 ds0372-2 clean empty=True exact=0.0 zero=[None] ser=None sec=0.534
+2026-11-07 11:00:49 ds0372-2 degraded empty=True exact=0.0 zero=[None] ser=None sec=3.783
+2026-11-07 11:00:49 ds0382-2 clean empty=True exact=0.0 zero=[None] ser=None sec=14.778
+2026-11-07 11:00:49 ds0382-2 degraded empty=True exact=0.0 zero=[hyp-bekern-decode-fail] ser=None sec=25.022
+2026-11-07 11:00:49 ds0091-3 clean f1=0.03349282296650718 zero=[None] ser=0.9838709677419355 proxy=404 sec=14.406
+2026-11-07 11:00:49 ds0091-3 degraded f1=0.0 zero=[hyp-bekern-decode-fail] ser=None proxy=None sec=28.161
+2026-11-07 11:00:49 ds0091-5 clean f1=0.04950495049504951 zero=[None] ser=0.9831649831649831 proxy=384 sec=15.456
+2026-11-07 11:00:49 ds0091-5 degraded f1=0.0 zero=[hyp-bekern-decode-fail] ser=None proxy=None sec=174.537
+2026-11-07 11:00:49 ds0324-7 clean f1=0.003868471953578337 zero=[None] ser=1.7522935779816513 proxy=515 sec=24.093
+2026-11-07 11:00:49 ds0324-7 degraded f1=0.0 zero=[None] ser=1.0 proxy=331 sec=10.63
+2026-11-07 11:00:49 done: 18 rows

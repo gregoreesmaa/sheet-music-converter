@@ -1,0 +1,15 @@
+{
+  "source_file": "ds0136.mscx",
+  "format": "mscx",
+  "renderer": "musescore-batch",
+  "font": null,
+  "text_font": null,
+  "image": "ds0136.png",
+  "pages": ["ds0136-1.png", "ds0136-2.png", "ds0136-3.png", "ds0136-4.png", "ds0136-5.png", "ds0136-6.png", "ds0136-7.png", "ds0136-8.png"],
+  "musicxml": "ds0136.musicxml",
+  "image_width": 1000,
+  "image_height": 700,
+  "note_count": 1223,
+  "symbols": [],
+  "warnings": []
+}

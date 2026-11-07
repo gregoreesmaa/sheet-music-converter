@@ -1,0 +1,516 @@
+"""MVD v1 trainer: page PNGs -> bekern ids (teacher-forced NLL).
+
+Real experiment harness (lives in tmp-train, not shipped). Usage:
+
+    .venv/Scripts/python.exe tmp-train/mvd/train.py \
+        --renders data-gen/score-corpus/big500-renders \
+        --targets tmp-train/mvd-data \
+        --pages ds0001-1 --steps 500 --eval-every 100 --out tmp-train/mvd-runs/overfit1
+
+Pairing: ``<stem>-<page>.png`` x ``<stem>-<page>-bekern.txt``; stems in
+``quarantine.txt`` (pagination-mismatched renders, untypeable pages)
+are never loaded. Images are resized to ``--height`` (aspect kept,
+LANCZOS); targets are bekern token ids padded with ``data.PAD_ID``.
+Reports teacher-forced NLL plus, on eval steps, greedy token error
+rate (Levenshtein / reference length) on the first eval page.
+Checkpoints: ``ckpt-<step>.pt`` + ``meta.json`` (vocab size pinned).
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import math
+import os
+import random
+import sys
+from pathlib import Path
+
+import torch
+from PIL import Image
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import data  # noqa: E402
+import model  # noqa: E402
+
+
+def list_pairs(renders, targets, exclude=()):
+    renders = Path(renders)
+    targets = Path(targets)
+    quar = set()
+    qf = targets / 'quarantine.txt'
+    if qf.exists():
+        quar = {ln.strip() for ln in qf.read_text(encoding='utf-8').split()
+                if ln.strip()}
+    pairs = []
+    for png in sorted(renders.glob('ds*-*.png')):
+        base = png.stem
+        stem, _, page = base.rpartition('-')
+        if not page.isdigit():
+            continue
+        if any(s in base for s in exclude):
+            continue
+        bek = targets / ('%s-%s-bekern.txt' % (stem, page))
+        if base in quar or not bek.exists():
+            continue
+        pairs.append((str(png), str(bek), base))
+    return pairs
+
+
+def filter_pages(pairs, substrings=None, exact_file=None):
+    """Select training pairs by page stem.
+
+    ``substrings``: keep pairs whose stem contains any of them (legacy,
+    can over-match: 'ds0318-1' also hits 'ds0318-10'). ``exact_file``:
+    path to a stem-per-line list, exact match only (curriculum bands).
+    When both are given the result is the union (order: substrings
+    first, then exact-only additions). Neither given returns pairs.
+    """
+    if not substrings and not exact_file:
+        return pairs
+    sel = []
+    if substrings:
+        sel += [p for p in pairs
+                if any(s in p[2] for s in substrings)]
+    if exact_file:
+        want = {ln.strip() for ln in Path(exact_file).read_text(
+            encoding='utf-8').split() if ln.strip()}
+        seen = {p[2] for p in sel}
+        sel += [p for p in pairs if p[2] in want and p[2] not in seen]
+    return sel
+
+
+META_KEYS = ('vocab', 'pages', 'height', 'lr', 'seed', 'exclude',
+             'shuffle', 'no_amp', 'accum', 'init_from', 'trunk_lr_mult',
+             'warmup', 'cosine', 'sample_p', 'pages_file')
+
+_LOCK_HELD = []
+
+
+def acquire_lock(out):
+    """Claim ``<out>/.lock`` as this run's single-writer token.
+
+    Refuses with exit 1 when the file already exists. The lock holds
+    our pid and is removed at clean exit; a killed run leaves it
+    behind, so the refusal names the exact file to delete ONLY after
+    confirming no training process is using this ``--out`` dir.
+    """
+    import atexit
+    out = Path(out)
+    lock = out / '.lock'
+    try:
+        fd = os.open(str(lock), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+    except FileExistsError:
+        sys.exit('refusing: %s is locked by another run '
+                 '(delete %s only if no training process is using it)'
+                 % (out, lock))
+    with os.fdopen(fd, 'w') as f:
+        f.write('%d\n' % os.getpid())
+    _LOCK_HELD.append(str(lock))
+
+    def _release(path=str(lock)):
+        try:
+            Path(path).unlink()
+        except FileNotFoundError:
+            pass
+    atexit.register(_release)
+
+
+def build_meta(args, pairs):
+    """Full config fingerprint recorded in ``<out>/meta.json``."""
+    return {
+        'vocab': len(data.VOCAB), 'pages': [p[2] for p in pairs],
+        'height': args.height, 'lr': args.lr, 'seed': args.seed,
+        'exclude': args.exclude, 'shuffle': args.shuffle,
+        'no_amp': args.no_amp, 'accum': args.accum,
+        'init_from': args.init_from, 'trunk_lr_mult': args.trunk_lr_mult,
+        'warmup': args.warmup, 'cosine': args.cosine,
+        'sample_p': args.sample_p, 'pages_file': args.pages_file,
+    }
+
+
+def check_resume(out, meta):
+    """None when ``--resume`` may proceed, else a refusal message.
+
+    Compares the FULL config fingerprint, not just the pair list: any
+    changed field means the checkpoints on disk belong to a different
+    run, so resuming would silently corrupt the schedule and sidecars.
+    """
+    mf = Path(out) / 'meta.json'
+    if not mf.exists():
+        return None
+    old = json.loads(mf.read_text(encoding='utf-8'))
+    for k in META_KEYS:
+        if old.get(k) != meta.get(k):
+            return ('refusing --resume: config field %r changed '
+                    '(start a fresh --out dir instead)' % k)
+    return None
+
+
+def atomic_write_text(path, text):
+    """Write text via tmp+rename+fsync so a kill leaves no half-file."""
+    path = Path(path)
+    tmp = path.with_name(path.name + '.tmp')
+    with open(tmp, 'w', encoding='utf-8') as f:
+        f.write(text)
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(tmp, path)
+
+
+def atomic_torch_save(obj, path):
+    """torch.save via tmp+rename+fsync so a kill leaves no half-file."""
+    path = Path(path)
+    tmp = path.with_name(path.name + '.tmp')
+    with open(tmp, 'wb') as f:
+        torch.save(obj, f)
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(tmp, path)
+
+
+def load_image(path, height):
+    img = Image.open(path).convert('RGB')
+    w, h = img.size
+    nw = max(1, round(w * height / h))
+    img = img.resize((nw, height), Image.LANCZOS)
+    px = torch.from_numpy(
+        __import__('numpy').asarray(img).copy()).float().div_(255.0)
+    # ImageNet standardization (statistics only, no pretrained weights:
+    # torchvision weights carry ImageNet dataset terms, so the trunk
+    # trains from scratch). The 93%-white pages sit at +1.9 sigma
+    # background with negative strokes — the trunk's native diet —
+    # instead of a [0,1] wash that starves early trunk gradients while
+    # the decoder LM learns unconditioned priors (epoch-2 collapse:
+    # identical mem for all pages, identical greedy hyps).
+    mean = torch.tensor([0.485, 0.456, 0.406]).view(3, 1, 1)
+    std = torch.tensor([0.229, 0.224, 0.225]).view(3, 1, 1)
+    return px.permute(2, 0, 1).sub_(mean).div_(std)
+
+
+def collate(batch, height):
+    imgs = torch.stack([load_image(p, height) for p, _, _ in batch])
+    # Every target ends with EOS: without it the model never observes a
+    # stop signal and greedy decoding always runs to max_len.
+    ids = [data.encode(data.load_bekern(b)) + [data.EOS_ID]
+           for _, b, _ in batch]
+    n = max(len(x) for x in ids)
+    tgt = torch.full((len(ids), n), data.PAD_ID, dtype=torch.long)
+    for i, x in enumerate(ids):
+        tgt[i, :len(x)] = torch.tensor(x, dtype=torch.long)
+    return imgs, tgt
+
+
+def build_optimizer(net, lr, trunk_mult=1.0, warmup=0, cosine=False,
+                    total_updates=1):
+    """Two-group AdamW + optional warmup/cosine schedule.
+
+    Trunk group (``encoder.*``, ``proj.*``) runs at ``lr * trunk_mult``;
+    decoder group at ``lr``. The LambdaLR schedule counts OPTIMIZER
+    updates (post-accum flushes): linear warmup over ``warmup`` updates,
+    then optional cosine decay to ~0 over ``total_updates``. Defaults
+    (mult 1.0, no warmup, no cosine) reproduce the legacy single-LR run.
+
+    Scheduler state IS checkpointed (``opt-<step>.pt`` sidecar next to
+    each ``ckpt-<step>.pt``): --resume restores optimizer momentum and
+    the LambdaLR position when the sidecar exists and the optimizer
+    hyperparameters match; otherwise it starts fresh (legacy
+    weights-only behavior, with a note). ``ckpt-*.pt`` stays
+    weights-only so inference loading never changes.
+    """
+    trunk_params = [p for n, p in net.named_parameters()
+                    if n.startswith(('encoder.', 'proj.'))]
+    dec_params = [p for n, p in net.named_parameters()
+                  if not n.startswith(('encoder.', 'proj.'))]
+    assert trunk_params and dec_params, 'param-group split is empty'
+    assert (len(trunk_params) + len(dec_params)
+            == len(list(net.parameters()))), 'param overlap/leak'
+    opt = torch.optim.AdamW([{'params': trunk_params, 'lr': lr},
+                             {'params': dec_params, 'lr': lr}])
+    if warmup <= 0 and not cosine:
+        return opt, None
+
+    def make_mult(mult):
+        def mult_fn(u):
+            u = float(u)
+            if warmup > 0 and u < warmup:
+                return mult * (u + 1.0) / warmup
+            if cosine:
+                span = max(1, total_updates - warmup)
+                t = min(1.0, max(0.0, (u - warmup) / span))
+                return mult * (0.5 + 0.5 * math.cos(math.pi * t))
+            return mult
+        return mult_fn
+
+    sched = torch.optim.lr_scheduler.LambdaLR(
+        opt, [make_mult(trunk_mult), make_mult(1.0)])
+    return opt, sched
+
+
+def edit_distance(a, b):
+    prev = list(range(len(b) + 1))
+    for i, ca in enumerate(a, 1):
+        cur = [i] + [0] * len(b)
+        for j, cb in enumerate(b, 1):
+            cur[j] = min(prev[j] + 1, cur[j - 1] + 1,
+                         prev[j - 1] + (ca != cb))
+        prev = cur
+    return prev[len(b)]
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument('--renders', required=True)
+    ap.add_argument('--targets', required=True)
+    ap.add_argument('--pages', nargs='*', default=None,
+                    help='only pages containing one of these substrings')
+    ap.add_argument('--pages-file', default=None,
+                    help='stem-per-line list for EXACT page selection '
+                         '(curriculum bands; avoids --pages substring '
+                         'collisions). Unions with --pages when both given.')
+    ap.add_argument('--exclude', nargs='*', default=[],
+                    help='drop pages containing any of these substrings '
+                         '(held-out gate sets, e.g. ds0005)')
+    ap.add_argument('--shuffle', action='store_true',
+                    help='shuffle pair order once with Random(seed) before '
+                         'training; recorded in meta.json and enforced '
+                         'on --resume')
+    ap.add_argument('--steps', type=int, default=500)
+    ap.add_argument('--eval-every', type=int, default=100)
+    ap.add_argument('--height', type=int, default=1024)
+    ap.add_argument('--lr', type=float, default=3e-4)
+    ap.add_argument('--no-amp', action='store_true',
+                    help='disable fp16 autocast (full fp32). Use after an '
+                         'AMP overflow: finite weights but NaN loss/memd '
+                         '(epoch-3 extension diverged at step ~5920 with '
+                         'all-finite ckpt-6000).')
+    ap.add_argument('--accum', type=int, default=1,
+                    help='gradient accumulation: optimizer steps every K '
+                         'pages (effective batch K at batch-1 memory). '
+                         'Pending grads flush at every eval/final step, so '
+                         'checkpoints always sit on update boundaries and '
+                         '--resume regroups identically.')
+    ap.add_argument('--seed', type=int, default=0)
+    ap.add_argument('--out', required=True)
+    ap.add_argument('--resume', action='store_true',
+                    help='load the latest ckpt-<step>.pt and continue '
+                         'after its step (step->page mapping is '
+                         'deterministic, so this is exact)')
+    ap.add_argument('--init-from', default=None,
+                    help='curriculum handoff: load this ckpt-<step>.pt as '
+                         'starting weights for a FRESH run (different page '
+                         'set allowed; step counter restarts at 1, '
+                         'optimizer restarts). Not combinable with --resume.')
+    ap.add_argument('--trunk-lr-mult', type=float, default=1.0,
+                    help='LR multiplier for the vision trunk '
+                         '(encoder.* + proj.*) vs the decoder. Reviewer '
+                         'rec #1: 10x lets the random trunk outrun the '
+                         'decoder LM prior. 1.0 = legacy single-LR.')
+    ap.add_argument('--warmup', type=int, default=0,
+                    help='linear LR warmup over this many OPTIMIZER updates '
+                         '(0 = off). Counts optimizer steps (post-accum), '
+                         'not pages.')
+    ap.add_argument('--cosine', action='store_true',
+                    help='cosine-decay LRs to ~0 over the run after warmup.')
+    ap.add_argument('--sample-p', type=float, default=0.0,
+                    help='two-pass scheduled-sampling probability per input '
+                         'token (0.0 = pure teacher forcing, legacy). '
+                         'Reviewer rec #2: anneal 0 -> 0.3 across stages '
+                         'manually; this flag is the constant-p mechanism.')
+    args = ap.parse_args()
+
+    torch.manual_seed(args.seed)
+    random.seed(args.seed)
+    device = 'cuda' if torch.cuda.is_available() else 'cpu'
+    print('device:', device, '| torch:', torch.__version__)
+
+    pairs = list_pairs(args.renders, args.targets, exclude=args.exclude)
+    pairs = filter_pages(pairs, args.pages, args.pages_file)
+    assert pairs, 'no training pairs selected'
+    if args.shuffle:
+        random.Random(args.seed).shuffle(pairs)
+    print('pairs:', len(pairs))
+
+    net = model.MvdNet(vocab=len(data.VOCAB) + 3).to(device)
+    K0 = max(1, args.accum)
+    total_updates = (args.steps // K0 + 2 * (args.steps //
+                     max(1, args.eval_every) + 1) + 2)
+    opt, sched = build_optimizer(net, args.lr, args.trunk_lr_mult,
+                                 args.warmup, args.cosine, total_updates)
+    if args.trunk_lr_mult != 1.0:
+        print('trunk LR x%.1f (differential groups)' % args.trunk_lr_mult)
+    if args.warmup > 0 or args.cosine:
+        print('schedule: warmup %d updates, cosine=%s (horizon ~%d updates)'
+              % (args.warmup, args.cosine, total_updates))
+    amp = (device == 'cuda') and not args.no_amp
+    if args.no_amp:
+        print('AMP disabled: full fp32')
+    scaler = torch.amp.GradScaler('cuda', enabled=amp)
+
+    out = Path(args.out)
+    out.mkdir(parents=True, exist_ok=True)
+    acquire_lock(out)
+    meta = build_meta(args, pairs)
+    if args.resume:
+        refusal = check_resume(out, meta)
+        if refusal is not None:
+            sys.exit(refusal)
+    atomic_write_text(out / 'meta.json', json.dumps(meta, indent=1))
+
+    start = 1
+    resumed_ckpt = None
+    if args.resume and args.init_from:
+        sys.exit('refusing: --resume and --init-from are exclusive '
+                 '(resume continues one run; init starts a fresh one)')
+    if args.init_from:
+        state = torch.load(args.init_from, map_location='cpu',
+                           weights_only=True)
+        print('init weights from %s (fresh schedule)' % args.init_from)
+    if args.resume:
+        ckpts = sorted(out.glob('ckpt-*.pt'),
+                       key=lambda p: int(p.stem.split('-')[1]))
+        if ckpts:
+            last = ckpts[-1]
+            state = torch.load(last, map_location='cpu', weights_only=True)
+            start = int(last.stem.split('-')[1]) + 1
+            resumed_ckpt = start - 1
+            print('resuming from %s (step %d)' % (last.name, start - 1))
+        else:
+            state = None
+            print('no checkpoint found, starting fresh')
+    elif args.init_from is None:
+        state = None
+
+    if state is not None:
+        # Weights only here; optimizer/scheduler restore happens below
+        # (after `updates` exists) from the opt-<step>.pt sidecar.
+        net.load_state_dict(state)
+    n = len(pairs)
+    K = max(1, args.accum)
+    opt.zero_grad()
+    pending = 0
+    updates = [0]
+    if args.resume and resumed_ckpt is not None:
+        hp_now = {'lr': args.lr, 'trunk_mult': args.trunk_lr_mult,
+                  'warmup': args.warmup, 'accum': args.accum,
+                  'cosine': args.cosine}
+        sidecar = out / ('opt-%d.pt' % resumed_ckpt)
+        if sidecar.exists():
+            blob = torch.load(sidecar, map_location='cpu',
+                              weights_only=True)
+            if blob.get('hp') == hp_now:
+                opt.load_state_dict(blob['opt'])
+                if (sched is not None
+                        and blob.get('sched') is not None):
+                    sched.load_state_dict(blob['sched'])
+                updates[0] = int(blob.get('updates', 0))
+                print('resumed optimizer+scheduler from %s (updates=%d)'
+                      % (sidecar.name, updates[0]))
+            else:
+                print('optimizer hyperparams changed since %s; starting '
+                      'fresh optimizer (weights kept)' % sidecar.name)
+        else:
+            print('no optimizer sidecar for ckpt-%d; starting fresh '
+                  'optimizer (legacy weights-only resume)' % resumed_ckpt)
+
+    def flush():
+        # One guarded optimizer step: unscale, bound, step.
+        # (NaN-cliff note: epoch 3 died at step ~5920 from AMP fp16
+        # overflow off exploding trunk activations; fp32 + this
+        # clipping runs clean. scaler.step still skips inf/NaN grads.)
+        scaler.unscale_(opt)
+        torch.nn.utils.clip_grad_norm_(net.parameters(), 1.0)
+        scaler.step(opt)
+        scaler.update()
+        opt.zero_grad()
+        updates[0] += 1
+        if sched is not None:
+            sched.step()
+
+    for step in range(start, args.steps + 1):
+        batch = [pairs[(step - 1) % n]]
+        imgs, tgt = collate(batch, args.height)
+        imgs, tgt = imgs.to(device), tgt.to(device)
+        with torch.amp.autocast('cuda', enabled=amp):
+            loss = net.loss(imgs, tgt, sample_p=args.sample_p) / K
+        scaler.scale(loss).backward()
+        pending += 1
+        if pending >= K:
+            flush()
+            pending = 0
+        if step == 1 or step % 50 == 0 or step == args.steps:
+            print('step %d/%d loss %.4f' % (step, args.steps,
+                                            loss.item() * K),
+                  flush=True)
+        if step % args.eval_every == 0 or step == args.steps:
+            if pending:
+                flush()
+                pending = 0
+            # Fixed reference page: rotating with the training batch made
+            # eval TER incomparable across steps.
+            net.eval()
+            with torch.no_grad():
+                eimgs, etgt = collate([pairs[0]], args.height)
+                eimgs = eimgs.to(device)
+                # Encoder-collapse guard (epoch 2: mem went constant
+                # across pages while loss kept falling). Two probe
+                # images through encode(): pairwise distance ~0 means
+                # the decoder is learning an unconditioned prior.
+                # Sequential encodes, mean-pooled: page widths vary at
+                # fixed height, so neither stacking nor flattening works
+                # across pages (seq len h*w differs). The mean-pooled
+                # distance still guards the collapse mode (identical mem
+                # for all pages -> ~0). ConvNeXt uses LayerNorm (no batch
+                # interaction), so sequential == batched per page.
+                m0 = net.encode(load_image(
+                    pairs[0][0], args.height).unsqueeze(0).to(device))
+                m1 = net.encode(load_image(
+                    pairs[1 % len(pairs)][0],
+                    args.height).unsqueeze(0).to(device))
+                memd = (m0.mean(dim=1).reshape(-1)
+                        - m1.mean(dim=1).reshape(-1)).norm().item()
+                hyp = net.greedy(eimgs, max_len=etgt.shape[1] + 16)
+            ref = etgt[0].tolist()
+            ref = [x for x in ref if x != data.PAD_ID]
+            hyp = hyp[0].tolist()
+            eos_hit = data.EOS_ID in hyp
+            if eos_hit:
+                hyp = hyp[:hyp.index(data.EOS_ID)]
+            ter = edit_distance(hyp, ref) / max(1, len(ref))
+            exact = 'EXACT' if hyp == ref else ''
+            # Blank-image grounding probe: a white page through encode()
+            # with the same standardization as load_image. blankd ~0
+            # while memd > 0 means the decoder keys off page identity
+            # but not pixels; blankd ~ memd ~ 0 is full collapse.
+            _mean = torch.tensor([0.485, 0.456, 0.406]).view(3, 1, 1)
+            _std = torch.tensor([0.229, 0.224, 0.225]).view(3, 1, 1)
+            _blank = torch.full((3, args.height, args.height), 1.0)
+            _blank = _blank.sub_(_mean).div_(_std).unsqueeze(0).to(device)
+            _mb = net.encode(_blank)
+            blankd = (m0.mean(dim=1).reshape(-1)
+                      - _mb.mean(dim=1).reshape(-1)).norm().item()
+            print('  eval page=%s len(ref)=%d len(hyp)=%d TER=%.4f '
+                  'memd=%.1f blankd=%.1f %s %s'
+                  % (pairs[0][2], len(ref), len(hyp), ter, memd, blankd,
+                     'EOS' if eos_hit else 'NOEOS', exact),
+                  flush=True)
+            atomic_torch_save(net.state_dict(), out / ('ckpt-%d.pt' % step))
+            # Optimizer/scheduler sidecar: makes --resume continue the
+            # schedule instead of restarting it. ckpt-*.pt stays
+            # weights-only for inference loading.
+            atomic_torch_save({'step': step, 'updates': updates[0],
+                               'opt': opt.state_dict(),
+                               'sched': (sched.state_dict()
+                                         if sched is not None else None),
+                               'hp': {'lr': args.lr,
+                                      'trunk_mult': args.trunk_lr_mult,
+                                      'warmup': args.warmup,
+                                      'accum': args.accum,
+                                      'cosine': args.cosine}},
+                              out / ('opt-%d.pt' % step))
+            net.train()
+    print('done:', args.out)
+
+
+if __name__ == '__main__':
+    main()

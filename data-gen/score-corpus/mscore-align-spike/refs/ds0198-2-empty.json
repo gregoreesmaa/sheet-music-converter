@@ -1,0 +1,15 @@
+{
+    "page":  "ds0198-2",
+    "bars":  0,
+    "tokens":  0,
+    "ref":  "ds0198-2-bekern.txt",
+    "ref_bytes":  0,
+    "protocol":  "EMPTY",
+    "render_measures":  0,
+    "split_mscx_measures":  0,
+    "split_musicxml_measures":  0,
+    "vbox_frames":  2,
+    "visual":  "1-4 Hochdeutsch poem + title",
+    "visual_notation_free":  true,
+    "note":  "notation-free page: never fabricate a note ref"
+}

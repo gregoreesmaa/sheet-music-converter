@@ -1,0 +1,4182 @@
+{
+  "tool": "system-crop",
+  "version": 1,
+  "seed": 20261107,
+  "stage": "system-crop",
+  "pad_spaces": 1.0,
+  "pages": [
+    {
+      "page_id": "ds0003-1",
+      "source": "C:\\Users\\grego\\AppData\\Local\\Temp\\syscrop-stage\\ds0003\\ds0003-1.png",
+      "width": 2481,
+      "height": 3507,
+      "staff_space_px": 15.0,
+      "header_source": "musicxml:..\\..\\data-gen\\score-corpus\\big500-renders\\ds0003.musicxml",
+      "score_measures": 146,
+      "systems": [
+        {
+          "system_id": 0,
+          "crop": "ds0003-1-sys00.png",
+          "crop_w": 1071,
+          "crop_h": 55,
+          "layout_bbox": [
+            719,
+            237,
+            1760,
+            262
+          ],
+          "bbox_xyxy": [
+            704,
+            222,
+            1775,
+            277
+          ],
+          "pad_px": 15,
+          "staff_space_px": 15.0,
+          "staves": [
+            {
+              "id": 0,
+              "complete": false,
+              "lines_crop": [
+                17,
+                24,
+                28,
+                37
+              ]
+            }
+          ],
+          "barlines_crop": [
+            23,
+            54,
+            192,
+            207,
+            285,
+            303,
+            350,
+            365,
+            381,
+            410,
+            426,
+            442,
+            534,
+            550,
+            564,
+            578,
+            593,
+            696,
+            780,
+            854,
+            897,
+            984,
+            1004
+          ],
+          "bar_start": 1,
+          "bar_end": 23,
+          "bar_anchor": "stub-cumulative-detected-barlines",
+          "clef": "clef-G-2",
+          "key": "key+0",
+          "time": "time-4-4",
+          "carried_from": "musicxml:..\\..\\data-gen\\score-corpus\\big500-renders\\ds0003.musicxml",
+          "bekern_stub": "ds0003-1-sys00.bekern",
+          "crop_stream": "98e4ba1cc67582c0"
+        },
+        {
+          "system_id": 1,
+          "crop": "ds0003-1-sys01.png",
+          "crop_w": 2273,
+          "crop_h": 56,
+          "layout_bbox": [
+            118,
+            509,
+            2361,
+            535
+          ],
+          "bbox_xyxy": [
+            103,
+            494,
+            2376,
+            550
+          ],
+          "pad_px": 15,
+          "staff_space_px": 15.0,
+          "staves": [
+            {
+              "id": 0,
+              "complete": false,
+              "lines_crop": [
+                17,
+                22,
+                32,
+                38
+              ]
+            }
+          ],
+          "barlines_crop": [
+            21,
+            59,
+            71,
+            84,
+            96,
+            108,
+            163,
+            200,
+            260,
+            286,
+            299,
+            311,
+            323,
+            335,
+            349,
+            384,
+            420,
+            473,
+            485,
+            542,
+            556,
+            571,
+            607,
+            638,
+            665,
+            678,
+            703,
+            738,
+            751
+          ],
+          "bar_start": 24,
+          "bar_end": 52,
+          "bar_anchor": "stub-cumulative-detected-barlines",
+          "clef": "clef-G-2",
+          "key": "key+0",
+          "time": "time-4-4",
+          "carried_from": "ds0003-1-sys00",
+          "bekern_stub": "ds0003-1-sys01.bekern",
+          "crop_stream": "f1d1b19579ac2dd5"
+        },
+        {
+          "system_id": 2,
+          "crop": "ds0003-1-sys02.png",
+          "crop_w": 2123,
+          "crop_h": 96,
+          "layout_bbox": [
+            270,
+            830,
+            2363,
+            896
+          ],
+          "bbox_xyxy": [
+            255,
+            815,
+            2378,
+            911
+          ],
+          "pad_px": 15,
+          "staff_space_px": 15.0,
+          "staves": [
+            {
+              "id": 0,
+              "complete": true,
+              "lines_crop": [
+                17,
+                32,
+                48,
+                63,
+                78
+              ]
+            }
+          ],
+          "barlines_crop": [
+            42,
+            797,
+            1454,
+            2106
+          ],
+          "bar_start": 53,
+          "bar_end": 56,
+          "bar_anchor": "stub-cumulative-detected-barlines",
+          "clef": "clef-G-2",
+          "key": "key+0",
+          "time": "time-4-4",
+          "carried_from": "ds0003-1-sys01",
+          "bekern_stub": "ds0003-1-sys02.bekern",
+          "crop_stream": "6e957f142f66a635"
+        },
+        {
+          "system_id": 3,
+          "crop": "ds0003-1-sys03.png",
+          "crop_w": 2123,
+          "crop_h": 97,
+          "layout_bbox": [
+            270,
+            1019,
+            2363,
+            1086
+          ],
+          "bbox_xyxy": [
+            255,
+            1004,
+            2378,
+            1101
+          ],
+          "pad_px": 15,
+          "staff_space_px": 15.0,
+          "staves": [
+            {
+              "id": 0,
+              "complete": true,
+              "lines_crop": [
+                17,
+                33,
+                48,
+                64,
+                79
+              ]
+            }
+          ],
+          "barlines_crop": [
+            42,
+            797,
+            1454,
+            2106
+          ],
+          "bar_start": 57,
+          "bar_end": 60,
+          "bar_anchor": "stub-cumulative-detected-barlines",
+          "clef": "clef-G-2",
+          "key": "key+0",
+          "time": "time-4-4",
+          "carried_from": "ds0003-1-sys02",
+          "bekern_stub": "ds0003-1-sys03.bekern",
+          "crop_stream": "6d013cac472fcd41"
+        },
+        {
+          "system_id": 4,
+          "crop": "ds0003-1-sys04.png",
+          "crop_w": 2300,
+          "crop_h": 126,
+          "layout_bbox": [
+            93,
+            1459,
+            2363,
+            1555
+          ],
+          "bbox_xyxy": [
+            78,
+            1444,
+            2378,
+            1570
+          ],
+          "pad_px": 15,
+          "staff_space_px": 15.0,
+          "staves": [
+            {
+              "id": 0,
+              "complete": true,
+              "lines_crop": [
+                17,
+                23,
+                32,
+                47,
+                51
+              ]
+            },
+            {
+              "id": 1,
+              "complete": false,
+              "lines_crop": [
+                63,
+                78,
+                92,
+                108
+              ]
+            }
+          ],
+          "barlines_crop": [
+            41,
+            252,
+            691,
+            868,
+            1004,
+            1102,
+            1248,
+            1345,
+            1443,
+            1571,
+            1585,
+            1620,
+            1717,
+            1815,
+            1961,
+            2058,
+            2155,
+            2283
+          ],
+          "bar_start": 61,
+          "bar_end": 78,
+          "bar_anchor": "stub-cumulative-detected-barlines",
+          "clef": "clef-G-2",
+          "key": "key+0",
+          "time": "time-4-4",
+          "carried_from": "ds0003-1-sys03",
+          "bekern_stub": "ds0003-1-sys04.bekern",
+          "crop_stream": "82d120763d3d2d4e"
+        },
+        {
+          "system_id": 5,
+          "crop": "ds0003-1-sys05.png",
+          "crop_w": 2300,
+          "crop_h": 96,
+          "layout_bbox": [
+            93,
+            1628,
+            2363,
+            1694
+          ],
+          "bbox_xyxy": [
+            78,
+            1613,
+            2378,
+            1709
+          ],
+          "pad_px": 15,
+          "staff_space_px": 15.0,
+          "staves": [
+            {
+              "id": 0,
+              "complete": true,
+              "lines_crop": [
+                17,
+                32,
+                47,
+                63,
+                78
+              ]
+            }
+          ],
+          "barlines_crop": [
+            41,
+            868,
+            889,
+            1132,
+            1571,
+            2283
+          ],
+          "bar_start": 79,
+          "bar_end": 84,
+          "bar_anchor": "stub-cumulative-detected-barlines",
+          "clef": "clef-G-2",
+          "key": "key+0",
+          "time": "time-4-4",
+          "carried_from": "ds0003-1-sys04",
+          "bekern_stub": "ds0003-1-sys05.bekern",
+          "crop_stream": "67c52b6cdabfeb9e"
+        },
+        {
+          "system_id": 6,
+          "crop": "ds0003-1-sys06.png",
+          "crop_w": 2300,
+          "crop_h": 113,
+          "layout_bbox": [
+            93,
+            2066,
+            2363,
+            2149
+          ],
+          "bbox_xyxy": [
+            78,
+            2051,
+            2378,
+            2164
+          ],
+          "pad_px": 15,
+          "staff_space_px": 15.0,
+          "staves": [
+            {
+              "id": 0,
+              "complete": true,
+              "lines_crop": [
+                17,
+                22,
+                33,
+                48,
+                57
+              ]
+            },
+            {
+              "id": 1,
+              "complete": false,
+              "lines_crop": [
+                63,
+                79,
+                95
+              ]
+            }
+          ],
+          "barlines_crop": [
+            41,
+            151,
+            242,
+            333,
+            469,
+            561,
+            651,
+            770,
+            814,
+            942,
+            969,
+            996,
+            1069,
+            1178,
+            1360,
+            1524,
+            1573,
+            1938,
+            2283
+          ],
+          "bar_start": 85,
+          "bar_end": 103,
+          "bar_anchor": "stub-cumulative-detected-barlines",
+          "clef": "clef-G-2",
+          "key": "key+0",
+          "time": "time-4-4",
+          "carried_from": "ds0003-1-sys05",
+          "bekern_stub": "ds0003-1-sys06.bekern",
+          "crop_stream": "0000aefb270b20a8"
+        },
+        {
+          "system_id": 7,
+          "crop": "ds0003-1-sys07.png",
+          "crop_w": 2300,
+          "crop_h": 135,
+          "layout_bbox": [
+            93,
+            2263,
+            2363,
+            2368
+          ],
+          "bbox_xyxy": [
+            78,
+            2248,
+            2378,
+            2383
+          ],
+          "pad_px": 15,
+          "staff_space_px": 15.0,
+          "staves": [
+            {
+              "id": 0,
+              "complete": true,
+              "lines_crop": [
+                17,
+                32,
+                47,
+                63,
+                78
+              ]
+            },
+            {
+              "id": 1,
+              "complete": false,
+              "lines_crop": [
+                94,
+                100,
+                109,
+                117
+              ]
+            }
+          ],
+          "barlines_crop": [
+            41,
+            133,
+            350,
+            361,
+            429,
+            452,
+            661,
+            679,
+            770,
+            1524,
+            1555,
+            2283
+          ],
+          "bar_start": 104,
+          "bar_end": 115,
+          "bar_anchor": "stub-cumulative-detected-barlines",
+          "clef": "clef-G-2",
+          "key": "key+0",
+          "time": "time-4-4",
+          "carried_from": "ds0003-1-sys06",
+          "bekern_stub": "ds0003-1-sys07.bekern",
+          "crop_stream": "3c105b6e97242728"
+        },
+        {
+          "system_id": 8,
+          "crop": "ds0003-1-sys08.png",
+          "crop_w": 2300,
+          "crop_h": 303,
+          "layout_bbox": [
+            93,
+            2701,
+            2363,
+            2974
+          ],
+          "bbox_xyxy": [
+            78,
+            2686,
+            2378,
+            2989
+          ],
+          "pad_px": 15,
+          "staff_space_px": 15.0,
+          "staves": [
+            {
+              "id": 0,
+              "complete": true,
+              "lines_crop": [
+                17,
+                33,
+                48,
+                55,
+                64
+              ]
+            },
+            {
+              "id": 1,
+              "complete": true,
+              "lines_crop": [
+                111,
+                116,
+                126,
+                152,
+                157
+              ]
+            },
+            {
+              "id": 2,
+              "complete": false,
+              "lines_crop": [
+                167,
+                173,
+                185
+              ]
+            },
+            {
+              "id": 3,
+              "complete": true,
+              "lines_crop": [
+                232,
+                240,
+                254,
+                270,
+                285
+              ]
+            }
+          ],
+          "barlines_crop": [
+            41,
+            992,
+            1356,
+            1461,
+            1566,
+            1671,
+            1776,
+            2283
+          ],
+          "bar_start": 116,
+          "bar_end": 123,
+          "bar_anchor": "stub-cumulative-detected-barlines",
+          "clef": "clef-G-2",
+          "key": "key+0",
+          "time": "time-4-4",
+          "carried_from": "ds0003-1-sys07",
+          "bekern_stub": "ds0003-1-sys08.bekern",
+          "crop_stream": "6395c6a6291b572e"
+        },
+        {
+          "system_id": 9,
+          "crop": "ds0003-1-sys09.png",
+          "crop_w": 2300,
+          "crop_h": 97,
+          "layout_bbox": [
+            93,
+            3099,
+            2363,
+            3166
+          ],
+          "bbox_xyxy": [
+            78,
+            3084,
+            2378,
+            3181
+          ],
+          "pad_px": 15,
+          "staff_space_px": 15.0,
+          "staves": [
+            {
+              "id": 0,
+              "complete": true,
+              "lines_crop": [
+                17,
+                33,
+                48,
+                63,
+                79
+              ]
+            }
+          ],
+          "barlines_crop": [
+            41,
+            992,
+            2283
+          ],
+          "bar_start": 124,
+          "bar_end": 126,
+          "bar_anchor": "stub-cumulative-detected-barlines",
+          "clef": "clef-G-2",
+          "key": "key+0",
+          "time": "time-4-4",
+          "carried_from": "ds0003-1-sys08",
+          "bekern_stub": "ds0003-1-sys09.bekern",
+          "crop_stream": "2583bda2386a1d73"
+        }
+      ]
+    },
+    {
+      "page_id": "ds0003-2",
+      "source": "C:\\Users\\grego\\AppData\\Local\\Temp\\syscrop-stage\\ds0003\\ds0003-2.png",
+      "width": 2481,
+      "height": 3507,
+      "staff_space_px": 15.0,
+      "header_source": "musicxml:..\\..\\data-gen\\score-corpus\\big500-renders\\ds0003.musicxml",
+      "score_measures": 146,
+      "systems": [
+        {
+          "system_id": 0,
+          "crop": "ds0003-2-sys00.png",
+          "crop_w": 2275,
+          "crop_h": 176,
+          "layout_bbox": [
+            118,
+            199,
+            2363,
+            345
+          ],
+          "bbox_xyxy": [
+            103,
+            184,
+            2378,
+            360
+          ],
+          "pad_px": 15,
+          "staff_space_px": 15.0,
+          "staves": [
+            {
+              "id": 0,
+              "complete": true,
+              "lines_crop": [
+                17,
+                41,
+                57,
+                72,
+                87
+              ]
+            },
+            {
+              "id": 1,
+              "complete": false,
+              "lines_crop": [
+                142,
+                148,
+                158
+              ]
+            }
+          ],
+          "barlines_crop": [
+            16,
+            139,
+            148,
+            170,
+            296,
+            308,
+            400,
+            409,
+            535,
+            545,
+            556,
+            580,
+            589,
+            599,
+            1040,
+            1062,
+            1204,
+            1252,
+            1334,
+            1361,
+            1371,
+            1513,
+            1522,
+            1535,
+            1559,
+            1826,
+            1836,
+            1845,
+            1855,
+            1886,
+            1895,
+            1919,
+            1928,
+            2014,
+            2124,
+            2151,
+            2166
+          ],
+          "bar_start": 1,
+          "bar_end": 37,
+          "bar_anchor": "stub-cumulative-detected-barlines",
+          "clef": "clef-G-2",
+          "key": "key+0",
+          "time": "time-4-4",
+          "carried_from": "musicxml:..\\..\\data-gen\\score-corpus\\big500-renders\\ds0003.musicxml",
+          "bekern_stub": "ds0003-2-sys00.bekern",
+          "crop_stream": "e3e60c3fa9bfc5b8"
+        },
+        {
+          "system_id": 1,
+          "crop": "ds0003-2-sys01.png",
+          "crop_w": 2300,
+          "crop_h": 81,
+          "layout_bbox": [
+            93,
+            464,
+            2363,
+            515
+          ],
+          "bbox_xyxy": [
+            78,
+            449,
+            2378,
+            530
+          ],
+          "pad_px": 15,
+          "staff_space_px": 15.0,
+          "staves": [
+            {
+              "id": 0,
+              "complete": true,
+              "lines_crop": [
+                17,
+                29,
+                33,
+                48,
+                63
+              ]
+            }
+          ],
+          "barlines_crop": [
+            41,
+            168,
+            1206,
+            1783,
+            2283
+          ],
+          "bar_start": 38,
+          "bar_end": 42,
+          "bar_anchor": "stub-cumulative-detected-barlines",
+          "clef": "clef-G-2",
+          "key": "key+0",
+          "time": "time-4-4",
+          "carried_from": "ds0003-2-sys00",
+          "bekern_stub": "ds0003-2-sys01.bekern",
+          "crop_stream": "250c1fd091b29a42"
+        },
+        {
+          "system_id": 2,
+          "crop": "ds0003-2-sys02.png",
+          "crop_w": 2300,
+          "crop_h": 97,
+          "layout_bbox": [
+            93,
+            638,
+            2363,
+            705
+          ],
+          "bbox_xyxy": [
+            78,
+            623,
+            2378,
+            720
+          ],
+          "pad_px": 15,
+          "staff_space_px": 15.0,
+          "staves": [
+            {
+              "id": 0,
+              "complete": true,
+              "lines_crop": [
+                17,
+                32,
+                48,
+                63,
+                79
+              ]
+            }
+          ],
+          "barlines_crop": [
+            41,
+            209,
+            947,
+            1206,
+            1223,
+            2283
+          ],
+          "bar_start": 43,
+          "bar_end": 48,
+          "bar_anchor": "stub-cumulative-detected-barlines",
+          "clef": "clef-G-2",
+          "key": "key+0",
+          "time": "time-4-4",
+          "carried_from": "ds0003-2-sys01",
+          "bekern_stub": "ds0003-2-sys02.bekern",
+          "crop_stream": "c813eb1558a891e9"
+        },
+        {
+          "system_id": 3,
+          "crop": "ds0003-2-sys03.png",
+          "crop_w": 2275,
+          "crop_h": 96,
+          "layout_bbox": [
+            118,
+            1237,
+            2363,
+            1303
+          ],
+          "bbox_xyxy": [
+            103,
+            1222,
+            2378,
+            1318
+          ],
+          "pad_px": 15,
+          "staff_space_px": 15.0,
+          "staves": [
+            {
+              "id": 0,
+              "complete": true,
+              "lines_crop": [
+                17,
+                32,
+                48,
+                63,
+                78
+              ]
+            }
+          ],
+          "barlines_crop": [
+            16,
+            853,
+            2258
+          ],
+          "bar_start": 49,
+          "bar_end": 51,
+          "bar_anchor": "stub-cumulative-detected-barlines",
+          "clef": "clef-G-2",
+          "key": "key+0",
+          "time": "time-4-4",
+          "carried_from": "ds0003-2-sys02",
+          "bekern_stub": "ds0003-2-sys03.bekern",
+          "crop_stream": "67f56f011e65626e"
+        },
+        {
+          "system_id": 4,
+          "crop": "ds0003-2-sys04.png",
+          "crop_w": 2300,
+          "crop_h": 275,
+          "layout_bbox": [
+            93,
+            1517,
+            2363,
+            1762
+          ],
+          "bbox_xyxy": [
+            78,
+            1502,
+            2378,
+            1777
+          ],
+          "pad_px": 15,
+          "staff_space_px": 15.0,
+          "staves": [
+            {
+              "id": 0,
+              "complete": true,
+              "lines_crop": [
+                17,
+                25,
+                32,
+                48,
+                53
+              ]
+            },
+            {
+              "id": 1,
+              "complete": true,
+              "lines_crop": [
+                65,
+                71,
+                75,
+                81,
+                94
+              ]
+            },
+            {
+              "id": 2,
+              "complete": false,
+              "lines_crop": [
+                110,
+                124,
+                134,
+                150
+              ]
+            },
+            {
+              "id": 3,
+              "complete": true,
+              "lines_crop": [
+                201,
+                210,
+                226,
+                242,
+                257
+              ]
+            }
+          ],
+          "barlines_crop": [
+            19,
+            41,
+            170,
+            560,
+            616,
+            672,
+            728,
+            784,
+            878,
+            923,
+            941,
+            997,
+            1053,
+            1109,
+            1165,
+            1221,
+            1277,
+            1333,
+            1445,
+            1500,
+            1612,
+            1668,
+            1780,
+            1836,
+            1948,
+            2004,
+            2060,
+            2116,
+            2172,
+            2227,
+            2283
+          ],
+          "bar_start": 52,
+          "bar_end": 82,
+          "bar_anchor": "stub-cumulative-detected-barlines",
+          "clef": "clef-G-2",
+          "key": "key+0",
+          "time": "time-4-4",
+          "carried_from": "ds0003-2-sys03",
+          "bekern_stub": "ds0003-2-sys04.bekern",
+          "crop_stream": "82679145a2e12065"
+        },
+        {
+          "system_id": 5,
+          "crop": "ds0003-2-sys05.png",
+          "crop_w": 2275,
+          "crop_h": 96,
+          "layout_bbox": [
+            118,
+            2310,
+            2363,
+            2376
+          ],
+          "bbox_xyxy": [
+            103,
+            2295,
+            2378,
+            2391
+          ],
+          "pad_px": 15,
+          "staff_space_px": 15.0,
+          "staves": [
+            {
+              "id": 0,
+              "complete": true,
+              "lines_crop": [
+                17,
+                32,
+                47,
+                63,
+                78
+              ]
+            }
+          ],
+          "barlines_crop": [
+            16,
+            1787,
+            1796,
+            1957,
+            2258
+          ],
+          "bar_start": 83,
+          "bar_end": 87,
+          "bar_anchor": "stub-cumulative-detected-barlines",
+          "clef": "clef-G-2",
+          "key": "key+0",
+          "time": "time-4-4",
+          "carried_from": "ds0003-2-sys04",
+          "bekern_stub": "ds0003-2-sys05.bekern",
+          "crop_stream": "a2c7aa8a14726b1a"
+        },
+        {
+          "system_id": 6,
+          "crop": "ds0003-2-sys06.png",
+          "crop_w": 2301,
+          "crop_h": 307,
+          "layout_bbox": [
+            92,
+            2471,
+            2363,
+            2748
+          ],
+          "bbox_xyxy": [
+            77,
+            2456,
+            2378,
+            2763
+          ],
+          "pad_px": 15,
+          "staff_space_px": 15.0,
+          "staves": [
+            {
+              "id": 0,
+              "complete": true,
+              "lines_crop": [
+                17,
+                32,
+                41,
+                47,
+                62
+              ]
+            },
+            {
+              "id": 1,
+              "complete": true,
+              "lines_crop": [
+                78,
+                92,
+                102,
+                109,
+                118
+              ]
+            },
+            {
+              "id": 2,
+              "complete": false,
+              "lines_crop": [
+                166,
+                170,
+                177,
+                197
+              ]
+            },
+            {
+              "id": 3,
+              "complete": true,
+              "lines_crop": [
+                228,
+                243,
+                258,
+                273,
+                289
+              ]
+            }
+          ],
+          "barlines_crop": [
+            42,
+            131,
+            201,
+            272,
+            342,
+            412,
+            473,
+            482,
+            1042,
+            1182,
+            1322,
+            1462,
+            1603,
+            1743,
+            1813,
+            1822,
+            1983,
+            2092,
+            2131,
+            2162,
+            2232,
+            2284
+          ],
+          "bar_start": 88,
+          "bar_end": 109,
+          "bar_anchor": "stub-cumulative-detected-barlines",
+          "clef": "clef-G-2",
+          "key": "key+0",
+          "time": "time-4-4",
+          "carried_from": "ds0003-2-sys05",
+          "bekern_stub": "ds0003-2-sys06.bekern",
+          "crop_stream": "d67514c907961cc7"
+        }
+      ]
+    },
+    {
+      "page_id": "ds0003-3",
+      "source": "C:\\Users\\grego\\AppData\\Local\\Temp\\syscrop-stage\\ds0003\\ds0003-3.png",
+      "width": 2481,
+      "height": 3507,
+      "staff_space_px": 15.0,
+      "header_source": "musicxml:..\\..\\data-gen\\score-corpus\\big500-renders\\ds0003.musicxml",
+      "score_measures": 146,
+      "systems": [
+        {
+          "system_id": 0,
+          "crop": "ds0003-3-sys00.png",
+          "crop_w": 2275,
+          "crop_h": 97,
+          "layout_bbox": [
+            118,
+            223,
+            2363,
+            290
+          ],
+          "bbox_xyxy": [
+            103,
+            208,
+            2378,
+            305
+          ],
+          "pad_px": 15,
+          "staff_space_px": 15.0,
+          "staves": [
+            {
+              "id": 0,
+              "complete": true,
+              "lines_crop": [
+                17,
+                33,
+                48,
+                63,
+                79
+              ]
+            }
+          ],
+          "barlines_crop": [
+            16,
+            1055,
+            1679,
+            2258
+          ],
+          "bar_start": 1,
+          "bar_end": 4,
+          "bar_anchor": "stub-cumulative-detected-barlines",
+          "clef": "clef-G-2",
+          "key": "key+0",
+          "time": "time-4-4",
+          "carried_from": "musicxml:..\\..\\data-gen\\score-corpus\\big500-renders\\ds0003.musicxml",
+          "bekern_stub": "ds0003-3-sys00.bekern",
+          "crop_stream": "a111c8d160aecbf1"
+        },
+        {
+          "system_id": 1,
+          "crop": "ds0003-3-sys01.png",
+          "crop_w": 2300,
+          "crop_h": 97,
+          "layout_bbox": [
+            93,
+            472,
+            2363,
+            539
+          ],
+          "bbox_xyxy": [
+            78,
+            457,
+            2378,
+            554
+          ],
+          "pad_px": 15,
+          "staff_space_px": 15.0,
+          "staves": [
+            {
+              "id": 0,
+              "complete": true,
+              "lines_crop": [
+                17,
+                33,
+                48,
+                63,
+                79
+              ]
+            }
+          ],
+          "barlines_crop": [
+            41,
+            1080,
+            1704,
+            2283
+          ],
+          "bar_start": 5,
+          "bar_end": 8,
+          "bar_anchor": "stub-cumulative-detected-barlines",
+          "clef": "clef-G-2",
+          "key": "key+0",
+          "time": "time-4-4",
+          "carried_from": "ds0003-3-sys00",
+          "bekern_stub": "ds0003-3-sys01.bekern",
+          "crop_stream": "ae0a32f73bdb0148"
+        },
+        {
+          "system_id": 2,
+          "crop": "ds0003-3-sys02.png",
+          "crop_w": 2300,
+          "crop_h": 108,
+          "layout_bbox": [
+            93,
+            627,
+            2363,
+            705
+          ],
+          "bbox_xyxy": [
+            78,
+            612,
+            2378,
+            720
+          ],
+          "pad_px": 15,
+          "staff_space_px": 15.0,
+          "staves": [
+            {
+              "id": 0,
+              "complete": true,
+              "lines_crop": [
+                17,
+                44,
+                59,
+                74,
+                90
+              ]
+            }
+          ],
+          "barlines_crop": [
+            41,
+            1080,
+            1704,
+            2283
+          ],
+          "bar_start": 9,
+          "bar_end": 12,
+          "bar_anchor": "stub-cumulative-detected-barlines",
+          "clef": "clef-G-2",
+          "key": "key+0",
+          "time": "time-4-4",
+          "carried_from": "ds0003-3-sys01",
+          "bekern_stub": "ds0003-3-sys02.bekern",
+          "crop_stream": "f7787f9f2114ae4b"
+        },
+        {
+          "system_id": 3,
+          "crop": "ds0003-3-sys03.png",
+          "crop_w": 2275,
+          "crop_h": 96,
+          "layout_bbox": [
+            118,
+            1062,
+            2363,
+            1128
+          ],
+          "bbox_xyxy": [
+            103,
+            1047,
+            2378,
+            1143
+          ],
+          "pad_px": 15,
+          "staff_space_px": 15.0,
+          "staves": [
+            {
+              "id": 0,
+              "complete": true,
+              "lines_crop": [
+                17,
+                32,
+                48,
+                63,
+                78
+              ]
+            }
+          ],
+          "barlines_crop": [
+            16,
+            1358,
+            2258
+          ],
+          "bar_start": 13,
+          "bar_end": 15,
+          "bar_anchor": "stub-cumulative-detected-barlines",
+          "clef": "clef-G-2",
+          "key": "key+0",
+          "time": "time-4-4",
+          "carried_from": "ds0003-3-sys02",
+          "bekern_stub": "ds0003-3-sys03.bekern",
+          "crop_stream": "9bbd0fb0178d7816"
+        },
+        {
+          "system_id": 4,
+          "crop": "ds0003-3-sys04.png",
+          "crop_w": 2300,
+          "crop_h": 96,
+          "layout_bbox": [
+            93,
+            1322,
+            2363,
+            1388
+          ],
+          "bbox_xyxy": [
+            78,
+            1307,
+            2378,
+            1403
+          ],
+          "pad_px": 15,
+          "staff_space_px": 15.0,
+          "staves": [
+            {
+              "id": 0,
+              "complete": true,
+              "lines_crop": [
+                17,
+                32,
+                47,
+                63,
+                78
+              ]
+            }
+          ],
+          "barlines_crop": [
+            41,
+            1383,
+            2283
+          ],
+          "bar_start": 16,
+          "bar_end": 18,
+          "bar_anchor": "stub-cumulative-detected-barlines",
+          "clef": "clef-G-2",
+          "key": "key+0",
+          "time": "time-4-4",
+          "carried_from": "ds0003-3-sys03",
+          "bekern_stub": "ds0003-3-sys04.bekern",
+          "crop_stream": "f76d094da58150e9"
+        },
+        {
+          "system_id": 5,
+          "crop": "ds0003-3-sys05.png",
+          "crop_w": 2300,
+          "crop_h": 103,
+          "layout_bbox": [
+            93,
+            1477,
+            2363,
+            1550
+          ],
+          "bbox_xyxy": [
+            78,
+            1462,
+            2378,
+            1565
+          ],
+          "pad_px": 15,
+          "staff_space_px": 15.0,
+          "staves": [
+            {
+              "id": 0,
+              "complete": true,
+              "lines_crop": [
+                17,
+                29,
+                55,
+                70,
+                85
+              ]
+            }
+          ],
+          "barlines_crop": [
+            41,
+            1383,
+            2283
+          ],
+          "bar_start": 19,
+          "bar_end": 21,
+          "bar_anchor": "stub-cumulative-detected-barlines",
+          "clef": "clef-G-2",
+          "key": "key+0",
+          "time": "time-4-4",
+          "carried_from": "ds0003-3-sys04",
+          "bekern_stub": "ds0003-3-sys05.bekern",
+          "crop_stream": "fb0d91ad60beabc6"
+        },
+        {
+          "system_id": 6,
+          "crop": "ds0003-3-sys06.png",
+          "crop_w": 2275,
+          "crop_h": 167,
+          "layout_bbox": [
+            118,
+            1923,
+            2363,
+            2060
+          ],
+          "bbox_xyxy": [
+            103,
+            1908,
+            2378,
+            2075
+          ],
+          "pad_px": 15,
+          "staff_space_px": 15.0,
+          "staves": [
+            {
+              "id": 0,
+              "complete": true,
+              "lines_crop": [
+                17,
+                32,
+                48,
+                63,
+                78
+              ]
+            },
+            {
+              "id": 1,
+              "complete": false,
+              "lines_crop": [
+                134,
+                139,
+                149
+              ]
+            }
+          ],
+          "barlines_crop": [
+            16,
+            108,
+            117,
+            149,
+            159,
+            169,
+            179,
+            277,
+            286,
+            380,
+            398,
+            637,
+            724,
+            743,
+            854,
+            869,
+            879,
+            984,
+            1003,
+            1031,
+            1040,
+            1164,
+            1184,
+            1208,
+            1394,
+            1492,
+            1502,
+            1511,
+            1625,
+            1642,
+            1651,
+            1661,
+            1671,
+            1742,
+            2249,
+            2258
+          ],
+          "bar_start": 22,
+          "bar_end": 57,
+          "bar_anchor": "stub-cumulative-detected-barlines",
+          "clef": "clef-G-2",
+          "key": "key+0",
+          "time": "time-4-4",
+          "carried_from": "ds0003-3-sys05",
+          "bekern_stub": "ds0003-3-sys06.bekern",
+          "crop_stream": "05b09dd7286116f9"
+        },
+        {
+          "system_id": 7,
+          "crop": "ds0003-3-sys07.png",
+          "crop_w": 2300,
+          "crop_h": 81,
+          "layout_bbox": [
+            93,
+            2182,
+            2363,
+            2233
+          ],
+          "bbox_xyxy": [
+            78,
+            2167,
+            2378,
+            2248
+          ],
+          "pad_px": 15,
+          "staff_space_px": 15.0,
+          "staves": [
+            {
+              "id": 0,
+              "complete": true,
+              "lines_crop": [
+                17,
+                32,
+                37,
+                47,
+                63
+              ]
+            }
+          ],
+          "barlines_crop": [
+            41,
+            1009,
+            1054,
+            1665,
+            1767,
+            1807,
+            2050,
+            2274,
+            2283
+          ],
+          "bar_start": 58,
+          "bar_end": 66,
+          "bar_anchor": "stub-cumulative-detected-barlines",
+          "clef": "clef-G-2",
+          "key": "key+0",
+          "time": "time-4-4",
+          "carried_from": "ds0003-3-sys06",
+          "bekern_stub": "ds0003-3-sys07.bekern",
+          "crop_stream": "d6c3c607df134787"
+        },
+        {
+          "system_id": 8,
+          "crop": "ds0003-3-sys08.png",
+          "crop_w": 2300,
+          "crop_h": 84,
+          "layout_bbox": [
+            93,
+            2325,
+            2363,
+            2379
+          ],
+          "bbox_xyxy": [
+            78,
+            2310,
+            2378,
+            2394
+          ],
+          "pad_px": 15,
+          "staff_space_px": 15.0,
+          "staves": [
+            {
+              "id": 0,
+              "complete": true,
+              "lines_crop": [
+                17,
+                35,
+                50,
+                62,
+                66
+              ]
+            }
+          ],
+          "barlines_crop": [
+            41,
+            1009,
+            1767,
+            2274,
+            2283
+          ],
+          "bar_start": 67,
+          "bar_end": 71,
+          "bar_anchor": "stub-cumulative-detected-barlines",
+          "clef": "clef-G-2",
+          "key": "key+0",
+          "time": "time-4-4",
+          "carried_from": "ds0003-3-sys07",
+          "bekern_stub": "ds0003-3-sys08.bekern",
+          "crop_stream": "426b0aeba9f66b9f"
+        },
+        {
+          "system_id": 9,
+          "crop": "ds0003-3-sys09.png",
+          "crop_w": 2275,
+          "crop_h": 96,
+          "layout_bbox": [
+            118,
+            2751,
+            2363,
+            2817
+          ],
+          "bbox_xyxy": [
+            103,
+            2736,
+            2378,
+            2832
+          ],
+          "pad_px": 15,
+          "staff_space_px": 15.0,
+          "staves": [
+            {
+              "id": 0,
+              "complete": true,
+              "lines_crop": [
+                17,
+                32,
+                48,
+                63,
+                78
+              ]
+            }
+          ],
+          "barlines_crop": [
+            16,
+            803,
+            1520,
+            2258
+          ],
+          "bar_start": 72,
+          "bar_end": 75,
+          "bar_anchor": "stub-cumulative-detected-barlines",
+          "clef": "clef-G-2",
+          "key": "key+0",
+          "time": "time-4-4",
+          "carried_from": "ds0003-3-sys08",
+          "bekern_stub": "ds0003-3-sys09.bekern",
+          "crop_stream": "ac1bdc5030d27a86"
+        },
+        {
+          "system_id": 10,
+          "crop": "ds0003-3-sys10.png",
+          "crop_w": 2300,
+          "crop_h": 111,
+          "layout_bbox": [
+            93,
+            2898,
+            2363,
+            2979
+          ],
+          "bbox_xyxy": [
+            78,
+            2883,
+            2378,
+            2994
+          ],
+          "pad_px": 15,
+          "staff_space_px": 15.0,
+          "staves": [
+            {
+              "id": 0,
+              "complete": true,
+              "lines_crop": [
+                17,
+                31,
+                40,
+                47,
+                52
+              ]
+            },
+            {
+              "id": 1,
+              "complete": false,
+              "lines_crop": [
+                57,
+                63,
+                77,
+                93
+              ]
+            }
+          ],
+          "barlines_crop": [
+            20,
+            41,
+            341,
+            391,
+            486,
+            509,
+            643,
+            828,
+            890,
+            1040,
+            1065,
+            1103,
+            1142,
+            1204,
+            1244,
+            1311,
+            1322,
+            1363,
+            1394,
+            1478,
+            1545,
+            1569,
+            1629,
+            1761,
+            1854,
+            1863,
+            2031,
+            2199,
+            2283
+          ],
+          "bar_start": 76,
+          "bar_end": 104,
+          "bar_anchor": "stub-cumulative-detected-barlines",
+          "clef": "clef-G-2",
+          "key": "key+0",
+          "time": "time-4-4",
+          "carried_from": "ds0003-3-sys09",
+          "bekern_stub": "ds0003-3-sys10.bekern",
+          "crop_stream": "8742b96764c45ba8"
+        },
+        {
+          "system_id": 11,
+          "crop": "ds0003-3-sys11.png",
+          "crop_w": 2300,
+          "crop_h": 76,
+          "layout_bbox": [
+            93,
+            3089,
+            2363,
+            3135
+          ],
+          "bbox_xyxy": [
+            78,
+            3074,
+            2378,
+            3150
+          ],
+          "pad_px": 15,
+          "staff_space_px": 15.0,
+          "staves": [
+            {
+              "id": 0,
+              "complete": true,
+              "lines_crop": [
+                17,
+                28,
+                36,
+                43,
+                58
+              ]
+            }
+          ],
+          "barlines_crop": [
+            41,
+            341,
+            828,
+            1040,
+            1208,
+            1399,
+            1545,
+            1569,
+            1587,
+            1611,
+            1965,
+            2049,
+            2133,
+            2283
+          ],
+          "bar_start": 105,
+          "bar_end": 118,
+          "bar_anchor": "stub-cumulative-detected-barlines",
+          "clef": "clef-G-2",
+          "key": "key+0",
+          "time": "time-4-4",
+          "carried_from": "ds0003-3-sys10",
+          "bekern_stub": "ds0003-3-sys11.bekern",
+          "crop_stream": "5cf1edb0b1fe9509"
+        }
+      ]
+    },
+    {
+      "page_id": "ds0003-4",
+      "source": "C:\\Users\\grego\\AppData\\Local\\Temp\\syscrop-stage\\ds0003\\ds0003-4.png",
+      "width": 2481,
+      "height": 3507,
+      "staff_space_px": 15.0,
+      "header_source": "musicxml:..\\..\\data-gen\\score-corpus\\big500-renders\\ds0003.musicxml",
+      "score_measures": 146,
+      "systems": [
+        {
+          "system_id": 0,
+          "crop": "ds0003-4-sys00.png",
+          "crop_w": 2275,
+          "crop_h": 188,
+          "layout_bbox": [
+            118,
+            223,
+            2363,
+            381
+          ],
+          "bbox_xyxy": [
+            103,
+            208,
+            2378,
+            396
+          ],
+          "pad_px": 15,
+          "staff_space_px": 15.0,
+          "staves": [
+            {
+              "id": 0,
+              "complete": true,
+              "lines_crop": [
+                17,
+                33,
+                48,
+                63,
+                79
+              ]
+            },
+            {
+              "id": 1,
+              "complete": true,
+              "lines_crop": [
+                122,
+                128,
+                138,
+                164,
+                170
+              ]
+            }
+          ],
+          "barlines_crop": [
+            16,
+            781,
+            1568,
+            2258
+          ],
+          "bar_start": 1,
+          "bar_end": 4,
+          "bar_anchor": "stub-cumulative-detected-barlines",
+          "clef": "clef-G-2",
+          "key": "key+0",
+          "time": "time-4-4",
+          "carried_from": "musicxml:..\\..\\data-gen\\score-corpus\\big500-renders\\ds0003.musicxml",
+          "bekern_stub": "ds0003-4-sys00.bekern",
+          "crop_stream": "16e94358ebebf71a"
+        },
+        {
+          "system_id": 1,
+          "crop": "ds0003-4-sys01.png",
+          "crop_w": 2300,
+          "crop_h": 96,
+          "layout_bbox": [
+            93,
+            483,
+            2363,
+            549
+          ],
+          "bbox_xyxy": [
+            78,
+            468,
+            2378,
+            564
+          ],
+          "pad_px": 15,
+          "staff_space_px": 15.0,
+          "staves": [
+            {
+              "id": 0,
+              "complete": true,
+              "lines_crop": [
+                17,
+                33,
+                49,
+                63,
+                78
+              ]
+            }
+          ],
+          "barlines_crop": [
+            41
+          ],
+          "bar_start": 5,
+          "bar_end": 5,
+          "bar_anchor": "stub-cumulative-detected-barlines",
+          "clef": "clef-G-2",
+          "key": "key+0",
+          "time": "time-4-4",
+          "carried_from": "ds0003-4-sys00",
+          "bekern_stub": "ds0003-4-sys01.bekern",
+          "crop_stream": "96e88f397a0cc4a7"
+        },
+        {
+          "system_id": 2,
+          "crop": "ds0003-4-sys02.png",
+          "crop_w": 2300,
+          "crop_h": 161,
+          "layout_bbox": [
+            93,
+            644,
+            2363,
+            775
+          ],
+          "bbox_xyxy": [
+            78,
+            629,
+            2378,
+            790
+          ],
+          "pad_px": 15,
+          "staff_space_px": 15.0,
+          "staves": [
+            {
+              "id": 0,
+              "complete": true,
+              "lines_crop": [
+                17,
+                32,
+                56,
+                64,
+                79
+              ]
+            },
+            {
+              "id": 1,
+              "complete": false,
+              "lines_crop": [
+                95,
+                110,
+                125,
+                143
+              ]
+            }
+          ],
+          "barlines_crop": [
+            41,
+            806,
+            832,
+            1028,
+            1593,
+            2283
+          ],
+          "bar_start": 6,
+          "bar_end": 11,
+          "bar_anchor": "stub-cumulative-detected-barlines",
+          "clef": "clef-G-2",
+          "key": "key+0",
+          "time": "time-4-4",
+          "carried_from": "ds0003-4-sys01",
+          "bekern_stub": "ds0003-4-sys02.bekern",
+          "crop_stream": "516b13025afcfd95"
+        },
+        {
+          "system_id": 3,
+          "crop": "ds0003-4-sys03.png",
+          "crop_w": 2275,
+          "crop_h": 192,
+          "layout_bbox": [
+            118,
+            1290,
+            2363,
+            1452
+          ],
+          "bbox_xyxy": [
+            103,
+            1275,
+            2378,
+            1467
+          ],
+          "pad_px": 15,
+          "staff_space_px": 15.0,
+          "staves": [
+            {
+              "id": 0,
+              "complete": true,
+              "lines_crop": [
+                17,
+                32,
+                47,
+                63,
+                78
+              ]
+            },
+            {
+              "id": 1,
+              "complete": true,
+              "lines_crop": [
+                118,
+                122,
+                133,
+                159,
+                174
+              ]
+            }
+          ],
+          "barlines_crop": [
+            16,
+            871,
+            1580,
+            2258
+          ],
+          "bar_start": 12,
+          "bar_end": 15,
+          "bar_anchor": "stub-cumulative-detected-barlines",
+          "clef": "clef-G-2",
+          "key": "key+0",
+          "time": "time-4-4",
+          "carried_from": "ds0003-4-sys02",
+          "bekern_stub": "ds0003-4-sys03.bekern",
+          "crop_stream": "3416cdcdc021407e"
+        },
+        {
+          "system_id": 4,
+          "crop": "ds0003-4-sys04.png",
+          "crop_w": 2300,
+          "crop_h": 126,
+          "layout_bbox": [
+            93,
+            1550,
+            2363,
+            1646
+          ],
+          "bbox_xyxy": [
+            78,
+            1535,
+            2378,
+            1661
+          ],
+          "pad_px": 15,
+          "staff_space_px": 15.0,
+          "staves": [
+            {
+              "id": 0,
+              "complete": true,
+              "lines_crop": [
+                17,
+                32,
+                47,
+                54,
+                62
+              ]
+            },
+            {
+              "id": 1,
+              "complete": false,
+              "lines_crop": [
+                77,
+                93,
+                108
+              ]
+            }
+          ],
+          "barlines_crop": [
+            20,
+            41,
+            343,
+            462,
+            580,
+            659,
+            738,
+            817,
+            896,
+            946,
+            1025,
+            1352,
+            1605,
+            1651,
+            1730,
+            1809,
+            1888,
+            1967,
+            2046,
+            2125,
+            2204,
+            2283
+          ],
+          "bar_start": 16,
+          "bar_end": 37,
+          "bar_anchor": "stub-cumulative-detected-barlines",
+          "clef": "clef-G-2",
+          "key": "key+0",
+          "time": "time-4-4",
+          "carried_from": "ds0003-4-sys03",
+          "bekern_stub": "ds0003-4-sys04.bekern",
+          "crop_stream": "b09e631110f990ae"
+        },
+        {
+          "system_id": 5,
+          "crop": "ds0003-4-sys05.png",
+          "crop_w": 2300,
+          "crop_h": 150,
+          "layout_bbox": [
+            93,
+            1733,
+            2363,
+            1853
+          ],
+          "bbox_xyxy": [
+            78,
+            1718,
+            2378,
+            1868
+          ],
+          "pad_px": 15,
+          "staff_space_px": 15.0,
+          "staves": [
+            {
+              "id": 0,
+              "complete": true,
+              "lines_crop": [
+                17,
+                25,
+                41,
+                56,
+                71
+              ]
+            },
+            {
+              "id": 1,
+              "complete": false,
+              "lines_crop": [
+                86,
+                102,
+                117,
+                132
+              ]
+            }
+          ],
+          "barlines_crop": [
+            41,
+            328,
+            343,
+            580,
+            738,
+            896,
+            946,
+            1122,
+            1465,
+            1605,
+            1669,
+            1828,
+            1967,
+            2125,
+            2283
+          ],
+          "bar_start": 38,
+          "bar_end": 52,
+          "bar_anchor": "stub-cumulative-detected-barlines",
+          "clef": "clef-G-2",
+          "key": "key+0",
+          "time": "time-4-4",
+          "carried_from": "ds0003-4-sys04",
+          "bekern_stub": "ds0003-4-sys05.bekern",
+          "crop_stream": "972a58f47c1a21bc"
+        },
+        {
+          "system_id": 6,
+          "crop": "ds0003-4-sys06.png",
+          "crop_w": 2275,
+          "crop_h": 96,
+          "layout_bbox": [
+            118,
+            2371,
+            2363,
+            2437
+          ],
+          "bbox_xyxy": [
+            103,
+            2356,
+            2378,
+            2452
+          ],
+          "pad_px": 15,
+          "staff_space_px": 15.0,
+          "staves": [
+            {
+              "id": 0,
+              "complete": true,
+              "lines_crop": [
+                17,
+                32,
+                47,
+                63,
+                78
+              ]
+            }
+          ],
+          "barlines_crop": [
+            16,
+            805,
+            1534,
+            2249,
+            2258
+          ],
+          "bar_start": 53,
+          "bar_end": 57,
+          "bar_anchor": "stub-cumulative-detected-barlines",
+          "clef": "clef-G-2",
+          "key": "key+0",
+          "time": "time-4-4",
+          "carried_from": "ds0003-4-sys05",
+          "bekern_stub": "ds0003-4-sys06.bekern",
+          "crop_stream": "2fb3225a7a3a4df5"
+        },
+        {
+          "system_id": 7,
+          "crop": "ds0003-4-sys07.png",
+          "crop_w": 2300,
+          "crop_h": 97,
+          "layout_bbox": [
+            93,
+            2561,
+            2363,
+            2628
+          ],
+          "bbox_xyxy": [
+            78,
+            2546,
+            2378,
+            2643
+          ],
+          "pad_px": 15,
+          "staff_space_px": 15.0,
+          "staves": [
+            {
+              "id": 0,
+              "complete": true,
+              "lines_crop": [
+                17,
+                33,
+                48,
+                63,
+                79
+              ]
+            }
+          ],
+          "barlines_crop": [
+            41,
+            246,
+            830,
+            1559,
+            2274,
+            2283
+          ],
+          "bar_start": 58,
+          "bar_end": 63,
+          "bar_anchor": "stub-cumulative-detected-barlines",
+          "clef": "clef-G-2",
+          "key": "key+0",
+          "time": "time-4-4",
+          "carried_from": "ds0003-4-sys06",
+          "bekern_stub": "ds0003-4-sys07.bekern",
+          "crop_stream": "a30536be7f878ef2"
+        },
+        {
+          "system_id": 8,
+          "crop": "ds0003-4-sys08.png",
+          "crop_w": 2300,
+          "crop_h": 128,
+          "layout_bbox": [
+            93,
+            2734,
+            2363,
+            2832
+          ],
+          "bbox_xyxy": [
+            78,
+            2719,
+            2378,
+            2847
+          ],
+          "pad_px": 15,
+          "staff_space_px": 15.0,
+          "staves": [
+            {
+              "id": 0,
+              "complete": true,
+              "lines_crop": [
+                17,
+                21,
+                33,
+                49,
+                56
+              ]
+            },
+            {
+              "id": 1,
+              "complete": true,
+              "lines_crop": [
+                64,
+                72,
+                79,
+                95,
+                110
+              ]
+            }
+          ],
+          "barlines_crop": [
+            28,
+            41,
+            141,
+            332,
+            486,
+            658,
+            830,
+            871,
+            975,
+            1215,
+            1319,
+            1559,
+            1603,
+            1690,
+            1862,
+            1948,
+            2274,
+            2283
+          ],
+          "bar_start": 64,
+          "bar_end": 81,
+          "bar_anchor": "stub-cumulative-detected-barlines",
+          "clef": "clef-G-2",
+          "key": "key+0",
+          "time": "time-4-4",
+          "carried_from": "ds0003-4-sys07",
+          "bekern_stub": "ds0003-4-sys08.bekern",
+          "crop_stream": "d52172cef308e409"
+        }
+      ]
+    },
+    {
+      "page_id": "ds0003-5",
+      "source": "C:\\Users\\grego\\AppData\\Local\\Temp\\syscrop-stage\\ds0003\\ds0003-5.png",
+      "width": 2481,
+      "height": 3507,
+      "staff_space_px": 15.0,
+      "header_source": "musicxml:..\\..\\data-gen\\score-corpus\\big500-renders\\ds0003.musicxml",
+      "score_measures": 146,
+      "systems": [
+        {
+          "system_id": 0,
+          "crop": "ds0003-5-sys00.png",
+          "crop_w": 2275,
+          "crop_h": 153,
+          "layout_bbox": [
+            118,
+            223,
+            2363,
+            346
+          ],
+          "bbox_xyxy": [
+            103,
+            208,
+            2378,
+            361
+          ],
+          "pad_px": 15,
+          "staff_space_px": 15.0,
+          "staves": [
+            {
+              "id": 0,
+              "complete": true,
+              "lines_crop": [
+                17,
+                33,
+                48,
+                63,
+                79
+              ]
+            },
+            {
+              "id": 1,
+              "complete": false,
+              "lines_crop": [
+                119,
+                125,
+                135
+              ]
+            }
+          ],
+          "barlines_crop": [
+            16,
+            201,
+            216,
+            225,
+            293,
+            302,
+            311,
+            339,
+            348,
+            426,
+            450,
+            515,
+            563,
+            755,
+            833,
+            842,
+            851,
+            943,
+            1004,
+            1021,
+            1372,
+            1395,
+            1423,
+            1447,
+            1575,
+            1779,
+            1818,
+            1827,
+            1856,
+            1871,
+            2054,
+            2074,
+            2192,
+            2205,
+            2258
+          ],
+          "bar_start": 1,
+          "bar_end": 35,
+          "bar_anchor": "stub-cumulative-detected-barlines",
+          "clef": "clef-G-2",
+          "key": "key+0",
+          "time": "time-4-4",
+          "carried_from": "musicxml:..\\..\\data-gen\\score-corpus\\big500-renders\\ds0003.musicxml",
+          "bekern_stub": "ds0003-5-sys00.bekern",
+          "crop_stream": "3e8c8f9c323a08a2"
+        },
+        {
+          "system_id": 1,
+          "crop": "ds0003-5-sys01.png",
+          "crop_w": 2300,
+          "crop_h": 126,
+          "layout_bbox": [
+            93,
+            431,
+            2363,
+            527
+          ],
+          "bbox_xyxy": [
+            78,
+            416,
+            2378,
+            542
+          ],
+          "pad_px": 15,
+          "staff_space_px": 15.0,
+          "staves": [
+            {
+              "id": 0,
+              "complete": true,
+              "lines_crop": [
+                17,
+                42,
+                47,
+                62,
+                77
+              ]
+            },
+            {
+              "id": 1,
+              "complete": false,
+              "lines_crop": [
+                82,
+                93,
+                98,
+                108
+              ]
+            }
+          ],
+          "barlines_crop": [
+            21,
+            41,
+            253,
+            457,
+            540,
+            579,
+            665,
+            682,
+            751,
+            783,
+            968,
+            1212,
+            1517,
+            1804,
+            1843,
+            1946,
+            2162,
+            2200,
+            2283
+          ],
+          "bar_start": 36,
+          "bar_end": 54,
+          "bar_anchor": "stub-cumulative-detected-barlines",
+          "clef": "clef-G-2",
+          "key": "key+0",
+          "time": "time-4-4",
+          "carried_from": "ds0003-5-sys00",
+          "bekern_stub": "ds0003-5-sys01.bekern",
+          "crop_stream": "b13bea7b61ec1da9"
+        },
+        {
+          "system_id": 2,
+          "crop": "ds0003-5-sys02.png",
+          "crop_w": 2300,
+          "crop_h": 76,
+          "layout_bbox": [
+            93,
+            617,
+            2363,
+            663
+          ],
+          "bbox_xyxy": [
+            78,
+            602,
+            2378,
+            678
+          ],
+          "pad_px": 15,
+          "staff_space_px": 15.0,
+          "staves": [
+            {
+              "id": 0,
+              "complete": true,
+              "lines_crop": [
+                17,
+                28,
+                37,
+                43,
+                58
+              ]
+            }
+          ],
+          "barlines_crop": [
+            41,
+            234,
+            540,
+            765,
+            968,
+            989,
+            1804,
+            2283
+          ],
+          "bar_start": 55,
+          "bar_end": 62,
+          "bar_anchor": "stub-cumulative-detected-barlines",
+          "clef": "clef-G-2",
+          "key": "key+0",
+          "time": "time-4-4",
+          "carried_from": "ds0003-5-sys01",
+          "bekern_stub": "ds0003-5-sys02.bekern",
+          "crop_stream": "0deead98fc6f0705"
+        },
+        {
+          "system_id": 3,
+          "crop": "ds0003-5-sys03.png",
+          "crop_w": 2275,
+          "crop_h": 198,
+          "layout_bbox": [
+            118,
+            1226,
+            2363,
+            1394
+          ],
+          "bbox_xyxy": [
+            103,
+            1211,
+            2378,
+            1409
+          ],
+          "pad_px": 15,
+          "staff_space_px": 15.0,
+          "staves": [
+            {
+              "id": 0,
+              "complete": true,
+              "lines_crop": [
+                17,
+                33,
+                48,
+                64,
+                79
+              ]
+            },
+            {
+              "id": 1,
+              "complete": true,
+              "lines_crop": [
+                124,
+                129,
+                139,
+                165,
+                180
+              ]
+            }
+          ],
+          "barlines_crop": [
+            16,
+            972,
+            1667,
+            2258
+          ],
+          "bar_start": 63,
+          "bar_end": 66,
+          "bar_anchor": "stub-cumulative-detected-barlines",
+          "clef": "clef-G-2",
+          "key": "key+0",
+          "time": "time-4-4",
+          "carried_from": "ds0003-5-sys02",
+          "bekern_stub": "ds0003-5-sys03.bekern",
+          "crop_stream": "b898d2f2432d9fdd"
+        },
+        {
+          "system_id": 4,
+          "crop": "ds0003-5-sys04.png",
+          "crop_w": 2300,
+          "crop_h": 91,
+          "layout_bbox": [
+            93,
+            1471,
+            2363,
+            1532
+          ],
+          "bbox_xyxy": [
+            78,
+            1456,
+            2378,
+            1547
+          ],
+          "pad_px": 15,
+          "staff_space_px": 15.0,
+          "staves": [
+            {
+              "id": 0,
+              "complete": true,
+              "lines_crop": [
+                17,
+                32,
+                48,
+                63,
+                73
+              ]
+            }
+          ],
+          "barlines_crop": [
+            41,
+            912,
+            997,
+            1036,
+            1244,
+            1607,
+            1692,
+            2283
+          ],
+          "bar_start": 67,
+          "bar_end": 74,
+          "bar_anchor": "stub-cumulative-detected-barlines",
+          "clef": "clef-G-2",
+          "key": "key+0",
+          "time": "time-4-4",
+          "carried_from": "ds0003-5-sys03",
+          "bekern_stub": "ds0003-5-sys04.bekern",
+          "crop_stream": "1ce240dc0cece352"
+        },
+        {
+          "system_id": 5,
+          "crop": "ds0003-5-sys05.png",
+          "crop_w": 2300,
+          "crop_h": 97,
+          "layout_bbox": [
+            93,
+            1632,
+            2363,
+            1699
+          ],
+          "bbox_xyxy": [
+            78,
+            1617,
+            2378,
+            1714
+          ],
+          "pad_px": 15,
+          "staff_space_px": 15.0,
+          "staves": [
+            {
+              "id": 0,
+              "complete": true,
+              "lines_crop": [
+                17,
+                33,
+                48,
+                63,
+                79
+              ]
+            }
+          ],
+          "barlines_crop": [
+            41,
+            375,
+            997,
+            1225,
+            1588,
+            1692,
+            1713,
+            2283
+          ],
+          "bar_start": 75,
+          "bar_end": 82,
+          "bar_anchor": "stub-cumulative-detected-barlines",
+          "clef": "clef-G-2",
+          "key": "key+0",
+          "time": "time-4-4",
+          "carried_from": "ds0003-5-sys04",
+          "bekern_stub": "ds0003-5-sys05.bekern",
+          "crop_stream": "601feb0c8a57590a"
+        },
+        {
+          "system_id": 6,
+          "crop": "ds0003-5-sys06.png",
+          "crop_w": 2275,
+          "crop_h": 97,
+          "layout_bbox": [
+            118,
+            2231,
+            2363,
+            2298
+          ],
+          "bbox_xyxy": [
+            103,
+            2216,
+            2378,
+            2313
+          ],
+          "pad_px": 15,
+          "staff_space_px": 15.0,
+          "staves": [
+            {
+              "id": 0,
+              "complete": true,
+              "lines_crop": [
+                17,
+                32,
+                48,
+                63,
+                79
+              ]
+            }
+          ],
+          "barlines_crop": [
+            16,
+            604,
+            1416,
+            2249,
+            2258
+          ],
+          "bar_start": 83,
+          "bar_end": 87,
+          "bar_anchor": "stub-cumulative-detected-barlines",
+          "clef": "clef-G-2",
+          "key": "key+0",
+          "time": "time-4-4",
+          "carried_from": "ds0003-5-sys05",
+          "bekern_stub": "ds0003-5-sys06.bekern",
+          "crop_stream": "bd9fa8ec3fda7e8e"
+        },
+        {
+          "system_id": 7,
+          "crop": "ds0003-5-sys07.png",
+          "crop_w": 2300,
+          "crop_h": 96,
+          "layout_bbox": [
+            93,
+            2427,
+            2363,
+            2493
+          ],
+          "bbox_xyxy": [
+            78,
+            2412,
+            2378,
+            2508
+          ],
+          "pad_px": 15,
+          "staff_space_px": 15.0,
+          "staves": [
+            {
+              "id": 0,
+              "complete": true,
+              "lines_crop": [
+                17,
+                32,
+                48,
+                63,
+                78
+              ]
+            }
+          ],
+          "barlines_crop": [
+            41,
+            629,
+            1267,
+            1441,
+            1619,
+            2274,
+            2283
+          ],
+          "bar_start": 88,
+          "bar_end": 94,
+          "bar_anchor": "stub-cumulative-detected-barlines",
+          "clef": "clef-G-2",
+          "key": "key+0",
+          "time": "time-4-4",
+          "carried_from": "ds0003-5-sys06",
+          "bekern_stub": "ds0003-5-sys07.bekern",
+          "crop_stream": "62c92875f102178a"
+        },
+        {
+          "system_id": 8,
+          "crop": "ds0003-5-sys08.png",
+          "crop_w": 2300,
+          "crop_h": 141,
+          "layout_bbox": [
+            93,
+            2662,
+            2363,
+            2773
+          ],
+          "bbox_xyxy": [
+            78,
+            2647,
+            2378,
+            2788
+          ],
+          "pad_px": 15,
+          "staff_space_px": 15.0,
+          "staves": [
+            {
+              "id": 0,
+              "complete": true,
+              "lines_crop": [
+                17,
+                24,
+                32,
+                39,
+                47
+              ]
+            },
+            {
+              "id": 1,
+              "complete": true,
+              "lines_crop": [
+                63,
+                78,
+                94,
+                108,
+                123
+              ]
+            }
+          ],
+          "barlines_crop": [
+            18,
+            41,
+            78,
+            148,
+            263,
+            276,
+            501,
+            629,
+            650,
+            871,
+            906,
+            1163,
+            1441,
+            1472,
+            1587,
+            1761,
+            1889,
+            2017,
+            2129,
+            2274,
+            2283
+          ],
+          "bar_start": 95,
+          "bar_end": 115,
+          "bar_anchor": "stub-cumulative-detected-barlines",
+          "clef": "clef-G-2",
+          "key": "key+0",
+          "time": "time-4-4",
+          "carried_from": "ds0003-5-sys07",
+          "bekern_stub": "ds0003-5-sys08.bekern",
+          "crop_stream": "448c1fef7fb3e458"
+        }
+      ]
+    },
+    {
+      "page_id": "ds0003-6",
+      "source": "C:\\Users\\grego\\AppData\\Local\\Temp\\syscrop-stage\\ds0003\\ds0003-6.png",
+      "width": 2481,
+      "height": 3507,
+      "staff_space_px": 15.0,
+      "header_source": "musicxml:..\\..\\data-gen\\score-corpus\\big500-renders\\ds0003.musicxml",
+      "score_measures": 146,
+      "systems": [
+        {
+          "system_id": 0,
+          "crop": "ds0003-6-sys00.png",
+          "crop_w": 2275,
+          "crop_h": 187,
+          "layout_bbox": [
+            118,
+            223,
+            2363,
+            380
+          ],
+          "bbox_xyxy": [
+            103,
+            208,
+            2378,
+            395
+          ],
+          "pad_px": 15,
+          "staff_space_px": 15.0,
+          "staves": [
+            {
+              "id": 0,
+              "complete": true,
+              "lines_crop": [
+                17,
+                33,
+                48,
+                63,
+                79
+              ]
+            },
+            {
+              "id": 1,
+              "complete": true,
+              "lines_crop": [
+                127,
+                133,
+                138,
+                143,
+                169
+              ]
+            }
+          ],
+          "barlines_crop": [
+            16,
+            793,
+            1577,
+            2258
+          ],
+          "bar_start": 1,
+          "bar_end": 4,
+          "bar_anchor": "stub-cumulative-detected-barlines",
+          "clef": "clef-G-2",
+          "key": "key+0",
+          "time": "time-4-4",
+          "carried_from": "musicxml:..\\..\\data-gen\\score-corpus\\big500-renders\\ds0003.musicxml",
+          "bekern_stub": "ds0003-6-sys00.bekern",
+          "crop_stream": "f300ee7458f03f7c"
+        },
+        {
+          "system_id": 1,
+          "crop": "ds0003-6-sys01.png",
+          "crop_w": 2300,
+          "crop_h": 111,
+          "layout_bbox": [
+            93,
+            508,
+            2363,
+            589
+          ],
+          "bbox_xyxy": [
+            78,
+            493,
+            2378,
+            604
+          ],
+          "pad_px": 15,
+          "staff_space_px": 15.0,
+          "staves": [
+            {
+              "id": 0,
+              "complete": true,
+              "lines_crop": [
+                17,
+                31,
+                37,
+                46,
+                53
+              ]
+            },
+            {
+              "id": 1,
+              "complete": true,
+              "lines_crop": [
+                62,
+                70,
+                78,
+                88,
+                93
+              ]
+            }
+          ],
+          "barlines_crop": [
+            19,
+            41,
+            151,
+            197,
+            234,
+            280,
+            316,
+            552,
+            588,
+            634,
+            662,
+            818,
+            908,
+            944,
+            990,
+            1008,
+            1210,
+            1228,
+            1274,
+            1308,
+            1354,
+            1602,
+            1690,
+            1724,
+            1773,
+            1807,
+            2020,
+            2054,
+            2100,
+            2136,
+            2283
+          ],
+          "bar_start": 5,
+          "bar_end": 35,
+          "bar_anchor": "stub-cumulative-detected-barlines",
+          "clef": "clef-G-2",
+          "key": "key+0",
+          "time": "time-4-4",
+          "carried_from": "ds0003-6-sys00",
+          "bekern_stub": "ds0003-6-sys01.bekern",
+          "crop_stream": "53e723806d3c30a9"
+        },
+        {
+          "system_id": 2,
+          "crop": "ds0003-6-sys02.png",
+          "crop_w": 2300,
+          "crop_h": 141,
+          "layout_bbox": [
+            93,
+            735,
+            2363,
+            846
+          ],
+          "bbox_xyxy": [
+            78,
+            720,
+            2378,
+            861
+          ],
+          "pad_px": 15,
+          "staff_space_px": 15.0,
+          "staves": [
+            {
+              "id": 0,
+              "complete": true,
+              "lines_crop": [
+                17,
+                32,
+                47,
+                62,
+                78
+              ]
+            },
+            {
+              "id": 1,
+              "complete": false,
+              "lines_crop": [
+                93,
+                109,
+                123
+              ]
+            }
+          ],
+          "barlines_crop": [
+            41,
+            133,
+            405,
+            488,
+            735,
+            818,
+            843,
+            1091,
+            1173,
+            1602,
+            1623,
+            1690,
+            1706,
+            1788,
+            1871,
+            1953,
+            2187,
+            2201,
+            2283
+          ],
+          "bar_start": 36,
+          "bar_end": 54,
+          "bar_anchor": "stub-cumulative-detected-barlines",
+          "clef": "clef-G-2",
+          "key": "key+0",
+          "time": "time-4-4",
+          "carried_from": "ds0003-6-sys01",
+          "bekern_stub": "ds0003-6-sys02.bekern",
+          "crop_stream": "4fa787b584eeefa3"
+        },
+        {
+          "system_id": 3,
+          "crop": "ds0003-6-sys03.png",
+          "crop_w": 2286,
+          "crop_h": 107,
+          "layout_bbox": [
+            107,
+            1307,
+            2363,
+            1384
+          ],
+          "bbox_xyxy": [
+            92,
+            1292,
+            2378,
+            1399
+          ],
+          "pad_px": 15,
+          "staff_space_px": 15.0,
+          "staves": [
+            {
+              "id": 0,
+              "complete": true,
+              "lines_crop": [
+                17,
+                33,
+                59,
+                74,
+                89
+              ]
+            }
+          ],
+          "barlines_crop": [],
+          "bar_start": 55,
+          "bar_end": 55,
+          "bar_anchor": "stub-cumulative-detected-barlines",
+          "clef": "clef-G-2",
+          "key": "key+0",
+          "time": "time-4-4",
+          "carried_from": "ds0003-6-sys02",
+          "bekern_stub": "ds0003-6-sys03.bekern",
+          "crop_stream": "52ffb624986a8dac"
+        },
+        {
+          "system_id": 4,
+          "crop": "ds0003-6-sys04.png",
+          "crop_w": 2228,
+          "crop_h": 92,
+          "layout_bbox": [
+            118,
+            1465,
+            2316,
+            1527
+          ],
+          "bbox_xyxy": [
+            103,
+            1450,
+            2331,
+            1542
+          ],
+          "pad_px": 15,
+          "staff_space_px": 15.0,
+          "staves": [
+            {
+              "id": 0,
+              "complete": false,
+              "lines_crop": [
+                17,
+                33,
+                59,
+                74
+              ]
+            }
+          ],
+          "barlines_crop": [
+            16
+          ],
+          "bar_start": 56,
+          "bar_end": 56,
+          "bar_anchor": "stub-cumulative-detected-barlines",
+          "clef": "clef-G-2",
+          "key": "key+0",
+          "time": "time-4-4",
+          "carried_from": "ds0003-6-sys03",
+          "bekern_stub": "ds0003-6-sys04.bekern",
+          "crop_stream": "464f8ad54d26fab3"
+        },
+        {
+          "system_id": 5,
+          "crop": "ds0003-6-sys05.png",
+          "crop_w": 2300,
+          "crop_h": 111,
+          "layout_bbox": [
+            93,
+            1640,
+            2363,
+            1721
+          ],
+          "bbox_xyxy": [
+            78,
+            1625,
+            2378,
+            1736
+          ],
+          "pad_px": 15,
+          "staff_space_px": 15.0,
+          "staves": [
+            {
+              "id": 0,
+              "complete": true,
+              "lines_crop": [
+                17,
+                31,
+                39,
+                47,
+                55
+              ]
+            },
+            {
+              "id": 1,
+              "complete": true,
+              "lines_crop": [
+                62,
+                70,
+                78,
+                88,
+                93
+              ]
+            }
+          ],
+          "barlines_crop": [
+            20,
+            41,
+            208,
+            242,
+            295,
+            328,
+            649,
+            678,
+            835,
+            925,
+            961,
+            1012,
+            1030,
+            1274,
+            1310,
+            1361,
+            1380,
+            1554,
+            1592,
+            1648,
+            1690,
+            1741,
+            1760,
+            1865,
+            1952,
+            2003,
+            2022,
+            2073,
+            2127,
+            2136,
+            2214,
+            2283
+          ],
+          "bar_start": 57,
+          "bar_end": 88,
+          "bar_anchor": "stub-cumulative-detected-barlines",
+          "clef": "clef-G-2",
+          "key": "key+0",
+          "time": "time-4-4",
+          "carried_from": "ds0003-6-sys04",
+          "bekern_stub": "ds0003-6-sys05.bekern",
+          "crop_stream": "ae533d737e27ca6a"
+        },
+        {
+          "system_id": 6,
+          "crop": "ds0003-6-sys06.png",
+          "crop_w": 2300,
+          "crop_h": 141,
+          "layout_bbox": [
+            93,
+            1890,
+            2363,
+            2001
+          ],
+          "bbox_xyxy": [
+            78,
+            1875,
+            2378,
+            2016
+          ],
+          "pad_px": 15,
+          "staff_space_px": 15.0,
+          "staves": [
+            {
+              "id": 0,
+              "complete": true,
+              "lines_crop": [
+                17,
+                31,
+                47,
+                62,
+                78
+              ]
+            },
+            {
+              "id": 1,
+              "complete": false,
+              "lines_crop": [
+                93,
+                108,
+                123
+              ]
+            }
+          ],
+          "barlines_crop": [
+            41,
+            117,
+            136,
+            224,
+            311,
+            398,
+            485,
+            573,
+            660,
+            835,
+            856,
+            1118,
+            1205,
+            1467,
+            1554,
+            1571,
+            1603,
+            1831,
+            1865,
+            1934,
+            2214,
+            2283
+          ],
+          "bar_start": 89,
+          "bar_end": 110,
+          "bar_anchor": "stub-cumulative-detected-barlines",
+          "clef": "clef-G-2",
+          "key": "key+0",
+          "time": "time-4-4",
+          "carried_from": "ds0003-6-sys05",
+          "bekern_stub": "ds0003-6-sys06.bekern",
+          "crop_stream": "fc87c5547dd25107"
+        },
+        {
+          "system_id": 7,
+          "crop": "ds0003-6-sys07.png",
+          "crop_w": 2285,
+          "crop_h": 97,
+          "layout_bbox": [
+            108,
+            2472,
+            2363,
+            2539
+          ],
+          "bbox_xyxy": [
+            93,
+            2457,
+            2378,
+            2554
+          ],
+          "pad_px": 15,
+          "staff_space_px": 15.0,
+          "staves": [
+            {
+              "id": 0,
+              "complete": true,
+              "lines_crop": [
+                17,
+                23,
+                48,
+                64,
+                79
+              ]
+            }
+          ],
+          "barlines_crop": [],
+          "bar_start": 111,
+          "bar_end": 111,
+          "bar_anchor": "stub-cumulative-detected-barlines",
+          "clef": "clef-G-2",
+          "key": "key+0",
+          "time": "time-4-4",
+          "carried_from": "ds0003-6-sys06",
+          "bekern_stub": "ds0003-6-sys07.bekern",
+          "crop_stream": "8df9dcff45b129b7"
+        },
+        {
+          "system_id": 8,
+          "crop": "ds0003-6-sys08.png",
+          "crop_w": 2300,
+          "crop_h": 160,
+          "layout_bbox": [
+            93,
+            2746,
+            2363,
+            2876
+          ],
+          "bbox_xyxy": [
+            78,
+            2731,
+            2378,
+            2891
+          ],
+          "pad_px": 15,
+          "staff_space_px": 15.0,
+          "staves": [
+            {
+              "id": 0,
+              "complete": true,
+              "lines_crop": [
+                17,
+                32,
+                47,
+                62,
+                77
+              ]
+            },
+            {
+              "id": 1,
+              "complete": true,
+              "lines_crop": [
+                87,
+                93,
+                107,
+                124,
+                142
+              ]
+            }
+          ],
+          "barlines_crop": [
+            41,
+            178,
+            244,
+            284,
+            331,
+            540,
+            576,
+            629,
+            664,
+            839,
+            1142,
+            1492,
+            1562,
+            1670,
+            2021,
+            2108,
+            2196,
+            2283
+          ],
+          "bar_start": 112,
+          "bar_end": 129,
+          "bar_anchor": "stub-cumulative-detected-barlines",
+          "clef": "clef-G-2",
+          "key": "key+0",
+          "time": "time-4-4",
+          "carried_from": "ds0003-6-sys07",
+          "bekern_stub": "ds0003-6-sys08.bekern",
+          "crop_stream": "f558a963029b3925"
+        },
+        {
+          "system_id": 9,
+          "crop": "ds0003-6-sys09.png",
+          "crop_w": 2300,
+          "crop_h": 96,
+          "layout_bbox": [
+            93,
+            3018,
+            2363,
+            3084
+          ],
+          "bbox_xyxy": [
+            78,
+            3003,
+            2378,
+            3099
+          ],
+          "pad_px": 15,
+          "staff_space_px": 15.0,
+          "staves": [
+            {
+              "id": 0,
+              "complete": true,
+              "lines_crop": [
+                17,
+                32,
+                47,
+                63,
+                78
+              ]
+            }
+          ],
+          "barlines_crop": [
+            41,
+            401,
+            488,
+            751,
+            839,
+            861,
+            1562,
+            1583,
+            1845,
+            1933,
+            2196,
+            2283
+          ],
+          "bar_start": 130,
+          "bar_end": 141,
+          "bar_anchor": "stub-cumulative-detected-barlines",
+          "clef": "clef-G-2",
+          "key": "key+0",
+          "time": "time-4-4",
+          "carried_from": "ds0003-6-sys08",
+          "bekern_stub": "ds0003-6-sys09.bekern",
+          "crop_stream": "90735cb622adf3a9"
+        }
+      ]
+    },
+    {
+      "page_id": "ds0003-7",
+      "source": "C:\\Users\\grego\\AppData\\Local\\Temp\\syscrop-stage\\ds0003\\ds0003-7.png",
+      "width": 2481,
+      "height": 3507,
+      "staff_space_px": 15.0,
+      "header_source": "musicxml:..\\..\\data-gen\\score-corpus\\big500-renders\\ds0003.musicxml",
+      "score_measures": 146,
+      "systems": [
+        {
+          "system_id": 0,
+          "crop": "ds0003-7-sys00.png",
+          "crop_w": 2275,
+          "crop_h": 97,
+          "layout_bbox": [
+            118,
+            223,
+            2363,
+            290
+          ],
+          "bbox_xyxy": [
+            103,
+            208,
+            2378,
+            305
+          ],
+          "pad_px": 15,
+          "staff_space_px": 15.0,
+          "staves": [
+            {
+              "id": 0,
+              "complete": true,
+              "lines_crop": [
+                17,
+                33,
+                48,
+                63,
+                79
+              ]
+            }
+          ],
+          "barlines_crop": [
+            16,
+            1697,
+            2003,
+            2258
+          ],
+          "bar_start": 1,
+          "bar_end": 4,
+          "bar_anchor": "stub-cumulative-detected-barlines",
+          "clef": "clef-G-2",
+          "key": "key+0",
+          "time": "time-4-4",
+          "carried_from": "musicxml:..\\..\\data-gen\\score-corpus\\big500-renders\\ds0003.musicxml",
+          "bekern_stub": "ds0003-7-sys00.bekern",
+          "crop_stream": "81e0d0bf26444e04"
+        },
+        {
+          "system_id": 1,
+          "crop": "ds0003-7-sys01.png",
+          "crop_w": 2301,
+          "crop_h": 282,
+          "layout_bbox": [
+            92,
+            479,
+            2363,
+            731
+          ],
+          "bbox_xyxy": [
+            77,
+            464,
+            2378,
+            746
+          ],
+          "pad_px": 15,
+          "staff_space_px": 15.0,
+          "staves": [
+            {
+              "id": 0,
+              "complete": true,
+              "lines_crop": [
+                17,
+                34,
+                49,
+                64,
+                80
+              ]
+            },
+            {
+              "id": 1,
+              "complete": false,
+              "lines_crop": [
+                89,
+                95,
+                105
+              ]
+            },
+            {
+              "id": 2,
+              "complete": false,
+              "lines_crop": [
+                147,
+                151,
+                155
+              ]
+            },
+            {
+              "id": 3,
+              "complete": true,
+              "lines_crop": [
+                203,
+                218,
+                233,
+                249,
+                264
+              ]
+            }
+          ],
+          "barlines_crop": [
+            27,
+            42,
+            80,
+            188,
+            374,
+            431,
+            487,
+            543,
+            599,
+            655,
+            711,
+            767,
+            860,
+            916,
+            973,
+            1044,
+            1099,
+            1156,
+            1217,
+            1274,
+            1330,
+            1386,
+            1442,
+            1498,
+            1554,
+            1610,
+            1667,
+            1723,
+            1746,
+            2029,
+            2067,
+            2079,
+            2284
+          ],
+          "bar_start": 5,
+          "bar_end": 37,
+          "bar_anchor": "stub-cumulative-detected-barlines",
+          "clef": "clef-G-2",
+          "key": "key+0",
+          "time": "time-4-4",
+          "carried_from": "ds0003-7-sys00",
+          "bekern_stub": "ds0003-7-sys01.bekern",
+          "crop_stream": "d647aa3188b4efbf"
+        },
+        {
+          "system_id": 2,
+          "crop": "ds0003-7-sys02.png",
+          "crop_w": 2275,
+          "crop_h": 96,
+          "layout_bbox": [
+            118,
+            1101,
+            2363,
+            1167
+          ],
+          "bbox_xyxy": [
+            103,
+            1086,
+            2378,
+            1182
+          ],
+          "pad_px": 15,
+          "staff_space_px": 15.0,
+          "staves": [
+            {
+              "id": 0,
+              "complete": true,
+              "lines_crop": [
+                17,
+                32,
+                48,
+                63,
+                78
+              ]
+            }
+          ],
+          "barlines_crop": [
+            16,
+            548,
+            1113,
+            1163,
+            1324,
+            1414,
+            1423,
+            2258
+          ],
+          "bar_start": 38,
+          "bar_end": 45,
+          "bar_anchor": "stub-cumulative-detected-barlines",
+          "clef": "clef-G-2",
+          "key": "key+0",
+          "time": "time-4-4",
+          "carried_from": "ds0003-7-sys01",
+          "bekern_stub": "ds0003-7-sys02.bekern",
+          "crop_stream": "690cee2dd9333d93"
+        },
+        {
+          "system_id": 3,
+          "crop": "ds0003-7-sys03.png",
+          "crop_w": 2300,
+          "crop_h": 130,
+          "layout_bbox": [
+            93,
+            1335,
+            2363,
+            1435
+          ],
+          "bbox_xyxy": [
+            78,
+            1320,
+            2378,
+            1450
+          ],
+          "pad_px": 15,
+          "staff_space_px": 15.0,
+          "staves": [
+            {
+              "id": 0,
+              "complete": true,
+              "lines_crop": [
+                17,
+                36,
+                51,
+                55,
+                67
+              ]
+            },
+            {
+              "id": 1,
+              "complete": false,
+              "lines_crop": [
+                82,
+                97,
+                112
+              ]
+            }
+          ],
+          "barlines_crop": [
+            22,
+            41,
+            573,
+            1138,
+            1439,
+            1448,
+            1492,
+            1600,
+            1978,
+            2194,
+            2283
+          ],
+          "bar_start": 46,
+          "bar_end": 56,
+          "bar_anchor": "stub-cumulative-detected-barlines",
+          "clef": "clef-G-2",
+          "key": "key+0",
+          "time": "time-4-4",
+          "carried_from": "ds0003-7-sys02",
+          "bekern_stub": "ds0003-7-sys03.bekern",
+          "crop_stream": "ea2044831e58004d"
+        },
+        {
+          "system_id": 4,
+          "crop": "ds0003-7-sys04.png",
+          "crop_w": 2300,
+          "crop_h": 97,
+          "layout_bbox": [
+            93,
+            1578,
+            2363,
+            1645
+          ],
+          "bbox_xyxy": [
+            78,
+            1563,
+            2378,
+            1660
+          ],
+          "pad_px": 15,
+          "staff_space_px": 15.0,
+          "staves": [
+            {
+              "id": 0,
+              "complete": true,
+              "lines_crop": [
+                17,
+                32,
+                48,
+                64,
+                79
+              ]
+            }
+          ],
+          "barlines_crop": [
+            41,
+            573,
+            1138,
+            1439,
+            1448,
+            2283
+          ],
+          "bar_start": 57,
+          "bar_end": 62,
+          "bar_anchor": "stub-cumulative-detected-barlines",
+          "clef": "clef-G-2",
+          "key": "key+0",
+          "time": "time-4-4",
+          "carried_from": "ds0003-7-sys03",
+          "bekern_stub": "ds0003-7-sys04.bekern",
+          "crop_stream": "d122d2c5076ba242"
+        },
+        {
+          "system_id": 5,
+          "crop": "ds0003-7-sys05.png",
+          "crop_w": 2275,
+          "crop_h": 96,
+          "layout_bbox": [
+            118,
+            2015,
+            2363,
+            2081
+          ],
+          "bbox_xyxy": [
+            103,
+            2000,
+            2378,
+            2096
+          ],
+          "pad_px": 15,
+          "staff_space_px": 15.0,
+          "staves": [
+            {
+              "id": 0,
+              "complete": true,
+              "lines_crop": [
+                17,
+                32,
+                47,
+                63,
+                78
+              ]
+            }
+          ],
+          "barlines_crop": [
+            16,
+            126,
+            777,
+            1523,
+            2258
+          ],
+          "bar_start": 63,
+          "bar_end": 67,
+          "bar_anchor": "stub-cumulative-detected-barlines",
+          "clef": "clef-G-2",
+          "key": "key+0",
+          "time": "time-4-4",
+          "carried_from": "ds0003-7-sys04",
+          "bekern_stub": "ds0003-7-sys05.bekern",
+          "crop_stream": "3ef505f5a51a3424"
+        },
+        {
+          "system_id": 6,
+          "crop": "ds0003-7-sys06.png",
+          "crop_w": 2300,
+          "crop_h": 135,
+          "layout_bbox": [
+            93,
+            2224,
+            2363,
+            2329
+          ],
+          "bbox_xyxy": [
+            78,
+            2209,
+            2378,
+            2344
+          ],
+          "pad_px": 15,
+          "staff_space_px": 15.0,
+          "staves": [
+            {
+              "id": 0,
+              "complete": true,
+              "lines_crop": [
+                17,
+                21,
+                25,
+                39,
+                44
+              ]
+            },
+            {
+              "id": 1,
+              "complete": true,
+              "lines_crop": [
+                55,
+                71,
+                86,
+                101,
+                117
+              ]
+            }
+          ],
+          "barlines_crop": [
+            41,
+            240,
+            553,
+            731,
+            802,
+            941,
+            1120,
+            1299,
+            1477,
+            1548,
+            1677,
+            1855,
+            2034,
+            2212,
+            2283
+          ],
+          "bar_start": 68,
+          "bar_end": 82,
+          "bar_anchor": "stub-cumulative-detected-barlines",
+          "clef": "clef-G-2",
+          "key": "key+0",
+          "time": "time-4-4",
+          "carried_from": "ds0003-7-sys05",
+          "bekern_stub": "ds0003-7-sys06.bekern",
+          "crop_stream": "139c4ccd0a0923ad"
+        },
+        {
+          "system_id": 7,
+          "crop": "ds0003-7-sys07.png",
+          "crop_w": 2300,
+          "crop_h": 97,
+          "layout_bbox": [
+            93,
+            2451,
+            2363,
+            2518
+          ],
+          "bbox_xyxy": [
+            78,
+            2436,
+            2378,
+            2533
+          ],
+          "pad_px": 15,
+          "staff_space_px": 15.0,
+          "staves": [
+            {
+              "id": 0,
+              "complete": true,
+              "lines_crop": [
+                17,
+                33,
+                48,
+                63,
+                79
+              ]
+            }
+          ],
+          "barlines_crop": [
+            41,
+            802,
+            1548,
+            2283
+          ],
+          "bar_start": 83,
+          "bar_end": 86,
+          "bar_anchor": "stub-cumulative-detected-barlines",
+          "clef": "clef-G-2",
+          "key": "key+0",
+          "time": "time-4-4",
+          "carried_from": "ds0003-7-sys06",
+          "bekern_stub": "ds0003-7-sys07.bekern",
+          "crop_stream": "b2418d0dc7473848"
+        },
+        {
+          "system_id": 8,
+          "crop": "ds0003-7-sys08.png",
+          "crop_w": 2300,
+          "crop_h": 96,
+          "layout_bbox": [
+            93,
+            2887,
+            2363,
+            2953
+          ],
+          "bbox_xyxy": [
+            78,
+            2872,
+            2378,
+            2968
+          ],
+          "pad_px": 15,
+          "staff_space_px": 15.0,
+          "staves": [
+            {
+              "id": 0,
+              "complete": true,
+              "lines_crop": [
+                17,
+                33,
+                48,
+                63,
+                78
+              ]
+            }
+          ],
+          "barlines_crop": [
+            41,
+            739,
+            1070,
+            1374,
+            1412,
+            1866,
+            2094,
+            2266
+          ],
+          "bar_start": 87,
+          "bar_end": 94,
+          "bar_anchor": "stub-cumulative-detected-barlines",
+          "clef": "clef-G-2",
+          "key": "key+0",
+          "time": "time-4-4",
+          "carried_from": "ds0003-7-sys07",
+          "bekern_stub": "ds0003-7-sys08.bekern",
+          "crop_stream": "0d8513d5c68d65f2"
+        },
+        {
+          "system_id": 9,
+          "crop": "ds0003-7-sys09.png",
+          "crop_w": 2300,
+          "crop_h": 97,
+          "layout_bbox": [
+            93,
+            3089,
+            2363,
+            3156
+          ],
+          "bbox_xyxy": [
+            78,
+            3074,
+            2378,
+            3171
+          ],
+          "pad_px": 15,
+          "staff_space_px": 15.0,
+          "staves": [
+            {
+              "id": 0,
+              "complete": true,
+              "lines_crop": [
+                17,
+                33,
+                48,
+                63,
+                79
+              ]
+            }
+          ],
+          "barlines_crop": [
+            41,
+            739,
+            1374,
+            2094,
+            2266
+          ],
+          "bar_start": 95,
+          "bar_end": 99,
+          "bar_anchor": "stub-cumulative-detected-barlines",
+          "clef": "clef-G-2",
+          "key": "key+0",
+          "time": "time-4-4",
+          "carried_from": "ds0003-7-sys08",
+          "bekern_stub": "ds0003-7-sys09.bekern",
+          "crop_stream": "c2db3ec4ea9c26b7"
+        }
+      ]
+    }
+  ]
+}

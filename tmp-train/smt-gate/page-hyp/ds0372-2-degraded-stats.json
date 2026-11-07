@@ -1,0 +1,9 @@
+{
+ "crops-skipped-unconvertible": 1,
+ "crops-assembled": 1,
+ "seconds_page": 11.8,
+ "ntokens_page": 1280,
+ "ncrops": 1,
+ "kind": "text-page",
+ "bridge_error": "assembly-serialize: error: tmp-train/smt-gate/page-hyp/ds0372-2-degraded-hyp-bekern.txt: score has no notes\n"
+}

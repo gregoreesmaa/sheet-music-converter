@@ -1,0 +1,654 @@
+{
+ "tool": "verovio-worker",
+ "verovio_version": "6.4.1[undefined]",
+ "options": {
+  "scale": 100,
+  "pageWidth": 2100,
+  "pageHeight": 2970,
+  "header": "none",
+  "footer": "none",
+  "xmlIdChecksum": true
+ },
+ "input": "sq7070781.musicxml",
+ "page_count": 6,
+ "score_measures": 104,
+ "unmapped": [],
+ "pages": [
+  {
+   "page": 1,
+   "systems": [
+    {
+     "id": "t125rej6",
+     "measures": [
+      {
+       "id": "ea9eopd",
+       "ordinal": 1,
+       "n": "1"
+      },
+      {
+       "id": "c6wdquk",
+       "ordinal": 2,
+       "n": "2"
+      },
+      {
+       "id": "r14dd350",
+       "ordinal": 3,
+       "n": "3"
+      },
+      {
+       "id": "j1cmdxoi",
+       "ordinal": 4,
+       "n": "4"
+      },
+      {
+       "id": "zjjn561",
+       "ordinal": 5,
+       "n": "5"
+      },
+      {
+       "id": "t9utgz1",
+       "ordinal": 6,
+       "n": "6"
+      },
+      {
+       "id": "l12xy2bz",
+       "ordinal": 7,
+       "n": "7"
+      }
+     ]
+    },
+    {
+     "id": "w1c296ce",
+     "measures": [
+      {
+       "id": "d17slbvd",
+       "ordinal": 8,
+       "n": "8"
+      },
+      {
+       "id": "v967jfe",
+       "ordinal": 9,
+       "n": "9"
+      },
+      {
+       "id": "mrhzcip",
+       "ordinal": 10,
+       "n": "10"
+      },
+      {
+       "id": "cbjsajz",
+       "ordinal": 11,
+       "n": "11"
+      },
+      {
+       "id": "r1c07teq",
+       "ordinal": 12,
+       "n": "12"
+      },
+      {
+       "id": "h1gsl47d",
+       "ordinal": 13,
+       "n": "13"
+      },
+      {
+       "id": "z1xbj30z",
+       "ordinal": 14,
+       "n": "14"
+      },
+      {
+       "id": "o1xum489",
+       "ordinal": 15,
+       "n": "15"
+      }
+     ]
+    },
+    {
+     "id": "z1fda9vo",
+     "measures": [
+      {
+       "id": "b10ikd6c",
+       "ordinal": 16,
+       "n": "16"
+      },
+      {
+       "id": "n1pkx20o",
+       "ordinal": 17,
+       "n": "17"
+      },
+      {
+       "id": "f1b3kx4t",
+       "ordinal": 18,
+       "n": "18"
+      },
+      {
+       "id": "y19xene4",
+       "ordinal": 19,
+       "n": "19"
+      },
+      {
+       "id": "q9uqkbh",
+       "ordinal": 20,
+       "n": "20"
+      },
+      {
+       "id": "j1dctsdv",
+       "ordinal": 21,
+       "n": "21"
+      },
+      {
+       "id": "c6yqsqa",
+       "ordinal": 22,
+       "n": "22"
+      }
+     ]
+    }
+   ],
+   "svg_bytes": 218990
+  },
+  {
+   "page": 2,
+   "systems": [
+    {
+     "id": "c3ythkd",
+     "measures": [
+      {
+       "id": "yr2kuid",
+       "ordinal": 23,
+       "n": "23"
+      },
+      {
+       "id": "s1u5rbaa",
+       "ordinal": 24,
+       "n": "24"
+      },
+      {
+       "id": "s16ijpxb",
+       "ordinal": 25,
+       "n": "25"
+      },
+      {
+       "id": "k1ne6icj",
+       "ordinal": 26,
+       "n": "26"
+      },
+      {
+       "id": "er36et7",
+       "ordinal": 27,
+       "n": "27"
+      },
+      {
+       "id": "x1b7skgn",
+       "ordinal": 28,
+       "n": "28"
+      },
+      {
+       "id": "ln6p5zn",
+       "ordinal": 29,
+       "n": "29"
+      }
+     ]
+    },
+    {
+     "id": "f1dryf5u",
+     "measures": [
+      {
+       "id": "g3486vk",
+       "ordinal": 30,
+       "n": "30"
+      },
+      {
+       "id": "z1s0rqx3",
+       "ordinal": 31,
+       "n": "31"
+      },
+      {
+       "id": "umwrx7d",
+       "ordinal": 32,
+       "n": "32"
+      },
+      {
+       "id": "nx25qqi",
+       "ordinal": 33,
+       "n": "33"
+      },
+      {
+       "id": "z174ogdu",
+       "ordinal": 34,
+       "n": "34"
+      },
+      {
+       "id": "l6173q5",
+       "ordinal": 35,
+       "n": "35"
+      },
+      {
+       "id": "ym1et5y",
+       "ordinal": 36,
+       "n": "36"
+      },
+      {
+       "id": "k13uurbc",
+       "ordinal": 37,
+       "n": "37"
+      }
+     ]
+    },
+    {
+     "id": "i18rnpyh",
+     "measures": [
+      {
+       "id": "y173zcrd",
+       "ordinal": 38,
+       "n": "38"
+      },
+      {
+       "id": "s1bisxog",
+       "ordinal": 39,
+       "n": "39"
+      },
+      {
+       "id": "l11feygl",
+       "ordinal": 40,
+       "n": "40"
+      },
+      {
+       "id": "gfbztdm",
+       "ordinal": 41,
+       "n": "41"
+      },
+      {
+       "id": "a1vs2j0o",
+       "ordinal": 42,
+       "n": "42"
+      },
+      {
+       "id": "tz4haio",
+       "ordinal": 43,
+       "n": "43"
+      },
+      {
+       "id": "ir0geja",
+       "ordinal": 44,
+       "n": "44"
+      },
+      {
+       "id": "a1bz2wh8",
+       "ordinal": 45,
+       "n": "45"
+      }
+     ]
+    }
+   ],
+   "svg_bytes": 222926
+  },
+  {
+   "page": 3,
+   "systems": [
+    {
+     "id": "lav61pv",
+     "measures": [
+      {
+       "id": "p98khi1",
+       "ordinal": 46,
+       "n": "46"
+      },
+      {
+       "id": "f1jzjw7k",
+       "ordinal": 47,
+       "n": "47"
+      },
+      {
+       "id": "w19rcmea",
+       "ordinal": 48,
+       "n": "48"
+      },
+      {
+       "id": "n72kzh4",
+       "ordinal": 49,
+       "n": "49"
+      },
+      {
+       "id": "f1jef3t7",
+       "ordinal": 50,
+       "n": "50"
+      },
+      {
+       "id": "ycm33bh",
+       "ordinal": 51,
+       "n": "51"
+      },
+      {
+       "id": "s115pps0",
+       "ordinal": 52,
+       "n": "52"
+      }
+     ]
+    },
+    {
+     "id": "o14maqfr",
+     "measures": [
+      {
+       "id": "l135u2n8",
+       "ordinal": 53,
+       "n": "53"
+      },
+      {
+       "id": "gvw1bep",
+       "ordinal": 54,
+       "n": "54"
+      },
+      {
+       "id": "u146o7u0",
+       "ordinal": 55,
+       "n": "55"
+      },
+      {
+       "id": "l1pvgnqj",
+       "ordinal": 56,
+       "n": "56"
+      },
+      {
+       "id": "amf1hqz",
+       "ordinal": 57,
+       "n": "57"
+      },
+      {
+       "id": "obrh4fc",
+       "ordinal": 58,
+       "n": "58"
+      },
+      {
+       "id": "ef4cmr0",
+       "ordinal": 59,
+       "n": "59"
+      },
+      {
+       "id": "y6ttfmk",
+       "ordinal": 60,
+       "n": "60"
+      }
+     ]
+    },
+    {
+     "id": "ra3moiw",
+     "measures": [
+      {
+       "id": "r1mb6nfc",
+       "ordinal": 61,
+       "n": "61"
+      },
+      {
+       "id": "j3ch1ib",
+       "ordinal": 62,
+       "n": "62"
+      },
+      {
+       "id": "b1ans23s",
+       "ordinal": 63,
+       "n": "63"
+      },
+      {
+       "id": "v1jbm0ch",
+       "ordinal": 64,
+       "n": "64"
+      },
+      {
+       "id": "l17slzxe",
+       "ordinal": 65,
+       "n": "65"
+      },
+      {
+       "id": "imf3y5u",
+       "ordinal": 66,
+       "n": "66"
+      },
+      {
+       "id": "bjteytw",
+       "ordinal": 67,
+       "n": "67"
+      }
+     ]
+    }
+   ],
+   "svg_bytes": 222757
+  },
+  {
+   "page": 4,
+   "systems": [
+    {
+     "id": "u1md9xgx",
+     "measures": [
+      {
+       "id": "q5ni3ro",
+       "ordinal": 68,
+       "n": "68"
+      },
+      {
+       "id": "m8j6934",
+       "ordinal": 69,
+       "n": "69"
+      },
+      {
+       "id": "e1ozoj1i",
+       "ordinal": 70,
+       "n": "70"
+      },
+      {
+       "id": "xqv3a1s",
+       "ordinal": 71,
+       "n": "71"
+      },
+      {
+       "id": "okfdgux",
+       "ordinal": 72,
+       "n": "72"
+      },
+      {
+       "id": "flhz018",
+       "ordinal": 73,
+       "n": "73"
+      }
+     ]
+    },
+    {
+     "id": "x1hq4i1k",
+     "measures": [
+      {
+       "id": "a1ivw1cg",
+       "ordinal": 74,
+       "n": "74"
+      },
+      {
+       "id": "r15wonlk",
+       "ordinal": 75,
+       "n": "75"
+      },
+      {
+       "id": "j1sxz871",
+       "ordinal": 76,
+       "n": "76"
+      },
+      {
+       "id": "g1f8baw",
+       "ordinal": 77,
+       "n": "77"
+      },
+      {
+       "id": "u1sqeigf",
+       "ordinal": 78,
+       "n": "78"
+      },
+      {
+       "id": "teoq3k5",
+       "ordinal": 79,
+       "n": "79"
+      },
+      {
+       "id": "nxtf3ex",
+       "ordinal": 80,
+       "n": "80"
+      }
+     ]
+    },
+    {
+     "id": "a12na7qq",
+     "measures": [
+      {
+       "id": "b1b0xcm5",
+       "ordinal": 81,
+       "n": "81"
+      },
+      {
+       "id": "ikt7o4h",
+       "ordinal": 82,
+       "n": "82"
+      },
+      {
+       "id": "o1o78dmj",
+       "ordinal": 83,
+       "n": "83"
+      },
+      {
+       "id": "u1a9ldef",
+       "ordinal": 84,
+       "n": "84"
+      },
+      {
+       "id": "a1yj3v3g",
+       "ordinal": 85,
+       "n": "85"
+      }
+     ]
+    }
+   ],
+   "svg_bytes": 231896
+  },
+  {
+   "page": 5,
+   "systems": [
+    {
+     "id": "d1709j52",
+     "measures": [
+      {
+       "id": "izdkwuu",
+       "ordinal": 86,
+       "n": "86"
+      },
+      {
+       "id": "ri0faxm",
+       "ordinal": 87,
+       "n": "87"
+      },
+      {
+       "id": "r79b27g",
+       "ordinal": 88,
+       "n": "88"
+      },
+      {
+       "id": "i1odw0b9",
+       "ordinal": 89,
+       "n": "89"
+      },
+      {
+       "id": "fnvrki8",
+       "ordinal": 90,
+       "n": "90"
+      },
+      {
+       "id": "aong6o0",
+       "ordinal": 91,
+       "n": "91"
+      }
+     ]
+    },
+    {
+     "id": "g69sydq",
+     "measures": [
+      {
+       "id": "v12sywqp",
+       "ordinal": 92,
+       "n": "92"
+      },
+      {
+       "id": "mzxr6vc",
+       "ordinal": 93,
+       "n": "93"
+      },
+      {
+       "id": "bfca14l",
+       "ordinal": 94,
+       "n": "94"
+      },
+      {
+       "id": "o1nhkz3e",
+       "ordinal": 95,
+       "n": "95"
+      },
+      {
+       "id": "f17v275t",
+       "ordinal": 96,
+       "n": "96"
+      },
+      {
+       "id": "gzg38mf",
+       "ordinal": 97,
+       "n": "97"
+      }
+     ]
+    },
+    {
+     "id": "jyquzm6",
+     "measures": [
+      {
+       "id": "xv3xzcu",
+       "ordinal": 98,
+       "n": "98"
+      },
+      {
+       "id": "w1o656mk",
+       "ordinal": 99,
+       "n": "99"
+      },
+      {
+       "id": "p5clf07",
+       "ordinal": 100,
+       "n": "100"
+      },
+      {
+       "id": "mmhu40o",
+       "ordinal": 101,
+       "n": "101"
+      },
+      {
+       "id": "h7seijl",
+       "ordinal": 102,
+       "n": "102"
+      }
+     ]
+    }
+   ],
+   "svg_bytes": 299955
+  },
+  {
+   "page": 6,
+   "systems": [
+    {
+     "id": "m1lnl87w",
+     "measures": [
+      {
+       "id": "go2h0j2",
+       "ordinal": 103,
+       "n": "103"
+      },
+      {
+       "id": "du6iwmb",
+       "ordinal": 104,
+       "n": "104"
+      }
+     ]
+    }
+   ],
+   "svg_bytes": 31634
+  }
+ ]
+}

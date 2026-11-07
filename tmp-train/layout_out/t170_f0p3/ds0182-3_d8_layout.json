@@ -1,0 +1,15 @@
+{
+  "input": "ds0182-3_d8.png",
+  "model": "classical",
+  "width": 2312,
+  "height": 3254,
+  "threshold": 170,
+  "min_fill": 0.3,
+  "staff_space_px": 406.0,
+  "systems": [],
+  "counts": {
+    "lines": 3,
+    "staves": 0,
+    "systems": 0
+  }
+}

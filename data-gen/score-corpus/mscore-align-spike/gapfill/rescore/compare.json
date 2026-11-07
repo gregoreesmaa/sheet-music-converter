@@ -1,0 +1,330 @@
+{
+  "fixed_n_pages": [
+    "sq7070319-1",
+    "sq7070319-3",
+    "sq7070781-2",
+    "sq7070781-3",
+    "sq8438915-5"
+  ],
+  "new_dev_pages": [
+    "ds0091-3",
+    "ds0091-5",
+    "ds0324-7"
+  ],
+  "note": "no bootstrap/LOSO: n<20",
+  "clean": {
+    "fixed_n5_f1": {
+      "n": 5,
+      "median": 0.014134275618374558,
+      "mean": 0.018401997382331527
+    },
+    "expanded_n8_f1": {
+      "n": 8,
+      "median": 0.018819274561324033,
+      "mean": 0.022359529040849084
+    },
+    "fixed_n5_ser": {
+      "n": 5,
+      "median": 1.0679012345679013,
+      "mean": 1.301660367795491
+    },
+    "expanded_n8_ser": {
+      "n": 8,
+      "median": 1.0339506172839505,
+      "mean": 1.278453920983253
+    },
+    "dev_fixed_n3_f1": {
+      "n": 3,
+      "median": 0.023504273504273508,
+      "mean": 0.02352103234456176
+    },
+    "dev_expanded_n6_f1": {
+      "n": 6,
+      "median": 0.028498548235390345,
+      "mean": 0.02623822374147005
+    },
+    "new_pages": {
+      "ds0091-3": {
+        "f1": 0.03349282296650718,
+        "ser": 0.9838709677419355,
+        "zero_reason": null,
+        "stratum": "dense-chords",
+        "score": "ds0091"
+      },
+      "ds0091-5": {
+        "f1": 0.04950495049504951,
+        "ser": 0.9831649831649831,
+        "zero_reason": null,
+        "stratum": "dense-chords",
+        "score": "ds0091"
+      },
+      "ds0324-7": {
+        "f1": 0.003868471953578337,
+        "ser": 1.7522935779816513,
+        "zero_reason": null,
+        "stratum": "piano-song",
+        "score": "ds0324"
+      }
+    }
+  },
+  "degraded": {
+    "fixed_n5_f1": {
+      "n": 5,
+      "median": 0.0,
+      "mean": 0.00967741935483871
+    },
+    "expanded_n8_f1": {
+      "n": 8,
+      "median": 0.0,
+      "mean": 0.006048387096774194
+    },
+    "fixed_n5_ser": {
+      "n": 2,
+      "median": 0.9869791666666667,
+      "mean": 0.9869791666666667
+    },
+    "expanded_n8_ser": {
+      "n": 3,
+      "median": 1.0,
+      "mean": 0.9913194444444444
+    },
+    "dev_fixed_n3_f1": {
+      "n": 3,
+      "median": 0.0,
+      "mean": 0.0
+    },
+    "dev_expanded_n6_f1": {
+      "n": 6,
+      "median": 0.0,
+      "mean": 0.0
+    },
+    "new_pages": {
+      "ds0091-3": {
+        "f1": 0.0,
+        "ser": null,
+        "zero_reason": "hyp-bekern-decode-fail",
+        "stratum": "dense-chords",
+        "score": "ds0091"
+      },
+      "ds0091-5": {
+        "f1": 0.0,
+        "ser": null,
+        "zero_reason": "hyp-bekern-decode-fail",
+        "stratum": "dense-chords",
+        "score": "ds0091"
+      },
+      "ds0324-7": {
+        "f1": 0.0,
+        "ser": 1.0,
+        "zero_reason": null,
+        "stratum": "piano-song",
+        "score": "ds0324"
+      }
+    }
+  },
+  "per_score": {
+    "ds0091": [
+      {
+        "page": "ds0091-3",
+        "domain": "clean",
+        "split": "dev-probe",
+        "stratum": "dense-chords",
+        "f1": 0.03349282296650718,
+        "ser": 0.9838709677419355,
+        "zero": null
+      },
+      {
+        "page": "ds0091-3",
+        "domain": "degraded",
+        "split": "dev-probe",
+        "stratum": "dense-chords",
+        "f1": 0.0,
+        "ser": null,
+        "zero": "hyp-bekern-decode-fail"
+      },
+      {
+        "page": "ds0091-5",
+        "domain": "clean",
+        "split": "dev-probe",
+        "stratum": "dense-chords",
+        "f1": 0.04950495049504951,
+        "ser": 0.9831649831649831,
+        "zero": null
+      },
+      {
+        "page": "ds0091-5",
+        "domain": "degraded",
+        "split": "dev-probe",
+        "stratum": "dense-chords",
+        "f1": 0.0,
+        "ser": null,
+        "zero": "hyp-bekern-decode-fail"
+      }
+    ],
+    "ds0324": [
+      {
+        "page": "ds0324-7",
+        "domain": "clean",
+        "split": "dev-probe",
+        "stratum": "piano-song",
+        "f1": 0.003868471953578337,
+        "ser": 1.7522935779816513,
+        "zero": null
+      },
+      {
+        "page": "ds0324-7",
+        "domain": "degraded",
+        "split": "dev-probe",
+        "stratum": "piano-song",
+        "f1": 0.0,
+        "ser": 1.0,
+        "zero": null
+      }
+    ],
+    "sq7070319": [
+      {
+        "page": "sq7070319-1",
+        "domain": "clean",
+        "split": "dev-probe",
+        "stratum": "quartet",
+        "f1": 0.0,
+        "ser": 1.0,
+        "zero": null
+      },
+      {
+        "page": "sq7070319-1",
+        "domain": "degraded",
+        "split": "dev-probe",
+        "stratum": "quartet",
+        "f1": 0.0,
+        "ser": null,
+        "zero": "bekern2musicxml-fail: assembly-serialize: error: D:\\projects\\sheet-music-converter\\data-gen\\score-corpus\\gate20\\probe-ckpt13000\\hyp\\sq7070319-1-degraded-hyp-bekern.txt: unexpected token \"a-1\" in measure 0\n"
+      },
+      {
+        "page": "sq7070319-3",
+        "domain": "clean",
+        "split": "test-probe",
+        "stratum": "quartet",
+        "f1": 0.007312614259597806,
+        "ser": 1.7821782178217822,
+        "zero": null
+      },
+      {
+        "page": "sq7070319-3",
+        "domain": "degraded",
+        "split": "test-probe",
+        "stratum": "quartet",
+        "f1": 0.0,
+        "ser": null,
+        "zero": "bekern2musicxml-fail: assembly-serialize: error: D:\\projects\\sheet-music-converter\\data-gen\\score-corpus\\gate20\\probe-ckpt13000\\hyp\\sq7070319-3-degraded-hyp-bekern.txt: unexpected token \"a1\" in measure 20\n"
+      }
+    ],
+    "sq7070781": [
+      {
+        "page": "sq7070781-2",
+        "domain": "clean",
+        "split": "test-probe",
+        "stratum": "quartet",
+        "f1": 0.014134275618374558,
+        "ser": 0.9895833333333334,
+        "zero": null
+      },
+      {
+        "page": "sq7070781-2",
+        "domain": "degraded",
+        "split": "test-probe",
+        "stratum": "quartet",
+        "f1": 0.048387096774193554,
+        "ser": 0.9739583333333334,
+        "zero": null
+      },
+      {
+        "page": "sq7070781-3",
+        "domain": "clean",
+        "split": "dev-probe",
+        "stratum": "quartet",
+        "f1": 0.023504273504273508,
+        "ser": 1.0679012345679013,
+        "zero": null
+      },
+      {
+        "page": "sq7070781-3",
+        "domain": "degraded",
+        "split": "dev-probe",
+        "stratum": "quartet",
+        "f1": 0.0,
+        "ser": null,
+        "zero": "bekern2musicxml-fail: assembly-serialize: error: D:\\projects\\sheet-music-converter\\data-gen\\score-corpus\\gate20\\probe-ckpt13000\\hyp\\sq7070781-3-degraded-hyp-bekern.txt: unexpected token \"a1\" in measure 0\n"
+      }
+    ],
+    "sq8438915": [
+      {
+        "page": "sq8438915-5",
+        "domain": "clean",
+        "split": "dev-probe",
+        "stratum": "quartet",
+        "f1": 0.047058823529411764,
+        "ser": 1.668639053254438,
+        "zero": null
+      },
+      {
+        "page": "sq8438915-5",
+        "domain": "degraded",
+        "split": "dev-probe",
+        "stratum": "quartet",
+        "f1": 0.0,
+        "ser": 1.0,
+        "zero": null
+      }
+    ]
+  },
+  "per_stratum_dev": {
+    "dense-chords": {
+      "clean": {
+        "n": 2,
+        "median": 0.04149888673077834,
+        "mean": 0.04149888673077834
+      },
+      "degraded": {
+        "n": 2,
+        "median": 0.0,
+        "mean": 0.0
+      }
+    },
+    "piano-song": {
+      "clean": {
+        "n": 1,
+        "median": 0.003868471953578337,
+        "mean": 0.003868471953578337
+      },
+      "degraded": {
+        "n": 1,
+        "median": 0.0,
+        "mean": 0.0
+      }
+    },
+    "quartet": {
+      "clean": {
+        "n": 3,
+        "median": 0.023504273504273508,
+        "mean": 0.02352103234456176
+      },
+      "degraded": {
+        "n": 3,
+        "median": 0.0,
+        "mean": 0.0
+      }
+    }
+  },
+  "empty": {
+    "n": 12,
+    "n_exact": 0,
+    "exact_values": [
+      0.0
+    ],
+    "hyp_fail": [
+      "ds0366-3/degraded",
+      "ds0382-2/degraded"
+    ]
+  }
+}

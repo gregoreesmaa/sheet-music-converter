@@ -1,0 +1,27 @@
+# Small baseline bench: 7 deformed pages already staged in inputs/.
+# Paths resolve against this file's directory (tmp-train/bench/).
+# Same seed lineage as converter configs so reruns stay bit-identical.
+
+[global]
+seed = 20261022
+out_dir = "ours-out"
+
+[ingest]
+enabled = true
+input_dir = "inputs"
+extensions = "png,jpg,jpeg,tif,tiff,bmp"
+
+[layout]
+enabled = true
+systems_per_page = 7
+page_width = 2480
+page_height = 3508
+
+[symbols]
+enabled = true
+symbols_per_system = 84
+min_confidence = 0.5
+
+[serialize]
+enabled = true
+format = "musicxml"

@@ -1,0 +1,38 @@
+{
+  "A_base_handtext": {
+    "file": "ds0002lay_A.mscx",
+    "spatium": 1.6,
+    "measureSpacing": 1.0,
+    "breaks": 0
+  },
+  "B_small_dense": {
+    "file": "ds0002lay_B.mscx",
+    "spatium": 1.3,
+    "measureSpacing": 1.0,
+    "breaks": 0
+  },
+  "C_big_loose": {
+    "file": "ds0002lay_C.mscx",
+    "spatium": 2.0,
+    "measureSpacing": 1.0,
+    "breaks": 0
+  },
+  "D_tight_measures": {
+    "file": "ds0002lay_D.mscx",
+    "spatium": 1.6,
+    "measureSpacing": 0.75,
+    "breaks": 0
+  },
+  "E_wide_measures": {
+    "file": "ds0002lay_E.mscx",
+    "spatium": 1.6,
+    "measureSpacing": 1.3,
+    "breaks": 0
+  },
+  "F_copyist_breaks": {
+    "file": "ds0002lay_F.mscx",
+    "spatium": 1.6,
+    "measureSpacing": 1.0,
+    "breaks": 54
+  }
+}

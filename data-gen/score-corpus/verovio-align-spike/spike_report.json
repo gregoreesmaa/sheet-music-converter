@@ -1,0 +1,639 @@
+{
+ "h0": {
+  "sq7070319-1": {
+   "frozen_span": {
+    "start": 1,
+    "end": 60,
+    "bars": 60
+   },
+   "verovio_page_span": {
+    "start": 1,
+    "end": 22,
+    "bars": 22
+   },
+   "verovio_page_count": 7,
+   "agree_exact": false
+  },
+  "sq7070781-3": {
+   "frozen_span": {
+    "start": 59,
+    "end": 96,
+    "bars": 38
+   },
+   "verovio_page_span": {
+    "start": 46,
+    "end": 67,
+    "bars": 22
+   },
+   "verovio_page_count": 6,
+   "agree_exact": false
+  },
+  "sq8438915-5": {
+   "frozen_span": {
+    "start": 74,
+    "end": 80,
+    "bars": 7
+   },
+   "verovio_page_span": {
+    "start": 56,
+    "end": 67,
+    "bars": 12
+   },
+   "verovio_page_count": 8,
+   "agree_exact": false
+  }
+ },
+ "h1": {
+  "sq7070319-1": {
+   "frozen_span": {
+    "start": 1,
+    "end": 60,
+    "bars": 60
+   },
+   "verovio_system_rows": [
+    {
+     "vpage": 1,
+     "sys": 0,
+     "start": 1,
+     "end": 6
+    },
+    {
+     "vpage": 1,
+     "sys": 1,
+     "start": 7,
+     "end": 14
+    },
+    {
+     "vpage": 1,
+     "sys": 2,
+     "start": 15,
+     "end": 22
+    },
+    {
+     "vpage": 2,
+     "sys": 0,
+     "start": 23,
+     "end": 30
+    },
+    {
+     "vpage": 2,
+     "sys": 1,
+     "start": 31,
+     "end": 38
+    },
+    {
+     "vpage": 2,
+     "sys": 2,
+     "start": 39,
+     "end": 45
+    },
+    {
+     "vpage": 3,
+     "sys": 0,
+     "start": 46,
+     "end": 52
+    },
+    {
+     "vpage": 3,
+     "sys": 1,
+     "start": 53,
+     "end": 60
+    },
+    {
+     "vpage": 3,
+     "sys": 2,
+     "start": 61,
+     "end": 68
+    },
+    {
+     "vpage": 4,
+     "sys": 0,
+     "start": 69,
+     "end": 75
+    },
+    {
+     "vpage": 4,
+     "sys": 1,
+     "start": 76,
+     "end": 83
+    },
+    {
+     "vpage": 4,
+     "sys": 2,
+     "start": 84,
+     "end": 90
+    },
+    {
+     "vpage": 5,
+     "sys": 0,
+     "start": 91,
+     "end": 97
+    },
+    {
+     "vpage": 5,
+     "sys": 1,
+     "start": 98,
+     "end": 104
+    },
+    {
+     "vpage": 5,
+     "sys": 2,
+     "start": 105,
+     "end": 111
+    },
+    {
+     "vpage": 6,
+     "sys": 0,
+     "start": 112,
+     "end": 117
+    },
+    {
+     "vpage": 6,
+     "sys": 1,
+     "start": 118,
+     "end": 125
+    },
+    {
+     "vpage": 6,
+     "sys": 2,
+     "start": 126,
+     "end": 132
+    },
+    {
+     "vpage": 7,
+     "sys": 0,
+     "start": 133,
+     "end": 140
+    }
+   ],
+   "end_boundary_coincides": true,
+   "exact_cover": true
+  },
+  "sq7070781-3": {
+   "frozen_span": {
+    "start": 59,
+    "end": 96,
+    "bars": 38
+   },
+   "verovio_system_rows": [
+    {
+     "vpage": 1,
+     "sys": 0,
+     "start": 1,
+     "end": 7
+    },
+    {
+     "vpage": 1,
+     "sys": 1,
+     "start": 8,
+     "end": 15
+    },
+    {
+     "vpage": 1,
+     "sys": 2,
+     "start": 16,
+     "end": 22
+    },
+    {
+     "vpage": 2,
+     "sys": 0,
+     "start": 23,
+     "end": 29
+    },
+    {
+     "vpage": 2,
+     "sys": 1,
+     "start": 30,
+     "end": 37
+    },
+    {
+     "vpage": 2,
+     "sys": 2,
+     "start": 38,
+     "end": 45
+    },
+    {
+     "vpage": 3,
+     "sys": 0,
+     "start": 46,
+     "end": 52
+    },
+    {
+     "vpage": 3,
+     "sys": 1,
+     "start": 53,
+     "end": 60
+    },
+    {
+     "vpage": 3,
+     "sys": 2,
+     "start": 61,
+     "end": 67
+    },
+    {
+     "vpage": 4,
+     "sys": 0,
+     "start": 68,
+     "end": 73
+    },
+    {
+     "vpage": 4,
+     "sys": 1,
+     "start": 74,
+     "end": 80
+    },
+    {
+     "vpage": 4,
+     "sys": 2,
+     "start": 81,
+     "end": 85
+    },
+    {
+     "vpage": 5,
+     "sys": 0,
+     "start": 86,
+     "end": 91
+    },
+    {
+     "vpage": 5,
+     "sys": 1,
+     "start": 92,
+     "end": 97
+    },
+    {
+     "vpage": 5,
+     "sys": 2,
+     "start": 98,
+     "end": 102
+    },
+    {
+     "vpage": 6,
+     "sys": 0,
+     "start": 103,
+     "end": 104
+    }
+   ],
+   "end_boundary_coincides": false,
+   "exact_cover": false
+  },
+  "sq8438915-5": {
+   "frozen_span": {
+    "start": 74,
+    "end": 80,
+    "bars": 7
+   },
+   "verovio_system_rows": [
+    {
+     "vpage": 1,
+     "sys": 0,
+     "start": 1,
+     "end": 4
+    },
+    {
+     "vpage": 1,
+     "sys": 1,
+     "start": 5,
+     "end": 8
+    },
+    {
+     "vpage": 1,
+     "sys": 2,
+     "start": 9,
+     "end": 12
+    },
+    {
+     "vpage": 2,
+     "sys": 0,
+     "start": 13,
+     "end": 16
+    },
+    {
+     "vpage": 2,
+     "sys": 1,
+     "start": 17,
+     "end": 21
+    },
+    {
+     "vpage": 2,
+     "sys": 2,
+     "start": 22,
+     "end": 26
+    },
+    {
+     "vpage": 3,
+     "sys": 0,
+     "start": 27,
+     "end": 30
+    },
+    {
+     "vpage": 3,
+     "sys": 1,
+     "start": 31,
+     "end": 34
+    },
+    {
+     "vpage": 3,
+     "sys": 2,
+     "start": 35,
+     "end": 40
+    },
+    {
+     "vpage": 4,
+     "sys": 0,
+     "start": 41,
+     "end": 45
+    },
+    {
+     "vpage": 4,
+     "sys": 1,
+     "start": 46,
+     "end": 50
+    },
+    {
+     "vpage": 4,
+     "sys": 2,
+     "start": 51,
+     "end": 55
+    },
+    {
+     "vpage": 5,
+     "sys": 0,
+     "start": 56,
+     "end": 59
+    },
+    {
+     "vpage": 5,
+     "sys": 1,
+     "start": 60,
+     "end": 63
+    },
+    {
+     "vpage": 5,
+     "sys": 2,
+     "start": 64,
+     "end": 67
+    },
+    {
+     "vpage": 6,
+     "sys": 0,
+     "start": 68,
+     "end": 71
+    },
+    {
+     "vpage": 6,
+     "sys": 1,
+     "start": 72,
+     "end": 75
+    },
+    {
+     "vpage": 6,
+     "sys": 2,
+     "start": 76,
+     "end": 80
+    },
+    {
+     "vpage": 7,
+     "sys": 0,
+     "start": 81,
+     "end": 88
+    },
+    {
+     "vpage": 7,
+     "sys": 1,
+     "start": 89,
+     "end": 98
+    },
+    {
+     "vpage": 7,
+     "sys": 2,
+     "start": 99,
+     "end": 108
+    },
+    {
+     "vpage": 8,
+     "sys": 0,
+     "start": 109,
+     "end": 118
+    },
+    {
+     "vpage": 8,
+     "sys": 1,
+     "start": 119,
+     "end": 128
+    },
+    {
+     "vpage": 8,
+     "sys": 2,
+     "start": 129,
+     "end": 130
+    }
+   ],
+   "end_boundary_coincides": true,
+   "exact_cover": false
+  }
+ },
+ "song": {
+  "segmentation": {
+   "predicted": {
+    "ds0372-1": {
+     "systems": [
+      {
+       "vpage": 1,
+       "sys": 0,
+       "start": 1,
+       "end": 6
+      },
+      {
+       "vpage": 1,
+       "sys": 1,
+       "start": 7,
+       "end": 9
+      }
+     ],
+     "want_bars": 118,
+     "got_bars": 9,
+     "span": [
+      1,
+      9
+     ],
+     "match": false
+    },
+    "ds0372-2": {
+     "systems": [],
+     "want_bars": 114,
+     "got_bars": 0,
+     "span": null,
+     "match": false
+    }
+   },
+   "clean": false
+  },
+  "ds0372-1": {
+   "bekern": {
+    "parses": true,
+    "tokens": 500,
+    "bars": 9,
+    "log_tail": "wrote ds0372-1-spike-bekern.txt (500 tokens, 0 graces skipped) -> D:\\projects\\sheet-music-converter\\data-gen\\score-corpus\\verovio-align-spike\\refs_ds0372",
+    "span": [
+     1,
+     9
+    ],
+    "span_bars_match_render": false
+   }
+  },
+  "ds0372-2": {
+   "bekern": {
+    "parses": false
+   }
+  }
+ },
+ "layout_anchor": {
+  "sq7070319-1": {
+   "ok": true,
+   "systems": 21,
+   "barlines_per_system": [
+    17,
+    14,
+    13,
+    15,
+    14,
+    60,
+    16,
+    17,
+    16,
+    17,
+    17,
+    18,
+    17,
+    32,
+    12,
+    27,
+    12,
+    33,
+    13,
+    16,
+    13
+   ],
+   "barlines_total": 409,
+   "staff_space_px": 12.0
+  },
+  "sq7070781-3": {
+   "ok": true,
+   "systems": 15,
+   "barlines_per_system": [
+    15,
+    13,
+    14,
+    5,
+    6,
+    36,
+    13,
+    12,
+    23,
+    9,
+    6,
+    5,
+    17,
+    15,
+    11
+   ],
+   "barlines_total": 200,
+   "staff_space_px": 12.0
+  },
+  "sq8438915-5": {
+   "ok": true,
+   "systems": 12,
+   "barlines_per_system": [
+    5,
+    3,
+    4,
+    3,
+    7,
+    7,
+    27,
+    7,
+    3,
+    3,
+    3,
+    3
+   ],
+   "barlines_total": 75,
+   "staff_space_px": 13.0
+  },
+  "ds0372-1": {
+   "ok": true,
+   "systems": 7,
+   "barlines_per_system": [
+    22,
+    13,
+    14,
+    5,
+    7,
+    5,
+    52
+   ],
+   "barlines_total": 118,
+   "staff_space_px": 16.0
+  },
+  "ds0372-2": {
+   "ok": true,
+   "systems": 2,
+   "barlines_per_system": [
+    59,
+    55
+   ],
+   "barlines_total": 114,
+   "staff_space_px": 8.0
+  }
+ },
+ "meta": {
+  "worker": "engrave_worker.py (subprocess only)",
+  "verovio": "6.4.1",
+  "options": {
+   "scale": 100,
+   "pageWidth": 2100,
+   "pageHeight": 2970,
+   "header": "none",
+   "footer": "none",
+   "xmlIdChecksum": true
+  }
+ },
+ "manual_song_verification": {
+  "method": "visual inspection of big500 render copies (dev-adjacent; gate page ds0372-2 itself is dev-probe, open; same bytes as gate clean)",
+  "ds0372-1": "all 9 measures on one page: voice/piano systems mm 1-5 then mm 6-9 (second system head-labeled '6', final barline on m9)",
+  "ds0372-2_dev_gate_page": "lyrics-only page (verses 7/8/10/11 text, overlaid verse variants): zero staves, zero bars. layout-staff's 2 'systems'/114 'barlines' there are text-line false groupings.",
+  "verovio_vs_render_systems": "verovio [1-6],[7-9] vs render [1-5],[6-9]: system break does NOT coincide (off by one)",
+  "bekern_slice_1_9": {
+   "parses": true,
+   "tokens": 500,
+   "bars": 9,
+   "log_tail": "wrote ds0372-1-spike-bekern.txt (500 tokens, 0 graces skipped) -> D:\\projects\\sheet-music-converter\\data-gen\\score-corpus\\verovio-align-spike\\refs_ds0372",
+   "span": [
+    1,
+    9
+   ],
+   "span_bars_match_render": false
+  },
+  "ds0372-2_correct_ref": "EMPTY (0 bars): no measure span exists; the slice procedure cannot emit it \u2014 needs an empty-ref protocol branch, never a fabricated note ref"
+ },
+ "blocker_taxonomy_dev": {
+  "pagination_no_page_N": [
+   "ds0198-2",
+   "ds0364-3",
+   "ds0366-3",
+   "ds0367-2",
+   "ds0372-2",
+   "ds0382-2"
+  ],
+  "encoding_untypeable_rest_gap": [
+   "ds0091-3",
+   "ds0091-5",
+   "ds0324-7"
+  ],
+  "note": "3 of 9 dev-blocked pages are NOT alignment problems: bekern rejects the span (e.g. gap 0.166 at ds0091 m37/m59; gap 0.065 at ds0324 m67). Verovio pagination cannot fix these; they need bekern gap-fill/stale-span work."
+ },
+ "determinism": {
+  "rerun": "ds0372 engraved twice (xmlIdChecksum=True): page_count, measure ordinals, and xml ids byte-identical (True)",
+  "caveat": "byte-stability holds only for fixed verovio version (6.4.1) + recorded options + input; cross-version stability not tested"
+ }
+}

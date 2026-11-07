@@ -1,0 +1,15 @@
+{
+  "source_file": "sq7070319.mscx",
+  "format": "mscx",
+  "renderer": "musescore-batch",
+  "font": null,
+  "text_font": null,
+  "image": "sq7070319.png",
+  "pages": ["sq7070319-1.png", "sq7070319-2.png", "sq7070319-3.png"],
+  "musicxml": "sq7070319.musicxml",
+  "image_width": 1000,
+  "image_height": 700,
+  "note_count": 1352,
+  "symbols": [],
+  "warnings": ["symbox-extract not found; symbols empty"]
+}

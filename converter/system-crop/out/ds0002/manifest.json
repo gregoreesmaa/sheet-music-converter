@@ -1,0 +1,5113 @@
+{
+  "tool": "system-crop",
+  "version": 1,
+  "seed": 20261107,
+  "stage": "system-crop",
+  "pad_spaces": 1.0,
+  "pages": [
+    {
+      "page_id": "ds0002-1",
+      "source": "C:\\Users\\grego\\AppData\\Local\\Temp\\syscrop-stage\\ds0002\\ds0002-1.png",
+      "width": 2481,
+      "height": 3507,
+      "staff_space_px": 14.5,
+      "header_source": "musicxml:..\\..\\data-gen\\score-corpus\\big500-renders\\ds0002.musicxml",
+      "score_measures": 170,
+      "systems": [
+        {
+          "system_id": 0,
+          "crop": "ds0002-1-sys00.png",
+          "crop_w": 915,
+          "crop_h": 73,
+          "layout_bbox": [
+            798,
+            143,
+            1683,
+            186
+          ],
+          "bbox_xyxy": [
+            783,
+            128,
+            1698,
+            201
+          ],
+          "pad_px": 15,
+          "staff_space_px": 14.5,
+          "staves": [
+            {
+              "id": 0,
+              "complete": false,
+              "lines_crop": [
+                17,
+                24,
+                35,
+                55
+              ]
+            }
+          ],
+          "barlines_crop": [
+            117,
+            145,
+            358,
+            411,
+            462,
+            518,
+            756,
+            826
+          ],
+          "bar_start": 1,
+          "bar_end": 8,
+          "bar_anchor": "stub-cumulative-detected-barlines",
+          "clef": "clef-G-2",
+          "key": "key+1",
+          "time": "time-6-8",
+          "carried_from": "musicxml:..\\..\\data-gen\\score-corpus\\big500-renders\\ds0002.musicxml",
+          "bekern_stub": "ds0002-1-sys00.bekern",
+          "crop_stream": "7f543fd7dcd464b8"
+        },
+        {
+          "system_id": 1,
+          "crop": "ds0002-1-sys01.png",
+          "crop_w": 2204,
+          "crop_h": 178,
+          "layout_bbox": [
+            189,
+            494,
+            2363,
+            642
+          ],
+          "bbox_xyxy": [
+            174,
+            479,
+            2378,
+            657
+          ],
+          "pad_px": 15,
+          "staff_space_px": 14.5,
+          "staves": [
+            {
+              "id": 0,
+              "complete": true,
+              "lines_crop": [
+                17,
+                36,
+                49,
+                55,
+                62
+              ]
+            },
+            {
+              "id": 1,
+              "complete": false,
+              "lines_crop": [
+                66,
+                74,
+                93
+              ]
+            },
+            {
+              "id": 2,
+              "complete": false,
+              "lines_crop": [
+                145,
+                152,
+                160
+              ]
+            }
+          ],
+          "barlines_crop": [
+            150,
+            331,
+            349,
+            362,
+            382,
+            408,
+            421,
+            439,
+            457,
+            526,
+            538,
+            579,
+            590,
+            624,
+            645,
+            826,
+            837,
+            849,
+            871,
+            893,
+            902,
+            943,
+            955,
+            991,
+            1004,
+            1016,
+            1027,
+            1039,
+            1081,
+            1106,
+            1123,
+            1135,
+            1174,
+            1203,
+            1418,
+            1432,
+            1444,
+            1486,
+            1497,
+            1509,
+            1524,
+            1543,
+            1562,
+            1574,
+            1586,
+            1616,
+            1631,
+            1641,
+            1667,
+            1677,
+            1710,
+            1719,
+            1730,
+            1901,
+            1913,
+            1936,
+            2007,
+            2028,
+            2038,
+            2050,
+            2111,
+            2145,
+            2157,
+            2187
+          ],
+          "bar_start": 9,
+          "bar_end": 72,
+          "bar_anchor": "stub-cumulative-detected-barlines",
+          "clef": "clef-G-2",
+          "key": "key+1",
+          "time": "time-6-8",
+          "carried_from": "ds0002-1-sys00",
+          "bekern_stub": "ds0002-1-sys01.bekern",
+          "crop_stream": "905339657e29885d"
+        },
+        {
+          "system_id": 2,
+          "crop": "ds0002-1-sys02.png",
+          "crop_w": 2213,
+          "crop_h": 139,
+          "layout_bbox": [
+            180,
+            717,
+            2363,
+            826
+          ],
+          "bbox_xyxy": [
+            165,
+            702,
+            2378,
+            841
+          ],
+          "pad_px": 15,
+          "staff_space_px": 14.5,
+          "staves": [
+            {
+              "id": 0,
+              "complete": true,
+              "lines_crop": [
+                17,
+                31,
+                36,
+                55,
+                64
+              ]
+            },
+            {
+              "id": 1,
+              "complete": true,
+              "lines_crop": [
+                74,
+                93,
+                104,
+                110,
+                121
+              ]
+            }
+          ],
+          "barlines_crop": [
+            143,
+            159,
+            373,
+            448,
+            536,
+            589,
+            633,
+            708,
+            783,
+            859,
+            911,
+            1015,
+            1090,
+            1112,
+            1187,
+            1360,
+            1435,
+            1536,
+            1624,
+            1677,
+            1722,
+            1797,
+            1872,
+            1985,
+            2037,
+            2120,
+            2196
+          ],
+          "bar_start": 73,
+          "bar_end": 99,
+          "bar_anchor": "stub-cumulative-detected-barlines",
+          "clef": "clef-G-2",
+          "key": "key+1",
+          "time": "time-6-8",
+          "carried_from": "ds0002-1-sys01",
+          "bekern_stub": "ds0002-1-sys02.bekern",
+          "crop_stream": "2b78e4fd8359de9e"
+        },
+        {
+          "system_id": 3,
+          "crop": "ds0002-1-sys03.png",
+          "crop_w": 2095,
+          "crop_h": 110,
+          "layout_bbox": [
+            298,
+            916,
+            2363,
+            996
+          ],
+          "bbox_xyxy": [
+            283,
+            901,
+            2378,
+            1011
+          ],
+          "pad_px": 15,
+          "staff_space_px": 14.5,
+          "staves": [
+            {
+              "id": 0,
+              "complete": true,
+              "lines_crop": [
+                17,
+                35,
+                54,
+                73,
+                92
+              ]
+            }
+          ],
+          "barlines_crop": [
+            41,
+            471,
+            972,
+            1559,
+            2078
+          ],
+          "bar_start": 100,
+          "bar_end": 104,
+          "bar_anchor": "stub-cumulative-detected-barlines",
+          "clef": "clef-G-2",
+          "key": "key+1",
+          "time": "time-6-8",
+          "carried_from": "ds0002-1-sys02",
+          "bekern_stub": "ds0002-1-sys03.bekern",
+          "crop_stream": "3b8d812ea1c17555"
+        },
+        {
+          "system_id": 4,
+          "crop": "ds0002-1-sys04.png",
+          "crop_w": 2275,
+          "crop_h": 175,
+          "layout_bbox": [
+            118,
+            1206,
+            2363,
+            1351
+          ],
+          "bbox_xyxy": [
+            103,
+            1191,
+            2378,
+            1366
+          ],
+          "pad_px": 15,
+          "staff_space_px": 14.5,
+          "staves": [
+            {
+              "id": 0,
+              "complete": true,
+              "lines_crop": [
+                17,
+                21,
+                36,
+                45,
+                55
+              ]
+            },
+            {
+              "id": 1,
+              "complete": false,
+              "lines_crop": [
+                68,
+                75,
+                93
+              ]
+            },
+            {
+              "id": 2,
+              "complete": false,
+              "lines_crop": [
+                142,
+                149,
+                157
+              ]
+            }
+          ],
+          "barlines_crop": [
+            17,
+            148,
+            169,
+            180,
+            209,
+            393,
+            407,
+            419,
+            456,
+            467,
+            479,
+            530,
+            543,
+            559,
+            616,
+            641,
+            660,
+            686,
+            849,
+            883,
+            929,
+            977,
+            988,
+            1000,
+            1065,
+            1081,
+            1104,
+            1141,
+            1162,
+            1177,
+            1189,
+            1228,
+            1260,
+            1496,
+            1507,
+            1580,
+            1590,
+            1602,
+            1613,
+            1656,
+            1730,
+            1804,
+            1844,
+            1856,
+            1898,
+            1907,
+            1921,
+            1933,
+            1949,
+            1963,
+            1979,
+            2037,
+            2058,
+            2090,
+            2131,
+            2180,
+            2191,
+            2204,
+            2223,
+            2258
+          ],
+          "bar_start": 105,
+          "bar_end": 164,
+          "bar_anchor": "stub-cumulative-detected-barlines",
+          "clef": "clef-G-2",
+          "key": "key+1",
+          "time": "time-6-8",
+          "carried_from": "ds0002-1-sys03",
+          "bekern_stub": "ds0002-1-sys04.bekern",
+          "crop_stream": "a776b84765f19dd6"
+        },
+        {
+          "system_id": 5,
+          "crop": "ds0002-1-sys05.png",
+          "crop_w": 2300,
+          "crop_h": 131,
+          "layout_bbox": [
+            93,
+            1419,
+            2363,
+            1520
+          ],
+          "bbox_xyxy": [
+            78,
+            1404,
+            2378,
+            1535
+          ],
+          "pad_px": 15,
+          "staff_space_px": 14.5,
+          "staves": [
+            {
+              "id": 0,
+              "complete": true,
+              "lines_crop": [
+                17,
+                21,
+                39,
+                58,
+                67
+              ]
+            },
+            {
+              "id": 1,
+              "complete": false,
+              "lines_crop": [
+                77,
+                96,
+                106,
+                113
+              ]
+            }
+          ],
+          "barlines_crop": [
+            25,
+            42,
+            291,
+            366,
+            440,
+            514,
+            641,
+            685,
+            759,
+            834,
+            908,
+            1002,
+            1113,
+            1166,
+            1284,
+            1433,
+            1507,
+            1606,
+            1882,
+            1926,
+            2008,
+            2082,
+            2156,
+            2283
+          ],
+          "bar_start": 165,
+          "bar_end": 188,
+          "bar_anchor": "stub-cumulative-detected-barlines",
+          "clef": "clef-G-2",
+          "key": "key+1",
+          "time": "time-6-8",
+          "carried_from": "ds0002-1-sys04",
+          "bekern_stub": "ds0002-1-sys05.bekern",
+          "crop_stream": "bc1ccbe0b6da9f55"
+        },
+        {
+          "system_id": 6,
+          "crop": "ds0002-1-sys06.png",
+          "crop_w": 2300,
+          "crop_h": 111,
+          "layout_bbox": [
+            93,
+            1621,
+            2363,
+            1702
+          ],
+          "bbox_xyxy": [
+            78,
+            1606,
+            2378,
+            1717
+          ],
+          "pad_px": 15,
+          "staff_space_px": 14.5,
+          "staves": [
+            {
+              "id": 0,
+              "complete": true,
+              "lines_crop": [
+                17,
+                36,
+                54,
+                74,
+                93
+              ]
+            }
+          ],
+          "barlines_crop": [
+            42,
+            641,
+            1166,
+            1882,
+            2283
+          ],
+          "bar_start": 189,
+          "bar_end": 193,
+          "bar_anchor": "stub-cumulative-detected-barlines",
+          "clef": "clef-G-2",
+          "key": "key+1",
+          "time": "time-6-8",
+          "carried_from": "ds0002-1-sys05",
+          "bekern_stub": "ds0002-1-sys06.bekern",
+          "crop_stream": "62384d4f0cba18df"
+        },
+        {
+          "system_id": 7,
+          "crop": "ds0002-1-sys07.png",
+          "crop_w": 2275,
+          "crop_h": 184,
+          "layout_bbox": [
+            118,
+            1912,
+            2363,
+            2066
+          ],
+          "bbox_xyxy": [
+            103,
+            1897,
+            2378,
+            2081
+          ],
+          "pad_px": 15,
+          "staff_space_px": 14.5,
+          "staves": [
+            {
+              "id": 0,
+              "complete": true,
+              "lines_crop": [
+                17,
+                35,
+                54,
+                71,
+                92
+              ]
+            },
+            {
+              "id": 1,
+              "complete": false,
+              "lines_crop": [
+                150,
+                159,
+                166
+              ]
+            }
+          ],
+          "barlines_crop": [
+            17,
+            163,
+            185,
+            215,
+            326,
+            337,
+            349,
+            481,
+            564,
+            607,
+            618,
+            630,
+            839,
+            850,
+            861,
+            903,
+            916,
+            927,
+            1058,
+            1137,
+            1162,
+            1184,
+            1195,
+            1207,
+            1384,
+            1395,
+            1407,
+            1436,
+            1448,
+            1464,
+            1477,
+            1489,
+            1521,
+            1532,
+            1601,
+            1632,
+            1644,
+            1656,
+            1673,
+            1684,
+            1695,
+            1753,
+            1764,
+            1777,
+            1788,
+            1799,
+            1859,
+            1871,
+            1945,
+            1956,
+            1967,
+            1998,
+            2129,
+            2140,
+            2152,
+            2258
+          ],
+          "bar_start": 194,
+          "bar_end": 249,
+          "bar_anchor": "stub-cumulative-detected-barlines",
+          "clef": "clef-G-2",
+          "key": "key+1",
+          "time": "time-6-8",
+          "carried_from": "ds0002-1-sys06",
+          "bekern_stub": "ds0002-1-sys07.bekern",
+          "crop_stream": "670586b61c426078"
+        },
+        {
+          "system_id": 8,
+          "crop": "ds0002-1-sys08.png",
+          "crop_w": 2300,
+          "crop_h": 120,
+          "layout_bbox": [
+            93,
+            2130,
+            2363,
+            2220
+          ],
+          "bbox_xyxy": [
+            78,
+            2115,
+            2378,
+            2235
+          ],
+          "pad_px": 15,
+          "staff_space_px": 14.5,
+          "staves": [
+            {
+              "id": 0,
+              "complete": true,
+              "lines_crop": [
+                17,
+                21,
+                25,
+                40,
+                46
+              ]
+            },
+            {
+              "id": 1,
+              "complete": true,
+              "lines_crop": [
+                59,
+                76,
+                93,
+                97,
+                102
+              ]
+            }
+          ],
+          "barlines_crop": [
+            42,
+            81,
+            132,
+            217,
+            296,
+            374,
+            453,
+            532,
+            589,
+            633,
+            712,
+            790,
+            869,
+            948,
+            1066,
+            1162,
+            1206,
+            1285,
+            1442,
+            1496,
+            1537,
+            1643,
+            1732,
+            1788,
+            1833,
+            1911,
+            1990,
+            2125,
+            2283
+          ],
+          "bar_start": 250,
+          "bar_end": 278,
+          "bar_anchor": "stub-cumulative-detected-barlines",
+          "clef": "clef-G-2",
+          "key": "key+1",
+          "time": "time-6-8",
+          "carried_from": "ds0002-1-sys07",
+          "bekern_stub": "ds0002-1-sys08.bekern",
+          "crop_stream": "ab9ac6c519941c41"
+        },
+        {
+          "system_id": 9,
+          "crop": "ds0002-1-sys09.png",
+          "crop_w": 2300,
+          "crop_h": 111,
+          "layout_bbox": [
+            93,
+            2332,
+            2363,
+            2413
+          ],
+          "bbox_xyxy": [
+            78,
+            2317,
+            2378,
+            2428
+          ],
+          "pad_px": 15,
+          "staff_space_px": 14.5,
+          "staves": [
+            {
+              "id": 0,
+              "complete": true,
+              "lines_crop": [
+                17,
+                36,
+                55,
+                74,
+                93
+              ]
+            }
+          ],
+          "barlines_crop": [
+            42,
+            589,
+            1162,
+            1788,
+            2283
+          ],
+          "bar_start": 279,
+          "bar_end": 283,
+          "bar_anchor": "stub-cumulative-detected-barlines",
+          "clef": "clef-G-2",
+          "key": "key+1",
+          "time": "time-6-8",
+          "carried_from": "ds0002-1-sys08",
+          "bekern_stub": "ds0002-1-sys09.bekern",
+          "crop_stream": "9f12f2fcf378a9cf"
+        },
+        {
+          "system_id": 10,
+          "crop": "ds0002-1-sys10.png",
+          "crop_w": 2275,
+          "crop_h": 180,
+          "layout_bbox": [
+            118,
+            2623,
+            2363,
+            2773
+          ],
+          "bbox_xyxy": [
+            103,
+            2608,
+            2378,
+            2788
+          ],
+          "pad_px": 15,
+          "staff_space_px": 14.5,
+          "staves": [
+            {
+              "id": 0,
+              "complete": true,
+              "lines_crop": [
+                17,
+                36,
+                45,
+                55,
+                60
+              ]
+            },
+            {
+              "id": 1,
+              "complete": false,
+              "lines_crop": [
+                64,
+                69,
+                74,
+                93
+              ]
+            },
+            {
+              "id": 2,
+              "complete": false,
+              "lines_crop": [
+                147,
+                154,
+                162
+              ]
+            }
+          ],
+          "barlines_crop": [
+            17,
+            212,
+            225,
+            396,
+            422,
+            433,
+            445,
+            480,
+            492,
+            508,
+            564,
+            579,
+            635,
+            664,
+            678,
+            689,
+            754,
+            869,
+            883,
+            899,
+            976,
+            1001,
+            1023,
+            1039,
+            1056,
+            1068,
+            1080,
+            1118,
+            1140,
+            1152,
+            1163,
+            1175,
+            1214,
+            1278,
+            1289,
+            1301,
+            1329,
+            1341,
+            1373,
+            1389,
+            1411,
+            1445,
+            1454,
+            1524,
+            1538,
+            1585,
+            1597,
+            1619,
+            1657,
+            1757,
+            1770,
+            1786,
+            1856,
+            1888,
+            1937,
+            1959,
+            1971,
+            1992,
+            2002,
+            2015,
+            2054,
+            2074,
+            2102,
+            2117,
+            2150,
+            2244,
+            2258
+          ],
+          "bar_start": 284,
+          "bar_end": 350,
+          "bar_anchor": "stub-cumulative-detected-barlines",
+          "clef": "clef-G-2",
+          "key": "key+1",
+          "time": "time-6-8",
+          "carried_from": "ds0002-1-sys09",
+          "bekern_stub": "ds0002-1-sys10.bekern",
+          "crop_stream": "e2d07009be6646a8"
+        },
+        {
+          "system_id": 11,
+          "crop": "ds0002-1-sys11.png",
+          "crop_w": 2300,
+          "crop_h": 144,
+          "layout_bbox": [
+            93,
+            2848,
+            2363,
+            2962
+          ],
+          "bbox_xyxy": [
+            78,
+            2833,
+            2378,
+            2977
+          ],
+          "pad_px": 15,
+          "staff_space_px": 14.5,
+          "staves": [
+            {
+              "id": 0,
+              "complete": true,
+              "lines_crop": [
+                17,
+                22,
+                32,
+                51,
+                59
+              ]
+            },
+            {
+              "id": 1,
+              "complete": true,
+              "lines_crop": [
+                63,
+                70,
+                88,
+                107,
+                126
+              ]
+            }
+          ],
+          "barlines_crop": [
+            42,
+            81,
+            235,
+            309,
+            458,
+            533,
+            607,
+            660,
+            704,
+            779,
+            928,
+            1090,
+            1143,
+            1187,
+            1262,
+            1336,
+            1421,
+            1473,
+            1547,
+            1622,
+            1644,
+            1741,
+            1914,
+            2026,
+            2098,
+            2142,
+            2269,
+            2283
+          ],
+          "bar_start": 351,
+          "bar_end": 378,
+          "bar_anchor": "stub-cumulative-detected-barlines",
+          "clef": "clef-G-2",
+          "key": "key+1",
+          "time": "time-6-8",
+          "carried_from": "ds0002-1-sys10",
+          "bekern_stub": "ds0002-1-sys11.bekern",
+          "crop_stream": "40736458c54c3caa"
+        },
+        {
+          "system_id": 12,
+          "crop": "ds0002-1-sys12.png",
+          "crop_w": 2300,
+          "crop_h": 92,
+          "layout_bbox": [
+            93,
+            3061,
+            2363,
+            3123
+          ],
+          "bbox_xyxy": [
+            78,
+            3046,
+            2378,
+            3138
+          ],
+          "pad_px": 15,
+          "staff_space_px": 14.5,
+          "staves": [
+            {
+              "id": 0,
+              "complete": true,
+              "lines_crop": [
+                17,
+                26,
+                36,
+                54,
+                74
+              ]
+            }
+          ],
+          "barlines_crop": [
+            21,
+            42,
+            585,
+            660,
+            1143,
+            1398,
+            1473,
+            1547,
+            1622,
+            1718,
+            1891,
+            2098,
+            2269,
+            2283
+          ],
+          "bar_start": 379,
+          "bar_end": 392,
+          "bar_anchor": "stub-cumulative-detected-barlines",
+          "clef": "clef-G-2",
+          "key": "key+1",
+          "time": "time-6-8",
+          "carried_from": "ds0002-1-sys11",
+          "bekern_stub": "ds0002-1-sys12.bekern",
+          "crop_stream": "8a4b15d0d580af58"
+        }
+      ]
+    },
+    {
+      "page_id": "ds0002-2",
+      "source": "C:\\Users\\grego\\AppData\\Local\\Temp\\syscrop-stage\\ds0002\\ds0002-2.png",
+      "width": 2481,
+      "height": 3507,
+      "staff_space_px": 19.0,
+      "header_source": "musicxml:..\\..\\data-gen\\score-corpus\\big500-renders\\ds0002.musicxml",
+      "score_measures": 170,
+      "systems": [
+        {
+          "system_id": 0,
+          "crop": "ds0002-2-sys00.png",
+          "crop_w": 2308,
+          "crop_h": 374,
+          "layout_bbox": [
+            93,
+            248,
+            2363,
+            584
+          ],
+          "bbox_xyxy": [
+            74,
+            229,
+            2382,
+            603
+          ],
+          "pad_px": 19,
+          "staff_space_px": 19.0,
+          "staves": [
+            {
+              "id": 0,
+              "complete": true,
+              "lines_crop": [
+                21,
+                40,
+                59,
+                68,
+                78
+              ]
+            },
+            {
+              "id": 1,
+              "complete": false,
+              "lines_crop": [
+                153,
+                159,
+                168
+              ]
+            },
+            {
+              "id": 2,
+              "complete": true,
+              "lines_crop": [
+                216,
+                227,
+                242,
+                254,
+                259
+              ]
+            },
+            {
+              "id": 3,
+              "complete": true,
+              "lines_crop": [
+                263,
+                278,
+                298,
+                309,
+                316
+              ]
+            },
+            {
+              "id": 4,
+              "complete": false,
+              "lines_crop": [
+                335,
+                344,
+                352
+              ]
+            }
+          ],
+          "barlines_crop": [
+            31,
+            46,
+            98,
+            170,
+            187,
+            210,
+            221,
+            237,
+            273,
+            285,
+            306,
+            317,
+            333,
+            429,
+            460,
+            507,
+            525,
+            536,
+            550,
+            621,
+            690,
+            760,
+            829,
+            898,
+            945,
+            968,
+            1037,
+            1068,
+            1107,
+            1118,
+            1176,
+            1245,
+            1304,
+            1315,
+            1337,
+            1384,
+            1395,
+            1432,
+            1446,
+            1490,
+            1500,
+            1513,
+            1569,
+            1638,
+            1731,
+            1800,
+            1851,
+            1873,
+            1939,
+            1991,
+            2002,
+            2014,
+            2078,
+            2147,
+            2206,
+            2216,
+            2229,
+            2287
+          ],
+          "bar_start": 1,
+          "bar_end": 58,
+          "bar_anchor": "stub-cumulative-detected-barlines",
+          "clef": "clef-G-2",
+          "key": "key+1",
+          "time": "time-6-8",
+          "carried_from": "musicxml:..\\..\\data-gen\\score-corpus\\big500-renders\\ds0002.musicxml",
+          "bekern_stub": "ds0002-2-sys00.bekern",
+          "crop_stream": "9892f2954a9fd76b"
+        },
+        {
+          "system_id": 1,
+          "crop": "ds0002-2-sys01.png",
+          "crop_w": 2308,
+          "crop_h": 118,
+          "layout_bbox": [
+            93,
+            685,
+            2363,
+            765
+          ],
+          "bbox_xyxy": [
+            74,
+            666,
+            2382,
+            784
+          ],
+          "pad_px": 19,
+          "staff_space_px": 19.0,
+          "staves": [
+            {
+              "id": 0,
+              "complete": true,
+              "lines_crop": [
+                21,
+                40,
+                58,
+                77,
+                96
+              ]
+            }
+          ],
+          "barlines_crop": [
+            46,
+            507,
+            1385,
+            2287
+          ],
+          "bar_start": 59,
+          "bar_end": 62,
+          "bar_anchor": "stub-cumulative-detected-barlines",
+          "clef": "clef-G-2",
+          "key": "key+1",
+          "time": "time-6-8",
+          "carried_from": "ds0002-2-sys00",
+          "bekern_stub": "ds0002-2-sys01.bekern",
+          "crop_stream": "653c8ce890ce236b"
+        },
+        {
+          "system_id": 2,
+          "crop": "ds0002-2-sys02.png",
+          "crop_w": 2283,
+          "crop_h": 118,
+          "layout_bbox": [
+            118,
+            1062,
+            2363,
+            1142
+          ],
+          "bbox_xyxy": [
+            99,
+            1043,
+            2382,
+            1161
+          ],
+          "pad_px": 19,
+          "staff_space_px": 19.0,
+          "staves": [
+            {
+              "id": 0,
+              "complete": true,
+              "lines_crop": [
+                21,
+                40,
+                59,
+                77,
+                96
+              ]
+            }
+          ],
+          "barlines_crop": [
+            21,
+            2262
+          ],
+          "bar_start": 63,
+          "bar_end": 64,
+          "bar_anchor": "stub-cumulative-detected-barlines",
+          "clef": "clef-G-2",
+          "key": "key+1",
+          "time": "time-6-8",
+          "carried_from": "ds0002-2-sys01",
+          "bekern_stub": "ds0002-2-sys02.bekern",
+          "crop_stream": "119218f57e51cd12"
+        },
+        {
+          "system_id": 3,
+          "crop": "ds0002-2-sys03.png",
+          "crop_w": 2308,
+          "crop_h": 323,
+          "layout_bbox": [
+            93,
+            1241,
+            2363,
+            1526
+          ],
+          "bbox_xyxy": [
+            74,
+            1222,
+            2382,
+            1545
+          ],
+          "pad_px": 19,
+          "staff_space_px": 19.0,
+          "staves": [
+            {
+              "id": 0,
+              "complete": true,
+              "lines_crop": [
+                21,
+                28,
+                34,
+                46,
+                65
+              ]
+            },
+            {
+              "id": 1,
+              "complete": true,
+              "lines_crop": [
+                84,
+                102,
+                121,
+                134,
+                139
+              ]
+            },
+            {
+              "id": 2,
+              "complete": true,
+              "lines_crop": [
+                146,
+                151,
+                158,
+                164,
+                171
+              ]
+            },
+            {
+              "id": 3,
+              "complete": true,
+              "lines_crop": [
+                244,
+                253,
+                263,
+                282,
+                301
+              ]
+            }
+          ],
+          "barlines_crop": [
+            27,
+            46,
+            136,
+            145,
+            221,
+            390,
+            559,
+            729,
+            876,
+            1045,
+            1214,
+            1383,
+            1553,
+            1575,
+            1891,
+            1914,
+            2287
+          ],
+          "bar_start": 65,
+          "bar_end": 81,
+          "bar_anchor": "stub-cumulative-detected-barlines",
+          "clef": "clef-G-2",
+          "key": "key+1",
+          "time": "time-6-8",
+          "carried_from": "ds0002-2-sys02",
+          "bekern_stub": "ds0002-2-sys03.bekern",
+          "crop_stream": "91b9b540cdfbcb04"
+        },
+        {
+          "system_id": 4,
+          "crop": "ds0002-2-sys04.png",
+          "crop_w": 2308,
+          "crop_h": 345,
+          "layout_bbox": [
+            93,
+            1841,
+            2363,
+            2148
+          ],
+          "bbox_xyxy": [
+            74,
+            1822,
+            2382,
+            2167
+          ],
+          "pad_px": 19,
+          "staff_space_px": 19.0,
+          "staves": [
+            {
+              "id": 0,
+              "complete": true,
+              "lines_crop": [
+                21,
+                40,
+                59,
+                78,
+                97
+              ]
+            },
+            {
+              "id": 1,
+              "complete": false,
+              "lines_crop": [
+                138,
+                144,
+                153
+              ]
+            },
+            {
+              "id": 2,
+              "complete": true,
+              "lines_crop": [
+                215,
+                229,
+                240,
+                259,
+                277
+              ]
+            },
+            {
+              "id": 3,
+              "complete": true,
+              "lines_crop": [
+                283,
+                288,
+                296,
+                315,
+                323
+              ]
+            }
+          ],
+          "barlines_crop": [
+            26,
+            46,
+            194,
+            203,
+            350,
+            410,
+            422,
+            472,
+            503,
+            552,
+            614,
+            666,
+            736,
+            807,
+            948,
+            1009,
+            1021,
+            1089,
+            1127,
+            1141,
+            1163,
+            1178,
+            1190,
+            1230,
+            1300,
+            1373,
+            1418,
+            1428,
+            1465,
+            1480,
+            1501,
+            1512,
+            1524,
+            1534,
+            1675,
+            1816,
+            1875,
+            1957,
+            2018,
+            2028,
+            2149,
+            2168,
+            2179,
+            2238,
+            2287
+          ],
+          "bar_start": 82,
+          "bar_end": 126,
+          "bar_anchor": "stub-cumulative-detected-barlines",
+          "clef": "clef-G-2",
+          "key": "key+1",
+          "time": "time-6-8",
+          "carried_from": "ds0002-2-sys03",
+          "bekern_stub": "ds0002-2-sys04.bekern",
+          "crop_stream": "31fec8d2dbf160f3"
+        },
+        {
+          "system_id": 5,
+          "crop": "ds0002-2-sys05.png",
+          "crop_w": 2308,
+          "crop_h": 119,
+          "layout_bbox": [
+            93,
+            2258,
+            2363,
+            2339
+          ],
+          "bbox_xyxy": [
+            74,
+            2239,
+            2382,
+            2358
+          ],
+          "pad_px": 19,
+          "staff_space_px": 19.0,
+          "staves": [
+            {
+              "id": 0,
+              "complete": true,
+              "lines_crop": [
+                21,
+                40,
+                58,
+                78,
+                97
+              ]
+            }
+          ],
+          "barlines_crop": [
+            46,
+            551,
+            1419,
+            2287
+          ],
+          "bar_start": 127,
+          "bar_end": 130,
+          "bar_anchor": "stub-cumulative-detected-barlines",
+          "clef": "clef-G-2",
+          "key": "key+1",
+          "time": "time-6-8",
+          "carried_from": "ds0002-2-sys04",
+          "bekern_stub": "ds0002-2-sys05.bekern",
+          "crop_stream": "b54dd3097c32319f"
+        },
+        {
+          "system_id": 6,
+          "crop": "ds0002-2-sys06.png",
+          "crop_w": 2283,
+          "crop_h": 119,
+          "layout_bbox": [
+            118,
+            2635,
+            2363,
+            2716
+          ],
+          "bbox_xyxy": [
+            99,
+            2616,
+            2382,
+            2735
+          ],
+          "pad_px": 19,
+          "staff_space_px": 19.0,
+          "staves": [
+            {
+              "id": 0,
+              "complete": true,
+              "lines_crop": [
+                21,
+                40,
+                59,
+                78,
+                97
+              ]
+            }
+          ],
+          "barlines_crop": [
+            21,
+            2262
+          ],
+          "bar_start": 131,
+          "bar_end": 132,
+          "bar_anchor": "stub-cumulative-detected-barlines",
+          "clef": "clef-G-2",
+          "key": "key+1",
+          "time": "time-6-8",
+          "carried_from": "ds0002-2-sys05",
+          "bekern_stub": "ds0002-2-sys06.bekern",
+          "crop_stream": "0f99e69eac404d34"
+        },
+        {
+          "system_id": 7,
+          "crop": "ds0002-2-sys07.png",
+          "crop_w": 2308,
+          "crop_h": 118,
+          "layout_bbox": [
+            93,
+            2863,
+            2363,
+            2943
+          ],
+          "bbox_xyxy": [
+            74,
+            2844,
+            2382,
+            2962
+          ],
+          "pad_px": 19,
+          "staff_space_px": 19.0,
+          "staves": [
+            {
+              "id": 0,
+              "complete": true,
+              "lines_crop": [
+                21,
+                40,
+                58,
+                77,
+                96
+              ]
+            }
+          ],
+          "barlines_crop": [
+            46,
+            221,
+            1474,
+            2287
+          ],
+          "bar_start": 133,
+          "bar_end": 136,
+          "bar_anchor": "stub-cumulative-detected-barlines",
+          "clef": "clef-G-2",
+          "key": "key+1",
+          "time": "time-6-8",
+          "carried_from": "ds0002-2-sys06",
+          "bekern_stub": "ds0002-2-sys07.bekern",
+          "crop_stream": "bc3bbc4c91d2b487"
+        },
+        {
+          "system_id": 8,
+          "crop": "ds0002-2-sys08.png",
+          "crop_w": 2308,
+          "crop_h": 119,
+          "layout_bbox": [
+            93,
+            3061,
+            2363,
+            3142
+          ],
+          "bbox_xyxy": [
+            74,
+            3042,
+            2382,
+            3161
+          ],
+          "pad_px": 19,
+          "staff_space_px": 19.0,
+          "staves": [
+            {
+              "id": 0,
+              "complete": true,
+              "lines_crop": [
+                21,
+                40,
+                58,
+                78,
+                97
+              ]
+            }
+          ],
+          "barlines_crop": [
+            46,
+            2287
+          ],
+          "bar_start": 137,
+          "bar_end": 138,
+          "bar_anchor": "stub-cumulative-detected-barlines",
+          "clef": "clef-G-2",
+          "key": "key+1",
+          "time": "time-6-8",
+          "carried_from": "ds0002-2-sys07",
+          "bekern_stub": "ds0002-2-sys08.bekern",
+          "crop_stream": "722efe06f897cfc7"
+        }
+      ]
+    },
+    {
+      "page_id": "ds0002-3",
+      "source": "C:\\Users\\grego\\AppData\\Local\\Temp\\syscrop-stage\\ds0002\\ds0002-3.png",
+      "width": 2481,
+      "height": 3507,
+      "staff_space_px": 19.0,
+      "header_source": "musicxml:..\\..\\data-gen\\score-corpus\\big500-renders\\ds0002.musicxml",
+      "score_measures": 170,
+      "systems": [
+        {
+          "system_id": 0,
+          "crop": "ds0002-3-sys00.png",
+          "crop_w": 2283,
+          "crop_h": 90,
+          "layout_bbox": [
+            118,
+            248,
+            2363,
+            300
+          ],
+          "bbox_xyxy": [
+            99,
+            229,
+            2382,
+            319
+          ],
+          "pad_px": 19,
+          "staff_space_px": 19.0,
+          "staves": [
+            {
+              "id": 0,
+              "complete": true,
+              "lines_crop": [
+                21,
+                40,
+                52,
+                59,
+                68
+              ]
+            }
+          ],
+          "barlines_crop": [
+            21,
+            622,
+            927,
+            1002,
+            1204,
+            1476,
+            1550,
+            1625,
+            1677,
+            1722,
+            1985,
+            2209,
+            2262
+          ],
+          "bar_start": 1,
+          "bar_end": 13,
+          "bar_anchor": "stub-cumulative-detected-barlines",
+          "clef": "clef-G-2",
+          "key": "key+1",
+          "time": "time-6-8",
+          "carried_from": "musicxml:..\\..\\data-gen\\score-corpus\\big500-renders\\ds0002.musicxml",
+          "bekern_stub": "ds0002-3-sys00.bekern",
+          "crop_stream": "04de31e25fdcd8c3"
+        },
+        {
+          "system_id": 1,
+          "crop": "ds0002-3-sys01.png",
+          "crop_w": 2308,
+          "crop_h": 396,
+          "layout_bbox": [
+            93,
+            390,
+            2363,
+            748
+          ],
+          "bbox_xyxy": [
+            74,
+            371,
+            2382,
+            767
+          ],
+          "pad_px": 19,
+          "staff_space_px": 19.0,
+          "staves": [
+            {
+              "id": 0,
+              "complete": false,
+              "lines_crop": [
+                21,
+                29,
+                37
+              ]
+            },
+            {
+              "id": 1,
+              "complete": true,
+              "lines_crop": [
+                95,
+                100,
+                119,
+                138,
+                156
+              ]
+            },
+            {
+              "id": 2,
+              "complete": true,
+              "lines_crop": [
+                176,
+                182,
+                188,
+                193,
+                227
+              ]
+            },
+            {
+              "id": 3,
+              "complete": true,
+              "lines_crop": [
+                298,
+                317,
+                336,
+                355,
+                374
+              ]
+            }
+          ],
+          "barlines_crop": [
+            29,
+            46,
+            195,
+            447,
+            458,
+            566,
+            578,
+            647,
+            672,
+            683,
+            695,
+            706,
+            929,
+            952,
+            1027,
+            1037,
+            1073,
+            1103,
+            1115,
+            1148,
+            1159,
+            1170,
+            1181,
+            1227,
+            1244,
+            1275,
+            1354,
+            1365,
+            1473,
+            1485,
+            1501,
+            1563,
+            1575,
+            1587,
+            1599,
+            1641,
+            1651,
+            1684,
+            1704,
+            1746,
+            1769,
+            1801,
+            1812,
+            1824,
+            1877,
+            1898,
+            1911,
+            1942,
+            1954,
+            1984,
+            2085,
+            2210,
+            2287
+          ],
+          "bar_start": 14,
+          "bar_end": 66,
+          "bar_anchor": "stub-cumulative-detected-barlines",
+          "clef": "clef-G-2",
+          "key": "key+1",
+          "time": "time-6-8",
+          "carried_from": "ds0002-3-sys00",
+          "bekern_stub": "ds0002-3-sys01.bekern",
+          "crop_stream": "3bfcc62e97af9b90"
+        },
+        {
+          "system_id": 2,
+          "crop": "ds0002-3-sys02.png",
+          "crop_w": 2308,
+          "crop_h": 353,
+          "layout_bbox": [
+            93,
+            1215,
+            2363,
+            1530
+          ],
+          "bbox_xyxy": [
+            74,
+            1196,
+            2382,
+            1549
+          ],
+          "pad_px": 19,
+          "staff_space_px": 19.0,
+          "staves": [
+            {
+              "id": 0,
+              "complete": true,
+              "lines_crop": [
+                21,
+                40,
+                59,
+                77,
+                97
+              ]
+            },
+            {
+              "id": 1,
+              "complete": false,
+              "lines_crop": [
+                160,
+                166,
+                175
+              ]
+            },
+            {
+              "id": 2,
+              "complete": true,
+              "lines_crop": [
+                233,
+                243,
+                262,
+                269,
+                275
+              ]
+            },
+            {
+              "id": 3,
+              "complete": true,
+              "lines_crop": [
+                281,
+                285,
+                299,
+                319,
+                331
+              ]
+            }
+          ],
+          "barlines_crop": [
+            46,
+            196,
+            227,
+            239,
+            251,
+            320,
+            482,
+            546,
+            567,
+            580,
+            591,
+            603,
+            615,
+            645,
+            655,
+            685,
+            707,
+            752,
+            761,
+            834,
+            864,
+            885,
+            897,
+            919,
+            930,
+            942,
+            957,
+            967,
+            980,
+            992,
+            1040,
+            1101,
+            1161,
+            1186,
+            1206,
+            1217,
+            1287,
+            1370,
+            1382,
+            1428,
+            1442,
+            1454,
+            1499,
+            1510,
+            1525,
+            1537,
+            1549,
+            1561,
+            1581,
+            1593,
+            1607,
+            1674,
+            1697,
+            1721,
+            1733,
+            1744,
+            1756,
+            1767,
+            1796,
+            1808,
+            1838,
+            1891,
+            1932,
+            1951,
+            1973,
+            1985,
+            2006,
+            2016,
+            2030,
+            2068,
+            2088,
+            2117,
+            2132,
+            2165,
+            2273,
+            2287
+          ],
+          "bar_start": 67,
+          "bar_end": 142,
+          "bar_anchor": "stub-cumulative-detected-barlines",
+          "clef": "clef-G-2",
+          "key": "key+1",
+          "time": "time-6-8",
+          "carried_from": "ds0002-3-sys01",
+          "bekern_stub": "ds0002-3-sys02.bekern",
+          "crop_stream": "90765ae38b3ba6c9"
+        },
+        {
+          "system_id": 3,
+          "crop": "ds0002-3-sys03.png",
+          "crop_w": 2308,
+          "crop_h": 119,
+          "layout_bbox": [
+            93,
+            1635,
+            2363,
+            1716
+          ],
+          "bbox_xyxy": [
+            74,
+            1616,
+            2382,
+            1735
+          ],
+          "pad_px": 19,
+          "staff_space_px": 19.0,
+          "staves": [
+            {
+              "id": 0,
+              "complete": true,
+              "lines_crop": [
+                21,
+                40,
+                59,
+                78,
+                97
+              ]
+            }
+          ],
+          "barlines_crop": [
+            46,
+            380,
+            707,
+            1161,
+            1674,
+            1911,
+            2087,
+            2273,
+            2287
+          ],
+          "bar_start": 143,
+          "bar_end": 151,
+          "bar_anchor": "stub-cumulative-detected-barlines",
+          "clef": "clef-G-2",
+          "key": "key+1",
+          "time": "time-6-8",
+          "carried_from": "ds0002-3-sys02",
+          "bekern_stub": "ds0002-3-sys03.bekern",
+          "crop_stream": "fd881779efb96c49"
+        }
+      ]
+    },
+    {
+      "page_id": "ds0002-4",
+      "source": "C:\\Users\\grego\\AppData\\Local\\Temp\\syscrop-stage\\ds0002\\ds0002-4.png",
+      "width": 2481,
+      "height": 3507,
+      "staff_space_px": 19.0,
+      "header_source": "musicxml:..\\..\\data-gen\\score-corpus\\big500-renders\\ds0002.musicxml",
+      "score_measures": 170,
+      "systems": [
+        {
+          "system_id": 0,
+          "crop": "ds0002-4-sys00.png",
+          "crop_w": 2283,
+          "crop_h": 90,
+          "layout_bbox": [
+            118,
+            248,
+            2363,
+            300
+          ],
+          "bbox_xyxy": [
+            99,
+            229,
+            2382,
+            319
+          ],
+          "pad_px": 19,
+          "staff_space_px": 19.0,
+          "staves": [
+            {
+              "id": 0,
+              "complete": true,
+              "lines_crop": [
+                21,
+                40,
+                53,
+                59,
+                68
+              ]
+            }
+          ],
+          "barlines_crop": [
+            21,
+            462,
+            524,
+            568,
+            821,
+            1093,
+            1589,
+            1735,
+            1864,
+            2093,
+            2262
+          ],
+          "bar_start": 1,
+          "bar_end": 11,
+          "bar_anchor": "stub-cumulative-detected-barlines",
+          "clef": "clef-G-2",
+          "key": "key+1",
+          "time": "time-6-8",
+          "carried_from": "musicxml:..\\..\\data-gen\\score-corpus\\big500-renders\\ds0002.musicxml",
+          "bekern_stub": "ds0002-4-sys00.bekern",
+          "crop_stream": "411c7275bfb52d01"
+        },
+        {
+          "system_id": 1,
+          "crop": "ds0002-4-sys01.png",
+          "crop_w": 2216,
+          "crop_h": 59,
+          "layout_bbox": [
+            118,
+            378,
+            2296,
+            399
+          ],
+          "bbox_xyxy": [
+            99,
+            359,
+            2315,
+            418
+          ],
+          "pad_px": 19,
+          "staff_space_px": 19.0,
+          "staves": [
+            {
+              "id": 0,
+              "complete": false,
+              "lines_crop": [
+                21,
+                28,
+                37
+              ]
+            }
+          ],
+          "barlines_crop": [
+            21,
+            245,
+            286,
+            316,
+            328,
+            349,
+            360,
+            464,
+            475,
+            515,
+            528,
+            540,
+            553,
+            564,
+            576,
+            587,
+            787,
+            798,
+            809,
+            909,
+            922,
+            933,
+            1009,
+            1021,
+            1131,
+            1142,
+            1153,
+            1195,
+            1208,
+            1219,
+            1231,
+            1499,
+            1580,
+            1591,
+            1619,
+            1634,
+            1645,
+            1676,
+            1687,
+            1782,
+            1817,
+            2066,
+            2098,
+            2129,
+            2141,
+            2192
+          ],
+          "bar_start": 12,
+          "bar_end": 57,
+          "bar_anchor": "stub-cumulative-detected-barlines",
+          "clef": "clef-G-2",
+          "key": "key+1",
+          "time": "time-6-8",
+          "carried_from": "ds0002-4-sys00",
+          "bekern_stub": "ds0002-4-sys01.bekern",
+          "crop_stream": "ea0a1f610664fb26"
+        },
+        {
+          "system_id": 2,
+          "crop": "ds0002-4-sys02.png",
+          "crop_w": 2308,
+          "crop_h": 99,
+          "layout_bbox": [
+            93,
+            476,
+            2363,
+            537
+          ],
+          "bbox_xyxy": [
+            74,
+            457,
+            2382,
+            556
+          ],
+          "pad_px": 19,
+          "staff_space_px": 19.0,
+          "staves": [
+            {
+              "id": 0,
+              "complete": true,
+              "lines_crop": [
+                21,
+                40,
+                59,
+                68,
+                77
+              ]
+            }
+          ],
+          "barlines_crop": [
+            46,
+            549,
+            593,
+            677,
+            762,
+            888,
+            972,
+            1118,
+            1418,
+            1502,
+            1614,
+            1698,
+            1760,
+            1805,
+            2287
+          ],
+          "bar_start": 58,
+          "bar_end": 72,
+          "bar_anchor": "stub-cumulative-detected-barlines",
+          "clef": "clef-G-2",
+          "key": "key+1",
+          "time": "time-6-8",
+          "carried_from": "ds0002-4-sys01",
+          "bekern_stub": "ds0002-4-sys02.bekern",
+          "crop_stream": "1102cd2a36f53eca"
+        },
+        {
+          "system_id": 3,
+          "crop": "ds0002-4-sys03.png",
+          "crop_w": 2308,
+          "crop_h": 119,
+          "layout_bbox": [
+            93,
+            674,
+            2363,
+            755
+          ],
+          "bbox_xyxy": [
+            74,
+            655,
+            2382,
+            774
+          ],
+          "pad_px": 19,
+          "staff_space_px": 19.0,
+          "staves": [
+            {
+              "id": 0,
+              "complete": true,
+              "lines_crop": [
+                21,
+                40,
+                58,
+                78,
+                97
+              ]
+            }
+          ],
+          "barlines_crop": [
+            46,
+            549,
+            1118,
+            1760,
+            2118,
+            2287
+          ],
+          "bar_start": 73,
+          "bar_end": 78,
+          "bar_anchor": "stub-cumulative-detected-barlines",
+          "clef": "clef-G-2",
+          "key": "key+1",
+          "time": "time-6-8",
+          "carried_from": "ds0002-4-sys02",
+          "bekern_stub": "ds0002-4-sys03.bekern",
+          "crop_stream": "0022f780c71af380"
+        },
+        {
+          "system_id": 4,
+          "crop": "ds0002-4-sys04.png",
+          "crop_w": 2308,
+          "crop_h": 375,
+          "layout_bbox": [
+            93,
+            1065,
+            2363,
+            1402
+          ],
+          "bbox_xyxy": [
+            74,
+            1046,
+            2382,
+            1421
+          ],
+          "pad_px": 19,
+          "staff_space_px": 19.0,
+          "staves": [
+            {
+              "id": 0,
+              "complete": true,
+              "lines_crop": [
+                21,
+                40,
+                59,
+                78,
+                96
+              ]
+            },
+            {
+              "id": 1,
+              "complete": false,
+              "lines_crop": [
+                142,
+                149,
+                158
+              ]
+            },
+            {
+              "id": 2,
+              "complete": true,
+              "lines_crop": [
+                213,
+                219,
+                226,
+                237,
+                241
+              ]
+            },
+            {
+              "id": 3,
+              "complete": true,
+              "lines_crop": [
+                256,
+                275,
+                284,
+                294,
+                299
+              ]
+            },
+            {
+              "id": 4,
+              "complete": true,
+              "lines_crop": [
+                313,
+                324,
+                330,
+                346,
+                353
+              ]
+            }
+          ],
+          "barlines_crop": [
+            27,
+            46,
+            136,
+            145,
+            182,
+            201,
+            217,
+            273,
+            348,
+            400,
+            414,
+            424,
+            456,
+            468,
+            483,
+            494,
+            505,
+            527,
+            537,
+            554,
+            580,
+            591,
+            602,
+            653,
+            666,
+            692,
+            703,
+            714,
+            725,
+            786,
+            861,
+            936,
+            1086,
+            1146,
+            1159,
+            1171,
+            1183,
+            1236,
+            1292,
+            1311,
+            1386,
+            1461,
+            1503,
+            1514,
+            1526,
+            1536,
+            1555,
+            1567,
+            1588,
+            1600,
+            1634,
+            1646,
+            1657,
+            1709,
+            1754,
+            1767,
+            1786,
+            1901,
+            1912,
+            1923,
+            1934,
+            1966,
+            1989,
+            2005,
+            2032,
+            2139,
+            2234,
+            2287
+          ],
+          "bar_start": 79,
+          "bar_end": 146,
+          "bar_anchor": "stub-cumulative-detected-barlines",
+          "clef": "clef-G-2",
+          "key": "key+1",
+          "time": "time-6-8",
+          "carried_from": "ds0002-4-sys03",
+          "bekern_stub": "ds0002-4-sys04.bekern",
+          "crop_stream": "9141a6241ec7f9bc"
+        },
+        {
+          "system_id": 5,
+          "crop": "ds0002-4-sys05.png",
+          "crop_w": 2308,
+          "crop_h": 118,
+          "layout_bbox": [
+            93,
+            1480,
+            2363,
+            1560
+          ],
+          "bbox_xyxy": [
+            74,
+            1461,
+            2382,
+            1579
+          ],
+          "pad_px": 19,
+          "staff_space_px": 19.0,
+          "staves": [
+            {
+              "id": 0,
+              "complete": true,
+              "lines_crop": [
+                21,
+                40,
+                58,
+                77,
+                96
+              ]
+            }
+          ],
+          "barlines_crop": [
+            46,
+            667,
+            1589,
+            2287
+          ],
+          "bar_start": 147,
+          "bar_end": 150,
+          "bar_anchor": "stub-cumulative-detected-barlines",
+          "clef": "clef-G-2",
+          "key": "key+1",
+          "time": "time-6-8",
+          "carried_from": "ds0002-4-sys04",
+          "bekern_stub": "ds0002-4-sys05.bekern",
+          "crop_stream": "624c96c279edbc3f"
+        },
+        {
+          "system_id": 6,
+          "crop": "ds0002-4-sys06.png",
+          "crop_w": 2283,
+          "crop_h": 119,
+          "layout_bbox": [
+            118,
+            1870,
+            2363,
+            1951
+          ],
+          "bbox_xyxy": [
+            99,
+            1851,
+            2382,
+            1970
+          ],
+          "pad_px": 19,
+          "staff_space_px": 19.0,
+          "staves": [
+            {
+              "id": 0,
+              "complete": true,
+              "lines_crop": [
+                21,
+                40,
+                59,
+                78,
+                97
+              ]
+            }
+          ],
+          "barlines_crop": [
+            21,
+            2262
+          ],
+          "bar_start": 151,
+          "bar_end": 152,
+          "bar_anchor": "stub-cumulative-detected-barlines",
+          "clef": "clef-G-2",
+          "key": "key+1",
+          "time": "time-6-8",
+          "carried_from": "ds0002-4-sys05",
+          "bekern_stub": "ds0002-4-sys06.bekern",
+          "crop_stream": "0e45d37bad95cf93"
+        },
+        {
+          "system_id": 7,
+          "crop": "ds0002-4-sys07.png",
+          "crop_w": 2308,
+          "crop_h": 118,
+          "layout_bbox": [
+            93,
+            2069,
+            2363,
+            2149
+          ],
+          "bbox_xyxy": [
+            74,
+            2050,
+            2382,
+            2168
+          ],
+          "pad_px": 19,
+          "staff_space_px": 19.0,
+          "staves": [
+            {
+              "id": 0,
+              "complete": true,
+              "lines_crop": [
+                21,
+                40,
+                59,
+                77,
+                96
+              ]
+            }
+          ],
+          "barlines_crop": [
+            46,
+            221,
+            1265,
+            2287
+          ],
+          "bar_start": 153,
+          "bar_end": 156,
+          "bar_anchor": "stub-cumulative-detected-barlines",
+          "clef": "clef-G-2",
+          "key": "key+1",
+          "time": "time-6-8",
+          "carried_from": "ds0002-4-sys06",
+          "bekern_stub": "ds0002-4-sys07.bekern",
+          "crop_stream": "68384c6b736c861d"
+        },
+        {
+          "system_id": 8,
+          "crop": "ds0002-4-sys08.png",
+          "crop_w": 2308,
+          "crop_h": 119,
+          "layout_bbox": [
+            93,
+            2267,
+            2363,
+            2348
+          ],
+          "bbox_xyxy": [
+            74,
+            2248,
+            2382,
+            2367
+          ],
+          "pad_px": 19,
+          "staff_space_px": 19.0,
+          "staves": [
+            {
+              "id": 0,
+              "complete": true,
+              "lines_crop": [
+                21,
+                40,
+                59,
+                78,
+                97
+              ]
+            }
+          ],
+          "barlines_crop": [
+            46,
+            2287
+          ],
+          "bar_start": 157,
+          "bar_end": 158,
+          "bar_anchor": "stub-cumulative-detected-barlines",
+          "clef": "clef-G-2",
+          "key": "key+1",
+          "time": "time-6-8",
+          "carried_from": "ds0002-4-sys07",
+          "bekern_stub": "ds0002-4-sys08.bekern",
+          "crop_stream": "dcf0eaba3876c9c4"
+        },
+        {
+          "system_id": 9,
+          "crop": "ds0002-4-sys09.png",
+          "crop_w": 2308,
+          "crop_h": 340,
+          "layout_bbox": [
+            93,
+            2658,
+            2363,
+            2960
+          ],
+          "bbox_xyxy": [
+            74,
+            2639,
+            2382,
+            2979
+          ],
+          "pad_px": 19,
+          "staff_space_px": 19.0,
+          "staves": [
+            {
+              "id": 0,
+              "complete": true,
+              "lines_crop": [
+                21,
+                40,
+                59,
+                66,
+                73
+              ]
+            },
+            {
+              "id": 1,
+              "complete": false,
+              "lines_crop": [
+                146,
+                153,
+                162
+              ]
+            },
+            {
+              "id": 2,
+              "complete": true,
+              "lines_crop": [
+                221,
+                226,
+                245,
+                263,
+                275
+              ]
+            },
+            {
+              "id": 3,
+              "complete": false,
+              "lines_crop": [
+                282,
+                301,
+                310,
+                318
+              ]
+            }
+          ],
+          "barlines_crop": [
+            29,
+            46,
+            177,
+            209,
+            220,
+            332,
+            385,
+            397,
+            428,
+            440,
+            471,
+            482,
+            494,
+            517,
+            531,
+            542,
+            553,
+            620,
+            650,
+            897,
+            949,
+            975,
+            1033,
+            1053,
+            1169,
+            1191,
+            1264,
+            1308,
+            1376,
+            1416,
+            1427,
+            1509,
+            1541,
+            1621,
+            1636,
+            1652,
+            1666,
+            1678,
+            1704,
+            1760,
+            1803,
+            1848,
+            1882,
+            1892,
+            1940,
+            1960,
+            1975,
+            1986,
+            2114,
+            2215,
+            2231,
+            2287
+          ],
+          "bar_start": 159,
+          "bar_end": 210,
+          "bar_anchor": "stub-cumulative-detected-barlines",
+          "clef": "clef-G-2",
+          "key": "key+1",
+          "time": "time-6-8",
+          "carried_from": "ds0002-4-sys08",
+          "bekern_stub": "ds0002-4-sys09.bekern",
+          "crop_stream": "8c9491a8a8fc87c1"
+        },
+        {
+          "system_id": 10,
+          "crop": "ds0002-4-sys10.png",
+          "crop_w": 2308,
+          "crop_h": 133,
+          "layout_bbox": [
+            93,
+            3047,
+            2363,
+            3142
+          ],
+          "bbox_xyxy": [
+            74,
+            3028,
+            2382,
+            3161
+          ],
+          "pad_px": 19,
+          "staff_space_px": 19.0,
+          "staves": [
+            {
+              "id": 0,
+              "complete": true,
+              "lines_crop": [
+                21,
+                25,
+                35,
+                41,
+                54
+              ]
+            },
+            {
+              "id": 1,
+              "complete": false,
+              "lines_crop": [
+                65,
+                72,
+                92,
+                111
+              ]
+            }
+          ],
+          "barlines_crop": [
+            28,
+            46,
+            620,
+            664,
+            742,
+            820,
+            897,
+            975,
+            1030,
+            1147,
+            1264,
+            1286,
+            1463,
+            1541,
+            1596,
+            1681,
+            1760,
+            1840,
+            1849,
+            1937,
+            2287
+          ],
+          "bar_start": 211,
+          "bar_end": 231,
+          "bar_anchor": "stub-cumulative-detected-barlines",
+          "clef": "clef-G-2",
+          "key": "key+1",
+          "time": "time-6-8",
+          "carried_from": "ds0002-4-sys09",
+          "bekern_stub": "ds0002-4-sys10.bekern",
+          "crop_stream": "32e49548108cd54b"
+        }
+      ]
+    },
+    {
+      "page_id": "ds0002-5",
+      "source": "C:\\Users\\grego\\AppData\\Local\\Temp\\syscrop-stage\\ds0002\\ds0002-5.png",
+      "width": 2481,
+      "height": 3507,
+      "staff_space_px": 8.0,
+      "header_source": "musicxml:..\\..\\data-gen\\score-corpus\\big500-renders\\ds0002.musicxml",
+      "score_measures": 170,
+      "systems": [
+        {
+          "system_id": 0,
+          "crop": "ds0002-5-sys00.png",
+          "crop_w": 2261,
+          "crop_h": 48,
+          "layout_bbox": [
+            118,
+            267,
+            2363,
+            299
+          ],
+          "bbox_xyxy": [
+            110,
+            259,
+            2371,
+            307
+          ],
+          "pad_px": 8,
+          "staff_space_px": 8.0,
+          "staves": [
+            {
+              "id": 0,
+              "complete": true,
+              "lines_crop": [
+                10,
+                19,
+                23,
+                29,
+                37
+              ]
+            }
+          ],
+          "barlines_crop": [
+            10,
+            53,
+            159,
+            203,
+            420,
+            502,
+            575,
+            625,
+            670,
+            742,
+            887,
+            904,
+            1009,
+            1082,
+            1104,
+            1366,
+            1459,
+            1478,
+            1545,
+            1617,
+            1639,
+            1806,
+            1824,
+            1849,
+            1872,
+            1998,
+            2070,
+            2114,
+            2237,
+            2251
+          ],
+          "bar_start": 1,
+          "bar_end": 30,
+          "bar_anchor": "stub-cumulative-detected-barlines",
+          "clef": "clef-G-2",
+          "key": "key+1",
+          "time": "time-6-8",
+          "carried_from": "musicxml:..\\..\\data-gen\\score-corpus\\big500-renders\\ds0002.musicxml",
+          "bekern_stub": "ds0002-5-sys00.bekern",
+          "crop_stream": "bd84a0ad9284434e"
+        },
+        {
+          "system_id": 1,
+          "crop": "ds0002-5-sys01.png",
+          "crop_w": 2172,
+          "crop_h": 36,
+          "layout_bbox": [
+            118,
+            380,
+            2274,
+            400
+          ],
+          "bbox_xyxy": [
+            110,
+            372,
+            2282,
+            408
+          ],
+          "pad_px": 8,
+          "staff_space_px": 8.0,
+          "staves": [
+            {
+              "id": 0,
+              "complete": false,
+              "lines_crop": [
+                10,
+                17,
+                25
+              ]
+            }
+          ],
+          "barlines_crop": [
+            10,
+            170,
+            192,
+            203,
+            387,
+            398,
+            410,
+            482,
+            493,
+            505,
+            517,
+            560,
+            571,
+            650,
+            691,
+            720,
+            861,
+            873,
+            924,
+            936,
+            966,
+            1002,
+            1013,
+            1025,
+            1037,
+            1106,
+            1303,
+            1314,
+            1343,
+            1357,
+            1369,
+            1399,
+            1411,
+            1449,
+            1463,
+            1489,
+            1501,
+            1513,
+            1571,
+            1628,
+            1654,
+            1666,
+            1678,
+            1690,
+            1773,
+            1786,
+            1798,
+            1909,
+            1934,
+            1956,
+            1968,
+            1989,
+            2001,
+            2013,
+            2051,
+            2073,
+            2100,
+            2148
+          ],
+          "bar_start": 31,
+          "bar_end": 88,
+          "bar_anchor": "stub-cumulative-detected-barlines",
+          "clef": "clef-G-2",
+          "key": "key+1",
+          "time": "time-6-8",
+          "carried_from": "ds0002-5-sys00",
+          "bekern_stub": "ds0002-5-sys01.bekern",
+          "crop_stream": "62762072fe99dcf4"
+        },
+        {
+          "system_id": 2,
+          "crop": "ds0002-5-sys02.png",
+          "crop_w": 2286,
+          "crop_h": 103,
+          "layout_bbox": [
+            93,
+            515,
+            2363,
+            602
+          ],
+          "bbox_xyxy": [
+            85,
+            507,
+            2371,
+            610
+          ],
+          "pad_px": 8,
+          "staff_space_px": 8.0,
+          "staves": [
+            {
+              "id": 0,
+              "complete": false,
+              "lines_crop": [
+                10,
+                18,
+                24,
+                30
+              ]
+            },
+            {
+              "id": 1,
+              "complete": false,
+              "lines_crop": [
+                67,
+                79,
+                84,
+                92
+              ]
+            }
+          ],
+          "barlines_crop": [
+            16,
+            35,
+            78,
+            87,
+            228,
+            300,
+            445,
+            527,
+            600,
+            650,
+            694,
+            767,
+            912,
+            1056,
+            1107,
+            1151,
+            1200,
+            1391,
+            1484,
+            1570,
+            1642,
+            1664,
+            1743,
+            1935,
+            2023,
+            2041,
+            2095,
+            2139,
+            2262,
+            2276
+          ],
+          "bar_start": 89,
+          "bar_end": 118,
+          "bar_anchor": "stub-cumulative-detected-barlines",
+          "clef": "clef-G-2",
+          "key": "key+1",
+          "time": "time-6-8",
+          "carried_from": "ds0002-5-sys01",
+          "bekern_stub": "ds0002-5-sys02.bekern",
+          "crop_stream": "83b34be5917fbb52"
+        },
+        {
+          "system_id": 3,
+          "crop": "ds0002-5-sys03.png",
+          "crop_w": 2284,
+          "crop_h": 39,
+          "layout_bbox": [
+            95,
+            695,
+            2363,
+            718
+          ],
+          "bbox_xyxy": [
+            87,
+            687,
+            2371,
+            726
+          ],
+          "pad_px": 8,
+          "staff_space_px": 8.0,
+          "staves": [
+            {
+              "id": 0,
+              "complete": false,
+              "lines_crop": [
+                10,
+                18,
+                28
+              ]
+            }
+          ],
+          "barlines_crop": [
+            13,
+            33,
+            123,
+            132,
+            576,
+            648,
+            1105,
+            1127,
+            1208,
+            1482,
+            1568,
+            1640,
+            1662,
+            2093,
+            2260,
+            2274
+          ],
+          "bar_start": 119,
+          "bar_end": 134,
+          "bar_anchor": "stub-cumulative-detected-barlines",
+          "clef": "clef-G-2",
+          "key": "key+1",
+          "time": "time-6-8",
+          "carried_from": "ds0002-5-sys02",
+          "bekern_stub": "ds0002-5-sys03.bekern",
+          "crop_stream": "f7bac778208eb852"
+        }
+      ]
+    },
+    {
+      "page_id": "ds0002-6",
+      "source": "C:\\Users\\grego\\AppData\\Local\\Temp\\syscrop-stage\\ds0002\\ds0002-6.png",
+      "width": 2481,
+      "height": 3507,
+      "staff_space_px": 19.0,
+      "header_source": "musicxml:..\\..\\data-gen\\score-corpus\\big500-renders\\ds0002.musicxml",
+      "score_measures": 170,
+      "systems": [
+        {
+          "system_id": 0,
+          "crop": "ds0002-6-sys00.png",
+          "crop_w": 2308,
+          "crop_h": 327,
+          "layout_bbox": [
+            93,
+            248,
+            2363,
+            537
+          ],
+          "bbox_xyxy": [
+            74,
+            229,
+            2382,
+            556
+          ],
+          "pad_px": 19,
+          "staff_space_px": 19.0,
+          "staves": [
+            {
+              "id": 0,
+              "complete": true,
+              "lines_crop": [
+                21,
+                40,
+                59,
+                69,
+                78
+              ]
+            },
+            {
+              "id": 1,
+              "complete": false,
+              "lines_crop": [
+                147,
+                155,
+                162
+              ]
+            },
+            {
+              "id": 2,
+              "complete": true,
+              "lines_crop": [
+                230,
+                249,
+                268,
+                286,
+                305
+              ]
+            }
+          ],
+          "barlines_crop": [
+            46,
+            178,
+            195,
+            311,
+            323,
+            489,
+            501,
+            517,
+            594,
+            607,
+            619,
+            638,
+            649,
+            789,
+            800,
+            812,
+            834,
+            844,
+            856,
+            925,
+            936,
+            948,
+            1010,
+            1020,
+            1032,
+            1054,
+            1120,
+            1131,
+            1143,
+            1350,
+            1425,
+            1436,
+            1448,
+            1476,
+            1497,
+            1524,
+            1572,
+            1618,
+            1630,
+            1723,
+            1739,
+            1769,
+            1865,
+            1936,
+            1957,
+            1969,
+            2091,
+            2123,
+            2177,
+            2188,
+            2200,
+            2287
+          ],
+          "bar_start": 1,
+          "bar_end": 52,
+          "bar_anchor": "stub-cumulative-detected-barlines",
+          "clef": "clef-G-2",
+          "key": "key+1",
+          "time": "time-6-8",
+          "carried_from": "musicxml:..\\..\\data-gen\\score-corpus\\big500-renders\\ds0002.musicxml",
+          "bekern_stub": "ds0002-6-sys00.bekern",
+          "crop_stream": "fa08167030cb2a63"
+        },
+        {
+          "system_id": 1,
+          "crop": "ds0002-6-sys01.png",
+          "crop_w": 2308,
+          "crop_h": 119,
+          "layout_bbox": [
+            93,
+            655,
+            2363,
+            736
+          ],
+          "bbox_xyxy": [
+            74,
+            636,
+            2382,
+            755
+          ],
+          "pad_px": 19,
+          "staff_space_px": 19.0,
+          "staves": [
+            {
+              "id": 0,
+              "complete": true,
+              "lines_crop": [
+                21,
+                40,
+                59,
+                78,
+                97
+              ]
+            }
+          ],
+          "barlines_crop": [
+            46,
+            593,
+            1010,
+            1722,
+            2089,
+            2287
+          ],
+          "bar_start": 53,
+          "bar_end": 58,
+          "bar_anchor": "stub-cumulative-detected-barlines",
+          "clef": "clef-G-2",
+          "key": "key+1",
+          "time": "time-6-8",
+          "carried_from": "ds0002-6-sys00",
+          "bekern_stub": "ds0002-6-sys01.bekern",
+          "crop_stream": "983d83a4da5e28ac"
+        },
+        {
+          "system_id": 2,
+          "crop": "ds0002-6-sys02.png",
+          "crop_w": 2283,
+          "crop_h": 100,
+          "layout_bbox": [
+            118,
+            1055,
+            2363,
+            1117
+          ],
+          "bbox_xyxy": [
+            99,
+            1036,
+            2382,
+            1136
+          ],
+          "pad_px": 19,
+          "staff_space_px": 19.0,
+          "staves": [
+            {
+              "id": 0,
+              "complete": true,
+              "lines_crop": [
+                21,
+                25,
+                40,
+                59,
+                78
+              ]
+            }
+          ],
+          "barlines_crop": [
+            21,
+            499,
+            552,
+            597,
+            1483,
+            2057,
+            2133,
+            2208,
+            2262
+          ],
+          "bar_start": 59,
+          "bar_end": 67,
+          "bar_anchor": "stub-cumulative-detected-barlines",
+          "clef": "clef-G-2",
+          "key": "key+1",
+          "time": "time-6-8",
+          "carried_from": "ds0002-6-sys01",
+          "bekern_stub": "ds0002-6-sys02.bekern",
+          "crop_stream": "a1782410e013cf60"
+        },
+        {
+          "system_id": 3,
+          "crop": "ds0002-6-sys03.png",
+          "crop_w": 2308,
+          "crop_h": 160,
+          "layout_bbox": [
+            93,
+            1235,
+            2363,
+            1357
+          ],
+          "bbox_xyxy": [
+            74,
+            1216,
+            2382,
+            1376
+          ],
+          "pad_px": 19,
+          "staff_space_px": 19.0,
+          "staves": [
+            {
+              "id": 0,
+              "complete": true,
+              "lines_crop": [
+                21,
+                34,
+                45,
+                64,
+                83
+              ]
+            },
+            {
+              "id": 1,
+              "complete": true,
+              "lines_crop": [
+                92,
+                101,
+                121,
+                132,
+                138
+              ]
+            }
+          ],
+          "barlines_crop": [
+            46,
+            198,
+            350,
+            577,
+            773,
+            1227,
+            1303,
+            1378,
+            1454,
+            1508,
+            1552,
+            1628,
+            1702,
+            2006,
+            2287
+          ],
+          "bar_start": 68,
+          "bar_end": 82,
+          "bar_anchor": "stub-cumulative-detected-barlines",
+          "clef": "clef-G-2",
+          "key": "key+1",
+          "time": "time-6-8",
+          "carried_from": "ds0002-6-sys02",
+          "bekern_stub": "ds0002-6-sys03.bekern",
+          "crop_stream": "134bef6c93c901db"
+        },
+        {
+          "system_id": 4,
+          "crop": "ds0002-6-sys04.png",
+          "crop_w": 2308,
+          "crop_h": 119,
+          "layout_bbox": [
+            93,
+            1457,
+            2363,
+            1538
+          ],
+          "bbox_xyxy": [
+            74,
+            1438,
+            2382,
+            1557
+          ],
+          "pad_px": 19,
+          "staff_space_px": 19.0,
+          "staves": [
+            {
+              "id": 0,
+              "complete": true,
+              "lines_crop": [
+                21,
+                41,
+                59,
+                78,
+                97
+              ]
+            }
+          ],
+          "barlines_crop": [
+            46,
+            577,
+            1508,
+            2287
+          ],
+          "bar_start": 83,
+          "bar_end": 86,
+          "bar_anchor": "stub-cumulative-detected-barlines",
+          "clef": "clef-G-2",
+          "key": "key+1",
+          "time": "time-6-8",
+          "carried_from": "ds0002-6-sys03",
+          "bekern_stub": "ds0002-6-sys04.bekern",
+          "crop_stream": "ae8f06b4c056131b"
+        },
+        {
+          "system_id": 5,
+          "crop": "ds0002-6-sys05.png",
+          "crop_w": 2283,
+          "crop_h": 118,
+          "layout_bbox": [
+            118,
+            1858,
+            2363,
+            1938
+          ],
+          "bbox_xyxy": [
+            99,
+            1839,
+            2382,
+            1957
+          ],
+          "pad_px": 19,
+          "staff_space_px": 19.0,
+          "staves": [
+            {
+              "id": 0,
+              "complete": true,
+              "lines_crop": [
+                21,
+                40,
+                58,
+                77,
+                96
+              ]
+            }
+          ],
+          "barlines_crop": [
+            21,
+            2262
+          ],
+          "bar_start": 87,
+          "bar_end": 88,
+          "bar_anchor": "stub-cumulative-detected-barlines",
+          "clef": "clef-G-2",
+          "key": "key+1",
+          "time": "time-6-8",
+          "carried_from": "ds0002-6-sys04",
+          "bekern_stub": "ds0002-6-sys05.bekern",
+          "crop_stream": "8a8a3fca46c3fb20"
+        },
+        {
+          "system_id": 6,
+          "crop": "ds0002-6-sys06.png",
+          "crop_w": 2308,
+          "crop_h": 109,
+          "layout_bbox": [
+            93,
+            2048,
+            2363,
+            2119
+          ],
+          "bbox_xyxy": [
+            74,
+            2029,
+            2382,
+            2138
+          ],
+          "pad_px": 19,
+          "staff_space_px": 19.0,
+          "staves": [
+            {
+              "id": 0,
+              "complete": true,
+              "lines_crop": [
+                21,
+                30,
+                49,
+                68,
+                87
+              ]
+            }
+          ],
+          "barlines_crop": [
+            46,
+            638
+          ],
+          "bar_start": 89,
+          "bar_end": 90,
+          "bar_anchor": "stub-cumulative-detected-barlines",
+          "clef": "clef-G-2",
+          "key": "key+1",
+          "time": "time-6-8",
+          "carried_from": "ds0002-6-sys05",
+          "bekern_stub": "ds0002-6-sys06.bekern",
+          "crop_stream": "f2c510e8e7e6c88f"
+        },
+        {
+          "system_id": 7,
+          "crop": "ds0002-6-sys07.png",
+          "crop_w": 2308,
+          "crop_h": 118,
+          "layout_bbox": [
+            93,
+            2256,
+            2363,
+            2336
+          ],
+          "bbox_xyxy": [
+            74,
+            2237,
+            2382,
+            2355
+          ],
+          "pad_px": 19,
+          "staff_space_px": 19.0,
+          "staves": [
+            {
+              "id": 0,
+              "complete": true,
+              "lines_crop": [
+                21,
+                40,
+                58,
+                77,
+                96
+              ]
+            }
+          ],
+          "barlines_crop": [
+            46,
+            2287
+          ],
+          "bar_start": 91,
+          "bar_end": 92,
+          "bar_anchor": "stub-cumulative-detected-barlines",
+          "clef": "clef-G-2",
+          "key": "key+1",
+          "time": "time-6-8",
+          "carried_from": "ds0002-6-sys06",
+          "bekern_stub": "ds0002-6-sys07.bekern",
+          "crop_stream": "be2e3027412c1926"
+        },
+        {
+          "system_id": 8,
+          "crop": "ds0002-6-sys08.png",
+          "crop_w": 2308,
+          "crop_h": 342,
+          "layout_bbox": [
+            93,
+            2656,
+            2363,
+            2960
+          ],
+          "bbox_xyxy": [
+            74,
+            2637,
+            2382,
+            2979
+          ],
+          "pad_px": 19,
+          "staff_space_px": 19.0,
+          "staves": [
+            {
+              "id": 0,
+              "complete": true,
+              "lines_crop": [
+                21,
+                40,
+                51,
+                59,
+                69
+              ]
+            },
+            {
+              "id": 1,
+              "complete": false,
+              "lines_crop": [
+                149,
+                158,
+                162
+              ]
+            },
+            {
+              "id": 2,
+              "complete": true,
+              "lines_crop": [
+                228,
+                247,
+                265,
+                276,
+                284
+              ]
+            },
+            {
+              "id": 3,
+              "complete": false,
+              "lines_crop": [
+                303,
+                313,
+                320
+              ]
+            }
+          ],
+          "barlines_crop": [
+            31,
+            46,
+            98,
+            175,
+            216,
+            226,
+            240,
+            252,
+            325,
+            348,
+            358,
+            448,
+            460,
+            542,
+            556,
+            568,
+            599,
+            610,
+            639,
+            679,
+            698,
+            709,
+            738,
+            755,
+            828,
+            900,
+            928,
+            944,
+            967,
+            1045,
+            1095,
+            1169,
+            1182,
+            1193,
+            1212,
+            1223,
+            1248,
+            1477,
+            1489,
+            1504,
+            1526,
+            1538,
+            1549,
+            1578,
+            1618,
+            1632,
+            1644,
+            1653,
+            1703,
+            1736,
+            1746,
+            1764,
+            1776,
+            1790,
+            1802,
+            1813,
+            1823,
+            1876,
+            1892,
+            1929,
+            1940,
+            1958,
+            1968,
+            2030,
+            2041,
+            2203,
+            2228,
+            2238,
+            2251,
+            2287
+          ],
+          "bar_start": 93,
+          "bar_end": 162,
+          "bar_anchor": "stub-cumulative-detected-barlines",
+          "clef": "clef-G-2",
+          "key": "key+1",
+          "time": "time-6-8",
+          "carried_from": "ds0002-6-sys07",
+          "bekern_stub": "ds0002-6-sys08.bekern",
+          "crop_stream": "e96719dd14de6dab"
+        },
+        {
+          "system_id": 9,
+          "crop": "ds0002-6-sys09.png",
+          "crop_w": 2308,
+          "crop_h": 119,
+          "layout_bbox": [
+            93,
+            3061,
+            2363,
+            3142
+          ],
+          "bbox_xyxy": [
+            74,
+            3042,
+            2382,
+            3161
+          ],
+          "pad_px": 19,
+          "staff_space_px": 19.0,
+          "staves": [
+            {
+              "id": 0,
+              "complete": true,
+              "lines_crop": [
+                21,
+                40,
+                58,
+                78,
+                97
+              ]
+            }
+          ],
+          "barlines_crop": [
+            46,
+            639,
+            1168,
+            1703,
+            2287
+          ],
+          "bar_start": 163,
+          "bar_end": 167,
+          "bar_anchor": "stub-cumulative-detected-barlines",
+          "clef": "clef-G-2",
+          "key": "key+1",
+          "time": "time-6-8",
+          "carried_from": "ds0002-6-sys08",
+          "bekern_stub": "ds0002-6-sys09.bekern",
+          "crop_stream": "8a2183429af39844"
+        }
+      ]
+    },
+    {
+      "page_id": "ds0002-7",
+      "source": "C:\\Users\\grego\\AppData\\Local\\Temp\\syscrop-stage\\ds0002\\ds0002-7.png",
+      "width": 2481,
+      "height": 3507,
+      "staff_space_px": 18.0,
+      "header_source": "musicxml:..\\..\\data-gen\\score-corpus\\big500-renders\\ds0002.musicxml",
+      "score_measures": 170,
+      "systems": [
+        {
+          "system_id": 0,
+          "crop": "ds0002-7-sys00.png",
+          "crop_w": 2281,
+          "crop_h": 197,
+          "layout_bbox": [
+            118,
+            248,
+            2363,
+            409
+          ],
+          "bbox_xyxy": [
+            100,
+            230,
+            2381,
+            427
+          ],
+          "pad_px": 18,
+          "staff_space_px": 18.0,
+          "staves": [
+            {
+              "id": 0,
+              "complete": true,
+              "lines_crop": [
+                20,
+                39,
+                50,
+                58,
+                66
+              ]
+            },
+            {
+              "id": 1,
+              "complete": false,
+              "lines_crop": [
+                72,
+                77,
+                96
+              ]
+            },
+            {
+              "id": 2,
+              "complete": false,
+              "lines_crop": [
+                161,
+                168,
+                176
+              ]
+            }
+          ],
+          "barlines_crop": [
+            20,
+            68,
+            171,
+            213,
+            225,
+            404,
+            418,
+            434,
+            456,
+            484,
+            514,
+            535,
+            593,
+            603,
+            618,
+            655,
+            698,
+            708,
+            720,
+            749,
+            773,
+            891,
+            904,
+            920,
+            976,
+            988,
+            1000,
+            1011,
+            1034,
+            1056,
+            1073,
+            1132,
+            1154,
+            1192,
+            1229,
+            1288,
+            1304,
+            1379,
+            1395,
+            1417,
+            1433,
+            1450,
+            1481,
+            1491,
+            1540,
+            1552,
+            1584,
+            1598,
+            1609,
+            1621,
+            1658,
+            1669,
+            1681,
+            1709,
+            1720,
+            1782,
+            1796,
+            1812,
+            1882,
+            1914,
+            1939,
+            1961,
+            1973,
+            1994,
+            2004,
+            2017,
+            2056,
+            2076,
+            2104,
+            2119,
+            2152,
+            2247,
+            2261
+          ],
+          "bar_start": 1,
+          "bar_end": 73,
+          "bar_anchor": "stub-cumulative-detected-barlines",
+          "clef": "clef-G-2",
+          "key": "key+1",
+          "time": "time-6-8",
+          "carried_from": "musicxml:..\\..\\data-gen\\score-corpus\\big500-renders\\ds0002.musicxml",
+          "bekern_stub": "ds0002-7-sys00.bekern",
+          "crop_stream": "d122f4821966deef"
+        },
+        {
+          "system_id": 1,
+          "crop": "ds0002-7-sys01.png",
+          "crop_w": 2306,
+          "crop_h": 139,
+          "layout_bbox": [
+            93,
+            498,
+            2363,
+            601
+          ],
+          "bbox_xyxy": [
+            75,
+            480,
+            2381,
+            619
+          ],
+          "pad_px": 18,
+          "staff_space_px": 18.0,
+          "staves": [
+            {
+              "id": 0,
+              "complete": true,
+              "lines_crop": [
+                20,
+                39,
+                50,
+                58,
+                73
+              ]
+            },
+            {
+              "id": 1,
+              "complete": false,
+              "lines_crop": [
+                96,
+                108,
+                113,
+                118
+              ]
+            }
+          ],
+          "barlines_crop": [
+            30,
+            45,
+            97,
+            238,
+            313,
+            463,
+            542,
+            680,
+            724,
+            799,
+            949,
+            1104,
+            1157,
+            1201,
+            1329,
+            1404,
+            1506,
+            1609,
+            1684,
+            1706,
+            1940,
+            2028,
+            2100,
+            2144,
+            2272,
+            2286
+          ],
+          "bar_start": 74,
+          "bar_end": 99,
+          "bar_anchor": "stub-cumulative-detected-barlines",
+          "clef": "clef-G-2",
+          "key": "key+1",
+          "time": "time-6-8",
+          "carried_from": "ds0002-7-sys00",
+          "bekern_stub": "ds0002-7-sys01.bekern",
+          "crop_stream": "954e61f33de87971"
+        },
+        {
+          "system_id": 2,
+          "crop": "ds0002-7-sys02.png",
+          "crop_w": 2306,
+          "crop_h": 117,
+          "layout_bbox": [
+            93,
+            696,
+            2363,
+            777
+          ],
+          "bbox_xyxy": [
+            75,
+            678,
+            2381,
+            795
+          ],
+          "pad_px": 18,
+          "staff_space_px": 18.0,
+          "staves": [
+            {
+              "id": 0,
+              "complete": true,
+              "lines_crop": [
+                20,
+                28,
+                32,
+                40,
+                58
+              ]
+            },
+            {
+              "id": 1,
+              "complete": false,
+              "lines_crop": [
+                77,
+                91,
+                96
+              ]
+            }
+          ],
+          "barlines_crop": [
+            24,
+            45,
+            92,
+            135,
+            144,
+            215,
+            440,
+            520,
+            604,
+            680,
+            702,
+            852,
+            1006,
+            1157,
+            1179,
+            1329,
+            1404,
+            1506,
+            1609,
+            1684,
+            1706,
+            1917,
+            2100,
+            2144,
+            2272,
+            2286
+          ],
+          "bar_start": 100,
+          "bar_end": 125,
+          "bar_anchor": "stub-cumulative-detected-barlines",
+          "clef": "clef-G-2",
+          "key": "key+1",
+          "time": "time-6-8",
+          "carried_from": "ds0002-7-sys01",
+          "bekern_stub": "ds0002-7-sys02.bekern",
+          "crop_stream": "df5d43de9f03d6a7"
+        },
+        {
+          "system_id": 3,
+          "crop": "ds0002-7-sys03.png",
+          "crop_w": 2281,
+          "crop_h": 98,
+          "layout_bbox": [
+            118,
+            1077,
+            2363,
+            1139
+          ],
+          "bbox_xyxy": [
+            100,
+            1059,
+            2381,
+            1157
+          ],
+          "pad_px": 18,
+          "staff_space_px": 18.0,
+          "staves": [
+            {
+              "id": 0,
+              "complete": true,
+              "lines_crop": [
+                20,
+                39,
+                58,
+                65,
+                77
+              ]
+            }
+          ],
+          "barlines_crop": [
+            20,
+            423,
+            507,
+            551,
+            1056,
+            1711,
+            2050,
+            2261
+          ],
+          "bar_start": 126,
+          "bar_end": 133,
+          "bar_anchor": "stub-cumulative-detected-barlines",
+          "clef": "clef-G-2",
+          "key": "key+1",
+          "time": "time-6-8",
+          "carried_from": "ds0002-7-sys02",
+          "bekern_stub": "ds0002-7-sys03.bekern",
+          "crop_stream": "83b2460034b2ed36"
+        },
+        {
+          "system_id": 4,
+          "crop": "ds0002-7-sys04.png",
+          "crop_w": 2306,
+          "crop_h": 117,
+          "layout_bbox": [
+            93,
+            1288,
+            2363,
+            1369
+          ],
+          "bbox_xyxy": [
+            75,
+            1270,
+            2381,
+            1387
+          ],
+          "pad_px": 18,
+          "staff_space_px": 18.0,
+          "staves": [
+            {
+              "id": 0,
+              "complete": true,
+              "lines_crop": [
+                20,
+                39,
+                58,
+                76,
+                96
+              ]
+            }
+          ],
+          "barlines_crop": [
+            45,
+            532,
+            576,
+            892,
+            1081,
+            1547,
+            1736,
+            1781,
+            2075,
+            2286
+          ],
+          "bar_start": 134,
+          "bar_end": 143,
+          "bar_anchor": "stub-cumulative-detected-barlines",
+          "clef": "clef-G-2",
+          "key": "key+1",
+          "time": "time-6-8",
+          "carried_from": "ds0002-7-sys03",
+          "bekern_stub": "ds0002-7-sys04.bekern",
+          "crop_stream": "40e2c1c8d9a408d5"
+        },
+        {
+          "system_id": 5,
+          "crop": "ds0002-7-sys05.png",
+          "crop_w": 2306,
+          "crop_h": 117,
+          "layout_bbox": [
+            93,
+            1486,
+            2363,
+            1567
+          ],
+          "bbox_xyxy": [
+            75,
+            1468,
+            2381,
+            1585
+          ],
+          "pad_px": 18,
+          "staff_space_px": 18.0,
+          "staves": [
+            {
+              "id": 0,
+              "complete": true,
+              "lines_crop": [
+                20,
+                39,
+                58,
+                77,
+                96
+              ]
+            }
+          ],
+          "barlines_crop": [
+            45,
+            532,
+            1081,
+            1736,
+            2075,
+            2286
+          ],
+          "bar_start": 144,
+          "bar_end": 149,
+          "bar_anchor": "stub-cumulative-detected-barlines",
+          "clef": "clef-G-2",
+          "key": "key+1",
+          "time": "time-6-8",
+          "carried_from": "ds0002-7-sys04",
+          "bekern_stub": "ds0002-7-sys05.bekern",
+          "crop_stream": "88293623fd5e16d5"
+        },
+        {
+          "system_id": 6,
+          "crop": "ds0002-7-sys06.png",
+          "crop_w": 2281,
+          "crop_h": 117,
+          "layout_bbox": [
+            118,
+            1867,
+            2363,
+            1948
+          ],
+          "bbox_xyxy": [
+            100,
+            1849,
+            2381,
+            1966
+          ],
+          "pad_px": 18,
+          "staff_space_px": 18.0,
+          "staves": [
+            {
+              "id": 0,
+              "complete": true,
+              "lines_crop": [
+                20,
+                24,
+                39,
+                46,
+                58
+              ]
+            },
+            {
+              "id": 1,
+              "complete": false,
+              "lines_crop": [
+                65,
+                70,
+                78,
+                96
+              ]
+            }
+          ],
+          "barlines_crop": [
+            20,
+            172,
+            333,
+            413,
+            529,
+            587,
+            632,
+            792,
+            872,
+            930,
+            1010,
+            1032,
+            1138,
+            1379,
+            1459,
+            1539,
+            1619,
+            1699,
+            1758,
+            1802,
+            1962,
+            2042,
+            2123,
+            2203,
+            2220,
+            2261
+          ],
+          "bar_start": 150,
+          "bar_end": 175,
+          "bar_anchor": "stub-cumulative-detected-barlines",
+          "clef": "clef-G-2",
+          "key": "key+1",
+          "time": "time-6-8",
+          "carried_from": "ds0002-7-sys05",
+          "bekern_stub": "ds0002-7-sys06.bekern",
+          "crop_stream": "64be2e9d8254a964"
+        },
+        {
+          "system_id": 7,
+          "crop": "ds0002-7-sys07.png",
+          "crop_w": 2306,
+          "crop_h": 98,
+          "layout_bbox": [
+            93,
+            2065,
+            2363,
+            2127
+          ],
+          "bbox_xyxy": [
+            75,
+            2047,
+            2381,
+            2145
+          ],
+          "pad_px": 18,
+          "staff_space_px": 18.0,
+          "staves": [
+            {
+              "id": 0,
+              "complete": true,
+              "lines_crop": [
+                20,
+                39,
+                58,
+                69,
+                77
+              ]
+            }
+          ],
+          "barlines_crop": [
+            45,
+            612,
+            657,
+            897,
+            1035,
+            1080,
+            1484,
+            1783,
+            1827,
+            2067,
+            2148,
+            2286
+          ],
+          "bar_start": 176,
+          "bar_end": 187,
+          "bar_anchor": "stub-cumulative-detected-barlines",
+          "clef": "clef-G-2",
+          "key": "key+1",
+          "time": "time-6-8",
+          "carried_from": "ds0002-7-sys06",
+          "bekern_stub": "ds0002-7-sys07.bekern",
+          "crop_stream": "59ccfaa903052751"
+        },
+        {
+          "system_id": 8,
+          "crop": "ds0002-7-sys08.png",
+          "crop_w": 2306,
+          "crop_h": 116,
+          "layout_bbox": [
+            93,
+            2264,
+            2363,
+            2344
+          ],
+          "bbox_xyxy": [
+            75,
+            2246,
+            2381,
+            2362
+          ],
+          "pad_px": 18,
+          "staff_space_px": 18.0,
+          "staves": [
+            {
+              "id": 0,
+              "complete": true,
+              "lines_crop": [
+                20,
+                39,
+                57,
+                77,
+                95
+              ]
+            }
+          ],
+          "barlines_crop": [
+            45,
+            612,
+            1035,
+            1783,
+            2286
+          ],
+          "bar_start": 188,
+          "bar_end": 192,
+          "bar_anchor": "stub-cumulative-detected-barlines",
+          "clef": "clef-G-2",
+          "key": "key+1",
+          "time": "time-6-8",
+          "carried_from": "ds0002-7-sys07",
+          "bekern_stub": "ds0002-7-sys08.bekern",
+          "crop_stream": "2b24abc9da47f931"
+        },
+        {
+          "system_id": 9,
+          "crop": "ds0002-7-sys09.png",
+          "crop_w": 2281,
+          "crop_h": 88,
+          "layout_bbox": [
+            118,
+            2644,
+            2363,
+            2696
+          ],
+          "bbox_xyxy": [
+            100,
+            2626,
+            2381,
+            2714
+          ],
+          "pad_px": 18,
+          "staff_space_px": 18.0,
+          "staves": [
+            {
+              "id": 0,
+              "complete": true,
+              "lines_crop": [
+                20,
+                39,
+                51,
+                58,
+                67
+              ]
+            }
+          ],
+          "barlines_crop": [
+            20,
+            556,
+            857,
+            930,
+            1133,
+            1481,
+            1555,
+            1638,
+            1689,
+            1733,
+            2210,
+            2261
+          ],
+          "bar_start": 193,
+          "bar_end": 204,
+          "bar_anchor": "stub-cumulative-detected-barlines",
+          "clef": "clef-G-2",
+          "key": "key+1",
+          "time": "time-6-8",
+          "carried_from": "ds0002-7-sys08",
+          "bekern_stub": "ds0002-7-sys09.bekern",
+          "crop_stream": "462a53edbb10ab16"
+        },
+        {
+          "system_id": 10,
+          "crop": "ds0002-7-sys10.png",
+          "crop_w": 2306,
+          "crop_h": 215,
+          "layout_bbox": [
+            93,
+            2781,
+            2363,
+            2960
+          ],
+          "bbox_xyxy": [
+            75,
+            2763,
+            2381,
+            2978
+          ],
+          "pad_px": 18,
+          "staff_space_px": 18.0,
+          "staves": [
+            {
+              "id": 0,
+              "complete": false,
+              "lines_crop": [
+                20,
+                27,
+                36
+              ]
+            },
+            {
+              "id": 1,
+              "complete": true,
+              "lines_crop": [
+                97,
+                102,
+                121,
+                139,
+                149
+              ]
+            },
+            {
+              "id": 2,
+              "complete": false,
+              "lines_crop": [
+                158,
+                177,
+                194
+              ]
+            }
+          ],
+          "barlines_crop": [
+            28,
+            45,
+            182,
+            197,
+            221,
+            244,
+            336,
+            347,
+            359,
+            382,
+            426,
+            438,
+            468,
+            480,
+            496,
+            510,
+            522,
+            577,
+            629,
+            640,
+            651,
+            858,
+            882,
+            955,
+            972,
+            983,
+            994,
+            1006,
+            1028,
+            1068,
+            1091,
+            1103,
+            1117,
+            1129,
+            1146,
+            1158,
+            1168,
+            1180,
+            1191,
+            1203,
+            1223,
+            1235,
+            1255,
+            1288,
+            1473,
+            1484,
+            1495,
+            1506,
+            1539,
+            1562,
+            1581,
+            1595,
+            1616,
+            1644,
+            1661,
+            1686,
+            1714,
+            1741,
+            1758,
+            1833,
+            1848,
+            1860,
+            1922,
+            1933,
+            1943,
+            1957,
+            1968,
+            1986,
+            2000,
+            2012,
+            2102,
+            2202,
+            2214,
+            2235,
+            2247,
+            2259,
+            2286
+          ],
+          "bar_start": 205,
+          "bar_end": 281,
+          "bar_anchor": "stub-cumulative-detected-barlines",
+          "clef": "clef-G-2",
+          "key": "key+1",
+          "time": "time-6-8",
+          "carried_from": "ds0002-7-sys09",
+          "bekern_stub": "ds0002-7-sys10.bekern",
+          "crop_stream": "330c58e7af09bb36"
+        },
+        {
+          "system_id": 11,
+          "crop": "ds0002-7-sys11.png",
+          "crop_w": 2306,
+          "crop_h": 117,
+          "layout_bbox": [
+            93,
+            3061,
+            2363,
+            3142
+          ],
+          "bbox_xyxy": [
+            75,
+            3043,
+            2381,
+            3160
+          ],
+          "pad_px": 18,
+          "staff_space_px": 18.0,
+          "staves": [
+            {
+              "id": 0,
+              "complete": true,
+              "lines_crop": [
+                20,
+                39,
+                57,
+                77,
+                96
+              ]
+            }
+          ],
+          "barlines_crop": [
+            45,
+            581,
+            1158,
+            1714,
+            1919,
+            2286
+          ],
+          "bar_start": 282,
+          "bar_end": 287,
+          "bar_anchor": "stub-cumulative-detected-barlines",
+          "clef": "clef-G-2",
+          "key": "key+1",
+          "time": "time-6-8",
+          "carried_from": "ds0002-7-sys10",
+          "bekern_stub": "ds0002-7-sys11.bekern",
+          "crop_stream": "0d982e69b983babe"
+        }
+      ]
+    },
+    {
+      "page_id": "ds0002-8",
+      "source": "C:\\Users\\grego\\AppData\\Local\\Temp\\syscrop-stage\\ds0002\\ds0002-8.png",
+      "width": 2481,
+      "height": 3507,
+      "staff_space_px": 15.0,
+      "header_source": "musicxml:..\\..\\data-gen\\score-corpus\\big500-renders\\ds0002.musicxml",
+      "score_measures": 170,
+      "systems": [
+        {
+          "system_id": 0,
+          "crop": "ds0002-8-sys00.png",
+          "crop_w": 2275,
+          "crop_h": 191,
+          "layout_bbox": [
+            118,
+            248,
+            2363,
+            409
+          ],
+          "bbox_xyxy": [
+            103,
+            233,
+            2378,
+            424
+          ],
+          "pad_px": 15,
+          "staff_space_px": 15.0,
+          "staves": [
+            {
+              "id": 0,
+              "complete": true,
+              "lines_crop": [
+                17,
+                36,
+                49,
+                55,
+                63
+              ]
+            },
+            {
+              "id": 1,
+              "complete": false,
+              "lines_crop": [
+                69,
+                74,
+                93,
+                103
+              ]
+            },
+            {
+              "id": 2,
+              "complete": false,
+              "lines_crop": [
+                158,
+                164,
+                173
+              ]
+            }
+          ],
+          "barlines_crop": [
+            17,
+            201,
+            211,
+            414,
+            425,
+            440,
+            459,
+            519,
+            566,
+            599,
+            611,
+            656,
+            698,
+            709,
+            731,
+            742,
+            755,
+            779,
+            811,
+            825,
+            837,
+            857,
+            868,
+            879,
+            922,
+            954,
+            966,
+            981,
+            993,
+            1005,
+            1033,
+            1044,
+            1084,
+            1105,
+            1117,
+            1129,
+            1223,
+            1292,
+            1301,
+            1325,
+            1355,
+            1369,
+            1380,
+            1412,
+            1423,
+            1438,
+            1450,
+            1472,
+            1494,
+            1523,
+            1540,
+            1552,
+            1582,
+            1631,
+            1653,
+            1671,
+            1683,
+            1724,
+            1758,
+            1772,
+            1788,
+            1858,
+            1873,
+            1895,
+            1920,
+            1942,
+            1954,
+            1975,
+            1985,
+            1998,
+            2037,
+            2057,
+            2085,
+            2100,
+            2133,
+            2234
+          ],
+          "bar_start": 1,
+          "bar_end": 76,
+          "bar_anchor": "stub-cumulative-detected-barlines",
+          "clef": "clef-G-2",
+          "key": "key+1",
+          "time": "time-6-8",
+          "carried_from": "musicxml:..\\..\\data-gen\\score-corpus\\big500-renders\\ds0002.musicxml",
+          "bekern_stub": "ds0002-8-sys00.bekern",
+          "crop_stream": "eb6cfa1d18ee7eec"
+        },
+        {
+          "system_id": 1,
+          "crop": "ds0002-8-sys01.png",
+          "crop_w": 2300,
+          "crop_h": 146,
+          "layout_bbox": [
+            93,
+            477,
+            2363,
+            593
+          ],
+          "bbox_xyxy": [
+            78,
+            462,
+            2378,
+            608
+          ],
+          "pad_px": 15,
+          "staff_space_px": 15.0,
+          "staves": [
+            {
+              "id": 0,
+              "complete": true,
+              "lines_crop": [
+                17,
+                36,
+                43,
+                48,
+                64
+              ]
+            },
+            {
+              "id": 1,
+              "complete": false,
+              "lines_crop": [
+                92,
+                104,
+                113,
+                128
+              ]
+            }
+          ],
+          "barlines_crop": [
+            27,
+            42,
+            212,
+            290,
+            469,
+            681,
+            804,
+            882,
+            1052,
+            1109,
+            1577,
+            1656,
+            1678,
+            1921,
+            2009,
+            2081,
+            2125,
+            2259
+          ],
+          "bar_start": 77,
+          "bar_end": 94,
+          "bar_anchor": "stub-cumulative-detected-barlines",
+          "clef": "clef-G-2",
+          "key": "key+1",
+          "time": "time-6-8",
+          "carried_from": "ds0002-8-sys00",
+          "bekern_stub": "ds0002-8-sys01.bekern",
+          "crop_stream": "e91676e83ffb1ade"
+        },
+        {
+          "system_id": 2,
+          "crop": "ds0002-8-sys02.png",
+          "crop_w": 2300,
+          "crop_h": 111,
+          "layout_bbox": [
+            93,
+            675,
+            2363,
+            756
+          ],
+          "bbox_xyxy": [
+            78,
+            660,
+            2378,
+            771
+          ],
+          "pad_px": 15,
+          "staff_space_px": 15.0,
+          "staves": [
+            {
+              "id": 0,
+              "complete": true,
+              "lines_crop": [
+                17,
+                36,
+                54,
+                74,
+                93
+              ]
+            }
+          ],
+          "barlines_crop": [
+            42,
+            603,
+            681,
+            1109,
+            1656,
+            2081,
+            2259
+          ],
+          "bar_start": 95,
+          "bar_end": 101,
+          "bar_anchor": "stub-cumulative-detected-barlines",
+          "clef": "clef-G-2",
+          "key": "key+1",
+          "time": "time-6-8",
+          "carried_from": "ds0002-8-sys01",
+          "bekern_stub": "ds0002-8-sys02.bekern",
+          "crop_stream": "ca7aba389b416239"
+        }
+      ]
+    }
+  ]
+}

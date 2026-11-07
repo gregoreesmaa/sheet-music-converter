@@ -1,0 +1,11 @@
+{
+  "route": "SDXL img2img over v3 hand-ink anchor",
+  "model": "stabilityai/stable-diffusion-xl-base-1.0",
+  "input": "v3/v3_hand_ink.png",
+  "level": "low",
+  "strength": 0.3,
+  "num_inference_steps": 25,
+  "guidance_scale": 7.5,
+  "seed": 1234,
+  "seconds": 6.8
+}

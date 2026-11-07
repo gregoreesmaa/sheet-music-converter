@@ -1,0 +1,14 @@
+# dataset-pack: raw data lives in DVC, descriptors live in git.
+/raw/
+/data/
+*.png
+*.jpg
+*.jpeg
+*.tif
+*.tiff
+!manifest.jsonl
+!dataset-meta.json
+!splits/
+!DATASET_CARD.md
+!dvc.yaml
+!validation.json

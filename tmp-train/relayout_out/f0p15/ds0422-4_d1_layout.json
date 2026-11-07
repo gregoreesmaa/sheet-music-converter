@@ -1,0 +1,15 @@
+{
+  "input": "ds0422-4_d1.png",
+  "model": "classical",
+  "width": 2365,
+  "height": 3217,
+  "threshold": 140,
+  "min_fill": 0.15,
+  "staff_space_px": 402.0,
+  "systems": [],
+  "counts": {
+    "lines": 2,
+    "staves": 0,
+    "systems": 0
+  }
+}

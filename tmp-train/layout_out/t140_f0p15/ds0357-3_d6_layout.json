@@ -1,0 +1,108 @@
+{
+  "input": "ds0357-3_d6.png",
+  "model": "classical",
+  "width": 2038,
+  "height": 2548,
+  "threshold": 140,
+  "min_fill": 0.15,
+  "staff_space_px": 25.5,
+  "systems": [
+    {
+      "id": 0,
+      "bbox": [
+        35,
+        494,
+        1213,
+        631
+      ],
+      "staves": [
+        {
+          "id": 0,
+          "bbox": [
+            35,
+            494,
+            1213,
+            631
+          ],
+          "lines": [
+            496,
+            501,
+            543,
+            585,
+            628
+          ],
+          "confidence": 0.18,
+          "complete": true
+        }
+      ]
+    },
+    {
+      "id": 1,
+      "bbox": [
+        102,
+        1002,
+        1889,
+        1192
+      ],
+      "staves": [
+        {
+          "id": 0,
+          "bbox": [
+            102,
+            1002,
+            1871,
+            1055
+          ],
+          "lines": [
+            1004,
+            1015,
+            1040,
+            1044,
+            1052
+          ],
+          "confidence": 0.19,
+          "complete": true
+        },
+        {
+          "id": 1,
+          "bbox": [
+            112,
+            1076,
+            1884,
+            1152
+          ],
+          "lines": [
+            1078,
+            1084,
+            1088,
+            1114,
+            1149
+          ],
+          "confidence": 0.19,
+          "complete": true
+        },
+        {
+          "id": 2,
+          "bbox": [
+            122,
+            1153,
+            1889,
+            1192
+          ],
+          "lines": [
+            1155,
+            1185,
+            1189
+          ],
+          "confidence": 0.096,
+          "complete": false
+        }
+      ]
+    }
+  ],
+  "counts": {
+    "lines": 20,
+    "staves": 4,
+    "systems": 2
+  }
+}

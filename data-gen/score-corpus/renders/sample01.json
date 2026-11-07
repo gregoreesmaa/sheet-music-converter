@@ -1,0 +1,13 @@
+{
+  "source_file": "sample01.mscx",
+  "format": "mscx",
+  "renderer": "musescore",
+  "image": "sample01.png",
+  "pages": ["sample01-1.png", "sample01-2.png", "sample01-3.png", "sample01-4.png", "sample01-5.png", "sample01-6.png", "sample01-7.png"],
+  "musicxml": "sample01.musicxml",
+  "image_width": 1000,
+  "image_height": 700,
+  "note_count": 1144,
+  "symbols": [],
+  "warnings": []
+}

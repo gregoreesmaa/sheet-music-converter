@@ -1,0 +1,75 @@
+{
+  "title": null,
+  "composer": null,
+  "divisions": 480,
+  "time": {
+    "beats": 2,
+    "beat_type": 2
+  },
+  "key_fifths": -1,
+  "parts": [
+    {
+      "name": "decoded",
+      "notes": [
+        {
+          "pitch": null,
+          "rest": true,
+          "onset": 0.0,
+          "dur": 4.0,
+          "voice": 1,
+          "lyric": null
+        },
+        {
+          "pitch": null,
+          "rest": true,
+          "onset": 0.0,
+          "dur": 2.0,
+          "voice": 2,
+          "lyric": null
+        },
+        {
+          "pitch": "F3",
+          "rest": false,
+          "onset": 0.0,
+          "dur": 2.0,
+          "voice": 3,
+          "lyric": null
+        },
+        {
+          "pitch": "A3",
+          "rest": false,
+          "onset": 0.0,
+          "dur": 2.0,
+          "voice": 3,
+          "lyric": null
+        },
+        {
+          "pitch": "C4",
+          "rest": false,
+          "onset": 0.0,
+          "dur": 2.0,
+          "voice": 3,
+          "lyric": null
+        },
+        {
+          "pitch": null,
+          "rest": true,
+          "onset": 2.0,
+          "dur": 2.0,
+          "voice": 2,
+          "lyric": null
+        },
+        {
+          "pitch": null,
+          "rest": true,
+          "onset": 2.0,
+          "dur": 2.0,
+          "voice": 3,
+          "lyric": null
+        }
+      ]
+    }
+  ],
+  "notes": [],
+  "part_name": null
+}

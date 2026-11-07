@@ -1,0 +1,23 @@
+[global]
+seed = 20261022
+count = 2
+out_dir = "out-fanout-rerun"
+
+[render]
+enabled = true
+backend = "placeholder"
+width = 2480
+height = 3508
+
+[vary]
+enabled = true
+variants_per_sample = 2
+
+[degrade]
+enabled = true
+level = 0.4
+degrades_per_variant = 10
+
+[pack]
+enabled = true
+format = "manifest"

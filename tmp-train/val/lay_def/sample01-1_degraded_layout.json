@@ -1,0 +1,44 @@
+{
+  "input": "sample01-1_degraded.png",
+  "model": "classical",
+  "width": 2281,
+  "height": 3125,
+  "threshold": 140,
+  "min_fill": 0.3,
+  "staff_space_px": 6.0,
+  "systems": [
+    {
+      "id": 0,
+      "bbox": [
+        128,
+        1275,
+        2107,
+        1301
+      ],
+      "staves": [
+        {
+          "id": 0,
+          "bbox": [
+            128,
+            1275,
+            2107,
+            1301
+          ],
+          "lines": [
+            1277,
+            1282,
+            1292,
+            1298
+          ],
+          "confidence": 0.192,
+          "complete": false
+        }
+      ]
+    }
+  ],
+  "counts": {
+    "lines": 4,
+    "staves": 1,
+    "systems": 1
+  }
+}

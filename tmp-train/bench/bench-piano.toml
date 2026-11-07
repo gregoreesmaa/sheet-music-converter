@@ -1,0 +1,27 @@
+# Piano-only head-to-head: same 3 degraded pages for ours and oemer,
+# ground truth is the MuseScore-engraved ds0001p.musicxml.
+# Paths resolve against this file's directory (tmp-train/bench).
+
+[global]
+seed = 20261022
+out_dir = "piano-out"
+
+[ingest]
+enabled = true
+input_dir = "omr-compare/piano-degraded"
+extensions = "png,jpg,jpeg,tif,tiff,bmp"
+
+[layout]
+enabled = true
+systems_per_page = 7
+page_width = 2480
+page_height = 3508
+
+[symbols]
+enabled = true
+symbols_per_system = 84
+min_confidence = 0.5
+
+[serialize]
+enabled = true
+format = "musicxml"

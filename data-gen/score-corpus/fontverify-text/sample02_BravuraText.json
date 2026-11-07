@@ -1,0 +1,15 @@
+{
+  "source_file": "sample02.mscx",
+  "format": "mscx",
+  "renderer": "musescore",
+  "font": null,
+  "text_font": "Bravura Text",
+  "image": "sample02_BravuraText.png",
+  "pages": ["sample02_BravuraText-1.png", "sample02_BravuraText-2.png", "sample02_BravuraText-3.png", "sample02_BravuraText-4.png"],
+  "musicxml": "sample02_BravuraText.musicxml",
+  "image_width": 1000,
+  "image_height": 700,
+  "note_count": 436,
+  "symbols": [],
+  "warnings": []
+}

@@ -1,0 +1,43 @@
+{
+  "input": "ds0239-2_d4.png",
+  "model": "classical",
+  "width": 1830,
+  "height": 2470,
+  "threshold": 170,
+  "min_fill": 0.3,
+  "staff_space_px": 5.5,
+  "systems": [
+    {
+      "id": 0,
+      "bbox": [
+        4,
+        367,
+        1661,
+        383
+      ],
+      "staves": [
+        {
+          "id": 0,
+          "bbox": [
+            4,
+            367,
+            1661,
+            383
+          ],
+          "lines": [
+            369,
+            375,
+            380
+          ],
+          "confidence": 0.246,
+          "complete": false
+        }
+      ]
+    }
+  ],
+  "counts": {
+    "lines": 3,
+    "staves": 1,
+    "systems": 1
+  }
+}

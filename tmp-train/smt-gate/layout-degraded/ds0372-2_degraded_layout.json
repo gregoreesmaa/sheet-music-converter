@@ -1,0 +1,45 @@
+{
+  "input": "ds0372-2_degraded.jpg",
+  "model": "classical",
+  "width": 1673,
+  "height": 2336,
+  "threshold": 140,
+  "min_fill": 0.1,
+  "neural_threshold": 0.3,
+  "staff_space_px": 11.0,
+  "systems": [
+    {
+      "id": 0,
+      "bbox": [
+        0,
+        0,
+        1362,
+        23
+      ],
+      "staves": [
+        {
+          "id": 0,
+          "bbox": [
+            0,
+            0,
+            1362,
+            23
+          ],
+          "lines": [
+            1,
+            10,
+            20
+          ],
+          "confidence": 0.48600003,
+          "complete": false
+        }
+      ],
+      "barlines": []
+    }
+  ],
+  "counts": {
+    "lines": 18,
+    "staves": 1,
+    "systems": 1
+  }
+}

@@ -1,0 +1,9 @@
+{
+  "route": "Qwen-Image-Edit of v3 hand-ink level",
+  "model": "Qwen/Qwen-Image-Edit-2511",
+  "input": "v3/v3_hand_ink.png (ds0002-1 band, low)",
+  "level": "low",
+  "num_inference_steps": 30,
+  "seed": 1234,
+  "seconds": 376.0
+}

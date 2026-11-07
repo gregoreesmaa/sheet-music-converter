@@ -1,0 +1,62 @@
+{
+  "input": "ds0073-9_d8.png",
+  "model": "classical",
+  "width": 2399,
+  "height": 3092,
+  "threshold": 170,
+  "min_fill": 0.3,
+  "staff_space_px": 9.0,
+  "systems": [
+    {
+      "id": 0,
+      "bbox": [
+        271,
+        1705,
+        2207,
+        1775
+      ],
+      "staves": [
+        {
+          "id": 0,
+          "bbox": [
+            294,
+            1705,
+            2204,
+            1746
+          ],
+          "lines": [
+            1707,
+            1722,
+            1727,
+            1736,
+            1743
+          ],
+          "confidence": 0.38,
+          "complete": true
+        },
+        {
+          "id": 1,
+          "bbox": [
+            271,
+            1749,
+            2207,
+            1775
+          ],
+          "lines": [
+            1751,
+            1757,
+            1766,
+            1772
+          ],
+          "confidence": 0.22200002,
+          "complete": false
+        }
+      ]
+    }
+  ],
+  "counts": {
+    "lines": 18,
+    "staves": 2,
+    "systems": 1
+  }
+}

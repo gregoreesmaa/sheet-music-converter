@@ -1,0 +1,2707 @@
+{
+  "title": null,
+  "composer": null,
+  "divisions": 480,
+  "time": {
+    "beats": 2,
+    "beat_type": 4
+  },
+  "key_fifths": -1,
+  "parts": [
+    {
+      "name": "decoded",
+      "notes": [
+        {
+          "pitch": "C4",
+          "rest": false,
+          "onset": 0.0,
+          "dur": 1.0,
+          "voice": 1,
+          "lyric": null
+        },
+        {
+          "pitch": "A4",
+          "rest": false,
+          "onset": 0.0,
+          "dur": 1.0,
+          "voice": 2,
+          "lyric": null
+        },
+        {
+          "pitch": "C5",
+          "rest": false,
+          "onset": 0.0,
+          "dur": 1.0,
+          "voice": 2,
+          "lyric": null
+        },
+        {
+          "pitch": "F5",
+          "rest": false,
+          "onset": 0.0,
+          "dur": 1.0,
+          "voice": 2,
+          "lyric": null
+        },
+        {
+          "pitch": "C3",
+          "rest": false,
+          "onset": 0.0,
+          "dur": 1.0,
+          "voice": 3,
+          "lyric": null
+        },
+        {
+          "pitch": "C4",
+          "rest": false,
+          "onset": 1.0,
+          "dur": 0.3333333333333333,
+          "voice": 1,
+          "lyric": null
+        },
+        {
+          "pitch": "F4",
+          "rest": false,
+          "onset": 1.0,
+          "dur": 1.0,
+          "voice": 2,
+          "lyric": null
+        },
+        {
+          "pitch": "A4",
+          "rest": false,
+          "onset": 1.0,
+          "dur": 1.0,
+          "voice": 2,
+          "lyric": null
+        },
+        {
+          "pitch": "C5",
+          "rest": false,
+          "onset": 1.0,
+          "dur": 1.0,
+          "voice": 2,
+          "lyric": null
+        },
+        {
+          "pitch": "C3",
+          "rest": false,
+          "onset": 1.0,
+          "dur": 1.0,
+          "voice": 3,
+          "lyric": null
+        },
+        {
+          "pitch": null,
+          "rest": true,
+          "onset": 1.3333333333333333,
+          "dur": 0.3333333333333333,
+          "voice": 1,
+          "lyric": null
+        },
+        {
+          "pitch": "F4",
+          "rest": false,
+          "onset": 1.6666666666666665,
+          "dur": 0.3333333333333333,
+          "voice": 1,
+          "lyric": null
+        },
+        {
+          "pitch": "Bb4",
+          "rest": false,
+          "onset": 2.0,
+          "dur": 0.3333333333333333,
+          "voice": 1,
+          "lyric": null
+        },
+        {
+          "pitch": "Bb4",
+          "rest": false,
+          "onset": 2.0,
+          "dur": 1.0,
+          "voice": 2,
+          "lyric": null
+        },
+        {
+          "pitch": "C5",
+          "rest": false,
+          "onset": 2.0,
+          "dur": 1.0,
+          "voice": 2,
+          "lyric": null
+        },
+        {
+          "pitch": "D4",
+          "rest": false,
+          "onset": 2.0,
+          "dur": 0.3333333333333333,
+          "voice": 3,
+          "lyric": null
+        },
+        {
+          "pitch": "F3",
+          "rest": false,
+          "onset": 2.0,
+          "dur": 0.3333333333333333,
+          "voice": 4,
+          "lyric": null
+        },
+        {
+          "pitch": "C3",
+          "rest": false,
+          "onset": 2.0,
+          "dur": 1.0,
+          "voice": 5,
+          "lyric": null
+        },
+        {
+          "pitch": "C5",
+          "rest": false,
+          "onset": 2.3333333333333335,
+          "dur": 0.3333333333333333,
+          "voice": 1,
+          "lyric": null
+        },
+        {
+          "pitch": "E4",
+          "rest": false,
+          "onset": 2.3333333333333335,
+          "dur": 0.3333333333333333,
+          "voice": 3,
+          "lyric": null
+        },
+        {
+          "pitch": "G3",
+          "rest": false,
+          "onset": 2.3333333333333335,
+          "dur": 0.3333333333333333,
+          "voice": 4,
+          "lyric": null
+        },
+        {
+          "pitch": "Bb4",
+          "rest": false,
+          "onset": 2.6666666666666665,
+          "dur": 0.3333333333333333,
+          "voice": 1,
+          "lyric": null
+        },
+        {
+          "pitch": "D4",
+          "rest": false,
+          "onset": 2.6666666666666665,
+          "dur": 0.3333333333333333,
+          "voice": 3,
+          "lyric": null
+        },
+        {
+          "pitch": "C4",
+          "rest": false,
+          "onset": 2.6666666666666665,
+          "dur": 0.3333333333333333,
+          "voice": 4,
+          "lyric": null
+        },
+        {
+          "pitch": "Bb4",
+          "rest": false,
+          "onset": 3.0,
+          "dur": 0.3333333333333333,
+          "voice": 1,
+          "lyric": null
+        },
+        {
+          "pitch": "Bb4",
+          "rest": false,
+          "onset": 3.0,
+          "dur": 1.0,
+          "voice": 2,
+          "lyric": null
+        },
+        {
+          "pitch": "C5",
+          "rest": false,
+          "onset": 3.0,
+          "dur": 1.0,
+          "voice": 2,
+          "lyric": null
+        },
+        {
+          "pitch": "D4",
+          "rest": false,
+          "onset": 3.0,
+          "dur": 0.3333333333333333,
+          "voice": 3,
+          "lyric": null
+        },
+        {
+          "pitch": "F3",
+          "rest": false,
+          "onset": 3.0,
+          "dur": 0.3333333333333333,
+          "voice": 4,
+          "lyric": null
+        },
+        {
+          "pitch": "C3",
+          "rest": false,
+          "onset": 3.0,
+          "dur": 1.0,
+          "voice": 5,
+          "lyric": null
+        },
+        {
+          "pitch": "C5",
+          "rest": false,
+          "onset": 3.333333333333333,
+          "dur": 0.3333333333333333,
+          "voice": 1,
+          "lyric": null
+        },
+        {
+          "pitch": "E4",
+          "rest": false,
+          "onset": 3.333333333333333,
+          "dur": 0.3333333333333333,
+          "voice": 3,
+          "lyric": null
+        },
+        {
+          "pitch": "G3",
+          "rest": false,
+          "onset": 3.333333333333333,
+          "dur": 0.3333333333333333,
+          "voice": 4,
+          "lyric": null
+        },
+        {
+          "pitch": "Bb4",
+          "rest": false,
+          "onset": 3.6666666666666665,
+          "dur": 0.3333333333333333,
+          "voice": 1,
+          "lyric": null
+        },
+        {
+          "pitch": "D4",
+          "rest": false,
+          "onset": 3.6666666666666665,
+          "dur": 0.3333333333333333,
+          "voice": 3,
+          "lyric": null
+        },
+        {
+          "pitch": "C4",
+          "rest": false,
+          "onset": 3.6666666666666665,
+          "dur": 0.3333333333333333,
+          "voice": 4,
+          "lyric": null
+        },
+        {
+          "pitch": "Bb4",
+          "rest": false,
+          "onset": 4.0,
+          "dur": 1.0,
+          "voice": 1,
+          "lyric": null
+        },
+        {
+          "pitch": "Bb4",
+          "rest": false,
+          "onset": 4.0,
+          "dur": 1.0,
+          "voice": 2,
+          "lyric": null
+        },
+        {
+          "pitch": "C5",
+          "rest": false,
+          "onset": 4.0,
+          "dur": 1.0,
+          "voice": 2,
+          "lyric": null
+        },
+        {
+          "pitch": "D4",
+          "rest": false,
+          "onset": 4.0,
+          "dur": 0.3333333333333333,
+          "voice": 3,
+          "lyric": null
+        },
+        {
+          "pitch": "F3",
+          "rest": false,
+          "onset": 4.0,
+          "dur": 0.3333333333333333,
+          "voice": 4,
+          "lyric": null
+        },
+        {
+          "pitch": "C3",
+          "rest": false,
+          "onset": 4.0,
+          "dur": 1.0,
+          "voice": 5,
+          "lyric": null
+        },
+        {
+          "pitch": "E4",
+          "rest": false,
+          "onset": 4.333333333333333,
+          "dur": 0.3333333333333333,
+          "voice": 3,
+          "lyric": null
+        },
+        {
+          "pitch": "G3",
+          "rest": false,
+          "onset": 4.333333333333333,
+          "dur": 0.3333333333333333,
+          "voice": 4,
+          "lyric": null
+        },
+        {
+          "pitch": "D4",
+          "rest": false,
+          "onset": 4.666666666666667,
+          "dur": 0.3333333333333333,
+          "voice": 3,
+          "lyric": null
+        },
+        {
+          "pitch": "C4",
+          "rest": false,
+          "onset": 4.666666666666667,
+          "dur": 0.3333333333333333,
+          "voice": 4,
+          "lyric": null
+        },
+        {
+          "pitch": "G4",
+          "rest": false,
+          "onset": 5.0,
+          "dur": 1.0,
+          "voice": 1,
+          "lyric": null
+        },
+        {
+          "pitch": "Bb4",
+          "rest": false,
+          "onset": 5.0,
+          "dur": 1.0,
+          "voice": 2,
+          "lyric": null
+        },
+        {
+          "pitch": "C5",
+          "rest": false,
+          "onset": 5.0,
+          "dur": 1.0,
+          "voice": 2,
+          "lyric": null
+        },
+        {
+          "pitch": "D4",
+          "rest": false,
+          "onset": 5.0,
+          "dur": 0.3333333333333333,
+          "voice": 3,
+          "lyric": null
+        },
+        {
+          "pitch": "F3",
+          "rest": false,
+          "onset": 5.0,
+          "dur": 0.3333333333333333,
+          "voice": 4,
+          "lyric": null
+        },
+        {
+          "pitch": "C3",
+          "rest": false,
+          "onset": 5.0,
+          "dur": 1.0,
+          "voice": 5,
+          "lyric": null
+        },
+        {
+          "pitch": "E4",
+          "rest": false,
+          "onset": 5.333333333333333,
+          "dur": 0.3333333333333333,
+          "voice": 3,
+          "lyric": null
+        },
+        {
+          "pitch": "G3",
+          "rest": false,
+          "onset": 5.333333333333333,
+          "dur": 0.3333333333333333,
+          "voice": 4,
+          "lyric": null
+        },
+        {
+          "pitch": "D4",
+          "rest": false,
+          "onset": 5.666666666666666,
+          "dur": 0.3333333333333333,
+          "voice": 3,
+          "lyric": null
+        },
+        {
+          "pitch": "C4",
+          "rest": false,
+          "onset": 5.666666666666666,
+          "dur": 0.3333333333333333,
+          "voice": 4,
+          "lyric": null
+        },
+        {
+          "pitch": "Bb4",
+          "rest": false,
+          "onset": 6.0,
+          "dur": 0.3333333333333333,
+          "voice": 1,
+          "lyric": null
+        },
+        {
+          "pitch": "Bb4",
+          "rest": false,
+          "onset": 6.0,
+          "dur": 1.0,
+          "voice": 2,
+          "lyric": null
+        },
+        {
+          "pitch": "C5",
+          "rest": false,
+          "onset": 6.0,
+          "dur": 1.0,
+          "voice": 2,
+          "lyric": null
+        },
+        {
+          "pitch": "D4",
+          "rest": false,
+          "onset": 6.0,
+          "dur": 0.3333333333333333,
+          "voice": 3,
+          "lyric": null
+        },
+        {
+          "pitch": "F3",
+          "rest": false,
+          "onset": 6.0,
+          "dur": 0.3333333333333333,
+          "voice": 4,
+          "lyric": null
+        },
+        {
+          "pitch": "C3",
+          "rest": false,
+          "onset": 6.0,
+          "dur": 1.0,
+          "voice": 5,
+          "lyric": null
+        },
+        {
+          "pitch": "Bb4",
+          "rest": false,
+          "onset": 6.333333333333333,
+          "dur": 0.3333333333333333,
+          "voice": 1,
+          "lyric": null
+        },
+        {
+          "pitch": "E4",
+          "rest": false,
+          "onset": 6.333333333333333,
+          "dur": 0.3333333333333333,
+          "voice": 3,
+          "lyric": null
+        },
+        {
+          "pitch": "G3",
+          "rest": false,
+          "onset": 6.333333333333333,
+          "dur": 0.3333333333333333,
+          "voice": 4,
+          "lyric": null
+        },
+        {
+          "pitch": "Bb4",
+          "rest": false,
+          "onset": 6.666666666666667,
+          "dur": 0.3333333333333333,
+          "voice": 1,
+          "lyric": null
+        },
+        {
+          "pitch": "C4",
+          "rest": false,
+          "onset": 6.666666666666667,
+          "dur": 0.3333333333333333,
+          "voice": 3,
+          "lyric": null
+        },
+        {
+          "pitch": "E3",
+          "rest": false,
+          "onset": 6.666666666666667,
+          "dur": 0.3333333333333333,
+          "voice": 4,
+          "lyric": null
+        },
+        {
+          "pitch": "Bb4",
+          "rest": false,
+          "onset": 7.0,
+          "dur": 0.5,
+          "voice": 1,
+          "lyric": null
+        },
+        {
+          "pitch": "Bb4",
+          "rest": false,
+          "onset": 7.0,
+          "dur": 1.0,
+          "voice": 2,
+          "lyric": null
+        },
+        {
+          "pitch": "C5",
+          "rest": false,
+          "onset": 7.0,
+          "dur": 1.0,
+          "voice": 2,
+          "lyric": null
+        },
+        {
+          "pitch": "D4",
+          "rest": false,
+          "onset": 7.0,
+          "dur": 0.5,
+          "voice": 3,
+          "lyric": null
+        },
+        {
+          "pitch": "F3",
+          "rest": false,
+          "onset": 7.0,
+          "dur": 0.5,
+          "voice": 4,
+          "lyric": null
+        },
+        {
+          "pitch": "C3",
+          "rest": false,
+          "onset": 7.0,
+          "dur": 1.0,
+          "voice": 5,
+          "lyric": null
+        },
+        {
+          "pitch": "C5",
+          "rest": false,
+          "onset": 7.5,
+          "dur": 0.5,
+          "voice": 1,
+          "lyric": null
+        },
+        {
+          "pitch": "E4",
+          "rest": false,
+          "onset": 7.5,
+          "dur": 0.5,
+          "voice": 3,
+          "lyric": null
+        },
+        {
+          "pitch": "G3",
+          "rest": false,
+          "onset": 7.5,
+          "dur": 0.5,
+          "voice": 4,
+          "lyric": null
+        },
+        {
+          "pitch": "A4",
+          "rest": false,
+          "onset": 8.0,
+          "dur": 0.5,
+          "voice": 1,
+          "lyric": null
+        },
+        {
+          "pitch": "D4",
+          "rest": false,
+          "onset": 8.0,
+          "dur": 0.5,
+          "voice": 2,
+          "lyric": null
+        },
+        {
+          "pitch": "F4",
+          "rest": false,
+          "onset": 8.0,
+          "dur": 0.5,
+          "voice": 2,
+          "lyric": null
+        },
+        {
+          "pitch": "C5",
+          "rest": false,
+          "onset": 8.0,
+          "dur": 0.5,
+          "voice": 2,
+          "lyric": null
+        },
+        {
+          "pitch": "C3",
+          "rest": false,
+          "onset": 8.0,
+          "dur": 0.5,
+          "voice": 3,
+          "lyric": null
+        },
+        {
+          "pitch": "A3",
+          "rest": false,
+          "onset": 8.0,
+          "dur": 0.5,
+          "voice": 3,
+          "lyric": null
+        },
+        {
+          "pitch": "Bb4",
+          "rest": false,
+          "onset": 8.5,
+          "dur": 0.5,
+          "voice": 1,
+          "lyric": null
+        },
+        {
+          "pitch": "E4",
+          "rest": false,
+          "onset": 8.5,
+          "dur": 0.5,
+          "voice": 2,
+          "lyric": null
+        },
+        {
+          "pitch": "G4",
+          "rest": false,
+          "onset": 8.5,
+          "dur": 0.5,
+          "voice": 2,
+          "lyric": null
+        },
+        {
+          "pitch": "C5",
+          "rest": false,
+          "onset": 8.5,
+          "dur": 0.5,
+          "voice": 2,
+          "lyric": null
+        },
+        {
+          "pitch": "C3",
+          "rest": false,
+          "onset": 8.5,
+          "dur": 0.5,
+          "voice": 3,
+          "lyric": null
+        },
+        {
+          "pitch": "Bb3",
+          "rest": false,
+          "onset": 8.5,
+          "dur": 0.5,
+          "voice": 3,
+          "lyric": null
+        },
+        {
+          "pitch": "C5",
+          "rest": false,
+          "onset": 9.0,
+          "dur": 0.3333333333333333,
+          "voice": 1,
+          "lyric": null
+        },
+        {
+          "pitch": "F4",
+          "rest": false,
+          "onset": 9.0,
+          "dur": 0.5,
+          "voice": 2,
+          "lyric": null
+        },
+        {
+          "pitch": "A4",
+          "rest": false,
+          "onset": 9.0,
+          "dur": 0.5,
+          "voice": 2,
+          "lyric": null
+        },
+        {
+          "pitch": "C5",
+          "rest": false,
+          "onset": 9.0,
+          "dur": 0.5,
+          "voice": 2,
+          "lyric": null
+        },
+        {
+          "pitch": "C3",
+          "rest": false,
+          "onset": 9.0,
+          "dur": 0.5,
+          "voice": 3,
+          "lyric": null
+        },
+        {
+          "pitch": "C4",
+          "rest": false,
+          "onset": 9.0,
+          "dur": 0.5,
+          "voice": 3,
+          "lyric": null
+        },
+        {
+          "pitch": "A4",
+          "rest": false,
+          "onset": 9.333333333333334,
+          "dur": 0.3333333333333333,
+          "voice": 1,
+          "lyric": null
+        },
+        {
+          "pitch": null,
+          "rest": true,
+          "onset": 9.5,
+          "dur": 0.5,
+          "voice": 2,
+          "lyric": null
+        },
+        {
+          "pitch": null,
+          "rest": true,
+          "onset": 9.5,
+          "dur": 0.5,
+          "voice": 3,
+          "lyric": null
+        },
+        {
+          "pitch": "G4",
+          "rest": false,
+          "onset": 9.666666666666666,
+          "dur": 0.3333333333333333,
+          "voice": 1,
+          "lyric": null
+        },
+        {
+          "pitch": "F4",
+          "rest": false,
+          "onset": 10.0,
+          "dur": 0.3333333333333333,
+          "voice": 1,
+          "lyric": null
+        },
+        {
+          "pitch": "B3",
+          "rest": false,
+          "onset": 10.0,
+          "dur": 1.0,
+          "voice": 2,
+          "lyric": null
+        },
+        {
+          "pitch": "F4",
+          "rest": false,
+          "onset": 10.0,
+          "dur": 1.0,
+          "voice": 2,
+          "lyric": null
+        },
+        {
+          "pitch": "A4",
+          "rest": false,
+          "onset": 10.0,
+          "dur": 1.0,
+          "voice": 2,
+          "lyric": null
+        },
+        {
+          "pitch": "G1",
+          "rest": false,
+          "onset": 10.0,
+          "dur": 1.0,
+          "voice": 3,
+          "lyric": null
+        },
+        {
+          "pitch": "G2",
+          "rest": false,
+          "onset": 10.0,
+          "dur": 1.0,
+          "voice": 3,
+          "lyric": null
+        },
+        {
+          "pitch": "G4",
+          "rest": false,
+          "onset": 10.333333333333334,
+          "dur": 0.3333333333333333,
+          "voice": 1,
+          "lyric": null
+        },
+        {
+          "pitch": "F4",
+          "rest": false,
+          "onset": 10.666666666666666,
+          "dur": 0.3333333333333333,
+          "voice": 1,
+          "lyric": null
+        },
+        {
+          "pitch": "D4",
+          "rest": false,
+          "onset": 11.0,
+          "dur": 0.5,
+          "voice": 1,
+          "lyric": null
+        },
+        {
+          "pitch": "B3",
+          "rest": false,
+          "onset": 11.0,
+          "dur": 0.5,
+          "voice": 2,
+          "lyric": null
+        },
+        {
+          "pitch": "F4",
+          "rest": false,
+          "onset": 11.0,
+          "dur": 0.5,
+          "voice": 2,
+          "lyric": null
+        },
+        {
+          "pitch": "G4",
+          "rest": false,
+          "onset": 11.0,
+          "dur": 0.5,
+          "voice": 2,
+          "lyric": null
+        },
+        {
+          "pitch": "G1",
+          "rest": false,
+          "onset": 11.0,
+          "dur": 0.5,
+          "voice": 3,
+          "lyric": null
+        },
+        {
+          "pitch": "G2",
+          "rest": false,
+          "onset": 11.0,
+          "dur": 0.5,
+          "voice": 3,
+          "lyric": null
+        },
+        {
+          "pitch": "B3",
+          "rest": false,
+          "onset": 11.5,
+          "dur": 0.5,
+          "voice": 1,
+          "lyric": null
+        },
+        {
+          "pitch": "B3",
+          "rest": false,
+          "onset": 11.5,
+          "dur": 0.5,
+          "voice": 2,
+          "lyric": null
+        },
+        {
+          "pitch": "F4",
+          "rest": false,
+          "onset": 11.5,
+          "dur": 0.5,
+          "voice": 2,
+          "lyric": null
+        },
+        {
+          "pitch": "G1",
+          "rest": false,
+          "onset": 11.5,
+          "dur": 0.5,
+          "voice": 3,
+          "lyric": null
+        },
+        {
+          "pitch": "G2",
+          "rest": false,
+          "onset": 11.5,
+          "dur": 0.5,
+          "voice": 3,
+          "lyric": null
+        },
+        {
+          "pitch": "F5",
+          "rest": false,
+          "onset": 12.0,
+          "dur": 1.0,
+          "voice": 1,
+          "lyric": null
+        },
+        {
+          "pitch": "B3",
+          "rest": false,
+          "onset": 12.0,
+          "dur": 1.0,
+          "voice": 2,
+          "lyric": null
+        },
+        {
+          "pitch": "F4",
+          "rest": false,
+          "onset": 12.0,
+          "dur": 1.0,
+          "voice": 2,
+          "lyric": null
+        },
+        {
+          "pitch": "C5",
+          "rest": false,
+          "onset": 13.0,
+          "dur": 0.5,
+          "voice": 1,
+          "lyric": null
+        },
+        {
+          "pitch": "A3",
+          "rest": false,
+          "onset": 12.0,
+          "dur": 1.5,
+          "voice": 2,
+          "lyric": null
+        },
+        {
+          "pitch": "C4",
+          "rest": false,
+          "onset": 13.0,
+          "dur": 0.5,
+          "voice": 2,
+          "lyric": null
+        },
+        {
+          "pitch": "C2",
+          "rest": false,
+          "onset": 12.0,
+          "dur": 1.5,
+          "voice": 3,
+          "lyric": null
+        },
+        {
+          "pitch": "C3",
+          "rest": false,
+          "onset": 12.0,
+          "dur": 1.5,
+          "voice": 3,
+          "lyric": null
+        },
+        {
+          "pitch": "F4",
+          "rest": false,
+          "onset": 13.5,
+          "dur": 0.5,
+          "voice": 1,
+          "lyric": null
+        },
+        {
+          "pitch": null,
+          "rest": true,
+          "onset": 13.5,
+          "dur": 0.5,
+          "voice": 2,
+          "lyric": null
+        },
+        {
+          "pitch": "F2",
+          "rest": false,
+          "onset": 13.5,
+          "dur": 0.5,
+          "voice": 3,
+          "lyric": null
+        },
+        {
+          "pitch": "F3",
+          "rest": false,
+          "onset": 13.5,
+          "dur": 0.5,
+          "voice": 3,
+          "lyric": null
+        },
+        {
+          "pitch": "E4",
+          "rest": false,
+          "onset": 14.0,
+          "dur": 1.5,
+          "voice": 1,
+          "lyric": null
+        },
+        {
+          "pitch": null,
+          "rest": true,
+          "onset": 14.0,
+          "dur": 0.5,
+          "voice": 2,
+          "lyric": null
+        },
+        {
+          "pitch": "E2",
+          "rest": false,
+          "onset": 14.0,
+          "dur": 1.5,
+          "voice": 3,
+          "lyric": null
+        },
+        {
+          "pitch": "E3",
+          "rest": false,
+          "onset": 14.0,
+          "dur": 1.5,
+          "voice": 3,
+          "lyric": null
+        },
+        {
+          "pitch": "Bb4",
+          "rest": false,
+          "onset": 14.5,
+          "dur": 0.25,
+          "voice": 2,
+          "lyric": null
+        },
+        {
+          "pitch": "C5",
+          "rest": false,
+          "onset": 14.5,
+          "dur": 0.25,
+          "voice": 2,
+          "lyric": null
+        },
+        {
+          "pitch": "D5",
+          "rest": false,
+          "onset": 14.75,
+          "dur": 0.25,
+          "voice": 2,
+          "lyric": null
+        },
+        {
+          "pitch": "G4",
+          "rest": false,
+          "onset": 15.5,
+          "dur": 1.5,
+          "voice": 1,
+          "lyric": null
+        },
+        {
+          "pitch": "Bb4",
+          "rest": false,
+          "onset": 15.0,
+          "dur": 1.0,
+          "voice": 2,
+          "lyric": null
+        },
+        {
+          "pitch": "C5",
+          "rest": false,
+          "onset": 15.0,
+          "dur": 1.0,
+          "voice": 2,
+          "lyric": null
+        },
+        {
+          "pitch": "G2",
+          "rest": false,
+          "onset": 15.5,
+          "dur": 1.5,
+          "voice": 3,
+          "lyric": null
+        },
+        {
+          "pitch": "G3",
+          "rest": false,
+          "onset": 15.5,
+          "dur": 1.5,
+          "voice": 3,
+          "lyric": null
+        },
+        {
+          "pitch": "Bb4",
+          "rest": false,
+          "onset": 16.0,
+          "dur": 0.25,
+          "voice": 2,
+          "lyric": null
+        },
+        {
+          "pitch": "C5",
+          "rest": false,
+          "onset": 16.0,
+          "dur": 0.25,
+          "voice": 2,
+          "lyric": null
+        },
+        {
+          "pitch": "D5",
+          "rest": false,
+          "onset": 16.25,
+          "dur": 0.25,
+          "voice": 2,
+          "lyric": null
+        },
+        {
+          "pitch": "F4",
+          "rest": false,
+          "onset": 16.0,
+          "dur": 3.0,
+          "voice": 1,
+          "lyric": null
+        },
+        {
+          "pitch": "Bb4",
+          "rest": false,
+          "onset": 16.5,
+          "dur": 1.0,
+          "voice": 2,
+          "lyric": null
+        },
+        {
+          "pitch": "C5",
+          "rest": false,
+          "onset": 16.5,
+          "dur": 1.0,
+          "voice": 2,
+          "lyric": null
+        },
+        {
+          "pitch": "F2",
+          "rest": false,
+          "onset": 16.0,
+          "dur": 0.5,
+          "voice": 3,
+          "lyric": null
+        },
+        {
+          "pitch": "F3",
+          "rest": false,
+          "onset": 16.0,
+          "dur": 0.5,
+          "voice": 3,
+          "lyric": null
+        },
+        {
+          "pitch": "A4",
+          "rest": false,
+          "onset": 16.5,
+          "dur": 0.25,
+          "voice": 2,
+          "lyric": null
+        },
+        {
+          "pitch": "A3",
+          "rest": false,
+          "onset": 16.5,
+          "dur": 0.5,
+          "voice": 3,
+          "lyric": null
+        },
+        {
+          "pitch": "C4",
+          "rest": false,
+          "onset": 16.5,
+          "dur": 0.5,
+          "voice": 3,
+          "lyric": null
+        },
+        {
+          "pitch": "C5",
+          "rest": false,
+          "onset": 16.75,
+          "dur": 0.25,
+          "voice": 2,
+          "lyric": null
+        },
+        {
+          "pitch": "D5",
+          "rest": false,
+          "onset": 17.0,
+          "dur": 0.25,
+          "voice": 2,
+          "lyric": null
+        },
+        {
+          "pitch": "A3",
+          "rest": false,
+          "onset": 17.0,
+          "dur": 0.5,
+          "voice": 3,
+          "lyric": null
+        },
+        {
+          "pitch": "C4",
+          "rest": false,
+          "onset": 17.0,
+          "dur": 0.5,
+          "voice": 3,
+          "lyric": null
+        },
+        {
+          "pitch": "C5",
+          "rest": false,
+          "onset": 17.25,
+          "dur": 0.25,
+          "voice": 2,
+          "lyric": null
+        },
+        {
+          "pitch": "G5",
+          "rest": false,
+          "onset": 17.5,
+          "dur": 0.5,
+          "voice": 2,
+          "lyric": null
+        },
+        {
+          "pitch": "C3",
+          "rest": false,
+          "onset": 17.5,
+          "dur": 0.5,
+          "voice": 3,
+          "lyric": null
+        },
+        {
+          "pitch": "F5",
+          "rest": false,
+          "onset": 18.0,
+          "dur": 0.25,
+          "voice": 2,
+          "lyric": null
+        },
+        {
+          "pitch": "A3",
+          "rest": false,
+          "onset": 18.0,
+          "dur": 0.5,
+          "voice": 3,
+          "lyric": null
+        },
+        {
+          "pitch": "C4",
+          "rest": false,
+          "onset": 18.0,
+          "dur": 0.5,
+          "voice": 3,
+          "lyric": null
+        },
+        {
+          "pitch": "C5",
+          "rest": false,
+          "onset": 18.25,
+          "dur": 0.25,
+          "voice": 2,
+          "lyric": null
+        },
+        {
+          "pitch": "A4",
+          "rest": false,
+          "onset": 18.5,
+          "dur": 0.5,
+          "voice": 2,
+          "lyric": null
+        },
+        {
+          "pitch": "C4",
+          "rest": false,
+          "onset": 18.5,
+          "dur": 0.5,
+          "voice": 3,
+          "lyric": null
+        },
+        {
+          "pitch": null,
+          "rest": true,
+          "onset": 18.0,
+          "dur": 2.0,
+          "voice": 1,
+          "lyric": null
+        },
+        {
+          "pitch": null,
+          "rest": true,
+          "onset": 18.0,
+          "dur": 0.5,
+          "voice": 2,
+          "lyric": null
+        },
+        {
+          "pitch": null,
+          "rest": true,
+          "onset": 18.0,
+          "dur": 0.5,
+          "voice": 3,
+          "lyric": null
+        },
+        {
+          "pitch": "Bb3",
+          "rest": false,
+          "onset": 18.0,
+          "dur": 1.5,
+          "voice": 4,
+          "lyric": null
+        },
+        {
+          "pitch": "C5",
+          "rest": false,
+          "onset": 18.5,
+          "dur": 0.25,
+          "voice": 2,
+          "lyric": null
+        },
+        {
+          "pitch": "C4",
+          "rest": false,
+          "onset": 18.5,
+          "dur": 0.5,
+          "voice": 3,
+          "lyric": null
+        },
+        {
+          "pitch": "E4",
+          "rest": false,
+          "onset": 18.5,
+          "dur": 0.5,
+          "voice": 3,
+          "lyric": null
+        },
+        {
+          "pitch": "D5",
+          "rest": false,
+          "onset": 18.75,
+          "dur": 0.25,
+          "voice": 2,
+          "lyric": null
+        },
+        {
+          "pitch": "E5",
+          "rest": false,
+          "onset": 19.0,
+          "dur": 0.25,
+          "voice": 2,
+          "lyric": null
+        },
+        {
+          "pitch": "C4",
+          "rest": false,
+          "onset": 19.0,
+          "dur": 0.5,
+          "voice": 3,
+          "lyric": null
+        },
+        {
+          "pitch": "E4",
+          "rest": false,
+          "onset": 19.0,
+          "dur": 0.5,
+          "voice": 3,
+          "lyric": null
+        },
+        {
+          "pitch": "D5",
+          "rest": false,
+          "onset": 19.25,
+          "dur": 0.25,
+          "voice": 2,
+          "lyric": null
+        },
+        {
+          "pitch": "A5",
+          "rest": false,
+          "onset": 19.5,
+          "dur": 0.5,
+          "voice": 2,
+          "lyric": null
+        },
+        {
+          "pitch": null,
+          "rest": true,
+          "onset": 19.5,
+          "dur": 0.5,
+          "voice": 3,
+          "lyric": null
+        },
+        {
+          "pitch": "D4",
+          "rest": false,
+          "onset": 19.5,
+          "dur": 1.5,
+          "voice": 4,
+          "lyric": null
+        },
+        {
+          "pitch": "G5",
+          "rest": false,
+          "onset": 20.0,
+          "dur": 0.25,
+          "voice": 2,
+          "lyric": null
+        },
+        {
+          "pitch": "E4",
+          "rest": false,
+          "onset": 20.0,
+          "dur": 0.5,
+          "voice": 3,
+          "lyric": null
+        },
+        {
+          "pitch": "Bb4",
+          "rest": false,
+          "onset": 20.0,
+          "dur": 0.5,
+          "voice": 3,
+          "lyric": null
+        },
+        {
+          "pitch": "E5",
+          "rest": false,
+          "onset": 20.25,
+          "dur": 0.25,
+          "voice": 2,
+          "lyric": null
+        },
+        {
+          "pitch": "C5",
+          "rest": false,
+          "onset": 20.5,
+          "dur": 0.5,
+          "voice": 2,
+          "lyric": null
+        },
+        {
+          "pitch": "E4",
+          "rest": false,
+          "onset": 20.5,
+          "dur": 0.5,
+          "voice": 3,
+          "lyric": null
+        },
+        {
+          "pitch": "Bb4",
+          "rest": false,
+          "onset": 20.5,
+          "dur": 0.5,
+          "voice": 3,
+          "lyric": null
+        },
+        {
+          "pitch": null,
+          "rest": true,
+          "onset": 20.0,
+          "dur": 2.0,
+          "voice": 1,
+          "lyric": null
+        },
+        {
+          "pitch": null,
+          "rest": true,
+          "onset": 20.0,
+          "dur": 0.5,
+          "voice": 2,
+          "lyric": null
+        },
+        {
+          "pitch": null,
+          "rest": true,
+          "onset": 20.0,
+          "dur": 0.5,
+          "voice": 3,
+          "lyric": null
+        },
+        {
+          "pitch": "C5",
+          "rest": false,
+          "onset": 20.5,
+          "dur": 0.25,
+          "voice": 2,
+          "lyric": null
+        },
+        {
+          "pitch": "F4",
+          "rest": false,
+          "onset": 20.5,
+          "dur": 0.5,
+          "voice": 3,
+          "lyric": null
+        },
+        {
+          "pitch": "A4",
+          "rest": false,
+          "onset": 20.5,
+          "dur": 0.5,
+          "voice": 3,
+          "lyric": null
+        },
+        {
+          "pitch": "F5",
+          "rest": false,
+          "onset": 20.75,
+          "dur": 0.25,
+          "voice": 2,
+          "lyric": null
+        },
+        {
+          "pitch": "Bb5",
+          "rest": false,
+          "onset": 21.0,
+          "dur": 0.25,
+          "voice": 2,
+          "lyric": null
+        },
+        {
+          "pitch": "F4",
+          "rest": false,
+          "onset": 21.0,
+          "dur": 0.5,
+          "voice": 3,
+          "lyric": null
+        },
+        {
+          "pitch": "A4",
+          "rest": false,
+          "onset": 21.0,
+          "dur": 0.5,
+          "voice": 3,
+          "lyric": null
+        },
+        {
+          "pitch": "A5",
+          "rest": false,
+          "onset": 21.25,
+          "dur": 0.25,
+          "voice": 2,
+          "lyric": null
+        },
+        {
+          "pitch": "D6",
+          "rest": false,
+          "onset": 21.5,
+          "dur": 0.5,
+          "voice": 2,
+          "lyric": null
+        },
+        {
+          "pitch": null,
+          "rest": true,
+          "onset": 21.5,
+          "dur": 0.5,
+          "voice": 3,
+          "lyric": null
+        },
+        {
+          "pitch": null,
+          "rest": true,
+          "onset": 21.0,
+          "dur": 0.5,
+          "voice": 4,
+          "lyric": null
+        },
+        {
+          "pitch": "C4",
+          "rest": false,
+          "onset": 20.0,
+          "dur": 1.5,
+          "voice": 4,
+          "lyric": null
+        },
+        {
+          "pitch": "C6",
+          "rest": false,
+          "onset": 22.0,
+          "dur": 0.25,
+          "voice": 2,
+          "lyric": null
+        },
+        {
+          "pitch": "F4",
+          "rest": false,
+          "onset": 22.0,
+          "dur": 0.5,
+          "voice": 3,
+          "lyric": null
+        },
+        {
+          "pitch": "A4",
+          "rest": false,
+          "onset": 22.0,
+          "dur": 0.5,
+          "voice": 3,
+          "lyric": null
+        },
+        {
+          "pitch": null,
+          "rest": true,
+          "onset": 22.0,
+          "dur": 0.5,
+          "voice": 4,
+          "lyric": null
+        },
+        {
+          "pitch": "A5",
+          "rest": false,
+          "onset": 22.25,
+          "dur": 0.25,
+          "voice": 2,
+          "lyric": null
+        },
+        {
+          "pitch": "G5",
+          "rest": false,
+          "onset": 22.5,
+          "dur": 0.5,
+          "voice": 2,
+          "lyric": null
+        },
+        {
+          "pitch": null,
+          "rest": true,
+          "onset": 22.5,
+          "dur": 0.5,
+          "voice": 3,
+          "lyric": null
+        },
+        {
+          "pitch": "Bb4",
+          "rest": false,
+          "onset": 22.5,
+          "dur": 0.5,
+          "voice": 4,
+          "lyric": null
+        },
+        {
+          "pitch": null,
+          "rest": true,
+          "onset": 22.0,
+          "dur": 2.0,
+          "voice": 1,
+          "lyric": null
+        },
+        {
+          "pitch": "F5",
+          "rest": false,
+          "onset": 22.0,
+          "dur": 0.25,
+          "voice": 2,
+          "lyric": null
+        },
+        {
+          "pitch": null,
+          "rest": true,
+          "onset": 22.0,
+          "dur": 0.5,
+          "voice": 3,
+          "lyric": null
+        },
+        {
+          "pitch": "A4",
+          "rest": false,
+          "onset": 22.0,
+          "dur": 1.5,
+          "voice": 4,
+          "lyric": null
+        },
+        {
+          "pitch": "G5",
+          "rest": false,
+          "onset": 22.25,
+          "dur": 0.25,
+          "voice": 2,
+          "lyric": null
+        },
+        {
+          "pitch": "A5",
+          "rest": false,
+          "onset": 22.5,
+          "dur": 0.25,
+          "voice": 2,
+          "lyric": null
+        },
+        {
+          "pitch": "Eb5",
+          "rest": false,
+          "onset": 22.5,
+          "dur": 0.5,
+          "voice": 3,
+          "lyric": null
+        },
+        {
+          "pitch": "F5",
+          "rest": false,
+          "onset": 22.5,
+          "dur": 0.5,
+          "voice": 3,
+          "lyric": null
+        },
+        {
+          "pitch": "Bb5",
+          "rest": false,
+          "onset": 22.75,
+          "dur": 0.25,
+          "voice": 2,
+          "lyric": null
+        },
+        {
+          "pitch": "C6",
+          "rest": false,
+          "onset": 23.0,
+          "dur": 0.25,
+          "voice": 2,
+          "lyric": null
+        },
+        {
+          "pitch": "Eb5",
+          "rest": false,
+          "onset": 23.0,
+          "dur": 0.5,
+          "voice": 3,
+          "lyric": null
+        },
+        {
+          "pitch": "F5",
+          "rest": false,
+          "onset": 23.0,
+          "dur": 0.5,
+          "voice": 3,
+          "lyric": null
+        },
+        {
+          "pitch": "D6",
+          "rest": false,
+          "onset": 23.25,
+          "dur": 0.25,
+          "voice": 2,
+          "lyric": null
+        },
+        {
+          "pitch": "Eb6",
+          "rest": false,
+          "onset": 23.5,
+          "dur": 0.25,
+          "voice": 2,
+          "lyric": null
+        },
+        {
+          "pitch": null,
+          "rest": true,
+          "onset": 23.5,
+          "dur": 0.5,
+          "voice": 3,
+          "lyric": null
+        },
+        {
+          "pitch": "C5",
+          "rest": false,
+          "onset": 23.5,
+          "dur": 1.5,
+          "voice": 4,
+          "lyric": null
+        },
+        {
+          "pitch": "D6",
+          "rest": false,
+          "onset": 23.75,
+          "dur": 0.25,
+          "voice": 2,
+          "lyric": null
+        },
+        {
+          "pitch": "Eb6",
+          "rest": false,
+          "onset": 24.0,
+          "dur": 0.25,
+          "voice": 2,
+          "lyric": null
+        },
+        {
+          "pitch": "Eb5",
+          "rest": false,
+          "onset": 24.0,
+          "dur": 0.5,
+          "voice": 3,
+          "lyric": null
+        },
+        {
+          "pitch": "F5",
+          "rest": false,
+          "onset": 24.0,
+          "dur": 0.5,
+          "voice": 3,
+          "lyric": null
+        },
+        {
+          "pitch": "C6",
+          "rest": false,
+          "onset": 24.25,
+          "dur": 0.25,
+          "voice": 2,
+          "lyric": null
+        },
+        {
+          "pitch": "A5",
+          "rest": false,
+          "onset": 24.5,
+          "dur": 0.25,
+          "voice": 2,
+          "lyric": null
+        },
+        {
+          "pitch": "Eb5",
+          "rest": false,
+          "onset": 24.5,
+          "dur": 0.5,
+          "voice": 3,
+          "lyric": null
+        },
+        {
+          "pitch": "F5",
+          "rest": false,
+          "onset": 24.5,
+          "dur": 0.5,
+          "voice": 3,
+          "lyric": null
+        },
+        {
+          "pitch": "C6",
+          "rest": false,
+          "onset": 24.75,
+          "dur": 0.25,
+          "voice": 2,
+          "lyric": null
+        },
+        {
+          "pitch": null,
+          "rest": true,
+          "onset": 24.0,
+          "dur": 2.0,
+          "voice": 1,
+          "lyric": null
+        },
+        {
+          "pitch": "Bb5",
+          "rest": false,
+          "onset": 24.0,
+          "dur": 0.25,
+          "voice": 2,
+          "lyric": null
+        },
+        {
+          "pitch": null,
+          "rest": true,
+          "onset": 24.0,
+          "dur": 0.5,
+          "voice": 3,
+          "lyric": null
+        },
+        {
+          "pitch": "Bb4",
+          "rest": false,
+          "onset": 24.0,
+          "dur": 1.5,
+          "voice": 4,
+          "lyric": null
+        },
+        {
+          "pitch": "F6",
+          "rest": false,
+          "onset": 24.25,
+          "dur": 0.25,
+          "voice": 2,
+          "lyric": null
+        },
+        {
+          "pitch": "D6",
+          "rest": false,
+          "onset": 24.5,
+          "dur": 0.25,
+          "voice": 2,
+          "lyric": null
+        },
+        {
+          "pitch": "D5",
+          "rest": false,
+          "onset": 24.5,
+          "dur": 0.5,
+          "voice": 3,
+          "lyric": null
+        },
+        {
+          "pitch": "F5",
+          "rest": false,
+          "onset": 24.5,
+          "dur": 0.5,
+          "voice": 3,
+          "lyric": null
+        },
+        {
+          "pitch": "Bb5",
+          "rest": false,
+          "onset": 24.75,
+          "dur": 0.25,
+          "voice": 2,
+          "lyric": null
+        },
+        {
+          "pitch": "F5",
+          "rest": false,
+          "onset": 25.0,
+          "dur": 0.25,
+          "voice": 2,
+          "lyric": null
+        },
+        {
+          "pitch": null,
+          "rest": true,
+          "onset": 25.0,
+          "dur": 0.5,
+          "voice": 3,
+          "lyric": null
+        },
+        {
+          "pitch": "D5",
+          "rest": false,
+          "onset": 25.25,
+          "dur": 0.25,
+          "voice": 2,
+          "lyric": null
+        },
+        {
+          "pitch": "Bb4",
+          "rest": false,
+          "onset": 25.5,
+          "dur": 0.5,
+          "voice": 2,
+          "lyric": null
+        },
+        {
+          "pitch": "G3",
+          "rest": false,
+          "onset": 25.5,
+          "dur": 0.5,
+          "voice": 3,
+          "lyric": null
+        },
+        {
+          "pitch": "D5",
+          "rest": false,
+          "onset": 26.0,
+          "dur": 0.5,
+          "voice": 2,
+          "lyric": null
+        },
+        {
+          "pitch": "F#3",
+          "rest": false,
+          "onset": 26.0,
+          "dur": 0.5,
+          "voice": 3,
+          "lyric": null
+        },
+        {
+          "pitch": "F5",
+          "rest": false,
+          "onset": 26.5,
+          "dur": 0.5,
+          "voice": 2,
+          "lyric": null
+        },
+        {
+          "pitch": "F3",
+          "rest": false,
+          "onset": 26.5,
+          "dur": 0.5,
+          "voice": 3,
+          "lyric": null
+        },
+        {
+          "pitch": null,
+          "rest": true,
+          "onset": 26.0,
+          "dur": 2.0,
+          "voice": 1,
+          "lyric": null
+        },
+        {
+          "pitch": "C5",
+          "rest": false,
+          "onset": 26.0,
+          "dur": 0.25,
+          "voice": 2,
+          "lyric": null
+        },
+        {
+          "pitch": null,
+          "rest": true,
+          "onset": 26.0,
+          "dur": 0.5,
+          "voice": 3,
+          "lyric": null
+        },
+        {
+          "pitch": "E3",
+          "rest": false,
+          "onset": 26.0,
+          "dur": 1.5,
+          "voice": 4,
+          "lyric": null
+        },
+        {
+          "pitch": "D5",
+          "rest": false,
+          "onset": 26.25,
+          "dur": 0.25,
+          "voice": 2,
+          "lyric": null
+        },
+        {
+          "pitch": "E5",
+          "rest": false,
+          "onset": 26.5,
+          "dur": 0.25,
+          "voice": 2,
+          "lyric": null
+        },
+        {
+          "pitch": "Bb3",
+          "rest": false,
+          "onset": 26.5,
+          "dur": 0.5,
+          "voice": 3,
+          "lyric": null
+        },
+        {
+          "pitch": "C4",
+          "rest": false,
+          "onset": 26.5,
+          "dur": 0.5,
+          "voice": 3,
+          "lyric": null
+        },
+        {
+          "pitch": "F5",
+          "rest": false,
+          "onset": 26.75,
+          "dur": 0.25,
+          "voice": 2,
+          "lyric": null
+        },
+        {
+          "pitch": "G5",
+          "rest": false,
+          "onset": 27.0,
+          "dur": 0.25,
+          "voice": 2,
+          "lyric": null
+        },
+        {
+          "pitch": "Bb3",
+          "rest": false,
+          "onset": 27.0,
+          "dur": 0.5,
+          "voice": 3,
+          "lyric": null
+        },
+        {
+          "pitch": "C4",
+          "rest": false,
+          "onset": 27.0,
+          "dur": 0.5,
+          "voice": 3,
+          "lyric": null
+        },
+        {
+          "pitch": "A5",
+          "rest": false,
+          "onset": 27.25,
+          "dur": 0.25,
+          "voice": 2,
+          "lyric": null
+        },
+        {
+          "pitch": "Bb5",
+          "rest": false,
+          "onset": 27.5,
+          "dur": 0.25,
+          "voice": 2,
+          "lyric": null
+        },
+        {
+          "pitch": null,
+          "rest": true,
+          "onset": 27.5,
+          "dur": 0.5,
+          "voice": 3,
+          "lyric": null
+        },
+        {
+          "pitch": "G3",
+          "rest": false,
+          "onset": 27.5,
+          "dur": 1.5,
+          "voice": 4,
+          "lyric": null
+        },
+        {
+          "pitch": "A5",
+          "rest": false,
+          "onset": 27.75,
+          "dur": 0.25,
+          "voice": 2,
+          "lyric": null
+        },
+        {
+          "pitch": "Bb5",
+          "rest": false,
+          "onset": 28.0,
+          "dur": 0.25,
+          "voice": 2,
+          "lyric": null
+        },
+        {
+          "pitch": "Bb3",
+          "rest": false,
+          "onset": 28.0,
+          "dur": 0.5,
+          "voice": 3,
+          "lyric": null
+        },
+        {
+          "pitch": "C4",
+          "rest": false,
+          "onset": 28.0,
+          "dur": 0.5,
+          "voice": 3,
+          "lyric": null
+        },
+        {
+          "pitch": "G5",
+          "rest": false,
+          "onset": 28.25,
+          "dur": 0.25,
+          "voice": 2,
+          "lyric": null
+        },
+        {
+          "pitch": "E5",
+          "rest": false,
+          "onset": 28.5,
+          "dur": 0.25,
+          "voice": 2,
+          "lyric": null
+        },
+        {
+          "pitch": "Bb3",
+          "rest": false,
+          "onset": 28.5,
+          "dur": 0.5,
+          "voice": 3,
+          "lyric": null
+        },
+        {
+          "pitch": "C4",
+          "rest": false,
+          "onset": 28.5,
+          "dur": 0.5,
+          "voice": 3,
+          "lyric": null
+        },
+        {
+          "pitch": "G5",
+          "rest": false,
+          "onset": 28.75,
+          "dur": 0.25,
+          "voice": 2,
+          "lyric": null
+        },
+        {
+          "pitch": null,
+          "rest": true,
+          "onset": 28.0,
+          "dur": 1.0,
+          "voice": 1,
+          "lyric": null
+        },
+        {
+          "pitch": "F5",
+          "rest": false,
+          "onset": 28.0,
+          "dur": 0.25,
+          "voice": 2,
+          "lyric": null
+        },
+        {
+          "pitch": "F3",
+          "rest": false,
+          "onset": 28.0,
+          "dur": 0.5,
+          "voice": 3,
+          "lyric": null
+        },
+        {
+          "pitch": "C6",
+          "rest": false,
+          "onset": 28.25,
+          "dur": 0.25,
+          "voice": 2,
+          "lyric": null
+        },
+        {
+          "pitch": "A5",
+          "rest": false,
+          "onset": 28.5,
+          "dur": 0.25,
+          "voice": 2,
+          "lyric": null
+        },
+        {
+          "pitch": "C3",
+          "rest": false,
+          "onset": 28.5,
+          "dur": 0.5,
+          "voice": 3,
+          "lyric": null
+        },
+        {
+          "pitch": "F5",
+          "rest": false,
+          "onset": 28.75,
+          "dur": 0.25,
+          "voice": 2,
+          "lyric": null
+        },
+        {
+          "pitch": null,
+          "rest": true,
+          "onset": 29.0,
+          "dur": 0.5,
+          "voice": 1,
+          "lyric": null
+        },
+        {
+          "pitch": "C5",
+          "rest": false,
+          "onset": 29.0,
+          "dur": 0.25,
+          "voice": 2,
+          "lyric": null
+        },
+        {
+          "pitch": "A2",
+          "rest": false,
+          "onset": 29.0,
+          "dur": 0.5,
+          "voice": 3,
+          "lyric": null
+        },
+        {
+          "pitch": "A4",
+          "rest": false,
+          "onset": 29.25,
+          "dur": 0.25,
+          "voice": 2,
+          "lyric": null
+        },
+        {
+          "pitch": null,
+          "rest": true,
+          "onset": 29.5,
+          "dur": 0.75,
+          "voice": 1,
+          "lyric": null
+        },
+        {
+          "pitch": "F4",
+          "rest": false,
+          "onset": 29.5,
+          "dur": 0.5,
+          "voice": 2,
+          "lyric": null
+        },
+        {
+          "pitch": "F2",
+          "rest": false,
+          "onset": 29.5,
+          "dur": 0.5,
+          "voice": 3,
+          "lyric": null
+        },
+        {
+          "pitch": null,
+          "rest": true,
+          "onset": 30.0,
+          "dur": 0.5,
+          "voice": 2,
+          "lyric": null
+        },
+        {
+          "pitch": null,
+          "rest": true,
+          "onset": 30.0,
+          "dur": 0.5,
+          "voice": 3,
+          "lyric": null
+        },
+        {
+          "pitch": null,
+          "rest": true,
+          "onset": 30.25,
+          "dur": 0.5,
+          "voice": 1,
+          "lyric": null
+        },
+        {
+          "pitch": null,
+          "rest": true,
+          "onset": 30.5,
+          "dur": 0.5,
+          "voice": 2,
+          "lyric": null
+        },
+        {
+          "pitch": null,
+          "rest": true,
+          "onset": 30.5,
+          "dur": 0.5,
+          "voice": 3,
+          "lyric": null
+        },
+        {
+          "pitch": "A4",
+          "rest": false,
+          "onset": 30.75,
+          "dur": 0.25,
+          "voice": 1,
+          "lyric": null
+        },
+        {
+          "pitch": "F4",
+          "rest": false,
+          "onset": 30.0,
+          "dur": 0.5,
+          "voice": 1,
+          "lyric": null
+        },
+        {
+          "pitch": "A4",
+          "rest": false,
+          "onset": 30.0,
+          "dur": 1.0,
+          "voice": 2,
+          "lyric": null
+        },
+        {
+          "pitch": "C5",
+          "rest": false,
+          "onset": 30.0,
+          "dur": 1.0,
+          "voice": 2,
+          "lyric": null
+        },
+        {
+          "pitch": "F5",
+          "rest": false,
+          "onset": 30.0,
+          "dur": 1.0,
+          "voice": 2,
+          "lyric": null
+        },
+        {
+          "pitch": null,
+          "rest": true,
+          "onset": 30.0,
+          "dur": 2.0,
+          "voice": 3,
+          "lyric": null
+        },
+        {
+          "pitch": "A4",
+          "rest": false,
+          "onset": 30.5,
+          "dur": 0.5,
+          "voice": 1,
+          "lyric": null
+        },
+        {
+          "pitch": "F4",
+          "rest": false,
+          "onset": 31.0,
+          "dur": 0.75,
+          "voice": 1,
+          "lyric": null
+        },
+        {
+          "pitch": "F4",
+          "rest": false,
+          "onset": 31.0,
+          "dur": 1.0,
+          "voice": 2,
+          "lyric": null
+        },
+        {
+          "pitch": "A4",
+          "rest": false,
+          "onset": 31.0,
+          "dur": 1.0,
+          "voice": 2,
+          "lyric": null
+        },
+        {
+          "pitch": "C5",
+          "rest": false,
+          "onset": 31.0,
+          "dur": 1.0,
+          "voice": 2,
+          "lyric": null
+        },
+        {
+          "pitch": "A4",
+          "rest": false,
+          "onset": 31.75,
+          "dur": 0.25,
+          "voice": 1,
+          "lyric": null
+        },
+        {
+          "pitch": "G4",
+          "rest": false,
+          "onset": 32.0,
+          "dur": 0.5,
+          "voice": 1,
+          "lyric": null
+        },
+        {
+          "pitch": "G4",
+          "rest": false,
+          "onset": 32.0,
+          "dur": 1.0,
+          "voice": 2,
+          "lyric": null
+        },
+        {
+          "pitch": "Bb4",
+          "rest": false,
+          "onset": 32.0,
+          "dur": 1.0,
+          "voice": 2,
+          "lyric": null
+        },
+        {
+          "pitch": "C5",
+          "rest": false,
+          "onset": 32.0,
+          "dur": 1.0,
+          "voice": 2,
+          "lyric": null
+        },
+        {
+          "pitch": "F5",
+          "rest": false,
+          "onset": 32.0,
+          "dur": 1.0,
+          "voice": 2,
+          "lyric": null
+        },
+        {
+          "pitch": null,
+          "rest": true,
+          "onset": 32.0,
+          "dur": 2.0,
+          "voice": 3,
+          "lyric": null
+        },
+        {
+          "pitch": "A4",
+          "rest": false,
+          "onset": 32.5,
+          "dur": 0.5,
+          "voice": 1,
+          "lyric": null
+        },
+        {
+          "pitch": "G4",
+          "rest": false,
+          "onset": 33.0,
+          "dur": 0.75,
+          "voice": 1,
+          "lyric": null
+        },
+        {
+          "pitch": "F4",
+          "rest": false,
+          "onset": 33.0,
+          "dur": 1.0,
+          "voice": 2,
+          "lyric": null
+        },
+        {
+          "pitch": "G4",
+          "rest": false,
+          "onset": 33.0,
+          "dur": 1.0,
+          "voice": 2,
+          "lyric": null
+        },
+        {
+          "pitch": "Bb4",
+          "rest": false,
+          "onset": 33.0,
+          "dur": 1.0,
+          "voice": 2,
+          "lyric": null
+        },
+        {
+          "pitch": "C5",
+          "rest": false,
+          "onset": 33.0,
+          "dur": 1.0,
+          "voice": 2,
+          "lyric": null
+        },
+        {
+          "pitch": "A4",
+          "rest": false,
+          "onset": 33.75,
+          "dur": 0.25,
+          "voice": 1,
+          "lyric": null
+        },
+        {
+          "pitch": "F4",
+          "rest": false,
+          "onset": 34.0,
+          "dur": 0.3333333333333333,
+          "voice": 1,
+          "lyric": null
+        },
+        {
+          "pitch": "A4",
+          "rest": false,
+          "onset": 34.0,
+          "dur": 1.0,
+          "voice": 2,
+          "lyric": null
+        },
+        {
+          "pitch": "C5",
+          "rest": false,
+          "onset": 34.0,
+          "dur": 1.0,
+          "voice": 2,
+          "lyric": null
+        },
+        {
+          "pitch": "F5",
+          "rest": false,
+          "onset": 34.0,
+          "dur": 1.0,
+          "voice": 2,
+          "lyric": null
+        },
+        {
+          "pitch": null,
+          "rest": true,
+          "onset": 34.0,
+          "dur": 2.0,
+          "voice": 3,
+          "lyric": null
+        },
+        {
+          "pitch": "G4",
+          "rest": false,
+          "onset": 34.333333333333336,
+          "dur": 0.3333333333333333,
+          "voice": 1,
+          "lyric": null
+        },
+        {
+          "pitch": "A4",
+          "rest": false,
+          "onset": 34.666666666666664,
+          "dur": 0.3333333333333333,
+          "voice": 1,
+          "lyric": null
+        },
+        {
+          "pitch": "F4",
+          "rest": false,
+          "onset": 35.0,
+          "dur": 0.3333333333333333,
+          "voice": 1,
+          "lyric": null
+        },
+        {
+          "pitch": "F4",
+          "rest": false,
+          "onset": 35.0,
+          "dur": 1.0,
+          "voice": 2,
+          "lyric": null
+        },
+        {
+          "pitch": "A4",
+          "rest": false,
+          "onset": 35.0,
+          "dur": 1.0,
+          "voice": 2,
+          "lyric": null
+        },
+        {
+          "pitch": "C5",
+          "rest": false,
+          "onset": 35.0,
+          "dur": 1.0,
+          "voice": 2,
+          "lyric": null
+        },
+        {
+          "pitch": "G4",
+          "rest": false,
+          "onset": 35.333333333333336,
+          "dur": 0.3333333333333333,
+          "voice": 1,
+          "lyric": null
+        },
+        {
+          "pitch": "A4",
+          "rest": false,
+          "onset": 35.666666666666664,
+          "dur": 0.3333333333333333,
+          "voice": 1,
+          "lyric": null
+        }
+      ]
+    }
+  ],
+  "notes": [],
+  "part_name": null
+}

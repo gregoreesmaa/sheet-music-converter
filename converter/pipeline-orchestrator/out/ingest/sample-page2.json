@@ -1,0 +1,8 @@
+{
+  "page": "sample-page2",
+  "source": "converter/pipeline-orchestrator\\samples\\sample-page2.png",
+  "bytes": 70,
+  "sha": "fnv1a:cb211be714f58652",
+  "format": "png",
+  "seed": 20261022
+}

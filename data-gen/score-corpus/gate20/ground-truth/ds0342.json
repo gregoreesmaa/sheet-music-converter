@@ -1,0 +1,15 @@
+{
+  "source_file": "ds0342.mscx",
+  "format": "mscx",
+  "renderer": "musescore-batch",
+  "font": null,
+  "text_font": null,
+  "image": "ds0342.png",
+  "pages": ["ds0342-1.png", "ds0342-2.png", "ds0342-3.png"],
+  "musicxml": "ds0342.musicxml",
+  "image_width": 1000,
+  "image_height": 700,
+  "note_count": 366,
+  "symbols": [],
+  "warnings": []
+}

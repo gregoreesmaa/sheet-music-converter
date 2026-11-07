@@ -1,0 +1,165 @@
+{
+  "input": "p032.png",
+  "model": "classical",
+  "width": 2004,
+  "height": 1620,
+  "threshold": 140,
+  "min_fill": 0.1,
+  "staff_space_px": 9.0,
+  "systems": [
+    {
+      "id": 0,
+      "bbox": [
+        0,
+        17,
+        2004,
+        77
+      ],
+      "staves": [
+        {
+          "id": 0,
+          "bbox": [
+            0,
+            17,
+            2004,
+            49
+          ],
+          "lines": [
+            19,
+            23,
+            31,
+            39,
+            46
+          ],
+          "confidence": 1.0,
+          "complete": true
+        },
+        {
+          "id": 1,
+          "bbox": [
+            0,
+            49,
+            2004,
+            77
+          ],
+          "lines": [
+            51,
+            60,
+            69,
+            74
+          ],
+          "confidence": 0.6,
+          "complete": false
+        }
+      ]
+    },
+    {
+      "id": 1,
+      "bbox": [
+        0,
+        502,
+        1999,
+        576
+      ],
+      "staves": [
+        {
+          "id": 0,
+          "bbox": [
+            0,
+            502,
+            1957,
+            535
+          ],
+          "lines": [
+            504,
+            514,
+            520,
+            528,
+            532
+          ],
+          "confidence": 0.14,
+          "complete": true
+        },
+        {
+          "id": 1,
+          "bbox": [
+            0,
+            537,
+            1999,
+            576
+          ],
+          "lines": [
+            539,
+            545,
+            551,
+            566,
+            573
+          ],
+          "confidence": 0.14,
+          "complete": true
+        }
+      ]
+    },
+    {
+      "id": 2,
+      "bbox": [
+        0,
+        965,
+        1948,
+        993
+      ],
+      "staves": [
+        {
+          "id": 0,
+          "bbox": [
+            0,
+            965,
+            1948,
+            993
+          ],
+          "lines": [
+            967,
+            978,
+            990
+          ],
+          "confidence": 0.078,
+          "complete": false
+        }
+      ]
+    },
+    {
+      "id": 3,
+      "bbox": [
+        0,
+        1065,
+        2004,
+        1117
+      ],
+      "staves": [
+        {
+          "id": 0,
+          "bbox": [
+            0,
+            1065,
+            2004,
+            1117
+          ],
+          "lines": [
+            1067,
+            1078,
+            1091,
+            1101,
+            1114
+          ],
+          "confidence": 0.13,
+          "complete": true
+        }
+      ]
+    }
+  ],
+  "counts": {
+    "lines": 35,
+    "staves": 6,
+    "systems": 4
+  }
+}

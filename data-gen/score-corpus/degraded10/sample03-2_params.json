@@ -1,0 +1,192 @@
+{
+  "input": "sample03-2.png",
+  "output": "sample03-2_degraded.jpg",
+  "file_seed": 13064056694810536069,
+  "strength": 0.6,
+  "backend": "cpu",
+  "width": 1996,
+  "height": 2728,
+  "paper_grain_sigma": 2.4519436,
+  "paper_speckle_prob": 0.0009948509,
+  "curl_side": "bottom",
+  "curl_px": 88.81733,
+  "curl_shade": 0.12545598,
+  "perspective_max_frac": 0.042000003,
+  "corner_offsets": [
+    [
+      -9.92,
+      -9.92
+    ],
+    [
+      9.92,
+      119.20367
+    ],
+    [
+      -62.491043,
+      -27.698048
+    ],
+    [
+      21.32562,
+      -94.96964
+    ]
+  ],
+  "warp_fit_scale": 0.13600412,
+  "warp_out_px": 9.92,
+  "rotation_deg": -1.0569248,
+  "dist_k1": -0.00048058826,
+  "dist_k2": -0.00017929105,
+  "dist_fit_scale": 0.0074650324,
+  "focus_mode": "uniform",
+  "focus_y": 0.53497726,
+  "focus_h": 0.29248708,
+  "tilt_sigma": 1.7445773,
+  "blur_sigma": 1.3783307,
+  "glare_center": [
+    1491.6566,
+    3362.406
+  ],
+  "glare_radius": 588.3742,
+  "glare_alpha": 0.3415026,
+  "shadow_angle_deg": 273.78708,
+  "shadow_strength": 0.22136895,
+  "vignette_strength": 0.14261511,
+  "ca_px": 0.17711131,
+  "ink": {
+    "enabled": true,
+    "fade_amount": 0.24257366,
+    "blotches": [
+      [
+        0.26341885,
+        0.8332934,
+        0.15265912,
+        0.8119681
+      ],
+      [
+        0.20123887,
+        0.6576578,
+        0.13949287,
+        0.9377763
+      ],
+      [
+        0.7703548,
+        0.6530824,
+        0.1345423,
+        0.9164432
+      ]
+    ],
+    "dropout_clusters": 1098,
+    "dropout_radius": 1.5446346,
+    "gap_attempts": 58,
+    "gap_max_len": 12,
+    "ghost_alpha": 0.076123215,
+    "ghost_radius": 1,
+    "toner_amp": 0.10151548,
+    "toner_fx": 2.9687047,
+    "toner_fy": 1.9458807,
+    "toner_phase": 3.6343555,
+    "brown_amount": 0.37378672
+  },
+  "paper": {
+    "enabled": true,
+    "yellowing": 0.7326184,
+    "mottle": 0.29931885,
+    "edge": 0.23704499,
+    "foxing_spots": 433,
+    "foxing_amount": 0.7925389,
+    "fiber_strokes": 84,
+    "fiber_amount": 0.5316938,
+    "cockle": 0.24532068,
+    "water_present": false,
+    "water_x": 0.07701868,
+    "water_y": 0.83550084,
+    "water_radius": 0.3311386,
+    "water_amount": 0.3605441
+  },
+  "wear": {
+    "enabled": true,
+    "heavy_zones": [
+      [
+        0.38102764,
+        0.20267326,
+        0.23074201,
+        0.5404438
+      ],
+      [
+        0.24745286,
+        0.95620465,
+        0.16268869,
+        0.6107284
+      ],
+      [
+        0.38691205,
+        0.9135836,
+        0.22223617,
+        0.9375483
+      ]
+    ],
+    "heavy_lift": 0.5164508,
+    "flake_clusters": 537,
+    "band_period": 18.525932,
+    "band_amp": 0.022201844,
+    "streaks": 0,
+    "toner_bands": 0,
+    "misreg": [
+      0,
+      0
+    ],
+    "eraser_count": 2,
+    "stain_water": false,
+    "stain_oil": false
+  },
+  "capture": {
+    "enabled": true,
+    "motion_angle_deg": 88.59669,
+    "motion_radius": 2,
+    "fingerprint_edge": 2,
+    "fingerprint_x": 993,
+    "fingerprint_y": 267,
+    "fingerprint_rx": 108,
+    "fingerprint_ry": 135,
+    "fingerprint_oil": 7.838466,
+    "tape_height": 106,
+    "tape_opacity": 0.21347265,
+    "tape_edge": 0,
+    "tape_start_frac": 0.14874029,
+    "tape_len_frac": 0.38430542,
+    "residue_count": 2,
+    "residue_rects": [
+      [
+        1886,
+        1447,
+        393,
+        173
+      ],
+      [
+        216,
+        1541,
+        557,
+        176
+      ]
+    ],
+    "hole_x": 78,
+    "hole_y": 549,
+    "hole_radius": 28,
+    "sticky_corner": 3,
+    "sticky_size": 446,
+    "sticky_tone": 2,
+    "exposure_lift": 8.898379,
+    "exposure_compress": 0.9968366,
+    "banding_amplitude": 1.3041819,
+    "banding_period": 5
+  },
+  "scale_x": 0.7846496,
+  "scale_y": 0.7684543,
+  "tear_count": 0,
+  "stain_count": 0,
+  "pencil_count": 2,
+  "fold_corner": "none",
+  "fold_creases": [],
+  "highlight": "none",
+  "noise_sigma": 8.051781,
+  "jpeg_quality": 64
+}

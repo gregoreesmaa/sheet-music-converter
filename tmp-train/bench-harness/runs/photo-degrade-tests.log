@@ -1,0 +1,52 @@
+   Compiling photo-degrade v0.1.0 (D:\projects\sheet-music-converter\data-gen\photo-degrade)
+warning: value assigned to `last` is never read
+    --> src\main.rs:345:17
+     |
+ 345 |                 last = now;
+     |                 ^^^^^^^^^^
+...
+1146 |     tick!("jpeg");
+     |     ------------- in this macro invocation
+     |
+     = help: maybe it is overwritten before being read?
+     = note: `#[warn(unused_assignments)]` (part of `#[warn(unused)]`) on by default
+     = note: this warning originates in the macro `tick` (in Nightly builds, run with -Z macro-backtrace for more info)
+
+warning: `photo-degrade` (bin "photo-degrade" test) generated 1 warning
+    Finished `release` profile [optimized] target(s) in 8.83s
+     Running unittests src\main.rs (data-gen\photo-degrade\target\release\deps\photo_degrade-c03dd874eab07226.exe)
+
+running 30 tests
+test degrade_capture::tests::output_differs_and_params_in_range ... ok
+test degrade_capture::tests::same_seed_same_bytes ... ok
+test degrade_ink::tests::determinism_same_seed_identical ... ok
+test degrade_ink::tests::effect_differs_and_params_in_range ... ok
+test degrade_paper::tests::determinism_same_seed_identical_bytes ... ok
+test degrade_paper::tests::effect_differs_and_params_in_range ... ok
+test degrade_wear::tests::determinism_same_seed_identical ... ok
+test degrade_wear::tests::effect_differs_and_params_in_range ... ok
+test gpu_backend::tests::backend_parity_on_synthetic_page ... ok
+test gpu_backend::tests::gpu_bend_is_deterministic_and_matches_modes ... ok
+test gpu_backend::tests::gpu_blur_is_deterministic_and_zero_is_identity ... ok
+test gpu_backend::tests::gpu_grain_is_deterministic_and_zero_is_identity ... ok
+test gpu_backend::tests::grain_seed32_differs_from_noise_stream ... ok
+test gpu_backend::tests::noise_seed32_folds_both_halves ... ok
+test gpu_backend::tests::rotation_frame_90_swaps_canvas_and_maps_corners ... ok
+test gpu_backend::tests::rotation_frame_matches_cpu_stage_formula ... ok
+test gpu_backend::tests::rotation_frame_zero_is_identity ... ok
+test tests::bend_modes_vary_with_seed ... ok
+test tests::degrade_is_deterministic_and_records_bend_mode ... ok
+test tests::frame_cut_clamped_to_quiet_and_keeps_notation ... ok
+test tests::frame_helpers_handle_blank_and_empty_cuts ... ok
+test tests::framing_never_cuts_notation ... ok
+test tests::gpu_backend_labels_itself_and_stays_deterministic ... ok
+test tests::gpu_backend_records_backend_field ... ok
+test tests::ink_grid_and_quiet_pick ... ok
+test tests::lens_never_pulls_inward ... ok
+test tests::output_scale_within_bounds_and_near_uniform ... ok
+test tests::radial_factor_shapes ... ok
+test tests::spine_map_is_continuous_and_monotonic ... ok
+test tests::warp_corners_stay_within_sliver_and_rotation_bounded ... ok
+
+test result: ok. 30 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.40s
+

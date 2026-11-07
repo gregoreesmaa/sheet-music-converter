@@ -1,0 +1,128 @@
+{
+  "input": "ds0192-5_d9.png",
+  "model": "classical",
+  "width": 1922,
+  "height": 2683,
+  "threshold": 140,
+  "min_fill": 0.1,
+  "staff_space_px": 9.0,
+  "systems": [
+    {
+      "id": 0,
+      "bbox": [
+        0,
+        197,
+        1922,
+        216
+      ],
+      "staves": [
+        {
+          "id": 0,
+          "bbox": [
+            0,
+            197,
+            1922,
+            216
+          ],
+          "lines": [
+            199,
+            203,
+            213
+          ],
+          "confidence": 0.066,
+          "complete": false
+        }
+      ]
+    },
+    {
+      "id": 1,
+      "bbox": [
+        0,
+        1075,
+        1922,
+        1103
+      ],
+      "staves": [
+        {
+          "id": 0,
+          "bbox": [
+            0,
+            1075,
+            1922,
+            1103
+          ],
+          "lines": [
+            1077,
+            1092,
+            1100
+          ],
+          "confidence": 0.066,
+          "complete": false
+        }
+      ]
+    },
+    {
+      "id": 2,
+      "bbox": [
+        0,
+        1353,
+        1922,
+        1391
+      ],
+      "staves": [
+        {
+          "id": 0,
+          "bbox": [
+            0,
+            1353,
+            1922,
+            1391
+          ],
+          "lines": [
+            1355,
+            1362,
+            1367,
+            1372,
+            1388
+          ],
+          "confidence": 0.13,
+          "complete": true
+        }
+      ]
+    },
+    {
+      "id": 3,
+      "bbox": [
+        0,
+        1657,
+        1922,
+        1685
+      ],
+      "staves": [
+        {
+          "id": 0,
+          "bbox": [
+            0,
+            1657,
+            1922,
+            1685
+          ],
+          "lines": [
+            1659,
+            1664,
+            1670,
+            1678,
+            1682
+          ],
+          "confidence": 0.13,
+          "complete": true
+        }
+      ]
+    }
+  ],
+  "counts": {
+    "lines": 24,
+    "staves": 4,
+    "systems": 4
+  }
+}

@@ -1,0 +1,90 @@
+{
+  "input": "ds0239-2_d4.png",
+  "model": "classical",
+  "width": 1830,
+  "height": 2470,
+  "threshold": 110,
+  "min_fill": 0.22,
+  "staff_space_px": 13.0,
+  "systems": [
+    {
+      "id": 0,
+      "bbox": [
+        3,
+        302,
+        1778,
+        383
+      ],
+      "staves": [
+        {
+          "id": 0,
+          "bbox": [
+            3,
+            302,
+            1778,
+            357
+          ],
+          "lines": [
+            304,
+            321,
+            325,
+            337,
+            354
+          ],
+          "confidence": 0.25,
+          "complete": true
+        },
+        {
+          "id": 1,
+          "bbox": [
+            4,
+            367,
+            1661,
+            383
+          ],
+          "lines": [
+            369,
+            375,
+            380
+          ],
+          "confidence": 0.246,
+          "complete": false
+        }
+      ]
+    },
+    {
+      "id": 1,
+      "bbox": [
+        19,
+        2110,
+        1827,
+        2151
+      ],
+      "staves": [
+        {
+          "id": 0,
+          "bbox": [
+            19,
+            2110,
+            1827,
+            2151
+          ],
+          "lines": [
+            2112,
+            2118,
+            2129,
+            2134,
+            2148
+          ],
+          "confidence": 0.25,
+          "complete": true
+        }
+      ]
+    }
+  ],
+  "counts": {
+    "lines": 19,
+    "staves": 3,
+    "systems": 2
+  }
+}

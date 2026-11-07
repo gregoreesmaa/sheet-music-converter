@@ -1,0 +1,43 @@
+{
+  "method": "page bekern = whitespace tokens of tmp-train/mvd-data/*-bekern.txt (N=2523, gate20 excluded by construction, verified zero overlap); system tokens projected note-proportionally from symbox SVG Note glyphs assigned to layout-staff systems by y-center on 26 non-gate pages (ds0001-4), plus ~15 fixed header/bar overhead (not added)",
+  "page": {
+    "n": 2523,
+    "min": 39,
+    "median": 934,
+    "p90": 1657,
+    "max": 5828,
+    "mean": 1001.7,
+    "gt1281": 621,
+    "gt4608": 1
+  },
+  "sample_pages": {
+    "n": 26,
+    "median": 797.5,
+    "max": 1577,
+    "gt1281": 2
+  },
+  "system": {
+    "n": 224,
+    "systems_per_page_median": 9.0,
+    "notes_per_system_median": 16.5,
+    "proj_tokens_median": 79,
+    "proj_tokens_p90": 209,
+    "proj_tokens_max": 323,
+    "gt1281": 0
+  },
+  "ratios": {
+    "median_page_over_median_system": 11.9,
+    "same_sample_max_page_over_max_proj_system": 4.9,
+    "same_sample_max_page_over_equal_split_max": 6.0,
+    "cap_ratio_4608_over_1281": 3.6
+  },
+  "geometry": {
+    "crop_area_median_px": 269802,
+    "page_over_crop_area_median": 32.2,
+    "patch32_crop_median": 292,
+    "patch32_page": 8580,
+    "patch32_page_over_crop_median": 29.4
+  },
+  "fixed_overhead_note": "add ~15 tokens/system (headers 3/staff + bars); max 323 -> ~340, still far under 1281",
+  "caveat": "classical layout over-fragments (measures/system median 1.2); true engraved systems are fewer/larger, so ratios are optimistic; 2:1 merge sensitivity still leaves max ~650 < 1281"
+}

@@ -1,0 +1,14 @@
+{
+  "source_file": "sample02.mscx",
+  "format": "mscx",
+  "renderer": "musescore",
+  "font": "Petaluma",
+  "image": "sample02_Petaluma.png",
+  "pages": ["sample02_Petaluma-1.png", "sample02_Petaluma-2.png", "sample02_Petaluma-3.png", "sample02_Petaluma-4.png"],
+  "musicxml": "sample02_Petaluma.musicxml",
+  "image_width": 1000,
+  "image_height": 700,
+  "note_count": 436,
+  "symbols": [],
+  "warnings": []
+}

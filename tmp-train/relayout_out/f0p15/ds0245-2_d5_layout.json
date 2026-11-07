@@ -1,0 +1,15 @@
+{
+  "input": "ds0245-2_d5.png",
+  "model": "classical",
+  "width": 1496,
+  "height": 2065,
+  "threshold": 140,
+  "min_fill": 0.15,
+  "staff_space_px": 258.0,
+  "systems": [],
+  "counts": {
+    "lines": 3,
+    "staves": 0,
+    "systems": 0
+  }
+}

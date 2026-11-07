@@ -1,0 +1,77 @@
+{
+  "input": "ds0367-2_degraded.jpg",
+  "model": "classical",
+  "width": 1732,
+  "height": 2477,
+  "threshold": 140,
+  "min_fill": 0.1,
+  "neural_threshold": 0.3,
+  "staff_space_px": 8.0,
+  "systems": [
+    {
+      "id": 0,
+      "bbox": [
+        0,
+        6,
+        1732,
+        49
+      ],
+      "staves": [
+        {
+          "id": 0,
+          "bbox": [
+            0,
+            6,
+            1732,
+            49
+          ],
+          "lines": [
+            8,
+            15,
+            24,
+            32,
+            46
+          ],
+          "confidence": 1.0,
+          "complete": true
+        }
+      ],
+      "barlines": []
+    },
+    {
+      "id": 1,
+      "bbox": [
+        211,
+        2439,
+        1732,
+        2477
+      ],
+      "staves": [
+        {
+          "id": 0,
+          "bbox": [
+            211,
+            2439,
+            1732,
+            2477
+          ],
+          "lines": [
+            2441,
+            2451,
+            2465,
+            2470,
+            2476
+          ],
+          "confidence": 0.88,
+          "complete": true
+        }
+      ],
+      "barlines": []
+    }
+  ],
+  "counts": {
+    "lines": 26,
+    "staves": 2,
+    "systems": 2
+  }
+}

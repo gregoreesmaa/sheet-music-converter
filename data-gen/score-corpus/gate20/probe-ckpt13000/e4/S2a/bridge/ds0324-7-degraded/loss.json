@@ -1,0 +1,52 @@
+{
+  "entries": [
+    {
+      "severity": "info",
+      "kind": "rest-inserted",
+      "message": "voice 1 measure 13: gap filled with rests",
+      "part": "decoded"
+    },
+    {
+      "severity": "info",
+      "kind": "rest-inserted",
+      "message": "voice 2 measure 13: gap filled with rests",
+      "part": "decoded"
+    },
+    {
+      "severity": "info",
+      "kind": "rest-inserted",
+      "message": "voice 3 measure 13: gap filled with rests",
+      "part": "decoded"
+    },
+    {
+      "severity": "loss",
+      "kind": "note-type-approximated",
+      "message": "1200 ticks shown as half (960 ticks)",
+      "part": "decoded"
+    },
+    {
+      "severity": "loss",
+      "kind": "note-type-approximated",
+      "message": "1200 ticks shown as half (960 ticks)",
+      "part": "decoded"
+    },
+    {
+      "severity": "info",
+      "kind": "rest-inserted",
+      "message": "voice 1 measure 13: gap filled with rests",
+      "part": "decoded"
+    },
+    {
+      "severity": "info",
+      "kind": "rest-inserted",
+      "message": "voice 2 measure 13: gap filled with rests",
+      "part": "decoded"
+    },
+    {
+      "severity": "info",
+      "kind": "rest-inserted",
+      "message": "voice 3 measure 13: gap filled with rests",
+      "part": "decoded"
+    }
+  ]
+}

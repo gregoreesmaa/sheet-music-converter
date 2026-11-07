@@ -1,0 +1,7 @@
+{
+  "input": "tmp-train/farm-pilot/pairs",
+  "samples_total": 100,
+  "valid": 100,
+  "invalid": 0,
+  "problems": []
+}

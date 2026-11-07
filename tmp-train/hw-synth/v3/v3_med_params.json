@@ -1,0 +1,11 @@
+{
+  "route": "deterministic hand-ink wobble (no generative model)",
+  "input": "v2_source_crop.png (ds0002-1 768x768 band)",
+  "seed": 1234,
+  "level": "v3_med",
+  "field_sigma_px": 14.0,
+  "max_abs_displacement_px": 3.0,
+  "ink_amplitude": 0.1,
+  "grain_sigma": 1.6,
+  "label_note": "topology-preserving: dark-count ratio 0.9984 (nothing deleted); wobble <= 3.0px"
+}

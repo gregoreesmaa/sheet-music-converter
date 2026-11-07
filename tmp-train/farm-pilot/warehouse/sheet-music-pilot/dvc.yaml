@@ -1,0 +1,20 @@
+stages:
+  validate:
+    cmd: dataset-pack validate --input tmp-train/farm-pilot/pairs --report validation.json
+    deps:
+    - tmp-train/farm-pilot/pairs
+    outs:
+    - validation.json
+  pack:
+    cmd: dataset-pack pack --input tmp-train/farm-pilot/pairs --out . --name sheet-music-pilot --seed 20261022 --train 0.8 --val 0.1 --test 0.1 --allow-partial
+    deps:
+    - tmp-train/farm-pilot/pairs
+    params:
+    - seed: 20261022
+    outs:
+    - manifest.jsonl
+    - dataset-meta.json
+    - splits/train.txt
+    - splits/val.txt
+    - splits/test.txt
+    - DATASET_CARD.md

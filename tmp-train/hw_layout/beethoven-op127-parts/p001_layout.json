@@ -1,0 +1,128 @@
+{
+  "input": "p001.png",
+  "model": "classical",
+  "width": 1908,
+  "height": 1518,
+  "threshold": 140,
+  "min_fill": 0.1,
+  "staff_space_px": 10.0,
+  "systems": [
+    {
+      "id": 0,
+      "bbox": [
+        0,
+        39,
+        1908,
+        74
+      ],
+      "staves": [
+        {
+          "id": 0,
+          "bbox": [
+            0,
+            39,
+            1908,
+            74
+          ],
+          "lines": [
+            41,
+            49,
+            59,
+            66,
+            71
+          ],
+          "confidence": 1.0,
+          "complete": true
+        }
+      ]
+    },
+    {
+      "id": 1,
+      "bbox": [
+        0,
+        496,
+        1908,
+        520
+      ],
+      "staves": [
+        {
+          "id": 0,
+          "bbox": [
+            0,
+            496,
+            1908,
+            520
+          ],
+          "lines": [
+            498,
+            510,
+            517
+          ],
+          "confidence": 0.6,
+          "complete": false
+        }
+      ]
+    },
+    {
+      "id": 2,
+      "bbox": [
+        0,
+        575,
+        1908,
+        602
+      ],
+      "staves": [
+        {
+          "id": 0,
+          "bbox": [
+            0,
+            575,
+            1908,
+            602
+          ],
+          "lines": [
+            577,
+            586,
+            592,
+            599
+          ],
+          "confidence": 0.6,
+          "complete": false
+        }
+      ]
+    },
+    {
+      "id": 3,
+      "bbox": [
+        0,
+        1439,
+        1908,
+        1476
+      ],
+      "staves": [
+        {
+          "id": 0,
+          "bbox": [
+            0,
+            1439,
+            1908,
+            1476
+          ],
+          "lines": [
+            1441,
+            1456,
+            1463,
+            1473
+          ],
+          "confidence": 0.6,
+          "complete": false
+        }
+      ]
+    }
+  ],
+  "counts": {
+    "lines": 26,
+    "staves": 4,
+    "systems": 4
+  }
+}

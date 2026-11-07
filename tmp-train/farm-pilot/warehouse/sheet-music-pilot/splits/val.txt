@@ -1,0 +1,10 @@
+p012_degraded
+p034_degraded
+p036_degraded
+p038_degraded
+p048_degraded
+p050_degraded
+p071_degraded
+p078_degraded
+p081_degraded
+p091_degraded

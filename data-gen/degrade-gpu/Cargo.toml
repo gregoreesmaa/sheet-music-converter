@@ -1,0 +1,14 @@
+[package]
+name = "degrade-gpu"
+version = "0.1.0"
+edition = "2021"
+description = "WGPU GPU backend for photo-degrade hot kernels (RTX 4080). Milestone 1: adapter init + buffer roundtrip + validation harness."
+
+[[bin]]
+name = "degrade-gpu"
+path = "src/main.rs"
+
+[dependencies]
+wgpu = "30"
+pollster = "0.3"
+bytemuck = { version = "1", features = ["derive"] }

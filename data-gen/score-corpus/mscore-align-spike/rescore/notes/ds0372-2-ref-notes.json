@@ -1,0 +1,18 @@
+{
+  "title": null,
+  "composer": null,
+  "divisions": 480,
+  "time": {
+    "beats": 4,
+    "beat_type": 4
+  },
+  "key_fifths": 0,
+  "parts": [
+    {
+      "name": "decoded",
+      "notes": []
+    }
+  ],
+  "notes": [],
+  "part_name": null
+}

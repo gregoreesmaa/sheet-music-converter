@@ -1,0 +1,577 @@
+"""MVD v1: image -> bekern token sequence (TrOMR/SMT-shaped, pure torch).
+
+Encoder: torchvision ConvNeXt-Tiny feature trunk (no classifier head),
+projected to d_model with a 2-D sinusoidal position code.
+Decoder: vanilla nn.TransformerDecoder with a causal mask, greedy
+inference helper for eval. No third-party model deps beyond torchvision.
+
+Conventions (must match data.py):
+  PAD_ID = len(VOCAB), BOS_ID = PAD_ID + 1, EOS_ID = PAD_ID + 2.
+  loss(images, tgt) teacher-forces: input = [BOS, t0..t_{n-2}],
+  target = [t0..t_{n-1}], PAD positions ignored.
+"""
+
+import math
+
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+from torchvision.models import convnext_tiny
+
+import data
+import grammar
+
+
+def _sinusoidal_1d(n, dim, device):
+    """[N, dim] sinusoidal position code (dim even), any length."""
+    assert dim % 2 == 0
+    q = dim // 2
+    pos = torch.arange(n, device=device).float()
+    div = torch.exp(torch.arange(q, device=device).float()
+                    * -(math.log(10000.0) / q))
+    out = torch.empty(n, dim, device=device)
+    out[:, 0::2] = torch.sin(pos[:, None] * div)
+    out[:, 1::2] = torch.cos(pos[:, None] * div)
+    return out
+
+
+def _sinusoidal_1d_pos(p, dim, device):
+    """Position code for a single position p (equals row p above)."""
+    assert dim % 2 == 0
+    q = dim // 2
+    div = torch.exp(torch.arange(q, device=device).float()
+                    * -(math.log(10000.0) / q))
+    pv = div * float(p)
+    out = torch.empty(dim, device=device)
+    out[0::2] = torch.sin(pv)
+    out[1::2] = torch.cos(pv)
+    return out
+
+
+def _split_qkv(mha):
+    """Split a same-embed-dim MultiheadAttention's packed in-projection.
+
+    Returns (Wq, Wk, Wv, bq, bk, bv, out_w, out_b, num_heads) so the
+    cached step below can project one query position and append one
+    K/V row without re-projecting the history.
+    """
+    assert mha._qkv_same_embed_dim
+    e = mha.embed_dim
+    w = mha.in_proj_weight
+    b = mha.in_proj_bias
+    return (w[:e], w[e:2 * e], w[2 * e:],
+            b[:e], b[e:2 * e], b[2 * e:],
+            mha.out_proj.weight, mha.out_proj.bias, mha.num_heads)
+
+
+def _layer_params(layer):
+    """Pre-split QKV projections for one decoder layer (eval inference)."""
+    return (_split_qkv(layer.self_attn),
+            _split_qkv(layer.multihead_attn))
+
+
+def _mem_kv(mem, xa):
+    """Pre-project encoder memory to per-head cross-attention K/V once."""
+    _, xk, xv, _, xbk, xbv, _, _, h = xa
+    b, s, d = mem.shape
+    dh = d // h
+    km = (mem @ xk.t() + xbk).view(b, s, h, dh).transpose(1, 2)
+    vm = (mem @ xv.t() + xbv).view(b, s, h, dh).transpose(1, 2)
+    return km.contiguous(), vm.contiguous()
+
+
+def _layer_step(layer, p, x, kc, vc, mem_kv):
+    """One incremental decoder-layer step (norm_first=False branch).
+
+    Mirrors ``nn.TransformerDecoderLayer.forward`` exactly: the same
+    submodule calls in the same order (self-attn -> norm1 -> cross-attn
+    -> norm2 -> FFN -> norm3, dropouts included and identity in eval).
+    ``kc``/``vc`` are the [B, K, D] projected self-attention history
+    (None on the first position); returns (out, kc_new, vc_new).
+    """
+    (wq, wk, wv, bq, bk, bv, ow, ob, h), \
+        (xq, _, _, xbq, _, _, xow, xob, _) = p
+    b, _, d = x.shape
+    dh = d // h
+    q = (x @ wq.t() + bq).view(b, 1, h, dh).transpose(1, 2)
+    k1 = x @ wk.t() + bk
+    v1 = x @ wv.t() + bv
+    kc = k1 if kc is None else torch.cat([kc, k1], 1)
+    vc = v1 if vc is None else torch.cat([vc, v1], 1)
+    kh = kc.view(b, -1, h, dh).transpose(1, 2)
+    vh = vc.view(b, -1, h, dh).transpose(1, 2)
+    a = F.scaled_dot_product_attention(q, kh, vh)
+    sa = a.transpose(1, 2).reshape(b, 1, d) @ ow.t() + ob
+    x = layer.norm1(x + layer.dropout1(sa))
+    q2 = (x @ xq.t() + xbq).view(b, 1, h, dh).transpose(1, 2)
+    km, vm = mem_kv
+    m = F.scaled_dot_product_attention(q2, km, vm)
+    m = m.transpose(1, 2).reshape(b, 1, d) @ xow.t() + xob
+    x = layer.norm2(x + layer.dropout2(m))
+    f = layer.linear2(layer.dropout(layer.activation(layer.linear1(x))))
+    x = layer.norm3(x + layer.dropout3(f))
+    return x, kc, vc
+
+
+def _sinusoidal_2d(h, w, dim, device):
+    """[H, W, dim] 2-D sinusoidal position code (dim divisible by 4)."""
+    assert dim % 4 == 0
+    q = dim // 4
+    ys = torch.arange(h, device=device).float()
+    xs = torch.arange(w, device=device).float()
+    div = torch.exp(torch.arange(q, device=device).float()
+                    * -(math.log(10000.0) / q))
+    ey = torch.zeros(h, w, dim, device=device)
+    ex = torch.zeros(h, w, dim, device=device)
+    ey[:, :, 0:q] = torch.sin(ys[:, None, None] * div).expand(h, w, q)
+    ey[:, :, q:2 * q] = torch.cos(ys[:, None, None] * div).expand(h, w, q)
+    ex[:, :, 2 * q:3 * q] = torch.sin(xs[None, :, None] * div).expand(h, w, q)
+    ex[:, :, 3 * q:] = torch.cos(xs[None, :, None] * div).expand(h, w, q)
+    return ey + ex
+
+
+class MvdNet(nn.Module):
+    def __init__(self, vocab, d_model=256, layers=4, heads=8,
+                 dim_ff=1024, dropout=0.1):
+        # NOTE: no max_tgt — target positions are runtime sinusoids
+        # (corpus pages reach 4414 tokens; a fixed table crashes).
+        super().__init__()
+        self.vocab = vocab
+        self.pad_id = vocab - 3
+        self.bos_id = vocab - 2
+        self.eos_id = vocab - 1
+        self.d_model = d_model
+
+        trunk = convnext_tiny()
+        self.encoder = trunk.features  # [B, 768, H/32, W/32]
+        self.proj = nn.Conv2d(768, d_model, 1)
+
+        layer = nn.TransformerDecoderLayer(
+            d_model=d_model, nhead=heads, dim_feedforward=dim_ff,
+            dropout=dropout, batch_first=True)
+        self.decoder = nn.TransformerDecoder(layer, num_layers=layers)
+        self.tok_emb = nn.Embedding(vocab, d_model)
+        self.out = nn.Linear(d_model, vocab)
+
+    def encode(self, images):
+        feats = self.encoder(images)          # [B, 768, h, w]
+        proj = self.proj(feats)               # [B, d, h, w]
+        b, d, h, w = proj.shape
+        pos = _sinusoidal_2d(h, w, d, proj.device)
+        seq = proj.permute(0, 2, 3, 1).reshape(b, h * w, d) + pos.reshape(1, h * w, d)
+        return seq
+
+    def forward(self, images, tgt_in):
+        """Logits [B, T, V], one per input position (causal)."""
+        mem = self.encode(images)
+        n = tgt_in.shape[1]
+        emb = self.tok_emb(tgt_in) + _sinusoidal_1d(
+            n, self.d_model, tgt_in.device)[None]
+        mask = nn.Transformer.generate_square_subsequent_mask(
+            n, device=tgt_in.device)
+        h = self.decoder(emb, mem, tgt_mask=mask)
+        return self.out(h)
+
+    def loss(self, images, tgt, sample_p=0.0):
+        """NLL with optional two-pass scheduled sampling.
+
+        sample_p=0 (default) is pure teacher-forcing: input
+        [BOS, y0..yn-2] predicts y0..yn-1 (legacy path, bitwise same).
+        sample_p>0 runs a no-grad teacher pass, then re-predicts from a
+        mixed prefix where each non-PAD teacher token is replaced by the
+        pass-1 argmax with probability sample_p. This trains recovery
+        from the model's own errors (exposure-bias remedy) at 2x forward
+        cost instead of a sequential rollout loop. PAD slots and BOS are
+        never replaced.
+        """
+        bos = torch.full_like(tgt[:, :1], self.bos_id)
+        inp = torch.cat([bos, tgt[:, :-1]], dim=1)
+        if sample_p <= 0.0:
+            logits = self(images, inp)
+            return nn.functional.cross_entropy(
+                logits.reshape(-1, self.vocab), tgt.reshape(-1),
+                ignore_index=self.pad_id)
+        with torch.no_grad():
+            probe = self(images, inp)
+            pred = probe.argmax(-1)
+            keep = (torch.rand_like(inp.float()) >= sample_p)
+            keep[:, 0] = True  # BOS always teacher
+            prev = torch.cat([torch.full_like(tgt[:, :1], -1),
+                              tgt[:, :-1]], dim=1)
+            keep = keep | (prev == self.pad_id)
+            keep = keep | (pred == self.pad_id) | (pred == self.bos_id)
+            mixed = torch.where(keep, inp, pred)
+        logits = self(images, mixed)
+        return nn.functional.cross_entropy(
+            logits.reshape(-1, self.vocab), tgt.reshape(-1),
+            ignore_index=self.pad_id)
+
+    @torch.no_grad()
+    def greedy(self, images, max_len=2048, constrain=False):
+        """Greedy decode one batch; stops every row at EOS.
+
+        With constrain=True, each step masks logits to the bekern
+        grammar continuations of the row's prefix (plus EOS at event
+        boundaries), so output always parses in `decode_bekern`.
+        """
+        self.eval()
+        mem = self.encode(images)
+        b = images.shape[0]
+        device = images.device
+        out = torch.full((b, 1), self.bos_id, dtype=torch.long,
+                         device=device)
+        finished = torch.zeros(b, dtype=torch.bool, device=device)
+        for _ in range(max_len):
+            n = out.shape[1]
+            emb = self.tok_emb(out) + _sinusoidal_1d(
+                n, self.d_model, device)[None]
+            mask = nn.Transformer.generate_square_subsequent_mask(
+                n, device=device)
+            nxt = self.out(self.decoder(emb, mem, tgt_mask=mask))[:, -1]
+            if constrain:
+                for r in range(b):
+                    if finished[r]:
+                        continue
+                    allowed, eos_ok = grammar.allowed_next(
+                        out[r, 1:].tolist())
+                    if eos_ok:
+                        allowed.add(self.eos_id)
+                    forb = torch.ones(self.vocab, dtype=torch.bool,
+                                      device=device)
+                    forb[list(allowed)] = False
+                    forb[self.pad_id] = True
+                    forb[self.bos_id] = True
+                    nxt[r][forb] = float('-inf')
+            tok = nxt.argmax(-1)
+            tok = torch.where(finished, torch.full_like(tok, self.pad_id),
+                              tok)
+            out = torch.cat([out, tok[:, None]], dim=1)
+            finished = finished | (tok == self.eos_id)
+            if finished.all():
+                break
+        return out[:, 1:]
+
+    def _cached_setup(self, mem):
+        """Pre-split layer projections + cross K/V (one mem batch)."""
+        params = [_layer_params(layer) for layer in self.decoder.layers]
+        mems = [_mem_kv(mem, xa) for (_, xa) in params]
+        return params, mems
+
+    def _cached_step(self, params, mems, tok, pos, caches):
+        """Advance every layer by one position; returns final hidden."""
+        device = tok.device
+        x = self.tok_emb(tok) + _sinusoidal_1d_pos(
+            pos, self.d_model, device)[None, None, :]
+        outs = []
+        for li, layer in enumerate(self.decoder.layers):
+            kc, vc = caches[li]
+            x, kc, vc = _layer_step(layer, params[li], x, kc, vc,
+                                   mems[li])
+            outs.append((kc, vc))
+        return x, outs
+
+    def _apply_knobs(self, logits, rows, min_len, eos_bias, rep_penalty,
+                     run_cap, cycle_repeats, no_repeat_ngram):
+        """Apply E4 free-gain knobs to one step's logits (in place).
+
+        ``rows`` parallels the batch: dicts with ``state``
+        (PrefixState), ``hist`` (emitted id list, no BOS), ``ngrams``
+        (seen n-gram set or None), ``gen_len`` (emitted count).
+        Neutral defaults (min_len=0, eos_bias=0, rep_penalty=1,
+        run_cap=0, cycle_repeats=0, no_repeat_ngram=0) leave logits
+        unchanged apart from the grammar mask.
+        """
+        device = logits.device
+        for r, row in enumerate(rows):
+            if row.get('closed', False):
+                continue
+            row['fires'] = row.get('fires', 0)
+            if eos_bias:
+                logits[r, self.eos_id] += eos_bias
+            if rep_penalty != 1.0 and row['hist']:
+                seen = torch.tensor(sorted(set(row['hist'])),
+                                    dtype=torch.long, device=device)
+                lv = logits[r, seen]
+                logits[r, seen] = torch.where(lv > 0, lv / rep_penalty,
+                                              lv * rep_penalty)
+            allow, eos_ok = row['state'].allowed()
+            if row['gen_len'] < min_len:
+                eos_ok = False
+            else:
+                if eos_ok:
+                    allow = set(allow) | {self.eos_id}
+            if run_cap and row['state'].run_len >= run_cap \
+                    and row['state'].run_tok is not None:
+                try:
+                    xt = grammar._T[row['state'].run_tok]
+                    if xt in allow:
+                        row['fires'] += 1
+                    allow.discard(xt)
+                except KeyError:
+                    pass
+            if cycle_repeats:
+                forb = row['state'].cycle_forbidden(
+                    max_repeats=cycle_repeats)
+                if forb is not None:
+                    try:
+                        if grammar._T[forb] in allow:
+                            row['fires'] += 1
+                        allow.discard(grammar._T[forb])
+                    except KeyError:
+                        pass
+            if no_repeat_ngram and not row['state'].header_open \
+                    and len(row['hist']) >= no_repeat_ngram - 1:
+                ctx = tuple(row['hist'][-(no_repeat_ngram - 1):]) \
+                    if no_repeat_ngram > 1 else ()
+                for c in list(allow):
+                    if ctx + (c,) in row['ngrams']:
+                        allow.discard(c)
+            forb = torch.ones(self.vocab, dtype=torch.bool, device=device)
+            forb[list(allow)] = False
+            forb[self.pad_id] = True
+            forb[self.bos_id] = True
+            logits[r][forb] = float('-inf')
+
+    @torch.no_grad()
+    def greedy_kv(self, images, max_len=4608, constrain=True, strict=False,
+                  min_len=0, eos_bias=0.0, rep_penalty=1.0, run_cap=0,
+                  cycle_repeats=0, no_repeat_ngram=0, fires=None):
+        """KV-cached greedy decode (O(T) transformer work per page).
+
+        Neutral knob defaults reproduce :meth:`greedy` token-for-token
+        (verified by the E4 parity probe); the E4 free gains switch on
+        via the keyword knobs. ``strict`` selects the validator-predicate
+        grammar mask (E4 S3); loop caps live decoder-side (``run_cap`` =
+        max identical-in-a-row, ``cycle_repeats`` = max adjacent cycle
+        repeats, ``no_repeat_ngram`` = classic global n-gram block, 0
+        disables each).
+        """
+        self.eval()
+        mem = self.encode(images)
+        b = images.shape[0]
+        device = images.device
+        params, mems = self._cached_setup(mem)
+        caches = [(None, None) for _ in self.decoder.layers]
+        out = torch.full((b, 1), self.bos_id, dtype=torch.long,
+                         device=device)
+        rows = [{'state': grammar.PrefixState(strict=strict), 'hist': [],
+                 'ngrams': set(), 'gen_len': 0, 'closed': False}
+                for _ in range(b)]
+        finished = torch.zeros(b, dtype=torch.bool, device=device)
+        for pos in range(max_len):
+            x, caches = self._cached_step(
+                params, mems, out[:, -1:], pos, caches)
+            nxt = self.out(x)[:, -1, :]
+            if constrain:
+                self._apply_knobs(nxt, rows, min_len, eos_bias,
+                                  rep_penalty, run_cap, cycle_repeats,
+                                  no_repeat_ngram)
+            tok = nxt.argmax(-1)
+            tok = torch.where(finished, torch.full_like(tok, self.pad_id),
+                              tok)
+            out = torch.cat([out, tok[:, None]], dim=1)
+            for r in range(b):
+                if finished[r]:
+                    continue
+                t = int(tok[r])
+                rows[r]['hist'].append(t)
+                rows[r]['gen_len'] += 1
+                n = no_repeat_ngram
+                if n and len(rows[r]['hist']) >= n:
+                    rows[r]['ngrams'].add(tuple(rows[r]['hist'][-n:]))
+                if t == self.eos_id:
+                    rows[r]['closed'] = True
+                else:
+                    try:
+                        rows[r]['state'].step(
+                            data.VOCAB[t] if t < len(data.VOCAB)
+                            else None)
+                    except (ValueError, TypeError):
+                        rows[r]['state'].broken = True
+            finished = finished | (tok == self.eos_id)
+            if finished.all():
+                break
+        if fires is not None:
+            fires.extend(int(row.get('fires', 0)) for row in rows)
+        return out[:, 1:]
+
+    @torch.no_grad()
+    def beam_search(self, images, max_len=4608, constrain=True,
+                    strict=True, beam=3, len_alpha=0.6, min_len=0,
+                    eos_bias=0.0, rep_penalty=1.0, run_cap=2,
+                    cycle_repeats=12, no_repeat_ngram=0, fires=None):
+        """Grammar-masked beam search with KV-cache + length norm.
+
+        E4 S4 only (never before the KV-cache lands: uncached beam
+        triples the O(T^2) cost). ``beam`` > 5 without a length norm
+        stays banned — the norm exponent ``len_alpha`` (Wu et al.:
+        score / ((5 + len) / 6)^alpha) is always applied at selection.
+        Returns best-beam ids per page, PAD-padded (greedy-shaped).
+        """
+        self.eval()
+        mem = self.encode(images)
+        nb = images.shape[0]
+        device = images.device
+        K = max(1, beam)
+        mem_k = mem.repeat_interleave(K, dim=0)
+        params, mems = self._cached_setup(mem_k)
+        caches = [(None, None) for _ in self.decoder.layers]
+        b = nb * K
+        out = torch.full((b, 1), self.bos_id, dtype=torch.long,
+                         device=device)
+        rows = [{'state': grammar.PrefixState(strict=strict), 'hist': [],
+                 'ngrams': set(), 'gen_len': 0, 'closed': False}
+                for _ in range(b)]
+        cum = torch.zeros(b, device=device)
+        # First step is shared (all beams identical): run once via row 0
+        # of each page, then fan out to K beams.
+        fanned = False
+        for pos in range(max_len):
+            x, caches = self._cached_step(
+                params, mems, out[:, -1:], pos, caches)
+            nxt = self.out(x)[:, -1, :]
+            if constrain:
+                self._apply_knobs(nxt, rows, min_len, eos_bias,
+                                  rep_penalty, run_cap, cycle_repeats,
+                                  no_repeat_ngram)
+            logp = torch.log_softmax(nxt, dim=-1)
+            if not fanned:
+                # Top-K first tokens per page, then fan caches out.
+                first = logp[::K, :]
+                topv, topi = first.topk(K, dim=-1)
+                new_idx = []
+                for pg in range(nb):
+                    for k in range(K):
+                        new_idx.append(pg * K)
+                order = torch.tensor(new_idx, dtype=torch.long,
+                                     device=device)
+                caches = [(kc.index_select(0, order) if kc is not None
+                           else None,
+                           vc.index_select(0, order) if vc is not None
+                           else None) for kc, vc in caches]
+                mems = [(km.index_select(0, order),
+                         vm.index_select(0, order)) for km, vm in mems]
+                out = out.index_select(0, order)
+                base_rows = rows[::K]
+                rows = []
+                for pg in range(nb):
+                    for k in range(K):
+                        src = base_rows[pg]
+                        rows.append({'state': src['state'].copy(),
+                                     'hist': list(src['hist']),
+                                     'ngrams': set(src['ngrams']),
+                                     'gen_len': src['gen_len'],
+                                     'closed': False})
+                        rows[-1]['hist'].append(int(topi[pg, k]))
+                        rows[-1]['gen_len'] += 1
+                        t = int(topi[pg, k])
+                        if t == self.eos_id:
+                            rows[-1]['closed'] = True
+                        else:
+                            try:
+                                rows[-1]['state'].step(
+                                    data.VOCAB[t]
+                                    if t < len(data.VOCAB) else None)
+                            except (ValueError, TypeError):
+                                rows[-1]['state'].broken = True
+                        n = no_repeat_ngram
+                        if n and len(rows[-1]['hist']) >= n:
+                            rows[-1]['ngrams'].add(
+                                tuple(rows[-1]['hist'][-n:]))
+                cum = topv.reshape(-1)
+                out = torch.cat(
+                    [out, topi.reshape(-1)[:, None].to(torch.long)], 1)
+                fanned = True
+                continue
+            scores = cum[:, None] + logp
+            # Closed beams self-loop on PAD with unchanged score (never
+            # re-expand EOS rows); this keeps every page's rows valid
+            # until global termination, with no per-page bookkeeping.
+            for r in range(b):
+                if rows[r]['closed']:
+                    scores[r, :] = float('-inf')
+                    scores[r, self.pad_id] = float(cum[r])
+            # Pick top-K expansions per page.
+            sel_tok = torch.zeros(b, dtype=torch.long, device=device)
+            sel_src = torch.zeros(b, dtype=torch.long, device=device)
+            for pg in range(nb):
+                sl = slice(pg * K, (pg + 1) * K)
+                flat = scores[sl, :].reshape(-1)
+                topv, topi = flat.topk(K)
+                for k in range(K):
+                    gi = pg * K + k
+                    src = int(topi[k]) // self.vocab + pg * K
+                    tk = int(topi[k]) % self.vocab
+                    sel_src[gi] = src
+                    sel_tok[gi] = tk
+                    cum[gi] = float(topv[k])
+            order = sel_src
+            caches = [(kc.index_select(0, order),
+                       vc.index_select(0, order)) for kc, vc in caches]
+            out = torch.cat([out.index_select(0, order),
+                             sel_tok[:, None]], 1)
+            new_rows = []
+            for gi in range(b):
+                src = rows[int(order[gi])]
+                cp = {'state': src['state'].copy(),
+                      'hist': list(src['hist']),
+                      'ngrams': set(src['ngrams']),
+                      'gen_len': src['gen_len'],
+                      'closed': src['closed']}
+                t = int(sel_tok[gi])
+                if cp['closed']:
+                    # PAD self-loop: output already extended above;
+                    # grammar state, history length, and score frozen.
+                    new_rows.append(cp)
+                    continue
+                cp['hist'].append(t)
+                cp['gen_len'] += 1
+                if t == self.eos_id:
+                    cp['closed'] = True
+                else:
+                    try:
+                        cp['state'].step(
+                            data.VOCAB[t]
+                            if t < len(data.VOCAB) else None)
+                    except (ValueError, TypeError):
+                        cp['state'].broken = True
+                n = no_repeat_ngram
+                if n and len(cp['hist']) >= n:
+                    cp['ngrams'].add(tuple(cp['hist'][-n:]))
+                new_rows.append(cp)
+            rows = new_rows
+            if all(row['closed'] for row in rows):
+                break
+        # Select per page by length-normalized score among ever-closed
+        # beams (else the best open beam): score / ((5+len)/6)^alpha.
+        best = []
+        for pg in range(nb):
+            cands = []
+            for k in range(K):
+                gi = pg * K + k
+                ln = max(1, rows[gi]['gen_len'])
+                norm = ((5.0 + ln) / 6.0) ** len_alpha
+                cands.append((float(cum[gi]) / norm,
+                              rows[gi]['closed'], gi))
+            cands.sort(key=lambda c: (c[1], c[0]), reverse=True)
+            best.append(out[cands[0][2], 1:].tolist())
+        L = max(len(x) for x in best)
+        res = torch.full((nb, L), self.eos_id - 1, dtype=torch.long,
+                         device=device)  # PAD_ID == EOS_ID - 1
+        for i, x in enumerate(best):
+            res[i, :len(x)] = torch.tensor(x, dtype=torch.long,
+                                           device=device)
+        if fires is not None:
+            for pg, x in enumerate(best):
+                # re-derive the winner: length-normalized score among
+                # closed beams, else the best open beam (mirrors above)
+                cands = []
+                for k in range(K):
+                    gi = pg * K + k
+                    ln = max(1, rows[gi]['gen_len'])
+                    norm = ((5.0 + ln) / 6.0) ** len_alpha
+                    cands.append((float(cum[gi]) / norm,
+                                  rows[gi]['closed'], gi))
+                cands.sort(key=lambda c: (c[1], c[0]), reverse=True)
+                fires.append(int(rows[cands[0][2]].get('fires', 0)))
+        return res

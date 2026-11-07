@@ -1,0 +1,265 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE score-partwise PUBLIC "-//Recordare//DTD MusicXML 4.0 Partwise//EN" "http://www.musicxml.org/dtds/partwise.dtd">
+<score-partwise version="4.0">
+  <work>
+    <work-title>25 Lieder</work-title>
+    </work>
+  <movement-number>14</movement-number>
+  <movement-title>Die Liebe</movement-title>
+  <identification>
+    <creator type="arranger">Transcribed by ashmoggs from IMSLP #109659.  Source: https://imslp.org/wiki/25_Lieder_(Schröter,_Corona)</creator>
+    <creator type="composer">Corona Elisabeth Wilhelmine Schröter</creator>
+    <creator type="lyricist"> Ludwig Heinrich Christoph Hölty</creator>
+    <rights>OpenScore (CCO)</rights>
+    <encoding>
+      <software>MuseScore Studio 4.7.5</software>
+      <encoding-date>2026-11-07</encoding-date>
+      <supports element="accidental" type="yes"/>
+      <supports element="beam" type="yes"/>
+      <supports element="print" attribute="new-page" type="yes" value="yes"/>
+      <supports element="print" attribute="new-system" type="yes" value="yes"/>
+      <supports element="stem" type="yes"/>
+      </encoding>
+    <source>http://musescore.com/user/27638568/scores/6047364</source>
+    <miscellaneous>
+      <miscellaneous-field name="creationDate">2020-03-28</miscellaneous-field>
+      <miscellaneous-field name="platform">Windows 10</miscellaneous-field>
+      </miscellaneous>
+    </identification>
+  <defaults>
+    <scaling>
+      <millimeters>4.4</millimeters>
+      <tenths>40</tenths>
+      </scaling>
+    <page-layout>
+      <page-height>2699.37</page-height>
+      <page-width>1909.64</page-width>
+      <page-margins type="even">
+        <left-margin>90.9091</left-margin>
+        <right-margin>90.9091</right-margin>
+        <top-margin>90.9091</top-margin>
+        <bottom-margin>181.818</bottom-margin>
+        </page-margins>
+      <page-margins type="odd">
+        <left-margin>90.9091</left-margin>
+        <right-margin>90.9091</right-margin>
+        <top-margin>90.9091</top-margin>
+        <bottom-margin>181.818</bottom-margin>
+        </page-margins>
+      </page-layout>
+    <appearance>
+      <line-width type="light barline">1.6</line-width>
+      <line-width type="heavy barline">5</line-width>
+      <line-width type="beam">5</line-width>
+      <line-width type="bracket">4.5</line-width>
+      <line-width type="dashes">1.5</line-width>
+      <line-width type="enclosure">0</line-width>
+      <line-width type="ending">1</line-width>
+      <line-width type="extend">1</line-width>
+      <line-width type="leger">1.6</line-width>
+      <line-width type="pedal">1.5</line-width>
+      <line-width type="octave shift">1</line-width>
+      <line-width type="slur middle">1.5</line-width>
+      <line-width type="slur tip">0.7</line-width>
+      <line-width type="staff">0.8</line-width>
+      <line-width type="stem">1.3</line-width>
+      <line-width type="tie middle">1.5</line-width>
+      <line-width type="tie tip">0.7</line-width>
+      <line-width type="tuplet bracket">1</line-width>
+      <line-width type="wedge">1.3</line-width>
+      <note-size type="cue">70</note-size>
+      <note-size type="grace">70</note-size>
+      <note-size type="grace-cue">49</note-size>
+      </appearance>
+    <music-font font-family="Emmentaler"/>
+    <word-font font-family="FreeSerif" font-size="10"/>
+    <lyric-font font-family="FreeSerif" font-size="11"/>
+    </defaults>
+  <credit page="1">
+    <credit-words default-x="90.91" default-y="2472.1" justify="left" valign="top" font-size="12">2. Schöner lächelt der Hayn, silberner schwebt der Mond,
+</credit-words>
+    <credit-words>Und der ganze Olymp fleusst auf die Erd' herab,
+</credit-words>
+    <credit-words>Wann die Liebe den Jüngling
+</credit-words>
+    <credit-words>Durch die einsamen Büsche führt.
+</credit-words>
+    <credit-words></credit-words>
+    </credit>
+  <credit page="1">
+    <credit-words default-x="90.91" default-y="2472.1" justify="left" valign="top" font-size="12">3. Wann ihr goldener Stab winket, beflügelt sich
+</credit-words>
+    <credit-words>Jede Seele mit Glut, schwingt sich den Sternen zu,
+</credit-words>
+    <credit-words>Schwebt durch Engelgefilde,
+</credit-words>
+    <credit-words>Trinkt aus Bächen der Seraphim.
+</credit-words>
+    <credit-words></credit-words>
+    </credit>
+  <credit page="2">
+    <credit-words default-x="90.91" default-y="2608.46" justify="left" valign="top" font-size="12">4. Weilt, und trinket, und weilt, schwanket im Labyrinth;
+</credit-words>
+    <credit-words>Eine reinere Luft athmet von Gottes Stul
+</credit-words>
+    <credit-words>Ihr entgegen, und weht sie,
+</credit-words>
+    <credit-words>Gleich dem Säuseln Jehovahs, an.
+</credit-words>
+    <credit-words></credit-words>
+    </credit>
+  <credit page="2">
+    <credit-words default-x="90.91" default-y="2381.19" justify="left" valign="top" font-size="12">5. Selten winket ihr Stab, selten enthüllet sie
+</credit-words>
+    <credit-words>Sich den Söhnen des Staubs! Ach! sie verkennen dich,
+</credit-words>
+    <credit-words>Ach! sie hüllen der Wollust
+</credit-words>
+    <credit-words>Deinen heiligen Schleyer um!
+</credit-words>
+    <credit-words></credit-words>
+    </credit>
+  <credit page="2">
+    <credit-words default-x="90.91" default-y="2153.92" justify="left" valign="top" font-size="12">6. Mir erschienest du, mir, höheren Glanzes voll,
+</credit-words>
+    <credit-words>Wie dein Sokrates dich, wie dich dein Plato sah;
+</credit-words>
+    <credit-words>Wie du jenem im Thale
+</credit-words>
+    <credit-words>Seiner Quelle begegnetest.
+</credit-words>
+    <credit-words>
+</credit-words>
+    <credit-words>
+</credit-words>
+    <credit-words>
+</credit-words>
+    <credit-words></credit-words>
+    </credit>
+  <credit page="2">
+    <credit-words default-x="90.91" default-y="1926.65" justify="left" valign="top" font-size="12">7. Erd' und Himmel entflieht sterbenden Heiligen;
+</credit-words>
+    <credit-words>Lebensblüthengeruch strömet um sie herum,
+</credit-words>
+    <credit-words>Engelfittige rauschen,
+</credit-words>
+    <credit-words>Und die goldene Krone winkt.
+</credit-words>
+    <credit-words></credit-words>
+    </credit>
+  <credit page="2">
+    <credit-words default-x="90.91" default-y="2608.46" justify="left" valign="top" font-size="12">8. Erd' und Himmel entfloh, als ich dich, Daphne sah;
+</credit-words>
+    <credit-words>Als dein purpurner Mund schüchtern mir lächelte;
+</credit-words>
+    <credit-words>Als dein athmender Busen
+</credit-words>
+    <credit-words>Meinen Blicken entgegenflog.
+</credit-words>
+    <credit-words>
+</credit-words>
+    <credit-words>
+</credit-words>
+    <credit-words>
+</credit-words>
+    <credit-words></credit-words>
+    </credit>
+  <credit page="2">
+    <credit-words default-x="90.91" default-y="2381.19" justify="left" valign="top" font-size="12">9. Unbekanntes Gefühl bebte zum erstenmal
+</credit-words>
+    <credit-words>Durch mein jugendlich Herz! Froh wie Anakreon,
+</credit-words>
+    <credit-words>Goss ich Flammen der Seele
+</credit-words>
+    <credit-words>In mein zitterndes Saitenspiel!
+</credit-words>
+    <credit-words>
+</credit-words>
+    <credit-words>
+</credit-words>
+    <credit-words>
+</credit-words>
+    <credit-words>
+</credit-words>
+    <credit-words></credit-words>
+    </credit>
+  <credit page="2">
+    <credit-words default-x="90.91" default-y="2153.92" justify="left" valign="top" font-size="12">10. Eine Nachtigall flog, als ich mein erstes Lied,
+</credit-words>
+    <credit-words>Süsse Liebe, dir sang, flötend um mich herum,
+</credit-words>
+    <credit-words>Und es taumelten Blüthen
+</credit-words>
+    <credit-words>Auf mein lispelndes Spiel herab.
+</credit-words>
+    <credit-words>
+</credit-words>
+    <credit-words>
+</credit-words>
+    <credit-words>
+</credit-words>
+    <credit-words></credit-words>
+    </credit>
+  <credit page="2">
+    <credit-words default-x="90.91" default-y="1909.56" justify="left" valign="top" font-size="12">11. Seit ich Daphnen erblickt, raucht kein vergossenes
+</credit-words>
+    <credit-words>Blut durch meinen Gesang; spend' ich den Königen
+</credit-words>
+    <credit-words>Keinen schmeichelnden Lorbeer;
+</credit-words>
+    <credit-words>Sing' ich Mädchen und Mädchenkuss.
+</credit-words>
+    <credit-words>
+</credit-words>
+    <credit-words>
+</credit-words>
+    <credit-words>
+</credit-words>
+    <credit-words>
+</credit-words>
+    <credit-words></credit-words>
+    </credit>
+  <credit page="1">
+    <credit-type>rights</credit-type>
+    <credit-words default-x="954.82" default-y="181.82" justify="center" valign="bottom" font-size="8">OpenScore (CCO)</credit-words>
+    </credit>
+  <credit page="2">
+    <credit-type>rights</credit-type>
+    <credit-words default-x="954.82" default-y="181.82" justify="center" valign="bottom" font-size="8">OpenScore (CCO)</credit-words>
+    </credit>
+  <part-list>
+    <score-part id="P1">
+      <part-name>Singstimme
+Voice</part-name>
+      <score-instrument id="P1-I1">
+        <instrument-name>Voice</instrument-name>
+        <instrument-sound>voice.vocals</instrument-sound>
+        </score-instrument>
+      <midi-device id="P1-I1" port="1"></midi-device>
+      <midi-instrument id="P1-I1">
+        <midi-channel>1</midi-channel>
+        <midi-program>69</midi-program>
+        <volume>78.7402</volume>
+        <pan>0</pan>
+        </midi-instrument>
+      </score-part>
+    <score-part id="P2">
+      <part-name>Pianoforte</part-name>
+      <score-instrument id="P2-I1">
+        <instrument-name>Grand Piano</instrument-name>
+        <instrument-sound>keyboard.piano.grand</instrument-sound>
+        </score-instrument>
+      <midi-device id="P2-I1" port="1"></midi-device>
+      <midi-instrument id="P2-I1">
+        <midi-channel>2</midi-channel>
+        <midi-program>1</midi-program>
+        <volume>78.7402</volume>
+        <pan>0</pan>
+        </midi-instrument>
+      </score-part>
+    </part-list>
+  <part id="P1">
+    </part>
+  <part id="P2">
+    </part>
+  </score-partwise>

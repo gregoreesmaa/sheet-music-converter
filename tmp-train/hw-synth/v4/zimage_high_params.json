@@ -1,0 +1,11 @@
+{
+  "route": "Z-Image-Turbo img2img",
+  "model": "Tongyi-MAI/Z-Image-Turbo",
+  "input": "v2_source_crop.png (ds0002-1 768x768 band)",
+  "level": "high",
+  "strength": 0.4,
+  "num_inference_steps": 8,
+  "guidance_scale": 0.0,
+  "seed": 1234,
+  "seconds": 8.8
+}

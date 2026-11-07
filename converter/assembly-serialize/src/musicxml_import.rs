@@ -1,0 +1,1604 @@
+//! MusicXML Partwise 3.1 -> [`ScoreInput`](crate::ScoreInput) reference adapter.
+//!
+//! Ground-truth `.musicxml` (e.g. MuseScore exports in
+//! `data-gen/score-corpus/renders/`) becomes the note-list JSON that
+//! `assembly-serialize ser` compares against. Ties merge into single
+//! logical notes; page breaks split per-page inputs.
+//!
+//! Scope: pitched notes, rests, chords, backup/forward voices, ties,
+//! per-part divisions, first time/key signature wins. Grace notes are
+//! skipped; `<print new-page>` tracks pagination; a tie chain crossing a
+//! page break merges onto its start page.
+
+use std::collections::HashMap;
+
+use crate::{NoteInput, PartInput, ScoreInput, TimeSig, SCORE_DIVISIONS};
+
+/// One page of a paginated import: 1-based page number plus its note list.
+#[derive(Debug, Clone)]
+pub struct PageScore {
+    pub page: u32,
+    pub input: ScoreInput,
+}
+
+/// Whole-score import: all pages concatenated in document order.
+pub fn score_input_from_musicxml(xml: &str) -> Result<ScoreInput, String> {
+    let mut pages = score_inputs_by_page(xml)?;
+    if pages.is_empty() {
+        return Err("no notes found".to_string());
+    }
+    let first = pages.remove(0);
+    let mut head = first.input;
+    for p in pages {
+        for (dst, src) in head.parts.iter_mut().zip(p.input.parts.iter()) {
+            dst.notes.extend(src.notes.iter().cloned());
+        }
+    }
+    Ok(head)
+}
+
+/// Per-page import split at `<print new-page="yes">` markers.
+pub fn score_inputs_by_page(xml: &str) -> Result<Vec<PageScore>, String> {
+    let doc = parse_document(xml)?;
+    if doc.parts.iter().all(|p| p.notes.is_empty()) {
+        return Err("no notes found".to_string());
+    }
+    // Collect page numbers in order of first appearance.
+    let mut order: Vec<u32> = Vec::new();
+    for part in &doc.parts {
+        for n in &part.notes {
+            if !order.contains(&n.page) {
+                order.push(n.page);
+            }
+        }
+    }
+    order.sort();
+    Ok(order
+        .into_iter()
+        .map(|page| {
+            let parts = doc
+                .parts
+                .iter()
+                .map(|p| PartInput {
+                    name: p.name.clone(),
+                    notes: p
+                        .notes
+                        .iter()
+                        .filter(|n| n.page == page)
+                        .map(|n| n.note.clone())
+                        .collect(),
+                })
+                .collect();
+            PageScore {
+                page,
+                input: ScoreInput {
+                    title: doc.title.clone(),
+                    composer: doc.composer.clone(),
+                    // House tick grid (beats are grid-independent, so the
+                    // file's divisions only matter for ticks_to_beats).
+                    divisions: SCORE_DIVISIONS,
+                    time: Some(doc.time),
+                    key_fifths: doc.key_fifths,
+                    parts,
+                    notes: Vec::new(),
+                    part_name: None,
+                },
+            }
+        })
+        .collect())
+}
+
+// ---------------------------------------------------------------------------
+// Internal parse model (ticks; converted to beats at the end)
+// ---------------------------------------------------------------------------
+
+struct RawNote {
+    page: u32,
+    note: NoteInput,
+}
+
+struct DocPart {
+    name: String,
+    divisions: u32,
+    notes: Vec<RawNote>,
+}
+
+struct Doc {
+    title: Option<String>,
+    composer: Option<String>,
+    time: TimeSig,
+    key_fifths: i32,
+    parts: Vec<DocPart>,
+}
+
+pub(crate) fn step_semitone(step: char) -> i32 {
+    match step {
+        'C' => 0,
+        'D' => 2,
+        'E' => 4,
+        'F' => 5,
+        'G' => 7,
+        'A' => 9,
+        'B' => 11,
+        _ => 0,
+    }
+}
+
+/// Text of the first `<tag ...>text</tag>` occurrence, trimmed.
+fn tag_text(s: &str, tag: &str) -> Option<String> {
+    let open = format!("<{tag}");
+    let mut pos = s.find(&open)?;
+    pos = s[pos..].find('>')? + pos + 1;
+    let end = s[pos..].find(&format!("</{tag}>"))? + pos;
+    Some(s[pos..end].trim().to_string())
+}
+
+/// True when `<tag .../>` or `<tag ...>` opens inside `s`.
+fn has_open(s: &str, tag: &str) -> bool {
+    match s.find(&format!("<{tag}")) {
+        None => false,
+        Some(p) => {
+            let rest = &s[p + tag.len() + 1..];
+            rest.starts_with('>')
+                || rest.starts_with(' ')
+                || rest.starts_with('/')
+                || rest.starts_with('\t')
+                || rest.starts_with('\n')
+                || rest.starts_with('\r')
+        }
+    }
+}
+
+/// Split `s` into element bodies for `<name ...>...</name>` in order.
+fn elements<'a>(s: &'a str, name: &str) -> Vec<&'a str> {
+    let mut out = Vec::new();
+    let mut rest = s;
+    let close = format!("</{name}>");
+    while let Some(start) = rest.find(&format!("<{name}")) {
+        let body_start = match rest[start..].find('>') {
+            Some(q) => start + q + 1,
+            None => break,
+        };
+        let end = match rest[body_start..].find(&close) {
+            Some(q) => body_start + q,
+            None => break,
+        };
+        out.push(&rest[start..end]);
+        rest = &rest[end + close.len()..];
+    }
+    out
+}
+
+fn accidental_suffix(alter: i32) -> Result<&'static str, String> {
+    match alter {
+        0 => Ok(""),
+        1 => Ok("#"),
+        2 => Ok("##"),
+        -1 => Ok("b"),
+        -2 => Ok("bb"),
+        _ => Err(format!("unsupported alter {alter}")),
+    }
+}
+
+fn parse_document(xml: &str) -> Result<Doc, String> {
+    if !xml.contains("<score-partwise") {
+        return Err("not a score-partwise document".to_string());
+    }
+    // Part names from the part list.
+    let mut names: HashMap<String, String> = HashMap::new();
+    for sp in elements(xml, "score-part") {
+        if let Some(id) = attr_value(sp, "id") {
+            names.insert(
+                id,
+                tag_text(sp, "part-name").unwrap_or_else(|| "Part".to_string()),
+            );
+        }
+    }
+    let title = tag_text(xml, "movement-title").or_else(|| tag_text(xml, "work-title"));
+    let composer = tag_text(xml, "creator");
+    let mut doc = Doc {
+        title,
+        composer,
+        time: TimeSig {
+            beats: 4,
+            beat_type: 4,
+        },
+        key_fifths: 0,
+        parts: Vec::new(),
+    };
+    let mut first_header = true;
+    for part in elements(xml, "part") {
+        let id = attr_value(part, "id").unwrap_or_default();
+        let name = names.remove(&id).unwrap_or_else(|| "Part".to_string());
+        let mut dp = DocPart {
+            name,
+            divisions: 480,
+            notes: Vec::new(),
+        };
+        let mut page: u32 = 1;
+        let mut cursor: i64 = 0; // part-level absolute ticks
+                                 // Pending tie chains keyed by (staff, voice, step, alter, octave).
+                                 // Staff-qualified: two staves sharing a voice number tie the same
+                                 // pitch independently (cross-staff unison); voice-only keying
+                                 // collides them and drops a chain.
+        let mut ties: HashMap<(u32, u32, char, i32, i32), usize> = HashMap::new();
+        // Nominal-grid start of the current measure, in file ticks. Short
+        // measures (pickups) must not drag later measures off the grid:
+        // score order and durations are grid-independent, but absolute
+        // onsets have to sit on nominal bar lines to stay comparable.
+        let mut nominal: i64 = 0;
+        let mut beats: u32 = 4;
+        let mut beat_type: u32 = 4;
+        for meas in elements(part, "measure") {
+            let mut items = measure_items(meas);
+            // The signature in effect for this measure sets its nominal
+            // length; attributes normally lead the measure body.
+            let mut file_div = dp.divisions;
+            for it in &items {
+                if let Item::Attributes(a) = it {
+                    if let Some(d) = a.divisions {
+                        file_div = d;
+                    }
+                    if let Some(t) = &a.time {
+                        beats = t.beats;
+                        beat_type = t.beat_type;
+                    }
+                }
+            }
+            let barlen = beats as i64 * file_div as i64 * 4 / beat_type.max(1) as i64;
+            let mstart = cursor.max(nominal);
+            // Per-voice (next start, last onset): chord tones reuse the
+            // last onset instead of the advanced cursor. Deliberately
+            // NOT staff-qualified (unlike `ties`): this map is the
+            // document-time clock, and MusicXML time advances globally
+            // through the note sequence unless `<backup>` rewinds it —
+            // the backup arm below rewinds all voices equally. Splitting
+            // the clock per staff strands cross-staff voices on stale
+            // clocks (ds0037 m39 D4 reads 160 instead of the true 480:
+            // its staff's clock missed the other staff's triplet time).
+            // The encoder (`bekern_events`) uses the same single-clock
+            // model, so the oracle must agree with it, not diverge.
+            let mut ends: HashMap<u32, (i64, i64)> = HashMap::new();
+            for it in items.drain(..) {
+                match it {
+                    Item::Attributes(a) => {
+                        if let Some(d) = a.divisions {
+                            dp.divisions = d;
+                        }
+                        if first_header {
+                            if let Some(t) = a.time {
+                                doc.time = t;
+                            }
+                            if let Some(k) = a.key_fifths {
+                                doc.key_fifths = k;
+                            }
+                        }
+                    }
+                    Item::NewPage(n) => {
+                        page = n;
+                    }
+                    Item::Backup(d) => {
+                        for v in ends.values_mut() {
+                            v.0 = (v.0 - d).max(mstart);
+                        }
+                    }
+                    Item::Forward(d) => {
+                        for v in ends.values_mut() {
+                            v.0 += d;
+                        }
+                    }
+                    Item::Note(n) => {
+                        if n.grace {
+                            continue;
+                        }
+                        let dur = n.duration.ok_or("note without duration")?;
+                        let voice = n.voice;
+                        // A voice entering late starts at the current
+                        // document time (other voices' notes, `<forward>`
+                        // gaps), not at the measure start: initializing
+                        // to mstart would silently drop pre-entry
+                        // silence and displace every note of the voice
+                        // (the encoder fills the same gap with a rest,
+                        // so the oracle must agree with it, not with 0).
+                        let init = ends.values().map(|v| v.0).max().unwrap_or(mstart);
+                        let (next, last) = ends.get(&voice).copied().unwrap_or((init, init));
+                        let start = if n.chord { last } else { next };
+                        if !n.chord {
+                            ends.insert(voice, (start + dur, start));
+                        }
+                        // Staff-qualified (unlike `ends` above): tie chains
+                        // merge per (staff, voice, pitch), so cross-staff
+                        // unisons sharing a voice number merge
+                        // independently instead of colliding.
+                        let staff = n.staff.unwrap_or(1).max(1);
+                        let key = n.pitch.map(|(st, al, oc)| (staff, voice, st, al, oc));
+                        let is_stop = n.tie_stop;
+                        let is_start = n.tie_start;
+                        if is_stop {
+                            if let Some(k) = key {
+                                if let Some(&idx) = ties.get(&k) {
+                                    dp.notes[idx].note.dur += ticks_to_beats(dur, dp.divisions);
+                                    if !is_start {
+                                        ties.remove(&k);
+                                    }
+                                    continue;
+                                }
+                            }
+                        }
+                        let (pitch, rest) = match n.pitch {
+                            Some((st, al, oc)) => {
+                                (Some(format!("{st}{}{oc}", accidental_suffix(al)?)), false)
+                            }
+                            None => (None, true),
+                        };
+                        dp.notes.push(RawNote {
+                            page,
+                            note: NoteInput {
+                                pitch,
+                                rest,
+                                onset: ticks_to_beats(start, dp.divisions),
+                                dur: ticks_to_beats(dur, dp.divisions),
+                                voice,
+                                lyric: None,
+                            },
+                        });
+                        let idx = dp.notes.len() - 1;
+                        if is_start {
+                            if let Some(k) = key {
+                                ties.insert(k, idx);
+                            }
+                        }
+                    }
+                }
+            }
+            first_header = false;
+            let mend = ends.values().map(|v| v.0).max().unwrap_or(mstart);
+            cursor = mend.max(cursor);
+            nominal += barlen.max(0);
+        }
+        doc.parts.push(dp);
+    }
+    if doc.parts.is_empty() {
+        return Err("no parts found".to_string());
+    }
+    Ok(doc)
+}
+
+fn ticks_to_beats(ticks: i64, divisions: u32) -> f64 {
+    ticks as f64 / divisions as f64
+}
+
+fn attr_value(s: &str, attr: &str) -> Option<String> {
+    let pat = format!("{attr}=\"");
+    let p = s.find(&pat)? + pat.len();
+    let e = s[p..].find('"')? + p;
+    Some(s[p..e].to_string())
+}
+
+struct NoteEv {
+    pitch: Option<(char, i32, i32)>,
+    duration: Option<i64>,
+    voice: u32,
+    staff: Option<u32>,
+    chord: bool,
+    grace: bool,
+    tie_start: bool,
+    tie_stop: bool,
+    /// `(actual, normal)` from `<time-modification>`; `None` = straight.
+    tuplet_ratio: Option<(u32, u32)>,
+    /// Tuplet `number` attribute of a `<tuplet type="start">` marker.
+    tuplet_start: Option<u32>,
+    /// Tuplet `number` attribute of a `<tuplet type="stop">` marker.
+    tuplet_stop: Option<u32>,
+    /// Whole-bar rest (`<rest measure="yes"/>`).
+    measure_rest: bool,
+}
+
+struct AttrEv {
+    divisions: Option<u32>,
+    time: Option<TimeSig>,
+    key_fifths: Option<i32>,
+    staves: Option<u32>,
+    /// `(part-local staff number, sign, line)` in document order.
+    clefs: Vec<(u32, char, u32)>,
+}
+
+/// One pitched note event in the reference scorer's event model:
+/// measure ordinal, onset within the measure (beats), MIDI pitch,
+/// duration (beats), document-global staff index, step, alter.
+/// Rests and grace notes are not emitted; chord tones share the
+/// previous onset; backup/forward move a per-measure cursor.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ScoreEvent {
+    pub measure: u32,
+    pub onset: f64,
+    pub midi: i32,
+    pub dur: f64,
+    pub staff: u32,
+    pub step: char,
+    pub alter: i32,
+}
+
+/// First-seen header per document-global staff: initial clef, key and
+/// time signature. Later mid-score changes are ignored — bekern headers
+/// are score-initial. Missing clefs default to G/2.
+#[derive(Debug, Clone, PartialEq)]
+pub struct StaffHeader {
+    pub staff: u32,
+    pub clef_sign: char,
+    pub clef_line: u32,
+    pub key_fifths: i32,
+    pub beats: u32,
+    pub beat_type: u32,
+}
+
+/// Per-part header state while walking: global base staff, clefs keyed
+/// by part-local staff number, first key/time, highest staff seen.
+type PartHeader = (
+    u32,
+    Vec<(u32, char, u32)>,
+    Option<i32>,
+    Option<TimeSig>,
+    u32,
+);
+
+/// Collect [`StaffHeader`]s in document-global staff order. Staff
+/// indexing mirrors [`score_events`] exactly (same `staff_base`
+/// accumulation), so headers line up with event `staff` fields.
+pub fn staff_headers(xml: &str) -> Result<Vec<StaffHeader>, String> {
+    let mut parts: Vec<PartHeader> = Vec::new();
+    let mut staff_base = 0u32;
+    for part_xml in elements(xml, "part") {
+        let mut clefs: Vec<(u32, char, u32)> = Vec::new();
+        let mut key: Option<i32> = None;
+        let mut time: Option<TimeSig> = None;
+        let mut part_staves = 1u32;
+        let mut last_staff = 1u32;
+        for meas in elements(part_xml, "measure") {
+            for it in measure_items(meas) {
+                match it {
+                    Item::Attributes(a) => {
+                        if let Some(s) = a.staves {
+                            part_staves = part_staves.max(s.max(1));
+                        }
+                        for (n, sign, line) in a.clefs {
+                            if !clefs.iter().any(|c| c.0 == n) {
+                                clefs.push((n, sign, line));
+                            }
+                        }
+                        if key.is_none() {
+                            key = a.key_fifths;
+                        }
+                        if time.is_none() {
+                            time = a.time;
+                        }
+                    }
+                    Item::Note(n) => {
+                        // Same staff tracking as score_events.
+                        let local = n.staff.unwrap_or(last_staff).max(1);
+                        last_staff = local;
+                        part_staves = part_staves.max(local);
+                    }
+                    _ => {}
+                }
+            }
+        }
+        parts.push((staff_base, clefs, key, time, part_staves));
+        staff_base += part_staves;
+    }
+    let mut out = Vec::new();
+    for (base, clefs, key, time, max_staff) in parts {
+        let t = time.unwrap_or(TimeSig {
+            beats: 4,
+            beat_type: 4,
+        });
+        for local in 1..=max_staff {
+            let (sign, line) = clefs
+                .iter()
+                .find(|c| c.0 == local)
+                .map(|c| (c.1, c.2))
+                .unwrap_or(('G', 2));
+            out.push(StaffHeader {
+                staff: base + local - 1,
+                clef_sign: sign,
+                clef_line: line,
+                key_fifths: key.unwrap_or(0),
+                beats: t.beats,
+                beat_type: t.beat_type,
+            });
+        }
+    }
+    Ok(out)
+}
+
+/// One note or rest for bekern emission: document-global staff, beats,
+/// ties kept (the scorer's [`ScoreEvent`] drops ties and rests).
+#[derive(Debug, Clone, PartialEq)]
+pub struct BekernNote {
+    pub measure: u32,
+    pub onset: f64,
+    /// `None` = rest.
+    pub pitch: Option<(char, i32, i32)>,
+    /// Written beats (tuplet scaling already undone in tick space).
+    pub dur_beats: f64,
+    pub voice: u32,
+    pub staff: u32,
+    pub tie_start: bool,
+    pub tie_stop: bool,
+    pub grace: bool,
+    /// `(actual, normal)` tuplet ratio of this note, if any.
+    pub tuplet_ratio: Option<(u32, u32)>,
+    /// Tuplet `number` of a span starting on this note, if any.
+    pub tuplet_start: Option<u32>,
+    /// Tuplet `number` of a span ending on this note, if any.
+    pub tuplet_stop: Option<u32>,
+    /// Whole-bar rest: emitted as a lone `bar-rest` token.
+    pub measure_rest: bool,
+}
+
+/// Flatten a Partwise 3.1 document to [`BekernNote`]s: same cursors,
+/// backup/forward handling and staff indexing as [`score_events`], but
+/// rests are emitted, ties are kept, and grace notes are flagged
+/// (the tokenizer skips and counts them).
+pub fn bekern_events(xml: &str) -> Result<Vec<BekernNote>, String> {
+    let mut out = Vec::new();
+    let mut staff_base = 0u32;
+    for part_xml in elements(xml, "part") {
+        let mut divisions = 1u32;
+        let mut part_staves = 1u32;
+        for meas in elements(part_xml, "measure") {
+            let items = measure_items(meas);
+            for it in &items {
+                if let Item::Attributes(a) = it {
+                    if let Some(d) = a.divisions {
+                        if d > 0 {
+                            divisions = d;
+                        }
+                    }
+                    if let Some(s) = a.staves {
+                        part_staves = part_staves.max(s.max(1));
+                    }
+                }
+            }
+        }
+        for (ordinal0, meas) in elements(part_xml, "measure").into_iter().enumerate() {
+            let measure = ordinal0 as u32 + 1;
+            let div = divisions as f64;
+            let mut cursor = 0i64;
+            let mut last_onset = 0i64;
+            let mut last_staff = 1u32;
+            for it in measure_items(meas) {
+                match it {
+                    Item::Attributes(_) | Item::NewPage(_) => {}
+                    Item::Backup(d) => {
+                        cursor -= d;
+                    }
+                    Item::Forward(d) => {
+                        cursor += d;
+                    }
+                    Item::Note(n) => {
+                        let mut dur = n.duration.unwrap_or(0);
+                        if n.grace {
+                            dur = 0;
+                        }
+                        // Tuplet members carry performed ticks; recover the
+                        // written duration as an exact float quotient.
+                        // Tick-exactness is the wrong gate (a
+                        // double-dotted-eighth triplet at divisions=12
+                        // performs 7 ticks for a written 10.5 ticks):
+                        // quotients that hit the duration table are
+                        // exactly representable, everything else fails
+                        // loudly at `duration_token`.
+                        let written_beats = match n.tuplet_ratio {
+                            Some((actual, normal)) => {
+                                dur as f64 * actual as f64 / (normal as f64 * div)
+                            }
+                            None => dur as f64 / div,
+                        };
+                        let onset = if n.chord { last_onset } else { cursor };
+                        let local = n.staff.unwrap_or(last_staff).max(1);
+                        last_staff = local;
+                        part_staves = part_staves.max(local);
+                        out.push(BekernNote {
+                            measure,
+                            onset: round3(onset as f64 / div),
+                            // NoteEv stores (step, alter, octave); normalize.
+                            pitch: n.pitch.map(|(s, a, o)| (s, o, a)),
+                            // No round3: decimal rounding mangles 64ths
+                            // (0.0625 -> 0.062) and dotted 32nds. Exact
+                            // tick quotients hit the duration table dead
+                            // on; onsets keep round3 for scorer parity.
+                            dur_beats: written_beats,
+                            voice: n.voice,
+                            staff: staff_base + local - 1,
+                            tie_start: n.tie_start,
+                            tie_stop: n.tie_stop,
+                            grace: n.grace,
+                            tuplet_ratio: n.tuplet_ratio,
+                            tuplet_start: n.tuplet_start,
+                            tuplet_stop: n.tuplet_stop,
+                            measure_rest: n.measure_rest,
+                        });
+                        if !n.chord {
+                            last_onset = cursor;
+                            cursor += dur;
+                        }
+                    }
+                }
+            }
+        }
+        staff_base += part_staves;
+    }
+    Ok(out)
+}
+
+/// Split a Partwise score into consecutive measure-window chunks for
+/// single-system strip training (E5 Path B).
+///
+/// Returns `(first_measure_1based, chunk_xml)` per chunk; every chunk
+/// re-emits the score's `<part-list>` and carries the running
+/// clef/key/time/divisions headers so `bekern --page 1` reads it
+/// standalone. Chunk `i` holds measures
+/// `[i*size+1, min((i+1)*size, n)]`.
+pub fn split_measures(xml: &str, size: u32) -> Result<Vec<(u32, String)>, String> {
+    if size == 0 {
+        return Err("split_measures: size must be >= 1".to_string());
+    }
+    let rs = xml
+        .find("<score-partwise")
+        .ok_or("split_measures: no score-partwise root")?;
+    let root_open = {
+        let q = xml[rs..]
+            .find('>')
+            .ok_or("split_measures: bad score-partwise tag")?;
+        xml[rs..rs + q + 1].to_string()
+    };
+    let part_list = block_inclusive(xml, "part-list")
+        .ok_or("split_measures: no part-list")?
+        .to_string();
+    let mut parts: Vec<(String, Vec<String>)> = Vec::new();
+    for part_xml in elements(xml, "part") {
+        let q = part_xml
+            .find('>')
+            .ok_or("split_measures: bad part tag")?;
+        let open = part_xml[..q + 1].to_string();
+        let meas: Vec<String> = elements(part_xml, "measure")
+            .into_iter()
+            .map(|m| m.to_string())
+            .collect();
+        if meas.is_empty() {
+            continue;
+        }
+        parts.push((open, meas));
+    }
+    if parts.is_empty() {
+        return Err("split_measures: no measures found".to_string());
+    }
+    let n = parts.iter().map(|(_, m)| m.len()).max().unwrap_or(0);
+    let mut out = Vec::new();
+    let mut idx = 0usize;
+    while idx < n {
+        let mut chunk =
+            String::from("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n");
+        chunk.push_str(&root_open);
+        chunk.push('\n');
+        chunk.push_str(&part_list);
+        chunk.push('\n');
+        for (open, meas) in &parts {
+            // Running header state: last <attributes> block strictly
+            // before this chunk; prepended when the chunk's first
+            // measure carries none of its own.
+            let mut carry: Option<String> = None;
+            for m in meas.iter().take(idx) {
+                if let Some(a) = attributes_block(m) {
+                    carry = Some(a);
+                }
+            }
+            chunk.push_str(open);
+            for m in meas.iter().skip(idx).take(size as usize) {
+                chunk.push_str(&emit_measure(m, carry.as_deref()));
+            }
+            chunk.push_str("</part>");
+        }
+        chunk.push_str("</score-partwise>");
+        out.push((idx as u32 + 1, chunk));
+        idx += size as usize;
+    }
+    Ok(out)
+}
+
+/// `<name ...>...</name>` slice, open tag through close tag inclusive.
+fn block_inclusive<'a>(s: &'a str, name: &str) -> Option<&'a str> {
+    let start = s.find(&format!("<{name}"))?;
+    let after_open = start + s[start..].find('>')? + 1;
+    let close = format!("</{name}>");
+    let end = after_open + s[after_open..].find(&close)? + close.len();
+    Some(&s[start..end])
+}
+
+/// Full `<attributes>...</attributes>` block of one measure body.
+fn attributes_block(meas: &str) -> Option<String> {
+    let s = meas.find("<attributes")?;
+    let e = meas[s..].find("</attributes>")? + "</attributes>".len();
+    Some(meas[s..s + e].to_string())
+}
+
+/// Measure body closed and de-paginated for standalone rendering:
+/// `<print new-page>` becomes plain `<print>` so `page_breaks` sees a
+/// single page, and the running header block is injected when the
+/// measure carries no `<attributes>` of its own.
+fn emit_measure(raw: &str, carry: Option<&str>) -> String {
+    let mut m = raw.replace("new-page=\"yes\"", "new-page=\"no\"");
+    if let Some(attrs) = carry {
+        if !m.contains("<attributes") {
+            let gt = m.find('>').expect("measure open tag");
+            m.insert_str(gt + 1, attrs);
+        }
+    }
+    m.push_str("</measure>");
+    m
+}
+
+/// `(page number, first measure)` in page order, always starting with
+/// `(1, 1)`. Sourced from `<print new-page="yes" page-number>` markers
+/// (first occurrence per page across parts wins).
+pub fn page_breaks(xml: &str) -> Vec<(u32, u32)> {
+    let mut out = vec![(1u32, 1u32)];
+    for part_xml in elements(xml, "part") {
+        for (ordinal0, meas) in elements(part_xml, "measure").into_iter().enumerate() {
+            let measure = ordinal0 as u32 + 1;
+            for it in measure_items(meas) {
+                if let Item::NewPage(n) = it {
+                    if !out.iter().any(|(p, _)| *p == n) {
+                        out.push((n, measure));
+                    }
+                }
+            }
+        }
+    }
+    out.sort();
+    out
+}
+
+/// Round to 3 decimals with ties-to-even, matching the reference
+/// scorer's Python `round` exactly.
+pub(crate) fn round3(x: f64) -> f64 {
+    (x * 1000.0).round_ties_even() / 1000.0
+}
+
+/// Flatten a Partwise 3.1 document to [`ScoreEvent`]s, mirroring the
+/// reference strict-F1 scorer's event extraction (measure-relative
+/// onsets, per-measure divisions, document-global staff index).
+pub fn score_events(xml: &str) -> Result<Vec<ScoreEvent>, String> {
+    let mut out: Vec<ScoreEvent> = Vec::new();
+    let mut staff_base = 0u32;
+    for part_xml in elements(xml, "part") {
+        let mut divisions = 1u32;
+        let mut part_staves = 1u32;
+        for (ordinal0, meas) in elements(part_xml, "measure").into_iter().enumerate() {
+            let measure = ordinal0 as u32 + 1;
+            let items = measure_items(meas);
+            for it in &items {
+                if let Item::Attributes(a) = it {
+                    if let Some(d) = a.divisions {
+                        if d > 0 {
+                            divisions = d;
+                        }
+                    }
+                    if let Some(s) = a.staves {
+                        part_staves = part_staves.max(s.max(1));
+                    }
+                }
+            }
+            let div = divisions as f64;
+            let mut cursor = 0i64;
+            let mut last_onset = 0i64;
+            let mut last_staff = 1u32;
+            for it in items {
+                match it {
+                    Item::Attributes(_) | Item::NewPage(_) => {}
+                    // No lower clamp: the reference lets the cursor go
+                    // negative on over-long backups.
+                    Item::Backup(d) => {
+                        cursor -= d;
+                    }
+                    Item::Forward(d) => {
+                        cursor += d;
+                    }
+                    Item::Note(n) => {
+                        // Grace notes keep flowing with duration zero, so
+                        // they still emit pitched events and move last_onset.
+                        let mut dur = n.duration.unwrap_or(0);
+                        if n.grace {
+                            dur = 0;
+                        }
+                        let onset = if n.chord { last_onset } else { cursor };
+                        let local = n.staff.unwrap_or(last_staff).max(1);
+                        last_staff = local;
+                        part_staves = part_staves.max(local);
+                        if let Some((step, alter, octave)) = n.pitch {
+                            out.push(ScoreEvent {
+                                measure,
+                                onset: round3(onset as f64 / div),
+                                midi: (octave + 1) * 12 + step_semitone(step) + alter,
+                                dur: round3(dur as f64 / div),
+                                staff: staff_base + local - 1,
+                                step,
+                                alter,
+                            });
+                        }
+                        if !n.chord {
+                            last_onset = cursor;
+                            cursor += dur;
+                        }
+                    }
+                }
+            }
+        }
+        staff_base += part_staves;
+    }
+    out.sort_by(|a, b| {
+        a.measure
+            .cmp(&b.measure)
+            .then(a.onset.partial_cmp(&b.onset).unwrap())
+            .then(a.midi.cmp(&b.midi))
+            .then(a.dur.partial_cmp(&b.dur).unwrap())
+            .then(a.staff.cmp(&b.staff))
+            .then(a.step.cmp(&b.step))
+            .then(a.alter.cmp(&b.alter))
+    });
+    Ok(out)
+}
+
+enum Item {
+    Attributes(AttrEv),
+    NewPage(u32),
+    Backup(i64),
+    Forward(i64),
+    Note(NoteEv),
+}
+
+fn measure_items(meas: &str) -> Vec<Item> {
+    // Walk the measure body in document order, dispatching on each
+    // top-level element.
+    let mut out = Vec::new();
+    let mut rest = meas;
+    // Skip the opening <measure ...> tag itself.
+    if let Some(q) = rest.find('>') {
+        rest = &rest[q + 1..];
+    }
+    while let Some(p) = rest.find('<') {
+        rest = &rest[p..];
+        // Exact `</measure>` only: layout tags like `</measure-layout>`
+        // and `</measure-distance>` share the prefix and must not end the
+        // measure (they swallowed whole MuseScore measures, hiding all
+        // notes and the divisions that followed).
+        if rest.starts_with("</measure>") {
+            break;
+        } else if rest.starts_with("<attributes") {
+            let end = rest
+                .find("</attributes>")
+                .map(|q| q + "</attributes>".len());
+            if let Some(e) = end {
+                out.push(Item::Attributes(parse_attributes(&rest[..e])));
+                rest = &rest[e..];
+            } else {
+                break;
+            }
+        } else if rest.starts_with("<print") {
+            let e = rest.find('>').map(|q| q + 1).unwrap_or(rest.len());
+            let tag = &rest[..e];
+            if tag.contains("new-page=\"yes\"") {
+                let n = tag
+                    .split("page-number=\"")
+                    .nth(1)
+                    .and_then(|s| s.split('"').next())
+                    .and_then(|s| s.parse::<u32>().ok())
+                    .unwrap_or(1);
+                out.push(Item::NewPage(n.max(1)));
+                // A print tag never carries notes; continue after it.
+            }
+            rest = &rest[e..];
+        } else if rest.starts_with("<note") {
+            let e = rest.find("</note>").map(|q| q + "</note>".len());
+            if let Some(e) = end_some(e) {
+                out.push(Item::Note(parse_note(&rest[..e])));
+                rest = &rest[e..];
+            } else {
+                break;
+            }
+        } else if rest.starts_with("<backup>") || rest.starts_with("<backup ") {
+            let e = rest.find("</backup>").map(|q| q + "</backup>".len());
+            if let Some(e) = end_some(e) {
+                let d = tag_text(&rest[..e], "duration")
+                    .and_then(|s| s.parse::<i64>().ok())
+                    .unwrap_or(0);
+                out.push(Item::Backup(d));
+                rest = &rest[e..];
+            } else {
+                break;
+            }
+        } else if rest.starts_with("<forward>") || rest.starts_with("<forward ") {
+            let e = rest.find("</forward>").map(|q| q + "</forward>".len());
+            if let Some(e) = end_some(e) {
+                let d = tag_text(&rest[..e], "duration")
+                    .and_then(|s| s.parse::<i64>().ok())
+                    .unwrap_or(0);
+                out.push(Item::Forward(d));
+                rest = &rest[e..];
+            } else {
+                break;
+            }
+        } else {
+            // Unknown element (direction, harmony, figured-bass, ...):
+            // skip one tag.
+            match rest.find('>') {
+                Some(q) => rest = &rest[q + 1..],
+                None => break,
+            }
+        }
+    }
+    return out;
+
+    fn end_some(e: Option<usize>) -> Option<usize> {
+        e
+    }
+}
+
+fn parse_attributes(s: &str) -> AttrEv {
+    let divisions = tag_text(s, "divisions").and_then(|v| v.parse::<u32>().ok());
+    let time = match (tag_text(s, "beats"), tag_text(s, "beat-type")) {
+        (Some(b), Some(t)) => match (b.parse::<u32>(), t.parse::<u32>()) {
+            (Ok(beats), Ok(beat_type)) if beats > 0 => Some(TimeSig { beats, beat_type }),
+            _ => None,
+        },
+        _ => None,
+    };
+    let key_fifths = tag_text(s, "fifths").and_then(|v| v.parse::<i32>().ok());
+    let staves = tag_text(s, "staves").and_then(|v| v.parse::<u32>().ok());
+    // `elements` drops opening tags, so scan clefs with attributes intact.
+    let mut clefs = Vec::new();
+    let mut rest = s;
+    while let Some(p) = rest.find("<clef") {
+        let body = &rest[p..];
+        let num = body
+            .split("number=\"")
+            .nth(1)
+            .and_then(|t| t.split('"').next())
+            .and_then(|t| t.parse::<u32>().ok())
+            .unwrap_or(1)
+            .max(1);
+        let end = body.find("</clef>").map(|q| q + "</clef>".len());
+        if let Some(e) = end {
+            let inner = &body[..e];
+            let sign = tag_text(inner, "sign")
+                .and_then(|t| t.chars().next())
+                .unwrap_or('G');
+            let line = tag_text(inner, "line")
+                .and_then(|t| t.parse::<u32>().ok())
+                .unwrap_or(2);
+            clefs.push((num, sign, line));
+            rest = &body[e..];
+        } else {
+            break;
+        }
+    }
+    AttrEv {
+        divisions,
+        time,
+        key_fifths,
+        staves,
+        clefs,
+    }
+}
+
+fn parse_note(s: &str) -> NoteEv {
+    let grace = has_open(s, "grace");
+    let chord = has_open(s, "chord");
+    let rest = has_open(s, "rest");
+    // Whole-bar rest (`<rest measure="yes"/>`): a single `bar-rest`
+    // token regardless of meter (4.5 beats in 9/8 has no plain token).
+    let measure_rest = match s.find("<rest") {
+        Some(p) => {
+            let t = &s[p..];
+            let e = t.find('>').map(|q| q + 1).unwrap_or(t.len());
+            t[..e].contains("measure=\"yes\"")
+        }
+        None => false,
+    };
+    let (mut tie_start, mut tie_stop) = (false, false);
+    let mut pos = 0;
+    while let Some(p) = s[pos..].find("<tie") {
+        let t = &s[pos + p..];
+        let e = t.find('>').map(|q| q + 1).unwrap_or(t.len());
+        let tag = &t[..e];
+        if tag.contains("type=\"start\"") {
+            tie_start = true;
+        }
+        if tag.contains("type=\"stop\"") {
+            tie_stop = true;
+        }
+        pos += p + e;
+    }
+    let pitch = if rest {
+        None
+    } else {
+        let step = tag_text(s, "step")
+            .and_then(|v| v.chars().next())
+            .unwrap_or('C');
+        let alter = tag_text(s, "alter")
+            .and_then(|v| v.parse::<i32>().ok())
+            .unwrap_or(0);
+        let octave = tag_text(s, "octave")
+            .and_then(|v| v.parse::<i32>().ok())
+            .unwrap_or(4);
+        let _midi_check = (octave + 1) * 12 + step_semitone(step.to_ascii_uppercase()) + alter;
+        let _ = _midi_check;
+        Some((step.to_ascii_uppercase(), alter, octave))
+    };
+    let tuplet_ratio = match (
+        tag_text(s, "actual-notes").and_then(|v| v.parse::<u32>().ok()),
+        tag_text(s, "normal-notes").and_then(|v| v.parse::<u32>().ok()),
+    ) {
+        (Some(a), Some(n)) if a > 0 && n > 0 => Some((a, n)),
+        _ => None,
+    };
+    let (mut tuplet_start, mut tuplet_stop) = (None, None);
+    let mut tpos = 0;
+    while let Some(p) = s[tpos..].find("<tuplet") {
+        let t = &s[tpos + p..];
+        let e = t.find('>').map(|q| q + 1).unwrap_or(t.len());
+        let tag = &t[..e];
+        // Malformed marker (no number): default 1, like MuseScore.
+        let num = tag
+            .split("number=\"")
+            .nth(1)
+            .and_then(|v| v.split('"').next())
+            .and_then(|v| v.parse::<u32>().ok())
+            .unwrap_or(1)
+            .max(1);
+        if tag.contains("type=\"start\"") {
+            tuplet_start = Some(num);
+        }
+        if tag.contains("type=\"stop\"") {
+            tuplet_stop = Some(num);
+        }
+        tpos += p + e;
+    }
+    let duration = tag_text(s, "duration").and_then(|v| v.parse::<i64>().ok());
+    let voice = tag_text(s, "voice")
+        .and_then(|v| v.parse::<u32>().ok())
+        .unwrap_or(1);
+    // Digits-only, mirroring the reference scorer's `isdigit` check
+    // (a leading `+` or whitespace never counts as a staff number).
+    let staff = tag_text(s, "staff").and_then(|v| {
+        if !v.is_empty() && v.bytes().all(|b| b.is_ascii_digit()) {
+            v.parse::<u32>().ok()
+        } else {
+            None
+        }
+    });
+    NoteEv {
+        pitch,
+        duration,
+        voice,
+        staff,
+        chord,
+        grace,
+        tie_start,
+        tie_stop,
+        tuplet_ratio,
+        tuplet_start,
+        tuplet_stop,
+        measure_rest,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        bekern_events, page_breaks, parse_attributes, score_input_from_musicxml,
+        score_inputs_by_page, split_measures, staff_headers,
+    };
+    use crate::SCORE_DIVISIONS;
+
+    const TIED: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
+<score-partwise version="3.1">
+<part-list><score-part id="P1"><part-name>Voice</part-name></score-part></part-list>
+<part id="P1">
+<measure number="1">
+<attributes><divisions>4</divisions><key><fifths>0</fifths></key><time><beats>4</beats><beat-type>4</beat-type></time></attributes>
+<note default-x="109.89"><pitch><step>C</step><octave>4</octave></pitch><duration>4</duration><voice>1</voice><tie type="start"/></note>
+</measure>
+<measure number="2">
+<note><pitch><step>C</step><octave>4</octave></pitch><duration>4</duration><voice>1</voice><tie type="stop"/></note>
+<note><pitch><step>D</step><alter>1</alter><octave>4</octave></pitch><duration>4</duration><voice>1</voice></note>
+<note><rest/><duration>4</duration><voice>1</voice></note>
+</measure>
+</part>
+</score-partwise>"#;
+
+    #[test]
+    fn import_merges_ties_and_keeps_rests() {
+        let input = score_input_from_musicxml(TIED).expect("import parses");
+        // House grid, not the file's divisions=4: beats are unaffected.
+        assert_eq!(input.divisions, SCORE_DIVISIONS);
+        assert_eq!(input.parts.len(), 1);
+        let notes = &input.parts[0].notes;
+        assert_eq!(notes.len(), 3);
+        // Measure 1 holds one quarter of 4/4 (a pickup-length bar), so
+        // measure 2 starts on the nominal grid at 4.0 beats. The tie merge
+        // (dur 2.0) and the kept rest are unaffected by the snap.
+        assert_eq!(notes[0].pitch.as_deref(), Some("C4"));
+        assert_eq!((notes[0].onset, notes[0].dur), (0.0, 2.0));
+        assert_eq!(notes[1].pitch.as_deref(), Some("D#4"));
+        assert_eq!((notes[1].onset, notes[1].dur), (5.0, 1.0));
+        assert!(notes[2].rest);
+        assert_eq!((notes[2].onset, notes[2].dur), (6.0, 1.0));
+    }
+
+    const PAGED: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
+<score-partwise version="3.1">
+<part-list><score-part id="P1"><part-name>Voice</part-name></score-part></part-list>
+<part id="P1">
+<measure number="1">
+<attributes><divisions>2</divisions><time><beats>2</beats><beat-type>4</beat-type></time></attributes>
+<note><pitch><step>E</step><octave>4</octave></pitch><duration>2</duration><voice>1</voice></note>
+</measure>
+<measure number="2">
+<print new-page="yes" page-number="2"/>
+<note><pitch><step>G</step><octave>4</octave></pitch><duration>2</duration><voice>1</voice></note>
+</measure>
+</part>
+</score-partwise>"#;
+
+    const PICKUP: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
+<score-partwise version="3.1">
+<part-list><score-part id="P1"><part-name>Voice</part-name></score-part></part-list>
+<part id="P1">
+<measure number="1">
+<attributes><divisions>4</divisions><time><beats>4</beats><beat-type>4</beat-type></time></attributes>
+<note><pitch><step>C</step><octave>4</octave></pitch><duration>2</duration><voice>1</voice></note>
+</measure>
+<measure number="2">
+<note><pitch><step>D</step><octave>4</octave></pitch><duration>4</duration><voice>1</voice></note>
+<note><pitch><step>E</step><octave>4</octave></pitch><duration>4</duration><voice>1</voice></note>
+</measure>
+</part>
+</score-partwise>"#;
+
+    const EVENTS: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
+<score-partwise version="3.1">
+<part-list>
+<score-part id="P1"><part-name>Voice</part-name></score-part>
+<score-part id="P2"><part-name>Bass</part-name></score-part>
+</part-list>
+<part id="P1">
+<measure number="1">
+<attributes><divisions>32</divisions><time><beats>4</beats><beat-type>4</beat-type></time></attributes>
+<note><pitch><step>C</step><octave>4</octave></pitch><duration>16</duration><voice>1</voice></note>
+</measure>
+<measure number="2">
+<note><pitch><step>D</step><octave>4</octave></pitch><duration>32</duration><voice>1</voice></note>
+<note><grace/><pitch><step>D</step><octave>5</octave></pitch><voice>1</voice></note>
+<note><pitch><step>E</step><octave>4</octave></pitch><duration>32</duration><voice>1</voice></note>
+<note><chord/><pitch><step>G</step><octave>4</octave></pitch><duration>32</duration><voice>1</voice></note>
+<note><pitch><step>F</step><octave>4</octave></pitch><duration>32</duration><voice>1</voice></note>
+<note><pitch><step>G</step><octave>4</octave></pitch><duration>32</duration><voice>1</voice></note>
+</measure>
+<measure number="3">
+<attributes><time><beats>2</beats><beat-type>4</beat-type></time></attributes>
+<note><pitch><step>A</step><octave>4</octave></pitch><duration>32</duration><voice>1</voice></note>
+<note><pitch><step>B</step><octave>4</octave></pitch><duration>32</duration><voice>1</voice></note>
+</measure>
+<measure number="4">
+<attributes><time><beats>4</beats><beat-type>4</beat-type></time></attributes>
+<note><pitch><step>C</step><octave>5</octave></pitch><duration>128</duration><voice>1</voice></note>
+<backup><duration>128</duration></backup>
+<note><pitch><step>A</step><octave>3</octave></pitch><duration>64</duration><voice>2</voice><staff>1</staff></note>
+<note><pitch><step>G</step><octave>3</octave></pitch><duration>64</duration><voice>2</voice><staff>1</staff></note>
+</measure>
+</part>
+<part id="P2">
+<measure number="1">
+<attributes><divisions>32</divisions><time><beats>4</beats><beat-type>4</beat-type></time></attributes>
+<note><pitch><step>C</step><octave>3</octave></pitch><duration>32</duration><voice>1</voice></note>
+</measure>
+</part>
+</score-partwise>"#;
+
+    // Cross-staff unison ties (ds0462 shape): staff 1 and staff 2 tie
+    // the same pitch with overlapping chains. Voice-only tie/cursor
+    // maps collide them; staff-qualified maps merge each chain
+    // independently.
+    const CROSS_STAFF_TIES: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
+<score-partwise version="3.1">
+<part-list><score-part id="P1"><part-name>Piano</part-name></score-part></part-list>
+<part id="P1">
+<measure number="1">
+<attributes><divisions>4</divisions><staves>2</staves><key><fifths>0</fifths></key><time><beats>4</beats><beat-type>4</beat-type></time></attributes>
+<note><pitch><step>C</step><octave>4</octave></pitch><duration>4</duration><voice>1</voice><staff>1</staff><tie type="start"/></note>
+<backup><duration>16</duration></backup>
+<note><pitch><step>C</step><octave>4</octave></pitch><duration>4</duration><voice>1</voice><staff>2</staff><tie type="start"/></note>
+</measure>
+<measure number="2">
+<note><pitch><step>C</step><octave>4</octave></pitch><duration>4</duration><voice>1</voice><staff>1</staff><tie type="stop"/></note>
+<backup><duration>16</duration></backup>
+<note><pitch><step>C</step><octave>4</octave></pitch><duration>4</duration><voice>1</voice><staff>2</staff><tie type="stop"/></note>
+</measure>
+</part>
+</score-partwise>"#;
+
+    #[test]
+    fn cross_staff_unison_ties_merge_independently() {
+        let input = score_input_from_musicxml(CROSS_STAFF_TIES).expect("import parses");
+        let mut got: Vec<(String, f64, f64)> = input.parts[0]
+            .notes
+            .iter()
+            .filter(|n| !n.rest)
+            .map(|n| (n.pitch.clone().unwrap(), n.onset, n.dur))
+            .collect();
+        got.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        assert_eq!(
+            got,
+            vec![("C4".to_string(), 0.0, 2.0), ("C4".to_string(), 0.0, 2.0),]
+        );
+    }
+
+    #[test]
+    fn score_events_mirror_the_reference_event_model() {
+        use super::{score_events, ScoreEvent};
+        let ev = score_events(EVENTS).expect("events parse");
+        // Sorted by (measure, onset, midi, …); grace note absent.
+        // Staff indices are 0-based, matching the reference scorer
+        // (document-global staff base plus staff minus one).
+        let want = vec![
+            ScoreEvent {
+                measure: 1,
+                onset: 0.0,
+                midi: 48,
+                dur: 1.0,
+                staff: 1,
+                step: 'C',
+                alter: 0,
+            },
+            ScoreEvent {
+                measure: 1,
+                onset: 0.0,
+                midi: 60,
+                dur: 0.5,
+                staff: 0,
+                step: 'C',
+                alter: 0,
+            },
+            ScoreEvent {
+                measure: 2,
+                onset: 0.0,
+                midi: 62,
+                dur: 1.0,
+                staff: 0,
+                step: 'D',
+                alter: 0,
+            },
+            ScoreEvent {
+                measure: 2,
+                onset: 1.0,
+                midi: 64,
+                dur: 1.0,
+                staff: 0,
+                step: 'E',
+                alter: 0,
+            },
+            ScoreEvent {
+                measure: 2,
+                onset: 1.0,
+                midi: 67,
+                dur: 1.0,
+                staff: 0,
+                step: 'G',
+                alter: 0,
+            },
+            ScoreEvent {
+                measure: 2,
+                onset: 1.0,
+                midi: 74,
+                dur: 0.0,
+                staff: 0,
+                step: 'D',
+                alter: 0,
+            },
+            ScoreEvent {
+                measure: 2,
+                onset: 2.0,
+                midi: 65,
+                dur: 1.0,
+                staff: 0,
+                step: 'F',
+                alter: 0,
+            },
+            ScoreEvent {
+                measure: 2,
+                onset: 3.0,
+                midi: 67,
+                dur: 1.0,
+                staff: 0,
+                step: 'G',
+                alter: 0,
+            },
+            ScoreEvent {
+                measure: 3,
+                onset: 0.0,
+                midi: 69,
+                dur: 1.0,
+                staff: 0,
+                step: 'A',
+                alter: 0,
+            },
+            ScoreEvent {
+                measure: 3,
+                onset: 1.0,
+                midi: 71,
+                dur: 1.0,
+                staff: 0,
+                step: 'B',
+                alter: 0,
+            },
+            ScoreEvent {
+                measure: 4,
+                onset: 0.0,
+                midi: 57,
+                dur: 2.0,
+                staff: 0,
+                step: 'A',
+                alter: 0,
+            },
+            ScoreEvent {
+                measure: 4,
+                onset: 0.0,
+                midi: 72,
+                dur: 4.0,
+                staff: 0,
+                step: 'C',
+                alter: 0,
+            },
+            ScoreEvent {
+                measure: 4,
+                onset: 2.0,
+                midi: 55,
+                dur: 2.0,
+                staff: 0,
+                step: 'G',
+                alter: 0,
+            },
+        ];
+        assert_eq!(ev, want);
+    }
+
+    #[test]
+    fn import_snaps_measures_to_the_nominal_grid() {
+        // Measure 1 is a half-beat pickup: measure 2 must start on the
+        // nominal grid (4.0 beats), not at the running cursor (0.5).
+        let input = score_input_from_musicxml(PICKUP).expect("import parses");
+        let notes = &input.parts[0].notes;
+        assert_eq!(notes.len(), 3);
+        assert_eq!((notes[0].onset, notes[0].dur), (0.0, 0.5));
+        assert_eq!((notes[1].onset, notes[1].dur), (4.0, 1.0));
+        assert_eq!((notes[2].onset, notes[2].dur), (5.0, 1.0));
+    }
+
+    #[test]
+    fn import_emits_house_grid_divisions() {
+        // Beats are grid-independent; the emitted tick grid must be the
+        // house 480 so SER tick symbols compare with mapper output
+        // (boxnote-mapper also emits 480), whatever the file used.
+        let input = score_input_from_musicxml(TIED).expect("import parses");
+        assert_eq!(input.divisions, 480);
+        assert_eq!(
+            (input.parts[0].notes[0].onset, input.parts[0].notes[0].dur),
+            (0.0, 2.0)
+        );
+        let pages = score_inputs_by_page(PAGED).expect("import parses");
+        assert!(pages.iter().all(|p| p.input.divisions == 480));
+    }
+
+    #[test]
+    fn import_splits_pages_at_page_breaks() {
+        let pages = score_inputs_by_page(PAGED).expect("import parses");
+        assert_eq!(pages.len(), 2);
+        assert_eq!(pages[0].page, 1);
+        assert_eq!(pages[0].input.parts[0].notes.len(), 1);
+        assert_eq!(
+            pages[0].input.parts[0].notes[0].pitch.as_deref(),
+            Some("E4")
+        );
+        assert_eq!(pages[1].page, 2);
+        assert_eq!(
+            pages[1].input.parts[0].notes[0].pitch.as_deref(),
+            Some("G4")
+        );
+        // Whole-score import ignores page structure.
+        let whole = score_input_from_musicxml(PAGED).expect("import parses");
+        assert_eq!(whole.parts[0].notes.len(), 2);
+    }
+
+    const CHORD_BACKUP: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
+<score-partwise version="3.1">
+<part-list><score-part id="P1"><part-name>Piano</part-name></score-part></part-list>
+<part id="P1">
+<measure number="1">
+<attributes><divisions>4</divisions></attributes>
+<note><pitch><step>C</step><octave>4</octave></pitch><duration>4</duration><voice>1</voice></note>
+<note><chord/><pitch><step>E</step><octave>4</octave></pitch><duration>4</duration><voice>1</voice></note>
+<backup><duration>4</duration></backup>
+<note><pitch><step>G</step><octave>3</octave></pitch><duration>4</duration><voice>5</voice></note>
+</measure>
+</part>
+</score-partwise>"#;
+
+    /// MuseScore real-world header: `<print>` carries nested layout tags
+    /// (`system-layout`, `measure-layout`) before `<attributes>`, and the
+    /// score uses divisions=6. The nested print content must not swallow
+    /// the attributes: duration 24 ticks at divisions 6 is 4.0 beats, not
+    /// 24/480 = 0.05 (sample01 refs came out 80x too small this way).
+    const PRINT_HEADER_DIV6: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
+<score-partwise version="3.1">
+<part-list><score-part id="P1"><part-name>Voice</part-name></score-part></part-list>
+<part id="P1">
+<measure number="1" width="178.5">
+<print>
+<system-layout><system-margins><left-margin>115.34</left-margin><right-margin>0</right-margin></system-margins>
+<top-system-distance>434.17</top-system-distance></system-layout>
+<measure-layout><measure-distance>30</measure-distance></measure-layout>
+</print>
+<attributes><divisions>6</divisions><key><fifths>0</fifths></key><time><beats>2</beats><beat-type>2</beat-type></time></attributes>
+<direction placement="above"><direction-type><words>Lento non troppo.</words></direction-type><sound tempo="108"/></direction>
+<note><rest measure="yes"/><duration>24</duration><voice>1</voice></note>
+</measure>
+</part>
+</score-partwise>"#;
+
+    #[test]
+    fn import_reads_divisions_after_print_header() {
+        let input = score_input_from_musicxml(PRINT_HEADER_DIV6).expect("import parses");
+        assert_eq!(input.parts.len(), 1);
+        let notes = &input.parts[0].notes;
+        assert_eq!(notes.len(), 1);
+        assert!(notes[0].rest);
+        assert_eq!((notes[0].onset, notes[0].dur), (0.0, 4.0));
+    }
+
+    #[test]
+    fn import_bisect_print_vs_direction() {
+        // Same note with NO print header and NO direction: must parse.
+        let bare = PRINT_HEADER_DIV6
+            .replace("<print>\n<system-layout><system-margins><left-margin>115.34</left-margin><right-margin>0</right-margin></system-margins>\n<top-system-distance>434.17</top-system-distance></system-layout>\n<measure-layout><measure-distance>30</measure-distance></measure-layout>\n</print>\n", "")
+            .replace("<direction placement=\"above\"><direction-type><words>Lento non troppo.</words></direction-type><sound tempo=\"108\"/></direction>\n", "");
+        let input = score_input_from_musicxml(&bare).expect("bare parses");
+        assert_eq!(input.parts[0].notes.len(), 1);
+        // With direction but no print.
+        let nodir = PRINT_HEADER_DIV6.replace("<direction placement=\"above\"><direction-type><words>Lento non troppo.</words></direction-type><sound tempo=\"108\"/></direction>\n", "");
+        let input = score_input_from_musicxml(&nodir).expect("noprint-direction parses");
+        assert_eq!(input.parts[0].notes.len(), 1);
+    }
+
+    #[test]
+    fn import_handles_chords_and_backup_voices() {
+        let input = score_input_from_musicxml(CHORD_BACKUP).expect("import parses");
+        let notes = &input.parts[0].notes;
+        assert_eq!(notes.len(), 3);
+        assert_eq!(notes[0].pitch.as_deref(), Some("C4"));
+        assert_eq!(notes[0].voice, 1);
+        assert_eq!(notes[1].pitch.as_deref(), Some("E4"));
+        assert_eq!((notes[1].onset, notes[1].dur), (0.0, 1.0));
+        assert_eq!(notes[2].pitch.as_deref(), Some("G3"));
+        assert_eq!(notes[2].voice, 5);
+        assert_eq!((notes[2].onset, notes[2].dur), (0.0, 1.0));
+    }
+
+    const CLEFS_KEYS: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
+<score-partwise version="3.1">
+<part-list><score-part id="P1"><part-name>Piano</part-name></score-part><score-part id="P2"><part-name>Voice</part-name></score-part></part-list>
+<part id="P1">
+<measure number="1">
+<attributes><divisions>2</divisions><staves>2</staves><clef number="1"><sign>G</sign><line>2</line></clef><clef number="2"><sign>F</sign><line>4</line></clef><key><fifths>-1</fifths></key><time><beats>4</beats><beat-type>4</beat-type></time></attributes>
+<note><pitch><step>C</step><octave>4</octave></pitch><duration>2</duration><voice>1</voice><staff>1</staff></note>
+<note><pitch><step>E</step><octave>2</octave></pitch><duration>2</duration><voice>1</voice><staff>2</staff></note>
+</measure>
+</part>
+<part id="P2">
+<measure number="1">
+<attributes><divisions>2</divisions><clef><sign>C</sign><line>3</line></clef><key><fifths>0</fifths></key><time><beats>3</beats><beat-type>4</beat-type></time></attributes>
+<note><rest/><duration>6</duration><voice>1</voice></note>
+</measure>
+</part>
+</score-partwise>"#;
+
+    #[test]
+    fn attributes_parse_clefs_per_staff() {
+        let a = parse_attributes(
+            "<divisions>2</divisions><staves>2</staves>\
+             <clef number=\"1\"><sign>G</sign><line>2</line></clef>\
+             <clef number=\"2\"><sign>F</sign><line>4</line></clef>",
+        );
+        assert_eq!(a.clefs, vec![(1, 'G', 2), (2, 'F', 4)]);
+        // Missing number defaults to staff 1.
+        let b = parse_attributes("<clef><sign>C</sign><line>3</line></clef>");
+        assert_eq!(b.clefs, vec![(1, 'C', 3)]);
+    }
+
+    #[test]
+    fn page_breaks_start_at_one_one() {
+        // No print markers: single page.
+        assert_eq!(page_breaks(CLEFS_KEYS), vec![(1, 1)]);
+    }
+
+    const THREE_BARS: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
+<score-partwise version="3.1">
+<part-list><score-part id="P1"><part-name>Piano</part-name></score-part></part-list>
+<part id="P1">
+<measure number="1">
+<attributes><divisions>2</divisions><clef><sign>G</sign><line>2</line></clef><key><fifths>0</fifths></key><time><beats>4</beats><beat-type>4</beat-type></time></attributes>
+<note><pitch><step>C</step><octave>4</octave></pitch><duration>2</duration><voice>1</voice></note>
+</measure>
+<measure number="2">
+<note><pitch><step>D</step><octave>4</octave></pitch><duration>2</duration><voice>1</voice></note>
+</measure>
+<measure number="3">
+<note><pitch><step>E</step><octave>4</octave></pitch><duration>2</duration><voice>1</voice></note>
+</measure>
+</part>
+</score-partwise>"#;
+
+    #[test]
+    fn split_measures_chunks_consecutive_bars_with_headers() {
+        let chunks = split_measures(THREE_BARS, 2).expect("split parses");
+        assert_eq!(chunks.len(), 2);
+        assert_eq!((chunks[0].0, chunks[1].0), (1, 3));
+        for (first, xml) in &chunks {
+            // Each chunk is standalone: part-list present, events parse,
+            // headers carried (G/2, key+0, 4/4 on staff 0).
+            assert!(xml.contains("<part-list>"), "chunk {first}: part-list");
+            let evs = bekern_events(xml).expect("chunk parses");
+            assert!(!evs.is_empty(), "chunk {first}: notes");
+            let h = staff_headers(xml).expect("headers parse");
+            assert_eq!((h[0].clef_sign, h[0].clef_line), ('G', 2));
+            assert_eq!((h[0].key_fifths, h[0].beats, h[0].beat_type), (0, 4, 4));
+        }
+        // Chunk 1 holds bars 1-2 (C4, D4), chunk 2 holds bar 3 (E4).
+        let names = |xml: &str| {
+            bekern_events(xml)
+                .unwrap()
+                .iter()
+                .filter_map(|e| e.pitch)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(names(&chunks[0].1), vec![('C', 4, 0), ('D', 4, 0)]);
+        assert_eq!(names(&chunks[1].1), vec![('E', 4, 0)]);
+    }
+
+    #[test]
+    fn bekern_events_keep_rests_ties_and_flags_grace() {
+        let evs = bekern_events(CLEFS_KEYS).expect("events parse");
+        // Two pitched notes + one rest; no ties, no grace here.
+        assert_eq!(evs.len(), 3);
+        assert_eq!(evs[0].pitch, Some(('C', 4, 0)));
+        assert_eq!((evs[0].onset, evs[0].dur_beats), (0.0, 1.0));
+        assert_eq!((evs[0].voice, evs[0].staff), (1, 0));
+        assert_eq!(evs[1].pitch, Some(('E', 2, 0)));
+        assert_eq!(evs[1].staff, 1);
+        assert_eq!(evs[2].pitch, None);
+        assert_eq!((evs[2].onset, evs[2].dur_beats), (0.0, 3.0));
+        assert!(!evs.iter().any(|e| e.tie_start || e.tie_stop || e.grace));
+    }
+
+    #[test]
+    fn staff_headers_carry_first_clef_key_time_per_staff() {
+        let h = staff_headers(CLEFS_KEYS).expect("headers parse");
+        assert_eq!(h.len(), 3);
+        assert_eq!((h[0].staff, h[0].clef_sign, h[0].clef_line), (0, 'G', 2));
+        assert_eq!((h[0].key_fifths, h[0].beats, h[0].beat_type), (-1, 4, 4));
+        assert_eq!((h[1].staff, h[1].clef_sign, h[1].clef_line), (1, 'F', 4));
+        assert_eq!((h[2].staff, h[2].clef_sign, h[2].clef_line), (2, 'C', 3));
+        assert_eq!((h[2].key_fifths, h[2].beats, h[2].beat_type), (0, 3, 4));
+    }
+}

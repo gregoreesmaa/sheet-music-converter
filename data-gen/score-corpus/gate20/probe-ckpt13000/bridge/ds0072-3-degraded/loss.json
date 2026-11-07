@@ -1,0 +1,86 @@
+{
+  "entries": [
+    {
+      "severity": "loss",
+      "kind": "overlap-clamped",
+      "message": "onset moved +240 ticks to resolve voice-1 overlap",
+      "part": "decoded",
+      "note_index": 82
+    },
+    {
+      "severity": "loss",
+      "kind": "overlap-clamped",
+      "message": "onset moved +240 ticks to resolve voice-2 overlap",
+      "part": "decoded",
+      "note_index": 83
+    },
+    {
+      "severity": "loss",
+      "kind": "overlap-clamped",
+      "message": "onset moved +240 ticks to resolve voice-3 overlap",
+      "part": "decoded",
+      "note_index": 84
+    },
+    {
+      "severity": "loss",
+      "kind": "note-dropped-overlap",
+      "message": "note fully covered by an earlier voice-3 note; dropped",
+      "part": "decoded",
+      "note_index": 78
+    },
+    {
+      "severity": "loss",
+      "kind": "note-dropped-overlap",
+      "message": "note fully covered by an earlier voice-3 note; dropped",
+      "part": "decoded",
+      "note_index": 85
+    },
+    {
+      "severity": "loss",
+      "kind": "note-dropped-overlap",
+      "message": "note fully covered by an earlier voice-3 note; dropped",
+      "part": "decoded",
+      "note_index": 79
+    },
+    {
+      "severity": "loss",
+      "kind": "note-dropped-overlap",
+      "message": "note fully covered by an earlier voice-3 note; dropped",
+      "part": "decoded",
+      "note_index": 86
+    },
+    {
+      "severity": "loss",
+      "kind": "overlap-clamped",
+      "message": "onset moved +240 ticks to resolve voice-4 overlap",
+      "part": "decoded",
+      "note_index": 87
+    },
+    {
+      "severity": "loss",
+      "kind": "note-dropped-overlap",
+      "message": "note fully covered by an earlier voice-4 note; dropped",
+      "part": "decoded",
+      "note_index": 81
+    },
+    {
+      "severity": "loss",
+      "kind": "note-dropped-overlap",
+      "message": "note fully covered by an earlier voice-4 note; dropped",
+      "part": "decoded",
+      "note_index": 88
+    },
+    {
+      "severity": "info",
+      "kind": "rest-inserted",
+      "message": "voice 4 measure 1: gap filled with rests",
+      "part": "decoded"
+    },
+    {
+      "severity": "info",
+      "kind": "rest-inserted",
+      "message": "voice 4 measure 1: gap filled with rests",
+      "part": "decoded"
+    }
+  ]
+}

@@ -1,0 +1,29 @@
+{
+  "v3_med": {
+    "max_abs_displacement_px": 3.0,
+    "field_sigma_px": 14.0,
+    "ink_amplitude": 0.1,
+    "grain_sigma": 1.6,
+    "positional_dark_recall": 0.8255,
+    "dark_count_ratio": 0.9984,
+    "ink_mass_ratio": 1.1008
+  },
+  "v3_high": {
+    "max_abs_displacement_px": 5.0,
+    "field_sigma_px": 10.0,
+    "ink_amplitude": 0.14,
+    "grain_sigma": 2.2,
+    "positional_dark_recall": 0.7164,
+    "dark_count_ratio": 1.0028,
+    "ink_mass_ratio": 1.1113
+  },
+  "v3_scribbly": {
+    "max_abs_displacement_px": 8.0,
+    "field_sigma_px": 8.0,
+    "ink_amplitude": 0.2,
+    "grain_sigma": 3.0,
+    "positional_dark_recall": 0.631,
+    "dark_count_ratio": 1.0002,
+    "ink_mass_ratio": 1.1175
+  }
+}

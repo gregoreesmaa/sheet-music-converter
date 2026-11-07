@@ -1,0 +1,14 @@
+{
+  "source_file": "sample02.mscx",
+  "format": "mscx",
+  "renderer": "musescore",
+  "font": "Gonville",
+  "image": "sample02_Gonville.png",
+  "pages": ["sample02_Gonville-1.png", "sample02_Gonville-2.png", "sample02_Gonville-3.png", "sample02_Gonville-4.png"],
+  "musicxml": "sample02_Gonville.musicxml",
+  "image_width": 1000,
+  "image_height": 700,
+  "note_count": 436,
+  "symbols": [],
+  "warnings": []
+}

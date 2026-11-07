@@ -1,0 +1,15 @@
+{
+  "input": "ds0336-3_d4.png",
+  "model": "classical",
+  "width": 1571,
+  "height": 2005,
+  "threshold": 140,
+  "min_fill": 0.22,
+  "staff_space_px": 62.0,
+  "systems": [],
+  "counts": {
+    "lines": 5,
+    "staves": 0,
+    "systems": 0
+  }
+}

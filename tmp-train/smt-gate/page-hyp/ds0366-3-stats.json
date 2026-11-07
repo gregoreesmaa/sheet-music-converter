@@ -1,0 +1,164 @@
+{
+ "barline": 9,
+ "midstream-header-row": 112,
+ "midstream-time-change": 2,
+ "midstream-star-cell": 38,
+ "beam-mark-dropped": 2,
+ "spine-drop": 4,
+ "extra-structure-cell": 4,
+ "midstream-key-change": 14,
+ "later-crop-headers-stripped": 12,
+ "tuplet-span-chunk": 1,
+ "crops-assembled": 3,
+ "seconds_page": 9.9,
+ "ntokens_page": 849,
+ "ncrops": 3,
+ "kind": "text-page",
+ "bridge_losses": {
+  "entries": [
+   {
+    "severity": "loss",
+    "kind": "note-dropped-overlap",
+    "message": "note fully covered by an earlier voice-1 note; dropped",
+    "part": "decoded",
+    "note_index": 22
+   },
+   {
+    "severity": "loss",
+    "kind": "note-dropped-overlap",
+    "message": "note fully covered by an earlier voice-1 note; dropped",
+    "part": "decoded",
+    "note_index": 23
+   },
+   {
+    "severity": "loss",
+    "kind": "note-dropped-overlap",
+    "message": "note fully covered by an earlier voice-1 note; dropped",
+    "part": "decoded",
+    "note_index": 24
+   },
+   {
+    "severity": "loss",
+    "kind": "note-dropped-overlap",
+    "message": "note fully covered by an earlier voice-1 note; dropped",
+    "part": "decoded",
+    "note_index": 25
+   },
+   {
+    "severity": "loss",
+    "kind": "note-dropped-overlap",
+    "message": "note fully covered by an earlier voice-2 note; dropped",
+    "part": "decoded",
+    "note_index": 36
+   },
+   {
+    "severity": "info",
+    "kind": "rest-inserted",
+    "message": "voice 1 measure 3: gap filled with rests",
+    "part": "decoded"
+   },
+   {
+    "severity": "info",
+    "kind": "rest-inserted",
+    "message": "voice 2 measure 3: gap filled with rests",
+    "part": "decoded"
+   },
+   {
+    "severity": "info",
+    "kind": "rest-inserted",
+    "message": "voice 2 measure 5: gap filled with rests",
+    "part": "decoded"
+   },
+   {
+    "severity": "info",
+    "kind": "rest-inserted",
+    "message": "voice 1 measure 6: gap filled with rests",
+    "part": "decoded"
+   },
+   {
+    "severity": "info",
+    "kind": "rest-inserted",
+    "message": "voice 2 measure 6: gap filled with rests",
+    "part": "decoded"
+   },
+   {
+    "severity": "loss",
+    "kind": "note-type-approximated",
+    "message": "320 ticks shown as eighth. (360 ticks)",
+    "part": "decoded"
+   },
+   {
+    "severity": "loss",
+    "kind": "note-type-approximated",
+    "message": "320 ticks shown as eighth. (360 ticks)",
+    "part": "decoded"
+   },
+   {
+    "severity": "loss",
+    "kind": "note-type-approximated",
+    "message": "320 ticks shown as eighth. (360 ticks)",
+    "part": "decoded"
+   },
+   {
+    "severity": "loss",
+    "kind": "note-type-approximated",
+    "message": "160 ticks shown as 16th. (180 ticks)",
+    "part": "decoded"
+   },
+   {
+    "severity": "loss",
+    "kind": "note-type-approximated",
+    "message": "160 ticks shown as 16th. (180 ticks)",
+    "part": "decoded"
+   },
+   {
+    "severity": "loss",
+    "kind": "note-type-approximated",
+    "message": "160 ticks shown as 16th. (180 ticks)",
+    "part": "decoded"
+   },
+   {
+    "severity": "loss",
+    "kind": "note-type-approximated",
+    "message": "160 ticks shown as 16th. (180 ticks)",
+    "part": "decoded"
+   },
+   {
+    "severity": "loss",
+    "kind": "note-type-approximated",
+    "message": "320 ticks shown as eighth. (360 ticks)",
+    "part": "decoded"
+   },
+   {
+    "severity": "info",
+    "kind": "rest-inserted",
+    "message": "voice 1 measure 3: gap filled with rests",
+    "part": "decoded"
+   },
+   {
+    "severity": "info",
+    "kind": "rest-inserted",
+    "message": "voice 2 measure 3: gap filled with rests",
+    "part": "decoded"
+   },
+   {
+    "severity": "info",
+    "kind": "rest-inserted",
+    "message": "voice 2 measure 5: gap filled with rests",
+    "part": "decoded"
+   },
+   {
+    "severity": "info",
+    "kind": "rest-inserted",
+    "message": "voice 1 measure 6: gap filled with rests",
+    "part": "decoded"
+   },
+   {
+    "severity": "info",
+    "kind": "rest-inserted",
+    "message": "voice 2 measure 6: gap filled with rests",
+    "part": "decoded"
+   }
+  ]
+ }
+}

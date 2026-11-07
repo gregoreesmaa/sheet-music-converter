@@ -1,0 +1,74 @@
+{
+ "barline": 1,
+ "midstream-star-cell": 1,
+ "extra-cell": 31,
+ "crops-assembled": 1,
+ "seconds_page": 11.6,
+ "ntokens_page": 1280,
+ "ncrops": 1,
+ "kind": "text-page",
+ "bridge_losses": {
+  "entries": [
+   {
+    "severity": "info",
+    "kind": "rest-inserted",
+    "message": "voice 1 measure 1: gap filled with rests",
+    "part": "decoded"
+   },
+   {
+    "severity": "info",
+    "kind": "rest-inserted",
+    "message": "voice 2 measure 1: gap filled with rests",
+    "part": "decoded"
+   },
+   {
+    "severity": "info",
+    "kind": "rest-inserted",
+    "message": "voice 1 measure 2: gap filled with rests",
+    "part": "decoded"
+   },
+   {
+    "severity": "info",
+    "kind": "rest-inserted",
+    "message": "voice 2 measure 2: gap filled with rests",
+    "part": "decoded"
+   },
+   {
+    "severity": "info",
+    "kind": "rest-inserted",
+    "message": "voice 3 measure 2: gap filled with rests",
+    "part": "decoded"
+   },
+   {
+    "severity": "info",
+    "kind": "rest-inserted",
+    "message": "voice 1 measure 1: gap filled with rests",
+    "part": "decoded"
+   },
+   {
+    "severity": "info",
+    "kind": "rest-inserted",
+    "message": "voice 2 measure 1: gap filled with rests",
+    "part": "decoded"
+   },
+   {
+    "severity": "info",
+    "kind": "rest-inserted",
+    "message": "voice 1 measure 2: gap filled with rests",
+    "part": "decoded"
+   },
+   {
+    "severity": "info",
+    "kind": "rest-inserted",
+    "message": "voice 2 measure 2: gap filled with rests",
+    "part": "decoded"
+   },
+   {
+    "severity": "info",
+    "kind": "rest-inserted",
+    "message": "voice 3 measure 2: gap filled with rests",
+    "part": "decoded"
+   }
+  ]
+ }
+}

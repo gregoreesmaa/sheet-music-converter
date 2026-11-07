@@ -1,0 +1,10 @@
+{
+  "matches": 0,
+  "ref_len": 145,
+  "hyp_len": 56,
+  "precision": 0.0,
+  "recall": 0.0,
+  "f1": 0.0,
+  "reference_sha256": "cf1eb7cb5d467d4c5dde60cf06760c70d1e24b87eb832ed98bb0db904a56c27e",
+  "hypothesis_sha256": "f99d4d43c58057a7309830d79ff80c170dc470987987d5dde19c1ede5e2d8354"
+}

@@ -1,0 +1,126 @@
+{
+  "input": "p083.png",
+  "model": "classical",
+  "width": 2500,
+  "height": 1946,
+  "threshold": 140,
+  "min_fill": 0.1,
+  "staff_space_px": 17.0,
+  "systems": [
+    {
+      "id": 0,
+      "bbox": [
+        0,
+        17,
+        2460,
+        47
+      ],
+      "staves": [
+        {
+          "id": 0,
+          "bbox": [
+            0,
+            17,
+            2460,
+            47
+          ],
+          "lines": [
+            19,
+            27,
+            35,
+            44
+          ],
+          "confidence": 0.558,
+          "complete": false
+        }
+      ]
+    },
+    {
+      "id": 1,
+      "bbox": [
+        0,
+        704,
+        2478,
+        741
+      ],
+      "staves": [
+        {
+          "id": 0,
+          "bbox": [
+            0,
+            704,
+            2478,
+            741
+          ],
+          "lines": [
+            706,
+            710,
+            738
+          ],
+          "confidence": 0.072000004,
+          "complete": false
+        }
+      ]
+    },
+    {
+      "id": 2,
+      "bbox": [
+        0,
+        1005,
+        2476,
+        1038
+      ],
+      "staves": [
+        {
+          "id": 0,
+          "bbox": [
+            0,
+            1005,
+            2476,
+            1038
+          ],
+          "lines": [
+            1007,
+            1021,
+            1035
+          ],
+          "confidence": 0.08400001,
+          "complete": false
+        }
+      ]
+    },
+    {
+      "id": 3,
+      "bbox": [
+        0,
+        1152,
+        2475,
+        1206
+      ],
+      "staves": [
+        {
+          "id": 0,
+          "bbox": [
+            0,
+            1152,
+            2475,
+            1206
+          ],
+          "lines": [
+            1154,
+            1169,
+            1185,
+            1203
+          ],
+          "confidence": 0.072000004,
+          "complete": false
+        }
+      ]
+    }
+  ],
+  "counts": {
+    "lines": 26,
+    "staves": 4,
+    "systems": 4
+  }
+}

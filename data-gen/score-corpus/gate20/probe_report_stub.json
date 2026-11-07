@@ -1,0 +1,82 @@
+{
+  "gate": "gate20",
+  "gate_manifest": "gate_manifest.json",
+  "status": "STUB - no probe run yet; fill on dev runs / the single pre-registered test run",
+  "protocol": {
+    "dev-probe": "run any ckpt any number of times; report per-page F1 + gate median + CIs",
+    "test-probe": "ONE run, pre-registered (ckpt id + decoding config committed before running); no tuning on test pages; report once; F1=0 on any validation failure",
+    "decoding": "fair-probe settings: --max-len 4608, greedy + grammar-constrain (same as ckpt-13000 baseline), record seconds/page",
+    "references": "per-page <id>-bekern.txt derived from ground-truth/*.musicxml with the frozen mvd ref procedure (converter/assembly-serialize musicxml import path; pin command in the filled report); scorer = strict symbol-F1 (matches/ref_len/hyp_len as in fair-probe *-report.json)"
+  },
+  "validation_rule": "decode output converted via assembly-serialize; validate_notes + validate_musicxml must report no errors; any error -> page F1 = 0 (F1=0 rule)",
+  "metrics": [
+    "per-page strict bekern F1 (clean and degraded reported separately, gate score = degraded)",
+    "median F1 + bootstrap 95% CI (B=10000, seed=gate20 seed stream gate20.stats)",
+    "max proxy-fixes per page",
+    "pct pages with >50 proxy-fixes",
+    "paired Wilcoxon signed-rank + sign test vs ckpt-13000 per-page F1 (two-sided, alpha=0.05)",
+    "score-serialization validity: 100% valid MusicXML 3.1 + .mscz pack per assembly-serialize validators",
+    "seconds/page"
+  ],
+  "fixes_note": "fixes are PROXY counts (correction-operation estimate) until the measure-atomic review UI exists; label every fixes number proxy",
+  "taxonomy": "pitch-sub / rhythm-sub / onset-shift / voice-misassign / structure / spurious-missing (per-page split on decode_bekern outputs)",
+  "baseline": {
+    "ckpt": "tmp-train/mvd-runs/fullmix/ckpt-13000.pt",
+    "config": "greedy + grammar-constrain, --max-len 4608",
+    "per_page_f1": {
+      "ds0072-3": null,
+      "ds0091-3": null,
+      "ds0091-5": null,
+      "ds0198-2": null,
+      "ds0324-7": null,
+      "ds0342-3": null,
+      "ds0351-6": null,
+      "ds0362-4": null,
+      "ds0364-3": null,
+      "ds0366-3": null,
+      "ds0367-2": null,
+      "ds0368-2": null,
+      "ds0369-3": null,
+      "ds0372-2": null,
+      "ds0382-2": null,
+      "sq7070319-1": null,
+      "sq7070319-3": null,
+      "sq7070781-2": null,
+      "sq7070781-3": null,
+      "sq8438915-5": null
+    },
+    "note": "held-out pages were never probed; fill by inference-only run (no training) when the probe runs"
+  },
+  "results": {
+    "dev-probe": {
+      "ds0091-3": null,
+      "ds0091-5": null,
+      "ds0198-2": null,
+      "ds0324-7": null,
+      "ds0364-3": null,
+      "ds0366-3": null,
+      "ds0367-2": null,
+      "ds0372-2": null,
+      "ds0382-2": null,
+      "sq7070319-1": null,
+      "sq7070781-3": null,
+      "sq8438915-5": null
+    },
+    "test-probe": {
+      "ds0072-3": null,
+      "ds0342-3": null,
+      "ds0351-6": null,
+      "ds0362-4": null,
+      "ds0368-2": null,
+      "ds0369-3": null,
+      "sq7070319-3": null,
+      "sq7070781-2": null
+    },
+    "gate_median_f1": null,
+    "gate_median_ci95": null,
+    "max_proxy_fixes": null,
+    "pct_pages_over_50": null,
+    "wilcoxon_vs_ckpt13000": null,
+    "sign_vs_ckpt13000": null
+  }
+}

@@ -1,0 +1,15 @@
+{
+    "page":  "ds0382-2",
+    "bars":  0,
+    "tokens":  0,
+    "ref":  "ds0382-2-bekern.txt",
+    "ref_bytes":  0,
+    "protocol":  "EMPTY",
+    "render_measures":  0,
+    "split_mscx_measures":  0,
+    "split_musicxml_measures":  0,
+    "vbox_frames":  2,
+    "visual":  "vv2-11 two-column",
+    "visual_notation_free":  true,
+    "note":  "notation-free page: never fabricate a note ref"
+}

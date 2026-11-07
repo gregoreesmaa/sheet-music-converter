@@ -1,0 +1,16 @@
+﻿bulk run started
+2026-11-07 10:26:53 ds0091-p2 noref-encoding-blocked:     + FullyQualifiedErrorId : NativeCommandError
+2026-11-07 10:26:57 ds0091-p4 REF bars=14 tokens=1046 strip-identical=True
+2026-11-07 10:27:00 ds0091-p6 noref-encoding-blocked:     + FullyQualifiedErrorId : NativeCommandError
+2026-11-07 10:27:04 ds0324-p2 REF bars=1 tokens=133 strip-identical=True
+2026-11-07 10:27:08 ds0324-p3 REF bars=15 tokens=1672 strip-identical=True
+2026-11-07 10:27:11 ds0324-p4 bekern-fail:     + FullyQualifiedErrorId : NativeCommandError
+2026-11-07 10:27:15 ds0324-p5 REF bars=14 tokens=1397 strip-identical=True
+2026-11-07 10:27:19 ds0324-p6 REF bars=1 tokens=249 strip-identical=True
+2026-11-07 10:27:22 ds0324-p8 REF bars=4 tokens=250 strip-identical=True
+2026-11-07 10:27:26 ds0364-p1 REF bars=9 tokens=522 strip-identical=True
+2026-11-07 10:27:29 ds0364-p2 REF bars=5 tokens=275 strip-identical=True
+2026-11-07 10:27:33 ds0366-p1 REF bars=6 tokens=401 strip-identical=True
+2026-11-07 10:27:36 ds0366-p2 REF bars=6 tokens=459 strip-identical=True
+2026-11-07 10:27:39 ds0382-p1 REF bars=20 tokens=1073 strip-identical=True
+2026-11-07 10:27:39 done: 14 pages

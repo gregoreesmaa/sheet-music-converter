@@ -1,0 +1,15 @@
+{
+  "input": "p021.png",
+  "model": "classical",
+  "width": 2132,
+  "height": 1564,
+  "threshold": 140,
+  "min_fill": 0.1,
+  "staff_space_px": 195.0,
+  "systems": [],
+  "counts": {
+    "lines": 2,
+    "staves": 0,
+    "systems": 0
+  }
+}

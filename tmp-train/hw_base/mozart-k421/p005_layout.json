@@ -1,0 +1,297 @@
+{
+  "input": "p005.png",
+  "model": "classical",
+  "width": 1191,
+  "height": 843,
+  "threshold": 140,
+  "min_fill": 0.1,
+  "staff_space_px": 7.0,
+  "systems": [
+    {
+      "id": 0,
+      "bbox": [
+        0,
+        2,
+        1191,
+        22
+      ],
+      "staves": [
+        {
+          "id": 0,
+          "bbox": [
+            0,
+            2,
+            1191,
+            22
+          ],
+          "lines": [
+            4,
+            11,
+            19
+          ],
+          "confidence": 0.6,
+          "complete": false
+        }
+      ]
+    },
+    {
+      "id": 1,
+      "bbox": [
+        0,
+        98,
+        1191,
+        696
+      ],
+      "staves": [
+        {
+          "id": 0,
+          "bbox": [
+            0,
+            98,
+            1191,
+            128
+          ],
+          "lines": [
+            100,
+            106,
+            112,
+            118,
+            125
+          ],
+          "confidence": 0.24,
+          "complete": true
+        },
+        {
+          "id": 1,
+          "bbox": [
+            0,
+            143,
+            1191,
+            179
+          ],
+          "lines": [
+            145,
+            155,
+            167,
+            176
+          ],
+          "confidence": 0.186,
+          "complete": false
+        },
+        {
+          "id": 2,
+          "bbox": [
+            0,
+            195,
+            1191,
+            224
+          ],
+          "lines": [
+            197,
+            203,
+            209,
+            215,
+            221
+          ],
+          "confidence": 0.29,
+          "complete": true
+        },
+        {
+          "id": 3,
+          "bbox": [
+            0,
+            247,
+            1191,
+            277
+          ],
+          "lines": [
+            249,
+            255,
+            260,
+            268,
+            274
+          ],
+          "confidence": 0.24,
+          "complete": true
+        },
+        {
+          "id": 4,
+          "bbox": [
+            0,
+            300,
+            1191,
+            328
+          ],
+          "lines": [
+            302,
+            307,
+            313,
+            319,
+            325
+          ],
+          "confidence": 0.37,
+          "complete": true
+        },
+        {
+          "id": 5,
+          "bbox": [
+            0,
+            349,
+            1191,
+            379
+          ],
+          "lines": [
+            351,
+            357,
+            363,
+            370,
+            376
+          ],
+          "confidence": 0.3,
+          "complete": true
+        },
+        {
+          "id": 6,
+          "bbox": [
+            0,
+            400,
+            1191,
+            430
+          ],
+          "lines": [
+            402,
+            408,
+            414,
+            421,
+            427
+          ],
+          "confidence": 0.37,
+          "complete": true
+        },
+        {
+          "id": 7,
+          "bbox": [
+            0,
+            451,
+            1191,
+            481
+          ],
+          "lines": [
+            453,
+            459,
+            465,
+            472,
+            478
+          ],
+          "confidence": 0.27,
+          "complete": true
+        },
+        {
+          "id": 8,
+          "bbox": [
+            0,
+            502,
+            1191,
+            533
+          ],
+          "lines": [
+            504,
+            511,
+            517,
+            524,
+            530
+          ],
+          "confidence": 0.32,
+          "complete": true
+        },
+        {
+          "id": 9,
+          "bbox": [
+            0,
+            554,
+            1156,
+            585
+          ],
+          "lines": [
+            556,
+            563,
+            569,
+            575,
+            582
+          ],
+          "confidence": 0.2,
+          "complete": true
+        },
+        {
+          "id": 10,
+          "bbox": [
+            0,
+            606,
+            1157,
+            637
+          ],
+          "lines": [
+            608,
+            615,
+            622,
+            628,
+            634
+          ],
+          "confidence": 0.25,
+          "complete": true
+        },
+        {
+          "id": 11,
+          "bbox": [
+            0,
+            658,
+            1191,
+            696
+          ],
+          "lines": [
+            660,
+            667,
+            673,
+            683,
+            693
+          ],
+          "confidence": 0.17,
+          "complete": true
+        }
+      ]
+    },
+    {
+      "id": 2,
+      "bbox": [
+        0,
+        803,
+        1191,
+        824
+      ],
+      "staves": [
+        {
+          "id": 0,
+          "bbox": [
+            0,
+            803,
+            1191,
+            824
+          ],
+          "lines": [
+            805,
+            811,
+            816,
+            821
+          ],
+          "confidence": 0.59400004,
+          "complete": false
+        }
+      ]
+    }
+  ],
+  "counts": {
+    "lines": 80,
+    "staves": 14,
+    "systems": 3
+  }
+}

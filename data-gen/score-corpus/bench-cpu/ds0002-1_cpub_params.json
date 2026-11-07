@@ -1,0 +1,190 @@
+{
+  "input": "ds0002-1.png",
+  "output": "ds0002-1_cpub.jpg",
+  "file_seed": 11400714819323198985,
+  "strength": 0.6,
+  "backend": "cpu",
+  "width": 2557,
+  "height": 3326,
+  "paper_grain_sigma": 1.7755964,
+  "paper_speckle_prob": 0.00035613467,
+  "curl_side": "right",
+  "curl_px": 35.809963,
+  "curl_shade": 0.21362342,
+  "perspective_max_frac": 0.042000003,
+  "corner_offsets": [
+    [
+      1.778367,
+      34.648808
+    ],
+    [
+      9.92,
+      -9.92
+    ],
+    [
+      -51.550438,
+      -83.90891
+    ],
+    [
+      99.35951,
+      9.92
+    ]
+  ],
+  "warp_fit_scale": 0.0754818,
+  "warp_out_px": 9.92,
+  "rotation_deg": 5.523585,
+  "dist_k1": -0.001139856,
+  "dist_k2": -0.00004799519,
+  "dist_fit_scale": 0.012069815,
+  "focus_mode": "uniform",
+  "focus_y": 0.55985355,
+  "focus_h": 0.2204037,
+  "tilt_sigma": 0.83005446,
+  "blur_sigma": 0.74496704,
+  "glare_center": [
+    1043.0292,
+    248.59398
+  ],
+  "glare_radius": 922.70654,
+  "glare_alpha": 0.31816572,
+  "shadow_angle_deg": 201.43094,
+  "shadow_strength": 0.12184933,
+  "vignette_strength": 0.13519897,
+  "ca_px": 0.33074963,
+  "ink": {
+    "enabled": true,
+    "fade_amount": 0.32313746,
+    "blotches": [
+      [
+        0.65537703,
+        0.26983297,
+        0.31059912,
+        0.4193906
+      ],
+      [
+        0.56084543,
+        0.09544414,
+        0.13098101,
+        0.622169
+      ],
+      [
+        0.40041727,
+        0.9329206,
+        0.2546395,
+        0.69223833
+      ]
+    ],
+    "dropout_clusters": 1314,
+    "dropout_radius": 1.3952789,
+    "gap_attempts": 65,
+    "gap_max_len": 13,
+    "ghost_alpha": 0.04034897,
+    "ghost_radius": 2,
+    "toner_amp": 0.1373137,
+    "toner_fx": 1.4348168,
+    "toner_fy": 1.291569,
+    "toner_phase": 2.1726403,
+    "brown_amount": 0.17561546
+  },
+  "paper": {
+    "enabled": true,
+    "yellowing": 0.7516651,
+    "mottle": 0.69148105,
+    "edge": 0.4697709,
+    "foxing_spots": 667,
+    "foxing_amount": 0.7377723,
+    "fiber_strokes": 131,
+    "fiber_amount": 0.9295967,
+    "cockle": 0.35118246,
+    "water_present": true,
+    "water_x": 0.9635327,
+    "water_y": 0.9130746,
+    "water_radius": 0.22536501,
+    "water_amount": 0.25897634
+  },
+  "wear": {
+    "enabled": true,
+    "heavy_zones": [
+      [
+        0.89159214,
+        0.37559915,
+        0.12102686,
+        0.90883213
+      ],
+      [
+        0.8599926,
+        0.12058836,
+        0.17770416,
+        0.86617404
+      ],
+      [
+        0.55209744,
+        0.23873281,
+        0.09372973,
+        0.8325814
+      ]
+    ],
+    "heavy_lift": 0.36208665,
+    "flake_clusters": 596,
+    "band_period": 26.143177,
+    "band_amp": 0.034392335,
+    "streaks": 0,
+    "toner_bands": 1,
+    "misreg": [
+      0,
+      0
+    ],
+    "eraser_count": 1,
+    "stain_water": false,
+    "stain_oil": false
+  },
+  "capture": {
+    "enabled": true,
+    "motion_angle_deg": 93.81022,
+    "motion_radius": 1,
+    "fingerprint_edge": 0,
+    "fingerprint_x": 137,
+    "fingerprint_y": 1018,
+    "fingerprint_rx": 89,
+    "fingerprint_ry": 111,
+    "fingerprint_oil": 4.635622,
+    "tape_height": 70,
+    "tape_opacity": 0.2120567,
+    "tape_edge": 3,
+    "tape_start_frac": 0.03138248,
+    "tape_len_frac": 0.32721773,
+    "residue_count": 0,
+    "residue_rects": [],
+    "hole_x": 103,
+    "hole_y": 631,
+    "hole_radius": 34,
+    "sticky_corner": 1,
+    "sticky_size": 530,
+    "sticky_tone": 2,
+    "exposure_lift": -0.5269511,
+    "exposure_compress": 0.92818713,
+    "banding_amplitude": 2.0186813,
+    "banding_period": 5
+  },
+  "scale_x": 0.9113686,
+  "scale_y": 0.89226043,
+  "tear_count": 0,
+  "stain_count": 0,
+  "pencil_count": 0,
+  "fold_corner": "none",
+  "fold_creases": [
+    [
+      129.25916,
+      0.5479952,
+      0.4100827
+    ],
+    [
+      144.46886,
+      0.42212832,
+      0.5905577
+    ]
+  ],
+  "highlight": "none",
+  "noise_sigma": 4.4000363,
+  "jpeg_quality": 58
+}

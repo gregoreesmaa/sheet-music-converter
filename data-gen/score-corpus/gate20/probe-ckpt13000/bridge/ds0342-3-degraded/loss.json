@@ -1,0 +1,28 @@
+{
+  "entries": [
+    {
+      "severity": "info",
+      "kind": "rest-inserted",
+      "message": "voice 2 measure 3: gap filled with rests",
+      "part": "decoded"
+    },
+    {
+      "severity": "info",
+      "kind": "rest-inserted",
+      "message": "voice 3 measure 3: gap filled with rests",
+      "part": "decoded"
+    },
+    {
+      "severity": "info",
+      "kind": "rest-inserted",
+      "message": "voice 2 measure 3: gap filled with rests",
+      "part": "decoded"
+    },
+    {
+      "severity": "info",
+      "kind": "rest-inserted",
+      "message": "voice 3 measure 3: gap filled with rests",
+      "part": "decoded"
+    }
+  ]
+}

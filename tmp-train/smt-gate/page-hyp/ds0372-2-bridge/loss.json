@@ -1,0 +1,318 @@
+{
+  "entries": [
+    {
+      "severity": "loss",
+      "kind": "overlap-clamped",
+      "message": "onset moved +120 ticks to resolve voice-1 overlap",
+      "part": "decoded",
+      "note_index": 58
+    },
+    {
+      "severity": "loss",
+      "kind": "overlap-clamped",
+      "message": "onset moved +120 ticks to resolve voice-2 overlap",
+      "part": "decoded",
+      "note_index": 59
+    },
+    {
+      "severity": "loss",
+      "kind": "overlap-clamped",
+      "message": "onset moved +40 ticks to resolve voice-1 overlap",
+      "part": "decoded",
+      "note_index": 52
+    },
+    {
+      "severity": "loss",
+      "kind": "overlap-clamped",
+      "message": "onset moved +40 ticks to resolve voice-1 overlap",
+      "part": "decoded",
+      "note_index": 60
+    },
+    {
+      "severity": "loss",
+      "kind": "note-dropped-overlap",
+      "message": "note fully covered by an earlier voice-1 note; dropped",
+      "part": "decoded",
+      "note_index": 54
+    },
+    {
+      "severity": "loss",
+      "kind": "overlap-clamped",
+      "message": "onset moved +40 ticks to resolve voice-1 overlap",
+      "part": "decoded",
+      "note_index": 56
+    },
+    {
+      "severity": "loss",
+      "kind": "overlap-clamped",
+      "message": "onset moved +40 ticks to resolve voice-1 overlap",
+      "part": "decoded",
+      "note_index": 62
+    },
+    {
+      "severity": "loss",
+      "kind": "note-dropped-overlap",
+      "message": "note fully covered by an earlier voice-1 note; dropped",
+      "part": "decoded",
+      "note_index": 57
+    },
+    {
+      "severity": "info",
+      "kind": "rest-inserted",
+      "message": "voice 1 measure 1: gap filled with rests",
+      "part": "decoded"
+    },
+    {
+      "severity": "info",
+      "kind": "rest-inserted",
+      "message": "voice 2 measure 1: gap filled with rests",
+      "part": "decoded"
+    },
+    {
+      "severity": "info",
+      "kind": "rest-inserted",
+      "message": "voice 1 measure 3: gap filled with rests",
+      "part": "decoded"
+    },
+    {
+      "severity": "info",
+      "kind": "rest-inserted",
+      "message": "voice 2 measure 3: gap filled with rests",
+      "part": "decoded"
+    },
+    {
+      "severity": "info",
+      "kind": "rest-inserted",
+      "message": "voice 1 measure 4: gap filled with rests",
+      "part": "decoded"
+    },
+    {
+      "severity": "info",
+      "kind": "rest-inserted",
+      "message": "voice 2 measure 4: gap filled with rests",
+      "part": "decoded"
+    },
+    {
+      "severity": "info",
+      "kind": "rest-inserted",
+      "message": "voice 1 measure 5: gap filled with rests",
+      "part": "decoded"
+    },
+    {
+      "severity": "info",
+      "kind": "rest-inserted",
+      "message": "voice 2 measure 5: gap filled with rests",
+      "part": "decoded"
+    },
+    {
+      "severity": "info",
+      "kind": "rest-inserted",
+      "message": "voice 1 measure 6: gap filled with rests",
+      "part": "decoded"
+    },
+    {
+      "severity": "info",
+      "kind": "rest-inserted",
+      "message": "voice 2 measure 6: gap filled with rests",
+      "part": "decoded"
+    },
+    {
+      "severity": "loss",
+      "kind": "note-type-approximated",
+      "message": "80 ticks shown as 32nd. (90 ticks)",
+      "part": "decoded"
+    },
+    {
+      "severity": "loss",
+      "kind": "note-type-approximated",
+      "message": "520 ticks shown as quarter (480 ticks)",
+      "part": "decoded"
+    },
+    {
+      "severity": "loss",
+      "kind": "note-type-approximated",
+      "message": "40 ticks shown as 64th. (45 ticks)",
+      "part": "decoded"
+    },
+    {
+      "severity": "loss",
+      "kind": "note-type-approximated",
+      "message": "40 ticks shown as 64th. (45 ticks)",
+      "part": "decoded"
+    },
+    {
+      "severity": "loss",
+      "kind": "note-type-approximated",
+      "message": "40 ticks shown as 64th. (45 ticks)",
+      "part": "decoded"
+    },
+    {
+      "severity": "loss",
+      "kind": "note-type-approximated",
+      "message": "160 ticks shown as 16th. (180 ticks)",
+      "part": "decoded"
+    },
+    {
+      "severity": "loss",
+      "kind": "note-type-approximated",
+      "message": "160 ticks shown as 16th. (180 ticks)",
+      "part": "decoded"
+    },
+    {
+      "severity": "loss",
+      "kind": "note-type-approximated",
+      "message": "1120 ticks shown as half (960 ticks)",
+      "part": "decoded"
+    },
+    {
+      "severity": "loss",
+      "kind": "note-type-approximated",
+      "message": "40 ticks shown as 64th. (45 ticks)",
+      "part": "decoded"
+    },
+    {
+      "severity": "loss",
+      "kind": "note-type-approximated",
+      "message": "1160 ticks shown as half (960 ticks)",
+      "part": "decoded"
+    },
+    {
+      "severity": "loss",
+      "kind": "note-type-approximated",
+      "message": "160 ticks shown as 16th. (180 ticks)",
+      "part": "decoded"
+    },
+    {
+      "severity": "loss",
+      "kind": "note-type-approximated",
+      "message": "160 ticks shown as 16th. (180 ticks)",
+      "part": "decoded"
+    },
+    {
+      "severity": "loss",
+      "kind": "note-type-approximated",
+      "message": "160 ticks shown as 16th. (180 ticks)",
+      "part": "decoded"
+    },
+    {
+      "severity": "loss",
+      "kind": "note-type-approximated",
+      "message": "160 ticks shown as 16th. (180 ticks)",
+      "part": "decoded"
+    },
+    {
+      "severity": "loss",
+      "kind": "note-type-approximated",
+      "message": "1280 ticks shown as half. (1440 ticks)",
+      "part": "decoded"
+    },
+    {
+      "severity": "loss",
+      "kind": "note-type-approximated",
+      "message": "160 ticks shown as 16th. (180 ticks)",
+      "part": "decoded"
+    },
+    {
+      "severity": "loss",
+      "kind": "note-type-approximated",
+      "message": "160 ticks shown as 16th. (180 ticks)",
+      "part": "decoded"
+    },
+    {
+      "severity": "loss",
+      "kind": "note-type-approximated",
+      "message": "160 ticks shown as 16th. (180 ticks)",
+      "part": "decoded"
+    },
+    {
+      "severity": "loss",
+      "kind": "note-type-approximated",
+      "message": "160 ticks shown as 16th. (180 ticks)",
+      "part": "decoded"
+    },
+    {
+      "severity": "loss",
+      "kind": "note-type-approximated",
+      "message": "680 ticks shown as quarter. (720 ticks)",
+      "part": "decoded"
+    },
+    {
+      "severity": "loss",
+      "kind": "note-type-approximated",
+      "message": "1320 ticks shown as half. (1440 ticks)",
+      "part": "decoded"
+    },
+    {
+      "severity": "loss",
+      "kind": "note-type-approximated",
+      "message": "80 ticks shown as 32nd. (90 ticks)",
+      "part": "decoded"
+    },
+    {
+      "severity": "loss",
+      "kind": "note-type-approximated",
+      "message": "1240 ticks shown as half. (1440 ticks)",
+      "part": "decoded"
+    },
+    {
+      "severity": "info",
+      "kind": "rest-inserted",
+      "message": "voice 1 measure 1: gap filled with rests",
+      "part": "decoded"
+    },
+    {
+      "severity": "info",
+      "kind": "rest-inserted",
+      "message": "voice 2 measure 1: gap filled with rests",
+      "part": "decoded"
+    },
+    {
+      "severity": "info",
+      "kind": "rest-inserted",
+      "message": "voice 1 measure 3: gap filled with rests",
+      "part": "decoded"
+    },
+    {
+      "severity": "info",
+      "kind": "rest-inserted",
+      "message": "voice 2 measure 3: gap filled with rests",
+      "part": "decoded"
+    },
+    {
+      "severity": "info",
+      "kind": "rest-inserted",
+      "message": "voice 1 measure 4: gap filled with rests",
+      "part": "decoded"
+    },
+    {
+      "severity": "info",
+      "kind": "rest-inserted",
+      "message": "voice 2 measure 4: gap filled with rests",
+      "part": "decoded"
+    },
+    {
+      "severity": "info",
+      "kind": "rest-inserted",
+      "message": "voice 1 measure 5: gap filled with rests",
+      "part": "decoded"
+    },
+    {
+      "severity": "info",
+      "kind": "rest-inserted",
+      "message": "voice 2 measure 5: gap filled with rests",
+      "part": "decoded"
+    },
+    {
+      "severity": "info",
+      "kind": "rest-inserted",
+      "message": "voice 1 measure 6: gap filled with rests",
+      "part": "decoded"
+    },
+    {
+      "severity": "info",
+      "kind": "rest-inserted",
+      "message": "voice 2 measure 6: gap filled with rests",
+      "part": "decoded"
+    }
+  ]
+}

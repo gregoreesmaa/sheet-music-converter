@@ -1,0 +1,88 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<museScore version="3.06">
+  <Score>
+    <LayerTag id="0" tag="default"></LayerTag>
+    <currentLayer>0</currentLayer>
+    <Division>480</Division>
+    <metaTag name="workTitle">Untitled</metaTag>
+    <Part>
+      <Staff id="1">
+        <StaffType group="pitched">
+          <name>stdNormal</name>
+          </StaffType>
+        <bracket type="-1" span="0" col="0"/>
+        </Staff>
+      <trackName>decoded</trackName>
+      </Part>
+    <Staff id="1">
+      <Measure>
+        <TimeSig><sigN>4</sigN><sigD>4</sigD></TimeSig>
+        <KeySig><accidental>0</accidental></KeySig>
+        <voice>
+          <Chord>
+            <durationType>whole</durationType>
+            <Note>
+              <pitch>69</pitch>
+              <tpc>17</tpc>
+              </Note>
+            </Chord>
+        </voice>
+        <voice>
+          <Rest>
+            <durationType>whole</durationType>
+            </Rest>
+        </voice>
+        <voice>
+          <Rest>
+            <durationType>whole</durationType>
+            </Rest>
+        </voice>
+      </Measure>
+      <Measure>
+        <voice>
+          <Rest>
+            <durationType>whole</durationType>
+            </Rest>
+        </voice>
+        <voice>
+          <Rest>
+            <durationType>whole</durationType>
+            </Rest>
+        </voice>
+        <voice>
+          <Rest>
+            <durationType>half</durationType>
+            </Rest>
+          <Rest>
+            <durationType>half</durationType>
+            </Rest>
+        </voice>
+      </Measure>
+      <Measure>
+        <voice>
+          <Rest>
+            <durationType>half</durationType>
+            <dots>1</dots>
+            </Rest>
+          <Rest>
+            <durationType>quarter</durationType>
+            </Rest>
+        </voice>
+        <voice>
+          <Rest>
+            <durationType>half</durationType>
+            <dots>1</dots>
+            </Rest>
+          <Rest>
+            <durationType>quarter</durationType>
+            </Rest>
+        </voice>
+        <voice>
+          <Rest>
+            <durationType>whole</durationType>
+            </Rest>
+        </voice>
+      </Measure>
+    </Staff>
+  </Score>
+</museScore>

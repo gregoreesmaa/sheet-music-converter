@@ -1,0 +1,214 @@
+{
+ "gate": "gate20",
+ "gate_manifest": "gate_manifest.json",
+ "gate_manifest_sha256": "68a0b070277bda6b2e8fd89565fa8dc3952ac1fb29e25e5403c3d78bc4ed18eb",
+ "status": "FILLED - ckpt-13000 inference-only baseline (no training)",
+ "ckpt": "tmp-train/mvd-runs/fullmix/ckpt-13000.pt",
+ "ckpt_bytes": 129242384,
+ "decoding": {
+  "max_len": 4608,
+  "search": "greedy",
+  "grammar": "constrain=True (bekern grammar mask + EOS at event boundaries)",
+  "image_height": 1024,
+  "preprocessing": "train.load_image (LANCZOS resize, ImageNet mean/std)",
+  "device": "cuda",
+  "torch": "2.14.1+cu126"
+ },
+ "protocol": {
+  "dev-probe": "open; tuning and reporting allowed",
+  "test-probe": "reporting-only baseline run of the frozen ckpt-13000 under fair-probe settings; no tuning on test pages, report once; F1=0 on any validation failure; this run doubles as the pre-registered ckpt-13000 test-probe run (frozen settings, no test-page tuning)",
+  "decoding": "fair-probe settings: --max-len 4608, greedy + grammar-constrain; ckpt-13000 is the only resume point, ckpt-17000 quarantined and never loaded",
+  "references": "per-page <id>-bekern.txt derived from ground-truth/*.musicxml with the frozen mvd ref procedure (assembly-serialize bekern --page N + bekern-decode); exact commands in ref_derivation",
+  "scorer": "frozen bekern-decode/ser/strict-f1; strict symbol-F1 matches/ref_len/hyp_len; SER is diagnostic only"
+ },
+ "ref_derivation": {
+  "commands": [
+   "D:\\projects\\sheet-music-converter\\converter\\assembly-serialize\\target\\release\\assembly-serialize.exe bekern --input D:\\projects\\sheet-music-converter\\data-gen\\score-corpus\\gate20\\ground-truth\\ds0072.musicxml --out D:\\projects\\sheet-music-converter\\data-gen\\score-corpus\\gate20\\probe-ckpt13000\\refs --page 3 --stem ds0072-3",
+   "D:\\projects\\sheet-music-converter\\converter\\assembly-serialize\\target\\release\\assembly-serialize.exe bekern --input D:\\projects\\sheet-music-converter\\data-gen\\score-corpus\\gate20\\ground-truth\\ds0091.musicxml --out D:\\projects\\sheet-music-converter\\data-gen\\score-corpus\\gate20\\probe-ckpt13000\\refs --page 3 --stem ds0091-3",
+   "D:\\projects\\sheet-music-converter\\converter\\assembly-serialize\\target\\release\\assembly-serialize.exe bekern --input D:\\projects\\sheet-music-converter\\data-gen\\score-corpus\\gate20\\ground-truth\\ds0091.musicxml --out D:\\projects\\sheet-music-converter\\data-gen\\score-corpus\\gate20\\probe-ckpt13000\\refs --page 5 --stem ds0091-5",
+   "D:\\projects\\sheet-music-converter\\converter\\assembly-serialize\\target\\release\\assembly-serialize.exe bekern --input D:\\projects\\sheet-music-converter\\data-gen\\score-corpus\\gate20\\ground-truth\\ds0198.musicxml --out D:\\projects\\sheet-music-converter\\data-gen\\score-corpus\\gate20\\probe-ckpt13000\\refs --page 2 --stem ds0198-2",
+   "D:\\projects\\sheet-music-converter\\converter\\assembly-serialize\\target\\release\\assembly-serialize.exe bekern --input D:\\projects\\sheet-music-converter\\data-gen\\score-corpus\\gate20\\ground-truth\\ds0324.musicxml --out D:\\projects\\sheet-music-converter\\data-gen\\score-corpus\\gate20\\probe-ckpt13000\\refs --page 7 --stem ds0324-7",
+   "D:\\projects\\sheet-music-converter\\converter\\assembly-serialize\\target\\release\\assembly-serialize.exe bekern --input D:\\projects\\sheet-music-converter\\data-gen\\score-corpus\\gate20\\ground-truth\\ds0342.musicxml --out D:\\projects\\sheet-music-converter\\data-gen\\score-corpus\\gate20\\probe-ckpt13000\\refs --page 3 --stem ds0342-3",
+   "D:\\projects\\sheet-music-converter\\converter\\assembly-serialize\\target\\release\\assembly-serialize.exe bekern --input D:\\projects\\sheet-music-converter\\data-gen\\score-corpus\\gate20\\ground-truth\\ds0351.musicxml --out D:\\projects\\sheet-music-converter\\data-gen\\score-corpus\\gate20\\probe-ckpt13000\\refs --page 6 --stem ds0351-6",
+   "D:\\projects\\sheet-music-converter\\converter\\assembly-serialize\\target\\release\\assembly-serialize.exe bekern --input D:\\projects\\sheet-music-converter\\data-gen\\score-corpus\\gate20\\ground-truth\\ds0362.musicxml --out D:\\projects\\sheet-music-converter\\data-gen\\score-corpus\\gate20\\probe-ckpt13000\\refs --page 4 --stem ds0362-4",
+   "D:\\projects\\sheet-music-converter\\converter\\assembly-serialize\\target\\release\\assembly-serialize.exe bekern --input D:\\projects\\sheet-music-converter\\data-gen\\score-corpus\\gate20\\ground-truth\\ds0364.musicxml --out D:\\projects\\sheet-music-converter\\data-gen\\score-corpus\\gate20\\probe-ckpt13000\\refs --page 3 --stem ds0364-3",
+   "D:\\projects\\sheet-music-converter\\converter\\assembly-serialize\\target\\release\\assembly-serialize.exe bekern --input D:\\projects\\sheet-music-converter\\data-gen\\score-corpus\\gate20\\ground-truth\\ds0366.musicxml --out D:\\projects\\sheet-music-converter\\data-gen\\score-corpus\\gate20\\probe-ckpt13000\\refs --page 3 --stem ds0366-3",
+   "D:\\projects\\sheet-music-converter\\converter\\assembly-serialize\\target\\release\\assembly-serialize.exe bekern --input D:\\projects\\sheet-music-converter\\data-gen\\score-corpus\\gate20\\ground-truth\\ds0367.musicxml --out D:\\projects\\sheet-music-converter\\data-gen\\score-corpus\\gate20\\probe-ckpt13000\\refs --page 2 --stem ds0367-2",
+   "D:\\projects\\sheet-music-converter\\converter\\assembly-serialize\\target\\release\\assembly-serialize.exe bekern --input D:\\projects\\sheet-music-converter\\data-gen\\score-corpus\\gate20\\ground-truth\\ds0368.musicxml --out D:\\projects\\sheet-music-converter\\data-gen\\score-corpus\\gate20\\probe-ckpt13000\\refs --page 2 --stem ds0368-2",
+   "D:\\projects\\sheet-music-converter\\converter\\assembly-serialize\\target\\release\\assembly-serialize.exe bekern --input D:\\projects\\sheet-music-converter\\data-gen\\score-corpus\\gate20\\ground-truth\\ds0369.musicxml --out D:\\projects\\sheet-music-converter\\data-gen\\score-corpus\\gate20\\probe-ckpt13000\\refs --page 3 --stem ds0369-3",
+   "D:\\projects\\sheet-music-converter\\converter\\assembly-serialize\\target\\release\\assembly-serialize.exe bekern --input D:\\projects\\sheet-music-converter\\data-gen\\score-corpus\\gate20\\ground-truth\\ds0372.musicxml --out D:\\projects\\sheet-music-converter\\data-gen\\score-corpus\\gate20\\probe-ckpt13000\\refs --page 2 --stem ds0372-2",
+   "D:\\projects\\sheet-music-converter\\converter\\assembly-serialize\\target\\release\\assembly-serialize.exe bekern --input D:\\projects\\sheet-music-converter\\data-gen\\score-corpus\\gate20\\ground-truth\\ds0382.musicxml --out D:\\projects\\sheet-music-converter\\data-gen\\score-corpus\\gate20\\probe-ckpt13000\\refs --page 2 --stem ds0382-2",
+   "D:\\projects\\sheet-music-converter\\converter\\assembly-serialize\\target\\release\\assembly-serialize.exe bekern --input D:\\projects\\sheet-music-converter\\data-gen\\score-corpus\\gate20\\ground-truth\\sq7070319.musicxml --out D:\\projects\\sheet-music-converter\\data-gen\\score-corpus\\gate20\\probe-ckpt13000\\refs --page 1 --stem sq7070319-1",
+   "D:\\projects\\sheet-music-converter\\converter\\assembly-serialize\\target\\release\\assembly-serialize.exe bekern-decode --input D:\\projects\\sheet-music-converter\\data-gen\\score-corpus\\gate20\\probe-ckpt13000\\refs\\sq7070319-1-bekern.txt --out D:\\projects\\sheet-music-converter\\data-gen\\score-corpus\\gate20\\probe-ckpt13000\\notes\\sq7070319-1-ref-notes.json",
+   "D:\\projects\\sheet-music-converter\\converter\\assembly-serialize\\target\\release\\assembly-serialize.exe bekern --input D:\\projects\\sheet-music-converter\\data-gen\\score-corpus\\gate20\\ground-truth\\sq7070319.musicxml --out D:\\projects\\sheet-music-converter\\data-gen\\score-corpus\\gate20\\probe-ckpt13000\\refs --page 3 --stem sq7070319-3",
+   "D:\\projects\\sheet-music-converter\\converter\\assembly-serialize\\target\\release\\assembly-serialize.exe bekern-decode --input D:\\projects\\sheet-music-converter\\data-gen\\score-corpus\\gate20\\probe-ckpt13000\\refs\\sq7070319-3-bekern.txt --out D:\\projects\\sheet-music-converter\\data-gen\\score-corpus\\gate20\\probe-ckpt13000\\notes\\sq7070319-3-ref-notes.json",
+   "D:\\projects\\sheet-music-converter\\converter\\assembly-serialize\\target\\release\\assembly-serialize.exe bekern --input D:\\projects\\sheet-music-converter\\data-gen\\score-corpus\\gate20\\ground-truth\\sq7070781.musicxml --out D:\\projects\\sheet-music-converter\\data-gen\\score-corpus\\gate20\\probe-ckpt13000\\refs --page 2 --stem sq7070781-2",
+   "D:\\projects\\sheet-music-converter\\converter\\assembly-serialize\\target\\release\\assembly-serialize.exe bekern-decode --input D:\\projects\\sheet-music-converter\\data-gen\\score-corpus\\gate20\\probe-ckpt13000\\refs\\sq7070781-2-bekern.txt --out D:\\projects\\sheet-music-converter\\data-gen\\score-corpus\\gate20\\probe-ckpt13000\\notes\\sq7070781-2-ref-notes.json",
+   "D:\\projects\\sheet-music-converter\\converter\\assembly-serialize\\target\\release\\assembly-serialize.exe bekern --input D:\\projects\\sheet-music-converter\\data-gen\\score-corpus\\gate20\\ground-truth\\sq7070781.musicxml --out D:\\projects\\sheet-music-converter\\data-gen\\score-corpus\\gate20\\probe-ckpt13000\\refs --page 3 --stem sq7070781-3",
+   "D:\\projects\\sheet-music-converter\\converter\\assembly-serialize\\target\\release\\assembly-serialize.exe bekern-decode --input D:\\projects\\sheet-music-converter\\data-gen\\score-corpus\\gate20\\probe-ckpt13000\\refs\\sq7070781-3-bekern.txt --out D:\\projects\\sheet-music-converter\\data-gen\\score-corpus\\gate20\\probe-ckpt13000\\notes\\sq7070781-3-ref-notes.json",
+   "D:\\projects\\sheet-music-converter\\converter\\assembly-serialize\\target\\release\\assembly-serialize.exe bekern --input D:\\projects\\sheet-music-converter\\data-gen\\score-corpus\\gate20\\ground-truth\\sq8438915.musicxml --out D:\\projects\\sheet-music-converter\\data-gen\\score-corpus\\gate20\\probe-ckpt13000\\refs --page 5 --stem sq8438915-5",
+   "D:\\projects\\sheet-music-converter\\converter\\assembly-serialize\\target\\release\\assembly-serialize.exe bekern-decode --input D:\\projects\\sheet-music-converter\\data-gen\\score-corpus\\gate20\\probe-ckpt13000\\refs\\sq8438915-5-bekern.txt --out D:\\projects\\sheet-music-converter\\data-gen\\score-corpus\\gate20\\probe-ckpt13000\\notes\\sq8438915-5-ref-notes.json"
+  ],
+  "command_template": "<EXE> bekern --input data-gen/score-corpus/gate20/ground-truth/<score>.musicxml --out data-gen/score-corpus/gate20/probe-ckpt13000/refs --page <N> --stem <page-id>; <EXE> bekern-decode --input probe-ckpt13000/refs/<page-id>-bekern.txt --out probe-ckpt13000/notes/<page-id>-ref-notes.json  (N = page suffix of the page ID)",
+  "page_count": 20,
+  "pages_attempted": 20,
+  "note": "pages the frozen CLI cannot address (missing page-number attributes; render pagination beyond XML breaks) get NO ref and null scores, never a fabricated ref; see findings + blockers"
+ },
+ "validation_rule": "hyp bekern converted via bekern2musicxml pack tail (validate_notes + validate_musicxml 3.1 + validate_mscz over .musicxml + .mscx + .mscz); any severity==error issue -> page F1 = 0 (F1=0 rule); hyp decode failure -> F1 = 0",
+ "fixes_note": "proxy-fixes = (ref-matches)+(hyp-matches) from the strict-F1 report: note add+delete ops; a substitution counts 2 (delete+insert). PROXY correction-operation estimate until the measure-atomic review UI exists; every fixes number is labeled proxy-, never bare fixes/page.",
+ "taxonomy_note": "deterministic heuristic split of the unmatched note mass from decode_bekern note-list JSONs: LCS under the strict predicate (count cross-checked vs scorer matches), leftover ref/hyp notes paired greedily by absolute-onset proximity (<=1.0 beat); single-attribute pairs take pitch-sub/rhythm-sub/onset-shift/voice-misassign, 2+ attributes -> structure; unpaired -> missing/spurious (spurious-missing = sum). Heuristic, not UI ground truth.",
+ "metrics": {
+  "gate_score_definition": "degraded-domain strict-F1 over pages with frozen-derivable refs (gate = degraded)",
+  "ref_coverage": {
+   "pages_with_ref": [
+    "sq7070319-1",
+    "sq7070319-3",
+    "sq7070781-2",
+    "sq7070781-3",
+    "sq8438915-5"
+   ],
+   "pages_without_ref": [
+    "ds0072-3",
+    "ds0091-3",
+    "ds0091-5",
+    "ds0198-2",
+    "ds0324-7",
+    "ds0342-3",
+    "ds0351-6",
+    "ds0362-4",
+    "ds0364-3",
+    "ds0366-3",
+    "ds0367-2",
+    "ds0368-2",
+    "ds0369-3",
+    "ds0372-2",
+    "ds0382-2"
+   ],
+   "n_with_ref": 5,
+   "n_without_ref": 15,
+   "dev_scored": [
+    "sq7070319-1",
+    "sq7070781-3",
+    "sq8438915-5"
+   ],
+   "test_scored": [
+    "sq7070319-3",
+    "sq7070781-2"
+   ]
+  },
+  "gate_degraded": {
+   "n": 5,
+   "n_scored": 5,
+   "median_f1": 0.0,
+   "mean_f1": 0.00967741935483871,
+   "median_proxy_fixes": 230.0,
+   "max_proxy_fixes": 236,
+   "pct_pages_over_50_proxy_fixes": 100.0,
+   "median_secs_per_page": 23.3020591000095,
+   "pages_f1_zeroed": 3,
+   "bridge_error_pages": 0,
+   "mscz_packed_pages": 2,
+   "median_ci95": [
+    0.0,
+    0.048387096774193554
+   ]
+  },
+  "clean": {
+   "n": 5,
+   "n_scored": 5,
+   "median_f1": 0.014134275618374558,
+   "mean_f1": 0.018401997382331527,
+   "median_proxy_fixes": 461,
+   "max_proxy_fixes": 914,
+   "pct_pages_over_50_proxy_fixes": 100.0,
+   "median_secs_per_page": 20.663098300021375,
+   "pages_f1_zeroed": 0,
+   "bridge_error_pages": 0,
+   "mscz_packed_pages": 5,
+   "median_ci95": [
+    0.0,
+    0.047058823529411764
+   ]
+  },
+  "dev_probe_degraded": {
+   "n": 3,
+   "n_scored": 3,
+   "median_f1": 0.0,
+   "mean_f1": 0.0,
+   "median_proxy_fixes": 224,
+   "max_proxy_fixes": 224,
+   "pct_pages_over_50_proxy_fixes": 100.0,
+   "median_secs_per_page": 23.3020591000095,
+   "pages_f1_zeroed": 2,
+   "bridge_error_pages": 0,
+   "mscz_packed_pages": 1
+  },
+  "test_probe_degraded": {
+   "n": 2,
+   "n_scored": 2,
+   "median_f1": 0.024193548387096777,
+   "mean_f1": 0.024193548387096777,
+   "median_proxy_fixes": 236,
+   "max_proxy_fixes": 236,
+   "pct_pages_over_50_proxy_fixes": 100.0,
+   "median_secs_per_page": 17.410692699981155,
+   "pages_f1_zeroed": 1,
+   "bridge_error_pages": 0,
+   "mscz_packed_pages": 1
+  },
+  "wilcoxon_vs_ckpt13000": null,
+  "sign_vs_ckpt13000": null,
+  "paired_tests_note": "null: this run IS the ckpt-13000 baseline; Wilcoxon signed-rank + sign tests apply to future-ckpt vs ckpt-13000 per-page F1 pairs",
+  "score_serialization_validity": {
+   "musicxml_3_1_valid_pages": 0,
+   "mscz_packed_pages": 29,
+   "total_page_domains": 40
+  }
+ },
+ "timing": {
+  "wall_total_secs": 749.2362105000066,
+  "secs_per_page_definition": "decode (greedy GPU) + serialize+pack wall (bekern-decode + ser + strict-f1 + bekern2musicxml) per page-domain"
+ },
+ "exclusion_compliance": {
+  "all_20_ids_in_do_not_train": true,
+  "writes": "only data-gen/score-corpus/gate20/probe-ckpt13000/ + the two report files beside gate20; no writes to tmp-train/mvd-data or any train pool; inference-only, no optimizer/training code ran",
+  "quarantined_ckpt17000_loaded": false
+ },
+ "findings": [
+  "quarantine-record: exclusion.json quarantine_txt claims no quarantine.txt exists, but tmp-train/mvd-data/quarantine.txt EXISTS (26 stems, incl. 14 gate20 page IDs) and is honored by train.list_pairs (quarantined stems never load). Substance holds (gate pages never train); the exclusion.json record is stale, not the guard.",
+  "ref-path: the frozen bekern --page procedure addresses only MusicXML pages numbered via page-number attributes; 12/20 gate pages (numberless song XMLs; render pages beyond the XML breaks) have no frozen-derivable page ref. Same failure mode as the mvd-data quarantine (pagination-mismatched pages excluded, never fabricated). Refs were NOT invented for these pages; inference still ran for all 40 images and the bekern2musicxml pack tail (validation.json + .mscz) ran on all 40 hyps."
+ ],
+ "blockers": [
+  "NOREF ds0072-3: bekern --page 3 failed: assembly-serialize: error: no page 3 in D:\\projects\\sheet-music-converter\\data-gen\\score-corpus\\gate20\\ground-truth\\ds0072.musicxml | evidence={'requested_page': 3, 'newpage_tags': 6, 'numbered_pages': [], 'render_pages': ['ds0072-1.png', 'ds0072-2.png', 'ds0072-3.png', 'ds0072-4.png']}",
+  "NOREF ds0091-3: bekern --page 3 failed: assembly-serialize: error: D:\\projects\\sheet-music-converter\\data-gen\\score-corpus\\gate20\\ground-truth\\ds0091.musicxml page 3: untypeable rest gap 0.166 at measure 37 | gap 0.16600000000000004 onset 1.00000000000000000 scale 1 key (1, 1) pitch Some(('F', 4, 0)) tm None | evidence={'requested_page': 3, 'newpage_tags': 10, 'numbered_pages': ['2', '3', '4', '5', '6'], 'render_pages': ['ds0091-1.png', 'ds0091-2.png', 'ds0091-3.png', 'ds0091-4.png', 'ds0091-5.png', 'ds0091-6.png']}",
+  "NOREF ds0091-5: bekern --page 5 failed: assembly-serialize: error: D:\\projects\\sheet-music-converter\\data-gen\\score-corpus\\gate20\\ground-truth\\ds0091.musicxml page 5: untypeable rest gap 0.166 at measure 59 | gap 0.16600000000000004 onset 1.00000000000000000 scale 1 key (1, 1) pitch Some(('F', 4, 0)) tm None | evidence={'requested_page': 5, 'newpage_tags': 10, 'numbered_pages': ['2', '3', '4', '5', '6'], 'render_pages': ['ds0091-1.png', 'ds0091-2.png', 'ds0091-3.png', 'ds0091-4.png', 'ds0091-5.png', 'ds0091-6.png']}",
+  "NOREF ds0198-2: bekern --page 2 failed: assembly-serialize: error: no page 2 in D:\\projects\\sheet-music-converter\\data-gen\\score-corpus\\gate20\\ground-truth\\ds0198.musicxml | evidence={'requested_page': 2, 'newpage_tags': 0, 'numbered_pages': [], 'render_pages': ['ds0198-1.png', 'ds0198-2.png']}",
+  "NOREF ds0324-7: bekern --page 7 failed: assembly-serialize: error: D:\\projects\\sheet-music-converter\\data-gen\\score-corpus\\gate20\\ground-truth\\ds0324.musicxml page 7: untypeable rest gap 0.065 at measure 67 | gap 0.04599999999999982 onset 2.66699999999999982 scale 1.40625 key (2, 1) pitch Some(('G', 5, -1)) tm Some((9, 8)) | evidence={'requested_page': 7, 'newpage_tags': 14, 'numbered_pages': ['2', '3', '4', '5', '6', '7', '8'], 'render_pages': ['ds0324-1.png', 'ds0324-2.png', 'ds0324-3.png', 'ds0324-4.png', 'ds0324-5.png', 'ds0324-6.png', 'ds0324-7.png', 'ds0324-8.png']}",
+  "NOREF ds0342-3: bekern --page 3 failed: assembly-serialize: error: no page 3 in D:\\projects\\sheet-music-converter\\data-gen\\score-corpus\\gate20\\ground-truth\\ds0342.musicxml | evidence={'requested_page': 3, 'newpage_tags': 2, 'numbered_pages': ['2'], 'render_pages': ['ds0342-1.png', 'ds0342-2.png', 'ds0342-3.png']}",
+  "NOREF ds0351-6: bekern --page 6 failed: assembly-serialize: error: no page 6 in D:\\projects\\sheet-music-converter\\data-gen\\score-corpus\\gate20\\ground-truth\\ds0351.musicxml | evidence={'requested_page': 6, 'newpage_tags': 8, 'numbered_pages': ['2', '3', '4', '5'], 'render_pages': ['ds0351-1.png', 'ds0351-2.png', 'ds0351-3.png', 'ds0351-4.png', 'ds0351-5.png', 'ds0351-6.png']}",
+  "NOREF ds0362-4: bekern --page 4 failed: assembly-serialize: error: no page 4 in D:\\projects\\sheet-music-converter\\data-gen\\score-corpus\\gate20\\ground-truth\\ds0362.musicxml | evidence={'requested_page': 4, 'newpage_tags': 4, 'numbered_pages': ['2', '3'], 'render_pages': ['ds0362-1.png', 'ds0362-2.png', 'ds0362-3.png', 'ds0362-4.png']}",
+  "NOREF ds0364-3: bekern --page 3 failed: assembly-serialize: error: no page 3 in D:\\projects\\sheet-music-converter\\data-gen\\score-corpus\\gate20\\ground-truth\\ds0364.musicxml | evidence={'requested_page': 3, 'newpage_tags': 2, 'numbered_pages': ['2'], 'render_pages': ['ds0364-1.png', 'ds0364-2.png', 'ds0364-3.png']}",
+  "NOREF ds0366-3: bekern --page 3 failed: assembly-serialize: error: no page 3 in D:\\projects\\sheet-music-converter\\data-gen\\score-corpus\\gate20\\ground-truth\\ds0366.musicxml | evidence={'requested_page': 3, 'newpage_tags': 2, 'numbered_pages': ['2'], 'render_pages': ['ds0366-1.png', 'ds0366-2.png', 'ds0366-3.png']}",
+  "NOREF ds0367-2: bekern --page 2 failed: assembly-serialize: error: no page 2 in D:\\projects\\sheet-music-converter\\data-gen\\score-corpus\\gate20\\ground-truth\\ds0367.musicxml | evidence={'requested_page': 2, 'newpage_tags': 0, 'numbered_pages': [], 'render_pages': ['ds0367-1.png', 'ds0367-2.png']}",
+  "NOREF ds0368-2: bekern --page 2 failed: assembly-serialize: error: no page 2 in D:\\projects\\sheet-music-converter\\data-gen\\score-corpus\\gate20\\ground-truth\\ds0368.musicxml | evidence={'requested_page': 2, 'newpage_tags': 0, 'numbered_pages': [], 'render_pages': ['ds0368-1.png', 'ds0368-2.png']}",
+  "NOREF ds0369-3: bekern --page 3 failed: assembly-serialize: error: no page 3 in D:\\projects\\sheet-music-converter\\data-gen\\score-corpus\\gate20\\ground-truth\\ds0369.musicxml | evidence={'requested_page': 3, 'newpage_tags': 2, 'numbered_pages': ['2'], 'render_pages': ['ds0369-1.png', 'ds0369-2.png', 'ds0369-3.png']}",
+  "NOREF ds0372-2: bekern --page 2 failed: assembly-serialize: error: no page 2 in D:\\projects\\sheet-music-converter\\data-gen\\score-corpus\\gate20\\ground-truth\\ds0372.musicxml | evidence={'requested_page': 2, 'newpage_tags': 0, 'numbered_pages': [], 'render_pages': ['ds0372-1.png', 'ds0372-2.png']}",
+  "NOREF ds0382-2: bekern --page 2 failed: assembly-serialize: error: no page 2 in D:\\projects\\sheet-music-converter\\data-gen\\score-corpus\\gate20\\ground-truth\\ds0382.musicxml | evidence={'requested_page': 2, 'newpage_tags': 0, 'numbered_pages': [], 'render_pages': ['ds0382-1.png', 'ds0382-2.png']}",
+  "bridge-fail ds0091-3 degraded",
+  "bridge-fail ds0091-5 degraded",
+  "bridge-fail ds0351-6 degraded",
+  "bridge-fail ds0362-4 degraded",
+  "bridge-fail ds0366-3 degraded",
+  "bridge-fail ds0368-2 degraded",
+  "bridge-fail ds0369-3 degraded",
+  "bridge-fail ds0382-2 degraded",
+  "taxonomy-lcs-mismatch sq7070319-1 clean",
+  "bridge-fail sq7070319-1 degraded",
+  "bridge-fail sq7070319-3 degraded",
+  "taxonomy-lcs-mismatch sq7070781-2 clean",
+  "taxonomy-lcs-mismatch sq7070781-3 clean",
+  "bridge-fail sq7070781-3 degraded",
+  "taxonomy-lcs-mismatch sq8438915-5 clean",
+  "taxonomy-lcs-mismatch sq8438915-5 degraded"
+ ]
+}

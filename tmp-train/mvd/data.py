@@ -1,0 +1,390 @@
+"""MVD decoder training-data loader (page-level, v1).
+
+Per training item:
+
+  (a) page PNG pixels as float32 HWC in [0, 1];
+  (b) target tokens from ``<page-stem>-bekern.txt``
+      (whitespace-separated, one file per page);
+  (c) auxiliary boxes from a COCO JSON (``images`` / ``annotations`` /
+      ``categories`` schema, as in ``tmp-train/det-data/coco.json``).
+
+Splits are read from a dataset-pack ``manifest.jsonl`` (one JSON object
+per line, with at least ``id`` and ``split`` fields). Piece-level
+integrity is *asserted, not repaired*: all ids sharing a piece key must
+land in the same split, otherwise :func:`load_split` raises
+``AssertionError`` before returning anything.
+
+Dependencies: Python standard library + numpy + Pillow only. ``torch``
+is never imported here (it lives in the repo-root ``.venv`` and belongs
+to training code, which this module must not contain).
+"""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+from typing import Dict, Iterator, List, Sequence, Union
+
+import numpy as np
+from PIL import Image
+
+__all__ = [
+    "VOCAB",
+    "TOKEN_TO_ID",
+    "PAD_ID",
+    "BOS_ID",
+    "EOS_ID",
+    "AUX_CLASSES",
+    "encode",
+    "decode",
+    "piece_key",
+    "load_bekern",
+    "load_item",
+    "load_split",
+]
+
+PathLike = Union[str, Path]
+
+# ---------------------------------------------------------------------------
+# Vocabulary.
+#
+# Closed bekern token set. Canonical spellings (normative:
+# ``converter/MVD-DECODER-SPEC.md`` 7b, pinned by the
+# ``assembly-serialize`` golden test): keys carry an explicit sign
+# (``key+0``, ``key+2``, ``key-1``) and time signatures are
+# ``time-BEATS-TYPE``. Clefs are single tokens (``clef-G-2``). A note
+# is a duration + step + octave token run (``quarter C 4``), accidentals
+# only when altered (``a1``). Tuplet members carry written durations
+# inside ``tuplet-start-A-N`` ... ``tuplet-stop`` spans. A whole-bar
+# rest is the single token ``bar-rest`` (no duration).
+# ---------------------------------------------------------------------------
+
+_STEPS = ["A", "B", "C", "D", "E", "F", "G"]
+_OCTAVES = [str(n) for n in range(0, 9)]
+_DURATIONS = ["whole", "half", "quarter", "eighth", "16th", "32nd", "64th"]
+_MARKS = ["dot", "tie-start", "tie-stop"]
+_ALTERS = ["a-2", "a-1", "a1", "a2"]
+_SYMBOLS = ["rest", "bar"]
+_CLEFS = ["clef-%s-%d" % (s, n) for s in ("G", "F", "C") for n in range(1, 6)]
+_KEYS = (
+    ["key%d" % n for n in range(-7, 0)]
+    + ["key+0"]
+    + ["key+%d" % n for n in range(1, 8)]
+)
+# 15 signatures: the 12 common ones plus the -8 family members the
+# big500 corpus actually uses (``time-4-8`` ds0196, ``time-7-8``,
+# ``time-8-8`` — 9 pages total, found by full-corpus census 2026-11).
+_TIMES = [
+    "time-%s" % t
+    for t in (
+        "4-4", "3-4", "2-4", "5-4", "6-4",
+        "2-2", "3-2", "4-2",
+        "3-8", "4-8", "6-8", "7-8", "8-8", "9-8", "12-8",
+    )
+]
+
+# Tuplet span markers. ``tuplet-start-A-N`` opens a span of ``actual:A``
+# notes in the time of ``normal:N`` written durations; ``tuplet-stop``
+# closes the innermost open span. Ratios are the closed set attested in
+# the big500 corpus census (triplet 3:2 dominates); a new ratio fails
+# loudly in encode() and must be added here deliberately. Appended last
+# so existing ids never shift under saved checkpoints.
+_TUPLET_RATIOS = [
+    (3, 2), (6, 4), (2, 1), (5, 4), (2, 3), (4, 6), (7, 4), (5, 2),
+    (9, 8), (7, 6), (7, 8), (5, 3), (4, 3), (12, 8), (10, 8), (9, 4),
+    (8, 2),
+]
+_TUPLETS = ["tuplet-start-%d-%d" % r for r in _TUPLET_RATIOS] + ["tuplet-stop"]
+
+# Whole-bar rest (``<rest measure="yes"/>`` in any meter). Appended last
+# like the tuplet markers so all earlier ids stay put.
+_BAR_REST = ["bar-rest"]
+
+# Breve (8-beat) note value, attested in big500 (ds0349). Appended last
+# for the same id-stability reason; dotted breves stay a loud error.
+_BREVE = ["breve"]
+
+# Chord-tone marker: emitted before the 2nd+ note of a same-onset
+# same-staff same-voice group, so decode need not guess chords.
+_CHORD = ["chord"]
+
+# Voice-segment markers ``voice-1`` .. ``voice-12`` (appearance order
+# per measure; 12 is the big500 maximum observed over the 2529 emitted
+# pages — a 9th voice (ds0127-2) broke the old voice-8 cap, so the
+# range now covers the corpus max. A 13th voice fails loudly in
+# encode(); extend deliberately if the corpus grows one.
+_VOICES = ["voice-%d" % i for i in range(1, 13)]
+
+VOCAB: List[str] = (
+    _STEPS + _OCTAVES + _DURATIONS + _MARKS + _ALTERS + _SYMBOLS
+    + _CLEFS + _KEYS + _TIMES + _TUPLETS + _BAR_REST + _BREVE + _CHORD
+    + _VOICES
+)
+TOKEN_TO_ID: Dict[str, int] = {t: i for i, t in enumerate(VOCAB)}
+
+# Special ids live after the vocabulary so appended vocab tokens never
+# shift them relative to each other (model.py derives the same ids
+# from ``vocab = len(VOCAB) + 3``).
+PAD_ID: int = len(VOCAB)
+BOS_ID: int = len(VOCAB) + 1
+EOS_ID: int = len(VOCAB) + 2
+
+# Expected 10-class auxiliary-box ontology. Mirrors dataset-pack's
+# ``STRICT_DEFAULT_CLASSES``. The loader itself reads class names from
+# whichever COCO file it is given (current ``det-data/coco.json`` still
+# carries the older 7-class set); this list documents the target.
+AUX_CLASSES: List[str] = [
+    "NoteBlack", "Rest", "Beam", "Hook", "Accidental",
+    "NoteDot", "Clef", "NoteVoid", "Stem", "Flag",
+]
+
+_SPLITS = ("train", "val", "test")
+
+
+def encode(tokens: Sequence[str]) -> List[int]:
+    """Map bekern tokens to vocabulary ids.
+
+    Raises:
+        ValueError: on the first token outside :data:`VOCAB`.
+    """
+    if isinstance(tokens, str):
+        tokens = tokens.split()
+    ids = []
+    for tok in tokens:
+        try:
+            ids.append(TOKEN_TO_ID[tok])
+        except KeyError:
+            raise ValueError("unknown bekern token: %r" % (tok,)) from None
+    return ids
+
+
+def decode(ids: Sequence[int]) -> List[str]:
+    """Map vocabulary ids back to bekern tokens.
+
+    Raises:
+        ValueError: on the first id outside ``range(len(VOCAB))``.
+    """
+    toks = []
+    for i in ids:
+        if not isinstance(i, int) or isinstance(i, bool):
+            raise ValueError("token id must be int, got %r" % (i,))
+        if not 0 <= i < len(VOCAB):
+            raise ValueError("token id out of range: %r" % (i,))
+        toks.append(VOCAB[i])
+    return toks
+
+
+# ---------------------------------------------------------------------------
+# Piece keys (Python mirror of dataset-pack's ``piece_of``).
+# ---------------------------------------------------------------------------
+
+def _is_digits(s: str) -> bool:
+    return bool(s) and all("0" <= c <= "9" for c in s)
+
+
+def _strip_digit_suffix(s: str, marker: str) -> str:
+    pos = s.rfind(marker)
+    if pos > 0 and _is_digits(s[pos + len(marker):]):
+        return s[:pos]
+    return s
+
+
+def piece_key(sample_id: str) -> str:
+    """Map a manifest sample id to its piece key.
+
+    Strips, in order: any ``parent/`` prefix, a trailing ``_degraded``,
+    a ``_d<N>`` degrade variant, ``.aug<N>`` / ``_aug<N>`` aug variants,
+    and a trailing ``-N`` page number. ``ds0001-1_d0`` -> ``ds0001``;
+    ``sample01-1_degraded`` -> ``sample01``.
+    """
+    stem = sample_id.replace("\\", "/").rsplit("/", 1)[-1]
+    if stem.endswith("_degraded"):
+        stem = stem[: -len("_degraded")]
+    stem = _strip_digit_suffix(stem, "_d")
+    stem = _strip_digit_suffix(stem, ".aug")
+    stem = _strip_digit_suffix(stem, "_aug")
+    head, sep, tail = stem.rpartition("-")
+    if sep and head and _is_digits(tail):
+        stem = head
+    return stem
+
+
+# ---------------------------------------------------------------------------
+# Item loading.
+# ---------------------------------------------------------------------------
+
+def load_bekern(path: PathLike) -> List[str]:
+    """Read a ``<page-stem>-bekern.txt`` file (whitespace-separated tokens).
+
+    Raises:
+        ValueError: on the first token outside :data:`VOCAB`.
+    """
+    toks = Path(path).read_text(encoding="utf-8").split()
+    for tok in toks:
+        if tok not in TOKEN_TO_ID:
+            raise ValueError("unknown bekern token %r in %s" % (tok, path))
+    return toks
+
+
+def load_item(png_path: PathLike, bekern_path: PathLike) -> Dict:
+    """Load one page: ``{"image", "tokens", "page_id"}``.
+
+    ``image`` is float32 HWC in [0, 1] (any PIL-readable mode is
+    converted to RGB, so C is always 3). ``tokens`` is the validated
+    bekern token list. ``page_id`` is the PNG stem.
+    """
+    png_path = Path(png_path)
+    with Image.open(png_path) as img:
+        arr = np.asarray(img.convert("RGB"), dtype=np.float32) / 255.0
+    arr = np.ascontiguousarray(arr)
+    return {
+        "image": arr,
+        "tokens": load_bekern(bekern_path),
+        "page_id": png_path.stem,
+    }
+
+
+# ---------------------------------------------------------------------------
+# Manifest + COCO + split loading.
+# ---------------------------------------------------------------------------
+
+def _read_manifest(manifest_path: Path) -> List[Dict]:
+    rows = []
+    with open(manifest_path, encoding="utf-8") as fh:
+        for lineno, line in enumerate(fh, 1):
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                rec = json.loads(line)
+            except json.JSONDecodeError as exc:
+                raise ValueError(
+                    "%s:%d: bad JSON: %s" % (manifest_path, lineno, exc)
+                ) from None
+            if not isinstance(rec, dict) or "id" not in rec or "split" not in rec:
+                raise ValueError(
+                    "%s:%d: row needs 'id' and 'split' fields" % (manifest_path, lineno)
+                )
+            rows.append(rec)
+    if not rows:
+        raise ValueError("empty manifest: %s" % (manifest_path,))
+    return rows
+
+
+def _assert_piece_integrity(rows: List[Dict]) -> None:
+    """Raise AssertionError if any piece key straddles splits."""
+    by_piece: Dict[str, Dict[str, List[str]]] = {}
+    for rec in rows:
+        pid, split = str(rec["id"]), str(rec["split"])
+        by_piece.setdefault(piece_key(pid), {}).setdefault(split, []).append(pid)
+    bad = {p: s for p, s in by_piece.items() if len(s) > 1}
+    if bad:
+        parts = []
+        for piece in sorted(bad):
+            per = " | ".join(
+                "%s: %s" % (sp, ",".join(sorted(ids)))
+                for sp, ids in sorted(bad[piece].items())
+            )
+            parts.append("%s (%s)" % (piece, per))
+        raise AssertionError(
+            "piece-level split leakage: %d piece(s) straddle splits: %s"
+            % (len(bad), "; ".join(parts))
+        )
+
+
+def _read_coco(coco_path: Path):
+    doc = json.loads(Path(coco_path).read_text(encoding="utf-8"))
+    for key in ("images", "annotations", "categories"):
+        if key not in doc:
+            raise ValueError("COCO %s: missing '%s' table" % (coco_path, key))
+    cat_name = {}
+    for cat in doc["categories"]:
+        cat_name[cat["id"]] = cat.get("name", "cat-%s" % (cat["id"],))
+    by_id: Dict[int, Dict] = {}
+    by_page: Dict[str, List[Dict]] = {}
+    by_stem: Dict[str, List[Dict]] = {}
+    for im in doc["images"]:
+        by_id[im["id"]] = im
+        if "page" in im:
+            by_page.setdefault(str(im["page"]), []).append(im)
+        stem = Path(str(im.get("file_name", ""))).stem
+        by_stem.setdefault(stem, []).append(im)
+    anns_by_image: Dict[int, List[Dict]] = {}
+    for ann in doc["annotations"]:
+        if ann["image_id"] not in by_id:
+            raise ValueError(
+                "COCO %s: annotation %r points at unknown image_id %r"
+                % (coco_path, ann.get("id"), ann["image_id"])
+            )
+        anns_by_image.setdefault(ann["image_id"], []).append(ann)
+    return by_page, by_stem, anns_by_image, cat_name
+
+
+def _boxes_for(rec: Dict, by_page, by_stem, anns_by_image, cat_name) -> List[Dict]:
+    seen = set()
+    imgs = []
+    for im in by_page.get(str(rec["id"]), []):
+        if im["id"] not in seen:
+            seen.add(im["id"])
+            imgs.append(im)
+    for key in (Path(str(rec.get("image", ""))).stem, Path(str(rec["id"])).stem):
+        for im in by_stem.get(key, []):
+            if im["id"] not in seen:
+                seen.add(im["id"])
+                imgs.append(im)
+    boxes = []
+    for im in imgs:
+        for ann in anns_by_image.get(im["id"], []):
+            x, y, w, h = (float(v) for v in ann["bbox"])
+            cid = ann["category_id"]
+            boxes.append({
+                "bbox": [x, y, x + w, y + h],
+                "category_id": cid,
+                "category": cat_name.get(cid, "cat-%s" % (cid,)),
+            })
+    return boxes
+
+
+def load_split(
+    manifest_path: PathLike, coco_path: PathLike, split: str
+) -> Iterator[Dict]:
+    """Return an iterator of ``{"image", "tokens", "boxes", "page_id"}``.
+
+    ``manifest_path`` supplies sample ids + split assignment (its
+    ``image`` field gives the page PNG path, resolved relative to the
+    manifest directory unless absolute). Tokens come from the
+    ``<page-stem>-bekern.txt`` file next to each image. Boxes are COCO
+    annotations matched by ``page`` == manifest id, else by image-stem,
+    converted from xywh to xyxy floats.
+
+    Piece integrity is checked over the *whole* manifest at call time
+    (before any row is returned): a straddling piece raises
+    ``AssertionError``. A ``split`` name outside train/val/test raises
+    ``ValueError``; a valid but absent split yields nothing.
+    """
+    if split not in _SPLITS:
+        raise ValueError(
+            "unknown split %r (expected one of %s)" % (split, "/".join(_SPLITS))
+        )
+    manifest_path = Path(manifest_path)
+    base = manifest_path.parent
+    rows = _read_manifest(manifest_path)
+    _assert_piece_integrity(rows)
+    by_page, by_stem, anns_by_image, cat_name = _read_coco(Path(coco_path))
+
+    def _iter() -> Iterator[Dict]:
+        for rec in rows:
+            if str(rec["split"]) != split:
+                continue
+            if "image" not in rec:
+                raise ValueError("manifest row %r has no 'image' field" % (rec["id"],))
+            img_path = Path(str(rec["image"]))
+            if not img_path.is_absolute():
+                img_path = base / img_path
+            bekern_path = img_path.parent / (img_path.stem + "-bekern.txt")
+            item = load_item(img_path, bekern_path)
+            item["page_id"] = str(rec["id"])
+            item["boxes"] = _boxes_for(rec, by_page, by_stem, anns_by_image, cat_name)
+            yield item
+
+    return _iter()

@@ -1,0 +1,45 @@
+{
+  "input": "ds0451-4_d3.png",
+  "model": "classical",
+  "width": 2358,
+  "height": 3118,
+  "threshold": 140,
+  "min_fill": 0.2,
+  "staff_space_px": 32.5,
+  "systems": [
+    {
+      "id": 0,
+      "bbox": [
+        0,
+        2630,
+        2358,
+        2698
+      ],
+      "staves": [
+        {
+          "id": 0,
+          "bbox": [
+            0,
+            2630,
+            2358,
+            2698
+          ],
+          "lines": [
+            2632,
+            2636,
+            2683,
+            2687,
+            2695
+          ],
+          "confidence": 0.22,
+          "complete": true
+        }
+      ]
+    }
+  ],
+  "counts": {
+    "lines": 10,
+    "staves": 1,
+    "systems": 1
+  }
+}
