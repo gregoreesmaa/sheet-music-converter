@@ -124,7 +124,7 @@ Create the held-out system-level evaluation benchmark on `gate20` **dev** pages 
 
 ---
 
-## `[ ]` Task T1.4 — Upgrade `MvdNet` in `tmp-train/mvd/model.py` (Anisotropic Stride `8×16` + Apache-2.0 `timm` Pretrained Init)
+## `[x]` Task T1.4 — Upgrade `MvdNet` in `tmp-train/mvd/model.py` (Anisotropic Stride `8×16` + Apache-2.0 `timm` Pretrained Init)
 
 ### Objective
 Fix the two architectural flaws that blinded `MvdNet` v1:

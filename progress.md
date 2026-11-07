@@ -120,6 +120,17 @@ All numbers below are measured on disk, never projected.
   (sys-dev p50/p95/max 393/554/564); (d) never retype a 64-hex SHA —
   compare programmatically (my `d3d` retype typo cost two turns;
   builder/spec/disk all use `c3d`).
+- **T1.4 (2026-11-07, verified):** `MvdNet` anisotropic `8x16` + `timm`
+  `convnext_tiny.in12k_ft_in1k` pretrained init in `tmp-train/mvd/model.py`
+  (`_PadConv`, same-shape trunk loader before stride surgery, 160/160
+  params; `anisotropic=True`/`pretrained=False` defaults, legacy
+  stride-32 via `anisotropic=False`); 2 new tests in `test_model.py`
+  (wrapped in `TestT14Anisotropic` for discover); spec verification
+  → `Ran 7 tests` `OK`; reviewer READY (info-only: renamed encoder
+  state keys expected; pre-existing hardcoded `sys.path` untouched).
+  Deferred note: pretrained test uses `constrain=False` (pre-existing
+  truncated-vocab grammar `IndexError`, out of scope). `timm 1.0.31`
+  installed in `.venv`, weights in user HF cache (untracked).
 
 ## 3. Retired / Frozen Lines (Do Not Spend Cycles Here)
 

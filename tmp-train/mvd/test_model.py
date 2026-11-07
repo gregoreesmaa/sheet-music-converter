@@ -6,6 +6,7 @@ Neither test trains a real model; they pin the wiring the trainer needs.
 """
 
 import sys
+import unittest
 
 import torch
 
@@ -75,9 +76,65 @@ def test_overfit_one_sample():
     print('PASS overfit: %.4f -> %.4f on %s' % (start, end, device))
 
 
+def test_anisotropic_encoder_spatial_resolution():
+    # v2: 8x vertical / 16x horizontal downsampling -> H=256 gives 32 rows.
+    net = model.MvdNet(vocab=90, anisotropic=True)
+    net.eval()
+    img = torch.zeros(2, 3, 256, 512)
+    with torch.no_grad():
+        feats = net.encoder(img)
+        mem = net.encode(img)
+    assert feats.shape[2:] == (32, 32), feats.shape
+    assert mem.shape == (2, 32 * 32, net.d_model), mem.shape
+    print('PASS anisotropic resolution:', tuple(feats.shape),
+          '->', tuple(mem.shape))
+
+
+def test_pretrained_init_loads_cleanly():
+    # Pretrained trunk: deterministic across inits, non-random, and the
+    # full forward + greedy_kv path runs on top of it.
+    kw = dict(vocab=90, anisotropic=True, pretrained=True,
+              d_model=64, layers=1)
+    a = model.MvdNet(**kw)
+    b = model.MvdNet(**kw)
+    r = model.MvdNet(vocab=90, anisotropic=True,
+                     d_model=64, layers=1)
+    pa = dict(a.encoder.named_parameters())
+    pb = dict(b.encoder.named_parameters())
+    pr = dict(r.encoder.named_parameters())
+    assert set(pa) == set(pb) == set(pr)
+    assert all(torch.equal(pa[k], pb[k]) for k in pa), \
+        'pretrained load not deterministic'
+    assert any(not torch.equal(pa[k], pr[k]) for k in pa), \
+        'pretrained trunk looks random'
+    a.eval()
+    img = torch.zeros(1, 3, 256, 512)
+    tgt = torch.zeros(1, 8, dtype=torch.long)
+    with torch.no_grad():
+        logits = a(img, tgt)
+    assert logits.shape == (1, 8, 90), logits.shape
+    # constrain=False: the 90-token test vocab is a truncation of the
+    # 110-token bekern VOCAB, so grammar masking (which emits ids >= 90)
+    # cannot apply here; the KV-cached decode path itself is exercised.
+    out = a.greedy_kv(img, max_len=4, constrain=False)
+    assert out.shape[0] == 1 and out.shape[1] <= 4, out.shape
+    print('PASS pretrained init: forward', tuple(logits.shape),
+          '+ greedy_kv', tuple(out.shape))
+
+
+class TestT14Anisotropic(unittest.TestCase):
+    def test_anisotropic_encoder_spatial_resolution(self):
+        test_anisotropic_encoder_spatial_resolution()
+
+    def test_pretrained_init_loads_cleanly(self):
+        test_pretrained_init_loads_cleanly()
+
+
 if __name__ == '__main__':
     test_forward_shapes()
     test_long_sequence_no_position_cap()
     test_causal_no_peek()
     test_overfit_one_sample()
+    test_anisotropic_encoder_spatial_resolution()
+    test_pretrained_init_loads_cleanly()
     print('ALL MODEL TESTS PASSED')

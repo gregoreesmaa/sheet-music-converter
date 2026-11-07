@@ -130,20 +130,119 @@ def _sinusoidal_2d(h, w, dim, device):
     return ey + ex
 
 
+class _PadConv(nn.Module):
+    """Zero-pad the input, then apply the wrapped conv.
+
+    Gives exact output sizes for the anisotropic downsamples below:
+    a 2x2 kernel with stride (1, 2) drops one row without the bottom
+    pad, and stride (1, 1) drops one row and column without padding.
+    The wrapped conv object (and its weight shapes) is untouched, so
+    pretrained trunk weights load with no shape mismatch.
+    """
+
+    def __init__(self, conv, pad):
+        super().__init__()
+        self.conv = conv
+        self.pad = pad
+
+    def forward(self, x):
+        if self.pad is not None:
+            x = F.pad(x, self.pad)
+        return self.conv(x)
+
+
+def _timm_to_tv_pairs():
+    """(timm_key, torchvision-features-key) pairs for ConvNeXt-Tiny.
+
+    timm stage s maps to torchvision features (2*s+1) for blocks and
+    (2*s) for the s>0 downsamples; block parts map conv_dw->block.0,
+    norm->block.2, mlp.fc1->block.3, mlp.fc2->block.5. timm-only
+    tensors (LayerScale ``gamma``, classifier ``head``) have no
+    counterpart and are skipped by the loader.
+    """
+    pairs = [('stem.0.weight', '0.0.weight'),
+             ('stem.0.bias', '0.0.bias'),
+             ('stem.1.weight', '0.1.weight'),
+             ('stem.1.bias', '0.1.bias')]
+    nblocks = (3, 3, 9, 3)
+    for s, n in enumerate(nblocks):
+        if s > 0:
+            pairs += [(f'stages.{s}.downsample.0.weight',
+                       f'{2 * s}.0.weight'),
+                      (f'stages.{s}.downsample.0.bias',
+                       f'{2 * s}.0.bias'),
+                      (f'stages.{s}.downsample.1.weight',
+                       f'{2 * s}.1.weight'),
+                      (f'stages.{s}.downsample.1.bias',
+                       f'{2 * s}.1.bias')]
+        for i in range(n):
+            pairs += [(f'stages.{s}.blocks.{i}.conv_dw.weight',
+                       f'{2 * s + 1}.{i}.block.0.weight'),
+                      (f'stages.{s}.blocks.{i}.conv_dw.bias',
+                       f'{2 * s + 1}.{i}.block.0.bias'),
+                      (f'stages.{s}.blocks.{i}.norm.weight',
+                       f'{2 * s + 1}.{i}.block.2.weight'),
+                      (f'stages.{s}.blocks.{i}.norm.bias',
+                       f'{2 * s + 1}.{i}.block.2.bias'),
+                      (f'stages.{s}.blocks.{i}.mlp.fc1.weight',
+                       f'{2 * s + 1}.{i}.block.3.weight'),
+                      (f'stages.{s}.blocks.{i}.mlp.fc1.bias',
+                       f'{2 * s + 1}.{i}.block.3.bias'),
+                      (f'stages.{s}.blocks.{i}.mlp.fc2.weight',
+                       f'{2 * s + 1}.{i}.block.5.weight'),
+                      (f'stages.{s}.blocks.{i}.mlp.fc2.bias',
+                       f'{2 * s + 1}.{i}.block.5.bias')]
+    return pairs
+
+
+def _load_timm_trunk_(features, model_name='convnext_tiny.in12k_ft_in1k'):
+    """Copy timm pretrained trunk weights into torchvision features.
+
+    Only same-shape pairs transfer; anything missing or mismatched is
+    skipped. Returns (n_loaded, n_skipped).
+    """
+    import timm
+    src = timm.create_model(model_name, pretrained=True).state_dict()
+    own = dict(features.state_dict())
+    n_loaded = n_skipped = 0
+    for sk, dk in _timm_to_tv_pairs():
+        if sk in src and dk in own and src[sk].shape == own[dk].shape:
+            own[dk] = src[sk].clone()
+            n_loaded += 1
+        else:
+            n_skipped += 1
+    features.load_state_dict(own, strict=True)
+    return n_loaded, n_skipped
+
+
 class MvdNet(nn.Module):
     def __init__(self, vocab, d_model=256, layers=4, heads=8,
-                 dim_ff=1024, dropout=0.1):
+                 dim_ff=1024, dropout=0.1, anisotropic=True,
+                 pretrained=False):
         # NOTE: no max_tgt — target positions are runtime sinusoids
         # (corpus pages reach 4414 tokens; a fixed table crashes).
+        # anisotropic=True (v2): 8x vertical / 16x horizontal encoder
+        # stride, so H=256 yields 32 feature rows. False keeps the
+        # legacy stride-32 trunk for old checkpoints (e.g. ckpt-13000).
+        # pretrained=True inits the trunk from timm ConvNeXt-Tiny
+        # weights (Apache-2.0 release) instead of random init.
         super().__init__()
         self.vocab = vocab
         self.pad_id = vocab - 3
         self.bos_id = vocab - 2
         self.eos_id = vocab - 1
         self.d_model = d_model
+        self.anisotropic = anisotropic
+        self.pretrained = pretrained
 
         trunk = convnext_tiny()
-        self.encoder = trunk.features  # [B, 768, H/32, W/32]
+        self.encoder = trunk.features  # [B, 768, H/8, W/16] if
+        # anisotropic, else legacy [B, 768, H/32, W/32]
+        if pretrained:
+            n_loaded, n_skipped = _load_timm_trunk_(self.encoder)
+            assert n_loaded > 0, 'timm trunk transfer loaded 0 params'
+        if anisotropic:
+            self._apply_anisotropic_stride()
         self.proj = nn.Conv2d(768, d_model, 1)
 
         layer = nn.TransformerDecoderLayer(
@@ -152,6 +251,29 @@ class MvdNet(nn.Module):
         self.decoder = nn.TransformerDecoder(layer, num_layers=layers)
         self.tok_emb = nn.Embedding(vocab, d_model)
         self.out = nn.Linear(d_model, vocab)
+
+    def _apply_anisotropic_stride(self):
+        """Retune trunk strides to 8x vertical / 16x horizontal.
+
+        Stem (4, 4) and stage-2 downsample (2, 2) are already correct
+        (cumulative 8x8) and are set explicitly. Stage-3 downsample
+        goes (2, 2) -> (1, 2) and stage-4 (2, 2) -> (1, 1), keeping
+        the 2x2 kernels (so pretrained weights still match by shape);
+        a 1-px zero pad on the shrinking axes keeps the spatial size
+        exact (H/8, W/16). Only stride/padding hyperparameters move —
+        no parameter tensors are created or destroyed.
+        """
+        feats = self.encoder
+        feats[0][0].stride = (4, 4)
+        feats[2][1].stride = (2, 2)
+        norm3, conv3 = feats[4][0], feats[4][1]
+        conv3.stride = (1, 2)
+        feats[4] = nn.Sequential(
+            norm3, _PadConv(conv3, (0, 0, 0, 1)))
+        norm4, conv4 = feats[6][0], feats[6][1]
+        conv4.stride = (1, 1)
+        feats[6] = nn.Sequential(
+            norm4, _PadConv(conv4, (0, 1, 0, 1)))
 
     def encode(self, images):
         feats = self.encoder(images)          # [B, 768, h, w]
