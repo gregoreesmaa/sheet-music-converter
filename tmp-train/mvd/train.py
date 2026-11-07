@@ -361,6 +361,36 @@ def edit_distance(a, b):
     return prev[len(b)]
 
 
+def grounding_probe(net, eimgs, ref_ids):
+    """Standing blank-image grounding probe (T0.3).
+
+    Runs ``net.greedy_kv`` on the real eval image and on a blank
+    all-zeros tensor, strips ``EOS_ID``/``PAD_ID`` from both hyps, and
+    returns ``(hyp_real, ter_real, ter_blank, blank_diff)``. A model
+    that ignores pixels hallucinates the same prior for both inputs
+    (``blank_diff`` ~ 0); one that grounds in the image diverges.
+    """
+    hyp_real = net.greedy_kv(eimgs, max_len=len(ref_ids) + 16,
+                             constrain=True)[0].tolist()
+    blank = torch.zeros_like(eimgs)
+    hyp_blank = net.greedy_kv(blank, max_len=len(ref_ids) + 16,
+                              constrain=True)[0].tolist()
+
+    def _strip(hyp):
+        hyp = [x for x in hyp if x != data.PAD_ID]
+        if data.EOS_ID in hyp:
+            hyp = hyp[:hyp.index(data.EOS_ID)]
+        return hyp
+
+    hyp_real = _strip(hyp_real)
+    hyp_blank = _strip(hyp_blank)
+    ter_real = edit_distance(hyp_real, ref_ids) / max(1, len(ref_ids))
+    ter_blank = edit_distance(hyp_blank, ref_ids) / max(1, len(ref_ids))
+    blank_diff = (edit_distance(hyp_real, hyp_blank)
+                  / max(1, max(len(hyp_real), 1)))
+    return (hyp_real, ter_real, ter_blank, blank_diff)
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument('--renders', required=True)
@@ -592,11 +622,21 @@ def main():
             _mb = net.encode(_blank)
             blankd = (m0.mean(dim=1).reshape(-1)
                       - _mb.mean(dim=1).reshape(-1)).norm().item()
+            hyp_real, ter_real, ter_blank, blank_diff = grounding_probe(
+                net, eimgs, ref)
             print('  eval page=%s len(ref)=%d len(hyp)=%d TER=%.4f '
-                  'memd=%.1f blankd=%.1f %s %s'
+                  'memd=%.1f blankd=%.1f ter_blank=%.4f blank_diff=%.4f '
+                  '%s %s'
                   % (pairs[0][2], len(ref), len(hyp), ter, memd, blankd,
+                     ter_blank, blank_diff,
                      'EOS' if eos_hit else 'NOEOS', exact),
                   flush=True)
+            with open(out / 'eval_log.jsonl', 'a',
+                      encoding='utf-8') as _elog:
+                _elog.write(json.dumps(
+                    {'step': step, 'loss': float(loss.item() * K),
+                     'ter': ter_real, 'ter_blank': ter_blank,
+                     'blank_diff': blank_diff, 'memd': memd}) + '\n')
             atomic_torch_save(net.state_dict(), out / ('ckpt-%d.pt' % step))
             # Optimizer/scheduler sidecar: makes --resume continue the
             # schedule instead of restarting it. ckpt-*.pt stays

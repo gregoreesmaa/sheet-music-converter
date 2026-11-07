@@ -66,6 +66,14 @@ All numbers below are measured on disk, never projected.
   mismatch`, `--init-from` pointer); spec verification
   `unittest discover -s tmp-train/mvd -p "test_*.py" -v` → `Ran 4 tests`
   `OK` exit `0` (other `test_*.py` files hold plain functions, 0 cases).
+- **T0.3 (2026-11-07, verified):** `grounding_probe(net, eimgs, ref_ids)`
+  in `tmp-train/mvd/train.py` (real + blank `greedy_kv`,
+  `EOS/PAD`-stripped `ter_real`/`ter_blank`/`blank_diff`); eval block
+  prints `ter_blank`/`blank_diff` and appends
+  `{step,loss,ter,ter_blank,blank_diff,memd}` to `eval_log.jsonl`;
+  new `TestGroundingProbe` in `test_train_safety.py`; spec verification
+  → `Ran 5 tests` `OK` exit `0`; task-reviewer subagent verdict READY
+  (no Critical/Important findings).
 
 ## 3. Retired / Frozen Lines (Do Not Spend Cycles Here)
 

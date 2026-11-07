@@ -111,5 +111,24 @@ class TestResumeRefusal(unittest.TestCase):
                     self.assertIn(key, combined)
 
 
+class TestGroundingProbe(unittest.TestCase):
+    def test_grounding_probe_returns_metrics(self):
+        import torch
+        import data
+        import model
+        net = model.MvdNet(vocab=len(data.VOCAB) + 3, d_model=64,
+                           layers=1, heads=4, dim_ff=128)
+        net.eval()
+        eimgs = torch.randn(1, 3, 128, 256)
+        ref_ids = list(range(min(8, len(data.VOCAB))))
+        out = train.grounding_probe(net, eimgs, ref_ids)
+        self.assertIsInstance(out, tuple)
+        self.assertEqual(len(out), 4)
+        hyp_real, ter_real, ter_blank, blank_diff = out
+        self.assertIsInstance(hyp_real, list)
+        for v in (ter_real, ter_blank, blank_diff):
+            self.assertIsInstance(v, float)
+
+
 if __name__ == '__main__':
     unittest.main()

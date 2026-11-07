@@ -91,7 +91,7 @@ Create `tmp-train/mvd/test_train_safety.py` testing:
 
 ---
 
-## `[ ]` Task T0.3 — Add Standing Blank-Image & Shuffled-Image Grounding Probe to `tmp-train/mvd/train.py`
+## `[x]` Task T0.3 — Add Standing Blank-Image & Shuffled-Image Grounding Probe to `tmp-train/mvd/train.py`
 
 ### Objective
 Detect encoder collapse immediately during training by measuring whether the model actually uses local image pixels vs. hallucinating from its language-model prior.
