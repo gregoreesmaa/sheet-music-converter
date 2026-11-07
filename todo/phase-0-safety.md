@@ -51,7 +51,7 @@ git log -n 1 --oneline
 
 ---
 
-## `[ ]` Task T0.2 — Harden `tmp-train/mvd/train.py` (Single-Writer Lock, Atomic Saves, Config-Fingerprint Refusal)
+## `[x]` Task T0.2 — Harden `tmp-train/mvd/train.py` (Single-Writer Lock, Atomic Saves, Config-Fingerprint Refusal)
 
 ### Objective
 Prevent silent checkpoint corruption from concurrent processes, mid-write kills, or resumed runs with changed hyperparameters.

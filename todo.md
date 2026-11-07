@@ -31,7 +31,7 @@ Spec file: **[`todo/phase-0-safety.md`](todo/phase-0-safety.md)**
 
 - [x] **T0.1 — Initialize Git Repository and Commit Baseline** ([spec](todo/phase-0-safety.md#task-t01--initialize-git-repository-and-commit-baseline))
   - Create `.gitignore` (excluding `.venv/`, `target/`, `*.pt`, `*.onnx`, bulk renders), run `git init`, and commit clean baseline.
-- [ ] **T0.2 — Harden `tmp-train/mvd/train.py` (Single-Writer Lock, Atomic Saves, Config-Fingerprint Refusal)** ([spec](todo/phase-0-safety.md#task-t02--harden-tmp-trainmvdtrainpy-single-writer-lock-atomic-saves-config-fingerprint-refusal))
+- [x] **T0.2 — Harden `tmp-train/mvd/train.py` (Single-Writer Lock, Atomic Saves, Config-Fingerprint Refusal)** ([spec](todo/phase-0-safety.md#task-t02--harden-tmp-trainmvdtrainpy-single-writer-lock-atomic-saves-config-fingerprint-refusal))
   - Add `<out>/.train.lock`, atomic `.tmp` + `os.fsync` + `os.replace` saves, full `meta.json` hyperparameter check on `--resume`, and `tmp-train/mvd/test_train_safety.py`.
 - [ ] **T0.3 — Add Standing Blank-Image & Shuffled-Image Grounding Probe to `tmp-train/mvd/train.py`** ([spec](todo/phase-0-safety.md#task-t03--add-standing-blank-image--shuffled-image-grounding-probe-to-tmp-trainmvdtrainpy))
   - Add `grounding_probe(net, eimgs, ref_ids)` + `eval_log.jsonl` logging (`ter`, `ter_blank`, `blank_diff`, `memd`) and unit test.

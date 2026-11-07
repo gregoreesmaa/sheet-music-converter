@@ -84,6 +84,13 @@ META_KEYS = ('vocab', 'pages', 'height', 'lr', 'seed', 'exclude',
              'shuffle', 'no_amp', 'accum', 'init_from', 'trunk_lr_mult',
              'warmup', 'cosine', 'sample_p', 'pages_file')
 
+# Exact fingerprint enforced on --resume (T0.2): every key here must
+# match meta.json, else the run is refused with a pointer to
+# --init-from in a fresh --out dir.
+RESUME_KEYS = ('vocab', 'pages', 'height', 'lr', 'seed', 'exclude',
+               'shuffle', 'no_amp', 'accum', 'trunk_lr_mult', 'warmup',
+               'cosine', 'sample_p')
+
 _LOCK_HELD = []
 
 
@@ -116,6 +123,100 @@ def acquire_lock(out):
     atexit.register(_release)
 
 
+def _pid_alive(pid):
+    """True when ``pid`` names a live process (or liveness unreadable).
+
+    Windows-safe: uses ``OpenProcess`` on ``os.name == 'nt'`` (asking
+    the OS instead of signalling), ``os.kill(pid, 0)`` on POSIX. A
+    dead PID means the lock is stale (killed run) and may be removed;
+    an unreadable PID conservatively counts as alive (refuse).
+    """
+    try:
+        pid = int(pid)
+    except (TypeError, ValueError):
+        return True
+    if os.name == 'nt':
+        try:
+            import ctypes
+            _kern = ctypes.windll.kernel32
+            handle = _kern.OpenProcess(0x1000, False, pid)
+            if handle:
+                _kern.CloseHandle(handle)
+                return True
+            return False
+        except Exception:
+            return True
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return True
+    else:
+        return True
+
+
+def acquire_out_lock(out_dir):
+    """Claim ``<out_dir>/.train.lock`` as this run's single-writer token.
+
+    Creates the lock atomically (``O_CREAT | O_EXCL``) holding
+    ``{"pid": <pid>}``. A second writer while the lock is live is
+    refused via ``sys.exit``; a stale lock (dead PID, e.g. a killed
+    run) is removed and recreated. Registers an ``atexit`` handler to
+    unlink the lock on normal exit (including ``sys.exit`` refusals).
+    """
+    import atexit
+    out_dir = Path(out_dir)
+    lock_path = out_dir / '.train.lock'
+    for _ in range(2):
+        try:
+            fd = os.open(str(lock_path),
+                         os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+        except FileExistsError:
+            try:
+                raw = lock_path.read_text(encoding='utf-8')
+            except OSError:
+                sys.exit(f"refusing: active writer lock {lock_path} "
+                         f"locked by another run (unreadable lock file)")
+            try:
+                pid = (json.loads(raw).get('pid') if raw.strip()
+                       .startswith('{') else int(raw.strip()))
+            except (ValueError, AttributeError, TypeError):
+                sys.exit(f"refusing: active writer lock {lock_path} "
+                         f"locked by another run (unreadable lock file)")
+            if _pid_alive(pid):
+                sys.exit(f"refusing: active writer lock {lock_path} "
+                         f"locked by another run (pid {pid} still alive)")
+            try:
+                lock_path.unlink()
+            except FileNotFoundError:
+                pass
+            continue
+        with os.fdopen(fd, 'w') as f:
+            f.write(json.dumps({"pid": os.getpid()}))
+        _LOCK_HELD.append(str(lock_path))
+
+        def _release(path=str(lock_path)):
+            try:
+                Path(path).unlink()
+            except FileNotFoundError:
+                pass
+        atexit.register(_release)
+        return lock_path
+    sys.exit(f"refusing: active writer lock {lock_path} "
+             f"locked by another run")
+
+
+def release_out_lock(out_dir):
+    """Remove ``<out_dir>/.train.lock`` held by this process (tests)."""
+    try:
+        (Path(out_dir) / '.train.lock').unlink()
+    except FileNotFoundError:
+        pass
+
+
 def build_meta(args, pairs):
     """Full config fingerprint recorded in ``<out>/meta.json``."""
     return {
@@ -132,25 +233,27 @@ def build_meta(args, pairs):
 def check_resume(out, meta):
     """None when ``--resume`` may proceed, else a refusal message.
 
-    Compares the FULL config fingerprint, not just the pair list: any
-    changed field means the checkpoints on disk belong to a different
-    run, so resuming would silently corrupt the schedule and sidecars.
+    Compares the FULL config fingerprint (every key in RESUME_KEYS),
+    not just the pair list: any changed field means the checkpoints on
+    disk belong to a different run, so resuming would silently corrupt
+    the schedule and sidecars.
     """
     mf = Path(out) / 'meta.json'
     if not mf.exists():
         return None
     old = json.loads(mf.read_text(encoding='utf-8'))
-    for k in META_KEYS:
+    for k in RESUME_KEYS:
         if old.get(k) != meta.get(k):
-            return ('refusing --resume: config field %r changed '
-                    '(start a fresh --out dir instead)' % k)
+            return (f"refusing --resume: config mismatch on key {k!r}: "
+                    f"old={old.get(k)} vs new={meta.get(k)}; "
+                    f"use --init-from in a fresh --out dir")
     return None
 
 
 def atomic_write_text(path, text):
     """Write text via tmp+rename+fsync so a kill leaves no half-file."""
     path = Path(path)
-    tmp = path.with_name(path.name + '.tmp')
+    tmp = path.with_suffix(path.suffix + '.tmp')
     with open(tmp, 'w', encoding='utf-8') as f:
         f.write(text)
         f.flush()
@@ -161,7 +264,7 @@ def atomic_write_text(path, text):
 def atomic_torch_save(obj, path):
     """torch.save via tmp+rename+fsync so a kill leaves no half-file."""
     path = Path(path)
-    tmp = path.with_name(path.name + '.tmp')
+    tmp = path.with_suffix(path.suffix + '.tmp')
     with open(tmp, 'wb') as f:
         torch.save(obj, f)
         f.flush()
@@ -349,7 +452,7 @@ def main():
 
     out = Path(args.out)
     out.mkdir(parents=True, exist_ok=True)
-    acquire_lock(out)
+    acquire_out_lock(out)
     meta = build_meta(args, pairs)
     if args.resume:
         refusal = check_resume(out, meta)

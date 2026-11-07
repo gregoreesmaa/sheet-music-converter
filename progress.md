@@ -58,6 +58,14 @@ All numbers below are measured on disk, never projected.
   `14e440c` (12,987 files) + `3280af2` (drop stray empty log); `git log`
   prints valid hashes; `git ls-files "*.pt" "*.onnx"` empty, no
   `.venv/`/`target/` tracked; `git status --short` clean.
+- **T0.2 (2026-11-07, verified):** `tmp-train/mvd/train.py` +
+  new `tmp-train/mvd/test_train_safety.py`; `acquire_out_lock` (atomic
+  `O_CREAT|O_EXCL` `.train.lock`, stale-PID reclaim, `atexit` cleanup),
+  `atomic_torch_save`/`atomic_write_text` (`.tmp`+`fsync`+`os.replace`),
+  `RESUME_KEYS` 13-key fingerprint refusal (`refusing --resume: config
+  mismatch`, `--init-from` pointer); spec verification
+  `unittest discover -s tmp-train/mvd -p "test_*.py" -v` → `Ran 4 tests`
+  `OK` exit `0` (other `test_*.py` files hold plain functions, 0 cases).
 
 ## 3. Retired / Frozen Lines (Do Not Spend Cycles Here)
 
