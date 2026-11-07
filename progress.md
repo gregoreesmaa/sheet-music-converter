@@ -98,6 +98,28 @@ All numbers below are measured on disk, never projected.
   (fallback unexercised: 60/60 pilot pages had symbox).
   Deferred minors: `--degraded` provenance-only, CPU (not `--gpu`) backend
   per spec allowance, inclusive 512-token gate, absolute provenance paths.
+- **T1.3 (2026-11-07, verified):** new `tmp-train/mvd/build_gate20_sys_dev.py`
+  + `data-gen/score-corpus/gate20/sys-dev/` (26 clean PNG + 26 degraded
+  JPEG + 26 `-bekern.txt` + 26 `-ref-notes.json`, all decode-verified):
+  builder exit 0, `n_systems=26 >= 15`, `test_pages_touched=0`,
+  `gate_manifest.json` SHA matches spec file on all 4 surfaces
+  (builder pre+post assert); re-reviewer READY. Course correction:
+  equal-slice crops proven misaligned (10 severed staves, 1 blank crop
+  vs 74-token ref) → staff-aware bands via shared `build_sys_data`
+  imports (exact-fit/ranked-gaps/uniqueness-gated search, ±2.5sp pads,
+  same fractions clean+degraded, zero-peak gate); fallback page
+  `sq8438915-5` logged (s2 skipped, bottom third blank paper).
+  26/26 crops pass the full repair check (all clean 5-line staves).
+  Rulings: (a) reviewer-Important seal-counter blind spot fixed by
+  controller micro-edit (up-front no-test-id-in-read-paths assertion,
+  fails closed, green re-run) — shared `build_sys_data.py` untouched;
+  (b) `slice_fallback_pages` (`sq8438915-5` s0/s1) quarantined from
+  training-trust and flagged for per-system eval watch in T1.6
+  (span-vs-image pairing on that page unverified: render holds 2 systems,
+  xml claims 3 incl. m80); (c) eval `max_len` must cover 564 tokens
+  (sys-dev p50/p95/max 393/554/564); (d) never retype a 64-hex SHA —
+  compare programmatically (my `d3d` retype typo cost two turns;
+  builder/spec/disk all use `c3d`).
 
 ## 3. Retired / Frozen Lines (Do Not Spend Cycles Here)
 

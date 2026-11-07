@@ -96,7 +96,7 @@ Create `tmp-train/mvd/build_sys_data.py` with CLI flags `--renders data-gen/scor
 
 ---
 
-## `[ ]` Task T1.3 — Build Held-Out `gate20` Dev System Reference Set (`data-gen/score-corpus/gate20/sys-dev/`)
+## `[x]` Task T1.3 — Build Held-Out `gate20` Dev System Reference Set (`data-gen/score-corpus/gate20/sys-dev/`)
 
 ### Objective
 Create the held-out system-level evaluation benchmark on `gate20` **dev** pages (`dev-12` only; **never touch `test-8`**) so Gate 2 (`SER < 0.48`, `strict-F1 > 0.22`) and Gate 3 (`SER < 0.15`, `strict-F1 > 0.50`) can be measured directly at the system level.
