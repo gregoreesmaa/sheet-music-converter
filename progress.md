@@ -52,6 +52,13 @@ All numbers below are measured on disk, never projected.
   norm), and validator-strict grammar masks are implemented and unit-tested
   (parked until the Phase 1 system encoder is visually grounded).
 
+## 2b. Phase 0 Execution Log (Measured per Task)
+
+- **T0.1 (2026-11-07, verified):** `.gitignore` exact per spec; baseline
+  `14e440c` (12,987 files) + `3280af2` (drop stray empty log); `git log`
+  prints valid hashes; `git ls-files "*.pt" "*.onnx"` empty, no
+  `.venv/`/`target/` tracked; `git status --short` clean.
+
 ## 3. Retired / Frozen Lines (Do Not Spend Cycles Here)
 
 - **Page-level from-scratch AR (`MvdNet` v1 @ `H=1024`, stride 32):**

@@ -6,7 +6,7 @@ Complete these tasks in exact order (`T0.1` → `T0.2` → `T0.3`). Do not skip 
 
 ---
 
-## `[ ]` Task T0.1 — Initialize Git Repository and Commit Baseline
+## `[x]` Task T0.1 — Initialize Git Repository and Commit Baseline
 
 ### Objective
 Initialize a local Git repository at the workspace root so no code, evaluator, or training script can be silently lost or corrupted.

@@ -29,7 +29,7 @@ Detailed task specifications are broken down by phase in the [`todo/`](todo/) fo
 ### Phase 0: Repo Safety & Trainer Hardening
 Spec file: **[`todo/phase-0-safety.md`](todo/phase-0-safety.md)**
 
-- [ ] **T0.1 — Initialize Git Repository and Commit Baseline** ([spec](todo/phase-0-safety.md#task-t01--initialize-git-repository-and-commit-baseline))
+- [x] **T0.1 — Initialize Git Repository and Commit Baseline** ([spec](todo/phase-0-safety.md#task-t01--initialize-git-repository-and-commit-baseline))
   - Create `.gitignore` (excluding `.venv/`, `target/`, `*.pt`, `*.onnx`, bulk renders), run `git init`, and commit clean baseline.
 - [ ] **T0.2 — Harden `tmp-train/mvd/train.py` (Single-Writer Lock, Atomic Saves, Config-Fingerprint Refusal)** ([spec](todo/phase-0-safety.md#task-t02--harden-tmp-trainmvdtrainpy-single-writer-lock-atomic-saves-config-fingerprint-refusal))
   - Add `<out>/.train.lock`, atomic `.tmp` + `os.fsync` + `os.replace` saves, full `meta.json` hyperparameter check on `--resume`, and `tmp-train/mvd/test_train_safety.py`.
