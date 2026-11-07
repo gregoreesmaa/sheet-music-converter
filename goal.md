@@ -73,3 +73,20 @@ order on a frozen held-out benchmark the model never trains on.
   from it; `ckpt-17000` stays quarantined). System-level `MvdNet` v2
   initializes from Apache-2.0 `timm` ConvNeXt-Tiny weights.
 - **Licenses stay permissive (MIT/BSD/Apache); no AGPL/GPL in the path.**
+
+## Current position (2026-11-07 — gates unchanged, no rungs skipped)
+- Phase 0 + T1.1–T1.5 done and committed. T1.6 in-flight: 5 training runs
+  stopped (kill rules / crashes); free-run still garbage (beam F1 0–0.05).
+- Diagnosis (measured, not projected): underfit (<1 epoch at kill points)
+  + barline learning weakest (TF acc 46%); GT-prefix probes give zero
+  benefit, so horizon-drift is out; blank-image baseline proves the model
+  is nearly an unconditioned LM (image adds ~3pts).
+- Path forward (reviewer re-check in flight as of this writing): C2
+  training-code changes test-first → Phase A clean-only ~9h detached run
+  with TF-accuracy kill gate → Phase B mixed ~4.5h Gate 2 shot; ~15h
+  total. C1 beat-sums parked unless bars still lag; measure-rebuild and
+  sampling-dose deferred/rejected on evidence. Antigravity consulted
+  twice; next consult reserved for gate outcomes.
+- Standing interpretation: `batch_size >= 8` in Gate 2 is met by effective
+  batch (batch-4 × accum-2); micro-steps vs optimizer updates are stated
+  jointly in every run spec.

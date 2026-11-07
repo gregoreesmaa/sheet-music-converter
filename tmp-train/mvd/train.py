@@ -97,14 +97,15 @@ def filter_pages(pairs, substrings=None, exact_file=None):
 META_KEYS = ('vocab', 'pages', 'height', 'lr', 'seed', 'exclude',
              'shuffle', 'no_amp', 'accum', 'init_from', 'trunk_lr_mult',
              'warmup', 'cosine', 'sample_p', 'pages_file', 'batch_size',
-             'pretrained')
+             'pretrained', 'no_degraded', 'tok_weight')
 
 # Exact fingerprint enforced on --resume (T0.2): every key here must
 # match meta.json, else the run is refused with a pointer to
 # --init-from in a fresh --out dir.
 RESUME_KEYS = ('vocab', 'pages', 'height', 'lr', 'seed', 'exclude',
                'shuffle', 'no_amp', 'accum', 'trunk_lr_mult', 'warmup',
-               'cosine', 'sample_p', 'batch_size', 'pretrained')
+               'cosine', 'sample_p', 'batch_size', 'pretrained',
+               'no_degraded', 'tok_weight')
 
 _LOCK_HELD = []
 
@@ -244,7 +245,53 @@ def build_meta(args, pairs):
         'sample_p': args.sample_p, 'pages_file': args.pages_file,
         'batch_size': getattr(args, 'batch_size', 8),
         'pretrained': getattr(args, 'pretrained', False),
+        'no_degraded': getattr(args, 'no_degraded', False),
+        'tok_weight': getattr(args, 'tok_weight', 1.0),
     }
+
+
+STRUCT_WEIGHT_IDS = tuple(
+    data.TOKEN_TO_ID[t] for t in data.VOCAB
+    if t == 'bar' or t.startswith('key') or t.startswith('time-'))
+
+
+def tok_class(tok):
+    """Token class for per-class TF accuracy: header / bar / body / syntax.
+
+    Headers (clef/key/time) are prior-saturated and tracked separately
+    from the gate; barlines are the structural target; syntax (voices,
+    chords, octave digits) is excluded from the grounding gate; body is
+    everything else (durations, steps, accidentals, dots, rests, ties,
+    tuplets, bar-rest, breve).
+    """
+    if tok == 'bar':
+        return 'bar'
+    if tok.startswith(('clef-', 'key', 'time-')):
+        return 'header'
+    if tok.startswith('voice-') or tok == 'chord' \
+            or (len(tok) == 1 and tok.isdigit()):
+        return 'syntax'
+    return 'body'
+
+
+def tf_top1_by_class(logits, tgt):
+    """Top-1 accuracy counts per token class for one strip.
+
+    ``logits`` is a [T, V] tensor, ``tgt`` an iterable of ids aligned to
+    its rows. PAD and EOS positions are skipped. Returns
+    ``{cls: [ok, n]}`` with classes header/bar/body/syntax.
+    """
+    pred = logits.argmax(-1).tolist()
+    ids = tgt if isinstance(tgt, list) else list(tgt)
+    out = {'header': [0, 0], 'bar': [0, 0],
+           'body': [0, 0], 'syntax': [0, 0]}
+    for i, t in enumerate(ids):
+        if t in (data.PAD_ID, data.EOS_ID):
+            continue
+        c = tok_class(data.decode([t])[0])
+        out[c][1] += 1
+        out[c][0] += (int(pred[i]) == t)
+    return out
 
 
 def check_resume(out, meta):
@@ -525,6 +572,16 @@ def main():
                          'token (0.0 = pure teacher forcing, legacy). '
                          'Reviewer rec #2: anneal 0 -> 0.3 across stages '
                          'manually; this flag is the constant-p mechanism.')
+    ap.add_argument('--no-degraded', action='store_true',
+                    help='pair each bekern stem with its clean PNG only '
+                         '(skip <stem>_d*.jpg). Clean-first curriculum '
+                         'phase; recorded in meta.json and enforced '
+                         'on --resume.')
+    ap.add_argument('--tok-weight', type=float, default=1.0,
+                    help='per-token NLL multiplier for structural tokens '
+                         '(barlines + key/time signatures). 1.0 = legacy '
+                         'unweighted. Recorded in meta.json and enforced '
+                         'on --resume.')
     args = ap.parse_args()
 
     torch.manual_seed(args.seed)
@@ -532,7 +589,8 @@ def main():
     device = 'cuda' if torch.cuda.is_available() else 'cpu'
     print('device:', device, '| torch:', torch.__version__)
 
-    pairs = list_pairs(args.renders, args.targets, exclude=args.exclude)
+    pairs = list_pairs(args.renders, args.targets, exclude=args.exclude,
+                       include_degraded=not args.no_degraded)
     pairs = filter_pages(pairs, args.pages, args.pages_file)
     assert pairs, 'no training pairs selected'
     if args.shuffle:
@@ -656,7 +714,8 @@ def main():
             key_mask = key_mask.to(device)
         with torch.amp.autocast('cuda', enabled=amp):
             loss = net.loss(imgs, tgt, sample_p=args.sample_p,
-                            mem_mask=key_mask) / K
+                            mem_mask=key_mask, tok_weight=args.tok_weight,
+                            weight_ids=STRUCT_WEIGHT_IDS) / K
         scaler.scale(loss).backward()
         pending += 1
         if pending >= K:
@@ -715,19 +774,31 @@ def main():
                       - _mb.mean(dim=1).reshape(-1)).norm().item()
             hyp_real, ter_real, ter_blank, blank_diff = grounding_probe(
                 net, eimgs, ref)
+            _tfbos = torch.full_like(etgt[:, :1], data.BOS_ID,
+                                           device=device)
+            _tflogits = net(eimgs, torch.cat(
+                [_tfbos, etgt[:, :-1].to(device)], dim=1))[0]
+            _tfcls = tf_top1_by_class(_tflogits, etgt[0].tolist())
+            _tfacc = {k: v[0] / max(1, v[1]) for k, v in _tfcls.items()}
             print('  eval page=%s len(ref)=%d len(hyp)=%d TER=%.4f '
                   'memd=%.1f blankd=%.1f ter_blank=%.4f blank_diff=%.4f '
-                  '%s %s'
+                  '%s %s tfacc=h%.3f/b%.3f/q%.3f/s%.3f'
                   % (pairs[0][2], len(ref), len(hyp), ter, memd, blankd,
                      ter_blank, blank_diff,
-                     'EOS' if eos_hit else 'NOEOS', exact),
+                     'EOS' if eos_hit else 'NOEOS', exact,
+                     _tfacc['header'], _tfacc['bar'], _tfacc['body'],
+                     _tfacc['syntax']),
                   flush=True)
             with open(out / 'eval_log.jsonl', 'a',
                       encoding='utf-8') as _elog:
                 _elog.write(json.dumps(
                     {'step': step, 'loss': float(loss.item() * K),
                      'ter': ter_real, 'ter_blank': ter_blank,
-                     'blank_diff': blank_diff, 'memd': memd}) + '\n')
+                     'blank_diff': blank_diff, 'memd': memd,
+                     'tf_acc_header': _tfacc['header'],
+                     'tf_acc_bar': _tfacc['bar'],
+                     'tf_acc_body': _tfacc['body'],
+                     'tf_acc_syntax': _tfacc['syntax']}) + '\n')
             atomic_torch_save(net.state_dict(), out / ('ckpt-%d.pt' % step))
             # Optimizer/scheduler sidecar: makes --resume continue the
             # schedule instead of restarting it. ckpt-*.pt stays

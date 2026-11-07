@@ -231,3 +231,64 @@ Train `MvdNet` v2 (`H=256`, anisotropic `8×16`, `timm` pretrained) on the full 
 - **Gate 2 passed:** Held-out `gate20/sys-dev` degraded median `SER < 0.48` AND median `strict-F1 > 0.22`.
 - **Gate 3 target:** Continue training / curriculum (`H=320`, `beam=3`) until held-out degraded system `SER < 0.15`, `strict-F1 > 0.50`, full-page median `proxy-fixes/page <= 50`, and 100% valid `.mscz`.
 - Record all measured numbers in `progress.md` and `git commit`.
+
+### Status (2026-11-07, rethink complete — task open, Gate 2/3 unmet)
+- sys-v2 (flat ter>0.70 → KILLED@4000), sys-v2b (dual rule → STOPPED@5500),
+  sys-v2c (CUDA fault ~6850), sys-v2d (sick launch killed), sys-v2e
+  (sample-p 0.15, zero dividend F1 0.048@2500 → KILLED per binding; trainer
+  then died to 3rd driver fault; ckpt+opt-2500 intact).
+- agy consultation (1 call, ~5h cooldown spent): verdict option (3)
+  shorter pieces + Barline-Reset probe. Probe on v2e-2500 (46 strips, one
+  prefix-echo bug found+fixed in the probe): full 0.73/0.77, m1 0.89/0.81,
+  reset 0.87/0.81 (held/seen) — reset ≈ full, drift hypothesis DEAD.
+  TF-pos probe: one-step acc 65% overall (header 74%, content 65%, bar
+  46% / NLL 1.66); free-run from BOS emits prior header (key+0/time-4-4).
+  Cause reframed: <1-epoch underfit (2500 steps = 0.7 epochs) + weak bar
+  learning, not exposure bias.
+- Autonomous decision: DEFER measure rebuild; REJECT dose-raise + RL.
+  Adopt T1.6-redo: fresh `--out sys-v2f`, `--init-from sys-v2e/ckpt-2500.pt`,
+  original config to 15000, kill rules keyed to per-step TF-acc-by-class
+  (kill if overall <0.80 at 7500 or bar <0.70) plus existing free-run
+  gates. Next: reviewer gate on this plan, then launch with
+  log/PID/VRAM proof.
+- REVISED 2026-11-07 (reviewer NOT READY + new measurements): reviewer
+  blocked v2f as specified (dose halved to 8.3 exposures; no degraded
+  Phase B though gates score degraded; `--pages-file` can't select clean
+  — stems shared; C1 underspecified vs grammar audit; gate uncalibrated).
+  Measured answers: batch-4/sample-p-0.0 = ~1.2s/step + 5.6GB VRAM peak
+  (paging/fault risk retired); blank TF baseline 0.62 vs real 0.65
+  (headers prior-saturated, excluded from gate); bar-pin v2 caps
+  exact-sum rules at ~30% fire → C1 PARKED unless bar gap ≤0 at Phase A
+  gate. Revised: C2 code (`--no-degraded` + 3× CE `--tok-weight` +
+  per-class TF-acc logging, test-first) → Phase A clean-only 30k
+  micro-steps (~9h, gate body ≥0.75/gap ≥+0.10/bar-gap-positive at 15k)
+  → Phase B mixed 15k steps from Phase-A init (~4.5h, Gate 2 shot).
+  Total ~15h. Next: reviewer re-check, then build C2 test-first.
+- SPEC (reviewer findings 1–3 resolved 2026-11-07; C2 built test-first,
+  suite 10/10 green — no re-review needed per verdict).
+  Phase A (clean-only, from scratch, micro-steps):
+  `.venv\Scripts\python.exe -u tmp-train/mvd/train.py --renders
+  tmp-train/mvd-sysdata-full --targets tmp-train/mvd-sysdata-full
+  --no-degraded --height 256 --batch-size 4 --accum 2 --steps 30000
+  --eval-every 500 --lr 3e-4 --warmup 500 --cosine --shuffle --pretrained
+  --sample-p 0.0 --tok-weight 3.0 --seed 0 --out tmp-train/mvd-runs/sys-v2f-A`
+  (≈16.7 exposures/strip, 15k updates, ~9h at 1.2s/step; no allocator
+  flag — 5.6GB peak leaves 10GB headroom, paging theory retired by
+  measurement; VRAM kill precedent >13GB sustained carries).
+  Phase B (mixed, only if Phase A passes; micro-steps):
+  same base WITHOUT `--no-degraded`, `--steps 15000 --eval-every 500
+  --seed 1 --init-from tmp-train/mvd-runs/sys-v2f-A/ckpt-30000.pt --out
+  tmp-train/mvd-runs/sys-v2f-B` (~4.5h).
+  Phase A gate (micro-step 15000, ~4h): gate probe = 26 sys-dev strips ×
+  {clean, degraded, matched white blank} through `train.tf_top1_by_class`
+  (class map header/bar/body/syntax; blank = ones_like = standardized
+  paper white, identical to train.py `blankd` convention — the reviewer's
+  "gray" label mistook standardized for raw space: `load_image`
+  standardizes, so ones_like is +2.2σ paper, not gray; no code change).
+  Kill unless body acc real ≥0.75 AND (real−blank) gap ≥+0.10 AND bar gap
+  >0; OR-clause real ≥0.85 passes regardless (gap-compression guard).
+  Header gap logged separately: if header acc rises while header gap stays
+  ~0, the 3× key/time weight is sharpening the prior → drop key/time from
+  the set for Phase B. Phase B intermediate kill (micro-step 7500):
+  full `eval_sys_gate.py` (beam-3); kill if degraded F1 median <0.05 AND
+  TF body acc < Phase-A-gate-value −0.05. All gates key to micro-steps.

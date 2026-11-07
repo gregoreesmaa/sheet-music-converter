@@ -53,6 +53,7 @@ Spec file: **[`todo/phase-1-system-decoder.md`](todo/phase-1-system-decoder.md)*
   - Support padded mini-batches (`--batch-size`) + `_d*.jpg` degraded pairs in `train.py`, and pass the 500-step 8-strip overfit gate (`ter <= 0.05` on real strips, `ter_blank >= 0.85`).
 - [ ] **T1.6 — Train System-Level `MvdNet` v2 on Full Corpus & Pass Gate 2 (`>0.22` F1) and Gate 3 (`>0.50` F1) (`E7-sys-train`)** ([spec](todo/phase-1-system-decoder.md#task-t16--train-system-level-mvdnet-v2-on-full-corpus--pass-gate-2-022-f1-and-gate-3-050-f1-e7-sys-train))
   - Train `MvdNet` v2 on the full `tmp-train/mvd-sysdata` corpus, build `tmp-train/mvd/eval_sys_gate.py`, and pass **Gate 2** (`SER < 0.48`, `strict-F1 > 0.22`) and **Gate 3** (`SER < 0.15`, `strict-F1 > 0.50`, full-page `proxy-fixes <= 50`).
+  - Status 2026-11-07: 5 runs killed/crashed (flat free-run + zero sampling dividend). Rethink complete: drift hypothesis dead (GT-prefix probe), cause = <1-epoch underfit + weak bar learning. Revised plan (reviewer re-check in flight): C2 code test-first → Phase A clean-only ~9h → Phase B mixed ~4.5h Gate 2 shot. Detail in [phase-1-system-decoder.md](todo/phase-1-system-decoder.md) T1.6 status + [progress.md](progress.md) interims #8–#10.
 
 ---
 

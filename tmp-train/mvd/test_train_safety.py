@@ -111,6 +111,128 @@ class TestResumeRefusal(unittest.TestCase):
                     self.assertIn(key, combined)
 
 
+class TestC2FlagsFingerprinted(unittest.TestCase):
+    def _write_pair_with_degraded(self, renders, targets):
+        from PIL import Image
+        import data
+        renders.mkdir(parents=True, exist_ok=True)
+        targets.mkdir(parents=True, exist_ok=True)
+        Image.new('RGB', (64, 64), 'white').save(renders / 'ds0001-1.png')
+        Image.new('RGB', (64, 64), 'white').save(
+            renders / 'ds0001-1_d0.jpg')
+        toks = list(data.VOCAB[:8])
+        (targets / 'ds0001-1-bekern.txt').write_text(
+            ' '.join(toks) + '\n', encoding='utf-8')
+
+    def _run_train(self, renders, targets, out, extra=()):
+        cmd = ([sys.executable, str(TRAIN_PY),
+                '--renders', str(renders), '--targets', str(targets),
+                '--pages', 'ds0001-1', '--steps', '1', '--eval-every', '1',
+                '--height', '64', '--out', str(out)] + list(extra))
+        return subprocess.run(cmd, capture_output=True, text=True,
+                              timeout=900)
+
+    def test_c2_flags_pairing_meta_and_refusal(self):
+        with tempfile.TemporaryDirectory() as d:
+            renders = Path(d) / 'renders'
+            targets = Path(d) / 'targets'
+            out = Path(d) / 'run'
+            self._write_pair_with_degraded(renders, targets)
+            both = train.list_pairs(renders, targets)
+            self.assertEqual(len(both), 2, 'clean + degraded expected')
+            clean = train.list_pairs(renders, targets,
+                                     include_degraded=False)
+            self.assertEqual(len(clean), 1, 'clean-only expected')
+            self.assertTrue(clean[0][0].endswith('.png'))
+            first = self._run_train(renders, targets, out,
+                                    ['--no-degraded', '--tok-weight', '3.0'])
+            tail = ((first.stdout or '') + (first.stderr or ''))[-2000:]
+            self.assertEqual(first.returncode, 0, tail)
+            meta = json.loads((out / 'meta.json').read_text(
+                encoding='utf-8'))
+            self.assertTrue(meta['no_degraded'])
+            self.assertEqual(meta['tok_weight'], 3.0)
+            resumes = ((['--resume', '--tok-weight', '3.0'],
+                        "'no_degraded'"),
+                       (['--resume', '--no-degraded'], "'tok_weight'"))
+            for extra, key in resumes:
+                with self.subTest(change=key):
+                    r = self._run_train(renders, targets, out, extra)
+                    self.assertNotEqual(r.returncode, 0,
+                                        'resume flipping %s must fail' % key)
+                    combined = (r.stdout or '') + (r.stderr or '')
+                    self.assertIn('refusing --resume: config mismatch',
+                                  combined)
+                    if key == "'no_degraded'":
+                        # Flipping --no-degraded also changes the pair
+                        # multiset, so 'pages' (stems with duplicates)
+                        # reports first; the flag's own fingerprint is
+                        # proven by its RESUME_KEYS membership below.
+                        self.assertIn("'pages'", combined)
+                        self.assertIn('no_degraded', train.RESUME_KEYS)
+                        self.assertIn('no_degraded', train.META_KEYS)
+                    else:
+                        self.assertIn(key, combined)
+
+
+class TestTokWeightLoss(unittest.TestCase):
+    def test_structural_weight_raises_loss_and_unit_is_noop(self):
+        import torch
+        import data
+        import model
+        torch.manual_seed(0)
+        net = model.MvdNet(vocab=len(data.VOCAB) + 3, d_model=64,
+                           layers=1, heads=4, dim_ff=128)
+        net.eval()
+        bar = data.TOKEN_TO_ID['bar']
+        key = data.TOKEN_TO_ID['key+0']
+        q = data.TOKEN_TO_ID['quarter']
+        v1 = data.TOKEN_TO_ID['voice-1']
+        tgt = torch.tensor([[q, bar, key, q, bar, data.PAD_ID]])
+        img = torch.randn(1, 3, 64, 64)
+        with torch.no_grad():
+            base = net.loss(img, tgt).item()
+            one = net.loss(img, tgt, tok_weight=1.0,
+                           weight_ids=[bar, key]).item()
+            w_present = net.loss(img, tgt, tok_weight=3.0,
+                                 weight_ids=[bar, key]).item()
+            w_absent = net.loss(img, tgt, tok_weight=3.0,
+                                weight_ids=[v1]).item()
+        self.assertEqual(one, base, 'weight 1.0 must be bitwise legacy')
+        self.assertEqual(w_absent, base,
+                         'weight on ids absent from tgt must be a no-op')
+        self.assertNotEqual(w_present, base,
+                            'weight on present structural ids must '
+                            'change the loss')
+
+
+class TestTfTop1ByClass(unittest.TestCase):
+    def test_counts_by_class_and_skips_pad_eos(self):
+        import torch
+        import data
+        V = len(data.VOCAB)
+        bar = data.TOKEN_TO_ID['bar']
+        key = data.TOKEN_TO_ID['key+0']
+        q = data.TOKEN_TO_ID['quarter']
+        v1 = data.TOKEN_TO_ID['voice-1']
+        step = data.TOKEN_TO_ID['C']
+        oct4 = data.TOKEN_TO_ID['4']
+        tgt = [q, bar, key, v1, step, oct4, data.EOS_ID, data.PAD_ID]
+        T = len(tgt)
+        logits = torch.zeros(T, V + 3)
+        logits[0, q] = 10.0
+        logits[1, bar] = 10.0
+        logits[2, bar] = 10.0
+        logits[3, v1] = 10.0
+        logits[4, q] = 10.0
+        logits[5, oct4] = 10.0
+        got = train.tf_top1_by_class(logits, tgt)
+        self.assertEqual(got['body'], [1, 2])
+        self.assertEqual(got['bar'], [1, 1])
+        self.assertEqual(got['header'], [0, 1])
+        self.assertEqual(got['syntax'], [2, 2])
+
+
 class TestGroundingProbe(unittest.TestCase):
     def test_grounding_probe_returns_metrics(self):
         import torch

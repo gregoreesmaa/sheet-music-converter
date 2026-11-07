@@ -86,6 +86,18 @@ resolves to the WSL stub and fails. Each crate also runs standalone —
   `todo.md` when a workstream changes state. Never edit `goal.md` gates
   without an explicit user decision.
 
+## External consultation
+
+- Antigravity (`agy` CLI at `C:\Users\grego\AppData\Local\agy\bin\agy.exe`,
+  v1.5.3, seen 2026-11-07): a stronger-model consultant the user offers
+  for advice/ideas. Consultation only — never delegate implementation work
+  to it. Usage: `agy -p "<self-contained question>"` (single
+  non-interactive turn; add `--effort high` for hard calls). Rate-limited
+  with ~5 h cooldown: spend calls on high-leverage verdicts (architecture
+  decisions, design-doc review), not routine debugging; one focused
+  evidence-packed question per call. Record every consultation in
+  `progress.md` (question, verdict, effect on the decision).
+
 ## Current state / known gaps
 
 - Stage crates do the real work; orchestrators only sequence. `cargo test -p

@@ -299,7 +299,8 @@ class MvdNet(nn.Module):
                          memory_key_padding_mask=mem_mask)
         return self.out(h)
 
-    def loss(self, images, tgt, sample_p=0.0, mem_mask=None):
+    def loss(self, images, tgt, sample_p=0.0, mem_mask=None,
+               tok_weight=1.0, weight_ids=()):
         """NLL with optional two-pass scheduled sampling.
 
         sample_p=0 (default) is pure teacher-forcing: input
@@ -310,14 +311,22 @@ class MvdNet(nn.Module):
         from the model's own errors (exposure-bias remedy) at 2x forward
         cost instead of a sequential rollout loop. PAD slots and BOS are
         never replaced.
+        tok_weight scales the per-token NLL of ``weight_ids`` (structural
+        tokens: barlines + key/time signatures). 1.0 (default) builds no
+        weight tensor, keeping the legacy path bitwise identical.
         """
         bos = torch.full_like(tgt[:, :1], self.bos_id)
         inp = torch.cat([bos, tgt[:, :-1]], dim=1)
+        ce_kw = {}
+        if tok_weight != 1.0 and len(weight_ids) > 0:
+            w = torch.ones(self.vocab, device=tgt.device)
+            w[list(weight_ids)] = tok_weight
+            ce_kw['weight'] = w
         if sample_p <= 0.0:
             logits = self(images, inp, mem_mask)
             return nn.functional.cross_entropy(
                 logits.reshape(-1, self.vocab), tgt.reshape(-1),
-                ignore_index=self.pad_id)
+                ignore_index=self.pad_id, **ce_kw)
         with torch.no_grad():
             probe = self(images, inp, mem_mask)
             pred = probe.argmax(-1)
@@ -331,7 +340,7 @@ class MvdNet(nn.Module):
         logits = self(images, mixed, mem_mask)
         return nn.functional.cross_entropy(
             logits.reshape(-1, self.vocab), tgt.reshape(-1),
-            ignore_index=self.pad_id)
+            ignore_index=self.pad_id, **ce_kw)
 
     @torch.no_grad()
     def greedy(self, images, max_len=2048, constrain=False):
