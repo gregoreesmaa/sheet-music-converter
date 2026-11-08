@@ -68,7 +68,7 @@ Eliminate perspective warp, page curl, `±10°` rotation, and **multi-staff vert
 
 ---
 
-## `[ ]` Task T2.2 — Fuse `HeatNet` 7-Channel Spatial Keypoints + Staff-Grid Channel into `MvdNet` (`tmp-train/mvd/heat_features.py` + `model.py`)
+## `[x]` Task T2.2 — Fuse `HeatNet` 7-Channel Spatial Keypoints + Staff-Grid Channel into `MvdNet` (`tmp-train/mvd/heat_features.py` + `model.py`)
 
 ### Objective
 Condition the `MvdNet` encoder directly on `HeatNet`'s **0.982 Note-F1** spatial probability maps (`Note`, `Rest`, `Beam`, `Hook`, `Accidental`, `NoteDot`, `Clef`) plus the 1-channel Canonical Staff-Line Reference Map from `T2.1` alongside the 3 RGB image channels (`extra_chans = 8` → `in_chans = 11`).

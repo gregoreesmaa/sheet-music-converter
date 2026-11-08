@@ -246,6 +246,52 @@ class TestT16a(unittest.TestCase):
         test_tok_dropout_content_only()
 
 
+def test_hybrid_heat_channels_forward():
+    # T2.2: the extra_chans=8 stem is RGB-identical at init (extras
+    # zero), so zero extra channels reproduce the 3-channel logits.
+    # Live vocab (T1.6d extended VOCAB to 130 -> 133 with specials);
+    # never hardcode the stale spec value 113.
+    V = len(VOCAB) + 3
+    assert V == VOCAB_SIZE, (V, VOCAB_SIZE)
+    torch.manual_seed(0)
+    net8 = model.MvdNet(vocab=V, d_model=64, layers=1, heads=4,
+                        dim_ff=128, extra_chans=8)
+    stem = net8.encoder[0][0]
+    assert tuple(stem.weight.shape) == (96, 3 + 8, 4, 4), \
+        stem.weight.shape
+    assert torch.equal(stem.weight[:, 3:],
+                       torch.zeros_like(stem.weight[:, 3:])), \
+        'hybrid extras must be zero-initialized'
+    # Identical shared weights: transplant net8's params into a 3-ch
+    # net (RGB slice of the widened stem + every other tensor verbatim).
+    st8 = net8.state_dict()
+    st0 = {k: (v[:, :3].clone().contiguous()
+               if k == 'encoder.0.0.weight' else v.clone())
+           for k, v in st8.items()}
+    net0 = model.MvdNet(vocab=V, d_model=64, layers=1, heads=4,
+                        dim_ff=128, extra_chans=0)
+    net0.load_state_dict(st0, strict=True)
+    net8.eval()
+    net0.eval()
+    torch.manual_seed(1)
+    rgb = torch.randn(2, 3, 256, 512)
+    zeros8 = torch.zeros(2, 8, 256, 512)
+    tgt = torch.randint(0, V, (2, 8))
+    with torch.no_grad():
+        l8 = net8(torch.cat([rgb, zeros8], dim=1), tgt)
+        l0 = net0(rgb, tgt)
+    assert l8.shape == (2, 8, V), l8.shape
+    diff = (l8 - l0).abs().max().item()
+    assert diff < 1e-5, diff
+    print('PASS hybrid heat channels: stem (96, 11, 4, 4), '
+          'zero-init extras, max logit diff %.2e' % diff)
+
+
+class TestT22Hybrid(unittest.TestCase):
+    def test_hybrid_heat_channels_forward(self):
+        test_hybrid_heat_channels_forward()
+
+
 if __name__ == '__main__':
     test_forward_shapes()
     test_long_sequence_no_position_cap()
@@ -256,4 +302,5 @@ if __name__ == '__main__':
     test_timm_trunk_loads_all_178()
     test_encode_has_mem_norm_and_dc_centering()
     test_tok_dropout_content_only()
+    test_hybrid_heat_channels_forward()
     print('ALL MODEL TESTS PASSED')

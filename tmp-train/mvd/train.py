@@ -97,7 +97,8 @@ def filter_pages(pairs, substrings=None, exact_file=None):
 META_KEYS = ('vocab', 'pages', 'height', 'lr', 'seed', 'exclude',
              'shuffle', 'no_amp', 'accum', 'init_from', 'trunk_lr_mult',
              'warmup', 'cosine', 'sample_p', 'pages_file', 'batch_size',
-             'pretrained', 'no_degraded', 'tok_weight', 'tok_dropout')
+             'pretrained', 'no_degraded', 'tok_weight', 'tok_dropout',
+             'extra_chans')
 
 # Exact fingerprint enforced on --resume (T0.2): every key here must
 # match meta.json, else the run is refused with a pointer to
@@ -105,7 +106,7 @@ META_KEYS = ('vocab', 'pages', 'height', 'lr', 'seed', 'exclude',
 RESUME_KEYS = ('vocab', 'pages', 'height', 'lr', 'seed', 'exclude',
                'shuffle', 'no_amp', 'accum', 'trunk_lr_mult', 'warmup',
                'cosine', 'sample_p', 'batch_size', 'pretrained',
-               'no_degraded', 'tok_weight', 'tok_dropout')
+               'no_degraded', 'tok_weight', 'tok_dropout', 'extra_chans')
 
 _LOCK_HELD = []
 
@@ -248,6 +249,7 @@ def build_meta(args, pairs):
         'no_degraded': getattr(args, 'no_degraded', False),
         'tok_weight': getattr(args, 'tok_weight', 1.0),
         'tok_dropout': getattr(args, 'tok_dropout', 0.0),
+        'extra_chans': getattr(args, 'extra_chans', 0),
     }
 
 
@@ -531,6 +533,47 @@ def grounding_probe(net, eimgs, ref_ids):
     return (hyp_real, ter_real, ter_blank, blank_diff)
 
 
+def load_weights_compat(net, state):
+    """Load a checkpoint into ``net``, transplanting the stem if needed.
+
+    Strict load first (identical shapes, e.g. same ``extra_chans``).
+    When that fails ONLY on the widened T2.2 stem
+    (``encoder.0.0.weight`` [96, 3, 4, 4] checkpoint vs
+    [96, 3 + extra, 4, 4] net, e.g. ``--init-from`` a v2 trunk ckpt
+    into ``--extra-chans 8``), every other tensor loads strictly and
+    the checkpoint's RGB ``[:, :3]`` weights + bias land in the
+    widened stem (extras keep their zero init). Any other shape
+    mismatch re-raises the original error.
+    """
+    try:
+        net.load_state_dict(state)
+        return 'strict'
+    except RuntimeError:
+        pass
+    stem_w, stem_b = 'encoder.0.0.weight', 'encoder.0.0.bias'
+    own = net.state_dict()
+    if stem_w not in state or stem_w not in own:
+        net.load_state_dict(state)  # re-raise the original error
+    cw, ow = state[stem_w].shape, own[stem_w].shape
+    if (len(cw) != 4 or len(ow) != 4 or cw[0] != ow[0]
+            or cw[1] != 3 or ow[1] <= 3 or cw[2:] != ow[2:]):
+        net.load_state_dict(state)  # re-raise the original error
+    if stem_b in state and stem_b in own:
+        if tuple(state[stem_b].shape) != tuple(own[stem_b].shape):
+            net.load_state_dict(state)  # re-raise the original error
+    with torch.no_grad():
+        stem = net.encoder[0][0]
+        stem.weight[:, :3].copy_(state[stem_w])
+        if stem.bias is not None and stem_b in state:
+            stem.bias.copy_(state[stem_b])
+    rest = {k: v for k, v in state.items()
+            if k not in (stem_w, stem_b)}
+    missing, unexpected = net.load_state_dict(rest, strict=False)
+    assert not unexpected, unexpected
+    assert set(missing) == ({stem_w, stem_b} & set(own)), missing
+    return 'stem-transplant'
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument('--renders', required=True)
@@ -612,6 +655,12 @@ def main():
                          '(steps, octaves, durations, marks, rest) with '
                          'uniform random real tokens. Recorded in meta.json '
                          'and enforced on --resume.')
+    ap.add_argument('--extra-chans', type=int, default=0,
+                    help='hybrid extra encoder channels (T2.2: 8 = HeatNet '
+                         '7-ch + 1 staff-grid ch, appended after RGB, so '
+                         'in_chans = 3 + extra-chans; stem extras are '
+                         'zero-init). Recorded in meta.json and enforced '
+                         'on --resume.')
     args = ap.parse_args()
 
     torch.manual_seed(args.seed)
@@ -629,10 +678,14 @@ def main():
 
     if args.pretrained:
         net = model.MvdNet(vocab=len(data.VOCAB) + 3, anisotropic=True,
-                           pretrained=True).to(device)
-        print('MvdNet v2: anisotropic 8x16 encoder + timm pretrained trunk')
+                           pretrained=True,
+                           extra_chans=args.extra_chans).to(device)
+        print('MvdNet v2: anisotropic 8x16 encoder + timm pretrained trunk'
+              + (' + %d hybrid extra chans' % args.extra_chans
+                 if args.extra_chans else ''))
     else:
-        net = model.MvdNet(vocab=len(data.VOCAB) + 3).to(device)
+        net = model.MvdNet(vocab=len(data.VOCAB) + 3,
+                           extra_chans=args.extra_chans).to(device)
     K0 = max(1, args.accum)
     total_updates = (args.steps // K0 + 2 * (args.steps //
                      max(1, args.eval_every) + 1) + 2)
@@ -685,7 +738,11 @@ def main():
     if state is not None:
         # Weights only here; optimizer/scheduler restore happens below
         # (after `updates` exists) from the opt-<step>.pt sidecar.
-        net.load_state_dict(state)
+        # Compat loader: strict when shapes match, else RGB stem
+        # transplant for --extra-chans nets from 3-ch checkpoints.
+        how = load_weights_compat(net, state)
+        if how != 'strict':
+            print('weights: %s (RGB stem transplant)' % how)
     n = len(pairs)
     K = max(1, args.accum)
     opt.zero_grad()

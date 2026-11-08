@@ -228,7 +228,7 @@ def _load_timm_trunk_(features, model_name='convnext_tiny.in12k_ft_in1k'):
 class MvdNet(nn.Module):
     def __init__(self, vocab, d_model=256, layers=4, heads=8,
                  dim_ff=1024, dropout=0.1, anisotropic=True,
-                 pretrained=False):
+                 pretrained=False, extra_chans: int = 0):
         # NOTE: no max_tgt — target positions are runtime sinusoids
         # (corpus pages reach 4414 tokens; a fixed table crashes).
         # anisotropic=True (v2): 8x vertical / 16x horizontal encoder
@@ -244,6 +244,7 @@ class MvdNet(nn.Module):
         self.d_model = d_model
         self.anisotropic = anisotropic
         self.pretrained = pretrained
+        self.extra_chans = int(extra_chans or 0)
 
         trunk = convnext_tiny()
         self.encoder = trunk.features  # [B, 768, H/8, W/16] if
@@ -251,6 +252,12 @@ class MvdNet(nn.Module):
         if pretrained:
             n_loaded, n_skipped = _load_timm_trunk_(self.encoder)
             assert n_loaded > 0, 'timm trunk transfer loaded 0 params'
+        if self.extra_chans > 0:
+            # T2.2 hybrid: widen the stem to 3 + extra_chans input
+            # channels (RGB + HeatNet 7-ch + staff grid). RGB weights
+            # and bias carry over; extras are zero-init so step 0 is
+            # bitwise identical to the 3-channel stem on zero extras.
+            self._expand_stem(self.extra_chans)
         if anisotropic:
             self._apply_anisotropic_stride()
         self.proj = nn.Conv2d(768, d_model, 1)
@@ -262,6 +269,29 @@ class MvdNet(nn.Module):
         self.decoder = nn.TransformerDecoder(layer, num_layers=layers)
         self.tok_emb = nn.Embedding(vocab, d_model)
         self.out = nn.Linear(d_model, vocab)
+
+    def _expand_stem(self, extra):
+        """Widen the stem conv to ``3 + extra`` input channels.
+
+        Copies the RGB ``[:, :3, :, :]`` weights and bias from the
+        3-channel stem and zero-initializes ``[:, 3:, :, :]``. Only the
+        input-channel axis changes; kernel, stride, padding, and the
+        output width (96) are untouched, so timm/anisotropic handling
+        around this call is unaffected.
+        """
+        old = self.encoder[0][0]
+        new = nn.Conv2d(3 + extra, old.out_channels,
+                        kernel_size=old.kernel_size, stride=old.stride,
+                        padding=old.padding, dilation=old.dilation,
+                        groups=old.groups,
+                        bias=(old.bias is not None),
+                        padding_mode=old.padding_mode)
+        with torch.no_grad():
+            new.weight.zero_()
+            new.weight[:, :3] = old.weight
+            if old.bias is not None:
+                new.bias.copy_(old.bias)
+        self.encoder[0][0] = new
 
     def _apply_anisotropic_stride(self):
         """Retune trunk strides to 8x vertical / 16x horizontal.

@@ -855,3 +855,24 @@ All numbers below are measured on disk, never projected.
 - **Note for T2.2:** phase spec cites `MvdNet(vocab=113, ...)` — stale
   (vocab now 133 after T1.6d `_SQ_ADD`); T2.2 must use live
   `len(data.VOCAB)+3`.
+
+## 14. T2.2 Execution Log (2026-11-08, VERIFIED 41/41 OK, parity 0.00e+00)
+
+- **Code (subagent, controller-verified diff-by-diff):** new
+  `tmp-train/mvd/heat_features.py` (~190 lines: `preprocess_strip`
+  mirrors `onnx_heat.rs::propose`, `compute_heat_channels` sigmoid ->
+  `[7,H,W]`, `extra_channels_for_strip` + staff map -> `[8,H,W]`,
+  `concat_hybrid_input` -> `[11,...]`); `model.py` `extra_chans=0`
+  param + `_expand_stem` (RGB copy, extras zero); `train.py`
+  `--extra-chans` + `META/RESUME_KEYS` + `load_weights_compat`
+  (strict, or RGB stem-transplant for 3-ch ckpt -> 8-ch net);
+  `test_model.py` `test_hybrid_heat_channels_forward` with live 133.
+- **Verification (controller re-ran):** `discover` 41/41 OK exit 0;
+  zero-parity max logit diff `0.00e+00` (< 1e-5); `[7,H,W]` probs in
+  `(0.01, 0.70)`; transplant paths return `strict`/`stem-transplant`.
+- **Accepted deviation:** `heatnet.onnx.data` ACL-unreadable (same
+  broken-ACL env issue as rownwt); `.pt` legacy arch auto-selected from
+  ckpt keys and runs; ONNX wiring follows `onnx_heat.rs` exactly but is
+  unexecuted here. T2.4 will use the working `.pt` path on CUDA.
+- **Note for T2.4:** `--init-from sys-v2g/ckpt-45000.pt` + `--extra-chans
+  8` + `load_weights_compat` gives a warm start with RGB preserved.
