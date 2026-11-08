@@ -876,3 +876,26 @@ All numbers below are measured on disk, never projected.
   unexecuted here. T2.4 will use the working `.pt` path on CUDA.
 - **Note for T2.4:** `--init-from sys-v2g/ckpt-45000.pt` + `--extra-chans
   8` + `load_weights_compat` gives a warm start with RGB preserved.
+
+## 15. T2.3 Execution Log (2026-11-08, VERIFIED 19/19 + 60/60 OK)
+
+- **Code (subagent, controller re-ran):** `grammar.py` (+170/-6:
+  `PrefixState(strict=True)` tracks `time-B-T` duration + per-voice
+  cursors, tuplet stacks, pending-event books; triple overshoot
+  forbidding, `bar-rest` immune, chords add 0, `strict=False` legacy
+  identical, `copy()` covers new fields); new `measure_decode.py`
+  (237 lines: strict beam + per-measure closure check with `bar-rest`
+  splice, `decode_multi_staff_system` with `[0:4]/[4:8]` chunk merge);
+  `test_grammar.py` +225 (19 tests: strict bars, fallback, 4+2 merge).
+- **Verification:** spec `test_grammar.py` 19/19 OK exit 0;
+  `discover` 60/60 OK exit 0.
+- **Consequence (spec-mandated, recorded):** strict walk now flags
+  97/2523 corpus pages (genuine overshoots: breve/whole in full bars);
+  4 pinned GT files stay clean; `e4_corpus_roundtrip.py` untouched so
+  it reports those 97 until T2.4 re-baselines. T2.4 eval uses strict
+  beam — the gate will judge whether this helps (insertion control)
+  or hurts (valid-path forbidding).
+- **Note for T2.4:** `eval_sys_gate.py` is still untracked
+  pre-existing; T2.4 must extend it (`--hybrid --rectify --suite31`)
+  and commit it; training input path for cached rectified+heat
+  channels must be designed (precompute `.pt`/strip vs on-the-fly).

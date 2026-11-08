@@ -39,6 +39,22 @@ TIMES = frozenset(t for t in data.VOCAB if t.startswith('time-'))
 VOICES = frozenset(t for t in data.VOCAB if t.startswith('voice-'))
 TUPLET_STARTS = frozenset(t for t in data.VOCAB if t.startswith('tuplet-start-'))
 
+# Written duration values in quarter beats (mirror decode.rs
+# written_dur) plus the bar-closure epsilon for T2.3 strict duration
+# books (fp slack for tuplet/dot sums like 3 x (1/2 x 2/3)).
+_WRITTEN = {'breve': 8.0, 'whole': 4.0, 'half': 2.0, 'quarter': 1.0,
+            'eighth': 0.5, '16th': 0.25, '32nd': 0.125, '64th': 0.0625}
+_BAR_EPS = 1e-6
+
+
+def _beats_of(time_tok):
+    """Quarter-beat measure duration for a ``time-B-T`` token."""
+    try:
+        _, b, t = time_tok.split('-')
+        return int(b) * 4.0 / int(t)
+    except (ValueError, ZeroDivisionError):
+        return None
+
 
 class PrefixState:
     """Incremental prefix state for cached decoding (O(1) per step).
@@ -59,11 +75,20 @@ class PrefixState:
     * no consecutive duplicate ``bar`` / ``voice-N`` markers (decode
       no-ops on them; corpus has 0; they are the tight-loop shapes
       ``voice-4 voice-4 voice-4`` seen in failed hyps).
+    * bar-duration conservation (T2.3): the active time signature
+      (``time-B-T`` -> ``B * 4 / T`` quarter beats) and a running
+      per-voice cursor forbid note/rest durations that overshoot the
+      remaining measure duration (chord tones add 0; ``bar-rest``
+      jumps its voice to the barline; tuplet spans scale by N/A and
+      dots count as ``2 - 2**-dots`` — mirroring ``decode.rs``).
+      Under-full (partial/pickup) bars stay legal. Unlike the rules
+      above this one is NOT proven GT-safe: the audit found genuine
+      GT overlaps (voices the serializer clamp-repairs), so the
+      full-corpus strict round-trip flags those pages while legacy
+      ``strict=False`` stays the GT-safe mask.
 
     Deliberately NOT gated (audit-forced omissions, see module doc
-    additions below): bar-duration sums (708 GT measures overshoot —
-    genuine overlaps the serializer clamp-repairs; 379 single events
-    exceed their bar; 4619 partial bars), tie-stop keying (529 GT
+    additions below): tie-stop keying (529 GT
     dangling stops incl. 100 with other chains open — decode stays
     literal, validators never error on ties), global trigram blocking
     (70.8% of GT positions complete a seen trigram — music repeats;
@@ -73,7 +98,9 @@ class PrefixState:
     __slots__ = ('mode', 'header_open', 'seg_last', 'seg', 'depth',
                  'pending', 'strict', 'broken',
                  'run_tok', 'run_len', 'alter_seen', 'dot_seen',
-                 'opened', 'recent')
+                 'opened', 'recent',
+                 'tsig', 'vcurs', 'vscales', 'pend_spans',
+                 'ev_base', 'ev_dots', 'ev_chord')
 
     def __init__(self, strict=False):
         self.mode = 'bound'
@@ -90,6 +117,19 @@ class PrefixState:
         self.dot_seen = False
         self.opened = set()
         self.recent = []
+        # T2.3 bar-duration books (kept in both modes so copy() stays
+        # uniform; only strict=True raises / masks on them): active
+        # time signature in quarter beats (None until seen),
+        # per-voice running cursors, per-voice open tuplet ratio
+        # stacks, queued tuplet starts, and the pending event's
+        # written base quarters + dot count + chord flag.
+        self.tsig = None
+        self.vcurs = [0.0]
+        self.vscales = [[]]
+        self.pend_spans = []
+        self.ev_base = None
+        self.ev_dots = 0
+        self.ev_chord = False
 
     def copy(self):
         """Cheap per-beam copy (all fields are small scalars/lists)."""
@@ -108,12 +148,60 @@ class PrefixState:
         c.dot_seen = self.dot_seen
         c.opened = set(self.opened)
         c.recent = list(self.recent)
+        c.tsig = self.tsig
+        c.vcurs = list(self.vcurs)
+        c.vscales = [list(s) for s in self.vscales]
+        c.pend_spans = list(self.pend_spans)
+        c.ev_base = self.ev_base
+        c.ev_dots = self.ev_dots
+        c.ev_chord = self.ev_chord
         return c
 
     def _grow(self, n):
         while len(self.seg_last) < n:
             self.seg_last.append(False)
             self.depth.append(0)
+            self.vcurs.append(0.0)
+            self.vscales.append([])
+
+    def _open_scale(self):
+        """Pending-event scale: open spans x queued starts (N/A each)."""
+        s = 1.0
+        for a, n in self.vscales[self.seg]:
+            s *= n / a
+        for a, n in self.pend_spans:
+            s *= n / a
+        return s
+
+    def _drained_scale(self):
+        """Scale after queuing pending starts into this segment."""
+        self.vscales[self.seg].extend(self.pend_spans)
+        del self.pend_spans[:]
+        s = 1.0
+        for a, n in self.vscales[self.seg]:
+            s *= n / a
+        return s
+
+    def _pending_value(self):
+        """Projected quarters of the still-open event (0 if none)."""
+        if self.ev_base is None or self.ev_chord:
+            return 0.0
+        return (self.ev_base * (2.0 - 2.0 ** (-self.ev_dots))
+                * self._open_scale())
+
+    def _dot_overshoots(self):
+        """Strict-only: the open event already exceeds the bar."""
+        return (self.strict and self.tsig is not None
+                and not self.ev_chord and self.ev_base is not None
+                and self.vcurs[self.seg] + self._pending_value()
+                > self.tsig + _BAR_EPS)
+
+    def _blocks_duration(self, base):
+        """Strict-only: undotted ``base`` quarters already overshoot."""
+        if not self.strict or self.tsig is None:
+            return False
+        return (self.vcurs[self.seg] + self._pending_value()
+                + base * self._open_scale() > self.tsig + _BAR_EPS)
 
     def _drain(self):
         self.depth[self.seg] += self.pending
@@ -123,6 +211,8 @@ class PrefixState:
         if t in CLEFS or t in KEYS or t in TIMES:
             if not self.header_open:
                 raise ValueError('header token in body: %r' % t)
+            if t in TIMES:
+                self.tsig = _beats_of(t)
             return 'bound'
         self.header_open = False
         if t == BAR:
@@ -135,6 +225,11 @@ class PrefixState:
             self.seg = 0
             self.depth = [0]
             self.opened = set()
+            self.vcurs = [0.0]
+            self.vscales = [[]]
+            self.ev_base = None
+            self.ev_dots = 0
+            self.ev_chord = False
             return 'bound'
         if t in VOICES:
             n = int(t.split('-')[1])
@@ -152,24 +247,44 @@ class PrefixState:
             return 'bound'
         if t in TUPLET_STARTS:
             self.pending += 1
+            _, _, a, n = t.split('-')
+            self.pend_spans.append((int(a), int(n)))
             return 'bound'
         if t == TUPLET_STOP:
             if self.depth[self.seg] <= 0:
                 raise ValueError('unmatched tuplet-stop')
             self.depth[self.seg] -= 1
+            if self.vscales[self.seg]:
+                self.vscales[self.seg].pop()
             return 'bound'
         if t == CHORD:
             if not self.seg_last[self.seg]:
                 raise ValueError('dangling chord marker')
+            self.ev_chord = True
             return 'chord'
         if t in DURATIONS or t == REST or t == BAR_REST:
             self._drain()
             if t in DURATIONS:
+                if self.strict and self._blocks_duration(_WRITTEN[t]):
+                    raise ValueError(
+                        'duration overshoots bar: %.4f + %.4f > %.4f'
+                        % (self.vcurs[self.seg],
+                           _WRITTEN[t] * self._open_scale(), self.tsig))
                 self.alter_seen = False
                 self.dot_seen = False
+                self.ev_base = _WRITTEN[t]
+                self.ev_dots = 0
                 return 'dur'
             if t == REST:
+                self.ev_base = None
+                self.ev_dots = 0
                 return 'rest'
+            self._drained_scale()
+            if self.tsig is not None:
+                self.vcurs[self.seg] = max(self.vcurs[self.seg],
+                                           self.tsig)
+            self.ev_base = None
+            self.ev_dots = 0
             self.seg_last[self.seg] = False
             return 'bound'
         raise ValueError('unexpected token %r' % t)
@@ -196,6 +311,8 @@ class PrefixState:
             self._drain()
             self.alter_seen = False
             self.dot_seen = False
+            self.ev_base = _WRITTEN[t]
+            self.ev_dots = 0
             self.mode = 'dur'
         elif self.mode == 'dur':
             if t not in STEPS:
@@ -215,6 +332,12 @@ class PrefixState:
                     self.alter_seen = True
                 else:
                     self.dot_seen = True
+                    self.ev_dots += 1
+                    if self._dot_overshoots():
+                        raise ValueError(
+                            'dot overshoots bar: %.4f > %.4f'
+                            % (self.vcurs[self.seg]
+                               + self._pending_value(), self.tsig))
                 return
             if t == TIE_START:
                 self.mode = 'tiestart'
@@ -235,9 +358,22 @@ class PrefixState:
         elif self.mode == 'rest':
             if t not in DURATIONS:
                 raise ValueError('bad rest duration %r' % t)
+            if self.strict and self._blocks_duration(_WRITTEN[t]):
+                raise ValueError(
+                    'duration overshoots bar: %.4f + %.4f > %.4f'
+                    % (self.vcurs[self.seg],
+                       _WRITTEN[t] * self._open_scale(), self.tsig))
+            self.ev_base = _WRITTEN[t]
+            self.ev_dots = 0
             self.mode = 'rest-tail'
         elif self.mode == 'rest-tail':
             if t == DOT:
+                self.ev_dots += 1
+                if self._dot_overshoots():
+                    raise ValueError(
+                        'dot overshoots bar: %.4f > %.4f'
+                        % (self.vcurs[self.seg]
+                           + self._pending_value(), self.tsig))
                 return
             self._close_event(False)
             self.mode = self._bound(t)
@@ -246,6 +382,24 @@ class PrefixState:
 
     def _close_event(self, placed):
         self.seg_last[self.seg] = placed
+        if self.ev_base is not None:
+            # Queued tuplet starts open on this event's segment
+            # (mirrors decode.rs: spans drain into every event,
+            # chord tones included); chord tones add no duration.
+            scale = self._drained_scale()
+            if not self.ev_chord:
+                val = (self.ev_base * (2.0 - 2.0 ** (-self.ev_dots))
+                       * scale)
+                if (self.strict and self.tsig is not None
+                        and self.vcurs[self.seg] + val
+                        > self.tsig + _BAR_EPS):
+                    raise ValueError(
+                        'duration overshoots bar: %.4f + %.4f > %.4f'
+                        % (self.vcurs[self.seg], val, self.tsig))
+                self.vcurs[self.seg] += val
+        self.ev_base = None
+        self.ev_dots = 0
+        self.ev_chord = False
 
     def cycle_forbidden(self, max_repeats=12):
         """Token STRING that would extend a tight cycle past ``max_repeats``.
@@ -284,7 +438,9 @@ class PrefixState:
             allow.add(_T[BAR])
             allow.update(_T[t] for t in VOICES)
             allow.update(_T[t] for t in TUPLET_STARTS)
-            allow.update(_T[t] for t in DURATIONS)
+            for t in DURATIONS:
+                if not self._blocks_duration(_WRITTEN[t]):
+                    allow.add(_T[t])
             allow.add(_T[REST])
             allow.add(_T[BAR_REST])
             if self.depth[self.seg] > 0:
@@ -322,7 +478,9 @@ class PrefixState:
             add_boundary(placed=True)
             return allow, True
         if self.mode == 'rest':
-            allow.update(_T[t] for t in DURATIONS)
+            for t in DURATIONS:
+                if not self._blocks_duration(_WRITTEN[t]):
+                    allow.add(_T[t])
             return allow, False
         if self.mode == 'rest-tail':
             allow.add(_T[DOT])

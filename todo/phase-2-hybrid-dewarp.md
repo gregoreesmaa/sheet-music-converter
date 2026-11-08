@@ -97,7 +97,7 @@ Condition the `MvdNet` encoder directly on `HeatNet`'s **0.982 Note-F1** spatial
 
 ---
 
-## `[ ]` Task T2.3 — Barline-Anchored Measure Decoding & `S > 4` Staff Windowing (`tmp-train/mvd/measure_decode.py`)
+## `[x]` Task T2.3 — Barline-Anchored Measure Decoding & `S > 4` Staff Windowing (`tmp-train/mvd/measure_decode.py`)
 
 ### Objective
 1. Prevent a single rhythmic error in one measure from shifting `onset_in_bar` for subsequent measures by enforcing exact measure-duration conservation per bar (`PrefixState(strict=True)`).

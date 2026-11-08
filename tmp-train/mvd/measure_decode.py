@@ -1,0 +1,237 @@
+"""Barline-anchored measure decoding + S>4 staff windowing (T2.3).
+
+Two entry points (see ``todo/phase-2-hybrid-dewarp.md`` Task T2.3):
+
+* :func:`decode_system_with_measure_fallback` — runs the net's
+  grammar-masked beam search (``strict=True``, ``max_len=564``), then
+  checks every emitted measure with a per-measure closure check that
+  mirrors ``assembly-serialize`` ``decode_bekern`` (strict
+  :class:`grammar.PrefixState` walk of header + measure must accept and
+  end at an event boundary). A measure that fails closure is spliced
+  out for a valid ``bar-rest`` fallback so downstream measures stay
+  bar-aligned — one bad measure can no longer shift ``onset_in_bar``
+  for the rest of the system.
+* :func:`decode_multi_staff_system` — decodes a system with any staff
+  count. ``<= 4`` staves rectify once (via :mod:`rectify`) and decode;
+  ``> 4`` staves are chunked ``[0:4]``, ``[4:8]``, ... rectified and
+  decoded independently, then headers are concatenated and per-measure
+  voice runs merged (chunk voices renumbered ``voice-(k+1)..`` at each
+  ``bar`` token, where ``k`` is the voice count already present).
+
+Seam note: the closure check is a pure-Python mirror of
+``decode_bekern``'s per-measure requirements (complete events only,
+strict duration conservation). Shelling out to the Rust binary per
+measure would cost a process spawn per measure; the mirror keeps unit
+tests hermetic and is pinned by ``test_grammar.py``.
+"""
+
+from __future__ import annotations
+
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import data  # noqa: E402
+import grammar  # noqa: E402
+import rectify  # noqa: E402
+
+import numpy as np  # noqa: E402
+import torch  # noqa: E402
+from PIL import Image  # noqa: E402
+
+__all__ = [
+    'split_measures',
+    'join_measures',
+    'measure_closes',
+    'decode_system_with_measure_fallback',
+    'decode_multi_staff_system',
+]
+
+
+def split_measures(toks):
+    """Split a bekern stream into (header, measures, trailing_bar).
+
+    ``header`` is the leading run of clef/key/time tokens; ``measures``
+    are the ``bar``-separated bodies (without the ``bar`` tokens). A
+    stream ending in ``bar`` yields ``trailing_bar=True`` and no empty
+    tail measure; interior empty measures (consecutive bars) are kept.
+    """
+    toks = list(toks)
+    i = 0
+    while i < len(toks) and (toks[i] in grammar.CLEFS
+                             or toks[i] in grammar.KEYS
+                             or toks[i] in grammar.TIMES):
+        i += 1
+    header = toks[:i]
+    body = toks[i:]
+    measures = []
+    cur = []
+    for t in body:
+        if t == grammar.BAR:
+            measures.append(cur)
+            cur = []
+        else:
+            cur.append(t)
+    trailing_bar = bool(body) and body[-1] == grammar.BAR
+    if cur or not trailing_bar:
+        measures.append(cur)
+    return header, measures, trailing_bar
+
+
+def join_measures(header, measures, trailing_bar=True):
+    """Reassemble ``split_measures`` output, ``bar``-terminating runs."""
+    out = list(header)
+    for j, m in enumerate(measures):
+        out.extend(m)
+        if j < len(measures) - 1 or trailing_bar:
+            out.append(grammar.BAR)
+    return out
+
+
+def measure_closes(header, measure):
+    """True iff header + measure walks strict-clean to an event boundary.
+
+    Mirrors ``decode_bekern``'s per-measure requirements: every token
+    must extend a valid strict prefix (this enforces T2.3
+    bar-duration conservation) and the measure must end on a complete
+    event (``PrefixState.allowed`` EOS legality). Empty measures close.
+    A sentinel ``bar`` is walked after the measure so a still-open
+    event is forced to close (and checked) exactly as the real
+    bar-terminated stream would.
+    """
+    st = grammar.PrefixState(strict=True)
+    try:
+        for t in header:
+            st.step(t)
+        for t in measure:
+            st.step(t)
+        st.step(grammar.BAR)
+    except ValueError:
+        return False
+    _, eos_ok = st.allowed()
+    return bool(eos_ok)
+
+
+def _ids_to_tokens(out):
+    """First beam row of ids -> bekern tokens (cut at specials)."""
+    row = out[0]
+    ids = row.tolist() if hasattr(row, 'tolist') else list(row)
+    toks = []
+    for i in ids:
+        i = int(i)
+        if 0 <= i < len(data.VOCAB):
+            toks.append(data.VOCAB[i])
+        else:
+            break
+    return toks
+
+
+def decode_system_with_measure_fallback(net, img_tensor, beam=3):
+    """Beam-decode one system strip with per-measure bar-rest fallback.
+
+    Runs ``net.beam_search(img_tensor, beam=beam, strict=True,
+    max_len=564)``; every measure that fails :func:`measure_closes`
+    is replaced by ``['bar-rest']`` so surviving measures keep their
+    bar alignment. Returns the repaired token list.
+    """
+    out = net.beam_search(img_tensor, beam=beam, strict=True,
+                          max_len=564)
+    toks = _ids_to_tokens(out)
+    header, measures, trailing_bar = split_measures(toks)
+    fixed = [list(m) if measure_closes(header, m) else ['bar-rest']
+             for m in measures]
+    return join_measures(header, fixed, trailing_bar)
+
+
+def _tensor_from_pil(img):
+    """PIL image -> float32 ``[1, 3, H, W]`` tensor in [0, 1]."""
+    if not isinstance(img, Image.Image):
+        raise TypeError('expected PIL Image, got %r' % type(img))
+    rgb = img if img.mode == 'RGB' else img.convert('RGB')
+    a = np.asarray(rgb, dtype=np.float32) / 255.0
+    return torch.from_numpy(a).permute(2, 0, 1).unsqueeze(0).contiguous()
+
+
+def _decode_chunk(net, page_img, chunk_staves, beam):
+    """Rectify one <=4-staff chunk and fallback-decode it."""
+    rect_img, _ref = rectify.rectify_system_strip(page_img,
+                                                  chunk_staves)
+    return decode_system_with_measure_fallback(
+        net, _tensor_from_pil(rect_img), beam=beam)
+
+
+def _explicit_voice(measure):
+    """Make a bare (marker-less) voice run explicit as voice-1.
+
+    Merging needs every chunk measure's voice count; a bare run is
+    implicitly voice-1, and spelling it out keeps the merged stream
+    sequential (a later chunk's ``voice-2`` requires ``voice-1``
+    already opened since the bar).
+    """
+    m = list(measure)
+    if m and not any(t.startswith('voice-') for t in m):
+        return ['voice-1'] + m
+    return m
+
+
+def _measure_voices(measure):
+    """Max voice index used in a measure (1 for a bare run, 0 if empty)."""
+    best = 0
+    for t in measure:
+        if t.startswith('voice-'):
+            best = max(best, int(t.split('-')[1]))
+    if best == 0 and len(measure) > 0:
+        return 1
+    return best
+
+
+def _shift_voices(measure, k):
+    """Renumber a chunk's measure voices by +k (``voice-1..``)."""
+    m = list(measure)
+    if k <= 0:
+        return m
+    if not any(t.startswith('voice-') for t in m):
+        return (['voice-%d' % (k + 1)] + m) if m else m
+    out = []
+    for t in m:
+        if t.startswith('voice-'):
+            out.append('voice-%d' % (int(t.split('-')[1]) + k))
+        else:
+            out.append(t)
+    return out
+
+
+def decode_multi_staff_system(net, page_img, system_staves_lines,
+                              beam=3):
+    """Decode a system of any staff count with measure-level merging.
+
+    ``<= 4`` staves: rectify once, decode once. ``> 4`` staves: slice
+    into chunks of up to 4 (``[0:4]``, ``[4:8]``, ...), rectify and
+    fallback-decode each chunk, then concatenate headers and merge
+    per-measure voice runs (chunk voices shift to
+    ``voice-(k+1)..`` where ``k`` is the voice count already merged
+    for that measure) at each ``bar`` token. Returns tokens.
+    """
+    staves = list(system_staves_lines)
+    if not staves:
+        raise ValueError('need at least 1 staff, got 0')
+    chunks = [staves[i:i + rectify.MAX_STAVES]
+              for i in range(0, len(staves), rectify.MAX_STAVES)]
+    if len(chunks) == 1:
+        return _decode_chunk(net, page_img, chunks[0], beam)
+    merged_header = []
+    merged = []
+    for ci, chunk in enumerate(chunks):
+        toks = _decode_chunk(net, page_img, chunk, beam)
+        header, measures, _tb = split_measures(toks)
+        merged_header.extend(header)
+        while len(merged) < len(measures):
+            merged.append([])
+        for j, m in enumerate(measures):
+            m = _explicit_voice(m)
+            if ci == 0:
+                merged[j].extend(m)
+            else:
+                merged[j].extend(
+                    _shift_voices(m, _measure_voices(merged[j])))
+    return join_measures(merged_header, merged, True)

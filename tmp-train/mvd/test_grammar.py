@@ -9,11 +9,13 @@ repo-root .venv python:
 """
 
 import sys
+import unittest
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import data  # noqa: E402
 import grammar  # noqa: E402
+import measure_decode  # noqa: E402
 
 _T = data.TOKEN_TO_ID
 
@@ -231,6 +233,228 @@ def test_loop_caps():
     print('PASS loop caps (cycle continuation + run tracking)')
 
 
+class StrictBarDurationTest(unittest.TestCase):
+    """T2.3: PrefixState(strict=True) conserves bar duration."""
+
+    def _walk(self, text):
+        st = grammar.PrefixState(strict=True)
+        for t in text.split():
+            st.step(t)
+        return st
+
+    def test_time_signature_sets_expected(self):
+        self.assertEqual(self._walk('clef-G-2 key+0 time-3-4').tsig, 3.0)
+        self.assertAlmostEqual(
+            self._walk('clef-G-2 key+0 time-6-8').tsig, 3.0)
+        self.assertAlmostEqual(
+            self._walk('clef-G-2 key+0 time-12-16').tsig, 3.0)
+
+    def test_exact_fill_closes(self):
+        st = self._walk('clef-G-2 key+0 time-4-4 quarter C 4 quarter D 4 '
+                        'quarter E 4 quarter F 4 bar')
+        self.assertEqual(st.vcurs, [0.0])
+
+    def test_fifth_quarter_masked_then_rejected(self):
+        st = self._walk('clef-G-2 key+0 time-4-4 quarter C 4 quarter D 4 '
+                        'quarter E 4 quarter F 4')
+        allow, _ = st.allowed()
+        self.assertNotIn(_T['quarter'], allow)
+        self.assertIn(_T['bar'], allow)
+        self.assertIn(_T['bar-rest'], allow)
+        with self.assertRaisesRegex(ValueError, 'overshoots bar'):
+            st.step('quarter')
+
+    def test_whole_note_overshoot_3_4(self):
+        st = self._walk('clef-G-2 key+0 time-3-4')
+        allow, _ = st.allowed()
+        self.assertNotIn(_T['whole'], allow)
+        with self.assertRaisesRegex(ValueError, 'overshoots bar'):
+            self._walk('clef-G-2 key+0 time-3-4 whole C 4 bar')
+
+    def test_rest_overshoot_blocked(self):
+        st = self._walk('clef-G-2 key+0 time-4-4 rest half rest half')
+        allow, _ = st.allowed()
+        self.assertNotIn(_T['quarter'], allow)
+        self.assertIn(_T['bar'], allow)
+        st.step('rest')
+        allow, _ = st.allowed()
+        self.assertNotIn(_T['quarter'], allow)
+        with self.assertRaisesRegex(ValueError, 'overshoots bar'):
+            st.step('quarter')
+
+    def test_bar_rest_always_legal(self):
+        st = self._walk('clef-G-2 key+0 time-4-4 quarter C 4 quarter D 4 '
+                        'quarter E 4 quarter F 4')
+        allow, _ = st.allowed()
+        self.assertNotIn(_T['quarter'], allow)
+        self.assertIn(_T['bar-rest'], allow)
+
+    def test_chord_tone_adds_zero(self):
+        self._walk('clef-G-2 key+0 time-4-4 quarter C 4 chord quarter E 4 '
+                   'quarter D 4 quarter F 4 quarter G 4 bar')
+
+    def test_triplet_members_scale(self):
+        self._walk('clef-G-2 key+0 time-4-4 tuplet-start-3-2 quarter C 4 '
+                   'quarter D 4 quarter E 4 tuplet-stop half F 4 bar')
+
+    def test_dotted_exact_fill_and_overdot(self):
+        self._walk('clef-G-2 key+0 time-3-4 half C 4 dot bar')
+        with self.assertRaisesRegex(ValueError, 'overshoots bar'):
+            self._walk('clef-G-2 key+0 time-2-4 half C 4 dot')
+
+    def test_no_time_signature_no_gating(self):
+        self._walk('quarter C 4 ' * 8 + 'bar')
+
+    def test_nonstrict_tolerates_overshoot(self):
+        st = grammar.PrefixState(strict=False)
+        for t in 'clef-G-2 key+0 time-3-4 whole C 4 bar'.split():
+            st.step(t)
+
+    def test_strict_gt_files_stay_clean(self):
+        base = Path(__file__).resolve().parent / '..' / 'mvd-data'
+        for name in ('ds0151-6-bekern.txt', 'ds0001-1-bekern.txt',
+                     'ds0002-3-bekern.txt', 'ds0222-3-bekern.txt'):
+            toks = data.load_bekern(str(base / name))
+            ids = data.encode(toks)
+            st = grammar.PrefixState(strict=True)
+            for k, tok in enumerate(toks):
+                allow, _ = st.allowed()
+                self.assertIn(ids[k], allow, '%s prefix %d' % (name, k))
+                st.step(tok)
+            _, eos_ok = st.allowed()
+            self.assertTrue(eos_ok)
+
+
+class _FakeNet:
+    """Scripted beam_search stand-in (pins strict/max_len call shape)."""
+
+    def __init__(self, script):
+        self.script = [list(s) for s in script]
+        self.calls = []
+
+    def beam_search(self, images, beam=3, strict=True, max_len=564):
+        self.calls.append({'beam': beam, 'strict': strict,
+                           'max_len': max_len,
+                           'shape': tuple(images.shape)})
+        assert strict is True and max_len == 564
+        import torch
+        ids = data.encode(
+            self.script[min(len(self.calls) - 1, len(self.script) - 1)])
+        return torch.tensor([ids + [data.EOS_ID]], dtype=torch.long)
+
+
+_HDR = ['clef-G-2', 'key+0', 'time-4-4']
+_M_GOOD = ['quarter', 'C', '4', 'quarter', 'D', '4',
+           'quarter', 'E', '4', 'quarter', 'F', '4']
+_M_BAD = _M_GOOD + ['quarter', 'G', '4']  # 5 beats in 4/4
+
+
+class MeasureFallbackTest(unittest.TestCase):
+    """T2.3: bekern-decode closure check + bar-rest fallback splice."""
+
+    def test_good_measures_pass_through(self):
+        toks = _HDR + _M_GOOD + ['bar'] + _M_GOOD + ['bar']
+        net = _FakeNet([toks])
+        import torch
+        got = measure_decode.decode_system_with_measure_fallback(
+            net, torch.zeros(1, 3, 64, 64), beam=3)
+        self.assertEqual(got, toks)
+        self.assertEqual(net.calls[0]['beam'], 3)
+        self.assertTrue(net.calls[0]['strict'])
+        self.assertEqual(net.calls[0]['max_len'], 564)
+
+    def test_bad_measure_spliced_downstream_aligned(self):
+        toks = (_HDR + _M_GOOD + ['bar'] + _M_BAD + ['bar']
+                + _M_GOOD + ['bar'])
+        net = _FakeNet([toks])
+        import torch
+        got = measure_decode.decode_system_with_measure_fallback(
+            net, torch.zeros(1, 3, 64, 64))
+        want = (_HDR + _M_GOOD + ['bar', 'bar-rest', 'bar']
+                + _M_GOOD + ['bar'])
+        self.assertEqual(got, want)
+        st = grammar.PrefixState(strict=True)
+        for t in got:
+            st.step(t)
+
+    def test_dangling_chord_measure_falls_back(self):
+        toks = _HDR + _M_GOOD + ['bar', 'quarter', 'C', '4', 'chord', 'bar']
+        net = _FakeNet([toks])
+        import torch
+        got = measure_decode.decode_system_with_measure_fallback(
+            net, torch.zeros(1, 3, 64, 64))
+        self.assertEqual(got, _HDR + _M_GOOD + ['bar', 'bar-rest', 'bar'])
+
+    def test_split_join_roundtrip(self):
+        toks = _HDR + _M_GOOD + ['bar'] + _M_GOOD + ['bar']
+        h, ms, tb = measure_decode.split_measures(toks)
+        self.assertEqual(h, _HDR)
+        self.assertEqual(len(ms), 2)
+        self.assertTrue(tb)
+        self.assertEqual(measure_decode.join_measures(h, ms, tb), toks)
+
+
+def _staff_lines(n, y0=20.0, dy=40.0, sp=6.0):
+    return [[y0 + s * dy + k * sp for k in range(5)] for s in range(n)]
+
+
+class MultiChunkMergeTest(unittest.TestCase):
+    """T2.3: S>4 staff windowing with per-measure voice merging."""
+
+    def _page(self):
+        from PIL import Image
+        return Image.new('RGB', (400, 300), (255, 255, 255))
+
+    def test_single_chunk_path(self):
+        m = ['voice-1', 'quarter', 'C', '4',
+             'voice-2', 'quarter', 'E', '4', 'quarter', 'F', '4',
+             'quarter', 'G', '4', 'quarter', 'A', '4']
+        toks = _HDR + m + ['bar'] + m + ['bar']
+        net = _FakeNet([toks])
+        got = measure_decode.decode_multi_staff_system(
+            net, self._page(), _staff_lines(2), beam=3)
+        self.assertEqual(got, toks)
+        self.assertEqual(len(net.calls), 1)
+        self.assertEqual(net.calls[0]['shape'][0], 1)
+        self.assertEqual(net.calls[0]['shape'][1], 3)
+        self.assertEqual(net.calls[0]['shape'][2], 256)
+
+    def test_six_staves_merge_4p2(self):
+        h0 = ['clef-G-2', 'key+0', 'time-4-4']
+        c0m = ['voice-1', 'quarter', 'C', '4',
+               'voice-2', 'quarter', 'E', '4']
+        c0 = h0 + c0m + ['bar'] + c0m + ['bar']
+        h1 = ['clef-F-4', 'key+0', 'time-4-4']
+        c1m = ['voice-1', 'half', 'G', '3']
+        c1 = h1 + c1m + ['bar'] + c1m + ['bar']
+        net = _FakeNet([c0, c1])
+        got = measure_decode.decode_multi_staff_system(
+            net, self._page(), _staff_lines(6), beam=3)
+        self.assertEqual(len(net.calls), 2)
+        want_m = c0m + ['voice-3', 'half', 'G', '3']
+        self.assertEqual(got, h0 + h1 + want_m + ['bar'] + want_m + ['bar'])
+        self.assertTrue(measure_decode.measure_closes(h0 + h1, want_m))
+        st = grammar.PrefixState(strict=True)
+        for t in got:
+            st.step(t)
+
+    def test_unequal_measure_counts(self):
+        h0 = ['clef-G-2', 'key+0', 'time-4-4']
+        c0 = (h0 + ['quarter', 'C', '4'] * 4 + ['bar']
+              + ['quarter', 'D', '4'] * 4 + ['bar'])
+        h1 = ['clef-F-4', 'key+0', 'time-4-4']
+        c1 = h1 + ['half', 'G', '3', 'half', 'A', '3'] + ['bar']
+        net = _FakeNet([c0, c1])
+        got = measure_decode.decode_multi_staff_system(
+            net, self._page(), _staff_lines(6))
+        h, ms, _tb = measure_decode.split_measures(got)
+        self.assertEqual(len(ms), 2)
+        self.assertTrue(
+            all(measure_decode.measure_closes(h, m) for m in ms))
+        self.assertIn('voice-2', ms[0])
+        self.assertNotIn('voice-3', ms[1])
+
+
 if __name__ == '__main__':
     test_empty_prefix()
     test_note_skeleton()
@@ -244,3 +468,4 @@ if __name__ == '__main__':
     test_strict_voice_rules()
     test_loop_caps()
     print('ALL GRAMMAR TESTS PASSED')
+    unittest.main(argv=['test_grammar'], exit=False)
