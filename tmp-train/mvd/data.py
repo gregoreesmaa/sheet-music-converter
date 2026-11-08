@@ -115,10 +115,32 @@ _CHORD = ["chord"]
 # encode(); extend deliberately if the corpus grows one.
 _VOICES = ["voice-%d" % i for i in range(1, 13)]
 
+# String-quartet (``sq``) corpus additions (full-corpus census 2026-11-08:
+# 242 files, 0 remaining unknowns after this). Percussion clef
+# ``clef-p-2`` (114x, e.g. sq7358708); 5 meters — ``time-12-16`` (272x),
+# ``time-5-8`` (28x), ``time-15-8`` (20x), ``time-2-8`` (4x),
+# ``time-1-2`` (4x); 17 tuplet ratios — ``12:4`` (307x), ``8:6`` (27x),
+# ``6:5`` / ``12:5`` / ``8:12`` (4x each), ``13:8`` (3x), ``24:4`` (2x),
+# ``10:4`` / ``18:8`` / ``9:2`` / ``15:8`` / ``5:6`` / ``11:8`` /
+# ``33:8`` / ``3:4`` / ``19:16`` / ``11:6`` (1x each). Lives AFTER
+# _VOICES so every pre-existing id stays put under saved checkpoints;
+# a new token fails loudly in encode() and must be added here.
+_SQ_ADD = (
+    ["clef-p-2"]
+    + ["time-%s" % t for t in (
+        "12-16", "5-8", "15-8", "2-8", "1-2",
+    )]
+    + ["tuplet-start-%d-%d" % r for r in (
+        (12, 4), (8, 6), (6, 5), (12, 5), (8, 12), (13, 8), (24, 4),
+        (10, 4), (18, 8), (9, 2), (15, 8), (5, 6), (11, 8), (33, 8),
+        (3, 4), (19, 16), (11, 6),
+    )]
+)
+
 VOCAB: List[str] = (
     _STEPS + _OCTAVES + _DURATIONS + _MARKS + _ALTERS + _SYMBOLS
     + _CLEFS + _KEYS + _TIMES + _TUPLETS + _BAR_REST + _BREVE + _CHORD
-    + _VOICES
+    + _VOICES + _SQ_ADD
 )
 TOKEN_TO_ID: Dict[str, int] = {t: i for i, t in enumerate(VOCAB)}
 

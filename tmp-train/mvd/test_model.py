@@ -114,7 +114,7 @@ def test_pretrained_init_loads_cleanly():
         logits = a(img, tgt)
     assert logits.shape == (1, 8, 90), logits.shape
     # constrain=False: the 90-token test vocab is a truncation of the
-    # 110-token bekern VOCAB, so grammar masking (which emits ids >= 90)
+    # 133-token bekern VOCAB, so grammar masking (which emits ids >= 90)
     # cannot apply here; the KV-cached decode path itself is exercised.
     out = a.greedy_kv(img, max_len=4, constrain=False)
     assert out.shape[0] == 1 and out.shape[1] <= 4, out.shape

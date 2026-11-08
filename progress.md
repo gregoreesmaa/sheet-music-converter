@@ -719,3 +719,98 @@ All numbers below are measured on disk, never projected.
   pilot; corpus is regenerable from committed script + report.
 - **Seal:** `gate20/**` existing files unmodified (controller verified
   SHA in T1.6b; builder ran read-only against gate refs).
+
+## 8. T1.6d Launch Log (2026-11-08, RUNNING — gates pending, task stays open)
+
+- **Launch (subagent, controller-verified):** detached `Start-Process`
+  (launcher PID 23924, trainer PID 16728, both alive at step 1300+;
+  controller re-verified PID 16728 alive at step ~1500, loss `1.52-1.83`
+  falling from step-1 `5.2924`). Exact spec command, `--seed 0`,
+  `PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True`. Logs
+  `tmp-train/mvd-runs/sys-v2g-train.log/.err`. Runbook
+  `tmp-train/mvd-runs/sys-v2g-RUNBOOK.md` (15k/45k gate commands, kill
+  conditions). VRAM `~10.5 GB -> 11.7 GB` at step 1500 (under the 13 GB
+  kill line; watch item — allocator ramp pattern seen before).
+- **Incident + fix (vocab extension):** sq corpus uses 23 real tokens
+  outside the big500-census closed sets (`clef-p-2`, 5 meters incl.
+  `time-12-16`, 17 tuplet ratios; 242 files; contexts legitimate).
+  `data.py` extended with `_SQ_ADD` tail group (ids 110-132).
+  Controller verified stronger than the 14/14 spot check: ALL 110 old
+  ids bit-identical (HEAD-vs-disk dict comparison), 23 new ids exactly
+  `110-132`, nothing forbidden. `model.py`/`train.py`/probes/builders
+  untouched. Suite re-ran green exit 0 after the change.
+- **Uncommitted (belongs to the T1.6d gate commit):** `data.py`
+  (+23 vocab ids), `test_model.py` (stale-count comment 110->133).
+  No other task may start (gate order) so no interference risk.
+- **Leak:** merged manifest rechecked `19063 / 57189 / leaked 0`.
+- **Next:** 15k informational gate then 45k Gate 2/3 per phase spec
+  (`probe_gate_acc.py` + `eval_sys_gate.py` + asserts). Log monitor armed
+  for `step 15000/45000` + errors.
+
+## 9. T1.6d 15k Gate (2026-11-08, INFORMATIONAL — all 3 bars PASS, continue)
+
+- **Eval (subagent on CPU — trainer held ~13.4 GB VRAM, no CUDA headroom;
+  controller-verified numbers on disk, bit-identical):** probe
+  `clean_body 0.890 / degraded_body 0.756`, gaps `+0.478 / +0.344`,
+  swap gap `+0.515`, bar `0.953 / 0.886` (bar gap `+0.121`); beam eval
+  `degraded SER 0.738 / F1 0.397`, `clean SER 0.434 / F1 0.582`,
+  page proxy-fixes `347.5`, mscz valid `1.0`, `gate2_pass False`.
+- **Bars (runbook rule 3):** body `0.756 >= 0.75` PASS (thin, +0.006),
+  gap `+0.344 >= +0.10` PASS, bar gap `+0.121 > 0` PASS → NO escalation,
+  trainer untouched and still running.
+- **Reading:** beam F1 `0.397` already clears the Gate 2 F1 bar
+  (`> 0.22`) at 15k — vs `0.048` for v2e at the same point. Mix +
+  LayerScale + mem_norm + content-dropout are working. SER `0.738`
+  still above `0.48`; watch it at 20k — spec allows early Gate 2
+  (`F1 > 0.22` AND `SER < 0.48` at 20k). Monitor extended to 20000.
+- **Files:** `probe_gate_sys_v2g_15000.json`,
+  `probe_report_sys_v2g_15000.json` (new, in `gate20/`; outputs, to be
+  committed at the T1.6d gate commit).
+
+## 10. T1.6d 20k Early-Gate-2 (2026-11-08, MISS on SER — continue to 45k)
+
+- **Eval (CPU, trainer untouched; controller-verified on disk):** probe
+  `clean_body 0.912 / degraded_body 0.773`, gaps `+0.487 / +0.348`,
+  swap gap `+0.531`, bar `0.966 / 0.873`; beam eval `degraded SER 0.746
+  / F1 0.390`, `clean SER 0.369 / F1 0.656`, fixes `309.5`, mscz `1.0`.
+- **Ruling — MISS, continue (no escalation, no agy):** Gate 2 needs
+  `SER < 0.48` AND `F1 > 0.22`; F1 clears (`0.390`), SER misses by
+  `+0.27`. The 20k check is spec-optional; the binding verdict is the
+  45k final. Trainer keeps running.
+- **Watch item for 45k:** TF keeps improving (loss `0.54 -> 0.21`,
+  TF degraded body `0.756 -> 0.773`) while beam degraded SER is flat
+  (`0.738 -> 0.746`) and F1 flat (`0.397 -> 0.390`) across 15k-20k.
+  If flat at 45k with F1 in the `0.25-0.45` band, the phase spec itself
+  routes to T2.0-T2.4 rectification + HeatNet rather than more unrectified
+  training — do not launch a blind retread.
+- **Files:** `probe_gate_sys_v2g_20000.json`,
+  `probe_report_sys_v2g_20000.json` (to be committed at the gate commit).
+
+## 11. T1.6d 45k Final (2026-11-08, Gate 2 MISS on SER — gate tripped, agy consulted)
+
+- **Eval (CUDA, trainer had exited; controller re-ran spec assert: FAILS
+  as expected, `AssertionError` exit 1):** degraded beam `SER 0.6325 /
+  F1 0.5235`, clean `SER 0.192 / F1 0.805`, page fixes `252.0`, mscz
+  `1.0`; probe TF `clean_body 0.951 / degraded_body 0.799`, gaps
+  `+0.565 / +0.413`, swap gap `+0.596`, bar `0.966 / 0.899`.
+  Trainer finished normally (`done`, final train TER `0.0442` EOS).
+- **Verdict:** Gate 2 MISS (SER `0.633` vs `< 0.48`; F1 `0.524` clears
+  `> 0.22` by `+0.30` and already clears the Gate 3 F1 bar `> 0.50`).
+  Gate 3 MISS (`SER 0.63 vs < 0.15`, fixes `252 vs <= 50`). Miss is
+  SER-only (insertion-heavy hypotheses on degraded strips).
+- **Trajectory (degraded beam):** 15k `0.738/0.397` → 20k `0.746/0.390`
+  → 45k `0.633/0.524`. Still climbing 20k→45k (`-0.11 SER`, `+0.13 F1`),
+  so not a hard plateau — but the miss pattern matches the spec's
+  unrectified-strip ceiling note. T1.6d stays `[ ]`; no code changes
+  pending (only `data.py` vocab + test comment from the launch incident).
+- **Files:** `probe_gate_sys_v2g.json`, `probe_report_sys_v2g.json`
+  (finals; committed with this log).
+- **agy consult #4 (gate-trip trigger, cooldown OK):** Q = extend
+  unrectified training (A) vs rectify+HeatNet+measure-decode (B) vs
+  beam length/coverage penalty (C), with trajectory + SER-only-miss
+  evidence. Verdict = **B**: grounding solved (`TF 0.80`, `F1 0.524`);
+  SER gap is insertion-driven attention drift on warped strips;
+  45k→90k would overfit (train TER `0.044`); clean unrectified SER
+  `0.19` already misses Gate 3's `< 0.15`. Effect: freeze sys-v2g as
+  the unrectified baseline, route to T2.0–T2.4 per plan. T1.6d stays
+  `[ ]` (a future run may still claim it; the committed code stays).
