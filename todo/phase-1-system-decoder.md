@@ -203,7 +203,7 @@ Update `tmp-train/mvd/train.py` to load both `.png` (clean) and `_d*.jpg` (degra
 
 ---
 
-## `[ ]` Task T1.6a — Fix Pretrained ConvNeXt `LayerScale` (`gamma` → `layer_scale`), Add Spatial `LayerNorm` + DC-Centering, and Add Content-Only `--tok-dropout` (`model.py` + `train.py`)
+## `[x]` Task T1.6a — Fix Pretrained ConvNeXt `LayerScale` (`gamma` → `layer_scale`), Add Spatial `LayerNorm` + DC-Centering, and Add Content-Only `--tok-dropout` (`model.py` + `train.py`)
 
 ### Objective
 Fix the two architectural bugs in `tmp-train/mvd/model.py` discovered by the 5-expert audit and add content-only token dropout + `bar`-only structural weighting in `tmp-train/mvd/train.py`:

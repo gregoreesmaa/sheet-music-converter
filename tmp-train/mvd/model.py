@@ -157,8 +157,8 @@ def _timm_to_tv_pairs():
     timm stage s maps to torchvision features (2*s+1) for blocks and
     (2*s) for the s>0 downsamples; block parts map conv_dw->block.0,
     norm->block.2, mlp.fc1->block.3, mlp.fc2->block.5. timm-only
-    tensors (LayerScale ``gamma``, classifier ``head``) have no
-    counterpart and are skipped by the loader.
+    tensors (LayerScale ``gamma`` -> ``layer_scale``, [C] reshaped to
+    [C, 1, 1] by the loader; only ``head`` tensors are skipped.
     """
     pairs = [('stem.0.weight', '0.0.weight'),
              ('stem.0.bias', '0.0.bias'),
@@ -191,24 +191,34 @@ def _timm_to_tv_pairs():
                       (f'stages.{s}.blocks.{i}.mlp.fc2.weight',
                        f'{2 * s + 1}.{i}.block.5.weight'),
                       (f'stages.{s}.blocks.{i}.mlp.fc2.bias',
-                       f'{2 * s + 1}.{i}.block.5.bias')]
+                       f'{2 * s + 1}.{i}.block.5.bias'),
+                      (f'stages.{s}.blocks.{i}.gamma',
+                       f'{2 * s + 1}.{i}.layer_scale')]
     return pairs
 
 
 def _load_timm_trunk_(features, model_name='convnext_tiny.in12k_ft_in1k'):
     """Copy timm pretrained trunk weights into torchvision features.
 
-    Only same-shape pairs transfer; anything missing or mismatched is
-    skipped. Returns (n_loaded, n_skipped).
+    Same-shape pairs transfer directly; tensors with equal numel but
+    different shape are reshaped (timm 1D gamma -> [C, 1, 1]).
+    Anything missing or still mismatched is skipped.
+    Returns (n_loaded, n_skipped).
     """
     import timm
     src = timm.create_model(model_name, pretrained=True).state_dict()
     own = dict(features.state_dict())
     n_loaded = n_skipped = 0
     for sk, dk in _timm_to_tv_pairs():
-        if sk in src and dk in own and src[sk].shape == own[dk].shape:
-            own[dk] = src[sk].clone()
-            n_loaded += 1
+        if sk in src and dk in own:
+            t = src[sk]
+            if t.shape != own[dk].shape and t.numel() == own[dk].numel():
+                t = t.reshape(own[dk].shape)
+            if t.shape == own[dk].shape:
+                own[dk] = t.clone()
+                n_loaded += 1
+                continue
+            n_skipped += 1
         else:
             n_skipped += 1
     features.load_state_dict(own, strict=True)
@@ -244,6 +254,7 @@ class MvdNet(nn.Module):
         if anisotropic:
             self._apply_anisotropic_stride()
         self.proj = nn.Conv2d(768, d_model, 1)
+        self.mem_norm = nn.LayerNorm(d_model)
 
         layer = nn.TransformerDecoderLayer(
             d_model=d_model, nhead=heads, dim_feedforward=dim_ff,
@@ -278,9 +289,10 @@ class MvdNet(nn.Module):
     def encode(self, images):
         feats = self.encoder(images)          # [B, 768, h, w]
         proj = self.proj(feats)               # [B, d, h, w]
+        proj = proj - proj.mean(dim=(2, 3), keepdim=True)
         b, d, h, w = proj.shape
         pos = _sinusoidal_2d(h, w, d, proj.device)
-        seq = proj.permute(0, 2, 3, 1).reshape(b, h * w, d) + pos.reshape(1, h * w, d)
+        seq = self.mem_norm(proj.permute(0, 2, 3, 1).reshape(b, h * w, d)) + pos.reshape(1, h * w, d)
         return seq
 
     def forward(self, images, tgt_in, mem_mask=None):
@@ -300,7 +312,8 @@ class MvdNet(nn.Module):
         return self.out(h)
 
     def loss(self, images, tgt, sample_p=0.0, mem_mask=None,
-               tok_weight=1.0, weight_ids=()):
+               tok_weight=1.0, weight_ids=(), tok_dropout=0.0,
+               content_ids=()):
         """NLL with optional two-pass scheduled sampling.
 
         sample_p=0 (default) is pure teacher-forcing: input
@@ -314,9 +327,23 @@ class MvdNet(nn.Module):
         tok_weight scales the per-token NLL of ``weight_ids`` (structural
         tokens: barlines + key/time signatures). 1.0 (default) builds no
         weight tensor, keeping the legacy path bitwise identical.
+        tok_dropout replaces each input token belonging to
+        ``content_ids`` with a uniform random real token (never
+        PAD/BOS/EOS) with probability ``tok_dropout``. 0.0 (default)
+        skips entirely, keeping the legacy path bitwise identical.
         """
         bos = torch.full_like(tgt[:, :1], self.bos_id)
         inp = torch.cat([bos, tgt[:, :-1]], dim=1)
+        if tok_dropout > 0.0 and content_ids:
+            cid = torch.tensor(list(content_ids), device=inp.device)
+            is_content = (inp.unsqueeze(-1) == cid).any(-1)
+            drop = (torch.rand(inp.shape, device=inp.device)
+                    < tok_dropout) & is_content
+            inp = torch.where(
+                drop,
+                torch.randint(0, self.vocab - 3, inp.shape,
+                              device=inp.device),
+                inp)
         ce_kw = {}
         if tok_weight != 1.0 and len(weight_ids) > 0:
             w = torch.ones(self.vocab, device=tgt.device)

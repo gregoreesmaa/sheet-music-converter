@@ -122,12 +122,128 @@ def test_pretrained_init_loads_cleanly():
           '+ greedy_kv', tuple(out.shape))
 
 
+def test_timm_trunk_loads_all_178():
+    # T1.6a: all 18 timm LayerScale gamma vectors transfer ([C] -> [C,1,1])
+    # so 178/178 trunk tensors load and nothing stays at the 1e-6 init.
+    from torchvision.models import convnext_tiny
+    feats = convnext_tiny().features
+    n_loaded, n_skipped = model._load_timm_trunk_(feats)
+    assert (n_loaded, n_skipped) == (178, 0), (n_loaded, n_skipped)
+    scales = [p.detach() for n, p in feats.named_parameters()
+              if n.endswith('layer_scale')]
+    assert len(scales) == 18, len(scales)
+    mean_abs = (sum(p.abs().mean().item() for p in scales)
+                / len(scales))
+    assert mean_abs > 1e-3, mean_abs
+    print('PASS trunk load: %d loaded, %d skipped, '
+          'layer_scale mean %.4f' % (n_loaded, n_skipped, mean_abs))
+
+
+def test_encode_has_mem_norm_and_dc_centering():
+    # T1.6a: spatial LayerNorm over d_model, and a per-channel
+    # spatial-DC shift injected after the encoder must vanish from the
+    # memory (no global strip-ID hashing via a DC fingerprint).
+    # Seeded: the +2.5 float32 residual varies with random input
+    # (measured 8.3e-06..1.6e-05 across seeds 0..9), so the test pins RNG.
+    torch.manual_seed(0)
+    net = model.MvdNet(vocab=90, d_model=32, layers=1)
+    assert isinstance(net.mem_norm, torch.nn.LayerNorm), type(net.mem_norm)
+    assert tuple(net.mem_norm.normalized_shape) == (32,)
+    net.eval()
+    img = torch.randn(1, 3, 64, 64)
+    with torch.no_grad():
+        ref = net.encode(img)
+        hook = net.encoder.register_forward_hook(
+            lambda m, i, o: o + 2.5)
+        try:
+            shifted = net.encode(img)
+        finally:
+            hook.remove()
+    # 64x64 input -> h = 64/8, w = 64/16 (anisotropic 8x16 stride).
+    assert ref.shape == shifted.shape == (1, 8 * 4, 32), ref.shape
+    # atol=1e-4: float32 rounding through proj+LayerNorm leaves ~1e-5
+    # residue; without DC-centering the +2.5 shift would surface at O(1),
+    # so 1e-4 still proves the property with 4 orders of margin.
+    assert torch.allclose(ref, shifted, atol=1e-4, rtol=1e-4), \
+        (ref - shifted).abs().max().item()
+    print('PASS encode: mem_norm present, DC-shift invariant')
+
+
+def test_tok_dropout_content_only():
+    # T1.6a: tok_dropout replaces ONLY content-id inputs with uniform
+    # real ids, never BOS/EOS/PAD/bar/voice-*/header tokens; 0.0 is the
+    # bitwise legacy path. Forward is spied to observe the dropped inp.
+    import data as _data
+    import train as _train
+    torch.manual_seed(0)
+    net = model.MvdNet(vocab=len(VOCAB) + 3, d_model=32, layers=1,
+                       heads=4, dim_ff=64)
+    net.eval()
+    V = len(VOCAB)
+    T = _data.TOKEN_TO_ID
+    tgt = torch.tensor([[T['clef-G-2'], T['key+0'], T['time-4-4'],
+                         T['quarter'], T['C'], T['4'], T['bar'],
+                         T['voice-1'], T['rest'], T['dot'],
+                         V + 2, V, V]])
+    img = torch.randn(1, 3, 64, 64)
+    with torch.no_grad():
+        base = net.loss(img, tgt)
+        same = net.loss(img, tgt, tok_dropout=0.0,
+                        content_ids=_train.CONTENT_IDS)
+    assert same == base, (same, base)
+    captured = {}
+    real_forward = net.forward
+
+    def _spy(images, tgt_in, mem_mask=None):
+        captured['inp'] = tgt_in.clone()
+        return real_forward(images, tgt_in, mem_mask)
+
+    net.forward = _spy
+    real_randint = torch.randint
+    torch.randint = (lambda lo, hi, shape, **kw:
+                     torch.full(shape, 7, dtype=torch.long,
+                                device=kw.get('device', 'cpu')))
+    try:
+        with torch.no_grad():
+            dropped = net.loss(img, tgt, tok_dropout=1.0,
+                               content_ids=_train.CONTENT_IDS)
+    finally:
+        torch.randint = real_randint
+        net.forward = real_forward
+    assert dropped != base, 'full content dropout must change the loss'
+    inp = captured['inp']
+    want = torch.cat([torch.full_like(tgt[:, :1], V + 1),
+                      tgt[:, :-1]], 1)
+    cids = set(_train.CONTENT_IDS)
+    changed = 0
+    for g, w in zip(inp[0].tolist(), want[0].tolist()):
+        if w in cids:
+            assert g == 7, (g, w)
+            changed += (w != 7)
+        else:
+            assert g == w, (g, w)
+    assert changed > 0, 'dropout replaced nothing observable'
+    print('PASS tok_dropout: content-only (%d positions), 0.0 legacy exact'
+          % changed)
+
+
 class TestT14Anisotropic(unittest.TestCase):
     def test_anisotropic_encoder_spatial_resolution(self):
         test_anisotropic_encoder_spatial_resolution()
 
     def test_pretrained_init_loads_cleanly(self):
         test_pretrained_init_loads_cleanly()
+
+
+class TestT16a(unittest.TestCase):
+    def test_timm_trunk_loads_all_178(self):
+        test_timm_trunk_loads_all_178()
+
+    def test_encode_has_mem_norm_and_dc_centering(self):
+        test_encode_has_mem_norm_and_dc_centering()
+
+    def test_tok_dropout_content_only(self):
+        test_tok_dropout_content_only()
 
 
 if __name__ == '__main__':
@@ -137,4 +253,7 @@ if __name__ == '__main__':
     test_overfit_one_sample()
     test_anisotropic_encoder_spatial_resolution()
     test_pretrained_init_loads_cleanly()
+    test_timm_trunk_loads_all_178()
+    test_encode_has_mem_norm_and_dc_centering()
+    test_tok_dropout_content_only()
     print('ALL MODEL TESTS PASSED')

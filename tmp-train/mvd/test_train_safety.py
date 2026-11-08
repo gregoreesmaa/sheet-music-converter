@@ -252,5 +252,83 @@ class TestGroundingProbe(unittest.TestCase):
             self.assertIsInstance(v, float)
 
 
+class TestTokWeightIds(unittest.TestCase):
+    def test_struct_weight_ids_bar_only(self):
+        import data
+        self.assertEqual(train.STRUCT_WEIGHT_IDS,
+                         frozenset((data.TOKEN_TO_ID['bar'],)))
+
+    def test_content_ids_composition(self):
+        import data
+        self.assertEqual(len(train.CONTENT_IDS), 7 + 9 + 7 + 3 + 4 + 1)
+        for tok in ('quarter', 'eighth', 'whole', 'C', 'G', '4', '0',
+                    'dot', 'tie-start', 'tie-stop', 'a1', 'a-2', 'rest'):
+            self.assertIn(data.TOKEN_TO_ID[tok], train.CONTENT_IDS, tok)
+        for tok in ('bar', 'voice-1', 'voice-12', 'clef-G-2', 'clef-C-3',
+                    'key+0', 'key-1', 'time-4-4', 'time-3-8', 'chord',
+                    'tuplet-stop', 'bar-rest', 'breve'):
+            self.assertNotIn(data.TOKEN_TO_ID[tok], train.CONTENT_IDS,
+                             tok)
+        for i in train.CONTENT_IDS:
+            self.assertLess(i, len(data.VOCAB))
+            self.assertNotIn(i, (data.PAD_ID, data.BOS_ID, data.EOS_ID))
+
+
+class TestTokDropoutResume(unittest.TestCase):
+    def _write_pair(self, renders, targets):
+        from PIL import Image
+        import data
+        renders.mkdir(parents=True, exist_ok=True)
+        targets.mkdir(parents=True, exist_ok=True)
+        Image.new('RGB', (64, 64), 'white').save(renders / 'ds0001-1.png')
+        toks = list(data.VOCAB[:8])
+        (targets / 'ds0001-1-bekern.txt').write_text(
+            ' '.join(toks) + '\n', encoding='utf-8')
+
+    def _run_train(self, renders, targets, out, extra=()):
+        cmd = ([sys.executable, str(TRAIN_PY),
+                '--renders', str(renders), '--targets', str(targets),
+                '--pages', 'ds0001-1', '--steps', '1', '--eval-every', '1',
+                '--height', '64', '--out', str(out)] + list(extra))
+        return subprocess.run(cmd, capture_output=True, text=True,
+                              timeout=900)
+
+    def test_resume_tok_dropout_mismatch_refused(self):
+        with tempfile.TemporaryDirectory() as d:
+            renders = Path(d) / 'renders'
+            targets = Path(d) / 'targets'
+            out = Path(d) / 'run'
+            self._write_pair(renders, targets)
+            first = self._run_train(renders, targets, out)
+            self.assertEqual(first.returncode, 0, first.stderr[-3000:])
+            meta = json.loads((out / 'meta.json').read_text(
+                encoding='utf-8'))
+            self.assertEqual(meta['tok_dropout'], 0.0)
+            r = self._run_train(renders, targets, out,
+                                ['--resume', '--tok-dropout', '0.2'])
+            self.assertNotEqual(r.returncode, 0,
+                                'resume with changed tok_dropout must fail')
+            combined = (r.stdout or '') + (r.stderr or '')
+            self.assertIn('refusing --resume: config mismatch', combined)
+            self.assertIn("'tok_dropout'", combined)
+
+    def test_resume_tok_dropout_match_proceeds(self):
+        with tempfile.TemporaryDirectory() as d:
+            renders = Path(d) / 'renders'
+            targets = Path(d) / 'targets'
+            out = Path(d) / 'run'
+            self._write_pair(renders, targets)
+            first = self._run_train(renders, targets, out,
+                                    ['--tok-dropout', '0.2'])
+            self.assertEqual(first.returncode, 0, first.stderr[-3000:])
+            meta = json.loads((out / 'meta.json').read_text(
+                encoding='utf-8'))
+            self.assertEqual(meta['tok_dropout'], 0.2)
+            r = self._run_train(renders, targets, out,
+                                ['--resume', '--tok-dropout', '0.2'])
+            self.assertEqual(r.returncode, 0, (r.stdout or '')
+                             + (r.stderr or '')[-3000:])
+
+
 if __name__ == '__main__':
     unittest.main()

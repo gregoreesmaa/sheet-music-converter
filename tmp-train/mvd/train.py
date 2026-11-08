@@ -97,7 +97,7 @@ def filter_pages(pairs, substrings=None, exact_file=None):
 META_KEYS = ('vocab', 'pages', 'height', 'lr', 'seed', 'exclude',
              'shuffle', 'no_amp', 'accum', 'init_from', 'trunk_lr_mult',
              'warmup', 'cosine', 'sample_p', 'pages_file', 'batch_size',
-             'pretrained', 'no_degraded', 'tok_weight')
+             'pretrained', 'no_degraded', 'tok_weight', 'tok_dropout')
 
 # Exact fingerprint enforced on --resume (T0.2): every key here must
 # match meta.json, else the run is refused with a pointer to
@@ -105,7 +105,7 @@ META_KEYS = ('vocab', 'pages', 'height', 'lr', 'seed', 'exclude',
 RESUME_KEYS = ('vocab', 'pages', 'height', 'lr', 'seed', 'exclude',
                'shuffle', 'no_amp', 'accum', 'trunk_lr_mult', 'warmup',
                'cosine', 'sample_p', 'batch_size', 'pretrained',
-               'no_degraded', 'tok_weight')
+               'no_degraded', 'tok_weight', 'tok_dropout')
 
 _LOCK_HELD = []
 
@@ -247,12 +247,17 @@ def build_meta(args, pairs):
         'pretrained': getattr(args, 'pretrained', False),
         'no_degraded': getattr(args, 'no_degraded', False),
         'tok_weight': getattr(args, 'tok_weight', 1.0),
+        'tok_dropout': getattr(args, 'tok_dropout', 0.0),
     }
 
 
-STRUCT_WEIGHT_IDS = tuple(
-    data.TOKEN_TO_ID[t] for t in data.VOCAB
-    if t == 'bar' or t.startswith('key') or t.startswith('time-'))
+STRUCT_WEIGHT_IDS = frozenset((data.TOKEN_TO_ID['bar'],))
+CONTENT_IDS = tuple(sorted(
+    data.TOKEN_TO_ID[tok] for tok in
+    # data.py canonical content sets (private _STEPS etc.; no public
+    # STEPS/OCTAVES/... aliases exist, so they are referenced here):
+    set(data._STEPS) | set(data._OCTAVES) | set(data._ALTERS)
+    | set(data._DURATIONS) | set(data._MARKS) | {'rest'}))
 
 
 def tok_class(tok):
@@ -422,10 +427,13 @@ def collate(batch, height):
 
 def build_optimizer(net, lr, trunk_mult=1.0, warmup=0, cosine=False,
                     total_updates=1):
-    """Two-group AdamW + optional warmup/cosine schedule.
+    """Four-group AdamW (trunk/dec x decay/plain) + warmup/cosine.
 
-    Trunk group (``encoder.*``, ``proj.*``) runs at ``lr * trunk_mult``;
-    decoder group at ``lr``. The LambdaLR schedule counts OPTIMIZER
+    Trunk groups (``encoder.*``, ``proj.*``) run at ``lr * trunk_mult``;
+    decoder groups at ``lr``. ``plain`` groups hold 1D params, biases,
+    ``layer_scale`` and ``norm.weight`` at ``weight_decay=0.0`` (T1.6a);
+    ``decay`` groups keep the legacy 0.01. The LambdaLR schedule counts
+    OPTIMIZER
     updates (post-accum flushes): linear warmup over ``warmup`` updates,
     then optional cosine decay to ~0 over ``total_updates``. Defaults
     (mult 1.0, no warmup, no cosine) reproduce the legacy single-LR run.
@@ -437,15 +445,31 @@ def build_optimizer(net, lr, trunk_mult=1.0, warmup=0, cosine=False,
     weights-only behavior, with a note). ``ckpt-*.pt`` stays
     weights-only so inference loading never changes.
     """
-    trunk_params = [p for n, p in net.named_parameters()
-                    if n.startswith(('encoder.', 'proj.'))]
-    dec_params = [p for n, p in net.named_parameters()
-                  if not n.startswith(('encoder.', 'proj.'))]
-    assert trunk_params and dec_params, 'param-group split is empty'
-    assert (len(trunk_params) + len(dec_params)
-            == len(list(net.parameters()))), 'param overlap/leak'
-    opt = torch.optim.AdamW([{'params': trunk_params, 'lr': lr},
-                             {'params': dec_params, 'lr': lr}])
+    def _no_decay(name, p):
+        """1D tensors, biases, LayerScale and norm weights skip decay."""
+        return (p.ndim <= 1 or name.endswith('layer_scale')
+                or name.endswith('bias') or name.endswith('norm.weight'))
+
+    splits = {'trunk_decay': [], 'trunk_plain': [],
+              'dec_decay': [], 'dec_plain': []}
+    for _n, _p in net.named_parameters():
+        if not _p.requires_grad:
+            continue
+        _trunk = _n.startswith(('encoder.', 'proj.'))
+        _key = 'trunk_' if _trunk else 'dec_'
+        _key += 'plain' if _no_decay(_n, _p) else 'decay'
+        splits[_key].append(_p)
+    grouped = [(splits['trunk_decay'], trunk_mult, 0.01),
+               (splits['dec_decay'], 1.0, 0.01),
+               (splits['trunk_plain'], trunk_mult, 0.0),
+               (splits['dec_plain'], 1.0, 0.0)]
+    grouped = [(ps, m, w) for ps, m, w in grouped if ps]
+    assert splits['trunk_decay'] and splits['dec_decay'], \
+        'param-group split is empty'
+    assert (sum(len(v) for v in splits.values())
+            == sum(1 for _ in net.parameters())), 'param overlap/leak'
+    opt = torch.optim.AdamW([{'params': ps, 'lr': lr, 'weight_decay': w}
+                             for ps, _, w in grouped])
     if warmup <= 0 and not cosine:
         return opt, None
 
@@ -462,7 +486,7 @@ def build_optimizer(net, lr, trunk_mult=1.0, warmup=0, cosine=False,
         return mult_fn
 
     sched = torch.optim.lr_scheduler.LambdaLR(
-        opt, [make_mult(trunk_mult), make_mult(1.0)])
+        opt, [make_mult(m) for _, m, _ in grouped])
     return opt, sched
 
 
@@ -578,10 +602,16 @@ def main():
                          'phase; recorded in meta.json and enforced '
                          'on --resume.')
     ap.add_argument('--tok-weight', type=float, default=1.0,
-                    help='per-token NLL multiplier for structural tokens '
-                         '(barlines + key/time signatures). 1.0 = legacy '
+                    help='per-token NLL multiplier for the bar token '
+                         '(bar-only since T1.6a). 1.0 = legacy '
                          'unweighted. Recorded in meta.json and enforced '
                          'on --resume.')
+    ap.add_argument('--tok-dropout', type=float, default=0.0,
+                    help='content-token input dropout probability (0.0 = '
+                         'off, legacy). Replaces content-token inputs '
+                         '(steps, octaves, durations, marks, rest) with '
+                         'uniform random real tokens. Recorded in meta.json '
+                         'and enforced on --resume.')
     args = ap.parse_args()
 
     torch.manual_seed(args.seed)
@@ -715,7 +745,9 @@ def main():
         with torch.amp.autocast('cuda', enabled=amp):
             loss = net.loss(imgs, tgt, sample_p=args.sample_p,
                             mem_mask=key_mask, tok_weight=args.tok_weight,
-                            weight_ids=STRUCT_WEIGHT_IDS) / K
+                            weight_ids=STRUCT_WEIGHT_IDS,
+                            tok_dropout=args.tok_dropout,
+                            content_ids=CONTENT_IDS) / K
         scaler.scale(loss).backward()
         pending += 1
         if pending >= K:

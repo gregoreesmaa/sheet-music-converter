@@ -568,7 +568,7 @@ All numbers below are measured on disk, never projected.
 
 ## 4. Next Up (Simpler-LLM Scoped Execution Queue)
 
-1. **`T1.6a` (`todo/phase-1-system-decoder.md` — Immediate):**
+1. **`T1.6a` DONE 2026-11-08 (`todo/phase-1-system-decoder.md` — Immediate):**
    - Fix `tmp-train/mvd/build_gate20_sys_dev.py` so top/bottom system crops
      use tight `±2.5*sp` staff bounds and `[x0, x1]` horizontal bounds
      matching `build_sys_data.py` (`350 <= h <= 700 px`), and render +
@@ -608,3 +608,39 @@ All numbers below are measured on disk, never projected.
      export ONNX into Rust `converter/` CLI (`T4.2`), and pass **Gate 6**
      (`strict-F1 >= 0.995`, `OMR-NED < 0.02`, `0` median fixes/page, 10×
      lower error rate than Sheetly).
+
+## 5. T1.6a Execution Log (2026-11-08, VERIFIED 17/17 OK, exit 0)
+
+- **Code (subagent-built, controller-verified):** `tmp-train/mvd/model.py`
+  (`gamma -> layer_scale` pairs, numel-match reshape loader, `mem_norm`,
+  spatial DC-centering, content-only `tok_dropout`), `tmp-train/mvd/train.py`
+  (`STRUCT_WEIGHT_IDS` bar-only, 31-id `CONTENT_IDS`, `--tok-dropout` +
+  `RESUME_KEYS`/`meta.json`, 4-group AdamW with 1D/bias/`layer_scale` at
+  `weight_decay=0.0`), `tmp-train/mvd/test_model.py` (`TestT16a`, 3 tests),
+  `tmp-train/mvd/test_train_safety.py` (`TestTokWeightIds`, `TestTokDropoutResume`).
+- **Verification (spec command, controller re-ran independently):**
+  `.\.venv\Scripts\python.exe -m unittest discover -s tmp-train/mvd -p "test_*.py" -v`
+  → `Ran 17 tests OK`, exit `0`. Trunk load `178 loaded / 0 skipped`,
+  `layer_scale` mean `1.7153` (was `1e-6`); DC-shift invariant; tok-dropout
+  content-only (5 positions), `0.0` legacy exact; resume refusal on
+  `tok_dropout` mismatch.
+- **Controller fix inside T1.6a (test-only, no production change):** my
+  re-run failed the new DC-invariance test at `1.26e-05` vs `atol=1e-5`
+  while the subagent's run passed — unseeded `torch.randn` + tolerance
+  sitting mid-distribution. Seed sweep (`seeds 0..9`) measured residuals
+  `8.3e-06..1.6e-05`. Root cause confirmed (float32 rounding through
+  `proj`+`LayerNorm`, not a code bug: `1e-5` scale vs the injected `2.5`
+  shift). Fix: `torch.manual_seed(0)` + `atol/rtol=1e-4` (still 4 orders
+  below the shift signal). Full suite re-ran green after the fix.
+- **Notes:** (a) progress.md `section 4` items 1-3 blurbs are ROTATED
+  relative to `todo/phase-*.md` (item 1 describes crop/quartet work, item 2
+  the model fixes). The phase files govern: next is **T1.6b**
+  tight-crop parity + probe per `todo/phase-1-system-decoder.md`.
+  (b) `tmp-train/mvd/test_schedule.py` `__main__`-only assertion (2 groups)
+  is stale vs the mandated 4-group optimizer; spec discover is unaffected
+  (0 tests from that file). Owner follow-up, not a T1.6a blocker.
+  (c) Pre-existing untracked files left untouched: `gate20/probe_report_*.json`
+  (prior window), `tmp-train/mvd-sysdata-full/`, `tmp-train/mvd/eval_sys_gate.py`.
+  (d) Commit `560d77b` swept pre-staged `hw-synth/.hf-cache` deletions;
+  user directed keep + proceed (commit is local-only, no remote).
+- **Seal:** `gate_manifest.json` SHA-256 `68a0b070277bda6b2e8fd89565fa8dc3952ac1fb29e25e5403c3d78bc4ed18eb` verified after the change.
