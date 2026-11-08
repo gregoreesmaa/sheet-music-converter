@@ -832,3 +832,26 @@ All numbers below are measured on disk, never projected.
   convention, slugs from bundle `manifest.json`); competitor scores
   from `benchmark-results.json` (manifest holds only slugs + p1 counts);
   multi-page pieces stage page 1 only with `p1_measures`.
+
+## 13. T2.1 Execution Log (2026-11-08, VERIFIED green + red, 40/40 suite OK)
+
+- **Code (subagent, controller-verified):** new `tmp-train/mvd/rectify.py`
+  (218 lines; per-column piecewise-linear backward warp through 5 line
+  control points/staff, bilinear resample, out-of-page -> 255, inactive
+  64-row slots forced white, `W_out = round(W_in*10/median_sp)`,
+  `[1,H,W]` reference channel) + new `tmp-train/mvd/test_rectify.py`
+  (278 lines, 11 tests: 2-staff + 4-staff + scalar + rejection).
+- **Green (spec command, controller re-ran):** 11/11 OK exit 0; worst
+  line residual `0.17px` (budget `0.5`), E4 `-0.20`, F4 `+0.05`,
+  inactive slots 0 non-white px, ref channel exact, widths exact.
+- **Red (controller probe, TDD sensitivity):** same fixture without
+  rectification deviates `28.95px` from straight grid (58x the `0.5px`
+  tolerance) — an identity implementation necessarily fails.
+- **Suite:** `discover` 40/40 OK (29 prior + 11 new), exit 0.
+- **Deviations:** E4/F4 dots at different columns (same-column r=6 dots
+  contaminate centroids); r=3px dots (fat dots straddle the staff/gap
+  scale kink); F4 measured in narrowed dot-only window. All documented
+  in the test docstring; interior-line accuracy unaffected.
+- **Note for T2.2:** phase spec cites `MvdNet(vocab=113, ...)` — stale
+  (vocab now 133 after T1.6d `_SQ_ADD`); T2.2 must use live
+  `len(data.VOCAB)+3`.

@@ -34,7 +34,7 @@ Currently the 31-piece Sheetly benchmark inputs and page-1 ground-truth cuts res
 
 ---
 
-## `[ ]` Task T2.1 — Build Canonical 4-Slot Staff-Line Rectifier (`tmp-train/mvd/rectify.py`)
+## `[x]` Task T2.1 — Build Canonical 4-Slot Staff-Line Rectifier (`tmp-train/mvd/rectify.py`)
 
 ### Objective
 Eliminate perspective warp, page curl, `±10°` rotation, and **multi-staff vertical/horizontal scale crush** by dewarping each system strip onto a **fixed 4-staff canonical canvas (`H = 256`, `target_sp = 10.0 px`)**:
