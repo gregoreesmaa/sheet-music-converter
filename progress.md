@@ -681,3 +681,41 @@ All numbers below are measured on disk, never projected.
   inverse-reprojection via `*_degraded_params.json` is future work.
 - **Seal:** `gate_manifest.json` SHA-256 unchanged (verified before the
   subagent run, in the assert re-run, and after); `test_pages_touched=0`.
+
+## 7. T1.6c Execution Log (2026-11-08, VERIFIED: spec assert exit 0)
+
+- **Data (subagent-built, controller-verified):** 70 non-excluded 4-part
+  quartet `.mscx` staged from `mscx-5000/OpenScore-StringQuartets`, 69
+  rendered usable via score-render MuseScore backend at 300 dpi
+  (`2481x3507`, `"renderer": "musescore"` in all records) into
+  `data-gen/score-corpus/sq-renders/` (3144 pages; `sq8940236` skipped
+  downstream — PNGs rendered but MusicXML export failed, no ground truth).
+  `build_sys_data.py` UNMODIFIED — sq-only run into
+  `tmp-train/mvd-sq-sysdata/` + copy-merge with recombined manifest.
+- **Manifest (`tmp-train/mvd-sysdata-full/manifest.json`):** clean `19063`
+  (`7189 ds*` byte-untouched + `11874 sq*`), degraded `57189`
+  (`21567 + 35622`), `sq_clean 11874` (bar `800`), `sq_degraded 35622`
+  (bar `2400`), `max_tokens 512`, `p50 291 / p95 476 / min 21`,
+  `gate20_leaked 0`. Spec assert re-ran green (`11874 >= 800`, `leak 0`).
+- **Validity & coverage:** `11874/11874` sq targets bekern-decode clean
+  (builder's strict per-system gate — failures are deleted, presence in
+  manifest implies validity), tokens `[21, 512]`; `clef-C-3` in
+  `11671/11874` (controller counted full corpus; subagent sampled
+  `197/200`). No `MuseScore4` lingered; `QT_QPA_PLATFORM` never set.
+- **Exclusion enforced first:** `exclusion.json` (5 sq page stems,
+  3 scores) + `mscx-5000-test-works.txt` (UTF-16, 24 sq works) read before
+  any render; 26 scores skipped whole; rendered stems vs excluded union =
+  empty; committed `sq-stage-exclusion-report.json` as audit record.
+- **Deviations:** neural staff fallback unusable (`rownet .onnx.data`
+  ACL-unreadable, pre-existing) → used pre-existing in-repo
+  `data-gen/symbox-extract` crate (already tracked, unmodified; MIT/Apache,
+  permissive deps) to generate `sq-symbox/` from SVG twins, validated
+  bit-exact vs committed big500 boxes. Rendered 69 (not 50) scores for
+  margin; per-page `.svg` twins left in place (builder ignores them).
+  `test-works.txt` is UTF-16 — future readers must decode accordingly.
+- **Commit policy:** `~14 GB` new pixels stay on disk, git-ignored
+  (`.gitignore` extended: `mvd-sq-sysdata/`, `mvd-sysdata-full/`,
+  `sq-renders/`, `sq-symbox/`, `sq-stage-in/`), same precedent as T1.2
+  pilot; corpus is regenerable from committed script + report.
+- **Seal:** `gate20/**` existing files unmodified (controller verified
+  SHA in T1.6b; builder ran read-only against gate refs).

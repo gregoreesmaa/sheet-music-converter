@@ -18,5 +18,10 @@ tmp-train/mvd-runs/
 tmp-train/mvd-data/
 tmp-train/mvd-data-regen/
 tmp-train/mvd-sysdata/
+tmp-train/mvd-sq-sysdata/
+tmp-train/mvd-sysdata-full/
+data-gen/score-corpus/sq-renders/
+data-gen/score-corpus/sq-symbox/
+data-gen/score-corpus/sq-stage-in/
 tmp-train/det-data/*.png
 tmp-train/det-data/*.jpg

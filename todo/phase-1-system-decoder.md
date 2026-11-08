@@ -307,7 +307,7 @@ Fix the two evaluation bugs discovered in the 5-expert audit:
 
 ---
 
-## `[ ]` Task T1.6c — Add Non-Excluded 4-Staff String Quartet (`sq*`) Systems to Training Corpus (`tmp-train/mvd/build_sys_data.py`)
+## `[x]` Task T1.6c — Add Non-Excluded 4-Staff String Quartet (`sq*`) Systems to Training Corpus (`tmp-train/mvd/build_sys_data.py`)
 
 ### Objective
 50% of `gate20/sys-dev` (`13/26` systems) and 8 of the 31 Sheetly benchmark pieces are **4-staff String Quartets / Chorales (`sq*`, with alto clef `clef-C-3`)**, whereas `big500` has **0** 4-staff pieces (`100%` 2–3 staff Lieder `ds*`). Add non-excluded 4-staff String Quartet systems from `data-gen/score-corpus/mscx-5000/OpenScore-StringQuartets` to `tmp-train/mvd-sysdata-full` so the model learns 4-staff layouts and `clef-C-3`.
