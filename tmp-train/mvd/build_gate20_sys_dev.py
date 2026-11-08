@@ -10,13 +10,14 @@ scored dev page:
   ``assembly-serialize system-breaks`` on the score's ground-truth
   ``.musicxml`` (rendered page N == musicxml page N; notation-free
   trailing pages yield zero spans and are skipped),
-* crops the matching system strips from
+* crops tight per-system strips from
   ``gate20/clean/<id>.png`` and ``gate20/degraded/<id>_degraded.jpg``
-  into ``sys-dev/clean/`` + ``sys-dev/degraded/`` (neural staff-aware
-  bands from the shared rownet_v2 detector via build_sys_data import,
-  same fractions on both images so clean/degraded stay correspondent
-  by construction; equal-slice fallback per page when grouping is
-  ambiguous, recorded in ``slice_fallback_pages``),
+  into ``sys-dev/clean/`` + ``sys-dev/degraded/`` (tight staff boxes
+  ``[x1-1.5sp, y1-2.5sp, x2+1.5sp, y2+2.5sp]`` from the shared rownet_v2
+  detector via build_sys_data import, same fractions as
+  build_sys_data.emit_system; degraded via degraded-page detection else
+  scaled clean box; trailing-empty-span pages pair k-1 visual systems;
+  no equal-slice fallback -- ambiguous pages are skipped and recorded),
 * emits ground-truth ``<id>-s<sys_idx>-bekern.txt`` (via
   ``bekern --measures``) and decoded ``<id>-s<sys_idx>-ref-notes.json``
   (via ``bekern-decode``) into ``sys-dev/refs/``,
@@ -39,9 +40,11 @@ import sys
 import tempfile
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import build_sys_data as bsd
 from build_sys_data import (  # shared rownet_v2 weights/preprocessing/grouping, no drift
     MERGE_PX,
     NEURAL_THRESHOLD,
+    PAD_H_SPACES,
     PAD_V_SPACES,
     content_check,
     group_page,
@@ -88,6 +91,53 @@ def gate_open(path, mode='rb'):
             raise RuntimeError('REFUSED test-probe contact: %s (matches %s)' % (path, tid))
     _opened_gate_inputs.append(path)
     return open(path, mode)
+
+
+def ensure_weights_readable():
+    """Point bsd.WEIGHTS at readable bytes, repairing nothing on disk.
+
+    Environment repair (2026-11-08): the committed
+    ``rownet_v2.onnx`` + ``rownet_v2.onnx.data`` working files are
+    ACL-unreadable in this checkout (open/read/icacls/takeown all
+    ``Access denied``; CreateFileW reports error 5 under every share
+    mode, both checkouts, both v2/v3). The blob bytes are intact in git
+    (tracked since T0.1). When the working file cannot be opened, extract
+    the identical ``HEAD:`` blob bytes to a temp sibling copy of the
+    readable ``.onnx`` (relative external-data resolution keeps working)
+    and rebind ``bsd.WEIGHTS`` so the shared rownet_v2 detector runs
+    bit-identically. Verifies the extracted size against
+    ``git cat-file -s``. Returns the temp dir (None on the healthy path).
+    """
+    try:
+        with open(bsd.WEIGHTS, 'rb') as f:
+            f.read(1)
+        with open(bsd.WEIGHTS + '.data', 'rb') as f:
+            f.read(1)
+        return None
+    except OSError:
+        pass
+    import shutil
+    rel = os.path.relpath(bsd.WEIGHTS, REPO_ROOT).replace(os.sep, '/')
+    blob = subprocess.run(['git', 'show', 'HEAD:' + rel + '.data'],
+                          capture_output=True, cwd=REPO_ROOT)
+    size = subprocess.run(['git', 'cat-file', '-s', 'HEAD:' + rel + '.data'],
+                          capture_output=True, text=True, cwd=REPO_ROOT)
+    if blob.returncode != 0 or not blob.stdout or size.returncode != 0:
+        raise RuntimeError('rownet weights unreadable and git-blob '
+                           'extract failed for ' + rel + '.data')
+    if len(blob.stdout) != int(size.stdout.strip()):
+        raise RuntimeError('rownet weights blob size mismatch')
+    tmpdir = tempfile.mkdtemp(prefix='rownet_weights_')
+    shutil.copy(bsd.WEIGHTS, os.path.join(tmpdir, os.path.basename(bsd.WEIGHTS)))
+    with open(os.path.join(tmpdir, os.path.basename(bsd.WEIGHTS) + '.data'),
+              'wb') as f:
+        f.write(blob.stdout)
+    import atexit
+    atexit.register(shutil.rmtree, tmpdir, True)
+    bsd.WEIGHTS = os.path.join(tmpdir, os.path.basename(bsd.WEIGHTS))
+    print('weights repair: materialized %s bytes from git blob HEAD:%s.data'
+          % (len(blob.stdout), rel), flush=True)
+    return tmpdir
 
 
 def run_system_breaks(xml_path):
@@ -183,75 +233,128 @@ def crop_has_no_peaks(clean_crop_path):
     return len(merged) == 0
 
 
-def staff_aware_fracs(clean_path, xml_path, spans):
-    """Return [(frac_top, frac_bot)] x k=len(spans) from staff bands, or None.
+def tight_group_boxes(page_path, xml_path, spans):
+    """Return (boxes, kept_spans, dropped_span, (w, h)) or None.
 
     Runs the shared rownet_v2 detector (same weights/preprocessing as
-    build_sys_data.py) on the clean dev page, then groups staff rows via
-    the shared group_page (exact-fit regular chunks, else k-1 largest
+    build_sys_data.py) on a dev page, then groups staff rows via the
+    shared group_page (exact-fit regular chunks, else k-1 largest
     inter-staff gaps with the separation-margin skip rule plus content
-    check), then a uniqueness-gated content search as a last resort
-    before fallback. Each band is padded by PAD_V_SPACES staff-spaces;
-    interior cuts sit at midpoints of the inter-band gaps and extremes pin
-    to the page edges so no pixels are lost or double-covered. Returns None
-    when detection fails or every grouping path is ambiguous (caller falls
-    back to equal slices for that page).
+    check), then a uniqueness-gated content search as a last resort.
+    Each emitted box is the tight staff box
+    ``[x1 - 1.5*space, y1 - 2.5*space, x2 + 1.5*space, y2 + 2.5*space]``
+    clamped to image bounds -- the same fractions as
+    build_sys_data.emit_system, so no full-page-width crop and no
+    y=0/H-page pins.
+
+    Trailing-empty-span rule: when k-span grouping is ambiguous but the
+    first k-1 spans group cleanly (sq8438915-5: 2 visual systems vs 3 XML
+    spans, trailing empty measure 80), pair the k-1 visual groups with
+    spans[:-1] and report spans[-1] as dropped. Returns None when every
+    grouping path is ambiguous (the caller skips the page; there is no
+    equal-slice fallback, which would reintroduce full-bleed crops).
     """
     k = len(spans)
     try:
-        staves, space = neural_detect_staves(clean_path)
+        staves, space = neural_detect_staves(page_path)
     except (OSError, ValueError):
         return None
-    groups = None
     try:
         staves_per_part, active = parse_parts(xml_path)
+    except Exception:
+        return None
+    try:
         groups = group_page(staves, space, spans, staves_per_part, active)
         if groups is None:
-            groups = content_unique_groups(staves, spans, staves_per_part, active)
+            groups = content_unique_groups(staves, spans, staves_per_part,
+                                           active)
     except Exception:
         groups = None
-    if groups is None or len(groups) != k or any(len(g) == 0 for g in groups):
-        return None
+    kept, dropped = spans, None
+    if not (groups is not None and len(groups) == k
+            and all(len(g) > 0 for g in groups)):
+        if k < 2:
+            return None
+        try:
+            groups = group_page(staves, space, spans[:-1], staves_per_part,
+                                active)
+            if groups is None:
+                groups = content_unique_groups(staves, spans[:-1],
+                                               staves_per_part, active)
+        except Exception:
+            groups = None
+        if not (groups is not None and len(groups) == k - 1
+                and all(len(g) > 0 for g in groups)):
+            return None
+        kept, dropped = spans[:-1], spans[-1]
     from PIL import Image
-    with gate_open(clean_path, 'rb') as f:
+    with gate_open(page_path, 'rb') as f:
         with Image.open(f) as img:
             img.load()
-            h = img.size[1]
-    bands = []
+            w, h = img.size
+    boxes = []
     for g in groups:
-        y1 = min(s['y1'] for s in g) - PAD_V_SPACES * space
-        y2 = max(s['y2'] for s in g) + PAD_V_SPACES * space
-        bands.append([y1, y2])
-    bounds = [0.0]
-    for i in range(k - 1):
-        bounds.append((bands[i][1] + bands[i + 1][0]) / 2.0)
-    bounds.append(float(h))
-    fracs = []
-    for i in range(k):
-        top = max(0.0, min(bounds[i] / h, 1.0))
-        bot = max(0.0, min(bounds[i + 1] / h, 1.0))
-        if bot <= top:
+        x1 = max(0.0, min(s['x1'] for s in g) - PAD_H_SPACES * space)
+        y1 = max(0.0, min(s['y1'] for s in g) - PAD_V_SPACES * space)
+        x2 = min(float(w), max(s['x2'] for s in g) + PAD_H_SPACES * space)
+        y2 = min(float(h), max(s['y2'] for s in g) + PAD_V_SPACES * space)
+        if not (x2 > x1 and y2 > y1):
             return None
-        fracs.append((top, bot))
-    return fracs
+        boxes.append([int(round(x1)), int(round(y1)),
+                      int(round(x2)), int(round(y2))])
+    return boxes, kept, dropped, (w, h)
 
 
-def crop_strip(src_path, dst_path, frac_top, frac_bot):
-    """Crop strip [frac_top, frac_bot) x full width; tmp+rename for safety."""
+def degraded_page_boxes(degr_path, xml_path, kept_spans, clean_size,
+                        clean_boxes):
+    """Return (boxes, source) with tight boxes in degraded-page pixels.
+
+    Prefers detecting staves on the degraded page itself under the same
+    grouping contract (so rotated/padded capture borders are excluded,
+    never a full-page-width crop); when detection/grouping is ambiguous
+    there, scales the clean tight boxes by the dimension ratio and clamps
+    (``source='scaled'``). Never pins to y=0/H or x=0/W.
+    """
+    det = tight_group_boxes(degr_path, xml_path, kept_spans)
+    if det is not None:
+        boxes, _kept2, dropped2, _size = det
+        if dropped2 is None and len(boxes) == len(kept_spans):
+            return boxes, 'detected'
+    cw, ch = clean_size
+    from PIL import Image
+    with gate_open(degr_path, 'rb') as f:
+        with Image.open(f) as img:
+            img.load()
+            dw, dh = img.size
+    sx, sy = dw / cw, dh / ch
+    boxes = []
+    for b in clean_boxes:
+        x1 = max(0, min(int(round(b[0] * sx)), dw - 1))
+        y1 = max(0, min(int(round(b[1] * sy)), dh - 1))
+        x2 = max(x1 + 1, min(int(round(b[2] * sx)), dw))
+        y2 = max(y1 + 1, min(int(round(b[3] * sy)), dh))
+        boxes.append([x1, y1, x2, y2])
+    return boxes, 'scaled'
+
+
+def crop_box(src_path, dst_path, box):
+    """Crop exact pixel box [x1, y1, x2, y2]; tmp+rename for safety."""
     from PIL import Image
     with gate_open(src_path, 'rb') as f:
         with Image.open(f) as img:
             img.load()
             w, h = img.size
-            y1 = max(0, min(int(round(frac_top * h)), h - 1))
-            y2 = max(y1 + 1, min(int(round(frac_bot * h)), h))
-            crop = img.crop((0, y1, w, y2))
-            box = [0, y1, w, y2]
+            x1 = max(0, min(int(box[0]), w - 1))
+            y1 = max(0, min(int(box[1]), h - 1))
+            x2 = max(x1 + 1, min(int(box[2]), w))
+            y2 = max(y1 + 1, min(int(box[3]), h))
+            crop = img.crop((x1, y1, x2, y2))
+            used = [x1, y1, x2, y2]
     tmp_dst = dst_path + '.tmp'
     fmt = 'PNG' if dst_path.lower().endswith('.png') else 'JPEG'
     crop.save(tmp_dst, format=fmt)
     os.replace(tmp_dst, dst_path)
-    return {'width': w, 'height': h, 'crop_box': box}
+    return {'width': w, 'height': h, 'crop_box': used}
 
 
 def main():
@@ -269,6 +372,7 @@ def main():
             return 1
     dev_pages = [p for p in pages if p['split'] in DEV_SPLITS]
     print('dev pages: %d, sealed test pages (untouched): %d' % (len(dev_pages), len(TEST_IDS)))
+    ensure_weights_readable()
 
     for d in (CLEAN_OUT, DEGRADED_OUT, REFS_OUT):
         os.makedirs(d, exist_ok=True)
@@ -312,27 +416,35 @@ def main():
             skipped_pages.append([pid, 'no-system-spans-on-page'])
             continue
         spans.sort(key=lambda s: s['system_idx'])
-        k = len(spans)
-        fracs = staff_aware_fracs(clean_path, xml_path, spans)
-        if fracs is None:
-            fracs = [(i / k, (i + 1) / k) for i in range(k)]
-            slice_fallback_pages.append(pid)
-            print('page %s: staff bands ambiguous/undetected; equal-slice fallback' % pid,
+        got = tight_group_boxes(clean_path, xml_path, spans)
+        if got is None:
+            skipped_pages.append([pid, 'tight-grouping-ambiguous; '
+                                     'no full-bleed fallback'])
+            print('page %s: tight grouping ambiguous/undetected; page skipped' % pid,
                   flush=True)
-        for i, span in enumerate(spans):
+            continue
+        clean_boxes, kept_spans, dropped, clean_size = got
+        if dropped is not None:
+            skipped_systems.append([
+                '%s-s%d' % (pid, dropped['system_idx']),
+                '%d..%d: trailing span without visual group (tight k-1 pairing)'
+                % (dropped['start_measure'], dropped['end_measure'])])
+        degr_boxes, degr_source = degraded_page_boxes(
+            degr_path, xml_path, kept_spans, clean_size, clean_boxes)
+        for span, cbox, dbox in zip(kept_spans, clean_boxes, degr_boxes):
             sys_stem = '%s-s%d' % (pid, span['system_idx'])
             try:
                 tokens, _notes = emit_system_refs(xml_path, span, sys_stem)
-                clean_info = crop_strip(clean_path,
-                                        os.path.join(CLEAN_OUT, sys_stem + '.png'),
-                                        fracs[i][0], fracs[i][1])
+                clean_info = crop_box(clean_path,
+                                      os.path.join(CLEAN_OUT, sys_stem + '.png'),
+                                      cbox)
                 if crop_has_no_peaks(os.path.join(CLEAN_OUT, sys_stem + '.png')):
                     raise RuntimeError('empty crop: no staff peaks '
                                        '(visual/spans mismatch on page)')
                 degr_ext = os.path.splitext(degr_path)[1].lower()
-                degr_info = crop_strip(degr_path,
-                                       os.path.join(DEGRADED_OUT, sys_stem + degr_ext),
-                                       fracs[i][0], fracs[i][1])
+                degr_info = crop_box(degr_path,
+                                     os.path.join(DEGRADED_OUT, sys_stem + degr_ext),
+                                     dbox)
             except (RuntimeError, OSError, ValueError) as e:
                 for p in (os.path.join(CLEAN_OUT, sys_stem + '.png'),
                           os.path.join(DEGRADED_OUT, sys_stem + '.jpg'),
@@ -355,8 +467,10 @@ def main():
                 'ref_notes': 'refs/%s-ref-notes.json' % sys_stem,
                 'clean_box': clean_info['crop_box'],
                 'degraded_box': degr_info['crop_box'],
+                'degraded_box_source': degr_source,
             })
-        print('page %s: %d/%d systems ok' % (pid, sum(1 for s in systems if s['id'] == pid), k),
+        print('page %s: %d/%d systems ok' % (pid, sum(1 for s in systems if s['id'] == pid),
+                                             len(kept_spans)),
               flush=True)
 
     token_counts.sort()
@@ -366,11 +480,12 @@ def main():
         'split': 'dev-probe only; test-probe SEALED and untouched',
         'builder': 'tmp-train/mvd/build_gate20_sys_dev.py',
         'gate_manifest_sha256': sha256_file(MANIFEST_PATH),
-        'crop': ('neural staff-aware bands (rownet_v2 + group_page via '
+        'crop': ('tight per-system staff boxes (rownet_v2 + group_page via '
                  'build_sys_data import; uniqueness-gated content search last '
-                 'resort; 2.5-space pad, midpoint cuts, extremes pinned); '
-                 'equal-slice fallback per page; same fractions on clean and '
-                 'degraded'),
+                 'resort; [x1-1.5sp, y1-2.5sp, x2+1.5sp, y2+2.5sp] clamped, '
+                 'same fractions as build_sys_data.emit_system); degraded via '
+                 'degraded-page detection else scaled clean box; trailing '
+                 'empty-span k-1 pairing; no full-bleed fallback'),
         'slice_fallback_pages': sorted(slice_fallback_pages),
         'n_pages': len(set(s['id'] for s in systems)),
         'n_systems': len(systems),

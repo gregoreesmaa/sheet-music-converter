@@ -269,7 +269,7 @@ Fix the two architectural bugs in `tmp-train/mvd/model.py` discovered by the 5-e
 
 ---
 
-## `[ ]` Task T1.6b — Fix `gate20/sys-dev` Tight-Crop Parity (`build_gate20_sys_dev.py`) & Commit Domain-Separated `probe_gate_acc.py`
+## `[x]` Task T1.6b — Fix `gate20/sys-dev` Tight-Crop Parity (`build_gate20_sys_dev.py`) & Commit Domain-Separated `probe_gate_acc.py`
 
 ### Objective
 Fix the two evaluation bugs discovered in the 5-expert audit:

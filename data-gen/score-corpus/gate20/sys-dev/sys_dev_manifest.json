@@ -4,10 +4,8 @@
   "split": "dev-probe only; test-probe SEALED and untouched",
   "builder": "tmp-train/mvd/build_gate20_sys_dev.py",
   "gate_manifest_sha256": "68a0b070277bda6b2e8fd89565fa8dc3952ac1fb29e25e5403c3d78bc4ed18eb",
-  "crop": "neural staff-aware bands (rownet_v2 + group_page via build_sys_data import; uniqueness-gated content search last resort; 2.5-space pad, midpoint cuts, extremes pinned); equal-slice fallback per page; same fractions on clean and degraded",
-  "slice_fallback_pages": [
-    "sq8438915-5"
-  ],
+  "crop": "tight per-system staff boxes (rownet_v2 + group_page via build_sys_data import; uniqueness-gated content search last resort; [x1-1.5sp, y1-2.5sp, x2+1.5sp, y2+2.5sp] clamped, same fractions as build_sys_data.emit_system); degraded via degraded-page detection else scaled clean box; trailing empty-span k-1 pairing; no full-bleed fallback",
+  "slice_fallback_pages": [],
   "n_pages": 6,
   "n_systems": 26,
   "test_pages_touched": 0,
@@ -27,17 +25,18 @@
       "bekern": "refs/ds0091-3-s0-bekern.txt",
       "ref_notes": "refs/ds0091-3-s0-ref-notes.json",
       "clean_box": [
-        0,
-        0,
-        2399,
-        756
+        104,
+        208,
+        2276,
+        655
       ],
       "degraded_box": [
-        0,
-        0,
-        1843,
-        567
-      ]
+        80,
+        156,
+        1749,
+        491
+      ],
+      "degraded_box_source": "scaled"
     },
     {
       "id": "ds0091-3",
@@ -51,17 +50,18 @@
       "bekern": "refs/ds0091-3-s1-bekern.txt",
       "ref_notes": "refs/ds0091-3-s1-ref-notes.json",
       "clean_box": [
-        0,
-        756,
-        2399,
-        1433
+        104,
+        857,
+        2276,
+        1332
       ],
       "degraded_box": [
-        0,
-        567,
-        1843,
-        1074
-      ]
+        80,
+        642,
+        1749,
+        998
+      ],
+      "degraded_box_source": "scaled"
     },
     {
       "id": "ds0091-3",
@@ -75,17 +75,18 @@
       "bekern": "refs/ds0091-3-s2-bekern.txt",
       "ref_notes": "refs/ds0091-3-s2-ref-notes.json",
       "clean_box": [
-        0,
-        1433,
-        2399,
-        2181
+        104,
+        1534,
+        2276,
+        2080
       ],
       "degraded_box": [
-        0,
-        1074,
-        1843,
-        1635
-      ]
+        80,
+        1150,
+        1749,
+        1559
+      ],
+      "degraded_box_source": "scaled"
     },
     {
       "id": "ds0091-3",
@@ -99,17 +100,18 @@
       "bekern": "refs/ds0091-3-s3-bekern.txt",
       "ref_notes": "refs/ds0091-3-s3-ref-notes.json",
       "clean_box": [
-        0,
-        2181,
-        2399,
-        2999
+        104,
+        2282,
+        2276,
+        2791
       ],
       "degraded_box": [
-        0,
-        1635,
-        1843,
-        2248
-      ]
+        80,
+        1711,
+        1749,
+        2092
+      ],
+      "degraded_box_source": "scaled"
     },
     {
       "id": "ds0091-5",
@@ -123,17 +125,18 @@
       "bekern": "refs/ds0091-5-s0-bekern.txt",
       "ref_notes": "refs/ds0091-5-s0-ref-notes.json",
       "clean_box": [
-        0,
-        0,
-        2399,
-        811
+        104,
+        208,
+        2276,
+        771
       ],
       "degraded_box": [
-        0,
-        0,
-        1585,
-        512
-      ]
+        69,
+        131,
+        1504,
+        487
+      ],
+      "degraded_box_source": "scaled"
     },
     {
       "id": "ds0091-5",
@@ -147,17 +150,18 @@
       "bekern": "refs/ds0091-5-s1-bekern.txt",
       "ref_notes": "refs/ds0091-5-s1-ref-notes.json",
       "clean_box": [
-        0,
-        811,
-        2399,
-        1418
+        104,
+        851,
+        2276,
+        1378
       ],
       "degraded_box": [
-        0,
-        512,
-        1585,
-        895
-      ]
+        69,
+        537,
+        1504,
+        870
+      ],
+      "degraded_box_source": "scaled"
     },
     {
       "id": "ds0091-5",
@@ -171,17 +175,18 @@
       "bekern": "refs/ds0091-5-s2-bekern.txt",
       "ref_notes": "refs/ds0091-5-s2-ref-notes.json",
       "clean_box": [
-        0,
-        1418,
-        2399,
-        1940
+        104,
+        1458,
+        2276,
+        1899
       ],
       "degraded_box": [
-        0,
-        895,
-        1585,
-        1224
-      ]
+        69,
+        920,
+        1504,
+        1199
+      ],
+      "degraded_box_source": "scaled"
     },
     {
       "id": "ds0091-5",
@@ -195,17 +200,18 @@
       "bekern": "refs/ds0091-5-s3-bekern.txt",
       "ref_notes": "refs/ds0091-5-s3-ref-notes.json",
       "clean_box": [
-        0,
-        1940,
-        2399,
-        2320
+        104,
+        1980,
+        2276,
+        2279
       ],
       "degraded_box": [
-        0,
-        1224,
-        1585,
-        1464
-      ]
+        69,
+        1250,
+        1504,
+        1439
+      ],
+      "degraded_box_source": "scaled"
     },
     {
       "id": "ds0091-5",
@@ -219,17 +225,18 @@
       "bekern": "refs/ds0091-5-s4-bekern.txt",
       "ref_notes": "refs/ds0091-5-s4-ref-notes.json",
       "clean_box": [
-        0,
-        2320,
-        2399,
-        2999
+        104,
+        2360,
+        2276,
+        2791
       ],
       "degraded_box": [
-        0,
-        1464,
-        1585,
-        1893
-      ]
+        69,
+        1490,
+        1504,
+        1762
+      ],
+      "degraded_box_source": "scaled"
     },
     {
       "id": "ds0324-7",
@@ -243,17 +250,18 @@
       "bekern": "refs/ds0324-7-s0-bekern.txt",
       "ref_notes": "refs/ds0324-7-s0-ref-notes.json",
       "clean_box": [
-        0,
-        0,
-        2550,
-        850
+        73,
+        192,
+        2456,
+        751
       ],
       "degraded_box": [
-        0,
-        0,
-        1778,
-        584
-      ]
+        51,
+        132,
+        1712,
+        516
+      ],
+      "degraded_box_source": "scaled"
     },
     {
       "id": "ds0324-7",
@@ -267,17 +275,18 @@
       "bekern": "refs/ds0324-7-s1-bekern.txt",
       "ref_notes": "refs/ds0324-7-s1-ref-notes.json",
       "clean_box": [
-        0,
-        850,
-        2550,
-        1545
+        73,
+        949,
+        2456,
+        1446
       ],
       "degraded_box": [
-        0,
-        584,
-        1778,
-        1061
-      ]
+        51,
+        652,
+        1712,
+        993
+      ],
+      "degraded_box_source": "scaled"
     },
     {
       "id": "ds0324-7",
@@ -291,17 +300,18 @@
       "bekern": "refs/ds0324-7-s2-bekern.txt",
       "ref_notes": "refs/ds0324-7-s2-ref-notes.json",
       "clean_box": [
-        0,
-        1545,
-        2550,
-        2308
+        73,
+        1644,
+        2456,
+        2209
       ],
       "degraded_box": [
-        0,
-        1061,
-        1778,
-        1585
-      ]
+        51,
+        1129,
+        1712,
+        1517
+      ],
+      "degraded_box_source": "scaled"
     },
     {
       "id": "ds0324-7",
@@ -315,17 +325,18 @@
       "bekern": "refs/ds0324-7-s3-bekern.txt",
       "ref_notes": "refs/ds0324-7-s3-ref-notes.json",
       "clean_box": [
-        0,
-        2308,
-        2550,
-        3300
+        73,
+        2407,
+        2456,
+        2990
       ],
       "degraded_box": [
-        0,
-        1585,
-        1778,
-        2266
-      ]
+        51,
+        1653,
+        1712,
+        2053
+      ],
+      "degraded_box_source": "scaled"
     },
     {
       "id": "sq7070319-1",
@@ -339,17 +350,18 @@
       "bekern": "refs/sq7070319-1-s0-bekern.txt",
       "ref_notes": "refs/sq7070319-1-s0-ref-notes.json",
       "clean_box": [
-        0,
-        0,
-        2481,
-        1020
+        100,
+        502,
+        2381,
+        993
       ],
       "degraded_box": [
-        0,
-        0,
-        2896,
-        1099
-      ]
+        117,
+        541,
+        2779,
+        1070
+      ],
+      "degraded_box_source": "scaled"
     },
     {
       "id": "sq7070319-1",
@@ -363,17 +375,18 @@
       "bekern": "refs/sq7070319-1-s1-bekern.txt",
       "ref_notes": "refs/sq7070319-1-s1-ref-notes.json",
       "clean_box": [
-        0,
-        1020,
-        2481,
-        1560
+        89,
+        1046,
+        2381,
+        1534
       ],
       "degraded_box": [
-        0,
-        1099,
-        2896,
-        1681
-      ]
+        104,
+        1127,
+        2779,
+        1653
+      ],
+      "degraded_box_source": "scaled"
     },
     {
       "id": "sq7070319-1",
@@ -387,17 +400,18 @@
       "bekern": "refs/sq7070319-1-s2-bekern.txt",
       "ref_notes": "refs/sq7070319-1-s2-ref-notes.json",
       "clean_box": [
-        0,
-        1560,
-        2481,
-        2122
+        89,
+        1586,
+        2381,
+        2096
       ],
       "degraded_box": [
-        0,
-        1681,
-        2896,
-        2287
-      ]
+        104,
+        1709,
+        2779,
+        2259
+      ],
+      "degraded_box_source": "scaled"
     },
     {
       "id": "sq7070319-1",
@@ -411,17 +425,18 @@
       "bekern": "refs/sq7070319-1-s3-bekern.txt",
       "ref_notes": "refs/sq7070319-1-s3-ref-notes.json",
       "clean_box": [
-        0,
-        2122,
-        2481,
-        2666
+        89,
+        2148,
+        2381,
+        2640
       ],
       "degraded_box": [
-        0,
-        2287,
-        2896,
-        2873
-      ]
+        104,
+        2315,
+        2779,
+        2845
+      ],
+      "degraded_box_source": "scaled"
     },
     {
       "id": "sq7070319-1",
@@ -435,17 +450,18 @@
       "bekern": "refs/sq7070319-1-s4-bekern.txt",
       "ref_notes": "refs/sq7070319-1-s4-ref-notes.json",
       "clean_box": [
-        0,
-        2666,
-        2481,
-        3507
+        89,
+        2692,
+        2381,
+        3170
       ],
       "degraded_box": [
-        0,
-        2873,
-        2896,
-        3779
-      ]
+        104,
+        2901,
+        2779,
+        3416
+      ],
+      "degraded_box_source": "scaled"
     },
     {
       "id": "sq7070781-3",
@@ -459,17 +475,18 @@
       "bekern": "refs/sq7070781-3-s0-bekern.txt",
       "ref_notes": "refs/sq7070781-3-s0-ref-notes.json",
       "clean_box": [
-        0,
-        0,
-        2481,
-        726
+        149,
+        246,
+        2321,
+        692
       ],
       "degraded_box": [
-        0,
-        0,
-        2602,
-        730
-      ]
+        156,
+        247,
+        2434,
+        696
+      ],
+      "degraded_box_source": "scaled"
     },
     {
       "id": "sq7070781-3",
@@ -483,17 +500,18 @@
       "bekern": "refs/sq7070781-3-s1-bekern.txt",
       "ref_notes": "refs/sq7070781-3-s1-ref-notes.json",
       "clean_box": [
-        0,
-        726,
-        2481,
-        1250
+        149,
+        760,
+        2321,
+        1216
       ],
       "degraded_box": [
-        0,
-        730,
-        2602,
-        1256
-      ]
+        156,
+        764,
+        2434,
+        1223
+      ],
+      "degraded_box_source": "scaled"
     },
     {
       "id": "sq7070781-3",
@@ -507,17 +525,18 @@
       "bekern": "refs/sq7070781-3-s2-bekern.txt",
       "ref_notes": "refs/sq7070781-3-s2-ref-notes.json",
       "clean_box": [
-        0,
-        1250,
-        2481,
-        1746
+        149,
+        1283,
+        2321,
+        1713
       ],
       "degraded_box": [
-        0,
-        1256,
-        2602,
-        1756
-      ]
+        156,
+        1290,
+        2434,
+        1722
+      ],
+      "degraded_box_source": "scaled"
     },
     {
       "id": "sq7070781-3",
@@ -531,17 +550,18 @@
       "bekern": "refs/sq7070781-3-s3-bekern.txt",
       "ref_notes": "refs/sq7070781-3-s3-ref-notes.json",
       "clean_box": [
-        0,
-        1746,
-        2481,
-        2228
+        149,
+        1780,
+        2321,
+        2194
       ],
       "degraded_box": [
-        0,
-        1756,
-        2602,
-        2240
-      ]
+        156,
+        1790,
+        2434,
+        2206
+      ],
+      "degraded_box_source": "scaled"
     },
     {
       "id": "sq7070781-3",
@@ -555,17 +575,18 @@
       "bekern": "refs/sq7070781-3-s4-bekern.txt",
       "ref_notes": "refs/sq7070781-3-s4-ref-notes.json",
       "clean_box": [
-        0,
-        2228,
-        2481,
-        2696
+        149,
+        2262,
+        2321,
+        2662
       ],
       "degraded_box": [
-        0,
-        2240,
-        2602,
-        2710
-      ]
+        156,
+        2274,
+        2434,
+        2676
+      ],
+      "degraded_box_source": "scaled"
     },
     {
       "id": "sq7070781-3",
@@ -579,17 +600,18 @@
       "bekern": "refs/sq7070781-3-s5-bekern.txt",
       "ref_notes": "refs/sq7070781-3-s5-ref-notes.json",
       "clean_box": [
-        0,
-        2696,
-        2481,
-        3507
+        149,
+        2729,
+        2321,
+        3171
       ],
       "degraded_box": [
-        0,
-        2710,
-        2602,
-        3526
-      ]
+        156,
+        2744,
+        2434,
+        3188
+      ],
+      "degraded_box_source": "scaled"
     },
     {
       "id": "sq8438915-5",
@@ -603,17 +625,18 @@
       "bekern": "refs/sq8438915-5-s0-bekern.txt",
       "ref_notes": "refs/sq8438915-5-s0-ref-notes.json",
       "clean_box": [
-        0,
-        0,
-        2481,
-        1169
+        146,
+        280,
+        2322,
+        974
       ],
       "degraded_box": [
-        0,
-        0,
-        1470,
-        714
-      ]
+        87,
+        171,
+        1376,
+        595
+      ],
+      "degraded_box_source": "scaled"
     },
     {
       "id": "sq8438915-5",
@@ -627,17 +650,18 @@
       "bekern": "refs/sq8438915-5-s1-bekern.txt",
       "ref_notes": "refs/sq8438915-5-s1-ref-notes.json",
       "clean_box": [
-        0,
-        1169,
-        2481,
-        2338
+        146,
+        1254,
+        2322,
+        1948
       ],
       "degraded_box": [
-        0,
-        714,
-        1470,
-        1428
-      ]
+        87,
+        766,
+        1376,
+        1190
+      ],
+      "degraded_box_source": "scaled"
     }
   ],
   "skipped_pages": [
@@ -669,7 +693,7 @@
   "skipped_systems": [
     [
       "sq8438915-5-s2",
-      "80..80: empty crop: no staff peaks (visual/spans mismatch on page)"
+      "80..80: trailing span without visual group (tight k-1 pairing)"
     ]
   ]
 }

@@ -644,3 +644,40 @@ All numbers below are measured on disk, never projected.
   (d) Commit `560d77b` swept pre-staged `hw-synth/.hf-cache` deletions;
   user directed keep + proceed (commit is local-only, no remote).
 - **Seal:** `gate_manifest.json` SHA-256 `68a0b070277bda6b2e8fd89565fa8dc3952ac1fb29e25e5403c3d78bc4ed18eb` verified after the change.
+
+## 6. T1.6b Execution Log (2026-11-08, VERIFIED: builder exit 0, asserts pass, probe bit-identical, suite OK)
+
+- **Code (subagent-built, controller-verified):**
+  `tmp-train/mvd/build_gate20_sys_dev.py` (`tight_group_boxes()` replaces
+  `staff_aware_fracs`: `[x1-1.5*sp, y1-2.5*sp, x2+1.5*sp, y2+2.5*sp]`
+  clamped, same fractions as `build_sys_data`; `degraded_page_boxes()`
+  detection-first else dimension-ratio-scaled clean box with
+  `degraded_box_source` recorded; `crop_box()` exact pixel box +
+  tmp+rename; trailing-empty-span k-1 rule; ambiguous pages skipped),
+  new `tmp-train/mvd/probe_gate_acc.py` (4 inputs/system via TESTED
+  `train.tf_top1_by_class`, `train.WHITE` blank, next-system resized swap,
+  domain-separated report, `--legacy-no-mem-norm` gated strict=False +
+  pre-T1.6a encode patch), new `tmp-train/mvd/test_probe_gate_acc.py`
+  (12 smoke tests, no ckpt/GPU).
+- **Verification (spec commands, controller re-ran ALL fresh):**
+  builder exit `0` (`26/26` systems, all 6 pages ok); asserts pass
+  (`n_systems=26`, `test_pages_touched=0`, `max_clean_h=694 <= 850`,
+  down from `1169`); probe exit `0` with bit-identical headline numbers
+  (`clean_body_acc=0.793`, `gap=+0.493`, `swap_gap=+0.287`,
+  `degraded_body_acc=0.515`, `gap=+0.215`, `bar 0.940/0.691`);
+  `unittest discover` OK exit `0` (29 tests).
+- **Tight-crop baseline meaning:** same `sys-v2f-A/ckpt-30000.pt`
+  (legacy encode path) now scores `clean_body 0.674 -> 0.793` and gap
+  `+0.178 -> +0.493` purely from fixing eval crops. Recorded in
+  `data-gen/score-corpus/gate20/probe_gate_v2fA_tight.json`.
+- **Accepted deviations:** (a) `ensure_weights_readable()` materializes
+  the git-blob bytes of ACL-unreadable `rownet_v2.onnx.data` (899776 B,
+  size-checked) to a system-temp dir with `atexit` cleanup; no shared code
+  changed, verified no repo pollution. Underlying broken ACLs on both
+  `.onnx.data` files remain an environment issue for the owner.
+  (b) All 12 degraded pages get `'scaled'` boxes: `rownet_v2` fires 0 peaks
+  on phone-photo pages (clean-trained detector domain gap); spec-allowed
+  path, grounding confirmed by `degraded_body_gap=+0.215`. Exact
+  inverse-reprojection via `*_degraded_params.json` is future work.
+- **Seal:** `gate_manifest.json` SHA-256 unchanged (verified before the
+  subagent run, in the assert re-run, and after); `test_pages_touched=0`.
