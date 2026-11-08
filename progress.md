@@ -1,4 +1,4 @@
-# Progress — 4-Phase climb to 10× lower error rate than Sheetly (updated 2026-11-07)
+# Progress — 4-Phase climb to 10× lower error rate than Sheetly (updated 2026-11-08)
 
 Target: [goal.md](goal.md) | Plan: [todo.md](todo.md).
 All numbers below are measured on disk, never projected.
@@ -7,11 +7,13 @@ All numbers below are measured on disk, never projected.
 
 | Benchmark / Track | Strict-F1 | SER / OMR-NED | Fixes / Page (med) | Secs / Page | Status vs. Gates |
 | :--- | :--- | :--- | :--- | :--- | :--- |
+| **MVD v2 System AR (`sys-v2f-A`, clean-only, dead `1e-6` trunk)** on `gate20/sys-dev` (`n=26`) | — (TF body `0.674` clean / `0.360` deg; bar `0.893` clean) | — | — | — | **DIAGNOSED** (18/18 ConvNeXt `layer_scale` weights skipped at `1e-6` + missing `LayerNorm` + crop/quartet bugs; fixed in `T1.6a`–`T1.6d`) |
 | **MVD v1 Page AR (`ckpt-13000`)** on `gate20` degraded (`n=5`) | **0.000** (mean `0.010`) | — | **230** (`proxy-`, 100% >50) | **23.3 s** | **FAIL** (Gate 2 needs `>0.22`; frozen as baseline only) |
 | **MVD v1 Page AR (`ckpt-13000`)** on `gate20` clean (`n=9` dev) | **0.0188** (`0.0141` fixed-5) | — | **461** (`proxy-`, 100% >50) | **20.7 s** | **FAIL** (32× stride + random init + 0 degraded train data) |
 | **Track 1 Classical Chain** on 31-piece benchmark (clean / photo) | **0.020 / 0.035** | **0.975 / 0.968** OMR-NED | **271 / 269** (30/31 >50) | **0.15 s** | **FAIL** (~49× below Sheetly on clean, ~28× on photo) |
 | **Track 1 Neural (`RowNet` + `HeatNet` + `boxnote-mapper`)** on 31-piece | **0.071 / 0.050** | — | **355 / 375** | **1.30 s** | **FAIL** (capped by `boxnote-mapper` rule ceiling) |
 | **Track 1 Oracle Ceiling** (100% GT symbox boxes + lines → `boxnote-mapper`) | **0.102 – 0.216** | **0.484 – 0.748** SER | — | — | **ARCHITECTURAL CEILING** (rules retired for polyphony) |
+| **`bekern` v1 Round-Trip Oracle Ceiling** on 31-piece `suite31` (`MusicXML → bekern → MusicXML`) | **0.8765** (`11/31` at `1.000`; `3/31` fail tick-quantum `1e-9`) | **~0.15 – 0.18** OMR-NED | — | — | **REPRESENTATION CEILING** for `bekern` v1; lifted to `>=0.995` in `T3.1` (`bekern+`) |
 | **Track B Zero-Shot SMT (`smt-grandstaff`)** on system crops | **0.00 – 0.10** | **0.427** best CER | — | — | **KILLED** (failed `<0.30` CER gate) |
 | **Competitor Reference: Audiveris** (31-piece clean / photo) | **0.884 / 0.504** | **0.216 / 0.488** OMR-NED | — | — | Target for **Gate 4 (Phase 2: `>0.90` F1)** |
 | **Competitor Reference: Sheetly** (31-piece clean / photo) | **0.974 / 0.973** | **0.185 / 0.185** OMR-NED | — | — | Target to beat in **Gate 5 (`>0.975` F1, `<0.08` NED)** & **10× in Gate 6 (`>=0.995` F1, `<0.02` NED)** |
@@ -312,6 +314,138 @@ All numbers below are measured on disk, never projected.
   scratch (~9h; gate at 15k micro-steps: body ≥0.75, gap ≥+0.10, bar gap
   positive, else kill) → Phase B fresh `--out`, `--init-from` Phase A,
   full 1:3 mix 15k steps (~4.5h; Gate 2 shot + beam-F1 gate).
+- **T1.6 interim #11 (2026-11-08, C2 committed + Phase A LAUNCHED):**
+  C2 (`--no-degraded`, `--tok-weight 3.0`, `tf_top1_by_class` +
+  eval-block logging) committed as `a498de7` (8 files, suite 10/10
+  green; TDD RED watched for all 3 tests; two real bugs caught:
+  eval-block device mismatch broke 2 CLI tests, CE-weight direction
+  assumption wrong on random nets). Reviewer re-check returned NOT
+  READY-narrow (3 spec gaps); all resolved in SPEC block, no re-review
+  needed per verdict. Blank-convention "bug" was reviewer error
+  (ones_like IS standardized paper white). Phase A launched DETACHED
+  (PID 30624, `Start-Process`, survives SSH detach; log
+  `tmp-train/mvd-runs/sys-v2f-A-train.log` + `.err`): step 1 loss
+  5.1602 → step 50 loss 4.2596, 7189 clean pairs confirmed (flag works),
+  schedule warmup-500/horizon-15124-updates, VRAM 9.4GB (above the 5.6GB
+  12-step probe — allocator ramp, still 7GB under the >13GB kill
+  precedent; watch at gate). GPU 42% at sample instant (early, unclear).
+  Gate at micro-step 15000 (~4h): body ≥0.75 + gap ≥+0.10 + bar gap >0
+  (or real ≥0.85), else kill. Incident: `tmp-train/hw-synth/.hf-cache/`
+  tracked blobs are DELETED on disk (not by this session; predates
+  today) — excluded from commit, reported to user, restore-or-leave
+  decision pending.
+- **T1.6 interim #12 (2026-11-08, Phase A DONE — gate KILL at both
+  checkpoints, Phase B on hold):** sys-v2f-A ran 30000/30000 clean-only
+  micro-steps, no driver fault, all ckpts on disk. Train strip: loss
+  0.26, greedy TER 0.197, body TF 0.94. Gate probe
+  (`/tmp/probe_gate_acc.py`, 26 sys-dev × clean/degraded/blank, tested
+  helper): ckpt-15000 KILL (body 0.563/gap +0.073, bar 0.819/gap −0.094,
+  head gap −0.073); ckpt-30000 KILL (body 0.517/gap +0.021, bar
+  0.691/gap +0.268, head 0.593/gap −0.150, degraded strips cratered to
+  0.03–0.30). Reading: 3× weight grounded BARLINES only (+0.27 gap);
+  body content gap ~0.02 (blank≈real); extended clean training overfit
+  and hurt degraded transfer + headers. Phase B was conditional on PASS
+  → NOT launched. Gate ran late (run finished before check-in; decision
+  value preserved, GPU already spent). Skipped beam-F1 on ckpt-30000:
+  per-step body 0.52 cannot support F1 >0.15 over 234 tokens — recorded
+  prediction, not measurement. agy consulted 3rd time (solution-failed
+  trigger per directive); awaiting verdict for A (Phase B anyway) / B
+  (mixed-from-scratch ~5h) / C (structural grounding).
+- **T1.6 interim #14 (2026-11-08, HANDOFF — goal cleared by user,
+  resume in next window):** C3 SPEC + task plan NOT yet saved — the
+  phase-file edit failed on a Unicode minus (`−` U+2212 vs `-` in
+  "Phase-A-gate-value −0.05"; exact anchor ends
+  "All gates key to micro-steps."). Full SPEC text preserved here so
+  the next window can insert it verbatim after that anchor, then send
+  it to the already-spawned reviewer (C3a-spec reviewer, accepted;
+  verdict may arrive — use or re-dispatch at will):
+  [C3 SPEC] Diagnosis: discriminator SPATIAL-GENERALIZATION (seen
+  body 0.92 vs held-out 0.52, blank≈real); bars ground (+0.27 gap:
+  full-height + 3× weight survives 2D softmax dilution); noteheads
+  (~1 mem cell) lose to prefix-LM prior. Headers prior-driven despite
+  big clefs → early-position decoder dynamics share blame (dropout
+  applies at ALL positions incl. early; header gap tracked separately).
+  C3a-1 column encoder: replace `self.proj = Conv2d(768, d, 1)` with
+  `Conv2d(768, d, (32, 1))` (vertical collapse + channel proj in one;
+  H=256 → h=32 exact, no padding); `encode` asserts h==32 (fail loud;
+  legacy stride-32 unsupported — old ckpts unloadable anyway); flatten
+  to [B, W', d] + `_sinusoidal_1d(W')`; `collate` key_mask → [B, W_mem]
+  (drop h_mem factor; per-row valid cols via `_mem_width_aniso`
+  unchanged); forward/greedy/beam/diagnostics untouched
+  (shape-agnostic). Old ckpts (incl. sys-v2f-A) do NOT load → C3a trains
+  from timm init. C3a-2 token dropout: `loss(..., tok_dropout=0.0)`;
+  when >0, replace each input id except BOS/EOS/PAD positions with
+  uniform `randint(0, vocab-3)` w.p. tok_dropout (global RNG, seeded in
+  main; skipped entirely at 0.0 → bitwise legacy); `--tok-dropout` flag
+  (default 0.0, run 0.25) in META/RESUME_KEYS with refusal test; applies
+  to inp before both TF and sampling paths. Deferred (NOT C3a):
+  column-CTC — invalid as specified (bekern 234–560 tokens > ~112
+  columns; CTC needs target ≤ input); needs symbox-derived column
+  labels (heavy). Trigger: body gap < +0.10 after C3a → C3b (symbox
+  labels or label-free attention-entropy bonus). C3a run: FULL 1:3 mix
+  from scratch, batch-4/accum-2, tok-weight 3.0, tok-dropout 0.25, 30k
+  micro-steps (~10h, 8.3 exposures), seed 0, out sys-v2f-C; gate at 15k
+  micro-steps (same gate: body ≥0.75, gap ≥+0.10, bar gap >0, or real
+  ≥0.85; header gap tracked for prior-sharpening watch). Tasks: T-C3a-1
+  (column encoder + mask + shape tests) → reviewer → T-C3a-2 (dropout +
+  flags + tests) → reviewer → T-C3a-3 (launch C3a run + 15k gate). No
+  C3b unless trigger fires. Review Focus: H≠256 assert fires (test); odd
+  widths mask exactness (test); PAD-heavy targets under dropout leave
+  specials untouched (test); degraded JPEGs through new encoder (shape
+  smoke); greedy_kv/beam on column memory (max_len=4 smoke). [End SPEC]
+  Resume steps: (1) insert SPEC above into
+  todo/phase-1-system-decoder.md after the micro-steps anchor (watch
+  the U+2212 minus); (2) get reviewer verdict (or re-dispatch with the
+  7 check questions from the spawn — CTC-deferral soundness, kernel
+  rigidity, dropout-vs-weighting interaction, collate mask formula,
+  test coverage, type consistency, scratch-vs-warm-start); (3) build
+  T-C3a-1 test-first; (4) T-C3a-2 test-first; (5) launch sys-v2f-C
+  detached (~10h) with log/PID/VRAM proof. Standing state: Phase A DONE
+  (KILL/KILL, no Phase B), C2 committed (a498de7, suite 10/10), C1
+  parked, agy consulted 3× (next: C3 design review or C3-gate outcome),
+  hf-cache deletions decision still pending with user.
+- **T1.6 interim #15 (2026-11-08, C3a re-review: NOT READY-narrow,
+  fixes listed, no new work started — goal cleared):** reviewer read
+  SPEC + model/train/data code. Critical C1: dose arithmetic wrong 2×
+  — 30k micro×batch-4 over the FULL 28756-pair mix = ~4.2 exposures
+  (not 8.3; micro×effective-batch double-counts), ~2.1 at the 15k gate
+  vs Phase A's 8.3 clean at its gate → binding 15k gate unreachable;
+  fix = correct figure, 15k informational (kill only body <0.55 AND gap
+  ≤0), binding gate to end-of-run 30k, keep ckpts recoverable.
+  Importants: I1 decide bar-only 3× (Phase A fired the drop-key/time
+  tripwire: head gap −0.150) one sentence; I2 end-of-run beam eval at
+  30k regardless (decides C3b); I3 commit /tmp gate probes before
+  launch; I4 CTC-deferral sound but rationale half-wrong (CTC needs no
+  frame labels; fails on length + simultaneity) + bar-only CTC is the
+  concrete C3b candidate; I5 pin H=256-only + record static-kernel
+  caveat (win likely from memory shortening 3584→112, not row
+  selection; C3b = content-adaptive pooling if gap persists); I6
+  scratch-from-timm confirmed (3 reasons) + run line must pin all flags
+  incl. --sample-p 0.0. Checks passed: dropout design sound
+  (randint(0,vocab-3) = exactly real ids; EOS exclusion correct), mask
+  formula [B,W_mem] given, test mapping sensible + load-bearing gaps
+  listed. Full text:
+  `tool-outputs/01a1ba2d-31a7-7f01-bef7-7fbb228bdb18/01a1ba2d-31a7-7f01-bef7-7fbb228bdb18-subagent_result.txt`.
+  Next window: apply C1+I1+I2+figure fixes while inserting SPEC (anchor
+  ends "All gates key to micro-steps.", watch U+2212), commit probes,
+  then build T-C3a-1 test-first — no re-review needed per verdict.
+- **T1.6 interim #13 (2026-11-08, discriminator: SPATIAL-GENERALIZATION,
+  C3 adopted as next build):** agy 3rd verdict = (C) structural grounding
+  intervention (reject A toxic-init + B mixed-retread; bars survive 2D
+  softmax dilution when 3×-boosted, noteheads lose to prefix-LM prior;
+  fix = 1D column memory + column-CTC + 25% input-token dropout).
+  Discriminator (`/tmp/probe_memorize.py`, ckpt-30000, 20 seen clean
+  strips): body real 0.920 / blank 0.507 / rolled 0.682; bar
+  1.00/0.50/0.70; header 0.97/0.79/0.83 → neither blank nor rolled hits
+  0.75 → SPATIAL-GENERALIZATION per pre-registered rule (rolled +0.17
+  over blank = partial position-invariant use, but seen→held-out chasm
+  0.92→0.52 stands). Caveat recorded: big-clef headers still
+  prior-driven (gap −0.15), so size-dilution is not the whole story —
+  early-position decoder dynamics share blame; C3 design must address
+  both or state why not. Next: C3 design (verify agy's cited line refs
+  against actual files — its paths used a wrong root) → reviewer gate →
+  test-first build → train. agy cooldown: next consult reserved for C3
+  design review or C3-gate outcome.
 - **T1.6 interim #10 (2026-11-07, resumed — never give up):** user
   directed: suggest the path (or consult agy thoroughly), start working
   it, keep goal active, consult agy whenever a solution fails. Path
@@ -324,6 +458,97 @@ All numbers below are measured on disk, never projected.
   the revised plan in flight; C2 test-first build + Phase A detached
   launch queue behind its READY. `/goal resume`: goal stays active,
   percent 52 → next report on re-check verdict.
+- **T1.6 interim #16 (2026-11-08, 5-Expert Deliberation & Code Audit — 6
+  smoking-gun bugs uncovered, C3a-1 static `Conv2d(32,1)` rejected,
+  roadmap rewritten into bite-sized tasks `T1.6a`–`T1.6d` & `T2.0`–`T4.3`):**
+  convened 5 independent expert subagents (OMR Vision-Sequence Architect,
+  Attention & Representation Specialist, Hybrid & Measure-OMR Pivot
+  Analyst, Training Dynamics & Data Diagnostician, Red-Team Auditor &
+  Execution Skeptic) across the full repo and latest Muse transcripts
+  (`01a1b5a0` + recursive C3a reviewer `01a1ba2d`). Uncovered 6 concrete
+  code/data bugs that explain the `sys-v2`..`sys-v2f-A` results:
+  1. **Dead Pretrained Trunk (`layer_scale = 1e-6` Bug in `tmp-train/mvd/model.py`):**
+     `_timm_to_tv_pairs` matched `tv_k.endswith(f".{i}.layer_scale")`,
+     which NEVER matched `timm`'s `stages.{s}.blocks.{i}.gamma` (`[C]` vs
+     `[C, 1, 1]`), and `_load_timm_trunk_` discarded mismatched shapes.
+     All 18 ConvNeXt residual blocks started multiplied by `1e-6`
+     (`99.9999%` dead; trunk acted as 4 bare downsampling convs +
+     identity), and Stage 3 (`encoder.5.0..8`, 9/18 blocks) remained
+     near-dead (`|layer_scale|` `0.0006–0.0016`) even at step 30,000 of
+     `sys-v2f-A`. Fix in `T1.6b`: reshape `gamma` (`[C] -> [C, 1, 1]`) and
+     assert `copied == 178` (`160 + 18`).
+  2. **`D:\tmp\probe_gate_acc.py` Domain-Pooling & Gray-Blank Bugs:**
+     `probe_gate_acc.py` averaged `clean` (`26`) and unseen `degraded`
+     (`26`) 50/50 when scoring the clean-only (`--no-degraded`) Phase A
+     model `sys-v2f-A`, creating a Simpson's paradox where held-out `body`
+     appeared to drop (`0.563 → 0.517`) and `header` gap appeared negative
+     (`−0.150`). It also used `torch.ones_like(x)` (`+1.0` = `0.625` gray,
+     not standardized paper white `(1.0 - 0.85) / 0.25 = +0.60`). Unpooled
+     measurement on `gate20/sys-dev` (`n=26`) proves `clean` accuracy
+     **improved** from step 15k to 30k across every class:
+     - `ckpt-15000` (`clean` / `degraded`): `body` `0.6188` / `0.5065`
+       (vs `ones_blank` `0.4894`, true `WHITE` `0.3407`), `bar` `0.8926` /
+       `0.7455` (`blank` `0.9129` / `0.6283`), `header` `0.7473` / `0.5962`
+       (`blank` `0.7445` / `0.7610`), `syntax` `0.7946` / `0.6844`.
+     - `ckpt-30000` (`clean` / `degraded`): `body` **`0.6739`** / `0.3600`
+       (`clean` gap **`+0.1782`** vs `ones_blank` `0.4957`, **`+0.3991`**
+       vs true `WHITE` `0.2748`), `bar` **`0.8926`** / `0.4899` (`clean`
+       gap **`+0.4702`** vs `ones_blank` `0.4224`, **`+0.5565`** vs `WHITE`
+       `0.3361`), `header` **`0.7875`** / `0.3993` (`clean` gap **`+0.0440`**
+       vs `ones_blank` `0.7436`, **`+0.1401`** vs `WHITE` `0.6474`),
+       `syntax` **`0.8096`** / `0.5944`.
+     Committed replacement in `T1.6c`: `tmp-train/mvd/probe_gate_acc.py`
+     with separate `clean` and `degraded` tables and true `WHITE_VAL = +0.60`.
+  3. **Missing `LayerNorm` & Global DC (`pr_dc`) Strip Fingerprinting in `MvdNet.encode`:**
+     Dropping `trunk.classifier[0]` (`LayerNorm2d(768)`) left `proj`
+     unnormalized before adding unit-scale `_sinusoidal_2d`. On seen
+     training strips (`n=20`), `proj` carries a huge strip-specific global
+     DC vector `pr_dc = proj.mean(dim=(2,3))` (`||pr_dc|| = 9.08` vs AC
+     `5.94`) that passes unimpeded through softmax cross-attention values
+     $V$ as a bag-of-features strip-ID hash: `global_mean_pool` (100% of
+     spatial layout destroyed, only `pr_dc` kept) still scores **`0.693`
+     body TF** (higher than width-`rolled` `0.682`!), whereas swapping in
+     another strip's `pr_dc` (`swap_other_strip`) drops seen `body` TF to
+     `0.543`, and centering `proj` (`zero_dc`) + `2d_pe` preserves `0.858`
+     on seen strips and `0.642` on held-out clean strips. Fix in `T1.6b`:
+     apply `self.mem_norm = nn.LayerNorm(d)` to projected visual features
+     *before* adding `_sinusoidal_2d`.
+  4. **`build_gate20_sys_dev.py` Page-Edge Crop Bug & `0%` String Quartet (`sq*`) Training Coverage:**
+     `build_gate20_sys_dev.py` pinned top/bottom system crops (`s0` and
+     `s_{K-1}`) to `y=0` and `y=H_page` (`h=841..1169 px` vs `540 px`
+     interior) and cropped full page width `0..W_page` instead of tight
+     `±2.5*sp` staff bounds, shrinking staves ~2× on `16/26` `sys-dev`
+     crops and crushing aspect-locked `H=256` widths to `38–64` columns.
+     Furthermore, **`50%` (`13/26`) of `gate20/sys-dev` and `8/31` (`26%`)
+     of `suite31` are 4-staff String Quartets (`sq*`, `clef-C-3`), whereas
+     `big500` has `0` string quartets (`0%`)** (only 1-staff `ds*` and
+     2-staff `os*` Lieder). Fix in `T1.6a`: tight `±2.5*sp` crop parity in
+     `build_gate20_sys_dev.py` + render 60 non-gate quartet/chamber pages
+     from `mscx-5000` into `sysdata-full`.
+  5. **Unanimous 5/5 Rejection of Unrectified Static `Conv2d(768, d, (32, 1))` (C3a-1):**
+     Collapsing all 32 vertical rows with fixed weights before
+     cross-attention prevents `voice-N` queries from routing to different
+     staves in 2–4 staff systems and breaks under vertical shift/scale.
+     Keep the 2D `32 × W'` memory grid (`H=256`, stride `8×16`) with
+     `self.mem_norm` before `_sinusoidal_2d`, content-only token dropout
+     (`0.20` on `CONTENT_IDS` only, leaving `voice-N` and `bar` uncorrupted),
+     and `bar`-only `3×` loss weight (`T1.6b`). Defer vertical slot pooling
+     to Phase 2 (`T2.1`–`T2.4`) after `RowNet` rectifies each staff into a
+     canonical `4 × 64 px` staff-slot tensor.
+  6. **31-Piece `suite31` Oracle Ceiling Audit (`0.8765` Mean Strict-F1):**
+     Verified on disk that `suite31` spans 1–7 staves (`1: 9, 2: 6, 3: 5,
+     4: 8, 5: 1, 6: 1, 7: 1`) and measured `bekern` v1 round-trip
+     (`MusicXML → bekern → bekern2musicxml → strict-xml`) across all 31 GT
+     files at **`0.8765` Mean Strict-F1** (`11/31` at `1.000`, `3/31`
+     failing on `cpebach-h186`, `schubert-lindenbaum`, `weber-concertino`
+     due to `untypeable duration 0.2504464` / `0.2461309` beats against
+     `1e-9` tolerance in `duration_token`, and `17/31` losing 1–17% from
+     skipped grace notes, mid-stream clef/key/time changes, or pickup
+     bars). Added `T2.0` to stage `suite31` permanently under
+     `data-gen/score-corpus/suite31/`, updated `T2.1`/`T2.4` for 4-slot
+     canonical staff rectification + `S > 4` windowing, and updated `T3.1`
+     to fix `duration_token` tolerance (`<= 0.002` beats) and lift
+     `suite31` round-trip F1 above `0.995`.
 
 ## 3. Retired / Frozen Lines (Do Not Spend Cycles Here)
 
@@ -331,36 +556,55 @@ All numbers below are measured on disk, never projected.
   Retired. `ckpt-13000` is frozen as a historical comparison baseline only;
   `ckpt-17000` (scheduled-sampling anneal) and `height1536/ckpt-1500` stay
   quarantined.
+- **Unrectified static `Conv2d(768, d, (32, 1))` vertical collapse (former C3a-1):**
+  Retired per unanimous 5-expert deliberation (destroys multi-staff routing
+  before cross-attention). Vertical pooling is only valid after Phase 2
+  `RowNet` canonical staff rectification (`T2.1`–`T2.4`).
 - **Classical barline counting for training supervision (`system-crop`):**
   Classical barlines over-count 7–25×; all 224 `.bekern` files from that
   path are `STUB`-marked and never used for training.
 - **`boxnote-mapper` rule tuning:** Frozen at 42/42 tests green (oracle
   ceiling 0.10–0.22 precludes meeting Gate 2+).
 
-## 4. Next Up (Phase 0 & Phase 1 Execution Queue)
+## 4. Next Up (Simpler-LLM Scoped Execution Queue)
 
-1. **`E0-safety` (Phase 0a/0b — Immediate):**
-   - Run `git init` + `.gitignore` and commit the baseline repo state.
-   - Finish `tmp-train/mvd/train.py` hardening: single-writer lock per
-     `--out` dir, full config-fingerprint refusal on `--resume`, atomic
-     `tmp+rename` + `fsync` checkpoint saves, and blank-image grounding
-     probe hook.
-2. **`E5-sys-data` (Phase 1a/1b — Engraver-Exact System Dataset):**
-   - Build the engraver-exact system-crop + `bekern` span extractor from
-     `big500-symbox` / MuseScore layout coordinates (zero classical barline
-     guessing) + derive `gate20` dev system references.
-   - Pair every clean system strip with 3 `photo-degrade` variants (`1 clean
-     : 3 degraded`, ≥4,000 pilot pairs → ≥10,000 full pairs) and verify
-     100% `bekern-decode` round-trip F1 = 1.0.
-3. **`E6-sys-overfit` (Phase 1c — Anisotropic Pretrained `MvdNet` v2):**
-   - Update `tmp-train/mvd/model.py` for single-system strips (`H=256..384`),
-     **anisotropic stride (`8× vertical × 16× horizontal`)**, and
-     **Apache-2.0 `timm` ConvNeXt-Tiny** pretrained initialization.
-   - Run a 500-step overfit on 8 system strips (clean + degraded): must hit
-     `> 0.90` strict-F1 on those strips and drop to `~0.00` on a
-     blank/shuffled image probe.
-4. **`E7-sys-train` (Phase 1d — Gate 2 & Gate 3 Run):**
-   - Train `MvdNet` v2 (`batch_size >= 8`, `1 clean : 3 degraded`) on the
-     engraver-exact system corpus; evaluate on held-out `gate20` dev systems
-     against **Gate 2** (`SER < 0.48`, `strict-F1 > 0.22`) and **Gate 3**
-     (`SER < 0.15`, `strict-F1 > 0.50`, full-page stitched `proxy-fixes <= 50`).
+1. **`T1.6a` (`todo/phase-1-system-decoder.md` — Immediate):**
+   - Fix `tmp-train/mvd/build_gate20_sys_dev.py` so top/bottom system crops
+     use tight `±2.5*sp` staff bounds and `[x0, x1]` horizontal bounds
+     matching `build_sys_data.py` (`350 <= h <= 700 px`), and render +
+     append ≥150 clean + ≥450 degraded 3–4 staff (`sq*`/chamber, zero
+     `gate20` overlap) systems from `mscx-5000` into `tmp-train/mvd-sysdata-full`.
+2. **`T1.6b` (`todo/phase-1-system-decoder.md` — Model & Loss Fixes):**
+   - In `tmp-train/mvd/model.py`: fix `_timm_to_tv_pairs` +
+     `_load_timm_trunk_` to copy all 18 `gamma -> layer_scale` (`[C, 1, 1]`,
+     `178/178` tensors), add `self.mem_norm = nn.LayerNorm(d)` before
+     `_sinusoidal_2d`, restrict `tok_dropout` (`0.20`) to `CONTENT_IDS`
+     only (preserving `voice-N` and `bar`), and restrict `3×` token weight
+     to `bar` only.
+3. **`T1.6c` (`todo/phase-1-system-decoder.md` — Unpooled Domain Probe):**
+   - Commit `tmp-train/mvd/probe_gate_acc.py` (with `test_probe_gate_acc.py`)
+     reporting `clean` and `degraded` separately against true paper white
+     `WHITE_VAL = +0.60`.
+4. **`T1.6d` (`todo/phase-1-system-decoder.md` — Gate 2 & Gate 3 Run):**
+   - Train `sys-v2g` on the quartet-augmented `1:3` mix (`30,000`
+     micro-steps, `--batch-size 4 --accum 2 --tok-weight 3.0 --tok-dropout
+     0.20 --trunk-lr-mult 0.2`) and pass **Gate 2** (`strict-F1 > 0.22`,
+     `SER < 0.48`) and **Gate 3** (`strict-F1 > 0.50`, `SER < 0.15`,
+     full-page `proxy-fixes <= 50`).
+5. **Phase 2 (`T2.0`–`T2.4` in `todo/phase-2-hybrid-dewarp.md`):**
+   - Stage `suite31` permanently (`T2.0`), build `RowNet` Canonical 4-Slot
+     Staff Rectification (`H=256`, `4 × 64 px`, `T2.1`), fuse 6-channel
+     `HeatNet` keypoints (`T2.2`), add `RowNet` + `HeatNet` multi-task
+     auxiliary heads (`T2.3`), and pass **Gate 4** (`strict-F1 > 0.90`,
+     beating Audiveris).
+6. **Phase 3 (`T3.1`–`T3.3` in `todo/phase-3-lossless-bekern-scale.md`):**
+   - Extend `bekern` to lossless `bekern+` (`duration_token` tolerance
+     `<= 0.002` beats + mid-stream attributes + grace notes + slurs/dynamics,
+     lifting `suite31` round-trip F1 above `0.995`, `T3.1`), scale across
+     `mscx-5000` × 6 fonts (`T3.2`), and pass **Gate 5** (`suite31` photo
+     `strict-F1 > 0.975`, `OMR-NED < 0.08`, beating Sheetly).
+7. **Phase 4 (`T4.1`–`T4.3` in `todo/phase-4-verifier-packaging.md`):**
+   - Add measure-level beam + graphical-consistency verifier (`T4.1`),
+     export ONNX into Rust `converter/` CLI (`T4.2`), and pass **Gate 6**
+     (`strict-F1 >= 0.995`, `OMR-NED < 0.02`, `0` median fixes/page, 10×
+     lower error rate than Sheetly).

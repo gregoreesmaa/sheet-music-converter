@@ -6,10 +6,10 @@ Back to master checklist: [../todo.md](../todo.md)
 
 ---
 
-## `[ ]` Task T3.1 — Extend `bekern` to Lossless `bekern+` in `converter/assembly-serialize`
+## `[ ]` Task T3.1 — Extend `bekern` to Lossless `bekern+` in `converter/assembly-serialize` (Lift `suite31` Oracle Ceiling `0.8765` → `>= 0.995`)
 
 ### Objective
-Current `bekern` drops ~15–18% of musical symbols scored by `musicdiff` (`OMR-NED`), including mid-system clef/key/time changes, grace notes, slurs, articulations, dynamics, and repeat barlines. Extend `bekern.rs` and `decode.rs` so these symbols round-trip losslessly into MusicXML 3.1 and `.mscz`.
+On the 31-piece Sheetly benchmark (`data-gen/score-corpus/suite31/gt/gt-p1-*.musicxml`), our current `bekern` v1 round-trip (`MusicXML → bekern → bekern2musicxml → strict-xml`) achieves **`0.8765` Mean Strict-F1** (`11/31` at `1.000`, `3/31` failing on `cpebach-h186`, `schubert-lindenbaum`, and `weber-concertino` due to `untypeable duration 0.2504464` / `0.2461309` beats against `1e-9` tolerance in `duration_token`, and `17/31` losing 1–17% of notes from skipped grace notes, mid-stream clef/key/time changes, or pickup bars), plus ~15–18% of symbols scored by `musicdiff` (`OMR-NED`) such as slurs, articulations, dynamics, and repeat barlines. Extend `bekern.rs` and `decode.rs` so `31/31` `suite31` GT scores round-trip with `mean strict-F1 >= 0.995` and `OMR-NED < 0.02`.
 
 ### Files to Read First
 - `converter/assembly-serialize/src/bekern.rs`
@@ -18,15 +18,18 @@ Current `bekern` drops ~15–18% of musical symbols scored by `musicdiff` (`OMR-
 - `converter/assembly-serialize/src/lib.rs`
 
 ### Exact Additions to Make
-1. **Mid-Stream Clef / Key / Time Changes:**
-   - Allow `clef-<sign>-<line>`, `key<fifths>`, and `time-<beats>-<type>` tokens at the start of any measure (or mid-measure voice cursor) in `bekern.rs` and `decode.rs`, emitting `<attributes>` changes in `to_musicxml` / `to_mscx`.
-2. **Grace Notes:**
-   - Instead of skipping grace notes in `to_bekern`, emit `grace` before the grace note's duration + pitch tokens (`grace eighth C 5`), and emit `<grace/>` in `to_musicxml`.
-3. **Slurs, Articulations, Dynamics, Fermata, and Repeat Barlines:**
+1. **Fix Non-Dyadic `<divisions>` Tick-Quantum Tolerance in `duration_token` (`converter/assembly-serialize/src/bekern.rs` line 56):**
+   - In `duration_token(dur_beats: f64)`, change `if (d - dur_beats).abs() < 1e-9` to pick the nearest table entry in `DURATION_TABLE` when `(d - dur_beats).abs() <= GAP_MIN_BEATS` (`0.002` beats). This fixes tick-quantized triplet/sixteenth durations in `cpebach-h186` (`0.2504464`), `schubert-lindenbaum` (`0.2504464`), and `weber-concertino` (`0.2461309`).
+2. **Mid-Stream Clef / Key / Time Changes & Pickup Bars:**
+   - Allow `clef-<sign>-<line>`, `key<fifths>`, and `time-<beats>-<type>` tokens at the start of any measure (or mid-measure voice cursor) in `bekern.rs` and `decode.rs`, emitting `<attributes>` changes in `to_musicxml` / `to_mscx` and updating the active time-signature capacity for subsequent measures (fixing `gounod-meditation`, `mozart-k581`, `schubert-winterreise-01`, `Sibelius-Op5`, etc.).
+   - Allow incomplete pickup/anacrusis measures (first measure or post-repeat measure with beat sum `< measure_capacity`) without forcing trailing padding rests that shift note onsets.
+3. **Grace Notes:**
+   - Instead of skipping grace notes in `to_bekern`, emit `grace` before the grace note's duration + pitch tokens (`grace eighth C 5`), and emit `<grace/>` in `to_musicxml` (fixing `bartok-romanian`, `mozart-k488`, `scarlatti-k1`, `chopin-op28-20`).
+4. **Slurs, Articulations, Dynamics, Fermata, and Repeat Barlines:**
    - Add closed-vocab modifiers after note tokens: `slur-start`, `slur-stop`, `stacc`, `accent`, `tenuto`, `fermata`.
    - Add measure-level dynamic tokens (`dyn-pp`, `dyn-p`, `dyn-mp`, `dyn-mf`, `dyn-f`, `dyn-ff`, `dyn-sfz`, `hairpin-cresc-start`, `hairpin-dim-start`, `hairpin-stop`) and barline variants (`bar-light-heavy`, `bar-repeat-left`, `bar-repeat-right`, `bar-double`).
-4. Synchronize `tmp-train/mvd/data.py` (`VOCAB`) and `tmp-train/mvd/grammar.py` with the expanded `bekern+` token list.
-5. Add round-trip unit tests in `converter/assembly-serialize` verifying `MusicXML → bekern+ → decode_bekern → to_musicxml` preserves grace notes, mid-score key/time/clef changes, slurs, articulations, and dynamics with `OMR-NED < 0.02` against the source XML.
+5. Synchronize `tmp-train/mvd/data.py` (`VOCAB`) and `tmp-train/mvd/grammar.py` with the expanded `bekern+` token list.
+6. Add round-trip unit tests in `converter/assembly-serialize` verifying `MusicXML → bekern+ → decode_bekern → to_musicxml` preserves non-dyadic divisions, grace notes, mid-score key/time/clef changes, slurs, articulations, and dynamics.
 
 ### Verification Command
 ```powershell
@@ -35,7 +38,7 @@ cargo test --manifest-path converter/assembly-serialize/Cargo.toml
 ```
 
 ### Pass Criteria
-- All Rust and Python unit tests pass (`0` failures), and `e4_corpus_roundtrip.py` verifies `0` blocked files across `big500`.
+- All Rust and Python unit tests pass (`0` failures), `e4_corpus_roundtrip.py` verifies `0` blocked files across `big500`, and all `31/31` `data-gen/score-corpus/suite31/gt/gt-p1-*.musicxml` files round-trip through `bekern` → `bekern2musicxml` → `strict-xml` with `0` errors and `mean strict-F1 >= 0.995`.
 
 ---
 

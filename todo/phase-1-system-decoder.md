@@ -203,92 +203,155 @@ Update `tmp-train/mvd/train.py` to load both `.png` (clean) and `_d*.jpg` (degra
 
 ---
 
-## `[ ]` Task T1.6 — Train System-Level `MvdNet` v2 on Full Corpus & Pass Gate 2 (`>0.22` F1) and Gate 3 (`>0.50` F1) (`E7-sys-train`)
+## `[ ]` Task T1.6a — Fix Pretrained ConvNeXt `LayerScale` (`gamma` → `layer_scale`), Add Spatial `LayerNorm` + DC-Centering, and Add Content-Only `--tok-dropout` (`model.py` + `train.py`)
 
 ### Objective
-Train `MvdNet` v2 (`H=256`, anisotropic `8×16`, `timm` pretrained) on the full `tmp-train/mvd-sysdata` corpus (`1 clean : 3 degraded`) and evaluate on `data-gen/score-corpus/gate20/sys-dev/` (system-level) and stitched full-page `gate20` dev pages.
+Fix the two architectural bugs in `tmp-train/mvd/model.py` discovered by the 5-expert audit and add content-only token dropout + `bar`-only structural weighting in `tmp-train/mvd/train.py`:
+1. **`LayerScale` (`gamma`) bug in `_timm_to_tv_pairs` / `_load_timm_trunk_`:** Currently skips `timm`'s 18 `stages.{s}.blocks.{i}.gamma` (`[C]`) tensors, leaving `torchvision`'s `{2*s+1}.{i}.layer_scale` (`[C, 1, 1]`) at `1e-6` (`99.9999%` dead at init!). Reshape `.view(-1, 1, 1)` and copy all 18 `gamma` vectors so `178/178` tensors load (`n_skipped == 0`).
+2. **Missing `LayerNorm` & Global DC Strip-ID Fingerprinting in `MvdNet.encode`:** `torchvision.models.convnext_tiny().features` omits the final `LayerNorm2d(768)` (which lived in `classifier[0]`). Add `self.mem_norm = nn.LayerNorm(d_model)` and subtract the spatial mean across `(h, w)` on `proj` (`proj = proj - proj.mean(dim=(2, 3), keepdim=True)`) before `self.mem_norm` + `_sinusoidal_2d` so global strip-ID hashing (`v_dc`) is impossible and feature norm matches `_sinusoidal_2d`. Do **NOT** collapse `H/8=32` with a static `(32, 1)` conv!
+3. **Content-Only Token Dropout (`--tok-dropout`) & `bar`-Only Weighting (`train.py` + `model.py`):**
+   - In `train.py`, change `STRUCT_WEIGHT_IDS` so `--tok-weight` weights **`('bar',)` ONLY** (remove `key*` and `time-*`, which sharpened the unconditioned header prior).
+   - Add `CONTENT_IDS` (indices of `STEPS | OCTAVES | ALTERS | DURATIONS | MARKS | {'rest'}` — never `voice-*`, `bar`, `clef-*`, `key*`, `time-*`, or `BOS/EOS/PAD`).
+   - In `MvdNet.loss(..., tok_dropout=0.0, content_ids=())`: when `tok_dropout > 0.0` and `content_ids` is non-empty, replace each `inp` token belonging to `content_ids` (with probability `tok_dropout`) by a uniform random real token `torch.randint(0, self.vocab - 3, ...)`. When `tok_dropout == 0.0`, skip completely (bitwise identical to legacy).
+   - Add `--tok-dropout` (float, default `0.0`) to `train.py` CLI and `RESUME_KEYS` / `meta.json`.
+   - In `build_optimizer` (`train.py`), exclude 1D parameters (`p.ndim <= 1` or `.endswith('layer_scale')` / `'bias'` / `'norm.weight'`) from `weight_decay` (`weight_decay=0.0` param groups).
 
-### Exact Steps
-1. Ensure `tmp-train/mvd-sysdata` has been built over all `big500` scores (`--limit-scores 0`, ≥10,000 clean+degraded system pairs).
-2. Train `MvdNet` v2 in `tmp-train/mvd-runs/sys-v2`:
-   ```powershell
-   .\.venv\Scripts\python.exe tmp-train/mvd/train.py --renders tmp-train/mvd-sysdata --targets tmp-train/mvd-sysdata --height 256 --batch-size 8 --steps 15000 --eval-every 500 --lr 3e-4 --warmup 500 --cosine --shuffle --pretrained --out tmp-train/mvd-runs/sys-v2
-   ```
-   *(Kill rule: if `eval_log.jsonl` shows `ter` flat > 0.70 after step 2500 or `blank_diff < 0.25`, stop and debug preprocessing/alignment before burning more steps.)*
-3. Create `tmp-train/mvd/eval_sys_gate.py`:
-   - Evaluates `tmp-train/mvd-runs/sys-v2/ckpt-15000.pt` on `data-gen/score-corpus/gate20/sys-dev/degraded/` and `clean/` using `net.beam_search(beam=3, strict=True, max_len=512)`.
-   - Runs `assembly-serialize bekern-decode`, `assembly-serialize ser`, and `eval-harness strict-f1` on every system crop.
-   - Stitches the predicted system `.bekern` streams per page in reading order (keeping the first system's header tokens and concatenating subsequent systems' body tokens after `bar`), runs `assembly-serialize bekern2musicxml`, and scores full-page `strict-F1`, `proxy-fixes/page`, `.mscz` validity, and `secs/page` on `gate20` dev pages.
-   - Writes `data-gen/score-corpus/gate20/probe_report_sys_v2.json`.
+### Files to Read First
+- `tmp-train/mvd/model.py` (lines 154–355)
+- `tmp-train/mvd/train.py` (lines 240–300, 420–490, 560–650)
+- `tmp-train/mvd/test_model.py` and `tmp-train/mvd/test_train_safety.py`
+
+### Exact Changes to Make
+1. In `tmp-train/mvd/model.py`:
+   - In `_timm_to_tv_pairs()`, append `(f'stages.{s}.blocks.{i}.gamma', f'{2 * s + 1}.{i}.layer_scale')` inside the `for i in range(n):` loop.
+   - In `_load_timm_trunk_(features, model_name='convnext_tiny.in12k_ft_in1k')`, handle 1D-to-3D `layer_scale` reshape:
+     ```python
+     for sk, dk in _timm_to_tv_pairs():
+         if sk in src and dk in own:
+             t = src[sk]
+             if t.shape != own[dk].shape and t.numel() == own[dk].numel():
+                 t = t.reshape(own[dk].shape)
+             if t.shape == own[dk].shape:
+                 own[dk] = t.clone()
+                 n_loaded += 1
+                 continue
+         n_skipped += 1
+     ```
+   - In `MvdNet.__init__`, add `self.mem_norm = nn.LayerNorm(d_model)`.
+   - In `MvdNet.encode(self, images)`:
+     ```python
+     feats = self.encoder(images)          # [B, 768, h, w]
+     proj = self.proj(feats)               # [B, d, h, w]
+     proj = proj - proj.mean(dim=(2, 3), keepdim=True)
+     b, d, h, w = proj.shape
+     pos = _sinusoidal_2d(h, w, d, proj.device)
+     seq = self.mem_norm(proj.permute(0, 2, 3, 1).reshape(b, h * w, d)) + pos.reshape(1, h * w, d)
+     return seq
+     ```
+   - In `MvdNet.loss(self, images, tgt, sample_p=0.0, mem_mask=None, tok_weight=1.0, weight_ids=(), tok_dropout=0.0, content_ids=())`:
+     - After constructing `inp`, if `tok_dropout > 0.0 and content_ids`: build a boolean mask `is_content` over `inp` matching `content_ids`, draw `drop = (torch.rand(inp.shape, device=inp.device) < tok_dropout) & is_content`, and set `inp = torch.where(drop, torch.randint(0, self.vocab - 3, inp.shape, device=inp.device), inp)`.
+2. In `tmp-train/mvd/train.py`:
+   - Set `STRUCT_WEIGHT_IDS = frozenset( [data.STOI['bar']] )` (`bar` only).
+   - Define `CONTENT_IDS = tuple(sorted(i for tok, i in data.STOI.items() if tok in (data.STEPS | data.OCTAVES | data.ALTERS | data.DURATIONS | data.MARKS | {'rest'})))`.
+   - Add `--tok-dropout` (`type=float, default=0.0`) to `argparse`, add `'tok_dropout'` to `RESUME_KEYS` and `meta`, and pass `tok_dropout=args.tok_dropout, content_ids=CONTENT_IDS` to `net.loss(...)`.
+3. Add unit tests in `tmp-train/mvd/test_model.py` and `tmp-train/mvd/test_train_safety.py`:
+   - Verify `_load_timm_trunk_` loads all `178` tensors (`n_skipped == 0`) and `layer_scale.abs().mean() > 1e-3` (not `1e-6`).
+   - Verify `tok_dropout=0.5` only alters `CONTENT_IDS` positions and never alters `BOS`, `EOS`, `PAD`, `bar`, or `voice-*` tokens.
+   - Verify `--resume` refuses a `tok_dropout` mismatch in `test_train_safety.py`.
 
 ### Verification Command
 ```powershell
-.\.venv\Scripts\python.exe tmp-train/mvd/eval_sys_gate.py --ckpt tmp-train/mvd-runs/sys-v2/ckpt-15000.pt --out data-gen/score-corpus/gate20/probe_report_sys_v2.json
-.\.venv\Scripts\python.exe -c "import json; r=json.load(open('data-gen/score-corpus/gate20/probe_report_sys_v2.json')); print(r['summary']); assert r['summary']['degraded_sys_ser_median'] < 0.48 and r['summary']['degraded_sys_f1_median'] > 0.22"
+.\.venv\Scripts\python.exe -m unittest discover -s tmp-train/mvd -p "test_*.py" -v
 ```
 
 ### Pass Criteria
-- **Gate 2 passed:** Held-out `gate20/sys-dev` degraded median `SER < 0.48` AND median `strict-F1 > 0.22`.
-- **Gate 3 target:** Continue training / curriculum (`H=320`, `beam=3`) until held-out degraded system `SER < 0.15`, `strict-F1 > 0.50`, full-page median `proxy-fixes/page <= 50`, and 100% valid `.mscz`.
-- Record all measured numbers in `progress.md` and `git commit`.
+- All unit tests in `tmp-train/mvd` pass (`OK`, exit code `0`), `n_loaded == 178` and `n_skipped == 0` on `timm` trunk load.
 
-### Status (2026-11-07, rethink complete — task open, Gate 2/3 unmet)
-- sys-v2 (flat ter>0.70 → KILLED@4000), sys-v2b (dual rule → STOPPED@5500),
-  sys-v2c (CUDA fault ~6850), sys-v2d (sick launch killed), sys-v2e
-  (sample-p 0.15, zero dividend F1 0.048@2500 → KILLED per binding; trainer
-  then died to 3rd driver fault; ckpt+opt-2500 intact).
-- agy consultation (1 call, ~5h cooldown spent): verdict option (3)
-  shorter pieces + Barline-Reset probe. Probe on v2e-2500 (46 strips, one
-  prefix-echo bug found+fixed in the probe): full 0.73/0.77, m1 0.89/0.81,
-  reset 0.87/0.81 (held/seen) — reset ≈ full, drift hypothesis DEAD.
-  TF-pos probe: one-step acc 65% overall (header 74%, content 65%, bar
-  46% / NLL 1.66); free-run from BOS emits prior header (key+0/time-4-4).
-  Cause reframed: <1-epoch underfit (2500 steps = 0.7 epochs) + weak bar
-  learning, not exposure bias.
-- Autonomous decision: DEFER measure rebuild; REJECT dose-raise + RL.
-  Adopt T1.6-redo: fresh `--out sys-v2f`, `--init-from sys-v2e/ckpt-2500.pt`,
-  original config to 15000, kill rules keyed to per-step TF-acc-by-class
-  (kill if overall <0.80 at 7500 or bar <0.70) plus existing free-run
-  gates. Next: reviewer gate on this plan, then launch with
-  log/PID/VRAM proof.
-- REVISED 2026-11-07 (reviewer NOT READY + new measurements): reviewer
-  blocked v2f as specified (dose halved to 8.3 exposures; no degraded
-  Phase B though gates score degraded; `--pages-file` can't select clean
-  — stems shared; C1 underspecified vs grammar audit; gate uncalibrated).
-  Measured answers: batch-4/sample-p-0.0 = ~1.2s/step + 5.6GB VRAM peak
-  (paging/fault risk retired); blank TF baseline 0.62 vs real 0.65
-  (headers prior-saturated, excluded from gate); bar-pin v2 caps
-  exact-sum rules at ~30% fire → C1 PARKED unless bar gap ≤0 at Phase A
-  gate. Revised: C2 code (`--no-degraded` + 3× CE `--tok-weight` +
-  per-class TF-acc logging, test-first) → Phase A clean-only 30k
-  micro-steps (~9h, gate body ≥0.75/gap ≥+0.10/bar-gap-positive at 15k)
-  → Phase B mixed 15k steps from Phase-A init (~4.5h, Gate 2 shot).
-  Total ~15h. Next: reviewer re-check, then build C2 test-first.
-- SPEC (reviewer findings 1–3 resolved 2026-11-07; C2 built test-first,
-  suite 10/10 green — no re-review needed per verdict).
-  Phase A (clean-only, from scratch, micro-steps):
-  `.venv\Scripts\python.exe -u tmp-train/mvd/train.py --renders
-  tmp-train/mvd-sysdata-full --targets tmp-train/mvd-sysdata-full
-  --no-degraded --height 256 --batch-size 4 --accum 2 --steps 30000
-  --eval-every 500 --lr 3e-4 --warmup 500 --cosine --shuffle --pretrained
-  --sample-p 0.0 --tok-weight 3.0 --seed 0 --out tmp-train/mvd-runs/sys-v2f-A`
-  (≈16.7 exposures/strip, 15k updates, ~9h at 1.2s/step; no allocator
-  flag — 5.6GB peak leaves 10GB headroom, paging theory retired by
-  measurement; VRAM kill precedent >13GB sustained carries).
-  Phase B (mixed, only if Phase A passes; micro-steps):
-  same base WITHOUT `--no-degraded`, `--steps 15000 --eval-every 500
-  --seed 1 --init-from tmp-train/mvd-runs/sys-v2f-A/ckpt-30000.pt --out
-  tmp-train/mvd-runs/sys-v2f-B` (~4.5h).
-  Phase A gate (micro-step 15000, ~4h): gate probe = 26 sys-dev strips ×
-  {clean, degraded, matched white blank} through `train.tf_top1_by_class`
-  (class map header/bar/body/syntax; blank = ones_like = standardized
-  paper white, identical to train.py `blankd` convention — the reviewer's
-  "gray" label mistook standardized for raw space: `load_image`
-  standardizes, so ones_like is +2.2σ paper, not gray; no code change).
-  Kill unless body acc real ≥0.75 AND (real−blank) gap ≥+0.10 AND bar gap
-  >0; OR-clause real ≥0.85 passes regardless (gap-compression guard).
-  Header gap logged separately: if header acc rises while header gap stays
-  ~0, the 3× key/time weight is sharpening the prior → drop key/time from
-  the set for Phase B. Phase B intermediate kill (micro-step 7500):
-  full `eval_sys_gate.py` (beam-3); kill if degraded F1 median <0.05 AND
-  TF body acc < Phase-A-gate-value −0.05. All gates key to micro-steps.
+---
+
+## `[ ]` Task T1.6b — Fix `gate20/sys-dev` Tight-Crop Parity (`build_gate20_sys_dev.py`) & Commit Domain-Separated `probe_gate_acc.py`
+
+### Objective
+Fix the two evaluation bugs discovered in the 5-expert audit:
+1. In `tmp-train/mvd/build_gate20_sys_dev.py`, `staff_aware_fracs` pinned `s0` to `y = 0.0` (including the top page margin and title block!) and `s_last` to `y = float(h)` (including the bottom page margin!) and `crop_strip` cropped the full page width `(0, y1, w, y2)`. Make `build_gate20_sys_dev.py` crop each system tightly around its staff lines (`[y1 - 2.5*space, y2 + 2.5*space]` and `[x1 - 1.5*space, x2 + 1.5*space]`), matching `build_sys_data.py`!
+2. Create and commit `tmp-train/mvd/probe_gate_acc.py` (replacing the uncommitted `/tmp/probe_gate_acc.py` which had the fatal bug of averaging `clean` and `degraded` 50/50 and using `+1.0σ` gray `ones_like` instead of `train.WHITE`).
+
+### Files to Read First
+- `tmp-train/mvd/build_gate20_sys_dev.py` (lines 180–265)
+- `tmp-train/mvd/build_sys_data.py` (lines 365–385)
+- `D:\tmp\probe_gate_acc.py` (if present)
+
+### Exact Changes to Make
+1. In `tmp-train/mvd/build_gate20_sys_dev.py`:
+   - Instead of returning full-bleed midpoint bounds `[0.0, mid_0_1, ..., float(h)]`, compute each system `i`'s tight vertical and horizontal box `[x1 - 1.5*space, y1 - 2.5*space, x2 + 1.5*space, y2 + 2.5*space]` clamped to image bounds (for degraded pages, detect the staves on the degraded page via `layout-staff` or reproject/scale the tight box so rotated/padded borders are not included).
+   - For `sq8438915-5` (`slice_fallback_pages`, which has 2 visual systems on the page while XML has 3 spans because measure 80 is empty/trailing), pair the 2 detected visual staff systems `s0`, `s1` using their actual tight staff boxes rather than equal page thirds!
+   - Re-run `build_gate20_sys_dev.py` and verify `gate_manifest.json` SHA-256 (`68a0b070277bda6b2e8fd89565fa8dc3952ac1fb29e25e5403c3d78bc4ed18eb`) and `test_pages_touched == 0`.
+2. Create `tmp-train/mvd/probe_gate_acc.py`:
+   - Evaluates a checkpoint on `data-gen/score-corpus/gate20/sys-dev` across 4 inputs per system:
+     1. `clean` (real clean strip)
+     2. `degraded` (real degraded strip)
+     3. `white_blank` (true standardized white paper tensor filled with `train.WHITE` per channel, matching `train.py`!)
+     4. `swap` (the next system's clean image resized to the same width, testing true local spatial grounding vs global manifold statistics)
+   - Reports `clean_body_acc`, `clean_body_gap` (`clean - white_blank`), `clean_swap_gap` (`clean - swap`), `degraded_body_acc`, `degraded_body_gap` (`degraded - white_blank`), `clean_bar_acc`, and `degraded_bar_acc` **separately** (never averaging `clean` and `degraded`!).
+
+### Verification Command
+```powershell
+.\.venv\Scripts\python.exe tmp-train/mvd/build_gate20_sys_dev.py
+.\.venv\Scripts\python.exe -c "import hashlib, json; h=hashlib.sha256(open('data-gen/score-corpus/gate20/gate_manifest.json','rb').read()).hexdigest(); assert h=='68a0b070277bda6b2e8fd89565fa8dc3952ac1fb29e25e5403c3d78bc4ed18eb'; m=json.load(open('data-gen/score-corpus/gate20/sys-dev/sys_dev_manifest.json')); assert m['n_systems']==26 and m['test_pages_touched']==0 and max(s['clean_box'][3]-s['clean_box'][1] for s in m['systems']) <= 850"
+.\.venv\Scripts\python.exe tmp-train/mvd/probe_gate_acc.py --ckpt tmp-train/mvd-runs/sys-v2f-A/ckpt-30000.pt --legacy-no-mem-norm --out data-gen/score-corpus/gate20/probe_gate_v2fA_tight.json
+```
+*(Note: `--legacy-no-mem-norm` allows loading pre-`T1.6a` `sys-v2f-A/ckpt-30000.pt` without `mem_norm` to record the true tight-crop baseline.)*
+
+### Pass Criteria
+- `build_gate20_sys_dev.py` exits `0`, `gate_manifest.json` SHA-256 is unchanged, `max(crop_height) <= 850` (down from `1169`), and `probe_gate_acc.py` writes `probe_gate_v2fA_tight.json` with separate `clean` and `degraded` sections.
+
+---
+
+## `[ ]` Task T1.6c — Add Non-Excluded 4-Staff String Quartet (`sq*`) Systems to Training Corpus (`tmp-train/mvd/build_sys_data.py`)
+
+### Objective
+50% of `gate20/sys-dev` (`13/26` systems) and 8 of the 31 Sheetly benchmark pieces are **4-staff String Quartets / Chorales (`sq*`, with alto clef `clef-C-3`)**, whereas `big500` has **0** 4-staff pieces (`100%` 2–3 staff Lieder `ds*`). Add non-excluded 4-staff String Quartet systems from `data-gen/score-corpus/mscx-5000/OpenScore-StringQuartets` to `tmp-train/mvd-sysdata-full` so the model learns 4-staff layouts and `clef-C-3`.
+
+### Files to Read First
+- `data-gen/score-corpus/gate20/exclusion.json`
+- `data-gen/score-corpus/mscx-5000/composers-StringQuartets.csv`
+- `tmp-train/mvd/build_sys_data.py`
+
+### Exact Steps
+1. Check existing rendered quartet pages or render at least 50 non-excluded String Quartet `.mscx` scores from `data-gen/score-corpus/mscx-5000/OpenScore-StringQuartets` via `score-render` (`--musescore-dpi 300`, strictly skipping every work/stem in `data-gen/score-corpus/gate20/exclusion.json` and `tmp-train/mscx-5000-test-works.txt` if present) into `data-gen/score-corpus/sq-renders/`.
+2. Run `tmp-train/mvd/build_sys_data.py` (supporting multiple `--renders` dirs or merging into `tmp-train/mvd-sysdata-full`) to add ≥800 clean 4-staff `sq*` system crops + 3 `photo-degrade` variants each (`≥2,400` degraded `sq*` crops) alongside the existing `7,189` clean + `21,567` degraded `ds*` crops.
+3. Verify `manifest.json` records `gate20_leaked == 0` and at least `800` clean `sq*` systems.
+
+### Verification Command
+```powershell
+.\.venv\Scripts\python.exe -c "import json, glob; m=json.load(open('tmp-train/mvd-sysdata-full/manifest.json')); sq=glob.glob('tmp-train/mvd-sysdata-full/sq*-bekern.txt'); print('total clean:', m['clean_systems'], 'sq systems:', len(sq), 'leaked:', m['gate20_leaked']); assert len(sq) >= 800 and m['gate20_leaked'] == 0"
+```
+
+### Pass Criteria
+- At least `800` clean `sq*` 4-staff systems (+ `2,400` degraded variants) added to `tmp-train/mvd-sysdata-full`, `gate20_leaked == 0`, and 100% `bekern-decode` validity.
+
+---
+
+## `[ ]` Task T1.6d — Train `MvdNet` v2.1 on Full Mixed Corpus (`sys-v2g`) & Pass Gate 2 (`>0.22` F1) and Gate 3 (`>0.50` F1)
+
+### Objective
+Train `MvdNet` v2.1 (with fixed `LayerScale`, spatial `LayerNorm` + DC-centering, `bar`-only `3×` weight, content-only `--tok-dropout 0.20`, and `--trunk-lr-mult 0.1`) on the full `1:3` clean+degraded `mvd-sysdata-full` (`ds*` + `sq*`) corpus, and pass **Gate 2** (`SER < 0.48`, `strict-F1 > 0.22`) and **Gate 3** (`SER < 0.15`, `strict-F1 > 0.50`).
+
+### Exact Steps
+1. Launch `MvdNet` v2.1 training on the full `1:3` clean+degraded mix:
+   ```powershell
+   .\.venv\Scripts\python.exe -u tmp-train/mvd/train.py --renders tmp-train/mvd-sysdata-full --targets tmp-train/mvd-sysdata-full --height 256 --batch-size 4 --accum 2 --steps 45000 --eval-every 1000 --lr 3e-4 --trunk-lr-mult 0.1 --warmup 500 --cosine --shuffle --pretrained --sample-p 0.0 --tok-weight 3.0 --tok-dropout 0.20 --seed 0 --out tmp-train/mvd-runs/sys-v2g
+   ```
+2. At micro-step `15000` (informational health check) and micro-step `45000` (end of run), run `tmp-train/mvd/probe_gate_acc.py` and `tmp-train/mvd/eval_sys_gate.py`.
+   - *(Note: If at micro-step `20000`, `degraded_sys_f1_median` on `eval_sys_gate.py` is already `> 0.22` and `SER < 0.48`, Gate 2 is passed! If raw unrectified strips plateau between `0.25` and `0.45` F1 due to `photo-degrade` perspective/curl on 4-staff systems, proceed immediately to `T2.0`–`T2.4` Canonical 4-Slot Rectification + `HeatNet` fusion to clear Gate 3 `>0.50` and Gate 4 `>0.90` together.)*
+
+### Verification Command
+```powershell
+.\.venv\Scripts\python.exe tmp-train/mvd/probe_gate_acc.py --ckpt tmp-train/mvd-runs/sys-v2g/ckpt-45000.pt --out data-gen/score-corpus/gate20/probe_gate_sys_v2g.json
+.\.venv\Scripts\python.exe tmp-train/mvd/eval_sys_gate.py --ckpt tmp-train/mvd-runs/sys-v2g/ckpt-45000.pt --out data-gen/score-corpus/gate20/probe_report_sys_v2g.json
+.\.venv\Scripts\python.exe -c "import json; r=json.load(open('data-gen/score-corpus/gate20/probe_report_sys_v2g.json')); print(r['summary']); assert r['summary']['degraded_sys_ser_median'] < 0.48 and r['summary']['degraded_sys_f1_median'] > 0.22"
+```
+
+### Pass Criteria
+- **Gate 2 passed:** Held-out `gate20/sys-dev` degraded median `SER < 0.48` AND median `strict-F1 > 0.22` (and `degraded_body_gap >= +0.10` in `probe_gate_acc.py`).
+- Record all measured numbers in `progress.md` and commit.
