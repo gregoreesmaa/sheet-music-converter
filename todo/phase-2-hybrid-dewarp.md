@@ -6,7 +6,7 @@ Back to master checklist: [../todo.md](../todo.md)
 
 ---
 
-## `[ ]` Task T2.0 — Stage Permanent In-Tree Copy of the 31-Piece Sheetly Benchmark (`data-gen/score-corpus/suite31/`)
+## `[x]` Task T2.0 — Stage Permanent In-Tree Copy of the 31-Piece Sheetly Benchmark (`data-gen/score-corpus/suite31/`)
 
 ### Objective
 Currently the 31-piece Sheetly benchmark inputs and page-1 ground-truth cuts reside in `%TEMP%\ours`, `%TEMP%\oursph`, `%TEMP%\omrleg`, and `%TEMP%\sheetly\bundle\bundle`, where a Windows temp cleanup would erase them. Stage an immutable, SHA-256-verified copy into `data-gen/score-corpus/suite31/` (git-ignored binary images, tracked `suite31_manifest.json`).

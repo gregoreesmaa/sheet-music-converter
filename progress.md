@@ -814,3 +814,21 @@ All numbers below are measured on disk, never projected.
   `0.19` already misses Gate 3's `< 0.15`. Effect: freeze sys-v2g as
   the unrectified baseline, route to T2.0–T2.4 per plan. T1.6d stays
   `[ ]` (a future run may still claim it; the committed code stays).
+
+## 12. T2.0 Execution Log (2026-11-08, VERIFIED exit 0, 93/93 hashes)
+
+- **Staging (subagent, controller re-ran spec commands fresh):**
+  `tmp-train/mvd/stage_suite31.py` (tmp+rename copies, re-read hash
+  verify, idempotent `--check-only`) staged 31 clean (`ours/cr-<slug>/
+  page.png`), 31 photo (`oursph/`, all `.png`), 31 page-1 GT cuts
+  (`omrleg/gt-p1-<slug>.musicxml`) + `suite31_manifest.json` with
+  per-file SHA-256 and per-domain competitor scores from
+  `benchmark-results.json` (`clean31`/`photo31`; nulls preserved).
+- **Verification:** script exit `0` (`93 files, all SHA-256 verified`);
+  spec assert `pieces == 31` exit `0` (controller re-ran both).
+- **Commit policy:** `clean/` + `photo/` git-ignored (93 PNGs stay on
+  disk); `gt/` + `suite31_manifest.json` + script tracked.
+- **Deviations:** per-piece `cr-<slug>/page.png` dirs (per `run-31.sh`
+  convention, slugs from bundle `manifest.json`); competitor scores
+  from `benchmark-results.json` (manifest holds only slugs + p1 counts);
+  multi-page pieces stage page 1 only with `p1_measures`.

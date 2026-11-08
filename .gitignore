@@ -25,3 +25,5 @@ data-gen/score-corpus/sq-symbox/
 data-gen/score-corpus/sq-stage-in/
 tmp-train/det-data/*.png
 tmp-train/det-data/*.jpg
+data-gen/score-corpus/suite31/clean/
+data-gen/score-corpus/suite31/photo/

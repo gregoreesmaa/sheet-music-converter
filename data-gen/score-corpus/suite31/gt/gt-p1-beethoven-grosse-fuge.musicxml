@@ -1,0 +1,3783 @@
+<?xml version='1.0' encoding='utf-8'?>
+<score-partwise version="4.0">
+  <movement-title>String Quartet Op. 133 (Große Fuge)</movement-title>
+  <identification>
+    <creator type="composer">Ludwig van Beethoven</creator>
+    <encoding>
+      <encoding-date>2026-08-22</encoding-date>
+      <software>music21 v.10.5.0</software>
+      <software>Finale v26.2.2 for Mac</software>
+      <supports element="beam" type="yes" />
+      <supports element="stem" type="yes" />
+      <supports element="accidental" type="yes" />
+      <supports attribute="new-system" element="print" type="yes" value="yes" />
+      <supports attribute="new-page" element="print" type="yes" value="yes" />
+    </encoding>
+  </identification>
+  <defaults>
+    <scaling>
+      <millimeters>7.2319</millimeters>
+      <tenths>40</tenths>
+    </scaling>
+    <page-layout>
+      <page-height>1545</page-height>
+      <page-width>1194</page-width>
+      <page-margins>
+        <left-margin>70</left-margin>
+        <right-margin>70</right-margin>
+        <top-margin>88</top-margin>
+        <bottom-margin>88</bottom-margin>
+      </page-margins>
+    </page-layout>
+    <system-layout>
+      <system-margins>
+        <left-margin>0</left-margin>
+        <right-margin>0</right-margin>
+      </system-margins>
+      <system-distance>121</system-distance>
+      <top-system-distance>70</top-system-distance>
+    </system-layout>
+    <staff-layout>
+      <staff-distance>80</staff-distance>
+    </staff-layout>
+    <appearance>
+      <line-width type="stem">0.918</line-width>
+      <line-width type="beam">5</line-width>
+      <line-width type="staff">0.918</line-width>
+      <line-width type="light barline">0.918</line-width>
+      <line-width type="heavy barline">5</line-width>
+      <line-width type="leger">1.0807</line-width>
+      <line-width type="ending">0.957</line-width>
+      <line-width type="wedge">0.918</line-width>
+      <line-width type="enclosure">0.918</line-width>
+      <line-width type="tuplet bracket">0.918</line-width>
+      <note-size type="grace">60</note-size>
+      <note-size type="cue">60</note-size>
+      <distance type="hyphen">120</distance>
+      <distance type="beam">7.5</distance>
+    </appearance>
+    <music-font font-family="Maestro,engraved" font-size="20.5" />
+    <word-font font-family="Times New Roman" font-size="10.25" />
+  </defaults>
+  <credit page="1">
+    <credit-words default-x="597" default-y="1440" font-size="24" justify="center" valign="top">String Quartet Op. 133 (Große Fuge)</credit-words>
+  </credit>
+  <credit page="1">
+    <credit-words default-x="1124" default-y="1362" font-size="12" justify="right" valign="top">Ludwig van Beethoven</credit-words>
+  </credit>
+  <credit page="1">
+    <credit-words default-x="70" default-y="1453" font-size="12" valign="top">Score</credit-words>
+  </credit>
+  <credit page="2">
+    <credit-words default-x="70" default-y="1481" font-size="12" valign="top">2</credit-words>
+  </credit>
+  <credit page="2">
+    <credit-words default-x="597" default-y="1481" font-size="12" justify="center" valign="top">String Quartet Op. 133 (Große Fuge)</credit-words>
+  </credit>
+  <credit page="3">
+    <credit-words default-x="1124" default-y="1481" font-size="12" halign="right" valign="top">3</credit-words>
+  </credit>
+  <credit page="3">
+    <credit-words default-x="597" default-y="1481" font-size="12" justify="center" valign="top">String Quartet Op. 133 (Große Fuge)</credit-words>
+  </credit>
+  <credit page="4">
+    <credit-words default-x="70" default-y="1481" font-size="12" valign="top">4</credit-words>
+  </credit>
+  <credit page="4">
+    <credit-words default-x="597" default-y="1481" font-size="12" justify="center" valign="top">String Quartet Op. 133 (Große Fuge)</credit-words>
+  </credit>
+  <credit page="5">
+    <credit-words default-x="1124" default-y="1481" font-size="12" halign="right" valign="top">5</credit-words>
+  </credit>
+  <credit page="5">
+    <credit-words default-x="597" default-y="1481" font-size="12" justify="center" valign="top">String Quartet Op. 133 (Große Fuge)</credit-words>
+  </credit>
+  <credit page="6">
+    <credit-words default-x="70" default-y="1481" font-size="12" valign="top">6</credit-words>
+  </credit>
+  <credit page="6">
+    <credit-words default-x="597" default-y="1481" font-size="12" justify="center" valign="top">String Quartet Op. 133 (Große Fuge)</credit-words>
+  </credit>
+  <credit page="7">
+    <credit-words default-x="1124" default-y="1481" font-size="12" halign="right" valign="top">7</credit-words>
+  </credit>
+  <credit page="7">
+    <credit-words default-x="597" default-y="1481" font-size="12" justify="center" valign="top">String Quartet Op. 133 (Große Fuge)</credit-words>
+  </credit>
+  <credit page="8">
+    <credit-words default-x="70" default-y="1481" font-size="12" valign="top">8</credit-words>
+  </credit>
+  <credit page="8">
+    <credit-words default-x="597" default-y="1481" font-size="12" justify="center" valign="top">String Quartet Op. 133 (Große Fuge)</credit-words>
+  </credit>
+  <credit page="9">
+    <credit-words default-x="1124" default-y="1481" font-size="12" halign="right" valign="top">9</credit-words>
+  </credit>
+  <credit page="9">
+    <credit-words default-x="597" default-y="1481" font-size="12" justify="center" valign="top">String Quartet Op. 133 (Große Fuge)</credit-words>
+  </credit>
+  <credit page="10">
+    <credit-words default-x="70" default-y="1481" font-size="12" valign="top">10</credit-words>
+  </credit>
+  <credit page="10">
+    <credit-words default-x="597" default-y="1481" font-size="12" justify="center" valign="top">String Quartet Op. 133 (Große Fuge)</credit-words>
+  </credit>
+  <credit page="11">
+    <credit-words default-x="1124" default-y="1481" font-size="12" halign="right" valign="top">11</credit-words>
+  </credit>
+  <credit page="11">
+    <credit-words default-x="597" default-y="1481" font-size="12" justify="center" valign="top">String Quartet Op. 133 (Große Fuge)</credit-words>
+  </credit>
+  <credit page="12">
+    <credit-words default-x="70" default-y="1481" font-size="12" valign="top">12</credit-words>
+  </credit>
+  <credit page="12">
+    <credit-words default-x="597" default-y="1481" font-size="12" justify="center" valign="top">String Quartet Op. 133 (Große Fuge)</credit-words>
+  </credit>
+  <credit page="13">
+    <credit-words default-x="1124" default-y="1481" font-size="12" halign="right" valign="top">13</credit-words>
+  </credit>
+  <credit page="13">
+    <credit-words default-x="597" default-y="1481" font-size="12" justify="center" valign="top">String Quartet Op. 133 (Große Fuge)</credit-words>
+  </credit>
+  <credit page="14">
+    <credit-words default-x="70" default-y="1481" font-size="12" valign="top">14</credit-words>
+  </credit>
+  <credit page="14">
+    <credit-words default-x="597" default-y="1481" font-size="12" justify="center" valign="top">String Quartet Op. 133 (Große Fuge)</credit-words>
+  </credit>
+  <credit page="15">
+    <credit-words default-x="1124" default-y="1481" font-size="12" halign="right" valign="top">15</credit-words>
+  </credit>
+  <credit page="15">
+    <credit-words default-x="597" default-y="1481" font-size="12" justify="center" valign="top">String Quartet Op. 133 (Große Fuge)</credit-words>
+  </credit>
+  <credit page="16">
+    <credit-words default-x="70" default-y="1481" font-size="12" valign="top">16</credit-words>
+  </credit>
+  <credit page="16">
+    <credit-words default-x="597" default-y="1481" font-size="12" justify="center" valign="top">String Quartet Op. 133 (Große Fuge)</credit-words>
+  </credit>
+  <credit page="17">
+    <credit-words default-x="1124" default-y="1481" font-size="12" halign="right" valign="top">17</credit-words>
+  </credit>
+  <credit page="17">
+    <credit-words default-x="597" default-y="1481" font-size="12" justify="center" valign="top">String Quartet Op. 133 (Große Fuge)</credit-words>
+  </credit>
+  <credit page="18">
+    <credit-words default-x="70" default-y="1481" font-size="12" valign="top">18</credit-words>
+  </credit>
+  <credit page="18">
+    <credit-words default-x="597" default-y="1481" font-size="12" justify="center" valign="top">String Quartet Op. 133 (Große Fuge)</credit-words>
+  </credit>
+  <credit page="19">
+    <credit-words default-x="1124" default-y="1481" font-size="12" halign="right" valign="top">19</credit-words>
+  </credit>
+  <credit page="19">
+    <credit-words default-x="597" default-y="1481" font-size="12" justify="center" valign="top">String Quartet Op. 133 (Große Fuge)</credit-words>
+  </credit>
+  <credit page="20">
+    <credit-words default-x="70" default-y="1481" font-size="12" valign="top">20</credit-words>
+  </credit>
+  <credit page="20">
+    <credit-words default-x="597" default-y="1481" font-size="12" justify="center" valign="top">String Quartet Op. 133 (Große Fuge)</credit-words>
+  </credit>
+  <credit page="21">
+    <credit-words default-x="1124" default-y="1481" font-size="12" halign="right" valign="top">21</credit-words>
+  </credit>
+  <credit page="21">
+    <credit-words default-x="597" default-y="1481" font-size="12" justify="center" valign="top">String Quartet Op. 133 (Große Fuge)</credit-words>
+  </credit>
+  <credit page="22">
+    <credit-words default-x="70" default-y="1481" font-size="12" valign="top">22</credit-words>
+  </credit>
+  <credit page="22">
+    <credit-words default-x="597" default-y="1481" font-size="12" justify="center" valign="top">String Quartet Op. 133 (Große Fuge)</credit-words>
+  </credit>
+  <credit page="23">
+    <credit-words default-x="1124" default-y="1481" font-size="12" halign="right" valign="top">23</credit-words>
+  </credit>
+  <credit page="23">
+    <credit-words default-x="597" default-y="1481" font-size="12" justify="center" valign="top">String Quartet Op. 133 (Große Fuge)</credit-words>
+  </credit>
+  <credit page="24">
+    <credit-words default-x="70" default-y="1481" font-size="12" valign="top">24</credit-words>
+  </credit>
+  <credit page="24">
+    <credit-words default-x="597" default-y="1481" font-size="12" justify="center" valign="top">String Quartet Op. 133 (Große Fuge)</credit-words>
+  </credit>
+  <credit page="25">
+    <credit-words default-x="1124" default-y="1481" font-size="12" halign="right" valign="top">25</credit-words>
+  </credit>
+  <credit page="25">
+    <credit-words default-x="597" default-y="1481" font-size="12" justify="center" valign="top">String Quartet Op. 133 (Große Fuge)</credit-words>
+  </credit>
+  <credit page="26">
+    <credit-words default-x="70" default-y="1481" font-size="12" valign="top">26</credit-words>
+  </credit>
+  <credit page="26">
+    <credit-words default-x="597" default-y="1481" font-size="12" justify="center" valign="top">String Quartet Op. 133 (Große Fuge)</credit-words>
+  </credit>
+  <credit page="27">
+    <credit-words default-x="1124" default-y="1481" font-size="12" halign="right" valign="top">27</credit-words>
+  </credit>
+  <credit page="27">
+    <credit-words default-x="597" default-y="1481" font-size="12" justify="center" valign="top">String Quartet Op. 133 (Große Fuge)</credit-words>
+  </credit>
+  <credit page="28">
+    <credit-words default-x="70" default-y="1481" font-size="12" valign="top">28</credit-words>
+  </credit>
+  <credit page="28">
+    <credit-words default-x="597" default-y="1481" font-size="12" justify="center" valign="top">String Quartet Op. 133 (Große Fuge)</credit-words>
+  </credit>
+  <credit page="29">
+    <credit-words default-x="1124" default-y="1481" font-size="12" halign="right" valign="top">29</credit-words>
+  </credit>
+  <credit page="29">
+    <credit-words default-x="597" default-y="1481" font-size="12" justify="center" valign="top">String Quartet Op. 133 (Große Fuge)</credit-words>
+  </credit>
+  <credit page="30">
+    <credit-words default-x="70" default-y="1481" font-size="12" valign="top">30</credit-words>
+  </credit>
+  <credit page="30">
+    <credit-words default-x="597" default-y="1481" font-size="12" justify="center" valign="top">String Quartet Op. 133 (Große Fuge)</credit-words>
+  </credit>
+  <credit page="31">
+    <credit-words default-x="1124" default-y="1481" font-size="12" halign="right" valign="top">31</credit-words>
+  </credit>
+  <credit page="31">
+    <credit-words default-x="597" default-y="1481" font-size="12" justify="center" valign="top">String Quartet Op. 133 (Große Fuge)</credit-words>
+  </credit>
+  <credit page="32">
+    <credit-words default-x="70" default-y="1481" font-size="12" valign="top">32</credit-words>
+  </credit>
+  <credit page="32">
+    <credit-words default-x="597" default-y="1481" font-size="12" justify="center" valign="top">String Quartet Op. 133 (Große Fuge)</credit-words>
+  </credit>
+  <credit page="33">
+    <credit-words default-x="1124" default-y="1481" font-size="12" halign="right" valign="top">33</credit-words>
+  </credit>
+  <credit page="33">
+    <credit-words default-x="597" default-y="1481" font-size="12" justify="center" valign="top">String Quartet Op. 133 (Große Fuge)</credit-words>
+  </credit>
+  <credit page="34">
+    <credit-words default-x="70" default-y="1481" font-size="12" valign="top">34</credit-words>
+  </credit>
+  <credit page="34">
+    <credit-words default-x="597" default-y="1481" font-size="12" justify="center" valign="top">String Quartet Op. 133 (Große Fuge)</credit-words>
+  </credit>
+  <credit page="35">
+    <credit-words default-x="1124" default-y="1481" font-size="12" halign="right" valign="top">35</credit-words>
+  </credit>
+  <credit page="35">
+    <credit-words default-x="597" default-y="1481" font-size="12" justify="center" valign="top">String Quartet Op. 133 (Große Fuge)</credit-words>
+  </credit>
+  <credit page="36">
+    <credit-words default-x="70" default-y="1481" font-size="12" valign="top">36</credit-words>
+  </credit>
+  <credit page="36">
+    <credit-words default-x="597" default-y="1481" font-size="12" justify="center" valign="top">String Quartet Op. 133 (Große Fuge)</credit-words>
+  </credit>
+  <credit page="37">
+    <credit-words default-x="1124" default-y="1481" font-size="12" halign="right" valign="top">37</credit-words>
+  </credit>
+  <credit page="37">
+    <credit-words default-x="597" default-y="1481" font-size="12" justify="center" valign="top">String Quartet Op. 133 (Große Fuge)</credit-words>
+  </credit>
+  <credit page="38">
+    <credit-words default-x="70" default-y="1481" font-size="12" valign="top">38</credit-words>
+  </credit>
+  <credit page="38">
+    <credit-words default-x="597" default-y="1481" font-size="12" justify="center" valign="top">String Quartet Op. 133 (Große Fuge)</credit-words>
+  </credit>
+  <credit page="39">
+    <credit-words default-x="1124" default-y="1481" font-size="12" halign="right" valign="top">39</credit-words>
+  </credit>
+  <credit page="39">
+    <credit-words default-x="597" default-y="1481" font-size="12" justify="center" valign="top">String Quartet Op. 133 (Große Fuge)</credit-words>
+  </credit>
+  <credit page="40">
+    <credit-words default-x="70" default-y="1481" font-size="12" valign="top">40</credit-words>
+  </credit>
+  <credit page="40">
+    <credit-words default-x="597" default-y="1481" font-size="12" justify="center" valign="top">String Quartet Op. 133 (Große Fuge)</credit-words>
+  </credit>
+  <credit page="41">
+    <credit-words default-x="1124" default-y="1481" font-size="12" halign="right" valign="top">41</credit-words>
+  </credit>
+  <credit page="41">
+    <credit-words default-x="597" default-y="1481" font-size="12" justify="center" valign="top">String Quartet Op. 133 (Große Fuge)</credit-words>
+  </credit>
+  <credit page="42">
+    <credit-words default-x="70" default-y="1481" font-size="12" valign="top">42</credit-words>
+  </credit>
+  <credit page="42">
+    <credit-words default-x="597" default-y="1481" font-size="12" justify="center" valign="top">String Quartet Op. 133 (Große Fuge)</credit-words>
+  </credit>
+  <credit page="43">
+    <credit-words default-x="1124" default-y="1481" font-size="12" halign="right" valign="top">43</credit-words>
+  </credit>
+  <credit page="43">
+    <credit-words default-x="597" default-y="1481" font-size="12" justify="center" valign="top">String Quartet Op. 133 (Große Fuge)</credit-words>
+  </credit>
+  <credit page="44">
+    <credit-words default-x="70" default-y="1481" font-size="12" valign="top">44</credit-words>
+  </credit>
+  <credit page="44">
+    <credit-words default-x="597" default-y="1481" font-size="12" justify="center" valign="top">String Quartet Op. 133 (Große Fuge)</credit-words>
+  </credit>
+  <credit page="45">
+    <credit-words default-x="1124" default-y="1481" font-size="12" halign="right" valign="top">45</credit-words>
+  </credit>
+  <credit page="45">
+    <credit-words default-x="597" default-y="1481" font-size="12" justify="center" valign="top">String Quartet Op. 133 (Große Fuge)</credit-words>
+  </credit>
+  <credit page="46">
+    <credit-words default-x="70" default-y="1481" font-size="12" valign="top">46</credit-words>
+  </credit>
+  <credit page="46">
+    <credit-words default-x="597" default-y="1481" font-size="12" justify="center" valign="top">String Quartet Op. 133 (Große Fuge)</credit-words>
+  </credit>
+  <credit page="47">
+    <credit-words default-x="1124" default-y="1481" font-size="12" halign="right" valign="top">47</credit-words>
+  </credit>
+  <credit page="47">
+    <credit-words default-x="597" default-y="1481" font-size="12" justify="center" valign="top">String Quartet Op. 133 (Große Fuge)</credit-words>
+  </credit>
+  <credit page="48">
+    <credit-words default-x="70" default-y="1481" font-size="12" valign="top">48</credit-words>
+  </credit>
+  <credit page="48">
+    <credit-words default-x="597" default-y="1481" font-size="12" justify="center" valign="top">String Quartet Op. 133 (Große Fuge)</credit-words>
+  </credit>
+  <credit page="49">
+    <credit-words default-x="1124" default-y="1481" font-size="12" halign="right" valign="top">49</credit-words>
+  </credit>
+  <credit page="49">
+    <credit-words default-x="597" default-y="1481" font-size="12" justify="center" valign="top">String Quartet Op. 133 (Große Fuge)</credit-words>
+  </credit>
+  <credit page="50">
+    <credit-words default-x="70" default-y="1481" font-size="12" valign="top">50</credit-words>
+  </credit>
+  <credit page="50">
+    <credit-words default-x="597" default-y="1481" font-size="12" justify="center" valign="top">String Quartet Op. 133 (Große Fuge)</credit-words>
+  </credit>
+  <credit page="51">
+    <credit-words default-x="1124" default-y="1481" font-size="12" halign="right" valign="top">51</credit-words>
+  </credit>
+  <credit page="51">
+    <credit-words default-x="597" default-y="1481" font-size="12" justify="center" valign="top">String Quartet Op. 133 (Große Fuge)</credit-words>
+  </credit>
+  <credit page="52">
+    <credit-words default-x="70" default-y="1481" font-size="12" valign="top">52</credit-words>
+  </credit>
+  <credit page="52">
+    <credit-words default-x="597" default-y="1481" font-size="12" justify="center" valign="top">String Quartet Op. 133 (Große Fuge)</credit-words>
+  </credit>
+  <credit page="53">
+    <credit-words default-x="1124" default-y="1481" font-size="12" halign="right" valign="top">53</credit-words>
+  </credit>
+  <credit page="53">
+    <credit-words default-x="597" default-y="1481" font-size="12" justify="center" valign="top">String Quartet Op. 133 (Große Fuge)</credit-words>
+  </credit>
+  <credit page="54">
+    <credit-words default-x="70" default-y="1481" font-size="12" valign="top">54</credit-words>
+  </credit>
+  <credit page="54">
+    <credit-words default-x="597" default-y="1481" font-size="12" justify="center" valign="top">String Quartet Op. 133 (Große Fuge)</credit-words>
+  </credit>
+  <credit page="55">
+    <credit-words default-x="1124" default-y="1481" font-size="12" halign="right" valign="top">55</credit-words>
+  </credit>
+  <credit page="55">
+    <credit-words default-x="597" default-y="1481" font-size="12" justify="center" valign="top">String Quartet Op. 133 (Große Fuge)</credit-words>
+  </credit>
+  <part-list>
+    <part-group number="1" type="start">
+      <group-symbol default-x="-5">bracket</group-symbol>
+      <group-barline>yes</group-barline>
+    </part-group>
+    <score-part id="P1">
+      <part-name>1st Violin</part-name>
+      <part-abbreviation>Vln</part-abbreviation>
+      <score-instrument id="I099e9702c22cc53cd33b783b90e9e870">
+        <instrument-name>Violin</instrument-name>
+        <instrument-abbreviation>Vln</instrument-abbreviation>
+      </score-instrument>
+      <midi-instrument id="I099e9702c22cc53cd33b783b90e9e870">
+        <midi-channel>1</midi-channel>
+        <midi-program>41</midi-program>
+      </midi-instrument>
+    </score-part>
+    <score-part id="P2">
+      <part-name>2nd Violin</part-name>
+      <part-abbreviation>Vln</part-abbreviation>
+      <score-instrument id="I83e793df2da58ef0d5ac462a420ae610">
+        <instrument-name>Violin</instrument-name>
+        <instrument-abbreviation>Vln</instrument-abbreviation>
+      </score-instrument>
+      <midi-instrument id="I83e793df2da58ef0d5ac462a420ae610">
+        <midi-channel>2</midi-channel>
+        <midi-program>41</midi-program>
+      </midi-instrument>
+    </score-part>
+    <score-part id="P3">
+      <part-name>Viola</part-name>
+      <part-abbreviation>Vla</part-abbreviation>
+      <score-instrument id="I0ac82a17fdc3fc9a8499b13a907e8fbf">
+        <instrument-name>Viola</instrument-name>
+        <instrument-abbreviation>Vla</instrument-abbreviation>
+      </score-instrument>
+      <midi-instrument id="I0ac82a17fdc3fc9a8499b13a907e8fbf">
+        <midi-channel>3</midi-channel>
+        <midi-program>42</midi-program>
+      </midi-instrument>
+    </score-part>
+    <score-part id="P4">
+      <part-name>Cello</part-name>
+      <part-abbreviation>Vc</part-abbreviation>
+      <score-instrument id="I04d18372894685f5d7884a8310f74a21">
+        <instrument-name>Cello</instrument-name>
+        <instrument-abbreviation>Vc</instrument-abbreviation>
+      </score-instrument>
+      <midi-instrument id="I04d18372894685f5d7884a8310f74a21">
+        <midi-channel>4</midi-channel>
+        <midi-program>43</midi-program>
+      </midi-instrument>
+    </score-part>
+    <part-group number="1" type="stop" />
+  </part-list>
+  
+  <part id="P1">
+    
+    <measure implicit="no" number="1" width="193">
+      <print page-number="1">
+        <system-layout>
+          <system-margins>
+            <left-margin>70</left-margin>
+            <right-margin>0</right-margin>
+          </system-margins>
+          <top-system-distance>211</top-system-distance>
+        </system-layout>
+        <measure-numbering>system</measure-numbering>
+      </print>
+      <attributes>
+        <divisions>10080</divisions>
+        <key>
+          <fifths>1</fifths>
+          <mode>major</mode>
+        </key>
+        <time>
+          <beats>6</beats>
+          <beat-type>8</beat-type>
+        </time>
+        <clef>
+          <sign>G</sign>
+          <line>2</line>
+        </clef>
+      </attributes>
+      <direction placement="above">
+        <direction-type>
+          <words default-y="32" font-weight="bold" relative-x="-65">Allegro</words>
+        </direction-type>
+      </direction>
+      <direction placement="above">
+        <direction-type>
+          <words />
+        </direction-type>
+        <sound tempo="216" />
+      </direction>
+      <note default-x="112">
+        <grace slash="yes" />
+        <pitch>
+          <step>G</step>
+          <octave>3</octave>
+        </pitch>
+        <type>16th</type>
+        <stem default-y="-12">up</stem>
+        <beam number="1">begin</beam>
+        <beam number="2">begin</beam>
+      </note>
+      <note default-x="127">
+        <grace slash="yes" />
+        <pitch>
+          <step>G</step>
+          <octave>4</octave>
+        </pitch>
+        <type>16th</type>
+        <stem default-y="-9">up</stem>
+        <beam number="1">end</beam>
+        <beam number="2">end</beam>
+      </note>
+      <note default-x="139">
+        <pitch>
+          <step>G</step>
+          <octave>5</octave>
+        </pitch>
+        <duration>30240</duration>
+        <tie type="start" />
+        <type>half</type>
+        <dot />
+        <stem default-y="-30">down</stem>
+        <notations>
+          <tied type="start" />
+        </notations>
+      </note>
+      <direction placement="below">
+        <direction-type>
+          <dynamics default-x="-36" default-y="-60">
+            <f />
+          </dynamics>
+        </direction-type>
+        <offset sound="yes">-27300</offset>
+        <sound dynamics="88" />
+      </direction>
+    </measure>
+    
+    <measure implicit="no" number="2" width="89">
+      <note default-x="16">
+        <pitch>
+          <step>G</step>
+          <octave>5</octave>
+        </pitch>
+        <duration>15120</duration>
+        <tie type="stop" />
+        <type>quarter</type>
+        <dot />
+        <stem default-y="-30">down</stem>
+        <notations>
+          <fermata type="upright" />
+          <tied type="stop" />
+        </notations>
+      </note>
+      <note default-x="46">
+        <pitch>
+          <step>G</step>
+          <octave>4</octave>
+        </pitch>
+        <duration>15120</duration>
+        <tie type="start" />
+        <type>quarter</type>
+        <dot />
+        <stem default-y="5">up</stem>
+        <notations>
+          <tied type="start" />
+        </notations>
+      </note>
+    </measure>
+    
+    <measure implicit="no" number="3" width="75">
+      <note default-x="16">
+        <pitch>
+          <step>G</step>
+          <octave>4</octave>
+        </pitch>
+        <duration>30240</duration>
+        <tie type="stop" />
+        <tie type="start" />
+        <type>half</type>
+        <dot />
+        <stem default-y="5">up</stem>
+        <notations>
+          <tied type="stop" />
+          <tied type="start" />
+        </notations>
+      </note>
+    </measure>
+    
+    <measure implicit="no" number="4" width="75">
+      <note default-x="16">
+        <pitch>
+          <step>G</step>
+          <octave>4</octave>
+        </pitch>
+        <duration>30240</duration>
+        <tie type="stop" />
+        <type>half</type>
+        <dot />
+        <stem default-y="5">up</stem>
+        <notations>
+          <tied type="stop" />
+        </notations>
+      </note>
+    </measure>
+    
+    <measure implicit="no" number="5" width="83">
+      <note default-x="26">
+        <pitch>
+          <step>G</step>
+          <alter>1</alter>
+          <octave>4</octave>
+        </pitch>
+        <duration>30240</duration>
+        <type>half</type>
+        <dot />
+        <accidental>sharp</accidental>
+        <stem default-y="5">up</stem>
+      </note>
+      <direction placement="below">
+        <direction-type>
+          <dynamics default-x="-36" default-y="-59">
+            <sf />
+          </dynamics>
+        </direction-type>
+        <offset sound="yes">-29820</offset>
+        <sound dynamics="107" />
+      </direction>
+    </measure>
+    
+    <measure implicit="no" number="6" width="82">
+      <direction placement="below">
+        <direction-type>
+          <dynamics default-x="-36" default-y="-69">
+            <sf />
+          </dynamics>
+        </direction-type>
+        <sound dynamics="107" />
+      </direction>
+      <note default-x="25">
+        <pitch>
+          <step>F</step>
+          <alter>0</alter>
+          <octave>5</octave>
+        </pitch>
+        <duration>30240</duration>
+        <type>half</type>
+        <dot />
+        <accidental>natural</accidental>
+        <stem default-y="-35">down</stem>
+      </note>
+    </measure>
+    
+    <measure implicit="no" number="7" width="73">
+      <direction placement="below">
+        <direction-type>
+          <dynamics default-x="-36" default-y="-68">
+            <sf />
+          </dynamics>
+        </direction-type>
+        <sound dynamics="107" />
+      </direction>
+      <note default-x="13">
+        <pitch>
+          <step>E</step>
+          <octave>5</octave>
+        </pitch>
+        <duration>30240</duration>
+        <type>half</type>
+        <dot />
+        <stem default-y="-40">down</stem>
+      </note>
+    </measure>
+    
+    <measure implicit="no" number="8" width="83">
+      <direction placement="below">
+        <direction-type>
+          <dynamics default-x="-36" default-y="-63">
+            <sf />
+          </dynamics>
+        </direction-type>
+        <sound dynamics="107" />
+      </direction>
+      <note default-x="26">
+        <pitch>
+          <step>G</step>
+          <alter>1</alter>
+          <octave>4</octave>
+        </pitch>
+        <duration>30240</duration>
+        <type>half</type>
+        <dot />
+        <accidental>sharp</accidental>
+        <stem default-y="5">up</stem>
+      </note>
+    </measure>
+    
+    <measure implicit="no" number="9" width="110">
+      <note default-x="13">
+        <pitch>
+          <step>E</step>
+          <octave>5</octave>
+        </pitch>
+        <duration>10080</duration>
+        <type>quarter</type>
+        <stem default-y="-40">down</stem>
+      </note>
+      <note default-x="37">
+        <rest />
+        <duration>5040</duration>
+        <type>eighth</type>
+      </note>
+      <note default-x="65">
+        <pitch>
+          <step>C</step>
+          <alter>1</alter>
+          <octave>6</octave>
+        </pitch>
+        <duration>10080</duration>
+        <type>quarter</type>
+        <accidental>sharp</accidental>
+        <stem default-y="-20">down</stem>
+      </note>
+      <note default-x="91">
+        <rest />
+        <duration>5040</duration>
+        <type>eighth</type>
+      </note>
+    </measure>
+    
+    <measure implicit="no" number="10" width="120">
+      <note default-x="24">
+        <pitch>
+          <step>G</step>
+          <alter>0</alter>
+          <octave>5</octave>
+        </pitch>
+        <duration>10080</duration>
+        <type>quarter</type>
+        <accidental>natural</accidental>
+        <stem default-y="-30">down</stem>
+        <notations>
+          <ornaments>
+            <trill-mark default-x="-2" default-y="27" placement="above" />
+          </ornaments>
+        </notations>
+      </note>
+      <note default-x="42">
+        <grace slash="yes" />
+        <pitch>
+          <step>F</step>
+          <alter>1</alter>
+          <octave>5</octave>
+        </pitch>
+        <type>16th</type>
+        <stem default-y="23">up</stem>
+        <beam number="1">begin</beam>
+        <beam number="2">begin</beam>
+      </note>
+      <note default-x="55">
+        <grace slash="yes" />
+        <pitch>
+          <step>G</step>
+          <octave>5</octave>
+        </pitch>
+        <type>16th</type>
+        <stem default-y="26">up</stem>
+        <beam number="1">end</beam>
+        <beam number="2">end</beam>
+      </note>
+      <note default-x="68">
+        <rest />
+        <duration>5040</duration>
+        <type>eighth</type>
+      </note>
+      <note default-x="85">
+        <rest />
+        <duration>10080</duration>
+        <type>quarter</type>
+        <notations>
+          <fermata type="upright" />
+        </notations>
+      </note>
+      <note default-x="103">
+        <rest />
+        <duration>5040</duration>
+        <type>eighth</type>
+      </note>
+    </measure>
+    
+    <measure implicit="no" number="11" width="190">
+      <print new-system="yes">
+        <system-layout>
+          <system-distance>114</system-distance>
+        </system-layout>
+      </print>
+      <note default-x="80">
+        <rest />
+        <duration>10080</duration>
+        <type>quarter</type>
+      </note>
+      <direction placement="below">
+        <direction-type>
+          <dynamics default-x="-36" default-y="-67">
+            <f />
+          </dynamics>
+        </direction-type>
+        <sound dynamics="88" />
+      </direction>
+      <note default-x="96">
+        <pitch>
+          <step>G</step>
+          <octave>4</octave>
+        </pitch>
+        <duration>5040</duration>
+        <type>eighth</type>
+        <stem default-y="5">up</stem>
+        <notations>
+          <slur bezier-x="-28" bezier-y="15" default-x="7" default-y="14" number="1" type="start" />
+        </notations>
+      </note>
+      <note default-x="134">
+        <pitch>
+          <step>G</step>
+          <alter>1</alter>
+          <octave>4</octave>
+        </pitch>
+        <duration>10080</duration>
+        <type>quarter</type>
+        <accidental>sharp</accidental>
+        <stem default-y="5">up</stem>
+      </note>
+      <note default-x="163">
+        <pitch>
+          <step>F</step>
+          <alter>0</alter>
+          <octave>5</octave>
+        </pitch>
+        <duration>5040</duration>
+        <type>eighth</type>
+        <accidental>natural</accidental>
+        <stem default-y="-35">down</stem>
+      </note>
+    </measure>
+    
+    <measure implicit="no" number="12" width="122">
+      <note default-x="13">
+        <pitch>
+          <step>E</step>
+          <octave>5</octave>
+        </pitch>
+        <duration>10080</duration>
+        <type>quarter</type>
+        <stem default-y="-40">down</stem>
+        <notations>
+          <slur number="1" type="stop" />
+          <articulations>
+            <staccato default-x="3" default-y="6" placement="above" />
+          </articulations>
+        </notations>
+      </note>
+      <note default-x="39">
+        <pitch>
+          <step>G</step>
+          <alter>1</alter>
+          <octave>4</octave>
+        </pitch>
+        <duration>5040</duration>
+        <type>eighth</type>
+        <accidental>sharp</accidental>
+        <stem default-y="5">up</stem>
+        <notations>
+          <slur bezier-x="-30" bezier-y="17" default-x="6" default-y="24" number="2" type="start" />
+        </notations>
+      </note>
+      <note default-x="71">
+        <pitch>
+          <step>A</step>
+          <alter>0</alter>
+          <octave>4</octave>
+        </pitch>
+        <duration>10080</duration>
+        <type>quarter</type>
+        <accidental>natural</accidental>
+        <stem default-y="10">up</stem>
+      </note>
+      <note default-x="99">
+        <pitch>
+          <step>F</step>
+          <alter>1</alter>
+          <octave>5</octave>
+        </pitch>
+        <duration>5040</duration>
+        <type>eighth</type>
+        <accidental>sharp</accidental>
+        <stem default-y="-35">down</stem>
+      </note>
+    </measure>
+    
+    <measure implicit="no" number="13" width="114">
+      <note default-x="25">
+        <pitch>
+          <step>G</step>
+          <alter>0</alter>
+          <octave>5</octave>
+        </pitch>
+        <duration>10080</duration>
+        <type>quarter</type>
+        <accidental>natural</accidental>
+        <stem default-y="-30">down</stem>
+        <notations>
+          <slur number="2" type="stop" />
+          <articulations>
+            <staccato default-x="3" default-y="16" placement="above" />
+          </articulations>
+        </notations>
+      </note>
+      <note default-x="51">
+        <rest />
+        <duration>5040</duration>
+        <type>eighth</type>
+      </note>
+      <note default-x="70">
+        <rest />
+        <duration>10080</duration>
+        <type>quarter</type>
+        <notations>
+          <fermata type="upright" />
+        </notations>
+      </note>
+      <note default-x="94">
+        <rest />
+        <duration>5040</duration>
+        <type>eighth</type>
+      </note>
+    </measure>
+    
+    <measure implicit="no" number="14" width="111">
+      <note default-x="13">
+        <rest />
+        <duration>10080</duration>
+        <type>quarter</type>
+      </note>
+      <note default-x="31">
+        <pitch>
+          <step>B</step>
+          <octave>3</octave>
+        </pitch>
+        <duration>5040</duration>
+        <type>eighth</type>
+        <stem default-y="-20">up</stem>
+        <notations>
+          <slur bezier-x="-20" bezier-y="-26" default-x="6" default-y="-43" number="3" placement="below" type="start" />
+        </notations>
+      </note>
+      <note default-x="59">
+        <pitch>
+          <step>C</step>
+          <octave>4</octave>
+        </pitch>
+        <duration>10080</duration>
+        <type>quarter</type>
+        <stem default-y="-15">up</stem>
+      </note>
+      <note default-x="90">
+        <pitch>
+          <step>B</step>
+          <alter>-1</alter>
+          <octave>4</octave>
+        </pitch>
+        <duration>5040</duration>
+        <type>eighth</type>
+        <accidental>flat</accidental>
+        <stem default-y="-55">down</stem>
+      </note>
+    </measure>
+    
+    <measure implicit="no" number="15" width="115">
+      <note default-x="13">
+        <pitch>
+          <step>A</step>
+          <octave>4</octave>
+        </pitch>
+        <duration>10080</duration>
+        <type>quarter</type>
+        <stem default-y="10">up</stem>
+        <notations>
+          <slur number="3" type="stop" />
+          <articulations>
+            <staccato default-x="3" default-y="-36" placement="below" />
+          </articulations>
+        </notations>
+      </note>
+      <note default-x="40">
+        <pitch>
+          <step>C</step>
+          <alter>1</alter>
+          <octave>4</octave>
+        </pitch>
+        <duration>5040</duration>
+        <type>eighth</type>
+        <accidental>sharp</accidental>
+        <stem default-y="-15">up</stem>
+        <notations>
+          <slur bezier-x="-24" bezier-y="31" default-x="6" default-y="3" number="4" type="start" />
+        </notations>
+      </note>
+      <note default-x="65">
+        <pitch>
+          <step>D</step>
+          <octave>4</octave>
+        </pitch>
+        <duration>10080</duration>
+        <type>quarter</type>
+        <stem default-y="-10">up</stem>
+      </note>
+      <note default-x="91">
+        <pitch>
+          <step>B</step>
+          <alter>0</alter>
+          <octave>4</octave>
+        </pitch>
+        <duration>5040</duration>
+        <type>eighth</type>
+        <accidental>natural</accidental>
+        <stem default-y="-55">down</stem>
+      </note>
+    </measure>
+    
+    <measure implicit="no" number="16" width="120">
+      <note default-x="25">
+        <pitch>
+          <step>C</step>
+          <alter>0</alter>
+          <octave>5</octave>
+        </pitch>
+        <duration>10080</duration>
+        <type>quarter</type>
+        <accidental>natural</accidental>
+        <stem default-y="-50">down</stem>
+        <notations>
+          <slur number="4" type="stop" />
+          <articulations>
+            <staccato default-x="3" default-y="-6" placement="above" />
+          </articulations>
+        </notations>
+      </note>
+      <note default-x="51">
+        <rest />
+        <duration>5040</duration>
+        <type>eighth</type>
+      </note>
+      <note default-x="70">
+        <rest />
+        <duration>10080</duration>
+        <type>quarter</type>
+        <notations>
+          <fermata type="upright" />
+        </notations>
+      </note>
+      <note default-x="94">
+        <rest />
+        <duration>5040</duration>
+        <type>eighth</type>
+      </note>
+      <barline location="right">
+        <bar-style>light-light</bar-style>
+      </barline>
+    </measure>
+    
+    <measure implicit="no" number="17" width="125">
+      <attributes>
+        <key>
+          <fifths>-1</fifths>
+          <mode>major</mode>
+        </key>
+        <time>
+          <beats>2</beats>
+          <beat-type>4</beat-type>
+        </time>
+      </attributes>
+      <note default-x="69">
+        <rest />
+        <duration>10080</duration>
+        <type>quarter</type>
+      </note>
+      <note default-x="96">
+        <pitch>
+          <step>F</step>
+          <alter>0</alter>
+          <octave>4</octave>
+        </pitch>
+        <duration>10080</duration>
+        <type>quarter</type>
+        <accidental>natural</accidental>
+        <stem default-y="0">up</stem>
+        <notations>
+          <slur bezier-x="-25" bezier-y="21" default-x="7" default-y="10" number="5" type="start" />
+        </notations>
+      </note>
+      <direction placement="below">
+        <direction-type>
+          <dynamics default-x="-36" default-y="-63">
+            <p />
+          </dynamics>
+        </direction-type>
+        <offset sound="yes">-9240</offset>
+        <sound dynamics="44" />
+      </direction>
+    </measure>
+    
+    <measure implicit="no" number="18" width="78">
+      <note default-x="23">
+        <pitch>
+          <step>G</step>
+          <alter>-1</alter>
+          <octave>4</octave>
+        </pitch>
+        <duration>10080</duration>
+        <type>quarter</type>
+        <accidental>flat</accidental>
+        <stem default-y="5">up</stem>
+      </note>
+      <note default-x="49">
+        <pitch>
+          <step>E</step>
+          <alter>-1</alter>
+          <octave>5</octave>
+        </pitch>
+        <duration>10080</duration>
+        <type>quarter</type>
+        <accidental>flat</accidental>
+        <stem default-y="-40">down</stem>
+      </note>
+    </measure>
+    
+    <measure implicit="no" number="19" width="78">
+      <note default-x="25">
+        <pitch>
+          <step>D</step>
+          <alter>-1</alter>
+          <octave>5</octave>
+        </pitch>
+        <duration>10080</duration>
+        <type>quarter</type>
+        <accidental>flat</accidental>
+        <stem default-y="-45">down</stem>
+      </note>
+      <note default-x="55">
+        <pitch>
+          <step>E</step>
+          <alter>0</alter>
+          <octave>4</octave>
+        </pitch>
+        <duration>10080</duration>
+        <type>quarter</type>
+        <accidental>natural</accidental>
+        <stem default-y="-5">up</stem>
+      </note>
+    </measure>
+    
+    <measure implicit="no" number="20" width="135">
+      <print new-page="yes" page-number="2" />
+      <note default-x="81">
+        <pitch>
+          <step>F</step>
+          <octave>4</octave>
+        </pitch>
+        <duration>10080</duration>
+        <type>quarter</type>
+        <stem default-y="0">up</stem>
+      </note>
+      <note default-x="117">
+        <pitch>
+          <step>E</step>
+          <alter>0</alter>
+          <octave>5</octave>
+        </pitch>
+        <duration>10080</duration>
+        <type>quarter</type>
+        <accidental>natural</accidental>
+        <stem default-y="-40">down</stem>
+      </note>
+    </measure>
+    
+    <measure implicit="no" number="21" width="82">
+      <note default-x="15">
+        <pitch>
+          <step>F</step>
+          <octave>5</octave>
+        </pitch>
+        <duration>10080</duration>
+        <type>quarter</type>
+        <stem default-y="-35">down</stem>
+        <notations>
+          <slur number="5" type="stop" />
+        </notations>
+      </note>
+      <note default-x="34">
+        <rest />
+        <duration>10080</duration>
+        <type>quarter</type>
+      </note>
+    </measure>
+    
+    <measure implicit="no" number="22" width="137">
+      <note>
+        <rest measure="yes" />
+        <duration>20160</duration>
+      </note>
+    </measure>
+    
+    <measure implicit="no" number="23" width="112">
+      <note>
+        <rest measure="yes" />
+        <duration>20160</duration>
+      </note>
+    </measure>
+    
+    </part>
+  
+  <part id="P2">
+    
+    <measure implicit="no" number="1" width="193">
+      <print>
+        <measure-numbering>none</measure-numbering>
+      </print>
+      <attributes>
+        <divisions>10080</divisions>
+        <key>
+          <fifths>1</fifths>
+          <mode>major</mode>
+        </key>
+        <time>
+          <beats>6</beats>
+          <beat-type>8</beat-type>
+        </time>
+        <clef>
+          <sign>G</sign>
+          <line>2</line>
+        </clef>
+      </attributes>
+      <note default-x="139">
+        <pitch>
+          <step>G</step>
+          <octave>3</octave>
+        </pitch>
+        <duration>30240</duration>
+        <tie type="start" />
+        <type>half</type>
+        <dot />
+        <stem>up</stem>
+        <notations>
+          <tied type="start" />
+        </notations>
+      </note>
+      <note default-x="139">
+        <chord />
+        <pitch>
+          <step>G</step>
+          <octave>4</octave>
+        </pitch>
+        <duration>30240</duration>
+        <tie type="start" />
+        <type>half</type>
+        <dot />
+        <stem>up</stem>
+        <notations>
+          <tied type="start" />
+        </notations>
+      </note>
+    </measure>
+    
+    <measure implicit="no" number="2" width="89">
+      <note default-x="16">
+        <pitch>
+          <step>G</step>
+          <octave>3</octave>
+        </pitch>
+        <duration>15120</duration>
+        <tie type="stop" />
+        <type>quarter</type>
+        <dot />
+        <stem>up</stem>
+        <notations>
+          <fermata type="inverted" />
+          <tied type="stop" />
+        </notations>
+      </note>
+      <note default-x="16">
+        <chord />
+        <pitch>
+          <step>G</step>
+          <octave>4</octave>
+        </pitch>
+        <duration>15120</duration>
+        <tie type="stop" />
+        <type>quarter</type>
+        <dot />
+        <stem>up</stem>
+        <notations>
+          <tied type="stop" />
+        </notations>
+      </note>
+      <note default-x="46">
+        <pitch>
+          <step>G</step>
+          <octave>3</octave>
+        </pitch>
+        <duration>15120</duration>
+        <tie type="start" />
+        <type>quarter</type>
+        <dot />
+        <stem default-y="-20">up</stem>
+        <notations>
+          <tied type="start" />
+        </notations>
+      </note>
+      <direction placement="above">
+        <direction-type>
+          <dynamics default-x="-36" default-y="29">
+            <ff />
+          </dynamics>
+        </direction-type>
+        <offset sound="yes">-12180</offset>
+        <sound dynamics="107" />
+      </direction>
+    </measure>
+    
+    <measure implicit="no" number="3" width="75">
+      <note default-x="16">
+        <pitch>
+          <step>G</step>
+          <octave>3</octave>
+        </pitch>
+        <duration>30240</duration>
+        <tie type="stop" />
+        <tie type="start" />
+        <type>half</type>
+        <dot />
+        <stem default-y="-20">up</stem>
+        <notations>
+          <tied type="stop" />
+          <tied type="start" />
+        </notations>
+      </note>
+    </measure>
+    
+    <measure implicit="no" number="4" width="75">
+      <note default-x="16">
+        <pitch>
+          <step>G</step>
+          <octave>3</octave>
+        </pitch>
+        <duration>30240</duration>
+        <tie type="stop" />
+        <type>half</type>
+        <dot />
+        <stem default-y="-20">up</stem>
+        <notations>
+          <tied type="stop" />
+        </notations>
+      </note>
+    </measure>
+    
+    <measure implicit="no" number="5" width="83">
+      <note default-x="26">
+        <pitch>
+          <step>G</step>
+          <alter>1</alter>
+          <octave>3</octave>
+        </pitch>
+        <duration>30240</duration>
+        <type>half</type>
+        <dot />
+        <accidental>sharp</accidental>
+        <stem default-y="-20">up</stem>
+      </note>
+    </measure>
+    
+    <measure implicit="no" number="6" width="82">
+      <direction placement="below">
+        <direction-type>
+          <dynamics default-x="-36" default-y="-69">
+            <sf />
+          </dynamics>
+        </direction-type>
+        <sound dynamics="107" />
+      </direction>
+      <note default-x="25">
+        <pitch>
+          <step>F</step>
+          <alter>0</alter>
+          <octave>4</octave>
+        </pitch>
+        <duration>30240</duration>
+        <type>half</type>
+        <dot />
+        <accidental>natural</accidental>
+        <stem default-y="0">up</stem>
+      </note>
+    </measure>
+    
+    <measure implicit="no" number="7" width="73">
+      <direction placement="below">
+        <direction-type>
+          <dynamics default-x="-36" default-y="-68">
+            <sf />
+          </dynamics>
+        </direction-type>
+        <sound dynamics="107" />
+      </direction>
+      <note default-x="13">
+        <pitch>
+          <step>E</step>
+          <octave>4</octave>
+        </pitch>
+        <duration>30240</duration>
+        <type>half</type>
+        <dot />
+        <stem default-y="-5">up</stem>
+      </note>
+    </measure>
+    
+    <measure implicit="no" number="8" width="83">
+      <note default-x="26">
+        <pitch>
+          <step>G</step>
+          <alter>1</alter>
+          <octave>3</octave>
+        </pitch>
+        <duration>30240</duration>
+        <type>half</type>
+        <dot />
+        <accidental>sharp</accidental>
+        <stem default-y="-20">up</stem>
+      </note>
+    </measure>
+    
+    <measure implicit="no" number="9" width="110">
+      <note default-x="13">
+        <pitch>
+          <step>E</step>
+          <octave>4</octave>
+        </pitch>
+        <duration>10080</duration>
+        <type>quarter</type>
+        <stem default-y="-5">up</stem>
+      </note>
+      <note default-x="37">
+        <rest />
+        <duration>5040</duration>
+        <type>eighth</type>
+      </note>
+      <note default-x="65">
+        <pitch>
+          <step>C</step>
+          <alter>1</alter>
+          <octave>5</octave>
+        </pitch>
+        <duration>10080</duration>
+        <type>quarter</type>
+        <accidental>sharp</accidental>
+        <stem default-y="-50">down</stem>
+      </note>
+      <note default-x="91">
+        <rest />
+        <duration>5040</duration>
+        <type>eighth</type>
+      </note>
+    </measure>
+    
+    <measure implicit="no" number="10" width="120">
+      <note default-x="24">
+        <pitch>
+          <step>G</step>
+          <alter>0</alter>
+          <octave>4</octave>
+        </pitch>
+        <duration>10080</duration>
+        <type>quarter</type>
+        <accidental>natural</accidental>
+        <stem default-y="5">up</stem>
+        <notations>
+          <ornaments>
+            <trill-mark default-x="-2" default-y="22" placement="above" />
+          </ornaments>
+        </notations>
+      </note>
+      <note default-x="42">
+        <grace slash="yes" />
+        <pitch>
+          <step>F</step>
+          <alter>1</alter>
+          <octave>4</octave>
+        </pitch>
+        <type>16th</type>
+        <stem default-y="-12">up</stem>
+        <beam number="1">begin</beam>
+        <beam number="2">begin</beam>
+      </note>
+      <note default-x="55">
+        <grace slash="yes" />
+        <pitch>
+          <step>G</step>
+          <octave>4</octave>
+        </pitch>
+        <type>16th</type>
+        <stem default-y="-9">up</stem>
+        <beam number="1">end</beam>
+        <beam number="2">end</beam>
+      </note>
+      <note default-x="68">
+        <rest />
+        <duration>5040</duration>
+        <type>eighth</type>
+      </note>
+      <note default-x="85">
+        <rest />
+        <duration>10080</duration>
+        <type>quarter</type>
+        <notations>
+          <fermata type="upright" />
+        </notations>
+      </note>
+      <note default-x="103">
+        <rest />
+        <duration>5040</duration>
+        <type>eighth</type>
+      </note>
+    </measure>
+    
+    <measure implicit="no" number="11" width="190">
+      <print new-system="yes" />
+      <note default-x="80">
+        <rest />
+        <duration>10080</duration>
+        <type>quarter</type>
+      </note>
+      <note default-x="96">
+        <pitch>
+          <step>G</step>
+          <octave>3</octave>
+        </pitch>
+        <duration>5040</duration>
+        <type>eighth</type>
+        <stem default-y="-20">up</stem>
+        <notations>
+          <slur bezier-x="-24" bezier-y="-27" default-x="7" default-y="-59" number="3" placement="below" type="start" />
+        </notations>
+      </note>
+      <note default-x="134">
+        <pitch>
+          <step>G</step>
+          <alter>1</alter>
+          <octave>3</octave>
+        </pitch>
+        <duration>10080</duration>
+        <type>quarter</type>
+        <accidental>sharp</accidental>
+        <stem default-y="-20">up</stem>
+      </note>
+      <note default-x="163">
+        <pitch>
+          <step>F</step>
+          <alter>0</alter>
+          <octave>4</octave>
+        </pitch>
+        <duration>5040</duration>
+        <type>eighth</type>
+        <accidental>natural</accidental>
+        <stem default-y="0">up</stem>
+      </note>
+    </measure>
+    
+    <measure implicit="no" number="12" width="122">
+      <note default-x="13">
+        <pitch>
+          <step>E</step>
+          <octave>4</octave>
+        </pitch>
+        <duration>10080</duration>
+        <type>quarter</type>
+        <stem default-y="-5">up</stem>
+        <notations>
+          <slur number="3" type="stop" />
+          <articulations>
+            <staccato default-x="3" default-y="-53" placement="below" />
+          </articulations>
+        </notations>
+      </note>
+      <note default-x="39">
+        <pitch>
+          <step>G</step>
+          <alter>1</alter>
+          <octave>3</octave>
+        </pitch>
+        <duration>5040</duration>
+        <type>eighth</type>
+        <accidental>sharp</accidental>
+        <stem default-y="-20">up</stem>
+        <notations>
+          <slur bezier-x="-23" bezier-y="-29" default-x="6" default-y="-52" number="4" placement="below" type="start" />
+        </notations>
+      </note>
+      <note default-x="71">
+        <pitch>
+          <step>A</step>
+          <alter>0</alter>
+          <octave>3</octave>
+        </pitch>
+        <duration>10080</duration>
+        <type>quarter</type>
+        <accidental>natural</accidental>
+        <stem default-y="-20">up</stem>
+      </note>
+      <note default-x="99">
+        <pitch>
+          <step>F</step>
+          <alter>1</alter>
+          <octave>4</octave>
+        </pitch>
+        <duration>5040</duration>
+        <type>eighth</type>
+        <accidental>sharp</accidental>
+        <stem default-y="0">up</stem>
+      </note>
+    </measure>
+    
+    <measure implicit="no" number="13" width="114">
+      <note default-x="25">
+        <pitch>
+          <step>G</step>
+          <alter>0</alter>
+          <octave>4</octave>
+        </pitch>
+        <duration>10080</duration>
+        <type>quarter</type>
+        <accidental>natural</accidental>
+        <stem default-y="5">up</stem>
+        <notations>
+          <slur number="4" type="stop" />
+          <articulations>
+            <staccato default-x="3" default-y="-46" placement="below" />
+          </articulations>
+        </notations>
+      </note>
+      <note default-x="51">
+        <rest />
+        <duration>5040</duration>
+        <type>eighth</type>
+      </note>
+      <note default-x="70">
+        <rest />
+        <duration>10080</duration>
+        <type>quarter</type>
+        <notations>
+          <fermata type="upright" />
+        </notations>
+      </note>
+      <note default-x="94">
+        <rest />
+        <duration>5040</duration>
+        <type>eighth</type>
+      </note>
+    </measure>
+    
+    <measure implicit="no" number="14" width="111">
+      <note default-x="13">
+        <rest />
+        <duration>10080</duration>
+        <type>quarter</type>
+      </note>
+      <direction placement="above">
+        <direction-type>
+          <dynamics default-x="-36" default-y="15">
+            <f />
+          </dynamics>
+        </direction-type>
+        <offset sound="yes">-4620</offset>
+        <sound dynamics="88" />
+      </direction>
+      <direction placement="below">
+        <direction-type>
+          <dynamics default-x="-36" default-y="-75">
+            <f />
+          </dynamics>
+        </direction-type>
+        <offset sound="yes">-3360</offset>
+        <sound dynamics="88" />
+      </direction>
+      <note default-x="31">
+        <pitch>
+          <step>B</step>
+          <octave>3</octave>
+        </pitch>
+        <duration>5040</duration>
+        <type>eighth</type>
+        <stem default-y="-20">up</stem>
+        <notations>
+          <slur bezier-x="-20" bezier-y="-26" default-x="6" default-y="-43" number="5" placement="below" type="start" />
+        </notations>
+      </note>
+      <note default-x="59">
+        <pitch>
+          <step>C</step>
+          <octave>4</octave>
+        </pitch>
+        <duration>10080</duration>
+        <type>quarter</type>
+        <stem default-y="-15">up</stem>
+      </note>
+      <note default-x="90">
+        <pitch>
+          <step>B</step>
+          <alter>-1</alter>
+          <octave>4</octave>
+        </pitch>
+        <duration>5040</duration>
+        <type>eighth</type>
+        <accidental>flat</accidental>
+        <stem default-y="-55">down</stem>
+      </note>
+    </measure>
+    
+    <measure implicit="no" number="15" width="115">
+      <note default-x="13">
+        <pitch>
+          <step>A</step>
+          <octave>4</octave>
+        </pitch>
+        <duration>10080</duration>
+        <type>quarter</type>
+        <stem default-y="10">up</stem>
+        <notations>
+          <slur number="5" type="stop" />
+          <articulations>
+            <staccato default-x="3" default-y="-36" placement="below" />
+          </articulations>
+        </notations>
+      </note>
+      <note default-x="40">
+        <pitch>
+          <step>C</step>
+          <alter>1</alter>
+          <octave>4</octave>
+        </pitch>
+        <duration>5040</duration>
+        <type>eighth</type>
+        <accidental>sharp</accidental>
+        <stem default-y="-15">up</stem>
+        <notations>
+          <slur bezier-x="-24" bezier-y="31" default-x="6" default-y="3" number="6" type="start" />
+        </notations>
+      </note>
+      <note default-x="65">
+        <pitch>
+          <step>D</step>
+          <octave>4</octave>
+        </pitch>
+        <duration>10080</duration>
+        <type>quarter</type>
+        <stem default-y="-10">up</stem>
+      </note>
+      <note default-x="91">
+        <pitch>
+          <step>B</step>
+          <alter>0</alter>
+          <octave>4</octave>
+        </pitch>
+        <duration>5040</duration>
+        <type>eighth</type>
+        <accidental>natural</accidental>
+        <stem default-y="-55">down</stem>
+      </note>
+    </measure>
+    
+    <measure implicit="no" number="16" width="120">
+      <note default-x="25">
+        <pitch>
+          <step>C</step>
+          <alter>0</alter>
+          <octave>5</octave>
+        </pitch>
+        <duration>10080</duration>
+        <type>quarter</type>
+        <accidental>natural</accidental>
+        <stem default-y="-50">down</stem>
+        <notations>
+          <slur number="6" type="stop" />
+          <articulations>
+            <staccato default-x="3" default-y="-6" placement="above" />
+          </articulations>
+        </notations>
+      </note>
+      <note default-x="51">
+        <rest />
+        <duration>5040</duration>
+        <type>eighth</type>
+      </note>
+      <note default-x="70">
+        <rest />
+        <duration>10080</duration>
+        <type>quarter</type>
+        <notations>
+          <fermata type="upright" />
+        </notations>
+      </note>
+      <note default-x="94">
+        <rest />
+        <duration>5040</duration>
+        <type>eighth</type>
+      </note>
+      <barline location="right">
+        <bar-style>light-light</bar-style>
+      </barline>
+    </measure>
+    
+    <measure implicit="no" number="17" width="125">
+      <attributes>
+        <key>
+          <fifths>-1</fifths>
+          <mode>major</mode>
+        </key>
+        <time>
+          <beats>2</beats>
+          <beat-type>4</beat-type>
+        </time>
+      </attributes>
+      <note>
+        <rest measure="yes" />
+        <duration>20160</duration>
+      </note>
+    </measure>
+    
+    <measure implicit="no" number="18" width="78">
+      <note default-x="24">
+        <rest />
+        <duration>10080</duration>
+        <type>quarter</type>
+      </note>
+      <note default-x="49">
+        <pitch>
+          <step>C</step>
+          <octave>4</octave>
+        </pitch>
+        <duration>10080</duration>
+        <type>quarter</type>
+        <stem default-y="-15">up</stem>
+        <notations>
+          <slur bezier-x="-14" bezier-y="-15" default-x="7" default-y="-55" number="1" placement="below" type="start" />
+        </notations>
+      </note>
+      <direction placement="below">
+        <direction-type>
+          <dynamics default-x="-36" default-y="-75">
+            <p />
+          </dynamics>
+        </direction-type>
+        <offset sound="yes">-9660</offset>
+        <sound dynamics="44" />
+      </direction>
+    </measure>
+    
+    <measure implicit="no" number="19" width="78">
+      <note default-x="25">
+        <pitch>
+          <step>D</step>
+          <alter>-1</alter>
+          <octave>4</octave>
+        </pitch>
+        <duration>20160</duration>
+        <tie type="start" />
+        <type>half</type>
+        <accidental>flat</accidental>
+        <stem default-y="-10">up</stem>
+        <notations>
+          <tied type="start" />
+          <slur number="1" type="stop" />
+        </notations>
+      </note>
+    </measure>
+    
+    <measure implicit="no" number="20" width="135">
+      <print new-page="yes" />
+      <note default-x="81">
+        <pitch>
+          <step>D</step>
+          <alter>-1</alter>
+          <octave>4</octave>
+        </pitch>
+        <duration>10080</duration>
+        <tie type="stop" />
+        <type>quarter</type>
+        <stem default-y="-10">up</stem>
+        <notations>
+          <tied type="stop" />
+          <slur bezier-x="-21" bezier-y="-17" default-x="7" default-y="-70" number="2" placement="below" type="start" />
+        </notations>
+      </note>
+      <note default-x="117">
+        <pitch>
+          <step>B</step>
+          <alter>-1</alter>
+          <octave>3</octave>
+        </pitch>
+        <duration>10080</duration>
+        <type>quarter</type>
+        <accidental>flat</accidental>
+        <stem>up</stem>
+      </note>
+      <note default-x="117">
+        <chord />
+        <pitch>
+          <step>G</step>
+          <alter>0</alter>
+          <octave>4</octave>
+        </pitch>
+        <duration>10080</duration>
+        <type>quarter</type>
+        <accidental>natural</accidental>
+        <stem>up</stem>
+      </note>
+    </measure>
+    
+    <measure implicit="no" number="21" width="82">
+      <note default-x="15">
+        <pitch>
+          <step>A</step>
+          <octave>3</octave>
+        </pitch>
+        <duration>10080</duration>
+        <type>quarter</type>
+        <stem>up</stem>
+        <notations>
+          <slur number="2" type="stop" />
+        </notations>
+      </note>
+      <note default-x="15">
+        <chord />
+        <pitch>
+          <step>A</step>
+          <octave>4</octave>
+        </pitch>
+        <duration>10080</duration>
+        <type>quarter</type>
+        <stem>up</stem>
+      </note>
+      <note default-x="34">
+        <rest />
+        <duration>10080</duration>
+        <type>quarter</type>
+      </note>
+    </measure>
+    
+    <measure implicit="no" number="22" width="137">
+      <note>
+        <rest measure="yes" />
+        <duration>20160</duration>
+      </note>
+    </measure>
+    
+    <measure implicit="no" number="23" width="112">
+      <note default-x="13">
+        <rest />
+        <duration>5040</duration>
+        <type>eighth</type>
+      </note>
+      <note default-x="33">
+        <pitch>
+          <step>D</step>
+          <alter>0</alter>
+          <octave>5</octave>
+        </pitch>
+        <duration>2520</duration>
+        <type>16th</type>
+        <accidental>natural</accidental>
+        <stem default-y="-45">down</stem>
+        <beam number="1">begin</beam>
+        <beam number="2">begin</beam>
+        <notations>
+          <slur bezier-x="0" bezier-y="8" default-x="6" default-y="-5" number="3" placement="above" type="start" />
+        </notations>
+      </note>
+      <note default-x="46">
+        <pitch>
+          <step>C</step>
+          <octave>5</octave>
+        </pitch>
+        <duration>2520</duration>
+        <type>16th</type>
+        <stem default-y="-50">down</stem>
+        <beam number="1">end</beam>
+        <beam number="2">end</beam>
+        <notations>
+          <slur number="3" type="stop" />
+        </notations>
+      </note>
+      <note default-x="59">
+        <pitch>
+          <step>C</step>
+          <octave>5</octave>
+        </pitch>
+        <duration>2520</duration>
+        <type>16th</type>
+        <stem default-y="-60">down</stem>
+        <beam number="1">begin</beam>
+        <beam number="2">begin</beam>
+        <notations>
+          <slur bezier-x="-11" bezier-y="18" default-x="6" default-y="-6" number="4" placement="above" type="start" />
+        </notations>
+      </note>
+      <note default-x="72">
+        <pitch>
+          <step>B</step>
+          <alter>-1</alter>
+          <octave>4</octave>
+        </pitch>
+        <duration>2520</duration>
+        <type>16th</type>
+        <stem default-y="-60">down</stem>
+        <beam number="1">continue</beam>
+        <beam number="2">continue</beam>
+      </note>
+      <note default-x="85">
+        <pitch>
+          <step>C</step>
+          <octave>5</octave>
+        </pitch>
+        <duration>2520</duration>
+        <type>16th</type>
+        <stem default-y="-60">down</stem>
+        <beam number="1">continue</beam>
+        <beam number="2">continue</beam>
+      </note>
+      <note default-x="98">
+        <pitch>
+          <step>A</step>
+          <octave>4</octave>
+        </pitch>
+        <duration>2520</duration>
+        <type>16th</type>
+        <stem default-y="-60">down</stem>
+        <beam number="1">end</beam>
+        <beam number="2">end</beam>
+        <notations>
+          <slur number="4" type="stop" />
+        </notations>
+      </note>
+    </measure>
+    
+    </part>
+  
+  <part id="P3">
+    
+    <measure implicit="no" number="1" width="193">
+      <print>
+        <measure-numbering>none</measure-numbering>
+      </print>
+      <attributes>
+        <divisions>10080</divisions>
+        <key>
+          <fifths>1</fifths>
+          <mode>major</mode>
+        </key>
+        <time>
+          <beats>6</beats>
+          <beat-type>8</beat-type>
+        </time>
+        <clef>
+          <sign>C</sign>
+          <line>3</line>
+        </clef>
+      </attributes>
+      <direction placement="above">
+        <direction-type>
+          <dynamics default-x="-36" default-y="21" relative-x="-13">
+            <f />
+          </dynamics>
+        </direction-type>
+        <sound dynamics="88" />
+      </direction>
+      <direction placement="below">
+        <direction-type>
+          <dynamics default-x="-36" default-y="-63" relative-x="-12">
+            <f />
+          </dynamics>
+        </direction-type>
+        <sound dynamics="88" />
+      </direction>
+      <note default-x="139">
+        <pitch>
+          <step>G</step>
+          <octave>3</octave>
+        </pitch>
+        <duration>30240</duration>
+        <tie type="start" />
+        <type>half</type>
+        <dot />
+        <stem>down</stem>
+        <notations>
+          <tied type="start" />
+        </notations>
+      </note>
+      <note default-x="139">
+        <chord />
+        <pitch>
+          <step>G</step>
+          <octave>4</octave>
+        </pitch>
+        <duration>30240</duration>
+        <tie type="start" />
+        <type>half</type>
+        <dot />
+        <stem>down</stem>
+        <notations>
+          <tied type="start" />
+        </notations>
+      </note>
+    </measure>
+    
+    <measure implicit="no" number="2" width="89">
+      <note default-x="16">
+        <pitch>
+          <step>G</step>
+          <octave>3</octave>
+        </pitch>
+        <duration>15120</duration>
+        <tie type="stop" />
+        <type>quarter</type>
+        <dot />
+        <stem>down</stem>
+        <notations>
+          <fermata type="upright" />
+          <tied type="stop" />
+        </notations>
+      </note>
+      <note default-x="16">
+        <chord />
+        <pitch>
+          <step>G</step>
+          <octave>4</octave>
+        </pitch>
+        <duration>15120</duration>
+        <tie type="stop" />
+        <type>quarter</type>
+        <dot />
+        <stem>down</stem>
+        <notations>
+          <tied type="stop" />
+        </notations>
+      </note>
+      <direction placement="above">
+        <direction-type>
+          <dynamics default-x="-36" default-y="5">
+            <ff />
+          </dynamics>
+        </direction-type>
+        <offset sound="yes">-3780</offset>
+        <sound dynamics="107" />
+      </direction>
+      <direction placement="below">
+        <direction-type>
+          <dynamics default-x="-36" default-y="-75">
+            <ff />
+          </dynamics>
+        </direction-type>
+        <offset sound="yes">-1680</offset>
+        <sound dynamics="107" />
+      </direction>
+      <note default-x="46">
+        <pitch>
+          <step>G</step>
+          <octave>3</octave>
+        </pitch>
+        <duration>15120</duration>
+        <tie type="start" />
+        <type>quarter</type>
+        <dot />
+        <stem default-y="0">up</stem>
+        <notations>
+          <tied type="start" />
+        </notations>
+      </note>
+    </measure>
+    
+    <measure implicit="no" number="3" width="75">
+      <note default-x="16">
+        <pitch>
+          <step>G</step>
+          <octave>3</octave>
+        </pitch>
+        <duration>30240</duration>
+        <tie type="stop" />
+        <tie type="start" />
+        <type>half</type>
+        <dot />
+        <stem default-y="0">up</stem>
+        <notations>
+          <tied type="stop" />
+          <tied type="start" />
+        </notations>
+      </note>
+    </measure>
+    
+    <measure implicit="no" number="4" width="75">
+      <note default-x="16">
+        <pitch>
+          <step>G</step>
+          <octave>3</octave>
+        </pitch>
+        <duration>30240</duration>
+        <tie type="stop" />
+        <type>half</type>
+        <dot />
+        <stem default-y="0">up</stem>
+        <notations>
+          <tied type="stop" />
+        </notations>
+      </note>
+    </measure>
+    
+    <measure implicit="no" number="5" width="83">
+      <note default-x="26">
+        <pitch>
+          <step>G</step>
+          <alter>1</alter>
+          <octave>3</octave>
+        </pitch>
+        <duration>30240</duration>
+        <type>half</type>
+        <dot />
+        <accidental>sharp</accidental>
+        <stem default-y="0">up</stem>
+      </note>
+      <direction placement="above">
+        <direction-type>
+          <dynamics default-x="-36" default-y="5">
+            <sf />
+          </dynamics>
+        </direction-type>
+        <offset sound="yes">-29820</offset>
+        <sound dynamics="107" />
+      </direction>
+    </measure>
+    
+    <measure implicit="no" number="6" width="82">
+      <direction placement="below">
+        <direction-type>
+          <dynamics default-x="-36" default-y="-69">
+            <sf />
+          </dynamics>
+        </direction-type>
+        <sound dynamics="107" />
+      </direction>
+      <note default-x="25">
+        <pitch>
+          <step>F</step>
+          <alter>0</alter>
+          <octave>4</octave>
+        </pitch>
+        <duration>30240</duration>
+        <type>half</type>
+        <dot />
+        <accidental>natural</accidental>
+        <stem default-y="-40">down</stem>
+      </note>
+    </measure>
+    
+    <measure implicit="no" number="7" width="73">
+      <direction placement="below">
+        <direction-type>
+          <dynamics default-x="-36" default-y="-68">
+            <sf />
+          </dynamics>
+        </direction-type>
+        <sound dynamics="107" />
+      </direction>
+      <note default-x="13">
+        <pitch>
+          <step>E</step>
+          <octave>4</octave>
+        </pitch>
+        <duration>30240</duration>
+        <type>half</type>
+        <dot />
+        <stem default-y="-45">down</stem>
+      </note>
+    </measure>
+    
+    <measure implicit="no" number="8" width="83">
+      <direction placement="above">
+        <direction-type>
+          <dynamics default-x="-36" default-y="7">
+            <sf />
+          </dynamics>
+        </direction-type>
+        <sound dynamics="107" />
+      </direction>
+      <note default-x="26">
+        <pitch>
+          <step>G</step>
+          <alter>1</alter>
+          <octave>3</octave>
+        </pitch>
+        <duration>30240</duration>
+        <type>half</type>
+        <dot />
+        <accidental>sharp</accidental>
+        <stem default-y="0">up</stem>
+      </note>
+      <direction placement="below">
+        <direction-type>
+          <dynamics default-x="-36" default-y="-67">
+            <sf />
+          </dynamics>
+        </direction-type>
+        <offset sound="yes">-28560</offset>
+        <sound dynamics="107" />
+      </direction>
+    </measure>
+    
+    <measure implicit="no" number="9" width="110">
+      <note default-x="13">
+        <pitch>
+          <step>E</step>
+          <octave>4</octave>
+        </pitch>
+        <duration>10080</duration>
+        <type>quarter</type>
+        <stem default-y="-45">down</stem>
+      </note>
+      <note default-x="37">
+        <rest />
+        <duration>5040</duration>
+        <type>eighth</type>
+      </note>
+      <note default-x="65">
+        <pitch>
+          <step>C</step>
+          <alter>1</alter>
+          <octave>5</octave>
+        </pitch>
+        <duration>10080</duration>
+        <type>quarter</type>
+        <accidental>sharp</accidental>
+        <stem default-y="-20">down</stem>
+      </note>
+      <note default-x="91">
+        <rest />
+        <duration>5040</duration>
+        <type>eighth</type>
+      </note>
+    </measure>
+    
+    <measure implicit="no" number="10" width="120">
+      <note default-x="24">
+        <pitch>
+          <step>G</step>
+          <alter>0</alter>
+          <octave>4</octave>
+        </pitch>
+        <duration>10080</duration>
+        <type>quarter</type>
+        <accidental>natural</accidental>
+        <stem default-y="-35">down</stem>
+        <notations>
+          <ornaments>
+            <trill-mark default-x="-2" default-y="22" placement="above" />
+          </ornaments>
+        </notations>
+      </note>
+      <note default-x="42">
+        <grace slash="yes" />
+        <pitch>
+          <step>F</step>
+          <alter>1</alter>
+          <octave>4</octave>
+        </pitch>
+        <type>16th</type>
+        <stem default-y="18">up</stem>
+        <beam number="1">begin</beam>
+        <beam number="2">begin</beam>
+      </note>
+      <note default-x="55">
+        <grace slash="yes" />
+        <pitch>
+          <step>G</step>
+          <octave>4</octave>
+        </pitch>
+        <type>16th</type>
+        <stem default-y="21">up</stem>
+        <beam number="1">end</beam>
+        <beam number="2">end</beam>
+      </note>
+      <note default-x="68">
+        <rest />
+        <duration>5040</duration>
+        <type>eighth</type>
+      </note>
+      <note default-x="85">
+        <rest />
+        <duration>10080</duration>
+        <type>quarter</type>
+        <notations>
+          <fermata type="upright" />
+        </notations>
+      </note>
+      <note default-x="103">
+        <rest />
+        <duration>5040</duration>
+        <type>eighth</type>
+      </note>
+    </measure>
+    
+    <measure implicit="no" number="11" width="190">
+      <print new-system="yes" />
+      <note default-x="80">
+        <rest />
+        <duration>10080</duration>
+        <type>quarter</type>
+      </note>
+      <direction placement="above">
+        <direction-type>
+          <dynamics default-x="-36" default-y="15">
+            <f />
+          </dynamics>
+        </direction-type>
+        <offset sound="yes">-6300</offset>
+        <sound dynamics="88" />
+      </direction>
+      <direction placement="below">
+        <direction-type>
+          <dynamics default-x="-36" default-y="-65">
+            <f />
+          </dynamics>
+        </direction-type>
+        <offset sound="yes">-4200</offset>
+        <sound dynamics="88" />
+      </direction>
+      <note default-x="96">
+        <pitch>
+          <step>G</step>
+          <octave>3</octave>
+        </pitch>
+        <duration>5040</duration>
+        <type>eighth</type>
+        <stem default-y="0">up</stem>
+        <notations>
+          <slur bezier-x="-27" bezier-y="15" default-x="7" default-y="12" number="3" type="start" />
+        </notations>
+      </note>
+      <note default-x="134">
+        <pitch>
+          <step>G</step>
+          <alter>1</alter>
+          <octave>3</octave>
+        </pitch>
+        <duration>10080</duration>
+        <type>quarter</type>
+        <accidental>sharp</accidental>
+        <stem default-y="0">up</stem>
+      </note>
+      <note default-x="163">
+        <pitch>
+          <step>F</step>
+          <alter>0</alter>
+          <octave>4</octave>
+        </pitch>
+        <duration>5040</duration>
+        <type>eighth</type>
+        <accidental>natural</accidental>
+        <stem default-y="-40">down</stem>
+      </note>
+    </measure>
+    
+    <measure implicit="no" number="12" width="122">
+      <note default-x="13">
+        <pitch>
+          <step>E</step>
+          <octave>4</octave>
+        </pitch>
+        <duration>10080</duration>
+        <type>quarter</type>
+        <stem default-y="-45">down</stem>
+        <notations>
+          <slur number="3" type="stop" />
+          <articulations>
+            <staccato default-x="3" default-y="4" placement="above" />
+          </articulations>
+        </notations>
+      </note>
+      <note default-x="39">
+        <pitch>
+          <step>G</step>
+          <alter>1</alter>
+          <octave>3</octave>
+        </pitch>
+        <duration>5040</duration>
+        <type>eighth</type>
+        <accidental>sharp</accidental>
+        <stem default-y="0">up</stem>
+        <notations>
+          <slur bezier-x="-30" bezier-y="13" default-x="6" default-y="19" number="4" type="start" />
+        </notations>
+      </note>
+      <note default-x="71">
+        <pitch>
+          <step>A</step>
+          <alter>0</alter>
+          <octave>3</octave>
+        </pitch>
+        <duration>10080</duration>
+        <type>quarter</type>
+        <accidental>natural</accidental>
+        <stem default-y="5">up</stem>
+      </note>
+      <note default-x="99">
+        <pitch>
+          <step>F</step>
+          <alter>1</alter>
+          <octave>4</octave>
+        </pitch>
+        <duration>5040</duration>
+        <type>eighth</type>
+        <accidental>sharp</accidental>
+        <stem default-y="-40">down</stem>
+      </note>
+    </measure>
+    
+    <measure implicit="no" number="13" width="114">
+      <note default-x="25">
+        <pitch>
+          <step>G</step>
+          <alter>0</alter>
+          <octave>4</octave>
+        </pitch>
+        <duration>10080</duration>
+        <type>quarter</type>
+        <accidental>natural</accidental>
+        <stem default-y="-35">down</stem>
+        <notations>
+          <slur number="4" type="stop" />
+          <articulations>
+            <staccato default-x="3" default-y="11" placement="above" />
+          </articulations>
+        </notations>
+      </note>
+      <note default-x="51">
+        <rest />
+        <duration>5040</duration>
+        <type>eighth</type>
+      </note>
+      <note default-x="70">
+        <rest />
+        <duration>10080</duration>
+        <type>quarter</type>
+        <notations>
+          <fermata type="upright" />
+        </notations>
+      </note>
+      <note default-x="94">
+        <rest />
+        <duration>5040</duration>
+        <type>eighth</type>
+      </note>
+    </measure>
+    
+    <measure implicit="no" number="14" width="111">
+      <note default-x="13">
+        <rest />
+        <duration>10080</duration>
+        <type>quarter</type>
+      </note>
+      <note default-x="31">
+        <pitch>
+          <step>B</step>
+          <octave>3</octave>
+        </pitch>
+        <duration>5040</duration>
+        <type>eighth</type>
+        <stem default-y="10">up</stem>
+        <notations>
+          <slur bezier-x="-25" bezier-y="20" default-x="6" default-y="24" number="5" type="start" />
+        </notations>
+      </note>
+      <direction placement="below">
+        <direction-type>
+          <dynamics default-x="-36" default-y="-60">
+            <f />
+          </dynamics>
+        </direction-type>
+        <offset sound="yes">-4619</offset>
+        <sound dynamics="88" />
+      </direction>
+      <note default-x="59">
+        <pitch>
+          <step>C</step>
+          <octave>4</octave>
+        </pitch>
+        <duration>10080</duration>
+        <type>quarter</type>
+        <stem default-y="-55">down</stem>
+      </note>
+      <note default-x="90">
+        <pitch>
+          <step>B</step>
+          <alter>-1</alter>
+          <octave>4</octave>
+        </pitch>
+        <duration>5040</duration>
+        <type>eighth</type>
+        <accidental>flat</accidental>
+        <stem default-y="-25">down</stem>
+      </note>
+    </measure>
+    
+    <measure implicit="no" number="15" width="115">
+      <note default-x="13">
+        <pitch>
+          <step>A</step>
+          <octave>4</octave>
+        </pitch>
+        <duration>10080</duration>
+        <type>quarter</type>
+        <stem default-y="-30">down</stem>
+        <notations>
+          <slur number="5" type="stop" />
+          <articulations>
+            <staccato default-x="3" default-y="16" placement="above" />
+          </articulations>
+        </notations>
+      </note>
+      <note default-x="40">
+        <pitch>
+          <step>C</step>
+          <alter>1</alter>
+          <octave>3</octave>
+        </pitch>
+        <duration>5040</duration>
+        <type>eighth</type>
+        <accidental>sharp</accidental>
+        <stem default-y="-20">up</stem>
+        <notations>
+          <slur bezier-x="-24" bezier-y="29" default-x="6" default-y="3" number="6" placement="above" type="start" />
+        </notations>
+      </note>
+      <note default-x="65">
+        <pitch>
+          <step>D</step>
+          <octave>3</octave>
+        </pitch>
+        <duration>10080</duration>
+        <type>quarter</type>
+        <stem default-y="-15">up</stem>
+      </note>
+      <note default-x="91">
+        <pitch>
+          <step>B</step>
+          <alter>0</alter>
+          <octave>3</octave>
+        </pitch>
+        <duration>5040</duration>
+        <type>eighth</type>
+        <accidental>natural</accidental>
+        <stem default-y="10">up</stem>
+      </note>
+    </measure>
+    
+    <measure implicit="no" number="16" width="120">
+      <note default-x="25">
+        <pitch>
+          <step>C</step>
+          <alter>0</alter>
+          <octave>4</octave>
+        </pitch>
+        <duration>10080</duration>
+        <type>quarter</type>
+        <accidental>natural</accidental>
+        <stem default-y="-55">down</stem>
+        <notations>
+          <slur number="6" type="stop" />
+          <articulations>
+            <staccato default-x="3" default-y="-6" placement="above" />
+          </articulations>
+        </notations>
+      </note>
+      <note default-x="51">
+        <rest />
+        <duration>5040</duration>
+        <type>eighth</type>
+      </note>
+      <note default-x="70">
+        <rest />
+        <duration>10080</duration>
+        <type>quarter</type>
+        <notations>
+          <fermata type="upright" />
+        </notations>
+      </note>
+      <note default-x="94">
+        <rest />
+        <duration>5040</duration>
+        <type>eighth</type>
+      </note>
+      <barline location="right">
+        <bar-style>light-light</bar-style>
+      </barline>
+    </measure>
+    
+    <measure implicit="no" number="17" width="125">
+      <attributes>
+        <key>
+          <fifths>-1</fifths>
+          <mode>major</mode>
+        </key>
+        <time>
+          <beats>2</beats>
+          <beat-type>4</beat-type>
+        </time>
+      </attributes>
+      <note>
+        <rest measure="yes" />
+        <duration>20160</duration>
+      </note>
+    </measure>
+    
+    <measure implicit="no" number="18" width="78">
+      <note default-x="24">
+        <rest />
+        <duration>10080</duration>
+        <type>quarter</type>
+      </note>
+      <direction placement="below">
+        <direction-type>
+          <dynamics default-x="-36" default-y="-55">
+            <p />
+          </dynamics>
+        </direction-type>
+        <sound dynamics="44" />
+      </direction>
+      <note default-x="49">
+        <pitch>
+          <step>A</step>
+          <octave>3</octave>
+        </pitch>
+        <duration>10080</duration>
+        <type>quarter</type>
+        <stem default-y="5">up</stem>
+        <notations>
+          <slur bezier-x="-23" bezier-y="29" default-x="7" default-y="-6" number="1" type="start" />
+        </notations>
+      </note>
+    </measure>
+    
+    <measure implicit="no" number="19" width="78">
+      <note default-x="25">
+        <pitch>
+          <step>B</step>
+          <alter>-1</alter>
+          <octave>3</octave>
+        </pitch>
+        <duration>20160</duration>
+        <tie type="start" />
+        <type>half</type>
+        <stem default-y="10">up</stem>
+        <notations>
+          <tied type="start" />
+        </notations>
+      </note>
+    </measure>
+    
+    <measure implicit="no" number="20" width="135">
+      <print new-page="yes" />
+      <note default-x="81">
+        <pitch>
+          <step>B</step>
+          <alter>-1</alter>
+          <octave>3</octave>
+        </pitch>
+        <duration>10080</duration>
+        <tie type="stop" />
+        <type>quarter</type>
+        <stem default-y="10">up</stem>
+        <notations>
+          <tied type="stop" />
+        </notations>
+      </note>
+      <note default-x="117">
+        <pitch>
+          <step>D</step>
+          <alter>-1</alter>
+          <octave>4</octave>
+        </pitch>
+        <duration>10080</duration>
+        <type>quarter</type>
+        <accidental>flat</accidental>
+        <stem default-y="-50">down</stem>
+      </note>
+    </measure>
+    
+    <measure implicit="no" number="21" width="82">
+      <note default-x="15">
+        <pitch>
+          <step>C</step>
+          <octave>4</octave>
+        </pitch>
+        <duration>10080</duration>
+        <type>quarter</type>
+        <stem default-y="-55">down</stem>
+        <notations>
+          <slur number="1" type="stop" />
+        </notations>
+      </note>
+      <note default-x="34">
+        <rest />
+        <duration>5040</duration>
+        <type>eighth</type>
+      </note>
+      <note default-x="48">
+        <pitch>
+          <step>C</step>
+          <octave>4</octave>
+        </pitch>
+        <duration>2520</duration>
+        <type>16th</type>
+        <stem default-y="15">up</stem>
+        <beam number="1">begin</beam>
+        <beam number="2">begin</beam>
+        <notations>
+          <slur bezier-x="-6" bezier-y="-7" default-x="7" default-y="-35" number="2" placement="below" type="start" />
+        </notations>
+      </note>
+      <note default-x="65">
+        <pitch>
+          <step>B</step>
+          <alter>-1</alter>
+          <octave>3</octave>
+        </pitch>
+        <duration>2520</duration>
+        <type>16th</type>
+        <stem default-y="10">up</stem>
+        <beam number="1">end</beam>
+        <beam number="2">end</beam>
+        <notations>
+          <slur number="2" type="stop" />
+        </notations>
+      </note>
+    </measure>
+    
+    <measure implicit="no" number="22" width="137">
+      <note default-x="23">
+        <pitch>
+          <step>B</step>
+          <alter>-1</alter>
+          <octave>3</octave>
+        </pitch>
+        <duration>2520</duration>
+        <type>16th</type>
+        <stem default-y="16.5">up</stem>
+        <beam number="1">begin</beam>
+        <beam number="2">begin</beam>
+        <notations>
+          <slur bezier-x="-12" bezier-y="-18" default-x="7" default-y="-33" number="3" placement="below" type="start" />
+        </notations>
+      </note>
+      <note default-x="36">
+        <pitch>
+          <step>A</step>
+          <octave>3</octave>
+        </pitch>
+        <duration>2520</duration>
+        <type>16th</type>
+        <stem default-y="18">up</stem>
+        <beam number="1">continue</beam>
+        <beam number="2">continue</beam>
+      </note>
+      <note default-x="57">
+        <pitch>
+          <step>D</step>
+          <alter>0</alter>
+          <octave>4</octave>
+        </pitch>
+        <duration>2520</duration>
+        <type>16th</type>
+        <accidental>natural</accidental>
+        <stem default-y="20">up</stem>
+        <beam number="1">continue</beam>
+        <beam number="2">continue</beam>
+      </note>
+      <note default-x="70">
+        <pitch>
+          <step>C</step>
+          <octave>4</octave>
+        </pitch>
+        <duration>2520</duration>
+        <type>16th</type>
+        <stem default-y="21">up</stem>
+        <beam number="1">end</beam>
+        <beam number="2">end</beam>
+        <notations>
+          <slur number="3" type="stop" />
+        </notations>
+      </note>
+      <note default-x="83">
+        <pitch>
+          <step>C</step>
+          <octave>4</octave>
+        </pitch>
+        <duration>2520</duration>
+        <type>16th</type>
+        <stem default-y="15">up</stem>
+        <beam number="1">begin</beam>
+        <beam number="2">begin</beam>
+        <notations>
+          <slur bezier-x="-14" bezier-y="-8" default-x="7" default-y="-43" number="4" placement="below" type="start" />
+        </notations>
+      </note>
+      <note default-x="97">
+        <pitch>
+          <step>B</step>
+          <alter>-1</alter>
+          <octave>3</octave>
+        </pitch>
+        <duration>2520</duration>
+        <type>16th</type>
+        <stem default-y="15">up</stem>
+        <beam number="1">continue</beam>
+        <beam number="2">continue</beam>
+      </note>
+      <note default-x="109">
+        <pitch>
+          <step>C</step>
+          <octave>4</octave>
+        </pitch>
+        <duration>2520</duration>
+        <type>16th</type>
+        <stem default-y="15">up</stem>
+        <beam number="1">continue</beam>
+        <beam number="2">continue</beam>
+      </note>
+      <note default-x="123">
+        <pitch>
+          <step>A</step>
+          <octave>3</octave>
+        </pitch>
+        <duration>2520</duration>
+        <type>16th</type>
+        <stem default-y="15">up</stem>
+        <beam number="1">end</beam>
+        <beam number="2">end</beam>
+        <notations>
+          <slur number="4" type="stop" />
+        </notations>
+      </note>
+    </measure>
+    
+    <measure implicit="no" number="23" width="112">
+      <note default-x="13">
+        <pitch>
+          <step>B</step>
+          <alter>-1</alter>
+          <octave>3</octave>
+        </pitch>
+        <duration>5040</duration>
+        <type>eighth</type>
+        <stem default-y="10">up</stem>
+      </note>
+      <note default-x="33">
+        <rest />
+        <duration>5040</duration>
+        <type>eighth</type>
+      </note>
+      <note default-x="59">
+        <rest />
+        <duration>10080</duration>
+        <type>quarter</type>
+      </note>
+    </measure>
+    
+    </part>
+  
+  <part id="P4">
+    
+    <measure implicit="no" number="1" width="193">
+      <print>
+        <measure-numbering>none</measure-numbering>
+      </print>
+      <attributes>
+        <divisions>10080</divisions>
+        <key>
+          <fifths>1</fifths>
+          <mode>major</mode>
+        </key>
+        <time>
+          <beats>6</beats>
+          <beat-type>8</beat-type>
+        </time>
+        <clef>
+          <sign>F</sign>
+          <line>4</line>
+        </clef>
+      </attributes>
+      <direction placement="below">
+        <direction-type>
+          <dynamics default-x="-36" default-y="-57" relative-x="-13">
+            <f />
+          </dynamics>
+        </direction-type>
+        <sound dynamics="88" />
+      </direction>
+      <note default-x="139">
+        <pitch>
+          <step>G</step>
+          <octave>2</octave>
+        </pitch>
+        <duration>30240</duration>
+        <tie type="start" />
+        <type>half</type>
+        <dot />
+        <stem>up</stem>
+        <notations>
+          <tied type="start" />
+        </notations>
+      </note>
+      <note default-x="139">
+        <chord />
+        <pitch>
+          <step>G</step>
+          <octave>3</octave>
+        </pitch>
+        <duration>30240</duration>
+        <tie type="start" />
+        <type>half</type>
+        <dot />
+        <stem>up</stem>
+        <notations>
+          <tied type="start" />
+        </notations>
+      </note>
+    </measure>
+    
+    <measure implicit="no" number="2" width="89">
+      <note default-x="16">
+        <pitch>
+          <step>G</step>
+          <octave>2</octave>
+        </pitch>
+        <duration>15120</duration>
+        <tie type="stop" />
+        <type>quarter</type>
+        <dot />
+        <stem>up</stem>
+        <notations>
+          <fermata type="inverted" />
+          <tied type="stop" />
+        </notations>
+      </note>
+      <note default-x="16">
+        <chord />
+        <pitch>
+          <step>G</step>
+          <octave>3</octave>
+        </pitch>
+        <duration>15120</duration>
+        <tie type="stop" />
+        <type>quarter</type>
+        <dot />
+        <stem>up</stem>
+        <notations>
+          <tied type="stop" />
+        </notations>
+      </note>
+      <direction placement="below">
+        <direction-type>
+          <dynamics default-x="-36" default-y="-75">
+            <ff />
+          </dynamics>
+        </direction-type>
+        <offset sound="yes">-3780</offset>
+        <sound dynamics="107" />
+      </direction>
+      <note default-x="46">
+        <pitch>
+          <step>G</step>
+          <octave>2</octave>
+        </pitch>
+        <duration>15120</duration>
+        <tie type="start" />
+        <type>quarter</type>
+        <dot />
+        <stem default-y="-5">up</stem>
+        <notations>
+          <tied type="start" />
+        </notations>
+      </note>
+    </measure>
+    
+    <measure implicit="no" number="3" width="75">
+      <note default-x="16">
+        <pitch>
+          <step>G</step>
+          <octave>2</octave>
+        </pitch>
+        <duration>30240</duration>
+        <tie type="stop" />
+        <tie type="start" />
+        <type>half</type>
+        <dot />
+        <stem default-y="-5">up</stem>
+        <notations>
+          <tied type="stop" />
+          <tied type="start" />
+        </notations>
+      </note>
+    </measure>
+    
+    <measure implicit="no" number="4" width="75">
+      <note default-x="16">
+        <pitch>
+          <step>G</step>
+          <octave>2</octave>
+        </pitch>
+        <duration>30240</duration>
+        <tie type="stop" />
+        <type>half</type>
+        <dot />
+        <stem default-y="-5">up</stem>
+        <notations>
+          <tied type="stop" />
+        </notations>
+      </note>
+    </measure>
+    
+    <measure implicit="no" number="5" width="83">
+      <direction placement="above">
+        <direction-type>
+          <dynamics default-x="-36" default-y="29" relative-x="-8">
+            <sf />
+          </dynamics>
+        </direction-type>
+        <sound dynamics="107" />
+      </direction>
+      <direction placement="below">
+        <direction-type>
+          <dynamics default-x="-36" default-y="-70">
+            <sf />
+          </dynamics>
+        </direction-type>
+        <sound dynamics="107" />
+      </direction>
+      <note default-x="26">
+        <pitch>
+          <step>G</step>
+          <alter>1</alter>
+          <octave>2</octave>
+        </pitch>
+        <duration>30240</duration>
+        <type>half</type>
+        <dot />
+        <accidental>sharp</accidental>
+        <stem default-y="-5">up</stem>
+      </note>
+    </measure>
+    
+    <measure implicit="no" number="6" width="82">
+      <direction placement="below">
+        <direction-type>
+          <dynamics default-x="-36" default-y="-69">
+            <sf />
+          </dynamics>
+        </direction-type>
+        <sound dynamics="107" />
+      </direction>
+      <note default-x="25">
+        <pitch>
+          <step>F</step>
+          <alter>0</alter>
+          <octave>3</octave>
+        </pitch>
+        <duration>30240</duration>
+        <type>half</type>
+        <dot />
+        <accidental>natural</accidental>
+        <stem default-y="-45">down</stem>
+      </note>
+    </measure>
+    
+    <measure implicit="no" number="7" width="73">
+      <direction placement="below">
+        <direction-type>
+          <dynamics default-x="-36" default-y="-68">
+            <sf />
+          </dynamics>
+        </direction-type>
+        <sound dynamics="107" />
+      </direction>
+      <note default-x="13">
+        <pitch>
+          <step>E</step>
+          <octave>3</octave>
+        </pitch>
+        <duration>30240</duration>
+        <type>half</type>
+        <dot />
+        <stem default-y="-50">down</stem>
+      </note>
+      <direction placement="below">
+        <direction-type>
+          <words default-y="-105" font-weight="bold">Meno mosso e moderato</words>
+        </direction-type>
+        <offset>-17640</offset>
+      </direction>
+      <direction placement="below">
+        <direction-type>
+          <words />
+        </direction-type>
+        <offset sound="yes">-17640</offset>
+        <sound tempo="132" />
+      </direction>
+    </measure>
+    
+    <measure implicit="no" number="8" width="83">
+      <direction placement="below">
+        <direction-type>
+          <dynamics default-x="-36" default-y="-69">
+            <sf />
+          </dynamics>
+        </direction-type>
+        <sound dynamics="107" />
+      </direction>
+      <note default-x="26">
+        <pitch>
+          <step>G</step>
+          <alter>1</alter>
+          <octave>2</octave>
+        </pitch>
+        <duration>30240</duration>
+        <type>half</type>
+        <dot />
+        <accidental>sharp</accidental>
+        <stem default-y="-5">up</stem>
+      </note>
+    </measure>
+    
+    <measure implicit="no" number="9" width="110">
+      <note default-x="13">
+        <pitch>
+          <step>E</step>
+          <octave>3</octave>
+        </pitch>
+        <duration>10080</duration>
+        <type>quarter</type>
+        <stem default-y="-50">down</stem>
+      </note>
+      <note default-x="37">
+        <rest />
+        <duration>5040</duration>
+        <type>eighth</type>
+      </note>
+      <note default-x="65">
+        <pitch>
+          <step>C</step>
+          <alter>1</alter>
+          <octave>4</octave>
+        </pitch>
+        <duration>10080</duration>
+        <type>quarter</type>
+        <accidental>sharp</accidental>
+        <stem default-y="-25">down</stem>
+      </note>
+      <note default-x="91">
+        <rest />
+        <duration>5040</duration>
+        <type>eighth</type>
+      </note>
+    </measure>
+    
+    <measure implicit="no" number="10" width="120">
+      <note default-x="24">
+        <pitch>
+          <step>G</step>
+          <alter>0</alter>
+          <octave>3</octave>
+        </pitch>
+        <duration>10080</duration>
+        <type>quarter</type>
+        <accidental>natural</accidental>
+        <stem default-y="-40">down</stem>
+        <notations>
+          <ornaments>
+            <trill-mark default-x="-2" default-y="17" placement="above" />
+          </ornaments>
+        </notations>
+      </note>
+      <note default-x="42">
+        <grace slash="yes" />
+        <pitch>
+          <step>F</step>
+          <alter>1</alter>
+          <octave>3</octave>
+        </pitch>
+        <type>16th</type>
+        <stem default-y="13">up</stem>
+        <beam number="1">begin</beam>
+        <beam number="2">begin</beam>
+      </note>
+      <note default-x="55">
+        <grace slash="yes" />
+        <pitch>
+          <step>G</step>
+          <octave>3</octave>
+        </pitch>
+        <type>16th</type>
+        <stem default-y="16">up</stem>
+        <beam number="1">end</beam>
+        <beam number="2">end</beam>
+      </note>
+      <note default-x="68">
+        <rest />
+        <duration>5040</duration>
+        <type>eighth</type>
+      </note>
+      <note default-x="85">
+        <rest />
+        <duration>10080</duration>
+        <type>quarter</type>
+        <notations>
+          <fermata type="upright" />
+        </notations>
+      </note>
+      <note default-x="103">
+        <rest />
+        <duration>5040</duration>
+        <type>eighth</type>
+      </note>
+    </measure>
+    
+    <measure implicit="no" number="11" width="190">
+      <print new-system="yes" />
+      <note default-x="80">
+        <rest />
+        <duration>10080</duration>
+        <type>quarter</type>
+      </note>
+      <direction placement="below">
+        <direction-type>
+          <dynamics default-x="-36" default-y="-62">
+            <f />
+          </dynamics>
+        </direction-type>
+        <offset sound="yes">-1260</offset>
+        <sound dynamics="88" />
+      </direction>
+      <note default-x="96">
+        <pitch>
+          <step>G</step>
+          <octave>2</octave>
+        </pitch>
+        <duration>5040</duration>
+        <type>eighth</type>
+        <stem default-y="-5">up</stem>
+        <notations>
+          <slur bezier-x="-27" bezier-y="15" default-x="7" default-y="3" number="6" type="start" />
+        </notations>
+      </note>
+      <note default-x="134">
+        <pitch>
+          <step>G</step>
+          <alter>1</alter>
+          <octave>2</octave>
+        </pitch>
+        <duration>10080</duration>
+        <type>quarter</type>
+        <accidental>sharp</accidental>
+        <stem default-y="-5">up</stem>
+      </note>
+      <note default-x="163">
+        <pitch>
+          <step>F</step>
+          <alter>0</alter>
+          <octave>3</octave>
+        </pitch>
+        <duration>5040</duration>
+        <type>eighth</type>
+        <accidental>natural</accidental>
+        <stem default-y="-45">down</stem>
+      </note>
+    </measure>
+    
+    <measure implicit="no" number="12" width="122">
+      <note default-x="13">
+        <pitch>
+          <step>E</step>
+          <octave>3</octave>
+        </pitch>
+        <duration>10080</duration>
+        <type>quarter</type>
+        <stem default-y="-50">down</stem>
+        <notations>
+          <slur number="6" type="stop" />
+          <articulations>
+            <staccato default-x="3" default-y="-6" placement="above" />
+          </articulations>
+        </notations>
+      </note>
+      <note default-x="39">
+        <pitch>
+          <step>G</step>
+          <alter>1</alter>
+          <octave>2</octave>
+        </pitch>
+        <duration>5040</duration>
+        <type>eighth</type>
+        <accidental>sharp</accidental>
+        <stem default-y="-5">up</stem>
+        <notations>
+          <slur bezier-x="-30" bezier-y="17" default-x="6" default-y="14" number="1" type="start" />
+        </notations>
+      </note>
+      <note default-x="71">
+        <pitch>
+          <step>A</step>
+          <alter>0</alter>
+          <octave>2</octave>
+        </pitch>
+        <duration>10080</duration>
+        <type>quarter</type>
+        <accidental>natural</accidental>
+        <stem default-y="0">up</stem>
+      </note>
+      <note default-x="99">
+        <pitch>
+          <step>F</step>
+          <alter>1</alter>
+          <octave>3</octave>
+        </pitch>
+        <duration>5040</duration>
+        <type>eighth</type>
+        <accidental>sharp</accidental>
+        <stem default-y="-45">down</stem>
+      </note>
+    </measure>
+    
+    <measure implicit="no" number="13" width="114">
+      <note default-x="25">
+        <pitch>
+          <step>G</step>
+          <alter>0</alter>
+          <octave>3</octave>
+        </pitch>
+        <duration>10080</duration>
+        <type>quarter</type>
+        <accidental>natural</accidental>
+        <stem default-y="-40">down</stem>
+        <notations>
+          <slur number="1" type="stop" />
+          <articulations>
+            <staccato default-x="3" default-y="6" placement="above" />
+          </articulations>
+        </notations>
+      </note>
+      <note default-x="51">
+        <rest />
+        <duration>5040</duration>
+        <type>eighth</type>
+      </note>
+      <note default-x="70">
+        <rest />
+        <duration>10080</duration>
+        <type>quarter</type>
+        <notations>
+          <fermata type="upright" />
+        </notations>
+      </note>
+      <note default-x="94">
+        <rest />
+        <duration>5040</duration>
+        <type>eighth</type>
+      </note>
+    </measure>
+    
+    <measure implicit="no" number="14" width="111">
+      <note default-x="13">
+        <rest />
+        <duration>10080</duration>
+        <type>quarter</type>
+      </note>
+      <direction placement="below">
+        <direction-type>
+          <dynamics default-x="-36" default-y="-62">
+            <f />
+          </dynamics>
+        </direction-type>
+        <sound dynamics="88" />
+      </direction>
+      <note default-x="31">
+        <pitch>
+          <step>B</step>
+          <octave>2</octave>
+        </pitch>
+        <duration>5040</duration>
+        <type>eighth</type>
+        <stem default-y="5">up</stem>
+        <notations>
+          <slur bezier-x="-25" bezier-y="23" default-x="6" default-y="19" number="2" type="start" />
+        </notations>
+      </note>
+      <note default-x="59">
+        <pitch>
+          <step>C</step>
+          <octave>3</octave>
+        </pitch>
+        <duration>10080</duration>
+        <type>quarter</type>
+        <stem default-y="10">up</stem>
+      </note>
+      <note default-x="90">
+        <pitch>
+          <step>B</step>
+          <alter>-1</alter>
+          <octave>3</octave>
+        </pitch>
+        <duration>5040</duration>
+        <type>eighth</type>
+        <accidental>flat</accidental>
+        <stem default-y="-30">down</stem>
+      </note>
+    </measure>
+    
+    <measure implicit="no" number="15" width="115">
+      <note default-x="13">
+        <pitch>
+          <step>A</step>
+          <octave>3</octave>
+        </pitch>
+        <duration>10080</duration>
+        <type>quarter</type>
+        <stem default-y="-35">down</stem>
+        <notations>
+          <slur number="2" type="stop" />
+          <articulations>
+            <staccato default-x="3" default-y="11" placement="above" />
+          </articulations>
+        </notations>
+      </note>
+      <note default-x="40">
+        <pitch>
+          <step>C</step>
+          <alter>1</alter>
+          <octave>2</octave>
+        </pitch>
+        <duration>5040</duration>
+        <type>eighth</type>
+        <accidental>sharp</accidental>
+        <stem default-y="-20">up</stem>
+        <notations>
+          <slur bezier-x="-20" bezier-y="-28" default-x="6" default-y="-43" number="3" placement="below" type="start" />
+        </notations>
+      </note>
+      <note default-x="65">
+        <pitch>
+          <step>D</step>
+          <octave>2</octave>
+        </pitch>
+        <duration>10080</duration>
+        <type>quarter</type>
+        <stem default-y="-20">up</stem>
+      </note>
+      <note default-x="91">
+        <pitch>
+          <step>B</step>
+          <alter>0</alter>
+          <octave>2</octave>
+        </pitch>
+        <duration>5040</duration>
+        <type>eighth</type>
+        <accidental>natural</accidental>
+        <stem default-y="5">up</stem>
+      </note>
+    </measure>
+    
+    <measure implicit="no" number="16" width="120">
+      <note default-x="25">
+        <pitch>
+          <step>C</step>
+          <alter>0</alter>
+          <octave>3</octave>
+        </pitch>
+        <duration>10080</duration>
+        <type>quarter</type>
+        <accidental>natural</accidental>
+        <stem default-y="10">up</stem>
+        <notations>
+          <slur number="3" type="stop" />
+          <articulations>
+            <staccato default-x="3" default-y="-36" placement="below" />
+          </articulations>
+        </notations>
+      </note>
+      <note default-x="51">
+        <rest />
+        <duration>5040</duration>
+        <type>eighth</type>
+      </note>
+      <note default-x="70">
+        <rest />
+        <duration>10080</duration>
+        <type>quarter</type>
+        <notations>
+          <fermata type="upright" />
+        </notations>
+      </note>
+      <note default-x="94">
+        <rest />
+        <duration>5040</duration>
+        <type>eighth</type>
+      </note>
+      <barline location="right">
+        <bar-style>light-light</bar-style>
+      </barline>
+    </measure>
+    
+    <measure implicit="no" number="17" width="125">
+      <attributes>
+        <key>
+          <fifths>-1</fifths>
+          <mode>major</mode>
+        </key>
+        <time>
+          <beats>2</beats>
+          <beat-type>4</beat-type>
+        </time>
+      </attributes>
+      <note>
+        <rest measure="yes" />
+        <duration>20160</duration>
+      </note>
+    </measure>
+    
+    <measure implicit="no" number="18" width="78">
+      <note default-x="24">
+        <rest />
+        <duration>10080</duration>
+        <type>quarter</type>
+      </note>
+      <note default-x="49">
+        <pitch>
+          <step>F</step>
+          <octave>3</octave>
+        </pitch>
+        <duration>10080</duration>
+        <tie type="start" />
+        <type>quarter</type>
+        <stem default-y="-45">down</stem>
+        <notations>
+          <tied type="start" />
+        </notations>
+      </note>
+      <direction placement="below">
+        <direction-type>
+          <dynamics default-x="-36" default-y="-60">
+            <p />
+          </dynamics>
+        </direction-type>
+        <offset sound="yes">-8820</offset>
+        <sound dynamics="44" />
+      </direction>
+    </measure>
+    
+    <measure implicit="no" number="19" width="78">
+      <note default-x="25">
+        <pitch>
+          <step>F</step>
+          <octave>3</octave>
+        </pitch>
+        <duration>20160</duration>
+        <tie type="stop" />
+        <tie type="start" />
+        <type>half</type>
+        <stem default-y="-45">down</stem>
+        <notations>
+          <tied type="stop" />
+          <tied type="start" />
+        </notations>
+      </note>
+    </measure>
+    
+    <measure implicit="no" number="20" width="135">
+      <print new-page="yes" />
+      <note default-x="81">
+        <pitch>
+          <step>F</step>
+          <octave>3</octave>
+        </pitch>
+        <duration>20160</duration>
+        <tie type="stop" />
+        <tie type="start" />
+        <type>half</type>
+        <stem default-y="-45">down</stem>
+        <notations>
+          <tied type="stop" />
+          <tied type="start" />
+        </notations>
+      </note>
+    </measure>
+    
+    <measure implicit="no" number="21" width="82">
+      <note default-x="15">
+        <pitch>
+          <step>F</step>
+          <octave>3</octave>
+        </pitch>
+        <duration>10080</duration>
+        <tie type="stop" />
+        <type>quarter</type>
+        <stem default-y="-45">down</stem>
+        <notations>
+          <tied type="stop" />
+        </notations>
+      </note>
+      <note default-x="34">
+        <pitch>
+          <step>F</step>
+          <octave>2</octave>
+        </pitch>
+        <duration>10080</duration>
+        <type>quarter</type>
+        <stem default-y="-10">up</stem>
+        <notations>
+          <slur bezier-x="-85" bezier-y="31" default-x="6" default-y="3" number="4" type="start" />
+        </notations>
+      </note>
+    </measure>
+    
+    <measure implicit="no" number="22" width="137">
+      <note default-x="23">
+        <pitch>
+          <step>F</step>
+          <alter>1</alter>
+          <octave>2</octave>
+        </pitch>
+        <duration>10080</duration>
+        <type>quarter</type>
+        <accidental>sharp</accidental>
+        <stem default-y="-10">up</stem>
+      </note>
+      <note default-x="83">
+        <pitch>
+          <step>E</step>
+          <alter>-1</alter>
+          <octave>3</octave>
+        </pitch>
+        <duration>10080</duration>
+        <type>quarter</type>
+        <accidental>flat</accidental>
+        <stem default-y="-50">down</stem>
+      </note>
+    </measure>
+    
+    <measure implicit="no" number="23" width="112">
+      <note default-x="13">
+        <pitch>
+          <step>D</step>
+          <octave>3</octave>
+        </pitch>
+        <duration>10080</duration>
+        <type>quarter</type>
+        <stem default-y="-55">down</stem>
+      </note>
+      <note default-x="59">
+        <pitch>
+          <step>F</step>
+          <alter>1</alter>
+          <octave>2</octave>
+        </pitch>
+        <duration>10080</duration>
+        <type>quarter</type>
+        <accidental>sharp</accidental>
+        <stem default-y="-10">up</stem>
+      </note>
+    </measure>
+    
+    </part>
+</score-partwise>

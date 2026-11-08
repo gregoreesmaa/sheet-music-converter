@@ -58,7 +58,7 @@ Spec file: **[`todo/phase-1-system-decoder.md`](todo/phase-1-system-decoder.md)*
 ### Phase 2: Canonical Multi-Staff Slot Dewarping + `HeatNet` Keypoint Fusion + Measure Anchoring (Gate 4: `>0.90` F1, Beat Audiveris)
 Spec file: **[`todo/phase-2-hybrid-dewarp.md`](todo/phase-2-hybrid-dewarp.md)**
 
-- [ ] **T2.0 — Stage Permanent In-Tree Copy of the 31-Piece Sheetly Benchmark (`data-gen/score-corpus/suite31/`)** ([spec](todo/phase-2-hybrid-dewarp.md#task-t20--stage-permanent-in-tree-copy-of-the-31-piece-sheetly-benchmark-data-genscore-corpussuite31))
+- [x] **T2.0 — Stage Permanent In-Tree Copy of the 31-Piece Sheetly Benchmark (`data-gen/score-corpus/suite31/`)** ([spec](todo/phase-2-hybrid-dewarp.md#task-t20--stage-permanent-in-tree-copy-of-the-31-piece-sheetly-benchmark-data-genscore-corpussuite31))
   - Copy the 31 clean PNGs, 31 photo PNGs/JPEGs, 31 page-1 GT MusicXML cuts, and `manifest.json` from `%TEMP%\ours`, `%TEMP%\oursph`, `%TEMP%\omrleg`, and `%TEMP%\sheetly\bundle\bundle` into `data-gen/score-corpus/suite31/` with SHA-256 verification so benchmark files cannot be lost on temp cleanup.
 - [ ] **T2.1 — Build Canonical 4-Slot Staff-Line Rectifier (`tmp-train/mvd/rectify.py`)** ([spec](todo/phase-2-hybrid-dewarp.md#task-t21--build-canonical-4-slot-staff-line-rectifier-tmp-trainmvdrectifypy))
   - Dewarp curved/tilted 5-line staves onto 4 fixed canonical staff slots on `H=256` (`target_sp = 10.0 px`, unused slots filled with paper white `255`, horizontal width scaled by `target_sp / measured_sp` so 3–4 staff widths are never crushed) and pass `test_rectify.py` (`<= 0.5 px` row residual).
