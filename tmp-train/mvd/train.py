@@ -441,12 +441,15 @@ def filter_hybrid_pairs(pairs):
 
 
 def load_sidecar(img_path, height):
-    """``(rgb, gray, staff)`` float CPU tensors from ``<img>.hybrid.pt``.
+    """``(rgb, gray, staff, S)`` from ``<img>.hybrid.pt`` (CPU tensors + int).
 
     ``rgb`` is ImageNet-standardized ``[3, H, W]`` (identical to
     :func:`load_image` output); ``gray`` is ``[1, H, W]`` ``/ 255``
     (HeatNet input convention); ``staff`` is ``[1, H, W]`` ``{0, 1}``
-    (rectified staff-grid channel). Raises when the sidecar height
+    (rectified staff-grid channel); ``S`` is the strip's staff count
+    (``1..4``) for inactive-slot masking in :func:`collate_hybrid`.
+    A missing or out-of-range ``S`` falls back to ``4`` (mask nothing),
+    preserving legacy behavior. Raises when the sidecar height
     disagrees with the training ``--height``.
     """
     blob = torch.load(str(sidecar_path_for(img_path)), map_location='cpu',
@@ -460,7 +463,13 @@ def load_sidecar(img_path, height):
     staff = blob['staff'].float()
     if staff.dim() == 2:
         staff = staff.unsqueeze(0)
-    return rgb, gray, staff
+    try:
+        nslot = int(blob.get('S', 4))
+    except (TypeError, ValueError):
+        nslot = 4
+    if not 1 <= nslot <= 4:
+        nslot = 4
+    return rgb, gray, staff, nslot
 
 
 def encode_targets(batch):
@@ -482,41 +491,52 @@ def collate_hybrid(batch, height):
     ``.hybrid.pt`` sidecars instead of ``load_image``. Gray pads with
     white (1.0, the HeatNet paper value); staff pads with 0. Heat is
     NOT computed here (single CUDA forward per step in the loop via
-    :func:`assemble_hybrid_batch`). Returns
-    ``(rgb, tgt, key_mask, gray, staff)`` (CPU tensors).
+    :func:`assemble_hybrid_batch`). Inactive staff slots (memory rows
+    ``y_mem >= 8 * S`` for an ``S``-staff strip at height 256 — one
+    64-px slot is 8 memory rows) are masked alongside width padding:
+    they hold canonical white paper, not signal, and unmasked they let
+    slot-count leak in as a strip-ID fingerprint (v2.2 collapse).
+    Returns ``(rgb, tgt, key_mask, gray, staff)`` (CPU tensors);
+    ``key_mask`` is None when nothing is masked (all ``S == 4`` and no
+    width padding), exactly like the legacy path.
     """
     loaded = [load_sidecar(p, height) for p, _, _ in batch]
-    widths = [rgb.shape[2] for rgb, _, _ in loaded]
+    widths = [rgb.shape[2] for rgb, _, _, _ in loaded]
+    nslots = [s for _, _, _, s in loaded]
     w_max = max(widths)
     w_pad = (w_max + 15) // 16 * 16
-    if w_pad == min(widths):
-        rgb = torch.stack([r for r, _, _ in loaded])
-        gray = torch.stack([g for _, g, _ in loaded])
-        staff = torch.stack([s for _, _, s in loaded])
+    h_mem = height // 8
+    w_mem = _mem_width_aniso(w_pad)
+    slot_rows = (64 * h_mem) // height  # 8 at height 256
+    if w_pad == min(widths) and all(s == 4 for s in nslots):
+        rgb = torch.stack([r for r, _, _, _ in loaded])
+        gray = torch.stack([g for _, g, _, _ in loaded])
+        staff = torch.stack([st for _, _, st, _ in loaded])
         key_mask = None
     else:
         white = WHITE.expand(3, height, w_pad).clone()
         paper = torch.ones(1, height, w_pad)
         zero = torch.zeros(1, height, w_pad)
         rgb, gray, staff = [], [], []
-        for (r, g, s), w in zip(loaded, widths):
+        for (r, g, st, _), w in zip(loaded, widths):
             d = w_pad - w
             rgb.append(torch.cat([r, white[:, :, :d]], dim=2)
                        if d else r)
             gray.append(torch.cat([g, paper[:, :, :d]], dim=2)
                         if d else g)
-            staff.append(torch.cat([s, zero[:, :, :d]], dim=2)
-                         if d else s)
+            staff.append(torch.cat([st, zero[:, :, :d]], dim=2)
+                         if d else st)
         rgb, gray, staff = (torch.stack(rgb), torch.stack(gray),
                             torch.stack(staff))
-        h_mem = height // 8
-        w_mem = _mem_width_aniso(w_pad)
         key_mask = torch.ones(len(loaded), h_mem * w_mem, dtype=torch.bool)
-        for i, w in enumerate(widths):
+        for i, (w, s) in enumerate(zip(widths, nslots)):
             valid = _mem_width_aniso(w)
             pad_cols = torch.arange(w_mem) >= valid
-            key_mask[i] = (pad_cols.unsqueeze(0).expand(h_mem, w_mem)
-                           .reshape(-1))
+            pad_rows = torch.arange(h_mem) >= slot_rows * s
+            key_mask[i] = (pad_rows.unsqueeze(1)
+                           | pad_cols.unsqueeze(0)).reshape(-1)
+        if not key_mask.any():
+            key_mask = None
     return rgb, encode_targets(batch), key_mask, gray, staff
 
 

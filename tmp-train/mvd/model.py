@@ -80,7 +80,7 @@ def _mem_kv(mem, xa):
     return km.contiguous(), vm.contiguous()
 
 
-def _layer_step(layer, p, x, kc, vc, mem_kv):
+def _layer_step(layer, p, x, kc, vc, mem_kv, mem_mask=None):
     """One incremental decoder-layer step (norm_first=False branch).
 
     Mirrors ``nn.TransformerDecoderLayer.forward`` exactly: the same
@@ -88,6 +88,13 @@ def _layer_step(layer, p, x, kc, vc, mem_kv):
     -> norm2 -> FFN -> norm3, dropouts included and identity in eval).
     ``kc``/``vc`` are the [B, K, D] projected self-attention history
     (None on the first position); returns (out, kc_new, vc_new).
+    ``mem_mask`` is an optional bool [B, S] cross-attention key mask
+    (True = ignore, ``nn.MultiheadAttention`` key-padding convention,
+    as built by the training collates). None runs the exact legacy
+    unmasked path. The mask is applied as a float ``-inf`` additive
+    bias -- the same merge ``nn.MultiheadAttention`` performs
+    internally -- because SDPA bool masks read True = attend (the
+    inverse convention), which a bare bool pass-through would flip.
     """
     (wq, wk, wv, bq, bk, bv, ow, ob, h), \
         (xq, _, _, xbq, _, _, xow, xob, _) = p
@@ -105,7 +112,14 @@ def _layer_step(layer, p, x, kc, vc, mem_kv):
     x = layer.norm1(x + layer.dropout1(sa))
     q2 = (x @ xq.t() + xbq).view(b, 1, h, dh).transpose(1, 2)
     km, vm = mem_kv
-    m = F.scaled_dot_product_attention(q2, km, vm)
+    if mem_mask is None:
+        m = F.scaled_dot_product_attention(q2, km, vm)
+    else:
+        bias = torch.zeros(b, 1, 1, km.shape[2], device=x.device,
+                           dtype=x.dtype)
+        bias = bias.masked_fill(mem_mask[:, None, None, :],
+                                float('-inf'))
+        m = F.scaled_dot_product_attention(q2, km, vm, attn_mask=bias)
     m = m.transpose(1, 2).reshape(b, 1, d) @ xow.t() + xob
     x = layer.norm2(x + layer.dropout2(m))
     f = layer.linear2(layer.dropout(layer.activation(layer.linear1(x))))
@@ -316,10 +330,31 @@ class MvdNet(nn.Module):
         feats[6] = nn.Sequential(
             norm4, _PadConv(conv4, (0, 1, 0, 1)))
 
-    def encode(self, images):
+    def encode(self, images, mem_mask=None):
+        """Encode images to a ``[B, h * w, d]`` memory sequence.
+
+        ``mem_mask`` is an optional bool ``[B, h * w]``
+        memory_key_padding_mask (True = ignore), as built by the
+        train collates. When given, the spatial DC-centering mean is
+        computed over active (non-masked) cells only: width padding
+        and inactive staff-slot paper must not drag the mean or leak
+        padding geometry into the memory. None (default) keeps the
+        exact legacy full-spatial mean.
+        """
+        if mem_mask is not None and not mem_mask.any():
+            # No masked cells (e.g. an S=4 eval strip): fall through to
+            # the exact legacy full-spatial mean, bitwise identical.
+            mem_mask = None
         feats = self.encoder(images)          # [B, 768, h, w]
         proj = self.proj(feats)               # [B, d, h, w]
-        proj = proj - proj.mean(dim=(2, 3), keepdim=True)
+        if mem_mask is None:
+            proj = proj - proj.mean(dim=(2, 3), keepdim=True)
+        else:
+            b, _, h, w = proj.shape
+            active = (~mem_mask).to(proj.dtype).reshape(b, 1, h, w)
+            n = active.sum(dim=(2, 3), keepdim=True).clamp_min(1.0)
+            proj = proj - (proj * active).sum(dim=(2, 3),
+                                              keepdim=True) / n
         b, d, h, w = proj.shape
         pos = _sinusoidal_2d(h, w, d, proj.device)
         seq = self.mem_norm(proj.permute(0, 2, 3, 1).reshape(b, h * w, d)) + pos.reshape(1, h * w, d)
@@ -331,7 +366,7 @@ class MvdNet(nn.Module):
         ``mem_mask`` is an optional bool [B, S] memory_key_padding_mask
         (True = ignore) for batches with width-padded images.
         """
-        mem = self.encode(images)
+        mem = self.encode(images, mem_mask)
         n = tgt_in.shape[1]
         emb = self.tok_emb(tgt_in) + _sinusoidal_1d(
             n, self.d_model, tgt_in.device)[None]
@@ -400,15 +435,18 @@ class MvdNet(nn.Module):
             ignore_index=self.pad_id, **ce_kw)
 
     @torch.no_grad()
-    def greedy(self, images, max_len=2048, constrain=False):
+    def greedy(self, images, max_len=2048, constrain=False, mem_mask=None):
         """Greedy decode one batch; stops every row at EOS.
 
         With constrain=True, each step masks logits to the bekern
         grammar continuations of the row's prefix (plus EOS at event
         boundaries), so output always parses in `decode_bekern`.
+        ``mem_mask`` is an optional bool [B, S] memory key mask
+        (True = ignore); forwarded to :meth:`encode` and the decoder's
+        ``memory_key_padding_mask``. None keeps the exact legacy path.
         """
         self.eval()
-        mem = self.encode(images)
+        mem = self.encode(images, mem_mask)
         b = images.shape[0]
         device = images.device
         out = torch.full((b, 1), self.bos_id, dtype=torch.long,
@@ -420,7 +458,9 @@ class MvdNet(nn.Module):
                 n, self.d_model, device)[None]
             mask = nn.Transformer.generate_square_subsequent_mask(
                 n, device=device)
-            nxt = self.out(self.decoder(emb, mem, tgt_mask=mask))[:, -1]
+            nxt = self.out(self.decoder(
+                emb, mem, tgt_mask=mask,
+                memory_key_padding_mask=mem_mask))[:, -1]
             if constrain:
                 for r in range(b):
                     if finished[r]:
@@ -450,7 +490,7 @@ class MvdNet(nn.Module):
         mems = [_mem_kv(mem, xa) for (_, xa) in params]
         return params, mems
 
-    def _cached_step(self, params, mems, tok, pos, caches):
+    def _cached_step(self, params, mems, tok, pos, caches, mem_mask=None):
         """Advance every layer by one position; returns final hidden."""
         device = tok.device
         x = self.tok_emb(tok) + _sinusoidal_1d_pos(
@@ -459,7 +499,7 @@ class MvdNet(nn.Module):
         for li, layer in enumerate(self.decoder.layers):
             kc, vc = caches[li]
             x, kc, vc = _layer_step(layer, params[li], x, kc, vc,
-                                   mems[li])
+                                   mems[li], mem_mask)
             outs.append((kc, vc))
         return x, outs
 
@@ -528,7 +568,8 @@ class MvdNet(nn.Module):
     @torch.no_grad()
     def greedy_kv(self, images, max_len=4608, constrain=True, strict=False,
                   min_len=0, eos_bias=0.0, rep_penalty=1.0, run_cap=0,
-                  cycle_repeats=0, no_repeat_ngram=0, fires=None):
+                  cycle_repeats=0, no_repeat_ngram=0, fires=None,
+                  mem_mask=None):
         """KV-cached greedy decode (O(T) transformer work per page).
 
         Neutral knob defaults reproduce :meth:`greedy` token-for-token
@@ -538,9 +579,12 @@ class MvdNet(nn.Module):
         max identical-in-a-row, ``cycle_repeats`` = max adjacent cycle
         repeats, ``no_repeat_ngram`` = classic global n-gram block, 0
         disables each).
+        ``mem_mask`` is an optional bool [B, S] memory key mask
+        (True = ignore); forwarded to :meth:`encode` and the cached
+        cross-attention steps. None keeps the exact legacy path.
         """
         self.eval()
-        mem = self.encode(images)
+        mem = self.encode(images, mem_mask)
         b = images.shape[0]
         device = images.device
         params, mems = self._cached_setup(mem)
@@ -553,7 +597,7 @@ class MvdNet(nn.Module):
         finished = torch.zeros(b, dtype=torch.bool, device=device)
         for pos in range(max_len):
             x, caches = self._cached_step(
-                params, mems, out[:, -1:], pos, caches)
+                params, mems, out[:, -1:], pos, caches, mem_mask)
             nxt = self.out(x)[:, -1, :]
             if constrain:
                 self._apply_knobs(nxt, rows, min_len, eos_bias,
@@ -592,7 +636,8 @@ class MvdNet(nn.Module):
     def beam_search(self, images, max_len=4608, constrain=True,
                     strict=True, beam=3, len_alpha=0.6, min_len=0,
                     eos_bias=0.0, rep_penalty=1.0, run_cap=2,
-                    cycle_repeats=12, no_repeat_ngram=0, fires=None):
+                    cycle_repeats=12, no_repeat_ngram=0, fires=None,
+                    mem_mask=None):
         """Grammar-masked beam search with KV-cache + length norm.
 
         E4 S4 only (never before the KV-cache lands: uncached beam
@@ -600,13 +645,19 @@ class MvdNet(nn.Module):
         stays banned — the norm exponent ``len_alpha`` (Wu et al.:
         score / ((5 + len) / 6)^alpha) is always applied at selection.
         Returns best-beam ids per page, PAD-padded (greedy-shaped).
+        ``mem_mask`` is an optional bool [B, S] memory key mask
+        (True = ignore); forwarded to :meth:`encode` and the cached
+        cross-attention steps (fanned out across beams). None keeps
+        the exact legacy path.
         """
         self.eval()
-        mem = self.encode(images)
+        mem = self.encode(images, mem_mask)
         nb = images.shape[0]
         device = images.device
         K = max(1, beam)
         mem_k = mem.repeat_interleave(K, dim=0)
+        mask_k = (mem_mask.repeat_interleave(K, dim=0)
+                  if mem_mask is not None else None)
         params, mems = self._cached_setup(mem_k)
         caches = [(None, None) for _ in self.decoder.layers]
         b = nb * K
@@ -621,7 +672,7 @@ class MvdNet(nn.Module):
         fanned = False
         for pos in range(max_len):
             x, caches = self._cached_step(
-                params, mems, out[:, -1:], pos, caches)
+                params, mems, out[:, -1:], pos, caches, mask_k)
             nxt = self.out(x)[:, -1, :]
             if constrain:
                 self._apply_knobs(nxt, rows, min_len, eos_bias,
@@ -644,6 +695,8 @@ class MvdNet(nn.Module):
                            else None) for kc, vc in caches]
                 mems = [(km.index_select(0, order),
                          vm.index_select(0, order)) for km, vm in mems]
+                if mask_k is not None:
+                    mask_k = mask_k.index_select(0, order)
                 out = out.index_select(0, order)
                 base_rows = rows[::K]
                 rows = []

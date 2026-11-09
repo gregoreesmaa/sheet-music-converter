@@ -494,8 +494,17 @@ def _sidecar_one(args):
                 'w_in %s != img width %d'
                 % (table.get('w_in'), img.size[0]))
     try:
+        curves = sst.table_to_curves(table)
+    except (ValueError, KeyError) as e:
+        # Malformed table (missing stride/staves, ragged control
+        # points): skip, don't crash the stage. Same dense-curve form
+        # the eval path uses (eval_sys_gate.rect_staves_for), so train
+        # and eval rectify identical geometry; on constant-y rows the
+        # restored curves are bit-identical to the control points.
+        return (img_name, 'skip', 'table: %s' % e)
+    try:
         rect_img, ref = R.rectify_system_strip(
-            img, table['staves'], target_sp=target_sp, height=height)
+            img, curves, target_sp=target_sp, height=height)
     except (ValueError, TypeError, MemoryError) as e:
         # MemoryError: degenerate table geometry (e.g. collapsed staff
         # lines -> median space ~0.01px -> 1.27M-px canvas attempt,

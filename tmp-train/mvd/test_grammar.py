@@ -332,10 +332,13 @@ class _FakeNet:
         self.script = [list(s) for s in script]
         self.calls = []
 
-    def beam_search(self, images, beam=3, strict=True, max_len=564):
+    def beam_search(self, images, beam=3, strict=True, max_len=564,
+                    mem_mask=None):
         self.calls.append({'beam': beam, 'strict': strict,
                            'max_len': max_len,
-                           'shape': tuple(images.shape)})
+                           'shape': tuple(images.shape),
+                           'mem_mask': (None if mem_mask is None
+                                        else tuple(mem_mask.shape))})
         assert strict is True and max_len == 564
         import torch
         ids = data.encode(

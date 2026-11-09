@@ -595,6 +595,25 @@ def write_hyp_bekern(workdir, stem, toks):
                                                  encoding='utf-8')
 
 
+def hyp_tokens_valid(toks):
+    """True iff a hypothesis stream is vocabulary-legal.
+
+    T2.3 ``measure_decode`` entry points return bekern STRING token
+    lists (via ``_ids_to_tokens``), while the legacy
+    :func:`decode_system` path carries INT id lists. Strings must be
+    checked by vocabulary membership (``data.decode`` takes INT ids
+    only and raises ``ValueError`` on strings, which wrongly zeroed
+    every T2.4 hypothesis); ints keep the ``data.decode`` range check.
+    """
+    if toks and isinstance(toks[0], str):
+        return all(t in data.TOKEN_TO_ID for t in toks)
+    try:
+        data.decode(list(toks))
+        return True
+    except ValueError:
+        return False
+
+
 def decode_system_v2(net, img_path, row, heat_net, device, height, beam,
                      max_len, hybrid, workdir, stem):
     """T2.4 decode: rectified (+hybrid) input, measure-fallback beam search.
@@ -603,6 +622,9 @@ def decode_system_v2(net, img_path, row, heat_net, device, height, beam,
     ``train.load_image``). ``S > 4`` staves route through
     ``measure_decode.decode_multi_staff_system`` chunking. Returns the
     same dict shape as :func:`decode_system` plus a ``geom`` source tag.
+    Train/inference mask parity: the ``<= 4`` path builds the slot
+    memory mask from the known staff count ``S`` (train-matched
+    inactive-slot masking); the chunked path builds one per chunk.
     """
     import torch
     t0 = time.time()
@@ -637,14 +659,10 @@ def decode_system_v2(net, img_path, row, heat_net, device, height, beam,
             ten = rectified_input_tensor(img_path, staves, heat_net,
                                          device, height, hybrid)
             toks = mdec.decode_system_with_measure_fallback(
-                net, ten, beam=beam)
+                net, ten, beam=beam,
+                mem_mask=mdec.mask_for_strip(ten, len(staves)))
     secs = time.time() - t0
-    try:
-        ids_toks = toks
-        data.decode(ids_toks)
-        valid = True
-    except ValueError:
-        valid = False
+    valid = hyp_tokens_valid(toks)
     write_hyp_bekern(workdir, stem, toks if valid else [])
     return {'tokens': toks if valid else [], 'ntokens': len(toks),
             'eos_miss': False, 'vocab_valid': valid, 'decode_secs': secs,

@@ -1012,3 +1012,72 @@ All numbers below are measured on disk, never projected.
   pre-existing; T2.4 must extend it (`--hybrid --rectify --suite31`)
   and commit it; training input path for cached rectified+heat
   channels must be designed (precompute `.pt`/strip vs on-the-fly).
+
+## 16. T2.4 Gate 4 eval — MISS at model level (2026-11-09, on disk)
+
+- **Train:** v2.2 fp32 bs2/acc4 finished step 30000/30000, loss
+  0.6144, no third NaN. `ckpt-30000.pt` (+opt) on disk.
+- **Harness bug found + fixed:** `decode_system_with_measure_fallback`
+  returns bekern STRINGS but `decode_system_v2` fed them to
+  `data.decode` (int ids only) -> ValueError -> every hyp discarded
+  (report `probe_report_hybrid_v2.json`: all ntok=0). Fix:
+  `hyp_tokens_valid` (string vocab-membership, int path unchanged) +
+  new `test_eval_sys_gate.py` 6/6 OK (controller re-ran).
+- **Re-eval (`probe_report_hybrid_v2_fix.json`, ckpt-30000, hybrid,
+  rectify, suite31):** degraded_sys_F1 median 0.0, SER 1.0, page F1
+  0.0069, proxy-fixes 286; suite31 photo F1 mean 0.0007, fixes 200.5.
+  Gate 4 bars (F1>0.90, fixes<=15, suite31>0.88) MISS by ~3 OOM.
+- **Root cause (controller probe `D:/tmp/t24diag/probe_one.py`,
+  ds0091-3-s0 clean):** hyp fluent+vocab-legal (160 toks) but content
+  unrelated to image from token 3 (`time-4-4` vs ref `time-2-4`,
+  wrong notes throughout); all 3 piece systems are 2/4, so not a
+  crop offset — model hallucinates priors, does not read. Consistent
+  with flat train-eval TER ~0.75. Legacy-path comparison impossible
+  (ckpt stem needs 11ch, legacy feeds 3ch).
+- **Status:** Gate 4 MISS is model-level, not harness. Route forward
+  per spec = agy consult #5.
+- **agy #5 verdict (verified 3/4 on disk, 1 path detail corrected):**
+  posterior collapse before step 500 — all 148 eval rows
+  `blank_diff=0.0`, TER frozen 0.72; 34/52 rows emit same-length
+  160-tok hyps. Cause: `shuffle=false` + `warmup=0` + `cosine=false`
+  + `trunk-lr-mult=0.1` on warm-started decoder facing shifted
+  4-slot coordinate frame + unmasked white staff slots in
+  `collate_hybrid`. (Init ckpt is the run's own ckpt-15000, not
+  sys-v2g/ckpt-45000 as agy guessed — mechanism unaffected.)
+  Ranked routes: (C) keep hybrid + fix collapse mechanics +
+  reading-forcing first; (B) 3ch revert fallback; (A) input-mismatch
+  audit already falsified as root cause (train-path eval also
+  blank_diff=0). First step: 10-s bit-identity pre-check +
+  E6-hybrid-overfit 500-step gate (`ter<=0.05` AND `blank_diff>=0.60`
+  on ds0001-1-s0/s1, fresh decoder, `--trunk-lr-mult 1.0 --warmup 50
+  --shuffle --tok-dropout 0.30`).
+- **E6 PASS (verified on disk `D:/tmp/e6-hybrid-overfit`):** step-500
+  `ter=0.0039` (bar <=0.05), `blank_diff=0.676` (bar >=0.60),
+  `memd=3.08`. 11ch hybrid input fully readable — 30k failure was
+  100% collapse mechanics. Decision: full-scale v2.3 with
+  slot-masking + `--shuffle --warmup 1000 --cosine
+  --trunk-lr-mult 1.0` + hard kill-gate step 2000
+  (`blank_diff<0.50`), plus `_sidecar_one`->`table_to_curves` fix.
+- **v2.3 launched 2026-11-09 ~21:50 (run `sys-hybrid-v2.3`):**
+  controller-reviewed diff (slot-mask in `collate_hybrid`, active-cell
+  norm in `encode`, `table_to_curves` in `_sidecar_one`, all with
+  legacy fallbacks) + full suite re-run 93/93 OK. Meta flags verified:
+  shuffle/warmup-1000/cosine/trunk-1.0/tokdrop-0.35/fresh decoder.
+  Step-500 eval: `ter=0.789, blank_diff=0.272, memd=1.52` — below the
+  E6 pace (expected under warmup ramp) but nonzero grounding, no
+  collapse signature. Kill-gate stays at step 2000 as specified;
+  monitor armed on eval log.
+- **agy #6 (state review + post-mortem, 2026-11-09):** (a) step-500
+  shortfall explained — warmup counts optimizer updates (bs2/acc4:
+  step 500 = 125 updates = 12.5% LR; full LR only at micro-step
+  4000), plus eval strip seen once vs 500x in E6. (b) Step-2000
+  PASSED, dual-corroborated (monitor log line + agy read: ter 0.814,
+  blank_diff 0.722, memd 2.92; trajectory 0.272->0.511->0.686->0.722).
+  (c) CRITICAL catch (controller-verified in code): train masks
+  inactive slots but `greedy/greedy_kv/beam_search` call
+  `encode(images)` maskless with unmasked cross-attention — every S<4
+  strip would mis-decode at Gate 4. Training valid, must fix inference
+  plumbing before eval (worker dispatched). (d) Trip-wires: step-4000
+  gate (`ter_blank-ter>=0.08`, body>=0.45, bar>=0.50), VRAM 14.2GB
+  ceiling + NaN guard. (e) Process fix: in-trainer self-termination
+  gates + mandatory overfit pre-flight (queued as follow-up work).

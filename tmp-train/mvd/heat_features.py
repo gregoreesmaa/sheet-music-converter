@@ -44,6 +44,7 @@ __all__ = [
     'HEAT_ONNX_DEFAULT',
     'HEAT_PT_DEFAULT',
     'EXTRA_CHANS',
+    'HeatNet',
     'preprocess_strip',
     'compute_heat_channels',
     'extra_channels_for_strip',
@@ -170,6 +171,56 @@ def _run_pt_heat(x: torch.Tensor, pt_path: str) -> torch.Tensor:
     with torch.no_grad():
         heat, _ = net(x.to(dev))
     return heat.cpu()
+
+
+class HeatNet:
+    """Persistent HeatNet session: weights loaded ONCE (T2.4).
+
+    :func:`compute_heat_channels` / :func:`_run_pt_heat` reload the
+    checkpoint per strip — fine for one-off eval, prohibitive at
+    30k training steps x batch 4. This class loads the ``.pt`` state
+    dict once (arch auto-selected by ``up2`` keys, as in
+    :func:`_run_pt_heat`), holds the net in eval mode on ``device``,
+    and serves batched ``[B, 1, H, W]`` ``/ 255`` gray inputs ->
+    ``[B, 7, H, W]`` sigmoid probabilities (bilinearly upsampled
+    from the stride-2/stride-4 head, matching
+    :func:`compute_heat_channels`). Fully convolutional: batch
+    members may share padded width; white-pad regions carry no ink
+    and read ~0 probability. Deterministic: eval mode, no_grad,
+    no input-dependent branching.
+    """
+
+    def __init__(self, pt_path: str = HEAT_PT_DEFAULT, device=None):
+        self.device = device or ('cuda' if torch.cuda.is_available()
+                                 else 'cpu')
+        state = torch.load(str(pt_path), map_location=self.device,
+                           weights_only=True)
+        if 'up2.0.weight' in state:
+            self.net = _HeatNetTorch()
+        else:
+            self.net = _HeatNetTorchV0()
+        self.net.load_state_dict(state)
+        self.net = self.net.to(self.device)
+        self.net.eval()
+
+    @torch.no_grad()
+    def probs(self, gray: torch.Tensor) -> torch.Tensor:
+        """``[B, 1, H, W]`` gray -> ``[B, 7, H, W]`` heat probabilities."""
+        if gray.dim() != 4 or gray.shape[1] != 1:
+            raise ValueError('gray must be [B, 1, H, W], got %s'
+                             % (tuple(gray.shape),))
+        b, _, h, w = gray.shape
+        logits, _ = self.net(gray.to(self.device))
+        p = torch.sigmoid(logits).float()
+        if tuple(p.shape[2:]) != (h, w):
+            p = torch.nn.functional.interpolate(
+                p, size=(h, w), mode='bilinear', align_corners=False)
+        return p
+
+    def param_bytes(self) -> int:
+        """Total state-dict bytes (runbook/health logging)."""
+        return sum(p.numel() * p.element_size()
+                   for p in self.net.state_dict().values())
 
 
 def compute_heat_channels(img: Image.Image,

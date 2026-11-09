@@ -43,9 +43,51 @@ __all__ = [
     'split_measures',
     'join_measures',
     'measure_closes',
+    'mem_dims_for_strip',
+    'slot_mem_mask',
+    'mask_for_strip',
     'decode_system_with_measure_fallback',
     'decode_multi_staff_system',
 ]
+
+
+def mem_dims_for_strip(height, width):
+    """Encoder memory grid for a ``[1, C, height, width]`` strip.
+
+    Height is exact at ``height // 8``; width is
+    ``((width // 4) // 2) // 2`` (the same conv arithmetic as
+    ``train._mem_width_aniso``). Exact for every width, not just
+    multiples of 16 — verified against the live encoder for widths
+    64..1000 including odd values (e.g. 101, 1000) by
+    ``test_mem_mask``. Lets the eval path size the slot mask without
+    an extra encoder probe forward.
+    """
+    return height // 8, ((width // 4) // 2) // 2
+
+
+def slot_mem_mask(n_staves, h_mem, w_mem, n_slots=4, device='cpu'):
+    """Bool ``[h_mem * w_mem]`` eval memory mask for an S-staff strip.
+
+    Mirrors the training collates: rectified strips always canvas
+    ``n_slots`` (4) staff slots, so memory rows at/after slot
+    ``n_staves`` — ``y_mem >= (h_mem // n_slots) * n_staves`` — are
+    inactive white paper (row-major layout ``y * w_mem + x``, matching
+    :meth:`model.MvdNet.encode`). True = ignore (``nn.MultiheadAttention``
+    key-padding convention). Single eval strips carry no width padding,
+    so only slot rows are masked; an ``n_staves == n_slots`` strip
+    yields all-False (legacy statistic, bitwise identical).
+    """
+    cut = (h_mem // n_slots) * n_staves
+    rows = torch.arange(h_mem, device=device) >= cut
+    return rows.unsqueeze(1).expand(h_mem, w_mem).reshape(-1)
+
+
+def mask_for_strip(tensor, n_staves):
+    """``slot_mem_mask`` sized from a ``[1, C, H, W]`` strip tensor."""
+    _, _, h, w = tensor.shape
+    h_mem, w_mem = mem_dims_for_strip(h, w)
+    return slot_mem_mask(n_staves, h_mem, w_mem,
+                         device=tensor.device).unsqueeze(0)
 
 
 def split_measures(toks):
@@ -126,16 +168,25 @@ def _ids_to_tokens(out):
     return toks
 
 
-def decode_system_with_measure_fallback(net, img_tensor, beam=3):
+def decode_system_with_measure_fallback(net, img_tensor, beam=3,
+                                        mem_mask=None):
     """Beam-decode one system strip with per-measure bar-rest fallback.
 
     Runs ``net.beam_search(img_tensor, beam=beam, strict=True,
     max_len=564)``; every measure that fails :func:`measure_closes`
     is replaced by ``['bar-rest']`` so surviving measures keep their
     bar alignment. Returns the repaired token list.
+    ``mem_mask`` is an optional bool ``[1, S]`` memory key mask
+    (True = ignore) forwarded to ``net.beam_search``. It is passed as
+    a keyword only when given, so pre-mask stand-ins with the legacy
+    ``(images, beam, strict, max_len)`` shape keep working unmasked.
     """
-    out = net.beam_search(img_tensor, beam=beam, strict=True,
-                          max_len=564)
+    if mem_mask is None:
+        out = net.beam_search(img_tensor, beam=beam, strict=True,
+                              max_len=564)
+    else:
+        out = net.beam_search(img_tensor, beam=beam, strict=True,
+                              max_len=564, mem_mask=mem_mask)
     toks = _ids_to_tokens(out)
     header, measures, trailing_bar = split_measures(toks)
     fixed = [list(m) if measure_closes(header, m) else ['bar-rest']
@@ -152,12 +203,28 @@ def _tensor_from_pil(img):
     return torch.from_numpy(a).permute(2, 0, 1).unsqueeze(0).contiguous()
 
 
-def _decode_chunk(net, page_img, chunk_staves, beam):
-    """Rectify one <=4-staff chunk and fallback-decode it."""
-    rect_img, _ref = rectify.rectify_system_strip(page_img,
-                                                  chunk_staves)
+def _decode_chunk(net, page_img, chunk_staves, beam, extra_fn=None,
+                  mem_mask=None):
+    """Rectify one <=4-staff chunk and fallback-decode it.
+
+    ``extra_fn`` (T2.4 hybrid hook): ``(rect_img, staff_ref) ->
+    [1, C, H, W]`` model input tensor replacing the plain 3-channel
+    ``_tensor_from_pil`` path (e.g. rectified RGB + HeatNet 7-ch +
+    staff grid). ``None`` preserves the legacy plain path exactly.
+    ``mem_mask`` overrides the chunk slot mask; None auto-builds it
+    from ``len(chunk_staves)`` via :func:`mask_for_strip` (train-matched
+    inactive-slot masking, no encoder probe needed).
+    """
+    rect_img, ref = rectify.rectify_system_strip(page_img,
+                                                 chunk_staves)
+    if extra_fn is None:
+        tensor = _tensor_from_pil(rect_img)
+    else:
+        tensor = extra_fn(rect_img, ref)
+    if mem_mask is None:
+        mem_mask = mask_for_strip(tensor, len(chunk_staves))
     return decode_system_with_measure_fallback(
-        net, _tensor_from_pil(rect_img), beam=beam)
+        net, tensor, beam=beam, mem_mask=mem_mask)
 
 
 def _explicit_voice(measure):
@@ -202,7 +269,7 @@ def _shift_voices(measure, k):
 
 
 def decode_multi_staff_system(net, page_img, system_staves_lines,
-                              beam=3):
+                              beam=3, extra_fn=None, mem_mask=None):
     """Decode a system of any staff count with measure-level merging.
 
     ``<= 4`` staves: rectify once, decode once. ``> 4`` staves: slice
@@ -210,7 +277,13 @@ def decode_multi_staff_system(net, page_img, system_staves_lines,
     fallback-decode each chunk, then concatenate headers and merge
     per-measure voice runs (chunk voices shift to
     ``voice-(k+1)..`` where ``k`` is the voice count already merged
-    for that measure) at each ``bar`` token. Returns tokens.
+    for that measure) at each ``bar`` token. ``extra_fn`` forwards
+    to :func:`_decode_chunk` (T2.4 hybrid inputs). Returns tokens.
+    ``mem_mask`` applies to the single-chunk path only (forwarded to
+    :func:`_decode_chunk`); chunked decodes build a train-matched slot
+    mask per chunk inside :func:`_decode_chunk` (one mask cannot span
+    chunk tensors), so passing ``mem_mask`` with ``> 4`` staves raises
+    ``ValueError``.
     """
     staves = list(system_staves_lines)
     if not staves:
@@ -218,11 +291,17 @@ def decode_multi_staff_system(net, page_img, system_staves_lines,
     chunks = [staves[i:i + rectify.MAX_STAVES]
               for i in range(0, len(staves), rectify.MAX_STAVES)]
     if len(chunks) == 1:
-        return _decode_chunk(net, page_img, chunks[0], beam)
+        return _decode_chunk(net, page_img, chunks[0], beam,
+                             extra_fn=extra_fn, mem_mask=mem_mask)
+    if mem_mask is not None:
+        raise ValueError('mem_mask cannot span chunked (> 4 staff) '
+                         'decodes; pass None so each chunk builds its '
+                         'own slot mask')
     merged_header = []
     merged = []
     for ci, chunk in enumerate(chunks):
-        toks = _decode_chunk(net, page_img, chunk, beam)
+        toks = _decode_chunk(net, page_img, chunk, beam,
+                             extra_fn=extra_fn)
         header, measures, _tb = split_measures(toks)
         merged_header.extend(header)
         while len(merged) < len(measures):

@@ -287,9 +287,58 @@ def test_hybrid_heat_channels_forward():
           'zero-init extras, max logit diff %.2e' % diff)
 
 
+def test_encode_masked_stats_ignore_masked_cells():
+    # T2.4 v2.3: with mem_mask given, encode centers proj over active
+    # cells only; None (or all-False) keeps the exact legacy mean.
+    torch.manual_seed(0)
+    net = model.MvdNet(vocab=40, d_model=32, layers=1, heads=4,
+                       dim_ff=64)
+    net.eval()
+    h_mem, w_mem = 256 // 8, 128 // 16
+    x = torch.randn(2, 3, 256, 128)
+    x[0, :, 128:, :] = 5.0  # bright distractor in the masked half
+    mask = torch.zeros(2, h_mem * w_mem, dtype=torch.bool)
+    mask[0].reshape(h_mem, w_mem)[16:32, :] = True  # item0: S=2
+    with torch.no_grad():
+        m_none = net.encode(x)
+        m_default = net.encode(x, None)
+        assert torch.equal(m_none, m_default), \
+            'None mask must keep the legacy path'
+        m_clear = net.encode(x, torch.zeros_like(mask))
+        assert torch.equal(m_none, m_clear), \
+            'all-False mask must equal the legacy mean'
+        m = net.encode(x, mask)
+        # Independent recomputation from public submodules: masked
+        # mean over active cells, then mem_norm + position code.
+        proj = net.proj(net.encoder(x))
+        active = (~mask).to(proj.dtype).reshape(2, 1, h_mem, w_mem)
+        n = active.sum(dim=(2, 3), keepdim=True).clamp_min(1.0)
+        mu = (proj * active).sum(dim=(2, 3), keepdim=True) / n
+        pos = model._sinusoidal_2d(h_mem, w_mem, 32, x.device)
+        expected = net.mem_norm(
+            (proj - mu).permute(0, 2, 3, 1).reshape(2, h_mem * w_mem, 32)
+        ) + pos.reshape(1, h_mem * w_mem, 32)
+        diff = (m - expected).abs().max().item()
+        assert diff < 1e-6, diff
+        # Sensitivity: the masked-out bright half must not move the
+        # centering statistic.
+        assert not torch.allclose(m, m_none, atol=1e-4, rtol=1e-4), \
+            'mask had no effect on encode stats'
+        # Forward threads mem_mask through to encode (shape smoke).
+        tgt = torch.randint(0, 40, (2, 8))
+        logits = net(x, tgt, mask)
+        assert logits.shape == (2, 8, 40), logits.shape
+    print('PASS encode: masked stats ignore masked cells')
+
+
 class TestT22Hybrid(unittest.TestCase):
     def test_hybrid_heat_channels_forward(self):
         test_hybrid_heat_channels_forward()
+
+
+class TestT23CollapseFixes(unittest.TestCase):
+    def test_encode_masked_stats_ignore_masked_cells(self):
+        test_encode_masked_stats_ignore_masked_cells()
 
 
 if __name__ == '__main__':
@@ -303,4 +352,5 @@ if __name__ == '__main__':
     test_encode_has_mem_norm_and_dc_centering()
     test_tok_dropout_content_only()
     test_hybrid_heat_channels_forward()
+    test_encode_masked_stats_ignore_masked_cells()
     print('ALL MODEL TESTS PASSED')
