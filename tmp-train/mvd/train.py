@@ -23,6 +23,7 @@ first eval page. Checkpoints: ``ckpt-<step>.pt`` + ``meta.json``
 from __future__ import annotations
 
 import argparse
+import bisect
 import json
 import math
 import os
@@ -56,6 +57,13 @@ def list_pairs(renders, targets, exclude=(), include_degraded=True):
     if qf.exists():
         quar = {ln.strip() for ln in qf.read_text(encoding='utf-8').split()
                 if ln.strip()}
+    # One sorted listing up front: the old per-stem
+    # renders.glob(stem + '_d*.jpg') re-scanned the whole directory per
+    # bekern stem (O(stems x files); ~3e9 comparisons on the full
+    # corpus, hanging startup for tens of minutes). Prefix-range search
+    # over the single listing has identical results (fnmatch '*' here
+    # can only match within a filename, i.e. startswith + endswith).
+    names = sorted(os.listdir(renders))
     pairs = []
     for bek in sorted(targets.glob('*-bekern.txt')):
         stem = bek.name[:-len('-bekern.txt')]
@@ -67,8 +75,12 @@ def list_pairs(renders, targets, exclude=(), include_degraded=True):
         if clean.exists():
             pairs.append((str(clean), str(bek), stem))
         if include_degraded:
-            for dj in sorted(renders.glob(stem + '_d*.jpg')):
-                pairs.append((str(dj), str(bek), stem))
+            pre = stem + '_d'
+            i = bisect.bisect_left(names, pre)
+            while i < len(names) and names[i].startswith(pre):
+                if names[i].endswith('.jpg'):
+                    pairs.append((str(renders / names[i]), str(bek), stem))
+                i += 1
     return pairs
 
 

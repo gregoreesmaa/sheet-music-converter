@@ -330,5 +330,55 @@ class TestTokDropoutResume(unittest.TestCase):
                              + (r.stderr or '')[-3000:])
 
 
+class TestListPairsPrefixIndex(unittest.TestCase):
+    """list_pairs must equal per-stem glob semantics (O(stems x files)
+    glob re-scanned the whole renders dir per bekern stem and hung
+    startup on the 152k-file corpus; the prefix-range index over one
+    sorted listing is the exact-semantics replacement)."""
+
+    def _tree(self, root):
+        r = Path(root) / 'renders'
+        t = Path(root) / 'targets'
+        r.mkdir()
+        t.mkdir()
+        # tricky names: prefix collisions, '_d' mid-stem, non-jpg tails
+        files = ['a-s0.png', 'a-s0_d0.jpg', 'a-s0_d1.jpg', 'a-s0x.png',
+                 'a-s0x_d0.jpg', 'b_d-s1.png', 'b_d-s1_d0.jpg',
+                 'c-s2.png', 'c-s2_d0_x.jpg', 'c-s2_d0.png', 'note.txt']
+        for n in files:
+            (r / n).write_bytes(b'x')
+        for s in ['a-s0', 'a-s0x', 'b_d-s1', 'c-s2', 'ghost-s9']:
+            (t / (s + '-bekern.txt')).write_text('bar |', encoding='utf-8')
+        return r, t
+
+    def _reference(self, renders, targets):
+        import fnmatch
+        ref = []
+        for bek in sorted(targets.glob('*-bekern.txt')):
+            stem = bek.name[:-len('-bekern.txt')]
+            clean = renders / (stem + '.png')
+            if clean.exists():
+                ref.append((str(clean), str(bek), stem))
+            for dj in sorted(renders.glob(stem + '_d*.jpg'),
+                             key=lambda p: p.name):
+                ref.append((str(dj), str(bek), stem))
+        return ref
+
+    def test_matches_brute_force_glob(self):
+        with tempfile.TemporaryDirectory() as d:
+            r, t = self._tree(d)
+            got = train.list_pairs(str(r), str(t))
+            want = self._reference(r, t)
+            self.assertEqual(got, want)
+            # prefix-collision stems must not cross-match degraded files
+            by_stem = {}
+            for img, _bek, stem in got:
+                by_stem.setdefault(stem, []).append(Path(img).name)
+            self.assertEqual(sorted(by_stem['a-s0']),
+                             ['a-s0.png', 'a-s0_d0.jpg', 'a-s0_d1.jpg'])
+            self.assertEqual(sorted(by_stem['a-s0x']),
+                             ['a-s0x.png', 'a-s0x_d0.jpg'])
+
+
 if __name__ == '__main__':
     unittest.main()

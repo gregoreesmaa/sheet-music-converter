@@ -914,6 +914,26 @@ All numbers below are measured on disk, never projected.
   verify `>= 40000` gate, run sysdev stage, launch training per
   chain, commit pipeline code, monitor to 30k Gate 4.
 
+## 15d. T2.4 Launch (2026-11-09 — HEALTHY START PROVEN, training)
+
+- **Second blocker found + fixed:** launch hung 10+ min pre-step-1 at
+  100% CPU — `list_pairs` ran one full-dir glob per bekern stem
+  (`O(19063 x 152506) ~ 3e9` comparisons). Killed (my process, no ckpt
+  lost), replaced with one sorted listing + bisect prefix-range (exact
+  glob semantics; `fnmatch '*'` here is startswith+endswith). Full
+  corpus now lists in **1.6 s** (76,252 pairs). Focused equivalence
+  test added (`test_matches_brute_force_glob` with prefix collisions,
+  `_d`-mid-stem, non-jpg tails) — green.
+- **Launch proof:** HeatNet on cuda, `init-from sys-v2g/ckpt-45000`,
+  stem-transplant applied, `11179 batches/epoch over 44715 pairs`
+  (matches sidecar count exactly), `step 1/30000 loss 1.2699`
+  (warm start vs 5.29 cold), VRAM `~8 GB`. Suite `81/81 OK`.
+- **Still open (unstaged, for gate commit):** worker's `heat_features.py`
+  + `measure_decode.py` tweaks — unreviewed, unrelated to the running
+  train; review before Gate 4.
+- **Next:** 30k Gate 4 (`degraded F1 > 0.90`, fixes `<= 15`,
+  suite31 photo `> 0.88`); monitor armed on train log.
+
 ## 15. T2.3 Execution Log (2026-11-08, VERIFIED 19/19 + 60/60 OK)
 
 - **Code (subagent, controller re-ran):** `grammar.py` (+170/-6:
