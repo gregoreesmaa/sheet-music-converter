@@ -971,6 +971,25 @@ All numbers below are measured on disk, never projected.
   preemptive restart with `max_split_size_mb:128` from the latest clean
   ckpt (resume is exact) before it OOMs near step ~28k.
 
+## 15g. T2.4 fp32 Restart (2026-11-09 — running stable)
+
+- **Config change (documented deviation from runbook):** two NaNs with
+  AMP on ordinary batches + clean probes twice -> AMP/fp16-overflow
+  class suspected (hybrid 11ch wide-batch activations). Restarted full
+  fp32 (`--no-amp`) from backed-up `ckpt-15000` via `--init-from`
+  (fresh optimizer; `D:/tmp/t24hybrid-good15000/` holds the good
+  weights). Backup first, then 60 poisoned ckpt/opt files removed.
+- **Memory:** fp32 bs4 hit `16 GB` at step 1 (`max_split_size_mb:128`
+  made it worse — reverted); fp32 bs2/accum4 (same effective batch 8)
+  sits at `~6.2 GB`, 95% util, loss `~0.9`. Effective command recorded
+  in train-cmd history; runbook `D:/tmp` copy predates the change.
+- **Monitor:** old watcher (dead `train.log`) stopped; new persistent
+  watcher armed on `train4.log` (`step 30000/`, `loss nan`, errors).
+- **Caveat:** probe batches used the post-monster pair list; run-1
+  onset batch was never re-tested on its own list. If NaN recurs a
+  third time, next step is per-batch bisection on the true onset batch,
+  not another blind restart.
+
 ## 15. T2.3 Execution Log (2026-11-08, VERIFIED 19/19 + 60/60 OK)
 
 - **Code (subagent, controller re-ran):** `grammar.py` (+170/-6:
