@@ -196,6 +196,22 @@ class PrefixState:
                 and self.vcurs[self.seg] + self._pending_value()
                 > self.tsig + _BAR_EPS)
 
+    def _dot_ok(self):
+        """Strict-only: one more dot keeps the open event in the bar.
+
+        Pure read (no state mutation) mirroring the projection
+        :meth:`step` checks via :meth:`_dot_overshoots` after
+        incrementing ``ev_dots``: chord tones add no duration and an
+        absent time signature disables gating, so both stay legal.
+        """
+        if not self.strict or self.tsig is None:
+            return True
+        if self.ev_chord or self.ev_base is None:
+            return True
+        val = (self.ev_base * (2.0 - 2.0 ** (-(self.ev_dots + 1)))
+               * self._open_scale())
+        return self.vcurs[self.seg] + val <= self.tsig + _BAR_EPS
+
     def _blocks_duration(self, base):
         """Strict-only: undotted ``base`` quarters already overshoot."""
         if not self.strict or self.tsig is None:
@@ -435,8 +451,23 @@ class PrefixState:
         allow = set()
 
         def add_boundary(placed=None):
-            allow.add(_T[BAR])
-            allow.update(_T[t] for t in VOICES)
+            # Strict parity with step(): a BAR right after a BAR, and
+            # a voice marker that step() would reject (non-sequential
+            # open or consecutive duplicate), are masked here instead
+            # of failing open after the fact. Non-strict keeps the
+            # legacy unconditional set.
+            if not (self.strict and self.recent
+                    and self.recent[-1] == BAR):
+                allow.add(_T[BAR])
+            for _vt in VOICES:
+                if self.strict:
+                    _vn = int(_vt.split('-')[1])
+                    if _vn != 1 and (_vn - 1) not in self.opened \
+                            and _vn not in self.opened:
+                        continue
+                    if self.recent and self.recent[-1] == _vt:
+                        continue
+                allow.add(_T[_vt])
             allow.update(_T[t] for t in TUPLET_STARTS)
             for t in DURATIONS:
                 if not self._blocks_duration(_WRITTEN[t]):
@@ -468,7 +499,8 @@ class PrefixState:
             if not (self.strict
                     and (self.alter_seen or self.dot_seen)):
                 allow.update(_T[t] for t in ALTERS)
-            allow.add(_T[DOT])
+            if self._dot_ok():
+                allow.add(_T[DOT])
             allow.add(_T[TIE_START])
             allow.add(_T[TIE_STOP])
             add_boundary(placed=True)
@@ -483,7 +515,8 @@ class PrefixState:
                     allow.add(_T[t])
             return allow, False
         if self.mode == 'rest-tail':
-            allow.add(_T[DOT])
+            if self._dot_ok():
+                allow.add(_T[DOT])
             add_boundary()
             return allow, True
         return _fail_open()

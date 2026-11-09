@@ -781,8 +781,47 @@ def _map_clean_lines(gray, lines5, sy, sp_deg):
     return staves, float(np.median(diffs))
 
 
+def _scaled_clean_fallback(gray, lines5, sy, sp):
+    """Tilt-fitted affine-scaled clean lines, clamped to the canvas.
+
+    Last-resort geometry for a degraded strip when mapped-refine and
+    the blind detector both fail: clean lines scaled by the strip
+    height ratio, shifted by the joint (offset, tilt) fit
+    (:func:`_global_tilt_search`), rows clipped to ``[0, h-1]`` so
+    rectify always receives on-canvas curves. Returns
+    ``(staves_curves, sp_got)`` like :func:`_map_clean_lines` (spacing
+    measured off the emitted lines). Never raises — a failed tilt fit
+    degrades to a pure affine scale, never a skip.
+    """
+    g = np.asarray(gray, dtype=np.float32)
+    h, w = g.shape
+    seeds_all = [[y * sy for y in staff] for staff in lines5]
+    try:
+        dy, slope = _global_tilt_search(
+            g, [y for staff in seeds_all for y in staff], sp)
+    except (ValueError, IndexError):
+        dy, slope = 0, 0.0
+    xc = np.arange(w, dtype=float) - w / 2.0
+    staves = []
+    for seeds in seeds_all:
+        staves.append([np.clip(y0 + dy + slope * xc, 0, h - 1).astype(float)
+                       for y0 in seeds])
+    diffs = []
+    for staff in staves:
+        for k in range(4):
+            diffs.append(float(np.median(np.asarray(staff[k + 1])
+                                         - np.asarray(staff[k]))))
+    return staves, float(np.median(diffs))
+
+
 def _sysdev_one(args):
-    """One manifest system -> (clean_row, degraded_row or skip)."""
+    """One manifest system -> (clean_row, degraded_row or skip).
+
+    Degraded rows never skip for geometry: mapped-refine, then the
+    blind detector, then tilt-fitted scaled clean lines
+    (``source='scaled-clean-fallback'``). Only a missing clean
+    reference skips the pair.
+    """
     sysdev_s, s = args
     sysdev = Path(sysdev_s)
     stem = '%s-%d-s%d' % (s['id'], s['page'], s['sys_idx'])
@@ -806,21 +845,27 @@ def _sysdev_one(args):
         h_clean = Image.open(clean_img).size[1]
         sp_prior = max(4.0, min(40.0,
                                 sp_clean * w_deg / max(1, w_clean)))
-        # Primary: seeded mapped-refine (transferred truth). Fallback:
-        # blind detector with the clean spacing as prior.
+        # Primary: seeded mapped-refine (transferred truth). Fallbacks:
+        # blind detector with the clean spacing as prior, then
+        # tilt-fitted scaled clean lines — degraded rows never skip.
         try:
             staves, sp_got = _map_clean_lines(
                 gray, lines5, h_deg / max(1, h_clean), sp_prior)
             source = 'mapped-refine'
-        except ValueError as e_map:
-            curves, info = sst.detect_strip_curves(
-                gray, S, sp_prior=sp_prior)
-            if len(curves) != S:
-                raise ValueError('blind staff-count %d != %d'
-                                 % (len(curves), S))
-            sp_got = _blind_ok(gray, curves, sp_prior)
-            staves = curves
-            source = 'stripstaff-blind'
+        except ValueError:
+            try:
+                curves, info = sst.detect_strip_curves(
+                    gray, S, sp_prior=sp_prior)
+                if len(curves) != S:
+                    raise ValueError('blind staff-count %d != %d'
+                                     % (len(curves), S))
+                sp_got = _blind_ok(gray, curves, sp_prior)
+                staves = curves
+                source = 'stripstaff-blind'
+            except ValueError:
+                staves, sp_got = _scaled_clean_fallback(
+                    gray, lines5, h_deg / max(1, h_clean), sp_prior)
+                source = 'scaled-clean-fallback'
         deg_row = {'img': deg_name, 'S': S, 'kind': 'table',
                    'table': sst.curves_to_table(staves),
                    'sp': round(sp_got, 2), 'source': source,
@@ -837,10 +882,12 @@ def stage_sysdev(sysdev_dir, workdir, jobs=8):
     Clean strips take the RowNet rows path (exact truth, same as
     corpus ``markers``); degraded strips are page-crops without
     ``file_seed`` warps, so marker transfer cannot apply — they take
-    the blind ``strip_staff`` detector with the clean strip's spacing
-    as prior, under the optical gates of :func:`_blind_ok`. Output
-    jsonl lives in ``workdir`` (OUTSIDE gate20; nothing in gate20 is
-    written). Every other gate20 file is only read.
+    mapped-refine off the clean lines, then the blind ``strip_staff``
+    detector with the clean strip's spacing as prior (optical gates of
+    :func:`_blind_ok`), then tilt-fitted scaled clean lines
+    (``source='scaled-clean-fallback'``) so degraded rows never skip.
+    Output jsonl lives in ``workdir`` (OUTSIDE gate20; nothing in
+    gate20 is written). Every other gate20 file is only read.
     """
     import build_gate20_sys_dev as bgate
     bgate.ensure_weights_readable()

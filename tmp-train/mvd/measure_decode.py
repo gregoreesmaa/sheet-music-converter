@@ -7,8 +7,10 @@ Two entry points (see ``todo/phase-2-hybrid-dewarp.md`` Task T2.3):
   checks every emitted measure with a per-measure closure check that
   mirrors ``assembly-serialize`` ``decode_bekern`` (strict
   :class:`grammar.PrefixState` walk of header + measure must accept and
-  end at an event boundary). A measure that fails closure is spliced
-  out for a valid ``bar-rest`` fallback so downstream measures stay
+  end at an event boundary). A measure that fails strict closure is
+  trimmed to its longest non-strict-clean prefix (trailing partial
+  event dropped); a valid ``bar-rest`` fallback is spliced only when
+  the non-strict walk also fails, so downstream measures stay
   bar-aligned — one bad measure can no longer shift ``onset_in_bar``
   for the rest of the system.
 * :func:`decode_multi_staff_system` — decodes a system with any staff
@@ -154,6 +156,62 @@ def measure_closes(header, measure):
     return bool(eos_ok)
 
 
+def _measure_closes_loose(header, measure):
+    """Non-strict twin of :func:`measure_closes` (legacy GT-safe mask).
+
+    Same bar-terminated walk and event-boundary requirement, but the
+    prefix state runs ``strict=False`` so the validator-predicate
+    rules (duration conservation, sequential voices, no duplicate
+    markers) do not fail the walk. Tells a strict-only violation
+    (keep the rollout) from genuinely unparseable output (splice
+    ``bar-rest``).
+    """
+    st = grammar.PrefixState(strict=False)
+    try:
+        for t in header:
+            st.step(t)
+        for t in measure:
+            st.step(t)
+        st.step(grammar.BAR)
+    except ValueError:
+        return False
+    _, eos_ok = st.allowed()
+    return bool(eos_ok)
+
+
+def _trim_trailing_partial(header, measure):
+    """Longest leading prefix of ``measure`` that loose-closes.
+
+    A strict failure is often just a truncated tail (early EOS left a
+    mid-note stub): the longest non-strict-clean prefix keeps every
+    complete event and drops only the unparseable tail. Returns the
+    kept token list, or None when even the empty measure will not
+    loose-close (i.e. the header itself is broken).
+    """
+    m = list(measure)
+    for k in range(len(m), -1, -1):
+        if _measure_closes_loose(header, m[:k]):
+            return m[:k]
+    return None
+
+
+def _repair_measure(header, measure):
+    """Non-destructive per-measure repair (T2.4 pipefix).
+
+    A strict-clean measure passes through untouched. Otherwise the
+    trailing incomplete event is trimmed and the remainder kept when
+    it loose-closes; ``['bar-rest']`` is spliced only when the
+    non-strict walk also fails, so a strict-only violation never wipes
+    a full rollout down to header + bar-rest.
+    """
+    if measure_closes(header, measure):
+        return list(measure)
+    trimmed = _trim_trailing_partial(header, measure)
+    if trimmed is not None:
+        return trimmed
+    return ['bar-rest']
+
+
 def _ids_to_tokens(out):
     """First beam row of ids -> bekern tokens (cut at specials)."""
     row = out[0]
@@ -173,9 +231,11 @@ def decode_system_with_measure_fallback(net, img_tensor, beam=3,
     """Beam-decode one system strip with per-measure bar-rest fallback.
 
     Runs ``net.beam_search(img_tensor, beam=beam, strict=True,
-    max_len=564)``; every measure that fails :func:`measure_closes`
-    is replaced by ``['bar-rest']`` so surviving measures keep their
-    bar alignment. Returns the repaired token list.
+    max_len=564)``; every measure is repaired by :func:`_repair_measure`
+    (strict-clean passes through, trailing partial events are trimmed
+    under a non-strict re-check, ``['bar-rest']`` only when the
+    non-strict walk also fails) so surviving measures keep their bar
+    alignment. Returns the repaired token list.
     ``mem_mask`` is an optional bool ``[1, S]`` memory key mask
     (True = ignore) forwarded to ``net.beam_search``. It is passed as
     a keyword only when given, so pre-mask stand-ins with the legacy
@@ -189,8 +249,7 @@ def decode_system_with_measure_fallback(net, img_tensor, beam=3,
                               max_len=564, mem_mask=mem_mask)
     toks = _ids_to_tokens(out)
     header, measures, trailing_bar = split_measures(toks)
-    fixed = [list(m) if measure_closes(header, m) else ['bar-rest']
-             for m in measures]
+    fixed = [_repair_measure(header, m) for m in measures]
     return join_measures(header, fixed, trailing_bar)
 
 

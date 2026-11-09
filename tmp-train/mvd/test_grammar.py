@@ -325,6 +325,91 @@ class StrictBarDurationTest(unittest.TestCase):
             self.assertTrue(eos_ok)
 
 
+class StrictMaskParityTest(unittest.TestCase):
+    """T2.4 pipefix: strict allowed() masks exactly what step() rejects.
+
+    Every forbidden transition is excluded under strict but admitted
+    under the legacy non-strict mask; the sweep proves mask/step
+    parity (no strict-allowed continuation raises at step time).
+    """
+
+    def _masks(self, prefix):
+        pre = data.encode(prefix)
+        allow_st, _ = grammar.allowed_next_strict(pre)
+        allow_leg, _ = grammar.allowed_next(pre)
+        return allow_st, allow_leg
+
+    def test_dup_bar_masked_strict_only(self):
+        allow_st, allow_leg = self._masks(
+            ['clef-G-2', 'key+0', 'time-4-4', 'quarter', 'C', '4', 'bar'])
+        self.assertNotIn(_T['bar'], allow_st)
+        self.assertIn(_T['bar'], allow_leg)
+
+    def test_nonsequential_voice_masked_strict_only(self):
+        allow_st, allow_leg = self._masks(
+            ['clef-G-2', 'key+0', 'time-4-4', 'quarter', 'C', '4'])
+        self.assertNotIn(_T['voice-3'], allow_st)
+        self.assertIn(_T['voice-1'], allow_st)
+        self.assertIn(_T['voice-3'], allow_leg)
+
+    def test_dup_voice_masked_strict_only(self):
+        allow_st, allow_leg = self._masks(
+            ['clef-G-2', 'key+0', 'time-4-4', 'quarter', 'C', '4',
+             'bar', 'voice-1'])
+        self.assertNotIn(_T['voice-1'], allow_st)
+        self.assertIn(_T['voice-2'], allow_st)
+        self.assertIn(_T['voice-1'], allow_leg)
+
+    def test_dot_overshoot_masked_strict_only(self):
+        # 2/4 filled by a half note: one more dot overshoots the bar.
+        allow_st, allow_leg = self._masks(
+            ['clef-G-2', 'key+0', 'time-2-4', 'half', 'C', '4'])
+        self.assertNotIn(_T['dot'], allow_st)
+        self.assertIn(_T['dot'], allow_leg)
+        # Room to dot: a half note in 4/4 stays dottable under strict.
+        allow_st2, _ = self._masks(
+            ['clef-G-2', 'key+0', 'time-4-4', 'half', 'C', '4'])
+        self.assertIn(_T['dot'], allow_st2)
+
+    def test_rest_dot_overshoot_masked_strict_only(self):
+        allow_st, allow_leg = self._masks(
+            ['clef-G-2', 'key+0', 'time-2-4', 'rest', 'half'])
+        self.assertNotIn(_T['dot'], allow_st)
+        self.assertIn(_T['dot'], allow_leg)
+
+    def test_strict_allow_implies_step_accepts(self):
+        prefixes = [
+            ['clef-G-2', 'key+0', 'time-4-4'],
+            ['clef-G-2', 'key+0', 'time-4-4', 'quarter', 'C', '4'],
+            ['clef-G-2', 'key+0', 'time-4-4', 'quarter', 'C', '4',
+             'quarter', 'D', '4', 'quarter', 'E', '4', 'quarter', 'F', '4'],
+            ['clef-G-2', 'key+0', 'time-4-4', 'quarter', 'C', '4',
+             'quarter', 'D', '4', 'quarter', 'E', '4', 'quarter', 'F', '4',
+             'bar'],
+            ['clef-G-2', 'key+0', 'time-4-4', 'quarter', 'C', '4',
+             'quarter', 'D', '4', 'quarter', 'E', '4', 'quarter', 'F', '4',
+             'bar', 'voice-1', 'quarter', 'C', '4'],
+            ['clef-G-2', 'key+0', 'time-2-4', 'rest', 'half'],
+            ['clef-G-2', 'key+0', 'time-3-4', 'half', 'C', '4',
+             'tie-start'],
+        ]
+        base = Path(__file__).resolve().parent / '..' / 'mvd-data'
+        gt = data.load_bekern(str(base / 'ds0001-1-bekern.txt'))
+        prefixes.extend(gt[:k] for k in range(0, len(gt), 37))
+        for prefix in prefixes:
+            allow_st, _ = grammar.allowed_next_strict(data.encode(prefix))
+            st0 = grammar.PrefixState(strict=True)
+            for t in prefix:
+                st0.step(t)
+            for i in allow_st:
+                st = st0.copy()
+                try:
+                    st.step(data.VOCAB[i])
+                except ValueError:
+                    self.fail('strict-allowed %r raises at step after '
+                              'prefix ...%r' % (data.VOCAB[i], prefix[-3:]))
+
+
 class _FakeNet:
     """Scripted beam_search stand-in (pins strict/max_len call shape)."""
 
@@ -366,27 +451,43 @@ class MeasureFallbackTest(unittest.TestCase):
         self.assertTrue(net.calls[0]['strict'])
         self.assertEqual(net.calls[0]['max_len'], 564)
 
-    def test_bad_measure_spliced_downstream_aligned(self):
+    def test_strict_only_violation_passes_through(self):
+        # T2.4 pipefix: a 5-beat measure in 4/4 fails strict closure
+        # but is non-strict-clean — the full rollout must survive, never
+        # collapse to header + bar-rest on a strict-only violation.
         toks = (_HDR + _M_GOOD + ['bar'] + _M_BAD + ['bar']
                 + _M_GOOD + ['bar'])
+        h, ms, _tb = measure_decode.split_measures(toks)
+        self.assertFalse(measure_decode.measure_closes(h, ms[1]))
+        self.assertTrue(measure_decode._measure_closes_loose(h, ms[1]))
         net = _FakeNet([toks])
         import torch
         got = measure_decode.decode_system_with_measure_fallback(
             net, torch.zeros(1, 3, 64, 64))
-        want = (_HDR + _M_GOOD + ['bar', 'bar-rest', 'bar']
-                + _M_GOOD + ['bar'])
-        self.assertEqual(got, want)
-        st = grammar.PrefixState(strict=True)
+        self.assertEqual(got, toks)
+        st = grammar.PrefixState(strict=False)
         for t in got:
             st.step(t)
 
-    def test_dangling_chord_measure_falls_back(self):
+    def test_trailing_partial_event_trimmed(self):
+        # A dangling chord stub keeps its complete prefix; only the
+        # unparseable tail is dropped (no whole-measure wipe).
         toks = _HDR + _M_GOOD + ['bar', 'quarter', 'C', '4', 'chord', 'bar']
         net = _FakeNet([toks])
         import torch
         got = measure_decode.decode_system_with_measure_fallback(
             net, torch.zeros(1, 3, 64, 64))
-        self.assertEqual(got, _HDR + _M_GOOD + ['bar', 'bar-rest', 'bar'])
+        self.assertEqual(
+            got, _HDR + _M_GOOD + ['bar', 'quarter', 'C', '4', 'bar'])
+
+    def test_broken_header_splices_bar_rest(self):
+        # bar-rest survives only for the hopeless case: even the loose
+        # walk fails (broken header), so there is nothing to keep.
+        bad_h = ['tuplet-stop']
+        self.assertIsNone(
+            measure_decode._trim_trailing_partial(bad_h, _M_GOOD))
+        self.assertEqual(
+            measure_decode._repair_measure(bad_h, _M_GOOD), ['bar-rest'])
 
     def test_split_join_roundtrip(self):
         toks = _HDR + _M_GOOD + ['bar'] + _M_GOOD + ['bar']

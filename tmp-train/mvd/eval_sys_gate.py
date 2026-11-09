@@ -838,11 +838,23 @@ def run_suite31(args, net, heat_net, workdir, device):
                 for i, box in enumerate(boxes):
                     crop = workdir / ('s31-%s-s%d-%s.png' % (slug, i, domain))
                     bgate.crop_box(str(page_img), str(crop), box)
-                    s = {'id': slug, 'page': 1, 'sys_idx': i,
-                         'clean': crop.name, 'degraded': crop.name}
+                    clean_name = 's31-%s-s%d-clean.png' % (slug, i)
+                    if domain == 'photo' and (workdir / clean_name).exists():
+                        # Photo strips pair against the clean crop
+                        # (written by the clean pass above) so
+                        # mapped-refine transfers clean truth onto the
+                        # photo geometry; the degraded row is selected.
+                        s = {'id': slug, 'page': 1, 'sys_idx': i,
+                             'clean': clean_name, 'degraded': crop.name}
+                        use_degraded = True
+                    else:
+                        s = {'id': slug, 'page': 1, 'sys_idx': i,
+                             'clean': crop.name, 'degraded': crop.name}
+                        use_degraded = False
                     try:
-                        c_row, _d = bhc._sysdev_one((str(workdir), s))
-                        row = c_row if not c_row.get('skip') else None
+                        c_row, d_row = bhc._sysdev_one((str(workdir), s))
+                        want = d_row if use_degraded else c_row
+                        row = want if not want.get('skip') else None
                         if row is not None and not row.get('table'):
                             row = None
                     except ValueError:

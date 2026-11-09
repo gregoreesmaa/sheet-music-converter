@@ -147,5 +147,75 @@ class TestSidecarTableToCurves(unittest.TestCase):
                 self.assertTrue(np.array_equal(np.asarray(g), w))
 
 
+class TestScaledCleanFallback(unittest.TestCase):
+    def test_adversarial_gray_stays_on_canvas(self):
+        """Heavy-degrade simulacrum (glare blotch + noise, no lines)."""
+        from PIL import Image
+        rng = np.random.default_rng(7)
+        g = np.full((200, 320), 235.0)
+        g += rng.normal(0, 18, g.shape)
+        g[40:120, 60:200] = 250.0
+        gray = Image.fromarray(np.clip(g, 0, 255).astype(np.uint8))
+        lines5 = [[30.0, 40.0, 50.0, 60.0, 70.0],
+                  [110.0, 120.0, 130.0, 140.0, 150.0]]
+        staves, sp = B._scaled_clean_fallback(gray, lines5, 200.0 / 220.0,
+                                             10.0)
+        self.assertEqual(len(staves), 2)
+        for staff in staves:
+            self.assertEqual(len(staff), 5)
+            for line in staff:
+                line = np.asarray(line, dtype=float)
+                self.assertEqual(line.shape, (320,))
+                self.assertGreaterEqual(float(line.min()), 0.0)
+                self.assertLessEqual(float(line.max()), 199.0)
+        self.assertTrue(np.isfinite(sp) and sp > 0)
+
+    def test_tilt_failure_degrades_to_affine(self):
+        """A failed tilt fit must still emit scaled lines, never raise."""
+        from PIL import Image
+        real = B._global_tilt_search
+
+        def boom(g, seeds, sp):
+            raise ValueError('simulated fit failure')
+        B._global_tilt_search = boom
+        try:
+            gray = Image.new('L', (64, 40), 235)
+            lines5 = [[8.0, 12.0, 16.0, 20.0, 24.0]]
+            staves, sp = B._scaled_clean_fallback(gray, lines5, 0.5, 8.0)
+        finally:
+            B._global_tilt_search = real
+        self.assertEqual(len(staves), 1)
+        for line, y in zip(staves[0], lines5[0]):
+            self.assertTrue(np.array_equal(
+                np.asarray(line), np.full(64, y * 0.5)))
+        self.assertAlmostEqual(sp, 2.0)
+
+
+class TestSysdevDegradedCoverage(unittest.TestCase):
+    def test_26_of_26_degraded_rows_kept(self):
+        """T2.4 pipefix: no degraded sys-dev strip skips geometry."""
+        import json
+        from pathlib import Path
+        import build_gate20_sys_dev as bgate
+        bgate.ensure_weights_readable()
+        sysdev = (Path(__file__).resolve().parent.parent.parent
+                  / 'data-gen' / 'score-corpus' / 'gate20' / 'sys-dev')
+        manifest = json.loads((sysdev / 'sys_dev_manifest.json').read_text(
+            encoding='utf-8'))
+        systems = sorted(manifest['systems'],
+                         key=lambda s: (s['id'], s['sys_idx']))
+        self.assertEqual(len(systems), 26)
+        sources = {}
+        for s in systems:
+            _c, d = B._sysdev_one((str(sysdev), s))
+            key = '%s-%d-s%d' % (s['id'], s['page'], s['sys_idx'])
+            self.assertFalse(
+                d.get('skip'),
+                '%s degraded skipped: %s' % (key, d.get('reason')))
+            self.assertTrue(d.get('table'), '%s empty table' % key)
+            sources[d.get('source')] = sources.get(d.get('source'), 0) + 1
+        print('sysdev degraded sources: %s' % (sources,))
+
+
 if __name__ == '__main__':
     unittest.main()

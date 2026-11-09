@@ -1081,3 +1081,51 @@ All numbers below are measured on disk, never projected.
   gate (`ter_blank-ter>=0.08`, body>=0.45, bar>=0.50), VRAM 14.2GB
   ceiling + NaN guard. (e) Process fix: in-trainer self-termination
   gates + mandatory overfit pre-flight (queued as follow-up work).
+- **Step-4000 trip-wire (2026-11-09, monitor):** ter 0.649 (bar <0.65
+  PASS), ter_blank-ter = +0.165 (bar +0.08 PASS), body 0.436 (bar 0.45
+  MISS by 0.014), bar-acc 0.80 (PASS), blank_diff 0.77. Ruling: KEEP
+  RUNNING — 3/4 bars pass with strong rising trends (body
+  0.285->0.436) at freshly-reached full LR; the single miss is 0.014
+  on a noisy single-page probe. Re-check at step 6000.
+- **Inference mask parity FIXED + committed (9939ac9):** `greedy /
+  greedy_kv / beam_search` take optional `mem_mask` (-> `encode` +
+  `-inf`-bias cross-attention, None = legacy); eval builds mask from
+  S via `mask_for_strip` (train-matched row math, S=4 = bitwise
+  legacy). Controller-reviewed all diffs, re-ran suite 101/101 OK,
+  committed 13 files (9 code/test + 2 probe reports + progress).
+  Training PIDs untouched throughout.
+- **Step-6000 trip-wire PASS + runaway success (2026-11-10):** step
+  6000: ter 0.658, gap +0.149, body 0.553, bar-acc 1.0 — all bars
+  pass. Training sprinted on: step 19500 ter 0.078, blank_diff 0.91,
+  body 0.92 — the model is READING (v2.2 never broke 0.72 TER).
+  Riding to 30k, then masked Gate 4 re-eval.
+- **agy #7 verdict: route (B) — freeze reader, fix pipeline
+  (2026-11-10, both load-bearing claims controller-verified):**
+  (i) 8/9 clean ntok=10/13 rows ran FULL 2.2-4.5s rollouts wiped to
+  header+bar-rest by measure fallback (only ds0324-7-7-s1 genuine
+  early-EOS); (ii) `allowed()` never masks the transitions `step()`
+  rejects (BAR/VOICES unconditional, DOT unchecked) -> `broken=True`
+  -> `_fail_open` -> wipeout. Reader ceiling NOT hit (unwiped clean
+  median F1 0.707, 8 strips 0.77-1.00). Degraded 15/26 skips force
+  median 0.0 mathematically. Fixes: strict mask parity, non-destructive
+  fallback, non-skipping scaled-clean geometry + suite31 photo pairing
+  bug; then re-run Gate 4 on frozen ckpt-30000 (worker dispatched).
+- **Pipeline fixes VERIFIED + Gate 4 re-run (2026-11-10):** probe
+  confirmed raw_len=564/0-bar (wipeout proven); strict mask parity,
+  non-destructive fallback, 26/26 scaled-clean geometry, suite31 photo
+  pairing — controller re-ran suite 111/111 OK, reviewed grammar +
+  fallback hunks, committed. Residuals: 0-bar rollouts (reader-level),
+  ds0324-7-s1 eval-path divergence — watched in re-run.
+- **v2.3 finished 30k (2026-11-10):** step-30000 ter 0.034,
+  blank_diff 0.85, body 0.978. Masked Gate 4 re-eval dispatched on
+  ckpt-30000 (new report `probe_report_hybrid_v23.json`).
+- **Gate 4 on v2.3-ckpt30000: MISS on bars, real progress under it
+  (2026-11-10):** degraded sys-F1 0.0 / SER 1.0 / fixes 262;
+  clean sys-F1 0.41 (SER 0.59); suite31 photo F1 0.03. Split:
+  degraded 15/26 rows no-geometry (skipped, ntok 0) — geometry
+  coverage failure, not decode; 11 degraded-table rows: 3 at
+  0.60-0.73, 3 mid, 5 early-EOS (ntok 10-13). Clean: 17/26 read
+  (0.21-1.0), 9 early-EOS clustering on later systems (ds0091
+  s2/s3/s4, all of ds0324-7, slice-fallback sq8438915-5). Model
+  READS with geometry; failures = (a) degraded geometry coverage,
+  (b) early-EOS cluster. Route forward per spec = agy consult #7.
