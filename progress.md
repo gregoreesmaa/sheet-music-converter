@@ -954,6 +954,23 @@ All numbers below are measured on disk, never projected.
 - **Still open:** worker's `heat_features.py` + `measure_decode.py`
   tweaks (unreviewed, unrelated to running train).
 
+## 15f. T2.4 NaN Transient + Resume Proof (2026-11-09)
+
+- **Kill:** run NaN'd at step 14850 (`1.0451 -> nan`, no warning spike);
+  all 10k subsequent steps poisoned. Trainer killed (soft-kill ignored,
+  `/F` worked), 46 poisoned ckpt/opt files `> 14500` deleted.
+- **Diagnosis (decisive probe):** onset batch (ds0441 strips, W 1540-1994,
+  ordinary) + neighbors through `ckpt-14500` give clean losses
+  (`0.80-1.17`, sane grads) — batch NOT pathological. NaN = transient
+  (AMP/hardware flake; box has driver-fault history), not data.
+- **Recovery:** resumed `--resume` from `ckpt-14500` (+`opt-14500`;
+  exact same trajectory). Step 14850 now `loss 0.9685`, step-15000
+  eval `TER 0.73 EOS, tfacc h0.889` (up from 0.778). Transient confirmed.
+- **Watch item:** VRAM `8 GB -> 12.6 GB` over 15k steps (~300 KB/step;
+  variable batch widths fragment the allocator). If it nears 15 GB,
+  preemptive restart with `max_split_size_mb:128` from the latest clean
+  ckpt (resume is exact) before it OOMs near step ~28k.
+
 ## 15. T2.3 Execution Log (2026-11-08, VERIFIED 19/19 + 60/60 OK)
 
 - **Code (subagent, controller re-ran):** `grammar.py` (+170/-6:
