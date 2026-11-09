@@ -84,6 +84,11 @@ MARKER_HALF = 1  # 3x3 dots (minimal ink perturbation; Hough + low
 MARKER_INK = 140  # draw only on clean ink darker than this
 MARKER_EDGE = 12  # inset from image borders (bbox safety)
 VARIANTS = ('_d0', '_d1', '_d2')
+# Rectified-canvas width cap (px). Normal strips land <= 4000px;
+# degenerate tables that survive validation rectify to 10k-1.27M px
+# and OOM the trainer. train.py carries the same cap as a batch guard
+# (kept as a literal there to avoid importing this builder chain).
+MAX_SIDECAR_WIDTH = 8000
 
 
 def clean_lines(png_path):
@@ -496,6 +501,15 @@ def _sidecar_one(args):
         # lines -> median space ~0.01px -> 1.27M-px canvas attempt,
         # sq7224846-41-s3_d0.jpg). The stage contract is skip-not-crash.
         return (img_name, 'skip', 'rectify: %s' % e)
+    # Width cap: tables that rectify "successfully" to absurd canvases
+    # (e.g. 162301px for ds0402-1-s2_d2, median space ~0.08px) would
+    # later OOM the trainer (batch input alone ~730MB + forward
+    # activations on 16GB). Normal strips land <= 4000px; corpus max
+    # after the cap: 10 rows skipped, 44705 sidecars kept.
+    out_w = rect_img.size[0]
+    if out_w > MAX_SIDECAR_WIDTH:
+        return (img_name, 'skip',
+                'width %d > cap %d' % (out_w, MAX_SIDECAR_WIDTH))
     gray = np.array(rect_img.convert('L'), dtype=np.uint8)
     rgb = np.ascontiguousarray(np.array(rect_img, dtype=np.uint8))
     staff = (np.asarray(ref[0], dtype=np.float32) > 0.5).astype(np.uint8)

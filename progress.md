@@ -934,6 +934,26 @@ All numbers below are measured on disk, never projected.
 - **Next:** 30k Gate 4 (`degraded F1 > 0.90`, fixes `<= 15`,
   suite31 photo `> 0.88`); monitor armed on train log.
 
+## 15e. T2.4 OOM Kill + Width Cap (2026-11-09 — relaunched healthy)
+
+- **Crash:** v2.2 run died ~step 1300 with CUDA OOM in `F.linear`
+  (`40 GB` VA mapped, 0 free). Driver alive (transient NVML garbage
+  only). Checkpoints to 1000 survived.
+- **Root cause (same degenerate family):** 10 sidecars rectified
+  "successfully" to 9k-162k px canvases (median space ~0.08px,
+  e.g. `ds0402-1-s2_d2` at 162301px). One per batch = ~730 MB input
+  + activations -> 16 GB exhausted. Found by full-corpus width scan
+  (44,690 `<= 4000px`, 25 above).
+- **Fix:** `MAX_SIDECAR_WIDTH = 8000` skip-cap in `_sidecar_one`
+  (+ regression test with stubbed wide canvas, green) + deterministic
+  batch-width guard in the train loop (skip step, resume-exact).
+  Deleted the 10 monsters, rebuilt stage: `44705` sidecars
+  (`>= 40000` gate), 203 skips with reasons.
+- **Relaunch:** `11177 batches/epoch over 44705 pairs`, step 1 loss
+  `1.2699` (same warm start), Gate 4 monitor still armed on the log.
+- **Still open:** worker's `heat_features.py` + `measure_decode.py`
+  tweaks (unreviewed, unrelated to running train).
+
 ## 15. T2.3 Execution Log (2026-11-08, VERIFIED 19/19 + 60/60 OK)
 
 - **Code (subagent, controller re-ran):** `grammar.py` (+170/-6:

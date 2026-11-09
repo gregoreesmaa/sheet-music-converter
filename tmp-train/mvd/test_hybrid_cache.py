@@ -51,6 +51,37 @@ class TestSidecarOneNeverRaises(unittest.TestCase):
         finally:
             R.rectify_system_strip = real
 
+    def test_absurd_width_becomes_skip(self):
+        """A table that rectifies to > MAX_SIDECAR_WIDTH must skip.
+
+        Production trigger: ds0402-1-s2_d2 rectified to a 162301-px
+        canvas (median space ~0.08px) and the batch OOM'd the trainer.
+        The stub returns a wide-but-cheap canvas (PIL allocates only
+        9000x256x3 B); the point under test is the cap, not rectify.
+        """
+        import rectify as R
+        from PIL import Image
+        real = R.rectify_system_strip
+
+        def wide(img, staves, target_sp=10.0, height=256):
+            import torch
+            big = Image.new('RGB', (9000, height), (255, 255, 255))
+            return big, torch.zeros(1, height, 9000)
+
+        R.rectify_system_strip = wide
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                p = os.path.join(tmp, 's.png')
+                Image.new('RGB', (64, 32), (255, 255, 255)).save(p)
+                table = {'w_in': 64,
+                         'staves': [[[10.0]] * 5]}
+                _, status, reason = B._sidecar_one((tmp, _row(p, table),
+                                                   256, 10.0))
+                self.assertEqual(status, 'skip')
+                self.assertIn('width', reason)
+        finally:
+            R.rectify_system_strip = real
+
     def test_collapsed_lines_skip_via_real_rectify(self):
         """All-five-lines-identical geometry skips (no raise), end to end."""
         with tempfile.TemporaryDirectory() as tmp:

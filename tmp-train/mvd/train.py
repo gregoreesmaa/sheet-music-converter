@@ -1007,6 +1007,15 @@ def main():
             # no_grad; deterministic given weights).
             rgb, tgt, key_mask, grayb, staffb = collate_hybrid(
                 batch, args.height)
+            # Batch-width guard (defense in depth for the
+            # MAX_SIDECAR_WIDTH = 8000 cap in build_hybrid_cache.py):
+            # a monster strip would OOM inside the HeatNet forward
+            # below. Skips are deterministic (same pairs -> same
+            # skips), so the fixed step->batch map stays resume-exact.
+            if rgb.shape[-1] > 8000:
+                print('skip step %d: batch width %d > cap 8000'
+                      % (step, rgb.shape[-1]), flush=True)
+                continue
             tgt = tgt.to(device)
             imgs = assemble_hybrid_batch(
                 heat_net, rgb.to(device), grayb.to(device),
