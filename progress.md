@@ -877,6 +877,43 @@ All numbers below are measured on disk, never projected.
 - **Note for T2.4:** `--init-from sys-v2g/ckpt-45000.pt` + `--extra-chans
   8` + `load_weights_compat` gives a warm start with RGB preserved.
 
+## 15b. T2.4 Worker Stall + Re-dispatch (2026-11-09)
+
+- First T2.4 worker stalled: pilot reached `sys-hybrid-pilot/ckpt-300`
+  (22:24) then 6+ h silence — no python process, no new artifacts, no
+  runbook, no launch; child handle unresolvable (`target_missing` on
+  message/wait/cancel — stale registry). Work preserved: pilot ckpts.
+- Fresh worker re-dispatched with resume brief (verify pilot, build
+  full rectified+heat cache, extend eval, detached launch + runbook).
+
+## 15c. T2.4 Controller Takeover (2026-11-09 — second worker stall)
+
+- **Ruling:** both T2.4 workers went silent for hours with no processes
+  and no completion notice (message/wait/cancel all `target_missing`).
+  The remaining work is mechanical and fully specified by the runbook +
+  phase spec, so the controller takes over inline rather than dispatching
+  a third worker into the same failure mode.
+- **Root cause of the chain crash:** sidecars stage died on
+  `sq7224846-41-s3_d0.jpg` — its staff-3 table curves are collapsed
+  (4 lines within 0.38px over long spans; median gap `0.0106px`, 50% of
+  gaps `<= 0.05`), so rectify attempted a 1.27M-px canvas and numpy
+  raised `_ArrayMemoryError`, which escaped the
+  `(ValueError, TypeError)`-only handler in `_sidecar_one` despite its
+  "raises nothing" contract. Verified by seed sweep probe (44,871 rows,
+  first raise at usable-index 33406).
+- **Fix (one line + regression test):** `except (ValueError,
+  TypeError, MemoryError)` in `_sidecar_one`; new
+  `tmp-train/mvd/test_hybrid_cache.py` (MemoryError stub -> skip RED
+  observed pre-fix, green post-fix; collapsed-lines end-to-end skip).
+- **Worker's completed wiring (verified present, not redone):**
+  `train.py` `--hybrid-cache/--heat-pt/--extra-chans`,
+  `eval_sys_gate.py` `--hybrid/--hybrid-cache/--rectify/--suite31`
+  (41 KB), runbook + `chain.ps1` (outside repo: `tmp-train/mvd-runs/`
+  is gitignored, chain lives in `D:/tmp` — locations noted here).
+- **Next:** re-run sidecars to completion (resumes by existence),
+  verify `>= 40000` gate, run sysdev stage, launch training per
+  chain, commit pipeline code, monitor to 30k Gate 4.
+
 ## 15. T2.3 Execution Log (2026-11-08, VERIFIED 19/19 + 60/60 OK)
 
 - **Code (subagent, controller re-ran):** `grammar.py` (+170/-6:

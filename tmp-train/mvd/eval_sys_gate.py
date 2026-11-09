@@ -1,0 +1,918 @@
+#!/usr/bin/env python3
+"""T1.6 system-gate eval (E7-sys-train): MvdNet v2 ckpt on gate20 sys-dev.
+
+Decodes every sys-dev system (clean + degraded) with beam search
+(beam=3, strict grammar mask, max_len>=564 to cover the sys-dev token
+maximum), scores bekern-decode + SER + strict-F1 per system, stitches
+hyp systems per page in reading order (first-system headers + all
+bodies), and scores full-page strict-F1, proxy-fixes/page, .mscz
+validity and secs/page. Writes ONE new JSON file (--out); every other
+gate20 file is only read.
+
+Usage (from repo root):
+    .\\.venv\\Scripts\\python.exe tmp-train/mvd/eval_sys_gate.py \\
+        --ckpt tmp-train/mvd-runs/sys-v2/ckpt-15000.pt \\
+        --out data-gen/score-corpus/gate20/probe_report_sys_v2.json
+"""
+
+import argparse
+import hashlib
+import json
+import os
+import statistics
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+
+REPO_ROOT = Path(__file__).resolve().parent.parent.parent
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+import data  # noqa: E402
+import model  # noqa: E402
+import train  # noqa: E402
+import heat_features  # noqa: E402
+import rectify as rect_mod  # noqa: E402
+import strip_staff as sst  # noqa: E402
+import build_hybrid_cache as bhc  # noqa: E402
+import build_gate20_sys_dev as bgate  # noqa: E402
+import measure_decode as mdec  # noqa: E402
+import numpy as np  # noqa: E402
+from PIL import Image  # noqa: E402
+
+ASER = REPO_ROOT / 'converter' / 'assembly-serialize' / 'target' / 'release' / 'assembly-serialize.exe'
+EHARNESS = REPO_ROOT / 'converter' / 'eval-harness' / 'target' / 'release' / 'eval-harness.exe'
+GATE20 = REPO_ROOT / 'data-gen' / 'score-corpus' / 'gate20'
+SYS_DEV = GATE20 / 'sys-dev'
+
+
+def sha256_file(path):
+    h = hashlib.sha256()
+    with open(path, 'rb') as f:
+        for chunk in iter(lambda: f.read(1 << 20), b''):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def split_head_body(toks):
+    """Leading clef-/key/time- run = staff headers; the rest = body."""
+    i = 0
+    while i < len(toks) and (toks[i].startswith('clef-')
+                             or toks[i].startswith('key')
+                             or toks[i].startswith('time-')):
+        i += 1
+    return toks[:i], toks[i:]
+
+
+def run_cli(args, timeout=600):
+    p = subprocess.run([str(a) for a in args], capture_output=True,
+                       text=True, cwd=str(REPO_ROOT), timeout=timeout)
+    return p
+
+
+def score_notes_pair(ref_notes, hyp_notes, workdir, stem, strict_exe, aser_exe):
+    """bekern-decode already done by caller; run ser + strict-f1 on note JSONs.
+
+    Returns dict with ser/f1/matches/ref_len/hyp_len/proxy_fixes (+rc fields).
+    Decode failure is handled by the caller (f1=0 rule); here a scorer
+    failure also zeroes f1 and pins ser=1.0 so medians stay numeric.
+    """
+    out = {'ser': 1.0, 'f1': 0.0, 'matches': 0, 'ref_len': None,
+           'hyp_len': None, 'proxy_fixes': None, 'ser_rc': None,
+           'f1_rc': None, 'zeroed': False, 'zero_reason': None}
+    ser_rep = workdir / (stem + '-ser.json')
+    p = run_cli([aser_exe, 'ser', '--reference', str(ref_notes),
+                 '--hypothesis', str(hyp_notes), '--report', str(ser_rep)])
+    out['ser_rc'] = p.returncode
+    if p.returncode == 0 and ser_rep.exists():
+        try:
+            r = json.loads(ser_rep.read_text(encoding='utf-8'))
+            out['ser'] = float(r['ser'])
+            out['ser_distance'] = r.get('distance')
+            out['ser_ref_len'] = r.get('ref_len')
+            out['ser_hyp_len'] = r.get('hyp_len')
+        except (ValueError, KeyError):
+            out['zeroed'] = True
+            out['zero_reason'] = 'ser-report-unparseable'
+    else:
+        out['zeroed'] = True
+        out['zero_reason'] = 'ser-rc-%d' % p.returncode
+    f1_rep = workdir / (stem + '-f1.json')
+    p = run_cli([strict_exe, 'strict-f1', '--reference', str(ref_notes),
+                 '--hypothesis', str(hyp_notes), '--report', str(f1_rep)])
+    out['f1_rc'] = p.returncode
+    if p.returncode == 0 and f1_rep.exists():
+        try:
+            r = json.loads(f1_rep.read_text(encoding='utf-8'))
+            out['f1'] = float(r['f1'])
+            out['matches'] = int(r.get('matches', 0))
+            out['ref_len'] = r.get('ref_len')
+            out['hyp_len'] = r.get('hyp_len')
+            if out['ref_len'] is not None and out['hyp_len'] is not None:
+                out['proxy_fixes'] = ((out['ref_len'] - out['matches'])
+                                      + (out['hyp_len'] - out['matches']))
+        except (ValueError, KeyError):
+            out['f1'] = 0.0
+            out['zeroed'] = True
+            out['zero_reason'] = 'f1-report-unparseable'
+    else:
+        out['f1'] = 0.0
+        out['zeroed'] = True
+        out['zero_reason'] = 'strict-f1-rc-%d' % p.returncode
+    return out
+
+
+def decode_system(net, img_path, height, max_len, beam, device, workdir, stem):
+    """Beam-decode one system strip image to a token list + timings."""
+    import torch
+    t0 = time.time()
+    imgs = train.load_image(str(img_path), height).unsqueeze(0).to(device)
+    with torch.no_grad():
+        hyp = net.beam_search(imgs, beam=beam, strict=True,
+                              max_len=max_len, constrain=True)
+    secs = time.time() - t0
+    hyp = hyp[0].tolist()
+    hyp = [x for x in hyp if x != data.PAD_ID]
+    eos_miss = data.EOS_ID not in hyp
+    if not eos_miss:
+        hyp = hyp[:hyp.index(data.EOS_ID)]
+    try:
+        toks = data.decode(hyp)
+        valid = True
+    except ValueError:
+        toks = []
+        valid = False
+    # NOTE: caller passes stem='<sys>-<domain>-hyp', so on-disk name is
+    # '<sys>-<domain>-hyp-bekern.txt' (single '-hyp-'), matching both
+    # readers below. A '-hyp-bekern.txt' suffix here would double it to
+    # '-hyp-hyp-bekern.txt' and zero every score + crash page stitch.
+    (workdir / (stem + '-bekern.txt')).write_text(' '.join(toks) + '\n',
+                                                  encoding='utf-8')
+    return {'tokens': toks, 'ntokens': len(toks), 'eos_miss': eos_miss,
+            'vocab_valid': valid, 'decode_secs': secs}
+
+
+def main():
+    ap = argparse.ArgumentParser(description='T1.6 sys-dev gate eval')
+    ap.add_argument('--ckpt', required=True)
+    ap.add_argument('--out', required=True)
+    ap.add_argument('--sys-dev', default=str(SYS_DEV))
+    ap.add_argument('--max-len', type=int, default=576)
+    ap.add_argument('--beam', type=int, default=3)
+    ap.add_argument('--height', type=int, default=256)
+    ap.add_argument('--device', default=None)
+    ap.add_argument('--hybrid', action='store_true',
+                    help='T2.4: 11ch rectified+HeatNet input, extra_chans=8')
+    ap.add_argument('--hybrid-cache', default=None,
+                    help='T2.4: hybrid_staff.jsonl staff tables for '
+                    'rectification (sys-dev strips)')
+    ap.add_argument('--heat-pt', default=heat_features.HEAT_PT_DEFAULT,
+                    help='T2.4: HeatNet .pt checkpoint for --hybrid')
+    ap.add_argument('--rectify', action='store_true',
+                    help='T2.4: rectify strips via cache tables (implied '
+                    'by --hybrid) with RowNet/blind fallback')
+    ap.add_argument('--suite31', action='store_true',
+                    help='T2.4: also evaluate suite31 clean+photo pages')
+    ap.add_argument('--suite31-dir', default=str(SUITE31_DEFAULT))
+    ap.add_argument('--limit-systems', type=int, default=None,
+                    help='smoke-test: cap sys-dev systems')
+    ap.add_argument('--limit-pieces', type=int, default=None,
+                    help='smoke-test: cap suite31 pieces')
+    args = ap.parse_args()
+    if args.hybrid:
+        args.rectify = True
+        if not args.hybrid_cache:
+            ap.error('--hybrid requires --hybrid-cache')
+    assert args.max_len >= 564, 'max_len must cover sys-dev token_max 564'
+
+    import torch
+    device = args.device or ('cuda' if torch.cuda.is_available() else 'cpu')
+    sys_dev = Path(args.sys_dev)
+    manifest = json.loads((sys_dev / 'sys_dev_manifest.json').read_text(
+        encoding='utf-8'))
+    assert manifest.get('test_pages_touched', 0) == 0, 'test pages touched!'
+    systems = sorted(manifest['systems'],
+                     key=lambda s: (s['id'], s['sys_idx']))
+
+    extra = heat_features.EXTRA_CHANS if args.hybrid else 0
+    net = model.MvdNet(vocab=len(data.VOCAB) + 3, anisotropic=True,
+                       extra_chans=extra)
+    state = torch.load(args.ckpt, map_location='cpu', weights_only=True)
+    try:
+        net.load_state_dict(state)
+    except RuntimeError as e:
+        raise SystemExit(
+            'ckpt %s incompatible with extra_chans=%d: %s'
+            % (args.ckpt, extra, str(e)[:200]))
+    net.to(device).eval()
+    heat_net = None
+    geom_index = {}
+    if args.rectify:
+        bgate.ensure_weights_readable()
+    if args.rectify and args.hybrid_cache:
+        geom_index = load_geometry_index(args.hybrid_cache)
+        print('geometry index: %d validated strips in %s'
+              % (len(geom_index), args.hybrid_cache), flush=True)
+    if args.hybrid:
+        heat_net = heat_features.HeatNet(args.heat_pt, device=device)
+        print('HeatNet: %s on %s' % (args.heat_pt, heat_net.device),
+              flush=True)
+    print('ckpt: %s | device: %s | torch: %s | systems: %d | beam=%d max_len=%d'
+          % (args.ckpt, device, torch.__version__, len(systems),
+             args.beam, args.max_len), flush=True)
+
+    workdir = Path(tempfile.mkdtemp(prefix='t16_gate_'))
+    gate_sha = sha256_file(GATE20 / 'gate_manifest.json')
+
+    sys_rows, page_groups = [], {}
+    if args.limit_systems:
+        systems = systems[:args.limit_systems]
+    for s in systems:
+        for domain, key in (('clean', 'clean'), ('degraded', 'degraded')):
+            stem = '%s-%d-s%d' % (s['id'], s['page'], s['sys_idx'])
+            img = sys_dev / s[key]
+            try:
+                if args.rectify:
+                    row = geom_index.get(Path(s[key]).name)
+                    dec = decode_system_v2(
+                        net, str(img), row, heat_net, device, args.height,
+                        args.beam, args.max_len, args.hybrid, workdir,
+                        '%s-%s-hyp' % (stem, domain))
+                else:
+                    dec = decode_system(net, img, args.height, args.max_len,
+                                        args.beam, device, workdir,
+                                        '%s-%s-hyp' % (stem, domain))
+            except Exception as e:  # noqa: BLE001 - record, never crash gate
+                sys_rows.append({'system': stem, 'domain': domain,
+                                 'error': 'decode-crash: %s' % e,
+                                 'ser': 1.0, 'f1': 0.0, 'f1_zeroed': True,
+                                 'f1_zero_reason': 'decode-crash',
+                                 'ntokens': 0})
+                print('%s [%s] DECODE-CRASH %s' % (stem, domain, e),
+                      flush=True)
+                continue
+            hyp_txt = workdir / ('%s-%s-hyp-bekern.txt' % (stem, domain))
+            hyp_notes = workdir / ('%s-%s-hyp-notes.json' % (stem, domain))
+            ref_notes = sys_dev / s['ref_notes']
+            row = {'system': stem, 'domain': domain,
+                   'geom': dec.get('geom', 'legacy') if args.rectify else 'legacy',
+                   'ref_tokens': s['tokens'],
+                   'ntokens': dec['ntokens'], 'eos_miss': dec['eos_miss'],
+                   'decode_secs': dec['decode_secs'],
+                   'slice_fallback_page': s['id'] == 'sq8438915-5'}
+            p = run_cli([ASER, 'bekern-decode', '--input', str(hyp_txt),
+                         '--out', str(hyp_notes)])
+            row['decode_rc'] = p.returncode
+            if p.returncode != 0 or not hyp_notes.exists():
+                row.update({'ser': 1.0, 'f1': 0.0, 'matches': 0,
+                            'f1_zeroed': True,
+                            'f1_zero_reason': 'bekern-decode-rc-%d'
+                             % p.returncode,
+                            'decode_stderr': (p.stderr or '')[-300:]})
+            else:
+                sc = score_notes_pair(ref_notes, hyp_notes, workdir,
+                                      '%s-%s' % (stem, domain), EHARNESS,
+                                      ASER)
+                row.update(sc)
+                row['f1_zeroed'] = bool(sc['zeroed']) and sc['f1'] == 0.0
+                row['f1_zero_reason'] = sc['zero_reason']
+            sys_rows.append(row)
+            print('%s [%s] ref_tok=%d hyp_tok=%d ser=%.4f f1=%.4f %s' % (
+                stem, domain, s['tokens'], dec['ntokens'],
+                row.get('ser'), row.get('f1'),
+                'ZEROED(%s)' % row.get('f1_zero_reason')
+                if row.get('f1_zero_reason') else ''), flush=True)
+        page_groups.setdefault(s['id'], []).append(s)
+
+    # ---- stitch per page in reading order ----
+    page_rows = []
+    for page_id, ss in sorted(page_groups.items()):
+        ss = sorted(ss, key=lambda s: s['sys_idx'])
+        t0 = time.time()
+        pg = {'page': page_id, 'n_systems': len(ss), 'domains': {}}
+        ref_heads, ref_bodies, ref_bar_end = None, [], []
+        for s in ss:
+            toks = (sys_dev / s['bekern']).read_text(
+                encoding='utf-8').split()
+            h, b = split_head_body(toks)
+            if ref_heads is None:
+                ref_heads = h
+            ref_bodies.append(b)
+            ref_bar_end.append(bool(b) and b[-1] == 'bar')
+        ref_page = list(ref_heads) + [t for b in ref_bodies for t in b]
+        for domain in ('clean', 'degraded'):
+            d = {'systems_used': len(ss)}
+            hyps = [next(r for r in sys_rows
+                         if r['system'] == '%s-%d-s%d'
+                         % (s['id'], s['page'], s['sys_idx'])
+                         and r['domain'] == domain) for s in ss]
+            d['system_decode_secs'] = sum(
+                h.get('decode_secs', 0.0) for h in hyps)
+            crashed = [h['system'] for h in hyps if 'error' in h]
+            hyp_heads, hyp_bodies, hyp_bar_end = None, [], []
+            for h in hyps:
+                if 'error' not in h:
+                    try:
+                        ht = (workdir / ('%s-%s-hyp-bekern.txt'
+                                         % (h['system'], domain))).read_text(
+                                             encoding='utf-8').split()
+                    except OSError:
+                        # Missing/unreadable hyp -> empty body, page scores
+                        # ZEROED downstream; never crash before the report.
+                        ht = []
+                        d.setdefault('hyp_missing', []).append(h['system'])
+                else:
+                    ht = []
+                hh, hb = split_head_body(ht)
+                if hyp_heads is None:
+                    hyp_heads = hh
+                hyp_bodies.append(hb)
+                hyp_bar_end.append(bool(hb) and hb[-1] == 'bar')
+            d['hyp_header_len'] = len(hyp_heads)
+            d['hyp_body_bar_end'] = hyp_bar_end
+            hyp_page = list(hyp_heads) + [t for b in hyp_bodies for t in b]
+            hyp_txt = workdir / ('%s-%s-page-hyp-bekern.txt'
+                                 % (page_id, domain))
+            hyp_txt.write_text(' '.join(hyp_page) + '\n', encoding='utf-8')
+            ref_txt = workdir / ('%s-%s-page-ref-bekern.txt'
+                                 % (page_id, domain))
+            ref_txt.write_text(' '.join(ref_page) + '\n', encoding='utf-8')
+            hyp_notes = workdir / ('%s-%s-page-hyp-notes.json'
+                                   % (page_id, domain))
+            ref_notes = workdir / ('%s-%s-page-ref-notes.json'
+                                   % (page_id, domain))
+            ok = True
+            for txt, outp in ((ref_txt, ref_notes), (hyp_txt, hyp_notes)):
+                p = run_cli([ASER, 'bekern-decode', '--input', str(txt),
+                             '--out', str(outp)])
+                if p.returncode != 0 or not outp.exists():
+                    ok = False
+                    d['decode_failure'] = (
+                        'ref' if outp is ref_notes else 'hyp')
+                    break
+            if not ok or crashed:
+                d.update({'ser': 1.0, 'f1': 0.0, 'f1_zeroed': True,
+                          'f1_zero_reason': 'page-decode-failure',
+                          'crashed_systems': crashed})
+            else:
+                sc = score_notes_pair(ref_notes, hyp_notes, workdir,
+                                      '%s-%s-page' % (page_id, domain),
+                                      EHARNESS, ASER)
+                d.update(sc)
+            # pack hyp page -> .mscz validity
+            packdir = workdir / ('pack-%s-%s' % (page_id, domain))
+            packdir.mkdir(exist_ok=True)
+            p = run_cli([ASER, 'bekern2musicxml', '--input', str(hyp_txt),
+                         '--out', str(packdir), '--stem', page_id])
+            d['pack_rc'] = p.returncode
+            mscz = packdir / (page_id + '.mscz')
+            d['mscz_packed'] = mscz.exists() and mscz.stat().st_size > 0
+            vjson = packdir / 'validation.json'
+            d['validation_errors'] = None
+            if vjson.exists():
+                try:
+                    v = json.loads(vjson.read_text(encoding='utf-8'))
+
+                    def count_errors(x):
+                        n = 0
+                        if isinstance(x, dict):
+                            if x.get('severity') == 'error':
+                                n += 1
+                            n += sum(count_errors(v) for v in x.values())
+                        elif isinstance(x, list):
+                            n += sum(count_errors(v) for v in x)
+                        return n
+
+                    d['validation_errors'] = count_errors(v)
+                except ValueError:
+                    d['validation_errors'] = 'unparseable'
+            d['mscz_valid'] = bool(d['mscz_packed']
+                                   and d['validation_errors'] == 0)
+            pg['domains'][domain] = d
+            print('%s [%s] page_tok=%d ser=%.4f f1=%.4f fixes=%s mscz=%s' % (
+                page_id, domain, len(hyp_page), d.get('ser'), d.get('f1'),
+                d.get('proxy_fixes'), d.get('mscz_valid')), flush=True)
+        pg['secs_per_page'] = time.time() - t0
+        pg['ref_body_bar_end'] = ref_bar_end
+        page_rows.append(pg)
+
+    def med(xs):
+        xs = [x for x in xs if x is not None]
+        return statistics.median(xs) if xs else None
+
+    deg = [r for r in sys_rows if r['domain'] == 'degraded' and 'error'
+           not in r]
+    cln = [r for r in sys_rows if r['domain'] == 'clean' and 'error'
+           not in r]
+    summary = {
+        'n_systems': len(systems),
+        'n_sys_rows': len(sys_rows),
+        'degraded_sys_ser_median': med([r.get('ser') for r in deg]),
+        'degraded_sys_f1_median': med([r.get('f1') for r in deg]),
+        'clean_sys_ser_median': med([r.get('ser') for r in cln]),
+        'clean_sys_f1_median': med([r.get('f1') for r in cln]),
+        'degraded_page_f1_median': med(
+            [p['domains']['degraded'].get('f1') for p in page_rows]),
+        'degraded_page_ser_median': med(
+            [p['domains']['degraded'].get('ser') for p in page_rows]),
+        'degraded_page_proxy_fixes_median': med(
+            [p['domains']['degraded'].get('proxy_fixes') for p in page_rows]),
+        'degraded_mscz_valid_rate': sum(
+            1 for p in page_rows
+            if p['domains']['degraded'].get('mscz_valid')) / len(page_rows),
+        'clean_mscz_valid_rate': sum(
+            1 for p in page_rows
+            if p['domains']['clean'].get('mscz_valid')) / len(page_rows),
+        'secs_per_page_median': med([p['secs_per_page'] for p in page_rows]),
+    }
+    summary['gate2_pass'] = (
+        summary['degraded_sys_ser_median'] is not None
+        and summary['degraded_sys_ser_median'] < 0.48
+        and summary['degraded_sys_f1_median'] is not None
+        and summary['degraded_sys_f1_median'] > 0.22)
+    summary['gate3_sys'] = {
+        'ser_lt_015': (summary['degraded_sys_ser_median'] or 1.0) < 0.15,
+        'f1_gt_050': (summary['degraded_sys_f1_median'] or 0.0) > 0.50,
+        'page_proxy_fixes_le_50': (
+            summary['degraded_page_proxy_fixes_median'] is not None
+            and summary['degraded_page_proxy_fixes_median'] <= 50),
+        'mscz_100': summary['degraded_mscz_valid_rate'] == 1.0,
+    }
+
+    if args.rectify:
+        preproc = ('rectify_system_strip canonical-256 (cache tables, '
+                   'RowNet fallback, legacy on skip)')
+    else:
+        preproc = 'train.load_image (LANCZOS, ImageNet)'
+    if args.hybrid:
+        preproc += ' + HeatNet-7ch + staff-grid (11ch input)'
+        preproc += '; measure-fallback beam (T2.3)'
+    elif args.rectify:
+        preproc += '; measure-fallback beam (T2.3)'
+    suite31_rows, suite31_summary = [], {}
+    if args.suite31:
+        suite31_rows, suite31_summary = run_suite31(
+            args, net, heat_net, workdir, device)
+        summary.update(suite31_summary)
+    report = {
+        'gate': 'gate20-sys-v2',
+        'gate_manifest_sha256': gate_sha,
+        'test_pages_touched': 0,
+        'ckpt': args.ckpt,
+        'ckpt_bytes': os.path.getsize(args.ckpt),
+        'hybrid': {'enabled': args.hybrid,
+                   'extra_chans': extra,
+                   'hybrid_cache': args.hybrid_cache,
+                   'heat_pt': args.heat_pt if args.hybrid else None,
+                   'rectify': args.rectify,
+                   'suite31': args.suite31,
+                   'suite31_dir': args.suite31_dir if args.suite31 else None},
+        'decoding': {'search': 'beam_search', 'beam': args.beam,
+                     'strict': True, 'constrain': True,
+                     'max_len': args.max_len, 'image_height': args.height,
+                     'preprocessing': preproc,
+                     'device': device, 'torch': torch.__version__},
+        'stitch': 'reading order by sys_idx; first-system headers + all '
+                  'bodies concatenated; page ref stitched identically; '
+                  'mid-page clef/key/time changes carried only in dropped '
+                  'non-first headers (known limitation)',
+        'summary': summary,
+        'systems': sys_rows,
+        'pages': page_rows,
+        'suite31': suite31_rows,
+    }
+    outp = Path(args.out)
+    outp.parent.mkdir(parents=True, exist_ok=True)
+    tmp = outp.with_suffix(outp.suffix + '.tmp')
+    tmp.write_text(json.dumps(report, indent=1), encoding='utf-8')
+    os.replace(tmp, outp)
+    print(json.dumps(summary, indent=1))
+    print('wrote ' + str(outp))
+    # Gate verdict lives in the JSON (summary.gate2_pass / gate3_sys);
+    # always exit 0 once the report is written so a missed gate can
+    # never strand the caller without a report.
+    print('gate2_pass=%s' % summary['gate2_pass'])
+
+
+# ---- T2.4 hybrid / rectify / suite31 (additive; legacy path above untouched) ----
+
+SUITE31_DEFAULT = REPO_ROOT / 'data-gen' / 'score-corpus' / 'suite31'
+
+
+def load_geometry_index(jsonl_path):
+    """``hybrid_staff.jsonl`` -> ``{img basename: row}`` (validated rows only)."""
+    index = {}
+    with open(jsonl_path, encoding='utf-8') as f:
+        for ln in f:
+            if not ln.strip():
+                continue
+            r = json.loads(ln)
+            if not r.get('skip') and isinstance(r.get('table'), dict):
+                index[r['img']] = r
+    return index
+
+
+def rect_staves_for(img_path, row):
+    """Staff geometry for one strip: cached table curves or RowNet fallback.
+
+    Returns ``(staves_lines, geom_src)``; ``(None, 'legacy')`` when no
+    validated table exists (width mismatch or skip) — the caller then
+    uses the legacy unrectified path and flags it.
+    """
+    img_w = Image.open(img_path).size[0]
+    if row is not None:
+        table = row.get('table') or {}
+        if int(table.get('w_in', -1)) == img_w:
+            try:
+                return sst.table_to_curves(table), 'table'
+            except (ValueError, KeyError):
+                pass
+    try:
+        _S, lines5, _sp, _src = bhc.clean_lines(str(img_path))
+        return lines5, 'rownet-fallback'
+    except ValueError:
+        return None, 'legacy'
+
+
+def rectified_input_tensor(img_path, staves, heat_net, device, height,
+                           hybrid):
+    """Rectified ``[1, C, H, W]`` model input (C=11 hybrid, C=3 plain).
+
+    No sidecar reads, no gate writes: rectify in memory via ``rectify.py``,
+    HeatNet 7-ch from the persistent session, staff grid from the
+    canonical reference channel.
+    """
+    import torch
+    img = Image.open(img_path).convert('RGB')
+    rect_img, ref = rect_mod.rectify_system_strip(
+        img, staves, target_sp=10.0, height=height)
+    arr = np.asarray(rect_img, dtype=np.float32) / 255.0
+    if hybrid:
+        rgb = train.standardize_rgb(
+            torch.from_numpy(arr).permute(2, 0, 1)).unsqueeze(0)
+        gray = torch.from_numpy(
+            (np.asarray(rect_img.convert('L'), dtype=np.float32)
+             / 255.0)).unsqueeze(0).unsqueeze(0)
+        staff = (ref > 0.5).float().unsqueeze(0)
+        with torch.no_grad():
+            heat7 = heat_net.probs(gray.to(device))
+        ten = torch.cat([rgb.to(device), heat7.float(),
+                         staff.to(device)], dim=1)
+    else:
+        ten = train.standardize_rgb(
+            torch.from_numpy(arr).permute(2, 0, 1)).unsqueeze(0).to(device)
+    return ten
+
+
+def hybrid_extra_fn(heat_net, device):
+    """``measure_decode`` extra_fn: rectified RGB + HeatNet + staff grid."""
+    def _fn(rect_img, ref):
+        return rectified_input_tensor_from_rect(
+            rect_img, ref, heat_net, device)
+    return _fn
+
+
+def rectified_input_tensor_from_rect(rect_img, ref, heat_net, device):
+    """Same as :func:`rectified_input_tensor` from an in-memory rectify."""
+    import torch
+    arr = np.asarray(rect_img, dtype=np.float32) / 255.0
+    rgb = train.standardize_rgb(
+        torch.from_numpy(arr).permute(2, 0, 1)).unsqueeze(0)
+    gray = torch.from_numpy(
+        (np.asarray(rect_img.convert('L'), dtype=np.float32)
+         / 255.0)).unsqueeze(0).unsqueeze(0)
+    staff = (ref > 0.5).float().unsqueeze(0)
+    with torch.no_grad():
+        heat7 = heat_net.probs(gray.to(device))
+    return torch.cat([rgb.to(device), heat7.float(),
+                      staff.to(device)], dim=1)
+
+
+def write_hyp_bekern(workdir, stem, toks):
+    """Write ``<stem>-bekern.txt`` (same naming as :func:`decode_system`)."""
+    (workdir / (stem + '-bekern.txt')).write_text(' '.join(toks) + '\n',
+                                                 encoding='utf-8')
+
+
+def decode_system_v2(net, img_path, row, heat_net, device, height, beam,
+                     max_len, hybrid, workdir, stem):
+    """T2.4 decode: rectified (+hybrid) input, measure-fallback beam search.
+
+    Geometry from the cache row (fallback: RowNet detect, then legacy
+    ``train.load_image``). ``S > 4`` staves route through
+    ``measure_decode.decode_multi_staff_system`` chunking. Returns the
+    same dict shape as :func:`decode_system` plus a ``geom`` source tag.
+    """
+    import torch
+    t0 = time.time()
+    staves, geom = rect_staves_for(img_path, row)
+    if staves is None:
+        if hybrid:
+            # No validated geometry and no detection: an 11ch net cannot
+            # consume a 3ch strip (and zero-filled extras would lie to
+            # the gate), so record an explicit no-geometry zero.
+            write_hyp_bekern(workdir, stem, [])
+            return {'tokens': [], 'ntokens': 0, 'eos_miss': True,
+                    'vocab_valid': True, 'decode_secs': 0.0,
+                    'geom': 'no-geometry'}
+        dec = decode_system(net, img_path, height, max_len, beam, device,
+                            workdir, stem)
+        dec['geom'] = 'legacy'
+        return dec
+    img = Image.open(img_path).convert('RGB')
+    with torch.no_grad():
+        if len(staves) > rect_mod.MAX_STAVES:
+            if hybrid:
+                extra = hybrid_extra_fn(heat_net, device)
+            else:
+                def extra(rect_img, _ref):
+                    arr = np.asarray(rect_img, dtype=np.float32) / 255.0
+                    return train.standardize_rgb(
+                        torch.from_numpy(arr).permute(2, 0, 1)
+                        ).unsqueeze(0).to(device)
+            toks = mdec.decode_multi_staff_system(
+                net, img, staves, beam=beam, extra_fn=extra)
+        else:
+            ten = rectified_input_tensor(img_path, staves, heat_net,
+                                         device, height, hybrid)
+            toks = mdec.decode_system_with_measure_fallback(
+                net, ten, beam=beam)
+    secs = time.time() - t0
+    try:
+        ids_toks = toks
+        data.decode(ids_toks)
+        valid = True
+    except ValueError:
+        valid = False
+    write_hyp_bekern(workdir, stem, toks if valid else [])
+    return {'tokens': toks if valid else [], 'ntokens': len(toks),
+            'eos_miss': False, 'vocab_valid': valid, 'decode_secs': secs,
+            'geom': geom if len(staves) <= rect_mod.MAX_STAVES
+            else geom + '+chunked'}
+
+
+def suite31_page_refs(gt_path, sys_stem, workdir):
+    """Page-level refs into ``workdir`` (never gate20).
+
+    The ``gt-p1`` file IS the page-1 cut, so one ``aser bekern --page 1``
+    (+ ``bekern-decode``) gives the reference token stream and one
+    ``aser import`` the reference notes. No ``system-breaks`` spans are
+    needed (several suite31 GT cuts carry no engraved print breaks).
+    """
+    stem = sys_stem + '-page-ref'
+    txt = workdir / (stem + '-bekern.txt')
+    p = run_cli([ASER, 'bekern', '--input', str(gt_path), '--page', '1',
+                 '--out', str(workdir), '--stem', stem])
+    if p.returncode != 0 or not txt.exists():
+        raise RuntimeError('suite31 bekern --page 1 failed: %s'
+                           % ((p.stderr or '')[-200:]))
+    toks = txt.read_text(encoding='utf-8').split()
+    notes = workdir / (stem + '-notes.json')
+    p = run_cli([ASER, 'bekern-decode', '--input', str(txt),
+                 '--out', str(notes)])
+    if p.returncode != 0 or not notes.exists():
+        raise RuntimeError('suite31 page bekern-decode failed')
+    page_notes = workdir / (sys_stem + '-page-ref-notes.json')
+    p = run_cli([ASER, 'import', '--input', str(gt_path),
+                 '--out', str(workdir)])
+    cand = list(workdir.glob(Path(gt_path).stem + '.json'))
+    if p.returncode != 0 or not cand:
+        raise RuntimeError('suite31 import failed: %s'
+                           % ((p.stderr or '')[-200:]))
+    if cand[0] != page_notes:
+        if page_notes.exists():
+            page_notes.unlink()
+        cand[0].rename(page_notes)
+    return toks, page_notes
+
+
+def visual_system_groups(staves, space, factor=3.5):
+    """Gap-rule visual grouping (suite31 pages without engraved breaks).
+
+    Staves sorted by ``y1`` split wherever the inter-staff gap exceeds
+    ``factor * space`` (within-system staff gaps are ~1 space; system
+    gaps are several). Returns ``None`` on empty input; the result
+    carries no measure-span contract (page-level refs only).
+    """
+    if not staves:
+        return None
+    ordered = sorted(staves, key=lambda s: s['y1'])
+    groups, cur = [], [ordered[0]]
+    for prev, nxt in zip(ordered, ordered[1:]):
+        if nxt['y1'] - prev['y2'] > factor * space:
+            groups.append(cur)
+            cur = [nxt]
+        else:
+            cur.append(nxt)
+    groups.append(cur)
+    return groups
+
+
+def pad_staff_boxes(groups, space, w, h):
+    """Tight padded boxes (same fractions as the gate20 builder)."""
+    import build_sys_data as bsd
+    boxes = []
+    for g in groups:
+        x1 = max(0.0, min(s['x1'] for s in g) - bsd.PAD_H_SPACES * space)
+        y1 = max(0.0, min(s['y1'] for s in g) - bsd.PAD_V_SPACES * space)
+        x2 = min(float(w), max(s['x2'] for s in g) + bsd.PAD_H_SPACES * space)
+        y2 = min(float(h), max(s['y2'] for s in g) + bsd.PAD_V_SPACES * space)
+        if not (x2 > x1 and y2 > y1):
+            return None
+        boxes.append([int(round(x1)), int(round(y1)),
+                      int(round(x2)), int(round(y2))])
+    return boxes
+
+
+def suite31_page_boxes(clean_path, photo_path, gt_path):
+    """Visual system boxes for a suite31 piece (clean + photo).
+
+    Tries the proven span-based grouping first (pieces whose GT carries
+    print breaks); falls back to gap-rule visual grouping. Photo boxes
+    prefer own-page detection (count-matched) else scaled clean boxes.
+    Returns ``(clean_boxes, photo_boxes, box_source)``; ``None`` pieces
+    are skipped by the caller.
+    """
+    import build_sys_data as bsd
+    cw, ch = Image.open(clean_path).size
+    clean_boxes = None
+    try:
+        spans = bgate.run_system_breaks(str(gt_path))
+        got = bgate.tight_group_boxes(str(clean_path), str(gt_path), spans)
+        if got is not None:
+            clean_boxes, _kept, _dropped, _size = got
+    except (RuntimeError, ValueError, OSError):
+        pass
+    if clean_boxes is None:
+        try:
+            staves, space = bsd.neural_detect_staves(str(clean_path))
+        except (OSError, ValueError):
+            return None
+        groups = visual_system_groups(staves, space)
+        if groups is None:
+            return None
+        clean_boxes = pad_staff_boxes(groups, space, cw, ch)
+        if clean_boxes is None:
+            return None
+    dw, dh = Image.open(photo_path).size
+    try:
+        dstaves, dspace = bsd.neural_detect_staves(str(photo_path))
+        dgroups = visual_system_groups(dstaves, dspace)
+        if dgroups is not None and len(dgroups) == len(clean_boxes):
+            deg_boxes = pad_staff_boxes(dgroups, dspace, dw, dh)
+            if deg_boxes is not None:
+                return clean_boxes, deg_boxes, 'detected'
+    except (OSError, ValueError):
+        pass
+    sx, sy = dw / cw, dh / ch
+    deg_boxes = []
+    for b in clean_boxes:
+        x1 = max(0, min(int(round(b[0] * sx)), dw - 1))
+        y1 = max(0, min(int(round(b[1] * sy)), dh - 1))
+        x2 = max(x1 + 1, min(int(round(b[2] * sx)), dw))
+        y2 = max(y1 + 1, min(int(round(b[3] * sy)), dh))
+        deg_boxes.append([x1, y1, x2, y2])
+    return clean_boxes, deg_boxes, 'scaled'
+
+
+def decode_row_system(net, img_file, row, heat_net, device, height, beam,
+                      max_len, hybrid, workdir, stem):
+    """Decode one eval strip file with its geometry row (T2.4 shared tail)."""
+    return decode_system_v2(net, img_file, row, heat_net, device, height,
+                            beam, max_len, hybrid, workdir, stem)
+
+
+def run_suite31(args, net, heat_net, workdir, device):
+    """Suite31 photo+clean page eval (T2.4): boxes, rectify, decode, stitch.
+
+    Pages land in ``workdir`` crops only; ``suite31/`` is read-only.
+    Multi-staff systems (5-7 staves) decode via T2.3 chunked merging.
+    Returns ``(piece_rows, summary_dict)``.
+    """
+    suite = Path(args.suite31_dir)
+    manifest = json.loads((suite / 'suite31_manifest.json').read_text(
+        encoding='utf-8'))
+    pieces = manifest['pieces'][:args.limit_pieces or len(manifest['pieces'])]
+    piece_rows = []
+    for piece in pieces:
+        slug = piece['slug']
+        prow = {'piece': slug}
+        try:
+            gt = suite / piece['gt']['file']
+            clean = suite / piece['clean']['file']
+            photo = suite / piece['photo']['file']
+            got = suite31_page_boxes(str(clean), str(photo), str(gt))
+            if got is None:
+                prow.update({'skipped': True,
+                             'reason': 'system-grouping-ambiguous'})
+                piece_rows.append(prow)
+                print('%s SKIP system-grouping-ambiguous' % slug, flush=True)
+                continue
+            clean_boxes, deg_boxes, deg_src = got
+            ref_page_toks, page_ref_notes = suite31_page_refs(
+                gt, 's31-' + slug, workdir)
+            for domain, page_img, boxes in (
+                    ('clean', clean, clean_boxes),
+                    ('photo', photo, deg_boxes)):
+                dskey = domain
+                hyps_toks = []
+                for i, box in enumerate(boxes):
+                    crop = workdir / ('s31-%s-s%d-%s.png' % (slug, i, domain))
+                    bgate.crop_box(str(page_img), str(crop), box)
+                    s = {'id': slug, 'page': 1, 'sys_idx': i,
+                         'clean': crop.name, 'degraded': crop.name}
+                    try:
+                        c_row, _d = bhc._sysdev_one((str(workdir), s))
+                        row = c_row if not c_row.get('skip') else None
+                        if row is not None and not row.get('table'):
+                            row = None
+                    except ValueError:
+                        row = None
+                    stem = 's31-%s-s%d-%s-hyp' % (slug, i, domain)
+                    try:
+                        dec = decode_row_system(
+                            net, str(crop), row, heat_net, device,
+                            args.height, args.beam, args.max_len,
+                            args.hybrid, workdir, stem)
+                    except Exception as e:  # noqa: BLE001 - record, continue
+                        prow['%s_s%d_error' % (domain, i)] = (
+                            'decode-crash: %s' % e)
+                        hyps_toks.append([])
+                        continue
+                    ht = (workdir / (stem + '-bekern.txt')).read_text(
+                        encoding='utf-8').split()
+                    hyps_toks.append(ht)
+                    prow['%s_s%d_ntok' % (domain, i)] = len(ht)
+                    prow['%s_s%d_geom' % (domain, i)] = dec.get('geom')
+                # stitch + score at page level
+                hyp_heads, hyp_bodies = None, []
+                for ht in hyps_toks:
+                    hh, hb = split_head_body(ht)
+                    if hyp_heads is None:
+                        hyp_heads = hh
+                    hyp_bodies.append(hb)
+                hyp_page = list(hyp_heads or []) + [
+                    t for b in hyp_bodies for t in b]
+                hyp_txt = workdir / ('s31-%s-%s-page-hyp-bekern.txt'
+                                     % (slug, domain))
+                hyp_txt.write_text(' '.join(hyp_page) + '\n',
+                                   encoding='utf-8')
+                hyp_notes = workdir / ('s31-%s-%s-page-hyp-notes.json'
+                                       % (slug, domain))
+                p = run_cli([ASER, 'bekern-decode', '--input', str(hyp_txt),
+                             '--out', str(hyp_notes)])
+                if p.returncode != 0 or not hyp_notes.exists():
+                    prow[dskey + '_f1'] = 0.0
+                    prow[dskey + '_ser'] = 1.0
+                    prow[dskey + '_zero_reason'] = 'page-decode-rc-%d' % (
+                        p.returncode)
+                else:
+                    sc = score_notes_pair(page_ref_notes, hyp_notes,
+                                          workdir,
+                                          's31-%s-%s-page' % (slug, domain),
+                                          EHARNESS, ASER)
+                    prow[dskey + '_f1'] = sc.get('f1', 0.0)
+                    prow[dskey + '_ser'] = sc.get('ser', 1.0)
+                    prow[dskey + '_fixes'] = sc.get('proxy_fixes')
+                    if sc.get('zero_reason'):
+                        prow[dskey + '_zero_reason'] = sc['zero_reason']
+                print('%s [%s] f1=%.4f ser=%.4f' % (
+                    slug, domain, prow.get(dskey + '_f1'),
+                    prow.get(dskey + '_ser')), flush=True)
+            prow['n_systems'] = len(clean_boxes)
+            prow['deg_box_source'] = deg_src
+            prow['ref_tokens'] = len(ref_page_toks)
+        except Exception as e:  # noqa: BLE001 - record, never crash gate
+            prow.update({'skipped': True,
+                         'reason': 'piece-crash: %s' % str(e)[:160]})
+            print('%s PIECE-CRASH %s' % (slug, e), flush=True)
+        piece_rows.append(prow)
+
+    def _mean(xs):
+        xs = [x for x in xs if x is not None]
+        return sum(xs) / len(xs) if xs else None
+
+    summary = {
+        'n_pieces': len(pieces),
+        'n_scored': sum(1 for r in piece_rows if not r.get('skipped')),
+        'suite31_photo_f1_mean': _mean(
+            [r.get('photo_f1') for r in piece_rows
+             if not r.get('skipped')]),
+        'suite31_clean_f1_mean': _mean(
+            [r.get('clean_f1') for r in piece_rows
+             if not r.get('skipped')]),
+        'suite31_photo_fixes_median': (
+            statistics.median(
+                [r['photo_fixes'] for r in piece_rows
+                 if not r.get('skipped')
+                 and r.get('photo_fixes') is not None])
+            if any(not r.get('skipped')
+                   and r.get('photo_fixes') is not None
+                   for r in piece_rows) else None),
+    }
+    return piece_rows, summary
+
+
+if __name__ == '__main__':
+    main()

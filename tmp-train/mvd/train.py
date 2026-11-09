@@ -36,6 +36,7 @@ from PIL import Image
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import data  # noqa: E402
 import model  # noqa: E402
+import heat_features  # noqa: E402
 
 
 def list_pairs(renders, targets, exclude=(), include_degraded=True):
@@ -98,7 +99,7 @@ META_KEYS = ('vocab', 'pages', 'height', 'lr', 'seed', 'exclude',
              'shuffle', 'no_amp', 'accum', 'init_from', 'trunk_lr_mult',
              'warmup', 'cosine', 'sample_p', 'pages_file', 'batch_size',
              'pretrained', 'no_degraded', 'tok_weight', 'tok_dropout',
-             'extra_chans')
+             'extra_chans', 'hybrid_cache', 'heat_pt')
 
 # Exact fingerprint enforced on --resume (T0.2): every key here must
 # match meta.json, else the run is refused with a pointer to
@@ -106,7 +107,8 @@ META_KEYS = ('vocab', 'pages', 'height', 'lr', 'seed', 'exclude',
 RESUME_KEYS = ('vocab', 'pages', 'height', 'lr', 'seed', 'exclude',
                'shuffle', 'no_amp', 'accum', 'trunk_lr_mult', 'warmup',
                'cosine', 'sample_p', 'batch_size', 'pretrained',
-               'no_degraded', 'tok_weight', 'tok_dropout', 'extra_chans')
+               'no_degraded', 'tok_weight', 'tok_dropout', 'extra_chans',
+               'hybrid_cache', 'heat_pt')
 
 _LOCK_HELD = []
 
@@ -250,6 +252,8 @@ def build_meta(args, pairs):
         'tok_weight': getattr(args, 'tok_weight', 1.0),
         'tok_dropout': getattr(args, 'tok_dropout', 0.0),
         'extra_chans': getattr(args, 'extra_chans', 0),
+        'hybrid_cache': getattr(args, 'hybrid_cache', None),
+        'heat_pt': getattr(args, 'heat_pt', None),
     }
 
 
@@ -357,9 +361,18 @@ def load_image(path, height):
     # instead of a [0,1] wash that starves early trunk gradients while
     # the decoder LM learns unconditioned priors (epoch-2 collapse:
     # identical mem for all pages, identical greedy hyps).
+    return standardize_rgb(px.permute(2, 0, 1))
+
+
+def standardize_rgb(chw):
+    """``[3, H, W]`` float ``/ 255`` tensor -> ImageNet-standardized.
+
+    Factored from :func:`load_image` so the hybrid collate standardizes
+    sidecar RGB identically (same constants, same in-place ops).
+    """
     mean = torch.tensor([0.485, 0.456, 0.406]).view(3, 1, 1)
     std = torch.tensor([0.229, 0.224, 0.225]).view(3, 1, 1)
-    return px.permute(2, 0, 1).sub_(mean).div_(std)
+    return chw.sub_(mean).div_(std)
 
 
 # Standardized ImageNet value of pure-white paper, the fill for width
@@ -368,6 +381,151 @@ def load_image(path, height):
 # sits nearby at ~+1.9 sigma).
 WHITE = torch.tensor([(1 - 0.485) / 0.229, (1 - 0.456) / 0.224,
                       (1 - 0.406) / 0.225]).view(3, 1, 1)
+
+
+def sidecar_path_for(img_path):
+    """``<stem>.hybrid.pt`` alongside the image (mirrors the cache builder)."""
+    p = Path(img_path)
+    return p.parent / (p.stem + '.hybrid.pt')
+
+
+def load_hybrid_index(jsonl_path):
+    """``hybrid_staff.jsonl`` -> ``{img basename: row}`` for table rows.
+
+    Provenance log for ``--hybrid-cache`` runs: the training filter
+    itself keys on sidecar existence (below), while the index records
+    which strips the cache builder validated (S, sp, kind, source).
+    """
+    index = {}
+    with open(jsonl_path, encoding='utf-8') as f:
+        for ln in f:
+            if not ln.strip():
+                continue
+            r = json.loads(ln)
+            if not r.get('skip') and isinstance(r.get('table'), dict):
+                index[r['img']] = r
+    return index
+
+
+def filter_hybrid_pairs(pairs):
+    """Keep pairs whose image has a ``.hybrid.pt`` sidecar (T2.4 policy).
+
+    Strips without validated staff tables (marker-transfer skips, ~43%
+    of degraded; clean misses are ~0) are dropped from training —
+    never zero-filled: the model must learn extras as truth, not as
+    sometimes-blank noise. Returns ``(kept, n_drop_clean,
+    n_drop_degraded)``; ``kept`` preserves input order (deterministic).
+    """
+    kept = []
+    dc = dd = 0
+    for p in pairs:
+        if sidecar_path_for(p[0]).exists():
+            kept.append(p)
+        elif '_d' in Path(p[0]).stem.rsplit('-', 1)[-1]:
+            dd += 1
+        else:
+            dc += 1
+    return kept, dc, dd
+
+
+def load_sidecar(img_path, height):
+    """``(rgb, gray, staff)`` float CPU tensors from ``<img>.hybrid.pt``.
+
+    ``rgb`` is ImageNet-standardized ``[3, H, W]`` (identical to
+    :func:`load_image` output); ``gray`` is ``[1, H, W]`` ``/ 255``
+    (HeatNet input convention); ``staff`` is ``[1, H, W]`` ``{0, 1}``
+    (rectified staff-grid channel). Raises when the sidecar height
+    disagrees with the training ``--height``.
+    """
+    blob = torch.load(str(sidecar_path_for(img_path)), map_location='cpu',
+                      weights_only=True)
+    if int(blob['height']) != int(height):
+        raise ValueError('sidecar %s height %s != train height %s'
+                         % (sidecar_path_for(img_path), blob['height'],
+                            height))
+    rgb = standardize_rgb(blob['rgb'].float().div_(255.0))
+    gray = blob['gray'].float().div_(255.0).unsqueeze(0)
+    staff = blob['staff'].float()
+    if staff.dim() == 2:
+        staff = staff.unsqueeze(0)
+    return rgb, gray, staff
+
+
+def encode_targets(batch):
+    """Batch bekern targets with EOS + PAD (shared by both collates)."""
+    ids = [data.encode(data.load_bekern(b)) + [data.EOS_ID]
+           for _, b, _ in batch]
+    n = max(len(x) for x in ids)
+    tgt = torch.full((len(ids), n), data.PAD_ID, dtype=torch.long)
+    for i, x in enumerate(ids):
+        tgt[i, :len(x)] = torch.tensor(x, dtype=torch.long)
+    return tgt
+
+
+def collate_hybrid(batch, height):
+    """Batch rectified sidecar strips: pad widths, pad targets, mask memory.
+
+    Mirrors :func:`collate` exactly (same ``W_max``-to-16 padding, same
+    memory key mask, same targets) but loads RGB/gray/staff from the
+    ``.hybrid.pt`` sidecars instead of ``load_image``. Gray pads with
+    white (1.0, the HeatNet paper value); staff pads with 0. Heat is
+    NOT computed here (single CUDA forward per step in the loop via
+    :func:`assemble_hybrid_batch`). Returns
+    ``(rgb, tgt, key_mask, gray, staff)`` (CPU tensors).
+    """
+    loaded = [load_sidecar(p, height) for p, _, _ in batch]
+    widths = [rgb.shape[2] for rgb, _, _ in loaded]
+    w_max = max(widths)
+    w_pad = (w_max + 15) // 16 * 16
+    if w_pad == min(widths):
+        rgb = torch.stack([r for r, _, _ in loaded])
+        gray = torch.stack([g for _, g, _ in loaded])
+        staff = torch.stack([s for _, _, s in loaded])
+        key_mask = None
+    else:
+        white = WHITE.expand(3, height, w_pad).clone()
+        paper = torch.ones(1, height, w_pad)
+        zero = torch.zeros(1, height, w_pad)
+        rgb, gray, staff = [], [], []
+        for (r, g, s), w in zip(loaded, widths):
+            d = w_pad - w
+            rgb.append(torch.cat([r, white[:, :, :d]], dim=2)
+                       if d else r)
+            gray.append(torch.cat([g, paper[:, :, :d]], dim=2)
+                        if d else g)
+            staff.append(torch.cat([s, zero[:, :, :d]], dim=2)
+                         if d else s)
+        rgb, gray, staff = (torch.stack(rgb), torch.stack(gray),
+                            torch.stack(staff))
+        h_mem = height // 8
+        w_mem = _mem_width_aniso(w_pad)
+        key_mask = torch.ones(len(loaded), h_mem * w_mem, dtype=torch.bool)
+        for i, w in enumerate(widths):
+            valid = _mem_width_aniso(w)
+            pad_cols = torch.arange(w_mem) >= valid
+            key_mask[i] = (pad_cols.unsqueeze(0).expand(h_mem, w_mem)
+                           .reshape(-1))
+    return rgb, encode_targets(batch), key_mask, gray, staff
+
+
+def hybrid_model_input(heat_net, pair, height, device):
+    """Single-pair ``[1, 11, H, W]`` model input for eval/probes (T2.4)."""
+    rgb, _, _, gray, staff = collate_hybrid([pair], height)
+    return assemble_hybrid_batch(heat_net, rgb.to(device),
+                                 gray.to(device), staff.to(device))
+
+
+def assemble_hybrid_batch(heat_net, rgb, gray, staff):
+    """``(B,3,H,W)`` + gray + staff -> ``(B,11,H,W)`` model input.
+
+    One batched HeatNet forward (fp32, no_grad inside
+    :meth:`heat_features.HeatNet.probs`; call OUTSIDE the AMP
+    autocast block) + staff-grid concat. Shapes must already match
+    (padded by :func:`collate_hybrid`).
+    """
+    heat7 = heat_net.probs(gray)
+    return torch.cat([rgb, heat7.to(rgb.device).float(),
+                      staff.to(rgb.device).float()], dim=1)
 
 
 def _mem_width_aniso(w):
@@ -661,6 +819,19 @@ def main():
                          'in_chans = 3 + extra-chans; stem extras are '
                          'zero-init). Recorded in meta.json and enforced '
                          'on --resume.')
+    ap.add_argument('--hybrid-cache', default=None,
+                    help='hybrid rectified-training mode (T2.4): path to '
+                         'hybrid_staff.jsonl. Training pairs are filtered '
+                         'to strips with a <img>.hybrid.pt sidecar '
+                         '(skip-only-degraded policy); RGB comes from the '
+                         'rectified sidecar (not load_image), heat 7-ch '
+                         'from one batched CUDA HeatNet forward per step. '
+                         'Requires --extra-chans 8. Recorded in meta.json '
+                         'and enforced on --resume.')
+    ap.add_argument('--heat-pt', default=heat_features.HEAT_PT_DEFAULT,
+                    help='HeatNet .pt checkpoint for --hybrid-cache '
+                         '(CUDA when available; loaded once, eval mode). '
+                         'Recorded in meta.json and enforced on --resume.')
     args = ap.parse_args()
 
     torch.manual_seed(args.seed)
@@ -672,6 +843,20 @@ def main():
                        include_degraded=not args.no_degraded)
     pairs = filter_pages(pairs, args.pages, args.pages_file)
     assert pairs, 'no training pairs selected'
+    hybrid_index = None
+    if args.hybrid_cache:
+        if args.extra_chans != heat_features.EXTRA_CHANS:
+            sys.exit('refusing: --hybrid-cache requires --extra-chans %d '
+                     '(got %d)' % (heat_features.EXTRA_CHANS,
+                                   args.extra_chans))
+        hybrid_index = load_hybrid_index(args.hybrid_cache)
+        print('hybrid index: %d validated strips in %s'
+              % (len(hybrid_index), args.hybrid_cache))
+        pairs, drop_clean, drop_deg = filter_hybrid_pairs(pairs)
+        print('hybrid filter: kept %d pairs (dropped clean=%d '
+              'degraded=%d without sidecars)'
+              % (len(pairs), drop_clean, drop_deg))
+        assert pairs, 'no training pairs with sidecars selected'
     if args.shuffle:
         random.Random(args.seed).shuffle(pairs)
     print('pairs:', len(pairs))
@@ -700,6 +885,12 @@ def main():
     if args.no_amp:
         print('AMP disabled: full fp32')
     scaler = torch.amp.GradScaler('cuda', enabled=amp)
+    heat_net = None
+    if args.hybrid_cache:
+        heat_net = heat_features.HeatNet(args.heat_pt, device=device)
+        print('HeatNet: %s on %s (%d bytes)'
+              % (args.heat_pt, heat_net.device,
+                 heat_net.param_bytes()), flush=True)
 
     out = Path(args.out)
     out.mkdir(parents=True, exist_ok=True)
@@ -795,8 +986,19 @@ def main():
         # so --resume lands on the identical batch for a given step.
         b0 = ((step - 1) % nb) * B
         batch = pairs[b0:b0 + B]
-        imgs, tgt, key_mask = collate(batch, args.height)
-        imgs, tgt = imgs.to(device), tgt.to(device)
+        if heat_net is None:
+            imgs, tgt, key_mask = collate(batch, args.height)
+            imgs, tgt = imgs.to(device), tgt.to(device)
+        else:
+            # Hybrid: rectified RGB + staff from sidecars, heat from one
+            # batched fp32 HeatNet forward OUTSIDE autocast (probs() is
+            # no_grad; deterministic given weights).
+            rgb, tgt, key_mask, grayb, staffb = collate_hybrid(
+                batch, args.height)
+            tgt = tgt.to(device)
+            imgs = assemble_hybrid_batch(
+                heat_net, rgb.to(device), grayb.to(device),
+                staffb.to(device))
         if key_mask is not None:
             key_mask = key_mask.to(device)
         with torch.amp.autocast('cuda', enabled=amp):
@@ -822,8 +1024,9 @@ def main():
             # eval TER incomparable across steps.
             net.eval()
             with torch.no_grad():
-                eimgs, etgt, _ = collate([pairs[0]], args.height)
-                eimgs = eimgs.to(device)
+                if heat_net is None:
+                    eimgs, etgt, _ = collate([pairs[0]], args.height)
+                    eimgs = eimgs.to(device)
                 # Encoder-collapse guard (epoch 2: mem went constant
                 # across pages while loss kept falling). Two probe
                 # images through encode(): pairwise distance ~0 means
@@ -834,11 +1037,22 @@ def main():
                 # distance still guards the collapse mode (identical mem
                 # for all pages -> ~0). ConvNeXt uses LayerNorm (no batch
                 # interaction), so sequential == batched per page.
-                m0 = net.encode(load_image(
-                    pairs[0][0], args.height).unsqueeze(0).to(device))
-                m1 = net.encode(load_image(
-                    pairs[1 % len(pairs)][0],
-                    args.height).unsqueeze(0).to(device))
+                if heat_net is None:
+                    m0 = net.encode(load_image(
+                        pairs[0][0], args.height).unsqueeze(0).to(device))
+                    m1 = net.encode(load_image(
+                        pairs[1 % len(pairs)][0],
+                        args.height).unsqueeze(0).to(device))
+                else:
+                    ergb, etgt, _, egray, erstaff = collate_hybrid(
+                        [pairs[0]], args.height)
+                    eimgs = assemble_hybrid_batch(
+                        heat_net, ergb.to(device), egray.to(device),
+                        erstaff.to(device))
+                    m0 = net.encode(eimgs)
+                    m1 = net.encode(hybrid_model_input(
+                        heat_net, pairs[1 % len(pairs)], args.height,
+                        device))
                 memd = (m0.mean(dim=1).reshape(-1)
                         - m1.mean(dim=1).reshape(-1)).norm().item()
                 hyp = net.greedy(eimgs, max_len=etgt.shape[1] + 16)
@@ -858,6 +1072,13 @@ def main():
             _std = torch.tensor([0.229, 0.224, 0.225]).view(3, 1, 1)
             _blank = torch.full((3, args.height, args.height), 1.0)
             _blank = _blank.sub_(_mean).div_(_std).unsqueeze(0).to(device)
+            if heat_net is not None:
+                # White page carries no staff lines and no keypoints:
+                # the 8 extra channels are exact zeros.
+                _blank = torch.cat(
+                    [_blank, torch.zeros(1, heat_features.EXTRA_CHANS,
+                                         args.height, args.height,
+                                         device=device)], dim=1)
             _mb = net.encode(_blank)
             blankd = (m0.mean(dim=1).reshape(-1)
                       - _mb.mean(dim=1).reshape(-1)).norm().item()
