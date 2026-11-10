@@ -1135,6 +1135,13 @@ All numbers below are measured on disk, never projected.
   0.614/0.483). Worker dispatched: beam/bar-guard + strict REST mask
   + S_ref grouping (TDD: RED evidence required in report), then v2.4
   launch (sample-p 0.15, seed 1, 20k steps) with step-5000 kill gates.
+- **T3.1 COMPLETE + VERIFIED (2026-11-10):** bekern+ 6 items in;
+  controller re-ran all gates fresh: cargo 66+6 OK, python suite 139
+  OK (EXIT=0), oracle 31/31 mean strict-F1 1.0000 (page-windowed;
+  naive full-file compare gives 0.9802 on 3 multi-page pieces —
+  harness artifact, not code). RULING: accept duration-snap 0.005 vs
+  spec 0.002 (measured triplet jitter 0.00387 exceeds literal spec;
+  0.005 still 3x below half-gap 0.0156, unit-tested).
 - **v2.4 finished (2026-11-10):** step-20000 loss 0.34, TER 0.071,
   blank_diff 0.90, body 0.925. Gate 4 dispatched on ckpt-20000
   (report `probe_report_hybrid_v24.json`) with criterion-2 checks.

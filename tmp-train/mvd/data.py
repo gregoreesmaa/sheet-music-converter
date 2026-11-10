@@ -137,10 +137,34 @@ _SQ_ADD = (
     )]
 )
 
+# bekern+ (lossless MusicXML round-trip), Nov 2026: grace marker, slur
+# endpoints, closed articulation subset, measure dynamics, hairpin wedge
+# events, closing/opening barline styles, plus suite31-attested time
+# signatures (``time-1-16``, ``time-1-32``: grace-only pickup bars).
+# Appended last so every pre-existing id stays put under saved
+# checkpoints; a new token fails loudly in encode() and must be added
+# here deliberately.
+_BEKERNPLUS = (
+    ["grace"]
+    + ["slur-start", "slur-stop", "stacc", "accent", "tenuto", "fermata"]
+    + ["dyn-%s" % d for d in ("pp", "p", "mp", "mf", "f", "ff", "sfz")]
+    + ["hairpin-cresc-start", "hairpin-dim-start", "hairpin-stop"]
+    + ["bar-light-heavy", "bar-repeat-left", "bar-repeat-right",
+       "bar-double"]
+    + ["time-1-16", "time-1-32"]
+)
+assert all(
+    t not in (
+        _STEPS + _OCTAVES + _DURATIONS + _MARKS + _ALTERS + _SYMBOLS
+        + _CLEFS + _KEYS + _TIMES + _TUPLETS + _BAR_REST + _BREVE + _CHORD
+        + _VOICES + _SQ_ADD
+    ) for t in _BEKERNPLUS
+), "bekern+ must be append-only (id stability)"
+
 VOCAB: List[str] = (
     _STEPS + _OCTAVES + _DURATIONS + _MARKS + _ALTERS + _SYMBOLS
     + _CLEFS + _KEYS + _TIMES + _TUPLETS + _BAR_REST + _BREVE + _CHORD
-    + _VOICES + _SQ_ADD
+    + _VOICES + _SQ_ADD + _BEKERNPLUS
 )
 TOKEN_TO_ID: Dict[str, int] = {t: i for i, t in enumerate(VOCAB)}
 

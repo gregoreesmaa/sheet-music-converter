@@ -3,13 +3,20 @@
 //! Inverse of [`to_bekern`](crate::bekern::to_bekern): reconstructs
 //! absolute performed onsets by accumulating written durations per
 //! `voice-N` segment, scaling contributors inside open
-//! `tuplet-start-A-N` spans by N/A. Tie chains merge into one note
-//! (the strict scorer's reference path merges ties, so the hypothesis
-//! must too). `bar-rest` jumps its voice cursor to the bar end. Voice
-//! assignment is exact (markers are normative); a stream with missing
-//! markers degrades to single-segment accumulation, never a crash.
+//! `tuplet-start-A-N` spans by N/A. Mid-stream `clef`/`key`/`time`
+//! tokens, measure dynamics/hairpins, barline variants, `grace` notes
+//! and slur/articulation/fermata modifiers all parse into
+//! [`ScoreInput`](crate::ScoreInput) (notes plus `measure_attrs`).
+//! `bar-rest` jumps its voice cursor to the bar end. Voice assignment
+//! is exact (markers are normative); a stream with missing markers
+//! degrades to single-segment accumulation, never a crash.
+//!
+//! Tie handling differs by consumer (see [`decode_bekern`] vs
+//! [`decode_bekern_unmerged`]): the note-list path merges chains
+//! (its reference adapter merges too), while the MusicXML path
+//! preserves every link (the XML scorer compares tie segments).
 
-use crate::{NoteInput, PartInput, ScoreInput, TimeSig, SCORE_DIVISIONS};
+use crate::{MeasureAttr, NoteInput, PartInput, ScoreInput, TimeSig, SCORE_DIVISIONS};
 
 fn written_dur(token: &str) -> Option<f64> {
     match token {
@@ -36,7 +43,39 @@ fn alter_suffix(alter: i32) -> Result<&'static str, String> {
     }
 }
 
-fn mk_note(pitch: String, onset: f64, dur: f64, voice: u32) -> NoteInput {
+/// Slur + modifier marks carried on one note (shared by the merged
+/// and unmerged decode paths).
+#[derive(Debug, Clone, Default)]
+struct NoteMods {
+    slur_start: bool,
+    slur_stop: bool,
+    articulations: Vec<String>,
+}
+
+impl NoteMods {
+    /// Union of two links' marks (merged tie chains keep every mark).
+    fn union(&self, other: &NoteMods) -> NoteMods {
+        let mut articulations = self.articulations.clone();
+        for a in &other.articulations {
+            if !articulations.contains(a) {
+                articulations.push(a.clone());
+            }
+        }
+        NoteMods {
+            slur_start: self.slur_start || other.slur_start,
+            slur_stop: self.slur_stop || other.slur_stop,
+            articulations,
+        }
+    }
+}
+
+fn mk_note(
+    pitch: String,
+    onset: f64,
+    dur: f64,
+    voice: u32,
+    mods: &NoteMods,
+) -> NoteInput {
     NoteInput {
         pitch: Some(pitch),
         rest: false,
@@ -44,6 +83,92 @@ fn mk_note(pitch: String, onset: f64, dur: f64, voice: u32) -> NoteInput {
         dur,
         voice,
         lyric: None,
+        grace: false,
+        slur_start: mods.slur_start,
+        slur_stop: mods.slur_stop,
+        articulations: mods.articulations.clone(),
+        tie_start: false,
+        tie_stop: false,
+    }
+}
+
+/// Consume one slur/modifier tail mark, if the head token is one.
+fn take_mod(toks: &[&str], i: &mut usize, mods: &mut NoteMods) -> bool {
+    match toks.get(*i).copied() {
+        Some("slur-start") => {
+            mods.slur_start = true;
+            *i += 1;
+            true
+        }
+        Some("slur-stop") => {
+            mods.slur_stop = true;
+            *i += 1;
+            true
+        }
+        Some(s) if ["stacc", "accent", "tenuto", "fermata"].contains(&s) => {
+            if !mods.articulations.iter().any(|a| a == s) {
+                mods.articulations.push(s.to_string());
+            }
+            *i += 1;
+            true
+        }
+        _ => false,
+    }
+}
+
+/// Consume a pitched note's tail: slur/modifier and tie marks in any
+/// interleave (encoder order is slurs, modifiers, then ties).
+fn take_tail(
+    toks: &[&str],
+    i: &mut usize,
+    mods: &mut NoteMods,
+    tie_start: &mut bool,
+    tie_stop: &mut bool,
+) {
+    loop {
+        if take_mod(toks, i, mods) {
+            continue;
+        }
+        match toks.get(*i).copied() {
+            Some("tie-start") => {
+                *tie_start = true;
+                *i += 1;
+            }
+            Some("tie-stop") => {
+                *tie_stop = true;
+                *i += 1;
+            }
+            _ => break,
+        }
+    }
+}
+
+/// Consume a rest's tail: slur/modifier marks only (a tie mark ends
+/// the tail and errors downstream as an unexpected token).
+fn take_tail_rest(toks: &[&str], i: &mut usize, mods: &mut NoteMods) {
+    while take_mod(toks, i, mods) {}
+}
+
+/// Mutable `measure_attrs` slot for one 1-based measure (created on
+/// first use; callers sort by measure at the end).
+fn attr_for(attrs: &mut Vec<MeasureAttr>, measure_1based: u32) -> &mut MeasureAttr {
+    if let Some(i) = attrs.iter().position(|a| a.measure == measure_1based) {
+        return &mut attrs[i];
+    }
+    attrs.push(MeasureAttr {
+        measure: measure_1based,
+        ..Default::default()
+    });
+    attrs.last_mut().expect("just pushed")
+}
+
+/// Closing-barline short style for a `bar-*` variant token.
+fn barline_right_of(t: &str) -> Option<&'static str> {
+    match t {
+        "bar-light-heavy" => Some("light-heavy"),
+        "bar-repeat-right" => Some("repeat-right"),
+        "bar-double" => Some("double"),
+        _ => None,
     }
 }
 
@@ -74,7 +199,10 @@ fn mk_note(pitch: String, onset: f64, dur: f64, voice: u32) -> NoteInput {
 /// fallback are deterministic.
 #[allow(clippy::too_many_arguments)]
 fn tie_note(
-    pending: &mut std::collections::BTreeMap<(char, i32, i32), Vec<(usize, f64, f64)>>,
+    pending: &mut std::collections::BTreeMap<
+        (char, i32, i32),
+        Vec<(usize, f64, f64, NoteMods)>,
+    >,
     key: (char, i32, i32),
     pitch: String,
     onset: f64,
@@ -83,6 +211,7 @@ fn tie_note(
     seg: usize,
     tie_start: bool,
     tie_stop: bool,
+    mods: &NoteMods,
 ) -> Option<NoteInput> {
     if tie_stop {
         // Move the stack out so the merge below never holds a borrow
@@ -90,7 +219,7 @@ fn tie_note(
         let mut stack = pending.remove(&key).unwrap_or_default();
         let i = stack
             .iter()
-            .rposition(|(s, _, _)| *s == seg)
+            .rposition(|(s, _, _, _)| *s == seg)
             .or(if stack.len() == 1 {
                 Some(0)
             } else if stack.len() > 1 {
@@ -103,20 +232,24 @@ fn tie_note(
             });
         match i {
             Some(i) => {
-                let (_, o, acc) = stack.remove(i);
+                let (_, o, acc, head_mods) = stack.remove(i);
                 if !stack.is_empty() {
                     pending.insert(key, stack);
                 }
                 let total = acc + performed;
+                let merged = head_mods.union(mods);
                 if tie_start {
-                    pending.entry(key).or_default().push((seg, o, total));
+                    pending
+                        .entry(key)
+                        .or_default()
+                        .push((seg, o, total, merged));
                     return None;
                 }
-                return Some(mk_note(pitch, o, total, voice));
+                return Some(mk_note(pitch, o, total, voice, &merged));
             }
             None => {
                 debug_assert!(stack.is_empty());
-                return Some(mk_note(pitch, onset, performed, voice));
+                return Some(mk_note(pitch, onset, performed, voice, mods));
             }
         }
     }
@@ -125,20 +258,46 @@ fn tie_note(
         // entry supersedes it (mirrors the oracle dropping the old
         // head); a start on a fresh segment opens a parallel chain.
         let mut stack = pending.remove(&key).unwrap_or_default();
-        stack.retain(|(s, _, _)| *s != seg);
-        stack.push((seg, onset, performed));
+        stack.retain(|(s, _, _, _)| *s != seg);
+        stack.push((seg, onset, performed, mods.clone()));
         pending.insert(key, stack);
         return None;
     }
-    Some(mk_note(pitch, onset, performed, voice))
+    Some(mk_note(pitch, onset, performed, voice, mods))
 }
 
-/// Decode a bekern page to a single-part [`ScoreInput`].
+/// Decode a bekern page to a single-part [`ScoreInput`], merging tie
+/// chains into single notes (link-faithful input stays link-faithful:
+/// each chain keeps every link's slur/modifier marks by union).
+///
+/// This is the MVD note-list path: its reference adapter
+/// ([`score_input_from_musicxml`](crate::musicxml_import::score_input_from_musicxml))
+/// merges ties too, so both sides agree (grace notes are dropped on
+/// both sides as well). For link-faithful MusicXML output — the
+/// strict-xml oracle compares tie segments — use
+/// [`decode_bekern_unmerged`].
 ///
 /// Voice assignment follows the normative `voice-N` markers (appearance
 /// order per measure); a stream with missing markers degrades to
 /// single-segment accumulation.
 pub fn decode_bekern(tokens: &str) -> Result<ScoreInput, String> {
+    decode_inner(tokens, true)
+}
+
+/// Decode a bekern page to a single-part [`ScoreInput`] preserving
+/// every tie link as its own note (with `tie_start`/`tie_stop` flags
+/// for the renderer). Grace notes are kept (zero-width, display
+/// duration only). Used by `bekern2musicxml`, whose strict-xml oracle
+/// compares tie segments rather than merged notes.
+pub fn decode_bekern_unmerged(tokens: &str) -> Result<ScoreInput, String> {
+    decode_inner(tokens, false)
+}
+
+/// Shared decode core: `merge_ties` selects the note-list semantics
+/// ([`decode_bekern`]) vs the notation-faithful semantics
+/// ([`decode_bekern_unmerged`]). Token parsing, cursors, spans,
+/// measure attributes and error behavior are identical.
+fn decode_inner(tokens: &str, merge_ties: bool) -> Result<ScoreInput, String> {
     let toks: Vec<&str> = tokens.split_whitespace().collect();
     let mut key_fifths = 0i32;
     let mut time = TimeSig {
@@ -177,9 +336,9 @@ pub fn decode_bekern(tokens: &str) -> Result<ScoreInput, String> {
             break;
         }
     }
-    let barlen = time.beats as f64 * 4.0 / time.beat_type.max(1) as f64;
 
     let mut notes: Vec<NoteInput> = Vec::new();
+    let mut measure_attrs: Vec<MeasureAttr> = Vec::new();
     let mut measure = 0u32;
     // Per-measure voice cursors (offsets within the measure); segment 0
     // is created lazily by the first event.
@@ -198,43 +357,171 @@ pub fn decode_bekern(tokens: &str) -> Result<ScoreInput, String> {
     // the drain — latent, no behavior change.
     let mut spans: Vec<Vec<(u32, u32)>> = vec![Vec::new()];
     let mut pending_spans: Vec<(u32, u32)> = Vec::new();
-    // Open tie chain: ((step, octave, alter), onset, dur_acc).
-    let mut pending_tie: std::collections::BTreeMap<(char, i32, i32), Vec<(usize, f64, f64)>> =
-        std::collections::BTreeMap::new();
+    // Open tie chain: ((step, octave, alter), seg, onset, dur_acc,
+    // marks). Only used when `merge_ties` is set.
+    let mut pending_tie: std::collections::BTreeMap<
+        (char, i32, i32),
+        Vec<(usize, f64, f64, NoteMods)>,
+    > = std::collections::BTreeMap::new();
+    // Grace state: `grace_pending` is set by a `grace` marker and
+    // consumed by the next duration token; `grace_run` marks chord
+    // tones inheriting their root's grace.
+    let mut grace_pending = false;
+    let mut grace_run = false;
+    // Whether any note or rest has been placed: mid-stream headers
+    // before the first event are effectively leading headers.
+    let mut seen_event = false;
 
     let scale_of = |spans: &[Vec<(u32, u32)>], s: usize| -> f64 {
         spans[s]
             .iter()
             .fold(1.0, |acc, &(a, n)| acc * n as f64 / a as f64)
     };
-    let emit = |notes: &mut Vec<NoteInput>,
-                pitch: Option<String>,
-                rest: bool,
-                onset: f64,
-                dur: f64,
-                voice: u32| {
+    let push_rest = |notes: &mut Vec<NoteInput>,
+                     onset: f64,
+                     dur: f64,
+                     voice: u32,
+                     mods: &NoteMods,
+                     grace: bool| {
         notes.push(NoteInput {
-            pitch,
-            rest,
+            pitch: None,
+            rest: true,
             onset,
             dur,
             voice,
             lyric: None,
+            grace,
+            slur_start: mods.slur_start,
+            slur_stop: mods.slur_stop,
+            articulations: mods.articulations.clone(),
+            tie_start: false,
+            tie_stop: false,
         });
     };
 
+    let mut barlen = time.beats as f64 * 4.0 / time.beat_type.max(1) as f64;
     while i < toks.len() {
         let t = toks[i];
-        if t == "bar" {
+        if t == "bar" || barline_right_of(t).is_some() {
+            if grace_pending {
+                return Err(format!("dangling grace marker in measure {measure}"));
+            }
+            if let Some(style) = barline_right_of(t) {
+                attr_for(&mut measure_attrs, measure + 1).barline_right =
+                    Some(style.to_string());
+            }
             measure += 1;
             voices = vec![0.0];
             seg = 0;
             last_onset = vec![None];
             spans = vec![Vec::new()];
+            grace_run = false;
             // Pending starts survive the bar: the encoder emits them
             // immediately before their member event, so a start is only
             // ever separated from its event by whole-bar rests, which
             // carry no scale.
+            i += 1;
+            continue;
+        }
+        if t == "bar-repeat-left" {
+            attr_for(&mut measure_attrs, measure + 1).barline_left =
+                Some("repeat-left".to_string());
+            i += 1;
+            continue;
+        }
+        if t == "grace" {
+            if grace_pending {
+                return Err(format!("double grace marker in measure {measure}"));
+            }
+            grace_pending = true;
+            i += 1;
+            continue;
+        }
+        if let Some(body) = t.strip_prefix("clef-") {
+            let mut parts = body.split('-');
+            let sign = parts
+                .next()
+                .and_then(|s| s.chars().next())
+                .ok_or_else(|| format!("bad clef token {t:?}"))?;
+            let line: u32 = parts
+                .next()
+                .and_then(|s| s.parse().ok())
+                .ok_or_else(|| format!("bad clef token {t:?}"))?;
+            if !seen_event && measure == 0 {
+                // Effectively leading: the renderer always opens on
+                // G/2, so there is no score-level clef to update.
+            } else {
+                let a = attr_for(&mut measure_attrs, measure + 1);
+                a.clef_sign = Some(sign);
+                a.clef_line = Some(line);
+            }
+            i += 1;
+            continue;
+        }
+        if let Some(rest) = t.strip_prefix("key") {
+            let fifths = rest
+                .parse::<i32>()
+                .map_err(|_| format!("bad key token {t:?}"))?;
+            if !seen_event && measure == 0 {
+                key_fifths = fifths;
+            } else {
+                attr_for(&mut measure_attrs, measure + 1).key_fifths = Some(fifths);
+            }
+            i += 1;
+            continue;
+        }
+        if let Some(rest) = t.strip_prefix("time-") {
+            let mut parts = rest.split('-');
+            let beats: u32 = parts
+                .next()
+                .and_then(|s| s.parse().ok())
+                .ok_or_else(|| format!("bad time token {t:?}"))?;
+            let beat_type: u32 = parts
+                .next()
+                .and_then(|s| s.parse().ok())
+                .ok_or_else(|| format!("bad time token {t:?}"))?;
+            if beats == 0 || beat_type == 0 {
+                return Err(format!("bad time token {t:?}"));
+            }
+            if !seen_event && measure == 0 {
+                // Effectively leading (headerless stream): the onset
+                // grid follows it.
+                time = TimeSig { beats, beat_type };
+                barlen = beats as f64 * 4.0 / beat_type.max(1) as f64;
+            } else {
+                attr_for(&mut measure_attrs, measure + 1).time =
+                    Some(TimeSig { beats, beat_type });
+            }
+            i += 1;
+            continue;
+        }
+        if let Some(short) = t.strip_prefix("dyn-") {
+            match short {
+                "pp" | "p" | "mp" | "mf" | "f" | "ff" | "sfz" => {
+                    attr_for(&mut measure_attrs, measure + 1).dynamic =
+                        Some(short.to_string());
+                }
+                _ => return Err(format!("unexpected token {t:?} in measure {measure}")),
+            }
+            i += 1;
+            continue;
+        }
+        if let Some(short) = t.strip_prefix("hairpin-") {
+            match short {
+                "cresc-start" => {
+                    attr_for(&mut measure_attrs, measure + 1).hairpin =
+                        Some("cresc".to_string())
+                }
+                "dim-start" => {
+                    attr_for(&mut measure_attrs, measure + 1).hairpin =
+                        Some("dim".to_string())
+                }
+                "stop" => {
+                    attr_for(&mut measure_attrs, measure + 1).hairpin =
+                        Some("stop".to_string())
+                }
+                _ => return Err(format!("unexpected token {t:?} in measure {measure}")),
+            }
             i += 1;
             continue;
         }
@@ -278,12 +565,26 @@ pub fn decode_bekern(tokens: &str) -> Result<ScoreInput, String> {
             i += 1;
             continue;
         }
-        // Note or rest event: [chord] (dur | rest [dur]) ...
+        // Note or rest event: [grace] [chord] (dur | rest [dur]) ...
         let mut chord = false;
         if t == "chord" {
+            if grace_pending {
+                return Err(format!("grace without duration in measure {measure}"));
+            }
             chord = true;
             i += 1;
         }
+        seen_event = true;
+        // Event-level grace: the `grace` marker is consumed by the
+        // duration token (chord tones inherit the run's grace).
+        let is_grace = if chord {
+            grace_run
+        } else {
+            let g = grace_pending;
+            grace_pending = false;
+            grace_run = g;
+            g
+        };
         let t = toks
             .get(i)
             .ok_or_else(|| format!("dangling chord marker in measure {measure}"))?;
@@ -294,10 +595,20 @@ pub fn decode_bekern(tokens: &str) -> Result<ScoreInput, String> {
             i += 1;
             (true, w)
         } else if *t == "bar-rest" {
+            if is_grace {
+                return Err(format!("grace on bar-rest in measure {measure}"));
+            }
             // Whole-bar rest: emit with full-bar duration (unscored),
             // jump this voice to the bar end.
             let onset = measure as f64 * barlen + voices[seg];
-            emit(&mut notes, None, true, onset, barlen, seg as u32 + 1);
+            push_rest(
+                &mut notes,
+                onset,
+                barlen,
+                seg as u32 + 1,
+                &NoteMods::default(),
+                false,
+            );
             voices[seg] = barlen;
             last_onset[seg] = None;
             spans[seg].extend(pending_spans.drain(..));
@@ -331,11 +642,20 @@ pub fn decode_bekern(tokens: &str) -> Result<ScoreInput, String> {
         } else {
             (None, None)
         };
-        // Encoder order: step octave [alter] [dots] [tie-start]
-        // [tie-stop]; plain rests: `rest` duration [dots].
+        // Encoder order: step octave [alter] [dots] [slur-start]
+        // [slur-stop] [modifiers] [tie-start] [tie-stop]; plain rests:
+        // `rest` duration [dots] [modifiers]. The loops below accept any
+        // interleave a generator might emit (the grammar mask agrees).
         let mut alter = 0i32;
         if pitched {
-            if let Some(a) = toks.get(i).filter(|s| s.starts_with('a')) {
+            // Alter tokens (`a-1`, `a1`, …) share their leading `a`
+            // with the `accent` modifier: only consume the token here
+            // when the suffix parses as an accidental offset, so a
+            // following modifier falls through to the tail loop.
+            if let Some(a) = toks
+                .get(i)
+                .filter(|s| s.starts_with('a') && s[1..].parse::<i32>().is_ok())
+            {
                 alter = a[1..]
                     .parse()
                     .map_err(|_| format!("bad alter token {a:?} in measure {measure}"))?;
@@ -348,16 +668,13 @@ pub fn decode_bekern(tokens: &str) -> Result<ScoreInput, String> {
             i += 1;
         }
         let mut dur_written = written * (2.0 - 2f64.powi(-(dots as i32)));
+        // Slur/modifier marks and tie marks in any interleave (encoder
+        // order is slurs, modifiers, then ties; the loop agrees with
+        // the grammar mask, which admits the same set).
+        let mut mods = NoteMods::default();
         let mut tie_start = false;
         let mut tie_stop = false;
-        if toks.get(i) == Some(&"tie-start") {
-            tie_start = true;
-            i += 1;
-        }
-        if toks.get(i) == Some(&"tie-stop") {
-            tie_stop = true;
-            i += 1;
-        }
+        take_tail(&toks, &mut i, &mut mods, &mut tie_start, &mut tie_stop);
         if !pitched {
             // Plain-rest duration token follows the `rest` marker.
             let d = toks
@@ -371,6 +688,9 @@ pub fn decode_bekern(tokens: &str) -> Result<ScoreInput, String> {
                 i += 1;
             }
             dur_written *= 2.0 - 2f64.powi(-(dots as i32));
+            // Rests take no ties (a tie mark here ends the tail and
+            // errors as an unexpected bound token, like the encoder).
+            take_tail_rest(&toks, &mut i, &mut mods);
         }
         // Pending spans open on this event's segment (`voice-N`
         // precedes it in the stream, so `seg` is already current).
@@ -388,17 +708,33 @@ pub fn decode_bekern(tokens: &str) -> Result<ScoreInput, String> {
                 octave.unwrap_or(4)
             );
             let key = (step.unwrap(), octave.unwrap_or(4), alter);
-            if let Some(note) = tie_note(
-                &mut pending_tie,
-                key,
-                pitch,
-                onset,
-                performed,
-                seg as u32 + 1,
-                seg,
-                tie_start,
-                tie_stop,
-            ) {
+            if merge_ties {
+                // Merged path drops grace (the reference adapter has
+                // none); the onset is still recorded for chord runs.
+                if !is_grace {
+                    if let Some(note) = tie_note(
+                        &mut pending_tie,
+                        key,
+                        pitch,
+                        onset,
+                        performed,
+                        seg as u32 + 1,
+                        seg,
+                        tie_start,
+                        tie_stop,
+                        &mods,
+                    ) {
+                        notes.push(note);
+                    }
+                }
+            } else {
+                let mut note = mk_note(pitch, onset, performed, seg as u32 + 1, &mods);
+                note.tie_start = tie_start;
+                note.tie_stop = tie_stop;
+                if is_grace {
+                    note.grace = true;
+                    note.dur = dur_written;
+                }
                 notes.push(note);
             }
             // Chord tones never advance the cursor.
@@ -412,35 +748,76 @@ pub fn decode_bekern(tokens: &str) -> Result<ScoreInput, String> {
                     octave.unwrap_or(4)
                 );
                 let key = (step.unwrap(), octave.unwrap_or(4), alter);
-                if let Some(note) = tie_note(
-                    &mut pending_tie,
-                    key,
-                    pitch,
-                    onset,
-                    performed,
-                    seg as u32 + 1,
-                    seg,
-                    tie_start,
-                    tie_stop,
-                ) {
+                if merge_ties {
+                    // Merged path drops grace (the reference adapter
+                    // has none); the onset is recorded like the
+                    // scorer so following chord tones still resolve.
+                    if is_grace {
+                        last_onset[seg] = Some(onset);
+                    } else {
+                        if let Some(note) = tie_note(
+                            &mut pending_tie,
+                            key,
+                            pitch,
+                            onset,
+                            performed,
+                            seg as u32 + 1,
+                            seg,
+                            tie_start,
+                            tie_stop,
+                            &mods,
+                        ) {
+                            notes.push(note);
+                        }
+                        last_onset[seg] = Some(onset);
+                    }
+                } else {
+                    let mut note = mk_note(pitch, onset, performed, seg as u32 + 1, &mods);
+                    note.tie_start = tie_start;
+                    note.tie_stop = tie_stop;
+                    if is_grace {
+                        note.grace = true;
+                        note.dur = dur_written;
+                    }
                     notes.push(note);
+                    last_onset[seg] = Some(onset);
                 }
+            } else if merge_ties && is_grace {
+                // Dropped like pitched grace; the scorer records the
+                // onset all the same.
                 last_onset[seg] = Some(onset);
             } else {
-                emit(&mut notes, None, true, onset, performed, seg as u32 + 1);
-                last_onset[seg] = None;
+                push_rest(
+                    &mut notes,
+                    onset,
+                    if is_grace { dur_written } else { performed },
+                    seg as u32 + 1,
+                    &mods,
+                    is_grace,
+                );
+                last_onset[seg] = if is_grace { Some(onset) } else { None };
             }
-            voices[seg] += performed;
+            // Grace notes steal no time: the cursor holds.
+            if !is_grace {
+                voices[seg] += performed;
+            }
         }
+    }
+    if grace_pending {
+        return Err("dangling grace marker at end of stream".to_string());
     }
     // Page-cut tie starts never see their stop: flush deterministically
-    // (BTreeMap pitch order, oldest-first within each stack).
+    // (BTreeMap pitch order, oldest-first within each stack), keeping
+    // each link's own voice (a hardcoded voice-1 flush used to shove
+    // them into another voice's span and drop real notes on overlap).
     for ((s, o, a), stack) in pending_tie {
-        for (_, onset, acc) in stack {
+        for (fseg, onset, acc, fmods) in stack {
             let pitch = format!("{s}{}{}", alter_suffix(a)?, o);
-            emit(&mut notes, Some(pitch), false, onset, acc, 1);
+            let note = mk_note(pitch, onset, acc, fseg as u32 + 1, &fmods);
+            notes.push(note);
         }
     }
+    measure_attrs.sort_by_key(|a| a.measure);
     Ok(ScoreInput {
         title: None,
         composer: None,
@@ -453,6 +830,7 @@ pub fn decode_bekern(tokens: &str) -> Result<ScoreInput, String> {
         }],
         notes: Vec::new(),
         part_name: None,
+        measure_attrs,
     })
 }
 
@@ -1681,5 +2059,233 @@ mod tests {
         assert!(approx(notes[2].onset, 0.0));
         assert_eq!(notes[2].voice, 2);
         assert_eq!(notes[2].pitch.as_deref(), Some("D4"));
+    }
+
+    #[test]
+    fn unmerged_decode_preserves_tie_links() {
+        // Same stream, both semantics: merged collapses the chain
+        // (note-list path), unmerged keeps every link with its flags
+        // (notation path for the strict-xml oracle).
+        use super::decode_bekern_unmerged;
+        let toks = "clef-G-2 key+0 time-4-4 voice-1 \
+                    quarter C 4 tie-start bar quarter C 4 tie-stop bar";
+        let merged = decode_bekern(toks).unwrap();
+        assert_eq!(merged.parts[0].notes.len(), 1);
+        assert!(approx(merged.parts[0].notes[0].dur, 2.0));
+        let unmerged = decode_bekern_unmerged(toks).unwrap();
+        let notes = &unmerged.parts[0].notes;
+        assert_eq!(notes.len(), 2);
+        assert!(approx(notes[0].onset, 0.0));
+        assert!(approx(notes[0].dur, 1.0));
+        assert!(notes[0].tie_start && !notes[0].tie_stop);
+        assert!(approx(notes[1].onset, 4.0));
+        assert!(approx(notes[1].dur, 1.0));
+        assert!(notes[1].tie_stop && !notes[1].tie_start);
+    }
+
+    #[test]
+    fn unmerged_decode_keeps_grace_zero_width() {
+        // A grace eighth steals no time: the following quarter keeps
+        // the grace's onset, and the grace carries its display
+        // duration. The merged path drops grace (its reference has
+        // none) but still records the onset for chord runs.
+        use super::decode_bekern_unmerged;
+        let toks = "clef-G-2 key+0 time-4-4 voice-1 \
+                    grace eighth E 5 quarter C 5 chord quarter G 4 bar";
+        let unmerged = decode_bekern_unmerged(toks).unwrap();
+        let notes = &unmerged.parts[0].notes;
+        assert_eq!(notes.len(), 3);
+        assert!(notes[0].grace);
+        assert_eq!(notes[0].pitch.as_deref(), Some("E5"));
+        assert!(approx(notes[0].dur, 0.5));
+        assert!(approx(notes[1].onset, notes[0].onset));
+        assert!(!notes[1].grace);
+        // The chord tone inherits the root's non-grace run.
+        assert!(!notes[2].grace);
+        assert!(approx(notes[2].onset, notes[1].onset));
+        let merged = decode_bekern(toks).unwrap();
+        // Grace dropped; quarter + chord tone remain.
+        assert_eq!(merged.parts[0].notes.len(), 2);
+        assert!(!merged.parts[0].notes[0].grace);
+    }
+
+    /// Synthetic bekern+ score: non-dyadic divisions with a jittered
+    /// triplet member (tick quantum), a grace note, slurs, a staccato,
+    /// a rest fermata, dynamics, hairpins, a double bar, a final bar,
+    /// and a mid-score key/time/clef change. Exercises the full
+    /// MusicXML -> bekern+ -> decode -> MusicXML path.
+    const PLUS_XML: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
+<score-partwise version="3.1">
+  <part-list><score-part id="P1"><part-name>Solo</part-name></score-part></part-list>
+  <part id="P1">
+    <measure number="1">
+      <attributes><divisions>10080</divisions><key><fifths>0</fifths></key><time><beats>4</beats><beat-type>4</beat-type></time><clef><sign>G</sign><line>2</line></clef></attributes>
+      <note><pitch><step>C</step><octave>4</octave></pitch><duration>10080</duration><voice>1</voice><type>quarter</type></note>
+      <note><grace/><pitch><step>D</step><octave>5</octave></pitch><voice>1</voice><type>eighth</type></note>
+      <note><pitch><step>E</step><octave>4</octave></pitch><duration>10080</duration><voice>1</voice><type>quarter</type><notations><slur type="start" number="1"/><articulations><staccato/></articulations></notations></note>
+      <note><pitch><step>F</step><octave>4</octave></pitch><duration>10080</duration><voice>1</voice><type>quarter</type><tie type="start"/><notations><slur type="stop" number="1"/></notations></note>
+      <direction placement="below"><direction-type><dynamics><f/></dynamics></direction-type></direction>
+      <direction placement="below"><direction-type><wedge type="crescendo"/></direction-type></direction>
+    </measure>
+    <measure number="2">
+      <attributes><key><fifths>2</fifths></key><time><beats>3</beats><beat-type>4</beat-type></time><clef><sign>F</sign><line>4</line></clef></attributes>
+      <note><pitch><step>F</step><octave>4</octave></pitch><duration>6720</duration><voice>1</voice><type>quarter</type><time-modification><actual-notes>3</actual-notes><normal-notes>2</normal-notes></time-modification><tie type="stop"/><notations><tuplet type="start" number="1" bracket="yes"/></notations></note>
+      <note><pitch><step>F</step><octave>4</octave></pitch><duration>6710</duration><voice>1</voice><type>quarter</type><time-modification><actual-notes>3</actual-notes><normal-notes>2</normal-notes></time-modification></note>
+      <note><pitch><step>F</step><octave>4</octave></pitch><duration>6730</duration><voice>1</voice><type>quarter</type><time-modification><actual-notes>3</actual-notes><normal-notes>2</normal-notes></time-modification><notations><tuplet type="stop" number="1"/></notations></note>
+      <barline location="right"><bar-style>light-light</bar-style></barline>
+    </measure>
+    <measure number="3">
+      <note><pitch><step>A</step><octave>3</octave></pitch><duration>20160</duration><voice>1</voice><type>half</type></note>
+      <note><rest/><duration>10080</duration><voice>1</voice><type>quarter</type><notations><fermata/></notations></note>
+      <direction placement="below"><direction-type><wedge type="stop"/></direction-type></direction>
+      <barline location="right"><bar-style>light-heavy</bar-style></barline>
+    </measure>
+  </part>
+</score-partwise>"#;
+
+    /// Scorer-style comparison: exact measure + MIDI, tolerant onset +
+    /// duration (tick-quantum jitter never exceeds a few 10^-3 beats).
+    fn events_keyed(
+        xml: &str,
+    ) -> Vec<(u32, f64, i32, f64)> {
+        use super::super::musicxml_import::score_events;
+        score_events(xml)
+            .unwrap()
+            .into_iter()
+            .map(|e| (e.measure, e.onset, e.midi, e.dur))
+            .collect()
+    }
+
+    fn assert_events_close(got: &[(u32, f64, i32, f64)], want: &[(u32, f64, i32, f64)]) {
+        assert_eq!(got.len(), want.len(), "event count: {got:?} vs {want:?}");
+        for (g, w) in got.iter().zip(want.iter()) {
+            assert_eq!(g.0, w.0, "measure for {g:?} vs {w:?}");
+            assert!((g.1 - w.1).abs() < 0.01, "onset for {g:?} vs {w:?}");
+            assert_eq!(g.2, w.2, "midi for {g:?} vs {w:?}");
+            assert!((g.3 - w.3).abs() < 0.01, "dur for {g:?} vs {w:?}");
+        }
+    }
+
+    #[test]
+    fn bekern_plus_marks_round_trip() {
+        // MusicXML -> bekern+ -> unmerged decode -> MusicXML preserves
+        // every pitched event (grace included) and re-renders every
+        // mark the fixture carries.
+        use super::super::bekern::to_bekern;
+        use super::super::musicxml_import::{bekern_events, staff_headers};
+        use super::super::{parse_score, to_musicxml, LossTable};
+        use super::decode_bekern_unmerged;
+        let headers = staff_headers(PLUS_XML).unwrap();
+        let events = bekern_events(PLUS_XML).unwrap();
+        let (toks, graces) = to_bekern(&events, &headers).unwrap();
+        assert_eq!(graces, 0, "only grace rests skip; the fixture has none");
+        let joined = toks.join(" ");
+        for mark in [
+            "grace eighth D 5",
+            "slur-start",
+            "slur-stop",
+            "stacc",
+            "fermata",
+            "dyn-f",
+            "hairpin-cresc-start",
+            "hairpin-stop",
+            "bar-double",
+            "bar-light-heavy",
+            "clef-F-4",
+            "key+2",
+            "time-3-4",
+            "tie-start",
+            "tie-stop",
+            "tuplet-start-3-2",
+            "tuplet-stop",
+        ] {
+            assert!(
+                joined.contains(mark),
+                "token stream carries {mark}: {joined}"
+            );
+        }
+        let input = decode_bekern_unmerged(&joined).unwrap();
+        // Mid-stream state lands on the right measures.
+        let at = |m: u32| input.measure_attrs.iter().find(|a| a.measure == m);
+        assert_eq!(at(2).and_then(|a| a.key_fifths), Some(2));
+        assert_eq!(
+            at(2).and_then(|a| a.time),
+            Some(super::super::TimeSig { beats: 3, beat_type: 4 })
+        );
+        assert_eq!(at(2).and_then(|a| a.clef_sign), Some('F'));
+        assert_eq!(at(2).and_then(|a| a.clef_line), Some(4));
+        assert_eq!(at(1).and_then(|a| a.dynamic.as_deref()), Some("f"));
+        assert_eq!(at(1).and_then(|a| a.hairpin.as_deref()), Some("cresc"));
+        assert_eq!(at(2).and_then(|a| a.barline_right.as_deref()), Some("double"));
+        assert_eq!(at(3).and_then(|a| a.hairpin.as_deref()), Some("stop"));
+        assert_eq!(
+            at(3).and_then(|a| a.barline_right.as_deref()),
+            Some("light-heavy")
+        );
+        let (score, mut losses) = parse_score(&input).unwrap();
+        assert!(losses.entries.is_empty(), "unexpected losses: {losses:?}");
+        let hyp = to_musicxml(&score, &mut LossTable::default());
+        for frag in [
+            "<grace/>",
+            "<slur type=\"start\"",
+            "<slur type=\"stop\"",
+            "<staccato/>",
+            "<fermata/>",
+            "<dynamics><f/></dynamics>",
+            "<wedge type=\"crescendo\"/>",
+            "<wedge type=\"stop\"/>",
+            "<bar-style>light-light</bar-style>",
+            "<bar-style>light-heavy</bar-style>",
+            "<time><beats>3</beats><beat-type>4</beat-type></time>",
+            "<key><fifths>2</fifths></key>",
+            "<clef><sign>F</sign><line>4</line></clef>",
+            "<tie type=\"start\"/>",
+            "<tie type=\"stop\"/>",
+        ] {
+            assert!(hyp.contains(frag), "rendered MusicXML carries {frag}");
+        }
+        assert_events_close(&events_keyed(&hyp), &events_keyed(PLUS_XML));
+    }
+
+    #[test]
+    fn pickup_measure_has_no_trailing_padding() {
+        // An anacrusis must not force trailing padding rests: the token
+        // stream carries no `bar-rest` for the short measure, and the
+        // next measure still lands on the grid.
+        use super::super::bekern::to_bekern;
+        use super::super::musicxml_import::{bekern_events, staff_headers};
+        use super::super::{parse_score, to_musicxml, LossTable};
+        use super::decode_bekern_unmerged;
+        let xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<score-partwise version="3.1">
+  <part-list><score-part id="P1"><part-name>Solo</part-name></score-part></part-list>
+  <part id="P1">
+    <measure number="1">
+      <attributes><divisions>480</divisions><key><fifths>0</fifths></key><time><beats>4</beats><beat-type>4</beat-type></time><clef><sign>G</sign><line>2</line></clef></attributes>
+      <note><pitch><step>C</step><octave>4</octave></pitch><duration>480</duration><voice>1</voice><type>quarter</type></note>
+    </measure>
+    <measure number="2">
+      <note><pitch><step>D</step><octave>4</octave></pitch><duration>960</duration><voice>1</voice><type>half</type></note>
+      <note><pitch><step>E</step><octave>4</octave></pitch><duration>960</duration><voice>1</voice><type>half</type></note>
+    </measure>
+  </part>
+</score-partwise>"#;
+        let headers = staff_headers(xml).unwrap();
+        let events = bekern_events(xml).unwrap();
+        let (toks, _) = to_bekern(&events, &headers).unwrap();
+        assert!(
+            !toks.iter().any(|t| t == "bar-rest"),
+            "no padding rests forced: {toks:?}"
+        );
+        let input = decode_bekern_unmerged(&toks.join(" ")).unwrap();
+        let d4 = input.parts[0]
+            .notes
+            .iter()
+            .find(|n| n.pitch.as_deref() == Some("D4"))
+            .expect("D4 decodes");
+        assert!(approx(d4.onset, 4.0), "measure 2 lands on the grid");
+        let (score, _) = parse_score(&input).unwrap();
+        let hyp = to_musicxml(&score, &mut LossTable::default());
+        assert_events_close(&events_keyed(&hyp), &events_keyed(xml));
     }
 }

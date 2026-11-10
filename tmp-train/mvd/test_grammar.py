@@ -410,6 +410,142 @@ class StrictMaskParityTest(unittest.TestCase):
                               'prefix ...%r' % (data.VOCAB[i], prefix[-3:]))
 
 
+class BekernPlusMaskTest(unittest.TestCase):
+    """T3.1 item 5: prefix states for the expanded bekern+ token list.
+
+    Grace, slur/articulation/fermata modifiers, measure dynamics,
+    hairpins, barline variants and mid-stream clef/key/time all walk
+    strict and lax; strict masks stay consistent with step().
+    """
+
+    PLUS = ('clef-G-2 key+0 time-4-4 voice-1 quarter C 4 grace eighth D 5 '
+            'quarter E 4 slur-start stacc quarter F 4 slur-stop tie-start '
+            'bar clef-F-4 key+2 time-3-4 dyn-f hairpin-cresc-start voice-1 '
+            'tuplet-start-3-2 quarter F 4 tie-stop quarter F 4 quarter F 4 '
+            'tuplet-stop bar-double voice-1 half A 3 hairpin-stop '
+            'rest quarter fermata bar-light-heavy').split()
+
+    def _walk(self, toks, strict=True):
+        st = grammar.PrefixState(strict=strict)
+        for t in toks:
+            allow, _ = st.allowed()
+            self.assertIn(data.TOKEN_TO_ID[t], allow,
+                          '%r not admitted in mode %r (strict=%r)'
+                          % (t, st.mode, strict))
+            st.step(t)
+        return st
+
+    def test_full_plus_stream_strict(self):
+        st = self._walk(self.PLUS, True)
+        _, eos_ok = st.allowed()
+        self.assertTrue(eos_ok)
+        self.assertEqual(st.tsig, 3.0)
+
+    def test_full_plus_stream_lax(self):
+        st = self._walk(self.PLUS, False)
+        _, eos_ok = st.allowed()
+        self.assertTrue(eos_ok)
+
+    def test_grace_adds_zero(self):
+        st = self._walk(['clef-G-2', 'key+0', 'time-4-4', 'voice-1',
+                         'grace', 'eighth', 'C', '5', 'quarter'], True)
+        self.assertEqual(st.vcurs, [0.0])
+
+    def test_grace_requires_duration(self):
+        for bad in (['grace', 'bar'], ['grace', 'rest'],
+                    ['grace', 'quarter', 'C', '4', 'grace', 'rest']):
+            st = grammar.PrefixState(strict=True)
+            with self.assertRaises(ValueError, msg=' '.join(bad)):
+                for t in ['clef-G-2', 'key+0', 'time-4-4', 'voice-1'] + bad:
+                    st.step(t)
+
+    def test_midstream_time_updates_only_at_barline(self):
+        pre = ['clef-G-2', 'key+0', 'time-4-4', 'voice-1',
+               'quarter', 'C', '4', 'quarter', 'D', '4']
+        st = grammar.PrefixState(strict=True)
+        for t in pre:
+            st.step(t)
+        # Courtesy change mid-bar: books keep the old signature.
+        st.step('time-3-4')
+        self.assertEqual(st.tsig, 4.0)
+        # Real change at the barline: books retune.
+        st.step('bar')
+        st.step('time-3-4')
+        self.assertEqual(st.tsig, 3.0)
+
+    def test_midstream_headers_accepted(self):
+        st = self._walk(['clef-G-2', 'key+0', 'time-4-4', 'quarter', 'C', '4',
+                         'bar', 'clef-F-4', 'key+2', 'time-3-4',
+                         'quarter', 'D', '4'], True)
+        self.assertEqual(st.tsig, 3.0)
+
+    def test_bar_variants_close_measures(self):
+        st = self._walk(['clef-G-2', 'key+0', 'time-4-4', 'quarter', 'C', '4',
+                         'bar-double', 'quarter', 'D', '4',
+                         'bar-repeat-right'], True)
+        _, eos_ok = st.allowed()
+        self.assertTrue(eos_ok)
+        st.step('bar-repeat-left')
+        st.step('quarter')
+        st.step('E')
+        st.step('4')
+        st.step('bar-light-heavy')
+        _, eos_ok = st.allowed()
+        self.assertTrue(eos_ok)
+
+    def test_duplicate_close_rejected_strict_only(self):
+        for dup in (['bar', 'bar'], ['bar', 'bar-double'],
+                    ['bar-double', 'bar'], ['bar-light-heavy', 'bar-repeat-right']):
+            pre = ['clef-G-2', 'key+0', 'time-4-4', 'quarter', 'C', '4'] + dup[:1]
+            st = grammar.PrefixState(strict=True)
+            for t in pre:
+                st.step(t)
+            with self.assertRaises(ValueError, msg=' '.join(dup)):
+                st.step(dup[1])
+            st_lax = grammar.PrefixState(strict=False)
+            for t in pre + dup[1:]:
+                st_lax.step(t)
+
+    def test_measure_tokens_are_bound_noops(self):
+        # The closing 'bar' flushes the open quarter into the books.
+        st = self._walk(['clef-G-2', 'key+0', 'time-4-4', 'dyn-f',
+                         'hairpin-cresc-start', 'bar-repeat-left',
+                         'quarter', 'C', '4', 'bar'], True)
+        self.assertEqual(st.vcurs, [0.0])
+        self.assertEqual(st._pending_value(), 0.0)
+        pre = self._walk(['clef-G-2', 'key+0', 'time-4-4', 'dyn-f',
+                          'hairpin-cresc-start', 'bar-repeat-left',
+                          'quarter', 'C', '4'], True)
+        self.assertEqual(pre.vcurs, [0.0])
+        self.assertEqual(pre._pending_value(), 1.0)
+        self.assertEqual(pre.tsig, 4.0)
+
+    def test_strict_allow_implies_step_accepts_plus(self):
+        prefixes = [
+            self.PLUS[:7],
+            self.PLUS[:16],
+            self.PLUS[:24],
+            self.PLUS[:33],
+            ['clef-G-2', 'key+0', 'time-4-4', 'quarter', 'C', '4',
+             'tie-start', 'slur-start', 'stacc'],
+            ['clef-G-2', 'key+0', 'time-4-4', 'rest', 'quarter', 'fermata'],
+            ['clef-G-2', 'key+0', 'time-2-4', 'quarter', 'C', '4', 'bar',
+             'time-3-4', 'quarter', 'D', '4'],
+        ]
+        for prefix in prefixes:
+            allow_st, _ = grammar.allowed_next_strict(data.encode(prefix))
+            st0 = grammar.PrefixState(strict=True)
+            for t in prefix:
+                st0.step(t)
+            for i in allow_st:
+                st = st0.copy()
+                try:
+                    st.step(data.VOCAB[i])
+                except ValueError:
+                    self.fail('strict-allowed %r raises at step after '
+                              'prefix ...%r' % (data.VOCAB[i], prefix[-3:]))
+
+
 class TestFullBarRestMasking(unittest.TestCase):
     """T2.4b: strict masks REST (+ rest-mode durations) at a full bar.
 

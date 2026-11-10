@@ -1,14 +1,20 @@
-//! bekern target tokens for the MVD learned decoder.
+//! bekern target tokens for the MVD learned decoder (bekern+).
 //!
-//! Minimal semantic encoding: one token per duration/step/octave/
-//! accidental/dot/tie-mark, `rest` + duration + dots for rests, `bar`
-//! after each measure's events, per-staff `clef-*-*` / `key-*` /
-//! `time-*-*-*` headers up front. Events sort by
-//! (measure, onset, staff, voice, midi); chord tones are full note
-//! tokens each (no spine markers in v1). Grace notes are skipped and
-//! counted; tuplet members carry written durations inside
-//! `tuplet-start-A-N` ... `tuplet-stop` spans. Genuinely untypeable
-//! durations are an error, never rounded.
+//! Semantic encoding: one token per duration/step/octave/
+//! accidental/dot, then slur/modifier marks, then tie marks;
+//! `rest` + duration + dots (+ modifiers) for rests, `bar` (or a
+//! `bar-*-*` variant) after each measure's events, per-staff
+//! `clef-*-*` / `key-*` / `time-*-*-*` headers up front plus mid-stream
+//! changes at any measure start (or mid-measure voice cursor).
+//! Measure dynamics (`dyn-*`), hairpins (`hairpin-*-start|stop`) and an
+//! opening repeat (`bar-repeat-left`) ride at measure scope. Events sort
+//! by (measure, onset, staff, voice, grace-first, midi); chord tones are
+//! full note tokens each (no spine markers in v1). Grace notes emit
+//! their duration + pitch (zero advance on decode); only grace rests are
+//! un-notatable and skipped (counted). Tuplet members carry written
+//! durations inside `tuplet-start-A-N` ... `tuplet-stop` spans.
+//! Genuinely untypeable durations are an error, never rounded (near
+//! misses within [`DURATION_SNAP_BEATS`] snap to the table).
 //!
 //! Timing authority is `<time-modification>` (per-note tick scaling),
 //! never the visual `<tuplet>` bracket alone: MuseScore split exports
@@ -26,8 +32,20 @@ use super::musicxml_import::{step_semitone, BekernNote, StaffHeader};
 /// `((actual, normal), number)` so nested tuplets stay balanced.
 type TupletSpans = std::collections::HashMap<(u32, u32), Vec<((u32, u32), u32)>>;
 
-/// Map a beat duration to (type token, dot count). Exact binary
-/// fractions only; anything else (tuplets) is `None`.
+/// Tick-quantum tolerance (beats) for snapping an engraved duration to
+/// the duration table. MuseScore distributes triplet rounding across
+/// beam-group members (suite31: 1654/1673/1683/1693 ticks at divisions
+/// 10080 for true triplet 16ths, up to 39 written-ticks = 0.00387 beats
+/// off the dyadic value), so written durations near the table are
+/// quantization of it, never distinct values. 0.005 sits ~3x below the
+/// half-gap to the nearest distinct table entry (0.0156 between 32nd..
+/// and 16th), so genuine values (triplet quarters at 0.667, ...) can
+/// never snap: they fail closed as before.
+pub const DURATION_SNAP_BEATS: f64 = 0.005;
+
+/// Map a beat duration to (type token, dot count): the nearest table
+/// entry within [`DURATION_SNAP_BEATS`]; anything farther (tuplets,
+/// genuinely un-notatable values) is `None`.
 pub fn duration_token(dur_beats: f64) -> Option<(&'static str, u8)> {
     const TABLE: &[(&str, f64, u8)] = &[
         ("64th", 0.0625, 0),
@@ -51,10 +69,19 @@ pub fn duration_token(dur_beats: f64) -> Option<(&'static str, u8)> {
         ("half", 3.5, 2),
         ("whole", 7.0, 2),
     ];
-    TABLE
-        .iter()
-        .find(|(_, d, _)| (d - dur_beats).abs() < 1e-9)
-        .map(|(t, _, dots)| (*t, *dots))
+    let mut best: Option<(&'static str, u8)> = None;
+    let mut best_dist = f64::INFINITY;
+    for (t, d, dots) in TABLE {
+        let dist = (d - dur_beats).abs();
+        if dist < best_dist {
+            best_dist = dist;
+            best = Some((*t, *dots));
+        }
+    }
+    match best {
+        Some(b) if best_dist <= DURATION_SNAP_BEATS => Some(b),
+        _ => None,
+    }
 }
 
 fn key_token(fifths: i32) -> String {
@@ -208,7 +235,11 @@ fn flush_stop(
 }
 
 /// Flatten events + headers to bekern tokens. Returns the tokens and
-/// the grace-note skip count.
+/// the skip count: grace rests (no engraved duration to steal) plus
+/// bar-overflow spacing rests (written rests starting at or past their
+/// bar's nominal capacity, e.g. invisible `print-object="no"` layout
+/// spacing — keeping them would leak them into the next bar's rendering
+/// and shift its voice).
 pub fn to_bekern(
     events: &[BekernNote],
     headers: &[StaffHeader],
@@ -216,19 +247,67 @@ pub fn to_bekern(
     let mut heads: Vec<&StaffHeader> = headers.iter().collect();
     heads.sort_by_key(|h| h.staff);
     let mut out = Vec::new();
-    for h in heads {
+    for h in &heads {
         out.push(format!("clef-{}-{}", h.clef_sign, h.clef_line));
         out.push(key_token(h.key_fifths));
         out.push(format!("time-{}-{}", h.beats, h.beat_type));
     }
-    let mut evs: Vec<&BekernNote> = events.iter().filter(|e| !e.grace).collect();
-    let graces = events.len() - evs.len();
+    // Nominal bar capacity in beats per measure: the score-initial
+    // signature, overridden from each mid-stream time change's carrier
+    // measure on (last-wins per measure in walk order). Rests starting
+    // at or past their measure's capacity are bar-overflow spacing
+    // (e.g. invisible `print-object="no"` layout rests): they belong to
+    // no bar's content — a rest exactly at the barline would otherwise
+    // render at the next bar's head and shift its voice.
+    let initial_cap = heads
+        .first()
+        .map(|h| h.beats as f64 * 4.0 / h.beat_type.max(1) as f64)
+        .unwrap_or(4.0);
+    let mut sig_by_measure: std::collections::BTreeMap<u32, f64> =
+        std::collections::BTreeMap::new();
+    for e in events.iter() {
+        if let Some((b, t)) = e.time_change {
+            sig_by_measure.insert(e.measure, b as f64 * 4.0 / t.max(1) as f64);
+        }
+    }
+    let cap_for = |m: u32| -> f64 {
+        let mut cap = initial_cap;
+        for (&cm, &sig) in sig_by_measure.iter() {
+            if cm > m {
+                break;
+            }
+            cap = sig;
+        }
+        cap
+    };
+    let mut evs: Vec<&BekernNote> = Vec::with_capacity(events.len());
+    let mut graces = 0usize;
+    for e in events {
+        // Only grace rests are un-notatable (no engraved duration to
+        // steal); pitched grace notes emit `grace` + duration + pitch.
+        if e.grace && e.pitch.is_none() {
+            graces += 1;
+            continue;
+        }
+        // Whole-bar rests start at zero and never hit the overflow bar.
+        if e.pitch.is_none() && !e.measure_rest && e.onset >= cap_for(e.measure) {
+            graces += 1;
+            continue;
+        }
+        evs.push(e);
+    }
+    // Grace notes sort before same-onset plain events (after staff
+    // and voice, before MIDI pitch): they steal time from the
+    // following note, so decoding them after it would shift their
+    // onset past it. The sort is stable, so all other ties keep
+    // document order (chord runs stay adjacent).
     evs.sort_by(|a, b| {
         a.measure
             .cmp(&b.measure)
             .then(a.onset.partial_cmp(&b.onset).unwrap())
             .then(a.staff.cmp(&b.staff))
             .then(a.voice.cmp(&b.voice))
+            .then((!a.grace).cmp(&!b.grace))
             .then(midi_key(a).cmp(&midi_key(b)))
     });
     let mut measure = 0u32;
@@ -277,7 +356,11 @@ pub fn to_bekern(
     // a pitched note repeating all five is a chord tone, marked `chord`
     // (without the marker the stream cannot tell chords from sequential
     // same-voice notes).
-    let mut prev: Option<(u32, f64, u32, u32, bool)> = None;
+    // Previous event key: (measure, onset, staff, voice, pitched,
+    // grace). The grace bit keeps chord detection honest: a grace note
+    // and the note it ornaments share onset/staff/voice but are
+    // sequential, never a chord (only grace+grace pairs chord).
+    let mut prev: Option<(u32, f64, u32, u32, bool, bool)> = None;
     // Voice segments per measure: (staff, voice) -> 1-based appearance
     // number, kept for the whole measure. A marker is emitted on EVERY
     // voice run (including reappearances with their original number):
@@ -286,11 +369,19 @@ pub fn to_bekern(
     // Without these markers decode cannot invert multi-voice bars.
     let mut seg_of: std::collections::HashMap<(u32, u32), u32> = std::collections::HashMap::new();
     let mut prev_key: Option<(u32, u32)> = None;
+    // Closing barline style of the measure being built (last-wins
+    // across its events): emitted instead of `bar` at the close.
+    let mut pending_right: Option<String> = None;
     for e in evs {
         // Flush a deferred stop at the first event that is not a
-        // same-onset chord continuation of the stopped note.
-        let continues_chord =
-            e.pitch.is_some() && prev == Some((e.measure, e.onset, e.staff, e.voice, true));
+        // same-onset chord continuation of the stopped note. Grace
+        // parity: only grace+grace pairs chord (a grace and its
+        // ornamented note share the key but are sequential).
+        let continues_chord = e.pitch.is_some()
+            && prev
+                == Some((
+                    e.measure, e.onset, e.staff, e.voice, true, e.grace,
+                ));
         // Key whose span the marker path just closed this round: the
         // marker owns that key, so the synthetic precise stop below
         // must not pop a level behind it (nested brackets).
@@ -334,13 +425,40 @@ pub fn to_bekern(
                         reopen.insert(key, stack);
                     }
                 }
-                out.push("bar".to_string());
+                out.push(pending_right.take().unwrap_or_else(|| "bar".to_string()));
             }
             measure = e.measure;
             started = true;
             seg_of.clear();
             pos.clear();
             prev_key = None;
+        }
+        // The current event's closing barline (if it carries one)
+        // applies to the close of THIS measure, so it is collected
+        // after the previous measure closed above.
+        if let Some(b) = &e.barline_right {
+            pending_right = Some(b.clone());
+        }
+        // Mid-stream notation state (bekern+): attribute and direction
+        // changes attached to this event emit here, in bound position
+        // before the voice marker, in fixed order.
+        if let Some((sign, line)) = e.clef_change {
+            out.push(format!("clef-{sign}-{line}"));
+        }
+        if let Some(k) = e.key_change {
+            out.push(key_token(k));
+        }
+        if let Some((b, t)) = e.time_change {
+            out.push(format!("time-{b}-{t}"));
+        }
+        if let Some(d) = &e.dynamic {
+            out.push(d.clone());
+        }
+        if let Some(h) = &e.hairpin {
+            out.push(h.clone());
+        }
+        if let Some(b) = &e.barline_left {
+            out.push(b.clone());
         }
         let key = (e.staff, e.voice);
         let seg_n = seg_of.len() as u32 + 1;
@@ -353,7 +471,7 @@ pub fn to_bekern(
         // marker on one is ignored; open spans auto-close at the end).
         if e.measure_rest {
             out.push("bar-rest".to_string());
-            prev = Some((e.measure, e.onset, e.staff, e.voice, false));
+            prev = Some((e.measure, e.onset, e.staff, e.voice, false, false));
             live.insert(key, measure);
             continue;
         }
@@ -613,7 +731,17 @@ pub fn to_bekern(
                 e.dur_beats, e.measure
             )
         })?;
-        if e.pitch.is_some() && prev == Some((e.measure, e.onset, e.staff, e.voice, true)) {
+        let is_chord_tone = e.pitch.is_some()
+            && prev
+                == Some((
+                    e.measure, e.onset, e.staff, e.voice, true, e.grace,
+                ));
+        // The `grace` marker leads the chord run once (chord tones
+        // inherit grace from their root on decode).
+        if e.grace && !is_chord_tone {
+            out.push("grace".to_string());
+        }
+        if is_chord_tone {
             out.push("chord".to_string());
         }
         match e.pitch {
@@ -633,6 +761,17 @@ pub fn to_bekern(
         for _ in 0..dots {
             out.push("dot".to_string());
         }
+        // Modifiers precede ties (decode's pitch-tail consumes them in
+        // this order); rests carry them too (fermatas over rests).
+        if e.slur_start {
+            out.push("slur-start".to_string());
+        }
+        if e.slur_stop {
+            out.push("slur-stop".to_string());
+        }
+        for a in &e.articulations {
+            out.push(a.clone());
+        }
         if e.pitch.is_some() {
             if e.tie_start {
                 out.push("tie-start".to_string());
@@ -644,11 +783,13 @@ pub fn to_bekern(
         // Advance this voice's cursor by the note's performed duration
         // (written undo-scaled by the still-open spans — the stop below
         // only defers, so the stack is intact here). Chord tones share
-        // their root's onset and advance nothing. Full precision: the
-        // chain carries its own residue and only the gap comparison is
-        // quantized, so triplet grids (0.333 + 0.333 = 0.667 in float)
-        // never phantom-fill; the threshold swallows the straddle.
-        if !continues_chord {
+        // their root's onset and advance nothing; grace notes steal no
+        // time (decode's cursor holds too, so the gap-fill below sees
+        // the true silence). Full precision: the chain carries its own
+        // residue and only the gap comparison is quantized, so triplet
+        // grids (0.333 + 0.333 = 0.667 in float) never phantom-fill;
+        // the threshold swallows the straddle.
+        if !continues_chord && !e.grace {
             let cur = pos.get(&key).copied().unwrap_or(0.0);
             let performed = e.dur_beats / span_scale_an(&open, key);
             pos.insert(key, cur + performed);
@@ -742,7 +883,14 @@ pub fn to_bekern(
                 }
             }
         }
-        prev = Some((e.measure, e.onset, e.staff, e.voice, e.pitch.is_some()));
+        prev = Some((
+            e.measure,
+            e.onset,
+            e.staff,
+            e.voice,
+            e.pitch.is_some(),
+            e.grace,
+        ));
     }
     // A stop deferred past the final event's chord run flushes here.
     if let Some((dkey, dnum)) = deferred_stop.take() {
@@ -756,7 +904,7 @@ pub fn to_bekern(
     // decode ignores them, the mask still allows EOS, and the next
     // page's implicit-member rule reopens the span by ratio.
     if started {
-        out.push("bar".to_string());
+        out.push(pending_right.take().unwrap_or_else(|| "bar".to_string()));
     }
     Ok((out, graces))
 }
@@ -786,6 +934,20 @@ mod tests {
         assert_eq!(duration_token(2.0 / 3.0), None);
     }
 
+    #[test]
+    fn duration_token_snaps_tick_quantized_triplets() {
+        // suite31 tick-quantized triplet 16ths (divisions 10080):
+        // cpebach-h186 m3 + weber-concertino m18 (1683 ticks),
+        // schubert-lindenbaum m1 (1654 and 1693 ticks). True written
+        // value is a 16th (0.25) in all three cases.
+        assert_eq!(duration_token(5049.0 / 20160.0), Some(("16th", 0)));
+        assert_eq!(duration_token(4962.0 / 20160.0), Some(("16th", 0)));
+        assert_eq!(duration_token(5079.0 / 20160.0), Some(("16th", 0)));
+        // Genuine non-dyadic values still fail closed: 0.26 sits 0.01
+        // off the table, far past the snap tolerance.
+        assert_eq!(duration_token(0.26), None);
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn note(
         measure: u32,
@@ -807,10 +969,20 @@ mod tests {
             tie_start: false,
             tie_stop: false,
             grace: false,
+            slur_start: false,
+            slur_stop: false,
+            articulations: Vec::new(),
             tuplet_ratio: None,
             tuplet_start: None,
             tuplet_stop: None,
             measure_rest: false,
+            clef_change: None,
+            key_change: None,
+            time_change: None,
+            dynamic: None,
+            hairpin: None,
+            barline_left: None,
+            barline_right: None,
         }
     }
 
@@ -848,10 +1020,20 @@ mod tests {
                 tie_start: false,
                 tie_stop: false,
                 grace: false,
+                slur_start: false,
+                slur_stop: false,
+                articulations: Vec::new(),
                 tuplet_ratio: None,
                 tuplet_start: None,
                 tuplet_stop: None,
                 measure_rest: false,
+                clef_change: None,
+                key_change: None,
+                time_change: None,
+                dynamic: None,
+                hairpin: None,
+                barline_left: None,
+                barline_right: None,
             },
             note(1, 0.0, 'E', 4, 1, 0.5, 1, 0),
             tied,
@@ -1540,17 +1722,21 @@ mod tests {
         // counts (179/11) triple-reconcile with ds0001-p1.json ScoreInput.
         // Breakdown, each verified against the MusicXML independently:
         // headers 3 staves x 3 = 9; pitched 168 x 3 base + 33 alter +
-        // 18 dots = 555; plain rests 6 x 2 + 4 dots = 16; whole-bar
-        // rests (measure="yes") 5 x 1 = 5; `chord` markers 47 (one per
-        // 2nd+ chord tone); `voice-N` markers 128 (one per voice run:
-        // token order interleaves voices by onset, max voice-6 here);
-        // barlines 13 = 9 + 555 + 16 + 5 + 47 + 128 + 13 = 773, plus
-        // one gap-fill rest (`rest` + `quarter` = 2) for voice 2's
-        // `<forward>`-covered entry silence in m1: 775.
+        // 22 dots (18 pitched + 4 on rests) = 559; plain rests 7 x 2 =
+        // 14 (6 written + 1 gap-fill `rest quarter` for voice 2's
+        // `<forward>`-covered entry silence in m1); whole-bar rests
+        // (measure="yes") 5 x 1 = 5; `chord` markers 47 (one per 2nd+
+        // chord tone); `voice-N` markers 128 (one per voice run: token
+        // order interleaves voices by onset, max voice-6 here);
+        // barlines 12 `bar` + 1 `bar-double` (measure 5 closes
+        // light-light in the score); bekern+ marks 25 (5 slur-start
+        // 2 fermata, dyn-p + dyn-mf, 3 hairpin-cresc-start +
+        // 4 hairpin-dim-start + 4 hairpin-stop): 9 + 559 + 14 + 5 + 47
+        // + 128 + 13 + 25 = 800.
         // The 5 bar rests previously emitted `rest quarter dot` (their
         // stored duration is a dotted quarter); `bar-rest` matches the
         // rendered bar-rest glyph. A re-render with different pagination
-        // updates the 775.
+        // updates the 800.
         let xml =
             std::fs::read_to_string("../../data-gen/score-corpus/big500-renders/ds0001.musicxml")
                 .expect("corpus fixture ds0001.musicxml");
@@ -1577,7 +1763,12 @@ mod tests {
         let (toks, graces) = to_bekern(&events, &headers).unwrap();
         assert_eq!(graces, 0, "unexpected grace notes on ds0001-1");
         let bars = toks.iter().filter(|t| t.as_str() == "bar").count();
-        assert_eq!(bars, 13, "one barline per page-1 measure");
+        assert_eq!(bars, 12, "plain barlines (measure 5 closes light-light)");
+        assert_eq!(
+            toks.iter().filter(|t| t.as_str() == "bar-double").count(),
+            1,
+            "measure-5 light-light close"
+        );
         assert_eq!(
             toks.iter().filter(|t| t.as_str() == "bar-rest").count(),
             5,
@@ -1593,6 +1784,25 @@ mod tests {
             128,
             "one marker per voice run (reappearances re-marked)"
         );
-        assert_eq!(toks.len(), 775, "golden token total");
+        // bekern+ marks on page 1 (each verified against the score):
+        // 5 slur runs, 2 fermatas, p + mf dynamics, 3 cresc + 4 dim
+        // openings closed by 4 stops.
+        for (tok, n) in [
+            ("slur-start", 5),
+            ("slur-stop", 5),
+            ("fermata", 2),
+            ("dyn-p", 1),
+            ("dyn-mf", 1),
+            ("hairpin-cresc-start", 3),
+            ("hairpin-dim-start", 4),
+            ("hairpin-stop", 4),
+        ] {
+            assert_eq!(
+                toks.iter().filter(|t| t.as_str() == tok).count(),
+                n,
+                "bekern+ mark {tok}"
+            );
+        }
+        assert_eq!(toks.len(), 800, "golden token total");
     }
 }

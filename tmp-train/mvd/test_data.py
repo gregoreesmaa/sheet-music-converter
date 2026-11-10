@@ -10,6 +10,7 @@ import json
 import os
 import sys
 import tempfile
+import unittest
 from pathlib import Path
 
 import numpy as np
@@ -185,6 +186,49 @@ def test_load_split_straddled(tmp):
         print("PASS load_split straddled aug/degrade raises: %s" % exc)
     else:
         raise AssertionError("aug/degrade-straddled manifest did NOT raise")
+
+
+class VocabPlusTest(unittest.TestCase):
+    """T3.1 item 5: the bekern+ vocab extension is append-only.
+
+    The 23 new tokens (grace, slur/articulation/fermata, dynamics,
+    hairpins, barline variants, time-1-16/1-32) sit after the 133
+    historical tokens, so no pre-existing id shifts; every new token
+    encodes and decodes.
+    """
+
+    PRE = 133  # len(VOCAB) before the T3.1 bekern+ append
+
+    def test_size(self):
+        self.assertEqual(len(data._BEKERNPLUS), 23)
+        self.assertEqual(len(data.VOCAB), self.PRE + 23)
+        self.assertEqual(len(data.VOCAB), 156)
+
+    def test_append_only_id_stability(self):
+        self.assertEqual(list(data.VOCAB[-len(data._BEKERNPLUS):]),
+                         list(data._BEKERNPLUS))
+        self.assertEqual(len(set(data.VOCAB)), len(data.VOCAB))
+        for old in ("quarter", "C", "4", "rest", "bar", "tie-start",
+                    "clef-G-2", "key+0", "time-4-4", "voice-1",
+                    "tuplet-start-3-2", "bar-rest", "breve", "chord"):
+            self.assertLess(data.TOKEN_TO_ID[old], self.PRE, old)
+        self.assertEqual(data.PAD_ID, len(data.VOCAB))
+        self.assertEqual(data.BOS_ID, len(data.VOCAB) + 1)
+        self.assertEqual(data.EOS_ID, len(data.VOCAB) + 2)
+
+    def test_new_tokens_encode_decode(self):
+        for tok in data._BEKERNPLUS:
+            self.assertEqual(data.decode(data.encode([tok])), [tok])
+        stream = ("clef-G-2 key+0 time-4-4 voice-1 quarter C 4 grace "
+                  "eighth D 5 quarter E 4 slur-start stacc quarter F 4 "
+                  "slur-stop tie-start bar dyn-f hairpin-cresc-start "
+                  "hairpin-stop bar-light-heavy")
+        self.assertEqual(data.decode(data.encode(stream)), stream.split())
+
+    def test_new_tokens_unknown_to_old_sequences(self):
+        with self.assertRaises(ValueError):
+            data.encode(["grace-x"])
+        self.assertNotIn("grace-x", data.TOKEN_TO_ID)
 
 
 def main():

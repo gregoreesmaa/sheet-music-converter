@@ -84,6 +84,7 @@ pub fn score_inputs_by_page(xml: &str) -> Result<Vec<PageScore>, String> {
                     parts,
                     notes: Vec::new(),
                     part_name: None,
+                    measure_attrs: Vec::new(),
                 },
             }
         })
@@ -280,6 +281,7 @@ fn parse_document(xml: &str) -> Result<Doc, String> {
                         page = n;
                     }
                     Item::NewSystem => {}
+                    Item::Direction(_) | Item::Barline(_) => {}
                     Item::Backup(d) => {
                         for v in ends.values_mut() {
                             v.0 = (v.0 - d).max(mstart);
@@ -343,6 +345,12 @@ fn parse_document(xml: &str) -> Result<Doc, String> {
                                 dur: ticks_to_beats(dur, dp.divisions),
                                 voice,
                                 lyric: None,
+                                grace: false,
+                                slur_start: false,
+                                slur_stop: false,
+                                articulations: Vec::new(),
+                                tie_start: false,
+                                tie_stop: false,
                             },
                         });
                         let idx = dp.notes.len() - 1;
@@ -385,8 +393,17 @@ struct NoteEv {
     staff: Option<u32>,
     chord: bool,
     grace: bool,
+    /// `<type>` text of a grace note (`None` for real notes); the
+    /// engraved display value, since grace notes carry no `<duration>`.
+    grace_type: Option<String>,
     tie_start: bool,
     tie_stop: bool,
+    /// Slur spanner endpoints from `<notations><slur type=...>`.
+    slur_start: bool,
+    slur_stop: bool,
+    /// Closed-subset modifiers in fixed order (`stacc`, `accent`,
+    /// `tenuto`, `fermata`); unknown children are ignored, never errors.
+    articulations: Vec<String>,
     /// `(actual, normal)` from `<time-modification>`; `None` = straight.
     tuplet_ratio: Option<(u32, u32)>,
     /// Tuplet `number` attribute of a `<tuplet type="start">` marker.
@@ -397,6 +414,22 @@ struct NoteEv {
     measure_rest: bool,
 }
 
+/// Measure-level dynamic mark (`dyn-pp` … `dyn-ff`, `dyn-sfz`) and/or
+/// hairpin wedge event (`hairpin-cresc-start`, `hairpin-dim-start`,
+/// `hairpin-stop`) from a `<direction>` block. Last wins per block.
+struct DirEv {
+    dynamic: Option<String>,
+    wedge: Option<String>,
+}
+
+/// A `<barline>` element: `left` is the `location="left"` attribute,
+/// `style` the `<bar-style>` text, `repeat` the `<repeat>` direction.
+struct BarEv {
+    left: bool,
+    style: Option<String>,
+    repeat: Option<String>,
+}
+
 struct AttrEv {
     divisions: Option<u32>,
     time: Option<TimeSig>,
@@ -404,6 +437,49 @@ struct AttrEv {
     staves: Option<u32>,
     /// `(part-local staff number, sign, line)` in document order.
     clefs: Vec<(u32, char, u32)>,
+}
+
+/// Engraved beats for a grace `<type>`; grace notes carry no duration,
+/// so an absent or unknown type defaults to the common eighth.
+fn grace_beats(note_type: &Option<String>) -> f64 {
+    match note_type.as_deref() {
+        Some("breve") => 8.0,
+        Some("whole") => 4.0,
+        Some("half") => 2.0,
+        Some("quarter") => 1.0,
+        Some("eighth") => 0.5,
+        Some("16th") => 0.25,
+        Some("32nd") => 0.125,
+        Some("64th") => 0.0625,
+        _ => 0.5,
+    }
+}
+
+/// Right-barline token for a parsed `<barline>`: repeat direction wins
+/// over style (mirroring the renderer's repeat-first mapping, so the
+/// pair is idempotent); plain styles emit no token.
+fn right_barline_token(b: &BarEv) -> Option<String> {
+    if b.left {
+        return None;
+    }
+    if b.repeat.as_deref() == Some("backward") {
+        Some("bar-repeat-right".to_string())
+    } else if b.style.as_deref() == Some("light-heavy") {
+        Some("bar-light-heavy".to_string())
+    } else if b.style.as_deref() == Some("light-light") {
+        Some("bar-double".to_string())
+    } else {
+        None
+    }
+}
+
+/// Left-barline token: only a forward repeat opens a measure.
+fn left_barline_token(b: &BarEv) -> Option<String> {
+    if b.left && b.repeat.as_deref() == Some("forward") {
+        Some("bar-repeat-left".to_string())
+    } else {
+        None
+    }
 }
 
 /// One pitched note event in the reference scorer's event model:
@@ -683,6 +759,14 @@ fn page_number_attr(meas: &str) -> Option<u32> {
 
 /// One note or rest for bekern emission: document-global staff, beats,
 /// ties kept (the scorer's [`ScoreEvent`] drops ties and rests).
+///
+/// Mid-stream notation state rides on the first non-chord event at or
+/// after its position: clef/key/time changes (`clef_change`,
+/// `key_change`, `time_change`), measure dynamics/hairpins (`dynamic`
+/// as a `dyn-*` token, `hairpin` as a `hairpin-*-start|stop` token) and
+/// an opening repeat (`barline_left`). A closing barline
+/// (`barline_right`) rides on the measure's last event instead. Grace
+/// notes are kept (flagged); only grace rests are un-notatable.
 #[derive(Debug, Clone, PartialEq)]
 pub struct BekernNote {
     pub measure: u32,
@@ -690,12 +774,17 @@ pub struct BekernNote {
     /// `None` = rest.
     pub pitch: Option<(char, i32, i32)>,
     /// Written beats (tuplet scaling already undone in tick space).
+    /// For grace notes: the engraved `<type>` value (display only).
     pub dur_beats: f64,
     pub voice: u32,
     pub staff: u32,
     pub tie_start: bool,
     pub tie_stop: bool,
     pub grace: bool,
+    pub slur_start: bool,
+    pub slur_stop: bool,
+    /// Closed-subset modifiers (`stacc`, `accent`, `tenuto`, `fermata`).
+    pub articulations: Vec<String>,
     /// `(actual, normal)` tuplet ratio of this note, if any.
     pub tuplet_ratio: Option<(u32, u32)>,
     /// Tuplet `number` of a span starting on this note, if any.
@@ -704,14 +793,30 @@ pub struct BekernNote {
     pub tuplet_stop: Option<u32>,
     /// Whole-bar rest: emitted as a lone `bar-rest` token.
     pub measure_rest: bool,
+    /// Mid-stream clef change taking effect here, if any.
+    pub clef_change: Option<(char, u32)>,
+    /// Mid-stream key change (`fifths`), if any.
+    pub key_change: Option<i32>,
+    /// Mid-stream time change (`beats`, `beat-type`), if any.
+    pub time_change: Option<(u32, u32)>,
+    /// Measure dynamic (`dyn-*` token spelling), if any.
+    pub dynamic: Option<String>,
+    /// Hairpin event (`hairpin-*-start|stop` token spelling), if any.
+    pub hairpin: Option<String>,
+    /// Opening repeat (`bar-repeat-left`), if any.
+    pub barline_left: Option<String>,
+    /// Closing barline style token, if any.
+    pub barline_right: Option<String>,
 }
 
 /// Flatten a Partwise 3.1 document to [`BekernNote`]s: same cursors,
 /// backup/forward handling and staff indexing as [`score_events`], but
-/// rests are emitted, ties are kept, and grace notes are flagged
-/// (the tokenizer skips and counts them).
+/// rests are emitted, ties are kept, and grace notes are kept flagged
+/// (only grace rests are un-notatable and skipped by the tokenizer).
+/// Mid-stream clef/key/time changes, measure dynamics/hairpins, and
+/// barlines ride on their carrier events (see [`BekernNote`]).
 pub fn bekern_events(xml: &str) -> Result<Vec<BekernNote>, String> {
-    let mut out = Vec::new();
+    let mut out: Vec<BekernNote> = Vec::new();
     let mut staff_base = 0u32;
     for part_xml in elements(xml, "part") {
         let mut divisions = 1u32;
@@ -731,15 +836,126 @@ pub fn bekern_events(xml: &str) -> Result<Vec<BekernNote>, String> {
                 }
             }
         }
+        // Notation state in effect at the part start (seeded silently by
+        // the first attributes block) versus pending changes (diffs that
+        // ride on the next non-chord event).
+        let mut cur_clefs: HashMap<u32, (char, u32)> = HashMap::new();
+        let mut cur_key: Option<i32> = None;
+        let mut cur_time: Option<(u32, u32)> = None;
+        let mut pend_clef: Option<(char, u32)> = None;
+        let mut pend_key: Option<i32> = None;
+        let mut pend_time: Option<(u32, u32)> = None;
+        let mut pend_dyn: Option<String> = None;
+        let mut pend_hair: Option<String> = None;
+        let mut pend_bleft: Option<String> = None;
+        // A closing barline seen before any carrier event of its measure
+        // (unusual order): held until the measure's next event arrives.
+        let mut held_bright: Option<(u32, String)> = None;
+        // Index of the last pushed non-chord event of this part:
+        // measure-end marks retro-stamp onto it (chord tones never
+        // carry marks, keeping chord runs token-adjacent).
+        let mut last_plain: Option<usize> = None;
+        // Last measure ordinal of this part (for the end-of-part
+        // flush guard).
+        let mut last_ordinal = 0u32;
         for (ordinal0, meas) in elements(part_xml, "measure").into_iter().enumerate() {
             let measure = ordinal0 as u32 + 1;
+            last_ordinal = measure;
+            // A held barline whose measure produced no carrier event is
+            // lost (an event-free measure carries nothing by design).
+            if let Some((hm, _)) = &held_bright {
+                if *hm < measure {
+                    held_bright = None;
+                }
+            }
+            // Measure-end marks (dynamics, hairpins, opening repeats)
+            // pending with no later same-measure event stamp onto the
+            // closing measure's last plain event; unclaimed marks die
+            // with their measure (an event-free measure carries
+            // nothing). Attribute changes (clef/key/time) instead keep
+            // flowing forward — they take effect at their position,
+            // which may be the next measure.
+            if measure > 1 {
+                let prev = measure - 1;
+                if let Some(idx) = last_plain {
+                    if out.get(idx).map(|e| e.measure) == Some(prev) {
+                        if let Some(tok) = pend_dyn.take() {
+                            out[idx].dynamic = Some(tok);
+                        }
+                        if let Some(tok) = pend_hair.take() {
+                            out[idx].hairpin = Some(tok);
+                        }
+                        if let Some(tok) = pend_bleft.take() {
+                            out[idx].barline_left = Some(tok);
+                        }
+                    }
+                }
+                pend_dyn = None;
+                pend_hair = None;
+                pend_bleft = None;
+            }
             let div = divisions as f64;
             let mut cursor = 0i64;
             let mut last_onset = 0i64;
             let mut last_staff = 1u32;
             for it in measure_items(meas) {
                 match it {
-                    Item::Attributes(_) | Item::NewPage(_) | Item::NewSystem => {}
+                    Item::Attributes(a) => {
+                        for (n, sign, line) in a.clefs {
+                            if cur_clefs.get(&n).copied() != Some((sign, line)) {
+                                if cur_clefs.contains_key(&n) {
+                                    pend_clef = Some((sign, line));
+                                }
+                                cur_clefs.insert(n, (sign, line));
+                            }
+                        }
+                        if let Some(k) = a.key_fifths {
+                            if cur_key != Some(k) {
+                                if cur_key.is_some() {
+                                    pend_key = Some(k);
+                                }
+                                cur_key = Some(k);
+                            }
+                        }
+                        if let Some(t) = a.time {
+                            let v = (t.beats, t.beat_type);
+                            if cur_time != Some(v) {
+                                if cur_time.is_some() {
+                                    pend_time = Some(v);
+                                }
+                                cur_time = Some(v);
+                            }
+                        }
+                    }
+                    Item::NewPage(_) | Item::NewSystem => {}
+                    Item::Direction(d) => {
+                        if d.dynamic.is_some() {
+                            pend_dyn = d.dynamic;
+                        }
+                        if d.wedge.is_some() {
+                            pend_hair = d.wedge;
+                        }
+                    }
+                    Item::Barline(b) => {
+                        if let Some(tok) = left_barline_token(&b) {
+                            pend_bleft = Some(tok);
+                        }
+                        if let Some(tok) = right_barline_token(&b) {
+                            // Right barlines close the current measure:
+                            // stamp its last plain event, else hold for
+                            // its next event.
+                            match last_plain {
+                                Some(idx)
+                                    if out.get(idx).map(|e| e.measure) == Some(measure) =>
+                                {
+                                    out[idx].barline_right = Some(tok);
+                                }
+                                _ => {
+                                    held_bright = Some((measure, tok));
+                                }
+                            }
+                        }
+                    }
                     Item::Backup(d) => {
                         cursor -= d;
                     }
@@ -749,7 +965,7 @@ pub fn bekern_events(xml: &str) -> Result<Vec<BekernNote>, String> {
                     Item::Note(n) => {
                         let mut dur = n.duration.unwrap_or(0);
                         if n.grace {
-                            dur = 0;
+                            dur = (grace_beats(&n.grace_type) * div).round() as i64;
                         }
                         // Tuplet members carry performed ticks; recover the
                         // written duration as an exact float quotient.
@@ -769,7 +985,7 @@ pub fn bekern_events(xml: &str) -> Result<Vec<BekernNote>, String> {
                         let local = n.staff.unwrap_or(last_staff).max(1);
                         last_staff = local;
                         part_staves = part_staves.max(local);
-                        out.push(BekernNote {
+                        let mut ev = BekernNote {
                             measure,
                             onset: round3(onset as f64 / div),
                             // NoteEv stores (step, alter, octave); normalize.
@@ -784,16 +1000,64 @@ pub fn bekern_events(xml: &str) -> Result<Vec<BekernNote>, String> {
                             tie_start: n.tie_start,
                             tie_stop: n.tie_stop,
                             grace: n.grace,
+                            slur_start: n.slur_start,
+                            slur_stop: n.slur_stop,
+                            articulations: n.articulations,
                             tuplet_ratio: n.tuplet_ratio,
                             tuplet_start: n.tuplet_start,
                             tuplet_stop: n.tuplet_stop,
                             measure_rest: n.measure_rest,
-                        });
+                            clef_change: None,
+                            key_change: None,
+                            time_change: None,
+                            dynamic: None,
+                            hairpin: None,
+                            barline_left: None,
+                            barline_right: None,
+                        };
+                        // State changes attach to the next non-chord
+                        // event, keeping chord runs token-adjacent.
                         if !n.chord {
+                            ev.clef_change = pend_clef.take();
+                            ev.key_change = pend_key.take();
+                            ev.time_change = pend_time.take();
+                            ev.dynamic = pend_dyn.take();
+                            ev.hairpin = pend_hair.take();
+                            ev.barline_left = pend_bleft.take();
+                            if let Some((hm, tok)) = held_bright.take() {
+                                if hm == measure {
+                                    ev.barline_right = Some(tok);
+                                }
+                            }
+                        }
+                        out.push(ev);
+                        if !n.chord {
+                            last_plain = Some(out.len() - 1);
                             last_onset = cursor;
-                            cursor += dur;
+                            // Grace notes steal no time (mirrors
+                            // `score_events`, whose grace durations are
+                            // zero): the cursor holds so the following
+                            // note keeps the grace's onset.
+                            if !n.grace {
+                                cursor += dur;
+                            }
                         }
                     }
+                }
+            }
+        }
+        // Flush trailing measure-end marks of the part's last measure
+        // (dynamics/hairpins/repeats after its final event ride it).
+        if let Some(idx) = last_plain {
+            if out.get(idx).map(|e| e.measure) == Some(last_ordinal) {
+                if let Some(tok) = pend_dyn.take() {
+                    out[idx].dynamic = Some(tok);
+                }
+                if let Some(tok) = pend_hair.take() {
+                    out[idx].hairpin = Some(tok);
+                }
+                if let Some(tok) = pend_bleft.take() {
+                    out[idx].barline_left = Some(tok);
                 }
             }
         }
@@ -966,7 +1230,11 @@ pub fn score_events(xml: &str) -> Result<Vec<ScoreEvent>, String> {
             let mut last_staff = 1u32;
             for it in items {
                 match it {
-                    Item::Attributes(_) | Item::NewPage(_) | Item::NewSystem => {}
+                    Item::Attributes(_)
+                    | Item::NewPage(_)
+                    | Item::NewSystem
+                    | Item::Direction(_)
+                    | Item::Barline(_) => {}
                     // No lower clamp: the reference lets the cursor go
                     // negative on over-long backups.
                     Item::Backup(d) => {
@@ -1027,6 +1295,8 @@ enum Item {
     Backup(i64),
     Forward(i64),
     Note(NoteEv),
+    Direction(DirEv),
+    Barline(BarEv),
 }
 
 fn measure_items(meas: &str) -> Vec<Item> {
@@ -1101,6 +1371,36 @@ fn measure_items(meas: &str) -> Vec<Item> {
                 rest = &rest[e..];
             } else {
                 break;
+            }
+        } else if rest.starts_with("<direction") {
+            match rest.find("</direction>") {
+                Some(q) => {
+                    let e = q + "</direction>".len();
+                    out.push(Item::Direction(parse_direction(&rest[..e])));
+                    rest = &rest[e..];
+                }
+                // Malformed direction block: skip the open tag rather
+                // than truncating the measure's notes.
+                None => match rest.find('>') {
+                    Some(q) => rest = &rest[q + 1..],
+                    None => break,
+                },
+            }
+        } else if rest.starts_with("<barline") {
+            match rest.find("</barline>") {
+                Some(q) => {
+                    let e = q + "</barline>".len();
+                    let open = rest.find('>').map(|qq| qq + 1).unwrap_or(e);
+                    out.push(Item::Barline(parse_barline(
+                        &rest[..open.min(e)],
+                        &rest[..e],
+                    )));
+                    rest = &rest[e..];
+                }
+                None => match rest.find('>') {
+                    Some(q) => rest = &rest[q + 1..],
+                    None => break,
+                },
             }
         } else {
             // Unknown element (direction, harmony, figured-bass, ...):
@@ -1239,6 +1539,8 @@ fn parse_note(s: &str) -> NoteEv {
         tpos += p + e;
     }
     let duration = tag_text(s, "duration").and_then(|v| v.parse::<i64>().ok());
+    let grace_type = if grace { tag_text(s, "type") } else { None };
+    let (slur_start, slur_stop, articulations) = parse_notations(s);
     let voice = tag_text(s, "voice")
         .and_then(|v| v.parse::<u32>().ok())
         .unwrap_or(1);
@@ -1258,12 +1560,125 @@ fn parse_note(s: &str) -> NoteEv {
         staff,
         chord,
         grace,
+        grace_type,
         tie_start,
         tie_stop,
+        slur_start,
+        slur_stop,
+        articulations,
         tuplet_ratio,
         tuplet_start,
         tuplet_stop,
         measure_rest,
+    }
+}
+
+/// Slur endpoints + closed-subset modifiers from a note body. Unknown
+/// articulation children are ignored (never errors); modifiers emit in
+/// fixed order (`stacc`, `accent`, `tenuto`, `fermata`) for determinism.
+fn parse_notations(s: &str) -> (bool, bool, Vec<String>) {
+    let Some(block) = block_inclusive(s, "notations") else {
+        return (false, false, Vec::new());
+    };
+    let mut start = false;
+    let mut stop = false;
+    let mut pos = 0;
+    while let Some(p) = block[pos..].find("<slur") {
+        let tag = &block[pos + p..];
+        let end = tag.find('>').map(|q| q + 1).unwrap_or(tag.len());
+        let t = &tag[..end];
+        if t.contains("type=\"start\"") {
+            start = true;
+        }
+        if t.contains("type=\"stop\"") {
+            stop = true;
+        }
+        pos += p + end;
+    }
+    let mut arts = Vec::new();
+    if let Some(ab) = block_inclusive(block, "articulations") {
+        if ab.contains("<staccato") {
+            arts.push("stacc".to_string());
+        }
+        if ab.contains("<accent") || ab.contains("strong-accent") {
+            arts.push("accent".to_string());
+        }
+        if ab.contains("<tenuto") {
+            arts.push("tenuto".to_string());
+        }
+    }
+    if block.contains("<fermata") {
+        arts.push("fermata".to_string());
+    }
+    (start, stop, arts)
+}
+
+/// Closed dynamic level spellings (`<f/>` -> `dyn-f`); anything else
+/// (`<other-dynamics>`, …) is not in the vocabulary and stays `None`.
+fn dyn_token_name(tag: &str) -> Option<&'static str> {
+    match tag {
+        "pp" => Some("dyn-pp"),
+        "p" => Some("dyn-p"),
+        "mp" => Some("dyn-mp"),
+        "mf" => Some("dyn-mf"),
+        "f" => Some("dyn-f"),
+        "ff" => Some("dyn-ff"),
+        "sfz" => Some("dyn-sfz"),
+        _ => None,
+    }
+}
+
+fn parse_direction(s: &str) -> DirEv {
+    let mut dynamic = None;
+    if let Some(dd) = block_inclusive(s, "dynamics") {
+        let open_end = dd.find('>').map(|q| q + 1).unwrap_or(dd.len());
+        let inner = &dd[open_end..];
+        if let Some(lt) = inner.find('<') {
+            let name: String = inner[lt + 1..]
+                .chars()
+                .take_while(|c| !matches!(c, ' ' | '\t' | '\n' | '\r' | '/' | '>'))
+                .collect();
+            if name != "/dynamics" {
+                dynamic = dyn_token_name(&name).map(str::to_string);
+            }
+        }
+    }
+    let mut wedge = None;
+    let mut pos = 0;
+    while let Some(p) = s[pos..].find("<wedge") {
+        let tag = &s[pos + p..];
+        let end = tag.find('>').map(|q| q + 1).unwrap_or(tag.len());
+        let t = &tag[..end];
+        if t.contains("type=\"crescendo\"") {
+            wedge = Some("hairpin-cresc-start".to_string());
+        } else if t.contains("type=\"diminuendo\"") {
+            wedge = Some("hairpin-dim-start".to_string());
+        } else if t.contains("type=\"stop\"") {
+            wedge = Some("hairpin-stop".to_string());
+        }
+        pos += p + end;
+    }
+    DirEv { dynamic, wedge }
+}
+
+fn parse_barline(open_tag: &str, body: &str) -> BarEv {
+    let left = open_tag.contains("location=\"left\"");
+    let style = tag_text(body, "bar-style");
+    let mut repeat = None;
+    if let Some(p) = body.find("<repeat") {
+        let tag = &body[p..];
+        let end = tag.find('>').map(|q| q + 1).unwrap_or(tag.len());
+        let t = &tag[..end];
+        if t.contains("direction=\"forward\"") {
+            repeat = Some("forward".to_string());
+        } else if t.contains("direction=\"backward\"") {
+            repeat = Some("backward".to_string());
+        }
+    }
+    BarEv {
+        left,
+        style,
+        repeat,
     }
 }
 

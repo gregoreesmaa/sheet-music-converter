@@ -492,6 +492,7 @@ fn run_strict_f1(args: &StrictF1Args) -> Result<(), Err> {
             beat_type: ref_score.beat_type,
             key_fifths: ref_score.key_fifths,
             parts: Vec::new(),
+            measure_attrs: Vec::new(),
         }
     } else {
         assembly_serialize::parse_score(&hypothesis)

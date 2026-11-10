@@ -38,6 +38,13 @@ KEYS = frozenset(t for t in data.VOCAB if t.startswith('key'))
 TIMES = frozenset(t for t in data.VOCAB if t.startswith('time-'))
 VOICES = frozenset(t for t in data.VOCAB if t.startswith('voice-'))
 TUPLET_STARTS = frozenset(t for t in data.VOCAB if t.startswith('tuplet-start-'))
+GRACE = 'grace'
+MODS = frozenset(['slur-start', 'slur-stop', 'stacc', 'accent', 'tenuto', 'fermata'])
+DYNS = frozenset(t for t in data.VOCAB if t.startswith('dyn-'))
+HAIRS = frozenset(t for t in data.VOCAB if t.startswith('hairpin-'))
+BAR_LEFT = frozenset(['bar-repeat-left'])
+BAR_RIGHT = frozenset(['bar-light-heavy', 'bar-repeat-right', 'bar-double'])
+BAR_LIKES = frozenset([BAR]) | BAR_RIGHT
 
 # Written duration values in quarter beats (mirror decode.rs
 # written_dur) plus the bar-closure epsilon for T2.3 strict duration
@@ -100,7 +107,7 @@ class PrefixState:
                  'run_tok', 'run_len', 'alter_seen', 'dot_seen',
                  'opened', 'recent',
                  'tsig', 'vcurs', 'vscales', 'pend_spans',
-                 'ev_base', 'ev_dots', 'ev_chord')
+                 'ev_base', 'ev_dots', 'ev_chord', 'ev_grace')
 
     def __init__(self, strict=False):
         self.mode = 'bound'
@@ -130,6 +137,7 @@ class PrefixState:
         self.ev_base = None
         self.ev_dots = 0
         self.ev_chord = False
+        self.ev_grace = False
 
     def copy(self):
         """Cheap per-beam copy (all fields are small scalars/lists)."""
@@ -155,6 +163,7 @@ class PrefixState:
         c.ev_base = self.ev_base
         c.ev_dots = self.ev_dots
         c.ev_chord = self.ev_chord
+        c.ev_grace = self.ev_grace
         return c
 
     def _grow(self, n):
@@ -184,7 +193,7 @@ class PrefixState:
 
     def _pending_value(self):
         """Projected quarters of the still-open event (0 if none)."""
-        if self.ev_base is None or self.ev_chord:
+        if self.ev_base is None or self.ev_chord or self.ev_grace:
             return 0.0
         return (self.ev_base * (2.0 - 2.0 ** (-self.ev_dots))
                 * self._open_scale())
@@ -192,7 +201,8 @@ class PrefixState:
     def _dot_overshoots(self):
         """Strict-only: the open event already exceeds the bar."""
         return (self.strict and self.tsig is not None
-                and not self.ev_chord and self.ev_base is not None
+                and not self.ev_chord and not self.ev_grace
+                and self.ev_base is not None
                 and self.vcurs[self.seg] + self._pending_value()
                 > self.tsig + _BAR_EPS)
 
@@ -206,7 +216,7 @@ class PrefixState:
         """
         if not self.strict or self.tsig is None:
             return True
-        if self.ev_chord or self.ev_base is None:
+        if self.ev_chord or self.ev_grace or self.ev_base is None:
             return True
         val = (self.ev_base * (2.0 - 2.0 ** (-(self.ev_dots + 1)))
                * self._open_scale())
@@ -241,17 +251,20 @@ class PrefixState:
 
     def _bound(self, t):
         if t in CLEFS or t in KEYS or t in TIMES:
-            if not self.header_open:
-                raise ValueError('header token in body: %r' % t)
-            if t in TIMES:
+            # Mid-stream attribute changes (bekern+): clef/key/time
+            # may appear at any measure start (or mid-measure voice
+            # cursor). A time token only retunes the books at a true
+            # barline (all cursors idle) -- a courtesy change
+            # mid-bar must not poison the running books.
+            if t in TIMES and all(v == 0.0 for v in self.vcurs):
                 self.tsig = _beats_of(t)
             return 'bound'
         self.header_open = False
-        if t == BAR:
+        if t == BAR or t in BAR_RIGHT:
             # step() appends every token to recent before dispatch, so
             # the previous token is recent[-2] (recent[-1] is t itself).
             if self.strict and len(self.recent) >= 2 \
-                    and self.recent[-2] == BAR:
+                    and self.recent[-2] in BAR_LIKES:
                 raise ValueError('duplicate bar marker')
             self.seg_last = [False]
             self.seg = 0
@@ -262,6 +275,7 @@ class PrefixState:
             self.ev_base = None
             self.ev_dots = 0
             self.ev_chord = False
+            self.ev_grace = False
             return 'bound'
         if t in VOICES:
             n = int(t.split('-')[1])
@@ -292,6 +306,12 @@ class PrefixState:
             if self.vscales[self.seg]:
                 self.vscales[self.seg].pop()
             return 'bound'
+        if t == GRACE:
+            return 'grace'
+        if t in DYNS or t in HAIRS or t in BAR_LEFT:
+            # Measure dynamics, hairpin wedge events and opening
+            # repeats: measure scope, no cursor or span state.
+            return 'bound'
         if t == CHORD:
             if not self.seg_last[self.seg]:
                 raise ValueError('dangling chord marker')
@@ -309,6 +329,7 @@ class PrefixState:
                 self.dot_seen = False
                 self.ev_base = _WRITTEN[t]
                 self.ev_dots = 0
+                self.ev_grace = False
                 return 'dur'
             if t == REST:
                 self.ev_base = None
@@ -349,6 +370,16 @@ class PrefixState:
             self.ev_base = _WRITTEN[t]
             self.ev_dots = 0
             self.mode = 'dur'
+        elif self.mode == 'grace':
+            if t not in DURATIONS:
+                raise ValueError('grace without duration %r' % t)
+            self._drain()
+            self.alter_seen = False
+            self.dot_seen = False
+            self.ev_base = _WRITTEN[t]
+            self.ev_dots = 0
+            self.ev_grace = True
+            self.mode = 'dur'
         elif self.mode == 'dur':
             if t not in STEPS:
                 raise ValueError('bad step token %r' % t)
@@ -374,6 +405,11 @@ class PrefixState:
                             % (self.vcurs[self.seg]
                                + self._pending_value(), self.tsig))
                 return
+            if t in MODS:
+                # Slur/articulation/fermata marks: tail position, no
+                # cursor, span or book state (decode consumes them
+                # the same way).
+                return
             if t == TIE_START:
                 self.mode = 'tiestart'
                 return
@@ -387,6 +423,8 @@ class PrefixState:
             if t == TIE_STOP:
                 self._close_event(True)
                 self.mode = 'bound'
+                return
+            if t in MODS:
                 return
             self._close_event(True)
             self.mode = self._bound(t)
@@ -410,6 +448,9 @@ class PrefixState:
                         % (self.vcurs[self.seg]
                            + self._pending_value(), self.tsig))
                 return
+            if t in MODS:
+                # Fermatas over rests ride the rest tail.
+                return
             self._close_event(False)
             self.mode = self._bound(t)
         else:
@@ -422,7 +463,7 @@ class PrefixState:
             # (mirrors decode.rs: spans drain into every event,
             # chord tones included); chord tones add no duration.
             scale = self._drained_scale()
-            if not self.ev_chord:
+            if not self.ev_chord and not self.ev_grace:
                 val = (self.ev_base * (2.0 - 2.0 ** (-self.ev_dots))
                        * scale)
                 if (self.strict and self.tsig is not None
@@ -435,6 +476,7 @@ class PrefixState:
         self.ev_base = None
         self.ev_dots = 0
         self.ev_chord = False
+        self.ev_grace = False
 
     def cycle_forbidden(self, max_repeats=12):
         """Token STRING that would extend a tight cycle past ``max_repeats``.
@@ -476,8 +518,9 @@ class PrefixState:
             # of failing open after the fact. Non-strict keeps the
             # legacy unconditional set.
             if not (self.strict and self.recent
-                    and self.recent[-1] == BAR):
+                    and self.recent[-1] in BAR_LIKES):
                 allow.add(_T[BAR])
+                allow.update(_T[t] for t in BAR_RIGHT)
             for _vt in VOICES:
                 if self.strict:
                     _vn = int(_vt.split('-')[1])
@@ -504,12 +547,18 @@ class PrefixState:
                 allow.add(_T[TUPLET_STOP])
             if placed if placed is not None else self.seg_last[self.seg]:
                 allow.add(_T[CHORD])
-            if self.header_open:
-                allow.update(_T[t] for t in CLEFS | KEYS | TIMES)
+            allow.update(_T[t] for t in CLEFS | KEYS | TIMES)
+            allow.add(_T[GRACE])
+            allow.update(_T[t] for t in DYNS | HAIRS | BAR_LEFT)
 
         if self.mode == 'bound':
             add_boundary()
             return allow, True
+        if self.mode == 'grace':
+            # Display-only duration follows a grace marker (never
+            # strict-gated: grace steals no time).
+            allow.update(_T[t] for t in DURATIONS)
+            return allow, False
         if self.mode == 'chord':
             allow.update(_T[t] for t in DURATIONS)
             return allow, False
@@ -529,10 +578,12 @@ class PrefixState:
                 allow.add(_T[DOT])
             allow.add(_T[TIE_START])
             allow.add(_T[TIE_STOP])
+            allow.update(_T[t] for t in MODS)
             add_boundary(placed=True)
             return allow, True
         if self.mode == 'tiestart':
             allow.add(_T[TIE_STOP])
+            allow.update(_T[t] for t in MODS)
             add_boundary(placed=True)
             return allow, True
         if self.mode == 'rest':
@@ -549,6 +600,7 @@ class PrefixState:
         if self.mode == 'rest-tail':
             if self._dot_ok():
                 allow.add(_T[DOT])
+            allow.update(_T[t] for t in MODS)
             add_boundary()
             return allow, True
         return _fail_open()
@@ -586,11 +638,9 @@ class _State:
         duration, expects step), 'rest' (after `rest`, expects duration).
         """
         if t in CLEFS or t in KEYS or t in TIMES:
-            if not self.header_open:
-                raise ValueError('header token in body: %r' % t)
             return 'bound'
         self.header_open = False
-        if t == BAR:
+        if t == BAR or t in BAR_RIGHT:
             self.seg_last = [False]
             self.seg = 0
             self.depth = [0]
@@ -611,6 +661,10 @@ class _State:
             if self.depth[self.seg] <= 0:
                 raise ValueError('unmatched tuplet-stop')
             self.depth[self.seg] -= 1
+            return 'bound'
+        if t == GRACE:
+            return 'grace'
+        if t in DYNS or t in HAIRS or t in BAR_LEFT:
             return 'bound'
         if t == CHORD:
             if not self.seg_last[self.seg]:
@@ -643,6 +697,11 @@ def _walk(tokens):
                 raise ValueError('chord on non-duration %r' % t)
             st._drain()
             mode = 'dur'
+        elif mode == 'grace':
+            if t not in DURATIONS:
+                raise ValueError('grace without duration %r' % t)
+            st._drain()
+            mode = 'dur'
         elif mode == 'dur':
             if t not in STEPS:
                 raise ValueError('bad step token %r' % t)
@@ -652,7 +711,7 @@ def _walk(tokens):
                 raise ValueError('bad octave token %r' % t)
             mode = 'pitch-tail'
         elif mode == 'pitch-tail':
-            if t in ALTERS or t == DOT:
+            if t in ALTERS or t == DOT or t in MODS:
                 continue
             if t == TIE_START:
                 mode = 'tiestart'
@@ -669,6 +728,8 @@ def _walk(tokens):
                 st.close_event(True)
                 mode = 'bound'
                 continue
+            if t in MODS:
+                continue
             st.close_event(True)
             mode = st.bound(t)
         elif mode == 'rest':
@@ -676,7 +737,7 @@ def _walk(tokens):
                 raise ValueError('bad rest duration %r' % t)
             mode = 'rest-tail'
         elif mode == 'rest-tail':
-            if t == DOT:
+            if t == DOT or t in MODS:
                 continue
             st.close_event(False)
             mode = st.bound(t)

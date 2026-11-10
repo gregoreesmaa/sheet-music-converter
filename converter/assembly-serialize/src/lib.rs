@@ -44,7 +44,7 @@ fn default_voice() -> u32 {
 }
 
 /// Time signature, e.g. `{"beats": 6, "beat_type": 8}` for 6/8.
-#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TimeSig {
     #[serde(default = "default_beats")]
     pub beats: u32,
@@ -67,6 +67,14 @@ fn default_beat_type() -> u32 {
 /// * `rest: true` (or missing pitch with `rest: true`) marks a rest.
 /// * `onset` / `dur` are in beats (quarter-note units).
 /// * `voice` is 1-based; simultaneous same-voice onsets become chords.
+/// * `grace`: a grace note (occupies no time; `dur` is the engraved
+///   display value used for `<type>`). Renders with `<grace/>` and no
+///   `<duration>`, so it scores as a zero-duration event.
+/// * `slur_start` / `slur_stop`: slur spanner endpoints on this note.
+/// * `articulations`: closed subset (`"stacc"`, `"accent"`, `"tenuto"`,
+///   `"fermata"`), rendered into `<notations>`.
+/// * `tie_start` / `tie_stop`: tie links (rendered as `<tie>`/`<tied>`;
+///   link-faithful, never merged here — merging is the caller's choice).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct NoteInput {
     #[serde(default)]
@@ -79,6 +87,18 @@ pub struct NoteInput {
     pub voice: u32,
     #[serde(default)]
     pub lyric: Option<String>,
+    #[serde(default)]
+    pub grace: bool,
+    #[serde(default)]
+    pub slur_start: bool,
+    #[serde(default)]
+    pub slur_stop: bool,
+    #[serde(default)]
+    pub articulations: Vec<String>,
+    #[serde(default)]
+    pub tie_start: bool,
+    #[serde(default)]
+    pub tie_stop: bool,
 }
 
 /// One named part (staff system) holding an unordered note list.
@@ -92,6 +112,34 @@ pub struct PartInput {
 
 fn default_part_name() -> String {
     "Part 1".to_string()
+}
+
+/// Measure-scoped notation state changes (bekern+ mid-stream headers,
+/// dynamics, hairpins, barlines). `measure` is 1-based. Every field is
+/// a last-wins override for that measure; absent fields inherit the
+/// score state. Short spellings: `dynamic` is one of
+/// `pp|p|mp|mf|f|ff|sfz`, `hairpin` one of `cresc|dim|stop`,
+/// `barline_left` is `repeat-left`, `barline_right` one of
+/// `light-heavy|repeat-right|double`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct MeasureAttr {
+    pub measure: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub clef_sign: Option<char>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub clef_line: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key_fifths: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub time: Option<TimeSig>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dynamic: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hairpin: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub barline_left: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub barline_right: Option<String>,
 }
 
 /// Top-level JSON document. Either `parts` or the flat `notes` shorthand
@@ -115,6 +163,10 @@ pub struct ScoreInput {
     pub notes: Vec<NoteInput>,
     #[serde(default)]
     pub part_name: Option<String>,
+    /// Measure-scoped overrides (see [`MeasureAttr`]); empty when the
+    /// score carries none.
+    #[serde(default)]
+    pub measure_attrs: Vec<MeasureAttr>,
 }
 
 // ---------------------------------------------------------------------------
@@ -122,6 +174,10 @@ pub struct ScoreInput {
 // ---------------------------------------------------------------------------
 
 /// A pitch or rest with absolute tick positions.
+///
+/// `grace` notes are zero-width (they occupy no time): `dur_ticks`
+/// carries the engraved display value for `<type>` only, and layout
+/// never advances the cursor for them.
 #[derive(Debug, Clone)]
 pub struct ScoreNote {
     pub step: char,
@@ -133,6 +189,12 @@ pub struct ScoreNote {
     pub voice: u32,
     pub rest: bool,
     pub lyric: Option<String>,
+    pub grace: bool,
+    pub slur_start: bool,
+    pub slur_stop: bool,
+    pub articulations: Vec<String>,
+    pub tie_start: bool,
+    pub tie_stop: bool,
 }
 
 /// Simultaneous same-voice notes sharing one onset/duration.
@@ -162,6 +224,7 @@ pub struct Score {
     pub beat_type: u32,
     pub key_fifths: i32,
     pub parts: Vec<Part>,
+    pub measure_attrs: Vec<MeasureAttr>,
 }
 
 impl Score {
@@ -599,6 +662,12 @@ pub fn parse_score(input: &ScoreInput) -> Result<(Score, LossTable), String> {
                         voice: n.voice,
                         rest: true,
                         lyric: n.lyric.clone(),
+                        grace: n.grace,
+                        slur_start: n.slur_start,
+                        slur_stop: n.slur_stop,
+                        articulations: n.articulations.clone(),
+                        tie_start: n.tie_start,
+                        tie_stop: n.tie_stop,
                     },
                 ));
                 continue;
@@ -635,22 +704,60 @@ pub fn parse_score(input: &ScoreInput) -> Result<(Score, LossTable), String> {
                     voice: n.voice,
                     rest: false,
                     lyric: n.lyric.clone(),
+                    grace: n.grace,
+                    slur_start: n.slur_start,
+                    slur_stop: n.slur_stop,
+                    articulations: n.articulations.clone(),
+                    tie_start: n.tie_start,
+                    tie_stop: n.tie_stop,
                 },
             ));
         }
 
-        // Sort by (start, voice, midi); input order need not be sorted.
-        tick_notes.sort_by_key(|(_, n)| (n.start_ticks, n.voice, n.midi));
+        // Sort by (start, voice, grace-first, midi); input order need
+        // not be sorted. Grace leads its onset so the scorer reads it
+        // at the pre-note cursor, matching document order on the way
+        // in (a grace sorted after its note would read a full note
+        // later). `sort_by_key` is stable, so remaining ties keep
+        // input order.
+        tick_notes.sort_by_key(|(_, n)| (n.start_ticks, n.voice, !n.grace, n.midi));
 
         // Group simultaneous same-voice notes into chords; clamp overlaps.
+        // Grace notes are zero-width: they never clamp, drop, or advance
+        // the voice cursor, and chord-merge only with matching grace-ness
+        // (a real note sharing a grace onset is sequential, not a chord).
         let mut groups: Vec<ChordGroup> = Vec::new();
         let mut cursor: BTreeMap<u32, i64> = BTreeMap::new();
         for (idx, mut n) in tick_notes {
+            if n.grace {
+                let merge = match groups.last() {
+                    Some(g) => {
+                        !g.members.is_empty()
+                            && g.members[0].grace
+                            && g.voice == n.voice
+                            && g.start_ticks == n.start_ticks
+                            && g.members[0].dur_ticks == n.dur_ticks
+                    }
+                    None => false,
+                };
+                if merge {
+                    groups.last_mut().unwrap().members.push(n);
+                } else {
+                    groups.push(ChordGroup {
+                        start_ticks: n.start_ticks,
+                        dur_ticks: 0,
+                        voice: n.voice,
+                        members: vec![n],
+                    });
+                }
+                continue;
+            }
             // Chord check first: a note starting exactly with the previous
             // group in the same voice extends the chord, it is not overlap.
             if !n.rest {
                 if let Some(g) = groups.last() {
                     if !g.members[0].rest
+                        && !g.members[0].grace
                         && g.voice == n.voice
                         && g.start_ticks == n.start_ticks
                         && g.dur_ticks == n.dur_ticks
@@ -727,6 +834,7 @@ pub fn parse_score(input: &ScoreInput) -> Result<(Score, LossTable), String> {
             beat_type,
             key_fifths: input.key_fifths,
             parts,
+            measure_attrs: input.measure_attrs.clone(),
         },
         losses,
     ))
@@ -791,9 +899,21 @@ fn layout_part(
         for v in &part.voices {
             let mut segs: Vec<Segment> = Vec::new();
             for g in part.groups.iter().filter(|g| g.voice == *v) {
+                // Grace groups are zero-width: they render in the one
+                // bar window containing their onset (a grace exactly on
+                // a barline belongs to the following measure) and never
+                // split.
+                let is_grace = g.members.first().map_or(false, |m| m.grace);
+                if is_grace && (g.start_ticks < m0 || g.start_ticks >= m1) {
+                    continue;
+                }
                 let gs = g.start_ticks.max(m0);
-                let ge = (g.start_ticks + g.dur_ticks).min(m1);
-                if ge <= gs {
+                let ge = if is_grace {
+                    gs
+                } else {
+                    (g.start_ticks + g.dur_ticks).min(m1)
+                };
+                if ge <= gs && !is_grace {
                     continue;
                 }
                 let total = g.start_ticks + g.dur_ticks;
@@ -826,6 +946,12 @@ fn layout_part(
                             voice: *v,
                             rest: true,
                             lyric: None,
+                            grace: false,
+                            slur_start: false,
+                            slur_stop: false,
+                            articulations: Vec::new(),
+                            tie_start: false,
+                            tie_stop: false,
                         },
                         chord: false,
                         dur_ticks: ss - cursor,
@@ -849,6 +975,12 @@ fn layout_part(
                         voice: *v,
                         rest: true,
                         lyric: None,
+                        grace: false,
+                        slur_start: false,
+                        slur_stop: false,
+                        articulations: Vec::new(),
+                        tie_start: false,
+                        tie_stop: false,
                     },
                     chord: false,
                     dur_ticks: m1 - cursor,
@@ -873,6 +1005,76 @@ fn layout_part(
     result
 }
 
+/// `<tie>` elements for one segment: barline-split articulation wins;
+/// note-level tie flags render only when the segment is unsplit (a
+/// split link already carries its own ties; doubling them would fake
+/// extra segments to the scorer).
+fn tie_elements(seg: &Segment) -> (bool, bool) {
+    if seg.tie_in || seg.tie_out {
+        (seg.tie_out, seg.tie_in)
+    } else {
+        (seg.note.tie_start, seg.note.tie_stop)
+    }
+}
+
+/// `<tied>` elements for one segment (same sourcing as [`tie_elements`]).
+fn tied_xml(seg: &Segment) -> String {
+    let (start, stop) = tie_elements(seg);
+    let mut out = String::new();
+    if start {
+        out.push_str("<tied type=\"start\"/>");
+    }
+    if stop {
+        out.push_str("<tied type=\"stop\"/>");
+    }
+    out
+}
+
+/// `<notations>` block for one segment: tied + slurs + articulations +
+/// fermata. Empty when the segment carries none. Rests only ever carry
+/// fermatas (the corpus has no slurred/articulated rests), but the
+/// rendering is uniform.
+fn notations_xml(seg: &Segment) -> String {
+    let tied = tied_xml(seg);
+    let mut slurs = String::new();
+    if seg.note.slur_start {
+        slurs.push_str("<slur type=\"start\" number=\"1\"/>");
+    }
+    if seg.note.slur_stop {
+        slurs.push_str("<slur type=\"stop\" number=\"1\"/>");
+    }
+    let mut arts = String::new();
+    for a in &seg.note.articulations {
+        match a.as_str() {
+            "stacc" => arts.push_str("<staccato/>"),
+            "accent" => arts.push_str("<accent/>"),
+            "tenuto" => arts.push_str("<tenuto/>"),
+            _ => {}
+        }
+    }
+    let fermata = seg
+        .note
+        .articulations
+        .iter()
+        .any(|a| a == "fermata");
+    if tied.is_empty() && slurs.is_empty() && arts.is_empty() && !fermata {
+        return String::new();
+    }
+    let mut out = String::from("        <notations>");
+    out.push_str(&tied);
+    out.push_str(&slurs);
+    if !arts.is_empty() {
+        out.push_str("<articulations>");
+        out.push_str(&arts);
+        out.push_str("</articulations>");
+    }
+    if fermata {
+        out.push_str("<fermata/>");
+    }
+    out.push_str("</notations>\n");
+    out
+}
+
 fn push_note_xml(
     out: &mut String,
     seg: &Segment,
@@ -880,6 +1082,58 @@ fn push_note_xml(
     losses: &mut LossTable,
     part_name: &str,
 ) {
+    // Grace notes occupy no time: `<grace/>` plus the engraved `<type>`
+    // for display, and no `<duration>` (which is also what the scorer
+    // reads, so grace round-trips as zero-duration events).
+    if seg.note.grace {
+        out.push_str("      <note>\n");
+        if seg.chord {
+            out.push_str("        <chord/>\n");
+        }
+        out.push_str("        <grace/>\n");
+        if seg.note.rest {
+            out.push_str("        <rest/>\n");
+        } else {
+            out.push_str(&format!(
+                "        <pitch><step>{}</step>{}<octave>{}</octave></pitch>\n",
+                seg.note.step,
+                if seg.note.alter != 0 {
+                    format!("<alter>{}</alter>", seg.note.alter)
+                } else {
+                    String::new()
+                },
+                seg.note.octave,
+            ));
+        }
+        let (typename, dots, shown) = quantize_duration(seg.note.dur_ticks, divisions);
+        if shown != seg.note.dur_ticks {
+            losses.push(
+                "loss",
+                "note-type-approximated",
+                format!(
+                    "{} ticks shown as {typename}{} ({} ticks)",
+                    seg.note.dur_ticks,
+                    ".".repeat(dots as usize),
+                    shown
+                ),
+                Some(part_name.to_string()),
+                None,
+            );
+        }
+        out.push_str(&format!("        <voice>{}</voice>\n", seg.note.voice));
+        out.push_str(&format!("        <type>{typename}</type>\n"));
+        for _ in 0..dots {
+            out.push_str("        <dot/>\n");
+        }
+        if !seg.note.rest {
+            if let Some(acc) = accidental_name(seg.note.alter) {
+                out.push_str(&format!("        <accidental>{acc}</accidental>\n"));
+            }
+        }
+        out.push_str(&notations_xml(seg));
+        out.push_str("      </note>\n");
+        return;
+    }
     // `<duration>` carries the exact tick count (timing is lossless).
     // `<type>` is display-only: the nearest type+dots value is shown and
     // any discrepancy is logged as display loss.
@@ -918,43 +1172,94 @@ fn push_note_xml(
         ));
     }
     out.push_str(&format!("        <duration>{dur}</duration>\n"));
-    if seg.tie_in || seg.tie_out {
-        if seg.tie_out {
-            out.push_str("        <tie type=\"start\"/>\n");
-        }
-        if seg.tie_in {
-            out.push_str("        <tie type=\"stop\"/>\n");
-        }
+    let (tie_start, tie_stop) = tie_elements(seg);
+    if tie_start {
+        out.push_str("        <tie type=\"start\"/>\n");
+    }
+    if tie_stop {
+        out.push_str("        <tie type=\"stop\"/>\n");
     }
     out.push_str(&format!("        <voice>{}</voice>\n", seg.note.voice));
     out.push_str(&format!("        <type>{typename}</type>\n"));
     for _ in 0..dots {
         out.push_str("        <dot/>\n");
     }
+    let notations = notations_xml(seg);
     if !seg.note.rest {
         if let Some(acc) = accidental_name(seg.note.alter) {
             out.push_str(&format!("        <accidental>{acc}</accidental>\n"));
         }
-        if seg.tie_in || seg.tie_out {
-            out.push_str("        <notations><tied");
-            if seg.tie_out && seg.tie_in {
-                out.push_str(" type=\"start\"/>");
-                out.push_str("<tied type=\"stop\"/>");
-            } else if seg.tie_out {
-                out.push_str(" type=\"start\"/>");
-            } else {
-                out.push_str(" type=\"stop\"/>");
-            }
-            out.push_str("</notations>\n");
-        }
+        out.push_str(&notations);
         if let Some(ly) = &seg.note.lyric {
             out.push_str(&format!(
                 "        <lyric><text>{}</text></lyric>\n",
                 escape_xml(ly)
             ));
         }
+    } else {
+        out.push_str(&notations);
     }
     out.push_str("      </note>\n");
+}
+
+/// `<clef>` element for a recorded sign/line. The token spelling for a
+/// percussion clef is `p` (single char); MusicXML spells it
+/// `percussion`, and the pair re-parses to the same token.
+fn clef_xml(sign: char, line: u32) -> String {
+    let name = match sign {
+        'p' => "percussion".to_string(),
+        s => s.to_string(),
+    };
+    format!("        <clef><sign>{name}</sign><line>{line}</line></clef>\n")
+}
+
+/// Measure-scoped override for one 1-based measure number, if any.
+fn measure_attr(score: &Score, measure: u32) -> Option<&MeasureAttr> {
+    score
+        .measure_attrs
+        .iter()
+        .find(|a| a.measure == measure)
+}
+
+/// `<direction>` carrying one measure-level dynamic mark.
+fn dyn_direction_xml(dynamic: &str) -> String {
+    format!(
+        "      <direction placement=\"below\"><direction-type><dynamics><{dynamic}/></dynamics></direction-type></direction>\n"
+    )
+}
+
+/// `<direction>` carrying one hairpin wedge event.
+fn hairpin_direction_xml(hairpin: &str) -> String {
+    let wedge = match hairpin {
+        "cresc" => "crescendo",
+        "dim" => "diminuendo",
+        _ => "stop",
+    };
+    format!(
+        "      <direction placement=\"below\"><direction-type><wedge type=\"{wedge}\"/></direction-type></direction>\n"
+    )
+}
+
+/// `<barline>` for a recorded bar style. The rendering re-parses to the
+/// same token (repeat direction wins over style, like the importer), so
+/// barlines are idempotent across round trips.
+fn barline_xml(right: bool, style: &str) -> String {
+    let loc = if right { "right" } else { "left" };
+    match style {
+        "repeat-left" => format!(
+            "      <barline location=\"{loc}\"><bar-style>heavy-light</bar-style><repeat direction=\"forward\"/></barline>\n"
+        ),
+        "repeat-right" => format!(
+            "      <barline location=\"{loc}\"><bar-style>light-heavy</bar-style><repeat direction=\"backward\"/></barline>\n"
+        ),
+        "light-heavy" => {
+            format!("      <barline location=\"{loc}\"><bar-style>light-heavy</bar-style></barline>\n")
+        }
+        "double" => {
+            format!("      <barline location=\"{loc}\"><bar-style>light-light</bar-style></barline>\n")
+        }
+        _ => String::new(),
+    }
 }
 
 /// Render the score as MusicXML 3.1 partwise.
@@ -962,7 +1267,10 @@ fn push_note_xml(
 /// The output starts with the XML declaration and
 /// `<score-partwise version="3.1">`. One `<part>` per input part, one
 /// `<measure>` per bar, first voice written straight, further voices after
-/// `<backup>`, each voice rest-filled to the full bar.
+/// `<backup>`, each voice rest-filled to the full bar. Measure-scoped
+/// overrides ([`MeasureAttr`]: mid-stream clef/key/time changes,
+/// dynamics, hairpins, barlines) render as `<attributes>`,
+/// `<direction>` and `<barline>` elements at their measure.
 pub fn to_musicxml(score: &Score, losses: &mut LossTable) -> String {
     let mut out = String::new();
     out.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n");
@@ -993,22 +1301,63 @@ pub fn to_musicxml(score: &Score, losses: &mut LossTable) -> String {
         let layout = layout_part(score, part, losses);
         for (m, voices) in layout.iter().enumerate() {
             out.push_str(&format!("    <measure number=\"{}\">\n", m + 1));
+            let attrs = measure_attr(score, m as u32 + 1);
             if m == 0 {
+                let (clef_s, clef_l) = match attrs {
+                    Some(a) => (
+                        a.clef_sign.unwrap_or('G'),
+                        a.clef_line.unwrap_or(2),
+                    ),
+                    None => ('G', 2),
+                };
+                let key = attrs
+                    .and_then(|a| a.key_fifths)
+                    .unwrap_or(score.key_fifths);
+                let (beats, beat_type) = match attrs.and_then(|a| a.time) {
+                    Some(t) => (t.beats, t.beat_type),
+                    None => (score.beats, score.beat_type),
+                };
                 out.push_str("      <attributes>\n");
                 out.push_str(&format!(
                     "        <divisions>{}</divisions>\n",
                     score.divisions
                 ));
+                out.push_str(&format!("        <key><fifths>{key}</fifths></key>\n"));
                 out.push_str(&format!(
-                    "        <key><fifths>{}</fifths></key>\n",
-                    score.key_fifths
+                    "        <time><beats>{beats}</beats><beat-type>{beat_type}</beat-type></time>\n",
                 ));
-                out.push_str(&format!(
-                    "        <time><beats>{}</beats><beat-type>{}</beat-type></time>\n",
-                    score.beats, score.beat_type,
-                ));
-                out.push_str("        <clef><sign>G</sign><line>2</line></clef>\n");
+                out.push_str(&clef_xml(clef_s, clef_l));
                 out.push_str("      </attributes>\n");
+            } else if let Some(a) = attrs {
+                let has_clef = a.clef_sign.is_some() || a.clef_line.is_some();
+                if has_clef || a.key_fifths.is_some() || a.time.is_some() {
+                    out.push_str("      <attributes>\n");
+                    if has_clef {
+                        out.push_str(&clef_xml(
+                            a.clef_sign.unwrap_or('G'),
+                            a.clef_line.unwrap_or(2),
+                        ));
+                    }
+                    if let Some(k) = a.key_fifths {
+                        out.push_str(&format!("        <key><fifths>{k}</fifths></key>\n"));
+                    }
+                    if let Some(t) = a.time {
+                        out.push_str(&format!(
+                            "        <time><beats>{}</beats><beat-type>{}</beat-type></time>\n",
+                            t.beats, t.beat_type,
+                        ));
+                    }
+                    out.push_str("      </attributes>\n");
+                }
+            }
+            if let Some(b) = attrs.and_then(|a| a.barline_left.as_deref()) {
+                out.push_str(&barline_xml(false, b));
+            }
+            if let Some(d) = attrs.and_then(|a| a.dynamic.as_deref()) {
+                out.push_str(&dyn_direction_xml(d));
+            }
+            if let Some(h) = attrs.and_then(|a| a.hairpin.as_deref()) {
+                out.push_str(&hairpin_direction_xml(h));
             }
             for (vi, (voice, segs)) in voices.iter().enumerate() {
                 let _ = voice;
@@ -1021,6 +1370,9 @@ pub fn to_musicxml(score: &Score, losses: &mut LossTable) -> String {
                 for s in segs {
                     push_note_xml(&mut out, s, score.divisions, losses, &part.name);
                 }
+            }
+            if let Some(b) = attrs.and_then(|a| a.barline_right.as_deref()) {
+                out.push_str(&barline_xml(true, b));
             }
             out.push_str("    </measure>\n");
         }
@@ -1099,17 +1451,63 @@ pub fn to_mscx(score: &Score, losses: &mut LossTable) -> String {
     for (i, part) in score.parts.iter().enumerate() {
         out.push_str(&format!("    <Staff id=\"{}\">\n", i + 1));
         let layout = layout_part(score, part, losses);
+        let mut cur_sig = (score.beats, score.beat_type);
+        let mut cur_key = score.key_fifths;
         for (m, voices) in layout.iter().enumerate() {
             out.push_str("      <Measure>\n");
-            if m == 0 {
+            // Mid-stream time/key changes render like the opening ones;
+            // every other measure attr (clefs, dynamics, hairpins,
+            // barlines, grace) is outside the .mscx subset and logged.
+            if let Some(a) = measure_attr(score, m as u32 + 1) {
+                if let Some(t) = a.time {
+                    cur_sig = (t.beats, t.beat_type);
+                }
+                if let Some(k) = a.key_fifths {
+                    cur_key = k;
+                }
+            }
+            if m == 0
+                || measure_attr(score, m as u32 + 1).is_some_and(|a| a.time.is_some())
+            {
                 out.push_str(&format!(
                     "        <TimeSig><sigN>{}</sigN><sigD>{}</sigD></TimeSig>\n",
-                    score.beats, score.beat_type
+                    cur_sig.0, cur_sig.1
                 ));
+            }
+            if m == 0
+                || measure_attr(score, m as u32 + 1).is_some_and(|a| a.key_fifths.is_some())
+            {
                 out.push_str(&format!(
                     "        <KeySig><accidental>{}</accidental></KeySig>\n",
-                    score.key_fifths
+                    cur_key
                 ));
+            }
+            if let Some(a) = measure_attr(score, m as u32 + 1) {
+                for (present, kind) in [
+                    (
+                        a.clef_sign.is_some() || a.clef_line.is_some(),
+                        "mscx-clef-dropped",
+                    ),
+                    (a.dynamic.is_some(), "mscx-dynamic-dropped"),
+                    (a.hairpin.is_some(), "mscx-hairpin-dropped"),
+                    (
+                        a.barline_left.is_some() || a.barline_right.is_some(),
+                        "mscx-barline-dropped",
+                    ),
+                ] {
+                    if present {
+                        losses.push(
+                            "loss",
+                            kind,
+                            format!(
+                                "measure {}: {kind} (outside the .mscx subset)",
+                                m + 1
+                            ),
+                            Some(part.name.clone()),
+                            None,
+                        );
+                    }
+                }
             }
             for (_voice, segs) in voices {
                 out.push_str("        <voice>\n");
@@ -1120,6 +1518,17 @@ pub fn to_mscx(score: &Score, losses: &mut LossTable) -> String {
                     let head = &segs[k];
                     let (dtype, dots) = mscx_duration_type(head.dur_ticks, score.divisions);
                     if head.note.rest {
+                        if head.note.grace {
+                            losses.push(
+                                "loss",
+                                "mscx-grace-dropped",
+                                "grace rest dropped in .mscx (subset has no grace)".to_string(),
+                                Some(part.name.clone()),
+                                None,
+                            );
+                            k += 1;
+                            continue;
+                        }
                         out.push_str("          <Rest>\n");
                         out.push_str(&format!(
                             "            <durationType>{dtype}</durationType>\n"
@@ -1135,8 +1544,26 @@ pub fn to_mscx(score: &Score, losses: &mut LossTable) -> String {
                     while k + run.len() < segs.len() && segs[k + run.len()].chord {
                         run.push(&segs[k + run.len()]);
                     }
+                    if run.iter().any(|s| s.note.grace) {
+                        losses.push(
+                            "loss",
+                            "mscx-grace-dropped",
+                            format!(
+                                "grace run of {} notes dropped in .mscx (subset has no grace)",
+                                run.len()
+                            ),
+                            Some(part.name.clone()),
+                            None,
+                        );
+                        k += run.len();
+                        continue;
+                    }
                     for s in &run {
-                        if s.tie_in || s.tie_out {
+                        if s.tie_in
+                            || s.tie_out
+                            || s.note.tie_start
+                            || s.note.tie_stop
+                        {
                             losses.push(
                                 "loss",
                                 "mscx-tie-dropped",
@@ -1627,7 +2054,9 @@ pub fn validate_musicxml(xml: &str) -> Vec<Issue> {
                         format!("measure {mnum}: pitched note without step+octave"),
                     ));
                 }
-                if !nb.contains("<duration>") {
+                // Grace notes correctly carry no `<duration>` (they steal
+                // no time); requiring one would reject valid notation.
+                if !nb.contains("<grace") && !nb.contains("<duration>") {
                     out.push(error(
                         "xml-duration",
                         format!("measure {mnum}: note without duration"),

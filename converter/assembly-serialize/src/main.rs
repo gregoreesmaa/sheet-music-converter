@@ -7,7 +7,7 @@ use std::process::ExitCode;
 
 use assembly_serialize::{
     bekern::to_bekern,
-    decode::decode_bekern,
+    decode::{decode_bekern, decode_bekern_unmerged},
     example_input, has_errors,
     musicxml_import::{
         bekern_events, page_breaks, score_input_from_musicxml, score_inputs_by_page,
@@ -387,7 +387,10 @@ fn bekern_default_stem(input: &Path) -> String {
 fn cmd_bekern2musicxml(a: &Bekern2MusicxmlArgs) -> Result<(), Err> {
     let text =
         fs::read_to_string(&a.input).map_err(|e| format!("read {}: {e}", a.input.display()))?;
-    let input = decode_bekern(&text).map_err(|e| format!("{}: {e}", a.input.display()))?;
+    // Link-faithful decode: the strict-xml oracle compares tie
+    // segments, so every tie link must render as its own note.
+    let input =
+        decode_bekern_unmerged(&text).map_err(|e| format!("{}: {e}", a.input.display()))?;
     let (score, mut losses) =
         parse_score(&input).map_err(|e| format!("{}: {e}", a.input.display()))?;
     let stem = a
@@ -802,7 +805,9 @@ mod cli_tests {
     fn bekern2musicxml_matches_pack_on_same_notes() {
         // The new command must behave identically to pack: decode the
         // fixture to notes, pack those notes, and require byte-identical
-        // .musicxml / loss.json / validation.json.
+        // .musicxml / loss.json / validation.json. Both sides decode
+        // link-faithfully (unmerged): tie links render as their own
+        // notes with tie marks, never merged.
         let dir = scratch_dir("equiv");
         let bekern = dir.join("page-bekern.txt");
         fs::write(&bekern, FIXTURE).expect("fixture");
@@ -814,7 +819,7 @@ mod cli_tests {
         })
         .expect("bekern2musicxml succeeds");
 
-        let decoded = decode_bekern(FIXTURE).expect("fixture decodes");
+        let decoded = decode_bekern_unmerged(FIXTURE).expect("fixture decodes");
         let notes_path = dir.join("notes.json");
         fs::write(
             &notes_path,
