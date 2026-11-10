@@ -219,6 +219,20 @@ class PrefixState:
         return (self.vcurs[self.seg] + self._pending_value()
                 + base * self._open_scale() > self.tsig + _BAR_EPS)
 
+    def _bar_is_full(self):
+        """Strict-only: the bar is full counting the still-open event.
+
+        ``vcurs`` lags by one event (it only closes on the next
+        boundary token), so fullness must add the open event's
+        projected value -- otherwise a full bar of notes still offers
+        REST and traps the decoder in rest-mode with every duration
+        overshooting (all logits -inf). ``_BAR_EPS`` absorbs tuplet/dot
+        float dust. Non-strict never reports full.
+        """
+        return (self.strict and self.tsig is not None
+                and self.vcurs[self.seg] + self._pending_value()
+                >= self.tsig - _BAR_EPS)
+
     def _drain(self):
         self.depth[self.seg] += self.pending
         self.pending = 0
@@ -472,7 +486,12 @@ class PrefixState:
             for t in DURATIONS:
                 if not self._blocks_duration(_WRITTEN[t]):
                     allow.add(_T[t])
-            allow.add(_T[REST])
+            # T2.4b: a full bar must not offer REST -- entering
+            # rest-mode with every duration overshooting traps the
+            # decoder with all logits -inf. BAR_REST stays (it jumps
+            # to the barline).
+            if not self._bar_is_full():
+                allow.add(_T[REST])
             allow.add(_T[BAR_REST])
             if self.depth[self.seg] > 0:
                 allow.add(_T[TUPLET_STOP])
@@ -510,6 +529,12 @@ class PrefixState:
             add_boundary(placed=True)
             return allow, True
         if self.mode == 'rest':
+            if self._bar_is_full():
+                # Full bar: no duration fits (each overshoots);
+                # entry is masked at the boundary, so this only
+                # fires on paths that bypass the mask. Non-strict
+                # never reports full.
+                return allow, False
             for t in DURATIONS:
                 if not self._blocks_duration(_WRITTEN[t]):
                     allow.add(_T[t])

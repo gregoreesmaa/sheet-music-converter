@@ -62,6 +62,75 @@ class FakeNet:
         return [list(self._ids)]
 
 
+class TestVisualSystemGroupsSRef(unittest.TestCase):
+    """T2.4c: gap grouping uses the header staff count when it divides.
+
+    ``factor=3.5`` over-splits quartet/piano systems (10 groups where
+    the header says S_ref=4); chunking by S_ref fixes it, keeping the
+    factor path when the detected count is not evenly divisible.
+    """
+
+    def _staves(self, n, gap=12.0, h=40.0):
+        staves = []
+        y = 0.0
+        for _ in range(n):
+            staves.append({'x1': 0.0, 'y1': y,
+                           'x2': 100.0, 'y2': y + h})
+            y += h + gap
+        return staves
+
+    def test_even_split_by_s_ref(self):
+        groups = esg.visual_system_groups(
+            self._staves(8), space=8.0, s_ref=4)
+        self.assertEqual([len(g) for g in groups], [4, 4])
+
+    def test_uneven_count_keeps_factor_path(self):
+        groups = esg.visual_system_groups(
+            self._staves(5), space=8.0, s_ref=4)
+        # Uniform 12px gaps never exceed 3.5*8px: one legacy group.
+        self.assertEqual(len(groups), 1)
+        self.assertEqual(len(groups[0]), 5)
+
+    def test_factor_path_unchanged_without_s_ref(self):
+        staves = self._staves(4, gap=12.0)
+        staves[2]['y1'] += 200.0
+        staves[2]['y2'] += 200.0
+        staves[3]['y1'] += 200.0
+        staves[3]['y2'] += 200.0
+        groups = esg.visual_system_groups(staves, space=8.0)
+        self.assertEqual([len(g) for g in groups], [2, 2])
+
+
+class TestSuite31PageBoxesSRef(unittest.TestCase):
+    """T2.4c: suite31 boxes forward s_ref to both clean and photo grouping."""
+
+    def test_s_ref_chunks_detected_staves(self):
+        import build_sys_data as bsd
+        staves = []
+        y = 0.0
+        for _ in range(4):
+            staves.append({'x1': 0.0, 'y1': y,
+                           'x2': 100.0, 'y2': y + 40.0})
+            y += 52.0
+        with tempfile.TemporaryDirectory(prefix='t24_sref_') as tmp:
+            clean = Path(tmp) / 'clean.png'
+            photo = Path(tmp) / 'photo.png'
+            Image.new('RGB', (200, 300), (255, 255, 255)).save(clean)
+            Image.new('RGB', (200, 300), (255, 255, 255)).save(photo)
+            with mock.patch.object(
+                    esg.bgate, 'run_system_breaks',
+                    side_effect=RuntimeError('no spans')), \
+                 mock.patch.object(
+                    bsd, 'neural_detect_staves',
+                    return_value=(staves, 8.0)):
+                got = esg.suite31_page_boxes(
+                    str(clean), str(photo), 'dummy.musicxml', s_ref=2)
+        self.assertIsNotNone(got)
+        clean_boxes, deg_boxes, _src = got
+        self.assertEqual(len(clean_boxes), 2)
+        self.assertEqual(len(deg_boxes), 2)
+
+
 class TestDecodeSystemV2KeepsStringHypotheses(unittest.TestCase):
     def test_string_hypothesis_survives_validation(self):
         t = data.TOKEN_TO_ID

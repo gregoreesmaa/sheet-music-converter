@@ -13,6 +13,7 @@ import torch
 sys.path.insert(0, r'D:\projects\sheet-music-converter\tmp-train\mvd')
 
 import model
+import data as data_mod
 from data import VOCAB
 
 VOCAB_SIZE = len(VOCAB) + 3  # PAD, BOS, EOS
@@ -339,6 +340,55 @@ class TestT22Hybrid(unittest.TestCase):
 class TestT23CollapseFixes(unittest.TestCase):
     def test_encode_masked_stats_ignore_masked_cells(self):
         test_encode_masked_stats_ignore_masked_cells()
+
+
+class TestT24BeamSelect(unittest.TestCase):
+    """T2.4a: closed beams rank by score; the closed flag needs a bar end.
+
+    Old key ``(closed, score)`` let a 1-measure closed stub outrank a
+    500-token open rollout on the closed flag alone. The new rank key
+    sorts by score first and only credits closed beams whose stream
+    ends at a bar boundary, so behavior is identical whenever every
+    beam closes at a bar line.
+    """
+
+    EOS = len(VOCAB) + 2  # vocab = len(VOCAB)+3; PAD/BOS/EOS trail it
+
+    def _ids(self, toks):
+        return [data_mod.TOKEN_TO_ID[t] for t in toks]
+
+    def test_ends_at_bar_true_only_with_trailing_bar(self):
+        full = self._ids(['clef-G-2', 'key+0', 'time-4-4', 'quarter',
+                          'C', '4', 'bar']) + [self.EOS]
+        self.assertTrue(model._beam_ends_at_bar(full, self.EOS))
+        mid = self._ids(['clef-G-2', 'key+0', 'time-4-4', 'quarter',
+                         'C', '4']) + [self.EOS]
+        self.assertFalse(model._beam_ends_at_bar(mid, self.EOS))
+        self.assertFalse(model._beam_ends_at_bar([], self.EOS))
+        self.assertFalse(model._beam_ends_at_bar([self.EOS], self.EOS))
+
+    def test_short_closed_stub_loses_to_better_open_rollout(self):
+        stub = self._ids(['clef-G-2', 'key+0', 'time-4-4', 'quarter',
+                          'C', '4']) + [self.EOS]
+        rollout = self._ids(
+            ['clef-G-2', 'key+0', 'time-4-4'] + ['quarter', 'C', '4'] * 60
+            + ['bar'])
+        stub_key = model._beam_rank_key(-1.0, True, stub, self.EOS)
+        open_key = model._beam_rank_key(-0.9, False, rollout, self.EOS)
+        self.assertLess(stub_key, open_key)
+
+    def test_closed_at_bar_still_wins_ties_and_ranks_by_score(self):
+        at_bar = self._ids(['clef-G-2', 'key+0', 'time-4-4', 'quarter',
+                            'C', '4', 'bar']) + [self.EOS]
+        mid = self._ids(['clef-G-2', 'key+0', 'time-4-4', 'quarter',
+                         'C', '4']) + [self.EOS]
+        # Same score: bar-complete closed outranks mid-measure closed.
+        self.assertLess(model._beam_rank_key(-1.0, True, mid, self.EOS),
+                        model._beam_rank_key(-1.0, True, at_bar, self.EOS))
+        # All closed at bar lines: pure score order (legacy behavior).
+        lo = model._beam_rank_key(-2.0, True, at_bar, self.EOS)
+        hi = model._beam_rank_key(-1.0, True, at_bar, self.EOS)
+        self.assertLess(lo, hi)
 
 
 if __name__ == '__main__':

@@ -705,17 +705,25 @@ def suite31_page_refs(gt_path, sys_stem, workdir):
     return toks, page_notes
 
 
-def visual_system_groups(staves, space, factor=3.5):
+def visual_system_groups(staves, space, factor=3.5, s_ref=None):
     """Gap-rule visual grouping (suite31 pages without engraved breaks).
 
     Staves sorted by ``y1`` split wherever the inter-staff gap exceeds
     ``factor * space`` (within-system staff gaps are ~1 space; system
-    gaps are several). Returns ``None`` on empty input; the result
-    carries no measure-span contract (page-level refs only).
+    gaps are several). When ``s_ref`` (the reference header staff count,
+    i.e. the number of ``clef-*`` tokens) evenly divides the detected
+    staff count, staves chunk into consecutive groups of ``s_ref`` --
+    the gap rule over-splits quartet/piano systems (e.g. 10 groups where
+    the header says 4 staves per system). Returns ``None`` on empty
+    input; the result carries no measure-span contract (page-level refs
+    only).
     """
     if not staves:
         return None
     ordered = sorted(staves, key=lambda s: s['y1'])
+    if s_ref and s_ref > 0 and len(ordered) % s_ref == 0:
+        return [ordered[i:i + s_ref]
+                for i in range(0, len(ordered), s_ref)]
     groups, cur = [], [ordered[0]]
     for prev, nxt in zip(ordered, ordered[1:]):
         if nxt['y1'] - prev['y2'] > factor * space:
@@ -743,14 +751,16 @@ def pad_staff_boxes(groups, space, w, h):
     return boxes
 
 
-def suite31_page_boxes(clean_path, photo_path, gt_path):
+def suite31_page_boxes(clean_path, photo_path, gt_path, s_ref=None):
     """Visual system boxes for a suite31 piece (clean + photo).
 
     Tries the proven span-based grouping first (pieces whose GT carries
     print breaks); falls back to gap-rule visual grouping. Photo boxes
     prefer own-page detection (count-matched) else scaled clean boxes.
-    Returns ``(clean_boxes, photo_boxes, box_source)``; ``None`` pieces
-    are skipped by the caller.
+    ``s_ref`` (reference header staff count) forwards to the gap-rule
+    fallback for both clean and photo detections. Returns
+    ``(clean_boxes, photo_boxes, box_source)``; ``None`` pieces are
+    skipped by the caller.
     """
     import build_sys_data as bsd
     cw, ch = Image.open(clean_path).size
@@ -767,7 +777,7 @@ def suite31_page_boxes(clean_path, photo_path, gt_path):
             staves, space = bsd.neural_detect_staves(str(clean_path))
         except (OSError, ValueError):
             return None
-        groups = visual_system_groups(staves, space)
+        groups = visual_system_groups(staves, space, s_ref=s_ref)
         if groups is None:
             return None
         clean_boxes = pad_staff_boxes(groups, space, cw, ch)
@@ -776,7 +786,7 @@ def suite31_page_boxes(clean_path, photo_path, gt_path):
     dw, dh = Image.open(photo_path).size
     try:
         dstaves, dspace = bsd.neural_detect_staves(str(photo_path))
-        dgroups = visual_system_groups(dstaves, dspace)
+        dgroups = visual_system_groups(dstaves, dspace, s_ref=s_ref)
         if dgroups is not None and len(dgroups) == len(clean_boxes):
             deg_boxes = pad_staff_boxes(dgroups, dspace, dw, dh)
             if deg_boxes is not None:
@@ -820,7 +830,13 @@ def run_suite31(args, net, heat_net, workdir, device):
             gt = suite / piece['gt']['file']
             clean = suite / piece['clean']['file']
             photo = suite / piece['photo']['file']
-            got = suite31_page_boxes(str(clean), str(photo), str(gt))
+            ref_page_toks, page_ref_notes = suite31_page_refs(
+                gt, 's31-' + slug, workdir)
+            ref_head, _ref_body = split_head_body(ref_page_toks)
+            s_ref = sum(1 for _t in ref_head
+                        if _t.startswith('clef-')) or None
+            got = suite31_page_boxes(str(clean), str(photo), str(gt),
+                                     s_ref=s_ref)
             if got is None:
                 prow.update({'skipped': True,
                              'reason': 'system-grouping-ambiguous'})
@@ -828,8 +844,6 @@ def run_suite31(args, net, heat_net, workdir, device):
                 print('%s SKIP system-grouping-ambiguous' % slug, flush=True)
                 continue
             clean_boxes, deg_boxes, deg_src = got
-            ref_page_toks, page_ref_notes = suite31_page_refs(
-                gt, 's31-' + slug, workdir)
             for domain, page_img, boxes in (
                     ('clean', clean, clean_boxes),
                     ('photo', photo, deg_boxes)):

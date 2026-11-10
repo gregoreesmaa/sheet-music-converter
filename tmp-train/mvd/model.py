@@ -239,6 +239,32 @@ def _load_timm_trunk_(features, model_name='convnext_tiny.in12k_ft_in1k'):
     return n_loaded, n_skipped
 
 
+def _beam_ends_at_bar(hist, eos_id):
+    """True iff a beam's token stream ends at a bar boundary.
+
+    Special ids (EOS/PAD/BOS live past ``len(data.VOCAB)``) are
+    filtered, so a closed beam's trailing EOS never masks the last
+    content token. An empty stream (immediate EOS) is not bar-complete.
+    Pure read of ``hist``; used to gate the closed-first beam bonus.
+    """
+    toks = [data.VOCAB[int(i)] for i in hist
+            if 0 <= int(i) < len(data.VOCAB)]
+    return bool(toks) and toks[-1] == grammar.BAR
+
+
+def _beam_rank_key(score, closed, hist, eos_id):
+    """Beam selection key, higher = better (T2.4a).
+
+    Ranks by length-normalized score FIRST; the closed flag only counts
+    when the beam ends at a bar boundary. A 1-measure closed stub can
+    no longer outrank a 500-token open rollout on the closed flag
+    alone, while all-closed-at-bar selections reduce to pure score
+    order (legacy behavior).
+    """
+    return (float(score),
+            1 if (closed and _beam_ends_at_bar(hist, eos_id)) else 0)
+
+
 class MvdNet(nn.Module):
     def __init__(self, vocab, d_model=256, layers=4, heads=8,
                  dim_ff=1024, dropout=0.1, anisotropic=True,
@@ -788,8 +814,8 @@ class MvdNet(nn.Module):
             rows = new_rows
             if all(row['closed'] for row in rows):
                 break
-        # Select per page by length-normalized score among ever-closed
-        # beams (else the best open beam): score / ((5+len)/6)^alpha.
+        # Select per page by length-normalized score first; the closed
+        # flag only counts for beams ending at a bar boundary (T2.4a).
         best = []
         for pg in range(nb):
             cands = []
@@ -797,10 +823,12 @@ class MvdNet(nn.Module):
                 gi = pg * K + k
                 ln = max(1, rows[gi]['gen_len'])
                 norm = ((5.0 + ln) / 6.0) ** len_alpha
-                cands.append((float(cum[gi]) / norm,
-                              rows[gi]['closed'], gi))
-            cands.sort(key=lambda c: (c[1], c[0]), reverse=True)
-            best.append(out[cands[0][2], 1:].tolist())
+                cands.append((_beam_rank_key(float(cum[gi]) / norm,
+                                             rows[gi]['closed'],
+                                             rows[gi]['hist'],
+                                             self.eos_id), gi))
+            cands.sort(key=lambda c: c[0], reverse=True)
+            best.append(out[cands[0][1], 1:].tolist())
         L = max(len(x) for x in best)
         res = torch.full((nb, L), self.eos_id - 1, dtype=torch.long,
                          device=device)  # PAD_ID == EOS_ID - 1
@@ -809,15 +837,17 @@ class MvdNet(nn.Module):
                                            device=device)
         if fires is not None:
             for pg, x in enumerate(best):
-                # re-derive the winner: length-normalized score among
-                # closed beams, else the best open beam (mirrors above)
+                # re-derive the winner: score first, closed flag gated
+                # on a bar boundary (mirrors above, T2.4a)
                 cands = []
                 for k in range(K):
                     gi = pg * K + k
                     ln = max(1, rows[gi]['gen_len'])
                     norm = ((5.0 + ln) / 6.0) ** len_alpha
-                    cands.append((float(cum[gi]) / norm,
-                                  rows[gi]['closed'], gi))
-                cands.sort(key=lambda c: (c[1], c[0]), reverse=True)
-                fires.append(int(rows[cands[0][2]].get('fires', 0)))
+                    cands.append((_beam_rank_key(float(cum[gi]) / norm,
+                                                 rows[gi]['closed'],
+                                                 rows[gi]['hist'],
+                                                 self.eos_id), gi))
+                cands.sort(key=lambda c: c[0], reverse=True)
+                fires.append(int(rows[cands[0][1]].get('fires', 0)))
         return res

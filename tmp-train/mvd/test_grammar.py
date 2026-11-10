@@ -410,6 +410,64 @@ class StrictMaskParityTest(unittest.TestCase):
                               'prefix ...%r' % (data.VOCAB[i], prefix[-3:]))
 
 
+class TestFullBarRestMasking(unittest.TestCase):
+    """T2.4b: strict masks REST (+ rest-mode durations) at a full bar.
+
+    A full bar offering REST traps the decoder in rest-mode with every
+    duration overshooting (all logits -inf). Non-strict keeps the
+    legacy unconditional set.
+    """
+
+    def _walk(self, text, strict=True):
+        st = grammar.PrefixState(strict=strict)
+        for t in text.split():
+            st.step(t)
+        return st
+
+    def test_rest_masked_at_full_bar_strict_only(self):
+        # Four quarters fill 4/4: cursor 3.0 + open event 1.0 = full.
+        full = ('clef-G-2 key+0 time-4-4 quarter C 4 quarter D 4 '
+                'quarter E 4 quarter F 4')
+        st = self._walk(full, True)
+        self.assertEqual(st.vcurs[st.seg] + st._pending_value(), st.tsig)
+        allow, _ = st.allowed()
+        self.assertNotIn(_T['rest'], allow)
+        self.assertIn(_T['bar'], allow)
+        self.assertIn(_T['bar-rest'], allow)
+        allow_leg, _ = self._walk(full, False).allowed()
+        self.assertIn(_T['rest'], allow_leg)
+
+    def test_rest_masked_after_bar_rest_fills_bar(self):
+        # Post-bar-rest boundary: cursor itself sits exactly on the bar.
+        st = self._walk('clef-G-2 key+0 time-4-4 quarter C 4 bar-rest',
+                        True)
+        self.assertEqual(st.vcurs[st.seg], st.tsig)
+        allow, _ = st.allowed()
+        self.assertNotIn(_T['rest'], allow)
+        self.assertIn(_T['bar'], allow)
+        self.assertIn(_T['bar-rest'], allow)
+
+    def test_rest_mode_durations_empty_at_full_bar_strict(self):
+        st = self._walk('clef-G-2 key+0 time-4-4 quarter C 4 quarter D 4 '
+                        'quarter E 4 quarter F 4 rest', True)
+        self.assertEqual(st.mode, 'rest')
+        self.assertEqual(st.vcurs[st.seg], st.tsig)
+        allow, _ = st.allowed()
+        durs = {_T[d] for d in
+                ('whole', 'half', 'quarter', 'eighth', '16th', '32nd',
+                 '64th', 'breve')}
+        self.assertFalse(allow & durs)
+        st2 = self._walk('clef-G-2 key+0 time-4-4 quarter C 4 quarter D 4 '
+                         'quarter E 4 quarter F 4 rest', False)
+        allow2, _ = st2.allowed()
+        self.assertTrue(allow2 & durs)
+
+    def test_rest_still_allowed_with_room(self):
+        allow, _ = self._walk(
+            'clef-G-2 key+0 time-4-4 quarter C 4', True).allowed()
+        self.assertIn(_T['rest'], allow)
+
+
 class _FakeNet:
     """Scripted beam_search stand-in (pins strict/max_len call shape)."""
 
