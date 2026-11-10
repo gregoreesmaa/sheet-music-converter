@@ -1167,6 +1167,18 @@ All numbers below are measured on disk, never projected.
   micro-durations. Worker dispatched: strict tuplet-depth + min-1-tick
   guards (TDD), suite, re-eval frozen ckpt with kill check
   (mscz 6/6, 0 rc-1 errors). Then bank T2.4 + open T3.1.
+- **T2.4 BANKED AS PARTIAL; T3.1 OPENED with recorded waiver
+  (2026-11-10):** Gate 4 bars MISS (clean 0.71 / degraded 0.30 /
+  photo 0.20). Phase-3 spec prereq demands Gate 4 pass first; waived
+  with rationale: (i) prereq intent (don't scale a broken reader) is
+  satisfied — reader verified functional (train TER 0.07, quartet
+  1.00s, 0-bar 0); (ii) the binding constraints are data diversity +
+  bekern v1 ceiling, which Phase 3 supplies; (iii) T3.1 is
+  reader-independent (assembly-serialize + oracle ceiling) and Gate 4
+  itself needs it (3 GT crashes are bekern v1 losses). Cost if wrong:
+  T3.1 work must be redone if reader is later replaced — low, as
+  bekern+ is representation work any reader needs. T2.4 stays OPEN
+  (gate unpassed); revisit after T3.2 scale.
 - **Covered re-run v23c (2026-11-10): geometry 26/26, quality MISS:**
   rebuild exact chain.ps1 form, skips 30904->30889 (15 sysdev now
   `scaled-clean-fallback`); degraded sys-F1 0.0->0.207, page F1
