@@ -617,6 +617,72 @@ class MultiChunkMergeTest(unittest.TestCase):
         self.assertNotIn('voice-3', ms[1])
 
 
+class StrictTupletBankTest(unittest.TestCase):
+    """omr-t24-bankfix: strict forbids chained tuplet-starts + sub-tick.
+
+    TDD RED (pre-fix all three fail: chained/full-bar starts offered +
+    stepped, sub-tick duration admitted). Non-strict paths stay legacy.
+    """
+
+    def _walk(self, text, strict=True):
+        st = grammar.PrefixState(strict=strict)
+        for t in text.split():
+            st.step(t)
+        return st
+
+    def test_chained_tuplet_start_blocked_strict_only(self):
+        pre = 'clef-G-2 key+0 time-4-4 tuplet-start-3-2'
+        st = self._walk(pre, True)
+        self.assertGreaterEqual(st.depth[st.seg] + st.pending, 1)
+        allow, _ = st.allowed()
+        self.assertNotIn(_T['tuplet-start-3-2'], allow)
+        self.assertNotIn(_T['tuplet-start-6-4'], allow)
+        with self.assertRaises(ValueError):
+            st.step('tuplet-start-3-2')
+        st_leg = self._walk(pre, False)
+        allow_leg, _ = st_leg.allowed()
+        self.assertIn(_T['tuplet-start-3-2'], allow_leg)
+        st_leg.step('tuplet-start-3-2')  # legacy still chains
+        # Drained span also blocks a second start.
+        st2 = self._walk(pre + ' quarter C 4', True)
+        self.assertGreaterEqual(st2.depth[st2.seg] + st2.pending, 1)
+        allow2, _ = st2.allowed()
+        self.assertNotIn(_T['tuplet-start-3-2'], allow2)
+        with self.assertRaises(ValueError):
+            st2.step('tuplet-start-3-2')
+
+    def test_tuplet_start_blocked_at_full_bar_strict_only(self):
+        full = ('clef-G-2 key+0 time-4-4 quarter C 4 quarter D 4 '
+                'quarter E 4 quarter F 4')
+        st = self._walk(full, True)
+        self.assertTrue(st._bar_is_full())
+        allow, _ = st.allowed()
+        self.assertNotIn(_T['tuplet-start-3-2'], allow)
+        self.assertNotIn(_T['tuplet-start-6-4'], allow)
+        with self.assertRaises(ValueError):
+            st.step('tuplet-start-3-2')
+        allow_leg, _ = self._walk(full, False).allowed()
+        self.assertIn(_T['tuplet-start-3-2'], allow_leg)
+
+    def test_subtick_duration_blocked_strict_only(self):
+        st = self._walk('clef-G-2 key+0 time-4-4', True)
+        st.vscales[st.seg] = [(3, 2)] * 12  # (2/3)^12 micro scale
+        self.assertLessEqual(
+            round(grammar._WRITTEN['64th'] * st._open_scale() * 480.0), 0)
+        self.assertTrue(st._blocks_duration(grammar._WRITTEN['64th']))
+        allow, _ = st.allowed()
+        self.assertNotIn(_T['64th'], allow)
+        with self.assertRaises(ValueError):
+            st.step('64th')
+        st_leg = grammar.PrefixState(strict=False)
+        for t in 'clef-G-2 key+0 time-4-4'.split():
+            st_leg.step(t)
+        st_leg.vscales[st_leg.seg] = [(3, 2)] * 12
+        self.assertFalse(st_leg._blocks_duration(grammar._WRITTEN['64th']))
+        allow_leg, _ = st_leg.allowed()
+        self.assertIn(_T['64th'], allow_leg)
+
+
 if __name__ == '__main__':
     test_empty_prefix()
     test_note_skeleton()

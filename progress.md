@@ -1116,6 +1116,64 @@ All numbers below are measured on disk, never projected.
   pairing — controller re-ran suite 111/111 OK, reviewed grammar +
   fallback hunks, committed. Residuals: 0-bar rollouts (reader-level),
   ds0324-7-s1 eval-path divergence — watched in re-run.
+- **Re-run MISS explained (2026-11-10, cache forensics):**
+  `hybrid_staff.jsonl` predates the fix (11/9, 30904 skips, zero
+  `scaled-clean-fallback` rows) — eval read stale skips, so the
+  geometry fix never took effect. Rebuild + re-eval dispatched
+  (report `probe_report_hybrid_v23c.json`).
+- **v23c fixes + v2.4 launched (2026-11-10, commit 8cf4d45):**
+  bar-gated beam rank, strict REST mask (`_bar_is_full`), S_ref
+  grouping; RED evidence in worker report (8 failing pre-fix),
+  controller re-ran suite 122/122 OK. v2.4 (sample-p 0.15, seed 1,
+  20k steps) training; step-9000 train-eval TER 0.097, blank_diff
+  0.89 — kill criterion 1 already cleared by margin. Criterion 2
+  (0-bar -50%, degraded +0.08) deferred to final Gate 4 (no GPU
+  contention mid-run).
+- **agy #8: route (A) v2.4 cosine-restart + 2 pipeline bugs first
+  (all 3 claims controller-verified):** closed-first beam sort,
+  unconditional REST trap, joplin 10-vs-3 grouping (grosse-fuge
+  0.614/0.483). Worker dispatched: beam/bar-guard + strict REST mask
+  + S_ref grouping (TDD: RED evidence required in report), then v2.4
+  launch (sample-p 0.15, seed 1, 20k steps) with step-5000 kill gates.
+- **v2.4 finished (2026-11-10):** step-20000 loss 0.34, TER 0.071,
+  blank_diff 0.90, body 0.925. Gate 4 dispatched on ckpt-20000
+  (report `probe_report_hybrid_v24.json`) with criterion-2 checks.
+- **Gate 4 v24 (2026-11-10): bars MISS, criterion-2 PASS:** clean
+  0.67 (+0.26), degraded 0.302 (+0.095, criterion met), 0-bar
+  rollouts 21->0 (100% drop, criterion met), suite31 photo 0.179
+  (+0.10; grouping fixed: joplin 10->5 systems; grosse-fuge photo
+  0.60). Regressions: degraded mscz-valid 1.0->0.667 (2 pages fail
+  pack); ds0324-7-s1 still F1 0.0 both domains (hyp_len=ref_len=19,
+  not zeroed — content mismatch). Route per spec = agy consult #9.
+- **ds0324-7-s1 root-caused (controller probe, v2.4 ckpt):** model
+  misreads the HEADER — emits `time-3-4` + `clef-F-4` (bass) for the
+  3rd staff where GT is `time-4-4` + `clef-G-2` (triple treble); all
+  downstream notes then mismatch (F1 0.0). Same-piece s0 also fails.
+  Reader-level header-glyph weakness, not pipeline. Awaiting agy #9
+  for the route (more training vs targeted header work vs bank).
+- **Pack-failure root cause (controller probe, exact eval stitch
+  replicated):** free rollouts emit micro-duration notes (0.00034 and
+  5.8e-07 beats) that round to zero ticks at divisions=480, and
+  `bekern2musicxml` hard-fails the WHOLE page on one bad note
+  (ds0091-5 note 22, sq7070781-3 note 315). Explains degraded
+  mscz-valid 1.0->0.667. Fix belongs in grammar (forbid
+  sub-tick durations) or pack (clamp-with-loss), NOT eval-side
+  repair — recorded for post-#9 placement.
+- **agy #9 verdict: route (C) — bank T2.4 partial, Phase 3 next
+  (2026-11-10):** v2.4 train-saturated (TER 0.071 at 1.34+epochs);
+  clean ceiling 0.67 bounds degraded/photo — more epochs can't bridge
+  it; architecture proven (quartet 1.00s). Agy's escape-loop mechanism
+  (chained tuplet-starts under blocked REST) matches my measured
+  micro-durations. Worker dispatched: strict tuplet-depth + min-1-tick
+  guards (TDD), suite, re-eval frozen ckpt with kill check
+  (mscz 6/6, 0 rc-1 errors). Then bank T2.4 + open T3.1.
+- **Covered re-run v23c (2026-11-10): geometry 26/26, quality MISS:**
+  rebuild exact chain.ps1 form, skips 30904->30889 (15 sysdev now
+  `scaled-clean-fallback`); degraded sys-F1 0.0->0.207, page F1
+  0.11->0.20, mscz 1.0/1.0; suite31 photo unchanged 0.077
+  (geometry-independent). All 3 Gate 4 bars MISS on model quality.
+  Incidental: 3 suite31 pieces crash in bekern assembly (GT duration
+  errors, pre-existing). Route per spec = agy consult #8.
 - **v2.3 finished 30k (2026-11-10):** step-30000 ter 0.034,
   blank_diff 0.85, body 0.978. Masked Gate 4 re-eval dispatched on
   ckpt-30000 (new report `probe_report_hybrid_v23.json`).

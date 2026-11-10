@@ -216,6 +216,8 @@ class PrefixState:
         """Strict-only: undotted ``base`` quarters already overshoot."""
         if not self.strict or self.tsig is None:
             return False
+        if round(base * self._open_scale() * 480.0) <= 0:
+            return True
         return (self.vcurs[self.seg] + self._pending_value()
                 + base * self._open_scale() > self.tsig + _BAR_EPS)
 
@@ -276,6 +278,9 @@ class PrefixState:
             self.opened.add(n)
             return 'bound'
         if t in TUPLET_STARTS:
+            if self.strict and (self.depth[self.seg] + self.pending >= 1
+                    or self._bar_is_full()):
+                raise ValueError('tuplet-start blocked (chained/full bar): %r' % t)
             self.pending += 1
             _, _, a, n = t.split('-')
             self.pend_spans.append((int(a), int(n)))
@@ -482,7 +487,9 @@ class PrefixState:
                     if self.recent and self.recent[-1] == _vt:
                         continue
                 allow.add(_T[_vt])
-            allow.update(_T[t] for t in TUPLET_STARTS)
+            if not (self.strict and (self.depth[self.seg] + self.pending >= 1
+                    or self._bar_is_full())):
+                allow.update(_T[t] for t in TUPLET_STARTS)
             for t in DURATIONS:
                 if not self._blocks_duration(_WRITTEN[t]):
                     allow.add(_T[t])
