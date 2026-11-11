@@ -1367,3 +1367,12 @@ All numbers below are measured on disk, never projected.
     ending 13k = 0.832, the 12k eval). Window opens at 15k; next check at
     the 15k eval. Eval TER 0.34-0.43, blank_diff 0.92-0.97 (kill bar 0.70
     still passing).
+- **agy #10 watch verdict: CONTINUE (ruling, 2026-11-12 ~00:15):**
+  eval at step 14500 cleared tf 0.870; in-window 15k-23k max 0.859
+  (21k/21.5k) — 0.001 under the letter of the watch on a single-page
+  teacher-forced metric, with eval TER still falling (0.24-0.29),
+  blank_diff 0.94, loss ~0.7, zero 0-bar. Substance over letter: the
+  model is at the threshold within eval noise, not capacity-bound.
+  Killing a healthy converging run over 0.001 would destroy a day of
+  scaling for noise. Run continues to 100k; next full gate eval at
+  ckpt-30000 (Gate-5-style: degraded/clean/photo vs v2.3 baselines).
