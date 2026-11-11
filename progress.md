@@ -1376,3 +1376,33 @@ All numbers below are measured on disk, never projected.
   Killing a healthy converging run over 0.001 would destroy a day of
   scaling for noise. Run continues to 100k; next full gate eval at
   ckpt-30000 (Gate-5-style: degraded/clean/photo vs v2.3 baselines).
+- **Second OOM crash, same signature (2026-11-11 ~23:4x, step 32350):**
+  `collate_hybrid` line 523 `torch.cat`, 5.4 MB CPU alloc failed.
+  Two crashes, both while a CPU gate-eval worker ran alongside
+  training; training alone holds ~15.8 GB with 29-43 GB free and no
+  leak signature (12k->32k clean). Root cause = concurrent-eval RAM
+  contention, not a training leak. Ruling: sequence, don't parallelize
+  — resume from latest ckpt only after the 30k-eval worker reports;
+  future evals run with training paused (proven `--resume` mechanism),
+  never concurrently. No loader-code change: both crashes are small
+  allocs on exhausted RAM, nothing suggests a giant strip.
+- **ckpt-30000 gate eval VERIFIED PASS by controller (2026-11-12 ~00:05):**
+  `probe_report_hybrid_t32_30000.json` (23:57). 52 rows, geom `table`
+  all, f1_zeroed 0, hyp_len==0 total **0** (v2.3: 29 -> PASS);
+  degraded sys-F1 **0.395** vs v2.3 0.0 = +0.39 (bar +0.08 PASS; 5k was
+  0.313 -> still climbing); degraded SER 0.752, mscz-valid 1.0 both
+  arms; clean sys-F1 0.687 (v2.3 0.41, 5k 0.604); suite31 photo F1
+  **0.240** (v2.3 0.03, 5k 0.200 — improving but far from Gate 5's
+  0.975; Gate 5 binds at end of run, not here). Trajectory 5k->30k:
+  degraded 0.313->0.395, clean 0.604->0.687, photo 0.200->0.240.
+  Resume from latest ckpt (32000/32500) next, strictly solo (no
+  concurrent evals per sequencing rule).
+- **Second resume from ckpt-32000 HEALTHY (2026-11-12 ~00:06,
+  controller-launched inline):** worker pool was 8/8 full (stale slots),
+  so resumed directly: same `--resume` command, Start-Process detached,
+  CWD `D:/projects/sheet-music-converter`, logs appended. Pre-launch:
+  no python, 45.4 GB free. Log shows startup + steps 32300->32500 all
+  finite (0.49-0.87) — past the 32350 crash point with NOTHING else
+  running, confirming contention (not a deterministic batch, not a
+  leak). GPU engaged. Sequencing rule stands: no concurrent evals;
+  next eval only with training paused.
