@@ -1158,6 +1158,11 @@ All numbers below are measured on disk, never projected.
   disk-forced, ~147k pairs projected ≥75k spec). BLOCKED launch item:
   vocab mismatch (ckpt 136 vs VOCAB 159 after T3.1) — needs
   vocab-expansion init in `load_weights_compat` (worker dispatched).
+- **Vocab-expansion VERIFIED + committed (fd79820, 2026-11-11):**
+  controller re-ran suite 142/142 OK (EXIT=0), reviewed diff
+  (prefix byte-identity, independent stem/expansion paths); worker
+  RED evidence + 600-step smoke PASS (blank_diff 0.89). 100k launch
+  waits on sidecar pipeline (~1 day build running).
 - **T3.1 COMPLETE + VERIFIED (2026-11-10):** bekern+ 6 items in;
   controller re-ran all gates fresh: cargo 66+6 OK, python suite 139
   OK (EXIT=0), oracle 31/31 mean strict-F1 1.0000 (page-windowed;
@@ -1229,3 +1234,46 @@ All numbers below are measured on disk, never projected.
   s2/s3/s4, all of ds0324-7, slice-fallback sq8438915-5). Model
   READS with geometry; failures = (a) degraded geometry coverage,
   (b) early-EOS cluster. Route forward per spec = agy consult #7.
+- **T3.2 sidecar pipeline VERIFIED complete (2026-11-11):**
+  log 06:43:49 -> `T3.2 pipeline complete` 18:51:36, zero
+  error/fail/traceback hits, 28 stage-*.err files 0 bytes, all units
+  (sysdata + g1-g7) with .done-degrade/.done-tracks/.done-sidecars.
+  Corpus `tmp-train/mvd-sysdata-t32` (D:/projects/...): degraded JPG
+  **101556** = params JSON 101556 (0 orphans); clean PNG 33852 = bekern
+  GT 33852 (0 orphans); sidecars .hybrid.pt 79123 = jsonl non-skip rows
+  (79623) - sidecar skips (500). Expectation corrected: ~101.6k pairs,
+  not ~147k (stale estimate; counts internally consistent). Spot-open
+  PIL 8/8 valid. Quarantine `quarantine-check.json` clean, independent
+  re-check gate20_leaked = 0. Manifest 1477 stems/2246 files,
+  quarantine_pass true. Merge `D:/tmp/t32hybrid-full/hybrid_staff.jsonl`
+  135150 rows = exact group sum (2.30 GB). Benign: 258 pairs from an
+  earlier naming pass unattributed to worklists (quarantine-clean,
+  valid params + PNGs); stray 337-line test-works copy outside repo
+  (not a pipeline input). Spec bars: clean 33852 >= 25000, total
+  ~135k >= 75k, leaked 0 -- PASS. Next: 100k scale launch from v2.4
+  ckpt with kill-gates.
+- **T3.2 100k launch ATTEMPTED + BLOCKED on closed-vocab gap (2026-11-11, launch-100k):**
+  - Command (mirrors v2.4 runbook, --steps 100000, fresh --init-from v2.4 ckpt): rundir D:/tmp/t32-100k/sys-hybrid-t32, PID 1476 (dead), logs D:/tmp/t32-100k/sys-hybrid-t32-train.log/.err. Out on D: (C: 3 GB free; 200 ckpt+opt ~77 GB; D: 182.8 GB free). Full flags: renders/targets tmp-train/mvd-sysdata-t32, hybrid-cache D:/tmp/t32hybrid-full/hybrid_staff.jsonl, heat-pt tmp-train/det-data/heatnet.pt, extra-chans 8, pretrained, init-from sys-hybrid-v2.4/ckpt-20000.pt, bs2/acc4, lr 0.00015, trunk-mult 0.5, warmup 500, cosine, sample-p 0.15, tok-weight 5.0, tok-dropout 0.40, no-amp, shuffle, seed 1, eval-every 500.
+  - Startup healthy: hybrid index 79623 strips; kept 79123 pairs (dropped clean=408 degraded=55877 without sidecars); 39562 batches/epoch; horizon ~25404 updates; weights vocab-expand; step 1/100000 loss 2.0087 finite. Then DIED at step-1 batch: ValueError unknown bekern token time-9-4 in lc5098725_mscz_Emmentaler-2-s3-bekern.txt (exit 1; deterministic under seed 1, relaunch would crash identically).
+  - Census over all 33852 t32 *-bekern.txt vs data.VOCAB: 19 unknown tokens in ~200 stems -- 9 meters (time-9-4 229x/50 stems, time-4-16 96x/32, time-9-16 66x/32, time-7-4 64x/21, time-6-16 49x/12, time-8-16 36x/9, time-1-4 12x/6, time-12-4, time-27-8) + 10 tuplet ratios (11:12, 10:12, 16:8, 4:2, 10:6, 18:4, 6:8, 24:8, 7:1, 35:16). Precedented fix: append-only _TIMES/_TUPLET_RATIOS extension (cf _SQ_ADD/_BEKERNPLUS) + suite re-run, then relaunch. CONTROLLER DECISION NEEDED (code change; launcher did not edit code or commit).
+  - Kill-gates for the relaunched run (from v2.4 runbook): KILL if blank_diff < 0.70 or tf_acc_body < 0.85 at step-2500/step-5000 evals (<out>/eval_log.jsonl); step-5000 gate eval (eval_sys_gate.py --ckpt <out>/ckpt-5000.pt --hybrid --hybrid-cache D:/tmp/t32hybrid-full/hybrid_staff.jsonl --rectify --suite31): 0-bar rollouts drop >=50pct vs v2.3 ckpt-30000 AND degraded sys-F1 gain >=+0.08 (baselines deg 0.0 / clean 0.41 / suite31-photo 0.03); miss either -> pivot. NaN guard armed. Step-2000 eval available for early eyeball vs v2.3 bar blank_diff >= 0.50 (non-binding).
+  - Incidental: working tree is D:/projects/sheet-music-converter (git fd79820, live .venv, corpus verified here); C:Users spelling resolves via stale symlink farm but bytes identical (train.py 55002 B). quarantine-check.json clean (six exclusion lists, zero hits).
+- **T3.2 vocab-gap FIXED + 100k run RELAUNCHED (2026-11-11 ~19:40, vocabfix-relaunch):**
+  - Fix: new trailing `_T32_ADD` block in `tmp-train/mvd/data.py` (NOT in-place `_TIMES`/`_TUPLET_RATIOS` growth — in-place would shift mid-VOCAB ids and break ckpt prefix byte-identity; the `_SQ_ADD` precedent puts new closed-set types at the end). 19 tokens: 9 meters (`time-9-4/4-16/9-16/7-4/6-16/8-16/1-4/12-4/27-8`) + 10 tuplet-starts (`11:12/10:12/16:8/4:2/10:6/18:4/6:8/24:8/7:1/35:16`). VOCAB 156 -> 175 (specials 175/176/177); first-156 ids byte-identical; `load_weights_compat` vocab-expand path covers the new rows (prefix verbatim copy + fresh init, no code change needed). `grammar.py` derives TIMES/TUPLET_STARTS from VOCAB by prefix — no sync needed; `table_to_curves` is staff-geometry, unrelated. Tests updated to the new size (`test_data` VocabPlusTest: 175 + T32 encode/decode/prefix-stability test; `test_train_safety` TestVocabExpansion: OLD_V=136, NEW_ROWS=42; `train.py` docstring 175+3=178). No gate20 test-8/suite31 GT or exclusion stems touched; nothing committed.
+  - Census: all 33852 t32 `*-bekern.txt` token types now in VOCAB — 0 unknowns (was 19 types in ~200 stems).
+  - Suite: `.\.venv\Scripts\python.exe -m unittest discover -s tmp-train/mvd -p "test_*.py"` — **143 tests, OK, 0 failures** (~111 s). (+1 test vs 142: the new T32 test.)
+  - Relaunch (mirrors blocked attempt exactly): `.\.venv\Scripts\python.exe tmp-train/mvd/train.py --renders tmp-train/mvd-sysdata-t32 --targets tmp-train/mvd-sysdata-t32 --steps 100000 --batch-size 2 --accum 4 --lr 0.00015 --trunk-lr-mult 0.5 --warmup 500 --cosine --sample-p 0.15 --tok-weight 5.0 --tok-dropout 0.40 --no-amp --shuffle --seed 1 --eval-every 500 --init-from tmp-train/mvd-runs/sys-hybrid-v2.4/ckpt-20000.pt --extra-chans 8 --pretrained --hybrid-cache D:/tmp/t32hybrid-full/hybrid_staff.jsonl --heat-pt tmp-train/det-data/heatnet.pt --out D:/tmp/t32-100k/sys-hybrid-t32` via Start-Process, CWD `D:/projects/sheet-music-converter`. Run dir D:/tmp/t32-100k/sys-hybrid-t32 (reused; meta.json overwritten, now vocab 175). PID 9380 (started 19:39:33). Logs D:/tmp/t32-100k/sys-hybrid-t32-train.log/.err.
+  - Alive + stepping, finite loss: step 1 loss 1.8025 (past the old step-1 `time-9-4` crash), step 500 1.0144, step 550 0.9879, 600 0.9753, 650 0.8627, 700 1.0364, 750 1.2201, 800 1.5250, 850 0.8568, 900 1.4469 (checked 19:46). .err clean (only HF-hub auth warning). Step-500 eval (`eval_log.jsonl`): blank_diff 0.8266 (kill bar 0.70 — passing), tf_acc_body 0.805 (gate 0.85 binds at 2500/5000, not yet). NaN note: no in-code NaN tripwire in train.py; mitigation is --no-amp fp32 (post-epoch-3 AMP overflow runbook) + eval-every-500 monitoring.
+  - Kill-gates (unchanged): KILL if blank_diff < 0.70 or tf_acc_body < 0.85 at step-2500/5000 evals; step-5000 gate eval vs v2.3 baselines (degraded sys-F1 0.0, clean 0.41, suite31-photo 0.03): 0-bar rollouts drop >=50% AND degraded sys-F1 gain >=+0.08, else pivot. Controller checks ~2 h after launch (~21:40): eyeball eval_log trend + confirm ckpt-2500/5000 materializing; full gate verdict at step-5000 eval.
+- **Controller verify + step-2500/5000 kill-gate read (2026-11-11):**
+  affected tests 21/21 OK (`test_data` + `test_train_safety`, 114 s);
+  VOCAB len 175 confirmed in-repo, tail ids are the new tuplet-starts.
+  Run healthy: step ~11900, loss 0.65-0.97, GPU engaged, ckpts
+  materializing. Eval log: blank_diff 0.83-0.97 PASS (bar 0.70) at all
+  23 evals; tf_acc_body 0.76-0.84, MISSING the 0.85 bar at both gate
+  evals (2500: 0.824, 5000: 0.832) but trending up (0.843 at 9500/11000).
+  Strict reading = KILL; margin is 0.02-0.03 on a single-page
+  teacher-forced metric while loss/TER improve. Per repo rule (consult
+  agy on gate trip) asking agy whether to kill/pivot/continue before
+  acting; step-5000 gate eval (vs v2.3 baselines) dispatched in
+  parallel via subagent.

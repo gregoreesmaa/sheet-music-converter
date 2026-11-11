@@ -161,10 +161,43 @@ assert all(
     ) for t in _BEKERNPLUS
 ), "bekern+ must be append-only (id stability)"
 
+# T3.2 closed-vocab completion (full t32-corpus census 2026-11-11:
+# 33852 bekern GT files, 19 unknown types in ~200 stems): 9 meters --
+# ``time-9-4`` (229x/50 stems), ``time-4-16`` (96x/32),
+# ``time-9-16`` (66x/32), ``time-7-4`` (64x/21), ``time-6-16``
+# (49x/12), ``time-8-16`` (36x/9), ``time-1-4`` (12x/6),
+# ``time-12-4``, ``time-27-8``; 10 tuplet ratios -- ``11:12``,
+# ``10:12``, ``16:8``, ``4:2``, ``10:6``, ``18:4``, ``6:8``,
+# ``24:8``, ``7:1``, ``35:16``. Lives AFTER _BEKERNPLUS (the
+# _SQ_ADD/_BEKERNPLUS precedent): new rows at the end, so every
+# pre-existing id stays put under saved checkpoints and ckpt prefix
+# rows stay byte-identical through load_weights_compat's vocab-expand
+# (overlapping rows copied verbatim, new rows fresh-init); a new token
+# fails loudly in encode() and must be added here deliberately. (The
+# time/tuplet TYPES extend the closed sets _TIMES/_TUPLET_RATIOS
+# define; they are spelled out here, not appended to those lists, so
+# the mid-VOCAB runs do not shift and prefix byte-identity holds.)
+_T32_ADD = (
+    ["time-%s" % t for t in (
+        "9-4", "4-16", "9-16", "7-4", "6-16",
+        "8-16", "1-4", "12-4", "27-8",
+    )]
+    + ["tuplet-start-%d-%d" % r for r in (
+        (11, 12), (10, 12), (16, 8), (4, 2), (10, 6), (18, 4),
+        (6, 8), (24, 8), (7, 1), (35, 16),
+    )]
+)
+assert all(
+    t not in (
+        _STEPS + _OCTAVES + _DURATIONS + _MARKS + _ALTERS + _SYMBOLS
+        + _CLEFS + _KEYS + _TIMES + _TUPLETS + _BAR_REST + _BREVE + _CHORD
+        + _VOICES + _SQ_ADD + _BEKERNPLUS
+    ) for t in _T32_ADD
+), "T3.2 add must be append-only (id stability)"
 VOCAB: List[str] = (
     _STEPS + _OCTAVES + _DURATIONS + _MARKS + _ALTERS + _SYMBOLS
     + _CLEFS + _KEYS + _TIMES + _TUPLETS + _BAR_REST + _BREVE + _CHORD
-    + _VOICES + _SQ_ADD + _BEKERNPLUS
+    + _VOICES + _SQ_ADD + _BEKERNPLUS + _T32_ADD
 )
 TOKEN_TO_ID: Dict[str, int] = {t: i for i, t in enumerate(VOCAB)}
 

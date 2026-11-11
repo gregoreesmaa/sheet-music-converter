@@ -738,7 +738,7 @@ def load_weights_compat(net, state):
       bias land in the widened stem (extras keep zero init);
     * T3.2 vocab expansion (``tok_emb.weight`` / ``out.weight`` /
       ``out.bias`` with FEWER ckpt rows than the net at the same width,
-      e.g. a 133+3=136-row v2.4 ckpt under the 156+3=159-row bekern+
+      e.g. a 133+3=136-row v2.4 ckpt under the 175+3=178-row T3.2
       vocab): the overlapping prefix rows copy verbatim (existing ids
       never shift — the first 136 rows stay byte-identical, including
       the old PAD/BOS/EOS rows now sitting on ``grace``/``slur-start``/

@@ -382,16 +382,17 @@ class TestListPairsPrefixIndex(unittest.TestCase):
 
 class TestVocabExpansion(unittest.TestCase):
     """T3.2: loading a pre-bekern+ ckpt (133+3=136 rows, e.g. v2.4)
-    under the committed bekern+ vocab (156+3=159 rows) must keep every
-    overlapping row byte-identical and fresh-init the 23 new rows."""
+    under the committed T3.2 vocab (175+3=178 rows) must keep every
+    overlapping row byte-identical and fresh-init the 42 new rows."""
 
     OLD_V = 136  # sys-hybrid-v2.4 ckpt rows: 133 vocab + PAD/BOS/EOS
+    NEW_ROWS = 42  # (175 + 3 specials) - 136 ckpt rows
 
     def _nets(self):
         import torch
         import data
         import model
-        self.assertEqual(len(data.VOCAB), 156)
+        self.assertEqual(len(data.VOCAB), 175)
         new_v = len(data.VOCAB) + 3
         torch.manual_seed(0)
         old = model.MvdNet(vocab=self.OLD_V, d_model=64, layers=1,
@@ -420,7 +421,7 @@ class TestVocabExpansion(unittest.TestCase):
         got = new.state_dict()
         for k in ('tok_emb.weight', 'out.weight', 'out.bias'):
             fresh = got[k][self.OLD_V:]
-            self.assertEqual(fresh.shape[0], 23, k)
+            self.assertEqual(fresh.shape[0], self.NEW_ROWS, k)
             self.assertTrue(torch.isfinite(fresh).all().item(),
                             '%s new rows must be finite' % k)
             self.assertTrue((fresh != 0).all().item(),
