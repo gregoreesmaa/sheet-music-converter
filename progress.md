@@ -1135,6 +1135,29 @@ All numbers below are measured on disk, never projected.
   0.614/0.483). Worker dispatched: beam/bar-guard + strict REST mask
   + S_ref grouping (TDD: RED evidence required in report), then v2.4
   launch (sample-p 0.15, seed 1, 20k steps) with step-5000 kill gates.
+- **T3.2 Part A VERIFIED (2026-11-10):** manifest 1477 stems/2246
+  files, SHA sidecar OK; quarantine independently re-checked
+  (suite31 0, test-works 0; work-level 14-work extension named);
+  8 shards rendering (33k PNGs, 0 stub/error lines, 4 MuseScore
+  live). Gootville->Emmentaler substitution accepted (byte-identical
+  probe, JSON records true font). Renders detached ~5-7h.
+- **T3.2 renders 3/8 done (2026-11-10):** shards 2, 5, 7 report
+  `done: ~1686 rendered, 0 skipped, 0 failed` each; remaining
+  5 shards still producing.
+- **T3.2 renders 6/8 done:** shards 0, 1, 2, 5, 6, 7 all
+  `done: ~1680-1686 rendered, 0 skipped, 0 failed`; shards 3, 4
+  still producing.
+- **T3.2 renders 7/8 done:** shard 3 joined (`done: 1686, 0 skipped,
+  0 failed`); only shard 4 remains.
+- **T3.2 renders 8/8 COMPLETE (2026-11-11):** all shards
+  `done: ~1680-1686 rendered, 0 skipped, 0 failed`. Part B next:
+  render-manifest SHA-256, sidecars, scale training.
+- **Part B status (2026-11-11):** manifest 205,088 files/110 GB;
+  shard4 exception (6 combos lack musicxml GT, unpairable, recorded).
+  Sidecar pipeline RUNNING detached (~1 day; stride-7 hardlink farm,
+  disk-forced, ~147k pairs projected ≥75k spec). BLOCKED launch item:
+  vocab mismatch (ckpt 136 vs VOCAB 159 after T3.1) — needs
+  vocab-expansion init in `load_weights_compat` (worker dispatched).
 - **T3.1 COMPLETE + VERIFIED (2026-11-10):** bekern+ 6 items in;
   controller re-ran all gates fresh: cargo 66+6 OK, python suite 139
   OK (EXIT=0), oracle 31/31 mean strict-F1 1.0000 (page-windowed;

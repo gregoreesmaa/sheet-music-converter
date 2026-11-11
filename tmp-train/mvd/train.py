@@ -724,16 +724,29 @@ def grounding_probe(net, eimgs, ref_ids):
 
 
 def load_weights_compat(net, state):
-    """Load a checkpoint into ``net``, transplanting the stem if needed.
+    """Load a checkpoint into ``net``, transplanting the stem / expanding
+    the vocabulary when needed.
 
-    Strict load first (identical shapes, e.g. same ``extra_chans``).
-    When that fails ONLY on the widened T2.2 stem
-    (``encoder.0.0.weight`` [96, 3, 4, 4] checkpoint vs
-    [96, 3 + extra, 4, 4] net, e.g. ``--init-from`` a v2 trunk ckpt
-    into ``--extra-chans 8``), every other tensor loads strictly and
-    the checkpoint's RGB ``[:, :3]`` weights + bias land in the
-    widened stem (extras keep their zero init). Any other shape
-    mismatch re-raises the original error.
+    Strict load first (identical shapes, e.g. same ``extra_chans`` and
+    same vocab). When that fails, each mismatch class below is handled
+    independently (both may apply at once); any other shape mismatch
+    re-raises the original error:
+
+    * widened T2.2 stem (``encoder.0.0.weight`` [96, 3, 4, 4]
+      checkpoint vs [96, 3 + extra, 4, 4] net): every other tensor
+      loads strictly and the checkpoint's RGB ``[:, :3]`` weights +
+      bias land in the widened stem (extras keep zero init);
+    * T3.2 vocab expansion (``tok_emb.weight`` / ``out.weight`` /
+      ``out.bias`` with FEWER ckpt rows than the net at the same width,
+      e.g. a 133+3=136-row v2.4 ckpt under the 156+3=159-row bekern+
+      vocab): the overlapping prefix rows copy verbatim (existing ids
+      never shift — the first 136 rows stay byte-identical, including
+      the old PAD/BOS/EOS rows now sitting on ``grace``/``slur-start``/
+      ``slur-stop`` ids, while the new PAD/BOS/EOS rows are fresh) and
+      the extra rows are fresh-init with the model default init
+      (``tok_emb``: normal_(0, 1) like ``nn.Embedding``;
+      ``out.weight``: kaiming-uniform a=sqrt(5) and ``out.bias``:
+      uniform +/-1/sqrt(fan_in) like ``nn.Linear``).
     """
     try:
         net.load_state_dict(state)
@@ -741,26 +754,70 @@ def load_weights_compat(net, state):
     except RuntimeError:
         pass
     stem_w, stem_b = 'encoder.0.0.weight', 'encoder.0.0.bias'
+    emb_w, out_w, out_b = 'tok_emb.weight', 'out.weight', 'out.bias'
     own = net.state_dict()
-    if stem_w not in state or stem_w not in own:
-        net.load_state_dict(state)  # re-raise the original error
-    cw, ow = state[stem_w].shape, own[stem_w].shape
-    if (len(cw) != 4 or len(ow) != 4 or cw[0] != ow[0]
-            or cw[1] != 3 or ow[1] <= 3 or cw[2:] != ow[2:]):
-        net.load_state_dict(state)  # re-raise the original error
-    if stem_b in state and stem_b in own:
+    stem_mismatch = (
+        stem_w in state and stem_w in own
+        and len(state[stem_w].shape) == 4
+        and len(own[stem_w].shape) == 4
+        and state[stem_w].shape[0] == own[stem_w].shape[0]
+        and state[stem_w].shape[1] == 3
+        and own[stem_w].shape[1] > 3
+        and state[stem_w].shape[2:] == own[stem_w].shape[2:])
+    if stem_mismatch and stem_b in state and stem_b in own:
         if tuple(state[stem_b].shape) != tuple(own[stem_b].shape):
-            net.load_state_dict(state)  # re-raise the original error
+            stem_mismatch = False
+    n_old = None
+    if all(k in state and k in own for k in (emb_w, out_w, out_b)):
+        ce, ne = state[emb_w].shape, own[emb_w].shape
+        co, no = state[out_w].shape, own[out_w].shape
+        cb, nb = state[out_b].shape, own[out_b].shape
+        if (len(ce) == 2 and len(ne) == 2 and len(co) == 2
+                and len(no) == 2 and len(cb) == 1 and len(nb) == 1
+                and ce[1] == ne[1] == co[1] == no[1]
+                and ce[0] == co[0] == cb[0]
+                and ne[0] == no[0] == nb[0]
+                and ce[0] < ne[0]):
+            n_old = ce[0]
+    vocab_mismatch = n_old is not None
+    if not stem_mismatch and not vocab_mismatch:
+        net.load_state_dict(state)  # re-raise the original error
+    skip = set()
+    if stem_mismatch:
+        skip |= {stem_w, stem_b}
+    if vocab_mismatch:
+        skip |= {emb_w, out_w, out_b}
     with torch.no_grad():
-        stem = net.encoder[0][0]
-        stem.weight[:, :3].copy_(state[stem_w])
-        if stem.bias is not None and stem_b in state:
-            stem.bias.copy_(state[stem_b])
-    rest = {k: v for k, v in state.items()
-            if k not in (stem_w, stem_b)}
+        if stem_mismatch:
+            stem = net.encoder[0][0]
+            stem.weight[:, :3].copy_(state[stem_w])
+            if stem.bias is not None and stem_b in state:
+                stem.bias.copy_(state[stem_b])
+        if vocab_mismatch:
+            net.tok_emb.weight[:n_old].copy_(state[emb_w])
+            net.out.weight[:n_old].copy_(state[out_w])
+            net.out.bias[:n_old].copy_(state[out_b])
+            torch.nn.init.normal_(net.tok_emb.weight[n_old:])
+            torch.nn.init.kaiming_uniform_(net.out.weight[n_old:],
+                                           a=math.sqrt(5))
+            fan_in = net.out.weight.shape[1]
+            bound = 1 / math.sqrt(fan_in) if fan_in > 0 else 0
+            torch.nn.init.uniform_(net.out.bias[n_old:], -bound, bound)
+            dev = net.tok_emb.weight.device
+            assert torch.equal(net.tok_emb.weight[:n_old],
+                               state[emb_w].to(dev)), 'emb prefix shifted'
+            assert torch.equal(net.out.weight[:n_old],
+                               state[out_w].to(dev)), 'head prefix shifted'
+            assert torch.equal(net.out.bias[:n_old],
+                               state[out_b].to(dev)), 'bias prefix shifted'
+    rest = {k: v for k, v in state.items() if k not in skip}
     missing, unexpected = net.load_state_dict(rest, strict=False)
     assert not unexpected, unexpected
-    assert set(missing) == ({stem_w, stem_b} & set(own)), missing
+    assert set(missing) == (skip & set(own)), missing
+    if stem_mismatch and vocab_mismatch:
+        return 'stem-transplant+vocab-expand'
+    if vocab_mismatch:
+        return 'vocab-expand'
     return 'stem-transplant'
 
 
@@ -965,7 +1022,7 @@ def main():
         # transplant for --extra-chans nets from 3-ch checkpoints.
         how = load_weights_compat(net, state)
         if how != 'strict':
-            print('weights: %s (RGB stem transplant)' % how)
+            print('weights: %s' % how)
     n = len(pairs)
     K = max(1, args.accum)
     opt.zero_grad()

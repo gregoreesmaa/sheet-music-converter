@@ -380,5 +380,67 @@ class TestListPairsPrefixIndex(unittest.TestCase):
                              ['a-s0x.png', 'a-s0x_d0.jpg'])
 
 
+class TestVocabExpansion(unittest.TestCase):
+    """T3.2: loading a pre-bekern+ ckpt (133+3=136 rows, e.g. v2.4)
+    under the committed bekern+ vocab (156+3=159 rows) must keep every
+    overlapping row byte-identical and fresh-init the 23 new rows."""
+
+    OLD_V = 136  # sys-hybrid-v2.4 ckpt rows: 133 vocab + PAD/BOS/EOS
+
+    def _nets(self):
+        import torch
+        import data
+        import model
+        self.assertEqual(len(data.VOCAB), 156)
+        new_v = len(data.VOCAB) + 3
+        torch.manual_seed(0)
+        old = model.MvdNet(vocab=self.OLD_V, d_model=64, layers=1,
+                           heads=4, dim_ff=128)
+        new = model.MvdNet(vocab=new_v, d_model=64, layers=1,
+                           heads=4, dim_ff=128)
+        return old, new
+
+    def test_expand_prefix_rows_byte_identical(self):
+        import torch
+        old, new = self._nets()
+        state = old.state_dict()
+        how = train.load_weights_compat(new, state)
+        self.assertEqual(how, 'vocab-expand')
+        got = new.state_dict()
+        for k in ('tok_emb.weight', 'out.weight', 'out.bias'):
+            self.assertTrue(torch.equal(got[k][:self.OLD_V], state[k]),
+                            '%s first-%d rows must equal ckpt rows exactly'
+                            % (k, self.OLD_V))
+
+    def test_expand_new_rows_finite_nonzero_distinct(self):
+        import torch
+        old, new = self._nets()
+        state = old.state_dict()
+        train.load_weights_compat(new, state)
+        got = new.state_dict()
+        for k in ('tok_emb.weight', 'out.weight', 'out.bias'):
+            fresh = got[k][self.OLD_V:]
+            self.assertEqual(fresh.shape[0], 23, k)
+            self.assertTrue(torch.isfinite(fresh).all().item(),
+                            '%s new rows must be finite' % k)
+            self.assertTrue((fresh != 0).all().item(),
+                            '%s new rows must be non-zero' % k)
+            rows = [tuple(r.reshape(-1).tolist()) for r in fresh]
+            self.assertEqual(len(set(rows)), len(rows),
+                             '%s new rows must differ from each other'
+                             % k)
+
+    def test_same_size_ckpt_stays_strict_and_identical(self):
+        import torch
+        _old, new = self._nets()
+        state = {k: v.clone() for k, v in new.state_dict().items()}
+        how = train.load_weights_compat(new, state)
+        self.assertEqual(how, 'strict')
+        got = new.state_dict()
+        for k in state:
+            self.assertTrue(torch.equal(got[k], state[k]),
+                            '%s must be unchanged by strict load' % k)
+
+
 if __name__ == '__main__':
     unittest.main()
