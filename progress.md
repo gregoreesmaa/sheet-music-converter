@@ -1277,3 +1277,93 @@ All numbers below are measured on disk, never projected.
   agy on gate trip) asking agy whether to kill/pivot/continue before
   acting; step-5000 gate eval (vs v2.3 baselines) dispatched in
   parallel via subagent.
+- **agy consult #10 (kill-gate trip, 2026-11-11): verdict CONTINUE.**
+  0.85 tf_acc_body bar was calibrated on a narrower distribution; at
+  101.6k pairs / eff-bs 8, slower early saturation is expected. All
+  other signals healthy and improving (blank_diff 0.83-0.97, loss
+  2.0->~0.8, eval TER 0.31-0.48, tf slope 0.824->0.832->0.843).
+  Watch: rolling-3-eval max tf_acc_body must clear 0.860 at least once
+  between steps 15k-20k, else intervene (LR/warmup/clip) before
+  restarting. Run continues; vocab fix committed 1e8e1ef.
+- **100k run OOM-CRASHED ~step 12400 (2026-11-11 ~20:55):**
+  `collate_hybrid` line 529 `torch.stack(rgb)`, CPU allocator failed on
+  a 3 MB alloc = RAM fully exhausted, not a big tensor. No leak proven:
+  crash window overlaps the CPU gate-eval worker (20:50-21:00, full
+  model + 2.3 GB cache + 31 photo pieces on CPU alongside training),
+  so leading hypothesis = transient contention. 45.6/63.1 GB free
+  after. Cache-fix worker told to stay under ~8 GB peak and stream the
+  jsonl; training resume (from ckpt-12000, same seed 1 — deterministic
+  order, so passing step ~12400 confirms transient cause) waits for the
+  cache worker to finish, to avoid re-contention. If resume re-crashes
+  at the same step, suspect a giant strip batch and fix at source
+  (size cap / loader workers), not a blind retry.
+- **T3.2 step-5000 gate eval: PIVOT by the letter, degraded arm VOID
+  (2026-11-11, gate-eval-5000):** cmd `.\.venv\Scripts\python.exe
+  tmp-train/mvd/eval_sys_gate.py --ckpt
+  D:/tmp/t32-100k/sys-hybrid-t32/ckpt-5000.pt --hybrid --hybrid-cache
+  D:/tmp/t32hybrid-full/hybrid_staff.jsonl --rectify --suite31 --device
+  cpu --out
+  data-gen/score-corpus/gate20/probe_report_hybrid_t32_5000.json`
+  (new file, no existing probe touched; ~10 min CPU-only, GPU left to
+  training). Gate numbers vs v2.3-ckpt30000 baselines (deg 0.0 / clean
+  0.41 / photo 0.03): degraded sys-F1 median **0.0 (+0.00, bar
+  >=+0.08 MISS)** / SER 1.0 / fixes 250.5 / mscz-valid 0.0; clean
+  sys-F1 **0.604 (+0.19)** / SER 0.419 / mscz 1.0; suite31 photo F1
+  mean **0.200 (+0.17)**, clean 0.339, n_scored 29/31 (2
+  grouping-ambiguous skips: beach-prayer, fiddle-strathspey; v2.3
+  scored 26). 0-bar (hyp_len==0): total 29->26 (-10%, bar >=50% drop
+  MISS); degraded-only 20->26. EOS: degraded 26 (all skips), clean 0.
+  Split (S_ref grouping / skips): degraded **26/26 no-geometry**
+  (null rows force median 0.0 mathematically) — `rect_staves_for`
+  falls back to live RowNet `clean_lines`, which succeeds on clean
+  (26/26 `rownet-fallback`, 0 hyp0 vs 9 at v2.3) but raises on all
+  photo-degraded strips; the specified t32 cache (135150 rows scanned,
+  0 sys-dev/gate20 keys) has no sys-dev geometry, and hybrid mode
+  records an explicit zero instead of a legacy decode. So the degraded
+  arm measured cache coverage, NOT step-5000 decode. Readable-geometry
+  slices all improved strongly: clean +0.19 with zero 0-bar, suite31
+  photo median delta +0.159 on 26 common pieces (14 pieces +0.15 or
+  more, max +0.42 schumann-op41n1-3; min -0.07). Verdict: **PIVOT per
+  gate letter** (both bars missed), with recommendation NOT to pivot
+  the 100k run on this alone — re-run the eval with sys-dev geometry
+  in the cache (t24-style rebuild or sidecar lookup) so the degraded
+  arm tests the model; training left untouched (step ~12000, loss
+  ~0.6-0.8 at eval time).
+- **Fixed-cache re-eval VERIFIED PASS by controller (2026-11-11):**
+  `D:/tmp/t32hybrid-full/hybrid_staff_sysdev.jsonl` (1.6 MB) +
+  `probe_report_hybrid_t32_5000b.json` (21:15). Read straight from the
+  report file: 52 rows (26 clean + 26 degraded, geom `table` all,
+  f1_zeroed 0), hyp_len==0 total **0** (v2.3: 29 -> bar >=50% drop
+  PASS, 100%); degraded sys-F1 median **0.313** vs v2.3 0.0 = **+0.31**
+  (bar +0.08 PASS); degraded SER 0.816, mscz-valid 1.0 both arms;
+  suite31 photo F1 0.200 (same ckpt, unchanged as expected). Both gate
+  bars PASS -> no pivot. Training resume from ckpt-12000 next, after
+  the cache-fix worker closes out (RAM sequencing).
+- **100k run RESUMED from ckpt-12000, crash point PASSED (2026-11-11 ~21:38, resume-12000):**
+  - Resume mechanism: `--resume` in the SAME `--out` dir (NOT `--init-from`;
+    `train.py` refuses `--resume`+`--init-from` together and fingerprints
+    all 21 `RESUME_KEYS` against `meta.json`). Command mirrors the 19:40
+    relaunch exactly, swapping `--init-from .../ckpt-20000.pt` for `--resume`;
+    seed 1 kept so the step->batch map is identical. CWD
+    `D:/projects/sheet-music-converter`, `Start-Process cmd /c` detached,
+    stdout/stderr appended (`>>`) to the existing
+    `D:/tmp/t32-100k/sys-hybrid-t32-train.log/.err` (pre-launch: 285 log /
+    11 err lines; nothing deleted). PIDs 14036 (venv-shim parent) -> 28536
+    (real trainer). Pre-launch ckpt-12000.pt SHA-256
+    `C4CF5DAFFEE06F3FAF58E25F0679D7AA505033EDA6EE69267D2BAEC90BA487E3`;
+    no other python running, GPU ~idle, RAM free 45.7 GB at launch.
+  - Resume verified in log: `resuming from ckpt-12000.pt (step 12000)` +
+    `resumed optimizer+scheduler from opt-12000.pt (updates=3000)` (full
+    optimizer+LambdaLR restore, not weights-only).
+  - Old crash point PASSED: step 12450 loss 0.9094 finite, then 12500 eval
+    + steps to 13100 (losses 0.47-0.89, all finite; evals 12500/13000
+    completed, ckpt-12500/13000 materializing). Same-seed batch order =>
+    the fatal `collate_hybrid torch.stack` batch assembled fine this time:
+    TRANSIENT contention confirmed (concurrent CPU gate-eval overlap), no
+    source fix needed; no re-crash, no same-step failure. Trainer 15.8 GB,
+    RAM free 29.4 GB at step ~13100 (headroom healthy).
+  - Watch metric (agy #10: rolling-3-eval max tf_acc_body must clear 0.860
+    once, steps 15k-20k): NOT YET — 12.5k 0.802, 13k 0.805 (rolling-3 max
+    ending 13k = 0.832, the 12k eval). Window opens at 15k; next check at
+    the 15k eval. Eval TER 0.34-0.43, blank_diff 0.92-0.97 (kill bar 0.70
+    still passing).
