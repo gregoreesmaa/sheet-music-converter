@@ -214,6 +214,10 @@ def main():
                     help='Spike S2: dual-pass ILM debias weight '
                     '(subtract lam * log P_ILM on modifiers + EOS); '
                     '0.0 keeps the legacy single pass')
+    ap.add_argument('--lattice-repair', action='store_true',
+                    help='Spike S6: decode 8 beams per strip and ship '
+                    'the constraint-ranked winner (bar math, tie '
+                    'closure, logprob) instead of the top beam')
     ap.add_argument('--suite31-dir', default=str(SUITE31_DEFAULT))
     ap.add_argument('--limit-systems', type=int, default=None,
                     help='smoke-test: cap sys-dev systems')
@@ -280,7 +284,8 @@ def main():
                         args.beam, args.max_len, args.hybrid, workdir,
                         '%s-%s-hyp' % (stem, domain),
                         ink_eos_veto=args.ink_veto,
-                        ilme_lambda=args.ilme_lambda)
+                        ilme_lambda=args.ilme_lambda,
+                        lattice_repair=args.lattice_repair)
                 else:
                     dec = decode_system(net, img, args.height, args.max_len,
                                         args.beam, device, workdir,
@@ -513,6 +518,7 @@ def main():
         'decoding': {'search': 'beam_search', 'beam': args.beam,
                      'strict': True, 'constrain': True,
                      'ilme_lambda': args.ilme_lambda,
+                     'lattice_repair': args.lattice_repair,
                      'max_len': args.max_len, 'image_height': args.height,
                      'preprocessing': preproc,
                      'device': device, 'torch': torch.__version__},
@@ -659,7 +665,7 @@ def hyp_tokens_valid(toks):
 
 def decode_system_v2(net, img_path, row, heat_net, device, height, beam,
                      max_len, hybrid, workdir, stem, ink_eos_veto=False,
-                     ilme_lambda=0.0):
+                     ilme_lambda=0.0, lattice_repair=False):
     """T2.4 decode: rectified (+hybrid) input, measure-fallback beam search.
 
     Geometry from the cache row (fallback: RowNet detect, then legacy
@@ -699,14 +705,16 @@ def decode_system_v2(net, img_path, row, heat_net, device, height, beam,
                         ).unsqueeze(0).to(device)
             toks = mdec.decode_multi_staff_system(
                 net, img, staves, beam=beam, extra_fn=extra,
-                ink_eos_veto=ink_eos_veto, ilme_lambda=ilme_lambda)
+                ink_eos_veto=ink_eos_veto, ilme_lambda=ilme_lambda,
+                lattice_repair=lattice_repair)
         else:
             ten = rectified_input_tensor(img_path, staves, heat_net,
                                          device, height, hybrid)
             toks = mdec.decode_system_with_measure_fallback(
                 net, ten, beam=beam,
                 mem_mask=mdec.mask_for_strip(ten, len(staves)),
-                ink_eos_veto=ink_eos_veto, ilme_lambda=ilme_lambda)
+                ink_eos_veto=ink_eos_veto, ilme_lambda=ilme_lambda,
+                lattice_repair=lattice_repair)
     secs = time.time() - t0
     valid = hyp_tokens_valid(toks)
     write_hyp_bekern(workdir, stem, toks if valid else [])
@@ -852,12 +860,13 @@ def suite31_page_boxes(clean_path, photo_path, gt_path, s_ref=None):
 
 def decode_row_system(net, img_file, row, heat_net, device, height, beam,
                       max_len, hybrid, workdir, stem, ink_eos_veto=False,
-                      ilme_lambda=0.0):
+                      ilme_lambda=0.0, lattice_repair=False):
     """Decode one eval strip file with its geometry row (T2.4 shared tail)."""
     return decode_system_v2(net, img_file, row, heat_net, device, height,
                             beam, max_len, hybrid, workdir, stem,
                             ink_eos_veto=ink_eos_veto,
-                            ilme_lambda=ilme_lambda)
+                            ilme_lambda=ilme_lambda,
+                            lattice_repair=lattice_repair)
 
 
 def run_suite31(args, net, heat_net, workdir, device):
@@ -929,7 +938,8 @@ def run_suite31(args, net, heat_net, workdir, device):
                             args.height, args.beam, args.max_len,
                             args.hybrid, workdir, stem,
                             ink_eos_veto=args.ink_veto,
-                            ilme_lambda=args.ilme_lambda)
+                            ilme_lambda=args.ilme_lambda,
+                            lattice_repair=args.lattice_repair)
                     except Exception as e:  # noqa: BLE001 - record, continue
                         prow['%s_s%d_error' % (domain, i)] = (
                             'decode-crash: %s' % e)

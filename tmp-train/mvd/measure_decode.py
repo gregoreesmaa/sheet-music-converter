@@ -44,6 +44,7 @@ from PIL import Image  # noqa: E402
 __all__ = [
     'split_measures',
     'join_measures',
+    'fallback_repair',
     'measure_closes',
     'mem_dims_for_strip',
     'slot_mem_mask',
@@ -212,6 +213,28 @@ def _repair_measure(header, measure):
     return ['bar-rest']
 
 
+def fallback_repair(toks):
+    """Split + per-measure repair with splice statistics (spike S6).
+
+    Returns ``(fixed_toks, n_touched, n_spliced)``: ``n_touched``
+    counts altered measures, ``n_spliced`` the subset replaced by a
+    ``bar-rest`` splice. A strict-clean stream returns identical
+    tokens with ``(0, 0)``. Pure function.
+    """
+    header, measures, trailing_bar = split_measures(toks)
+    fixed = []
+    touched = spliced = 0
+    for m in measures:
+        r = _repair_measure(header, m)
+        if r == ['bar-rest'] and m != ['bar-rest']:
+            spliced += 1
+            touched += 1
+        elif r != m:
+            touched += 1
+        fixed.append(r)
+    return join_measures(header, fixed, trailing_bar), touched, spliced
+
+
 def _ids_to_tokens(out):
     """First beam row of ids -> bekern tokens (cut at specials)."""
     row = out[0]
@@ -229,7 +252,9 @@ def _ids_to_tokens(out):
 def decode_system_with_measure_fallback(net, img_tensor, beam=3,
                                         mem_mask=None,
                                         ink_eos_veto=False,
-                                        ilme_lambda=0.0):
+                                        ilme_lambda=0.0,
+                                        lattice_repair=False,
+                                        lattice_beams=8):
     """Beam-decode one system strip with per-measure bar-rest fallback.
 
     Runs ``net.beam_search(img_tensor, beam=beam, strict=True,
@@ -245,7 +270,9 @@ def decode_system_with_measure_fallback(net, img_tensor, beam=3,
     ``ink_eos_veto`` (spike S1): forbid EOS while HeatNet notehead
     peaks outnumber decoded steps; passed only when True so legacy
     stand-ins keep working. ``ilme_lambda`` (spike S2): dual-pass ILM
-    debias weight; passed only when nonzero.
+    debias weight; passed only when nonzero. ``lattice_repair``
+    (spike S6): decode ``lattice_beams`` beams and ship the
+    constraint-ranked winner instead of the top beam.
     """
     bs_kwargs = {}
     if mem_mask is not None:
@@ -254,12 +281,21 @@ def decode_system_with_measure_fallback(net, img_tensor, beam=3,
         bs_kwargs['ink_eos_veto'] = True
     if ilme_lambda:
         bs_kwargs['ilme_lambda'] = ilme_lambda
+    if lattice_repair:
+        # Spike S6: lattice import is lazy (lattice_repair imports
+        # this module at its top; a top-level import here would cycle).
+        import lattice_repair as lrep  # noqa: E402
+        out = net.beam_search(img_tensor, beam=lattice_beams,
+                              strict=True, max_len=564, return_all=True,
+                              **bs_kwargs)
+        return lrep.repair_beams(net, img_tensor,
+                                 bs_kwargs.get('mem_mask'),
+                                 out[0].tolist(), len(data.VOCAB))
     out = net.beam_search(img_tensor, beam=beam, strict=True,
                           max_len=564, **bs_kwargs)
     toks = _ids_to_tokens(out)
-    header, measures, trailing_bar = split_measures(toks)
-    fixed = [_repair_measure(header, m) for m in measures]
-    return join_measures(header, fixed, trailing_bar)
+    fixed, _, _ = fallback_repair(toks)
+    return fixed
 
 
 def _tensor_from_pil(img):
@@ -272,7 +308,8 @@ def _tensor_from_pil(img):
 
 
 def _decode_chunk(net, page_img, chunk_staves, beam, extra_fn=None,
-                  mem_mask=None, ink_eos_veto=False, ilme_lambda=0.0):
+                  mem_mask=None, ink_eos_veto=False, ilme_lambda=0.0,
+                  lattice_repair=False):
     """Rectify one <=4-staff chunk and fallback-decode it.
 
     ``extra_fn`` (T2.4 hybrid hook): ``(rect_img, staff_ref) ->
@@ -293,7 +330,8 @@ def _decode_chunk(net, page_img, chunk_staves, beam, extra_fn=None,
         mem_mask = mask_for_strip(tensor, len(chunk_staves))
     return decode_system_with_measure_fallback(
         net, tensor, beam=beam, mem_mask=mem_mask,
-        ink_eos_veto=ink_eos_veto, ilme_lambda=ilme_lambda)
+        ink_eos_veto=ink_eos_veto, ilme_lambda=ilme_lambda,
+        lattice_repair=lattice_repair)
 
 
 def _explicit_voice(measure):
@@ -339,7 +377,8 @@ def _shift_voices(measure, k):
 
 def decode_multi_staff_system(net, page_img, system_staves_lines,
                               beam=3, extra_fn=None, mem_mask=None,
-                              ink_eos_veto=False, ilme_lambda=0.0):
+                              ink_eos_veto=False, ilme_lambda=0.0,
+                              lattice_repair=False):
     """Decode a system of any staff count with measure-level merging.
 
     ``<= 4`` staves: rectify once, decode once. ``> 4`` staves: slice
@@ -364,7 +403,8 @@ def decode_multi_staff_system(net, page_img, system_staves_lines,
         return _decode_chunk(net, page_img, chunks[0], beam,
                              extra_fn=extra_fn, mem_mask=mem_mask,
                              ink_eos_veto=ink_eos_veto,
-                             ilme_lambda=ilme_lambda)
+                             ilme_lambda=ilme_lambda,
+                             lattice_repair=lattice_repair)
     if mem_mask is not None:
         raise ValueError('mem_mask cannot span chunked (> 4 staff) '
                          'decodes; pass None so each chunk builds its '
@@ -375,7 +415,8 @@ def decode_multi_staff_system(net, page_img, system_staves_lines,
         toks = _decode_chunk(net, page_img, chunk, beam,
                              extra_fn=extra_fn,
                              ink_eos_veto=ink_eos_veto,
-                             ilme_lambda=ilme_lambda)
+                             ilme_lambda=ilme_lambda,
+                             lattice_repair=lattice_repair)
         header, measures, _tb = split_measures(toks)
         merged_header.extend(header)
         while len(merged) < len(measures):

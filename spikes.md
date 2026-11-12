@@ -91,15 +91,17 @@ step; measure steps ratio + F1 delta. PASS: ≥2.5× fewer decoder steps
 at F1 neutral-or-better. Else drop (keep AR).
 **Outcome 2026-11-12: DROP (calibration falsifies, no build).**
 Teacher-forced tuple-continuation accuracy on held-out degraded
-strips (/tmp/probe_tuple.py, ckpt-100000): P(octave|letter) 0.787
-(1398/1776), P(duration|letter+octave) **0.306** (30/98),
-P(dot|duration) 0/2, tuple-continuation share 0.204. A 3-token tuple
-accepts at ~0.79×0.31 ≈ 0.24 — Medusa would reject constantly and
-run SLOWER than AR, before even facing grammar-masked tree
-verification. Draft heads predict further ahead than the main head
-and can only do worse. Duration genuinely needs the octave first
-(autoregressive information), so no free 2.5× exists at this
-sharpness. Keep AR. No code changes.
+strips (/tmp/probe_tuple2.py, ckpt-100000; real bekern order is
+duration-pitch-octave-dot, verified against sys-dev refs):
+P(letter|duration) **0.421** (748/1776), P(octave|letter) 0.787,
+P(dot|octave) 0.640. A Medusa tuple (duration AR, then
+letter+octave+dot in parallel) accepts at ~0.42×0.79×0.64 ≈ 0.21
+— constant rejection would run SLOWER than AR, before even facing
+grammar-masked tree verification. Draft heads predict further
+ahead than the main head and can only do worse. Pitch class
+genuinely needs per-position image grounding, so no free 2.5×
+exists at this sharpness. Keep AR. No code changes. (An earlier
+probe revision assumed pitch-first order and was discarded.)
 
 ## S6 — MaxSAT confusion-lattice repair (no retrain, ~4 h)
 Bet shortlist #6. Post-decode CP-SAT repair over beam lattice: bar
