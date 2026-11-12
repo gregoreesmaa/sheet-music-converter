@@ -1481,6 +1481,13 @@ All numbers below are measured on disk, never projected.
   clean_mod 0.508). Weak positive at 0.1, cliff at 0.3 — full
   baseline (S2base) + λ=0.1 (S2lam01) evals running; PASS needs
   photo mod-F1 +0.03 on full suite31.
+- **Spike S2 VERDICT: DROP (2026-11-12, missed bar).** Full gate:
+  λ=0.1 photo_mod 0.404 vs 0.390 (+0.014, bar +0.03), clean_mod
+  0.603 vs 0.624 (−0.021), sys-F1 photo 0.346 vs 0.352 / clean
+  0.535 vs 0.539. Reports: S2base + S2lam01 (+ pilots 00/01/03)
+  JSONs on disk. Lesson: zero-memory ILM prior is load-bearing —
+  debias helps photo modifiers slightly but taxes everything else.
+  No ILM-dropout fine-tune. Next: S3 sibling-margin (10k steps).
 - **FINAL 100k eval (2026-11-12): Gate 5 MISS, monotonic gains.**
   ckpt-100000: degraded sys-F1 **0.515** (5k 0.313 -> 30k 0.395),
   clean **0.794** (0.604 -> 0.687), suite31 photo **0.352**

@@ -32,6 +32,19 @@ Bet bets.md shortlist #4. Dual-pass decode (zeroed cross-attention =
 ILM estimate), sweep λ ∈ {0.1…0.6} on modifier sub-vocab + EOS.
 PASS: modifier F1 (`. # - n [ ]`) +0.03 on suite31-photo. On PASS,
 3 h ILM-dropout fine-tune for the exact estimate. Cost ~4 h.
+**Outcome 2026-11-12: DROP (missed bar).** Built TDD
+(`apply_ilme`, `default_ilme_ids`, `modifier_f1` alignment metric;
+test_ilme.py 9/9, suite 157/157). Restricted set adapted — vocab
+has no `#/-/n` tokens (pitch = letter + octave digit), so
+`ILME_MODIFIERS` = dot/tie/slur/stacc/accent/tenuto/fermata/grace
++ EOS. Full gate (ckpt-100000): λ=0.1 vs λ=0: photo_mod **0.404
+vs 0.390 (+0.014, bar was +0.03)**, clean_mod 0.603 vs 0.624
+(−0.021), sys-F1 photo 0.346 vs 0.352, clean 0.535 vs 0.539.
+Pilots agreed (λ=0.1 weakly +, λ=0.3 cliff: everything DOWN).
+Real but sub-bar photo-mod gain that costs clean modifiers and
+sys-F1 both domains — the zero-memory ILM estimate is too crude a
+prior (load-bearing, not just hallucination). Code kept
+(default-off: `ilme_lambda=0`), no ILM-dropout fine-tune.
 
 ## S3 — Sibling-margin contrastive fine-tune (10k steps, ~5 h)
 Bet shortlist #2. Add 8-sibling beat-cell mutator + margin loss
