@@ -1530,6 +1530,16 @@ All numbers below are measured on disk, never projected.
   exposed+fixed a real str-tensor crash (all strips crashed);
   rerun clean. Reports S6base + S6repair JSONs on disk. Next: S7
   fixes-action loss (8 h fine-tune).
+- **Spike S7 build+launch (2026-11-12).** Token-level expected
+  keystroke risk (MBR at token level, one forward, no beams —
+  structurally different from S4's sequence MWER): `keystroke_cost_
+  matrix` (bar 3x, mod/EOS 2x) + `expected_keystroke_risk`,
+  --action-weight/--action-every + fingerprint + loop wiring;
+  test_s7_action.py 7/7, suite 201/201, smoke act 1.16 live,
+  committed a80da01. Run LAUNCHED: D:/tmp/t32s7, --steps 24000
+  --init-from ckpt-100000.pt, --action-weight 0.3, 100k runbook
+  otherwise (~8 h). Early scale healthy (act 0.21 ≈ 11% of loss).
+  PASS: sampled fixes −20% (bar ≤189) at F1 neutral-or-better.
 - **Spike S4 build+launch (2026-11-12).** Calibration from S2base
   probe: degraded short-hyp rate 0.231 (6/26), eos_miss 0.0 — PASS
   needs ≤0.09 + photo F1 +0.03. TDD: `weighted_risk` (3x bar/EOS,
