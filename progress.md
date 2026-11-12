@@ -1456,6 +1456,22 @@ All numbers below are measured on disk, never projected.
   falsifiable spikes S1-S8, each <=1 GPU-day), todo.md spike backlog
   (gated on 100k finish/paused, solo GPU, max 2 promotions). Training
   at 81.2k, healthy.
+- **100k RUN FINISHED (2026-11-12):** step 100000 loss 0.2612,
+  `done: D:/tmp/t32-100k/sys-hybrid-t32`, ckpt-100000.pt on disk,
+  final train-eval TER 0.206 / tf 0.935 / blank_diff 0.93, 0 python
+  procs. Final Gate-5-style eval (eval_sys_gate on ckpt-100000,
+  sysdev cache, suite31) launched inline -> 
+  probe_report_hybrid_t32_100000.json; result pending.
+- **FINAL 100k eval (2026-11-12): Gate 5 MISS, monotonic gains.**
+  ckpt-100000: degraded sys-F1 **0.515** (5k 0.313 -> 30k 0.395),
+  clean **0.794** (0.604 -> 0.687), suite31 photo **0.352**
+  (0.200 -> 0.240), SER 0.701/0.269, mscz-valid 1.0 both, 0-bar 0,
+  photo fixes median 144. Trajectory is log-linear in steps with no
+  plateau — scale helps, but Gate 5 (photo 0.975) needs the spikes
+  (S1-S8 now unblocked) + representation work, not more solo steps.
+  T3.2 scale complete (data + 100k run + evals); T3.3 Gate 5 stays
+  OPEN. Next: spikes S1 (zero-train EOS veto) and S2 (ILME sweep)
+  first — cheapest, no training needed.
   PIVOT (user-ordered "offload subagents to agy"): farm rerouted
   through agy batches (pool phantoms won't reap). Batch 1 (NCM+HTR)
   returned 10 bets: A4 geometry-as-concept prefix codes, A5 LCM
