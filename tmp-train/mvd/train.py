@@ -120,7 +120,8 @@ RESUME_KEYS = ('vocab', 'pages', 'height', 'lr', 'seed', 'exclude',
                'shuffle', 'no_amp', 'accum', 'trunk_lr_mult', 'warmup',
                'cosine', 'sample_p', 'batch_size', 'pretrained',
                'no_degraded', 'tok_weight', 'tok_dropout', 'extra_chans',
-               'hybrid_cache', 'heat_pt')
+               'hybrid_cache', 'heat_pt', 'margin_weight',
+               'margin_siblings', 'margin', 'margin_every')
 
 _LOCK_HELD = []
 
@@ -263,6 +264,10 @@ def build_meta(args, pairs):
         'no_degraded': getattr(args, 'no_degraded', False),
         'tok_weight': getattr(args, 'tok_weight', 1.0),
         'tok_dropout': getattr(args, 'tok_dropout', 0.0),
+        'margin_weight': getattr(args, 'margin_weight', 0.0),
+        'margin_siblings': getattr(args, 'margin_siblings', 8),
+        'margin': getattr(args, 'margin', 1.0),
+        'margin_every': getattr(args, 'margin_every', 1),
         'extra_chans': getattr(args, 'extra_chans', 0),
         'hybrid_cache': getattr(args, 'hybrid_cache', None),
         'heat_pt': getattr(args, 'heat_pt', None),
@@ -295,6 +300,98 @@ def tok_class(tok):
             or (len(tok) == 1 and tok.isdigit()):
         return 'syntax'
     return 'body'
+
+
+def mutate_modifier_siblings(ref_ids, n=8, rng=None, mod_ids=(),
+                               vocab_size=0):
+    """8 modifier-edited sibling sequences for spike-S3 margin loss.
+
+    Splits ``ref_ids`` on barlines and edits 1-3 modifier tokens inside
+    ONE randomly chosen inter-bar span (drop / insert / swap within
+    ``mod_ids``); spans without modifiers only take inserts, and the
+    pre-first-bar header run (clef/key/time prefix) is never selected.
+    Barlines, pitches, durations and headers survive in every sibling.
+    Deterministic in ``rng``; every sibling differs from ``ref_ids``.
+    ``ref_ids`` must be unpadded (callers strip PAD first). Pure
+    function (no torch needed by callers beyond id lists).
+    """
+    ref = list(ref_ids)
+    rng = rng if rng is not None else random.Random()
+    mods = sorted(m for m in mod_ids if 0 <= m < vocab_size)
+    bar = data.TOKEN_TO_ID.get('bar')
+    nv = len(data.VOCAB)
+    toks = [data.VOCAB[i] if 0 <= i < nv else '' for i in ref]
+    hi = 0
+    while hi < len(toks) and (
+            toks[hi].startswith(('clef-', 'key', 'time-'))):
+        hi += 1
+    bounds, start = [], hi
+    for i, t in enumerate(ref):
+        if i < hi:
+            continue
+        if t == bar:
+            if i > start:
+                bounds.append((start, i))
+            start = i + 1
+    if start < len(ref):
+        bounds.append((start, len(ref)))
+    if not bounds:
+        bounds.append((hi, len(ref)))
+    out = []
+    for _ in range(max(0, n)):
+        lo, end = bounds[rng.randrange(len(bounds))]
+        cur = list(ref)
+        n_edits = rng.randint(1, 3)
+        for _e in range(n_edits):
+            kind = rng.choice(('drop', 'insert', 'swap'))
+            live = [i for i in range(lo, end) if cur[i] in mod_ids]
+            if kind == 'drop' and live:
+                del cur[rng.choice(live)]
+                end -= 1
+            elif kind == 'swap' and live:
+                i = rng.choice(live)
+                old = cur[i]
+                alt = rng.choice(mods)
+                if alt == old and len(mods) > 1:
+                    alt = rng.choice([m for m in mods if m != old])
+                cur[i] = alt
+            else:
+                at = rng.randint(lo, end)
+                cur.insert(at, rng.choice(mods))
+                end += 1
+        if cur == ref:
+            at = rng.randint(lo, end)
+            cur.insert(at, rng.choice(mods))
+        out.append(cur)
+    return out
+
+
+def sibling_margin_loss(ref_lp, sib_lps, margin=1.0):
+    """Mean ``relu(margin + sib - ref)`` over sibling log-probs.
+
+    Zero when the reference beats every sibling by ``margin``;
+    positive otherwise. Empty sibling sets score 0. Pure function.
+    """
+    if sib_lps.numel() == 0:
+        return ref_lp.new_zeros(())
+    return torch.relu(margin + sib_lps - ref_lp).mean()
+
+
+def sequence_logprob(net, mem, ids, mem_mask=None, pad_id=None):
+    """Teacher-forced total log-prob of one id sequence (spike S3).
+
+    Scores ``ids`` (unpadded) against precomputed ``mem`` via
+    :meth:`model.MvdNet.decode_logits` (no re-encode). PAD positions
+    never occur in ``ids`` by contract; ``pad_id`` is accepted for
+    call-site symmetry and ignored.
+    """
+    dev = mem.device
+    t = torch.tensor(list(ids), dtype=torch.long, device=dev)
+    bos = torch.full((1, 1), net.bos_id, dtype=torch.long, device=dev)
+    logits = net.decode_logits(
+        mem, torch.cat([bos, t.unsqueeze(0)[:, :-1]], dim=1), mem_mask)
+    lp = torch.log_softmax(logits[0], dim=-1)
+    return lp[torch.arange(t.numel(), device=dev), t].sum()
 
 
 def tf_top1_by_class(logits, tgt):
@@ -902,6 +999,24 @@ def main():
                          '(steps, octaves, durations, marks, rest) with '
                          'uniform random real tokens. Recorded in meta.json '
                          'and enforced on --resume.')
+    ap.add_argument('--margin-weight', type=float, default=0.0,
+                    help='spike-S3 sibling-margin loss weight (0.0 = off, '
+                         'legacy). Adds weight * mean(relu(margin + '
+                         'sib_lp - ref_lp)) over --margin-siblings '
+                         'modifier-edited siblings of one stream-picked '
+                         'sample per margin step. Recorded in meta.json '
+                         'and enforced on --resume.')
+    ap.add_argument('--margin-siblings', type=int, default=8,
+                    help='spike-S3 sibling count per margin step. '
+                         'Recorded in meta.json and enforced on --resume.')
+    ap.add_argument('--margin', type=float, default=1.0,
+                    help='spike-S3 log-prob margin (nats) the reference '
+                         'must beat each sibling by. Recorded in meta.json '
+                         'and enforced on --resume.')
+    ap.add_argument('--margin-every', type=int, default=1,
+                    help='spike-S3 margin cadence in steps (1 = every '
+                         'step). Recorded in meta.json and enforced '
+                         'on --resume.')
     ap.add_argument('--extra-chans', type=int, default=0,
                     help='hybrid extra encoder channels (T2.2: 8 = HeatNet '
                          '7-ch + 1 staff-grid ch, appended after RGB, so '
@@ -1105,15 +1220,42 @@ def main():
                             weight_ids=STRUCT_WEIGHT_IDS,
                             tok_dropout=args.tok_dropout,
                             content_ids=CONTENT_IDS) / K
+            mterm = None
+            if args.margin_weight > 0 and step % max(
+                    1, args.margin_every) == 0:
+                # Spike S3: sibling margin on one stream-picked sample
+                # ('seed:step' string seed — deterministic across runs,
+                # no run-history input). One extra encode +
+                # (1 + siblings) decoder passes; the batch CE above is
+                # untouched.
+                mrng = random.Random('%d:%d' % (args.seed, step))
+                mi = mrng.randrange(tgt.shape[0])
+                ref_ids = [t for t in tgt[mi].tolist()
+                           if t != data.PAD_ID]
+                sibs = mutate_modifier_siblings(
+                    ref_ids, args.margin_siblings, mrng,
+                    model.MODIFIER_IDS, len(data.VOCAB))
+                mimg = imgs[mi:mi + 1]
+                mmask = (key_mask[mi:mi + 1]
+                         if key_mask is not None else None)
+                mem1 = net.encode(mimg, mmask)
+                ref_lp = sequence_logprob(net, mem1, ref_ids, mmask)
+                sib_lps = torch.stack(
+                    [sequence_logprob(net, mem1, s, mmask)
+                     for s in sibs])
+                mterm = sibling_margin_loss(ref_lp, sib_lps, args.margin)
+                loss = loss + args.margin_weight * mterm / K
         scaler.scale(loss).backward()
         pending += 1
         if pending >= K:
             flush()
             pending = 0
         if step == 1 or step % 50 == 0 or step == args.steps:
-            print('step %d/%d loss %.4f' % (step, args.steps,
-                                            loss.item() * K),
-                  flush=True)
+            msg = 'step %d/%d loss %.4f' % (step, args.steps,
+                                            loss.item() * K)
+            if mterm is not None:
+                msg += ' marg %.4f' % float(mterm.item())
+            print(msg, flush=True)
         if step % args.eval_every == 0 or step == args.steps:
             if pending:
                 flush()

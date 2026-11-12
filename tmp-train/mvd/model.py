@@ -300,6 +300,11 @@ def default_ilme_ids(eos_id):
     return ids
 
 
+#: Id-level modifier set for the spike-S3 sibling mutator (no EOS).
+MODIFIER_IDS = frozenset(data.VOCAB.index(t) for t in ILME_MODIFIERS
+                         if t in data.VOCAB)
+
+
 def apply_ilme(logp, ilm_logp, lam, ids):
     """Subtract ``lam * log P_ILM`` on restricted ids (spike S2).
 
@@ -458,6 +463,22 @@ class MvdNet(nn.Module):
         (True = ignore) for batches with width-padded images.
         """
         mem = self.encode(images, mem_mask)
+        n = tgt_in.shape[1]
+        emb = self.tok_emb(tgt_in) + _sinusoidal_1d(
+            n, self.d_model, tgt_in.device)[None]
+        mask = nn.Transformer.generate_square_subsequent_mask(
+            n, device=tgt_in.device)
+        h = self.decoder(emb, mem, tgt_mask=mask,
+                         memory_key_padding_mask=mem_mask)
+        return self.out(h)
+
+    def decode_logits(self, mem, tgt_in, mem_mask=None):
+        """Decoder-only logits ``[B, T, V]`` for precomputed memory.
+
+        Same math as :meth:`forward` minus the encode, so spike-S3
+        sibling scoring (one encode + many teacher-forcing passes)
+        stays cheap. ``tgt_in`` includes the BOS prefix.
+        """
         n = tgt_in.shape[1]
         emb = self.tok_emb(tgt_in) + _sinusoidal_1d(
             n, self.d_model, tgt_in.device)[None]
