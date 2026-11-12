@@ -1439,6 +1439,22 @@ All numbers below are measured on disk, never projected.
   (free supervision); (5) parallel full-page via per-level
   parallelism. Verdict: spike (2) first, full (1) as the disruptive
   bet. No agy (cooldown after #11); queued behind 100k.
+- **Bets farm launched (2026-11-12, user-directed): 10 research scouts
+  x 5 bets (NCM-lit, HTR, speech, audio-xmodal, diff-render, grammar,
+  synth-data, loss-metrics, efficient-arch, layoutfree-UX) + 5 expert
+  personas (engraver, transcriber, HTR-vet, ASR-vet, VLM), strictly
+  sequential (one-at-a-time box policy; pool 8 max). Outputs to
+  D:/tmp/bets/. Synthesis into ranked shortlist when all 75 land.
+  Expanded per user: +5 data-science generalists (cross-domain novel
+  architectural bets) -> 20 workers, 100 bets. Pool was 8/8 stale;
+  issued work_stop on 5 phantom actives, waiting on teardown, then
+  dispatch scout-01 first.
+  Aggressive eviction (user-ordered): all 8 pool entries now
+  stop_requested; OS audit proves zero live worker processes (only
+  train.py PIDs 28472/29672) — slots are pure registry phantoms that
+  will not reap in-session. Only remedies: session restart (new root)
+  or raising agents.execution_capacity. Farm dispatch retries each
+  cycle until then; training unaffected.
 - **Research consult (2026-11-12, no agy): NCM / scribble-data /
   unprecedented approaches.** NCM: no canonical "NCM" architecture in
   OMR literature — closest live systems are Sheet Music Transformer++,
