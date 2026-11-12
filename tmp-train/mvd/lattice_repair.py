@@ -21,7 +21,12 @@ import measure_decode as mdec  # noqa: E402
 import train  # noqa: E402
 
 __all__ = ['ties_balanced', 'rank_candidates', 'row_to_tokens',
-           'repair_beams']
+           'repair_beams', 'stats']
+
+#: Repair-run diagnostics (spike S6 verdict analysis): calls counts
+#: strips ranked, switches counts strips where the winner differs
+#: from the repaired top beam (the legacy output).
+stats = {'calls': 0, 'switches': 0}
 
 
 def row_to_tokens(row, nvocab):
@@ -102,4 +107,13 @@ def repair_beams(net, img_tensor, mem_mask, beam_rows, nvocab):
             continue
         lp = train.sequence_logprob(net, mem, toks, mem_mask)
         cands.append((toks, float(lp.detach())))
-    return rank_candidates(cands)
+    winner = rank_candidates(cands)
+    stats['calls'] += 1
+    legacy, _, _ = mdec.fallback_repair(cands[0][0])
+    if winner != legacy:
+        stats['switches'] += 1
+    if stats['calls'] % 50 == 0:
+        print('lattice_repair: %d strips, %d switches (%.2f)' % (
+            stats['calls'], stats['switches'],
+            stats['switches'] / stats['calls']), flush=True)
+    return winner
