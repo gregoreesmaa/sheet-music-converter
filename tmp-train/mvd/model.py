@@ -279,6 +279,44 @@ def count_notehead_peaks(note_map, thresh=0.5):
     return counts[0] if single else counts
 
 
+#: Bekern modifier tokens most often hallucinated by the decoder-only
+#: prior (augmentation dots, ties/slurs, articulations, grace) — the
+#: spike-S2 ILME restricted sub-vocab. Adapted from the spike note's
+#: raw-kern ```. # - n [ ]``` set: this vocab folds accidentals into
+#: pitch tokens (``A``-``G`` + octave digit; no ``#``/``-``/``n``
+#: tokens exist), so the restricted set is the surviving modifier
+#: tokens. EOS is appended by :func:`default_ilme_ids`.
+ILME_MODIFIERS = ('dot', 'tie-start', 'tie-stop', 'slur-start',
+                  'slur-stop', 'stacc', 'accent', 'tenuto', 'fermata',
+                  'grace')
+
+
+def default_ilme_ids(eos_id):
+    """Restricted sub-vocab ids for spike-S2 ILME (modifiers + EOS)."""
+    ids = [data.VOCAB.index(t) for t in ILME_MODIFIERS
+           if t in data.VOCAB]
+    if eos_id not in ids:
+        ids.append(eos_id)
+    return ids
+
+
+def apply_ilme(logp, ilm_logp, lam, ids):
+    """Subtract ``lam * log P_ILM`` on restricted ids (spike S2).
+
+    ``logp`` / ``ilm_logp`` are ``[..., V]`` log-prob tensors; returns
+    a new tensor with ``logp[..., ids] - lam * ilm_logp[..., ids]``.
+    Inputs are never mutated. ``lam == 0`` (or empty ``ids``) is the
+    identity — the legacy path stays bitwise identical.
+    """
+    if not lam or not ids:
+        return logp.clone() if isinstance(logp, torch.Tensor) else logp
+    out = logp.clone()
+    idx = torch.as_tensor(list(ids), dtype=torch.long,
+                          device=logp.device)
+    out[..., idx] = logp[..., idx] - lam * ilm_logp[..., idx]
+    return out
+
+
 def _beam_rank_key(score, closed, hist, eos_id):
     """Beam selection key, higher = better (T2.4a).
 
@@ -700,7 +738,8 @@ class MvdNet(nn.Module):
                     strict=True, beam=3, len_alpha=0.6, min_len=0,
                     eos_bias=0.0, rep_penalty=1.0, run_cap=2,
                     cycle_repeats=12, no_repeat_ngram=0, fires=None,
-                    mem_mask=None, ink_eos_veto=False, ink_tol=2):
+                    mem_mask=None, ink_eos_veto=False, ink_tol=2,
+                    ilme_lambda=0.0, ilme_ids=None):
         """Grammar-masked beam search with KV-cache + length norm.
 
         E4 S4 only (never before the KV-cache lands: uncached beam
@@ -731,6 +770,20 @@ class MvdNet(nn.Module):
                   if mem_mask is not None else None)
         params, mems = self._cached_setup(mem_k)
         caches = [(None, None) for _ in self.decoder.layers]
+        # Spike S2: dual-pass ILM estimate. The ILM stream replays the
+        # same token history through the same decoder weights but with
+        # zeroed cross-attention memory (uniform attention = no image
+        # evidence), isolating the decoder-only prior. ``ilme_lambda``
+        # <= 0 skips the second pass entirely (legacy path, zero cost).
+        ilme_on = ilme_lambda is not None and ilme_lambda > 0
+        ilme_idx = (default_ilme_ids(self.eos_id) if ilme_ids is None
+                    else list(ilme_ids)) if ilme_on else None
+        if ilme_on:
+            mems0 = [(km.detach().clone().zero_(),
+                      vm.detach().clone().zero_()) for km, vm in mems]
+            caches_ilm = [(None, None) for _ in self.decoder.layers]
+        else:
+            mems0 = caches_ilm = None
         b = nb * K
         out = torch.full((b, 1), self.bos_id, dtype=torch.long,
                          device=device)
@@ -748,12 +801,20 @@ class MvdNet(nn.Module):
             x, caches = self._cached_step(
                 params, mems, out[:, -1:], pos, caches, mask_k)
             nxt = self.out(x)[:, -1, :]
+            if ilme_on:
+                xi, caches_ilm = self._cached_step(
+                    params, mems0, out[:, -1:], pos, caches_ilm)
+                ilm_logp = torch.log_softmax(
+                    self.out(xi)[:, -1, :], dim=-1)
             if constrain:
                 self._apply_knobs(nxt, rows, min_len, eos_bias,
                                   rep_penalty, run_cap, cycle_repeats,
                                   no_repeat_ngram,
                                   ink_tol if ink_eos_veto else None)
             logp = torch.log_softmax(nxt, dim=-1)
+            if ilme_on:
+                logp = apply_ilme(logp, ilm_logp, ilme_lambda,
+                                  ilme_idx)
             if not fanned:
                 # Top-K first tokens per page, then fan caches out.
                 first = logp[::K, :]
@@ -770,6 +831,16 @@ class MvdNet(nn.Module):
                            else None) for kc, vc in caches]
                 mems = [(km.index_select(0, order),
                          vm.index_select(0, order)) for km, vm in mems]
+                if ilme_on:
+                    caches_ilm = [
+                        (kc.index_select(0, order)
+                         if kc is not None else None,
+                         vc.index_select(0, order)
+                         if vc is not None else None)
+                        for kc, vc in caches_ilm]
+                    mems0 = [(km.index_select(0, order),
+                              vm.index_select(0, order))
+                             for km, vm in mems0]
                 if mask_k is not None:
                     mask_k = mask_k.index_select(0, order)
                 out = out.index_select(0, order)
@@ -833,6 +904,10 @@ class MvdNet(nn.Module):
             order = sel_src
             caches = [(kc.index_select(0, order),
                        vc.index_select(0, order)) for kc, vc in caches]
+            if ilme_on:
+                caches_ilm = [(kc.index_select(0, order),
+                               vc.index_select(0, order))
+                              for kc, vc in caches_ilm]
             out = torch.cat([out.index_select(0, order),
                              sel_tok[:, None]], 1)
             new_rows = []

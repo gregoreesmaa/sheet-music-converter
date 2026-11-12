@@ -16,6 +16,7 @@ Usage (from repo root):
 """
 
 import argparse
+import difflib
 import hashlib
 import json
 import os
@@ -69,6 +70,37 @@ def run_cli(args, timeout=600):
     p = subprocess.run([str(a) for a in args], capture_output=True,
                        text=True, cwd=str(REPO_ROOT), timeout=timeout)
     return p
+
+
+#: Bekern modifier tokens for the spike-S2 gate metric (mirrors
+#: ``model.ILME_MODIFIERS`` as strings; EOS never appears in bekern
+#: text so it is excluded here).
+MODIFIER_TOKENS = frozenset(model.ILME_MODIFIERS)
+
+
+def modifier_f1(ref_toks, hyp_toks, mod_set=MODIFIER_TOKENS):
+    """Token-level F1 over modifier tokens only (spike S2 metric).
+
+    Aligns the full ref/hyp bekern streams with difflib and counts a
+    true positive for each aligned-equal token in ``mod_set``.
+    Pitch/duration/header errors are invisible to this metric by
+    design: it isolates the articulation/dot/tie hallucinations ILME
+    targets. No modifiers on either side scores 1.0 (nothing to fix).
+    Pure function.
+    """
+    ref_toks, hyp_toks = list(ref_toks), list(hyp_toks)
+    ref_mod = sum(1 for t in ref_toks if t in mod_set)
+    hyp_mod = sum(1 for t in hyp_toks if t in mod_set)
+    if not ref_mod and not hyp_mod:
+        return 1.0
+    sm = difflib.SequenceMatcher(a=ref_toks, b=hyp_toks,
+                                 autojunk=False)
+    tp = sum(1 for _tag, i1, i2, _j1, _j2 in sm.get_opcodes()
+             for t in ref_toks[i1:i2]
+             if _tag == 'equal' and t in mod_set)
+    prec = tp / hyp_mod if hyp_mod else 0.0
+    rec = tp / ref_mod if ref_mod else 0.0
+    return 2 * prec * rec / (prec + rec) if (prec + rec) else 0.0
 
 
 def score_notes_pair(ref_notes, hyp_notes, workdir, stem, strict_exe, aser_exe):
@@ -178,6 +210,10 @@ def main():
                     help='Spike S1: forbid EOS while HeatNet notehead '
                     'peaks outnumber decoded steps (11ch hybrid input '
                     'only; RGB fails open)')
+    ap.add_argument('--ilme-lambda', type=float, default=0.0,
+                    help='Spike S2: dual-pass ILM debias weight '
+                    '(subtract lam * log P_ILM on modifiers + EOS); '
+                    '0.0 keeps the legacy single pass')
     ap.add_argument('--suite31-dir', default=str(SUITE31_DEFAULT))
     ap.add_argument('--limit-systems', type=int, default=None,
                     help='smoke-test: cap sys-dev systems')
@@ -243,7 +279,8 @@ def main():
                         net, str(img), row, heat_net, device, args.height,
                         args.beam, args.max_len, args.hybrid, workdir,
                         '%s-%s-hyp' % (stem, domain),
-                        ink_eos_veto=args.ink_veto)
+                        ink_eos_veto=args.ink_veto,
+                        ilme_lambda=args.ilme_lambda)
                 else:
                     dec = decode_system(net, img, args.height, args.max_len,
                                         args.beam, device, workdir,
@@ -475,6 +512,7 @@ def main():
                    'suite31_dir': args.suite31_dir if args.suite31 else None},
         'decoding': {'search': 'beam_search', 'beam': args.beam,
                      'strict': True, 'constrain': True,
+                     'ilme_lambda': args.ilme_lambda,
                      'max_len': args.max_len, 'image_height': args.height,
                      'preprocessing': preproc,
                      'device': device, 'torch': torch.__version__},
@@ -620,7 +658,8 @@ def hyp_tokens_valid(toks):
 
 
 def decode_system_v2(net, img_path, row, heat_net, device, height, beam,
-                     max_len, hybrid, workdir, stem, ink_eos_veto=False):
+                     max_len, hybrid, workdir, stem, ink_eos_veto=False,
+                     ilme_lambda=0.0):
     """T2.4 decode: rectified (+hybrid) input, measure-fallback beam search.
 
     Geometry from the cache row (fallback: RowNet detect, then legacy
@@ -660,14 +699,14 @@ def decode_system_v2(net, img_path, row, heat_net, device, height, beam,
                         ).unsqueeze(0).to(device)
             toks = mdec.decode_multi_staff_system(
                 net, img, staves, beam=beam, extra_fn=extra,
-                ink_eos_veto=ink_eos_veto)
+                ink_eos_veto=ink_eos_veto, ilme_lambda=ilme_lambda)
         else:
             ten = rectified_input_tensor(img_path, staves, heat_net,
                                          device, height, hybrid)
             toks = mdec.decode_system_with_measure_fallback(
                 net, ten, beam=beam,
                 mem_mask=mdec.mask_for_strip(ten, len(staves)),
-                ink_eos_veto=ink_eos_veto)
+                ink_eos_veto=ink_eos_veto, ilme_lambda=ilme_lambda)
     secs = time.time() - t0
     valid = hyp_tokens_valid(toks)
     write_hyp_bekern(workdir, stem, toks if valid else [])
@@ -812,11 +851,13 @@ def suite31_page_boxes(clean_path, photo_path, gt_path, s_ref=None):
 
 
 def decode_row_system(net, img_file, row, heat_net, device, height, beam,
-                      max_len, hybrid, workdir, stem, ink_eos_veto=False):
+                      max_len, hybrid, workdir, stem, ink_eos_veto=False,
+                      ilme_lambda=0.0):
     """Decode one eval strip file with its geometry row (T2.4 shared tail)."""
     return decode_system_v2(net, img_file, row, heat_net, device, height,
                             beam, max_len, hybrid, workdir, stem,
-                            ink_eos_veto=ink_eos_veto)
+                            ink_eos_veto=ink_eos_veto,
+                            ilme_lambda=ilme_lambda)
 
 
 def run_suite31(args, net, heat_net, workdir, device):
@@ -887,7 +928,8 @@ def run_suite31(args, net, heat_net, workdir, device):
                             net, str(crop), row, heat_net, device,
                             args.height, args.beam, args.max_len,
                             args.hybrid, workdir, stem,
-                            ink_eos_veto=args.ink_veto)
+                            ink_eos_veto=args.ink_veto,
+                            ilme_lambda=args.ilme_lambda)
                     except Exception as e:  # noqa: BLE001 - record, continue
                         prow['%s_s%d_error' % (domain, i)] = (
                             'decode-crash: %s' % e)
@@ -920,6 +962,8 @@ def run_suite31(args, net, heat_net, workdir, device):
                     prow[dskey + '_ser'] = 1.0
                     prow[dskey + '_zero_reason'] = 'page-decode-rc-%d' % (
                         p.returncode)
+                    prow[dskey + '_mod_f1'] = modifier_f1(
+                        ref_page_toks, hyp_page)
                 else:
                     sc = score_notes_pair(page_ref_notes, hyp_notes,
                                           workdir,
@@ -928,6 +972,8 @@ def run_suite31(args, net, heat_net, workdir, device):
                     prow[dskey + '_f1'] = sc.get('f1', 0.0)
                     prow[dskey + '_ser'] = sc.get('ser', 1.0)
                     prow[dskey + '_fixes'] = sc.get('proxy_fixes')
+                    prow[dskey + '_mod_f1'] = modifier_f1(
+                        ref_page_toks, hyp_page)
                     if sc.get('zero_reason'):
                         prow[dskey + '_zero_reason'] = sc['zero_reason']
                 print('%s [%s] f1=%.4f ser=%.4f' % (
@@ -954,6 +1000,12 @@ def run_suite31(args, net, heat_net, workdir, device):
              if not r.get('skipped')]),
         'suite31_clean_f1_mean': _mean(
             [r.get('clean_f1') for r in piece_rows
+             if not r.get('skipped')]),
+        'suite31_photo_mod_f1_mean': _mean(
+            [r.get('photo_mod_f1') for r in piece_rows
+             if not r.get('skipped')]),
+        'suite31_clean_mod_f1_mean': _mean(
+            [r.get('clean_mod_f1') for r in piece_rows
              if not r.get('skipped')]),
         'suite31_photo_fixes_median': (
             statistics.median(

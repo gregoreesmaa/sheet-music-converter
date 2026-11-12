@@ -228,7 +228,8 @@ def _ids_to_tokens(out):
 
 def decode_system_with_measure_fallback(net, img_tensor, beam=3,
                                         mem_mask=None,
-                                        ink_eos_veto=False):
+                                        ink_eos_veto=False,
+                                        ilme_lambda=0.0):
     """Beam-decode one system strip with per-measure bar-rest fallback.
 
     Runs ``net.beam_search(img_tensor, beam=beam, strict=True,
@@ -243,13 +244,16 @@ def decode_system_with_measure_fallback(net, img_tensor, beam=3,
     ``(images, beam, strict, max_len)`` shape keep working unmasked.
     ``ink_eos_veto`` (spike S1): forbid EOS while HeatNet notehead
     peaks outnumber decoded steps; passed only when True so legacy
-    stand-ins keep working.
+    stand-ins keep working. ``ilme_lambda`` (spike S2): dual-pass ILM
+    debias weight; passed only when nonzero.
     """
     bs_kwargs = {}
     if mem_mask is not None:
         bs_kwargs['mem_mask'] = mem_mask
     if ink_eos_veto:
         bs_kwargs['ink_eos_veto'] = True
+    if ilme_lambda:
+        bs_kwargs['ilme_lambda'] = ilme_lambda
     out = net.beam_search(img_tensor, beam=beam, strict=True,
                           max_len=564, **bs_kwargs)
     toks = _ids_to_tokens(out)
@@ -268,7 +272,7 @@ def _tensor_from_pil(img):
 
 
 def _decode_chunk(net, page_img, chunk_staves, beam, extra_fn=None,
-                  mem_mask=None, ink_eos_veto=False):
+                  mem_mask=None, ink_eos_veto=False, ilme_lambda=0.0):
     """Rectify one <=4-staff chunk and fallback-decode it.
 
     ``extra_fn`` (T2.4 hybrid hook): ``(rect_img, staff_ref) ->
@@ -289,7 +293,7 @@ def _decode_chunk(net, page_img, chunk_staves, beam, extra_fn=None,
         mem_mask = mask_for_strip(tensor, len(chunk_staves))
     return decode_system_with_measure_fallback(
         net, tensor, beam=beam, mem_mask=mem_mask,
-        ink_eos_veto=ink_eos_veto)
+        ink_eos_veto=ink_eos_veto, ilme_lambda=ilme_lambda)
 
 
 def _explicit_voice(measure):
@@ -335,7 +339,7 @@ def _shift_voices(measure, k):
 
 def decode_multi_staff_system(net, page_img, system_staves_lines,
                               beam=3, extra_fn=None, mem_mask=None,
-                              ink_eos_veto=False):
+                              ink_eos_veto=False, ilme_lambda=0.0):
     """Decode a system of any staff count with measure-level merging.
 
     ``<= 4`` staves: rectify once, decode once. ``> 4`` staves: slice
@@ -359,7 +363,8 @@ def decode_multi_staff_system(net, page_img, system_staves_lines,
     if len(chunks) == 1:
         return _decode_chunk(net, page_img, chunks[0], beam,
                              extra_fn=extra_fn, mem_mask=mem_mask,
-                             ink_eos_veto=ink_eos_veto)
+                             ink_eos_veto=ink_eos_veto,
+                             ilme_lambda=ilme_lambda)
     if mem_mask is not None:
         raise ValueError('mem_mask cannot span chunked (> 4 staff) '
                          'decodes; pass None so each chunk builds its '
@@ -369,7 +374,8 @@ def decode_multi_staff_system(net, page_img, system_staves_lines,
     for ci, chunk in enumerate(chunks):
         toks = _decode_chunk(net, page_img, chunk, beam,
                              extra_fn=extra_fn,
-                             ink_eos_veto=ink_eos_veto)
+                             ink_eos_veto=ink_eos_veto,
+                             ilme_lambda=ilme_lambda)
         header, measures, _tb = split_measures(toks)
         merged_header.extend(header)
         while len(merged) < len(measures):
