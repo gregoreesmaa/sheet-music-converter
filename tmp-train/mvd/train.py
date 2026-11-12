@@ -123,7 +123,7 @@ RESUME_KEYS = ('vocab', 'pages', 'height', 'lr', 'seed', 'exclude',
                'hybrid_cache', 'heat_pt', 'margin_weight',
                'margin_siblings', 'margin', 'margin_every',
                'mwer_weight', 'mwer_beams', 'mwer_every',
-               'mwer_maxlen')
+               'mwer_maxlen', 'action_weight', 'action_every')
 
 _LOCK_HELD = []
 
@@ -274,6 +274,8 @@ def build_meta(args, pairs):
         'mwer_beams': getattr(args, 'mwer_beams', 4),
         'mwer_every': getattr(args, 'mwer_every', 1),
         'mwer_maxlen': getattr(args, 'mwer_maxlen', 576),
+        'action_weight': getattr(args, 'action_weight', 0.0),
+        'action_every': getattr(args, 'action_every', 1),
         'extra_chans': getattr(args, 'extra_chans', 0),
         'hybrid_cache': getattr(args, 'hybrid_cache', None),
         'heat_pt': getattr(args, 'heat_pt', None),
@@ -479,6 +481,54 @@ def mwer_loss(beam_lps, risks):
     probs = torch.exp(logp)
     base = risks.mean()
     return (probs * (risks - base)).sum()
+
+
+def keystroke_cost_matrix(vocab_size, mod_ids):
+    """Token substitution cost matrix (spike S7).
+
+    ``C[pred, ref]``: 0 on the diagonal; 3 when a barline is missed
+    or hallucinated (bar conservation — a wrong bar count breaks
+    every downstream measure); 2 for modifier-involved mismatches
+    (dots, ties, articulations); 2 for EOS-involved mistiming;
+    1 otherwise. PAD rows/cols are 0 (positions masked by callers,
+    never scored). Pure function of ids, built once per run.
+    """
+    nv = len(data.VOCAB)
+    bar = data.VOCAB.index('bar')
+    mods = [m for m in mod_ids if 0 <= m < nv]
+    c = torch.ones(vocab_size, vocab_size)
+    c.fill_diagonal_(0.0)
+    c[:, bar] = 3.0
+    c[bar, :] = 3.0
+    c[bar, bar] = 0.0
+    for m in mods:
+        c[:, m] = 2.0
+        c[m, :] = 2.0
+        c[m, m] = 0.0
+    eos = data.EOS_ID
+    c[:, eos] = 2.0
+    c[eos, :] = 2.0
+    c[eos, eos] = 0.0
+    c[:, data.PAD_ID] = 0.0
+    c[data.PAD_ID, :] = 0.0
+    return c
+
+
+def expected_keystroke_risk(logits, tgt, cost):
+    """Mean token-level expected substitution cost (spike S7).
+
+    ``risk = mean over non-PAD positions of sum_v p(v) * C[v, ref]``:
+    the minimum-Bayes-risk token objective. One forward's logits
+    suffice (no beams, unlike S4 MWER); the bar-conservation
+    pressure lives in the cost matrix. PAD positions score 0.
+    ``tgt`` is ``[B, T]`` ids. Pure function (differentiable in
+    ``logits``).
+    """
+    logp = torch.log_softmax(logits.float(), dim=-1)
+    probs = torch.exp(logp).to(logits.dtype)
+    per_pos = (probs * cost.t()[tgt.clamp_min(0)]).sum(-1)
+    mask = (tgt != data.PAD_ID).to(per_pos.dtype)
+    return (per_pos * mask).sum() / mask.sum().clamp_min(1.0)
 
 
 def tf_top1_by_class(logits, tgt):
@@ -1122,6 +1172,16 @@ def main():
                          'reference; truncating below ref length would '
                          'fake premature-EOS penalties). Recorded in '
                          'meta.json and enforced on --resume.')
+    ap.add_argument('--action-weight', type=float, default=0.0,
+                    help='spike-S7 token-level expected keystroke-risk '
+                         'weight (0.0 = off, legacy). Adds weight * mean '
+                         'E_{v~p}[C[v, ref]] over the CE forward logits '
+                         '(bar-involved 3x, modifier/EOS 2x, else 1x); no '
+                         'extra decode passes. Recorded in meta.json and '
+                         'enforced on --resume.')
+    ap.add_argument('--action-every', type=int, default=1,
+                    help='spike-S7 action-risk cadence in steps. Recorded '
+                         'in meta.json and enforced on --resume.')
     ap.add_argument('--extra-chans', type=int, default=0,
                     help='hybrid extra encoder channels (T2.2: 8 = HeatNet '
                          '7-ch + 1 staff-grid ch, appended after RGB, so '
@@ -1248,6 +1308,7 @@ def main():
     opt.zero_grad()
     pending = 0
     updates = [0]
+    acost = None  # spike-S7 cost matrix, built lazily on device
     if args.resume and resumed_ckpt is not None:
         hp_now = {'lr': args.lr, 'trunk_mult': args.trunk_lr_mult,
                   'warmup': args.warmup, 'accum': args.accum,
@@ -1383,6 +1444,20 @@ def main():
                     device=wbeam_lps.device, dtype=torch.float32)
                 wterm = mwer_loss(wbeam_lps, wrisks)
                 loss = loss + args.mwer_weight * wterm / K
+            aterm = None
+            if args.action_weight > 0 and step % max(
+                    1, args.action_every) == 0:
+                # Spike S7: token-level expected keystroke risk on the
+                # batch (one extra forward, no beams). Cost matrix is
+                # a pure function of ids; build once per run.
+                if acost is None:
+                    acost = keystroke_cost_matrix(
+                        net.vocab, model.MODIFIER_IDS).to(imgs.device)
+                abos = torch.full_like(tgt[:, :1], net.bos_id)
+                alogits = net(imgs, torch.cat([abos, tgt[:, :-1]],
+                                              dim=1), key_mask)
+                aterm = expected_keystroke_risk(alogits, tgt, acost)
+                loss = loss + args.action_weight * aterm / K
         scaler.scale(loss).backward()
         pending += 1
         if pending >= K:
@@ -1395,6 +1470,8 @@ def main():
                 msg += ' marg %.4f' % float(mterm.item())
             if wterm is not None:
                 msg += ' mwer %.4f' % float(wterm.item())
+            if aterm is not None:
+                msg += ' act %.4f' % float(aterm.item())
             print(msg, flush=True)
         if step % args.eval_every == 0 or step == args.steps:
             if pending:
