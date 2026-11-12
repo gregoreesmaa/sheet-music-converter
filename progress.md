@@ -1406,3 +1406,15 @@ All numbers below are measured on disk, never projected.
   running, confirming contention (not a deterministic batch, not a
   leak). GPU engaged. Sequencing rule stands: no concurrent evals;
   next eval only with training paused.
+- **agy consult #11 (model architecture, 2026-11-12): ranking by
+  photo-F1 payoff:** (1) NEW: auxiliary CTC/monotonic x-alignment loss
+  + auxiliary staff-geometry head with 30-50% channel dropout on the 8
+  heatmaps — cures early-EOS and decouples encoder from RowNet
+  failures, biggest single jump; (2) my length-control idea, refined:
+  gate P(EOS) on cross-attention x-centroid >90% strip width (beats
+  static min-length), zero retrain cost; (3) my resolution idea,
+  refined: native higher strip height 192-256px + vertical-only stride
+  (2,1) early stems, CUT the two-scale crop fusion as low-ROI; (4) CUT
+  retiring external geometry (needs ~0.90+ first) — instead
+  jittered-geometry augmentation + channel dropout. Queued as
+  spec'd tasks behind the 100k run, not started.
