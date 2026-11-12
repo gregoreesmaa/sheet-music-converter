@@ -1418,3 +1418,9 @@ All numbers below are measured on disk, never projected.
   retiring external geometry (needs ~0.90+ first) — instead
   jittered-geometry augmentation + channel dropout. Queued as
   spec'd tasks behind the 100k run, not started.
+- **CUDA illegal-access crash + resume (2026-11-12 ~02:07-02:11):**
+  third crash, new signature (`torch.AcceleratorError: illegal memory
+  access` in transformer `_detect_is_causal_mask`, after step 53950).
+  GPU healthy (41 C idle, ECC N/A, no stuck procs), ckpt-53500 intact.
+  Resumed 02:11 from 53500; stepping past 53950 (loss 0.58, GPU 98%)
+  -> transient, not deterministic. No code change.
