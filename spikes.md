@@ -50,6 +50,20 @@ prior (load-bearing, not just hallucination). Code kept
 Bet shortlist #2. Add 8-sibling beat-cell mutator + margin loss
 (weight 0.5), fine-tune best ckpt. PASS: held-out degraded token
 accuracy on `{., #, b, n}` +8% absolute. Else drop.
+**Outcome 2026-11-12: DROP (vacuous term, run killed at step 350).**
+Built TDD (`mutate_modifier_siblings`, `sibling_margin_loss`,
+`MvdNet.decode_logits`; test_s3_margin 10/10, suite 167/167,
+committed 553f745; smoke caught tuple-seed TypeError +
+decode(EOS) ValueError). Calibration: ckpt-100000 teacher-forced
+modifier acc on 26 held-out degraded strips = 0.625 (headroom OK).
+But the gap diagnostic (/tmp/diag_margin.py, n=48 pairs) shows
+natural ref-vs-sibling gaps of min 2.7 / median 20.5 / max 65.8
+nats vs margin 1.0 — satisfied from the start (marg 0.0000 steps
+50-350). Random corruptions are far too easy; the term cannot move
+the model. Lesson: contrastive needs hard negatives (siblings the
+model scores HIGH), not random edits. No S3 ckpt promoted
+(D:/tmp/t32s3 dead end, killed, GPU freed). Follow-up idea (not
+built): mine hardest-of-8 by gap, margin on those.
 
 ## S4 — MWER + CE mixed fine-tune (12 h)
 Bet shortlist #3. B=4 grammar beams on the fly, d_w with 3× cost on

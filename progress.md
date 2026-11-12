@@ -1488,6 +1488,26 @@ All numbers below are measured on disk, never projected.
   JSONs on disk. Lesson: zero-memory ILM prior is load-bearing —
   debias helps photo modifiers slightly but taxes everything else.
   No ILM-dropout fine-tune. Next: S3 sibling-margin (10k steps).
+- **Spike S3 build (2026-11-12).** Calibration probe
+  (/tmp/probe_modacc.py): ckpt-100000 teacher-forced modifier acc on
+  26 held-out degraded sys-dev strips = 0.625 (dot 0.69, ties 0.55;
+  slur/articulations absent) — headroom for the +8% bar exists.
+  TDD: `mutate_modifier_siblings` (bar-span-restricted modifier
+  drop/insert/swap, header never touched) + `sibling_margin_loss` +
+  `MvdNet.decode_logits` parity, test_s3_margin.py 10/10 (smoke
+  caught 2 real bugs: tuple-seed TypeError, decode(EOS) ValueError).
+  Suite 167/167, committed 553f745. Fine-tune LAUNCHED:
+  D:/tmp/t32s3, --steps 10000 --init-from ckpt-100000.pt, margin
+  1.0/weight 0.5/every-step, mirrors 100k runbook otherwise
+  (bs2/acc4, lr 1.5e-4, trunk x0.5, warmup 500, cosine, sample-p
+  0.15, tok-w 5.0, tok-drop 0.40, no-amp). PASS: held-out degraded
+  modifier acc +8% absolute (re-probe same 26 strips).
+- **Spike S3 VERDICT: DROP (2026-11-12, vacuous term).**
+  Gap diagnostic: natural ref-vs-sibling gaps min 2.7 / median 20.5
+  nats vs margin 1.0 — marg 0.0000 steps 50-350, term dead on
+  arrival. Run KILLED at step 350 (plain-CE continuation is not S3;
+  no ckpt promoted; D:/tmp/t32s3 dead end). Lesson recorded in
+  spikes.md (need hard negatives). Next: S4 MWER+CE (12 h).
 - **FINAL 100k eval (2026-11-12): Gate 5 MISS, monotonic gains.**
   ckpt-100000: degraded sys-F1 **0.515** (5k 0.313 -> 30k 0.395),
   clean **0.794** (0.604 -> 0.687), suite31 photo **0.352**
