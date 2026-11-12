@@ -1540,6 +1540,11 @@ All numbers below are measured on disk, never projected.
   --init-from ckpt-100000.pt, --action-weight 0.3, 100k runbook
   otherwise (~8 h). Early scale healthy (act 0.21 ≈ 11% of loss).
   PASS: sampled fixes −20% (bar ≤189) at F1 neutral-or-better.
+- **Re-rank (2026-11-12, user call): provability over cheapness.**
+  S1–S6 optimized falsification cost and all dropped. Queue now:
+  S7 (running, relaunched 10k steps as D:/tmp/t32s7b after rate
+  check showed 24k ≈ 20 h) → S8 SpecAugment → S9 test-time adapter
+  → S10 scribble data → S11 gaze → S12 RNN-T. Recorded in spikes.md.
 - **Spike S4 build+launch (2026-11-12).** Calibration from S2base
   probe: degraded short-hyp rate 0.231 (6/26), eos_miss 0.0 — PASS
   needs ≤0.09 + photo F1 +0.03. TDD: `weighted_risk` (3x bar/EOS,

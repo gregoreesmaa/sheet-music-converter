@@ -134,6 +134,27 @@ Supporting bet. Latent vertical shear + staff-band + micro-time masks
 after CNN block 2. PASS: photo F1 +0.025 over identical-step baseline
 continuation. Else drop.
 
+## Provable queue (re-ranked 2026-11-12: provability over cheapness)
+
+S1–S6 sequenced by falsification cost and all DROPPED. The remaining
+queue is ordered by P(success) × goal-impact, cost as tiebreak:
+- **S8 SpecAugment** — next after S7. Augmentation-for-robustness is
+  the most bankable bet class; 10 h, same gate protocol.
+- **S9 Test-time adapter** (shortlist #11): rank-8 per-strip linear
+  adapter, <25 ms/strip, absorbs unseen blur/noise with zero
+  retraining. Smallest build with a direct photo-F1 path — should
+  have run earlier. Spec TBD at build time.
+- **S10 Scribble/hand-ink data**: wire `data-gen/hand-ink` variants
+  into training, fine-tune, read photo F1. S6 proved the errors are
+  recognition errors — matched data is the direct fix.
+- **S11 Staff-indexed gaze** (shortlist #9): per-spine attention
+  windows replacing rectify. Weeks, not days — after S10.
+- **S12 RNN-T transducer** (shortlist #10): frame-synchronous
+  decode, EOS structurally impossible. Biggest build, last.
+- Medusa stays DROPPED (quality ceiling is AR parity by
+  construction; an ensemble-of-heads variant would be a new bet,
+  not a revival).
+
 ## Spike hygiene
 - One spike at a time on the single GPU; training paused via `--resume`
   afterwards (proven mechanism).
