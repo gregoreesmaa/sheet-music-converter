@@ -174,6 +174,10 @@ def main():
                     'by --hybrid) with RowNet/blind fallback')
     ap.add_argument('--suite31', action='store_true',
                     help='T2.4: also evaluate suite31 clean+photo pages')
+    ap.add_argument('--ink-veto', action='store_true',
+                    help='Spike S1: forbid EOS while HeatNet notehead '
+                    'peaks outnumber decoded steps (11ch hybrid input '
+                    'only; RGB fails open)')
     ap.add_argument('--suite31-dir', default=str(SUITE31_DEFAULT))
     ap.add_argument('--limit-systems', type=int, default=None,
                     help='smoke-test: cap sys-dev systems')
@@ -238,7 +242,8 @@ def main():
                     dec = decode_system_v2(
                         net, str(img), row, heat_net, device, args.height,
                         args.beam, args.max_len, args.hybrid, workdir,
-                        '%s-%s-hyp' % (stem, domain))
+                        '%s-%s-hyp' % (stem, domain),
+                        ink_eos_veto=args.ink_veto)
                 else:
                     dec = decode_system(net, img, args.height, args.max_len,
                                         args.beam, device, workdir,
@@ -615,7 +620,7 @@ def hyp_tokens_valid(toks):
 
 
 def decode_system_v2(net, img_path, row, heat_net, device, height, beam,
-                     max_len, hybrid, workdir, stem):
+                     max_len, hybrid, workdir, stem, ink_eos_veto=False):
     """T2.4 decode: rectified (+hybrid) input, measure-fallback beam search.
 
     Geometry from the cache row (fallback: RowNet detect, then legacy
@@ -654,13 +659,15 @@ def decode_system_v2(net, img_path, row, heat_net, device, height, beam,
                         torch.from_numpy(arr).permute(2, 0, 1)
                         ).unsqueeze(0).to(device)
             toks = mdec.decode_multi_staff_system(
-                net, img, staves, beam=beam, extra_fn=extra)
+                net, img, staves, beam=beam, extra_fn=extra,
+                ink_eos_veto=ink_eos_veto)
         else:
             ten = rectified_input_tensor(img_path, staves, heat_net,
                                          device, height, hybrid)
             toks = mdec.decode_system_with_measure_fallback(
                 net, ten, beam=beam,
-                mem_mask=mdec.mask_for_strip(ten, len(staves)))
+                mem_mask=mdec.mask_for_strip(ten, len(staves)),
+                ink_eos_veto=ink_eos_veto)
     secs = time.time() - t0
     valid = hyp_tokens_valid(toks)
     write_hyp_bekern(workdir, stem, toks if valid else [])
@@ -805,10 +812,11 @@ def suite31_page_boxes(clean_path, photo_path, gt_path, s_ref=None):
 
 
 def decode_row_system(net, img_file, row, heat_net, device, height, beam,
-                      max_len, hybrid, workdir, stem):
+                      max_len, hybrid, workdir, stem, ink_eos_veto=False):
     """Decode one eval strip file with its geometry row (T2.4 shared tail)."""
     return decode_system_v2(net, img_file, row, heat_net, device, height,
-                            beam, max_len, hybrid, workdir, stem)
+                            beam, max_len, hybrid, workdir, stem,
+                            ink_eos_veto=ink_eos_veto)
 
 
 def run_suite31(args, net, heat_net, workdir, device):
@@ -878,7 +886,8 @@ def run_suite31(args, net, heat_net, workdir, device):
                         dec = decode_row_system(
                             net, str(crop), row, heat_net, device,
                             args.height, args.beam, args.max_len,
-                            args.hybrid, workdir, stem)
+                            args.hybrid, workdir, stem,
+                            ink_eos_veto=args.ink_veto)
                     except Exception as e:  # noqa: BLE001 - record, continue
                         prow['%s_s%d_error' % (domain, i)] = (
                             'decode-crash: %s' % e)

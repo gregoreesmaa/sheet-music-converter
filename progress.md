@@ -1462,6 +1462,13 @@ All numbers below are measured on disk, never projected.
   procs. Final Gate-5-style eval (eval_sys_gate on ckpt-100000,
   sysdev cache, suite31) launched inline -> 
   probe_report_hybrid_t32_100000.json; result pending.
+- **Spike S1 VERDICT: DROP (2026-11-12).** TDD-built veto
+  (test_ink_veto.py 5/5, one real bug caught: orphaned else-branch
+  pairing), suite 148/148, gate eval with --ink-veto: everything
+  DOWN (degraded 0.362 vs 0.515, clean 0.596 vs 0.794, photo 0.259
+  vs 0.352; hyp/ref 85/65 over-generation). Peak counts overcount;
+  veto fires almost everywhere. Code kept (default-off, tested) but
+  out of the path. Next: S2 ILME sweep (zero-train, 1 h).
 - **FINAL 100k eval (2026-11-12): Gate 5 MISS, monotonic gains.**
   ckpt-100000: degraded sys-F1 **0.515** (5k 0.313 -> 30k 0.395),
   clean **0.794** (0.604 -> 0.687), suite31 photo **0.352**

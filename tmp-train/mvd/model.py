@@ -252,6 +252,33 @@ def _beam_ends_at_bar(hist, eos_id):
     return bool(toks) and toks[-1] == grammar.BAR
 
 
+#: Hybrid-input channel carrying HeatNet Note probabilities
+#: (RGB 0-2 + heat 7 in HEAT_CLASSES order + staff grid).
+INK_NOTE_CH = 3
+
+#: Bekern token ids that emit one notehead (a `step` token).
+STEP_IDS = frozenset(grammar._T[t] for t in grammar.STEPS)
+
+
+def count_notehead_peaks(note_map, thresh=0.5):
+    """Local-maxima notehead count per batch row (spike S1).
+
+    ``note_map`` is ``[H, W]`` (returns int) or ``[B, H, W]``
+    (returns per-row list) of HeatNet Note probabilities. A peak is
+    a 3x3 local maximum at or above ``thresh``. Pure function;
+    the veto fails open on empty maps (0 peaks).
+    """
+    x = note_map.detach().float()
+    single = x.dim() == 2
+    if single:
+        x = x.unsqueeze(0)
+    pooled = F.max_pool2d(x.unsqueeze(1), 3, 1, 1).squeeze(1)
+    peaks = (pooled == x) & (x >= thresh)
+    counts = [int(v) for v in
+              peaks.reshape(x.shape[0], -1).sum(1).tolist()]
+    return counts[0] if single else counts
+
+
 def _beam_rank_key(score, closed, hist, eos_id):
     """Beam selection key, higher = better (T2.4a).
 
@@ -530,7 +557,8 @@ class MvdNet(nn.Module):
         return x, outs
 
     def _apply_knobs(self, logits, rows, min_len, eos_bias, rep_penalty,
-                     run_cap, cycle_repeats, no_repeat_ngram):
+                     run_cap, cycle_repeats, no_repeat_ngram,
+                     ink_tol=None):
         """Apply E4 free-gain knobs to one step's logits (in place).
 
         ``rows`` parallels the batch: dicts with ``state``
@@ -556,9 +584,18 @@ class MvdNet(nn.Module):
             allow, eos_ok = row['state'].allowed()
             if row['gen_len'] < min_len:
                 eos_ok = False
-            else:
-                if eos_ok:
-                    allow = set(allow) | {self.eos_id}
+            # Spike S1: unconsumed-ink EOS veto. While decoded note
+            # steps lag HeatNet notehead peaks (minus tolerance), EOS
+            # is forbidden even where the grammar allows it. Rows
+            # without ink peaks (RGB-only input, veto off) skip.
+            peaks = row.get('ink_peaks')
+            if ink_tol is not None and peaks is not None:
+                if row.get('ink_steps', 0) < peaks - ink_tol:
+                    eos_ok = False
+            # NOTE: flat `if eos_ok` (not `else`) — the veto `if`
+            # above must not capture the EOS-allow branch.
+            if eos_ok:
+                allow = set(allow) | {self.eos_id}
             if run_cap and row['state'].run_len >= run_cap \
                     and row['state'].run_tok is not None:
                 try:
@@ -663,7 +700,7 @@ class MvdNet(nn.Module):
                     strict=True, beam=3, len_alpha=0.6, min_len=0,
                     eos_bias=0.0, rep_penalty=1.0, run_cap=2,
                     cycle_repeats=12, no_repeat_ngram=0, fires=None,
-                    mem_mask=None):
+                    mem_mask=None, ink_eos_veto=False, ink_tol=2):
         """Grammar-masked beam search with KV-cache + length norm.
 
         E4 S4 only (never before the KV-cache lands: uncached beam
@@ -680,6 +717,14 @@ class MvdNet(nn.Module):
         mem = self.encode(images, mem_mask)
         nb = images.shape[0]
         device = images.device
+        # Spike S1: per-page HeatNet notehead peak budgets for the
+        # unconsumed-ink EOS veto. RGB-only input (C <= INK_NOTE_CH)
+        # yields None per page and the veto fails open.
+        ink_peaks = None
+        if ink_eos_veto and images.shape[1] > INK_NOTE_CH:
+            with torch.no_grad():
+                note = images[:, INK_NOTE_CH].detach().float().cpu()
+                ink_peaks = count_notehead_peaks(note)
         K = max(1, beam)
         mem_k = mem.repeat_interleave(K, dim=0)
         mask_k = (mem_mask.repeat_interleave(K, dim=0)
@@ -690,8 +735,11 @@ class MvdNet(nn.Module):
         out = torch.full((b, 1), self.bos_id, dtype=torch.long,
                          device=device)
         rows = [{'state': grammar.PrefixState(strict=strict), 'hist': [],
-                 'ngrams': set(), 'gen_len': 0, 'closed': False}
-                for _ in range(b)]
+                 'ngrams': set(), 'gen_len': 0, 'closed': False,
+                 'ink_peaks': (ink_peaks[r // K]
+                               if ink_peaks is not None else None),
+                 'ink_steps': 0}
+                for r in range(b)]
         cum = torch.zeros(b, device=device)
         # First step is shared (all beams identical): run once via row 0
         # of each page, then fan out to K beams.
@@ -703,7 +751,8 @@ class MvdNet(nn.Module):
             if constrain:
                 self._apply_knobs(nxt, rows, min_len, eos_bias,
                                   rep_penalty, run_cap, cycle_repeats,
-                                  no_repeat_ngram)
+                                  no_repeat_ngram,
+                                  ink_tol if ink_eos_veto else None)
             logp = torch.log_softmax(nxt, dim=-1)
             if not fanned:
                 # Top-K first tokens per page, then fan caches out.
@@ -733,9 +782,13 @@ class MvdNet(nn.Module):
                                      'hist': list(src['hist']),
                                      'ngrams': set(src['ngrams']),
                                      'gen_len': src['gen_len'],
-                                     'closed': False})
+                                     'closed': False,
+                                     'ink_peaks': src.get('ink_peaks'),
+                                     'ink_steps': src.get('ink_steps', 0)})
                         rows[-1]['hist'].append(int(topi[pg, k]))
                         rows[-1]['gen_len'] += 1
+                        if int(topi[pg, k]) in STEP_IDS:
+                            rows[-1]['ink_steps'] += 1
                         t = int(topi[pg, k])
                         if t == self.eos_id:
                             rows[-1]['closed'] = True
@@ -789,7 +842,9 @@ class MvdNet(nn.Module):
                       'hist': list(src['hist']),
                       'ngrams': set(src['ngrams']),
                       'gen_len': src['gen_len'],
-                      'closed': src['closed']}
+                      'closed': src['closed'],
+                      'ink_peaks': src.get('ink_peaks'),
+                      'ink_steps': src.get('ink_steps', 0)}
                 t = int(sel_tok[gi])
                 if cp['closed']:
                     # PAD self-loop: output already extended above;
@@ -798,6 +853,8 @@ class MvdNet(nn.Module):
                     continue
                 cp['hist'].append(t)
                 cp['gen_len'] += 1
+                if t in STEP_IDS:
+                    cp['ink_steps'] += 1
                 if t == self.eos_id:
                     cp['closed'] = True
                 else:

@@ -16,6 +16,16 @@ unread notehead ink mass > 2 noteheads right of the attention peak.
 Eval ckpt on gate20 + suite31-photo. PASS: hip-short rollouts drop
 ≥70% AND photo F1 gain ≥+0.03. Cost ~2 h (1 h code + 1 h eval).
 Decision: ship if PASS; else drop (evidence against ink-mass signal).
+**Outcome 2026-11-12: DROP.** Implemented in `model.py`
+(`count_notehead_peaks`, `ink_eos_veto` in `beam_search`,
+`_apply_knobs` mask; threaded through `measure_decode` +
+`--ink-veto`), 5/5 unit tests green, full suite 148/148 green, eval
+`probe_report_hybrid_t32_S1.json` vs baseline `_100000.json`:
+degraded F1 0.362 vs 0.515, clean 0.596 vs 0.794, photo 0.259 vs
+0.352. Forcing EOS open over-generates (mean hyp/ref 85/65):
+HeatNet peak counts systematically exceed decoded step counts, so
+the veto fires on nearly every strip and the tail is garbage.
+Do not retune without a peak↔note alignment study first.
 
 ## S2 — ILME λ-sweep (zero-train, then short tune)
 Bet bets.md shortlist #4. Dual-pass decode (zeroed cross-attention =
