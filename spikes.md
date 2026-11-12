@@ -89,6 +89,17 @@ schedule. No S4 ckpt promoted.
 Bet shortlist #5. Parallel heads emitting chord/note-complexes in one
 step; measure steps ratio + F1 delta. PASS: ≥2.5× fewer decoder steps
 at F1 neutral-or-better. Else drop (keep AR).
+**Outcome 2026-11-12: DROP (calibration falsifies, no build).**
+Teacher-forced tuple-continuation accuracy on held-out degraded
+strips (/tmp/probe_tuple.py, ckpt-100000): P(octave|letter) 0.787
+(1398/1776), P(duration|letter+octave) **0.306** (30/98),
+P(dot|duration) 0/2, tuple-continuation share 0.204. A 3-token tuple
+accepts at ~0.79×0.31 ≈ 0.24 — Medusa would reject constantly and
+run SLOWER than AR, before even facing grammar-masked tree
+verification. Draft heads predict further ahead than the main head
+and can only do worse. Duration genuinely needs the octave first
+(autoregressive information), so no free 2.5× exists at this
+sharpness. Keep AR. No code changes.
 
 ## S6 — MaxSAT confusion-lattice repair (no retrain, ~4 h)
 Bet shortlist #6. Post-decode CP-SAT repair over beam lattice: bar

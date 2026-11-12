@@ -1516,6 +1516,11 @@ All numbers below are measured on disk, never projected.
   probe_report_hybrid_t32_S4.json on disk. Lesson: raw beam-risk +
   full-schedule CE distorts the distribution. Next: S5 Medusa
   atom-tuple heads.
+- **Spike S5 VERDICT: DROP (2026-11-12, calibration falsifies).**
+  Tuple-continuation probe: octave 0.787, duration **0.306**,
+  tuple share 0.204 → joint accept ~0.24, Medusa would run slower
+  than AR. No build, no code changes. Next: S6 MaxSAT repair
+  (no retrain, ~4 h, targets fixes-per-page directly).
 - **Spike S4 build+launch (2026-11-12).** Calibration from S2base
   probe: degraded short-hyp rate 0.231 (6/26), eos_miss 0.0 — PASS
   needs ≤0.09 + photo F1 +0.03. TDD: `weighted_risk` (3x bar/EOS,
