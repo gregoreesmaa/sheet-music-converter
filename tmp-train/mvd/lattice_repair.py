@@ -21,7 +21,7 @@ import measure_decode as mdec  # noqa: E402
 import train  # noqa: E402
 
 __all__ = ['ties_balanced', 'rank_candidates', 'row_to_tokens',
-           'repair_beams', 'stats']
+           'row_to_ids', 'ids_to_tokens', 'repair_beams', 'stats']
 
 #: Repair-run diagnostics (spike S6 verdict analysis): calls counts
 #: strips ranked, switches counts strips where the winner differs
@@ -29,23 +29,39 @@ __all__ = ['ties_balanced', 'rank_candidates', 'row_to_tokens',
 stats = {'calls': 0, 'switches': 0}
 
 
-def row_to_tokens(row, nvocab):
-    """Beam row -> bekern tokens (cut at specials, EOS dropped).
+def row_to_ids(row, eos_id, nvocab):
+    """Beam row -> id list (cut at specials, cutting EOS kept).
 
-    Mirrors ``measure_decode._ids_to_tokens`` per row: token ids map
-    through the vocab, the first special (EOS/PAD/fill) cuts the
-    stream. Ranking compares content, so the cutting EOS is dropped
-    here (premature-EOS risk is already priced into repair stats via
-    trimmed measures).
+    The cutting EOS is retained: ``weighted`` premature-EOS risk and
+    rescoring both need it, while trailing PAD/fill carries no
+    signal. Rows without EOS keep content until the first special.
     """
-    toks = []
-    for i in row:
-        i = int(i)
-        if 0 <= i < nvocab:
-            toks.append(mdec.data.VOCAB[i])
-        else:
+    ids = []
+    for t in row:
+        t = int(t)
+        if t == eos_id:
+            ids.append(t)
             break
-    return toks
+        if t < 0 or t >= nvocab:
+            break
+        ids.append(t)
+    return ids
+
+
+def ids_to_tokens(ids, nvocab):
+    """Id list -> bekern token strings (specials dropped).
+
+    Inverse of :func:`row_to_ids` for ranking: the retained EOS id
+    has no vocab string and is dropped here, matching
+    ``measure_decode._ids_to_tokens`` cut-at-specials semantics.
+    """
+    return [mdec.data.VOCAB[i] for i in ids if 0 <= i < nvocab]
+
+
+def row_to_tokens(row, nvocab):
+    """Beam row -> bekern tokens (cut at specials, EOS dropped)."""
+    return ids_to_tokens(row_to_ids(row, mdec.data.EOS_ID, nvocab),
+                         nvocab)
 
 
 def ties_balanced(toks):
@@ -101,12 +117,13 @@ def repair_beams(net, img_tensor, mem_mask, beam_rows, nvocab):
     mem = net.encode(img_tensor, mem_mask)
     cands = []
     for row in beam_rows:
-        toks = row_to_tokens(row, nvocab)
-        if not toks:
-            cands.append((toks, float('-inf')))
+        ids = row_to_ids(row, net.eos_id, nvocab)
+        if not ids:
+            cands.append(([], float('-inf')))
             continue
-        lp = train.sequence_logprob(net, mem, toks, mem_mask)
-        cands.append((toks, float(lp.detach())))
+        lp = train.sequence_logprob(net, mem, ids, mem_mask)
+        cands.append((ids_to_tokens(ids, nvocab),
+                      float(lp.detach())))
     winner = rank_candidates(cands)
     stats['calls'] += 1
     legacy, _, _ = mdec.fallback_repair(cands[0][0])

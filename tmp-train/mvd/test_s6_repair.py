@@ -15,6 +15,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
+import data
 import measure_decode as mdec
 
 
@@ -86,6 +87,51 @@ class RankTest(unittest.TestCase):
         b = HEAD + FULL44 + ['bar']
         best = lr.rank_candidates([(a, 1.0), (b, 2.0)])
         self.assertEqual(best, b)
+
+
+class RowIdsTest(unittest.TestCase):
+    def test_keeps_cutting_eos(self):
+        import lattice_repair as lr
+        nv = len(data.VOCAB)
+        self.assertEqual(lr.row_to_ids([5, 10, data.EOS_ID,
+                                        data.PAD_ID], data.EOS_ID, nv),
+                         [5, 10, data.EOS_ID])
+
+    def test_cuts_at_pad_without_eos(self):
+        import lattice_repair as lr
+        nv = len(data.VOCAB)
+        self.assertEqual(lr.row_to_ids([5, data.PAD_ID, 7],
+                                       data.EOS_ID, nv), [5])
+
+    def test_ids_roundtrip_tokens(self):
+        import lattice_repair as lr
+        nv = len(data.VOCAB)
+        ids = [5, 10, data.EOS_ID]
+        toks = lr.ids_to_tokens(ids, nv)
+        self.assertEqual(toks, [data.VOCAB[5], data.VOCAB[10]])
+
+
+class RepairBeamsTest(unittest.TestCase):
+    def test_tiny_net_end_to_end(self):
+        import torch
+        import lattice_repair as lr
+        import model as model_mod
+        torch.manual_seed(0)
+        net = model_mod.MvdNet(vocab=len(data.VOCAB) + 3, d_model=64,
+                               layers=1, heads=8)
+        net.eval()
+        imgs = torch.randn(1, 3, 64, 64)
+        nv = len(data.VOCAB)
+        rows = [[5, 10, data.EOS_ID, data.PAD_ID],
+                [3, data.EOS_ID, data.PAD_ID, data.PAD_ID],
+                []]
+        with torch.no_grad():
+            won = lr.repair_beams(net, imgs, None, rows, nv)
+            again = lr.repair_beams(net, imgs, None, rows, nv)
+        # Ids survive the score path (the S6 crash class errors
+        # here); output is repaired token strings, deterministic.
+        self.assertTrue(all(isinstance(t, str) for t in won))
+        self.assertEqual(won, again)
 
 
 if __name__ == '__main__':
