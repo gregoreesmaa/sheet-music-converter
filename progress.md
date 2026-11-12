@@ -1469,6 +1469,18 @@ All numbers below are measured on disk, never projected.
   vs 0.352; hyp/ref 85/65 over-generation). Peak counts overcount;
   veto fires almost everywhere. Code kept (default-off, tested) but
   out of the path. Next: S2 ILME sweep (zero-train, 1 h).
+- **Spike S2 progress (2026-11-12).** Dual-pass ILME in `beam_search`
+  (`ilme_lambda`, zeroed-memory ILM stream, restricted ids =
+  modifiers + EOS; `model.ILME_MODIFIERS` adapted: vocab has no
+  `#/-`/n tokens), threaded through `measure_decode` + `--ilme-lambda`;
+  `modifier_f1` alignment metric in eval (per-piece photo/clean +
+  summary means). test_ilme.py 9/9, full suite 157/157, committed.
+  Pilots (same 20-sys/6-pc caps): λ=0 photo_mod 0.324 / clean_mod
+  0.756; λ=0.1 photo_mod **0.343 (+0.019)** clean_mod 0.745 (−0.011),
+  sys-F1 photo +0.008; λ=0.3 everything DOWN (photo_mod 0.298,
+  clean_mod 0.508). Weak positive at 0.1, cliff at 0.3 — full
+  baseline (S2base) + λ=0.1 (S2lam01) evals running; PASS needs
+  photo mod-F1 +0.03 on full suite31.
 - **FINAL 100k eval (2026-11-12): Gate 5 MISS, monotonic gains.**
   ckpt-100000: degraded sys-F1 **0.515** (5k 0.313 -> 30k 0.395),
   clean **0.794** (0.604 -> 0.687), suite31 photo **0.352**
