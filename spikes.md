@@ -69,6 +69,21 @@ built): mine hardest-of-8 by gap, margin on those.
 Bet shortlist #3. B=4 grammar beams on the fly, d_w with 3× cost on
 dropped barlines/premature EOS, 2× on dropped micro-glyphs. PASS:
 photo F1 +0.03 AND early-EOS frequency −60%. Else drop.
+**Outcome 2026-11-12: DROP (regression).** Built TDD
+(`weighted_risk`, `mwer_loss`, `beam_hyp`, `beam_search(return_all)`
+with default-path bitwise proof; test_s4_mwer 14/14, suite 181/181,
+committed 7dcd164). Key save: best-only beams hid diversity;
+`return_all` showed 24/24 distinct beams on ckpt-100000, so the term
+was live (smoke mwer −3.2 in loss). Fine-tune D:/tmp/t32s4, 6000
+steps, 4 beams/weight 0.1/every-2nd, ckpt-6000.pt on disk, train-eval
+TER 0.234. Gate verdict (probe_report_hybrid_t32_S4.json vs S2base):
+photo F1 0.276 vs 0.352 (−0.076, bar +0.03), clean 0.458 vs 0.539,
+photo_mod 0.375 vs 0.390, degraded sys-F1 0.502 vs 0.515 / SER 0.764
+vs 0.701, short rate 0.231 vs 0.231 (bar −60%). Everything down or
+flat. Lesson: beam-risk pressure distorted the distribution (cost
+weights over-emit structure at content's expense); MWER needs
+length/risk normalization + lower lr, not raw mixed CE at full
+schedule. No S4 ckpt promoted.
 
 ## S5 — Medusa atom-tuple heads (≤1 day)
 Bet shortlist #5. Parallel heads emitting chord/note-complexes in one

@@ -1508,6 +1508,26 @@ All numbers below are measured on disk, never projected.
   arrival. Run KILLED at step 350 (plain-CE continuation is not S3;
   no ckpt promoted; D:/tmp/t32s3 dead end). Lesson recorded in
   spikes.md (need hard negatives). Next: S4 MWER+CE (12 h).
+- **Spike S4 VERDICT: DROP (2026-11-12, regression).** 6000-step
+  MWER+CE fine-tune done (D:/tmp/t32s4, ckpt-6000.pt, train TER
+  0.234) but the gate went BACKWARDS everywhere: photo F1 0.276 vs
+  0.352, clean 0.458 vs 0.539, degraded sys-F1 0.502 vs 0.515, SER
+  0.764 vs 0.701, short rate flat 0.231. Report
+  probe_report_hybrid_t32_S4.json on disk. Lesson: raw beam-risk +
+  full-schedule CE distorts the distribution. Next: S5 Medusa
+  atom-tuple heads.
+- **Spike S4 build+launch (2026-11-12).** Calibration from S2base
+  probe: degraded short-hyp rate 0.231 (6/26), eos_miss 0.0 — PASS
+  needs ≤0.09 + photo F1 +0.03. TDD: `weighted_risk` (3x bar/EOS,
+  2x micro, 1x else + premature-EOS 3), `mwer_loss` (mean baseline),
+  `beam_hyp` cutter, `beam_search(return_all)` (default path
+  bitwise-proven by test); 14/14, suite 181/181, committed 7dcd164.
+  Key save: best-only return hid diversity (looked collapsed);
+  `return_all` shows 24/24 distinct beams, spread risks, nonzero
+  mwer on ckpt-100000. Smoke: mwer −3.2 live in loss. Run LAUNCHED:
+  D:/tmp/t32s4, --steps 6000 --init-from ckpt-100000.pt, mwer 4
+  beams/weight 0.1/every-2nd-step, 100k runbook otherwise
+  (~4-5 h). Verdict by gate eval on ckpt-6000.
 - **FINAL 100k eval (2026-11-12): Gate 5 MISS, monotonic gains.**
   ckpt-100000: degraded sys-F1 **0.515** (5k 0.313 -> 30k 0.395),
   clean **0.794** (0.604 -> 0.687), suite31 photo **0.352**
