@@ -1424,6 +1424,21 @@ All numbers below are measured on disk, never projected.
   GPU healthy (41 C idle, ECC N/A, no stuck procs), ckpt-53500 intact.
   Resumed 02:11 from 53500; stepping past 53950 (loss 0.58, GPU 98%)
   -> transient, not deterministic. No code change.
+- **NCM research (2026-11-12, user-directed): Next-Concept Modeling
+  (Stanford Hazy + Together AI, arXiv 2610.14162, Oct 2026) — hierarchy
+  of discrete codes coarse->fine, each level fully parallel, 10-31x
+  faster than diffusion; cousins ConceptLM (NTP+NCP two-tier) and
+  Meta LCM/DLCM (diffusion/reasoning in embedding concept space).
+  Mapping to OMR is natural: piece->systems->MEASURES->symbols is
+  already a concept hierarchy. Disruptive bets ranked: (1) NCM-native
+  reader with measure = concept (bar-math by construction, EOS
+  impossible, parallel intra-level decode); (2) ConceptLM-style NCP
+  head retrofit on MvdNet (cheap, converges with agy #11 CTC head);
+  (3) latent-diffusion measure-concept denoiser for the photo gap;
+  (4) cross-modal measure concepts shared with synthesized audio
+  (free supervision); (5) parallel full-page via per-level
+  parallelism. Verdict: spike (2) first, full (1) as the disruptive
+  bet. No agy (cooldown after #11); queued behind 100k.
 - **Research consult (2026-11-12, no agy): NCM / scribble-data /
   unprecedented approaches.** NCM: no canonical "NCM" architecture in
   OMR literature — closest live systems are Sheet Music Transformer++,
