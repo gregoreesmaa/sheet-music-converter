@@ -1424,3 +1424,18 @@ All numbers below are measured on disk, never projected.
   GPU healthy (41 C idle, ECC N/A, no stuck procs), ckpt-53500 intact.
   Resumed 02:11 from 53500; stepping past 53950 (loss 0.58, GPU 98%)
   -> transient, not deterministic. No code change.
+- **Research consult (2026-11-12, no agy): NCM / scribble-data /
+  unprecedented approaches.** NCM: no canonical "NCM" architecture in
+  OMR literature — closest live systems are Sheet Music Transformer++,
+  SigLIP-2-frozen-encoder + from-scratch transformer (Greve, 40k tunes,
+  fresh photo-degrade every pass), ConvNeXt-Transformer Fusion, and
+  MuseScore NoteVision (~95% claimed). Asked user which NCM they mean.
+  Scribble data: SmashCIMA (MusicXML->handwritten raster, style
+  adaptation; license must be checked vs permissive-stack rule),
+  symbol-level GANs (CycleWGAN best in 2024 eval), CVC-MUSCIMA real
+  data. Our `hand-ink` covers wobble-level; gap is stroke-level
+  scribble (blobs, scratch-outs, ruler-slip staff lines). Theory: human
+  transcribers lean on global musical priors (bar math, key, voice
+  alignment) — our reader is local strips; the analogue is a
+  whole-piece bekern+ LM second pass + render-and-compare
+  (analysis-by-synthesis) loss. Queued, not started.
