@@ -1449,6 +1449,16 @@ All numbers below are measured on disk, never projected.
   architectural bets) -> 20 workers, 100 bets. Pool was 8/8 stale;
   issued work_stop on 5 phantom actives, waiting on teardown, then
   dispatch scout-01 first.
+  PIVOT (user-ordered "offload subagents to agy"): farm rerouted
+  through agy batches (pool phantoms won't reap). Batch 1 (NCM+HTR)
+  returned 10 bets: A4 geometry-as-concept prefix codes, A5 LCM
+  contrastive sibling-margin loss, B1 CVC-MUSCIMA ink/staff
+  disentanglement head, B2 OrigamiNet staff-indexed vertical gaze,
+  B3 TrOCR diacritic-stem distillation, B4 ink-erasure cursor +
+  unconsumed-ink EOS veto, B5 [CAPTURE_STYLE] FiLM from params.json
+  (+A1-A3 titles clipped, recovery pending). Follow-up hit a
+  permissions/rate error — farm continues with stdout-to-file
+  pattern next cycle.
   Aggressive eviction (user-ordered): all 8 pool entries now
   stop_requested; OS audit proves zero live worker processes (only
   train.py PIDs 28472/29672) — slots are pure registry phantoms that
