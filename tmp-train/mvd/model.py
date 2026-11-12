@@ -760,7 +760,7 @@ class MvdNet(nn.Module):
                     eos_bias=0.0, rep_penalty=1.0, run_cap=2,
                     cycle_repeats=12, no_repeat_ngram=0, fires=None,
                     mem_mask=None, ink_eos_veto=False, ink_tol=2,
-                    ilme_lambda=0.0, ilme_ids=None):
+                    ilme_lambda=0.0, ilme_ids=None, return_all=False):
         """Grammar-masked beam search with KV-cache + length norm.
 
         E4 S4 only (never before the KV-cache lands: uncached beam
@@ -969,7 +969,10 @@ class MvdNet(nn.Module):
                 break
         # Select per page by length-normalized score first; the closed
         # flag only counts for beams ending at a bar boundary (T2.4a).
-        best = []
+        # Spike S4: ``return_all`` also returns the non-winning beams
+        # ([nb, K, L] rank-ordered) for on-the-fly MWER; the default
+        # path (best only) is untouched.
+        ranked = []
         for pg in range(nb):
             cands = []
             for k in range(K):
@@ -981,13 +984,23 @@ class MvdNet(nn.Module):
                                              rows[gi]['hist'],
                                              self.eos_id), gi))
             cands.sort(key=lambda c: c[0], reverse=True)
-            best.append(out[cands[0][1], 1:].tolist())
+            ranked.append([out[gi, 1:].tolist() for _key, gi in cands])
+        best = [r[0] for r in ranked]
         L = max(len(x) for x in best)
         res = torch.full((nb, L), self.eos_id - 1, dtype=torch.long,
                          device=device)  # PAD_ID == EOS_ID - 1
         for i, x in enumerate(best):
             res[i, :len(x)] = torch.tensor(x, dtype=torch.long,
                                            device=device)
+        allr = None
+        if return_all:
+            La = max(len(x) for r in ranked for x in r)
+            allr = torch.full((nb, K, La), self.eos_id - 1,
+                              dtype=torch.long, device=device)
+            for pg, r in enumerate(ranked):
+                for k, x in enumerate(r):
+                    allr[pg, k, :len(x)] = torch.tensor(
+                        x, dtype=torch.long, device=device)
         if fires is not None:
             for pg, x in enumerate(best):
                 # re-derive the winner: score first, closed flag gated
@@ -1003,4 +1016,4 @@ class MvdNet(nn.Module):
                                                  self.eos_id), gi))
                 cands.sort(key=lambda c: c[0], reverse=True)
                 fires.append(int(rows[cands[0][1]].get('fires', 0)))
-        return res
+        return allr if return_all else res

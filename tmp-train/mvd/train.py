@@ -121,7 +121,9 @@ RESUME_KEYS = ('vocab', 'pages', 'height', 'lr', 'seed', 'exclude',
                'cosine', 'sample_p', 'batch_size', 'pretrained',
                'no_degraded', 'tok_weight', 'tok_dropout', 'extra_chans',
                'hybrid_cache', 'heat_pt', 'margin_weight',
-               'margin_siblings', 'margin', 'margin_every')
+               'margin_siblings', 'margin', 'margin_every',
+               'mwer_weight', 'mwer_beams', 'mwer_every',
+               'mwer_maxlen')
 
 _LOCK_HELD = []
 
@@ -268,6 +270,10 @@ def build_meta(args, pairs):
         'margin_siblings': getattr(args, 'margin_siblings', 8),
         'margin': getattr(args, 'margin', 1.0),
         'margin_every': getattr(args, 'margin_every', 1),
+        'mwer_weight': getattr(args, 'mwer_weight', 0.0),
+        'mwer_beams': getattr(args, 'mwer_beams', 4),
+        'mwer_every': getattr(args, 'mwer_every', 1),
+        'mwer_maxlen': getattr(args, 'mwer_maxlen', 576),
         'extra_chans': getattr(args, 'extra_chans', 0),
         'hybrid_cache': getattr(args, 'hybrid_cache', None),
         'heat_pt': getattr(args, 'heat_pt', None),
@@ -392,6 +398,87 @@ def sequence_logprob(net, mem, ids, mem_mask=None, pad_id=None):
         mem, torch.cat([bos, t.unsqueeze(0)[:, :-1]], dim=1), mem_mask)
     lp = torch.log_softmax(logits[0], dim=-1)
     return lp[torch.arange(t.numel(), device=dev), t].sum()
+
+
+def weighted_risk(ref_ids, hyp_ids, bar_id, eos_id, micro_ids):
+    """Cost-weighted edit risk of hyp vs ref (spike S4).
+
+    difflib alignment, costs on the ref side: dropped barlines 3,
+    dropped micro-glyphs (modifier ids) 2, anything else 1;
+    substitutions cost ref-side class cost + 1 per hyp token;
+    insertions cost 2 (micro) / 1 (else). A hyp EOS landing before
+    the ref's last content token adds a premature-EOS 3 (the S1
+    hip-short failure). Identical streams score 0. Pure function.
+    """
+    import difflib as _dl
+    ref, hyp = list(ref_ids), list(hyp_ids)
+
+    def _del_cost(t):
+        if t == bar_id:
+            return 3.0
+        if t in micro_ids:
+            return 2.0
+        return 1.0
+
+    def _ins_cost(t):
+        return 2.0 if t in micro_ids else 1.0
+
+    total = 0.0
+    sm = _dl.SequenceMatcher(a=ref, b=hyp, autojunk=False)
+    for tag, i1, i2, j1, j2 in sm.get_opcodes():
+        if tag == 'equal':
+            continue
+        if tag == 'delete':
+            total += sum(_del_cost(t) for t in ref[i1:i2])
+        elif tag == 'insert':
+            total += sum(_ins_cost(t) for t in hyp[j1:j2])
+        else:  # replace
+            total += sum(_del_cost(t) for t in ref[i1:i2])
+            total += float(j2 - j1)
+    if eos_id in hyp:
+        first_eos = hyp.index(eos_id)
+        if first_eos < len(ref) - 1:
+            total += 3.0
+    return total
+
+
+def beam_hyp(row, eos_id, nvocab):
+    """One beam row -> hypothesis ids for MWER risk (spike S4).
+
+    Mirrors ``measure_decode._ids_to_tokens`` (cut at specials) but
+    RETAINS a cutting EOS: premature-EOS detection needs it, while
+    trailing PAD/fill carries no risk signal. No-EOS beams keep
+    content until the first special.
+    """
+    seq = []
+    for t in row:
+        t = int(t)
+        if t == eos_id:
+            seq.append(t)
+            break
+        if t < 0 or t >= nvocab:
+            break
+        seq.append(t)
+    return seq
+
+
+def mwer_loss(beam_lps, risks):
+    """Minimum-word-error-rate loss with mean-risk baseline (spike S4).
+
+    ``beam_lps`` are total log-probs (one per beam, requires grad);
+    ``risks`` are non-differentiable costs. Renormalizes the beam
+    posterior via softmax and charges ``sum p_i (r_i - mean(r))``:
+    zero when all beams tie, negative pressure on above-average-risk
+    beams. Single beams and empty inputs score 0. Pure function.
+    """
+    if beam_lps.numel() == 0:
+        return beam_lps.new_zeros(())
+    if beam_lps.numel() == 1:
+        return beam_lps.new_zeros(())
+    logp = torch.log_softmax(beam_lps, dim=0)
+    probs = torch.exp(logp)
+    base = risks.mean()
+    return (probs * (risks - base)).sum()
 
 
 def tf_top1_by_class(logits, tgt):
@@ -1017,6 +1104,24 @@ def main():
                     help='spike-S3 margin cadence in steps (1 = every '
                          'step). Recorded in meta.json and enforced '
                          'on --resume.')
+    ap.add_argument('--mwer-weight', type=float, default=0.0,
+                    help='spike-S4 MWER loss weight (0.0 = off, legacy). '
+                         'Adds weight * sum_softmax_p(r - mean(r)) over '
+                         '--mwer-beams on-the-fly grammar beams of one '
+                         'stream-picked sample per MWER step, mixed with '
+                         'CE. Recorded in meta.json and enforced '
+                         'on --resume.')
+    ap.add_argument('--mwer-beams', type=int, default=4,
+                    help='spike-S4 on-the-fly beam count. Recorded in '
+                         'meta.json and enforced on --resume.')
+    ap.add_argument('--mwer-every', type=int, default=1,
+                    help='spike-S4 MWER cadence in steps. Recorded in '
+                         'meta.json and enforced on --resume.')
+    ap.add_argument('--mwer-maxlen', type=int, default=576,
+                    help='spike-S4 beam max_len (must cover the strip '
+                         'reference; truncating below ref length would '
+                         'fake premature-EOS penalties). Recorded in '
+                         'meta.json and enforced on --resume.')
     ap.add_argument('--extra-chans', type=int, default=0,
                     help='hybrid extra encoder channels (T2.2: 8 = HeatNet '
                          '7-ch + 1 staff-grid ch, appended after RGB, so '
@@ -1245,6 +1350,39 @@ def main():
                      for s in sibs])
                 mterm = sibling_margin_loss(ref_lp, sib_lps, args.margin)
                 loss = loss + args.margin_weight * mterm / K
+            wterm = None
+            if args.mwer_weight > 0 and step % max(
+                    1, args.mwer_every) == 0:
+                # Spike S4: MWER on one stream-picked sample
+                # ('seed:step:mwer' string seed — deterministic across
+                # runs, no run-history input). B=4 grammar beams decode
+                # no-grad; their risks vs the reference weight the
+                # grad-carrying teacher-forced beam log-probs.
+                wrng = random.Random('%d:%d:mwer' % (args.seed, step))
+                wi = wrng.randrange(tgt.shape[0])
+                wref = [t for t in tgt[wi].tolist()
+                        if t != data.PAD_ID]
+                wimg = imgs[wi:wi + 1]
+                wmask = (key_mask[wi:wi + 1]
+                         if key_mask is not None else None)
+                with torch.no_grad():
+                    wbeams = net.beam_search(
+                        wimg, beam=args.mwer_beams, strict=True,
+                        max_len=args.mwer_maxlen, mem_mask=wmask,
+                        return_all=True)
+                whyps = [beam_hyp(b, net.eos_id, len(data.VOCAB))
+                         for b in wbeams[0].tolist()]
+                wmem = net.encode(wimg, wmask)
+                wbeam_lps = torch.stack(
+                    [sequence_logprob(net, wmem, h, wmask)
+                     for h in whyps])
+                wrisks = torch.tensor(
+                    [weighted_risk(wref, h, data.TOKEN_TO_ID['bar'],
+                                   net.eos_id, model.MODIFIER_IDS)
+                     for h in whyps],
+                    device=wbeam_lps.device, dtype=torch.float32)
+                wterm = mwer_loss(wbeam_lps, wrisks)
+                loss = loss + args.mwer_weight * wterm / K
         scaler.scale(loss).backward()
         pending += 1
         if pending >= K:
@@ -1255,6 +1393,8 @@ def main():
                                             loss.item() * K)
             if mterm is not None:
                 msg += ' marg %.4f' % float(mterm.item())
+            if wterm is not None:
+                msg += ' mwer %.4f' % float(wterm.item())
             print(msg, flush=True)
         if step % args.eval_every == 0 or step == args.steps:
             if pending:
