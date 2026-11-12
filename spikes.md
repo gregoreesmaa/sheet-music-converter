@@ -107,6 +107,23 @@ probe revision assumed pitch-first order and was discarded.)
 Bet shortlist #6. Post-decode CP-SAT repair over beam lattice: bar
 math, spine sync, tie closure. PASS: fixes-per-page −25% on 20
 sampled photo pages. Else drop.
+**Outcome 2026-11-12: DROP (missed bar, −4%).** Built TDD
+(`fallback_repair` + stats, `ties_balanced`, `rank_candidates`
+lexicographic splice/strict/tie/logprob, `row_to_ids`/`ids_to_tokens`
+split, `repair_beams` rescoring; test_s6_repair 13/13, suite 190/190,
+`--lattice-repair` eval flag; committed 7def69e after fixing a real
+str-tensor crash the first repair run exposed: rescoring fed token
+strings into `torch.tensor`, every strip decode-crashed). Repair eval
+on the same 20 pieces (probe_report_hybrid_t32_S6repair.json vs
+S6base): fixes median 227.5 vs 237.0 (−4%, bar ≤178), photo F1 0.421
+vs 0.409 (+0.012), clean 0.605 vs 0.587, photo_mod 0.435 vs 0.444,
+clean_mod 0.621 vs 0.689 (−0.068), degraded sys-F1 0.497 vs 0.515.
+Switch rate 0.39 (58/150 strips pick a non-top beam) — the mechanism
+is active, but fixes are dominated by content misreads, not
+constraint violations, so reranking barely moves fixes and costs
+clean modifiers. Lesson: post-decode repair can't fix what the
+lattice doesn't contain; the errors are recognition errors.
+No promotion (default path unchanged).
 
 ## S7 — Fixes-per-page action loss (8 h fine-tune)
 Bet shortlist #8. Keystroke-risk + bar-conservation surrogate loss.

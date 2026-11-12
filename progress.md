@@ -1522,6 +1522,14 @@ All numbers below are measured on disk, never projected.
   accept ~0.21, Medusa would run slower than AR. No build, no code
   changes. Next: S6 MaxSAT repair (no retrain, ~4 h, targets
   fixes-per-page directly).
+- **Spike S6 VERDICT: DROP (2026-11-12, missed bar −4%).** Lattice
+  repair eval on same 20 pieces: fixes 227.5 vs 237.0 (bar ≤178),
+  photo F1 +0.012 / clean +0.017, but photo_mod −0.009, clean_mod
+  −0.068, degraded sys-F1 −0.018. Switch rate 0.39 — active but
+  fixes are content misreads, not violations. First repair run
+  exposed+fixed a real str-tensor crash (all strips crashed);
+  rerun clean. Reports S6base + S6repair JSONs on disk. Next: S7
+  fixes-action loss (8 h fine-tune).
 - **Spike S4 build+launch (2026-11-12).** Calibration from S2base
   probe: degraded short-hyp rate 0.231 (6/26), eos_miss 0.0 — PASS
   needs ≤0.09 + photo F1 +0.03. TDD: `weighted_risk` (3x bar/EOS,
