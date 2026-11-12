@@ -1,0 +1,60 @@
+# Spikes — falsifiable ≤1-GPU-day experiments from the bets catalog
+
+Source: [bets.md](bets.md) ranked shortlist. Run AFTER the 100k run
+finishes or pauses (solo-sequencing rule: never concurrent with
+training). Base checkpoint: best `D:/tmp/t32-100k/sys-hybrid-t32/ckpt-*.pt`.
+Eval harness: `tmp-train/mvd/eval_sys_gate.py --hybrid --hybrid-cache
+D:/tmp/t32hybrid-full/hybrid_staff_sysdev.jsonl --rectify --suite31`
+(read-only GT; new probe filename per spike). venv:
+`.\.venv\Scripts\python.exe`. No commits inside spikes; record outcomes
+in `progress.md`.
+
+## S1 — Unconsumed-ink EOS veto (zero-train)
+Bet bets.md#1. Implement HeatNet foreground-integral EOS mask in
+`grammar.py` (+ wire into `measure_decode.py`): forbid EOS while
+unread notehead ink mass > 2 noteheads right of the attention peak.
+Eval ckpt on gate20 + suite31-photo. PASS: hip-short rollouts drop
+≥70% AND photo F1 gain ≥+0.03. Cost ~2 h (1 h code + 1 h eval).
+Decision: ship if PASS; else drop (evidence against ink-mass signal).
+
+## S2 — ILME λ-sweep (zero-train, then short tune)
+Bet bets.md shortlist #4. Dual-pass decode (zeroed cross-attention =
+ILM estimate), sweep λ ∈ {0.1…0.6} on modifier sub-vocab + EOS.
+PASS: modifier F1 (`. # - n [ ]`) +0.03 on suite31-photo. On PASS,
+3 h ILM-dropout fine-tune for the exact estimate. Cost ~4 h.
+
+## S3 — Sibling-margin contrastive fine-tune (10k steps, ~5 h)
+Bet shortlist #2. Add 8-sibling beat-cell mutator + margin loss
+(weight 0.5), fine-tune best ckpt. PASS: held-out degraded token
+accuracy on `{., #, b, n}` +8% absolute. Else drop.
+
+## S4 — MWER + CE mixed fine-tune (12 h)
+Bet shortlist #3. B=4 grammar beams on the fly, d_w with 3× cost on
+dropped barlines/premature EOS, 2× on dropped micro-glyphs. PASS:
+photo F1 +0.03 AND early-EOS frequency −60%. Else drop.
+
+## S5 — Medusa atom-tuple heads (≤1 day)
+Bet shortlist #5. Parallel heads emitting chord/note-complexes in one
+step; measure steps ratio + F1 delta. PASS: ≥2.5× fewer decoder steps
+at F1 neutral-or-better. Else drop (keep AR).
+
+## S6 — MaxSAT confusion-lattice repair (no retrain, ~4 h)
+Bet shortlist #6. Post-decode CP-SAT repair over beam lattice: bar
+math, spine sync, tie closure. PASS: fixes-per-page −25% on 20
+sampled photo pages. Else drop.
+
+## S7 — Fixes-per-page action loss (8 h fine-tune)
+Bet shortlist #8. Keystroke-risk + bar-conservation surrogate loss.
+PASS: sampled fixes-per-page −20% at F1 neutral-or-better. Else drop.
+
+## S8 — Pitch-shear SpecAugment (10 h fine-tune)
+Supporting bet. Latent vertical shear + staff-band + micro-time masks
+after CNN block 2. PASS: photo F1 +0.025 over identical-step baseline
+continuation. Else drop.
+
+## Spike hygiene
+- One spike at a time on the single GPU; training paused via `--resume`
+  afterwards (proven mechanism).
+- Each spike gets a dated `progress.md` entry: command, cost, numbers,
+  PASS/DROP + evidence. A DROP is a result — record it.
+- Promote at most 2 winners to `todo.md` phase tasks; the rest stay spikes.

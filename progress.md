@@ -1449,6 +1449,13 @@ All numbers below are measured on disk, never projected.
   architectural bets) -> 20 workers, 100 bets. Pool was 8/8 stale;
   issued work_stop on 5 phantom actives, waiting on teardown, then
   dispatch scout-01 first.
+- **Farm COMPLETE via agy (2026-11-12): 97/100 bets banked**
+  (batches 2-7 full text in D:/tmp/bets/; batch-1 A1-A3 titles
+  unrecovered — agy hit a permissions error on re-fetch, retry later).
+  Deliverables: bets.md (catalog + ranked top-12), spikes.md (8
+  falsifiable spikes S1-S8, each <=1 GPU-day), todo.md spike backlog
+  (gated on 100k finish/paused, solo GPU, max 2 promotions). Training
+  at 81.2k, healthy.
   PIVOT (user-ordered "offload subagents to agy"): farm rerouted
   through agy batches (pool phantoms won't reap). Batch 1 (NCM+HTR)
   returned 10 bets: A4 geometry-as-concept prefix codes, A5 LCM
@@ -1459,6 +1466,19 @@ All numbers below are measured on disk, never projected.
   (+A1-A3 titles clipped, recovery pending). Follow-up hit a
   permissions/rate error — farm continues with stdout-to-file
   pattern next cycle.
+- **agy batch 2 (2026-11-12, D:/tmp/bets/agy-batch2.md):** speech
+  transfer A1 pruned RNN-T transducer, A2 ILME subtraction, A3
+  pitch-shear SpecAugment, A4 Macaron Conformer, A5 MWER training;
+  audio B1 soft-DTW chroma loss, B2 AMT onset distillation, B3
+  acoustic-tempo RoPE warp + EOS regulation, B4 psychoacoustic
+  roughness loss, B5 cross-system CQT handoff + DTW beat-closure.
+- **agy batch 3 (D:/tmp/bets/agy-batch3.md):** diff-render A1 Gaussian
+  SMuFL splatting, A2 latent engraver + Langevin refinement, A3
+  barline-impulse renderer, A4 counterfactual SDF micro-patch
+  compositor, A5 EM staff-coordinate rectification; grammar B1 exact
+  rational clock PDA, B2 MaxSAT confusion-lattice repair, B3
+  measure-boundary MCTS, B4 rhythmic sketch + Jacobi fill, B5 tropical
+  WFST with collinearity potential. Training at 73.6k, loss 0.17.
   Aggressive eviction (user-ordered): all 8 pool entries now
   stop_requested; OS audit proves zero live worker processes (only
   train.py PIDs 28472/29672) — slots are pure registry phantoms that

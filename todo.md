@@ -92,3 +92,19 @@ Spec file: **[`todo/phase-4-verifier-packaging.md`](todo/phase-4-verifier-packag
   - Emit `<stem>_lattice.json` with per-measure confidence + top-2 measure alternatives and add measure-atomic gesture scoring to `eval-harness`.
 - [ ] **T4.3 — Export ONNX Pipeline, Wire `converter/pipeline-orchestrator`, and Pass Gate 6 (`>=0.995` F1, `<0.02` OMR-NED)** ([spec](todo/phase-4-verifier-packaging.md#task-t43--export-onnx-pipeline-wire-converterpipeline-orchestrator-and-pass-gate-6-0995-f1-002-omr-ned))
   - Fix `layout-staff` ↔ `symbol-detect` JSON schema, replace `SplitMix64` placeholders in `converter/pipeline-orchestrator`, and pass **Gate 6** (`strict-F1 >= 0.995`, `OMR-NED < 0.02`, median `<= 2` fixes/page, `<= 2.0 s/page`).
+
+---
+
+### Spike backlog (bets farm → spikes, post-100k)
+Sources: **[`bets.md`](bets.md)** (100 bets) → **[`spikes.md`](spikes.md)** (8 falsifiable spikes).
+Gate: 100k run finished or paused; solo GPU; one spike at a time; record
+PASS/DROP + evidence in `progress.md`. Promote at most 2 winners to phase tasks.
+
+- [ ] **S1 — Unconsumed-ink EOS veto** (zero-train; hip-short −70%, photo F1 +0.03)
+- [ ] **S2 — ILME λ-sweep** (zero-train, then 3 h tune; modifier F1 +0.03)
+- [ ] **S3 — Sibling-margin contrastive fine-tune** (10k steps; micro-glyph acc +8%)
+- [ ] **S4 — MWER + CE mixed fine-tune** (12 h; photo F1 +0.03, EOS −60%)
+- [ ] **S5 — Medusa atom-tuple heads** (≤1 day; ≥2.5× fewer steps, F1 neutral+)
+- [ ] **S6 — MaxSAT confusion-lattice repair** (no retrain; fixes-per-page −25%)
+- [ ] **S7 — Fixes-per-page action loss** (8 h; fixes −20%, F1 neutral+)
+- [ ] **S8 — Pitch-shear SpecAugment** (10 h; photo F1 +0.025 over baseline continuation)
