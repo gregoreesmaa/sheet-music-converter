@@ -235,6 +235,25 @@ queue is ordered by P(success) × goal-impact, cost as tiebreak:
 - Medusa stays DROPPED (quality ceiling is AR parity by
   construction; an ensemble-of-heads variant would be a new bet,
   not a revival).
+- **S13 Full-corpus scale retrain** (new 2026-11-13, highest EV):
+  79k pairs → full big500 (all renders × clean/degraded/handink
+  variants) with the v2.4+S10 stack, trained from scratch (not a
+  continuation — S8 proved continuations drift). Recognition
+  errors on a small-data model: scale is the proven remedy class.
+  PASS: photo F1 +0.10 over ckpt-100000. Weeks of GPU; run first,
+  unblocks everything else.
+- **S14 Trunk capacity swap** (new 2026-11-13): ConvNeXt-Tiny is
+  small for photo blur; swap Base (or frozen SigLIP-2 + finetune
+  per the NCM consult) with the same decoder, retrain. PASS:
+  photo F1 +0.05 over an identical-data Tiny retrain. After S13
+  (needs the big corpus to separate capacity from data).
+- **S15 Piece-level priors rescore** (new 2026-11-13): learned
+  bekern LM over whole pieces (key/time continuity, voice
+  alignment, cross-strip bar math) rescoring beam lattices —
+  the human-transcriber global priors our strip-local reader
+  lacks. Decode-side like S6 but with learned priors instead of
+  constraints. PASS: fixes −15% at F1 neutral-or-better. No
+  retrain; after S13.
 
 ## Spike hygiene
 - One spike at a time on the single GPU; training paused via `--resume`
