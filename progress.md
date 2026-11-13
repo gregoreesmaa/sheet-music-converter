@@ -1540,6 +1540,19 @@ All numbers below are measured on disk, never projected.
   --init-from ckpt-100000.pt, --action-weight 0.3, 100k runbook
   otherwise (~8 h). Early scale healthy (act 0.21 ≈ 11% of loss).
   PASS: sampled fixes −20% (bar ≤189) at F1 neutral-or-better.
+- **S7b OOM+resume (2026-11-12).** Run died at ~step 3150: transient
+  CPU OOM in `collate_hybrid` (`torch.stack` staff, 3.7 MB — same
+  flake class as the 100k run, nothing else on the box). Resumed
+  with `--resume` from ckpt-3000 (had to drop `--init-from`:
+  exclusive flags), stepping cleanly, act live.
+- **Spike S7 verdict (2026-11-13): DROP.** D:/tmp/t32s7b finished
+  step 10000/10000 (ckpt-10000.pt, train-eval TER 0.1916). Full
+  suite31 gate eval probe_report_hybrid_t32_S7.json (identical beam-3
+  strict decode) vs 100k baseline: degraded sys-F1 0.535 vs 0.515
+  (+0.020), clean 0.806 vs 0.794 (+0.011), SER down both — but photo
+  F1 0.330 vs 0.352 (−0.021), photo fixes 153 vs 144 (+6%), clean
+  mean 0.517 vs 0.539, page fixes 257.5 vs 281.0 (−8%, bar −20%).
+  Recorded in spikes.md. Next: S8 SpecAugment build.
 - **Re-rank (2026-11-12, user call): provability over cheapness.**
   S1–S6 optimized falsification cost and all dropped. Queue now:
   S7 (running, relaunched 10k steps as D:/tmp/t32s7b after rate

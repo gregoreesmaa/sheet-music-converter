@@ -128,6 +128,20 @@ No promotion (default path unchanged).
 ## S7 — Fixes-per-page action loss (8 h fine-tune)
 Bet shortlist #8. Keystroke-risk + bar-conservation surrogate loss.
 PASS: sampled fixes-per-page −20% at F1 neutral-or-better. Else drop.
+**Outcome 2026-11-13: DROP (missed bar).** Built TDD
+(`keystroke_cost_matrix`, `expected_keystroke_risk`,
+`--action-weight/--action-every`; test_s7_action 7/7, suite 201/201;
+committed a80da01). Fine-tune D:/tmp/t32s7b 10k steps from ckpt-100000
+(weight 0.3, resumed from ckpt-3000 after CPU-collate OOM, finished
+step 10000, train-eval TER 0.1916). Full suite31 gate eval
+(probe_report_hybrid_t32_S7.json, identical beam-3 strict decode) vs
+100k baseline: degraded sys-F1 0.535 vs 0.515 (+0.020), clean sys-F1
+0.806 vs 0.794 (+0.012), SER down both — but photo F1 0.330 vs 0.352
+(−0.021), photo fixes median 153 vs 144 (+6%), clean F1 mean 0.517 vs
+0.539, page fixes 257.5 vs 281.0 (−8%, bar needed −20%). Lesson:
+token-level cost shaping moves sys-level likelihood slightly but does
+not touch the photo-domain recognition errors that dominate fixes —
+same conclusion as S6 from the training side. No promotion.
 
 ## S8 — Pitch-shear SpecAugment (10 h fine-tune)
 Supporting bet. Latent vertical shear + staff-band + micro-time masks
