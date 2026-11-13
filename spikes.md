@@ -228,6 +228,18 @@ queue is ordered by P(success) × goal-impact, cost as tiebreak:
   Protocol (S8-style): 10k-step fine-tune from ckpt-100000 WITH
   variants vs 10k-step control WITHOUT (same runbook otherwise);
   PASS: photo F1 +0.02 over control. Else drop.
+  **Outcome 2026-11-13: PASS.** D:/tmp/t32s10 finished 10000/10000.
+  Gate eval probe_report_hybrid_t32_S10.json vs S8base control
+  (identical decode, no-variant 10k continuation): photo F1 0.356
+  vs 0.327 (+0.029, bar +0.02), clean mean 0.550 vs 0.529
+  (+0.021), photo_mod 0.421 vs 0.401, photo fixes 153 vs 162
+  (−5.6%), degraded sys-F1 0.548 vs 0.474 (+0.074); clean
+  sys-F1 0.789 vs 0.800 (−0.011), page fixes 283.5 vs 271.0
+  (+4.6%). First PASS of the program — matched scribble data
+  moves photo F1 where 9 loss/decode/augmentation spikes could
+  not. PROMOTED: hand-ink variants stay in the training mix
+  (`--handink` default TBD at S13 build); S16/S13 consume this
+  result directly.
 - **S11 Staff-indexed gaze** (shortlist #9): per-spine attention
   windows replacing rectify. Weeks, not days — after S10.
 - **S12 RNN-T transducer** (shortlist #10): frame-synchronous

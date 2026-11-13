@@ -113,7 +113,7 @@ Gate: solo GPU; one spike at a time; record PASS/DROP + evidence in
 - [x] **S7 — Fixes-per-page action loss** → DROP (sys-F1 +0.02 but photo −0.021, fixes +6%)
 - [x] **S8 — Pitch-shear SpecAugment** → DROP (photo −0.012 vs baseline, fixes +10%)
 - [x] **S9 — Test-time per-strip adapter** → DROP (photo +0.004, bar +0.02; 40× over time budget)
-- [ ] **S10 — Scribble/hand-ink data** (RUNNING: `D:/tmp/t32s10` training; verdict vs +0.02 over S8base photo 0.327)
+- [x] **S10 — Scribble/hand-ink data** → PASS (photo 0.356 vs 0.327, +0.029 over control; PROMOTED to training mix)
 - [ ] **S11 — Staff-indexed gaze** (queued; weeks build, after S10)
 - [ ] **S12 — RNN-T transducer** (queued; biggest build, last)
 - [ ] **S13 — Full-corpus bundled retrain** (queued main event: big500 + 4×8 stride + dense aux + coordinate supervision; bar photo +0.10)
@@ -124,7 +124,7 @@ Gate: solo GPU; one spike at a time; record PASS/DROP + evidence in
 - [ ] **S18 — Factored event-tuple heads** (parked; after S13–S17)
 
 ### Forward program (10× track, in order)
-1. S10 verdict (gate-eval `D:/tmp/t32s10/ckpt-10000.pt` vs +0.02 bar) → record PASS/DROP.
+1. ~~S10 verdict~~ DONE PASS → S16 next.
 2. S16 real-camera pairs (print/shoot/align 200–500 pages; feeds S13).
 3. S13 bundled from-scratch retrain (weeks GPU) → T3.3 retry (Gate 5).
 4. S17 measure verifier → T4.1/T4.2 inputs → T4.3 Gate 6 attempt.

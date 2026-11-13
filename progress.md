@@ -1600,6 +1600,12 @@ All numbers below are measured on disk, never projected.
   the rotating ref page — memorization-level, not the gate).
   Gate eval probe_report_hybrid_t32_S10.json LAUNCHED on the
   free GPU (bar: photo F1 +0.02 over S8base control 0.327).
+- **Spike S10 verdict (2026-11-13): PASS, first promotion.**
+  Gate eval probe_report_hybrid_t32_S10.json vs S8base (identical
+  decode): photo F1 0.356 vs 0.327 (+0.029, bar +0.02), clean
+  +0.021, photo_mod +0.020, fixes 153 vs 162, degraded sys-F1
+  0.548 vs 0.474. Costs: clean sys-F1 −0.011, page fixes +4.6%.
+  Recorded in spikes.md/todo.md. Next: S16 print-and-shoot.
 - **Spike S10 data+runs (2026-11-13).** Wiring 11fed64. Data
   DONE: 4836 scribbly `_h0.png` (every 7th of 33852 clean stems,
   seed 777, 16-way, 0 fails) + 4776 `.hybrid.pt` sidecars
