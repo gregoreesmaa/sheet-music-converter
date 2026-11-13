@@ -1574,6 +1574,18 @@ All numbers below are measured on disk, never projected.
   regressed photo vs ckpt-100000 (0.352 → 0.327/0.315): extra
   full-LR steps from a converged ckpt drift. Recorded in
   spikes.md. Next: S9 test-time adapter (spec TBD at build).
+- **Agy 10× consult (2026-11-13, --effort high, D:/tmp/bets/agy-10x.txt).**
+  Diagnosis matches our spike evidence: all 9 DROPs touched
+  decoder/loss/rerank while the 2D visual bottleneck (8×16 stride
+  below Nyquist for dense notation) stayed intact; correct tokens
+  aren't in the photo beam. Adopted: S13 corrected (bundle 4×8 +
+  dense aux + coordinate supervision into the retrain, not
+  same-arch), new S16 (real print-and-shoot), S17 (measure-local
+  render-verify), parked S18 (factored tuples). Rejected per agy:
+  end-to-end VLMs, diffusion (both hype for staff notation).
+  Agy ranks piece-LM rescore lowest-EV (priors can't fix an empty
+  beam) — S15 kept but late. Recommended order: S10 → S16 →
+  S13 → S17 → S14 → S11/S12/S15.
 - **Spike S10 data+runs (2026-11-13).** Wiring 11fed64. Data
   DONE: 4836 scribbly `_h0.png` (every 7th of 33852 clean stems,
   seed 777, 16-way, 0 fails) + 4776 `.hybrid.pt` sidecars

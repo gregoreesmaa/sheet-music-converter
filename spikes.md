@@ -235,13 +235,21 @@ queue is ordered by P(success) × goal-impact, cost as tiebreak:
 - Medusa stays DROPPED (quality ceiling is AR parity by
   construction; an ensemble-of-heads variant would be a new bet,
   not a revival).
-- **S13 Full-corpus scale retrain** (new 2026-11-13, highest EV):
-  79k pairs → full big500 (all renders × clean/degraded/handink
-  variants) with the v2.4+S10 stack, trained from scratch (not a
-  continuation — S8 proved continuations drift). Recognition
-  errors on a small-data model: scale is the proven remedy class.
-  PASS: photo F1 +0.10 over ckpt-100000. Weeks of GPU; run first,
-  unblocks everything else.
+- **S13 Full-corpus scale retrain, bundled** (new 2026-11-13,
+  highest EV; agy consult 2026-11-13 agrees but corrects the
+  spec): 79k pairs → full big500 with v2.4+S10 stack, from
+  scratch — BUT NOT same-architecture (agy: weeks of GPU on the
+  unanchored 8×16 grid leaves a resolution ceiling). Bundle in:
+  (a) 4×8 trunk stride (one feature row per diatonic step);
+  (b) dense ink/keypoint auxiliary loss (1000× gradient bits to
+  early layers); (c) cross-attention (x,y) coordinate supervision
+  vs engraver symboxes. PASS: photo F1 +0.10 over ckpt-100000.
+  Weeks of GPU; the main event.
+- **S16 Real print-and-shoot pairs** (new 2026-11-13, agy):
+  print 200–500 corpus pages, photograph with 2–3 phones under
+  desk lighting, auto-align via homography+TPS. Even 5% real
+  captures close the synthetic→real optical gap photo-degrade
+  misses. Cheap (days), feeds S13. Before S13.
 - **S14 Trunk capacity swap** (new 2026-11-13): ConvNeXt-Tiny is
   small for photo blur; swap Base (or frozen SigLIP-2 + finetune
   per the NCM consult) with the same decoder, retrain. PASS:
@@ -253,7 +261,23 @@ queue is ordered by P(success) × goal-impact, cost as tiebreak:
   the human-transcriber global priors our strip-local reader
   lacks. Decode-side like S6 but with learned priors instead of
   constraints. PASS: fixes −15% at F1 neutral-or-better. No
-  retrain; after S13.
+  retrain; after S13. (Agy ranks this lowest-EV right now:
+  priors only arbitrate candidates already in the beam, and S2/S6
+  showed the beam is the problem. Keep, but late.)
+- **S17 Measure-local render-and-compare verifier** (new
+  2026-11-13, agy: worth-it): test-time only — project each
+  decoded measure's notes back onto rectified notehead/ink maps;
+  where prediction and ink disagree, re-decode that measure with
+  visual-prior constraints (or pick the min-residual beam hyp).
+  No retrain. After S13.
+- **S18 Factored event-tuple heads** (new 2026-11-13, agy,
+  parked): replace flat bekern strings with per-event tuples
+  (delta_time, voice, diatonic_step, accidental, duration,
+  dot/tie bitmask) so a missed dot can't derail the stream.
+  Vocab/grammar rewrite + retrain — biggest change on the board,
+  after S13–S17 prove out. (Agy: VLMs and diffusion are hype
+  for staff notation — avoid both; exact rational-clock
+  enforcement belongs online per-measure, which S17 covers.)
 
 ## Spike hygiene
 - One spike at a time on the single GPU; training paused via `--resume`
