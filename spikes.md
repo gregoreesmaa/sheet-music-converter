@@ -208,6 +208,17 @@ queue is ordered by P(success) × goal-impact, cost as tiebreak:
 - **S10 Scribble/hand-ink data**: wire `data-gen/hand-ink` variants
   into training, fine-tune, read photo F1. S6 proved the errors are
   recognition errors — matched data is the direct fix.
+  **Spec 2026-11-13 (build in progress).** `hand-ink --level
+  scribbly` (8 px wobble) on every-7th clean stem of
+  mvd-sysdata-t32 (~4.8k stems) with global per-file seeds →
+  `<stem>_h0.png` alongside renders (degraded-`_dN` precedent);
+  `train.py --handink` pairs them via `list_pairs(include_handink)`
+  (clean, degraded, handink order per stem) + `handink` fingerprint/
+  resume key; sidecars `<stem>_h0.hybrid.pt` from source-table rows
+  (img swapped) via `stage_sidecars` (wobble ≤8 px, w_in exact).
+  Protocol (S8-style): 10k-step fine-tune from ckpt-100000 WITH
+  variants vs 10k-step control WITHOUT (same runbook otherwise);
+  PASS: photo F1 +0.02 over control. Else drop.
 - **S11 Staff-indexed gaze** (shortlist #9): per-spine attention
   windows replacing rectify. Weeks, not days — after S10.
 - **S12 RNN-T transducer** (shortlist #10): frame-synchronous

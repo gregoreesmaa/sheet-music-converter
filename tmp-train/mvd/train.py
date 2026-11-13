@@ -40,7 +40,8 @@ import model  # noqa: E402
 import heat_features  # noqa: E402
 
 
-def list_pairs(renders, targets, exclude=(), include_degraded=True):
+def list_pairs(renders, targets, exclude=(), include_degraded=True,
+               include_handink=False):
     """Pair every ``<stem>-bekern.txt`` with its images.
 
     Each bekern stem pairs with ``<stem>.png`` (clean) plus all
@@ -49,6 +50,9 @@ def list_pairs(renders, targets, exclude=(), include_degraded=True):
     (``include_degraded=False`` restores clean-only pairing). Stems in
     ``quarantine.txt`` or matching ``exclude`` are skipped before
     pairing. Sorted by bekern stem, clean first then degraded.
+    Spike S10: ``include_handink=True`` additionally pairs
+    ``<stem>_h*.png/.jpg`` (hand-ink variants, same targets),
+    appended after the degraded pairs of their stem.
     """
     renders = Path(renders)
     targets = Path(targets)
@@ -79,6 +83,13 @@ def list_pairs(renders, targets, exclude=(), include_degraded=True):
             i = bisect.bisect_left(names, pre)
             while i < len(names) and names[i].startswith(pre):
                 if names[i].endswith('.jpg'):
+                    pairs.append((str(renders / names[i]), str(bek), stem))
+                i += 1
+        if include_handink:
+            pre = stem + '_h'
+            i = bisect.bisect_left(names, pre)
+            while i < len(names) and names[i].startswith(pre):
+                if names[i].endswith(('.png', '.jpg')):
                     pairs.append((str(renders / names[i]), str(bek), stem))
                 i += 1
     return pairs
@@ -124,7 +135,7 @@ RESUME_KEYS = ('vocab', 'pages', 'height', 'lr', 'seed', 'exclude',
                'margin_siblings', 'margin', 'margin_every',
                'mwer_weight', 'mwer_beams', 'mwer_every',
                'mwer_maxlen', 'action_weight', 'action_every',
-               'specaug_p', 'specaug_slope')
+               'specaug_p', 'specaug_slope', 'handink')
 
 _LOCK_HELD = []
 
@@ -282,6 +293,7 @@ def build_meta(args, pairs):
         'extra_chans': getattr(args, 'extra_chans', 0),
         'hybrid_cache': getattr(args, 'hybrid_cache', None),
         'heat_pt': getattr(args, 'heat_pt', None),
+        'handink': getattr(args, 'handink', False),
     }
 
 
@@ -1164,6 +1176,13 @@ def main():
                          '(skip <stem>_d*.jpg). Clean-first curriculum '
                          'phase; recorded in meta.json and enforced '
                          'on --resume.')
+    ap.add_argument('--handink', action='store_true',
+                    help='spike-S10: also pair <stem>_h*.png/.jpg '
+                         'hand-ink variants with the same bekern targets '
+                         '(appended after degraded pairs per stem). '
+                         'Variants need .hybrid.pt sidecars or the '
+                         'hybrid filter drops them. Recorded in meta.json '
+                         'and enforced on --resume.')
     ap.add_argument('--tok-weight', type=float, default=1.0,
                     help='per-token NLL multiplier for the bar token '
                          '(bar-only since T1.6a). 1.0 = legacy '
@@ -1259,7 +1278,8 @@ def main():
     print('device:', device, '| torch:', torch.__version__)
 
     pairs = list_pairs(args.renders, args.targets, exclude=args.exclude,
-                       include_degraded=not args.no_degraded)
+                       include_degraded=not args.no_degraded,
+                       include_handink=args.handink)
     pairs = filter_pages(pairs, args.pages, args.pages_file)
     assert pairs, 'no training pairs selected'
     hybrid_index = None
