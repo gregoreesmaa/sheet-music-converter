@@ -1566,6 +1566,14 @@ All numbers below are measured on disk, never projected.
   ckpt-100000, same 10k-step runbook, no aug (step 1 loss 0.5092,
   no `aug` marker as expected). Gate-eval both when baseline
   finishes (GPU sequencing: no eval during training).
+- **Spike S8 verdict (2026-11-13): DROP.** Both 10k-step
+  continuations finished; gate-evaled S8 vs S8base (identical
+  decode): photo F1 0.315 vs 0.327 (−0.012, bar +0.025), photo
+  fixes 178 vs 162 (+10%), photo_mod down, clean mean down;
+  only degraded sys-F1 ticked up (+0.010). Both continuations
+  regressed photo vs ckpt-100000 (0.352 → 0.327/0.315): extra
+  full-LR steps from a converged ckpt drift. Recorded in
+  spikes.md. Next: S9 test-time adapter (spec TBD at build).
 - **Re-rank (2026-11-12, user call): provability over cheapness.**
   S1–S6 optimized falsification cost and all dropped. Queue now:
   S7 (running, relaunched 10k steps as D:/tmp/t32s7b after rate

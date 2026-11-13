@@ -157,6 +157,18 @@ test_s8_augment 13/13, suite 214/214). Smoke D:/tmp/s8smoke 60
 steps p=1.0: `aug` live every step, loss stepping, TER 0.1986.
 Runs: D:/tmp/t32s8 (specaug p=1.0, 10k steps) vs D:/tmp/t32s8base
 (identical-step no-aug baseline), both --init-from ckpt-100000.
+**Outcome 2026-11-13: DROP (missed bar, sign-negative).** Gate
+evals probe_report_hybrid_t32_S8.json vs _S8base.json (identical
+beam-3 strict decode): photo F1 0.315 vs 0.327 (−0.012, bar needed
+≥ +0.025), photo fixes 178 vs 162 (+10%), photo_mod 0.377 vs 0.401,
+clean mean 0.517 vs 0.529; sys-level only: degraded sys-F1 0.484 vs
+0.474 (+0.010), page fixes 273 vs 271. Note both continuations
+regressed photo vs ckpt-100000 itself (0.352 → 0.327/0.315):
+extra 10k steps at full LR from a converged ckpt drifts. Lesson:
+latent shear/band/time masks at this strength destroy more
+pitch-grounding signal than the robustness they buy — same family
+as S6/S7 (recognition errors, not solved by perturbation). No
+promotion; augmentation flags stay default-off.
 
 ## Provable queue (re-ranked 2026-11-12: provability over cheapness)
 
