@@ -1553,6 +1553,13 @@ All numbers below are measured on disk, never projected.
   F1 0.330 vs 0.352 (−0.021), photo fixes 153 vs 144 (+6%), clean
   mean 0.517 vs 0.539, page fixes 257.5 vs 281.0 (−8%, bar −20%).
   Recorded in spikes.md. Next: S8 SpecAugment build.
+- **Spike S8 build (2026-11-13): GREEN, committed 7d0edc6.**
+  test_s8_augment.py 13/13 (RED-first), suite 214/214 (one
+  pre-existing spy in test_model.py extended with the new
+  `augment` kwarg, assertions untouched). Smoke D:/tmp/s8smoke
+  60 steps p=1.0 clean (`aug` every step, TER 0.1986). Launching
+  D:/tmp/t32s8 (specaug) then D:/tmp/t32s8base (baseline), 10k
+  steps each from ckpt-100000.
 - **Re-rank (2026-11-12, user call): provability over cheapness.**
   S1–S6 optimized falsification cost and all dropped. Queue now:
   S7 (running, relaunched 10k steps as D:/tmp/t32s7b after rate

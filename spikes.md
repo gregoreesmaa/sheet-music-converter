@@ -147,6 +147,16 @@ same conclusion as S6 from the training side. No promotion.
 Supporting bet. Latent vertical shear + staff-band + micro-time masks
 after CNN block 2. PASS: photo F1 +0.025 over identical-step baseline
 continuation. Else drop.
+**Build 2026-11-13: GREEN, committed 7d0edc6.** TDD
+(`specaugment_latent` pure-fn: per-column integerized shear
+zero-fill, fraction bands/slices; `sample_specaug_params` +
+`maybe_specaug` on the `seed:step:specaug` stream;
+`encode/forward/loss(augment=None)` default legacy-bitwise;
+`--specaug-p/--specaug-slope` + fingerprint + resume keys;
+test_s8_augment 13/13, suite 214/214). Smoke D:/tmp/s8smoke 60
+steps p=1.0: `aug` live every step, loss stepping, TER 0.1986.
+Runs: D:/tmp/t32s8 (specaug p=1.0, 10k steps) vs D:/tmp/t32s8base
+(identical-step no-aug baseline), both --init-from ckpt-100000.
 
 ## Provable queue (re-ranked 2026-11-12: provability over cheapness)
 
