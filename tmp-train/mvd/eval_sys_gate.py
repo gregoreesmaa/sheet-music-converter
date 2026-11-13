@@ -218,6 +218,14 @@ def main():
                     help='Spike S6: decode 8 beams per strip and ship '
                     'the constraint-ranked winner (bar math, tie '
                     'closure, logprob) instead of the top beam')
+    ap.add_argument('--adapt-steps', type=int, default=0,
+                    help='Spike S9: test-time per-strip adapter entropy '
+                    'steps (0 = off, legacy decode); >0 fits a fresh '
+                    'rank-8 map per strip on its own greedy '
+                    'pseudo-targets, zero retraining')
+    ap.add_argument('--adapt-lr', type=float, default=0.1,
+                    help='Spike S9: SGD learning rate for the per-strip '
+                    'adapter fit')
     ap.add_argument('--suite31-dir', default=str(SUITE31_DEFAULT))
     ap.add_argument('--limit-systems', type=int, default=None,
                     help='smoke-test: cap sys-dev systems')
@@ -285,7 +293,9 @@ def main():
                         '%s-%s-hyp' % (stem, domain),
                         ink_eos_veto=args.ink_veto,
                         ilme_lambda=args.ilme_lambda,
-                        lattice_repair=args.lattice_repair)
+                        lattice_repair=args.lattice_repair,
+                        adapt_steps=args.adapt_steps,
+                        adapt_lr=args.adapt_lr)
                 else:
                     dec = decode_system(net, img, args.height, args.max_len,
                                         args.beam, device, workdir,
@@ -519,6 +529,8 @@ def main():
                      'strict': True, 'constrain': True,
                      'ilme_lambda': args.ilme_lambda,
                      'lattice_repair': args.lattice_repair,
+                     'adapt_steps': args.adapt_steps,
+                     'adapt_lr': args.adapt_lr,
                      'max_len': args.max_len, 'image_height': args.height,
                      'preprocessing': preproc,
                      'device': device, 'torch': torch.__version__},
@@ -665,7 +677,8 @@ def hyp_tokens_valid(toks):
 
 def decode_system_v2(net, img_path, row, heat_net, device, height, beam,
                      max_len, hybrid, workdir, stem, ink_eos_veto=False,
-                     ilme_lambda=0.0, lattice_repair=False):
+                     ilme_lambda=0.0, lattice_repair=False,
+                     adapt_steps=0, adapt_lr=0.1):
     """T2.4 decode: rectified (+hybrid) input, measure-fallback beam search.
 
     Geometry from the cache row (fallback: RowNet detect, then legacy
@@ -706,7 +719,8 @@ def decode_system_v2(net, img_path, row, heat_net, device, height, beam,
             toks = mdec.decode_multi_staff_system(
                 net, img, staves, beam=beam, extra_fn=extra,
                 ink_eos_veto=ink_eos_veto, ilme_lambda=ilme_lambda,
-                lattice_repair=lattice_repair)
+                lattice_repair=lattice_repair, adapt_steps=adapt_steps,
+                adapt_lr=adapt_lr)
         else:
             ten = rectified_input_tensor(img_path, staves, heat_net,
                                          device, height, hybrid)
@@ -714,7 +728,8 @@ def decode_system_v2(net, img_path, row, heat_net, device, height, beam,
                 net, ten, beam=beam,
                 mem_mask=mdec.mask_for_strip(ten, len(staves)),
                 ink_eos_veto=ink_eos_veto, ilme_lambda=ilme_lambda,
-                lattice_repair=lattice_repair)
+                lattice_repair=lattice_repair, adapt_steps=adapt_steps,
+                adapt_lr=adapt_lr)
     secs = time.time() - t0
     valid = hyp_tokens_valid(toks)
     write_hyp_bekern(workdir, stem, toks if valid else [])
@@ -860,13 +875,16 @@ def suite31_page_boxes(clean_path, photo_path, gt_path, s_ref=None):
 
 def decode_row_system(net, img_file, row, heat_net, device, height, beam,
                       max_len, hybrid, workdir, stem, ink_eos_veto=False,
-                      ilme_lambda=0.0, lattice_repair=False):
+                      ilme_lambda=0.0, lattice_repair=False,
+                      adapt_steps=0, adapt_lr=0.1):
     """Decode one eval strip file with its geometry row (T2.4 shared tail)."""
     return decode_system_v2(net, img_file, row, heat_net, device, height,
                             beam, max_len, hybrid, workdir, stem,
                             ink_eos_veto=ink_eos_veto,
                             ilme_lambda=ilme_lambda,
-                            lattice_repair=lattice_repair)
+                            lattice_repair=lattice_repair,
+                            adapt_steps=adapt_steps,
+                            adapt_lr=adapt_lr)
 
 
 def run_suite31(args, net, heat_net, workdir, device):
@@ -939,7 +957,9 @@ def run_suite31(args, net, heat_net, workdir, device):
                             args.hybrid, workdir, stem,
                             ink_eos_veto=args.ink_veto,
                             ilme_lambda=args.ilme_lambda,
-                            lattice_repair=args.lattice_repair)
+                            lattice_repair=args.lattice_repair,
+                            adapt_steps=args.adapt_steps,
+                            adapt_lr=args.adapt_lr)
                     except Exception as e:  # noqa: BLE001 - record, continue
                         prow['%s_s%d_error' % (domain, i)] = (
                             'decode-crash: %s' % e)

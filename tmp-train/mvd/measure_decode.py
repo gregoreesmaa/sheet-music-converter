@@ -254,7 +254,9 @@ def decode_system_with_measure_fallback(net, img_tensor, beam=3,
                                         ink_eos_veto=False,
                                         ilme_lambda=0.0,
                                         lattice_repair=False,
-                                        lattice_beams=8):
+                                        lattice_beams=8,
+                                        adapt_steps=0,
+                                        adapt_lr=0.1):
     """Beam-decode one system strip with per-measure bar-rest fallback.
 
     Runs ``net.beam_search(img_tensor, beam=beam, strict=True,
@@ -273,6 +275,9 @@ def decode_system_with_measure_fallback(net, img_tensor, beam=3,
     debias weight; passed only when nonzero. ``lattice_repair``
     (spike S6): decode ``lattice_beams`` beams and ship the
     constraint-ranked winner instead of the top beam.
+    ``adapt_steps`` (spike S9): test-time per-strip adapter steps
+    (0 = off); passed only when positive so legacy stand-ins keep
+    working.
     """
     bs_kwargs = {}
     if mem_mask is not None:
@@ -281,6 +286,9 @@ def decode_system_with_measure_fallback(net, img_tensor, beam=3,
         bs_kwargs['ink_eos_veto'] = True
     if ilme_lambda:
         bs_kwargs['ilme_lambda'] = ilme_lambda
+    if adapt_steps:
+        bs_kwargs['adapt_steps'] = adapt_steps
+        bs_kwargs['adapt_lr'] = adapt_lr
     if lattice_repair:
         # Spike S6: lattice import is lazy (lattice_repair imports
         # this module at its top; a top-level import here would cycle).
@@ -309,7 +317,7 @@ def _tensor_from_pil(img):
 
 def _decode_chunk(net, page_img, chunk_staves, beam, extra_fn=None,
                   mem_mask=None, ink_eos_veto=False, ilme_lambda=0.0,
-                  lattice_repair=False):
+                  lattice_repair=False, adapt_steps=0, adapt_lr=0.1):
     """Rectify one <=4-staff chunk and fallback-decode it.
 
     ``extra_fn`` (T2.4 hybrid hook): ``(rect_img, staff_ref) ->
@@ -331,7 +339,8 @@ def _decode_chunk(net, page_img, chunk_staves, beam, extra_fn=None,
     return decode_system_with_measure_fallback(
         net, tensor, beam=beam, mem_mask=mem_mask,
         ink_eos_veto=ink_eos_veto, ilme_lambda=ilme_lambda,
-        lattice_repair=lattice_repair)
+        lattice_repair=lattice_repair, adapt_steps=adapt_steps,
+        adapt_lr=adapt_lr)
 
 
 def _explicit_voice(measure):
@@ -378,7 +387,8 @@ def _shift_voices(measure, k):
 def decode_multi_staff_system(net, page_img, system_staves_lines,
                               beam=3, extra_fn=None, mem_mask=None,
                               ink_eos_veto=False, ilme_lambda=0.0,
-                              lattice_repair=False):
+                              lattice_repair=False, adapt_steps=0,
+                              adapt_lr=0.1):
     """Decode a system of any staff count with measure-level merging.
 
     ``<= 4`` staves: rectify once, decode once. ``> 4`` staves: slice
@@ -404,7 +414,9 @@ def decode_multi_staff_system(net, page_img, system_staves_lines,
                              extra_fn=extra_fn, mem_mask=mem_mask,
                              ink_eos_veto=ink_eos_veto,
                              ilme_lambda=ilme_lambda,
-                             lattice_repair=lattice_repair)
+                             lattice_repair=lattice_repair,
+                             adapt_steps=adapt_steps,
+                             adapt_lr=adapt_lr)
     if mem_mask is not None:
         raise ValueError('mem_mask cannot span chunked (> 4 staff) '
                          'decodes; pass None so each chunk builds its '
@@ -416,7 +428,9 @@ def decode_multi_staff_system(net, page_img, system_staves_lines,
                              extra_fn=extra_fn,
                              ink_eos_veto=ink_eos_veto,
                              ilme_lambda=ilme_lambda,
-                             lattice_repair=lattice_repair)
+                             lattice_repair=lattice_repair,
+                             adapt_steps=adapt_steps,
+                             adapt_lr=adapt_lr)
         header, measures, _tb = split_measures(toks)
         merged_header.extend(header)
         while len(merged) < len(measures):

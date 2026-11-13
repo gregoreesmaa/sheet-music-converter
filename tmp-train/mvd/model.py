@@ -830,7 +830,8 @@ class MvdNet(nn.Module):
                     eos_bias=0.0, rep_penalty=1.0, run_cap=2,
                     cycle_repeats=12, no_repeat_ngram=0, fires=None,
                     mem_mask=None, ink_eos_veto=False, ink_tol=2,
-                    ilme_lambda=0.0, ilme_ids=None, return_all=False):
+                    ilme_lambda=0.0, ilme_ids=None, return_all=False,
+                    adapt_steps=0, adapt_lr=0.1, adapt_rank=8):
         """Grammar-masked beam search with KV-cache + length norm.
 
         E4 S4 only (never before the KV-cache lands: uncached beam
@@ -845,6 +846,16 @@ class MvdNet(nn.Module):
         """
         self.eval()
         mem = self.encode(images, mem_mask)
+        if adapt_steps is not None and adapt_steps > 0:
+            # Spike S9: unsupervised per-strip adapter. Grad work
+            # runs re-enabled inside this no-grad method; the net
+            # stays frozen in eval mode, only A/B fit.
+            import tt_adapter as tta  # noqa: E402 (lazy: eval-only)
+            with torch.enable_grad():
+                mem = tta.adapt_strip(
+                    self, images, mem_mask, steps=adapt_steps,
+                    lr=adapt_lr, rank=adapt_rank,
+                    max_len=min(max_len, 564))['mem']
         nb = images.shape[0]
         device = images.device
         # Spike S1: per-page HeatNet notehead peak budgets for the
