@@ -1586,6 +1586,20 @@ All numbers below are measured on disk, never projected.
   Agy ranks piece-LM rescore lowest-EV (priors can't fix an empty
   beam) — S15 kept but late. Recommended order: S10 → S16 →
   S13 → S17 → S14 → S11/S12/S15.
+- **Plan-of-record refresh (2026-11-13, user-ordered).**
+  `todo.md`: T1.6a/b/c, T2.0–T2.3, T3.1, T3.2 checked with commit
+  hashes (verified in git log); T1.6d/T2.4/T3.3 carry MISS notes
+  and stay open; spike backlog rewritten (S1–S9 DROP, S10
+  running, S11–S18 queued) + forward 10× program (S10 verdict →
+  S16 → S13 → S17 → S14 → rest). `goal.md` Current Position
+  rewritten (10× track, S13 as Gate 5 vehicle; gates unchanged).
+  `bets.md` frozen with status pointer. `spikes.md` holds all
+  specs (S13–S18 from agy 10× consult).
+- **S10 training DONE (2026-11-13).** D:/tmp/t32s10 finished
+  10000/10000 (ckpt-10000.pt, 129MB; train-eval TER 0.0542 on
+  the rotating ref page — memorization-level, not the gate).
+  Gate eval probe_report_hybrid_t32_S10.json LAUNCHED on the
+  free GPU (bar: photo F1 +0.02 over S8base control 0.327).
 - **Spike S10 data+runs (2026-11-13).** Wiring 11fed64. Data
   DONE: 4836 scribbly `_h0.png` (every 7th of 33852 clean stems,
   seed 777, 16-way, 0 fails) + 4776 `.hybrid.pt` sidecars

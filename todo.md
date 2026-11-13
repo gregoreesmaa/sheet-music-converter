@@ -51,6 +51,7 @@ Spec file: **[`todo/phase-1-system-decoder.md`](todo/phase-1-system-decoder.md)*
 - [x] **T1.6c — Add Non-Excluded 4-Staff String Quartet (`sq*`) Systems to Training Corpus (`tmp-train/mvd/build_sys_data.py`)** ([spec](todo/phase-1-system-decoder.md#task-t16c--add-non-excluded-4-staff-string-quartet-sq-systems-to-training-corpus-tmp-trainmvdbuild_sys_datapy))
   - Render/extract ≥1,000 clean + ≥3,000 degraded 4-staff string quartet system strips from `data-gen/score-corpus/mscx-5000/OpenScore-StringQuartets` (strictly excluding all `gate20/exclusion.json` and `mscx-5000-test-works.txt` stems) so training covers 4-staff systems and alto clef (`clef-C-3`), which make up 50% of `gate20/sys-dev`.
 - [ ] **T1.6d — Train `MvdNet` v2.1 on Full Mixed Corpus (`sys-v2g`) & Pass Gate 2 (`>0.22` F1) and Gate 3 (`>0.50` F1)** ([spec](todo/phase-1-system-decoder.md#task-t16d--train-mvdnet-v21-on-full-mixed-corpus-sys-v2g--pass-gate-2-022-f1-and-gate-3-050-f1))
+  - Gate 2 MISS at 45k (SER 0.633 vs 0.48; F1 0.524 passes) — committed `6022866`, agy verdict B, route T2 rectification. Stays open; revisit after S13. (T1.6a/b/c verified: `43d9e11` / `cfb367b` / `1db8175`.)
   - Train `MvdNet` v2.1 (`--pretrained --trunk-lr-mult 0.1 --tok-weight 3.0 --tok-dropout 0.20 --batch-size 4 --accum 2`) on the full `1:3` clean+degraded corpus and verify **Gate 2** (`SER < 0.48`, `strict-F1 > 0.22`) and **Gate 3** (`SER < 0.15`, `strict-F1 > 0.50`, full-page `proxy-fixes <= 50`).
 
 ---
@@ -68,18 +69,20 @@ Spec file: **[`todo/phase-2-hybrid-dewarp.md`](todo/phase-2-hybrid-dewarp.md)**
   - Enforce measure-duration conservation (`PrefixState(strict=True)`), add per-measure fallback decoding, and support `S > 4` staff systems (e.g., 5–7 staff `suite31` pieces) via 4-staff sliding windows merged by measure.
 - [ ] **T2.4 — Train Hybrid Rectified `MvdNet` v2.2 & Pass Gate 4 (`strict-F1 > 0.90` on `gate20` Degraded, Beat Audiveris on `suite31`)** ([spec](todo/phase-2-hybrid-dewarp.md#task-t24--train-hybrid-rectified-mvdnet-v22--pass-gate-4-strict-f1--090-on-gate20-degraded-beat-audiveris-on-suite31))
   - Train the rectified + `HeatNet`-conditioned `MvdNet` v2.2 and verify held-out `gate20` degraded `strict-F1 > 0.90` (`proxy-fixes/page <= 15`) and `suite31` photo mean `strict-F1 > 0.88`.
+  - Gate 4 MISS (v24: clean 0.71 / degraded 0.30; criterion-2 PASS). Stays open; revisit after S13.
 
 ---
 
 ### Phase 3: Lossless `bekern+` (Fixing the `0.8765` `suite31` Ceiling) & `mscx-5000` Multi-Font Scale (Gate 5: Beat Sheetly)
 Spec file: **[`todo/phase-3-lossless-bekern-scale.md`](todo/phase-3-lossless-bekern-scale.md)**
 
-- [ ] **T3.1 — Extend `bekern` to Lossless `bekern+` in `converter/assembly-serialize` (`>= 0.995` Round-Trip on All 31 Sheetly Pieces)** ([spec](todo/phase-3-lossless-bekern-scale.md#task-t31--extend-bekern-to-lossless-bekern-in-converterassembly-serialize--0995-round-trip-on-all-31-sheetly-pieces))
+- [x] **T3.1** — verified + committed `03463b1` (cargo 72, suite 139, oracle 31/31 F1 1.0)
   - Add tick-quantum tolerance (`<= 0.002` beats) in `duration_token` (fixing `cpebach-h186`, `schubert-lindenbaum`, `weber-concertino`), mid-stream `clef-*`/`key*`/`time-*-*` changes, pickup-bar duration handling, `grace` notes, slurs, articulations, dynamics, and repeats, and verify **`31/31` Sheetly GT pieces round-trip with mean `strict-F1 >= 0.995` and `OMR-NED < 0.02`**.
-- [ ] **T3.2 — Scale Rectified System Dataset Across `mscx-5000` (1–4 Staves, 6 Fonts, On-the-Fly GPU Augmentations)** ([spec](todo/phase-3-lossless-bekern-scale.md#task-t32--scale-rectified-system-dataset-across-mscx-5000-14-staves-6-fonts-on-the-fly-gpu-augmentations))
+- [x] **T3.2** — dataset + 100k run complete, committed `71909fb` (renders 8/8, sidecars, 79k-pair 100k run, photo F1 0.352; on-the-fly augmentation covered by dropped S8, superseded by S10/S13)
   - Render `mscx-5000` (Lieder + StringQuartets + single-staff sub-extracts) across 6 engraving fonts, extract ≥25,000 clean systems (≥75,000 with degraded variants, `0` `gate20` or `suite31` leakage), and add on-the-fly GPU augmentations to `train.py`.
 - [ ] **T3.3 — Train `bekern+` Hybrid Model at Scale & Pass Gate 5 (Beat Sheetly: `strict-F1 > 0.975`, `OMR-NED < 0.08` on `suite31`)** ([spec](todo/phase-3-lossless-bekern-scale.md#task-t33--train-bekern-hybrid-model-at-scale--pass-gate-5-beat-sheetly-strict-f1--0975-omr-ned--008-on-suite31))
   - Train on the full multi-font `bekern+` corpus and beat Sheetly (`0.974 / 0.973` Strict-F1, `0.185` OMR-NED) on the 31-piece benchmark (`suite31` clean & photo mean `strict-F1 > 0.975`, `OMR-NED < 0.08`) and `gate20`.
+  - Gate 5 MISS at ckpt-100000 (photo 0.352 vs 0.975; degraded sys-F1 0.515, clean 0.794, fixes 144). Trajectory log-linear, no plateau. Retry only via S13 bundled retrain.
 
 ---
 
@@ -96,15 +99,34 @@ Spec file: **[`todo/phase-4-verifier-packaging.md`](todo/phase-4-verifier-packag
 ---
 
 ### Spike backlog (bets farm → spikes, post-100k)
-Sources: **[`bets.md`](bets.md)** (100 bets) → **[`spikes.md`](spikes.md)** (8 falsifiable spikes).
-Gate: 100k run finished or paused; solo GPU; one spike at a time; record
-PASS/DROP + evidence in `progress.md`. Promote at most 2 winners to phase tasks.
+Sources: **[`bets.md`](bets.md)** (100 bets) → **[`spikes.md`](spikes.md)** (S1–S18).
+Gate: solo GPU; one spike at a time; record PASS/DROP + evidence in
+`progress.md`. Promote at most 2 winners to phase tasks. Specs live in
+`spikes.md`; this list tracks state only.
 
-- [ ] **S1 — Unconsumed-ink EOS veto** (zero-train; hip-short −70%, photo F1 +0.03)
-- [ ] **S2 — ILME λ-sweep** (zero-train, then 3 h tune; modifier F1 +0.03)
-- [ ] **S3 — Sibling-margin contrastive fine-tune** (10k steps; micro-glyph acc +8%)
-- [ ] **S4 — MWER + CE mixed fine-tune** (12 h; photo F1 +0.03, EOS −60%)
-- [ ] **S5 — Medusa atom-tuple heads** (≤1 day; ≥2.5× fewer steps, F1 neutral+)
-- [ ] **S6 — MaxSAT confusion-lattice repair** (no retrain; fixes-per-page −25%)
-- [ ] **S7 — Fixes-per-page action loss** (8 h; fixes −20%, F1 neutral+)
-- [ ] **S8 — Pitch-shear SpecAugment** (10 h; photo F1 +0.025 over baseline continuation)
+- [x] **S1 — Unconsumed-ink EOS veto** → DROP (over-generation; photo 0.259 vs 0.352)
+- [x] **S2 — ILME λ-sweep** → DROP (+0.014, bar +0.03)
+- [x] **S3 — Sibling-margin contrastive fine-tune** → DROP (gaps 20 nats vs margin 1.0; run killed)
+- [x] **S4 — MWER + CE mixed fine-tune** → DROP (photo 0.276 vs 0.352)
+- [x] **S5 — Medusa atom-tuple heads** → DROP without build (joint-accept ~0.21, infeasible)
+- [x] **S6 — MaxSAT confusion-lattice repair** → DROP (−4%, bar −25%)
+- [x] **S7 — Fixes-per-page action loss** → DROP (sys-F1 +0.02 but photo −0.021, fixes +6%)
+- [x] **S8 — Pitch-shear SpecAugment** → DROP (photo −0.012 vs baseline, fixes +10%)
+- [x] **S9 — Test-time per-strip adapter** → DROP (photo +0.004, bar +0.02; 40× over time budget)
+- [ ] **S10 — Scribble/hand-ink data** (RUNNING: `D:/tmp/t32s10` training; verdict vs +0.02 over S8base photo 0.327)
+- [ ] **S11 — Staff-indexed gaze** (queued; weeks build, after S10)
+- [ ] **S12 — RNN-T transducer** (queued; biggest build, last)
+- [ ] **S13 — Full-corpus bundled retrain** (queued main event: big500 + 4×8 stride + dense aux + coordinate supervision; bar photo +0.10)
+- [ ] **S14 — Trunk capacity swap** (queued; after S13)
+- [ ] **S15 — Piece-level priors rescore** (queued, late)
+- [ ] **S16 — Real print-and-shoot pairs** (queued; cheap, before S13)
+- [ ] **S17 — Measure-local render-and-compare verifier** (queued; after S13)
+- [ ] **S18 — Factored event-tuple heads** (parked; after S13–S17)
+
+### Forward program (10× track, in order)
+1. S10 verdict (gate-eval `D:/tmp/t32s10/ckpt-10000.pt` vs +0.02 bar) → record PASS/DROP.
+2. S16 real-camera pairs (print/shoot/align 200–500 pages; feeds S13).
+3. S13 bundled from-scratch retrain (weeks GPU) → T3.3 retry (Gate 5).
+4. S17 measure verifier → T4.1/T4.2 inputs → T4.3 Gate 6 attempt.
+5. S14 trunk swap (if S13 shows capacity saturation) → S11/S12/S15/S18 as scheduled.
+6. Revisit T1.6d / T2.4 on the S13 trunk (gates defined on old arch; bars stand).

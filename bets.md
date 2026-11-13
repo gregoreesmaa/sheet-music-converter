@@ -11,6 +11,14 @@ strips → bekern+ tokens (175-vocab, grammar-constrained AR decode).
 100k-scale run in flight (~73k, loss ~0.17). Best verified:
 degraded F1 0.395, clean 0.687, suite31-photo F1 0.240 (Gate 5: 0.975).
 
+**Status 2026-11-13 (frozen catalog — do not rewrite; state lives in
+`spikes.md`/`todo.md`):** top-12 shortlist became spikes S1–S9, ALL
+DROPPED with evidence (decoder/loss/rerank shaping can't fix
+recognition errors). 100k finished: photo 0.352, degraded 0.515,
+clean 0.794. S10 (hand-ink data) running; agy 10× consult added
+S13–S18 (bundled retrain, real-camera pairs, measure verifier,
+factored tuples; VLMs/diffusion rejected).
+
 ## Ranked shortlist (controller's top 12 by payoff × cost × risk)
 
 1. **Unconsumed-ink EOS veto** (batch1 B4, HTR ink-erasure): hard-mask EOS
