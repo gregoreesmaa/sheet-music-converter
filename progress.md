@@ -1574,6 +1574,13 @@ All numbers below are measured on disk, never projected.
   regressed photo vs ckpt-100000 (0.352 → 0.327/0.315): extra
   full-LR steps from a converged ckpt drift. Recorded in
   spikes.md. Next: S9 test-time adapter (spec TBD at build).
+- **Spike S10 data+runs (2026-11-13).** Wiring 11fed64. Data
+  DONE: 4836 scribbly `_h0.png` (every 7th of 33852 clean stems,
+  seed 777, 16-way, 0 fails) + 4776 `.hybrid.pt` sidecars
+  (source-table rows). Pair math verified: 79123 → 83899 kept
+  (4776 variants; base count reproduces S7b exactly).
+  D:/tmp/t32s10 training from ckpt-100000 (step 1 loss 0.3195);
+  control = S8base ckpt (photo 0.327, already evaled). Bar +0.02.
 - **Spike S9 build+verdict (2026-11-13): DROP, committed ef27e29
   (+init-scale fix).** 9/9 + suite 223/223. Probe caught dead
   LoRA-scale init (bitwise no-op at lr 0.1) → unit-gain A. Pilot

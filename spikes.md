@@ -208,7 +208,16 @@ queue is ordered by P(success) × goal-impact, cost as tiebreak:
 - **S10 Scribble/hand-ink data**: wire `data-gen/hand-ink` variants
   into training, fine-tune, read photo F1. S6 proved the errors are
   recognition errors — matched data is the direct fix.
-  **Spec 2026-11-13 (build in progress).** `hand-ink --level
+  **Spec 2026-11-13 (build in progress).** Wiring committed 11fed64
+  (list_pairs include_handink + handink fingerprint/resume key,
+  4/4, suite 227/227). Data DONE: 4836 scribbly variants (every
+  7th clean stem, master seed 777, global per-file seeds,
+  pixels bit-identical to a monolithic run), 4776 sidecars via
+  source-table rows (49 rectify/width + 11 missing-source dropped
+  by hybrid filter). Runs: D:/tmp/t32s10 (83899 pairs) vs control
+  D:/tmp/t32s8base/ckpt-10000.pt (S8 no-variant continuation,
+  already gate-evaled photo 0.327). PASS: photo F1 +0.02 over
+  control. `hand-ink --level
   scribbly` (8 px wobble) on every-7th clean stem of
   mvd-sysdata-t32 (~4.8k stems) with global per-file seeds →
   `<stem>_h0.png` alongside renders (degraded-`_dN` precedent);
