@@ -144,6 +144,64 @@ def _sinusoidal_2d(h, w, dim, device):
     return ey + ex
 
 
+# Spike S8: augmentation split point. torchvision convnext_tiny
+# ``features`` layout: 0 stem, 1 stage-0 blocks, 2 downsample,
+# 3 stage-1 blocks, 4 downsample, 5 stage-2 blocks, 6 downsample,
+# 7 stage-3 blocks, 8 final norm. "After CNN block 2" is the output
+# of the second block group (index 3).
+SPECAUG_SPLIT = 4
+
+
+def specaugment_latent(feats, spec):
+    """Latent pitch-shear SpecAugment (spike S8, train-only).
+
+    ``feats`` is ``[B, C, H, W]`` (encoder output after CNN block 2).
+    ``spec`` is a dict ``{'slope', 'bands', 'slices'}``:
+    vertical shear ``slope`` (px per column, pivot at center column,
+    integerized per column, zero-filled — never wrapped), ``bands``
+    ``((f0, f1), ...)`` row-fraction ranges zeroed (staff-band mask),
+    ``slices`` ``((f0, f1), ...)`` column-fraction ranges zeroed
+    (micro-time mask). A neutral spec (slope 0, no bands/slices) is
+    exactly the identity. Pure function; same spec gives bitwise
+    identical output.
+    """
+    import torch
+    slope = float(spec.get('slope', 0.0))
+    bands = spec.get('bands', ())
+    slices = spec.get('slices', ())
+    out = feats
+    if slope != 0.0 and feats.shape[3] > 1:
+        b, c, h, w = feats.shape
+        xs = torch.arange(w, device=feats.device, dtype=torch.float32)
+        shifts = torch.round(slope * (xs - (w - 1) / 2.0)).to(torch.long)
+        moved = torch.zeros_like(feats)
+        for s in shifts.unique().tolist():
+            m = shifts == s
+            if s == 0:
+                moved[..., m] = feats[..., m]
+            elif 0 < s < h:
+                moved[:, :, s:, m] = feats[:, :, :h - s, m]
+            elif -h < s < 0:
+                moved[:, :, :h + s, m] = feats[:, :, -s:, m]
+            # |s| >= h: column shifts fully out, stays zero.
+        out = moved
+    if bands or slices:
+        if out is feats:
+            out = feats.clone()
+        h, w = out.shape[2], out.shape[3]
+        for f0, f1 in bands:
+            r0 = min(max(int(f0 * h), 0), h)
+            r1 = min(max(int(f1 * h), 0), h)
+            if r1 > r0:
+                out[:, :, r0:r1, :] = 0
+        for f0, f1 in slices:
+            c0 = min(max(int(f0 * w), 0), w)
+            c1 = min(max(int(f1 * w), 0), w)
+            if c1 > c0:
+                out[:, :, :, c0:c1] = 0
+    return out
+
+
 class _PadConv(nn.Module):
     """Zero-pad the input, then apply the wrapped conv.
 
@@ -426,7 +484,7 @@ class MvdNet(nn.Module):
         feats[6] = nn.Sequential(
             norm4, _PadConv(conv4, (0, 1, 0, 1)))
 
-    def encode(self, images, mem_mask=None):
+    def encode(self, images, mem_mask=None, augment=None):
         """Encode images to a ``[B, h * w, d]`` memory sequence.
 
         ``mem_mask`` is an optional bool ``[B, h * w]``
@@ -436,12 +494,22 @@ class MvdNet(nn.Module):
         and inactive staff-slot paper must not drag the mean or leak
         padding geometry into the memory. None (default) keeps the
         exact legacy full-spatial mean.
+
+        ``augment`` (spike S8, train-only) is a spec dict for
+        :func:`specaugment_latent`, applied to the encoder output
+        after CNN block 2 (``encoder[:SPECAUG_SPLIT]``). None
+        (default) keeps the exact legacy single-pass encode.
         """
         if mem_mask is not None and not mem_mask.any():
             # No masked cells (e.g. an S=4 eval strip): fall through to
             # the exact legacy full-spatial mean, bitwise identical.
             mem_mask = None
-        feats = self.encoder(images)          # [B, 768, h, w]
+        if augment is None:
+            feats = self.encoder(images)      # [B, 768, h, w]
+        else:
+            feats = self.encoder[:SPECAUG_SPLIT](images)
+            feats = specaugment_latent(feats, augment)
+            feats = self.encoder[SPECAUG_SPLIT:](feats)
         proj = self.proj(feats)               # [B, d, h, w]
         if mem_mask is None:
             proj = proj - proj.mean(dim=(2, 3), keepdim=True)
@@ -456,13 +524,15 @@ class MvdNet(nn.Module):
         seq = self.mem_norm(proj.permute(0, 2, 3, 1).reshape(b, h * w, d)) + pos.reshape(1, h * w, d)
         return seq
 
-    def forward(self, images, tgt_in, mem_mask=None):
+    def forward(self, images, tgt_in, mem_mask=None, augment=None):
         """Logits [B, T, V], one per input position (causal).
 
         ``mem_mask`` is an optional bool [B, S] memory_key_padding_mask
         (True = ignore) for batches with width-padded images.
+        ``augment`` (spike S8, train-only) is forwarded to
+        :meth:`encode`; None keeps the legacy path.
         """
-        mem = self.encode(images, mem_mask)
+        mem = self.encode(images, mem_mask, augment)
         n = tgt_in.shape[1]
         emb = self.tok_emb(tgt_in) + _sinusoidal_1d(
             n, self.d_model, tgt_in.device)[None]
@@ -490,7 +560,7 @@ class MvdNet(nn.Module):
 
     def loss(self, images, tgt, sample_p=0.0, mem_mask=None,
                tok_weight=1.0, weight_ids=(), tok_dropout=0.0,
-               content_ids=()):
+               content_ids=(), augment=None):
         """NLL with optional two-pass scheduled sampling.
 
         sample_p=0 (default) is pure teacher-forcing: input
@@ -527,12 +597,12 @@ class MvdNet(nn.Module):
             w[list(weight_ids)] = tok_weight
             ce_kw['weight'] = w
         if sample_p <= 0.0:
-            logits = self(images, inp, mem_mask)
+            logits = self(images, inp, mem_mask, augment)
             return nn.functional.cross_entropy(
                 logits.reshape(-1, self.vocab), tgt.reshape(-1),
                 ignore_index=self.pad_id, **ce_kw)
         with torch.no_grad():
-            probe = self(images, inp, mem_mask)
+            probe = self(images, inp, mem_mask, augment)
             pred = probe.argmax(-1)
             keep = (torch.rand_like(inp.float()) >= sample_p)
             keep[:, 0] = True  # BOS always teacher
@@ -541,7 +611,7 @@ class MvdNet(nn.Module):
             keep = keep | (prev == self.pad_id)
             keep = keep | (pred == self.pad_id) | (pred == self.bos_id)
             mixed = torch.where(keep, inp, pred)
-        logits = self(images, mixed, mem_mask)
+        logits = self(images, mixed, mem_mask, augment)
         return nn.functional.cross_entropy(
             logits.reshape(-1, self.vocab), tgt.reshape(-1),
             ignore_index=self.pad_id, **ce_kw)

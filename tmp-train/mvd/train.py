@@ -123,7 +123,8 @@ RESUME_KEYS = ('vocab', 'pages', 'height', 'lr', 'seed', 'exclude',
                'hybrid_cache', 'heat_pt', 'margin_weight',
                'margin_siblings', 'margin', 'margin_every',
                'mwer_weight', 'mwer_beams', 'mwer_every',
-               'mwer_maxlen', 'action_weight', 'action_every')
+               'mwer_maxlen', 'action_weight', 'action_every',
+               'specaug_p', 'specaug_slope')
 
 _LOCK_HELD = []
 
@@ -276,6 +277,8 @@ def build_meta(args, pairs):
         'mwer_maxlen': getattr(args, 'mwer_maxlen', 576),
         'action_weight': getattr(args, 'action_weight', 0.0),
         'action_every': getattr(args, 'action_every', 1),
+        'specaug_p': getattr(args, 'specaug_p', 0.0),
+        'specaug_slope': getattr(args, 'specaug_slope', 0.02),
         'extra_chans': getattr(args, 'extra_chans', 0),
         'hybrid_cache': getattr(args, 'hybrid_cache', None),
         'heat_pt': getattr(args, 'heat_pt', None),
@@ -529,6 +532,42 @@ def expected_keystroke_risk(logits, tgt, cost):
     per_pos = (probs * cost.t()[tgt.clamp_min(0)]).sum(-1)
     mask = (tgt != data.PAD_ID).to(per_pos.dtype)
     return (per_pos * mask).sum() / mask.sum().clamp_min(1.0)
+
+
+def sample_specaug_params(rng, slope_max=0.02):
+    """Sample one latent SpecAugment spec (spike S8).
+
+    ``rng`` is a ``random.Random`` on the ``'seed:step:specaug'``
+    stream (deterministic across runs, no run-history input).
+    Returns ``{'slope', 'bands', 'slices'}`` for
+    :func:`model.specaugment_latent`: uniform slope in
+    ``[-slope_max, slope_max]`` px/column, 0-1 staff-band row ranges
+    (each 1-9% of height), 0-2 micro-time column ranges (each 1-5%
+    of width). Pure function of the rng state.
+    """
+    slope = rng.uniform(-slope_max, slope_max)
+    bands = []
+    for _ in range(rng.randrange(2)):
+        f0 = rng.random() * 0.9
+        bands.append((f0, min(1.0, f0 + 0.01 + rng.random() * 0.08)))
+    slices = []
+    for _ in range(rng.randrange(3)):
+        f0 = rng.random() * 0.9
+        slices.append((f0, min(1.0, f0 + 0.01 + rng.random() * 0.04)))
+    return {'slope': slope, 'bands': tuple(bands),
+            'slices': tuple(slices)}
+
+
+def maybe_specaug(rng, p, slope_max=0.02):
+    """None with probability ``1 - p``, else a sampled spec dict.
+
+    The apply/skip draw comes first on the same rng stream, so the
+    per-step outcome is still a pure function of ``(seed, step)``.
+    ``p <= 0`` never augments (legacy); ``p >= 1`` always does.
+    """
+    if rng.random() >= p:
+        return None
+    return sample_specaug_params(rng, slope_max)
 
 
 def tf_top1_by_class(logits, tgt):
@@ -1182,6 +1221,17 @@ def main():
     ap.add_argument('--action-every', type=int, default=1,
                     help='spike-S7 action-risk cadence in steps. Recorded '
                          'in meta.json and enforced on --resume.')
+    ap.add_argument('--specaug-p', type=float, default=0.0,
+                    help='spike-S8 latent SpecAugment probability per step '
+                         '(0.0 = off, legacy). When applied, the batch '
+                         'forward runs through encoder[:4] + pitch-shear '
+                         'SpecAugment + encoder[4:] with a spec sampled '
+                         'from the seed:step:specaug stream. Recorded in '
+                         'meta.json and enforced on --resume.')
+    ap.add_argument('--specaug-slope', type=float, default=0.02,
+                    help='spike-S8 max |pitch-shear slope| in latent px '
+                         'per column. Recorded in meta.json and enforced '
+                         'on --resume.')
     ap.add_argument('--extra-chans', type=int, default=0,
                     help='hybrid extra encoder channels (T2.2: 8 = HeatNet '
                          '7-ch + 1 staff-grid ch, appended after RGB, so '
@@ -1380,12 +1430,21 @@ def main():
                 staffb.to(device))
         if key_mask is not None:
             key_mask = key_mask.to(device)
+        aug = None
+        if args.specaug_p > 0:
+            # Spike S8: train-only latent SpecAugment, a pure function
+            # of (seed, step) on its own stream — no run history.
+            # None keeps the legacy forward for that step.
+            aug = maybe_specaug(
+                random.Random('%d:%d:specaug' % (args.seed, step)),
+                args.specaug_p, args.specaug_slope)
         with torch.amp.autocast('cuda', enabled=amp):
             loss = net.loss(imgs, tgt, sample_p=args.sample_p,
                             mem_mask=key_mask, tok_weight=args.tok_weight,
                             weight_ids=STRUCT_WEIGHT_IDS,
                             tok_dropout=args.tok_dropout,
-                            content_ids=CONTENT_IDS) / K
+                            content_ids=CONTENT_IDS,
+                            augment=aug) / K
             mterm = None
             if args.margin_weight > 0 and step % max(
                     1, args.margin_every) == 0:
@@ -1472,6 +1531,8 @@ def main():
                 msg += ' mwer %.4f' % float(wterm.item())
             if aterm is not None:
                 msg += ' act %.4f' % float(aterm.item())
+            if aug is not None:
+                msg += ' aug'
             print(msg, flush=True)
         if step % args.eval_every == 0 or step == args.steps:
             if pending:
