@@ -1574,6 +1574,14 @@ All numbers below are measured on disk, never projected.
   regressed photo vs ckpt-100000 (0.352 → 0.327/0.315): extra
   full-LR steps from a converged ckpt drift. Recorded in
   spikes.md. Next: S9 test-time adapter (spec TBD at build).
+- **Spike S9 build+verdict (2026-11-13): DROP, committed ef27e29
+  (+init-scale fix).** 9/9 + suite 223/223. Probe caught dead
+  LoRA-scale init (bitwise no-op at lr 0.1) → unit-gain A. Pilot
+  s0→s3 monotone (0.314→0.331) but full gate only photo 0.355 vs
+  0.352 (+0.004, bar +0.02), fixes 153 vs 144, degraded sys-F1
+  down; overhead ~1 s/strip vs 25 ms budget. Entropy on weak
+  pseudo-targets sharpens wrong transcripts too. Recorded in
+  spikes.md. Next: S10 scribble/hand-ink data.
 - **Re-rank (2026-11-12, user call): provability over cheapness.**
   S1–S6 optimized falsification cost and all dropped. Queue now:
   S7 (running, relaunched 10k steps as D:/tmp/t32s7b after rate

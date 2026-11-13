@@ -12,6 +12,8 @@ generator (seed 0), so the same strip always yields bitwise
 identical adapted memory. A fresh adapter is built per strip —
 no state leaks across strips.
 """
+import math
+
 import torch
 import torch.nn as nn
 
@@ -21,8 +23,13 @@ class StripAdapter(nn.Module):
 
     def __init__(self, d_model, rank=8):
         super().__init__()
+        # Unit-gain init: A ~ N(0, 1/d) keeps mem@A at the memory's
+        # own scale, so a conventional lr (0.05-0.2) moves the map in
+        # 1-4 steps. (An LoRA-style 1e-3 scale needs lr ~ 100 to move
+        # at all — probe-verified dead at lr=0.1.) B stays zero, so
+        # the adapter is exactly identity before fitting.
         g = torch.Generator().manual_seed(0)
-        a = torch.randn(d_model, rank, generator=g) * 1e-3
+        a = torch.randn(d_model, rank, generator=g) / math.sqrt(d_model)
         self.A = nn.Parameter(a)
         self.B = nn.Parameter(torch.zeros(rank, d_model))
 

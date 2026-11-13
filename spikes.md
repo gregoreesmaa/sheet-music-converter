@@ -170,6 +170,31 @@ pitch-grounding signal than the robustness they buy — same family
 as S6/S7 (recognition errors, not solved by perturbation). No
 promotion; augmentation flags stay default-off.
 
+## S9 — Test-time per-strip adapter (no retrain)
+Shortlist #11. Rank-8 low-rank residual map on the encoder memory,
+fit unsupervised per strip (greedy pseudo-targets → entropy steps,
+trunk+decoder frozen). PASS: photo F1 +0.02 over no-adapter on the
+same ckpt at ≤25 ms/strip overhead. Else drop.
+**Outcome 2026-11-13: DROP (missed bar, over budget).** TDD
+(`tt_adapter.StripAdapter` identity-at-init/deterministic/isolated;
+`adapt_strip` entropy fit; `beam_search(adapt_steps/adapt_lr/
+adapt_rank)`, threaded through measure_decode wrappers +
+eval `--adapt-steps/--adapt-lr`; test_s9_adapter 9/9, suite
+223/223; committed ef27e29). Probe caught a real dead-init bug:
+LoRA-scale A (1e-3) made lr=0.1 a bitwise no-op (identical sha);
+unit-gain A (1/sqrt(d)) makes steps=2 move decodes. 5-piece pilot
+(ckpt-100000): s0 0.314 → s1 0.318 → s2 0.329 → s3 0.331
+(monotone). Full gate probe_report_hybrid_t32_S9.json (steps=3)
+vs 100k baseline: photo F1 0.355 vs 0.352 (+0.004, bar +0.02),
+photo fixes 153 vs 144 (+6%), degraded sys-F1 0.498 vs 0.515,
+clean mean 0.549 vs 0.539 (+0.011), page fixes 269.5 vs 281.0
+(−4%). Pilot gain didn't transfer (subset noise). Overhead
+~+1 s/strip measured (greedy pseudo + K forwards/backwards) vs
+25 ms budget — 40× over. Lesson: unsupervised entropy on weak
+pseudo-targets sharpens the wrong transcripts as often as the
+right ones; per-strip fitting without a trust signal can't buy
+photo F1. No promotion; flags default off.
+
 ## Provable queue (re-ranked 2026-11-12: provability over cheapness)
 
 S1–S6 sequenced by falsification cost and all DROPPED. The remaining
