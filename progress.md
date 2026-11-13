@@ -1560,6 +1560,12 @@ All numbers below are measured on disk, never projected.
   60 steps p=1.0 clean (`aug` every step, TER 0.1986). Launching
   D:/tmp/t32s8 (specaug) then D:/tmp/t32s8base (baseline), 10k
   steps each from ckpt-100000.
+- **S8 runs (2026-11-13).** t32s8 specaug finished 10000/10000
+  (ckpt-10000.pt, train-eval TER 0.2103 vs S7b 0.1916 — train-eval
+  only, not the gate). Baseline t32s8base launched from
+  ckpt-100000, same 10k-step runbook, no aug (step 1 loss 0.5092,
+  no `aug` marker as expected). Gate-eval both when baseline
+  finishes (GPU sequencing: no eval during training).
 - **Re-rank (2026-11-12, user call): provability over cheapness.**
   S1–S6 optimized falsification cost and all dropped. Queue now:
   S7 (running, relaunched 10k steps as D:/tmp/t32s7b after rate
