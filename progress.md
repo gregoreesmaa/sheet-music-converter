@@ -1716,6 +1716,18 @@ All numbers below are measured on disk, never projected.
   confusion) and 1 real gap (uniform images need a contrast guard).
   Slice 2 (TPS refine from staff tables) builds on this frame;
   real-photo validation waits on the one-phone captures.
+- **S16 aligner slice 3 DONE TDD (2026-11-14, 2/2 + 283/283 green
+  exit 0).** `tps_warp_image` (output-grid remap) +
+  `refine_with_staff` (per-staff curve sampling, ONE TPS, reverse-fit
+  for rendering). Validated end-to-end: curl-warped page +
+  perfectly-detected staff curves -> 5 straight staff rows at
+  canonical positions (peak detector), identity warp <1.0 mean diff.
+  Caught+fixed 2 real bugs: (1) rendering used the FORWARD map
+  instead of the inverse (7→5 lines but wrong rows; the point test
+  passed because it never rendered); (2) test used page rows instead
+  of image rows (+40 desk margin). Aligner core complete: quad +
+  homography + TPS refine; remaining = staff-curve detection on real
+  photos + sidecar plumbing when captures land.
 - **S16 aligner slice 2 DONE TDD (2026-11-14, 4/4 + 281/281 green
   exit 0).** `tps_fit` (regularized least-squares TPS solve, U(r) =
   r^2 log r, lstsq for robustness) + `tps_apply` in `s16_align.py`.

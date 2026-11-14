@@ -14,7 +14,8 @@ import cv2
 import numpy as np
 
 __all__ = ['find_page_quad', 'warp_to_frame', 'order_points',
-           'tps_fit', 'tps_apply']
+           'tps_fit', 'tps_apply', 'tps_warp_image',
+           'refine_with_staff']
 
 
 def _tps_kernel(r):
@@ -61,6 +62,54 @@ def tps_apply(tps, pts):
     k = _tps_kernel(dist)
     lin = np.hstack([np.ones((pts.shape[0], 1)), pts])
     return k @ w + lin @ a
+
+
+def tps_warp_image(img, tps, out_wh):
+    """Remap ``img`` through a fitted TPS to ``(w, h)`` output.
+
+    Evaluates the TPS on the regular output grid (output pixel ->
+    source coordinate) and resamples with bilinear interpolation.
+    Grayscale or BGR; out-of-frame samples replicate the edge.
+    """
+    w, h = out_wh
+    yy, xx = np.mgrid[0:h, 0:w].astype(np.float64)
+    grid = np.stack([xx.ravel(), yy.ravel()], axis=1)
+    src = tps_apply(tps, grid).reshape(h, w, 2)
+    return cv2.remap(img, src[:, :, 0].astype(np.float32),
+                     src[:, :, 1].astype(np.float32),
+                     cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)
+
+
+def refine_with_staff(img, staves, n_per_line=16, lam=1.0):
+    """TPS-refine a page frame against staff-line control points.
+
+    ``staves`` is ``[(curves, rows), ...]``: per staff, ``curves`` is
+    the 5 detected staff-line polylines (``[N, 2]`` arrays in this
+    image's coordinates) and ``rows`` the 5 canonical straight-row
+    targets (production: ``rectify.canon_y`` values for that staff).
+    Control points sample each curve uniformly in x (``n_per_line``
+    points). Rendering needs the reverse map (output pixel -> warped
+    source pixel), so the TPS is fit FROM the canonical grid TO the
+    warped curves and evaluated on the regular output grid; the whole
+    image follows. Returns the dewarped image (same shape).
+    """
+    src, dst = [], []
+    for curves, rows in staves:
+        if len(curves) != 5 or len(rows) != 5:
+            raise ValueError('need 5 curves + 5 canonical rows per staff')
+        for curve, row in zip(curves, rows):
+            c = np.asarray(curve, dtype=np.float64)
+            xs = np.linspace(c[:, 0].min(), c[:, 0].max(), n_per_line)
+            ys = np.interp(xs, c[:, 0], c[:, 1])
+            # photo coords (warped frame) ...
+            src.append(np.stack([xs, ys], axis=1))
+            # ... corresponding canonical grid coords.
+            dst.append(np.stack([xs, np.full_like(xs, float(row))],
+                                axis=1))
+    # Reverse fit: canonical output pixel -> warped source pixel.
+    tps = tps_fit(np.vstack(dst), np.vstack(src), lam=lam)
+    h, w = img.shape[:2]
+    return tps_warp_image(img, tps, (w, h))
 
 
 def order_points(quad):
