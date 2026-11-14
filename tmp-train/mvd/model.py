@@ -362,6 +362,34 @@ def default_ilme_ids(eos_id):
 MODIFIER_IDS = frozenset(data.VOCAB.index(t) for t in ILME_MODIFIERS
                          if t in data.VOCAB)
 
+#: Voice-token ids (`voice-1` .. `voice-12`): each starts a new staff
+#: system whose x-coordinates restart at the left margin.
+VOICE_IDS = frozenset(data.VOCAB.index(t) for t in data.VOCAB
+                      if t.startswith('voice-'))
+
+
+def coord_monotonic_penalty(xc, tgt, voice_ids, pad_id, margin=0.0):
+    """Mean backward-jump penalty on x-centroids (S13c).
+
+    ``xc`` is ``[B, T]`` normalized (``[0, 1]``) cross-attention
+    x-centroids, one per target position; ``tgt`` is ``[B, T]`` token
+    ids. Music reads left-to-right within a voice, so a centroid that
+    moves left is attention drift (the SER insertion failure mode).
+    Voice tokens reset the segment (new staff, x restarts); ``pad_id``
+    positions never form pairs. Penalty per valid adjacent pair is
+    ``relu(prev - cur + margin)``, averaged over valid pairs (0 when
+    there are none). Pure function; no RNG.
+    """
+    vid = torch.tensor(sorted(voice_ids), device=tgt.device)
+    is_voice = torch.isin(tgt, vid)
+    valid = (tgt != pad_id) & ~is_voice
+    seg = torch.cumsum(is_voice.long(), dim=1)
+    prev_ok = valid[:, :-1] & valid[:, 1:] & (seg[:, :-1] == seg[:, 1:])
+    if not bool(prev_ok.any()):
+        return xc.new_zeros(())
+    drop = torch.relu(xc[:, :-1] - xc[:, 1:] + margin)
+    return (drop * prev_ok.to(drop.dtype)).sum() / prev_ok.sum()
+
 
 def apply_ilme(logp, ilm_logp, lam, ids):
     """Subtract ``lam * log P_ILM`` on restricted ids (spike S2).
@@ -391,6 +419,42 @@ def _beam_rank_key(score, closed, hist, eos_id):
     """
     return (float(score),
             1 if (closed and _beam_ends_at_bar(hist, eos_id)) else 0)
+
+
+def _cross_weights(attn, q, mem, key_padding_mask=None):
+    """Head-averaged cross-attention weights from a decoder layer.
+
+    ``q`` is the layer's cross-attention input (post-``norm2``)
+    ``[B, T, E]``; ``mem`` is the encoder memory ``[B, S, E]``.
+    Recomputes standard scaled dot-product weights with the layer's
+    own ``in_proj`` parameters (torch hardcodes ``need_weights=False``
+    in ``TransformerDecoderLayer``, so this is the only way to observe
+    them). Only the default ``qkv_same_embed_dim`` layout without
+    ``bias_k``/``bias_v``/``add_zero_attn`` is supported — anything
+    else fails loud.
+    """
+    if (not attn._qkv_same_embed_dim or attn.bias_k is not None
+            or attn.bias_v is not None or attn.add_zero_attn):
+        raise ValueError('unsupported MultiheadAttention layout for '
+                         'weight recovery')
+    e, nh = attn.embed_dim, attn.num_heads
+    dh = e // nh
+    b, t, _ = q.shape
+    s = mem.shape[1]
+    w_q, w_k, _ = attn.in_proj_weight.chunk(3, dim=0)
+    if attn.in_proj_bias is not None:
+        b_q, b_k, _ = attn.in_proj_bias.chunk(3, dim=0)
+    else:
+        b_q = b_k = torch.zeros(e, device=q.device, dtype=q.dtype)
+    qq = (q.float() @ w_q.t().float()
+          + b_q.float()).view(b, t, nh, dh).transpose(1, 2)
+    kk = (mem.float() @ w_k.t().float()
+          + b_k.float()).view(b, s, nh, dh).transpose(1, 2)
+    scores = qq @ kk.transpose(-2, -1) / math.sqrt(dh)
+    if key_padding_mask is not None:
+        scores = scores.masked_fill(
+            key_padding_mask[:, None, None, :], float('-inf'))
+    return scores.softmax(dim=-1).mean(dim=1)  # [B, T, S]
 
 
 class MvdNet(nn.Module):
@@ -580,6 +644,52 @@ class MvdNet(nn.Module):
         channels, 11 in hybrid mode).
         """
         return self.aux_head(self.encoder(images))
+
+    def x_centroids(self, images, tgt, mem_mask=None, layer=-1):
+        """S13c: ``[B, T]`` normalized cross-attention x-centroids.
+
+        Runs the teacher-forced decoder pass (BOS-shifted ``tgt``, same
+        alignment as :meth:`loss`) and returns, per target position,
+        the head-averaged top-layer cross-attention centroid over
+        memory columns in ``[0, 1]``. Weights are recomputed from the
+        top layer's own parameters (torch hardcodes
+        ``need_weights=False`` in decoder layers, so hooks can never
+        observe them); masked columns carry no mass. The query tap is
+        a temporary hook, removed before return.
+        """
+        _, _, h_in, w_in = images.shape
+        if not self.anisotropic:
+            h_mem, w_mem = h_in // 32, w_in // 32
+        elif self.stride == '4x8':
+            h_mem, w_mem = h_in // 4, w_in // 8
+        else:
+            h_mem, w_mem = h_in // 8, w_in // 16
+        mem = self.encode(images, mem_mask)
+        assert mem.shape[1] == h_mem * w_mem, (mem.shape, h_mem, w_mem)
+        held = {}
+
+        def hook(mod, inp, out):
+            held['q'] = out.detach().float()
+
+        top = self.decoder.layers[layer]
+        handle = top.norm2.register_forward_hook(hook)
+        try:
+            bos = torch.full_like(tgt[:, :1], self.bos_id)
+            inp = torch.cat([bos, tgt[:, :-1]], dim=1)
+            n = inp.shape[1]
+            emb = self.tok_emb(inp) + _sinusoidal_1d(
+                n, self.d_model, inp.device)[None]
+            mask = nn.Transformer.generate_square_subsequent_mask(
+                n, device=inp.device)
+            self.decoder(emb, mem, tgt_mask=mask,
+                         memory_key_padding_mask=mem_mask)
+        finally:
+            handle.remove()
+        w = _cross_weights(top.multihead_attn, held['q'], mem.float(),
+                           key_padding_mask=mem_mask)
+        b, t, _ = w.shape
+        xs = (torch.arange(w_mem, device=w.device).float() + 0.5) / w_mem
+        return (w.reshape(b, t, h_mem, w_mem) * xs).sum(dim=(2, 3))
 
     def forward(self, images, tgt_in, mem_mask=None, augment=None):
         """Logits [B, T, V], one per input position (causal).

@@ -1752,3 +1752,23 @@ All numbers below are measured on disk, never projected.
   no clean dose trend on 2 strips. RUNBOOK: S13 starts aux-weight 0.3,
   heat-dropout 0, tune by the 15k gate. QUEUED: (c) coordinate
   supervision, then from-scratch bundled retrain (needs S16 captures).
+- **S13c x-coordinate supervision DONE TDD (2026-11-14, 9/9 + 258/258
+  green exit 0).** `model.py`: `VOICE_IDS`, `coord_monotonic_penalty`
+  (voice-reset per-segment backward-jump mean, PAD excluded, margin),
+  `MvdNet.x_centroids` (head-averaged top-layer cross-attention x
+  centroid via hooked post-norm2 queries + `_cross_weights`
+  recomputation) + `--coord-weight/--coord-every` flags/keys/loop
+  wiring. Proven en route: torch hardcodes `need_weights=False` in
+  decoder layers (read 2.14 source) so hooks can NEVER observe
+  weights — recomputation from the layer's own in_proj is the only
+  route; also caught+fixed a class-splitting misplacement that hid
+  `forward/loss/greedy/...` as nested defs (AST-verified restore).
+  Smoke `D:/tmp/s13coord-smoke` (E6 mirror + coord 1.0, 4x8): loss
+  5.86->0.48, TER 0.732->0.0039 (bar PASS, ties baseline), blank_diff
+  0.03->0.40 (bar MISS), coord 0.0018->0.0007 live throughout, tf 1.0
+  all classes. Reading: penalty is ~0 under diffuse attention
+  (uniform centroids are trivially monotone) and bites only on sharp
+  backward jumps — a long-run drift guardrail, not a sprint
+  accelerator. RUNBOOK: coord-weight 1.0 (TER-neutral), tune at 15k.
+  S13 bundle code-complete (a+b+c); from-scratch retrain waits on
+  S16 captures.

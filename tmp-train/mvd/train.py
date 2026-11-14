@@ -123,7 +123,8 @@ META_KEYS = ('vocab', 'pages', 'height', 'lr', 'seed', 'exclude',
              'warmup', 'cosine', 'sample_p', 'pages_file', 'batch_size',
              'pretrained', 'no_degraded', 'tok_weight', 'tok_dropout',
              'extra_chans', 'hybrid_cache', 'heat_pt', 'stride',
-             'aux_weight', 'aux_every', 'heat_dropout')
+             'aux_weight', 'aux_every', 'heat_dropout',
+             'coord_weight', 'coord_every')
 
 # Exact fingerprint enforced on --resume (T0.2): every key here must
 # match meta.json, else the run is refused with a pointer to
@@ -133,7 +134,8 @@ RESUME_KEYS = ('vocab', 'pages', 'height', 'lr', 'seed', 'exclude',
                'cosine', 'sample_p', 'batch_size', 'pretrained',
                'no_degraded', 'tok_weight', 'tok_dropout', 'extra_chans',
                'hybrid_cache', 'heat_pt', 'stride', 'aux_weight',
-               'aux_every', 'heat_dropout', 'margin_weight',
+               'aux_every', 'heat_dropout', 'coord_weight', 'coord_every',
+               'margin_weight',
                'margin_siblings', 'margin', 'margin_every',
                'mwer_weight', 'mwer_beams', 'mwer_every',
                'mwer_maxlen', 'action_weight', 'action_every',
@@ -297,6 +299,8 @@ def build_meta(args, pairs):
         'aux_weight': getattr(args, 'aux_weight', 0.0),
         'aux_every': getattr(args, 'aux_every', 1),
         'heat_dropout': getattr(args, 'heat_dropout', 0.0),
+        'coord_weight': getattr(args, 'coord_weight', 0.0),
+        'coord_every': getattr(args, 'coord_every', 1),
         'hybrid_cache': getattr(args, 'hybrid_cache', None),
         'heat_pt': getattr(args, 'heat_pt', None),
         'handink': getattr(args, 'handink', False),
@@ -1339,6 +1343,15 @@ def main():
                          'trunk from HeatNet/RowNet failures). 0.0 keeps '
                          'the legacy path bitwise identical. Recorded in '
                          'meta.json and enforced on --resume.')
+    ap.add_argument('--coord-weight', type=float, default=0.0,
+                    help='S13c: cross-attention x-monotonicity weight '
+                         '(penalizes backward reading jumps per voice '
+                         'segment; voice tokens reset). 0.0 keeps the '
+                         'legacy path bitwise identical. Recorded in '
+                         'meta.json and enforced on --resume.')
+    ap.add_argument('--coord-every', type=int, default=1,
+                    help='S13c: coordinate-term cadence (every Nth step). '
+                         'Recorded in meta.json and enforced on --resume.')
     ap.add_argument('--hybrid-cache', default=None,
                     help='hybrid rectified-training mode (T2.4): path to '
                          'hybrid_staff.jsonl. Training pairs are filtered '
@@ -1650,6 +1663,17 @@ def main():
                 else:
                     auxterm = abce.mean()
                 loss = loss + args.aux_weight * auxterm / K
+            cterm = None
+            if args.coord_weight > 0 and step % max(
+                    1, args.coord_every) == 0:
+                # S13c: monotonic-reading supervision. One extra
+                # teacher-forced decoder pass (grad-carrying, like
+                # sample-p's 2x cost); the batch CE above is untouched.
+                # Voice tokens reset segments; PAD never forms pairs.
+                xc = net.x_centroids(imgs, tgt, key_mask)
+                cterm = model.coord_monotonic_penalty(
+                    xc, tgt, model.VOICE_IDS, net.pad_id)
+                loss = loss + args.coord_weight * cterm / K
         scaler.scale(loss).backward()
         pending += 1
         if pending >= K:
@@ -1666,6 +1690,8 @@ def main():
                 msg += ' act %.4f' % float(aterm.item())
             if auxterm is not None:
                 msg += ' aux %.4f' % float(auxterm.item())
+            if cterm is not None:
+                msg += ' coord %.4f' % float(cterm.item())
             if aug is not None:
                 msg += ' aug'
             print(msg, flush=True)
