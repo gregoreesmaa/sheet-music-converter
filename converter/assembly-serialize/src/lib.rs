@@ -24,6 +24,7 @@ use serde::{Deserialize, Serialize};
 
 pub mod bekern;
 pub mod decode;
+pub mod lattice;
 pub mod musicxml_import;
 
 // ---------------------------------------------------------------------------

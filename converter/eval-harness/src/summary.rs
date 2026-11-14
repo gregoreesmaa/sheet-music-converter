@@ -115,6 +115,10 @@ pub struct PieceRow {
     pub omr_ned: Option<f64>,
     pub reference_sha256: Option<String>,
     pub hypothesis_sha256: Option<String>,
+    /// Measure-atomic correction gestures from the `fixes-estimate`
+    /// subcommand (`None` until a lattice is scored for this piece).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fixes_estimate: Option<usize>,
 }
 
 /// Full suite summary.
@@ -238,6 +242,7 @@ pub fn summarize(manifest: &Manifest) -> Result<SuiteSummary, String> {
                 omr_ned: Some(p.omr_ned.unwrap_or(NED_MISSING)),
                 reference_sha256: p.reference_sha256.clone(),
                 hypothesis_sha256: p.hypothesis_sha256.clone(),
+                fixes_estimate: None,
             });
             continue;
         }
@@ -253,6 +258,7 @@ pub fn summarize(manifest: &Manifest) -> Result<SuiteSummary, String> {
                 omr_ned: Some(p.omr_ned.unwrap_or(NED_MISSING)),
                 reference_sha256: p.reference_sha256.clone(),
                 hypothesis_sha256: p.hypothesis_sha256.clone(),
+                fixes_estimate: None,
             });
             continue;
         }
@@ -274,6 +280,7 @@ pub fn summarize(manifest: &Manifest) -> Result<SuiteSummary, String> {
                 omr_ned: None,
                 reference_sha256: p.reference_sha256.clone().or(v.reference_sha256),
                 hypothesis_sha256: p.hypothesis_sha256.clone().or(v.hypothesis_sha256),
+                fixes_estimate: None,
             });
             continue;
         }
@@ -287,6 +294,7 @@ pub fn summarize(manifest: &Manifest) -> Result<SuiteSummary, String> {
             omr_ned: p.omr_ned.or(v.omr_ned),
             reference_sha256: p.reference_sha256.clone().or(v.reference_sha256),
             hypothesis_sha256: p.hypothesis_sha256.clone().or(v.hypothesis_sha256),
+            fixes_estimate: None,
         });
     }
 

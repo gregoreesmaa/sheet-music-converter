@@ -8,6 +8,7 @@ use std::process::ExitCode;
 use assembly_serialize::{
     bekern::to_bekern,
     decode::{decode_bekern, decode_bekern_unmerged},
+    lattice::{rank_measures, read_lattice},
     example_input, has_errors,
     musicxml_import::{
         bekern_events, page_breaks, score_input_from_musicxml, score_inputs_by_page,
@@ -113,6 +114,10 @@ struct PackArgs {
     /// Output file stem (default: derived from the score title).
     #[arg(long)]
     stem: Option<String>,
+    /// Optional producer lattice file; validated and copied to
+    /// `<out>/<stem>_lattice.json`, ranked for review.
+    #[arg(long)]
+    lattice_in: Option<PathBuf>,
 }
 
 #[derive(Args, Debug)]
@@ -200,6 +205,10 @@ struct Bekern2MusicxmlArgs {
     /// Output file stem (default: input file stem, minus a trailing `-bekern`).
     #[arg(long)]
     stem: Option<String>,
+    /// Optional producer lattice file; validated and copied to
+    /// `<out>/<stem>_lattice.json`, ranked for review.
+    #[arg(long)]
+    lattice_in: Option<PathBuf>,
 }
 
 #[derive(Args, Debug)]
@@ -371,7 +380,32 @@ fn cmd_pack(a: &PackArgs) -> Result<(), Err> {
     let (score, mut losses) =
         parse_score(&input).map_err(|e| format!("{}: {e}", a.input.display()))?;
     let stem = a.stem.clone().unwrap_or_else(|| score_stem(&score.title));
-    write_pack_outputs(&score, &mut losses, &input, &stem, &a.out)
+    write_pack_outputs(&score, &mut losses, &input, &stem, &a.out)?;
+    write_lattice_sidecar(a.lattice_in.as_deref(), &stem, &a.out)
+}
+
+/// Validate an optional producer lattice file and copy it, ranked for
+/// review, to `<out>/<stem>_lattice.json`. `None` is a no-op so
+/// lattice-free runs are byte-identical to before.
+fn write_lattice_sidecar(
+    lattice_in: Option<&Path>,
+    stem: &str,
+    out: &Path,
+) -> Result<(), Err> {
+    let Some(path) = lattice_in else {
+        return Ok(());
+    };
+    let doc = read_lattice(path).map_err(|e| format!("lattice: {e}"))?;
+    let ranked = rank_measures(&doc);
+    let text = serde_json::to_string_pretty(&ranked)
+        .map_err(|e| format!("lattice serialize: {e}"))?;
+    write_file(&out.join(format!("{stem}_lattice.json")), text.as_bytes())?;
+    println!(
+        "wrote {stem}_lattice.json ({} measures, top rank score {:.3})",
+        ranked.len(),
+        ranked.first().map_or(0.0, |r| r.rank_score)
+    );
+    Ok(())
 }
 
 /// Default stem for `bekern2musicxml`: the input file stem, minus a
@@ -397,7 +431,8 @@ fn cmd_bekern2musicxml(a: &Bekern2MusicxmlArgs) -> Result<(), Err> {
         .stem
         .clone()
         .unwrap_or_else(|| bekern_default_stem(&a.input));
-    write_pack_outputs(&score, &mut losses, &input, &stem, &a.out)
+    write_pack_outputs(&score, &mut losses, &input, &stem, &a.out)?;
+    write_lattice_sidecar(a.lattice_in.as_deref(), &stem, &a.out)
 }
 
 fn cmd_ser(a: &SerArgs) -> Result<(), Err> {
@@ -707,6 +742,7 @@ mod cli_tests {
             input: input.clone(),
             out: out.clone(),
             stem,
+            lattice_in: None,
         })
         .expect("bekern2musicxml succeeds");
         (dir, out)
@@ -816,6 +852,7 @@ mod cli_tests {
             input: bekern.clone(),
             out: hyp_out.clone(),
             stem: Some("page".to_string()),
+            lattice_in: None,
         })
         .expect("bekern2musicxml succeeds");
 
@@ -831,6 +868,7 @@ mod cli_tests {
             input: notes_path,
             out: ref_out.clone(),
             stem: Some("page".to_string()),
+            lattice_in: None,
         })
         .expect("pack succeeds");
 
@@ -850,11 +888,74 @@ mod cli_tests {
             input: input.clone(),
             out: dir.join("out"),
             stem: None,
+            lattice_in: None,
         })
         .expect_err("truncated stream must fail");
         assert!(
             err.to_string().contains(&input.display().to_string()),
             "error names the input file: {err}"
         );
+    }
+
+    #[test]
+    fn bekern2musicxml_lattice_sidecar_ranked() {
+        let dir = scratch_dir("lattice");
+        let input = dir.join("page-bekern.txt");
+        fs::write(&input, FIXTURE).expect("fixture");
+        let lat = dir.join("in-lattice.json");
+        // Deliberately worst-first: rank must reorder uncertain first.
+        fs::write(
+            &lat,
+            r#"{"stem": "page",
+                "measures": [
+                  {"measure": 1, "confidence": 0.97, "cluster_size": 12,
+                   "candidates": ["voice-1 half E 4 bar", "voice-1 half E 4 bar"]},
+                  {"measure": 0, "confidence": 0.42, "cluster_size": 14,
+                   "bbox": [0.0, 0.0, 100.0, 50.0],
+                   "candidates": ["voice-1 quarter C 4 bar", "voice-1 quarter D 4 bar"]}]}"#,
+        )
+        .expect("lattice fixture");
+        let out = dir.join("out");
+        cmd_bekern2musicxml(&Bekern2MusicxmlArgs {
+            input: input.clone(),
+            out: out.clone(),
+            stem: Some("page".to_string()),
+            lattice_in: Some(lat),
+        })
+        .expect("bekern2musicxml with lattice succeeds");
+        let text =
+            fs::read_to_string(out.join("page_lattice.json")).expect("sidecar written");
+        let rows: Vec<serde_json::Value> = serde_json::from_str(&text).expect("sidecar parses");
+        assert_eq!(rows.len(), 2);
+        // 14 * (1 - 0.42) = 8.12 outranks 12 * (1 - 0.97) = 0.36.
+        assert_eq!(rows[0]["measure"], 0);
+        assert_eq!(rows[0]["rank"], 1);
+        assert!((rows[0]["rank_score"].as_f64().unwrap() - 8.12).abs() < 1e-9);
+        assert_eq!(rows[1]["measure"], 1);
+        assert_eq!(rows[1]["rank"], 2);
+    }
+
+    #[test]
+    fn bekern2musicxml_bad_lattice_errors() {
+        let dir = scratch_dir("lattice-bad");
+        let input = dir.join("page-bekern.txt");
+        fs::write(&input, FIXTURE).expect("fixture");
+        let lat = dir.join("bad-lattice.json");
+        fs::write(
+            &lat,
+            r#"{"stem": "page",
+                "measures": [
+                  {"measure": 0, "confidence": 2.0, "cluster_size": 3,
+                   "candidates": ["a", "b"]}]}"#,
+        )
+        .expect("bad lattice fixture");
+        let err = cmd_bekern2musicxml(&Bekern2MusicxmlArgs {
+            input: input.clone(),
+            out: dir.join("out"),
+            stem: Some("page".to_string()),
+            lattice_in: Some(lat),
+        })
+        .expect_err("bad lattice must fail");
+        assert!(err.to_string().contains("confidence"), "names the violation: {err}");
     }
 }

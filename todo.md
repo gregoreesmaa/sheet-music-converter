@@ -91,8 +91,8 @@ Spec file: **[`todo/phase-4-verifier-packaging.md`](todo/phase-4-verifier-packag
 
 - [ ] **T4.1 — Build Closed-Loop Visual Measure Verifier (`tmp-train/mvd/verify_measures.py`)** ([spec](todo/phase-4-verifier-packaging.md#task-t41--build-closed-loop-visual-measure-verifier-tmp-trainmvdverify_measurespy))
   - Cross-check predicted measure notes against rectified `HeatNet` notehead peaks at test time and re-decode discrepant measures with visual-prior `beam=5`.
-- [ ] **T4.2 — Add Measure-Atomic Confidence & Top-2 Measure Lattice Sidecar to `converter/assembly-serialize`** ([spec](todo/phase-4-verifier-packaging.md#task-t42--add-measure-atomic-confidence--top-2-measure-lattice-sidecar-to-converterassembly-serialize))
-  - Emit `<stem>_lattice.json` with per-measure confidence + top-2 measure alternatives and add measure-atomic gesture scoring to `eval-harness`.
+- [x] **T4.2 — Add Measure-Atomic Confidence & Top-2 Measure Lattice Sidecar to `converter/assembly-serialize`** ([spec](todo/phase-4-verifier-packaging.md#task-t42--add-measure-atomic-confidence--top-2-measure-lattice-sidecar-to-converterassembly-serialize))
+  - DONE 2026-11-14: `--lattice-in` on `bekern2musicxml` + `pack`, `fixes-estimate` subcommand + report field; cargo 71+8 / 46 green; e2e total=1 per=[0,1] on disk.
 - [ ] **T4.3 — Export ONNX Pipeline, Wire `converter/pipeline-orchestrator`, and Pass Gate 6 (`>=0.995` F1, `<0.02` OMR-NED)** ([spec](todo/phase-4-verifier-packaging.md#task-t43--export-onnx-pipeline-wire-converterpipeline-orchestrator-and-pass-gate-6-0995-f1-002-omr-ned))
   - Fix `layout-staff` ↔ `symbol-detect` JSON schema, replace `SplitMix64` placeholders in `converter/pipeline-orchestrator`, and pass **Gate 6** (`strict-F1 >= 0.995`, `OMR-NED < 0.02`, median `<= 2` fixes/page, `<= 2.0 s/page`).
 

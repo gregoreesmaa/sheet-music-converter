@@ -178,6 +178,7 @@ mod tests {
             beat_type: 4,
             key_fifths: 0,
             parts: Vec::new(),
+            measure_attrs: Vec::new(),
         }
     }
 

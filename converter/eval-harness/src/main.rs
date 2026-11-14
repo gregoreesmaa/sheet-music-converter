@@ -12,6 +12,7 @@ use clap::{Args, Parser, Subcommand};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+mod fixes;
 mod staffmap;
 mod strict;
 mod strict_xml;
@@ -41,6 +42,11 @@ enum Cmd {
     /// Aggregate per-piece reports into a suite summary (mean + median +
     /// usable-output rate, strict-F1 and OMR-NED side by side).
     SuiteSummary(SuiteSummaryArgs),
+    /// Measure-atomic correction gestures for a ground-truth piece
+    /// against its top-2 review lattice (0 = top-1 exact, 1 = accept
+    /// candidate #2, else note-level token edits).
+    #[command(name = "fixes-estimate")]
+    FixesEstimate(FixesEstimateArgs),
 }
 
 #[derive(Args, Debug)]
@@ -104,6 +110,20 @@ struct SuiteSummaryArgs {
     /// Where to write the JSON suite summary.
     #[arg(long)]
     out: Option<PathBuf>,
+}
+
+#[derive(Args, Debug)]
+struct FixesEstimateArgs {
+    /// Producer lattice file (`<stem>_lattice.json`).
+    #[arg(long)]
+    lattice: PathBuf,
+    /// Ground-truth bekern token file (whitespace-separated, one page;
+    /// measures split on `bar` / `bar-*` tokens).
+    #[arg(long)]
+    ground_truth: PathBuf,
+    /// Where to write the JSON estimate report (stdout if omitted).
+    #[arg(long)]
+    report: Option<PathBuf>,
 }
 
 #[derive(Args, Debug)]
@@ -340,6 +360,7 @@ fn run(cli: &Cli) -> Result<(), Err> {
         Cmd::Staffmap(a) => run_staffmap(a),
         Cmd::StrictXml(a) => run_strict_xml(a),
         Cmd::SuiteSummary(a) => run_suite_summary(a),
+        Cmd::FixesEstimate(a) => run_fixes_estimate(a),
     }
 }
 
@@ -538,6 +559,45 @@ fn run_staffmap(args: &StaffmapArgs) -> Result<(), Err> {
     let out = staffmap::convert_str(&text)?;
     write_file(&args.out, out.as_bytes())?;
     println!("wrote {}", args.out.display());
+    Ok(())
+}
+
+/// Split a bekern token stream into per-measure token strings.
+/// Measures are separated by `bar` / `bar-*` tokens; separators never
+/// appear inside a measure, and trailing tokens after the last bar
+/// form the final (possibly incomplete pickup) measure.
+fn split_bekern_measures(tokens: &str) -> Vec<String> {
+    let mut measures = vec![String::new()];
+    for tok in tokens.split_whitespace() {
+        if tok == "bar" || tok.starts_with("bar-") {
+            measures.push(String::new());
+        } else if let Some(cur) = measures.last_mut() {
+            if !cur.is_empty() {
+                cur.push(' ');
+            }
+            cur.push_str(tok);
+        }
+    }
+    measures.into_iter().filter(|m| !m.trim().is_empty()).collect()
+}
+
+fn run_fixes_estimate(args: &FixesEstimateArgs) -> Result<(), Err> {
+    let lat_text = fs::read_to_string(&args.lattice)
+        .map_err(|e| format!("read {}: {e}", args.lattice.display()))?;
+    let lattice: assembly_serialize::lattice::LatticeDoc =
+        serde_json::from_str(&lat_text)
+            .map_err(|e| format!("parse {}: {e}", args.lattice.display()))?;
+    let gt_text = fs::read_to_string(&args.ground_truth).map_err(|e| {
+        format!("read {}: {e}", args.ground_truth.display())
+    })?;
+    let gt_measures = split_bekern_measures(&gt_text);
+    let est = fixes::fixes_estimate(&gt_measures, &lattice)
+        .map_err(|e| format!("fixes-estimate: {e}"))?;
+    let report = serde_json::to_string_pretty(&est)?;
+    if let Some(p) = &args.report {
+        write_file(p, report.as_bytes())?;
+    }
+    println!("fixes-estimate total={} per_measure={:?}", est.total, est.per_measure);
     Ok(())
 }
 

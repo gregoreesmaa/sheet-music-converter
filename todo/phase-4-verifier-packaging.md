@@ -34,7 +34,7 @@ Catch the last ~2% of errors (dense chords, inner voices, ledger lines, accident
 
 ---
 
-## `[ ]` Task T4.2 — Add Measure-Atomic Confidence & Top-2 Measure Lattice Sidecar to `converter/assembly-serialize`
+## `[x]` Task T4.2 — Add Measure-Atomic Confidence & Top-2 Measure Lattice Sidecar to `converter/assembly-serialize` (DONE 2026-11-14: cargo 71+8 / 46 green; e2e total=1 per=[0,1])
 
 ### Objective
 Emit `<stem>_lattice.json` alongside `.musicxml` and `.mscz` in `bekern2musicxml` so any measure with residual uncertainty carries its pixel bounding box, confidence score, and top-2 alternative measure transcriptions for 1-click user review.

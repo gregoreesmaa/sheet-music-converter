@@ -1789,7 +1789,23 @@ All numbers below are measured on disk, never projected.
   peaks per measure) + flagged-measure re-decode; S17 verdict stays
   OPEN until a gate shows fixes/page movement.
 - **S17 slice 2 DONE TDD (2026-11-14, 4 spread tests + 273/273 green
-  exit 0).** `model.attention_spread` (normalized entropy) +
+  exit 0).**
+- **T4.2 lattice sidecar + fixes-estimate DONE (2026-11-14; cargo
+  suites 71+8 and 46 green, exit 0; binary e2e on disk).**
+  `assembly-serialize`: new `lattice.rs` (validate + rank
+  `cluster_size*(1-confidence)` + write `<stem>_lattice.json`) wired
+  as `--lattice-in` into `bekern2musicxml` AND `pack` via a shared
+  no-op-when-absent helper. `eval-harness`: new `fixes.rs`
+  (measure-atomic gestures: 0 top-1 exact / 1 accept-#2 / else token
+  edits, leading header runs stripped as carried context), new
+  `fixes-estimate` subcommand (GT bekern split on `bar`/`bar-*`),
+  `PieceRow.fixes_estimate` report field. Caught en route: a
+  pre-existing eval-harness compile break (`Score{}` missing the new
+  `measure_attrs` field in a test helper — verified on the pristine
+  tree, fixed minimally). E2E on fixture bekern: sidecar ranked
+  uncertain-first (8.12 > 0.09); fixes total=1 per=[0,1] (exact +
+  1-click accept). Queued: S17-slice-3 re-decode consumer of the
+  sidecar after the S13 retrain. `model.attention_spread` (normalized entropy) +
   `x_centroids(..., with_spread=True)` (legacy single-return default
   intact). Validated on the same 26 clean strips: pearson(spread,F1) =
   **+0.46** (low-F1 mean 0.776 vs 0.789) — the WRONG sign and a 0.013
