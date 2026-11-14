@@ -252,7 +252,12 @@ def main():
                        extra_chans=extra)
     state = torch.load(args.ckpt, map_location='cpu', weights_only=True)
     try:
-        net.load_state_dict(state)
+        # Compat loader (train.load_weights_compat): strict when shapes
+        # match, aux-fresh for pre-S13b ckpts, stem/vocab transplants
+        # otherwise. NOTE: a 4x8-stride ckpt in an 8x16 net still fails
+        # loud here -- eval-side --stride wiring lands with the S13
+        # gate eval, not this slice.
+        train.load_weights_compat(net, state)
     except RuntimeError as e:
         raise SystemExit(
             'ckpt %s incompatible with extra_chans=%d: %s'

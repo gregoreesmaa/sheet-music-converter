@@ -122,7 +122,8 @@ META_KEYS = ('vocab', 'pages', 'height', 'lr', 'seed', 'exclude',
              'shuffle', 'no_amp', 'accum', 'init_from', 'trunk_lr_mult',
              'warmup', 'cosine', 'sample_p', 'pages_file', 'batch_size',
              'pretrained', 'no_degraded', 'tok_weight', 'tok_dropout',
-             'extra_chans', 'hybrid_cache', 'heat_pt', 'stride')
+             'extra_chans', 'hybrid_cache', 'heat_pt', 'stride',
+             'aux_weight', 'aux_every', 'heat_dropout')
 
 # Exact fingerprint enforced on --resume (T0.2): every key here must
 # match meta.json, else the run is refused with a pointer to
@@ -131,7 +132,8 @@ RESUME_KEYS = ('vocab', 'pages', 'height', 'lr', 'seed', 'exclude',
                'shuffle', 'no_amp', 'accum', 'trunk_lr_mult', 'warmup',
                'cosine', 'sample_p', 'batch_size', 'pretrained',
                'no_degraded', 'tok_weight', 'tok_dropout', 'extra_chans',
-               'hybrid_cache', 'heat_pt', 'stride', 'margin_weight',
+               'hybrid_cache', 'heat_pt', 'stride', 'aux_weight',
+               'aux_every', 'heat_dropout', 'margin_weight',
                'margin_siblings', 'margin', 'margin_every',
                'mwer_weight', 'mwer_beams', 'mwer_every',
                'mwer_maxlen', 'action_weight', 'action_every',
@@ -292,6 +294,9 @@ def build_meta(args, pairs):
         'specaug_slope': getattr(args, 'specaug_slope', 0.02),
         'extra_chans': getattr(args, 'extra_chans', 0),
         'stride': getattr(args, 'stride', '8x16'),
+        'aux_weight': getattr(args, 'aux_weight', 0.0),
+        'aux_every': getattr(args, 'aux_every', 1),
+        'heat_dropout': getattr(args, 'heat_dropout', 0.0),
         'hybrid_cache': getattr(args, 'hybrid_cache', None),
         'heat_pt': getattr(args, 'heat_pt', None),
         'handink': getattr(args, 'handink', False),
@@ -851,6 +856,29 @@ def assemble_hybrid_batch(heat_net, rgb, gray, staff):
                       staff.to(rgb.device).float()], dim=1)
 
 
+def heat_channel_dropout(imgs, p):
+    """S13b: per-channel inverted dropout on the 8 hybrid-extra maps.
+
+    Drops whole channels ``[:, 3:, :, :]`` (frozen HeatNet 7-ch +
+    staff grid) with probability ``p`` each, rescaling kept channels
+    by ``1 / (1 - p)``; RGB ``[:, :3]`` is untouched. Forces the trunk
+    to read through missing keypoint channels (decoupling from
+    RowNet/HeatNet failures). ``p == 0`` returns ``imgs`` unchanged
+    (no RNG consumed, legacy path bitwise identical); ``p >= 1`` is
+    refused. Uses the global torch RNG (seeded once in ``main``), so
+    the step->batch map stays the only run-order input.
+    """
+    if p == 0.0:
+        return imgs
+    if not 0.0 < p < 1.0:
+        raise ValueError('heat dropout p must be in [0, 1), got %r' % p)
+    keep = (torch.rand(imgs.shape[0], imgs.shape[1] - 3, 1, 1,
+                       device=imgs.device, dtype=imgs.dtype) >= p)
+    out = imgs.clone()
+    out[:, 3:] = out[:, 3:] * keep.to(imgs.dtype) / (1.0 - p)
+    return out
+
+
 def _mem_width_aniso(w, stride='8x16'):
     """Encoder output width for input width ``w`` (v2 anisotropic trunk).
 
@@ -1054,6 +1082,20 @@ def load_weights_compat(net, state):
         return 'strict'
     except RuntimeError:
         pass
+    # S13b: pre-aux checkpoints carry every trunk/decoder tensor but no
+    # ``aux_head.*`` keys (the head is always fresh-init then). Any
+    # other diff falls through to the stem/vocab paths below, which
+    # re-raise the original error when nothing matches.
+    own = net.state_dict()
+    aux_keys = {k for k in own if k.startswith('aux_head.')}
+    if (aux_keys and not (aux_keys & set(state))
+            and all(k in state and tuple(state[k].shape) == tuple(own[k].shape)
+                    for k in own if k not in aux_keys)
+            and not (set(state) - set(own))):
+        topped = dict(state)
+        topped.update({k: own[k] for k in aux_keys})
+        net.load_state_dict(topped)
+        return 'strict+aux-fresh'
     stem_w, stem_b = 'encoder.0.0.weight', 'encoder.0.0.bias'
     emb_w, out_w, out_b = 'tok_emb.weight', 'out.weight', 'out.bias'
     own = net.state_dict()
@@ -1088,6 +1130,9 @@ def load_weights_compat(net, state):
         skip |= {stem_w, stem_b}
     if vocab_mismatch:
         skip |= {emb_w, out_w, out_b}
+    # S13b: pre-aux checkpoints in a stem/vocab transplant keep the
+    # fresh-init aux head (same rule as the strict+aux-fresh path).
+    skip |= ({k for k in own if k.startswith('aux_head.')} - set(state))
     with torch.no_grad():
         if stem_mismatch:
             stem = net.encoder[0][0]
@@ -1279,6 +1324,21 @@ def main():
                          'only stride/padding hyperparameters move, so '
                          'timm transfer arity is unchanged. Recorded in '
                          'meta.json and enforced on --resume.')
+    ap.add_argument('--aux-weight', type=float, default=0.0,
+                    help='S13b: dense ink/keypoint aux loss weight '
+                         '(distills the 8 hybrid-extra channels into a '
+                         '2-layer trunk head, every --aux-every steps). '
+                         'Requires --hybrid-cache. Recorded in meta.json '
+                         'and enforced on --resume.')
+    ap.add_argument('--aux-every', type=int, default=1,
+                    help='S13b: aux term cadence (every Nth step). '
+                         'Recorded in meta.json and enforced on --resume.')
+    ap.add_argument('--heat-dropout', type=float, default=0.0,
+                    help='S13b: per-channel inverted dropout probability '
+                         'on the 8 hybrid-extra input maps (decouples the '
+                         'trunk from HeatNet/RowNet failures). 0.0 keeps '
+                         'the legacy path bitwise identical. Recorded in '
+                         'meta.json and enforced on --resume.')
     ap.add_argument('--hybrid-cache', default=None,
                     help='hybrid rectified-training mode (T2.4): path to '
                          'hybrid_staff.jsonl. Training pairs are filtered '
@@ -1318,6 +1378,9 @@ def main():
               'degraded=%d without sidecars)'
               % (len(pairs), drop_clean, drop_deg))
         assert pairs, 'no training pairs with sidecars selected'
+    if args.aux_weight > 0 and not args.hybrid_cache:
+        sys.exit('refusing: --aux-weight needs --hybrid-cache (aux '
+                 'targets are the hybrid-extra channels)')
     if args.shuffle:
         random.Random(args.seed).shuffle(pairs)
     print('pairs:', len(pairs))
@@ -1473,6 +1536,11 @@ def main():
             imgs = assemble_hybrid_batch(
                 heat_net, rgb.to(device), grayb.to(device),
                 staffb.to(device))
+            # S13b: aux targets are the UNDROPPED extras (denoising:
+            # predict full keypoint maps from channel-dropped inputs).
+            aux_tgt = imgs[:, 3:].detach() if args.aux_weight > 0 else None
+            if args.heat_dropout > 0:
+                imgs = heat_channel_dropout(imgs, args.heat_dropout)
         if key_mask is not None:
             key_mask = key_mask.to(device)
         aug = None
@@ -1562,6 +1630,26 @@ def main():
                                               dim=1), key_mask)
                 aterm = expected_keystroke_risk(alogits, tgt, acost)
                 loss = loss + args.action_weight * aterm / K
+            auxterm = None
+            if args.aux_weight > 0 and step % max(
+                    1, args.aux_every) == 0:
+                # S13b: dense ink/keypoint distillation. One extra
+                # trunk encode (grad-carrying, like sample-p's 2x
+                # cost); the batch CE above is untouched. Targets are
+                # the undropped extras resized to the aux grid; padded
+                # columns/slot-masked rows carry no aux loss.
+                apred = net.aux_pred(imgs)
+                agres = torch.nn.functional.interpolate(
+                    aux_tgt, size=apred.shape[-2:], mode='area')
+                abce = torch.nn.functional.binary_cross_entropy_with_logits(
+                    apred, agres, reduction='none').mean(dim=1)
+                if key_mask is not None:
+                    avalid = (~key_mask).to(abce.dtype).reshape(abce.shape)
+                    auxterm = ((abce * avalid).sum()
+                               / avalid.sum().clamp_min(1.0))
+                else:
+                    auxterm = abce.mean()
+                loss = loss + args.aux_weight * auxterm / K
         scaler.scale(loss).backward()
         pending += 1
         if pending >= K:
@@ -1576,6 +1664,8 @@ def main():
                 msg += ' mwer %.4f' % float(wterm.item())
             if aterm is not None:
                 msg += ' act %.4f' % float(aterm.item())
+            if auxterm is not None:
+                msg += ' aux %.4f' % float(auxterm.item())
             if aug is not None:
                 msg += ' aug'
             print(msg, flush=True)

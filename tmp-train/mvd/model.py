@@ -443,6 +443,14 @@ class MvdNet(nn.Module):
                 self._apply_anisotropic_stride()
         self.proj = nn.Conv2d(768, d_model, 1)
         self.mem_norm = nn.LayerNorm(d_model)
+        # S13b dense auxiliary head: distills the 8 hybrid-extra
+        # channels (frozen HeatNet 7-ch probs + staff grid) from raw
+        # trunk features, giving dense per-cell gradients to early
+        # layers that sparse token CE never supplies. Always present
+        # (old ckpts load via the aux-fresh compat path); unused when
+        # the train loop passes no aux targets.
+        self.aux_head = nn.Sequential(
+            nn.Conv2d(768, 128, 1), nn.ReLU(), nn.Conv2d(128, 8, 1))
 
         layer = nn.TransformerDecoderLayer(
             d_model=d_model, nhead=heads, dim_feedforward=dim_ff,
@@ -561,6 +569,17 @@ class MvdNet(nn.Module):
         pos = _sinusoidal_2d(h, w, d, proj.device)
         seq = self.mem_norm(proj.permute(0, 2, 3, 1).reshape(b, h * w, d)) + pos.reshape(1, h * w, d)
         return seq
+
+    def aux_pred(self, images):
+        """S13b: ``[B, 8, h, w]`` dense keypoint/ink logits.
+
+        Two-layer 1x1 head on raw trunk features (pre-``proj``), so
+        gradients reach the earliest trunk blocks densely. Grid
+        follows the trunk stride (``H // 8`` rows at 8x16, ``H // 4``
+        at 4x8). Input is the full model input (``3 + extra_chans``
+        channels, 11 in hybrid mode).
+        """
+        return self.aux_head(self.encoder(images))
 
     def forward(self, images, tgt_in, mem_mask=None, augment=None):
         """Logits [B, T, V], one per input position (causal).

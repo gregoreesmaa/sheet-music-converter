@@ -1730,3 +1730,25 @@ All numbers below are measured on disk, never projected.
   QUEUED next in S13 bundle: (b) dense ink/keypoint aux loss + (c)
   cross-attention (x,y) coordinate supervision vs symboxes, then the
   from-scratch bundled retrain (needs S16 captures first).
+- **S13b dense aux + heat-dropout DONE TDD (2026-11-14, 9/9 + 249/249
+  green exit 0).** `model.py`: 2-layer 1x1 `aux_head` (768->128->8) +
+  `aux_pred` (stride-agnostic grid). `train.py`: `--aux-weight/--aux-
+  every/--heat-dropout` + META/RESUME/meta + loop wiring (aux targets
+  = undropped extras resized to aux grid, valid-cell masked BCE;
+  inverted per-channel heat dropout on inputs) + `heat_channel_dropout`
+  pure fn + `load_weights_compat` `strict+aux-fresh` path (+ combined
+  stem/vocab transplants) + `eval_sys_gate.py` via compat. Caught and
+  fixed 2 real bugs: (1) test RNG stream misaligned in the dropout
+  expectation (impl correct, fixed test); (2) my own `--aux-weight`
+  refusal edit SPLIT the `if args.hybrid_cache:` block, silently
+  disabling pair filtering — first aux smoke crashed on sidecar-less
+  `s1_d2` (reproduced in-process: filter keeps 6, drops 2; merged the
+  block back + added a live 2-step CLI regression test asserting the
+  filter lines + ` aux ` in output). Dose evidence (E6-hybrid mirror,
+  ds0001, 500 steps, 4x8): no-aux TER 0.0039/blank 0.621;
+  aux1.0 TER 0.0039/blank 0.490; aux1.0+drop0.3 TER 0.059/blank 0.461;
+  aux0.3 TER 0.047/blank 0.407. Machinery live (aux 0.69->0.39, stem
+  grads proven, memorization intact) but aux costs sprint grounding;
+  no clean dose trend on 2 strips. RUNBOOK: S13 starts aux-weight 0.3,
+  heat-dropout 0, tune by the 15k gate. QUEUED: (c) coordinate
+  supervision, then from-scratch bundled retrain (needs S16 captures).
