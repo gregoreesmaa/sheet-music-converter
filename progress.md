@@ -1705,6 +1705,17 @@ All numbers below are measured on disk, never projected.
   proves matched data is the lever — the hypothesis keeps its value.
   Adopted S16b screen-shoot (same bar +0.02, ~1% of the cost); if it
   fails, S16 is marked DROP per spike rules.**
+- **S16 aligner slice 1 DONE TDD (2026-11-14, 4/4 + 277/277 green
+  exit 0).** New `tmp-train/mvd/s16_align.py` (Otsu + largest-contour
+  quad detect with contrast/area fail-loud guards, ordered corners,
+  homography warp) + `test_s16_align.py` (synthetic desk scenes with
+  KNOWN perspective warps): unwarped corners within 1-2 px, warped
+  recovery <2 px, identity roundtrip mean diff <1.0, blank image
+  raises. Caught+fixed 3 test-side bugs (sorted-corner comparison,
+  re-warp instead of ground-truth matching, zoom-vs-identity
+  confusion) and 1 real gap (uniform images need a contrast guard).
+  Slice 2 (TPS refine from staff tables) builds on this frame;
+  real-photo validation waits on the one-phone captures.
 - **S16b screen-shoot kit READY (2026-11-14).** New
   `tmp-train/mvd/s16b_make_slideshow.py` +
   `s16b_screen_list.json` (102 pages, 17/font, 97 stems, 0 missing,
