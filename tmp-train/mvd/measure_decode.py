@@ -91,10 +91,10 @@ def slot_mem_mask(n_staves, h_mem, w_mem, n_slots=4, device='cpu'):
     return rows.unsqueeze(1).expand(h_mem, w_mem).reshape(-1)
 
 
-def mask_for_strip(tensor, n_staves):
+def mask_for_strip(tensor, n_staves, stride='8x16'):
     """``slot_mem_mask`` sized from a ``[1, C, H, W]`` strip tensor."""
     _, _, h, w = tensor.shape
-    h_mem, w_mem = mem_dims_for_strip(h, w)
+    h_mem, w_mem = mem_dims_for_strip(h, w, stride=stride)
     return slot_mem_mask(n_staves, h_mem, w_mem,
                          device=tensor.device).unsqueeze(0)
 
@@ -323,7 +323,8 @@ def _tensor_from_pil(img):
 
 def _decode_chunk(net, page_img, chunk_staves, beam, extra_fn=None,
                   mem_mask=None, ink_eos_veto=False, ilme_lambda=0.0,
-                  lattice_repair=False, adapt_steps=0, adapt_lr=0.1):
+                  lattice_repair=False, adapt_steps=0, adapt_lr=0.1,
+                  stride='8x16'):
     """Rectify one <=4-staff chunk and fallback-decode it.
 
     ``extra_fn`` (T2.4 hybrid hook): ``(rect_img, staff_ref) ->
@@ -341,7 +342,8 @@ def _decode_chunk(net, page_img, chunk_staves, beam, extra_fn=None,
     else:
         tensor = extra_fn(rect_img, ref)
     if mem_mask is None:
-        mem_mask = mask_for_strip(tensor, len(chunk_staves))
+        mem_mask = mask_for_strip(tensor, len(chunk_staves),
+                                  stride=stride)
     return decode_system_with_measure_fallback(
         net, tensor, beam=beam, mem_mask=mem_mask,
         ink_eos_veto=ink_eos_veto, ilme_lambda=ilme_lambda,
@@ -394,7 +396,7 @@ def decode_multi_staff_system(net, page_img, system_staves_lines,
                               beam=3, extra_fn=None, mem_mask=None,
                               ink_eos_veto=False, ilme_lambda=0.0,
                               lattice_repair=False, adapt_steps=0,
-                              adapt_lr=0.1):
+                              adapt_lr=0.1, stride='8x16'):
     """Decode a system of any staff count with measure-level merging.
 
     ``<= 4`` staves: rectify once, decode once. ``> 4`` staves: slice
@@ -422,7 +424,7 @@ def decode_multi_staff_system(net, page_img, system_staves_lines,
                              ilme_lambda=ilme_lambda,
                              lattice_repair=lattice_repair,
                              adapt_steps=adapt_steps,
-                             adapt_lr=adapt_lr)
+                             adapt_lr=adapt_lr, stride=stride)
     if mem_mask is not None:
         raise ValueError('mem_mask cannot span chunked (> 4 staff) '
                          'decodes; pass None so each chunk builds its '
@@ -436,7 +438,7 @@ def decode_multi_staff_system(net, page_img, system_staves_lines,
                              ilme_lambda=ilme_lambda,
                              lattice_repair=lattice_repair,
                              adapt_steps=adapt_steps,
-                             adapt_lr=adapt_lr)
+                             adapt_lr=adapt_lr, stride=stride)
         header, measures, _tb = split_measures(toks)
         merged_header.extend(header)
         while len(merged) < len(measures):

@@ -196,6 +196,9 @@ def main():
     ap.add_argument('--device', default=None)
     ap.add_argument('--hybrid', action='store_true',
                     help='T2.4: 11ch rectified+HeatNet input, extra_chans=8')
+    ap.add_argument('--stride', default='8x16', choices=('8x16', '4x8'),
+                    help='S13: encoder grid stride of the checkpoint. '
+                         'Defaults to the legacy 8x16 path.')
     ap.add_argument('--hybrid-cache', default=None,
                     help='T2.4: hybrid_staff.jsonl staff tables for '
                     'rectification (sys-dev strips)')
@@ -249,7 +252,7 @@ def main():
 
     extra = heat_features.EXTRA_CHANS if args.hybrid else 0
     net = model.MvdNet(vocab=len(data.VOCAB) + 3, anisotropic=True,
-                       extra_chans=extra)
+                       stride=args.stride, extra_chans=extra)
     state = torch.load(args.ckpt, map_location='cpu', weights_only=True)
     try:
         # Compat loader (train.load_weights_compat): strict when shapes
@@ -300,7 +303,7 @@ def main():
                         ilme_lambda=args.ilme_lambda,
                         lattice_repair=args.lattice_repair,
                         adapt_steps=args.adapt_steps,
-                        adapt_lr=args.adapt_lr)
+                        adapt_lr=args.adapt_lr, stride=args.stride)
                 else:
                     dec = decode_system(net, img, args.height, args.max_len,
                                         args.beam, device, workdir,
@@ -683,7 +686,7 @@ def hyp_tokens_valid(toks):
 def decode_system_v2(net, img_path, row, heat_net, device, height, beam,
                      max_len, hybrid, workdir, stem, ink_eos_veto=False,
                      ilme_lambda=0.0, lattice_repair=False,
-                     adapt_steps=0, adapt_lr=0.1):
+                     adapt_steps=0, adapt_lr=0.1, stride='8x16'):
     """T2.4 decode: rectified (+hybrid) input, measure-fallback beam search.
 
     Geometry from the cache row (fallback: RowNet detect, then legacy
@@ -725,13 +728,14 @@ def decode_system_v2(net, img_path, row, heat_net, device, height, beam,
                 net, img, staves, beam=beam, extra_fn=extra,
                 ink_eos_veto=ink_eos_veto, ilme_lambda=ilme_lambda,
                 lattice_repair=lattice_repair, adapt_steps=adapt_steps,
-                adapt_lr=adapt_lr)
+                adapt_lr=adapt_lr, stride=stride)
         else:
             ten = rectified_input_tensor(img_path, staves, heat_net,
                                          device, height, hybrid)
             toks = mdec.decode_system_with_measure_fallback(
                 net, ten, beam=beam,
-                mem_mask=mdec.mask_for_strip(ten, len(staves)),
+                mem_mask=mdec.mask_for_strip(
+                    ten, len(staves), stride=stride),
                 ink_eos_veto=ink_eos_veto, ilme_lambda=ilme_lambda,
                 lattice_repair=lattice_repair, adapt_steps=adapt_steps,
                 adapt_lr=adapt_lr)
@@ -881,7 +885,7 @@ def suite31_page_boxes(clean_path, photo_path, gt_path, s_ref=None):
 def decode_row_system(net, img_file, row, heat_net, device, height, beam,
                       max_len, hybrid, workdir, stem, ink_eos_veto=False,
                       ilme_lambda=0.0, lattice_repair=False,
-                      adapt_steps=0, adapt_lr=0.1):
+                      adapt_steps=0, adapt_lr=0.1, stride='8x16'):
     """Decode one eval strip file with its geometry row (T2.4 shared tail)."""
     return decode_system_v2(net, img_file, row, heat_net, device, height,
                             beam, max_len, hybrid, workdir, stem,
@@ -889,7 +893,7 @@ def decode_row_system(net, img_file, row, heat_net, device, height, beam,
                             ilme_lambda=ilme_lambda,
                             lattice_repair=lattice_repair,
                             adapt_steps=adapt_steps,
-                            adapt_lr=adapt_lr)
+                            adapt_lr=adapt_lr, stride=stride)
 
 
 def run_suite31(args, net, heat_net, workdir, device):
@@ -964,7 +968,7 @@ def run_suite31(args, net, heat_net, workdir, device):
                             ilme_lambda=args.ilme_lambda,
                             lattice_repair=args.lattice_repair,
                             adapt_steps=args.adapt_steps,
-                            adapt_lr=args.adapt_lr)
+                            adapt_lr=args.adapt_lr, stride=args.stride)
                     except Exception as e:  # noqa: BLE001 - record, continue
                         prow['%s_s%d_error' % (domain, i)] = (
                             'decode-crash: %s' % e)
