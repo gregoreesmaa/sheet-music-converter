@@ -1772,3 +1772,19 @@ All numbers below are measured on disk, never projected.
   accelerator. RUNBOOK: coord-weight 1.0 (TER-neutral), tune at 15k.
   S13 bundle code-complete (a+b+c); from-scratch retrain waits on
   S16 captures.
+- **S17 slice 1 DONE TDD (2026-11-14, 11/11 + 269/269 green exit 0).**
+  New `tmp-train/mvd/verify_measures.py` (the T4.1-planned home):
+  `note_peak_xs` (unique peak-column fractions), `measure_spans`
+  (note-bearing bar spans, PAD-exact), `measure_residual`
+  (miss/extra/mean-match), `score_strip_measures`, and
+  `pick_min_residual_hyp` beam rescoring. Caught+fixed 2 impl bugs
+  (stray-dim squeeze; trailing span running into PADs). Validated on
+  all 26 clean sys-dev strips with frozen ckpt-100000 (beam-3 strict,
+  same recipe as the Gate-5 baseline; `D:/tmp/s17_probe.py` scratch):
+  residual↔F1 pearson −0.13 (low-F1 mean 0.451 vs 0.420),
+  miss-only −0.29 (0.083 vs 0.005, driven by 1 strip). Signal is
+  directionally correct but weak: HeatNet peaks over-fire (miss≈0 on
+  25/26 strips) and diffuse centroids wash out position differences.
+  QUEUED slice 2: count-based residual (expected notes vs assigned
+  peaks per measure) + flagged-measure re-decode; S17 verdict stays
+  OPEN until a gate shows fixes/page movement.

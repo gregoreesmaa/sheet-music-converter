@@ -120,7 +120,7 @@ Gate: solo GPU; one spike at a time; record PASS/DROP + evidence in
 - [ ] **S14 — Trunk capacity swap** (queued; after S13)
 - [ ] **S15 — Piece-level priors rescore** (queued, late)
 - [ ] **S16 — Real print-and-shoot pairs** (kit READY 2026-11-14: `tmp-train/mvd/s16_print_list.json` 300 pages + `S16_PRINT_SHOOT.md` protocol; capture pending, then S13)
-- [ ] **S17 — Measure-local render-and-compare verifier** (queued; after S13)
+- [ ] **S17 — Measure-local render-and-compare verifier** (slice 1 DONE 2026-11-14 TDD: scorer + beam-pick, 11/11 + 269/269 green, 26-strip probe r=-0.13/-0.29 weak signal; slice 2 queued: count-based residual + re-decode)
 - [ ] **S18 — Factored event-tuple heads** (parked; after S13–S17)
 
 ### Forward program (10× track, in order)
