@@ -1929,3 +1929,10 @@ All numbers below are measured on disk, never projected.
   <0.5 px. Caught+fixed 2 corrupted edit landings (a `return out,
   dst` typo and a dropped tuple return — both found by the new
   tests RED, verified fixed GREEN, not by re-reading the diff).
+- **S16b full-corpus generation launched (2026-11-14).**
+  `D:/tmp/s16_fullgen.py` (scratch, stride sampling, skip-if-exists
+  resume): 8,442/33,766 clean strips (stride 4, ~10% mix), 12
+  workers, ~8 strips/s at startup with 0 skips. Disk constrained the
+  choice (D: 40.8 GB free; full coverage needs ~57 GB in sidecars).
+  Next: stage_sidecars on the sim jsonl, then WITH/without 10k-step
+  gate pair (bar +0.02).
