@@ -1792,6 +1792,15 @@ All numbers below are measured on disk, never projected.
   exit 0).**
 - **T4.2 lattice sidecar + fixes-estimate DONE (2026-11-14; cargo
   suites 71+8 and 46 green, exit 0; binary e2e on disk).**
+- **S15 slice 1 DONE (2026-11-14): beam lattice export.** Scratch
+  `D:/tmp/s15_lattice.py` (not committed): top-4 strict beams for all
+  26 clean sys-dev strips with frozen ckpt-100000 (same recipe as the
+  Gate-5 baseline) → `D:/tmp/s15lattices_sysdev.jsonl` (SHA-256
+  `9765213d…adc0`). Verified on disk: 26/26 strips with 4/4 DISTINCT
+  beams (lattice is live, not collapsed), all ids in-vocab, rerun
+  byte-identical (both hashes match). Feeds the S15 bekern-LM rescore
+  prototype (slice 2: train text-only LM on the t32 corpus) and the
+  S17-slice-3 re-decode consumer.
   `assembly-serialize`: new `lattice.rs` (validate + rank
   `cluster_size*(1-confidence)` + write `<stem>_lattice.json`) wired
   as `--lattice-in` into `bekern2musicxml` AND `pack` via a shared
