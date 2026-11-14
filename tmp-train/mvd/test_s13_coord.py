@@ -114,5 +114,42 @@ class TestS13CoordCentroids(unittest.TestCase):
         self.assertIn('coord_every', train.RESUME_KEYS)
 
 
+class TestS13CoordSpread(unittest.TestCase):
+    def test_spread_uniform_is_one(self):
+        w = torch.full((2, 5, 8), 1 / 8)
+        s = model.attention_spread(w)
+        self.assertEqual(list(s.shape), [2, 5])
+        self.assertTrue(torch.allclose(s, torch.ones(2, 5)))
+
+    def test_spread_one_hot_is_zero(self):
+        w = torch.zeros(1, 3, 8)
+        w[:, :, 2] = 1.0
+        s = model.attention_spread(w)
+        self.assertTrue(torch.allclose(s, torch.zeros(1, 3)))
+
+    def test_spread_half_half(self):
+        # 1 bit of 2 (4 cells) -> 0.5.
+        w = torch.zeros(1, 1, 4)
+        w[0, 0, 0] = 0.5
+        w[0, 0, 1] = 0.5
+        s = model.attention_spread(w)
+        self.assertAlmostEqual(s.item(), 0.5, places=5)
+
+    def test_centroids_with_spread(self):
+        torch.manual_seed(0)
+        net = tiny_net()
+        net.eval()
+        imgs = torch.randn(1, 3, 64, 64)
+        tgt = torch.randint(0, len(data.VOCAB), (1, 6))
+        with torch.no_grad():
+            xc, spread = net.x_centroids(imgs, tgt, None,
+                                         with_spread=True)
+            xc2 = net.x_centroids(imgs, tgt, None)
+        self.assertEqual(list(xc.shape), [1, 6])
+        self.assertEqual(list(spread.shape), [1, 6])
+        self.assertTrue(bool((spread >= 0).all() and (spread <= 1).all()))
+        self.assertTrue(torch.equal(xc, xc2))
+
+
 if __name__ == '__main__':
     unittest.main()

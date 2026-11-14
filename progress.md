@@ -1788,3 +1788,17 @@ All numbers below are measured on disk, never projected.
   QUEUED slice 2: count-based residual (expected notes vs assigned
   peaks per measure) + flagged-measure re-decode; S17 verdict stays
   OPEN until a gate shows fixes/page movement.
+- **S17 slice 2 DONE TDD (2026-11-14, 4 spread tests + 273/273 green
+  exit 0).** `model.attention_spread` (normalized entropy) +
+  `x_centroids(..., with_spread=True)` (legacy single-return default
+  intact). Validated on the same 26 clean strips: pearson(spread,F1) =
+  **+0.46** (low-F1 mean 0.776 vs 0.789) — the WRONG sign and a 0.013
+  gap: bad strips are marginally *more* peaked, not more diffuse.
+  Combined with slice 1 (residual r=-0.13, miss r=-0.29), the finding
+  is now two-sided: on ckpt-100000, errors are token-identity
+  misreads with decent localization, NOT attention failures — the
+  same recognition-error conclusion as S6/S7. A where-it-looks
+  verifier cannot catch what-errors on this trunk. S17 verdict stays
+  OPEN; slice 3 (true pixel render-and-compare / count-based residual
+  + re-decode) is queued BEHIND the S13 retrain, which must sharpen
+  the reader first.

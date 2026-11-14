@@ -391,6 +391,20 @@ def coord_monotonic_penalty(xc, tgt, voice_ids, pad_id, margin=0.0):
     return (drop * prev_ok.to(drop.dtype)).sum() / prev_ok.sum()
 
 
+def attention_spread(w):
+    """Normalized attention entropy per position (S13c/S17 slice 2).
+
+    ``w`` is ``[B, T, S]`` head-averaged cross-attention weights;
+    returns ``[B, T]`` in ``[0, 1]`` (``1`` = uniform over all ``S``
+    cells, ``0`` = single-cell focus). Masked (zero-mass) cells
+    contribute ``0``. Pure function.
+    """
+    safe = torch.where(w > 0, w, torch.ones((), device=w.device,
+                                            dtype=w.dtype))
+    ent = -(w * safe.log()).sum(dim=-1)
+    return ent / math.log(w.shape[-1])
+
+
 def apply_ilme(logp, ilm_logp, lam, ids):
     """Subtract ``lam * log P_ILM`` on restricted ids (spike S2).
 
@@ -645,7 +659,8 @@ class MvdNet(nn.Module):
         """
         return self.aux_head(self.encoder(images))
 
-    def x_centroids(self, images, tgt, mem_mask=None, layer=-1):
+    def x_centroids(self, images, tgt, mem_mask=None, layer=-1,
+                    with_spread=False):
         """S13c: ``[B, T]`` normalized cross-attention x-centroids.
 
         Runs the teacher-forced decoder pass (BOS-shifted ``tgt``, same
@@ -689,7 +704,10 @@ class MvdNet(nn.Module):
                            key_padding_mask=mem_mask)
         b, t, _ = w.shape
         xs = (torch.arange(w_mem, device=w.device).float() + 0.5) / w_mem
-        return (w.reshape(b, t, h_mem, w_mem) * xs).sum(dim=(2, 3))
+        xc = (w.reshape(b, t, h_mem, w_mem) * xs).sum(dim=(2, 3))
+        if with_spread:
+            return xc, attention_spread(w)
+        return xc
 
     def forward(self, images, tgt_in, mem_mask=None, augment=None):
         """Logits [B, T, V], one per input position (causal).
