@@ -119,7 +119,7 @@ Gate: solo GPU; one spike at a time; record PASS/DROP + evidence in
 - [ ] **S13 — Full-corpus bundled retrain** (queued main event: big500 + 4×8 stride + dense aux + coordinate supervision; bar photo +0.10)
 - [ ] **S14 — Trunk capacity swap** (queued; after S13)
 - [ ] **S15 — Piece-level priors rescore** (queued, late)
-- [ ] **S16 — Real print-and-shoot pairs** (queued; cheap, before S13)
+- [ ] **S16 — Real print-and-shoot pairs** (kit READY 2026-11-14: `tmp-train/mvd/s16_print_list.json` 300 pages + `S16_PRINT_SHOOT.md` protocol; capture pending, then S13)
 - [ ] **S17 — Measure-local render-and-compare verifier** (queued; after S13)
 - [ ] **S18 — Factored event-tuple heads** (parked; after S13–S17)
 

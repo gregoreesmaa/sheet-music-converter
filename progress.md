@@ -1692,3 +1692,21 @@ All numbers below are measured on disk, never projected.
   alignment) — our reader is local strips; the analogue is a
   whole-piece bekern+ LM second pass + render-and-compare
   (analysis-by-synthesis) loss. Queued, not started.
+- **S10 verdict RE-VERIFIED on disk (2026-11-14, controller re-read).**
+  `probe_report_hybrid_t32_S10.json` vs `probe_report_hybrid_t32_S8base.json`
+  (identical beam-3 strict decode): photo F1 0.3561 vs 0.3269 (+0.0292,
+  bar +0.02 PASS), clean 0.5501 vs 0.5292 (+0.021), photo_mod 0.4211 vs
+  0.4006, photo fixes 153 vs 162 (−5.6%), degraded sys-F1 0.548 vs 0.474
+  (+0.074); clean sys-F1 0.789 vs 0.800 (−0.011), page fixes 283.5 vs
+  271.0 (+4.6%). Matches the spikes.md S10 record. PASS + promotion stand.
+- **S16 kit READY, capture pending (2026-11-14).** New
+  `tmp-train/mvd/s16_make_print_list.py` (seed 16, std-only) +
+  `tmp-train/mvd/s16_print_list.json` (300 pages, 50/font, 250 distinct
+  stems from quarantine-clean t32 renders) + `tmp-train/mvd/S16_PRINT_SHOOT.md`
+  (print/capture/align/acceptance protocol). Verified: 0 missing PNGs,
+  0 gate20 leaks, 0 suite31 overlaps, byte-identical rerun (determinism
+  proven, rerun file removed). Ruling: aligner build deferred until first
+  real captures exist (no photos to fit against yet) — protocol stages it
+  (paper-quad homography + TPS from engraver staff tables, ≤2 px residual).
+  Physical print+shoot is the blocker; S16 stays `[ ]` until acceptance
+  (≥200 aligned pairs) passes. S13 must not start until then.

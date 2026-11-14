@@ -1,0 +1,2413 @@
+{
+ "task": "S16 print set (seed 16): real print-and-shoot pages",
+ "seed": 16,
+ "n_per_font": 50,
+ "n_total": 300,
+ "print_spec": "t32 300-dpi page PNG at 100% scale, one PNG per sheet",
+ "quarantine": {
+  "gate20_leaked": 0,
+  "suite31_leaked": 0
+ },
+ "entries": [
+  {
+   "png": "data-gen/score-corpus/t32-renders/shard2/sq27309583_mscz_Bravura-16.png",
+   "stem": "sq27309583_mscz",
+   "font": "Bravura",
+   "page": 16,
+   "bytes": 843185,
+   "sha256": "23c6748826ff3413735a2ea23a060d00174e1d1bc00b6ce9313254add0adc9fb"
+  },
+  {
+   "png": "data-gen/score-corpus/t32-renders/shard4/lc5695734_mscz_Bravura-1.png",
+   "stem": "lc5695734_mscz",
+   "font": "Bravura",
+   "page": 1,
+   "bytes": 588431,
+   "sha256": "193256b3df17662d9dc11cd25d261765e07cd967a5214883bab84168f91653f2"
+  },
+  {
+   "png": "data-gen/score-corpus/t32-renders/shard5/sq8944152_mscz_Bravura-1.png",
+   "stem": "sq8944152_mscz",
+   "font": "Bravura",
+   "page": 1,
+   "bytes": 691616,
+   "sha256": "9170e186422d7d430e2c00738528e3273a67389c192ab388a8b80466e0bea2b7"
+  },
+  {
+   "png": "data-gen/score-corpus/t32-renders/shard1/lc6117412_mscz_Bravura-5.png",
+   "stem": "lc6117412_mscz",
+   "font": "Bravura",
+   "page": 5,
+   "bytes": 616320,
+   "sha256": "e1a362e7809a9facefbd957cc00ea265b1f2a77119998e5c708b8b581d3e0f91"
+  },
+  {
+   "png": "data-gen/score-corpus/t32-renders/shard4/lc6508651_mscz_Bravura-4.png",
+   "stem": "lc6508651_mscz",
+   "font": "Bravura",
+   "page": 4,
+   "bytes": 697552,
+   "sha256": "28b27a78a4af0e4261518bb183eee3b0fa99cf58ca3c07f2c0f45c872ae8693c"
+  },
+  {
+   "png": "data-gen/score-corpus/t32-renders/shard0/lc4978379_Bravura-2.png",
+   "stem": "lc4978379",
+   "font": "Bravura",
+   "page": 2,
+   "bytes": 612755,
+   "sha256": "ed40f2205fff562ded6852361c191cd365caf14e32336b08fecab996111ef417"
+  },
+  {
+   "png": "data-gen/score-corpus/t32-renders/shard7/lc4978492_mscz_Bravura-2.png",
+   "stem": "lc4978492_mscz",
+   "font": "Bravura",
+   "page": 2,
+   "bytes": 523085,
+   "sha256": "fa88775e71661bcacc65a2d4c487df04da463f3c418df2c696aad3d0e23034b3"
+  },
+  {
+   "png": "data-gen/score-corpus/t32-renders/shard4/lc5062158_mscz_Bravura-3.png",
+   "stem": "lc5062158_mscz",
+   "font": "Bravura",
+   "page": 3,
+   "bytes": 569562,
+   "sha256": "83390a04b0fe625f0e383afed09422dbb2e35630c63748a0f2b29fbfbaec6355"
+  },
+  {
+   "png": "data-gen/score-corpus/t32-renders/shard4/lc5001945_mscz_Bravura-6.png",
+   "stem": "lc5001945_mscz",
+   "font": "Bravura",
+   "page": 6,
+   "bytes": 158271,
+   "sha256": "07c3a49a10fe97d74d71a13da4f6a8f986a83e81f27cf92cc1c704976c0066a5"
+  },
+  {
+   "png": "data-gen/score-corpus/t32-renders/shard2/lc6581778_Bravura-1.png",
+   "stem": "lc6581778",
+   "font": "Bravura",
+   "page": 1,
+   "bytes": 483971,
+   "sha256": "52aa697dbb1fc77cc97b2a7beef8c1d8d218120985d72d1704a920e54865b5dc"
+  },
+  {
+   "png": "data-gen/score-corpus/t32-renders/shard0/lc6626468_Bravura-10.png",
+   "stem": "lc6626468",
+   "font": "Bravura",
+   "page": 10,
+   "bytes": 281481,
+   "sha256": "8fa55bc1664b3f4c23e81479b36f3214c36d66bf0ca7e271011259fd61db6b59"
+  },
+  {
+   "png": "data-gen/score-corpus/t32-renders/shard4/lc6157272_Bravura-4.png",
+   "stem": "lc6157272",
+   "font": "Bravura",
+   "page": 4,
+   "bytes": 183076,
+   "sha256": "cd66d28984b993c944098868e5aae7b4b5497f586d25612feabebd06b7f434c7"
+  },
+  {
+   "png": "data-gen/score-corpus/t32-renders/shard6/sq7397765_Bravura-33.png",
+   "stem": "sq7397765",
+   "font": "Bravura",
+   "page": 33,
+   "bytes": 434245,
+   "sha256": "f7e192a8b202930ca727c0cffab6fbdd3789ff5531db31ff13b4ac38496a495e"
+  },
+  {
+   "png": "data-gen/score-corpus/t32-renders/shard3/sq34642727_mscz_Bravura-11.png",
+   "stem": "sq34642727_mscz",
+   "font": "Bravura",
+   "page": 11,
+   "bytes": 521231,
+   "sha256": "cf02412a4b58c90839ebb01a242fa742ce9b6a74e4dd4f6be056c83fb68be41f"
+  },
+  {
+   "png": "data-gen/score-corpus/t32-renders/shard1/sq8661306_Bravura-8.png",
+   "stem": "sq8661306",
+   "font": "Bravura",
+   "page": 8,
+   "bytes": 519035,
+   "sha256": "f5945be926c47338af8a67878d33dd3e59efb695d2e4c4026dc63f7fc27ae175"
+  },
+  {
+   "png": "data-gen/score-corpus/t32-renders/shard0/lc4985990_Bravura-1.png",
+   "stem": "lc4985990",
+   "font": "Bravura",
+   "page": 1,
+   "bytes": 527240,
+   "sha256": "893cc6156a0b5f4a0e87662dad6871cb78b287d2c33f49da7583d8eb7840a8c4"
+  },
+  {
+   "png": "data-gen/score-corpus/t32-renders/shard1/sq8915514_mscz_Bravura-30.png",
+   "stem": "sq8915514_mscz",
+   "font": "Bravura",
+   "page": 30,
+   "bytes": 496629,
+   "sha256": "a43eb5dd288e0195dfffdef0b9dea1a73489a69d1bb3975301ce5d5d482e885e"
+  },
+  {
+   "png": "data-gen/score-corpus/t32-renders/shard5/lc5052823_mscz_Bravura-1.png",
+   "stem": "lc5052823_mscz",
+   "font": "Bravura",
+   "page": 1,
+   "bytes": 490411,
+   "sha256": "62f0a473e8a1b000985ce8ff6f869e6a38435c29cef149e5a798f0f72b7d410c"
+  },
+  {
+   "png": "data-gen/score-corpus/t32-renders/shard2/lc6834630_Bravura-6.png",
+   "stem": "lc6834630",
+   "font": "Bravura",
+   "page": 6,
+   "bytes": 342678,
+   "sha256": "e386b8b314ef1c8cbbd061853fbf7c1ec3edd9bf6b205cfb3988c6e0a0b695d7"
+  },
+  {
+   "png": "data-gen/score-corpus/t32-renders/shard3/lc5098715_Bravura-1.png",
+   "stem": "lc5098715",
+   "font": "Bravura",
+   "page": 1,
+   "bytes": 466177,
+   "sha256": "e996742e778f95a76c0e7104bcd7ff9f3727a279a4c96919a4e7422b0f240a56"
+  },
+  {
+   "png": "data-gen/score-corpus/t32-renders/shard3/lc6447342_mscz_Bravura-2.png",
+   "stem": "lc6447342_mscz",
+   "font": "Bravura",
+   "page": 2,
+   "bytes": 591667,
+   "sha256": "fdf6a279a724ed9c29e31aacc41abcb361003e40bfcdadf251c63645702df508"
+  },
+  {
+   "png": "data-gen/score-corpus/t32-renders/shard2/lc5098659_mscz_Bravura-2.png",
+   "stem": "lc5098659_mscz",
+   "font": "Bravura",
+   "page": 2,
+   "bytes": 571304,
+   "sha256": "052067b925e03730f0738989f09706246ec0c24db7b54b2845aa7a1040a431d0"
+  },
+  {
+   "png": "data-gen/score-corpus/t32-renders/shard0/sq9647458_mscz_Bravura-18.png",
+   "stem": "sq9647458_mscz",
+   "font": "Bravura",
+   "page": 18,
+   "bytes": 479867,
+   "sha256": "b7cb836e810395b0a77a9eb1e65765625fa45c3cf489c6af2f5920ea42e7456e"
+  },
+  {
+   "png": "data-gen/score-corpus/t32-renders/shard7/lc6022950_mscz_Bravura-4.png",
+   "stem": "lc6022950_mscz",
+   "font": "Bravura",
+   "page": 4,
+   "bytes": 459116,
+   "sha256": "50c0be6d447fcfd296716092f809eeb30539886cd0af684e8e3e6ba5d1e08f7c"
+  },
+  {
+   "png": "data-gen/score-corpus/t32-renders/shard0/lc6898041_mscz_Bravura-1.png",
+   "stem": "lc6898041_mscz",
+   "font": "Bravura",
+   "page": 1,
+   "bytes": 468312,
+   "sha256": "913b84d05157bb5c8015c8277706ac0b3cb313f8e0d1bf11faec45447a0a511e"
+  },
+  {
+   "png": "data-gen/score-corpus/t32-renders/shard3/sq26401096_mscz_Bravura-24.png",
+   "stem": "sq26401096_mscz",
+   "font": "Bravura",
+   "page": 24,
+   "bytes": 786610,
+   "sha256": "8e7114e85a141fc0b62e101c3080ed695a12afb152ac7f7fee0575c8f58b41b6"
+  },
+  {
+   "png": "data-gen/score-corpus/t32-renders/shard7/lc6485233_mscz_Bravura-3.png",
+   "stem": "lc6485233_mscz",
+   "font": "Bravura",
+   "page": 3,
+   "bytes": 502878,
+   "sha256": "a52787b8e3359dcb2e632e6ad75bf6f9fb9ef19c76ec08a44b1ef202dba92b39"
+  },
+  {
+   "png": "data-gen/score-corpus/t32-renders/shard1/sq10406164_Bravura-47.png",
+   "stem": "sq10406164",
+   "font": "Bravura",
+   "page": 47,
+   "bytes": 611023,
+   "sha256": "f3bda521cd5390cbc28ee8708dd43e7f38652cfeb535eaaa4f9682f497552604"
+  },
+  {
+   "png": "data-gen/score-corpus/t32-renders/shard5/lc6629808_Bravura-3.png",
+   "stem": "lc6629808",
+   "font": "Bravura",
+   "page": 3,
+   "bytes": 564027,
+   "sha256": "a80d2fee54e7e629eaa2c8b64da9b39c6757990a04f07ce1d367711fc62baa5c"
+  },
+  {
+   "png": "data-gen/score-corpus/t32-renders/shard2/lc6236149_mscz_Bravura-6.png",
+   "stem": "lc6236149_mscz",
+   "font": "Bravura",
+   "page": 6,
+   "bytes": 536289,
+   "sha256": "7e845f711f9d222b54a95701304294844b0472f4e5e682c38b6983b44b4cc51e"
+  },
+  {
+   "png": "data-gen/score-corpus/t32-renders/shard3/sq11539384_Bravura-65.png",
+   "stem": "sq11539384",
+   "font": "Bravura",
+   "page": 65,
+   "bytes": 617975,
+   "sha256": "9ebabdbefb0c3f43a7aedee9e973445737b3499a1710162e7bccf20a5cdd9edb"
+  },
+  {
+   "png": "data-gen/score-corpus/t32-renders/shard7/sq7236909_Bravura-14.png",
+   "stem": "sq7236909",
+   "font": "Bravura",
+   "page": 14,
+   "bytes": 440777,
+   "sha256": "b73b330d9b21a88a83e2e07e76788fcdf339e58bb95a57e28ffb53c00dda142d"
+  },
+  {
+   "png": "data-gen/score-corpus/t32-renders/shard1/lc5043594_Bravura-2.png",
+   "stem": "lc5043594",
+   "font": "Bravura",
+   "page": 2,
+   "bytes": 577103,
+   "sha256": "41ed9531a33877e5fa99766fd9532eeaa390c058a88614356d0f1300d416d4f6"
+  },
+  {
+   "png": "data-gen/score-corpus/t32-renders/shard4/lc6166579_mscz_Bravura-2.png",
+   "stem": "lc6166579_mscz",
+   "font": "Bravura",
+   "page": 2,
+   "bytes": 665481,
+   "sha256": "49e1d25d9378944e4ebe410432a4968de7047281614f64063e9285780fee2afc"
+  },
+  {
+   "png": "data-gen/score-corpus/t32-renders/shard4/lc6218734_mscz_Bravura-3.png",
+   "stem": "lc6218734_mscz",
+   "font": "Bravura",
+   "page": 3,
+   "bytes": 530942,
+   "sha256": "d80ee5294f8e3873cb79690bb627804bf7b699a56a8a630c4bc6407f46a45e35"
+  },
+  {
+   "png": "data-gen/score-corpus/t32-renders/shard3/sq9146376_Bravura-3.png",
+   "stem": "sq9146376",
+   "font": "Bravura",
+   "page": 3,
+   "bytes": 596366,
+   "sha256": "40c85f3dda0ba6ba3e43deb7409b490cec95df58f2ca353776a1d945470f33b7"
+  },
+  {
+   "png": "data-gen/score-corpus/t32-renders/shard4/sq8461409_Bravura-1.png",
+   "stem": "sq8461409",
+   "font": "Bravura",
+   "page": 1,
+   "bytes": 551893,
+   "sha256": "762bee6e6ab84f09207e5381e65fa83c6c4f8db93c90421f02721583212aa235"
+  },
+  {
+   "png": "data-gen/score-corpus/t32-renders/shard2/sq15624112_Bravura-29.png",
+   "stem": "sq15624112",
+   "font": "Bravura",
+   "page": 29,
+   "bytes": 590275,
+   "sha256": "207550d467f76439e2f54ca0ab665ed9b4879089ed35c2d4488968f710ac774f"
+  },
+  {
+   "png": "data-gen/score-corpus/t32-renders/shard4/lc6245973_Bravura-2.png",
+   "stem": "lc6245973",
+   "font": "Bravura",
+   "page": 2,
+   "bytes": 536120,
+   "sha256": "7640e5d6e9d0c93dda1d0761cad2a678aed593dcd8ba7f466503943989943049"
+  },
+  {
+   "png": "data-gen/score-corpus/t32-renders/shard2/sq8928855_Bravura-16.png",
+   "stem": "sq8928855",
+   "font": "Bravura",
+   "page": 16,
+   "bytes": 445059,
+   "sha256": "a2a94e57cea55932aa6fc3ce7c42d0e4c56f540adef186e2eab6d197520ba992"
+  },
+  {
+   "png": "data-gen/score-corpus/t32-renders/shard6/sq10328092_Bravura-14.png",
+   "stem": "sq10328092",
+   "font": "Bravura",
+   "page": 14,
+   "bytes": 573837,
+   "sha256": "63a6946522e4546f592687d0f11e540e46e8824bf2183982b32c984ee4464115"
+  },
+  {
+   "png": "data-gen/score-corpus/t32-renders/shard2/sq34038344_mscz_Bravura-6.png",
+   "stem": "sq34038344_mscz",
+   "font": "Bravura",
+   "page": 6,
+   "bytes": 587840,
+   "sha256": "5d2cb934b06de9568f62ddbdee7941adb58822a7efa6761d60584241a149f8c8"
+  },
+  {
+   "png": "data-gen/score-corpus/t32-renders/shard3/lc6764425_mscz_Bravura-1.png",
+   "stem": "lc6764425_mscz",
+   "font": "Bravura",
+   "page": 1,
+   "bytes": 397314,
+   "sha256": "1828f0882d7c8384f8a7433bd737f8befd60775e007f19555bdd6493595b28a0"
+  },
+  {
+   "png": "data-gen/score-corpus/t32-renders/shard7/lc6628030_mscz_Bravura-1.png",
+   "stem": "lc6628030_mscz",
+   "font": "Bravura",
+   "page": 1,
+   "bytes": 728550,
+   "sha256": "9f3e926f7b80932009faf48ac7b1584107f18b62b09f436499fd64256ebcc91c"
+  },
+  {
+   "png": "data-gen/score-corpus/t32-renders/shard7/sq7434431_Bravura-21.png",
+   "stem": "sq7434431",
+   "font": "Bravura",
+   "page": 21,
+   "bytes": 692855,
+   "sha256": "92e90464b6ee0e2061f0ddaab3dca10fa04b00864e3be506b0947ad8708c646a"
+  },
+  {
+   "png": "data-gen/score-corpus/t32-renders/shard1/sq9719026_Bravura-11.png",
+   "stem": "sq9719026",
+   "font": "Bravura",
+   "page": 11,
+   "bytes": 573417,
+   "sha256": "dce5af6d17ebbeb3cd877e6a1111f551a6f7bd56254052e01fd15a507cd508ac"
+  },
+  {
+   "png": "data-gen/score-corpus/t32-renders/shard5/lc5062159_Bravura-1.png",
+   "stem": "lc5062159",
+   "font": "Bravura",
+   "page": 1,
+   "bytes": 670776,
+   "sha256": "b63481fff99972e1b038f36cd0e8df8f8affb321e8701f67f8defa73f65c3e86"
+  },
+  {
+   "png": "data-gen/score-corpus/t32-renders/shard1/lc6644955_mscz_Bravura-5.png",
+   "stem": "lc6644955_mscz",
+   "font": "Bravura",
+   "page": 5,
+   "bytes": 399240,
+   "sha256": "291e29370e7fcbf5e0b3f110747d6a6bcc67295d2ee8a49551ecd47f1b7bfb62"
+  },
+  {
+   "png": "data-gen/score-corpus/t32-renders/shard0/lc4985922_mscz_Bravura-3.png",
+   "stem": "lc4985922_mscz",
+   "font": "Bravura",
+   "page": 3,
+   "bytes": 556139,
+   "sha256": "fb7ab2ad35a1fc10a394e71c1eb9777c98ec4624868b9b7855e001a33b91ee7d"
+  },
+  {
+   "png": "data-gen/score-corpus/t32-renders/shard1/sq7267316_Bravura-27.png",
+   "stem": "sq7267316",
+   "font": "Bravura",
+   "page": 27,
+   "bytes": 625105,
+   "sha256": "f3ba60e911aa32a84bd0be476552c8e7e4de99c03b81b65aadc13e8573b8f348"
+  },
+  {
+   "png": "data-gen/score-corpus/t32-renders/shard0/sq7588853_Emmentaler-20.png",
+   "stem": "sq7588853",
+   "font": "Emmentaler",
+   "page": 20,
+   "bytes": 437786,
+   "sha256": "d1a71c7919354fbc225eaeb515f06b8b5fc898b5d41e2691a3f42584a9eb9dee"
+  },
+  {
+   "png": "data-gen/score-corpus/t32-renders/shard7/sq12536479_Emmentaler-37.png",
+   "stem": "sq12536479",
+   "font": "Emmentaler",
+   "page": 37,
+   "bytes": 493515,
+   "sha256": "f4328e2101544b2a8b81582541abd4c5042618f2bc82a41605ea16249deb1580"
+  },
+  {
+   "png": "data-gen/score-corpus/t32-renders/shard0/sq8913219_Emmentaler-27.png",
+   "stem": "sq8913219",
+   "font": "Emmentaler",
+   "page": 27,
+   "bytes": 316327,
+   "sha256": "4eb1057b8a05519afac728a8bb405d0fbcd488657742f34d17eec18cab9c6d86"
+  },
+  {
+   "png": "data-gen/score-corpus/t32-renders/shard4/lc6635391_mscz_Emmentaler-4.png",
+   "stem": "lc6635391_mscz",
+   "font": "Emmentaler",
+   "page": 4,
+   "bytes": 754390,
+   "sha256": "f39b3de1f3866dc8b070a4bc7c1c4c7c38d00abcd49065f6725dcd3fc95e2419"
+  },
+  {
+   "png": "data-gen/score-corpus/t32-renders/shard4/lc6598231_mscz_Emmentaler-1.png",
+   "stem": "lc6598231_mscz",
+   "font": "Emmentaler",
+   "page": 1,
+   "bytes": 550499,
+   "sha256": "81108016b02da0513fa44f8e41dd1ccfc402aa0626485505041ceffbe91eb52d"
+  },
+  {
+   "png": "data-gen/score-corpus/t32-renders/shard0/lc6230361_mscz_Emmentaler-1.png",
+   "stem": "lc6230361_mscz",
+   "font": "Emmentaler",
+   "page": 1,
+   "bytes": 394045,
+   "sha256": "adda03c5f7baf013c0085b7f7fe2cb7e35bb1fd155182c36aa41230eceb5afdb"
+  },
+  {
+   "png": "data-gen/score-corpus/t32-renders/shard3/sq7362818_Emmentaler-2.png",
+   "stem": "sq7362818",
+   "font": "Emmentaler",
+   "page": 2,
+   "bytes": 839894,
+   "sha256": "4e1b8c5f30d95afd6468f957c03356d6a00f850d9153966f555b2e0f27e31160"
+  },
+  {
+   "png": "data-gen/score-corpus/t32-renders/shard4/lc6218734_mscz_Emmentaler-1.png",
+   "stem": "lc6218734_mscz",
+   "font": "Emmentaler",
+   "page": 1,
+   "bytes": 499594,
+   "sha256": "b42a6b33f2dced6fd61811ff129c7f97eecdd782dee71c90e07ed7e7a7a5b06f"
+  },
+  {
+   "png": "data-gen/score-corpus/t32-renders/shard7/sq7577795_Emmentaler-1.png",
+   "stem": "sq7577795",
+   "font": "Emmentaler",
+   "page": 1,
+   "bytes": 490567,
+   "sha256": "e3777dcc3f40d58e40a3d0d85005b762488b08efbe48211324c1b05a2b4923c4"
+  },
+  {
+   "png": "data-gen/score-corpus/t32-renders/shard4/sq9160476_mscz_Emmentaler-10.png",
+   "stem": "sq9160476_mscz",
+   "font": "Emmentaler",
+   "page": 10,
+   "bytes": 232048,
+   "sha256": "21c52749ae7583f4b23dfddce09bc679015dd38e567010c5c4c6dcec18abe509"
+  },
+  {
+   "png": "data-gen/score-corpus/t32-renders/shard5/sq12113164_Emmentaler-13.png",
+   "stem": "sq12113164",
+   "font": "Emmentaler",
+   "page": 13,
+   "bytes": 556220,
+   "sha256": "721ca4a829edc04c01249b99132412de8d4546e94f49424f4c8c383308060b11"
+  },
+  {
+   "png": "data-gen/score-corpus/t32-renders/shard3/sq13744399_Emmentaler-22.png",
+   "stem": "sq13744399",
+   "font": "Emmentaler",
+   "page": 22,
+   "bytes": 135550,
+   "sha256": "89188aa89b800bcbf84e7871bb7900b09afe7faf46ed49db9510439b6a304952"
+  },
+  {
+   "png": "data-gen/score-corpus/t32-renders/shard1/sq7358579_Emmentaler-29.png",
+   "stem": "sq7358579",
+   "font": "Emmentaler",
+   "page": 29,
+   "bytes": 732588,
+   "sha256": "48d05de6055632f96e3288a4f8ae9e1f01760b435e6b69b2b3eefd9260ec7e7a"
+  },
+  {
+   "png": "data-gen/score-corpus/t32-renders/shard7/sq9608209_Emmentaler-22.png",
+   "stem": "sq9608209",
+   "font": "Emmentaler",
+   "page": 22,
+   "bytes": 517555,
+   "sha256": "6cdeceaeafccc8d2f3d8d777cb9669fd18692df32391956ce334ebb842e60422"
+  },
+  {
+   "png": "data-gen/score-corpus/t32-renders/shard3/lc6480111_Emmentaler-5.png",
+   "stem": "lc6480111",
+   "font": "Emmentaler",
+   "page": 5,
+   "bytes": 562068,
+   "sha256": "50fd6053b67c65726f63ae6d9ff18d0545711c6aa88689e9406c1f226b80a5df"
+  },
+  {
+   "png": "data-gen/score-corpus/t32-renders/shard4/lc5903060_mscz_Emmentaler-4.png",
+   "stem": "lc5903060_mscz",
+   "font": "Emmentaler",
+   "page": 4,
+   "bytes": 650439,
+   "sha256": "4cd7730be02d5105a84e3d72a615c9f8a8dfe9fd0d68ccb74d7c598567dd2fb3"
+  },
+  {
+   "png": "data-gen/score-corpus/t32-renders/shard4/sq8940236_Emmentaler-46.png",
+   "stem": "sq8940236",
+   "font": "Emmentaler",
+   "page": 46,
+   "bytes": 293056,
+   "sha256": "3a47aab1f9b4e588fe82dcbafe6e1a07ef147a39e8098f5ff35d4a518d2cd451"
+  },
+  {
+   "png": "data-gen/score-corpus/t32-renders/shard7/lc6785268_mscz_Emmentaler-3.png",
+   "stem": "lc6785268_mscz",
+   "font": "Emmentaler",
+   "page": 3,
+   "bytes": 606373,
+   "sha256": "0627d82aa2bf1731bd555df9f92f083a5a2caa285fdae215da4d55f3cf45303c"
+  },
+  {
+   "png": "data-gen/score-corpus/t32-renders/shard2/lc5846139_Emmentaler-3.png",
+   "stem": "lc5846139",
+   "font": "Emmentaler",
+   "page": 3,
+   "bytes": 572105,
+   "sha256": "69502c0387d018dd620f466d44451eac68e57daddff1dd2d0a1cd90adff55a1a"
+  },
+  {
+   "png": "data-gen/score-corpus/t32-renders/shard4/sq26406961_mscz_Emmentaler-23.png",
+   "stem": "sq26406961_mscz",
+   "font": "Emmentaler",
+   "page": 23,
+   "bytes": 688414,
+   "sha256": "b5476b84325dd925ef9890901a722fb140dfd872ffef150790746fb00643afc3"
+  },
+  {
+   "png": "data-gen/score-corpus/t32-renders/shard7/sq19626475_mscz_Emmentaler-14.png",
+   "stem": "sq19626475_mscz",
+   "font": "Emmentaler",
+   "page": 14,
+   "bytes": 110901,
+   "sha256": "94260b53a9451fa949e4bd8333067c0921215c7fff736b1923de7cae16af5460"
+  },
+  {
+   "png": "data-gen/score-corpus/t32-renders/shard4/lc6575466_mscz_Emmentaler-4.png",
+   "stem": "lc6575466_mscz",
+   "font": "Emmentaler",
+   "page": 4,
+   "bytes": 246889,
+   "sha256": "af2e2f1b450e0100aea6e9605cefeb24c408e0a91a06ab39f264b8ede9da577c"
+  },
+  {
+   "png": "data-gen/score-corpus/t32-renders/shard2/lc5991686_mscz_Emmentaler-4.png",
+   "stem": "lc5991686_mscz",
+   "font": "Emmentaler",
+   "page": 4,
+   "bytes": 472907,
+   "sha256": "cbdc5cb2558bc17a7a42741cf41c92f1cb25f5c3f6c488e22bc206e47318f999"
+  },
+  {
+   "png": "data-gen/score-corpus/t32-renders/shard0/lc6160387_mscz_Emmentaler-2.png",
+   "stem": "lc6160387_mscz",
+   "font": "Emmentaler",
+   "page": 2,
+   "bytes": 532068,
+   "sha256": "b64af8196b73f9a2f96864cbc7b7f6b0df64bc7bfeff8792c02a7ced6da3e196"
+  },
+  {
+   "png": "data-gen/score-corpus/t32-renders/shard2/sq8818128_Emmentaler-17.png",
+   "stem": "sq8818128",
+   "font": "Emmentaler",
+   "page": 17,
+   "bytes": 568746,
+   "sha256": "f58abe2299b1a41ffd959ac09467025be25d13635676372682bf7818dc0bd045"
+  },
+  {
+   "png": "data-gen/score-corpus/t32-renders/shard5/lc5052714_Emmentaler-1.png",
+   "stem": "lc5052714",
+   "font": "Emmentaler",
+   "page": 1,
+   "bytes": 583620,
+   "sha256": "84e4cfff844350e80d5e3013a8a9c04b32a62cb82e5525eb8c70c0d67547090b"
+  },
+  {
+   "png": "data-gen/score-corpus/t32-renders/shard0/lc6681689_Emmentaler-11.png",
+   "stem": "lc6681689",
+   "font": "Emmentaler",
+   "page": 11,
+   "bytes": 640961,
+   "sha256": "7612df04dbc0c80fc10694689b92e811fafba603e4961ec1a63d9e68897a998c"
+  },
+  {
+   "png": "data-gen/score-corpus/t32-renders/shard0/lc6604179_mscz_Emmentaler-1.png",
+   "stem": "lc6604179_mscz",
+   "font": "Emmentaler",
+   "page": 1,
+   "bytes": 533775,
+   "sha256": "08309bd18454759c07cfaba06b5c02ef63b1d541a178dd59b92eea08b27e1b13"
+  },
+  {
+   "png": "data-gen/score-corpus/t32-renders/shard0/sq8811375_Emmentaler-2.png",
+   "stem": "sq8811375",
+   "font": "Emmentaler",
+   "page": 2,
+   "bytes": 658147,
+   "sha256": "2b2638f5d66928a49faf4774f93f4ac457a791a11b57fdb60054e04e7f4045c4"
+  },
+  {
+   "png": "data-gen/score-corpus/t32-renders/shard3/lc6221611_mscz_Emmentaler-1.png",
+   "stem": "lc6221611_mscz",
+   "font": "Emmentaler",
+   "page": 1,
+   "bytes": 619934,
+   "sha256": "97897a3aeb1cbb0a727b663ea6bef6ae07da16b9c7f43b0c3262f0b5fc9d73fa"
+  },
+  {
+   "png": "data-gen/score-corpus/t32-renders/shard3/lc6179338_mscz_Emmentaler-1.png",
+   "stem": "lc6179338_mscz",
+   "font": "Emmentaler",
+   "page": 1,
+   "bytes": 611314,
+   "sha256": "8ad206027086e57256732c6afce8530744331f5af9013f07cdaa371a978c8681"
+  },
+  {
+   "png": "data-gen/score-corpus/t32-renders/shard5/sq28001095_mscz_Emmentaler-1.png",
+   "stem": "sq28001095_mscz",
+   "font": "Emmentaler",
+   "page": 1,
+   "bytes": 604334,
+   "sha256": "e955faff16c6f8f9dc794f5770c10225c1d38d3eae4a3bb1d6b443377b2656d7"
+  },
+  {
+   "png": "data-gen/score-corpus/t32-renders/shard1/lc5153813_Emmentaler-1.png",
+   "stem": "lc5153813",
+   "font": "Emmentaler",
+   "page": 1,
+   "bytes": 510580,
+   "sha256": "ffa4bcc5fcc9e756b4deaf17f6710bdcc8904a89b1a92e0b93a58b5de2f7e302"
+  },
+  {
+   "png": "data-gen/score-corpus/t32-renders/shard2/lc5974308_mscz_Emmentaler-2.png",
+   "stem": "lc5974308_mscz",
+   "font": "Emmentaler",
+   "page": 2,
+   "bytes": 595305,
+   "sha256": "30ef80d10212998160562114b7a1f94ba62cb19ea58883e63a78765b5a539174"
+  },
+  {
+   "png": "data-gen/score-corpus/t32-renders/shard6/sq7397765_Emmentaler-6.png",
+   "stem": "sq7397765",
+   "font": "Emmentaler",
+   "page": 6,
+   "bytes": 330357,
+   "sha256": "f615bb693c4c65ee56162090d2d32de30eab73b25a9789f77f2fd03ccafc1c6e"
+  },
+  {
+   "png": "data-gen/score-corpus/t32-renders/shard4/lc6548435_Emmentaler-4.png",
+   "stem": "lc6548435",
+   "font": "Emmentaler",
+   "page": 4,
+   "bytes": 661846,
+   "sha256": "52330d7a4a31ab1c07a1c0bd8947d3fff1d654e018b2f402070cd96fa73cfa4d"
+  },
+  {
+   "png": "data-gen/score-corpus/t32-renders/shard6/sq10527526_Emmentaler-5.png",
+   "stem": "sq10527526",
+   "font": "Emmentaler",
+   "page": 5,
+   "bytes": 778559,
+   "sha256": "97c58efc94d5463a7ed0e9fd3d84d5142062faf823017c97e879a7e093782cfb"
+  },
+  {
+   "png": "data-gen/score-corpus/t32-renders/shard4/lc4976849_mscz_Emmentaler-1.png",
+   "stem": "lc4976849_mscz",
+   "font": "Emmentaler",
+   "page": 1,
+   "bytes": 676456,
+   "sha256": "cf9d3bf37bd7187512fa04c9b7d0af7df9f48d712f22798ad0abb7eeebc07cba"
+  },
+  {
+   "png": "data-gen/score-corpus/t32-renders/shard7/lc6022146_Emmentaler-2.png",
+   "stem": "lc6022146",
+   "font": "Emmentaler",
+   "page": 2,
+   "bytes": 261066,
+   "sha256": "e6086ff1efeb7c449d9cdc477179762bf2f3691022b41874e0f958f676516cd1"
+  },
+  {
+   "png": "data-gen/score-corpus/t32-renders/shard5/sq7384409_Emmentaler-18.png",
+   "stem": "sq7384409",
+   "font": "Emmentaler",
+   "page": 18,
+   "bytes": 638819,
+   "sha256": "2f561dda5bfedf2f4b4a060b40bfc184aa54c2e127c2882de8592002bb4e7d19"
+  },
+  {
+   "png": "data-gen/score-corpus/t32-renders/shard1/sq9094235_Emmentaler-42.png",
+   "stem": "sq9094235",
+   "font": "Emmentaler",
+   "page": 42,
+   "bytes": 696432,
+   "sha256": "18d8309079caee31d24e5506133ca18775d202ae00d22683bf4c5235738003d0"
+  },
+  {
+   "png": "data-gen/score-corpus/t32-renders/shard5/lc6789668_Emmentaler-22.png",
+   "stem": "lc6789668",
+   "font": "Emmentaler",
+   "page": 22,
+   "bytes": 372606,
+   "sha256": "3e410c09ae418d7bf60be94c190905e4d68fa9addfe16f49b5f470162f04c4d9"
+  },
+  {
+   "png": "data-gen/score-corpus/t32-renders/shard0/sq9071492_Emmentaler-26.png",
+   "stem": "sq9071492",
+   "font": "Emmentaler",
+   "page": 26,
+   "bytes": 694078,
+   "sha256": "bf6d28fa7e4f9a2eb5114d1bdb61fab804bffaea229e7c6e8f4de95bf080eae7"
+  },
+  {
+   "png": "data-gen/score-corpus/t32-renders/shard7/lc6665104_mscz_Emmentaler-2.png",
+   "stem": "lc6665104_mscz",
+   "font": "Emmentaler",
+   "page": 2,
+   "bytes": 511919,
+   "sha256": "22e1d183f47d2c45c11c9b21ecb43cd34deef70292b60642d181d73d26387da1"
+  },
+  {
+   "png": "data-gen/score-corpus/t32-renders/shard7/sq7353137_Emmentaler-10.png",
+   "stem": "sq7353137",
+   "font": "Emmentaler",
+   "page": 10,
+   "bytes": 433375,
+   "sha256": "897723966492c383f54b144d36922cf6cee14fac607ead04bcccbeb48c53c4e0"
+  },
+  {
+   "png": "data-gen/score-corpus/t32-renders/shard1/sq9719026_Emmentaler-32.png",
+   "stem": "sq9719026",
+   "font": "Emmentaler",
+   "page": 32,
+   "bytes": 600989,
+   "sha256": "5e3e668224f0a3433821d5e97834b210ad22204ba216fa54354650a0e9dea6f2"
+  },
+  {
+   "png": "data-gen/score-corpus/t32-renders/shard1/lc6210838_Emmentaler-3.png",
+   "stem": "lc6210838",
+   "font": "Emmentaler",
+   "page": 3,
+   "bytes": 530652,
+   "sha256": "8e069244fe98bf899e41231dcf28d62146995d93cd16a1c936c3dddbe7366b59"
+  },
+  {
+   "png": "data-gen/score-corpus/t32-renders/shard2/lc6207007_Emmentaler-4.png",
+   "stem": "lc6207007",
+   "font": "Emmentaler",
+   "page": 4,
+   "bytes": 229114,
+   "sha256": "25ded90d481307b7ffea076a5a887eaba324892aeaeeadca5b784486c971191f"
+  },
+  {
+   "png": "data-gen/score-corpus/t32-renders/shard0/lc5001648_Emmentaler-6.png",
+   "stem": "lc5001648",
+   "font": "Emmentaler",
+   "page": 6,
+   "bytes": 634110,
+   "sha256": "2045addd0f1bd60cce4709a54c0f9fb5b6029390d9770daaa737758dfcd71632"
+  },
+  {
+   "png": "data-gen/score-corpus/t32-renders/shard0/lc5023438_Emmentaler-1.png",
+   "stem": "lc5023438",
+   "font": "Emmentaler",
+   "page": 1,
+   "bytes": 506920,
+   "sha256": "53350533262b2935def10e1ef1ccb3bc1201ca0ac7caace1ca22f2452e8825e1"
+  },
+  {
+   "png": "data-gen/score-corpus/t32-renders/shard7/lc5987667_Gonville-11.png",
+   "stem": "lc5987667",
+   "font": "Gonville",
+   "page": 11,
+   "bytes": 492221,
+   "sha256": "7e2211079dcd8a57e8dd23ede531671eab01701ffb7675ac841333cc04c85cb6"
+  },
+  {
+   "png": "data-gen/score-corpus/t32-renders/shard0/sq7354505_Gonville-76.png",
+   "stem": "sq7354505",
+   "font": "Gonville",
+   "page": 76,
+   "bytes": 446572,
+   "sha256": "cdfeb02917011d3c545f70c76e7b87cc0a557d33e4b8902df7590c82db450799"
+  },
+  {
+   "png": "data-gen/score-corpus/t32-renders/shard5/lc6404394_Gonville-6.png",
+   "stem": "lc6404394",
+   "font": "Gonville",
+   "page": 6,
+   "bytes": 331501,
+   "sha256": "cbe6d7f5b47efc563a9f5643d183c7cd1dd363da73f9d0960ec13694dc960f9b"
+  },
+  {
+   "png": "data-gen/score-corpus/t32-renders/shard0/lc5905808_mscz_Gonville-3.png",
+   "stem": "lc5905808_mscz",
+   "font": "Gonville",
+   "page": 3,
+   "bytes": 688394,
+   "sha256": "54f604ad717c146658970f47b45d3e8d2c434a513a1fa0a57449015bcaabb628"
+  },
+  {
+   "png": "data-gen/score-corpus/t32-renders/shard5/lc5125008_mscz_Gonville-5.png",
+   "stem": "lc5125008_mscz",
+   "font": "Gonville",
+   "page": 5,
+   "bytes": 568031,
+   "sha256": "b04aee6f0ee3fd056c2a659c823bd8c899878a95ed6e54ee3f5ed53a191fc532"
+  },
+  {
+   "png": "data-gen/score-corpus/t32-renders/shard6/lc6211535_Gonville-1.png",
+   "stem": "lc6211535",
+   "font": "Gonville",
+   "page": 1,
+   "bytes": 614655,
+   "sha256": "f348452f9c6d07c160799d5ad55f0e72d0151cfd99eba2a4a2e214a4a9e58496"
+  },
+  {
+   "png": "data-gen/score-corpus/t32-renders/shard0/lc5855050_Gonville-6.png",
+   "stem": "lc5855050",
+   "font": "Gonville",
+   "page": 6,
+   "bytes": 202050,
+   "sha256": "1952ab7df0998d8d94bc8705f2a7698dece9c12ffd96fa64c9cb9ddc4b9a9132"
+  },
+  {
+   "png": "data-gen/score-corpus/t32-renders/shard1/lc5883655_mscz_Gonville-2.png",
+   "stem": "lc5883655_mscz",
+   "font": "Gonville",
+   "page": 2,
+   "bytes": 493722,
+   "sha256": "a45448f39e99555a91176bb6d016d62916781fa4b7444b82d45ae9f48ae52456"
+  },
+  {
+   "png": "data-gen/score-corpus/t32-renders/shard3/sq7300376_Gonville-12.png",
+   "stem": "sq7300376",
+   "font": "Gonville",
+   "page": 12,
+   "bytes": 438434,
+   "sha256": "dc4cf1dd6d83deda600e5607cd4549e1154dab6d3b55a80a5bd63149e54c278a"
+  },
+  {
+   "png": "data-gen/score-corpus/t32-renders/shard1/lc6661685_mscz_Gonville-3.png",
+   "stem": "lc6661685_mscz",
+   "font": "Gonville",
+   "page": 3,
+   "bytes": 585010,
+   "sha256": "f1e6e73af63656402ba654674f144a521e78e91a1ee88c30a461b0f70af7ddcb"
+  },
+  {
+   "png": "data-gen/score-corpus/t32-renders/shard0/lc6626468_Gonville-14.png",
+   "stem": "lc6626468",
+   "font": "Gonville",
+   "page": 14,
+   "bytes": 250576,
+   "sha256": "b6b5850d82c43ef3974478062d6674e0bda32cf161e7afb40f07a60e6b87ee26"
+  },
+  {
+   "png": "data-gen/score-corpus/t32-renders/shard2/lc5079373_Gonville-13.png",
+   "stem": "lc5079373",
+   "font": "Gonville",
+   "page": 13,
+   "bytes": 394569,
+   "sha256": "e72435c1ba60c918ca3ad8163979da6a83f222b994f94321986858cef953cccf"
+  },
+  {
+   "png": "data-gen/score-corpus/t32-renders/shard4/sq11572051_mscz_Gonville-27.png",
+   "stem": "sq11572051_mscz",
+   "font": "Gonville",
+   "page": 27,
+   "bytes": 678158,
+   "sha256": "1fc3996b63aa6909685b36b56dee54511382403b41d6ae76b929b3ed334266ee"
+  },
+  {
+   "png": "data-gen/score-corpus/t32-renders/shard5/lc5100543_mscz_Gonville-3.png",
+   "stem": "lc5100543_mscz",
+   "font": "Gonville",
+   "page": 3,
+   "bytes": 489764,
+   "sha256": "5489af4260e96e366754f6f276db1847ad0c2460ba7a18b4abff67e8f2c77f64"
+  },
+  {
+   "png": "data-gen/score-corpus/t32-renders/shard7/lc5046249_Gonville-1.png",
+   "stem": "lc5046249",
+   "font": "Gonville",
+   "page": 1,
+   "bytes": 299177,
+   "sha256": "294e31c173055a2a79f20f7232f0c2ae726ba5393c1c7a57e91c291859a7cebe"
+  },
+  {
+   "png": "data-gen/score-corpus/t32-renders/shard5/lc5016512_mscz_Gonville-1.png",
+   "stem": "lc5016512_mscz",
+   "font": "Gonville",
+   "page": 1,
+   "bytes": 458251,
+   "sha256": "9b504545f91d98a3877eeb2a5e36a7121508cd52b211bd13b87a42a8b8cec9d2"
+  },
+  {
+   "png": "data-gen/score-corpus/t32-renders/shard4/lc6434317_mscz_Gonville-4.png",
+   "stem": "lc6434317_mscz",
+   "font": "Gonville",
+   "page": 4,
+   "bytes": 392993,
+   "sha256": "642d5ed988baa75666af5e6724d6819e5c88493225477e466cf6372de1b9f222"
+  },
+  {
+   "png": "data-gen/score-corpus/t32-renders/shard5/lc6764874_mscz_Gonville-5.png",
+   "stem": "lc6764874_mscz",
+   "font": "Gonville",
+   "page": 5,
+   "bytes": 512787,
+   "sha256": "f8325aa039129b85c9ff46428c70fde824ea0671f39136c7567afb6f9e739ffd"
+  },
+  {
+   "png": "data-gen/score-corpus/t32-renders/shard1/lc6684909_mscz_Gonville-8.png",
+   "stem": "lc6684909_mscz",
+   "font": "Gonville",
+   "page": 8,
+   "bytes": 576758,
+   "sha256": "b3c6b9ab54e740db954dccedbcad8549109dbcafd8c18d992f0cc20740f23ecb"
+  },
+  {
+   "png": "data-gen/score-corpus/t32-renders/shard1/sq27306844_mscz_Gonville-27.png",
+   "stem": "sq27306844_mscz",
+   "font": "Gonville",
+   "page": 27,
+   "bytes": 572641,
+   "sha256": "c9e46bcdee2e50213c19e524986fa4280736f0fe07020123515691db3db99c2e"
+  },
+  {
+   "png": "data-gen/score-corpus/t32-renders/shard7/sq9010547_Gonville-41.png",
+   "stem": "sq9010547",
+   "font": "Gonville",
+   "page": 41,
+   "bytes": 557769,
+   "sha256": "10d727b134d3d5549961dbdbd4c7fb3d0aaeffc3cb51513c7b41d51e7838f5c9"
+  },
+  {
+   "png": "data-gen/score-corpus/t32-renders/shard2/sq11246134_mscz_Gonville-52.png",
+   "stem": "sq11246134_mscz",
+   "font": "Gonville",
+   "page": 52,
+   "bytes": 320200,
+   "sha256": "1373535de6ecb4e5f7da0d901ab3ba4809414b8dfe154be7a02431c3d0d8ce6a"
+  },
+  {
+   "png": "data-gen/score-corpus/t32-renders/shard4/lc6611820_mscz_Gonville-3.png",
+   "stem": "lc6611820_mscz",
+   "font": "Gonville",
+   "page": 3,
+   "bytes": 488372,
+   "sha256": "ced7cdb717dc070bf7c4783fa5da3eff01c8c005ecb1e31005ab7148a2913dc9"
+  },
+  {
+   "png": "data-gen/score-corpus/t32-renders/shard1/lc5855050_mscz_Gonville-5.png",
+   "stem": "lc5855050_mscz",
+   "font": "Gonville",
+   "page": 5,
+   "bytes": 613837,
+   "sha256": "5c971ec44cf73a10ecdeda0b019ad802fc400b69d858615efb267297263d3435"
+  },
+  {
+   "png": "data-gen/score-corpus/t32-renders/shard2/lc6117552_Gonville-2.png",
+   "stem": "lc6117552",
+   "font": "Gonville",
+   "page": 2,
+   "bytes": 494906,
+   "sha256": "f947e5668dad1fa0f3630779f340461f9a3714ba02cde33278c2c6aa45e271d1"
+  },
+  {
+   "png": "data-gen/score-corpus/t32-renders/shard7/sq10372717_Gonville-39.png",
+   "stem": "sq10372717",
+   "font": "Gonville",
+   "page": 39,
+   "bytes": 671475,
+   "sha256": "6c69adca48333d0ff15de188c887c40dba96c4b6e39a012b2ed302b6f81d68cc"
+  },
+  {
+   "png": "data-gen/score-corpus/t32-renders/shard4/lc5079521_mscz_Gonville-2.png",
+   "stem": "lc5079521_mscz",
+   "font": "Gonville",
+   "page": 2,
+   "bytes": 596938,
+   "sha256": "88567a157cbfeadf95000d61c56cb0720b0e9cb6a9f649060a176f936e9fb2a7"
+  },
+  {
+   "png": "data-gen/score-corpus/t32-renders/shard2/lc6801790_mscz_Gonville-1.png",
+   "stem": "lc6801790_mscz",
+   "font": "Gonville",
+   "page": 1,
+   "bytes": 640996,
+   "sha256": "e21fcd15303caa28fe9460ed75664363d460fb5395d229d54b324b3ba00d6124"
+  },
+  {
+   "png": "data-gen/score-corpus/t32-renders/shard2/sq7648382_Gonville-12.png",
+   "stem": "sq7648382",
+   "font": "Gonville",
+   "page": 12,
+   "bytes": 183042,
+   "sha256": "df2772aa8ad6f78bd36b1f6f6a6695226a009c448b679940d4a727c9034c51ff"
+  },
+  {
+   "png": "data-gen/score-corpus/t32-renders/shard3/lc6218732_mscz_Gonville-2.png",
+   "stem": "lc6218732_mscz",
+   "font": "Gonville",
+   "page": 2,
+   "bytes": 499522,
+   "sha256": "aa3c49475af0d61dd60c53aac5e3403938ea3f8895c141c9274640da0d73b2c7"
+  },
+  {
+   "png": "data-gen/score-corpus/t32-renders/shard6/lc5071636_mscz_Gonville-4.png",
+   "stem": "lc5071636_mscz",
+   "font": "Gonville",
+   "page": 4,
+   "bytes": 544910,
+   "sha256": "999da1817f43a5a651fb62d53cfa2b9731c2aba9ba166f9d1f678c660fe4f5fe"
+  },
+  {
+   "png": "data-gen/score-corpus/t32-renders/shard2/lc5098659_mscz_Gonville-4.png",
+   "stem": "lc5098659_mscz",
+   "font": "Gonville",
+   "page": 4,
+   "bytes": 529214,
+   "sha256": "69b2723e92181b2c474c61d787df7b2d73e936af5e61cacd9127d6fadd91baef"
+  },
+  {
+   "png": "data-gen/score-corpus/t32-renders/shard6/sq7397765_Gonville-2.png",
+   "stem": "sq7397765",
+   "font": "Gonville",
+   "page": 2,
+   "bytes": 229544,
+   "sha256": "ac951d21fe4153acbcb2f633e125eeab64a344f60f1b145cbfa376678de107c6"
+  },
+  {
+   "png": "data-gen/score-corpus/t32-renders/shard2/lc6264562_mscz_Gonville-1.png",
+   "stem": "lc6264562_mscz",
+   "font": "Gonville",
+   "page": 1,
+   "bytes": 548881,
+   "sha256": "3967fe146d4d1761c70cf6198ec6d5c3fc1b03fd6e22326be040f4b75a450808"
+  },
+  {
+   "png": "data-gen/score-corpus/t32-renders/shard6/lc5067692_Gonville-2.png",
+   "stem": "lc5067692",
+   "font": "Gonville",
+   "page": 2,
+   "bytes": 505151,
+   "sha256": "b564393a62a7645c6eab20daf3a92bfc7da46b13bc21638c73db3813ec854beb"
+  },
+  {
+   "png": "data-gen/score-corpus/t32-renders/shard4/lc5660578_Gonville-1.png",
+   "stem": "lc5660578",
+   "font": "Gonville",
+   "page": 1,
+   "bytes": 665788,
+   "sha256": "839faa4fcc3965cf3dd00047b010d98f2a532fff92412e2e4182762536c9c640"
+  },
+  {
+   "png": "data-gen/score-corpus/t32-renders/shard6/lc6147489_mscz_Gonville-3.png",
+   "stem": "lc6147489_mscz",
+   "font": "Gonville",
+   "page": 3,
+   "bytes": 859307,
+   "sha256": "51b2c10cba5872897d9455ac328bfa9d9701414576d7846e878ba4fa3d3be6b4"
+  },
+  {
+   "png": "data-gen/score-corpus/t32-renders/shard2/lc5026084_mscz_Gonville-2.png",
+   "stem": "lc5026084_mscz",
+   "font": "Gonville",
+   "page": 2,
+   "bytes": 742297,
+   "sha256": "97671a132d02bb47738fc2d015111cc1e8d04ac457406dc2d7be0c5ce54d80aa"
+  },
+  {
+   "png": "data-gen/score-corpus/t32-renders/shard3/lc6764425_mscz_Gonville-1.png",
+   "stem": "lc6764425_mscz",
+   "font": "Gonville",
+   "page": 1,
+   "bytes": 392286,
+   "sha256": "0f36a68adedff06524ea6bc4c7c99b7bcda1f99ba151a2f6811f3c2b050c8a82"
+  },
+  {
+   "png": "data-gen/score-corpus/t32-renders/shard6/sq8885571_Gonville-33.png",
+   "stem": "sq8885571",
+   "font": "Gonville",
+   "page": 33,
+   "bytes": 287449,
+   "sha256": "9a3ff05ac3737198bf6822122064b4997fa0b913e312dff702141b43f6472477"
+  },
+  {
+   "png": "data-gen/score-corpus/t32-renders/shard1/sq8438999_Gonville-11.png",
+   "stem": "sq8438999",
+   "font": "Gonville",
+   "page": 11,
+   "bytes": 415962,
+   "sha256": "bfd3d49d2ad74a6daa22e716b2552201c3e12144409f541a419135bb781311eb"
+  },
+  {
+   "png": "data-gen/score-corpus/t32-renders/shard0/lc5062143_Gonville-1.png",
+   "stem": "lc5062143",
+   "font": "Gonville",
+   "page": 1,
+   "bytes": 380294,
+   "sha256": "8057e62655af43322199b84bcd094c353e7469190585c2f1d511a6d3bb6bed13"
+  },
+  {
+   "png": "data-gen/score-corpus/t32-renders/shard3/sq7872392_Gonville-1.png",
+   "stem": "sq7872392",
+   "font": "Gonville",
+   "page": 1,
+   "bytes": 611962,
+   "sha256": "c25f933565c4dc6c64ce122c3385eea977c34de2ed28e8a67b482f95e2c09865"
+  },
+  {
+   "png": "data-gen/score-corpus/t32-renders/shard7/lc5998497_mscz_Gonville-2.png",
+   "stem": "lc5998497_mscz",
+   "font": "Gonville",
+   "page": 2,
+   "bytes": 593673,
+   "sha256": "f6642bc577eb30254cf0e971c0018e42bc51929cce58ab02a3aea413de046d17"
+  },
+  {
+   "png": "data-gen/score-corpus/t32-renders/shard7/sq26052757_mscz_Gonville-1.png",
+   "stem": "sq26052757_mscz",
+   "font": "Gonville",
+   "page": 1,
+   "bytes": 473616,
+   "sha256": "33b4da7988fa1c61128157a57e87bcbb4d2986f3afe2f7ba15f92c3db2c365cb"
+  },
+  {
+   "png": "data-gen/score-corpus/t32-renders/shard1/sq9719026_Gonville-10.png",
+   "stem": "sq9719026",
+   "font": "Gonville",
+   "page": 10,
+   "bytes": 110716,
+   "sha256": "69142b7cbdb343d2e4ab718b032ad12b6c3f267947abc254de9b8edbcfc1bd30"
+  },
+  {
+   "png": "data-gen/score-corpus/t32-renders/shard3/lc6449397_mscz_Gonville-5.png",
+   "stem": "lc6449397_mscz",
+   "font": "Gonville",
+   "page": 5,
+   "bytes": 508979,
+   "sha256": "f07727aa1a0136fee4358ac3c955c976c715e38a5beb5771b1bcb49c7a26c937"
+  },
+  {
+   "png": "data-gen/score-corpus/t32-renders/shard4/lc6635391_mscz_Gonville-5.png",
+   "stem": "lc6635391_mscz",
+   "font": "Gonville",
+   "page": 5,
+   "bytes": 570388,
+   "sha256": "ebcfc63b3012f12b57e35c0860a15f7b884e8127a6c4595b82ac7d996081cd3b"
+  },
+  {
+   "png": "data-gen/score-corpus/t32-renders/shard1/sq9094235_Gonville-14.png",
+   "stem": "sq9094235",
+   "font": "Gonville",
+   "page": 14,
+   "bytes": 680959,
+   "sha256": "cdda194b1baf11ce7ad1466fb87b628d1955ef9acccc54be3f27c671063c50f9"
+  },
+  {
+   "png": "data-gen/score-corpus/t32-renders/shard1/lc28789279_mscz_Gonville-2.png",
+   "stem": "lc28789279_mscz",
+   "font": "Gonville",
+   "page": 2,
+   "bytes": 635277,
+   "sha256": "de0210f5123312170dca07429ba37ae1cdf277a32bf98a86b8743ef414d52686"
+  },
+  {
+   "png": "data-gen/score-corpus/t32-renders/shard4/sq8071278_Leland-15.png",
+   "stem": "sq8071278",
+   "font": "Leland",
+   "page": 15,
+   "bytes": 252295,
+   "sha256": "7084d28266e013b2607568aee6bf8a2c0d5dcf120b173a24053a0577467ae5b6"
+  },
+  {
+   "png": "data-gen/score-corpus/t32-renders/shard1/lc5906774_Leland-2.png",
+   "stem": "lc5906774",
+   "font": "Leland",
+   "page": 2,
+   "bytes": 192166,
+   "sha256": "424f6971830150719cc2e605f734d3f28cc1d1440c990de3a27ca498b9af5d8a"
+  },
+  {
+   "png": "data-gen/score-corpus/t32-renders/shard0/lc5007181_mscz_Leland-4.png",
+   "stem": "lc5007181_mscz",
+   "font": "Leland",
+   "page": 4,
+   "bytes": 656532,
+   "sha256": "7efdf59277757411fee39b1c46c5e92a2dc56ca49fbf1b3c08c5682391cf0efe"
+  },
+  {
+   "png": "data-gen/score-corpus/t32-renders/shard4/lc6425218_Leland-2.png",
+   "stem": "lc6425218",
+   "font": "Leland",
+   "page": 2,
+   "bytes": 498858,
+   "sha256": "806940bc931ae3c1cb80d88194dc077c5da6bdd0916572c6bbc7bf498599a812"
+  },
+  {
+   "png": "data-gen/score-corpus/t32-renders/shard7/sq8623643_Leland-5.png",
+   "stem": "sq8623643",
+   "font": "Leland",
+   "page": 5,
+   "bytes": 669331,
+   "sha256": "70fa33d91028c68c29272c3093c4d75c1fdd1d4a9ae2df931d4362b31ef60e50"
+  },
+  {
+   "png": "data-gen/score-corpus/t32-renders/shard0/lc5987667_mscz_Leland-11.png",
+   "stem": "lc5987667_mscz",
+   "font": "Leland",
+   "page": 11,
+   "bytes": 599449,
+   "sha256": "8b3923671d3b6b37739cca778707bd0b0c6f4ce455d2006c5826cbcc0889c73f"
+  },
+  {
+   "png": "data-gen/score-corpus/t32-renders/shard6/lc5079394_mscz_Leland-3.png",
+   "stem": "lc5079394_mscz",
+   "font": "Leland",
+   "page": 3,
+   "bytes": 488367,
+   "sha256": "bbde0d08231e8f16a4d59c35a98ffd25adde519d16471049e307701d7138c8b1"
+  },
+  {
+   "png": "data-gen/score-corpus/t32-renders/shard0/lc6686901_mscz_Leland-2.png",
+   "stem": "lc6686901_mscz",
+   "font": "Leland",
+   "page": 2,
+   "bytes": 603190,
+   "sha256": "6496627bad8252667c34bc1a4aaa69699541b1767b5b143813a5aa22ec519400"
+  },
+  {
+   "png": "data-gen/score-corpus/t32-renders/shard6/lc6050301_mscz_Leland-1.png",
+   "stem": "lc6050301_mscz",
+   "font": "Leland",
+   "page": 1,
+   "bytes": 638010,
+   "sha256": "4f51cf5262a702f304ab5a3b303e5fd49c45d2cb0b10c3e446a9449d9c026044"
+  },
+  {
+   "png": "data-gen/score-corpus/t32-renders/shard4/sq7302602_Leland-39.png",
+   "stem": "sq7302602",
+   "font": "Leland",
+   "page": 39,
+   "bytes": 297845,
+   "sha256": "4002df41b0fb0f70185cc04e3a568f9a6f3a4122c846f332624ea7d401ee69e4"
+  },
+  {
+   "png": "data-gen/score-corpus/t32-renders/shard7/lc6488630_Leland-1.png",
+   "stem": "lc6488630",
+   "font": "Leland",
+   "page": 1,
+   "bytes": 508570,
+   "sha256": "0b3f56cdae3efa81b4a7ca99a1da0ba9f31f8cfd0ae6a845f04f74cfd9d19f6b"
+  },
+  {
+   "png": "data-gen/score-corpus/t32-renders/shard5/lc6207045_mscz_Leland-5.png",
+   "stem": "lc6207045_mscz",
+   "font": "Leland",
+   "page": 5,
+   "bytes": 498394,
+   "sha256": "c745acea582f87d8a83f5dc2df3d4c4bd134b85d1e0770d7105018c80f17c93f"
+  },
+  {
+   "png": "data-gen/score-corpus/t32-renders/shard6/lc5712131_Leland-7.png",
+   "stem": "lc5712131",
+   "font": "Leland",
+   "page": 7,
+   "bytes": 604770,
+   "sha256": "f606888d1936b1dd4e3fc250e1565a9bb3d3b58bef4faf83f28bdd8fad59a262"
+  },
+  {
+   "png": "data-gen/score-corpus/t32-renders/shard6/lc5016637_Leland-4.png",
+   "stem": "lc5016637",
+   "font": "Leland",
+   "page": 4,
+   "bytes": 195670,
+   "sha256": "7a70706d93ec80a8529769c7d13960678c03620348033d395d7ba24ea3191213"
+  },
+  {
+   "png": "data-gen/score-corpus/t32-renders/shard0/sq9071492_Leland-7.png",
+   "stem": "sq9071492",
+   "font": "Leland",
+   "page": 7,
+   "bytes": 544241,
+   "sha256": "dddd07858ba60ef46424e5e282ff5d4524624bab02caa046f4f75c5035cf5bb5"
+  },
+  {
+   "png": "data-gen/score-corpus/t32-renders/shard4/sq7383977_Leland-15.png",
+   "stem": "sq7383977",
+   "font": "Leland",
+   "page": 15,
+   "bytes": 426603,
+   "sha256": "4bcd4460835c61a60e2f9f7d82f1ecf7c0985367f2d747177cdf495e46a29c89"
+  },
+  {
+   "png": "data-gen/score-corpus/t32-renders/shard4/lc5857981_Leland-3.png",
+   "stem": "lc5857981",
+   "font": "Leland",
+   "page": 3,
+   "bytes": 429329,
+   "sha256": "a8613b549677b7d8dced6900bc845e8852ecd6719dadef44f480550966fa0671"
+  },
+  {
+   "png": "data-gen/score-corpus/t32-renders/shard7/sq9608209_Leland-47.png",
+   "stem": "sq9608209",
+   "font": "Leland",
+   "page": 47,
+   "bytes": 601137,
+   "sha256": "b436651cfe917e947f1caa146c7a1fdd46f4cf6b5d7c0f08e0747c68c2f78886"
+  },
+  {
+   "png": "data-gen/score-corpus/t32-renders/shard4/sq26406961_mscz_Leland-15.png",
+   "stem": "sq26406961_mscz",
+   "font": "Leland",
+   "page": 15,
+   "bytes": 678077,
+   "sha256": "85912e4ba86feb85634df50f674974172ded48ddbf04a4b82bf6335c78f0c165"
+  },
+  {
+   "png": "data-gen/score-corpus/t32-renders/shard4/lc6221650_mscz_Leland-2.png",
+   "stem": "lc6221650_mscz",
+   "font": "Leland",
+   "page": 2,
+   "bytes": 525889,
+   "sha256": "ffb496bc6e3e14f50f0bfcb3d368cd2479f8c41a183c6fb2712bea8cf8de5139"
+  },
+  {
+   "png": "data-gen/score-corpus/t32-renders/shard2/sq34038344_mscz_Leland-27.png",
+   "stem": "sq34038344_mscz",
+   "font": "Leland",
+   "page": 27,
+   "bytes": 636834,
+   "sha256": "45a44ce040b0053c03b50ed92c945157d0e355f9cdd9166acbbede7ddc77391c"
+  },
+  {
+   "png": "data-gen/score-corpus/t32-renders/shard1/lc6260168_mscz_Leland-2.png",
+   "stem": "lc6260168_mscz",
+   "font": "Leland",
+   "page": 2,
+   "bytes": 595099,
+   "sha256": "4cf44b12c618c85a5a2fdb1ca51368cf56e0251372f2e05f9b59dce5a9269850"
+  },
+  {
+   "png": "data-gen/score-corpus/t32-renders/shard4/lc6789660_mscz_Leland-8.png",
+   "stem": "lc6789660_mscz",
+   "font": "Leland",
+   "page": 8,
+   "bytes": 416417,
+   "sha256": "870c6516ffeb54e4564e7cc9fbd1cab2993c398230dd884d2e5ea61b9af05ad2"
+  },
+  {
+   "png": "data-gen/score-corpus/t32-renders/shard4/sq11572051_mscz_Leland-25.png",
+   "stem": "sq11572051_mscz",
+   "font": "Leland",
+   "page": 25,
+   "bytes": 580609,
+   "sha256": "9ddc5935c886ff7375ba226cd038ee001bf63d8a727795a1f27a418535d64583"
+  },
+  {
+   "png": "data-gen/score-corpus/t32-renders/shard1/sq9094235_Leland-14.png",
+   "stem": "sq9094235",
+   "font": "Leland",
+   "page": 14,
+   "bytes": 682498,
+   "sha256": "bac37a52987551dbfbb70b2441e23fb35d6331fcb913795a3ac2f759602c63ef"
+  },
+  {
+   "png": "data-gen/score-corpus/t32-renders/shard4/lc6548435_Leland-2.png",
+   "stem": "lc6548435",
+   "font": "Leland",
+   "page": 2,
+   "bytes": 658720,
+   "sha256": "fe62108bfb2125ff531dc0ee11b5429ad749630e5d28faf1e76c6e187c6648d0"
+  },
+  {
+   "png": "data-gen/score-corpus/t32-renders/shard4/sq8940236_Leland-62.png",
+   "stem": "sq8940236",
+   "font": "Leland",
+   "page": 62,
+   "bytes": 104692,
+   "sha256": "951ee7fcba4e579880b0eb6b728b105b64159bef18693fb912582e7efa432e8e"
+  },
+  {
+   "png": "data-gen/score-corpus/t32-renders/shard3/sq7108150_Leland-13.png",
+   "stem": "sq7108150",
+   "font": "Leland",
+   "page": 13,
+   "bytes": 631051,
+   "sha256": "05a313386e15b6a589c333959de4359a186b586212a8bd5109dac36239b47f19"
+  },
+  {
+   "png": "data-gen/score-corpus/t32-renders/shard1/sq27306844_mscz_Leland-36.png",
+   "stem": "sq27306844_mscz",
+   "font": "Leland",
+   "page": 36,
+   "bytes": 623138,
+   "sha256": "257368f408c3d2f7089db78706a9bb4319a1e3b95f0dcf20538b737007101056"
+  },
+  {
+   "png": "data-gen/score-corpus/t32-renders/shard6/lc6670960_mscz_Leland-2.png",
+   "stem": "lc6670960_mscz",
+   "font": "Leland",
+   "page": 2,
+   "bytes": 725770,
+   "sha256": "e7f66a9cdf4b41476ff17cb6ef07946838bca86479a4aac42b2008629b551579"
+  },
+  {
+   "png": "data-gen/score-corpus/t32-renders/shard0/sq25403263_mscz_Leland-55.png",
+   "stem": "sq25403263_mscz",
+   "font": "Leland",
+   "page": 55,
+   "bytes": 519453,
+   "sha256": "aff9a785161ead7691abab50cfac0fe14778b3644deace257fac18c1f9bd9216"
+  },
+  {
+   "png": "data-gen/score-corpus/t32-renders/shard4/lc6434317_mscz_Leland-1.png",
+   "stem": "lc6434317_mscz",
+   "font": "Leland",
+   "page": 1,
+   "bytes": 370458,
+   "sha256": "d6550ade83d826ba4488fc483b3dbeed6ad9caf18e9adb688fd7b5909d8f50d6"
+  },
+  {
+   "png": "data-gen/score-corpus/t32-renders/shard0/sq11154985_Leland-1.png",
+   "stem": "sq11154985",
+   "font": "Leland",
+   "page": 1,
+   "bytes": 556269,
+   "sha256": "5e36d6827c771df2974ad51f23a9be21dc4677692d827a1768055aded71df416"
+  },
+  {
+   "png": "data-gen/score-corpus/t32-renders/shard2/lc6245971_mscz_Leland-2.png",
+   "stem": "lc6245971_mscz",
+   "font": "Leland",
+   "page": 2,
+   "bytes": 654148,
+   "sha256": "10834b2d82cd0db03e3441e18544ee1c63377307181be1ae0ec735f51b75f0f3"
+  },
+  {
+   "png": "data-gen/score-corpus/t32-renders/shard1/lc5983679_mscz_Leland-6.png",
+   "stem": "lc5983679_mscz",
+   "font": "Leland",
+   "page": 6,
+   "bytes": 375377,
+   "sha256": "405b28ce5ae0ffcf0b591f4a76f4173e67447d9776e290451b5c3b229af3f9cb"
+  },
+  {
+   "png": "data-gen/score-corpus/t32-renders/shard0/lc5987937_mscz_Leland-2.png",
+   "stem": "lc5987937_mscz",
+   "font": "Leland",
+   "page": 2,
+   "bytes": 521379,
+   "sha256": "faebd07ef9c2df3e4c049fec11e670fafdd23420c8234ed2f51752e66d2e85cb"
+  },
+  {
+   "png": "data-gen/score-corpus/t32-renders/shard4/sq24807751_mscz_Leland-2.png",
+   "stem": "sq24807751_mscz",
+   "font": "Leland",
+   "page": 2,
+   "bytes": 804913,
+   "sha256": "18d41e15660df2cc4d342b5dba0172596f2094658f943b8eb054f06e70edc57b"
+  },
+  {
+   "png": "data-gen/score-corpus/t32-renders/shard6/lc5879039_Leland-9.png",
+   "stem": "lc5879039",
+   "font": "Leland",
+   "page": 9,
+   "bytes": 648038,
+   "sha256": "72293de3b8f9744ed19336334eae89e5a6ebf9c26a4d0efe07523affd760a610"
+  },
+  {
+   "png": "data-gen/score-corpus/t32-renders/shard2/sq13541194_mscz_Leland-11.png",
+   "stem": "sq13541194_mscz",
+   "font": "Leland",
+   "page": 11,
+   "bytes": 567185,
+   "sha256": "787df319b10f03da309830decabc12d1590f7b36ebef3080ce7c1014a7566d29"
+  },
+  {
+   "png": "data-gen/score-corpus/t32-renders/shard7/lc5069058_mscz_Leland-3.png",
+   "stem": "lc5069058_mscz",
+   "font": "Leland",
+   "page": 3,
+   "bytes": 591040,
+   "sha256": "5c523091dedba682a490d3937717f28c320098516a42404bf553647777c27305"
+  },
+  {
+   "png": "data-gen/score-corpus/t32-renders/shard5/lc5725144_mscz_Leland-2.png",
+   "stem": "lc5725144_mscz",
+   "font": "Leland",
+   "page": 2,
+   "bytes": 572247,
+   "sha256": "bd1dde412364bea9631f547a895ff5694481d0acd8d99a488a5b2cc3fe6c38a3"
+  },
+  {
+   "png": "data-gen/score-corpus/t32-renders/shard1/sq12772795_Leland-7.png",
+   "stem": "sq12772795",
+   "font": "Leland",
+   "page": 7,
+   "bytes": 377649,
+   "sha256": "b6f917cbba075eebc8f502b8c6afb3146c4db52498984c22dd91bd81ba5eb63b"
+  },
+  {
+   "png": "data-gen/score-corpus/t32-renders/shard6/lc6054227_Leland-1.png",
+   "stem": "lc6054227",
+   "font": "Leland",
+   "page": 1,
+   "bytes": 455902,
+   "sha256": "8e76f19eb358ddb8945af9325a6067594ef55ef95d7af5132759b470d00c3ee9"
+  },
+  {
+   "png": "data-gen/score-corpus/t32-renders/shard3/lc6472842_Leland-10.png",
+   "stem": "lc6472842",
+   "font": "Leland",
+   "page": 10,
+   "bytes": 167834,
+   "sha256": "8fc4876d97e9472fcbe00c7589f38efe72420e770e60466d24d56c6aba149808"
+  },
+  {
+   "png": "data-gen/score-corpus/t32-renders/shard6/lc6901197_Leland-3.png",
+   "stem": "lc6901197",
+   "font": "Leland",
+   "page": 3,
+   "bytes": 116897,
+   "sha256": "5e9047d2529cc534b1d7dc928c8f53ac3b0404b4195daf8319b69c3135122857"
+  },
+  {
+   "png": "data-gen/score-corpus/t32-renders/shard2/lc6202466_Leland-3.png",
+   "stem": "lc6202466",
+   "font": "Leland",
+   "page": 3,
+   "bytes": 228664,
+   "sha256": "152982596b6c29ec825fb06916e6bba0d72780926187b16771d4c144b27b7d06"
+  },
+  {
+   "png": "data-gen/score-corpus/t32-renders/shard7/lc6389103_Leland-1.png",
+   "stem": "lc6389103",
+   "font": "Leland",
+   "page": 1,
+   "bytes": 439543,
+   "sha256": "45d756687ed1c7c488a60323389ac942dc2293b4f8838c4506c3b3cf5b6fb403"
+  },
+  {
+   "png": "data-gen/score-corpus/t32-renders/shard2/lc5936324_Leland-3.png",
+   "stem": "lc5936324",
+   "font": "Leland",
+   "page": 3,
+   "bytes": 603143,
+   "sha256": "8c5f50fff267809507aa4663562496158c5ef39af6774af796884af5c7345804"
+  },
+  {
+   "png": "data-gen/score-corpus/t32-renders/shard0/sq8913219_Leland-33.png",
+   "stem": "sq8913219",
+   "font": "Leland",
+   "page": 33,
+   "bytes": 382509,
+   "sha256": "400b0025dd41715429a67033601ab8c2f0b3685502b8b19a27da0251a71ac344"
+  },
+  {
+   "png": "data-gen/score-corpus/t32-renders/shard1/lc6788150_mscz_Leland-4.png",
+   "stem": "lc6788150_mscz",
+   "font": "Leland",
+   "page": 4,
+   "bytes": 557600,
+   "sha256": "abfc45cd04362204e0dda63625223fee6ad5f9d1f6de6dfc2c6726842d50bbfd"
+  },
+  {
+   "png": "data-gen/score-corpus/t32-renders/shard0/lc6312216_MuseJazz-1.png",
+   "stem": "lc6312216",
+   "font": "MuseJazz",
+   "page": 1,
+   "bytes": 402807,
+   "sha256": "762af85ce68166c38eaede7790a41e175c487946a827d25dabf2df4764ac2927"
+  },
+  {
+   "png": "data-gen/score-corpus/t32-renders/shard0/lc6075217_mscz_MuseJazz-2.png",
+   "stem": "lc6075217_mscz",
+   "font": "MuseJazz",
+   "page": 2,
+   "bytes": 512232,
+   "sha256": "fac79e4fb7227fc2514c7f0476bda224cc838ecfa885a2c7834baaf505e5f533"
+  },
+  {
+   "png": "data-gen/score-corpus/t32-renders/shard3/lc6600532_MuseJazz-8.png",
+   "stem": "lc6600532",
+   "font": "MuseJazz",
+   "page": 8,
+   "bytes": 457624,
+   "sha256": "8326fef19ba220cbc9ff4a2dcfd7b4d3f961db8e02ea965e33e5f0e314a08821"
+  },
+  {
+   "png": "data-gen/score-corpus/t32-renders/shard1/lc5840434_MuseJazz-1.png",
+   "stem": "lc5840434",
+   "font": "MuseJazz",
+   "page": 1,
+   "bytes": 572610,
+   "sha256": "1d17433bb16eae32f278c6960f2eacaec17514604dc065c1004622d785519963"
+  },
+  {
+   "png": "data-gen/score-corpus/t32-renders/shard2/sq15624112_MuseJazz-19.png",
+   "stem": "sq15624112",
+   "font": "MuseJazz",
+   "page": 19,
+   "bytes": 610236,
+   "sha256": "aa22ce2c98342e55cede3ccaede8ede109229201740d49b68b66055c4a13aaee"
+  },
+  {
+   "png": "data-gen/score-corpus/t32-renders/shard2/lc6449397_MuseJazz-6.png",
+   "stem": "lc6449397",
+   "font": "MuseJazz",
+   "page": 6,
+   "bytes": 441754,
+   "sha256": "a50267f2e101c5af58a1c33880e288b54a33e5d6bd59405f0c2ddc483cc34acc"
+  },
+  {
+   "png": "data-gen/score-corpus/t32-renders/shard7/lc6617779_mscz_MuseJazz-3.png",
+   "stem": "lc6617779_mscz",
+   "font": "MuseJazz",
+   "page": 3,
+   "bytes": 457765,
+   "sha256": "8d01190b00cec16fb05030cf7242a173865dc2f4ce162c72a235c029a95a34d7"
+  },
+  {
+   "png": "data-gen/score-corpus/t32-renders/shard5/lc5071636_MuseJazz-3.png",
+   "stem": "lc5071636",
+   "font": "MuseJazz",
+   "page": 3,
+   "bytes": 446630,
+   "sha256": "92b88858d6a3c94d943b06071a6641ab28e7fcb908c576c0e4c2d114d3750b4b"
+  },
+  {
+   "png": "data-gen/score-corpus/t32-renders/shard2/lc6788555_MuseJazz-2.png",
+   "stem": "lc6788555",
+   "font": "MuseJazz",
+   "page": 2,
+   "bytes": 424333,
+   "sha256": "52555355b9a4259e3cb86fccd8d63ff47b9cac41bf1b3dd7283e728544e38ba2"
+  },
+  {
+   "png": "data-gen/score-corpus/t32-renders/shard5/lc6789668_MuseJazz-26.png",
+   "stem": "lc6789668",
+   "font": "MuseJazz",
+   "page": 26,
+   "bytes": 354015,
+   "sha256": "c60b404e8ea351414f056dd6a7068cf28293702344cc12d342c53def722e41f3"
+  },
+  {
+   "png": "data-gen/score-corpus/t32-renders/shard3/lc6245972_mscz_MuseJazz-6.png",
+   "stem": "lc6245972_mscz",
+   "font": "MuseJazz",
+   "page": 6,
+   "bytes": 660341,
+   "sha256": "b6619c5e6e8cd9d97b4def491f8cfafc37249278d5bc3cdcf758881a14c01b3a"
+  },
+  {
+   "png": "data-gen/score-corpus/t32-renders/shard1/lc5098657_mscz_MuseJazz-3.png",
+   "stem": "lc5098657_mscz",
+   "font": "MuseJazz",
+   "page": 3,
+   "bytes": 597590,
+   "sha256": "3519c89b675573ced2d86774279399996201301c591e4910aab936854c0a9dfa"
+  },
+  {
+   "png": "data-gen/score-corpus/t32-renders/shard1/sq9719026_MuseJazz-11.png",
+   "stem": "sq9719026",
+   "font": "MuseJazz",
+   "page": 11,
+   "bytes": 513377,
+   "sha256": "9a637332f915bd410d1db168c1b352bfdbc082d7314f2229fb801fee228d7ba3"
+  },
+  {
+   "png": "data-gen/score-corpus/t32-renders/shard3/sq7541288_MuseJazz-33.png",
+   "stem": "sq7541288",
+   "font": "MuseJazz",
+   "page": 33,
+   "bytes": 729709,
+   "sha256": "f0b08e11867bbc4643c3942c1ef92ef27d344e91108bf53527c224b1643f3093"
+  },
+  {
+   "png": "data-gen/score-corpus/t32-renders/shard7/lc6179246_mscz_MuseJazz-3.png",
+   "stem": "lc6179246_mscz",
+   "font": "MuseJazz",
+   "page": 3,
+   "bytes": 755472,
+   "sha256": "5b7f6ddd564beea2c19fcaf24337b88ebf8f8f1cd10675f8147535c4028cab6a"
+  },
+  {
+   "png": "data-gen/score-corpus/t32-renders/shard5/lc6182173_mscz_MuseJazz-8.png",
+   "stem": "lc6182173_mscz",
+   "font": "MuseJazz",
+   "page": 8,
+   "bytes": 676242,
+   "sha256": "c11c5ad93016e32869684047722486659e6f21c3075460c6e392dbefdd6c4bb5"
+  },
+  {
+   "png": "data-gen/score-corpus/t32-renders/shard1/lc29092718_mscz_MuseJazz-1.png",
+   "stem": "lc29092718_mscz",
+   "font": "MuseJazz",
+   "page": 1,
+   "bytes": 605599,
+   "sha256": "685655465fca1e308788a01ab23eca3b39d91ed017aee2c5df8901ce5b59a80e"
+  },
+  {
+   "png": "data-gen/score-corpus/t32-renders/shard2/lc6581778_MuseJazz-6.png",
+   "stem": "lc6581778",
+   "font": "MuseJazz",
+   "page": 6,
+   "bytes": 132542,
+   "sha256": "e4b4fa6026d7ef2499eb9eddbc617b4d139c8a8292c394ce4fe6dc2cf1653ade"
+  },
+  {
+   "png": "data-gen/score-corpus/t32-renders/shard3/lc6548281_mscz_MuseJazz-7.png",
+   "stem": "lc6548281_mscz",
+   "font": "MuseJazz",
+   "page": 7,
+   "bytes": 414132,
+   "sha256": "41c6cf136db4eec90fb44b1101b331aa78b0ff65d67c92cfd42fc67a09fe2490"
+  },
+  {
+   "png": "data-gen/score-corpus/t32-renders/shard2/sq8928855_MuseJazz-1.png",
+   "stem": "sq8928855",
+   "font": "MuseJazz",
+   "page": 1,
+   "bytes": 414391,
+   "sha256": "ded21bdfba08659a34d4700fe90525bd28b4401f5d9bbf8b66dd02e4f8f5c15c"
+  },
+  {
+   "png": "data-gen/score-corpus/t32-renders/shard1/sq7358579_MuseJazz-49.png",
+   "stem": "sq7358579",
+   "font": "MuseJazz",
+   "page": 49,
+   "bytes": 583250,
+   "sha256": "7a952d7a0aa526938cac2ab6acbf5f948fcf17d8f2fdc88813f8ec8557457212"
+  },
+  {
+   "png": "data-gen/score-corpus/t32-renders/shard7/sq8623643_MuseJazz-50.png",
+   "stem": "sq8623643",
+   "font": "MuseJazz",
+   "page": 50,
+   "bytes": 345401,
+   "sha256": "acbe2ee306445612dd683e83ecf6c7b7839c417c46a140713b4cc420c311e183"
+  },
+  {
+   "png": "data-gen/score-corpus/t32-renders/shard6/lc5087729_mscz_MuseJazz-3.png",
+   "stem": "lc5087729_mscz",
+   "font": "MuseJazz",
+   "page": 3,
+   "bytes": 518444,
+   "sha256": "be2cb88f5b9e44e128160ced8dc85c0cda0c5277ff85528ac513424f838b002c"
+  },
+  {
+   "png": "data-gen/score-corpus/t32-renders/shard1/sq7643891_mscz_MuseJazz-22.png",
+   "stem": "sq7643891_mscz",
+   "font": "MuseJazz",
+   "page": 22,
+   "bytes": 641592,
+   "sha256": "c50fc04bdb5064b9af242baddf08fcd916f0b1992bac45f2f72a809f97642060"
+  },
+  {
+   "png": "data-gen/score-corpus/t32-renders/shard3/sq8823783_MuseJazz-10.png",
+   "stem": "sq8823783",
+   "font": "MuseJazz",
+   "page": 10,
+   "bytes": 700088,
+   "sha256": "ba5ab9ce7bdf0519dba1035e53401afb118cd2d8fd971887e9cc72fa049e7cf7"
+  },
+  {
+   "png": "data-gen/score-corpus/t32-renders/shard4/lc6686265_mscz_MuseJazz-11.png",
+   "stem": "lc6686265_mscz",
+   "font": "MuseJazz",
+   "page": 11,
+   "bytes": 538434,
+   "sha256": "3afd187efca484f2cb2069daf9adf8807d6e1c496546d59cc4b136e55ace8415"
+  },
+  {
+   "png": "data-gen/score-corpus/t32-renders/shard3/sq8938822_MuseJazz-44.png",
+   "stem": "sq8938822",
+   "font": "MuseJazz",
+   "page": 44,
+   "bytes": 571405,
+   "sha256": "dc3f75b0c3dfe0fa5bb8efdfada2fc5abf63bdbded7b70accbbb76760022ab80"
+  },
+  {
+   "png": "data-gen/score-corpus/t32-renders/shard3/sq25717423_mscz_MuseJazz-24.png",
+   "stem": "sq25717423_mscz",
+   "font": "MuseJazz",
+   "page": 24,
+   "bytes": 911774,
+   "sha256": "39ec60172f905c2acfd5b456f3d89b33d7964f8e9d249d21c1cf5dce4008f869"
+  },
+  {
+   "png": "data-gen/score-corpus/t32-renders/shard6/lc5052714_mscz_MuseJazz-1.png",
+   "stem": "lc5052714_mscz",
+   "font": "MuseJazz",
+   "page": 1,
+   "bytes": 598403,
+   "sha256": "1a9da4b60dc38f1909e4a4be5eb1600d92575358873ec9ae1b1e1897a3842f82"
+  },
+  {
+   "png": "data-gen/score-corpus/t32-renders/shard7/lc6214587_mscz_MuseJazz-5.png",
+   "stem": "lc6214587_mscz",
+   "font": "MuseJazz",
+   "page": 5,
+   "bytes": 665041,
+   "sha256": "8516300e60bcca27822980ed12a7e37d51f4a5f509020b7e1093f01e515f5ec9"
+  },
+  {
+   "png": "data-gen/score-corpus/t32-renders/shard4/lc4946239_mscz_MuseJazz-1.png",
+   "stem": "lc4946239_mscz",
+   "font": "MuseJazz",
+   "page": 1,
+   "bytes": 697499,
+   "sha256": "bcd1bd64d6c7798f88ef13cc840a069c956c090fdb1eac78d40a4c307b1d4cdb"
+  },
+  {
+   "png": "data-gen/score-corpus/t32-renders/shard2/lc5079450_mscz_MuseJazz-3.png",
+   "stem": "lc5079450_mscz",
+   "font": "MuseJazz",
+   "page": 3,
+   "bytes": 504934,
+   "sha256": "c785a3b9d646c8f2fc61217efcb1fc43a67dc868d9a32ce3907868fee9dc28ac"
+  },
+  {
+   "png": "data-gen/score-corpus/t32-renders/shard1/lc4999607_mscz_MuseJazz-9.png",
+   "stem": "lc4999607_mscz",
+   "font": "MuseJazz",
+   "page": 9,
+   "bytes": 484804,
+   "sha256": "9dbe5e69551e7406c3ea0a65fb2839ef098e91c3e98772e330165063522f03b7"
+  },
+  {
+   "png": "data-gen/score-corpus/t32-renders/shard7/sq8437280_MuseJazz-10.png",
+   "stem": "sq8437280",
+   "font": "MuseJazz",
+   "page": 10,
+   "bytes": 627042,
+   "sha256": "431504a28d0a7b8e63487978d366512b46f1421226ef1ba4b7acdd7e8bf07ee6"
+  },
+  {
+   "png": "data-gen/score-corpus/t32-renders/shard7/lc6002429_mscz_MuseJazz-3.png",
+   "stem": "lc6002429_mscz",
+   "font": "MuseJazz",
+   "page": 3,
+   "bytes": 580919,
+   "sha256": "9e4d133f40a35c5e6e10ace8ea57de2532b3a4d40dfe75716c3fb5381a427c73"
+  },
+  {
+   "png": "data-gen/score-corpus/t32-renders/shard0/lc6626468_MuseJazz-4.png",
+   "stem": "lc6626468",
+   "font": "MuseJazz",
+   "page": 4,
+   "bytes": 374923,
+   "sha256": "fe3b5fd4ab785e595656a821c110f17b23b0514ab815581d1e9e135eb29cdc3b"
+  },
+  {
+   "png": "data-gen/score-corpus/t32-renders/shard3/sq8796660_MuseJazz-2.png",
+   "stem": "sq8796660",
+   "font": "MuseJazz",
+   "page": 2,
+   "bytes": 517219,
+   "sha256": "af2c4405f250e7c50cd069bcefc37f99f0aabe9427744f18d0f1d7119b366596"
+  },
+  {
+   "png": "data-gen/score-corpus/t32-renders/shard5/lc5001965_MuseJazz-1.png",
+   "stem": "lc5001965",
+   "font": "MuseJazz",
+   "page": 1,
+   "bytes": 366171,
+   "sha256": "1ec5d20a35bf6ea8a575bdedb93949c5b5178147ce4b04c23af4b379afc81b01"
+  },
+  {
+   "png": "data-gen/score-corpus/t32-renders/shard0/lc6474604_MuseJazz-15.png",
+   "stem": "lc6474604",
+   "font": "MuseJazz",
+   "page": 15,
+   "bytes": 417521,
+   "sha256": "3bbfa2aaa3b2cff5a78ec5d5b578238174fbaad84edf5dec45a7bca8b27be935"
+  },
+  {
+   "png": "data-gen/score-corpus/t32-renders/shard0/lc6888209_MuseJazz-2.png",
+   "stem": "lc6888209",
+   "font": "MuseJazz",
+   "page": 2,
+   "bytes": 599589,
+   "sha256": "ad1846ded084f7e272c984098c7d3c9f7ba913655d9c64688d12bfff04c7e1ee"
+  },
+  {
+   "png": "data-gen/score-corpus/t32-renders/shard1/lc6902615_MuseJazz-8.png",
+   "stem": "lc6902615",
+   "font": "MuseJazz",
+   "page": 8,
+   "bytes": 473685,
+   "sha256": "1af79d579550aae4f5a2b1343a8344e98818bc2741ee48571f945a01b1a25d8e"
+  },
+  {
+   "png": "data-gen/score-corpus/t32-renders/shard0/lc6068212_mscz_MuseJazz-3.png",
+   "stem": "lc6068212_mscz",
+   "font": "MuseJazz",
+   "page": 3,
+   "bytes": 727455,
+   "sha256": "53aab459758ce80889081ca034dbb58f922186c70a7f9d60908f03bcb84441d5"
+  },
+  {
+   "png": "data-gen/score-corpus/t32-renders/shard6/lc5998497_MuseJazz-3.png",
+   "stem": "lc5998497",
+   "font": "MuseJazz",
+   "page": 3,
+   "bytes": 471753,
+   "sha256": "c939f1c4165d1965f41b9642bf4cc6b5776a203060c51641b7dbd75f4f5fce80"
+  },
+  {
+   "png": "data-gen/score-corpus/t32-renders/shard5/lc6510065_MuseJazz-12.png",
+   "stem": "lc6510065",
+   "font": "MuseJazz",
+   "page": 12,
+   "bytes": 375030,
+   "sha256": "ccbfce3189cd812faa99ee5a09e7951cc98f74e041432e78213827aef8c7d0e6"
+  },
+  {
+   "png": "data-gen/score-corpus/t32-renders/shard0/lc6762153_mscz_MuseJazz-3.png",
+   "stem": "lc6762153_mscz",
+   "font": "MuseJazz",
+   "page": 3,
+   "bytes": 429869,
+   "sha256": "b95cd4680198b9cda7d8787bea784d7df9b1755820b99ceee519eb6fc2bcc9f8"
+  },
+  {
+   "png": "data-gen/score-corpus/t32-renders/shard1/lc6177442_mscz_MuseJazz-3.png",
+   "stem": "lc6177442_mscz",
+   "font": "MuseJazz",
+   "page": 3,
+   "bytes": 519022,
+   "sha256": "7ade2772d3d4689e16b90cccf57e5ec7dcb464619f4ee1ae118945f29e94e6f8"
+  },
+  {
+   "png": "data-gen/score-corpus/t32-renders/shard7/lc5079539_mscz_MuseJazz-6.png",
+   "stem": "lc5079539_mscz",
+   "font": "MuseJazz",
+   "page": 6,
+   "bytes": 637731,
+   "sha256": "57b89bd600a05de883917c46c634ff6d4c0fbcfda2c97534dee7d9483a6e598b"
+  },
+  {
+   "png": "data-gen/score-corpus/t32-renders/shard7/lc5987667_MuseJazz-8.png",
+   "stem": "lc5987667",
+   "font": "MuseJazz",
+   "page": 8,
+   "bytes": 563488,
+   "sha256": "2f80260fc964de1a8cf05c78a9b5a42c9e0cb997a79b7a389700a55d48065074"
+  },
+  {
+   "png": "data-gen/score-corpus/t32-renders/shard6/sq26652775_mscz_MuseJazz-8.png",
+   "stem": "sq26652775_mscz",
+   "font": "MuseJazz",
+   "page": 8,
+   "bytes": 714398,
+   "sha256": "06ca91ddb82e53db6af7836ad462a86efc710f74d36a69e851014464af434964"
+  },
+  {
+   "png": "data-gen/score-corpus/t32-renders/shard7/sq9010547_MuseJazz-34.png",
+   "stem": "sq9010547",
+   "font": "MuseJazz",
+   "page": 34,
+   "bytes": 581982,
+   "sha256": "b27a0ee6d3f5b9ffaf0e6c871cf2d6ca5a888b7d51d7823740564de2653a2406"
+  },
+  {
+   "png": "data-gen/score-corpus/t32-renders/shard5/sq35524196_mscz_Petaluma-3.png",
+   "stem": "sq35524196_mscz",
+   "font": "Petaluma",
+   "page": 3,
+   "bytes": 614782,
+   "sha256": "5a7a7465a0c6c392e468efab1773ec90a8af536e7d5fe55cb1ecc5254efd4321"
+  },
+  {
+   "png": "data-gen/score-corpus/t32-renders/shard4/sq8853405_Petaluma-36.png",
+   "stem": "sq8853405",
+   "font": "Petaluma",
+   "page": 36,
+   "bytes": 590869,
+   "sha256": "20f4dbfb68f31ac92c9ebd0d69825424d5f8254ecbc2ca57880e03cbe4ef08d2"
+  },
+  {
+   "png": "data-gen/score-corpus/t32-renders/shard4/lc5079521_mscz_Petaluma-3.png",
+   "stem": "lc5079521_mscz",
+   "font": "Petaluma",
+   "page": 3,
+   "bytes": 590413,
+   "sha256": "b5e256ca43eb3b15d57a35202b41da73e3a9d1d59cefe67a96bf4623718a6346"
+  },
+  {
+   "png": "data-gen/score-corpus/t32-renders/shard7/sq9608209_Petaluma-29.png",
+   "stem": "sq9608209",
+   "font": "Petaluma",
+   "page": 29,
+   "bytes": 267639,
+   "sha256": "9d02e43c7a28af659cd336ede1bd70e46e2fc4e82f759b84997eb4ab751aa1d4"
+  },
+  {
+   "png": "data-gen/score-corpus/t32-renders/shard2/sq15624112_Petaluma-25.png",
+   "stem": "sq15624112",
+   "font": "Petaluma",
+   "page": 25,
+   "bytes": 592077,
+   "sha256": "ebe6a9675e39336ef80c176aed16118fd9383d9a5a09e7b03fa117fef049f108"
+  },
+  {
+   "png": "data-gen/score-corpus/t32-renders/shard5/sq8944152_mscz_Petaluma-31.png",
+   "stem": "sq8944152_mscz",
+   "font": "Petaluma",
+   "page": 31,
+   "bytes": 710306,
+   "sha256": "523f5bbf295eb3c5bd1fcbc0fb4510b476e0b9e8adbcf218c4fd1c1c9a612f02"
+  },
+  {
+   "png": "data-gen/score-corpus/t32-renders/shard2/sq8741475_Petaluma-44.png",
+   "stem": "sq8741475",
+   "font": "Petaluma",
+   "page": 44,
+   "bytes": 679076,
+   "sha256": "22ebac69ffee40f5c6e0f7e511b2b51375cc3243b51500248f3f0bfd97928460"
+  },
+  {
+   "png": "data-gen/score-corpus/t32-renders/shard5/lc5015410_mscz_Petaluma-3.png",
+   "stem": "lc5015410_mscz",
+   "font": "Petaluma",
+   "page": 3,
+   "bytes": 563547,
+   "sha256": "05034926b54f5bbbf4188482895d24bcb79f630c6e3e3ee2527b5cf357bc8089"
+  },
+  {
+   "png": "data-gen/score-corpus/t32-renders/shard2/lc5026084_mscz_Petaluma-4.png",
+   "stem": "lc5026084_mscz",
+   "font": "Petaluma",
+   "page": 4,
+   "bytes": 664249,
+   "sha256": "4ffb3011a476226f1bb4b3b84e77d0b6c9f510868d328bedcb2dea56b9857ea6"
+  },
+  {
+   "png": "data-gen/score-corpus/t32-renders/shard1/lc6447910_mscz_Petaluma-1.png",
+   "stem": "lc6447910_mscz",
+   "font": "Petaluma",
+   "page": 1,
+   "bytes": 465601,
+   "sha256": "d63e70190e90ad64bb9d237dd7a9b44fd2644c2aee773aa94552a99c96d281bc"
+  },
+  {
+   "png": "data-gen/score-corpus/t32-renders/shard5/lc6548435_mscz_Petaluma-3.png",
+   "stem": "lc6548435_mscz",
+   "font": "Petaluma",
+   "page": 3,
+   "bytes": 537030,
+   "sha256": "dc1b652b93552872270cc9b75ce1afb6cb48c9e230e827eb3bc23a102565c213"
+  },
+  {
+   "png": "data-gen/score-corpus/t32-renders/shard7/lc5987667_Petaluma-14.png",
+   "stem": "lc5987667",
+   "font": "Petaluma",
+   "page": 14,
+   "bytes": 639632,
+   "sha256": "a9d67a567e9cd007422f279bd6a8ac2c9b13e411555c16c0336afaa3ce62633b"
+  },
+  {
+   "png": "data-gen/score-corpus/t32-renders/shard7/lc6214587_mscz_Petaluma-2.png",
+   "stem": "lc6214587_mscz",
+   "font": "Petaluma",
+   "page": 2,
+   "bytes": 529442,
+   "sha256": "4e3523aa5637bb56301f84da43afaeb1fd887a64b86620bb4c185b171c682cad"
+  },
+  {
+   "png": "data-gen/score-corpus/t32-renders/shard5/sq7158117_Petaluma-25.png",
+   "stem": "sq7158117",
+   "font": "Petaluma",
+   "page": 25,
+   "bytes": 575443,
+   "sha256": "8ce78ddbca16a87724f75aee41137669e47befd21d35e6fd85d52c1bc8976ec2"
+  },
+  {
+   "png": "data-gen/score-corpus/t32-renders/shard1/lc5033057_mscz_Petaluma-3.png",
+   "stem": "lc5033057_mscz",
+   "font": "Petaluma",
+   "page": 3,
+   "bytes": 566114,
+   "sha256": "e6f790d641fccb7be8be016535b5bf70a2516546aee7ebec4f411853e352b21f"
+  },
+  {
+   "png": "data-gen/score-corpus/t32-renders/shard2/lc6601231_Petaluma-3.png",
+   "stem": "lc6601231",
+   "font": "Petaluma",
+   "page": 3,
+   "bytes": 564855,
+   "sha256": "6e73db7c6ae461bb8e0b49c16595143cc9ed036401debf2ab3475b6819dda0f7"
+  },
+  {
+   "png": "data-gen/score-corpus/t32-renders/shard3/lc5823419_Petaluma-2.png",
+   "stem": "lc5823419",
+   "font": "Petaluma",
+   "page": 2,
+   "bytes": 159297,
+   "sha256": "9bab2359e522c49f1f9ccb67c940a7d0499f4d9c2dc6052a2a676d446c378075"
+  },
+  {
+   "png": "data-gen/score-corpus/t32-renders/shard0/sq11154985_Petaluma-13.png",
+   "stem": "sq11154985",
+   "font": "Petaluma",
+   "page": 13,
+   "bytes": 616197,
+   "sha256": "9646f1bdf971e1a12126517cce58f873e5895978b5de39efa92d6ba5628a9dcc"
+  },
+  {
+   "png": "data-gen/score-corpus/t32-renders/shard6/lc6218315_mscz_Petaluma-3.png",
+   "stem": "lc6218315_mscz",
+   "font": "Petaluma",
+   "page": 3,
+   "bytes": 552587,
+   "sha256": "9406020214695a25f2b877c953eeaaa90f2e405a0b18119b2eefaee65e2fa31d"
+  },
+  {
+   "png": "data-gen/score-corpus/t32-renders/shard7/lc29421746_mscz_Petaluma-1.png",
+   "stem": "lc29421746_mscz",
+   "font": "Petaluma",
+   "page": 1,
+   "bytes": 586938,
+   "sha256": "762e6f496002889cc5e908fb78b2a59519de7e56eca5def77f1e56d0d1adeaf3"
+  },
+  {
+   "png": "data-gen/score-corpus/t32-renders/shard2/lc6378337_mscz_Petaluma-2.png",
+   "stem": "lc6378337_mscz",
+   "font": "Petaluma",
+   "page": 2,
+   "bytes": 704055,
+   "sha256": "44ee7e9833e28e1ca43e6c41452284d004ee9dcc09955b2f01e3a4312eeccb77"
+  },
+  {
+   "png": "data-gen/score-corpus/t32-renders/shard6/sq10527526_Petaluma-40.png",
+   "stem": "sq10527526",
+   "font": "Petaluma",
+   "page": 40,
+   "bytes": 624140,
+   "sha256": "fa601852092188bf6378b0051b63c2d033a83c635eb65845bc888704ca08e057"
+  },
+  {
+   "png": "data-gen/score-corpus/t32-renders/shard6/lc6573240_Petaluma-3.png",
+   "stem": "lc6573240",
+   "font": "Petaluma",
+   "page": 3,
+   "bytes": 77140,
+   "sha256": "c06cf82c27a96045eb5aac88af301ff23ca9cf997cabd946dd842edde645054a"
+  },
+  {
+   "png": "data-gen/score-corpus/t32-renders/shard5/lc6574450_mscz_Petaluma-2.png",
+   "stem": "lc6574450_mscz",
+   "font": "Petaluma",
+   "page": 2,
+   "bytes": 699082,
+   "sha256": "680918cf08b8a3fc54a01f74632f1e6cecd577fd1681fdcf1905bdbbfcb40b2a"
+  },
+  {
+   "png": "data-gen/score-corpus/t32-renders/shard1/lc6974646_mscz_Petaluma-2.png",
+   "stem": "lc6974646_mscz",
+   "font": "Petaluma",
+   "page": 2,
+   "bytes": 454120,
+   "sha256": "0ba9074dc069c76fa50d4d48501e271815959c4ac6c508398e5a5c32753be90c"
+  },
+  {
+   "png": "data-gen/score-corpus/t32-renders/shard3/sq8823783_Petaluma-43.png",
+   "stem": "sq8823783",
+   "font": "Petaluma",
+   "page": 43,
+   "bytes": 588603,
+   "sha256": "1f98a9f6fe63cfbc88dda4c430a25b52d46e3774bde3a8207dcc37a313898a5d"
+  },
+  {
+   "png": "data-gen/score-corpus/t32-renders/shard1/sq11164006_Petaluma-59.png",
+   "stem": "sq11164006",
+   "font": "Petaluma",
+   "page": 59,
+   "bytes": 157601,
+   "sha256": "b609706ad3f67aaec1e8805437d99dd7155e588b683879eaf5a9c07706b59e9c"
+  },
+  {
+   "png": "data-gen/score-corpus/t32-renders/shard5/lc5079394_Petaluma-6.png",
+   "stem": "lc5079394",
+   "font": "Petaluma",
+   "page": 6,
+   "bytes": 483961,
+   "sha256": "c5b8a42c5555a1883adf1b8956a461d5f228cb327436de5ea6757b987ca786c5"
+  },
+  {
+   "png": "data-gen/score-corpus/t32-renders/shard7/lc6581327_mscz_Petaluma-4.png",
+   "stem": "lc6581327_mscz",
+   "font": "Petaluma",
+   "page": 4,
+   "bytes": 547454,
+   "sha256": "79e9de1569e7807d08c8d21557ebb2eabdcdbd081dfd60245201dfd7e3a808cc"
+  },
+  {
+   "png": "data-gen/score-corpus/t32-renders/shard5/lc6169445_mscz_Petaluma-2.png",
+   "stem": "lc6169445_mscz",
+   "font": "Petaluma",
+   "page": 2,
+   "bytes": 767103,
+   "sha256": "73ba8451131ba662476c66e7a23254b7d709f8e9eff89d0c177a67b18438e106"
+  },
+  {
+   "png": "data-gen/score-corpus/t32-renders/shard3/sq7108150_Petaluma-52.png",
+   "stem": "sq7108150",
+   "font": "Petaluma",
+   "page": 52,
+   "bytes": 460681,
+   "sha256": "646b3ce6780a9e1975290de5e5a75d7727c2ab9208cec4eae7c99847561d57dc"
+  },
+  {
+   "png": "data-gen/score-corpus/t32-renders/shard4/sq9160476_mscz_Petaluma-16.png",
+   "stem": "sq9160476_mscz",
+   "font": "Petaluma",
+   "page": 16,
+   "bytes": 156534,
+   "sha256": "3eb922cd3424f1fefc19767b29ef1e1a24b430013894e51b51f879163dadfe8d"
+  },
+  {
+   "png": "data-gen/score-corpus/t32-renders/shard1/lc5098657_mscz_Petaluma-1.png",
+   "stem": "lc5098657_mscz",
+   "font": "Petaluma",
+   "page": 1,
+   "bytes": 636123,
+   "sha256": "416a7675e28c2b43411282c315c6dc56bc7b82e6732272688274590bde34a439"
+  },
+  {
+   "png": "data-gen/score-corpus/t32-renders/shard2/sq22638631_mscz_Petaluma-29.png",
+   "stem": "sq22638631_mscz",
+   "font": "Petaluma",
+   "page": 29,
+   "bytes": 785395,
+   "sha256": "d40a7024d499ad72379980449afa8e2a2c69bf82f59c0b583c3de5f9cd2c1f0d"
+  },
+  {
+   "png": "data-gen/score-corpus/t32-renders/shard6/sq7397765_Petaluma-26.png",
+   "stem": "sq7397765",
+   "font": "Petaluma",
+   "page": 26,
+   "bytes": 413904,
+   "sha256": "df0b1837f7f3bb462162746ba66ef7dd2692624446a79176f5bd80a0d8be5dea"
+  },
+  {
+   "png": "data-gen/score-corpus/t32-renders/shard0/sq8811375_Petaluma-11.png",
+   "stem": "sq8811375",
+   "font": "Petaluma",
+   "page": 11,
+   "bytes": 493347,
+   "sha256": "10cd5961ab2459b4fa17ced5c82949d2d4093a4dfd9dd3616c124c0c4b1f9a5d"
+  },
+  {
+   "png": "data-gen/score-corpus/t32-renders/shard4/sq8071278_Petaluma-27.png",
+   "stem": "sq8071278",
+   "font": "Petaluma",
+   "page": 27,
+   "bytes": 491742,
+   "sha256": "af3ff36f3073a61d64df2efe5f8ed0cb65aaf9e306119bd9e9652e41a5b9b46a"
+  },
+  {
+   "png": "data-gen/score-corpus/t32-renders/shard2/lc5197231_Petaluma-1.png",
+   "stem": "lc5197231",
+   "font": "Petaluma",
+   "page": 1,
+   "bytes": 582273,
+   "sha256": "99292b37cd0ea995f82ff152acfa0ccda852362141f047810aba86a00b98e6b3"
+  },
+  {
+   "png": "data-gen/score-corpus/t32-renders/shard2/lc6611657_Petaluma-7.png",
+   "stem": "lc6611657",
+   "font": "Petaluma",
+   "page": 7,
+   "bytes": 178684,
+   "sha256": "1c789cb9eea6a667b9b50827387be65b7b30e85c1d6787fca0e816c9cd4ce988"
+  },
+  {
+   "png": "data-gen/score-corpus/t32-renders/shard7/sq7577795_Petaluma-10.png",
+   "stem": "sq7577795",
+   "font": "Petaluma",
+   "page": 10,
+   "bytes": 547820,
+   "sha256": "6aab3f3d1dafc0f89f3b08d305fa77d1dfd78758a9dd20b08817199edc2f7df2"
+  },
+  {
+   "png": "data-gen/score-corpus/t32-renders/shard3/lc6581778_mscz_Petaluma-3.png",
+   "stem": "lc6581778_mscz",
+   "font": "Petaluma",
+   "page": 3,
+   "bytes": 559299,
+   "sha256": "a66a7670dda01912a9149e10ca849379685dd141a308156fe411ee63a614cb2e"
+  },
+  {
+   "png": "data-gen/score-corpus/t32-renders/shard6/sq22948888_mscz_Petaluma-3.png",
+   "stem": "sq22948888_mscz",
+   "font": "Petaluma",
+   "page": 3,
+   "bytes": 824208,
+   "sha256": "1bfe362336fad12c92a67d0cfbde737ef0301338ad0bedd6a1a2daae81730d2c"
+  },
+  {
+   "png": "data-gen/score-corpus/t32-renders/shard7/lc6789677_mscz_Petaluma-5.png",
+   "stem": "lc6789677_mscz",
+   "font": "Petaluma",
+   "page": 5,
+   "bytes": 258436,
+   "sha256": "9ad8ebb4408dec6e024acfffcfb137ee59f60840e02b6427b101e3b8a9ff910a"
+  },
+  {
+   "png": "data-gen/score-corpus/t32-renders/shard5/lc6477819_Petaluma-1.png",
+   "stem": "lc6477819",
+   "font": "Petaluma",
+   "page": 1,
+   "bytes": 406131,
+   "sha256": "fe9025b216c279ffdd75c8683e1bdeb6c759e844de03bc5c182aa84015ecec96"
+  },
+  {
+   "png": "data-gen/score-corpus/t32-renders/shard2/lc5121692_mscz_Petaluma-1.png",
+   "stem": "lc5121692_mscz",
+   "font": "Petaluma",
+   "page": 1,
+   "bytes": 479978,
+   "sha256": "dafa8174d0e69d849033de994b9df7556ca3d840346e300f68e8a9092ad15e86"
+  },
+  {
+   "png": "data-gen/score-corpus/t32-renders/shard5/lc6447758_Petaluma-4.png",
+   "stem": "lc6447758",
+   "font": "Petaluma",
+   "page": 4,
+   "bytes": 503470,
+   "sha256": "7eeea36c62823b7947fe98ddf6f9a9157fb1abaaf136a3f1bd352b3d8df3dcc5"
+  },
+  {
+   "png": "data-gen/score-corpus/t32-renders/shard3/sq7872392_Petaluma-50.png",
+   "stem": "sq7872392",
+   "font": "Petaluma",
+   "page": 50,
+   "bytes": 469216,
+   "sha256": "957b684766bc61b7bbdc7fbe680cd676b59da90379d874faa72a76329520aa39"
+  },
+  {
+   "png": "data-gen/score-corpus/t32-renders/shard0/sq7588853_Petaluma-47.png",
+   "stem": "sq7588853",
+   "font": "Petaluma",
+   "page": 47,
+   "bytes": 440844,
+   "sha256": "d83b5a202709f1e26559e75a2f9f1a829e0e6d0187bc7ecdf967a9df4276ff00"
+  },
+  {
+   "png": "data-gen/score-corpus/t32-renders/shard6/sq29218964_mscz_Petaluma-31.png",
+   "stem": "sq29218964_mscz",
+   "font": "Petaluma",
+   "page": 31,
+   "bytes": 618418,
+   "sha256": "80d3d9302cc141b49c4eb5899b13a839f5782db100be27545d40be60b322dab5"
+  },
+  {
+   "png": "data-gen/score-corpus/t32-renders/shard0/sq8630159_Petaluma-30.png",
+   "stem": "sq8630159",
+   "font": "Petaluma",
+   "page": 30,
+   "bytes": 591792,
+   "sha256": "f6a2aaee8f18a994ad49eb7773c256d80de596cffd1697930c8ae311f0279550"
+  }
+ ]
+}
