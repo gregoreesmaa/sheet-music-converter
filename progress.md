@@ -1921,3 +1921,11 @@ All numbers below are measured on disk, never projected.
   clean tables after unwarp). NEXT: full-corpus sim+sidecar
   generation, then the 10k-step WITH/without-sim gate fine-tune
   pair (bar +0.02).
+- **S16b table warp DONE TDD (2026-11-14, 2/2 new + 294/294 green
+  exit 0).** `warp_table` maps rectify control points through the
+  sim homography analytically (strip-frame `D @ H @ S` composition
+  documented in `simulate_screen_variant`, which now returns its
+  warp). Identity exact; independent direct-warp resampling agrees
+  <0.5 px. Caught+fixed 2 corrupted edit landings (a `return out,
+  dst` typo and a dropped tuple return — both found by the new
+  tests RED, verified fixed GREEN, not by re-reading the diff).

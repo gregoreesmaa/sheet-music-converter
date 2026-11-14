@@ -20,7 +20,8 @@ import random
 import cv2
 import numpy as np
 
-__all__ = ['simulate_screen_photo']
+__all__ = ['simulate_screen_photo', 'simulate_screen_variant',
+           'warp_table']
 
 
 def _display_lattice(page):
@@ -126,3 +127,98 @@ def simulate_screen_photo(page, seed=0, photo_wh=(800, 600),
     if not ok:
         raise RuntimeError('jpeg encode failed')
     return cv2.imdecode(buf, cv2.IMREAD_COLOR), dst
+
+
+def simulate_screen_variant(page, seed=0, jpeg_quality=None):
+    """Post-alignment training variant: same frame, camera photometrics.
+
+    The S16 pipeline aligns photos BEFORE training (homography+TPS),
+    so training sees geometry-correct pages with camera photometrics:
+    subpixel-mosaic resampling (mild rotation/scale for moire),
+    defocus, metered exposure, light vignette, sensor noise, JPEG.
+    Output has the input's ``(h, w)`` frame. Returns ``(img, H)`` with
+    the exact warp applied, so callers warp the strip's rectify table
+    with :func:`warp_table` instead of trusting stale geometry.
+    Deterministic by seed.
+    """
+    rng = random.Random(seed)
+    screen = _display_lattice(page)
+    sh, sw = screen.shape[:2]
+    h, w = screen.shape[:2][0], sw // 3
+    ang = rng.uniform(-0.5, 0.5)
+    scl = rng.uniform(1.0, 1.05)
+    mat = cv2.getRotationMatrix2D((sw / 2.0, sh / 2.0), ang, scl)
+    shot = cv2.warpAffine(screen, mat, (sw, sh),
+                          flags=cv2.INTER_LINEAR,
+                          borderMode=cv2.BORDER_REPLICATE)
+    H = np.eye(3)
+    H[:2, :] = mat
+    # Strip-frame equivalent of the screen-frame warp: screen coords
+    # are 3x-stretched strips (S), the output downsamples 3:1 in x
+    # (D); tables live in strip coordinates, so they take D @ H @ S.
+    S = np.diag([3.0, 1.0, 1.0])
+    D = np.diag([1.0 / 3.0, 1.0, 1.0])
+    H = D @ H @ S
+    # Downsample the 3x subpixel width back to page frame.
+    shot = cv2.resize(shot, (w, h), interpolation=cv2.INTER_AREA)
+    shot = cv2.GaussianBlur(shot, (0, 0), rng.uniform(0.3, 0.8))
+    subj = float(shot.reshape(-1, 3).mean())
+    gain = min(max(170.0 / max(subj, 1.0), 0.5), 4.0)
+    shot = shot * gain + rng.uniform(-4.0, 4.0)
+    yy, xx = np.mgrid[0:h, 0:w].astype(np.float32)
+    r2 = (((xx - w / 2) / (w / 2)) ** 2
+          + ((yy - h / 2) / (h / 2)) ** 2) / 2.0
+    shot = shot * (1.0 - 0.12 * np.clip(r2, 0.0, 1.0))[:, :, None]
+    shot = np.clip(shot, 0, 255)
+    shot = (shot + np.random.RandomState(seed + 1).randn(*shot.shape)
+            * rng.uniform(0.6, 1.4))
+    shot = np.clip(shot, 0, 255).astype(np.uint8)
+    if jpeg_quality is None:
+        jpeg_quality = rng.randint(85, 95)
+    ok, buf = cv2.imencode('.jpg', shot,
+                           [cv2.IMWRITE_JPEG_QUALITY, jpeg_quality])
+    if not ok:
+        raise RuntimeError('jpeg encode failed')
+    return cv2.imdecode(buf, cv2.IMREAD_COLOR), H
+
+
+def warp_table(table, H, out_w):
+    """Map a staff table through a projective warp, analytically.
+
+    ``table`` is the ``curves_to_table`` format (``w_in`` width,
+    per-line y-values at ``stride`` columns). Every dense curve point
+    is pushed through ``H`` and resampled onto the output grid, so the
+    returned table describes the warped image exactly (up to the
+    format's native stride-8 quantization) — no detection needed, no
+    silent mismatch. Raises on control-point/width mismatch like
+    ``table_to_curves`` does.
+    """
+    w_in = int(table['w_in'])
+    stride = int(table.get('stride', 8))
+    H = np.asarray(H, dtype=np.float64)
+    grid = np.arange(w_in, dtype=np.float64)
+    src = np.array([i for i in range(0, w_in, stride)]
+                   + ([w_in - 1] if (w_in - 1) % stride else []),
+                   dtype=np.float64)
+    out = {'stride': stride, 'w_in': int(out_w), 'staves': []}
+    for staff in table['staves']:
+        lines = []
+        for rows in staff:
+            a = np.asarray(rows, dtype=np.float64)
+            if a.shape[0] != src.shape[0]:
+                raise ValueError('table/w_in shape mismatch: '
+                                 '%s vs %s' % (a.shape, src.shape))
+            y = np.interp(grid, src, a)
+            pts = np.stack([grid, y], axis=1)
+            hp = (H @ np.hstack(
+                [pts, np.ones((len(pts), 1))]).T).T
+            hp = hp[:, :2] / hp[:, 2:3]
+            order = np.argsort(hp[:, 0])
+            gx = np.array(
+                [i for i in range(0, out_w, stride)]
+                + ([out_w - 1] if (out_w - 1) % stride else []),
+                dtype=np.float64)
+            gy = np.interp(gx, hp[order][:, 0], hp[order][:, 1])
+            lines.append([round(float(v), 2) for v in gy])
+        out['staves'].append(lines)
+    return out
