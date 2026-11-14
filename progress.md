@@ -1932,6 +1932,16 @@ All numbers below are measured on disk, never projected.
   (the previously-red eval test). WITHOUT this, the S13
   from-scratch retrain would be unevaluable — this was the last
   blocker before launch.
+- **S13 LAUNCHED from scratch (2026-11-14, `D:/tmp/t32s13`).**
+  100k steps, S10-exact recipe (lr 1.5e-4, trunk x0.5, warmup 500,
+  cosine, bs2/acc4, sample-p 0.15, tok-w 5.0, tok-drop 0.4, no-amp,
+  seed 1) + bundle (stride 4x8, aux-w 0.3/every 1, heat-dropout 0,
+  coord-w 1.0/every 1) + handink, NO sim (DROPped). 83,899 pairs
+  (= S10 exactly — sims correctly absent without --simshots).
+  Step-1 loss 5.62, aux 0.70, coord 0.0024 all live; VRAM 15.9/16.4
+  GB (tight — bs1/acc8 fallback ready if OOM). PASS bar: suite31
+  photo F1 +0.10 over ckpt-100000 (0.356 → ≥0.456). Interim gates:
+  train-eval trend + photo probes at 30k/60k.
 - **S16b table warp DONE TDD (2026-11-14, 2/2 new + 294/294 green
   exit 0).** `warp_table` maps rectify control points through the
   sim homography analytically (strip-frame `D @ H @ S` composition

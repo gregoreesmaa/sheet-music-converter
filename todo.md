@@ -116,16 +116,16 @@ Gate: solo GPU; one spike at a time; record PASS/DROP + evidence in
 - [x] **S10 — Scribble/hand-ink data** → PASS (photo 0.356 vs 0.327, +0.029 over control; PROMOTED to training mix)
 - [ ] **S11 — Staff-indexed gaze** (queued; weeks build, after S10)
 - [ ] **S12 — RNN-T transducer** (queued; biggest build, last)
-- [ ] **S13 — Full-corpus bundled retrain** (S13a stride-4x8 + S13b aux/dropout + S13c x-coord supervision DONE 2026-11-14 TDD: 9/9 + 258/258 green, 4 dose smokes; runbook aux-w 0.3/dropout 0/coord-w 1.0; bundle code-complete, from-scratch retrain waits on S16 captures)
+- [ ] **S13 — Full-corpus bundled retrain** (bundle code-complete 2026-11-14; LAUNCHED from scratch same day: `D:/tmp/t32s13`, 100k steps, S10-exact recipe + stride 4x8 + aux-w 0.3 + coord-w 1.0 + handink, NO simshots (S16b DROP), synthetic-only per user decision. PASS bar: photo F1 +0.10 over ckpt-100000.)
 - [ ] **S14 — Trunk capacity swap** (queued; after S13)
 - [ ] **S15 — Piece-level priors rescore** (slice 1 DONE 2026-11-14: 26×top-4 lattices, byte-identical, all-diverse; slice 2 verdict DONE: no headroom +0.004, LM train NOT justified — parked behind S13)
-- [ ] **S16 — Real print-and-shoot pairs** (print variant REJECTED 2026-11-14; S16b-sim gate verdict DROP 2026-11-14: sim photo 0.351 vs S10 0.356, bar missed; user one-phone captures still open as the real-capture arm — else S13 runs synthetic-only)
+- [x] **S16 — Real print-and-shoot pairs** (DROPPED entirely 2026-11-14 per user decision: print variant rejected as too costly, sim gate failed +0.02 bar, no real captures taken. S13 proceeds synthetic-only.)
 - [ ] **S17 — Measure-local render-and-compare verifier** (slices 1+2 DONE 2026-11-14 TDD: scorer/beam-pick/spread, 273/273 green; 26-strip probes: resid r=-0.13, miss r=-0.29, spread r=+0.46 — no discriminating signal, errors are identity misreads; slice 3 re-decode queued behind S13 retrain)
 - [ ] **S18 — Factored event-tuple heads** (parked; after S13–S17)
 
 ### Forward program (10× track, in order)
 1. ~~S10 verdict~~ DONE PASS → S16 next.
-2. S16 real-camera pairs (print/shoot/align 200–500 pages; feeds S13).
+2. ~~S16 real-camera pairs~~ DROPPED entirely 2026-11-14 (user decision after sim gate failed).
 3. S13 bundled from-scratch retrain (weeks GPU) → T3.3 retry (Gate 5).
 4. S17 measure verifier → T4.1/T4.2 inputs → T4.3 Gate 6 attempt.
 5. S14 trunk swap (if S13 shows capacity saturation) → S11/S12/S15/S18 as scheduled.
