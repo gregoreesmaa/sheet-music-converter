@@ -1710,3 +1710,23 @@ All numbers below are measured on disk, never projected.
   (paper-quad homography + TPS from engraver staff tables, ≤2 px residual).
   Physical print+shoot is the blocker; S16 stays `[ ]` until acceptance
   (≥200 aligned pairs) passes. S13 must not start until then.
+- **S13a stride-4x8 slice DONE TDD (2026-11-14, 13/13 + 240/240 green).**
+  New `tmp-train/mvd/test_s13_stride.py` (RED-proven: 8 failures on
+  stashed base incl. 3 missing-kwarg errors, GREEN after restore).
+  `model.py`: `MvdNet(..., stride='8x16'|'4x8')` + `_apply_stride_4x8`
+  (stem 4x4 kept; stage-2 ds `(2,2)->(1,2)` bottom-pad; stage-3
+  `(1,2)->(1,1)` right+bottom-pad; stage-4 kept; cumulative 4x8;
+  weight-shape multiset + param count identical to 8x16, so timm
+  transfer arity is unchanged). `train.py`: `--stride` flag +
+  META/RESUME_KEYS + meta writer, both collates + `hybrid_model_input`
+  + all 5 call sites stride-threaded (default keeps legacy grids bit-
+  exact). `measure_decode.py`: `mem_dims_for_strip(..., stride)`.
+  Smoke `D:/tmp/s13stride-smoke` (E6-hybrid mirror: ds0001-1-s0/s1,
+  bs2/acc4, 500 steps, hybrid 11ch, GPU 92%, 12.2 GB): loss
+  5.29->0.45, TER 0.740->0.0039 (bar <=0.05 PASS 13x),
+  blank_diff 0.148->0.621 (bar >=0.60 PASS), tf body/syntax 1.000 —
+  the 4x8 grid overfits AND grounds (not a collapse). Full suite
+  240/240 OK exit 0 on final tree (ResourceWarnings pre-existing).
+  QUEUED next in S13 bundle: (b) dense ink/keypoint aux loss + (c)
+  cross-attention (x,y) coordinate supervision vs symboxes, then the
+  from-scratch bundled retrain (needs S16 captures first).

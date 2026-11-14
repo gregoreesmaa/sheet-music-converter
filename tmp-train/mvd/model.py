@@ -396,7 +396,8 @@ def _beam_rank_key(score, closed, hist, eos_id):
 class MvdNet(nn.Module):
     def __init__(self, vocab, d_model=256, layers=4, heads=8,
                  dim_ff=1024, dropout=0.1, anisotropic=True,
-                 pretrained=False, extra_chans: int = 0):
+                 pretrained=False, extra_chans: int = 0,
+                 stride: str = '8x16'):
         # NOTE: no max_tgt — target positions are runtime sinusoids
         # (corpus pages reach 4414 tokens; a fixed table crashes).
         # anisotropic=True (v2): 8x vertical / 16x horizontal encoder
@@ -404,13 +405,22 @@ class MvdNet(nn.Module):
         # legacy stride-32 trunk for old checkpoints (e.g. ckpt-13000).
         # pretrained=True inits the trunk from timm ConvNeXt-Tiny
         # weights (Apache-2.0 release) instead of random init.
+        # stride='4x8' (S13) halves both axes (H=256 -> 64 rows) for
+        # denser visual grounding; only stride/padding hyperparameters
+        # move, so timm weight shapes are unchanged. Default '8x16'
+        # keeps the exact legacy path.
         super().__init__()
+        if stride not in ('8x16', '4x8'):
+            raise ValueError('stride must be 8x16 or 4x8, got %r' % stride)
+        if not anisotropic and stride != '8x16':
+            raise ValueError('stride is only valid with anisotropic=True')
         self.vocab = vocab
         self.pad_id = vocab - 3
         self.bos_id = vocab - 2
         self.eos_id = vocab - 1
         self.d_model = d_model
         self.anisotropic = anisotropic
+        self.stride = stride
         self.pretrained = pretrained
         self.extra_chans = int(extra_chans or 0)
 
@@ -427,7 +437,10 @@ class MvdNet(nn.Module):
             # bitwise identical to the 3-channel stem on zero extras.
             self._expand_stem(self.extra_chans)
         if anisotropic:
-            self._apply_anisotropic_stride()
+            if stride == '4x8':
+                self._apply_stride_4x8()
+            else:
+                self._apply_anisotropic_stride()
         self.proj = nn.Conv2d(768, d_model, 1)
         self.mem_norm = nn.LayerNorm(d_model)
 
@@ -479,6 +492,31 @@ class MvdNet(nn.Module):
         conv3.stride = (1, 2)
         feats[4] = nn.Sequential(
             norm3, _PadConv(conv3, (0, 0, 0, 1)))
+        norm4, conv4 = feats[6][0], feats[6][1]
+        conv4.stride = (1, 1)
+        feats[6] = nn.Sequential(
+            norm4, _PadConv(conv4, (0, 1, 0, 1)))
+
+    def _apply_stride_4x8(self):
+        """Retune trunk strides to 4x vertical / 8x horizontal (S13).
+
+        Stem (4, 4) is untouched; stage-2 downsample goes (2, 2) ->
+        (1, 2) (bottom 1-px pad keeps H/4 exact), stage-3 goes (1, 2) ->
+        (1, 1) (right + bottom pad keeps both axes exact), stage-4 stays
+        (1, 1). Cumulative: vertical 4*1*1*1 = 4, horizontal 4*2*1*1 =
+        8. Like :meth:`_apply_anisotropic_stride`, only stride/padding
+        hyperparameters move — no parameter tensors are created or
+        destroyed, so timm pretrained weights load with no mismatch.
+        """
+        feats = self.encoder
+        feats[0][0].stride = (4, 4)
+        feats[2][1].stride = (1, 2)
+        feats[2] = nn.Sequential(
+            feats[2][0], _PadConv(feats[2][1], (0, 0, 0, 1)))
+        norm3, conv3 = feats[4][0], feats[4][1]
+        conv3.stride = (1, 1)
+        feats[4] = nn.Sequential(
+            norm3, _PadConv(conv3, (0, 1, 0, 1)))
         norm4, conv4 = feats[6][0], feats[6][1]
         conv4.stride = (1, 1)
         feats[6] = nn.Sequential(

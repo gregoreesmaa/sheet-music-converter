@@ -116,7 +116,7 @@ Gate: solo GPU; one spike at a time; record PASS/DROP + evidence in
 - [x] **S10 — Scribble/hand-ink data** → PASS (photo 0.356 vs 0.327, +0.029 over control; PROMOTED to training mix)
 - [ ] **S11 — Staff-indexed gaze** (queued; weeks build, after S10)
 - [ ] **S12 — RNN-T transducer** (queued; biggest build, last)
-- [ ] **S13 — Full-corpus bundled retrain** (queued main event: big500 + 4×8 stride + dense aux + coordinate supervision; bar photo +0.10)
+- [ ] **S13 — Full-corpus bundled retrain** (S13a stride-4x8 DONE 2026-11-14 TDD: model/collates/`--stride`, 13/13 + 240/240 green, 500-step hybrid smoke TER 0.0039 + blank_diff 0.621; queued: dense aux + coord supervision, then from-scratch retrain after S16 captures)
 - [ ] **S14 — Trunk capacity swap** (queued; after S13)
 - [ ] **S15 — Piece-level priors rescore** (queued, late)
 - [ ] **S16 — Real print-and-shoot pairs** (kit READY 2026-11-14: `tmp-train/mvd/s16_print_list.json` 300 pages + `S16_PRINT_SHOOT.md` protocol; capture pending, then S13)

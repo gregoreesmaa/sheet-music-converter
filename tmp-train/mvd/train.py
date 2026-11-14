@@ -122,7 +122,7 @@ META_KEYS = ('vocab', 'pages', 'height', 'lr', 'seed', 'exclude',
              'shuffle', 'no_amp', 'accum', 'init_from', 'trunk_lr_mult',
              'warmup', 'cosine', 'sample_p', 'pages_file', 'batch_size',
              'pretrained', 'no_degraded', 'tok_weight', 'tok_dropout',
-             'extra_chans', 'hybrid_cache', 'heat_pt')
+             'extra_chans', 'hybrid_cache', 'heat_pt', 'stride')
 
 # Exact fingerprint enforced on --resume (T0.2): every key here must
 # match meta.json, else the run is refused with a pointer to
@@ -131,7 +131,7 @@ RESUME_KEYS = ('vocab', 'pages', 'height', 'lr', 'seed', 'exclude',
                'shuffle', 'no_amp', 'accum', 'trunk_lr_mult', 'warmup',
                'cosine', 'sample_p', 'batch_size', 'pretrained',
                'no_degraded', 'tok_weight', 'tok_dropout', 'extra_chans',
-               'hybrid_cache', 'heat_pt', 'margin_weight',
+               'hybrid_cache', 'heat_pt', 'stride', 'margin_weight',
                'margin_siblings', 'margin', 'margin_every',
                'mwer_weight', 'mwer_beams', 'mwer_every',
                'mwer_maxlen', 'action_weight', 'action_every',
@@ -291,6 +291,7 @@ def build_meta(args, pairs):
         'specaug_p': getattr(args, 'specaug_p', 0.0),
         'specaug_slope': getattr(args, 'specaug_slope', 0.02),
         'extra_chans': getattr(args, 'extra_chans', 0),
+        'stride': getattr(args, 'stride', '8x16'),
         'hybrid_cache': getattr(args, 'hybrid_cache', None),
         'heat_pt': getattr(args, 'heat_pt', None),
         'handink': getattr(args, 'handink', False),
@@ -768,7 +769,7 @@ def encode_targets(batch):
     return tgt
 
 
-def collate_hybrid(batch, height):
+def collate_hybrid(batch, height, stride='8x16'):
     """Batch rectified sidecar strips: pad widths, pad targets, mask memory.
 
     Mirrors :func:`collate` exactly (same ``W_max``-to-16 padding, same
@@ -783,16 +784,21 @@ def collate_hybrid(batch, height):
     slot-count leak in as a strip-ID fingerprint (v2.2 collapse).
     Returns ``(rgb, tgt, key_mask, gray, staff)`` (CPU tensors);
     ``key_mask`` is None when nothing is masked (all ``S == 4`` and no
-    width padding), exactly like the legacy path.
+    width padding), exactly like the legacy path. ``stride='4x8'``
+    (S13) sizes the memory grid for the 4x8 trunk (``H // 4`` rows,
+    ``(w // 4) // 2`` cols; 16 slot rows at height 256). Default keeps
+    the exact legacy grid.
     """
+    if stride not in ('8x16', '4x8'):
+        raise ValueError('stride must be 8x16 or 4x8, got %r' % stride)
     loaded = [load_sidecar(p, height) for p, _, _ in batch]
     widths = [rgb.shape[2] for rgb, _, _, _ in loaded]
     nslots = [s for _, _, _, s in loaded]
     w_max = max(widths)
     w_pad = (w_max + 15) // 16 * 16
-    h_mem = height // 8
-    w_mem = _mem_width_aniso(w_pad)
-    slot_rows = (64 * h_mem) // height  # 8 at height 256
+    h_mem = height // (4 if stride == '4x8' else 8)
+    w_mem = _mem_width_aniso(w_pad, stride)
+    slot_rows = (64 * h_mem) // height  # 8 at height 256 (16 at 4x8)
     if w_pad == min(widths) and all(s == 4 for s in nslots):
         rgb = torch.stack([r for r, _, _, _ in loaded])
         gray = torch.stack([g for _, g, _, _ in loaded])
@@ -815,7 +821,7 @@ def collate_hybrid(batch, height):
                             torch.stack(staff))
         key_mask = torch.ones(len(loaded), h_mem * w_mem, dtype=torch.bool)
         for i, (w, s) in enumerate(zip(widths, nslots)):
-            valid = _mem_width_aniso(w)
+            valid = _mem_width_aniso(w, stride)
             pad_cols = torch.arange(w_mem) >= valid
             pad_rows = torch.arange(h_mem) >= slot_rows * s
             key_mask[i] = (pad_rows.unsqueeze(1)
@@ -825,9 +831,9 @@ def collate_hybrid(batch, height):
     return rgb, encode_targets(batch), key_mask, gray, staff
 
 
-def hybrid_model_input(heat_net, pair, height, device):
+def hybrid_model_input(heat_net, pair, height, device, stride='8x16'):
     """Single-pair ``[1, 11, H, W]`` model input for eval/probes (T2.4)."""
-    rgb, _, _, gray, staff = collate_hybrid([pair], height)
+    rgb, _, _, gray, staff = collate_hybrid([pair], height, stride)
     return assemble_hybrid_batch(heat_net, rgb.to(device),
                                  gray.to(device), staff.to(device))
 
@@ -845,17 +851,23 @@ def assemble_hybrid_batch(heat_net, rgb, gray, staff):
                       staff.to(rgb.device).float()], dim=1)
 
 
-def _mem_width_aniso(w):
+def _mem_width_aniso(w, stride='8x16'):
     """Encoder output width for input width ``w`` (v2 anisotropic trunk).
 
     Width path: stem k4/s4 (no pad) -> /2 -> /2 -> s1 (right pad keeps):
     ``((w // 4) // 2) // 2`` (exact conv arithmetic; ``w // 16`` when
     ``w`` is a multiple of 16). Height is exact at ``H // 8``.
+    ``stride='4x8'`` (S13) halves the horizontal stride once instead
+    of twice: ``(w // 4) // 2``. Default keeps legacy values.
     """
+    if stride == '4x8':
+        return (w // 4) // 2
+    if stride != '8x16':
+        raise ValueError('stride must be 8x16 or 4x8, got %r' % stride)
     return ((w // 4) // 2) // 2
 
 
-def collate(batch, height):
+def collate(batch, height, stride='8x16'):
     """Batch variable-width strips: pad widths, pad targets, mask memory.
 
     Images are padded on the right to the batch ``W_max`` (rounded up to
@@ -866,7 +878,11 @@ def collate(batch, height):
     where ``key_mask`` is None when all widths match, else a bool
     ``[B, H_mem * W_mem]`` memory_key_padding_mask (True = ignore) for
     the decoder's cross-attention over padded memory columns.
+    ``stride='4x8'`` (S13) sizes the grid for the 4x8 trunk; default
+    keeps the exact legacy grid.
     """
+    if stride not in ('8x16', '4x8'):
+        raise ValueError('stride must be 8x16 or 4x8, got %r' % stride)
     pages = [load_image(p, height) for p, _, _ in batch]
     widths = [pg.shape[2] for pg in pages]
     w_max = max(widths)
@@ -881,11 +897,11 @@ def collate(batch, height):
         imgs = torch.stack([
             torch.cat([pg, white[:, :, :w_pad - w]], dim=2)
             if w < w_pad else pg for pg, w in zip(pages, widths)])
-        h_mem = height // 8
-        w_mem = _mem_width_aniso(w_pad)
+        h_mem = height // (4 if stride == '4x8' else 8)
+        w_mem = _mem_width_aniso(w_pad, stride)
         key_mask = torch.ones(len(pages), h_mem * w_mem, dtype=torch.bool)
         for i, w in enumerate(widths):
-            valid = _mem_width_aniso(w)
+            valid = _mem_width_aniso(w, stride)
             # True = ignore: padded columns beyond the item's own
             # feature width; every row shares the same valid columns.
             pad_cols = torch.arange(w_mem) >= valid
@@ -1257,6 +1273,12 @@ def main():
                          'in_chans = 3 + extra-chans; stem extras are '
                          'zero-init). Recorded in meta.json and enforced '
                          'on --resume.')
+    ap.add_argument('--stride', default='8x16', choices=('8x16', '4x8'),
+                    help='S13: encoder grid stride. 4x8 doubles both axes '
+                         '(H=256 -> 64 rows) for denser visual grounding; '
+                         'only stride/padding hyperparameters move, so '
+                         'timm transfer arity is unchanged. Recorded in '
+                         'meta.json and enforced on --resume.')
     ap.add_argument('--hybrid-cache', default=None,
                     help='hybrid rectified-training mode (T2.4): path to '
                          'hybrid_staff.jsonl. Training pairs are filtered '
@@ -1302,13 +1324,15 @@ def main():
 
     if args.pretrained:
         net = model.MvdNet(vocab=len(data.VOCAB) + 3, anisotropic=True,
-                           pretrained=True,
+                           pretrained=True, stride=args.stride,
                            extra_chans=args.extra_chans).to(device)
-        print('MvdNet v2: anisotropic 8x16 encoder + timm pretrained trunk'
+        print('MvdNet v2: anisotropic %s encoder + timm pretrained trunk'
+              % args.stride
               + (' + %d hybrid extra chans' % args.extra_chans
                  if args.extra_chans else ''))
     else:
         net = model.MvdNet(vocab=len(data.VOCAB) + 3,
+                           stride=args.stride,
                            extra_chans=args.extra_chans).to(device)
     K0 = max(1, args.accum)
     total_updates = (args.steps // K0 + 2 * (args.steps //
@@ -1427,14 +1451,15 @@ def main():
         b0 = ((step - 1) % nb) * B
         batch = pairs[b0:b0 + B]
         if heat_net is None:
-            imgs, tgt, key_mask = collate(batch, args.height)
+            imgs, tgt, key_mask = collate(batch, args.height,
+                                          args.stride)
             imgs, tgt = imgs.to(device), tgt.to(device)
         else:
             # Hybrid: rectified RGB + staff from sidecars, heat from one
             # batched fp32 HeatNet forward OUTSIDE autocast (probs() is
             # no_grad; deterministic given weights).
             rgb, tgt, key_mask, grayb, staffb = collate_hybrid(
-                batch, args.height)
+                batch, args.height, args.stride)
             # Batch-width guard (defense in depth for the
             # MAX_SIDECAR_WIDTH = 8000 cap in build_hybrid_cache.py):
             # a monster strip would OOM inside the HeatNet forward
@@ -1563,7 +1588,8 @@ def main():
             net.eval()
             with torch.no_grad():
                 if heat_net is None:
-                    eimgs, etgt, _ = collate([pairs[0]], args.height)
+                    eimgs, etgt, _ = collate([pairs[0]], args.height,
+                                             args.stride)
                     eimgs = eimgs.to(device)
                 # Encoder-collapse guard (epoch 2: mem went constant
                 # across pages while loss kept falling). Two probe
@@ -1583,14 +1609,14 @@ def main():
                         args.height).unsqueeze(0).to(device))
                 else:
                     ergb, etgt, _, egray, erstaff = collate_hybrid(
-                        [pairs[0]], args.height)
+                        [pairs[0]], args.height, args.stride)
                     eimgs = assemble_hybrid_batch(
                         heat_net, ergb.to(device), egray.to(device),
                         erstaff.to(device))
                     m0 = net.encode(eimgs)
                     m1 = net.encode(hybrid_model_input(
                         heat_net, pairs[1 % len(pairs)], args.height,
-                        device))
+                        device, args.stride))
                 memd = (m0.mean(dim=1).reshape(-1)
                         - m1.mean(dim=1).reshape(-1)).norm().item()
                 hyp = net.greedy(eimgs, max_len=etgt.shape[1] + 16)

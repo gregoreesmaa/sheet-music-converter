@@ -54,7 +54,7 @@ __all__ = [
 ]
 
 
-def mem_dims_for_strip(height, width):
+def mem_dims_for_strip(height, width, stride='8x16'):
     """Encoder memory grid for a ``[1, C, height, width]`` strip.
 
     Height is exact at ``height // 8``; width is
@@ -63,8 +63,14 @@ def mem_dims_for_strip(height, width):
     multiples of 16 — verified against the live encoder for widths
     64..1000 including odd values (e.g. 101, 1000) by
     ``test_mem_mask``. Lets the eval path size the slot mask without
-    an extra encoder probe forward.
+    an extra encoder probe forward. ``stride='4x8'`` (S13) halves
+    both axes: ``height // 4`` by ``(width // 4) // 2``. Default
+    keeps the exact legacy values.
     """
+    if stride == '4x8':
+        return height // 4, (width // 4) // 2
+    if stride != '8x16':
+        raise ValueError('stride must be 8x16 or 4x8, got %r' % stride)
     return height // 8, ((width // 4) // 2) // 2
 
 
