@@ -156,7 +156,14 @@ def find_page_quad(img):
     for eps in (0.02, 0.05, 0.10):
         approx = cv2.approxPolyDP(biggest, eps * peri, True)
         if len(approx) == 4 and cv2.isContourConvex(approx):
-            return order_points(approx.reshape(4, 2))
+            pts = approx.reshape(4, 2).astype(np.float32)
+            # Subpixel refinement: integer poly corners sit up to
+            # ~1 px off the true edge intersection; blurred/noisy
+            # phone photos need the extra precision.
+            crit = (cv2.TERM_CRITERIA_EPS + cv2.TERM_CRITERIA_MAX_ITER,
+                    40, 0.001)
+            cv2.cornerSubPix(gray, pts, (5, 5), (-1, -1), crit)
+            return order_points(pts)
     raise ValueError('no quadrilateral page contour found')
 
 

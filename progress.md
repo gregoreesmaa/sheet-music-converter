@@ -1885,3 +1885,14 @@ All numbers below are measured on disk, never projected.
   OPEN; slice 3 (true pixel render-and-compare / count-based residual
   + re-decode) is queued BEHIND the S13 retrain, which must sharpen
   the reader first.
+- **S16b simulator DONE + aligner hardened (2026-11-14, 3/3 + 286/286
+  green exit 0).** New `tmp-train/mvd/s16_sim.py`: two-stage physics
+  (LCD subpixel-mosaic display, then perspective + defocus + exposure
+  + vignette + sensor noise + JPEG capture), seeded deterministic
+  (byte-identical reruns). Margin analysis on sim photos showed
+  detection borderline (2.7-3.5 px) → added `cornerSubPix` subpixel
+  refinement to `find_page_quad`; 5-seed recovery now <3 px, e2e
+  correlation 0.837-0.852. Generated 102 simulated captures
+  (`D:/tmp/s16sim-photos/`, scratch, not committed):
+  102/102 quads found, mean err 0.78 px, max 1.30 px. This is the
+  user-requested "simulate me taking photos" deliverable.
