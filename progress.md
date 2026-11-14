@@ -1942,6 +1942,20 @@ All numbers below are measured on disk, never projected.
   GB (tight — bs1/acc8 fallback ready if OOM). PASS bar: suite31
   photo F1 +0.10 over ckpt-100000 (0.356 → ≥0.456). Interim gates:
   train-eval trend + photo probes at 30k/60k.
+- **S13 launch #1 OOMed and waswedged (2026-11-14).** bs2 run died
+  between steps 1–50: CUDA OOM (+427 MB over 16 GB) in the err log,
+  log frozen 30+ min, GPU at 100% with 0 free — fail-loud would have
+  been kinder. Root cause: per-forward peak (sample-p 2-pass +
+  aux encode + coord forward on 4x8 hybrid grids; wide strips up to
+  8k px), NOT the briefly-suspected duplicate trainer — the second
+  python PID is an idle launcher stub (4 MB, 0 CPU), the single
+  system-python child does all the work. Both PIDs verified by full
+  command line before kill; GPU confirmed free after.
+  **Relaunched bs1/acc8/steps20000/warmup500/eval2000** (same 2500
+  optimizer updates and eff-bs 8 as the S10 runbook; scheduler
+  counts updates so warmup/cosine are unchanged). Same seed/pairs
+  (83,899), step-1 loss 5.60 aux 0.70 coord 0.0034 all live, VRAM
+  15.8 GB — still tight, watching the first 500 steps for a repeat.
 - **S16b table warp DONE TDD (2026-11-14, 2/2 new + 294/294 green
   exit 0).** `warp_table` maps rectify control points through the
   sim homography analytically (strip-frame `D @ H @ S` composition
