@@ -1897,7 +1897,7 @@ All numbers below are measured on disk, never projected.
   102/102 quads found, mean err 0.78 px, max 1.30 px. This is the
   user-requested "simulate me taking photos" deliverable.
 - **S16b legibility fix + training wiring DONE TDD (2026-11-14,
-  4/4 + 291/291 green exit 0).** User reported sims illegible:
+  4/4 + 291/291 green exit 0, committed).** User reported sims illegible:
   root cause was a real physics bug — the LCD model lights 1
   subpixel in 3 and the pipeline point-sampled instead of
   area-integrating, so white rendered at max 98 (mean 30).
@@ -1908,5 +1908,16 @@ All numbers below are measured on disk, never projected.
   vs identity -0.14, bar set 0.60. Also wired sim variants into
   training mirroring hand-ink (`--simshots`, `include_simshots`,
   META/RESUME/meta, call site; 4/4 green). Regenerated 102 captures:
-  102/102 quads, mean err 0.67, max 1.09. NEXT: sidecar build for
-  sim pairs + 10k-step WITH/without-sim gate fine-tune (bar +0.02).
+  102/102 quads, mean err 0.67, max 1.09.
+- **S16b-sim gate path proven end-to-end on 20-strip pilot
+  (2026-11-14, `D:/tmp/s16_strips.py` scratch).** Strip-level sim
+  variants + analytic table warp + sidecar build + pairing +
+  collate: 20/20 pairs, 20/20 sidecars, 0 cached on a clean tree,
+  canonical staff rows IDENTICAL sim-vs-clean on all 20, widths
+  within 5%, collate assembles. Key correction along the way:
+  full-page sims break strip training (14:1 strips photograph as
+  unreadable slivers) — variants must be generated per strip, and
+  the table must travel with the warp analytically (not reuse
+  clean tables after unwarp). NEXT: full-corpus sim+sidecar
+  generation, then the 10k-step WITH/without-sim gate fine-tune
+  pair (bar +0.02).
