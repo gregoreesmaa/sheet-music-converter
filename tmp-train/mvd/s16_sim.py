@@ -24,7 +24,17 @@ __all__ = ['simulate_screen_photo']
 
 
 def _display_lattice(page):
-    """Gray page -> RGB LCD stripe image (3x wide), slight blur."""
+    """Gray page -> RGB LCD stripe image (3x wide), then camera-side
+    integration.
+
+    Each LCD pixel emits its gray value split across 3 subpixels
+    (R/G/B-only columns). A real sensor integrates light over its
+    pixel footprint, so the second blur (~1 LCD pixel) mixes every
+    subpixel group back toward the emitted (v, v, v): without it the
+    pipeline point-samples the stripe pattern and the photo comes out
+    ~3x too dark. The blur kills most moire carrier; the warp
+    resampling at non-integer ratios leaves a faint beating texture.
+    """
     g = np.asarray(page, dtype=np.float32)
     if g.ndim == 3:
         g = g.mean(axis=2)
@@ -33,7 +43,8 @@ def _display_lattice(page):
     scr[:, 0::3, 0] = g
     scr[:, 1::3, 1] = g
     scr[:, 2::3, 2] = g
-    return cv2.GaussianBlur(scr, (0, 0), 0.8)
+    scr = cv2.GaussianBlur(scr, (0, 0), 0.8)
+    return cv2.GaussianBlur(scr, (0, 0), 1.5)
 
 
 def _room_background(photo_w, photo_h, rng):
@@ -87,10 +98,15 @@ def simulate_screen_photo(page, seed=0, photo_wh=(800, 600),
     coverage = (layer.sum(axis=2) > 1.0).astype(np.float32)
     photo = np.where(coverage[:, :, None] > 0, layer, photo)
 
-    # Defocus + auto-exposure + vignetting + sensor noise.
+    # Defocus, then metered auto-exposure: a real camera gains up for
+    # its subject (the screen), which is what makes a white page read
+    # ~200 instead of ~78 despite the 1-in-3 subpixel duty cycle.
     photo = cv2.GaussianBlur(photo, (0, 0),
                              rng.uniform(0.3, 1.0))
-    photo = photo * rng.uniform(0.85, 1.15) + rng.uniform(-6.0, 6.0)
+    cov = coverage.astype(bool)
+    subj = photo[cov].mean() if cov.any() else photo.mean()
+    gain = min(max(170.0 / max(subj, 1.0), 0.5), 5.0)
+    photo = photo * gain + rng.uniform(-6.0, 6.0)
     ys, xs = np.mgrid[0:photo_h, 0:photo_w].astype(np.float32)
     r2 = (((xs - photo_w / 2) / (photo_w / 2)) ** 2
           + ((ys - photo_h / 2) / (photo_h / 2)) ** 2) / 2.0

@@ -41,7 +41,7 @@ import heat_features  # noqa: E402
 
 
 def list_pairs(renders, targets, exclude=(), include_degraded=True,
-               include_handink=False):
+               include_handink=False, include_simshots=False):
     """Pair every ``<stem>-bekern.txt`` with its images.
 
     Each bekern stem pairs with ``<stem>.png`` (clean) plus all
@@ -53,6 +53,9 @@ def list_pairs(renders, targets, exclude=(), include_degraded=True,
     Spike S10: ``include_handink=True`` additionally pairs
     ``<stem>_h*.png/.jpg`` (hand-ink variants, same targets),
     appended after the degraded pairs of their stem.
+    S16b: ``include_simshots=True`` additionally pairs
+    ``<stem>_s*.png/.jpg`` (simulated screen captures, same targets),
+    appended after any hand-ink pairs of their stem.
     """
     renders = Path(renders)
     targets = Path(targets)
@@ -92,6 +95,13 @@ def list_pairs(renders, targets, exclude=(), include_degraded=True,
                 if names[i].endswith(('.png', '.jpg')):
                     pairs.append((str(renders / names[i]), str(bek), stem))
                 i += 1
+        if include_simshots:
+            pre = stem + '_s'
+            i = bisect.bisect_left(names, pre)
+            while i < len(names) and names[i].startswith(pre):
+                if names[i].endswith(('.png', '.jpg')):
+                    pairs.append((str(renders / names[i]), str(bek), stem))
+                i += 1
     return pairs
 
 
@@ -124,7 +134,7 @@ META_KEYS = ('vocab', 'pages', 'height', 'lr', 'seed', 'exclude',
              'pretrained', 'no_degraded', 'tok_weight', 'tok_dropout',
              'extra_chans', 'hybrid_cache', 'heat_pt', 'stride',
              'aux_weight', 'aux_every', 'heat_dropout',
-             'coord_weight', 'coord_every')
+             'coord_weight', 'coord_every', 'simshots')
 
 # Exact fingerprint enforced on --resume (T0.2): every key here must
 # match meta.json, else the run is refused with a pointer to
@@ -139,7 +149,7 @@ RESUME_KEYS = ('vocab', 'pages', 'height', 'lr', 'seed', 'exclude',
                'margin_siblings', 'margin', 'margin_every',
                'mwer_weight', 'mwer_beams', 'mwer_every',
                'mwer_maxlen', 'action_weight', 'action_every',
-               'specaug_p', 'specaug_slope', 'handink')
+               'specaug_p', 'specaug_slope', 'handink', 'simshots')
 
 _LOCK_HELD = []
 
@@ -304,6 +314,7 @@ def build_meta(args, pairs):
         'hybrid_cache': getattr(args, 'hybrid_cache', None),
         'heat_pt': getattr(args, 'heat_pt', None),
         'handink': getattr(args, 'handink', False),
+        'simshots': getattr(args, 'simshots', False),
     }
 
 
@@ -1248,6 +1259,13 @@ def main():
                          'Variants need .hybrid.pt sidecars or the '
                          'hybrid filter drops them. Recorded in meta.json '
                          'and enforced on --resume.')
+    ap.add_argument('--simshots', action='store_true',
+                    help='S16b: also pair <stem>_s*.png/.jpg simulated '
+                         'screen captures with the same bekern targets '
+                         '(appended after hand-ink pairs per stem). '
+                         'Variants need .hybrid.pt sidecars or the '
+                         'hybrid filter drops them. Recorded in meta.json '
+                         'and enforced on --resume.')
     ap.add_argument('--tok-weight', type=float, default=1.0,
                     help='per-token NLL multiplier for the bar token '
                          '(bar-only since T1.6a). 1.0 = legacy '
@@ -1374,7 +1392,8 @@ def main():
 
     pairs = list_pairs(args.renders, args.targets, exclude=args.exclude,
                        include_degraded=not args.no_degraded,
-                       include_handink=args.handink)
+                       include_handink=args.handink,
+                       include_simshots=args.simshots)
     pairs = filter_pages(pairs, args.pages, args.pages_file)
     assert pairs, 'no training pairs selected'
     hybrid_index = None

@@ -1896,3 +1896,17 @@ All numbers below are measured on disk, never projected.
   (`D:/tmp/s16sim-photos/`, scratch, not committed):
   102/102 quads found, mean err 0.78 px, max 1.30 px. This is the
   user-requested "simulate me taking photos" deliverable.
+- **S16b legibility fix + training wiring DONE TDD (2026-11-14,
+  4/4 + 291/291 green exit 0).** User reported sims illegible:
+  root cause was a real physics bug — the LCD model lights 1
+  subpixel in 3 and the pipeline point-sampled instead of
+  area-integrating, so white rendered at max 98 (mean 30).
+  Fix: metered auto-exposure (gain up for the screen subject, as a
+  real camera does; p90 screen body now ~176, max 203). Regression
+  test `test_white_page_stays_bright` RED-proven on old code (26.2).
+  Null-distribution calibration: aligned 0.75 vs shifted-quad 0.42
+  vs identity -0.14, bar set 0.60. Also wired sim variants into
+  training mirroring hand-ink (`--simshots`, `include_simshots`,
+  META/RESUME/meta, call site; 4/4 green). Regenerated 102 captures:
+  102/102 quads, mean err 0.67, max 1.09. NEXT: sidecar build for
+  sim pairs + 10k-step WITH/without-sim gate fine-tune (bar +0.02).
