@@ -1956,6 +1956,14 @@ All numbers below are measured on disk, never projected.
   counts updates so warmup/cosine are unchanged). Same seed/pairs
   (83,899), step-1 loss 5.60 aux 0.70 coord 0.0034 all live, VRAM
   15.8 GB — still tight, watching the first 500 steps for a repeat.
+- **Allocator thrash diagnosed + fixed (2026-11-14).** The relaunch
+  ALSO froze at step 1 (log silent 12 min, GPU 100%, 15.96 GB, no
+  OOM traceback): near-full memory made every cudaMalloc crawl.
+  Fix: `PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True` (no code
+  or runbook change — same flags, same updates). Step 50 passed
+  (loss 5.71, aux/coord live). Lesson: on 16 GB with the 4x8 triple
+  forward, the allocator needs room to breathe, not just a smaller
+  batch.
 - **S16b table warp DONE TDD (2026-11-14, 2/2 new + 294/294 green
   exit 0).** `warp_table` maps rectify control points through the
   sim homography analytically (strip-frame `D @ H @ S` composition
