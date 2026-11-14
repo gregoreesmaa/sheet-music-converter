@@ -262,6 +262,11 @@ queue is ordered by P(success) × goal-impact, cost as tiebreak:
   desk lighting, auto-align via homography+TPS. Even 5% real
   captures close the synthetic→real optical gap photo-degrade
   misses. Cheap (days), feeds S13. Before S13.
+  **S16b screen-shoot variant (2026-11-14, user rejected the print
+  cost): same hypothesis, NO printer + ONE phone — photograph the
+  `s16b_slideshow.html` fullscreen display (~100 pages, 3 lightings,
+  ~1 h). Same PASS bar (+0.02 photo F1 over control). If it fails,
+  S16 is marked DROP and S13 runs synthetic-only.**
 - **S14 Trunk capacity swap** (new 2026-11-13): ConvNeXt-Tiny is
   small for photo blur; swap Base (or frozen SigLIP-2 + finetune
   per the NCM consult) with the same decoder, retrain. PASS:

@@ -1699,6 +1699,20 @@ All numbers below are measured on disk, never projected.
   0.4006, photo fixes 153 vs 162 (−5.6%), degraded sys-F1 0.548 vs 0.474
   (+0.074); clean sys-F1 0.789 vs 0.800 (−0.011), page fixes 283.5 vs
   271.0 (+4.6%). Matches the spikes.md S10 record. PASS + promotion stand.
+- **S16 print variant REJECTED by user (2026-11-14): no printing
+  300 pages, no 3 phones. Challenge accepted: photo-degrade exists
+  but photo F1 still trails clean 0.356 vs 0.794, and S10's +0.029
+  proves matched data is the lever — the hypothesis keeps its value.
+  Adopted S16b screen-shoot (same bar +0.02, ~1% of the cost); if it
+  fails, S16 is marked DROP per spike rules.**
+- **S16b screen-shoot kit READY (2026-11-14).** New
+  `tmp-train/mvd/s16b_make_slideshow.py` +
+  `s16b_screen_list.json` (102 pages, 17/font, 97 stems, 0 missing,
+  byte-identical rerun) + `s16b_slideshow.html` (102/102 paths
+  verified, correct `../../` prefix) + `S16B_SCREEN_SHOOT.md`
+  (F11 fullscreen, 1 phone on books, 3 lightings, naming + EXIF
+  rules, ≥80-pair acceptance). Spec recorded in `spikes.md`.
+  PENDING: ~1 h of wall time with one phone, then aligner build.
 - **S16 kit READY, capture pending (2026-11-14).** New
   `tmp-train/mvd/s16_make_print_list.py` (seed 16, std-only) +
   `tmp-train/mvd/s16_print_list.json` (300 pages, 50/font, 250 distinct
