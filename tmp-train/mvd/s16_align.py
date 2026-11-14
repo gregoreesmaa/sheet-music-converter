@@ -13,7 +13,54 @@ the TPS refine. Verified against synthetic pairs with known warps
 import cv2
 import numpy as np
 
-__all__ = ['find_page_quad', 'warp_to_frame', 'order_points']
+__all__ = ['find_page_quad', 'warp_to_frame', 'order_points',
+           'tps_fit', 'tps_apply']
+
+
+def _tps_kernel(r):
+    """Thin-plate radial basis ``U(r) = r^2 log r`` (``U(0) = 0``)."""
+    with np.errstate(divide='ignore', invalid='ignore'):
+        out = r ** 2 * np.log(r, out=np.zeros_like(r), where=r > 0)
+    return np.where(r > 0, out, 0.0)
+
+
+def tps_fit(src, dst, lam=1.0):
+    """Fit a thin-plate spline mapping ``src -> dst`` control points.
+
+    Both are ``[N, 2]`` float arrays (``N >= 4`` non-collinear points).
+    Solves the regularized TPS system by least squares (robust to
+    near-duplicate control points); ``lam`` is the bending-energy
+    weight (``0`` interpolates, large values approach affine).
+    Returns a dict with control points, nonlinear weights and affine
+    part (float64). Deterministic; raises ``ValueError`` on fewer
+    than 4 points.
+    """
+    src = np.asarray(src, dtype=np.float64)
+    dst = np.asarray(dst, dtype=np.float64)
+    if src.shape[0] < 4 or src.shape != dst.shape or src.shape[1] != 2:
+        raise ValueError('need >= 4 (x, y) control point pairs')
+    n = src.shape[0]
+    diff = src[:, None, :] - src[None, :, :]
+    dist = np.sqrt((diff ** 2).sum(axis=-1))
+    k = _tps_kernel(dist)
+    p = np.hstack([np.ones((n, 1)), src])
+    upper = np.hstack([k + lam * np.eye(n), p])
+    lower = np.hstack([p.T, np.zeros((3, 3))])
+    big_l = np.vstack([upper, lower])
+    y = np.vstack([dst, np.zeros((3, 2))])
+    coef, _, _, _ = np.linalg.lstsq(big_l, y, rcond=None)
+    return {'ctrl': src, 'w': coef[:n], 'a': coef[n:]}
+
+
+def tps_apply(tps, pts):
+    """Apply a fitted TPS to ``[M, 2]`` query points -> ``[M, 2]``."""
+    pts = np.asarray(pts, dtype=np.float64)
+    ctrl, w, a = tps['ctrl'], tps['w'], tps['a']
+    diff = pts[:, None, :] - ctrl[None, :, :]
+    dist = np.sqrt((diff ** 2).sum(axis=-1))
+    k = _tps_kernel(dist)
+    lin = np.hstack([np.ones((pts.shape[0], 1)), pts])
+    return k @ w + lin @ a
 
 
 def order_points(quad):

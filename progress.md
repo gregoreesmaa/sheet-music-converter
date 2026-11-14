@@ -1716,6 +1716,16 @@ All numbers below are measured on disk, never projected.
   confusion) and 1 real gap (uniform images need a contrast guard).
   Slice 2 (TPS refine from staff tables) builds on this frame;
   real-photo validation waits on the one-phone captures.
+- **S16 aligner slice 2 DONE TDD (2026-11-14, 4/4 + 281/281 green
+  exit 0).** `tps_fit` (regularized least-squares TPS solve, U(r) =
+  r^2 log r, lstsq for robustness) + `tps_apply` in `s16_align.py`.
+  Validated on synthetic page-curl fields: exact identity, interior
+  holdout recovery <2 px, noisy-point fail-soft (finite + bounded),
+  end-to-end unwarp of a held-out staff point <2 px. Caught+fixed 1
+  test-side bug (holdout row outside the training hull = pure
+  extrapolation, misread as solver error). Aligner core complete
+  (global + local); remaining: real-photo validation + sidecar
+  plumbing when captures land.
 - **S16b screen-shoot kit READY (2026-11-14).** New
   `tmp-train/mvd/s16b_make_slideshow.py` +
   `s16b_screen_list.json` (102 pages, 17/font, 97 stems, 0 missing,

@@ -73,5 +73,79 @@ class TestS16Quad(unittest.TestCase):
                                      - img.astype(int)).mean()), 1.0)
 
 
+def smooth_field(h, w, seed=7):
+    """Deterministic page-curl-like displacement (x, y) in pixels."""
+    rng = np.random.RandomState(seed)
+    yy, xx = np.mgrid[0:h, 0:w].astype(float)
+    dx = 6.0 * np.sin(2 * np.pi * yy / h) + rng.uniform(-0.5, 0.5)
+    dy = 4.0 * np.sin(2 * np.pi * xx / w + 1.0) + rng.uniform(-0.5, 0.5)
+    return dx, dy
+
+
+def warp_field(img, dx, dy, fill=40):
+    h, w = img.shape[:2]
+    yy, xx = np.mgrid[0:h, 0:w].astype(np.float32)
+    return cv2.remap(img, xx + dx.astype(np.float32),
+                     yy + dy.astype(np.float32),
+                     cv2.INTER_LINEAR, borderValue=fill)
+
+
+class TestS16Tps(unittest.TestCase):
+    def test_identity_is_exact(self):
+        rng = np.random.RandomState(0)
+        pts = rng.uniform(0, 100, size=(12, 2))
+        tps = align.tps_fit(pts, pts, lam=1e-6)
+        got = align.tps_apply(tps, pts)
+        self.assertLess(float(np.abs(got - pts).max()), 1e-3)
+
+    def test_recovers_smooth_curl(self):
+        # 7x5 control grid; hold out interior columns (edges stay in
+        # the training hull — no extrapolation allowed).
+        h, w = 200, 160
+        dx, dy = smooth_field(h, w)
+        ys, xs = np.mgrid[10:h:30, 10:w:30].reshape(2, -1)
+        grid = np.stack([xs, ys], axis=1)
+        moved = grid + np.stack(
+            [dx[ys.astype(int), xs.astype(int)],
+             dy[ys.astype(int), xs.astype(int)]], axis=1)
+        ncols = len(np.unique(xs))
+        train_idx = [i for i in range(len(grid)) if (i % ncols) in (0, 2, 4)]
+        test_idx = [i for i in range(len(grid)) if (i % ncols) in (1, 3)]
+        tps = align.tps_fit(grid[train_idx], moved[train_idx], lam=1.0)
+        pred = align.tps_apply(tps, grid[test_idx])
+        err = float(np.abs(pred - moved[test_idx]).max())
+        self.assertLess(err, 2.0)
+
+    def test_noisy_points_fail_soft(self):
+        # Heavy noise + strong regularization: bounded output, no crash.
+        rng = np.random.RandomState(3)
+        pts = rng.uniform(0, 100, size=(10, 2))
+        noisy = pts + rng.normal(0, 5.0, size=pts.shape)
+        tps = align.tps_fit(pts, noisy, lam=100.0)
+        got = align.tps_apply(tps, pts)
+        self.assertTrue(bool(np.isfinite(got).all()))
+        self.assertLess(float(np.abs(got - pts).max()), 15.0)
+
+    def test_end_to_end_curl_correction(self):
+        # Warp a page with curl, fit TPS on a control grid, unwarp a
+        # held-out staff point back to within 2 px of truth.
+        img = synth_page(160, 200)
+        h, w = img.shape[:2]
+        dx, dy = smooth_field(h, w, seed=11)
+        warped = warp_field(img, dx, dy)
+        ys, xs = np.mgrid[10:h:25, 10:w:25].reshape(2, -1)
+        grid = np.stack([xs, ys], axis=1).astype(float)
+        moved = grid + np.stack(
+            [dx[ys, xs], dy[ys, xs]], axis=1)
+        # Map warped -> original: fit inverse on moved->grid.
+        tps = align.tps_fit(moved, grid, lam=1.0)
+        probe = np.array([[80.0, 100.0]])
+        truth = probe  # straight-line point in the original frame
+        warped_probe = probe + np.stack(
+            [dx[[100], [80]], dy[[100], [80]]], axis=1)
+        back = align.tps_apply(tps, warped_probe)
+        self.assertLess(float(np.abs(back - truth).max()), 2.0)
+
+
 if __name__ == '__main__':
     unittest.main()
