@@ -1799,8 +1799,19 @@ All numbers below are measured on disk, never projected.
   `9765213d…adc0`). Verified on disk: 26/26 strips with 4/4 DISTINCT
   beams (lattice is live, not collapsed), all ids in-vocab, rerun
   byte-identical (both hashes match). Feeds the S15 bekern-LM rescore
-  prototype (slice 2: train text-only LM on the t32 corpus) and the
-  S17-slice-3 re-decode consumer.
+  prototype and the S17-slice-3 re-decode consumer.
+- **S15 slice 2 verdict: NO HEADROOM — LM train NOT justified
+  (2026-11-14, measured on disk, no training spent).** Oracle
+  analysis of the 26 sys-dev lattices vs GT bekern: exact-match
+  top-1 = 0/26 AND top-4 = 0/26 (expected at 200+ tokens), difflib
+  ratio top-1 mean 0.397 vs best-of-4 mean 0.401 (delta +0.004, only
+  3/26 strips improve >0.02). Beams are distinct yet nearly equal in
+  quality — all beams make the SAME systematic misreads, so a prior
+  has nothing to arbitrate. This confirms agy's S15 ranking with
+  direct evidence (priors can't fix an empty beam; cf. S2/S6).
+  Caveat: clean sys-dev + 8x16 ckpt only; revisit AFTER the S13
+  retrain if its lattices show diverse high-quality beams. S15 stays
+  OPEN but parked behind S13.
   `assembly-serialize`: new `lattice.rs` (validate + rank
   `cluster_size*(1-confidence)` + write `<stem>_lattice.json`) wired
   as `--lattice-in` into `bekern2musicxml` AND `pack` via a shared

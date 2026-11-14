@@ -118,7 +118,7 @@ Gate: solo GPU; one spike at a time; record PASS/DROP + evidence in
 - [ ] **S12 — RNN-T transducer** (queued; biggest build, last)
 - [ ] **S13 — Full-corpus bundled retrain** (S13a stride-4x8 + S13b aux/dropout + S13c x-coord supervision DONE 2026-11-14 TDD: 9/9 + 258/258 green, 4 dose smokes; runbook aux-w 0.3/dropout 0/coord-w 1.0; bundle code-complete, from-scratch retrain waits on S16 captures)
 - [ ] **S14 — Trunk capacity swap** (queued; after S13)
-- [ ] **S15 — Piece-level priors rescore** (slice 1 DONE 2026-11-14: 26×top-4 sys-dev lattices, byte-identical, all-diverse; slice 2 queued: bekern LM train + rescore)
+- [ ] **S15 — Piece-level priors rescore** (slice 1 DONE 2026-11-14: 26×top-4 lattices, byte-identical, all-diverse; slice 2 verdict DONE: no headroom +0.004, LM train NOT justified — parked behind S13)
 - [ ] **S16 — Real print-and-shoot pairs** (kit READY 2026-11-14: `tmp-train/mvd/s16_print_list.json` 300 pages + `S16_PRINT_SHOOT.md` protocol; capture pending, then S13)
 - [ ] **S17 — Measure-local render-and-compare verifier** (slices 1+2 DONE 2026-11-14 TDD: scorer/beam-pick/spread, 273/273 green; 26-strip probes: resid r=-0.13, miss r=-0.29, spread r=+0.46 — no discriminating signal, errors are identity misreads; slice 3 re-decode queued behind S13 retrain)
 - [ ] **S18 — Factored event-tuple heads** (parked; after S13–S17)
