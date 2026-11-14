@@ -1932,6 +1932,14 @@ All numbers below are measured on disk, never projected.
   (the previously-red eval test). WITHOUT this, the S13
   from-scratch retrain would be unevaluable — this was the last
   blocker before launch.
+- **S13 relaunched shared-machine (2026-11-14, user asked GPU
+  capped ~50% for gaming).** No hard per-process GPU cap exists
+  without system-wide side effects (power/clock limits, MPS), so:
+  aux/coord cadence every-2 (was every-1) — cuts the extra-forward
+  average cost ~30% with identical updates/seed/data; bs1 kept.
+  Recorded as runbook v2 (aux-every 2, coord-every 2). If the game
+  still stutters, training can be stopped and resumed later via
+  --resume (say the word when gaming starts/stops).
 - **S13 LAUNCHED from scratch (2026-11-14, `D:/tmp/t32s13`).**
   100k steps, S10-exact recipe (lr 1.5e-4, trunk x0.5, warmup 500,
   cosine, bs2/acc4, sample-p 0.15, tok-w 5.0, tok-drop 0.4, no-amp,
