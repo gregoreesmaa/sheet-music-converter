@@ -267,6 +267,15 @@ queue is ordered by P(success) × goal-impact, cost as tiebreak:
   `s16b_slideshow.html` fullscreen display (~100 pages, 3 lightings,
   ~1 h). Same PASS bar (+0.02 photo F1 over control). If it fails,
   S16 is marked DROP and S13 runs synthetic-only.**
+  **S16b-sim verdict DROP (2026-11-14, gate
+  `probe_report_hybrid_t32_S16sim.json`, identical manifest/decode/
+  quarantine to S10): simulated screen captures add NOTHING —
+  photo F1 0.3506 vs S10 control 0.356 (−0.006, bar +0.02 missed);
+  clean −0.002, photo_mod +0.007 (noise), fixes 152 vs 153,
+  degraded sys-F1 −0.035. The simulator faithfully reproduces
+  photometrics but not the sensor/lens statistics that matter:
+  only REAL captures can test the spike now. Real-capture arm
+  (one phone hour) stays open; otherwise S13 runs synthetic-only.**
 - **S14 Trunk capacity swap** (new 2026-11-13): ConvNeXt-Tiny is
   small for photo blur; swap Base (or frozen SigLIP-2 + finetune
   per the NCM consult) with the same decoder, retrain. PASS:

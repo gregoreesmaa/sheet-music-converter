@@ -119,7 +119,7 @@ Gate: solo GPU; one spike at a time; record PASS/DROP + evidence in
 - [ ] **S13 — Full-corpus bundled retrain** (S13a stride-4x8 + S13b aux/dropout + S13c x-coord supervision DONE 2026-11-14 TDD: 9/9 + 258/258 green, 4 dose smokes; runbook aux-w 0.3/dropout 0/coord-w 1.0; bundle code-complete, from-scratch retrain waits on S16 captures)
 - [ ] **S14 — Trunk capacity swap** (queued; after S13)
 - [ ] **S15 — Piece-level priors rescore** (slice 1 DONE 2026-11-14: 26×top-4 lattices, byte-identical, all-diverse; slice 2 verdict DONE: no headroom +0.004, LM train NOT justified — parked behind S13)
-- [ ] **S16 — Real print-and-shoot pairs** (print variant REJECTED 2026-11-14; S16b screen kit + aligner + simulator + simshots-wiring DONE; sim gate fine-tune t32sim10 RUNNING 2026-11-14 (S10-exact + --simshots, control = S10 photo 0.356); user one-phone captures still open as the real-capture arm)
+- [ ] **S16 — Real print-and-shoot pairs** (print variant REJECTED 2026-11-14; S16b-sim gate verdict DROP 2026-11-14: sim photo 0.351 vs S10 0.356, bar missed; user one-phone captures still open as the real-capture arm — else S13 runs synthetic-only)
 - [ ] **S17 — Measure-local render-and-compare verifier** (slices 1+2 DONE 2026-11-14 TDD: scorer/beam-pick/spread, 273/273 green; 26-strip probes: resid r=-0.13, miss r=-0.29, spread r=+0.46 — no discriminating signal, errors are identity misreads; slice 3 re-decode queued behind S13 retrain)
 - [ ] **S18 — Factored event-tuple heads** (parked; after S13–S17)
 

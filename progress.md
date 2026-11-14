@@ -1936,6 +1936,17 @@ All numbers below are measured on disk, never projected.
   choice (D: 40.8 GB free; full coverage needs ~57 GB in sidecars).
   Next: stage_sidecars on the sim jsonl, then WITH/without 10k-step
   gate pair (bar +0.02).
+- **S16b-sim GATE VERDICT: DROP (2026-11-14).**
+  `probe_report_hybrid_t32_S16sim.json` (S10-exact recipe + 8,365
+  sim variants, 92,264 pairs, strict+aux-fresh ckpt load): photo F1
+  0.3506 vs S10 control 0.356 (−0.006, bar +0.02 MISSED); clean
+  0.5481 vs 0.5501 (−0.002); photo_mod 0.4284 vs 0.4211 (+0.007);
+  photo fixes 152 vs 153; degraded sys-F1 0.513 vs 0.548 (−0.035);
+  clean sys-F1 0.825 vs 0.789 (+0.036). Eval verified comparable
+  (identical manifest sha, 0 test pages touched, same decode).
+  Simulated photometrics buy nothing — the gap needs REAL
+  sensor/lens statistics or it doesn't exist: real-capture arm
+  (one phone hour) stays open, otherwise S13 runs synthetic-only.
 - **S16b gate fine-tune LAUNCHED (2026-11-14, `D:/tmp/t32sim10`).**
   Exact S10 recipe from ckpt-100000 meta (lr 1.5e-4, trunk x0.5,
   warmup 500, cosine, bs2/acc4, 10k steps, sample-p 0.15, tok-w 5.0,
