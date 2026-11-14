@@ -1936,3 +1936,13 @@ All numbers below are measured on disk, never projected.
   choice (D: 40.8 GB free; full coverage needs ~57 GB in sidecars).
   Next: stage_sidecars on the sim jsonl, then WITH/without 10k-step
   gate pair (bar +0.02).
+- **S16b gate fine-tune LAUNCHED (2026-11-14, `D:/tmp/t32sim10`).**
+  Exact S10 recipe from ckpt-100000 meta (lr 1.5e-4, trunk x0.5,
+  warmup 500, cosine, bs2/acc4, 10k steps, sample-p 0.15, tok-w 5.0,
+  tok-drop 0.4, hybrid 8ch, no-amp, seed 1) + `--simshots` + `--handink`
+  (both runs identical except the sim flag; S10 had handink too).
+  92,264 pairs (= 83,899 S10 + 8,365 sim), strict+aux-fresh ckpt
+  load, stepping healthy. Control = S10 ckpt photo F1 0.356 reused
+  per repo precedent (S8base reuse). Eval recipe recovered from the
+  S10 report itself (gate20-sys-v2, hybrid, beam-3 strict+constrain,
+  suite31 on).
