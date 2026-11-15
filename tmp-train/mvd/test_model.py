@@ -391,6 +391,36 @@ class TestT24BeamSelect(unittest.TestCase):
         self.assertLess(lo, hi)
 
 
+def test_stride_grid_scale_values():
+    # Reference frame is 8x16 (all pretrained addressing learned it).
+    assert model.stride_grid_scale('8x16') == (1.0, 1.0)
+    assert model.stride_grid_scale('4x8') == (0.5, 0.5)
+    assert model.stride_grid_scale(None) == (1.0, 1.0)
+
+
+def test_scaled_codes_match_overlap():
+    # A 4x8 grid with 0.5/0.5 scaling must reproduce the 8x16 codes
+    # exactly on overlapping physical pixels (even rows/cols).
+    import torch
+    d = 64
+    fine = model._sinusoidal_2d(64, 80, d, 'cpu', 0.5, 0.5)
+    coarse = model._sinusoidal_2d(32, 40, d, 'cpu')
+    assert torch.equal(fine[::2, ::2], coarse), 'overlap mismatch'
+    # ...and the naive (unscaled) grid must NOT match (else the
+    # transfer bug would not exist).
+    naive = model._sinusoidal_2d(64, 80, d, 'cpu')
+    assert not torch.equal(naive[::2, ::2], coarse), \
+        'naive unexpectedly matches'
+
+
+class TestStrideGridAlignment(unittest.TestCase):
+    def test_scale_values(self):
+        test_stride_grid_scale_values()
+
+    def test_scaled_overlap(self):
+        test_scaled_codes_match_overlap()
+
+
 if __name__ == '__main__':
     test_forward_shapes()
     test_long_sequence_no_position_cap()

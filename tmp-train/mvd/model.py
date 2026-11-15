@@ -127,12 +127,34 @@ def _layer_step(layer, p, x, kc, vc, mem_kv, mem_mask=None):
     return x, kc, vc
 
 
-def _sinusoidal_2d(h, w, dim, device):
-    """[H, W, dim] 2-D sinusoidal position code (dim divisible by 4)."""
+def stride_grid_scale(stride):
+    """(y_scale, x_scale) mapping a stride's grid onto the 8x16 frame.
+
+    All pretrained cross-attention addressing learned the 8x16
+    coordinate frame (cell (i, j) = pixel (8i, 16j)). Denser grids
+    must scale their arange indices so each fine cell's code equals
+    the overlapping coarse cell's code (strict refinement);
+    otherwise the decoder addresses the wrong physical pixels
+    (S13-warm transfer bug: 4x8 is off 2x in y and 2x in x).
+    """
+    if stride is None or stride == '8x16':
+        return (1.0, 1.0)
+    sh, sw = stride.split('x')
+    return (float(sh) / 8.0, float(sw) / 16.0)
+
+
+def _sinusoidal_2d(h, w, dim, device, y_scale=1.0, x_scale=1.0):
+    """[H, W, dim] 2-D sinusoidal position code (dim divisible by 4).
+
+    ``y_scale``/``x_scale`` multiply the raw grid indices, mapping
+    denser grids onto the 8x16 reference frame (see
+    :func:`stride_grid_scale`). Defaults preserve the exact legacy
+    codes.
+    """
     assert dim % 4 == 0
     q = dim // 4
-    ys = torch.arange(h, device=device).float()
-    xs = torch.arange(w, device=device).float()
+    ys = torch.arange(h, device=device).float() * y_scale
+    xs = torch.arange(w, device=device).float() * x_scale
     div = torch.exp(torch.arange(q, device=device).float()
                     * -(math.log(10000.0) / q))
     ey = torch.zeros(h, w, dim, device=device)
@@ -644,7 +666,8 @@ class MvdNet(nn.Module):
             proj = proj - (proj * active).sum(dim=(2, 3),
                                               keepdim=True) / n
         b, d, h, w = proj.shape
-        pos = _sinusoidal_2d(h, w, d, proj.device)
+        y_scale, x_scale = stride_grid_scale(self.stride)
+        pos = _sinusoidal_2d(h, w, d, proj.device, y_scale, x_scale)
         seq = self.mem_norm(proj.permute(0, 2, 3, 1).reshape(b, h * w, d)) + pos.reshape(1, h * w, d)
         return seq
 
