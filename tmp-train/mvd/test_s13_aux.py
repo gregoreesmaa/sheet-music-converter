@@ -59,6 +59,33 @@ class TestS13AuxHead(unittest.TestCase):
         how = train.load_weights_compat(net2, dict(state))
         self.assertEqual(how, 'strict')
 
+
+class TestS13StrideTransfer(unittest.TestCase):
+    def test_padconv_unwrap_loads_s10_ckpt(self):
+        # S10 (8x16) ckpts carry unwrapped downsample keys; the 4x8
+        # net wraps feats[2][1] in _PadConv (encoder.2.1.conv.*).
+        torch.manual_seed(0)
+        old = make_hybrid_net()  # 8x16, S10-like (no aux in ckpt)
+        new = make_hybrid_net(stride='4x8')
+        wrapped = [k for k in new.state_dict()
+                   if '.1.conv.' in k and k.endswith(
+                       ('.weight', '.bias'))]
+        self.assertTrue(wrapped, 'expected wrapped downsample keys')
+        state = {k: v.clone() for k, v in old.state_dict().items()
+                 if not k.startswith('aux_head.')}
+        how = train.load_weights_compat(new, state)
+        self.assertEqual(how, 'strict+aux-fresh+padconv')
+        got = new.state_dict()
+        # Only blocks the 8x16 ckpt leaves unwrapped (feats[2];
+        # feats[4]/[6] are _PadConv-wrapped on both sides already).
+        mapped = [k for k in wrapped
+                  if k.replace('.1.conv.', '.1.', 1) in state]
+        self.assertTrue(mapped, 'expected at least one remapped key')
+        for k in mapped:
+            ck = k.replace('.1.conv.', '.1.', 1)
+            self.assertTrue(torch.equal(got[k], state[ck]),
+                            '%s must equal ckpt %s exactly' % (k, ck))
+
     def test_compat_aux_fresh(self):
         """Old ckpt (no aux keys) loads: trunk verbatim, aux fresh."""
         net = make_hybrid_net()

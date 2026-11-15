@@ -1148,12 +1148,41 @@ def load_weights_compat(net, state):
       (``tok_emb``: normal_(0, 1) like ``nn.Embedding``;
       ``out.weight``: kaiming-uniform a=sqrt(5) and ``out.bias``:
       uniform +/-1/sqrt(fan_in) like ``nn.Linear``).
+    * S13 stride transfer (``_PadConv``-wrapped downsample blocks):
+      an 8x16 checkpoint's ``encoder.{i}.1.{weight,bias}`` keys map
+      onto the 4x8 net's ``encoder.{i}.1.conv.{weight,bias}`` names
+      when shapes match exactly (same tensors, renamed by the
+      wrapper). Composes with the aux-fresh rule above; the
+      ``how`` string gains a ``+padconv`` suffix.
     """
     try:
         net.load_state_dict(state)
         return 'strict'
     except RuntimeError:
         pass
+    # S13 stride transfer: ``_apply_stride_4x8`` wraps downsample
+    # blocks in ``_PadConv``, renaming e.g. ``encoder.2.1.weight``
+    # to ``encoder.2.1.conv.weight`` with IDENTICAL tensors. Map an
+    # 8x16 checkpoint's unwrapped keys onto the net's wrapped names
+    # first (moved, not copied — a leftover unwrapped key would
+    # trip the no-unexpected-keys asserts below); the paths below
+    # then see a shape-identical load and the ``how`` string records
+    # the rename. Partial matches fall through to the loud re-raise.
+    own = net.state_dict()
+    renamed = {}
+    for k in own:
+        if '.1.conv.' not in k or not (
+                k.endswith('.weight') or k.endswith('.bias')):
+            continue
+        ck = k.replace('.1.conv.', '.1.', 1)
+        if (ck in state and ck not in own
+                and tuple(state[ck].shape) == tuple(own[k].shape)):
+            renamed[k] = ck
+    padconv = bool(renamed)
+    if padconv:
+        state = dict(state)
+        for k, ck in renamed.items():
+            state[k] = state.pop(ck)
     # S13b: pre-aux checkpoints carry every trunk/decoder tensor but no
     # ``aux_head.*`` keys (the head is always fresh-init then). Any
     # other diff falls through to the stem/vocab paths below, which
@@ -1167,7 +1196,8 @@ def load_weights_compat(net, state):
         topped = dict(state)
         topped.update({k: own[k] for k in aux_keys})
         net.load_state_dict(topped)
-        return 'strict+aux-fresh'
+        return ('strict+aux-fresh+padconv' if padconv
+                else 'strict+aux-fresh')
     stem_w, stem_b = 'encoder.0.0.weight', 'encoder.0.0.bias'
     emb_w, out_w, out_b = 'tok_emb.weight', 'out.weight', 'out.bias'
     own = net.state_dict()
@@ -1233,10 +1263,11 @@ def load_weights_compat(net, state):
     assert not unexpected, unexpected
     assert set(missing) == (skip & set(own)), missing
     if stem_mismatch and vocab_mismatch:
-        return 'stem-transplant+vocab-expand'
+        return ('stem-transplant+vocab-expand+padconv' if padconv
+                else 'stem-transplant+vocab-expand')
     if vocab_mismatch:
-        return 'vocab-expand'
-    return 'stem-transplant'
+        return 'vocab-expand+padconv' if padconv else 'vocab-expand'
+    return 'stem-transplant+padconv' if padconv else 'stem-transplant'
 
 
 def main():
