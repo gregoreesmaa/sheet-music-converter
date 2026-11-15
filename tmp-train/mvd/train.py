@@ -1877,6 +1877,11 @@ def main():
                      'tf_acc_body': _tfacc['body'],
                      'tf_acc_syntax': _tfacc['syntax']}) + '\n')
             save_checkpoint(out, step, net, opt, sched, updates, args)
+            # Eval temps (~4 GB: full-res encodes + greedy states) stay
+            # referenced as main() locals until the NEXT eval unless
+            # released — a permanent floor between evals on a 16 GB
+            # card. Numerics-neutral (all values already logged/saved).
+            del eimgs, m0, m1, _blank, _mb, _tfbos, _tflogits
             net.train()
     print('done:', args.out)
 

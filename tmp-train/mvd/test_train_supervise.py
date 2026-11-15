@@ -48,5 +48,20 @@ class TestEnsureResume(unittest.TestCase):
         self.assertEqual(out.count('--resume'), 1)
 
 
+import unittest
+
+
+class TestCooldownFor(unittest.TestCase):
+    def test_doubles_with_cap(self):
+        self.assertEqual(train_supervise.cooldown_for(1), 120)
+        self.assertEqual(train_supervise.cooldown_for(2), 240)
+        self.assertEqual(train_supervise.cooldown_for(3), 480)
+        self.assertEqual(train_supervise.cooldown_for(4), 960)
+        self.assertEqual(train_supervise.cooldown_for(5), 1800)
+        self.assertEqual(train_supervise.cooldown_for(99), 1800)
+
+    def test_nonpositive_is_base(self):
+        self.assertEqual(train_supervise.cooldown_for(0), 120)
+
 if __name__ == '__main__':
     unittest.main()

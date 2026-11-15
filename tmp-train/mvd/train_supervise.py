@@ -34,6 +34,17 @@ def decide(exit_code, attempt, tries, stop_exists):
     return 'retry'
 
 
+def cooldown_for(consec_early, base=120):
+    """Seconds to wait after a crash.
+
+    A sick driver (poisoned CUDA context, SIGKILLed VRAM holder,
+    nvlddm wobble) needs minutes — not the base cooldown — before
+    a retry can succeed; hammering it burns the try budget in a
+    death spiral. Doubles per consecutive early death, cap 30 min.
+    """
+    return min(base * (2 ** max(0, consec_early - 1)), 1800)
+
+
 def ensure_resume(train_args):
     """Return a copy of ``train_args`` containing exactly one --resume."""
     args = [a for a in train_args if a != '--resume']
@@ -71,25 +82,33 @@ def main(argv):
     train_args = ensure_resume(train_args)
     here = Path(__file__).resolve().parent
     attempt = 0
+    consec_early = 0
     while True:
         attempt += 1
         print('supervisor: attempt %d/%d: python %s'
               % (attempt, tries,
                  ' '.join(['train.py'] + train_args)), flush=True)
+        born = time.time()
         proc = subprocess.run(
             [sys.executable, str(here / 'train.py')] + train_args)
+        lived = time.time() - born
+        # An attempt that survives 10+ min died of something else
+        # than startup sickness; only chain-escalate fast repeats.
+        consec_early = consec_early + 1 if lived < 600 else 0
         action = decide(proc.returncode, attempt, tries,
                         stop_file is not None
                         and Path(stop_file).exists())
-        print('supervisor: exit=%s action=%s'
-              % (proc.returncode, action), flush=True)
+        print('supervisor: exit=%s action=%s lived=%.0fs'
+              % (proc.returncode, action, lived), flush=True)
         if action == 'done':
             return 0
         if action == 'stop':
             return 1
         if action == 'exhausted':
             return 2
-        time.sleep(cooldown)
+        wait = cooldown_for(consec_early, base=cooldown)
+        print('supervisor: cooling down %ds' % wait, flush=True)
+        time.sleep(wait)
 
 
 if __name__ == '__main__':
