@@ -277,6 +277,49 @@ def release_out_lock(out_dir):
         pass
 
 
+MAINTENANCE_EVERY = 500
+
+
+def cuda_mem_stats(device):
+    """(reserved_MB, allocated_MB) on CUDA, else (None, None).
+
+    Observability for the S13 4x8 VRAM wall: allocator growth vs a
+    genuine leak reads directly off the reserved/allocated gap.
+    """
+    if device != 'cuda' or not torch.cuda.is_available():
+        return None, None
+    free = torch.cuda.memory_reserved(device)
+    used = torch.cuda.memory_allocated(device)
+    return free / 1048576.0, used / 1048576.0
+
+
+def maintenance_due(step):
+    """True on the defrag+checkpoint cadence (every 500 steps)."""
+    return step % MAINTENANCE_EVERY == 0
+
+
+def save_checkpoint(out, step, net, opt, sched, updates, args):
+    """Write ``ckpt-<step>.pt`` + ``opt-<step>.pt`` sidecar (atomic).
+
+    Same payload as the eval-block save; factored so the maintenance
+    cadence and the eval cadence share one schema.
+    """
+    atomic_torch_save(net.state_dict(), out / ('ckpt-%d.pt' % step))
+    # Optimizer/scheduler sidecar: makes --resume continue the
+    # schedule instead of restarting it. ckpt-*.pt stays
+    # weights-only for inference loading.
+    atomic_torch_save({'step': step, 'updates': updates[0],
+                       'opt': opt.state_dict(),
+                       'sched': (sched.state_dict()
+                                 if sched is not None else None),
+                       'hp': {'lr': args.lr,
+                              'trunk_mult': args.trunk_lr_mult,
+                              'warmup': args.warmup,
+                              'accum': args.accum,
+                              'cosine': args.cosine}},
+                      out / ('opt-%d.pt' % step))
+
+
 def build_meta(args, pairs):
     """Full config fingerprint recorded in ``<out>/meta.json``."""
     return {
@@ -1713,7 +1756,17 @@ def main():
                 msg += ' coord %.4f' % float(cterm.item())
             if aug is not None:
                 msg += ' aug'
+            _res, _alc = cuda_mem_stats(device)
+            if _res is not None:
+                msg += ' mem %.0f/%.0fMB' % (_res, _alc)
             print(msg, flush=True)
+            if maintenance_due(step) and step != args.steps:
+                # S13 VRAM wall: defrag the expandable-segments pool
+                # and bank a ckpt so a kill loses <= 500 steps.
+                # Numerics-neutral (cache + identical-schema save).
+                torch.cuda.empty_cache()
+                save_checkpoint(out, step, net, opt, sched,
+                                updates, args)
         if step % args.eval_every == 0 or step == args.steps:
             if pending:
                 flush()
@@ -1808,20 +1861,7 @@ def main():
                      'tf_acc_bar': _tfacc['bar'],
                      'tf_acc_body': _tfacc['body'],
                      'tf_acc_syntax': _tfacc['syntax']}) + '\n')
-            atomic_torch_save(net.state_dict(), out / ('ckpt-%d.pt' % step))
-            # Optimizer/scheduler sidecar: makes --resume continue the
-            # schedule instead of restarting it. ckpt-*.pt stays
-            # weights-only for inference loading.
-            atomic_torch_save({'step': step, 'updates': updates[0],
-                               'opt': opt.state_dict(),
-                               'sched': (sched.state_dict()
-                                         if sched is not None else None),
-                               'hp': {'lr': args.lr,
-                                      'trunk_mult': args.trunk_lr_mult,
-                                      'warmup': args.warmup,
-                                      'accum': args.accum,
-                                      'cosine': args.cosine}},
-                              out / ('opt-%d.pt' % step))
+            save_checkpoint(out, step, net, opt, sched, updates, args)
             net.train()
     print('done:', args.out)
 

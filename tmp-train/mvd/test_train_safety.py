@@ -443,5 +443,61 @@ class TestVocabExpansion(unittest.TestCase):
                             '%s must be unchanged by strict load' % k)
 
 
+import unittest
+
+
+class TestCudaMemStats(unittest.TestCase):
+    def test_off_cuda_returns_nones(self):
+        res, alloc = train.cuda_mem_stats('cpu')
+        self.assertIsNone(res)
+        self.assertIsNone(alloc)
+
+    def test_on_cuda_returns_megabytes(self):
+        import torch
+        if not torch.cuda.is_available():
+            self.skipTest('needs CUDA')
+        res, alloc = train.cuda_mem_stats('cuda')
+        self.assertIsInstance(res, float)
+        self.assertIsInstance(alloc, float)
+        self.assertGreaterEqual(res, 0.0)
+        self.assertGreaterEqual(alloc, 0.0)
+        self.assertGreaterEqual(res, alloc)
+
+
+class TestMaintenanceDue(unittest.TestCase):
+    def test_cadence(self):
+        for step in (500, 1000, 1500, 2000):
+            self.assertTrue(train.maintenance_due(step), step)
+        for step in (1, 50, 100, 499, 501, 3850):
+            self.assertFalse(train.maintenance_due(step), step)
+
+
+class TestSaveCheckpoint(unittest.TestCase):
+    def test_roundtrip_schema_and_no_tmp(self):
+        import torch
+        from types import SimpleNamespace
+        with tempfile.TemporaryDirectory() as d:
+            net = torch.nn.Linear(4, 3)
+            opt = torch.optim.SGD(net.parameters(), lr=0.01)
+            args = SimpleNamespace(lr=0.01, trunk_lr_mult=0.5,
+                                    warmup=500, accum=8, cosine=True)
+            train.save_checkpoint(Path(d), 500, net, opt, None, [63],
+                                  args)
+            ckpt = Path(d) / 'ckpt-500.pt'
+            side = Path(d) / 'opt-500.pt'
+            self.assertTrue(ckpt.exists())
+            self.assertTrue(side.exists())
+            self.assertFalse(Path(str(ckpt) + '.tmp').exists())
+            self.assertFalse(Path(str(side) + '.tmp').exists())
+            blob = torch.load(side, map_location='cpu',
+                              weights_only=False)
+            self.assertEqual(
+                set(blob.keys()),
+                {'step', 'updates', 'opt', 'sched', 'hp'})
+            self.assertEqual(blob['step'], 500)
+            self.assertEqual(blob['updates'], 63)
+            self.assertIsNone(blob['sched'])
+            self.assertEqual(blob['hp']['accum'], 8)
+
 if __name__ == '__main__':
     unittest.main()
