@@ -280,6 +280,20 @@ def release_out_lock(out_dir):
 MAINTENANCE_EVERY = 500
 
 
+# S13 4x8 VRAM wall: rectification can stretch an ordinary strip to
+# ~5760 px (observed pole, train step 3860 — 5 kills). Typical
+# rectified strips are ~1200-2300 px; beyond this cap the aux+coord
+# triple forward cannot fit 16 GB. Skips are deterministic (same
+# pairs -> same skips), so the fixed step->batch map stays
+# resume-exact (same precedent as the old 8000 sidecar-cap guard).
+BATCH_WIDTH_CAP = 4096
+
+
+def batch_too_wide(width):
+    """True when a rectified batch width must be skipped, not trained."""
+    return width > BATCH_WIDTH_CAP
+
+
 def cuda_mem_stats(device):
     """(reserved_MB, allocated_MB) on CUDA, else (None, None).
 
@@ -1598,14 +1612,15 @@ def main():
             # no_grad; deterministic given weights).
             rgb, tgt, key_mask, grayb, staffb = collate_hybrid(
                 batch, args.height, args.stride)
-            # Batch-width guard (defense in depth for the
-            # MAX_SIDECAR_WIDTH = 8000 cap in build_hybrid_cache.py):
-            # a monster strip would OOM inside the HeatNet forward
-            # below. Skips are deterministic (same pairs -> same
-            # skips), so the fixed step->batch map stays resume-exact.
-            if rgb.shape[-1] > 8000:
-                print('skip step %d: batch width %d > cap 8000'
-                      % (step, rgb.shape[-1]), flush=True)
+            # Batch-width guard: a monster strip would OOM inside the
+            # HeatNet forward below (and worse, inside the aux+coord
+            # triple forward on even steps). Skips are deterministic
+            # (same pairs -> same skips), so the fixed step->batch
+            # map stays resume-exact.
+            if batch_too_wide(rgb.shape[-1]):
+                print('skip step %d: batch width %d > cap %d'
+                      % (step, rgb.shape[-1], BATCH_WIDTH_CAP),
+                      flush=True)
                 continue
             tgt = tgt.to(device)
             imgs = assemble_hybrid_batch(

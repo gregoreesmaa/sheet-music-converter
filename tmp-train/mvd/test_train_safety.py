@@ -499,5 +499,22 @@ class TestSaveCheckpoint(unittest.TestCase):
             self.assertIsNone(blob['sched'])
             self.assertEqual(blob['hp']['accum'], 8)
 
+import unittest
+
+
+class TestBatchWidthGuard(unittest.TestCase):
+    def test_cap_clears_typical_keeps_pole_out(self):
+        # Typical rectified strips are ~1200-2300 px; the observed
+        # 5760-px pole (step 3860) must trip the guard.
+        self.assertLess(train.BATCH_WIDTH_CAP, 5760)
+        self.assertGreaterEqual(train.BATCH_WIDTH_CAP, 2300)
+
+    def test_predicate(self):
+        self.assertTrue(train.batch_too_wide(5760))
+        self.assertTrue(train.batch_too_wide(train.BATCH_WIDTH_CAP + 1))
+        self.assertFalse(train.batch_too_wide(train.BATCH_WIDTH_CAP))
+        self.assertFalse(train.batch_too_wide(2288))
+        self.assertFalse(train.batch_too_wide(0))
+
 if __name__ == '__main__':
     unittest.main()
