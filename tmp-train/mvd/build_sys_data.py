@@ -50,6 +50,10 @@ GAP_CUT_SPACES = 3.0    # peak-gap multiple of staff space that starts a new sta
 MARGIN_RATIO = 1.25     # ranked-break acceptance: min break >= 1.25x max non-break (ds0008-3 passes at 1.36; wrong-break contests sit ~1.0, e.g. ds0005-1 at 0.91); literal 6.0-space joining was tried and matches zero of 30 symbox pages (voice-piano gaps run 6.5-16sp), so ranked gaps + margin arbitrate and the strict gate skips the rest
 PAD_V_SPACES = 2.5      # vertical crop padding (ledger lines, stems, beams, clefs)
 PAD_H_SPACES = 1.5      # horizontal crop padding
+SHED_SEARCH_PX = 3      # +-rows around a peak when measuring solid-rule density
+SHED_EDGE_RATIO = 0.7   # shed an edge peak below this fraction of the group's best row (beach-prayer: 0.57 vs 0.86 = 0.66; true lines sit ~1.0)
+SHED_DISCARD_DENSITY = 0.6  # drop a >5 group outright when its best row is below this: a text block (title/composer, best ~0.49), not a staff
+SHED_MIN_LINE_DENSITY = 0.7  # ...only when the best row looks like a solid rule
 MIN_TOKENS = 1
 MAX_TOKENS = 512        # model context gate
 DEGRADE_VARIANTS = (('_d0', 0), ('_d1', 1), ('_d2', 2))
@@ -224,6 +228,15 @@ def neural_detect_staves(png_path):
     #   two tight staves merged by the 3-space cut); halves re-enter repair
     # - a clearly-weaker doubled copy or weak edge peak (lyric baseline) is
     #   shed; anything else keeps the page skipped.
+    arr = np.asarray(gray)
+
+    def row_density(r):
+        """Max single-row ink fraction within +-SHED_SEARCH_PX of row r."""
+        lo = max(0, r - SHED_SEARCH_PX)
+        hi = min(arr.shape[0], r + SHED_SEARCH_PX + 1)
+        return max(float((arr[rr, :] < BIN_THRESHOLD).mean())
+                   for rr in range(lo, hi))
+
     def repair(g):
         out = []
         stack = [list(g)]
@@ -236,6 +249,8 @@ def neural_detect_staves(png_path):
                 continue
             if len(cur) < 5:
                 raise ValueError('short staff group: %d' % len(cur))
+            if max(row_density(r) for r in cur) < SHED_DISCARD_DENSITY:
+                continue  # text block, never a staff: drop it
             gaps = [cur[i + 1] - cur[i] for i in range(len(cur) - 1)]
             j = min(range(len(gaps)), key=lambda i: gaps[i])
             if gaps[j] <= 6:
@@ -259,6 +274,26 @@ def neural_detect_staves(png_path):
             if probs[cur[-1]] < 0.95 and all(probs[r] >= 0.98 for r in cur[:-1]):
                 stack.append(cur[:-1])
                 continue
+            # Sparse annotation row peaking at staff spacing (volta/ottava
+            # bracket, dense beam row over a folk staff): every prob rule
+            # above misses because the row peaks ~1.0. An engraved staff
+            # line is a continuous rule (~1.0 density); the annotation is
+            # sparse. Shed an EDGE peak far below the group's best row;
+            # edge-only and only beside a solid-looking line, so a middle
+            # sparse row (or a faded page with no solid line) keeps the
+            # page skipped instead of risking a shifted staff.
+            shed = None
+            for edge in (0, -1):
+                rest = cur[1:] if edge == 0 else cur[:-1]
+                best = max(row_density(r) for r in rest)
+                if (best >= SHED_MIN_LINE_DENSITY
+                        and row_density(cur[edge]) < SHED_EDGE_RATIO * best):
+                    shed = edge
+                    break
+            if shed is not None:
+                cur.pop(shed)
+                stack.append(cur)
+                continue
             raise ValueError('unrepairable staff group: %d peaks' % len(cur))
         return out
     fixed = []
@@ -269,7 +304,6 @@ def neural_detect_staves(png_path):
         raise ValueError('non-5-line staff groups: %s' % sorted(len(g) for g in groups))
     intra = [g[i + 1] - g[i] for g in groups for i in range(4)]
     space = statistics.median(intra)
-    arr = np.asarray(gray)
     staves = []
     for g in groups:
         y1, y2 = int(g[0]), int(g[-1])

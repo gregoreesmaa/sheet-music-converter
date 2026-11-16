@@ -131,6 +131,155 @@ class TestSuite31PageBoxesSRef(unittest.TestCase):
         self.assertEqual(len(deg_boxes), 2)
 
 
+class TestSparseBeamRowShed(unittest.TestCase):
+    """Step 1 stitcher half: a sparse beamed-note row peaking at staff
+    spacing above a staff (fiddle-strathspey, beach-prayer) must shed,
+    not skip the page.
+
+    RowNet fires ~1.0 on dense beam rows exactly one staff space above
+    the top staff line; every prob-based repair rule misses (no doubled
+    copy, no 2x gap, edge prob >= 0.95). The discriminator is ink
+    density: an engraved staff line is a continuous rule, a beam row is
+    sparse. Runs the real detector on a small synthetic page.
+    """
+
+    def _page(self, dashed=True):
+        import build_sys_data as bsd
+        import build_gate20_sys_dev as bgate
+        bgate.ensure_weights_readable()
+        from PIL import Image, ImageDraw
+        w, h, space = 400, 420, 20
+        img = Image.new('RGB', (w, h), (255, 255, 255))
+        d = ImageDraw.Draw(img)
+        top = 120
+        for i in range(5):
+            y = top + i * space
+            d.line([(0, y), (w - 1, y)], fill=(0, 0, 0), width=2)
+        if dashed:
+            # Beam row one space above: thick broken beams (16 on / 14
+            # off, 4px). RowNet peaks ~1.0 on it (real: 0.985/0.993 on
+            # the folk pages); its +-3px max ink density is ~0.58 vs
+            # 1.0 for the solid rules (real: 0.54 vs 0.95).
+            y = top - space
+            for x0 in range(0, w, 30):
+                d.line([(x0, y - 2), (min(x0 + 16, w - 1), y - 2)],
+                       fill=(0, 0, 0), width=4)
+        return img, bsd
+
+    def test_sparse_row_above_staff_sheds_to_five(self):
+        img, bsd = self._page(dashed=True)
+        import tempfile
+        with tempfile.TemporaryDirectory(prefix='t24_shed_') as tmp:
+            p = str(Path(tmp) / 'page.png')
+            img.save(p)
+            try:
+                staves, _space = bsd.neural_detect_staves(p)
+            except ValueError as e:
+                self.fail('sparse beam row skipped the page: %s' % e)
+        self.assertEqual(len(staves), 1)
+
+    def test_medium_sparse_row_above_staff_sheds(self):
+        # Beach-prayer boundary: annotation density ~0.66 of solid rules
+        # (real: 0.57 vs 0.86) with prob ~1.0. Must shed, not skip.
+        import build_sys_data as bsd
+        import build_gate20_sys_dev as bgate
+        bgate.ensure_weights_readable()
+        from PIL import Image, ImageDraw
+        import tempfile
+        w, h, space = 400, 420, 20
+        img = Image.new('RGB', (w, h), (255, 255, 255))
+        d = ImageDraw.Draw(img)
+        top = 120
+        for i in range(5):
+            d.line([(0, top + i * space), (w - 1, top + i * space)],
+                   fill=(0, 0, 0), width=2)
+        y = top - space
+        for x0 in range(0, w, 30):
+            d.line([(x0, y - 2), (min(x0 + 18, w - 1), y - 2)],
+                   fill=(0, 0, 0), width=4)
+        with tempfile.TemporaryDirectory(prefix='t24_shedmed_') as tmp:
+            p = str(Path(tmp) / 'page.png')
+            img.save(p)
+            try:
+                staves, _space = bsd.neural_detect_staves(p)
+            except ValueError as e:
+                self.fail('medium-sparse beam row skipped the page: %s' % e)
+        self.assertEqual(len(staves), 1)
+
+    def test_all_sparse_text_block_discarded(self):
+        # Title/composer block (beach-prayer rows 59-179: 8 peaks, best
+        # +-3px density ~0.49, no solid rule): the group is text, not a
+        # staff — discard it, keep the real staff. Must not raise, and
+        # must not shed-or-keep a phantom staff.
+        import build_sys_data as bsd
+        import build_gate20_sys_dev as bgate
+        bgate.ensure_weights_readable()
+        from PIL import Image, ImageDraw
+        import tempfile
+        w, h, space = 400, 640, 20
+        img = Image.new('RGB', (w, h), (255, 255, 255))
+        d = ImageDraw.Draw(img)
+        for i, y in enumerate(range(40, 40 + 8 * 15, 15)):
+            for x0 in range(0, w, 26):
+                d.line([(x0, y), (min(x0 + 14, w - 1), y)],
+                       fill=(0, 0, 0), width=2)
+        top = 420
+        for i in range(5):
+            d.line([(0, top + i * space), (w - 1, top + i * space)],
+                   fill=(0, 0, 0), width=2)
+        with tempfile.TemporaryDirectory(prefix='t24_title_') as tmp:
+            p = str(Path(tmp) / 'page.png')
+            img.save(p)
+            try:
+                staves, _space = bsd.neural_detect_staves(p)
+            except ValueError as e:
+                self.fail('text block skipped the page: %s' % e)
+        self.assertEqual(len(staves), 1)
+
+    def test_solid_sixth_line_still_skips(self):
+        # A solid sixth rule is genuinely ambiguous: no false repair.
+        import build_sys_data as bsd
+        import build_gate20_sys_dev as bgate
+        bgate.ensure_weights_readable()
+        from PIL import Image, ImageDraw
+        import tempfile
+        w, h, space = 400, 420, 20
+        img = Image.new('RGB', (w, h), (255, 255, 255))
+        d = ImageDraw.Draw(img)
+        for i in range(6):
+            y = 120 + i * space
+            d.line([(0, y), (w - 1, y)], fill=(0, 0, 0), width=2)
+        with tempfile.TemporaryDirectory(prefix='t24_solid6_') as tmp:
+            p = str(Path(tmp) / 'page.png')
+            img.save(p)
+            with self.assertRaises(ValueError):
+                bsd.neural_detect_staves(p)
+
+
+class TestStitchHeadersFirstNonEmpty(unittest.TestCase):
+    """Step 1 stitcher half: page stitch must not drop headers when the
+    first system's decode is empty (decode-crash -> ht == [])."""
+
+    def test_heads_come_from_first_nonempty_system(self):
+        sys_toks = [[],
+                    ['clef-G-2', 'key+0', 'time-4-4', 'quarter', 'C', '4',
+                     'bar']]
+        page = esg.stitch_page_toks(sys_toks)
+        self.assertEqual(page[:3], ['clef-G-2', 'key+0', 'time-4-4'])
+        self.assertIn('bar', page)
+
+    def test_all_empty_stays_empty(self):
+        self.assertEqual(esg.stitch_page_toks([[], []]), [])
+
+    def test_normal_first_system_heads_kept(self):
+        sys_toks = [['clef-G-2', 'quarter', 'C', '4', 'bar'],
+                    ['clef-G-2', 'half', 'D', '4', 'bar']]
+        page = esg.stitch_page_toks(sys_toks)
+        self.assertEqual(page[0], 'clef-G-2')
+        # Second system's leading headers are dropped (bodies concat).
+        self.assertEqual(page.count('clef-G-2'), 1)
+
+
 class TestDecodeSystemV2KeepsStringHypotheses(unittest.TestCase):
     def test_string_hypothesis_survives_validation(self):
         t = data.TOKEN_TO_ID

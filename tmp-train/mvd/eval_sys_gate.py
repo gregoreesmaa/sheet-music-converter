@@ -66,6 +66,25 @@ def split_head_body(toks):
     return toks[:i], toks[i:]
 
 
+def stitch_page_toks(sys_toks_list):
+    """Page token stream from per-system token lists.
+
+    Headers (leading clef-/key-/time-) come from the first system with a
+    non-empty body; later systems contribute bodies only. An empty first
+    system (decode crash) must not lock in empty headers and drop the
+    page's headers. All-empty input stitches to [].
+    """
+    heads, bodies = [], []
+    for toks in sys_toks_list:
+        h, b = split_head_body(toks)
+        if not heads and b:
+            heads = h
+        bodies.append(b)
+    if not heads and sys_toks_list:
+        heads, _b = split_head_body(sys_toks_list[0])
+    return list(heads) + [t for b in bodies for t in b]
+
+
 def run_cli(args, timeout=600):
     p = subprocess.run([str(a) for a in args], capture_output=True,
                        text=True, cwd=str(REPO_ROOT), timeout=timeout)
@@ -356,16 +375,11 @@ def main():
         ss = sorted(ss, key=lambda s: s['sys_idx'])
         t0 = time.time()
         pg = {'page': page_id, 'n_systems': len(ss), 'domains': {}}
-        ref_heads, ref_bodies, ref_bar_end = None, [], []
-        for s in ss:
-            toks = (sys_dev / s['bekern']).read_text(
-                encoding='utf-8').split()
-            h, b = split_head_body(toks)
-            if ref_heads is None:
-                ref_heads = h
-            ref_bodies.append(b)
-            ref_bar_end.append(bool(b) and b[-1] == 'bar')
-        ref_page = list(ref_heads) + [t for b in ref_bodies for t in b]
+        ref_sys_toks = [(sys_dev / s['bekern']).read_text(
+            encoding='utf-8').split() for s in ss]
+        ref_page = stitch_page_toks(ref_sys_toks)
+        ref_bar_end = [bool(b) and b[-1] == 'bar'
+                       for _h, b in map(split_head_body, ref_sys_toks)]
         for domain in ('clean', 'degraded'):
             d = {'systems_used': len(ss)}
             hyps = [next(r for r in sys_rows
@@ -375,7 +389,7 @@ def main():
             d['system_decode_secs'] = sum(
                 h.get('decode_secs', 0.0) for h in hyps)
             crashed = [h['system'] for h in hyps if 'error' in h]
-            hyp_heads, hyp_bodies, hyp_bar_end = None, [], []
+            hyps_toks = []
             for h in hyps:
                 if 'error' not in h:
                     try:
@@ -389,14 +403,15 @@ def main():
                         d.setdefault('hyp_missing', []).append(h['system'])
                 else:
                     ht = []
-                hh, hb = split_head_body(ht)
-                if hyp_heads is None:
-                    hyp_heads = hh
-                hyp_bodies.append(hb)
-                hyp_bar_end.append(bool(hb) and hb[-1] == 'bar')
-            d['hyp_header_len'] = len(hyp_heads)
+                hyps_toks.append(ht)
+            hyp_page = stitch_page_toks(hyps_toks)
+            hyp_bar_end = [bool(b) and b[-1] == 'bar'
+                           for _h, b in map(split_head_body, hyps_toks)]
+            # Leading header run of the stitched page = adopted heads,
+            # unless every body is empty (then the page — and its header
+            # run — is empty too).
+            d['hyp_header_len'] = len(split_head_body(hyp_page)[0])
             d['hyp_body_bar_end'] = hyp_bar_end
-            hyp_page = list(hyp_heads) + [t for b in hyp_bodies for t in b]
             hyp_txt = workdir / ('%s-%s-page-hyp-bekern.txt'
                                  % (page_id, domain))
             hyp_txt.write_text(' '.join(hyp_page) + '\n', encoding='utf-8')
@@ -980,14 +995,7 @@ def run_suite31(args, net, heat_net, workdir, device):
                     prow['%s_s%d_ntok' % (domain, i)] = len(ht)
                     prow['%s_s%d_geom' % (domain, i)] = dec.get('geom')
                 # stitch + score at page level
-                hyp_heads, hyp_bodies = None, []
-                for ht in hyps_toks:
-                    hh, hb = split_head_body(ht)
-                    if hyp_heads is None:
-                        hyp_heads = hh
-                    hyp_bodies.append(hb)
-                hyp_page = list(hyp_heads or []) + [
-                    t for b in hyp_bodies for t in b]
+                hyp_page = stitch_page_toks(hyps_toks)
                 hyp_txt = workdir / ('s31-%s-%s-page-hyp-bekern.txt'
                                      % (slug, domain))
                 hyp_txt.write_text(' '.join(hyp_page) + '\n',
