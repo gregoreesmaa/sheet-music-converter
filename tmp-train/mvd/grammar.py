@@ -106,7 +106,8 @@ class PrefixState:
                  'pending', 'strict', 'broken',
                  'run_tok', 'run_len', 'alter_seen', 'dot_seen',
                  'opened', 'recent',
-                 'tsig', 'vcurs', 'vscales', 'pend_spans',
+                 'tsig', 'pending_tsig', 'vcurs', 'vscales',
+                 'pend_spans',
                  'ev_base', 'ev_dots', 'ev_chord', 'ev_grace')
 
     def __init__(self, strict=False):
@@ -131,6 +132,10 @@ class PrefixState:
         # stacks, queued tuplet starts, and the pending event's
         # written base quarters + dot count + chord flag.
         self.tsig = None
+        # Courtesy time-sig stashed mid-measure; applied at the next
+        # barline (a courtesy change must not retune the running
+        # books, but must take effect for the new measure).
+        self.pending_tsig = None
         self.vcurs = [0.0]
         self.vscales = [[]]
         self.pend_spans = []
@@ -157,6 +162,7 @@ class PrefixState:
         c.opened = set(self.opened)
         c.recent = list(self.recent)
         c.tsig = self.tsig
+        c.pending_tsig = self.pending_tsig
         c.vcurs = list(self.vcurs)
         c.vscales = [list(s) for s in self.vscales]
         c.pend_spans = list(self.pend_spans)
@@ -253,11 +259,16 @@ class PrefixState:
         if t in CLEFS or t in KEYS or t in TIMES:
             # Mid-stream attribute changes (bekern+): clef/key/time
             # may appear at any measure start (or mid-measure voice
-            # cursor). A time token only retunes the books at a true
-            # barline (all cursors idle) -- a courtesy change
-            # mid-bar must not poison the running books.
-            if t in TIMES and all(v == 0.0 for v in self.vcurs):
-                self.tsig = _beats_of(t)
+            # cursor). A time token retunes the books at a true
+            # barline (all cursors idle); a courtesy change mid-bar
+            # must not poison the running books, so it is stashed
+            # and applied at the next barline instead.
+            if t in TIMES:
+                if all(v == 0.0 for v in self.vcurs):
+                    self.tsig = _beats_of(t)
+                    self.pending_tsig = None
+                else:
+                    self.pending_tsig = _beats_of(t)
             return 'bound'
         self.header_open = False
         if t == BAR or t in BAR_RIGHT:
@@ -266,6 +277,11 @@ class PrefixState:
             if self.strict and len(self.recent) >= 2 \
                     and self.recent[-2] in BAR_LIKES:
                 raise ValueError('duplicate bar marker')
+            # A stashed courtesy time-sig takes effect for the new
+            # measure whose barline just arrived.
+            if self.pending_tsig is not None:
+                self.tsig = self.pending_tsig
+                self.pending_tsig = None
             self.seg_last = [False]
             self.seg = 0
             self.depth = [0]

@@ -233,6 +233,30 @@ def test_loop_caps():
     print('PASS loop caps (cycle continuation + run tracking)')
 
 
+def test_courtesy_time_sig_retunes_at_bar():
+    # A courtesy time-sig before the barline must NOT retune
+    # mid-measure, but MUST take effect at the barline. Today the
+    # pending books never apply, so the new measure decodes under
+    # the stale meter (FP3 clock crash: mid-system time-*-* leaves
+    # tsig stale past the bar).
+    st = grammar.PrefixState()
+    for t in ['clef-G-2', 'key+0', 'time-4-4',
+              'quarter', 'C', '4', 'quarter', 'D', '4']:
+        st.step(t)
+    assert st.tsig == 4.0, st.tsig
+    st.step('time-5-4')  # courtesy: mid-measure, cursors busy
+    assert st.tsig == 4.0, st.tsig
+    st.step('bar')
+    assert st.tsig == 5.0, \
+        'courtesy time-sig must take effect at the barline, got %r' \
+        % (st.tsig,)
+    # Barline change with idle cursors still applies immediately
+    # (legacy behavior, unchanged).
+    st.step('time-3-4')
+    assert st.tsig == 3.0, st.tsig
+    print('PASS courtesy time-sig retunes at bar')
+
+
 class StrictBarDurationTest(unittest.TestCase):
     """T2.3: PrefixState(strict=True) conserves bar duration."""
 
@@ -831,5 +855,6 @@ if __name__ == '__main__':
     test_strict_alter_rules()
     test_strict_voice_rules()
     test_loop_caps()
+    test_courtesy_time_sig_retunes_at_bar()
     print('ALL GRAMMAR TESTS PASSED')
     unittest.main(argv=['test_grammar'], exit=False)
