@@ -80,6 +80,9 @@ struct Config {
     musescore_text_fonts: Vec<String>,
     /// Disable `-j` job-file batching (one MuseScore launch per group).
     no_batch: bool,
+    /// Fail loudly instead of falling back to the stub renderer.
+    /// Training corpora must never contain placeholder images.
+    require_backend: bool,
     /// PNG export resolution in DPI (musescore backend `-r`; default 300 ≈
     /// final training size, ~16x fewer pixels than the 1200dpi default).
     musescore_dpi: u32,
@@ -97,7 +100,8 @@ impl Config {
             symbox_bin: None,
             musescore_fonts: Vec::new(),
             musescore_text_fonts: Vec::new(),
-            no_batch: false,
+            require_backend: false,
+        no_batch: false,
             musescore_dpi: 300,
             width: 1000,
             height: 700,
@@ -107,7 +111,7 @@ impl Config {
 
 fn print_usage(program: &str) {
     eprintln!(
-        "Usage: {program} [--input DIR] [--out DIR] [--renderer auto|stub|verovio|lilypond|musescore] [--musescore-bin PATH] [--musescore-fonts A,B,C] [--musescore-text-fonts X,Y] [--no-batch] [--musescore-dpi N] [--width PX] [--height PX] [--symbox-bin PATH]\n\
+        "Usage: {program} [--input DIR] [--out DIR] [--renderer auto|stub|verovio|lilypond|musescore] [--musescore-bin PATH] [--musescore-fonts A,B,C] [--musescore-text-fonts X,Y] [--no-batch] [--require-backend] [--musescore-dpi N] [--width PX] [--height PX] [--symbox-bin PATH]\n\
          \n\
          Reads MusicXML (.musicxml/.xml), MEI (.mei), ABC (.abc) and MuseScore\n\
          (.mscx/.mscz) files from --input (default: input/scores) and writes,\n\
@@ -161,6 +165,9 @@ fn parse_args() -> Result<Config, String> {
             }
             "--no-batch" => {
                 cfg.no_batch = true;
+            }
+            "--require-backend" => {
+                cfg.require_backend = true;
             }
             "--musescore-dpi" => {
                 i += 1;
@@ -267,6 +274,7 @@ impl ScoreRenderer for StubRenderer {
 /// Verovio hook: `verovio -o <png> <src>` when the binary exists, else stub.
 struct VerovioRenderer {
     fallback: StubRenderer,
+    require_backend: bool,
 }
 
 impl ScoreRenderer for VerovioRenderer {
@@ -295,12 +303,18 @@ impl ScoreRenderer for VerovioRenderer {
                         warnings: vec![],
                     });
                 }
+                if self.require_backend {
+                    return Err("refusing stub fallback: verovio failed and --require-backend is set".into());
+                }
                 let mut o = self.fallback.render(job, png, width, height)?;
                 o.backend_used = "stub (verovio failed)".into();
                 o.warnings.push("verovio exited non-zero; used stub fallback".into());
                 Ok(o)
             }
             _ => {
+                if self.require_backend {
+                    return Err("refusing stub fallback: verovio not found and --require-backend is set".into());
+                }
                 let mut o = self.fallback.render(job, png, width, height)?;
                 o.backend_used = "stub (verovio not found)".into();
                 o.warnings.push("verovio binary not on PATH; used stub fallback".into());
@@ -599,6 +613,7 @@ struct MuseScoreRenderer {
     dpi: u32,
     shard_tmp: PathBuf,
     symbox_bin: Option<PathBuf>,
+    require_backend: bool,
 }
 
 impl ScoreRenderer for MuseScoreRenderer {
@@ -608,6 +623,9 @@ impl ScoreRenderer for MuseScoreRenderer {
 
     fn render(&self, job: &RenderJob, png: &Path, _width: u32, _height: u32) -> Result<RenderOutcome, String> {
         let Some(bin) = self.bin.clone() else {
+            if self.require_backend {
+                return Err("refusing stub fallback: MuseScore binary not found and --require-backend is set".into());
+            }
             let mut o = self.fallback.render(job, png, _width, _height)?;
             o.backend_used = "stub (musescore not found)".into();
             o.warnings.push("no MuseScore binary found (see --musescore-bin); used stub fallback".into());
@@ -646,6 +664,9 @@ impl ScoreRenderer for MuseScoreRenderer {
             Ok(st.success())
         };
         if !run_export(png)? {
+            if self.require_backend {
+                return Err("refusing stub fallback: musescore export failed and --require-backend is set".into());
+            }
             let mut o = self.fallback.render(job, png, _width, _height)?;
             o.backend_used = "stub (musescore export failed)".into();
             o.warnings.push("musescore --export-to exited non-zero; used stub fallback".into());
@@ -732,6 +753,7 @@ impl ScoreRenderer for MuseScoreRenderer {
 /// fall back to the stub with a warning unless a converter is configured.
 struct LilyPondRenderer {
     fallback: StubRenderer,
+    require_backend: bool,
 }
 
 impl ScoreRenderer for LilyPondRenderer {
@@ -742,6 +764,9 @@ impl ScoreRenderer for LilyPondRenderer {
     fn render(&self, job: &RenderJob, png: &Path, width: u32, height: u32) -> Result<RenderOutcome, String> {
         let probe = Command::new("lilypond").arg("--version").output();
         let available = matches!(probe, Ok(out) if out.status.success());
+        if self.require_backend {
+            return Err("refusing stub fallback: no lilypond converter wired and --require-backend is set".into());
+        }
         let mut o = self.fallback.render(job, png, width, height)?;
         if available {
             o.backend_used = "stub (lilypond hook: no direct MusicXML/MEI/ABC path configured)".into();
@@ -1383,12 +1408,12 @@ fn main() {
 
     // Pick renderer.
     let stub = StubRenderer;
-    let verovio = VerovioRenderer { fallback: StubRenderer };
-    let lilypond = LilyPondRenderer { fallback: StubRenderer };
+    let verovio = VerovioRenderer { fallback: StubRenderer, require_backend: cfg.require_backend };
+    let lilypond = LilyPondRenderer { fallback: StubRenderer, require_backend: cfg.require_backend };
     let musescore_bin = find_musescore(cfg.musescore_bin.as_deref());
     let shard_tmp = std::env::temp_dir().join(format!("score-render-ms-{}", std::process::id()));
     let _ = fs::create_dir_all(&shard_tmp);
-    let musescore = MuseScoreRenderer { fallback: StubRenderer, bin: musescore_bin.clone(), dpi: cfg.musescore_dpi, shard_tmp, symbox_bin: find_symbox_extract(cfg.symbox_bin.as_deref()) };
+    let musescore = MuseScoreRenderer { fallback: StubRenderer, bin: musescore_bin.clone(), dpi: cfg.musescore_dpi, shard_tmp, symbox_bin: find_symbox_extract(cfg.symbox_bin.as_deref()), require_backend: cfg.require_backend };
     let renderer: &dyn ScoreRenderer = match cfg.renderer.as_str() {
         "stub" => &stub,
         "verovio" => &verovio,
@@ -1408,6 +1433,10 @@ fn main() {
         }
     };
     eprintln!("score-render: backend={} input={} out={}", renderer.name(), cfg.input.display(), cfg.out.display());
+    if cfg.require_backend && renderer.name() == "stub" {
+        eprintln!("score-render: refusing stub renderer: no real backend available and --require-backend is set");
+        std::process::exit(2);
+    }
 
     let mut ok = 0u32;
     let mut skipped = 0u32;
@@ -1636,6 +1665,83 @@ mod tests {
         assert!(dir.join("ds00010.svg").exists());
         assert!(dir.join("other-1.png").exists());
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn require_test_dir(tag: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir()
+            .join(format!("score-render-req-{tag}-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        dir
+    }
+
+    fn require_test_job(dir: &std::path::Path) -> (RenderJob, std::path::PathBuf) {
+        // The stub fallback reads the source for a note count, so the
+        // dummy input must exist (content irrelevant).
+        let _ = std::fs::write(dir.join("x.musicxml"), "<score/>");
+        let job = RenderJob {
+            source: dir.join("x.musicxml"),
+            format: Format::MusicXml,
+            stem: "x".to_string(),
+            style: None,
+        };
+        (job, dir.join("x.png"))
+    }
+
+    #[test]
+    fn require_backend_rejects_stub_fallback_when_binary_missing() {
+        // MuseScoreRenderer with bin: None never spawns; with the flag it
+        // must Err instead of writing a placeholder.
+        let dir = require_test_dir("ms");
+        let r = MuseScoreRenderer {
+            fallback: StubRenderer,
+            bin: None,
+            dpi: 300,
+            shard_tmp: dir.clone(),
+            symbox_bin: None,
+            require_backend: true,
+        };
+        let (job, png) = require_test_job(&dir);
+        let err = match r.render(&job, &png, 100, 70) {
+            Ok(_) => panic!("require_backend must fail, not stub"),
+            Err(e) => e,
+        };
+        assert!(err.contains("require-backend"), "unexpected error: {err}");
+        assert!(!png.exists(), "no placeholder may be written on refusal");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn require_backend_off_keeps_stub_fallback() {
+        // Control: same setup without the flag keeps today's behavior.
+        let dir = require_test_dir("ms-off");
+        let r = MuseScoreRenderer {
+            fallback: StubRenderer,
+            bin: None,
+            dpi: 300,
+            shard_tmp: dir.clone(),
+            symbox_bin: None,
+            require_backend: false,
+        };
+        let (job, png) = require_test_job(&dir);
+        let o = r.render(&job, &png, 100, 70).expect("stub fallback");
+        assert!(o.backend_used.starts_with("stub"), "got {}", o.backend_used);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn require_backend_rejects_stub_fallback_for_lilypond() {
+        // The lilypond backend always stubs (no converter wired), so the
+        // flag must fail it on every machine, binary or not.
+        let dir = require_test_dir("ly");
+        let r = LilyPondRenderer { fallback: StubRenderer, require_backend: true };
+        let (job, png) = require_test_job(&dir);
+        let err = match r.render(&job, &png, 100, 70) {
+            Ok(_) => panic!("require_backend must fail, not stub"),
+            Err(e) => e,
+        };
+        assert!(err.contains("require-backend"), "unexpected error: {err}");
+        assert!(!png.exists(), "no placeholder may be written on refusal");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
