@@ -32,9 +32,18 @@ Earn our way from `0.356` photo strict-F1 to **surpassing Sheetly 10× in all me
 
 ---
 
-## Current Position (2026-11-15 — 10×-Sheetly Track; Gates A–D)
+## Current Position (2026-11-19 — 10×-Sheetly Track; Gates A–D)
 
-- **Completed & verified:** Phase 0 (`T0.1`–`T0.3`); Phase 1 `T1.1`–`T1.6c`; Phase 2 `T2.0`–`T2.3`; `T3.1` (oracle 31/31 F1 1.0); `T3.2` dataset + 79k-pair 100k run (`71909fb`, photo 0.352). **S10 PASSED** (photo F1 0.356) — current best ckpt. **S16 DROPPED** entirely per user decision (print rejected, sim gate DROP 0.351 vs 0.356).
-- **S13 bundled retrain DONE, gate verdict FAIL at old bar** (photo 0.0325 vs 0.456): ran 20k steps = 2500 updates from scratch (1/10th of plan, schedule-exhausted at step ~16k). Bundle unproven either way; all bundle signals live (loss 5.7→2.39, aux 0.70→0.37, TER 0.88→0.57). Infra hardened along the way: VRAM-wall defrag+ckpt cadence, 4096 width-cap skip (41 strips), restart supervisor with exp backoff, `CUDA_LAUNCH_BLOCKING=1` for timing-sensitive driver kills.
-- **Spike verdicts:** S1–S9 DROPPED; S10 PASSED; S16 DROPPED; S13 FAIL-at-bar (step budget, bundle unproven). Four expert personas + agy 10× consult agree: old Gates 2–6 replaced by load-bearing Gates A–D; old Gate 5 is vanity (a 0.975 open-loop reader cannot be verified up to 10×); flat-string system strips cannot reach 0.9973 (need S18 factored tuples + closed-loop verifier).
-- **Next Immediate Action:** Step 1 — fix page stitching + eliminate 29/31 skips (~4 h, zero training), then S13-warm from S10 (not cold start) toward Gate A.
+- **Earlier history (verified, see [`progress.md`](progress.md)):** S10 PASSED (photo F1 0.356); S16 DROPPED (no printing); S13-cold FAIL-at-bar (step budget); Step 0a/0b + Step 1 fixes committed (`b3a7ea`, `a77536b`, `1511d5e`); 10x source survey + legal triage done (PDMX/OpenEWLD/Norbeck C-usable, MUSCIMA-NC quarantined).
+- **Gate-A run:** warm-started from ckpt-8000, currently at **eval step 18500/22000** (30k total), loss ~0.52, TER ~0.058, ckpts banked through ckpt-16500. Run dir `D:/tmp/t32s13gateA/`, logs `D:/tmp/t32s13gateA_sup*.log`, eval record `D:/tmp/t32s13gateA/eval_log.jsonl`. Resume template: D:\ `.venv` python + `tmp-train/mvd/train_supervise.py --tries 20 --cooldown 60 --stop-file D:/tmp/t32s13gateA/STOP -- <train args> --resume` (full arg list in progress.md 2026-11-19 entries).
+- **Operator owns the GPU stacks — DO NOT launch, kill, or duplicate training processes.** Two supervisor+worker pairs run the same config (one D:\ checkout, one C:\ checkout); supervisors self-heal across GPU resets (observed attempt 7/20). Monitor only: eval_log tail, ckpt arrival, worker CPU growth.
+- **10x corpus renders COMPLETE:** PDMX 36,607 PNGs / 13,370 stems in `D:/tmp/corpus10x/pdmx/renders/` (+ per-stem `.musicxml`); OpenEWLD 502 files → 671 PNGs (`D:/tmp/corpus10x/openewld/renders/`); Norbeck 3,128 tunes converted, quarantined NC (`D:/tmp/corpus10x-NC/norbeck/musicxml_partial/`); quota subset `D:/tmp/corpus10x/pdmx/subset_quota.json` (8,000 files, all floors verified) with recipe `D:/tmp/corpus10x/pdmx/quota_recipe.json`. Committed: `43ba7ea` (require-backend), `fbf06d4` (hand-ink `--fraction` + design doc + session state).
+- **Decisions in force:** hand-ink ≤20% of composed files biased to folk strata (binary flag exists, tested 7/7); reduced augmentation (no x3 degrade per page — variant count TBD at composition); MUSCIMA stays NC-quarantined; no technical GPU cap exists (no MPS, no admin power limit) — training advances only in real idle windows or under operator launches.
+
+## Handoff — How To Continue (read [`todo.md`](todo.md) + [`progress.md`](progress.md) first)
+
+1. Check Gate-A: `eval_log.jsonl` tail (expect advancing past 18500), newest `ckpt-*.pt`, worker CPU growth. If frozen with no operator activity and GPU idle, relaunch via the resume template above; if operator stacks are alive, touch nothing.
+2. At 30k total, run the binding sys-dev gate eval (photo bar `>= 0.55`): `tmp-train/mvd/eval_sys_gate.py` on the final ckpt → verdict PASS or documented KILL in progress.md.
+3. Compose the quota-sampled corpus (subset_quota.json + OpenEWLD; hand-ink ≤20% folk-biased via `--fraction`; reduced degrade variants) → launch the corpus-trained next run.
+4. Then Gates B→C→D per the gate list above; theory/deviation quantification + verifier/S18 as queued in todo.md.
+5. Keep `progress.md` current on every verified result; commit named files only (never `.gitignore`, never stray probe JSONs); full suite green before finishing.
