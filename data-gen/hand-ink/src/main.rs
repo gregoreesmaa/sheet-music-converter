@@ -98,6 +98,12 @@ struct Args {
     /// Exit(2) after N files (test aid for --resume).
     #[arg(long)]
     fail_after: Option<usize>,
+
+    /// Process only this share of inputs (0,1]: every Nth file of the
+    /// sorted batch with N = round(1/fraction) (0.2 = every 5th).
+    /// Unselected files are left clean (no outputs). Default 1.0 = all.
+    #[arg(long, default_value_t = 1.0)]
+    fraction: f64,
 }
 
 // ---------------------------------------------------------------------------
@@ -392,7 +398,25 @@ fn hand_file(
     Ok(ratio)
 }
 
+/// Deterministic stride selection for `--fraction`: with `f`, process every
+/// Nth file of the sorted batch (N = max(1, round(1/f))). Position-based,
+/// so a file's fate — and its positional `file_seed` — never depends on
+/// siblings, on resume state, or on the fraction used by other runs.
+fn selected(index: usize, fraction: f64) -> bool {
+    if fraction >= 1.0 {
+        return true;
+    }
+    let denom = (1.0 / fraction).round().max(1.0) as usize;
+    index % denom == 0
+}
+
 fn run(args: &Args) -> Result<i32, String> {
+    if !(args.fraction > 0.0 && args.fraction <= 1.0) {
+        return Err(format!(
+            "--fraction must be in (0, 1], got {}",
+            args.fraction
+        ));
+    }
     let inputs = collect_inputs(&args.input)?;
     if inputs.is_empty() {
         return Err(format!("no PNG files found at {}", args.input.display()));
@@ -403,6 +427,10 @@ fn run(args: &Args) -> Result<i32, String> {
     let mut done = 0usize;
     let mut skipped = 0usize;
     for (i, path) in inputs.iter().enumerate() {
+        if !selected(i, args.fraction) {
+            skipped += 1;
+            continue;
+        }
         let file_seed = args.seed.wrapping_add((i as u64).wrapping_mul(SEED_STRIDE));
         let stem = path
             .file_stem()
@@ -424,7 +452,7 @@ fn run(args: &Args) -> Result<i32, String> {
             }
         }
     }
-    println!("done: {done} file(s) inked, {skipped} skipped, seed={}, out={}", args.seed, args.out_dir.display());
+    println!("done: {done} file(s) inked, {skipped} skipped, fraction={}, seed={}, out={}", args.fraction, args.seed, args.out_dir.display());
     Ok(0)
 }
 
@@ -534,6 +562,69 @@ mod tests {
     }
 
     #[test]
+    fn fraction_selects_deterministic_subset() {
+        let dir = std::env::temp_dir().join(format!("hand-ink-frac-{}", std::process::id()));
+        let in_dir = dir.join("in");
+        let out_dir = dir.join("out");
+        std::fs::create_dir_all(&in_dir).unwrap();
+        let src = synthetic_score(64, 48);
+        for name in ["a", "b", "c", "d", "e", "f", "g", "h", "i", "j"] {
+            std::fs::write(in_dir.join(format!("{name}.png")), png_bytes(&src)).unwrap();
+        }
+        let base = Args {
+            input: in_dir.clone(),
+            out_dir: out_dir.clone(),
+            seed: 7,
+            level: Level::High,
+            suffix: "_hand".to_string(),
+            resume: false,
+            fail_after: None,
+            fraction: 0.2,
+        };
+        assert_eq!(run(&base).unwrap(), 0);
+        // Every 5th of the sorted batch: indices 0 (a) and 5 (f) only.
+        assert!(out_dir.join("a_hand.png").is_file());
+        assert!(out_dir.join("f_hand.png").is_file());
+        for name in ["b", "c", "d", "e", "g", "h", "i", "j"] {
+            assert!(!out_dir.join(format!("{name}_hand.png")).exists(), "{name} must stay clean");
+        }
+        let before = std::fs::read(out_dir.join("a_hand.png")).unwrap();
+        // Same fraction reruns bit-identical (positional seeds, not renumbered).
+        assert_eq!(run(&base).unwrap(), 0);
+        assert_eq!(std::fs::read(out_dir.join("a_hand.png")).unwrap(), before);
+        // Full fraction restores everything.
+        let full = Args { fraction: 1.0, ..base };
+        assert_eq!(run(&full).unwrap(), 0);
+        for name in ["a", "b", "c", "d", "e", "f", "g", "h", "i", "j"] {
+            assert!(out_dir.join(format!("{name}_hand.png")).is_file());
+        }
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn fraction_rejects_out_of_range() {
+        let dir = std::env::temp_dir().join(format!("hand-ink-fracbad-{}", std::process::id()));
+        let in_dir = dir.join("in");
+        std::fs::create_dir_all(&in_dir).unwrap();
+        let src = synthetic_score(64, 48);
+        std::fs::write(in_dir.join("t.png"), png_bytes(&src)).unwrap();
+        for bad in [0.0, -0.5, 1.5, f64::NAN] {
+            let args = Args {
+                input: in_dir.clone(),
+                out_dir: dir.join("out"),
+                seed: 7,
+                level: Level::High,
+                suffix: "_hand".to_string(),
+                resume: false,
+                fail_after: None,
+                fraction: bad,
+            };
+            assert!(run(&args).is_err(), "fraction {bad} must be rejected");
+        }
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
     fn resume_skips_completed_files() {
         let dir = std::env::temp_dir().join(format!("hand-ink-test-{}", std::process::id()));
         let in_dir = dir.join("in");
@@ -549,6 +640,7 @@ mod tests {
             suffix: "_hand".to_string(),
             resume: false,
             fail_after: None,
+            fraction: 1.0,
         };
         assert_eq!(run(&args).unwrap(), 0);
         let before = std::fs::read(out_dir.join("t_hand.png")).unwrap();

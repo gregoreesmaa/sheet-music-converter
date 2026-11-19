@@ -1,8 +1,8 @@
-# Session Goal — System-Level Hybrid OMR Decoder to Beat Sheetly (Active)
+# Session Goal — System-Level Hybrid OMR Decoder at 10× Sheetly (Active)
 
-Earn our way from `0.00` held-out strict-F1 to **decisively beating Sheetly** on both the 31-piece head-to-head benchmark (`suite31` clean + photo) and the frozen `gate20` benchmark:
-- **Beat Sheetly (Gate 5 Target):** `suite31` photo & clean mean **`Strict-F1 > 0.975`** (vs. Sheetly's `0.974` clean / `0.973` photo) and mean **`OMR-NED < 0.08`** (more than 2× lower error than Sheetly's `0.185`), with `31/31` pages transcribed (`100%` usable rate).
-- **Stretch / 10× Error-Reduction Target (Gate 6):** `Strict-F1 >= 0.995` (`< 0.5%` note error rate vs. Sheetly's `2.7%`), `OMR-NED < 0.02`, median **`<= 1–2` measure-atomic fixes/page** (zero pages `> 10`), 100% valid MusicXML 3.1 + `.mscz` end-to-end, and `< 2.0 s/page` published.
+Earn our way from `0.356` photo strict-F1 to **surpassing Sheetly 10× in all metrics except time-per-page**, on the 31-piece head-to-head benchmark (`suite31` clean + photo) and the frozen `gate20` benchmark. 10× means 10× error reduction on every bounded accuracy metric (error complement ÷ 10), and Sheetly's baseline ÷ 10 on unbounded effort metrics:
+- **End state (Gate D):** `suite31` photo **`Strict-F1 >= 0.9973`** (≤0.27% error vs Sheetly's 2.7%) and clean **`>= 0.9974`** (vs Sheetly's `0.974`); mean **`OMR-NED <= 0.0185`** (vs Sheetly's `0.185`); **median fixes/page `= 0`, mean `<= 0.60`, max `<= 3`** (Sheetly: median ~2, mean ~5.8, max 47 — ours are residual errors in shipped output, NOT human corrections: no human ever reviews); **measure-exact rate `>= 0.988`** (≤7 non-exact measures of ~580); usable rate `31/31` with **zero skipped pages** (the 2/31 grouping-ambiguous skips score as `0.0` until fixed, never excluded).
+- **Time-per-page is explicitly NOT a 10× target** (bound, not race): fast path `<= 0.50 s/page` GPU, verifier ceiling `<= 2.0 s/page` median and `<= 5.0 s/page` p95 — reserving ~1.5 s/page of compute for closed-loop visual re-decoding without hurting interactive UX.
 
 ---
 
@@ -14,27 +14,10 @@ Earn our way from `0.00` held-out strict-F1 to **decisively beating Sheetly** on
    - Tight system-crop parity (`[y1 - 2.5*space, y2 + 2.5*space]`, `[x1 - 1.5*space, x2 + 1.5*space]`) enforced identically across `build_sys_data.py` and `build_gate20_sys_dev.py`, plus 1–4 staff coverage (including non-excluded `OpenScore-StringQuartets` `sq*` with alto clef `clef-C-3`).
    - Verified `timm` ConvNeXt-Tiny pretrained weight transfer including all 18 `LayerScale` (`gamma` → `layer_scale`) vectors (`178/178` tensors loaded, `0` skipped, `0.0` forward diff vs `timm`).
 
-2. **Gate 2 — Passable System Grounding (Phase 1A Entry Gate):**
-   - Held-out `gate20/sys-dev` degraded system median **`SER < 0.48` AND `strict-F1 > 0.22`** using `MvdNet` v2.1 (live `LayerScale` pretrained init, per-cell `LayerNorm` + spatial DC centering before 2D PE, differential trunk LR `--trunk-lr-mult 0.1`, `bar`-only `3×` loss weight, content-only token dropout `0.20`, `effective_batch >= 8`).
-   - Must pass the **domain-separated grounding probe** (`clean_acc - white_blank_acc >= +0.15` and `degraded_acc - white_blank_acc >= +0.10` on `body` tokens, plus `real - swap_other_strip >= +0.10`).
-
-3. **Gate 3 — Credible System-to-Page Decoder (Phase 1B Stepping Stone):**
-   - Held-out `gate20/sys-dev` degraded system median **`SER < 0.15` AND `strict-F1 > 0.50`**.
-   - Stitched full-page median `proxy-fixes/page <= 50`, 100% valid MusicXML + `.mscz`, and `secs/page` published on `gate20`.
-
-4. **Gate 4 — Beat Audiveris & Commercial Classical Baselines (Phase 2 Hybrid Rectified + `HeatNet` + Measure Anchoring):**
-   - Held-out `gate20` degraded system **`strict-F1 > 0.90`** (`proxy-fixes/page <= 15`) and `suite31` photo mean **`strict-F1 > 0.88`** (beating Audiveris `0.884` clean / `0.504` photo) via:
-     (a) **Canonical Multi-Staff Slot Rectification (`T2.1`)**: dewarping curved/tilted 5-line staves onto fixed horizontal pixel rows (`staff_space = 10.0 px` across 4 fixed staff slots on `H=256`, with horizontal scale `target_sp / measured_sp` so 3–4 staff widths are never crushed and vertical pixel row $y$ maps deterministically to `(staff, pitch_step)`),
-     (b) **Dual-Stream `HeatNet` Keypoint Conditioning (`T2.2`)**: fusing `HeatNet`'s `0.982` Note-F1 7-channel probability heatmaps + canonical 5-line staff reference map into the `MvdNet` stem, and
-     (c) **Barline-Anchored Measure Decoding & `S > 4` Staff Windowing (`T2.3`)**: enforcing exact measure duration conservation per bar and decoding `5–7` staff systems via 4-staff vertical windows.
-
-5. **Gate 5 — Beat Sheetly on Full Notation (Phase 3 Lossless `bekern+` at Scale):**
-   - **31-piece benchmark (`suite31` clean & photo) mean `strict-F1 > 0.975` AND mean `OMR-NED < 0.08`** (beating Sheetly's `0.974 / 0.973` Strict-F1 and `0.185 / 0.185` OMR-NED) AND held-out `gate20` degraded **`strict-F1 > 0.975`**:
-     (a) Extending `bekern` to lossless **`bekern+` (`T3.1`)**: fixing tick-quantum duration tolerance (`<= 0.002` beats) on non-dyadic `<divisions>`, mid-system clef/key/time changes, pickup bars, grace notes, slurs, articulations, dynamics, and repeats so `bekern+` round-trips all 31 Sheetly GT pieces at **`mean strict-F1 >= 0.995` and `OMR-NED < 0.02`** (up from the `0.8765` v1 `bekern` ceiling), and
-     (b) Scaling training across `mscx-5000` (`~75,000` systems across 6 engraving fonts + on-the-fly GPU augmentations).
-
-6. **Gate 6 — 10× Lower Error Rate Than Sheetly (Phase 4 Closed-Loop Verifier & Rust Packaging):**
-   - Held-out `suite31` and `gate20` **`strict-F1 >= 0.995`** (`< 0.5%` note error rate vs. Sheetly's `2.7%`), **`OMR-NED < 0.02`** (vs. Sheetly's `0.185`), median **`<= 1–2` measure-atomic fixes/page** (zero pages `> 10`), and **`< 2.0 s/page`** via **Closed-Loop `HeatNet` Visual Measure Verification (`T4.1`)** + top-2 measure lattice export (`T4.2`) + end-to-end Rust orchestrator (`T4.3`).
+2. **Gate A — Architecture & Stitch Falsification (photo `>= 0.55`, clean `>= 0.75`, `31/31` scored):** proves the 4x8 stride + dense aux + coordinate supervision bundle (`S13-warm` from S10 with the Step-0 coordinate patch, not cold start) beats 8x16 when properly warm-started and trained to parity, AND that the page stitcher/grouper scores all `31/31` pieces without dropping mid-page headers or skipping the 2 grouping-ambiguous pieces (they score `0.0` until fixed, never excluded).
+3. **Gate B — Clean Visual & Representation Ceiling (`suite31` clean `>= 0.96`, photo `>= 0.88`, `gate20` degraded `>= 0.90`):** separates notation reading & corpus coverage from photo optics. Until clean `suite31` exceeds `0.96`, tuning photo degradations is vanity — the reader/pipeline cannot transcribe clean notation across all 31 styles. Per-stratum floors (every suite31 + gate20 piece tagged solo-piano / lieder-vocal / chamber-quartet / folk-repeats-irregular / large-ensemble-5plus): every stratum clean mean >= 0.935, no single piece clean < 0.900 — a stratum below 0.935 diagnoses a deterministic pipeline/grammar bug to fix in code before spending GPU-days on Gate C.
+4. **Gate C — Verifier-Entry Base Reader (open-loop `F1 >= 0.990`, `OMR-NED <= 0.05`, top-4 lattice oracle `>= 0.998`):** the base measure reader already beats Sheetly ~3x on its own and places the true measure sequence inside the top-4 beam lattice ≥99.8% of the time, giving the closed-loop verifier actionable candidates. Replaces old Gate 5 (`> 0.975`) as a standalone phase: a `0.975` open-loop reader cannot be pushed to 10x by test-time selection (S6/S7/S15 falsified that family). Per-stratum floors: every stratum photo mean >= 0.985 and top-4 lattice oracle >= 0.995 — if the true measure of an 11/8 folk bar or dense piano bar is not in the top-4 candidates >= 99.5% of the time, the closed-loop verifier cannot recover it.
+5. **Gate D — 10x Sheetly End-State:** the End-state numbers above (`F1 >= 0.9973 / 0.9974`, `NED <= 0.0185`, fixes median `0` / mean `<= 0.60` / max `<= 3`, `31/31` valid `.mscz`, time bounds) via closed-loop `HeatNet` visual measure verification + measure-atomic UI lattice + end-to-end Rust orchestrator. Per-stratum & worst-piece floors: every stratum >= 0.995, every piece fixes/page <= 3 (residual errors, zero human review — the p95 time budget funds auto-repair passes), `31/31` valid `.mscz` — no stratum left behind, fully autonomous output.
 
 ---
 
@@ -49,9 +32,9 @@ Earn our way from `0.00` held-out strict-F1 to **decisively beating Sheetly** on
 
 ---
 
-## Current Position (2026-11-13 — 10× Track; Spikes S1–S9 Closed, S10 Running)
+## Current Position (2026-11-15 — 10×-Sheetly Track; Gates A–D)
 
-- **Completed & verified:** Phase 0 (`T0.1`–`T0.3`); Phase 1 `T1.1`–`T1.6c` (`43d9e11` / `cfb367b` / `1db8175`); Phase 2 `T2.0`–`T2.3` (`1538d4e` / `db8f763` / `28aba9b` / `09a53c`); `T3.1` (`03463b1`, oracle 31/31 F1 1.0); `T3.2` dataset + 79k-pair 100k run (`71909fb`). Open with recorded MISSes: `T1.6d` (Gate 2, SER 0.633), `T2.4` (Gate 4; v24 clean 0.71 / degraded 0.30), `T3.3` (Gate 5; ckpt-100000 photo 0.352 vs 0.975, degraded sys-F1 0.515, clean 0.794, fixes 144).
-- **Spike verdicts:** S1–S9 DROPPED with evidence; **S10 PASSED** (hand-ink photo +0.029, promoted to training mix). Queue: S16 real-camera pairs → S13 bundled full-corpus retrain (4×8 stride + dense aux + coordinate supervision; the Gate 5 vehicle) → S17 measure verifier → S14 trunk swap → S11 gaze → S12 RNN-T → S15 priors (late) → S18 factored tuples (parked). Full specs in [`spikes.md`](spikes.md), state in [`todo.md`](todo.md).
-- **Standing result:** 9 falsification spikes agree — the 2D visual-symbolic bottleneck (8×16 stride, sparse token CE) is the ceiling, not the decoder. VLMs and diffusion rejected for staff notation (agy 10× consult, recorded in [`progress.md`](progress.md)).
-- **Next Immediate Action:** S16 real print-and-shoot pairs (200–500 pages), then S13 bundled retrain.
+- **Completed & verified:** Phase 0 (`T0.1`–`T0.3`); Phase 1 `T1.1`–`T1.6c`; Phase 2 `T2.0`–`T2.3`; `T3.1` (oracle 31/31 F1 1.0); `T3.2` dataset + 79k-pair 100k run (`71909fb`, photo 0.352). **S10 PASSED** (photo F1 0.356) — current best ckpt. **S16 DROPPED** entirely per user decision (print rejected, sim gate DROP 0.351 vs 0.356).
+- **S13 bundled retrain DONE, gate verdict FAIL at old bar** (photo 0.0325 vs 0.456): ran 20k steps = 2500 updates from scratch (1/10th of plan, schedule-exhausted at step ~16k). Bundle unproven either way; all bundle signals live (loss 5.7→2.39, aux 0.70→0.37, TER 0.88→0.57). Infra hardened along the way: VRAM-wall defrag+ckpt cadence, 4096 width-cap skip (41 strips), restart supervisor with exp backoff, `CUDA_LAUNCH_BLOCKING=1` for timing-sensitive driver kills.
+- **Spike verdicts:** S1–S9 DROPPED; S10 PASSED; S16 DROPPED; S13 FAIL-at-bar (step budget, bundle unproven). Four expert personas + agy 10× consult agree: old Gates 2–6 replaced by load-bearing Gates A–D; old Gate 5 is vanity (a 0.975 open-loop reader cannot be verified up to 10×); flat-string system strips cannot reach 0.9973 (need S18 factored tuples + closed-loop verifier).
+- **Next Immediate Action:** Step 1 — fix page stitching + eliminate 29/31 skips (~4 h, zero training), then S13-warm from S10 (not cold start) toward Gate A.

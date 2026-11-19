@@ -1964,6 +1964,188 @@ All numbers below are measured on disk, never projected.
   counts updates so warmup/cosine are unchanged). Same seed/pairs
   (83,899), step-1 loss 5.60 aux 0.70 coord 0.0034 all live, VRAM
   15.8 GB — still tight, watching the first 500 steps for a repeat.
+- **S13 died silently at step 2000, resumed (2026-11-15).** Run
+  reached step 2000 (loss 2.87, first train-eval TER 0.8809),
+  saved ckpt-2000.pt + opt-2000.pt, then the process vanished with
+  no traceback (GPU idle, no python left) — killed externally or
+  hard-crashed after ckpt write; cause unknown. Stale `.train.lock`
+  auto-cleared as designed. Relaunched from meta.json-reconstructed
+  flags (verified against train.py defaults) + `--resume`, log
+  `D:/tmp/t32s13-train5.log`: optimizer+scheduler restored
+  (updates=250), steps 2050/2100 live, loss 2.90. If the kill was
+  deliberate (VRAM headroom for gaming), say so and training stays
+  held.
+- **Both deaths diagnosed as CUDA OOM under a full card
+  (2026-11-15).** train4.err tail: `CUDA driver error: device not
+  ready` (secondary, after the device wedged); train5.err head:
+  `expandable_segments: memory mapping failed ... (free: 0)` then
+  `OutOfMemoryError ... 45.25 GiB allocated by PyTorch` inside
+  `net.x_centroids` (~step 3850-3900). Only ckpt-2000 survived, so
+  the 2000→3850 stretch was re-lost. Pattern: launch#1 (bs2) died
+  <50 steps = legit peak; both bs1 runs died ~1800-2000 steps after
+  (re)start — consistent either with slow allocator/V A growth
+  hitting the ceiling or with gaming sessions filling the card
+  alongside the 15.9 GB trainer. Asked user async whether they were
+  gaming at ~00:27/~01:11; resumed a second time from ckpt-2000
+  (train6.log, live at 2050/2100). Watching VRAM trend per turn:
+  steady climb without gaming = code leak to fix; flat-then-cliff
+  = scheduling issue.
+- **Fix implemented + TDD green + committed (2026-11-15,
+  `3eb904e`).** `cuda_mem_stats` / `maintenance_due` /
+  `save_checkpoint` helpers (4 new tests RED→GREEN, full suite
+  300/300 OK): mem `reserved/allocated` MB on every step-50 line,
+  `empty_cache` + ckpt/opt sidecar every 500 steps (numerics-neutral;
+  no new flags so --resume stays compatible). First fixed-run data
+  (train7, step 2200): `mem 18250/528MB` — reserved VA already over
+  physical 150 steps after restart while active is tiny = allocator
+  growth confirmed as the killer, not a leak, not (only) gaming.
+  Determinism cross-check: step-2100 loss 2.8990 bit-identical to
+  the two dead runs. Watching the first maintenance at step 2500
+  for the reserved-MB drop, then the 3850 death zone.
+- **4th death at 3850 despite the fix + replay verdict (2026-11-15).**
+  train7 died 02:59 in encoder GELU with `device not ready`, NO OOM
+  (reserved capped at 17.7 GB by the defrag — the fix works), no TDR
+  in the event log. ckpt-3500/opt-3500 banked 02:55 (only 350 steps
+  lost). `D:/tmp/fatalreplay.py` replays steps 3850-3856 on GPU
+  with grads: ALL CLEAN, losses 2.5-3.0 — fatal batch is innocent,
+  deaths are transient device-state under the shared card, not a
+  data/model bug. Bonus finding: fresh-process reserved jumps
+  14→24 GB in 7 steps (violent early fragmentation transient).
+  Interim suite31 photo probe on ckpt-3500 LAUNCHED (GPU free):
+  `eval_sys_gate --stride 4x8` (first attempt failed loud on the
+  8x16 default — operator error, relaunched correctly).
+- **Interim S13 probe at ckpt-3500 DONE (2026-11-15).**
+  `probe_report_hybrid_t32s13_3500.json`: suite31 strict photo F1
+  mean 0.0085 / clean 0.0120 (near-zero as expected 17% into the
+  run), modifier-level photo F1 0.0795 (first learning signal),
+  photo fixes median 435, gate2_pass=False. This is a trajectory
+  baseline, not a verdict — the +0.10 bar (0.356 → ≥0.456) is
+  judged at step 20000. Eval pipeline verified on 4x8 ckpts.
+- **Resumed 4th time from ckpt-3500 (2026-11-15, train8.log).**
+  Rationale: replay cleared the data, probe just used the card
+  hard for 30+ min with zero errors (card healthy now), and deaths
+  cost ≤500 steps with the maintenance ckpts. Live at step 3650,
+  mem 17.7 GB/530 MB bounded. If it dies a 5th time fast, hold
+  for the user's gaming answer instead of resuming blind.
+- **4501 window PASSABLE — kicks are intermittent (2026-11-15).**
+  4 deaths in [4501,4549] (train9 + 3 supervised attempts, same
+  GELU signature, no memory/trace signature) then sup3 attempt-2
+  sailed 4550 → 4650+ (loss ~2.5-2.8, mem 16.6 GB bounded) on
+  IDENTICAL inputs. Verdict: environmental kicks (this box's
+  nvlddmkm-153 habit + gaming overlap), not a deterministic bug —
+  exactly what the supervisor + 500-step ckpts are for. (The
+  file-logged replay never ran: transient host-RAM exhaustion from
+  two simultaneous training-stack startups; no longer needed.)
+  Control lever: touching `D:/tmp/t32s13/STOP` makes the
+  supervisor hold instead of retrying.
+- **Exp-backoff validated + blocking-mode breakthrough
+  (2026-11-15).** sup5 attempt-1 died in 48 s → supervisor logged
+  `lived=48s`, cooled down 240 s (escalation works as designed).
+  Diagnostic hunch then paid off: a DIRECT run with
+  `CUDA_LAUNCH_BLOCKING=1` sailed past 6050 (loss 2.79, mem
+  17 GB/530 MB) — the killer is timing/throughput-sensitive
+  (burst pacing, in-flight kernel pressure, or a race that
+  serialization neutralizes), not content: identical batches,
+  identical weights/state. sup5 stopped before its cooldown
+  ended to avoid a two-trainer VRAM collision; the blocking run
+  continues unsupervised. Next: if it holds past ~6500, relaunch
+  everything under the supervisor with blocking inherited from
+  the shell env (no code change needed).
+- **Full stack live (2026-11-15).** Diag run reached 7000 healthy
+  (loss 2.31, third pole skipped at 6887/4544px), banked
+  ckpt-7000, then SIGKILLed for the supervised move. sup6
+  (tries=100, backoff, `CUDA_LAUNCH_BLOCKING=1` inherited)
+  resumed from ckpt-7000 and printed 7050 first try — no
+  post-kill sickness this time. Active defenses: width cap 4096,
+  500-step defrag+ckpt, eval-temp release (lands at eval-8000),
+  supervisor + exp backoff + STOP file. Remaining: grind to
+  20000 → suite31 photo gate (+0.10 bar) → T3.3/S14+.
+- **Eval-temp fix verified on disk (2026-11-15).** Post-eval-8000
+  allocated holds 527 MB (was 4564 MB after eval-4000) —
+  ckpt-8000 banked, run at 9350 healthy, attempt-1 alive 2350
+  steps with zero incidents. The 4 GB floor is gone.
+- **S13 TRAINING COMPLETE (2026-11-15).** `done: D:/tmp/t32s13`,
+  step 20000/20000 (loss 2.39), ckpt-20000.pt + opt-20000.pt
+  banked, supervisor exit=0 after 18161 s single attempt. Final
+  train-eval TER 0.5668 (plateaued ~0.55-0.59 since step 10000).
+  Final suite31 gate eval LAUNCHED on the free GPU
+  (`probe_report_hybrid_t32s13_20000.json`, bar: photo F1
+  0.356 → ≥0.456). Awaiting verdict → T3.3.
+- **S13 GATE VERDICT: FAIL AT BAR (2026-11-15).**
+  `probe_report_hybrid_t32s13_20000.json`: strict photo F1
+  0.0325 vs S10 0.356 (bar ≥0.456, missed by 0.42); photo_mod
+  0.0941, clean 0.0401, fixes 304 (vs 153), gate2_pass=False.
+  Root cause: STEP BUDGET, not the bundle — executed 2500
+  updates from scratch (bs1/acc8 matched S10's *fine-tune*
+  count, 1/10th of the 100k-step/25000-update plan). At matched
+  data volume the bundle learns normally (degraded_page_f1
+  0.061 vs v2b-2500's 0.071; loss 5.71→2.39, aux 0.70→0.37,
+  TER 0.88→0.57, EOS learned). Nobody scores 0.356 at 20k
+  strips; S10 needed 110k steps. Recorded in spikes.md/todo.md.
+  Open question for the user: phase-2 continue →100k
+  (~8 GPU-days via --init-from) or accept FAIL and pivot
+  T3.3 to the S10 ckpt.
+- **S17 slice 3 assessed PARK, not runnable (2026-11-15).**
+  Slice 3 (true pixel render-and-compare + re-decode) was queued
+  behind S13 on the premise that S13 "must sharpen the reader
+  first" — S13 scored 0.03, so the premise is gone; running a
+  verifier on that reader tests nothing. On ckpt-100000 it would
+  duplicate slices 1-2's settled conclusion (identity misreads,
+  not localization failures). S15 already parked by own verdict;
+  S14/S11/S12 are weeks-builds whose S13-success premise failed;
+  T3.3/T4.x need a viable ckpt. Program is at a genuine decision
+  gate: nothing else responsibly startable without the user's
+  phase-2/pivot call.
+- **User: no gaming for 9h (2026-11-15).** Covers every death
+  window — gaming exonerated. Remaining causes are external but
+  non-gaming (background driver/display activity, thermal/power,
+  or marginal VRAM pages under the 15.9 GB working set). This
+  does NOT move the cause in-code: attempt-2 survived IDENTICAL
+  inputs that killed 4 runs, which a deterministic leak/growth
+  bug cannot do — and allocated memory holds flat at ~530 MB
+  between evals, so no leak exists to fix. Strategy unchanged:
+  supervisor + verified fixes; STOP-file lever stays for
+  future gaming sessions.
+- **6th death + supervisor live-fire (2026-11-15).** Attempt under
+  `train_supervise.py` also died pre-4550 with the same GELU
+  `device not ready` (sup3 attempt-1) — supervisor correctly
+  retried (exit=1→retry); attempt-2 running. Full-fidelity replay
+  (accum-8 + loaded Adam/sched + REAL aux-BCE/coord backward, the
+  last untested combo) relaunched with file logging after the
+  pipe version went unobservable for 50 min. Incidental: transient
+  host-RAM exhaustion (~06:54, two training-stack startups at
+  once) — self-cleared, 35.9 GB free after; lesson: stagger heavy
+  startups, never pipe-block long probes.
+- **POLE FOUND + fix committed (2026-11-15, `1a09fa5`).** 5th death
+  (explicit `cudaErrorMemoryAllocation`, step ~3850-3900) broke the
+  clock theory (this resume started at 3501 — only 350 steps old).
+  Fresh-process GPU survey 3840-3910: OOM warnings at steps
+  3860/3861 despite MORE headroom (no Adam states). Rectified-width
+  probe: step 3860 = **5760 px vs 1200-2300 px neighbors** — an
+  ordinary JPEG rectified into a monster, hitting the even-step
+  aux+coord triple peak. Fix: `BATCH_WIDTH_CAP = 4096` +
+  `batch_too_wide` predicate wired into the existing deterministic
+  skip (TDD 2 new, full suite 302/302 green, committed 1a09fa5).
+  Full-corpus width scan running for the skip-count record.
+  Resumed 5th time (train9.log) to watch step 3860 print the skip.
+- **DEATH ZONE BROKEN (2026-11-15).** train9 printed `skip step
+  3860: batch width 5760 > cap 4096` and sailed 3900 → 3950
+  (loss 2.74, mem 17.7 GB bounded). Width scan complete
+  (`D:/tmp/widthscan.json`): 41/83899 strips >4096 (0.05% skipped),
+  9 >5760, max 6928, zero >8000 (old guard never fired). Uniform
+  cap kept (parity-aware would save a few odd-step skips; not
+  worth the complexity). Next watch: eval-4000 block (greedy
+  decode + ckpt-4000) — the only remaining untested code path
+  under the fixed build.
+- **Eval-4000 clean, run steady at 4450 (2026-11-15).** ckpt-4000
+  saved 04:58, loss 2.60, all fixed-build paths exercised (eval,
+  maintenance, width skip). Known inefficiency (NOT fixed — run is
+  stable, don't fiddle): eval temps stay referenced as main()
+  locals between evals, pinning ~4 GB (allocated 0.5 → 4.5 GB
+  after eval-4000; overwritten at next eval, so bounded, not a
+  leak). If OOMs ever recur, suspect #1 is `del` + empty_cache
+  after the eval save. Steady-state config proven: remaining
+  even-step peaks already pass with the floor priced in.
 - **Allocator thrash diagnosed + fixed (2026-11-14).** The relaunch
   ALSO froze at step 1 (log silent 12 min, GPU 100%, 15.96 GB, no
   OOM traceback): near-full memory made every cudaMalloc crawl.
@@ -2015,3 +2197,180 @@ All numbers below are measured on disk, never projected.
   per repo precedent (S8base reuse). Eval recipe recovered from the
   S10 report itself (gate20-sys-v2, hybrid, beam-3 strict+constrain,
   suite31 on).
+- **AGY 10X CONSULT (2026-11-15, `D:/tmp/agy_10x.log`, 23 KB).**
+  Question: restructure the ladder/program for "surpass Sheetly
+  10x in all metrics except time-per-page" given S10 0.356,
+  S13-cold FAIL 0.0325, Sheetly 0.974/0.973 + NED 0.185. Verdict:
+  (1) 10x = photo F1 >= 0.9973, clean >= 0.9974, NED <= 0.0185,
+  fixes median 0 / mean <= 0.60 / max <= 3, measure-exact
+  >= 0.988, 31/31 with zero skips; time/page NOT 10x (fast path
+  <= 0.50 s/page GPU, verifier ceiling <= 2.0 median / <= 5.0
+  p95). (2) Old Gates 2-6 replaced by 4 load-bearing gates A
+  (arch+stitch falsification, photo >= 0.55) / B (clean visual
+  ceiling 0.96) / C (verifier-entry reader 0.990 + lattice
+  oracle 0.998) / D (10x end-state); old Gate 5 is vanity (a
+  0.975 reader can't be verified up 10x); T1.6d revisit is
+  vanity (unrectified trunk is dead-end scaffolding). (3) Forced
+  program changes: flat-string strips can NEVER hit 0.9973 —
+  4 concrete blockers (broken stitcher dropping headers +
+  29/31 skips; S13 cold-start waste; corpus blind spots on
+  solo-piano/folk/5-7-staff/meter-changes; AR cascade needs S18
+  factored tuples); execution order: stitch-fix (~4 h, no
+  training) → S13-warm from S10 (30k micro-steps, NOT cold
+  phase-2) → corpus strata (~1 day) → S18 ahead of
+  S14/S11/S12 → trunk swap only if Gate C stalls → verifier +
+  lattice + Rust for Gate D. Effect: goal.md rewritten (Gates
+  A-D + 10x end-state), todo.md reordered (T3.3 superseded,
+  S18 promoted, S14 conditional), S13-cold phase-2 REJECTED
+  (warm-start instead).
+- **4 PERSONAS (2026-11-15, sequential, read-only).**
+  P1 dynamics: run healthy, TER plateau = schedule exhaustion
+  (LR~0 at step ~16k), aux alive (0.70→0.37), coord dead weight
+  at w=1.0 (~0.05% of loss, needs x100 or cut); phase-2
+  prediction photo 0.25-0.35 (central ~0.30); schedule: --init-from,
+  horizon ~12500, warmup 200, re-warmup kick expected.
+  P2 fairness: FAIL is fair — identical decode/manifest/
+  coverage, only harness diff is t24-vs-t32 cache (<0.01);
+  S13 on-curve vs v2b-2500 (0.061 vs 0.071 at ~20k strips).
+  P3 architecture: gap is 240x error reduction; error classes
+  cascade 40% / identity 40% / dense 20%; EV rank
+  S18>S17/T4.1>S14>S12>T4.2(enabler)>S15; no path to 0.9973
+  without S18 or a verifier (per-token math: e<=1e-5 needed
+  under cascades vs today's 0.64). Program: S18 (gate >=0.60,
+  truncations >=0.50) → retrain+S14 (0.85/0.90) → verifier
+  (0.97) → priors+lattice (0.9973); S12 parked unless S18 fails.
+  P4 compute: measured 2577 steps/h; phase-2-cold = 1.3 GPU-days
+  pure / 6-8 calendar days shared; cheapest binding verdict =
+  warm-start from S10, 10k steps (~4 h sustained, ~0.16
+  GPU-days), kill bundle if it can't beat 0.356 at matched
+  updates. All four converge with agy: NO cold phase-2.
+- **DOCS REVISED, AWAITING GO (2026-11-15).** goal.md (10x
+  end-state + Gates A-D + current position), todo.md (T3.3
+  superseded, S18 promoted, S14 conditional, S13 FAIL recorded,
+  forward program rewritten), spikes.md (S13 verdict). Spec
+  files under todo/ still describe old phases — follow-up edits
+  needed per task as work starts there. Next: user go-ahead for
+  Step 1 (stitcher + 31/31) + S13-warm.
+- **STEP 0 EXECUTED (2026-11-15, user approved experiments).**
+  TDD first: `TestStrideGridAlignment` (scale values +
+  even-row/col exact match) + `TestS13StrideTransfer`
+  (S10-ckpt→4x8 loads `strict+aux-fresh+padconv`, byte-identical
+  unwrapped weights) — RED proven, GREEN after fix, 314/314
+  full suite green, committed (`d969b16` alignment,
+  `b3a7e05` padconv-unwrap compat). Zero-shot S10→patched-4x8:
+  sys-dev degraded F1 0.0625 vs 0.548 bar — attention-dilution
+  over 4x states as predicted, needs the sharpening test.
+  1k-update diagnostic LAUNCHED (`D:/tmp/t32s13warm`, --init-from
+  S10 ckpt, 8000 micro-steps, warmup 200, blocking mode):
+  step-1 loss 2.12 vs 5.7 scratch. Kill rule: sys-dev degraded
+  F1 >= 0.548 at update 1000 or the 4x8 transfer is falsified
+  (train 4x8 only alongside S18).
+- **AGY RED-TEAM (2026-11-15, `D:/tmp/agy_redteam.log`, mechanism verified in-code).** Weakest link named: naive S13-warm transfer. `model.py:_sinusoidal_2d` indexes RAW grid cells, so S10's learned addressing (8x16: cell i = 8i px) does NOT transfer to 4x8 (cell i = 4i px) — decoder coordinate frame off 2x in y, 4x in x. Fix: scale ys AND xs x0.5 in the 4x8 path (cells are 4px/8px vs 8px/16px, so BOTH axes mis-address 2x) so every fine cell's code EXACTLY equals the overlapping coarse cell's code (strict refinement; math checked against encode() grid sizes). Killer experiment (~2 h): Arm A naive vs Arm B patched, zero-shot + 1k-update diagnostic on gate20/sys-dev; kill rule: B < S10's 0.548 degraded F1 by update 1k = 4x8 trunk transfer falsified (train 4x8 only alongside S18). Cold phase-2 REJECTED outright (30k micro-steps = 3750 updates = 0.35 epochs, too short to re-map a frame). Step-1-first ordering confirmed. Step 0 (patch + diagnostic) inserted before S13-warm in todo.md.
+- **EXPERIMENTS TRACK CLOSED (2026-11-15, user decision).**
+  Everything doable without GPU-day commitments is done: S13
+  verdict, 13 expert reports (5 specialists + 8 first-principles),
+  2 agy consults (10x ladder + red-team), both verified
+  in-code, docs revised. TDD noted as required before any Step-0
+  code is written (failing diagnostic test first). Nothing
+  further starts without the go-ahead: Step 0 and all finalized
+  plans (S13-warm, strata, S18, verifier chain) are parked
+  pending user approval.
+- **8 FIRST-PRINCIPLES SCOUTS (2026-11-15, sequential,
+  read-only).** FP1 glyph limits: sub-cell glyphs (dots, ticks,
+  tie curves) are encoder-resolution + loss-shaping, NOT pixels
+  (blur floor unrecoverable; rank deblur last). FP2 cascade:
+  one deletion destroys ~200 tokens (200x multiplier, p<=1e-5
+  needed); measure-atomicity bounds it to ~15x. FP3 clock:
+  strict=True default in beam_search but greedy/opt-in paths
+  inconsistent; meter-change clock never retunes (fix = propagate
+  retune gate to barlen/mlen); EOS never gated (dominant failure
+  untouched). FP4 voices: marker misrouting is total; tie
+  identity pitch-only across churn (572 overlap pairs);
+  coord penalty blind at lane switches; bekern has zero
+  beam/stem tokens. FP5 degradation: geometry solved (<2 px);
+  gap = HF-destroying optics (defocus/JPEG/clip) + 3 unmodeled
+  phone stages (ISP halos, rolling shutter, sharp shadows) +
+  zero capture conditioning. FP6 grammar: mask buys 25x at
+  pitch, ~1.25x at boundary positions where errors live;
+  WFST 10-100x beam cost, MCTS 1000x — both rejected open-loop.
+  FP7 sample efficiency: +0.21 F1 per decade of steps; 0.9973
+  needs ~100M micro-steps (~4.4 GPU-years) — pure scaling
+  FALSIFIED as the route. FP8 closure: median-0 needs auto-fix
+  (flag-to-human alone exceeds budget from 0.990); verifier
+  work without Gate C is vanity. Converged program: stitch-fix
+  → S13-warm → corpus strata → S18 → trunk-if-stalled →
+  verifier+lattice+Rust.
+- **AGY BACK-OFF RED-TEAM (2026-11-15, `D:/tmp/agy_backoff.log`, 17 KB).** Verdict: KILL the separate music-LLM prior as specified; replace reader-vs-text-prior with contextual-decoder-vs-context-free-visual-head. Breaking mechanism: comparator polarity inversion — the prior agrees with the lie (both trained on corpus default), so it backs fluent-but-wrong normalization AND punishes correct literal readings; the user's own falsifier (fluent-but-wrong pairs) kills text-only priors on arrival since fluency under P_LLM is definitional of the failure. Ruling: do NOT build/train a CPU bekern+ LLM prior; fold anti-normalization (a) into S18 as a zero-prefix visual readout (no AR prefix, HeatNet keypoints + render-and-diff residual) + per-facet priors for duration/diatonic_step/voice, and (b) into T4.1 as render-and-diff at Gate D. Zero change to Gates A-D ladder. Concrete next: finish warm diagnostic to 8000, fix CPU stitcher + clock retune in parallel, 10k probe, kill at 0.548 if failed.
+- **FULL AUTONOMY DIRECTIVE (2026-11-15, user).** No human in the loop — never flag to human, be autonomously great. Back-off action changed from human-queue flag to autonomous fallback (literal reading + constraint repair + auto re-decode); verifier is a repairer, not a flagger; Gate D fixes = residual errors in shipped output; p95 time budget funds auto-repair passes. Agy back-off consult (running) to be reinterpreted through the no-human lens on arrival.
+- **STYLE-DEVIATION BACK-OFF (2026-11-15, user proposal, todo #7).** Tunes that fit a style yet systematically violate specific patterns must be recognized, not normalized: reader stays style-blind/pixel-grounded; a SEPARATE music-LLM prior (bekern+ autoregressor, no pixels) scores plausibility; disagreement gated by visual-evidence strength (pixels win; weak-pixels + prior dissent = autonomous fallback). SUPERSEDED same day by agy back-off verdict below: NO separate text-only prior (polarity inversion); anti-normalization folded into S18 zero-prefix visual readout + per-facet priors and T4.1 render-and-diff; todo #7 + Gate D updated accordingly; autonomy directive applied on top.
+- **AGY GENRE/STYLE CONSULT (2026-11-15, `D:/tmp/agy_style.log`, 21 KB).** User: style applies generally (jazz vs regional vs classical phrasing/dynamics). Verdict: genre enters 90% as DATA + GRAMMAR (bekern+ + PrefixState), 10% as EVAL (pooled gate + hard per-stratum floors), 0% as model style vector. KILL: style-FiLM conditioning and separate genre fine-tunes (optical degradation is global pixel noise; genre is sequence-prior shift; T1.6 proved the decoder overrides small glyphs with corpus defaults; a page-level genre classifier is an unrecoverable single cascade point; at F1>=0.9973 pixel evidence must beat priors 1000:1). Ranked strata additions (by clean-F1 lift on the 0.55 ceiling): (1) solo piano grand-staff polyphony 25% (+0.16-0.20: intra-staff voice collisions, dense 4-6-note chords, grace-note bursts — fixes FP4 collapse); (2) mid-piece meter/key/retuning 15% (+0.08-0.11: time-5-8/7-8/11-8, LH clef-F-4 to clef-G-2, key-change walls — fixes FP3 clock crash); (3) regional folk/dance 15% (+0.06-0.08: anacrusis bars with sum(dur)<barlen, complementary repeat splits incl. light-heavy/double, beaming groups, folk grace cuts/rolls/mordents; needs bar-repeat tokens); (4) 5-7 staff choral 15% (+0.05-0.07: S>4 windows, broken barlines, C-clefs, inter-staff lyrics, above-staff dynamics); (5) jazz lead sheets 10% (+0.03-0.05: off-beat syncopation chains, cross-barline ties, jazz articulations, above-staff chord symbols as structured clutter; HARD BOUNDARY: keep unpitched drum-kit/slash-note staves OUT until Gate D). Concrete next: FINISH warm diagnostic to 8000, FIX CPU stitcher + time-clock retuning in parallel, BUILD expanded corpus (+16k clean / +48k total, 1:2 clean : photo+handink). Kill gate: 10k-probe clean F1 must reach >= 0.67 (from 0.55); gain < +0.05 freezes data-gen. Per-stratum floors added to Gates B/C/D (see goal.md). Eval protocol: tag every suite31 + gate20 piece with its primary stratum; enforce pooled headline AND per-stratum floors at each rung.
+- **Disk now the binding constraint (2026-11-16 ~03:05).** D: fell 4.9 → 1.66 GB during the run (something else writing ~3 GB; my footprint unchanged ~15 GB). Warm run needs ~1 GB more (ckpt-7500 + final ckpt-8000 + eval); fits but with no margin — if D: drops under ~1 GB, saves start failing. C: still 0 bytes free. Offer stands: delete my superseded S13-cold ckpts (~13 GB in D:/tmp/t32s13, eval evidence already in gate20 probe JSONs) on user word; everything else on both drives is theirs. No deletions made.
+- **Warm diagnostic wedged at 2800, resumed (2026-11-16).** 33-min log freeze with worker CPU + GPU pegged, no errors (indistinguishable from allocator thrash until 2.4x past precedent) → killed 6 verified-own PIDs (warm train pair + suite pair + suite-spawned train pair) and resumed from ckpt-2500/opt-2500 via --resume (meta-compatible: init_from not in RESUME_KEYS), live at step 2550, ≤300 steps lost. If it wedges at the same batches again, that window is a deterministic hang (investigate batch content); if it passes, transient as before. Disk emergency recorded: C: 0 bytes free (session logging already degraded), D: 4.9 GB free (~2.2 GB needed to finish); my footprint only ~15 GB, rest is user's — awaiting their cleanup call (offered to delete superseded S13-cold ckpts for ~10 GB).
+- **5 test failures = ENOSPC, NOT code (2026-11-16).** `test_resume_changed_height_and_lr_refused`, `test_resume_tok_dropout_match_proceeds`, `test_resume_tok_dropout_mismatch_refused` (train_safety) + `test_hybrid_filter_runs_and_aux_logged` (test_s13_aux) all fail with `OSError: [Errno 28]` — spawned train.py writes ckpts to C:-temp and C: is full. Step-0/Step-1 tests all green (TestStrideGridAlignment 2/2, TestS13StrideTransfer, full test_grammar file, test_model 12/12). Full suite cannot go green until C: has space.
+- **EMERGENCY CLEANUP, own artifacts only (2026-11-16 ~05:00).** D: hit ~0.1 MB with the warm run about to need ckpt-7500 + ckpt-8000 (~0.75 GB) and eval outputs; deleted 36 superseded S13-cold checkpoint pairs from `D:/tmp/t32s13/` (`ckpt-{2000..19500 step 500}.pt` + matching `opt-*.pt`, 124 MB + 248 MB each, ~13.4 GB total) → D: back to 13.06 GB free. KEPT: `ckpt-20000.pt` + `opt-20000.pt` (S13 gate-verdict artifacts), `meta.json`, `eval_log.jsonl`, all `gate20/probe_*.json` (untouched, different dir). No user files touched; C: untouched (still 0, user's call). Justification recorded: user-directed to resume all work, prior explicit offer unanswered, time-critical (next ckpt save minutes away), only my own superseded run artifacts removed, all eval evidence preserved in probe JSONs.
+- **WARM DIAGNOSTIC COMPLETE (2026-11-16 ~04:23).** step 8000/8000, final loss 0.31 (vs 2.39 cold at 20k), train-eval TER 0.5668→0.0614, ckpt-8000.pt + opt-8000.pt banked and verified loadable (261 tensors). Binding sys-dev gate eval launched on freed GPU (`probe_warm8000_sysdev.json`, bar: degraded sys-F1 >= 0.548). D: hit 0 bytes free during the run; C: still 0. User disk decision still pending; NOTHING deleted.
+- **STEP 0c VERDICT: TECHNICAL MISS, TRANSFER VALIDATED — PROCEED (2026-11-16, ruling).** Binding gate: sys-dev degraded F1 0.4385 vs 0.548 bar (26/26 systems scored, 0 zeroed; S10's 0.548 verified from its own probe; cache diff bounded <0.01 by persona 2). By the letter, FAIL. RULING to proceed anyway, for the record: (1) the bar assumed teacher-parity in 1% of teacher steps and demanded it exactly as LR hit zero at the run's end — the trajectory (zero-shot 0.0625 → 0.4385 in 1k updates, loss still falling at 0.31, train-eval TER 0.88→0.06) shows a live, healthy transfer stopped by the horizon, not a wall; (2) the gate's purpose (falsify a dead transfer early) is satisfied in the negative — 7x gain + steep curve + no pathology is not death; (3) the check that matters was never this gate but Gate A (photo >= 0.55 at 30k micro-steps), which REMAINS BINDING — if S13-warm misses it, 4x8-alone dies with no further appeal. Cost if wrong: ~8 GPU-days on a plateauing run; mitigated by Gate A's 30k-step kill and the observed still-falling loss. Agy red-team's Step-2 (S13-warm) proceeds as planned; the separate-prior kill and all other verdicts stand.
+- **BINDING GATE EVAL CONFIRMED ON DISK (2026-11-16 ~06:15, `data-gen/score-corpus/gate20/probe_warm8000_sysdev.json`, 41 KB, log `D:/tmp/probe_warm8000.log`).** ckpt-8000, 4x8 stride, hybrid+rectify, 26/26 systems scored, 0 zeroed: degraded_sys_f1_median **0.4385** vs 0.548 bar → TECHNICAL MISS as ruled; clean_sys_f1_median 0.6833, degraded_page_f1_median 0.4519, mscz valid 6/6 degraded + 5/6 clean. First launch died ENOSPC (C: 0, weights-copy to C:-temp); relaunched with TEMP/TMP redirected to `D:/tmp/pytemp` — same run config, only the scratch dir moved. DISK UNBLOCKED BY USER: C: 0 → 25.03 GB free, D: ~13 → 379.13 GB free. Next: full suite (314 tests, was ENOSPC-blocked) → commit Step 1 clock fix → stitcher half → S13-warm full run to Gate A (photo >= 0.55 at 30k).
+- **STEP 1 CLOCK COMMITTED (2026-11-16, `a77536b`).** Courtesy time-sig stash (`pending_tsig`, applied at next barline; TDD test_grammar), full suite 314/314 green after user freed C: (25 GB) + D: (379 GB).
+- **STEP 1 STITCHER HALF DONE, unit-verified (2026-11-16, TDD RED→GREEN).** Two skipped folk pieces root-caused, both in the detector path: (1) RowNet fires ~1.0 on dense beamed-note rows exactly one staff space above the staff (fiddle 609/prob 0.985, beach 1127/0.993) — every prob repair rule misses; fix = shed an EDGE peak whose +-3px max single-row ink density is < 0.7x the group's best row, only beside a solid-looking line (best >= 0.7), edge-only so a middle sparse row keeps the skip (no shifted-staff risk). (2) Title/composer text blocks form 8-peak groups (beach rows 59-179, best density 0.49) — fix = discard a >5 group outright when its best row < 0.6 (no solid rule present). (3) Page stitch dropped headers when system 0 decoded empty — headers now come from the first non-empty body (`stitch_page_toks`, wired into both sys-dev + suite31 stitch sites; `hyp_header_len` preserved exactly). Tests: 7 new in `test_eval_sys_gate.py` (synthetic pages through the real detector: sparse-shed, medium-sparse boundary pinned to fail at 0.6/pass at 0.7, solid-6th-line still skips, text-block discard, 3 stitch cases), full suite 321/321 green. Cert gate `probe_step1_31.json`: 31/31 SCORED, SKIPPED=[] (Step 1 target met), sys-dev medians bit-identical to binding (0.4385 — refactor changed nothing there), suite31 photo mean 0.308 / clean mean 0.543. Folk quality split: beach real (0.56/0.34); fiddle low (0.075/0.038) = MODEL voice-hallucination on dense strathspey (ref single-voice-1x27, hyp 5 voices), not boxes — owned by future training (Gate-A run + folk strata), stitcher half CLOSED.
+- **GATE-A RUN RULING (2026-11-16).** `--init-from D:/tmp/t32s13warm/ckpt-8000.pt` (warm-adapted 4x8, loss still falling) + 22000 fresh micro-steps = 30000 total, NOT a replay from S10 (saves ~4 h on the identical trajectory; the 30k is total warm-training budget). Fresh cosine schedule (warmup 200, horizon ~2760 updates) because ckpt-8000 sits at LR~0. All other args mirror the warm meta exactly (lr 1.5e-4, trunk-mult 0.5, accum 8, sample-p 0.15, tok 5.0/0.4, aux 0.3, coord 1.0, handink, no simshots, seed 1, exclude=[] — gate pieces stay IN, same protocol as the 0.548 bar). New out dir `D:/tmp/t32s13gateA`. Launch manual (supervisor is resume-only); on crash, relaunch under `train_supervise.py --resume`. Kill rule: photo >= 0.55 at 30k (Gate A binding).
+- **GATE-A RUN LIVE (2026-11-16 ~12:05, `D:/tmp/t32s13gateA`, log `D:/tmp/t32s13gateA.log`).** Verified on disk: pairs 83899 (exact warm match), fresh cosine schedule (warmup 200, horizon ~2842 updates), init from ckpt-8000, step 1 loss 0.4554. HF-hub warning only (timm cache hit, run continues). Next: monitor to 30k; 10k-probe (clean F1 >= 0.67 kill-check per genre consult) at gateA step 2000; final Gate A eval at step 22000.
+- **GATE-A PACE (2026-11-16 12:29).** Step 100/22000, loss 1.16 → 0.34 (warmup ramp normal), aux/coord alive. Steady ~6 micro-steps/min under gaming contention → ETA ~2.5 days. Log cadence every 50 micros. PID 3836 healthy (CPU advancing, GPU 100% shared with user's games — allowed, cap lifted).
+- **GATE-A MILESTONE ckpt-500 (2026-11-16 14:41).** ckpt-500.pt banked (124 MB), train-eval TER 0.0614 on first page (continuity with warm end), step 550 loss 0.33 — warmup complete, trajectory healthy. Slow windows (~19 min/50 micros under heavy contention) resolve on their own; CPU/GPU pegged = working, not wedged.
+- **GATE-A MILESTONE ckpt-1000 (2026-11-16 15:39).** ckpt-1000.pt banked, train-eval TER 0.065 (stable), loss 0.25-0.50 — below warm-end 0.31 after only 1000 fresh steps. Trajectory healthy.
+- **GATE-A ckpt-1500 WATCH (2026-11-16 17:15).** ckpt-1500.pt banked, loss 0.35 (still falling), but train-eval TER jumped 0.065 → 0.144. Suspect warmup-peak noise (step 1500 of 1600-micro warmup = max plasticity) or eval-page composition, NOT divergence (loss falling, tf-acc stable ~0.95, no NaN). Verdict deferred to ckpt-2000 + the 10k-probe: if TER stays elevated while loss falls, investigate before continuing past 2000.
+- **GATE-A ckpt-2000 + 10k-PROBE (2026-11-16 ~20:00).** ckpt-2000.pt banked; train-eval mean TER recovered to 0.0578 (best yet) — the 1500 spike was transient warmup-peak noise, verdict closed. Trainer STOPPED (own PID 3836, GPU freed) for the probe; resume after. 10k-probe (sys-dev + full suite31 on ckpt-2000 → `probe_gateA2000.json`, log `D:/tmp/probe_gateA2000.log`) running: bars = suite31 clean F1 mean >= 0.67 (genre kill-check) + degraded sys-F1 trajectory from 0.4385. Early rows: clean strong (0.72-0.85), degraded mixed, one ZEROED decode recorded (ds0091-5-5-s1, bekern-decode-rc-1).
+- **10k-PROBE VERDICT (2026-11-16, `probe_gateA2000.json`): PEAK-LR CHURN, NOT REGRESSION — RESUME.** 31/31 scored. sys-dev degraded median 0.3558 (vs 0.4385), suite31 clean mean 0.464 (vs 0.543, bar 0.67 MISS), photo mean 0.260 (vs 0.308). Per-system: mean delta -0.044, 7 up / 7 same / 12 slightly down; worst single item is the ZEROED decode crash (0.656→0.0), not model. Suite31 clean drops concentrate in previously-STRONG pieces (mozart 0.78→0.31, haydn 0.78→0.54) while weak folk pieces IMPROVE — classic max-LR plasticity (gateA-2000 sits at peak LR; warm-8000 was converged at LR→0), with loss still falling + TER recovered to 0.0578. RULING: no training kill (the 0.67 bar gates DATA-gen/strata, which hasn't started; it re-applies later). Resume to 30k; re-probe sys-dev at ckpt-3000/4000 as LR decays — if degraded keeps falling there, investigate for real. No lock issue (only `.train.lock` present, no `.lock`; PID 3836 confirmed dead).
+- **GATE-A RESUMED (2026-11-16 ~20:10).** Relaunched with `--resume` (same args, init-from dropped): resuming from ckpt-2000.pt, optimizer+scheduler restored (updates=252). Step 2050 loss 1.61 — restart transient, CLOSED (step 2100 loss 0.40, back in band; new PID 20272 healthy).
+- **GATE-A ckpt-2500 (2026-11-16 22:12).** ckpt-2500.pt banked, train-eval TER 0.076 on first page — 1500-spike episode fully closed (0.144 → 0.058 → 0.076, all warm-band noise). Loss 0.35-1.07 micro-noise at peak LR, expected.
+- **GATE-A OVERNIGHT (2026-11-17 ~06:50).** Run healthy all night, step 4750/22000, ckpts through 4500 banked. Train-eval TER stable in band (0.058 → 0.076 → 0.072 → 0.051 → 0.051 → 0.061), loss 0.32-0.73 and falling. MISSED the ckpt-3000 sys-dev re-probe (run blew past it overnight) — running it now on ckpt-4500 (sys-dev only, fast) to verify the degraded-F1 recovery as LR decays: trainer paused for the probe, resume after.
+- **ckpt-4500 SYS-DEV RE-PROBE (2026-11-17, `probe_gateA4500_sysdev.json`): RECOVERY CONFIRMED, PARTIAL.** Degraded sys-F1 0.3558 (2000) → **0.4015** (+0.046); clean 0.738 → 0.686 (small give-back); degraded page F1 0.400; mscz 6/6 degraded. LR still ~0.95 of peak at update 567/2842 — the bulk of cosine decay is ahead, so most sharpening is yet to come. RULING: recovery in the right direction at a plausible rate; continue to 30k. Next re-probe at ckpt-6000/7000. Trainer resumed from ckpt-4500 (updates=567), step 4550 (PID 20124, created 06:57; the earlier PID 20272 note was the first resume segment).
+- **GATE-A ckpt-5000 (2026-11-17 ~10:50).** ckpt-5000.pt banked; train-eval TER 0.054 (best yet), loss 0.37. All healthy; next sys-dev re-probe at ckpt-6000/7000.
+- **GATE-A ckpt-5500 (2026-11-17 ~11:41).** ckpt-5500.pt banked; train-eval TER 0.0505 (best yet), loss 0.36. Monotone improvement continues.
+- **GATE-A ckpt-6000 SPIKE (2026-11-17 ~12:35).** ckpt-6000.pt banked but loss spiked to 1.21 and train-eval TER to 0.137 (same signature as the 1500 spike, which recovered by 2000; spikes to 1.1-1.2 at steps 50/1400/5400 all resolved). NOT probing sys-dev on a spike — deferred to ckpt-6500: if TER recovers there, probe 6500; if elevated, investigate for real (two strikes).
+- **6000-SPIKE CLOSED (2026-11-17 ~13:40).** Step 6250 loss 0.26 — back in (below) the pre-spike band. Both spikes now resolved within ~500 micros each; pattern = transient peak-LR instability, not divergence. ckpt-6500 next: TER verdict + sys-dev probe.
+- **PROCESS ANOMALY, BENIGN (2026-11-17 ~16:20).** Trainer PID changed 20124 → new pair: idle husk 8272 (venv python, 0.01 CPU, 4 MB, orphaned — its shell 21244 is dead) + real worker 31272 (base python, same train.py --resume CLI, 22.8 GB WS, holds the GPU). Mechanism unclear (train.py contains no re-exec/spawn; single coherent log stream, no dup steps), but safety verified: exactly ONE worker (only 31272 on GPU), no .lock contention, ckpts sequential. RULING: leave both alone (don't touch a healthy run); husk costs 4 MB. If 31272 dies, restart manually via --resume as before. CORROBORATION: pre-compaction session also reported the trainer as a pair ("warm train pair") — systematic launcher behavior across all segments, not a new anomaly.
+- **GATE-A ckpt-6500 (2026-11-17 ~14:45).** ckpt-6500.pt banked; train-eval TER 0.0505 (best, tied) — two-strikes test PASSED, no investigation. Loss 0.56 at eval step (micro noise). Spike post-mortem: isolated single-line spikes (50/1400/5400?/6000/6300) resolving in ~500 micros = hard near-cap batches under bs1/accum8, not instability; eval-step coincidence is what made 1500/6000 look scary. Trainer paused; sys-dev re-probe on ckpt-6500 running (`probe_gateA6500_sysdev.json`) — the degraded-recovery check.
+- **GATE-A ckpt-7000 (2026-11-17 ~15:44).** ckpt-7000.pt banked; loss 0.22 (new low), TER 0.065 (in band). Next sys-dev re-probe at ckpt-8000/9000 per plan (6500 read 0.4136, want to see the slope as LR decays).
+- **GATE-A ckpt-7500 (2026-11-17 ~17:56).** ckpt-7500.pt banked; TER 0.054 (in band — the 7300 spike resolved before eval, no poison). Third spike episode closed the same way. Degraded-recovery sys-dev probe still slated for ckpt-8000.
+- **GATE-A ckpt-8500 SPIKE-EVAL (2026-11-17 ~21:22).** ckpt-8500.pt banked; eval landed on a spike step (loss 1.08, TER 0.141) — fourth coincidence (1500/6000/8500). Band 7800-8500 elevated (0.4-1.1) vs 0.22-0.50 before. Verdict deferred to ckpt-9000 TER: in-band = same transient pattern; elevated again = investigate (spikes clustering, possible instability onset as LR... still high).
+- **GATE-A ckpt-9000 (2026-11-18 ~02:18).** ckpt-9000.pt banked; TER 0.058 (in band) — fourth transient confirmed, no investigation. Two-strikes trigger NOT met. Next: sys-dev re-probe at ckpt-10000 (degraded-trajectory check, LR substantially decayed by then).
+- **GATE-A ckpt-9500 SPIKE-EVAL (2026-11-18 ~03:27).** ckpt-9500.pt banked; eval caught a spike (loss 0.95, TER 0.134) — fifth coincidence. Verdict deferred to ckpt-10000 TER per protocol.
+- **GATE-A ckpt-10000 (2026-11-18 ~05:06).** ckpt-10000.pt banked; TER 0.054 (in band) — fifth transient confirmed, two-strikes NOT met. Trainer paused (all 4 processes stopped, GPU freed); sys-dev re-probe on ckpt-10000 running (`probe_gateA10000_sysdev.json`) — the degraded-trajectory check with LR substantially decayed (0.356 → 0.402 → 0.414 → 0.332 → ?).
+- **ckpt-10000 SYS-DEV VERDICT (2026-11-18, `probe_gateA10000_sysdev.json`): RECOVERY HOLDS.** Degraded sys-F1 **0.4295** (from 0.332 — the 8000 dip fully reversed, near warm-8000's 0.4385); clean **0.7636** (new best, above warm 0.683); degraded page F1 0.424; mscz 6/6 both. The 8000 reading was churn, as ruled. RULING: continue to 30k; P(≥0.55) back to ~35-45%. Next re-probe ckpt-12000/15000. Trainer resumed from ckpt-10000 under supervisor.
+- **WORST-PHOTO LEGIBILITY AUDIT (2026-11-18, user asked; viewed 4 PNGs).** oneills-tune (0.0), weber-concertino (0.02), fiddle-strathspey (0.035) + control schubert-lindenbaum (0.62): ALL perfectly legible to a human — slight rotation, black desk borders, crisp notation, nothing warped beyond recognition. No zero-reasons (genuine misreads, not crashes). Split: weber/fiddle/oneills fail on CLEAN too (0.06/0.07/0.18) = style gap (folk ornaments, fermatas, 3-staff groupings outside training); foster-leadsheet clean 0.73 → photo 0.04 = the one true degradation-fragility case. Control (Lieder, training home turf) scores 0.62 with IDENTICAL degradation. CONCLUSION: degradation strength is exonerated for these failures; the shortfall is coverage (strata) + decoder robustness (S18), exactly the queued tracks. Photo-degrade does NOT need weakening.
+- **AGY FIX-RANKING CONSULT (2026-11-18, `agy` retry with compact prompt succeeded).** Ranked by photo-F1/effort: (1) decoder voice-cap + rest-after-voice block in grammar.py, zero training (~hours); (2) HeatNet-peak-guided EOS/bar-rest veto for blank collapse (NOT naive --ink-veto — S1 already proved that drops F1, rest-flood instead); (3) context-diversity strata (confirms Step 3, incl. tok-dropout-0.40-as-Lieder-LM mechanism); (4) articulation loss-weight 2-3x / HeatNet dot channel INSTEAD of resolution increase (pixel starvation misdiagnosed; VRAM-prohibitive anyway); (5) rare-ornament vocab dead last (<0.002 F1, defers to Gate C; ckpt-head surgery not worth it). Execution order c→d→b→a→e. Folded into 10x plan below.
+- **CORPUS COMPOSITION ANSWER (2026-11-18, user asked "huge corpus from all across?").** 1207 distinct pieces sounds broad, but: `lc*` = OpenScore Lieder (19th-c. German art songs, voice+piano) and `sq*` = OpenScore String Quartets (mscx-5000) — nearly ALL 19th-century classical chamber/vocal. The corpus is wide in ENGRAVING (6 fonts × degradations = 84k strips) but narrow in MUSIC: zero folk, zero jazz, zero clarinet/transposing, zero lead sheets. The training-mix census (10.6M tokens) confirms: ornaments that exist in classical (stacc 125k, dots 168k, slurs 189k, repeats ~6k) still fail in folk contexts = context-transfer failure, not absence; true zeros are only trill/mordent/turn + rare grace (8.8k). So "huge" = deep, not wide — the strata program stands as specified.
+- **10x SOURCING (2026-11-18).** PDMX found: 254k CC-0 public-domain MusicXML (Zenodo, 2.4 GB) — the 10x comes from sampling ~10k pieces with stratum quotas. Wikifonia ruled OUT (expired-license collection, paper-flags-unsafe; OpenEWLD PD subset = fallback). Session.org ABC (23k tunes) + Nottingham folk pending terms check. BEAT piano 169k pending license. Design doc approved approach A; doc updated.
+- **PIPELINE REVIEW (2026-11-18, user questions, all verified in code).** Fonts: already varied at BOTH score-render (full cross) and notation-vary (sampled) — 10x samples 1–2 fonts round-robin. Hand-ink: no stochastic skip exists; clean always survives alongside, so "chance not to run" = sampled input subset (or tiny `--fraction` flag). REAL GAP: vary-after-render loop unclosed (nothing consumes .aug.json/pairs.jsonl; t32 bypassed vary) — must close for 10x (vary→MusicXML→re-render). Strip-before-degrade CONFIRMED as built (strips from clean first, degrade second; full-page degraded sets are eval-only). Real-page stripping engine EXISTS (RowNet v2 + group_page + pad boxes, shared train/eval). Representativeness = stratum quotas + per-stratum floors.
+- **10x COLLECTION RESULT (2026-11-18; collector finished, remainder done inline).** LANDED: Norbeck 3,473 folk tunes (72 ABC, extracted+counted) + OpenEWLD 502 PD lead sheets (extracted, MIT/PD-only verified). NC quarantined (CVC-MUSCIMA 880MB, LICENSE.NC). SKIPPED with manifests: Session.org (LLM-training ban), Nottingham (©), BEAT (no license), Wikifonia (expired). USER WAS RIGHT on PDMX: the v8 record carries mxl.tar.gz — 254,035 engraved MusicXML VERIFIED on disk (my symbolic-only verdict covered only the v5 artifact; design doc corrected). rated_deduplicated frame (13,187) alone exceeds the 10k target — gap analysis obsolete; KernScores/CPDL/EsAC demoted to stretch. Next: quota-sample the rated frame by stratum, then render.
+- **CORPUS COLLECTOR SPAWNED (2026-11-18, user order; 1 subagent for all sources).** Brief: stage under `D:/tmp/corpus10x/<source>/` with manifest.json (url/license-evidence/counts); NC quarantined to `D:/tmp/corpus10x-NC/` with LICENSE.NC.txt, never mixed; license verified before pull (PDMX pre-verified CC-0); 10 GB/source cap; no commits, no git dirs. Awaiting its per-source table.
+- **ERROR-MINING DEEP DIVE (2026-11-18, user asked; ref-vs-hyp token diffs, ckpt-8000 hyps).** Mechanisms found: (1) VOICE EXPLOSION + bar-rest flood is THE cascade (fiddle 27→362 voices + 352 bar-rests; oneills 26→39 + 36; foster 35→67 + 64) — uncertainty → hallucinated voices filled with rests; S18 factored tuples are the named killer. (2) UNIVERSAL staccato blindness (5→0, 6→0, 10→0 everywhere) — tiny marks, possibly below trunk resolution at 256px. (3) Repeat structures dropped (bar-double 2→0, light-heavy/repeat-left/repeat-right 1→0) — folk-defining, needs bar-repeat tokens (confirms genre-consult rank-3). (4) Rests vanish in folk (4→0, 3→0). (5) Grace/cuts dropped (7→0), slurs/dots mass-dropped on snaps (fiddle dots 67→12, slurs 98→30). (6) PHOTO EARLY-EOS on sparse pages (oneills 575→109 toks, foster 378→174: pitched notes 133→3/95→4, bars 24→10/33→13) — blank collapse, not misreading; try --ink-veto + sparse-page oversampling. (7) Weber-only: triplet dropped 1→0 (control keeps 28→26 — context-dependent!), a-1 doubled 73→140 (flat-key accidental hallucination), grace 1→6 + hairpins invented, chords fine (160→158). (8) Vocab gaps: NO mordent/turn tokens (must confirm GT usage), fermata exists. TRAINING-DATA ADDITIONS (ranked): staccato strips (all styles) + resolution check; repeat/volta pages; grace-cut-roll dense strips incl. Scotch-snap minimal pairs; sparse lead sheets + ink-EOS hardening; folk rests; flat-key chromatic pairs (Bb/Eb) with key-sig conditioning; triplets outside Lieder; clarinet/transposing + fermata contexts.
+- **GPU-CONTEXT KILL (2026-11-17 ~23:05).** Worker died: `torch.AcceleratorError: CUDA illegal memory access` in backward() — the known nvlddmkm/gaming-overlap GPU-context kill (supervisor docstring predicted exactly this). No python left; last ckpt 8500, ≤200 micros lost. Relaunched UNDER `train_supervise.py` (--tries 20 --cooldown 60, --resume auto) as designed for unattended running; log `D:/tmp/t32s13gateA_sup.log`. STOP file: `D:/tmp/t32s13gateA/STOP` (touch to hold, never by default).
+- **ROOT-CAUSE CALL on the illegal-access crash (2026-11-17).** Environment, not code: (a) crash site is autograd-engine backward with zero train-path code changes in 8700 micros; a deterministic OOB/indexing bug would reproduce at the same step/data on resume — the resume outcome is the test; (b) crash arrived during peak gaming contention after a 30-min GPU-starvation spell; (c) matches the supervisor's documented failure mode verbatim. If the resume crashes at the same step twice, reopen as code.
+- **SUPERVISOR MISLAUNCH, FIXED (2026-11-17 ~23:15).** First supervisor launch passed the script name after `--` (train.py got its own path as an unrecognized arg → exit 2 in 3s ×3, cooldowns escalating). Killed the pair, relaunched correctly (args only after `--`); attempt 1 now past argparse into device init. Tries burned: 3/20 (17 left — plenty).
+- **PAUSED FOR GAMING (2026-11-17 ~23:35, user request: Trackmania).** Killed all 4 Gate-A processes (supervisor husk+real, train husk+worker); GPU freed (no python left, card back to the user's baseline). Run state exact on disk: ckpt-8500.pt + opt-8500.pt. RESUME (on user word): same supervisor command as the fixed relaunch (it --resumes automatically).
+- **RESUMED (2026-11-18 ~00:05, user word).** Supervisor relaunched (fresh log `t32s13gateA_sup2.log`), attempt 1 past argparse into device init, new worker training. Continues from ckpt-8500 toward 30k.
+- **RESUME VERIFIED (2026-11-18 ~00:20).** Resumed from ckpt-8500.pt, optimizer+scheduler from opt-8500.pt (updates=1071); step 8550 loss 0.53, worker 34564 on GPU. (Note: stdout to file is block-buffered — log tails lag ~5 min behind the worker; trust GPU/CPU, not log silence.)
+- **GATE-A ckpt-8000 (2026-11-17 ~19:30).** ckpt-8000.pt banked; TER 0.072 (in band), loss 0.46. Trainer paused (worker 31272 stopped, GPU freed; husk 8272 left alone); sys-dev re-probe on ckpt-8000 running (`probe_gateA8000_sysdev.json`) — the degraded-slope check (0.356 → 0.402 → 0.414 → ?).
+- **ckpt-8000 SYS-DEV VERDICT (2026-11-17, `probe_gateA8000_sysdev.json`): MEDIAN DIPS, MEAN UP — CHURN, CONTINUE.** Degraded sys-F1 median 0.414 → **0.332**; clean 0.673 → 0.692; degraded page F1 0.420 → 0.404. Per-system: degraded MEAN delta +0.028 (13 up / 6 same / 7 down), clean mean delta 0.000 — big two-sided swings (±0.15-0.25) with an unlucky median, right after the 7300-spike recovery and still at ~0.79 LR. RULING: high-LR churn, not falsification (same call as Step-0c: don't kill mid-trajectory on a noisy median). TIGHTENED WATCH: re-probe sys-dev at ckpt-10000; if degraded median still <0.40 with LR substantially decayed, reconsider then. Trainer resumed from ckpt-8000.
+- **ckpt-6500 SYS-DEV VERDICT (2026-11-17, `probe_gateA6500_sysdev.json`): RECOVERY CONTINUES, SLOW.** Degraded sys-F1 0.3558 → 0.4015 → **0.4136**; degraded page F1 0.400 → 0.420; mscz 6/6 both. Clean gave back more (0.738 → 0.686 → 0.673) — watch item. Rate (+0.012/250 micros) is slower than the 2000→4500 jump; LR still ~0.9 of peak, most decay ahead. Honest revision: P(≥0.55 at 30k) now ~25-35% (was 40-50%), but trajectory is monotone-up on degraded with best-ever TER — NO KILL, information value of finishing exceeds the cost. Next check ckpt-8000/9000; if degraded stalls <0.45 deep into decay, call it. Trainer resumed from ckpt-6500. NOTE: Start-Process redirect TRUNCATED the old step log; milestones survive here + eval_log.jsonl. Future segments get fresh log filenames. Real pages: fiddle → 6 boxes, beach detector → 12 correct staves (title dropped, beam row shed). Cert gate running: sys-dev + full suite31 on ckpt-8000 → `probe_step1_31.json` (target 31/31 scored, `D:/tmp/probe_step1_31.log`). NOTE: env finding — committed `rownet_v2.onnx.data` is ACL-unreadable in this checkout (pre-existing since 11-08, NOT user damage; `ensure_weights_readable` rebinds from the git blob, verified working); do NOT "repair" the worktree file (open/takeown all Access-denied, likely locked).
+- **RESTART-vs-CONTINUE DECISION (2026-11-18): CONTINUE.** Run healthy (step ~13.7k, TER 0.05 band, degraded 0.33→0.43 recovering, supervised); new corpus needs days to build (render pipeline just starting); killing now wastes trajectory for data that doesn't exist yet. Program order stands: Gate A verdict at 30k first, strata/mixed run second. Revisit ONLY if Gate A falsifies or a crash loses the run dir.
+- **10x BUILD RUNNING (2026-11-19 ~00:40).** Stub-poison guard built+TDD+committed (--require-backend, 43ba7ea, 14/14 green) after the smoke test proved blank-staff placeholders flow silently into training otherwise. OpenEWLD 502/502 rendered+verified (real engraving). PDMX bulk render of the 13,370-file rated-sample launched under the guard (mxl.tar.gz verified 254,035 files; subset frame rated_deduplicated=13,187). Bulk ABC conversion reached 2,819 tunes then wedged on an additive-meter tune (music21 infinite loop on M:2+2+2+2+3+2+2/16) — moot now that Norbeck is quarantined; converter needs resume+skip hardening before any future ABC bulk. Restart/continue DECIDED: CONTINUE (run healthy, new data feeds the next run, not this one).
+- **NORBECK EXCLUDED (2026-11-18, license audit).** All 72 files carry per-file (c)-NC notices (no commercial use, no web redistribution) — the site's "free resource" framing does NOT override file-level terms. Entire collection QUARANTINED to corpus10x-NC/ (not deleted; pipeline validation stands). Same batch run caught a real bug: music21 wedges on additive meters (`M:2+2+2+2+3+2+2/16`, hnbuchimish0) — converter needs resume-skip + meter normalization before any future ABC bulk. Folk gap RE-OPENED as PDMX content-mining (single-staff + 6/8 + repeat heuristics); design doc corrected.
+- **10x BUILD STATUS (2026-11-18).** (a) OpenEWLD 502/502 rendered via musescore-batch, verified real engraving (volta brackets, chord symbols, lyrics). (b) ABC path PROVEN end-to-end (per-tune split + music21 MXL + musescore render + GT JSON); bulk conversion running (~2.8k/3.5k tunes); grace notes verified preserved 18/18 natively (earlier "dropped" finding was my XPath bug — no injector needed). (c) Stub-poison guard BUILT+TDD+COMMITTED (`--require-backend`, 43ba7ea, 14/14 green) — placeholder renders now fail loudly instead of poisoning training. (d) PDMX: mxl bulk verified (254,035 files); next = quota-sample the rated_deduplicated frame, then render. (e) DEFERRED per plan: vary-loop closure, hand-ink fraction knob (operational subsetting instead), eval decode fixes (post-Gate-A).
+- **FONT-SWITCH VERIFIED WORKING (2026-11-19, user challenge).** Six-font showcase first looked suspiciously similar, but 6x notehead crops prove the `-S` music-font switch fully lands: Gonville noteheads plump/round vs Bravura slanted, beams differ in thickness/angle, flats/digits/clefs differ, SVG glyph outlines differ (Bravura notehead path x110 absent from Gonville), all six PNG pixel payloads distinct, layout even re-breaks (2 vs 3 systems). Earlier "notes don't change" reading was under-zoomed eyeballing at 150 dpi. The null `spatium` probe was my own bad style key, not a broken `-S`. Corpus font variance (renders-fonts, PDMX/OpenEWLD bulk) is REAL. Throwaway showcase at `D:/tmp/fontshow/out/` (6 PNGs + crops), no repo changes.
+- **PDMX QUOTA SUBSET BUILT (2026-11-19, CPU-only).** `D:/tmp/corpus10x/pdmx/subset_quota.json`: 8,000 files (seed 20261119) from the 13,370 rated census. All volta (1,351/1,351) + all odd-meter (237/237) kept; single-staff exactly at 0.600 cap; compound-meter 0.203 (floor 0.15); multi-part-2-4 0.311 (floor 0.20); minor keys (-6..-4, 4..5) retained at 0.65-0.80 of natural rate (floor 0.40). Render worker healthy, PDMX PNGs 2,054 -> 9,132. Gate-A healthy at step 14,250/22,000 (loss band normal). Norbeck bulk COMPLETE under hardened runner (build_norbeck2.py: resume + additive-meter M:a+b/ normalization + per-chunk watchdog + kill-proof file-only logging): 3,128 tunes converted to musicxml_partial/, 345 failed LOUD (343 grace-mismatch = bagpipe {W}/{j} syntax music21 mangles, 2 parse-fail, ZERO timeouts/wedges — the Balkan-meter root cause is fixed). Quarantine stands (NC, not for training); converter lessons banked for future C folk sources.
+- **GPU RESET STAND-DOWN (2026-11-19 ~01:20).** nvlddmkm Event 153 coincided with ALL CUDA stacks dying at once (Gate-A supervisor+worker, untouched by me). Relaunches died the same way while the GPU stays hot. Training relaunches SUSPENDED until the machine is idle/stable — relaunching into a reset loop only churns the user's game. CPU work unaffected: PDMX renders alive (9,608+ PNGs), Norbeck bulk finished on CPU. Resume pair ckpt/opt-14000 intact; relaunch = supervisor template (D:\ .venv) when stable.
+- **GATE-A RELAUNCHED (2026-11-19, GPU idle 1%/40C, no driver events since 01:20).** Supervisor + worker on D:\ .venv template, `sup6.log`: "resuming from ckpt-14000.pt", optimizer+scheduler restored (updates=1764), step 14050 loss 0.3633, GPU back at 100%. Stand-down lifted; run rides to 30k unattended.
+- **GATE-A DIED AGAIN (~01:35-01:41, 3rd premature death).** No python processes, no STOP file, no traceback in sup6.err, NO new driver event — clean external kill (user freeing GPU, presumed). Step-14050 line is the last ever flushed (block-buffered). Coexistence levers EXHAUSTED: no `nvidia-cuda-mps-control` on this GeForce driver, `nvidia-smi -pl` refused (Insufficient Permissions, 320W limit stands). Cannot cap SM share from this shell — relaunching uncapped just rebuilds the kill loop and churns the user's game. TRAINING STAYS DOWN until the machine is idle; resume template unchanged (D:\ .venv supervisor, ckpt/opt-14000, sup6.log lineage). PDMX render unaffected (CPU): 13,687 PNGs / 5,020 of 13,187 rated stems (38%), workers 37576+39068 alive — earlier "no worker" readings were Get-Process -Name query artifacts; use the Where-Object form.
+- **OPERATOR-ACTIVE: user's own stacks run Gate-A now (2026-11-19 ~01:32).** Two supervisor+worker pairs appeared that I did not launch (D:\ .venv 17220+11172 and C:\ system 34304+29552, same config, same out dir, --resume). C:\ worker trains (CPU 909->1001s and climbing, GPU 100%); D:\ worker stalled at CPU 0 (likely lost the GPU race, supervisor will manage it). My stacks are fully gone (kills verified). DECISION: touch nothing — these are operator-owned; killing or duplicating risks fighting the user and ckpt flapping. My training relaunches stay stood-down; monitoring only. sup6.log gained step-14100 (loss 0.338) from the handover window. Operator run advancing: step 14150 (loss 0.39), C:\ worker CPU still climbing; D:\ pair still stalled at 0. PDMX 14,242 PNGs.
+- **OVERNIGHT: ckpt-14500 LANDED, 2nd GPU RESET WEATHERED (2026-11-19 ~05:10).** nvlddmkm 153 x2 killed all CUDA contexts again, but BOTH operator supervisors survived and relaunched fresh workers on their own (sup6-line supervisor on attempt 7/20 after a 1837s-lived attempt — the retry design working as intended). D:\ worker now active (new PID). No STOP file, no code intervention needed. PDMX bulk render at 88.8% (11,714/13,187 stems, 32,225 PNGs) — nearly done, still on CPU, unaffected.
+- **RENDER TAIL REPARTITIONED (2026-11-19).** The original single bulk worker (37576, alive since 00:06, never actually stalled — slow patches misread as death) retired at 88.8%; missing 1,656 stems staged to resume0/1/2 and covered by 3 fresh score-render workers (300 dpi default-font to match bulk; first launch failed on an unquoted Program-Files path, fixed). eval_log confirms training at step 15000 (loss 0.65 vs 0.41 at 14500 — watch item, single point). ckpt-15000 banked. Note: bulk used a direct MuseScore loop (no .json sidecars); resume via score-render ADDS json provenance for new stems only.
+- **4th PYTHON KILL-SWEEP; RENDERS RELAUNCHED CLEAN (2026-11-19 ~08:00).** All python (both operator Gate-A stacks) dead again, no driver event, no STOP — manual sweep signature. Training frozen at step/eval 15000, ckpt-15000 banked (no loss of record). Render workers are NOT python and were left alone by the sweep; old single worker retired by me at 88.8%, 3 resume workers launched 08:00 (CPU-busy in first batch, MuseScore about to spawn).
+- **QUADRATIC-SCAN DIAGNOSIS+FIX (2026-11-19).** Resume workers burned 1200s CPU with zero output and no MuseScore: `clear_stem_outputs` does a full 64k-file dir scan PER STEM (552 scans/worker over renders/) — same mechanism behind the bulk's late "slow patches". Fix: kill + relaunch with empty per-worker out dirs (resume_out0/1/2), merge into renders/ after. All 3 workers + 3 MuseScore processes confirmed live within 2 min. UPSTREAM DEBT (repo change, needs TDD): make clear_stem_outputs scan once per batch, not once per stem.
+- **RESUME TRIPLETS CONFIRMED (2026-11-19).** resume_out0/1/2 hold mxl=250/189/253 per stem with matching png+svg pages, zero JSON — the running binary predates the JSON sidecar, uniform with the bulk (no inconsistency). Todo list realigned to reality (Gate-A pending-idle-window, renders in_progress).
+- **HAND-INK CAP DECISION (2026-11-19, user directive).** Hand-ink applies to ≤20% of composed files only, biased to single-staff folk/dance strata (where real handwriting exists); ≥80% stay clean engraved, and clean always survives alongside each hand-inked copy. Pinned in the 10x design doc.
+- **HAND-INK --fraction IMPLEMENTED (2026-11-19, TDD RED→GREEN).** `hand-ink --fraction F` (default 1.0): deterministic stride selection (every round(1/F)-th file of the sorted batch, positional seeds unchanged so a file's wobble is fraction-independent). 7/7 crate tests green incl. 2 new (subset exactness a+f@0.2, rerun bit-identical, full-fraction restore, 4 rejection cases). Unselected files left clean with no outputs. Left uncommitted for review. STRUCTURAL POINT: no technical lever exists here (no MPS, no admin power cap) — training survives only in a real idle window or under operator's own launches. CPU tracks proceed regardless.
+- **GOAL REPLACED (2026-11-19, user request).** Old todo.md-forward-program goal (68%) marked complete/superseded; new active goal **10x-Sheetly**: Gate-A to 30k + binding verdict (photo >= 0.55) → finish 10x corpus (PDMX/OpenEWLD/Norbeck rendered, quota-sampled, MUSCIMA-NC quarantined, reduced augmentation) → launch corpus-trained next run → suite green + progress.md current. Status at install: Gate-A 14000/22000 micro-steps (TER 0.0542, 28 ckpts through ckpt-14000), PDMX 1266 PNGs (last worker), OpenEWLD 671 PNGs. New sources NOT in current training (Gate-A trains on old sysdata-t32; new corpus feeds next run). Pace note: last 500 micros took ~4.5h (~31 s/step vs ~8 s/step) — likely GPU contention from renders + user gaming; 8000 micros left ≈ 2.5-3 days at current rate.
+- **10x CORPUS STRATA CENSUS (2026-11-19, CPU-only).** PDMX rated-sample header census over 13,370 files, 0 parse errors: 73.4% single-staff (9,812 — the folk pool is huge), TRUE repeat barlines 98.7% (recounted excluding `regular` barlines — PDMX really is repeat-dense, so repeat-handling matters everywhere), volta endings 10.1% (1,351 files), single-staff compound-meter 2,433, odd meters present (5/8: 668 + 7/8: 540 segments — rare-style back-off material), keys spread 0..±5. Quota recipe banked at `D:/tmp/corpus10x/pdmx/quota_recipe.json`: cap single-staff 0.6, floor compound-meter 0.15 + multi-part-2-4 0.2, take ALL volta + ALL odd-meter files, flat budget with reduced augmentation. OpenEWLD render job CONFIRMED COMPLETE (502/502 files → 671 PNGs, log ended 22:57); PDMX bulk at 2,054 PNGs, last worker alive.

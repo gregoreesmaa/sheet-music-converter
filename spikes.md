@@ -257,6 +257,18 @@ queue is ordered by P(success) × goal-impact, cost as tiebreak:
   early layers); (c) cross-attention (x,y) coordinate supervision
   vs engraver symboxes. PASS: photo F1 +0.10 over ckpt-100000.
   Weeks of GPU; the main event.
+  **S13 verdict FAIL at bar (2026-11-15, gate
+  `probe_report_hybrid_t32s13_20000.json`, identical manifest/decode/
+  quarantine to S10): suite31 strict photo F1 0.0325 vs S10 0.356
+  (bar ≥0.456 missed by 0.42); photo_mod 0.0941, clean 0.0401,
+  fixes 304, gate2_pass=False. Cause is step budget, NOT the
+  bundle: executed 20000 steps = 2500 updates (bs1/acc8 matched
+  S10's fine-tune update count, 1/10th of the 100k-step plan) from
+  scratch, and at matched data volume the bundle learns NORMALLY
+  (degraded_page_f1 0.061 vs v2b-2500's 0.071; loss 5.71→2.39,
+  aux 0.70→0.37, TER 0.88→0.57, EOS learned). Verdict on the
+  bundle itself is UNPROVEN either way — needs phase 2
+  (→100k steps via --init-from) for a fair test.**
 - **S16 Real print-and-shoot pairs** (new 2026-11-13, agy):
   print 200–500 corpus pages, photograph with 2–3 phones under
   desk lighting, auto-align via homography+TPS. Even 5% real
@@ -275,7 +287,9 @@ queue is ordered by P(success) × goal-impact, cost as tiebreak:
   degraded sys-F1 −0.035. The simulator faithfully reproduces
   photometrics but not the sensor/lens statistics that matter:
   only REAL captures can test the spike now. Real-capture arm
-  (one phone hour) stays open; otherwise S13 runs synthetic-only.**
+  (one phone hour) stays open; otherwise S13 runs synthetic-only.
+  **S16 marked DROP entirely 2026-11-14 per user decision (no real
+  captures will be taken). S13 proceeds synthetic-only.**
 - **S14 Trunk capacity swap** (new 2026-11-13): ConvNeXt-Tiny is
   small for photo blur; swap Base (or frozen SigLIP-2 + finetune
   per the NCM consult) with the same decoder, retrain. PASS:
