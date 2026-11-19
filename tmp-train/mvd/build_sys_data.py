@@ -396,15 +396,68 @@ def group_page(staves, space, spans, staves_per_part, active):
 
 # ---------------------------------------------------------------- systems
 
-def emit_system(score_stem, page, sys_idx, span, chunk, space, xml_path, img_w, img_h, out_dir, png_path):
-    """Crop the system strip and emit its bekern target. Returns token count
-    or None when any gate (bekern error, decode error, token range) trips."""
-    from PIL import Image
-    sys_stem = '%s-%d-s%d' % (score_stem, page, sys_idx)
+# Glyph classes that span systems by design (sliced at crop time; the
+# measure decoder re-anchors bars). They never drag the crop.
+_NON_DRAG_CLASSES = ('BarLine', 'Bracket')
+
+
+def crop_box_for_system(chunk, space, glyphs, ty1, ty2, cap_up, cap_dn, img_w, img_h):
+    """Glyph-aware system crop box (strip-clip fix, audit-verified).
+
+    Base = staff bounds +- PAD_H/V_SPACES, clamped to the image. The box
+    then expands to cover attributed glyph extents (x-overlapping, center
+    in [ty1, ty2)), excluding BarLine/Bracket -- but only along paths free
+    of neighbor content (cap_up/cap_dn, None = open) and never contracting
+    the base box. Returns (x1, y1, x2, y2) floats.
+    """
     x1 = max(0.0, min(s['x1'] for s in chunk) - PAD_H_SPACES * space)
     y1 = max(0.0, min(s['y1'] for s in chunk) - PAD_V_SPACES * space)
     x2 = min(float(img_w), max(s['x2'] for s in chunk) + PAD_H_SPACES * space)
     y2 = min(float(img_h), max(s['y2'] for s in chunk) + PAD_V_SPACES * space)
+    own = [g for g in (glyphs or [])
+           if g['bbox'][2] >= x1 and g['bbox'][0] <= x2
+           and ty1 <= (g['bbox'][1] + g['bbox'][3]) / 2 < ty2
+           and g.get('class', g.get('cls', '?')) not in _NON_DRAG_CLASSES]
+    if own:
+        m1 = min(g['bbox'][1] for g in own)
+        m2 = max(g['bbox'][3] for g in own)
+        if m1 >= (cap_up if cap_up is not None else float('-inf')):
+            y1 = min(y1, m1)
+        if m2 <= (cap_dn if cap_dn is not None else float('inf')):
+            y2 = max(y2, m2)
+    return (x1, y1, x2, y2)
+
+
+def load_symbox_glyphs(box_path, img_w, img_h):
+    """Return symbox glyphs as {'bbox': [x1,y1,x2,y2], 'class': ...} in PNG px."""
+    with open(box_path) as f:
+        d = json.load(f)
+    sx, sy = 1.0, 1.0
+    pw, ph = d.get('png_size', [img_w, img_h])
+    if abs(pw - img_w) > 1 or abs(ph - img_h) > 1:
+        sx, sy = img_w / pw, img_h / ph
+    out = []
+    for g in d.get('glyphs', []):
+        x1, y1, x2, y2 = g['bbox']
+        out.append({'bbox': [x1 * sx, y1 * sy, x2 * sx, y2 * sy],
+                    'class': g.get('class', g.get('cls', '?'))})
+    return out
+
+
+def emit_system(score_stem, page, sys_idx, span, chunk, space, xml_path, img_w, img_h, out_dir, png_path,
+                 glyphs=None, ty1=None, ty2=None, cap_up=None, cap_dn=None):
+    """Crop the system strip and emit its bekern target. Returns token count
+    or None when any gate (bekern error, decode error, token range) trips."""
+    from PIL import Image
+    sys_stem = '%s-%d-s%d' % (score_stem, page, sys_idx)
+    if ty1 is None or ty2 is None:
+        x1 = max(0.0, min(s['x1'] for s in chunk) - PAD_H_SPACES * space)
+        y1 = max(0.0, min(s['y1'] for s in chunk) - PAD_V_SPACES * space)
+        x2 = min(float(img_w), max(s['x2'] for s in chunk) + PAD_H_SPACES * space)
+        y2 = min(float(img_h), max(s['y2'] for s in chunk) + PAD_V_SPACES * space)
+    else:
+        x1, y1, x2, y2 = crop_box_for_system(chunk, space, glyphs, ty1, ty2,
+                                             cap_up, cap_dn, img_w, img_h)
     crop_path = os.path.join(out_dir, sys_stem + '.png')
     txt_path = os.path.join(out_dir, sys_stem + '-bekern.txt')
 
@@ -476,9 +529,14 @@ def process_page(score_stem, page, png_path, spans, staves_per_part, active, arg
     with Image.open(png_path) as img:
         img_w, img_h = img.size
     box_path = os.path.join(args.symbox, score_stem, '%s-%d-boxes.json' % (score_stem, page))
+    page_glyphs = []
     try:
         if os.path.exists(box_path):
             staves, space = load_symbox_staves(box_path, img_w, img_h)
+            try:
+                page_glyphs = load_symbox_glyphs(box_path, img_w, img_h)
+            except (OSError, ValueError, KeyError):
+                page_glyphs = []
         else:
             staves, space = neural_detect_staves(png_path)
     except (OSError, ValueError, KeyError) as e:
@@ -488,8 +546,29 @@ def process_page(score_stem, page, png_path, spans, staves_per_part, active, arg
     if groups is None:
         return [], True
     xml_path = os.path.join(args.renders, score_stem + '.musicxml')
-    jobs = [(score_stem, page, i, span, chunk, space, xml_path, img_w, img_h, out_dir, png_path)
-            for i, (span, chunk) in enumerate(zip(spans, groups))]
+    n = len(groups)
+    bounds = []
+    for i, chunk in enumerate(groups):
+        ty1 = float('-inf') if i == 0 else (groups[i - 1][-1]['y2'] + chunk[0]['y1']) / 2
+        ty2 = float('inf') if i == n - 1 else (chunk[-1]['y2'] + groups[i + 1][0]['y1']) / 2
+        if page_glyphs:
+            x1b = min(s['x1'] for s in chunk) - PAD_H_SPACES * space
+            x2b = max(s['x2'] for s in chunk) + PAD_H_SPACES * space
+            prev = [g for g in page_glyphs
+                    if g['bbox'][2] >= x1b and g['bbox'][0] <= x2b
+                    and (g['bbox'][1] + g['bbox'][3]) / 2 < ty1] if i > 0 else []
+            nxt = [g for g in page_glyphs
+                   if g['bbox'][2] >= x1b and g['bbox'][0] <= x2b
+                   and (g['bbox'][1] + g['bbox'][3]) / 2 >= ty2] if i < n - 1 else []
+            cap_up = max([groups[i - 1][-1]['y2']] + [g['bbox'][3] for g in prev]) if i > 0 else None
+            cap_dn = min([groups[i + 1][0]['y1']] + [g['bbox'][1] for g in nxt]) if i < n - 1 else None
+        else:
+            cap_up = cap_dn = None
+        bounds.append((ty1, ty2, cap_up, cap_dn))
+    jobs = [(score_stem, page, i, span, chunk, space, xml_path, img_w, img_h, out_dir, png_path,
+             page_glyphs, ty1, ty2, cap_up, cap_dn)
+            for i, ((span, chunk), (ty1, ty2, cap_up, cap_dn))
+            in enumerate(zip(zip(spans, groups), bounds))]
     return jobs, False
 
 

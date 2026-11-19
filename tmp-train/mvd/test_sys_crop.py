@@ -1,0 +1,74 @@
+"""Unit tests for glyph-aware system-strip cropping (strip-clip fix).
+
+Uses real pilot numbers (PDMX quota stem, staff_space 20.0, page 2481x3507):
+a Tempo mark above the staff, a Lyrics line below it, and a spanning
+BarLine must not drag the crop; neighbor content blocks expansion without
+ever contracting the base pad box.
+
+Run: ``.\\.venv\\Scripts\\python.exe -m unittest tmp-train/mvd/test_sys_crop.py -v``
+"""
+
+import sys
+import unittest
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+import build_sys_data as B
+
+SP = 20.0
+CHUNK = [{'x1': 800.0, 'y1': 470.0, 'x2': 2360.0, 'y2': 550.0}]
+IMG_W, IMG_H = 2481, 3507
+TY1 = float('-inf')
+TY2 = (550.0 + 726.0) / 2  # mid-gap to next staff top
+NEXT_TOP = 726.0
+
+TEMPO = {'bbox': [995.0, 405.0, 1017.0, 458.0], 'class': 'Tempo'}
+LYRICS = {'bbox': [828.0, 616.0, 1339.0, 658.0], 'class': 'Lyrics'}
+BARLINE = {'bbox': [799.0, 466.0, 803.0, 728.0], 'class': 'BarLine'}
+NEIGHBOR_ACC = {'bbox': [1495.0, 699.0, 1509.0, 753.0], 'class': 'Accidental'}
+
+
+def crop(glyphs, cap_up=None, cap_dn=699.0):
+    return B.crop_box_for_system(CHUNK, SP, glyphs, TY1, TY2,
+                                 cap_up, cap_dn, IMG_W, IMG_H)
+
+
+class TestGlyphAwareCrop(unittest.TestCase):
+    def test_expands_to_tempo_and_lyrics(self):
+        self.assertEqual(crop([TEMPO, LYRICS, BARLINE, NEIGHBOR_ACC]),
+                         (770.0, 405.0, 2390.0, 658.0))
+
+    def test_spanning_barline_does_not_drag(self):
+        self.assertEqual(crop([BARLINE]), (770.0, 420.0, 2390.0, 600.0))
+
+    def test_neighbor_content_blocks_expansion_without_contraction(self):
+        low_neighbor = {'bbox': [1495.0, 650.0, 1509.0, 704.0],
+                        'class': 'Accidental'}
+        # Lyrics bottom (658) exceeds the free-down-to cap (650): the
+        # expansion is refused AND the base box is kept, never shrunk.
+        self.assertEqual(crop([TEMPO, LYRICS, BARLINE, low_neighbor],
+                              cap_dn=650.0),
+                         (770.0, 405.0, 2390.0, 600.0))
+
+    def test_prev_content_blocks_upward_expansion_without_contraction(self):
+        prev_hanging = {'bbox': [900.0, 380.0, 1000.0, 430.0],
+                        'class': 'Lyrics'}
+        self.assertEqual(crop([TEMPO, LYRICS, BARLINE, prev_hanging],
+                              cap_up=430.0),
+                         (770.0, 420.0, 2390.0, 658.0))
+
+    def test_glyphs_inside_base_change_nothing(self):
+        note = {'bbox': [1200.0, 500.0, 1230.0, 530.0], 'class': 'NoteBlack'}
+        self.assertEqual(crop([note]), (770.0, 420.0, 2390.0, 600.0))
+
+    def test_clamps_to_image(self):
+        edge = [{'x1': 2400.0, 'y1': 470.0, 'x2': 2470.0, 'y2': 550.0}]
+        self.assertEqual(
+            B.crop_box_for_system(edge, SP, [], TY1, TY2, None, None,
+                                  IMG_W, IMG_H),
+            (2370.0, 420.0, IMG_W, 600.0))
+
+
+if __name__ == '__main__':
+    unittest.main()
