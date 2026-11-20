@@ -526,11 +526,11 @@ def page_pngs(renders_dir, score_stem):
 def process_page(score_stem, page, png_path, spans, staves_per_part, active, args, out_dir):
     """Return (jobs, skipped) where jobs are emit_system arg tuples."""
     from PIL import Image
-    with Image.open(png_path) as img:
-        img_w, img_h = img.size
     box_path = os.path.join(args.symbox, score_stem, '%s-%d-boxes.json' % (score_stem, page))
     page_glyphs = []
     try:
+        with Image.open(png_path) as img:
+            img_w, img_h = img.size
         if os.path.exists(box_path):
             staves, space = load_symbox_staves(box_path, img_w, img_h)
             try:

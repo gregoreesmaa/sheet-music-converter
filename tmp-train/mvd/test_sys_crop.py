@@ -8,6 +8,7 @@ ever contracting the base pad box.
 Run: ``.\\.venv\\Scripts\\python.exe -m unittest tmp-train/mvd/test_sys_crop.py -v``
 """
 
+import os
 import sys
 import unittest
 from pathlib import Path
@@ -68,6 +69,32 @@ class TestGlyphAwareCrop(unittest.TestCase):
             B.crop_box_for_system(edge, SP, [], TY1, TY2, None, None,
                                   IMG_W, IMG_H),
             (2370.0, 420.0, IMG_W, 600.0))
+
+
+class TestCorruptPageSkip(unittest.TestCase):
+    """A corrupt render PNG must skip its page, never kill the bulk build
+    (quota bulk died at 6995/8000 scores on UnidentifiedImageError)."""
+
+    def test_corrupt_png_returns_skipped_not_raise(self):
+        import json
+        import tempfile
+        import types
+        tmp = tempfile.mkdtemp()
+        png_path = os.path.join(tmp, 't-1.png')
+        with open(png_path, 'wb') as f:
+            f.write(b'\x89PNG\r\n\x1a\ntruncated-garbage')
+        box_path = os.path.join(tmp, 't-1-boxes.json')
+        with open(box_path, 'w') as f:
+            json.dump({'png_size': [2481, 3507],
+                       'staves': [{'bbox': [800.0, 470.0, 2360.0, 550.0],
+                                   'lines': [470.0, 490.0, 510.0, 530.0, 550.0]}],
+                       'glyphs': []}, f)
+        args = types.SimpleNamespace(renders=tmp, symbox=tmp)
+        spans = [{'page': 1, 'start_measure': 1, 'end_measure': 4}]
+        jobs, skipped = B.process_page('t', 1, png_path, spans, [1],
+                                       [[True, True, True, True]], args, tmp)
+        self.assertTrue(skipped)
+        self.assertEqual(jobs, [])
 
 
 if __name__ == '__main__':
