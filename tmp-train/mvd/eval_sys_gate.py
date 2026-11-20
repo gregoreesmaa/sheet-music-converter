@@ -597,6 +597,42 @@ def load_geometry_index(jsonl_path):
     return index
 
 
+def _valid_fallback_staves(lines5):
+    """True iff live-detected staff lines are geometrically sane.
+
+    Fallback policy (parity evidence 2026-11-21, D:/tmp/parity_diag.json):
+    the blind detector with a wrong staff count returns non-monotonic
+    garbage (e.g. S=1 rows [286.2, 675.3, 241.7, 253.3, 254.5] on a
+    true-S=3 degraded strip). Rectifying against that scores a silent
+    0.0, so invalid curves must route to legacy / tagged no-geometry
+    instead of a fallback repair decode.
+    """
+    try:
+        staves = list(lines5)
+    except TypeError:
+        return False
+    if not staves:
+        return False
+    for staff in staves:
+        try:
+            lines = list(staff)
+        except TypeError:
+            return False
+        if len(lines) != 5:
+            return False
+        rows = []
+        for ln in lines:
+            try:
+                rows.append(float(np.median(np.asarray(ln, dtype=np.float64))))
+            except (TypeError, ValueError):
+                return False
+        if any(r != r or r in (float('inf'), float('-inf')) for r in rows):
+            return False
+        if any(b <= a for a, b in zip(rows, rows[1:])):
+            return False
+    return True
+
+
 def rect_staves_for(img_path, row):
     """Staff geometry for one strip: cached table curves or RowNet fallback.
 
@@ -614,6 +650,8 @@ def rect_staves_for(img_path, row):
                 pass
     try:
         _S, lines5, _sp, _src = bhc.clean_lines(str(img_path))
+        if not _valid_fallback_staves(lines5):
+            return None, 'legacy'
         return lines5, 'rownet-fallback'
     except ValueError:
         return None, 'legacy'

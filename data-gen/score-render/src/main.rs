@@ -348,7 +348,34 @@ fn job_file_json(entries: &[(String, String, String, String)]) -> String {
 /// Without this, overwritten pages keep their path, look pre-existing, and
 /// the unit wrongly falls back to stub.
 fn clear_stem_outputs(out_dir: &Path, stem: &str) {
-    let dash = format!("{stem}-");
+    clear_stems_outputs(out_dir, &[stem]);
+}
+
+/// Remove previous outputs for a whole batch of stems with a SINGLE
+/// directory scan. The old per-stem loop re-read a 64k-file output
+/// directory once per stem (quadratic); this keeps the exact per-stem
+/// match rules (`{stem}-` dash prefix, so `ds0001` never matches
+/// `ds00010-1.png`) while scanning once.
+fn clear_stems_outputs(out_dir: &Path, stems: &[&str]) {
+    if stems.is_empty() {
+        return;
+    }
+    let dashes: Vec<String> = stems.iter().map(|s| format!("{s}-")).collect();
+    // Index of the stem owning a file name, if any.
+    let owner = |n: &str| -> Option<usize> {
+        for (i, stem) in stems.iter().enumerate() {
+            if n == &format!("{stem}.png")
+                || (n.starts_with(&dashes[i]) && n.ends_with(".png"))
+                || n == &format!("{stem}.svg")
+                || (n.starts_with(&dashes[i]) && n.ends_with(".svg"))
+                || n == &format!("{stem}.musicxml")
+                || n == &format!("{stem}.json")
+            {
+                return Some(i);
+            }
+        }
+        None
+    };
     let rd = match fs::read_dir(out_dir) {
         Ok(r) => r,
         Err(_) => return,
@@ -361,13 +388,7 @@ fn clear_stem_outputs(out_dir: &Path, stem: &str) {
         let Some(n) = p.file_name().and_then(|s| s.to_str()) else {
             continue;
         };
-        let stale = n == format!("{stem}.png")
-            || (n.starts_with(&dash) && n.ends_with(".png"))
-            || n == format!("{stem}.svg")
-            || (n.starts_with(&dash) && n.ends_with(".svg"))
-            || n == format!("{stem}.musicxml")
-            || n == format!("{stem}.json");
-        if stale {
+        if owner(n).is_some() {
             let _ = fs::remove_file(&p);
         }
     }
@@ -408,8 +429,9 @@ fn render_batch_musescore(
     let snapshot = |d: &Path| -> Vec<PathBuf> {
         fs::read_dir(d).map(|rd| rd.filter_map(|e| e.ok().map(|e| e.path())).collect()).unwrap_or_default()
     };
-    for (job, _) in units {
-        clear_stem_outputs(&abs_out, &job.stem);
+    {
+        let stems: Vec<&str> = units.iter().map(|(job, _)| job.stem.as_str()).collect();
+        clear_stems_outputs(&abs_out, &stems);
     }
     let before = snapshot(&abs_out);
     // Isolated TEMP/TMP defeats the single-instance socket: parallel
@@ -1644,6 +1666,29 @@ mod tests {
     fn slug_strips_spaces_and_punctuation() {
         assert_eq!(slug("Bravura Text"), "BravuraText");
         assert_eq!(slug("MuseJazz"), "MuseJazz");
+    }
+
+    #[test]
+    fn clear_stems_outputs_batch_removes_only_listed_stems() {
+        // Batch path must clear every listed stem with a SINGLE directory
+        // scan (the old loop called clear_stem_outputs once per stem, i.e.
+        // one full 64k-file read_dir per stem). Functional pin: batch result
+        // equals repeated single-stem clears, including the ds00010 guard.
+        let dir = std::env::temp_dir().join(format!("score-render-test-batch-{}", std::process::id()));
+        let _ = fs::create_dir_all(&dir);
+        for n in ["ds0001.png", "ds0001-1.png", "ds0001.json", "ds0002.png", "ds0002-3.svg", "ds0002.musicxml", "ds00010-1.png", "other-1.png"] {
+            fs::write(dir.join(n), b"x").unwrap();
+        }
+        clear_stems_outputs(&dir, &["ds0001", "ds0002"]);
+        assert!(!dir.join("ds0001.png").exists());
+        assert!(!dir.join("ds0001-1.png").exists());
+        assert!(!dir.join("ds0001.json").exists());
+        assert!(!dir.join("ds0002.png").exists());
+        assert!(!dir.join("ds0002-3.svg").exists());
+        assert!(!dir.join("ds0002.musicxml").exists());
+        assert!(dir.join("ds00010-1.png").exists());
+        assert!(dir.join("other-1.png").exists());
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
