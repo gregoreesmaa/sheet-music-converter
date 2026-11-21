@@ -8,6 +8,7 @@ ever contracting the base pad box.
 Run: ``.\\.venv\\Scripts\\python.exe -m unittest tmp-train/mvd/test_sys_crop.py -v``
 """
 
+import json
 import os
 import sys
 import unittest
@@ -111,6 +112,12 @@ class TestCorruptPageSkip(unittest.TestCase):
         finally:
             B.crop_box_for_system = orig
         self.assertIsNone(n)
+        # The silent cull must become loud: one jsonl row names the system.
+        with open(os.path.join(tmp, 'emit_failures.jsonl')) as f:
+            rows = [json.loads(ln) for ln in f if ln.strip()]
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]['system'], 't-1-s0')
+        self.assertIn('reason', rows[0])
 
     def test_corrupt_png_returns_skipped_not_raise(self):
         import json

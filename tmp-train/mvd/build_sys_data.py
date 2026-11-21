@@ -34,6 +34,7 @@ import statistics
 import subprocess
 import sys
 import tempfile
+import threading
 import xml.etree.ElementTree as ET
 
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -444,6 +445,24 @@ def load_symbox_glyphs(box_path, img_w, img_h):
     return out
 
 
+_EMIT_FAIL_LOCK = threading.Lock()
+
+
+def _log_emit_fail(out_dir, sys_stem, reason):
+    """Append one loud row per culled strip (S2 zero-silent-drops gate).
+
+    Best-effort: logging must never break the build it instruments.
+    """
+    try:
+        with _EMIT_FAIL_LOCK:
+            with open(os.path.join(out_dir, 'emit_failures.jsonl'), 'a',
+                      encoding='utf-8') as f:
+                f.write(json.dumps({'system': sys_stem,
+                                    'reason': reason[:200]}) + '\n')
+    except OSError:
+        pass
+
+
 def emit_system(score_stem, page, sys_idx, span, chunk, space, xml_path, img_w, img_h, out_dir, png_path,
                  glyphs=None, ty1=None, ty2=None, cap_up=None, cap_dn=None):
     """Crop the system strip and emit its bekern target. Returns token count
@@ -461,10 +480,11 @@ def emit_system(score_stem, page, sys_idx, span, chunk, space, xml_path, img_w, 
     crop_path = os.path.join(out_dir, sys_stem + '.png')
     txt_path = os.path.join(out_dir, sys_stem + '-bekern.txt')
 
-    def fail():
+    def fail(reason):
         for p in (crop_path, txt_path):
             if os.path.exists(p):
                 os.remove(p)
+        _log_emit_fail(out_dir, sys_stem, reason)
         return None
 
     try:
@@ -475,20 +495,20 @@ def emit_system(score_stem, page, sys_idx, span, chunk, space, xml_path, img_w, 
                             '--out', out_dir, '--stem', sys_stem],
                            capture_output=True, text=True, cwd=REPO_ROOT)
         if r.returncode != 0 or not os.path.exists(txt_path):
-            return fail()
+            return fail('bekern-Q:' + (r.stderr or r.stdout or '')[-120:])
         with open(txt_path) as f:
             tokens = f.read().split()
         if not (MIN_TOKENS <= len(tokens) <= MAX_TOKENS):
-            return fail()
+            return fail('tokens-%d' % len(tokens))
         with tempfile.TemporaryDirectory() as tmp:
             r2 = subprocess.run([ASER, 'bekern-decode', '--input', txt_path,
                                  '--out', os.path.join(tmp, 'dec.json')],
                                 capture_output=True, text=True, cwd=REPO_ROOT)
             if r2.returncode != 0:
-                return fail()
+                return fail('decode:' + (r2.stderr or r2.stdout or '')[-120:])
         return len(tokens)
-    except (OSError, ValueError, Image.DecompressionBombError):
-        return fail()
+    except (OSError, ValueError, Image.DecompressionBombError) as e:
+        return fail('%s:%s' % (type(e).__name__, str(e)[:120]))
 
 
 def degrade_clean_crops(out_dir):
