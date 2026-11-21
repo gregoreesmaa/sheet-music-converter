@@ -26,6 +26,57 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import data  # noqa: E402
 import eval_sys_gate as esg  # noqa: E402
 
+REPO_ROOT = Path(__file__).resolve().parent.parent.parent
+ASER_EXE = (REPO_ROOT / 'converter' / 'assembly-serialize' / 'target'
+            / 'release' / 'assembly-serialize.exe')
+EHARNESS_EXE = (REPO_ROOT / 'converter' / 'eval-harness' / 'target'
+                / 'release' / 'eval-harness.exe')
+SYS_DEV = (REPO_ROOT / 'data-gen' / 'score-corpus' / 'gate20' / 'sys-dev')
+
+
+class TestNotationWiring(unittest.TestCase):
+    """Page-level notation scoring rides alongside strict-F1, fail-soft."""
+
+    def test_notation_xmls_failsoft_on_missing_binaries(self):
+        with tempfile.TemporaryDirectory() as d:
+            out = esg.score_notation_xmls(
+                Path(d) / 'ref.xml', Path(d) / 'hyp.xml', Path(d),
+                's', Path(d) / 'no-strict.exe')
+            self.assertEqual(out['notation_f1'], 0.0)
+            self.assertTrue(out['notation_zeroed'])
+            self.assertIn('notation-f1-', out['notation_zero_reason'])
+
+    def test_notation_bekerns_identical_scores_one(self):
+        for exe in (ASER_EXE, EHARNESS_EXE):
+            if not exe.exists():
+                self.skipTest('release binary missing: %s' % exe)
+        ref = SYS_DEV / 'refs' / 'ds0091-3-s0-bekern.txt'
+        if not ref.exists():
+            self.skipTest('sys-dev fixture missing')
+        with tempfile.TemporaryDirectory() as d:
+            out = esg.score_notation_bekerns(
+                ref, ref, Path(d), 'idem', ASER_EXE, EHARNESS_EXE)
+            self.assertFalse(out.get('notation_zeroed'), out)
+            self.assertEqual(out['notation_f1'], 1.0)
+            self.assertEqual(out['notation_drift'], 1.0)
+            for k in ('notation_spell', 'notation_staff',
+                      'notation_voice', 'notation_measure'):
+                self.assertIn(k, out)
+
+    def test_notation_bekerns_different_scores_below_one(self):
+        for exe in (ASER_EXE, EHARNESS_EXE):
+            if not exe.exists():
+                self.skipTest('release binary missing: %s' % exe)
+        ra = SYS_DEV / 'refs' / 'ds0091-3-s0-bekern.txt'
+        rb = SYS_DEV / 'refs' / 'ds0091-3-s1-bekern.txt'
+        if not (ra.exists() and rb.exists()):
+            self.skipTest('sys-dev fixture missing')
+        with tempfile.TemporaryDirectory() as d:
+            out = esg.score_notation_bekerns(
+                ra, rb, Path(d), 'diff', ASER_EXE, EHARNESS_EXE)
+            self.assertFalse(out.get('notation_zeroed'), out)
+            self.assertLess(out['notation_f1'], 1.0)
+
 
 class TestHypTokensValid(unittest.TestCase):
     def test_string_tokens_in_vocab_are_valid(self):

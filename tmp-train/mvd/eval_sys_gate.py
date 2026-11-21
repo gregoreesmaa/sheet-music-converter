@@ -6,8 +6,10 @@ Decodes every sys-dev system (clean + degraded) with beam search
 maximum), scores bekern-decode + SER + strict-F1 per system, stitches
 hyp systems per page in reading order (first-system headers + all
 bodies), and scores full-page strict-F1, proxy-fixes/page, .mscz
-validity and secs/page. Writes ONE new JSON file (--out); every other
-gate20 file is only read.
+validity and secs/page. Page pairs additionally score MusicXML vs
+MusicXML notation-F1 (spelling-exact, --no-notation to skip).
+Writes ONE new JSON file (--out); every other gate20 file is only
+read.
 
 Usage (from repo root):
     .\\.venv\\Scripts\\python.exe tmp-train/mvd/eval_sys_gate.py \\
@@ -174,6 +176,79 @@ def score_notes_pair(ref_notes, hyp_notes, workdir, stem, strict_exe, aser_exe):
     return out
 
 
+def score_notation_xmls(ref_xml, hyp_xml, workdir, stem, strict_exe):
+    """MusicXML-vs-MusicXML notation scoring for one strip/page pair.
+
+    Runs ``eval-harness notation-f1`` (spelling-exact B# != C, staff /
+    voice / rests / tuplets priced, attachments priced, headers matched).
+    Returns dict with ``notation_*`` fields; conversion/scoring failures
+    zero ``notation_f1`` with a reason and never raise. The strict-F1
+    columns are untouched: this rides alongside as the replacement
+    ruler until gate bars are re-based.
+    """
+    out = {'notation_f1': 0.0, 'notation_drift': 0.0,
+           'notation_zeroed': True, 'notation_zero_reason': None}
+    rep = workdir / (stem + '-notation.json')
+    try:
+        p = run_cli([strict_exe, 'notation-f1', '--reference',
+                     str(ref_xml), '--hypothesis', str(hyp_xml),
+                     '--report', str(rep)])
+    except OSError as e:
+        out['notation_zero_reason'] = 'notation-f1-exec: %s' % e
+        return out
+    if p.returncode != 0 or not rep.exists():
+        out['notation_zero_reason'] = 'notation-f1-rc-%d' % p.returncode
+        return out
+    try:
+        r = json.loads(rep.read_text(encoding='utf-8'))
+    except ValueError:
+        out['notation_zero_reason'] = 'notation-report-unparseable'
+        return out
+    for k, nk in (('notation_f1', 'notation_f1'),
+                  ('drift_f1', 'notation_drift'),
+                  ('spell_f1', 'notation_spell'),
+                  ('staff_f1', 'notation_staff'),
+                  ('voice_f1', 'notation_voice'),
+                  ('rest_f1', 'notation_rest'),
+                  ('tuplet_f1', 'notation_tuplet'),
+                  ('attach_precision', 'notation_attach_p'),
+                  ('attach_recall', 'notation_attach_r'),
+                  ('measure_exact', 'notation_measure'),
+                  ('header_match', 'notation_header')):
+        out[nk] = r.get(k)
+    out['notation_zeroed'] = False
+    return out
+
+
+def score_notation_bekerns(ref_bekern_txt, hyp_bekern_txt, workdir, stem,
+                           aser_exe, strict_exe):
+    """Notation scoring for a bekern pair via MusicXML conversion.
+
+    Converts both streams with ``bekern2musicxml`` (same converter both
+    sides, so converter numerics cancel) then scores MusicXML vs
+    MusicXML. Fail-soft like :func:`score_notes_pair`.
+    """
+    out = {'notation_f1': 0.0, 'notation_drift': 0.0,
+           'notation_zeroed': True, 'notation_zero_reason': None}
+    conv = workdir / ('notation_%s' % stem)
+    try:
+        conv.mkdir(exist_ok=True)
+    except OSError as e:  # noqa: BLE001 - record, never crash gate
+        out['notation_zero_reason'] = 'notation-convdir: %s' % e
+        return out
+    for txt, sfx in ((ref_bekern_txt, 'ref'), (hyp_bekern_txt, 'hyp')):
+        p = run_cli([aser_exe, 'bekern2musicxml', '--input', str(txt),
+                     '--out', str(conv), '--stem', '%s-%s' % (stem, sfx)])
+        if p.returncode != 0 or not (conv / ('%s-%s.musicxml'
+                                             % (stem, sfx))).exists():
+            out['notation_zero_reason'] = (
+                'notation-convert-%s-rc-%d' % (sfx, p.returncode))
+            return out
+    return score_notation_xmls(conv / ('%s-ref.musicxml' % stem),
+                               conv / ('%s-hyp.musicxml' % stem),
+                               workdir, stem, strict_exe)
+
+
 def decode_system(net, img_path, height, max_len, beam, device, workdir, stem):
     """Beam-decode one system strip image to a token list + timings."""
     import torch
@@ -228,6 +303,11 @@ def main():
                     'by --hybrid) with RowNet/blind fallback')
     ap.add_argument('--suite31', action='store_true',
                     help='T2.4: also evaluate suite31 clean+photo pages')
+    ap.add_argument('--no-notation', action='store_true',
+                    help='skip MusicXML-vs-MusicXML notation scoring '
+                    '(eval-harness notation-f1, spelling-exact) on page '
+                    'pairs; on by default as the replacement ruler, '
+                    'strict-F1 columns untouched')
     ap.add_argument('--ink-veto', action='store_true',
                     help='Spike S1: forbid EOS while HeatNet notehead '
                     'peaks outnumber decoded steps (11ch hybrid input '
@@ -440,6 +520,12 @@ def main():
                                       '%s-%s-page' % (page_id, domain),
                                       EHARNESS, ASER)
                 d.update(sc)
+                if not args.no_notation:
+                    nd = score_notation_bekerns(
+                        ref_txt, hyp_txt, workdir,
+                        '%s-%s-page-notation' % (page_id, domain),
+                        ASER, EHARNESS)
+                    d.update(nd)
             # pack hyp page -> .mscz validity
             packdir = workdir / ('pack-%s-%s' % (page_id, domain))
             packdir.mkdir(exist_ok=True)
@@ -489,6 +575,11 @@ def main():
         'n_systems': len(systems),
         'n_sys_rows': len(sys_rows),
         'degraded_sys_ser_median': med([r.get('ser') for r in deg]),
+        'degraded_page_notation_f1_median': med(
+            [p['domains']['degraded'].get('notation_f1')
+             for p in page_rows]),
+        'clean_page_notation_f1_median': med(
+            [p['domains']['clean'].get('notation_f1') for p in page_rows]),
         'degraded_sys_f1_median': med([r.get('f1') for r in deg]),
         'clean_sys_ser_median': med([r.get('ser') for r in cln]),
         'clean_sys_f1_median': med([r.get('f1') for r in cln]),
@@ -1061,6 +1152,28 @@ def run_suite31(args, net, heat_net, workdir, device):
                         ref_page_toks, hyp_page)
                     if sc.get('zero_reason'):
                         prow[dskey + '_zero_reason'] = sc['zero_reason']
+                    if not args.no_notation:
+                        hyp_xml = workdir / ('s31-%s-%s-page-hyp.musicxml'
+                                             % (slug, domain))
+                        pnx = run_cli(
+                            [ASER, 'bekern2musicxml', '--input',
+                             str(hyp_txt), '--out', str(workdir),
+                             '--stem',
+                             's31-%s-%s-page-hyp' % (slug, domain)])
+                        if (pnx.returncode == 0 and hyp_xml.exists()):
+                            nd = score_notation_xmls(
+                                gt, hyp_xml, workdir,
+                                's31-%s-%s-page-notation' % (slug, domain),
+                                EHARNESS)
+                        else:
+                            nd = {'notation_f1': 0.0,
+                                  'notation_drift': 0.0,
+                                  'notation_zeroed': True,
+                                  'notation_zero_reason':
+                                      'notation-convert-hyp-rc-%d'
+                                      % pnx.returncode}
+                        for k, v in nd.items():
+                            prow['%s_%s' % (dskey, k)] = v
                 print('%s [%s] f1=%.4f ser=%.4f' % (
                     slug, domain, prow.get(dskey + '_f1'),
                     prow.get(dskey + '_ser')), flush=True)
@@ -1091,6 +1204,12 @@ def run_suite31(args, net, heat_net, workdir, device):
              if not r.get('skipped')]),
         'suite31_clean_mod_f1_mean': _mean(
             [r.get('clean_mod_f1') for r in piece_rows
+             if not r.get('skipped')]),
+        'suite31_photo_notation_f1_mean': _mean(
+            [r.get('photo_notation_f1') for r in piece_rows
+             if not r.get('skipped')]),
+        'suite31_clean_notation_f1_mean': _mean(
+            [r.get('clean_notation_f1') for r in piece_rows
              if not r.get('skipped')]),
         'suite31_photo_fixes_median': (
             statistics.median(
