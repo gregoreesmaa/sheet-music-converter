@@ -48,6 +48,24 @@ fn prf(tp: usize, hyp_len: usize, ref_len: usize) -> (f64, f64, f64) {
     (precision, recall, f1(precision, recall))
 }
 
+/// Drift-immune order predicate: the full visible symbol identity with
+/// the clock factored out (no onset, duration or measure). LCS under
+/// this predicate is the bar-reset upper bound: symbols right in the
+/// right order regardless of clock. The gap between `drift_f1` and the
+/// timing-bound `notation_f1` IS the clock/drift share of the error.
+fn order_eq(a: &NotationEvent, b: &NotationEvent) -> bool {
+    a.staff == b.staff
+        && a.voice == b.voice
+        && a.rest == b.rest
+        && a.tuplet == b.tuplet
+        && a.grace == b.grace
+        && (a.rest
+            || (a.midi == b.midi
+                && a.step == b.step
+                && a.alter == b.alter
+                && a.octave == b.octave))
+}
+
 /// Full-identity predicate: timing + MIDI + spelling + staff + voice +
 /// rest/tuplet/grace class. B# is NOT C (step/alter/octave are identity);
 /// attachments ride on notes and are priced separately.
@@ -235,6 +253,7 @@ pub struct NotationReport {
     pub notation_precision: f64,
     pub notation_recall: f64,
     pub notation_f1: f64,
+    pub drift_f1: f64,
     pub pitch_f1: f64,
     pub spell_f1: f64,
     pub staff_f1: f64,
@@ -279,6 +298,8 @@ pub fn score_notation_pair(gt: &[NotationEvent], omr: &[NotationEvent]) -> Notat
     let pairs = lcs_pairs(gt, omr, &notation_eq);
     let (notation_precision, notation_recall, notation_f1) =
         prf(pairs.len(), omr.len(), gt.len());
+    let drift_tp = lcs_pairs(gt, omr, &order_eq).len();
+    let (_, _, drift_f1) = prf(drift_tp, omr.len(), gt.len());
 
     let pitched_gt = pitched(gt);
     let pitched_omr = pitched(omr);
@@ -341,6 +362,7 @@ pub fn score_notation_pair(gt: &[NotationEvent], omr: &[NotationEvent]) -> Notat
         notation_precision: round3(notation_precision),
         notation_recall: round3(notation_recall),
         notation_f1: round3(notation_f1),
+        drift_f1: round3(drift_f1),
         pitch_f1: round3(pitch_f1),
         spell_f1: round3(spell_f1),
         staff_f1: round3(staff_f1),
@@ -548,6 +570,26 @@ mod tests {
         omr[1].alter = -1;
         let r = scored(&gt, &omr);
         assert_eq!(r.measure_exact, Some(0.5));
+    }
+
+    #[test]
+    fn drift_immune_order_scores_symbols_despite_clock_shift() {
+        // Same symbols, compressed clock: notation F1 craters (timing is
+        // identity) while drift F1 stays perfect (order is identity).
+        // The gap between the two IS the clock/drift share.
+        let gt = vec![
+            note(1, 0.0, 'C', 0, 4, 1.0, 0, 1),
+            note(1, 1.0, 'D', 0, 4, 1.0, 0, 1),
+            note(1, 2.0, 'E', 0, 4, 1.0, 0, 1),
+        ];
+        let omr = vec![
+            note(1, 0.0, 'C', 0, 4, 0.5, 0, 1),
+            note(1, 0.5, 'D', 0, 4, 0.5, 0, 1),
+            note(1, 1.0, 'E', 0, 4, 0.5, 0, 1),
+        ];
+        let r = scored(&gt, &omr);
+        assert_eq!(r.drift_f1, 1.0);
+        assert!(r.notation_f1 < 1.0);
     }
 
     #[test]

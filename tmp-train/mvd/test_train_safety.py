@@ -10,6 +10,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+import unittest.mock
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -109,6 +110,65 @@ class TestResumeRefusal(unittest.TestCase):
                     self.assertIn('refusing --resume: config mismatch',
                                   combined)
                     self.assertIn(key, combined)
+
+
+class TestResumeLegacyKeys(unittest.TestCase):
+    """Old metas predate new flags: missing key + legacy value proceeds.
+
+    Guards the parked speed patch: its flags (`heat_cache`, `compile`,
+    `grad_checkpoint`) must not brick `--resume` in existing out dirs.
+    Re-apply contract: landing those flags MUST also append them to
+    both RESUME_KEYS and LEGACY_DEFAULTS here and in train.py.
+    """
+
+    def _metas(self, drop=None, new_vals=None):
+        base = {k: 'v-%s' % k for k in train.RESUME_KEYS}
+        base.update({'lr': 0.001, 'batch_size': 8, 'accum': 1})
+        old = dict(base)
+        if drop is not None:
+            del old[drop]
+        new = dict(base)
+        new.update(new_vals or {})
+        return old, new
+
+    def test_legacy_key_absent_and_default_proceeds(self):
+        import train as T
+        self.assertIn('heat_cache', T.LEGACY_DEFAULTS)
+        with tempfile.TemporaryDirectory() as d:
+            out = Path(d)
+            old, new = self._metas()
+            old = {k: v for k, v in old.items() if k != 'heat_cache'}
+            (out / 'meta.json').write_text(json.dumps(old), encoding='utf-8')
+            with unittest.mock.patch.object(
+                    T, 'RESUME_KEYS', T.RESUME_KEYS + ('heat_cache',)):
+                new = dict(new)
+                new['heat_cache'] = T.LEGACY_DEFAULTS['heat_cache']
+                self.assertIsNone(T.check_resume(str(out), new))
+
+    def test_legacy_key_absent_and_nondefault_refused(self):
+        import train as T
+        with tempfile.TemporaryDirectory() as d:
+            out = Path(d)
+            old, new = self._metas()
+            old = {k: v for k, v in old.items() if k != 'compile'}
+            (out / 'meta.json').write_text(json.dumps(old), encoding='utf-8')
+            with unittest.mock.patch.object(
+                    T, 'RESUME_KEYS', T.RESUME_KEYS + ('compile',)):
+                new = dict(new)
+                new['compile'] = not T.LEGACY_DEFAULTS['compile']
+                msg = T.check_resume(str(out), new)
+                self.assertIsNotNone(msg)
+                self.assertIn("'compile'", msg)
+
+    def test_nonlegacy_missing_key_still_refused(self):
+        import train as T
+        with tempfile.TemporaryDirectory() as d:
+            out = Path(d)
+            old, new = self._metas(drop='lr')
+            (out / 'meta.json').write_text(json.dumps(old), encoding='utf-8')
+            msg = T.check_resume(str(out), new)
+            self.assertIsNotNone(msg)
+            self.assertIn("'lr'", msg)
 
 
 class TestC2FlagsFingerprinted(unittest.TestCase):

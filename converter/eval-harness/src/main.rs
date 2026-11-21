@@ -737,8 +737,9 @@ fn run_notation_f1(args: &StrictXmlArgs) -> Result<(), Err> {
     report.reference_sha256 = Some(ref_sha.clone());
     report.hypothesis_sha256 = Some(hyp_sha.clone());
     println!(
-        "notation-F1 {:.3} ({} / {} ref, {} hyp; spell {:.3} staff {:.3} voice {:.3} rest {:.3} attach-P/R {:.3}/{:.3} measure-exact {:?} headers {:?}) {}",
+        "notation-F1 {:.3} drift {:.3} ({} / {} ref, {} hyp; spell {:.3} staff {:.3} voice {:.3} rest {:.3} attach-P/R {:.3}/{:.3} measure-exact {:?} headers {:?}) {}",
         report.notation_f1,
+        report.drift_f1,
         report.notation_matched,
         report.gt_events,
         report.omr_events,

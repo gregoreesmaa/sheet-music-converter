@@ -136,6 +136,18 @@ META_KEYS = ('vocab', 'pages', 'height', 'lr', 'seed', 'exclude',
              'aux_weight', 'aux_every', 'heat_dropout',
              'coord_weight', 'coord_every', 'simshots')
 
+# Values new flags had implicitly before they existed. An old
+# meta.json missing one of these keys resumes iff the current run uses
+# the legacy value; any non-default use is a genuine mismatch and is
+# refused. Re-apply contract for parked work: landing a new flag MUST
+# append it to BOTH RESUME_KEYS and LEGACY_DEFAULTS (with its legacy
+# value), or old out dirs brick on --resume.
+LEGACY_DEFAULTS = {
+    'heat_cache': False,
+    'compile': False,
+    'grad_checkpoint': False,
+}
+
 # Exact fingerprint enforced on --resume (T0.2): every key here must
 # match meta.json, else the run is refused with a pointer to
 # --init-from in a fresh --out dir.
@@ -693,9 +705,16 @@ def check_resume(out, meta):
         return None
     old = json.loads(mf.read_text(encoding='utf-8'))
     for k in RESUME_KEYS:
-        if old.get(k) != meta.get(k):
+        if k not in old:
+            if k in LEGACY_DEFAULTS and meta.get(k) == LEGACY_DEFAULTS[k]:
+                continue
+            return (f"refusing --resume: config key {k!r} missing in "
+                    f"{mf} (old run predates it) and new value "
+                    f"{meta.get(k)!r} is not the legacy default; "
+                    f"use --init-from in a fresh --out dir")
+        if old[k] != meta.get(k):
             return (f"refusing --resume: config mismatch on key {k!r}: "
-                    f"old={old.get(k)} vs new={meta.get(k)}; "
+                    f"old={old[k]} vs new={meta.get(k)}; "
                     f"use --init-from in a fresh --out dir")
     return None
 
