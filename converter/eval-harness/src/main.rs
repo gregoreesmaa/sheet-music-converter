@@ -13,6 +13,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 mod fixes;
+mod notation;
 mod staffmap;
 mod strict;
 mod strict_xml;
@@ -39,6 +40,10 @@ enum Cmd {
     Staffmap(StaffmapArgs),
     /// Reference-exact strict pair score of two MusicXML files.
     StrictXml(StrictXmlArgs),
+    /// Notation-as-written score of two MusicXML files: spelling-exact
+    /// (B# is NOT C), staff/voice/rests/tuplets/attachments priced. The
+    /// replacement ruler; strict-xml stays frozen as the reference port.
+    NotationF1(StrictXmlArgs),
     /// Aggregate per-piece reports into a suite summary (mean + median +
     /// usable-output rate, strict-F1 and OMR-NED side by side).
     SuiteSummary(SuiteSummaryArgs),
@@ -359,6 +364,7 @@ fn run(cli: &Cli) -> Result<(), Err> {
         Cmd::StrictF1(a) => run_strict_f1(a),
         Cmd::Staffmap(a) => run_staffmap(a),
         Cmd::StrictXml(a) => run_strict_xml(a),
+        Cmd::NotationF1(a) => run_notation_f1(a),
         Cmd::SuiteSummary(a) => run_suite_summary(a),
         Cmd::FixesEstimate(a) => run_fixes_estimate(a),
     }
@@ -665,6 +671,85 @@ fn run_strict_xml(args: &StrictXmlArgs) -> Result<(), Err> {
         report.note_f1,
         report.contour_f1,
         report.measure_exact,
+        dual_trailer(args.omr_ned, &ref_sha, &hyp_sha),
+    );
+    if let Some(p) = &args.report {
+        write_file(p, serde_json::to_string_pretty(&report)?.as_bytes())?;
+    }
+    Ok(())
+}
+
+fn run_notation_f1(args: &StrictXmlArgs) -> Result<(), Err> {
+    let ref_bytes = read_staged(&args.reference)?;
+    let hyp_bytes = read_staged(&args.hypothesis)?;
+    let gt_xml = String::from_utf8(ref_bytes.clone())
+        .map_err(|e| format!("read {}: {e}", args.reference.display()))?;
+    let hyp_xml = String::from_utf8(hyp_bytes.clone())
+        .map_err(|e| format!("read {}: {e}", args.hypothesis.display()))?;
+    let gt = assembly_serialize::musicxml_import::notation_events(&gt_xml)
+        .map_err(|e| format!("reference events: {e}"))?;
+    let gt: Vec<_> = match args.max_measures {
+        Some(n) => gt.into_iter().filter(|e| e.measure <= n).collect(),
+        None => gt,
+    };
+    let ref_sha = sha256_hex(&ref_bytes);
+    let hyp_sha = sha256_hex(&hyp_bytes);
+    if gt.is_empty() {
+        let hyp_events = assembly_serialize::musicxml_import::notation_events(&hyp_xml);
+        let (hyp_len, hyp_empty, reason): (usize, bool, Option<String>) =
+            match hyp_events {
+                Ok(h) => (h.len(), h.is_empty(), None),
+                Err(e) => (0, false, Some(format!("hypothesis events: {e}"))),
+            };
+        return write_empty_report(
+            &args.report,
+            if hyp_empty { 1.0 } else { 0.0 },
+            hyp_empty,
+            hyp_len,
+            reason,
+            args.omr_ned,
+            &ref_sha,
+            &hyp_sha,
+        );
+    }
+    let hyp = assembly_serialize::musicxml_import::notation_events(&hyp_xml)
+        .map_err(|e| format!("hypothesis events: {e}"))?;
+    let mut report = match notation::score_notation_pair(&gt, &hyp) {
+        notation::NotationOutcome::Scored(r) => r,
+        notation::NotationOutcome::EmptyReference {
+            omr_len,
+            hyp_empty,
+            exact_match,
+        } => {
+            return Err(format!(
+                "internal: empty ground truth past the emptiness gate \
+                 (omr_len={omr_len} hyp_empty={hyp_empty} exact={exact_match})"
+            )
+            .into());
+        }
+    };
+    let gt_headers = assembly_serialize::musicxml_import::staff_headers(&gt_xml)
+        .map_err(|e| format!("reference headers: {e}"))?;
+    let hyp_headers = assembly_serialize::musicxml_import::staff_headers(&hyp_xml)
+        .map_err(|e| format!("hypothesis headers: {e}"))?;
+    report.header_match = notation::header_match_rate(&gt_headers, &hyp_headers);
+    report.omr_ned = args.omr_ned;
+    report.reference_sha256 = Some(ref_sha.clone());
+    report.hypothesis_sha256 = Some(hyp_sha.clone());
+    println!(
+        "notation-F1 {:.3} ({} / {} ref, {} hyp; spell {:.3} staff {:.3} voice {:.3} rest {:.3} attach-P/R {:.3}/{:.3} measure-exact {:?} headers {:?}) {}",
+        report.notation_f1,
+        report.notation_matched,
+        report.gt_events,
+        report.omr_events,
+        report.spell_f1,
+        report.staff_f1,
+        report.voice_f1,
+        report.rest_f1,
+        report.attach_precision,
+        report.attach_recall,
+        report.measure_exact,
+        report.header_match,
         dual_trailer(args.omr_ned, &ref_sha, &hyp_sha),
     );
     if let Some(p) = &args.report {

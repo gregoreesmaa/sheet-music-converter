@@ -1288,6 +1288,137 @@ pub fn score_events(xml: &str) -> Result<Vec<ScoreEvent>, String> {
     Ok(out)
 }
 
+/// One notation-as-written event: the full engraved identity of a note,
+/// rest or grace note. Unlike [`ScoreEvent`] (the reference scorer's
+/// pitch/onset/duration triple), this preserves spelling (`step` +
+/// `alter` + `octave`: B# is NOT C), voice, staff, rests, tuplet
+/// brackets, grace notes and attachment marks. The scored page must look
+/// identical to what the model saw, so enharmonic equivalence is an
+/// error and every visible mark counts.
+#[derive(Debug, Clone, PartialEq)]
+pub struct NotationEvent {
+    pub measure: u32,
+    pub onset: f64,
+    pub midi: i32,
+    pub dur: f64,
+    pub staff: u32,
+    pub step: char,
+    pub alter: i32,
+    pub octave: i32,
+    pub voice: u32,
+    pub rest: bool,
+    pub tuplet: bool,
+    pub grace: bool,
+    pub articulations: Vec<String>,
+    pub slur_start: bool,
+    pub slur_stop: bool,
+}
+
+/// [`score_events`] with nothing dropped: rests are emitted, voice is
+/// kept, spelling is verbatim, tuplet brackets are flagged, grace notes
+/// are flagged, attachment marks ride along. Same cursors, same staff
+/// indexing, same sort family — only the event record is complete.
+pub fn notation_events(xml: &str) -> Result<Vec<NotationEvent>, String> {
+    let mut out: Vec<NotationEvent> = Vec::new();
+    let mut staff_base = 0u32;
+    for part_xml in elements(xml, "part") {
+        let mut divisions = 1u32;
+        let mut part_staves = 1u32;
+        for (ordinal0, meas) in elements(part_xml, "measure").into_iter().enumerate() {
+            let measure = ordinal0 as u32 + 1;
+            let items = measure_items(meas);
+            for it in &items {
+                if let Item::Attributes(a) = it {
+                    if let Some(d) = a.divisions {
+                        if d > 0 {
+                            divisions = d;
+                        }
+                    }
+                    if let Some(s) = a.staves {
+                        part_staves = part_staves.max(s.max(1));
+                    }
+                }
+            }
+            let div = divisions as f64;
+            let mut cursor = 0i64;
+            let mut last_onset = 0i64;
+            let mut last_staff = 1u32;
+            for it in items {
+                match it {
+                    Item::Attributes(_)
+                    | Item::NewPage(_)
+                    | Item::NewSystem
+                    | Item::Direction(_)
+                    | Item::Barline(_) => {}
+                    Item::Backup(d) => {
+                        cursor -= d;
+                    }
+                    Item::Forward(d) => {
+                        cursor += d;
+                    }
+                    Item::Note(n) => {
+                        let mut dur = n.duration.unwrap_or(0);
+                        if n.grace {
+                            dur = 0;
+                        }
+                        let onset = if n.chord { last_onset } else { cursor };
+                        let local = n.staff.unwrap_or(last_staff).max(1);
+                        last_staff = local;
+                        part_staves = part_staves.max(local);
+                        let (step, alter, octave, midi, rest) = match n.pitch {
+                            Some((st, al, oc)) => (
+                                st,
+                                al,
+                                oc,
+                                (oc + 1) * 12 + step_semitone(st) + al,
+                                false,
+                            ),
+                            None => ('R', 0, -1, -1, true),
+                        };
+                        out.push(NotationEvent {
+                            measure,
+                            onset: round3(onset as f64 / div),
+                            midi,
+                            dur: round3(dur as f64 / div),
+                            staff: staff_base + local - 1,
+                            step,
+                            alter,
+                            octave,
+                            voice: n.voice,
+                            rest,
+                            tuplet: n.tuplet_ratio.is_some(),
+                            grace: n.grace,
+                            articulations: n.articulations,
+                            slur_start: n.slur_start,
+                            slur_stop: n.slur_stop,
+                        });
+                        if !n.chord {
+                            last_onset = cursor;
+                            cursor += dur;
+                        }
+                    }
+                }
+            }
+        }
+        staff_base += part_staves;
+    }
+    out.sort_by(|a, b| {
+        a.measure
+            .cmp(&b.measure)
+            .then(a.onset.partial_cmp(&b.onset).unwrap())
+            .then(a.midi.cmp(&b.midi))
+            .then(a.dur.partial_cmp(&b.dur).unwrap())
+            .then(a.staff.cmp(&b.staff))
+            .then(a.step.cmp(&b.step))
+            .then(a.alter.cmp(&b.alter))
+            .then(a.voice.cmp(&b.voice))
+            .then(a.rest.cmp(&b.rest))
+            .then(a.tuplet.cmp(&b.tuplet))
+            .then(a.grace.cmp(&b.grace))
+    });
+    Ok(out)
+}
+
 enum Item {
     Attributes(AttrEv),
     NewPage(u32),
@@ -1961,6 +2092,50 @@ mod tests {
             },
         ];
         assert_eq!(ev, want);
+    }
+
+    // Notation-as-written fixture: B-sharp (NOT C), a second voice, a
+    // rest, a triplet span, a staccato mark and a slur pair. The
+    // notation scorer must price the page as engraved: B#4 (midi 60)
+    // is a different event from C4 (midi 60).
+    const NOTATION: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
+<score-partwise version="3.1">
+<part-list><score-part id="P1"><part-name>Piano</part-name></score-part></part-list>
+<part id="P1">
+<measure number="1">
+<attributes><divisions>4</divisions><staves>2</staves><key><fifths>0</fifths></key><time><beats>4</beats><beat-type>4</beat-type></time></attributes>
+<note><pitch><step>B</step><alter>1</alter><octave>3</octave></pitch><duration>4</duration><voice>1</voice><staff>1</staff><notations><articulations><staccato/></articulations></notations></note>
+<note><pitch><step>C</step><octave>4</octave></pitch><duration>4</duration><voice>2</voice><staff>2</staff></note>
+<note><rest/><duration>4</duration><voice>1</voice><staff>1</staff></note>
+<note><pitch><step>D</step><octave>4</octave></pitch><duration>2</duration><voice>1</voice><staff>1</staff><time-modification><actual-notes>3</actual-notes><normal-notes>2</normal-notes></time-modification><notations><tuplet type="start" number="1"/><slur type="start" number="1"/></notations></note>
+<note><pitch><step>E</step><octave>4</octave></pitch><duration>2</duration><voice>1</voice><staff>1</staff><time-modification><actual-notes>3</actual-notes><normal-notes>2</normal-notes></time-modification><notations><tuplet type="stop" number="1"/><slur type="stop" number="1"/></notations></note>
+</measure>
+</part>
+</score-partwise>"#;
+
+    #[test]
+    fn notation_events_preserve_spelling_voice_and_marks() {
+        use super::{notation_events, NotationEvent};
+        let ev = notation_events(NOTATION).expect("notation events parse");
+        // B#3 (midi 60) keeps step B / alter +1: never normalized to C.
+        let bsharp = ev
+            .iter()
+            .find(|e| e.midi == 60 && !e.rest)
+            .expect("B# event present");
+        assert_eq!((bsharp.step, bsharp.alter, bsharp.octave), ('B', 1, 3));
+        // Second voice on staff 2 keeps its voice number.
+        assert!(ev.iter().any(|e| e.voice == 2 && e.staff == 1));
+        // The rest is emitted with its duration.
+        let rest = ev.iter().find(|e| e.rest).expect("rest present");
+        assert_eq!((rest.dur, rest.voice), (1.0, 1));
+        // Both triplet notes carry the tuplet flag.
+        assert_eq!(ev.iter().filter(|e| e.tuplet).count(), 2);
+        // Staccato rides on the B#, slur spans D-E.
+        assert_eq!(bsharp.articulations, vec!["stacc".to_string()]);
+        let d = ev.iter().find(|e| e.midi == 62).expect("D present");
+        let e = ev.iter().find(|e| e.midi == 64).expect("E present");
+        assert!(d.slur_start && !d.slur_stop);
+        assert!(e.slur_stop && !e.slur_start);
     }
 
     #[test]
