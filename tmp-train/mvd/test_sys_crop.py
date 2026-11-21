@@ -70,10 +70,47 @@ class TestGlyphAwareCrop(unittest.TestCase):
                                   IMG_W, IMG_H),
             (2370.0, 420.0, IMG_W, 600.0))
 
+    def test_degenerate_glyph_y_clamped_to_image(self):
+        # Real leland case: page-22 glyphs at y ~103644-207790 on a 3507-px
+        # page (runaway SVG transform). Expansion must stay image-bounded
+        # instead of producing a 600M-px PIL bomb that kills the bulk build.
+        bad = {'bbox': [800.0, 103644.0, 900.0, 207790.0], 'class': 'NoteBlack'}
+        self.assertEqual(
+            B.crop_box_for_system(CHUNK, SP, [bad], float('-inf'),
+                                  float('inf'), None, None, IMG_W, IMG_H),
+            (770.0, 420.0, 2390.0, IMG_H))
+
+    def test_degenerate_negative_glyph_y_clamped_to_zero(self):
+        bad = {'bbox': [800.0, -90000.0, 900.0, -89000.0], 'class': 'NoteBlack'}
+        self.assertEqual(
+            B.crop_box_for_system(CHUNK, SP, [bad], float('-inf'),
+                                  float('inf'), None, None, IMG_W, IMG_H),
+            (770.0, 0.0, 2390.0, 600.0))
+
 
 class TestCorruptPageSkip(unittest.TestCase):
     """A corrupt render PNG must skip its page, never kill the bulk build
     (quota bulk died at 6995/8000 scores on UnidentifiedImageError)."""
+
+    def test_bomb_crop_returns_none_not_raise(self):
+        # A crop box exceeding PIL's decompression-bomb limit (degenerate
+        # symbox geometry) must fail the strip soft, never kill the build.
+        from PIL import Image
+        import tempfile
+        tmp = tempfile.mkdtemp()
+        png_path = os.path.join(tmp, 't-1.png')
+        Image.new('RGB', (100, 100), (255, 255, 255)).save(png_path)
+        orig = B.crop_box_for_system
+        B.crop_box_for_system = lambda *a: (0.0, 0.0, 2481.0, 300000.0)
+        try:
+            n = B.emit_system('t', 1, 0, {'start_measure': 1, 'end_measure': 4},
+                              [{'x1': 0.0, 'y1': 0.0, 'x2': 90.0, 'y2': 90.0}],
+                              20.0, os.path.join(tmp, 't.musicxml'),
+                              2481, 3507, tmp, png_path, [], 0.0, 3507.0,
+                              None, None)
+        finally:
+            B.crop_box_for_system = orig
+        self.assertIsNone(n)
 
     def test_corrupt_png_returns_skipped_not_raise(self):
         import json

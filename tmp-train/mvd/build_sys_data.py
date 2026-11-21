@@ -422,9 +422,9 @@ def crop_box_for_system(chunk, space, glyphs, ty1, ty2, cap_up, cap_dn, img_w, i
         m1 = min(g['bbox'][1] for g in own)
         m2 = max(g['bbox'][3] for g in own)
         if m1 >= (cap_up if cap_up is not None else float('-inf')):
-            y1 = min(y1, m1)
+            y1 = max(0.0, min(y1, m1))
         if m2 <= (cap_dn if cap_dn is not None else float('inf')):
-            y2 = max(y2, m2)
+            y2 = min(float(img_h), max(y2, m2))
     return (x1, y1, x2, y2)
 
 
@@ -487,7 +487,7 @@ def emit_system(score_stem, page, sys_idx, span, chunk, space, xml_path, img_w, 
             if r2.returncode != 0:
                 return fail()
         return len(tokens)
-    except (OSError, ValueError):
+    except (OSError, ValueError, Image.DecompressionBombError):
         return fail()
 
 
