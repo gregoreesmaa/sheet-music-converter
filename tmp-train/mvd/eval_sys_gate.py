@@ -1129,6 +1129,17 @@ def run_suite31(args, net, heat_net, workdir, device):
                                      % (slug, domain))
                 hyp_txt.write_text(' '.join(hyp_page) + '\n',
                                    encoding='utf-8')
+                # Reference page bekern for the notation scorer: the GT
+                # MusicXML must NOT be scored directly — its voice ids /
+                # staff tags use native numbering while bekern-derived
+                # XML uses segment-ordinal voices and omits <staff>
+                # (bekern carries no staff tokens). Routing the ref
+                # through the same bekern round-trip keeps both sides in
+                # one scheme, exactly like the sysdev page loop.
+                ref_txt = workdir / ('s31-%s-%s-page-ref-bekern.txt'
+                                     % (slug, domain))
+                ref_txt.write_text(' '.join(ref_page_toks) + '\n',
+                                   encoding='utf-8')
                 hyp_notes = workdir / ('s31-%s-%s-page-hyp-notes.json'
                                        % (slug, domain))
                 p = run_cli([ASER, 'bekern-decode', '--input', str(hyp_txt),
@@ -1153,25 +1164,10 @@ def run_suite31(args, net, heat_net, workdir, device):
                     if sc.get('zero_reason'):
                         prow[dskey + '_zero_reason'] = sc['zero_reason']
                     if not args.no_notation:
-                        hyp_xml = workdir / ('s31-%s-%s-page-hyp.musicxml'
-                                             % (slug, domain))
-                        pnx = run_cli(
-                            [ASER, 'bekern2musicxml', '--input',
-                             str(hyp_txt), '--out', str(workdir),
-                             '--stem',
-                             's31-%s-%s-page-hyp' % (slug, domain)])
-                        if (pnx.returncode == 0 and hyp_xml.exists()):
-                            nd = score_notation_xmls(
-                                gt, hyp_xml, workdir,
-                                's31-%s-%s-page-notation' % (slug, domain),
-                                EHARNESS)
-                        else:
-                            nd = {'notation_f1': 0.0,
-                                  'notation_drift': 0.0,
-                                  'notation_zeroed': True,
-                                  'notation_zero_reason':
-                                      'notation-convert-hyp-rc-%d'
-                                      % pnx.returncode}
+                        nd = score_notation_bekerns(
+                            ref_txt, hyp_txt, workdir,
+                            's31-%s-%s-page-notation' % (slug, domain),
+                            ASER, EHARNESS)
                         for k, v in nd.items():
                             prow['%s_%s' % (dskey, k)] = v
                 print('%s [%s] f1=%.4f ser=%.4f' % (
