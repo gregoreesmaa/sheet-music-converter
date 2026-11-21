@@ -6,6 +6,7 @@
 //! which emits a valid placeholder PNG (white page + staff lines) so the
 //! pipeline stays runnable without external tools.
 
+use std::collections::HashSet;
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -342,6 +343,27 @@ fn job_file_json(entries: &[(String, String, String, String)]) -> String {
     s
 }
 
+/// Files in `after` that were absent from `before` and belong to `stem` as
+/// `<stem>.<ext>` or `<stem>-*.<ext>`, sorted. `before` is a prebuilt set so
+/// the per-unit batch scan stays linear in the directory size (a Vec +
+/// `contains` per unit turned the Emmentaler group quadratic: units x
+/// after-dir x before-dir).
+fn new_unit_files(before: &HashSet<PathBuf>, after: &[PathBuf], stem: &str, ext: &str) -> Vec<String> {
+    let mut v: Vec<String> = after
+        .iter()
+        .filter(|p| !before.contains(*p))
+        .filter_map(|p| {
+            let n = p.file_name()?.to_str()?;
+            let tagged = format!("{stem}-");
+            let wanted = n == format!("{stem}.{ext}")
+                || (n.starts_with(&tagged) && n.ends_with(&format!(".{ext}")));
+            if wanted { Some(n.to_string()) } else { None }
+        })
+        .collect();
+    v.sort();
+    v
+}
+
 /// Remove previous outputs for one stem (`<stem>.png`, `<stem>-*.png`,
 /// `<stem>.svg`, `<stem>-*.svg`, `<stem>.musicxml`, `<stem>.json`) so a
 /// re-render into a dirty directory is detected by the path-diff below.
@@ -433,7 +455,7 @@ fn render_batch_musescore(
         let stems: Vec<&str> = units.iter().map(|(job, _)| job.stem.as_str()).collect();
         clear_stems_outputs(&abs_out, &stems);
     }
-    let before = snapshot(&abs_out);
+    let before: HashSet<PathBuf> = snapshot(&abs_out).into_iter().collect();
     // Isolated TEMP/TMP defeats the single-instance socket: parallel
     // score-render processes each get their own MuseScore server, and a
     // stale lock can no longer swallow this launch silently.
@@ -464,31 +486,12 @@ fn render_batch_musescore(
     let mut out = Vec::new();
     for (k, (job, _)) in units.iter().enumerate() {
         let stem = &job.stem;
-        let mut pages: Vec<String> = after
-            .iter()
-            .filter(|p| !before.contains(p))
-            .filter_map(|p| {
-                let n = p.file_name()?.to_str()?;
-                let is_page = n == format!("{stem}.png")
-                    || (n.starts_with(&format!("{stem}-")) && n.ends_with(".png"));
-                if is_page { Some(n.to_string()) } else { None }
-            })
-            .collect();
-        pages.sort();
+        let pages = new_unit_files(&before, &after, stem, "png");
         let mxl = abs_out.join(format!("{stem}.musicxml"));
         if pages.is_empty() || !mxl.exists() {
             continue;
         }
-        let svg_files: Vec<String> = after
-            .iter()
-            .filter(|p| !before.contains(p))
-            .filter_map(|p| {
-                let n = p.file_name()?.to_str()?;
-                let is_svg = n == format!("{stem}.svg")
-                    || (n.starts_with(&format!("{stem}-")) && n.ends_with(".svg"));
-                if is_svg { Some(n.to_string()) } else { None }
-            })
-            .collect();
+        let svg_files = new_unit_files(&before, &after, stem, "svg");
         let (symbols, warnings) = match symbox_bin {
             Some(bin) => {
                 let pairs = pair_page_files(&pages, &svg_files);
@@ -656,7 +659,7 @@ impl ScoreRenderer for MuseScoreRenderer {
         let out_dir = png.parent().ok_or_else(|| format!("no parent dir for {}", png.display()))?;
         let stem = png.file_stem().and_then(|s| s.to_str()).unwrap_or("score");
         clear_stem_outputs(out_dir, &job.stem);
-        let before: Vec<PathBuf> = fs::read_dir(out_dir)
+        let before: HashSet<PathBuf> = fs::read_dir(out_dir)
             .map(|rd| rd.filter_map(|e| e.ok().map(|e| e.path())).collect())
             .unwrap_or_default();
         // Page images. MuseScore appends page numbers (`<stem>-1.png`,
@@ -1666,6 +1669,30 @@ mod tests {
     fn slug_strips_spaces_and_punctuation() {
         assert_eq!(slug("Bravura Text"), "BravuraText");
         assert_eq!(slug("MuseJazz"), "MuseJazz");
+    }
+
+    #[test]
+    fn batch_diff_excludes_preexisting_files_with_nonempty_before() {
+        // Regression pin for the Emmentaler stall: with a populated out dir
+        // the per-unit `before.contains` scan turned the batch path-diff
+        // quadratic (units x after-dir x before-dir, ~420B compares for the
+        // Emmentaler group). The helper takes a prebuilt set so the scan is
+        // linear per unit; stale same-stem files stay excluded.
+        let dir = std::env::temp_dir().join(format!("score-render-test-diff-{}", std::process::id()));
+        let _ = fs::create_dir_all(&dir);
+        for n in ["ds0001_Leland.png", "ds0001_Leland-1.png", "other.png"] {
+            fs::write(dir.join(n), b"x").unwrap();
+        }
+        let before: std::collections::HashSet<PathBuf> =
+            fs::read_dir(&dir).map(|rd| rd.filter_map(|e| e.ok().map(|e| e.path())).collect()).unwrap_or_default();
+        let after: Vec<PathBuf> = before.iter().cloned()
+            .chain([dir.join("ds0001_Leland-2.png"), dir.join("ds0001_Emmentaler.png")])
+            .collect();
+        // New page picked up; pre-existing files and other-stem files excluded.
+        assert_eq!(new_unit_files(&before, &after, "ds0001_Leland", "png"), vec!["ds0001_Leland-2.png".to_string()]);
+        assert_eq!(new_unit_files(&before, &after, "ds0001_Emmentaler", "png"), vec!["ds0001_Emmentaler.png".to_string()]);
+        assert!(new_unit_files(&before, &after, "ds0009_Leland", "png").is_empty());
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
