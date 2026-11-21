@@ -32,6 +32,27 @@ def _row(img_path, table):
             'table': table}
 
 
+class TestInnerPeaksStencil(unittest.TestCase):
+    """The ±2 peak stencil must never read out of bounds (or wrap around).
+
+    Production trigger: a tall leland strip (h = 3319) whose bottom-edge
+    rows satisfied the peak prefix evaluated probs[h] and killed the
+    whole markers stage with IndexError; row 1 silently read probs[-1].
+    """
+
+    def test_interior_peak_found(self):
+        probs = [0.0] * 5 + [0.9] + [0.0] * 4  # peak at 5, n = 10
+        self.assertEqual(B._inner_peaks(probs, 0, 9, 0.3), [5])
+
+    def test_bottom_edge_rows_cannot_crash(self):
+        probs = [0.0] * 3316 + [0.9, 0.1, 0.95]  # n = 3319
+        self.assertEqual(B._inner_peaks(probs, 0, 3318, 0.3), [])
+
+    def test_first_row_excluded_no_wrap_read(self):
+        probs = [0.0, 0.9, 0.0, 0.0, 0.0]  # n = 5
+        self.assertEqual(B._inner_peaks(probs, 0, 4, 0.3), [])
+
+
 class TestSidecarOneNeverRaises(unittest.TestCase):
     def test_memory_error_becomes_skip(self):
         """A MemoryError inside rectify must become a skip row, not a crash.

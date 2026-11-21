@@ -109,10 +109,7 @@ def clean_lines(png_path):
         for s in staves:
             y1, y2 = int(round(s['y1'])), int(round(s['y2']))
             lo, hi = max(0, y1 - 2), min(h - 1, y2 + 2)
-            inner = [r for r in range(lo + 1, hi)
-                     if probs[r] > bsd.NEURAL_THRESHOLD
-                     and probs[r] >= probs[r - 1] and probs[r] > probs[r + 1]
-                     and probs[r] >= probs[r - 2] and probs[r] >= probs[r + 2]]
+            inner = _inner_peaks(probs, lo, hi, bsd.NEURAL_THRESHOLD)
             inner = [r for r in inner if y1 < r < y2]
             mg = []
             for p in inner:
@@ -135,6 +132,23 @@ def clean_lines(png_path):
     med = [[float(np.median(line)) for line in staff]
            for staff in curves]
     return len(curves), med, float(info['sp']), 'stripstaff'
+
+
+def _inner_peaks(probs, lo, hi, thresh):
+    """Row indices in ``(lo, hi)`` that are strict local maxima over the
+    ±2 stencil (inner staff-line peaks).
+
+    Rows lacking full stencil context (``r < 2`` or ``r + 2 >= len``)
+    can never satisfy the stencil and are excluded -- previously
+    ``r = h - 2`` evaluated ``probs[r + 2]`` out of bounds and killed
+    the whole markers stage (leland tall strip, h = 3319), while
+    ``r = 1`` silently read ``probs[-1]`` through negative wrapping.
+    """
+    n = len(probs)
+    return [r for r in range(max(lo + 1, 2), min(hi, n - 2))
+            if probs[r] > thresh
+            and probs[r] >= probs[r - 1] and probs[r] > probs[r + 1]
+            and probs[r] >= probs[r - 2] and probs[r] >= probs[r + 2]]
 
 
 def _guess_S(png_path):
