@@ -166,64 +166,6 @@ def _sinusoidal_2d(h, w, dim, device, y_scale=1.0, x_scale=1.0):
     return ey + ex
 
 
-# Spike S8: augmentation split point. torchvision convnext_tiny
-# ``features`` layout: 0 stem, 1 stage-0 blocks, 2 downsample,
-# 3 stage-1 blocks, 4 downsample, 5 stage-2 blocks, 6 downsample,
-# 7 stage-3 blocks, 8 final norm. "After CNN block 2" is the output
-# of the second block group (index 3).
-SPECAUG_SPLIT = 4
-
-
-def specaugment_latent(feats, spec):
-    """Latent pitch-shear SpecAugment (spike S8, train-only).
-
-    ``feats`` is ``[B, C, H, W]`` (encoder output after CNN block 2).
-    ``spec`` is a dict ``{'slope', 'bands', 'slices'}``:
-    vertical shear ``slope`` (px per column, pivot at center column,
-    integerized per column, zero-filled — never wrapped), ``bands``
-    ``((f0, f1), ...)`` row-fraction ranges zeroed (staff-band mask),
-    ``slices`` ``((f0, f1), ...)`` column-fraction ranges zeroed
-    (micro-time mask). A neutral spec (slope 0, no bands/slices) is
-    exactly the identity. Pure function; same spec gives bitwise
-    identical output.
-    """
-    import torch
-    slope = float(spec.get('slope', 0.0))
-    bands = spec.get('bands', ())
-    slices = spec.get('slices', ())
-    out = feats
-    if slope != 0.0 and feats.shape[3] > 1:
-        b, c, h, w = feats.shape
-        xs = torch.arange(w, device=feats.device, dtype=torch.float32)
-        shifts = torch.round(slope * (xs - (w - 1) / 2.0)).to(torch.long)
-        moved = torch.zeros_like(feats)
-        for s in shifts.unique().tolist():
-            m = shifts == s
-            if s == 0:
-                moved[..., m] = feats[..., m]
-            elif 0 < s < h:
-                moved[:, :, s:, m] = feats[:, :, :h - s, m]
-            elif -h < s < 0:
-                moved[:, :, :h + s, m] = feats[:, :, -s:, m]
-            # |s| >= h: column shifts fully out, stays zero.
-        out = moved
-    if bands or slices:
-        if out is feats:
-            out = feats.clone()
-        h, w = out.shape[2], out.shape[3]
-        for f0, f1 in bands:
-            r0 = min(max(int(f0 * h), 0), h)
-            r1 = min(max(int(f1 * h), 0), h)
-            if r1 > r0:
-                out[:, :, r0:r1, :] = 0
-        for f0, f1 in slices:
-            c0 = min(max(int(f0 * w), 0), w)
-            c1 = min(max(int(f1 * w), 0), w)
-            if c1 > c0:
-                out[:, :, :, c0:c1] = 0
-    return out
-
-
 class _PadConv(nn.Module):
     """Zero-pad the input, then apply the wrapped conv.
 
@@ -332,56 +274,17 @@ def _beam_ends_at_bar(hist, eos_id):
     return bool(toks) and toks[-1] == grammar.BAR
 
 
-#: Hybrid-input channel carrying HeatNet Note probabilities
-#: (RGB 0-2 + heat 7 in HEAT_CLASSES order + staff grid).
-INK_NOTE_CH = 3
+#: Bekern modifier tokens (augmentation dots, ties/slurs, articulations,
+#: grace) used by live evaluation metrics and weighted risk losses.
+MODIFIER_TOKENS = ('dot', 'tie-start', 'tie-stop', 'slur-start',
+                   'slur-stop', 'stacc', 'accent', 'tenuto', 'fermata',
+                   'grace')
 
-#: Bekern token ids that emit one notehead (a `step` token).
-STEP_IDS = frozenset(grammar._T[t] for t in grammar.STEPS)
+#: Compat alias for ``eval_sys_gate.py`` (MODIFIER_TOKENS).
+ILME_MODIFIERS = MODIFIER_TOKENS
 
-
-def count_notehead_peaks(note_map, thresh=0.5):
-    """Local-maxima notehead count per batch row (spike S1).
-
-    ``note_map`` is ``[H, W]`` (returns int) or ``[B, H, W]``
-    (returns per-row list) of HeatNet Note probabilities. A peak is
-    a 3x3 local maximum at or above ``thresh``. Pure function;
-    the veto fails open on empty maps (0 peaks).
-    """
-    x = note_map.detach().float()
-    single = x.dim() == 2
-    if single:
-        x = x.unsqueeze(0)
-    pooled = F.max_pool2d(x.unsqueeze(1), 3, 1, 1).squeeze(1)
-    peaks = (pooled == x) & (x >= thresh)
-    counts = [int(v) for v in
-              peaks.reshape(x.shape[0], -1).sum(1).tolist()]
-    return counts[0] if single else counts
-
-
-#: Bekern modifier tokens most often hallucinated by the decoder-only
-#: prior (augmentation dots, ties/slurs, articulations, grace) — the
-#: spike-S2 ILME restricted sub-vocab. Adapted from the spike note's
-#: raw-kern ```. # - n [ ]``` set: this vocab folds accidentals into
-#: pitch tokens (``A``-``G`` + octave digit; no ``#``/``-``/``n``
-#: tokens exist), so the restricted set is the surviving modifier
-#: tokens. EOS is appended by :func:`default_ilme_ids`.
-ILME_MODIFIERS = ('dot', 'tie-start', 'tie-stop', 'slur-start',
-                  'slur-stop', 'stacc', 'accent', 'tenuto', 'fermata',
-                  'grace')
-
-
-def default_ilme_ids(eos_id):
-    """Restricted sub-vocab ids for spike-S2 ILME (modifiers + EOS)."""
-    ids = [data.VOCAB.index(t) for t in ILME_MODIFIERS
-           if t in data.VOCAB]
-    if eos_id not in ids:
-        ids.append(eos_id)
-    return ids
-
-
-#: Id-level modifier set for the spike-S3 sibling mutator (no EOS).
-MODIFIER_IDS = frozenset(data.VOCAB.index(t) for t in ILME_MODIFIERS
+#: Id-level modifier set used by S4 MWER / S7 keystroke action loss.
+MODIFIER_IDS = frozenset(data.VOCAB.index(t) for t in MODIFIER_TOKENS
                          if t in data.VOCAB)
 
 #: Voice-token ids (`voice-1` .. `voice-12`): each starts a new staff
@@ -425,23 +328,6 @@ def attention_spread(w):
                                             dtype=w.dtype))
     ent = -(w * safe.log()).sum(dim=-1)
     return ent / math.log(w.shape[-1])
-
-
-def apply_ilme(logp, ilm_logp, lam, ids):
-    """Subtract ``lam * log P_ILM`` on restricted ids (spike S2).
-
-    ``logp`` / ``ilm_logp`` are ``[..., V]`` log-prob tensors; returns
-    a new tensor with ``logp[..., ids] - lam * ilm_logp[..., ids]``.
-    Inputs are never mutated. ``lam == 0`` (or empty ``ids``) is the
-    identity — the legacy path stays bitwise identical.
-    """
-    if not lam or not ids:
-        return logp.clone() if isinstance(logp, torch.Tensor) else logp
-    out = logp.clone()
-    idx = torch.as_tensor(list(ids), dtype=torch.long,
-                          device=logp.device)
-    out[..., idx] = logp[..., idx] - lam * ilm_logp[..., idx]
-    return out
 
 
 def _beam_rank_key(score, closed, hist, eos_id):
@@ -497,7 +383,7 @@ class MvdNet(nn.Module):
     def __init__(self, vocab, d_model=256, layers=4, heads=8,
                  dim_ff=1024, dropout=0.1, anisotropic=True,
                  pretrained=False, extra_chans: int = 0,
-                 stride: str = '8x16'):
+                 stride: str = '8x16', foveal_tap: bool = False):
         # NOTE: no max_tgt — target positions are runtime sinusoids
         # (corpus pages reach 4414 tokens; a fixed table crashes).
         # anisotropic=True (v2): 8x vertical / 16x horizontal encoder
@@ -509,6 +395,11 @@ class MvdNet(nn.Module):
         # denser visual grounding; only stride/padding hyperparameters
         # move, so timm weight shapes are unchanged. Default '8x16'
         # keeps the exact legacy path.
+        # foveal_tap=True taps Stage-0 (P2, 4x4 resolution, 96 ch) via
+        # avg+max pooling into the final memory grid so 2-4 px
+        # micro-glyphs (dots, accidentals, 128th flags) survive
+        # downsampling. Default False adds zero parameters (ckpt-22000
+        # state_dict compatible).
         super().__init__()
         if stride not in ('8x16', '4x8'):
             raise ValueError('stride must be 8x16 or 4x8, got %r' % stride)
@@ -523,6 +414,7 @@ class MvdNet(nn.Module):
         self.stride = stride
         self.pretrained = pretrained
         self.extra_chans = int(extra_chans or 0)
+        self.foveal_tap = bool(foveal_tap)
 
         trunk = convnext_tiny()
         self.encoder = trunk.features  # [B, 768, H/8, W/16] if
@@ -542,6 +434,16 @@ class MvdNet(nn.Module):
             else:
                 self._apply_anisotropic_stride()
         self.proj = nn.Conv2d(768, d_model, 1)
+        if self.foveal_tap:
+            # P2 foveal tap: avg+max pool Stage-0 [B, 96, H/4, W/4] to
+            # [B, 192, h, w] -> residual projection into d_model.
+            # Zero-initialized final conv makes step 0 bit-identical to
+            # the pre-tap checkpoint when warm-starting.
+            f_out = nn.Conv2d(d_model, d_model, 1)
+            nn.init.zeros_(f_out.weight)
+            nn.init.zeros_(f_out.bias)
+            self.foveal_proj = nn.Sequential(
+                nn.Conv2d(192, d_model, 1), nn.GELU(), f_out)
         self.mem_norm = nn.LayerNorm(d_model)
         # S13b dense auxiliary head: distills the 8 hybrid-extra
         # channels (frozen HeatNet 7-ch probs + staff grid) from raw
@@ -630,7 +532,7 @@ class MvdNet(nn.Module):
         feats[6] = nn.Sequential(
             norm4, _PadConv(conv4, (0, 1, 0, 1)))
 
-    def encode(self, images, mem_mask=None, augment=None):
+    def encode(self, images, mem_mask=None):
         """Encode images to a ``[B, h * w, d]`` memory sequence.
 
         ``mem_mask`` is an optional bool ``[B, h * w]``
@@ -641,22 +543,27 @@ class MvdNet(nn.Module):
         padding geometry into the memory. None (default) keeps the
         exact legacy full-spatial mean.
 
-        ``augment`` (spike S8, train-only) is a spec dict for
-        :func:`specaugment_latent`, applied to the encoder output
-        after CNN block 2 (``encoder[:SPECAUG_SPLIT]``). None
-        (default) keeps the exact legacy single-pass encode.
+        When ``self.foveal_tap`` is enabled, Stage-0 (P2, 4x4) features
+        are avg+max pooled to ``(h, w)`` and added as a residual before
+        DC-centering so micro-glyph peaks survive deep downsampling.
         """
         if mem_mask is not None and not mem_mask.any():
             # No masked cells (e.g. an S=4 eval strip): fall through to
             # the exact legacy full-spatial mean, bitwise identical.
             mem_mask = None
-        if augment is None:
-            feats = self.encoder(images)      # [B, 768, h, w]
+        if self.foveal_tap:
+            p2 = self.encoder[:2](images)     # [B, 96, H/4, W/4]
+            feats = self.encoder[2:](p2)      # [B, 768, h, w]
+            proj = self.proj(feats)           # [B, d, h, w]
+            h, w = proj.shape[2], proj.shape[3]
+            p2_pool = torch.cat([
+                F.adaptive_avg_pool2d(p2, (h, w)),
+                F.adaptive_max_pool2d(p2, (h, w)),
+            ], dim=1)                         # [B, 192, h, w]
+            proj = proj + self.foveal_proj(p2_pool)
         else:
-            feats = self.encoder[:SPECAUG_SPLIT](images)
-            feats = specaugment_latent(feats, augment)
-            feats = self.encoder[SPECAUG_SPLIT:](feats)
-        proj = self.proj(feats)               # [B, d, h, w]
+            feats = self.encoder(images)      # [B, 768, h, w]
+            proj = self.proj(feats)           # [B, d, h, w]
         if mem_mask is None:
             proj = proj - proj.mean(dim=(2, 3), keepdim=True)
         else:
@@ -732,15 +639,13 @@ class MvdNet(nn.Module):
             return xc, attention_spread(w)
         return xc
 
-    def forward(self, images, tgt_in, mem_mask=None, augment=None):
+    def forward(self, images, tgt_in, mem_mask=None):
         """Logits [B, T, V], one per input position (causal).
 
         ``mem_mask`` is an optional bool [B, S] memory_key_padding_mask
         (True = ignore) for batches with width-padded images.
-        ``augment`` (spike S8, train-only) is forwarded to
-        :meth:`encode`; None keeps the legacy path.
         """
-        mem = self.encode(images, mem_mask, augment)
+        mem = self.encode(images, mem_mask)
         n = tgt_in.shape[1]
         emb = self.tok_emb(tgt_in) + _sinusoidal_1d(
             n, self.d_model, tgt_in.device)[None]
@@ -804,13 +709,16 @@ class MvdNet(nn.Module):
             w = torch.ones(self.vocab, device=tgt.device)
             w[list(weight_ids)] = tok_weight
             ce_kw['weight'] = w
+        if augment is not None:
+            raise ValueError('spike-S8 latent SpecAugment was removed; '
+                             'pass augment=None')
         if sample_p <= 0.0:
-            logits = self(images, inp, mem_mask, augment)
+            logits = self(images, inp, mem_mask)
             return nn.functional.cross_entropy(
                 logits.reshape(-1, self.vocab), tgt.reshape(-1),
                 ignore_index=self.pad_id, **ce_kw)
         with torch.no_grad():
-            probe = self(images, inp, mem_mask, augment)
+            probe = self(images, inp, mem_mask)
             pred = probe.argmax(-1)
             keep = (torch.rand_like(inp.float()) >= sample_p)
             keep[:, 0] = True  # BOS always teacher
@@ -819,7 +727,7 @@ class MvdNet(nn.Module):
             keep = keep | (prev == self.pad_id)
             keep = keep | (pred == self.pad_id) | (pred == self.bos_id)
             mixed = torch.where(keep, inp, pred)
-        logits = self(images, mixed, mem_mask, augment)
+        logits = self(images, mixed, mem_mask)
         return nn.functional.cross_entropy(
             logits.reshape(-1, self.vocab), tgt.reshape(-1),
             ignore_index=self.pad_id, **ce_kw)
@@ -894,8 +802,7 @@ class MvdNet(nn.Module):
         return x, outs
 
     def _apply_knobs(self, logits, rows, min_len, eos_bias, rep_penalty,
-                     run_cap, cycle_repeats, no_repeat_ngram,
-                     ink_tol=None):
+                     run_cap, cycle_repeats, no_repeat_ngram):
         """Apply E4 free-gain knobs to one step's logits (in place).
 
         ``rows`` parallels the batch: dicts with ``state``
@@ -921,16 +828,6 @@ class MvdNet(nn.Module):
             allow, eos_ok = row['state'].allowed()
             if row['gen_len'] < min_len:
                 eos_ok = False
-            # Spike S1: unconsumed-ink EOS veto. While decoded note
-            # steps lag HeatNet notehead peaks (minus tolerance), EOS
-            # is forbidden even where the grammar allows it. Rows
-            # without ink peaks (RGB-only input, veto off) skip.
-            peaks = row.get('ink_peaks')
-            if ink_tol is not None and peaks is not None:
-                if row.get('ink_steps', 0) < peaks - ink_tol:
-                    eos_ok = False
-            # NOTE: flat `if eos_ok` (not `else`) — the veto `if`
-            # above must not capture the EOS-allow branch.
             if eos_ok:
                 allow = set(allow) | {self.eos_id}
             if run_cap and row['state'].run_len >= run_cap \
@@ -1037,8 +934,7 @@ class MvdNet(nn.Module):
                     strict=True, beam=3, len_alpha=0.6, min_len=0,
                     eos_bias=0.0, rep_penalty=1.0, run_cap=2,
                     cycle_repeats=12, no_repeat_ngram=0, fires=None,
-                    mem_mask=None, ink_eos_veto=False, ink_tol=2,
-                    ilme_lambda=0.0, ilme_ids=None, return_all=False,
+                    mem_mask=None, return_all=False,
                     adapt_steps=0, adapt_lr=0.1, adapt_rank=8):
         """Grammar-masked beam search with KV-cache + length norm.
 
@@ -1066,43 +962,18 @@ class MvdNet(nn.Module):
                     max_len=min(max_len, 564))['mem']
         nb = images.shape[0]
         device = images.device
-        # Spike S1: per-page HeatNet notehead peak budgets for the
-        # unconsumed-ink EOS veto. RGB-only input (C <= INK_NOTE_CH)
-        # yields None per page and the veto fails open.
-        ink_peaks = None
-        if ink_eos_veto and images.shape[1] > INK_NOTE_CH:
-            with torch.no_grad():
-                note = images[:, INK_NOTE_CH].detach().float().cpu()
-                ink_peaks = count_notehead_peaks(note)
         K = max(1, beam)
         mem_k = mem.repeat_interleave(K, dim=0)
         mask_k = (mem_mask.repeat_interleave(K, dim=0)
                   if mem_mask is not None else None)
         params, mems = self._cached_setup(mem_k)
         caches = [(None, None) for _ in self.decoder.layers]
-        # Spike S2: dual-pass ILM estimate. The ILM stream replays the
-        # same token history through the same decoder weights but with
-        # zeroed cross-attention memory (uniform attention = no image
-        # evidence), isolating the decoder-only prior. ``ilme_lambda``
-        # <= 0 skips the second pass entirely (legacy path, zero cost).
-        ilme_on = ilme_lambda is not None and ilme_lambda > 0
-        ilme_idx = (default_ilme_ids(self.eos_id) if ilme_ids is None
-                    else list(ilme_ids)) if ilme_on else None
-        if ilme_on:
-            mems0 = [(km.detach().clone().zero_(),
-                      vm.detach().clone().zero_()) for km, vm in mems]
-            caches_ilm = [(None, None) for _ in self.decoder.layers]
-        else:
-            mems0 = caches_ilm = None
         b = nb * K
         out = torch.full((b, 1), self.bos_id, dtype=torch.long,
                          device=device)
         rows = [{'state': grammar.PrefixState(strict=strict), 'hist': [],
-                 'ngrams': set(), 'gen_len': 0, 'closed': False,
-                 'ink_peaks': (ink_peaks[r // K]
-                               if ink_peaks is not None else None),
-                 'ink_steps': 0}
-                for r in range(b)]
+                 'ngrams': set(), 'gen_len': 0, 'closed': False}
+                for _ in range(b)]
         cum = torch.zeros(b, device=device)
         # First step is shared (all beams identical): run once via row 0
         # of each page, then fan out to K beams.
@@ -1111,20 +982,11 @@ class MvdNet(nn.Module):
             x, caches = self._cached_step(
                 params, mems, out[:, -1:], pos, caches, mask_k)
             nxt = self.out(x)[:, -1, :]
-            if ilme_on:
-                xi, caches_ilm = self._cached_step(
-                    params, mems0, out[:, -1:], pos, caches_ilm)
-                ilm_logp = torch.log_softmax(
-                    self.out(xi)[:, -1, :], dim=-1)
             if constrain:
                 self._apply_knobs(nxt, rows, min_len, eos_bias,
                                   rep_penalty, run_cap, cycle_repeats,
-                                  no_repeat_ngram,
-                                  ink_tol if ink_eos_veto else None)
+                                  no_repeat_ngram)
             logp = torch.log_softmax(nxt, dim=-1)
-            if ilme_on:
-                logp = apply_ilme(logp, ilm_logp, ilme_lambda,
-                                  ilme_idx)
             if not fanned:
                 # Top-K first tokens per page, then fan caches out.
                 first = logp[::K, :]
@@ -1141,16 +1003,6 @@ class MvdNet(nn.Module):
                            else None) for kc, vc in caches]
                 mems = [(km.index_select(0, order),
                          vm.index_select(0, order)) for km, vm in mems]
-                if ilme_on:
-                    caches_ilm = [
-                        (kc.index_select(0, order)
-                         if kc is not None else None,
-                         vc.index_select(0, order)
-                         if vc is not None else None)
-                        for kc, vc in caches_ilm]
-                    mems0 = [(km.index_select(0, order),
-                              vm.index_select(0, order))
-                             for km, vm in mems0]
                 if mask_k is not None:
                     mask_k = mask_k.index_select(0, order)
                 out = out.index_select(0, order)
@@ -1163,13 +1015,9 @@ class MvdNet(nn.Module):
                                      'hist': list(src['hist']),
                                      'ngrams': set(src['ngrams']),
                                      'gen_len': src['gen_len'],
-                                     'closed': False,
-                                     'ink_peaks': src.get('ink_peaks'),
-                                     'ink_steps': src.get('ink_steps', 0)})
+                                     'closed': False})
                         rows[-1]['hist'].append(int(topi[pg, k]))
                         rows[-1]['gen_len'] += 1
-                        if int(topi[pg, k]) in STEP_IDS:
-                            rows[-1]['ink_steps'] += 1
                         t = int(topi[pg, k])
                         if t == self.eos_id:
                             rows[-1]['closed'] = True
@@ -1214,10 +1062,6 @@ class MvdNet(nn.Module):
             order = sel_src
             caches = [(kc.index_select(0, order),
                        vc.index_select(0, order)) for kc, vc in caches]
-            if ilme_on:
-                caches_ilm = [(kc.index_select(0, order),
-                               vc.index_select(0, order))
-                              for kc, vc in caches_ilm]
             out = torch.cat([out.index_select(0, order),
                              sel_tok[:, None]], 1)
             new_rows = []
@@ -1227,9 +1071,7 @@ class MvdNet(nn.Module):
                       'hist': list(src['hist']),
                       'ngrams': set(src['ngrams']),
                       'gen_len': src['gen_len'],
-                      'closed': src['closed'],
-                      'ink_peaks': src.get('ink_peaks'),
-                      'ink_steps': src.get('ink_steps', 0)}
+                      'closed': src['closed']}
                 t = int(sel_tok[gi])
                 if cp['closed']:
                     # PAD self-loop: output already extended above;
@@ -1238,8 +1080,6 @@ class MvdNet(nn.Module):
                     continue
                 cp['hist'].append(t)
                 cp['gen_len'] += 1
-                if t in STEP_IDS:
-                    cp['ink_steps'] += 1
                 if t == self.eos_id:
                     cp['closed'] = True
                 else:

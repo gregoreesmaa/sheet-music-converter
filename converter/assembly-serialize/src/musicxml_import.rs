@@ -417,8 +417,11 @@ struct NoteEv {
 /// Measure-level dynamic mark (`dyn-pp` … `dyn-ff`, `dyn-sfz`) and/or
 /// hairpin wedge event (`hairpin-cresc-start`, `hairpin-dim-start`,
 /// `hairpin-stop`) from a `<direction>` block. Last wins per block.
+/// `notation_dynamic` carries the extended MusicXML dynamic set for
+/// `notation_events`, while `dynamic` stays on bekern's closed subset.
 struct DirEv {
     dynamic: Option<String>,
+    notation_dynamic: Option<String>,
     wedge: Option<String>,
 }
 
@@ -664,6 +667,100 @@ fn emit_headers(parts: &[PartHeader]) -> Vec<StaffHeader> {
         }
     }
     out
+}
+
+/// Measure-scoped header state for one document-global staff: active
+/// clef, key signature, and time signature at a given 1-based measure.
+/// Emitted at measure 1 (initial state) and at every subsequent measure
+/// where `<attributes>` changes clef, key, or time on that staff.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MeasureStaffHeader {
+    pub measure: u32,
+    pub staff: u32,
+    pub clef_sign: char,
+    pub clef_line: u32,
+    pub key_fifths: i32,
+    pub beats: u32,
+    pub beat_type: u32,
+}
+
+/// Collect [`MeasureStaffHeader`]s in document-global staff order:
+/// measure 1 establishes each staff's opening clef/key/time, and every
+/// later measure with an `<attributes>` change emits an updated record
+/// for each affected staff. Staff indexing mirrors [`staff_headers`]
+/// and [`notation_events`] exactly.
+pub fn measure_staff_headers(xml: &str) -> Result<Vec<MeasureStaffHeader>, String> {
+    let mut out: Vec<MeasureStaffHeader> = Vec::new();
+    let mut staff_base = 0u32;
+    for part_xml in elements(xml, "part") {
+        let measures = elements(part_xml, "measure");
+        let mut part_staves = 1u32;
+        let mut probe_staff = 1u32;
+        for meas in &measures {
+            for it in measure_items(meas) {
+                match it {
+                    Item::Attributes(a) => {
+                        if let Some(s) = a.staves {
+                            part_staves = part_staves.max(s.max(1));
+                        }
+                    }
+                    Item::Note(n) => {
+                        let local = n.staff.unwrap_or(probe_staff).max(1);
+                        probe_staff = local;
+                        part_staves = part_staves.max(local);
+                    }
+                    _ => {}
+                }
+            }
+        }
+        let n_staves = part_staves as usize;
+        let mut cur_clefs: Vec<(char, u32)> = vec![('G', 2); n_staves];
+        let mut cur_key: i32 = 0;
+        let mut cur_time: (u32, u32) = (4, 4);
+        for (ordinal0, meas) in measures.iter().enumerate() {
+            let measure = ordinal0 as u32 + 1;
+            let mut changed = vec![measure == 1; n_staves];
+            for it in measure_items(meas) {
+                if let Item::Attributes(a) = it {
+                    for (n, sign, line) in a.clefs {
+                        let idx = n.saturating_sub(1) as usize;
+                        if idx < n_staves && cur_clefs[idx] != (sign, line) {
+                            cur_clefs[idx] = (sign, line);
+                            changed[idx] = true;
+                        }
+                    }
+                    if let Some(k) = a.key_fifths {
+                        if cur_key != k {
+                            cur_key = k;
+                            changed.fill(true);
+                        }
+                    }
+                    if let Some(t) = a.time {
+                        let v = (t.beats, t.beat_type);
+                        if cur_time != v {
+                            cur_time = v;
+                            changed.fill(true);
+                        }
+                    }
+                }
+            }
+            for idx in 0..n_staves {
+                if changed[idx] {
+                    out.push(MeasureStaffHeader {
+                        measure,
+                        staff: staff_base + idx as u32,
+                        clef_sign: cur_clefs[idx].0,
+                        clef_line: cur_clefs[idx].1,
+                        key_fifths: cur_key,
+                        beats: cur_time.0,
+                        beat_type: cur_time.1,
+                    });
+                }
+            }
+        }
+        staff_base += part_staves;
+    }
+    Ok(out)
 }
 
 /// One engraved staff system: the measure span on one page between
@@ -1313,12 +1410,15 @@ pub struct NotationEvent {
     pub articulations: Vec<String>,
     pub slur_start: bool,
     pub slur_stop: bool,
+    pub dynamics: Vec<String>,
+    pub hairpins: Vec<String>,
 }
 
 /// [`score_events`] with nothing dropped: rests are emitted, voice is
 /// kept, spelling is verbatim, tuplet brackets are flagged, grace notes
-/// are flagged, attachment marks ride along. Same cursors, same staff
-/// indexing, same sort family — only the event record is complete.
+/// are flagged, attachment marks (articulations, slurs, dynamics,
+/// hairpins) ride along. Same cursors, same staff indexing, same sort
+/// family — only the event record is complete.
 pub fn notation_events(xml: &str) -> Result<Vec<NotationEvent>, String> {
     let mut out: Vec<NotationEvent> = Vec::new();
     let mut staff_base = 0u32;
@@ -1344,13 +1444,23 @@ pub fn notation_events(xml: &str) -> Result<Vec<NotationEvent>, String> {
             let mut cursor = 0i64;
             let mut last_onset = 0i64;
             let mut last_staff = 1u32;
+            let mut pend_dyns: Vec<String> = Vec::new();
+            let mut pend_hairpins: Vec<String> = Vec::new();
+            let mut last_plain: Option<usize> = None;
             for it in items {
                 match it {
                     Item::Attributes(_)
                     | Item::NewPage(_)
                     | Item::NewSystem
-                    | Item::Direction(_)
                     | Item::Barline(_) => {}
+                    Item::Direction(d) => {
+                        if let Some(tok) = d.notation_dynamic {
+                            pend_dyns.push(tok);
+                        }
+                        if let Some(tok) = d.wedge {
+                            pend_hairpins.push(tok);
+                        }
+                    }
                     Item::Backup(d) => {
                         cursor -= d;
                     }
@@ -1376,6 +1486,16 @@ pub fn notation_events(xml: &str) -> Result<Vec<NotationEvent>, String> {
                             ),
                             None => ('R', 0, -1, -1, true),
                         };
+                        let (mut dynamics, mut hairpins) = if !n.chord {
+                            (
+                                std::mem::take(&mut pend_dyns),
+                                std::mem::take(&mut pend_hairpins),
+                            )
+                        } else {
+                            (Vec::new(), Vec::new())
+                        };
+                        dynamics.sort();
+                        hairpins.sort();
                         out.push(NotationEvent {
                             measure,
                             onset: round3(onset as f64 / div),
@@ -1392,13 +1512,26 @@ pub fn notation_events(xml: &str) -> Result<Vec<NotationEvent>, String> {
                             articulations: n.articulations,
                             slur_start: n.slur_start,
                             slur_stop: n.slur_stop,
+                            dynamics,
+                            hairpins,
                         });
                         if !n.chord {
+                            last_plain = Some(out.len() - 1);
                             last_onset = cursor;
                             cursor += dur;
                         }
                     }
                 }
+            }
+            // Trailing directions after the measure's last event (e.g.
+            // `<wedge type="stop"/>` at bar end) retro-stamp onto the
+            // measure's final non-chord event.
+            if (!pend_dyns.is_empty() || !pend_hairpins.is_empty()) && last_plain.is_some() {
+                let idx = last_plain.unwrap();
+                out[idx].dynamics.extend(pend_dyns.drain(..));
+                out[idx].dynamics.sort();
+                out[idx].hairpins.extend(pend_hairpins.drain(..));
+                out[idx].hairpins.sort();
             }
         }
         staff_base += part_staves;
@@ -1566,7 +1699,9 @@ fn parse_attributes(s: &str) -> AttrEv {
     let mut rest = s;
     while let Some(p) = rest.find("<clef") {
         let body = &rest[p..];
-        let num = body
+        let open_end = body.find('>').unwrap_or(body.len());
+        let open_tag = &body[..open_end];
+        let num = open_tag
             .split("number=\"")
             .nth(1)
             .and_then(|t| t.split('"').next())
@@ -1760,8 +1895,22 @@ fn dyn_token_name(tag: &str) -> Option<&'static str> {
     }
 }
 
+/// Extended dynamic spellings for notation-as-written scoring (superset of
+/// [`dyn_token_name`]; bekern stays on the closed 7-token subset).
+fn notation_dyn_token_name(tag: &str) -> Option<String> {
+    if let Some(t) = dyn_token_name(tag) {
+        return Some(t.to_string());
+    }
+    match tag {
+        "pppp" | "ppp" | "fff" | "ffff" | "fp" | "sf" | "sfp" | "sfpp"
+        | "sffz" | "fz" | "rf" | "rfz" | "pf" | "n" => Some(format!("dyn-{tag}")),
+        _ => None,
+    }
+}
+
 fn parse_direction(s: &str) -> DirEv {
     let mut dynamic = None;
+    let mut notation_dynamic = None;
     if let Some(dd) = block_inclusive(s, "dynamics") {
         let open_end = dd.find('>').map(|q| q + 1).unwrap_or(dd.len());
         let inner = &dd[open_end..];
@@ -1772,6 +1921,7 @@ fn parse_direction(s: &str) -> DirEv {
                 .collect();
             if name != "/dynamics" {
                 dynamic = dyn_token_name(&name).map(str::to_string);
+                notation_dynamic = notation_dyn_token_name(&name);
             }
         }
     }
@@ -1790,7 +1940,11 @@ fn parse_direction(s: &str) -> DirEv {
         }
         pos += p + end;
     }
-    DirEv { dynamic, wedge }
+    DirEv {
+        dynamic,
+        notation_dynamic,
+        wedge,
+    }
 }
 
 fn parse_barline(open_tag: &str, body: &str) -> BarEv {
@@ -2116,7 +2270,7 @@ mod tests {
 
     #[test]
     fn notation_events_preserve_spelling_voice_and_marks() {
-        use super::{notation_events, NotationEvent};
+        use super::notation_events;
         let ev = notation_events(NOTATION).expect("notation events parse");
         // B#3 (midi 60) keeps step B / alter +1: never normalized to C.
         let bsharp = ev
@@ -2137,6 +2291,142 @@ mod tests {
         let e = ev.iter().find(|e| e.midi == 64).expect("E present");
         assert!(d.slur_start && !d.slur_stop);
         assert!(e.slur_stop && !e.slur_start);
+    }
+
+    #[test]
+    fn notation_events_extract_dynamics_and_hairpins_including_trailing() {
+        use super::notation_events;
+        let xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<score-partwise version="3.1">
+<part-list><score-part id="P1"><part-name>Piano</part-name></score-part></part-list>
+<part id="P1">
+<measure number="1">
+<attributes><divisions>4</divisions><time><beats>4</beats><beat-type>4</beat-type></time></attributes>
+<direction><direction-type><dynamics><mf/></dynamics></direction-type></direction>
+<direction><direction-type><wedge type="crescendo"/></direction-type></direction>
+<note><pitch><step>C</step><octave>4</octave></pitch><duration>4</duration><voice>1</voice></note>
+<note><chord/><pitch><step>E</step><octave>4</octave></pitch><duration>4</duration><voice>1</voice></note>
+<direction><direction-type><dynamics><ppp/></dynamics></direction-type></direction>
+<note><pitch><step>G</step><octave>4</octave></pitch><duration>4</duration><voice>1</voice></note>
+<direction><direction-type><wedge type="stop"/></direction-type></direction>
+</measure>
+</part>
+</score-partwise>"#;
+        let ev = notation_events(xml).expect("notation events parse");
+        assert_eq!(ev.len(), 3);
+        let c4 = ev.iter().find(|e| e.step == 'C').expect("C4");
+        let e4 = ev.iter().find(|e| e.step == 'E').expect("E4 chord tone");
+        let g4 = ev.iter().find(|e| e.step == 'G').expect("G4");
+        assert_eq!(c4.dynamics, vec!["dyn-mf".to_string()]);
+        assert_eq!(c4.hairpins, vec!["hairpin-cresc-start".to_string()]);
+        // Chord tone never steals directions.
+        assert!(e4.dynamics.is_empty() && e4.hairpins.is_empty());
+        // Extended dynamic + trailing wedge stop retro-stamped onto last plain event.
+        assert_eq!(g4.dynamics, vec!["dyn-ppp".to_string()]);
+        assert_eq!(g4.hairpins, vec!["hairpin-stop".to_string()]);
+    }
+
+    #[test]
+    fn notation_events_flag_grace_notes_distinct_from_normal() {
+        use super::notation_events;
+        let xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<score-partwise version="3.1">
+<part-list><score-part id="P1"><part-name>Voice</part-name></score-part></part-list>
+<part id="P1">
+<measure number="1">
+<attributes><divisions>4</divisions><time><beats>4</beats><beat-type>4</beat-type></time></attributes>
+<note><grace/><pitch><step>D</step><octave>5</octave></pitch><voice>1</voice><type>eighth</type></note>
+<note><pitch><step>C</step><octave>5</octave></pitch><duration>4</duration><voice>1</voice></note>
+</measure>
+</part>
+</score-partwise>"#;
+        let ev = notation_events(xml).expect("notation events parse");
+        assert_eq!(ev.len(), 2);
+        let grace = ev.iter().find(|e| e.grace).expect("grace note present");
+        let normal = ev.iter().find(|e| !e.grace).expect("normal note present");
+        assert_eq!((grace.step, grace.octave, grace.onset, grace.dur), ('D', 5, 0.0, 0.0));
+        assert_eq!((normal.step, normal.octave, normal.onset, normal.dur), ('C', 5, 0.0, 1.0));
+    }
+
+    #[test]
+    fn measure_staff_headers_capture_midstream_clef_key_time_changes() {
+        use super::{measure_staff_headers, MeasureStaffHeader};
+        let xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<score-partwise version="3.1">
+<part-list><score-part id="P1"><part-name>Piano</part-name></score-part></part-list>
+<part id="P1">
+<measure number="1">
+<attributes><divisions>4</divisions><staves>2</staves><key><fifths>0</fifths></key><time><beats>4</beats><beat-type>4</beat-type></time><clef number="1"><sign>G</sign><line>2</line></clef><clef number="2"><sign>F</sign><line>4</line></clef></attributes>
+<note><pitch><step>C</step><octave>4</octave></pitch><duration>4</duration><voice>1</voice><staff>1</staff></note>
+</measure>
+<measure number="2">
+<attributes><clef number="1"><sign>G</sign><line>2</line></clef></attributes>
+<note><pitch><step>D</step><octave>4</octave></pitch><duration>4</duration><voice>1</voice><staff>1</staff></note>
+</measure>
+<measure number="3">
+<attributes><clef number="2"><sign>G</sign><line>2</line></clef></attributes>
+<note><pitch><step>E</step><octave>4</octave></pitch><duration>4</duration><voice>1</voice><staff>1</staff></note>
+</measure>
+<measure number="4">
+<attributes><key><fifths>-2</fifths></key><time><beats>3</beats><beat-type>4</beat-type></time></attributes>
+<note><pitch><step>F</step><octave>4</octave></pitch><duration>4</duration><voice>1</voice><staff>1</staff></note>
+</measure>
+</part>
+</score-partwise>"#;
+        let got = measure_staff_headers(xml).expect("measure headers parse");
+        assert_eq!(
+            got,
+            vec![
+                MeasureStaffHeader {
+                    measure: 1,
+                    staff: 0,
+                    clef_sign: 'G',
+                    clef_line: 2,
+                    key_fifths: 0,
+                    beats: 4,
+                    beat_type: 4,
+                },
+                MeasureStaffHeader {
+                    measure: 1,
+                    staff: 1,
+                    clef_sign: 'F',
+                    clef_line: 4,
+                    key_fifths: 0,
+                    beats: 4,
+                    beat_type: 4,
+                },
+                // Measure 2 had a redundant G/2 on staff 1: no transition emitted.
+                // Measure 3 changed only staff 2 (index 1) from F/4 to G/2.
+                MeasureStaffHeader {
+                    measure: 3,
+                    staff: 1,
+                    clef_sign: 'G',
+                    clef_line: 2,
+                    key_fifths: 0,
+                    beats: 4,
+                    beat_type: 4,
+                },
+                // Measure 4 changed key + time for both staves of the part.
+                MeasureStaffHeader {
+                    measure: 4,
+                    staff: 0,
+                    clef_sign: 'G',
+                    clef_line: 2,
+                    key_fifths: -2,
+                    beats: 3,
+                    beat_type: 4,
+                },
+                MeasureStaffHeader {
+                    measure: 4,
+                    staff: 1,
+                    clef_sign: 'G',
+                    clef_line: 2,
+                    key_fifths: -2,
+                    beats: 3,
+                    beat_type: 4,
+                },
+            ]
+        );
     }
 
     #[test]

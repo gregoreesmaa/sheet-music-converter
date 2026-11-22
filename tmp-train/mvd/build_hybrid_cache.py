@@ -473,29 +473,34 @@ def stage_tracks(workdir, corpus, limit=None, keep_pngs=False, jobs=8):
         print('tracks: scratch PNGs removed', flush=True)
 
 
-def sidecar_path_for(img_path):
-    """``<stem>.hybrid.pt`` alongside the image (git-ignored corpus dirs)."""
+def sidecar_path_for(img_path, fmt='legacy'):
+    """``<stem>.hybrid.pt`` (legacy) or ``<stem>.hybrid.npz`` (compact)."""
     p = Path(img_path)
-    return p.parent / (p.stem + '.hybrid.pt')
+    suffix = '.hybrid.npz' if fmt == 'compact' else '.hybrid.pt'
+    return p.parent / (p.stem + suffix)
 
 
 def _sidecar_one(args):
-    """One jsonl table row -> ``<img>.hybrid.pt`` (raises nothing).
+    """One jsonl table row -> ``<img>.hybrid.pt`` or ``.hybrid.npz`` (raises nothing).
 
     Rectifies the corpus strip with its table curves (``rectify.py``
-    canonical canvas) and stores uint8 ``rgb`` / ``gray`` / ``staff``
-    blocks the training collate consumes directly, so per-step cost
-    is a ``torch.load`` plus one batched CUDA HeatNet forward — no
-    per-step rectify, no 400 GB tensor cache. A table whose ``w_in``
-    disagrees with the image width yields ``(img, 'skip', reason)``:
-    curves sampled at the wrong width would silently misplace lines.
+    canonical canvas) and writes either the legacy uncompressed
+    ``.hybrid.pt`` (backward-compatible default) or the compact lossless
+    ``.hybrid.npz`` (~13-20x smaller, omitting redundant ``gray`` and
+    deterministic ``staff``). A table whose ``w_in`` disagrees with the
+    image width yields ``(img, 'skip', reason)``: curves sampled at the
+    wrong width would silently misplace lines.
     """
-    corpus_s, row, height, target_sp = args
+    if len(args) == 4:
+        corpus_s, row, height, target_sp = args
+        fmt, codec = 'legacy', 'png'
+    else:
+        corpus_s, row, height, target_sp, fmt, codec = args
     from train import atomic_torch_save  # noqa: E402 (tmp+rename helper)
     import torch
     img_name = row['img']
     img_path = Path(corpus_s) / img_name
-    dest = sidecar_path_for(img_path)
+    dest = sidecar_path_for(img_path, fmt=fmt)
     if dest.exists():
         return (img_name, 'cached', '')
     try:
@@ -533,6 +538,23 @@ def _sidecar_one(args):
     if out_w > MAX_SIDECAR_WIDTH:
         return (img_name, 'skip',
                 'width %d > cap %d' % (out_w, MAX_SIDECAR_WIDTH))
+    if fmt == 'compact':
+        import compact_sidecar as cs
+        try:
+            cs.save_compact_sidecar(
+                dest,
+                rect_img,
+                img_name=img_name,
+                S=int(row.get('S', 0)),
+                sp=float(row.get('sp', 0.0)),
+                kind=row.get('kind', ''),
+                height=int(height),
+                target_sp=float(target_sp),
+                codec=codec,
+            )
+        except OSError as e:
+            return (img_name, 'skip', 'write: %s' % e)
+        return (img_name, 'ok', '')
     gray = np.array(rect_img.convert('L'), dtype=np.uint8)
     rgb = np.ascontiguousarray(np.array(rect_img, dtype=np.uint8))
     staff = (np.asarray(ref[0], dtype=np.float32) > 0.5).astype(np.uint8)
@@ -550,15 +572,17 @@ def _sidecar_one(args):
 
 
 def stage_sidecars(workdir, corpus, height=256, target_sp=10.0,
-                   limit=None, jobs=8):
-    """``hybrid_staff.jsonl`` tables -> per-strip ``.hybrid.pt`` sidecars.
+                   limit=None, jobs=8, fmt='legacy', codec='png'):
+    """``hybrid_staff.jsonl`` tables -> per-strip sidecars.
 
     Consumes every row with ``skip == False`` and a ``table`` (both
     ``kind=rows`` clean tables and ``kind=table`` degraded tables);
     already-built sidecars are kept (resume by existence). Rows whose
     image is missing or whose ``w_in`` mismatches are reported, not
     retried: ``train.py --hybrid-cache`` drops pairs without a
-    sidecar (skip-only-degraded policy).
+    sidecar (skip-only-degraded policy). Pass ``fmt='compact'`` to emit
+    compressed ``.hybrid.npz`` sidecars (~13-20x smaller than legacy
+    ``.hybrid.pt``).
     """
     side = workdir / 'hybrid_staff.jsonl'
     rows = [json.loads(ln) for ln in
@@ -567,7 +591,7 @@ def stage_sidecars(workdir, corpus, height=256, target_sp=10.0,
               if not r.get('skip') and isinstance(r.get('table'), dict)]
     if limit:
         usable = usable[:limit]
-    calls = [(str(corpus), r, height, target_sp) for r in usable]
+    calls = [(str(corpus), r, height, target_sp, fmt, codec) for r in usable]
     if jobs <= 1:
         outs = [_sidecar_one(c) for c in calls]
     else:
@@ -956,6 +980,13 @@ def main():
                     help='sys-dev dir for the sysdev stage '
                          '(default: data-gen/score-corpus/gate20/sys-dev)')
     ap.add_argument('--keep-pngs', action='store_true')
+    ap.add_argument('--format', dest='sidecar_format', default='legacy',
+                    choices=('legacy', 'compact'),
+                    help='sidecar format for --stage sidecars: legacy '
+                         '(.hybrid.pt) or compact (.hybrid.npz, ~13-20x '
+                         'smaller)')
+    ap.add_argument('--codec', default='png', choices=('png', 'webp'),
+                    help='lossless image codec for --format compact')
     args = ap.parse_args()
     corpus, workdir = Path(args.corpus), Path(args.workdir)
     workdir.mkdir(parents=True, exist_ok=True)
@@ -967,7 +998,8 @@ def main():
                       strength=args.strength)
     elif args.stage == 'sidecars':
         stage_sidecars(workdir, corpus, height=args.height, limit=args.limit,
-                       jobs=args.jobs)
+                       jobs=args.jobs, fmt=args.sidecar_format,
+                       codec=args.codec)
     elif args.stage == 'sysdev':
         sysdev = (Path(args.sysdev) if args.sysdev else
                   (REPO_ROOT / 'data-gen' / 'score-corpus' / 'gate20'

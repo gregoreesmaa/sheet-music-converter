@@ -195,9 +195,9 @@ def test_tok_dropout_content_only():
     captured = {}
     real_forward = net.forward
 
-    def _spy(images, tgt_in, mem_mask=None, augment=None):
+    def _spy(images, tgt_in, mem_mask=None):
         captured['inp'] = tgt_in.clone()
-        return real_forward(images, tgt_in, mem_mask, augment)
+        return real_forward(images, tgt_in, mem_mask)
 
     net.forward = _spy
     real_randint = torch.randint

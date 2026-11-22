@@ -1,4 +1,0 @@
-# system-crop STUB - not training supervision (anchor: stub-cumulative-detected-barlines; headers carried forward).
-# page ds0324-7_degraded system 5 layout_bbox [0, 2014, 1778, 2093] crop_bbox [0, 2005, 1778, 2102] bars 14-18
-clef-G-2 key+0 time-4-4
-span bars 14-18

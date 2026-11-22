@@ -216,78 +216,23 @@ pub fn run_pointwise(
     result
 }
 
-/// Dispatch one stage on device-resident buffers (no upload/download).
-/// The fused pipeline chains these with ping-pong buffers: upload once,
-/// N stages, download once.
-#[allow(dead_code)]
-pub fn run_device(
-    device: &wgpu::Device,
-    queue: &wgpu::Queue,
-    pipeline: &wgpu::ComputePipeline,
-    tag: &str,
-    src: &wgpu::Buffer,
-    dst: &wgpu::Buffer,
-    dims: [u32; 4],
-    prm: [f32; 16],
-    dw: u32,
-    dh: u32,
-) {
-    use wgpu::util::DeviceExt;
-    let dims_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-        label: None,
-        contents: bytemuck::cast_slice(&dims),
-        usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-    });
-    let prm_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-        label: None,
-        contents: bytemuck::cast_slice(&prm),
-        usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-    });
-    let bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
-        label: Some(tag),
-        layout: &pipeline.get_bind_group_layout(0),
-        entries: &[
-            wgpu::BindGroupEntry { binding: 0, resource: src.as_entire_binding() },
-            wgpu::BindGroupEntry { binding: 1, resource: dst.as_entire_binding() },
-            wgpu::BindGroupEntry { binding: 2, resource: dims_buf.as_entire_binding() },
-            wgpu::BindGroupEntry { binding: 3, resource: prm_buf.as_entire_binding() },
-        ],
-    });
-    let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
-    {
-        let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor::default());
-        pass.set_pipeline(pipeline);
-        pass.set_bind_group(0, &bind, &[]);
-        pass.dispatch_workgroups(dw.div_ceil(16), dh.div_ceil(16), 1);
-    }
-    queue.submit(Some(enc.finish()));
-}
-
 pub struct GpuContext {
     device: wgpu::Device,
     queue: wgpu::Queue,
     resample_pipeline: wgpu::ComputePipeline,
-    paper_pipeline: wgpu::ComputePipeline,
     noise_pipeline: wgpu::ComputePipeline,
     lighting_pipeline: wgpu::ComputePipeline,
-    motion_pipeline: wgpu::ComputePipeline,
     ca_pipeline: wgpu::ComputePipeline,
     grain_pipeline: wgpu::ComputePipeline,
     bend_pipeline: wgpu::ComputePipeline,
-    lens_pipeline: wgpu::ComputePipeline,
-    blur_pipeline: wgpu::ComputePipeline,
-    /// Tilt-capable blur for the resident chain (`chain::CHAIN_BLUR`;
-    /// uniform mode is bit-exact vs `blur_pipeline`).
+    /// Tilt-capable blur used by both `blur()` (uniform) and `chain_full()`
+    /// (uniform or tilt-shift smoothstep focus band).
     chain_blur_pipeline: wgpu::ComputePipeline,
     /// Fused rotate+downscale affine pass (`AFFINE_SHADER`).
     affine_pipeline: wgpu::ComputePipeline,
-    /// Single-pass bend+perspective via the hardware bilinear sampler
-    /// (`BEND_PERSP_SAMPLE_SHADER`).
-    bend_persp_sample_pipeline: wgpu::ComputePipeline,
 }
 
 /// Knobs for lighting stage 5: glare disc, shadow direction, vignette.
-#[allow(dead_code)]
 #[derive(Clone, Copy)]
 pub struct LightingKnobs {
     pub gx: f32,
@@ -301,25 +246,7 @@ pub struct LightingKnobs {
     pub vignette_strength: f32,
 }
 
-/// Knobs for the paper aging field, mirroring degrade_paper's sampled values.
-#[allow(dead_code)]
-#[derive(Clone, Copy)]
-pub struct PaperKnobs {
-    /// Sine phases (o1..o4).
-    pub o: [f32; 4],
-    /// Strength-scaled knobs: yellowing, mottle, edge, cockle.
-    pub k: [f32; 4],
-    pub laid_amp: f32,
-    pub wcx: f32,
-    pub wcy: f32,
-    pub wr: f32,
-    /// Strength-scaled water amount (0 = dry).
-    pub wa: f32,
-}
-
-#[allow(dead_code)]
 /// Knobs for the stage-1 paper grain field.
-#[allow(dead_code)]
 #[derive(Clone, Copy)]
 pub struct GrainKnobs {
     pub sigma: f32,
@@ -434,19 +361,25 @@ impl GpuContext {
             compilation_options: wgpu::PipelineCompilationOptions::default(),
             cache: None,
         });
-        let paper_pipeline = make_pipeline(&device, "paper", PAPER_SHADER);
         let noise_pipeline = make_pipeline(&device, "noise", NOISE_SHADER);
         let lighting_pipeline = make_pipeline(&device, "lighting", LIGHTING_SHADER);
-        let motion_pipeline = make_pipeline(&device, "motion", MOTION_SHADER);
         let ca_pipeline = make_pipeline(&device, "ca", CA_SHADER);
         let grain_pipeline = make_pipeline(&device, "grain", GRAIN_SHADER);
         let bend_pipeline = make_pipeline(&device, "bend", BEND_SHADER);
-        let lens_pipeline = make_pipeline(&device, "lens", LENS_SHADER);
-        let blur_pipeline = make_pipeline(&device, "blur", BLUR_SHADER);
         let chain_blur_pipeline = make_pipeline(&device, "chain-blur", CHAIN_BLUR);
         let affine_pipeline = make_pipeline(&device, "affine", AFFINE_SHADER);
-        let bend_persp_sample_pipeline = make_pipeline(&device, "bend-persp-sample", BEND_PERSP_SAMPLE_SHADER);
-        Ok(Self { device, queue, resample_pipeline, paper_pipeline, noise_pipeline, lighting_pipeline, motion_pipeline, ca_pipeline, grain_pipeline, bend_pipeline, lens_pipeline, blur_pipeline, chain_blur_pipeline, affine_pipeline, bend_persp_sample_pipeline })
+        Ok(Self {
+            device,
+            queue,
+            resample_pipeline,
+            noise_pipeline,
+            lighting_pipeline,
+            ca_pipeline,
+            grain_pipeline,
+            bend_pipeline,
+            chain_blur_pipeline,
+            affine_pipeline,
+        })
     }
 
     /// Inverse-map `src` (w x h interleaved RGB f32) through row-major 3x3
@@ -615,79 +548,6 @@ impl GpuContext {
         result
     }
 
-    /// Run the paper aging field over `src` (w x h interleaved RGB f32).
-    /// Foxing spots and fibers stay on CPU (sparse); this ports the dense
-    /// per-pixel field, which dominates paper-stage cost.
-    #[allow(dead_code)]
-    pub fn paper_field(&self, src_host: &[f32], w: u32, h: u32, knobs: PaperKnobs) -> Vec<f32> {
-        use wgpu::util::DeviceExt;
-        let n = (w * h * 3) as usize;
-        let src = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("paper-src"),
-            contents: bytemuck::cast_slice(src_host),
-            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
-        });
-        let dst = self.device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("paper-dst"),
-            size: (n * std::mem::size_of::<f32>()) as u64,
-            usage: wgpu::BufferUsages::STORAGE
-                | wgpu::BufferUsages::COPY_SRC
-                | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-        let dims: [u32; 4] = [w, h, w, h];
-        let dims_buf = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("paper-dims"),
-            contents: bytemuck::cast_slice(&dims),
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-        });
-        let prm = [
-            knobs.o[0], knobs.o[1], knobs.o[2], knobs.o[3],
-            knobs.k[0], knobs.k[1], knobs.k[2], knobs.k[3],
-            knobs.laid_amp, knobs.wcx, knobs.wcy, knobs.wr,
-            knobs.wa, 0.0, 0.0, 0.0,
-        ];
-        let prm_buf = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("paper-prm"),
-            contents: bytemuck::cast_slice(&prm),
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-        });
-        let bind = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("paper-bind"),
-            layout: &self.paper_pipeline.get_bind_group_layout(0),
-            entries: &[
-                wgpu::BindGroupEntry { binding: 0, resource: src.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 1, resource: dst.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 2, resource: dims_buf.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 3, resource: prm_buf.as_entire_binding() },
-            ],
-        });
-        let staging = self.device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("paper-staging"),
-            size: (n * std::mem::size_of::<f32>()) as u64,
-            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-        let mut enc = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
-        {
-            let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor::default());
-            pass.set_pipeline(&self.paper_pipeline);
-            pass.set_bind_group(0, &bind, &[]);
-            pass.dispatch_workgroups(w.div_ceil(16), h.div_ceil(16), 1);
-        }
-        enc.copy_buffer_to_buffer(&dst, 0, &staging, 0, (n * std::mem::size_of::<f32>()) as u64);
-        self.queue.submit(Some(enc.finish()));
-        let slice = staging.slice(..);
-        slice.map_async(wgpu::MapMode::Read, |_| {});
-        self.device.poll(wgpu::PollType::wait_indefinitely()).expect("poll failed");
-        let view = slice.get_mapped_range().expect("map failed");
-        let out: &[f32] = bytemuck::cast_slice(&view);
-        let result = out.to_vec();
-        drop(view);
-        staging.unmap();
-        result
-    }
-
     /// Apply lighting: glare + directional shadow + vignette.
     #[allow(dead_code)]
     pub fn lighting(&self, src_host: &[f32], w: u32, h: u32, k: LightingKnobs) -> Vec<f32> {
@@ -706,162 +566,6 @@ impl GpuContext {
         run_pointwise(&self.device, &self.queue, &self.lighting_pipeline, "lighting", src_host, w, h, prm)
     }
 
-    /// Directional box blur along `theta_deg` with integer `radius`.
-    #[allow(dead_code)]
-    pub fn motion(&self, src_host: &[f32], w: u32, h: u32, theta_deg: f32, radius: u32) -> Vec<f32> {
-        let th = theta_deg.to_radians();
-        let prm = [
-            th.cos(), th.sin(), radius as f32, 0.0,
-            0.0, 0.0, 0.0, 0.0,
-            0.0, 0.0, 0.0, 0.0,
-            0.0, 0.0, 0.0, 0.0,
-        ];
-        run_pointwise(&self.device, &self.queue, &self.motion_pipeline, "motion", src_host, w, h, prm)
-    }
-
-    /// Full fused chain on device: upload once, warp -> rotate -> paper ->
-    /// lighting -> chromatic -> motion -> noise, download once. Buffers stay
-    /// resident; only two host transfers per image regardless of stage count.
-    /// Returns (pixels, out_w, out_h). Rotation expands the canvas.
-    #[allow(dead_code)]
-    pub fn fused(
-        &self,
-        src_host: &[f32],
-        w: u32,
-        h: u32,
-        warp_inv: [f32; 9],
-        rot_deg: f32,
-        paper: PaperKnobs,
-        light: LightingKnobs,
-        ca_px: f32,
-        motion_theta_deg: f32,
-        motion_radius: u32,
-        noise_sigma: f32,
-        noise_seed: u32,
-    ) -> (Vec<f32>, u32, u32) {
-        use wgpu::util::DeviceExt;
-        // Final dims after rotation (the only stage that changes size).
-        let th = rot_deg.to_radians();
-        let (sn, cs) = (th.sin().abs(), th.cos().abs());
-        let (w2, h2) = (
-            ((w as f32) * cs + (h as f32) * sn).ceil().max(1.0) as u32,
-            ((w as f32) * sn + (h as f32) * cs).ceil().max(1.0) as u32,
-        );
-        let nmax = (w2 * h2 * 3) as usize;
-        let bytes = (nmax * std::mem::size_of::<f32>()) as u64;
-        let mkbuf = |label: &str| {
-            self.device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some(label),
-                size: bytes,
-                usage: wgpu::BufferUsages::STORAGE
-                    | wgpu::BufferUsages::COPY_SRC
-                    | wgpu::BufferUsages::COPY_DST,
-                mapped_at_creation: false,
-            })
-        };
-        let up = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("fused-up"),
-            contents: bytemuck::cast_slice(src_host),
-            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
-        });
-        let mut a = mkbuf("fused-a");
-        let mut b = mkbuf("fused-b");
-        let fill_paper = [246.0, 243.0, 236.0, 0.0];
-        let fill_desk = [25.0, 25.0, 30.0, 0.0];
-        // 1. warp (same dims). Rows padded like resample(): each matrix
-        // row occupies a vec4 slot.
-        let wp = [
-            warp_inv[0], warp_inv[1], warp_inv[2], 0.0,
-            warp_inv[3], warp_inv[4], warp_inv[5], 0.0,
-            warp_inv[6], warp_inv[7], warp_inv[8], 0.0,
-            246.0, 243.0, 236.0, 0.0,
-        ];
-        run_device(&self.device, &self.queue, &self.resample_pipeline, "f-warp", &up, &a, [w, h, w, h], wp, w, h);
-        // 2. rotation (expanded dims).
-        let (snt, cst) = (th.sin(), th.cos());
-        let (cx0, cy0) = (w as f32 / 2.0, h as f32 / 2.0);
-        let (cx1, cy1) = (w2 as f32 / 2.0, h2 as f32 / 2.0);
-        let rinv = [
-            cst, snt, cx0 - cst * cx1 - snt * cy1,
-            -snt, cst, cy0 + snt * cx1 - cst * cy1,
-            0.0, 0.0, 1.0,
-        ];
-        let rp = [
-            rinv[0], rinv[1], rinv[2], 0.0,
-            rinv[3], rinv[4], rinv[5], 0.0,
-            rinv[6], rinv[7], rinv[8], 0.0,
-            fill_desk[0], fill_desk[1], fill_desk[2], 0.0,
-        ];
-        run_device(&self.device, &self.queue, &self.resample_pipeline, "f-rot", &a, &b, [w, h, w2, h2], rp, w2, h2);
-        std::mem::swap(&mut a, &mut b);
-        let (cw, ch) = (w2, h2);
-        // 3. paper.
-        let pp = [
-            paper.o[0], paper.o[1], paper.o[2], paper.o[3],
-            paper.k[0], paper.k[1], paper.k[2], paper.k[3],
-            paper.laid_amp, paper.wcx, paper.wcy, paper.wr,
-            paper.wa, 0.0, 0.0, 0.0,
-        ];
-        run_device(&self.device, &self.queue, &self.paper_pipeline, "f-paper", &a, &b, [cw, ch, cw, ch], pp, cw, ch);
-        std::mem::swap(&mut a, &mut b);
-        // 4. lighting.
-        let wf = cw as f32;
-        let hf = ch as f32;
-        let lp = [
-            light.gx, light.gy, light.glare_radius, light.glare_alpha,
-            light.sh_dx, light.sh_dy, light.shadow_strength, light.vignette_strength,
-            wf / 2.0, hf / 2.0, (wf * wf + hf * hf).sqrt().max(1.0), ((wf / 2.0).powi(2) + (hf / 2.0).powi(2)).sqrt().max(1.0),
-            0.0, 0.0, 0.0, 0.0,
-        ];
-        run_device(&self.device, &self.queue, &self.lighting_pipeline, "f-light", &a, &b, [cw, ch, cw, ch], lp, cw, ch);
-        std::mem::swap(&mut a, &mut b);
-        // 5. chromatic aberration.
-        let mut cp = [0.0f32; 16];
-        cp[0..4].copy_from_slice(&[wf / 2.0, hf / 2.0, wf, hf]);
-        cp[4..8].copy_from_slice(&[246.0, 243.0, 236.0, ca_px]);
-        run_device(&self.device, &self.queue, &self.ca_pipeline, "f-ca", &a, &b, [cw, ch, cw, ch], cp, cw, ch);
-        std::mem::swap(&mut a, &mut b);
-        // 6. motion blur.
-        let mt = motion_theta_deg.to_radians();
-        let mp = [
-            mt.cos(), mt.sin(), motion_radius as f32, 0.0,
-            0.0, 0.0, 0.0, 0.0,
-            0.0, 0.0, 0.0, 0.0,
-            0.0, 0.0, 0.0, 0.0,
-        ];
-        run_device(&self.device, &self.queue, &self.motion_pipeline, "f-motion", &a, &b, [cw, ch, cw, ch], mp, cw, ch);
-        std::mem::swap(&mut a, &mut b);
-        // 7. noise.
-        let np = [
-            noise_sigma, f32::from_bits(noise_seed), 0.0, 0.0,
-            0.0, 0.0, 0.0, 0.0,
-            0.0, 0.0, 0.0, 0.0,
-            0.0, 0.0, 0.0, 0.0,
-        ];
-        run_device(&self.device, &self.queue, &self.noise_pipeline, "f-noise", &a, &b, [cw, ch, cw, ch], np, cw, ch);
-        std::mem::swap(&mut a, &mut b);
-        // 8. download final (in `a` after the last swap).
-        let staging = self.device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("fused-staging"),
-            size: bytes,
-            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-        let mut enc = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
-        enc.copy_buffer_to_buffer(&a, 0, &staging, 0, bytes);
-        self.queue.submit(Some(enc.finish()));
-        let slice = staging.slice(..);
-        slice.map_async(wgpu::MapMode::Read, |_| {});
-        self.device.poll(wgpu::PollType::wait_indefinitely()).expect("poll failed");
-        let view = slice.get_mapped_range().expect("map failed");
-        let out: &[f32] = bytemuck::cast_slice(&view);
-        let result = out.to_vec();
-        drop(view);
-        staging.unmap();
-        let _ = fill_paper;
-        (result, cw, ch)
-    }
-
     /// Chromatic aberration: R/B sampled along the center radius.
     #[allow(dead_code)]
     pub fn chromatic(&self, src_host: &[f32], w: u32, h: u32, ca_px: f32) -> Vec<f32> {
@@ -874,10 +578,6 @@ impl GpuContext {
         run_pointwise(&self.device, &self.queue, &self.ca_pipeline, "ca", src_host, w, h, prm)
     }
 
-    /// Add Gaussian sensor noise (Box-Muller over a hash PRNG).
-    /// `seed` selects an independent stream; identical inputs + seed give
-    /// identical bytes. Validated statistically, not bit-exact vs CPU.
-    #[allow(dead_code)]
     /// Stage-1 grain: hash-stream variant of the CPU ChaCha loop.
     #[allow(dead_code)]
     pub fn grain(&self, src_host: &[f32], w: u32, h: u32, k: GrainKnobs) -> Vec<f32> {
@@ -902,19 +602,6 @@ impl GpuContext {
         run_pointwise(&self.device, &self.queue, &self.bend_pipeline, "bend", src_host, w, h, prm)
     }
 
-    /// Stage-3c radial lens distortion (same dims, paper-tone BG fill).
-    #[allow(dead_code)]
-    pub fn lens(&self, src_host: &[f32], w: u32, h: u32, k1: f32, k2: f32) -> Vec<f32> {
-        let norm = (w.min(h) as f32 / 2.0).max(1.0);
-        let prm = [
-            w as f32 / 2.0, h as f32 / 2.0, norm, 0.0,
-            k1, k2, 0.0, 0.0,
-            0.0, 0.0, 0.0, 0.0,
-            0.0, 0.0, 0.0, 0.0,
-        ];
-        run_pointwise(&self.device, &self.queue, &self.lens_pipeline, "lens", src_host, w, h, prm)
-    }
-
     /// Stage-4 gaussian defocus blur (clamped edges). Radius 0 = identity.
     #[allow(dead_code)]
     pub fn blur(&self, src_host: &[f32], w: u32, h: u32, sigma: f32) -> Vec<f32> {
@@ -925,8 +612,7 @@ impl GpuContext {
             0.0, 0.0, 0.0, 0.0,
             0.0, 0.0, 0.0, 0.0,
         ];
-        run_pointwise(&self.device, &self.queue, &self.blur_pipeline, "blur", src_host, w, h, prm)
-
+        run_pointwise(&self.device, &self.queue, &self.chain_blur_pipeline, "blur", src_host, w, h, prm)
     }
 
     /// Resident single-submit run of the dense photo-degrade stages on the
@@ -968,7 +654,12 @@ impl GpuContext {
         } else {
             (w, h)
         };
-        let nmax = (w * h).max(w2 * h2) * 3;
+        let (out_w, out_h) = if cfg.run_affine {
+            (cfg.affine_nw.max(1), cfg.affine_nh.max(1))
+        } else {
+            (w2, h2)
+        };
+        let nmax = (w * h).max(w2 * h2).max(out_w * out_h) * 3;
         let bytes = (nmax as usize * std::mem::size_of::<f32>()) as u64;
         let up = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("chain-up"),
@@ -1136,10 +827,18 @@ impl GpuContext {
                 std::mem::swap(&mut ping, &mut pong);
                 head = false;
             }
+            // 9. terminal fused rotate+downscale affine pass (desk-tone fill).
+            if cfg.run_affine {
+                let prm = rotscale_prm(cfg.affine_rows, cfg.affine_meta, [25.0, 25.0, 30.0]);
+                let src = if head { &up } else { &pong };
+                dispatch(&self.affine_pipeline, "c-affine", src, &ping, [w2, h2, out_w, out_h], prm);
+                std::mem::swap(&mut ping, &mut pong);
+                head = false;
+            }
         }
         // Single download of the final resident buffer (`up` is still
         // current when every stage was skipped).
-        let final_n = (w2 * h2 * 3) as usize;
+        let final_n = (out_w * out_h * 3) as usize;
         let final_bytes = (final_n * std::mem::size_of::<f32>()) as u64;
         let staging = self.device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("chain-staging"),
@@ -1158,555 +857,7 @@ impl GpuContext {
         let result = out.to_vec();
         drop(view);
         staging.unmap();
-        (result, w2, h2)
-    }
-
-    /// Fused lighting + chromatic aberration in ONE upload/compute/download
-    /// round-trip: lighting writes (internally clamped) pixels to a resident
-    /// buffer and chromatic samples them in the same submission. Bit-identical
-    /// to `lighting()` followed by `chromatic()` — same kernels, same order,
-    /// both clamp internally — with one host transfer and one device sync
-    /// instead of two.
-    #[allow(dead_code)]
-    pub fn light_ca(
-        &self,
-        src_host: &[f32],
-        w: u32,
-        h: u32,
-        k: LightingKnobs,
-        ca_px: f32,
-    ) -> Vec<f32> {
-        use wgpu::util::DeviceExt;
-        let n = (w * h * 3) as usize;
-        let bytes = (n * std::mem::size_of::<f32>()) as u64;
-        let up = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("lc-up"),
-            contents: bytemuck::cast_slice(src_host),
-            usage: wgpu::BufferUsages::STORAGE
-                | wgpu::BufferUsages::COPY_DST
-                | wgpu::BufferUsages::COPY_SRC,
-        });
-        let mid = self.device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("lc-mid"),
-            size: bytes,
-            usage: wgpu::BufferUsages::STORAGE
-                | wgpu::BufferUsages::COPY_SRC
-                | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-        // One dims buffer shared by both bind groups (same dims throughout).
-        let dims: [u32; 4] = [w, h, w, h];
-        let dims_buf = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("lc-dims"),
-            contents: bytemuck::cast_slice(&dims),
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-        });
-        // Same prm construction as lighting() and chromatic().
-        let wf = w as f32;
-        let hf = h as f32;
-        let lprm = [
-            k.gx, k.gy, k.glare_radius, k.glare_alpha,
-            k.sh_dx, k.sh_dy, k.shadow_strength, k.vignette_strength,
-            wf / 2.0, hf / 2.0,
-            (wf * wf + hf * hf).sqrt().max(1.0),
-            ((wf / 2.0).powi(2) + (hf / 2.0).powi(2)).sqrt().max(1.0),
-            0.0, 0.0, 0.0, 0.0,
-        ];
-        let cprm = [
-            wf / 2.0, hf / 2.0, wf, hf,
-            246.0, 243.0, 236.0, ca_px,
-            0.0, 0.0, 0.0, 0.0,
-            0.0, 0.0, 0.0, 0.0,
-        ];
-        let lprm_buf = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("lc-lprm"),
-            contents: bytemuck::cast_slice(&lprm),
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-        });
-        let cprm_buf = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("lc-cprm"),
-            contents: bytemuck::cast_slice(&cprm),
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-        });
-        let light_bind = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("lc-light"),
-            layout: &self.lighting_pipeline.get_bind_group_layout(0),
-            entries: &[
-                wgpu::BindGroupEntry { binding: 0, resource: up.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 1, resource: mid.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 2, resource: dims_buf.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 3, resource: lprm_buf.as_entire_binding() },
-            ],
-        });
-        let ca_bind = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("lc-ca"),
-            layout: &self.ca_pipeline.get_bind_group_layout(0),
-            entries: &[
-                wgpu::BindGroupEntry { binding: 0, resource: mid.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 1, resource: up.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 2, resource: dims_buf.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 3, resource: cprm_buf.as_entire_binding() },
-            ],
-        });
-        let staging = self.device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("lc-staging"),
-            size: bytes,
-            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-        // One encoder, two compute passes, one submit, one readback.
-        let mut enc = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
-        {
-            let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor::default());
-            pass.set_pipeline(&self.lighting_pipeline);
-            pass.set_bind_group(0, &light_bind, &[]);
-            pass.dispatch_workgroups(w.div_ceil(16), h.div_ceil(16), 1);
-        }
-        {
-            let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor::default());
-            pass.set_pipeline(&self.ca_pipeline);
-            pass.set_bind_group(0, &ca_bind, &[]);
-            pass.dispatch_workgroups(w.div_ceil(16), h.div_ceil(16), 1);
-        }
-        enc.copy_buffer_to_buffer(&up, 0, &staging, 0, bytes);
-        self.queue.submit(Some(enc.finish()));
-        let slice = staging.slice(..);
-        slice.map_async(wgpu::MapMode::Read, |_| {});
-        self.device.poll(wgpu::PollType::wait_indefinitely()).expect("poll failed");
-        let view = slice.get_mapped_range().expect("map failed");
-        let out: &[f32] = bytemuck::cast_slice(&view);
-        let result = out.to_vec();
-        drop(view);
-        staging.unmap();
-        result
-    }
-
-    /// Extended lighting+capture stage: lighting + chromatic + motion blur in
-    /// ONE upload/compute/download round-trip on resident buffers (three
-    /// dispatches, one submit, one device sync). Bit-identical to
-    /// `lighting()` followed by `chromatic()` followed by `motion()` — same
-    /// kernels, same order, each clamping internally — with two host
-    /// transfers and two device syncs eliminated per image.
-    ///
-    /// Design note: a TRUE single-kernel fold (evaluating lighting+CA at
-    /// every motion tap) does not fit the existing chain plumbing — light
-    /// (12 floats) + CA (8) + motion (4) need 24 uniform floats vs the
-    /// load-bearing 16-float uniform shape — so this is a separate chain
-    /// stage reusing resident buffers (the sepblur lesson: no second
-    /// device, no extra round-trips), not a second device or extra pass.
-    /// `theta_deg`/`radius` pack exactly like `motion()`.
-    #[allow(dead_code)]
-    pub fn light_ca_motion(
-        &self,
-        src_host: &[f32],
-        w: u32,
-        h: u32,
-        k: LightingKnobs,
-        ca_px: f32,
-        motion_theta_deg: f32,
-        motion_radius: u32,
-    ) -> Vec<f32> {
-        use wgpu::util::DeviceExt;
-        let n = (w * h * 3) as usize;
-        let bytes = (n * std::mem::size_of::<f32>()) as u64;
-        let up = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("lcm-up"),
-            contents: bytemuck::cast_slice(src_host),
-            usage: wgpu::BufferUsages::STORAGE
-                | wgpu::BufferUsages::COPY_DST
-                | wgpu::BufferUsages::COPY_SRC,
-        });
-        let mid = self.device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("lcm-mid"),
-            size: bytes,
-            usage: wgpu::BufferUsages::STORAGE
-                | wgpu::BufferUsages::COPY_SRC
-                | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-        // One dims buffer shared by all three bind groups (same dims).
-        let dims: [u32; 4] = [w, h, w, h];
-        let dims_buf = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("lcm-dims"),
-            contents: bytemuck::cast_slice(&dims),
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-        });
-        // Same prm construction as lighting(), chromatic(), motion().
-        let wf = w as f32;
-        let hf = h as f32;
-        let lprm = [
-            k.gx, k.gy, k.glare_radius, k.glare_alpha,
-            k.sh_dx, k.sh_dy, k.shadow_strength, k.vignette_strength,
-            wf / 2.0, hf / 2.0,
-            (wf * wf + hf * hf).sqrt().max(1.0),
-            ((wf / 2.0).powi(2) + (hf / 2.0).powi(2)).sqrt().max(1.0),
-            0.0, 0.0, 0.0, 0.0,
-        ];
-        let cprm = [
-            wf / 2.0, hf / 2.0, wf, hf,
-            246.0, 243.0, 236.0, ca_px,
-            0.0, 0.0, 0.0, 0.0,
-            0.0, 0.0, 0.0, 0.0,
-        ];
-        let mt = motion_theta_deg.to_radians();
-        let mprm = [
-            mt.cos(), mt.sin(), motion_radius as f32, 0.0,
-            0.0, 0.0, 0.0, 0.0,
-            0.0, 0.0, 0.0, 0.0,
-            0.0, 0.0, 0.0, 0.0,
-        ];
-        let mk_prm = |label: &str, prm: &[f32; 16]| {
-            self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                label: Some(label),
-                contents: bytemuck::cast_slice(prm),
-                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-            })
-        };
-        let lprm_buf = mk_prm("lcm-lprm", &lprm);
-        let cprm_buf = mk_prm("lcm-cprm", &cprm);
-        let mprm_buf = mk_prm("lcm-mprm", &mprm);
-        let light_bind = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("lcm-light"),
-            layout: &self.lighting_pipeline.get_bind_group_layout(0),
-            entries: &[
-                wgpu::BindGroupEntry { binding: 0, resource: up.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 1, resource: mid.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 2, resource: dims_buf.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 3, resource: lprm_buf.as_entire_binding() },
-            ],
-        });
-        let ca_bind = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("lcm-ca"),
-            layout: &self.ca_pipeline.get_bind_group_layout(0),
-            entries: &[
-                wgpu::BindGroupEntry { binding: 0, resource: mid.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 1, resource: up.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 2, resource: dims_buf.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 3, resource: cprm_buf.as_entire_binding() },
-            ],
-        });
-        let motion_bind = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("lcm-motion"),
-            layout: &self.motion_pipeline.get_bind_group_layout(0),
-            entries: &[
-                wgpu::BindGroupEntry { binding: 0, resource: up.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 1, resource: mid.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 2, resource: dims_buf.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 3, resource: mprm_buf.as_entire_binding() },
-            ],
-        });
-        let staging = self.device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("lcm-staging"),
-            size: bytes,
-            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-        // One encoder, three compute passes, one submit, one readback.
-        // Final output lands in `mid` (light: up->mid, ca: mid->up, motion:
-        // up->mid).
-        let mut enc = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
-        {
-            let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor::default());
-            pass.set_pipeline(&self.lighting_pipeline);
-            pass.set_bind_group(0, &light_bind, &[]);
-            pass.dispatch_workgroups(w.div_ceil(16), h.div_ceil(16), 1);
-        }
-        {
-            let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor::default());
-            pass.set_pipeline(&self.ca_pipeline);
-            pass.set_bind_group(0, &ca_bind, &[]);
-            pass.dispatch_workgroups(w.div_ceil(16), h.div_ceil(16), 1);
-        }
-        {
-            let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor::default());
-            pass.set_pipeline(&self.motion_pipeline);
-            pass.set_bind_group(0, &motion_bind, &[]);
-            pass.dispatch_workgroups(w.div_ceil(16), h.div_ceil(16), 1);
-        }
-        enc.copy_buffer_to_buffer(&mid, 0, &staging, 0, bytes);
-        self.queue.submit(Some(enc.finish()));
-        let slice = staging.slice(..);
-        slice.map_async(wgpu::MapMode::Read, |_| {});
-        self.device.poll(wgpu::PollType::wait_indefinitely()).expect("poll failed");
-        let view = slice.get_mapped_range().expect("map failed");
-        let out: &[f32] = bytemuck::cast_slice(&view);
-        let result = out.to_vec();
-        drop(view);
-        staging.unmap();
-        result
-    }
-
-    /// Fused page bend + perspective warp in ONE upload/compute/download
-    /// round-trip: bend writes to a resident buffer and the perspective
-    /// resampler reads it in the same submission. Bit-identical to `bend()`
-    /// followed by `resample()` with a paper-tone fill — same kernels, same
-    /// order; the intermediate clamp the split path performs is a no-op
-    /// because bend output stays in [0,255] for in-range input (shade factors
-    /// are all <= 1 and >= 0) and both shaders sample in-range taps.
-    #[allow(dead_code)]
-    pub fn bend_persp(
-        &self,
-        src_host: &[f32],
-        w: u32,
-        h: u32,
-        bend: BendKnobs,
-        persp_inv: [f32; 9],
-    ) -> Vec<f32> {
-        use wgpu::util::DeviceExt;
-        let n = (w * h * 3) as usize;
-        let bytes = (n * std::mem::size_of::<f32>()) as u64;
-        let up = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("bp-up"),
-            contents: bytemuck::cast_slice(src_host),
-            usage: wgpu::BufferUsages::STORAGE
-                | wgpu::BufferUsages::COPY_DST
-                | wgpu::BufferUsages::COPY_SRC,
-        });
-        let mid = self.device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("bp-mid"),
-            size: bytes,
-            usage: wgpu::BufferUsages::STORAGE
-                | wgpu::BufferUsages::COPY_SRC
-                | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-        // One dims buffer shared by both bind groups (same dims throughout).
-        let dims: [u32; 4] = [w, h, w, h];
-        let dims_buf = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("bp-dims"),
-            contents: bytemuck::cast_slice(&dims),
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-        });
-        // Same prm construction as bend() and resample().
-        let wf = w as f32;
-        let hf = h as f32;
-        let bprm = [
-            bend.mode as f32, bend.curl_px, bend.curl_shade, bend.edge_id as f32,
-            bend.spine_cx, bend.spine_w, bend.depth, 0.0,
-            bend.rip_fx, bend.rip_fy, bend.rip_ph, 0.0,
-            wf, hf, 0.0, 0.0,
-        ];
-        let pprm = [
-            persp_inv[0], persp_inv[1], persp_inv[2], 0.0,
-            persp_inv[3], persp_inv[4], persp_inv[5], 0.0,
-            persp_inv[6], persp_inv[7], persp_inv[8], 0.0,
-            246.0, 243.0, 236.0, 0.0,
-        ];
-        let bprm_buf = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("bp-bprm"),
-            contents: bytemuck::cast_slice(&bprm),
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-        });
-        let pprm_buf = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("bp-pprm"),
-            contents: bytemuck::cast_slice(&pprm),
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-        });
-        let bend_bind = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("bp-bend"),
-            layout: &self.bend_pipeline.get_bind_group_layout(0),
-            entries: &[
-                wgpu::BindGroupEntry { binding: 0, resource: up.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 1, resource: mid.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 2, resource: dims_buf.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 3, resource: bprm_buf.as_entire_binding() },
-            ],
-        });
-        let persp_bind = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("bp-persp"),
-            layout: &self.resample_pipeline.get_bind_group_layout(0),
-            entries: &[
-                wgpu::BindGroupEntry { binding: 0, resource: mid.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 1, resource: up.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 2, resource: dims_buf.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 3, resource: pprm_buf.as_entire_binding() },
-            ],
-        });
-        let staging = self.device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("bp-staging"),
-            size: bytes,
-            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-        // One encoder, two compute passes, one submit, one readback.
-        let mut enc = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
-        {
-            let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor::default());
-            pass.set_pipeline(&self.bend_pipeline);
-            pass.set_bind_group(0, &bend_bind, &[]);
-            pass.dispatch_workgroups(w.div_ceil(16), h.div_ceil(16), 1);
-        }
-        {
-            let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor::default());
-            pass.set_pipeline(&self.resample_pipeline);
-            pass.set_bind_group(0, &persp_bind, &[]);
-            pass.dispatch_workgroups(w.div_ceil(16), h.div_ceil(16), 1);
-        }
-        enc.copy_buffer_to_buffer(&up, 0, &staging, 0, bytes);
-        self.queue.submit(Some(enc.finish()));
-        let slice = staging.slice(..);
-        slice.map_async(wgpu::MapMode::Read, |_| {});
-        self.device.poll(wgpu::PollType::wait_indefinitely()).expect("poll failed");
-        let view = slice.get_mapped_range().expect("map failed");
-        let out: &[f32] = bytemuck::cast_slice(&view);
-        let result = out.to_vec();
-        drop(view);
-        staging.unmap();
-        result
-    }
-
-    /// Single-pass bend+perspective via the hardware bilinear sampler: ONE
-    /// upload (as `Rgba8Unorm` with a 1-px paper border), ONE dispatch, ONE
-    /// download — vs two full pull-resamples for `bend()`+`resample()`.
-    /// Knob packing mirrors the separate calls (`bend()` + `resample()`
-    /// with a paper-tone fill); only the gather changes, so params recording
-    /// and `(seed, stage, key)` derivation are untouched. Record
-    /// `filter:"hw-linear"` alongside `backend` on runs that use this path.
-    /// Tolerance-gated (<= 2 LSB vs the sequential pair), never bit-exact.
-    #[allow(dead_code)]
-    pub fn bend_persp_sample(
-        &self,
-        src_host: &[f32],
-        w: u32,
-        h: u32,
-        bend: BendKnobs,
-        persp_inv: [f32; 9],
-    ) -> Vec<f32> {
-        use wgpu::util::DeviceExt;
-        assert_eq!(src_host.len(), (w * h * 3) as usize, "bend_persp_sample input size");
-        // Bordered RGBA8 upload: logical pixel (x,y) sits at texel (x+1,y+1)
-        // and the 1-px rim is the paper tone, so the ClampToEdge sampler
-        // reproduces the manual path's paper fill with no branch.
-        let bw = w + 2;
-        let bh = h + 2;
-        let mut rgba = vec![246u8, 243, 236, 255];
-        rgba = rgba.repeat((bw * bh) as usize);
-        for y in 0..h {
-            for x in 0..w {
-                let s = ((y * w + x) * 3) as usize;
-                let d = (((y + 1) * bw + (x + 1)) * 4) as usize;
-                rgba[d] = (src_host[s].round() as i32).clamp(0, 255) as u8;
-                rgba[d + 1] = (src_host[s + 1].round() as i32).clamp(0, 255) as u8;
-                rgba[d + 2] = (src_host[s + 2].round() as i32).clamp(0, 255) as u8;
-            }
-        }
-        // `write_texture` rows must be 256-byte aligned; the padding is
-        // never sampled (rows_per_image clips it).
-        let bpr = (bw * 4).div_ceil(256) * 256;
-        let mut padded = vec![246u8, 243, 236, 255];
-        padded = padded.repeat((bpr * bh / 4) as usize);
-        let row_bytes = (bw * 4) as usize;
-        for y in 0..bh {
-            let s = (y * bw * 4) as usize;
-            let d = (y * bpr) as usize;
-            padded[d..d + row_bytes].copy_from_slice(&rgba[s..s + row_bytes]);
-        }
-        let tex = self.device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("bps-tex"),
-            size: wgpu::Extent3d { width: bw, height: bh, depth_or_array_layers: 1 },
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format: wgpu::TextureFormat::Rgba8Unorm,
-            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
-            view_formats: &[],
-        });
-        self.queue.write_texture(
-            tex.as_image_copy(),
-            &padded,
-            wgpu::TexelCopyBufferLayout {
-                offset: 0,
-                bytes_per_row: Some(bpr),
-                rows_per_image: Some(bh),
-            },
-            wgpu::Extent3d { width: bw, height: bh, depth_or_array_layers: 1 },
-        );
-        let view = tex.create_view(&wgpu::TextureViewDescriptor::default());
-        let sampler = self.device.create_sampler(&wgpu::SamplerDescriptor {
-            label: Some("bps-samp"),
-            address_mode_u: wgpu::AddressMode::ClampToEdge,
-            address_mode_v: wgpu::AddressMode::ClampToEdge,
-            address_mode_w: wgpu::AddressMode::ClampToEdge,
-            mag_filter: wgpu::FilterMode::Linear,
-            min_filter: wgpu::FilterMode::Linear,
-            mipmap_filter: wgpu::MipmapFilterMode::Nearest,
-            ..Default::default()
-        });
-        // Same prm construction as bend() and resample() (paper fill slot
-        // kept for packing symmetry; the border owns the fill at runtime).
-        let bprm = [
-            bend.mode as f32, bend.curl_px, bend.curl_shade, bend.edge_id as f32,
-            bend.spine_cx, bend.spine_w, bend.depth, 0.0,
-            bend.rip_fx, bend.rip_fy, bend.rip_ph, 0.0,
-            w as f32, h as f32, 0.0, 0.0,
-        ];
-        let pprm = [
-            persp_inv[0], persp_inv[1], persp_inv[2], 0.0,
-            persp_inv[3], persp_inv[4], persp_inv[5], 0.0,
-            persp_inv[6], persp_inv[7], persp_inv[8], 0.0,
-            246.0, 243.0, 236.0, 0.0,
-        ];
-        let dims: [u32; 4] = [w, h, w, h];
-        let dims_buf = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("bps-dims"),
-            contents: bytemuck::cast_slice(&dims),
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-        });
-        let bprm_buf = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("bps-bprm"),
-            contents: bytemuck::cast_slice(&bprm),
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-        });
-        let pprm_buf = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("bps-pprm"),
-            contents: bytemuck::cast_slice(&pprm),
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-        });
-        let n = (w * h * 3) as usize;
-        let dst = self.device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("bps-dst"),
-            size: (n * std::mem::size_of::<f32>()) as u64,
-            usage: wgpu::BufferUsages::STORAGE
-                | wgpu::BufferUsages::COPY_SRC
-                | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-        let bind = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("bps-bind"),
-            layout: &self.bend_persp_sample_pipeline.get_bind_group_layout(0),
-            entries: &[
-                wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&view) },
-                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::Sampler(&sampler) },
-                wgpu::BindGroupEntry { binding: 2, resource: dims_buf.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 3, resource: bprm_buf.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 4, resource: pprm_buf.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 5, resource: dst.as_entire_binding() },
-            ],
-        });
-        let staging = self.device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("bps-staging"),
-            size: (n * std::mem::size_of::<f32>()) as u64,
-            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-        let mut enc = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
-        {
-            let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor::default());
-            pass.set_pipeline(&self.bend_persp_sample_pipeline);
-            pass.set_bind_group(0, &bind, &[]);
-            pass.dispatch_workgroups(w.div_ceil(16), h.div_ceil(16), 1);
-        }
-        enc.copy_buffer_to_buffer(&dst, 0, &staging, 0, (n * std::mem::size_of::<f32>()) as u64);
-        self.queue.submit(Some(enc.finish()));
-        let slice = staging.slice(..);
-        slice.map_async(wgpu::MapMode::Read, |_| {});
-        self.device.poll(wgpu::PollType::wait_indefinitely()).expect("poll failed");
-        let v = slice.get_mapped_range().expect("map failed");
-        let out: &[f32] = bytemuck::cast_slice(&v);
-        let result = out.to_vec();
-        drop(v);
-        staging.unmap();
-        result
+        (result, out_w, out_h)
     }
 
     pub fn noise(&self, src_host: &[f32], w: u32, h: u32, sigma: f32, seed: u32) -> Vec<f32> {
@@ -1949,213 +1100,6 @@ fn main(@builtin(global_invocation_id) gid : vec3<u32>) {
 }
 "#;
 
-/// Fused bend+perspective in ONE gather via the hardware bilinear unit.
-///
-/// Pipeline order is bend-then-perspective, so the composed inverse map is
-/// B o H^-1: the homography inverse runs first (dst -> bent-image space),
-/// then the bend displacement (verbatim `BEND_SHADER` math evaluated at the
-/// mapped point, shade included) samples the source via a single
-/// `textureSampleLevel` (explicit LOD 0) with a `Linear`/`ClampToEdge`
-/// sampler instead of 4 manual storage loads + 7 lerp ALU. `Rgba32Float` is
-/// NOT filterable under WebGPU,
-/// so the host uploads `Rgba8Unorm` (data already lives in [0,255]; the
-/// sample is renormalized by 255 in-kernel).
-///
-/// Fill convention without branches: the host pads the upload with a 1-px
-/// paper-tone border (texture is (w+2)x(h+2), logical pixel (x,y) sits at
-/// texel (x+1,y+1)), so `ClampToEdge` returns the paper tone for every
-/// out-of-range tap — exactly the manual path's paper fill, with no
-/// per-tap bounds branch. `dims` carries the LOGICAL (w,h) dims; the kernel
-/// derives the bordered size as `src+2` for the uv scale.
-///
-/// Uniforms mirror the separate calls so chain dispatch can reuse the same
-/// packing: `bnd` packs exactly like `bend()`, `prm` exactly like
-/// `resample()` (its fill slot is unused — the border owns the fill — but
-/// is kept so `resample_prm` output plugs in directly).
-///
-/// NOT bit-identical vs `bend()`+`resample()` (u8-quantized source +
-/// fixed-function filter rounding differ by <=1 LSB/channel); the parity
-/// test gates max-abs-diff <= 2 LSB. Deterministic per backend for fixed
-/// input/coords on one GPU.
-const BEND_PERSP_SAMPLE_SHADER: &str = r#"
-struct Dims { src_w : u32, src_h : u32, dst_w : u32, dst_h : u32 }
-struct Bnd { a : vec4<f32>, b : vec4<f32>, c : vec4<f32>, d : vec4<f32> }
-struct Prsp { row0 : vec4<f32>, row1 : vec4<f32>, row2 : vec4<f32>, fill : vec4<f32> }
-
-@group(0) @binding(0) var src_tex : texture_2d<f32>;
-@group(0) @binding(1) var samp : sampler;
-@group(0) @binding(2) var<uniform> dims : Dims;
-@group(0) @binding(3) var<uniform> bnd : Bnd;
-@group(0) @binding(4) var<uniform> prm : Prsp;
-@group(0) @binding(5) var<storage, read_write> dst : array<f32>;
-
-@compute @workgroup_size(16, 16)
-fn main(@builtin(global_invocation_id) gid : vec3<u32>) {
-    let x = gid.x;
-    let y = gid.y;
-    if (x >= dims.dst_w || y >= dims.dst_h) { return; }
-    let fx = f32(x);
-    let fy = f32(y);
-    // Pipeline order is bend-then-perspective, so the composed inverse map
-    // is B o H^-1: the homography inverse runs FIRST (dst -> bent-image
-    // space), then the bend displacement samples the source. (An earlier
-    // draft had this backwards as H^-1 o B; the tolerance test caught it.)
-    let ww = prm.row2.x * fx + prm.row2.y * fy + prm.row2.z;
-    let qx = (prm.row0.x * fx + prm.row0.y * fy + prm.row0.z) / ww;
-    let qy = (prm.row1.x * fx + prm.row1.y * fy + prm.row1.z) / ww;
-    // Bend displacement evaluated at (qx,qy) — the sequential path shades
-    // the bent image at these coordinates before the perspective blends
-    // them, so the shade is evaluated here too.
-    let wf = bnd.d.x;
-    let hf = bnd.d.y;
-    let curl_px = bnd.a.y;
-    let curl_shade = bnd.a.z;
-    var sx = qx;
-    var sy = qy;
-    var shade = 1.0;
-    let mode = u32(bnd.a.x);
-    if (mode == 0u) {
-        let t = (qx - bnd.b.x) / max(bnd.b.y, 1.0);
-        let g = exp(-t * t);
-        sx = bnd.b.x + (qx - bnd.b.x) * (1.0 - bnd.b.z * g);
-        shade = 1.0 - curl_shade * g;
-    } else if (mode == 1u) {
-        let p1 = 6.283185307179586 * bnd.c.x * qy / hf + bnd.c.z;
-        let p2 = 6.283185307179586 * bnd.c.y * qx / wf + bnd.c.z;
-        sx = qx + curl_px * 0.5 * sin(p1);
-        sy = qy + curl_px * 0.3 * cos(p2);
-        shade = 1.0 - curl_shade * 0.4 * abs(sin(p1));
-    } else {
-        let eid = u32(bnd.a.w);
-        var edge = 0.0;
-        var along = 0.0;
-        if (eid == 0u) {
-            edge = 1.0 - qx / wf;
-            along = 0.6 + 0.4 * sin(3.141592653589793 * qy / hf);
-            sx = qx + curl_px * edge * edge * along;
-        } else if (eid == 1u) {
-            edge = qx / wf;
-            along = 0.6 + 0.4 * sin(3.141592653589793 * qy / hf);
-            sx = qx - curl_px * edge * edge * along;
-        } else if (eid == 2u) {
-            edge = 1.0 - qy / hf;
-            along = 0.6 + 0.4 * sin(3.141592653589793 * qx / wf);
-            sy = qy + curl_px * edge * edge * along;
-        } else {
-            edge = qy / hf;
-            along = 0.6 + 0.4 * sin(3.141592653589793 * qx / wf);
-            sy = qy - curl_px * edge * edge * along;
-        }
-        shade = 1.0 - curl_shade * edge * edge;
-    }
-    // Bordered-texture lookup: logical sx maps to texel sx+1, texel centers
-    // sit at (i+0.5)/t dims. ClampToEdge reproduces the paper fill for
-    // out-of-range taps via the 1-px paper border (no explicit branch).
-    let tw = f32(dims.src_w) + 2.0;
-    let th = f32(dims.src_h) + 2.0;
-    // Explicit LOD: implicit-derivative `textureSample` is forbidden in
-    // compute shaders; level 0 is the only mip anyway.
-    let v = textureSampleLevel(src_tex, samp, vec2<f32>((sx + 1.5) / tw, (sy + 1.5) / th), 0.0);
-    let out = v * 255.0 * shade;
-    let i = (y * dims.dst_w + x) * 3u;
-    dst[i] = out.x;
-    dst[i + 1u] = out.y;
-    dst[i + 2u] = out.z;
-}
-"#;
-
-/// Radial lens distortion (stage 3c): Brown-Conrady inverse map.
-/// Uniforms: A=(dcx, dcy, norm, 0), B=(k1, k2, 0, 0).
-const LENS_SHADER: &str = r#"
-struct Dims { src_w : u32, src_h : u32, dst_w : u32, dst_h : u32 }
-struct Lns { a : vec4<f32>, b : vec4<f32>, c : vec4<f32>, d : vec4<f32> }
-
-@group(0) @binding(0) var<storage, read> src : array<f32>;
-@group(0) @binding(1) var<storage, read_write> dst : array<f32>;
-@group(0) @binding(2) var<uniform> dims : Dims;
-@group(0) @binding(3) var<uniform> prm : Lns;
-
-fn tap(ix : i32, iy : i32) -> vec3<f32> {
-    if (ix < 0 || iy < 0 || ix >= i32(dims.src_w) || iy >= i32(dims.src_h)) {
-        return vec3<f32>(246.0, 243.0, 236.0);
-    }
-    let i = (u32(iy) * dims.src_w + u32(ix)) * 3u;
-    return vec3<f32>(src[i], src[i + 1u], src[i + 2u]);
-}
-
-@compute @workgroup_size(16, 16)
-fn main(@builtin(global_invocation_id) gid : vec3<u32>) {
-    let x = gid.x;
-    let y = gid.y;
-    if (x >= dims.dst_w || y >= dims.dst_h) { return; }
-    let dx = (f32(x) - prm.a.x) / prm.a.z;
-    let dy = (f32(y) - prm.a.y) / prm.a.z;
-    let r2 = dx * dx + dy * dy;
-    let f = max(0.2, 1.0 + prm.b.x * r2 + prm.b.y * r2 * r2);
-    let sx = prm.a.x + dx * prm.a.z / f;
-    let sy = prm.a.y + dy * prm.a.z / f;
-    let x0 = i32(floor(sx));
-    let y0 = i32(floor(sy));
-    let tx = sx - f32(x0);
-    let ty = sy - f32(y0);
-    let top = tap(x0, y0) * (1.0 - tx) + tap(x0 + 1, y0) * tx;
-    let bot = tap(x0, y0 + 1) * (1.0 - tx) + tap(x0 + 1, y0 + 1) * tx;
-    let out = top * (1.0 - ty) + bot * ty;
-    let i = (y * dims.dst_w + x) * 3u;
-    dst[i] = out.x;
-    dst[i + 1u] = out.y;
-    dst[i + 2u] = out.z;
-}
-"#;
-
-/// Gaussian defocus blur (stage 4), single-pass with clamped edges.
-/// Uniforms: A=(sigma, radius, 0, 0); radius = ceil(3*sigma), 0 = identity.
-const BLUR_SHADER: &str = r#"
-struct Dims { src_w : u32, src_h : u32, dst_w : u32, dst_h : u32 }
-struct Blr { a : vec4<f32>, b : vec4<f32>, c : vec4<f32>, d : vec4<f32> }
-
-@group(0) @binding(0) var<storage, read> src : array<f32>;
-@group(0) @binding(1) var<storage, read_write> dst : array<f32>;
-@group(0) @binding(2) var<uniform> dims : Dims;
-@group(0) @binding(3) var<uniform> prm : Blr;
-
-fn tap(ix : i32, iy : i32) -> vec3<f32> {
-    let cx = clamp(ix, 0, i32(dims.src_w) - 1);
-    let cy = clamp(iy, 0, i32(dims.src_h) - 1);
-    let i = (u32(cy) * dims.src_w + u32(cx)) * 3u;
-    return vec3<f32>(src[i], src[i + 1u], src[i + 2u]);
-}
-
-@compute @workgroup_size(16, 16)
-fn main(@builtin(global_invocation_id) gid : vec3<u32>) {
-    let x = gid.x;
-    let y = gid.y;
-    if (x >= dims.dst_w || y >= dims.dst_h) { return; }
-    let r = i32(prm.a.y);
-    if (r <= 0) {
-        let i = (y * dims.src_w + x) * 3u;
-        dst[i] = src[i];
-        dst[i + 1u] = src[i + 1u];
-        dst[i + 2u] = src[i + 2u];
-        return;
-    }
-    let s2 = 2.0 * prm.a.x * prm.a.x;
-    var acc = vec3<f32>(0.0, 0.0, 0.0);
-    var norm = 0.0;
-    for (var ky = -r; ky <= r; ky++) {
-        for (var kx = -r; kx <= r; kx++) {
-            let wgt = exp(-f32(kx * kx + ky * ky) / s2);
-            acc += tap(i32(x) + kx, i32(y) + ky) * wgt;
-            norm += wgt;
-        }
-    }
-    let i = (y * dims.dst_w + x) * 3u;
-    dst[i] = acc.x / norm;
-    dst[i + 1u] = acc.y / norm;
-    dst[i + 2u] = acc.z / norm;
-}
-"#;
-
 const NOISE_SHADER: &str = r#"
 struct Dims { src_w : u32, src_h : u32, dst_w : u32, dst_h : u32 }
 struct Nse { a : vec4<f32>, b : vec4<f32>, c : vec4<f32>, d : vec4<f32> }
@@ -2199,45 +1143,6 @@ fn main(@builtin(global_invocation_id) gid : vec3<u32>) {
     dst[i] = clamp(src[i] + g0 * sigma, 0.0, 255.0);
     dst[i + 1u] = clamp(src[i + 1u] + g1 * sigma, 0.0, 255.0);
     dst[i + 2u] = clamp(src[i + 2u] + g2 * sigma, 0.0, 255.0);
-}
-"#;
-
-/// Motion blur: directional box blur along an angle, clamped edges.
-/// Ports the capture-stage blur. Uniforms: A=(dx, dy, radius, 0).
-/// Note: WGSL round() ties to even, Rust round() ties away from zero;
-/// exact .5 products are vanishingly rare (irrational direction), and the
-/// cross-check tolerance absorbs any single-pixel difference.
-const MOTION_SHADER: &str = r#"
-struct Dims { src_w : u32, src_h : u32, dst_w : u32, dst_h : u32 }
-struct Mot { a : vec4<f32>, b : vec4<f32> }
-
-@group(0) @binding(0) var<storage, read> src : array<f32>;
-@group(0) @binding(1) var<storage, read_write> dst : array<f32>;
-@group(0) @binding(2) var<uniform> dims : Dims;
-@group(0) @binding(3) var<uniform> prm : Mot;
-
-@compute @workgroup_size(16, 16)
-fn main(@builtin(global_invocation_id) gid : vec3<u32>) {
-    let x = gid.x;
-    let y = gid.y;
-    if (x >= dims.dst_w || y >= dims.dst_h) { return; }
-    let dx = prm.a.x;
-    let dy = prm.a.y;
-    let r = i32(prm.a.z);
-    var acc = vec3<f32>(0.0, 0.0, 0.0);
-    var taps = 0u;
-    for (var k = -r; k <= r; k++) {
-        let nx = clamp(i32(x) + i32(round(dx * f32(k))), 0, i32(dims.src_w) - 1);
-        let ny = clamp(i32(y) + i32(round(dy * f32(k))), 0, i32(dims.src_h) - 1);
-        let j = (u32(ny) * dims.src_w + u32(nx)) * 3u;
-        acc += vec3<f32>(src[j], src[j + 1u], src[j + 2u]);
-        taps += 1u;
-    }
-    let i = (y * dims.src_w + x) * 3u;
-    let inv = 1.0 / f32(taps);
-    dst[i] = acc.x * inv;
-    dst[i + 1u] = acc.y * inv;
-    dst[i + 2u] = acc.z * inv;
 }
 "#;
 
@@ -2328,71 +1233,6 @@ fn main(@builtin(global_invocation_id) gid : vec3<u32>) {
 }
 "#;
 
-/// Paper aging field: yellowing/mottle/edge/cockle/laid-lines/water.
-/// Ports the per-pixel loop of degrade_paper (foxing spots and fibers stay
-/// on CPU: sparse and cheap). Uniforms: A=(o1..o4 phases), B=(yel,mot,edg,
-/// cok) strength-scaled knobs, C=(laid_amp,wcx,wcy,wr), D=(wa,0,0,0).
-const PAPER_SHADER: &str = r#"
-struct Dims { src_w : u32, src_h : u32, dst_w : u32, dst_h : u32 }
-struct Paper {
-    a : vec4<f32>,
-    b : vec4<f32>,
-    c : vec4<f32>,
-    d : vec4<f32>,
-}
-
-@group(0) @binding(0) var<storage, read> src : array<f32>;
-@group(0) @binding(1) var<storage, read_write> dst : array<f32>;
-@group(0) @binding(2) var<uniform> dims : Dims;
-@group(0) @binding(3) var<uniform> prm : Paper;
-
-@compute @workgroup_size(16, 16)
-fn main(@builtin(global_invocation_id) gid : vec3<u32>) {
-    let x = gid.x;
-    let y = gid.y;
-    if (x >= dims.dst_w || y >= dims.dst_h) { return; }
-    let wf = f32(dims.src_w);
-    let hf = f32(dims.src_h);
-    let fx = f32(x) / wf;
-    let fy = f32(y) / hf;
-    let sy1 = sin(fy * 18.85 + prm.a.x);
-    let sy2 = sin(fy * 50.27 + prm.a.y);
-    let syc = sin(fy * 12.57 + prm.a.w);
-    let laid = sin(f32(y) * 1.2566 + prm.a.z) * prm.c.x;
-    let m = sin(fx * 18.85 + prm.a.y) * sy1 * 0.6
-        + sin(fx * 43.98 + prm.a.x) * sy2 * 0.4;
-    let dd = min(min(fx, 1.0 - fx), min(fy, 1.0 - fy));
-    let band = clamp((0.06 - dd) / 0.06, 0.0, 1.0);
-    let band2 = band * band;
-    let i = (y * dims.src_w + x) * 3u;
-    var r = src[i] + prm.b.x * (12.0 + 10.0 * m) * (1.0 + band);
-    var g = src[i + 1u] + prm.b.x * (7.0 + 6.0 * m) * (1.0 + 0.8 * band);
-    var b = src[i + 2u] - prm.b.x * (10.0 + 8.0 * m) * (1.0 + 0.8 * band);
-    let v = prm.b.y * 6.0 * m;
-    r += v; g += v; b += v;
-    r -= prm.b.z * 30.0 * band2;
-    g -= prm.b.z * 34.0 * band2;
-    b -= prm.b.z * 44.0 * band2;
-    let cc = 1.0 + sin(fx * 12.57 + prm.a.z) * syc * prm.b.w * 0.05;
-    r *= cc; g *= cc; b *= cc;
-    r += laid; g += laid; b += laid;
-    let dx = f32(x) - prm.c.y;
-    let dy = f32(y) - prm.c.z;
-    let t = sqrt(dx * dx + dy * dy) / max(prm.c.w, 1.0);
-    if (t < 1.25) {
-        let inside = 1.0 - smoothstep(0.65, 1.1, t);
-        let rim = exp(-pow((t - 1.0) / 0.05, 2.0));
-        let wa = prm.d.x;
-        r -= wa * (16.0 * inside + 46.0 * rim);
-        g -= wa * (16.0 * inside + 52.0 * rim);
-        b -= wa * (12.0 * inside + 56.0 * rim);
-    }
-    dst[i] = clamp(r, 0.0, 255.0);
-    dst[i + 1u] = clamp(g, 0.0, 255.0);
-    dst[i + 2u] = clamp(b, 0.0, 255.0);
-}
-"#;
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2451,66 +1291,6 @@ mod tests {
         a.iter().zip(b.iter()).map(|(x, y)| (x - y).abs()).fold(0.0f32, f32::max)
     }
 
-    fn sstep(a: f32, b: f32, x: f32) -> f32 {
-        let t = ((x - a) / (b - a)).clamp(0.0, 1.0);
-        t * t * (3.0 - 2.0 * t)
-    }
-
-    /// Independent CPU transcription of degrade_paper's dense field
-    /// (spots/fibers excluded on both sides).
-    fn cpu_paper_field(src: &[f32], w: u32, h: u32, k: PaperKnobs) -> Vec<f32> {
-        let wf = w as f32;
-        let hf = h as f32;
-        let mut out = src.to_vec();
-        for y in 0..h {
-            let fy = y as f32 / hf.max(1.0);
-            let sy1 = (fy * 18.85 + k.o[0]).sin();
-            let sy2 = (fy * 50.27 + k.o[1]).sin();
-            let syc = (fy * 12.57 + k.o[3]).sin();
-            let laid = ((y as f32) * 1.2566 + k.o[2]).sin() * k.laid_amp;
-            for x in 0..w {
-                let i = ((y * w + x) * 3) as usize;
-                let fx = x as f32 / wf.max(1.0);
-                let m = (fx * 18.85 + k.o[1]).sin() * sy1 * 0.6
-                    + (fx * 43.98 + k.o[0]).sin() * sy2 * 0.4;
-                let d = fx.min(1.0 - fx).min(fy).min(1.0 - fy);
-                let band = ((0.06 - d) / 0.06).clamp(0.0, 1.0);
-                let band2 = band * band;
-                let mut r = src[i] + k.k[0] * (12.0 + 10.0 * m) * (1.0 + band);
-                let mut g = src[i + 1] + k.k[0] * (7.0 + 6.0 * m) * (1.0 + 0.8 * band);
-                let mut b = src[i + 2] - k.k[0] * (10.0 + 8.0 * m) * (1.0 + 0.8 * band);
-                let v = k.k[1] * 6.0 * m;
-                r += v;
-                g += v;
-                b += v;
-                r -= k.k[2] * 30.0 * band2;
-                g -= k.k[2] * 34.0 * band2;
-                b -= k.k[2] * 44.0 * band2;
-                let c = 1.0 + (fx * 12.57 + k.o[2]).sin() * syc * k.k[3] * 0.05;
-                r *= c;
-                g *= c;
-                b *= c;
-                r += laid;
-                g += laid;
-                b += laid;
-                let dx = x as f32 - k.wcx;
-                let dy = y as f32 - k.wcy;
-                let t = (dx * dx + dy * dy).sqrt() / k.wr.max(1.0);
-                if t < 1.25 {
-                    let inside = 1.0 - sstep(0.65, 1.1, t);
-                    let rim = (-((t - 1.0) / 0.05).powi(2)).exp();
-                    r -= k.wa * (16.0 * inside + 46.0 * rim);
-                    g -= k.wa * (16.0 * inside + 52.0 * rim);
-                    b -= k.wa * (12.0 * inside + 56.0 * rim);
-                }
-                out[i] = r.clamp(0.0, 255.0);
-                out[i + 1] = g.clamp(0.0, 255.0);
-                out[i + 2] = b.clamp(0.0, 255.0);
-            }
-        }
-        out
-    }
-
     #[test]
     fn resample_identity_matches_cpu() {
         let ctx = pollster::block_on(GpuContext::new());
@@ -2523,165 +1303,6 @@ mod tests {
         assert!(max_abs(&gpu, &cpu) < 1e-4, "identity drift");
         // Identity must reproduce the input bits (up to float noise).
         assert!(max_abs(&gpu, &src) < 1e-4);
-    }
-
-    #[test]
-    #[ignore]
-    fn bench_fused_full_res() {
-        // End-to-end: 7 GPU stages, one upload + one download, vs the same
-        // chain on CPU. Correctness on the pre-noise chain; headline timing
-        // includes sensor noise (different RNG streams, timing only).
-        let (w, h) = (2481u32, 3507u32);
-        let mut src = vec![0.0f32; (w * h * 3) as usize];
-        for y in 0..h {
-            for x in 0..w {
-                let i = ((y * w + x) * 3) as usize;
-                src[i] = x as f32 * 0.08;
-                src[i + 1] = y as f32 * 0.06;
-                src[i + 2] = 200.0;
-            }
-        }
-        let warp = [1.03, 0.02, -15.0, -0.015, 0.98, 10.0, 0.00003, -0.00002, 1.0];
-        let pk = PaperKnobs { o: [0.7, 2.1, 4.2, 1.3], k: [0.5, 0.4, 0.6, 0.3], laid_amp: 0.8, wcx: 1200.0, wcy: 1700.0, wr: 700.0, wa: 0.25 };
-        let th = 290.0f32.to_radians();
-        let lk = LightingKnobs { gx: 1200.0, gy: 900.0, glare_radius: 1400.0, glare_alpha: 0.3, sh_dx: th.cos(), sh_dy: th.sin(), shadow_strength: 0.24, vignette_strength: 0.1 };
-        let ctx = pollster::block_on(GpuContext::new());
-        // Warmup on a small tile (pipelines + allocator hot).
-        let small = vec![128.0f32; 64 * 48 * 3];
-        let _ = ctx.fused(&small, 64, 48, warp, 5.0, pk, lk, 0.8, 37.0, 2, 0.0, 1);
-        let t0 = std::time::Instant::now();
-        let (gpu, gw, gh) = ctx.fused(&src, w, h, warp, 5.0, pk, lk, 0.8, 37.0, 2, 0.0, 1);
-        let tg = t0.elapsed();
-        // CPU chain, same knobs, no noise.
-        let t0 = std::time::Instant::now();
-        let mut cpu = cpu_resample(&src, w, h, w, h, warp, [246.0, 243.0, 236.0]);
-        let (w2, h2) = {
-            let t = 5.0f32.to_radians();
-            let (sn, cs) = (t.sin().abs(), t.cos().abs());
-            (((w as f32) * cs + (h as f32) * sn).ceil() as u32, ((w as f32) * sn + (h as f32) * cs).ceil() as u32)
-        };
-        let (snt, cst) = { let t = 5.0f32.to_radians(); (t.sin(), t.cos()) };
-        let (cx0, cy0) = (w as f32 / 2.0, h as f32 / 2.0);
-        let (cx1, cy1) = (w2 as f32 / 2.0, h2 as f32 / 2.0);
-        let rinv = [cst, snt, cx0 - cst * cx1 - snt * cy1, -snt, cst, cy0 + snt * cx1 - cst * cy1, 0.0, 0.0, 1.0];
-        cpu = cpu_resample(&cpu, w, h, w2, h2, rinv, [25.0, 25.0, 30.0]);
-        cpu = cpu_paper_field(&cpu, w2, h2, pk);
-        cpu = cpu_lighting(&cpu, w2, h2, lk);
-        cpu = cpu_chromatic(&cpu, w2, h2, 0.8);
-        cpu = cpu_motion(&cpu, w2, h2, 37.0, 2);
-        let tc = t0.elapsed();
-        // Bisection probes: isolate the diverging stage.
-        let (norot, _, _) = ctx.fused(&src, w, h, warp, 0.0, pk, lk, 0.8, 37.0, 2, 0.0, 1);
-        let mut cpu_nr = cpu_resample(&src, w, h, w, h, warp, [246.0, 243.0, 236.0]);
-        cpu_nr = cpu_paper_field(&cpu_nr, w, h, pk);
-        cpu_nr = cpu_lighting(&cpu_nr, w, h, lk);
-        cpu_nr = cpu_chromatic(&cpu_nr, w, h, 0.8);
-        cpu_nr = cpu_motion(&cpu_nr, w, h, 37.0, 2);
-        let mnr: f64 = norot.iter().zip(cpu_nr.iter()).map(|(a, b)| (a - b).abs() as f64).sum::<f64>() / norot.len() as f64;
-        println!("no-rotation meandiff={mnr:.2e}");
-        assert_eq!((gw, gh), (w2, h2));
-        assert_eq!(gpu.len(), cpu.len());
-        let mean: f64 = gpu.iter().zip(cpu.iter()).map(|(a, b)| (a - b).abs() as f64).sum::<f64>() / gpu.len() as f64;
-        let d = max_abs(&gpu, &cpu);
-        if d > 5e-3 {
-            let mut bi = 0;
-            for (i, (a, b)) in gpu.iter().zip(cpu.iter()).enumerate() {
-                if (a - b).abs() == d {
-                    bi = i;
-                    break;
-                }
-            }
-            let pi = bi / 3;
-            println!("worst fused px=({},{}) c={} gpu={} cpu={}", pi % gw as usize, pi / gw as usize, bi % 3, gpu[bi], cpu[bi]);
-        }
-        println!("fused {w}x{h}->{gw}x{gh}: gpu={tg:?} cpu={tc:?} speedup={:.1}x meandiff={mean:.2e} maxdiff={d:.2e}",
-            tc.as_secs_f64() / tg.as_secs_f64());
-        assert!(mean < 1e-4, "fused mean drift {mean:.2e}");
-    }
-
-    #[test]
-    #[ignore]
-    fn bench_full_res_gpu_vs_cpu() {
-        // Full training-page size. Run explicitly; prints wall times.
-        let (w, h) = (2481u32, 3507u32);
-        // Smooth gradient (no cliffs): isolates float noise from edge effects.
-        let mut src = vec![0.0f32; (w * h * 3) as usize];
-        for y in 0..h {
-            for x in 0..w {
-                let i = ((y * w + x) * 3) as usize;
-                src[i] = x as f32 * 0.08;
-                src[i + 1] = y as f32 * 0.06;
-                src[i + 2] = 200.0;
-            }
-        }
-        let inv = [1.03, 0.02, -15.0, -0.015, 0.98, 10.0, 0.00003, -0.00002, 1.0];
-        let fill = [246.0, 243.0, 236.0];
-        let ctx = pollster::block_on(GpuContext::new());
-        // Warm up (first dispatch pays pipeline/allocator setup).
-        let _ = ctx.resample(&src, w, h, 64, 64, inv, fill);
-        let t0 = std::time::Instant::now();
-        let gpu = ctx.resample(&src, w, h, w, h, inv, fill);
-        let tg = t0.elapsed();
-        let t0 = std::time::Instant::now();
-        let cpu = cpu_resample(&src, w, h, w, h, inv, fill);
-        let tc = t0.elapsed();
-        let d = max_abs(&gpu, &cpu);
-        let mean: f64 = gpu.iter().zip(cpu.iter()).map(|(a, b)| (a - b).abs() as f64).sum::<f64>() / gpu.len() as f64;
-        println!("gpu={tg:?} cpu={tc:?} speedup={:.1}x maxdiff={d:.2e} meandiff={mean:.2e}", tc.as_secs_f64() / tg.as_secs_f64());
-        if d >= 5e-3 {
-            let mut bi = 0;
-            for (i, (a, b)) in gpu.iter().zip(cpu.iter()).enumerate() {
-                if (a - b).abs() == d {
-                    bi = i;
-                    break;
-                }
-            }
-            let px = (bi / 3) % w as usize;
-            let py = (bi / 3) / w as usize;
-            println!("worst px=({px},{py}) c={} gpu={} cpu={}", bi % 3, gpu[bi], cpu[bi]);
-        }
-        // Isolated single-pixel floor flips: mean agreement is the real metric.
-        assert!(mean < 1e-5, "mean drift {mean:.2e}");
-        assert!(d < 0.5, "max drift {d}");
-    }
-
-    fn paper_knobs() -> PaperKnobs {
-        PaperKnobs {
-            o: [0.7, 2.1, 4.2, 1.3],
-            k: [0.5, 0.4, 0.6, 0.3],
-            laid_amp: 0.8,
-            wcx: 20.0,
-            wcy: 30.0,
-            wr: 12.0,
-            wa: 0.25,
-        }
-    }
-
-    fn cpu_motion(src: &[f32], w: u32, h: u32, theta_deg: f32, radius: u32) -> Vec<f32> {
-        let th = theta_deg.to_radians();
-        let (dx, dy) = (th.cos(), th.sin());
-        let r = radius as i32;
-        let mut out = vec![0.0f32; src.len()];
-        for y in 0..h {
-            for x in 0..w {
-                let mut acc = [0.0f32; 3];
-                let mut taps = 0u32;
-                for k in -r..=r {
-                    let nx = (x as i32 + (dx * k as f32).round() as i32).clamp(0, w as i32 - 1);
-                    let ny = (y as i32 + (dy * k as f32).round() as i32).clamp(0, h as i32 - 1);
-                    let j = ((ny as u32 * w + nx as u32) * 3) as usize;
-                    for c in 0..3 {
-                        acc[c] += src[j + c];
-                    }
-                    taps += 1;
-                }
-                let i = ((y * w + x) * 3) as usize;
-                for c in 0..3 {
-                    out[i + c] = acc[c] / taps as f32;
-                }
-            }
-        }
-        out
     }
 
     /// Bilinear tap with paper-tone BG fill (mirrors the warp shaders).
@@ -2781,26 +1402,6 @@ mod tests {
         }
     }
 
-    fn cpu_lens(src: &[f32], w: u32, h: u32, k1: f32, k2: f32) -> Vec<f32> {
-        let norm = (w.min(h) as f32 / 2.0).max(1.0);
-        let (dcx, dcy) = (w as f32 / 2.0, h as f32 / 2.0);
-        let mut out = vec![0.0f32; src.len()];
-        for y in 0..h {
-            for x in 0..w {
-                let dx = (x as f32 - dcx) / norm;
-                let dy = (y as f32 - dcy) / norm;
-                let r2 = dx * dx + dy * dy;
-                let f = (1.0 + k1 * r2 + k2 * r2 * r2).max(0.2);
-                let p = bilinear_at(src, w, h, dcx + dx * norm / f, dcy + dy * norm / f);
-                let i = ((y * w + x) * 3) as usize;
-                out[i] = p[0];
-                out[i + 1] = p[1];
-                out[i + 2] = p[2];
-            }
-        }
-        out
-    }
-
     fn cpu_gauss(src: &[f32], w: u32, h: u32, sigma: f32) -> Vec<f32> {
         let r = (3.0 * sigma).ceil() as i32;
         if r <= 0 {
@@ -2871,21 +1472,6 @@ mod tests {
     }
 
     #[test]
-    fn lens_matches_cpu_radial() {
-        let ctx = pollster::block_on(GpuContext::new());
-        let (w, h) = (64u32, 48u32);
-        let src = gradient(w, h);
-        for (k1, k2) in [(-0.1, 0.02), (0.15, -0.01), (0.0, 0.0)] {
-            let gpu = ctx.lens(&src, w, h, k1, k2);
-            let cpu = cpu_lens(&src, w, h, k1, k2);
-            let m = mean_abs(&gpu, &cpu);
-            let d = max_abs(&gpu, &cpu);
-            assert!(m < 1e-4, "k1={k1} k2={k2}: mean drift {m}");
-            assert!(d < 0.05, "k1={k1} k2={k2}: max drift {d}");
-        }
-    }
-
-    #[test]
     fn blur_radius_zero_is_identity() {
         let ctx = pollster::block_on(GpuContext::new());
         let (w, h) = (64u32, 48u32);
@@ -2911,26 +1497,6 @@ mod tests {
         let flat = vec![200.0f32; (w * h * 3) as usize];
         let g = ctx.blur(&flat, w, h, 1.5);
         assert!(g.iter().all(|&v| (v - 200.0).abs() < 1e-3), "flat field must survive");
-    }
-
-    #[test]
-    fn motion_zero_radius_is_identity() {
-        let ctx = pollster::block_on(GpuContext::new());
-        let (w, h) = (64, 48);
-        let src = gradient(w, h);
-        let gpu = ctx.motion(&src, w, h, 37.0, 0);
-        assert!(max_abs(&gpu, &src) == 0.0, "radius 0 must be bit-exact identity");
-    }
-
-    #[test]
-    fn motion_matches_cpu() {
-        let ctx = pollster::block_on(GpuContext::new());
-        let (w, h) = (64, 48);
-        let src = gradient(w, h);
-        let gpu = ctx.motion(&src, w, h, 37.0, 2);
-        let cpu = cpu_motion(&src, w, h, 37.0, 2);
-        let d = max_abs(&gpu, &cpu);
-        assert!(d < 1e-3, "motion drift {d}");
     }
 
     fn cpu_chromatic(src: &[f32], w: u32, h: u32, ca: f32) -> Vec<f32> {
@@ -3005,57 +1571,6 @@ mod tests {
             println!("  B gpu={} cpu={}", gpu[pi * 3 + 2], cpu[pi * 3 + 2]);
         }
         assert!(d < 5e-3, "chromatic drift {d}");
-    }
-
-    #[test]
-    fn light_ca_matches_sequential() {
-        // Fused lighting+chromatic must equal the two separate calls
-        // bit-exactly (same kernels, same order, both clamp internally).
-        let ctx = pollster::block_on(GpuContext::new());
-        let (w, h) = (64, 48);
-        let src = gradient(w, h);
-        let th = 290.0f32.to_radians();
-        let lk = LightingKnobs {
-            gx: 40.0, gy: 30.0, glare_radius: 60.0, glare_alpha: 0.3,
-            sh_dx: th.cos(), sh_dy: th.sin(),
-            shadow_strength: 0.24, vignette_strength: 0.1,
-        };
-        let fused = ctx.light_ca(&src, w, h, lk, 0.8);
-        let step1 = ctx.lighting(&src, w, h, lk);
-        let seq = ctx.chromatic(&step1, w, h, 0.8);
-        assert_eq!(fused, seq, "fused light+CA must equal sequential calls");
-        // And be deterministic across runs.
-        let fused2 = ctx.light_ca(&src, w, h, lk, 0.8);
-        assert_eq!(fused, fused2, "fused light+CA must be deterministic");
-        // Zero knobs compose to identity.
-        let id = ctx.light_ca(
-            &src, w, h,
-            LightingKnobs { gx: 0.0, gy: 0.0, glare_radius: 10.0, glare_alpha: 0.0, sh_dx: 1.0, sh_dy: 0.0, shadow_strength: 0.0, vignette_strength: 0.0 },
-            0.0,
-        );
-        assert!(max_abs(&id, &src) < 1e-4, "zero light+CA must be identity");
-    }
-
-    #[test]
-    fn bend_persp_matches_sequential() {
-        // Fused bend+perspective must equal the two separate calls
-        // bit-exactly (same kernels, same order; the intermediate clamp is
-        // a no-op for in-range input).
-        let ctx = pollster::block_on(GpuContext::new());
-        let (w, h) = (64, 48);
-        let src = gradient(w, h);
-        let bk = BendKnobs {
-            mode: 1, edge_id: 0, curl_px: 6.0, curl_shade: 0.2,
-            spine_cx: 32.0, spine_w: 4.0, depth: 0.1,
-            rip_fx: 1.5, rip_fy: 1.2, rip_ph: 0.7,
-        };
-        let inv = [1.03, 0.02, -3.0, -0.015, 0.98, 2.0, 0.00003, -0.00002, 1.0];
-        let fused = ctx.bend_persp(&src, w, h, bk, inv);
-        let step1 = ctx.bend(&src, w, h, bk);
-        let seq = ctx.resample(&step1, w, h, w, h, inv, [246.0, 243.0, 236.0]);
-        assert_eq!(fused, seq, "fused bend+persp must equal sequential calls");
-        let fused2 = ctx.bend_persp(&src, w, h, bk, inv);
-        assert_eq!(fused, fused2, "fused bend+persp must be deterministic");
     }
 
     #[test]
@@ -3137,33 +1652,6 @@ mod tests {
     }
 
     #[test]
-    fn paper_zero_knobs_is_identity() {
-        let ctx = pollster::block_on(GpuContext::new());
-        let (w, h) = (64, 48);
-        let src = gradient(w, h);
-        let zero = PaperKnobs { o: [0.0; 4], k: [0.0; 4], laid_amp: 0.0, wcx: 0.0, wcy: 0.0, wr: 1.0, wa: 0.0 };
-        let gpu = ctx.paper_field(&src, w, h, zero);
-        assert_eq!(gpu.len(), src.len());
-        assert!(max_abs(&gpu, &src) == 0.0, "zero knobs must be bit-exact identity");
-    }
-
-    #[test]
-    fn paper_is_deterministic_and_matches_cpu() {
-        let ctx = pollster::block_on(GpuContext::new());
-        let (w, h) = (64, 48);
-        let src = gradient(w, h);
-        let k = paper_knobs();
-        let a = ctx.paper_field(&src, w, h, k);
-        let b = ctx.paper_field(&src, w, h, k);
-        assert_eq!(a, b, "same knobs must give same bytes");
-        assert!(a.iter().all(|&v| (0.0..=255.0).contains(&v)));
-        assert!(max_abs(&a, &src) > 1e-3, "knobs must change the image");
-        let cpu = cpu_paper_field(&src, w, h, k);
-        let d = max_abs(&a, &cpu);
-        assert!(d < 5e-2, "paper field drift {d}");
-    }
-
-    #[test]
     fn resample_projective_matches_cpu() {
         let ctx = pollster::block_on(GpuContext::new());
         let (w, h) = (64, 48);
@@ -3212,6 +1700,7 @@ mod tests {
             tilt_active: false,
             focus_y: 0.5,
             focus_h: 0.2,
+            ..ChainConfig::default()
         }
     }
 
@@ -3400,28 +1889,33 @@ mod tests {
     }
 
     #[test]
-    fn shared_chain_matches_resident_chain() {
-        // Triple proof: the shared-device entry point agrees bit-exactly
-        // with the own-device `ResidentChain` executor and (via its test)
-        // with the separate calls. Guards kernel/packing drift.
+    fn shared_chain_with_affine_matches_separate_calls() {
+        // Fusing the terminal rotate+downscale affine pass into `chain_full`
+        // must be bit-exact vs running `chain_full` followed by `affine`.
         let ctx = match try_ctx() {
             Some(c) => c,
             None => return,
         };
-        let chain = match pollster::block_on(crate::chain::ResidentChain::try_new()) {
-            Ok(c) => c,
-            Err(e) => {
-                eprintln!("SKIP triple proof (no GPU): {e}");
-                return;
-            }
-        };
         let (w, h) = (64u32, 48u32);
-        let cfg = chain_cfg_all_on();
         let src = gradient(w, h);
-        let (via_ctx, cw, ch) = ctx.chain_full(&src, w, h, &cfg);
-        let (via_chain, rw, rh) = chain.run(&src, w, h, &cfg);
-        assert_eq!((cw, ch), (rw, rh));
-        assert_eq!(via_ctx, via_chain, "shared and resident executors must agree");
+        let (rows, meta, _, _, nw, nh) = rotscale_frame(5.0, w, h, 0.75, 0.75);
+        let mut base = chain_cfg_all_on();
+        base.run_grain = false;
+        base.run_bend = false;
+        base.run_persp = false;
+        base.run_rot = false;
+        let (mid, mw, mh) = ctx.chain_full(&src, w, h, &base);
+        assert_eq!((mw, mh), (w, h));
+        let seq = ctx.affine(&mid, mw, mh, nw, nh, rows, meta, [25.0, 25.0, 30.0]);
+        let mut fused = base;
+        fused.run_affine = true;
+        fused.affine_rows = rows;
+        fused.affine_meta = meta;
+        fused.affine_nw = nw;
+        fused.affine_nh = nh;
+        let (got, gw, gh) = ctx.chain_full(&src, w, h, &fused);
+        assert_eq!((gw, gh), (nw, nh));
+        assert_eq!(got, seq, "chain_full + run_affine must be bit-exact vs separate affine");
     }
 
     // ---- fused rotate+downscale affine pass ----
@@ -3637,92 +2131,5 @@ mod tests {
         for ch in 0..3 {
             assert!((s[ch] - 3.0).abs() < 0.15, "noise3 ch{ch} std {}", s[ch]);
         }
-    }
-
-    // ---- hardware-sampler bend+perspective ----
-
-    /// Max-abs over the interior crop (margin excluded on all sides).
-    fn max_abs_interior(a: &[f32], b: &[f32], w: u32, h: u32, margin: u32) -> f32 {
-        let mut d = 0.0f32;
-        for y in margin..h - margin {
-            for x in margin..w - margin {
-                let i = ((y * w + x) * 3) as usize;
-                for c in 0..3 {
-                    d = d.max((a[i + c] - b[i + c]).abs());
-                }
-            }
-        }
-        d
-    }
-
-    #[test]
-    fn bend_persp_sample_within_lsb() {
-        // HW single-pass vs the sequential bend()+resample() pair. The
-        // composed map is B o H^-1 (bend evaluated at the persp-mapped
-        // point — pipeline order is bend-then-persp). Interior (10 px
-        // margin): max-abs <= 2 LSB (u8-quantized source + fixed-function
-        // filter rounding; never bit-exact by design). The border pull-back
-        // zone is excluded by design: the sequential pair bakes an
-        // intermediate paper fill wherever EITHER stage samples OOB, while
-        // the single gather fills only where the COMPOSED coordinate is
-        // OOB — different support, same precedent as the affine fused-vs-
-        // sequential note. Covers spine, ripple, and edge-curl modes under
-        // a projective warp.
-        let ctx = match try_ctx() {
-            Some(c) => c,
-            None => return,
-        };
-        let (w, h) = (64u32, 48u32);
-        let src = gradient(w, h);
-        let inv = [1.03, 0.02, -3.0, -0.015, 0.98, 2.0, 0.00003, -0.00002, 1.0];
-        for (mode, edge) in [(0u32, 0u32), (1, 0), (2, 1)] {
-            let bk = bend_knobs(mode, edge);
-            let got = ctx.bend_persp_sample(&src, w, h, bk, inv);
-            let step1 = ctx.bend(&src, w, h, bk);
-            let expect = ctx.resample(&step1, w, h, w, h, inv, [246.0, 243.0, 236.0]);
-            assert_eq!(got.len(), expect.len());
-            let d = max_abs_interior(&got, &expect, w, h, 10);
-            assert!(d <= 2.0, "mode {mode} edge {edge}: HW-sample interior drift {d}");
-        }
-        // Determinism across runs.
-        let bk = bend_knobs(1, 0);
-        let a = ctx.bend_persp_sample(&src, w, h, bk, inv);
-        let b = ctx.bend_persp_sample(&src, w, h, bk, inv);
-        assert_eq!(a, b, "HW-sample path must be deterministic");
-    }
-
-    // ---- extended lighting+capture stage ----
-
-    #[test]
-    fn light_ca_motion_matches_sequential() {
-        // Extended light+CA+motion fusion must equal the three separate
-        // calls bit-exactly (same kernels, same order, all clamp
-        // internally) — the affine-style fusion proof for the capture tail.
-        let ctx = match try_ctx() {
-            Some(c) => c,
-            None => return,
-        };
-        let (w, h) = (64u32, 48u32);
-        let src = gradient(w, h);
-        let th = 290.0f32.to_radians();
-        let lk = LightingKnobs {
-            gx: 40.0, gy: 30.0, glare_radius: 60.0, glare_alpha: 0.3,
-            sh_dx: th.cos(), sh_dy: th.sin(),
-            shadow_strength: 0.24, vignette_strength: 0.1,
-        };
-        let fused = ctx.light_ca_motion(&src, w, h, lk, 0.8, 37.0, 2);
-        let s1 = ctx.lighting(&src, w, h, lk);
-        let s2 = ctx.chromatic(&s1, w, h, 0.8);
-        let seq = ctx.motion(&s2, w, h, 37.0, 2);
-        assert_eq!(fused, seq, "fused light+CA+motion must equal sequential calls");
-        let fused2 = ctx.light_ca_motion(&src, w, h, lk, 0.8, 37.0, 2);
-        assert_eq!(fused, fused2, "fused light+CA+motion must be deterministic");
-        // Zero knobs compose to identity.
-        let id = ctx.light_ca_motion(
-            &src, w, h,
-            LightingKnobs { gx: 0.0, gy: 0.0, glare_radius: 10.0, glare_alpha: 0.0, sh_dx: 1.0, sh_dy: 0.0, shadow_strength: 0.0, vignette_strength: 0.0 },
-            0.0, 37.0, 0,
-        );
-        assert!(max_abs(&id, &src) < 1e-4, "zero light+CA+motion must be identity");
     }
 }

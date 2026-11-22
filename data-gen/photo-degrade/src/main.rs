@@ -82,13 +82,14 @@ struct Args {
     /// Output image format: `png` (lossless) or `jpeg` (phone-photo-like).
     #[arg(long, default_value = "png")]
     format: String,
-    /// Use the WGPU backend for the dense stages (paper grain, page bend,
-    /// defocus blur, perspective, rotation, lighting + chromatic fused in
-    /// one round-trip, noise). Same knobs and params, plus `backend`
-    /// recorded; grain and sensor noise use GPU hash streams instead of the
-    /// CPU ChaCha stream (deterministic per backend).
-    #[arg(long, default_value_t = false)]
+    /// Require the WGPU GPU backend (fail if no usable GPU adapter is found).
+    /// By default, `photo-degrade` auto-enables GPU acceleration for the dense
+    /// stages and falls back cleanly to CPU on GPU-less machines.
+    #[arg(long, default_value_t = false, conflicts_with = "cpu")]
     gpu: bool,
+    /// Force the CPU backend for all stages (disables auto GPU acceleration).
+    #[arg(long, default_value_t = false)]
+    cpu: bool,
     /// Skip the fine paper-grain stage (sigma 2-5 additive Gaussian +
     /// speckles). Ablation (subtask 1): erased by downscale -> luma -> Otsu
     /// (ink-F1 > 0.997 vs clean on real pages), ~12% of degrade CPU.
@@ -239,22 +240,22 @@ fn run(args: &Args) -> Result<(), String> {
     // Shared by reference: scope guarantees threads join before return.
     let (stop_r, err_r, pl_r) = (&stop, &first_err, &print_lock);
     // One shared GPU context for all worker threads (`Gpu` is Send+Sync).
-    // Created before the scope so `--gpu` fails fast without an adapter.
-    let gpu = if args.gpu {
+    // Default (neither `--gpu` nor `--cpu`): auto-enable GPU and fall back
+    // cleanly to CPU on GPU-less machines. `--gpu` requires a GPU (fail fast);
+    // `--cpu` forces CPU.
+    let gpu = if args.cpu {
+        None
+    } else {
         match gpu_backend::Gpu::new() {
             Ok(g) => {
                 println!("GPU backend enabled");
-                // Warm the GPU device/pipelines now (untimed, no RNG) so
-                // the first file's ticks measure steady state, not one-time
-                // pipeline compile (which all worker threads would otherwise
-                // block on inside the timed region, serialized on the GPU
-                // gate). One tiny dispatch per entry point the `--gpu` path
-                // uses: grain, the full resident chain (all stages on, so
-                // every chain pipeline compiles), and the affine fuse.
-                // `try_new` creates the pipelines; wgpu compiles each lazily
-                // on first use, so every entry point needs its own warm call.
+                // Warm the GPU device/pipelines now (untimed, no RNG) so the
+                // first file's ticks measure steady state, not one-time
+                // pipeline compile. One tiny dispatch per entry point: grain
+                // and the full resident chain (all stages including affine).
                 let tiny = vec![128.0f32; 8 * 8 * 3];
                 let _ = g.grain(&tiny, 8, 8, 3.0, 1, 0.001, 0.5, [4.0, 2.0, -1.0]);
+                let (rows, meta, _, _, nw, nh) = gpu_backend::rotscale_frame(2.0, 8, 8, 0.9, 0.9);
                 let _ = g.chain(
                     &tiny,
                     8,
@@ -304,16 +305,18 @@ fn run(args: &Args) -> Result<(), String> {
                         tilt_active: false,
                         focus_y: 0.0,
                         focus_h: 0.0,
+                        run_affine: true,
+                        affine_rows: rows,
+                        affine_meta: meta,
+                        affine_nw: nw.max(1),
+                        affine_nh: nh.max(1),
                     },
                 );
-                let (rows, meta, _, _, nw, nh) = gpu_backend::rotscale_frame(2.0, 8, 8, 0.9, 0.9);
-                let _ = g.affine(&tiny, 8, 8, nw.max(1), nh.max(1), rows, meta);
                 Some(g)
             }
-            Err(e) => return Err(format!("--gpu: {e}")),
+            Err(e) if args.gpu => return Err(format!("--gpu: {e}")),
+            Err(_) => None,
         }
-    } else {
-        None
     };
     let toggles = StageToggles {
         skip_grain: args.skip_grain || args.reduced,
@@ -586,7 +589,10 @@ fn degrade_file(
             if timing {
                 let now = std::time::Instant::now();
                 eprintln!("stage {:>16}: {:7.1} ms", $name, (now - last).as_secs_f64() * 1000.0);
-                last = now;
+                #[allow(unused_assignments)]
+                {
+                    last = now;
+                }
             }
         };
     }
@@ -847,11 +853,6 @@ fn degrade_file(
     if let Some(g) = gpu {
         let depth = ((curl_px / wf) * 2.0).min(0.15);
         let pre_cfg = ChainConfig {
-            grain_sigma: 0.0,
-            grain_seed: 0,
-            grain_speckle_prob: 0.0,
-            grain_strength: 0.0,
-            grain_warm: [0.0; 3],
             bend: BendKnobs {
                 mode: bend_mode_id,
                 edge_id: bend_edge_id,
@@ -873,32 +874,9 @@ fn degrade_file(
                     ]
                 })
                 .unwrap_or([1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0]),
-            rot_deg: 0.0,
-            blur_sigma: 0.0,
-            light: LightingKnobs {
-                gx: 0.0,
-                gy: 0.0,
-                glare_radius: 10.0,
-                glare_alpha: 0.0,
-                sh_dx: 1.0,
-                sh_dy: 0.0,
-                shadow_strength: 0.0,
-                vignette_strength: 0.0,
-            },
-            ca_px: 0.0,
-            noise_sigma: 0.0,
-            noise_seed: 0,
-            run_grain: false,
             run_bend: bend_active,
             run_persp: persp_hinv.is_some(),
-            run_rot: false,
-            run_blur: false,
-            run_light: false,
-            run_ca: false,
-            run_noise: false,
-            tilt_active: false,
-            focus_y: 0.0,
-            focus_h: 0.0,
+            ..ChainConfig::default()
         };
         // Skip the round-trip entirely when no gate fired (tiny images).
         if pre_cfg.run_bend || pre_cfg.run_persp {
@@ -1556,35 +1534,27 @@ fn degrade_file(
     // noise downsampled by k per axis loses amplitude ~k (Ã—1.0 = legacy).
     let noise_sampled = s * rng.gen_range(3.0..14.0) * rescale_k;
     let noise_sigma = if toggles.skip_noise { 0.0 } else { noise_sampled };
-    // GPU path (chain2): blur + lighting + chromatic + noise in one
-    // resident submit on the shared device. Same kernels and knobs as the
-    // separate calls this replaces (`g.blur` with the in-kernel tilt blend,
-    // the `light_ca` fusion, `g.noise`); rotation already ran above via
-    // `g.resample`, so this segment is same-dims. The CPU path below is
-    // untouched.
-    if let Some(g) = gpu {
+    // GPU path (chain2 + affine): blur + lighting + chromatic + noise +
+    // rotate/downscale affine in ONE resident submit on the shared device.
+    // Sample scale knobs before chain2 (chain2 consumes zero RNG draws) so
+    // the affine pass fuses directly into chain2, eliminating an entire host
+    // round-trip per page.
+    let (scale_x, scale_y) = if let Some(g) = gpu {
+        let base_scale = scale_min + rng.gen::<f32>() * (1.0 - scale_min);
+        let sx = (base_scale * (1.0 + rng.gen_range(-0.025..0.025))).clamp(scale_min * 0.97, 1.0);
+        let sy = (base_scale * (1.0 + rng.gen_range(-0.025..0.025))).clamp(scale_min * 0.97, 1.0);
+        let ds_active = sx < 1.0 || sy < 1.0;
+        let run_affine = rot_stash.is_some() || ds_active;
+        let (affine_rows, affine_meta, affine_nw, affine_nh) = if run_affine {
+            let deg = rot_stash.unwrap_or(0.0);
+            let (rows, meta, _, _, nw, nh) = gpu_backend::rotscale_frame(deg, w, h, sx, sy);
+            (rows, meta, nw.max(1), nh.max(1))
+        } else {
+            ([1.0, 0.0, 0.0, 0.0, 1.0, 0.0], [0.0; 4], w, h)
+        };
         let theta = shadow_angle_deg.to_radians();
         let tilt_branch = focus_mode == "tilt" && tilt_sigma > 0.05;
         let post_cfg = ChainConfig {
-            grain_sigma: 0.0,
-            grain_seed: 0,
-            grain_speckle_prob: 0.0,
-            grain_strength: 0.0,
-            grain_warm: [0.0; 3],
-            bend: BendKnobs {
-                mode: 2,
-                edge_id: 0,
-                curl_px: 0.0,
-                curl_shade: 0.0,
-                spine_cx: 0.0,
-                spine_w: 1.0,
-                depth: 0.0,
-                rip_fx: 0.0,
-                rip_fy: 0.0,
-                rip_ph: 0.0,
-            },
-            persp_inv: [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0],
-            rot_deg: 0.0,
             blur_sigma: if tilt_branch { tilt_sigma } else { blur_sigma },
             light: LightingKnobs {
                 gx,
@@ -1596,79 +1566,63 @@ fn degrade_file(
                 shadow_strength,
                 vignette_strength,
             },
-            ca_px: ca_px,
-            noise_sigma: noise_sigma,
+            ca_px,
+            noise_sigma,
             noise_seed: gpu_backend::noise_seed32(file_seed),
-            run_grain: false,
-            run_bend: false,
-            run_persp: false,
-            run_rot: false,
             run_blur: tilt_branch || blur_sigma > 0.05,
             run_light: true,
             run_ca: ca_px > 0.05,
             run_noise: noise_sigma > 0.05,
             tilt_active: tilt_branch,
-            focus_y: focus_y,
-            focus_h: focus_h,
+            focus_y,
+            focus_h,
+            run_affine,
+            affine_rows,
+            affine_meta,
+            affine_nw,
+            affine_nh,
+            ..ChainConfig::default()
         };
         let (chained, nw, nh) = g.chain(&buf, w, h, &post_cfg);
         buf = chained;
         w = nw;
         h = nh;
-        clamp_buf(&mut buf);
-    } else if toggles.fast_banks && noise_sigma > 0.05 {
-        // Subtask-5 banked path: same sigma knob, keyed tiled bank.
-        let bank = banks::generate_gauss_bank(file_seed, banks::TAG_NOISE, banks::BANK_TILE, noise_sigma);
-        let (ox, oy) = banks::bank_offset(&mut rng, banks::BANK_TILE);
-        banks::apply_noise_banked(&mut buf, w, &bank, banks::BANK_TILE, ox, oy);
-        clamp_buf(&mut buf);
-    } else if noise_sigma > 0.05 {
-        for v in buf.iter_mut() {
-            *v += gauss(&mut rng) * noise_sigma;
+        if run_affine {
+            rot_scale_fused = rot_stash.is_some();
         }
         clamp_buf(&mut buf);
-    }
+        (sx, sy)
+    } else {
+        if toggles.fast_banks && noise_sigma > 0.05 {
+            // Subtask-5 banked path: same sigma knob, keyed tiled bank.
+            let bank = banks::generate_gauss_bank(file_seed, banks::TAG_NOISE, banks::BANK_TILE, noise_sigma);
+            let (ox, oy) = banks::bank_offset(&mut rng, banks::BANK_TILE);
+            banks::apply_noise_banked(&mut buf, w, &bank, banks::BANK_TILE, ox, oy);
+            clamp_buf(&mut buf);
+        } else if noise_sigma > 0.05 {
+            for v in buf.iter_mut() {
+                *v += gauss(&mut rng) * noise_sigma;
+            }
+            clamp_buf(&mut buf);
+        }
+        let base_scale = scale_min + rng.gen::<f32>() * (1.0 - scale_min);
+        let sx = (base_scale * (1.0 + rng.gen_range(-0.025..0.025))).clamp(scale_min * 0.97, 1.0);
+        let sy = (base_scale * (1.0 + rng.gen_range(-0.025..0.025))).clamp(scale_min * 0.97, 1.0);
+        if sx < 1.0 || sy < 1.0 {
+            let nw = ((w as f32 * sx) as u32).max(1);
+            let nh = ((h as f32 * sy) as u32).max(1);
+            let tmp = vec_to_image(&buf, w, h);
+            let rs = resize_rgb_fir(tmp, nw, nh)?;
+            w = nw;
+            h = nh;
+            buf = rs.pixels().flat_map(|p| [p[0] as f32, p[1] as f32, p[2] as f32]).collect();
+        }
+        (sx, sy)
+    };
 
         tick!("noise");
 
-    // --- 6b. capture resolution: downscale with up to 5% x/y variance ---
-    // Uniform base scale in [scale_min, 1] plus independent +/-2.5% per
-    // axis: mimics varied capture sizes and slight anamorphic/uneven
-    // perspective without ever mirroring or stretching far.
-    let base_scale = scale_min + rng.gen::<f32>() * (1.0 - scale_min);
-    let scale_x = (base_scale * (1.0 + rng.gen_range(-0.025..0.025))).clamp(scale_min * 0.97, 1.0);
-    let scale_y = (base_scale * (1.0 + rng.gen_range(-0.025..0.025))).clamp(scale_min * 0.97, 1.0);
-    if gpu.is_none() && (scale_x < 1.0 || scale_y < 1.0) {
-        // CPU capture downscale (the `--gpu` path fuses rotation+downscale
-        // into one affine dispatch below instead of running this).
-        let nw = ((w as f32 * scale_x) as u32).max(1);
-        let nh = ((h as f32 * scale_y) as u32).max(1);
-        let tmp = vec_to_image(&buf, w, h);
-        let rs = resize_rgb_fir(tmp, nw, nh)?;
-        w = nw;
-        h = nh;
-        buf = rs.pixels().flat_map(|p| [p[0] as f32, p[1] as f32, p[2] as f32]).collect();
-    }
-    if let Some(g) = gpu {
-        // Deferred rotate+downscale fusion (more-spec-affine option b): one
-        // affine dispatch reads the pre-rotation buffer and writes the
-        // final (nw, nh) directly — replacing the eager rotation resample
-        // plus the capture downscale. Rotation-only pages dispatch with
-        // sx = sy = 1 through the same kernel; scale-only pages with
-        // deg ~= 0. Draw order is unchanged (angle at 3a, scales here).
-        let ds_active = scale_x < 1.0 || scale_y < 1.0;
-        if rot_stash.is_some() || ds_active {
-            let deg = rot_stash.unwrap_or(0.0);
-            let (rows, meta, _, _, nw, nh) =
-                gpu_backend::rotscale_frame(deg, w, h, scale_x, scale_y);
-            let (nw, nh) = (nw.max(1), nh.max(1));
-            // No clamp: affine outputs are convex blends of in-range inputs.
-            buf = g.affine(&buf, w, h, nw, nh, rows, meta);
-            w = nw;
-            h = nh;
-            rot_scale_fused = rot_stash.is_some();
-        }
-    }
+    // (6b capture downscale / GPU fused affine already executed above.)
 
         tick!("downscale");
 

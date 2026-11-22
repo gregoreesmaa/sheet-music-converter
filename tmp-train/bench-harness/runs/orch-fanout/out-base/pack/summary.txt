@@ -1,4 +1,0 @@
-seed: 20261022
-count: 2
-artifacts: 10
-manifest_sha: d3a14ed7d1c80bc5

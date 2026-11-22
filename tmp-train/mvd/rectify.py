@@ -36,11 +36,57 @@ SLOT_PITCH = 64.0
 MAX_STAVES = 4
 LINES_PER_STAFF = 5
 PAPER = 255.0
+REF_TARGET_SP = 10.0
 
 
-def canon_y(slot: int, line: float, target_sp: float = 10.0) -> float:
+def canonical_layout(
+    target_sp: float = REF_TARGET_SP,
+    height: int | None = None,
+    n_slots: int = MAX_STAVES,
+) -> tuple[float, float, int]:
+    """Return ``(canon_top, slot_pitch, canvas_height)`` for ``target_sp``.
+
+    At the default ``target_sp=10.0`` (with ``height=None`` or ``256``),
+    returns ``(12.0, 64.0, 256)`` — bit-identical to the legacy layout.
+    For higher resolutions (e.g. ``target_sp=12.0`` -> ``height=320``,
+    ``target_sp=14.0`` -> ``height=352``), scales ``slot_pitch`` in
+    8-px increments so ``canvas_height = n_slots * slot_pitch`` stays
+    divisible by 32 (exact for 4x8, 8x16, and 32x32 encoder strides)
+    and centers the 4-space staff inside each slot.
+    """
+    sp = float(target_sp)
+    if not np.isfinite(sp) or sp <= 0:
+        raise ValueError(f"target_sp must be positive, got {target_sp}")
+    if height is None:
+        if sp == REF_TARGET_SP and n_slots == MAX_STAVES:
+            return CANON_TOP, SLOT_PITCH, int(SLOT_PITCH * MAX_STAVES)
+        scale = sp / REF_TARGET_SP
+        # Round per-slot pitch to a multiple of 8 px so 4 slots stay
+        # divisible by 32, and guarantee >= 1.2 * sp margin per side.
+        min_pitch = 4.0 * sp + max(8.0, 2.0 * sp)
+        raw_pitch = max(SLOT_PITCH * scale, min_pitch)
+        slot_pitch = float(int(round(raw_pitch / 8.0)) * 8)
+        if slot_pitch <= 4.0 * sp:
+            slot_pitch = float(int(np.ceil((4.0 * sp + 8.0) / 8.0)) * 8)
+        out_h = int(round(slot_pitch * n_slots))
+    else:
+        out_h = int(height)
+        if out_h <= 0:
+            raise ValueError(f"height must be positive, got {height}")
+        slot_pitch = float(out_h) / float(n_slots)
+    canon_top = (slot_pitch - 4.0 * sp) / 2.0
+    return canon_top, slot_pitch, out_h
+
+
+def canon_y(
+    slot: int,
+    line: float,
+    target_sp: float = REF_TARGET_SP,
+    height: int | None = None,
+) -> float:
     """Canonical row of staff ``slot`` at staff-step ``line`` (halves allowed)."""
-    return CANON_TOP + SLOT_PITCH * slot + line * target_sp
+    top, pitch, _ = canonical_layout(target_sp=target_sp, height=height)
+    return top + pitch * slot + line * float(target_sp)
 
 
 def _as_curve(entry, w_in: int) -> np.ndarray:
@@ -78,8 +124,8 @@ def _staff_array(staff, w_in: int) -> np.ndarray:
 def rectify_system_strip(
     img: Image.Image,
     staves_lines: list,
-    target_sp: float = 10.0,
-    height: int = 256,
+    target_sp: float = REF_TARGET_SP,
+    height: int | None = None,
 ) -> tuple[Image.Image, torch.Tensor]:
     """Dewarp one system strip onto the canonical 4-slot canvas.
 
@@ -90,14 +136,19 @@ def rectify_system_strip(
             line positions top-to-bottom (``k = 0`` top). Each line is a
             scalar y (constant across the strip) or a per-column curve
             of float y values sampled at input-pixel columns.
-        target_sp: canonical staff space in px (default 10.0).
-        height: canonical canvas height in rows (default 256).
+        target_sp: canonical staff space in px (default 10.0). Higher
+            values (e.g. 12.0, 14.0) preserve micro-glyphs (dots,
+            accidentals, 128th flags) when paired with proportional
+            slot height (automatic when ``height=None``).
+        height: canonical canvas height in rows. ``None`` (default)
+            uses :func:`canonical_layout` (256 at ``target_sp=10.0``,
+            320 at ``12.0``, 352 at ``14.0``).
 
     Returns:
         ``(rectified PIL image, reference channel)``. The image has shape
-        ``(W_out, height)`` with
+        ``(W_out, out_h)`` with
         ``W_out = round(W_in * target_sp / median_measured_sp)``. The
-        reference channel is a float32 ``[1, height, W_out]`` tensor with
+        reference channel is a float32 ``[1, out_h, W_out]`` tensor with
         ``+1.0`` on the 5 canonical rows of each active staff and ``0.0``
         elsewhere (including inactive slots).
     """
@@ -108,11 +159,11 @@ def rectify_system_strip(
     if not 1 <= n_staff <= MAX_STAVES:
         raise ValueError(f"need 1..{MAX_STAVES} staves, got {n_staff}")
     target_sp = float(target_sp)
-    out_h = int(height)
-    if not np.isfinite(target_sp) or target_sp <= 0:
-        raise ValueError(f"target_sp must be positive, got {target_sp}")
-    if out_h <= 0:
-        raise ValueError(f"height must be positive, got {height}")
+    canon_top, slot_pitch, out_h = canonical_layout(
+        target_sp=target_sp, height=height, n_slots=MAX_STAVES
+    )
+    if slot_pitch <= 4.0 * target_sp:
+        raise ValueError("canonical control rows overlap; slots require pitch > 4*target_sp")
     w_in, h_in = img.size
     if w_in < 2 or h_in < 2:
         raise ValueError(f"image too small to rectify: {(w_in, h_in)}")
@@ -142,8 +193,8 @@ def rectify_system_strip(
 
     # Canonical control rows: top margin, all active lines, bottom margin.
     yc = (
-        CANON_TOP
-        + SLOT_PITCH * np.arange(n_staff, dtype=np.float64)[:, None]
+        canon_top
+        + slot_pitch * np.arange(n_staff, dtype=np.float64)[:, None]
         + target_sp * np.arange(LINES_PER_STAFF, dtype=np.float64)[None, :]
     )
     p_out = np.concatenate(
@@ -199,11 +250,10 @@ def rectify_system_strip(
         out = top + (bot - top) * wy
         out[bad] = PAPER
 
-    # Inactive slots are pure paper white over their whole 64-row block.
-    pitch = out_h / 4.0
+    # Inactive slots are pure paper white over their whole slot block.
     for s in range(n_staff, MAX_STAVES):
-        r0 = int(round(s * pitch))
-        r1 = int(round((s + 1) * pitch))
+        r0 = int(round(s * slot_pitch))
+        r1 = int(round((s + 1) * slot_pitch))
         out[r0:r1] = PAPER
 
     arr = np.clip(np.round(out), 0, 255).astype(np.uint8)
@@ -212,7 +262,7 @@ def rectify_system_strip(
     ref = torch.zeros((1, out_h, w_out), dtype=torch.float32)
     for s in range(n_staff):
         for k in range(LINES_PER_STAFF):
-            r = int(round(canon_y(s, k, target_sp)))
+            r = int(round(canon_top + slot_pitch * s + k * target_sp))
             if 0 <= r < out_h:
                 ref[0, r, :] = 1.0
     return out_img, ref

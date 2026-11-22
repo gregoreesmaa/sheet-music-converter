@@ -49,6 +49,7 @@ __all__ = [
     'compute_heat_channels',
     'extra_channels_for_strip',
     'concat_hybrid_input',
+    'heat_channels_for_sidecar',
 ]
 
 #: Heat channel order. Must match ``HEAT_CLASSES`` in
@@ -293,3 +294,39 @@ def concat_hybrid_input(rgb: torch.Tensor,
             f'shape mismatch: rgb {tuple(rgb.shape)} vs '
             f'extra {tuple(extra8.shape)}')
     return torch.cat([rgb, extra8], dim=0)
+
+
+def heat_channels_for_sidecar(
+    img_path,
+    gray: torch.Tensor,
+    heat_net: HeatNet | None = None,
+    onnx_path: str = HEAT_ONNX_DEFAULT,
+    pt_path: str | None = None,
+) -> torch.Tensor:
+    """Load cached quantized ``[7, H, W]`` heatmaps if present, else compute on the fly.
+
+    Checks ``<stem>.hybrid.npz`` for zlib-compressed ``uint8`` heatmaps
+    first; when absent (including legacy ``.hybrid.pt`` or sidecar-free
+    on-the-fly mode), runs ``heat_net`` (preferred, persistent session)
+    or :func:`compute_heat_channels` in memory.
+    """
+    import compact_sidecar as cs
+
+    if gray.dim() == 2:
+        gray_4d = gray.unsqueeze(0).unsqueeze(0)
+    elif gray.dim() == 3 and gray.shape[0] == 1:
+        gray_4d = gray.unsqueeze(0)
+    else:
+        raise ValueError(
+            f'gray must be [H, W] or [1, H, W], got {tuple(gray.shape)}')
+    target_hw = (int(gray_4d.shape[2]), int(gray_4d.shape[3]))
+    cached = cs.load_compact_heat(
+        cs.compact_sidecar_path_for(img_path), target_hw=target_hw)
+    if cached is not None:
+        return cached
+    if heat_net is not None:
+        return heat_net.probs(gray_4d)[0].cpu()
+    gray_u8 = torch.clamp(torch.round(gray_4d[0, 0] * 255.0),
+                          0.0, 255.0).to(torch.uint8).cpu().numpy()
+    pil_gray = Image.fromarray(gray_u8, mode='L')
+    return compute_heat_channels(pil_gray, onnx_path=onnx_path, pt_path=pt_path)

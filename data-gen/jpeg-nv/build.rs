@@ -5,6 +5,7 @@ use std::path::PathBuf;
 /// dependents) still build on CUDA-less machines — the safe API then
 /// reports unavailable and callers use their CPU fallback.
 fn main() {
+    println!("cargo::rustc-check-cfg=cfg(no_nvjpeg)");
     println!("cargo:rerun-if-env-changed=CUDA_PATH");
     let dir: Option<PathBuf> = std::env::var_os("CUDA_PATH")
         .map(PathBuf::from)

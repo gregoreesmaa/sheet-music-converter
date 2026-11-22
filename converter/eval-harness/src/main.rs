@@ -728,16 +728,20 @@ fn run_notation_f1(args: &StrictXmlArgs) -> Result<(), Err> {
             .into());
         }
     };
-    let gt_headers = assembly_serialize::musicxml_import::staff_headers(&gt_xml)
+    let gt_headers = assembly_serialize::musicxml_import::measure_staff_headers(&gt_xml)
         .map_err(|e| format!("reference headers: {e}"))?;
-    let hyp_headers = assembly_serialize::musicxml_import::staff_headers(&hyp_xml)
+    let gt_headers: Vec<_> = match args.max_measures {
+        Some(n) => gt_headers.into_iter().filter(|h| h.measure <= n).collect(),
+        None => gt_headers,
+    };
+    let hyp_headers = assembly_serialize::musicxml_import::measure_staff_headers(&hyp_xml)
         .map_err(|e| format!("hypothesis headers: {e}"))?;
-    report.header_match = notation::header_match_rate(&gt_headers, &hyp_headers);
+    report.header_match = notation::measure_header_match_rate(&gt_headers, &hyp_headers);
     report.omr_ned = args.omr_ned;
     report.reference_sha256 = Some(ref_sha.clone());
     report.hypothesis_sha256 = Some(hyp_sha.clone());
     println!(
-        "notation-F1 {:.3} drift {:.3} ({} / {} ref, {} hyp; spell {:.3} staff {:.3} voice {:.3} rest {:.3} attach-P/R {:.3}/{:.3} measure-exact {:?} headers {:?}) {}",
+        "notation-F1 {:.3} drift {:.3} ({} / {} ref, {} hyp; spell {:.3} staff {:.3} voice {:.3} rest {:.3} grace {:.3} attach-P/R {:.3}/{:.3} dyn-P/R {:.3}/{:.3} hair-P/R {:.3}/{:.3} measure-exact {:?} headers {:?}) {}",
         report.notation_f1,
         report.drift_f1,
         report.notation_matched,
@@ -747,8 +751,13 @@ fn run_notation_f1(args: &StrictXmlArgs) -> Result<(), Err> {
         report.staff_f1,
         report.voice_f1,
         report.rest_f1,
+        report.grace_f1,
         report.attach_precision,
         report.attach_recall,
+        report.dynamics_precision,
+        report.dynamics_recall,
+        report.hairpin_precision,
+        report.hairpin_recall,
         report.measure_exact,
         report.header_match,
         dual_trailer(args.omr_ned, &ref_sha, &hyp_sha),

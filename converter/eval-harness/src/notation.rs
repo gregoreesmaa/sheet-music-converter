@@ -133,12 +133,17 @@ fn pitched(it: &[NotationEvent]) -> Vec<&NotationEvent> {
 }
 
 /// Canonical per-event key for measure-exact comparison: the full
-/// visible identity, attachments included.
+/// visible identity, attachments (articulations, slurs, dynamics,
+/// hairpins) included.
 fn event_key(e: &NotationEvent) -> String {
     let mut arts = e.articulations.clone();
     arts.sort();
+    let mut dyns = e.dynamics.clone();
+    dyns.sort();
+    let mut hairs = e.hairpins.clone();
+    hairs.sort();
     format!(
-        "{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}",
+        "{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}",
         e.onset,
         e.midi,
         e.dur,
@@ -153,6 +158,8 @@ fn event_key(e: &NotationEvent) -> String {
         arts.join("+"),
         e.slur_start as u8,
         e.slur_stop as u8,
+        dyns.join("+"),
+        hairs.join("+"),
         e.measure,
     )
 }
@@ -185,9 +192,10 @@ fn measure_exact_rate(gt: &[NotationEvent], omr: &[NotationEvent]) -> Option<f64
 }
 
 /// Attachment marks on one event as a multiset of tokens: closed-subset
-/// articulations plus slur endpoints. Global-multiset precision/recall
-/// over these tokens is the spray meter: extra marks on any note cost
-/// precision, missing marks cost recall, without moving alignment.
+/// articulations, slur endpoints, dynamics, and hairpin wedges.
+/// Global-multiset precision/recall over these tokens is the spray meter:
+/// extra marks on any event cost precision, missing marks cost recall,
+/// without moving alignment.
 fn attach_tokens(e: &NotationEvent) -> Vec<String> {
     let mut toks: Vec<String> = e.articulations.clone();
     if e.slur_start {
@@ -196,13 +204,15 @@ fn attach_tokens(e: &NotationEvent) -> Vec<String> {
     if e.slur_stop {
         toks.push("slur-stop".to_string());
     }
+    toks.extend(e.dynamics.iter().cloned());
+    toks.extend(e.hairpins.iter().cloned());
     toks.sort();
     toks
 }
 
 fn attach_counts(it: &[NotationEvent]) -> std::collections::BTreeMap<String, usize> {
     let mut counts = std::collections::BTreeMap::new();
-    for e in it.iter().filter(|e| !e.rest) {
+    for e in it {
         for t in attach_tokens(e) {
             *counts.entry(t).or_insert(0) += 1;
         }
@@ -210,9 +220,49 @@ fn attach_counts(it: &[NotationEvent]) -> std::collections::BTreeMap<String, usi
     counts
 }
 
+fn dynamic_counts(it: &[NotationEvent]) -> std::collections::BTreeMap<String, usize> {
+    let mut counts = std::collections::BTreeMap::new();
+    for e in it {
+        for t in &e.dynamics {
+            *counts.entry(t.clone()).or_insert(0) += 1;
+        }
+    }
+    counts
+}
+
+fn hairpin_counts(it: &[NotationEvent]) -> std::collections::BTreeMap<String, usize> {
+    let mut counts = std::collections::BTreeMap::new();
+    for e in it {
+        for t in &e.hairpins {
+            *counts.entry(t.clone()).or_insert(0) += 1;
+        }
+    }
+    counts
+}
+
+fn multiset_prf(
+    g_counts: &std::collections::BTreeMap<String, usize>,
+    o_counts: &std::collections::BTreeMap<String, usize>,
+) -> (f64, f64, f64) {
+    let mut tp = 0usize;
+    let mut g_total = 0usize;
+    let mut o_total = 0usize;
+    let keys: std::collections::BTreeSet<&String> =
+        g_counts.keys().chain(o_counts.keys()).collect();
+    for k in keys {
+        let g = g_counts.get(k).copied().unwrap_or(0);
+        let o = o_counts.get(k).copied().unwrap_or(0);
+        tp += g.min(o);
+        g_total += g;
+        o_total += o;
+    }
+    prf(tp, o_total, g_total)
+}
+
 /// Per-staff header exact-match rate between two [`StaffHeader`] lists
 /// (clef sign/line, key fifths, beats/beat-type must all agree; a staff
 /// present on only one side is a mismatch). `None` when both are empty.
+#[allow(dead_code)]
 pub fn header_match_rate(
     a: &[assembly_serialize::musicxml_import::StaffHeader],
     b: &[assembly_serialize::musicxml_import::StaffHeader],
@@ -245,6 +295,43 @@ pub fn header_match_rate(
     Some(round3(ok as f64 / staves.len() as f64))
 }
 
+/// Per-measure, per-staff header exact-match rate between two
+/// [`MeasureStaffHeader`] transition lists (initial measure-1 headers
+/// plus every mid-stream clef, key, or time-signature change). A
+/// `(measure, staff)` transition present on only one side, or with any
+/// differing field, is a mismatch. `None` when both are empty.
+pub fn measure_header_match_rate(
+    a: &[assembly_serialize::musicxml_import::MeasureStaffHeader],
+    b: &[assembly_serialize::musicxml_import::MeasureStaffHeader],
+) -> Option<f64> {
+    use std::collections::BTreeMap;
+    if a.is_empty() && b.is_empty() {
+        return None;
+    }
+    let val = |h: &assembly_serialize::musicxml_import::MeasureStaffHeader| {
+        (h.clef_sign, h.clef_line, h.key_fifths, h.beats, h.beat_type)
+    };
+    let mut am: BTreeMap<(u32, u32), _> = BTreeMap::new();
+    let mut bm: BTreeMap<(u32, u32), _> = BTreeMap::new();
+    for h in a {
+        am.insert((h.measure, h.staff), val(h));
+    }
+    for h in b {
+        bm.insert((h.measure, h.staff), val(h));
+    }
+    let mut keys: Vec<(u32, u32)> = am.keys().chain(bm.keys()).copied().collect();
+    keys.sort();
+    keys.dedup();
+    if keys.is_empty() {
+        return None;
+    }
+    let ok = keys
+        .iter()
+        .filter(|k| am.get(k) == bm.get(k))
+        .count();
+    Some(round3(ok as f64 / keys.len() as f64))
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct NotationReport {
     pub notation_matched: usize,
@@ -260,9 +347,16 @@ pub struct NotationReport {
     pub voice_f1: f64,
     pub rest_f1: f64,
     pub tuplet_f1: f64,
+    pub grace_f1: f64,
     pub attach_precision: f64,
     pub attach_recall: f64,
     pub attach_agreement: f64,
+    pub dynamics_precision: f64,
+    pub dynamics_recall: f64,
+    pub dynamics_f1: f64,
+    pub hairpin_precision: f64,
+    pub hairpin_recall: f64,
+    pub hairpin_f1: f64,
     pub measure_exact: Option<f64>,
     pub header_match: Option<f64>,
     pub omr_ned: Option<f64>,
@@ -329,22 +423,27 @@ pub fn score_notation_pair(gt: &[NotationEvent], omr: &[NotationEvent]) -> Notat
     let (_, _, rest_f1) = prf(rest_tp, n_rest(omr), n_rest(gt));
     let tup_tp = lcs_pairs(gt, omr, &|a, b| timing_eq(a, b) && !a.rest && a.tuplet == b.tuplet).len();
     let (_, _, tuplet_f1) = prf(tup_tp, pitched_omr.len(), pitched_gt.len());
+    let grace_tp = lcs_pairs(gt, omr, &|a, b| {
+        timing_eq(a, b)
+            && a.grace
+            && b.grace
+            && a.staff == b.staff
+            && a.voice == b.voice
+            && a.step == b.step
+            && a.alter == b.alter
+            && a.octave == b.octave
+    })
+    .len();
+    let n_grace = |it: &[NotationEvent]| it.iter().filter(|e| e.grace).count();
+    let (_, _, grace_f1) = prf(grace_tp, n_grace(omr), n_grace(gt));
 
     let g_counts = attach_counts(gt);
     let o_counts = attach_counts(omr);
-    let mut tp_attach = 0usize;
-    let mut g_total = 0usize;
-    let mut o_total = 0usize;
-    let keys: std::collections::BTreeSet<String> =
-        g_counts.keys().chain(o_counts.keys()).cloned().collect();
-    for k in keys {
-        let g = g_counts.get(&k).copied().unwrap_or(0);
-        let o = o_counts.get(&k).copied().unwrap_or(0);
-        tp_attach += g.min(o);
-        g_total += g;
-        o_total += o;
-    }
-    let (attach_precision, attach_recall, _) = prf(tp_attach, o_total, g_total);
+    let (attach_precision, attach_recall, _) = multiset_prf(&g_counts, &o_counts);
+    let (dynamics_precision, dynamics_recall, dynamics_f1) =
+        multiset_prf(&dynamic_counts(gt), &dynamic_counts(omr));
+    let (hairpin_precision, hairpin_recall, hairpin_f1) =
+        multiset_prf(&hairpin_counts(gt), &hairpin_counts(omr));
     let attach_agreement = if pairs.is_empty() {
         1.0
     } else {
@@ -369,9 +468,16 @@ pub fn score_notation_pair(gt: &[NotationEvent], omr: &[NotationEvent]) -> Notat
         voice_f1: round3(voice_f1),
         rest_f1: round3(rest_f1),
         tuplet_f1: round3(tuplet_f1),
+        grace_f1: round3(grace_f1),
         attach_precision: round3(attach_precision),
         attach_recall: round3(attach_recall),
         attach_agreement: round3(attach_agreement),
+        dynamics_precision: round3(dynamics_precision),
+        dynamics_recall: round3(dynamics_recall),
+        dynamics_f1: round3(dynamics_f1),
+        hairpin_precision: round3(hairpin_precision),
+        hairpin_recall: round3(hairpin_recall),
+        hairpin_f1: round3(hairpin_f1),
         measure_exact: measure_exact_rate(gt, omr),
         header_match: None,
         omr_ned: None,
@@ -422,6 +528,8 @@ mod tests {
             articulations: Vec::new(),
             slur_start: false,
             slur_stop: false,
+            dynamics: Vec::new(),
+            hairpins: Vec::new(),
         }
     }
 
@@ -442,6 +550,8 @@ mod tests {
             articulations: Vec::new(),
             slur_start: false,
             slur_stop: false,
+            dynamics: Vec::new(),
+            hairpins: Vec::new(),
         }
     }
 
@@ -604,5 +714,178 @@ mod tests {
             NotationOutcome::EmptyReference { exact_match, .. } => assert_eq!(exact_match, 0.0),
             NotationOutcome::Scored(_) => panic!("expected empty routing"),
         }
+    }
+
+    #[test]
+    fn missing_dynamic_drops_attach_and_dynamics_recall() {
+        let mut gt = vec![note(1, 0.0, 'C', 0, 4, 1.0, 0, 1)];
+        gt[0].dynamics = vec!["dyn-mf".to_string()];
+        let omr = vec![note(1, 0.0, 'C', 0, 4, 1.0, 0, 1)];
+        let r = scored(&gt, &omr);
+        assert_eq!(r.notation_matched, 1);
+        assert_eq!(r.attach_precision, 1.0);
+        assert_eq!(r.attach_recall, 0.0);
+        assert_eq!(r.dynamics_precision, 1.0);
+        assert_eq!(r.dynamics_recall, 0.0);
+        assert_eq!(r.dynamics_f1, 0.0);
+        assert_eq!(r.measure_exact, Some(0.0));
+    }
+
+    #[test]
+    fn extra_hairpin_drops_attach_and_hairpin_precision() {
+        let gt = vec![
+            note(1, 0.0, 'C', 0, 4, 1.0, 0, 1),
+            note(1, 1.0, 'D', 0, 4, 1.0, 0, 1),
+        ];
+        let mut omr = gt.clone();
+        omr[0].hairpins = vec!["hairpin-cresc-start".to_string()];
+        omr[1].hairpins = vec!["hairpin-stop".to_string()];
+        let r = scored(&gt, &omr);
+        assert_eq!(r.notation_matched, 2);
+        assert_eq!(r.attach_precision, 0.0);
+        assert_eq!(r.attach_recall, 1.0);
+        assert_eq!(r.hairpin_precision, 0.0);
+        assert_eq!(r.hairpin_recall, 1.0);
+        assert_eq!(r.hairpin_f1, 0.0);
+    }
+
+    #[test]
+    fn missing_hairpin_on_note_and_rest_drops_recall() {
+        let mut gt = vec![
+            note(1, 0.0, 'C', 0, 4, 1.0, 0, 1),
+            rest(1, 1.0, 1.0, 0, 1),
+        ];
+        gt[0].hairpins = vec!["hairpin-dim-start".to_string()];
+        gt[1].hairpins = vec!["hairpin-stop".to_string()];
+        let omr = vec![
+            note(1, 0.0, 'C', 0, 4, 1.0, 0, 1),
+            rest(1, 1.0, 1.0, 0, 1),
+        ];
+        let r = scored(&gt, &omr);
+        assert_eq!(r.notation_matched, 2);
+        assert_eq!(r.attach_recall, 0.0);
+        assert_eq!(r.hairpin_recall, 0.0);
+        assert_eq!(r.hairpin_f1, 0.0);
+    }
+
+    #[test]
+    fn end_to_end_xml_dynamics_and_hairpins_priced() {
+        use assembly_serialize::musicxml_import::notation_events;
+        let gt_xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<score-partwise version="3.1">
+<part-list><score-part id="P1"><part-name>Voice</part-name></score-part></part-list>
+<part id="P1">
+<measure number="1">
+<attributes><divisions>4</divisions><time><beats>4</beats><beat-type>4</beat-type></time></attributes>
+<direction><direction-type><dynamics><f/></dynamics></direction-type></direction>
+<direction><direction-type><wedge type="crescendo"/></direction-type></direction>
+<note><pitch><step>C</step><octave>4</octave></pitch><duration>4</duration><voice>1</voice></note>
+<note><pitch><step>D</step><octave>4</octave></pitch><duration>4</duration><voice>1</voice></note>
+<direction><direction-type><wedge type="stop"/></direction-type></direction>
+</measure>
+</part>
+</score-partwise>"#;
+        let hyp_xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<score-partwise version="3.1">
+<part-list><score-part id="P1"><part-name>Voice</part-name></score-part></part-list>
+<part id="P1">
+<measure number="1">
+<attributes><divisions>4</divisions><time><beats>4</beats><beat-type>4</beat-type></time></attributes>
+<note><pitch><step>C</step><octave>4</octave></pitch><duration>4</duration><voice>1</voice></note>
+<note><pitch><step>D</step><octave>4</octave></pitch><duration>4</duration><voice>1</voice></note>
+</measure>
+</part>
+</score-partwise>"#;
+        let gt = notation_events(gt_xml).unwrap();
+        let hyp = notation_events(hyp_xml).unwrap();
+        let exact = scored(&gt, &gt);
+        assert_eq!(exact.attach_precision, 1.0);
+        assert_eq!(exact.attach_recall, 1.0);
+        assert_eq!(exact.dynamics_f1, 1.0);
+        assert_eq!(exact.hairpin_f1, 1.0);
+        let dropped = scored(&gt, &hyp);
+        assert_eq!(dropped.attach_recall, 0.0);
+        assert_eq!(dropped.dynamics_recall, 0.0);
+        assert_eq!(dropped.hairpin_recall, 0.0);
+    }
+
+    #[test]
+    fn midstream_clef_key_time_changes_priced_in_measure_header_match_rate() {
+        use assembly_serialize::musicxml_import::measure_staff_headers;
+        let gt_xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<score-partwise version="3.1">
+<part-list><score-part id="P1"><part-name>Piano</part-name></score-part></part-list>
+<part id="P1">
+<measure number="1">
+<attributes><divisions>4</divisions><key><fifths>0</fifths></key><time><beats>4</beats><beat-type>4</beat-type></time><clef><sign>G</sign><line>2</line></clef></attributes>
+<note><pitch><step>C</step><octave>4</octave></pitch><duration>4</duration><voice>1</voice></note>
+</measure>
+<measure number="2">
+<attributes><clef><sign>F</sign><line>4</line></clef><key><fifths>2</fifths></key><time><beats>3</beats><beat-type>4</beat-type></time></attributes>
+<note><pitch><step>D</step><octave>3</octave></pitch><duration>4</duration><voice>1</voice></note>
+</measure>
+</part>
+</score-partwise>"#;
+        // Hypothesis matches m1, but completely misses the m2 clef/key/time change.
+        let hyp_miss_xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<score-partwise version="3.1">
+<part-list><score-part id="P1"><part-name>Piano</part-name></score-part></part-list>
+<part id="P1">
+<measure number="1">
+<attributes><divisions>4</divisions><key><fifths>0</fifths></key><time><beats>4</beats><beat-type>4</beat-type></time><clef><sign>G</sign><line>2</line></clef></attributes>
+<note><pitch><step>C</step><octave>4</octave></pitch><duration>4</duration><voice>1</voice></note>
+</measure>
+<measure number="2">
+<note><pitch><step>D</step><octave>3</octave></pitch><duration>4</duration><voice>1</voice></note>
+</measure>
+</part>
+</score-partwise>"#;
+        // Hypothesis gets clef & time in m2 right, but wrong key (fifths=1 instead of 2).
+        let hyp_wrong_key = gt_xml.replace("<fifths>2</fifths>", "<fifths>1</fifths>");
+        let gt_h = measure_staff_headers(gt_xml).unwrap();
+        let miss_h = measure_staff_headers(hyp_miss_xml).unwrap();
+        let wrong_h = measure_staff_headers(&hyp_wrong_key).unwrap();
+        assert_eq!(measure_header_match_rate(&gt_h, &gt_h), Some(1.0));
+        assert_eq!(measure_header_match_rate(&gt_h, &miss_h), Some(0.5));
+        assert_eq!(measure_header_match_rate(&gt_h, &wrong_h), Some(0.5));
+    }
+
+    #[test]
+    fn missing_and_extra_grace_notes_drop_grace_f1_and_notation_f1() {
+        let mut grace_d5 = note(1, 0.0, 'D', 0, 5, 0.0, 0, 1);
+        grace_d5.grace = true;
+        let main_c5 = note(1, 0.0, 'C', 0, 5, 1.0, 0, 1);
+
+        let gt_with = vec![grace_d5.clone(), main_c5.clone()];
+        let omr_without = vec![main_c5.clone()];
+
+        // Missing grace note drops grace_f1 to 0.0 and lowers notation_f1.
+        let miss = scored(&gt_with, &omr_without);
+        assert_eq!(miss.grace_f1, 0.0);
+        assert!(miss.notation_f1 < 1.0);
+        assert_eq!(miss.notation_matched, 1);
+
+        // Hallucinated grace note drops grace_f1 to 0.0 and lowers notation_f1.
+        let extra = scored(&omr_without, &gt_with);
+        assert_eq!(extra.grace_f1, 0.0);
+        assert!(extra.notation_f1 < 1.0);
+        assert_eq!(extra.notation_matched, 1);
+
+        // Exact match scores 1.0 on both grace_f1 and notation_f1.
+        let exact = scored(&gt_with, &gt_with);
+        assert_eq!(exact.grace_f1, 1.0);
+        assert_eq!(exact.notation_f1, 1.0);
+    }
+
+    #[test]
+    fn grace_note_confused_with_normal_note_fails_grace_f1_and_lcs() {
+        let mut gt_grace = note(1, 0.0, 'D', 0, 5, 0.0, 0, 1);
+        gt_grace.grace = true;
+        // Identical pitch, onset, dur, staff, voice — differs ONLY in `grace`.
+        let omr_normal = note(1, 0.0, 'D', 0, 5, 0.0, 0, 1);
+        let r = scored(&[gt_grace], &[omr_normal]);
+        assert_eq!(r.grace_f1, 0.0);
+        assert_eq!(r.notation_f1, 0.0);
+        assert_eq!(r.drift_f1, 0.0);
     }
 }

@@ -1,7 +1,0 @@
-[
-  {
-    "severity": "warning",
-    "code": "notes-gaps",
-    "message": "part \"decoded\": onset gaps will be filled with rests"
-  }
-]

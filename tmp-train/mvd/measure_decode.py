@@ -49,6 +49,7 @@ __all__ = [
     'mem_dims_for_strip',
     'slot_mem_mask',
     'mask_for_strip',
+    'window_staves',
     'decode_system_with_measure_fallback',
     'decode_multi_staff_system',
 ]
@@ -288,13 +289,12 @@ def decode_system_with_measure_fallback(net, img_tensor, beam=3,
     bs_kwargs = {}
     if mem_mask is not None:
         bs_kwargs['mem_mask'] = mem_mask
-    if ink_eos_veto:
-        bs_kwargs['ink_eos_veto'] = True
-    if ilme_lambda:
-        bs_kwargs['ilme_lambda'] = ilme_lambda
     if adapt_steps:
         bs_kwargs['adapt_steps'] = adapt_steps
         bs_kwargs['adapt_lr'] = adapt_lr
+    # Dropped spikes S1 (ink_eos_veto) and S2 (ilme_lambda) are accepted
+    # as ignored kwargs for eval_sys_gate.py compatibility.
+    _ = (ink_eos_veto, ilme_lambda)
     if lattice_repair:
         # Spike S6: lattice import is lazy (lattice_repair imports
         # this module at its top; a top-level import here would cycle).
@@ -321,10 +321,29 @@ def _tensor_from_pil(img):
     return torch.from_numpy(a).permute(2, 0, 1).unsqueeze(0).contiguous()
 
 
+def window_staves(system_staves_lines, max_staves=rectify.MAX_STAVES):
+    """Partition an S-staff system into non-overlapping <=max_staves chunks.
+
+    Returns ``[(start_idx, end_idx, chunk_list), ...]``. For 5-7 staff
+    systems (``max_staves=4``), produces ``[0:4]`` + ``[4:S]`` so every
+    staff is decoded exactly once with a train-matched slot mask.
+    """
+    staves = list(system_staves_lines)
+    if not staves:
+        raise ValueError('need at least 1 staff, got 0')
+    if max_staves < 1:
+        raise ValueError('max_staves must be >= 1, got %r' % max_staves)
+    return [
+        (i, min(i + max_staves, len(staves)), staves[i:i + max_staves])
+        for i in range(0, len(staves), max_staves)
+    ]
+
+
 def _decode_chunk(net, page_img, chunk_staves, beam, extra_fn=None,
                   mem_mask=None, ink_eos_veto=False, ilme_lambda=0.0,
                   lattice_repair=False, adapt_steps=0, adapt_lr=0.1,
-                  stride='8x16'):
+                  stride='8x16', target_sp=rectify.REF_TARGET_SP,
+                  height=None):
     """Rectify one <=4-staff chunk and fallback-decode it.
 
     ``extra_fn`` (T2.4 hybrid hook): ``(rect_img, staff_ref) ->
@@ -334,9 +353,11 @@ def _decode_chunk(net, page_img, chunk_staves, beam, extra_fn=None,
     ``mem_mask`` overrides the chunk slot mask; None auto-builds it
     from ``len(chunk_staves)`` via :func:`mask_for_strip` (train-matched
     inactive-slot masking, no encoder probe needed).
+    ``target_sp`` and ``height`` forward to :func:`rectify.rectify_system_strip`
+    for opt-in higher-res micro-glyph rectification (default 10.0 / 256).
     """
-    rect_img, ref = rectify.rectify_system_strip(page_img,
-                                                 chunk_staves)
+    rect_img, ref = rectify.rectify_system_strip(
+        page_img, chunk_staves, target_sp=target_sp, height=height)
     if extra_fn is None:
         tensor = _tensor_from_pil(rect_img)
     else:
@@ -396,7 +417,9 @@ def decode_multi_staff_system(net, page_img, system_staves_lines,
                               beam=3, extra_fn=None, mem_mask=None,
                               ink_eos_veto=False, ilme_lambda=0.0,
                               lattice_repair=False, adapt_steps=0,
-                              adapt_lr=0.1, stride='8x16'):
+                              adapt_lr=0.1, stride='8x16',
+                              target_sp=rectify.REF_TARGET_SP,
+                              height=None):
     """Decode a system of any staff count with measure-level merging.
 
     ``<= 4`` staves: rectify once, decode once. ``> 4`` staves: slice
@@ -412,11 +435,9 @@ def decode_multi_staff_system(net, page_img, system_staves_lines,
     chunk tensors), so passing ``mem_mask`` with ``> 4`` staves raises
     ``ValueError``.
     """
-    staves = list(system_staves_lines)
-    if not staves:
-        raise ValueError('need at least 1 staff, got 0')
-    chunks = [staves[i:i + rectify.MAX_STAVES]
-              for i in range(0, len(staves), rectify.MAX_STAVES)]
+    windows = window_staves(system_staves_lines,
+                            max_staves=rectify.MAX_STAVES)
+    chunks = [chunk for _, _, chunk in windows]
     if len(chunks) == 1:
         return _decode_chunk(net, page_img, chunks[0], beam,
                              extra_fn=extra_fn, mem_mask=mem_mask,
@@ -424,7 +445,8 @@ def decode_multi_staff_system(net, page_img, system_staves_lines,
                              ilme_lambda=ilme_lambda,
                              lattice_repair=lattice_repair,
                              adapt_steps=adapt_steps,
-                             adapt_lr=adapt_lr, stride=stride)
+                             adapt_lr=adapt_lr, stride=stride,
+                             target_sp=target_sp, height=height)
     if mem_mask is not None:
         raise ValueError('mem_mask cannot span chunked (> 4 staff) '
                          'decodes; pass None so each chunk builds its '
@@ -438,7 +460,8 @@ def decode_multi_staff_system(net, page_img, system_staves_lines,
                              ilme_lambda=ilme_lambda,
                              lattice_repair=lattice_repair,
                              adapt_steps=adapt_steps,
-                             adapt_lr=adapt_lr, stride=stride)
+                             adapt_lr=adapt_lr, stride=stride,
+                             target_sp=target_sp, height=height)
         header, measures, _tb = split_measures(toks)
         merged_header.extend(header)
         while len(merged) < len(measures):

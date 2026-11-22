@@ -41,7 +41,6 @@ mod imp {
         ) -> c_int;
         pub fn cudaFree(devptr: *mut c_void) -> c_int;
         pub fn nvjpegCreateSimple(handle: *mut NvjpegHandle) -> c_int;
-        pub fn nvjpegDestroy(handle: NvjpegHandle) -> c_int;
         pub fn nvjpegEncoderStateCreate(
             handle: NvjpegHandle,
             state: *mut NvjpegState,

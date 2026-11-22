@@ -30,6 +30,7 @@ pub use degrade_gpu::gpu::rotscale_frame;
 #[allow(dead_code)] // test-only since chain1 carries its own paper fill; see `chain()`.
 pub const PAPER_FILL: [f32; 3] = [246.0, 243.0, 236.0];
 /// Dark-desk fill used by the CPU rotation stage for newly exposed canvas.
+#[allow(dead_code)] // test-only: production runs affine inside `chain()`.
 pub const DESK_FILL: [f32; 3] = [25.0, 25.0, 30.0];
 
 /// Shared WGPU context. `wgpu::Device`/`Queue`/pipelines are `Send + Sync`,
@@ -85,6 +86,7 @@ impl Gpu {
     /// directly, replacing the eager rotation resample plus a separate
     /// downscale. `rows`/`meta` come from [`rotscale_frame`]; fill is desk
     /// tone on both OOB levels, matching the GPU rotation path.
+    #[allow(dead_code)] // test-only: production fuses affine into `chain()`.
     pub fn affine(
         &self,
         src: &[f32],
@@ -226,97 +228,10 @@ impl Gpu {
         )
     }
 
-    /// Stage-4 defocus blur (uniform path and tilt-shift base alike).
-    /// `sigma <= 0` is identity on both backends. Uses the single-pass
-    /// `blur()` kernel on the shared device: the separable two-pass
-    /// `blur_sep` (see `sepblur.rs`) is arithmetically cheaper per pixel
-    /// but needs its own device plus two round-trips, which measured
-    /// slower end-to-end (6.1 s vs 4.3 s on the 10-page bench). The
-    /// resident chain (`chain_full`, one shared device/submit) now uses
-    /// the tilt-capable single-pass kernel instead.
-    #[allow(dead_code)] // test-only: the --gpu path runs the resident chain.
+    /// Stage-4 defocus blur (uniform path). `sigma <= 0` is identity.
+    #[allow(dead_code)] // test-only: the GPU path runs the resident chain.
     pub fn blur(&self, src: &[f32], w: u32, h: u32, sigma: f32) -> Vec<f32> {
         self.lock().blur(src, w, h, sigma)
-    }
-
-    /// Fused stages 2+3: page bend then perspective warp in one
-    /// upload/compute/download round-trip. Bit-identical to `bend()`
-    /// followed by a paper-fill `resample()`; see
-    /// `GpuContext::bend_persp`.
-    #[allow(clippy::too_many_arguments)]
-    #[allow(dead_code)] // test-only: the --gpu path runs the resident chain.
-    pub fn bend_persp(
-        &self,
-        src: &[f32],
-        w: u32,
-        h: u32,
-        mode: u32,
-        edge: u32,
-        curl_px: f32,
-        curl_shade: f32,
-        spine_cx: f32,
-        spine_w: f32,
-        rip_fx: f32,
-        rip_fy: f32,
-        rip_ph: f32,
-        persp_inv: [f32; 9],
-    ) -> Vec<f32> {
-        let wf = w as f32;
-        self.lock().bend_persp(
-            src,
-            w,
-            h,
-            BendKnobs {
-                mode,
-                edge_id: edge,
-                curl_px,
-                curl_shade,
-                spine_cx,
-                spine_w,
-                depth: ((curl_px / wf) * 2.0).min(0.15),
-                rip_fx,
-                rip_fy,
-                rip_ph,
-            },
-            persp_inv,
-        )
-    }
-
-    /// Fused stages 5+5b: lighting then chromatic aberration in one
-    /// upload/compute/download round-trip. Bit-identical to `lighting()`
-    /// followed by `chromatic()`; see `GpuContext::light_ca`.
-    #[allow(clippy::too_many_arguments)]
-    #[allow(dead_code)] // test-only: the --gpu path runs the resident chain.
-    pub fn light_ca(
-        &self,
-        src: &[f32],
-        w: u32,
-        h: u32,
-        glare_center: [f32; 2],
-        glare_radius: f32,
-        glare_alpha: f32,
-        shadow_angle_deg: f32,
-        shadow_strength: f32,
-        vignette_strength: f32,
-        ca_px: f32,
-    ) -> Vec<f32> {
-        let theta = shadow_angle_deg.to_radians();
-        self.lock().light_ca(
-            src,
-            w,
-            h,
-            LightingKnobs {
-                gx: glare_center[0],
-                gy: glare_center[1],
-                glare_radius,
-                glare_alpha,
-                sh_dx: theta.cos(),
-                sh_dy: theta.sin(),
-                shadow_strength,
-                vignette_strength,
-            },
-            ca_px,
-        )
     }
 }
 

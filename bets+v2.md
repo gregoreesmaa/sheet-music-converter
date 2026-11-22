@@ -36,6 +36,23 @@ OMR-NED ≤ 0.0185, fixes median 0). Numbers below are measured unless marked.
 - S13-cold FAIL (0.0325, step budget — never cold-start a bundle again);
   S16 print path DROPPED (user + sim-gate FAIL); S18-before-corpus ordering
   (agy: hygiene demands the Route-A probe first or cold-head confounds data).
+- **Forking Audiveris / augmenting Audiveris's training data / neural-restorer →
+  Audiveris (CLOSED 2026-11-22, 4-expert review + user lock):** ~95% of
+  Audiveris is hard-coded classical CV & heuristics (`BINARY`/`SCALE`/`GRID`/
+  `LINKS`/`RHYTHMS`), so training data cannot fix its 38-pt photo cliff
+  (`88.43% → 50.43%`). Even with a neural front-end it hits an 88.43% clean
+  assembly ceiling + 1-bit bottleneck + AGPL-3.0 network copyleft. Keep
+  strictly as a Docker black-box benchmark (`X1`).
+
+## Execution lock (2026-11-22, user decision)
+
+Target: autonomous, permissive-licensed (MIT/BSD/Apache) phone-photo → `.mscz`
+neural Rust pipeline beating Sheetly. Order: **`Route-A` 10k probe (ruthless
+kill gate) → `I1` label-normalization audit → `S18` factored heads**. Beat
+Audiveris first (Gate B: `> 88.43%` clean / `> 50.43%` photo) before chasing
+10× Sheetly; validate Route-A + S18 on the local RTX 4080 first, then rent
+burst H100s post-gate; treat Gate C (`~0.98–0.99`) as a shippable v1 milestone
+ahead of Gate D (`0.9973`).
 
 ## Ranked directions v2
 

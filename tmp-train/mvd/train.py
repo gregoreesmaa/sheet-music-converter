@@ -38,6 +38,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import data  # noqa: E402
 import model  # noqa: E402
 import heat_features  # noqa: E402
+import compact_sidecar  # noqa: E402
 
 
 def list_pairs(renders, targets, exclude=(), include_degraded=True,
@@ -801,19 +802,25 @@ def load_hybrid_index(jsonl_path):
     return index
 
 
-def filter_hybrid_pairs(pairs):
-    """Keep pairs whose image has a ``.hybrid.pt`` sidecar (T2.4 policy).
+def filter_hybrid_pairs(pairs, hybrid_index=None, allow_on_the_fly=False):
+    """Keep pairs whose image has a sidecar (``.hybrid.npz`` or ``.hybrid.pt``).
 
     Strips without validated staff tables (marker-transfer skips, ~43%
     of degraded; clean misses are ~0) are dropped from training —
     never zero-filled: the model must learn extras as truth, not as
-    sometimes-blank noise. Returns ``(kept, n_drop_clean,
-    n_drop_degraded)``; ``kept`` preserves input order (deterministic).
+    sometimes-blank noise. When ``allow_on_the_fly=True`` and
+    ``hybrid_index`` is supplied, pairs present in ``hybrid_index`` are
+    also kept and rectified in memory when no sidecar file exists on
+    disk. Returns ``(kept, n_drop_clean, n_drop_degraded)``; ``kept``
+    preserves input order (deterministic).
     """
     kept = []
     dc = dd = 0
     for p in pairs:
-        if sidecar_path_for(p[0]).exists():
+        has_file = compact_sidecar.resolve_sidecar_path(p[0]) is not None
+        has_otf = (allow_on_the_fly and hybrid_index is not None
+                   and Path(p[0]).name in hybrid_index)
+        if has_file or has_otf:
             kept.append(p)
         elif '_d' in Path(p[0]).stem.rsplit('-', 1)[-1]:
             dd += 1
@@ -822,8 +829,9 @@ def filter_hybrid_pairs(pairs):
     return kept, dc, dd
 
 
-def load_sidecar(img_path, height):
-    """``(rgb, gray, staff, S)`` from ``<img>.hybrid.pt`` (CPU tensors + int).
+def load_sidecar(img_path, height, hybrid_index=None):
+    """``(rgb, gray, staff, S)`` from compact ``.hybrid.npz``, legacy
+    ``.hybrid.pt``, or on-the-fly rectification via ``hybrid_index``.
 
     ``rgb`` is ImageNet-standardized ``[3, H, W]`` (identical to
     :func:`load_image` output); ``gray`` is ``[1, H, W]`` ``/ 255``
@@ -834,24 +842,33 @@ def load_sidecar(img_path, height):
     preserving legacy behavior. Raises when the sidecar height
     disagrees with the training ``--height``.
     """
-    blob = torch.load(str(sidecar_path_for(img_path)), map_location='cpu',
-                      weights_only=True)
-    if int(blob['height']) != int(height):
-        raise ValueError('sidecar %s height %s != train height %s'
-                         % (sidecar_path_for(img_path), blob['height'],
-                            height))
-    rgb = standardize_rgb(blob['rgb'].float().div_(255.0))
-    gray = blob['gray'].float().div_(255.0).unsqueeze(0)
-    staff = blob['staff'].float()
-    if staff.dim() == 2:
-        staff = staff.unsqueeze(0)
-    try:
-        nslot = int(blob.get('S', 4))
-    except (TypeError, ValueError):
-        nslot = 4
-    if not 1 <= nslot <= 4:
-        nslot = 4
-    return rgb, gray, staff, nslot
+    cpath = compact_sidecar.compact_sidecar_path_for(img_path)
+    if cpath.exists():
+        return compact_sidecar.load_compact_sidecar(
+            cpath, height, standardize_fn=standardize_rgb)
+    lpath = sidecar_path_for(img_path)
+    if lpath.exists():
+        blob = torch.load(str(lpath), map_location='cpu', weights_only=True)
+        if int(blob['height']) != int(height):
+            raise ValueError('sidecar %s height %s != train height %s'
+                             % (lpath, blob['height'], height))
+        rgb = standardize_rgb(blob['rgb'].float().div_(255.0))
+        gray = blob['gray'].float().div_(255.0).unsqueeze(0)
+        staff = blob['staff'].float()
+        if staff.dim() == 2:
+            staff = staff.unsqueeze(0)
+        try:
+            nslot = int(blob.get('S', 4))
+        except (TypeError, ValueError):
+            nslot = 4
+        if not 1 <= nslot <= 4:
+            nslot = 4
+        return rgb, gray, staff, nslot
+    if hybrid_index is not None and Path(img_path).name in hybrid_index:
+        return compact_sidecar.rectify_on_the_fly(
+            img_path, hybrid_index[Path(img_path).name], height=height,
+            standardize_fn=standardize_rgb)
+    raise FileNotFoundError(str(lpath))
 
 
 def encode_targets(batch):
@@ -865,12 +882,13 @@ def encode_targets(batch):
     return tgt
 
 
-def collate_hybrid(batch, height, stride='8x16'):
+def collate_hybrid(batch, height, stride='8x16', hybrid_index=None):
     """Batch rectified sidecar strips: pad widths, pad targets, mask memory.
 
     Mirrors :func:`collate` exactly (same ``W_max``-to-16 padding, same
     memory key mask, same targets) but loads RGB/gray/staff from the
-    ``.hybrid.pt`` sidecars instead of ``load_image``. Gray pads with
+    ``.hybrid.npz`` / ``.hybrid.pt`` sidecars (or on-the-fly when
+    ``hybrid_index`` is supplied) instead of ``load_image``. Gray pads with
     white (1.0, the HeatNet paper value); staff pads with 0. Heat is
     NOT computed here (single CUDA forward per step in the loop via
     :func:`assemble_hybrid_batch`). Inactive staff slots (memory rows
@@ -887,7 +905,8 @@ def collate_hybrid(batch, height, stride='8x16'):
     """
     if stride not in ('8x16', '4x8'):
         raise ValueError('stride must be 8x16 or 4x8, got %r' % stride)
-    loaded = [load_sidecar(p, height) for p, _, _ in batch]
+    loaded = [load_sidecar(p, height, hybrid_index=hybrid_index)
+              for p, _, _ in batch]
     widths = [rgb.shape[2] for rgb, _, _, _ in loaded]
     nslots = [s for _, _, _, s in loaded]
     w_max = max(widths)

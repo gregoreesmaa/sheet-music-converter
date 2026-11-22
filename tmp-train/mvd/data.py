@@ -34,11 +34,16 @@ __all__ = [
     "PAD_ID",
     "BOS_ID",
     "EOS_ID",
+    "EXT_DYNAMICS_VOCAB",
+    "EXT_LYRIC_MARKERS_VOCAB",
+    "EXT_PERCUSSION_TAB_VOCAB",
+    "build_vocab",
     "AUX_CLASSES",
     "encode",
     "decode",
     "piece_key",
     "load_bekern",
+    "load_sidecar",
     "load_item",
     "load_split",
 ]
@@ -223,6 +228,58 @@ PAD_ID: int = len(VOCAB)
 BOS_ID: int = len(VOCAB) + 1
 EOS_ID: int = len(VOCAB) + 2
 
+# ---------------------------------------------------------------------------
+# Opt-in extension vocabularies (NOT appended to default VOCAB).
+#
+# Preserves VOCAB IDs 0..175 and len(VOCAB) == 176 byte-identically for
+# existing checkpoints (ckpt-22000) and respects Step 3's Gate-D boundary
+# (no drum-kit / slash-note / tab tokens in Gate A-C training).
+# Call ``build_vocab(...)`` when opting in to extended dynamics, lyric
+# structural markers, or Gate-D percussion/tab notation.
+# ---------------------------------------------------------------------------
+
+EXT_DYNAMICS_VOCAB: List[str] = [
+    "dyn-ppp", "dyn-fff", "dyn-fp", "dyn-sf", "dyn-sfp",
+    "dyn-sffz", "dyn-rf", "dyn-rfz", "dyn-fz",
+    "hairpin-continue",
+]
+
+EXT_LYRIC_MARKERS_VOCAB: List[str] = [
+    "lyric-begin", "lyric-middle", "lyric-end", "lyric-single", "lyric-extend",
+]
+
+EXT_PERCUSSION_TAB_VOCAB: List[str] = (
+    ["clef-TAB-5", "clef-TAB-4", "clef-TAB-6", "unpitched",
+     "slash-start", "slash-stop"]
+    + ["nh-%s" % nh for nh in ("x", "diamond", "slash", "triangle",
+                               "circle-x", "normal")]
+    + ["str-%d" % s for s in range(1, 7)]
+    + ["fret-%d" % f for f in range(0, 25)]
+)
+
+
+def build_vocab(
+    *,
+    include_ext_dynamics: bool = False,
+    include_lyric_markers: bool = False,
+    include_percussion_tab: bool = False,
+) -> tuple[List[str], Dict[str, int]]:
+    """Build an append-only vocabulary preserving base ``VOCAB`` IDs 0..175.
+
+    Default flags return an exact copy of ``VOCAB`` (len 176). Enabling any
+    extension appends its tokens strictly after index 175 so existing
+    checkpoints load cleanly via vocab-expand.
+    """
+    vocab = list(VOCAB)
+    if include_ext_dynamics:
+        vocab.extend(EXT_DYNAMICS_VOCAB)
+    if include_lyric_markers:
+        vocab.extend(EXT_LYRIC_MARKERS_VOCAB)
+    if include_percussion_tab:
+        vocab.extend(EXT_PERCUSSION_TAB_VOCAB)
+    assert len(vocab) == len(set(vocab)), "extended vocab has duplicates"
+    return vocab, {t: i for i, t in enumerate(vocab)}
+
 # Expected 10-class auxiliary-box ontology. Mirrors dataset-pack's
 # ``STRICT_DEFAULT_CLASSES``. The loader itself reads class names from
 # whichever COCO file it is given (current ``det-data/coco.json`` still
@@ -320,22 +377,39 @@ def load_bekern(path: PathLike) -> List[str]:
     return toks
 
 
-def load_item(png_path: PathLike, bekern_path: PathLike) -> Dict:
-    """Load one page: ``{"image", "tokens", "page_id"}``.
+def load_sidecar(path: PathLike) -> Dict:
+    """Read a deterministic GT coverage sidecar JSON file."""
+    doc = json.loads(Path(path).read_text(encoding="utf-8"))
+    if not isinstance(doc, dict) or "schema_version" not in doc:
+        raise ValueError("invalid GT coverage sidecar: %s" % (path,))
+    return doc
+
+
+def load_item(
+    png_path: PathLike,
+    bekern_path: PathLike,
+    sidecar_path: PathLike | None = None,
+) -> Dict:
+    """Load one page: ``{"image", "tokens", "page_id"}`` (plus optional ``"sidecar"``).
 
     ``image`` is float32 HWC in [0, 1] (any PIL-readable mode is
     converted to RGB, so C is always 3). ``tokens`` is the validated
-    bekern token list. ``page_id`` is the PNG stem.
+    bekern token list. ``page_id`` is the PNG stem. When ``sidecar_path``
+    is provided, the parsed GT coverage sidecar JSON is attached under
+    ``"sidecar"``.
     """
     png_path = Path(png_path)
     with Image.open(png_path) as img:
         arr = np.asarray(img.convert("RGB"), dtype=np.float32) / 255.0
     arr = np.ascontiguousarray(arr)
-    return {
+    item = {
         "image": arr,
         "tokens": load_bekern(bekern_path),
         "page_id": png_path.stem,
     }
+    if sidecar_path is not None:
+        item["sidecar"] = load_sidecar(sidecar_path)
+    return item
 
 
 # ---------------------------------------------------------------------------

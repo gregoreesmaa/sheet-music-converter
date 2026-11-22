@@ -1,9 +1,0 @@
-{
-  "heldout": "degraded10/ (10 photos, unseen scores)",
-  "ingest": "10/10 PASS, tuned defaults (blur-threshold 6, glare-threshold 0.12)",
-  "layout_raw": "6.0 complete/page, 8.8 staves/page, 2 empty pages",
-  "layout_cleaned": "12.0 complete/page, 16.3 staves/page, 0 empty pages",
-  "gate": "DETECTOR_DESIGN sec.4 complete-stave recall >= 9.6/page: PASS (12.0)",
-  "suites": "layout-staff 5/5, symbol-detect 13/13 green",
-  "note": "12.0 vs TRAINING_BIG500 14.7: same defaults/inputs; residual likely per-page variance (sample03-2/03-3 lowest) or binary drift since training; uninvestigated"
-}

@@ -47,6 +47,16 @@ BAR_LEFT = frozenset(['bar-repeat-left'])
 BAR_RIGHT = frozenset(['bar-light-heavy', 'bar-repeat-right', 'bar-double'])
 BAR_LIKES = frozenset([BAR]) | BAR_RIGHT
 
+# Opt-in Gate-D percussion/tab token families (gated behind
+# ``PrefixState(allow_percussion_tab=True)``; never active in Gate A-C).
+TAB_CLEFS = frozenset(['clef-TAB-5', 'clef-TAB-4', 'clef-TAB-6'])
+UNPITCHED = 'unpitched'
+SLASH_MARKS = frozenset(['slash-start', 'slash-stop'])
+NOTEHEADS = frozenset(['nh-x', 'nh-diamond', 'nh-slash', 'nh-triangle',
+                       'nh-circle-x', 'nh-normal'])
+TAB_STRINGS = frozenset('str-%d' % s for s in range(1, 7))
+TAB_FRETS = frozenset('fret-%d' % f for f in range(0, 25))
+
 # Written duration values in quarter beats (mirror decode.rs
 # written_dur) plus the bar-closure epsilon for T2.3 strict duration
 # books (fp slack for tuplet/dot sums like 3 x (1/2 x 2/3)).
@@ -110,9 +120,10 @@ class PrefixState:
                  'opened', 'recent',
                  'tsig', 'pending_tsig', 'vcurs', 'vscales',
                  'pend_spans',
-                 'ev_base', 'ev_dots', 'ev_chord', 'ev_grace')
+                 'ev_base', 'ev_dots', 'ev_chord', 'ev_grace',
+                 'allow_percussion_tab', 'vocab_map')
 
-    def __init__(self, strict=False):
+    def __init__(self, strict=False, allow_percussion_tab=False, vocab_map=None):
         self.mode = 'bound'
         self.header_open = True
         self.seg_last = [False]
@@ -145,6 +156,14 @@ class PrefixState:
         self.ev_dots = 0
         self.ev_chord = False
         self.ev_grace = False
+        # Gate-D opt-in: percussion/tab grammar transitions (OFF by default).
+        self.allow_percussion_tab = bool(allow_percussion_tab)
+        if vocab_map is not None:
+            self.vocab_map = vocab_map
+        elif self.allow_percussion_tab:
+            _, self.vocab_map = data.build_vocab(include_percussion_tab=True)
+        else:
+            self.vocab_map = _T
 
     def copy(self):
         """Cheap per-beam copy (all fields are small scalars/lists)."""
@@ -172,6 +191,8 @@ class PrefixState:
         c.ev_dots = self.ev_dots
         c.ev_chord = self.ev_chord
         c.ev_grace = self.ev_grace
+        c.allow_percussion_tab = self.allow_percussion_tab
+        c.vocab_map = self.vocab_map
         return c
 
     def _grow(self, n):
@@ -258,7 +279,8 @@ class PrefixState:
         self.pending = 0
 
     def _bound(self, t):
-        if t in CLEFS or t in KEYS or t in TIMES:
+        if t in CLEFS or t in KEYS or t in TIMES or (
+                self.allow_percussion_tab and t in TAB_CLEFS):
             # Mid-stream attribute changes (bekern+): clef/key/time
             # may appear at any measure start (or mid-measure voice
             # cursor). A time token retunes the books at a true
@@ -326,10 +348,13 @@ class PrefixState:
             return 'bound'
         if t == GRACE:
             return 'grace'
-        if t in DYNS or t in HAIRS or t in BAR_LEFT:
+        if t in DYNS or t in HAIRS or t in BAR_LEFT or (
+                self.allow_percussion_tab and t in SLASH_MARKS):
             # Measure dynamics, hairpin wedge events and opening
             # repeats: measure scope, no cursor or span state.
             return 'bound'
+        if self.allow_percussion_tab and t == UNPITCHED:
+            return 'unpitched'
         if t == CHORD:
             if not self.seg_last[self.seg]:
                 raise ValueError('dangling chord marker')
@@ -389,6 +414,10 @@ class PrefixState:
             self.ev_dots = 0
             self.mode = 'dur'
         elif self.mode == 'grace':
+            if self.allow_percussion_tab and t == UNPITCHED:
+                self.ev_grace = True
+                self.mode = 'unpitched'
+                return
             if t not in DURATIONS:
                 raise ValueError('grace without duration %r' % t)
             self._drain()
@@ -397,6 +426,20 @@ class PrefixState:
             self.ev_base = _WRITTEN[t]
             self.ev_dots = 0
             self.ev_grace = True
+            self.mode = 'dur'
+        elif self.mode == 'unpitched':
+            if t not in DURATIONS:
+                raise ValueError('unpitched without duration %r' % t)
+            self._drain()
+            if self.strict and not self.ev_grace and self._blocks_duration(_WRITTEN[t]):
+                raise ValueError(
+                    'duration overshoots bar: %.4f + %.4f > %.4f'
+                    % (self.vcurs[self.seg],
+                       _WRITTEN[t] * self._open_scale(), self.tsig))
+            self.alter_seen = False
+            self.dot_seen = False
+            self.ev_base = _WRITTEN[t]
+            self.ev_dots = 0
             self.mode = 'dur'
         elif self.mode == 'dur':
             if t not in STEPS:
@@ -423,10 +466,11 @@ class PrefixState:
                             % (self.vcurs[self.seg]
                                + self._pending_value(), self.tsig))
                 return
-            if t in MODS:
-                # Slur/articulation/fermata marks: tail position, no
-                # cursor, span or book state (decode consumes them
-                # the same way).
+            if t in MODS or (self.allow_percussion_tab and (
+                    t in NOTEHEADS or t in TAB_STRINGS or t in TAB_FRETS)):
+                # Slur/articulation/fermata marks (plus opt-in Gate-D
+                # notehead/tab string/fret marks): tail position, no
+                # cursor, span or book state.
                 return
             if t == TIE_START:
                 self.mode = 'tiestart'
@@ -527,6 +571,7 @@ class PrefixState:
         """Allowed next token ids + EOS legality for the current state."""
         if self.broken:
             return _fail_open()
+        vm = self.vocab_map
         allow = set()
 
         def add_boundary(placed=None):
@@ -565,9 +610,14 @@ class PrefixState:
                 allow.add(_T[TUPLET_STOP])
             if placed if placed is not None else self.seg_last[self.seg]:
                 allow.add(_T[CHORD])
-            allow.update(_T[t] for t in CLEFS | KEYS | TIMES)
-            allow.add(_T[GRACE])
-            allow.update(_T[t] for t in DYNS | HAIRS | BAR_LEFT)
+            allow.update(vm[t] for t in CLEFS | KEYS | TIMES)
+            allow.add(vm[GRACE])
+            allow.update(vm[t] for t in DYNS | HAIRS | BAR_LEFT)
+            if self.allow_percussion_tab:
+                allow.update(vm[t] for t in TAB_CLEFS if t in vm)
+                allow.update(vm[t] for t in SLASH_MARKS if t in vm)
+                if UNPITCHED in vm:
+                    allow.add(vm[UNPITCHED])
 
         if self.mode == 'bound':
             add_boundary()
@@ -575,33 +625,43 @@ class PrefixState:
         if self.mode == 'grace':
             # Display-only duration follows a grace marker (never
             # strict-gated: grace steals no time).
-            allow.update(_T[t] for t in DURATIONS)
+            allow.update(vm[t] for t in DURATIONS)
+            if self.allow_percussion_tab and UNPITCHED in vm:
+                allow.add(vm[UNPITCHED])
+            return allow, False
+        if self.mode == 'unpitched':
+            for t in DURATIONS:
+                if self.ev_grace or not self._blocks_duration(_WRITTEN[t]):
+                    allow.add(vm[t])
             return allow, False
         if self.mode == 'chord':
-            allow.update(_T[t] for t in DURATIONS)
+            allow.update(vm[t] for t in DURATIONS)
             return allow, False
         if self.mode == 'dur':
-            allow.update(_T[t] for t in STEPS)
+            allow.update(vm[t] for t in STEPS)
             return allow, False
         if self.mode == 'step':
-            allow.update(_T[t] for t in OCTAVES)
+            allow.update(vm[t] for t in OCTAVES)
             return allow, False
         if self.mode == 'pitch-tail':
             # decode.rs consumes a single optional alter BEFORE the dot
             # loop; a second alter, or an alter after dots, never parses.
             if not (self.strict
                     and (self.alter_seen or self.dot_seen)):
-                allow.update(_T[t] for t in ALTERS)
+                allow.update(vm[t] for t in ALTERS)
             if self._dot_ok():
-                allow.add(_T[DOT])
-            allow.add(_T[TIE_START])
-            allow.add(_T[TIE_STOP])
-            allow.update(_T[t] for t in MODS)
+                allow.add(vm[DOT])
+            allow.add(vm[TIE_START])
+            allow.add(vm[TIE_STOP])
+            allow.update(vm[t] for t in MODS)
+            if self.allow_percussion_tab:
+                allow.update(vm[t] for t in NOTEHEADS | TAB_STRINGS | TAB_FRETS
+                             if t in vm)
             add_boundary(placed=True)
             return allow, True
         if self.mode == 'tiestart':
-            allow.add(_T[TIE_STOP])
-            allow.update(_T[t] for t in MODS)
+            allow.add(vm[TIE_STOP])
+            allow.update(vm[t] for t in MODS)
             add_boundary(placed=True)
             return allow, True
         if self.mode == 'rest':
@@ -613,12 +673,12 @@ class PrefixState:
                 return allow, False
             for t in DURATIONS:
                 if not self._blocks_duration(_WRITTEN[t]):
-                    allow.add(_T[t])
+                    allow.add(vm[t])
             return allow, False
         if self.mode == 'rest-tail':
             if self._dot_ok():
-                allow.add(_T[DOT])
-            allow.update(_T[t] for t in MODS)
+                allow.add(vm[DOT])
+            allow.update(vm[t] for t in MODS)
             add_boundary()
             return allow, True
         return _fail_open()

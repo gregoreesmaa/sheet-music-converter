@@ -2,11 +2,7 @@
 name = "degrade-gpu"
 version = "0.1.0"
 edition = "2021"
-description = "WGPU GPU backend for photo-degrade hot kernels (RTX 4080). Milestone 1: adapter init + buffer roundtrip + validation harness."
-
-[[bin]]
-name = "degrade-gpu"
-path = "src/main.rs"
+description = "WGPU GPU backend for photo-degrade dense stages (resident single-submit chain + fused rotate/downscale affine)."
 
 [dependencies]
 wgpu = "30"

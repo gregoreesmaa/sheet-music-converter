@@ -286,15 +286,59 @@ pub fn to_bekern(
     };
     let mut evs: Vec<&BekernNote> = Vec::with_capacity(events.len());
     let mut graces = 0usize;
+    // Carrier marks attached to skipped grace rests or bar-overflow
+    // spacing rests are preserved per measure so dynamics, hairpins,
+    // mid-stream headers, and barlines are never silently dropped.
+    let mut skipped_clef: std::collections::HashMap<u32, (char, u32)> =
+        std::collections::HashMap::new();
+    let mut skipped_key: std::collections::HashMap<u32, i32> = std::collections::HashMap::new();
+    let mut skipped_time: std::collections::HashMap<u32, (u32, u32)> =
+        std::collections::HashMap::new();
+    let mut skipped_dyn: std::collections::HashMap<u32, Vec<String>> =
+        std::collections::HashMap::new();
+    let mut skipped_hairpin: std::collections::HashMap<u32, Vec<String>> =
+        std::collections::HashMap::new();
+    let mut skipped_bleft: std::collections::HashMap<u32, String> =
+        std::collections::HashMap::new();
+    let mut skipped_bright: std::collections::HashMap<u32, String> =
+        std::collections::HashMap::new();
+    let mut stash_skipped = |e: &BekernNote| {
+        if let Some(c) = e.clef_change {
+            skipped_clef.insert(e.measure, c);
+        }
+        if let Some(k) = e.key_change {
+            skipped_key.insert(e.measure, k);
+        }
+        if let Some(t) = e.time_change {
+            skipped_time.insert(e.measure, t);
+        }
+        if let Some(d) = &e.dynamic {
+            skipped_dyn.entry(e.measure).or_default().push(d.clone());
+        }
+        if let Some(h) = &e.hairpin {
+            skipped_hairpin
+                .entry(e.measure)
+                .or_default()
+                .push(h.clone());
+        }
+        if let Some(b) = &e.barline_left {
+            skipped_bleft.insert(e.measure, b.clone());
+        }
+        if let Some(b) = &e.barline_right {
+            skipped_bright.insert(e.measure, b.clone());
+        }
+    };
     for e in events {
         // Only grace rests are un-notatable (no engraved duration to
         // steal); pitched grace notes emit `grace` + duration + pitch.
         if e.grace && e.pitch.is_none() {
+            stash_skipped(e);
             graces += 1;
             continue;
         }
         // Whole-bar rests start at zero and never hit the overflow bar.
         if e.pitch.is_none() && !e.measure_rest && e.onset >= cap_for(e.measure) {
+            stash_skipped(e);
             graces += 1;
             continue;
         }
@@ -440,26 +484,48 @@ pub fn to_bekern(
         // The current event's closing barline (if it carries one)
         // applies to the close of THIS measure, so it is collected
         // after the previous measure closed above.
+        if let Some(b) = skipped_bright.remove(&e.measure) {
+            pending_right = Some(b);
+        }
         if let Some(b) = &e.barline_right {
             pending_right = Some(b.clone());
         }
         // Mid-stream notation state (bekern+): attribute and direction
         // changes attached to this event emit here, in bound position
-        // before the voice marker, in fixed order.
+        // before the voice marker, in fixed order. Any marks rescued
+        // from skipped grace/overflow rests in this measure flush first.
+        if let Some((sign, line)) = skipped_clef.remove(&e.measure) {
+            out.push(format!("clef-{sign}-{line}"));
+        }
         if let Some((sign, line)) = e.clef_change {
             out.push(format!("clef-{sign}-{line}"));
+        }
+        if let Some(k) = skipped_key.remove(&e.measure) {
+            out.push(key_token(k));
         }
         if let Some(k) = e.key_change {
             out.push(key_token(k));
         }
+        if let Some((b, t)) = skipped_time.remove(&e.measure) {
+            out.push(format!("time-{b}-{t}"));
+        }
         if let Some((b, t)) = e.time_change {
             out.push(format!("time-{b}-{t}"));
+        }
+        if let Some(ds) = skipped_dyn.remove(&e.measure) {
+            out.extend(ds);
         }
         if let Some(d) = &e.dynamic {
             out.push(d.clone());
         }
+        if let Some(hs) = skipped_hairpin.remove(&e.measure) {
+            out.extend(hs);
+        }
         if let Some(h) = &e.hairpin {
             out.push(h.clone());
+        }
+        if let Some(b) = skipped_bleft.remove(&e.measure) {
+            out.push(b);
         }
         if let Some(b) = &e.barline_left {
             out.push(b.clone());
@@ -918,6 +984,745 @@ fn midi_key(e: &BekernNote) -> i32 {
         Some((step, octave, alter)) => midi_of(step, octave, alter),
         None => i32::MAX,
     }
+}
+
+// ---------------------------------------------------------------------------
+// Deterministic GT Coverage Sidecar (dynamics/hairpins, lyrics/text, Gate-D
+// opt-in drum/tab notation).
+//
+// Keeps the closed bekern+ token vocabulary and 31/31 suite31 round-trip
+// untouched while extracting full measure/beat-aligned ground truth for
+// dynamics, hairpins, lyrics, text directions, and (when opted in for
+// Gate D) unpitched percussion, slash notation, and guitar tab.
+// ---------------------------------------------------------------------------
+
+use serde::{Deserialize, Serialize};
+
+/// Schema version for [`GtCoverageSidecar`] JSON serialization.
+pub const GT_SIDECAR_SCHEMA_VERSION: u32 = 1;
+
+/// Extraction options for [`extract_gt_sidecar`].
+///
+/// `include_percussion_tab` defaults to `false` to enforce the Gate-D
+/// boundary (no drum-kit / slash-note / tab events in Gate A-C training).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct GtCoverageOptions {
+    pub include_percussion_tab: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DynamicEvent {
+    pub measure: u32,
+    pub onset: f64,
+    pub staff: u32,
+    pub voice: u32,
+    pub mark: String,
+    pub bekern_token: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct HairpinEvent {
+    pub measure: u32,
+    pub onset: f64,
+    pub staff: u32,
+    pub voice: u32,
+    pub wedge_type: String,
+    pub number: u32,
+    pub bekern_token: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct LyricEvent {
+    pub measure: u32,
+    pub onset: f64,
+    pub staff: u32,
+    pub voice: u32,
+    pub verse: String,
+    pub syllabic: Option<String>,
+    pub text: String,
+    pub extend: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TextDirectionEvent {
+    pub measure: u32,
+    pub onset: f64,
+    pub staff: u32,
+    pub voice: u32,
+    pub kind: String,
+    pub text: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PercussionEvent {
+    pub measure: u32,
+    pub onset: f64,
+    pub dur_beats: f64,
+    pub staff: u32,
+    pub voice: u32,
+    pub display_step: char,
+    pub display_octave: i32,
+    pub notehead: Option<String>,
+    pub instrument_id: Option<String>,
+    pub instrument_name: Option<String>,
+    pub chord: bool,
+    pub grace: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TabEvent {
+    pub measure: u32,
+    pub onset: f64,
+    pub dur_beats: f64,
+    pub staff: u32,
+    pub voice: u32,
+    pub string: u32,
+    pub fret: u32,
+    pub pitch: Option<String>,
+    pub chord: bool,
+    pub grace: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SlashSpanEvent {
+    pub measure: u32,
+    pub onset: f64,
+    pub staff: u32,
+    pub span_type: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct GtCoverageSidecar {
+    pub schema_version: u32,
+    pub include_percussion_tab: bool,
+    pub has_percussion_or_tab: bool,
+    pub excluded_staves: Vec<u32>,
+    pub dynamics: Vec<DynamicEvent>,
+    pub hairpins: Vec<HairpinEvent>,
+    pub lyrics: Vec<LyricEvent>,
+    pub text_directions: Vec<TextDirectionEvent>,
+    pub percussion: Vec<PercussionEvent>,
+    pub tab: Vec<TabEvent>,
+    pub slash_spans: Vec<SlashSpanEvent>,
+}
+
+fn xml_attr(tag: &str, name: &str) -> Option<String> {
+    let pat = format!("{name}=\"");
+    let start = tag.find(&pat)? + pat.len();
+    let end = tag[start..].find('"')? + start;
+    Some(tag[start..end].to_string())
+}
+
+fn xml_tag_text(s: &str, tag: &str) -> Option<String> {
+    let open = format!("<{tag}");
+    let mut pos = 0;
+    while let Some(p) = s[pos..].find(&open) {
+        let abs = pos + p;
+        let after = &s[abs + open.len()..];
+        if after.starts_with('>')
+            || after.starts_with(' ')
+            || after.starts_with('\t')
+            || after.starts_with('\n')
+            || after.starts_with('\r')
+        {
+            let gt = s[abs..].find('>')? + abs;
+            if s.as_bytes().get(gt.saturating_sub(1)) == Some(&b'/') {
+                return None;
+            }
+            let close = format!("</{tag}>");
+            let end = s[gt + 1..].find(&close)? + gt + 1;
+            let trimmed = s[gt + 1..end].trim();
+            return if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed.to_string())
+            };
+        }
+        pos = abs + open.len();
+    }
+    None
+}
+
+fn xml_blocks<'a>(s: &'a str, tag: &str) -> Vec<&'a str> {
+    let mut out = Vec::new();
+    let open = format!("<{tag}");
+    let close = format!("</{tag}>");
+    let mut pos = 0;
+    while let Some(p) = s[pos..].find(&open) {
+        let abs = pos + p;
+        let after = &s[abs + open.len()..];
+        let boundary = after.starts_with('>')
+            || after.starts_with(' ')
+            || after.starts_with('\t')
+            || after.starts_with('\n')
+            || after.starts_with('\r')
+            || after.starts_with('/');
+        if !boundary {
+            pos = abs + open.len();
+            continue;
+        }
+        let Some(gt_rel) = s[abs..].find('>') else {
+            break;
+        };
+        let gt = abs + gt_rel;
+        if s.as_bytes().get(gt.saturating_sub(1)) == Some(&b'/') {
+            out.push(&s[abs..=gt]);
+            pos = gt + 1;
+            continue;
+        }
+        let Some(end_rel) = s[gt + 1..].find(&close) else {
+            break;
+        };
+        let end = gt + 1 + end_rel + close.len();
+        out.push(&s[abs..end]);
+        pos = end;
+    }
+    out
+}
+
+fn bekern_dyn_token(mark: &str) -> Option<String> {
+    match mark {
+        "pp" | "p" | "mp" | "mf" | "f" | "ff" | "sfz" => Some(format!("dyn-{mark}")),
+        _ => None,
+    }
+}
+
+fn bekern_wedge_token(wtype: &str) -> Option<String> {
+    match wtype {
+        "crescendo" => Some("hairpin-cresc-start".to_string()),
+        "diminuendo" => Some("hairpin-dim-start".to_string()),
+        "stop" => Some("hairpin-stop".to_string()),
+        _ => None,
+    }
+}
+
+fn sidecar_grace_beats(note_type: Option<&str>) -> f64 {
+    match note_type {
+        Some("breve") => 8.0,
+        Some("whole") => 4.0,
+        Some("half") => 2.0,
+        Some("quarter") => 1.0,
+        Some("eighth") => 0.5,
+        Some("16th") => 0.25,
+        Some("32nd") => 0.125,
+        Some("64th") => 0.0625,
+        Some("128th") => 0.03125,
+        _ => 0.5,
+    }
+}
+
+/// Extract a deterministic GT coverage sidecar for the full MusicXML score.
+pub fn extract_gt_sidecar(
+    xml: &str,
+    opts: &GtCoverageOptions,
+) -> Result<GtCoverageSidecar, String> {
+    extract_gt_sidecar_inner(xml, None, opts)
+}
+
+/// Extract a deterministic GT coverage sidecar for a 1-based inclusive
+/// measure range `start_measure..=end_measure`.
+pub fn extract_gt_sidecar_measures(
+    xml: &str,
+    start_measure: u32,
+    end_measure: u32,
+    opts: &GtCoverageOptions,
+) -> Result<GtCoverageSidecar, String> {
+    if start_measure == 0 || end_measure < start_measure {
+        return Err(format!(
+            "invalid measure range {start_measure}..{end_measure}"
+        ));
+    }
+    extract_gt_sidecar_inner(xml, Some((start_measure, end_measure)), opts)
+}
+
+fn extract_gt_sidecar_inner(
+    xml: &str,
+    range: Option<(u32, u32)>,
+    opts: &GtCoverageOptions,
+) -> Result<GtCoverageSidecar, String> {
+    if !xml.contains("<score-partwise") {
+        return Err("not a score-partwise document".to_string());
+    }
+    let mut inst_names: std::collections::HashMap<String, String> =
+        std::collections::HashMap::new();
+    for si in xml_blocks(xml, "score-instrument") {
+        if let (Some(id), Some(name)) = (xml_attr(si, "id"), xml_tag_text(si, "instrument-name")) {
+            inst_names.insert(id, name);
+        }
+    }
+
+    let mut dynamics = Vec::new();
+    let mut hairpins = Vec::new();
+    let mut lyrics = Vec::new();
+    let mut text_directions = Vec::new();
+    let mut percussion = Vec::new();
+    let mut tab = Vec::new();
+    let mut slash_spans = Vec::new();
+    let mut excluded_staves: std::collections::BTreeSet<u32> = std::collections::BTreeSet::new();
+
+    let mut staff_base = 0u32;
+    for part in xml_blocks(xml, "part") {
+        let measures = xml_blocks(part, "measure");
+        let mut divisions = 1i64;
+        let mut part_staves = 1u32;
+        let mut probe_staff = 1u32;
+        for m in &measures {
+            for attr in xml_blocks(m, "attributes") {
+                if let Some(s) = xml_tag_text(attr, "staves").and_then(|v| v.parse::<u32>().ok()) {
+                    part_staves = part_staves.max(s.max(1));
+                }
+            }
+            for note in xml_blocks(m, "note") {
+                let local = xml_tag_text(note, "staff")
+                    .and_then(|v| v.parse::<u32>().ok())
+                    .unwrap_or(probe_staff)
+                    .max(1);
+                probe_staff = local;
+                part_staves = part_staves.max(local);
+            }
+        }
+
+        for (ord0, meas) in measures.iter().enumerate() {
+            let measure = ord0 as u32 + 1;
+            let in_range = range.map_or(true, |(s, e)| measure >= s && measure <= e);
+            let mut cursor = 0i64;
+            let mut last_onset = 0i64;
+            let mut last_staff = 1u32;
+
+            // Walk top-level elements inside <measure> in document order.
+            let mut rest = match meas.find('>') {
+                Some(q) => &meas[q + 1..],
+                None => continue,
+            };
+            while let Some(lt) = rest.find('<') {
+                rest = &rest[lt..];
+                if rest.starts_with("</measure>") {
+                    break;
+                } else if rest.starts_with("<attributes") {
+                    let Some(end) = rest.find("</attributes>").map(|q| q + "</attributes>".len())
+                    else {
+                        break;
+                    };
+                    let blk = &rest[..end];
+                    if let Some(d) =
+                        xml_tag_text(blk, "divisions").and_then(|v| v.parse::<i64>().ok())
+                    {
+                        if d > 0 {
+                            divisions = d;
+                        }
+                    }
+                    for clef in xml_blocks(blk, "clef") {
+                        let cnum = xml_attr(clef, "number")
+                            .and_then(|v| v.parse::<u32>().ok())
+                            .unwrap_or(1)
+                            .max(1);
+                        if let Some(sign) = xml_tag_text(clef, "sign") {
+                            if sign.eq_ignore_ascii_case("percussion")
+                                || sign.eq_ignore_ascii_case("TAB")
+                            {
+                                excluded_staves.insert(staff_base + cnum - 1);
+                            }
+                        }
+                    }
+                    for ms in xml_blocks(blk, "measure-style") {
+                        for sl in xml_blocks(ms, "slash") {
+                            let stype = xml_attr(sl, "type").unwrap_or_else(|| "start".to_string());
+                            let gstaff = staff_base + last_staff - 1;
+                            excluded_staves.insert(gstaff);
+                            if opts.include_percussion_tab && in_range {
+                                slash_spans.push(SlashSpanEvent {
+                                    measure,
+                                    onset: super::musicxml_import::round3(
+                                        cursor as f64 / divisions as f64,
+                                    ),
+                                    staff: gstaff,
+                                    span_type: stype,
+                                });
+                            }
+                        }
+                    }
+                    for sd in xml_blocks(blk, "staff-details") {
+                        if sd.contains("<staff-tuning") {
+                            let snum = xml_attr(sd, "number")
+                                .and_then(|v| v.parse::<u32>().ok())
+                                .unwrap_or(1)
+                                .max(1);
+                            excluded_staves.insert(staff_base + snum - 1);
+                        }
+                    }
+                    rest = &rest[end..];
+                } else if rest.starts_with("<backup>") || rest.starts_with("<backup ") {
+                    let Some(end) = rest.find("</backup>").map(|q| q + "</backup>".len()) else {
+                        break;
+                    };
+                    let d = xml_tag_text(&rest[..end], "duration")
+                        .and_then(|v| v.parse::<i64>().ok())
+                        .unwrap_or(0);
+                    cursor -= d;
+                    rest = &rest[end..];
+                } else if rest.starts_with("<forward>") || rest.starts_with("<forward ") {
+                    let Some(end) = rest.find("</forward>").map(|q| q + "</forward>".len()) else {
+                        break;
+                    };
+                    let d = xml_tag_text(&rest[..end], "duration")
+                        .and_then(|v| v.parse::<i64>().ok())
+                        .unwrap_or(0);
+                    cursor += d;
+                    rest = &rest[end..];
+                } else if rest.starts_with("<direction") {
+                    let Some(end) = rest.find("</direction>").map(|q| q + "</direction>".len())
+                    else {
+                        break;
+                    };
+                    let blk = &rest[..end];
+                    if in_range {
+                        let local = xml_tag_text(blk, "staff")
+                            .and_then(|v| v.parse::<u32>().ok())
+                            .unwrap_or(last_staff)
+                            .max(1);
+                        let gstaff = staff_base + local - 1;
+                        let voice = xml_tag_text(blk, "voice")
+                            .and_then(|v| v.parse::<u32>().ok())
+                            .unwrap_or(1);
+                        let onset =
+                            super::musicxml_import::round3(cursor as f64 / divisions as f64);
+
+                        for dyn_blk in xml_blocks(blk, "dynamics") {
+                            let mut inner = match dyn_blk.find('>') {
+                                Some(q) => &dyn_blk[q + 1..],
+                                None => continue,
+                            };
+                            while let Some(p) = inner.find('<') {
+                                inner = &inner[p..];
+                                if inner.starts_with("</dynamics>") {
+                                    break;
+                                }
+                                if inner.starts_with("</") {
+                                    if let Some(q) = inner.find('>') {
+                                        inner = &inner[q + 1..];
+                                        continue;
+                                    }
+                                    break;
+                                }
+                                let name: String = inner[1..]
+                                    .chars()
+                                    .take_while(|c| {
+                                        !matches!(c, ' ' | '\t' | '\n' | '\r' | '/' | '>')
+                                    })
+                                    .collect();
+                                let mark = if name == "other-dynamics" {
+                                    xml_tag_text(inner, "other-dynamics")
+                                        .unwrap_or_else(|| "other".to_string())
+                                } else {
+                                    name.clone()
+                                };
+                                if !mark.is_empty() {
+                                    dynamics.push(DynamicEvent {
+                                        measure,
+                                        onset,
+                                        staff: gstaff,
+                                        voice,
+                                        bekern_token: bekern_dyn_token(&mark),
+                                        mark,
+                                    });
+                                }
+                                if name == "other-dynamics" {
+                                    if let Some(q) = inner.find("</other-dynamics>") {
+                                        inner = &inner[q + "</other-dynamics>".len()..];
+                                        continue;
+                                    }
+                                }
+                                match inner.find('>') {
+                                    Some(q) => inner = &inner[q + 1..],
+                                    None => break,
+                                }
+                            }
+                        }
+
+                        for wedge in xml_blocks(blk, "wedge") {
+                            if let Some(wtype) = xml_attr(wedge, "type") {
+                                if matches!(
+                                    wtype.as_str(),
+                                    "crescendo" | "diminuendo" | "stop" | "continue"
+                                ) {
+                                    let number = xml_attr(wedge, "number")
+                                        .and_then(|v| v.parse::<u32>().ok())
+                                        .unwrap_or(1)
+                                        .max(1);
+                                    hairpins.push(HairpinEvent {
+                                        measure,
+                                        onset,
+                                        staff: gstaff,
+                                        voice,
+                                        bekern_token: bekern_wedge_token(&wtype),
+                                        wedge_type: wtype,
+                                        number,
+                                    });
+                                }
+                            }
+                        }
+
+                        for w in xml_blocks(blk, "words") {
+                            if let Some(txt) = xml_tag_text(w, "words") {
+                                text_directions.push(TextDirectionEvent {
+                                    measure,
+                                    onset,
+                                    staff: gstaff,
+                                    voice,
+                                    kind: "words".to_string(),
+                                    text: txt,
+                                });
+                            }
+                        }
+                        for r in xml_blocks(blk, "rehearsal") {
+                            if let Some(txt) = xml_tag_text(r, "rehearsal") {
+                                text_directions.push(TextDirectionEvent {
+                                    measure,
+                                    onset,
+                                    staff: gstaff,
+                                    voice,
+                                    kind: "rehearsal".to_string(),
+                                    text: txt,
+                                });
+                            }
+                        }
+                        for m in xml_blocks(blk, "metronome") {
+                            let bu = xml_tag_text(m, "beat-unit").unwrap_or_default();
+                            let pm = xml_tag_text(m, "per-minute").unwrap_or_default();
+                            let txt = if !bu.is_empty() && !pm.is_empty() {
+                                format!("{bu}={pm}")
+                            } else {
+                                format!("{bu}{pm}")
+                            };
+                            if !txt.is_empty() {
+                                text_directions.push(TextDirectionEvent {
+                                    measure,
+                                    onset,
+                                    staff: gstaff,
+                                    voice,
+                                    kind: "metronome".to_string(),
+                                    text: txt,
+                                });
+                            }
+                        }
+                    }
+                    rest = &rest[end..];
+                } else if rest.starts_with("<harmony") {
+                    let Some(end) = rest.find("</harmony>").map(|q| q + "</harmony>".len()) else {
+                        break;
+                    };
+                    let blk = &rest[..end];
+                    if in_range {
+                        let local = xml_tag_text(blk, "staff")
+                            .and_then(|v| v.parse::<u32>().ok())
+                            .unwrap_or(last_staff)
+                            .max(1);
+                        let gstaff = staff_base + local - 1;
+                        if let Some(step) = xml_tag_text(blk, "root-step") {
+                            let alter = xml_tag_text(blk, "root-alter")
+                                .and_then(|v| v.parse::<i32>().ok())
+                                .unwrap_or(0);
+                            let acc = match alter {
+                                1 => "#",
+                                2 => "##",
+                                -1 => "b",
+                                -2 => "bb",
+                                _ => "",
+                            };
+                            let mut htxt = format!("{step}{acc}");
+                            if let Some(kind_blk) = xml_blocks(blk, "kind").into_iter().next() {
+                                let k = xml_attr(kind_blk, "text")
+                                    .or_else(|| xml_tag_text(kind_blk, "kind"))
+                                    .unwrap_or_default();
+                                if !k.is_empty() && k != "major" {
+                                    htxt.push(':');
+                                    htxt.push_str(&k);
+                                }
+                            }
+                            if let Some(bstep) = xml_tag_text(blk, "bass-step") {
+                                let balter = xml_tag_text(blk, "bass-alter")
+                                    .and_then(|v| v.parse::<i32>().ok())
+                                    .unwrap_or(0);
+                                let bacc = match balter {
+                                    1 => "#",
+                                    2 => "##",
+                                    -1 => "b",
+                                    -2 => "bb",
+                                    _ => "",
+                                };
+                                htxt.push('/');
+                                htxt.push_str(&bstep);
+                                htxt.push_str(bacc);
+                            }
+                            text_directions.push(TextDirectionEvent {
+                                measure,
+                                onset: super::musicxml_import::round3(
+                                    cursor as f64 / divisions as f64,
+                                ),
+                                staff: gstaff,
+                                voice: 1,
+                                kind: "harmony".to_string(),
+                                text: htxt,
+                            });
+                        }
+                    }
+                    rest = &rest[end..];
+                } else if rest.starts_with("<note") {
+                    let Some(end) = rest.find("</note>").map(|q| q + "</note>".len()) else {
+                        break;
+                    };
+                    let blk = &rest[..end];
+                    let is_chord = blk.contains("<chord/>") || blk.contains("<chord ");
+                    let is_grace = blk.contains("<grace/>") || blk.contains("<grace ");
+                    let dur = xml_tag_text(blk, "duration")
+                        .and_then(|v| v.parse::<i64>().ok())
+                        .unwrap_or(0);
+                    let dur_beats = if is_grace {
+                        sidecar_grace_beats(xml_tag_text(blk, "type").as_deref())
+                    } else {
+                        dur as f64 / divisions as f64
+                    };
+                    let onset_ticks = if is_chord { last_onset } else { cursor };
+                    let onset =
+                        super::musicxml_import::round3(onset_ticks as f64 / divisions as f64);
+                    let local = xml_tag_text(blk, "staff")
+                        .and_then(|v| v.parse::<u32>().ok())
+                        .unwrap_or(last_staff)
+                        .max(1);
+                    last_staff = local;
+                    let gstaff = staff_base + local - 1;
+                    let voice = xml_tag_text(blk, "voice")
+                        .and_then(|v| v.parse::<u32>().ok())
+                        .unwrap_or(1);
+
+                    if in_range {
+                        for lyr in xml_blocks(blk, "lyric") {
+                            let verse =
+                                xml_attr(lyr, "number").unwrap_or_else(|| "1".to_string());
+                            let syllabic = xml_tag_text(lyr, "syllabic");
+                            let text = xml_tag_text(lyr, "text");
+                            let extend = lyr.contains("<extend");
+                            if text.is_some() || extend {
+                                lyrics.push(LyricEvent {
+                                    measure,
+                                    onset,
+                                    staff: gstaff,
+                                    voice,
+                                    verse,
+                                    syllabic,
+                                    text: text.unwrap_or_default(),
+                                    extend,
+                                });
+                            }
+                        }
+                    }
+
+                    if let Some(unp) = xml_blocks(blk, "unpitched").into_iter().next() {
+                        excluded_staves.insert(gstaff);
+                        if opts.include_percussion_tab && in_range {
+                            let dstep = xml_tag_text(unp, "display-step")
+                                .and_then(|s| s.chars().next())
+                                .unwrap_or('C')
+                                .to_ascii_uppercase();
+                            let doct = xml_tag_text(unp, "display-octave")
+                                .and_then(|v| v.parse::<i32>().ok())
+                                .unwrap_or(4);
+                            let notehead = xml_tag_text(blk, "notehead")
+                                .map(|s| s.to_ascii_lowercase());
+                            let inst_id = xml_blocks(blk, "instrument")
+                                .into_iter()
+                                .next()
+                                .and_then(|el| xml_attr(el, "id"));
+                            let instrument_name =
+                                inst_id.as_ref().and_then(|id| inst_names.get(id).cloned());
+                            percussion.push(PercussionEvent {
+                                measure,
+                                onset,
+                                dur_beats: super::musicxml_import::round3(dur_beats),
+                                staff: gstaff,
+                                voice,
+                                display_step: dstep,
+                                display_octave: doct,
+                                notehead,
+                                instrument_id: inst_id,
+                                instrument_name,
+                                chord: is_chord,
+                                grace: is_grace,
+                            });
+                        }
+                    }
+
+                    if let Some(tech) = xml_blocks(blk, "technical").into_iter().next() {
+                        if let (Some(s_num), Some(f_num)) = (
+                            xml_tag_text(tech, "string").and_then(|v| v.parse::<u32>().ok()),
+                            xml_tag_text(tech, "fret").and_then(|v| v.parse::<u32>().ok()),
+                        ) {
+                            excluded_staves.insert(gstaff);
+                            if opts.include_percussion_tab && in_range {
+                                let pitch = xml_blocks(blk, "pitch").into_iter().next().map(|p| {
+                                    let st = xml_tag_text(p, "step")
+                                        .unwrap_or_else(|| "C".to_string());
+                                    let al = xml_tag_text(p, "alter")
+                                        .and_then(|v| v.parse::<i32>().ok())
+                                        .unwrap_or(0);
+                                    let oc = xml_tag_text(p, "octave")
+                                        .unwrap_or_else(|| "4".to_string());
+                                    let acc = match al {
+                                        1 => "#",
+                                        2 => "x",
+                                        -1 => "b",
+                                        -2 => "bb",
+                                        _ => "",
+                                    };
+                                    format!("{st}{acc}{oc}")
+                                });
+                                tab.push(TabEvent {
+                                    measure,
+                                    onset,
+                                    dur_beats: super::musicxml_import::round3(dur_beats),
+                                    staff: gstaff,
+                                    voice,
+                                    string: s_num,
+                                    fret: f_num,
+                                    pitch,
+                                    chord: is_chord,
+                                    grace: is_grace,
+                                });
+                            }
+                        }
+                    }
+
+                    if !is_chord {
+                        last_onset = cursor;
+                        if !is_grace {
+                            cursor += dur;
+                        }
+                    }
+                    rest = &rest[end..];
+                } else {
+                    match rest.find('>') {
+                        Some(q) => rest = &rest[q + 1..],
+                        None => break,
+                    }
+                }
+            }
+        }
+        staff_base += part_staves;
+    }
+
+    Ok(GtCoverageSidecar {
+        schema_version: GT_SIDECAR_SCHEMA_VERSION,
+        include_percussion_tab: opts.include_percussion_tab,
+        has_percussion_or_tab: !excluded_staves.is_empty(),
+        excluded_staves: excluded_staves.into_iter().collect(),
+        dynamics,
+        hairpins,
+        lyrics,
+        text_directions,
+        percussion,
+        tab,
+        slash_spans,
+    })
 }
 
 #[cfg(test)]
@@ -1841,5 +2646,158 @@ mod tests {
             );
         }
         assert_eq!(toks.len(), 800, "golden token total");
+    }
+
+    #[test]
+    fn overflow_rest_preserves_attached_dynamic_and_hairpin() {
+        // An invisible bar-overflow spacing rest (onset >= measure cap) is
+        // skipped by to_bekern, but any dynamic/hairpin attached to it must
+        // survive on the measure rather than being silently dropped.
+        let mut overflow_rest = note(1, 4.0, 'C', 4, 0, 1.0, 1, 0);
+        overflow_rest.pitch = None;
+        overflow_rest.dynamic = Some("dyn-ff".to_string());
+        overflow_rest.hairpin = Some("hairpin-stop".to_string());
+        let events = vec![
+            note(1, 0.0, 'C', 4, 0, 4.0, 1, 0),
+            overflow_rest,
+        ];
+        let (toks, skipped) = to_bekern(&events, &plain_headers()).unwrap();
+        assert_eq!(skipped, 1);
+        assert!(toks.iter().any(|t| t == "dyn-ff"), "got: {toks:?}");
+        assert!(toks.iter().any(|t| t == "hairpin-stop"), "got: {toks:?}");
+    }
+
+    #[test]
+    fn sidecar_extracts_full_dynamics_hairpins_lyrics_and_text() {
+        use super::{extract_gt_sidecar, extract_gt_sidecar_measures, GtCoverageOptions};
+        let xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<score-partwise version="3.1">
+<part-list><score-part id="P1"><part-name>Voice</part-name></score-part></part-list>
+<part id="P1">
+<measure number="1">
+  <attributes><divisions>4</divisions><clef><sign>G</sign><line>2</line></clef><key><fifths>0</fifths></key><time><beats>4</beats><beat-type>4</beat-type></time></attributes>
+  <direction><direction-type><rehearsal>A</rehearsal></direction-type></direction>
+  <direction><direction-type><words>dolce</words></direction-type></direction>
+  <direction><direction-type><dynamics><ppp/></dynamics></direction-type></direction>
+  <direction><direction-type><wedge type="crescendo" number="1"/></direction-type></direction>
+  <harmony><root><root-step>C</root-step></root><kind text="maj7">major-seventh</kind></harmony>
+  <note><pitch><step>C</step><octave>4</octave></pitch><duration>8</duration><voice>1</voice>
+    <lyric number="1"><syllabic>begin</syllabic><text>Hel</text></lyric>
+    <lyric number="2"><syllabic>single</syllabic><text>La</text><extend/></lyric>
+  </note>
+  <direction><direction-type><wedge type="continue" number="1"/></direction-type></direction>
+  <direction><direction-type><dynamics><f/></dynamics></direction-type></direction>
+  <note><pitch><step>D</step><octave>4</octave></pitch><duration>8</duration><voice>1</voice>
+    <lyric number="1"><syllabic>end</syllabic><text>lo</text></lyric>
+  </note>
+</measure>
+<measure number="2">
+  <direction><direction-type><wedge type="stop" number="1"/></direction-type></direction>
+  <direction><direction-type><dynamics><rfz/></dynamics></direction-type></direction>
+  <note><pitch><step>E</step><octave>4</octave></pitch><duration>16</duration><voice>1</voice></note>
+</measure>
+</part>
+</score-partwise>"#;
+        let sc = extract_gt_sidecar(xml, &GtCoverageOptions::default()).unwrap();
+        assert!(!sc.has_percussion_or_tab);
+        assert!(sc.excluded_staves.is_empty());
+        assert_eq!(sc.dynamics.len(), 3);
+        assert_eq!(sc.dynamics[0].mark, "ppp");
+        assert_eq!(sc.dynamics[0].bekern_token, None);
+        assert_eq!(sc.dynamics[1].mark, "f");
+        assert_eq!(sc.dynamics[1].bekern_token.as_deref(), Some("dyn-f"));
+        assert_eq!(sc.dynamics[2].mark, "rfz");
+        assert_eq!(sc.hairpins.len(), 3);
+        assert_eq!(sc.hairpins[0].wedge_type, "crescendo");
+        assert_eq!(sc.hairpins[1].wedge_type, "continue");
+        assert_eq!(sc.hairpins[1].bekern_token, None);
+        assert_eq!(sc.hairpins[2].wedge_type, "stop");
+        assert_eq!(sc.lyrics.len(), 3);
+        assert_eq!(sc.lyrics[0].text, "Hel");
+        assert_eq!(sc.lyrics[0].syllabic.as_deref(), Some("begin"));
+        assert_eq!(sc.lyrics[1].verse, "2");
+        assert!(sc.lyrics[1].extend);
+        assert_eq!(sc.lyrics[2].onset, 2.0);
+        assert_eq!(sc.text_directions.len(), 3);
+        assert!(sc.text_directions.iter().any(|t| t.kind == "rehearsal" && t.text == "A"));
+        assert!(sc.text_directions.iter().any(|t| t.kind == "words" && t.text == "dolce"));
+        assert!(sc.text_directions.iter().any(|t| t.kind == "harmony" && t.text == "C:maj7"));
+
+        // Measure slicing keeps only measure 2 events.
+        let m2 = extract_gt_sidecar_measures(xml, 2, 2, &GtCoverageOptions::default()).unwrap();
+        assert_eq!(m2.dynamics.len(), 1);
+        assert_eq!(m2.dynamics[0].mark, "rfz");
+        assert_eq!(m2.lyrics.len(), 0);
+    }
+
+    #[test]
+    fn sidecar_enforces_gate_d_boundary_for_percussion_and_tab() {
+        use super::{extract_gt_sidecar, GtCoverageOptions};
+        let xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<score-partwise version="3.1">
+<part-list>
+  <score-part id="P1"><part-name>Drums</part-name>
+    <score-instrument id="P1-I36"><instrument-name>Bass Drum 1</instrument-name></score-instrument>
+    <score-instrument id="P1-I42"><instrument-name>Closed Hi-Hat</instrument-name></score-instrument>
+  </score-part>
+  <score-part id="P2"><part-name>Guitar TAB</part-name></score-part>
+</part-list>
+<part id="P1">
+<measure number="1">
+  <attributes><divisions>4</divisions><clef><sign>percussion</sign><line>2</line></clef><measure-style><slash type="start"/></measure-style></attributes>
+  <note><unpitched><display-step>F</display-step><display-octave>4</display-octave></unpitched><duration>4</duration><instrument id="P1-I36"/><voice>1</voice></note>
+  <note><chord/><unpitched><display-step>G</display-step><display-octave>5</display-octave></unpitched><duration>4</duration><instrument id="P1-I42"/><voice>1</voice><notehead>x</notehead></note>
+</measure>
+</part>
+<part id="P2">
+<measure number="1">
+  <attributes><divisions>4</divisions><clef><sign>TAB</sign><line>5</line></clef></attributes>
+  <note><pitch><step>E</step><octave>3</octave></pitch><duration>4</duration><voice>1</voice>
+    <notations><technical><string>6</string><fret>0</fret></technical></notations>
+  </note>
+</measure>
+</part>
+</score-partwise>"#;
+        // Default (Gate A-C): detects and excludes staves, emits empty payload.
+        let def = extract_gt_sidecar(xml, &GtCoverageOptions::default()).unwrap();
+        assert!(!def.include_percussion_tab);
+        assert!(def.has_percussion_or_tab);
+        assert_eq!(def.excluded_staves, vec![0, 1]);
+        assert!(def.percussion.is_empty());
+        assert!(def.tab.is_empty());
+        assert!(def.slash_spans.is_empty());
+
+        // Opt-in (Gate D): extracts full percussion, tab, and slash events.
+        let opt = extract_gt_sidecar(
+            xml,
+            &GtCoverageOptions {
+                include_percussion_tab: true,
+            },
+        )
+        .unwrap();
+        assert!(opt.include_percussion_tab);
+        assert_eq!(opt.percussion.len(), 2);
+        assert_eq!(opt.percussion[0].display_step, 'F');
+        assert_eq!(opt.percussion[0].instrument_name.as_deref(), Some("Bass Drum 1"));
+        assert!(opt.percussion[1].chord);
+        assert_eq!(opt.percussion[1].notehead.as_deref(), Some("x"));
+        assert_eq!(opt.tab.len(), 1);
+        assert_eq!((opt.tab[0].string, opt.tab[0].fret), (6, 0));
+        assert_eq!(opt.tab[0].pitch.as_deref(), Some("E3"));
+        assert_eq!(opt.slash_spans.len(), 1);
+        assert_eq!(opt.slash_spans[0].span_type, "start");
+    }
+
+    #[test]
+    fn sidecar_extracts_real_lyrics_and_dynamics_from_ds0001() {
+        use super::{extract_gt_sidecar, GtCoverageOptions};
+        let xml =
+            std::fs::read_to_string("../../data-gen/score-corpus/big500-renders/ds0001.musicxml")
+                .expect("corpus fixture ds0001.musicxml");
+        let sc = extract_gt_sidecar(&xml, &GtCoverageOptions::default()).unwrap();
+        assert!(!sc.has_percussion_or_tab);
+        assert!(!sc.lyrics.is_empty(), "ds0001 is a vocal lied with lyrics");
+        assert!(!sc.dynamics.is_empty(), "ds0001 has dynamics");
+        assert!(!sc.hairpins.is_empty(), "ds0001 has hairpins");
     }
 }
