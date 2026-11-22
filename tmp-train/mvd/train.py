@@ -840,8 +840,14 @@ def filter_hybrid_pairs(pairs, hybrid_index=None, allow_on_the_fly=False):
     dc = dd = 0
     for p in pairs:
         has_file = compact_sidecar.resolve_sidecar_path(p[0]) is not None
-        has_otf = (allow_on_the_fly and hybrid_index is not None
-                   and Path(p[0]).name in hybrid_index)
+        has_otf = False
+        if allow_on_the_fly and hybrid_index is not None:
+            row = hybrid_index.get(Path(p[0]).name)
+            if isinstance(row, dict):
+                tbl = row.get('table')
+                staves = tbl.get('staves') if isinstance(tbl, dict) else None
+                n_s = len(staves) if isinstance(staves, list) else int(row.get('S', 0) or 0)
+                has_otf = (1 <= n_s <= 4)
         if has_file or has_otf:
             kept.append(p)
         elif '_d' in Path(p[0]).stem.rsplit('-', 1)[-1]:
