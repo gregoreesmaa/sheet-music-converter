@@ -429,6 +429,82 @@ def crop_box_for_system(chunk, space, glyphs, ty1, ty2, cap_up, cap_dn, img_w, i
     return (x1, y1, x2, y2)
 
 
+SPLIT_TARGET = 448  # chunk token budget (hard gate stays MAX_TOKENS)
+CUT_MARGIN_PX = 8.0
+BAR_INK = 140       # pixel darker than this counts as ink
+BAR_INK_FRAC = 0.5  # min ink fraction in the best cut column
+
+
+def plan_measure_chunks(measures, per_measure_tokens, target=SPLIT_TARGET,
+                        hard_max=MAX_TOKENS):
+    """Greedy measure ranges partitioning token load (bar-anchored split).
+
+    Accumulates measures until adding the next would exceed ``target``
+    (non-empty chunks); boundaries always fall on barlines. A single
+    measure over ``hard_max`` is unsplittable and returns None.
+    """
+    chunks, cur, cur_n = [], [], 0
+    for m, n in zip(measures, per_measure_tokens):
+        if n > hard_max:
+            return None
+        if cur and cur_n + n > target:
+            chunks.append(cur)
+            cur, cur_n = [], 0
+        cur.append(m)
+        cur_n += n
+    if cur:
+        chunks.append(cur)
+    return [(c[0], c[-1]) for c in chunks]
+
+
+def _bar_candidates(glyphs, x1, x2, y_top, y_bot, tol=2.0):
+    """BarLine glyphs spanning the full staff height, x-sorted."""
+    out = []
+    for g in glyphs or []:
+        if g.get('class', g.get('cls', '?')) != 'BarLine':
+            continue
+        bx1, by1, bx2, by2 = g['bbox']
+        cx = (bx1 + bx2) / 2
+        if x1 <= cx <= x2 and by1 <= y_top + tol and by2 >= y_bot - tol:
+            out.append(g)
+    return sorted(out, key=lambda g: (g['bbox'][0] + g['bbox'][2]) / 2)
+
+
+def full_height_bar_xs(glyphs, x1, x2, y_top, y_bot, tol=2.0):
+    """Center-x of BarLine glyphs spanning the full staff height."""
+    return [(g['bbox'][0] + g['bbox'][2]) / 2
+            for g in _bar_candidates(glyphs, x1, x2, y_top, y_bot, tol)]
+
+
+def choose_cut_x(target_x, bar_xs, lo_x, hi_x, margin=CUT_MARGIN_PX):
+    """Nearest candidate barline x to target inside the margins."""
+    cands = [x for x in bar_xs if lo_x + margin <= x <= hi_x - margin]
+    if not cands:
+        return None
+    return min(cands, key=lambda v: abs(v - target_x))
+
+
+def cut_has_barline(px, x, gy1, gy2, dark=BAR_INK, need=BAR_INK_FRAC):
+    """True if image column x shows ink over the glyph's y-range.
+
+    ``px`` is a 2D row-major pixel array (e.g. numpy uint8 gray).
+    Guards bar-anchored cuts against off-measure barlines: the cut must
+    sit on printed staff-spanning ink, not empty paper.
+    """
+    import numpy as np
+    a = np.asarray(px)
+    h, w = a.shape[:2]
+    xi = int(round(x))
+    if xi < 1 or xi + 1 >= w:
+        return False
+    y1, y2 = max(0, int(round(gy1))), min(h, int(round(gy2)))
+    if y2 - y1 < 4:
+        return False
+    col = a[y1:y2, max(0, xi - 1):min(w, xi + 2)]
+    fracs = [(col[:, k] < dark).mean() for k in range(col.shape[1])]
+    return bool(max(fracs) >= need)
+
+
 def load_symbox_glyphs(box_path, img_w, img_h):
     """Return symbox glyphs as {'bbox': [x1,y1,x2,y2], 'class': ...} in PNG px."""
     with open(box_path) as f:
@@ -463,10 +539,131 @@ def _log_emit_fail(out_dir, sys_stem, reason):
         pass
 
 
+def _bekern_and_decode(span_lo, span_hi, stem, txt_path, xml_path):
+    """Run bekern --measures + token read + bekern-decode gate.
+
+    Returns (n_tokens, None) on success or (None, reason) on any gate.
+    """
+    import subprocess
+    import tempfile
+    span_arg = '%d..%d' % (span_lo, span_hi)
+    r = subprocess.run([ASER, 'bekern', '--input', xml_path, '--measures', span_arg,
+                        '--out', os.path.dirname(txt_path), '--stem', stem],
+                       capture_output=True, text=True, cwd=REPO_ROOT)
+    if r.returncode != 0 or not os.path.exists(txt_path):
+        return None, 'bekern-Q:' + (r.stderr or r.stdout or '')[-120:]
+    with open(txt_path) as f:
+        tokens = f.read().split()
+    if not (MIN_TOKENS <= len(tokens) <= MAX_TOKENS):
+        return None, 'tokens-%d' % len(tokens)
+    with tempfile.TemporaryDirectory() as tmp:
+        r2 = subprocess.run([ASER, 'bekern-decode', '--input', txt_path,
+                             '--out', os.path.join(tmp, 'dec.json')],
+                            capture_output=True, text=True, cwd=REPO_ROOT)
+        if r2.returncode != 0:
+            return None, 'decode:' + (r2.stderr or r2.stdout or '')[-120:]
+    return len(tokens), None
+
+
+def emit_split_chunks(span, chunk, space, glyphs, ty1, ty2, cap_up, cap_dn,
+                      img_w, img_h, out_dir, png_path, x1, y1, x2, y2,
+                      sys_stem, xml_path):
+    """Split an over-long system into bar-anchored chunk strips.
+
+    Greedy token-budget chunking by measure, image cuts at visually
+    verified full-height barlines, per-chunk bekern+decode gates.
+    Returns the list of chunk token counts (partial successes kept;
+    each failure is logged loud) or None when nothing emitted.
+    """
+    from PIL import Image
+    import numpy as np
+    import tempfile
+    a, b = span['start_measure'], span['end_measure']
+    measures = list(range(a, b + 1))
+    per_m = []
+    with tempfile.TemporaryDirectory() as tmp:
+        for m in measures:
+            stem = '%s-m%d' % (sys_stem, m)
+            txt = os.path.join(tmp, stem + '-bekern.txt')
+            n, reason = _bekern_and_decode(m, m, stem, txt, xml_path)
+            if n is None:
+                _log_emit_fail(out_dir, sys_stem, 'split-measure-%d:%s' % (m, reason))
+                return None
+            per_m.append(n)
+    chunks = plan_measure_chunks(measures, per_m)
+    if chunks is None:
+        _log_emit_fail(out_dir, sys_stem,
+                       'unsplittable-single-measure-over-%d' % MAX_TOKENS)
+        return None
+    y_top = min(s['y1'] for s in chunk)
+    y_bot = max(s['y2'] for s in chunk)
+    cands = _bar_candidates(glyphs, x1, x2, y_top, y_bot)
+    if not cands and len(chunks) > 1:
+        _log_emit_fail(out_dir, sys_stem, 'split-no-barlines')
+        return None
+    total = sum(per_m)
+    cum = 0
+    idx_of = {m: i for i, m in enumerate(measures)}
+    cuts = [x1]
+    ok = True
+    for lo, hi in chunks[:-1]:
+        cum += sum(per_m[idx_of[m]] for m in range(lo, hi + 1))
+        target_x = x1 + (cum / total) * (x2 - x1)
+        ordered = sorted(cands, key=lambda g: abs(
+            (g['bbox'][0] + g['bbox'][2]) / 2 - target_x))
+        cut = None
+        with Image.open(png_path) as img:
+            gray = np.asarray(img.convert('L'))
+            for g in ordered:
+                cx = (g['bbox'][0] + g['bbox'][2]) / 2
+                if not (cuts[-1] + CUT_MARGIN_PX <= cx <= x2 - CUT_MARGIN_PX):
+                    continue
+                if cut_has_barline(gray, cx, g['bbox'][1], g['bbox'][3]):
+                    cut = cx
+                    break
+        if cut is None:
+            _log_emit_fail(out_dir, sys_stem,
+                           'split-no-verified-cut-after-%d' % hi)
+            ok = False
+            break
+        cuts.append(cut)
+    cuts.append(x2)
+    if not ok or any(cuts[i + 1] - cuts[i] < 32.0 for i in range(len(chunks))):
+        if ok:
+            _log_emit_fail(out_dir, sys_stem, 'split-chunk-too-narrow')
+        return None
+    counts = []
+    with Image.open(png_path) as img:
+        for k, (lo, hi) in enumerate(chunks):
+            cstem = '%sc%d' % (sys_stem, k)
+            cpath = os.path.join(out_dir, cstem + '.png')
+            tpath = os.path.join(out_dir, cstem + '-bekern.txt')
+            try:
+                img.crop((int(cuts[k]), int(y1), int(cuts[k + 1]), int(y2))).save(cpath)
+            except (OSError, ValueError) as e:
+                for p in (cpath, tpath):
+                    if os.path.exists(p):
+                        os.remove(p)
+                _log_emit_fail(out_dir, cstem, 'split-crop:%s:%s' % (type(e).__name__, str(e)[:80]))
+                continue
+            n, reason = _bekern_and_decode(lo, hi, cstem, tpath, xml_path)
+            if n is None:
+                for p in (cpath, tpath):
+                    if os.path.exists(p):
+                        os.remove(p)
+                _log_emit_fail(out_dir, cstem, 'split-' + reason)
+                continue
+            counts.append(n)
+    return counts or None
+
 def emit_system(score_stem, page, sys_idx, span, chunk, space, xml_path, img_w, img_h, out_dir, png_path,
                  glyphs=None, ty1=None, ty2=None, cap_up=None, cap_dn=None):
-    """Crop the system strip and emit its bekern target. Returns token count
-    or None when any gate (bekern error, decode error, token range) trips."""
+    """Crop the system strip and emit its bekern target.
+
+    Returns the list of emitted strip token counts (bar-anchored chunks
+    when the system exceeds MAX_TOKENS) or None when no strip survived.
+    Every failure is logged loud via emit_failures.jsonl.
+    """
     from PIL import Image
     sys_stem = '%s-%d-s%d' % (score_stem, page, sys_idx)
     if ty1 is None or ty2 is None:
@@ -490,23 +687,28 @@ def emit_system(score_stem, page, sys_idx, span, chunk, space, xml_path, img_w, 
     try:
         with Image.open(png_path) as img:
             img.crop((int(x1), int(y1), int(x2), int(y2))).save(crop_path)
-        span_arg = '%d..%d' % (span['start_measure'], span['end_measure'])
-        r = subprocess.run([ASER, 'bekern', '--input', xml_path, '--measures', span_arg,
-                            '--out', out_dir, '--stem', sys_stem],
-                           capture_output=True, text=True, cwd=REPO_ROOT)
-        if r.returncode != 0 or not os.path.exists(txt_path):
-            return fail('bekern-Q:' + (r.stderr or r.stdout or '')[-120:])
-        with open(txt_path) as f:
-            tokens = f.read().split()
-        if not (MIN_TOKENS <= len(tokens) <= MAX_TOKENS):
-            return fail('tokens-%d' % len(tokens))
-        with tempfile.TemporaryDirectory() as tmp:
-            r2 = subprocess.run([ASER, 'bekern-decode', '--input', txt_path,
-                                 '--out', os.path.join(tmp, 'dec.json')],
-                                capture_output=True, text=True, cwd=REPO_ROOT)
-            if r2.returncode != 0:
-                return fail('decode:' + (r2.stderr or r2.stdout or '')[-120:])
-        return len(tokens)
+        lo, hi = span['start_measure'], span['end_measure']
+        n, reason = _bekern_and_decode(lo, hi, sys_stem, txt_path, xml_path)
+        if n is not None:
+            return [n]
+        over = False
+        if reason.startswith('tokens-'):
+            try:
+                over = int(reason.split('-')[1]) > MAX_TOKENS
+            except ValueError:
+                over = False
+        if over:
+            for p in (crop_path, txt_path):
+                if os.path.exists(p):
+                    os.remove(p)
+            got = emit_split_chunks(span, chunk, space, glyphs, ty1, ty2,
+                                    cap_up, cap_dn, img_w, img_h, out_dir,
+                                    png_path, x1, y1, x2, y2, sys_stem,
+                                    xml_path)
+            if got:
+                return got
+            return fail('split-failed')
+        return fail(reason)
     except (OSError, ValueError, Image.DecompressionBombError) as e:
         return fail('%s:%s' % (type(e).__name__, str(e)[:120]))
 
@@ -662,10 +864,9 @@ def main():
     with concurrent.futures.ThreadPoolExecutor(max_workers=8) as ex:
         futs = {ex.submit(emit_system, *j): j for j in all_jobs}
         for fut in concurrent.futures.as_completed(futs):
-            n = fut.result()
-            if n is not None:
-                ok_systems += 1
-                token_counts.append(n)
+            ns = fut.result() or []
+            ok_systems += len(ns)
+            token_counts.extend(ns)
     print('clean systems emitted: %d/%d (bekern+decode+token gates)' % (ok_systems, len(all_jobs)), flush=True)
 
     print('degrading %d clean crops x3 (release photo-degrade, jpeg, max-width %d)...' %

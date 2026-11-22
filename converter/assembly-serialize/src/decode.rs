@@ -28,6 +28,7 @@ fn written_dur(token: &str) -> Option<f64> {
         "16th" => Some(0.25),
         "32nd" => Some(0.125),
         "64th" => Some(0.0625),
+        "128th" => Some(0.03125),
         _ => None,
     }
 }

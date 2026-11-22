@@ -21,7 +21,8 @@ import data  # noqa: E402
 _T = data.TOKEN_TO_ID
 
 DURATIONS = frozenset(
-    ['whole', 'half', 'quarter', 'eighth', '16th', '32nd', '64th', 'breve'])
+    ['whole', 'half', 'quarter', 'eighth', '16th', '32nd', '64th',
+     '128th', 'breve'])
 STEPS = frozenset(['A', 'B', 'C', 'D', 'E', 'F', 'G'])
 OCTAVES = frozenset([str(n) for n in range(9)])
 ALTERS = frozenset(['a-2', 'a-1', 'a1', 'a2'])
@@ -50,7 +51,8 @@ BAR_LIKES = frozenset([BAR]) | BAR_RIGHT
 # written_dur) plus the bar-closure epsilon for T2.3 strict duration
 # books (fp slack for tuplet/dot sums like 3 x (1/2 x 2/3)).
 _WRITTEN = {'breve': 8.0, 'whole': 4.0, 'half': 2.0, 'quarter': 1.0,
-            'eighth': 0.5, '16th': 0.25, '32nd': 0.125, '64th': 0.0625}
+            'eighth': 0.5, '16th': 0.25, '32nd': 0.125, '64th': 0.0625,
+            '128th': 0.03125}
 _BAR_EPS = 1e-6
 
 

@@ -451,6 +451,7 @@ fn grace_beats(note_type: &Option<String>) -> f64 {
         Some("16th") => 0.25,
         Some("32nd") => 0.125,
         Some("64th") => 0.0625,
+        Some("128th") => 0.03125,
         _ => 0.5,
     }
 }

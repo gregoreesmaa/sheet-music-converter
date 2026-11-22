@@ -194,10 +194,25 @@ assert all(
         + _VOICES + _SQ_ADD + _BEKERNPLUS
     ) for t in _T32_ADD
 ), "T3.2 add must be append-only (id stability)"
+# Leland cull recovery (2026-11-22, 308 pages failed on 128th notes):
+# the 128th duration TYPE. Lives AFTER _T32_ADD (same precedent: new
+# rows at the end, pre-existing ids stay put, ckpt prefix rows stay
+# byte-identical through load_weights_compat vocab-expand). The type
+# is spelled out here, NOT appended to _DURATIONS, so the mid-VOCAB
+# runs do not shift and prefix byte-identity holds.
+_LELAND_ADD = ["128th"]
+assert all(
+    t not in (
+        _STEPS + _OCTAVES + _DURATIONS + _MARKS + _ALTERS + _SYMBOLS
+        + _CLEFS + _KEYS + _TIMES + _TUPLETS + _BAR_REST + _BREVE + _CHORD
+        + _VOICES + _SQ_ADD + _BEKERNPLUS + _T32_ADD
+    ) for t in _LELAND_ADD
+), "leland add must be append-only (id stability)"
+
 VOCAB: List[str] = (
     _STEPS + _OCTAVES + _DURATIONS + _MARKS + _ALTERS + _SYMBOLS
     + _CLEFS + _KEYS + _TIMES + _TUPLETS + _BAR_REST + _BREVE + _CHORD
-    + _VOICES + _SQ_ADD + _BEKERNPLUS + _T32_ADD
+    + _VOICES + _SQ_ADD + _BEKERNPLUS + _T32_ADD + _LELAND_ADD
 )
 TOKEN_TO_ID: Dict[str, int] = {t: i for i, t in enumerate(VOCAB)}
 
@@ -467,3 +482,4 @@ def load_split(
             yield item
 
     return _iter()
+

@@ -199,18 +199,25 @@ class VocabPlusTest(unittest.TestCase):
 
     PRE = 133  # len(VOCAB) before the T3.1 bekern+ append
     POST_BEKERNPLUS = 156  # len(VOCAB) before the T3.2 t32-corpus append
+    POST_T32 = 175  # len(VOCAB) before the leland 128th append
 
     def test_size(self):
         self.assertEqual(len(data._BEKERNPLUS), 23)
         self.assertEqual(len(data._T32_ADD), 19)
-        self.assertEqual(len(data.VOCAB), self.POST_BEKERNPLUS + 19)
-        self.assertEqual(len(data.VOCAB), 175)
+        self.assertEqual(len(data._LELAND_ADD), 1)
+        self.assertEqual(len(data.VOCAB), self.POST_T32 + 1)
+        self.assertEqual(len(data.VOCAB), 176)
 
     def test_append_only_id_stability(self):
-        self.assertEqual(list(data.VOCAB[-len(data._T32_ADD):]),
+        self.assertEqual(list(data.VOCAB[-len(data._LELAND_ADD):]),
+                         list(data._LELAND_ADD))
+        self.assertEqual(list(data.VOCAB[-(len(data._T32_ADD)
+                                           + len(data._LELAND_ADD)):-len(data._LELAND_ADD)]),
                          list(data._T32_ADD))
         self.assertEqual(list(data.VOCAB[-(len(data._BEKERNPLUS)
-                                           + len(data._T32_ADD)):-len(data._T32_ADD)]),
+                                           + len(data._T32_ADD)
+                                           + len(data._LELAND_ADD)):-(len(data._T32_ADD)
+                                           + len(data._LELAND_ADD))]),
                          list(data._BEKERNPLUS))
         self.assertEqual(len(set(data.VOCAB)), len(data.VOCAB))
         for old in ("quarter", "C", "4", "rest", "bar", "tie-start",
@@ -242,6 +249,19 @@ class VocabPlusTest(unittest.TestCase):
                     "tuplet-start-3-2", "bar-rest", "breve", "chord",
                     "grace", "slur-start", "time-1-16"):
             self.assertLess(data.TOKEN_TO_ID[old], self.POST_BEKERNPLUS, old)
+
+    def test_leland_tokens_encode_decode(self):
+        for tok in data._LELAND_ADD:
+            self.assertEqual(data.decode(data.encode([tok])), [tok])
+        self.assertEqual(len(data._LELAND_ADD), 1)
+        self.assertIn("128th", data.TOKEN_TO_ID)
+        # prefix byte-identity: first 175 ids predate the leland append
+        for old in ("quarter", "C", "4", "rest", "bar", "tie-start",
+                    "clef-G-2", "key+0", "time-4-4", "voice-1",
+                    "tuplet-start-3-2", "bar-rest", "breve", "chord",
+                    "grace", "slur-start", "time-1-16", "time-9-4",
+                    "tuplet-start-11-12"):
+            self.assertLess(data.TOKEN_TO_ID[old], self.POST_T32, old)
 
     def test_new_tokens_unknown_to_old_sequences(self):
         with self.assertRaises(ValueError):

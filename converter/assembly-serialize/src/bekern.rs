@@ -48,6 +48,8 @@ pub const DURATION_SNAP_BEATS: f64 = 0.005;
 /// genuinely un-notatable values) is `None`.
 pub fn duration_token(dur_beats: f64) -> Option<(&'static str, u8)> {
     const TABLE: &[(&str, f64, u8)] = &[
+        ("128th", 0.03125, 0),
+        ("64th", 0.09375, 1),
         ("64th", 0.0625, 0),
         ("32nd", 0.125, 0),
         ("16th", 0.25, 0),
@@ -107,7 +109,7 @@ const GAP_MIN_BEATS: f64 = 0.0015;
 /// largest-first, same table as [`duration_token`]). Gaps spanning
 /// several beats need several rests. A leftover at or below a quantum
 /// is rounding slop (quantum error amplifies under nested scales),
-/// not real time, and is swallowed; anything larger below a 64th is
+/// not real time, and is swallowed; anything larger below a 128th is
 /// un-notatable and fails loudly.
 ///
 /// `resid` carries the residual-dust bound when the emitting voice sits
@@ -148,7 +150,9 @@ fn emit_rest(
         ("32nd", 0.21875, 2),
         ("32nd", 0.1875, 1),
         ("32nd", 0.125, 0),
+        ("64th", 0.09375, 1),
         ("64th", 0.0625, 0),
+        ("128th", 0.03125, 0),
     ];
     // Atomic: callers emit a wrapper bracket for the whole gap when
     // this fails, so a partial prefix here would double-fill decode's
@@ -170,9 +174,9 @@ fn emit_rest(
         // a (3,2) wrapper). Decoded timing shifts stay within one
         // gap-space quantum either way.
         let Some(&(typ, val, dots)) = UNITS.iter().find(|(_, v, _)| *v <= rem + tol) else {
-            // Greedy is stuck with a sub-64th remainder (failure implies
-            // `rem < 64th - tol`: anything larger would have matched the
-            // 64th row). Inside a real tuplet span this is quantum dust
+            // Greedy is stuck with a sub-128th remainder (failure implies
+            // `rem < 128th - tol`: anything larger would have matched the
+            // 128th row). Inside a real tuplet span this is quantum dust
             // amplified by the nesting product, so snap it to the grid;
             // in straight time (or past the dust bound) stay loud.
             const SIXTY_FOURTH: f64 = 0.0625;
@@ -935,6 +939,21 @@ mod tests {
     }
 
     #[test]
+    fn duration_table_covers_128th_and_dotted_64th() {
+        // Leland cull recovery (2026-11-22): 308 pages failed on 128th
+        // notes (0.03125, below the 64th table floor) and 8 on dotted
+        // 64ths (0.09375, the one missing dotted row).
+        assert_eq!(duration_token(0.03125), Some(("128th", 0)));
+        assert_eq!(duration_token(0.09375), Some(("64th", 1)));
+        // Snap edges: within tolerance snaps, past it fails closed.
+        assert_eq!(duration_token(0.03125 + 0.004), Some(("128th", 0)));
+        assert_eq!(duration_token(0.03125 + 0.006), None);
+        // Neighbors unchanged: 64th still wins its own cell.
+        assert_eq!(duration_token(0.0625), Some(("64th", 0)));
+        assert_eq!(duration_token(0.125), Some(("32nd", 0)));
+    }
+
+    #[test]
     fn duration_token_snaps_tick_quantized_triplets() {
         // suite31 tick-quantized triplet 16ths (divisions 10080):
         // cpebach-h186 m3 + weber-concertino m18 (1683 ticks),
@@ -1488,6 +1507,24 @@ mod tests {
         let err = emit_rest(&mut out3, 0.166, 3, 0.0015, Some(4.0 * 0.0015)).unwrap_err();
         assert!(err.contains("untypeable rest gap"), "got: {err}");
         assert!(out3.is_empty(), "failed emits stay atomic");
+    }
+
+    #[test]
+    fn rest_tiler_covers_128th_and_dotted_64th() {
+        // Same Leland recovery as duration_token: exact 128th and
+        // dotted-64th gaps tile instead of failing loudly.
+        use super::emit_rest;
+        let mut out = Vec::new();
+        emit_rest(&mut out, 0.03125, 7, 0.0015, None).unwrap();
+        assert_eq!(out, toks(&["rest", "128th"]));
+        let mut out = Vec::new();
+        emit_rest(&mut out, 0.09375, 7, 0.0015, None).unwrap();
+        assert_eq!(out, toks(&["rest", "64th", "dot"]));
+        // Off-grid remainder still fails closed (no partial fill).
+        let mut out = Vec::new();
+        let err = emit_rest(&mut out, 0.05, 7, 0.0015, None).unwrap_err();
+        assert!(err.contains("untypeable rest gap"), "got: {err}");
+        assert!(out.is_empty(), "failed emits stay atomic");
     }
 
     // Triplet whose final note is a two-tone chord (stop marker on the

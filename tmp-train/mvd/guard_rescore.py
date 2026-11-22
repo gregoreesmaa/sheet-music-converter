@@ -61,7 +61,7 @@ EHARNESS = (REPO / 'converter/eval-harness/target/release'
             / 'eval-harness.exe')
 
 DURS = frozenset(['whole', 'half', 'quarter', 'eighth', '16th', '32nd',
-                  '64th', 'breve'])
+                  '64th', '128th', 'breve'])
 ARTICS = frozenset(['stacc', 'accent', 'tenuto'])
 
 __all__ = [

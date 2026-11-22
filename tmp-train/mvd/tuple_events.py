@@ -9,7 +9,8 @@ round-trip is byte-exact on decode-validated data. Anything outside the
 STEP_IDX = {'C': 0, 'D': 1, 'E': 2, 'F': 3, 'G': 4, 'A': 5, 'B': 6}
 NO_PITCH = 63
 
-DURS = {'whole', 'half', 'quarter', 'eighth', '16th', '32nd', '64th', 'breve'}
+DURS = {'whole', 'half', 'quarter', 'eighth', '16th', '32nd', '64th',
+        '128th', 'breve'}
 ALTERS = {'a-2', 'a-1', 'a1', 'a2'}
 ARTICS = {'stacc', 'accent', 'tenuto', 'fermata'}
 DYNS = {'dyn-pp', 'dyn-p', 'dyn-mp', 'dyn-mf', 'dyn-f', 'dyn-ff', 'dyn-sfz'}

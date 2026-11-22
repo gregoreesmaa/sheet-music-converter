@@ -71,7 +71,7 @@ def test_tie_chain():
 def test_rest_shape():
     allow, eos_ok = grammar.allowed_next([_T['rest']])
     assert allow == ids('whole', 'half', 'quarter', 'eighth', '16th',
-                        '32nd', '64th', 'breve'), allow
+                        '32nd', '64th', '128th', 'breve'), allow
     assert not eos_ok
     allow, eos_ok = grammar.allowed_next([_T['rest'], _T['quarter']])
     assert _T['dot'] in allow and _T['bar'] in allow
@@ -615,7 +615,7 @@ class TestFullBarRestMasking(unittest.TestCase):
         allow, _ = st.allowed()
         durs = {_T[d] for d in
                 ('whole', 'half', 'quarter', 'eighth', '16th', '32nd',
-                 '64th', 'breve')}
+                 '64th', '128th', 'breve')}
         self.assertFalse(allow & durs)
         st2 = self._walk('clef-G-2 key+0 time-4-4 quarter C 4 quarter D 4 '
                          'quarter E 4 quarter F 4 rest', False)
