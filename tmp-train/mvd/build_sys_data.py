@@ -476,6 +476,56 @@ def full_height_bar_xs(glyphs, x1, x2, y_top, y_bot, tol=2.0):
             for g in _bar_candidates(glyphs, x1, x2, y_top, y_bot, tol)]
 
 
+BAR_COL_X_TOL = 4.0
+BAR_COL_COVER = 0.7
+
+
+def bar_column_xs(glyphs, x1, x2, y_top, y_bot, tol=2.0,
+                  x_tol=BAR_COL_X_TOL, cover=BAR_COL_COVER):
+    """Center-x of barline COLUMNS: same-x BarLines spanning the system.
+
+    Large-ensemble engraving breaks barlines per staff (or per group), so no
+    single glyph spans a 5-10 staff system. A cluster of BarLine glyphs at
+    (nearly) the same center-x qualifies as a column anchor when its merged
+    y-union starts within ``tol`` of ``y_top``, ends within ``tol`` of
+    ``y_bot``, and covers at least ``cover`` of the span.
+
+    Returns [(cx, seg_y1, seg_y2)]: mean cluster center-x plus the tallest
+    merged y-segment (the ink-check span for the cut).
+    """
+    bars = [g for g in (glyphs or [])
+            if g.get('class', g.get('cls', '?')) == 'BarLine']
+    bars = [g for g in bars
+            if x1 <= (g['bbox'][0] + g['bbox'][2]) / 2 <= x2]
+    bars.sort(key=lambda g: (g['bbox'][0] + g['bbox'][2]) / 2)
+    clusters = []
+    for g in bars:
+        cx = (g['bbox'][0] + g['bbox'][2]) / 2
+        if clusters and abs(cx - clusters[-1][0]) <= x_tol:
+            clusters[-1][1].append(g)
+        else:
+            clusters.append([cx, [g]])
+    out = []
+    for _, members in clusters:
+        segs = sorted((g['bbox'][1], g['bbox'][3]) for g in members)
+        merged = []
+        for a, b in segs:
+            if merged and a <= merged[-1][1] + tol:
+                merged[-1][1] = max(merged[-1][1], b)
+            else:
+                merged.append([a, b])
+        if merged[0][0] > y_top + tol or merged[-1][1] < y_bot - tol:
+            continue
+        covered = sum(min(b, y_bot) - max(a, y_top) for a, b in merged)
+        if covered < cover * (y_bot - y_top):
+            continue
+        cx = sum((g['bbox'][0] + g['bbox'][2]) / 2
+                 for g in members) / len(members)
+        tall = max(merged, key=lambda s: s[1] - s[0])
+        out.append((cx, tall[0], tall[1]))
+    return sorted(out)
+
+
 def choose_cut_x(target_x, bar_xs, lo_x, hi_x, margin=CUT_MARGIN_PX):
     """Nearest candidate barline x to target inside the margins."""
     cands = [x for x in bar_xs if lo_x + margin <= x <= hi_x - margin]
@@ -598,6 +648,13 @@ def emit_split_chunks(span, chunk, space, glyphs, ty1, ty2, cap_up, cap_dn,
     y_top = min(s['y1'] for s in chunk)
     y_bot = max(s['y2'] for s in chunk)
     cands = _bar_candidates(glyphs, x1, x2, y_top, y_bot)
+    if not cands and len(chunks) > 1:
+        # Fallback for large-ensemble engraving (per-staff/per-group
+        # barlines): column anchors carry the same cut contract, with the
+        # ink check running over the column's tallest segment.
+        for cx, sy1, sy2 in bar_column_xs(glyphs, x1, x2, y_top, y_bot):
+            cands.append({'bbox': [cx - 2.0, sy1, cx + 2.0, sy2],
+                          'class': 'BarLine'})
     if not cands and len(chunks) > 1:
         _log_emit_fail(out_dir, sys_stem, 'split-no-barlines')
         return None

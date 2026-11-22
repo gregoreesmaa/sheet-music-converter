@@ -86,5 +86,46 @@ class TestFullHeightBarXs(unittest.TestCase):
             [102.0])
 
 
+def _staff_barlines(n_staves, x, top=0.0, staff_h=40.0, gap=15.0, w=4.0):
+    """One per-staff BarLine glyph per staff (broken between staves)."""
+    glyphs = []
+    for s in range(n_staves):
+        y1 = top + s * (staff_h + gap)
+        glyphs.append({'bbox': [x, y1, x + w, y1 + staff_h],
+                       'class': 'BarLine'})
+    return glyphs
+
+
+class TestBarColumns(unittest.TestCase):
+    def test_per_staff_column_found(self):
+        # 8 staves, per-staff barlines at the same x: column anchors the cut
+        glyphs = _staff_barlines(8, 300.0)
+        y_top, y_bot = 0.0, 8 * 40.0 + 7 * 15.0
+        cols = B.bar_column_xs(glyphs, 0.0, 1000.0, y_top, y_bot)
+        self.assertEqual(len(cols), 1)
+        self.assertAlmostEqual(cols[0][0], 302.0)
+
+    def test_truly_unbarred_stays_empty(self):
+        cols = B.bar_column_xs([], 0.0, 1000.0, 0.0, 500.0)
+        self.assertEqual(cols, [])
+        glyphs = [{'bbox': [300.0, 0.0, 304.0, 40.0], 'class': 'NoteBlack'}]
+        self.assertEqual(
+            B.bar_column_xs(glyphs, 0.0, 1000.0, 0.0, 500.0), [])
+
+    def test_half_covered_column_rejected(self):
+        # barlines on only 3 of 8 staves: coverage 0.375 < 0.7 floor
+        glyphs = _staff_barlines(8, 300.0)[:3]
+        y_top, y_bot = 0.0, 8 * 40.0 + 7 * 15.0
+        self.assertEqual(
+            B.bar_column_xs(glyphs, 0.0, 1000.0, y_top, y_bot), [])
+
+    def test_unanchored_ends_rejected(self):
+        # full middle coverage but top/bottom staves lack barlines
+        glyphs = _staff_barlines(8, 300.0)[1:7]
+        y_top, y_bot = 0.0, 8 * 40.0 + 7 * 15.0
+        self.assertEqual(
+            B.bar_column_xs(glyphs, 0.0, 1000.0, y_top, y_bot), [])
+
+
 if __name__ == '__main__':
     unittest.main()
