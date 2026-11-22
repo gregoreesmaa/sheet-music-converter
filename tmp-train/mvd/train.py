@@ -138,7 +138,7 @@ META_KEYS = ('vocab', 'pages', 'height', 'lr', 'seed', 'exclude',
              'extra_chans', 'hybrid_cache', 'heat_pt', 'stride',
              'aux_weight', 'aux_every', 'heat_dropout',
              'coord_weight', 'coord_every', 'simshots',
-             'epoch_aug_p', 'epoch_aug_clean_p', 'epoch_redraw_dir',
+             'epoch_aug_p', 'epoch_aug_clean_p', 'epoch_aug_geom', 'epoch_redraw_dir',
              'bf16', 'channels_last', 'width_bucket', 'prefetch')
 
 # Values new flags had implicitly before they existed. An old
@@ -153,6 +153,7 @@ LEGACY_DEFAULTS = {
     'grad_checkpoint': False,
     'epoch_aug_p': 0.0,
     'epoch_aug_clean_p': 0.0,
+    'epoch_aug_geom': 0.0,
     'epoch_redraw_dir': None,
     'bf16': False,
     'channels_last': False,
@@ -174,7 +175,7 @@ RESUME_KEYS = ('vocab', 'pages', 'height', 'lr', 'seed', 'exclude',
                'mwer_weight', 'mwer_beams', 'mwer_every',
                'mwer_maxlen', 'action_weight', 'action_every',
                'specaug_p', 'specaug_slope', 'handink', 'simshots',
-               'epoch_aug_p', 'epoch_aug_clean_p', 'epoch_redraw_dir',
+               'epoch_aug_p', 'epoch_aug_clean_p', 'epoch_aug_geom', 'epoch_redraw_dir',
                'bf16', 'channels_last', 'width_bucket', 'prefetch')
 
 _LOCK_HELD = []
@@ -400,6 +401,7 @@ def build_meta(args, pairs):
         'simshots': getattr(args, 'simshots', False),
         'epoch_aug_p': getattr(args, 'epoch_aug_p', 0.0),
         'epoch_aug_clean_p': getattr(args, 'epoch_aug_clean_p', 0.0),
+        'epoch_aug_geom': getattr(args, 'epoch_aug_geom', 0.0),
         'epoch_redraw_dir': getattr(args, 'epoch_redraw_dir', None),
         'bf16': getattr(args, 'bf16', False),
         'channels_last': getattr(args, 'channels_last', False),
@@ -1537,17 +1539,18 @@ def main():
                     help='HeatNet .pt checkpoint for --hybrid-cache '
                          '(CUDA when available; loaded once, eval mode). '
                          'Recorded in meta.json and enforced on --resume.')
-    ap.add_argument('--epoch-aug-p', type=float, default=0.8,
-                    help='per-epoch deterministic physical+3D-geom aug '
-                         'probability on degraded strips (default 0.8; pass '
-                         '0.0 to disable). Fresh draw each epoch; preserves '
-                         'clean anchors. Recorded in meta.json and enforced '
-                         'on --resume.')
-    ap.add_argument('--epoch-aug-clean-p', type=float, default=0.0,
-                    help='per-epoch photometric/optics aug probability on '
-                         'clean .png strips (default 0.0 preserves the '
-                         '20-30%% clean anchor floor). Recorded in meta.json '
-                         'and enforced on --resume.')
+    ap.add_argument('--epoch-aug-p', type=float, default=0.0,
+                    help='per-epoch deterministic physical aug probability on '
+                         'already-degraded _d* strips (default 0.0 to avoid '
+                         'double-degrading _d* JPEGs).')
+    ap.add_argument('--epoch-aug-clean-p', type=float, default=0.75,
+                    help='per-epoch physical+geom aug probability on clean '
+                         '.png strips (default 0.75: keeps 25%% clean anchor '
+                         'floor, turns 75%% into fresh photo draws each epoch).')
+    ap.add_argument('--epoch-aug-geom', type=float, default=0.15,
+                    help='3D geometric warp strength in epoch_aug (default '
+                         '0.15 = gentle +/-1-2 px spline-jitter preserving '
+                         'canonical staff alignment; 0.0 = photometric only).')
     ap.add_argument('--epoch-redraw-dir', default=None,
                     help='optional root holding ep<E>/ fresh photo-degrade '
                          'redraws; substitutes degraded strips per epoch '
@@ -1589,11 +1592,12 @@ def main():
         hybrid_index = load_hybrid_index(args.hybrid_cache)
         print('hybrid index: %d validated strips in %s'
               % (len(hybrid_index), args.hybrid_cache))
-        pairs, drop_clean, drop_deg = filter_hybrid_pairs(pairs)
+        pairs, drop_clean, drop_deg = filter_hybrid_pairs(
+            pairs, hybrid_index=hybrid_index, allow_on_the_fly=True)
         print('hybrid filter: kept %d pairs (dropped clean=%d '
-              'degraded=%d without sidecars)'
+              'degraded=%d without sidecars/tables)'
               % (len(pairs), drop_clean, drop_deg))
-        assert pairs, 'no training pairs with sidecars selected'
+        assert pairs, 'no training pairs with sidecars or tables selected'
     if args.aux_weight > 0 and not args.hybrid_cache:
         sys.exit('refusing: --aux-weight needs --hybrid-cache (aux '
                  'targets are the hybrid-extra channels)')
@@ -1762,7 +1766,8 @@ def main():
     def _collate_step(_st, _ep, batch):
         if heat_net is None:
             return collate(batch, args.height, args.stride)
-        return collate_hybrid(batch, args.height, args.stride)
+        return collate_hybrid(batch, args.height, args.stride,
+                              hybrid_index=hybrid_index)
 
     non_block = (device == 'cuda' and args.prefetch > 0)
     if args.prefetch > 0:
@@ -1789,7 +1794,8 @@ def main():
             if args.epoch_aug_p > 0 or args.epoch_aug_clean_p > 0:
                 imgs, _ = epoch_aug.augment_standardized_batch(
                     imgs, batch, args.seed, epoch,
-                    aug_p=args.epoch_aug_p, clean_p=args.epoch_aug_clean_p)
+                    aug_p=args.epoch_aug_p, clean_p=args.epoch_aug_clean_p,
+                    geom_strength=args.epoch_aug_geom)
         else:
             # Hybrid: rectified RGB + staff from sidecars, heat from one
             # batched fp32 HeatNet forward OUTSIDE autocast (probs() is
@@ -1813,7 +1819,8 @@ def main():
                 rgb_d, gray_d, staff_d = epoch_aug.augment_standardized_batch(
                     rgb_d, batch, args.seed, epoch,
                     aug_p=args.epoch_aug_p, clean_p=args.epoch_aug_clean_p,
-                    grayb=gray_d, staffb=staff_d)
+                    grayb=gray_d, staffb=staff_d,
+                    geom_strength=args.epoch_aug_geom)
             imgs = assemble_hybrid_batch(
                 heat_net, rgb_d, gray_d, staff_d)
             # S13b: aux targets are the UNDROPPED extras (denoising:
