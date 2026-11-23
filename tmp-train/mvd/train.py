@@ -309,11 +309,13 @@ MAINTENANCE_EVERY = 500
 
 # S13 4x8 VRAM wall: rectification can stretch an ordinary strip to
 # ~5760 px (observed pole, train step 3860 — 5 kills). Typical
-# rectified strips are ~1200-2300 px; beyond this cap the aux+coord
-# triple forward cannot fit 16 GB. Skips are deterministic (same
-# pairs -> same skips), so the fixed step->batch map stays
-# resume-exact (same precedent as the old 8000 sidecar-cap guard).
-BATCH_WIDTH_CAP = 4096
+# rectified strips are ~1200-2600 px; at B=4 with width-bucketing,
+# a W=3664 batch (step 1313) spills 16 GB VRAM into Windows WDDM and
+# triggers a TDR driver reset ("CUDA driver error: device not ready").
+# Cap at 3072 (skips only ~0.16% outlier strips). Skips are
+# deterministic (same pairs -> same skips), so the fixed step->batch
+# map stays resume-exact.
+BATCH_WIDTH_CAP = 3072
 
 
 def batch_too_wide(width):
