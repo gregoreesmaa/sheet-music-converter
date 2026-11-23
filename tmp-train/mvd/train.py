@@ -976,9 +976,11 @@ def collate_hybrid(batch, height, stride='8x16', hybrid_index=None):
     return rgb, encode_targets(batch), key_mask, gray, staff
 
 
-def hybrid_model_input(heat_net, pair, height, device, stride='8x16'):
+def hybrid_model_input(heat_net, pair, height, device, stride='8x16',
+                       hybrid_index=None):
     """Single-pair ``[1, 11, H, W]`` model input for eval/probes (T2.4)."""
-    rgb, _, _, gray, staff = collate_hybrid([pair], height, stride)
+    rgb, _, _, gray, staff = collate_hybrid([pair], height, stride,
+                                            hybrid_index=hybrid_index)
     return assemble_hybrid_batch(heat_net, rgb.to(device),
                                  gray.to(device), staff.to(device))
 
@@ -2072,14 +2074,15 @@ def main():
                         args.height).unsqueeze(0).to(device))
                 else:
                     ergb, etgt, _, egray, erstaff = collate_hybrid(
-                        [pairs[0]], args.height, args.stride)
+                        [pairs[0]], args.height, args.stride,
+                        hybrid_index=hybrid_index)
                     eimgs = assemble_hybrid_batch(
                         heat_net, ergb.to(device), egray.to(device),
                         erstaff.to(device))
                     m0 = net.encode(eimgs)
                     m1 = net.encode(hybrid_model_input(
                         heat_net, pairs[1 % len(pairs)], args.height,
-                        device, args.stride))
+                        device, args.stride, hybrid_index=hybrid_index))
                 memd = (m0.mean(dim=1).reshape(-1)
                         - m1.mean(dim=1).reshape(-1)).norm().item()
                 hyp = net.greedy(eimgs, max_len=etgt.shape[1] + 16)
