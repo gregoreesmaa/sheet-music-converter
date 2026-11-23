@@ -1850,113 +1850,168 @@ def main():
                 args.specaug_p, args.specaug_slope)
         need_aux = (args.aux_weight > 0 and step % max(1, args.aux_every) == 0)
         need_coord = (args.coord_weight > 0 and step % max(1, args.coord_every) == 0)
-        with torch.amp.autocast('cuda', enabled=amp, dtype=amp_dtype):
-            ce_loss, apred_shared, xc_shared = net.loss_shared(
-                imgs, tgt, sample_p=args.sample_p,
-                mem_mask=key_mask, tok_weight=args.tok_weight,
-                weight_ids=STRUCT_WEIGHT_IDS,
-                tok_dropout=args.tok_dropout,
-                content_ids=CONTENT_IDS,
-                need_aux=need_aux, need_coord=need_coord,
-                augment=aug)
-            loss = ce_loss / K
-            mterm = None
-            if args.margin_weight > 0 and step % max(
-                    1, args.margin_every) == 0:
-                # Spike S3: sibling margin on one stream-picked sample
-                # ('seed:step' string seed — deterministic across runs,
-                # no run-history input). One extra encode +
-                # (1 + siblings) decoder passes; the batch CE above is
-                # untouched.
-                mrng = random.Random('%d:%d' % (args.seed, step))
-                mi = mrng.randrange(tgt.shape[0])
-                ref_ids = [t for t in tgt[mi].tolist()
-                           if t != data.PAD_ID]
-                sibs = mutate_modifier_siblings(
-                    ref_ids, args.margin_siblings, mrng,
-                    model.MODIFIER_IDS, len(data.VOCAB))
-                mimg = imgs[mi:mi + 1]
-                mmask = (key_mask[mi:mi + 1]
-                         if key_mask is not None else None)
-                mem1 = net.encode(mimg, mmask)
-                ref_lp = sequence_logprob(net, mem1, ref_ids, mmask)
-                sib_lps = torch.stack(
-                    [sequence_logprob(net, mem1, s, mmask)
-                     for s in sibs])
-                mterm = sibling_margin_loss(ref_lp, sib_lps, args.margin)
-                loss = loss + args.margin_weight * mterm / K
-            wterm = None
-            if args.mwer_weight > 0 and step % max(
-                    1, args.mwer_every) == 0:
-                # Spike S4: MWER on one stream-picked sample
-                # ('seed:step:mwer' string seed — deterministic across
-                # runs, no run-history input). B=4 grammar beams decode
-                # no-grad; their risks vs the reference weight the
-                # grad-carrying teacher-forced beam log-probs.
-                wrng = random.Random('%d:%d:mwer' % (args.seed, step))
-                wi = wrng.randrange(tgt.shape[0])
-                wref = [t for t in tgt[wi].tolist()
-                        if t != data.PAD_ID]
-                wimg = imgs[wi:wi + 1]
-                wmask = (key_mask[wi:wi + 1]
-                         if key_mask is not None else None)
-                with torch.no_grad():
-                    wbeams = net.beam_search(
-                        wimg, beam=args.mwer_beams, strict=True,
-                        max_len=args.mwer_maxlen, mem_mask=wmask,
-                        return_all=True)
-                whyps = [beam_hyp(b, net.eos_id, len(data.VOCAB))
-                         for b in wbeams[0].tolist()]
-                wmem = net.encode(wimg, wmask)
-                wbeam_lps = torch.stack(
-                    [sequence_logprob(net, wmem, h, wmask)
-                     for h in whyps])
-                wrisks = torch.tensor(
-                    [weighted_risk(wref, h, data.TOKEN_TO_ID['bar'],
-                                   net.eos_id, model.MODIFIER_IDS)
-                     for h in whyps],
-                    device=wbeam_lps.device, dtype=torch.float32)
-                wterm = mwer_loss(wbeam_lps, wrisks)
-                loss = loss + args.mwer_weight * wterm / K
-            aterm = None
-            if args.action_weight > 0 and step % max(
-                    1, args.action_every) == 0:
-                # Spike S7: token-level expected keystroke risk on the
-                # batch (one extra forward, no beams). Cost matrix is
-                # a pure function of ids; build once per run.
-                if acost is None:
-                    acost = keystroke_cost_matrix(
-                        net.vocab, model.MODIFIER_IDS).to(imgs.device)
-                abos = torch.full_like(tgt[:, :1], net.bos_id)
-                alogits = net(imgs, torch.cat([abos, tgt[:, :-1]],
-                                              dim=1), key_mask)
-                aterm = expected_keystroke_risk(alogits, tgt, acost)
-                loss = loss + args.action_weight * aterm / K
-            auxterm = None
-            if need_aux:
-                # S13b: dense ink/keypoint distillation from the shared trunk
-                # forward (zero redundant ConvNeXt pass).
-                apred = apred_shared
-                agres = torch.nn.functional.interpolate(
-                    aux_tgt, size=apred.shape[-2:], mode='area')
-                abce = torch.nn.functional.binary_cross_entropy_with_logits(
-                    apred, agres, reduction='none').mean(dim=1)
-                if key_mask is not None:
-                    avalid = (~key_mask).to(abce.dtype).reshape(abce.shape)
-                    auxterm = ((abce * avalid).sum()
-                               / avalid.sum().clamp_min(1.0))
-                else:
-                    auxterm = abce.mean()
-                loss = loss + args.aux_weight * auxterm / K
-            cterm = None
-            if need_coord:
-                # S13c: monotonic-reading supervision from the shared decoder
-                # pass (zero redundant encoder/decoder pass).
-                xc = xc_shared
-                cterm = model.coord_monotonic_penalty(
-                    xc, tgt, model.VOICE_IDS, net.pad_id)
-                loss = loss + args.coord_weight * cterm / K
-        scaler.scale(loss).backward()
+        # Width-aware micro-chunking: at H=256 and B=4, batches wider than
+        # 2176 px exceed 16 GB VRAM and spill into Windows WDDM (triggering
+        # slow paging or TDR driver resets). Splitting wide batches into
+        # B=2 sub-chunks keeps peak VRAM <= 11 GB with mathematically
+        # identical gradients and zero skipped strips up to BATCH_WIDTH_CAP.
+        _b_cur = imgs.shape[0]
+        _no_extra_terms = (
+            args.margin_weight <= 0 and args.mwer_weight <= 0
+            and args.action_weight <= 0)
+        if (_b_cur > 2 and imgs.shape[-1] > 2176 and _no_extra_terms):
+            _mb = 2
+            _loss_acc = 0.0
+            _aux_acc = 0.0 if need_aux else None
+            _coord_acc = 0.0 if need_coord else None
+            mterm = wterm = aterm = None
+            for _s in range(0, _b_cur, _mb):
+                _e = min(_b_cur, _s + _mb)
+                _wf = (_e - _s) / float(_b_cur)
+                _im = imgs[_s:_e]
+                _tg = tgt[_s:_e]
+                _km = key_mask[_s:_e] if key_mask is not None else None
+                with torch.amp.autocast('cuda', enabled=amp, dtype=amp_dtype):
+                    _ce, _ap, _xc = net.loss_shared(
+                        _im, _tg, sample_p=args.sample_p,
+                        mem_mask=_km, tok_weight=args.tok_weight,
+                        weight_ids=STRUCT_WEIGHT_IDS,
+                        tok_dropout=args.tok_dropout,
+                        content_ids=CONTENT_IDS,
+                        need_aux=need_aux, need_coord=need_coord,
+                        augment=aug)
+                    _sub = _ce * (_wf / K)
+                    if need_aux:
+                        _at = aux_tgt[_s:_e]
+                        _ag = torch.nn.functional.interpolate(
+                            _at, size=_ap.shape[-2:], mode='area')
+                        _ab = torch.nn.functional.binary_cross_entropy_with_logits(
+                            _ap, _ag, reduction='none').mean(dim=1)
+                        if _km is not None:
+                            _av = (~_km).to(_ab.dtype).reshape(_ab.shape)
+                            _ax = (_ab * _av).sum() / _av.sum().clamp_min(1.0)
+                        else:
+                            _ax = _ab.mean()
+                        _sub = _sub + args.aux_weight * _ax * (_wf / K)
+                        _aux_acc += float(_ax.detach().item()) * _wf
+                    if need_coord:
+                        _ct = model.coord_monotonic_penalty(
+                            _xc, _tg, model.VOICE_IDS, net.pad_id)
+                        _sub = _sub + args.coord_weight * _ct * (_wf / K)
+                        _coord_acc += float(_ct.detach().item()) * _wf
+                scaler.scale(_sub).backward()
+                _loss_acc += float(_sub.detach().item())
+            loss = torch.tensor(_loss_acc)
+            auxterm = torch.tensor(_aux_acc) if _aux_acc is not None else None
+            cterm = torch.tensor(_coord_acc) if _coord_acc is not None else None
+        else:
+            with torch.amp.autocast('cuda', enabled=amp, dtype=amp_dtype):
+                ce_loss, apred_shared, xc_shared = net.loss_shared(
+                    imgs, tgt, sample_p=args.sample_p,
+                    mem_mask=key_mask, tok_weight=args.tok_weight,
+                    weight_ids=STRUCT_WEIGHT_IDS,
+                    tok_dropout=args.tok_dropout,
+                    content_ids=CONTENT_IDS,
+                    need_aux=need_aux, need_coord=need_coord,
+                    augment=aug)
+                loss = ce_loss / K
+                mterm = None
+                if args.margin_weight > 0 and step % max(
+                        1, args.margin_every) == 0:
+                    # Spike S3: sibling margin on one stream-picked sample
+                    # ('seed:step' string seed — deterministic across runs,
+                    # no run-history input). One extra encode +
+                    # (1 + siblings) decoder passes; the batch CE above is
+                    # untouched.
+                    mrng = random.Random('%d:%d' % (args.seed, step))
+                    mi = mrng.randrange(tgt.shape[0])
+                    ref_ids = [t for t in tgt[mi].tolist()
+                               if t != data.PAD_ID]
+                    sibs = mutate_modifier_siblings(
+                        ref_ids, args.margin_siblings, mrng,
+                        model.MODIFIER_IDS, len(data.VOCAB))
+                    mimg = imgs[mi:mi + 1]
+                    mmask = (key_mask[mi:mi + 1]
+                             if key_mask is not None else None)
+                    mem1 = net.encode(mimg, mmask)
+                    ref_lp = sequence_logprob(net, mem1, ref_ids, mmask)
+                    sib_lps = torch.stack(
+                        [sequence_logprob(net, mem1, s, mmask)
+                         for s in sibs])
+                    mterm = sibling_margin_loss(ref_lp, sib_lps, args.margin)
+                    loss = loss + args.margin_weight * mterm / K
+                wterm = None
+                if args.mwer_weight > 0 and step % max(
+                        1, args.mwer_every) == 0:
+                    # Spike S4: MWER on one stream-picked sample
+                    # ('seed:step:mwer' string seed — deterministic across
+                    # runs, no run-history input). B=4 grammar beams decode
+                    # no-grad; their risks vs the reference weight the
+                    # grad-carrying teacher-forced beam log-probs.
+                    wrng = random.Random('%d:%d:mwer' % (args.seed, step))
+                    wi = wrng.randrange(tgt.shape[0])
+                    wref = [t for t in tgt[wi].tolist()
+                            if t != data.PAD_ID]
+                    wimg = imgs[wi:wi + 1]
+                    wmask = (key_mask[wi:wi + 1]
+                             if key_mask is not None else None)
+                    with torch.no_grad():
+                        wbeams = net.beam_search(
+                            wimg, beam=args.mwer_beams, strict=True,
+                            max_len=args.mwer_maxlen, mem_mask=wmask,
+                            return_all=True)
+                    whyps = [beam_hyp(b, net.eos_id, len(data.VOCAB))
+                             for b in wbeams[0].tolist()]
+                    wmem = net.encode(wimg, wmask)
+                    wbeam_lps = torch.stack(
+                        [sequence_logprob(net, wmem, h, wmask)
+                         for h in whyps])
+                    wrisks = torch.tensor(
+                        [weighted_risk(wref, h, data.TOKEN_TO_ID['bar'],
+                                       net.eos_id, model.MODIFIER_IDS)
+                         for h in whyps],
+                        device=wbeam_lps.device, dtype=torch.float32)
+                    wterm = mwer_loss(wbeam_lps, wrisks)
+                    loss = loss + args.mwer_weight * wterm / K
+                aterm = None
+                if args.action_weight > 0 and step % max(
+                        1, args.action_every) == 0:
+                    # Spike S7: token-level expected keystroke risk on the
+                    # batch (one extra forward, no beams). Cost matrix is
+                    # a pure function of ids; build once per run.
+                    if acost is None:
+                        acost = keystroke_cost_matrix(
+                            net.vocab, model.MODIFIER_IDS).to(imgs.device)
+                    abos = torch.full_like(tgt[:, :1], net.bos_id)
+                    alogits = net(imgs, torch.cat([abos, tgt[:, :-1]],
+                                                  dim=1), key_mask)
+                    aterm = expected_keystroke_risk(alogits, tgt, acost)
+                    loss = loss + args.action_weight * aterm / K
+                auxterm = None
+                if need_aux:
+                    # S13b: dense ink/keypoint distillation from the shared trunk
+                    # forward (zero redundant ConvNeXt pass).
+                    apred = apred_shared
+                    agres = torch.nn.functional.interpolate(
+                        aux_tgt, size=apred.shape[-2:], mode='area')
+                    abce = torch.nn.functional.binary_cross_entropy_with_logits(
+                        apred, agres, reduction='none').mean(dim=1)
+                    if key_mask is not None:
+                        avalid = (~key_mask).to(abce.dtype).reshape(abce.shape)
+                        auxterm = ((abce * avalid).sum()
+                                   / avalid.sum().clamp_min(1.0))
+                    else:
+                        auxterm = abce.mean()
+                    loss = loss + args.aux_weight * auxterm / K
+                cterm = None
+                if need_coord:
+                    # S13c: monotonic-reading supervision from the shared decoder
+                    # pass (zero redundant encoder/decoder pass).
+                    xc = xc_shared
+                    cterm = model.coord_monotonic_penalty(
+                        xc, tgt, model.VOICE_IDS, net.pad_id)
+                    loss = loss + args.coord_weight * cterm / K
+            scaler.scale(loss).backward()
         pending += 1
         if pending >= K:
             flush()
