@@ -30,3 +30,4 @@ tmp-train/det-data/*.jpg
 data-gen/score-corpus/suite31/clean/
 data-gen/score-corpus/suite31/photo/
 web/certs/
+web/client_logs.jsonl
