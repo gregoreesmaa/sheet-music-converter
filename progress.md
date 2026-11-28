@@ -2716,3 +2716,6 @@ All numbers below are measured on disk, never projected.
 - Overnight Colab queue (experiments/overnight_queue/run_queue_colab.py) paused: i14-08 failed, i14-09 stopped; resume only after Iter 15 is stable.
 - Cleanup offer: C: temp dirs (~6.4 GB), later D:\tmp\iter15_local_data (~18 GB).
 - Measure real A100/H100 steps/sec (estimates only: local 0.16, A100 ~0.55-0.85, H100 ~1.2-1.8).
+
+- 2026-11-28 13:33: Iter 15 unfrozen for strip warmup (see todo.md); local full-page run reached step ~2370 loss 1.62 @0.25 steps/s, 1k milestone suite31 F1 0.004 / NS 2.29.
+- 2026-11-28 ~21:00: Model iteration-number rule LANDED (`UniOMRv2Config.iteration`: 15/16/16 on flagship presets, 0 legacy; every ckpt payload stamped `iteration`+`preset`; `--resume` refuses cross-iteration, `--init-from` warm-starts with a logged note). `test_iteration_stamp.py` 10/10 green; `test_train_uni_v2` + `test_uni_omr_v2` + `test_iter15_arch` green. Live iter15p run untouched (sealed Colab bundle, step ~7410, MTP +0.70).

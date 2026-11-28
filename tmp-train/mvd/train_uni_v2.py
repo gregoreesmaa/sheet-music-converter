@@ -392,6 +392,7 @@ def load_v2_checkpoint(
         "missing_keys": list(inc.missing_keys),
         "unexpected_keys": list(inc.unexpected_keys),
         "shape_skipped": shape_skipped,
+        "src_iteration": _ckpt_iteration(ck),
     }
 
 
@@ -1497,6 +1498,67 @@ def build_optimizer_v2(
 # ---------------------------------------------------------------------------
 # 4. Atomic 5-Min Autosave & Checkpoint Helpers
 # ---------------------------------------------------------------------------
+# Model iteration stamping (every model change increments the iteration number)
+
+
+def _stamp_iteration(
+    payload: Dict[str, Any], cfg: UniOMRv2Config, preset: str = ""
+) -> Dict[str, Any]:
+    """Stamp model ``iteration`` (+ preset name) into a checkpoint payload, in place."""
+    payload["iteration"] = int(getattr(cfg, "iteration", 0) or 0)
+    payload["preset"] = str(preset or "")
+    return payload
+
+
+def _ckpt_iteration(ckpt: Any) -> int:
+    """Read the stamped iteration from a checkpoint (top-level or nested cfg)."""
+    if not isinstance(ckpt, dict):
+        return 0
+    top = ckpt.get("iteration", 0) or 0
+    if int(top) != 0:
+        return int(top)
+    for key in ("cfg", "config"):
+        nested = ckpt.get(key)
+        if isinstance(nested, dict) and int(nested.get("iteration", 0) or 0) != 0:
+            return int(nested["iteration"])
+    return 0
+
+
+def check_iteration_compatible(
+    ckpt: Any,
+    cfg: UniOMRv2Config,
+    *,
+    context: str,
+    warm_start: bool = False,
+) -> int:
+    """Enforce the iteration-number rule on checkpoint loads; return ckpt iteration.
+
+    Exact continuation (``--resume``) requires a match whenever both sides are
+    stamped; cross-iteration continuation must warm-start via ``--init-from``
+    instead. Unstamped legacy checkpoints warn and proceed (backward compatible).
+    """
+    have = int(getattr(cfg, "iteration", 0) or 0)
+    got = _ckpt_iteration(ckpt)
+    if got == 0:
+        print(
+            f"[WARN] {context}: checkpoint carries no iteration stamp (legacy); proceeding",
+            flush=True,
+        )
+        return 0
+    if have != 0 and got != have and not warm_start:
+        raise RuntimeError(
+            f"{context}: iteration mismatch (checkpoint={got}, current model={have}). "
+            "Every model change increments the iteration number: resume only within "
+            "the same iteration, or warm-start across iterations with --init-from."
+        )
+    if have != 0 and got != have:
+        print(
+            f"[UniOMRv2 {context}] cross-iteration warm-start: "
+            f"ckpt iteration={got} -> model iteration={have}",
+            flush=True,
+        )
+    return got
+
 
 def atomic_save_checkpoint(path: Path, payload: Dict[str, Any]) -> None:
     """Atomically save a PyTorch checkpoint via ``.tmp`` -> ``os.replace``."""
@@ -1606,6 +1668,7 @@ def prepare_v2_latest_payloads(
     opt: Optional[HybridOptimizerV2] = None,
     include_rng_state: bool = True,
     copy_cpu_tensors: bool = False,
+    preset: str = "",
 ) -> Tuple[Path, Dict[str, Any], Optional[Path], Optional[Dict[str, Any]]]:
     """Build CPU-resident payloads for ``uni_omr_v2_latest.pt`` and optional ``uni_omr_v2_ema_latest.pt``.
 
@@ -1619,16 +1682,20 @@ def prepare_v2_latest_payloads(
         model_sd = {k: v.detach().to(device="cpu", copy=True) for k, v in model.state_dict().items()}
     else:
         model_sd = {k: v.detach().cpu() for k, v in model.state_dict().items()}
-    latest_payload: Dict[str, Any] = {
-        "cfg": cfg_dict,
-        "config": cfg_dict,
-        "vocab": _model_vocab_list(cfg),
-        "step": int(step),
-        "best_val_ser": float(best_val_ser),
-        "best_ema_ser": float(best_ema_ser),
-        "warm_start_old_registers": int(getattr(model, "_warm_start_old_registers", 0)),
-        "model": model_sd,
-    }
+    latest_payload: Dict[str, Any] = _stamp_iteration(
+        {
+            "cfg": cfg_dict,
+            "config": cfg_dict,
+            "vocab": _model_vocab_list(cfg),
+            "step": int(step),
+            "best_val_ser": float(best_val_ser),
+            "best_ema_ser": float(best_ema_ser),
+            "warm_start_old_registers": int(getattr(model, "_warm_start_old_registers", 0)),
+            "model": model_sd,
+        },
+        cfg,
+        preset,
+    )
     if opt is not None:
         raw_opt_states = [o.state_dict() for o in opt.optimizers]
         latest_payload["optimizer_states"] = (
@@ -1646,15 +1713,19 @@ def prepare_v2_latest_payloads(
         ema_sd = gpu_ema.cpu_state_dict(model)
         if copy_cpu_tensors:
             ema_sd = _snapshot_to_cpu(ema_sd)
-        ema_payload = {
-            "cfg": cfg_dict,
-            "config": cfg_dict,
-            "vocab": _model_vocab_list(cfg),
-            "step": int(step),
-            "best_val_ser": float(best_ema_ser),
-            "ema_decay": float(gpu_ema.decay),
-            "model": ema_sd,
-        }
+        ema_payload = _stamp_iteration(
+            {
+                "cfg": cfg_dict,
+                "config": cfg_dict,
+                "vocab": _model_vocab_list(cfg),
+                "step": int(step),
+                "best_val_ser": float(best_ema_ser),
+                "ema_decay": float(gpu_ema.decay),
+                "model": ema_sd,
+            },
+            cfg,
+            preset,
+        )
     return latest_path, latest_payload, ema_path, ema_payload
 
 
@@ -1685,6 +1756,7 @@ def atomic_save_v2_latest(
     best_ema_ser: float = float("inf"),
     opt: Optional[HybridOptimizerV2] = None,
     include_rng_state: bool = True,
+    preset: str = "",
 ) -> Tuple[Path, Optional[Path]]:
     """Atomically save BOTH ``uni_omr_v2_latest.pt`` (with resume state) and ``uni_omr_v2_ema_latest.pt``."""
     latest_path, latest_payload, ema_path, ema_payload = prepare_v2_latest_payloads(
@@ -1698,6 +1770,7 @@ def atomic_save_v2_latest(
         opt=opt,
         include_rng_state=include_rng_state,
         copy_cpu_tensors=False,
+        preset=preset,
     )
     return _write_v2_latest_payloads(latest_path, latest_payload, ema_path, ema_payload)
 
@@ -1712,6 +1785,7 @@ def atomic_save_v2_ema_milestone(
     keep_last: int = 0,
     zero_pad_step: bool = False,
     protected_steps: Optional[set[int]] = None,
+    preset: str = "",
 ) -> Optional[Path]:
     """Atomically save a periodic/exact EMA milestone checkpoint ``uni_omr_v2_ema_step{N}.pt``.
 
@@ -1727,15 +1801,19 @@ def atomic_save_v2_ema_milestone(
     milestone_path = out_dir / fname
     atomic_save_checkpoint(
         milestone_path,
-        {
-            "cfg": cfg_dict,
-            "config": cfg_dict,
-            "vocab": _model_vocab_list(cfg),
-            "step": int(step),
-            "best_val_ser": float(best_ema_ser),
-            "ema_decay": float(gpu_ema.decay),
-            "model": gpu_ema.cpu_state_dict(model),
-        },
+        _stamp_iteration(
+            {
+                "cfg": cfg_dict,
+                "config": cfg_dict,
+                "vocab": _model_vocab_list(cfg),
+                "step": int(step),
+                "best_val_ser": float(best_ema_ser),
+                "ema_decay": float(gpu_ema.decay),
+                "model": gpu_ema.cpu_state_dict(model),
+            },
+            cfg,
+            preset,
+        ),
     )
     if int(keep_last) > 0:
         prot = protected_steps or set()
@@ -1765,6 +1843,7 @@ def ensure_v2_best_checkpoints(
     best_val_ser: float = float("inf"),
     gpu_ema: Optional[GPUEmaShadow] = None,
     best_ema_ser: float = float("inf"),
+    preset: str = "",
 ) -> Tuple[Path, Path]:
     """Guarantee ``uni_omr_v2_best.pt`` and ``uni_omr_v2_ema_best.pt`` exist on disk before exit.
 
@@ -1779,14 +1858,18 @@ def ensure_v2_best_checkpoints(
     if not best_path.is_file():
         atomic_save_checkpoint(
             best_path,
-            {
-                "step": int(step),
-                "val_ser": float(best_val_ser),
-                "cfg": cfg_dict,
-                "config": cfg_dict,
-                "vocab": _model_vocab_list(cfg),
-                "model": {k: v.detach().cpu() for k, v in model.state_dict().items()},
-            },
+            _stamp_iteration(
+                {
+                    "step": int(step),
+                    "val_ser": float(best_val_ser),
+                    "cfg": cfg_dict,
+                    "config": cfg_dict,
+                    "vocab": _model_vocab_list(cfg),
+                    "model": {k: v.detach().cpu() for k, v in model.state_dict().items()},
+                },
+                cfg,
+                preset,
+            ),
         )
         print(f"  [handoff] saved fallback {best_path.name} at step {step}", flush=True)
 
@@ -1798,15 +1881,19 @@ def ensure_v2_best_checkpoints(
         )
         atomic_save_checkpoint(
             ema_best_path,
-            {
-                "step": int(step),
-                "val_ser": float(best_ema_ser),
-                "ema_decay": float(gpu_ema.decay) if gpu_ema is not None else 0.0,
-                "cfg": cfg_dict,
-                "config": cfg_dict,
-                "vocab": _model_vocab_list(cfg),
-                "model": ema_state,
-            },
+            _stamp_iteration(
+                {
+                    "step": int(step),
+                    "val_ser": float(best_ema_ser),
+                    "ema_decay": float(gpu_ema.decay) if gpu_ema is not None else 0.0,
+                    "cfg": cfg_dict,
+                    "config": cfg_dict,
+                    "vocab": _model_vocab_list(cfg),
+                    "model": ema_state,
+                },
+                cfg,
+                preset,
+            ),
         )
         print(f"  [handoff] saved fallback {ema_best_path.name} at step {step}", flush=True)
 
@@ -3637,6 +3724,7 @@ def run_train_v2(args: argparse.Namespace) -> Dict[str, Any]:
             resume_ckpt = torch.load(str(resume_path), map_location="cpu", weights_only=True)
         except Exception:
             resume_ckpt = torch.load(str(resume_path), map_location="cpu", weights_only=False)
+        check_iteration_compatible(resume_ckpt, cfg, context="--resume")
         model.load_state_dict(_extract_state_dict(resume_ckpt), strict=True)
         if isinstance(resume_ckpt, dict) and resume_ckpt.get("warm_start_old_registers") is not None:
             model._warm_start_old_registers = int(resume_ckpt["warm_start_old_registers"])
@@ -3647,9 +3735,23 @@ def run_train_v2(args: argparse.Namespace) -> Dict[str, Any]:
         )
     else:
         if args.init_encoder_from:
-            load_v2_checkpoint(model, args.init_encoder_from, encoder_only=True)
+            _enc_meta = load_v2_checkpoint(model, args.init_encoder_from, encoder_only=True)
+            if isinstance(_enc_meta, dict):
+                check_iteration_compatible(
+                    {"iteration": _enc_meta.get("src_iteration", 0)},
+                    cfg,
+                    context="--init-encoder-from",
+                    warm_start=True,
+                )
         if args.init_from:
-            load_v2_checkpoint(model, args.init_from, encoder_only=False)
+            _init_meta = load_v2_checkpoint(model, args.init_from, encoder_only=False)
+            if isinstance(_init_meta, dict):
+                check_iteration_compatible(
+                    {"iteration": _init_meta.get("src_iteration", 0)},
+                    cfg,
+                    context="--init-from",
+                    warm_start=True,
+                )
     bekern_stage = int(getattr(args, "bekern_full_stage", 0))
     if bekern_stage in (1, 2):
         stage_info = set_bekern_full_stage(model, bekern_stage)
@@ -4410,6 +4512,7 @@ def run_train_v2(args: argparse.Namespace) -> Dict[str, Any]:
                         best_ema_ser=best_ema_ser,
                         opt=opt,
                         copy_cpu_tensors=True,
+                        preset=str(getattr(args, "preset", "") or ""),
                     )
                     hist_snap = list(history)
                     pending_ckpt_future = ckpt_executor.submit(
@@ -4433,6 +4536,7 @@ def run_train_v2(args: argparse.Namespace) -> Dict[str, Any]:
                         gpu_ema=gpu_ema,
                         best_ema_ser=best_ema_ser,
                         opt=opt,
+                        preset=str(getattr(args, "preset", "") or ""),
                     )
                     _atomic_write_json(out_dir / "train_log.json", history)
                     ema_note = f" + {ep.name}" if ep is not None else ""
@@ -4454,6 +4558,7 @@ def run_train_v2(args: argparse.Namespace) -> Dict[str, Any]:
                     best_ema_ser=best_ema_ser,
                     keep_last=0,
                     zero_pad_step=True,
+                    preset=str(getattr(args, "preset", "") or ""),
                 )
                 if mp is not None:
                     print(f"  [milestone-exact @ step {step}] saved {mp.name}", flush=True)
@@ -4476,6 +4581,7 @@ def run_train_v2(args: argparse.Namespace) -> Dict[str, Any]:
                     best_ema_ser=best_ema_ser,
                     keep_last=keep_ema_milestones,
                     protected_steps=ema_milestone_steps,
+                    preset=str(getattr(args, "preset", "") or ""),
                 )
                 if mp is not None:
                     print(f"  [milestone @ step {step}] saved {mp.name}", flush=True)
@@ -4506,18 +4612,22 @@ def run_train_v2(args: argparse.Namespace) -> Dict[str, Any]:
                         best_val_ser = sel_ser
                         atomic_save_checkpoint(
                             out_dir / "uni_omr_v2_best.pt",
-                            {
-                                "step": step,
-                                "val_ser": best_val_ser,
-                                "mean_val_ser": float(eval_rec["mean_val_ser"]),
-                                "composite_val_ser": best_val_ser,
-                                "fullpage_val_ser": eval_rec.get("fullpage_val_ser"),
-                                "fullpage_hw_val_ser": eval_rec.get("fullpage_hw_val_ser"),
-                                "cfg": asdict(cfg),
-                                "config": asdict(cfg),
-                                "vocab": _model_vocab_list(cfg),
-                                "model": {k: v.detach().cpu() for k, v in model.state_dict().items()},
-                            },
+                            _stamp_iteration(
+                                {
+                                    "step": step,
+                                    "val_ser": best_val_ser,
+                                    "mean_val_ser": float(eval_rec["mean_val_ser"]),
+                                    "composite_val_ser": best_val_ser,
+                                    "fullpage_val_ser": eval_rec.get("fullpage_val_ser"),
+                                    "fullpage_hw_val_ser": eval_rec.get("fullpage_hw_val_ser"),
+                                    "cfg": asdict(cfg),
+                                    "config": asdict(cfg),
+                                    "vocab": _model_vocab_list(cfg),
+                                    "model": {k: v.detach().cpu() for k, v in model.state_dict().items()},
+                                },
+                                cfg,
+                                str(getattr(args, "preset", "") or ""),
+                            ),
                         )
                         print(f"  [best @ step {step}] updated uni_omr_v2_best.pt (composite_ser={best_val_ser:.4f})", flush=True)
                 if gpu_ema is not None:
@@ -4535,19 +4645,23 @@ def run_train_v2(args: argparse.Namespace) -> Dict[str, Any]:
                         best_ema_ser = ema_ser
                         atomic_save_checkpoint(
                             out_dir / "uni_omr_v2_ema_best.pt",
-                            {
-                                "step": step,
-                                "val_ser": best_ema_ser,
-                                "mean_val_ser": float(ema_eval["mean_val_ser"]),
-                                "composite_val_ser": best_ema_ser,
-                                "fullpage_val_ser": ema_eval.get("fullpage_val_ser"),
-                                "fullpage_hw_val_ser": ema_eval.get("fullpage_hw_val_ser"),
-                                "ema_decay": gpu_ema_decay,
-                                "cfg": asdict(cfg),
-                                "config": asdict(cfg),
-                                "vocab": _model_vocab_list(cfg),
-                                "model": gpu_ema.cpu_state_dict(model),
-                            },
+                            _stamp_iteration(
+                                {
+                                    "step": step,
+                                    "val_ser": best_ema_ser,
+                                    "mean_val_ser": float(ema_eval["mean_val_ser"]),
+                                    "composite_val_ser": best_ema_ser,
+                                    "fullpage_val_ser": ema_eval.get("fullpage_val_ser"),
+                                    "fullpage_hw_val_ser": ema_eval.get("fullpage_hw_val_ser"),
+                                    "ema_decay": gpu_ema_decay,
+                                    "cfg": asdict(cfg),
+                                    "config": asdict(cfg),
+                                    "vocab": _model_vocab_list(cfg),
+                                    "model": gpu_ema.cpu_state_dict(model),
+                                },
+                                cfg,
+                                str(getattr(args, "preset", "") or ""),
+                            ),
                         )
                         print(f"  [ema_best @ step {step}] updated uni_omr_v2_ema_best.pt (composite_ser={best_ema_ser:.4f})", flush=True)
                     elif out_dir is not None and not can_update_best:
@@ -4587,6 +4701,7 @@ def run_train_v2(args: argparse.Namespace) -> Dict[str, Any]:
             gpu_ema=gpu_ema,
             best_ema_ser=best_ema_ser,
             opt=opt,
+            preset=str(getattr(args, "preset", "") or ""),
         )
         ensure_v2_best_checkpoints(
             out_dir,
@@ -4596,6 +4711,7 @@ def run_train_v2(args: argparse.Namespace) -> Dict[str, Any]:
             best_val_ser=best_val_ser,
             gpu_ema=gpu_ema,
             best_ema_ser=best_ema_ser,
+            preset=str(getattr(args, "preset", "") or ""),
         )
         _atomic_write_json(out_dir / "train_log.json", history)
 

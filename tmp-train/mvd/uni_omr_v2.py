@@ -338,6 +338,10 @@ def _sdpa(
 
 @dataclass
 class UniOMRv2Config:
+    # Model iteration number: bump on EVERY model change. Stamped into every
+    # checkpoint; --resume refuses cross-iteration continuation (warm-start
+    # across iterations via --init-from instead). Legacy presets leave 0.
+    iteration: int = 0
     d_model: int = 384
     n_heads: int = 8
     n_kv_heads: int = 2
@@ -603,6 +607,7 @@ class UniOMRv2Config:
     def iter15_pro200m(cls, **overrides: Any) -> "UniOMRv2Config":
         """Iter 15 flagship pro200m (d=768) with all 7+1 promoted upgrades enabled (< 135 MB INT4)."""
         params: Dict[str, Any] = dict(
+            iteration=15,
             d_model=768,
             n_heads=12,
             n_kv_heads=6,
@@ -649,6 +654,7 @@ class UniOMRv2Config:
     def iter16_pro200m(cls, **overrides: Any) -> "UniOMRv2Config":
         """Iter 16 flagship bekern-full pro200m (d=768, 8 registers, 446-vocab + 259-byte text head)."""
         params: Dict[str, Any] = dict(
+            iteration=16,
             d_model=768,
             n_heads=12,
             n_kv_heads=6,
@@ -708,6 +714,7 @@ class UniOMRv2Config:
     def iter16_edge85m(cls, **overrides: Any) -> "UniOMRv2Config":
         """Iter 16 WebGPU bekern-full edge85m (d=512, 8 registers, 446-vocab + 259-byte text head, < 55 MB INT4)."""
         params: Dict[str, Any] = dict(
+            iteration=16,
             d_model=512,
             n_heads=8,
             n_kv_heads=2,

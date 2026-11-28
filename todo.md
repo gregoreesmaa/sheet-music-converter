@@ -247,7 +247,7 @@ Standing frontier prototypes built & CPU-verified ahead of schedule; queue on GP
 **FOCUS RULE: until agent credits return, ONLY Iter 15 (iter15_pro200m, 64k, frozen 3478648) training matters. Everything below is parked; revise when credits reset.**
 
 ### Active (only thing being worked)
-- Iter 15 resume: HF checkpoints/iter15_pro200m_64k/latest/ @ step 145 (local 4080S start). Colab A100/H100 race launcher D:\tmp\launch_iter15_h100.py (task-6586) hitting backend-capacity 503s (no Retry-After; not rate limit). Prior Colab run died with run_colab_iter15.py rc=1 (cause undiagnosed; read streamed traceback next time). Fallback: restart local bridge D:\tmp\start_iter15_local_bridge.py. Milestone watcher: watch_milestones_local.py.
+- Iter 15 status 2026-11-28 ~19:00 (supersedes step-145/503s notes): OLD Colab `iter15-a100` DIVERGED (loss negative, MTP -17..-34 @12.3k) — launcher + remote session KILLED by user order. NEW `iter15p-a100` (HF-seed warm start, `launch_iter15p.py`) HEALTHY @ step ~6910/64000, loss ~1.1 (CE ~0.63-0.77, MTP +0.77), 0.42 steps/s, HF synced through 6708. 8k milestone + scoring due in ~45 min; local 4080S held IDLE for scoring (no local training). Revise tripwires at 8k: printed < 0.50 or MTP negative or loss flat vs 5.6k → revise loss/LR, else continue.
 
 ### Killed by 429 (work NOT completed)
 - Subagent 525afde4: modelfree_slicer v2.2 (2D 6-band pitch grid + Verovio barline x-sync; keep decoy gate z>=2.5/gap>=0.05). v2.1 (25/25 tests) is UNCOMMITTED; 0/48 GOLD accepted.
@@ -262,3 +262,5 @@ Standing frontier prototypes built & CPU-verified ahead of schedule; queue on GP
 - Overnight Colab queue (experiments/overnight_queue/run_queue_colab.py) paused: i14-08 failed, i14-09 stopped; resume only after Iter 15 is stable.
 - Cleanup offer: C: temp dirs (~6.4 GB), later D:\tmp\iter15_local_data (~18 GB).
 - Measure real A100/H100 steps/sec (estimates only: local 0.16, A100 ~0.55-0.85, H100 ~1.2-1.8).
+
+### Iter 15 UNFROZEN (2026-11-28 13:33, user decision): cold full-page start too slow (0.25 steps/s; Iter 11 lesson). Local run stopped at step ~2370 (init copy D:\tmp\iter15_cold2370_init.pt). Stage 1 = 4k-step strip warmup (curriculum strip, bs8, muon-lr 1e-3, EMA 0.995/2, KD iter14) via D:\tmp\run_iter15_strip_stage1.ps1 -> D:\tmp\iter15_strip_stage1 (~1.6 steps/s, ~45 min). Stage 2 = resume full-page recipe (init-from stage-1 ema/latest, 1280px) then return to slow/full recipe. Colab race (task-6670) still pending 503s.
