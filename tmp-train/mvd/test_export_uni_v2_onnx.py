@@ -1209,5 +1209,366 @@ class TestExportUniV2ONNXDiffCoord(unittest.TestCase):
         print(f"[parity-dck:npu] step0={da:.2e} step2={db:.2e} step3={dc:.2e} mtp={dm:.2e}", flush=True)
 
 
+def build_tiny_modegate_headtemp_test_model(seed: int = 8901) -> Tuple[uni_omr_v2.UniOMRv2Net, uni_omr_v2.UniOMRv2Config]:
+    """Deterministic tiny UniOMRv2Net with mode-gate + per-head temperature only.
+
+    No encoder changes in this spike (both are decoder Q-side linears/scales);
+    everything else mirrors the stock tiny model. Mode-gate on layers 0,1.
+    """
+    torch.manual_seed(seed)
+    cfg = uni_omr_v2.UniOMRv2Config(
+        d_model=64,
+        n_heads=4,
+        n_kv_heads=2,
+        n_axial_layers=1,
+        n_global_layers=1,
+        n_dec_layers=2,
+        ffn_mult=2.0,
+        axial_ffn_mult=2.0,
+        dropout=0.0,
+        backbone_channels=(16, 24, 32, 48),
+        backbone_blocks=(1, 1, 1, 1),
+        backbone_expand=2.0,
+        router_hidden=32,
+        max_mem_tokens=64,
+        n_bg_summary=4,
+        mtp_k=2,
+        irope_nope_every=2,
+        n_register_tokens=2,
+        use_sys_y_aux=False,
+        use_sys_count_aux=False,
+        use_staff_seg_aux=False,
+        use_stroke_hog_head=False,
+        mode_gate_layers=2,
+        mode_gate_rank=8,
+        use_quantvla_head_temp=True,
+    )
+    model = uni_omr_v2.UniOMRv2Net(cfg).eval()
+    return model, cfg
+
+
+def build_tiny_flagship_test_model(seed: int = 8912) -> Tuple[uni_omr_v2.UniOMRv2Net, uni_omr_v2.UniOMRv2Config]:
+    """Deterministic tiny flagship-recipe UniOMRv2Net: YOCO + diff + CoordKey +
+    mode-gate + head-temp + chained MTP + ResFormer (all Iter-15 lowerings at
+    toy scale). Composition gate before the full-model export.
+    """
+    torch.manual_seed(seed)
+    cfg = uni_omr_v2.UniOMRv2Config(
+        d_model=64,
+        n_heads=4,
+        n_kv_heads=2,
+        n_axial_layers=1,
+        n_global_layers=1,
+        n_dec_layers=4,
+        ffn_mult=2.0,
+        axial_ffn_mult=2.0,
+        dropout=0.0,
+        backbone_channels=(16, 24, 32, 48),
+        backbone_blocks=(1, 1, 1, 1),
+        backbone_expand=2.0,
+        router_hidden=32,
+        max_mem_tokens=64,
+        n_bg_summary=4,
+        mtp_k=3,
+        irope_nope_every=4,
+        n_register_tokens=2,
+        use_sys_y_aux=False,
+        use_sys_count_aux=False,
+        use_staff_seg_aux=False,
+        use_stroke_hog_head=False,
+        use_yoco_cla=True,
+        yoco_cross_banks=(0, 1, 3),
+        yoco_cross_kv_heads=4,
+        yoco_self_kv_heads=2,
+        use_resformer_v_res=True,
+        use_diff_cross_attn=True,
+        use_coordkey_ca=True,
+        coord_dim=16,
+        coord_mlp_hidden=128,
+        coord_n_freqs=16,
+        mode_gate_layers=4,
+        mode_gate_rank=8,
+        use_chained_mtp=True,
+        use_quantvla_head_temp=True,
+    )
+    model = uni_omr_v2.UniOMRv2Net(cfg).eval()
+    return model, cfg
+
+
+class TestExportUniV2ONNXModeGateHeadTemp(unittest.TestCase):
+    """Mode-gate FiLM + QuantVLA per-head temperature (decoder Q-side only)."""
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        torch.set_num_threads(4)
+        cls.model, cls.cfg = build_tiny_modegate_headtemp_test_model()
+        cls.n_dec = int(cls.cfg.n_dec_layers)
+        cls.n_kv = int(cls.cfg.n_kv_heads)
+        cls.hd = int(cls.cfg.d_model) // int(cls.cfg.n_heads)
+        cls.n_mtp = len(cls.model.mtp_heads)
+        rng = np.random.default_rng(7)
+        img = np.full((1, 3, 96, 128), 0.92, dtype=np.float32)
+        img[:, :, :4, :] = 0.05
+        img[:, :, -4:, :] = 0.05
+        for y in range(20, 80, 12):
+            img[:, :, y : y + 2, 12:116] = 0.08
+        img += rng.normal(0.0, 0.02, size=img.shape).astype(np.float32)
+        cls.img_np = np.clip(img, 0.0, 1.0)
+        cls.img_t = torch.from_numpy(cls.img_np)
+
+        cls.tmp_fp32 = tempfile.TemporaryDirectory(prefix="uni_v2_mght_")
+        cls.out_fp32 = Path(cls.tmp_fp32.name)
+        cls.manifest_fp32 = exp.export_all_targets(
+            model=cls.model,
+            cfg=cls.cfg,
+            out_dir=cls.out_fp32,
+            targets=("webgpu", "npu", "cpu"),
+            opset=17,
+            quantize=False,
+            attn_chunk_q=8,
+            npu_hw=(96, 128),
+            npu_k_mem=20,
+            npu_kv_max_len=16,
+            npu_dec_t=2,
+            dummy_hw=(64, 64),
+        )
+
+    @classmethod
+    def tearDownClass(cls) -> None:
+        cls.tmp_fp32.cleanup()
+
+    def _refs(self, keep_override=None):
+        model = self.model
+        with torch.no_grad():
+            pt_mem_levels, _, _ = model.encode_image(
+                self.img_t, keep_ratio_override=keep_override, return_aux=False)
+            pt_cross_kvs = model.precompute_cross_kv(pt_mem_levels)
+            pt_cks = [kv[1][0].numpy() for kv in pt_cross_kvs]
+            pt_cvs = [kv[1][1].numpy() for kv in pt_cross_kvs]
+        return pt_cks, pt_cvs
+
+    def _run_target(self, target, toks_list):
+        n_dec, n_kv, hd, n_mtp = self.n_dec, self.n_kv, self.hd, self.n_mtp
+        pt_cks, pt_cvs = self._refs()
+        with torch.no_grad():
+            tok0 = toks_list[0]
+            pt_l0, pt_m0, pt_p1 = self.model.decode_tokens(
+                tok0, memory=None, return_mtp=True, return_aux=False,
+                past_kvs=self.model.precompute_cross_kv(
+                    self.model.encode_image(self.img_t, return_aux=False)[0]),
+                use_cache=True)
+        entry = self.manifest_fp32["targets"][target]
+        enc_sess = _make_ort_session(self.out_fp32 / entry["encoder_file"])
+        dec_sess = _make_ort_session(self.out_fp32 / entry["decoder_file"])
+        enc_outs = enc_sess.run(None, {"image": self.img_np})
+        ort_cks, ort_cvs = enc_outs[:n_dec], enc_outs[n_dec:]
+
+        def _run(toks: np.ndarray, pos: int, pks, pvs):
+            feed: Dict[str, np.ndarray] = {
+                "token_ids": toks.astype(np.int64),
+                "step_pos": np.array([pos], dtype=np.int64),
+            }
+            for i in range(n_dec):
+                feed[f"past_k_{i}"] = pks[i]
+                feed[f"past_v_{i}"] = pvs[i]
+                feed[f"cross_k_{i}"] = ort_cks[i]
+                feed[f"cross_v_{i}"] = ort_cvs[i]
+            outs = dec_sess.run(None, feed)
+            return outs[0], outs[1:1 + n_mtp], outs[1 + n_mtp:1 + n_mtp + n_dec], outs[1 + n_mtp + n_dec:]
+
+        ek = [np.zeros((1, n_kv, 0, hd), dtype=np.float32) for _ in range(n_dec)]
+        ev = [np.zeros((1, n_kv, 0, hd), dtype=np.float32) for _ in range(n_dec)]
+        l0, m0, pk1, pv1 = _run(toks_list[0].numpy(), 0, ek, ev)
+        d_l0 = float(np.max(np.abs(l0 - pt_l0.numpy())))
+        d_m0 = max(float(np.max(np.abs(a - b.numpy()))) for a, b in zip(m0, pt_m0))
+        self.assertLess(d_l0, 1e-3, f"{target} mght T=1 logits diff={d_l0}")
+        self.assertLess(d_m0, 1e-3, f"{target} mght T=1 mtp diff={d_m0}")
+        l1, m1, _, _ = _run(toks_list[1].numpy(), len(toks_list[0][0]), pk1, pv1)
+        with torch.no_grad():
+            pt_l1, pt_m1, _ = self.model.decode_tokens(
+                toks_list[1], memory=None, return_mtp=True, return_aux=False,
+                past_kvs=pt_p1, use_cache=True)
+        d_l1 = float(np.max(np.abs(l1 - pt_l1.numpy())))
+        d_m1 = max(float(np.max(np.abs(a - b.numpy()))) for a, b in zip(m1, pt_m1))
+        self.assertLess(d_l1, 1e-3, f"{target} mght T=4 logits diff={d_l1}")
+        self.assertLess(d_m1, 1e-3, f"{target} mght T=4 mtp diff={d_m1}")
+        print(f"[parity-mght:{target}] T1={d_l0:.2e} T4={d_l1:.2e}", flush=True)
+
+    def test_mght_01_decoder_parity(self) -> None:
+        self._run_target("webgpu", [torch.tensor([[uni_omr_v2.BOS_ID]]),
+                                    torch.tensor([[10, 20, 30, 40]])])
+        self._run_target("cpu", [torch.tensor([[uni_omr_v2.BOS_ID]]),
+                                 torch.tensor([[10, 20, 30, 40]])])
+
+    def test_mght_02_onnx_checker(self) -> None:
+        import onnx
+
+        for target in ("webgpu", "npu", "cpu"):
+            entry = self.manifest_fp32["targets"][target]
+            for key in ("encoder_file", "decoder_file"):
+                onnx.checker.check_model(str(self.out_fp32 / entry[key]))
+
+
+class TestExportUniV2ONNXFlagshipTiny(unittest.TestCase):
+    """All-flags composition gate at toy scale (YOCO+diff+coord+mg+ht+cmtp)."""
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        torch.set_num_threads(4)
+        cls.model, cls.cfg = build_tiny_flagship_test_model()
+        cls.n_dec = int(cls.cfg.n_dec_layers)
+        cls.self_kv = int(cls.cfg.yoco_self_kv_heads or cls.cfg.n_kv_heads)
+        cls.cross_kv = int(cls.cfg.yoco_cross_kv_heads or cls.cfg.n_kv_heads)
+        cls.hd = int(cls.cfg.d_model) // int(cls.cfg.n_heads)
+        cls.n_mtp = len(cls.model.mtp_heads)
+        cls.kk = 2 * cls.cross_kv
+        cls.kd = cls.hd // 2 + int(cls.cfg.coord_dim) // 2
+        cls.bank_of = tuple(cls.model._cross_bank_of_layer)
+        rng = np.random.default_rng(7)
+        img = np.full((1, 3, 96, 128), 0.92, dtype=np.float32)
+        img[:, :, :4, :] = 0.05
+        img[:, :, -4:, :] = 0.05
+        for y in range(20, 80, 12):
+            img[:, :, y : y + 2, 12:116] = 0.08
+        img += rng.normal(0.0, 0.02, size=img.shape).astype(np.float32)
+        cls.img_np = np.clip(img, 0.0, 1.0)
+        cls.img_t = torch.from_numpy(cls.img_np)
+
+        cls.tmp_fp32 = tempfile.TemporaryDirectory(prefix="uni_v2_flagship_tiny_")
+        cls.out_fp32 = Path(cls.tmp_fp32.name)
+        cls.manifest_fp32 = exp.export_all_targets(
+            model=cls.model,
+            cfg=cls.cfg,
+            out_dir=cls.out_fp32,
+            targets=("webgpu", "npu", "cpu"),
+            opset=17,
+            quantize=False,
+            attn_chunk_q=8,
+            npu_hw=(96, 128),
+            npu_k_mem=20,
+            npu_kv_max_len=16,
+            npu_dec_t=2,
+            dummy_hw=(64, 64),
+        )
+
+    @classmethod
+    def tearDownClass(cls) -> None:
+        cls.tmp_fp32.cleanup()
+
+    def _torch_refs(self, keep_override=None):
+        model = self.model
+        n_dec = self.n_dec
+        with torch.no_grad():
+            pt_mem_levels, _, pt_rinfo = model.encode_image(
+                self.img_t, keep_ratio_override=keep_override, return_aux=False)
+            pt_coord = pt_rinfo["coord_feat"]
+            self.assertIsNotNone(pt_coord)
+            if keep_override is not None:
+                self.assertEqual(pt_rinfo["n_out"], 20)
+            pt_banks = model.precompute_cross_kv(pt_mem_levels, coord_feat=pt_coord)
+            self.assertIsInstance(pt_banks, dict)
+            pt_cks = [pt_banks["cross_banks"][self.bank_of[i]][0].numpy() for i in range(n_dec)]
+            pt_cvs = [pt_banks["cross_banks"][self.bank_of[i]][1].numpy() for i in range(n_dec)]
+            tok0 = torch.tensor([[uni_omr_v2.BOS_ID]], dtype=torch.long)
+            pt_l0, pt_m0, pt_p1 = model.decode_tokens(
+                tok0, memory=None, return_mtp=True, return_aux=False,
+                past_kvs=pt_banks, use_cache=True, coord_feat=pt_coord,
+                greedy_chain_mtp=True)
+            tok1 = torch.tensor([[10, 20, 30, 40]], dtype=torch.long)
+            pt_l1, pt_m1, pt_p5 = model.decode_tokens(
+                tok1, memory=None, return_mtp=True, return_aux=False,
+                past_kvs=pt_p1, use_cache=True, coord_feat=pt_coord,
+                greedy_chain_mtp=True)
+            pt_p2 = {
+                "self_banks": [
+                    ((kv[0][:, :, :2, :], kv[1][:, :, :2, :]) if kv is not None else None)
+                    for kv in pt_p5["self_banks"]
+                ],
+                "cross_banks": pt_p5["cross_banks"],
+            }
+            tok2 = torch.tensor([[55, 66]], dtype=torch.long)
+            pt_lrw, pt_mrw, _ = model.decode_tokens(
+                tok2, memory=None, return_mtp=True, return_aux=False,
+                past_kvs=pt_p2, use_cache=True, coord_feat=pt_coord,
+                greedy_chain_mtp=True)
+        return (pt_cks, pt_cvs, pt_coord,
+                (pt_l0, pt_m0), (pt_l1, pt_m1), (pt_lrw, pt_mrw))
+
+    def test_flag_01_encoder_parity(self) -> None:
+        pt_cks, pt_cvs, _, _, _, _ = self._torch_refs()
+        for target in ("webgpu", "cpu"):
+            entry = self.manifest_fp32["targets"][target]
+            enc_sess = _make_ort_session(self.out_fp32 / entry["encoder_file"])
+            enc_outs = enc_sess.run(None, {"image": self.img_np})
+            ort_cks, ort_cvs = enc_outs[: self.n_dec], enc_outs[self.n_dec:]
+            max_diff = 0.0
+            for i in range(self.n_dec):
+                self.assertEqual(ort_cks[i].shape, (1, self.kk, pt_cks[i].shape[2], self.kd))
+                self.assertEqual(ort_cvs[i].shape, pt_cvs[i].shape)
+                max_diff = max(
+                    max_diff,
+                    float(np.max(np.abs(ort_cks[i] - pt_cks[i]))),
+                    float(np.max(np.abs(ort_cvs[i] - pt_cvs[i]))),
+                )
+            self.assertLess(max_diff, 1e-3, f"{target} flagship-tiny encoder diff={max_diff}")
+            print(f"[parity-flag:{target}] enc={max_diff:.2e}", flush=True)
+
+    def test_flag_02_decoder_parity_and_rewind(self) -> None:
+        _, _, _, (pt_l0, pt_m0), (pt_l1, pt_m1), (pt_lrw, pt_mrw) = self._torch_refs()
+        n_dec, n_mtp = self.n_dec, self.n_mtp
+        for target in ("webgpu", "cpu"):
+            entry = self.manifest_fp32["targets"][target]
+            enc_sess = _make_ort_session(self.out_fp32 / entry["encoder_file"])
+            dec_sess = _make_ort_session(self.out_fp32 / entry["decoder_file"])
+            enc_outs = enc_sess.run(None, {"image": self.img_np})
+            ort_cks, ort_cvs = enc_outs[:n_dec], enc_outs[n_dec:]
+
+            def _run(toks: np.ndarray, pos: int, pks, pvs):
+                feed: Dict[str, np.ndarray] = {
+                    "token_ids": toks.astype(np.int64),
+                    "step_pos": np.array([pos], dtype=np.int64),
+                }
+                for i in range(n_dec):
+                    feed[f"past_k_{i}"] = pks[i]
+                    feed[f"past_v_{i}"] = pvs[i]
+                    feed[f"cross_k_{i}"] = ort_cks[i]
+                    feed[f"cross_v_{i}"] = ort_cvs[i]
+                outs = dec_sess.run(None, feed)
+                return outs[0], outs[1:1 + n_mtp], outs[1 + n_mtp:1 + n_mtp + n_dec], outs[1 + n_mtp + n_dec:]
+
+            ek = [np.zeros((1, self.self_kv, 0, self.hd), dtype=np.float32) for _ in range(n_dec)]
+            ev = [np.zeros((1, self.self_kv, 0, self.hd), dtype=np.float32) for _ in range(n_dec)]
+            l0, m0, pk1, pv1 = _run(np.array([[uni_omr_v2.BOS_ID]]), 0, ek, ev)
+            d_l0 = float(np.max(np.abs(l0 - pt_l0.numpy())))
+            d_m0 = max(float(np.max(np.abs(a - b.numpy()))) for a, b in zip(m0, pt_m0))
+            self.assertLess(d_l0, 1e-3, f"{target} flagship-tiny T=1 logits diff={d_l0}")
+            self.assertLess(d_m0, 1e-3, f"{target} flagship-tiny T=1 mtp diff={d_m0}")
+            l1, m1, pk5, pv5 = _run(np.array([[10, 20, 30, 40]]), 1, pk1, pv1)
+            d_l1 = float(np.max(np.abs(l1 - pt_l1.numpy())))
+            d_m1 = max(float(np.max(np.abs(a - b.numpy()))) for a, b in zip(m1, pt_m1))
+            self.assertLess(d_l1, 1e-3, f"{target} flagship-tiny T=4 logits diff={d_l1}")
+            self.assertLess(d_m1, 1e-3, f"{target} flagship-tiny T=4 mtp diff={d_m1}")
+            for j in range(n_mtp):
+                self.assertEqual(int(np.argmax(m1[j][0, -1, :])), int(pt_m1[j][0, -1, :].argmax().item()))
+            lrw, mrw, _, _ = _run(np.array([[55, 66]]), 2, pk5, pv5)
+            d_rw = float(np.max(np.abs(lrw - pt_lrw.numpy())))
+            d_mrw = max(float(np.max(np.abs(a - b.numpy()))) for a, b in zip(mrw, pt_mrw))
+            self.assertLess(d_rw, 1e-3, f"{target} flagship-tiny rewind diff={d_rw}")
+            self.assertLess(d_mrw, 1e-3, f"{target} flagship-tiny rewind mtp diff={d_mrw}")
+            print(
+                f"[parity-flag:{target}] T1={d_l0:.2e} T4={d_l1:.2e} rewind={d_rw:.2e} "
+                f"mtp_max={max(d_m0, d_m1, d_mrw):.2e}",
+                flush=True,
+            )
+
+    def test_flag_03_onnx_checker(self) -> None:
+        import onnx
+
+        for target in ("webgpu", "npu", "cpu"):
+            entry = self.manifest_fp32["targets"][target]
+            for key in ("encoder_file", "decoder_file"):
+                onnx.checker.check_model(str(self.out_fp32 / entry[key]))
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
