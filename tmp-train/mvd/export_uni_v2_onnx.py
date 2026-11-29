@@ -75,8 +75,7 @@ def _assert_no_unsupported_iter15_flags(cfg: uni_omr_v2.UniOMRv2Config) -> None:
         unsupported.append("use_diff_cross_attn=True")
     if bool(getattr(cfg, "use_coordkey_ca", False)):
         unsupported.append("use_coordkey_ca=True")
-    if bool(getattr(cfg, "use_chained_mtp", False)):
-        unsupported.append("use_chained_mtp=True")
+    # Chained MTP is lowered (spike 2: all-T greedy argmax-feedback chain).
     if int(getattr(cfg, "mode_gate_layers", 0)) > 0:
         unsupported.append(f"mode_gate_layers={int(cfg.mode_gate_layers)}")
     if bool(getattr(cfg, "use_quantvla_head_temp", False)):
@@ -119,6 +118,35 @@ def _apply_rope_single_onnx(
     s = sin[..., :half]
     x1, x2 = x.chunk(2, dim=-1)
     return torch.cat((x1 * c - x2 * s, x2 * c + x1 * s), dim=-1)
+
+
+def _chained_mtp_onnx(
+    h_out: torch.Tensor,
+    main_logits: torch.Tensor,
+    tok_emb: torch.nn.Embedding,
+    mtp_heads: Sequence[torch.nn.Module],
+    lm_head: torch.nn.Linear,
+) -> List[torch.Tensor]:
+    """All-T greedy argmax-feedback chain for DeepSeek-V3 sequential MTP heads.
+
+    ``mtp_logits_j[t]`` = head-j logits of the chain seeded with
+    ``argmax(main_logits[t])``, advancing
+    with each head's own argmax — exactly ``draft_mtp_tokens`` at the position
+    the web runtime reads (``acceptedCount - 1``). All ops (Embedding/Gather,
+    RMSNorm, Concat, SiLU, ArgMax) are stock opset-17 ONNX.
+    """
+    mtp_logits: List[torch.Tensor] = []
+    h_prev = h_out
+    prev_logits = main_logits
+    for head in mtp_heads:
+        next_tok = prev_logits.argmax(dim=-1)
+        next_emb = tok_emb(next_tok).to(h_prev.dtype)
+        h_k = head(h_prev, next_emb)
+        logits_k = lm_head(h_k)
+        mtp_logits.append(logits_k)
+        h_prev = h_k
+        prev_logits = logits_k
+    return mtp_logits
 
 
 def _yoco_self_kv_heads(cfg: uni_omr_v2.UniOMRv2Config) -> int:
@@ -846,6 +874,7 @@ class UniOMRv2DecoderDynamicONNX(nn.Module):
         self.dec_norm = model.dec_norm
         self.lm_head = model.lm_head
         self.mtp_heads = model.mtp_heads
+        self.use_chained_mtp = bool(model.cfg.use_chained_mtp)
         self.register_buffer(
             "rope1d_inv_freq",
             model.rope1d.inv_freq.detach().clone().to(torch.float32),
@@ -973,13 +1002,17 @@ class UniOMRv2DecoderDynamicONNX(nn.Module):
         h_out = _rms_norm_onnx(x, self.dec_norm.weight, self.dec_norm.eps)  # (1, T, D)
         logits = self.lm_head(h_out)  # (1, T, vocab_size)
 
-        # All-T MTP draft heads (plain parallel heads; chained MTP is spike 2).
-        mtp_logits: List[torch.Tensor] = []
-        for head in self.mtp_heads:
-            h_mtp = h_out + F.silu(
-                head.proj(_rms_norm_onnx(h_out, head.norm.weight, head.norm.eps))
-            )
-            mtp_logits.append(self.lm_head(h_mtp))  # (1, T, vocab_size)
+        # All-T MTP draft heads (plain parallel heads, or the chained
+        # argmax-feedback chain under use_chained_mtp).
+        if self.use_chained_mtp:
+            mtp_logits = _chained_mtp_onnx(h_out, logits, self.tok_emb, self.mtp_heads, self.lm_head)
+        else:
+            mtp_logits = []
+            for head in self.mtp_heads:
+                h_mtp = h_out + F.silu(
+                    head.proj(_rms_norm_onnx(h_out, head.norm.weight, head.norm.eps))
+                )
+                mtp_logits.append(self.lm_head(h_mtp))  # (1, T, vocab_size)
 
         return (logits, *mtp_logits, *present_ks, *present_vs)
 
@@ -1087,12 +1120,15 @@ class UniOMRv2DecoderDynamicONNX(nn.Module):
         logits = self.lm_head(h_out)  # (1, T, vocab_size)
 
         # All-T MTP draft heads (eliminates post-mismatch T=1 fallback steps!).
-        mtp_logits: List[torch.Tensor] = []
-        for head in self.mtp_heads:
-            h_mtp = h_out + F.silu(
-                head.proj(_rms_norm_onnx(h_out, head.norm.weight, head.norm.eps))
-            )
-            mtp_logits.append(self.lm_head(h_mtp))  # (1, T, vocab_size)
+        if self.use_chained_mtp:
+            mtp_logits = _chained_mtp_onnx(h_out, logits, self.tok_emb, self.mtp_heads, self.lm_head)
+        else:
+            mtp_logits = []
+            for head in self.mtp_heads:
+                h_mtp = h_out + F.silu(
+                    head.proj(_rms_norm_onnx(h_out, head.norm.weight, head.norm.eps))
+                )
+                mtp_logits.append(self.lm_head(h_mtp))  # (1, T, vocab_size)
 
         return (logits, *mtp_logits, *present_ks, *present_vs)
 
@@ -1152,6 +1188,7 @@ class UniOMRv2DecoderNPUONNX(nn.Module):
         self.dec_norm = model.dec_norm
         self.lm_head = model.lm_head
         self.mtp_heads = model.mtp_heads
+        self.use_chained_mtp = bool(model.cfg.use_chained_mtp)
         self.register_buffer(
             "rope1d_inv_freq",
             model.rope1d.inv_freq.detach().clone().to(torch.float32),
@@ -1277,12 +1314,15 @@ class UniOMRv2DecoderNPUONNX(nn.Module):
         h_out = _rms_norm_onnx(x, self.dec_norm.weight, self.dec_norm.eps)
         logits = self.lm_head(h_out)
 
-        mtp_logits: List[torch.Tensor] = []
-        for head in self.mtp_heads:
-            h_mtp = h_out + F.silu(
-                head.proj(_rms_norm_onnx(h_out, head.norm.weight, head.norm.eps))
-            )
-            mtp_logits.append(self.lm_head(h_mtp))
+        if self.use_chained_mtp:
+            mtp_logits = _chained_mtp_onnx(h_out, logits, self.tok_emb, self.mtp_heads, self.lm_head)
+        else:
+            mtp_logits = []
+            for head in self.mtp_heads:
+                h_mtp = h_out + F.silu(
+                    head.proj(_rms_norm_onnx(h_out, head.norm.weight, head.norm.eps))
+                )
+                mtp_logits.append(self.lm_head(h_mtp))
 
         return (logits, *mtp_logits, *present_ks, *present_vs)
 
@@ -1387,12 +1427,15 @@ class UniOMRv2DecoderNPUONNX(nn.Module):
         h_out = _rms_norm_onnx(x, self.dec_norm.weight, self.dec_norm.eps)
         logits = self.lm_head(h_out)  # (1, T, vocab_size)
 
-        mtp_logits: List[torch.Tensor] = []
-        for head in self.mtp_heads:
-            h_mtp = h_out + F.silu(
-                head.proj(_rms_norm_onnx(h_out, head.norm.weight, head.norm.eps))
-            )
-            mtp_logits.append(self.lm_head(h_mtp))
+        if self.use_chained_mtp:
+            mtp_logits = _chained_mtp_onnx(h_out, logits, self.tok_emb, self.mtp_heads, self.lm_head)
+        else:
+            mtp_logits = []
+            for head in self.mtp_heads:
+                h_mtp = h_out + F.silu(
+                    head.proj(_rms_norm_onnx(h_out, head.norm.weight, head.norm.eps))
+                )
+                mtp_logits.append(self.lm_head(h_mtp))
 
         return (logits, *mtp_logits, *present_ks, *present_vs)
 
