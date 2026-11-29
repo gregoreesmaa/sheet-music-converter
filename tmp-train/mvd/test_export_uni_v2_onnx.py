@@ -471,5 +471,211 @@ class TestExportUniV2ONNX(unittest.TestCase):
             )
 
 
+def build_tiny_yoco_test_model(seed: int = 5678) -> Tuple[uni_omr_v2.UniOMRv2Net, uni_omr_v2.UniOMRv2Config]:
+    """Deterministic tiny YOCO-bank UniOMRv2Net for the Iter-15 spike.
+
+    Mirrors the flagship bank structure at toy scale: even layers own self-KV
+    (6 self banks at n_dec=12 → 2 banks here), heterogeneous head counts
+    (self 2 vs cross 4, flagship 6 vs 12), ResFormer value residuals, and the
+    pair-based iRoPE schedule (irope_nope_every=4 → layers 0,1 roped; 2,3 not).
+    """
+    torch.manual_seed(seed)
+    cfg = uni_omr_v2.UniOMRv2Config(
+        d_model=64,
+        n_heads=4,
+        n_kv_heads=2,
+        n_axial_layers=1,
+        n_global_layers=1,
+        n_dec_layers=4,
+        ffn_mult=2.0,
+        axial_ffn_mult=2.0,
+        dropout=0.0,
+        backbone_channels=(16, 24, 32, 48),
+        backbone_blocks=(1, 1, 1, 1),
+        backbone_expand=2.0,
+        router_hidden=32,
+        max_mem_tokens=64,
+        n_bg_summary=4,
+        mtp_k=2,
+        irope_nope_every=4,
+        n_register_tokens=2,
+        use_sys_y_aux=False,
+        use_sys_count_aux=False,
+        use_staff_seg_aux=False,
+        use_stroke_hog_head=False,
+        use_yoco_cla=True,
+        yoco_cross_banks=(0, 1, 3),
+        yoco_cross_kv_heads=4,
+        yoco_self_kv_heads=2,
+        use_resformer_v_res=True,
+    )
+    model = uni_omr_v2.UniOMRv2Net(cfg).eval()
+    return model, cfg
+
+
+class TestExportUniV2ONNXYoco(unittest.TestCase):
+    """Isolated YOCO-bank spike: bank-routed export must match torch exactly.
+
+    IO contract is UNCHANGED (per-layer cross_k_*/present_k_* names); consumer
+    layers share their bank producer's tensors under their own names.
+    """
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        torch.set_num_threads(4)
+        cls.model, cls.cfg = build_tiny_yoco_test_model()
+        cls.n_dec = int(cls.cfg.n_dec_layers)
+        cls.self_kv = int(cls.cfg.yoco_self_kv_heads or cls.cfg.n_kv_heads)
+        cls.cross_kv = int(cls.cfg.yoco_cross_kv_heads or cls.cfg.n_kv_heads)
+        cls.hd = int(cls.cfg.d_model) // int(cls.cfg.n_heads)
+        cls.bank_of = tuple(cls.model._cross_bank_of_layer)
+        rng = np.random.default_rng(7)
+        img = np.full((1, 3, 96, 128), 0.92, dtype=np.float32)
+        img[:, :, :4, :] = 0.05
+        img[:, :, -4:, :] = 0.05
+        for y in range(20, 80, 12):
+            img[:, :, y : y + 2, 12:116] = 0.08
+        img += rng.normal(0.0, 0.02, size=img.shape).astype(np.float32)
+        cls.img_np = np.clip(img, 0.0, 1.0)
+        cls.img_t = torch.from_numpy(cls.img_np)
+
+        cls.tmp_fp32 = tempfile.TemporaryDirectory(prefix="uni_v2_yoco_")
+        cls.out_fp32 = Path(cls.tmp_fp32.name)
+        cls.manifest_fp32 = exp.export_all_targets(
+            model=cls.model,
+            cfg=cls.cfg,
+            out_dir=cls.out_fp32,
+            targets=("webgpu", "npu", "cpu"),
+            opset=17,
+            quantize=False,
+            attn_chunk_q=8,
+            npu_hw=(96, 128),
+            npu_k_mem=20,
+            npu_kv_max_len=16,
+            npu_dec_t=2,
+            dummy_hw=(64, 64),
+        )
+
+    @classmethod
+    def tearDownClass(cls) -> None:
+        cls.tmp_fp32.cleanup()
+
+    def _torch_refs(self):
+        model = self.model
+        n_dec = self.n_dec
+        with torch.no_grad():
+            pt_mem_levels, _, _ = model.encode_image(self.img_t, return_aux=False)
+            pt_banks = model.precompute_cross_kv(pt_mem_levels)
+            self.assertIsInstance(pt_banks, dict)
+            pt_cross_ks = [pt_banks["cross_banks"][self.bank_of[i]][0].numpy() for i in range(n_dec)]
+            pt_cross_vs = [pt_banks["cross_banks"][self.bank_of[i]][1].numpy() for i in range(n_dec)]
+            tok0 = torch.tensor([[uni_omr_v2.BOS_ID]], dtype=torch.long)
+            pt_l0, pt_m0, pt_past1 = model.decode_tokens(
+                tok0, memory=None, return_mtp=True, return_aux=False, past_kvs=pt_banks, use_cache=True
+            )
+            tok1 = torch.tensor([[10, 20, 30, 40]], dtype=torch.long)
+            pt_l1, pt_m1, pt_past5 = model.decode_tokens(
+                tok1, memory=None, return_mtp=True, return_aux=False, past_kvs=pt_past1, use_cache=True
+            )
+            pt_past2 = {
+                "self_banks": [
+                    ((kv[0][:, :, :2, :], kv[1][:, :, :2, :]) if kv is not None else None)
+                    for kv in pt_past5["self_banks"]
+                ],
+                "cross_banks": pt_past5["cross_banks"],
+            }
+            tok2 = torch.tensor([[55, 66]], dtype=torch.long)
+            pt_lrw, pt_mrw, _ = model.decode_tokens(
+                tok2, memory=None, return_mtp=True, return_aux=False, past_kvs=pt_past2, use_cache=True
+            )
+        return pt_cross_ks, pt_cross_vs, (pt_l0, pt_m0, pt_past1), (pt_l1, pt_m1, pt_past5), (pt_lrw, pt_mrw, pt_past2)
+
+    def test_yoco_01_encoder_bank_parity(self) -> None:
+        pt_cross_ks, pt_cross_vs, _, _, _ = self._torch_refs()
+        for target in ("webgpu", "cpu"):
+            entry = self.manifest_fp32["targets"][target]
+            enc_sess = _make_ort_session(self.out_fp32 / entry["encoder_file"])
+            enc_outs = enc_sess.run(None, {"image": self.img_np})
+            ort_cks = enc_outs[: self.n_dec]
+            ort_cvs = enc_outs[self.n_dec : 2 * self.n_dec]
+            max_diff = 0.0
+            for i in range(self.n_dec):
+                self.assertEqual(ort_cks[i].shape, pt_cross_ks[i].shape)
+                self.assertEqual(ort_cks[i].shape[1], self.cross_kv)
+                max_diff = max(
+                    max_diff,
+                    float(np.max(np.abs(ort_cks[i] - pt_cross_ks[i]))),
+                    float(np.max(np.abs(ort_cvs[i] - pt_cross_vs[i]))),
+                )
+            self.assertLess(max_diff, 1e-3, f"{target} YOCO encoder diff={max_diff}")
+            print(f"[parity-yoco:{target}] enc={max_diff:.2e}", flush=True)
+
+    def test_yoco_02_decoder_parity_and_rewind(self) -> None:
+        pt_cks, pt_cvs, (pt_l0, pt_m0, _), (pt_l1, pt_m1, _), (pt_lrw, pt_mrw, _) = self._torch_refs()
+        n_mtp = len(self.model.mtp_heads)
+        for target in ("webgpu", "cpu"):
+            entry = self.manifest_fp32["targets"][target]
+            enc_sess = _make_ort_session(self.out_fp32 / entry["encoder_file"])
+            dec_sess = _make_ort_session(self.out_fp32 / entry["decoder_file"])
+            enc_outs = enc_sess.run(None, {"image": self.img_np})
+            ort_cks = enc_outs[: self.n_dec]
+            ort_cvs = enc_outs[self.n_dec : 2 * self.n_dec]
+
+            def _run(toks: np.ndarray, pos: int, pks, pvs):
+                feed: Dict[str, np.ndarray] = {
+                    "token_ids": toks.astype(np.int64),
+                    "step_pos": np.array([pos], dtype=np.int64),
+                }
+                for i in range(self.n_dec):
+                    feed[f"past_k_{i}"] = pks[i]
+                    feed[f"past_v_{i}"] = pvs[i]
+                    feed[f"cross_k_{i}"] = ort_cks[i]
+                    feed[f"cross_v_{i}"] = ort_cvs[i]
+                outs = dec_sess.run(None, feed)
+                n = self.n_dec
+                return outs[0], outs[1 : 1 + n_mtp], outs[1 + n_mtp : 1 + n_mtp + n], outs[1 + n_mtp + n :]
+
+            ek = [np.zeros((1, self.self_kv, 0, self.hd), dtype=np.float32) for _ in range(self.n_dec)]
+            ev = [np.zeros((1, self.self_kv, 0, self.hd), dtype=np.float32) for _ in range(self.n_dec)]
+            l0, m0, pk1, pv1 = _run(np.array([[uni_omr_v2.BOS_ID]]), 0, ek, ev)
+            self.assertEqual(pk1[0].shape, (1, self.self_kv, 1, self.hd))
+            # Consumer layers share their bank producer's present tensor exactly.
+            for consumer, producer in ((1, 0), (3, 2)):
+                self.assertTrue(np.array_equal(pk1[consumer], pk1[producer]))
+                self.assertTrue(np.array_equal(pv1[consumer], pv1[producer]))
+            d_l0 = float(np.max(np.abs(l0 - pt_l0.numpy())))
+            d_m0 = max(float(np.max(np.abs(a - b.numpy()))) for a, b in zip(m0, pt_m0))
+            self.assertLess(d_l0, 1e-3, f"{target} YOCO T=1 logits diff={d_l0}")
+            self.assertLess(d_m0, 1e-3, f"{target} YOCO T=1 mtp diff={d_m0}")
+
+            l1, m1, pk5, pv5 = _run(np.array([[10, 20, 30, 40]]), 1, pk1, pv1)
+            self.assertEqual(pk5[0].shape, (1, self.self_kv, 5, self.hd))
+            for consumer, producer in ((1, 0), (3, 2)):
+                self.assertTrue(np.array_equal(pk5[consumer], pk5[producer]))
+            d_l1 = float(np.max(np.abs(l1 - pt_l1.numpy())))
+            d_m1 = max(float(np.max(np.abs(a - b.numpy()))) for a, b in zip(m1, pt_m1))
+            self.assertLess(d_l1, 1e-3, f"{target} YOCO T=4 logits diff={d_l1}")
+            self.assertLess(d_m1, 1e-3, f"{target} YOCO T=4 mtp diff={d_m1}")
+
+            lrw, mrw, _, _ = _run(np.array([[55, 66]]), 2, pk5, pv5)
+            d_rw = float(np.max(np.abs(lrw - pt_lrw.numpy())))
+            d_mrw = max(float(np.max(np.abs(a - b.numpy()))) for a, b in zip(mrw, pt_mrw))
+            self.assertLess(d_rw, 1e-3, f"{target} YOCO rewind diff={d_rw}")
+            self.assertLess(d_mrw, 1e-3, f"{target} YOCO rewind mtp diff={d_mrw}")
+            print(
+                f"[parity-yoco:{target}] T1={d_l0:.2e} T4={d_l1:.2e} rewind={d_rw:.2e} "
+                f"mtp_max={max(d_m0, d_m1, d_mrw):.2e}",
+                flush=True,
+            )
+
+    def test_yoco_03_onnx_checker(self) -> None:
+        import onnx
+
+        for target in ("webgpu", "npu", "cpu"):
+            entry = self.manifest_fp32["targets"][target]
+            for key in ("encoder_file", "decoder_file"):
+                onnx.checker.check_model(str(self.out_fp32 / entry[key]))
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
