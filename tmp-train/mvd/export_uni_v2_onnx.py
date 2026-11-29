@@ -59,9 +59,8 @@ VALID_TARGETS = ("webgpu", "npu", "cpu")
 def _assert_no_unsupported_iter15_flags(cfg: uni_omr_v2.UniOMRv2Config) -> None:
     """Fail fast if any Iter-15-only architecture flag is enabled (ONNX lowering not yet implemented)."""
     unsupported: List[str] = []
-    if bool(getattr(cfg, "use_yoco_cla", False)):
-        unsupported.append("use_yoco_cla=True")
-    else:
+    # YOCO-CLA bank routing is lowered (spike 1); heterogeneous head counts ride along.
+    if not bool(getattr(cfg, "use_yoco_cla", False)):
         yoco_self_kv = getattr(cfg, "yoco_self_kv_heads", None)
         if yoco_self_kv is not None and int(yoco_self_kv) != int(cfg.n_kv_heads):
             unsupported.append(
@@ -103,6 +102,41 @@ def _rms_norm_onnx(x: torch.Tensor, weight: torch.Tensor, eps: float) -> torch.T
 def _rotate_half(x: torch.Tensor) -> torch.Tensor:
     half = x.shape[-1] // 2
     return torch.cat((-x[..., half:], x[..., :half]), dim=-1)
+
+
+def _apply_rope_single_onnx(
+    x: torch.Tensor,
+    cos: torch.Tensor,
+    sin: torch.Tensor,
+) -> torch.Tensor:
+    """Rotary embeddings on one tensor ``(B, H, L, D)`` (YOCO consumer layers).
+
+    Mirrors ``uni_omr_v2._apply_rope_single``: avoids double rotation when the
+    K/V bank was already roped by its producer layer.
+    """
+    half = x.shape[-1] // 2
+    c = cos[..., :half]
+    s = sin[..., :half]
+    x1, x2 = x.chunk(2, dim=-1)
+    return torch.cat((x1 * c - x2 * s, x2 * c + x1 * s), dim=-1)
+
+
+def _yoco_self_kv_heads(cfg: uni_omr_v2.UniOMRv2Config) -> int:
+    """Self-attention KV head count (heterogeneous under YOCO-CLA)."""
+    if bool(getattr(cfg, "use_yoco_cla", False)):
+        v = getattr(cfg, "yoco_self_kv_heads", None)
+        if v is not None:
+            return int(v)
+    return int(cfg.n_kv_heads)
+
+
+def _yoco_cross_kv_heads(cfg: uni_omr_v2.UniOMRv2Config) -> int:
+    """Cross-attention KV head count (heterogeneous under YOCO-CLA)."""
+    if bool(getattr(cfg, "use_yoco_cla", False)):
+        v = getattr(cfg, "yoco_cross_kv_heads", None)
+        if v is not None:
+            return int(v)
+    return int(cfg.n_kv_heads)
 
 
 def _apply_rope(
@@ -258,13 +292,30 @@ class UniOMRv2EncoderONNX(nn.Module):
 
         # DeepStack fusions + pre-projected decoder cross-attention K/V (compact n_kv_heads)
         self.deepstack_fusions = model.deepstack_fusions
-        self.cross_k_projs = nn.ModuleList([l.cross_attn.k_proj for l in model.dec_layers])
-        self.cross_k_norms = nn.ModuleList([l.cross_attn.k_norm for l in model.dec_layers])
-        self.cross_v_projs = nn.ModuleList([l.cross_attn.v_proj for l in model.dec_layers])
+        self.use_yoco = bool(model.cfg.use_yoco_cla)
+        self.cross_kv_heads = _yoco_cross_kv_heads(model.cfg)
+        if self.use_yoco:
+            # YOCO-CLA: consumer layers own no K/V (k_proj=None); resolve each
+            # layer to its cross-bank producer's projections. Output IO keeps
+            # per-layer cross_k_*/cross_v_* names (bank tensors duplicated).
+            self.cross_bank_of_layer = tuple(model._cross_bank_of_layer)
+            self.yoco_cross_banks = tuple(model.yoco_cross_banks)
+            owner_of = [self.yoco_cross_banks[b] for b in self.cross_bank_of_layer]
+            self.cross_k_projs = nn.ModuleList([model.dec_layers[o].cross_attn.k_proj for o in owner_of])
+            self.cross_k_norms = nn.ModuleList([model.dec_layers[o].cross_attn.k_norm for o in owner_of])
+            self.cross_v_projs = nn.ModuleList([model.dec_layers[o].cross_attn.v_proj for o in owner_of])
+            self.yoco_cross_owners = nn.ModuleList([model.dec_layers[o].cross_attn for o in owner_of])
+        else:
+            self.cross_bank_of_layer = ()
+            self.yoco_cross_banks = ()
+            self.cross_k_projs = nn.ModuleList([l.cross_attn.k_proj for l in model.dec_layers])
+            self.cross_k_norms = nn.ModuleList([l.cross_attn.k_norm for l in model.dec_layers])
+            self.cross_v_projs = nn.ModuleList([l.cross_attn.v_proj for l in model.dec_layers])
+            self.yoco_cross_owners = nn.ModuleList()
 
         self.d_model = int(model.cfg.d_model)
         self.n_heads = int(model.cfg.n_heads)
-        self.n_kv_heads = int(model.cfg.n_kv_heads)
+        self.n_kv_heads = self.cross_kv_heads if self.use_yoco else int(model.cfg.n_kv_heads)
         self.head_dim = self.d_model // self.n_heads
         self.n_dec_layers = int(model.cfg.n_dec_layers)
         self.irope_nope_every = int(model.cfg.irope_nope_every)
@@ -703,6 +754,31 @@ class UniOMRv2EncoderONNX(nn.Module):
         level_mems = (mem_post_merger, mem_global_mid)
         cross_ks: List[torch.Tensor] = []
         cross_vs: List[torch.Tensor] = []
+        if self.use_yoco:
+            # YOCO-CLA: precompute one K/V bank per cross-bank producer (with the
+            # producer's ResFormer value residual via compute_kv), then duplicate
+            # the bank tensors under each layer's cross_k_*/cross_v_* output name.
+            bank_ks: List[torch.Tensor] = []
+            bank_vs: List[torch.Tensor] = []
+            cross_v0: Optional[torch.Tensor] = None
+            for bi, prod in enumerate(self.yoco_cross_banks):
+                if bi < len(self.deepstack_fusions):
+                    ds = self.deepstack_fusions[bi]
+                    layer_mem = mem_final + torch.tanh(ds.gate) * ds.proj(
+                        _rms_norm_onnx(level_mems[bi], ds.norm.weight, ds.norm.eps)
+                    )
+                else:
+                    layer_mem = mem_final
+                ca = self.yoco_cross_owners[prod]
+                k, v = ca.compute_kv(layer_mem, coord_feat=None, v0=cross_v0)
+                if bi == 0:
+                    cross_v0 = v
+                bank_ks.append(k)
+                bank_vs.append(v)
+            for b in self.cross_bank_of_layer:
+                cross_ks.append(bank_ks[b])
+                cross_vs.append(bank_vs[b])
+            return tuple(cross_ks + cross_vs)
         for idx in range(self.n_dec_layers):
             if idx < len(self.deepstack_fusions):
                 ds = self.deepstack_fusions[idx]
@@ -750,6 +826,20 @@ class UniOMRv2DecoderDynamicONNX(nn.Module):
         self.head_dim = self.d_model // self.n_heads
         self.n_dec_layers = int(model.cfg.n_dec_layers)
         self.irope_nope_every = int(model.cfg.irope_nope_every)
+        # YOCO-CLA bank routing (heterogeneous self/cross head counts).
+        self.use_yoco = bool(model.cfg.use_yoco_cla)
+        self.self_kv_heads = _yoco_self_kv_heads(model.cfg)
+        self.cross_kv_heads = _yoco_cross_kv_heads(model.cfg)
+        self.n_rep_self = self.n_heads // self.self_kv_heads
+        self.n_rep_cross = self.n_heads // self.cross_kv_heads
+        if self.use_yoco:
+            self.cross_bank_of_layer = tuple(model._cross_bank_of_layer)
+            self.yoco_cross_banks = tuple(model.yoco_cross_banks)
+            self.n_self_banks = int(model._n_self_banks)
+        else:
+            self.cross_bank_of_layer = ()
+            self.yoco_cross_banks = ()
+            self.n_self_banks = int(model.cfg.n_dec_layers)
 
         self.tok_emb = model.tok_emb
         self.dec_layers = model.dec_layers
@@ -761,6 +851,137 @@ class UniOMRv2DecoderDynamicONNX(nn.Module):
             model.rope1d.inv_freq.detach().clone().to(torch.float32),
             persistent=False,
         )
+
+    def _forward_yoco(
+        self,
+        x: torch.Tensor,
+        t_len: int,
+        pos0: torch.Tensor,
+        cos1d: torch.Tensor,
+        sin1d: torch.Tensor,
+        causal_bias: torch.Tensor,
+        past_ks: Sequence[torch.Tensor],
+        past_vs: Sequence[torch.Tensor],
+        cross_ks: Sequence[torch.Tensor],
+        cross_vs: Sequence[torch.Tensor],
+    ) -> Tuple[torch.Tensor, ...]:
+        """YOCO-CLA bank-routed decode loop (dynamic KV slice).
+
+        Even layers own self-KV (one bank per pair); cross-KV is precomputed
+        per bank by the encoder and read directly under each layer's own
+        ``cross_k_*/cross_v_*`` input (the encoder duplicates bank tensors
+        under consumer names, so every input stays live in the graph).
+        Self-KV consumer layers reuse their bank's current-step tensors; their
+        (redundant but contract-required) ``past_k_*/past_v_*`` inputs are kept
+        live via an always-true ``Where`` fallback selecting the producer slice.
+        Present outputs keep per-layer ``present_k_*/present_v_*`` names with
+        consumer entries aliasing the producer bank tensor. Mirrors
+        ``UniOMRv2Net._decode_tokens_impl`` (use_cache + return_bank_state).
+        """
+        L = self.n_dec_layers
+        bank_past_k = [past_ks[2 * bi] for bi in range(self.n_self_banks)]
+        bank_past_v = [past_vs[2 * bi] for bi in range(self.n_self_banks)]
+        bank_cons_k = [past_ks[2 * bi + 1] if 2 * bi + 1 < L else None for bi in range(self.n_self_banks)]
+        bank_cons_v = [past_vs[2 * bi + 1] if 2 * bi + 1 < L else None for bi in range(self.n_self_banks)]
+        bank_cur_k: List[Optional[torch.Tensor]] = [None] * self.n_self_banks
+        bank_cur_v: List[Optional[torch.Tensor]] = [None] * self.n_self_banks
+        # Always-true selector: producer bank slice is authoritative; the
+        # consumer input rides along as the Where fallback so its IO slot is
+        # retained (the web runtime feeds every per-layer past_k_*/past_v_*).
+        keep_prod = (pos0 >= 0).view(1, 1, 1, 1)
+        self_v0: Optional[torch.Tensor] = None
+
+        present_ks: List[torch.Tensor] = [past_ks[0]] * L
+        present_vs: List[torch.Tensor] = [past_vs[0]] * L
+
+        for idx, layer in enumerate(self.dec_layers):
+            bi = idx // 2
+            # 1. Causal GQA self-attention with on-device KV slice + QK-Norm.
+            h = _rms_norm_onnx(x, layer.norm1.weight, layer.norm1.eps)
+            sa = layer.self_attn
+            q = _rms_norm_onnx(
+                sa.q_proj(h).reshape(1, t_len, self.n_heads, self.head_dim),
+                sa.q_norm.weight,
+                sa.q_norm.eps,
+            ).transpose(1, 2)
+            if layer.owns_self_kv:
+                k = _rms_norm_onnx(
+                    sa.k_proj(h).reshape(1, t_len, self.self_kv_heads, self.head_dim),
+                    sa.k_norm.weight,
+                    sa.k_norm.eps,
+                ).transpose(1, 2)
+                v = sa.v_proj(h).reshape(1, t_len, self.self_kv_heads, self.head_dim).transpose(1, 2)
+                if bool(getattr(sa, "use_v_res", False)) and self_v0 is not None:
+                    g = torch.sigmoid(sa.v_res_alpha).to(v.dtype)
+                    v = (1.0 - g) * v + g * self_v0
+                if bool(getattr(layer, "use_rope", True)):
+                    q, k = _apply_rope(q, k, cos1d, sin1d)
+                prod_k: torch.Tensor = bank_past_k[bi][:, :, :pos0, :]
+                prod_v: torch.Tensor = bank_past_v[bi][:, :, :pos0, :]
+                if bank_cons_k[bi] is not None and bank_cons_v[bi] is not None:
+                    prod_k = torch.where(keep_prod, prod_k, bank_cons_k[bi][:, :, :pos0, :])
+                    prod_v = torch.where(keep_prod, prod_v, bank_cons_v[bi][:, :, :pos0, :])
+                k_cat = torch.cat([prod_k, k], dim=2)
+                v_cat = torch.cat([prod_v, v], dim=2)
+                bank_cur_k[bi] = k_cat
+                bank_cur_v[bi] = v_cat
+                if idx == 0:
+                    self_v0 = v
+            else:
+                if bool(getattr(layer, "use_rope", True)):
+                    q = _apply_rope_single_onnx(q, cos1d, sin1d)
+                assert bank_cur_k[bi] is not None and bank_cur_v[bi] is not None
+                k_cat = bank_cur_k[bi]
+                v_cat = bank_cur_v[bi]
+
+            sa_out = (
+                _gqa_sdpa_qfold(q, k_cat, v_cat, self.self_kv_heads, self.n_rep_self, causal_bias=causal_bias)
+                .transpose(1, 2)
+                .contiguous()
+                .reshape(1, t_len, self.d_model)
+            )
+            x = x + sa.o_proj(sa_out)
+            present_ks[idx] = k_cat
+            present_vs[idx] = v_cat
+
+            # 2. Cross-attention using bank-routed pre-projected DeepStack K/V.
+            h2 = _rms_norm_onnx(x, layer.norm2.weight, layer.norm2.eps)
+            ca = layer.cross_attn
+            cq = _rms_norm_onnx(
+                ca.q_proj(h2).reshape(1, t_len, self.n_heads, self.head_dim),
+                ca.q_norm.weight,
+                ca.q_norm.eps,
+            ).transpose(1, 2)
+            # Cross K/V arrive precomputed (ResFormer value residual already
+            # blended once in the encoder precompute); use as-is like torch
+            # decode (past_kv pass-through, no re-blend).
+            ck = cross_ks[idx]
+            cv = cross_vs[idx]
+            ca_out = (
+                _gqa_sdpa_qfold(cq, ck, cv, self.cross_kv_heads, self.n_rep_cross, causal_bias=None)
+                .transpose(1, 2)
+                .contiguous()
+                .reshape(1, t_len, self.d_model)
+            )
+            x = x + ca.o_proj(ca_out)
+
+            # 3. SwiGLU FFN.
+            h3 = _rms_norm_onnx(x, layer.norm3.weight, layer.norm3.eps)
+            gate, up = layer.ffn.w_gate_up(h3).chunk(2, dim=-1)
+            x = x + layer.ffn.w_down(F.silu(gate) * up)
+
+        h_out = _rms_norm_onnx(x, self.dec_norm.weight, self.dec_norm.eps)  # (1, T, D)
+        logits = self.lm_head(h_out)  # (1, T, vocab_size)
+
+        # All-T MTP draft heads (plain parallel heads; chained MTP is spike 2).
+        mtp_logits: List[torch.Tensor] = []
+        for head in self.mtp_heads:
+            h_mtp = h_out + F.silu(
+                head.proj(_rms_norm_onnx(h_out, head.norm.weight, head.norm.eps))
+            )
+            mtp_logits.append(self.lm_head(h_mtp))  # (1, T, vocab_size)
+
+        return (logits, *mtp_logits, *present_ks, *present_vs)
 
     def forward(
         self,
@@ -793,6 +1014,12 @@ class UniOMRv2DecoderDynamicONNX(nn.Module):
         total_len = pos0 + t_len
         col_pos = torch.arange(total_len, dtype=torch.float32).view(1, 1, 1, -1)
         causal_bias = torch.clamp(col_pos - row_pos, min=0.0, max=1.0) * (-1e9)
+
+        if self.use_yoco:
+            return self._forward_yoco(
+                x, t_len, pos0, cos1d, sin1d, causal_bias,
+                past_ks, past_vs, cross_ks, cross_vs,
+            )
 
         present_ks: List[torch.Tensor] = []
         present_vs: List[torch.Tensor] = []
@@ -905,6 +1132,20 @@ class UniOMRv2DecoderNPUONNX(nn.Module):
         self.irope_nope_every = int(model.cfg.irope_nope_every)
         self.kv_max_len = int(kv_max_len)
         self.static_t = int(static_t)
+        # YOCO-CLA bank routing (heterogeneous self/cross head counts).
+        self.use_yoco = bool(model.cfg.use_yoco_cla)
+        self.self_kv_heads = _yoco_self_kv_heads(model.cfg)
+        self.cross_kv_heads = _yoco_cross_kv_heads(model.cfg)
+        self.n_rep_self = self.n_heads // self.self_kv_heads
+        self.n_rep_cross = self.n_heads // self.cross_kv_heads
+        if self.use_yoco:
+            self.cross_bank_of_layer = tuple(model._cross_bank_of_layer)
+            self.yoco_cross_banks = tuple(model.yoco_cross_banks)
+            self.n_self_banks = int(model._n_self_banks)
+        else:
+            self.cross_bank_of_layer = ()
+            self.yoco_cross_banks = ()
+            self.n_self_banks = int(model.cfg.n_dec_layers)
 
         self.tok_emb = model.tok_emb
         self.dec_layers = model.dec_layers
@@ -931,6 +1172,119 @@ class UniOMRv2DecoderNPUONNX(nn.Module):
             torch.arange(self.static_t, dtype=torch.long).view(1, 1, self.static_t, 1),
             persistent=False,
         )
+
+    def _forward_yoco_npu(
+        self,
+        x: torch.Tensor,
+        T: int,
+        step_pos: torch.Tensor,
+        cos1d: torch.Tensor,
+        sin1d: torch.Tensor,
+        causal_bias: torch.Tensor,
+        write_idx: torch.Tensor,
+        past_ks: Sequence[torch.Tensor],
+        past_vs: Sequence[torch.Tensor],
+        cross_ks: Sequence[torch.Tensor],
+        cross_vs: Sequence[torch.Tensor],
+    ) -> Tuple[torch.Tensor, ...]:
+        """YOCO-CLA bank-routed decode loop (static ring buffer).
+
+        Only self-KV bank producers scatter into the ring; consumers reuse the
+        producer buffer. Cross banks are static inputs routed per layer.
+        """
+        L = self.n_dec_layers
+        bank_buf_k = [past_ks[2 * bi] for bi in range(self.n_self_banks)]
+        bank_buf_v = [past_vs[2 * bi] for bi in range(self.n_self_banks)]
+        # Always-true selector retaining contract-required consumer past inputs
+        # (values are identical to the producer buffers; the producer is authoritative).
+        keep_buf = (step_pos >= 0).view(1, 1, 1, 1)
+        for bi in range(self.n_self_banks):
+            if 2 * bi + 1 < L:
+                bank_buf_k[bi] = torch.where(keep_buf, bank_buf_k[bi], past_ks[2 * bi + 1])
+                bank_buf_v[bi] = torch.where(keep_buf, bank_buf_v[bi], past_vs[2 * bi + 1])
+        self_v0: Optional[torch.Tensor] = None
+
+        present_ks: List[torch.Tensor] = [past_ks[0]] * L
+        present_vs: List[torch.Tensor] = [past_vs[0]] * L
+
+        for idx, layer in enumerate(self.dec_layers):
+            bi = idx // 2
+            h = _rms_norm_onnx(x, layer.norm1.weight, layer.norm1.eps)
+            sa = layer.self_attn
+            q = _rms_norm_onnx(
+                sa.q_proj(h).reshape(1, T, self.n_heads, self.head_dim),
+                sa.q_norm.weight,
+                sa.q_norm.eps,
+            ).transpose(1, 2)
+            if layer.owns_self_kv:
+                k = _rms_norm_onnx(
+                    sa.k_proj(h).reshape(1, T, self.self_kv_heads, self.head_dim),
+                    sa.k_norm.weight,
+                    sa.k_norm.eps,
+                ).transpose(1, 2)
+                v = sa.v_proj(h).reshape(1, T, self.self_kv_heads, self.head_dim).transpose(1, 2)
+                if bool(getattr(sa, "use_v_res", False)) and self_v0 is not None:
+                    g = torch.sigmoid(sa.v_res_alpha).to(v.dtype)
+                    v = (1.0 - g) * v + g * self_v0
+                if bool(getattr(layer, "use_rope", True)):
+                    q, k = _apply_rope(q, k, cos1d, sin1d)
+                k_buf = bank_buf_k[bi].scatter(2, write_idx, k)
+                v_buf = bank_buf_v[bi].scatter(2, write_idx, v)
+                bank_buf_k[bi] = k_buf
+                bank_buf_v[bi] = v_buf
+                if idx == 0:
+                    self_v0 = v
+            else:
+                if bool(getattr(layer, "use_rope", True)):
+                    q = _apply_rope_single_onnx(q, cos1d, sin1d)
+                k_buf = bank_buf_k[bi]
+                v_buf = bank_buf_v[bi]
+
+            sa_out = (
+                _gqa_sdpa_qfold(q, k_buf, v_buf, self.self_kv_heads, self.n_rep_self, causal_bias=causal_bias)
+                .transpose(1, 2)
+                .contiguous()
+                .reshape(1, T, self.d_model)
+            )
+            x = x + sa.o_proj(sa_out)
+            present_ks[idx] = k_buf
+            present_vs[idx] = v_buf
+
+            h2 = _rms_norm_onnx(x, layer.norm2.weight, layer.norm2.eps)
+            ca = layer.cross_attn
+            cq = _rms_norm_onnx(
+                ca.q_proj(h2).reshape(1, T, self.n_heads, self.head_dim),
+                ca.q_norm.weight,
+                ca.q_norm.eps,
+            ).transpose(1, 2)
+            # Cross K/V arrive precomputed (ResFormer value residual already
+            # blended once in the encoder precompute); use as-is like torch
+            # decode (past_kv pass-through, no re-blend).
+            ck = cross_ks[idx]
+            cv = cross_vs[idx]
+            ca_out = (
+                _gqa_sdpa_qfold(cq, ck, cv, self.cross_kv_heads, self.n_rep_cross, causal_bias=None)
+                .transpose(1, 2)
+                .contiguous()
+                .reshape(1, T, self.d_model)
+            )
+            x = x + ca.o_proj(ca_out)
+
+            h3 = _rms_norm_onnx(x, layer.norm3.weight, layer.norm3.eps)
+            gate, up = layer.ffn.w_gate_up(h3).chunk(2, dim=-1)
+            x = x + layer.ffn.w_down(F.silu(gate) * up)
+
+        h_out = _rms_norm_onnx(x, self.dec_norm.weight, self.dec_norm.eps)
+        logits = self.lm_head(h_out)
+
+        mtp_logits: List[torch.Tensor] = []
+        for head in self.mtp_heads:
+            h_mtp = h_out + F.silu(
+                head.proj(_rms_norm_onnx(h_out, head.norm.weight, head.norm.eps))
+            )
+            mtp_logits.append(self.lm_head(h_mtp))
+
+        return (logits, *mtp_logits, *present_ks, *present_vs)
 
     def forward(
         self,
@@ -960,9 +1314,16 @@ class UniOMRv2DecoderNPUONNX(nn.Module):
         causal_bias = torch.clamp(self.kv_pos_idx - row_pos, min=0.0, max=1.0) * (-1e9)
 
         # Static ScatterElements write indices for slots [step_pos .. step_pos + T - 1].
+        write_n_kv = self.self_kv_heads if self.use_yoco else self.n_kv_heads
         write_idx = (step_pos.view(1, 1, 1, 1) + self.t_arange_i).expand(
-            1, self.n_kv_heads, T, self.head_dim
+            1, write_n_kv, T, self.head_dim
         )
+
+        if self.use_yoco:
+            return self._forward_yoco_npu(
+                x, T, step_pos, cos1d, sin1d, causal_bias, write_idx,
+                past_ks, past_vs, cross_ks, cross_vs,
+            )
 
         present_ks: List[torch.Tensor] = []
         present_vs: List[torch.Tensor] = []
@@ -1363,6 +1724,8 @@ def _export_dynamic_target(
     head_dim = int(cfg.d_model) // n_heads
     n_mtp_heads = len(model.mtp_heads)
     mtp_k = n_mtp_heads + 1
+    self_kv_heads = _yoco_self_kv_heads(cfg)
+    cross_kv_heads = _yoco_cross_kv_heads(cfg)
 
     enc_wrapper = UniOMRv2EncoderONNX(
         model,
@@ -1403,10 +1766,10 @@ def _export_dynamic_target(
     bos_id = cfg.resolved_bos_id()
     dummy_toks = torch.full((1, 4), bos_id, dtype=torch.long)
     dummy_pos = torch.tensor([2], dtype=torch.long)
-    dummy_past_ks = [torch.zeros(1, n_kv_heads, 3, head_dim, dtype=torch.float32) for _ in range(n_dec)]
-    dummy_past_vs = [torch.zeros(1, n_kv_heads, 3, head_dim, dtype=torch.float32) for _ in range(n_dec)]
-    dummy_cross_ks = [torch.zeros(1, n_kv_heads, 16, head_dim, dtype=torch.float32) for _ in range(n_dec)]
-    dummy_cross_vs = [torch.zeros(1, n_kv_heads, 16, head_dim, dtype=torch.float32) for _ in range(n_dec)]
+    dummy_past_ks = [torch.zeros(1, self_kv_heads, 3, head_dim, dtype=torch.float32) for _ in range(n_dec)]
+    dummy_past_vs = [torch.zeros(1, self_kv_heads, 3, head_dim, dtype=torch.float32) for _ in range(n_dec)]
+    dummy_cross_ks = [torch.zeros(1, cross_kv_heads, 16, head_dim, dtype=torch.float32) for _ in range(n_dec)]
+    dummy_cross_vs = [torch.zeros(1, cross_kv_heads, 16, head_dim, dtype=torch.float32) for _ in range(n_dec)]
 
     dec_in_names = (
         ["token_ids", "step_pos"]
@@ -1540,6 +1903,8 @@ def _export_npu_target(
     head_dim = int(cfg.d_model) // n_heads
     n_mtp_heads = len(model.mtp_heads)
     mtp_k = n_mtp_heads + 1
+    self_kv_heads = _yoco_self_kv_heads(cfg)
+    cross_kv_heads = _yoco_cross_kv_heads(cfg)
 
     # Compute exact static k_mem produced by encoder for this bucket.
     n_grid = (h_st // 16) * (w_st // 16)
@@ -1584,10 +1949,10 @@ def _export_npu_target(
     bos_id = cfg.resolved_bos_id()
     dummy_toks = torch.full((1, npu_dec_t), bos_id, dtype=torch.long)
     dummy_pos = torch.tensor([0], dtype=torch.long)
-    dummy_past_ks = [torch.zeros(1, n_kv_heads, npu_kv_max_len, head_dim, dtype=torch.float32) for _ in range(n_dec)]
-    dummy_past_vs = [torch.zeros(1, n_kv_heads, npu_kv_max_len, head_dim, dtype=torch.float32) for _ in range(n_dec)]
-    dummy_cross_ks = [torch.zeros(1, n_kv_heads, eff_k_mem, head_dim, dtype=torch.float32) for _ in range(n_dec)]
-    dummy_cross_vs = [torch.zeros(1, n_kv_heads, eff_k_mem, head_dim, dtype=torch.float32) for _ in range(n_dec)]
+    dummy_past_ks = [torch.zeros(1, self_kv_heads, npu_kv_max_len, head_dim, dtype=torch.float32) for _ in range(n_dec)]
+    dummy_past_vs = [torch.zeros(1, self_kv_heads, npu_kv_max_len, head_dim, dtype=torch.float32) for _ in range(n_dec)]
+    dummy_cross_ks = [torch.zeros(1, cross_kv_heads, eff_k_mem, head_dim, dtype=torch.float32) for _ in range(n_dec)]
+    dummy_cross_vs = [torch.zeros(1, cross_kv_heads, eff_k_mem, head_dim, dtype=torch.float32) for _ in range(n_dec)]
 
     dec_in_names = (
         ["token_ids", "step_pos"]
