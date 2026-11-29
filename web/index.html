@@ -21,6 +21,12 @@
         <span id="badge-backend" class="badge badge-muted">ORT: Loading…</span>
         <span id="badge-wasm" class="badge badge-muted">mscz-rs WASM: Loading…</span>
         <span id="badge-models" class="badge badge-muted">Models: Checking…</span>
+        <label class="meta-pill" for="model-picker">Model
+          <select id="model-picker" aria-label="Recognition model">
+            <option value="student" selected>Student (fast)</option>
+            <option value="iter14">Iter14 (accurate)</option>
+          </select>
+        </label>
       </div>
     </header>
 

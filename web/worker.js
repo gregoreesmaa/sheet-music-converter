@@ -1789,6 +1789,9 @@ function argmaxLastSlice(logitsData, vocabSize) {
 }
 
 async function handleInit(msg = {}) {
+  // Model root is selectable per init (default preserves the shipped student):
+  // e.g. { modelDir: './models/iter14' } loads iter14's manifest + vocab + ONNX.
+  state.modelRoot = String(msg?.modelDir || './models').replace(/\/+$/, '');
   // 1. Initialize mscz-rs WASM
   try {
     await initMsczWasm();
@@ -1834,12 +1837,12 @@ async function handleInit(msg = {}) {
 
   // 3. Load UniOMR v2 (manifest.json) if present, else legacy v1 vocab.json
   try {
-    const v2Manifest = await fetchJsonOptional('./models/manifest.json');
+    const v2Manifest = await fetchJsonOptional(`${state.modelRoot}/manifest.json`);
     const isV2 = Boolean(v2Manifest && v2Manifest.schema_version === 2 && v2Manifest.arch === 'uni_omr_v2');
 
     if (isV2) {
       const vocabFile = v2Manifest.vocab_file || 'vocab.json';
-      const vocabRaw = await fetchJsonOptional(`./models/${vocabFile}`);
+      const vocabRaw = await fetchJsonOptional(`${state.modelRoot}/${vocabFile}`);
       if (!vocabRaw) {
         self.postMessage({ type: 'models-missing' });
         return;
@@ -1868,10 +1871,10 @@ async function handleInit(msg = {}) {
             decOutLoc[`present_k_${i}`] = 'gpu-buffer';
             decOutLoc[`present_v_${i}`] = 'gpu-buffer';
           }
-          wgEnc = await createOrtSession(ort, `./models/${selected.encoderFile}`, 'webgpu', {
+          wgEnc = await createOrtSession(ort, `${state.modelRoot}/${selected.encoderFile}`, 'webgpu', {
             preferredOutputLocation: 'gpu-buffer',
           });
-          wgDec = await createOrtSession(ort, `./models/${selected.decoderFile}`, 'webgpu', {
+          wgDec = await createOrtSession(ort, `${state.modelRoot}/${selected.decoderFile}`, 'webgpu', {
             preferredOutputLocation: decOutLoc,
           });
           await warmupWebGpuSessions(ort, wgEnc, wgDec, state.vocab);
@@ -1892,8 +1895,8 @@ async function handleInit(msg = {}) {
 
       if (!loaded) {
         const provider = selected.executionProvider || 'wasm';
-        state.encoderSession = await createOrtSession(ort, `./models/${selected.encoderFile}`, provider);
-        state.decoderSession = await createOrtSession(ort, `./models/${selected.decoderFile}`, provider);
+        state.encoderSession = await createOrtSession(ort, `${state.modelRoot}/${selected.encoderFile}`, provider);
+        state.decoderSession = await createOrtSession(ort, `${state.modelRoot}/${selected.decoderFile}`, provider);
         state.v2Target = selected;
         state.backend = provider;
         state.mtpK = Number(selected.mtpK || 1);
@@ -1904,6 +1907,7 @@ async function handleInit(msg = {}) {
       self.postMessage({
         type: 'models-ready',
         arch: 'uni_omr_v2',
+        modelRoot: state.modelRoot,
         backend: state.backend,
         capabilities: state.capabilities,
         numThreads: state.numThreads,

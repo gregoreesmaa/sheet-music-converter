@@ -63,10 +63,21 @@ sendClientLog('info', 'client_boot', {
 });
 
 // DOM refs
+const MODEL_DIRS = {
+  student: './models',
+  iter14: './models/iter14',
+};
+function modelLabelForDir(dir) {
+  for (const [key, path] of Object.entries(MODEL_DIRS)) {
+    if (path === dir) return key;
+  }
+  return dir || 'student';
+}
 const els = {
   badgeBackend: document.getElementById('badge-backend'),
   badgeWasm: document.getElementById('badge-wasm'),
   badgeModels: document.getElementById('badge-models'),
+  modelPicker: document.getElementById('model-picker'),
   alertBanner: document.getElementById('alert-banner'),
   dropZone: document.getElementById('drop-zone'),
   dropPlaceholder: document.getElementById('drop-placeholder'),
@@ -251,7 +262,7 @@ function initWorker() {
             : `ORT: WASM SIMD (${state.numThreads}T)`,
           'ok',
         );
-        setBadge(els.badgeModels, 'Models: Ready', 'ok');
+        setBadge(els.badgeModels, `Models: Ready (${modelLabelForDir(msg.modelRoot)})`, 'ok');
         setProgress(0, 'Ready. Drop a sheet music image or PDF.', 'Ready');
         updateConvertButtonState();
         break;
@@ -307,8 +318,18 @@ function initWorker() {
     }
   };
 
-  const forceBackend = new URLSearchParams(location.search).get('backend') || undefined;
-  worker.postMessage({ type: 'init', forceBackend });
+  const params = new URLSearchParams(location.search);
+  const forceBackend = params.get('backend') || undefined;
+  const modelKey = params.get('model') || 'student';
+  const modelDir = MODEL_DIRS[modelKey] || MODEL_DIRS.student;
+  if (els.modelPicker) {
+    els.modelPicker.value = MODEL_DIRS[modelKey] ? modelKey : 'student';
+    els.modelPicker.addEventListener('change', () => {
+      params.set('model', els.modelPicker.value);
+      location.search = params.toString();
+    });
+  }
+  worker.postMessage({ type: 'init', forceBackend, modelDir });
 }
 
 function workerRecognizePage(

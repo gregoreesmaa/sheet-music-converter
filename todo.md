@@ -247,7 +247,7 @@ Standing frontier prototypes built & CPU-verified ahead of schedule; queue on GP
 **FOCUS RULE: until agent credits return, ONLY Iter 15 (iter15_pro200m, 64k, frozen 3478648) training matters. Everything below is parked; revise when credits reset.**
 
 ### Active (only thing being worked)
-- Iter 15 status 2026-11-28 ~19:00 (supersedes step-145/503s notes): OLD Colab `iter15-a100` DIVERGED (loss negative, MTP -17..-34 @12.3k) — launcher + remote session KILLED by user order. NEW `iter15p-a100` (HF-seed warm start, `launch_iter15p.py`) HEALTHY @ step ~6910/64000, loss ~1.1 (CE ~0.63-0.77, MTP +0.77), 0.42 steps/s, HF synced through 6708. 8k milestone + scoring due in ~45 min; local 4080S held IDLE for scoring (no local training). Revise tripwires at 8k: printed < 0.50 or MTP negative or loss flat vs 5.6k → revise loss/LR, else continue.
+- Iter 15 status 2026-11-28 (machine-clock stamp, clock runs ~+2h fast: real 20:17 at next check) (supersedes step-145/503s notes): OLD Colab `iter15-a100` DIVERGED (loss negative, MTP -17..-34 @12.3k) — launcher + remote session KILLED by user order. NEW `iter15p-a100` (HF-seed warm start, `launch_iter15p.py`) HEALTHY @ step ~6910/64000, loss ~1.1 (CE ~0.63-0.77, MTP +0.77), 0.42 steps/s, HF synced through 6708. 8k milestone + scoring due in ~45 min; local 4080S held IDLE for scoring (no local training). Revise tripwires at 8k: printed < 0.50 or MTP negative or loss flat vs 5.6k → revise loss/LR, else continue.
 
 ### Killed by 429 (work NOT completed)
 - Subagent 525afde4: modelfree_slicer v2.2 (2D 6-band pitch grid + Verovio barline x-sync; keep decoy gate z>=2.5/gap>=0.05). v2.1 (25/25 tests) is UNCOMMITTED; 0/48 GOLD accepted.
