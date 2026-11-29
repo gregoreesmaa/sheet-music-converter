@@ -676,6 +676,93 @@ class TestExportUniV2ONNXYoco(unittest.TestCase):
             for key in ("encoder_file", "decoder_file"):
                 onnx.checker.check_model(str(self.out_fp32 / entry[key]))
 
+    def test_yoco_04_npu_static_ring_buffer_parity(self) -> None:
+        n_dec = self.n_dec
+        n_mtp = len(self.model.mtp_heads)
+        entry = self.manifest_fp32["targets"]["npu"]
+        kv_max_len = entry["kv_max_len"]
+        static_k_mem = entry["static_k_mem"]
+        n_grid = (96 // 16) * (128 // 16)
+        k_kept = static_k_mem - self.cfg.n_bg_summary
+        keep_ratio_override = k_kept / float(n_grid)
+
+        enc_sess = _make_ort_session(self.out_fp32 / entry["encoder_file"])
+        dec_sess = _make_ort_session(self.out_fp32 / entry["decoder_file"])
+
+        with torch.no_grad():
+            pt_mem_levels, _, pt_rinfo = self.model.encode_image(
+                self.img_t, keep_ratio_override=keep_ratio_override, return_aux=False
+            )
+            self.assertEqual(pt_rinfo["n_out"], static_k_mem)
+            pt_banks = self.model.precompute_cross_kv(pt_mem_levels)
+            t_a = torch.tensor([[uni_omr_v2.BOS_ID, 10]], dtype=torch.long)
+            t_b = torch.tensor([[20, 30]], dtype=torch.long)
+            t_c = torch.tensor([[40, 50]], dtype=torch.long)
+            pt_la, pt_ma, pt_p2 = self.model.decode_tokens(
+                t_a, memory=None, return_mtp=True, return_aux=False, past_kvs=pt_banks, use_cache=True
+            )
+            pt_lb, pt_mb, pt_p4 = self.model.decode_tokens(
+                t_b, memory=None, return_mtp=True, return_aux=False, past_kvs=pt_p2, use_cache=True
+            )
+            pt_p3 = {
+                "self_banks": [
+                    ((kv[0][:, :, :3, :], kv[1][:, :, :3, :]) if kv is not None else None)
+                    for kv in pt_p4["self_banks"]
+                ],
+                "cross_banks": pt_p4["cross_banks"],
+            }
+            pt_lc, pt_mc, _ = self.model.decode_tokens(
+                t_c, memory=None, return_mtp=True, return_aux=False, past_kvs=pt_p3, use_cache=True
+            )
+
+        enc_outs = enc_sess.run(None, {"image": self.img_np})
+        ort_cks = enc_outs[:n_dec]
+        ort_cvs = enc_outs[n_dec : 2 * n_dec]
+        for i in range(n_dec):
+            self.assertEqual(ort_cks[i].shape, (1, self.cross_kv, static_k_mem, self.hd))
+
+        rng = np.random.default_rng(99)
+        ring_k = [rng.normal(0.0, 5.0, size=(1, self.self_kv, kv_max_len, self.hd)).astype(np.float32) for _ in range(n_dec)]
+        ring_v = [rng.normal(0.0, 5.0, size=(1, self.self_kv, kv_max_len, self.hd)).astype(np.float32) for _ in range(n_dec)]
+
+        def _run_npu(toks: np.ndarray, pos: int, rk, rv):
+            feed: Dict[str, np.ndarray] = {
+                "token_ids": toks.astype(np.int64),
+                "step_pos": np.array([pos], dtype=np.int64),
+            }
+            for i in range(n_dec):
+                feed[f"past_k_{i}"] = rk[i]
+                feed[f"past_v_{i}"] = rv[i]
+                feed[f"cross_k_{i}"] = ort_cks[i]
+                feed[f"cross_v_{i}"] = ort_cvs[i]
+            outs = dec_sess.run(None, feed)
+            return outs[0], outs[1 : 1 + n_mtp], outs[1 + n_mtp : 1 + n_mtp + n_dec], outs[1 + n_mtp + n_dec :]
+
+        la, ma, ring_k, ring_v = _run_npu(t_a.numpy(), 0, ring_k, ring_v)
+        lb, mb, ring_k, ring_v = _run_npu(t_b.numpy(), 2, ring_k, ring_v)
+        lc, mc, _, _ = _run_npu(t_c.numpy(), 3, ring_k, ring_v)
+
+        for i in range(n_dec):
+            self.assertEqual(ring_k[i].shape, (1, self.self_kv, kv_max_len, self.hd))
+        # Consumer layers echo their bank producer's ring buffer exactly.
+        for consumer, producer in ((1, 0), (3, 2)):
+            self.assertTrue(np.array_equal(ring_k[consumer], ring_k[producer]))
+            self.assertTrue(np.array_equal(ring_v[consumer], ring_v[producer]))
+
+        da = float(np.max(np.abs(la - pt_la.numpy())))
+        db = float(np.max(np.abs(lb - pt_lb.numpy())))
+        dc = float(np.max(np.abs(lc - pt_lc.numpy())))
+        dm = max(
+            float(np.max(np.abs(ma[0] - pt_ma[0].numpy()))),
+            float(np.max(np.abs(mb[0] - pt_mb[0].numpy()))),
+            float(np.max(np.abs(mc[0] - pt_mc[0].numpy()))),
+        )
+        self.assertLess(da, 1e-3, f"NPU YOCO step 0 diff={da}")
+        self.assertLess(db, 1e-3, f"NPU YOCO step 2 diff={db}")
+        self.assertLess(dc, 1e-3, f"NPU YOCO step 3 diff={dc}")
+        self.assertLess(dm, 1e-3, f"NPU YOCO MTP diff={dm}")
+        print(f"[parity-yoco:npu] step0={da:.2e} step2={db:.2e} step3={dc:.2e} mtp={dm:.2e}", flush=True)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
