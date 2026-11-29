@@ -702,4 +702,114 @@ WebAssembly.instantiateStreaming = origInstantiateStreaming;
   );
 }
 
+// ---------------------------------------------------------------------------
+// bekern+ vocab-265 extension (Iter14/Iter15 token set): post-237 dynamics,
+// articulations, ottava/volta, tup-open/tup-close, <staff> must classify,
+// decode, and stitch losslessly.
+// ---------------------------------------------------------------------------
+{
+  const v14 = JSON.parse(await fs.readFile(path.join(__dirname, 'models', 'iter14', 'vocab.json'), 'utf8'));
+  const idToToken265 = v14.vocab;
+  assert.equal(idToToken265.length, 265, 'iter14 vocab must hold 265 tokens');
+  const t2id = Object.fromEntries(idToToken265.map((t, i) => [t, i]));
+  const mkLogits265 = (overrides) => {
+    const arr = new Float32Array(265).fill(-10.0);
+    for (const [tok, val] of Object.entries(overrides)) {
+      assert.notEqual(t2id[tok], undefined, `Unknown 265-vocab token: ${tok}`);
+      arr[t2id[tok]] = val;
+    }
+    return arr;
+  };
+  const NEW_CONTENT_TOKENS = [
+    'dyn-sfp', 'dyn-fz', 'dyn-rfz', 'dyn-sffz',
+    'art-arpeggiate', 'art-trill', 'art-tremolo', 'art-mordent', 'art-turn',
+    'art-staccatissimo', 'art-up-bow', 'art-down-bow', 'art-soft-accent',
+    'ottava-8va', 'ottava-8vb', 'ottava-stop', 'volta-1', 'volta-2',
+    'tup-open', 'tup-close', '<staff>', 'cue', 'xstaff-up', 'xstaff-down',
+  ];
+  assert.equal(NEW_CONTENT_TOKENS.length, 24);
+
+  // 1. Every new content token classifies to a non-zero FSA class
+  {
+    const fsa = new BekernFsa(idToToken265);
+    for (const tok of NEW_CONTENT_TOKENS) {
+      assert.notEqual(fsa.tokenClass[t2id[tok]], 0, `${tok} must classify non-zero`);
+    }
+    console.log('[PASS] (v265-a) all 24 bekern+ extension tokens classify non-zero');
+  }
+
+  // 2. Boundary families are selectable in BODY; tail modifiers after a note
+  {
+    for (const tok of ['dyn-sfp', 'volta-1', 'ottava-8va', 'tup-open', '<staff>']) {
+      const fsa = new BekernFsa(idToToken265);
+      fsa.step(t2id['clef-G-2']);
+      fsa.step(t2id['key+0']);
+      fsa.step(t2id['time-4-4']);
+      const id = fsa.selectNextToken(mkLogits265({ [tok]: 100, bar: 1 }), 265);
+      assert.equal(idToToken265[id], tok, `${tok} must be selectable in BODY`);
+    }
+    for (const tok of ['art-trill', 'cue', 'xstaff-up']) {
+      const fsa = new BekernFsa(idToToken265);
+      fsa.step(t2id['clef-G-2']);
+      fsa.step(t2id['key+0']);
+      fsa.step(t2id['time-4-4']);
+      fsa.step(t2id['quarter']);
+      fsa.step(t2id['C']);
+      fsa.step(t2id['4']);
+      const id = fsa.selectNextToken(mkLogits265({ [tok]: 100, bar: 1 }), 265);
+      assert.equal(idToToken265[id], tok, `${tok} must be selectable in pitch tail`);
+    }
+    console.log('[PASS] (v265-b) boundary families in BODY, modifiers in pitch tail');
+  }
+
+  // 3. tup-open composes (actual digit, normal digit), commits depth, tup-close releases it
+  // (no-slash vocab form, mirroring Python tup-open-a/n without SLASH in vocab_map)
+  {
+    const fsa = new BekernFsa(idToToken265);
+    fsa.step(t2id['clef-G-2']);
+    fsa.step(t2id['key+0']);
+    fsa.step(t2id['time-4-4']);
+    fsa.step(t2id['tup-open']);
+    fsa.step(t2id['3']);
+    fsa.step(t2id['2']);
+    fsa.step(t2id['quarter']); // duration onset drains pending -> depth 1
+    fsa.step(t2id['D']);
+    fsa.step(t2id['4']); // note complete -> pitch tail, tup-close allowed
+    const closeId = fsa.selectNextToken(mkLogits265({ 'tup-close': 100, bar: 1 }), 265);
+    assert.equal(idToToken265[closeId], 'tup-close', 'tup-close must be allowed at depth 1');
+    fsa.step(closeId);
+    const staffId = fsa.selectNextToken(mkLogits265({ '<staff>': 100, bar: 1 }), 265);
+    assert.equal(idToToken265[staffId], '<staff>', '<staff> allowed once tuplet closed');
+    console.log('[PASS] (v265-c) tup-open digit composition + tup-close depth accounting');
+  }
+
+  // 4. <staff> is forbidden while a tuplet is open
+  {
+    const fsa = new BekernFsa(idToToken265);
+    fsa.step(t2id['clef-G-2']);
+    fsa.step(t2id['key+0']);
+    fsa.step(t2id['time-4-4']);
+    fsa.step(t2id['tup-open']);
+    fsa.step(t2id['3']);
+    fsa.step(t2id['2']);
+    fsa.step(t2id['quarter']);
+    fsa.step(t2id['D']);
+    fsa.step(t2id['4']); // depth 1 now (bracket open across the note)
+    const id = fsa.selectNextToken(mkLogits265({ '<staff>': 100, bar: 50 }), 265);
+    assert.notEqual(idToToken265[id], '<staff>', '<staff> must be forbidden inside open tuplet');
+    console.log('[PASS] (v265-d) <staff> forbidden inside open tuplet');
+  }
+
+  // 5. Stitch preserves the new tokens (no silent drops)
+  {
+    const src = 'clef-G-2 key+0 time-4-4 <staff> quarter C 4 dyn-sfp art-trill bar volta-1 ottava-8va tup-open 3 2 quarter D 4 tup-close bar';
+    const clean = sanitizeBekernForMscz(src);
+    const kept = new Set(clean.split(/\s+/));
+    for (const t of ['<staff>', 'dyn-sfp', 'art-trill', 'volta-1', 'ottava-8va', 'tup-open', '3', '2', 'tup-close']) {
+      assert.ok(kept.has(t), `stitch must preserve ${t}`);
+    }
+    console.log('[PASS] (v265-e) stitch preserves extension + tup-open digits + <staff>');
+  }
+}
+
 console.log('ALL TESTS PASSED');

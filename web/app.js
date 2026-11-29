@@ -7,6 +7,8 @@
  *   - Live progress streaming, multi-page PDF stitching, and .mscz / .musicxml downloads
  */
 
+import { shouldForwardClientLog } from './log_filter.js';
+
 const PDFJS_CDN_BASE = 'https://cdn.jsdelivr.net/npm/pdfjs-dist@4.10.38/build/';
 const SAMPLE_BEKERN =
   'clef-G-2 key+1 time-4-4 quarter G 4 quarter A 4 eighth B 4 eighth C 5 quarter D 5 bar ' +
@@ -36,7 +38,7 @@ for (const lvl of ['error', 'warn']) {
   console[lvl] = (...args) => {
     orig(...args);
     const text = args.map((a) => (a instanceof Error ? `${a.name}: ${a.message}\n${a.stack || ''}` : typeof a === 'object' ? (() => { try { return JSON.stringify(a); } catch { return String(a); } })() : String(a))).join(' ');
-    sendClientLog(lvl, text);
+    if (shouldForwardClientLog(text)) sendClientLog(lvl, text);
   };
 }
 window.addEventListener('error', (ev) => {

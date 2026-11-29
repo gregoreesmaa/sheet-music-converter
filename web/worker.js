@@ -20,6 +20,7 @@ import {
   runV2DynamicDecodeLoop,
   runV2NpuStaticDecodeLoop,
 } from './v2_runtime.js';
+import { shouldForwardClientLog } from './log_filter.js';
 
 const ORT_CDN_BASE = 'https://cdn.jsdelivr.net/npm/onnxruntime-web@1.21.0/dist/';
 const ORT_ESM_URL = `${ORT_CDN_BASE}ort.webgpu.min.mjs`;
@@ -37,7 +38,8 @@ if (typeof self !== 'undefined' && typeof self.addEventListener === 'function') 
     const orig = console[lvl].bind(console);
     console[lvl] = (...args) => {
       orig(...args);
-      sendWorkerLog(lvl, args.map((a) => (a instanceof Error ? `${a.name}: ${a.message}\n${a.stack || ''}` : String(a))).join(' '));
+      const text = args.map((a) => (a instanceof Error ? `${a.name}: ${a.message}\n${a.stack || ''}` : String(a))).join(' ');
+      if (shouldForwardClientLog(text)) sendWorkerLog(lvl, text);
     };
   }
   self.addEventListener('error', (ev) => {
@@ -79,6 +81,9 @@ const CLS_TIE = 1 << 20;
 // bekern v2 compositional grammar classes (bits 21..25, staying within 0..30)
 const CLS_TIME_KW = 1 << 21; // 'time'
 const CLS_TUPLET_KW = 1 << 22; // 'tuplet-start'
+const CLS_TUP_OPEN = 1 << 26; // 'tup-open' (bekern+ bracket form)
+const CLS_TUP_CLOSE = 1 << 27; // 'tup-close'
+const CLS_STAFF = 1 << 28; // '<staff>' separator
 const CLS_SLASH = 1 << 23; // '/'
 const CLS_DIGIT = 1 << 24; // '0'..'9'
 const CLS_MULTIREST = 1 << 25; // 'multi-rest'
@@ -99,6 +104,8 @@ const COMP_TIME_DEN = 2; // after 'time <N> /', reading denominator digits
 const COMP_TUPLET_A = 3; // after 'tuplet-start', reading actual digits -> '/'
 const COMP_TUPLET_N = 4; // after 'tuplet-start <A> /', reading normal digits
 const COMP_MULTIREST = 5; // after 'multi-rest', reading bar-count digits -> bar
+const COMP_TUPOPEN_A = 6; // after 'tup-open', reading actual digits -> '/'
+const COMP_TUPOPEN_N = 7; // after 'tup-open <A> /', reading normal digits
 
 const MAX_CHORDS_PER_ONSET = 8;
 const MAX_CONSECUTIVE_GRACE = 8;
@@ -110,11 +117,15 @@ const OCT_SET = new Set(['-1', '0', '1', '2', '3', '4', '5', '6', '7', '8', '9']
 const DIGIT_SET = new Set(['0', '1', '2', '3', '4', '5', '6', '7', '8', '9']);
 const TIME_DEN_DIGIT_SET = new Set(['1', '2', '3', '4', '6', '8']);
 const ALTER_SET = new Set(['a-2', 'a-1', 'a1', 'a2']);
-const MOD_SET = new Set(['slur-start', 'slur-stop', 'stacc', 'accent', 'tenuto', 'fermata']);
+const MOD_SET = new Set(['slur-start', 'slur-stop', 'stacc', 'accent', 'tenuto', 'fermata', 'art-arpeggiate', 'art-trill', 'art-tremolo', 'art-mordent', 'art-turn', 'art-staccatissimo', 'art-up-bow', 'art-down-bow', 'art-soft-accent', 'cue', 'xstaff-up', 'xstaff-down']);
 const TIE_SET = new Set(['tie-start', 'tie-stop']);
 const BAR_CLOSE_SET = new Set(['bar', 'bar-light-heavy', 'bar-repeat-right', 'bar-double']);
-const DYN_SET = new Set(['dyn-pp', 'dyn-p', 'dyn-mp', 'dyn-mf', 'dyn-f', 'dyn-ff', 'dyn-sfz']);
+const DYN_SET = new Set(['dyn-pp', 'dyn-p', 'dyn-mp', 'dyn-mf', 'dyn-f', 'dyn-ff', 'dyn-sfz', 'dyn-sfp', 'dyn-fz', 'dyn-rfz', 'dyn-sffz']);
 const HAIRPIN_SET = new Set(['hairpin-cresc-start', 'hairpin-dim-start', 'hairpin-stop']);
+// bekern+ span directions (mirror of Python DIR_TOKENS minus BAR_LEFT, which
+// keeps its own CLS_BAR_LEFT): ottava spans + volta brackets.
+const OTTAVA_SET = new Set(['ottava-8va', 'ottava-8vb', 'ottava-stop']);
+const VOLTA_SET = new Set(['volta-1', 'volta-2']);
 
 function isValidClef(t) {
   if (!t.startsWith('clef-')) return false;
@@ -158,6 +169,10 @@ function classifyBekernToken(tok) {
   if (isValidTupletStart(tok)) return CLS_TUPLET_START;
   if (tok === 'tuplet-start') return CLS_TUPLET_KW;
   if (tok === 'tuplet-stop') return CLS_TUPLET_STOP;
+  if (tok === 'tup-open') return CLS_TUP_OPEN;
+  if (tok === 'tup-close') return CLS_TUP_CLOSE;
+  if (tok === '<staff>') return CLS_STAFF;
+  if (OTTAVA_SET.has(tok) || VOLTA_SET.has(tok)) return CLS_DYN_HAIR;
   if (tok === '/') return CLS_SLASH;
   if (tok === 'multi-rest') return CLS_MULTIREST;
   if (DYN_SET.has(tok) || HAIRPIN_SET.has(tok)) return CLS_DYN_HAIR;
@@ -320,6 +335,7 @@ export class BekernFsa {
       CLS_VOICE |
       CLS_TUPLET_START |
       CLS_TUPLET_KW |
+      CLS_TUP_OPEN |
       CLS_DYN_HAIR |
       CLS_DUR |
       CLS_REST |
@@ -336,6 +352,10 @@ export class BekernFsa {
     }
     if (this.tupletDepth[this.seg] > 0) {
       mask |= CLS_TUPLET_STOP;
+      mask |= CLS_TUP_CLOSE;
+    }
+    if (this.pendingTuplets === 0 && this.tupletDepth.every((d) => d === 0)) {
+      mask |= CLS_STAFF;
     }
     return mask;
   }
@@ -353,6 +373,7 @@ export class BekernFsa {
         switch (this.compState) {
           case COMP_TIME_NUM:
           case COMP_TUPLET_A:
+          case COMP_TUPOPEN_A:
             if (this.compDigits === 0) return this.lutNonZeroDigit;
             if (this.compDigits === 1) return this.lutDigitSlash;
             return this.lutSlash;
@@ -364,6 +385,8 @@ export class BekernFsa {
           case COMP_TUPLET_N:
             if (this.compDigits === 0) return this.lutNonZeroDigit;
             return null; // compDigits === 1: allows 2nd digit or any boundary token
+          case COMP_TUPOPEN_N:
+            return this.lutNonZeroDigit;
           case COMP_MULTIREST:
             if (this.compDigits === 0) return this.lutNonZeroDigit;
             if (this.compDigits < 3) return this.lutDigitBar;
@@ -412,12 +435,17 @@ export class BekernFsa {
             if (this.compDigits === 0) return CLS_DIGIT;
             if (this.compDigits === 1) return CLS_DIGIT | CLS_SLASH;
             return CLS_SLASH;
+          case COMP_TUPOPEN_A:
+          case COMP_TUPOPEN_N:
+            // No-slash vocab form: exactly one actual digit then one normal digit.
+            return CLS_DIGIT;
           case COMP_TIME_DEN:
             if (this.compDigits === 0 || this.compVal === 3 || this.compVal === 6) {
               return CLS_DIGIT;
             }
             return this._boundaryMask(null) | CLS_DIGIT;
           case COMP_TUPLET_N:
+          case COMP_TUPOPEN_N:
             if (this.compDigits === 0) return CLS_DIGIT;
             return this._boundaryMask(null) | CLS_DIGIT;
           case COMP_MULTIREST:
@@ -548,6 +576,23 @@ export class BekernFsa {
       this.mode = FSA_BODY;
       return;
     }
+    if ((c & CLS_TUP_OPEN) !== 0) {
+      this.compReturnMode = FSA_BODY;
+      this.compState = COMP_TUPOPEN_A;
+      this.compDigits = 0;
+      this.compVal = 0;
+      this.mode = FSA_COMP;
+      return;
+    }
+    if ((c & CLS_TUP_CLOSE) !== 0) {
+      if (this.tupletDepth[this.seg] > 0) this.tupletDepth[this.seg] -= 1;
+      this.mode = FSA_BODY;
+      return;
+    }
+    if ((c & CLS_STAFF) !== 0) {
+      this.mode = FSA_BODY;
+      return;
+    }
     if ((c & (CLS_DYN_HAIR | CLS_BAR_LEFT)) !== 0) {
       this.mode = FSA_BODY;
       return;
@@ -646,7 +691,28 @@ export class BekernFsa {
           this.compVal = 0;
         }
         break;
+      case COMP_TUPOPEN_A:
+        // No-slash vocab form (mirrors Python tup-open-a without SLASH in
+        // vocab_map): exactly one actual digit 1..8, then the normal count.
+        if ((c & CLS_DIGIT) !== 0) {
+          this.compState = COMP_TUPOPEN_N;
+          this.compDigits = 0;
+          this.compVal = 0;
+        }
+        break;
+      case COMP_TUPOPEN_N:
+        // Exactly one normal digit 1..8 commits the bracket (pending -> depth
+        // at the next note onset); unlike tuplet-start there is no dispatch.
+        if ((c & CLS_DIGIT) !== 0) {
+          this.pendingTuplets += 1;
+          this.mode = FSA_BODY;
+          this.compState = COMP_NONE;
+          this.compDigits = 0;
+          this.compVal = 0;
+        }
+        break;
       case COMP_TUPLET_N:
+      case COMP_TUPOPEN_N:
         if ((c & CLS_DIGIT) !== 0) {
           this.compVal = this.compVal * 10 + this.digitVal[id];
           this.compDigits += 1;
@@ -823,6 +889,12 @@ function sanitizeSingleSystem(tokens) {
       out.push(t);
       lastVoiceTok = null;
       i += 1;
+      // Tail modifiers may follow a direction token (e.g. 'dyn-f stacc'):
+      // keep them attached instead of dropping them as stray.
+      while (i < n && (MOD_SET.has(tokens[i]) || TIE_SET.has(tokens[i]))) {
+        out.push(tokens[i]);
+        i += 1;
+      }
       continue;
     }
 
@@ -849,6 +921,53 @@ function sanitizeSingleSystem(tokens) {
     if ((cls & CLS_TUPLET_STOP) !== 0) {
       if (tupletDepth[seg] > 0) {
         tupletDepth[seg] -= 1;
+        out.push(t);
+        lastVoiceTok = null;
+      }
+      i += 1;
+      continue;
+    }
+
+    // bekern+ bracket tuplet: 'tup-open' <A> [/ <N>] — consume the inline
+    // digits so they survive stitching (mirrors the FSA COMP_TUPOPEN states).
+    if ((cls & CLS_TUP_OPEN) !== 0) {
+      pendingTuplets += 1;
+      out.push(t);
+      lastVoiceTok = null;
+      i += 1;
+      let nd = 0;
+      while (i < n && /^\d$/.test(tokens[i]) && nd < 2) {
+        out.push(tokens[i]);
+        i += 1;
+        nd += 1;
+      }
+      if (i < n && tokens[i] === '/') {
+        out.push(tokens[i]);
+        i += 1;
+        nd = 0;
+        while (i < n && /^\d$/.test(tokens[i]) && nd < 2) {
+          out.push(tokens[i]);
+          i += 1;
+          nd += 1;
+        }
+      }
+      continue;
+    }
+
+    if ((cls & CLS_TUP_CLOSE) !== 0) {
+      if (tupletDepth[seg] > 0) {
+        tupletDepth[seg] -= 1;
+        out.push(t);
+        lastVoiceTok = null;
+      }
+      i += 1;
+      continue;
+    }
+
+    // Staff separator: structural boundary only (mirrors Python STAFF_SEP —
+    // no bar/voice reset, forbidden inside open tuplets so drop it there).
+    if ((cls & CLS_STAFF) !== 0) {
+      if (pendingTuplets === 0 && tupletDepth.every((d) => d === 0)) {
         out.push(t);
         lastVoiceTok = null;
       }

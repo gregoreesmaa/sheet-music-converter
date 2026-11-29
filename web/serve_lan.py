@@ -84,6 +84,9 @@ class StaticIsolatedHandler(SimpleHTTPRequestHandler):
             rec = {
                 "ts": datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds"),
                 "ip": self.client_address[0] if self.client_address else "unknown",
+                "level": "info",
+                "src": "unknown",
+                "msg": "",
                 **payload,
             }
             level = str(rec.get("level", "info")).upper()
