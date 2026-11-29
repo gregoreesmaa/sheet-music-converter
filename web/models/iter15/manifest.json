@@ -1,0 +1,62 @@
+{
+  "schema_version": 2,
+  "arch": "uni_omr_v2",
+  "opset": 17,
+  "vocab_file": "vocab.json",
+  "model": {
+    "d_model": 768,
+    "n_heads": 12,
+    "n_kv_heads": 6,
+    "head_dim": 64,
+    "n_axial_layers": 0,
+    "n_global_layers": 8,
+    "n_dec_layers": 12,
+    "vocab_size": 265,
+    "mtp_k": 4,
+    "max_mem_tokens": 3072
+  },
+  "targets": {
+    "webgpu": {
+      "target": "webgpu",
+      "encoder_file": "webgpu/uni_omr_v2_encoder.onnx",
+      "decoder_file": "webgpu/uni_omr_v2_decoder.onnx",
+      "encoder_bytes": 55848463,
+      "decoder_bytes": 73836776,
+      "total_bytes": 129685239,
+      "d_model": 768,
+      "n_heads": 12,
+      "n_kv_heads": 6,
+      "head_dim": 64,
+      "n_dec_layers": 12,
+      "mtp_k": 4,
+      "static_hw": null,
+      "static_k_mem": null,
+      "static_dec_t": null,
+      "kv_max_len": null,
+      "kv_mode": "dynamic_slice",
+      "quant_format": "int4_matmul_nbits_b32",
+      "chunked_sdpa_q": null
+    },
+    "cpu": {
+      "target": "cpu",
+      "encoder_file": "cpu/uni_omr_v2_encoder.onnx",
+      "decoder_file": "cpu/uni_omr_v2_decoder.onnx",
+      "encoder_bytes": 83815947,
+      "decoder_bytes": 114284259,
+      "total_bytes": 198100206,
+      "d_model": 768,
+      "n_heads": 12,
+      "n_kv_heads": 6,
+      "head_dim": 64,
+      "n_dec_layers": 12,
+      "mtp_k": 4,
+      "static_hw": null,
+      "static_k_mem": null,
+      "static_dec_t": null,
+      "kv_max_len": null,
+      "kv_mode": "dynamic_slice",
+      "quant_format": "int8_dynamic_quint8",
+      "chunked_sdpa_q": 256
+    }
+  }
+}

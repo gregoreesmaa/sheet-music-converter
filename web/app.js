@@ -68,6 +68,7 @@ sendClientLog('info', 'client_boot', {
 const MODEL_DIRS = {
   student: './models',
   iter14: './models/iter14',
+  iter15: './models/iter15',
 };
 function modelLabelForDir(dir) {
   for (const [key, path] of Object.entries(MODEL_DIRS)) {
