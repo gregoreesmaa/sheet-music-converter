@@ -676,172 +676,6 @@ class TestExportUniV2ONNXYoco(unittest.TestCase):
             for key in ("encoder_file", "decoder_file"):
                 onnx.checker.check_model(str(self.out_fp32 / entry[key]))
 
-def build_tiny_chained_mtp_test_model(seed: int = 6789) -> Tuple[uni_omr_v2.UniOMRv2Net, uni_omr_v2.UniOMRv2Config]:
-    """Deterministic tiny UniOMRv2Net with DeepSeek-V3 sequential chained MTP heads.
-
-    mtp_k=3 (two chained heads) so the argmax-feedback chain is actually
-    exercised; everything else mirrors the stock tiny model.
-    """
-    torch.manual_seed(seed)
-    cfg = uni_omr_v2.UniOMRv2Config(
-        d_model=64,
-        n_heads=4,
-        n_kv_heads=2,
-        n_axial_layers=1,
-        n_global_layers=1,
-        n_dec_layers=2,
-        ffn_mult=2.0,
-        axial_ffn_mult=2.0,
-        dropout=0.0,
-        backbone_channels=(16, 24, 32, 48),
-        backbone_blocks=(1, 1, 1, 1),
-        backbone_expand=2.0,
-        router_hidden=32,
-        max_mem_tokens=64,
-        n_bg_summary=4,
-        mtp_k=3,
-        irope_nope_every=2,
-        n_register_tokens=2,
-        use_sys_y_aux=False,
-        use_sys_count_aux=False,
-        use_staff_seg_aux=False,
-        use_stroke_hog_head=False,
-        use_chained_mtp=True,
-    )
-    model = uni_omr_v2.UniOMRv2Net(cfg).eval()
-    return model, cfg
-
-
-class TestExportUniV2ONNXChainedMTP(unittest.TestCase):
-    """Chained-MTP lowering: all-T greedy argmax-feedback chain.
-
-    Export semantics: ``mtp_logits_j[t]`` = head-j logits of the greedy chain
-    seeded at ``(h[t], tok[t])`` — exactly ``draft_mtp_tokens`` at the read
-    position the web runtime uses (``acceptedCount - 1``). IO names/shapes
-    unchanged (``mtp_logits_j`` ``(1, T, V)``).
-    """
-
-    @classmethod
-    def setUpClass(cls) -> None:
-        torch.set_num_threads(4)
-        cls.model, cls.cfg = build_tiny_chained_mtp_test_model()
-        cls.n_dec = int(cls.cfg.n_dec_layers)
-        cls.n_kv = int(cls.cfg.n_kv_heads)
-        cls.hd = int(cls.cfg.d_model) // int(cls.cfg.n_heads)
-        cls.n_mtp = len(cls.model.mtp_heads)
-        assert cls.n_mtp == 2
-        rng = np.random.default_rng(7)
-        img = np.full((1, 3, 96, 128), 0.92, dtype=np.float32)
-        img[:, :, :4, :] = 0.05
-        img[:, :, -4:, :] = 0.05
-        for y in range(20, 80, 12):
-            img[:, :, y : y + 2, 12:116] = 0.08
-        img += rng.normal(0.0, 0.02, size=img.shape).astype(np.float32)
-        cls.img_np = np.clip(img, 0.0, 1.0)
-        cls.img_t = torch.from_numpy(cls.img_np)
-
-        cls.tmp_fp32 = tempfile.TemporaryDirectory(prefix="uni_v2_cmtp_")
-        cls.out_fp32 = Path(cls.tmp_fp32.name)
-        cls.manifest_fp32 = exp.export_all_targets(
-            model=cls.model,
-            cfg=cls.cfg,
-            out_dir=cls.out_fp32,
-            targets=("webgpu", "npu", "cpu"),
-            opset=17,
-            quantize=False,
-            attn_chunk_q=8,
-            npu_hw=(96, 128),
-            npu_k_mem=20,
-            npu_kv_max_len=16,
-            npu_dec_t=2,
-            dummy_hw=(64, 64),
-        )
-
-    @classmethod
-    def tearDownClass(cls) -> None:
-        cls.tmp_fp32.cleanup()
-
-    def test_cmtp_01_greedy_chain_matches_draft_tokens(self) -> None:
-        """Torch-side semantic lock: greedy all-T chain == draft_mtp_tokens at last pos."""
-        model = self.model
-        with torch.no_grad():
-            out_extra: Dict[str, torch.Tensor] = {}
-            logits, mtp, _, _, _ = model._decode_tokens_impl(
-                torch.tensor([[uni_omr_v2.BOS_ID, 10, 20]], dtype=torch.long),
-                None,
-                return_mtp=True,
-                return_aux=False,
-                past_kvs=None,
-                use_cache=False,
-                greedy_chain_mtp=True,
-                out_extra=out_extra,
-            )
-            h_last = out_extra["h_last"]
-            drafted = model.draft_mtp_tokens(h_last, 20)
-            self.assertEqual(len(drafted), self.n_mtp)
-            for j in range(self.n_mtp):
-                self.assertEqual(int(mtp[j][0, -1, :].argmax().item()), drafted[j])
-
-    def test_cmtp_02_decoder_parity(self) -> None:
-        model, cfg = self.model, self.cfg
-        n_dec, n_kv, hd, n_mtp = self.n_dec, self.n_kv, self.hd, self.n_mtp
-        with torch.no_grad():
-            pt_mem_levels, _, _ = model.encode_image(self.img_t, return_aux=False)
-            pt_cross_kvs = model.precompute_cross_kv(pt_mem_levels)
-            pt_cks = [kv[1][0].numpy() for kv in pt_cross_kvs]
-            pt_cvs = [kv[1][1].numpy() for kv in pt_cross_kvs]
-            tok0 = torch.tensor([[uni_omr_v2.BOS_ID]], dtype=torch.long)
-            pt_l0, pt_m0, pt_p1 = model.decode_tokens(
-                tok0, memory=None, return_mtp=True, return_aux=False,
-                past_kvs=pt_cross_kvs, use_cache=True, greedy_chain_mtp=True,
-            )
-            tok1 = torch.tensor([[10, 20, 30, 40]], dtype=torch.long)
-            pt_l1, pt_m1, _ = model.decode_tokens(
-                tok1, memory=None, return_mtp=True, return_aux=False,
-                past_kvs=pt_p1, use_cache=True, greedy_chain_mtp=True,
-            )
-        for target in ("webgpu", "cpu"):
-            entry = self.manifest_fp32["targets"][target]
-            enc_sess = _make_ort_session(self.out_fp32 / entry["encoder_file"])
-            dec_sess = _make_ort_session(self.out_fp32 / entry["decoder_file"])
-            enc_outs = enc_sess.run(None, {"image": self.img_np})
-            ort_cks, ort_cvs = enc_outs[:n_dec], enc_outs[n_dec:]
-
-            def _run(toks: np.ndarray, pos: int, pks, pvs):
-                feed: Dict[str, np.ndarray] = {
-                    "token_ids": toks.astype(np.int64),
-                    "step_pos": np.array([pos], dtype=np.int64),
-                }
-                for i in range(n_dec):
-                    feed[f"past_k_{i}"] = pks[i]
-                    feed[f"past_v_{i}"] = pvs[i]
-                    feed[f"cross_k_{i}"] = ort_cks[i]
-                    feed[f"cross_v_{i}"] = ort_cvs[i]
-                outs = dec_sess.run(None, feed)
-                return outs[0], outs[1:1 + n_mtp], outs[1 + n_mtp:1 + n_mtp + n_dec], outs[1 + n_mtp + n_dec:]
-
-            ek = [np.zeros((1, n_kv, 0, hd), dtype=np.float32) for _ in range(n_dec)]
-            ev = [np.zeros((1, n_kv, 0, hd), dtype=np.float32) for _ in range(n_dec)]
-            l0, m0, pk1, pv1 = _run(np.array([[uni_omr_v2.BOS_ID]]), 0, ek, ev)
-            d_m0 = max(float(np.max(np.abs(a - b.numpy()))) for a, b in zip(m0, pt_m0))
-            self.assertLess(d_m0, 1e-3, f"{target} chained T=1 mtp diff={d_m0}")
-            l1, m1, _, _ = _run(np.array([[10, 20, 30, 40]]), 1, pk1, pv1)
-            self.assertEqual(m1[0].shape, (1, 4, cfg.vocab_size))
-            self.assertEqual(m1[1].shape, (1, 4, cfg.vocab_size))
-            d_m1 = max(float(np.max(np.abs(a - b.numpy()))) for a, b in zip(m1, pt_m1))
-            self.assertLess(d_m1, 1e-3, f"{target} chained T=4 mtp diff={d_m1}")
-            # Draft-token agreement at the runtime read position (last token).
-            for j in range(n_mtp):
-                self.assertEqual(int(np.argmax(m1[j][0, -1, :])), int(pt_m1[j][0, -1, :].argmax().item()))
-            print(f"[parity-cmtp:{target}] T1={d_m0:.2e} T4={d_m1:.2e}", flush=True)
-
-    def test_cmtp_03_onnx_checker(self) -> None:
-        import onnx
-
-        for target in ("webgpu", "npu", "cpu"):
-            entry = self.manifest_fp32["targets"][target]
-            for key in ("encoder_file", "decoder_file"):
-                onnx.checker.check_model(str(self.out_fp32 / entry[key]))
 
     def test_yoco_04_npu_static_ring_buffer_parity(self) -> None:
         n_dec = self.n_dec
@@ -929,6 +763,181 @@ class TestExportUniV2ONNXChainedMTP(unittest.TestCase):
         self.assertLess(dc, 1e-3, f"NPU YOCO step 3 diff={dc}")
         self.assertLess(dm, 1e-3, f"NPU YOCO MTP diff={dm}")
         print(f"[parity-yoco:npu] step0={da:.2e} step2={db:.2e} step3={dc:.2e} mtp={dm:.2e}", flush=True)
+
+
+def build_tiny_chained_mtp_test_model(seed: int = 6789) -> Tuple[uni_omr_v2.UniOMRv2Net, uni_omr_v2.UniOMRv2Config]:
+    """Deterministic tiny UniOMRv2Net with DeepSeek-V3 sequential chained MTP heads.
+
+    mtp_k=3 (two chained heads) so the argmax-feedback chain is actually
+    exercised; everything else mirrors the stock tiny model.
+    """
+    torch.manual_seed(seed)
+    cfg = uni_omr_v2.UniOMRv2Config(
+        d_model=64,
+        n_heads=4,
+        n_kv_heads=2,
+        n_axial_layers=1,
+        n_global_layers=1,
+        n_dec_layers=2,
+        ffn_mult=2.0,
+        axial_ffn_mult=2.0,
+        dropout=0.0,
+        backbone_channels=(16, 24, 32, 48),
+        backbone_blocks=(1, 1, 1, 1),
+        backbone_expand=2.0,
+        router_hidden=32,
+        max_mem_tokens=64,
+        n_bg_summary=4,
+        mtp_k=3,
+        irope_nope_every=2,
+        n_register_tokens=2,
+        use_sys_y_aux=False,
+        use_sys_count_aux=False,
+        use_staff_seg_aux=False,
+        use_stroke_hog_head=False,
+        use_chained_mtp=True,
+    )
+    model = uni_omr_v2.UniOMRv2Net(cfg).eval()
+    return model, cfg
+
+
+class TestExportUniV2ONNXChainedMTP(unittest.TestCase):
+    """Chained-MTP lowering: all-T greedy argmax-feedback chain.
+
+    Export semantics: ``mtp_logits_j[t]`` = head-j logits of the greedy chain
+    seeded with ``argmax(main_logits[t])`` — exactly torch's
+    ``greedy_chain_mtp`` branch and ``draft_mtp_tokens`` at the read position
+    the web runtime uses (``acceptedCount - 1``). IO names/shapes unchanged
+    (``mtp_logits_j`` ``(1, T, V)``).
+    """
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        torch.set_num_threads(4)
+        cls.model, cls.cfg = build_tiny_chained_mtp_test_model()
+        cls.n_dec = int(cls.cfg.n_dec_layers)
+        cls.n_kv = int(cls.cfg.n_kv_heads)
+        cls.hd = int(cls.cfg.d_model) // int(cls.cfg.n_heads)
+        cls.n_mtp = len(cls.model.mtp_heads)
+        assert cls.n_mtp == 2
+        rng = np.random.default_rng(7)
+        img = np.full((1, 3, 96, 128), 0.92, dtype=np.float32)
+        img[:, :, :4, :] = 0.05
+        img[:, :, -4:, :] = 0.05
+        for y in range(20, 80, 12):
+            img[:, :, y : y + 2, 12:116] = 0.08
+        img += rng.normal(0.0, 0.02, size=img.shape).astype(np.float32)
+        cls.img_np = np.clip(img, 0.0, 1.0)
+        cls.img_t = torch.from_numpy(cls.img_np)
+
+        cls.tmp_fp32 = tempfile.TemporaryDirectory(prefix="uni_v2_cmtp_")
+        cls.out_fp32 = Path(cls.tmp_fp32.name)
+        cls.manifest_fp32 = exp.export_all_targets(
+            model=cls.model,
+            cfg=cls.cfg,
+            out_dir=cls.out_fp32,
+            targets=("webgpu", "npu", "cpu"),
+            opset=17,
+            quantize=False,
+            attn_chunk_q=8,
+            npu_hw=(96, 128),
+            npu_k_mem=20,
+            npu_kv_max_len=16,
+            npu_dec_t=2,
+            dummy_hw=(64, 64),
+        )
+
+    @classmethod
+    def tearDownClass(cls) -> None:
+        cls.tmp_fp32.cleanup()
+
+    def test_cmtp_01_greedy_chain_matches_draft_tokens(self) -> None:
+        """Torch-side semantic lock: greedy all-T chain == draft_mtp_tokens at last pos.
+
+        Both seed head-0 with the just-generated token (argmax of main logits
+        at the last position), matching the generate-loop call site.
+        """
+        model = self.model
+        with torch.no_grad():
+            pt_mem_levels, _, _ = model.encode_image(self.img_t, return_aux=False)
+            out_extra: Dict[str, torch.Tensor] = {}
+            logits, mtp, _, _, _ = model._decode_tokens_impl(
+                torch.tensor([[uni_omr_v2.BOS_ID, 10, 20]], dtype=torch.long),
+                pt_mem_levels,
+                return_mtp=True,
+                return_aux=False,
+                past_kvs=None,
+                use_cache=False,
+                greedy_chain_mtp=True,
+                out_extra=out_extra,
+            )
+            h_last = out_extra["h_last"]
+            next_tok = int(logits[0, -1, :].argmax().item())
+            drafted = model.draft_mtp_tokens(h_last, next_tok)
+            self.assertEqual(len(drafted), self.n_mtp)
+            for j in range(self.n_mtp):
+                self.assertEqual(int(mtp[j][0, -1, :].argmax().item()), drafted[j])
+
+    def test_cmtp_02_decoder_parity(self) -> None:
+        model, cfg = self.model, self.cfg
+        n_dec, n_kv, hd, n_mtp = self.n_dec, self.n_kv, self.hd, self.n_mtp
+        with torch.no_grad():
+            pt_mem_levels, _, _ = model.encode_image(self.img_t, return_aux=False)
+            pt_cross_kvs = model.precompute_cross_kv(pt_mem_levels)
+            pt_cks = [kv[1][0].numpy() for kv in pt_cross_kvs]
+            pt_cvs = [kv[1][1].numpy() for kv in pt_cross_kvs]
+            tok0 = torch.tensor([[uni_omr_v2.BOS_ID]], dtype=torch.long)
+            pt_l0, pt_m0, pt_p1 = model.decode_tokens(
+                tok0, memory=None, return_mtp=True, return_aux=False,
+                past_kvs=pt_cross_kvs, use_cache=True, greedy_chain_mtp=True,
+            )
+            tok1 = torch.tensor([[10, 20, 30, 40]], dtype=torch.long)
+            pt_l1, pt_m1, _ = model.decode_tokens(
+                tok1, memory=None, return_mtp=True, return_aux=False,
+                past_kvs=pt_p1, use_cache=True, greedy_chain_mtp=True,
+            )
+        for target in ("webgpu", "cpu"):
+            entry = self.manifest_fp32["targets"][target]
+            enc_sess = _make_ort_session(self.out_fp32 / entry["encoder_file"])
+            dec_sess = _make_ort_session(self.out_fp32 / entry["decoder_file"])
+            enc_outs = enc_sess.run(None, {"image": self.img_np})
+            ort_cks, ort_cvs = enc_outs[:n_dec], enc_outs[n_dec:]
+
+            def _run(toks: np.ndarray, pos: int, pks, pvs):
+                feed: Dict[str, np.ndarray] = {
+                    "token_ids": toks.astype(np.int64),
+                    "step_pos": np.array([pos], dtype=np.int64),
+                }
+                for i in range(n_dec):
+                    feed[f"past_k_{i}"] = pks[i]
+                    feed[f"past_v_{i}"] = pvs[i]
+                    feed[f"cross_k_{i}"] = ort_cks[i]
+                    feed[f"cross_v_{i}"] = ort_cvs[i]
+                outs = dec_sess.run(None, feed)
+                return outs[0], outs[1:1 + n_mtp], outs[1 + n_mtp:1 + n_mtp + n_dec], outs[1 + n_mtp + n_dec:]
+
+            ek = [np.zeros((1, n_kv, 0, hd), dtype=np.float32) for _ in range(n_dec)]
+            ev = [np.zeros((1, n_kv, 0, hd), dtype=np.float32) for _ in range(n_dec)]
+            l0, m0, pk1, pv1 = _run(np.array([[uni_omr_v2.BOS_ID]]), 0, ek, ev)
+            d_m0 = max(float(np.max(np.abs(a - b.numpy()))) for a, b in zip(m0, pt_m0))
+            self.assertLess(d_m0, 1e-3, f"{target} chained T=1 mtp diff={d_m0}")
+            l1, m1, _, _ = _run(np.array([[10, 20, 30, 40]]), 1, pk1, pv1)
+            self.assertEqual(m1[0].shape, (1, 4, cfg.vocab_size))
+            self.assertEqual(m1[1].shape, (1, 4, cfg.vocab_size))
+            d_m1 = max(float(np.max(np.abs(a - b.numpy()))) for a, b in zip(m1, pt_m1))
+            self.assertLess(d_m1, 1e-3, f"{target} chained T=4 mtp diff={d_m1}")
+            # Draft-token agreement at the runtime read position (last token).
+            for j in range(n_mtp):
+                self.assertEqual(int(np.argmax(m1[j][0, -1, :])), int(pt_m1[j][0, -1, :].argmax().item()))
+            print(f"[parity-cmtp:{target}] T1={d_m0:.2e} T4={d_m1:.2e}", flush=True)
+
+    def test_cmtp_03_onnx_checker(self) -> None:
+        import onnx
+
+        for target in ("webgpu", "npu", "cpu"):
+            entry = self.manifest_fp32["targets"][target]
+            for key in ("encoder_file", "decoder_file"):
+                onnx.checker.check_model(str(self.out_fp32 / entry[key]))
 
 
 if __name__ == "__main__":
