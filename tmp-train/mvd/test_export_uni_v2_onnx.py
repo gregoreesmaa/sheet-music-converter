@@ -940,5 +940,274 @@ class TestExportUniV2ONNXChainedMTP(unittest.TestCase):
                 onnx.checker.check_model(str(self.out_fp32 / entry[key]))
 
 
+def build_tiny_diff_coord_test_model(seed: int = 7890) -> Tuple[uni_omr_v2.UniOMRv2Net, uni_omr_v2.UniOMRv2Config]:
+    """Deterministic tiny UniOMRv2Net with fused Differential + CoordKey cross-attention.
+
+    Mirrors the flagship fused `32+8=40` geometry at toy scale (half_dim=32,
+    half_coord_dim=8); everything else mirrors the stock tiny model.
+    """
+    torch.manual_seed(seed)
+    cfg = uni_omr_v2.UniOMRv2Config(
+        d_model=64,
+        n_heads=4,
+        n_kv_heads=2,
+        n_axial_layers=1,
+        n_global_layers=1,
+        n_dec_layers=2,
+        ffn_mult=2.0,
+        axial_ffn_mult=2.0,
+        dropout=0.0,
+        backbone_channels=(16, 24, 32, 48),
+        backbone_blocks=(1, 1, 1, 1),
+        backbone_expand=2.0,
+        router_hidden=32,
+        max_mem_tokens=64,
+        n_bg_summary=4,
+        mtp_k=2,
+        irope_nope_every=2,
+        n_register_tokens=2,
+        use_sys_y_aux=False,
+        use_sys_count_aux=False,
+        use_staff_seg_aux=False,
+        use_stroke_hog_head=False,
+        use_diff_cross_attn=True,
+        use_coordkey_ca=True,
+        coord_dim=16,
+        coord_mlp_hidden=128,
+        coord_n_freqs=16,
+    )
+    model = uni_omr_v2.UniOMRv2Net(cfg).eval()
+    return model, cfg
+
+
+class TestExportUniV2ONNXDiffCoord(unittest.TestCase):
+    """Fused diff-cross-attn + CoordKey-CA lowering (flagship 40-dim path).
+
+    Cross-K IO becomes packed ``(1, 2*n_kv, mem, half+half_coord)`` while V
+    stays ``(1, n_kv, mem, head_dim)``; IO names unchanged.
+    """
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        torch.set_num_threads(4)
+        cls.model, cls.cfg = build_tiny_diff_coord_test_model()
+        cls.n_dec = int(cls.cfg.n_dec_layers)
+        cls.n_kv = int(cls.cfg.n_kv_heads)
+        cls.hd = int(cls.cfg.d_model) // int(cls.cfg.n_heads)
+        cls.n_mtp = len(cls.model.mtp_heads)
+        cls.kk = 2 * cls.n_kv
+        cls.kd = cls.hd // 2 + int(cls.cfg.coord_dim) // 2
+        rng = np.random.default_rng(7)
+        img = np.full((1, 3, 96, 128), 0.92, dtype=np.float32)
+        img[:, :, :4, :] = 0.05
+        img[:, :, -4:, :] = 0.05
+        for y in range(20, 80, 12):
+            img[:, :, y : y + 2, 12:116] = 0.08
+        img += rng.normal(0.0, 0.02, size=img.shape).astype(np.float32)
+        cls.img_np = np.clip(img, 0.0, 1.0)
+        cls.img_t = torch.from_numpy(cls.img_np)
+
+        cls.tmp_fp32 = tempfile.TemporaryDirectory(prefix="uni_v2_dck_")
+        cls.out_fp32 = Path(cls.tmp_fp32.name)
+        cls.manifest_fp32 = exp.export_all_targets(
+            model=cls.model,
+            cfg=cls.cfg,
+            out_dir=cls.out_fp32,
+            targets=("webgpu", "npu", "cpu"),
+            opset=17,
+            quantize=False,
+            attn_chunk_q=8,
+            npu_hw=(96, 128),
+            npu_k_mem=20,
+            npu_kv_max_len=16,
+            npu_dec_t=2,
+            dummy_hw=(64, 64),
+        )
+
+    @classmethod
+    def tearDownClass(cls) -> None:
+        cls.tmp_fp32.cleanup()
+
+    def _torch_refs(self):
+        model = self.model
+        n_dec = self.n_dec
+        with torch.no_grad():
+            pt_mem_levels, _, pt_rinfo = model.encode_image(self.img_t, return_aux=False)
+            pt_coord = pt_rinfo["coord_feat"]
+            self.assertIsNotNone(pt_coord)
+            pt_cross_kvs = model.precompute_cross_kv(pt_mem_levels, coord_feat=pt_coord)
+            pt_cks = [kv[1][0].numpy() for kv in pt_cross_kvs]
+            pt_cvs = [kv[1][1].numpy() for kv in pt_cross_kvs]
+            tok0 = torch.tensor([[uni_omr_v2.BOS_ID]], dtype=torch.long)
+            pt_l0, pt_m0, pt_p1 = model.decode_tokens(
+                tok0, memory=None, return_mtp=True, return_aux=False,
+                past_kvs=pt_cross_kvs, use_cache=True, coord_feat=pt_coord,
+            )
+            tok1 = torch.tensor([[10, 20, 30, 40]], dtype=torch.long)
+            pt_l1, pt_m1, pt_p5 = model.decode_tokens(
+                tok1, memory=None, return_mtp=True, return_aux=False,
+                past_kvs=pt_p1, use_cache=True, coord_feat=pt_coord,
+            )
+            pt_p2 = [
+                ((lk[0][0][:, :, :2, :], lk[0][1][:, :, :2, :]), lk[1])
+                for lk in pt_p5
+            ]
+            tok2 = torch.tensor([[55, 66]], dtype=torch.long)
+            pt_lrw, pt_mrw, _ = model.decode_tokens(
+                tok2, memory=None, return_mtp=True, return_aux=False,
+                past_kvs=pt_p2, use_cache=True, coord_feat=pt_coord,
+            )
+        return (pt_cks, pt_cvs,
+                (pt_l0, pt_m0), (pt_l1, pt_m1), (pt_lrw, pt_mrw))
+
+    def test_dck_01_encoder_packed_kv_parity(self) -> None:
+        pt_cks, pt_cvs, _, _, _ = self._torch_refs()
+        for target in ("webgpu", "cpu"):
+            entry = self.manifest_fp32["targets"][target]
+            enc_sess = _make_ort_session(self.out_fp32 / entry["encoder_file"])
+            enc_outs = enc_sess.run(None, {"image": self.img_np})
+            ort_cks, ort_cvs = enc_outs[: self.n_dec], enc_outs[self.n_dec:]
+            max_diff = 0.0
+            for i in range(self.n_dec):
+                self.assertEqual(ort_cks[i].shape, (1, self.kk, pt_cks[i].shape[2], self.kd))
+                self.assertEqual(ort_cvs[i].shape, pt_cvs[i].shape)
+                max_diff = max(
+                    max_diff,
+                    float(np.max(np.abs(ort_cks[i] - pt_cks[i]))),
+                    float(np.max(np.abs(ort_cvs[i] - pt_cvs[i]))),
+                )
+            self.assertLess(max_diff, 1e-3, f"{target} diff-coord encoder diff={max_diff}")
+            print(f"[parity-dck:{target}] enc={max_diff:.2e} kdim=({self.kk},{self.kd})", flush=True)
+
+    def test_dck_02_decoder_parity_and_rewind(self) -> None:
+        _, _, (pt_l0, pt_m0), (pt_l1, pt_m1), (pt_lrw, pt_mrw) = self._torch_refs()
+        n_dec, n_kv, hd, n_mtp = self.n_dec, self.n_kv, self.hd, self.n_mtp
+        for target in ("webgpu", "cpu"):
+            entry = self.manifest_fp32["targets"][target]
+            enc_sess = _make_ort_session(self.out_fp32 / entry["encoder_file"])
+            dec_sess = _make_ort_session(self.out_fp32 / entry["decoder_file"])
+            enc_outs = enc_sess.run(None, {"image": self.img_np})
+            ort_cks, ort_cvs = enc_outs[:n_dec], enc_outs[n_dec:]
+
+            def _run(toks: np.ndarray, pos: int, pks, pvs):
+                feed: Dict[str, np.ndarray] = {
+                    "token_ids": toks.astype(np.int64),
+                    "step_pos": np.array([pos], dtype=np.int64),
+                }
+                for i in range(n_dec):
+                    feed[f"past_k_{i}"] = pks[i]
+                    feed[f"past_v_{i}"] = pvs[i]
+                    feed[f"cross_k_{i}"] = ort_cks[i]
+                    feed[f"cross_v_{i}"] = ort_cvs[i]
+                outs = dec_sess.run(None, feed)
+                return outs[0], outs[1:1 + n_mtp], outs[1 + n_mtp:1 + n_mtp + n_dec], outs[1 + n_mtp + n_dec:]
+
+            ek = [np.zeros((1, n_kv, 0, hd), dtype=np.float32) for _ in range(n_dec)]
+            ev = [np.zeros((1, n_kv, 0, hd), dtype=np.float32) for _ in range(n_dec)]
+            l0, m0, pk1, pv1 = _run(np.array([[uni_omr_v2.BOS_ID]]), 0, ek, ev)
+            d_l0 = float(np.max(np.abs(l0 - pt_l0.numpy())))
+            d_m0 = max(float(np.max(np.abs(a - b.numpy()))) for a, b in zip(m0, pt_m0))
+            self.assertLess(d_l0, 1e-3, f"{target} diff-coord T=1 logits diff={d_l0}")
+            self.assertLess(d_m0, 1e-3, f"{target} diff-coord T=1 mtp diff={d_m0}")
+            l1, m1, pk5, pv5 = _run(np.array([[10, 20, 30, 40]]), 1, pk1, pv1)
+            d_l1 = float(np.max(np.abs(l1 - pt_l1.numpy())))
+            d_m1 = max(float(np.max(np.abs(a - b.numpy()))) for a, b in zip(m1, pt_m1))
+            self.assertLess(d_l1, 1e-3, f"{target} diff-coord T=4 logits diff={d_l1}")
+            self.assertLess(d_m1, 1e-3, f"{target} diff-coord T=4 mtp diff={d_m1}")
+            lrw, mrw, _, _ = _run(np.array([[55, 66]]), 2, pk5, pv5)
+            d_rw = float(np.max(np.abs(lrw - pt_lrw.numpy())))
+            d_mrw = max(float(np.max(np.abs(a - b.numpy()))) for a, b in zip(mrw, pt_mrw))
+            self.assertLess(d_rw, 1e-3, f"{target} diff-coord rewind diff={d_rw}")
+            self.assertLess(d_mrw, 1e-3, f"{target} diff-coord rewind mtp diff={d_mrw}")
+            print(
+                f"[parity-dck:{target}] T1={d_l0:.2e} T4={d_l1:.2e} rewind={d_rw:.2e} "
+                f"mtp_max={max(d_m0, d_m1, d_mrw):.2e}",
+                flush=True,
+            )
+
+    def test_dck_03_onnx_checker(self) -> None:
+        import onnx
+
+        for target in ("webgpu", "npu", "cpu"):
+            entry = self.manifest_fp32["targets"][target]
+            for key in ("encoder_file", "decoder_file"):
+                onnx.checker.check_model(str(self.out_fp32 / entry[key]))
+
+    def test_dck_04_npu_static_ring_buffer_parity(self) -> None:
+        n_dec, n_kv, hd, n_mtp = self.n_dec, self.n_kv, self.hd, self.n_mtp
+        entry = self.manifest_fp32["targets"]["npu"]
+        kv_max_len = entry["kv_max_len"]
+        static_k_mem = entry["static_k_mem"]
+        n_grid = (96 // 16) * (128 // 16)
+        k_kept = static_k_mem - self.cfg.n_bg_summary
+        keep_ratio_override = k_kept / float(n_grid)
+
+        enc_sess = _make_ort_session(self.out_fp32 / entry["encoder_file"])
+        dec_sess = _make_ort_session(self.out_fp32 / entry["decoder_file"])
+
+        with torch.no_grad():
+            pt_mem_levels, _, pt_rinfo = self.model.encode_image(
+                self.img_t, keep_ratio_override=keep_ratio_override, return_aux=False
+            )
+            self.assertEqual(pt_rinfo["n_out"], static_k_mem)
+            pt_coord = pt_rinfo["coord_feat"]
+            pt_cross_kvs = self.model.precompute_cross_kv(pt_mem_levels, coord_feat=pt_coord)
+            t_a = torch.tensor([[uni_omr_v2.BOS_ID, 10]], dtype=torch.long)
+            t_b = torch.tensor([[20, 30]], dtype=torch.long)
+            t_c = torch.tensor([[40, 50]], dtype=torch.long)
+            pt_la, pt_ma, pt_p2 = self.model.decode_tokens(
+                t_a, memory=None, return_mtp=True, return_aux=False,
+                past_kvs=pt_cross_kvs, use_cache=True, coord_feat=pt_coord,
+            )
+            pt_lb, pt_mb, pt_p4 = self.model.decode_tokens(
+                t_b, memory=None, return_mtp=True, return_aux=False,
+                past_kvs=pt_p2, use_cache=True, coord_feat=pt_coord,
+            )
+            pt_p3 = [((lk[0][0][:, :, :3, :], lk[0][1][:, :, :3, :]), lk[1]) for lk in pt_p4]
+            pt_lc, pt_mc, _ = self.model.decode_tokens(
+                t_c, memory=None, return_mtp=True, return_aux=False,
+                past_kvs=pt_p3, use_cache=True, coord_feat=pt_coord,
+            )
+
+        enc_outs = enc_sess.run(None, {"image": self.img_np})
+        ort_cks, ort_cvs = enc_outs[:n_dec], enc_outs[n_dec:]
+        for i in range(n_dec):
+            self.assertEqual(ort_cks[i].shape, (1, self.kk, static_k_mem, self.kd))
+
+        rng = np.random.default_rng(99)
+        ring_k = [rng.normal(0.0, 5.0, size=(1, n_kv, kv_max_len, hd)).astype(np.float32) for _ in range(n_dec)]
+        ring_v = [rng.normal(0.0, 5.0, size=(1, n_kv, kv_max_len, hd)).astype(np.float32) for _ in range(n_dec)]
+
+        def _run_npu(toks: np.ndarray, pos: int, rk, rv):
+            feed: Dict[str, np.ndarray] = {
+                "token_ids": toks.astype(np.int64),
+                "step_pos": np.array([pos], dtype=np.int64),
+            }
+            for i in range(n_dec):
+                feed[f"past_k_{i}"] = rk[i]
+                feed[f"past_v_{i}"] = rv[i]
+                feed[f"cross_k_{i}"] = ort_cks[i]
+                feed[f"cross_v_{i}"] = ort_cvs[i]
+            outs = dec_sess.run(None, feed)
+            return outs[0], outs[1:1 + n_mtp], outs[1 + n_mtp:1 + n_mtp + n_dec], outs[1 + n_mtp + n_dec:]
+
+        la, ma, ring_k, ring_v = _run_npu(t_a.numpy(), 0, ring_k, ring_v)
+        lb, mb, ring_k, ring_v = _run_npu(t_b.numpy(), 2, ring_k, ring_v)
+        lc, mc, _, _ = _run_npu(t_c.numpy(), 3, ring_k, ring_v)
+        da = float(np.max(np.abs(la - pt_la.numpy())))
+        db = float(np.max(np.abs(lb - pt_lb.numpy())))
+        dc = float(np.max(np.abs(lc - pt_lc.numpy())))
+        dm = max(
+            float(np.max(np.abs(ma[0] - pt_ma[0].numpy()))),
+            float(np.max(np.abs(mb[0] - pt_mb[0].numpy()))),
+            float(np.max(np.abs(mc[0] - pt_mc[0].numpy()))),
+        )
+        self.assertLess(da, 1e-3, f"NPU diff-coord step 0 diff={da}")
+        self.assertLess(db, 1e-3, f"NPU diff-coord step 2 diff={db}")
+        self.assertLess(dc, 1e-3, f"NPU diff-coord step 3 diff={dc}")
+        self.assertLess(dm, 1e-3, f"NPU diff-coord MTP diff={dm}")
+        print(f"[parity-dck:npu] step0={da:.2e} step2={db:.2e} step3={dc:.2e} mtp={dm:.2e}", flush=True)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
