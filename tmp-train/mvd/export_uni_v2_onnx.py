@@ -71,11 +71,8 @@ def _assert_no_unsupported_iter15_flags(cfg: uni_omr_v2.UniOMRv2Config) -> None:
             unsupported.append(
                 f"yoco_cross_kv_heads={int(yoco_cross_kv)} (n_kv_heads={int(cfg.n_kv_heads)})"
             )
-    if bool(getattr(cfg, "use_diff_cross_attn", False)):
-        unsupported.append("use_diff_cross_attn=True")
-    if bool(getattr(cfg, "use_coordkey_ca", False)):
-        unsupported.append("use_coordkey_ca=True")
     # Chained MTP is lowered (spike 2: all-T greedy argmax-feedback chain).
+    # Diff-cross-attn + CoordKey-CA are lowered (spike 3: fused 40-dim branch).
     if int(getattr(cfg, "mode_gate_layers", 0)) > 0:
         unsupported.append(f"mode_gate_layers={int(cfg.mode_gate_layers)}")
     if bool(getattr(cfg, "use_quantvla_head_temp", False)):
@@ -165,6 +162,113 @@ def _yoco_cross_kv_heads(cfg: uni_omr_v2.UniOMRv2Config) -> int:
         if v is not None:
             return int(v)
     return int(cfg.n_kv_heads)
+
+
+def _cross_k_pack_dims(cfg: uni_omr_v2.UniOMRv2Config) -> Tuple[int, int]:
+    """Packed cross-K IO geometry ``(n_k_heads, k_width)``.
+
+    Stock: ``(n_kv, head_dim)``. Diff: ``(2*n_kv, half_dim[+half_coord])``.
+    CoordKey-only: ``(n_kv, head_dim+coord_dim)``. V dims never change.
+    """
+    nkk = _yoco_cross_kv_heads(cfg)
+    head_dim = int(cfg.d_model) // int(cfg.n_heads)
+    if bool(getattr(cfg, "use_diff_cross_attn", False)):
+        kd = head_dim // 2
+        if bool(getattr(cfg, "use_coordkey_ca", False)):
+            kd += int(cfg.coord_dim) // 2
+        return 2 * nkk, kd
+    if bool(getattr(cfg, "use_coordkey_ca", False)):
+        return nkk, head_dim + int(cfg.coord_dim)
+    return nkk, head_dim
+
+
+def _cross_attn_layer_onnx(
+    ca: torch.nn.Module,
+    h2: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    n_heads: int,
+    head_dim: int,
+) -> torch.Tensor:
+    """One cross-attention layer matching ``GroupedQueryAttention`` inference.
+
+    Covers the stock GQA path, the Differential path (with or without
+    CoordKey, batched 2H SDPA + SubLN tail + per-layer lambda scalar), and the
+    CoordKey-only path (content+spatial concatenated Q/K). Mode-gate and
+    per-head temperature are applied when the modules carry them (spike 4);
+    both are absent (None) on earlier models.
+    """
+    n_kv = int(ca.n_kv_heads)  # type: ignore[attr-defined]
+    n_rep = n_heads // n_kv
+    use_diff = bool(getattr(ca, "use_diff_attn", False))
+    use_coord = bool(getattr(ca, "use_coordkey", False))
+
+    # ModeGate (spike 4) modulates q_in before both content and coord Q-projs.
+    mg = getattr(ca, "mode_gate", None)
+    if mg is not None:
+        alpha = torch.sigmoid(mg(h2)).to(h2.dtype)
+        gamma = ca.film_gamma.to(h2.dtype)  # type: ignore[attr-defined]
+        beta = ca.film_beta.to(h2.dtype)  # type: ignore[attr-defined]
+        q_delta = ca.q_up(F.silu(ca.q_down(h2)))  # type: ignore[attr-defined]
+        q_mod = h2 * (1.0 + alpha * gamma) + alpha * (beta + q_delta)
+    else:
+        q_mod = h2
+
+    if use_diff:
+        half_dim = int(ca.half_dim)  # type: ignore[attr-defined]
+        q_c_raw = ca.q_proj(q_mod).view(1, -1, n_heads, 2, half_dim)  # type: ignore[attr-defined]
+        q1 = ca.q1_norm(q_c_raw[:, :, :, 0, :]).transpose(1, 2)  # type: ignore[attr-defined]
+        q2 = ca.q2_norm(q_c_raw[:, :, :, 1, :]).transpose(1, 2)  # type: ignore[attr-defined]
+        if use_coord:
+            hcd = int(ca.half_coord_dim)  # type: ignore[attr-defined]
+            q_s_raw = ca.q_coord_proj(q_mod).view(1, -1, n_heads, 2, hcd)  # type: ignore[attr-defined]
+            q_s1 = ca.q_s1_norm(q_s_raw[:, :, :, 0, :]).transpose(1, 2)  # type: ignore[attr-defined]
+            q_s2 = ca.q_s2_norm(q_s_raw[:, :, :, 1, :]).transpose(1, 2)  # type: ignore[attr-defined]
+            q1 = torch.cat([q1, q_s1], dim=-1)
+            q2 = torch.cat([q2, q_s2], dim=-1)
+        ht = getattr(ca, "head_temp", None)
+        if ht is not None:
+            ht_f = ht.to(q1.dtype)
+            q1 = q1 * ht_f
+            q2 = q2 * ht_f
+        # Batch (q1, q2) along head dim -> 1 SDPA call; expand K/V to 2H.
+        if n_rep == 1:
+            k12_exp = k
+        else:
+            bk, nk2, lk, dk = k.shape
+            k12_exp = k.unsqueeze(2).expand(bk, nk2, n_rep, lk, dk).reshape(bk, nk2 * n_rep, lk, dk)
+        q12 = torch.cat([q1, q2], dim=1)
+        v_exp = v if n_rep == 1 else v.unsqueeze(2).expand(
+            v.shape[0], n_kv, n_rep, v.shape[2], v.shape[3]
+        ).reshape(v.shape[0], n_kv * n_rep, v.shape[2], v.shape[3])
+        v12 = v_exp.repeat(1, 2, 1, 1)
+        attn12 = _manual_sdpa(q12, k12_exp, v12)
+        attn1, attn2 = attn12.chunk(2, dim=1)
+        lam = ca._compute_lambda(q1.dtype)  # type: ignore[attr-defined]
+        lam_init = float(ca.lambda_init)  # type: ignore[attr-defined]
+        out = ca.subln(attn1 - lam * attn2) * (1.0 - lam_init)  # type: ignore[attr-defined]
+        return ca.o_proj(out.transpose(1, 2).reshape(1, -1, ca.d_model))  # type: ignore[attr-defined]
+
+    q = ca.q_norm(ca.q_proj(q_mod).view(1, -1, n_heads, head_dim)).transpose(1, 2)  # type: ignore[attr-defined]
+    if use_coord:
+        q_s = ca.q_coord_norm(  # type: ignore[attr-defined]
+            ca.q_coord_proj(q_mod).view(1, -1, n_heads, int(ca.coord_dim))  # type: ignore[attr-defined]
+        ).transpose(1, 2)
+        q = torch.cat([q, q_s], dim=-1)
+    ht = getattr(ca, "head_temp", None)
+    if ht is not None:
+        q = q * ht.to(q.dtype)
+    if n_rep == 1 and not use_coord:
+        out = _manual_sdpa(q, k, v)
+    else:
+        k_exp = k if n_rep == 1 else k.unsqueeze(2).expand(
+            k.shape[0], n_kv, n_rep, k.shape[2], k.shape[3]
+        ).reshape(k.shape[0], n_kv * n_rep, k.shape[2], k.shape[3])
+        v_exp = v if n_rep == 1 else v.unsqueeze(2).expand(
+            v.shape[0], n_kv, n_rep, v.shape[2], v.shape[3]
+        ).reshape(v.shape[0], n_kv * n_rep, v.shape[2], v.shape[3])
+        out = _manual_sdpa(q, k_exp, v_exp)
+    return ca.o_proj(out.transpose(1, 2).reshape(1, -1, ca.d_model))  # type: ignore[attr-defined]
 
 
 def _apply_rope(
@@ -322,24 +426,33 @@ class UniOMRv2EncoderONNX(nn.Module):
         self.deepstack_fusions = model.deepstack_fusions
         self.use_yoco = bool(model.cfg.use_yoco_cla)
         self.cross_kv_heads = _yoco_cross_kv_heads(model.cfg)
+        self.use_diff_attn = bool(model.cfg.use_diff_cross_attn)
+        self.use_coordkey = bool(model.cfg.use_coordkey_ca)
+        self.coord_mlp = model.coord_mlp if self.use_coordkey else None
+        # YOCO/diff/coordkey models route cross-KV precompute through the
+        # layers' own compute_kv (bank producers for YOCO, every layer
+        # otherwise); stock models keep the inline projection path below.
+        self.use_kv_route = self.use_yoco or self.use_diff_attn or self.use_coordkey
         if self.use_yoco:
-            # YOCO-CLA: consumer layers own no K/V (k_proj=None); resolve each
-            # layer to its cross-bank producer's projections. Output IO keeps
+            # YOCO-CLA: consumer layers own no K/V (k_proj=None). Output IO keeps
             # per-layer cross_k_*/cross_v_* names (bank tensors duplicated).
             self.cross_bank_of_layer = tuple(model._cross_bank_of_layer)
             self.yoco_cross_banks = tuple(model.yoco_cross_banks)
+            unit_prods = list(self.yoco_cross_banks)
+        else:
+            self.cross_bank_of_layer = ()
+            self.yoco_cross_banks = ()
+            unit_prods = list(range(int(model.cfg.n_dec_layers)))
+        self.unit_cross_attns = nn.ModuleList([model.dec_layers[p].cross_attn for p in unit_prods])
+        if self.use_yoco:
             owner_of = [self.yoco_cross_banks[b] for b in self.cross_bank_of_layer]
             self.cross_k_projs = nn.ModuleList([model.dec_layers[o].cross_attn.k_proj for o in owner_of])
             self.cross_k_norms = nn.ModuleList([model.dec_layers[o].cross_attn.k_norm for o in owner_of])
             self.cross_v_projs = nn.ModuleList([model.dec_layers[o].cross_attn.v_proj for o in owner_of])
-            self.yoco_cross_owners = nn.ModuleList([model.dec_layers[o].cross_attn for o in owner_of])
         else:
-            self.cross_bank_of_layer = ()
-            self.yoco_cross_banks = ()
             self.cross_k_projs = nn.ModuleList([l.cross_attn.k_proj for l in model.dec_layers])
             self.cross_k_norms = nn.ModuleList([l.cross_attn.k_norm for l in model.dec_layers])
             self.cross_v_projs = nn.ModuleList([l.cross_attn.v_proj for l in model.dec_layers])
-            self.yoco_cross_owners = nn.ModuleList()
 
         self.d_model = int(model.cfg.d_model)
         self.n_heads = int(model.cfg.n_heads)
@@ -672,7 +785,7 @@ class UniOMRv2EncoderONNX(nn.Module):
         center_coord = torch.stack([cy, cx]).view(1, 1, 2).expand(1, r.n_bg_summary, 2)
         out_tokens = torch.cat([kept_tokens, bg_tokens], dim=1)
         out_coords = torch.cat([kept_coords, center_coord], dim=1)
-        return out_tokens, out_coords
+        return out_tokens, out_coords, kept_idx
 
     def _sinusoidal_pos2d_onnx(
         self,
@@ -750,8 +863,42 @@ class UniOMRv2EncoderONNX(nn.Module):
         merged = self._patch_merger_4d_onnx(x, h_m, w_m)  # (1, H/16, W/16, D)
         merged_2d = merged.permute(0, 3, 1, 2).contiguous()
 
-        routed_tokens, routed_coords = self._route_v2_onnx(merged_2d, image, h_m_t, w_m_t)
+        routed_tokens, routed_coords, kept_idx = self._route_v2_onnx(merged_2d, image, h_m_t, w_m_t)
         mem_post_merger = routed_tokens
+
+        # Shared Fourier coordinate features for CoordKey-CA (kept_idx path of
+        # FourierCoordMLP, exact when n_bg_summary > 0, which all lowered
+        # models satisfy). Inlined (not a coord_mlp call) because Python
+        # int()/float()/max() on shape-derived ints BAKE the dummy size under
+        # torchscript tracing (verified by probe); tensor denominators and
+        # aten ops stay dynamic, matching the stock encoder convention.
+        coord_feat: Optional[torch.Tensor] = None
+        if self.use_coordkey and self.coord_mlp is not None:
+            if h_m_t is not None and w_m_t is not None:
+                y_den = torch.clamp(h_m_t - 1, min=1).to(torch.float32)
+                x_den = torch.clamp(w_m_t - 1, min=1).to(torch.float32)
+            else:
+                y_den = torch.tensor(float(max(1, h_m - 1)))
+                x_den = torch.tensor(float(max(1, w_m - 1)))
+            n_bg = int(self.router.n_bg_summary)
+            y_idx = torch.div(kept_idx, w_m, rounding_mode="floor").to(torch.float32)
+            x_idx = (kept_idx % w_m).to(torch.float32)
+            y_norm = y_idx / y_den
+            x_norm = x_idx / x_den
+            if n_bg > 0:
+                b_1 = kept_idx.shape[0]
+                cy = torch.full((b_1, n_bg), 0.5, device=kept_idx.device, dtype=torch.float32)
+                cx = torch.full((b_1, n_bg), 0.5, device=kept_idx.device, dtype=torch.float32)
+                y_norm = torch.cat([y_norm, cy], dim=1)
+                x_norm = torch.cat([x_norm, cx], dim=1)
+            f = self.coord_mlp.freqs
+            fy = y_norm.unsqueeze(-1) * f
+            fx = x_norm.unsqueeze(-1) * f
+            feats = torch.cat(
+                [y_norm.unsqueeze(-1), x_norm.unsqueeze(-1), fy.sin(), fy.cos(), fx.sin(), fx.cos()],
+                dim=-1,
+            ).to(mem_post_merger.dtype)
+            coord_feat = self.coord_mlp.fc2(F.silu(self.coord_mlp.fc1(feats)))
 
         pos2d = self.pos2d_proj(self._sinusoidal_pos2d_onnx(routed_coords, y_denom, x_denom))
         cos2d, sin2d = self._rope2d_onnx(routed_coords, y_denom, x_denom)
@@ -782,30 +929,36 @@ class UniOMRv2EncoderONNX(nn.Module):
         level_mems = (mem_post_merger, mem_global_mid)
         cross_ks: List[torch.Tensor] = []
         cross_vs: List[torch.Tensor] = []
-        if self.use_yoco:
-            # YOCO-CLA: precompute one K/V bank per cross-bank producer (with the
-            # producer's ResFormer value residual via compute_kv), then duplicate
-            # the bank tensors under each layer's cross_k_*/cross_v_* output name.
+        if self.use_kv_route:
+            # YOCO: one K/V bank per cross-bank producer (ResFormer value
+            # residual blended once via compute_kv), duplicated under consumer
+            # layer names. Diff/CoordKey (YOCO or not): per-layer compute_kv
+            # with shared Fourier coord features (packed K for Diff).
+            n_units = len(self.yoco_cross_banks) if self.use_yoco else self.n_dec_layers
             bank_ks: List[torch.Tensor] = []
             bank_vs: List[torch.Tensor] = []
             cross_v0: Optional[torch.Tensor] = None
-            for bi, prod in enumerate(self.yoco_cross_banks):
-                if bi < len(self.deepstack_fusions):
-                    ds = self.deepstack_fusions[bi]
+            for u in range(n_units):
+                if u < len(self.deepstack_fusions):
+                    ds = self.deepstack_fusions[u]
                     layer_mem = mem_final + torch.tanh(ds.gate) * ds.proj(
-                        _rms_norm_onnx(level_mems[bi], ds.norm.weight, ds.norm.eps)
+                        _rms_norm_onnx(level_mems[u], ds.norm.weight, ds.norm.eps)
                     )
                 else:
                     layer_mem = mem_final
-                ca = self.yoco_cross_owners[prod]
-                k, v = ca.compute_kv(layer_mem, coord_feat=None, v0=cross_v0)
-                if bi == 0:
+                ca = self.unit_cross_attns[u]
+                k, v = ca.compute_kv(layer_mem, coord_feat=coord_feat, v0=cross_v0)
+                if u == 0:
                     cross_v0 = v
                 bank_ks.append(k)
                 bank_vs.append(v)
-            for b in self.cross_bank_of_layer:
-                cross_ks.append(bank_ks[b])
-                cross_vs.append(bank_vs[b])
+            if self.use_yoco:
+                for b in self.cross_bank_of_layer:
+                    cross_ks.append(bank_ks[b])
+                    cross_vs.append(bank_vs[b])
+            else:
+                cross_ks = bank_ks
+                cross_vs = bank_vs
             return tuple(cross_ks + cross_vs)
         for idx in range(self.n_dec_layers):
             if idx < len(self.deepstack_fusions):
@@ -875,6 +1028,9 @@ class UniOMRv2DecoderDynamicONNX(nn.Module):
         self.lm_head = model.lm_head
         self.mtp_heads = model.mtp_heads
         self.use_chained_mtp = bool(model.cfg.use_chained_mtp)
+        self.use_diff_attn = bool(model.cfg.use_diff_cross_attn)
+        self.use_coordkey = bool(model.cfg.use_coordkey_ca)
+        self.use_xattn_branch = self.use_diff_attn or self.use_coordkey
         self.register_buffer(
             "rope1d_inv_freq",
             model.rope1d.inv_freq.detach().clone().to(torch.float32),
@@ -976,23 +1132,28 @@ class UniOMRv2DecoderDynamicONNX(nn.Module):
             # 2. Cross-attention using bank-routed pre-projected DeepStack K/V.
             h2 = _rms_norm_onnx(x, layer.norm2.weight, layer.norm2.eps)
             ca = layer.cross_attn
-            cq = _rms_norm_onnx(
-                ca.q_proj(h2).reshape(1, t_len, self.n_heads, self.head_dim),
-                ca.q_norm.weight,
-                ca.q_norm.eps,
-            ).transpose(1, 2)
-            # Cross K/V arrive precomputed (ResFormer value residual already
-            # blended once in the encoder precompute); use as-is like torch
-            # decode (past_kv pass-through, no re-blend).
-            ck = cross_ks[idx]
-            cv = cross_vs[idx]
-            ca_out = (
-                _gqa_sdpa_qfold(cq, ck, cv, self.cross_kv_heads, self.n_rep_cross, causal_bias=None)
-                .transpose(1, 2)
-                .contiguous()
-                .reshape(1, t_len, self.d_model)
-            )
-            x = x + ca.o_proj(ca_out)
+            if self.use_xattn_branch:
+                x = x + _cross_attn_layer_onnx(
+                    ca, h2, cross_ks[idx], cross_vs[idx], self.n_heads, self.head_dim
+                )
+            else:
+                cq = _rms_norm_onnx(
+                    ca.q_proj(h2).reshape(1, t_len, self.n_heads, self.head_dim),
+                    ca.q_norm.weight,
+                    ca.q_norm.eps,
+                ).transpose(1, 2)
+                # Cross K/V arrive precomputed (ResFormer value residual already
+                # blended once in the encoder precompute); use as-is like torch
+                # decode (past_kv pass-through, no re-blend).
+                ck = cross_ks[idx]
+                cv = cross_vs[idx]
+                ca_out = (
+                    _gqa_sdpa_qfold(cq, ck, cv, self.cross_kv_heads, self.n_rep_cross, causal_bias=None)
+                    .transpose(1, 2)
+                    .contiguous()
+                    .reshape(1, t_len, self.d_model)
+                )
+                x = x + ca.o_proj(ca_out)
 
             # 3. SwiGLU FFN.
             h3 = _rms_norm_onnx(x, layer.norm3.weight, layer.norm3.eps)
@@ -1098,18 +1259,23 @@ class UniOMRv2DecoderDynamicONNX(nn.Module):
             # 2. Cross-attention using pre-projected DeepStack K/V (4D Q-fold GQA).
             h2 = _rms_norm_onnx(x, layer.norm2.weight, layer.norm2.eps)
             ca = layer.cross_attn
-            cq = _rms_norm_onnx(
-                ca.q_proj(h2).reshape(1, t_len, self.n_heads, self.head_dim),
-                ca.q_norm.weight,
-                ca.q_norm.eps,
-            ).transpose(1, 2)
-            ca_out = (
-                _gqa_sdpa_qfold(cq, cross_ks[idx], cross_vs[idx], self.n_kv_heads, self.n_rep, causal_bias=None)
-                .transpose(1, 2)
-                .contiguous()
-                .reshape(1, t_len, self.d_model)
-            )
-            x = x + ca.o_proj(ca_out)
+            if self.use_xattn_branch:
+                x = x + _cross_attn_layer_onnx(
+                    ca, h2, cross_ks[idx], cross_vs[idx], self.n_heads, self.head_dim
+                )
+            else:
+                cq = _rms_norm_onnx(
+                    ca.q_proj(h2).reshape(1, t_len, self.n_heads, self.head_dim),
+                    ca.q_norm.weight,
+                    ca.q_norm.eps,
+                ).transpose(1, 2)
+                ca_out = (
+                    _gqa_sdpa_qfold(cq, cross_ks[idx], cross_vs[idx], self.n_kv_heads, self.n_rep, causal_bias=None)
+                    .transpose(1, 2)
+                    .contiguous()
+                    .reshape(1, t_len, self.d_model)
+                )
+                x = x + ca.o_proj(ca_out)
 
             # 3. SwiGLU FFN.
             h3 = _rms_norm_onnx(x, layer.norm3.weight, layer.norm3.eps)
@@ -1189,6 +1355,9 @@ class UniOMRv2DecoderNPUONNX(nn.Module):
         self.lm_head = model.lm_head
         self.mtp_heads = model.mtp_heads
         self.use_chained_mtp = bool(model.cfg.use_chained_mtp)
+        self.use_diff_attn = bool(model.cfg.use_diff_cross_attn)
+        self.use_coordkey = bool(model.cfg.use_coordkey_ca)
+        self.use_xattn_branch = self.use_diff_attn or self.use_coordkey
         self.register_buffer(
             "rope1d_inv_freq",
             model.rope1d.inv_freq.detach().clone().to(torch.float32),
@@ -1289,23 +1458,28 @@ class UniOMRv2DecoderNPUONNX(nn.Module):
 
             h2 = _rms_norm_onnx(x, layer.norm2.weight, layer.norm2.eps)
             ca = layer.cross_attn
-            cq = _rms_norm_onnx(
-                ca.q_proj(h2).reshape(1, T, self.n_heads, self.head_dim),
-                ca.q_norm.weight,
-                ca.q_norm.eps,
-            ).transpose(1, 2)
-            # Cross K/V arrive precomputed (ResFormer value residual already
-            # blended once in the encoder precompute); use as-is like torch
-            # decode (past_kv pass-through, no re-blend).
-            ck = cross_ks[idx]
-            cv = cross_vs[idx]
-            ca_out = (
-                _gqa_sdpa_qfold(cq, ck, cv, self.cross_kv_heads, self.n_rep_cross, causal_bias=None)
-                .transpose(1, 2)
-                .contiguous()
-                .reshape(1, T, self.d_model)
-            )
-            x = x + ca.o_proj(ca_out)
+            if self.use_xattn_branch:
+                x = x + _cross_attn_layer_onnx(
+                    ca, h2, cross_ks[idx], cross_vs[idx], self.n_heads, self.head_dim
+                )
+            else:
+                cq = _rms_norm_onnx(
+                    ca.q_proj(h2).reshape(1, T, self.n_heads, self.head_dim),
+                    ca.q_norm.weight,
+                    ca.q_norm.eps,
+                ).transpose(1, 2)
+                # Cross K/V arrive precomputed (ResFormer value residual already
+                # blended once in the encoder precompute); use as-is like torch
+                # decode (past_kv pass-through, no re-blend).
+                ck = cross_ks[idx]
+                cv = cross_vs[idx]
+                ca_out = (
+                    _gqa_sdpa_qfold(cq, ck, cv, self.cross_kv_heads, self.n_rep_cross, causal_bias=None)
+                    .transpose(1, 2)
+                    .contiguous()
+                    .reshape(1, T, self.d_model)
+                )
+                x = x + ca.o_proj(ca_out)
 
             h3 = _rms_norm_onnx(x, layer.norm3.weight, layer.norm3.eps)
             gate, up = layer.ffn.w_gate_up(h3).chunk(2, dim=-1)
@@ -1406,18 +1580,23 @@ class UniOMRv2DecoderNPUONNX(nn.Module):
             # Cross-attention using pre-projected DeepStack K/V.
             h2 = _rms_norm_onnx(x, layer.norm2.weight, layer.norm2.eps)
             ca = layer.cross_attn
-            cq = _rms_norm_onnx(
-                ca.q_proj(h2).reshape(1, T, self.n_heads, self.head_dim),
-                ca.q_norm.weight,
-                ca.q_norm.eps,
-            ).transpose(1, 2)
-            ca_out = (
-                _gqa_sdpa_qfold(cq, cross_ks[idx], cross_vs[idx], self.n_kv_heads, self.n_rep, causal_bias=None)
-                .transpose(1, 2)
-                .contiguous()
-                .reshape(1, T, self.d_model)
-            )
-            x = x + ca.o_proj(ca_out)
+            if self.use_xattn_branch:
+                x = x + _cross_attn_layer_onnx(
+                    ca, h2, cross_ks[idx], cross_vs[idx], self.n_heads, self.head_dim
+                )
+            else:
+                cq = _rms_norm_onnx(
+                    ca.q_proj(h2).reshape(1, T, self.n_heads, self.head_dim),
+                    ca.q_norm.weight,
+                    ca.q_norm.eps,
+                ).transpose(1, 2)
+                ca_out = (
+                    _gqa_sdpa_qfold(cq, cross_ks[idx], cross_vs[idx], self.n_kv_heads, self.n_rep, causal_bias=None)
+                    .transpose(1, 2)
+                    .contiguous()
+                    .reshape(1, T, self.d_model)
+                )
+                x = x + ca.o_proj(ca_out)
 
             # SwiGLU FFN.
             h3 = _rms_norm_onnx(x, layer.norm3.weight, layer.norm3.eps)
@@ -1769,6 +1948,7 @@ def _export_dynamic_target(
     mtp_k = n_mtp_heads + 1
     self_kv_heads = _yoco_self_kv_heads(cfg)
     cross_kv_heads = _yoco_cross_kv_heads(cfg)
+    cross_k_pack_heads, cross_k_pack_width = _cross_k_pack_dims(cfg)
 
     enc_wrapper = UniOMRv2EncoderONNX(
         model,
@@ -1811,7 +1991,7 @@ def _export_dynamic_target(
     dummy_pos = torch.tensor([2], dtype=torch.long)
     dummy_past_ks = [torch.zeros(1, self_kv_heads, 3, head_dim, dtype=torch.float32) for _ in range(n_dec)]
     dummy_past_vs = [torch.zeros(1, self_kv_heads, 3, head_dim, dtype=torch.float32) for _ in range(n_dec)]
-    dummy_cross_ks = [torch.zeros(1, cross_kv_heads, 16, head_dim, dtype=torch.float32) for _ in range(n_dec)]
+    dummy_cross_ks = [torch.zeros(1, cross_k_pack_heads, 16, cross_k_pack_width, dtype=torch.float32) for _ in range(n_dec)]
     dummy_cross_vs = [torch.zeros(1, cross_kv_heads, 16, head_dim, dtype=torch.float32) for _ in range(n_dec)]
 
     dec_in_names = (
@@ -1948,6 +2128,7 @@ def _export_npu_target(
     mtp_k = n_mtp_heads + 1
     self_kv_heads = _yoco_self_kv_heads(cfg)
     cross_kv_heads = _yoco_cross_kv_heads(cfg)
+    cross_k_pack_heads, cross_k_pack_width = _cross_k_pack_dims(cfg)
 
     # Compute exact static k_mem produced by encoder for this bucket.
     n_grid = (h_st // 16) * (w_st // 16)
@@ -1994,7 +2175,7 @@ def _export_npu_target(
     dummy_pos = torch.tensor([0], dtype=torch.long)
     dummy_past_ks = [torch.zeros(1, self_kv_heads, npu_kv_max_len, head_dim, dtype=torch.float32) for _ in range(n_dec)]
     dummy_past_vs = [torch.zeros(1, self_kv_heads, npu_kv_max_len, head_dim, dtype=torch.float32) for _ in range(n_dec)]
-    dummy_cross_ks = [torch.zeros(1, cross_kv_heads, eff_k_mem, head_dim, dtype=torch.float32) for _ in range(n_dec)]
+    dummy_cross_ks = [torch.zeros(1, cross_k_pack_heads, eff_k_mem, cross_k_pack_width, dtype=torch.float32) for _ in range(n_dec)]
     dummy_cross_vs = [torch.zeros(1, cross_kv_heads, eff_k_mem, head_dim, dtype=torch.float32) for _ in range(n_dec)]
 
     dec_in_names = (
