@@ -73,10 +73,7 @@ def _assert_no_unsupported_iter15_flags(cfg: uni_omr_v2.UniOMRv2Config) -> None:
             )
     # Chained MTP is lowered (spike 2: all-T greedy argmax-feedback chain).
     # Diff-cross-attn + CoordKey-CA are lowered (spike 3: fused 40-dim branch).
-    if int(getattr(cfg, "mode_gate_layers", 0)) > 0:
-        unsupported.append(f"mode_gate_layers={int(cfg.mode_gate_layers)}")
-    if bool(getattr(cfg, "use_quantvla_head_temp", False)):
-        unsupported.append("use_quantvla_head_temp=True")
+    # Mode-gate + per-head temperature are lowered (spike 4: Q-side linears).
     if unsupported:
         raise NotImplementedError(
             "Iter-15 ONNX lowering is not yet implemented for config flags: "
@@ -1030,7 +1027,7 @@ class UniOMRv2DecoderDynamicONNX(nn.Module):
         self.use_chained_mtp = bool(model.cfg.use_chained_mtp)
         self.use_diff_attn = bool(model.cfg.use_diff_cross_attn)
         self.use_coordkey = bool(model.cfg.use_coordkey_ca)
-        self.use_xattn_branch = self.use_diff_attn or self.use_coordkey
+        self.use_xattn_branch = (self.use_diff_attn or self.use_coordkey or int(model.cfg.mode_gate_layers) > 0 or bool(model.cfg.use_quantvla_head_temp))
         self.register_buffer(
             "rope1d_inv_freq",
             model.rope1d.inv_freq.detach().clone().to(torch.float32),
@@ -1101,6 +1098,9 @@ class UniOMRv2DecoderDynamicONNX(nn.Module):
                     v = (1.0 - g) * v + g * self_v0
                 if bool(getattr(layer, "use_rope", True)):
                     q, k = _apply_rope(q, k, cos1d, sin1d)
+                sa_ht = getattr(sa, "head_temp", None)
+                if sa_ht is not None:
+                    q = q * sa_ht.to(q.dtype)
                 prod_k: torch.Tensor = bank_past_k[bi][:, :, :pos0, :]
                 prod_v: torch.Tensor = bank_past_v[bi][:, :, :pos0, :]
                 if bank_cons_k[bi] is not None and bank_cons_v[bi] is not None:
@@ -1115,6 +1115,9 @@ class UniOMRv2DecoderDynamicONNX(nn.Module):
             else:
                 if bool(getattr(layer, "use_rope", True)):
                     q = _apply_rope_single_onnx(q, cos1d, sin1d)
+                sa_ht = getattr(sa, "head_temp", None)
+                if sa_ht is not None:
+                    q = q * sa_ht.to(q.dtype)
                 assert bank_cur_k[bi] is not None and bank_cur_v[bi] is not None
                 k_cat = bank_cur_k[bi]
                 v_cat = bank_cur_v[bi]
@@ -1240,6 +1243,9 @@ class UniOMRv2DecoderDynamicONNX(nn.Module):
             )
             if use_rope:
                 q, k = _apply_rope(q, k, cos1d, sin1d)
+            sa_ht = getattr(sa, "head_temp", None)
+            if sa_ht is not None:
+                q = q * sa_ht.to(q.dtype)
 
             pk = past_ks[idx][:, :, :pos0, :]
             pv = past_vs[idx][:, :, :pos0, :]
@@ -1357,7 +1363,7 @@ class UniOMRv2DecoderNPUONNX(nn.Module):
         self.use_chained_mtp = bool(model.cfg.use_chained_mtp)
         self.use_diff_attn = bool(model.cfg.use_diff_cross_attn)
         self.use_coordkey = bool(model.cfg.use_coordkey_ca)
-        self.use_xattn_branch = self.use_diff_attn or self.use_coordkey
+        self.use_xattn_branch = (self.use_diff_attn or self.use_coordkey or int(model.cfg.mode_gate_layers) > 0 or bool(model.cfg.use_quantvla_head_temp))
         self.register_buffer(
             "rope1d_inv_freq",
             model.rope1d.inv_freq.detach().clone().to(torch.float32),
@@ -1434,6 +1440,9 @@ class UniOMRv2DecoderNPUONNX(nn.Module):
                     v = (1.0 - g) * v + g * self_v0
                 if bool(getattr(layer, "use_rope", True)):
                     q, k = _apply_rope(q, k, cos1d, sin1d)
+                sa_ht = getattr(sa, "head_temp", None)
+                if sa_ht is not None:
+                    q = q * sa_ht.to(q.dtype)
                 k_buf = bank_buf_k[bi].scatter(2, write_idx, k)
                 v_buf = bank_buf_v[bi].scatter(2, write_idx, v)
                 bank_buf_k[bi] = k_buf
@@ -1443,6 +1452,9 @@ class UniOMRv2DecoderNPUONNX(nn.Module):
             else:
                 if bool(getattr(layer, "use_rope", True)):
                     q = _apply_rope_single_onnx(q, cos1d, sin1d)
+                sa_ht = getattr(sa, "head_temp", None)
+                if sa_ht is not None:
+                    q = q * sa_ht.to(q.dtype)
                 k_buf = bank_buf_k[bi]
                 v_buf = bank_buf_v[bi]
 
@@ -1563,6 +1575,9 @@ class UniOMRv2DecoderNPUONNX(nn.Module):
             )
             if use_rope:
                 q, k = _apply_rope(q, k, cos1d, sin1d)
+            sa_ht = getattr(sa, "head_temp", None)
+            if sa_ht is not None:
+                q = q * sa_ht.to(q.dtype)
 
             k_buf = past_ks[idx].scatter(2, write_idx, k)
             v_buf = past_vs[idx].scatter(2, write_idx, v)
