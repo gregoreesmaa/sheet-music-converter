@@ -57,6 +57,27 @@
       "kv_mode": "dynamic_slice",
       "quant_format": "int8_dynamic_quint8",
       "chunked_sdpa_q": 256
+    },
+    "webgpu_fp16": {
+      "target": "webgpu",
+      "encoder_file": "webgpu_fp16/uni_omr_v2_encoder.onnx",
+      "decoder_file": "webgpu_fp16/uni_omr_v2_decoder.onnx",
+      "encoder_bytes": 83622999,
+      "decoder_bytes": 80670903,
+      "total_bytes": 164293902,
+      "d_model": 384,
+      "n_heads": 8,
+      "n_kv_heads": 2,
+      "head_dim": 48,
+      "n_dec_layers": 8,
+      "mtp_k": 4,
+      "static_hw": null,
+      "static_k_mem": null,
+      "static_dec_t": null,
+      "kv_max_len": null,
+      "kv_mode": "dynamic_slice",
+      "quant_format": "fp16_mixed",
+      "chunked_sdpa_q": null
     }
   }
 }
