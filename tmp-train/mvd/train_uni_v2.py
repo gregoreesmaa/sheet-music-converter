@@ -2974,15 +2974,15 @@ STRATIFIED_FULLPAGE_WEIGHTS_V4_HW70: Dict[str, float] = {
     "neg_control": 0.005,
 }
 
-# Iter 16a 24k-step warm-start (384k presentations): caps real-HW repeats at ~74-77x/distinct page
-# (27.0% Real HW + 32.5% Synth HW = 59.5% HW / 40.0% Printed / 0.5% Neg):
+# Iter 16a 24k-step warm-start (384k presentations), post-audit 100%-clean real-HW data
+# (22.0% clean Real HW + 38.0% Synth HW = 60.0% HW / 39.5% Printed / 0.5% Neg; real_hw_pseudo purged):
 STRATIFIED_FULLPAGE_WEIGHTS_V5_ITER16_24K: Dict[str, float] = {
-    "real_hw_archival": 0.065,
-    "real_hw_pseudo": 0.130,
-    "real_hw_stitched": 0.075,
-    "synth_hw": 0.325,
+    "real_hw_archival": 0.080,
+    "real_hw_pseudo": 0.000,
+    "real_hw_stitched": 0.140,
+    "synth_hw": 0.380,
     "legacy_printed": 0.180,
-    "multi_renderer_printed": 0.180,
+    "multi_renderer_printed": 0.175,
     "rare_printed": 0.040,
     "neg_control": 0.005,
 }

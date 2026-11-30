@@ -118,8 +118,9 @@ def test_v5_iter16_24k_stratified_preset():
     assert sum(w.values()) == pytest.approx(1.0, abs=1e-9)
     hw_total = w["real_hw_archival"] + w["real_hw_pseudo"] + w["real_hw_stitched"] + w["synth_hw"]
     pr_total = w["legacy_printed"] + w["multi_renderer_printed"] + w["rare_printed"]
-    assert hw_total == pytest.approx(0.595, abs=1e-9)
-    assert pr_total == pytest.approx(0.400, abs=1e-9)
+    assert hw_total == pytest.approx(0.600, abs=1e-9)
+    assert pr_total == pytest.approx(0.395, abs=1e-9)
+    assert w["real_hw_pseudo"] == pytest.approx(0.0, abs=1e-9)
     assert w["neg_control"] == pytest.approx(0.005, abs=1e-9)
     # Default in iter16a s2_full recipe
     r = rec.get_recipe("iter16a")
@@ -138,10 +139,11 @@ def test_v5_iter16_24k_stratified_preset():
         ("a_neg.jpg", "a.txt", "neg_control"),
     ]
     sampler = t.ArchivalStratifiedFullPageSampler(dummy_pairs, preset="v5_iter16_24k")
-    assert set(sampler.active_weights.keys()) == expected_strata
+    expected_active = {k for k, v in w.items() if v > 0.0}
+    assert set(sampler.active_weights.keys()) == expected_active
     assert sum(sampler.active_weights.values()) == pytest.approx(1.0, abs=1e-9)
-    for k, v in w.items():
-        assert sampler.active_weights[k] == pytest.approx(v, abs=1e-9)
+    for k in expected_active:
+        assert sampler.active_weights[k] == pytest.approx(w[k], abs=1e-9)
 
 
 # ----------------------------------------------------------------------------- struct weights
