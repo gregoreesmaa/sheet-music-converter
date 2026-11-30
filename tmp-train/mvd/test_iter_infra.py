@@ -183,6 +183,54 @@ def test_v5_iter16_24k_stratified_preset():
         assert sampler.active_weights[k] == pytest.approx(w[k], abs=1e-9)
 
 
+def test_iter16b_recipe_and_v5_iter16b_24k_preset():
+    w = t.STRATIFIED_FULLPAGE_WEIGHTS_V5_ITER16B_24K
+    assert sum(w.values()) == pytest.approx(1.0, abs=1e-9)
+    hw_total = w["real_hw_archival"] + w["real_hw_pseudo"] + w["real_hw_stitched"] + w["synth_hw"]
+    pr_total = w["legacy_printed"] + w["multi_renderer_printed"] + w["rare_printed"]
+    assert hw_total == pytest.approx(0.650, abs=1e-9)
+    assert pr_total == pytest.approx(0.345, abs=1e-9)
+    assert w["real_hw_pseudo"] == pytest.approx(0.0, abs=1e-9)
+    assert w["neg_control"] == pytest.approx(0.005, abs=1e-9)
+
+    r = rec.get_recipe("iter16b")
+    assert r.tag == "iter16b" and r.preset == "iter15_pro200m" and r.gates == "iter16b"
+    assert "iter16b" in iter_gates.GATES
+    s2 = r.stage("s2_full").flags
+    assert s2["--stratified-preset"] == "v5_iter16b_24k"
+    assert s2["--struct-token-loss-weight"] == 2.0
+    assert s2["--canonicalize-strips"] is True
+    assert s2["--use-sys-count-aux"] is True
+    assert s2["--cass-start-frac"] == 0.05
+    assert s2["--max-seq-len"] == 4096
+    assert s2["--kd-hw-scale"] == 0.0
+
+    # Verify all platforms parse cleanly with train_uni_v2 and preserve Perf Wave 3 settings
+    for plat in sorted(rec.PLATFORMS):
+        cmd, _ = rec.build_train_cmd(
+            recipe=r, stage="s2_full", platform=plat, python_exe="py",
+            train_script="train_uni_v2.py", out_dir="OUT",
+            inputs={"--fullpage-manifest": "D:/tmp/uni_fullpage_iter16b_ready.jsonl",
+                    "--hw-strip-dirs": "D:/tmp/real-hw-strips-iter7"},
+            init_from="step_008000_ema.pt", teacher_ckpt="teacher.pt",
+            overrides=["--channels-last=true"],
+        )
+        assert "--channels-last" not in cmd
+        ns = t.build_arg_parser().parse_args(cmd[3:])
+        assert ns.stratified_preset == "v5_iter16b_24k"
+        assert ns.canonicalize_strips is True
+        assert ns.use_sys_count_aux is True
+        assert ns.cass_start_frac == 0.05
+        assert ns.max_seq_len == 4096
+        assert ns.kd_hw_scale == 0.0
+        if plat == "local":
+            assert ns.no_cudnn is True and ns.num_workers == 0 and ns.prefetch_threads == 4
+        elif plat == "colab_a100":
+            assert ns.no_cudnn is False and ns.prefetch_threads == 0 and ns.strip_batch_size == 8
+        elif plat == "colab_h100":
+            assert ns.no_cudnn is False and ns.prefetch_threads == 0 and ns.strip_batch_size == 12
+
+
 # ----------------------------------------------------------------------------- struct weights
 def test_struct_weights_hit_only_anchor_tokens():
     V = 265

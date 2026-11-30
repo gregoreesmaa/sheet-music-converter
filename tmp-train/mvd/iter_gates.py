@@ -64,7 +64,7 @@ def _gates_iter16a() -> Dict[int, List[Check]]:
     }
 
 
-GATES: Dict[str, Dict[int, List[Check]]] = {"iter16a": _gates_iter16a()}
+GATES: Dict[str, Dict[int, List[Check]]] = {"iter16a": _gates_iter16a(), "iter16b": _gates_iter16a()}
 
 
 # --------------------------------------------------------------------------------------

@@ -244,7 +244,43 @@ def recipe_iter16a() -> Recipe:
     )
 
 
-RECIPES = {"iter16a": recipe_iter16a}
+def recipe_iter16b() -> Recipe:
+    """Iter 16b: v0.9/v0.91 compact-scale/SQ/archival HW data + struct-token fix + earlier CASS + canonicalized strips."""
+    base = recipe_iter16a()
+    s1 = copy.deepcopy(base.stage("s1_strip"))
+    s1.flags["--canonicalize-strips"] = True
+
+    s2 = copy.deepcopy(base.stage("s2_full"))
+    s2.notes = (
+        "Iter 16b 24k warm-start from iter16a_s2 step_008000_ema.pt on uni_fullpage_iter16b_ready.jsonl "
+        "(59,715 rows: +4,599 hw-score-sim v0.9/v0.91 + 12 real-HW archival), v5_iter16b_24k (65/34.5/0.5), "
+        "struct-token-loss-weight 2.0 (76f5023 fix), --canonicalize-strips, --use-sys-count-aux, "
+        "--cass-start-frac 0.05, --max-seq-len 4096, --kd-hw-scale 0.0."
+    )
+    s2.flags.update(
+        {
+            "--stratified-preset": "v5_iter16b_24k",
+            "--canonicalize-strips": True,
+            "--use-sys-count-aux": True,
+            "--cass-start-frac": 0.05,
+            "--max-seq-len": 4096,
+            "--struct-token-loss-weight": 2.0,
+            "--kd-hw-scale": 0.0,
+        }
+    )
+    return Recipe(
+        tag="iter16b",
+        preset="iter15_pro200m",
+        description=(
+            "Iter 16b: hw-score-sim v0.9/v0.91 + real-HW archival expansion, struct-token fix (76f5023), "
+            "canonicalized strips, earlier CASS (0.05), max-seq-len 4096, v5_iter16b_24k (65/34.5/0.5)."
+        ),
+        stages=[s1, s2],
+        gates="iter16b",
+    )
+
+
+RECIPES = {"iter16a": recipe_iter16a, "iter16b": recipe_iter16b}
 
 
 def get_recipe(tag: str) -> Recipe:
