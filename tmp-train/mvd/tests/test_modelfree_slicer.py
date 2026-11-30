@@ -1098,3 +1098,221 @@ def test_v23_cover_page_skip_on_vis_st_zero(tmp_path: Path, monkeypatch: pytest.
     assert "vis_st=1" in res[1]["reason"]
 
 
+# ---------------------------------------------------------------------------
+# 11. v2.4 Upgrades: Double-Spread Gutter Splitting & Majority-System Recovery
+# ---------------------------------------------------------------------------
+
+def _make_synthetic_spread_image(
+    w: int,
+    h: int,
+    *,
+    gutter_x: int | None,
+    dark_crease: bool = False,
+) -> Image.Image:
+    """Create a synthetic grayscale manuscript image with 2-page spread or continuous oblong staves."""
+    img = np.full((h, w), 235, dtype=np.uint8)
+    staff_ys = [120, 260, 400, 540]
+    for y0 in staff_ys:
+        for k in range(5):
+            y = y0 + k * 7
+            if y >= h - 10:
+                continue
+            if gutter_x is None:
+                # Continuous oblong staff lines across the entire width
+                img[y : y + 2, 60 : w - 60] = 35
+            else:
+                img[y : y + 2, 50 : gutter_x - 35] = 35
+                img[y : y + 2, gutter_x + 35 : w - 50] = 35
+    if gutter_x is not None and dark_crease:
+        # Simulate dark book-spine shadow valley centered at gutter_x
+        for dx in range(-18, 19):
+            x = gutter_x + dx
+            if 0 <= x < w:
+                shade = int(round(120 * np.exp(-0.5 * (dx / 7.0) ** 2)))
+                img[:, x] = np.clip(img[:, x].astype(np.int32) - shade, 15, 255).astype(np.uint8)
+    return Image.fromarray(img)
+
+
+def test_v24_detect_double_spread_gutter_blank_crease_and_oblong_guard() -> None:
+    # 1. Portrait page (W/H <= 1.35) -> None
+    portrait = _make_synthetic_spread_image(800, 1000, gutter_x=400)
+    assert mfs.detect_double_spread_gutter(portrait) is None
+
+    # 2. Landscape 2-page spread with blank margin gutter at x=820 (W=1600, H=900, AR=1.78)
+    spread_blank = _make_synthetic_spread_image(1600, 900, gutter_x=820, dark_crease=False)
+    x_cut_b = mfs.detect_double_spread_gutter(spread_blank)
+    assert x_cut_b is not None
+    assert abs(x_cut_b - 820) <= 35
+
+    # 3. Landscape 2-page spread with dark book-spine crease at x=760 (W=1500, H=950, AR=1.58)
+    spread_dark = _make_synthetic_spread_image(1500, 950, gutter_x=760, dark_crease=True)
+    x_cut_d = mfs.detect_double_spread_gutter(spread_dark)
+    assert x_cut_d is not None
+    assert abs(x_cut_d - 760) <= 25
+
+    # 4. Single oblong landscape page (W=1450, H=1000, AR=1.45) with continuous staff lines -> None!
+    oblong = _make_synthetic_spread_image(1450, 1000, gutter_x=None, dark_crease=False)
+    assert mfs.detect_double_spread_gutter(oblong) is None
+
+
+def test_v24_double_spread_left_right_chaining(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Double-spread splits into _L and _R cached pages and chains m_end from _L into _R."""
+    spread_path = tmp_path / "rism_999_p001.jpg"
+    _make_synthetic_spread_image(1600, 900, gutter_x=800, dark_crease=True).save(spread_path)
+    xml_path = tmp_path / "work.musicxml"
+    ET.ElementTree(_make_sample_musicxml(n_measures=12, two_staves=True)).write(xml_path, encoding="utf-8")
+
+    monkeypatch.setattr(mfs.ncg, "is_non_music_page", lambda _im: (False, {"reason": "ok"}))
+    monkeypatch.setattr(mfs, "_get_worker_resources", lambda: (None, mfs.IndexedMusicXMLCache(), []))
+    monkeypatch.setattr(
+        mfs,
+        "detect_staves_and_systems",
+        lambda _im, force_single_staff=False: {
+            "visual_n_staves": 2,
+            "visual_n_systems": 2,
+            "all_systems_uniform": True,
+            "system_staff_counts": [2, 2],
+            "system_crops": [],
+            "deskewed": np.full((100, 100), 240, dtype=np.uint8),
+            "ink_vert": np.zeros((100, 100), dtype=bool),
+        },
+    )
+
+    seen_m_starts: list[tuple[int, ...]] = []
+
+    def _fake_slice(_vis, _idx, *, n_staves, m_start_candidates=(0, 1), **_kw):
+        seen_m_starts.append(tuple(m_start_candidates))
+        ms = int(m_start_candidates[0])
+        return {
+            "accepted": True,
+            "reason": "ok",
+            "m_start": ms,
+            "m_end": ms + 4,
+            "system_breaks": [[ms, ms + 2], [ms + 2, ms + 4]],
+            "mean_score": 0.65,
+            "min_sys_score": 0.60,
+            "dp_margin": 0.08,
+            "sys_details": [],
+        }
+
+    def _fake_export(_xml, bk_dir: Path, page_stem: str, sbs, **_kw):
+        bk_dir.mkdir(parents=True, exist_ok=True)
+        out = []
+        for i in range(len(sbs)):
+            p = bk_dir / f"{page_stem}_s{i}-bekern.txt"
+            p.write_text("bar", encoding="utf-8")
+            out.append(str(p))
+        return out, "v2a", "ok"
+
+    monkeypatch.setattr(mfs, "slice_page_modelfree", _fake_slice)
+    monkeypatch.setattr(mfs, "export_page_uniform_bekern", _fake_export)
+
+    res = mfs._process_work_group(
+        [{
+            "rism_id": "999",
+            "image_path": str(spread_path),
+            "resolved_source_path": str(xml_path),
+            "work_n_staves": 2,
+        }],
+        xml_cache_dir=tmp_path / "xml",
+        bekerns_dir=tmp_path / "bk",
+        pages_dir=tmp_path / "pg",
+        aser_bin=tmp_path / "aser.exe",
+        min_dp_margin=0.025,
+        min_sys_score=0.25,
+    )
+    accepted = [r["entry"] for r in res if r["status"] == "accepted"]
+    assert len(accepted) == 2
+    assert seen_m_starts == [(0, 1), (4,)]
+    assert accepted[0]["spread_half"] == "L"
+    assert accepted[0]["m_start"] == 0 and accepted[0]["m_end"] == 4
+    assert accepted[1]["spread_half"] == "R"
+    assert accepted[1]["m_start"] == 4 and accepted[1]["m_end"] == 8
+    assert accepted[0]["spread_source_image"] == str(spread_path)
+    assert abs(accepted[0]["spread_gutter_x"] - 800) <= 25
+
+
+def test_v24_recover_majority_systems_edge_outlier_merged_split_and_0fp() -> None:
+    def _mk_staff(y0: int, x0: int = 80, x1: int = 920, vd: float = 0.08) -> dict:
+        return {"y_top": y0, "y_bot": y0 + 30, "h": 30, "x_left": x0, "x_right": x1, "v_density": vd}
+
+    def _mk_sys(staves: list[dict]) -> dict:
+        return {
+            "y_top": staves[0]["y_top"] - 10,
+            "y_bot": staves[-1]["y_bot"] + 10,
+            "x_left": min(s["x_left"] for s in staves),
+            "x_right": max(s["x_right"] for s in staves),
+            "staves": staves,
+        }
+
+    # Case 1: [2, 2, 2, 2, 1] where bottom 1 is a narrow, low-ink footer artifact -> DROPPED cleanly!
+    maj = [
+        _mk_sys([_mk_staff(100), _mk_staff(160)]),
+        _mk_sys([_mk_staff(280), _mk_staff(340)]),
+        _mk_sys([_mk_staff(460), _mk_staff(520)]),
+        _mk_sys([_mk_staff(640), _mk_staff(700)]),
+    ]
+    spurious_footer = _mk_sys([_mk_staff(920, x0=300, x1=650, vd=0.015)])
+    vis_edge = {
+        "all_systems_uniform": False,
+        "visual_n_staves": 2,
+        "visual_n_systems": 5,
+        "system_staff_counts": [2, 2, 2, 2, 1],
+        "system_crops": maj + [spurious_footer],
+        "med_staff_h": 30.0,
+        "deskewed": np.full((1100, 1000), 240, dtype=np.uint8),
+    }
+    rec, tag = mfs.recover_majority_systems(vis_edge, target_staves=2)
+    assert tag == "majority_edge_outlier_drop"
+    assert rec["all_systems_uniform"] is True
+    assert rec["visual_n_systems"] == 4
+    assert rec["system_staff_counts"] == [2, 2, 2, 2]
+
+    # Case 2: [2, 2, 2, 2, 1] where bottom 1 is a REAL full-width, full-ink, on-cadence staff -> NOT dropped!
+    real_bottom = _mk_sys([_mk_staff(820, x0=80, x1=920, vd=0.08)])
+    vis_real = dict(vis_edge, system_crops=maj + [real_bottom])
+    rec_real, tag_real = mfs.recover_majority_systems(vis_real, target_staves=2)
+    assert tag_real == ""
+    assert rec_real["all_systems_uniform"] is False
+
+    # Case 3: Lossless [3, 6, 3] merged system -> splits into [3, 3, 3, 3] with zero staves dropped!
+    s3_a = _mk_sys([_mk_staff(60), _mk_staff(110), _mk_staff(160)])
+    s6_m = _mk_sys([
+        _mk_staff(260), _mk_staff(310), _mk_staff(360),
+        _mk_staff(460), _mk_staff(510), _mk_staff(560),
+    ])
+    s3_b = _mk_sys([_mk_staff(660), _mk_staff(710), _mk_staff(760)])
+    vis_merged = {
+        "all_systems_uniform": False,
+        "visual_n_staves": 3,
+        "visual_n_systems": 3,
+        "system_staff_counts": [3, 6, 3],
+        "system_crops": [s3_a, s6_m, s3_b],
+        "med_staff_h": 30.0,
+        "deskewed": np.full((900, 1000), 240, dtype=np.uint8),
+    }
+    rec_m, tag_m = mfs.recover_majority_systems(vis_merged, target_staves=3)
+    assert tag_m == "merged_system_split"
+    assert rec_m["all_systems_uniform"] is True
+    assert rec_m["visual_n_systems"] == 4
+    assert rec_m["system_staff_counts"] == [3, 3, 3, 3]
+
+    # Case 4: 0-FP decoy rejection still holds on a recovered majority-system page!
+    n_measures = 24
+    bank_ink, bands = _make_distinct_measure_bank(n_measures, n_staves=2, bar_w=80, staff_h=40, seed=777)
+    indexed = mfs.index_musicxml_root(_make_sample_musicxml(n_measures=n_measures, two_staves=True))
+    # Feed unrelated random ink into rec's deskewed page -> MUST be rejected by strict Tier-1/2/3 gates!
+    rng = np.random.default_rng(12)
+    rec["deskewed"] = rng.integers(120, 250, size=(1100, 1000), dtype=np.uint8)
+    rec["ink_vert"] = np.zeros((1100, 1000), dtype=bool)
+    res_decoy = mfs.slice_page_modelfree(
+        rec,
+        indexed,
+        n_staves=2,
+        render_fn=lambda _i, m0, m1, _ns: (bank_ink[:, m0 * 80 : m1 * 80], bands, False),
+    )
+    assert res_decoy["accepted"] is False
+    assert any(t in res_decoy["reason"] for t in ("tier1_", "tier2_", "tier3_", "dp_"))
+
+
+

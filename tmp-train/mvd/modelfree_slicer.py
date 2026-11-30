@@ -1066,6 +1066,247 @@ def detect_staves_and_systems(
 
 
 # ---------------------------------------------------------------------------
+# 1b. v2.4 Double-Spread Gutter Splitter & Majority-System Recovery
+# ---------------------------------------------------------------------------
+
+def detect_double_spread_gutter(
+    pil_im: Image.Image,
+    *,
+    min_aspect: float = 1.35,
+    search_lo: float = 0.42,
+    search_hi: float = 0.58,
+) -> Optional[int]:
+    """Detect central vertical book gutter for landscape 2-page double-spreads (W/H > min_aspect).
+
+    Returns the cut x-coordinate in original image pixels if a genuine central gutter
+    (low horizontal staff-line ink or dark crease valley in [search_lo*W, search_hi*W])
+    is found; returns None for portrait pages or single oblong pages whose staff lines
+    run continuously across the center.
+    """
+    orig_w, orig_h = pil_im.size
+    if orig_h < 64 or orig_w < 128:
+        return None
+    aspect = float(orig_w) / float(orig_h)
+    if aspect <= min_aspect:
+        return None
+
+    work_w = min(orig_w, 900)
+    work_h = max(32, int(round(orig_h * (work_w / float(orig_w)))))
+    gray = np.asarray(
+        pil_im.convert("L").resize((work_w, work_h), Image.Resampling.BILINEAR),
+        dtype=np.uint8,
+    )
+    h, w = gray.shape
+    y0, y1 = int(0.08 * h), max(int(0.08 * h) + 16, int(0.92 * h))
+    roi = gray[y0:y1, :]
+
+    x_lo = max(1, int(round(search_lo * w)))
+    x_hi = min(w - 1, int(round(search_hi * w)))
+    if x_hi - x_lo < 4:
+        return None
+
+    inner = roi[:, int(0.10 * w) : max(int(0.10 * w) + 4, int(0.90 * w))]
+    med_paper = float(np.percentile(inner, 75)) if inner.size > 0 else 220.0
+
+    # Horizontal staff-line ink projection across columns
+    k_bg_y = max(11, int(round(h * 0.020)) | 1)
+    bg_y = cv2.GaussianBlur(roi.astype(np.float32), (1, k_bg_y), 0)
+    diff_h = np.clip(bg_y - roi.astype(np.float32), 0.0, 255.0)
+    pos_h = diff_h[diff_h > 4.0]
+    thr_h = (
+        max(8.0, min(26.0, 0.28 * float(np.percentile(pos_h, 85))))
+        if pos_h.size >= 50
+        else 12.0
+    )
+    min_run = max(12, int(round(0.018 * w)))
+    h_mask = _horizontal_runs_mask(diff_h > thr_h, min_run)
+    col_h_ink = cv2.GaussianBlur(
+        h_mask.mean(axis=0).astype(np.float32).reshape(1, -1), (5, 1), 0
+    ).ravel()
+
+    # General ink and mean brightness projections
+    any_thr = max(14.0, 0.12 * med_paper)
+    col_any_ink = cv2.GaussianBlur(
+        ((med_paper - roi.astype(np.float32)) > any_thr)
+        .mean(axis=0)
+        .astype(np.float32)
+        .reshape(1, -1),
+        (5, 1),
+        0,
+    ).ravel()
+    col_mean = cv2.GaussianBlur(
+        roi.mean(axis=0).astype(np.float32).reshape(1, -1), (7, 1), 0
+    ).ravel()
+
+    outer_l = col_h_ink[int(0.15 * w) : int(0.38 * w)]
+    outer_r = col_h_ink[int(0.62 * w) : int(0.85 * w)]
+    outer_cols = np.concatenate([outer_l, outer_r]) if (outer_l.size and outer_r.size) else col_h_ink
+    outer_h_p75 = float(np.percentile(outer_cols, 75)) if outer_cols.size > 0 else 0.0
+
+    band_h = col_h_ink[x_lo:x_hi]
+    band_any = col_any_ink[x_lo:x_hi]
+    band_dark = np.clip(med_paper - col_mean[x_lo:x_hi], 0.0, 255.0)
+
+    min_h_ink = float(band_h.min())
+    max_dark_dip = float(band_dark.max())
+
+    has_dark_crease = max_dark_dip >= 20.0
+    has_blank_gutter = (outer_h_p75 > 0.004) and (min_h_ink <= 0.22 * outer_h_p75)
+
+    # Single oblong page guard: continuous staff lines across center and no crease valley
+    if not has_dark_crease and not has_blank_gutter and aspect <= 1.75:
+        return None
+
+    h_pen = band_h / max(outer_h_p75, 1e-3)
+    any_pen = band_any / max(float(np.percentile(col_any_ink, 75)), 1e-3)
+    xs_rel = np.arange(x_lo, x_hi, dtype=np.float32)
+    center_pen = np.abs(xs_rel - 0.5 * w) / max(1.0, 0.08 * w)
+
+    if has_dark_crease:
+        crease_bonus = band_dark / max(max_dark_dip, 1.0)
+        score = -1.5 * h_pen + 1.0 * crease_bonus - 0.15 * center_pen
+    else:
+        score = -2.0 * h_pen - 1.0 * any_pen - 0.15 * center_pen
+
+    x_best_work = x_lo + int(np.argmax(score))
+    x_cut = int(round(x_best_work * (orig_w / float(w))))
+    x_cut = max(int(round(search_lo * orig_w)), min(int(round(search_hi * orig_w)), x_cut))
+    return x_cut
+
+
+def split_double_spread_pages(
+    img_path: Path,
+    spread_cache_dir: Path,
+    *,
+    min_aspect: float = 1.35,
+    quality: int = 95,
+) -> Optional[Tuple[Path, Path, int]]:
+    """Split a landscape 2-page double-spread into cached atomic _L and _R single pages."""
+    with safe_open_image(img_path) as raw:
+        x_cut = detect_double_spread_gutter(raw, min_aspect=min_aspect)
+        if x_cut is None:
+            return None
+        im = raw.convert("RGB")
+        w, h = im.size
+        stem_clean = re.sub(r"[^A-Za-z0-9_.-]+", "_", img_path.stem)[:64]
+        uniq = hashlib.sha1(f"{img_path}|{x_cut}".encode("utf-8")).hexdigest()[:8]
+        spread_cache_dir.mkdir(parents=True, exist_ok=True)
+        path_l = spread_cache_dir / f"{stem_clean}_{uniq}_L.jpg"
+        path_r = spread_cache_dir / f"{stem_clean}_{uniq}_R.jpg"
+        if not (path_l.is_file() and path_r.is_file()):
+            for crop_box, dst in (((0, 0, x_cut, h), path_l), ((x_cut, 0, w, h), path_r)):
+                sub = im.crop(crop_box)
+                buf = io.BytesIO()
+                sub.save(buf, format="JPEG", quality=quality, subsampling=0)
+                atomic_write_bytes(dst, buf.getvalue())
+        return path_l, path_r, x_cut
+
+
+def recover_majority_systems(
+    vis: Dict[str, Any], target_staves: int
+) -> Tuple[Dict[str, Any], str]:
+    """Recover uniform target_staves systems from non-uniform Stage 2 detections without weakening gates.
+
+    Supports two strictly guarded cases:
+      1. Lossless merged-system split: >=2 systems match target_staves (>=2) and all other systems
+         have k * target_staves (k >= 2) staves -> split each into k consecutive target_staves systems.
+      2. Single spurious edge outlier drop: >=3 total systems, exactly 1 outlier at top or bottom
+         edge with < target_staves staves, AND that outlier is spurious (narrow span, low ink density,
+         or outside the majority inter-system vertical pitch cadence).
+    """
+    if target_staves < 1 or vis.get("all_systems_uniform", False):
+        return vis, ""
+    crops: List[Dict[str, Any]] = vis.get("system_crops") or []
+    if len(crops) < 2:
+        return vis, ""
+    counts = [len(c.get("staves", [])) for c in crops]
+    n_match = sum(1 for c in counts if c == target_staves)
+    if n_match < 2:
+        return vis, ""
+
+    med_sh = float(vis.get("med_staff_h") or 30.0)
+    deskewed = vis.get("deskewed")
+    h_page = int(deskewed.shape[0]) if isinstance(deskewed, np.ndarray) else max(c["y_bot"] for c in crops)
+
+    # Case 1: Lossless k * target_staves merged-system split (zero staves dropped)
+    if target_staves >= 2 and all(c >= target_staves and (c % target_staves == 0) for c in counts):
+        pad_y = max(4, int(round(0.45 * med_sh)))
+        new_crops: List[Dict[str, Any]] = []
+        for c in crops:
+            st_list = c["staves"]
+            if len(st_list) == target_staves:
+                new_crops.append(c)
+            else:
+                for off in range(0, len(st_list), target_staves):
+                    sub_st = st_list[off : off + target_staves]
+                    y_top = max(0, sub_st[0]["y_top"] - pad_y)
+                    y_bot = min(h_page, sub_st[-1]["y_bot"] + pad_y)
+                    x_left = max(0, min(s["x_left"] for s in sub_st))
+                    x_right = max(s["x_right"] for s in sub_st)
+                    new_crops.append({
+                        "y_top": int(y_top),
+                        "y_bot": int(y_bot),
+                        "x_left": int(x_left),
+                        "x_right": int(x_right),
+                        "staves": sub_st,
+                    })
+        _clamp_system_crops_to_midpoints(new_crops, h_page)
+        out_vis = dict(vis)
+        out_vis["system_crops"] = new_crops
+        out_vis["visual_n_systems"] = len(new_crops)
+        out_vis["visual_n_staves"] = target_staves
+        out_vis["all_systems_uniform"] = True
+        out_vis["system_staff_counts"] = [target_staves] * len(new_crops)
+        return out_vis, "merged_system_split"
+
+    # Case 2: Single spurious top/bottom edge outlier drop (e.g., [2,2,2,2,1] or [1,2,2,2,2])
+    if len(crops) >= 3 and n_match == len(crops) - 1:
+        bad_idxs = [i for i, c in enumerate(counts) if c != target_staves]
+        if len(bad_idxs) == 1 and bad_idxs[0] in (0, len(crops) - 1):
+            bad_i = bad_idxs[0]
+            if counts[bad_i] < target_staves:
+                out_crop = crops[bad_i]
+                maj_crops = [c for i, c in enumerate(crops) if i != bad_i]
+
+                maj_spans = [max(1, c["x_right"] - c["x_left"]) for c in maj_crops]
+                med_span = float(np.median(maj_spans))
+                out_span = float(max(1, out_crop["x_right"] - out_crop["x_left"]))
+                is_narrow = out_span < 0.78 * med_span
+
+                maj_vds = [
+                    float(np.mean([float(s.get("v_density", 0.05)) for s in c["staves"]]))
+                    for c in maj_crops
+                ]
+                med_vd = float(np.median(maj_vds))
+                out_vd = float(np.mean([float(s.get("v_density", 0.05)) for s in out_crop["staves"]]))
+                is_low_ink = med_vd > 0.0 and out_vd < 0.60 * med_vd
+
+                maj_gaps = [
+                    max(1, maj_crops[k + 1]["staves"][0]["y_top"] - maj_crops[k]["staves"][-1]["y_bot"])
+                    for k in range(len(maj_crops) - 1)
+                ]
+                if bad_i == 0:
+                    edge_gap = max(1, maj_crops[0]["staves"][0]["y_top"] - out_crop["staves"][-1]["y_bot"])
+                else:
+                    edge_gap = max(1, out_crop["staves"][0]["y_top"] - maj_crops[-1]["staves"][-1]["y_bot"])
+                med_gap = float(np.median(maj_gaps)) if maj_gaps else 0.0
+                is_off_cadence = med_gap > 0.0 and (
+                    edge_gap > 1.65 * med_gap or edge_gap < 0.45 * med_gap
+                )
+
+                if is_narrow or is_low_ink or is_off_cadence:
+                    out_vis = dict(vis)
+                    out_vis["system_crops"] = maj_crops
+                    out_vis["visual_n_systems"] = len(maj_crops)
+                    out_vis["visual_n_staves"] = target_staves
+                    out_vis["all_systems_uniform"] = True
+                    out_vis["system_staff_counts"] = [target_staves] * len(maj_crops)
+                    return out_vis, "majority_edge_outlier_drop"
+
+    return vis, ""
+
+
+# ---------------------------------------------------------------------------
 # 2. MusicXML Indexing, Mid-Measure Fix & 1-Staff Partbook Extraction
 # ---------------------------------------------------------------------------
 
@@ -3124,11 +3365,62 @@ def _process_work_group(
     min_dp_margin: float,
     min_sys_score: float,
     done_stems: Sequence[str] = (),
+    spread_cache_dir: Optional[Path] = None,
 ) -> List[Dict[str, Any]]:
-    """Process all pages belonging to one work (with multi-page c->c+1..N sequential chaining)."""
+    """Process all pages belonging to one work (with double-spread _L->_R & multi-page c->c+1..N chaining)."""
     tk, xml_cache, guards = _get_worker_resources()
     local_seen_stems: Set[str] = set(done_stems)
     results: List[Dict[str, Any]] = []
+    _spread_dir = spread_cache_dir or (pages_dir.parent / "_spread_cache")
+
+    def _make_next_spread_or_canvas_row(
+        row: Dict[str, Any],
+        rism_id: str,
+        img_path: Path,
+        *,
+        next_m_start: Optional[int] = None,
+        is_cover_skip: bool = False,
+    ) -> Optional[Dict[str, Any]]:
+        spread_half = row.get("_spread_half")
+        # If we just finished left half of a double-spread, chain to right half _R
+        if spread_half == "L" and row.get("_spread_right_path"):
+            r_path = Path(str(row["_spread_right_path"]))
+            if r_path.is_file():
+                r_stem = sanitize_page_stem(rism_id, r_path)
+                if r_stem not in local_seen_stems:
+                    nxt = dict(row)
+                    nxt["image_path"] = str(r_path)
+                    nxt["_spread_half"] = "R"
+                    nxt.pop("_spread_right_path", None)
+                    if next_m_start is not None:
+                        nxt["m_start_candidates"] = (next_m_start,)
+                    leaked, _ = check_eval_overlap(nxt, guards)
+                    if not leaked:
+                        return nxt
+            return None
+
+        # Otherwise advance to next physical canvas (using original spread path if coming from _R)
+        base_path = Path(str(row["_spread_orig_path"])) if row.get("_spread_orig_path") else img_path
+        nxt_path = next_canvas_image_path(base_path)
+        if nxt_path is None or not nxt_path.is_file():
+            return None
+        nxt_stem = sanitize_page_stem(rism_id, nxt_path)
+        if nxt_stem in local_seen_stems:
+            return None
+        nxt = dict(row)
+        nxt["image_path"] = str(nxt_path)
+        nxt.pop("_spread_half", None)
+        nxt.pop("_spread_orig_path", None)
+        nxt.pop("_spread_right_path", None)
+        nxt.pop("_spread_gutter_x", None)
+        if next_m_start is not None:
+            nxt["m_start_candidates"] = (next_m_start,)
+        if is_cover_skip:
+            nxt["_cover_skips"] = int(row.get("_cover_skips", 0)) + 1
+        leaked, _ = check_eval_overlap(nxt, guards)
+        if not leaked:
+            return nxt
+        return None
 
     for seed_row in rows:
         cur_row: Optional[Dict[str, Any]] = seed_row
@@ -3147,6 +3439,22 @@ def _process_work_group(
                     results.append({"status": "rej_missing_img", "page_stem": page_stem, "rism_id": rism_id, "reason": "missing_image"})
                     continue
 
+                # v2.4: Automatic 2-page double-spread left/right gutter splitting (W/H > 1.35)
+                if not row.get("_spread_half"):
+                    split_res = split_double_spread_pages(img_path, _spread_dir)
+                    if split_res is not None:
+                        path_l, path_r, x_cut = split_res
+                        l_stem = sanitize_page_stem(rism_id, path_l)
+                        if l_stem not in local_seen_stems:
+                            row_l = dict(row)
+                            row_l["image_path"] = str(path_l)
+                            row_l["_spread_half"] = "L"
+                            row_l["_spread_orig_path"] = str(img_path)
+                            row_l["_spread_right_path"] = str(path_r)
+                            row_l["_spread_gutter_x"] = int(x_cut)
+                            cur_row = row_l
+                            continue
+
                 # Stage 2: Visual Canvas & Physical Staff-Count Gate
                 matched_staff = row.get("matched_staff")
                 with safe_open_image(img_path) as im:
@@ -3158,20 +3466,13 @@ def _process_work_group(
                             "rism_id": rism_id,
                             "reason": f"non_music:{nm_info['reason']}",
                         })
-                        # Skip up to 3 leading cover/title canvases when searching for opening music page
+                        # Skip up to 3 leading cover/title canvases (or advance _L -> _R)
                         cover_skips = int(row.get("_cover_skips", 0))
                         m_cands = tuple(row.get("m_start_candidates", (0, 1)))
-                        if 0 in m_cands and cover_skips < 3:
-                            nxt_path = next_canvas_image_path(img_path)
-                            if nxt_path is not None and nxt_path.is_file():
-                                nxt_stem = sanitize_page_stem(rism_id, nxt_path)
-                                if nxt_stem not in local_seen_stems:
-                                    nxt_row = dict(row)
-                                    nxt_row["image_path"] = str(nxt_path)
-                                    nxt_row["_cover_skips"] = cover_skips + 1
-                                    leaked, _ = check_eval_overlap(nxt_row, guards)
-                                    if not leaked:
-                                        cur_row = nxt_row
+                        if 0 in m_cands and (row.get("_spread_half") == "L" or cover_skips < 3):
+                            cur_row = _make_next_spread_or_canvas_row(
+                                row, rism_id, img_path, is_cover_skip=(row.get("_spread_half") != "L")
+                            )
                         continue
                     vis = detect_staves_and_systems(
                         im, force_single_staff=(work_n_staves == 1)
@@ -3195,6 +3496,15 @@ def _process_work_group(
 
                 target_staves = 1 if is_partbook_1staff else work_n_staves
 
+                # v2.4: Majority-system outlier drop / lossless merged-system split
+                recovery_tag = ""
+                if not all_uniform and target_staves >= 1:
+                    vis, recovery_tag = recover_majority_systems(vis, target_staves)
+                    if recovery_tag:
+                        vis_staves = int(vis["visual_n_staves"])
+                        vis_systems = int(vis["visual_n_systems"])
+                        all_uniform = bool(vis.get("all_systems_uniform", False))
+
                 if vis_systems < 1 or not all_uniform or vis_staves != target_staves:
                     sys_counts_diag = vis.get("system_staff_counts")
                     vis.clear()
@@ -3207,21 +3517,17 @@ def _process_work_group(
                             f"uniform={all_uniform},counts={sys_counts_diag},target={target_staves})"
                         ),
                     })
-                    # v2.3: Also skip leading vis_st==0 cover/title pages (up to 3 skips)
-                    if vis_staves == 0:
-                        cover_skips = int(row.get("_cover_skips", 0))
-                        m_cands = tuple(row.get("m_start_candidates", (0, 1)))
-                        if 0 in m_cands and cover_skips < 3:
-                            nxt_path = next_canvas_image_path(img_path)
-                            if nxt_path is not None and nxt_path.is_file():
-                                nxt_stem = sanitize_page_stem(rism_id, nxt_path)
-                                if nxt_stem not in local_seen_stems:
-                                    nxt_row = dict(row)
-                                    nxt_row["image_path"] = str(nxt_path)
-                                    nxt_row["_cover_skips"] = cover_skips + 1
-                                    leaked, _ = check_eval_overlap(nxt_row, guards)
-                                    if not leaked:
-                                        cur_row = nxt_row
+                    # v2.3/v2.4: Skip leading vis_st==0 cover/title pages (up to 3 skips),
+                    # and if left half of a double-spread failed while searching opening page, try right half _R.
+                    cover_skips = int(row.get("_cover_skips", 0))
+                    m_cands = tuple(row.get("m_start_candidates", (0, 1)))
+                    if 0 in m_cands:
+                        if row.get("_spread_half") == "L":
+                            cur_row = _make_next_spread_or_canvas_row(row, rism_id, img_path)
+                        elif vis_staves == 0 and cover_skips < 3:
+                            cur_row = _make_next_spread_or_canvas_row(
+                                row, rism_id, img_path, is_cover_skip=True
+                            )
                     continue
 
                 # Stage 3: XML resolution & slicing
@@ -3297,6 +3603,8 @@ def _process_work_group(
                     "n_systems": vis_systems,
                     "n_measures_work": indexed.n_measures,
                     "part_measure_mismatch": indexed.part_measure_mismatch,
+                    "spread_half": row.get("_spread_half"),
+                    "majority_recovery": recovery_tag or None,
                     "elapsed_s": dt_p,
                     **res,
                 }
@@ -3309,6 +3617,9 @@ def _process_work_group(
                         "reason": res["reason"],
                         "diag": diag,
                     })
+                    # If left half of a double-spread failed while searching opening page, still try _R
+                    if row.get("_spread_half") == "L" and 0 in tuple(m_start_cands):
+                        cur_row = _make_next_spread_or_canvas_row(row, rism_id, img_path)
                     continue
 
                 sbs = res["system_breaks"]
@@ -3352,6 +3663,13 @@ def _process_work_group(
                     "width": out_w,
                     "height": out_h,
                 }
+                if row.get("_spread_half"):
+                    entry["spread_half"] = row["_spread_half"]
+                    entry["spread_source_image"] = str(row.get("_spread_orig_path", ""))
+                    entry["spread_gutter_x"] = int(row.get("_spread_gutter_x", 0))
+                if recovery_tag:
+                    entry["majority_recovery"] = recovery_tag
+
                 results.append({
                     "status": "accepted",
                     "page_stem": page_stem,
@@ -3360,19 +3678,12 @@ def _process_work_group(
                     "diag": diag,
                 })
 
-                # Multi-page sequential chaining (c -> c+1..N)
+                # Multi-page sequential chaining (_L -> _R -> next canvas c+1..N)
                 next_m_start = int(res["m_end"])
                 if next_m_start < indexed.n_measures:
-                    nxt_path = next_canvas_image_path(img_path)
-                    if nxt_path is not None and nxt_path.is_file():
-                        nxt_stem = sanitize_page_stem(rism_id, nxt_path)
-                        if nxt_stem not in local_seen_stems:
-                            nxt_row = dict(row)
-                            nxt_row["image_path"] = str(nxt_path)
-                            nxt_row["m_start_candidates"] = (next_m_start,)
-                            leaked, _ = check_eval_overlap(nxt_row, guards)
-                            if not leaked:
-                                cur_row = nxt_row
+                    cur_row = _make_next_spread_or_canvas_row(
+                        row, rism_id, img_path, next_m_start=next_m_start
+                    )
             except Exception as exc:
                 results.append({
                     "status": "rej_error",
