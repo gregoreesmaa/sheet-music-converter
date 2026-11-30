@@ -305,15 +305,21 @@ def _bekern_to_musicxml(
     if not tokens:
         return empty_xml, True, "empty-tokens"
     if aser_bin.is_file():
+        # NOTE: bekern2musicxml --out takes an output DIRECTORY (+ --stem),
+        # not a file path. Passing a file path silently writes elsewhere and
+        # every page falls back to python (64k scored NS 9.65 this way).
         with tempfile.TemporaryDirectory(prefix=f"ns_bek_{stem}_") as td:
             in_bek = Path(td) / f"{stem}.bekern"
-            out_xml = Path(td) / f"{stem}.musicxml"
+            out_dir = Path(td) / "pack"
+            out_dir.mkdir(parents=True, exist_ok=True)
+            out_xml = out_dir / f"{stem}.musicxml"
             in_bek.write_text(" ".join(tokens) + "\n", encoding="utf-8")
             res = subprocess.run(
-                [str(aser_bin), "bekern2musicxml", "--input", str(in_bek), "--out", str(out_xml)],
+                [str(aser_bin), "bekern2musicxml", "--input", str(in_bek),
+                 "--out", str(out_dir), "--stem", stem],
                 capture_output=True,
                 text=True,
-                timeout=30,
+                timeout=120,
                 check=False,
             )
             if res.returncode == 0 and out_xml.is_file():
