@@ -1,8 +1,8 @@
 [package]
 name = "photo-degrade"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2021"
-description = "Thin facade over published doc-photo-degrade crate for sheet-music-converter."
+description = "Thin facade over doc-photo-degrade v0.3.0 crate for sheet-music-converter."
 license = "MIT OR Apache-2.0"
 
 [lib]
@@ -14,7 +14,7 @@ name = "photo-degrade"
 path = "src/main.rs"
 
 [dependencies]
-doc-photo-degrade = "0.2"
+doc-photo-degrade = { version = "0.3.0", path = "../../../doc-photo-degrade/crates/doc-photo-degrade" }
 clap = { version = "4", features = ["derive"] }
 image = { version = "0.25", default-features = false, features = ["png"] }
 serde_json = "1"
