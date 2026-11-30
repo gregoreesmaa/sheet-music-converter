@@ -935,3 +935,166 @@ def test_barline_alignment_bonus_along_dtw_path() -> None:
     assert has_pre is False
     assert bars_px == [120.0, 210.0]
 
+
+# ---------------------------------------------------------------------------
+# 10. v2.3 Upgrades: Adjacent ±1-Bar Distinct-Path DP Margin & vis_st==0 Cover Skip
+# ---------------------------------------------------------------------------
+
+def test_is_adjacent_1bar_neighbor_and_kbest_dp() -> None:
+    p1 = ((0, 5), (5, 11), (11, 17), (17, 23))
+    # Single interior boundary shift by 1 bar -> adjacent
+    assert mfs._is_adjacent_1bar_neighbor(p1, ((0, 5), (5, 11), (11, 16), (16, 23))) is True
+    # Single end boundary shift by 1 bar -> adjacent
+    assert mfs._is_adjacent_1bar_neighbor(p1, ((0, 5), (5, 11), (11, 17), (17, 24))) is True
+    # Shift by 2 bars on a boundary -> DISTINCT (not adjacent)
+    assert mfs._is_adjacent_1bar_neighbor(p1, ((0, 5), (5, 11), (11, 17), (17, 25))) is False
+    # Shift by 1 bar on 3 boundaries (every fencepost <= 1) -> adjacent ±1-bar neighbor
+    assert mfs._is_adjacent_1bar_neighbor(p1, ((0, 6), (6, 12), (12, 18), (18, 23))) is True
+
+    # Verify solve_kbest_viterbi_dp returns sorted distinct top-k paths
+    scores = {
+        (0, 0, 4): 0.80,
+        (0, 0, 5): 0.78,
+        (0, 0, 7): 0.60,
+        (1, 4, 8): 0.80,
+        (1, 4, 9): 0.79,
+        (1, 5, 8): 0.79,
+        (1, 7, 11): 0.60,
+    }
+    dummy_arr = np.zeros((1, 8), dtype=np.float32)
+
+    def _sc(s: int, m0: int, m1: int):
+        v = scores.get((s, m0, m1))
+        if v is None:
+            return None
+        return mfs.CandidateEval(
+            score=v, path=[(0, 0)], warp_frac=0.0,
+            F_ms=dummy_arr, F_vr=dummy_arr, active_ms=[True], active_vr=[True],
+        )
+
+    topk = mfs.solve_kbest_viterbi_dp(2, 14, (0,), [4, 4], [0.0, 0.0], _sc, k_best=4)
+    assert len(topk) == 4
+    assert topk[0][1] == ((0, 4), (4, 8))
+    assert abs(topk[0][0] - 1.60) < 1e-5
+    assert topk[1][1] == ((0, 4), (4, 9))  # adjacent ±1-bar neighbor
+    assert topk[3][1] == ((0, 7), (7, 11))  # genuinely distinct path
+
+
+def test_v23_distinct_dp_margin_accepts_high_conf_and_rejects_coinflip_or_decoy(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """v2.3 distinct-path rule accepts 1-bar neighbor ambiguity ONLY when z>=3.5, gap>=0.06, r>=0.23, raw>=0.008."""
+    n_measures = 24
+    n_staves = 2
+    bar_w = 80
+    staff_h = 40
+    bank_ink, bands = _make_distinct_measure_bank(n_measures, n_staves, bar_w, staff_h, seed=321)
+    indexed = mfs.index_musicxml_root(_make_sample_musicxml(n_measures=n_measures, two_staves=True))
+
+    def render_fn(_idx: mfs.IndexedMusicXML, m0: int, m1: int, _ns: int):
+        return bank_ink[:, m0 * bar_w : m1 * bar_w], bands, False
+
+    # Build a 4-system clean page matching [0,3), [3,6), [6,9), [9,12)
+    sys_h = n_staves * staff_h
+    ranges = [(0, 3), (3, 6), (6, 9), (9, 12)]
+    page_w, page_h = 600, len(ranges) * (sys_h + 40) + 40
+    deskewed = np.full((page_h, page_w), 240, dtype=np.uint8)
+    ink_vert = np.zeros((page_h, page_w), dtype=bool)
+    sys_crops = []
+    for s_i, (m0, m1) in enumerate(ranges):
+        sub = bank_ink[:, m0 * bar_w : m1 * bar_w]
+        content_w = 460
+        pre_w = int(round(content_w * 0.09 / 0.91))
+        sub_rs = cv2.resize(sub, (content_w, sys_h), interpolation=cv2.INTER_AREA)
+        y0, x0 = 20 + s_i * (sys_h + 40), 40
+        deskewed[y0 : y0 + sys_h, x0 + pre_w : x0 + pre_w + content_w] = np.clip(
+            240.0 - 200.0 * sub_rs, 20, 240
+        ).astype(np.uint8)
+        sys_crops.append({
+            "y_top": y0, "y_bot": y0 + sys_h, "x_left": x0, "x_right": x0 + pre_w + content_w,
+            "staves": [
+                {"y_top": y0 + 6, "y_bot": y0 + staff_h - 6, "x_left": x0, "x_right": x0 + pre_w + content_w},
+                {"y_top": y0 + staff_h + 6, "y_bot": y0 + 2 * staff_h - 6, "x_left": x0, "x_right": x0 + pre_w + content_w},
+            ],
+        })
+    vis = {"deskewed": deskewed, "ink_vert": ink_vert, "system_crops": sys_crops}
+
+    orig_kbest = mfs.solve_kbest_viterbi_dp
+
+    # Case 1: Inject an adjacent ±1-bar runner-up with raw_diff=0.020 (per_sys=0.005 < 0.025),
+    # while distinct runner-up is 0.40 lower -> ACCEPTED under v2.3!
+    def _mock_adj_ok(*args, **kwargs):
+        real = orig_kbest(*args, **kwargs)
+        b1_sc, b1_p = real[0]
+        adj_p = b1_p[:-1] + ((b1_p[-1][0], b1_p[-1][1] + 1),)
+        dist_p = ((0, 5), (5, 10), (10, 15), (15, 20))
+        return [(b1_sc, b1_p), (b1_sc - 0.020, adj_p), (b1_sc - 0.40, dist_p)]
+
+    monkeypatch.setattr(mfs, "solve_kbest_viterbi_dp", _mock_adj_ok)
+    res_ok = mfs.slice_page_modelfree(vis, indexed, n_staves=2, render_fn=render_fn)
+    assert res_ok["accepted"] is True, f"Expected v2.3 accept, got {res_ok['reason']}"
+
+    # Case 2: Coin-flip raw_diff=0.002 < 0.008 -> REJECTED!
+    def _mock_coinflip(*args, **kwargs):
+        real = orig_kbest(*args, **kwargs)
+        b1_sc, b1_p = real[0]
+        adj_p = b1_p[:-1] + ((b1_p[-1][0], b1_p[-1][1] + 1),)
+        dist_p = ((0, 5), (5, 10), (10, 15), (15, 20))
+        return [(b1_sc, b1_p), (b1_sc - 0.002, adj_p), (b1_sc - 0.40, dist_p)]
+
+    monkeypatch.setattr(mfs, "solve_kbest_viterbi_dp", _mock_coinflip)
+    res_cf = mfs.slice_page_modelfree(vis, indexed, n_staves=2, render_fn=render_fn)
+    assert res_cf["accepted"] is False
+    assert "tier3_low_dp_margin" in res_cf["reason"]
+
+    # Case 3: Distinct path within 0.025/sys (0.04 total / 4 = 0.010) -> REJECTED (0-FP)!
+    def _mock_distinct_close(*args, **kwargs):
+        real = orig_kbest(*args, **kwargs)
+        b1_sc, b1_p = real[0]
+        adj_p = b1_p[:-1] + ((b1_p[-1][0], b1_p[-1][1] + 1),)
+        dist_p = ((0, 5), (5, 10), (10, 15), (15, 20))
+        return [(b1_sc, b1_p), (b1_sc - 0.020, adj_p), (b1_sc - 0.040, dist_p)]
+
+    monkeypatch.setattr(mfs, "solve_kbest_viterbi_dp", _mock_distinct_close)
+    res_dc = mfs.slice_page_modelfree(vis, indexed, n_staves=2, render_fn=render_fn)
+    assert res_dc["accepted"] is False
+    assert "tier3_low_dp_margin" in res_dc["reason"]
+
+
+def test_v23_cover_page_skip_on_vis_st_zero(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """When page_001 has vis_st==0 (cover/title page), _process_work_group advances to page_002."""
+    p1 = tmp_path / "page_001.jpg"
+    p2 = tmp_path / "page_002.jpg"
+    Image.new("L", (200, 200), 240).save(p1)
+    Image.new("L", (200, 200), 240).save(p2)
+
+    monkeypatch.setattr(mfs.ncg, "is_non_music_page", lambda _im: (False, {"reason": "ok"}))
+    seen_calls: list[str] = []
+
+    def _fake_detect(_im, force_single_staff: bool = False):
+        idx = len(seen_calls)
+        seen_calls.append(f"call_{idx}")
+        if idx == 0:
+            # page_001: vis_st==0 cover page -> should trigger cover skip to page_002!
+            return {"visual_n_staves": 0, "visual_n_systems": 0, "all_systems_uniform": False, "system_staff_counts": []}
+        # page_002: stops cleanly with wrong staff count (vis_st=1 != target=2)
+        return {"visual_n_staves": 1, "visual_n_systems": 2, "all_systems_uniform": True, "system_staff_counts": [1, 1]}
+
+    monkeypatch.setattr(mfs, "detect_staves_and_systems", _fake_detect)
+    monkeypatch.setattr(mfs, "_get_worker_resources", lambda: (None, mfs.IndexedMusicXMLCache(), []))
+
+    res = mfs._process_work_group(
+        [{"rism_id": "test_cover", "image_path": str(p1), "work_n_staves": 2}],
+        xml_cache_dir=tmp_path / "xml",
+        bekerns_dir=tmp_path / "bk",
+        pages_dir=tmp_path / "pg",
+        aser_bin=tmp_path / "aser.exe",
+        min_dp_margin=0.025,
+        min_sys_score=0.25,
+    )
+    assert len(seen_calls) == 2
+    assert len(res) == 2
+    assert "vis_st=0" in res[0]["reason"]
+    assert "vis_st=1" in res[1]["reason"]
+
+

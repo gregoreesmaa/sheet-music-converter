@@ -2402,15 +2402,18 @@ class CandidateEval:
     vr_bar_fracs: Optional[List[float]] = None
 
 
-def solve_2best_viterbi_dp(
+def solve_kbest_viterbi_dp(
     n_systems: int,
     n_measures: int,
     m_start_candidates: Sequence[int],
     bar_ests: Sequence[int],
     bar_confs: Sequence[float],
     score_fn: Callable[[int, int, int], Optional[CandidateEval]],
-) -> Tuple[Optional[Tuple[float, Tuple[Tuple[int, int], ...]]], Optional[Tuple[float, Tuple[Tuple[int, int], ...]]]]:
-    """Global exact 2-Best Viterbi DP over (system_idx, measure_idx) with ZERO barline penalty."""
+    *,
+    k_best: int = 8,
+) -> List[Tuple[float, Tuple[Tuple[int, int], ...]]]:
+    """Global exact K-Best Viterbi DP over (system_idx, measure_idx) with ZERO barline penalty."""
+    k = max(2, int(k_best))
     prev: Dict[int, List[Tuple[float, Tuple[Tuple[int, int], ...]]]] = {}
     for m0 in m_start_candidates:
         if 0 <= m0 < n_measures:
@@ -2418,7 +2421,7 @@ def solve_2best_viterbi_dp(
 
     for s in range(n_systems):
         if not prev:
-            return None, None
+            return []
         m_est = int(bar_ests[s])
         b_conf = float(bar_confs[s])
         if b_conf >= 0.4:
@@ -2441,7 +2444,7 @@ def solve_2best_viterbi_dp(
                 for cum_sc, path in paths:
                     bucket.append((cum_sc + ev.score, path + ((m_s, m_e),)))
 
-        # Keep exact top-2 distinct paths per state m_e
+        # Keep exact top-k distinct paths per state m_e
         next_prev: Dict[int, List[Tuple[float, Tuple[Tuple[int, int], ...]]]] = {}
         for m_e, items in curr.items():
             items.sort(key=lambda x: x[0], reverse=True)
@@ -2451,7 +2454,7 @@ def solve_2best_viterbi_dp(
                 if p not in seen_paths:
                     seen_paths.add(p)
                     dedup.append((sc, p))
-                    if len(dedup) == 2:
+                    if len(dedup) == k:
                         break
             if dedup:
                 next_prev[m_e] = dedup
@@ -2462,15 +2465,44 @@ def solve_2best_viterbi_dp(
         all_finals.extend(items)
     all_finals.sort(key=lambda x: x[0], reverse=True)
 
-    best1: Optional[Tuple[float, Tuple[Tuple[int, int], ...]]] = None
-    best2: Optional[Tuple[float, Tuple[Tuple[int, int], ...]]] = None
+    out: List[Tuple[float, Tuple[Tuple[int, int], ...]]] = []
+    seen_final: Set[Tuple[Tuple[int, int], ...]] = set()
     for sc, p in all_finals:
-        if best1 is None:
-            best1 = (sc, p)
-        elif p != best1[1]:
-            best2 = (sc, p)
-            break
+        if p not in seen_final:
+            seen_final.add(p)
+            out.append((sc, p))
+            if len(out) == k:
+                break
+    return out
+
+
+def solve_2best_viterbi_dp(
+    n_systems: int,
+    n_measures: int,
+    m_start_candidates: Sequence[int],
+    bar_ests: Sequence[int],
+    bar_confs: Sequence[float],
+    score_fn: Callable[[int, int, int], Optional[CandidateEval]],
+) -> Tuple[Optional[Tuple[float, Tuple[Tuple[int, int], ...]]], Optional[Tuple[float, Tuple[Tuple[int, int], ...]]]]:
+    """Global exact 2-Best Viterbi DP over (system_idx, measure_idx) with ZERO barline penalty."""
+    topk = solve_kbest_viterbi_dp(
+        n_systems, n_measures, m_start_candidates, bar_ests, bar_confs, score_fn, k_best=2
+    )
+    best1 = topk[0] if len(topk) >= 1 else None
+    best2 = topk[1] if len(topk) >= 2 else None
     return best1, best2
+
+
+def _is_adjacent_1bar_neighbor(
+    p1: Tuple[Tuple[int, int], ...],
+    p2: Tuple[Tuple[int, int], ...],
+) -> bool:
+    """Return True iff every fencepost boundary of p1 and p2 differs by <= 1 bar."""
+    if len(p1) != len(p2) or not p1:
+        return False
+    f1 = [p1[0][0]] + [b for _, b in p1]
+    f2 = [p2[0][0]] + [b for _, b in p2]
+    return max(abs(a - b) for a, b in zip(f1, f2)) <= 1
 
 
 def _sample_decoy_ranges(
@@ -2650,16 +2682,18 @@ def slice_page_modelfree(
         cand_cache[key] = ev
         return ev
 
-    # Global 2-Best Viterbi DP (unpenalized)
-    best1, best2 = solve_2best_viterbi_dp(
+    # Global K-Best Viterbi DP (unpenalized; k=16 to resolve adjacent ±1-bar neighbors vs distinct paths)
+    k_best_dp = 16
+    topk_paths = solve_kbest_viterbi_dp(
         n_systems=n_systems,
         n_measures=n_measures,
         m_start_candidates=m_start_candidates,
         bar_ests=bar_ests,
         bar_confs=bar_confs,
         score_fn=_eval_cand,
+        k_best=k_best_dp,
     )
-    if best1 is None:
+    if not topk_paths:
         return {
             "accepted": False,
             "reason": "no_valid_dp_path",
@@ -2667,9 +2701,25 @@ def slice_page_modelfree(
             "sys_details": [],
         }
 
+    best1 = topk_paths[0]
+    best2 = topk_paths[1] if len(topk_paths) >= 2 else None
     dp1_sum, win_path = best1
     dp2_sum = best2[0] if best2 is not None else -float(n_systems)
-    dp_margin = (dp1_sum - dp2_sum) / float(n_systems)
+    dp_raw_diff = dp1_sum - dp2_sum
+    dp_margin = dp_raw_diff / float(n_systems)
+    distinct_runner_up = next(
+        (cand for cand in topk_paths[1:] if not _is_adjacent_1bar_neighbor(win_path, cand[1])),
+        None,
+    )
+    if distinct_runner_up is not None:
+        k_diff = sum(1 for a, b in zip(win_path, distinct_runner_up[1]) if a != b)
+        distinct_dp_margin: Optional[float] = (dp1_sum - distinct_runner_up[0]) / float(max(1, k_diff))
+    elif len(topk_paths) >= k_best_dp:
+        # Conservative lower bound when all top-k runner-ups are adjacent ±1-bar neighbors
+        k_diff = sum(1 for a, b in zip(win_path, topk_paths[-1][1]) if a != b)
+        distinct_dp_margin = (dp1_sum - topk_paths[-1][0]) / float(max(1, k_diff))
+    else:
+        distinct_dp_margin = None
     mean_score = dp1_sum / float(n_systems)
     if n_staves == 1:
         min_mean_floor = 0.32
@@ -2791,11 +2841,23 @@ def slice_page_modelfree(
             elif len(active_rs) >= 2 and spread_st > max_staff_spread:
                 tier_fail_reason = f"tier2_staff_spread_s{s_idx}({spread_st:.3f}>{max_staff_spread:.2f})"
 
-    # Tier 3: Global score floor + 2-Best DP path margin + Null-start DP control
+    # Tier 3: Global score floor + 2-Best / Distinct-Path DP margin + Null-start DP control
     if tier_fail_reason is None and mean_score < min_mean_floor:
         tier_fail_reason = f"tier3_low_mean_score({mean_score:.3f}<{min_mean_floor:.3f})"
     if tier_fail_reason is None and best2 is not None and dp_margin < min_dp_margin:
-        tier_fail_reason = f"tier3_low_dp_margin({dp_margin:.4f}<{min_dp_margin:.3f})"
+        # v2.3 zero-weakening distinct-path rule: ONLY when EVERY system clears stricter
+        # Tier-1 (z >= 3.5, gap >= 0.06) + Tier-2 (min_staff_r >= 0.23), raw winner gap >= 0.008,
+        # best2 is an adjacent ±1-bar neighbor, and the best genuinely distinct path clears min_dp_margin.
+        all_strict_t12 = all(
+            d["z_decoy"] >= 3.5 and d["decoy_gap"] >= 0.06 and d["min_staff_r"] >= 0.23
+            for d in sys_details
+        )
+        is_adj = _is_adjacent_1bar_neighbor(win_path, best2[1])
+        distinct_ok = (
+            distinct_dp_margin is None or distinct_dp_margin >= min_dp_margin
+        )
+        if not (all_strict_t12 and is_adj and dp_raw_diff >= 0.008 and distinct_ok):
+            tier_fail_reason = f"tier3_low_dp_margin({dp_margin:.4f}<{min_dp_margin:.3f})"
 
     win_m_start = int(win_path[0][0])
     win_m_end = int(win_path[-1][1])
@@ -2835,6 +2897,8 @@ def slice_page_modelfree(
         "mean_score": round(mean_score, 4),
         "min_sys_score": round(float(min(sys_scores)), 4) if sys_scores else -1.0,
         "dp_margin": round(dp_margin, 4),
+        "dp_raw_diff": round(dp_raw_diff, 4),
+        "distinct_dp_margin": round(distinct_dp_margin, 4) if distinct_dp_margin is not None else None,
         "null_start_gap": round(null_start_gap, 4) if null_start_gap is not None else None,
         "sys_details": sys_details,
     }
@@ -3143,6 +3207,21 @@ def _process_work_group(
                             f"uniform={all_uniform},counts={sys_counts_diag},target={target_staves})"
                         ),
                     })
+                    # v2.3: Also skip leading vis_st==0 cover/title pages (up to 3 skips)
+                    if vis_staves == 0:
+                        cover_skips = int(row.get("_cover_skips", 0))
+                        m_cands = tuple(row.get("m_start_candidates", (0, 1)))
+                        if 0 in m_cands and cover_skips < 3:
+                            nxt_path = next_canvas_image_path(img_path)
+                            if nxt_path is not None and nxt_path.is_file():
+                                nxt_stem = sanitize_page_stem(rism_id, nxt_path)
+                                if nxt_stem not in local_seen_stems:
+                                    nxt_row = dict(row)
+                                    nxt_row["image_path"] = str(nxt_path)
+                                    nxt_row["_cover_skips"] = cover_skips + 1
+                                    leaked, _ = check_eval_overlap(nxt_row, guards)
+                                    if not leaked:
+                                        cur_row = nxt_row
                     continue
 
                 # Stage 3: XML resolution & slicing
