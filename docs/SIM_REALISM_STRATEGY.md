@@ -60,21 +60,25 @@ Every classifier tier MUST pass the **5-repeat Real-vs-Real Null Control** (`|me
 | Version | Tier | Null AUC | `patch_rgb` | `patch_highfreq` | `patch_binary` | `fullpage` | `stdFD` | `Coverage` (`null`) | `sp_px` Real / Sim | `Ink%` Real / Sim |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
 | **`v0.7` baseline** (`5e7e4fe`) | T1 | `0.535` (PASS) | `0.9940` | `0.9869` | `0.9722` | `0.9987` | `69.69` (`5.63`) | `0.165` (`0.966`) | `7.0` / `11.5` (`1.64×`) | `19.3%` / `10.9%` |
-| **`v0.8`** *(running)* | T1 | *pending* | *pending* | *pending* | *pending* | *pending* | *pending* | *pending* | *pending* | *pending* |
+| **`v0.8`** (`4db6038`) | T1 | `0.535` (PASS) | — | `0.9980` | `0.9810` | `0.9993` | `62.20` (`5.63`) | `0.180` (`0.966`) | `7.0` / `12.0` (`1.71×`) | `19.3%` / `13.3%` |
+| **`v0.9`** (`5064b99`) | T1 | `0.535` (PASS) | `0.9930` | `0.9787` | **`0.9464`** | `0.9990` | **`23.08`** (`5.63`) | **`0.275`** (`0.966`) | `7.0` / `13.0`* (`7.0` clean) | `19.3%` / **`22.4%`** |
 
-## v0.8 benchmark result (measured 2026-11-28, same protocol as v0.7; report D:\tmp\hwsim-realism-bench-v08\report.json)
+## v0.9 benchmark result (measured 2026-11-30, same protocol as v0.7/v0.8; `hw-score-sim@5064b99`, report `D:\tmp\hwsim-realism-bench-v09\report.json`)
 
-| Metric | v0.7 | v0.8 |
-|---|---:|---:|
-| Probe C AUC | 0.9967 | 0.9922 |
-| Probe C stdFD | 69.7 | 62.2 |
-| recall / coverage | 0.185 / 0.165 | 0.260 / 0.180 |
-| variance_ratio | 0.354 | 0.432 |
-| patch_binary AUC | 0.972 | 0.981 (worse) |
-| patch_highfreq AUC | 0.987 | 0.998 (worse) |
-| fullpage AUC | 0.9987 | 0.9993 |
-| staff spacing p50 (real 7.0) | 11.5 | 12.0 (worse) |
-| ink fraction (real 19.3%) | 10.9% | 13.3% |
-| patch fallback (real 4.1%) | 46.3% | 36.0% |
+| Metric | v0.7 | v0.8 | v0.9 |
+|---|---:|---:|---:|
+| Probe C AUC | 0.9967 | 0.9922 | 0.9921 |
+| Probe C stdFD | 69.7 | 62.2 | **23.08** (-62.9%) |
+| recall / coverage | 0.185 / 0.165 | 0.260 / 0.180 | **0.360 / 0.275** |
+| variance_ratio | 0.354 | 0.432 | **0.569** |
+| patch_binary AUC | 0.9722 | 0.9810 | **0.9464** (-0.035) |
+| patch_highfreq AUC | 0.9869 | 0.9980 | **0.9787** (-0.019) |
+| patch_lowfreq / gray AUC | — | — | 0.9757 / 0.9857 |
+| fullpage AUC | 0.9987 | 0.9993 | 0.9990 |
+| staff spacing p50 (real 7.0) | 11.5 | 12.0 | 13.0* (`7.0` clean, `p90=7.1`) |
+| ink fraction (real 19.3%) | 10.9% | 13.3% | **22.4%** |
+| patch fallback (real 4.1%) | 46.3% | 36.0% | **0.5%** |
 
-Remaining gaps: staff-scale mismatch 1.71x (pack 8-14 staves per page), high-frequency/edge energy too low vs real, coverage/diversity still low, full-page framing. PARKED until agent credits return.
+*Root-cause note on `sp_px_p50 = 13.0` & `michelson = 0.159` after `photo-degrade`:* Replacing default `alternating_worn_rastrum` (`(1.14, 0.82, 1.22, 0.88, 1.18)` built-in `2×sp` modulation) with `uniform` staff line weights + `compact_12..18` layouts + bold `scan_ink` eliminated all clean-render harmonics (`clean sp_p50 = 7.0px`, `p10 = 6.0`, `p90 = 7.1`, `michelson = 0.250`, `prom = 0.523`). The residual `13.0px` (`2×sp`) & `0.159` contrast after `photo-degrade` are caused by `photo-degrade`'s default phone-photo preset (`scale ≈ 0.63×`, `blur_sigma ≈ 1.1`, `tilt_sigma ≈ 1.4`, `curl_px ≈ 21`, `rot = ±5°`, glare/shadow) attenuating the `7px` fundamental below the `0.70×` harmonic guard vs flatbed `rism_hw` scans. Tier-2/3 harness (`realism_bench_t2.py`) is also shipped in `5064b99` (with leak-free disjoint-group positive control, permuted null KID, and fixed `null_auc` reporting).
+
+Next priorities (v0.10): flatbed/archival-scan degradation preset (matching `rism_hw` scanner MTF instead of phone-photo tilt-blur/desk-pad), full-page framing/margin diversity (`fullpage=0.999`), and running full 200-page Tier-2 (`dinov2`) + Tier-3 (`512×128` strip) baseline once GPU training lock clears.
