@@ -276,3 +276,12 @@ Standing frontier prototypes built & CPU-verified ahead of schedule; queue on GP
 - [ ] PREREQ data: run `recanon_i1.py` on strips/manifest (bekern_canon labels); build remixed HW manifest (Debussy pages, RISM pseudo 2-3k, bar-clean hw-sim); verify 0 eval overlap/OOV.
 - [ ] Launch (user-coordinated): `s2_full` 24k warm-start from Iter15 64k EMA; gates at 8k/16k/24k (STOP => iterate, no 64k burn). A/B arm: `--set kd-hw-scale=0.5`.
 - [ ] Iter 17 candidates (speculative): bekern-full, permutation-aware ordering loss, sequence-level RL repair.
+
+### Finished-experiment conclusions 2026-11-30
+| experiment | verdict | note |
+|---|---|---|
+| iter15-pro200m-64k | ITERATE | NS same-pack 31.35 < Iter14 35.75; HW 0.21 < 0.25; ordering + 353x HW recycling; successor Iter 16a |
+| i15-05 spx13 tiling/HW-LoRA | DISCARD | -0.27 printed; wrong fallback ckpt |
+| i14-08 / i14-09 | DISCARD (failed) | script/Colab errors, untested |
+| i15-09 data mix | PROMOTE@800 steps, ITERATE@64k | needs rep-cap + canonical labels |
+Full summary: `experiments/*/OUTCOME.md`, `D:\tmp\muse-review\experiments_conclusions.md`.

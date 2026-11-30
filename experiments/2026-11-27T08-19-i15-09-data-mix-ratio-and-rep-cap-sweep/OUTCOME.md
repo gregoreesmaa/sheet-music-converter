@@ -63,3 +63,6 @@
 
 - **Verdict:** **`PROMOTE`** **`arm1_hw_heavy_30_70`** (`30% Printed / 70% HW+Neg` macro data mix: `30% Printed / 25% Synth-HW / 18% Real-HW / 20% RISM-Pseudo / 6.5% Real-Stitched / 0.5% Neg`).
 - **Action for Iter 15:** Adopt the `30/70` HW-heavy macro mix in `tmp-train/mvd/train_uni_omr_v2.py` (do **not** adopt `2×` hard-layout upsampling from `arm2`).
+
+## Addendum 2026-11-30 (finished-experiments review): PROMOTE not confirmed at scale
+`arm1_hw_heavy_30_70` was wired into Iter 15 (`v4_hw70`). At 64k steps the result was NOT a win: Iter 15 HW 0.209/0.224 vs Iter 14 0.265/0.245 and NS same-pack HWM 21.46 vs 24.46 (see `experiments/2026-11-28T06-45-iter15-pro200m-64k/OUTCOME.md`). This proxy was 800 steps, 1 seed, on an iter12 20k ckpt with a **rep-cap arm that did not model recycling**: at full scale the HW pools hold 522/792/390 rows, so 70% HW sampling recycles each archival page ~353x. Downgrade: the 30/70 ratio is only valid as a proxy for *short* runs; keep the ratio only together with a data-growth/rep-cap (<50x) and canonical HW labels in Iter 16. Verdict remains `PROMOTE` for the 800-step regime, `ITERATE` for full-scale use.

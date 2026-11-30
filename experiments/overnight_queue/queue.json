@@ -2334,7 +2334,7 @@
     "est_cu": 3.9,
     "script": "experiments/2026-11-26T22-18-i14-09-ink-aware-vjepa-dino-archival-pretrain/run_colab.py",
     "hf_eval_target": "evals/2026-11-26T22-18-i14-09-ink-aware-vjepa-dino-archival-pretrain.json",
-    "status": "SUPERSEDED",
+    "status": "FAILED",
     "depends_on": [],
     "note": "Wave 11 Medium/Wild (Theorist 8 SSL): builds on ov-31b/ov-33b/i13-04 with ink-only structured measure-span & chord-column masking + DINOv2 view invariance.",
     "session": "2026-11-26t22-18-i14-09-",
@@ -2772,7 +2772,7 @@
     "plan": "experiments/2026-11-27T07-46-i15-05-spx13-band-tiling-and-hw-lora/PLAN.md",
     "hf_eval_target": "evals/2026-11-27T07-46-i15-05-spx13-band-tiling-and-hw-lora.json",
     "hf_run_target": "runs/2026-11-27T07-46-i15-05-spx13-band-tiling-and-hw-lora.json",
-    "status": "SUPERSEDED",
+    "status": "COMPLETED",
     "depends_on": [],
     "datasets": [
       "datasets/suite31_hw_eval.tar",
