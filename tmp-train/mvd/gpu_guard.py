@@ -21,7 +21,7 @@ from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Sequence
 
 GPU_JOB_MARKERS = ("train_uni_v2", "eval_uni_suite31", "eval_uni_northstar", "run_local_iter")
-DEFAULT_MAX_USED_MIB = 1500  # idle desktop + browser stays below this on the 4080 SUPER
+DEFAULT_MAX_USED_MIB = 2500  # Windows desktop/DWM idles ~1.2-1.8 GiB; any PyTorch job uses >4 GiB  # idle desktop + browser stays below this on the 4080 SUPER
 DEFAULT_LOCK_DIR = Path(os.environ.get("ITER_LOCK_DIR", r"D:\tmp" if os.name == "nt" else "/tmp"))
 
 Runner = Callable[[Sequence[str]], str]
