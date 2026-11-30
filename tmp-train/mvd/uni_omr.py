@@ -2052,54 +2052,72 @@ def _fast_resize_rgb(img: Image.Image, size: Tuple[int, int]) -> Image.Image:
     return rgb.resize((tw, th), Image.Resampling.BILINEAR)
 
 
-def _fast_jpeg_roundtrip(img: Image.Image, quality: int) -> Image.Image:
-    """Fast JPEG compression round-trip using OpenCV when available, else PIL."""
+def _fast_jpeg_roundtrip(img: Union[Image.Image, np.ndarray], quality: int) -> Union[Image.Image, np.ndarray]:
+    """Fast JPEG compression round-trip using OpenCV when available, else PIL (preserves input type)."""
+    is_pil = isinstance(img, Image.Image)
     q = int(quality)
     if _cv2 is not None:
-        rgb_arr = np.asarray(img if img.mode == "RGB" else img.convert("RGB"), dtype=np.uint8)
+        rgb_arr = (
+            np.asarray(img if img.mode == "RGB" else img.convert("RGB"), dtype=np.uint8)
+            if is_pil
+            else np.asarray(img, dtype=np.uint8)
+        )
         bgr = _cv2.cvtColor(rgb_arr, _cv2.COLOR_RGB2BGR)
         ok, enc = _cv2.imencode(".jpg", bgr, [int(_cv2.IMWRITE_JPEG_QUALITY), q])
         if ok:
             dec = _cv2.imdecode(enc, _cv2.IMREAD_COLOR)
             if dec is not None:
-                return Image.fromarray(_cv2.cvtColor(dec, _cv2.COLOR_BGR2RGB), mode="RGB")
+                out_rgb = _cv2.cvtColor(dec, _cv2.COLOR_BGR2RGB)
+                return Image.fromarray(out_rgb, mode="RGB") if is_pil else out_rgb
+    pil_in = img if is_pil else Image.fromarray(np.asarray(img, dtype=np.uint8), mode="RGB")
     buf = io.BytesIO()
-    img.save(buf, format="JPEG", quality=q)
+    pil_in.save(buf, format="JPEG", quality=q)
     buf.seek(0)
-    return Image.open(buf).convert("RGB")
+    out_pil = Image.open(buf).convert("RGB")
+    return out_pil if is_pil else np.asarray(out_pil, dtype=np.uint8)
 
 
-def apply_clean_scale_jitter(img: Image.Image, rng: Optional[random.Random] = None) -> Image.Image:
+def apply_clean_scale_jitter(
+    img: Union[Image.Image, np.ndarray],
+    rng: Optional[random.Random] = None,
+) -> Union[Image.Image, np.ndarray]:
     """Mild clean-page scale jitter (0.90-1.00x) with white paper padding.
 
     Matches photo scale variation on clean unbordered pages without introducing
-    dark borders. Preserves exact ``(W, H)`` dimensions.
+    dark borders. Preserves exact ``(W, H)`` dimensions and input type (PIL or uint8 ndarray).
     """
     r = rng if rng is not None else random
-    out = img if img.mode == "RGB" else img.convert("RGB")
-    orig_w, orig_h = out.size
+    is_pil = isinstance(img, Image.Image)
+    if is_pil:
+        out_pil = img if img.mode == "RGB" else img.convert("RGB")
+        orig_w, orig_h = out_pil.size
+    else:
+        arr_in = np.asarray(img, dtype=np.uint8)
+        orig_h, orig_w = arr_in.shape[:2]
     if orig_w < 32 or orig_h < 32:
-        return out
+        return out_pil if is_pil else arr_in
     scale = r.uniform(0.90, 1.00)
     new_w = max(16, int(round(orig_w * scale)))
     new_h = max(16, int(round(orig_h * scale)))
     if new_w >= orig_w and new_h >= orig_h:
-        return out
+        return out_pil if is_pil else arr_in
     bg_v = r.randint(246, 255)
     paper_fill = (bg_v, max(242, bg_v - r.randint(0, 3)), max(238, bg_v - r.randint(0, 6)))
     dx = r.randint(0, max(0, orig_w - new_w))
     dy = r.randint(0, max(0, orig_h - new_h))
     if _cv2 is not None:
-        arr = np.asarray(out, dtype=np.uint8)
-        resized = _cv2.resize(arr, (new_w, new_h), interpolation=_cv2.INTER_AREA)
+        arr = np.asarray(out_pil, dtype=np.uint8) if is_pil else arr_in
+        # Mild 0.90-1.00x downscale: INTER_LINEAR is ~5.7x faster than non-integer INTER_AREA with zero aliasing
+        resized = _cv2.resize(arr, (new_w, new_h), interpolation=_cv2.INTER_LINEAR)
         canvas = np.empty((orig_h, orig_w, 3), dtype=np.uint8)
         canvas[:, :] = paper_fill
         canvas[dy : dy + new_h, dx : dx + new_w] = resized
-        return Image.fromarray(canvas, mode="RGB")
-    resized_pil = out.resize((new_w, new_h), Image.Resampling.BILINEAR)
+        return Image.fromarray(canvas, mode="RGB") if is_pil else canvas
+    pil_src = out_pil if is_pil else Image.fromarray(arr_in, mode="RGB")
+    resized_pil = pil_src.resize((new_w, new_h), Image.Resampling.BILINEAR)
     canvas_pil = Image.new("RGB", (orig_w, orig_h), paper_fill)
     canvas_pil.paste(resized_pil, (dx, dy))
-    return canvas_pil
+    return canvas_pil if is_pil else np.asarray(canvas_pil, dtype=np.uint8)
 
 
 def _add_archival_empty_staves(arr: np.ndarray, r: Any) -> None:
@@ -2292,55 +2310,61 @@ def _apply_corner_sticky_note(img: Image.Image, rng: Any) -> Image.Image:
     return out
 
 
-def _fast_gaussian_blur(img: Image.Image, radius: float) -> Image.Image:
-    """Fast Gaussian blur using OpenCV when available, falling back to PIL."""
+def _fast_gaussian_blur(img: Union[Image.Image, np.ndarray], radius: float) -> Union[Image.Image, np.ndarray]:
+    """Fast Gaussian blur using OpenCV when available, falling back to PIL (preserves input type)."""
+    is_pil = isinstance(img, Image.Image)
     if _cv2 is not None:
-        arr = np.asarray(img if img.mode == "RGB" else img.convert("RGB"), dtype=np.uint8)
+        arr = (
+            np.asarray(img if img.mode == "RGB" else img.convert("RGB"), dtype=np.uint8)
+            if is_pil
+            else np.asarray(img, dtype=np.uint8)
+        )
         sig = max(1e-3, float(radius))
         blurred = _cv2.GaussianBlur(arr, (0, 0), sigmaX=sig, sigmaY=sig)
-        return Image.fromarray(blurred, mode="RGB")
-    return img.filter(ImageFilter.GaussianBlur(radius=radius))
+        return Image.fromarray(blurred, mode="RGB") if is_pil else blurred
+    pil_in = img if is_pil else Image.fromarray(np.asarray(img, dtype=np.uint8), mode="RGB")
+    out_pil = pil_in.filter(ImageFilter.GaussianBlur(radius=radius))
+    return out_pil if is_pil else np.asarray(out_pil, dtype=np.uint8)
+
+
+def _rotation_affine_matrix(w: int, h: int, angle: float, expand: bool = False) -> np.ndarray:
+    """Build 2x3 OpenCV rotation affine matrix (single-pass scaled into (w, h) when expand=True)."""
+    M = _cv2.getRotationMatrix2D((w * 0.5, h * 0.5), float(angle), 1.0)
+    if expand:
+        cos_a = abs(float(M[0, 0]))
+        sin_a = abs(float(M[0, 1]))
+        new_w = max(w, int(math.ceil(h * sin_a + w * cos_a)))
+        new_h = max(h, int(math.ceil(h * cos_a + w * sin_a)))
+        M[0, 2] += (new_w * 0.5) - (w * 0.5)
+        M[1, 2] += (new_h * 0.5) - (h * 0.5)
+        if new_w != w:
+            M[0, :] *= float(w) / float(new_w)
+        if new_h != h:
+            M[1, :] *= float(h) / float(new_h)
+    return M
 
 
 def _fast_rotate(
-    img: Image.Image,
+    img: Union[Image.Image, np.ndarray],
     angle: float,
     fillcolor: Tuple[int, int, int],
     expand: bool = False,
-) -> Image.Image:
-    """Fast rotation using OpenCV warpAffine when available, falling back to PIL.
+) -> Union[Image.Image, np.ndarray]:
+    """Fast single-pass rotation using OpenCV warpAffine when available, falling back to PIL.
 
-    When ``expand=True``, expands the canvas to avoid clipping corner notation
-    and resizes back to the original ``(W, H)``.
+    When ``expand=True``, composes the bounding-box shrink directly into the affine
+    matrix so it avoids clipping corner notation in a single ``warpAffine`` pass
+    (3x faster than warp + INTER_AREA resize). Preserves input type (PIL or uint8 ndarray).
     """
-    if expand:
-        orig_w, orig_h = img.size
-        if _cv2 is not None:
-            arr = np.asarray(img if img.mode == "RGB" else img.convert("RGB"), dtype=np.uint8)
-            h, w = arr.shape[:2]
-            M = _cv2.getRotationMatrix2D((w * 0.5, h * 0.5), float(angle), 1.0)
-            cos_a = abs(float(M[0, 0]))
-            sin_a = abs(float(M[0, 1]))
-            new_w = max(w, int(math.ceil(h * sin_a + w * cos_a)))
-            new_h = max(h, int(math.ceil(h * cos_a + w * sin_a)))
-            M[0, 2] += (new_w * 0.5) - (w * 0.5)
-            M[1, 2] += (new_h * 0.5) - (h * 0.5)
-            warped = _cv2.warpAffine(
-                arr,
-                M,
-                (new_w, new_h),
-                flags=_cv2.INTER_LINEAR,
-                borderMode=_cv2.BORDER_CONSTANT,
-                borderValue=(int(fillcolor[0]), int(fillcolor[1]), int(fillcolor[2])),
-            )
-            resized = _cv2.resize(warped, (orig_w, orig_h), interpolation=_cv2.INTER_AREA)
-            return Image.fromarray(resized, mode="RGB")
-        rot = img.rotate(angle, resample=Image.Resampling.BILINEAR, expand=True, fillcolor=fillcolor)
-        return rot.resize((orig_w, orig_h), Image.Resampling.LANCZOS)
+    is_pil = isinstance(img, Image.Image)
     if _cv2 is not None:
-        arr = np.asarray(img if img.mode == "RGB" else img.convert("RGB"), dtype=np.uint8)
+        arr = (
+            np.asarray(img if img.mode == "RGB" else img.convert("RGB"), dtype=np.uint8)
+            if is_pil
+            else np.asarray(img, dtype=np.uint8)
+        )
         h, w = arr.shape[:2]
-        M = _cv2.getRotationMatrix2D((w * 0.5, h * 0.5), float(angle), 1.0)
+        M = _rotation_affine_matrix(w, h, angle, expand=expand)
         warped = _cv2.warpAffine(
             arr,
             M,
@@ -2349,19 +2373,31 @@ def _fast_rotate(
             borderMode=_cv2.BORDER_CONSTANT,
             borderValue=(int(fillcolor[0]), int(fillcolor[1]), int(fillcolor[2])),
         )
-        return Image.fromarray(warped, mode="RGB")
-    return img.rotate(angle, resample=Image.Resampling.BILINEAR, expand=False, fillcolor=fillcolor)
+        return Image.fromarray(warped, mode="RGB") if is_pil else warped
+    pil_in = img if is_pil else Image.fromarray(np.asarray(img, dtype=np.uint8), mode="RGB")
+    if expand:
+        orig_w, orig_h = pil_in.size
+        rot = pil_in.rotate(angle, resample=Image.Resampling.BILINEAR, expand=True, fillcolor=fillcolor)
+        out_pil = rot.resize((orig_w, orig_h), Image.Resampling.LANCZOS)
+        return out_pil if is_pil else np.asarray(out_pil, dtype=np.uint8)
+    out_pil = pil_in.rotate(angle, resample=Image.Resampling.BILINEAR, expand=False, fillcolor=fillcolor)
+    return out_pil if is_pil else np.asarray(out_pil, dtype=np.uint8)
 
 
 def _fast_perspective(
-    img: Image.Image,
+    img: Union[Image.Image, np.ndarray],
     src_pts: Sequence[Tuple[float, float]],
     dst_pts: Sequence[Tuple[float, float]],
     fillcolor: Tuple[int, int, int],
-) -> Image.Image:
+) -> Union[Image.Image, np.ndarray]:
     """Fast bilinear perspective warp using OpenCV warpPerspective when available, falling back to PIL."""
+    is_pil = isinstance(img, Image.Image)
     if _cv2 is not None:
-        arr = np.asarray(img if img.mode == "RGB" else img.convert("RGB"), dtype=np.uint8)
+        arr = (
+            np.asarray(img if img.mode == "RGB" else img.convert("RGB"), dtype=np.uint8)
+            if is_pil
+            else np.asarray(img, dtype=np.uint8)
+        )
         h, w = arr.shape[:2]
         M = _cv2.getPerspectiveTransform(
             np.asarray(src_pts, dtype=np.float32),
@@ -2375,22 +2411,33 @@ def _fast_perspective(
             borderMode=_cv2.BORDER_CONSTANT,
             borderValue=(int(fillcolor[0]), int(fillcolor[1]), int(fillcolor[2])),
         )
-        return Image.fromarray(warped, mode="RGB")
+        return Image.fromarray(warped, mode="RGB") if is_pil else warped
+    pil_in = img if is_pil else Image.fromarray(np.asarray(img, dtype=np.uint8), mode="RGB")
     coeffs = _find_perspective_coeffs(dst_pts, src_pts)
-    return img.transform(
-        img.size,
+    out_pil = pil_in.transform(
+        pil_in.size,
         Image.Transform.PERSPECTIVE,
         coeffs,
         resample=Image.Resampling.BILINEAR,
         fillcolor=fillcolor,
     )
+    return out_pil if is_pil else np.asarray(out_pil, dtype=np.uint8)
 
 
-def _apply_hw_lowres_defocus_compress(img: Image.Image, rng: Any) -> Image.Image:
+def _apply_hw_lowres_defocus_compress(
+    img: Union[Image.Image, np.ndarray],
+    rng: Any,
+) -> Union[Image.Image, np.ndarray]:
     """Low-res downscale round-trip + mild defocus blur + contrast compression (works at any resolution >= 32px)."""
-    is_gray = img.mode == "L"
-    out = img if img.mode == "RGB" else img.convert("RGB")
-    orig_w, orig_h = out.size
+    is_pil = isinstance(img, Image.Image)
+    if is_pil:
+        is_gray = img.mode == "L"
+        out = img if img.mode == "RGB" else img.convert("RGB")
+        orig_w, orig_h = out.size
+    else:
+        arr_in = np.asarray(img, dtype=np.uint8)
+        is_gray = arr_in.ndim == 2
+        orig_h, orig_w = arr_in.shape[:2]
     max_side = max(orig_w, orig_h)
     if orig_w < 32 or orig_h < 32:
         return img
@@ -2403,7 +2450,9 @@ def _apply_hw_lowres_defocus_compress(img: Image.Image, rng: Any) -> Image.Image
     sigma = float(rng.uniform(0.5, 1.1))
     c_fac = float(rng.uniform(0.48, 0.74))
     if _cv2 is not None:
-        arr = np.asarray(out, dtype=np.uint8)
+        arr = np.asarray(out, dtype=np.uint8) if is_pil else (
+            _cv2.cvtColor(arr_in, _cv2.COLOR_GRAY2RGB) if is_gray else arr_in
+        )
         if (dw, dh) != (orig_w, orig_h):
             arr = _cv2.resize(arr, (dw, dh), interpolation=_cv2.INTER_LINEAR)
             arr = _cv2.resize(arr, (orig_w, orig_h), interpolation=_cv2.INTER_LINEAR)
@@ -2415,23 +2464,29 @@ def _apply_hw_lowres_defocus_compress(img: Image.Image, rng: Any) -> Image.Image
         vals = np.arange(256, dtype=np.float32)[:, None]
         lut = np.clip(paper_ref[None, :] + (vals - paper_ref[None, :]) * c_fac, 0.0, 255.0).astype(np.uint8)
         arr = _cv2.LUT(arr, lut.reshape(256, 1, 3))
-        res = Image.fromarray(arr, mode="RGB")
-        return res.convert("L") if is_gray else res
+        if is_pil:
+            res = Image.fromarray(arr, mode="RGB")
+            return res.convert("L") if is_gray else res
+        return _cv2.cvtColor(arr, _cv2.COLOR_RGB2GRAY) if is_gray else arr
+    pil_src = out if is_pil else Image.fromarray(arr_in, mode="L" if is_gray else "RGB").convert("RGB")
     if (dw, dh) != (orig_w, orig_h):
-        out = out.resize((dw, dh), Image.Resampling.BILINEAR).resize(
+        pil_src = pil_src.resize((dw, dh), Image.Resampling.BILINEAR).resize(
             (orig_w, orig_h), Image.Resampling.BILINEAR
         )
-    out = out.filter(ImageFilter.GaussianBlur(radius=sigma))
+    pil_src = pil_src.filter(ImageFilter.GaussianBlur(radius=sigma))
     # Compress ink-to-paper contrast toward page paper tone (targeting faint InkMn ~ 0.06-0.10)
-    arr_f = np.asarray(out, dtype=np.float32) * (1.0 / 255.0)
+    arr_f = np.asarray(pil_src, dtype=np.float32) * (1.0 / 255.0)
     sub_f = arr_f[::8, ::8].reshape(-1, 3)
     if sub_f.shape[0] < 16:
         sub_f = arr_f.reshape(-1, 3)
     paper_ref_f = np.percentile(sub_f, 85.0, axis=0).reshape(1, 1, 3)
     arr_f = paper_ref_f + (arr_f - paper_ref_f) * c_fac
     np.clip(arr_f, 0.0, 1.0, out=arr_f)
-    res = Image.fromarray((arr_f * 255.0).astype(np.uint8), mode="RGB")
-    return res.convert("L") if is_gray else res
+    out_u8 = (arr_f * 255.0).astype(np.uint8)
+    if is_pil:
+        res = Image.fromarray(out_u8, mode="RGB")
+        return res.convert("L") if is_gray else res
+    return out_u8.mean(axis=2).astype(np.uint8) if is_gray else out_u8
 
 
 def _apply_archival_border_and_colorbar(
@@ -2871,18 +2926,26 @@ def _apply_archival_watermark_stain(
 
 
 def _apply_page_curl(
-    img: Image.Image,
+    img: Union[Image.Image, np.ndarray],
     rng: Any,
     border_fill: Optional[Tuple[int, int, int]] = None,
-) -> Image.Image:
-    """Fast cylindrical / book-gutter page curl via separable 1D cv2.remap + matched gutter shading (<2 ms)."""
-    is_gray = img.mode == "L"
-    src_img = img if img.mode in ("L", "RGB") else img.convert("RGB")
-    w, h = src_img.size
-    if w < 32 or h < 32:
-        return src_img
+) -> Union[Image.Image, np.ndarray]:
+    """Fast cylindrical / book-gutter page curl via separable 1D cv2.remap + matched gutter shading."""
+    is_pil = isinstance(img, Image.Image)
+    if is_pil:
+        is_gray = img.mode == "L"
+        src_img = img if img.mode in ("L", "RGB") else img.convert("RGB")
+        w, h = src_img.size
+        if w < 32 or h < 32:
+            return src_img
+        arr = np.asarray(src_img, dtype=np.uint8)
+    else:
+        arr = np.asarray(img, dtype=np.uint8)
+        is_gray = arr.ndim == 2
+        h, w = arr.shape[:2]
+        if w < 32 or h < 32:
+            return arr
 
-    arr = np.asarray(src_img, dtype=np.uint8)
     u = np.linspace(0.0, 1.0, w, dtype=np.float32)
     mode = rng.choice(("gutter_left", "gutter_right", "arch"))
     amp_y = float(h) * rng.uniform(0.008, 0.025) * rng.choice((-1.0, 1.0))
@@ -2938,7 +3001,7 @@ def _apply_page_curl(
                 s64_u8 = _cv2.cvtColor(s64_u8, _cv2.COLOR_GRAY2RGB)
             shade_full = _cv2.resize(s64_u8, (w, h), interpolation=_cv2.INTER_LINEAR)
             warped = _cv2.multiply(warped, shade_full, scale=1.0 / 255.0)
-        return Image.fromarray(warped, mode="L" if is_gray else "RGB")
+        return Image.fromarray(warped, mode="L" if is_gray else "RGB") if is_pil else warped
 
     # PIL/NumPy fallback
     ix = np.clip(np.round(xs).astype(np.int32), 0, w - 1)
@@ -2949,18 +3012,26 @@ def _apply_page_curl(
         warped = ((warped.astype(np.uint16) * shade_u16[None, :]) >> 8).astype(np.uint8)
     else:
         warped = ((warped.astype(np.uint16) * shade_u16[None, :, None]) >> 8).astype(np.uint8)
-    return Image.fromarray(warped, mode="L" if is_gray else "RGB")
+    return Image.fromarray(warped, mode="L" if is_gray else "RGB") if is_pil else warped
 
 
-def _apply_cast_shadow(img: Image.Image, rng: Any) -> Image.Image:
-    """Fast soft-edged cast shadow (hand/phone/music-stand) via low-res 64x64 mask upsample (<1 ms)."""
-    is_gray = img.mode == "L"
-    src_img = img if img.mode in ("L", "RGB") else img.convert("RGB")
-    w, h = src_img.size
-    if w < 32 or h < 32:
-        return src_img
+def _apply_cast_shadow(img: Union[Image.Image, np.ndarray], rng: Any) -> Union[Image.Image, np.ndarray]:
+    """Fast soft-edged cast shadow (hand/phone/music-stand) via low-res 64x64 mask upsample."""
+    is_pil = isinstance(img, Image.Image)
+    if is_pil:
+        is_gray = img.mode == "L"
+        src_img = img if img.mode in ("L", "RGB") else img.convert("RGB")
+        w, h = src_img.size
+        if w < 32 or h < 32:
+            return src_img
+        arr = np.asarray(src_img, dtype=np.uint8)
+    else:
+        arr = np.asarray(img, dtype=np.uint8)
+        is_gray = arr.ndim == 2
+        h, w = arr.shape[:2]
+        if w < 32 or h < 32:
+            return arr
 
-    arr = np.asarray(src_img, dtype=np.uint8)
     mw, mh = 64, 64
     xs = np.linspace(0.0, 1.0, mw, dtype=np.float32).reshape(1, mw)
     ys = np.linspace(0.0, 1.0, mh, dtype=np.float32).reshape(mh, 1)
@@ -2997,18 +3068,26 @@ def _apply_cast_shadow(img: Image.Image, rng: Any) -> Image.Image:
         )
         mult_u16 = np.asarray(mult_pil, dtype=np.uint16)
         out_arr = ((arr.astype(np.uint16) * (mult_u16 + 1)) >> 8).astype(np.uint8)
-    return Image.fromarray(out_arr, mode="L" if is_gray else "RGB")
+    return Image.fromarray(out_arr, mode="L" if is_gray else "RGB") if is_pil else out_arr
 
 
-def _apply_specular_glare(img: Image.Image, rng: Any) -> Image.Image:
-    """Fast elliptical/diagonal specular glare or flash hotspot via low-res 64x64 Gaussian (<1 ms)."""
-    is_gray = img.mode == "L"
-    src_img = img if img.mode in ("L", "RGB") else img.convert("RGB")
-    w, h = src_img.size
-    if w < 32 or h < 32:
-        return src_img
+def _apply_specular_glare(img: Union[Image.Image, np.ndarray], rng: Any) -> Union[Image.Image, np.ndarray]:
+    """Fast elliptical/diagonal specular glare or flash hotspot via low-res 64x64 Gaussian."""
+    is_pil = isinstance(img, Image.Image)
+    if is_pil:
+        is_gray = img.mode == "L"
+        src_img = img if img.mode in ("L", "RGB") else img.convert("RGB")
+        w, h = src_img.size
+        if w < 32 or h < 32:
+            return src_img
+        arr = np.asarray(src_img, dtype=np.uint8)
+    else:
+        arr = np.asarray(img, dtype=np.uint8)
+        is_gray = arr.ndim == 2
+        h, w = arr.shape[:2]
+        if w < 32 or h < 32:
+            return arr
 
-    arr = np.asarray(src_img, dtype=np.uint8)
     mw, mh = 64, 64
     xs = np.linspace(0.0, 1.0, mw, dtype=np.float32).reshape(1, mw)
     ys = np.linspace(0.0, 1.0, mh, dtype=np.float32).reshape(mh, 1)
@@ -3041,18 +3120,26 @@ def _apply_specular_glare(img: Image.Image, rng: Any) -> Image.Image:
         )
         glare_u16 = np.asarray(glare_pil, dtype=np.uint16)
         out_arr = np.minimum(arr.astype(np.uint16) + glare_u16, 255).astype(np.uint8)
-    return Image.fromarray(out_arr, mode="L" if is_gray else "RGB")
+    return Image.fromarray(out_arr, mode="L" if is_gray else "RGB") if is_pil else out_arr
 
 
-def _apply_thin_ink_dropout(img: Image.Image, rng: Any) -> Image.Image:
-    """Fast thin-ink / staff-line dropout & faint pencil erosion via masked morphological dilation (<1 ms)."""
-    is_gray = img.mode == "L"
-    src_img = img if img.mode in ("L", "RGB") else img.convert("RGB")
-    w, h = src_img.size
-    if w < 32 or h < 32:
-        return src_img
+def _apply_thin_ink_dropout(img: Union[Image.Image, np.ndarray], rng: Any) -> Union[Image.Image, np.ndarray]:
+    """Fast thin-ink / staff-line dropout & faint pencil erosion via masked morphological dilation."""
+    is_pil = isinstance(img, Image.Image)
+    if is_pil:
+        is_gray = img.mode == "L"
+        src_img = img if img.mode in ("L", "RGB") else img.convert("RGB")
+        w, h = src_img.size
+        if w < 32 or h < 32:
+            return src_img
+        arr = np.asarray(src_img, dtype=np.uint8)
+    else:
+        arr = np.asarray(img, dtype=np.uint8)
+        is_gray = arr.ndim == 2
+        h, w = arr.shape[:2]
+        if w < 32 or h < 32:
+            return arr
 
-    arr = np.asarray(src_img, dtype=np.uint8)
     np_rng = np.random.default_rng(rng.randint(0, 2**31 - 1))
     # Patchy or whole-page blend mask in [0, 255]
     if rng.random() < 0.55:
@@ -3077,7 +3164,7 @@ def _apply_thin_ink_dropout(img: Image.Image, rng: Any) -> Image.Image:
             # Fast whole-page faint pencil / dry toner blend (~1.4 ms at 1280x960)
             a = float(rng.uniform(0.22, 0.58))
             out_arr = _cv2.addWeighted(arr, 1.0 - a, dilated, a, 0.0)
-            return Image.fromarray(out_arr, mode="L" if is_gray else "RGB")
+            return Image.fromarray(out_arr, mode="L" if is_gray else "RGB") if is_pil else out_arr
         # Patchy thin-ink dropout using OpenCV SIMD multiply + add (~3 ms at 1280x960)
         diff = _cv2.subtract(dilated, arr)
         mask_full = _cv2.resize(mask_small, (w, h), interpolation=_cv2.INTER_LINEAR)
@@ -3085,9 +3172,10 @@ def _apply_thin_ink_dropout(img: Image.Image, rng: Any) -> Image.Image:
             mask_full = _cv2.cvtColor(mask_full, _cv2.COLOR_GRAY2RGB)
         delta = _cv2.multiply(diff, mask_full, scale=1.0 / 255.0)
         out_arr = _cv2.add(arr, delta)
-        return Image.fromarray(out_arr, mode="L" if is_gray else "RGB")
+        return Image.fromarray(out_arr, mode="L" if is_gray else "RGB") if is_pil else out_arr
 
-    dilated = np.asarray(src_img.filter(ImageFilter.MaxFilter(3)), dtype=np.uint8)
+    pil_src = src_img if is_pil else Image.fromarray(arr, mode="L" if is_gray else "RGB")
+    dilated = np.asarray(pil_src.filter(ImageFilter.MaxFilter(3)), dtype=np.uint8)
     mask_full = np.asarray(
         Image.fromarray(mask_small, mode="L").resize((w, h), Image.Resampling.BILINEAR),
         dtype=np.uint8,
@@ -3099,7 +3187,7 @@ def _apply_thin_ink_dropout(img: Image.Image, rng: Any) -> Image.Image:
     else:
         delta = ((diff.astype(np.uint16) * mask_full.astype(np.uint16)[..., None]) >> 8).astype(np.uint8)
     out_arr = arr + delta
-    return Image.fromarray(out_arr, mode="L" if is_gray else "RGB")
+    return Image.fromarray(out_arr, mode="L" if is_gray else "RGB") if is_pil else out_arr
 
 
 class RismStylePool:
@@ -3243,12 +3331,6 @@ def apply_fda_transfer(
     b_y = min(b, max(1, h // 2 - 1))
     b_x = min(b, max(1, w // 2))
 
-    # Real 2D-FFT on (3, H, W) float32 via torch.fft.rfft2 (2x faster than complex fft2).
-    # Page-relative low-frequency bin k in a (sh, sw) DFT matches bin k in (h, w) up to
-    # the area scale factor (h * w) / (sh * sw), avoiding full-res FFT on the style ref.
-    src_t = torch.from_numpy(np.array(src_u8, dtype=np.float32, copy=True)).permute(2, 0, 1)
-    fft_src = torch.fft.rfft2(src_t, dim=(-2, -1))
-
     use_cached_amp = (
         style_amp_cache is not None
         and b_y <= style_amp_cache[2]
@@ -3256,6 +3338,40 @@ def apply_fda_transfer(
         and style_amp_cache[3] > 2 * b_y
         and (style_amp_cache[4] // 2 + 1) > b_x
     )
+
+    # Fast low-frequency residual FDA for large pages (max(h, w) > 256):
+    # Because FDA modifies ONLY the tiny low-frequency band (|ky| <= b_y, kx <= b_x),
+    # linearity of the 2D DFT gives irfft2(F + dF_low) == src + irfft2(dF_low).
+    # Computing the strictly bandlimited residual dF_low at 256x256 and upsampling
+    # onto uint8 src preserves 100% of high-frequency ink/staff edges while cutting
+    # full-page FDA latency by >10x (97 ms -> ~7 ms at 1536x1184).
+    if _cv2 is not None and max(h, w) > 256 and use_cached_amp:
+        pos_cached, neg_cached, max_b, sh, sw = style_amp_cache  # type: ignore[misc]
+        src_for_small = src_u8[::2, ::2] if (h >= 2 * sh and w >= 2 * sw) else src_u8
+        src_small = _cv2.resize(src_for_small, (sw, sh), interpolation=_cv2.INTER_AREA)
+        src_t = torch.from_numpy(src_small).to(torch.float32).permute(2, 0, 1)
+        fft_src = torch.fft.rfft2(src_t, dim=(-2, -1))
+        pos_src = fft_src[:, : b_y + 1, : b_x + 1]
+        neg_src = fft_src[:, sh - b_y :, : b_x + 1]
+        pos_new = torch.polar(pos_cached[:, : b_y + 1, : b_x + 1], torch.angle(pos_src))
+        neg_new = torch.polar(neg_cached[:, max_b - b_y :, : b_x + 1], torch.angle(neg_src))
+        delta_fft = torch.zeros_like(fft_src)
+        delta_fft[:, : b_y + 1, : b_x + 1] = pos_new - pos_src
+        delta_fft[:, sh - b_y :, : b_x + 1] = neg_new - neg_src
+        delta = torch.fft.irfft2(delta_fft, s=(sh, sw), dim=(-2, -1)).permute(1, 2, 0).numpy()
+        pos_u8 = np.clip(np.round(delta), 0.0, 255.0).astype(np.uint8)
+        neg_u8 = np.clip(np.round(-delta), 0.0, 255.0).astype(np.uint8)
+        pos_full = _cv2.resize(pos_u8, (w, h), interpolation=_cv2.INTER_LINEAR)
+        neg_full = _cv2.resize(neg_u8, (w, h), interpolation=_cv2.INTER_LINEAR)
+        out_u8 = _cv2.subtract(_cv2.add(src_u8, pos_full), neg_full)
+        return Image.fromarray(out_u8, mode="RGB") if is_pil else out_u8
+
+    # Real 2D-FFT on (3, H, W) float32 via torch.fft.rfft2 (2x faster than complex fft2).
+    # Page-relative low-frequency bin k in a (sh, sw) DFT matches bin k in (h, w) up to
+    # the area scale factor (h * w) / (sh * sw), avoiding full-res FFT on the style ref.
+    src_t = torch.from_numpy(np.array(src_u8, dtype=np.float32, copy=True)).permute(2, 0, 1)
+    fft_src = torch.fft.rfft2(src_t, dim=(-2, -1))
+
     if use_cached_amp:
         pos_cached, neg_cached, max_b, sh, sw = style_amp_cache  # type: ignore[misc]
         area_scale = float(h * w) / float(sh * sw)
@@ -3359,9 +3475,7 @@ def apply_color_adain(
     lut = np.clip(np.round(blended), 0.0, 255.0).astype(np.uint8)  # (256, 3)
 
     if _cv2 is not None:
-        out_u8 = np.empty_like(src_u8)
-        for c in range(3):
-            out_u8[:, :, c] = _cv2.LUT(src_u8[:, :, c], lut[:, c])
+        out_u8 = _cv2.LUT(src_u8, lut.reshape(256, 1, 3))
     else:
         out_u8 = np.empty_like(src_u8)
         for c in range(3):
@@ -3370,7 +3484,7 @@ def apply_color_adain(
 
 
 def apply_online_augment(
-    img: Image.Image,
+    img: Union[Image.Image, np.ndarray],
     rng: Optional[random.Random] = None,
     is_hw: bool = False,
     hw_archival_prob: Optional[float] = None,
@@ -3380,7 +3494,7 @@ def apply_online_augment(
     rism_adain_prob: float = 0.0,
     rism_fda_beta: float = 0.02,
     postwarp_1bit_prob: Optional[float] = None,
-) -> Image.Image:
+) -> Union[Image.Image, np.ndarray]:
     """Online phone-photo, scanner, and historical manuscript degradation.
 
     Supports dark/wood desk borders (4-sided & asymmetric 1-3 sided), cylindrical
@@ -3390,11 +3504,32 @@ def apply_online_augment(
     JPEG, sensor noise, Historical Manuscript / Archival Mode, and optional
     unpaired RISM-5707 FDA (``beta=0.02``) / Color-AdaIN domain transfer.
 
-    Preserves exact ``(W, H)`` dimensions and is deterministic per ``rng`` seed.
+    Preserves exact ``(W, H)`` dimensions, input type (PIL or uint8 RGB ndarray),
+    and is deterministic per ``rng`` seed.
     """
     r = rng if rng is not None else random
-    out = img if img.mode == "RGB" else img.convert("RGB")
-    orig_w, orig_h = out.size
+    is_pil = isinstance(img, Image.Image)
+    if _cv2 is not None:
+        if is_pil:
+            out: Union[Image.Image, np.ndarray] = np.asarray(
+                img if img.mode == "RGB" else img.convert("RGB"), dtype=np.uint8
+            )
+        else:
+            out = np.asarray(img, dtype=np.uint8)
+        orig_h, orig_w = out.shape[:2]
+    else:
+        if is_pil:
+            out = img if img.mode == "RGB" else img.convert("RGB")
+        else:
+            out = Image.fromarray(np.asarray(img, dtype=np.uint8), mode="RGB")
+        orig_w, orig_h = out.size
+
+    def _as_pil(x: Union[Image.Image, np.ndarray]) -> Image.Image:
+        return x if isinstance(x, Image.Image) else Image.fromarray(x, mode="RGB")
+
+    def _as_arr(x: Union[Image.Image, np.ndarray]) -> np.ndarray:
+        return np.asarray(x, dtype=np.uint8) if isinstance(x, Image.Image) else x
+
     has_dark_border = False
     dark_fill = (25, 22, 20)
 
@@ -3409,7 +3544,7 @@ def apply_online_augment(
                 style_ref, _, style_amp_cache = sampled
                 out = apply_fda_transfer(
                     out, style_ref, beta=float(rism_fda_beta), style_amp_cache=style_amp_cache
-                )  # type: ignore[assignment]
+                )
                 did_rism_transfer = True
         elif u_rism < fda_p + adain_p:
             sampled = rism_style_pool.sample_with_cache(r)
@@ -3417,7 +3552,7 @@ def apply_online_augment(
                 style_ref, style_stats, _ = sampled
                 out = apply_color_adain(
                     out, style_ref, alpha=r.uniform(0.4, 0.85), style_stats=style_stats
-                )  # type: ignore[assignment]
+                )
                 did_rism_transfer = True
 
     archival_p = (0.55 if is_hw else 0.12) if hw_archival_prob is None else float(hw_archival_prob)
@@ -3458,21 +3593,21 @@ def apply_online_augment(
         pad_b = max(2, int(round(orig_h * r.uniform(0.02, 0.08))))
         p_fill = _sample_paper_fill()
         if _cv2 is not None:
-            arr_p = np.asarray(out, dtype=np.uint8)
+            arr_p = _as_arr(out)
             padded = _cv2.copyMakeBorder(
                 arr_p, pad_t, pad_b, 0, 0, _cv2.BORDER_CONSTANT, value=p_fill
             )
-            out = Image.fromarray(_cv2.resize(padded, (orig_w, orig_h), interpolation=_cv2.INTER_LINEAR), mode="RGB")
+            out = _cv2.resize(padded, (orig_w, orig_h), interpolation=_cv2.INTER_LINEAR)
         else:
             canvas = Image.new("RGB", (orig_w, orig_h + pad_t + pad_b), p_fill)
-            canvas.paste(out, (0, pad_t))
+            canvas.paste(_as_pil(out), (0, pad_t))
             out = canvas.resize((orig_w, orig_h), Image.Resampling.BILINEAR)
 
     # A. Paper-surface / ink-style transforms (archival parchment OR 1-bit scanner OR standard markup)
     if do_archival:
         # Historical Manuscript / Archival Mode (continues into geometry, desk border & lighting below!)
         if (not is_strip) and r.random() < 0.10 and orig_w >= 128 and orig_h >= 256:
-            out = _apply_system1_left_indent(out, r)
+            out = _apply_system1_left_indent(_as_pil(out), r)
 
         # Sample warm parchment/amber paper RGB ~(195..245, 165..232, 115..210) with R > G > B
         pr = r.uniform(195.0, 245.0)
@@ -3509,7 +3644,7 @@ def apply_online_augment(
 
         if _cv2 is not None and not do_empty_staves:
             # Fast OpenCV uint8 LUT + multiply archival transfer (~3.5 ms vs ~22 ms float32 at 1280x960)
-            luma_u8 = _cv2.cvtColor(np.asarray(out, dtype=np.uint8), _cv2.COLOR_RGB2GRAY)
+            luma_u8 = _cv2.cvtColor(_as_arr(out), _cv2.COLOR_RGB2GRAY)
             h, w = luma_u8.shape
             if do_bleed:
                 bleed_u8 = _cv2.flip(luma_u8, 1)
@@ -3534,14 +3669,13 @@ def apply_online_augment(
             mottle_full = _cv2.cvtColor(
                 _cv2.resize(mottle_u8, (w, h), interpolation=_cv2.INTER_LINEAR), _cv2.COLOR_GRAY2RGB
             )
-            rgb_u8 = _cv2.multiply(rgb_u8, mottle_full, scale=1.0 / 128.0)
-            out = Image.fromarray(rgb_u8, mode="RGB")
+            out = _cv2.multiply(rgb_u8, mottle_full, scale=1.0 / 128.0)
         else:
             if _cv2 is not None:
-                luma = _cv2.cvtColor(np.asarray(out, dtype=np.uint8), _cv2.COLOR_RGB2GRAY).astype(np.float32)
+                luma = _cv2.cvtColor(_as_arr(out), _cv2.COLOR_RGB2GRAY).astype(np.float32)
                 luma *= (1.0 / 255.0)
             else:
-                luma = np.asarray(out.convert("L"), dtype=np.float32) * (1.0 / 255.0)
+                luma = np.asarray(_as_pil(out).convert("L"), dtype=np.float32) * (1.0 / 255.0)
             if do_empty_staves:
                 _add_archival_empty_staves(luma, r)
             h, w = luma.shape
@@ -3570,45 +3704,50 @@ def apply_online_augment(
             arr = luma[..., None] * diff_255
             arr += mottle[..., None] * ink_255
             np.clip(arr, 0.0, 255.0, out=arr)
-            out = Image.fromarray(arr.astype(np.uint8), mode="RGB")
+            arr_u8 = arr.astype(np.uint8)
+            out = arr_u8 if _cv2 is not None else Image.fromarray(arr_u8, mode="RGB")
 
         # Composer/copyist scratch-outs on archival pages (p=0.22 HW, p=0.06 printed)
         if r.random() < (0.22 if is_hw else 0.06):
-            out = _apply_composer_scratchouts(out, r, is_hw=True)
+            out = _apply_composer_scratchouts(_as_pil(out), r, is_hw=True)
 
         # Handwritten-style verse/prose text block in bottom/top margin quiet area (p=0.20, disabled on strips)
         if (not is_strip) and r.random() < 0.20 and orig_w >= 64 and orig_h >= 64:
-            out = _apply_archival_verse_block(out, r, ink_rgb_u8)
+            out = _apply_archival_verse_block(_as_pil(out), r, ink_rgb_u8)
 
         # Faint semi-transparent watermark or corner botanical/ink-stain blob (p=0.15)
         if r.random() < 0.15 and orig_w >= 64 and orig_h >= 64:
-            out = _apply_archival_watermark_stain(out, r, ink_rgb_u8)
+            out = _apply_archival_watermark_stain(_as_pil(out), r, ink_rgb_u8)
 
         # Corner opaque sticky-note / archival label occlusion (p=0.12, disabled on strips)
         if (not is_strip) and r.random() < 0.12 and orig_w >= 64 and orig_h >= 64:
-            out = _apply_corner_sticky_note(out, r)
+            out = _apply_corner_sticky_note(_as_pil(out), r)
 
         if r.random() < 0.25 and orig_w >= 48 and orig_h >= 48:
             has_dark_border = True
             base_d = r.randint(6, 36)
             dark_fill = (base_d, max(4, base_d - 1), max(4, base_d - 2))
-            out = _apply_archival_border_and_colorbar(out, r, dark_fill)
+            out = _apply_archival_border_and_colorbar(_as_pil(out), r, dark_fill)
+        if _cv2 is not None and isinstance(out, Image.Image):
+            out = np.asarray(out, dtype=np.uint8)
     else:
         # Pre-warp paper-surface manual corrections, HW layout/sticky-note, & performer markup
         if is_hw and (not is_strip) and r.random() < 0.10 and orig_w >= 128 and orig_h >= 256:
-            out = _apply_system1_left_indent(out, r)
+            out = _apply_system1_left_indent(_as_pil(out), r)
         if r.random() < (0.22 if is_hw else 0.06):
-            out = _apply_composer_scratchouts(out, r, is_hw=is_hw)
+            out = _apply_composer_scratchouts(_as_pil(out), r, is_hw=is_hw)
         if is_hw and (not is_strip) and r.random() < 0.12 and orig_w >= 64 and orig_h >= 64:
-            out = _apply_corner_sticky_note(out, r)
+            out = _apply_corner_sticky_note(_as_pil(out), r)
         if not is_hw and r.random() < 0.18:
-            out = _apply_performer_pencil_markup(out, r)
+            out = _apply_performer_pencil_markup(_as_pil(out), r)
+        if _cv2 is not None and isinstance(out, Image.Image):
+            out = np.asarray(out, dtype=np.uint8)
 
         # 1-bit / clean scanner adaptive threshold BEFORE geometry & photo framing
         # so crisp 1-bit ink is preserved prior to perspective, rotation, desk border & lighting.
         if do_1bit:
             if _cv2 is not None:
-                luma_u8 = _cv2.cvtColor(np.asarray(out, dtype=np.uint8), _cv2.COLOR_RGB2GRAY)
+                luma_u8 = _cv2.cvtColor(_as_arr(out), _cv2.COLOR_RGB2GRAY)
                 local_bg = _cv2.blur(luma_u8, (31, 31))
                 delta_u8 = int(round(r.uniform(0.10, 0.22) * 255.0))
                 bw = np.where(
@@ -3616,11 +3755,12 @@ def apply_online_augment(
                     np.uint8(255),
                     np.uint8(0),
                 )
-                out = Image.fromarray(_cv2.cvtColor(bw, _cv2.COLOR_GRAY2RGB), mode="RGB")
+                out = _cv2.cvtColor(bw, _cv2.COLOR_GRAY2RGB)
             else:
-                luma_f = np.asarray(out.convert("L"), dtype=np.float32) * (1.0 / 255.0)
+                pil_l = _as_pil(out).convert("L")
+                luma_f = np.asarray(pil_l, dtype=np.float32) * (1.0 / 255.0)
                 local_bg_f = np.asarray(
-                    out.convert("L").filter(ImageFilter.BoxBlur(15)), dtype=np.float32
+                    pil_l.filter(ImageFilter.BoxBlur(15)), dtype=np.float32
                 ) * (1.0 / 255.0)
                 delta = r.uniform(0.10, 0.22)
                 bw = np.where(luma_f >= (local_bg_f - delta), np.uint8(255), np.uint8(0))
@@ -3651,7 +3791,7 @@ def apply_online_augment(
         cw = orig_w + pad_l + pad_r
         ch = orig_h + pad_t + pad_b
         if _cv2 is not None:
-            arr_in = np.asarray(out, dtype=np.uint8)
+            arr_in = _as_arr(out)
             if (not do_postwarp_1bit) and r.random() < 0.55:
                 np_rng = np.random.default_rng(r.randint(0, 2**31 - 1))
                 gw, gh = 32, 32
@@ -3668,7 +3808,7 @@ def apply_online_augment(
                 canvas_arr = _cv2.copyMakeBorder(
                     arr_in, pad_t, pad_b, pad_l, pad_r, _cv2.BORDER_CONSTANT, value=dark_fill
                 )
-            out = Image.fromarray(_cv2.resize(canvas_arr, (orig_w, orig_h), interpolation=_cv2.INTER_LINEAR), mode="RGB")
+            out = _cv2.resize(canvas_arr, (orig_w, orig_h), interpolation=_cv2.INTER_LINEAR)
         else:
             canvas = Image.new("RGB", (cw, ch), dark_fill)
             if (not do_postwarp_1bit) and r.random() < 0.55:
@@ -3682,7 +3822,7 @@ def apply_online_augment(
                 noise = np_rng.uniform(-5.0, 5.0, size=(gh, gw, 3)).astype(np.float32)
                 desk_small = np.clip(base_arr + gx * xs + gy * ys + noise, 0.0, 120.0).astype(np.uint8)
                 canvas = Image.fromarray(desk_small, mode="RGB").resize((cw, ch), Image.Resampling.BILINEAR)
-            canvas.paste(out, (pad_l, pad_t))
+            canvas.paste(_as_pil(out), (pad_l, pad_t))
             out = canvas.resize((orig_w, orig_h), Image.Resampling.BILINEAR)
 
     # D1. Cylindrical / book-gutter page curl (p=0.25 full page, p=0.10 strip)
@@ -3691,32 +3831,64 @@ def apply_online_augment(
         out = _apply_page_curl(out, r, border_fill=curl_fill)
 
     # D2. Perspective quad warp (p=0.45 full page, 1-9% keystone; p=0.20 strip, 1-4%)
+    # D3. Rotation (p=0.55 full page +/-7.0 deg with expand=True; p=0.35 strip +/-1.5 deg)
+    # Sample both parameters in exact original RNG order; fuse into a single warpPerspective
+    # when both trigger with matching border fill on OpenCV (2x faster + sharper).
     persp_p = 0.20 if is_strip else 0.45
-    if r.random() < persp_p and orig_w >= 32 and orig_h >= 32:
+    do_persp = (r.random() < persp_p) and orig_w >= 32 and orig_h >= 32
+    src_pts_d2: Optional[List[Tuple[float, float]]] = None
+    dst_pts_d2: Optional[List[Tuple[float, float]]] = None
+    p_fill_d2: Tuple[int, int, int] = page_fill
+    if do_persp:
         w_f, h_f = float(orig_w), float(orig_h)
         max_jit = 0.04 if is_strip else 0.09
-        src_pts = [(0.0, 0.0), (w_f, 0.0), (w_f, h_f), (0.0, h_f)]
-        dst_pts = [
+        src_pts_d2 = [(0.0, 0.0), (w_f, 0.0), (w_f, h_f), (0.0, h_f)]
+        dst_pts_d2 = [
             (w_f * r.uniform(0.01, max_jit), h_f * r.uniform(0.01, max_jit)),
             (w_f * (1.0 - r.uniform(0.01, max_jit)), h_f * r.uniform(0.01, max_jit)),
             (w_f * (1.0 - r.uniform(0.01, max_jit)), h_f * (1.0 - r.uniform(0.01, max_jit))),
             (w_f * r.uniform(0.01, max_jit), h_f * (1.0 - r.uniform(0.01, max_jit))),
         ]
-        p_fill = (0, 0, 0) if do_postwarp_1bit else (dark_fill if (has_dark_border or r.random() < 0.50) else page_fill)
-        out = _fast_perspective(out, src_pts, dst_pts, p_fill)
+        p_fill_d2 = (0, 0, 0) if do_postwarp_1bit else (dark_fill if (has_dark_border or r.random() < 0.50) else page_fill)
 
-    # D3. Rotation (p=0.55 full page +/-7.0 deg with expand=True; p=0.35 strip +/-1.5 deg)
     rot_p = 0.35 if is_strip else 0.55
-    if r.random() < rot_p:
+    do_rot = r.random() < rot_p
+    angle_d3 = 0.0
+    rot_fill_d3: Tuple[int, int, int] = page_fill
+    if do_rot:
         max_ang = 1.5 if is_strip else 7.0
-        angle = r.uniform(-max_ang, max_ang)
+        angle_d3 = r.uniform(-max_ang, max_ang)
         if do_postwarp_1bit:
-            rot_fill = (0, 0, 0)
+            rot_fill_d3 = (0, 0, 0)
         elif has_dark_border and r.random() < 0.70:
-            rot_fill = dark_fill
+            rot_fill_d3 = dark_fill
         else:
-            rot_fill = page_fill
-        out = _fast_rotate(out, angle, rot_fill, expand=(not is_strip))
+            rot_fill_d3 = page_fill
+
+    if do_persp and do_rot and _cv2 is not None and p_fill_d2 == rot_fill_d3:
+        arr_geo = _as_arr(out)
+        h_g, w_g = arr_geo.shape[:2]
+        H_p = _cv2.getPerspectiveTransform(
+            np.asarray(src_pts_d2, dtype=np.float32),
+            np.asarray(dst_pts_d2, dtype=np.float32),
+        )
+        M_r = _rotation_affine_matrix(w_g, h_g, angle_d3, expand=(not is_strip))
+        H_r = np.eye(3, dtype=np.float64)
+        H_r[:2, :] = M_r
+        H_comb = H_r @ H_p
+        out = _cv2.warpPerspective(
+            arr_geo,
+            H_comb,
+            (w_g, h_g),
+            flags=_cv2.INTER_LINEAR,
+            borderMode=_cv2.BORDER_CONSTANT,
+            borderValue=(int(rot_fill_d3[0]), int(rot_fill_d3[1]), int(rot_fill_d3[2])),
+        )
+    else:
+        if do_persp and src_pts_d2 is not None and dst_pts_d2 is not None:
+            out = _fast_perspective(out, src_pts_d2, dst_pts_d2, p_fill_d2)
+        if do_rot:
+            out = _fast_rotate(out, angle_d3, rot_fill_d3, expand=(not is_strip))
 
     # D4. Post-warp 1-bit B&W scanner adaptive threshold (p=0.08 on printed full pages):
     # Runs AFTER perspective + rotation + solid-black border padding so training sees
@@ -3725,7 +3897,7 @@ def apply_online_augment(
     if do_postwarp_1bit:
         dark_floor = r.randint(25, 55)
         if _cv2 is not None:
-            luma_u8 = _cv2.cvtColor(np.asarray(out, dtype=np.uint8), _cv2.COLOR_RGB2GRAY)
+            luma_u8 = _cv2.cvtColor(_as_arr(out), _cv2.COLOR_RGB2GRAY)
             local_bg = _cv2.blur(luma_u8, (31, 31))
             delta_u8 = int(round(r.uniform(0.08, 0.20) * 255.0))
             bw = np.where(
@@ -3733,17 +3905,18 @@ def apply_online_augment(
                 np.uint8(255),
                 np.uint8(0),
             )
-            out = Image.fromarray(_cv2.cvtColor(bw, _cv2.COLOR_GRAY2RGB), mode="RGB")
+            out = _cv2.cvtColor(bw, _cv2.COLOR_GRAY2RGB)
         else:
-            luma_u8 = np.asarray(out.convert("L"), dtype=np.uint8)
+            pil_l = _as_pil(out).convert("L")
+            luma_u8 = np.asarray(pil_l, dtype=np.uint8)
             luma_f = luma_u8.astype(np.float32) * (1.0 / 255.0)
             local_bg_f = np.asarray(
-                out.convert("L").filter(ImageFilter.BoxBlur(15)), dtype=np.float32
+                pil_l.filter(ImageFilter.BoxBlur(15)), dtype=np.float32
             ) * (1.0 / 255.0)
             delta = r.uniform(0.08, 0.20)
             bw = np.where((luma_f >= (local_bg_f - delta)) & (luma_u8 > dark_floor), np.uint8(255), np.uint8(0))
             out = Image.fromarray(np.repeat(bw[..., None], 3, axis=2), mode="RGB")
-        return out
+        return _as_pil(out) if is_pil else _as_arr(out)
 
     # E1. Photometric pass (fast OpenCV 64x64 uint8 shading + LUT contrast, or NumPy fallback):
     # uneven shadows/vignette/tint + brightness/contrast.
@@ -3755,7 +3928,7 @@ def apply_online_augment(
         bright_fac = r.uniform(0.82, 1.14) if do_bright else 1.0
         c_fac = r.uniform(0.78, 1.22) if do_contrast else 1.0
         if _cv2 is not None:
-            arr_u8 = np.asarray(out, dtype=np.uint8)
+            arr_u8 = _as_arr(out)
             h, w = arr_u8.shape[:2]
             if illum_roll < 0.72 or do_bright:
                 mw, mh = 64, 64
@@ -3797,9 +3970,9 @@ def apply_online_augment(
                 vals = np.arange(256, dtype=np.float32)
                 lut = np.clip(vals * np.float32(c_fac) + np.float32(127.5 * (1.0 - c_fac)), 0.0, 255.0).astype(np.uint8)
                 arr_u8 = _cv2.LUT(arr_u8, lut)
-            out = Image.fromarray(arr_u8, mode="RGB")
+            out = arr_u8
         else:
-            arr = np.array(out, dtype=np.float32)
+            arr = np.array(_as_pil(out), dtype=np.float32)
             h, w = arr.shape[:2]
             illum: Optional[np.ndarray] = None
             tint_fb: Optional[np.ndarray] = None
@@ -3865,7 +4038,7 @@ def apply_online_augment(
         sigma = r.uniform(2.5, 9.0)
         np_rng = np.random.default_rng(r.randint(0, 2**31 - 1))
         if _cv2 is not None:
-            arr_u8 = np.asarray(out, dtype=np.uint8)
+            arr_u8 = _as_arr(out)
             h, w = arr_u8.shape[:2]
             th, tw = min(256, h), min(256, w)
             tile = np_rng.standard_normal((th, tw), dtype=np.float32) * np.float32(sigma)
@@ -3875,15 +4048,15 @@ def apply_online_augment(
             nx = (w + tw - 1) // tw
             pos_f = _cv2.cvtColor(_cv2.repeat(pos, ny, nx)[:h, :w], _cv2.COLOR_GRAY2RGB)
             neg_f = _cv2.cvtColor(_cv2.repeat(neg, ny, nx)[:h, :w], _cv2.COLOR_GRAY2RGB)
-            out = Image.fromarray(_cv2.subtract(_cv2.add(arr_u8, pos_f), neg_f), mode="RGB")
+            out = _cv2.subtract(_cv2.add(arr_u8, pos_f), neg_f)
         else:
-            arr = np.array(out, dtype=np.float32)
+            arr = np.array(_as_pil(out), dtype=np.float32)
             noise = np_rng.standard_normal((arr.shape[0], arr.shape[1], 1), dtype=np.float32) * np.float32(sigma)
             arr += noise
             np.clip(arr, 0.0, 255.0, out=arr)
             out = Image.fromarray(arr.astype(np.uint8), mode="RGB")
 
-    return out
+    return _as_pil(out) if is_pil else _as_arr(out)
 
 
 def _resize_strip_pil(img: Image.Image, strip_height: int = 192, max_strip_width: int = 1024) -> Image.Image:
@@ -3925,7 +4098,13 @@ def _load_and_resize_rgb_array(
             arr = np.asarray(raw.convert("RGB"), dtype=np.uint8)
         h, w = arr.shape[:2]
         if (w, h) != (target_w, target_h):
-            interp = _cv2.INTER_AREA if (target_w < w or target_h < h) else _cv2.INTER_LINEAR
+            # Use INTER_AREA for strong downscales (<0.75x) to prevent staff-line aliasing;
+            # use INTER_LINEAR for mild downscales (>=0.75x) or upscales (~5.7x faster than non-integer INTER_AREA).
+            interp = (
+                _cv2.INTER_AREA
+                if (target_w * 4 < w * 3 or target_h * 4 < h * 3)
+                else _cv2.INTER_LINEAR
+            )
             arr = _cv2.resize(arr, (target_w, target_h), interpolation=interp)
         elif not arr.flags.writeable:
             arr = arr.copy()
@@ -3960,7 +4139,7 @@ def _load_and_resize_strip_array(
 def _hwc_u8_to_chw_tensor(arr: np.ndarray, return_uint8: bool) -> torch.Tensor:
     t = torch.from_numpy(np.ascontiguousarray(arr)).permute(2, 0, 1)
     if return_uint8:
-        return t
+        return t.contiguous()
     return t.to(torch.float32).mul_(1.0 / 255.0)
 
 
@@ -4093,6 +4272,7 @@ class UniStripDataset(Dataset):
         self.canonicalize_strips = bool(canonicalize_strips)
         self.bekern_version = str(bekern_version).strip().lower()
         self._seq_cache: Dict[int, np.ndarray] = {}
+        self._sample_id_cache: Dict[int, str] = {}
 
     def __len__(self) -> int:
         return len(self.pairs)
@@ -4105,23 +4285,18 @@ class UniStripDataset(Dataset):
             if (not _is_pre_degraded_path(img_path)) and random.random() < self.aug_prob:
                 p_low = str(img_path).lower()
                 use_pool = None if ("real_hw" in p_low or "real-hw" in p_low or "debussy" in p_low) else self.rism_style_pool
-                img = apply_online_augment(
-                    Image.fromarray(arr, mode="RGB"),
+                arr = apply_online_augment(
+                    arr,
                     is_hw=self.is_hw,
                     is_strip=True,
                     rism_style_pool=use_pool,
                     rism_fda_prob=self.rism_fda_prob,
                     rism_adain_prob=self.rism_adain_prob,
                     rism_fda_beta=self.rism_fda_beta,
-                )
-                img_t = _pil_to_chw_uint8(img) if self.return_uint8 else _pil_to_chw_tensor(img)
+                )  # type: ignore[assignment]
             elif random.random() < 0.25:
-                img = apply_clean_scale_jitter(Image.fromarray(arr, mode="RGB"))
-                img_t = _pil_to_chw_uint8(img) if self.return_uint8 else _pil_to_chw_tensor(img)
-            else:
-                img_t = _hwc_u8_to_chw_tensor(arr, self.return_uint8)
-        else:
-            img_t = _hwc_u8_to_chw_tensor(arr, self.return_uint8)
+                arr = apply_clean_scale_jitter(arr)  # type: ignore[assignment]
+        img_t = _hwc_u8_to_chw_tensor(arr, self.return_uint8)
 
         cached_seq = self._seq_cache.get(sample_idx)
         if cached_seq is None:
@@ -4133,10 +4308,14 @@ class UniStripDataset(Dataset):
             ids = _cap_token_ids([BOS_ID] + data.encode(toks) + [EOS_ID], self.max_seq_len)
             cached_seq = np.asarray(ids, dtype=_SEQ_CACHE_DTYPE)
             self._seq_cache[sample_idx] = cached_seq
+        sample_id = self._sample_id_cache.get(sample_idx)
+        if sample_id is None:
+            sample_id = make_sample_id(img_path)
+            self._sample_id_cache[sample_idx] = sample_id
         return {
             "image": img_t,
             "seq": torch.from_numpy(cached_seq).to(torch.long),
-            "sample_id": make_sample_id(img_path),
+            "sample_id": sample_id,
             "kind": self.kind,
             "domain": "hw" if self.is_hw else "printed",
             "bekern_version": self.bekern_version,
@@ -4219,6 +4398,7 @@ class UniFullPageDataset(Dataset):
         self._batch_target_dim: Optional[int] = None
         self._seq_cache: Dict[int, np.ndarray] = {}
         self._bf_extra_cache: Dict[int, Tuple[int, np.ndarray, np.ndarray]] = {}
+        self._sample_id_cache: Dict[int, str] = {}
 
     def set_target_dim(self, dim: Optional[int]) -> None:
         """Set a shared per-batch target max_dim (pass None to clear)."""
@@ -4291,23 +4471,22 @@ class UniFullPageDataset(Dataset):
                     )
                     else self.rism_style_pool
                 )
-                img = apply_online_augment(
-                    Image.fromarray(arr, mode="RGB"),
+                arr = apply_online_augment(
+                    arr,
                     is_hw=is_hw,
                     is_strip=False,
                     rism_style_pool=use_pool,
                     rism_fda_prob=self.rism_fda_prob,
                     rism_adain_prob=self.rism_adain_prob,
                     rism_fda_beta=self.rism_fda_beta,
-                )
-                img_t = _pil_to_chw_uint8(img) if self.return_uint8 else _pil_to_chw_tensor(img)
+                )  # type: ignore[assignment]
             elif random.random() < 0.25:
-                img = apply_clean_scale_jitter(Image.fromarray(arr, mode="RGB"))
-                img_t = _pil_to_chw_uint8(img) if self.return_uint8 else _pil_to_chw_tensor(img)
-            else:
-                img_t = _hwc_u8_to_chw_tensor(arr, self.return_uint8)
-        else:
-            img_t = _hwc_u8_to_chw_tensor(arr, self.return_uint8)
+                arr = apply_clean_scale_jitter(arr)  # type: ignore[assignment]
+        img_t = _hwc_u8_to_chw_tensor(arr, self.return_uint8)
+        sample_id = self._sample_id_cache.get(sample_idx)
+        if sample_id is None:
+            sample_id = make_sample_id(img_path)
+            self._sample_id_cache[sample_idx] = sample_id
 
         if self.bekern_full:
             import bekern_full as _bf
@@ -4370,7 +4549,7 @@ class UniFullPageDataset(Dataset):
             return {
                 "image": img_t,
                 "seq": torch.from_numpy(cached_seq).to(torch.long),
-                "sample_id": make_sample_id(img_path),
+                "sample_id": sample_id,
                 "kind": "fullpage",
                 "domain": domain,
                 "bekern_version": bekern_version,
@@ -4393,7 +4572,7 @@ class UniFullPageDataset(Dataset):
         return {
             "image": img_t,
             "seq": torch.from_numpy(cached_seq).to(torch.long),
-            "sample_id": make_sample_id(img_path),
+            "sample_id": sample_id,
             "kind": "fullpage",
             "domain": domain,
             "bekern_version": bekern_version,

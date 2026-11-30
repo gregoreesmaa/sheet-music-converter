@@ -3755,6 +3755,14 @@ def run_train_v2(args: argparse.Namespace) -> Dict[str, Any]:
         torch.set_num_threads(max(1, int(cpu_threads_req)))
     elif prefetch_threads > 0:
         torch.set_num_threads(1)
+    if prefetch_threads > 0 or cpu_threads_req is not None:
+        # Cap OpenCV internal thread pool to 1 when using multi-threaded AsyncThreadPrefetcher
+        # so 6 worker threads don't spawn 6x16=96 OpenCV threads fighting over CPU cores on Windows.
+        try:
+            import cv2 as _cv2_mod  # type: ignore[import-not-found]
+            _cv2_mod.setNumThreads(1)
+        except Exception:
+            pass
 
     cfg_overrides: Dict[str, Any] = dict(
         grad_checkpoint=bool(args.grad_checkpoint),
