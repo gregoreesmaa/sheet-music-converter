@@ -4,6 +4,11 @@ import {
   runV2DynamicDecodeLoop,
   runV2NpuStaticDecodeLoop,
 } from './v2_runtime.js';
+import {
+  WORKER_STAGES,
+  formatStageMessage,
+  buildStagePayload,
+} from './stage_log.js';
 
 // ---------------------------------------------------------------------------
 // Minimal Mock ORT Tensor (tracks GPU-resident KV getData() calls!)
@@ -143,12 +148,13 @@ function testSelectV2Target() {
   assert.equal(rWgF16.precision, 'fp16');
   assert.equal(rWgF16.encoderFile, 'webgpu_fp16/uni_omr_v2_encoder.onnx');
 
-  // 1b. WebGPU without shaderF16 -> selects INT4 WebGPU variant
+  // 1b. WebGPU without shaderF16 -> P1-5: the int4 base entry is barred from
+  // auto-select (known-broken MatMulNBits on all real clients), so auto falls
+  // through to CPU/WASM even though fp16 files exist (they need shaderF16).
   const rWgInt4 = selectV2Target(manifest, { webgpu: true, shaderF16: false, webnn: true, wasm: true });
-  assert.equal(rWgInt4.target, 'webgpu');
-  assert.equal(rWgInt4.useFp16, false);
-  assert.equal(rWgInt4.precision, 'int4');
-  assert.equal(rWgInt4.encoderFile, 'webgpu/uni_omr_v2_encoder.onnx');
+  assert.equal(rWgInt4.target, 'cpu');
+  assert.equal(rWgInt4.executionProvider, 'wasm');
+  assert.equal(rWgInt4.encoderFile, 'cpu/uni_omr_v2_encoder.onnx');
 
   // 1c. WebNN-only (no WebGPU) -> selects NPU static ring-buffer target
   const rNpu = selectV2Target(manifest, { webgpu: false, shaderF16: false, webnn: true, wasm: true });
@@ -433,14 +439,239 @@ async function testNpuStaticDecodeLoop() {
 }
 
 // ---------------------------------------------------------------------------
+// Test 4: P0-1 shaderF16 selection regressions (Track A)
+//   - shaderF16=true selects webgpu_fp16 when present (fp16 reachable in auto)
+//   - shaderF16=false NEVER selects an fp16 graph as fp16: an fp16-only base
+//     entry falls through to webgpu_int4 (or stays int4), never useFp16=true
+//   - explicit ?backend=webgpu_fp16 force path works even with no caps
+// ---------------------------------------------------------------------------
+
+function testShaderF16Selection() {
+  // Manifest where the BASE webgpu entry itself is fp16 (no separate key).
+  const fp16BaseManifest = {
+    targets: {
+      webgpu: {
+        target: 'webgpu',
+        encoder_file: 'webgpu/enc_fp16.onnx',
+        decoder_file: 'webgpu/dec_fp16.onnx',
+        quant_format: 'fp16_mixed',
+        kv_mode: 'dynamic_slice',
+        mtp_k: 4,
+      },
+      webgpu_int4: {
+        target: 'webgpu',
+        encoder_file: 'webgpu_int4/enc_int4.onnx',
+        decoder_file: 'webgpu_int4/dec_int4.onnx',
+        quant_format: 'int4_matmul_nbits_b32',
+        kv_mode: 'dynamic_slice',
+        mtp_k: 4,
+      },
+      cpu: {
+        target: 'cpu',
+        encoder_file: 'cpu/enc.onnx',
+        decoder_file: 'cpu/dec.onnx',
+        quant_format: 'int8_dynamic_quint8',
+        kv_mode: 'dynamic_slice',
+        mtp_k: 1,
+      },
+    },
+  };
+
+  // 4a. shaderF16=true + fp16 base (no fp16 key): base selected AS fp16.
+  const rF16 = selectV2Target(fp16BaseManifest, { webgpu: true, shaderF16: true });
+  assert.equal(rF16.target, 'webgpu');
+  assert.equal(rF16.useFp16, true);
+  assert.equal(rF16.precision, 'fp16');
+  assert.equal(rF16.encoderFile, 'webgpu/enc_fp16.onnx');
+
+  // 4b. shaderF16=false + fp16-only base + int4 fallback: MUST pick int4,
+  // never the fp16 graph (the pre-fix call site always behaved as false,
+  // so this pins the no-fp16-without-flag invariant).
+  const rNoF16 = selectV2Target(fp16BaseManifest, { webgpu: true, shaderF16: false });
+  assert.equal(rNoF16.target, 'webgpu');
+  assert.equal(rNoF16.useFp16, false);
+  assert.equal(rNoF16.precision, 'int4');
+  assert.equal(rNoF16.encoderFile, 'webgpu_int4/enc_int4.onnx');
+  assert.ok(!String(rNoF16.encoderFile).includes('fp16'), 'int4 pick must not reference an fp16 file');
+
+  // 4c. Inline fp16 files on an int4 base: flag off -> int4 files, flag on -> fp16 files.
+  const inlineManifest = {
+    targets: {
+      webgpu: {
+        target: 'webgpu',
+        encoder_file: 'webgpu/enc_int4.onnx',
+        decoder_file: 'webgpu/dec_int4.onnx',
+        fp16_encoder_file: 'webgpu/enc_fp16.onnx',
+        fp16_decoder_file: 'webgpu/dec_fp16.onnx',
+        quant_format: 'int4_matmul_nbits_b32',
+        kv_mode: 'dynamic_slice',
+      },
+      cpu: fp16BaseManifest.targets.cpu,
+    },
+  };
+  // P1-5: flag off serves neither the int4 base files (barred from auto) nor
+  // the fp16 files (need shaderF16) -> CPU/WASM, never int4-on-webgpu.
+  const rInlineOff = selectV2Target(inlineManifest, { webgpu: true, shaderF16: false });
+  assert.equal(rInlineOff.target, 'cpu');
+  assert.equal(rInlineOff.encoderFile, 'cpu/enc.onnx');
+  const rInlineOn = selectV2Target(inlineManifest, { webgpu: true, shaderF16: true });
+  assert.equal(rInlineOn.useFp16, true);
+  assert.equal(rInlineOn.encoderFile, 'webgpu/enc_fp16.onnx');
+
+  // 4d. Explicit webgpu_fp16 force (?backend=webgpu_fp16) works with zero caps.
+  const forced = selectV2Target(fp16BaseManifest, { webgpu: false, shaderF16: false }, 'webgpu_fp16');
+  assert.equal(forced.useFp16, true);
+  assert.equal(forced.precision, 'fp16');
+
+  console.log('[PASS] Test 4: shaderF16 selection (fp16 reachable w/ flag, int4 fallback w/o, force path intact)');
+}
+
+// ---------------------------------------------------------------------------
+// Test 5: P0-2 stage-telemetry payload shapes (Track A)
+// ---------------------------------------------------------------------------
+
+function testStagePayloads() {
+  assert.deepEqual(WORKER_STAGES, ['ort-import', 'selectV2Target', 'session-create', 'warmup', 'first-decode']);
+
+  const ort = buildStagePayload('ort-import', { ok: true, ms: 12 });
+  assert.equal(ort.level, 'info');
+  assert.equal(ort.src, 'worker');
+  assert.ok(ort.msg.includes('stage=ort-import') && ort.msg.includes('ok=true') && ort.msg.includes('ms=12'));
+  assert.deepEqual(ort.extra, { stage: 'ort-import', ok: true, ms: 12 });
+
+  const sel = buildStagePayload('selectV2Target', {
+    target: 'webgpu',
+    quantFormat: 'fp16_mixed',
+    precision: 'fp16',
+    encoderFile: 'webgpu_fp16/enc.onnx',
+    shaderF16: true,
+    caps: { webgpu: true, shaderF16: true },
+  });
+  assert.ok(sel.msg.includes('stage=selectV2Target'));
+  assert.equal(sel.extra.target, 'webgpu');
+  assert.equal(sel.extra.quantFormat, 'fp16_mixed');
+  assert.equal(sel.extra.precision, 'fp16');
+  assert.equal(sel.extra.encoderFile, 'webgpu_fp16/enc.onnx');
+  assert.equal(sel.extra.shaderF16, true);
+
+  const sess = buildStagePayload('session-create', { ok: true, tag: 'encoder', provider: 'webgpu', ms: 345 });
+  assert.ok(sess.msg.includes('tag=encoder') && sess.msg.includes('provider=webgpu'));
+  assert.equal(sess.extra.tag, 'encoder');
+
+  const wu = buildStagePayload('warmup', { ok: false, provider: 'webgpu', ms: 7, error: 'boom' });
+  assert.ok(wu.msg.includes('ok=false') && wu.msg.includes('error=boom'));
+
+  const fd = buildStagePayload('first-decode', { ok: true, provider: 'webgpu', ms: 900, tokens: 0, nMem: 128 });
+  assert.ok(fd.msg.includes('stage=first-decode') && fd.msg.includes('tokens=0'));
+  assert.equal(fd.extra.tokens, 0);
+
+  // Nested objects (caps) stay out of the flat msg line but ride along in extra.
+  assert.equal(sel.msg, 'stage=selectV2Target target=webgpu quantFormat=fp16_mixed precision=fp16 encoderFile=webgpu_fp16/enc.onnx shaderF16=true');
+  assert.deepEqual(sel.extra.caps, { webgpu: true, shaderF16: true });
+
+  assert.equal(formatStageMessage('warmup', { ok: true }), 'stage=warmup ok=true');
+
+  console.log('[PASS] Test 5: stage-telemetry payload shapes (5 stages + select fields)');
+}
+
+// ---------------------------------------------------------------------------
 // Run all tests
 // ---------------------------------------------------------------------------
+
+// ---------------------------------------------------------------------------
+// Test 6: P1-5 int4 disposition (real iter14/iter15 manifest shapes)
+//   - auto NEVER yields int4-on-webgpu (legacy key, flagged entry, or
+//     int4-under-`webgpu` alike): WebGPU-capable clients fall to cpu/WASM
+//   - explicit ?backend=webgpu force path still reaches the legacy int4
+//     files (ORT-bump re-test); ?backend=webgpu_fp16 force reaches fp16
+// ---------------------------------------------------------------------------
+
+function testInt4Disposition() {
+  const int4Entry = (dir) => ({
+    target: 'webgpu',
+    unsupported: ['webgpu'],
+    encoder_file: `${dir}/uni_omr_v2_encoder.onnx`,
+    decoder_file: `${dir}/uni_omr_v2_decoder.onnx`,
+    quant_format: 'int4_matmul_nbits_b32',
+    kv_mode: 'dynamic_slice',
+    mtp_k: 4,
+  });
+  const cpuEntry = {
+    target: 'cpu',
+    encoder_file: 'cpu/uni_omr_v2_encoder.onnx',
+    decoder_file: 'cpu/uni_omr_v2_decoder.onnx',
+    quant_format: 'int8_dynamic_quint8',
+    kv_mode: 'dynamic_slice',
+    mtp_k: 4,
+  };
+  const fp16Entry = {
+    target: 'webgpu',
+    encoder_file: 'webgpu_fp16/uni_omr_v2_encoder.onnx',
+    decoder_file: 'webgpu_fp16/uni_omr_v2_decoder.onnx',
+    quant_format: 'fp16_mixed',
+    kv_mode: 'dynamic_slice',
+    mtp_k: 4,
+  };
+  // iter15 shape: relabeled legacy int4 only, no fp16 entry yet.
+  const iter15 = { targets: { webgpu_legacy_broken: int4Entry('webgpu'), cpu: cpuEntry } };
+  // iter14 shape: relabeled legacy int4 + fp16 entry.
+  const iter14 = { targets: { webgpu_legacy_broken: int4Entry('webgpu'), cpu: cpuEntry, webgpu_fp16: fp16Entry } };
+
+  const capsF16 = { webgpu: true, shaderF16: true, webnn: true, wasm: true };
+  const capsNoF16 = { webgpu: true, shaderF16: false, webnn: true, wasm: true };
+
+  // 6a. iter15 auto (both cap sets) -> cpu, never int4-on-webgpu.
+  for (const caps of [capsF16, capsNoF16]) {
+    const sel = selectV2Target(iter15, caps);
+    assert.equal(sel.target, 'cpu');
+    assert.equal(sel.executionProvider, 'wasm');
+    assert.ok(!String(sel.encoderFile).startsWith('webgpu'), 'auto must not serve any webgpu/ file for iter15');
+  }
+
+  // 6b. iter14 auto + shaderF16 -> fp16; without -> cpu (NOT legacy int4).
+  const sF16 = selectV2Target(iter14, capsF16);
+  assert.equal(sF16.target, 'webgpu');
+  assert.equal(sF16.precision, 'fp16');
+  assert.equal(sF16.useFp16, true);
+  assert.equal(sF16.encoderFile, 'webgpu_fp16/uni_omr_v2_encoder.onnx');
+  const sNoF16 = selectV2Target(iter14, capsNoF16);
+  assert.equal(sNoF16.target, 'cpu');
+  assert.equal(sNoF16.executionProvider, 'wasm');
+
+  // 6c. Explicit ?backend=webgpu force still reaches the legacy int4 files
+  // (ORT-bump re-test artifact), even with zero WebGPU caps.
+  const forced = selectV2Target(iter15, { webgpu: false, shaderF16: false }, 'webgpu');
+  assert.equal(forced.target, 'webgpu');
+  assert.equal(forced.precision, 'int4');
+  assert.equal(forced.encoderFile, 'webgpu/uni_omr_v2_encoder.onnx');
+
+  // 6d. Explicit ?backend=webgpu_fp16 force reaches fp16 with zero caps.
+  const forcedF16 = selectV2Target(iter14, { webgpu: false, shaderF16: false }, 'webgpu_fp16');
+  assert.equal(forcedF16.target, 'webgpu');
+  assert.equal(forcedF16.precision, 'fp16');
+  assert.equal(forcedF16.encoderFile, 'webgpu_fp16/uni_omr_v2_encoder.onnx');
+
+  // 6e. A flagged int4 entry kept under the `webgpu` key is likewise
+  // auto-barred but force-reachable (covers manifests that relabel by flag
+  // instead of by key).
+  const flaggedKey = { targets: { webgpu: { ...int4Entry('webgpu') }, cpu: cpuEntry } };
+  const autoFlagged = selectV2Target(flaggedKey, capsNoF16);
+  assert.equal(autoFlagged.target, 'cpu');
+  const forceFlagged = selectV2Target(flaggedKey, capsNoF16, 'webgpu');
+  assert.equal(forceFlagged.target, 'webgpu');
+  assert.equal(forceFlagged.precision, 'int4');
+
+  console.log('[PASS] Test 6: int4 disposition (auto never int4-on-webgpu, force paths intact)');
+}
 
 async function main() {
   testSelectV2Target();
   await testDynamicDecodeLoop();
   await testNpuStaticDecodeLoop();
-  console.log('ALL v2_runtime TESTS PASSED (3/3)');
+  testShaderF16Selection();
+  testStagePayloads();
+  testInt4Disposition();
+  console.log('ALL v2_runtime TESTS PASSED (6/6)');
 }
 
 main().catch((err) => {

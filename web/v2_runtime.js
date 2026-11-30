@@ -27,6 +27,25 @@ function inferPrecision(quantFormat) {
   return 'fp32';
 }
 
+function isWebGpuFlagBarred(entry) {
+  // Deployer flag: this entry must never run on WebGPU, regardless of files.
+  const e = entry || {};
+  return Array.isArray(e.unsupported) && e.unsupported.map(String).includes('webgpu');
+}
+
+function isWebGpuBarred(entry) {
+  // P1-5 disposition: an entry is barred from WebGPU *auto-select* when the
+  // deployer flagged it (`unsupported: ["webgpu"]`, e.g. the relabeled
+  // `webgpu_legacy_broken` int4 entries) OR when serving it would load INT4
+  // MatMulNBits weights (JSEP throws `cannot convert shape` on zp-dim-6
+  // K=384 nodes on all real clients — see
+  // D:/tmp/iter15-browser/06-gpu-failure.md). Explicit `?backend=webgpu` /
+  // `?backend=webgpu_fp16` force paths bypass this bar (keeps the ORT-bump
+  // re-test reachable).
+  if (isWebGpuFlagBarred(entry)) return true;
+  return inferPrecision((entry || {}).quant_format) === 'int4';
+}
+
 function buildTargetSelection(targetName, entry, overrides = {}) {
   const executionProvider =
     targetName === 'webgpu' ? 'webgpu' : targetName === 'npu' ? 'webnn' : 'wasm';
@@ -56,13 +75,15 @@ function resolveWebGpuTarget(targets, shaderF16) {
   const baseEntry = targets.webgpu || null;
 
   if (shaderF16) {
-    if (fp16Entry) {
+    if (fp16Entry && !isWebGpuBarred(fp16Entry)) {
       return buildTargetSelection('webgpu', fp16Entry, {
         precision: 'fp16',
         useFp16: true,
       });
     }
-    if (baseEntry && baseEntry.fp16_encoder_file && baseEntry.fp16_decoder_file) {
+    // Inline-fp16 branch serves the fp16 files (not the int4 base files), so
+    // only the deployer flag bars it — an int4 base quant does not.
+    if (baseEntry && !isWebGpuFlagBarred(baseEntry) && baseEntry.fp16_encoder_file && baseEntry.fp16_decoder_file) {
       return buildTargetSelection('webgpu', baseEntry, {
         encoderFile: baseEntry.fp16_encoder_file,
         decoderFile: baseEntry.fp16_decoder_file,
@@ -73,7 +94,11 @@ function resolveWebGpuTarget(targets, shaderF16) {
     }
   }
 
-  if (baseEntry) {
+  // Auto-select NEVER serves the known-broken int4 MatMulNBits graph (P1-5):
+  // a barred base entry (flagged `unsupported` or int4 precision) is skipped
+  // so WebGPU-capable clients fall through to CPU/WASM instead of hitting
+  // the warmup throw + slow fallback. Explicit force paths bypass this.
+  if (baseEntry && !isWebGpuBarred(baseEntry)) {
     const isBaseFp16 = inferPrecision(baseEntry.quant_format) === 'fp16';
     if (!isBaseFp16 || shaderF16) {
       return buildTargetSelection('webgpu', baseEntry);
@@ -85,7 +110,7 @@ function resolveWebGpuTarget(targets, shaderF16) {
     return null;
   }
 
-  if (shaderF16 && fp16Entry) {
+  if (shaderF16 && fp16Entry && !isWebGpuBarred(fp16Entry)) {
     return buildTargetSelection('webgpu', fp16Entry, {
       precision: 'fp16',
       useFp16: true,
@@ -120,8 +145,12 @@ export function selectV2Target(manifest, capabilities = {}, preferredTarget = 'a
       const sel = resolveWebGpuTarget(targets, true);
       if (sel) return sel;
     } else if (pref === 'webgpu') {
+      // Explicit force path: bypasses the P1-5 auto-select bar so the
+      // relabeled `webgpu_legacy_broken` int4 entry stays reachable for the
+      // ORT-bump re-test (?backend=webgpu).
       const sel = resolveWebGpuTarget(targets, caps.shaderF16) ||
-        (targets.webgpu ? buildTargetSelection('webgpu', targets.webgpu) : null);
+        (targets.webgpu ? buildTargetSelection('webgpu', targets.webgpu) : null) ||
+        (targets.webgpu_legacy_broken ? buildTargetSelection('webgpu', targets.webgpu_legacy_broken) : null);
       if (sel) return sel;
     } else if (pref === 'npu' || pref === 'webnn') {
       if (targets.npu) return buildTargetSelection('npu', targets.npu);
@@ -148,7 +177,9 @@ export function selectV2Target(manifest, capabilities = {}, preferredTarget = 'a
   if (targets.npu && caps.webnn) {
     return buildTargetSelection('npu', targets.npu);
   }
-  if (targets.webgpu) {
+  // Auto fallback: still never serves a barred (known-broken int4 / flagged)
+  // webgpu entry — a manifest with only a barred webgpu target falls to cpu.
+  if (targets.webgpu && !isWebGpuBarred(targets.webgpu)) {
     return buildTargetSelection('webgpu', targets.webgpu);
   }
   if (targets.npu) {

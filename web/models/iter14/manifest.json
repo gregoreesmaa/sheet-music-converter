@@ -16,8 +16,10 @@
     "max_mem_tokens": 3072
   },
   "targets": {
-    "webgpu": {
+    "webgpu_legacy_broken": {
       "target": "webgpu",
+      "unsupported": ["webgpu"],
+      "note": "Known-broken on WebGPU (JSEP MatMulNBits zp-dim-6 throw on K=384 nodes, all real clients); never auto-selected (P1-5); kept on disk for the ORT-bump re-test; explicit ?backend=webgpu still reaches it.",
       "encoder_file": "webgpu/uni_omr_v2_encoder.onnx",
       "decoder_file": "webgpu/uni_omr_v2_decoder.onnx",
       "encoder_bytes": 15740500,

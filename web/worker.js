@@ -21,6 +21,7 @@ import {
   runV2NpuStaticDecodeLoop,
 } from './v2_runtime.js';
 import { shouldForwardClientLog } from './log_filter.js';
+import { buildStagePayload } from './stage_log.js';
 
 const ORT_CDN_BASE = 'https://cdn.jsdelivr.net/npm/onnxruntime-web@1.21.0/dist/';
 const ORT_ESM_URL = `${ORT_CDN_BASE}ort.webgpu.min.mjs`;
@@ -31,6 +32,14 @@ function sendWorkerLog(level, msg, extra = null) {
     if (typeof fetch !== 'function' || typeof self === 'undefined') return;
     const body = JSON.stringify({ level, src: 'worker', msg: String(msg ?? '').slice(0, 4000), extra: extra || undefined });
     fetch('/__log', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body }).catch(() => {});
+  } catch (_) {}
+}
+// POST a structured init/decode stage line to /__log (direct sendWorkerLog call,
+// so the log_filter.js benign-warning rules do not apply — stage lines always forward).
+function sendStageLog(stage, extra = null) {
+  try {
+    const p = buildStagePayload(stage, extra || {});
+    sendWorkerLog(p.level, p.msg, p.extra);
   } catch (_) {}
 }
 if (typeof self !== 'undefined' && typeof self.addEventListener === 'function') {
@@ -1683,7 +1692,8 @@ const state = {
   v2Manifest: null,
   v2Target: null,
   backend: 'wasm',
-  capabilities: { webgpu: false, webnn: false, wasm: true },
+  capabilities: { webgpu: false, shaderF16: false, webnn: false, wasm: true },
+  firstDecodeLogged: false,
   numThreads: 1,
   useMtp: false,
   mtpK: 1,
@@ -1750,13 +1760,25 @@ async function fetchJsonOptional(url) {
   }
 }
 
+// Single-requestAdapter probe: returns both WebGPU presence and the
+// `shader-f16` feature flag that gates the fp16 target in selectV2Target.
+// One `requestAdapter()` call only — never re-probed per stage.
 async function detectWebGpu() {
-  if (typeof navigator === 'undefined' || !('gpu' in navigator)) return false;
+  if (typeof navigator === 'undefined' || !('gpu' in navigator)) {
+    return { hasWebGpu: false, shaderF16: false };
+  }
   try {
     const adapter = await navigator.gpu.requestAdapter();
-    return Boolean(adapter);
+    if (!adapter) return { hasWebGpu: false, shaderF16: false };
+    let shaderF16 = false;
+    try {
+      shaderF16 = adapter.features.has('shader-f16');
+    } catch {
+      shaderF16 = false;
+    }
+    return { hasWebGpu: true, shaderF16 };
   } catch {
-    return false;
+    return { hasWebGpu: false, shaderF16: false };
   }
 }
 
@@ -1770,6 +1792,41 @@ async function createOrtSession(ort, url, provider, extraOpts = {}) {
     graphOptimizationLevel: 'all',
     logSeverityLevel: 3,
     ...extraOpts,
+  });
+}
+
+// Timed wrapper: POSTs `stage=session-create ok=<bool> tag=<encoder|decoder>
+// provider=<ep> ms=<n>` per session (P0-2), then returns / rethrows.
+async function createOrtSessionTimed(ort, url, provider, extraOpts = {}, tag = 'session') {
+  const t0 = performance.now();
+  try {
+    const session = await createOrtSession(ort, url, provider, extraOpts);
+    sendStageLog('session-create', { ok: true, tag, provider, ms: Math.round(performance.now() - t0) });
+    return session;
+  } catch (err) {
+    sendStageLog('session-create', {
+      ok: false,
+      tag,
+      provider,
+      ms: Math.round(performance.now() - t0),
+      error: (err && err.message) || String(err),
+    });
+    throw err;
+  }
+}
+
+function postTargetSelection(selected, caps) {
+  if (!selected) {
+    sendStageLog('selectV2Target', { ok: false, shaderF16: Boolean(caps && caps.shaderF16) });
+    return;
+  }
+  sendStageLog('selectV2Target', {
+    target: selected.target,
+    quantFormat: selected.quantFormat,
+    precision: selected.precision,
+    encoderFile: selected.encoderFile,
+    shaderF16: Boolean(caps && caps.shaderF16),
+    caps: { ...(caps || {}) },
   });
 }
 
@@ -1922,8 +1979,11 @@ async function handleInit(msg = {}) {
 
   // 2. Load onnxruntime-web ESM inside worker
   let ort;
+  state.firstDecodeLogged = false;
+  const tOrt0 = performance.now();
   try {
     const mod = await import(ORT_ESM_URL);
+    sendStageLog('ort-import', { ok: true, ms: Math.round(performance.now() - tOrt0) });
     ort = mod.default || mod;
     state.ort = ort;
     ort.env.logLevel = 'error';
@@ -1939,10 +1999,12 @@ async function handleInit(msg = {}) {
     ort.env.wasm.numThreads = threads;
     state.numThreads = threads;
 
-    const hasWebGpu = msg?.forceBackend === 'wasm' ? false : await detectWebGpu();
+    const gpu = msg?.forceBackend === 'wasm'
+      ? { hasWebGpu: false, shaderF16: false }
+      : await detectWebGpu();
     const hasWebNn = detectWebNn();
-    state.capabilities = { webgpu: hasWebGpu, webnn: hasWebNn, wasm: true };
-    state.backend = hasWebGpu ? 'webgpu' : 'wasm';
+    state.capabilities = { webgpu: gpu.hasWebGpu, shaderF16: gpu.shaderF16, webnn: hasWebNn, wasm: true };
+    state.backend = gpu.hasWebGpu ? 'webgpu' : 'wasm';
     self.postMessage({
       type: 'ort-ready',
       backend: state.backend,
@@ -1950,6 +2012,10 @@ async function handleInit(msg = {}) {
       numThreads: state.numThreads,
     });
   } catch (err) {
+    if (!state.ort) {
+      sendStageLog('ort-import', { ok: false, ms: Math.round(performance.now() - tOrt0), error: err?.message || String(err) });
+    }
+    sendWorkerLog('error', `ort-error: ${err?.message || String(err)}`, { stage: 'ort-import' });
     self.postMessage({ type: 'ort-error', message: err?.message || String(err) });
     return;
   }
@@ -1974,6 +2040,7 @@ async function handleInit(msg = {}) {
 
       const preferred = msg?.forceBackend || 'auto';
       let selected = selectV2Target(v2Manifest, state.capabilities, preferred);
+      postTargetSelection(selected, state.capabilities);
       let loaded = false;
 
       if (selected && selected.target === 'webgpu') {
@@ -1990,13 +2057,20 @@ async function handleInit(msg = {}) {
             decOutLoc[`present_k_${i}`] = 'gpu-buffer';
             decOutLoc[`present_v_${i}`] = 'gpu-buffer';
           }
-          wgEnc = await createOrtSession(ort, `${state.modelRoot}/${selected.encoderFile}`, 'webgpu', {
+          wgEnc = await createOrtSessionTimed(ort, `${state.modelRoot}/${selected.encoderFile}`, 'webgpu', {
             preferredOutputLocation: 'gpu-buffer',
-          });
-          wgDec = await createOrtSession(ort, `${state.modelRoot}/${selected.decoderFile}`, 'webgpu', {
+          }, 'encoder');
+          wgDec = await createOrtSessionTimed(ort, `${state.modelRoot}/${selected.decoderFile}`, 'webgpu', {
             preferredOutputLocation: decOutLoc,
-          });
-          await warmupWebGpuSessions(ort, wgEnc, wgDec, state.vocab);
+          }, 'decoder');
+          const tWu0 = performance.now();
+          try {
+            await warmupWebGpuSessions(ort, wgEnc, wgDec, state.vocab);
+            sendStageLog('warmup', { ok: true, provider: 'webgpu', ms: Math.round(performance.now() - tWu0) });
+          } catch (wuErr) {
+            sendStageLog('warmup', { ok: false, provider: 'webgpu', ms: Math.round(performance.now() - tWu0), error: wuErr?.message || String(wuErr) });
+            throw wuErr;
+          }
           state.encoderSession = wgEnc;
           state.decoderSession = wgDec;
           state.v2Target = selected;
@@ -2009,13 +2083,14 @@ async function handleInit(msg = {}) {
           try { if (wgEnc?.release) await wgEnc.release(); } catch (_) {}
           try { if (wgDec?.release) await wgDec.release(); } catch (_) {}
           selected = selectV2Target(v2Manifest, { ...state.capabilities, webgpu: false }, 'cpu');
+          postTargetSelection(selected, state.capabilities);
         }
       }
 
       if (!loaded) {
         const provider = selected.executionProvider || 'wasm';
-        state.encoderSession = await createOrtSession(ort, `${state.modelRoot}/${selected.encoderFile}`, provider);
-        state.decoderSession = await createOrtSession(ort, `${state.modelRoot}/${selected.decoderFile}`, provider);
+        state.encoderSession = await createOrtSessionTimed(ort, `${state.modelRoot}/${selected.encoderFile}`, provider, {}, 'encoder');
+        state.decoderSession = await createOrtSessionTimed(ort, `${state.modelRoot}/${selected.decoderFile}`, provider, {}, 'decoder');
         state.v2Target = selected;
         state.backend = provider;
         state.mtpK = Number(selected.mtpK || 1);
@@ -2071,13 +2146,20 @@ async function handleInit(msg = {}) {
           decOutLoc[`present_k_${i}`] = 'gpu-buffer';
           decOutLoc[`present_v_${i}`] = 'gpu-buffer';
         }
-        wgEnc = await createOrtSession(ort, `./models/${webgpuEncFile}`, 'webgpu', {
+        wgEnc = await createOrtSessionTimed(ort, `./models/${webgpuEncFile}`, 'webgpu', {
           preferredOutputLocation: 'gpu-buffer',
-        });
-        wgDec = await createOrtSession(ort, `./models/${webgpuDecFile}`, 'webgpu', {
+        }, 'encoder');
+        wgDec = await createOrtSessionTimed(ort, `./models/${webgpuDecFile}`, 'webgpu', {
           preferredOutputLocation: decOutLoc,
-        });
-        await warmupWebGpuSessions(ort, wgEnc, wgDec, state.vocab);
+        }, 'decoder');
+        const tWu0 = performance.now();
+        try {
+          await warmupWebGpuSessions(ort, wgEnc, wgDec, state.vocab);
+          sendStageLog('warmup', { ok: true, provider: 'webgpu', ms: Math.round(performance.now() - tWu0) });
+        } catch (wuErr) {
+          sendStageLog('warmup', { ok: false, provider: 'webgpu', ms: Math.round(performance.now() - tWu0), error: wuErr?.message || String(wuErr) });
+          throw wuErr;
+        }
         state.encoderSession = wgEnc;
         state.decoderSession = wgDec;
         state.backend = 'webgpu';
@@ -2098,8 +2180,8 @@ async function handleInit(msg = {}) {
       const decoderUrl = state.modelIo.decoder_file
         ? `./models/${state.modelIo.decoder_file}`
         : './models/uni_omr_decoder_step.onnx';
-      state.encoderSession = await createOrtSession(ort, encoderUrl, 'wasm');
-      state.decoderSession = await createOrtSession(ort, decoderUrl, 'wasm');
+      state.encoderSession = await createOrtSessionTimed(ort, encoderUrl, 'wasm', {}, 'encoder');
+      state.decoderSession = await createOrtSessionTimed(ort, decoderUrl, 'wasm', {}, 'decoder');
       state.backend = 'wasm';
       state.useMtp = false;
       state.mtpK = 1;
@@ -2118,6 +2200,7 @@ async function handleInit(msg = {}) {
       maxTokens: state.modelIo.max_tokens || DEFAULT_MAX_TOKENS,
     });
   } catch (err) {
+    sendWorkerLog('error', `models-error: ${err?.message || String(err)}`, { stage: 'models' });
     self.postMessage({ type: 'models-error', message: err?.message || String(err) });
   }
 }
@@ -2189,12 +2272,20 @@ async function handleRecognizePage(msg) {
       pageCount,
     });
 
+    const tEnc0 = performance.now();
     encOutputs = await state.encoderSession.run({ image: imgTensor });
+    const encMs = Math.round(performance.now() - tEnc0);
     if (typeof imgTensor.dispose === 'function') imgTensor.dispose();
     imgTensor = null;
     const ck0 = encOutputs.cross_k_0;
     if (ck0 && Array.isArray(ck0.dims) && ck0.dims.length >= 3) {
       nMem = ck0.dims[2];
+    }
+    // P0-2: first real encoder session.run proves end-to-end ORT execution.
+    // Posted once per init; headless stalls before this line stay distinguishable.
+    if (!state.firstDecodeLogged) {
+      state.firstDecodeLogged = true;
+      sendStageLog('first-decode', { ok: true, provider: state.backend, ms: encMs, tokens: 0, nMem });
     }
 
     const encodeMs = performance.now() - t0;
