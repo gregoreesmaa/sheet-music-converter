@@ -44,6 +44,11 @@ def platform_for_vram(vram_gb: float) -> str:
     return "colab_l4"
 
 
+def shard_marker_path(data_root: Path, hf_path: str) -> Path:
+    safe = hf_path.replace("\\", "/").strip("/").replace("/", "__")
+    return data_root / ".extracted" / f"{safe}.done"
+
+
 def _dl(token: str, repo_id: str, hf_path: str, dst: Path) -> Path:
     from huggingface_hub import hf_hub_download
 
@@ -88,7 +93,7 @@ def main() -> int:
         teacher = _dl(token, repo_id, spec["teacher_hf_path"], Path("/content/teacher.pt"))
 
     for hf_path, subdir in spec.get("data_shards", []):
-        marker = DATA_ROOT / subdir / ".extracted"
+        marker = shard_marker_path(DATA_ROOT, hf_path)
         if marker.is_file():
             continue
         tp = _dl(token, repo_id, hf_path, Path("/content/_shard.tar"))
@@ -96,7 +101,8 @@ def main() -> int:
         dst.mkdir(parents=True, exist_ok=True)
         with tarfile.open(tp) as tf:
             tf.extractall(dst)
-        marker.write_text("ok")
+        marker.parent.mkdir(parents=True, exist_ok=True)
+        marker.write_text("ok\n", encoding="utf-8")
         tp.unlink()
         log(f"extracted {hf_path} -> {dst}")
 

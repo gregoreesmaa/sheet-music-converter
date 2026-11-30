@@ -1,18 +1,15 @@
 #!/usr/bin/env python3
-"""Generic Colab launcher (A100/H100/L4) via the official ``colab`` CLI. ONE session at a time.
+"""Generic Colab launcher (H100/A100/L4) via the official ``colab`` CLI.
 
 Hard rules baked in:
   * resume = HF ``checkpoints/<tag>/latest/`` restore on the VM; warm-start = HF path (``--init-hf-path``).
     NO large ``colab upload``: only bundle + spec + token + remote runner (each <= ``MAX_UPLOAD_MB``);
   * bundle is ``git archive HEAD tmp-train/mvd`` => every run maps to a pushed commit (dirty tree refused);
-  * single session: local lock file + GPUs tried sequentially (``--gpus A100,H100``), never raced in parallel;
+  * flagship fallback order (``--race-h100-a100``): race H100 + A100 in parallel with a 10-min H100 upgrade
+    window and optional ``--local-bridge-dir`` handoff (never kills local until Colab provisions + HF flush succeeds);
+  * respects the 2-session Colab cap (``--max-colab-sessions 2``);
   * ``--channels-last`` is stripped by ``iter_recipe`` (fused-Adam resume crash on Colab);
   * optional ``--prune-loop`` runs ``hf_prune.py --apply --loop`` locally to drop orphaned LFS versions.
-
-  python tmp-train/mvd/run_colab_iter.py --tag iter16a_s2 --recipe iter16a --stage s2_full \\
-      --init-hf-path checkpoints/iter15p_pro200m_64k/milestones/step_064000_ema.pt \\
-      --teacher-hf-path checkpoints/iter14_v2a_stage2_16k/uni_omr_v2_ema_latest.pt \\
-      --data-shard datasets/iter16/uni_fullpage_iter16.tar=iter16 --input fullpage-manifest=/content/data/iter16/manifest.jsonl
 """
 from __future__ import annotations
 
@@ -20,13 +17,15 @@ import argparse
 import io
 import json
 import os
+import re
+import signal
 import subprocess
 import sys
 import tarfile
 import threading
 import time
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
@@ -34,8 +33,11 @@ REPO = HERE.parents[1]
 COLAB_EXE = REPO / ".venv" / "Scripts" / "colab.exe" if os.name == "nt" else Path("colab")
 HF_REPO_ID = "gregoreesmaa/sheet-music-converter-omr"
 MAX_UPLOAD_MB = 25.0
-LOCK_PATH = Path(os.environ.get("ITER_LOCK_DIR", r"D:\tmp" if os.name == "nt" else "/tmp")) / "colab-session.lock"
+LOCK_DIR = Path(os.environ.get("ITER_LOCK_DIR", r"D:\tmp" if os.name == "nt" else "/tmp"))
+LOCK_PATH = LOCK_DIR / "colab-session.lock"
+DEFAULT_GPU_LOCK_TRAINING = LOCK_DIR / "GPU_LOCK_TRAINING"
 VALID_GPUS = ("A100", "H100", "L4", "T4")
+_SESSION_LINE_RE = re.compile(r"^\[([^\]]+)\]\s+\S+")
 
 
 # ----------------------------------------------------------------------------- pure helpers
@@ -172,23 +174,324 @@ def hf_token() -> str:
     return tok
 
 
+def parse_active_sessions(output: str) -> List[str]:
+    """Parse ``colab sessions`` stdout into active session names."""
+    sessions: List[str] = []
+    for line in output.splitlines():
+        m = _SESSION_LINE_RE.match(line.strip())
+        if m:
+            sessions.append(m.group(1).strip())
+    return sessions
+
+
+def active_colab_sessions(runner: Callable[[List[str], Optional[int]], subprocess.CompletedProcess] = None) -> List[str]:
+    run_fn = runner or _run
+    try:
+        r = run_fn([str(COLAB_EXE), "sessions"], 30)
+        return parse_active_sessions(r.stdout or "")
+    except Exception:
+        return []
+
+
+def terminate_local_pid(pid: int, local_dir: Optional[Path] = None) -> None:
+    if os.name == "nt":
+        # Kill parent run_local_iter.py wrapper first so its retry loop cannot respawn train_uni_v2.
+        if local_dir is not None:
+            norm = str(local_dir).replace("'", "''")
+            ps = (
+                "Get-CimInstance Win32_Process | Where-Object { "
+                f"$_.CommandLine -like '*run_local_iter*' -and $_.CommandLine -like '*{norm}*' "
+                "} | ForEach-Object { $_.ProcessId }"
+            )
+            try:
+                r = subprocess.run(["powershell", "-NoProfile", "-Command", ps],
+                                   capture_output=True, text=True, timeout=30)
+                for line in (r.stdout or "").splitlines():
+                    if line.strip().isdigit():
+                        subprocess.run(["taskkill", "/T", "/F", "/PID", line.strip()],
+                                       capture_output=True, text=True, timeout=30)
+            except Exception:
+                pass
+        if pid > 0:
+            subprocess.run(["taskkill", "/T", "/F", "/PID", str(pid)], capture_output=True, text=True, timeout=30)
+    else:
+        if pid > 0:
+            try:
+                os.kill(pid, signal.SIGTERM)
+            except OSError:
+                pass
+
+
+def handoff_local_to_hf(
+    *,
+    local_dir: Path,
+    tag: str,
+    repo_id: str,
+    token: str,
+    gpu_lock_path: Path = DEFAULT_GPU_LOCK_TRAINING,
+    upload_fn: Optional[Callable[[Path, str], None]] = None,
+    terminate_fn: Callable[[int], None] = terminate_local_pid,
+    log: Callable[[str], None] = lambda m: print(m, flush=True),
+) -> Dict[str, Any]:
+    """Flush local ``latest/`` files to HF, then terminate local training cleanly.
+
+    CRITICAL invariant: local training is NEVER killed unless the HF upload of
+    ``uni_omr_v2_latest.pt`` (if present) and companion rolling files succeeds.
+    """
+    import gpu_guard
+    import hf_ckpt_sync as hs
+
+    local_dir = Path(local_dir)
+    if upload_fn is None:
+        from huggingface_hub import HfApi
+
+        api = HfApi(token=token)
+
+        def _up(path: Path, repo_path: str) -> None:
+            api.upload_file(path_or_fileobj=str(path), path_in_repo=repo_path, repo_id=repo_id, repo_type="dataset")
+
+        upload_fn = _up
+
+    pre = hs.latest_prefix(tag)
+    uploaded: List[str] = []
+    for fname in hs.ROLLING_FILENAMES:
+        p = local_dir / fname
+        if not p.is_file():
+            continue
+        repo_path = f"{pre}/{fname}"
+        log(f"[colab-iter] handoff uploading {p.name} ({p.stat().st_size / 1e6:.1f} MB) -> {repo_path}")
+        upload_fn(p, repo_path)
+        uploaded.append(repo_path)
+
+    pid_file = local_dir / "TRAINING.pid"
+    killed_pid: Optional[int] = None
+    pid = gpu_guard.read_marker(pid_file)
+    if pid is not None:
+        log(f"[colab-iter] HF flush succeeded ({len(uploaded)} files); stopping local PID {pid}")
+        if terminate_fn is terminate_local_pid:
+            terminate_local_pid(pid, local_dir=local_dir)
+        else:
+            terminate_fn(pid)
+        killed_pid = pid
+        try:
+            pid_file.unlink()
+        except OSError:
+            pass
+
+    removed_lock = False
+    if gpu_lock_path and Path(gpu_lock_path).exists():
+        try:
+            Path(gpu_lock_path).unlink()
+            removed_lock = True
+        except OSError:
+            pass
+    log(f"[colab-iter] local handoff complete: uploaded={len(uploaded)} killed_pid={killed_pid} lock_removed={removed_lock}")
+    return {"uploaded": uploaded, "killed_pid": killed_pid, "lock_removed": removed_lock}
+
+
+def _upload_and_exec(
+    session: str,
+    gpu: str,
+    bundle: Path,
+    spec_path: Path,
+    tok_path: Path,
+    abort_event: Optional[threading.Event] = None,
+) -> int:
+    uploads = [(bundle, "/content/mvd_bundle.tar.gz"), (spec_path, "/content/run_spec.json"),
+               (tok_path, "/tmp/.hf_token"), (HERE / "colab_remote_train.py", "/content/colab_remote_train.py")]
+    check_upload_sizes({str(s): Path(s).stat().st_size for s, _ in uploads})
+    for src, dst in uploads:
+        if abort_event is not None and abort_event.is_set():
+            return -99
+        r = _run([COLAB_EXE, "upload", "-s", session, src, dst], timeout=300)
+        if r.returncode != 0:
+            print(f"[colab-iter] [{gpu}] upload failed {dst}: {r.stderr[:200]}", flush=True)
+            return 1
+    boot = spec_path.with_name(f"boot_{gpu.lower()}.py")
+    boot.write_text(boot_script_text(), encoding="utf-8", newline="\n")
+    proc = subprocess.Popen([str(COLAB_EXE), "exec", "-s", session, "--timeout", "0", "-f", str(boot)],
+                            cwd=str(REPO))
+    while proc.poll() is None:
+        if abort_event is not None and abort_event.is_set():
+            print(f"[colab-iter] [{gpu}] preempted by H100 upgrade; terminating local exec & stopping {session}", flush=True)
+            try:
+                proc.terminate()
+                proc.wait(timeout=10)
+            except Exception:
+                proc.kill()
+            return -99
+        time.sleep(2)
+    return int(proc.returncode or 0)
+
+
+def _poll_gpu_race(
+    gpu: str,
+    session: str,
+    attempt_timeout: int,
+    max_attempts: int,
+    retry_sleep: float,
+    max_colab_sessions: int,
+    stop_event: threading.Event,
+    allocated_event: threading.Event,
+    deadline_ref: List[Optional[float]],
+    own_sessions: Sequence[str],
+    run_fn: Optional[Callable[[List[str], Optional[int]], subprocess.CompletedProcess]] = None,
+    stop_fn: Optional[Callable[[str], None]] = None,
+    sessions_fn: Optional[Callable[[], List[str]]] = None,
+) -> None:
+    exec_run = run_fn or _run
+    exec_stop = stop_fn or stop_session
+    exec_sessions = sessions_fn or active_colab_sessions
+    for attempt in range(1, max_attempts + 1):
+        if stop_event.is_set():
+            return
+        dl = deadline_ref[0]
+        if dl is not None and time.monotonic() >= dl:
+            print(f"[colab-iter] {gpu} upgrade window expired; stopping {gpu} poller.", flush=True)
+            return
+        active = [s for s in exec_sessions() if s not in own_sessions]
+        if len(active) >= max_colab_sessions:
+            print(f"[colab-iter] WAIT {gpu} (attempt {attempt}): {len(active)}/{max_colab_sessions} Colab slots occupied ({active}); backing off", flush=True)
+            if stop_event.wait(max(retry_sleep, 30.0)):
+                return
+            continue
+        try:
+            r = exec_run([str(COLAB_EXE), "new", "-s", session, "--gpu", gpu], attempt_timeout)
+        except subprocess.TimeoutExpired:
+            print(f"[colab-iter] WAIT {gpu} (attempt {attempt}): timed out after {attempt_timeout}s", flush=True)
+            exec_stop(session)
+            if stop_event.wait(retry_sleep):
+                return
+            continue
+        if r.returncode == 0:
+            if stop_event.is_set():
+                print(f"[colab-iter] {gpu} allocated after cancellation; releasing {session}", flush=True)
+                exec_stop(session)
+                return
+            print(f"[colab-iter] PROVISIONED {gpu} session '{session}' on attempt {attempt}!", flush=True)
+            allocated_event.set()
+            return
+        tail = (r.stdout + "\n" + r.stderr).strip().splitlines()[-1:] or ["unknown"]
+        print(f"[colab-iter] WAIT {gpu} (attempt {attempt}): {tail[0][:150]}", flush=True)
+        if stop_event.wait(retry_sleep):
+            return
+
+
+def run_race_segment(
+    a: argparse.Namespace,
+    bundle: Path,
+    spec_path: Path,
+    tok_path: Path,
+    *,
+    handoff_done: List[bool],
+    launch_fn: Optional[Callable[[str, str, Path, Path, Path, Optional[threading.Event]], int]] = None,
+    poll_fn: Optional[Callable[..., None]] = None,
+    stop_fn: Optional[Callable[[str], None]] = None,
+    handoff_fn: Optional[Callable[[], None]] = None,
+) -> int:
+    """Race H100 + A100 in parallel with a 10-min H100 upgrade window and local-bridge handoff."""
+    s_h100 = f"{a.session}-h100"[:40]
+    s_a100 = f"{a.session}-a100"[:40]
+    exec_launch = launch_fn or _upload_and_exec
+    exec_poll = poll_fn or _poll_gpu_race
+    exec_stop = stop_fn or stop_session
+
+    def _do_handoff_once() -> None:
+        if handoff_done[0] or not a.local_bridge_dir:
+            return
+        if handoff_fn is not None:
+            handoff_fn()
+        else:
+            handoff_local_to_hf(
+                local_dir=Path(a.local_bridge_dir),
+                tag=a.tag,
+                repo_id=a.repo_id,
+                token=tok_path.read_text(encoding="utf-8").strip(),
+                gpu_lock_path=Path(a.gpu_lock_path),
+            )
+        handoff_done[0] = True
+
+    stop_h100, stop_a100 = threading.Event(), threading.Event()
+    got_h100, got_a100 = threading.Event(), threading.Event()
+    h100_deadline: List[Optional[float]] = [None]
+    own = (s_h100, s_a100)
+
+    t_h100 = threading.Thread(
+        target=exec_poll,
+        args=("H100", s_h100, a.attempt_timeout, a.rounds, a.retry_sleep, a.max_colab_sessions,
+              stop_h100, got_h100, h100_deadline, own),
+        daemon=True,
+    )
+    t_a100 = threading.Thread(
+        target=exec_poll,
+        args=("A100", s_a100, a.attempt_timeout, a.rounds, a.retry_sleep, a.max_colab_sessions,
+              stop_a100, got_a100, [None], own),
+        daemon=True,
+    )
+    t_h100.start()
+    t_a100.start()
+
+    while not (got_h100.is_set() or got_a100.is_set()):
+        if not t_h100.is_alive() and not t_a100.is_alive():
+            print("[colab-iter] Both H100 and A100 pollers exited without allocation.", flush=True)
+            return 5
+        time.sleep(0.5)
+
+    if got_h100.is_set():
+        stop_a100.set()
+        if got_a100.is_set():
+            exec_stop(s_a100)
+        print("[colab-iter] H100 won the race!", flush=True)
+        try:
+            _do_handoff_once()
+            return exec_launch(s_h100, "H100", bundle, spec_path, tok_path, None)
+        finally:
+            exec_stop(s_h100)
+
+    # A100 won first: handoff local, start A100 immediately, keep polling H100 for upgrade_window_s
+    h100_deadline[0] = time.monotonic() + float(a.upgrade_window_s)
+    print(f"[colab-iter] A100 won first! Handing off & starting A100 while polling H100 for {a.upgrade_window_s}s...", flush=True)
+    _do_handoff_once()
+
+    abort_a100 = threading.Event()
+    a100_rc = [1]
+
+    def _run_a100_bg() -> None:
+        try:
+            a100_rc[0] = exec_launch(s_a100, "A100", bundle, spec_path, tok_path, abort_a100)
+        finally:
+            exec_stop(s_a100)
+
+    t_run_a100 = threading.Thread(target=_run_a100_bg, daemon=True)
+    t_run_a100.start()
+
+    upgraded = False
+    while t_run_a100.is_alive():
+        if got_h100.is_set():
+            print("[colab-iter] H100 provisioned within upgrade window! Switching A100 -> H100.", flush=True)
+            abort_a100.set()
+            t_run_a100.join(timeout=60)
+            upgraded = True
+            break
+        time.sleep(0.5)
+
+    stop_h100.set()
+    if upgraded:
+        try:
+            return exec_launch(s_h100, "H100", bundle, spec_path, tok_path, None)
+        finally:
+            exec_stop(s_h100)
+
+    t_run_a100.join()
+    return a100_rc[0]
+
+
 def run_segment(a: argparse.Namespace, bundle: Path, spec_path: Path, tok_path: Path) -> int:
     gpu = allocate(a.session, parse_gpus(a.gpus), a.attempt_timeout, a.rounds, a.retry_sleep)
     if gpu is None:
         return 5
     try:
-        uploads = [(bundle, "/content/mvd_bundle.tar.gz"), (spec_path, "/content/run_spec.json"),
-                   (tok_path, "/tmp/.hf_token"), (HERE / "colab_remote_train.py", "/content/colab_remote_train.py")]
-        check_upload_sizes({str(s): Path(s).stat().st_size for s, _ in uploads})
-        for src, dst in uploads:
-            r = _run([COLAB_EXE, "upload", "-s", a.session, src, dst], timeout=300)
-            if r.returncode != 0:
-                print(f"[colab-iter] upload failed {dst}: {r.stderr[:200]}", flush=True)
-                return 1
-        boot = spec_path.with_name("boot.py")
-        boot.write_text(boot_script_text(), encoding="utf-8", newline="\n")
-        return subprocess.run([str(COLAB_EXE), "exec", "-s", a.session, "--timeout", "0", "-f", str(boot)],
-                              cwd=str(REPO)).returncode
+        return _upload_and_exec(a.session, gpu, bundle, spec_path, tok_path)
     finally:
         stop_session(a.session)
 
@@ -206,17 +509,27 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     ap.add_argument("--input", action="append", default=[], metavar="flag=/content/path")
     ap.add_argument("--set", action="append", default=[], dest="overrides")
     ap.add_argument("--milestones", type=lambda s: [int(x) for x in s.split(",")], default=None)
-    ap.add_argument("--gpus", default="A100,H100")
+    ap.add_argument("--gpus", default="H100,A100")
+    ap.add_argument("--race-h100-a100", action="store_true",
+                    help="Race H100 + A100 in parallel with a 10-min H100 upgrade window")
+    ap.add_argument("--upgrade-window-s", type=int, default=600,
+                    help="Seconds to keep polling H100 after A100 provisions (default 600)")
+    ap.add_argument("--max-colab-sessions", type=int, default=2,
+                    help="Max concurrent Colab sessions allowed across all jobs (default 2)")
+    ap.add_argument("--local-bridge-dir", default=None,
+                    help="Local out_dir to flush to HF latest/ and stop cleanly once Colab provisions")
+    ap.add_argument("--gpu-lock-path", default=str(DEFAULT_GPU_LOCK_TRAINING),
+                    help="Local GPU lock file to unlink after clean local handoff")
     ap.add_argument("--session", default=None)
     ap.add_argument("--segments", type=int, default=6, help="max auto-resume segments after VM loss")
     ap.add_argument("--attempt-timeout", type=int, default=240)
-    ap.add_argument("--rounds", type=int, default=60)
+    ap.add_argument("--rounds", type=int, default=240)
     ap.add_argument("--retry-sleep", type=float, default=5.0)
     ap.add_argument("--allow-dirty", action="store_true")
     ap.add_argument("--prune-loop", action="store_true")
     ap.add_argument("--dry-run", action="store_true")
     a = ap.parse_args(argv)
-    a.session = a.session or a.tag.replace("_", "-")[:40]
+    a.session = a.session or a.tag.replace("_", "-")[:32]
 
     work = Path(os.environ.get("TEMP", "/tmp")) / f"colab-iter-{a.tag}"
     work.mkdir(parents=True, exist_ok=True)
@@ -239,11 +552,15 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         prune = subprocess.Popen([sys.executable, str(HERE / "hf_prune.py"), "--repo", a.repo_id, "--apply", "--loop", "600"])
     tok_path = work / ".hf_token"
     tok_path.write_text(hf_token(), encoding="utf-8")
+    handoff_done = [False]
     try:
         rc = 1
         for seg in range(1, a.segments + 1):
-            print(f"[colab-iter] === segment {seg}/{a.segments} ===", flush=True)
-            rc = run_segment(a, bundle, spec_path, tok_path)
+            print(f"[colab-iter] === segment {seg}/{a.segments} (race={a.race_h100_a100}) ===", flush=True)
+            if a.race_h100_a100:
+                rc = run_race_segment(a, bundle, spec_path, tok_path, handoff_done=handoff_done)
+            else:
+                rc = run_segment(a, bundle, spec_path, tok_path)
             if rc == 0:
                 break
             time.sleep(15)  # next segment auto-resumes from HF latest/

@@ -428,6 +428,109 @@ def test_colab_remote_platform_pick():
     assert colab_remote_train.platform_for_vram(80) == "colab_h100"
     assert colab_remote_train.platform_for_vram(40) == "colab_a100"
     assert colab_remote_train.platform_for_vram(22) == "colab_l4"
+    m0 = colab_remote_train.shard_marker_path(Path("/content/data"), "datasets/iter15_v2a/shards/iter15_shard_00.tar")
+    m1 = colab_remote_train.shard_marker_path(Path("/content/data"), "datasets/iter15_v2a/shards/iter15_shard_01.tar")
+    assert m0 != m1 and m0.name.endswith(".done")
+
+
+def test_colab_parse_sessions_and_local_handoff(tmp_path):
+    out = "[ov-29] gpu-l4-s-abc | Hardware: L4\n[iter16a-s2-a100] gpu-a100-xyz | Hardware: A100\n"
+    assert rci.parse_active_sessions(out) == ["ov-29", "iter16a-s2-a100"]
+    assert rci.parse_active_sessions("No active sessions.\n") == []
+
+    local_dir = tmp_path / "iter16a_s2"
+    local_dir.mkdir()
+    for fname in ("uni_omr_v2_latest.pt", "uni_omr_v2_ema_latest.pt", "train_log.json"):
+        (local_dir / fname).write_bytes(b"ckpt")
+    (local_dir / "TRAINING.pid").write_text("54321 1700000000\n", encoding="utf-8")
+    gpu_lock = tmp_path / "GPU_LOCK_TRAINING"
+    gpu_lock.write_text("54321\n", encoding="utf-8")
+
+    # Failure during upload MUST NOT kill local PID or remove lock
+    killed: list[int] = []
+
+    def fail_upload(p, rp):
+        raise RuntimeError("hf down")
+
+    with pytest.raises(RuntimeError, match="hf down"):
+        rci.handoff_local_to_hf(
+            local_dir=local_dir, tag="iter16a_s2", repo_id="r", token="t",
+            gpu_lock_path=gpu_lock, upload_fn=fail_upload, terminate_fn=killed.append, log=lambda m: None,
+        )
+    assert killed == [] and (local_dir / "TRAINING.pid").exists() and gpu_lock.exists()
+
+    # Successful upload flushes all rolling files, then kills PID and removes markers
+    uploaded: list[str] = []
+    res = rci.handoff_local_to_hf(
+        local_dir=local_dir, tag="iter16a_s2", repo_id="r", token="t",
+        gpu_lock_path=gpu_lock, upload_fn=lambda p, rp: uploaded.append(rp),
+        terminate_fn=killed.append, log=lambda m: None,
+    )
+    assert len(uploaded) == 3
+    assert "checkpoints/iter16a_s2/latest/uni_omr_v2_latest.pt" in uploaded
+    assert res["killed_pid"] == 54321 and killed == [54321]
+    assert res["lock_removed"] is True and not gpu_lock.exists() and not (local_dir / "TRAINING.pid").exists()
+
+
+def test_colab_race_h100_wins_and_a100_upgrades_to_h100(tmp_path):
+    a = SimpleNamespace(
+        session="iter16a-s2", tag="iter16a_s2", repo_id="r", attempt_timeout=10, rounds=2,
+        retry_sleep=0.01, max_colab_sessions=2, upgrade_window_s=5,
+        local_bridge_dir=str(tmp_path), gpu_lock_path=str(tmp_path / "GPU_LOCK"),
+    )
+    b, sp, tk = tmp_path / "b.tar.gz", tmp_path / "s.json", tmp_path / "tok"
+    tk.write_text("tok", encoding="utf-8")
+
+    # Case 1: H100 wins immediately
+    launched, stopped, handoffs = [], [], []
+
+    def poll_h100_wins(gpu, session, att, rnd, slp, mx, stop_ev, alloc_ev, dl_ref, own):
+        if gpu == "H100":
+            alloc_ev.set()
+        else:
+            stop_ev.wait(1.0)
+
+    def launch_ok(session, gpu, bundle, spec_p, tok_p, abort_ev):
+        launched.append((session, gpu))
+        return 0
+
+    hd = [False]
+    rc = rci.run_race_segment(
+        a, b, sp, tk, handoff_done=hd, launch_fn=launch_ok, poll_fn=poll_h100_wins,
+        stop_fn=stopped.append, handoff_fn=lambda: handoffs.append(1),
+    )
+    assert rc == 0 and hd[0] is True and len(handoffs) == 1
+    assert launched == [("iter16a-s2-h100", "H100")]
+    assert "iter16a-s2-h100" in stopped
+
+    # Case 2: A100 wins first, then H100 provisions inside upgrade window -> A100 aborted, H100 runs
+    launched2, stopped2, handoffs2 = [], [], []
+
+    def poll_a100_then_h100(gpu, session, att, rnd, slp, mx, stop_ev, alloc_ev, dl_ref, own):
+        if gpu == "A100":
+            alloc_ev.set()
+        else:
+            time.sleep(0.15)
+            alloc_ev.set()
+
+    def launch_upgrade(session, gpu, bundle, spec_p, tok_p, abort_ev):
+        launched2.append((session, gpu))
+        if gpu == "A100":
+            for _ in range(50):
+                if abort_ev is not None and abort_ev.is_set():
+                    return -99
+                time.sleep(0.02)
+            return 0
+        return 0
+
+    hd2 = [False]
+    rc2 = rci.run_race_segment(
+        a, b, sp, tk, handoff_done=hd2, launch_fn=launch_upgrade, poll_fn=poll_a100_then_h100,
+        stop_fn=stopped2.append, handoff_fn=lambda: handoffs2.append(1),
+    )
+    assert rc2 == 0 and len(handoffs2) == 1
+    assert launched2 == [("iter16a-s2-a100", "A100"), ("iter16a-s2-h100", "H100")]
+    assert "iter16a-s2-a100" in stopped2 and "iter16a-s2-h100" in stopped2
 
 
 # ----------------------------------------------------------------------------- watch_milestones integration
