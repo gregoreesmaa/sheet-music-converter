@@ -338,10 +338,6 @@ def _sdpa(
 
 @dataclass
 class UniOMRv2Config:
-    # Model iteration number: bump on EVERY model change. Stamped into every
-    # checkpoint; --resume refuses cross-iteration continuation (warm-start
-    # across iterations via --init-from instead). Legacy presets leave 0.
-    iteration: int = 0
     d_model: int = 384
     n_heads: int = 8
     n_kv_heads: int = 2
@@ -426,6 +422,12 @@ class UniOMRv2Config:
     use_text_aux_head: bool = False
     text_vocab_size: int = 0
     mode_gate_conf_thresh: float = 0.75
+
+    # Model iteration number: bump on EVERY model change. Stamped into every
+    # checkpoint; --resume refuses cross-iteration continuation (warm-start
+    # across iterations via --init-from instead). Legacy presets leave 0.
+    # Kept LAST so positional construction of older fields never shifts.
+    iteration: int = 0
 
     def __post_init__(self) -> None:
         if self.d_model % self.n_heads != 0:

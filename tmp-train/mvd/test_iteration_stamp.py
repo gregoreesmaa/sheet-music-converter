@@ -115,6 +115,50 @@ class TestIterationStamp(unittest.TestCase):
         )
         self.assertEqual(got, 15)
 
+    def test_iteration_is_last_dataclass_field(self) -> None:
+        # Positional-construction safety: new field appended at the END.
+        import dataclasses
+
+        names = [f.name for f in dataclasses.fields(UniOMRv2Config)]
+        self.assertEqual(names[-1], "iteration")
+        self.assertEqual(names[0], "d_model")
+
+    def test_config_keyword_roundtrip_legacy_dict(self) -> None:
+        # Checkpoint cfg dicts deserialize by keyword; legacy (no iteration) loads as 0.
+        d = asdict(build_v2_config("tiny"))
+        d.pop("iteration")
+        self.assertEqual(UniOMRv2Config(**d).iteration, 0)
+        d["iteration"] = 15
+        self.assertEqual(UniOMRv2Config(**d).iteration, 15)
+
+    def test_preset_mismatch_on_resume_raises(self) -> None:
+        from train_uni_v2 import check_preset_compatible
+
+        with self.assertRaises(RuntimeError):
+            check_preset_compatible(
+                {"preset": "iter16_pro200m"}, "iter16_edge85m", context="--resume"
+            )
+
+    def test_preset_match_or_unstamped_passes(self) -> None:
+        from train_uni_v2 import check_preset_compatible
+
+        self.assertEqual(
+            check_preset_compatible({"preset": "Tiny "}, "tiny", context="--resume"), "tiny"
+        )
+        # legacy checkpoint (no preset) or unspecified current preset: permissive
+        self.assertEqual(check_preset_compatible({"step": 1}, "tiny", context="--resume"), "")
+        self.assertEqual(
+            check_preset_compatible({"preset": "tiny"}, "", context="--resume"), "tiny"
+        )
+
+    def test_preset_mismatch_warm_start_permissive(self) -> None:
+        from train_uni_v2 import check_preset_compatible
+
+        got = check_preset_compatible(
+            {"preset": "iter15_pro200m"}, "iter16_pro200m", context="--init-from", warm_start=True
+        )
+        self.assertEqual(got, "iter15_pro200m")
+
     def test_load_reports_src_iteration(self) -> None:
         student = _make_stamped_tiny(15)
         with tempfile.TemporaryDirectory() as td:

@@ -1560,6 +1560,31 @@ def check_iteration_compatible(
     return got
 
 
+def check_preset_compatible(
+    ckpt: Any,
+    preset: str,
+    *,
+    context: str,
+    warm_start: bool = False,
+) -> str:
+    """Compare the checkpoint's stamped ``preset`` with the current ``--preset``.
+
+    Raises on ``--resume`` (``warm_start=False``) only when BOTH are stamped and
+    differ; warm-starts (``--init-from``) and legacy/unstamped sides stay
+    permissive. Returns the (normalized) stamped checkpoint preset or ``""``.
+    """
+    got = str(ckpt.get("preset", "") or "").strip().lower() if isinstance(ckpt, dict) else ""
+    have = str(preset or "").strip().lower()
+    if got and have and got != have:
+        if not warm_start:
+            raise RuntimeError(
+                f"{context}: preset mismatch (checkpoint={got!r}, current --preset={have!r}). "
+                "Resume with the same --preset, or warm-start with --init-from."
+            )
+        print(f"[UniOMRv2 {context}] cross-preset warm-start: {got} -> {have}", flush=True)
+    return got
+
+
 def atomic_save_checkpoint(path: Path, payload: Dict[str, Any]) -> None:
     """Atomically save a PyTorch checkpoint via ``.tmp`` -> ``os.replace``."""
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -3750,6 +3775,9 @@ def run_train_v2(args: argparse.Namespace) -> Dict[str, Any]:
         except Exception:
             resume_ckpt = torch.load(str(resume_path), map_location="cpu", weights_only=False)
         check_iteration_compatible(resume_ckpt, cfg, context="--resume")
+        check_preset_compatible(
+            resume_ckpt, str(getattr(args, "preset", "") or ""), context="--resume"
+        )
         model.load_state_dict(_extract_state_dict(resume_ckpt), strict=True)
         if isinstance(resume_ckpt, dict) and resume_ckpt.get("warm_start_old_registers") is not None:
             model._warm_start_old_registers = int(resume_ckpt["warm_start_old_registers"])
