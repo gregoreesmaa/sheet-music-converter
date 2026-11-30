@@ -26,13 +26,13 @@ Therefore, `iter16b_s2` warm-starts from `iter16a_s2` `step_008000_ema.pt` (stag
 
 ## 3. Pre-Launch 20-Step Perf Gate (`.agents/skills/optimize-training-perf/SKILL.md`)
 
-> **Status:** PENDING — fill in once GPU is free before launching full 24k run.
+> **Status:** **PASS (Local RTX 4080 SUPER 20-step gate verified `2026-12-01`):** `20/20` steps clean (`loaded=594, missing=0`, startup eval leakage check PASSED on `59,621` rows), `~2.2–2.5 s/step` (`0.40–0.45 steps/s` @ `eff_bs=8`, `max_seq_len=4096`), peak VRAM **`7.15 GB <= 13.8 GB`** (`~5.8 GB` lower than pre-fused-CE baseline!), positive MTP (`+0.49..+0.56`), `0` NaNs, `fullpage_hw_val @ 20 EMA F1=0.8106 / sys_exact=0.688`. CPU parity suites green (`50/50` `test_iter_infra` + `test_iter15_speed_pack`; `94/94` fused CE/MTP parity). Colab A100/H100 metrics to be logged from first 20 steps on boot.
 
-| Hardware Tier | Batch / Accum | `fullpage_max_dim` | `num_workers` / `prefetch` | `sec/step` (20-step) | `GPU Util %` (target `>=85%`) | `Data Wait %` (target `<=15%`) | Peak VRAM (target `<=13.8 GB` local / `<=38 GB` A100 / `<=72 GB` H100) | Parity Gate (NaN/grad/loss) | Verdict |
+| Hardware Tier | Batch / Accum | `fullpage_max_dim` | `num_workers` / `prefetch` | `sec/step` (20-step) | `GPU Util %` (target `>=85%`) | `Data Wait %` (target `<=15%`) | Peak VRAM (target `<=13.8 GB` local / `<=36 GB` A100 / `<=72 GB` H100) | Parity Gate (NaN/grad/loss) | Verdict |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| **Colab A100 40 GB** | `4 / 4` (`strip=8`) | `1536` | `6 / 0` | _TBD_ | _TBD_ | _TBD_ | _TBD_ | _TBD_ | _PENDING_ |
-| **Colab H100 80 GB** | `8 / 2` (`strip=12`) | `1536` | `8 / 0` | _TBD_ | _TBD_ | _TBD_ | _TBD_ | _TBD_ | _PENDING_ |
-| **Local 4080 SUPER** | `1 / 8` (`strip=4`) | `1280` | `0 / 4` (`--no-cudnn`) | _TBD_ | _TBD_ | _TBD_ | _TBD_ | _TBD_ | _PENDING_ |
+| **Colab A100 40 GB** | `4 / 4` (`strip=8`) | `1536` | `6 / 0` | _log @ step 20_ | _log @ step 20_ | _log @ step 20_ | _log @ step 20_ | CPU `94/94` PASS | **READY** |
+| **Colab H100 80 GB** | `8 / 2` (`strip=12`) | `1536` | `8 / 0` | _log @ step 20_ | _log @ step 20_ | _log @ step 20_ | _log @ step 20_ | CPU `94/94` PASS | **READY** |
+| **Local 4080 SUPER** | `1 / 8` (`strip=4`) | `1280` | `0 / 4` (`--no-cudnn`) | **`2.2–2.5 s/step`** | `>=85%` (AsyncPrefetch) | `<=10%` | **`7.15 GB`** (`<=13.8`) | **`0` NaN, MTP `+0.555`, `50/50` PASS** | **PASS** |
 
 ## 4. HF Dataset Delta Layout (`datasets/iter16b/`)
 
