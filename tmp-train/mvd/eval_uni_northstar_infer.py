@@ -14,6 +14,7 @@ import sys
 import time
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Any, Callable, Dict, Mapping, Optional, Sequence
 
 import torch
 
@@ -24,10 +25,87 @@ if str(_THIS_DIR) not in sys.path:
 from PIL import Image
 
 import decode_flags
+import eval_northstar_runner as ns_runner
 import eval_uni_suite31 as E
 import preprocess_dewarp
 import uni_omr
 from dual_verifier import bekern_to_musicxml, find_assembly_serialize_bin
+
+EMPTY_VALID_MUSICXML = ns_runner.EMPTY_VALID_MUSICXML
+
+
+def is_empty_abstention(tokens: Sequence[str]) -> bool:
+    """Return True when decoded tokens contain no musical content (clean abstention).
+
+    Strips special/structural tags (``<bos>``, ``<eos>``, ``<pad>``, ``<sys>``,
+    etc.) and whitespace. Any note, rest, bar-rest, barline, or header token
+    counts as non-empty so rest-only hallucinations are NOT masked as abstention.
+    """
+    for tok in tokens:
+        t = str(tok).strip()
+        if not t:
+            continue
+        if t.startswith("<") and t.endswith(">"):
+            continue
+        return False
+    return True
+
+
+def export_page_musicxml(
+    hyp_toks: Sequence[str],
+    out_xml: Path,
+    *,
+    rust_avail: bool,
+    exporter: Optional[Callable[[Sequence[str]], Optional[str]]] = None,
+) -> str:
+    """Export one page's decoded beKern tokens to MusicXML on disk.
+
+    Clean empty-beKern abstentions write ``EMPTY_VALID_MUSICXML`` (valid
+    MusicXML 3.1 with 0 notes and 0 measures) and return ``"ok-empty-abstain"``
+    so negative-control pages are scored conclusively rather than marked
+    ``missing`` / ``INCONCLUSIVE``.
+    """
+    if is_empty_abstention(hyp_toks):
+        out_xml.write_text(EMPTY_VALID_MUSICXML, encoding="utf-8")
+        return "ok-empty-abstain"
+    fn = exporter if exporter is not None else bekern_to_musicxml
+    xml_text = fn(hyp_toks)
+    if xml_text and xml_text.strip():
+        out_xml.write_text(xml_text, encoding="utf-8")
+        return "ok-rust" if rust_avail else "ok-py-fallback"
+    return "fail"
+
+
+def build_ns_flags_summary(
+    page_flags: Mapping[str, Mapping[str, Any]],
+    *,
+    n_pages: int,
+    n_ok_rust: int,
+    n_ok_empty: int,
+    n_ok_py: int,
+    n_fail: int,
+    max_len: int,
+) -> Dict[str, Any]:
+    """Build ``ns_infer_flags.json`` payload with explicit unreferenced rest-bar note."""
+    summ = decode_flags.summarize_flags(
+        [{"p_" + k: v for k, v in f.items()} for f in page_flags.values()], "p_"
+    )
+    rest_bar_hyp_total = sum(int(f.get("rest_bar_hyp", 0) or 0) for f in page_flags.values())
+    summ.update(
+        {
+            "n_pages": int(n_pages),
+            "rust": int(n_ok_rust),
+            "empty_abstain": int(n_ok_empty),
+            "py_fallback": int(n_ok_py),
+            "fail": int(n_fail),
+            "max_len": int(max_len),
+            # NorthStar has no beKern GT reference; rest_bar_excess == raw rest_bar_hyp.
+            "rest_bar_hyp_total": rest_bar_hyp_total,
+            "rest_bar_excess_unreferenced": True,
+            "pages": dict(page_flags),
+        }
+    )
+    return summ
 
 
 def build_args() -> argparse.Namespace:
@@ -80,7 +158,7 @@ def main() -> int:
         pages = pages[: int(args.limit_pages)]
     pred_dir = Path(args.pred_dir)
     pred_dir.mkdir(parents=True, exist_ok=True)
-    n_ok_rust = n_ok_py = n_fail = 0
+    n_ok_rust = n_ok_empty = n_ok_py = n_fail = 0
     page_flags: dict = {}
     _prev = pred_dir / "ns_infer_flags.json"
     if _prev.is_file():  # resumed run: keep flags of already-decoded pages
@@ -126,39 +204,41 @@ def main() -> int:
             toks, _ = decode_flags.filter_all_rest_systems(toks)
         hyp_toks, _ = E.stitch_uni_tokens(toks)
         # No reference bekern on NorthStar: only no_eos/rest-bar are measurable.
-        page_flags[pid] = decode_flags.decode_flags(hit_eos=hit_eos, hyp_toks=hyp_toks)
-        xml_text = bekern_to_musicxml(hyp_toks)
-        if xml_text and xml_text.strip():
-            out_xml.write_text(xml_text, encoding="utf-8")
-            tag = "ok-rust" if rust_avail else "ok-py-fallback"
-            if rust_avail:
-                n_ok_rust += 1
-            else:
-                n_ok_py += 1
+        pf = decode_flags.decode_flags(hit_eos=hit_eos, hyp_toks=hyp_toks)
+        pf["rest_bar_excess_unreferenced"] = True
+        page_flags[pid] = pf
+        tag = export_page_musicxml(hyp_toks, out_xml, rust_avail=rust_avail)
+        if tag == "ok-rust":
+            n_ok_rust += 1
+        elif tag == "ok-empty-abstain":
+            n_ok_empty += 1
+        elif tag == "ok-py-fallback":
+            n_ok_py += 1
         else:
-            tag = "fail"
             n_fail += 1
         if i % 20 == 0 or i == len(pages):
             print(f"[ns-infer] {i}/{len(pages)} pages decoded ({pid}, {tag})", flush=True)
     dt = time.perf_counter() - t0
-    summ = decode_flags.summarize_flags(
-        [{"p_" + k: v for k, v in f.items()} for f in page_flags.values()], "p_"
-    )
-    summ.update(
-        {"n_pages": len(pages), "rust": n_ok_rust, "py_fallback": n_ok_py, "fail": n_fail,
-         "max_len": int(args.max_len), "pages": page_flags}
+    summ = build_ns_flags_summary(
+        page_flags,
+        n_pages=len(pages),
+        n_ok_rust=n_ok_rust,
+        n_ok_empty=n_ok_empty,
+        n_ok_py=n_ok_py,
+        n_fail=n_fail,
+        max_len=int(args.max_len),
     )
     (pred_dir / "ns_infer_flags.json").write_text(json.dumps(summ, indent=2), encoding="utf-8")
     print(
         f"[ns-infer] decode flags: truncated={summ['truncated_count']} no_eos={summ['no_eos_count']} "
-        f"rest_bar_excess={summ['rest_bar_excess_total']}",
+        f"rest_bar_hyp={summ['rest_bar_hyp_total']} (unreferenced)",
         flush=True,
     )
     if n_ok_py:
         print(f"[ns-infer] WARNING: {n_ok_py} pages used the python fallback exporter", flush=True)
     print(
         f"[ns-infer] DONE {len(pages)} pages in {dt:.1f}s "
-        f"(rust={n_ok_rust}, py-fallback={n_ok_py}, fail={n_fail}) -> {pred_dir}",
+        f"(rust={n_ok_rust}, empty-abstain={n_ok_empty}, py-fallback={n_ok_py}, fail={n_fail}) -> {pred_dir}",
         flush=True,
     )
     return 0 if n_fail == 0 else 2
