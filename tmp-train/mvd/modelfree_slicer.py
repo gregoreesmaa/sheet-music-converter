@@ -3020,7 +3020,7 @@ def save_page_jpeg(
 # 7. Per-Work Worker & Main Orchestrator (with --resume & ProcessPoolExecutor)
 # ---------------------------------------------------------------------------
 
-_CANVAS_NUM_RE = re.compile(r"^(.*_c)(\d+)(.*)$")
+_CANVAS_NUM_RE = re.compile(r"^(.*(?:_c|_p|page_))(\d+)(.*)$")
 _WORKER_TK: Any = None
 _WORKER_XML_CACHE: Optional[IndexedMusicXMLCache] = None
 _WORKER_GUARDS: Optional[List[Tuple[str, fh.EvalLeakageGuard]]] = None
@@ -3094,6 +3094,20 @@ def _process_work_group(
                             "rism_id": rism_id,
                             "reason": f"non_music:{nm_info['reason']}",
                         })
+                        # Skip up to 3 leading cover/title canvases when searching for opening music page
+                        cover_skips = int(row.get("_cover_skips", 0))
+                        m_cands = tuple(row.get("m_start_candidates", (0, 1)))
+                        if 0 in m_cands and cover_skips < 3:
+                            nxt_path = next_canvas_image_path(img_path)
+                            if nxt_path is not None and nxt_path.is_file():
+                                nxt_stem = sanitize_page_stem(rism_id, nxt_path)
+                                if nxt_stem not in local_seen_stems:
+                                    nxt_row = dict(row)
+                                    nxt_row["image_path"] = str(nxt_path)
+                                    nxt_row["_cover_skips"] = cover_skips + 1
+                                    leaked, _ = check_eval_overlap(nxt_row, guards)
+                                    if not leaked:
+                                        cur_row = nxt_row
                         continue
                     vis = detect_staves_and_systems(
                         im, force_single_staff=(work_n_staves == 1)

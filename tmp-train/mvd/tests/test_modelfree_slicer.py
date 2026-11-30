@@ -745,6 +745,8 @@ def test_next_canvas_image_path_and_svg_origin_classes() -> None:
     assert mfs.next_canvas_image_path(Path("/a/rism_100_c01.jpg")) == Path("/a/rism_100_c02.jpg")
     assert mfs.next_canvas_image_path(Path("/a/rism_100_c09.jpg")) == Path("/a/rism_100_c10.jpg")
     assert mfs.next_canvas_image_path(Path("/a/rism_100_c1.png")) == Path("/a/rism_100_c2.png")
+    assert mfs.next_canvas_image_path(Path("/a/work_p001.jpg")) == Path("/a/work_p002.jpg")
+    assert mfs.next_canvas_image_path(Path("/a/page_009.jpg")) == Path("/a/page_010.jpg")
     assert mfs.next_canvas_image_path(Path("/a/rism_100_page1.jpg")) is None
 
     # Multi-token CSS classes, nested <g class="staff">, and non-zero viewBox origin
