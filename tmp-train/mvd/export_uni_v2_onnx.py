@@ -1735,13 +1735,58 @@ def _compress_weights_int8_dequant(
     return compressed
 
 
+_FP16_MAX = 65504.0
+
+
+def _assert_range_fits_fp16(proto) -> int:
+    """Raise if any constant Range bound exceeds the fp16 finite range.
+
+    ``_repair_fp16_range_inputs`` keeps Range bounds in exact fp32 but bridges the
+    Range *output* to fp16 for converted consumers, so a position index above
+    65504 would overflow silently. Dynamic (non-Constant) bounds are not checked.
+    Returns the number of Range nodes with constant bounds that were checked.
+    """
+    import numpy as np
+    from onnx import numpy_helper
+
+    consts = {}
+    for n in proto.graph.node:
+        if n.op_type == "Constant" and n.output:
+            for a in n.attribute:
+                if a.name == "value" and a.HasField("t"):
+                    consts[n.output[0]] = numpy_helper.to_array(a.t)
+    for init in proto.graph.initializer:
+        consts.setdefault(init.name, numpy_helper.to_array(init))
+    checked = 0
+    for n in proto.graph.node:
+        if n.op_type != "Range" or len(n.input) != 3:
+            continue
+        for inp in n.input[:2]:
+            v = consts.get(inp)
+            if v is None:
+                continue
+            checked += 1
+            if v.size and float(np.max(np.abs(v.astype(np.float64)))) > _FP16_MAX:
+                raise ValueError(
+                    f"Range bound {inp!r}={v.tolist()} exceeds fp16 max {_FP16_MAX:g} "
+                    f"(65504): fp16 consumers of {n.output[0]!r} would overflow"
+                )
+    return checked
+
+
 def _convert_fp16_mixed(fp32_path: Path, out_path: Path) -> bool:
-    """Convert FP32 model to mixed FP16 while keeping norms/softmax/router in FP32."""
+    """Convert FP32 model to mixed FP16 while keeping norms/softmax/router in FP32.
+
+    Never silent: on any failure the reason is logged to stderr and ``False`` is
+    returned (callers then fall back to the fp32 graph and record it in the
+    manifest). On success the written file is ``onnx.checker`` + ORT-load validated.
+    """
     try:
         from onnxconverter_common import float16
         import onnx
 
         proto = onnx.load(str(fp32_path))
+        _assert_range_fits_fp16(proto)
         fp16_proto = float16.convert_float_to_float16(
             proto,
             keep_io_types=True,
@@ -1762,8 +1807,24 @@ def _convert_fp16_mixed(fp32_path: Path, out_path: Path) -> bool:
         _repair_fp16_range_inputs(fp16_proto, proto)
         _repair_fp16_types(fp16_proto, proto)
         onnx.save(fp16_proto, str(out_path))
+        onnx.checker.check_model(str(out_path))
+        import onnxruntime as ort
+
+        so = ort.SessionOptions()
+        so.log_severity_level = 3
+        ort.InferenceSession(str(out_path), sess_options=so, providers=["CPUExecutionProvider"])
         return True
-    except Exception:
+    except Exception as exc:  # noqa: BLE001 - logged, caller falls back to fp32
+        import sys
+        import traceback
+
+        print(
+            f"[export] WARNING: fp16 conversion failed for {fp32_path} "
+            f"({type(exc).__name__}: {exc}); falling back to fp32",
+            file=sys.stderr,
+            flush=True,
+        )
+        traceback.print_exc(file=sys.stderr)
         return False
 
 

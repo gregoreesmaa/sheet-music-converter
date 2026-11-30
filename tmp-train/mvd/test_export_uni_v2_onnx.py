@@ -1209,6 +1209,27 @@ class TestExportUniV2ONNXDiffCoord(unittest.TestCase):
         print(f"[parity-dck:npu] step0={da:.2e} step2={db:.2e} step3={dc:.2e} mtp={dm:.2e}", flush=True)
 
 
+def _perturb_gate_params(model: torch.nn.Module, seed: int) -> int:
+    """Make mode-gate FiLM / low-rank Q / head-temp NON-identity.
+
+    At init ``mode_gate.weight``, ``film_gamma/beta``, ``q_up.weight`` are zero and
+    ``head_temp`` is one, so the lowered gate/temperature are identity ops and a
+    lowering bug would pass parity vacuously. Returns the number of tensors touched.
+    """
+    g = torch.Generator().manual_seed(int(seed))
+    n = 0
+    with torch.no_grad():
+        for name, prm in model.named_parameters():
+            if name.endswith(("mode_gate.weight", "film_gamma", "film_beta", "q_up.weight")):
+                prm.copy_(torch.randn(prm.shape, generator=g) * 0.5)
+                n += 1
+        for name, buf in model.named_buffers():
+            if name.endswith("head_temp"):
+                buf.copy_(0.6 + 1.0 * torch.rand(buf.shape, generator=g))
+                n += 1
+    return n
+
+
 def build_tiny_modegate_headtemp_test_model(seed: int = 8901) -> Tuple[uni_omr_v2.UniOMRv2Net, uni_omr_v2.UniOMRv2Config]:
     """Deterministic tiny UniOMRv2Net with mode-gate + per-head temperature only.
 
@@ -1244,6 +1265,7 @@ def build_tiny_modegate_headtemp_test_model(seed: int = 8901) -> Tuple[uni_omr_v
         use_quantvla_head_temp=True,
     )
     model = uni_omr_v2.UniOMRv2Net(cfg).eval()
+    assert _perturb_gate_params(model, seed + 1) > 0
     return model, cfg
 
 
@@ -1292,6 +1314,7 @@ def build_tiny_flagship_test_model(seed: int = 8912) -> Tuple[uni_omr_v2.UniOMRv
         use_quantvla_head_temp=True,
     )
     model = uni_omr_v2.UniOMRv2Net(cfg).eval()
+    assert _perturb_gate_params(model, seed + 1) > 0
     return model, cfg
 
 
@@ -1393,6 +1416,19 @@ class TestExportUniV2ONNXModeGateHeadTemp(unittest.TestCase):
         self.assertLess(d_l1, 1e-3, f"{target} mght T=4 logits diff={d_l1}")
         self.assertLess(d_m1, 1e-3, f"{target} mght T=4 mtp diff={d_m1}")
         print(f"[parity-mght:{target}] T1={d_l0:.2e} T4={d_l1:.2e}", flush=True)
+
+    def test_mght_00_gate_and_temp_are_non_identity(self) -> None:
+        """Guard against vacuous parity: gate/FiLM/q_up/head_temp must be perturbed."""
+        sd = self.model.state_dict()
+        gate_w = [v for k, v in sd.items() if k.endswith("mode_gate.weight")]
+        q_up = [v for k, v in sd.items() if k.endswith("q_up.weight")]
+        film = [v for k, v in sd.items() if k.endswith(("film_gamma", "film_beta"))]
+        temps = [v for k, v in sd.items() if k.endswith("head_temp")]
+        for group in (gate_w, q_up, film):
+            self.assertTrue(group)
+            self.assertTrue(all(float(v.abs().max()) > 1e-3 for v in group))
+        self.assertTrue(temps)
+        self.assertTrue(all(float((v - 1.0).abs().max()) > 1e-2 for v in temps))
 
     def test_mght_01_decoder_parity(self) -> None:
         self._run_target("webgpu", [torch.tensor([[uni_omr_v2.BOS_ID]]),

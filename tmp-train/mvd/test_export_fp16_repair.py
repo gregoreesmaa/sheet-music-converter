@@ -80,6 +80,61 @@ class TestFp16Repair(unittest.TestCase):
                 self.assertFalse(bool(np.isnan(b).any()), "NaN in fp16 output")
                 np.testing.assert_allclose(b, a, atol=atol)
 
+    def test_convert_failure_is_logged_not_silent(self):
+        """A failing conversion returns False AND logs the reason (no silent fallback)."""
+        import contextlib
+        import io
+
+        with tempfile.TemporaryDirectory() as td:
+            bad = Path(td) / "missing.onnx"
+            buf = io.StringIO()
+            with contextlib.redirect_stderr(buf):
+                ok = exp._convert_fp16_mixed(bad, Path(td) / "o.onnx")
+            self.assertFalse(ok)
+            self.assertIn("fp16 conversion failed", buf.getvalue())
+            self.assertIn("missing.onnx", buf.getvalue())
+
+    def test_range_bound_beyond_fp16_range_rejected(self):
+        """Range limit > 65504 would silently overflow in fp16 consumers: refuse."""
+        import contextlib
+        import io
+
+        r = helper.make_tensor_value_info("r", TensorProto.FLOAT, [None])
+        cn = lambda name, v: helper.make_node(
+            "Constant", [], [name],
+            value=helper.make_tensor(name + "_t", TensorProto.FLOAT, [], [v]),
+        )
+        rg = helper.make_node("Range", ["rs", "re", "rd"], ["r"])
+        g = helper.make_graph(
+            [cn("rs", 0.0), cn("re", 70000.0), cn("rd", 1.0), rg], "t", [], [r])
+        m = helper.make_model(g, opset_imports=[helper.make_opsetid("", 17)])
+        m.ir_version = 9
+        with tempfile.TemporaryDirectory() as td:
+            fp32 = Path(td) / "m_fp32.onnx"
+            out = Path(td) / "m_fp16.onnx"
+            onnx.save(m, str(fp32))
+            buf = io.StringIO()
+            with contextlib.redirect_stderr(buf):
+                ok = exp._convert_fp16_mixed(fp32, out)
+            self.assertFalse(ok)
+            self.assertIn("65504", buf.getvalue())
+
+    def test_convert_validates_output_loads_in_ort(self):
+        """Successful conversion leaves a checker-valid, ORT-loadable file."""
+        x = helper.make_tensor_value_info("x", TensorProto.FLOAT, [2, 4])
+        z = helper.make_tensor_value_info("z", TensorProto.FLOAT, [2, 4])
+        mu = helper.make_node("Mul", ["x", "x"], ["z"])
+        g = helper.make_graph([mu], "t", [x], [z])
+        m = helper.make_model(g, opset_imports=[helper.make_opsetid("", 17)])
+        m.ir_version = 9
+        with tempfile.TemporaryDirectory() as td:
+            fp32 = Path(td) / "m_fp32.onnx"
+            out = Path(td) / "m_fp16.onnx"
+            onnx.save(m, str(fp32))
+            self.assertTrue(exp._convert_fp16_mixed(fp32, out))
+            onnx.checker.check_model(str(out))
+            _sess(out)
+
     def test_cast_bool_mask_mul(self):
         """Cast(bool->FLOAT) mask feeding Mul must load and stay exact."""
         x = helper.make_tensor_value_info("x", TensorProto.FLOAT, [2, 4])
