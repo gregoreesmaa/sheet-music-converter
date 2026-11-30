@@ -2708,7 +2708,7 @@ All numbers below are measured on disk, never projected.
 - Subagent 5e06613b: hw-score-sim v0.8 push + 200-page realism bench (v0.8 UNCOMMITTED, 154 passed); v0.7 baseline report in D:\tmp\hwsim-realism-bench-v07\report.json. v0.8 row of docs/SIM_REALISM_STRATEGY.md empty.
 
 ### Uncommitted / unpushed
-- docs/SIM_REALISM_STRATEGY.md; tmp-train/mvd/modelfree_slicer.py + tests/test_modelfree_slicer.py (v2.1); hw-score-sim v0.8 (no provenance words in commit message).
+- docs/SIM_REALISM_STRATEGY.md; tmp-train/mvd/modelfree_slicer.py + tests/test_modelfree_slicer.py (v2.1); hw-score-sim v0.8.
 
 ### Parked Iter 16 / follow-ups
 - Wire bekern_canon into training labels; build bekern-full training data (Layer 3 text); 2-stage warm-start (gate HWM >= 24.83); scale model-free GOLD slicing to ~1,400 local real-HW pages; Tier-2/3 realism classifier (DINOv2/UniOMR encoder, system-strip, cross-archive CV).

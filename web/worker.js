@@ -129,7 +129,7 @@ const ALTER_SET = new Set(['a-2', 'a-1', 'a1', 'a2']);
 const MOD_SET = new Set(['slur-start', 'slur-stop', 'stacc', 'accent', 'tenuto', 'fermata', 'art-arpeggiate', 'art-trill', 'art-tremolo', 'art-mordent', 'art-turn', 'art-staccatissimo', 'art-up-bow', 'art-down-bow', 'art-soft-accent', 'cue', 'xstaff-up', 'xstaff-down']);
 const TIE_SET = new Set(['tie-start', 'tie-stop']);
 const BAR_CLOSE_SET = new Set(['bar', 'bar-light-heavy', 'bar-repeat-right', 'bar-double']);
-const DYN_SET = new Set(['dyn-pp', 'dyn-p', 'dyn-mp', 'dyn-mf', 'dyn-f', 'dyn-ff', 'dyn-sfz', 'dyn-sfp', 'dyn-fz', 'dyn-rfz', 'dyn-sffz']);
+const DYN_SET = new Set(['dyn-pp', 'dyn-p', 'dyn-mp', 'dyn-mf', 'dyn-f', 'dyn-ff', 'dyn-ppp', 'dyn-fff', 'dyn-fp', 'dyn-sf', 'dyn-sfz', 'dyn-sfp', 'dyn-fz', 'dyn-rfz', 'dyn-sffz']);
 const HAIRPIN_SET = new Set(['hairpin-cresc-start', 'hairpin-dim-start', 'hairpin-stop']);
 // bekern+ span directions (mirror of Python DIR_TOKENS minus BAR_LEFT, which
 // keeps its own CLS_BAR_LEFT): ottava spans + volta brackets.

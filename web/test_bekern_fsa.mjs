@@ -721,13 +721,13 @@ WebAssembly.instantiateStreaming = origInstantiateStreaming;
     return arr;
   };
   const NEW_CONTENT_TOKENS = [
-    'dyn-sfp', 'dyn-fz', 'dyn-rfz', 'dyn-sffz',
+    'dyn-sfp', 'dyn-fz', 'dyn-rfz', 'dyn-sffz', 'dyn-ppp', 'dyn-fff', 'dyn-fp', 'dyn-sf',
     'art-arpeggiate', 'art-trill', 'art-tremolo', 'art-mordent', 'art-turn',
     'art-staccatissimo', 'art-up-bow', 'art-down-bow', 'art-soft-accent',
     'ottava-8va', 'ottava-8vb', 'ottava-stop', 'volta-1', 'volta-2',
     'tup-open', 'tup-close', '<staff>', 'cue', 'xstaff-up', 'xstaff-down',
   ];
-  assert.equal(NEW_CONTENT_TOKENS.length, 24);
+  assert.equal(NEW_CONTENT_TOKENS.length, 28);
 
   // 1. Every new content token classifies to a non-zero FSA class
   {
@@ -735,7 +735,7 @@ WebAssembly.instantiateStreaming = origInstantiateStreaming;
     for (const tok of NEW_CONTENT_TOKENS) {
       assert.notEqual(fsa.tokenClass[t2id[tok]], 0, `${tok} must classify non-zero`);
     }
-    console.log('[PASS] (v265-a) all 24 bekern+ extension tokens classify non-zero');
+    console.log('[PASS] (v265-a) all 28 bekern+ extension tokens classify non-zero');
   }
 
   // 2. Boundary families are selectable in BODY; tail modifiers after a note

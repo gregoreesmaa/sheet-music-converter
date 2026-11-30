@@ -32,3 +32,19 @@ data-gen/score-corpus/suite31/clean/
 data-gen/score-corpus/suite31/photo/
 web/certs/
 web/client_logs.jsonl
+
+# Large regenerable corpora & binary blobs (excluded from GitHub)
+data-gen/score-corpus/**/*.png
+data-gen/score-corpus/**/*.jpg
+data-gen/score-corpus/**/*.jpeg
+data-gen/score-corpus/**/*.mscz
+data-gen/score-corpus/**/*.musicxml
+tmp-train/hw_base/
+tmp-train/hw_layout/
+tmp-train/det-data/
+tmp-train/row-retrain/*.onnx
+tmp-train/row-retrain/*.pt
+tmp-train/big500-90-10/
+tmp-train/hw-90-10/
+*.npz
+*.parquet
