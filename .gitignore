@@ -6,6 +6,7 @@
 *.onnx
 *.tmp
 *.lock
+**/.hf-cache/
 data-gen/score-corpus/big500/
 data-gen/score-corpus/big500-renders/
 data-gen/score-corpus/big500-degraded10/
