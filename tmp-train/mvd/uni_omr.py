@@ -1576,8 +1576,11 @@ class UniOMRNet(nn.Module):
                 or tok.startswith("key")
                 or tok.startswith("time-")
                 or tok == SYS_TOKEN
+                or tok == "<staff>"
+                or tok.startswith("voice-")
                 or tok == "grace"
-                or tok.startswith("bar")
+                or tok == "bar"
+                or (tok.startswith("bar-") and tok != "bar-rest")
             ):
                 tok_w[tid] = w_val
             elif (

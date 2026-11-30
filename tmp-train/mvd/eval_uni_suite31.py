@@ -786,28 +786,51 @@ def _estimate_visual_sys_count(images: torch.Tensor) -> List[float]:
     return out
 
 
+def _extract_sys_count_pred(
+    aux_enc: Optional[Dict[str, Any]],
+    batch_size: int,
+) -> Optional[List[float]]:
+    """Extract per-item ``sys_count_pred`` floats from ``aux_enc`` if present."""
+    if not isinstance(aux_enc, dict) or aux_enc.get("sys_count_pred") is None:
+        return None
+    pred = aux_enc["sys_count_pred"]
+    if isinstance(pred, torch.Tensor):
+        flat = pred.detach().float().reshape(-1).cpu().tolist()
+        if len(flat) == batch_size:
+            return [float(v) for v in flat]
+        return None
+    if isinstance(pred, (int, float)):
+        return [float(pred)] * batch_size
+    return None
+
+
+def _resolve_expected_sys_counts_with_source(
+    images: torch.Tensor,
+    aux_enc: Optional[Dict[str, Any]],
+    expected_sys_count: Optional[Union[float, Sequence[float]]] = None,
+) -> Tuple[List[float], bool]:
+    """Resolve ``(expected_sys_counts, from_sys_count_pred)`` per batch item."""
+    B = int(images.shape[0])
+    if expected_sys_count is not None:
+        if isinstance(expected_sys_count, (int, float)):
+            return [float(expected_sys_count)] * B, False
+        vals = [float(v) for v in expected_sys_count]
+        if len(vals) == B:
+            return vals, False
+    preds = _extract_sys_count_pred(aux_enc, B)
+    if preds is not None:
+        return preds, True
+    return _estimate_visual_sys_count(images), False
+
+
 def _resolve_expected_sys_counts(
     images: torch.Tensor,
     aux_enc: Optional[Dict[str, Any]],
     expected_sys_count: Optional[Union[float, Sequence[float]]] = None,
 ) -> List[float]:
     """Resolve per-item expected system count from override, ``sys_count_pred``, or visual projection."""
-    B = int(images.shape[0])
-    if expected_sys_count is not None:
-        if isinstance(expected_sys_count, (int, float)):
-            return [float(expected_sys_count)] * B
-        vals = [float(v) for v in expected_sys_count]
-        if len(vals) == B:
-            return vals
-    if isinstance(aux_enc, dict) and aux_enc.get("sys_count_pred") is not None:
-        pred = aux_enc["sys_count_pred"]
-        if isinstance(pred, torch.Tensor):
-            flat = pred.detach().float().reshape(-1).cpu().tolist()
-            if len(flat) == B:
-                return [float(v) for v in flat]
-        elif isinstance(pred, (int, float)):
-            return [float(pred)] * B
-    return _estimate_visual_sys_count(images)
+    counts, _ = _resolve_expected_sys_counts_with_source(images, aux_enc, expected_sys_count)
+    return counts
 
 
 def _apply_decode_guard_logits(
@@ -816,11 +839,14 @@ def _apply_decode_guard_logits(
     *,
     eos_id: int,
     rest_ids: Sequence[int],
+    bar_rest_id: Optional[int] = None,
 ) -> torch.Tensor:
     """Apply active decode-guard penalties to a 1D ``(V,)`` logit vector (no-op when inactive)."""
     if guard_state is None:
         return logits_1d
-    penalties = guard_state.logit_penalties(eos_id=eos_id, rest_ids=rest_ids)
+    penalties = guard_state.logit_penalties(
+        eos_id=eos_id, rest_ids=rest_ids, bar_rest_id=bar_rest_id
+    )
     if not penalties:
         return logits_1d
     adj = logits_1d.clone()
@@ -840,9 +866,10 @@ def _build_decode_guard_cfg(args: Any) -> Optional[_dflags.DecodeGuardConfig]:
         suppress_early_eos=suppress_eos,
         eos_penalty=float(getattr(args, "eos_penalty", 8.0)),
         eos_min_sys_gap=int(getattr(args, "eos_min_sys_gap", 2)),
-        eos_min_tokens_per_sys=int(getattr(args, "eos_min_tokens_per_sys", 28)),
+        eos_min_tokens_per_sys=int(getattr(args, "eos_min_tokens_per_sys", 180)),
         all_rest_gate=all_rest,
         all_rest_max_bars=int(getattr(args, "all_rest_max_bars", 3)),
+        max_consec_rest_bars=int(getattr(args, "max_consec_rest_bars", 4)),
         all_rest_penalty=float(getattr(args, "all_rest_penalty", 10.0)),
     )
 
@@ -863,10 +890,14 @@ def generate_constrained(
     Resets ``PrefixState`` cleanly whenever ``SYS_ID`` (``<sys>``) is emitted,
     and falls back safely to unconstrained argmax if a mask ever empties.
     """
+    has_sys_head = getattr(model, "sys_count_head", None) is not None
     need_aux = bool(
-        decode_guard_cfg is not None
-        and decode_guard_cfg.suppress_early_eos
-        and expected_sys_count is None
+        has_sys_head
+        or (
+            decode_guard_cfg is not None
+            and decode_guard_cfg.suppress_early_eos
+            and expected_sys_count is None
+        )
     )
     mem, aux_enc, router_info = model.encode_image(
         images,
@@ -875,6 +906,9 @@ def generate_constrained(
     )
     coord_feat = router_info.get("coord_feat")
     B = int(images.shape[0])
+    sys_preds = _extract_sys_count_pred(aux_enc, B)
+    if sys_preds is not None:
+        router_info["sys_count_pred"] = sys_preds[0] if B == 1 else sys_preds
     device = images.device
     vocab_size = int(model.cfg.vocab_size)
     pad_id, bos_id, eos_id, _, tok_to_id, id_to_tok = _vocab_spec(vocab_size)
@@ -882,13 +916,19 @@ def generate_constrained(
     guards: Optional[List[_dflags.DecodeGuardState]] = None
     rest_ids: Tuple[int, ...] = ()
     if decode_guard_cfg is not None and decode_guard_cfg.active:
-        exp_counts = (
-            _resolve_expected_sys_counts(images, aux_enc, expected_sys_count)
-            if decode_guard_cfg.suppress_early_eos
-            else [None] * B
-        )
+        if decode_guard_cfg.suppress_early_eos:
+            exp_counts, from_sys_pred = _resolve_expected_sys_counts_with_source(
+                images, aux_enc, expected_sys_count
+            )
+        else:
+            exp_counts, from_sys_pred = [None] * B, False
         guards = [
-            _dflags.DecodeGuardState(decode_guard_cfg, expected_sys_count=exp_counts[b])
+            _dflags.DecodeGuardState(
+                decode_guard_cfg,
+                expected_sys_count=exp_counts[b],
+                expected_from_sys_count_pred=from_sys_pred,
+                max_len=max_len,
+            )
             for b in range(B)
         ]
         rest_ids = _rest_token_ids(tok_to_id)
@@ -1027,10 +1067,14 @@ def generate_conf_gated_ilms(
             f"generate_conf_gated_ilms expects batch size 1, got shape {tuple(images.shape)}"
         )
 
+    has_sys_head = getattr(model, "sys_count_head", None) is not None
     need_aux = bool(
-        decode_guard_cfg is not None
-        and decode_guard_cfg.suppress_early_eos
-        and expected_sys_count is None
+        has_sys_head
+        or (
+            decode_guard_cfg is not None
+            and decode_guard_cfg.suppress_early_eos
+            and expected_sys_count is None
+        )
     )
     mem_orig, aux_enc, router_info = model.encode_image(
         images,
@@ -1038,6 +1082,9 @@ def generate_conf_gated_ilms(
         return_aux=need_aux,
     )
     coord_feat = router_info.get("coord_feat")
+    sys_preds = _extract_sys_count_pred(aux_enc, 1)
+    if sys_preds is not None:
+        router_info["sys_count_pred"] = sys_preds[0]
     mem_blank_val: Optional[Any] = mem_blank
     blank_coord_feat: Optional[torch.Tensor] = None
     if isinstance(mem_blank, tuple) and len(mem_blank) == 2:
@@ -1054,12 +1101,19 @@ def generate_conf_gated_ilms(
     guard_state: Optional[_dflags.DecodeGuardState] = None
     rest_ids: Tuple[int, ...] = ()
     if decode_guard_cfg is not None and decode_guard_cfg.active:
-        exp_c = (
-            _resolve_expected_sys_counts(images, aux_enc, expected_sys_count)[0]
-            if decode_guard_cfg.suppress_early_eos
-            else None
+        if decode_guard_cfg.suppress_early_eos:
+            exp_list, from_sys_pred = _resolve_expected_sys_counts_with_source(
+                images, aux_enc, expected_sys_count
+            )
+            exp_c = exp_list[0]
+        else:
+            exp_c, from_sys_pred = None, False
+        guard_state = _dflags.DecodeGuardState(
+            decode_guard_cfg,
+            expected_sys_count=exp_c,
+            expected_from_sys_count_pred=from_sys_pred,
+            max_len=max_len,
         )
-        guard_state = _dflags.DecodeGuardState(decode_guard_cfg, expected_sys_count=exp_c)
         rest_ids = _rest_token_ids(tok_to_id)
 
     out_ids: List[int] = [bos_id]
@@ -1286,10 +1340,14 @@ def generate_mtp_spec(
         }
         return (seq, stats) if return_stats else seq
 
+    has_sys_head = getattr(model, "sys_count_head", None) is not None
     need_aux = bool(
-        decode_guard_cfg is not None
-        and decode_guard_cfg.suppress_early_eos
-        and expected_sys_count is None
+        has_sys_head
+        or (
+            decode_guard_cfg is not None
+            and decode_guard_cfg.suppress_early_eos
+            and expected_sys_count is None
+        )
     )
     mem, aux_enc, router_info = model.encode_image(
         images,
@@ -1297,18 +1355,27 @@ def generate_mtp_spec(
         return_aux=need_aux,
     )
     coord_feat = router_info.get("coord_feat")
+    sys_preds = _extract_sys_count_pred(aux_enc, B)
+    if sys_preds is not None:
+        router_info["sys_count_pred"] = sys_preds[0] if B == 1 else sys_preds
     n_mtp = len(model.mtp_heads)
 
     guards: Optional[List[_dflags.DecodeGuardState]] = None
     rest_ids: Tuple[int, ...] = ()
     if decode_guard_cfg is not None and decode_guard_cfg.active:
-        exp_counts = (
-            _resolve_expected_sys_counts(images, aux_enc, expected_sys_count)
-            if decode_guard_cfg.suppress_early_eos
-            else [None] * B
-        )
+        if decode_guard_cfg.suppress_early_eos:
+            exp_counts, from_sys_pred = _resolve_expected_sys_counts_with_source(
+                images, aux_enc, expected_sys_count
+            )
+        else:
+            exp_counts, from_sys_pred = [None] * B, False
         guards = [
-            _dflags.DecodeGuardState(decode_guard_cfg, expected_sys_count=exp_counts[b])
+            _dflags.DecodeGuardState(
+                decode_guard_cfg,
+                expected_sys_count=exp_counts[b],
+                expected_from_sys_count_pred=from_sys_pred,
+                max_len=max_len,
+            )
             for b in range(B)
         ]
         rest_ids = _rest_token_ids(tok_to_id)
@@ -1730,10 +1797,14 @@ def generate_beam(
     if beam_size < 1:
         raise ValueError(f"beam_size must be >= 1, got {beam_size}")
 
+    has_sys_head = getattr(model, "sys_count_head", None) is not None
     need_aux = bool(
-        decode_guard_cfg is not None
-        and decode_guard_cfg.suppress_early_eos
-        and expected_sys_count is None
+        has_sys_head
+        or (
+            decode_guard_cfg is not None
+            and decode_guard_cfg.suppress_early_eos
+            and expected_sys_count is None
+        )
     )
     mem, aux_enc, router_info = model.encode_image(
         images,
@@ -1742,14 +1813,18 @@ def generate_beam(
     )
     coord_feat = router_info.get("coord_feat")
     B = int(images.shape[0])
+    sys_preds = _extract_sys_count_pred(aux_enc, B)
+    if sys_preds is not None:
+        router_info["sys_count_pred"] = sys_preds[0] if B == 1 else sys_preds
     device = images.device
     vocab_size = int(model.cfg.vocab_size)
     pad_id, bos_id, eos_id, _, tok_to_id, id_to_tok = _vocab_spec(vocab_size)
-    exp_counts = (
-        _resolve_expected_sys_counts(images, aux_enc, expected_sys_count)
-        if (decode_guard_cfg is not None and decode_guard_cfg.suppress_early_eos)
-        else [None] * B
-    )
+    if decode_guard_cfg is not None and decode_guard_cfg.suppress_early_eos:
+        exp_counts, from_sys_pred = _resolve_expected_sys_counts_with_source(
+            images, aux_enc, expected_sys_count
+        )
+    else:
+        exp_counts, from_sys_pred = [None] * B, False
     rest_ids = (
         _rest_token_ids(tok_to_id)
         if (decode_guard_cfg is not None and decode_guard_cfg.active)
@@ -1798,7 +1873,12 @@ def generate_beam(
             else None
         )
         init_guard = (
-            _dflags.DecodeGuardState(decode_guard_cfg, expected_sys_count=exp_counts[b])
+            _dflags.DecodeGuardState(
+                decode_guard_cfg,
+                expected_sys_count=exp_counts[b],
+                expected_from_sys_count_pred=from_sys_pred,
+                max_len=max_len,
+            )
             if (decode_guard_cfg is not None and decode_guard_cfg.active)
             else None
         )
@@ -2612,6 +2692,7 @@ def _decode_single_view(
     ilms_alpha: float = 0.0,
     ilms_conf_thr: float = 0.85,
     mem_blank: Optional[Any] = None,
+    aux_out: Optional[Dict[str, Any]] = None,
 ) -> Tuple[torch.Tensor, Optional[Dict[str, Any]], float, Optional[float]]:
     """Decode one ``(1, 3, H, W)`` image tensor using the configured decoder mode."""
     pad_id, _, _, _, _, _ = _vocab_spec(int(cfg.vocab_size))
@@ -2619,6 +2700,7 @@ def _decode_single_view(
     t0 = time.perf_counter()
     mtp_stats: Optional[Dict[str, Any]] = None
     mean_lp: Optional[float] = None
+    router_info_out: Optional[Dict[str, Any]] = None
     with torch.no_grad():
         ctx = (
             torch.autocast(device_type="cuda", dtype=torch.bfloat16)
@@ -2627,7 +2709,7 @@ def _decode_single_view(
         )
         with ctx:
             if beam_size > 1:
-                seq = generate_beam(
+                seq, router_info_out = generate_beam(
                     model,
                     img_t,
                     max_len=args.max_len,
@@ -2635,6 +2717,7 @@ def _decode_single_view(
                     length_penalty=beam_length_penalty,
                     use_grammar=args.use_grammar,
                     strict_grammar=args.strict_grammar,
+                    return_info=True,
                     decode_guard_cfg=decode_guard_cfg,
                 )
             elif float(ilms_alpha) > 0.0 and mem_blank is not None:
@@ -2664,27 +2747,35 @@ def _decode_single_view(
                     measure_beam_lp=measure_beam_lp,
                     decode_guard_cfg=decode_guard_cfg,
                 )
+                if isinstance(mtp_stats, dict):
+                    router_info_out = mtp_stats.get("router_info")
             elif args.use_grammar:
-                seq = generate_constrained(
+                seq, router_info_out = generate_constrained(
                     model,
                     img_t,
                     max_len=args.max_len,
                     strict=args.strict_grammar,
+                    return_info=True,
                     decode_guard_cfg=decode_guard_cfg,
                 )
             elif int(cfg.vocab_size) != uni_omr.VOCAB_SIZE or decode_guard_cfg is not None:
-                seq = generate_mtp_spec(
+                seq, _st = generate_mtp_spec(
                     model,
                     img_t,
                     max_len=args.max_len,
                     use_grammar=False,
-                    return_stats=False,
+                    return_stats=True,
                     decode_guard_cfg=decode_guard_cfg,
                 )
+                if isinstance(_st, dict):
+                    router_info_out = _st.get("router_info")
             else:
                 seq = model.generate(img_t, max_len=args.max_len)
             if compute_logprob:
                 mean_lp = compute_sequence_mean_logprob(model, img_t, seq, pad_id=pad_id)
+    if aux_out is not None and isinstance(router_info_out, dict):
+        if router_info_out.get("sys_count_pred") is not None:
+            aux_out["sys_count_pred"] = float(router_info_out["sys_count_pred"])
     if device.type == "cuda":
         torch.cuda.synchronize()
     elapsed = max(1e-6, time.perf_counter() - t0)
@@ -2853,6 +2944,7 @@ def evaluate_suite31(args: argparse.Namespace) -> Dict[str, Any]:
                 tta_selected_scale: Optional[int] = None
                 tta_views_summary: Optional[List[Dict[str, Any]]] = None
                 pre_meta: Dict[str, Any] = {}
+                decode_aux_out: Dict[str, Any] = {}
 
                 with Image.open(img_path) as raw_im:
                     work_rgb = raw_im.convert("RGB")
@@ -2892,6 +2984,7 @@ def evaluate_suite31(args: argparse.Namespace) -> Dict[str, Any]:
                                 ilms_alpha=ilms_alpha,
                                 ilms_conf_thr=ilms_conf_thr,
                                 mem_blank=mem_blank_cached,
+                                aux_out=decode_aux_out,
                             )
                         finally:
                             ttt_session.restore()
@@ -2913,6 +3006,7 @@ def evaluate_suite31(args: argparse.Namespace) -> Dict[str, Any]:
                             ilms_alpha=ilms_alpha,
                             ilms_conf_thr=ilms_conf_thr,
                             mem_blank=mem_blank_cached,
+                            aux_out=decode_aux_out,
                         )
                     if ttt_page_stats is not None:
                         pre_meta["ttt_steps"] = ttt_page_stats["steps"]
@@ -2944,6 +3038,7 @@ def evaluate_suite31(args: argparse.Namespace) -> Dict[str, Any]:
                     for scale_dim in tta_scales:
                         pil_im = uni_omr._resize_fullpage_pil(work_rgb, scale_dim)
                         img_t = uni_omr._pil_to_chw_tensor(pil_im).unsqueeze(0).to(device)
+                        v_aux_out: Dict[str, Any] = {}
                         v_seq, v_mtp_stats, v_elapsed, v_mean_lp = _decode_single_view(
                             model=model,
                             cfg=cfg,
@@ -2961,6 +3056,7 @@ def evaluate_suite31(args: argparse.Namespace) -> Dict[str, Any]:
                             ilms_alpha=ilms_alpha,
                             ilms_conf_thr=ilms_conf_thr,
                             mem_blank=mem_blank_cached,
+                            aux_out=v_aux_out,
                         )
                         total_elapsed += v_elapsed
                         v_seq_ids = v_seq[0].detach().cpu().tolist()
@@ -2994,6 +3090,7 @@ def evaluate_suite31(args: argparse.Namespace) -> Dict[str, Any]:
                             "dec_rc": int(v_dec.returncode),
                             "hit_eos": v_hit_eos,
                             "mtp_stats": v_mtp_stats,
+                            "aux_out": v_aux_out,
                             "elapsed_secs": v_elapsed,
                             "mean_logprob": float(v_mean_lp) if v_mean_lp is not None else -10.0,
                             **v_fsa,
@@ -3010,6 +3107,7 @@ def evaluate_suite31(args: argparse.Namespace) -> Dict[str, Any]:
                     bekern_decode_ok = bool(winner["bekern_decode_ok"])
                     dec_rc = int(winner["dec_rc"])
                     mtp_stats = winner["mtp_stats"]
+                    decode_aux_out = winner.get("aux_out") or {}
                     elapsed = max(1e-6, total_elapsed)
                     tta_selected_scale = int(winner["scale"])
                     tta_views_summary = [
@@ -3096,6 +3194,8 @@ def evaluate_suite31(args: argparse.Namespace) -> Dict[str, Any]:
                     prow[pfx + _k] = _v
                 prow[pfx + "zero_reason"] = zero_reason
                 prow[pfx + "n_sys"] = n_sys
+                if decode_aux_out.get("sys_count_pred") is not None:
+                    prow[pfx + "sys_count_pred"] = round(float(decode_aux_out["sys_count_pred"]), 4)
                 prow[pfx + "n_pred_toks"] = len(hyp_page_toks)
                 prow[pfx + "elapsed_secs"] = round(elapsed, 4)
                 prow[pfx + "tok_per_sec"] = round(tok_per_sec, 2)
@@ -3394,8 +3494,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
     ap.add_argument(
         "--eos-min-tokens-per-sys",
         type=int,
-        default=28,
-        help="Minimum expected tokens per system for --suppress-early-eos token-length floor (default: 28)",
+        default=180,
+        help="Minimum expected tokens per system for --suppress-early-eos token-length floor (default: 180; <=0 uses sys_gap up to safety cap)",
     )
     ap.add_argument(
         "--all-rest-gate",
@@ -3403,7 +3503,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
         default=False,
         help=(
             "Opt-in D1-04 all-rest hallucination guard: penalize repeated bar-rest/rest in "
-            "note-less systems during decode and filter pure all-rest margin systems (default: False)."
+            "note-less systems and consecutive bar-rest runs during decode, and filter pure all-rest margin systems (default: False)."
         ),
     )
     ap.add_argument(
@@ -3411,6 +3511,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
         type=int,
         default=3,
         help="Max rest events in a note-less system before --all-rest-gate penalizes rest logits (default: 3)",
+    )
+    ap.add_argument(
+        "--max-consec-rest-bars",
+        type=int,
+        default=4,
+        help="Max consecutive bar-rest tokens (even after pitched notes) before --all-rest-gate penalizes bar-rest (default: 4)",
     )
     ap.add_argument(
         "--all-rest-penalty",

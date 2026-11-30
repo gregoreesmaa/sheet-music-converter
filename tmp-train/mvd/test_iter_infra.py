@@ -191,10 +191,18 @@ def test_struct_weights_hit_only_anchor_tokens():
     w = t.build_ce_token_weights(V, struct_weight=2.0)
     ids = {tok: i for i, tok in t.bekern_full.FULL_ID_TO_TOKEN.items() if i < V} if V > t.bekern_full.LEGACY_VOCAB_SIZE else dict(
         (tok, i) for i, tok in t.data.ID_TO_TOKEN.items() if i < V)
-    struct = {tok for tok in ids if tok in ("<staff>",) or tok.startswith("bar")}
-    assert {"<staff>", "bar", "bar-double"} <= struct
+    struct = {
+        tok
+        for tok in ids
+        if tok in ("<staff>", "bar")
+        or (tok.startswith("bar-") and tok != "bar-rest")
+        or tok.startswith("voice-")
+    }
+    assert {"<staff>", "bar", "bar-double", "voice-1", "voice-2"} <= struct
+    assert "bar-rest" not in struct
     for tok, i in ids.items():
         assert float(w[i]) == (2.0 if tok in struct else 1.0), tok
+    assert float(w[ids["bar-rest"]]) == 1.0
     assert float(w[t.SYS_ID]) == 2.0  # <sys> is a special id outside data.ID_TO_TOKEN
     # composes multiplicatively with state weight, distinct cache key
     both = t.build_ce_token_weights(V, state_weight=2.5, struct_weight=2.0)

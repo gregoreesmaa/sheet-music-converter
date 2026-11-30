@@ -21,19 +21,25 @@ class DecodeGuardConfig:
     """Opt-in decode-time guard configuration (all defaults OFF for bit-identical parity).
 
     * ``suppress_early_eos``: penalize ``<eos>`` when expected system count exceeds
-      emitted systems by >= ``eos_min_sys_gap`` AND emitted tokens are below
-      ``round(expected_sys_count) * eos_min_tokens_per_sys``.
+      emitted systems by >= effective min gap (``>= 1`` when ``expected >= 3``, else
+      ``eos_min_sys_gap``). When ``expected_sys_count`` comes from ``sys_count_pred``
+      (or ``eos_min_tokens_per_sys <= 0``), ``sys_gap`` gates suppression up to the
+      safety token cap (``eos_safety_max_tokens`` or ``max_len - 128``); otherwise
+      emitted tokens must also be below ``round(expected_sys_count) * eos_min_tokens_per_sys``.
     * ``all_rest_gate``: penalize ``bar-rest`` / ``rest`` in systems that have
-      emitted >= ``all_rest_max_bars`` rest events with zero pitched notes, and
-      drop pure all-rest hallucinated systems post-decode.
+      emitted >= ``all_rest_max_bars`` rest events with zero pitched notes, penalize
+      ``bar-rest`` whenever ``consecutive_rest_bars >= max_consec_rest_bars`` (even
+      after pitched notes), and drop pure all-rest hallucinated systems post-decode.
     """
 
     suppress_early_eos: bool = False
     eos_penalty: float = 8.0
     eos_min_sys_gap: int = 2
-    eos_min_tokens_per_sys: int = 28
+    eos_min_tokens_per_sys: int = 180
+    eos_safety_max_tokens: Optional[int] = None
     all_rest_gate: bool = False
     all_rest_max_bars: int = 3
+    max_consec_rest_bars: int = 4
     all_rest_penalty: float = 10.0
     all_rest_filter_min_bars: int = 2
 
@@ -49,24 +55,36 @@ class DecodeGuardState:
         self,
         cfg: DecodeGuardConfig,
         expected_sys_count: Optional[float] = None,
+        *,
+        expected_from_sys_count_pred: bool = False,
+        max_len: Optional[int] = None,
     ) -> None:
         self.cfg = cfg
         self.expected_sys_count: Optional[float] = (
             float(expected_sys_count) if expected_sys_count is not None else None
         )
+        self.expected_from_sys_count_pred: bool = bool(expected_from_sys_count_pred)
+        self.max_len: Optional[int] = int(max_len) if max_len is not None else None
         self.n_sys_sep: int = 0
         self.n_tokens: int = 0
         self.sys_has_note: bool = False
         self.sys_rest_bars: int = 0
+        self.consecutive_rest_bars: int = 0
         self.early_eos_suppressions: int = 0
         self.all_rest_suppressions: int = 0
 
     def copy(self) -> "DecodeGuardState":
-        clone = DecodeGuardState(self.cfg, expected_sys_count=self.expected_sys_count)
+        clone = DecodeGuardState(
+            self.cfg,
+            expected_sys_count=self.expected_sys_count,
+            expected_from_sys_count_pred=self.expected_from_sys_count_pred,
+            max_len=self.max_len,
+        )
         clone.n_sys_sep = self.n_sys_sep
         clone.n_tokens = self.n_tokens
         clone.sys_has_note = self.sys_has_note
         clone.sys_rest_bars = self.sys_rest_bars
+        clone.consecutive_rest_bars = self.consecutive_rest_bars
         clone.early_eos_suppressions = self.early_eos_suppressions
         clone.all_rest_suppressions = self.all_rest_suppressions
         return clone
@@ -78,41 +96,82 @@ class DecodeGuardState:
     def min_token_floor(self) -> int:
         if self.expected_sys_count is None or self.expected_sys_count <= 0.0:
             return 0
-        return max(1, int(round(self.expected_sys_count))) * max(
-            1, int(self.cfg.eos_min_tokens_per_sys)
+        if int(self.cfg.eos_min_tokens_per_sys) <= 0:
+            return 0
+        return max(1, int(round(self.expected_sys_count))) * int(
+            self.cfg.eos_min_tokens_per_sys
         )
+
+    def safety_token_cap(self) -> Optional[int]:
+        if self.cfg.eos_safety_max_tokens is not None:
+            return max(1, int(self.cfg.eos_safety_max_tokens))
+        if self.max_len is not None:
+            return max(1, int(self.max_len) - 128)
+        return None
 
     def should_suppress_eos(self) -> bool:
         if not self.cfg.suppress_early_eos:
             return False
-        if self.expected_sys_count is None or self.expected_sys_count <= 0.0:
+        if self.expected_sys_count is None or self.expected_sys_count <= 1.0:
+            return False
+        if float(self.emitted_systems) >= self.expected_sys_count:
             return False
         sys_gap = self.expected_sys_count - float(self.emitted_systems)
-        if sys_gap < float(self.cfg.eos_min_sys_gap):
+        eff_min_gap = (
+            min(int(self.cfg.eos_min_sys_gap), 1)
+            if self.expected_sys_count >= 3.0 and int(self.cfg.eos_min_sys_gap) > 0
+            else int(self.cfg.eos_min_sys_gap)
+        )
+        if sys_gap < float(eff_min_gap) or sys_gap <= 0.0:
             return False
+        cap = self.safety_token_cap()
+        if cap is not None and self.n_tokens >= cap:
+            return False
+        if self.expected_from_sys_count_pred or int(self.cfg.eos_min_tokens_per_sys) <= 0:
+            return True
         return self.n_tokens < self.min_token_floor()
 
-    def should_suppress_rest(self) -> bool:
+    def should_suppress_all_rest_sys(self) -> bool:
         if not self.cfg.all_rest_gate:
             return False
         return (not self.sys_has_note) and (self.sys_rest_bars >= int(self.cfg.all_rest_max_bars))
+
+    def should_suppress_consec_rest_bar(self) -> bool:
+        if not self.cfg.all_rest_gate:
+            return False
+        max_consec = int(self.cfg.max_consec_rest_bars)
+        return max_consec > 0 and self.consecutive_rest_bars >= max_consec
+
+    def should_suppress_rest(self) -> bool:
+        return self.should_suppress_all_rest_sys() or self.should_suppress_consec_rest_bar()
 
     def logit_penalties(
         self,
         *,
         eos_id: int,
         rest_ids: Sequence[int] = (),
+        bar_rest_id: Optional[int] = None,
     ) -> Dict[int, float]:
         """Return ``{token_id: positive_penalty}`` to subtract from step logits."""
         penalties: Dict[int, float] = {}
         if self.should_suppress_eos() and self.cfg.eos_penalty > 0.0:
             penalties[int(eos_id)] = float(self.cfg.eos_penalty)
             self.early_eos_suppressions += 1
-        if self.should_suppress_rest() and self.cfg.all_rest_penalty > 0.0:
-            for rid in rest_ids:
-                penalties[int(rid)] = float(self.cfg.all_rest_penalty)
-            if rest_ids:
-                self.all_rest_suppressions += 1
+        if self.cfg.all_rest_penalty > 0.0:
+            if self.should_suppress_all_rest_sys():
+                for rid in rest_ids:
+                    penalties[int(rid)] = float(self.cfg.all_rest_penalty)
+                if rest_ids:
+                    self.all_rest_suppressions += 1
+            elif self.should_suppress_consec_rest_bar():
+                target_id = (
+                    int(bar_rest_id)
+                    if bar_rest_id is not None
+                    else (int(rest_ids[0]) if rest_ids else None)
+                )
+                if target_id is not None:
+                    penalties[target_id] = float(self.cfg.all_rest_penalty)
+                    self.all_rest_suppressions += 1
         return penalties
 
     def update(self, tok_str: Optional[str]) -> None:
@@ -124,8 +183,14 @@ class DecodeGuardState:
             self.n_sys_sep += 1
             self.sys_has_note = False
             self.sys_rest_bars = 0
+            self.consecutive_rest_bars = 0
         elif tok_str in PITCH_STEPS:
             self.sys_has_note = True
+            self.consecutive_rest_bars = 0
+        elif tok_str == REST_BAR:
+            self.consecutive_rest_bars += 1
+            if not self.sys_has_note:
+                self.sys_rest_bars += 1
         elif tok_str in REST_TOKENS:
             if not self.sys_has_note:
                 self.sys_rest_bars += 1

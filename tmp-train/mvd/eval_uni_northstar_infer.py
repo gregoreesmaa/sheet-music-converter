@@ -41,9 +41,10 @@ def build_args() -> argparse.Namespace:
     ap.add_argument("--suppress-early-eos", action="store_true", default=False)
     ap.add_argument("--eos-penalty", type=float, default=8.0)
     ap.add_argument("--eos-min-sys-gap", type=int, default=2)
-    ap.add_argument("--eos-min-tokens-per-sys", type=int, default=28)
+    ap.add_argument("--eos-min-tokens-per-sys", type=int, default=180)
     ap.add_argument("--all-rest-gate", action="store_true", default=False)
     ap.add_argument("--all-rest-max-bars", type=int, default=3)
+    ap.add_argument("--max-consec-rest-bars", type=int, default=4)
     ap.add_argument("--all-rest-penalty", type=float, default=10.0)
     return ap.parse_args()
 
@@ -69,6 +70,7 @@ def main() -> int:
         eos_min_tokens_per_sys=int(args.eos_min_tokens_per_sys),
         all_rest_gate=bool(args.all_rest_gate),
         all_rest_max_bars=int(args.all_rest_max_bars),
+        max_consec_rest_bars=int(args.max_consec_rest_bars),
         all_rest_penalty=float(args.all_rest_penalty),
     )
     _, _, eos_id, _, _, _ = E._vocab_spec(int(cfg.vocab_size))

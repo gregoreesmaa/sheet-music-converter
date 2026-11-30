@@ -16,12 +16,15 @@ Promoted from Iter 13 cloud ablation ``i13-10`` (``oemer-staff-dewarp-unitsize``
 
 from __future__ import annotations
 
+import logging
 import time
 from typing import Any, Dict, List, Optional, Tuple
 
+logger = logging.getLogger(__name__)
 
 DEFAULT_DEWARP_PROXY_MAX_DIM = 1280
 DEFAULT_DEWARP_AUTO_SKIP_PX = 1.5
+DEFAULT_DEWARP_MAX_DY_GUARD_PX = 40.0
 
 DEFAULT_UNITSIZE_BASE_DIM = 1408
 DEFAULT_UNITSIZE_MIN_DIM = 1152
@@ -173,6 +176,7 @@ def oemer_staffline_vertical_dewarp(
     img_pil: Any,
     auto_skip_px: float = DEFAULT_DEWARP_AUTO_SKIP_PX,
     proxy_max_dim: int = DEFAULT_DEWARP_PROXY_MAX_DIM,
+    max_dy_guard_px: Optional[float] = DEFAULT_DEWARP_MAX_DY_GUARD_PX,
 ) -> Tuple[Any, Dict[str, Any]]:
     """Staffline-aware vertical ``y(x)`` dewarping with fast proxy-scale estimation.
 
@@ -281,6 +285,26 @@ def oemer_staffline_vertical_dewarp(
             "dewarp_ms": round(ms, 2),
             "max_dy_px": round(peak_to_peak, 2),
             "skipped": True,
+            "guard_triggered": False,
+        }
+    if (
+        max_dy_guard_px is not None
+        and float(max_dy_guard_px) > 0.0
+        and peak_to_peak > float(max_dy_guard_px)
+    ):
+        ms = (time.perf_counter() - t0) * 1000.0
+        logger.warning(
+            "oemer_staffline_vertical_dewarp: max_dy_px=%.2f exceeds guard %.2f px; "
+            "falling back to unwarped image",
+            peak_to_peak,
+            float(max_dy_guard_px),
+        )
+        return img_pil, {
+            "dewarp_ms": round(ms, 2),
+            "max_dy_px": round(peak_to_peak, 2),
+            "skipped": True,
+            "guard_triggered": True,
+            "skip_reason": "max_dy_guard",
         }
 
     map_x = np.broadcast_to(col_x[None, :], (h, w)).astype(np.float32)
@@ -300,6 +324,7 @@ def oemer_staffline_vertical_dewarp(
         "dewarp_ms": round(ms, 2),
         "max_dy_px": round(peak_to_peak, 2),
         "skipped": False,
+        "guard_triggered": False,
     }
 
 

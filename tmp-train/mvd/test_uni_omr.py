@@ -1346,9 +1346,21 @@ class TestUniOMR(unittest.TestCase):
         w3_cached = model._get_struct_token_weights(uni_omr.VOCAB_SIZE, 3.0, torch.device("cpu"), torch.float32)
         self.assertIs(w3, w3_cached)
         self.assertEqual(w3.shape, (uni_omr.VOCAB_SIZE,))
-        for tok in ("clef-G-2", "key+0", "time-4-4", "<sys>", "grace", "bar", "bar-light-heavy"):
+        for tok in (
+            "clef-G-2",
+            "key+0",
+            "time-4-4",
+            "<sys>",
+            "<staff>",
+            "voice-1",
+            "voice-2",
+            "grace",
+            "bar",
+            "bar-double",
+            "bar-light-heavy",
+        ):
             self.assertAlmostEqual(float(w3[uni_omr.UNI_TOKEN_TO_ID[tok]].item()), 3.0, places=5)
-        for tok in ("quarter", "C", "4", "dot", "rest"):
+        for tok in ("quarter", "C", "4", "dot", "rest", "bar-rest"):
             self.assertAlmostEqual(float(w3[uni_omr.UNI_TOKEN_TO_ID[tok]].item()), 1.0, places=5)
 
         # Verify weighted CE shifts loss toward higher-error structural tokens vs unweighted

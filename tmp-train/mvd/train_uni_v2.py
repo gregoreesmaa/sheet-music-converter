@@ -1989,8 +1989,9 @@ _STATE_TOKEN_WEIGHT_CACHE: Dict[Tuple[int, float, torch.device, torch.dtype], to
 _CE_TOKEN_WEIGHT_CACHE: Dict[Tuple[int, float, float, float, torch.device, torch.dtype], torch.Tensor] = {}
 
 # Structural anchor tokens (Iter 16 ordering supervision): system/staff separators + all barlines.
-_STRUCT_TOKEN_EXACT: Tuple[str, ...] = ("<sys>", "<staff>")
-_STRUCT_TOKEN_PREFIXES: Tuple[str, ...] = ("bar",)
+_STRUCT_TOKEN_EXACT: Tuple[str, ...] = ("<sys>", "<staff>", "bar")
+_STRUCT_TOKEN_PREFIXES: Tuple[str, ...] = ("bar-", "voice-")
+_STRUCT_TOKEN_EXCLUDE: Tuple[str, ...] = ("bar-rest",)
 _V2A_TOKEN_ID_CACHE: Dict[Tuple[int, torch.device], torch.Tensor] = {}
 _V2A_MASK_CACHE: Dict[Tuple[int, torch.device, torch.dtype], Tuple[torch.Tensor, torch.Tensor]] = {}
 
@@ -2068,6 +2069,8 @@ def build_state_token_weights(
 
 def _is_struct_token(tok: str) -> bool:
     s = str(tok)
+    if s in _STRUCT_TOKEN_EXCLUDE:
+        return False
     return s in _STRUCT_TOKEN_EXACT or s.startswith(_STRUCT_TOKEN_PREFIXES)
 
 

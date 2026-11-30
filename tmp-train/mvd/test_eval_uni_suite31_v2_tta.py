@@ -410,6 +410,39 @@ class TestEvalUniSuite31V2AndTTA(unittest.TestCase):
         spread_before = _staff_spread(curved)
         spread_after = _staff_spread(np.asarray(out_curved))
         self.assertLess(spread_after, spread_before * 0.5)
+        self.assertFalse(meta_curved.get("guard_triggered", False))
+
+    def test_oemer_dewarp_max_dy_guard_fallback(self) -> None:
+        # 1. Extreme vertical skew (70 px linear tilt on 2000px-tall page, > 40.0 px default guard)
+        # mimicking high-skew photo pages like oneills-tune / hw-schubert-d810:
+        # must fall back to identity unwarped image and record guard_triggered=True.
+        w, h = 1200, 2000
+        extreme = np.full((h, w, 3), 255, dtype=np.uint8)
+        xs = np.arange(w, dtype=np.float32)
+        tilt = 70.0 * (xs / float(w - 1))
+        for sys_y in (350, 850, 1350):
+            for k in range(5):
+                for x in range(40, w - 40):
+                    y = int(round(sys_y + k * 14 + tilt[x]))
+                    if 0 <= y < h - 2:
+                        extreme[y : y + 3, x, :] = 15
+        extreme_pil = Image.fromarray(extreme, mode="RGB")
+
+        out_guarded, meta_guarded = preprocess_dewarp.oemer_staffline_vertical_dewarp(extreme_pil)
+        self.assertTrue(meta_guarded["skipped"])
+        self.assertTrue(meta_guarded["guard_triggered"])
+        self.assertEqual(meta_guarded["skip_reason"], "max_dy_guard")
+        self.assertGreater(meta_guarded["max_dy_px"], 40.0)
+        self.assertIs(out_guarded, extreme_pil)
+        self.assertTrue(np.array_equal(np.asarray(out_guarded), extreme))
+
+        # 2. Raising max_dy_guard_px above measured displacement allows dewarp to proceed.
+        out_unguarded, meta_unguarded = preprocess_dewarp.oemer_staffline_vertical_dewarp(
+            extreme_pil, max_dy_guard_px=120.0
+        )
+        self.assertFalse(meta_unguarded["skipped"])
+        self.assertFalse(meta_unguarded["guard_triggered"])
+        self.assertIsNot(out_unguarded, extreme_pil)
 
     def test_estimate_unitsize_first_local_peak_no_lag4_pinning(self) -> None:
         # 1. Synthetic staves with exact 10 px inter-staffline spacing at 1408px
