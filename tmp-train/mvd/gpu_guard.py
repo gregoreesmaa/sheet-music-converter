@@ -155,12 +155,13 @@ def wait_until_free(
 ) -> bool:
     """Block until the GPU is free for ``consecutive_free`` polls in a row (debounces job hand-offs)."""
     fn = status_fn or (lambda: gpu_status(markers=markers))
+    need = 1 if (timeout_s is not None and timeout_s <= 0) else max(1, int(consecutive_free))
     t0 = now()
     streak = 0
     while True:
         st = fn()
         streak = streak + 1 if st.free else 0
-        if streak >= consecutive_free:
+        if streak >= need:
             return True
         if timeout_s is not None and now() - t0 >= timeout_s:
             return False
