@@ -273,6 +273,10 @@ def apply_platform(flags: Mapping[str, Any], platform: str, *, vram_gb: Optional
     if CHANNELS_LAST in out:
         out.pop(CHANNELS_LAST)
         warns.append("dropped --channels-last (Windows cuDNN 9.10 recompile / Colab fused-Adam resume crash)")
+    if prof.name == "local" and "--torch-compile" in out:
+        out.pop("--torch-compile", None)
+        out.pop("--torch-compile-mode", None)
+        warns.append("dropped --torch-compile on local Windows (Linux CUDA A100/H100 only)")
     out["--batch-size"] = prof.batch_size
     out["--grad-accum"] = prof.grad_accum
     out["--num-workers"] = prof.num_workers

@@ -2443,9 +2443,6 @@ def compute_bd3_repair_loss(
             key_valid_mask=key_valid_mask,
         )
         eff_sup = supervise & layer_target_mask if layer_target_mask is not None else supervise
-        if not bool(eff_sup.any()):
-            total_loss = total_loss + (logits.sum() * 0.0).float()
-            continue
         if layer_suppress_mask is not None:
             logits = logits.masked_fill(layer_suppress_mask.unsqueeze(1), float("-inf"))
         elif v1_v2a_mask is not None:
@@ -3162,6 +3159,89 @@ class _CachedRoPE1D(RoPE1D):
         return cos[:, :, :seq_len, :], sin[:, :, :seq_len, :]
 
 
+class _ActiveClassLabelSmoothedCE(torch.autograd.Function):
+    """Fused analytic active-class-only label-smoothed CE (1 in-place FP32 buffer, saves only grad in logits.dtype).
+
+    Supports both 3D ``(B, T, V)`` (``reduce_per_head=False``) and 4D ``(M, B, T, V)``
+    batched MTP heads (``reduce_per_head=True``, normalizing each head by its own valid
+    weight sum and averaging over ``M`` — bit-exact to calling per head and dividing by ``M``).
+    """
+
+    @staticmethod
+    def forward(
+        ctx: Any,
+        logits: torch.Tensor,
+        targets: torch.Tensor,
+        masked_cols: torch.Tensor,
+        label_smoothing: float,
+        pad_id: int,
+        weight: Optional[torch.Tensor],
+        reduce_per_head: bool,
+    ) -> torch.Tensor:
+        ls = float(label_smoothing)
+        need_grad = bool(ctx.needs_input_grad[0])
+        V = int(logits.shape[-1])
+
+        with torch.no_grad():
+            valid = targets != pad_id
+            safe_t = targets.clamp(min=0, max=V - 1)
+            if weight is not None:
+                w = weight.detach().to(device=logits.device, dtype=torch.float32)[safe_t] * valid.to(torch.float32)
+            else:
+                w = valid.to(torch.float32)
+
+            if reduce_per_head:
+                M = int(logits.shape[0])
+                reduce_dims = tuple(range(1, w.ndim))
+                denom = w.sum(dim=reduce_dims, keepdim=True).clamp(min=1e-8)
+                scale = w / (denom * float(M))
+            else:
+                denom = w.sum().clamp(min=1e-8)
+                scale = w / denom
+
+            # Compute active class counts on the unexpanded mask (e.g. (B, 1, V) instead of (M, B, T, V)).
+            active_small = ~masked_cols
+            n_act = active_small.sum(dim=-1, keepdim=True).clamp(min=1).to(torch.float32)
+
+            # Fused log_softmax + in-place reuse of lp buffer for smooth & analytic grad
+            buf = logits.detach().to(torch.float32, copy=True)
+            buf.masked_fill_(masked_cols, -1e30)
+            lp = F.log_softmax(buf, dim=-1)
+            del buf
+
+            safe_t_idx = safe_t.unsqueeze(-1)
+            nll = -lp.gather(-1, safe_t_idx).squeeze(-1)
+            lp.masked_fill_(masked_cols, 0.0)
+            smooth = -lp.sum(dim=-1) / n_act.squeeze(-1)
+            per_tok = (1.0 - ls) * nll + ls * smooth
+            loss = (per_tok * scale).sum()
+
+            if need_grad:
+                # Analytic gradient wrt z_v:
+                #   a_v * (p_v - ls / n_act) - (1 - ls) * a_{y_i} * 1_{v == y_i}
+                lp.exp_()
+                lp.sub_(ls / n_act)
+                lp.masked_fill_(masked_cols, 0.0)
+                tgt_active = active_small.expand(lp.shape).gather(-1, safe_t_idx).to(torch.float32)
+                lp.scatter_add_(-1, safe_t_idx, tgt_active.mul_(-(1.0 - ls)))
+                lp.mul_(scale.unsqueeze(-1))
+                grad_logits = lp.to(logits.dtype)
+            else:
+                grad_logits = None
+            del lp
+
+        if need_grad:
+            ctx.save_for_backward(grad_logits)
+        return loss
+
+    @staticmethod
+    def backward(
+        ctx: Any, grad_output: torch.Tensor
+    ) -> Tuple[Optional[torch.Tensor], None, None, None, None, None, None]:
+        (grad_logits,) = ctx.saved_tensors
+        return grad_logits * grad_output.to(grad_logits.dtype), None, None, None, None, None, None
+
+
 def _active_class_label_smoothed_ce(
     logits: torch.Tensor,
     targets: torch.Tensor,
@@ -3170,6 +3250,7 @@ def _active_class_label_smoothed_ce(
     label_smoothing: float,
     pad_id: int,
     weight: Optional[torch.Tensor] = None,
+    reduce_per_head: bool = False,
 ) -> torch.Tensor:
     """Label-smoothed CE that spreads smoothing mass over ACTIVE classes only.
 
@@ -3178,21 +3259,15 @@ def _active_class_label_smoothed_ce(
     which gives masked columns a term ``lse + 1e4`` whose ``lse`` part is unbounded
     below (the optimiser drifts all logits negative). Here masked columns contribute 0.
     """
-    lg = logits.float().masked_fill(masked_cols, -1e30)
-    lp = torch.log_softmax(lg, dim=-1)
-    valid = targets != pad_id
-    safe_t = targets.clamp(min=0, max=lg.shape[-1] - 1)
-    nll = -lp.gather(-1, safe_t.unsqueeze(-1)).squeeze(-1)
-    active = (~masked_cols).expand_as(lp)
-    n_act = active.sum(-1).clamp(min=1).float()
-    smooth = -(lp.masked_fill(~active, 0.0)).sum(-1) / n_act
-    per_tok = (1.0 - label_smoothing) * nll + label_smoothing * smooth
-    if weight is not None:
-        w = weight.float()[safe_t]
-    else:
-        w = torch.ones_like(per_tok)
-    w = w * valid.float()
-    return (per_tok * w).sum() / w.sum().clamp(min=1e-8)
+    return _ActiveClassLabelSmoothedCE.apply(
+        logits,
+        targets,
+        masked_cols,
+        float(label_smoothing),
+        int(pad_id),
+        weight,
+        bool(reduce_per_head),
+    )
 
 
 class UniOMRv2Net(nn.Module):
@@ -3736,17 +3811,17 @@ class UniOMRv2Net(nn.Module):
                 B_t, T_t = tgt_ids.shape
                 pad_id = self.cfg.resolved_pad_id()
                 if (not greedy_chain_mtp) and (targets is not None):
+                    n_mtp_h = len(self.mtp_heads)
+                    targets_ext = (
+                        F.pad(targets, (0, n_mtp_h - 1), value=pad_id)
+                        if n_mtp_h > 1
+                        else targets
+                    )
+                    ext_emb = self.tok_emb(targets_ext).to(h.dtype)
                     h_states: List[torch.Tensor] = [h]
                     h_prev = h
                     for k_idx, head in enumerate(self.mtp_heads):
-                        if k_idx == 0:
-                            next_tok = targets
-                        elif T_t > k_idx:
-                            pad_tail = torch.full((B_t, k_idx), pad_id, device=targets.device, dtype=targets.dtype)
-                            next_tok = torch.cat([targets[:, k_idx:], pad_tail], dim=1)
-                        else:
-                            next_tok = torch.full((B_t, T_t), pad_id, device=targets.device, dtype=targets.dtype)
-                        next_emb = self.tok_emb(next_tok).to(h_prev.dtype)
+                        next_emb = ext_emb[:, k_idx : k_idx + T_t, :]
                         h_k = head(h_prev, next_emb)
                         h_states.append(h_k)
                         h_prev = h_k
@@ -4233,13 +4308,15 @@ class UniOMRv2Net(nn.Module):
                     ).float()
                 mtp_loss = mtp_acc / float(n_mtp)
             elif out.get("v1_mask_btv") is not None and ls > 0.0:
-                mtp_acc = logits.new_zeros((), dtype=torch.float32)
-                for idx in range(n_mtp):
-                    mtp_acc = mtp_acc + _active_class_label_smoothed_ce(
-                        mtp_logits[idx], shifted_tgts[idx], out["v1_mask_btv"],
-                        label_smoothing=ls, pad_id=pad_id,
-                    )
-                mtp_loss = mtp_acc / float(n_mtp)
+                mtp_stacked = torch.stack(mtp_logits, dim=0)  # (M, B, T, V)
+                mtp_loss = _active_class_label_smoothed_ce(
+                    mtp_stacked,
+                    shifted_tgts,
+                    out["v1_mask_btv"].unsqueeze(0),
+                    label_smoothing=ls,
+                    pad_id=pad_id,
+                    reduce_per_head=True,
+                )
             else:
                 mtp_stacked = torch.stack(mtp_logits, dim=0)  # (M, B, T, V)
                 shifted_flat = shifted_tgts.reshape(-1)

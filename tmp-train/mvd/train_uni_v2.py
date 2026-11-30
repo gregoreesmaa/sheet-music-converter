@@ -2375,7 +2375,9 @@ def forward_and_loss_v2(
                 mask_btv = row_mask & v2a_col_11v
                 out["logits"] = torch.where(mask_btv, mask_val, s_logits_raw)
                 out["v1_mask_btv"] = mask_btv  # active-class-only label smoothing (no logit-shift drift)
-                if out.get("mtp_logits"):
+                # When label_smoothing > 0, _ActiveClassLabelSmoothedCE masks v1_mask_btv in-place,
+                # so pre-masking mtp_logits with torch.where would only waste 3-4x (B, T, V) copies.
+                if out.get("mtp_logits") and float(label_smoothing) <= 0.0:
                     out["mtp_logits"] = [
                         torch.where(mask_btv, mask_val, ml) for ml in out["mtp_logits"]
                     ]
@@ -3666,6 +3668,44 @@ def _build_datasets_and_iters(
     }
 
 
+def _maybe_compile_v2_model(
+    model: UniOMRv2Net,
+    *,
+    enabled: bool,
+    mode: str,
+    device: torch.device,
+) -> int:
+    """Opt-in in-place submodule ``torch.compile`` for Linux CUDA (Colab A100/H100).
+
+    Uses ``nn.Module.compile(dynamic=True, mode=mode)`` on backbone + encoder/decoder
+    transformer blocks so ``model.state_dict()`` keys keep zero ``_orig_mod.`` prefix and
+    ``GPUEmaShadow`` / ``QATInt4ControllerV2`` / checkpoint save+resume stay 100% unchanged.
+    Safely no-ops on Windows (no Triton) and CPU.
+    """
+    if not enabled:
+        return 0
+    if device.type != "cuda":
+        print("[UniOMRv2 compile] skipped (--torch-compile requires CUDA device)", flush=True)
+        return 0
+    if sys.platform.startswith("win"):
+        print("[UniOMRv2 compile] skipped on Windows (Linux CUDA A100/H100 only)", flush=True)
+        return 0
+    compiled = 0
+    targets: List[nn.Module] = [model.backbone]
+    targets.extend(list(model.encoder.axial_layers))
+    targets.extend(list(model.encoder.global_layers))
+    targets.extend(list(model.dec_layers))
+    for sub in targets:
+        sub.compile(dynamic=True, mode=str(mode))
+        compiled += 1
+    print(
+        f"[UniOMRv2 compile] enabled in-place torch.compile(dynamic=True, mode={mode!r}) "
+        f"on {compiled} submodules",
+        flush=True,
+    )
+    return compiled
+
+
 def run_train_v2(args: argparse.Namespace) -> Dict[str, Any]:
     torch.manual_seed(args.seed)
     random.seed(args.seed)
@@ -3850,6 +3890,12 @@ def run_train_v2(args: argparse.Namespace) -> Dict[str, Any]:
             if _sal is not None:
                 _sal.to(memory_format=torch.channels_last)
     model.train()
+    _maybe_compile_v2_model(
+        model,
+        enabled=bool(getattr(args, "torch_compile", False)),
+        mode=str(getattr(args, "torch_compile_mode", "default")),
+        device=device,
+    )
 
     # Optional online frozen v1 teacher & offline Top-K cache
     teacher_v1: Optional[UniOMRNet] = (
@@ -5072,6 +5118,18 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--device", type=str, default="cuda" if torch.cuda.is_available() else "cpu")
     p.add_argument("--bf16", action="store_true", default=True)
     p.add_argument("--no-bf16", dest="bf16", action="store_false")
+    p.add_argument(
+        "--torch-compile",
+        action="store_true",
+        default=False,
+        help="Opt-in in-place submodule torch.compile(dynamic=True) on Linux CUDA (A100/H100); safely ignored on Windows/CPU",
+    )
+    p.add_argument(
+        "--torch-compile-mode",
+        choices=["default", "reduce-overhead", "max-autotune-no-cudagraphs"],
+        default="default",
+        help="Mode passed to submodule torch.compile when --torch-compile is enabled (default: 'default')",
+    )
     p.add_argument("--steps", type=int, default=1000)
     p.add_argument("--batch-size", type=int, default=2)
     p.add_argument("--strip-batch-size", type=int, default=None)
