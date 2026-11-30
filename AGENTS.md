@@ -9,8 +9,7 @@ Everything is Rust, split into small single-purpose crates.
 | Path | What it does |
 |---|---|
 | `data-gen/score-render` | MusicXML/MEI/ABC/MSCX/MSZ → clean PNG + ground-truth JSON. Prefers the `musescore` backend (headless export, real engraving, plus `.musicxml` ground truth), then `verovio`/`lilypond`, else built-in `StubRenderer`. Zero-dep. `--renderer`, `--musescore-bin`, `--musescore-fonts A,B` (engraving fonts), `--musescore-text-fonts X,Y` (full cross product; sets all 60 `*FontFace` keys), `--musescore-page-sizes` (European metric mm: `a4`, `a4_land`, `a5`, `a5_land`, `b4`, `folio`, `WxH`). JSON records `font` + `text_font`. |
-| `data-gen/notation-vary` | Transpose/respace variants + copy-paste rare symbols (dots, staccato). |
-| `data-gen/photo-degrade` | Clean PNG → degraded phone-photo PNG/JPEG (`--format png\|jpeg`, `--max-width` default 2480). Stages: paper grain → `degrade_paper` (foxing, mottling, fibers, water damage) → `degrade_ink` (fading, dropout, bleed-through, toner) → page bend (edge/spine/ripple, tear-free) → perspective → ink-aware artifacts (tears, coffee, pencil, folds, highlighter) → `degrade_wear` (heavy ink loss, printer banding/streaks/toner/misregistration, eraser swirl+smudge, water/oil stains) → lens distortion → tilt-shift/uniform focus → lighting → chromatic aberration → `degrade_capture` (motion blur, prints, tape, holes, exposure) → grain → JPEG round-trip. Seeded ChaCha8 RNG; every output paired with a JSON param record. |
+| `data-gen/photo-degrade` | Thin facade backed by companion `doc-photo-degrade`. Clean PNG → degraded phone-photo PNG/JPEG (`--format png\|jpeg`, `--max-width` default 2480). Stages: paper grain → `degrade_paper` (foxing, mottling, fibers, water damage) → `degrade_ink` (fading, dropout, bleed-through, toner) → page bend (edge/spine/ripple, tear-free) → perspective → ink-aware artifacts (tears, coffee, pencil, folds, highlighter) → `degrade_wear` (heavy ink loss, printer banding/streaks/toner/misregistration, eraser swirl+smudge, water/oil stains) → lens distortion → tilt-shift/uniform focus → lighting → chromatic aberration → `degrade_capture` (motion blur, prints, tape, holes, exposure) → grain → JPEG round-trip. Seeded ChaCha8 RNG; every output paired with a JSON param record. |
 | `data-gen/hand-ink` | Clean render PNG → handwritten-ink-variant PNG + per-file JSON params. Deterministic Rust port of `tmp-train/hw-synth/v3` level `v3_high` (seeded smooth wobble ≤5 px, ink jitter, paper grain; topology-preserving, labels still apply). SplitMix64 per-file streams, tmp+rename, `--resume`. Sits between `render` and `vary` (`render → hand-ink → vary → degrade → pack`); run the binary directly, the orchestrator does not sequence it. |
 | `data-gen/dataset-pack` | Validate image↔notation pairs by stem, train/val/test split, SHA-256 manifest, DVC-friendly layout. |
 | `data-gen/score-corpus` | Real training source: 4 OpenScore Lieder `.mscx` (voice + piano, provenance in `README-source.txt`), `renders/` (MuseScore PNGs + `.musicxml` + JSON), `renders-fonts/` (corpus × 6 engraving fonts), `degraded10/` (10 phone-photo JPEGs + params JSON). Not fixtures — regenerable. |
@@ -210,12 +209,13 @@ resolves to the WSL stub and fails. Each crate also runs standalone —
     (unbuffered stdout), keep VRAM `< 14 GB` (Windows WDDM silently swaps to
     system RAM instead of throwing OOM), and use PowerShell `;` (never `&&`).
 - **Active external `D:\tmp` data & checkpoint map (outside git — never delete):**
-  - Best checkpoint: `D:\tmp\mvd-runs\uni-omr-iter6-clean\uni_omr_best.pt`
-    (`0.7014` PR clean / `0.7213` PR photo Note F1 on `suite31_hw`).
+  - Current Iter 15 64k EMA warm-start checkpoint: `D:\tmp\iter15-milestones\step_064000_ema.pt`
+    (`0.9398` PR clean / `0.9369` PR photo, `0.209` HW clean / `0.224` HW photo, `0.7125 / 0.7150` all45 Strict Note F1; NorthStar v0.2 `31.35`, HWM `21.46`; Iter 14 `v2a` same-pack reference `35.75` / HWM `24.46`, HW `0.265 / 0.245`).
+  - Active Iter 16a run: `iter16a_s2` (Colab A100 `iter16a-s2-a100`, HF `checkpoints/iter16a_s2/`, local staging `D:\tmp\iter16a_s2`) + `iter16a_kdhw` A/B arm (`--kd-hw-scale 0.5`, local RTX 4080 SUPER, `D:\tmp\iter16a_kdhw`); tracked in `experiments/2026-11-30T18-10-iter16a-ordering-remix-24k/`.
   - `suite31_hw` OOD reports: `D:\tmp\uni-omr-suite31-ood\`.
-  - Clean Iter-7 full-page manifest: `D:\tmp\uni_fullpage_iter7.jsonl`
-    (`24,392` rows, `15.3%` real HW, `0` OOV, `0` eval overlap).
-  - Clean Iter-7 HW strips: `D:\tmp\real-hw-strips-iter7\` (`6,213` strips,
+  - Clean Iter 16 full-page manifest: `D:\tmp\uni_fullpage_iter16.jsonl`
+    (`55,261` rows; `1,130` poisoned/double-degraded real-HW rows purged, `bekern_canon` canonicalized, `0` OOV, `0` eval overlap).
+  - Clean HW strips: `D:\tmp\real-hw-strips-iter7\` (`6,213` strips,
     `35.3%` real HW, `0` barline corruption, `0` `mozart-k458`).
   - Real HW sources: `D:\tmp\debussy-omr\train_pages\` (`84` uncomposed
     archival full pages), `D:\tmp\real-hw-train-debussy` (`440` strips),

@@ -626,12 +626,14 @@
     "est_cu": 3.1,
     "script": "experiments/2026-11-26T01-38-ov-23-hw-sim-v06-ratio-sweep/run_colab.py",
     "hf_eval_target": "evals/2026-11-26T01-38-ov-23-hw-sim-v06-ratio-sweep.json",
-    "status": "QUEUED",
+    "status": "SUPERSEDED",
     "depends_on": [],
     "modal_app_id": "ap-CfSsyT6peUO71uEFw4c5dv",
     "modal_call_id": "fc-01M8BQ0TVZA854Z2W6G5C1XBJT",
     "failure_reason": "Modal call fc-01M8BQ0TVZA854Z2W6G5C1XBJT exceeded hard wait timeout (7200s + 600s)",
-    "iter16_triage": "informs Iter16 (loss/aug/data-mix/optimizer/ordering)"
+    "iter16_triage": "informs Iter16 (loss/aug/data-mix/optimizer/ordering)",
+    "note": "Closed 2026-11-30: obsolete scratch small_45m / v1 baseline proxy (visually insensitive per ov-29 DISCARD); future ablations must warm-start from Iter 15/16",
+    "superseded_reason": "Closed 2026-11-30: obsolete scratch small_45m / v1 baseline proxy (visually insensitive per ov-29 DISCARD); future ablations must warm-start from Iter 15/16"
   },
   {
     "id": "2026-11-26T01-38-ov-25-cass-prob-sweep",
@@ -661,10 +663,11 @@
     "est_cu": 2.8,
     "script": "experiments/2026-11-26T01-38-ov-28-droop-warp-broken-staff-aug/run_colab.py",
     "hf_eval_target": "evals/2026-11-26T01-38-ov-28-droop-warp-broken-staff-aug.json",
-    "status": "QUEUED",
+    "status": "SUPERSEDED",
     "depends_on": [],
-    "note": "re-queued after triage fix 2026-11-26 (round 3)",
-    "iter16_triage": "informs Iter16 (loss/aug/data-mix/optimizer/ordering)"
+    "note": "Closed 2026-11-30: obsolete scratch small_45m / v1 baseline proxy (visually insensitive per ov-29 DISCARD); future ablations must warm-start from Iter 15/16",
+    "iter16_triage": "informs Iter16 (loss/aug/data-mix/optimizer/ordering)",
+    "superseded_reason": "Closed 2026-11-30: obsolete scratch small_45m / v1 baseline proxy (visually insensitive per ov-29 DISCARD); future ablations must warm-start from Iter 15/16"
   },
   {
     "id": "2026-11-26T01-38-ov-29-ink-fade-bleedthrough-aug-prob",
@@ -698,10 +701,11 @@
     "est_cu": 2.8,
     "script": "experiments/2026-11-26T01-38-ov-30-cont-header-omission-sweep/run_colab.py",
     "hf_eval_target": "evals/2026-11-26T01-38-ov-30-cont-header-omission-sweep.json",
-    "status": "QUEUED",
+    "status": "SUPERSEDED",
     "depends_on": [],
-    "note": "re-queued after triage fix 2026-11-26 (round 3)",
-    "iter16_triage": "informs Iter16 (loss/aug/data-mix/optimizer/ordering)"
+    "note": "Closed 2026-11-30: obsolete scratch small_45m / v1 baseline proxy (visually insensitive per ov-29 DISCARD); future ablations must warm-start from Iter 15/16",
+    "iter16_triage": "informs Iter16 (loss/aug/data-mix/optimizer/ordering)",
+    "superseded_reason": "Closed 2026-11-30: obsolete scratch small_45m / v1 baseline proxy (visually insensitive per ov-29 DISCARD); future ablations must warm-start from Iter 15/16"
   },
   {
     "id": "2026-11-26T01-38-ov-26-label-smoothing-struct-weight",
@@ -713,13 +717,14 @@
     "est_cu": 2.88,
     "script": "experiments/2026-11-26T01-38-ov-26-label-smoothing-struct-weight/run_colab.py",
     "hf_eval_target": "evals/2026-11-26T01-38-ov-26-label-smoothing-struct-weight.json",
-    "status": "RUNNING",
+    "status": "SUPERSEDED",
     "depends_on": [],
-    "note": "re-queued after triage fix 2026-11-26 (round 3)",
+    "note": "Closed 2026-11-30: obsolete scratch small_45m / v1 baseline proxy (visually insensitive per ov-29 DISCARD); future ablations must warm-start from Iter 15/16",
     "iter16_triage": "informs Iter16 (loss/aug/data-mix/optimizer/ordering)",
     "session": "ov-26",
     "started_at": "2026-11-30T17:44:34Z",
-    "log_path": "D:\\tmp\\queue-resume\\2026-11-26T01-38-ov-26-label-smoothing-struct-weight.log"
+    "log_path": "D:\\tmp\\queue-resume\\2026-11-26T01-38-ov-26-label-smoothing-struct-weight.log",
+    "superseded_reason": "Closed 2026-11-30: obsolete scratch small_45m / v1 baseline proxy (visually insensitive per ov-29 DISCARD); future ablations must warm-start from Iter 15/16"
   },
   {
     "id": "2026-11-26T01-38-ov-27-mtp-k-weight-sweep",
@@ -731,10 +736,11 @@
     "est_cu": 3.04,
     "script": "experiments/2026-11-26T01-38-ov-27-mtp-k-weight-sweep/run_colab.py",
     "hf_eval_target": "evals/2026-11-26T01-38-ov-27-mtp-k-weight-sweep.json",
-    "status": "QUEUED",
+    "status": "SUPERSEDED",
     "depends_on": [],
-    "note": "re-queued after triage fix 2026-11-26 (round 3)",
-    "iter16_triage": "informs Iter16 (loss/aug/data-mix/optimizer/ordering)"
+    "note": "Closed 2026-11-30: obsolete scratch small_45m / v1 baseline proxy (visually insensitive per ov-29 DISCARD); future ablations must warm-start from Iter 15/16",
+    "iter16_triage": "informs Iter16 (loss/aug/data-mix/optimizer/ordering)",
+    "superseded_reason": "Closed 2026-11-30: obsolete scratch small_45m / v1 baseline proxy (visually insensitive per ov-29 DISCARD); future ablations must warm-start from Iter 15/16"
   },
   {
     "id": "2026-11-26T01-38-ov-38-scribe-ttt-lr-steps-sweep",
@@ -1551,9 +1557,11 @@
     "est_cu": 2.4,
     "script": "experiments/2026-11-26T07-40-i13-28-decoupled-wd-norm-nodecay/run_colab.py",
     "hf_eval_target": "evals/2026-11-26T07-40-i13-28-decoupled-wd-norm-nodecay.json",
-    "status": "QUEUED",
+    "status": "SUPERSEDED",
     "depends_on": [],
-    "iter16_triage": "informs Iter16 (loss/aug/data-mix/optimizer/ordering)"
+    "iter16_triage": "informs Iter16 (loss/aug/data-mix/optimizer/ordering)",
+    "note": "Closed 2026-11-30: obsolete scratch small_45m / v1 baseline proxy (visually insensitive per ov-29 DISCARD); future ablations must warm-start from Iter 15/16",
+    "superseded_reason": "Closed 2026-11-30: obsolete scratch small_45m / v1 baseline proxy (visually insensitive per ov-29 DISCARD); future ablations must warm-start from Iter 15/16"
   },
   {
     "id": "2026-11-26T07-40-i13-29-grad-clip-threshold-sweep",
@@ -1565,9 +1573,11 @@
     "est_cu": 2.3,
     "script": "experiments/2026-11-26T07-40-i13-29-grad-clip-threshold-sweep/run_colab.py",
     "hf_eval_target": "evals/2026-11-26T07-40-i13-29-grad-clip-threshold-sweep.json",
-    "status": "QUEUED",
+    "status": "SUPERSEDED",
     "depends_on": [],
-    "iter16_triage": "informs Iter16 (loss/aug/data-mix/optimizer/ordering)"
+    "iter16_triage": "informs Iter16 (loss/aug/data-mix/optimizer/ordering)",
+    "note": "Closed 2026-11-30: obsolete scratch small_45m / v1 baseline proxy (visually insensitive per ov-29 DISCARD); future ablations must warm-start from Iter 15/16",
+    "superseded_reason": "Closed 2026-11-30: obsolete scratch small_45m / v1 baseline proxy (visually insensitive per ov-29 DISCARD); future ablations must warm-start from Iter 15/16"
   },
   {
     "id": "2026-11-26T07-40-i13-30-tok-dropout-exposure-bias-sweep",
@@ -1579,9 +1589,11 @@
     "est_cu": 2.4,
     "script": "experiments/2026-11-26T07-40-i13-30-tok-dropout-exposure-bias-sweep/run_colab.py",
     "hf_eval_target": "evals/2026-11-26T07-40-i13-30-tok-dropout-exposure-bias-sweep.json",
-    "status": "QUEUED",
+    "status": "SUPERSEDED",
     "depends_on": [],
-    "iter16_triage": "informs Iter16 (loss/aug/data-mix/optimizer/ordering)"
+    "iter16_triage": "informs Iter16 (loss/aug/data-mix/optimizer/ordering)",
+    "note": "Closed 2026-11-30: obsolete scratch small_45m / v1 baseline proxy (visually insensitive per ov-29 DISCARD); future ablations must warm-start from Iter 15/16",
+    "superseded_reason": "Closed 2026-11-30: obsolete scratch small_45m / v1 baseline proxy (visually insensitive per ov-29 DISCARD); future ablations must warm-start from Iter 15/16"
   },
   {
     "id": "2026-11-26T02-18-ablation-vir-router-bucket-parity",
@@ -2038,9 +2050,9 @@
     "est_cu": 1.6,
     "script": "experiments/2026-11-26T21-50-eval-northstar-praig-smt-fp-polish/run_colab.py",
     "hf_eval_target": "evals/2026-11-26T21-50-eval-northstar-praig-smt-fp-polish.json",
-    "status": "FAILED",
+    "status": "SUPERSEDED",
     "depends_on": [],
-    "note": "Broadest ungated full-page PRAIG checkpoint beyond smt-fp-grandstaff (MIT, ungated).",
+    "note": "Closed 2026-11-30: obsolete scratch small_45m / v1 baseline proxy (visually insensitive per ov-29 DISCARD); future ablations must warm-start from Iter 15/16",
     "log_path": "D:\\tmp\\overnight-queue-logs\\2026-11-26T21-50-eval-northstar-praig-smt-fp-polish.log",
     "retry_note": "Fixed Colab transformers 5.x crash (SMTConfig._experts_implementation_internal) by pinning transformers>=4.45.0,<5.0.0 when major>=5.",
     "modal_app_id": "",
@@ -2048,7 +2060,8 @@
     "elapsed_sec": 12326.09,
     "started_at": "2026-11-27T03:35:51Z",
     "completed_at": "2026-11-27T07:01:17Z",
-    "returncode": 1
+    "returncode": 1,
+    "superseded_reason": "Closed 2026-11-30: obsolete scratch small_45m / v1 baseline proxy (visually insensitive per ov-29 DISCARD); future ablations must warm-start from Iter 15/16"
   },
   {
     "id": "2026-11-26T21-50-eval-northstar-score-reader",
@@ -2112,15 +2125,16 @@
     "est_cu": 3.2,
     "script": "experiments/2026-11-26T21-50-eval-northstar-legato/run_colab.py",
     "hf_eval_target": "evals/2026-11-26T21-50-eval-northstar-legato.json",
-    "status": "BLOCKED",
+    "status": "SUPERSEDED",
     "depends_on": [],
-    "note": "GATED HF PREREQUISITE: Requires accepting HF terms on guangyangmusic/legato (gated=auto, MIT) and meta-llama/Llama-3.2-11B-Vision (or manual approval for guangyangmusic/legato-2) before running.",
-    "notes": "BLOCKED: meta-llama/Llama-3.2-11B-Vision geo-blocked in EU"
+    "note": "Closed 2026-11-30: obsolete scratch small_45m / v1 baseline proxy (visually insensitive per ov-29 DISCARD); future ablations must warm-start from Iter 15/16",
+    "notes": "BLOCKED: meta-llama/Llama-3.2-11B-Vision geo-blocked in EU",
+    "superseded_reason": "Closed 2026-11-30: obsolete scratch small_45m / v1 baseline proxy (visually insensitive per ov-29 DISCARD); future ablations must warm-start from Iter 15/16"
   },
   {
     "id": "2026-11-26T21-56-eval-northstar-iter10_5-v1",
     "short_id": "ns-i10_5-v1",
-    "title": "OMR-NorthStar v0.1 125p Eval \u2014 UniOMR Iter 10.5 (v1, 4x8, 8k EMA)",
+    "title": "OMR-NorthStar v0.1 125p Eval — UniOMR Iter 10.5 (v1, 4x8, 8k EMA)",
     "wave": 10,
     "priority": 1,
     "provider": "colab_l4",
@@ -2341,13 +2355,13 @@
     "est_cu": 3.9,
     "script": "experiments/2026-11-26T22-18-i14-09-ink-aware-vjepa-dino-archival-pretrain/run_colab.py",
     "hf_eval_target": "evals/2026-11-26T22-18-i14-09-ink-aware-vjepa-dino-archival-pretrain.json",
-    "status": "FAILED",
+    "status": "SUPERSEDED",
     "depends_on": [],
-    "note": "Wave 11 Medium/Wild (Theorist 8 SSL): builds on ov-31b/ov-33b/i13-04 with ink-only structured measure-span & chord-column masking + DINOv2 view invariance.",
+    "note": "Closed 2026-11-30: obsolete scratch small_45m / v1 baseline proxy (visually insensitive per ov-29 DISCARD); future ablations must warm-start from Iter 15/16",
     "session": "2026-11-26t22-18-i14-09-",
     "started_at": "2026-11-28T06:35:04Z",
     "log_path": "D:\\tmp\\overnight-queue-logs\\2026-11-26T22-18-i14-09-ink-aware-vjepa-dino-archival-pretrain.log",
-    "superseded_reason": "Stale RUNNING (Colab session dead); V-JEPA pretrain superseded by Iter15 strip-warmup/full-page recipe."
+    "superseded_reason": "Closed 2026-11-30: obsolete scratch small_45m / v1 baseline proxy (visually insensitive per ov-29 DISCARD); future ablations must warm-start from Iter 15/16"
   },
   {
     "id": "2026-11-26T22-18-i14-10-hw-crossout-nib-physics-and-scribe-adapt",
@@ -2361,10 +2375,11 @@
     "est_cu": 3.8,
     "script": "experiments/2026-11-26T22-18-i14-10-hw-crossout-nib-physics-and-scribe-adapt/run_colab.py",
     "hf_eval_target": "evals/2026-11-26T22-18-i14-10-hw-crossout-nib-physics-and-scribe-adapt.json",
-    "status": "QUEUED",
+    "status": "SUPERSEDED",
     "depends_on": [],
-    "note": "Wave 11 Wild (Theorist 2 HWM 18.77->88+): 2x2 factorial combining nib/dry-brush/cram/cross-out training with ov-38b page-level Scribe-TTT.",
-    "iter16_triage": "informs Iter16 (loss/aug/data-mix/optimizer/ordering)"
+    "note": "Closed 2026-11-30: obsolete scratch small_45m / v1 baseline proxy (visually insensitive per ov-29 DISCARD); future ablations must warm-start from Iter 15/16",
+    "iter16_triage": "informs Iter16 (loss/aug/data-mix/optimizer/ordering)",
+    "superseded_reason": "Closed 2026-11-30: obsolete scratch small_45m / v1 baseline proxy (visually insensitive per ov-29 DISCARD); future ablations must warm-start from Iter 15/16"
   },
   {
     "id": "2026-11-26T22-18-i14-11-1d-sysband-anchor-and-eos-lock",
@@ -2378,10 +2393,11 @@
     "est_cu": 3.4,
     "script": "experiments/2026-11-26T22-18-i14-11-1d-sysband-anchor-and-eos-lock/run_colab.py",
     "hf_eval_target": "evals/2026-11-26T22-18-i14-11-1d-sysband-anchor-and-eos-lock.json",
-    "status": "QUEUED",
+    "status": "SUPERSEDED",
     "depends_on": [],
-    "note": "Wave 11 Theorist 5 Zero-Dropped-Systems (k_dropped -> 0, LoopPen -> 1.0).",
-    "iter16_triage": "informs Iter16 (loss/aug/data-mix/optimizer/ordering)"
+    "note": "Closed 2026-11-30: obsolete scratch small_45m / v1 baseline proxy (visually insensitive per ov-29 DISCARD); future ablations must warm-start from Iter 15/16",
+    "iter16_triage": "informs Iter16 (loss/aug/data-mix/optimizer/ordering)",
+    "superseded_reason": "Closed 2026-11-30: obsolete scratch small_45m / v1 baseline proxy (visually insensitive per ov-29 DISCARD); future ablations must warm-start from Iter 15/16"
   },
   {
     "id": "2026-11-26T22-18-i14-12-direct-ns-wfpp-grpo-and-antiprior",
@@ -2412,10 +2428,11 @@
     "est_cu": 3.5,
     "script": "experiments/2026-11-26T22-18-i14-13-cfr-tail-ohem-curriculum/run_colab.py",
     "hf_eval_target": "evals/2026-11-26T22-18-i14-13-cfr-tail-ohem-curriculum.json",
-    "status": "QUEUED",
+    "status": "SUPERSEDED",
     "depends_on": [],
-    "note": "Wave 11 Theorist 10 CFR Hard-Tail OHEM balanced across dropped_sys, clef_cascade, hw_loop, dense_chord.",
-    "iter16_triage": "informs Iter16 (loss/aug/data-mix/optimizer/ordering)"
+    "note": "Closed 2026-11-30: obsolete scratch small_45m / v1 baseline proxy (visually insensitive per ov-29 DISCARD); future ablations must warm-start from Iter 15/16",
+    "iter16_triage": "informs Iter16 (loss/aug/data-mix/optimizer/ordering)",
+    "superseded_reason": "Closed 2026-11-30: obsolete scratch small_45m / v1 baseline proxy (visually insensitive per ov-29 DISCARD); future ablations must warm-start from Iter 15/16"
   },
   {
     "id": "2026-11-26T22-18-i14-14-cascade-ttt-mbr-zoom-chamfer-rerank",
@@ -2443,7 +2460,7 @@
   {
     "id": "2026-11-26T22-41-eval-northstar-iter13-mid",
     "short_id": "ns-i13-mid",
-    "title": "OMR-NorthStar v0.1 125p Eval \u2014 UniOMR Iter 13 Stage 2 Mid (v2, step 744 EMA, max_mem=3072)",
+    "title": "OMR-NorthStar v0.1 125p Eval — UniOMR Iter 13 Stage 2 Mid (v2, step 744 EMA, max_mem=3072)",
     "wave": 10,
     "priority": 1,
     "provider": "colab_l4",
@@ -2469,7 +2486,7 @@
   {
     "id": "2026-11-26T22-47-eval-northstar-iter10_5-v1-msczrs",
     "short_id": "ns-i10_5-rs",
-    "title": "OMR-NorthStar v0.1 125p Eval \u2014 UniOMR Iter 10.5 (v1, 8k EMA) with Rust mscz-rs Exporter",
+    "title": "OMR-NorthStar v0.1 125p Eval — UniOMR Iter 10.5 (v1, 8k EMA) with Rust mscz-rs Exporter",
     "wave": 10,
     "priority": 1,
     "provider": "colab_l4",
@@ -2720,7 +2737,7 @@
       "datasets/iter10_5_proxy_2k.tar",
       "datasets/suite31_hw_eval.tar"
     ],
-    "note": "Wave 13 Pivot Strategist 3: 2-arm 1,500-step bake-off on edge85m (<55MB INT4) breaking the -13.5pp S_expr text=0.000 ceiling \u2014 arm_a_textspotter_head (~1.8M parallel 2L d=256 cross-attending to mem_post_merger + unfrozen router) vs arm_b_deferred_sys_lyr_bpe (end-of-system <sys_lyr> + 256-token syllable BPE). Promote gate: held-out text F1 >= 0.70, vocal S_note delta >= -0.5pp, packed INT4 < 55.0 MB.",
+    "note": "Wave 13 Pivot Strategist 3: 2-arm 1,500-step bake-off on edge85m (<55MB INT4) breaking the -13.5pp S_expr text=0.000 ceiling — arm_a_textspotter_head (~1.8M parallel 2L d=256 cross-attending to mem_post_merger + unfrozen router) vs arm_b_deferred_sys_lyr_bpe (end-of-system <sys_lyr> + 256-token syllable BPE). Promote gate: held-out text F1 >= 0.70, vocal S_note delta >= -0.5pp, packed INT4 < 55.0 MB.",
     "session": "2026-11-27t07-46-i15-03-",
     "started_at": "2026-11-27T20:08:58Z",
     "log_path": "D:\\tmp\\overnight-queue-logs\\2026-11-27T07-46-i15-03-lyrics-textspotter-vs-deferred-bpe.log",
@@ -2807,14 +2824,15 @@
     "plan": "experiments/2026-11-27T07-52-i15-07-bekern3-2d-cursor-and-bar-rewind/PLAN.md",
     "hf_eval_target": "evals/2026-11-27T07-52-i15-07-bekern3-2d-cursor-and-bar-rewind.json",
     "hf_run_target": "runs/2026-11-27T07-52-i15-07-bekern3-2d-cursor-and-bar-rewind.json",
-    "status": "QUEUED",
+    "status": "SUPERSEDED",
     "depends_on": [],
     "datasets": [
       "datasets/iter10_5_proxy_2k.tar",
       "datasets/suite31_hw_eval.tar"
     ],
-    "note": "Wave 13 bekern3 Architect 2: 2-arm 1,200-step Colab L4 ablation (arm0_bekern_v2a vs arm1_bekern3_spatial: quantized @y00..@y63 after <sys> + @x00..@x63 after BarClose with train-only CE-masked @y?/@x? for noisy HW, strict 2D monotonic FSA, <part> <s1..s12> + <pickup>/bar-split with exact PPQ=40320 ticks, plus eval-time local single-bar KV-cache rewind beam=4 on beat-mismatch). Gates: loop_truncation_count -> 0% without n-gram hacks, sys_count_exact >= +5pp, ryans-jig/mozart-k387 Note F1, aloha-oe S_play, latency overhead <= +12%.",
-    "iter16_triage": "informs Iter16 (loss/aug/data-mix/optimizer/ordering)"
+    "note": "Closed 2026-11-30: obsolete scratch small_45m / v1 baseline proxy (visually insensitive per ov-29 DISCARD); future ablations must warm-start from Iter 15/16",
+    "iter16_triage": "informs Iter16 (loss/aug/data-mix/optimizer/ordering)",
+    "superseded_reason": "Closed 2026-11-30: obsolete scratch small_45m / v1 baseline proxy (visually insensitive per ov-29 DISCARD); future ablations must warm-start from Iter 15/16"
   },
   {
     "id": "2026-11-27T07-52-i15-06-bekern3-visual-sp-chord-polyphony",

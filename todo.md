@@ -156,16 +156,16 @@ Sources: file-backed workflow findings (`D:/tmp/omr-trimmed/*.md`); public numbe
 - [x] **UniOMR Iter 1 → Iter 6 (`D:\tmp\mvd-runs\uni-omr-iter6-clean\`)** — DONE 2026-11-25: Fixed inverted `InkTokenRouter` (`23.8% → 95.2%`), `128×` `_sinusoidal_pos2d` aliasing, dark-desk/perspective/1-bit aug, `24,577`-page balanced 1/2/3/4-staff manifest, `max_seq_len=2560`, `4×8` stride, `MixStyle2d`, `CASS`, `SWAD`, CUTLASS `EFFICIENT_ATTENTION` (`11.5–14.7×`), 6-thread async prefetcher. `suite31_hw` (`1280px`, `3072` tok, `FSA + MTP-4`, `447 tok/s`, `100%` printed DecOK): **Printed Clean `0.7014` (`+0.415`) | Printed Photo `0.7213` (`+0.681`, beats best 2-stage `0.6949`!)** | HW Clean `0.0101` | HW Photo `0.0023`.
 - [x] **UniOMR Evaluator (`eval_uni_suite31.py`) & Post-Eval Forensic Skill (`.agents/skills/learn-from-suite31/SKILL.md`)** — DONE 2026-11-25: Standardized `suite31_hw` apples-to-apples Strict Note F1 eval + 9-scout forensic audit workflow.
 
-#### Ranked Iter 7 Workstream (Post-Iter-6 9-Scout Audit)
-1. [ ] **U7.1 — Fix `grammar.py` `CHORD` loop bug** (eliminate infinite/spurious chord-loop emissions in FSA decoding).
-2. [ ] **U7.2 — Upgrade `InkTokenRouter` (`0.50` cap + border-ring mask)** (raise keep cap from `0.25 → 0.50` and mask border-ring leak tokens on dense/5–7 staff pages).
-3. [ ] **U7.3 — Calibration & Domain Generalization (`aug_prob=0.50` + domain-mixed `MixStyle`)** (ensure printed & HW features mix across domains during `MixStyle2d` and raise online photo/paper aug rate).
-4. [ ] **U7.4 — Option D1 Vocab Expansion (`182 → 204`)** (add missing `bekern+` expressive/meter tokens while keeping base IDs stable).
-5. [ ] **U7.5 — Quarantine & Fix `hw-sim-v03` Barline Corruption (`80.8%` affected)** (purge corrupted synthetic HW barlines and regenerate clean `hw-score-sim` pages with valid barlines + expressive `bekern+` tokens).
-6. [ ] **U7.6 — Upsample Real Handwritten Data to `15–18%` of Training Steps** (up from `1.17%`: compose and wire `84` uncomposed Debussy full pages + `497` `rism-pdm-hw-intl` + `440` Debussy strips + landscape OpenScore string quartets, `0` eval overlap).
-7. [ ] **U7.7 — Rebalance 5–7 Staff Systems & Rare Meters (`4/2`, `3/2`, `1/32`)** (close remaining printed `suite31` tail errors).
-8. [ ] **U7.8 — Train & Evaluate UniOMR Iter 7 on `suite31_hw`** (run `eval_uni_suite31.py` + `.agents/skills/learn-from-suite31` forensic loop).
-9. [ ] **U7.9 — Future Browser Student (`~20M` Distilled Model)** (post-Iter-7 distillation of UniOMR teacher into a `~20M` WASM/WebGPU browser-deployable student).
+#### Ranked Iter 7 Workstream (Post-Iter-6 9-Scout Audit — CLOSED / SUPERSEDED BY ITER 14–16a)
+1. [x] **U7.1 — Fix `grammar.py` `CHORD` loop bug** (completed in Iter 7; `CHORD` & `grace` capped `<= 8`, `cycle_forbidden()` period `1..24`).
+2. [x] **U7.2 — Upgrade `InkTokenRouter` (`0.50` cap + border-ring mask)** (completed in Iter 7; relative-contrast router + `max_keep_ratio=0.75`).
+3. [x] **U7.3 — Calibration & Domain Generalization (`aug_prob=0.50` + domain-mixed `MixStyle`)** (completed in Iter 7; `aug_prob=0.75` confirmed via `ov-29` DISCARD).
+4. [x] **U7.4 — Option D1 Vocab Expansion (`182 → 204` / `237` / `265`)** (completed; active `bekern+v2a` preset is 265-vocab).
+5. [x] **U7.5 — Quarantine & Fix `hw-sim-v03` Barline Corruption (`80.8%` affected)** (completed; quarantined and replaced by bar-clean `hw-score-sim` v0.7/v0.8/v0.9).
+6. [x] **U7.6 — Upsample Real Handwritten Data to `15–18%` of Training Steps** (completed in Iter 7–16a; `1,130` poisoned real-HW rows purged in `uni_fullpage_iter16.jsonl`).
+7. [x] **U7.7 — Rebalance 5–7 Staff Systems & Rare Meters (`4/2`, `3/2`, `1/32`)** (completed; printed `suite31` now `0.940 / 0.937`).
+8. [x] **U7.8 — Train & Evaluate UniOMR Iter 7 on `suite31_hw`** (completed; superseded by Iter 14 `v2a` / Iter 15 `pro200m` / Iter 16a).
+9. [ ] **U7.9 — Future Browser Student (`~20M` / `edge85m` Distilled Model)** — **DEFERRED** (post-goal; see Parked Threads Register below).
 
 ---
 
@@ -237,12 +237,14 @@ Standing frontier prototypes built & CPU-verified ahead of schedule; queue on GP
 ### Pre-Iter 15 Wave-0 Architecture Proxies (2026-11-27)
 
 - [x] **`i15-37` (`2026-11-27T10-30-i15-37-modegate-dualhead-text-and-chained-mtp`)** — `COMPLETED` → **`ITERATE`** (CONFOUNDED POSITIVE: `ema_val_ce 1.19205 vs 1.29243`, `val_ce 1.03970 vs 1.08365`, `spec_accept_len 1.1319 vs 0.8838` EMA / `1.3443 vs 1.1603` raw, `54.050 MB` INT4 w/ MTP, but Arm 1 fell back to `opt=adamw` via `"base."` prefix bug fixed in `95446af`/`b64fd64`).
-- [ ] **`i15-37b` (`2026-11-27T14-30-i15-37b-modegate-cmtp-muon-clean`)** — `QUEUED` (`wave=0`, `LOCAL_ELIGIBLE`): clean matched `opt.mode == "muon+adamw"` + `QATInt4ControllerV2` (`int4_dequant_val_ce`) + `EMA_DECAY=0.99` verification of ModeGate Dual-Head + Chained MTP-4.
+- [x] **`i15-37b` (`2026-11-27T14-30-i15-37b-modegate-cmtp-muon-clean`)** — `COMPLETED` (see `experiments/2026-11-27T14-30-i15-37b-modegate-cmtp-muon-clean/OUTCOME.md`).
 - [x] **`i15-40` (`2026-11-27T10-30-i15-40-pro200m-d768-capacity-proxy`)** — `COMPLETED` → **`ITERATE`** (`pro200m` `191.99M` / `119.156 MB` INT4 beat `edge85m_ctrl` by `-0.02690` `ema_val_ce`, `-0.02686` `int4_dequant_val_ce`, lossless `+0.00001` INT4 drop, `1.066×` `step_ms`, `10.677 GB` VRAM; inside `-0.02..-0.04` `ITERATE` band under `AdamW` `lr=3e-4` × `600` steps — needs `muon+adamw` + `lr=2e-4` × `1,200`-step follow-up `i15-40b` to clear `-0.04` `PROMOTE` gate).
 
 ---
 
-## PAUSED / STALLED BACKLOG (written 2026-11-28 10:41) - subagent quota 429 (~118 h reset)
+## [RESOLVED / CLOSED 2026-11-30] PAUSED / STALLED BACKLOG (written 2026-11-28 10:41) - subagent quota 429
+
+*(Historical record preserved: quota reset, Iter 15 64k finished & closed, `modelfree_slicer` v2.3 committed at `c1f5f3d`, `hw-score-sim` v0.8/v0.9 committed & benched, and Wave-20 scratch queue superseded on 2026-11-30.)*
 
 **FOCUS RULE: until agent credits return, ONLY Iter 15 (iter15_pro200m, 64k, frozen 3478648) training matters. Everything below is parked; revise when credits reset.**
 
@@ -273,8 +275,8 @@ Standing frontier prototypes built & CPU-verified ahead of schedule; queue on GP
 ### Iter 16 PLAN (2026-11-30): conservative `iter16a` (details: `docs/UNIOMR.md` §6)
 - Scope: Iter 15 recipe + ordering fixes on legacy 265-vocab preset; bekern-full -> Iter 17 (learn64: vocab fine, ordering is the leak).
 - [x] Generic tooling + 38 tests: `iter_recipe.py`, `iter_gates.py`, `gpu_guard.py`, `hf_prune.py`, `hf_ckpt_sync.py`, `run_local_iter.py`, `run_colab_iter.py`, `colab_remote_train.py`, `iter_eval_hook.py`, `scripts/run-iter-local.ps1`; `--struct-token-loss-weight` in trainer; `watch_milestones.py` GPU guard + gates.
-- [ ] PREREQ data: run `recanon_i1.py` on strips/manifest (bekern_canon labels); build remixed HW manifest (Debussy pages, RISM pseudo 2-3k, bar-clean hw-sim); verify 0 eval overlap/OOV.
-- [ ] Launch (user-coordinated): `s2_full` 24k warm-start from Iter15 64k EMA; gates at 8k/16k/24k (STOP => iterate, no 64k burn). A/B arm: `--set kd-hw-scale=0.5`.
+- [x] PREREQ data: built clean post-purge `D:\tmp\uni_fullpage_iter16.jsonl` (`55,261` rows, `1,130` poisoned real-HW rows purged, `bekern_canon` canonicalized, `0` OOV, `0` eval overlap); `v5_iter16_24k` weights updated in `1227152`.
+- [x] Launch (active, tracked in `experiments/2026-11-30T18-10-iter16a-ordering-remix-24k/`): `iter16a_s2` 24k warm-start from Iter 15 64k EMA on Colab A100 (`iter16a-s2-a100`) + `iter16a_kdhw` A/B arm (`--kd-hw-scale 0.5`) on local 4080S; gates at `8k / 16k / 24k` (`STOP => iterate`, no 64k burn).
 - [ ] Iter 17 candidates (speculative): bekern-full, permutation-aware ordering loss, sequence-level RL repair.
 
 ### Finished-experiment conclusions 2026-11-30
@@ -285,3 +287,23 @@ Standing frontier prototypes built & CPU-verified ahead of schedule; queue on GP
 | i14-08 / i14-09 | DISCARD (failed) | script/Colab errors, untested |
 | i15-09 data mix | PROMOTE@800 steps, ITERATE@64k | needs rep-cap + canonical labels |
 Full summary: `experiments/*/OUTCOME.md`, `D:\tmp\muse-review\experiments_conclusions.md`.
+
+---
+
+## Closed / Dropped / Parked Threads Register (2026-11-30)
+
+### CLOSED / DROPPED (Do Not Reopen)
+- **`D1-05b` (`beach-prayer` render overlap in `suite31/`):** **CLOSED/DROPPED** — `suite31/` is a SHA-256 frozen benchmark; keep immutable and document as known `~0.006` printed-mean ceiling artifact.
+- **`D1-09` (Iter-15 cold label-smoothing retrospective A/B):** **CLOSED/DROPPED** — `fe55174` (`v1_mask_btv` active-class label smoothing) is landed and unit-tested; zero value in spending GPU hours on a retrospective cold A/B.
+- **`D1-10a` (Legacy 2-stage MVD tasks `T1.6d`, `T2.4`, `T4.1`, `S11–S18`):** **CLOSED/DROPPED** — retired 2-stage `MvdNet` / `Route-A` track superseded by single-stage `UniOMR v2`.
+- **`D2-09` (Retired Track-1 Rust crates `layout-staff`, `symbol-detect`, `ingest-cleanup`):** **CLOSED/DROPPED** — hit `0.10–0.21` F1 architectural ceiling; frozen/retired (keep `assembly-serialize` and `eval-harness` active).
+- **`D2-10` (`data-gen/pipeline-orchestrator` placeholders & deleted `data-gen/notation-vary`):** **CLOSED/DROPPED** — `notation-vary` removed (`a646119`) and cleaned from `AGENTS.md`; `data-gen/pipeline-orchestrator` archived as placeholder scaffolding.
+- **`D2-11` (`data-gen/hand-ink`):** **CLOSED/DROPPED** — legacy pixel-wobble Rust port superseded by procedural `hw-score-sim`.
+- **Wave-20 scratch `small_45m` / v1 proxies (`ov-26`, `ov-23`, `ov-28`, `i13-30`, `ov-27`, `i13-29`, `ov-30`, `i13-28`, `i14-13`, `i14-10`, `i14-11`, `i15-07`) + `i14-09`, `praig`, `legato`:** **CLOSED/SUPERSEDED** in `experiments/overnight_queue/queue.json` (`ov-26` Colab session stopped, `run_queue_colab.py` killed); future ablations must warm-start from Iter 15/16.
+
+### DEFERRED WITH EXPLICIT TRIGGER (Parked — Do Not Touch Until Trigger Fires)
+- **`D1-01` (`bekern-full` 746-vocab + Layer 3 text):** **DEFERRED** — unlock in Iter 17+ only after `HW Strict Note F1 >= 0.55` **AND** NorthStar `HWM >= 50` (requires `n_with_text >= 2,000` vocal/choral/lead-sheet pages + 2-stage freeze/unfreeze).
+- **`D1-06` / `D1-07` (ONNX `text_mode_gate` lowering, NPU mode-gate parity, WebGPU fp16 real-GPU proof & WASM release):** **DEFERRED** — unlock post-goal when promoting distilled `edge85m` (`< 55 MB`) for browser/NPU release (or on explicit user browser-demo request).
+- **`D1-08` (`mscz-rs` WASM lenient fallback + `--full` corpus round-trip oracle):** **DEFERRED** — unlock right before rebuilding `web/wasm/mscz_wasm.wasm` (lenient fallback + `<schema:full>` test) or generating Iter 17 `bekern-full` training data (`>= 0.995` F1 oracle).
+- **`D2-05` (`realism_bench_t2.py` Tier-2/3 bench + frozen UniOMR encoder):** **DEFERRED** — unlock after `hw-score-sim` v0.9 scale/SNR fix brings Tier-1 `patch_binary AUC < 0.85`.
+- **`D2-08` / `D2-12` / `D2-13` (`converter/pipeline-orchestrator` native ONNX wiring, `score-render` LilyPond `musicxml2ly` hook, `data-gen/dataset-pack` release template):** **DEFERRED** — unlock post-goal for desktop/CLI shipping, multi-engraver `CDR/ALS >= 90` bottleneck, or public dataset release.
