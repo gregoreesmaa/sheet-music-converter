@@ -54,8 +54,8 @@ def gpu_used_mib(runner: Runner = _run_text) -> Optional[int]:
 
 
 def job_cmdlines(runner: Runner = _run_text, self_pid: Optional[int] = None) -> List[str]:
-    """Command lines of running processes that mention a GPU job marker (excludes this process)."""
-    self_pid = os.getpid() if self_pid is None else self_pid
+    """Command lines of running processes that mention a GPU job marker (excludes this process & parent venv stub)."""
+    skip_pids = {os.getpid(), os.getppid()} if self_pid is None else {self_pid}
     if os.name == "nt":
         out = runner(["powershell", "-NoProfile", "-Command",
                       "Get-CimInstance Win32_Process | ForEach-Object { \"$($_.ProcessId)`t$($_.CommandLine)\" }"])
@@ -67,7 +67,7 @@ def job_cmdlines(runner: Runner = _run_text, self_pid: Optional[int] = None) -> 
         if not line:
             continue
         pid_s, _, cmd = line.replace("\t", " ", 1).partition(" ")
-        if pid_s.isdigit() and int(pid_s) == self_pid:
+        if pid_s.isdigit() and int(pid_s) in skip_pids:
             continue
         if any(m in cmd for m in GPU_JOB_MARKERS) and "gpu_guard" not in cmd and "iter_eval_hook" not in cmd:
             hits.append(cmd.strip()[:200])
