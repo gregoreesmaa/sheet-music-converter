@@ -676,13 +676,17 @@
     "est_cu": 2.8,
     "script": "experiments/2026-11-26T01-38-ov-29-ink-fade-bleedthrough-aug-prob/run_colab.py",
     "hf_eval_target": "evals/2026-11-26T01-38-ov-29-ink-fade-bleedthrough-aug-prob.json",
-    "status": "RUNNING",
+    "status": "COMPLETED",
     "depends_on": [],
     "note": "re-queued after triage fix 2026-11-26 (round 3)",
     "iter16_triage": "informs Iter16 (loss/aug/data-mix/optimizer/ordering)",
     "session": "ov-29",
     "started_at": "2026-11-30T15:17:01Z",
-    "log_path": "D:\\tmp\\queue-resume\\2026-11-26T01-38-ov-29-ink-fade-bleedthrough-aug-prob.log"
+    "log_path": "D:\\tmp\\queue-resume\\2026-11-26T01-38-ov-29-ink-fade-bleedthrough-aug-prob.log",
+    "completed_at": "2026-11-30T17:44:34Z",
+    "elapsed_sec": 8853.27,
+    "returncode": 0,
+    "verdict": "DISCARD"
   },
   {
     "id": "2026-11-26T01-38-ov-30-cont-header-omission-sweep",
@@ -709,10 +713,13 @@
     "est_cu": 2.88,
     "script": "experiments/2026-11-26T01-38-ov-26-label-smoothing-struct-weight/run_colab.py",
     "hf_eval_target": "evals/2026-11-26T01-38-ov-26-label-smoothing-struct-weight.json",
-    "status": "QUEUED",
+    "status": "RUNNING",
     "depends_on": [],
     "note": "re-queued after triage fix 2026-11-26 (round 3)",
-    "iter16_triage": "informs Iter16 (loss/aug/data-mix/optimizer/ordering)"
+    "iter16_triage": "informs Iter16 (loss/aug/data-mix/optimizer/ordering)",
+    "session": "ov-26",
+    "started_at": "2026-11-30T17:44:34Z",
+    "log_path": "D:\\tmp\\queue-resume\\2026-11-26T01-38-ov-26-label-smoothing-struct-weight.log"
   },
   {
     "id": "2026-11-26T01-38-ov-27-mtp-k-weight-sweep",
