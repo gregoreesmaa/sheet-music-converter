@@ -48,8 +48,32 @@ All compute providers pull identical sharded datasets/manifests from and push ch
 
 | Provider | Free / Cost | Hardware & Precision | Best Workload | Avoid For |
 |---|---|---|---|---|
-| **Google Colab** (`cloud-colab`) | `~1,478 CU` Pro+ pool (`~2.33 CU/hr` on `L4` ≈ `635` L4-hrs) | `2× L4` (24 GB, `cc=8.9`) + independent `A100` (40 GB, `cc=8.0`) — **BF16 native**, `torch 2.14.1+cu130` pre-installed | Primary overnight DAG runner (`run_queue_colab.py --max-parallel 2`), `15–60 min` BF16 ablations, academic frontier runs (`A100`), fast Rust+ONNX builds | Leaving named sessions idle (ALWAYS `colab stop -s <name>` in `finally`) |
-| **Modal** (`cloud-modal`) | `$30/mo` free credit | `L4` (24 GB), `A10G` (24 GB), `A100` (40/80 GB), `H100` (80 GB) — **BF16 native** (up to 7 concurrent `L4`s verified) | High-fanout parallel bursts (`fn.spawn()` via `modal run --detach`), `UniOMR v2` BF16/Muon/V-JEPA/CUT-RISM trials | Idle interactive debugging; burning `$30/mo` on jobs that fit on Colab/Kaggle |
+| **Google Colab** (`cloud-colab`) | `~2,426 CU` Pro+ pool (`~2.33 CU/hr` on `L4`, `~11–13` on `A100`, `~15–18` on `H100`) | `H100` (80 GB) / `A100` (40 GB) / `L4` (24 GB) — **BF16 native**, `torch 2.14.1+cu130` pre-installed | Flagship Iter training (`H100 > A100 > Local` fallback race), overnight DAG runner (`run_queue_colab.py --max-parallel 2`), `15–60 min` BF16 ablations, fast Rust+ONNX builds | Leaving named sessions idle (ALWAYS `colab stop -s <name>` in `finally`); large `colab upload` of `.pt` files; `--channels-last` |
+| **Modal** (`cloud-modal`) | `$30/mo` free credit *(DO NOT USE for flagship Iter training)* | `L4` (24 GB), `A10G` (24 GB), `A100` (40/80 GB), `H100` (80 GB) — **BF16 native** | Legacy / opt-in only when explicitly requested by user | Flagship Iter training (use Colab `H100 > A100 > Local` instead); burning `$30/mo` on jobs that fit on Colab/Kaggle/Local |
+
+---
+
+## Flagship Iter Training Fallback Order (`H100 > A100 > Local RTX 4080 SUPER`) — MANDATORY
+
+All flagship Iter training runs (e.g. `Iter 15`, `Iter 16`, `Iter 17+`) **MUST** follow the **`H100 > A100 > Local RTX 4080 SUPER`** fallback race (NO Modal):
+
+1. **Never wait idle on Colab 503s — start Local immediately:**
+   - Launch Local RTX 4080 SUPER immediately (`1280px`, NCHW, `--no-cudnn`, batch 1, VRAM `< 14 GB`, `--save-every-minutes 5.0`) while racing Colab **`H100` + `A100` in parallel** via `tmp-train/mvd/run_colab_iter.py --race-h100-a100 --local-bridge-dir <local_out_dir>`.
+2. **If `H100` provisions first:**
+   - Flush local `latest/` (`uni_omr_v2_latest.pt`, `uni_omr_v2_ema_latest.pt`, `train_log.json`, `run_state.json`) to HF `checkpoints/<run_tag>/latest/`.
+   - Stop the local training process cleanly via `<local_out_dir>/TRAINING.pid` and remove `D:\tmp\GPU_LOCK_TRAINING` (only AFTER Colab provisions and the HF flush succeeds!).
+   - Cancel the `A100` poller (and stop any `A100` session if it simultaneously allocated) and resume on `H100` from HF `latest/`.
+3. **If `A100` provisions first (10-minute `H100` upgrade window):**
+   - Flush local `latest/` to HF `checkpoints/<run_tag>/latest/`, stop local cleanly, and start training immediately on `A100` while continuing to poll **`H100`** for a **10-minute (`600s`) upgrade window**.
+   - If `H100` provisions within the 10-minute window: trigger a clean `A100` flush to HF `latest/`, stop the `A100` session, and seamlessly resume on `H100` from HF `latest/`.
+   - If `H100` does not provision within 10 minutes: stop polling `H100` and let `A100` run uninterrupted (re-racing `H100 + A100` on any subsequent auto-resume segment).
+4. **Respect the 2-session Colab cap:**
+   - Check `colab sessions` before racing. If the overnight DAG queue holds 1 slot, the flagship Iter race uses the 2nd slot (stopping any losing session immediately). If 2 Colab slots are already full, stay on Local RTX 4080 SUPER and retry on backoff until a slot frees.
+5. **Mandatory Colab & HF hygiene:**
+   - **NO Modal** for flagship Iter training.
+   - **NEVER use `colab upload` for large `.pt` checkpoints** — always restore from HF `checkpoints/<run_tag>/latest/` (or `--init-hf-path`).
+   - **ALWAYS strip `--channels-last`** on Colab `A100`/`H100` (causes fused-Adam resume crash on Colab; enforced by `iter_recipe.py`).
+   - **ALWAYS run `hf_prune.py --apply --loop`** (`--prune-loop` in `run_colab_iter.py`) so overwritten rolling `latest/` LFS versions never push the private HF repo toward its 100 GB storage cap.
 | **Kaggle** (`cloud-kaggle`) | `30 hrs/wk` free (`2× T4`, refreshes weekly) | `2× T4` (14.56 GiB × 2, Turing SM 7.5) — **FP16/FP32 ONLY (NO native BF16!)**, HF auth via private dataset `gregoreesmaa/omr-hf-auth` | Cooperative parallel DAG worker (`run_queue_kaggle.py --max-parallel 2`, tail-first) for T4/FP16-safe eval, decoding, TTA, RLVR/pseudo-label sweeps & data prep | Anything requiring `--bf16` or >20 GB `/kaggle/working` disk (unpack to `/tmp`) |
 | **Local RTX 4080 SUPER** | `~$0.05/hr` electricity | `1× 4080 SUPER` (16 GB, Ada SM 8.9) — **BF16 native** | Primary overnight production runs (`Iter 10.5`, `Iter 11`, `Iter 12`) and fast interactive `suite31_hw` OOD evals | Parallel 4-way hyperparameter sweeps |
 | **Hugging Face Hub** (`cloud-huggingface`) | `$0` private dataset storage & bandwidth | Private Dataset Repo (`datasets/`, `manifests/`, `checkpoints/`, `evals/`, `code/`, `runs/`) | Single source of truth for sharded data, code bundles, rolling checkpoints, and `suite31_hw` eval JSONs | Uploading 50k tiny raw PNGs (always tar/zip into 1–2 GB shards) or per-step commits |

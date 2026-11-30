@@ -45,6 +45,31 @@ Verified balance on `2026-11-26`: **`1,479.59` compute units** (Pro/Pro+ pool).
 
 ---
 
+## Flagship Iter Training Fallback Order (`H100 > A100 > Local RTX 4080 SUPER`) — MANDATORY
+
+For flagship Iter training runs (`Iter 15`, `Iter 16`, `Iter 17+`), **NEVER** block idle on Colab 503s and **NEVER** use Modal:
+
+1. **Immediate Local Start + Parallel `H100` + `A100` Race:**
+   - Start training immediately on **Local RTX 4080 SUPER** (`1280px`, NCHW, `--no-cudnn`, VRAM `< 14 GB`) so GPU steps accumulate from minute 0.
+   - Simultaneously launch `tmp-train/mvd/run_colab_iter.py --race-h100-a100 --local-bridge-dir <local_out_dir> --prune-loop` to race Colab **`H100` + `A100`** in parallel.
+2. **If `H100` provisions first:**
+   - Flush local `latest/` (`uni_omr_v2_latest.pt`, `uni_omr_v2_ema_latest.pt`, `train_log.json`, `run_state.json`) to HF `checkpoints/<run_tag>/latest/`.
+   - Terminate the local run cleanly via `<local_out_dir>/TRAINING.pid` and remove `D:\tmp\GPU_LOCK_TRAINING` (never kill local before Colab has provisioned and the HF flush completes).
+   - Cancel the `A100` poller and resume on `H100` from HF `latest/`.
+3. **If `A100` provisions first (10-minute `H100` upgrade window):**
+   - Flush local `latest/` to HF `checkpoints/<run_tag>/latest/`, stop local cleanly, and begin training on `A100` while continuing to poll **`H100`** for **10 minutes (`600s`)**.
+   - If `H100` provisions within 10 minutes: flush `A100` `latest/` to HF, stop the `A100` session (`colab stop -s <a100_session>`), and resume on `H100` from HF `latest/`.
+   - Otherwise stop polling `H100` after 10 minutes and let `A100` run uninterrupted.
+4. **Respect the 2-session Colab cap:**
+   - If the overnight queue holds 1 Colab slot, the flagship Iter race uses the 2nd slot (immediately releasing any unused loser session). If 2 slots are occupied, remain on Local RTX 4080 SUPER until a slot frees.
+5. **Mandatory Colab hygiene:**
+   - **NO Modal.**
+   - **NEVER `colab upload` large `.pt` files** — always restore from HF `checkpoints/<run_tag>/latest/` (or `--init-hf-path`).
+   - **ALWAYS strip `--channels-last`** on Colab `A100`/`H100` (fused-Adam resume crash; enforced by `iter_recipe.py`).
+   - **ALWAYS run `hf_prune.py` daemon** (`--prune-loop`) so overwritten `latest/` LFS versions never trip the 100 GB HF private storage cap.
+
+---
+
 ## Running Jobs & Syncing with Hugging Face Private Hub
 
 1. **Passing `HF_TOKEN` securely (zero secrets in scripts or git):**
