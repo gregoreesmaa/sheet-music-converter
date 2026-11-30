@@ -44,6 +44,7 @@ if str(_THIS_DIR) not in sys.path:
     sys.path.insert(0, str(_THIS_DIR))
 
 import bekern_full  # noqa: E402
+import decode_flags as _dflags  # noqa: E402
 import data  # noqa: E402
 import eval_sys_gate as esg  # noqa: E402
 import grammar  # noqa: E402
@@ -2328,6 +2329,7 @@ def _summarize_slice(rows: Sequence[Dict[str, Any]], domain: str) -> Dict[str, A
         "note_hr_ratio_median": _med([r.get(p + "note_hr_ratio") for r in ok]),
         "fixes_median": _med([r.get(p + "proxy_fixes") for r in ok]),
         "decode_ok_rate": round(dec_ok / max(1, n), 4) if n else None,
+        **_dflags.summarize_flags(ok, p),
         "tok_per_sec_mean": _mean([r.get(p + "tok_per_sec") for r in ok]),
         "mtp_acceptance_rate": round(draft_acc / draft_prop, 4) if draft_prop > 0 else None,
         "measure_beam_triggers": mbeam_trig,
@@ -2657,7 +2659,8 @@ def evaluate_suite31(args: argparse.Namespace) -> Dict[str, Any]:
                     pred_raw_toks = decode_uni_compat(
                         seq_ids, vocab_size=int(cfg.vocab_size), skip_special=True
                     )
-                    if eos_id not in seq_ids[1:]:
+                    page_hit_eos = eos_id in seq_ids[1:]
+                    if not page_hit_eos:
                         pred_raw_toks = trim_truncated_tokens(pred_raw_toks)
                     hyp_page_toks, n_sys = stitch_uni_tokens(pred_raw_toks)
 
@@ -2732,6 +2735,7 @@ def evaluate_suite31(args: argparse.Namespace) -> Dict[str, Any]:
                         view_candidates, rerank=tta_rerank
                     )
                     pred_raw_toks = winner["pred_raw_toks"]
+                    page_hit_eos = bool(winner["hit_eos"])
                     hyp_page_toks = winner["hyp_page_toks"]
                     n_sys = int(winner["n_sys"])
                     hyp_notes = winner["hyp_notes"]
@@ -2796,6 +2800,15 @@ def evaluate_suite31(args: argparse.Namespace) -> Dict[str, Any]:
                     if ref_notes_cnt is not None and ref_notes_cnt > 0 and hyp_notes_cnt is not None:
                         note_hr_ratio = float(hyp_notes_cnt) / float(ref_notes_cnt)
 
+                flags = _dflags.decode_flags(
+                    hit_eos=page_hit_eos, hyp_toks=hyp_page_toks, ref_toks=ref_page_toks
+                )
+                if flags["truncated"]:
+                    # A truncated page must never read as a clean decode.
+                    decode_ok = False
+                    zero_reason = zero_reason or (
+                        "truncated-no-eos" if flags["no_eos"] else "truncated-short-output"
+                    )
                 n_gen = max(1, len(pred_raw_toks) + 1)
                 tok_per_sec = n_gen / elapsed
 
@@ -2811,6 +2824,8 @@ def evaluate_suite31(args: argparse.Namespace) -> Dict[str, Any]:
                 prow[pfx + "note_hr_ratio"] = round(note_hr_ratio, 4) if note_hr_ratio is not None else None
                 prow[pfx + "proxy_fixes"] = proxy_fixes
                 prow[pfx + "decode_ok"] = decode_ok
+                for _k, _v in flags.items():
+                    prow[pfx + _k] = _v
                 prow[pfx + "zero_reason"] = zero_reason
                 prow[pfx + "n_sys"] = n_sys
                 prow[pfx + "n_pred_toks"] = len(hyp_page_toks)
@@ -2840,11 +2855,12 @@ def evaluate_suite31(args: argparse.Namespace) -> Dict[str, Any]:
                 )
                 tta_str = f" tta={tta_selected_scale}" if tta_selected_scale is not None else ""
                 hr_str = f" H/R={note_hr_ratio:.2f}" if note_hr_ratio is not None else ""
+                trunc_str = " TRUNC" if flags["truncated"] else ""
                 dec_str = "OK" if decode_ok else f"FAIL({zero_reason})"
                 print(
                     f"[{idx:02d}/{len(pieces):02d}] {slug:34s} [{tag}|{domain:5s}] "
                     f"tokF1={tok_f1:.3f} tokLCS={tok_lcs:.3f} tokSER={tok_ser:.3f} | "
-                    f"noteF1={note_f1:.3f} noteSER={note_ser:.3f}{hr_str} ({dec_str}) | "
+                    f"noteF1={note_f1:.3f} noteSER={note_ser:.3f}{hr_str} ({dec_str}){trunc_str} | "
                     f"sys={n_sys} tok={len(hyp_page_toks):4d} {tok_per_sec:5.1f}tok/s{mtp_str}{mb_str}{tta_str}",
                     flush=True,
                 )

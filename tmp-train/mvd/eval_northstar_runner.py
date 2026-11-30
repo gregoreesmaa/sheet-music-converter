@@ -248,32 +248,58 @@ def evaluate_manifest(
         }
 
         if is_neg:
-            nc = stress.score_negative_control(pred_note_count=pm.n_pred, page_type=neg_type)
-            row["negative_control_passed"] = nc.passed
-            row["negative_control_failures"] = list(nc.gate_failures)
-            neg_results.append(
-                {
-                    "page_id": pid,
-                    "page_type": neg_type,
-                    "pred_note_count": nc.pred_note_count,
-                    "passed": nc.passed,
-                    "gate_failures": list(nc.gate_failures),
-                }
-            )
+            if pred_source == "missing":
+                # No prediction file != "emitted nothing": the page was never
+                # evaluated, so it can neither pass nor fail the NC gate.
+                row["negative_control_passed"] = None
+                row["negative_control_failures"] = ["missing_prediction"]
+                neg_results.append(
+                    {
+                        "page_id": pid,
+                        "page_type": neg_type,
+                        "pred_note_count": None,
+                        "passed": None,
+                        "inconclusive": True,
+                        "gate_failures": ["missing_prediction"],
+                    }
+                )
+            else:
+                nc = stress.score_negative_control(pred_note_count=pm.n_pred, page_type=neg_type)
+                row["negative_control_passed"] = nc.passed
+                row["negative_control_failures"] = list(nc.gate_failures)
+                neg_results.append(
+                    {
+                        "page_id": pid,
+                        "page_type": neg_type,
+                        "pred_note_count": nc.pred_note_count,
+                        "passed": nc.passed,
+                        "inconclusive": False,
+                        "gate_failures": list(nc.gate_failures),
+                    }
+                )
 
         per_page_rows.append(row)
 
     adversarial: dict[str, Any] = {}
     if neg_results:
         n_neg = len(neg_results)
-        n_pass = sum(1 for r in neg_results if r["passed"])
-        n_fail = n_neg - n_pass
+        n_incl = sum(1 for r in neg_results if r.get("inconclusive"))
+        n_conc = n_neg - n_incl
+        n_pass = sum(1 for r in neg_results if r["passed"] is True)
+        n_fail = n_conc - n_pass
+        # gate_passed is True only when every NC page was evaluated and passed;
+        # any missing prediction makes the gate INCONCLUSIVE (never a PASS).
         adversarial["negative_control"] = {
             "n_pages": n_neg,
+            "n_conclusive": n_conc,
+            "n_inconclusive": n_incl,
             "passed_count": n_pass,
-            "nmhr": round(n_fail / n_neg, 4),
-            "pass_rate": round(n_pass / n_neg, 4),
-            "gate_passed": n_fail == 0,
+            "nmhr": round(n_fail / n_conc, 4) if n_conc else None,
+            "pass_rate": round(n_pass / n_conc, 4) if n_conc else None,
+            "gate_status": (
+                "FAIL" if n_fail else ("INCONCLUSIVE" if n_incl else "PASS")
+            ),
+            "gate_passed": n_fail == 0 and n_incl == 0,
             "pages": neg_results,
         }
     if missing_preds > 0:
@@ -340,7 +366,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     if neg_info:
         print(
             f"\nNegative Controls (Pillar 3B): {neg_info['passed_count']}/{neg_info['n_pages']} passed "
-            f"(NMHR={neg_info['nmhr'] * 100:.1f}%, gate_passed={neg_info['gate_passed']})"
+            f"(NMHR={'n/a' if neg_info['nmhr'] is None else format(neg_info['nmhr'] * 100, '.1f') + '%'}, "
+        f"gate={neg_info.get('gate_status', neg_info['gate_passed'])}, inconclusive={neg_info.get('n_inconclusive', 0)})"
         )
     print(f"\nWrote report -> {args.out}")
     return 0

@@ -264,3 +264,8 @@ Standing frontier prototypes built & CPU-verified ahead of schedule; queue on GP
 - Measure real A100/H100 steps/sec (estimates only: local 0.16, A100 ~0.55-0.85, H100 ~1.2-1.8).
 
 ### Iter 15 UNFROZEN (2026-11-28 13:33, user decision): cold full-page start too slow (0.25 steps/s; Iter 11 lesson). Local run stopped at step ~2370 (init copy D:\tmp\iter15_cold2370_init.pt). Stage 1 = 4k-step strip warmup (curriculum strip, bs8, muon-lr 1e-3, EMA 0.995/2, KD iter14) via D:\tmp\run_iter15_strip_stage1.ps1 -> D:\tmp\iter15_strip_stage1 (~1.6 steps/s, ~45 min). Stage 2 = resume full-page recipe (init-from stage-1 ema/latest, 1280px) then return to slow/full recipe. Colab race (task-6670) still pending 503s.
+
+### Iter 15 CLOSED (2026-11-30): did NOT beat Iter 14
+- Final: suite31_hw all45 0.7125/0.7150 (printed ~0.94, HW ~0.21); NS v0.2 31.35 (HWM 21.46) vs Iter14-final same-pack 35.75 (HWM 24.46). Details + lessons: `progress.md` "Iter 15 FINAL".
+- [x] Harness honesty (Iter16 prep): truncation/no-EOS/rest-bar flags, decode_ok not blind to truncation, NC gate INCONCLUSIVE on missing predictions, reusable `tmp-train/mvd/watch_milestones.py` with rust/py-fallback counters.
+- [ ] Iter 16: fix HW bag-to-sequence ordering (canonical labels `bekern_canon.py` not yet wired), EOS/length control, real-HW GOLD (modelfree_slicer 0/48 accepted), sim realism (staff spacing 12 vs 7 px). Never train before the learn step is complete.
