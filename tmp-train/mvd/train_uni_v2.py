@@ -927,6 +927,14 @@ def extract_topk_from_logits(
     )
 
 
+def _strip_dl_num_workers(num_workers: int, curriculum: str) -> int:
+    """Cap auxiliary strip DataLoader workers in ``mixed`` curriculum to avoid 3x worker oversubscription."""
+    nw = max(0, int(num_workers))
+    if str(curriculum or "").strip().lower() == "mixed":
+        return min(nw, 2)
+    return nw
+
+
 def _linux_dl_kwargs(
     num_workers: int,
     device: torch.device,
@@ -3438,13 +3446,14 @@ def _build_datasets_and_iters(
             prefetchers.append(pf)
             strip_train_iter = pf
         elif len(st_tr) > 0:
+            _st_nw = _strip_dl_num_workers(args.num_workers, args.curriculum)
             strip_train_iter = _infinite_loader(
                 DataLoader(
                     st_train_ds,
                     batch_size=strip_batch_size,
                     shuffle=True,
                     collate_fn=collate_uni_batch,
-                    **_linux_dl_kwargs(args.num_workers, device, base_seed=args.seed + 101 + int(start_step)),
+                    **_linux_dl_kwargs(_st_nw, device, base_seed=args.seed + 101 + int(start_step)),
                 )
             )
         print(f"[UniOMRv2 data] printed_strips: {len(st_tr)} train / {len(st_va)} val", flush=True)
@@ -3503,13 +3512,14 @@ def _build_datasets_and_iters(
             prefetchers.append(pf)
             hw_strip_train_iter = pf
         elif len(hw_tr) > 0:
+            _hw_nw = _strip_dl_num_workers(args.num_workers, args.curriculum)
             hw_strip_train_iter = _infinite_loader(
                 DataLoader(
                     hw_train_ds,
                     batch_size=strip_batch_size,
                     shuffle=True,
                     collate_fn=collate_uni_batch,
-                    **_linux_dl_kwargs(args.num_workers, device, base_seed=args.seed + 202 + int(start_step)),
+                    **_linux_dl_kwargs(_hw_nw, device, base_seed=args.seed + 202 + int(start_step)),
                 )
             )
         print(f"[UniOMRv2 data] hw_strips: {len(hw_tr)} train / {len(hw_va)} val", flush=True)

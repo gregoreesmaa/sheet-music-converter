@@ -57,14 +57,21 @@ class PlatformProfile:
     prefetch_threads: int
     no_cudnn: bool
     max_vram_gb: Optional[float] = None
+    strip_batch_size: Optional[int] = None
+    # None = keep stage default (grad_checkpoint=True for safety on A100/L4/Local).
+    # H100 80 GB may opt out via `--set --grad-checkpoint=false` after passing the 20-step VRAM gate (<= 72 GB).
+    grad_checkpoint: Optional[bool] = None
 
 
 PLATFORMS: Dict[str, PlatformProfile] = {
     # Windows WDDM silently swaps past VRAM -> stay < 14 GB: B=1, accum 8, 1280 px, NCHW, no cuDNN.
-    "local": PlatformProfile("local", 1, 8, 1280, 2, 4, True, 14.0),
-    "colab_a100": PlatformProfile("colab", 4, 4, 1536, 6, 6, False),
-    "colab_h100": PlatformProfile("colab", 8, 2, 1536, 8, 8, False),
-    "colab_l4": PlatformProfile("colab", 1, 16, 1536, 2, 4, False),
+    # num_workers=0 + prefetch_threads=4 activates AsyncThreadPrefetcher (avoids Windows spawn + WDDM pin_memory=True).
+    "local": PlatformProfile("local", 1, 8, 1280, 0, 4, True, 14.0),
+    # Linux Colab profiles use persistent DataLoader workers (prefetch_threads=0 avoids dead flag + thread clamp).
+    "colab_a100": PlatformProfile("colab", 4, 4, 1536, 6, 0, False, strip_batch_size=8),
+    # H100 80 GB: grad_checkpoint stays True by default; opt out via `--set --grad-checkpoint=false` behind 20-step VRAM gate (<= 72 GB).
+    "colab_h100": PlatformProfile("colab", 8, 2, 1536, 8, 0, False, strip_batch_size=12),
+    "colab_l4": PlatformProfile("colab", 1, 16, 1536, 2, 0, False),
 }
 
 
@@ -281,6 +288,12 @@ def apply_platform(flags: Mapping[str, Any], platform: str, *, vram_gb: Optional
     out["--grad-accum"] = prof.grad_accum
     out["--num-workers"] = prof.num_workers
     out["--prefetch-threads"] = prof.prefetch_threads
+    if prof.strip_batch_size is not None and "--strip-batch-size" in out:
+        out["--strip-batch-size"] = prof.strip_batch_size
+    if prof.grad_checkpoint is True:
+        out["--grad-checkpoint"] = True
+    elif prof.grad_checkpoint is False:
+        out.pop("--grad-checkpoint", None)
     if "--fullpage-max-dim" in out:
         cap = prof.fullpage_max_dim
         if int(out["--fullpage-max-dim"]) > cap:

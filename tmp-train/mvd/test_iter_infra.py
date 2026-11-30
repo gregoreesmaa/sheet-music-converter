@@ -58,6 +58,43 @@ def test_colab_rules_a100_h100():
     assert cmd[cmd.index("--batch-size") + 1] == "8"
 
 
+def test_local_uses_async_prefetcher_not_spawn_workers():
+    cmd, _ = _build(platform="local")
+    assert cmd[cmd.index("--num-workers") + 1] == "0"
+    assert cmd[cmd.index("--prefetch-threads") + 1] == "4"
+    assert "--grad-checkpoint" in cmd
+
+
+def test_colab_prefetch_threads_zero_and_mixed_strip_worker_cap():
+    for plat, expected_nw in (("colab_a100", "6"), ("colab_h100", "8"), ("colab_l4", "2")):
+        cmd, _ = _build(platform=plat)
+        assert cmd[cmd.index("--num-workers") + 1] == expected_nw
+        assert cmd[cmd.index("--prefetch-threads") + 1] == "0"
+    assert t._strip_dl_num_workers(6, "mixed") == 2
+    assert t._strip_dl_num_workers(8, "mixed") == 2
+    assert t._strip_dl_num_workers(1, "mixed") == 1
+    assert t._strip_dl_num_workers(0, "mixed") == 0
+    assert t._strip_dl_num_workers(6, "strip") == 6
+    assert t._strip_dl_num_workers(8, "strip") == 8
+
+
+def test_platform_strip_batch_size_and_h100_grad_ckpt_opt_out():
+    cmd_local, _ = _build(stage="s2_full", platform="local")
+    cmd_l4, _ = _build(stage="s2_full", platform="colab_l4")
+    cmd_a100, _ = _build(stage="s2_full", platform="colab_a100")
+    cmd_h100, _ = _build(stage="s2_full", platform="colab_h100")
+    assert cmd_local[cmd_local.index("--strip-batch-size") + 1] == "4"
+    assert cmd_l4[cmd_l4.index("--strip-batch-size") + 1] == "4"
+    assert cmd_a100[cmd_a100.index("--strip-batch-size") + 1] == "8"
+    assert cmd_h100[cmd_h100.index("--strip-batch-size") + 1] == "12"
+    # grad_checkpoint stays True by default on all platforms
+    for c in (cmd_local, cmd_l4, cmd_a100, cmd_h100):
+        assert "--grad-checkpoint" in c
+    # H100 80 GB can explicitly opt out behind the 20-step VRAM gate (<= 72 GB)
+    cmd_h100_nockpt, _ = _build(stage="s2_full", platform="colab_h100", overrides=["--grad-checkpoint=false"])
+    assert "--grad-checkpoint" not in cmd_h100_nockpt
+
+
 def test_resume_beats_init_and_kd_dropped_without_teacher():
     cmd, _ = _build(resume="r.pt", init_from="i.pt")
     assert "--resume" in cmd and "--init-from" not in cmd
