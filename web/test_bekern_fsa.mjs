@@ -812,4 +812,169 @@ WebAssembly.instantiateStreaming = origInstantiateStreaming;
   }
 }
 
+// ---------------------------------------------------------------------------
+// Python-grammar parity for the browser FSA (grammar.py PrefixState guards):
+// tup-open digit range, identity ban, tuplet depth cap, direction-run cap,
+// consecutive-identical direction block, <staff> per-bar cap.
+// ---------------------------------------------------------------------------
+{
+  const v14 = JSON.parse(await fs.readFile(path.join(__dirname, 'models', 'iter14', 'vocab.json'), 'utf8'));
+  const V = v14.vocab;
+  const t2id = Object.fromEntries(V.map((t, i) => [t, i]));
+  const mk = (vocab, overrides) => {
+    const ids = Object.fromEntries(vocab.map((t, i) => [t, i]));
+    const arr = new Float32Array(vocab.length).fill(-10.0);
+    for (const [tok, val] of Object.entries(overrides)) {
+      assert.notEqual(ids[tok], undefined, `Unknown token: ${tok}`);
+      arr[ids[tok]] = val;
+    }
+    return arr;
+  };
+  const pick = (fsa, vocab, overrides) => vocab[fsa.selectNextToken(mk(vocab, overrides), vocab.length)];
+  const feed = (fsa, vocab, toks) => {
+    const ids = Object.fromEntries(vocab.map((t, i) => [t, i]));
+    for (const t of toks) {
+      assert.notEqual(ids[t], undefined, `Unknown token: ${t}`);
+      fsa.step(ids[t]);
+    }
+  };
+  const HDR = ['clef-G-2', 'key+0', 'time-4-4'];
+
+  // (par-a) tup-open digits are 1..8 only (no '0'; '9' only when the vocab has it)
+  {
+    const fsa = new BekernFsa(V);
+    feed(fsa, V, [...HDR, 'tup-open']);
+    assert.equal(pick(fsa, V, { '0': 100, '3': 1 }), '3', "tup-open actual must reject '0'");
+    feed(fsa, V, ['3']);
+    assert.equal(pick(fsa, V, { '0': 100, '2': 1 }), '2', "tup-open normal must reject '0'");
+    const V9 = [...V, '9'];
+    const f9 = new BekernFsa(V9);
+    feed(f9, V9, [...HDR, 'tup-open']);
+    assert.equal(pick(f9, V9, { '9': 100, '3': 1 }), '9', "'9' allowed as tup-open actual when in vocab");
+    console.log('[PASS] (par-a) tup-open digit range 1..8 (+9 if in vocab)');
+  }
+
+  // (par-b) identity-tuplet ban mirrors Python: only when max depth > 1 or vocab has '9'
+  {
+    const f1 = new BekernFsa(V);
+    feed(f1, V, [...HDR, 'tup-open', '3']);
+    assert.equal(pick(f1, V, { '3': 100, '2': 1 }), '3', 'default (depth 1, no 9): identity allowed like Python');
+    const f2 = new BekernFsa(V, { maxTupletDepth: 2 });
+    feed(f2, V, [...HDR, 'tup-open', '3']);
+    assert.equal(pick(f2, V, { '3': 100, '2': 1 }), '2', 'depth>1: identity 3:3 banned');
+    const V9 = [...V, '9'];
+    const f3 = new BekernFsa(V9);
+    feed(f3, V9, [...HDR, 'tup-open', '3']);
+    assert.equal(pick(f3, V9, { '3': 100, '2': 1 }), '2', "vocab with '9': identity 3:3 banned");
+    console.log('[PASS] (par-b) identity tuplet ban parity');
+  }
+
+  // (par-c) tuplet depth cap: pending/open tuplet blocks another opener (default depth 1)
+  {
+    const f = new BekernFsa(V);
+    feed(f, V, [...HDR, 'tup-open', '3', '2']);
+    for (const opener of ['tup-open', 'tuplet-start-3-2']) {
+      const got = pick(f, V, { [opener]: 100, quarter: 1 });
+      assert.equal(got, 'quarter', `${opener} blocked at depth cap`);
+    }
+    feed(f, V, ['quarter', 'D', '4']);
+    assert.equal(pick(f, V, { 'tup-open': 100, 'tup-close': 50 }), 'tup-close', 'open tuplet blocks nested tup-open');
+    const f2 = new BekernFsa(V, { maxTupletDepth: 2 });
+    feed(f2, V, [...HDR, 'tup-open', '3', '2']);
+    assert.equal(pick(f2, V, { 'tup-open': 100, quarter: 1 }), 'tup-open', 'depth 2 allows a second opener');
+    console.log('[PASS] (par-c) tuplet depth cap parity');
+  }
+
+  // (par-d) direction-run cap (3) + consecutive identical direction block
+  {
+    const f = new BekernFsa(V);
+    feed(f, V, HDR);
+    assert.equal(pick(f, V, { 'dyn-p': 100, bar: 1 }), 'dyn-p');
+    feed(f, V, ['dyn-p']);
+    assert.notEqual(pick(f, V, { 'dyn-p': 100, 'dyn-f': 50 }), 'dyn-p', 'identical consecutive direction blocked');
+    feed(f, V, ['dyn-f', 'dyn-mf']);
+    const got = pick(f, V, { 'dyn-mp': 100, 'hairpin-stop': 90, 'ottava-8va': 80, quarter: 1 });
+    assert.equal(got, 'quarter', 'MAX_CONSEC_DIR_TOKENS=3 reached: no 4th direction token');
+    // a note resets the run
+    feed(f, V, ['quarter', 'D', '4']);
+    assert.equal(pick(f, V, { 'dyn-mp': 100, bar: 1 }), 'dyn-mp', 'note resets direction run');
+    // clone() carries the guard state
+    const g = f.clone();
+    feed(g, V, ['dyn-mp']);
+    assert.notEqual(pick(g, V, { 'dyn-mp': 100, bar: 1 }), 'dyn-mp');
+    assert.equal(pick(f, V, { 'dyn-mp': 100, bar: 1 }), 'dyn-mp', 'clone must not alias parent state');
+    console.log('[PASS] (par-d) direction-run cap + identical-direction block');
+  }
+
+  // (par-e) <staff> per-bar cap (24); barline resets it
+  {
+    const f = new BekernFsa(V);
+    feed(f, V, HDR);
+    for (let i = 0; i < 24; i++) feed(f, V, ['<staff>']);
+    assert.notEqual(pick(f, V, { '<staff>': 100, quarter: 1 }), '<staff>', '25th <staff> in a bar blocked');
+    feed(f, V, ['bar']);
+    assert.equal(pick(f, V, { '<staff>': 100, quarter: 1 }), '<staff>', 'bar resets the staff counter');
+    console.log('[PASS] (par-e) MAX_STAVES_PER_BAR cap');
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Vocab drift guard: every token in the shipped web vocabs AND in the Python
+// training vocab (data.VOCAB) must classify non-zero in the JS FSA, and each
+// token family must share one class - new tokens can never be silently
+// masked out (the dyn-ppp/fff/fp/sf bug).
+// ---------------------------------------------------------------------------
+{
+  const checkVocab = (label, vocab) => {
+    const fsa = new BekernFsa(vocab);
+    const missing = vocab.filter((t, i) => fsa.tokenClass[i] === 0);
+    assert.deepEqual(missing, [], `${label}: tokens unclassified by the JS FSA (would be masked out): ${missing.join(' ')}`);
+    const cls = (t) => fsa.tokenClass[vocab.indexOf(t)];
+    const families = [['dyn-', 'dyn-p'], ['hairpin-', 'hairpin-stop'], ['ottava-', 'ottava-stop'],
+      ['volta-', 'volta-1'], ['art-', 'art-trill'], ['tie-', 'tie-start'], ['slur-', 'slur-start'], ['voice-', 'voice-1']];
+    for (const [prefix, ref] of families) {
+      if (!vocab.includes(ref)) continue;
+      for (const t of vocab) {
+        if (!t.startsWith(prefix)) continue;
+        const sameFamily = prefix === 'dyn-' || prefix === 'hairpin-' || prefix === 'ottava-' || prefix === 'volta-'
+          ? ((fsa.tokenClass[vocab.indexOf(t)] & cls('dyn-p')) !== 0)
+          : cls(t) === cls(ref);
+        assert.ok(sameFamily, `${label}: ${t} must share the class of ${ref}`);
+      }
+    }
+  };
+  for (const rel of ['models/vocab.json', 'models/iter14/vocab.json', 'models/iter15/vocab.json']) {
+    const vocab = JSON.parse(await fs.readFile(path.join(__dirname, rel), 'utf8')).vocab;
+    checkVocab(rel, vocab);
+  }
+  // Python training vocab (single source of truth) when a Python interpreter is available.
+  const { spawnSync } = await import('node:child_process');
+  const repo = path.join(__dirname, '..');
+  const code = "import sys,json;sys.path.insert(0,'tmp-train/mvd');import data;print(json.dumps(list(data.VOCAB)))";
+  const pys = [path.join(repo, '.venv', 'Scripts', 'python.exe'), path.join(repo, '.venv', 'bin', 'python'), 'python3', 'python'];
+  let pyVocab = null;
+  for (const py of pys) {
+    const r = spawnSync(py, ['-c', code], { cwd: repo, encoding: 'utf8', env: { ...process.env, CUDA_VISIBLE_DEVICES: '' } });
+    if (r.status === 0) {
+      try { pyVocab = JSON.parse(r.stdout.trim().split('\n').pop()); break; } catch { /* next */ }
+    }
+  }
+  if (pyVocab) {
+    assert.ok(pyVocab.length > 200, 'python VOCAB looks truncated');
+    checkVocab('python data.VOCAB', pyVocab);
+    console.log(`[PASS] (vocab-drift) JS FSA classifies all ${pyVocab.length} Python VOCAB tokens + web vocabs`);
+  } else {
+    console.log('[SKIP] (vocab-drift) no python interpreter; web vocabs checked only');
+  }
+}
+// Model-dir hygiene: every artifact URL must resolve under the picked model root
+// (a dir without a v2 manifest must not silently fall back to the shipped student).
+{
+  const src = await fs.readFile(path.join(__dirname, 'worker.js'), 'utf8');
+  const hits = src.split('\n').filter((l) => l.includes('./models') && !l.trim().startsWith('//'));
+  assert.equal(hits.length, 1, `only the modelRoot default may hardcode ./models, got: ${hits.join(' | ')}`);
+  assert.ok(hits[0].includes('state.modelRoot ='), 'the single ./models literal is the modelRoot default');
+  console.log('[PASS] (models-root) no hardcoded ./models outside the modelRoot default');
+}
+
 console.log('ALL TESTS PASSED');

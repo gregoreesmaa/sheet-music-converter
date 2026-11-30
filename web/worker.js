@@ -119,6 +119,10 @@ const COMP_TUPOPEN_N = 7; // after 'tup-open <A> /', reading normal digits
 const MAX_CHORDS_PER_ONSET = 8;
 const MAX_CONSECUTIVE_GRACE = 8;
 const MAX_DOTS_PER_EVENT = 3;
+// Mirrors of grammar.py anti-loop caps (PrefixState parity).
+const MAX_CONSEC_DIR_TOKENS = 3;
+const MAX_STAVES_PER_BAR = 24;
+const DEFAULT_MAX_TUPLET_DEPTH = 1;
 
 const DUR_SET = new Set(['breve', 'whole', 'half', 'quarter', 'eighth', '16th', '32nd', '64th', '128th']);
 const STEP_SET = new Set(['A', 'B', 'C', 'D', 'E', 'F', 'G']);
@@ -200,8 +204,9 @@ function classifyBekernToken(tok) {
 }
 
 export class BekernFsa {
-  constructor(idToToken) {
+  constructor(idToToken, opts = {}) {
     this.vocabSize = idToToken.length;
+    this.maxTupletDepth = Math.max(1, Number(opts.maxTupletDepth ?? DEFAULT_MAX_TUPLET_DEPTH) | 0);
     this.tokenClass = new Uint32Array(this.vocabSize);
     this.voiceNum = new Uint16Array(this.vocabSize);
     this.digitVal = new Int8Array(this.vocabSize).fill(-1);
@@ -261,6 +266,22 @@ export class BekernFsa {
     this.lutBarClose = Uint16Array.from(barCloseIds);
     this.lutDigit2 = this.digitId[2] >= 0 ? Uint16Array.of(this.digitId[2]) : new Uint16Array(0);
     this.lutDigit4 = this.digitId[4] >= 0 ? Uint16Array.of(this.digitId[4]) : new Uint16Array(0);
+    // tup-open digits (grammar.py): 1..8, plus 9 only when the vocab carries '9'.
+    // Identity (A == N) is banned only when max depth > 1 or '9' is in vocab.
+    const tupMax = this.digitId[9] >= 0 ? 9 : 8;
+    this.banTupIdentity = this.maxTupletDepth > 1 || this.digitId[9] >= 0;
+    this.tupMax = tupMax;
+    const tupIds = [];
+    for (let d = 1; d <= tupMax; d++) if (this.digitId[d] >= 0) tupIds.push(this.digitId[d]);
+    this.lutTupDigit = Uint16Array.from(tupIds);
+    this.lutTupNormal = [];
+    for (let a = 0; a <= 9; a++) {
+      const ids = [];
+      for (let d = 1; d <= tupMax; d++) {
+        if (this.digitId[d] >= 0 && !(this.banTupIdentity && d === a)) ids.push(this.digitId[d]);
+      }
+      this.lutTupNormal.push(Uint16Array.from(ids));
+    }
 
     this.reset();
   }
@@ -282,6 +303,14 @@ export class BekernFsa {
     this.compDigits = 0;
     this.compVal = 0;
     this.compReturnMode = FSA_BODY;
+    this.dirRun = 0;
+    this.lastDirId = -1;
+    this.staffCount = 0;
+  }
+
+  _resetEventGuards() {
+    this.dirRun = 0;
+    this.lastDirId = -1;
   }
 
   clone() {
@@ -291,6 +320,11 @@ export class BekernFsa {
     copy.voiceNum = this.voiceNum;
     copy.digitVal = this.digitVal;
     copy.digitId = this.digitId;
+    copy.maxTupletDepth = this.maxTupletDepth;
+    copy.banTupIdentity = this.banTupIdentity;
+    copy.tupMax = this.tupMax;
+    copy.lutTupDigit = this.lutTupDigit;
+    copy.lutTupNormal = this.lutTupNormal;
     copy.lutStep = this.lutStep;
     copy.lutOct = this.lutOct;
     copy.lutDur = this.lutDur;
@@ -318,6 +352,9 @@ export class BekernFsa {
     copy.compDigits = this.compDigits;
     copy.compVal = this.compVal;
     copy.compReturnMode = this.compReturnMode;
+    copy.dirRun = this.dirRun;
+    copy.lastDirId = this.lastDirId;
+    copy.staffCount = this.staffCount;
     return copy;
   }
 
@@ -340,18 +377,22 @@ export class BekernFsa {
       CLS_HEADER |
       CLS_TIME_KW |
       CLS_BAR_CLOSE |
-      CLS_BAR_LEFT |
       CLS_VOICE |
-      CLS_TUPLET_START |
-      CLS_TUPLET_KW |
-      CLS_TUP_OPEN |
-      CLS_DYN_HAIR |
       CLS_DUR |
       CLS_REST |
       CLS_BAR_REST |
       CLS_MULTIREST |
       CLS_EOS |
       CLS_SYS;
+    // Tuplet openers: blocked once depth + pending reaches the cap (grammar.py).
+    if (this.tupletDepth[this.seg] + this.pendingTuplets < this.maxTupletDepth) {
+      mask |= CLS_TUPLET_START | CLS_TUPLET_KW | CLS_TUP_OPEN;
+    }
+    // Direction/span tokens: at most MAX_CONSEC_DIR_TOKENS in a row (and never
+    // the identical one twice: enforced per-id in selectNextToken).
+    if (this.dirRun < MAX_CONSEC_DIR_TOKENS) {
+      mask |= CLS_DYN_HAIR | CLS_BAR_LEFT;
+    }
     const placed = placedOverride !== null ? placedOverride : this.segLast[this.seg];
     if (placed && this.chordCount < MAX_CHORDS_PER_ONSET) {
       mask |= CLS_CHORD;
@@ -363,7 +404,11 @@ export class BekernFsa {
       mask |= CLS_TUPLET_STOP;
       mask |= CLS_TUP_CLOSE;
     }
-    if (this.pendingTuplets === 0 && this.tupletDepth.every((d) => d === 0)) {
+    if (
+      this.pendingTuplets === 0 &&
+      this.staffCount < MAX_STAVES_PER_BAR &&
+      this.tupletDepth.every((d) => d === 0)
+    ) {
       mask |= CLS_STAFF;
     }
     return mask;
@@ -382,10 +427,11 @@ export class BekernFsa {
         switch (this.compState) {
           case COMP_TIME_NUM:
           case COMP_TUPLET_A:
-          case COMP_TUPOPEN_A:
             if (this.compDigits === 0) return this.lutNonZeroDigit;
             if (this.compDigits === 1) return this.lutDigitSlash;
             return this.lutSlash;
+          case COMP_TUPOPEN_A:
+            return this.lutTupDigit; // 1..8 (+9 if in vocab)
           case COMP_TIME_DEN:
             if (this.compDigits === 0) return this.lutTimeDenDigit;
             if (this.compVal === 3) return this.lutDigit2;
@@ -395,7 +441,8 @@ export class BekernFsa {
             if (this.compDigits === 0) return this.lutNonZeroDigit;
             return null; // compDigits === 1: allows 2nd digit or any boundary token
           case COMP_TUPOPEN_N:
-            return this.lutNonZeroDigit;
+            // compVal holds the actual count A; N != A when identity is banned.
+            return this.lutTupNormal[this.compVal] || this.lutTupDigit;
           case COMP_MULTIREST:
             if (this.compDigits === 0) return this.lutNonZeroDigit;
             if (this.compDigits < 3) return this.lutDigitBar;
@@ -454,7 +501,6 @@ export class BekernFsa {
             }
             return this._boundaryMask(null) | CLS_DIGIT;
           case COMP_TUPLET_N:
-          case COMP_TUPOPEN_N:
             if (this.compDigits === 0) return CLS_DIGIT;
             return this._boundaryMask(null) | CLS_DIGIT;
           case COMP_MULTIREST:
@@ -500,12 +546,23 @@ export class BekernFsa {
       this.mode === FSA_COMP && this.compState === COMP_TIME_DEN && this.compVal === 1;
     const digit6Id = this.digitId[6];
     const cls = this.tokenClass;
+    // tup-open digit states: restrict the digit class to the exact legal set
+    // (the narrow LUT normally handles this; this keeps the fallback path exact).
+    const tupLut =
+      this.mode === FSA_COMP && this.compState === COMP_TUPOPEN_A
+        ? this.lutTupDigit
+        : this.mode === FSA_COMP && this.compState === COMP_TUPOPEN_N
+          ? this.lutTupNormal[this.compVal] || this.lutTupDigit
+          : null;
+    const forbidDirId = this.lastDirId;
 
     let bestIdx = -1;
     let bestVal = -Infinity;
     for (let i = 0; i < n; i++) {
       const ci = cls[i];
       if ((ci & allowMask) === 0 || i === forbidVoiceId) continue;
+      if (i === forbidDirId) continue; // identical consecutive direction token
+      if (tupLut !== null && tupLut.indexOf(i) < 0) continue;
       if (restrictTimeDen1 && (ci & CLS_DIGIT) !== 0 && i !== digit6Id) continue;
       const v = logitsData[base + i];
       if (v > bestVal) {
@@ -550,6 +607,8 @@ export class BekernFsa {
       return;
     }
     if ((c & CLS_BAR_CLOSE) !== 0) {
+      this._resetEventGuards();
+      this.staffCount = 0;
       this.seg = 0;
       this.segLast = [false];
       this.tupletDepth = [0];
@@ -599,25 +658,32 @@ export class BekernFsa {
       return;
     }
     if ((c & CLS_STAFF) !== 0) {
+      this._resetEventGuards();
+      this.staffCount += 1;
       this.mode = FSA_BODY;
       return;
     }
     if ((c & (CLS_DYN_HAIR | CLS_BAR_LEFT)) !== 0) {
+      this.dirRun += 1;
+      this.lastDirId = id;
       this.mode = FSA_BODY;
       return;
     }
     if ((c & CLS_GRACE) !== 0) {
+      this._resetEventGuards();
       this.graceCount += 1;
       this.chordCount = 0;
       this.mode = FSA_NEED_DUR_NOTE;
       return;
     }
     if ((c & CLS_CHORD) !== 0) {
+      this._resetEventGuards();
       this.chordCount += 1;
       this.mode = FSA_NEED_DUR_NOTE;
       return;
     }
     if ((c & CLS_DUR) !== 0) {
+      this._resetEventGuards();
       this._drainTuplets();
       this.chordCount = 0;
       this.graceCount = 0;
@@ -628,6 +694,7 @@ export class BekernFsa {
       return;
     }
     if ((c & CLS_REST) !== 0) {
+      this._resetEventGuards();
       this._drainTuplets();
       this.chordCount = 0;
       this.graceCount = 0;
@@ -637,6 +704,7 @@ export class BekernFsa {
       return;
     }
     if ((c & CLS_BAR_REST) !== 0) {
+      this._resetEventGuards();
       this._drainTuplets();
       this.segLast[this.seg] = false;
       this.chordCount = 0;
@@ -645,6 +713,7 @@ export class BekernFsa {
       return;
     }
     if ((c & CLS_MULTIREST) !== 0) {
+      this._resetEventGuards();
       this._drainTuplets();
       this.segLast[this.seg] = false;
       this.chordCount = 0;
@@ -706,7 +775,7 @@ export class BekernFsa {
         if ((c & CLS_DIGIT) !== 0) {
           this.compState = COMP_TUPOPEN_N;
           this.compDigits = 0;
-          this.compVal = 0;
+          this.compVal = this.digitVal[id]; // keep A for the identity check
         }
         break;
       case COMP_TUPOPEN_N:
@@ -721,7 +790,6 @@ export class BekernFsa {
         }
         break;
       case COMP_TUPLET_N:
-      case COMP_TUPOPEN_N:
         if ((c & CLS_DIGIT) !== 0) {
           this.compVal = this.compVal * 10 + this.digitVal[id];
           this.compDigits += 1;
@@ -2113,7 +2181,9 @@ async function handleInit(msg = {}) {
       return;
     }
 
-    const vocabRaw = await fetchJsonOptional('./models/vocab.json');
+    // Legacy (v1) layout: resolve every artifact under the PICKED model root, never a
+    // hardcoded ./models (a dir without a v2 manifest must not silently load the student).
+    const vocabRaw = await fetchJsonOptional(`${state.modelRoot}/vocab.json`);
     if (!vocabRaw) {
       self.postMessage({ type: 'models-missing' });
       return;
@@ -2121,7 +2191,7 @@ async function handleInit(msg = {}) {
     state.vocab = normalizeVocab(vocabRaw);
     state.fsa = new BekernFsa(state.vocab.idToToken);
     state.modelIo = vocabRaw.model_io_file
-      ? (await fetchJsonOptional(`./models/${vocabRaw.model_io_file}`)) || {}
+      ? (await fetchJsonOptional(`${state.modelRoot}/${vocabRaw.model_io_file}`)) || {}
       : vocabRaw;
 
     const webgpuEncFile = state.modelIo.webgpu_encoder_file || vocabRaw.webgpu_encoder_file || null;
@@ -2146,10 +2216,10 @@ async function handleInit(msg = {}) {
           decOutLoc[`present_k_${i}`] = 'gpu-buffer';
           decOutLoc[`present_v_${i}`] = 'gpu-buffer';
         }
-        wgEnc = await createOrtSessionTimed(ort, `./models/${webgpuEncFile}`, 'webgpu', {
+        wgEnc = await createOrtSessionTimed(ort, `${state.modelRoot}/${webgpuEncFile}`, 'webgpu', {
           preferredOutputLocation: 'gpu-buffer',
         }, 'encoder');
-        wgDec = await createOrtSessionTimed(ort, `./models/${webgpuDecFile}`, 'webgpu', {
+        wgDec = await createOrtSessionTimed(ort, `${state.modelRoot}/${webgpuDecFile}`, 'webgpu', {
           preferredOutputLocation: decOutLoc,
         }, 'decoder');
         const tWu0 = performance.now();
@@ -2175,11 +2245,11 @@ async function handleInit(msg = {}) {
 
     if (!loadedWebGpu) {
       const encoderUrl = state.modelIo.encoder_file
-        ? `./models/${state.modelIo.encoder_file}`
-        : './models/uni_omr_encoder.onnx';
+        ? `${state.modelRoot}/${state.modelIo.encoder_file}`
+        : `${state.modelRoot}/uni_omr_encoder.onnx`;
       const decoderUrl = state.modelIo.decoder_file
-        ? `./models/${state.modelIo.decoder_file}`
-        : './models/uni_omr_decoder_step.onnx';
+        ? `${state.modelRoot}/${state.modelIo.decoder_file}`
+        : `${state.modelRoot}/uni_omr_decoder_step.onnx`;
       state.encoderSession = await createOrtSessionTimed(ort, encoderUrl, 'wasm', {}, 'encoder');
       state.decoderSession = await createOrtSessionTimed(ort, decoderUrl, 'wasm', {}, 'decoder');
       state.backend = 'wasm';
