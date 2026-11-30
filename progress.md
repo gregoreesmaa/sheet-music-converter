@@ -1,14 +1,15 @@
-# Progress — UniOMR Climb to HW `>= 0.85` & NorthStar `>= 80` (updated 2026-11-30)
+# Progress — UniOMR Climb to HW `>= 0.85` & NorthStar `>= 80` (updated 2026-12-01)
 
 Target: [goal.md](goal.md) | Plan: [todo.md](todo.md).
 All numbers below are measured on disk, never projected.
 
 > [!NOTE]
-> **Current Active Status (2026-11-30):**
+> **Current Active Status (2026-12-01):**
 > - **Active `/goal`:** Handwriting Strict Note F1 `>= 0.85` (14 real historical HW pieces on `suite31_hw`, clean & photo) **AND** OMR-NorthStar v0.2 `NS >= 80` (then resume all-45 `>= 0.90`).
 > - **Iter 14 `v2a` 16k (same-pack NS/HW reference):** `suite31_hw` printed `0.9345 / 0.9291`, HW **`0.265 / 0.245`**; NorthStar v0.2 **`35.75`** (HWM **`24.46`**).
 > - **Iter 15 `pro200m` 64k EMA (`D:\tmp\iter15-milestones\step_064000_ema.pt`):** `suite31_hw` printed **`0.9398 / 0.9369`**, HW `0.209 / 0.224` (TokF1 `0.758` -> LCS `0.290`), all45 `0.7125 / 0.7150`; NorthStar v0.2 `31.35` (HWM `21.46`), NC `4/4` PASS.
-> - **Active Run (`Iter 16a`, tracked in `experiments/2026-11-30T18-10-iter16a-ordering-remix-24k/`):** `iter16a_s2` (Colab A100 `iter16a-s2-a100`, HF `checkpoints/iter16a_s2/`) + `iter16a_kdhw` A/B arm (`--kd-hw-scale 0.5`, local 4080S) on clean post-purge `D:\tmp\uni_fullpage_iter16.jsonl` (`55,261` rows, `1,130` poisoned real-HW rows purged), `8k / 16k / 24k` STOP gates.
+> - **Iter 16a CLOSED (`ITERATE`, `experiments/2026-11-30T18-10-iter16a-ordering-remix-24k/OUTCOME.md`):** `iter16a_s2` stopped cleanly at 8k STOP gate (`printed_clean.decode_ok_rate=0.9677 < 0.99`, saving ~75 CU): 4k EMA `suite31_hw` PR `0.9422 / 0.9474`, HW `0.2406 / 0.2203`, All-45 `0.7239 / 0.7212`, NorthStar v0.2 `32.29` (`TierW 57.11`, `HWM 21.60`, `wFPP 67.5`); 8k EMA PR `0.9349` / **`0.9536`** (new PR photo record), HW `0.2410 / 0.2212`, All-45 `0.7190` / **`0.7257`** (new All-45 photo record), NorthStar v0.2 `32.23` (`HWM 22.30`, **`median_wFPP 50.5`**, `NMHR 0.0%` PASS). Local A/B `iter16a_kdhw` (`--kd-hw-scale 0.5`, 4k EMA): PR **`0.9530`** / `0.9423`, HW `0.2301 / 0.2066` (`-1.05 / -1.37 pp` vs `s2`) -> keep `--kd-hw-scale 0.0`.
+> - **Next Active Run (`Iter 16b`, `experiments/2026-12-01T00-20-iter16b-v091-structfix-24k/`):** Warm-starting from `iter16a_s2` `step_008000_ema.pt` via `H100 > A100 > Local` on `D:\tmp\uni_fullpage_iter16b_ready.jsonl` (`59,715` rows incl. `+4,599` `hw-score-sim` v0.9/v0.9.1 pages, `0` OOV, `0` eval overlap) with fixed `--struct-token-loss-weight 2.0` (`76f5023`), decode/export/NC fixes (`3bc7c90`, `439debb`), and perf wave (`8c94e4f..f618a35`).
 > - **Queue Hygiene (2026-11-30):** Obsolete Wave-20 scratch `small_45m`/v1 proxies (`ov-26` stopped + 14 others) marked `SUPERSEDED` in `experiments/overnight_queue/queue.json` (`93 COMPLETED`, `49 SUPERSEDED`, `0` active).
 
 ## 1. Historical Measured Scoreboard (Legacy 2-Stage Baseline, 2026-11-08 — Full History Preserved Below)
@@ -2763,3 +2764,16 @@ All numbers below are measured on disk, never projected.
 - Open: recanon_i1 + remixed HW manifest not built; no GPU run launched; Colab path (`run_colab_iter.py`/`colab_remote_train.py`) is unit-tested but not exercised on a real VM.
 
 - **`ov-29` (`2026-11-26T01-38-ov-29-ink-fade-bleedthrough-aug-prob`) HARVESTED -> `DISCARD` (2026-11-30):** 3-arm `aug_prob ∈ {0.30, 0.55, 0.75}` 600-step scratch proxy on Colab L4 (`8,172 s`, stopped) falsified the `0.55` Pareto hypothesis (`0.55` worst on all aggregates: `all45` Tok/Note F1 `0.1059/0.0125` vs `0.75` `0.1118/0.0140` vs `0.30` `0.1083/0.0175`; `val_ce` `1.5331` vs `1.5276` vs `1.5319`) and was confounded by severe 600-step scratch under-training + un-warmed `0.995` EMA (`stress_ce_delta < 7e-5`, `hw_clean == hw_photo` bit-identical on A/C); keep default `aug_prob=0.75` for Iter 16b/17 (see `experiments/2026-11-26T01-38-ov-29-ink-fade-bleedthrough-aug-prob/OUTCOME.md`).
+
+### Iter 16a CLOSED (`ITERATE`, 2026-12-01) -> Iter 16b Prep Complete
+- **`iter16a_s2` (`checkpoints/iter16a_s2/`, Colab A100 `iter16a-s2-a100`, stopped cleanly at 8k STOP gate, saved ~75 CU):**
+  - `4k` EMA (`step_004000_suite31_hw.json`, `step_004000_northstar_v02/report.json`): `suite31_hw` PR `0.9422 / 0.9474`, HW `0.2406 / 0.2203` (HW LCS `0.3394 / 0.3127`), All-45 `0.7239 / 0.7212` (new records vs Iter 15 64k `0.7125 / 0.7150`); NorthStar v0.2 (Rust, `py_fallback=0`): `NS 32.29` (`+0.94` vs Iter 15 `31.35`), `TierW 57.11`, `CDR 87.87 / ALS 86.64 / RWP 88.06 / HWM 21.60`, `S_note 0.7964 / S_struct 0.8789 / S_expr 0.5838 / S_play 0.7679`, `median_wFPP 67.5`, `NMHR 0.0%` PASS.
+  - `8k` EMA (`step_008000_suite31_hw.json`, `step_008000_northstar_v02/report.json`, `1,928.94 s`): `suite31_hw` PR `0.9349` / **`0.9536`** (new PR photo record), HW `0.2410 / 0.2212` (flat vs 4k, LCS `0.3260`), All-45 `0.7190` / **`0.7257`** (new All-45 photo record), `decode_ok_clean 0.9333` (`printed_clean.decode_ok_rate=0.9677 < 0.99` on `aloha-oe` -> tripped 8k STOP gate, `STOP.flag` written); NorthStar v0.2 (100% Rust `3bc7c90`, `neg_gate=4` PASS `NMHR 0.0%`, `py_fallback=0`): `NS 32.23`, `TierW 56.69`, `CDR 85.08 / ALS 84.98 / RWP 87.69 / HWM 22.30` (`+0.70` vs 4k), `S_note 0.7849 / S_struct 0.8730 / S_expr 0.5891 / S_play 0.7697`, **`median_wFPP 50.5`** (down from `67.5`), `mean_NTSR 0.5579`, `rest_bar_excess 516`.
+- **Local A/B `iter16a_kdhw` (`--kd-hw-scale 0.5`, 4k EMA):** PR **`0.9530`** (new PR clean record) / `0.9423`, HW `0.2301` (`-1.05 pp` vs `s2`) / `0.2066` (`-1.37 pp` vs `s2`), All-45 `0.7281 / 0.7134` -> **keep `--kd-hw-scale 0.0` for Iter 16b**.
+- **Forensic Learnings (`D:\tmp\learn16a_4k\`, `D:\tmp\learn16a_4k_ns\`) & Fixes Landed Before Iter 16b:**
+  - `76f5023` (`70 passed`): Fixed smoking-gun `bar-rest` 2× upweighting bug in `uni_omr.py` & `train_uni_v2.py` (added `<staff>`/`voice-*`, removed `bar-rest` which had tripled HWM `hallucination_loop` CFs `2 -> 6`); fixed `--suppress-early-eos` (`eos_min_tokens_per_sys=180`), upgraded `--all-rest-gate` (`consecutive_rest_bars`), added `oemer_dewarp` `max_dy > 40px` guard.
+  - `mscz-rs` `3bc7c90` (`195 passed`): Fixed cutaway `7->3` staff alignment (`aloha-oe` `47.21 -> 91.17`, eliminates sole printed CFR) and mid-piece multi-staff clef overwrite (`joplin` drift `90.6% -> 0.0%`).
+  - `439debb` (`22 passed`): Fixed `eval_uni_northstar_infer.py` empty-beKern NC abstention (`INCONCLUSIVE -> PASS`).
+  - `hw-score-sim` v0.9 + v0.9.1 (`5064b99`, `d203486`, `dfa2d5b`): Rendered & merged `+4,599` verified realistic HW pages (`2,798` v0.9 + `1,200` v0.9.1 4-staff landscape `openscore_sq` `83.5% clef-C-3` `sp_1024 p50=5.53px` + `601` v0.9.1 dense faint-sepia archival, `0` OOV, `0` eval overlap) into `D:\tmp\uni_fullpage_iter16b_ready.jsonl` (`59,715` rows).
+  - Perf & guard wave (`8c94e4f`, `8f6dbf7`, `7148a51`, `f618a35`, `bf21d55`).
+- **Outcome & Successor:** `experiments/2026-11-30T18-10-iter16a-ordering-remix-24k/OUTCOME.md` (`ITERATE`) -> launching `iter16b` (`experiments/2026-12-01T00-20-iter16b-v091-structfix-24k/PLAN.md`) warm-starting from `step_008000_ema.pt` via `H100 > A100 > Local`.

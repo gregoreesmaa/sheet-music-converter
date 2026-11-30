@@ -272,16 +272,17 @@ Standing frontier prototypes built & CPU-verified ahead of schedule; queue on GP
 - [x] Harness honesty (Iter16 prep): truncation/no-EOS/rest-bar flags, decode_ok not blind to truncation, NC gate INCONCLUSIVE on missing predictions, reusable `tmp-train/mvd/watch_milestones.py` with rust/py-fallback counters.
 - [ ] Iter 16: fix HW bag-to-sequence ordering (canonical labels `bekern_canon.py` not yet wired), EOS/length control, real-HW GOLD (modelfree_slicer 0/48 accepted), sim realism (staff spacing 12 vs 7 px). Never train before the learn step is complete.
 
-### Iter 16 PLAN (2026-11-30): conservative `iter16a` (details: `docs/UNIOMR.md` §6)
-- Scope: Iter 15 recipe + ordering fixes on legacy 265-vocab preset; bekern-full -> Iter 17 (learn64: vocab fine, ordering is the leak).
+### Iter 16a CLOSED (`ITERATE`, 2026-12-01) -> Iter 16b LAUNCHING (`experiments/2026-12-01T00-20-iter16b-v091-structfix-24k/`)
 - [x] Generic tooling + 38 tests: `iter_recipe.py`, `iter_gates.py`, `gpu_guard.py`, `hf_prune.py`, `hf_ckpt_sync.py`, `run_local_iter.py`, `run_colab_iter.py`, `colab_remote_train.py`, `iter_eval_hook.py`, `scripts/run-iter-local.ps1`; `--struct-token-loss-weight` in trainer; `watch_milestones.py` GPU guard + gates.
-- [x] PREREQ data: built clean post-purge `D:\tmp\uni_fullpage_iter16.jsonl` (`55,261` rows, `1,130` poisoned real-HW rows purged, `bekern_canon` canonicalized, `0` OOV, `0` eval overlap); `v5_iter16_24k` weights updated in `1227152`.
-- [x] Launch (active, tracked in `experiments/2026-11-30T18-10-iter16a-ordering-remix-24k/`): `iter16a_s2` 24k warm-start from Iter 15 64k EMA on Colab A100 (`iter16a-s2-a100`) + `iter16a_kdhw` A/B arm (`--kd-hw-scale 0.5`) on local 4080S; gates at `8k / 16k / 24k` (`STOP => iterate`, no 64k burn).
+- [x] `iter16a` (`experiments/2026-11-30T18-10-iter16a-ordering-remix-24k/OUTCOME.md`): `iter16a_s2` stopped cleanly at 8k STOP gate (`printed_clean.decode_ok_rate=0.9677 < 0.99`, saved ~75 CU). 4k EMA: `suite31_hw` PR `0.9422 / 0.9474`, HW `0.2406 / 0.2203`, All-45 `0.7239 / 0.7212`; NS v0.2 `32.29` (`HWM 21.60`, `wFPP 67.5`). 8k EMA: PR `0.9349` / **`0.9536`** (record), HW `0.2410 / 0.2212`, All-45 `0.7190` / **`0.7257`** (record); NS v0.2 `32.23` (`HWM 22.30`, **`wFPP 50.5`**, `NMHR 0.0%` PASS). Local A/B `iter16a_kdhw` (`--kd-hw-scale 0.5`, 4k EMA): PR **`0.9530`** / `0.9423`, HW `0.2301 / 0.2066` (`-1.05 / -1.37 pp` vs `s2`) -> keep `--kd-hw-scale 0.0`.
+- [x] Post-16a forensic fixes (`D:\tmp\learn16a_4k\` + `D:\tmp\learn16a_4k_ns\`): fixed `bar-rest` 2× upweighting bug + added `<staff>`/`voice-*` anchors + decode guards/dewarp (`76f5023`, `70 passed`); `mscz-rs` cutaway `7->3` & mid-piece clef fixes (`3bc7c90`, `195 passed`); NorthStar empty-beKern NC abstention (`439debb`, `22 passed`); `hw-score-sim` v0.9 + v0.9.1 (`5064b99`, `d203486`, `dfa2d5b`) `+4,599` verified HW pages merged into `D:\tmp\uni_fullpage_iter16b_ready.jsonl` (`59,715` rows, `0` OOV, `0` eval overlap); training perf wave (`8c94e4f`, `8f6dbf7`, `7148a51`, `f618a35`) + `gpu_guard` (`bf21d55`).
+- [ ] **Launch `iter16b_s2`** (`experiments/2026-12-01T00-20-iter16b-v091-structfix-24k/PLAN.md`): warm-start from `step_008000_ema.pt` via `H100 > A100 > Local` (`24k` steps, `v5_iter16b_24k`, `8k/16k/24k` STOP gates).
 - [ ] Iter 17 candidates (speculative): bekern-full, permutation-aware ordering loss, sequence-level RL repair.
 
-### Finished-experiment conclusions 2026-11-30
+### Finished-experiment conclusions 2026-11-30 / 2026-12-01
 | experiment | verdict | note |
 |---|---|---|
+| iter16a-ordering-remix-24k | ITERATE | Stopped at 8k STOP gate (saved ~75 CU); new PR/All-45 photo records (`0.9536 / 0.7257`), `wFPP 50.5`, `HWM 22.30`; `--kd-hw-scale 0.0` won A/B (`+1.05/+1.37 pp` HW); fixed `bar-rest` 2× bug (`76f5023`) + `+4,599` v0.9/v0.9.1 HW pages -> successor `iter16b` |
 | iter15-pro200m-64k | ITERATE | NS same-pack 31.35 < Iter14 35.75; HW 0.21 < 0.25; ordering + 353x HW recycling; successor Iter 16a |
 | i15-05 spx13 tiling/HW-LoRA | DISCARD | -0.27 printed; wrong fallback ckpt |
 | i14-08 / i14-09 | DISCARD (failed) | script/Colab errors, untested |
