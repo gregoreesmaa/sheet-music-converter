@@ -102,6 +102,48 @@ def test_iter16a_is_legacy_vocab_conservative():
     assert "bekern" not in json.dumps(r.stage("s2_full").flags).lower()
 
 
+def test_v5_iter16_24k_stratified_preset():
+    expected_strata = {
+        "real_hw_archival",
+        "real_hw_pseudo",
+        "real_hw_stitched",
+        "synth_hw",
+        "legacy_printed",
+        "multi_renderer_printed",
+        "rare_printed",
+        "neg_control",
+    }
+    w = t.STRATIFIED_FULLPAGE_WEIGHTS_V5_ITER16_24K
+    assert set(w.keys()) == expected_strata
+    assert sum(w.values()) == pytest.approx(1.0, abs=1e-9)
+    hw_total = w["real_hw_archival"] + w["real_hw_pseudo"] + w["real_hw_stitched"] + w["synth_hw"]
+    pr_total = w["legacy_printed"] + w["multi_renderer_printed"] + w["rare_printed"]
+    assert hw_total == pytest.approx(0.595, abs=1e-9)
+    assert pr_total == pytest.approx(0.400, abs=1e-9)
+    assert w["neg_control"] == pytest.approx(0.005, abs=1e-9)
+    # Default in iter16a s2_full recipe
+    r = rec.get_recipe("iter16a")
+    assert r.stage("s2_full").flags["--stratified-preset"] == "v5_iter16_24k"
+    # Accepted by train_uni_v2 CLI parser and ArchivalStratifiedFullPageSampler
+    ns = t.build_arg_parser().parse_args(["--out-dir", "OUT", "--stratified-preset", "v5_iter16_24k"])
+    assert ns.stratified_preset == "v5_iter16_24k"
+    dummy_pairs = [
+        ("a_archival.jpg", "a.txt", "real_hw_archival"),
+        ("a_pseudo.jpg", "a.txt", "real_hw_pseudo"),
+        ("a_stitched.jpg", "a.txt", "real_hw_stitched"),
+        ("a_synth.jpg", "a.txt", "synth_hw"),
+        ("a_leg.jpg", "a.txt", "legacy_printed"),
+        ("a_mr.jpg", "a.txt", "multi_renderer_printed"),
+        ("a_rare.jpg", "a.txt", "rare_printed"),
+        ("a_neg.jpg", "a.txt", "neg_control"),
+    ]
+    sampler = t.ArchivalStratifiedFullPageSampler(dummy_pairs, preset="v5_iter16_24k")
+    assert set(sampler.active_weights.keys()) == expected_strata
+    assert sum(sampler.active_weights.values()) == pytest.approx(1.0, abs=1e-9)
+    for k, v in w.items():
+        assert sampler.active_weights[k] == pytest.approx(v, abs=1e-9)
+
+
 # ----------------------------------------------------------------------------- struct weights
 def test_struct_weights_hit_only_anchor_tokens():
     V = 265

@@ -2974,6 +2974,19 @@ STRATIFIED_FULLPAGE_WEIGHTS_V4_HW70: Dict[str, float] = {
     "neg_control": 0.005,
 }
 
+# Iter 16a 24k-step warm-start (384k presentations): caps real-HW repeats at ~74-77x/distinct page
+# (27.0% Real HW + 32.5% Synth HW = 59.5% HW / 40.0% Printed / 0.5% Neg):
+STRATIFIED_FULLPAGE_WEIGHTS_V5_ITER16_24K: Dict[str, float] = {
+    "real_hw_archival": 0.065,
+    "real_hw_pseudo": 0.130,
+    "real_hw_stitched": 0.075,
+    "synth_hw": 0.325,
+    "legacy_printed": 0.180,
+    "multi_renderer_printed": 0.180,
+    "rare_printed": 0.040,
+    "neg_control": 0.005,
+}
+
 _STITCHED_HW_MARKERS: Tuple[str, ...] = (
     "1s2s",
     "stitched",
@@ -3046,6 +3059,8 @@ class ArchivalStratifiedFullPageSampler(StratifiedFullPageSampler):
         preset_norm = str(preset or "v2").strip().lower()
         if weights is not None:
             raw_weights = dict(weights)
+        elif preset_norm == "v5_iter16_24k":
+            raw_weights = dict(STRATIFIED_FULLPAGE_WEIGHTS_V5_ITER16_24K)
         elif preset_norm == "v4_hw70":
             raw_weights = dict(STRATIFIED_FULLPAGE_WEIGHTS_V4_HW70)
         elif preset_norm == "v3":
@@ -3053,7 +3068,7 @@ class ArchivalStratifiedFullPageSampler(StratifiedFullPageSampler):
         else:
             raw_weights = dict(STRATIFIED_FULLPAGE_WEIGHTS_V2)
         support_v3 = (
-            preset_norm in ("v3", "v4_hw70")
+            preset_norm in ("v3", "v4_hw70", "v5_iter16_24k")
             or "real_hw_pseudo" in raw_weights
             or "neg_control" in raw_weights
         )
@@ -3500,7 +3515,7 @@ def _build_datasets_and_iters(
             if strat_preset is None:
                 strat_preset = "v2" if bool(getattr(args, "split_archival_hw", False)) else "v1"
             strat_preset = str(strat_preset).strip().lower()
-            if strat_preset in ("v2", "v3", "v4_hw70"):
+            if strat_preset in ("v2", "v3", "v4_hw70", "v5_iter16_24k"):
                 fp_strat_sampler: Optional[StratifiedFullPageSampler] = ArchivalStratifiedFullPageSampler(
                     fp_tr, preset=strat_preset
                 )
@@ -5116,9 +5131,9 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--stratified-fullpage", action="store_true", default=True)
     p.add_argument(
         "--stratified-preset",
-        choices=["v1", "v2", "v3", "v4_hw70"],
+        choices=["v1", "v2", "v3", "v4_hw70", "v5_iter16_24k"],
         default=None,
-        help="Stratified full-page weight preset: v1 (5-bucket), v2 (6-bucket archival), v3 (8-bucket w/ real_hw_pseudo & neg_control), v4_hw70 (30/70 HW-heavy promoted in i15-09)",
+        help="Stratified full-page weight preset: v1 (5-bucket), v2 (6-bucket archival), v3 (8-bucket w/ real_hw_pseudo & neg_control), v4_hw70 (30/70 HW-heavy promoted in i15-09), v5_iter16_24k (59.5/40/0.5 HW/Printed/Neg, ~74-77x real-HW repeat cap over 24k)",
     )
     p.add_argument(
         "--split-archival-hw",

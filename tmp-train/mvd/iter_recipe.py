@@ -193,7 +193,7 @@ def recipe_iter16a() -> Recipe:
             "--strip-batch-size": 4,
             "--max-systems-per-page": 16,
             "--stratified-fullpage": True,
-            "--stratified-preset": "v4_hw70",
+            "--stratified-preset": "v5_iter16_24k",
             "--val-count": 16,
             "--val-real-hw-count": 16,
             "--fullpage-max-dim": 1536,
