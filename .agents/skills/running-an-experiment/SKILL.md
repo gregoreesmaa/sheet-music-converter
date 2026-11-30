@@ -8,6 +8,7 @@ description: Mandatory lifecycle playbook for creating, tracking, checkpointing,
 Every experiment in `sheet-music-converter` — whether local (`RTX 4080 SUPER`) or cloud (`Modal`, `Kaggle`) — MUST live in its own timestamped folder under `experiments/` and follow this exact lifecycle.
 
 Cross-references:
+- **Mandatory pre-launch perf gate (flagship `iter` runs):** `.agents/skills/optimize-training-perf/SKILL.md`
 - Cloud round-robin routing & platform rules: `.agents/skills/test-in-cloud/SKILL.md`
 - Provider playbooks: `cloud-modal`, `cloud-kaggle`, `cloud-huggingface`
 - Mandatory post-eval forensic loop: `.agents/skills/learn-from-suite31/SKILL.md`
@@ -75,7 +76,7 @@ Must record:
 
 ## 3. Mandatory 5-Step Lifecycle & Git Checkpointing
 
-1. **Create & Plan:** Create `experiments/YYYY-MM-DDTHH-MM-<slug>/` with `README.md` and `PLAN.md`, and add a row to `experiments/README.md` (or keep it current).
+1. **Create & Plan (with Mandatory Pre-Launch Perf Gate):** Create `experiments/YYYY-MM-DDTHH-MM-<slug>/` with `README.md` and `PLAN.md`, and add a row to `experiments/README.md` (or keep it current). **Before launching any flagship `iter` training run (or `>= 4k`-step GPU run), activate `.agents/skills/optimize-training-perf/SKILL.md`**, pass the 20-step perf gate (`GPU util >= 85%`, `data-wait <= 15%`, Windows 4080S `VRAM <= 13.8 GB`) + Parity Gate, and record the measured `steps/s`, `samples/s`, `tokens/s`, and peak VRAM in `PLAN.md`.
 2. **Commit & Push BEFORE Launch:**
    ```powershell
    git add experiments/YYYY-MM-DDTHH-MM-<slug>/

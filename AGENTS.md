@@ -81,6 +81,12 @@ resolves to the WSL stub and fails. Each crate also runs standalone —
   causes) → change (fix code/data/tests, commit & push) → repeat**. Never
   launch a new training run without completing the forensic learn step
   first.
+- **Pre-launch training perf gate (MANDATORY):** Before committing to or
+  launching ANY flagship `iter` training run (Local 4080 SUPER, Colab
+  A100/H100/L4, or `>= 4k`-step GPU run), activate
+  `.agents/skills/optimize-training-perf/SKILL.md` and pass the 20-step perf
+  gate (`GPU util >= 85%`, `data-wait <= 15%`, Windows 4080S `VRAM <= 13.8 GB`)
+  plus the numerical/gradient Parity Gate before launching.
 - **Git checkpoint before training:** Always run tests, commit, and push
   (using `Gregor Eesmaa <6941817+gregoreesmaa@users.noreply.github.com>`)
   after every set of code/doc changes **before** launching a new GPU
@@ -106,6 +112,10 @@ resolves to the WSL stub and fails. Each crate also runs standalone —
   on disk, what is queued, what is next. Numbers there are measured, not
   projected.
 - `docs/UNIOMR.md` — UniOMR neural OMR architecture, training, and eval reference.
+- `.agents/skills/optimize-training-perf/SKILL.md` — mandatory pre-launch
+  20-step training perf gate, 3-axis optimization checklist, empirical speed
+  ledger, and numerical/gradient parity gate (activate before any flagship
+  `iter` training run).
 - `.agents/skills/learn-from-suite31/SKILL.md` — workspace skill for the
   post-evaluation forensic learning loop on `suite31_hw` runs.
 - `.agents/skills/hw-gold-harvest/SKILL.md` — mandatory real-HW GOLD matching &

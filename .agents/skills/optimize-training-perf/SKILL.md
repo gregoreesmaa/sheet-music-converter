@@ -1,0 +1,108 @@
+---
+name: optimize-training-perf
+description: Mandatory pre-launch training performance gate and 3-axis optimization playbook for sheet-music-converter. MUST activate BEFORE launching any flagship `iter` training run (Local RTX 4080 SUPER, Colab A100/H100/L4, or multi-hour ablation) to pass the 20-step perf gate, verify hardware-tier profiles, and enforce numerical/gradient parity before committing GPU hours.
+---
+
+# Optimize Training Perf — Mandatory Pre-Launch Performance Gate
+
+**Trigger (MANDATORY):** Activate this skill **BEFORE** committing to or launching ANY flagship `iter` training run (`Iter 16+`, `s1_strip` / `s2_full`, or any `>= 4k`-step local/cloud GPU run). Never burn 10–40 hours of GPU compute on an unprofiled data pipeline, silent cuDNN stall, or underutilized batch shape.
+
+Cross-references:
+- Experiment lifecycle & pre-launch checklist: `.agents/skills/running-an-experiment/SKILL.md`
+- Cloud routing & H100 > A100 > Local fallback: `.agents/skills/test-in-cloud/SKILL.md`
+- Platform profiles & recipe builder: `tmp-train/mvd/iter_recipe.py`
+
+---
+
+## 1. Mandatory Pre-Launch 20-Step Perf Gate
+
+Before launching any 24k–64k flagship run (or after changing data loading, augmentations, model architecture, losses, optimizer, or `PlatformProfile`), run a **20-step warm benchmark** (discarding steps 1–5 for warmup/allocator stabilization; measuring steps 6–20) on the target hardware tier and record all 6 metrics in the experiment's `PLAN.md`:
+
+| Metric | How to Measure | Pass Threshold | Hard Fail / Fix First |
+|---|---|---|---|
+| **`steps/s`** | Wall-clock optimizer steps/sec (steps 6–20) | Meets or beats Empirical Speed Ledger target for tier | Regression `> 10%` vs tier baseline |
+| **`samples/s`** | `steps/s × batch_size × grad_accum` | Monotonic with tier compute | Drops after a code/recipe edit |
+| **`tokens/s`** | Total non-pad decoder target tokens/sec | Logged for apples-to-apples seq-len comparison | Unexplained drop vs baseline |
+| **Data-load wait %** | `t_data / t_step × 100` (time blocked on `next(iter)`) | **`<= 15%`** | **`> 15%`** → fix Axis 1 before launching |
+| **GPU util %** | `nvidia-smi` / `torch.cuda.Event` busy fraction | **`>= 85%`** | **`< 85%`** → fix Axis 1 or Axis 3 before launching |
+| **Peak VRAM** | `torch.cuda.max_memory_allocated()` + `reserved` | **Windows 4080S: `<= 13.8 GB`**; **A100-40GB: `<= 36 GB`**; **H100-80GB: `<= 72 GB`** | **`> 13.8 GB` on Windows 4080S** (WDDM silently swaps to system RAM!) |
+
+**Gate Rule:** If ANY metric hits **Hard Fail**, **DO NOT launch the full run**. Diagnose along the 3 axes below, fix, pass the Parity Gate (§4), and re-run the 20-step perf gate until GREEN.
+
+---
+
+## 2. 3-Axis Optimization Checklist
+
+### Axis 1 — DataLoader / Augmentation / Collate CPU Pipeline
+- **Zero-starvation prefetching:**
+  - **Windows (`local`):** Use `num_workers=0` + `prefetch_threads=4..6` (`AsyncThreadPrefetcher`) so there is zero `spawn` respawn/pickle overhead and `pin_memory=False` (never call `pin_memory()` inside background threads on Windows WDDM — `cudaHostAlloc` takes a global CUDA driver lock and stalls the GPU thread).
+  - **Linux (`colab_*`):** Use `num_workers > 0` with `persistent_workers=True`, `prefetch_factor=2..4`, `pin_memory=True`, and `prefetch_threads=0` (avoid dead flags). In `mixed` curriculum, do **not** oversubscribe vCPUs by giving all 3 DataLoaders (`strip`, `hw_strip`, `fullpage`) full worker counts; cap auxiliary strip loaders to `<= 2` workers.
+- **Image decode & augmentation hygiene:**
+  - Keep images `uint8` across IPC/collate (`return_uint8=True`) and normalize/cast to `BF16` on GPU (`non_blocking=True` on pinned Linux tensors).
+  - Profile CPU-heavy augmentations (`rism_fda`, `rism_adain`, geometric warps, PIL resize); hoist invariant precomputations, avoid redundant RGB/grayscale round-trips, and move pure-tensor ops to GPU when bit-compatible.
+- **Collate & bucket efficiency:**
+  - Keep `--fixed-hw-buckets` enabled on multi-scale runs so `(H, W)` shapes stay finite and aspect-length bucketing minimizes padding waste.
+  - Ensure no per-step disk stat/glob or JSON re-parsing inside `__getitem__`.
+
+### Axis 2 — Forward / Loss / KD / MTP / Muon Compute & Memory
+- **Attention & precision:**
+  - Always use `--bf16` on Ampere/Ada/Hopper (`cc >= 8.0`) with TF32 matmuls enabled.
+  - Keep `EFFICIENT_ATTENTION` (CUTLASS) on Windows/Ampere/Ada; allow FlashAttention-2 on Linux `cc >= 8.0` and cuDNN SDPA only on Linux Hopper (`cc >= 9.0`).
+- **Auxiliary heads, KD & MTP:**
+  - Gate KD (`--kd-prob`, `--kd-stop-frac`, `--teacher-max-dim 1024`) and run teacher forward under `torch.inference_mode()` + `BF16` autocast; drop all KD flags when `--teacher-ckpt` is unset.
+  - Avoid redundant full-vocab `[B, T, V]` FP32 materializations in CE / label-smoothing / MTP / BD3-repair / state-expr-struct loss weighting; fuse or chunk where possible.
+- **Optimizer & EMA:**
+  - Use fused AdamW (`fused=True` on CUDA) for non-Muon params; batch/amortize Newton-Schulz orthogonalization in Muon where numerically equivalent.
+  - Keep GPU-resident EMA (`--gpu-ema-every 5` on long runs) with in-place `lerp_` / `_foreach_lerp_` rather than Python per-parameter loops.
+  - Avoid per-step `.item()` / `torch.cuda.synchronize()` calls outside `--log-every` boundaries!
+
+### Axis 3 — Hardware-Tier Tuning (`iter_recipe.py` `PlatformProfile`)
+- **Windows RTX 4080 SUPER (16 GB, Ada SM 8.9):**
+  - **MANDATORY:** `--no-cudnn`, NCHW (NEVER `--channels-last` — Windows cuDNN 9.10 spends `~5.12 s` per unseen `(H, W)` shape recompiling `convolution_backward`, a **33.3×** slowdown).
+  - Keep CUTLASS `EFFICIENT_ATTENTION` (NEVER force `CUDNN_ATTENTION`, **49×** slowdown).
+  - Keep `fullpage_max_dim <= 1280`, `batch_size=1`, peak VRAM **`<= 13.8 GB`** (WDDM swap cliff).
+  - Launch with `.\.venv\Scripts\python.exe -u` (unbuffered stdout).
+- **Linux Colab A100 (40 GB, Ampere SM 8.0):**
+  - Keep `--channels-last` **OFF** (causes fused-Adam resume crash on Colab; enforced by `iter_recipe.py`).
+  - Linux cuDNN + `--fixed-hw-buckets` (`cudnn.benchmark = True`) is fast — do NOT pass `--no-cudnn`.
+  - Saturate with `bs=4, ga=4` (`eff_bs=16`), `max_dim=1536`, and scaled `strip_batch_size >= 8`.
+- **Linux Colab H100 (80 GB, Hopper SM 9.0):**
+  - Keep `--channels-last` **OFF**; keep Flash + cuDNN SDPA enabled (`cc >= 9.0`).
+  - Saturate with `bs=8, ga=2` (`eff_bs=16`), `max_dim=1536`, `strip_batch_size >= 16`.
+  - Evaluate **selective or disabled `--grad-checkpoint`** (`grad_checkpoint=False` if 20-step peak VRAM `<= 72 GB` — saves ~20–30% encoder+decoder recomputation FLOPs) and **`torch.compile`** (dynamic/bucketed blocks, verified against Parity Gate).
+- **Linux Colab L4 (24 GB, Ada SM 8.9):**
+  - Start at `bs=1, ga=16` (or benchmark `bs=2, ga=8` in 20-step gate if VRAM `<= 21 GB`).
+
+---
+
+## 3. Empirical Speed Ledger
+
+Update this table whenever a verified 20-step perf gate or flagship run establishes a new measured throughput:
+
+| Hardware Tier | Precision & Flags | Eff. Batch (`bs × ga`) | Baseline (`iter15` / `iter16a`) | Target (Pre-Launch Goal) | Notes |
+|---|---|---|---|---|---|
+| **Local RTX 4080 SUPER** (Win11, 16 GB) | BF16, NCHW, `--no-cudnn`, `1280px` | `1 × 8 = 8` (or `1 × 16 = 16`) | `0.25` → `0.45–0.53 steps/s` | `>= 0.55 steps/s` (`eff_bs=8`) | Keep VRAM `<= 13.8 GB`; fix `num_workers=0` + `AsyncThreadPrefetcher` |
+| **Colab A100** (Linux, 40 GB) | BF16, NCHW, cuDNN+buckets, `1536px` | `4 × 4 = 16` | `0.46 steps/s` | **`>= 0.70 steps/s`** | Cut DataLoader oversubscription; fuse/eliminate syncs; scale strip bs |
+| **Colab H100** (Linux, 80 GB) | BF16, NCHW, cuDNN+Flash+Hopper SDPA, `1536px` | `8 × 2 = 16` | *(TBD — record first 20-step gate)* | **`>= 1.50 steps/s`** | Test `grad_checkpoint=False` + `torch.compile` within `<= 72 GB` VRAM |
+| **Colab L4** (Linux, 24 GB) | BF16, NCHW, cuDNN+buckets, `1536px` | `1 × 16 = 16` | *(TBD)* | `>= 0.18 steps/s` | Test `bs=2, ga=8` within `<= 21 GB` VRAM |
+
+---
+
+## 4. Parity Gate (Non-Negotiable)
+
+**Every performance optimization MUST pass numerical + gradient parity unit tests on CPU (and/or 20-step GPU smoke) BEFORE launch:**
+
+1. **Forward Numerical Parity:** Optimized path vs reference path on identical fixed-seed batch matches within:
+   - FP32: `max_abs_diff <= 1e-5` (or `rtol=1e-4, atol=1e-5`)
+   - BF16: `max_abs_diff <= 2e-2` and relative loss diff `<= 1e-3`
+2. **Backward Gradient Parity:** All trainable parameter `.grad` tensors exist, are finite (zero `NaN`/`Inf`), and match reference gradients within dtype tolerance (cosine similarity `>= 0.9999` in FP32, `>= 0.999` in BF16).
+3. **Checkpoint & Resume Parity:** Save → reload (`--resume`) succeeds with zero optimizer-state / memory-format crashes (specifically catching `--channels-last` / fused-Adam mismatches) and reproduces identical next-step loss.
+4. **Determinism & Safety:** `iter_recipe.py` denylist checks pass (`0` eval/quarantined path leaks), and all existing `pytest` unit tests stay green before `git commit && git push`.
+
+---
+
+## 5. Empirical Learnings & Gotchas
+
+- **[2026-11-30] `iter_recipe.py` `local` `num_workers=2` bypassed `AsyncThreadPrefetcher`:** `train_uni_v2.py` only enables `AsyncThreadPrefetcher` when `prefetch_threads > 0 and args.num_workers == 0`. Setting `num_workers=2` on Windows forced `spawn` DataLoader without `persistent_workers` AND turned on `pin_memory=True` on Windows WDDM, while `prefetch_threads=4` still clamped `torch.set_num_threads(1)`.
+- **[2026-11-30] `mixed` curriculum 3× worker multiplication on Colab:** `strip`, `hw_strip`, and `fullpage` loaders each receive `num_workers` with `persistent_workers=True, prefetch_factor=4`, spawning `18` persistent workers on A100 (`num_workers=6`) and `24` on H100 (`num_workers=8`).
+- *(Amend this section immediately whenever any agent discovers a new perf bottleneck, profiler trap, or throughput win!)*
