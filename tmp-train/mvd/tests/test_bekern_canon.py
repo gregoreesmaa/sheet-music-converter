@@ -378,3 +378,108 @@ def test_iter15_500_page_sample_idempotency_and_equivalence() -> None:
                     orig_path, cand_path, ASER_BIN, td_p, f"real_{idx}"
                 )
                 assert ok, f"Real iter15 equivalence mismatch on {orig_path}: {err}"
+
+
+# ---------------------------------------------------------------------------
+# 4. D1-02: UniStripDataset `--canonicalize-strips` wiring & CLI tests
+# ---------------------------------------------------------------------------
+
+
+def _extract_note_events(toks: list[str]) -> collections.Counter[tuple[str, str, str]]:
+    """Extract multiset of `(dur, step, octave)` note events from a bekern stream."""
+    ev: collections.Counter[tuple[str, str, str]] = collections.Counter()
+    n = len(toks)
+    i = 0
+    while i < n:
+        if (
+            toks[i] in bc.DURATIONS
+            and i + 2 < n
+            and toks[i + 1] in bc.STEPS
+            and bc._is_octave(toks[i + 2])
+        ):
+            ev[(toks[i], toks[i + 1], toks[i + 2])] += 1
+            i += 3
+        else:
+            i += 1
+    return ev
+
+
+def test_canonicalize_bekern_alias_idempotent_and_preserves_notes() -> None:
+    raw_str = (
+        "clef-G-2 time-4-4 key+0 time-4-4 dyn-f dyn-f "
+        "voice-1 quarter G 5 chord quarter C 4 "
+        "voice-2 half E 3 "
+        "voice-1 quarter D 5 "
+        "voice-2 half F 3 bar"
+    )
+    canon_str = bc.canonicalize_bekern(raw_str)
+    assert isinstance(canon_str, str)
+    # Idempotent
+    assert bc.canonicalize_bekern(canon_str) == canon_str
+    # List form matches string form
+    canon_toks = bc.canonicalize_bekern(raw_str.split())
+    assert isinstance(canon_toks, list)
+    assert canon_toks == canon_str.split()
+    assert bc.canonicalize_bekern(canon_toks) == canon_toks
+    # Fixes leading header order + redundant beat-0 time + duplicate dyn + voice interleave + chord sort
+    assert canon_str == (
+        "clef-G-2 key+0 time-4-4 dyn-f "
+        "voice-1 quarter C 4 chord quarter G 5 quarter D 5 "
+        "voice-2 half E 3 half F 3 bar"
+    )
+    # Exact note events preserved
+    assert _extract_note_events(raw_str.split()) == _extract_note_events(canon_toks)
+
+
+def test_uni_strip_dataset_canonicalize_strips_flag(tmp_path: pathlib.Path) -> None:
+    from PIL import Image
+    import data as mvd_data
+    import uni_omr
+
+    img_path = tmp_path / "strip_001.png"
+    bekern_path = tmp_path / "strip_001-bekern.txt"
+    Image.new("RGB", (256, 64), (255, 255, 255)).save(img_path)
+
+    raw_toks = (
+        "clef-G-2 time-4-4 key+0 time-4-4 dyn-p dyn-p "
+        "voice-1 quarter G 4 chord quarter C 4 "
+        "voice-2 quarter E 3 "
+        "voice-1 quarter D 4 "
+        "voice-2 quarter F 3 bar"
+    ).split()
+    bekern_path.write_text(" ".join(raw_toks) + "\n", encoding="utf-8")
+
+    # Default (canonicalize_strips=False): backward-compatible (keeps beat-0 dup time & dup dyn)
+    ds_off = uni_omr.UniStripDataset([(img_path, bekern_path)], augment=False)
+    assert ds_off.canonicalize_strips is False
+    seq_off = ds_off[0]["seq"].tolist()
+    toks_off = mvd_data.decode(seq_off[1:-1])
+    assert toks_off.count("time-4-4") == 2
+    assert toks_off.count("dyn-p") == 2
+
+    # Opt-in (canonicalize_strips=True): full bekern_canon applied, cached, idempotent
+    ds_on = uni_omr.UniStripDataset(
+        [(img_path, bekern_path)], augment=False, canonicalize_strips=True
+    )
+    assert ds_on.canonicalize_strips is True
+    seq_on_1 = ds_on[0]["seq"].tolist()
+    assert 0 in ds_on._seq_cache
+    seq_on_2 = ds_on[0]["seq"].tolist()
+    assert seq_on_1 == seq_on_2
+
+    toks_on = mvd_data.decode(seq_on_1[1:-1])
+    assert toks_on == bc.canonicalize_bekern(raw_toks)
+    assert bc.canonicalize_bekern(toks_on) == toks_on
+    assert toks_on.count("time-4-4") == 1
+    assert toks_on.count("dyn-p") == 1
+    assert _extract_note_events(raw_toks) == _extract_note_events(toks_on)
+
+
+def test_train_uni_v2_canonicalize_strips_cli_flag() -> None:
+    import train_uni_v2
+
+    ap = train_uni_v2.build_arg_parser()
+    ns_default = ap.parse_args([])
+    assert ns_default.canonicalize_strips is False
+    ns_on = ap.parse_args(["--canonicalize-strips"])
+    assert ns_on.canonicalize_strips is True

@@ -3381,6 +3381,7 @@ def _build_datasets_and_iters(
             flush=True,
         )
 
+    canonicalize_strips = bool(getattr(args, "canonicalize_strips", False))
     if st_tr or st_va:
         st_train_ds = UniStripDataset(
             st_tr,
@@ -3395,6 +3396,7 @@ def _build_datasets_and_iters(
             rism_fda_prob=rism_fda_prob,
             rism_adain_prob=rism_adain_prob,
             rism_fda_beta=rism_fda_beta,
+            canonicalize_strips=canonicalize_strips,
         )
         if st_tr:
             clean_datasets_for_cache.append((
@@ -3407,6 +3409,7 @@ def _build_datasets_and_iters(
                     augment=False,
                     kind="strip",
                     return_uint8=True,
+                    canonicalize_strips=canonicalize_strips,
                 ),
             ))
         strip_val_ds = UniStripDataset(
@@ -3417,6 +3420,7 @@ def _build_datasets_and_iters(
             augment=False,
             kind="strip",
             return_uint8=True,
+            canonicalize_strips=canonicalize_strips,
         ) if st_va else None
         if prefetch_threads > 0 and args.num_workers == 0 and len(st_tr) > 0:
             pf = AsyncThreadPrefetcher(
@@ -3457,6 +3461,7 @@ def _build_datasets_and_iters(
             rism_fda_prob=rism_fda_prob,
             rism_adain_prob=rism_adain_prob,
             rism_fda_beta=rism_fda_beta,
+            canonicalize_strips=canonicalize_strips,
         )
         if hw_tr:
             clean_datasets_for_cache.append((
@@ -3469,6 +3474,7 @@ def _build_datasets_and_iters(
                     augment=False,
                     kind="hw_strip",
                     return_uint8=True,
+                    canonicalize_strips=canonicalize_strips,
                 ),
             ))
         hw_strip_val_ds = UniStripDataset(
@@ -3479,6 +3485,7 @@ def _build_datasets_and_iters(
             augment=False,
             kind="hw_strip",
             return_uint8=True,
+            canonicalize_strips=canonicalize_strips,
         ) if hw_va else None
         if prefetch_threads > 0 and args.num_workers == 0 and len(hw_tr) > 0:
             pf = AsyncThreadPrefetcher(
@@ -5080,6 +5087,15 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--hw-frac", type=float, default=0.30)
     p.add_argument("--strip-dirs", nargs="*", default=[])
     p.add_argument("--hw-strip-dirs", nargs="*", default=[])
+    p.add_argument(
+        "--canonicalize-strips",
+        action="store_true",
+        default=False,
+        help=(
+            "Opt-in D1-02: apply bekern_canon.canonicalize_bekern() to UniStripDataset "
+            "labels on load (cached, idempotent; default False for backward compat)."
+        ),
+    )
     p.add_argument("--fullpage-dirs", nargs="*", default=[])
     p.add_argument("--fullpage-manifest", type=str, default=None)
     p.add_argument("--max-systems-per-page", type=int, default=16, help="Drop full-page rows with more than this many systems (default: 16; 0 disables)")

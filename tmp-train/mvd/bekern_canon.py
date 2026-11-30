@@ -590,6 +590,16 @@ def canonicalize_bekern_text(text: str) -> str:
     return " ".join(canon)
 
 
+def canonicalize_bekern(stream: str | list[str]) -> str | list[str]:
+    """Convenience entry point: canonicalize either a `bekern` token list or text string.
+
+    Idempotent on both `str` and `list[str]`, preserving exact decoded note events.
+    """
+    if isinstance(stream, str):
+        return canonicalize_bekern_text(stream)
+    return canonicalize_bekern_tokens(list(stream))
+
+
 def diff_canonicalization(tokens: list[str]) -> dict[str, int]:
     """Return per-category counts of canonicalization changes applied to `tokens`."""
     counts = {

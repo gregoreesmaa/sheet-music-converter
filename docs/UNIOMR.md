@@ -135,11 +135,11 @@ Once `UniOMR` (`43.5M` teacher) clears `>= 0.90` Strict Note F1 across both prin
 | `--struct-token-loss-weight 2.0` (CE x2 on `<sys>`, `<staff>`, `bar*`) | system/measure anchors -> ordering | one flag, default 1.0 bit-identical, low | **implemented** (+tests) |
 | CASS (scheduled-sampling-style, model preds in context) from 20% not 35% | exposure bias on long scrambled seqs | flag only, low | in recipe |
 | bar-clean real-HW strips kept at 15% (mixed 0.85) + `v4_hw70` stratification | dense HW ordering signal, full-page for cross-system | low (same as Iter 15 local stage 2) | in recipe |
-| `bekern_canon` labels (I1 regrouping of voices/chords) | removes label-order ambiguity (a *cause* of unlearnable ordering) | medium: needs `recanon_i1.py` pass over the manifest+strips, then re-verify round-trip | **prerequisite data step, not wired in trainer** |
+| `bekern_canon` labels (I1 regrouping of voices/chords) | removes label-order ambiguity (a *cause* of unlearnable ordering) | low: full-page manifest wired via `build_iter16_manifest.py`; strips opt-in via `--canonicalize-strips` (default `False` for compat; recommended `True` for `iter16b`) | **implemented** (`UniStripDataset` + `train_uni_v2.py` + tests) |
 | Remixed HW manifest: compose ~84 Debussy pages (P0), grow RISM pseudo 792 -> 2-3k (P1), bar-clean `hw-sim` (P2) | archival rows recycled ~353x -> memorisation | data work (other tracks); HW weight held constant late | pending data |
 | KD on HW rows (`--kd-hw-scale 0.5`, Iter14 teacher is ahead on HW 0.265 vs 0.21) | HW ordering via better teacher | medium: teacher noise on real HW; A/B arm only | `--set kd-hw-scale=0.5` |
 | System/measure-level ordering loss (permutation-aware / per-measure LCS reward), sequence-level RL repair | direct ordering objective | high effort, speculative | Iter 17 |
-| Eval-side: EOS/length control, truncation + rest-bar flags (already in harness) | k421-style early stop | harness | done (Iter 15 close-out) |
+| Eval-side: EOS/length control, truncation + rest-bar flags + opt-in active decode guards (`--suppress-early-eos`, `--all-rest-gate`, default OFF) | `clara`/`k421` early stop & `aloha-oe` all-rest margin hallucinations | harness (`decode_flags.py` + `eval_uni_suite31.py` + `eval_uni_northstar_infer.py`) | **implemented** (post-hoc flags + opt-in active guards + tests) |
 
 Smoke ablation (CPU, `test_iter_infra.py`): with weight 2.0 the share of CE mass on anchor tokens rises >1.3x on a
 synthetic batch; this validates the plumbing only, **not** an accuracy gain (needs the 8k/16k gates).

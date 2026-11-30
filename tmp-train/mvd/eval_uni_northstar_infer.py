@@ -38,6 +38,13 @@ def build_args() -> argparse.Namespace:
     ap.add_argument("--max-dim", type=int, default=1536)
     ap.add_argument("--max-len", type=int, default=3584)
     ap.add_argument("--limit-pages", type=int, default=0)
+    ap.add_argument("--suppress-early-eos", action="store_true", default=False)
+    ap.add_argument("--eos-penalty", type=float, default=8.0)
+    ap.add_argument("--eos-min-sys-gap", type=int, default=2)
+    ap.add_argument("--eos-min-tokens-per-sys", type=int, default=28)
+    ap.add_argument("--all-rest-gate", action="store_true", default=False)
+    ap.add_argument("--all-rest-max-bars", type=int, default=3)
+    ap.add_argument("--all-rest-penalty", type=float, default=10.0)
     return ap.parse_args()
 
 
@@ -56,6 +63,13 @@ def main() -> int:
         use_grammar=True,
         strict_grammar=False,
         use_mtp_spec=True,
+        suppress_early_eos=bool(args.suppress_early_eos),
+        eos_penalty=float(args.eos_penalty),
+        eos_min_sys_gap=int(args.eos_min_sys_gap),
+        eos_min_tokens_per_sys=int(args.eos_min_tokens_per_sys),
+        all_rest_gate=bool(args.all_rest_gate),
+        all_rest_max_bars=int(args.all_rest_max_bars),
+        all_rest_penalty=float(args.all_rest_penalty),
     )
     _, _, eos_id, _, _, _ = E._vocab_spec(int(cfg.vocab_size))
     manifest = json.loads(Path(args.manifest).read_text(encoding="utf-8"))
@@ -106,6 +120,8 @@ def main() -> int:
         hit_eos = eos_id in seq_ids[1:]
         if not hit_eos:
             toks = E.trim_truncated_tokens(toks)
+        if bool(args.all_rest_gate):
+            toks, _ = decode_flags.filter_all_rest_systems(toks)
         hyp_toks, _ = E.stitch_uni_tokens(toks)
         # No reference bekern on NorthStar: only no_eos/rest-bar are measurable.
         page_flags[pid] = decode_flags.decode_flags(hit_eos=hit_eos, hyp_toks=hyp_toks)

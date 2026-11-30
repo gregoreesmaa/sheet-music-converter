@@ -110,6 +110,10 @@ try:
     import grammar  # noqa: E402
 except Exception:
     grammar = None  # type: ignore[assignment]
+try:
+    import bekern_canon  # noqa: E402
+except Exception:
+    bekern_canon = None  # type: ignore[assignment]
 
 # ---------------------------------------------------------------------------
 # Vocabulary: preserves all data.VOCAB + PAD/BOS/EOS IDs verbatim, and appends
@@ -4043,6 +4047,13 @@ def _maybe_canonicalize_voices(tokens: List[str], enabled: bool) -> List[str]:
     return tokens
 
 
+def _maybe_canonicalize_bekern(tokens: List[str], enabled: bool) -> List[str]:
+    """Optionally apply full deterministic ``bekern_canon.canonicalize_bekern`` normalization."""
+    if enabled and bekern_canon is not None and hasattr(bekern_canon, "canonicalize_bekern"):
+        return list(bekern_canon.canonicalize_bekern(tokens))
+    return tokens
+
+
 class UniStripDataset(Dataset):
     """Real single-staff strip dataset ``(png, *-bekern.txt)``."""
 
@@ -4062,6 +4073,7 @@ class UniStripDataset(Dataset):
         rism_adain_prob: float = 0.0,
         rism_fda_beta: float = 0.02,
         canonicalize_voices: bool = True,
+        canonicalize_strips: bool = False,
         bekern_version: str = "v1",
     ) -> None:
         self.pairs = list(pairs)
@@ -4078,6 +4090,7 @@ class UniStripDataset(Dataset):
         self.rism_adain_prob = float(max(0.0, min(1.0, rism_adain_prob)))
         self.rism_fda_beta = float(rism_fda_beta)
         self.canonicalize_voices = bool(canonicalize_voices)
+        self.canonicalize_strips = bool(canonicalize_strips)
         self.bekern_version = str(bekern_version).strip().lower()
         self._seq_cache: Dict[int, np.ndarray] = {}
 
@@ -4112,7 +4125,11 @@ class UniStripDataset(Dataset):
 
         cached_seq = self._seq_cache.get(sample_idx)
         if cached_seq is None:
-            toks = _maybe_canonicalize_voices(data.load_bekern(bekern_path), self.canonicalize_voices)
+            raw_toks = data.load_bekern(bekern_path)
+            if self.canonicalize_strips:
+                toks = _maybe_canonicalize_bekern(raw_toks, enabled=True)
+            else:
+                toks = _maybe_canonicalize_voices(raw_toks, self.canonicalize_voices)
             ids = _cap_token_ids([BOS_ID] + data.encode(toks) + [EOS_ID], self.max_seq_len)
             cached_seq = np.asarray(ids, dtype=_SEQ_CACHE_DTYPE)
             self._seq_cache[sample_idx] = cached_seq

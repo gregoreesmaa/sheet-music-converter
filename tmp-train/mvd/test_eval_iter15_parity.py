@@ -264,9 +264,16 @@ def test_load_uni_checkpoint_yoco_cross_banks_tuple_and_no_cudnn_flag(tmp_path: 
 
 
 def test_export_onnx_rejects_iter15_flags(tiny_iter15, tmp_path: Path) -> None:
+    from dataclasses import replace
+
     model, cfg = tiny_iter15
-    with pytest.raises(NotImplementedError, match="use_yoco_cla=True"):
-        export_uni_v2_onnx.export_all_targets(model, cfg, out_dir=tmp_path, targets=("cpu",))
+    # Iter-15 YOCO-CLA / chained-MTP / diff-CA / mode-gate are now lowered;
+    # verify that unsupported mismatched head counts without YOCO-CLA still fail fast.
+    bad_cfg = replace(
+        cfg, use_yoco_cla=False, use_resformer_v_res=False, yoco_self_kv_heads=1
+    )
+    with pytest.raises(NotImplementedError, match="yoco_self_kv_heads="):
+        export_uni_v2_onnx._assert_no_unsupported_iter15_flags(bad_cfg)
 
 
 def test_northstar_runner_abstain_not_counted_as_missing(tmp_path: Path) -> None:
