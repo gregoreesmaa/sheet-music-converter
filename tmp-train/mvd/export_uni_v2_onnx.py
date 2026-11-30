@@ -1759,10 +1759,399 @@ def _convert_fp16_mixed(fp32_path: Path, out_path: Path) -> bool:
                 "MaxPool",
             ],
         )
+        _repair_fp16_range_inputs(fp16_proto, proto)
+        _repair_fp16_types(fp16_proto, proto)
         onnx.save(fp16_proto, str(out_path))
         return True
     except Exception:
         return False
+
+
+_FP16_KEEP_FP32_OPS = frozenset({
+    "Softmax", "ReduceMean", "Pow", "Sqrt", "Rsqrt",
+    "GroupNormalization", "LayerNormalization", "TopK",
+    "ScatterElements", "AveragePool", "MaxPool",
+})
+# Elementwise/comparison/matmul ops whose inputs must share one compute
+# dtype (None = node compute dtype; "bool" = must stay BOOL for Where cond).
+_FP16_OP_RULES = {
+    "Mul": None, "Add": None, "Sub": None, "Div": None,
+    "Less": None, "LessOrEqual": None, "Greater": None, "GreaterOrEqual": None,
+    "Equal": None, "Min": None, "Max": None, "Pow": None,
+    "MatMul": None, "Gemm": None, "Conv": None, "Clip": None,
+    "Concat": None,
+    "Where": ("bool", None, None),
+}
+_FP16_PASSTHROUGH_OPS = frozenset({
+    "Transpose", "Reshape", "Slice", "Gather", "GatherElements", "Squeeze",
+    "Unsqueeze", "Flatten", "Expand", "Tile", "Split", "Pad", "Dropout",
+    "Clip", "Concat", "Identity", "CumSum", "ArgMax", "ArgMin", "OneHot",
+    "ScatterND", "EyeLike", "ReduceSum", "ReduceMin", "ReduceMax",
+    "ReduceL1", "ReduceL2",
+})
+
+
+def _fp16_base(nm: str) -> str:
+    for sfx in ("_fp16bridge", ".fp32bridge"):
+        if nm.endswith(sfx):
+            return nm[: -len(sfx)]
+    return nm
+
+
+def _fp16_node_out_dtype(node, type_of):
+    """Forward dtype inference for one node (FLOAT16 unless kept/a special)."""
+    from onnx import TensorProto
+
+    if node.op_type == "Range":
+        return TensorProto.FLOAT
+    if node.op_type == "Cast":
+        to_attr = next((a for a in node.attribute if a.name == "to"), None)
+        if to_attr is not None:
+            return to_attr.i
+        return TensorProto.FLOAT16
+    if node.op_type in _FP16_KEEP_FP32_OPS:
+        return TensorProto.FLOAT
+    if node.op_type == "Constant":
+        return None  # handled via the constant tensor dtype
+    if node.op_type in ("Less", "LessOrEqual", "Greater", "GreaterOrEqual", "Equal"):
+        return TensorProto.BOOL
+    if node.op_type in _FP16_PASSTHROUGH_OPS and node.input:
+        return type_of.get(node.input[0], TensorProto.FLOAT16)
+    if node.op_type == "Where" and len(node.input) >= 3:
+        return type_of.get(node.input[1], TensorProto.FLOAT16)
+    return TensorProto.FLOAT16
+
+
+def _repair_fp16_range_inputs(fp16_proto, ref_proto) -> int:
+    """Restore exact fp32 Range bound constants; Range rejects float16 inputs.
+
+    ``convert_float_to_float16`` also rewrites the small Constant tensors
+    feeding ``Range`` (arange bounds for position encodings), which ORT
+    rejects (Range allows float/double/int16/32/64 only). Copies the exact
+    values back from the fp32 reference export and re-bridges the Range
+    output to fp16 for converted consumers. Idempotent.
+    """
+    from onnx import TensorProto, helper
+
+    fg, rg = fp16_proto.graph, ref_proto.graph
+    graph_output_names = {o.name for o in fg.output}
+    ref_const = {}
+    for n in rg.node:
+        if n.op_type == "Constant" and n.output:
+            ref_const[n.output[0]] = n
+    fixed = 0
+    for node in list(fg.node):
+        if node.op_type != "Range" or len(node.input) != 3:
+            continue
+        # Range inputs must be fp32: undo any fp16 bridge on them.
+        for idx, inp in enumerate(list(node.input)):
+            if inp.endswith("_fp16bridge"):
+                node.input[idx] = inp[: -len("_fp16bridge")]
+                fixed += 1
+        # Restore exact constant bytes from the fp32 reference.
+        for inp in node.input:
+            c = next(
+                (n for n in fg.node if n.op_type == "Constant" and inp in n.output),
+                None,
+            )
+            rc = ref_const.get(inp)
+            if c is None or rc is None:
+                continue
+            for a in c.attribute:
+                if a.name == "value" and a.HasField("t"):
+                    for ra in rc.attribute:
+                        if ra.name == "value" and ra.HasField("t"):
+                            a.t.CopyFrom(ra.t)
+            for v in list(fg.value_info) + list(fg.output):
+                if v.name == inp and v.type.HasField("tensor_type"):
+                    v.type.tensor_type.elem_type = TensorProto.FLOAT
+        fixed += 1
+        out = node.output[0]
+        if out in graph_output_names:
+            continue
+        bridge_out = out + "_fp16bridge"
+        if bridge_out not in {o for n2 in fg.node for o in n2.output}:
+            bridge = helper.make_node(
+                "Cast", [out], [bridge_out], to=TensorProto.FLOAT16,
+                name=node.name + "_fp16bridge2",
+            )
+            fg.value_info.append(helper.make_tensor_value_info(
+                bridge_out, TensorProto.FLOAT16, None))
+        # Rewire first, insert after: the new bridge must never match its
+        # own input during the sweep (self-loop = cyclic graph). Bridge
+        # producers from an earlier run are skipped too (idempotent).
+        for peer in fg.node:
+            if peer is node or peer.op_type == "Range":
+                continue
+            if any(o.endswith(("_fp16bridge", ".fp32bridge")) for o in peer.output):
+                continue
+            for idx, i2 in enumerate(peer.input):
+                if i2 == out:
+                    peer.input[idx] = bridge_out
+        if bridge_out not in {o for n2 in fg.node for o in n2.output}:
+            nodes = list(fg.node)
+            fg.node.insert(nodes.index(node) + 1, bridge)
+    return fixed
+
+
+def _repair_fp16_types(fp16_proto, ref_proto, max_rounds: int = 20) -> int:
+    """Fixpoint dtype repair for fp16-converted graphs. See module docstring.
+
+    ``convert_float_to_float16`` rewrites every float32 tensor to float16,
+    including outputs that must stay fp32 (Cast-to-X, block-listed norms,
+    Range bounds/outputs, int/shape chains, graph IO) and it does not insert
+    bridges for pro200m-only patterns (bool masks, cross-output reuse,
+    integer index math). This pass forward-propagates dtypes anchored on the
+    fp32 reference (+ its shape inference), restores stored annotations, and
+    inserts explicit Cast bridges at every mixed edge. Returns bridge count.
+    """
+    from onnx import TensorProto, helper
+
+    graph = fp16_proto.graph
+    total_bridges = 0
+    # The converter reuses one inserted-Cast name per source tensor, so a
+    # tensor feeding two converted consumers yields duplicate node AND
+    # tensor names (ORT: "two nodes with same node name" / "Duplicate
+    # definition of name"). Node names are cosmetic -> uniquify; duplicate
+    # Casts with identical (input, output, to) compute the same value, so
+    # keep the first and drop the rest (consumers reference the shared
+    # tensor name and need no rewiring).
+    seen_names: dict = {}
+    seen_casts: dict = {}
+    drop = []
+    for n in graph.node:
+        if n.name:
+            if n.name in seen_names:
+                seen_names[n.name] += 1
+                n.name = f"{n.name}__dup{seen_names[n.name]}"
+            else:
+                seen_names[n.name] = 0
+        if n.op_type == "Cast" and n.input and n.output:
+            to_attr = next((a for a in n.attribute if a.name == "to"), None)
+            key = (n.input[0], n.output[0], to_attr.i if to_attr is not None else None)
+            if key in seen_casts:
+                drop.append(n)
+            else:
+                seen_casts[key] = n
+    for n in drop:
+        graph.node.remove(n)
+    # Ground truth from the fp32 reference: non-float can never be fp16.
+    ref_types: dict = {}
+    for v in list(ref_proto.graph.value_info) + list(ref_proto.graph.output) + list(ref_proto.graph.input):
+        if v.type.HasField("tensor_type"):
+            ref_types[v.name] = v.type.tensor_type.elem_type
+    for t in ref_proto.graph.initializer:
+        ref_types[t.name] = t.data_type
+    for n in ref_proto.graph.node:
+        if n.op_type == "Constant":
+            for a in n.attribute:
+                if a.name == "value" and a.HasField("t"):
+                    for o in n.output:
+                        ref_types.setdefault(o, a.t.data_type)
+    try:
+        import onnx as _onnx
+
+        rinf = _onnx.shape_inference.infer_shapes(ref_proto, strict_mode=False)
+        for v in list(rinf.graph.value_info) + list(rinf.graph.output):
+            if v.type.HasField("tensor_type"):
+                ref_types.setdefault(v.name, v.type.tensor_type.elem_type)
+    except Exception:
+        pass
+
+    for _ in range(max_rounds):
+        type_of: dict = {}
+        for t in graph.initializer:
+            type_of[t.name] = t.data_type
+        for v in graph.input:
+            if v.type.HasField("tensor_type"):
+                type_of[v.name] = TensorProto.FLOAT
+        for v in graph.output:
+            if v.type.HasField("tensor_type"):
+                type_of[v.name] = TensorProto.FLOAT
+        for _pass in range(2):
+            for n in graph.node:
+                if n.op_type == "Constant":
+                    for a in n.attribute:
+                        if a.name == "value" and a.HasField("t"):
+                            for o in n.output:
+                                type_of[o] = a.t.data_type
+                    continue
+                d = _fp16_node_out_dtype(n, type_of)
+                if d is not None:
+                    for o in n.output:
+                        type_of[o] = d
+        for o, r in ref_types.items():
+            if r != TensorProto.FLOAT:
+                type_of[o] = r
+        # Anchor fp32: graph IO, Range / kept-op outputs, Cast-to-non-fp16
+        # outputs, Identity chains rooted at an anchor, and down-bridge
+        # outputs. Anchors pin fp32 compute; masks (Cast-to-float feeding
+        # activations) are NOT anchors and bridge down to fp16.
+        producers: dict = {}
+        for n in graph.node:
+            for o in n.output:
+                producers.setdefault(o, n)
+        graph_io = {v.name for v in list(graph.input) + list(graph.output)}
+        anchor: set = set(graph_io)
+        for n in graph.node:
+            if n.op_type == "Range" or n.op_type in _FP16_KEEP_FP32_OPS:
+                anchor.update(n.output)
+            # NOTE: Cast outputs are deliberately NOT anchors here, even
+            # Cast-to-float. Masks (bool->float feeding activations) must
+            # bridge down to fp16; converter-inserted back-casts feed graph
+            # outputs and are covered by the graph-io rule above.
+        for _ap in range(10):
+            grown = False
+            for n in graph.node:
+                if n.op_type == "Identity" and n.input and n.input[0] in anchor:
+                    for o in n.output:
+                        if o not in anchor:
+                            anchor.add(o)
+                            grown = True
+            if not grown:
+                break
+
+        def _is_anchor(t: str, _depth: int = 0) -> bool:
+            # Bridges are transparent: anchor-ness comes from the base
+            # tensor, so relic bridges cannot pin fp32 on their own.
+            if _depth < 4:
+                b = _fp16_base(t)
+                if b != t:
+                    return _is_anchor(b, _depth + 1)
+            if t.endswith(".fp32bridge"):
+                return True
+            if t.endswith("_fp16bridge"):
+                return False
+            return t in anchor
+
+        def _has_anchor_float_leg(n) -> bool:
+            for inp in n.input:
+                if not inp:
+                    continue
+                if type_of.get(inp) == TensorProto.FLOAT and _is_anchor(inp):
+                    return True
+            return False
+
+        # Anchor-forced fp32: any non-type-changing op with an anchor-float
+        # leg computes in fp32 (reference semantics). Applied inline during
+        # forward inference below so forced dtypes propagate downstream in
+        # the same pass (a separate post-pass would leave passthrough
+        # consumers stale). Never touches ref-anchored non-floats.
+        for _pass in range(3):
+            for n in graph.node:
+                if n.op_type == "Constant":
+                    for a in n.attribute:
+                        if a.name == "value" and a.HasField("t"):
+                            for o in n.output:
+                                type_of[o] = a.t.data_type
+                    continue
+                d = _fp16_node_out_dtype(n, type_of)
+                if (d == TensorProto.FLOAT16
+                        and n.op_type not in ("Cast", "Where", "Constant")
+                        and n.op_type not in ("Less", "LessOrEqual", "Greater",
+                                              "GreaterOrEqual", "Equal")
+                        and n.op_type not in _FP16_KEEP_FP32_OPS
+                        and _has_anchor_float_leg(n)):
+                    d = TensorProto.FLOAT
+                if d is not None:
+                    for o in n.output:
+                        if ref_types.get(o, TensorProto.FLOAT) != TensorProto.FLOAT:
+                            continue
+                        type_of[o] = d
+        stored = {}
+        for v in list(graph.value_info) + list(graph.output):
+            if v.type.HasField("tensor_type"):
+                stored[v.name] = v
+        for n in graph.node:
+            for o in n.output:
+                want_t = type_of.get(o)
+                if want_t is not None and o in stored:
+                    stored[o].type.tensor_type.elem_type = want_t
+        changed = False
+        for node in list(graph.node):
+            if node.op_type == "Range":
+                # Range inputs must be FLOAT (rejects fp16); upcast is exact.
+                for idx, inp in enumerate(list(node.input)):
+                    src = _fp16_base(inp)
+                    if src != inp and type_of.get(src) == TensorProto.FLOAT:
+                        node.input[idx] = src
+                        changed = True
+                        continue
+                    have = type_of.get(inp)
+                    if have != TensorProto.FLOAT16:
+                        continue
+                    src = _fp16_base(inp)
+                    b_out = src + ".fp32bridge"
+                    if b_out not in {o for n2 in graph.node for o in n2.output}:
+                        b = helper.make_node(
+                            "Cast", [src], [b_out], to=TensorProto.FLOAT,
+                            name=(node.name or "n") + f"_in{idx}.fp32bridge",
+                        )
+                        nodes = list(graph.node)
+                        graph.node.insert(nodes.index(node), b)
+                        graph.value_info.append(helper.make_tensor_value_info(
+                            b_out, TensorProto.FLOAT, None))
+                        total_bridges += 1
+                        changed = True
+                    node.input[idx] = b_out
+                    type_of[b_out] = TensorProto.FLOAT
+                continue
+            if node.op_type not in _FP16_OP_RULES:
+                continue
+            rule = _FP16_OP_RULES[node.op_type]
+            if node.op_type in _FP16_KEEP_FP32_OPS:
+                want = TensorProto.FLOAT
+            elif node.op_type in ("Less", "LessOrEqual", "Greater",
+                                  "GreaterOrEqual", "Equal", "Min", "Max"):
+                legs = [i for i in node.input if i]
+                want = (TensorProto.FLOAT if any(
+                    type_of.get(i) == TensorProto.FLOAT and _is_anchor(i)
+                    for i in legs) else TensorProto.FLOAT16)
+            else:
+                want = _fp16_node_out_dtype(node, type_of)
+                legs = [i for i in node.input if i]
+                if want == TensorProto.FLOAT16 and any(
+                        type_of.get(i) == TensorProto.FLOAT and _is_anchor(i)
+                        for i in legs):
+                    want = TensorProto.FLOAT
+            for idx, inp in enumerate(list(node.input)):
+                if rule is not None and not isinstance(rule, str):
+                    r = rule[idx] if idx < len(rule) else None
+                    if r == "bool":
+                        continue
+                src = _fp16_base(inp)
+                if src != inp:
+                    base_t = type_of.get(src)
+                    if base_t == want:
+                        node.input[idx] = src
+                        changed = True
+                        continue
+                have = type_of.get(inp, type_of.get(src))
+                if have is None or have == want or want is None:
+                    continue
+                if want == TensorProto.FLOAT16 and have == TensorProto.FLOAT:
+                    b_out, elem, suffix = inp + "_fp16bridge", TensorProto.FLOAT16, "_fp16bridge"
+                    b_out = src + suffix
+                elif want == TensorProto.FLOAT and have == TensorProto.FLOAT16:
+                    b_out, elem, suffix = src + ".fp32bridge", TensorProto.FLOAT, ".fp32bridge"
+                else:
+                    continue
+                if b_out not in {o for n2 in graph.node for o in n2.output}:
+                    b = helper.make_node(
+                        "Cast", [src], [b_out], to=elem,
+                        name=(node.name or "n") + f"_in{idx}{suffix}",
+                    )
+                    nodes = list(graph.node)
+                    graph.node.insert(nodes.index(node), b)
+                    graph.value_info.append(helper.make_tensor_value_info(
+                        b_out, elem, None))
+                    total_bridges += 1
+                    changed = True
+                node.input[idx] = b_out
+                type_of[b_out] = elem
+        if not changed:
+            break
+    return total_bridges
 
 
 def _quantize_webgpu_int4(
