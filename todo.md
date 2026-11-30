@@ -269,3 +269,10 @@ Standing frontier prototypes built & CPU-verified ahead of schedule; queue on GP
 - Final: suite31_hw all45 0.7125/0.7150 (printed ~0.94, HW ~0.21); NS v0.2 31.35 (HWM 21.46) vs Iter14-final same-pack 35.75 (HWM 24.46). Details + lessons: `progress.md` "Iter 15 FINAL".
 - [x] Harness honesty (Iter16 prep): truncation/no-EOS/rest-bar flags, decode_ok not blind to truncation, NC gate INCONCLUSIVE on missing predictions, reusable `tmp-train/mvd/watch_milestones.py` with rust/py-fallback counters.
 - [ ] Iter 16: fix HW bag-to-sequence ordering (canonical labels `bekern_canon.py` not yet wired), EOS/length control, real-HW GOLD (modelfree_slicer 0/48 accepted), sim realism (staff spacing 12 vs 7 px). Never train before the learn step is complete.
+
+### Iter 16 PLAN (2026-11-30): conservative `iter16a` (details: `docs/UNIOMR.md` §6)
+- Scope: Iter 15 recipe + ordering fixes on legacy 265-vocab preset; bekern-full -> Iter 17 (learn64: vocab fine, ordering is the leak).
+- [x] Generic tooling + 38 tests: `iter_recipe.py`, `iter_gates.py`, `gpu_guard.py`, `hf_prune.py`, `hf_ckpt_sync.py`, `run_local_iter.py`, `run_colab_iter.py`, `colab_remote_train.py`, `iter_eval_hook.py`, `scripts/run-iter-local.ps1`; `--struct-token-loss-weight` in trainer; `watch_milestones.py` GPU guard + gates.
+- [ ] PREREQ data: run `recanon_i1.py` on strips/manifest (bekern_canon labels); build remixed HW manifest (Debussy pages, RISM pseudo 2-3k, bar-clean hw-sim); verify 0 eval overlap/OOV.
+- [ ] Launch (user-coordinated): `s2_full` 24k warm-start from Iter15 64k EMA; gates at 8k/16k/24k (STOP => iterate, no 64k burn). A/B arm: `--set kd-hw-scale=0.5`.
+- [ ] Iter 17 candidates (speculative): bekern-full, permutation-aware ordering loss, sequence-level RL repair.

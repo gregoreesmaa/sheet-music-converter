@@ -1,0 +1,419 @@
+#!/usr/bin/env python3
+"""Generic, run-agnostic UniOMR training recipes + `train_uni_v2.py` command builder.
+
+Replaces the per-iteration hardcoded launchers (``D:\\tmp\\run_colab_iter15p.py``,
+``run_iter15_stage*.ps1``).  A *recipe* is an ordered set of *stages*; each stage is an
+ordered ``flag -> value`` mapping (``True`` = bare flag, ``None``/``False`` = omitted).
+Platform rules (``local`` Windows RTX 4080 SUPER vs ``colab`` Linux A100/H100) are applied
+at build time so no launcher can regress the known pitfalls:
+
+* never ``--channels-last`` (Windows cuDNN 9.10 shape-recompile; Colab fused-Adam resume crash);
+* local: always ``--no-cudnn``, batch 1, fullpage max-dim <= 1280 (VRAM < 14 GB);
+* training inputs must not point at eval or quarantined data (path denylist).
+
+CLI:  python iter_recipe.py --recipe iter16a --stage s2_full --platform local --print-cmd
+"""
+from __future__ import annotations
+
+import argparse
+import copy
+import json
+import sys
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
+
+Flags = Dict[str, Any]
+
+# Flags whose values are filesystem inputs that must never be eval / quarantined data.
+INPUT_PATH_FLAGS: Tuple[str, ...] = (
+    "--strip-dirs",
+    "--hw-strip-dirs",
+    "--fullpage-dirs",
+    "--fullpage-manifest",
+    "--rism-style-dir",
+)
+# Lower-cased substrings. Eval sets + licence/quality-quarantined sources (AGENTS.md).
+PATH_DENYLIST: Tuple[str, ...] = (
+    "suite31",
+    "gate20",
+    "northstar",
+    "omr-northstar",
+    "corpus10x-nc",
+    "cvc-muscima",
+    "rism-pdm-hw-intl",
+    "stage2_strips",
+)
+CHANNELS_LAST = "--channels-last"
+
+
+@dataclass(frozen=True)
+class PlatformProfile:
+    name: str  # "local" | "colab"
+    batch_size: int
+    grad_accum: int
+    fullpage_max_dim: int
+    num_workers: int
+    prefetch_threads: int
+    no_cudnn: bool
+    max_vram_gb: Optional[float] = None
+
+
+PLATFORMS: Dict[str, PlatformProfile] = {
+    # Windows WDDM silently swaps past VRAM -> stay < 14 GB: B=1, accum 8, 1280 px, NCHW, no cuDNN.
+    "local": PlatformProfile("local", 1, 8, 1280, 2, 4, True, 14.0),
+    "colab_a100": PlatformProfile("colab", 4, 4, 1536, 6, 6, False),
+    "colab_h100": PlatformProfile("colab", 8, 2, 1536, 8, 8, False),
+    "colab_l4": PlatformProfile("colab", 1, 16, 1536, 2, 4, False),
+}
+
+
+def platform_kind(platform: str) -> str:
+    if platform not in PLATFORMS:
+        raise ValueError(f"unknown platform {platform!r}; choose from {sorted(PLATFORMS)}")
+    return PLATFORMS[platform].name
+
+
+@dataclass
+class StageSpec:
+    name: str
+    steps: int
+    flags: Flags
+    notes: str = ""
+    # Milestone EMA saves (HF `milestones/`), consumed by the syncer + eval hook.
+    milestones: Tuple[int, ...] = ()
+
+
+@dataclass
+class Recipe:
+    tag: str
+    preset: str
+    description: str
+    stages: List[StageSpec] = field(default_factory=list)
+    gates: str = "iter16a"
+
+    def stage(self, name: str) -> StageSpec:
+        for s in self.stages:
+            if s.name == name:
+                return s
+        raise KeyError(f"stage {name!r} not in recipe {self.tag!r}: {[s.name for s in self.stages]}")
+
+
+# --------------------------------------------------------------------------------------
+# Recipes
+# --------------------------------------------------------------------------------------
+def _common_losses() -> Flags:
+    return {
+        "--schema-mask-v1": True,
+        "--bd3-repair-weight": 0.25,  # sequence-level repair head (already in Iter 15)
+        "--bd3-n-views": 1,
+        "--stroke-hog-weight": 0.15,
+        "--state-token-loss-weight": 2.5,
+        "--expr-token-loss-weight": 2.5,
+        "--label-smoothing": 0.05,  # active-class smoothing fix already in trainer
+        "--mixstyle-prob": 0.0,
+        "--tok-dropout": 0.12,
+    }
+
+
+def _common_opt(muon_lr: float, steps: int, warmup: int, decay_frac: float) -> Flags:
+    return {
+        "--optimizer": "muon",
+        "--muon-lr": muon_lr,
+        "--lr": 2.0e-4,
+        "--weight-decay": 0.01,
+        "--no-decay-1d": True,
+        "--grad-clip": 1.0,
+        "--lr-schedule": "wsd",
+        "--warmup-steps": warmup,
+        "--wsd-decay-frac": decay_frac,
+        "--min-lr-ratio": 0.05,
+        "--steps": steps,
+    }
+
+
+def _kd_flags() -> Flags:
+    return {
+        "--teacher-max-dim": 1024,
+        "--kd-beta": 0.5,
+        "--kd-alpha": 0.30,
+        "--kd-temp": 1.5,
+        "--kd-teacher-ce-cap": 1.5,
+        "--kd-hw-scale": 0.0,  # A/B arm: 0.5 (Iter14 teacher is ahead on HW)
+        "--kd-prob": 0.5,
+        "--kd-stop-frac": 0.65,
+    }
+
+
+def recipe_iter16a() -> Recipe:
+    """Conservative 'Iter 15 recipe + fixes' (legacy 265-vocab ``iter15_pro200m``)."""
+    s1_steps = 4000
+    s1 = StageSpec(
+        name="s1_strip",
+        steps=s1_steps,
+        notes="Optional 4k strip warmup (skip when --init-from an Iter-15 64k EMA). ~45 min local.",
+        milestones=(2000, 4000),
+        flags={
+            "--preset": "iter15_pro200m",
+            "--curriculum": "strip",
+            "--hw-frac": 0.30,
+            "--strip-batch-size": 8,
+            **_common_opt(1.0e-3, s1_steps, 200, 0.15),
+            **_common_losses(),
+            "--augment": True,
+            "--aug-prob": 0.75,
+            "--gpu-ema-decay": 0.995,
+            "--gpu-ema-every": 2,
+            "--save-every-minutes": 5.0,
+            "--eval-every": 2000,
+            "--val-count": 16,
+            "--eval-max-len": 1024,
+            "--log-every": 10,
+            "--seed": 42,
+            "--bf16": True,
+            "--grad-checkpoint": True,
+            **_kd_flags(),
+        },
+    )
+    s2_steps = 24000
+    s2 = StageSpec(
+        name="s2_full",
+        steps=s2_steps,
+        notes=(
+            "Mixed full-page (85%) + real-HW strips (15%, bar-clean iter7 strips). 24k not 64k: Iter 15 "
+            "bought ~0.02 HW between 16k and 64k. Gates at 8k/16k decide continuation."
+        ),
+        milestones=(2000, 4000, 8000, 12000, 16000, 24000),
+        flags={
+            "--preset": "iter15_pro200m",
+            "--adaptive-ink-target": True,
+            "--curriculum": "mixed",
+            "--fullpage-frac": 0.85,
+            "--hw-frac": 0.30,
+            "--strip-batch-size": 4,
+            "--max-systems-per-page": 16,
+            "--stratified-fullpage": True,
+            "--stratified-preset": "v4_hw70",
+            "--val-count": 16,
+            "--val-real-hw-count": 16,
+            "--fullpage-max-dim": 1536,
+            "--multi-scale": True,
+            "--fixed-hw-buckets": True,
+            "--max-seq-len": 3840,
+            **_common_opt(2.5e-4, s2_steps, 500, 0.20),
+            **_common_losses(),
+            # --- Iter 16 ordering-targeted signal (see docs/UNIOMR.md "Iter 16 plan") ---
+            "--struct-token-loss-weight": 2.0,  # <sys>/<staff>/bar* anchors (cheap, low risk)
+            "--cass-batch-prob": 0.5,
+            "--cass-prob": 0.30,
+            "--cass-start-frac": 0.20,  # scheduled-sampling-style, earlier than Iter 15 (0.35)
+            "--augment": True,
+            "--aug-prob": 0.75,
+            "--rism-fda-prob": 0.25,
+            "--rism-adain-prob": 0.20,
+            "--rism-fda-beta": 0.02,
+            "--gpu-ema-decay": 0.9985,
+            "--gpu-ema-every": 5,
+            "--save-every-minutes": 5.0,
+            "--save-ema-milestones": 0,
+            "--keep-ema-milestones": 0,
+            "--best-min-step": 4000,
+            "--eval-every": 4000,
+            "--eval-ema-only": True,
+            "--eval-max-len": 1024,
+            "--log-every": 10,
+            "--seed": 42,
+            "--bf16": True,
+            "--grad-checkpoint": True,
+            **_kd_flags(),
+        },
+    )
+    return Recipe(
+        tag="iter16a",
+        preset="iter15_pro200m",
+        description="Iter 15 recipe + ordering/anchor fixes; legacy 265 vocab (bekern-full deferred to Iter 17).",
+        stages=[s1, s2],
+        gates="iter16a",
+    )
+
+
+RECIPES = {"iter16a": recipe_iter16a}
+
+
+def get_recipe(tag: str) -> Recipe:
+    if tag not in RECIPES:
+        raise KeyError(f"unknown recipe {tag!r}; choose from {sorted(RECIPES)}")
+    return RECIPES[tag]()
+
+
+# --------------------------------------------------------------------------------------
+# Platform rules + safety checks
+# --------------------------------------------------------------------------------------
+def check_input_paths(flags: Mapping[str, Any]) -> List[str]:
+    """Return a list of violations (empty = ok) for denylisted training-input paths."""
+    bad: List[str] = []
+    for fl in INPUT_PATH_FLAGS:
+        val = flags.get(fl)
+        if not val or val is True:
+            continue
+        low = str(val).replace("\\", "/").lower()
+        for deny in PATH_DENYLIST:
+            if deny in low:
+                bad.append(f"{fl}={val} matches denylisted {deny!r}")
+    return bad
+
+
+def apply_platform(flags: Mapping[str, Any], platform: str, *, vram_gb: Optional[float] = None) -> Tuple[Flags, List[str]]:
+    """Return ``(flags', warnings)`` with platform-safe overrides applied (inputs untouched)."""
+    prof = PLATFORMS[platform if platform in PLATFORMS else "local"]
+    if platform not in PLATFORMS:
+        raise ValueError(f"unknown platform {platform!r}")
+    out: Flags = dict(flags)
+    warns: List[str] = []
+    if CHANNELS_LAST in out:
+        out.pop(CHANNELS_LAST)
+        warns.append("dropped --channels-last (Windows cuDNN 9.10 recompile / Colab fused-Adam resume crash)")
+    out["--batch-size"] = prof.batch_size
+    out["--grad-accum"] = prof.grad_accum
+    out["--num-workers"] = prof.num_workers
+    out["--prefetch-threads"] = prof.prefetch_threads
+    if "--fullpage-max-dim" in out:
+        cap = prof.fullpage_max_dim
+        if int(out["--fullpage-max-dim"]) > cap:
+            warns.append(f"clamped --fullpage-max-dim {out['--fullpage-max-dim']} -> {cap} on {platform}")
+            out["--fullpage-max-dim"] = cap
+    if prof.no_cudnn:
+        out["--no-cudnn"] = True
+    else:
+        out.pop("--no-cudnn", None)  # Linux cuDNN + fixed buckets is fast
+    if prof.max_vram_gb is not None and vram_gb is not None and vram_gb < 15.0:
+        # 16 GB card: anything beyond B=1 risks WDDM swap.
+        out["--batch-size"] = 1
+    return out, warns
+
+
+def apply_overrides(flags: Mapping[str, Any], overrides: Sequence[str]) -> Flags:
+    """Apply ``--set --flag=value`` style overrides (``none`` drops a flag, ``true`` = bare flag)."""
+    out: Flags = dict(flags)
+    for ov in overrides:
+        if "=" not in ov:
+            raise ValueError(f"override {ov!r} must be --flag=value")
+        k, v = ov.split("=", 1)
+        if not k.startswith("--"):
+            k = "--" + k
+        lv = v.strip().lower()
+        if lv in ("none", "null", "false"):
+            out.pop(k, None)
+        elif lv == "true":
+            out[k] = True
+        else:
+            try:
+                out[k] = int(v)
+            except ValueError:
+                try:
+                    out[k] = float(v)
+                except ValueError:
+                    out[k] = v
+    return out
+
+
+def flags_to_argv(flags: Mapping[str, Any]) -> List[str]:
+    argv: List[str] = []
+    for k, v in flags.items():
+        if v is None or v is False:
+            continue
+        argv.append(k)
+        if v is not True:
+            argv.append(_fmt(v))
+    return argv
+
+
+def _fmt(v: Any) -> str:
+    if isinstance(v, float):
+        return f"{v:g}"
+    return str(v)
+
+
+def build_train_cmd(
+    *,
+    recipe: Recipe,
+    stage: str,
+    platform: str,
+    python_exe: str,
+    train_script: str,
+    out_dir: str,
+    inputs: Optional[Mapping[str, Any]] = None,
+    resume: Optional[str] = None,
+    init_from: Optional[str] = None,
+    teacher_ckpt: Optional[str] = None,
+    milestones: Optional[Sequence[int]] = None,
+    overrides: Sequence[str] = (),
+    vram_gb: Optional[float] = None,
+    steps: Optional[int] = None,
+) -> Tuple[List[str], List[str]]:
+    """Build the exact train command. Returns ``(argv, warnings)``; raises on data-leak violations.
+
+    ``resume`` wins over ``init_from`` (a resumed run already carries its own weights).
+    """
+    st = recipe.stage(stage)
+    flags: Flags = copy.deepcopy(st.flags)
+    if steps is not None:
+        flags["--steps"] = int(steps)
+    flags = apply_overrides(flags, overrides)
+    flags.update(dict(inputs or {}))
+    violations = check_input_paths(flags)
+    if violations:
+        raise ValueError("training-input denylist violation: " + "; ".join(violations))
+    flags, warns = apply_platform(flags, platform, vram_gb=vram_gb)
+    flags["--out-dir"] = str(out_dir)
+    ms = tuple(milestones) if milestones is not None else st.milestones
+    if ms:
+        flags["--ema-milestone-steps"] = ",".join(str(int(m)) for m in ms)
+    if resume:
+        flags["--resume"] = str(resume)
+        flags.pop("--init-from", None)
+    elif init_from:
+        flags["--init-from"] = str(init_from)
+    if teacher_ckpt:
+        flags["--teacher-ckpt"] = str(teacher_ckpt)
+    else:  # KD flags without a teacher are inert/confusing: drop them
+        for k in [k for k in flags if k.startswith("--kd-") or k == "--teacher-max-dim"]:
+            flags.pop(k)
+    return [python_exe, "-u", train_script, *flags_to_argv(flags)], warns
+
+
+def main(argv: Optional[Sequence[str]] = None) -> int:
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--recipe", default="iter16a")
+    ap.add_argument("--stage", default="s2_full")
+    ap.add_argument("--platform", default="local", choices=sorted(PLATFORMS))
+    ap.add_argument("--out-dir", default="OUT")
+    ap.add_argument("--init-from")
+    ap.add_argument("--resume")
+    ap.add_argument("--teacher-ckpt")
+    ap.add_argument("--set", action="append", default=[], dest="overrides", metavar="flag=value")
+    ap.add_argument("--input", action="append", default=[], metavar="flag=path")
+    ap.add_argument("--steps", type=int)
+    ap.add_argument("--print-cmd", action="store_true")
+    ap.add_argument("--dump-spec", action="store_true", help="print the recipe stage as JSON")
+    a = ap.parse_args(argv)
+    rec = get_recipe(a.recipe)
+    if a.dump_spec:
+        print(json.dumps({"tag": rec.tag, "stage": a.stage, "steps": rec.stage(a.stage).steps,
+                          "flags": rec.stage(a.stage).flags}, indent=2))
+        return 0
+    inputs = dict(i.split("=", 1) for i in a.input)
+    cmd, warns = build_train_cmd(
+        recipe=rec, stage=a.stage, platform=a.platform, python_exe="python",
+        train_script="tmp-train/mvd/train_uni_v2.py", out_dir=a.out_dir, inputs=inputs,
+        resume=a.resume, init_from=a.init_from, teacher_ckpt=a.teacher_ckpt,
+        overrides=a.overrides, steps=a.steps,
+    )
+    for w in warns:
+        print(f"# WARN: {w}", file=sys.stderr)
+    print(" ".join(cmd))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

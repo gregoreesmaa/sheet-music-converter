@@ -1953,7 +1953,11 @@ _EXPR_TOKEN_EXACT: Tuple[str, ...] = (
 )
 
 _STATE_TOKEN_WEIGHT_CACHE: Dict[Tuple[int, float, torch.device, torch.dtype], torch.Tensor] = {}
-_CE_TOKEN_WEIGHT_CACHE: Dict[Tuple[int, float, float, torch.device, torch.dtype], torch.Tensor] = {}
+_CE_TOKEN_WEIGHT_CACHE: Dict[Tuple[int, float, float, float, torch.device, torch.dtype], torch.Tensor] = {}
+
+# Structural anchor tokens (Iter 16 ordering supervision): system/staff separators + all barlines.
+_STRUCT_TOKEN_EXACT: Tuple[str, ...] = ("<sys>", "<staff>")
+_STRUCT_TOKEN_PREFIXES: Tuple[str, ...] = ("bar",)
 _V2A_TOKEN_ID_CACHE: Dict[Tuple[int, torch.device], torch.Tensor] = {}
 _V2A_MASK_CACHE: Dict[Tuple[int, torch.device, torch.dtype], Tuple[torch.Tensor, torch.Tensor]] = {}
 
@@ -2029,6 +2033,11 @@ def build_state_token_weights(
     return weights
 
 
+def _is_struct_token(tok: str) -> bool:
+    s = str(tok)
+    return s in _STRUCT_TOKEN_EXACT or s.startswith(_STRUCT_TOKEN_PREFIXES)
+
+
 def _is_expr_token(tok: str) -> bool:
     s = str(tok)
     return s.startswith(_EXPR_TOKEN_PREFIXES) or s in _EXPR_TOKEN_EXACT
@@ -2040,11 +2049,13 @@ def build_ce_token_weights(
     expr_weight: float = 1.0,
     device: torch.device = torch.device("cpu"),
     dtype: torch.dtype = torch.float32,
+    struct_weight: float = 1.0,
 ) -> torch.Tensor:
     """Return a cached 1D ``(vocab_size,)`` per-token CE weight tensor combining state & expressive weights."""
     st_w = float(state_weight)
     ex_w = float(expr_weight)
-    key = (int(vocab_size), st_w, ex_w, device, dtype)
+    sr_w = float(struct_weight)
+    key = (int(vocab_size), st_w, ex_w, sr_w, device, dtype)
     cached = _CE_TOKEN_WEIGHT_CACHE.get(key)
     if cached is not None:
         return cached
@@ -2070,6 +2081,17 @@ def build_ce_token_weights(
         ]
         if expr_ids:
             weights[expr_ids] *= ex_w
+    if sr_w != 1.0:
+        struct_set = {
+            int(tid)
+            for tid, tok in id_to_tok.items()
+            if int(tid) < int(vocab_size) and _is_struct_token(tok)
+        }
+        if int(SYS_ID) < int(vocab_size):  # <sys> is a special id absent from data.ID_TO_TOKEN
+            struct_set.add(int(SYS_ID))
+        struct_ids = sorted(struct_set)
+        if struct_ids:
+            weights[struct_ids] *= sr_w
     _CE_TOKEN_WEIGHT_CACHE[key] = weights
     return weights
 
@@ -2132,6 +2154,7 @@ def forward_and_loss_v2(
     label_smoothing: float = 0.05,
     state_token_loss_weight: float = 1.0,
     expr_token_loss_weight: float = 1.0,
+    struct_token_loss_weight: float = 1.0,
     text_aux_loss_weight: Optional[float] = None,
     bd3_repair_weight: float = 0.0,
     bd3_n_views: int = 2,
@@ -2265,7 +2288,8 @@ def forward_and_loss_v2(
         st_w = float(state_token_loss_weight)
         ex_w = float(expr_token_loss_weight)
         ce_token_weights: Optional[torch.Tensor] = None
-        if st_w != 1.0 or ex_w != 1.0:
+        sr_w = float(struct_token_loss_weight)
+        if st_w != 1.0 or ex_w != 1.0 or sr_w != 1.0:
             s_logits: torch.Tensor = out["logits"]
             ce_token_weights = build_ce_token_weights(
                 int(s_logits.shape[-1]),
@@ -2273,6 +2297,7 @@ def forward_and_loss_v2(
                 expr_weight=ex_w,
                 device=s_logits.device,
                 dtype=s_logits.dtype,
+                struct_weight=sr_w,
             )
 
         # Derive 4-bit layer_masks for bekern-full models from batch layer_masks or <schema:*> prefix tokens.
@@ -3814,6 +3839,7 @@ def run_train_v2(args: argparse.Namespace) -> Dict[str, Any]:
     kd_hw_scale = float(getattr(args, "kd_hw_scale", 1.0))
     state_token_loss_weight = float(getattr(args, "state_token_loss_weight", 1.0))
     expr_token_loss_weight = float(getattr(args, "expr_token_loss_weight", 1.0))
+    struct_token_loss_weight = float(getattr(args, "struct_token_loss_weight", 1.0))
     print(
         f"[UniOMRv2 opt] mode={opt.mode} | muon_params={len(opt.muon_param_names)} | "
         f"adamw_params={len(opt.adamw_param_names)} | no_decay_params={len(opt.no_decay_param_names)} | "
@@ -4398,6 +4424,7 @@ def run_train_v2(args: argparse.Namespace) -> Dict[str, Any]:
                         label_smoothing=float(args.label_smoothing),
                         state_token_loss_weight=state_token_loss_weight,
                         expr_token_loss_weight=expr_token_loss_weight,
+        struct_token_loss_weight=struct_token_loss_weight,
                         text_aux_loss_weight=text_aux_loss_weight,
                         bd3_repair_weight=float(getattr(args, "bd3_repair_weight", 0.0)),
                         bd3_n_views=int(getattr(args, "bd3_n_views", 2)),
@@ -4927,6 +4954,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
         type=float,
         default=1.0,
         help="Per-token CE loss weight for musical state tokens (time-*, key*, clef-*, tuplet-start-*); 1.0 = unweighted",
+    )
+    p.add_argument(
+        "--struct-token-loss-weight",
+        type=float,
+        default=1.0,
+        help="Per-token CE loss weight for structural anchors (<sys>, <staff>, bar*); 1.0 = unweighted (Iter 16 ordering supervision)",
     )
     p.add_argument(
         "--expr-token-loss-weight",

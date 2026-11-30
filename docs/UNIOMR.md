@@ -113,3 +113,56 @@ Following the [`learn-from-suite31`](../.agents/skills/learn-from-suite31/SKILL.
 Once `UniOMR` (`43.5M` teacher) clears `>= 0.90` Strict Note F1 across both printed and handwritten `suite31_hw`:
 - **Knowledge distillation** (sequence-level + logit KD + MTP-4 heads) into a **`~20M`-parameter student** (`d_model=256`, `4` enc / `4` dec layers).
 - **Target browser footprint:** **`~10 MB` INT4 / `~20 MB` INT8** in ONNX / WebGPU / WASM — instant cold-start download and real-time full-page OMR on older laptops and mobile browsers.
+
+---
+
+## 6. Iter 16 plan (2026-11-30): conservative `iter16a`, bekern-full deferred
+
+**Scope decision.** Iter 16 = *Iter 15 recipe + fixes* on the legacy 265-vocab `iter15_pro200m` preset
+(`tmp-train/mvd/iter_recipe.py`, recipe `iter16a`). bekern-full (746 vocab, 4 layers) is **not** trained now (-> Iter 17):
+* learn64: HW vocab is fine (OOV = 0; TokF1 0.758) but ordering collapses (LCS 0.290, NoteF1 0.209; ~85% of HW loss is
+  TokF1->LCS; printed has no waterfall; `canonical_tok_lcs - raw_tok_lcs < 0.02` => not a header-spelling issue).
+  A bigger label vocabulary does not address ordering/attachment; it adds a new head + labels with no evidence it helps.
+* A cold/re-initialised head forfeits the warm start (cold full-page start diverged at ~12k in Iter 15; Iter 11 lesson).
+* One-variable-at-a-time: this run isolates the ordering-signal changes below.
+
+**Warm start (recommended).** `--init-from` Iter 15 64k EMA (printed 0.94 already; saves ~16k steps) with 24k steps
+(Iter 15: 64k bought ~+0.02 HW over 16k-44k). Fallback if 8k gate fails on regressions: `D:\tmp\iter15_stage1_best_init.pt`
+(strip warmup, stage `s1_strip`, 4k). Ordering-damage from the 64k weights is the risk the 8k/16k gates measure.
+
+| Change | Targets | Cost / risk | Status |
+|---|---|---|---|
+| `--struct-token-loss-weight 2.0` (CE x2 on `<sys>`, `<staff>`, `bar*`) | system/measure anchors -> ordering | one flag, default 1.0 bit-identical, low | **implemented** (+tests) |
+| CASS (scheduled-sampling-style, model preds in context) from 20% not 35% | exposure bias on long scrambled seqs | flag only, low | in recipe |
+| bar-clean real-HW strips kept at 15% (mixed 0.85) + `v4_hw70` stratification | dense HW ordering signal, full-page for cross-system | low (same as Iter 15 local stage 2) | in recipe |
+| `bekern_canon` labels (I1 regrouping of voices/chords) | removes label-order ambiguity (a *cause* of unlearnable ordering) | medium: needs `recanon_i1.py` pass over the manifest+strips, then re-verify round-trip | **prerequisite data step, not wired in trainer** |
+| Remixed HW manifest: compose ~84 Debussy pages (P0), grow RISM pseudo 792 -> 2-3k (P1), bar-clean `hw-sim` (P2) | archival rows recycled ~353x -> memorisation | data work (other tracks); HW weight held constant late | pending data |
+| KD on HW rows (`--kd-hw-scale 0.5`, Iter14 teacher is ahead on HW 0.265 vs 0.21) | HW ordering via better teacher | medium: teacher noise on real HW; A/B arm only | `--set kd-hw-scale=0.5` |
+| System/measure-level ordering loss (permutation-aware / per-measure LCS reward), sequence-level RL repair | direct ordering objective | high effort, speculative | Iter 17 |
+| Eval-side: EOS/length control, truncation + rest-bar flags (already in harness) | k421-style early stop | harness | done (Iter 15 close-out) |
+
+Smoke ablation (CPU, `test_iter_infra.py`): with weight 2.0 the share of CE mass on anchor tokens rises >1.3x on a
+synthetic batch; this validates the plumbing only, **not** an accuracy gain (needs the 8k/16k gates).
+
+**Gates** (`tmp-train/mvd/iter_gates.py`, suite31_hw EMA milestone, strict Note F1; backtest: Iter 15's own 16k eval
+(HW 0.158) trips STOP):
+
+| Step | STOP if | WARN if |
+|---|---|---|
+| 8k | printed_clean < 0.92 or HW clean < 0.20 or decode_ok < 0.99 or loss diverges (<-1 / NaN) | HW LCS < 0.30, HW hr outside 0.7-1.3, fullpage-HW val SER rising |
+| 16k | printed < 0.935, HW clean < 0.26, HW LCS < 0.38, divergence | TokF1-LCS gap > 0.40, all45 < 0.74, HW photo < 0.24 |
+| 24k | HW clean < 0.32 (=> recipe, not steps, is the limit) | printed < 0.94, all45 < 0.78 |
+
+STOP => halt (`STOP.flag`), iterate; do not burn to 64k. Goal (all45 >= 0.90, NS >= 90) is far; gates only decide continue/iterate.
+
+**Tooling (all generic, no iter-specific constants; 38 CPU tests in `test_iter_infra.py`).**
+* Local 4080S: `scripts/run-iter-local.ps1 --recipe iter16a --stage s2_full --out-dir D:\tmp\iter16a_s2 --init-from <ckpt>
+  --teacher-ckpt <iter14> --input fullpage-manifest=<m.jsonl> --stop-flag D:\tmp\iter16a-evals\STOP.flag`
+  -> NCHW, `--no-cudnn`, B=1, 1280 px (<14 GB), refuses if GPU busy, auto-resume, `TRAINING.pid`, halts on STOP.flag.
+* Colab: `tmp-train/mvd/run_colab_iter.py --tag iter16a_s2 --stage s2_full --init-hf-path <HF ckpt> --data-shard hf=subdir
+  [--prune-loop]` -> bundle = `git archive HEAD tmp-train/mvd` (dirty tree refused), uploads <= 25 MB only, HF `latest/` restore
+  on the VM (`colab_remote_train.py`), one session (lock), GPUs tried sequentially, `--channels-last` stripped.
+* HF prune: `hf_prune.py --apply --loop 600` (orphaned LFS versions; dry-run default; refuses if HEAD lists no LFS files).
+* Eval: `watch_milestones.py --run-tag ... --hf-prefix ... --gates iter16a` (suite31 + NorthStar) now waits for a free GPU,
+  holds `gpu-eval.lock`, and writes `STOP.flag`; `iter_eval_hook.py` is the suite31-only/local-dir variant. Never concurrent with training.
+

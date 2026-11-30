@@ -1,0 +1,131 @@
+#!/usr/bin/env python3
+"""Colab VM-side runner (generic; runs ON the Colab VM from the small bundle).
+
+Reads ``/content/run_spec.json`` (written by ``run_colab_iter.py``):
+  {tag, recipe, stage, steps, repo_id, init_hf_path, teacher_hf_path, data_shards:[[hf_path, subdir]],
+   input_flags:{--flag: "/content/data/..."}, overrides:[...], milestones:[...]}
+
+Flow: HF latest-prefix restore (resume) | else warm-start from ``init_hf_path`` -> download data shards
+-> build cmd with ``iter_recipe`` (platform auto-picked by VRAM; never --channels-last) -> train with a
+background HF syncer (rolling latest + permanent EMA milestones).  No large ``colab upload`` is ever needed.
+"""
+from __future__ import annotations
+
+import json
+import os
+import subprocess
+import sys
+import tarfile
+from pathlib import Path
+from typing import Any, Dict, List, Optional
+
+REPO = Path("/content/repo")
+MVD = REPO / "tmp-train" / "mvd"
+sys.path.insert(0, str(MVD))
+
+import hf_ckpt_sync as hs  # noqa: E402
+import iter_recipe  # noqa: E402
+
+SPEC_PATH = Path("/content/run_spec.json")
+TOKEN_PATH = Path("/tmp/.hf_token")
+DATA_ROOT = Path("/content/data")
+RUN_ROOT = Path("/content/runs")
+
+
+def log(msg: str) -> None:
+    print(f"[colab-remote] {msg}", flush=True)
+
+
+def platform_for_vram(vram_gb: float) -> str:
+    if vram_gb >= 70:
+        return "colab_h100"
+    if vram_gb >= 36:
+        return "colab_a100"
+    return "colab_l4"
+
+
+def _dl(token: str, repo_id: str, hf_path: str, dst: Path) -> Path:
+    from huggingface_hub import hf_hub_download
+
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    cache = Path("/tmp/hf_dl_cache")
+    p = hf_hub_download(repo_id=repo_id, repo_type="dataset", filename=hf_path, token=token, local_dir=str(cache))
+    os.replace(p, dst)
+    return dst
+
+
+def main() -> int:
+    os.environ.setdefault("HF_HUB_ENABLE_HF_TRANSFER", "1")
+    spec: Dict[str, Any] = json.loads(SPEC_PATH.read_text(encoding="utf-8"))
+    token = TOKEN_PATH.read_text(encoding="utf-8").strip()
+    tag, repo_id = spec["tag"], spec["repo_id"]
+    out_dir = RUN_ROOT / tag
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    import torch
+    from huggingface_hub import HfApi
+
+    vram = torch.cuda.get_device_properties(0).total_memory / 1024**3 if torch.cuda.is_available() else 0.0
+    platform = platform_for_vram(vram)
+    log(f"GPU vram={vram:.1f} GB -> platform {platform}")
+
+    files = HfApi(token=token).list_repo_files(repo_id=repo_id, repo_type="dataset")
+    plan = hs.plan_restore(files, tag)
+    resume: Optional[Path] = None
+    init_from: Optional[Path] = None
+    if plan["has_ckpt"]:
+        for rf in plan["restore"]:
+            _dl(token, repo_id, rf, out_dir / Path(rf).name)
+        resume = out_dir / "uni_omr_v2_latest.pt"
+        if not resume.is_file():
+            resume = None
+        log(f"restored {len(plan['restore'])} file(s) from HF latest/ -> resume={resume}")
+    elif spec.get("init_hf_path"):
+        init_from = _dl(token, repo_id, spec["init_hf_path"], Path("/content/init.pt"))
+        log(f"warm-start --init-from {spec['init_hf_path']}")
+    teacher: Optional[Path] = None
+    if spec.get("teacher_hf_path"):
+        teacher = _dl(token, repo_id, spec["teacher_hf_path"], Path("/content/teacher.pt"))
+
+    for hf_path, subdir in spec.get("data_shards", []):
+        marker = DATA_ROOT / subdir / ".extracted"
+        if marker.is_file():
+            continue
+        tp = _dl(token, repo_id, hf_path, Path("/content/_shard.tar"))
+        dst = DATA_ROOT / subdir
+        dst.mkdir(parents=True, exist_ok=True)
+        with tarfile.open(tp) as tf:
+            tf.extractall(dst)
+        marker.write_text("ok")
+        tp.unlink()
+        log(f"extracted {hf_path} -> {dst}")
+
+    cmd, warns = iter_recipe.build_train_cmd(
+        recipe=iter_recipe.get_recipe(spec["recipe"]), stage=spec["stage"], platform=platform,
+        python_exe=sys.executable, train_script=str(MVD / "train_uni_v2.py"), out_dir=str(out_dir),
+        inputs=spec.get("input_flags", {}), resume=str(resume) if resume else None,
+        init_from=str(init_from) if init_from else None, teacher_ckpt=str(teacher) if teacher else None,
+        milestones=spec.get("milestones") or None, overrides=spec.get("overrides", []), steps=spec.get("steps"),
+        vram_gb=None,
+    )
+    for w in warns:
+        log(f"WARN {w}")
+    log("CMD: " + " ".join(cmd))
+
+    syncer = hs.Syncer(out_dir=out_dir, tag=tag, repo_id=repo_id, token=token,
+                       uploaded=set(plan["uploaded_milestones"]), log=log)
+    syncer.start()
+    try:
+        rc = subprocess.run(cmd, cwd=str(REPO)).returncode
+    finally:
+        syncer.stop(final=True)
+    log(f"train rc={rc}")
+    try:
+        TOKEN_PATH.unlink()
+    except OSError:
+        pass
+    return rc
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

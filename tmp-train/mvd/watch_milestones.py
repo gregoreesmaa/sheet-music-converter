@@ -610,6 +610,38 @@ def _recompute_best(lb: Dict[str, Any]) -> None:
     }
 
 
+def _acquire_gpu(args: argparse.Namespace) -> Any:
+    """Block until the GPU is free (training marker/process/memory), then take the eval lease.
+
+    Returns the lease, ``None`` when guarding is disabled, or ``False`` if the GPU stays busy.
+    """
+    if getattr(args, "no_gpu_guard", False):
+        return None
+    import gpu_guard
+
+    markers = [Path(m) for m in getattr(args, "training_marker", [])]
+    if not gpu_guard.wait_until_free(markers=markers, poll_s=60.0, timeout_s=getattr(args, "gpu_wait_seconds", 0.0)):
+        return False
+    lease = gpu_guard.EvalLease(gpu_guard.DEFAULT_LOCK_DIR / "gpu-eval.lock")
+    return lease if lease.acquire() else False
+
+
+def _run_gates(args: argparse.Namespace, step: int, s31_json: Path) -> Optional[Dict[str, Any]]:
+    """Evaluate Iter-16 stop/iterate tripwires on the suite31 report (STOP writes <leaderboard dir>/STOP.flag)."""
+    name = getattr(args, "gates", None)
+    if not name or not Path(s31_json).is_file():
+        return None
+    import iter_gates
+
+    res = iter_gates.evaluate(step, json.loads(Path(s31_json).read_text(encoding="utf-8")), None, name)
+    _log(iter_gates.format_result(res))
+    if res["verdict"] == "STOP":
+        flag = Path(args.leaderboard).parent / "STOP.flag"
+        flag.write_text(f"step {step}\n{iter_gates.format_result(res)}\n", encoding="utf-8")
+        _log(f"STOP tripwire -> {flag}")
+    return res
+
+
 def poll_once(args: argparse.Namespace, hf_token: Optional[str]) -> int:
     lb = _load_leaderboard(args.leaderboard)
     milestones = _list_hf_milestones(hf_token)
@@ -624,6 +656,10 @@ def poll_once(args: argparse.Namespace, hf_token: Optional[str]) -> int:
         if isinstance(existing, Mapping) and existing.get("status") == "COMPLETED":
             continue
 
+        lease = _acquire_gpu(args)
+        if lease is False:
+            _log(f"GPU busy/locked; deferring {step_key} (never eval concurrently with training)")
+            return evaluated_now
         _log(f"=== Evaluating new milestone {step_key} ({hf_repo_path}) ===")
         ckpt_local = args.download_dir / fname
         evals_root = args.download_dir / "evals"
@@ -676,6 +712,9 @@ def poll_once(args: argparse.Namespace, hf_token: Optional[str]) -> int:
                 "northstar_report": str(ns_dir / "report.json") if ns_summary is not None else None,
             }
             lb["updated_utc"] = _utc_now()
+            gate_res = _run_gates(args, step, s31_json)
+            if gate_res is not None:
+                lb["milestones"][step_key]["gates"] = gate_res
             _recompute_best(lb)
             # Keep milestones dict ordered by numeric step
             lb["milestones"] = dict(
@@ -700,6 +739,9 @@ def poll_once(args: argparse.Namespace, hf_token: Optional[str]) -> int:
             }
             lb["updated_utc"] = _utc_now()
             _atomic_write_json(args.leaderboard, lb)
+        finally:
+            if lease:
+                lease.release()
 
     return evaluated_now
 
@@ -726,6 +768,10 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     p.add_argument("--skip-northstar", action="store_true")
     p.add_argument("--poll-seconds", type=float, default=120.0)
     p.add_argument("--once", action="store_true", help="Run one poll pass and exit.")
+    p.add_argument("--no-gpu-guard", action="store_true", help="DANGEROUS: skip the GPU-free wait/eval lease")
+    p.add_argument("--training-marker", action="append", default=[], help="TRAINING.pid marker path(s)")
+    p.add_argument("--gpu-wait-seconds", type=float, default=0.0, help="per-poll wait for a free GPU (0 = defer now)")
+    p.add_argument("--gates", default=None, help="iter_gates set (e.g. iter16a) -> tripwires + STOP.flag")
     args = p.parse_args(argv)
     if args.download_dir is None:
         args.download_dir = Path(rf"D:\tmp\{args.run_tag}-milestones")
