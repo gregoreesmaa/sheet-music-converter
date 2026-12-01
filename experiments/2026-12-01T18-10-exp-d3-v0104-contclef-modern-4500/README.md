@@ -1,7 +1,7 @@
 # `2026-12-01T18-10-exp-d3-v0104-contclef-modern-4500` — Targeted `hw-score-sim` `v0.10.4` Continuation-Clef Quartets + 20c–21c Modern Presets (`EXP-D3`)
 
 - **Experiment ID:** `2026-12-01T18-10-exp-d3-v0104-contclef-modern-4500` (`EXP-D3`, Wave 21)
-- **Status:** `RUNNING` (Kaggle CPU `gregoreesmaa/omr-exp-d3-hwsim-v0104`, `0` GPU burn)
+- **Status:** `COMPLETED — PROMOTE` (`4,500 / 4,500` pages across `shard_00..05.tar` on HF, `0` GPU burn; see [OUTCOME.md](OUTCOME.md))
 - **Priority:** `P0`
 - **Primary Platform:** **Kaggle CPU** (`0` GPU quota burn, `<= 11 h` soft time budget)
 - **Predecessor:** `EXP-D2` (`3,475` `hw-score-sim` `v0.9.8` failure-cluster pages, `PROMOTE`)
