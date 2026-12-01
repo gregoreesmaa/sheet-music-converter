@@ -119,6 +119,7 @@ from uni_omr_v2 import (  # noqa: E402
     restore_bekern_full_stage1_frozen_slices,
     set_bekern_full_stage,
     warm_start_from_v265_checkpoint,
+    warm_start_patch_merger_2x2_to_1x2,
 )
 
 
@@ -294,11 +295,13 @@ def load_v2_checkpoint(
         and (new_v > old_v)
     ):
         info = warm_start_from_v265_checkpoint(model, ck)
+        pm_proj = info.get("patch_merger_projected") or []
         print(
             f"[UniOMRv2 init-from bekern-full] warm-started {ckpt_path} "
             f"({old_v} -> {new_v}, loaded={info['loaded_count']}, "
             f"vocab_expanded={info['vocab_expanded']}, "
             f"register_expanded={info['register_expanded']}, "
+            f"patch_merger_projected={pm_proj}, "
             f"missing={len(info['missing_keys'])}, "
             f"shape_skipped={len(info['shape_skipped'])})",
             flush=True,
@@ -336,10 +339,22 @@ def load_v2_checkpoint(
     filtered_sd: Dict[str, torch.Tensor] = {}
     shape_skipped: List[str] = []
     vocab_expanded: List[str] = []
+    patch_merger_projected: List[str] = []
     for k, v in raw_sd.items():
         if encoder_only and not (k.startswith("backbone.") or k.startswith("encoder.")):
             continue
         if k in model_sd and tuple(v.shape) != tuple(model_sd[k].shape):
+            if (
+                k.endswith("patch_merger.fc1.weight")
+                and v.ndim == 2
+                and model_sd[k].ndim == 2
+                and int(v.shape[0]) == int(model_sd[k].shape[0])
+                and int(v.shape[1]) == 2 * int(model_sd[k].shape[1])
+                and (int(v.shape[1]) % 4 == 0)
+            ):
+                filtered_sd[k] = warm_start_patch_merger_2x2_to_1x2(v).to(dtype=model_sd[k].dtype)
+                patch_merger_projected.append(f"{k}:{tuple(v.shape)}->{tuple(model_sd[k].shape)}")
+                continue
             if (
                 can_vocab_expand
                 and old_v is not None
@@ -361,10 +376,17 @@ def load_v2_checkpoint(
     print(
         f"[UniOMRv2 {tag}] loaded {ckpt_path} "
         f"(loaded={len(filtered_sd)}, vocab_expanded={len(vocab_expanded)}, "
+        f"patch_merger_projected={len(patch_merger_projected)}, "
         f"missing={len(inc.missing_keys)}, unexpected={len(inc.unexpected_keys)}, "
         f"shape_skipped={len(shape_skipped)})",
         flush=True,
     )
+    if patch_merger_projected:
+        print(
+            f"  [UniOMRv2 {tag}] zero-shock PatchMerger2x2 -> PatchMerger1x2 transfer: "
+            f"{', '.join(patch_merger_projected)}",
+            flush=True,
+        )
     if vocab_expanded and old_v is not None:
         old_base = old_v - 4
         new_base = new_v - 4
@@ -389,6 +411,7 @@ def load_v2_checkpoint(
     return {
         "loaded_count": len(filtered_sd),
         "vocab_expanded": vocab_expanded,
+        "patch_merger_projected": patch_merger_projected,
         "missing_keys": list(inc.missing_keys),
         "unexpected_keys": list(inc.unexpected_keys),
         "shape_skipped": shape_skipped,
@@ -3808,6 +3831,8 @@ def run_train_v2(args: argparse.Namespace) -> Dict[str, Any]:
         cfg_overrides["n_register_tokens"] = int(args.n_register_tokens)
     if getattr(args, "rope_jitter", None) is not None:
         cfg_overrides["rope_jitter"] = float(args.rope_jitter)
+    if bool(getattr(args, "aniso_patch_merger", False)):
+        cfg_overrides["aniso_patch_merger"] = True
     cfg = build_v2_config(args.preset, **cfg_overrides)
 
     use_bf16 = bool(args.bf16 and device.type == "cuda")
@@ -4978,6 +5003,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
         type=float,
         default=None,
         help="Override preset encoder V2PE rope_jitter (default: None = preset default 0.08)",
+    )
+    p.add_argument(
+        "--aniso-patch-merger",
+        action="store_true",
+        default=False,
+        help="EXP-ARCH-02: use anisotropic PatchMerger1x2 (/8 vertical x /16 horizontal) instead of 2x2 (/16 x /16)",
     )
     p.add_argument("--mtp-k", type=int, default=4)
     p.add_argument("--use-sys-y-aux", action="store_true", default=True)

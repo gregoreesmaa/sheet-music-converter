@@ -113,6 +113,8 @@ __all__ = [
     "AspectNormalizedRoPE2D",
     "AxialEncoderLayer",
     "PatchMerger2x2",
+    "PatchMerger1x2",
+    "warm_start_patch_merger_2x2_to_1x2",
     "InkTokenRouterV2",
     "GlobalEncoderLayer",
     "HybridAxialMergerEncoder",
@@ -423,6 +425,9 @@ class UniOMRv2Config:
     text_vocab_size: int = 0
     mode_gate_conf_thresh: float = 0.75
 
+    # Iter 17 EXP-ARCH-02: opt-in anisotropic 1x2 patch merger (/8 vertical x /16 horizontal)
+    aniso_patch_merger: bool = False
+
     # Model iteration number: bump on EVERY model change. Stamped into every
     # checkpoint; --resume refuses cross-iteration continuation (warm-start
     # across iterations via --init-from instead). Legacy presets leave 0.
@@ -488,6 +493,7 @@ class UniOMRv2Config:
                 )
             self.music_vocab_end = _mve
         self.mode_gate_conf_thresh = float(max(0.0, min(1.0, self.mode_gate_conf_thresh)))
+        self.aniso_patch_merger = bool(self.aniso_patch_merger)
 
     def resolved_pad_id(self) -> int:
         """Return explicit ``pad_id`` if set, else bekern-full/legacy fallback."""
@@ -1205,6 +1211,44 @@ class PatchMerger2x2(nn.Module):
         return self.fc2(F.silu(self.fc1(x)))
 
 
+class PatchMerger1x2(nn.Module):
+    """Anisotropic 1x2 MLP Patch Merger (2x horizontal compression, preserves ``/8`` vertical acuity)."""
+
+    def __init__(self, d_model: int) -> None:
+        super().__init__()
+        self.norm = RMSNorm(d_model)
+        self.fc1 = nn.Linear(d_model * 2, d_model, bias=False)
+        self.fc2 = nn.Linear(d_model, d_model, bias=False)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        """Args: ``(B, H, W, D)`` -> returns ``(B, H, ceil(W/2), D)``."""
+        x = self.norm(x)
+        B, H, W, D = x.shape
+        pad_w = W % 2
+        if pad_w:
+            x = F.pad(x.permute(0, 3, 1, 2), (0, pad_w, 0, 0), mode="replicate").permute(0, 2, 3, 1)
+            W += pad_w
+        w_m = W // 2
+        x = x.reshape(B, H, w_m, 2 * D)
+        return self.fc2(F.silu(self.fc1(x)))
+
+
+def warm_start_patch_merger_2x2_to_1x2(w_2x2: torch.Tensor) -> torch.Tensor:
+    """Project ``PatchMerger2x2.fc1.weight`` ``(D_out, 4*D_in)`` -> ``PatchMerger1x2.fc1.weight`` ``(D_out, 2*D_in)``.
+
+    ``PatchMerger2x2.forward`` flattens each ``2x2`` patch in ``(vert, horiz, D)`` order:
+    ``[tl, tr, bl, br] = [w[:, :2*D], w[:, 2*D:]]``. Summing top and bottom halves
+    ``w[:, :2*D] + w[:, 2*D:]`` yields exact output parity on vertically constant
+    features with zero initialization shock.
+    """
+    if w_2x2.ndim != 2 or (w_2x2.shape[1] % 4 != 0):
+        raise ValueError(
+            f"Expected PatchMerger2x2 fc1.weight of shape (D_out, 4*D_in), got {tuple(w_2x2.shape)}"
+        )
+    half = w_2x2.shape[1] // 2
+    return w_2x2[:, :half] + w_2x2[:, half:]
+
+
 class InkTokenRouterV2(nn.Module):
     """Ink-saliency router with v1's 2-patch eroded ``paper_gate`` + hard ``max_mem_tokens`` cap."""
 
@@ -1222,6 +1266,7 @@ class InkTokenRouterV2(nn.Module):
         router_hidden: int = 64,
         vrfm_band_alpha: float = 0.30,
         adaptive_ink_target: bool = True,
+        patch_stride_hw: Tuple[int, int] = (16, 16),
     ) -> None:
         super().__init__()
         if not (0.0 < keep_ratio <= 1.0):
@@ -1237,6 +1282,7 @@ class InkTokenRouterV2(nn.Module):
         self.max_mem_tokens = int(max_mem_tokens)
         self.vrfm_band_alpha = float(max(0.0, vrfm_band_alpha))
         self.adaptive_ink_target = bool(adaptive_ink_target)
+        self.patch_stride_hw: Tuple[int, int] = (int(patch_stride_hw[0]), int(patch_stride_hw[1]))
 
         hidden = max(32, int(router_hidden))
         self.saliency_net = nn.Sequential(
@@ -1258,7 +1304,10 @@ class InkTokenRouterV2(nn.Module):
     @staticmethod
     @torch.no_grad()
     def _compute_ink_and_paper_gate(
-        images: torch.Tensor, h_p: int, w_p: int
+        images: torch.Tensor,
+        h_p: int,
+        w_p: int,
+        patch_stride_hw: Tuple[int, int] = (16, 16),
     ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """Compute edge-connected dark-border-masked high-pass ink map and soft paper_gate.
 
@@ -1323,19 +1372,21 @@ class InkTokenRouterV2(nn.Module):
         )
         local_ink = local_bg.sub(luma).div_(local_bg.clamp(min=0.15)).clamp_(0.0, 1.0).mul_(paper_px)
         _, _, H, W = local_ink.shape
-        target_h, target_w = 16 * h_p, 16 * w_p
+        stride_h, stride_w = int(patch_stride_hw[0]), int(patch_stride_hw[1])
+        target_h, target_w = stride_h * h_p, stride_w * w_p
+        k_hw = (stride_h, stride_w)
         if H == target_h and W == target_w:
-            ink_max = F.max_pool2d(local_ink, kernel_size=16, stride=16)
-            ink_avg = F.avg_pool2d(local_ink, kernel_size=16, stride=16)
-            paper_grid_f = F.avg_pool2d(paper_px, kernel_size=16, stride=16)
+            ink_max = F.max_pool2d(local_ink, kernel_size=k_hw, stride=k_hw)
+            ink_avg = F.avg_pool2d(local_ink, kernel_size=k_hw, stride=k_hw)
+            paper_grid_f = F.avg_pool2d(paper_px, kernel_size=k_hw, stride=k_hw)
         elif H <= target_h and W <= target_w:
             pad_b = target_h - H
             pad_r = target_w - W
             local_ink_pad = F.pad(local_ink, (0, pad_r, 0, pad_b), mode="constant", value=0.0)
             paper_px_pad = F.pad(paper_px, (0, pad_r, 0, pad_b), mode="constant", value=0.0)
-            ink_max = F.max_pool2d(local_ink_pad, kernel_size=16, stride=16)
-            ink_avg = F.avg_pool2d(local_ink_pad, kernel_size=16, stride=16)
-            paper_grid_f = F.avg_pool2d(paper_px_pad, kernel_size=16, stride=16)
+            ink_max = F.max_pool2d(local_ink_pad, kernel_size=k_hw, stride=k_hw)
+            ink_avg = F.avg_pool2d(local_ink_pad, kernel_size=k_hw, stride=k_hw)
+            paper_grid_f = F.avg_pool2d(paper_px_pad, kernel_size=k_hw, stride=k_hw)
         else:
             ink_max = F.adaptive_max_pool2d(local_ink, (h_p, w_p))
             ink_avg = F.adaptive_avg_pool2d(local_ink, (h_p, w_p))
@@ -1378,7 +1429,7 @@ class InkTokenRouterV2(nn.Module):
         paper_mask_grid: Optional[torch.Tensor] = None
         if images is not None:
             local_ink_grid, paper_gate, paper_mask_grid = self._compute_ink_and_paper_gate(
-                images, H_p, W_p
+                images, H_p, W_p, patch_stride_hw=self.patch_stride_hw
             )
             local_ink_grid = local_ink_grid.to(saliency_logits.dtype)
             paper_gate = paper_gate.to(saliency_logits.dtype)
@@ -1614,7 +1665,8 @@ class HybridAxialMergerEncoder(nn.Module):
             for _ in range(cfg.n_axial_layers)
         ])
 
-        self.patch_merger = PatchMerger2x2(d_model)
+        aniso_merger = bool(getattr(cfg, "aniso_patch_merger", False))
+        self.patch_merger: nn.Module = PatchMerger1x2(d_model) if aniso_merger else PatchMerger2x2(d_model)
         self.router = InkTokenRouterV2(
             d_model=d_model,
             keep_ratio=cfg.keep_ratio,
@@ -1628,6 +1680,7 @@ class HybridAxialMergerEncoder(nn.Module):
             router_hidden=cfg.router_hidden,
             vrfm_band_alpha=cfg.vrfm_band_alpha,
             adaptive_ink_target=bool(getattr(cfg, "adaptive_ink_target", False)),
+            patch_stride_hw=(8, 16) if aniso_merger else (16, 16),
         )
 
         self.rope2d = AspectNormalizedRoPE2D(
@@ -4665,6 +4718,7 @@ def warm_start_from_v265_checkpoint(
     filtered_sd: Dict[str, torch.Tensor] = {}
     vocab_expanded: List[str] = []
     register_expanded: List[str] = []
+    patch_merger_projected: List[str] = []
     shape_skipped: List[str] = []
     unexpected_keys: List[str] = []
 
@@ -4716,6 +4770,19 @@ def warm_start_from_v265_checkpoint(
             model._warm_start_old_registers = copy_r
             continue
 
+        # 2b. Zero-shock PatchMerger2x2 -> PatchMerger1x2 projection: (D, 4*D) -> (D, 2*D)
+        if (
+            k.endswith("patch_merger.fc1.weight")
+            and v.ndim == 2
+            and dst.ndim == 2
+            and int(v.shape[0]) == int(dst.shape[0])
+            and int(v.shape[1]) == 2 * int(dst.shape[1])
+            and (int(v.shape[1]) % 4 == 0)
+        ):
+            filtered_sd[k] = warm_start_patch_merger_2x2_to_1x2(v).to(dtype=dst.dtype)
+            patch_merger_projected.append(f"{k}:{tuple(v.shape)}->{tuple(dst.shape)}")
+            continue
+
         # 3. Any other shape mismatch (e.g. Iter 15 lm_head_text 129 -> Iter 16 259): leave freshly initialized
         shape_skipped.append(f"{k}:{tuple(v.shape)}!={tuple(dst.shape)}")
 
@@ -4735,6 +4802,7 @@ def warm_start_from_v265_checkpoint(
         "new_vocab_size": new_v,
         "vocab_expanded": vocab_expanded,
         "register_expanded": register_expanded,
+        "patch_merger_projected": patch_merger_projected,
         "missing_keys": list(inc.missing_keys),
         "unexpected_keys": all_unexpected,
         "shape_skipped": shape_skipped,
