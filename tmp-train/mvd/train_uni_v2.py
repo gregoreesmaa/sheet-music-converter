@@ -2744,6 +2744,295 @@ def forward_and_loss_v2(
 
 
 # ---------------------------------------------------------------------------
+# 5a-rlvr. Verifiable-Reward GRPO (EXP-L1, 100% opt-in via --rlvr-grpo)
+# ---------------------------------------------------------------------------
+
+
+def _resolve_id2tok(cfg: UniOMRv2Config) -> Dict[int, str]:
+    """Return the exact ``id -> token`` mapping (including specials) for ``cfg``."""
+    if bool(getattr(cfg, "bekern_full", False)) or int(getattr(cfg, "vocab_size", VOCAB_SIZE)) == bekern_full.FULL_VOCAB_SIZE:
+        return dict(bekern_full.FULL_ID_TO_TOKEN)
+    return dict(UNI_ID_TO_TOKEN)
+
+
+def _repeat_mem_levels(mem_levels: Any, repeats: int) -> Any:
+    if repeats <= 1:
+        return mem_levels
+    if isinstance(mem_levels, tuple):
+        return tuple(m.repeat_interleave(repeats, dim=0) for m in mem_levels)
+    if isinstance(mem_levels, list):
+        return [m.repeat_interleave(repeats, dim=0) for m in mem_levels]
+    return mem_levels.repeat_interleave(repeats, dim=0)
+
+
+def _repeat_past_kvs(past_kvs: Any, repeats: int) -> Any:
+    if past_kvs is None or repeats <= 1:
+        return past_kvs
+    if isinstance(past_kvs, dict):
+        return {
+            "self_banks": [
+                (kv[0].repeat_interleave(repeats, dim=0), kv[1].repeat_interleave(repeats, dim=0))
+                if kv is not None
+                else None
+                for kv in past_kvs["self_banks"]
+            ],
+            "cross_banks": [
+                (kv[0].repeat_interleave(repeats, dim=0), kv[1].repeat_interleave(repeats, dim=0))
+                if kv is not None
+                else None
+                for kv in past_kvs["cross_banks"]
+            ],
+        }
+    out: List[Any] = []
+    for entry in past_kvs:
+        if entry is None:
+            out.append(None)
+        else:
+            skv, ckv = entry
+            s_out = (
+                (skv[0].repeat_interleave(repeats, dim=0), skv[1].repeat_interleave(repeats, dim=0))
+                if skv is not None
+                else None
+            )
+            c_out = (
+                (ckv[0].repeat_interleave(repeats, dim=0), ckv[1].repeat_interleave(repeats, dim=0))
+                if ckv is not None
+                else None
+            )
+            out.append((s_out, c_out))
+    return out
+
+
+def _apply_top_p_filtering(logits: torch.Tensor, top_p: float) -> torch.Tensor:
+    """Nucleus (top-p) filtering on 2D ``(N, V)`` float logits; always keeps top-1."""
+    if top_p >= 1.0 or top_p <= 0.0:
+        return logits
+    sorted_logits, sorted_indices = torch.sort(logits, descending=True, dim=-1)
+    sorted_probs = F.softmax(sorted_logits, dim=-1)
+    cumulative_probs = torch.cumsum(sorted_probs, dim=-1)
+    sorted_mask = (cumulative_probs - sorted_probs) > float(top_p)
+    sorted_mask[..., 0] = False
+    filtered = sorted_logits.masked_fill(sorted_mask, float("-inf"))
+    out = torch.empty_like(logits)
+    out.scatter_(dim=-1, index=sorted_indices, src=filtered)
+    return out
+
+
+def rlvr_grpo_step(
+    model: UniOMRv2Net,
+    ref_model: UniOMRv2Net,
+    images: torch.Tensor,
+    seq: torch.Tensor,
+    *,
+    id2tok: Optional[Dict[int, str]] = None,
+    group_size: int = 4,
+    temperature: float = 0.70,
+    top_p: float = 0.92,
+    kl_beta: float = 0.04,
+    clip_eps: float = 0.20,
+    max_len: Optional[int] = None,
+    use_bf16: bool = False,
+    device: Optional[torch.device] = None,
+) -> Tuple[Dict[str, torch.Tensor], Dict[str, Any]]:
+    """Run one Verifiable-Reward GRPO step (EXP-L1) with amortized encoder & cross-KV.
+
+    1. Encodes ``images`` once + precomputes cross-KV once under ``torch.no_grad()``,
+       then samples ``G = group_size`` autoregressive rollouts per image via KV-cached
+       nucleus sampling.
+    2. Scores all ``B * G`` rollouts on CPU with ``score_bekern_rollout`` and computes
+       group-normalized advantages ``A_i`` (zeros for degenerate ``std < 1e-6`` groups).
+    3. Runs one parallel teacher-forced log-prob pass on policy ``model`` (with grad)
+       and frozen ``ref_model`` (no grad) over the ``B * G`` sampled rollouts.
+    4. Returns GRPO clipped surrogate + unbiased reverse KL ``kl_beta * KL(pi_theta || pi_ref)``.
+    """
+    dev = device if device is not None else images.device
+    G = max(1, int(group_size))
+    B = int(images.shape[0])
+    tok_map = id2tok if id2tok is not None else _resolve_id2tok(model.cfg)
+    pad_id = int(model.cfg.resolved_pad_id())
+    bos_id = int(model.cfg.resolved_bos_id())
+    eos_id = int(model.cfg.resolved_eos_id())
+    max_steps = (
+        max(1, int(max_len))
+        if max_len is not None
+        else min(int(seq.shape[1]) + 256, 3584)
+    )
+    temp = max(1e-4, float(temperature))
+    amp_ctx = (
+        torch.amp.autocast(device_type="cuda", dtype=torch.bfloat16)
+        if (use_bf16 and dev.type == "cuda")
+        else contextlib.nullcontext()
+    )
+
+    # --- 1. Amortized KV-cached nucleus rollout sampling (no grad) ---
+    was_training = model.training
+    model.eval()
+    try:
+        with torch.no_grad(), amp_ctx:
+            mem_sample, _, _rinfo_sample = model.encode_image(images, return_aux=False)
+            coord_sample = _rinfo_sample.get("coord_feat")
+            base_past_kvs = model.precompute_cross_kv(mem_sample, coord_feat=coord_sample)
+            past_kvs = _repeat_past_kvs(base_past_kvs, G)
+            del mem_sample, base_past_kvs
+
+            cur_ids = torch.full((B * G, 1), bos_id, dtype=torch.long, device=dev)
+            finished = torch.zeros(B * G, dtype=torch.bool, device=dev)
+            out_tokens: List[torch.Tensor] = [cur_ids]
+            old_logp_steps: List[torch.Tensor] = []
+
+            for _ in range(max_steps):
+                logits_step, _, _, _, past_kvs = model._decode_tokens_impl(
+                    cur_ids,
+                    memory=None,
+                    return_mtp=False,
+                    return_aux=False,
+                    past_kvs=past_kvs,
+                    use_cache=True,
+                    apply_tok_dropout=False,
+                )
+                step_logits = logits_step[:, -1, :].float()
+                step_logits[:, pad_id] = float("-inf")
+                step_logits[:, bos_id] = float("-inf")
+
+                raw_log_probs = F.log_softmax(step_logits, dim=-1)
+                scaled_logits = _apply_top_p_filtering(step_logits / temp, float(top_p))
+                probs = F.softmax(scaled_logits, dim=-1)
+                next_tok = torch.multinomial(probs, num_samples=1).squeeze(-1)
+
+                tok_old_logp = raw_log_probs.gather(1, next_tok.unsqueeze(1)).squeeze(1)
+                tok_old_logp = torch.where(finished, torch.zeros_like(tok_old_logp), tok_old_logp)
+                old_logp_steps.append(tok_old_logp)
+
+                next_tok = torch.where(finished, torch.full_like(next_tok, pad_id), next_tok)
+                out_tokens.append(next_tok.unsqueeze(1))
+                finished = finished | (next_tok == eos_id)
+                if bool(finished.all()):
+                    break
+                cur_ids = next_tok.unsqueeze(1)
+
+            rollout_ids = torch.cat(out_tokens, dim=1)  # (B*G, 1 + T_gen)
+            old_log_probs = torch.stack(old_logp_steps, dim=1)  # (B*G, T_gen)
+            del past_kvs
+    finally:
+        if was_training:
+            model.train()
+
+    # --- 2. Pure-CPU verifiable reward scoring & group-normalized advantages ---
+    rollout_cpu = rollout_ids.detach().cpu().tolist()
+    ref_cpu = seq.detach().cpu().tolist()
+    all_rewards: List[float] = []
+    all_advs: List[float] = []
+    metric_sums: Dict[str, float] = {
+        "tok_lcs": 0.0,
+        "bar_note_f1": 0.0,
+        "sys_completeness": 0.0,
+        "rbe_penalty": 0.0,
+        "staff_drop_penalty": 0.0,
+    }
+    group_stds: List[float] = []
+    for b in range(B):
+        ref_b = ref_cpu[b]
+        g_rewards: List[float] = []
+        for g in range(G):
+            r_val, m_dict = score_bekern_rollout(rollout_cpu[b * G + g], ref_b, tok_map)
+            g_rewards.append(r_val)
+            all_rewards.append(r_val)
+            for mk in metric_sums:
+                metric_sums[mk] += float(m_dict[mk])
+        g_advs = compute_grpo_advantages(g_rewards)
+        all_advs.extend(g_advs)
+        g_mean = sum(g_rewards) / float(G)
+        g_std = math.sqrt(sum((x - g_mean) ** 2 for x in g_rewards) / float(G))
+        group_stds.append(g_std)
+
+    advantages = torch.tensor(all_advs, dtype=torch.float32, device=dev)  # (B*G,)
+    tgt_in = rollout_ids[:, :-1]
+    tgt_out = rollout_ids[:, 1:]
+    valid_mask = (tgt_out != pad_id).to(dtype=torch.float32)  # (B*G, T_gen)
+
+    # --- 3. Parallel teacher-forced log-prob pass: policy (with grad) & ref (no grad) ---
+    with amp_ctx:
+        mem_theta, _, router_info = model.encode_image(images, return_aux=False)
+        coord_theta = router_info.get("coord_feat")
+        mem_theta_rep = _repeat_mem_levels(mem_theta, G)
+        coord_theta_rep = (
+            coord_theta.repeat_interleave(G, dim=0) if coord_theta is not None else None
+        )
+        logits_theta, _, _ = model.decode_tokens(
+            tgt_in,
+            mem_theta_rep,
+            return_mtp=False,
+            return_aux=False,
+            apply_tok_dropout=False,
+            coord_feat=coord_theta_rep,
+        )
+
+    logp_theta = (
+        F.log_softmax(logits_theta.float(), dim=-1)
+        .gather(2, tgt_out.unsqueeze(-1))
+        .squeeze(-1)
+    )
+
+    with torch.no_grad(), amp_ctx:
+        mem_ref, _, rinfo_ref = ref_model.encode_image(images, return_aux=False)
+        coord_ref = rinfo_ref.get("coord_feat")
+        mem_ref_rep = _repeat_mem_levels(mem_ref, G)
+        coord_ref_rep = (
+            coord_ref.repeat_interleave(G, dim=0) if coord_ref is not None else None
+        )
+        logits_ref, _, _ = ref_model.decode_tokens(
+            tgt_in,
+            mem_ref_rep,
+            return_mtp=False,
+            return_aux=False,
+            apply_tok_dropout=False,
+            coord_feat=coord_ref_rep,
+        )
+        logp_ref = (
+            F.log_softmax(logits_ref.float(), dim=-1)
+            .gather(2, tgt_out.unsqueeze(-1))
+            .squeeze(-1)
+        )
+        del mem_ref, mem_ref_rep, coord_ref, coord_ref_rep, logits_ref
+
+    # --- 4. GRPO clipped surrogate + reverse KL penalty ---
+    adv_bt = advantages.unsqueeze(1)
+    log_ratio = (logp_theta - old_log_probs.detach()).clamp(-20.0, 20.0)
+    ratio = torch.exp(log_ratio)
+    eps = float(max(0.0, clip_eps))
+    surr1 = ratio * adv_bt
+    surr2 = torch.clamp(ratio, 1.0 - eps, 1.0 + eps) * adv_bt
+    pg_loss_tok = -torch.minimum(surr1, surr2)
+
+    log_ref_diff = (logp_ref - logp_theta).clamp(-20.0, 20.0)
+    kl_tok = torch.exp(log_ref_diff) - log_ref_diff - 1.0
+
+    denom = valid_mask.sum().clamp(min=1.0)
+    pg_loss = (pg_loss_tok * valid_mask).sum() / denom
+    kl_loss = (kl_tok * valid_mask).sum() / denom
+    total_loss = pg_loss + float(kl_beta) * kl_loss
+
+    n_total = float(max(1, B * G))
+    losses: Dict[str, torch.Tensor] = {
+        "loss": total_loss,
+        "pg_loss": pg_loss,
+        "kl_loss": kl_loss,
+    }
+    stats: Dict[str, Any] = {
+        "router_info": router_info,
+        "reward_mean": float(sum(all_rewards) / n_total),
+        "reward_std": float(sum(group_stds) / float(max(1, B))),
+        "tok_lcs_mean": float(metric_sums["tok_lcs"] / n_total),
+        "bar_note_f1_mean": float(metric_sums["bar_note_f1"] / n_total),
+        "sys_completeness_mean": float(metric_sums["sys_completeness"] / n_total),
+        "rbe_penalty_mean": float(metric_sums["rbe_penalty"] / n_total),
+        "staff_drop_penalty_mean": float(metric_sums["staff_drop_penalty"] / n_total),
+        "gen_len_mean": float(valid_mask.sum().item() / n_total),
+    }
+    return losses, stats
+
+
+# ---------------------------------------------------------------------------
 # 5b. Fast Exact Self-Speculative MTP-K Decoding & In-Training Evaluation
 # ---------------------------------------------------------------------------
 
@@ -4031,6 +4320,28 @@ def run_train_v2(args: argparse.Namespace) -> Dict[str, Any]:
             flush=True,
         )
 
+    # Optional frozen reference policy pi_ref for EXP-L1 Verifiable-Reward GRPO (--rlvr-grpo)
+    rlvr_enabled = bool(getattr(args, "rlvr_grpo", False))
+    rlvr_ref_model: Optional[UniOMRv2Net] = None
+    rlvr_id2tok: Optional[Dict[int, str]] = None
+    if rlvr_enabled:
+        rlvr_ref_model = UniOMRv2Net(cfg).to(device)
+        if getattr(args, "init_from", None):
+            load_v2_checkpoint(rlvr_ref_model, args.init_from, encoder_only=False)
+        else:
+            rlvr_ref_model.load_state_dict(model.state_dict(), strict=True)
+        rlvr_ref_model.eval()
+        for p_ref in rlvr_ref_model.parameters():
+            p_ref.requires_grad_(False)
+        rlvr_id2tok = _resolve_id2tok(cfg)
+        print(
+            f"[UniOMRv2 RLVR-GRPO] enabled (group_size={int(args.rlvr_group_size)}, "
+            f"temp={float(args.rlvr_temp):.2f}, top_p={float(args.rlvr_top_p):.2f}, "
+            f"kl_beta={float(args.rlvr_kl_beta):.3f}, clip_eps={float(args.rlvr_clip_eps):.2f}, "
+            f"every={int(args.rlvr_every)})",
+            flush=True,
+        )
+
     opt = build_optimizer_v2(
         model,
         optimizer_name=args.optimizer,
@@ -4612,6 +4923,51 @@ def run_train_v2(args: argparse.Namespace) -> Dict[str, Any]:
                     step, micro, want_fp=step_is_fp
                 )
                 try:
+                    use_rlvr_step = (
+                        rlvr_enabled
+                        and (rlvr_ref_model is not None)
+                        and (step % max(1, int(getattr(args, "rlvr_every", 2))) == 0)
+                    )
+                    if use_rlvr_step:
+                        rlvr_losses, rlvr_stats = rlvr_grpo_step(
+                            model,
+                            rlvr_ref_model,
+                            images,
+                            seq,
+                            id2tok=rlvr_id2tok,
+                            group_size=int(getattr(args, "rlvr_group_size", 4)),
+                            temperature=float(getattr(args, "rlvr_temp", 0.70)),
+                            top_p=float(getattr(args, "rlvr_top_p", 0.92)),
+                            kl_beta=float(getattr(args, "rlvr_kl_beta", 0.04)),
+                            clip_eps=float(getattr(args, "rlvr_clip_eps", 0.20)),
+                            max_len=(
+                                min(int(args.seq_len), 32)
+                                if args.dry_run
+                                else min(int(seq.shape[1]) + 256, int(args.max_seq_len))
+                            ),
+                            use_bf16=use_bf16,
+                            device=device,
+                        )
+                        (rlvr_losses["loss"] * inv_ga).backward()
+                        with torch.no_grad():
+                            zero_s = rlvr_losses["loss"].new_zeros((), dtype=torch.float32)
+                            acc_t.add_(
+                                torch.stack(
+                                    [
+                                        rlvr_losses["loss"].detach().float()
+                                        if k_name == "loss"
+                                        else zero_s
+                                        for k_name in _acc_keys
+                                    ]
+                                ),
+                                alpha=inv_ga,
+                            )
+                        rinfo = rlvr_stats["router_info"]
+                        last_n_in = int(rinfo["n_in"])
+                        last_n_out = int(rinfo["n_out"])
+                        last_kind = f"{kind}+rlvr"
+                        del rlvr_losses, rlvr_stats, images, seq
+                        continue
                     losses, out = forward_and_loss_v2(
                         model,
                         images,
@@ -5379,6 +5735,19 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--out-dir", type=str, default=None)
     p.add_argument("--seed", type=int, default=42)
     p.add_argument("--dry-run", action="store_true")
+    # EXP-L1: Verifiable-Reward GRPO (100% opt-in, default False)
+    p.add_argument(
+        "--rlvr-grpo",
+        action="store_true",
+        default=False,
+        help="Opt-in EXP-L1 Verifiable-Reward GRPO interleaved with SFT (default False)",
+    )
+    p.add_argument("--rlvr-group-size", type=int, default=4, help="GRPO rollouts G per image (default 4)")
+    p.add_argument("--rlvr-temp", type=float, default=0.70, help="GRPO rollout sampling temperature (default 0.70)")
+    p.add_argument("--rlvr-top-p", type=float, default=0.92, help="GRPO rollout nucleus top-p (default 0.92)")
+    p.add_argument("--rlvr-kl-beta", type=float, default=0.04, help="GRPO reverse KL penalty weight vs frozen pi_ref (default 0.04)")
+    p.add_argument("--rlvr-clip-eps", type=float, default=0.20, help="GRPO PPO-style clip epsilon (default 0.20)")
+    p.add_argument("--rlvr-every", type=int, default=2, help="Run a GRPO step every N training steps (default 2)")
     return p
 
 
