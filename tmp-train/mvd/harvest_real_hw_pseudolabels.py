@@ -33,6 +33,7 @@ commercial-purity, and zero-eval-leakage gates:
 from __future__ import annotations
 
 import argparse
+from collections import Counter
 from dataclasses import asdict, dataclass
 import hashlib
 import json
@@ -44,6 +45,7 @@ import tempfile
 import time
 from typing import Any, Callable, Dict, List, Optional, Sequence, Set, Tuple
 
+import numpy as np
 from PIL import Image
 import torch
 
@@ -93,6 +95,50 @@ _FORBIDDEN_REGEXES: Tuple[Tuple[str, re.Pattern[str]], ...] = (
 _PRINTED_SUSPECT_SUBDIRS: Tuple[str, ...] = ("folk_choral_jazz",)
 _PRINTED_EDITION_RE: re.Pattern[str] = re.compile(
     r"(?:śpiewnik|spiewnik|songbook|verlag|edition|engraved|printed)", re.I
+)
+
+# Noisy archives hard-banned by default (high printed/non-music contamination).
+# Opt back in via ``--include-noisy-archives``.
+_HARD_BANNED_ARCHIVES: frozenset[str] = frozenset(
+    {
+        "e_manuscripta",
+        "commons_wikimedia",
+        "wikimedia_commons",
+        "internet_archive",
+    }
+)
+
+# Verified historical manuscript archives prioritized before sampling ``--limit``.
+_VERIFIED_MANUSCRIPT_ARCHIVES: frozenset[str] = frozenset(
+    {
+        "rism_hw",
+        "rism_iiif",
+        "slub_dresden",
+        "rism-pdm-hw",
+        "rism-gold-multicanvas",
+        "pdm-openscore-hw",
+        "pdm-openscore-sq-hw",
+        "nifc-polish-hw",
+        "onb_vienna",
+        "contemporary_21c",
+        "bach_digital",
+        "beethoven_haus",
+        "morgan_library",
+        "loc_20c",
+        "nypl",
+        "houghton",
+        "bsb_munich",
+        "bsb_mdz",
+    }
+)
+
+# Front-matter canvas suffixes (covers, marbled endpapers, title pages) that require
+# stricter paper uniformity verification (and are excluded for slub_dresden by default).
+_FRONTMATTER_CANVAS_RE: re.Pattern[str] = re.compile(
+    r"_c0*0[012](?:\.[^./\\]+)?$", re.I
+)
+_SLUB_EXCLUDED_CANVAS_RE: re.Pattern[str] = re.compile(
+    r"_c0*0[012]\.(?:jpg|jpeg|png|tif|tiff)$", re.I
 )
 
 
@@ -153,6 +199,21 @@ class HarvestGateConfig:
     min_visual_bars: int = 4
     max_consec_4gram_jaccard: float = 0.75
     exclude_printed_suspects: bool = True
+    include_noisy_archives: bool = False
+    min_image_dim: int = 500
+    max_median_saturation: float = 0.35
+    max_colorfulness: float = 55.0
+    min_median_luminance: float = 80.0
+    max_interior_dark_frac: float = 0.42
+    max_pure_white_frac: float = 0.65
+    min_bg_lum_std_for_white: float = 3.0
+    enable_printed_visual_gate: bool = True
+    printed_vert_edge_min: float = 0.142
+    printed_mid_gray_max: float = 0.095
+    max_intra_sys_ident_bars: int = 2
+    max_intra_sys_sim_bars: int = 3
+    intra_sys_sim_jaccard: float = 0.85
+    intra_manifest_dhash_max_dist: int = 12
 
 
 # ---------------------------------------------------------------------------
@@ -301,6 +362,78 @@ def check_eval_leakage(
     return True, "ok"
 
 
+def resolve_effective_archive(cand: IndexCandidate) -> str:
+    """Resolve the specific sub-archive name (unwrapping generic ``archives_pd``)."""
+    arch = cand.archive.strip().lower() or "unknown"
+    norm_path = _norm_path_key(cand.image_path)
+    parts = [p for p in norm_path.split("/") if p]
+    if arch in ("archives_pd", "unknown") and len(parts) >= 2:
+        parent = parts[-2].lower()
+        if parent not in ("images", "pages", "scans", "train_pages"):
+            return parent
+    return arch
+
+
+def check_noisy_archive(cand: IndexCandidate) -> Tuple[bool, str]:
+    """Enforce default pure-manuscript archive whitelist and hard-bans.
+
+    Allowed by default:
+      - 50k: ``rism_hw``, ``rism_iiif``, ``slub_dresden`` (excl. ``_c0000/_c0001/_c0002``),
+        ``rism-pdm-hw`` (``n_bars >= 5``), ``rism-gold-multicanvas``, ``pdm-openscore-hw``,
+        ``pdm-openscore-sq-hw``, ``nifc-polish-hw``.
+      - 20c21c: ``onb_vienna``, ``contemporary_21c``, ``slub_dresden`` (``rism20c_*``),
+        and ``polona_pl`` ONLY in ``early20c_modernist`` with ``polona20c_*`` filenames.
+    Hard-banned by default: ``e_manuscripta``, ``50k:polona_pl``, ``20c21c:polona_pl`` outside
+    ``early20c_modernist``/``polona20c_*``, ``commons_wikimedia``, ``wikimedia_commons``,
+    and ``internet_archive``.
+    """
+    eff_arch = resolve_effective_archive(cand)
+    norm_path = _norm_path_key(cand.image_path)
+    path_parts = set(p for p in norm_path.split("/") if p)
+    fname = Path(cand.image_path).name.lower()
+
+    for banned in _HARD_BANNED_ARCHIVES:
+        if eff_arch == banned or banned in path_parts:
+            return False, f"noisy_archive:{banned}"
+
+    if eff_arch == "polona_pl" or "polona_pl" in path_parts:
+        is_early20c = (
+            cand.style_bucket.strip().lower() == "early20c_modernist"
+            or cand.era.strip().lower() == "early20c_modernist"
+            or "early20c_modernist" in path_parts
+        )
+        if is_early20c and fname.startswith("polona20c_"):
+            return True, "ok"
+        return False, "noisy_archive:polona_pl"
+
+    if eff_arch == "slub_dresden" or "slub_dresden" in path_parts:
+        if _SLUB_EXCLUDED_CANVAS_RE.search(fname):
+            return False, f"slub_frontmatter_canvas:{fname}"
+
+    return True, "ok"
+
+
+def filter_and_prioritize_candidates(
+    candidates: Sequence[IndexCandidate],
+    *,
+    include_noisy_archives: bool = False,
+) -> List[IndexCandidate]:
+    """Filter out noisy archives (unless opted in) and prioritize verified manuscript archives."""
+    priority: List[IndexCandidate] = []
+    other: List[IndexCandidate] = []
+    for cand in candidates:
+        if not include_noisy_archives:
+            ok_arch, _ = check_noisy_archive(cand)
+            if not ok_arch:
+                continue
+        eff_arch = resolve_effective_archive(cand)
+        if eff_arch in _VERIFIED_MANUSCRIPT_ARCHIVES:
+            priority.append(cand)
+        else:
+            other.append(cand)
+    return priority + other
+
+
 def sample_candidates_with_archive_cap(
     candidates: Sequence[IndexCandidate],
     limit: Optional[int],
@@ -317,7 +450,7 @@ def sample_candidates_with_archive_cap(
     out: List[IndexCandidate] = []
     per_archive: Dict[str, int] = {}
     for cand in candidates:
-        arch = cand.archive.strip().lower() or "unknown"
+        arch = resolve_effective_archive(cand)
         if per_archive.get(arch, 0) >= cap:
             continue
         out.append(cand)
@@ -325,6 +458,194 @@ def sample_candidates_with_archive_cap(
         if len(out) >= lim:
             break
     return out
+
+
+def compute_dhash_hex(pil_im: Image.Image) -> str:
+    """Compute a 64-bit horizontal difference hash (16-char lowercase hex)."""
+    small = pil_im.convert("L").resize((9, 8), Image.BILINEAR)
+    arr = np.asarray(small, dtype=np.int16)
+    bits = (arr[:, 1:] > arr[:, :-1]).reshape(-1)
+    val = 0
+    for b in bits:
+        val = (val << 1) | int(bool(b))
+    return f"{val:016x}"
+
+
+def dhash_hamming_distance(h1: Optional[str], h2: Optional[str]) -> Optional[int]:
+    """Return Hamming distance between two hex dHashes, or ``None`` if invalid."""
+    if not h1 or not h2:
+        return None
+    try:
+        v1 = int(str(h1).strip(), 16)
+        v2 = int(str(h2).strip(), 16)
+    except ValueError:
+        return None
+    return (v1 ^ v2).bit_count()
+
+
+def is_near_duplicate_dhash(
+    cand_dhash: Optional[str],
+    accepted_dhashes: Sequence[str],
+    max_hamming_dist: int = 10,
+) -> Tuple[bool, Optional[int]]:
+    """Return ``(True, min_dist)`` if ``cand_dhash`` is within ``<= max_hamming_dist``."""
+    if not cand_dhash or not accepted_dhashes:
+        return False, None
+    min_dist: Optional[int] = None
+    for existing in accepted_dhashes:
+        d = dhash_hamming_distance(cand_dhash, existing)
+        if d is None:
+            continue
+        if min_dist is None or d < min_dist:
+            min_dist = d
+        if d <= int(max_hamming_dist):
+            return True, d
+    return False, min_dist
+
+
+def check_visual_pre_decode_gates(
+    pil_im: Image.Image,
+    *,
+    image_path: str = "",
+    title: str = "",
+    cfg: Optional[HarvestGateConfig] = None,
+) -> Tuple[List[str], Dict[str, float]]:
+    """Fast CPU/PIL/numpy pre-decode rejectors for non-music, digital typeset, and printed scans.
+
+    Checks:
+      1. Digital-typeset / low-res gate: ``.gif`` title/filename, ``min(W, H) < 500``,
+         pure-white synthetic bitmaps (``>65%`` RGB>=250 AND background luminance std ``<3.0``).
+      2. Paper/color gate: median HSV saturation ``>0.35``, Hasler-Susstrunk colorfulness
+         ``>55.0``, median luminance ``<80``, interior dark area ``>42%``, plus stricter
+         front-matter (``_c0000/_c0001/_c0002``) paper uniformity check.
+      3. Printed-vs-HW visual heuristic gate: crisp vertical-edge fraction (``>=0.142``)
+         combined with low mid-gray ink-transition fraction (``<=0.095``).
+    """
+    gcfg = cfg or HarvestGateConfig()
+    reasons: List[str] = []
+    w, h = pil_im.size
+
+    if image_path.lower().endswith(".gif") or ".gif" in title.lower():
+        reasons.append("digital_typeset:gif")
+    if min(w, h) < int(gcfg.min_image_dim):
+        reasons.append(f"low_res({w}x{h}<{gcfg.min_image_dim})")
+
+    rgb = np.asarray(pil_im.convert("RGB"), dtype=np.float32)
+    step = max(1, max(w, h) // 512)
+    sub = rgb[::step, ::step, :]
+
+    lum = 0.299 * sub[..., 0] + 0.587 * sub[..., 1] + 0.114 * sub[..., 2]
+    med_lum = float(np.median(lum))
+
+    cmax = sub.max(axis=-1)
+    cmin = sub.min(axis=-1)
+    sat = np.where(cmax > 1e-5, (cmax - cmin) / np.maximum(cmax, 1e-5), 0.0)
+    med_sat = float(np.median(sat))
+    p90_sat = float(np.percentile(sat, 90))
+
+    rg = sub[..., 0] - sub[..., 1]
+    yb = 0.5 * (sub[..., 0] + sub[..., 1]) - sub[..., 2]
+    colorfulness = float(
+        np.sqrt(np.std(rg) ** 2 + np.std(yb) ** 2)
+        + 0.3 * np.sqrt(np.mean(rg) ** 2 + np.mean(yb) ** 2)
+    )
+    pure_white_frac = float(
+        np.mean((sub[..., 0] >= 250.0) & (sub[..., 1] >= 250.0) & (sub[..., 2] >= 250.0))
+    )
+    bg_mask = lum >= np.percentile(lum, 50)
+    bg_lum_std = float(np.std(lum[bg_mask])) if np.any(bg_mask) else 0.0
+
+    if med_sat > float(gcfg.max_median_saturation):
+        reasons.append(f"paper_high_saturation({med_sat:.3f}>{gcfg.max_median_saturation})")
+    if colorfulness > float(gcfg.max_colorfulness):
+        reasons.append(f"paper_high_colorfulness({colorfulness:.1f}>{gcfg.max_colorfulness})")
+    if med_lum < float(gcfg.min_median_luminance):
+        reasons.append(f"paper_too_dark({med_lum:.1f}<{gcfg.min_median_luminance})")
+
+    if image_path and _FRONTMATTER_CANVAS_RE.search(Path(image_path).name):
+        if bg_lum_std > 12.0 or med_lum < 120.0 or p90_sat > 0.40:
+            reasons.append(
+                f"frontmatter_non_paper(bg_std={bg_lum_std:.1f},lum={med_lum:.1f},p90_sat={p90_sat:.2f})"
+            )
+
+    if (
+        pure_white_frac > float(gcfg.max_pure_white_frac)
+        and bg_lum_std < float(gcfg.min_bg_lum_std_for_white)
+    ):
+        reasons.append(
+            f"digital_typeset_pure_white(white={pure_white_frac:.3f},bg_std={bg_lum_std:.2f})"
+        )
+
+    # Interior 80% grayscale analysis (ignores black archival scan borders).
+    gray_full = np.asarray(pil_im.convert("L"), dtype=np.float32)
+    y0, y1 = int(h * 0.10), max(int(h * 0.10) + 16, int(h * 0.90))
+    x0, x1 = int(w * 0.10), max(int(w * 0.10) + 16, int(w * 0.90))
+    crop = gray_full[y0:min(h, y1), x0:min(w, x1)]
+    ch, cw = crop.shape
+    scale = min(1.0, 1000.0 / max(1, max(cw, ch)))
+    nw, nh = max(32, int(cw * scale)), max(32, int(ch * scale))
+    g = np.asarray(
+        Image.fromarray(crop.astype(np.uint8)).resize((nw, nh), Image.BILINEAR),
+        dtype=np.float32,
+    )
+
+    bg_p80 = float(np.percentile(g, 80))
+    thr = bg_p80 - max(25.0, 0.25 * bg_p80)
+    ink = g < thr
+    interior_dark_frac = float(np.mean(ink))
+    if interior_dark_frac > float(gcfg.max_interior_dark_frac):
+        reasons.append(
+            f"paper_excessive_dark_area({interior_dark_frac:.3f}>{gcfg.max_interior_dark_frac})"
+        )
+
+    ink_vals = g[ink]
+    bg_vals = g[~ink]
+    if len(ink_vals) > 50 and len(bg_vals) > 50:
+        med_bg = float(np.median(bg_vals))
+        med_ink = float(np.median(ink_vals))
+        contrast = med_bg - med_ink
+        mid_lo = med_ink + 0.25 * contrast
+        mid_hi = med_bg - 0.25 * contrast
+        mid_gray_frac = (
+            float(np.mean((g >= mid_lo) & (g <= mid_hi))) if mid_hi > mid_lo else 1.0
+        )
+    else:
+        mid_gray_frac = 1.0
+
+    gx = np.diff(g, axis=1)[:-1, :]
+    gy = np.diff(g, axis=0)[:, :-1]
+    mag = np.hypot(gx, gy)
+    strong_thr = max(12.0, float(np.percentile(mag, 90)))
+    strong = mag > strong_thr
+    if np.any(strong):
+        deg = np.degrees(np.abs(np.arctan2(np.abs(gy[strong]), np.abs(gx[strong]))))
+        vert_edge_frac = float(np.mean(deg < 10.0))
+    else:
+        vert_edge_frac = 0.0
+
+    if (
+        bool(gcfg.enable_printed_visual_gate)
+        and vert_edge_frac >= float(gcfg.printed_vert_edge_min)
+        and mid_gray_frac <= float(gcfg.printed_mid_gray_max)
+    ):
+        reasons.append(
+            f"printed_visual_heuristic(ve={vert_edge_frac:.3f},mid={mid_gray_frac:.3f})"
+        )
+
+    metrics = {
+        "width": float(w),
+        "height": float(h),
+        "med_lum": round(med_lum, 2),
+        "med_sat": round(med_sat, 4),
+        "p90_sat": round(p90_sat, 4),
+        "colorfulness": round(colorfulness, 2),
+        "pure_white_frac": round(pure_white_frac, 4),
+        "bg_lum_std": round(bg_lum_std, 3),
+        "interior_dark_frac": round(interior_dark_frac, 4),
+        "vert_edge_frac": round(vert_edge_frac, 4),
+        "mid_gray_frac": round(mid_gray_frac, 4),
+    }
+    return reasons, metrics
 
 
 def check_printed_score_contamination(cand: IndexCandidate) -> Tuple[bool, str]:
@@ -372,7 +693,7 @@ def check_pre_decode_gates(
     guard: Optional[EvalLeakageGuard],
     cfg: HarvestGateConfig,
 ) -> List[str]:
-    """Fast pre-decode rejections (index flags, commercial purity, printed guard, eval leakage, visual bars)."""
+    """Fast pre-decode rejections (index flags, archive whitelist, commercial purity, printed/digital guard, eval leakage, visual bars)."""
     reasons: List[str] = []
     if not cand.passed:
         reasons.append("index_not_passed")
@@ -381,13 +702,29 @@ def check_pre_decode_gates(
     if cand.is_double_spread:
         reasons.append("double_spread")
 
+    if not cfg.include_noisy_archives:
+        ok_arch, arch_reason = check_noisy_archive(cand)
+        if not ok_arch:
+            reasons.append(arch_reason)
+
+    if cand.image_path.lower().endswith(".gif") or ".gif" in cand.title.lower():
+        reasons.append("digital_typeset:gif")
+    if (
+        cand.width is not None
+        and cand.height is not None
+        and min(int(cand.width), int(cand.height)) < int(cfg.min_image_dim)
+    ):
+        reasons.append(f"low_res({cand.width}x{cand.height}<{cfg.min_image_dim})")
+
     if cfg.exclude_printed_suspects:
         ok_print, print_reason = check_printed_score_contamination(cand)
         if not ok_print:
             reasons.append(print_reason)
 
-    if cand.n_bars is not None and int(cand.n_bars) < int(cfg.min_visual_bars):
-        reasons.append(f"too_few_visual_bars({cand.n_bars}<{cfg.min_visual_bars})")
+    eff_arch = resolve_effective_archive(cand)
+    min_bars_req = max(int(cfg.min_visual_bars), 5) if eff_arch == "rism-pdm-hw" else int(cfg.min_visual_bars)
+    if cand.n_bars is not None and int(cand.n_bars) < min_bars_req:
+        reasons.append(f"too_few_visual_bars({cand.n_bars}<{min_bars_req})")
 
     ok_comm, comm_reason = check_commercial_purity(cand)
     if not ok_comm:
@@ -456,6 +793,24 @@ def _count_notes_in_tokens(tokens: Sequence[str]) -> int:
     return n_notes
 
 
+def _count_leading_clefs(sys_toks: Sequence[str]) -> int:
+    """Count opening ``clef-*`` tokens before the first voice, note, rest, or closing barline."""
+    count = 0
+    n = len(sys_toks)
+    for i, tok in enumerate(sys_toks):
+        if tok.startswith("clef-"):
+            count += 1
+            continue
+        if (
+            tok.startswith("voice-")
+            or tok in CLOSING_BARLINES
+            or tok in REST_TOKENS
+            or (tok in PITCH_STEPS and i + 1 < n and sys_toks[i + 1] in OCTAVES)
+        ):
+            break
+    return count
+
+
 def compute_music_stats(systems: Sequence[Sequence[str]]) -> Dict[str, Any]:
     """Compute non-degenerate music statistics over canonicalized systems."""
     n_systems = len(systems)
@@ -487,12 +842,12 @@ def compute_music_stats(systems: Sequence[Sequence[str]]) -> Dict[str, Any]:
                 n_rest_only_measures += 1
             sys_staff_counts.append(1 + sum(1 for t in m_toks if t == "<staff>"))
 
+        n_leading_clefs = _count_leading_clefs(sys_toks)
         if sys_staff_counts:
-            staves_per_sys_list.append(max(sys_staff_counts))
+            staves_from_seps = max(sys_staff_counts)
         else:
-            # Fallback if no closed barlines: count leading clef-* tokens or <staff>+1
-            n_staff_seps = sum(1 for t in sys_toks if t == "<staff>")
-            staves_per_sys_list.append(1 + n_staff_seps)
+            staves_from_seps = 1 + sum(1 for t in sys_toks if t == "<staff>")
+        staves_per_sys_list.append(max(staves_from_seps, n_leading_clefs))
 
     rest_bar_frac = (
         float(n_rest_only_measures) / float(n_measures)
@@ -551,12 +906,93 @@ def check_visual_staves_consistency(
     )
 
 
+def _strip_bar_leading_headers(bar_toks: Sequence[str]) -> List[str]:
+    """Strip leading clef/key/time header tokens from the opening measure of a system."""
+    i = 0
+    n = len(bar_toks)
+    while i < n and (
+        bar_toks[i].startswith("clef-")
+        or bar_toks[i].startswith("key")
+        or bar_toks[i].startswith("time-")
+    ):
+        i += 1
+    return list(bar_toks[i:])
+
+
+def _multiset_jaccard(a: Sequence[str], b: Sequence[str]) -> float:
+    """Multiset (bag-of-tokens) Jaccard similarity in ``[0, 1]``."""
+    ca = Counter(a)
+    cb = Counter(b)
+    if not ca and not cb:
+        return 1.0
+    inter = sum((ca & cb).values())
+    union = sum((ca | cb).values())
+    return float(inter) / float(union) if union > 0 else 0.0
+
+
 def check_degenerate_repetition(
     systems: Sequence[Sequence[str]],
     max_consec_4gram_jaccard: float = 0.75,
+    max_intra_sys_ident_bars: int = 2,
+    max_intra_sys_sim_bars: int = 3,
+    intra_sys_sim_jaccard: float = 0.85,
 ) -> List[str]:
-    """Zero-cost CPU anti-loop / repetition gate across predicted systems."""
+    """Zero-cost CPU anti-loop / repetition gate across and within predicted systems."""
     reasons: List[str] = []
+
+    # 0. Intra-system consecutive-bar repetition (runs for ANY n_systems >= 1)
+    #    Reject >=3 identical consecutive non-rest bars OR >=4 consecutive non-rest bars
+    #    with pairwise token Jaccard >= 0.85.
+    for s_idx, sys_toks in enumerate(systems):
+        bars: List[List[str]] = []
+        cur_m: List[str] = []
+        for tok in sys_toks:
+            if tok in CLOSING_BARLINES:
+                if cur_m:
+                    bars.append(_strip_bar_leading_headers(cur_m))
+                    cur_m = []
+            else:
+                cur_m.append(tok)
+        if len(bars) < 3:
+            continue
+
+        ident_run = 1
+        sim_run = 1
+        max_ident_run = 1
+        max_sim_run = 1
+        for i in range(1, len(bars)):
+            prev_b = bars[i - 1]
+            cur_b = bars[i]
+            # Ignore consecutive rest-only bars (handled separately by max_rest_bar_frac)
+            if _count_notes_in_tokens(prev_b) == 0 or _count_notes_in_tokens(cur_b) == 0:
+                ident_run = 1
+                sim_run = 1
+                continue
+            if cur_b == prev_b:
+                ident_run += 1
+                sim_run += 1
+            else:
+                ident_run = 1
+                if _multiset_jaccard(prev_b, cur_b) >= float(intra_sys_sim_jaccard):
+                    sim_run += 1
+                else:
+                    sim_run = 1
+            if ident_run > max_ident_run:
+                max_ident_run = ident_run
+            if sim_run > max_sim_run:
+                max_sim_run = sim_run
+
+        if max_ident_run > int(max_intra_sys_ident_bars):
+            reasons.append(
+                f"degenerate_intra_sys_identical_bars(sys={s_idx},run={max_ident_run}>{max_intra_sys_ident_bars})"
+            )
+            break
+        if max_sim_run > int(max_intra_sys_sim_bars):
+            reasons.append(
+                f"degenerate_intra_sys_similar_bars(sys={s_idx},run={max_sim_run}>{max_intra_sys_sim_bars})"
+            )
+            break
+
     n_systems = len(systems)
     if n_systems < 3:
         return reasons
@@ -719,12 +1155,17 @@ def evaluate_decoded_page(
     if not ok_vis:
         reject_reasons.append(vis_reason)
 
-    if cand.n_bars is not None and int(cand.n_bars) < int(cfg.min_visual_bars):
-        reject_reasons.append(f"too_few_visual_bars({cand.n_bars}<{cfg.min_visual_bars})")
+    eff_arch = resolve_effective_archive(cand)
+    min_bars_req = max(int(cfg.min_visual_bars), 5) if eff_arch == "rism-pdm-hw" else int(cfg.min_visual_bars)
+    if cand.n_bars is not None and int(cand.n_bars) < min_bars_req:
+        reject_reasons.append(f"too_few_visual_bars({cand.n_bars}<{min_bars_req})")
 
     rep_reasons = check_degenerate_repetition(
         canon_systems,
         max_consec_4gram_jaccard=cfg.max_consec_4gram_jaccard,
+        max_intra_sys_ident_bars=cfg.max_intra_sys_ident_bars,
+        max_intra_sys_sim_bars=cfg.max_intra_sys_sim_bars,
+        intra_sys_sim_jaccard=cfg.intra_sys_sim_jaccard,
     )
     reject_reasons.extend(rep_reasons)
 
@@ -948,6 +1389,26 @@ def _load_seen_keys(manifest_path: Path, ledger_path: Path) -> Set[str]:
     return seen
 
 
+def _load_accepted_dhashes(manifest_path: Path) -> List[str]:
+    """Load accepted dHash hex strings from an existing manifest for ``--resume`` dedup."""
+    dhashes: List[str] = []
+    if not manifest_path.is_file():
+        return dhashes
+    with manifest_path.open("r", encoding="utf-8") as fh:
+        for line in fh:
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                obj = json.loads(line)
+            except Exception:  # noqa: BLE001
+                continue
+            dh = str(obj.get("dhash") or "").strip()
+            if dh:
+                dhashes.append(dh)
+    return dhashes
+
+
 def run_harvest(args: argparse.Namespace) -> Dict[str, Any]:
     """Run the end-to-end strictly gated Real-HW pseudo-label harvester."""
     if bool(args.no_cudnn):
@@ -963,6 +1424,7 @@ def run_harvest(args: argparse.Namespace) -> Dict[str, Any]:
 
     vocab = load_vocab(args.vocab)
     guard = EvalLeakageGuard.from_files()
+    include_noisy_archives = bool(getattr(args, "include_noisy_archives", False))
     candidates = load_index_candidates(args.index, limit=None)
     max_staves = int(getattr(args, "max_staves", 0) or 0)
     if max_staves > 0:
@@ -975,6 +1437,9 @@ def run_harvest(args: argparse.Namespace) -> Dict[str, Any]:
         import random as _random
         _rng = _random.Random(int(shuffle_seed))
         _rng.shuffle(candidates)
+    candidates = filter_and_prioritize_candidates(
+        candidates, include_noisy_archives=include_noisy_archives
+    )
     if args.limit and int(args.limit) > 0:
         candidates = sample_candidates_with_archive_cap(
             candidates,
@@ -984,6 +1449,9 @@ def run_harvest(args: argparse.Namespace) -> Dict[str, Any]:
 
     seen: Set[str] = (
         _load_seen_keys(manifest_path, ledger_path) if bool(args.resume) else set()
+    )
+    accepted_dhashes: List[str] = (
+        _load_accepted_dhashes(manifest_path) if bool(args.resume) else []
     )
     if not bool(args.resume):
         manifest_path.write_text("", encoding="utf-8")
@@ -997,6 +1465,7 @@ def run_harvest(args: argparse.Namespace) -> Dict[str, Any]:
         min_notes=int(args.min_notes),
         max_rest_bar_frac=float(args.max_rest_bar_frac),
         exclude_printed_suspects=bool(getattr(args, "exclude_printed_suspects", True)),
+        include_noisy_archives=include_noisy_archives,
     )
 
     model, model_cfg, ckpt_meta = ev.load_uni_checkpoint(args.ckpt, device=device)
@@ -1034,6 +1503,16 @@ def run_harvest(args: argparse.Namespace) -> Dict[str, Any]:
                 continue
 
             pre_reasons = check_pre_decode_gates(cand, guard=guard, cfg=gate_cfg)
+            if cand.dhash:
+                is_dup, dup_dist = is_near_duplicate_dhash(
+                    cand.dhash,
+                    accepted_dhashes,
+                    max_hamming_dist=gate_cfg.intra_manifest_dhash_max_dist,
+                )
+                if is_dup:
+                    pre_reasons.append(
+                        f"intra_manifest_dhash_dup(dist={dup_dist}<={gate_cfg.intra_manifest_dhash_max_dist})"
+                    )
             if pre_reasons:
                 counts["pre_rejected"] += 1
                 for r in pre_reasons:
@@ -1077,7 +1556,26 @@ def run_harvest(args: argparse.Namespace) -> Dict[str, Any]:
                 with Image.open(img_path) as raw_im:
                     if cand.width is None or cand.height is None:
                         cand.width, cand.height = raw_im.size
-                    if cand.n_staves is None or cand.n_bars is None:
+                    inline_pre_reasons: List[str] = []
+                    if not cand.dhash:
+                        cand.dhash = compute_dhash_hex(raw_im)
+                        is_dup, dup_dist = is_near_duplicate_dhash(
+                            cand.dhash,
+                            accepted_dhashes,
+                            max_hamming_dist=gate_cfg.intra_manifest_dhash_max_dist,
+                        )
+                        if is_dup:
+                            inline_pre_reasons.append(
+                                f"intra_manifest_dhash_dup(dist={dup_dist}<={gate_cfg.intra_manifest_dhash_max_dist})"
+                            )
+                    vis_pre_reasons, _ = check_visual_pre_decode_gates(
+                        raw_im,
+                        image_path=cand.image_path,
+                        title=cand.title,
+                        cfg=gate_cfg,
+                    )
+                    inline_pre_reasons.extend(vis_pre_reasons)
+                    if not inline_pre_reasons and (cand.n_staves is None or cand.n_bars is None):
                         vis_staves, vis_bars = compute_visual_staves_and_bars(
                             raw_im, orig_w=cand.width, orig_h=cand.height
                         )
@@ -1085,10 +1583,15 @@ def run_harvest(args: argparse.Namespace) -> Dict[str, Any]:
                             cand.n_staves = vis_staves
                         if cand.n_bars is None:
                             cand.n_bars = vis_bars
-                    inline_pre_reasons: List[str] = []
-                    if cand.n_bars is not None and int(cand.n_bars) < int(gate_cfg.min_visual_bars):
+                    eff_arch = resolve_effective_archive(cand)
+                    min_bars_req = (
+                        max(int(gate_cfg.min_visual_bars), 5)
+                        if eff_arch == "rism-pdm-hw"
+                        else int(gate_cfg.min_visual_bars)
+                    )
+                    if cand.n_bars is not None and int(cand.n_bars) < min_bars_req:
                         inline_pre_reasons.append(
-                            f"too_few_visual_bars({cand.n_bars}<{gate_cfg.min_visual_bars})"
+                            f"too_few_visual_bars({cand.n_bars}<{min_bars_req})"
                         )
                     if max_staves > 0 and cand.n_staves is not None and int(cand.n_staves) > max_staves:
                         inline_pre_reasons.append(
@@ -1162,6 +1665,8 @@ def run_harvest(args: argparse.Namespace) -> Dict[str, Any]:
                     )
                     mf.write(json.dumps(row, ensure_ascii=False) + "\n")
                     mf.flush()
+                    if cand.dhash:
+                        accepted_dhashes.append(cand.dhash)
                     counts["accepted"] += 1
                     status_str = "accepted"
                 else:
@@ -1352,6 +1857,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
         action=argparse.BooleanOptionalAction,
         default=True,
         help="Skip folk_choral_jazz subdirs and printed-edition metadata titles (default: True).",
+    )
+    p.add_argument(
+        "--include-noisy-archives",
+        action="store_true",
+        default=False,
+        help="Opt back into quarantined noisy archives (e_manuscripta, polona_pl, commons_wikimedia, internet_archive).",
     )
     p.add_argument(
         "--max-archive-frac",

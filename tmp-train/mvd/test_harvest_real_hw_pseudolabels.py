@@ -649,3 +649,253 @@ def test_sample_candidates_with_archive_cap() -> None:
     assert counts["polona_pl"] == 35
     assert counts["rism_hw"] == 35
     assert counts["slub_dresden"] == 30
+
+
+@pytest.mark.parametrize(
+    "overrides,expected_ok",
+    [
+        # Allowed 50k archives
+        ({"archive": "rism_hw"}, True),
+        ({"archive": "rism_iiif"}, True),
+        ({"archive": "rism-gold-multicanvas"}, True),
+        ({"archive": "pdm-openscore-hw"}, True),
+        ({"archive": "pdm-openscore-sq-hw"}, True),
+        ({"archive": "nifc-polish-hw"}, True),
+        (
+            {
+                "archive": "archives_pd",
+                "image_path": r"D:\tmp\hw-corpus-50k\archives_pd\images\slub_dresden\slub_426603486_c0010.jpg",
+            },
+            True,
+        ),
+        # SLUB front-matter _c0001/_c0002 excluded by default
+        (
+            {
+                "archive": "archives_pd",
+                "image_path": r"D:\tmp\hw-corpus-50k\archives_pd\images\slub_dresden\slub_426603486_c0002.jpg",
+            },
+            False,
+        ),
+        (
+            {
+                "archive": "slub_dresden",
+                "image_path": r"D:\tmp\slub_dresden\slub_12345_c0001.jpg",
+            },
+            False,
+        ),
+        # Allowed 20c21c archives
+        ({"archive": "onb_vienna"}, True),
+        ({"archive": "contemporary_21c"}, True),
+        (
+            {
+                "archive": "slub_dresden",
+                "image_path": r"D:\tmp\hw-corpus-20c21c\early20c_modernist\images\slub_dresden\rism20c_999_c0005.jpg",
+            },
+            True,
+        ),
+        # polona_pl ONLY allowed in early20c_modernist with polona20c_* filename
+        (
+            {
+                "archive": "polona_pl",
+                "style_bucket": "early20c_modernist",
+                "image_path": r"D:\tmp\hw-corpus-20c21c\early20c_modernist\images\polona_pl\polona20c_12345_c0003.jpg",
+            },
+            True,
+        ),
+        # Hard-banned by default
+        (
+            {
+                "archive": "archives_pd",
+                "image_path": r"D:\tmp\hw-corpus-50k\archives_pd\images\polona_pl\polona_NzYwOTE1MjQ_c0079.jpg",
+            },
+            False,
+        ),
+        (
+            {
+                "archive": "polona_pl",
+                "style_bucket": "stage_salon_pedagogy",
+                "image_path": r"D:\tmp\hw-corpus-20c21c\stage_salon_pedagogy\images\polona_pl\polona20c_999_c0004.jpg",
+            },
+            False,
+        ),
+        (
+            {
+                "archive": "archives_pd",
+                "image_path": r"D:\tmp\hw-corpus-50k\archives_pd\images\e_manuscripta\em_123_c0005.jpg",
+            },
+            False,
+        ),
+        ({"archive": "commons_wikimedia"}, False),
+        ({"archive": "wikimedia_commons"}, False),
+        ({"archive": "internet_archive"}, False),
+    ],
+)
+def test_default_pure_manuscript_archive_filter(overrides: dict, expected_ok: bool) -> None:
+    cand = _ok_candidate(**overrides)
+    ok, reason = h.check_noisy_archive(cand)
+    assert ok is expected_ok, f"Unexpected archive verdict for {overrides}: {(ok, reason)}"
+
+    # Verify --include-noisy-archives opt-in bypasses archive quarantine in pre-decode gates
+    cfg_default = h.HarvestGateConfig(include_noisy_archives=False)
+    cfg_optin = h.HarvestGateConfig(include_noisy_archives=True)
+    r_def = h.check_pre_decode_gates(cand, guard=None, cfg=cfg_default)
+    r_opt = h.check_pre_decode_gates(cand, guard=None, cfg=cfg_optin)
+    if not expected_ok:
+        assert any(("noisy_archive" in r or "slub_frontmatter_canvas" in r) for r in r_def)
+        assert not any(("noisy_archive" in r or "slub_frontmatter_canvas" in r) for r in r_opt)
+
+
+def test_rism_pdm_hw_requires_five_bars_and_priority_ordering() -> None:
+    cfg = h.HarvestGateConfig()
+    pdm_4 = _ok_candidate(archive="rism-pdm-hw", n_bars=4)
+    pdm_5 = _ok_candidate(archive="rism-pdm-hw", n_bars=5)
+    assert any("too_few_visual_bars" in r for r in h.check_pre_decode_gates(pdm_4, guard=None, cfg=cfg))
+    assert not any("too_few_visual_bars" in r for r in h.check_pre_decode_gates(pdm_5, guard=None, cfg=cfg))
+
+    cands = [
+        _ok_candidate(image_path="D:/tmp/other/a.jpg", archive="unknown_archive"),
+        _ok_candidate(image_path="D:/tmp/polona_pl/b.jpg", archive="polona_pl"),
+        _ok_candidate(image_path="D:/tmp/rism_hw/c.jpg", archive="rism_hw"),
+        _ok_candidate(image_path="D:/tmp/e_manuscripta/d.jpg", archive="e_manuscripta"),
+    ]
+    filtered = h.filter_and_prioritize_candidates(cands, include_noisy_archives=False)
+    assert [c.archive for c in filtered] == ["rism_hw", "unknown_archive"]
+
+
+def test_visual_pre_decode_gates_synthetic_cases() -> None:
+    import numpy as np
+    from PIL import Image
+
+    cfg = h.HarvestGateConfig()
+
+    # 1. Tiny low-res + .gif title
+    tiny = Image.new("RGB", (633, 322), color=(255, 255, 255))
+    reasons, _ = h.check_visual_pre_decode_gates(
+        tiny, image_path="Mahler-2-1.jpg", title="Mahler-2-1.GIF", cfg=cfg
+    )
+    assert any("digital_typeset:gif" in r for r in reasons)
+    assert any("low_res" in r for r in reasons)
+    assert any("digital_typeset_pure_white" in r for r in reasons)
+
+    # 2. High-saturation colorful marbled endpaper / cover
+    rng = np.random.default_rng(7)
+    vivid = np.zeros((600, 600, 3), dtype=np.uint8)
+    vivid[..., 0] = rng.integers(140, 230, size=(600, 600))
+    vivid[..., 1] = rng.integers(20, 80, size=(600, 600))
+    vivid[..., 2] = rng.integers(20, 80, size=(600, 600))
+    reasons_sat, _ = h.check_visual_pre_decode_gates(
+        Image.fromarray(vivid), image_path="slub_123_c0002.jpg", cfg=cfg
+    )
+    assert any("paper_high_saturation" in r for r in reasons_sat)
+    assert any("paper_high_colorfulness" in r for r in reasons_sat)
+
+    # 3. Dark leather cover (median luminance < 80)
+    dark = Image.new("RGB", (600, 600), color=(45, 40, 35))
+    reasons_dark, _ = h.check_visual_pre_decode_gates(dark, image_path="p_c0005.jpg", cfg=cfg)
+    assert any("paper_too_dark" in r for r in reasons_dark)
+
+    # 4. Realistic parchment manuscript page passes visual gates
+    parch = np.clip(
+        rng.normal(loc=[210, 198, 175], scale=[6, 6, 6], size=(700, 600, 3)), 0, 255
+    ).astype(np.uint8)
+    reasons_ok, _ = h.check_visual_pre_decode_gates(
+        Image.fromarray(parch), image_path="rism_12345_c0008.jpg", cfg=cfg
+    )
+    assert reasons_ok == [], f"Expected clean parchment to pass, got {reasons_ok}"
+
+
+def test_compute_music_stats_counts_leading_clefs_without_staff_seps(real_vocab: set[str]) -> None:
+    # Pilot v2 Row 1 failure mode: 4 opening clefs with 0 <staff> tokens across 2 systems -> 8 staves
+    four_clef_sys_0 = [
+        "clef-G-2", "key+0", "time-4-4",
+        "clef-G-2", "key+0", "time-4-4",
+        "clef-F-4", "key+0", "time-4-4",
+        "clef-F-4", "key+0", "time-4-4",
+        "voice-1", "quarter", "C", "4", "quarter", "D", "4", "quarter", "E", "4", "quarter", "F", "4", "bar",
+        "voice-1", "quarter", "G", "4", "quarter", "A", "4", "quarter", "B", "4", "quarter", "C", "5", "bar",
+    ]
+    four_clef_sys_1 = list(four_clef_sys_0)
+    stats = h.compute_music_stats([four_clef_sys_0, four_clef_sys_1])
+    assert stats["staves_per_sys_list"] == [4, 4]
+    assert stats["pred_total_staves"] == 8
+
+    # Must reject against vis_staves=3
+    ok_vis, reason = h.check_visual_staves_consistency(
+        n_systems=stats["n_systems"],
+        mean_staves_per_sys=stats["mean_staves_per_sys"],
+        n_staves=3,
+        pred_total_staves=stats["pred_total_staves"],
+    )
+    assert not ok_vis and "pred_total=8" in reason
+
+    # Mid-measure clef change must NOT inflate staff count
+    mid_clef_sys = [
+        "clef-G-2", "key+0", "time-4-4",
+        "voice-1", "quarter", "C", "4", "clef-F-4", "quarter", "C", "3", "bar",
+    ]
+    stats_mid = h.compute_music_stats([mid_clef_sys])
+    assert stats_mid["pred_total_staves"] == 1
+
+
+def test_intra_system_consecutive_bar_repetition_and_dhash_dedup(tmp_path: Path) -> None:
+    # 1. >= 3 identical consecutive non-rest bars inside a single system (even with n_systems=2)
+    rep_bar = ["voice-1", "16th", "G", "3", "16th", "E", "3", "quarter", "C", "4", "half", "D", "4"]
+    other_bar = ["voice-1", "half", "A", "4", "half", "B", "4"]
+    sys_loop = (
+        ["clef-F-4", "key-3", "time-4-4"]
+        + other_bar + ["bar"]
+        + rep_bar + ["bar"]
+        + rep_bar + ["bar"]
+        + rep_bar + ["bar-double"]
+    )
+    sys_ok = _make_system(n_measures=4, staves=1, sys_idx=1, vary=True)
+    reasons_ident = h.check_degenerate_repetition([sys_loop, sys_ok])
+    assert any("degenerate_intra_sys_identical_bars" in r for r in reasons_ident)
+
+    # 2. >= 4 consecutive bars with pairwise multiset Jaccard >= 0.85 (slightly mutated each bar)
+    b0 = ["voice-1", "16th", "G", "3", "16th", "E", "3", "16th", "G", "3", "16th", "E", "3", "quarter", "C", "4", "quarter", "D", "4"]
+    b1 = ["voice-1", "16th", "G", "3", "16th", "E", "3", "16th", "G", "3", "16th", "E", "3", "quarter", "C", "4", "quarter", "E", "4"]
+    b2 = ["voice-1", "16th", "G", "3", "16th", "E", "3", "16th", "G", "3", "16th", "E", "3", "quarter", "C", "4", "quarter", "F", "4"]
+    b3 = ["voice-1", "16th", "G", "3", "16th", "E", "3", "16th", "G", "3", "16th", "E", "3", "quarter", "C", "4", "quarter", "G", "4"]
+    sys_sim = ["clef-F-4", "key+0", "time-4-4"] + b0 + ["bar"] + b1 + ["bar"] + b2 + ["bar"] + b3 + ["bar"]
+    reasons_sim = h.check_degenerate_repetition([sys_sim])
+    assert any("degenerate_intra_sys_similar_bars" in r for r in reasons_sim)
+
+    # 3. Consecutive rest-only bars should NOT trigger intra-system pitched repetition
+    sys_rests = [
+        "clef-G-2", "key+0", "time-4-4",
+        "voice-1", "bar-rest", "bar",
+        "voice-1", "bar-rest", "bar",
+        "voice-1", "bar-rest", "bar",
+        "voice-1", "quarter", "C", "4", "quarter", "D", "4", "bar",
+    ]
+    assert h.check_degenerate_repetition([sys_rests]) == []
+
+    # 4. Intra-manifest dHash dedup (Hamming <= 10 and Pilot v2 Rows 2 & 3 exact hashes: dist == 11)
+    dh_row2 = "e8c0b8b0aae8baf8"
+    dh_row3 = "e0ecbeb8aaa8e8f8"
+    assert h.dhash_hamming_distance(dh_row2, dh_row3) == 11
+    is_dup, dist = h.is_near_duplicate_dhash(dh_row3, [dh_row2], max_hamming_dist=12)
+    assert is_dup and dist == 11
+    # Exact <= 10 boundary check
+    dh_near10 = f"{int(dh_row2, 16) ^ 0x3FF:016x}"
+    assert h.dhash_hamming_distance(dh_row2, dh_near10) == 10
+    is_dup10, dist10 = h.is_near_duplicate_dhash(dh_near10, [dh_row2], max_hamming_dist=10)
+    assert is_dup10 and dist10 == 10
+
+    is_dup_far, _ = h.is_near_duplicate_dhash("145a7a7052d4a43b", [dh_row2], max_hamming_dist=10)
+    assert not is_dup_far
+
+    # 5. Resume loads existing accepted dhashes from manifest
+    manifest = tmp_path / "manifest_real_hw_pseudo.jsonl"
+    manifest.write_text(json.dumps({"image": "a.jpg", "dhash": dh_row2}) + "\n", encoding="utf-8")
+    loaded = h._load_accepted_dhashes(manifest)
+    assert loaded == [dh_row2]
+
+    # 6. CLI flag --include-noisy-archives defaults to False
+    parser = h.build_arg_parser()
+    assert parser.parse_args(["--ckpt", "x.pt", "--index", "idx.jsonl"]).include_noisy_archives is False
+    assert (
+        parser.parse_args(["--ckpt", "x.pt", "--index", "idx.jsonl", "--include-noisy-archives"]).include_noisy_archives
+        is True
+    )
