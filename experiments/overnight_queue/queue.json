@@ -3027,6 +3027,9 @@
     "hf_eval_target": "evals/2026-12-01T08-10-exp-l1-rlvr-grpo-ordering.json",
     "hf_run_target": "runs/2026-12-01T08-10-exp-l1-rlvr-grpo-ordering.json",
     "status": "RUNNING",
+    "started_at": "2026-12-01T07:11:05Z",
+    "modal_app_id": "ap-CfHxOOiywrBFV7Rp4Ciuje",
+    "modal_call_id": "fc-01M8R730K2Z3T82Y07P852GV3P",
     "depends_on": [],
     "datasets": [
       "datasets/iter16c_ready.tar",
