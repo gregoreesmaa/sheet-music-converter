@@ -759,11 +759,23 @@ def _pack_and_upload_shard(
     tar_dir: Path,
     hf_api: Any,
     no_upload: bool,
-) -> Tuple[str, float]:
+    fallback_dir: Optional[Path] = None,
+) -> Tuple[str, float, bool]:
     tar_dir.mkdir(parents=True, exist_ok=True)
     shard_name = f"exp_d3_hwsim_v0104_shard_{shard_idx:02d}.tar"
+    shard_manifest_name = f"manifest_shard_{shard_idx:02d}.jsonl"
     tar_path = tar_dir / shard_name
+    shard_manifest_path = tar_dir / shard_manifest_name
+
+    # Embed per-shard manifest inside the tar so every shard is 100% self-describing
+    with shard_manifest_path.open("w", encoding="utf-8") as smf:
+        for rec in records:
+            row = dict(rec)
+            row["shard"] = shard_name
+            smf.write(json.dumps(row) + "\n")
+
     with tarfile.open(tar_path, "w") as tf:
+        tf.add(str(shard_manifest_path), arcname=shard_manifest_name)
         for rec in records:
             img_p = stage_dir / rec["image_rel"]
             tf.add(str(img_p), arcname=rec["image_rel"])
@@ -771,22 +783,48 @@ def _pack_and_upload_shard(
                 bp = stage_dir / brel
                 tf.add(str(bp), arcname=brel)
     sz_mb = tar_path.stat().st_size / (1024 * 1024)
-    _log(f"Packed {shard_name}: {len(records)} pages, {sz_mb:.1f} MB")
+    _log(f"Packed {shard_name}: {len(records)} pages, {sz_mb:.1f} MB (with embedded {shard_manifest_name})")
 
-    if not no_upload:
-        hf_api.upload_file(
-            path_or_fileobj=str(tar_path),
-            path_in_repo=f"{HF_OUT_PREFIX}/{shard_name}",
-            repo_id=HF_REPO_ID,
-            repo_type="dataset",
-            commit_message=f"EXP-D3: upload {shard_name} ({len(records)} hw-score-sim v0.10.4 pages)",
-        )
-        _log(f"Uploaded {HF_OUT_PREFIX}/{shard_name} to HF")
-        # Clean up local shard + staged files to keep disk < 3 GB
+    uploaded_to_hf = False
+    if not no_upload and hf_api is not None:
         try:
-            tar_path.unlink()
-        except OSError:
-            pass
+            hf_api.upload_file(
+                path_or_fileobj=str(tar_path),
+                path_in_repo=f"{HF_OUT_PREFIX}/{shard_name}",
+                repo_id=HF_REPO_ID,
+                repo_type="dataset",
+                commit_message=f"EXP-D3: upload {shard_name} ({len(records)} hw-score-sim v0.10.4 pages)",
+            )
+            uploaded_to_hf = True
+            _log(f"Uploaded {HF_OUT_PREFIX}/{shard_name} to HF")
+            try:
+                hf_api.upload_file(
+                    path_or_fileobj=str(shard_manifest_path),
+                    path_in_repo=f"{HF_OUT_PREFIX}/{shard_manifest_name}",
+                    repo_id=HF_REPO_ID,
+                    repo_type="dataset",
+                    commit_message=f"EXP-D3: upload {shard_manifest_name} ({len(records)} pages)",
+                )
+            except Exception as m_exc:
+                _log(f"WARNING: Failed to upload {shard_manifest_name} to HF (already inside tar): {m_exc}")
+        except Exception as exc:
+            _log(
+                f"WARNING: HF upload failed for {shard_name} ({type(exc).__name__}: {exc}). "
+                f"Preserving shard in Kaggle working fallback dir."
+            )
+            if fallback_dir is not None:
+                fallback_dir.mkdir(parents=True, exist_ok=True)
+                shutil.move(str(tar_path), str(fallback_dir / shard_name))
+                shutil.move(str(shard_manifest_path), str(fallback_dir / shard_manifest_name))
+                _log(f"Saved fallback shard to {fallback_dir / shard_name}")
+
+        # Clean up local staged files (and tar if uploaded to HF) to keep disk < 3 GB
+        if uploaded_to_hf:
+            for p in (tar_path, shard_manifest_path):
+                try:
+                    p.unlink()
+                except OSError:
+                    pass
         for rec in records:
             try:
                 (stage_dir / rec["image_rel"]).unlink()
@@ -797,23 +835,33 @@ def _pack_and_upload_shard(
                     (stage_dir / brel).unlink()
                 except OSError:
                     pass
-    return shard_name, round(sz_mb, 2)
+    return shard_name, round(sz_mb, 2), uploaded_to_hf
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="EXP-D3 Kaggle CPU hw-score-sim v0.10.4 generator")
-    parser.add_argument("--total-pages", type=int, default=4500)
+    parser.add_argument("--total-pages", type=int, default=2250)
     parser.add_argument("--shard-size", type=int, default=750)
+    parser.add_argument("--start-shard-idx", type=int, default=3)
+    parser.add_argument("--run-tag", type=str, default="v2")
     parser.add_argument("--workers", type=int, default=max(1, min(4, os.cpu_count() or 2)))
     parser.add_argument("--max-minutes", type=float, default=650.0)
-    parser.add_argument("--seed", type=int, default=202612013)
+    parser.add_argument("--seed", type=int, default=202612014)
     parser.add_argument("--smoke-test", type=int, default=0, help="Run N-page local smoke test")
     parser.add_argument("--local-repo", type=Path, default=None)
     parser.add_argument("--local-hwsim", type=Path, default=None)
     parser.add_argument("--local-pool", type=Path, default=None)
     parser.add_argument("--work-root", type=Path, default=WORK_ROOT)
+    parser.add_argument("--fallback-dir", type=Path, default=None)
     parser.add_argument("--no-upload", action="store_true")
     args = parser.parse_args()
+
+    fallback_dir = args.fallback_dir
+    if fallback_dir is None:
+        if Path("/kaggle/working").exists():
+            fallback_dir = Path("/kaggle/working/exp_d3_fallback")
+        else:
+            fallback_dir = args.work_root / "fallback"
 
     t0 = time.time()
     _ensure_python_deps()
@@ -869,11 +917,13 @@ def main() -> None:
     all_manifest_rows: List[Dict[str, Any]] = []
     shard_buffer: List[Dict[str, Any]] = []
     shard_infos: List[Dict[str, Any]] = []
-    shard_idx = 0
+    shard_idx = int(args.start_shard_idx)
     stem_counter = 0
     last_logged_ok = 0
     pool_restarts = 0
     max_pool_restarts = 100
+    run_tag = args.run_tag.strip()
+    tag_prefix = f"expd3_{run_tag}_" if run_tag else "expd3_"
 
     deadline = t0 + args.max_minutes * 60.0
     job_iter = iter(candidate_jobs)
@@ -886,7 +936,7 @@ def main() -> None:
             if counts_sub_ok[sc] < target_per_subcluster[sc]:
                 stem_counter += 1
                 j_copy = dict(j)
-                j_copy["stem"] = f"expd3_{sc[:10]}_{stem_counter:06d}"
+                j_copy["stem"] = f"{tag_prefix}{sc}_{stem_counter:06d}"
                 j_copy["stage_dir"] = str(stage_dir)
                 return j_copy
         jobs_exhausted = True
@@ -946,13 +996,26 @@ def main() -> None:
                                 counts_cluster_ok[c] = counts_cluster_ok.get(c, 0) + 1
                                 shard_buffer.append(res)
                                 if len(shard_buffer) >= args.shard_size:
-                                    sname, sz_mb = _pack_and_upload_shard(
-                                        shard_idx, shard_buffer, stage_dir, tar_dir, hf_api, args.no_upload
+                                    sname, sz_mb, uploaded_ok = _pack_and_upload_shard(
+                                        shard_idx,
+                                        shard_buffer,
+                                        stage_dir,
+                                        tar_dir,
+                                        hf_api,
+                                        args.no_upload,
+                                        fallback_dir=fallback_dir,
                                     )
                                     for rec in shard_buffer:
                                         rec["shard"] = sname
                                         all_manifest_rows.append(rec)
-                                    shard_infos.append({"shard": sname, "pages": len(shard_buffer), "size_mb": sz_mb})
+                                    shard_infos.append(
+                                        {
+                                            "shard": sname,
+                                            "pages": len(shard_buffer),
+                                            "size_mb": sz_mb,
+                                            "uploaded_to_hf": uploaded_ok,
+                                        }
+                                    )
                                     shard_buffer = []
                                     shard_idx += 1
                             else:
@@ -1015,16 +1078,31 @@ def main() -> None:
     finally:
         # Flush final partial shard even if interrupted/restarts exhausted
         if shard_buffer:
-            sname, sz_mb = _pack_and_upload_shard(
-                shard_idx, shard_buffer, stage_dir, tar_dir, hf_api, args.no_upload
+            sname, sz_mb, uploaded_ok = _pack_and_upload_shard(
+                shard_idx,
+                shard_buffer,
+                stage_dir,
+                tar_dir,
+                hf_api,
+                args.no_upload,
+                fallback_dir=fallback_dir,
             )
             for rec in shard_buffer:
                 rec["shard"] = sname
                 all_manifest_rows.append(rec)
-            shard_infos.append({"shard": sname, "pages": len(shard_buffer), "size_mb": sz_mb})
+            shard_infos.append(
+                {
+                    "shard": sname,
+                    "pages": len(shard_buffer),
+                    "size_mb": sz_mb,
+                    "uploaded_to_hf": uploaded_ok,
+                }
+            )
             shard_buffer = []
 
-    manifest_path = args.work_root / "manifest_exp_d3.jsonl"
+    manifest_name = f"manifest_exp_d3_{run_tag}.jsonl" if run_tag else "manifest_exp_d3.jsonl"
+    summary_name = f"summary_exp_d3_{run_tag}.json" if run_tag else "summary_exp_d3.json"
+    manifest_path = args.work_root / manifest_name
     with manifest_path.open("w", encoding="utf-8") as mf:
         for row in all_manifest_rows:
             mf.write(json.dumps(row) + "\n")
@@ -1032,6 +1110,9 @@ def main() -> None:
     elapsed_sec = round(time.time() - t0, 1)
     summary = {
         "exp_id": EXP_ID,
+        "run_tag": run_tag,
+        "start_shard_idx": int(args.start_shard_idx),
+        "seed": int(args.seed),
         "hwsim_sha": hwsim_sha,
         "status": "COMPLETED" if _all_done() else "PARTIAL_TIMEOUT",
         "completed_at": _utc_now(),
@@ -1045,33 +1126,48 @@ def main() -> None:
         "pool_restarts": pool_restarts,
         "hf_prefix": HF_OUT_PREFIX,
     }
-    summary_path = args.work_root / "summary_exp_d3.json"
+    summary_path = args.work_root / summary_name
     summary_path.write_text(json.dumps(summary, indent=2), encoding="utf-8")
+
+    # Always mirror manifest + summary into Kaggle working fallback dir for zero-loss recovery
+    try:
+        fallback_dir.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(str(manifest_path), str(fallback_dir / manifest_name))
+        shutil.copy2(str(summary_path), str(fallback_dir / summary_name))
+    except OSError as fb_exc:
+        _log(f"WARNING: Could not copy manifest/summary to {fallback_dir}: {fb_exc}")
+
     _log(f"DONE: {json.dumps(summary)}")
 
     if not args.no_upload and hf_api is not None:
-        hf_api.upload_file(
-            path_or_fileobj=str(manifest_path),
-            path_in_repo=f"{HF_OUT_PREFIX}/manifest_exp_d3.jsonl",
-            repo_id=HF_REPO_ID,
-            repo_type="dataset",
-            commit_message=f"EXP-D3: upload manifest_exp_d3.jsonl ({len(all_manifest_rows)} pages)",
-        )
-        hf_api.upload_file(
-            path_or_fileobj=str(summary_path),
-            path_in_repo=f"{HF_OUT_PREFIX}/summary_exp_d3.json",
-            repo_id=HF_REPO_ID,
-            repo_type="dataset",
-            commit_message=f"EXP-D3: upload summary_exp_d3.json ({len(all_manifest_rows)} pages)",
-        )
-        hf_api.upload_file(
-            path_or_fileobj=str(summary_path),
-            path_in_repo=HF_RUN_LEDGER,
-            repo_id=HF_REPO_ID,
-            repo_type="dataset",
-            commit_message=f"EXP-D3: update run ledger ({len(all_manifest_rows)} pages)",
-        )
-        _log("Uploaded manifest, summary, and run ledger to HF.")
+        for local_p, repo_p, cmsg in (
+            (
+                manifest_path,
+                f"{HF_OUT_PREFIX}/{manifest_name}",
+                f"EXP-D3 ({run_tag}): upload {manifest_name} ({len(all_manifest_rows)} pages)",
+            ),
+            (
+                summary_path,
+                f"{HF_OUT_PREFIX}/{summary_name}",
+                f"EXP-D3 ({run_tag}): upload {summary_name} ({len(all_manifest_rows)} pages)",
+            ),
+            (
+                summary_path,
+                HF_RUN_LEDGER,
+                f"EXP-D3 ({run_tag}): update run ledger ({len(all_manifest_rows)} pages)",
+            ),
+        ):
+            try:
+                hf_api.upload_file(
+                    path_or_fileobj=str(local_p),
+                    path_in_repo=repo_p,
+                    repo_id=HF_REPO_ID,
+                    repo_type="dataset",
+                    commit_message=cmsg,
+                )
+            except Exception as u_exc:
+                _log(f"WARNING: Failed to upload {repo_p} to HF: {type(u_exc).__name__}: {u_exc}")
+        _log("Finished HF manifest/summary/ledger upload phase.")
 
 
 if __name__ == "__main__":
