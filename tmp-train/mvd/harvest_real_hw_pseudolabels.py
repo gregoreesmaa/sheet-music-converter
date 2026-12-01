@@ -797,7 +797,7 @@ def run_harvest(args: argparse.Namespace) -> Dict[str, Any]:
 
     vocab = load_vocab(args.vocab)
     guard = EvalLeakageGuard.from_files()
-    candidates = load_index_candidates(args.index, limit=0)
+    candidates = load_index_candidates(args.index, limit=None)
     max_staves = int(getattr(args, "max_staves", 0) or 0)
     if max_staves > 0:
         candidates = [
