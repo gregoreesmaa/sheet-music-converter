@@ -3382,6 +3382,20 @@ STRATIFIED_FULLPAGE_WEIGHTS_V5_ITER16B_24K: Dict[str, float] = {
     "neg_control": 0.005,
 }
 
+# Iter 18 HW-dominant (85% HW / 14.5% Printed / 0.5% Neg; real_hw_pseudo purged):
+# 30.0% clean Real HW (14% archival + 16% stitched) + 55.0% Synth HW (incl. EXP-D2/D3) = 85.0% HW;
+# 15.0% Printed+NC anchor to hold PR >= 0.94 while driving HW toward >= 0.85.
+STRATIFIED_FULLPAGE_WEIGHTS_V6_HW85: Dict[str, float] = {
+    "real_hw_archival": 0.140,
+    "real_hw_pseudo": 0.000,
+    "real_hw_stitched": 0.160,
+    "synth_hw": 0.550,
+    "legacy_printed": 0.060,
+    "multi_renderer_printed": 0.060,
+    "rare_printed": 0.025,
+    "neg_control": 0.005,
+}
+
 _STITCHED_HW_MARKERS: Tuple[str, ...] = (
     "1s2s",
     "stitched",
@@ -3454,6 +3468,8 @@ class ArchivalStratifiedFullPageSampler(StratifiedFullPageSampler):
         preset_norm = str(preset or "v2").strip().lower()
         if weights is not None:
             raw_weights = dict(weights)
+        elif preset_norm == "v6_hw85":
+            raw_weights = dict(STRATIFIED_FULLPAGE_WEIGHTS_V6_HW85)
         elif preset_norm == "v5_iter16b_24k":
             raw_weights = dict(STRATIFIED_FULLPAGE_WEIGHTS_V5_ITER16B_24K)
         elif preset_norm == "v5_iter16_24k":
@@ -3465,7 +3481,7 @@ class ArchivalStratifiedFullPageSampler(StratifiedFullPageSampler):
         else:
             raw_weights = dict(STRATIFIED_FULLPAGE_WEIGHTS_V2)
         support_v3 = (
-            preset_norm in ("v3", "v4_hw70", "v5_iter16_24k", "v5_iter16b_24k")
+            preset_norm in ("v3", "v4_hw70", "v5_iter16_24k", "v5_iter16b_24k", "v6_hw85")
             or "real_hw_pseudo" in raw_weights
             or "neg_control" in raw_weights
         )
@@ -3769,9 +3785,10 @@ def _build_datasets_and_iters(
     rism_fda_prob = float(getattr(args, "rism_fda_prob", 0.0) or 0.0)
     rism_adain_prob = float(getattr(args, "rism_adain_prob", 0.0) or 0.0)
     rism_fda_beta = float(getattr(args, "rism_fda_beta", 0.02) or 0.02)
+    rism_style_max_cached = int(getattr(args, "rism_style_max_cached", 256) or 256)
     rism_style_pool: Optional[RismStylePool] = None
     if rism_style_dir and (rism_fda_prob > 0.0 or rism_adain_prob > 0.0):
-        rism_style_pool = RismStylePool(rism_style_dir, seed=args.seed)
+        rism_style_pool = RismStylePool(rism_style_dir, max_cached=rism_style_max_cached, seed=args.seed)
         print(
             f"[UniOMRv2 data] RismStylePool: {len(rism_style_pool)} cached refs from {rism_style_dir} "
             f"(fda_p={rism_fda_prob:.2f}, beta={rism_fda_beta:.3f}, adain_p={rism_adain_prob:.2f})",
@@ -3921,7 +3938,7 @@ def _build_datasets_and_iters(
             if strat_preset is None:
                 strat_preset = "v2" if bool(getattr(args, "split_archival_hw", False)) else "v1"
             strat_preset = str(strat_preset).strip().lower()
-            if strat_preset in ("v2", "v3", "v4_hw70", "v5_iter16_24k", "v5_iter16b_24k"):
+            if strat_preset in ("v2", "v3", "v4_hw70", "v5_iter16_24k", "v5_iter16b_24k", "v6_hw85"):
                 fp_strat_sampler: Optional[StratifiedFullPageSampler] = ArchivalStratifiedFullPageSampler(
                     fp_tr, preset=strat_preset
                 )
@@ -5670,6 +5687,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Optional directory of unpaired archival RISM images for online FDA / Color-AdaIN transfer",
     )
     p.add_argument(
+        "--rism-style-max-cached",
+        type=int,
+        default=256,
+        help="Max number of style reference images cached in RAM by RismStylePool (default: 256; use 4096 for All-Centuries pool)",
+    )
+    p.add_argument(
         "--rism-fda-prob",
         type=float,
         default=0.0,
@@ -5697,9 +5720,9 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--stratified-fullpage", action="store_true", default=True)
     p.add_argument(
         "--stratified-preset",
-        choices=["v1", "v2", "v3", "v4_hw70", "v5_iter16_24k", "v5_iter16b_24k"],
+        choices=["v1", "v2", "v3", "v4_hw70", "v5_iter16_24k", "v5_iter16b_24k", "v6_hw85"],
         default=None,
-        help="Stratified full-page weight preset: v1 (5-bucket), v2 (6-bucket archival), v3 (8-bucket w/ real_hw_pseudo & neg_control), v4_hw70 (30/70 HW-heavy promoted in i15-09), v5_iter16_24k (60/39.5/0.5 HW/Printed/Neg), v5_iter16b_24k (65/34.5/0.5 HW/Printed/Neg for Iter 16b)",
+        help="Stratified full-page weight preset: v1 (5-bucket), v2 (6-bucket archival), v3 (8-bucket w/ real_hw_pseudo & neg_control), v4_hw70 (30/70 HW-heavy promoted in i15-09), v5_iter16_24k (60/39.5/0.5 HW/Printed/Neg), v5_iter16b_24k (65/34.5/0.5 HW/Printed/Neg for Iter 16b), v6_hw85 (85/14.5/0.5 HW-dominant for Iter 18)",
     )
     p.add_argument(
         "--split-archival-hw",

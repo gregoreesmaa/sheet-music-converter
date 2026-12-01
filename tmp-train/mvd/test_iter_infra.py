@@ -245,6 +245,61 @@ def test_iter16b_recipe_and_v5_iter16b_24k_preset():
             assert ns.no_cudnn is False and ns.prefetch_threads == 0 and ns.strip_batch_size == 12
 
 
+def test_iter18_hw85_recipe_and_v6_hw85_preset():
+    w = t.STRATIFIED_FULLPAGE_WEIGHTS_V6_HW85
+    assert abs(sum(w.values()) - 1.0) < 1e-6
+    hw_total = w["real_hw_archival"] + w["real_hw_pseudo"] + w["real_hw_stitched"] + w["synth_hw"]
+    pr_total = w["legacy_printed"] + w["multi_renderer_printed"] + w["rare_printed"]
+    assert hw_total >= 0.85 - 1e-9
+    assert hw_total == pytest.approx(0.850, abs=1e-9)
+    assert pr_total == pytest.approx(0.145, abs=1e-9)
+    assert w["real_hw_archival"] == pytest.approx(0.140, abs=1e-9)
+    assert w["real_hw_stitched"] == pytest.approx(0.160, abs=1e-9)
+    assert w["synth_hw"] == pytest.approx(0.550, abs=1e-9)
+    assert w["real_hw_pseudo"] == pytest.approx(0.0, abs=1e-9)
+    assert w["neg_control"] == pytest.approx(0.005, abs=1e-9)
+
+    # Verify ArchivalStratifiedFullPageSampler resolves v6_hw85 cleanly
+    dummy_pairs = [
+        ("D:/tmp/real_hw_archival/p0.jpg", "t", "real_hw"),
+        ("D:/tmp/real_hw_stitched_1s2s/p1.jpg", "t", "real_hw"),
+        ("D:/tmp/hwsim_v098/p2.jpg", "t", "synth_hw"),
+        ("D:/tmp/legacy/p3.jpg", "t", "printed"),
+        ("D:/tmp/verovio/p4.jpg", "t", "verovio"),
+        ("D:/tmp/rare/p5.jpg", "t", "lilypond"),
+        ("D:/tmp/neg_control/p6.jpg", "t", "neg_control"),
+    ]
+    sampler = t.ArchivalStratifiedFullPageSampler(dummy_pairs, preset="v6_hw85")
+    assert abs(sum(sampler.active_weights.values()) - 1.0) < 1e-6
+    assert sampler.active_weights["synth_hw"] == pytest.approx(0.550, abs=1e-9)
+
+    # Verify CLI arg parser accepts --stratified-preset v6_hw85 and iter18 recipe builds cleanly
+    r = rec.get_recipe("iter18")
+    assert r.tag == "iter18" and r.preset == "iter15_pro200m"
+    for plat in sorted(rec.PLATFORMS):
+        cmd, _ = rec.build_train_cmd(
+            recipe=r, stage="s2_full", platform=plat, python_exe="py",
+            train_script="train_uni_v2.py", out_dir="OUT",
+            inputs={
+                "--fullpage-manifest": "/content/data/iter18_data/uni_fullpage_iter18_colab.jsonl",
+                "--hw-strip-dirs": "/content/data/real-hw-strips-iter7",
+                "--rism-style-dir": "/content/data/rism_all_centuries_style_4096",
+            },
+            init_from="init.pt", teacher_ckpt="teacher.pt",
+        )
+        ns = t.build_arg_parser().parse_args(cmd[3:])
+        assert ns.stratified_preset == "v6_hw85"
+        assert ns.aniso_patch_merger is True
+        assert ns.use_sys_y_aux is True
+        assert ns.sys_y_loss_weight == pytest.approx(0.25, abs=1e-9)
+        assert ns.struct_token_loss_weight == pytest.approx(3.0, abs=1e-9)
+        assert ns.kd_prob == pytest.approx(0.2, abs=1e-9)
+        assert ns.kd_hw_scale == pytest.approx(0.0, abs=1e-9)
+        assert ns.rism_fda_prob == pytest.approx(0.35, abs=1e-9)
+        assert ns.rism_adain_prob == pytest.approx(0.30, abs=1e-9)
+        assert ns.rism_style_max_cached == 4096
+
+
 # ----------------------------------------------------------------------------- struct weights
 def test_struct_weights_hit_only_anchor_tokens():
     V = 265

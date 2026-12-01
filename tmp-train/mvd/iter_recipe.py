@@ -280,7 +280,51 @@ def recipe_iter16b() -> Recipe:
     )
 
 
-RECIPES = {"iter16a": recipe_iter16a, "iter16b": recipe_iter16b}
+def recipe_iter18() -> Recipe:
+    """Iter 18 HW-dominant (85% HW / 15% PR+NC): aniso1x2 + sys-y aux + EXP-D2/D3 + 4,096 All-Centuries style pool."""
+    base = recipe_iter16b()
+    s1 = copy.deepcopy(base.stage("s1_strip"))
+
+    s2 = copy.deepcopy(base.stage("s2_full"))
+    s2.steps = 16000
+    s2.notes = (
+        "Iter 18 HW-dominant 16k warm-start on uni_fullpage_iter18_colab.jsonl "
+        "(iter16b + EXP-D2 v0.10.0 + EXP-D3 v0.10.4), v6_hw85 (85% HW / 14.5% PR / 0.5% NC), "
+        "aniso-patch-merger, use-sys-y-aux (0.25), struct-token-loss-weight 3.0, "
+        "4,096 All-Centuries Real-HW style pool (FDA 0.35 / AdaIN 0.30), kd-prob 0.2, kd-hw-scale 0.0."
+    )
+    s2.flags.update(
+        {
+            "--stratified-preset": "v6_hw85",
+            "--aniso-patch-merger": True,
+            "--use-sys-y-aux": True,
+            "--sys-y-loss-weight": 0.25,
+            "--struct-token-loss-weight": 3.0,
+            "--kd-prob": 0.2,
+            "--kd-hw-scale": 0.0,
+            "--rism-fda-prob": 0.35,
+            "--rism-adain-prob": 0.30,
+            "--rism-style-max-cached": 4096,
+            "--muon-lr": 2e-4,
+            "--lr": 1.5e-4,
+            "--warmup-steps": 300,
+            "--wsd-decay-frac": 0.25,
+            "--max-seq-len": 4096,
+        }
+    )
+    return Recipe(
+        tag="iter18",
+        preset="iter15_pro200m",
+        description=(
+            "Iter 18 HW-dominant: v6_hw85 (85/14.5/0.5), aniso-patch-merger, sys-y aux, "
+            "EXP-D2/D3 modern+contclef synth HW, 4,096 All-Centuries Real-HW style pool."
+        ),
+        stages=[s1, s2],
+        gates="iter16b",
+    )
+
+
+RECIPES = {"iter16a": recipe_iter16a, "iter16b": recipe_iter16b, "iter18": recipe_iter18}
 
 
 def get_recipe(tag: str) -> Recipe:
