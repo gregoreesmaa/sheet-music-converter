@@ -2134,7 +2134,7 @@
   {
     "id": "2026-11-26T21-56-eval-northstar-iter10_5-v1",
     "short_id": "ns-i10_5-v1",
-    "title": "OMR-NorthStar v0.1 125p Eval — UniOMR Iter 10.5 (v1, 4x8, 8k EMA)",
+    "title": "OMR-NorthStar v0.1 125p Eval \u2014 UniOMR Iter 10.5 (v1, 4x8, 8k EMA)",
     "wave": 10,
     "priority": 1,
     "provider": "colab_l4",
@@ -2460,7 +2460,7 @@
   {
     "id": "2026-11-26T22-41-eval-northstar-iter13-mid",
     "short_id": "ns-i13-mid",
-    "title": "OMR-NorthStar v0.1 125p Eval — UniOMR Iter 13 Stage 2 Mid (v2, step 744 EMA, max_mem=3072)",
+    "title": "OMR-NorthStar v0.1 125p Eval \u2014 UniOMR Iter 13 Stage 2 Mid (v2, step 744 EMA, max_mem=3072)",
     "wave": 10,
     "priority": 1,
     "provider": "colab_l4",
@@ -2486,7 +2486,7 @@
   {
     "id": "2026-11-26T22-47-eval-northstar-iter10_5-v1-msczrs",
     "short_id": "ns-i10_5-rs",
-    "title": "OMR-NorthStar v0.1 125p Eval — UniOMR Iter 10.5 (v1, 8k EMA) with Rust mscz-rs Exporter",
+    "title": "OMR-NorthStar v0.1 125p Eval \u2014 UniOMR Iter 10.5 (v1, 8k EMA) with Rust mscz-rs Exporter",
     "wave": 10,
     "priority": 1,
     "provider": "colab_l4",
@@ -2737,7 +2737,7 @@
       "datasets/iter10_5_proxy_2k.tar",
       "datasets/suite31_hw_eval.tar"
     ],
-    "note": "Wave 13 Pivot Strategist 3: 2-arm 1,500-step bake-off on edge85m (<55MB INT4) breaking the -13.5pp S_expr text=0.000 ceiling — arm_a_textspotter_head (~1.8M parallel 2L d=256 cross-attending to mem_post_merger + unfrozen router) vs arm_b_deferred_sys_lyr_bpe (end-of-system <sys_lyr> + 256-token syllable BPE). Promote gate: held-out text F1 >= 0.70, vocal S_note delta >= -0.5pp, packed INT4 < 55.0 MB.",
+    "note": "Wave 13 Pivot Strategist 3: 2-arm 1,500-step bake-off on edge85m (<55MB INT4) breaking the -13.5pp S_expr text=0.000 ceiling \u2014 arm_a_textspotter_head (~1.8M parallel 2L d=256 cross-attending to mem_post_merger + unfrozen router) vs arm_b_deferred_sys_lyr_bpe (end-of-system <sys_lyr> + 256-token syllable BPE). Promote gate: held-out text F1 >= 0.70, vocal S_note delta >= -0.5pp, packed INT4 < 55.0 MB.",
     "session": "2026-11-27t07-46-i15-03-",
     "started_at": "2026-11-27T20:08:58Z",
     "log_path": "D:\\tmp\\overnight-queue-logs\\2026-11-27T07-46-i15-03-lyrics-textspotter-vs-deferred-bpe.log",
@@ -2984,5 +2984,141 @@
     "completed_at": "2026-11-27T15:23:49Z",
     "elapsed_sec": 3959.0,
     "returncode": 0
+  },
+  {
+    "id": "2026-12-01T08-10-exp-arch02-aniso-patchmerger1x2-8k",
+    "short_id": "exp-arch02",
+    "title": "EXP-ARCH-02: Zero-Shock Anisotropic PatchMerger1x2 (/8x/16) + 6144 Mem + Zero-Init /8 Axial Layer (8k Warm-Start)",
+    "wave": 21,
+    "priority": 1,
+    "provider": "modal_a100",
+    "gpu": "A100-80GB",
+    "est_minutes": 480,
+    "est_cu": 0.0,
+    "script": "experiments/2026-12-01T08-10-exp-arch02-aniso-patchmerger1x2-8k/PLAN.md",
+    "readme": "experiments/2026-12-01T08-10-exp-arch02-aniso-patchmerger1x2-8k/README.md",
+    "plan": "experiments/2026-12-01T08-10-exp-arch02-aniso-patchmerger1x2-8k/PLAN.md",
+    "hf_eval_target": "evals/2026-12-01T08-10-exp-arch02-aniso-patchmerger1x2-8k.json",
+    "hf_run_target": "runs/2026-12-01T08-10-exp-arch02-aniso-patchmerger1x2-8k.json",
+    "status": "QUEUED",
+    "depends_on": [],
+    "datasets": [
+      "datasets/iter16c_ready.tar",
+      "datasets/suite31_hw_eval.tar"
+    ],
+    "note": "Wave 21 P0 warm-start from iter16b_s2 4k EMA on Modal A100/H100 (Dec-1 /mo credit verified ACTIVE). Fallback: Colab A100/H100. Gate: 4k HW Clean >= 0.34, Debussy >= 0.42, PR >= 0.945, NC 4/4 PASS."
+  },
+  {
+    "id": "2026-12-01T08-10-exp-l1-rlvr-grpo-ordering",
+    "short_id": "exp-l1",
+    "title": "EXP-L1: Sequence-Level Verifiable-Reward GRPO (TokLCS + BarNoteF1 + sys_completeness - RBE - staff_drop)",
+    "wave": 21,
+    "priority": 2,
+    "provider": "modal_a100",
+    "gpu": "A100-80GB",
+    "est_minutes": 300,
+    "est_cu": 0.0,
+    "script": "experiments/2026-12-01T08-10-exp-l1-rlvr-grpo-ordering/PLAN.md",
+    "readme": "experiments/2026-12-01T08-10-exp-l1-rlvr-grpo-ordering/README.md",
+    "plan": "experiments/2026-12-01T08-10-exp-l1-rlvr-grpo-ordering/PLAN.md",
+    "hf_eval_target": "evals/2026-12-01T08-10-exp-l1-rlvr-grpo-ordering.json",
+    "hf_run_target": "runs/2026-12-01T08-10-exp-l1-rlvr-grpo-ordering.json",
+    "status": "QUEUED",
+    "depends_on": [],
+    "datasets": [
+      "datasets/iter16c_ready.tar",
+      "datasets/suite31_hw_eval.tar"
+    ],
+    "note": "Wave 21 P0 RLVR/GRPO warm-start on Modal A100 (fallback Colab A100). Gate: 1.5k HW Clean >= 0.315, HW Photo >= 0.290, HWM >= 31.0, HWM CFR <= 55%, PR ex-aloha >= 0.950, NC 4/4 PASS."
+  },
+  {
+    "id": "2026-12-01T08-10-exp-arch03-sysy-bandgate",
+    "short_id": "exp-arch03",
+    "title": "EXP-ARCH-03: Reactivate Dead SysYHead + StaffSegHead + Zero-Init CrossAttnBandGate + Sepia Contrast Parity",
+    "wave": 21,
+    "priority": 3,
+    "provider": "modal_a100",
+    "gpu": "A100-40GB",
+    "est_minutes": 300,
+    "est_cu": 0.0,
+    "script": "experiments/2026-12-01T08-10-exp-arch03-sysy-bandgate/PLAN.md",
+    "readme": "experiments/2026-12-01T08-10-exp-arch03-sysy-bandgate/README.md",
+    "plan": "experiments/2026-12-01T08-10-exp-arch03-sysy-bandgate/PLAN.md",
+    "hf_eval_target": "evals/2026-12-01T08-10-exp-arch03-sysy-bandgate.json",
+    "hf_run_target": "runs/2026-12-01T08-10-exp-arch03-sysy-bandgate.json",
+    "status": "QUEUED",
+    "depends_on": [],
+    "datasets": [
+      "datasets/iter16c_ready.tar",
+      "datasets/suite31_hw_eval.tar"
+    ],
+    "note": "Wave 21 P1 warm-start on Modal A100 or Local 4080S (--no-cudnn). Gate: 4k faint-sepia mean >= 0.22, HW TokLCS >= 0.45, HW Clean >= 0.34, PR >= 0.945."
+  },
+  {
+    "id": "2026-12-01T08-10-exp-d1-multicanvas-iiif-gold",
+    "short_id": "exp-d1",
+    "title": "EXP-D1: Multi-Canvas IIIF GOLD c02..c25 + Debussy Archive Model-Free Verovio DP (208 -> 800-1200 Real-HW Pages)",
+    "wave": 21,
+    "priority": 4,
+    "provider": "kaggle_cpu",
+    "gpu": "CPU",
+    "est_minutes": 480,
+    "est_cu": 0.0,
+    "script": "experiments/2026-12-01T08-10-exp-d1-multicanvas-iiif-gold/PLAN.md",
+    "readme": "experiments/2026-12-01T08-10-exp-d1-multicanvas-iiif-gold/README.md",
+    "plan": "experiments/2026-12-01T08-10-exp-d1-multicanvas-iiif-gold/PLAN.md",
+    "hf_eval_target": "evals/2026-12-01T08-10-exp-d1-multicanvas-iiif-gold.json",
+    "hf_run_target": "runs/2026-12-01T08-10-exp-d1-multicanvas-iiif-gold.json",
+    "status": "QUEUED",
+    "depends_on": [],
+    "datasets": [
+      "datasets/rism_gold_multicanvas_v25.tar"
+    ],
+    "note": "Wave 21 P0 real-HW data unlock on Kaggle CPU/GPU or Local CPU (hw-gold-harvest Tier 1-3 + 10% eyeball audit), followed by 4k A/B on A100. Gate: yield >= 400 verified pages + >= +1.5 pp HW F1."
+  },
+  {
+    "id": "2026-12-01T08-10-exp-d2-hwsim-failure-clusters",
+    "short_id": "exp-d2",
+    "title": "EXP-D2: +4,500 Targeted hw-score-sim v0.9.5+ Failure-Cluster Synthesis (Sparse 3-4st Debussy + Extreme Sepia/Bleed + Bordered SQs)",
+    "wave": 21,
+    "priority": 5,
+    "provider": "kaggle_cpu",
+    "gpu": "CPU",
+    "est_minutes": 180,
+    "est_cu": 0.0,
+    "script": "experiments/2026-12-01T08-10-exp-d2-hwsim-failure-clusters/PLAN.md",
+    "readme": "experiments/2026-12-01T08-10-exp-d2-hwsim-failure-clusters/README.md",
+    "plan": "experiments/2026-12-01T08-10-exp-d2-hwsim-failure-clusters/PLAN.md",
+    "hf_eval_target": "evals/2026-12-01T08-10-exp-d2-hwsim-failure-clusters.json",
+    "hf_run_target": "runs/2026-12-01T08-10-exp-d2-hwsim-failure-clusters.json",
+    "status": "QUEUED",
+    "depends_on": [],
+    "datasets": [
+      "datasets/hwsim_v095_failure_clusters_4500.tar"
+    ],
+    "note": "Wave 21 P0 targeted synthetic HW curriculum on Kaggle CPU or Local CPU (3 slices: 1500 sparse 3-4st + 1000 mixed-key + 2000 hairline sepia/bordered SQs), followed by 4k A/B. Gate: faint-sepia >= 0.16, berceuse 3/3 & lindaraja 4/4, >= +2.5 pp HW F1."
+  },
+  {
+    "id": "2026-12-01T08-10-exp-inf03-multicontrast-mbr",
+    "short_id": "exp-inf03",
+    "title": "EXP-INF-03: Confidence-Gated 5-View Multi-Contrast x Multi-Scale Structural-MBR Reranking (fsa_logprob_mbr_struct)",
+    "wave": 21,
+    "priority": 6,
+    "provider": "kaggle",
+    "gpu": "2xT4",
+    "est_minutes": 90,
+    "est_cu": 0.0,
+    "script": "experiments/2026-12-01T08-10-exp-inf03-multicontrast-mbr/PLAN.md",
+    "readme": "experiments/2026-12-01T08-10-exp-inf03-multicontrast-mbr/README.md",
+    "plan": "experiments/2026-12-01T08-10-exp-inf03-multicontrast-mbr/PLAN.md",
+    "hf_eval_target": "evals/2026-12-01T08-10-exp-inf03-multicontrast-mbr.json",
+    "hf_run_target": "runs/2026-12-01T08-10-exp-inf03-multicontrast-mbr.json",
+    "status": "QUEUED",
+    "depends_on": [],
+    "datasets": [
+      "datasets/suite31_hw_eval.tar",
+      "datasets/northstar_eval_pack_v02.tar"
+    ],
+    "note": "Wave 21 P1 zero-retrain inference sweep on Kaggle 2x T4 FP16 (30.00h/wk quota verified ACTIVE; NEVER --bf16!) or Local 4080S. Gate: >= +1.5 pp HW F1, >= 0.0 pp PR, NC 4/4 PASS, <= 10% printed latency overhead."
   }
 ]

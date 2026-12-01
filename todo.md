@@ -279,7 +279,13 @@ Standing frontier prototypes built & CPU-verified ahead of schedule; queue on GP
 - [x] **`iter16b_s2` `4k` EMA & `iter16b_fastadapt_ab` `4k` EMA scored (2026-12-01):** `iter16b_s2` `4k` EMA set all-time HW records: `suite31_hw` **HW `0.2765 / 0.2538`** (`+3.55 / +3.26 pp` vs `16a 8k`, beats `14 v2a` `0.265 / 0.245`), PR `0.9329 / 0.9270` (`0.9551 / 0.9498` ex-`aloha-oe`), All-45 `0.7287 / 0.7176`; **NorthStar v0.2 `NS 34.42`, `HWM 25.01`** (new record, T4 SQs `+3.58 / +6.11`, first-ever positive-utility T4 `schubert-d810` `33.02 / 31.56`, `4/4` non-vacuous NC PASS `NMHR=0.0%`). `iter16b_fastadapt_ab` `4k` EMA: **`0.7330`** All-45 clean record, PR `0.9457 / 0.9471` (`100%` DecOK), HW `0.2620 / 0.2277`.
 - [x] Post-`16b 4k` opt-in runaway loop breaker (`decode_flags.py`): added `--max-sys-overrun` & `--max-staves-per-measure` (default-off, bit-identical when disabled) wired into `eval_uni_suite31.py` and `eval_uni_northstar_infer.py` (`22 passed` on CPU).
 - [ ] **Monitor `iter16b_s2` (`24k`, Colab) & `iter16b_s3_1536_struct3` (RUNNING, local RTX 4080S):** `iter16b_s3_1536_struct3` running at `1536px`, `struct=3.0`, `lr=2.5e-4`, `muon=3.5e-4`, warm-started from `iter16b_s2` `4k` EMA.
-- [ ] Iter 17 candidates (speculative): bekern-full, permutation-aware ordering loss, sequence-level RL repair.
+- [ ] **Wave 21 Warm-Start Iter 17 Queue (`experiments/overnight_queue/queue.json`, Modal Dec-1 `$30/mo` ACTIVE + Kaggle `30.00h/wk` 2× T4 ACTIVE):**
+  1. [ ] **`EXP-ARCH-02`** (`2026-12-01T08-10-exp-arch02-aniso-patchmerger1x2-8k`, **P0**, Modal A100/H100): Zero-shock anisotropic `PatchMerger1x2` (`/8×/16`) at `1536px` + `max_mem=6144` + zero-init `/8` axial layer + `struct=3.0` on `uni_fullpage_iter16c_ready.jsonl`.
+  2. [ ] **`EXP-L1`** (`2026-12-01T08-10-exp-l1-rlvr-grpo-ordering`, **P0**, Modal A100 / Colab A100): Sequence-level verifiable-reward GRPO directly optimizing `TokLCS + BarNoteF1 + sys_completeness - RBE - staff_drop`.
+  3. [ ] **`EXP-ARCH-03`** (`2026-12-01T08-10-exp-arch03-sysy-bandgate`, **P1**, Modal A100 / Local 4080S): Reactivate dead `SysYHead` + `StaffSegHead` + zero-init `CrossAttnBandGate` + sepia contrast parity.
+  4. [ ] **`EXP-D1`** (`2026-12-01T08-10-exp-d1-multicanvas-iiif-gold`, **P0**, Kaggle CPU/GPU or Local CPU): Multi-canvas IIIF GOLD `c02..c25` + Debussy archive model-free Verovio DP (`208 → 800–1,200` real-HW archival pages).
+  5. [ ] **`EXP-D2`** (`2026-12-01T08-10-exp-d2-hwsim-failure-clusters`, **P0**, Kaggle CPU or Local CPU): `+4,500` targeted `hw-score-sim` v0.9.5+ failure-cluster synthesis (sparse 3–4st Debussy + mixed-key + extreme sepia/bleed & bordered SQs).
+  6. [ ] **`EXP-INF-03`** (`2026-12-01T08-10-exp-inf03-multicontrast-mbr`, **P1**, Kaggle 2× T4 FP16 or Local 4080S): Confidence-gated 5-view multi-contrast × multi-scale structural-MBR reranking (`fsa_logprob_mbr_struct`).
 
 ### Finished-experiment conclusions 2026-11-30 / 2026-12-01
 | experiment | verdict | note |
