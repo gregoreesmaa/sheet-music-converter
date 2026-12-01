@@ -2068,16 +2068,25 @@ def run_harvest(args: argparse.Namespace) -> Dict[str, Any]:
             except Exception as exc:  # noqa: BLE001
                 exc_name = type(exc).__name__
                 exc_msg = str(exc)
+                is_oom = _is_cuda_oom_error(exc)
                 if exc.__traceback__ is not None:
                     traceback.clear_frames(exc.__traceback__)
                 counts["errors"] += 1
                 reason_hist["exception"] = reason_hist.get("exception", 0) + 1
+                if is_oom and counts["decoded"] == 0:
+                    # OOM on the very first page of a fresh CUDA context: mark
+                    # rejected so --resume advances past this oversized page.
+                    row_status = "rejected"
+                    row_reasons = ["cuda_oom_too_large", f"exception:{exc_name}:{exc_msg}"]
+                else:
+                    row_status = "error"
+                    row_reasons = [f"exception:{exc_name}:{exc_msg}"]
                 lf.write(
                     json.dumps(
                         {
                             "image": cand.image_path,
-                            "status": "error",
-                            "reasons": [f"exception:{exc_name}:{exc_msg}"],
+                            "status": row_status,
+                            "reasons": row_reasons,
                         },
                         ensure_ascii=False,
                     )
@@ -2091,6 +2100,13 @@ def run_harvest(args: argparse.Namespace) -> Dict[str, Any]:
                     f"ERROR    | {exc_name}: {first_line}",
                     flush=True,
                 )
+                if is_oom:
+                    print(
+                        "[Real-HW Pseudo-Harvester] Exiting with rc=42 after CUDA OOM "
+                        "(Windows WDDM context poisoned); relaunch with --resume.",
+                        flush=True,
+                    )
+                    sys.exit(42)
 
     elapsed_total = round(time.perf_counter() - t_start, 2)
     summary = {
