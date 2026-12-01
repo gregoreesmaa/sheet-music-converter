@@ -3002,6 +3002,8 @@
     "hf_run_target": "runs/2026-12-01T08-10-exp-arch02-aniso-patchmerger1x2-8k.json",
     "status": "RUNNING",
     "started_at": "2026-12-01T06:22:30Z",
+    "modal_app_id": "ap-2WfIb9VkmqDzeu101vT7hp",
+    "modal_call_id": "fc-01M8R4BDARB05289YZFY7WDAM3",
     "depends_on": [],
     "datasets": [
       "datasets/iter16c_ready.tar",
