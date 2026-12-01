@@ -48,6 +48,7 @@ import decode_flags as _dflags  # noqa: E402
 import data  # noqa: E402
 import eval_sys_gate as esg  # noqa: E402
 import grammar  # noqa: E402
+import preprocess_archival  # noqa: E402
 import preprocess_dewarp  # noqa: E402
 import uni_omr  # noqa: E402
 import uni_omr_v2  # noqa: E402
@@ -2863,6 +2864,8 @@ def evaluate_suite31(args: argparse.Namespace) -> Dict[str, Any]:
     measure_beam_max_window = int(getattr(args, "measure_beam_max_window", 64))
     use_oemer_dewarp = bool(getattr(args, "oemer_dewarp", False))
     use_unitsize_norm = bool(getattr(args, "unitsize_norm", False))
+    use_archival_autocrop = bool(getattr(args, "archival_autocrop", False))
+    use_sepia_contrast_boost = bool(getattr(args, "sepia_contrast_boost", False))
     ilms_alpha = float(getattr(args, "ilms_alpha", 0.0))
     ilms_conf_thr = float(getattr(args, "ilms_conf_thr", 0.85))
     if ilms_alpha < 0.0:
@@ -2908,6 +2911,10 @@ def evaluate_suite31(args: argparse.Namespace) -> Dict[str, Any]:
             )
             + (f"(a={ilms_alpha:.2f},thr={ilms_conf_thr:.2f})" if ilms_alpha > 0.0 else "")
         )
+    if use_archival_autocrop:
+        mode_tag += "+autocrop"
+    if use_sepia_contrast_boost:
+        mode_tag += "+sepia"
     if use_oemer_dewarp:
         mode_tag += "+dewarp"
     if use_unitsize_norm:
@@ -3003,6 +3010,12 @@ def evaluate_suite31(args: argparse.Namespace) -> Dict[str, Any]:
 
                 with Image.open(img_path) as raw_im:
                     work_rgb = raw_im.convert("RGB")
+                if use_archival_autocrop:
+                    work_rgb, ac_meta = preprocess_archival.archival_autocrop(work_rgb)
+                    pre_meta["archival_autocrop"] = ac_meta
+                if use_sepia_contrast_boost:
+                    work_rgb, sc_meta = preprocess_archival.sepia_contrast_boost(work_rgb)
+                    pre_meta["sepia_contrast_boost"] = sc_meta
                 if use_oemer_dewarp:
                     work_rgb, dw_meta = preprocess_dewarp.oemer_staffline_vertical_dewarp(work_rgb)
                     pre_meta.update(dw_meta)
@@ -3323,6 +3336,8 @@ def evaluate_suite31(args: argparse.Namespace) -> Dict[str, Any]:
             "measure_beam_max_window": measure_beam_max_window,
             "oemer_dewarp": use_oemer_dewarp,
             "unitsize_norm": use_unitsize_norm,
+            "archival_autocrop": use_archival_autocrop,
+            "sepia_contrast_boost": use_sepia_contrast_boost,
             "ilms_alpha": ilms_alpha,
             "ilms_conf_thr": ilms_conf_thr,
             "ttt_mode": ttt_mode,
@@ -3466,6 +3481,16 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--unitsize-norm",
         action="store_true",
         help="Opt-in Homr unit_size inter-staffline spacing adaptive max_dim normalization (i13-10)",
+    )
+    ap.add_argument(
+        "--archival-autocrop",
+        action="store_true",
+        help="Opt-in conservative archival dark-border & color-bar auto-crop (>=12px ink safety margin; off by default)",
+    )
+    ap.add_argument(
+        "--sepia-contrast-boost",
+        action="store_true",
+        help="Opt-in strictly gated blue-channel + local CLAHE contrast boost for faint sepia manuscripts (off by default)",
     )
     ap.add_argument(
         "--ilms-alpha",
