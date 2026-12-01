@@ -899,3 +899,177 @@ def test_intra_system_consecutive_bar_repetition_and_dhash_dedup(tmp_path: Path)
         parser.parse_args(["--ckpt", "x.pt", "--index", "idx.jsonl", "--include-noisy-archives"]).include_noisy_archives
         is True
     )
+
+
+def test_phantom_staff_gate(real_vocab: set[str]) -> None:
+    cfg = h.HarvestGateConfig()
+    ok_dec = lambda toks: (True, "ok")
+
+    # 1. Header declares K=2 staves, body bars emit 0 <staff> seps and only voice-1 -> REJECT
+    phantom_sys_0 = [
+        "clef-G-2", "key+0", "time-4-4",
+        "clef-G-2", "key+0", "time-4-4",
+        "voice-1", "quarter", "C", "4", "quarter", "D", "4", "quarter", "E", "4", "quarter", "F", "4", "bar",
+        "voice-1", "quarter", "G", "4", "quarter", "A", "4", "quarter", "B", "4", "quarter", "C", "5", "bar",
+        "voice-1", "half", "D", "5", "quarter", "E", "5", "quarter", "F", "5", "bar",
+    ]
+    phantom_sys_1 = [
+        "clef-G-2", "key+0", "time-4-4",
+        "clef-G-2", "key+0", "time-4-4",
+        "voice-1", "quarter", "E", "4", "quarter", "F", "4", "quarter", "G", "4", "quarter", "A", "4", "bar",
+        "voice-1", "quarter", "B", "4", "quarter", "C", "5", "quarter", "D", "5", "quarter", "E", "5", "bar",
+        "voice-1", "half", "F", "5", "quarter", "G", "5", "quarter", "A", "5", "bar",
+    ]
+    reasons = h.check_phantom_staves([phantom_sys_0, phantom_sys_1])
+    assert any("phantom_staves_single_voice" in r for r in reasons)
+
+    # End-to-end rejection through evaluate_decoded_page
+    raw_phantom = phantom_sys_0 + ["<sys>"] + phantom_sys_1
+    res = h.evaluate_decoded_page(
+        _ok_candidate(n_staves=4, n_bars=8),
+        h.DecodeResult(raw_phantom, hit_eos=True, mtp_acc=0.96, mean_token_logprob=-0.05),
+        real_vocab,
+        cfg,
+        ok_dec,
+    )
+    assert not res["accepted"]
+    assert any("phantom_staves" in r for r in res["reject_reasons"])
+
+    # 2. Mixed 2-system page: 1 populated K=2 system + 1 phantom K=2 system -> median 1.5 < 2.0 -> REJECT
+    good_2staff = _make_system(n_measures=3, staves=2, sys_idx=0, vary=True)
+    reasons_mix = h.check_phantom_staves([good_2staff, phantom_sys_1])
+    assert any("phantom_staves_underpopulated" in r for r in reasons_mix)
+
+    # 3. Valid K=3 multi-voice encoding (0 <staff> seps, voice-1..voice-3 in every bar) -> PASS
+    mv_sys = [
+        "clef-G-2", "key+0", "time-4-4",
+        "clef-G-2", "key+0", "time-4-4",
+        "clef-F-4", "key+0", "time-4-4",
+        "voice-1", "half", "C", "5", "half", "D", "5",
+        "voice-2", "half", "E", "4", "half", "F", "4",
+        "voice-3", "whole", "C", "3", "bar",
+        "voice-1", "half", "E", "5", "half", "F", "5",
+        "voice-2", "half", "G", "4", "half", "A", "4",
+        "voice-3", "whole", "G", "2", "bar",
+    ]
+    assert h.check_phantom_staves([mv_sys, mv_sys]) == []
+
+    # 4. Valid K=2 <staff>-separated encoding -> PASS
+    assert h.check_phantom_staves([good_2staff, _make_system(n_measures=3, staves=2, sys_idx=1, vary=True)]) == []
+
+
+def test_repeated_pitch_runs_tail_2bar_and_near_max_len_gates(real_vocab: set[str]) -> None:
+    cfg = h.HarvestGateConfig()
+    ok_dec = lambda toks: (True, "ok")
+
+    # 1. Repeated-pitch run loop (Row 2 pattern: A4x4 C5x4 E5x4 G5x4 in >= 40% of bars)
+    def _run4_bar(p1: str, p2: str) -> list[str]:
+        return (
+            ["voice-1"]
+            + ["16th", p1, "4"] * 4
+            + ["16th", p2, "5"] * 4
+            + ["bar"]
+        )
+
+    run_sys = (
+        ["clef-G-2", "key+0", "time-4-4"]
+        + _run4_bar("A", "C")
+        + _run4_bar("B", "D")
+        + _run4_bar("G", "E")
+    )
+    rep_runs = h.check_degenerate_repetition([run_sys])
+    assert any("degenerate_repeated_pitch_runs" in r for r in rep_runs)
+
+    # 2. Multi-voice orchestral bar where ONLY bass voice repeats 4 eighths (< 50% of bar notes) -> PASS
+    orch_sys = [
+        "clef-G-2", "key+0", "time-4-4",
+        "clef-F-4", "key+0", "time-4-4",
+        "voice-1", "eighth", "C", "5", "eighth", "D", "5", "eighth", "E", "5", "eighth", "F", "5",
+        "eighth", "G", "5", "eighth", "A", "5", "eighth", "B", "5", "eighth", "C", "6",
+        "voice-2", "eighth", "C", "3", "eighth", "C", "3", "eighth", "C", "3", "eighth", "C", "3", "half", "G", "2", "bar",
+        "voice-1", "eighth", "B", "5", "eighth", "A", "5", "eighth", "G", "5", "eighth", "F", "5",
+        "eighth", "E", "5", "eighth", "D", "5", "eighth", "C", "5", "eighth", "B", "4",
+        "voice-2", "eighth", "G", "2", "eighth", "G", "2", "eighth", "G", "2", "eighth", "G", "2", "half", "C", "3", "bar",
+    ]
+    assert h.check_degenerate_repetition([orch_sys]) == []
+
+    # 3. Exact tail 2-bar block duplication: (b[-4], b[-3]) == (b[-2], b[-1])
+    b_a = ["voice-1", "quarter", "C", "4", "quarter", "D", "4", "quarter", "E", "4", "quarter", "F", "4"]
+    b_b = ["voice-1", "eighth", "G", "4", "eighth", "A", "4", "quarter", "B", "4", "half", "C", "5"]
+    b_0 = ["voice-1", "half", "D", "4", "half", "A", "4"]
+    tail_exact = (
+        ["clef-G-2", "key+0", "time-4-4"]
+        + b_0 + ["bar"]
+        + b_a + ["bar"]
+        + b_b + ["bar"]
+        + b_a + ["bar"]
+        + b_b + ["bar"]
+    )
+    rep_tail = h.check_degenerate_repetition([tail_exact])
+    assert any("degenerate_tail_2bar_loop" in r for r in rep_tail)
+
+    # 4. Transposed tail 2-bar block duplication (matching Pilot v3 Row 1 s01 pattern)
+    t_a1 = [
+        "voice-1", "quarter", "B", "4", "rest", "quarter", "half", "G", "5",
+        "voice-2", "rest", "half", "eighth", "A", "3", "eighth", "G", "3", "eighth", "F", "3", "eighth", "E", "3",
+        "voice-3", "quarter", "D", "3", "quarter", "D", "3", "quarter", "D", "3", "quarter", "D", "3",
+    ]
+    t_b1 = [
+        "voice-1", "quarter", "F", "5", "eighth", "E", "5", "eighth", "F", "5", "eighth", "G", "5", "eighth", "F", "5",
+        "voice-2", "bar-rest",
+        "voice-3", "quarter", "D", "3", "quarter", "D", "3", "quarter", "D", "3", "quarter", "D", "3",
+    ]
+    t_a2 = [
+        "voice-1", "quarter", "C", "5", "rest", "quarter", "half", "G", "5",
+        "voice-2", "rest", "half", "eighth", "A", "3", "eighth", "G", "3", "eighth", "F", "3", "eighth", "E", "3",
+        "voice-3", "quarter", "A", "3", "quarter", "A", "3", "quarter", "A", "3", "quarter", "A", "3",
+    ]
+    t_b2 = [
+        "voice-1", "quarter", "F", "5", "eighth", "E", "5", "eighth", "F", "5", "eighth", "G", "5", "eighth", "F", "5",
+        "voice-2", "bar-rest",
+        "voice-3", "quarter", "A", "3", "quarter", "A", "3", "quarter", "A", "3", "quarter", "A", "3",
+    ]
+    tail_transp = (
+        ["clef-G-2", "key+0", "time-4-4", "clef-G-2", "key+0", "time-4-4", "clef-F-4", "key+0", "time-4-4"]
+        + t_a1 + ["bar"]
+        + t_b1 + ["bar"]
+        + t_a2 + ["bar"]
+        + t_b2 + ["bar"]
+    )
+    rep_transp = h.check_degenerate_repetition([tail_transp])
+    assert any("degenerate_tail_2bar_loop" in r for r in rep_transp)
+
+    # 5. Near-max_len truncation guard (hit_eos=True but n_generated_tokens >= max_len - 2)
+    good_toks = _make_page_tokens(n_systems=3, measures_per_sys=3, staves=1)
+    res_trunc = h.evaluate_decoded_page(
+        _ok_candidate(n_staves=3, n_bars=12),
+        h.DecodeResult(
+            raw_tokens=good_toks,
+            hit_eos=True,
+            mtp_acc=0.96,
+            mean_token_logprob=-0.05,
+            n_generated_tokens=3582,
+            max_len=3584,
+        ),
+        real_vocab,
+        cfg,
+        ok_dec,
+    )
+    assert not res_trunc["accepted"]
+    assert any("near_max_len_truncated" in r for r in res_trunc["reject_reasons"])
+
+    res_ok = h.evaluate_decoded_page(
+        _ok_candidate(n_staves=3, n_bars=12),
+        h.DecodeResult(
+            raw_tokens=good_toks,
+            hit_eos=True,
+            mtp_acc=0.96,
+            mean_token_logprob=-0.05,
+            n_generated_tokens=len(good_toks) + 1,
+            max_len=3584,
+        ),
+        real_vocab,
+        cfg,
+        ok_dec,
+    )
+    assert res_ok["accepted"], f"Expected clean decode below max_len to pass: {res_ok['reject_reasons']}"

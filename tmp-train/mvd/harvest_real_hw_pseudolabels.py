@@ -40,6 +40,7 @@ import json
 import os
 from pathlib import Path
 import re
+import statistics
 import sys
 import tempfile
 import time
@@ -181,6 +182,7 @@ class DecodeResult:
     mean_token_logprob: Optional[float]
     n_generated_tokens: int = 0
     elapsed_secs: float = 0.0
+    max_len: Optional[int] = None
 
 
 @dataclass
@@ -213,6 +215,12 @@ class HarvestGateConfig:
     max_intra_sys_ident_bars: int = 2
     max_intra_sys_sim_bars: int = 3
     intra_sys_sim_jaccard: float = 0.85
+    max_repeated_pitch_run_bar_frac: float = 0.40
+    repeated_pitch_run_min_len: int = 4
+    repeated_pitch_run_bar_note_frac: float = 0.50
+    tail_2bar_jaccard: float = 0.85
+    tail_2bar_transposed_tok_jaccard: float = 0.65
+    tail_2bar_transposed_rhythm_jaccard: float = 0.92
     intra_manifest_dhash_max_dist: int = 12
 
 
@@ -930,19 +938,157 @@ def _multiset_jaccard(a: Sequence[str], b: Sequence[str]) -> float:
     return float(inter) / float(union) if union > 0 else 0.0
 
 
+def _mask_pitch_steps(tokens: Sequence[str]) -> List[str]:
+    """Replace pitch step tokens ``A..G`` with ``<P>`` for pitch-transposition-invariant rhythm comparison."""
+    return ["<P>" if t in PITCH_STEPS else t for t in tokens]
+
+
+def _bar_repeated_pitch_run_note_frac(
+    bar_toks: Sequence[str],
+    min_run_len: int = 4,
+) -> Tuple[int, float]:
+    """Return ``(total_notes, frac_notes_in_runs)`` for within-voice consecutive identical-pitch runs."""
+    segs: List[List[Tuple[str, str]]] = []
+    cur: List[Tuple[str, str]] = []
+    n = len(bar_toks)
+    for i, tok in enumerate(bar_toks):
+        if tok.startswith("voice-") or tok == "<staff>":
+            if cur:
+                segs.append(cur)
+                cur = []
+        elif tok in PITCH_STEPS and (i + 1 < n and bar_toks[i + 1] in OCTAVES):
+            cur.append((tok, bar_toks[i + 1]))
+    if cur:
+        segs.append(cur)
+
+    total_notes = sum(len(s) for s in segs)
+    if total_notes <= 0:
+        return 0, 0.0
+
+    notes_in_runs = 0
+    for seg in segs:
+        i = 0
+        m = len(seg)
+        while i < m:
+            j = i + 1
+            while j < m and seg[j] == seg[i]:
+                j += 1
+            if (j - i) >= int(min_run_len):
+                notes_in_runs += j - i
+            i = j
+    return total_notes, float(notes_in_runs) / float(total_notes)
+
+
+def check_phantom_staves(systems: Sequence[Sequence[str]]) -> List[str]:
+    """Reject pages whose headers declare ``K >= 2`` staves but body bars under-populate them.
+
+    In canonical bekern v2a, multi-staff systems populate ``K`` staves either via
+    ``K - 1`` ``<staff>`` separators per bar OR ``K`` distinct ``voice-*`` streams per bar.
+    Rejects when:
+      1. ``> 50%`` of multi-staff systems emit ``0`` ``<staff>`` separators and ``<= 1`` voice
+         in ``> 50%`` of their bars; OR
+      2. The median populated staves/voices across multi-staff systems is ``< median(K)``.
+    """
+    declared_ks: List[int] = []
+    sys_med_pops: List[float] = []
+    n_phantom_single_voice = 0
+
+    for sys_toks in systems:
+        # Count leading clefs and header <staff> separators before body content.
+        n_lead_clefs = 0
+        hdr_seps = 0
+        n = len(sys_toks)
+        for i, tok in enumerate(sys_toks):
+            if tok.startswith("clef-"):
+                n_lead_clefs += 1
+            elif tok == "<staff>":
+                hdr_seps += 1
+            elif (
+                tok.startswith("voice-")
+                or tok in CLOSING_BARLINES
+                or tok in REST_TOKENS
+                or (tok in PITCH_STEPS and i + 1 < n and sys_toks[i + 1] in OCTAVES)
+            ):
+                break
+
+        declared_k = max(1 + hdr_seps, n_lead_clefs)
+        if declared_k < 2:
+            continue
+
+        bars: List[List[str]] = []
+        cur_m: List[str] = []
+        for tok in sys_toks:
+            if tok in CLOSING_BARLINES:
+                if cur_m:
+                    bars.append(_strip_bar_leading_headers(cur_m))
+                    cur_m = []
+            else:
+                cur_m.append(tok)
+
+        if not bars:
+            declared_ks.append(declared_k)
+            sys_med_pops.append(0.0)
+            n_phantom_single_voice += 1
+            continue
+
+        bar_pops: List[int] = []
+        n_single_voice_no_staff = 0
+        for b in bars:
+            n_seps = sum(1 for t in b if t == "<staff>")
+            n_voices = len({t for t in b if t.startswith("voice-")})
+            bar_pops.append(max(1 + n_seps, n_voices))
+            if n_seps == 0 and n_voices <= 1:
+                n_single_voice_no_staff += 1
+
+        sys_med_pop = float(statistics.median(bar_pops))
+        single_frac = float(n_single_voice_no_staff) / float(len(bars))
+        declared_ks.append(declared_k)
+        sys_med_pops.append(sys_med_pop)
+        if single_frac > 0.50:
+            n_phantom_single_voice += 1
+
+    if not declared_ks:
+        return []
+
+    reasons: List[str] = []
+    med_k = float(statistics.median(declared_ks))
+    med_pop = float(statistics.median(sys_med_pops))
+    if n_phantom_single_voice > len(declared_ks) / 2.0:
+        reasons.append(
+            f"phantom_staves_single_voice(phantom_sys={n_phantom_single_voice}/{len(declared_ks)},med_k={med_k:.1f})"
+        )
+    elif med_pop < med_k:
+        reasons.append(
+            f"phantom_staves_underpopulated(med_pop={med_pop:.2f}<med_k={med_k:.2f})"
+        )
+    return reasons
+
+
 def check_degenerate_repetition(
     systems: Sequence[Sequence[str]],
     max_consec_4gram_jaccard: float = 0.75,
     max_intra_sys_ident_bars: int = 2,
     max_intra_sys_sim_bars: int = 3,
     intra_sys_sim_jaccard: float = 0.85,
+    max_repeated_pitch_run_bar_frac: float = 0.40,
+    repeated_pitch_run_min_len: int = 4,
+    repeated_pitch_run_bar_note_frac: float = 0.50,
+    tail_2bar_jaccard: float = 0.85,
+    tail_2bar_transposed_tok_jaccard: float = 0.65,
+    tail_2bar_transposed_rhythm_jaccard: float = 0.92,
 ) -> List[str]:
     """Zero-cost CPU anti-loop / repetition gate across and within predicted systems."""
     reasons: List[str] = []
+    flagged_ident = False
+    flagged_sim = False
+    flagged_tail_2bar = False
+    total_non_rest_bars = 0
+    repeated_pitch_run_bars = 0
 
-    # 0. Intra-system consecutive-bar repetition (runs for ANY n_systems >= 1)
-    #    Reject >=3 identical consecutive non-rest bars OR >=4 consecutive non-rest bars
-    #    with pairwise token Jaccard >= 0.85.
+    # 0. Per-system bar-level checks (run for ANY n_systems >= 1):
+    #    - >=3 identical consecutive non-rest bars OR >=4 similar consecutive non-rest bars
+    #    - Tail 2-bar block duplication: (b[-4], b[-3]) vs (b[-2], b[-1])
+    #    - Repeated-pitch run loop across page bars
     for s_idx, sys_toks in enumerate(systems):
         bars: List[List[str]] = []
         cur_m: List[str] = []
@@ -953,7 +1099,42 @@ def check_degenerate_repetition(
                     cur_m = []
             else:
                 cur_m.append(tok)
-        if len(bars) < 3:
+
+        for b in bars:
+            bar_notes, run_note_frac = _bar_repeated_pitch_run_note_frac(
+                b, min_run_len=int(repeated_pitch_run_min_len)
+            )
+            if bar_notes > 0:
+                total_non_rest_bars += 1
+                if run_note_frac >= float(repeated_pitch_run_bar_note_frac):
+                    repeated_pitch_run_bars += 1
+
+        if not flagged_tail_2bar and len(bars) >= 4:
+            b_m4, b_m3, b_m2, b_m1 = bars[-4], bars[-3], bars[-2], bars[-1]
+            if (
+                _count_notes_in_tokens(b_m4) > 0
+                and _count_notes_in_tokens(b_m3) > 0
+                and _count_notes_in_tokens(b_m2) > 0
+                and _count_notes_in_tokens(b_m1) > 0
+            ):
+                j_a = _multiset_jaccard(b_m4, b_m2)
+                j_b = _multiset_jaccard(b_m3, b_m1)
+                min_tok_j = min(j_a, j_b)
+                if min_tok_j >= float(tail_2bar_jaccard):
+                    reasons.append(
+                        f"degenerate_tail_2bar_loop(sys={s_idx},j=({j_a:.3f},{j_b:.3f})>={tail_2bar_jaccard})"
+                    )
+                    flagged_tail_2bar = True
+                elif min_tok_j >= float(tail_2bar_transposed_tok_jaccard):
+                    jr_a = _multiset_jaccard(_mask_pitch_steps(b_m4), _mask_pitch_steps(b_m2))
+                    jr_b = _multiset_jaccard(_mask_pitch_steps(b_m3), _mask_pitch_steps(b_m1))
+                    if min(jr_a, jr_b) >= float(tail_2bar_transposed_rhythm_jaccard):
+                        reasons.append(
+                            f"degenerate_tail_2bar_loop(sys={s_idx},j=({j_a:.3f},{j_b:.3f}),rhythm=({jr_a:.3f},{jr_b:.3f}))"
+                        )
+                        flagged_tail_2bar = True
+
+        if len(bars) < 3 or (flagged_ident and flagged_sim):
             continue
 
         ident_run = 1
@@ -982,16 +1163,23 @@ def check_degenerate_repetition(
             if sim_run > max_sim_run:
                 max_sim_run = sim_run
 
-        if max_ident_run > int(max_intra_sys_ident_bars):
+        if not flagged_ident and max_ident_run > int(max_intra_sys_ident_bars):
             reasons.append(
                 f"degenerate_intra_sys_identical_bars(sys={s_idx},run={max_ident_run}>{max_intra_sys_ident_bars})"
             )
-            break
-        if max_sim_run > int(max_intra_sys_sim_bars):
+            flagged_ident = True
+        if not flagged_sim and max_sim_run > int(max_intra_sys_sim_bars):
             reasons.append(
                 f"degenerate_intra_sys_similar_bars(sys={s_idx},run={max_sim_run}>{max_intra_sys_sim_bars})"
             )
-            break
+            flagged_sim = True
+
+    if total_non_rest_bars > 0:
+        run_bar_frac = float(repeated_pitch_run_bars) / float(total_non_rest_bars)
+        if run_bar_frac >= float(max_repeated_pitch_run_bar_frac):
+            reasons.append(
+                f"degenerate_repeated_pitch_runs(bars={repeated_pitch_run_bars}/{total_non_rest_bars}={run_bar_frac:.3f}>={max_repeated_pitch_run_bar_frac})"
+            )
 
     n_systems = len(systems)
     if n_systems < 3:
@@ -1114,6 +1302,10 @@ def evaluate_decoded_page(
 
     if not dec.hit_eos:
         reject_reasons.append("no_eos_truncated")
+    if dec.max_len is not None and int(dec.n_generated_tokens) >= int(dec.max_len) - 2:
+        reject_reasons.append(
+            f"near_max_len_truncated(gen={dec.n_generated_tokens}>={int(dec.max_len) - 2})"
+        )
     if float(dec.mtp_acc) < float(cfg.min_mtp_acc):
         reject_reasons.append(f"low_mtp_acc({dec.mtp_acc:.4f}<{cfg.min_mtp_acc})")
     if dec.mean_token_logprob is None:
@@ -1160,12 +1352,21 @@ def evaluate_decoded_page(
     if cand.n_bars is not None and int(cand.n_bars) < min_bars_req:
         reject_reasons.append(f"too_few_visual_bars({cand.n_bars}<{min_bars_req})")
 
+    phantom_reasons = check_phantom_staves(canon_systems)
+    reject_reasons.extend(phantom_reasons)
+
     rep_reasons = check_degenerate_repetition(
         canon_systems,
         max_consec_4gram_jaccard=cfg.max_consec_4gram_jaccard,
         max_intra_sys_ident_bars=cfg.max_intra_sys_ident_bars,
         max_intra_sys_sim_bars=cfg.max_intra_sys_sim_bars,
         intra_sys_sim_jaccard=cfg.intra_sys_sim_jaccard,
+        max_repeated_pitch_run_bar_frac=cfg.max_repeated_pitch_run_bar_frac,
+        repeated_pitch_run_min_len=cfg.repeated_pitch_run_min_len,
+        repeated_pitch_run_bar_note_frac=cfg.repeated_pitch_run_bar_note_frac,
+        tail_2bar_jaccard=cfg.tail_2bar_jaccard,
+        tail_2bar_transposed_tok_jaccard=cfg.tail_2bar_transposed_tok_jaccard,
+        tail_2bar_transposed_rhythm_jaccard=cfg.tail_2bar_transposed_rhythm_jaccard,
     )
     reject_reasons.extend(rep_reasons)
 
@@ -1359,6 +1560,7 @@ def decode_page_model(
             mean_token_logprob=mean_lp,
             n_generated_tokens=max(0, len(seq_ids) - 1),
             elapsed_secs=elapsed,
+            max_len=int(max_len),
         )
     finally:
         del img_t, seq
