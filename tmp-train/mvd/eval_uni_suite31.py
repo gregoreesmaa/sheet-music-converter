@@ -840,12 +840,18 @@ def _apply_decode_guard_logits(
     eos_id: int,
     rest_ids: Sequence[int],
     bar_rest_id: Optional[int] = None,
+    sys_id: Optional[int] = None,
+    staff_id: Optional[int] = None,
 ) -> torch.Tensor:
     """Apply active decode-guard penalties to a 1D ``(V,)`` logit vector (no-op when inactive)."""
     if guard_state is None:
         return logits_1d
     penalties = guard_state.logit_penalties(
-        eos_id=eos_id, rest_ids=rest_ids, bar_rest_id=bar_rest_id
+        eos_id=eos_id,
+        rest_ids=rest_ids,
+        bar_rest_id=bar_rest_id,
+        sys_id=sys_id,
+        staff_id=staff_id,
     )
     if not penalties:
         return logits_1d
@@ -860,9 +866,11 @@ def _build_decode_guard_cfg(args: Any) -> Optional[_dflags.DecodeGuardConfig]:
     """Construct ``DecodeGuardConfig`` from CLI args; returns ``None`` when all guards are OFF."""
     suppress_eos = bool(getattr(args, "suppress_early_eos", False))
     all_rest = bool(getattr(args, "all_rest_gate", False))
-    if not (suppress_eos or all_rest):
-        return None
-    return _dflags.DecodeGuardConfig(
+    raw_sys_overrun = getattr(args, "max_sys_overrun", None)
+    max_sys_overrun = int(raw_sys_overrun) if raw_sys_overrun is not None else None
+    raw_max_staves = getattr(args, "max_staves_per_measure", None)
+    max_staves_per_measure = int(raw_max_staves) if raw_max_staves is not None else None
+    cfg = _dflags.DecodeGuardConfig(
         suppress_early_eos=suppress_eos,
         eos_penalty=float(getattr(args, "eos_penalty", 8.0)),
         eos_min_sys_gap=int(getattr(args, "eos_min_sys_gap", 2)),
@@ -871,7 +879,10 @@ def _build_decode_guard_cfg(args: Any) -> Optional[_dflags.DecodeGuardConfig]:
         all_rest_max_bars=int(getattr(args, "all_rest_max_bars", 3)),
         max_consec_rest_bars=int(getattr(args, "max_consec_rest_bars", 4)),
         all_rest_penalty=float(getattr(args, "all_rest_penalty", 10.0)),
+        max_sys_overrun=max_sys_overrun,
+        max_staves_per_measure=max_staves_per_measure,
     )
+    return cfg if cfg.active else None
 
 
 @torch.no_grad()
@@ -895,7 +906,7 @@ def generate_constrained(
         has_sys_head
         or (
             decode_guard_cfg is not None
-            and decode_guard_cfg.suppress_early_eos
+            and decode_guard_cfg.needs_expected_sys_count
             and expected_sys_count is None
         )
     )
@@ -915,8 +926,11 @@ def generate_constrained(
 
     guards: Optional[List[_dflags.DecodeGuardState]] = None
     rest_ids: Tuple[int, ...] = ()
+    bar_rest_id: Optional[int] = tok_to_id.get("bar-rest")
+    sys_id: Optional[int] = tok_to_id.get("<sys>")
+    staff_id: Optional[int] = tok_to_id.get("<staff>")
     if decode_guard_cfg is not None and decode_guard_cfg.active:
-        if decode_guard_cfg.suppress_early_eos:
+        if decode_guard_cfg.needs_expected_sys_count:
             exp_counts, from_sys_pred = _resolve_expected_sys_counts_with_source(
                 images, aux_enc, expected_sys_count
             )
@@ -961,7 +975,13 @@ def generate_constrained(
                 continue
             row_l = (
                 _apply_decode_guard_logits(
-                    step_logits[b], guards[b], eos_id=eos_id, rest_ids=rest_ids
+                    step_logits[b],
+                    guards[b],
+                    eos_id=eos_id,
+                    rest_ids=rest_ids,
+                    bar_rest_id=bar_rest_id,
+                    sys_id=sys_id,
+                    staff_id=staff_id,
                 )
                 if guards is not None
                 else step_logits[b]
@@ -1072,7 +1092,7 @@ def generate_conf_gated_ilms(
         has_sys_head
         or (
             decode_guard_cfg is not None
-            and decode_guard_cfg.suppress_early_eos
+            and decode_guard_cfg.needs_expected_sys_count
             and expected_sys_count is None
         )
     )
@@ -1100,8 +1120,11 @@ def generate_conf_gated_ilms(
     )
     guard_state: Optional[_dflags.DecodeGuardState] = None
     rest_ids: Tuple[int, ...] = ()
+    bar_rest_id: Optional[int] = tok_to_id.get("bar-rest")
+    sys_id: Optional[int] = tok_to_id.get("<sys>")
+    staff_id: Optional[int] = tok_to_id.get("<staff>")
     if decode_guard_cfg is not None and decode_guard_cfg.active:
-        if decode_guard_cfg.suppress_early_eos:
+        if decode_guard_cfg.needs_expected_sys_count:
             exp_list, from_sys_pred = _resolve_expected_sys_counts_with_source(
                 images, aux_enc, expected_sys_count
             )
@@ -1152,7 +1175,15 @@ def generate_conf_gated_ilms(
         logits_o, _, past_orig = model.decode_tokens(cur_t, **orig_kwargs)
         lo = logits_o[0, -1, :].float()
         if guard_state is not None:
-            lo = _apply_decode_guard_logits(lo, guard_state, eos_id=eos_id, rest_ids=rest_ids)
+            lo = _apply_decode_guard_logits(
+                lo,
+                guard_state,
+                eos_id=eos_id,
+                rest_ids=rest_ids,
+                bar_rest_id=bar_rest_id,
+                sys_id=sys_id,
+                staff_id=staff_id,
+            )
 
         fsa_mask: Optional[torch.Tensor] = None
         if use_grammar and state is not None:
@@ -1345,7 +1376,7 @@ def generate_mtp_spec(
         has_sys_head
         or (
             decode_guard_cfg is not None
-            and decode_guard_cfg.suppress_early_eos
+            and decode_guard_cfg.needs_expected_sys_count
             and expected_sys_count is None
         )
     )
@@ -1362,8 +1393,11 @@ def generate_mtp_spec(
 
     guards: Optional[List[_dflags.DecodeGuardState]] = None
     rest_ids: Tuple[int, ...] = ()
+    bar_rest_id: Optional[int] = tok_to_id.get("bar-rest")
+    sys_id: Optional[int] = tok_to_id.get("<sys>")
+    staff_id: Optional[int] = tok_to_id.get("<staff>")
     if decode_guard_cfg is not None and decode_guard_cfg.active:
-        if decode_guard_cfg.suppress_early_eos:
+        if decode_guard_cfg.needs_expected_sys_count:
             exp_counts, from_sys_pred = _resolve_expected_sys_counts_with_source(
                 images, aux_enc, expected_sys_count
             )
@@ -1434,7 +1468,13 @@ def generate_mtp_spec(
                     picked_ug.append(pad_id)
                 else:
                     row_l = _apply_decode_guard_logits(
-                        step_logits[b], guards[b], eos_id=eos_id, rest_ids=rest_ids
+                        step_logits[b],
+                        guards[b],
+                        eos_id=eos_id,
+                        rest_ids=rest_ids,
+                        bar_rest_id=bar_rest_id,
+                        sys_id=sys_id,
+                        staff_id=staff_id,
                     )
                     picked_ug.append(int(torch.argmax(row_l).item()))
             return torch.tensor(picked_ug, dtype=torch.long, device=device)
@@ -1446,7 +1486,13 @@ def generate_mtp_spec(
             else:
                 row_l = (
                     _apply_decode_guard_logits(
-                        step_logits[b], guards[b], eos_id=eos_id, rest_ids=rest_ids
+                        step_logits[b],
+                        guards[b],
+                        eos_id=eos_id,
+                        rest_ids=rest_ids,
+                        bar_rest_id=bar_rest_id,
+                        sys_id=sys_id,
+                        staff_id=staff_id,
                     )
                     if guards is not None
                     else step_logits[b]
@@ -1802,7 +1848,7 @@ def generate_beam(
         has_sys_head
         or (
             decode_guard_cfg is not None
-            and decode_guard_cfg.suppress_early_eos
+            and decode_guard_cfg.needs_expected_sys_count
             and expected_sys_count is None
         )
     )
@@ -1819,7 +1865,7 @@ def generate_beam(
     device = images.device
     vocab_size = int(model.cfg.vocab_size)
     pad_id, bos_id, eos_id, _, tok_to_id, id_to_tok = _vocab_spec(vocab_size)
-    if decode_guard_cfg is not None and decode_guard_cfg.suppress_early_eos:
+    if decode_guard_cfg is not None and decode_guard_cfg.needs_expected_sys_count:
         exp_counts, from_sys_pred = _resolve_expected_sys_counts_with_source(
             images, aux_enc, expected_sys_count
         )
@@ -1830,6 +1876,9 @@ def generate_beam(
         if (decode_guard_cfg is not None and decode_guard_cfg.active)
         else ()
     )
+    bar_rest_id: Optional[int] = tok_to_id.get("bar-rest")
+    sys_id: Optional[int] = tok_to_id.get("<sys>")
+    staff_id: Optional[int] = tok_to_id.get("<staff>")
 
     if max_len <= 0:
         seq = torch.full((B, 1), bos_id, dtype=torch.long, device=device)
@@ -1910,7 +1959,13 @@ def generate_beam(
             if decode_guard_cfg is not None and decode_guard_cfg.active:
                 adj_rows = [
                     _apply_decode_guard_logits(
-                        step_logits[i], beam_guard, eos_id=eos_id, rest_ids=rest_ids
+                        step_logits[i],
+                        beam_guard,
+                        eos_id=eos_id,
+                        rest_ids=rest_ids,
+                        bar_rest_id=bar_rest_id,
+                        sys_id=sys_id,
+                        staff_id=staff_id,
                     )
                     for i, (_, _, _, beam_guard) in enumerate(active_beams)
                 ]
@@ -3523,6 +3578,24 @@ def build_arg_parser() -> argparse.ArgumentParser:
         type=float,
         default=10.0,
         help="Logit penalty subtracted from bar-rest/rest when --all-rest-gate triggers (default: 10.0)",
+    )
+    ap.add_argument(
+        "--max-sys-overrun",
+        type=int,
+        default=None,
+        help=(
+            "Opt-in runaway <sys> loop breaker: suppress <sys> once emitted systems >= "
+            "round(expected_sys_count) + N and favor <eos> at the next barline (default: None = off)."
+        ),
+    )
+    ap.add_argument(
+        "--max-staves-per-measure",
+        type=int,
+        default=None,
+        help=(
+            "Opt-in runaway <staff> loop breaker: suppress <staff> once current measure "
+            "reaches max(header_staves + 2, N) (default: None = off)."
+        ),
     )
     ap.add_argument(
         "--device",

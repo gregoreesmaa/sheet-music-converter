@@ -124,6 +124,8 @@ def build_args() -> argparse.Namespace:
     ap.add_argument("--all-rest-max-bars", type=int, default=3)
     ap.add_argument("--max-consec-rest-bars", type=int, default=4)
     ap.add_argument("--all-rest-penalty", type=float, default=10.0)
+    ap.add_argument("--max-sys-overrun", type=int, default=None)
+    ap.add_argument("--max-staves-per-measure", type=int, default=None)
     return ap.parse_args()
 
 
@@ -150,6 +152,8 @@ def main() -> int:
         all_rest_max_bars=int(args.all_rest_max_bars),
         max_consec_rest_bars=int(args.max_consec_rest_bars),
         all_rest_penalty=float(args.all_rest_penalty),
+        max_sys_overrun=args.max_sys_overrun,
+        max_staves_per_measure=args.max_staves_per_measure,
     )
     _, _, eos_id, _, _, _ = E._vocab_spec(int(cfg.vocab_size))
     manifest = json.loads(Path(args.manifest).read_text(encoding="utf-8"))

@@ -16,6 +16,13 @@ PITCH_STEPS = frozenset({"C", "D", "E", "F", "G", "A", "B"})
 SHORT_FRAC_DEFAULT = 0.5
 
 
+def is_barline_token(tok_str: Optional[str]) -> bool:
+    """Return True if ``tok_str`` is a barline token (``bar`` or ``bar-*`` excluding ``bar-rest``)."""
+    if not tok_str:
+        return False
+    return tok_str == "bar" or (tok_str.startswith("bar-") and tok_str != REST_BAR)
+
+
 @dataclass(frozen=True)
 class DecodeGuardConfig:
     """Opt-in decode-time guard configuration (all defaults OFF for bit-identical parity).
@@ -30,6 +37,12 @@ class DecodeGuardConfig:
       emitted >= ``all_rest_max_bars`` rest events with zero pitched notes, penalize
       ``bar-rest`` whenever ``consecutive_rest_bars >= max_consec_rest_bars`` (even
       after pitched notes), and drop pure all-rest hallucinated systems post-decode.
+    * ``max_sys_overrun``: when set (e.g. ``0`` or ``1``) and ``expected_sys_count``
+      is available, suppress ``<sys>`` once ``emitted_systems >= max(1, round(expected_sys_count)) + max_sys_overrun``
+      and favor ``<eos>`` at the next barline.
+    * ``max_staves_per_measure``: when set (e.g. ``8`` or ``12``), suppress ``<staff>``
+      once the current measure reaches ``max(header_staves + 2, max_staves_per_measure)``
+      so a single measure cannot explode into runaway ``<staff>`` loops.
     """
 
     suppress_early_eos: bool = False
@@ -42,14 +55,31 @@ class DecodeGuardConfig:
     max_consec_rest_bars: int = 4
     all_rest_penalty: float = 10.0
     all_rest_filter_min_bars: int = 2
+    max_sys_overrun: Optional[int] = None
+    sys_overrun_penalty: float = 20.0
+    sys_overrun_eos_boost: float = 4.0
+    max_staves_per_measure: Optional[int] = None
+    staff_overrun_penalty: float = 20.0
+
+    @property
+    def needs_expected_sys_count(self) -> bool:
+        return bool(
+            self.suppress_early_eos
+            or (self.max_sys_overrun is not None and int(self.max_sys_overrun) >= 0)
+        )
 
     @property
     def active(self) -> bool:
-        return bool(self.suppress_early_eos or self.all_rest_gate)
+        return bool(
+            self.suppress_early_eos
+            or self.all_rest_gate
+            or (self.max_sys_overrun is not None and int(self.max_sys_overrun) >= 0)
+            or (self.max_staves_per_measure is not None and int(self.max_staves_per_measure) > 0)
+        )
 
 
 class DecodeGuardState:
-    """Per-item stateful tracker for active early-EOS and all-rest decode guards."""
+    """Per-item stateful tracker for active early-EOS, all-rest, and runaway-loop decode guards."""
 
     def __init__(
         self,
@@ -70,8 +100,14 @@ class DecodeGuardState:
         self.sys_has_note: bool = False
         self.sys_rest_bars: int = 0
         self.consecutive_rest_bars: int = 0
+        self.last_tok_is_barline: bool = False
+        self.cur_measure_staves: int = 1
+        self.header_staves: int = 0
+        self.header_staves_locked: bool = False
         self.early_eos_suppressions: int = 0
         self.all_rest_suppressions: int = 0
+        self.sys_overrun_suppressions: int = 0
+        self.staff_overrun_suppressions: int = 0
 
     def copy(self) -> "DecodeGuardState":
         clone = DecodeGuardState(
@@ -85,8 +121,14 @@ class DecodeGuardState:
         clone.sys_has_note = self.sys_has_note
         clone.sys_rest_bars = self.sys_rest_bars
         clone.consecutive_rest_bars = self.consecutive_rest_bars
+        clone.last_tok_is_barline = self.last_tok_is_barline
+        clone.cur_measure_staves = self.cur_measure_staves
+        clone.header_staves = self.header_staves
+        clone.header_staves_locked = self.header_staves_locked
         clone.early_eos_suppressions = self.early_eos_suppressions
         clone.all_rest_suppressions = self.all_rest_suppressions
+        clone.sys_overrun_suppressions = self.sys_overrun_suppressions
+        clone.staff_overrun_suppressions = self.staff_overrun_suppressions
         return clone
 
     @property
@@ -145,16 +187,38 @@ class DecodeGuardState:
     def should_suppress_rest(self) -> bool:
         return self.should_suppress_all_rest_sys() or self.should_suppress_consec_rest_bar()
 
+    def should_suppress_sys(self) -> bool:
+        if self.cfg.max_sys_overrun is None or int(self.cfg.max_sys_overrun) < 0:
+            return False
+        if self.expected_sys_count is None or self.expected_sys_count <= 0.0:
+            return False
+        cap_sys = max(1, int(round(self.expected_sys_count))) + int(self.cfg.max_sys_overrun)
+        return self.emitted_systems >= cap_sys
+
+    def effective_max_staves_per_measure(self) -> Optional[int]:
+        if self.cfg.max_staves_per_measure is None or int(self.cfg.max_staves_per_measure) <= 0:
+            return None
+        return max(self.header_staves + 2, int(self.cfg.max_staves_per_measure))
+
+    def should_suppress_staff(self) -> bool:
+        cap = self.effective_max_staves_per_measure()
+        if cap is None:
+            return False
+        return self.cur_measure_staves >= cap
+
     def logit_penalties(
         self,
         *,
         eos_id: int,
         rest_ids: Sequence[int] = (),
         bar_rest_id: Optional[int] = None,
+        sys_id: Optional[int] = None,
+        staff_id: Optional[int] = None,
     ) -> Dict[int, float]:
-        """Return ``{token_id: positive_penalty}`` to subtract from step logits."""
+        """Return ``{token_id: penalty}`` to subtract from step logits (negative boosts)."""
         penalties: Dict[int, float] = {}
-        if self.should_suppress_eos() and self.cfg.eos_penalty > 0.0:
+        suppress_eos = self.should_suppress_eos()
+        if suppress_eos and self.cfg.eos_penalty > 0.0:
             penalties[int(eos_id)] = float(self.cfg.eos_penalty)
             self.early_eos_suppressions += 1
         if self.cfg.all_rest_penalty > 0.0:
@@ -172,28 +236,64 @@ class DecodeGuardState:
                 if target_id is not None:
                     penalties[target_id] = float(self.cfg.all_rest_penalty)
                     self.all_rest_suppressions += 1
+        if self.should_suppress_sys():
+            if sys_id is not None and self.cfg.sys_overrun_penalty > 0.0:
+                penalties[int(sys_id)] = float(self.cfg.sys_overrun_penalty)
+                self.sys_overrun_suppressions += 1
+            if (
+                self.last_tok_is_barline
+                and self.cfg.sys_overrun_eos_boost > 0.0
+                and not suppress_eos
+            ):
+                penalties[int(eos_id)] = penalties.get(int(eos_id), 0.0) - float(
+                    self.cfg.sys_overrun_eos_boost
+                )
+        if self.should_suppress_staff():
+            if staff_id is not None and self.cfg.staff_overrun_penalty > 0.0:
+                penalties[int(staff_id)] = float(self.cfg.staff_overrun_penalty)
+                self.staff_overrun_suppressions += 1
         return penalties
 
     def update(self, tok_str: Optional[str]) -> None:
         """Advance state after committing one decoded token string."""
         self.n_tokens += 1
         if not tok_str:
+            self.last_tok_is_barline = False
             return
         if tok_str == "<sys>":
             self.n_sys_sep += 1
             self.sys_has_note = False
             self.sys_rest_bars = 0
             self.consecutive_rest_bars = 0
+            if not self.header_staves_locked and self.cur_measure_staves > 0:
+                self.header_staves = self.cur_measure_staves
+                self.header_staves_locked = True
+            self.cur_measure_staves = 1
+            self.last_tok_is_barline = False
+        elif tok_str == "<staff>":
+            self.cur_measure_staves += 1
+            self.last_tok_is_barline = False
+        elif is_barline_token(tok_str):
+            if not self.header_staves_locked and self.cur_measure_staves > 0:
+                self.header_staves = self.cur_measure_staves
+                self.header_staves_locked = True
+            self.cur_measure_staves = 1
+            self.last_tok_is_barline = True
         elif tok_str in PITCH_STEPS:
             self.sys_has_note = True
             self.consecutive_rest_bars = 0
+            self.last_tok_is_barline = False
         elif tok_str == REST_BAR:
             self.consecutive_rest_bars += 1
             if not self.sys_has_note:
                 self.sys_rest_bars += 1
+            self.last_tok_is_barline = False
         elif tok_str in REST_TOKENS:
             if not self.sys_has_note:
                 self.sys_rest_bars += 1
+            self.last_tok_is_barline = False
+        else:
+            self.last_tok_is_barline = False
 
 
 def is_pure_all_rest_system(

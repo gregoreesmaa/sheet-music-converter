@@ -233,3 +233,187 @@ def test_eval_suite31_decode_guard_cli_defaults_and_sys_count_pred():
     preds = E._extract_sys_count_pred({"sys_count_pred": torch.tensor([3.25])}, batch_size=1)
     assert preds == [3.25]
     assert E._extract_sys_count_pred({"sys_count_pred": None}, batch_size=1) is None
+
+
+def test_runaway_loop_breakers_default_off_bit_identical():
+    import eval_uni_suite31 as E
+    import torch
+
+    cfg = DF.DecodeGuardConfig()
+    assert cfg.max_sys_overrun is None
+    assert cfg.max_staves_per_measure is None
+    assert not cfg.active
+    assert not cfg.needs_expected_sys_count
+
+    st = DF.DecodeGuardState(cfg, expected_sys_count=2.09, expected_from_sys_count_pred=True)
+    for _ in range(5):
+        for _ in range(30):
+            st.update("<staff>")
+        st.update("bar")
+        st.update("<sys>")
+    st.update("bar")
+    assert not st.should_suppress_sys()
+    assert not st.should_suppress_staff()
+    assert st.logit_penalties(eos_id=2, sys_id=181, staff_id=99) == {}
+
+    logits = torch.tensor([0.1, 0.2, 0.3, 0.4, 0.5])
+    out = E._apply_decode_guard_logits(logits, st, eos_id=2, rest_ids=(), sys_id=3, staff_id=4)
+    assert torch.equal(out, logits)
+
+
+def test_max_sys_overrun_prevents_aloha_oe_sys_loop():
+    import eval_uni_suite31 as E
+    import torch
+
+    # aloha-oe: sys_count_pred=2.09, model tries to emit 3-4 systems.
+    cfg = DF.DecodeGuardConfig(max_sys_overrun=0)
+    assert cfg.active and cfg.needs_expected_sys_count
+    st = DF.DecodeGuardState(cfg, expected_sys_count=2.09, expected_from_sys_count_pred=True)
+
+    # System 1 (emitted_systems=1 < round(2.09)+0=2): <sys> allowed, no <eos> boost
+    st.update("C")
+    st.update("bar")
+    assert st.emitted_systems == 1
+    assert st.should_suppress_sys() is False
+    assert st.logit_penalties(eos_id=2, sys_id=181) == {}
+
+    # Enter system 2 (emitted_systems=2 >= 2): suppress <sys>, wait for barline to boost <eos>
+    st.update("<sys>")
+    st.update("C")
+    assert st.emitted_systems == 2
+    assert st.should_suppress_sys() is True
+    pens_mid = st.logit_penalties(eos_id=2, sys_id=181)
+    assert pens_mid == {181: cfg.sys_overrun_penalty}
+
+    # At barline in system 2: suppress <sys> AND favor <eos>
+    st.update("bar")
+    pens_bar = st.logit_penalties(eos_id=2, sys_id=181)
+    assert pens_bar[181] == cfg.sys_overrun_penalty
+    assert pens_bar[2] == -cfg.sys_overrun_eos_boost
+
+    logits = torch.zeros(200)
+    adj = E._apply_decode_guard_logits(logits, st, eos_id=2, rest_ids=(), sys_id=181)
+    assert float(adj[181].item()) == -cfg.sys_overrun_penalty
+    assert float(adj[2].item()) == cfg.sys_overrun_eos_boost
+
+    # bar-rest is NOT a barline, so it must not trigger the barline <eos> boost
+    st.update("bar-rest")
+    assert st.last_tok_is_barline is False
+    assert 2 not in st.logit_penalties(eos_id=2, sys_id=181)
+
+    # copy() preserves barline & overrun state for beam search
+    st.update("bar-final")
+    st_copy = st.copy()
+    assert st_copy.last_tok_is_barline is True
+    assert st_copy.should_suppress_sys() is True
+
+    # max_sys_overrun=1 allows 3 systems before capping
+    st_allow1 = DF.DecodeGuardState(
+        DF.DecodeGuardConfig(max_sys_overrun=1), expected_sys_count=2.09
+    )
+    st_allow1.update("C")
+    st_allow1.update("<sys>")
+    assert st_allow1.emitted_systems == 2
+    assert st_allow1.should_suppress_sys() is False
+    st_allow1.update("<sys>")
+    assert st_allow1.emitted_systems == 3
+    assert st_allow1.should_suppress_sys() is True
+
+
+def test_max_staves_per_measure_prevents_aloha_oe_staff_explosion():
+    # aloha-oe: 7 staves in bar 1, then explodes to 29 parts / 185 <staff> tokens.
+    cfg = DF.DecodeGuardConfig(max_staves_per_measure=8)
+    assert cfg.active and not cfg.needs_expected_sys_count
+    st = DF.DecodeGuardState(cfg)
+
+    # Bar 1: 7 legitimate staves (6 <staff> separators) pass untouched
+    for _ in range(6):
+        st.update("C")
+        assert st.should_suppress_staff() is False
+        st.update("<staff>")
+    assert st.cur_measure_staves == 7
+    assert st.should_suppress_staff() is False
+    st.update("bar")
+    assert st.header_staves == 7
+    assert st.header_staves_locked is True
+    assert st.cur_measure_staves == 1
+    assert st.effective_max_staves_per_measure() == 9  # max(7 + 2, 8)
+
+    # Bar 2: runaway <staff> loop is capped at 9 staves (8 <staff> tokens)
+    for _ in range(8):
+        assert st.should_suppress_staff() is False
+        st.update("<staff>")
+    assert st.cur_measure_staves == 9
+    assert st.should_suppress_staff() is True
+    assert st.logit_penalties(eos_id=2, staff_id=77) == {77: cfg.staff_overrun_penalty}
+
+    # Next barline or <sys> resets cur_measure_staves back to 1
+    st.update("bar")
+    assert st.cur_measure_staves == 1
+    assert st.should_suppress_staff() is False
+
+    # Even if bar 1 itself explodes without a barline, cap still fires at max(2, N)
+    st_bar1 = DF.DecodeGuardState(DF.DecodeGuardConfig(max_staves_per_measure=10))
+    for _ in range(9):
+        assert st_bar1.should_suppress_staff() is False
+        st_bar1.update("<staff>")
+    assert st_bar1.cur_measure_staves == 10
+    assert st_bar1.should_suppress_staff() is True
+
+
+def test_cli_wiring_runaway_loop_breakers_suite31_and_northstar(monkeypatch):
+    import eval_uni_northstar_infer as nsi
+    import eval_uni_suite31 as E
+
+    ap = E.build_arg_parser()
+    args_off = ap.parse_args(["--ckpt", "dummy.pt"])
+    assert args_off.max_sys_overrun is None
+    assert args_off.max_staves_per_measure is None
+    assert E._build_decode_guard_cfg(args_off) is None
+
+    args_on = ap.parse_args(
+        ["--ckpt", "dummy.pt", "--max-sys-overrun", "0", "--max-staves-per-measure", "10"]
+    )
+    cfg = E._build_decode_guard_cfg(args_on)
+    assert cfg is not None
+    assert cfg.max_sys_overrun == 0
+    assert cfg.max_staves_per_measure == 10
+    assert cfg.active and cfg.needs_expected_sys_count
+
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "eval_uni_northstar_infer.py",
+            "--ckpt",
+            "dummy.pt",
+            "--manifest",
+            "m.json",
+            "--pred-dir",
+            "out",
+        ],
+    )
+    ns_off = nsi.build_args()
+    assert ns_off.max_sys_overrun is None
+    assert ns_off.max_staves_per_measure is None
+
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "eval_uni_northstar_infer.py",
+            "--ckpt",
+            "dummy.pt",
+            "--manifest",
+            "m.json",
+            "--pred-dir",
+            "out",
+            "--max-sys-overrun",
+            "1",
+            "--max-staves-per-measure",
+            "12",
+        ],
+    )
+    ns_on = nsi.build_args()
+    assert ns_on.max_sys_overrun == 1
+    assert ns_on.max_staves_per_measure == 12
