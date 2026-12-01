@@ -22,11 +22,14 @@ Invariants enforced:
 from __future__ import annotations
 
 import argparse
-from concurrent.futures import ProcessPoolExecutor, as_completed
+from concurrent.futures import ProcessPoolExecutor, TimeoutError as FuturesTimeoutError, as_completed
+from concurrent.futures.process import BrokenProcessPool
 from datetime import datetime, timezone
+import gc
 import glob
 import hashlib
 import json
+import multiprocessing
 import os
 from pathlib import Path
 import random
@@ -39,6 +42,11 @@ import traceback
 from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
 
 os.environ.setdefault("CUDA_VISIBLE_DEVICES", "")
+os.environ.setdefault("OMP_NUM_THREADS", "1")
+os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")
+os.environ.setdefault("MKL_NUM_THREADS", "1")
+os.environ.setdefault("NUMEXPR_NUM_THREADS", "1")
+os.environ.setdefault("VECLIB_MAXIMUM_THREADS", "1")
 
 EXP_ID = "2026-12-01T08-10-exp-d2-hwsim-failure-clusters"
 HF_REPO_ID = "gregoreesmaa/sheet-music-converter-omr"
@@ -119,6 +127,26 @@ def _utc_now() -> str:
 
 def _log(msg: str) -> None:
     print(f"[{_utc_now()}] [EXP-D2] {msg}", flush=True)
+
+
+def _sys_health_str(work_root: Path) -> str:
+    parts: List[str] = []
+    try:
+        du = shutil.disk_usage(work_root)
+        parts.append(f"disk_free={du.free / (1024**3):.1f}GB")
+    except OSError:
+        pass
+    try:
+        meminfo = Path("/proc/meminfo")
+        if meminfo.exists():
+            for line in meminfo.read_text(encoding="utf-8").splitlines():
+                if line.startswith("MemAvailable:"):
+                    kb = int(line.split()[1])
+                    parts.append(f"mem_avail={kb / (1024**2):.1f}GB")
+                    break
+    except OSError:
+        pass
+    return " ".join(parts)
 
 
 def _run_cmd(
@@ -259,7 +287,10 @@ def _download_and_unpack_pool(work_root: Path, hf_token: str) -> Path:
     )
     _log(f"Unpacking {tar_path} ({tar_path.stat().st_size / (1024*1024):.1f} MB)...")
     with tarfile.open(tar_path, "r:gz") as tf:
-        tf.extractall(pool_dir)
+        try:
+            tf.extractall(pool_dir, filter="data")
+        except TypeError:
+            tf.extractall(pool_dir)
     # Immediately remove tar to preserve Kaggle 20 GB disk budget
     try:
         tar_path.unlink()
@@ -471,6 +502,11 @@ def _sample_cluster_params(cluster: str, seed: int) -> Dict[str, Any]:
 
 def _init_worker(repo_root_s: str, hwsim_root_s: str, aser_bin_s: str, vocab_path_s: str) -> None:
     os.environ["CUDA_VISIBLE_DEVICES"] = ""
+    os.environ["OMP_NUM_THREADS"] = "1"
+    os.environ["OPENBLAS_NUM_THREADS"] = "1"
+    os.environ["MKL_NUM_THREADS"] = "1"
+    os.environ["NUMEXPR_NUM_THREADS"] = "1"
+    os.environ["VECLIB_MAXIMUM_THREADS"] = "1"
     repo_root = Path(repo_root_s)
     hwsim_src = Path(hwsim_root_s) / "src"
     mvd_dir = repo_root / "tmp-train" / "mvd"
@@ -522,12 +558,15 @@ def _render_job_worker(job: Dict[str, Any]) -> Dict[str, Any]:
         cfg = _sample_cluster_params(cluster, int(job["seed"]))
         score_p = Path(job["score_path"])
         parsed = parse_score(score_p)
-        if not parsed.parts or parsed.num_measures < 2:
+        n_parts = len(parsed.parts)
+        n_measures = int(parsed.num_measures)
+        del parsed
+        if n_parts == 0 or n_measures < 2:
             return {"ok": False, "stem": stem, "cluster": cluster, "error": "empty_or_too_short"}
-        if len(parsed.parts) < int(cfg["min_parts"]):
-            return {"ok": False, "stem": stem, "cluster": cluster, "error": f"too_few_parts:{len(parsed.parts)}"}
-        if len(parsed.parts) > int(cfg["max_parts"]):
-            return {"ok": False, "stem": stem, "cluster": cluster, "error": f"too_many_parts:{len(parsed.parts)}"}
+        if n_parts < int(cfg["min_parts"]):
+            return {"ok": False, "stem": stem, "cluster": cluster, "error": f"too_few_parts:{n_parts}"}
+        if n_parts > int(cfg["max_parts"]):
+            return {"ok": False, "stem": stem, "cluster": cluster, "error": f"too_many_parts:{n_parts}"}
 
         sampler = ScribeSampler(**cfg["sampler_kwargs"])
         style, rseed = sampler.sample(stem, int(job.get("variant_idx", 0)))
@@ -594,7 +633,7 @@ def _render_job_worker(job: Dict[str, Any]) -> Dict[str, Any]:
             "bekerns_rel": bek_rel_paths,
             "n_systems": len(nonblank),
             "n_staves": sum(len(s["staves"]) for s in nonblank),
-            "n_parts": len(parsed.parts),
+            "n_parts": n_parts,
             "n_tokens": n_tokens,
             "width": int(gt["page_w"]),
             "height": int(gt["page_h"]),
@@ -610,6 +649,7 @@ def _render_job_worker(job: Dict[str, Any]) -> Dict[str, Any]:
         return {"ok": False, "stem": stem, "cluster": cluster, "error": f"exc:{type(exc).__name__}:{str(exc)[:100]}"}
     finally:
         shutil.rmtree(work_dir, ignore_errors=True)
+        gc.collect()
 
 
 def _pack_and_upload_shard(
@@ -710,7 +750,10 @@ def main() -> None:
     base_per = total_target // len(CLUSTERS)
     rem = total_target % len(CLUSTERS)
     target_per_cluster = {c: base_per + (1 if i < rem else 0) for i, c in enumerate(CLUSTERS)}
-    _log(f"Target pages={total_target}, per_cluster={target_per_cluster}, workers={args.workers}")
+    _log(
+        f"Target pages={total_target}, per_cluster={target_per_cluster}, "
+        f"workers={args.workers}, {_sys_health_str(args.work_root)}"
+    )
 
     candidate_jobs = _build_cluster_jobs(pool_dir, target_per_cluster, seed=args.seed)
     _log(f"Prepared {len(candidate_jobs)} candidate jobs across {len(CLUSTERS)} clusters")
@@ -726,12 +769,16 @@ def main() -> None:
     shard_infos: List[Dict[str, Any]] = []
     shard_idx = 0
     stem_counter = 0
+    last_logged_ok = 0
+    pool_restarts = 0
+    max_pool_restarts = 25
 
     deadline = t0 + args.max_minutes * 60.0
     job_iter = iter(candidate_jobs)
+    jobs_exhausted = False
 
     def _next_needed_job() -> Optional[Dict[str, Any]]:
-        nonlocal stem_counter
+        nonlocal stem_counter, jobs_exhausted
         for j in job_iter:
             c = j["cluster"]
             if counts_ok[c] < target_per_cluster[c]:
@@ -740,95 +787,138 @@ def main() -> None:
                 j_copy["stem"] = f"expd2_{c[:6]}_{stem_counter:06d}"
                 j_copy["stage_dir"] = str(stage_dir)
                 return j_copy
+        jobs_exhausted = True
         return None
 
     def _all_done() -> bool:
         return all(counts_ok[c] >= target_per_cluster[c] for c in CLUSTERS)
 
+    def _make_pool() -> ProcessPoolExecutor:
+        mp_ctx = multiprocessing.get_context("spawn")
+        kw: Dict[str, Any] = {
+            "max_workers": args.workers,
+            "mp_context": mp_ctx,
+            "initializer": _init_worker,
+            "initargs": (str(repo_root), str(hwsim_root), str(aser_bin), str(vocab_path)),
+        }
+        if sys.version_info >= (3, 11):
+            kw["max_tasks_per_child"] = 25
+        return ProcessPoolExecutor(**kw)
+
     max_inflight = max(2, args.workers * 2)
-    with ProcessPoolExecutor(
-        max_workers=args.workers,
-        initializer=_init_worker,
-        initargs=(str(repo_root), str(hwsim_root), str(aser_bin), str(vocab_path)),
-    ) as pool:
-        inflight: Dict[Any, Dict[str, Any]] = {}
-        while len(inflight) < max_inflight:
-            j = _next_needed_job()
-            if j is None:
-                break
-            inflight[pool.submit(_render_job_worker, j)] = j
+    try:
+        while not _all_done() and not jobs_exhausted and time.time() < deadline:
+            pool = _make_pool()
+            inflight: Dict[Any, Dict[str, Any]] = {}
+            pool_broken = False
+            try:
+                while len(inflight) < max_inflight:
+                    j = _next_needed_job()
+                    if j is None:
+                        break
+                    inflight[pool.submit(_render_job_worker, j)] = j
 
-        while inflight:
-            done_futs = []
-            for fut in as_completed(list(inflight.keys())):
-                done_futs.append(fut)
-                break
-            for fut in done_futs:
-                inflight.pop(fut, None)
-                try:
-                    res = fut.result(timeout=180)
-                except Exception as exc:
-                    res = {"ok": False, "error": f"future_exc:{type(exc).__name__}"}
-
-                if res.get("ok"):
-                    c = res["cluster"]
-                    if counts_ok[c] < target_per_cluster[c]:
-                        counts_ok[c] += 1
-                        shard_buffer.append(res)
-                        if len(shard_buffer) >= args.shard_size:
-                            sname, sz_mb = _pack_and_upload_shard(
-                                shard_idx, shard_buffer, stage_dir, tar_dir, hf_api, args.no_upload
-                            )
-                            for rec in shard_buffer:
-                                rec["shard"] = sname
-                                all_manifest_rows.append(rec)
-                            shard_infos.append({"shard": sname, "pages": len(shard_buffer), "size_mb": sz_mb})
-                            shard_buffer = []
-                            shard_idx += 1
-                    else:
-                        # Extra page beyond cluster target; clean up staged files
+                while inflight:
+                    done_futs = []
+                    for fut in as_completed(list(inflight.keys())):
+                        done_futs.append(fut)
+                        break
+                    for fut in done_futs:
+                        job_meta = inflight.pop(fut, None)
                         try:
-                            (stage_dir / res["image_rel"]).unlink()
-                        except OSError:
-                            pass
-                        for brel in res.get("bekerns_rel", []):
-                            try:
-                                (stage_dir / brel).unlink()
-                            except OSError:
-                                pass
-                else:
-                    err = str(res.get("error", "unknown")).split(":")[0]
-                    error_counts[err] = error_counts.get(err, 0) + 1
+                            res = fut.result(timeout=240)
+                        except BrokenProcessPool as exc:
+                            if job_meta is not None:
+                                inflight[fut] = job_meta
+                            raise exc
+                        except FuturesTimeoutError:
+                            res = {"ok": False, "error": "future_timeout"}
+                        except Exception as exc:
+                            res = {"ok": False, "error": f"future_exc:{type(exc).__name__}"}
 
-                tot_ok = sum(counts_ok.values())
-                if tot_ok > 0 and (tot_ok % 100 == 0 or tot_ok <= 5):
-                    elapsed = time.time() - t0
-                    rate = tot_ok / max(1.0, elapsed) * 60.0
-                    _log(
-                        f"Progress: {tot_ok}/{total_target} ({rate:.1f} pages/min) "
-                        f"clusters={counts_ok} errs={dict(sorted(error_counts.items())[:5])}"
-                    )
+                        if res.get("ok"):
+                            c = res["cluster"]
+                            if counts_ok[c] < target_per_cluster[c]:
+                                counts_ok[c] += 1
+                                shard_buffer.append(res)
+                                if len(shard_buffer) >= args.shard_size:
+                                    sname, sz_mb = _pack_and_upload_shard(
+                                        shard_idx, shard_buffer, stage_dir, tar_dir, hf_api, args.no_upload
+                                    )
+                                    for rec in shard_buffer:
+                                        rec["shard"] = sname
+                                        all_manifest_rows.append(rec)
+                                    shard_infos.append({"shard": sname, "pages": len(shard_buffer), "size_mb": sz_mb})
+                                    shard_buffer = []
+                                    shard_idx += 1
+                            else:
+                                # Extra page beyond cluster target; clean up staged files
+                                try:
+                                    (stage_dir / res["image_rel"]).unlink()
+                                except OSError:
+                                    pass
+                                for brel in res.get("bekerns_rel", []):
+                                    try:
+                                        (stage_dir / brel).unlink()
+                                    except OSError:
+                                        pass
+                        else:
+                            err = str(res.get("error", "unknown")).split(":")[0]
+                            error_counts[err] = error_counts.get(err, 0) + 1
 
-                if not _all_done() and time.time() < deadline:
-                    nxt = _next_needed_job()
-                    if nxt is not None:
-                        inflight[pool.submit(_render_job_worker, nxt)] = nxt
-                elif _all_done() or time.time() >= deadline:
-                    for pending_f in list(inflight.keys()):
-                        pending_f.cancel()
-                    inflight.clear()
+                        tot_ok = sum(counts_ok.values())
+                        if tot_ok > last_logged_ok and (tot_ok % 100 == 0 or tot_ok <= 5):
+                            last_logged_ok = tot_ok
+                            elapsed = time.time() - t0
+                            rate = tot_ok / max(1.0, elapsed) * 60.0
+                            _log(
+                                f"Progress: {tot_ok}/{total_target} ({rate:.1f} pages/min) "
+                                f"clusters={counts_ok} errs={dict(sorted(error_counts.items())[:5])} "
+                                f"{_sys_health_str(args.work_root)}"
+                            )
+
+                        if not _all_done() and time.time() < deadline:
+                            nxt = _next_needed_job()
+                            if nxt is not None:
+                                inflight[pool.submit(_render_job_worker, nxt)] = nxt
+                        elif _all_done() or time.time() >= deadline:
+                            for pending_f in list(inflight.keys()):
+                                pending_f.cancel()
+                            inflight.clear()
+                            break
+            except BrokenProcessPool as exc:
+                pool_broken = True
+                pool_restarts += 1
+                error_counts["broken_pool"] = error_counts.get("broken_pool", 0) + 1
+                active = [
+                    f"{j.get('stem')}:{j.get('pool')}/{j.get('slug')}"
+                    for j in list(inflight.values())[:8]
+                ]
+                _log(
+                    f"WARNING: BrokenProcessPool #{pool_restarts}/{max_pool_restarts} ({exc}); "
+                    f"skipping {len(inflight)} inflight jobs={active}; {_sys_health_str(args.work_root)}"
+                )
+                shutil.rmtree(stage_dir / "tmp", ignore_errors=True)
+                gc.collect()
+                if pool_restarts >= max_pool_restarts:
+                    _log("ERROR: Reached max_pool_restarts; flushing partial results.")
                     break
-
-    # Flush final partial shard
-    if shard_buffer:
-        sname, sz_mb = _pack_and_upload_shard(
-            shard_idx, shard_buffer, stage_dir, tar_dir, hf_api, args.no_upload
-        )
-        for rec in shard_buffer:
-            rec["shard"] = sname
-            all_manifest_rows.append(rec)
-        shard_infos.append({"shard": sname, "pages": len(shard_buffer), "size_mb": sz_mb})
-        shard_buffer = []
+            finally:
+                try:
+                    pool.shutdown(wait=not pool_broken, cancel_futures=True)
+                except Exception:
+                    pass
+    finally:
+        # Flush final partial shard even if interrupted/restarts exhausted
+        if shard_buffer:
+            sname, sz_mb = _pack_and_upload_shard(
+                shard_idx, shard_buffer, stage_dir, tar_dir, hf_api, args.no_upload
+            )
+            for rec in shard_buffer:
+                rec["shard"] = sname
+                all_manifest_rows.append(rec)
+            shard_infos.append({"shard": sname, "pages": len(shard_buffer), "size_mb": sz_mb})
+            shard_buffer = []
 
     manifest_path = args.work_root / "manifest_exp_d2.jsonl"
     with manifest_path.open("w", encoding="utf-8") as mf:
@@ -846,6 +936,7 @@ def main() -> None:
         "counts_by_cluster": counts_ok,
         "shards": shard_infos,
         "error_counts": error_counts,
+        "pool_restarts": pool_restarts,
         "hf_prefix": HF_OUT_PREFIX,
     }
     summary_path = args.work_root / "summary_exp_d2.json"
