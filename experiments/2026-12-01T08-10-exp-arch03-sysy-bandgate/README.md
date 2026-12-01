@@ -1,7 +1,7 @@
 # `2026-12-01T08-10-exp-arch03-sysy-bandgate` — Reactivate `SysYHead` + `StaffSegHead` + Zero-Init `CrossAttnBandGate` (`EXP-ARCH-03`)
 
 - **Experiment ID:** `2026-12-01T08-10-exp-arch03-sysy-bandgate` (`EXP-ARCH-03`, Wave 21)
-- **Status:** `QUEUED`
+- **Status:** `COMPLETED -> PROMOTE` (see [OUTCOME.md](OUTCOME.md))
 - **Priority:** `P1`
 - **Primary Platform:** **Modal A100** (or Local RTX 4080 SUPER `--no-cudnn`, `VRAM <= 13.8 GB`)
 - **Baseline:** `iter16b_s2` `4k` EMA (`HW 0.2765 / 0.2538`, faint-sepia 3-piece mean `0.090`, `TokLCS 0.353`, `NS 34.42`, `HWM 25.01`)
