@@ -81,11 +81,11 @@ For each item, record: **Root Cause → Affected Metric(s) → Exact Bucket `(A/
 
 ## Step 4 — Verify, Commit & Feed Into Next Iteration
 
-1. **Implement fixes in parallel non-overlapping CPU subagents** respecting bucket boundaries (separate repo commits if upstream fixes belong in `omr-northstar` or `mscz-rs`).
+1. **Act immediately on ALL ready findings — never park ready fixes:** The moment the 6 scout reports return, immediately fan out **every** ready, non-overlapping fix across Buckets A/B/C/D in parallel CPU subagents without waiting for user prompting (respecting bucket/repo boundaries; defer only items genuinely blocked on a future GPU run).
 2. **Unit-test every fix on CPU** before touching the GPU:
    - Run relevant unit suites (`test_uni_omr.py`, `test_uni_decode.py`, `bekern2musicxml` round-trip tests, `omr-northstar` / `cer.py` tests).
    - Re-score affected NorthStar pieces on CPU (or verify `Oracle GT == 1.0` for Bucket D harness fixes) to prove the fix works without regressions.
    - Verify `0` eval overlap for any new training data added under Bucket A.
 3. **Update ledgers (`progress.md`, `todo.md`, and `experiments/<exp_id>/OUTCOME.md` if run as an experiment)** with the full Step 1 NorthStar ledger and Step 3 categorized root-cause summary.
-4. **Commit & push** using `Gregor Eesmaa <6941817+gregoreesmaa@users.noreply.github.com>`.
+4. **Commit & push immediately after every verified change** using `Gregor Eesmaa <6941817+gregoreesmaa@users.noreply.github.com>` (in `sheet-music-converter` and every touched companion repo).
 5. **Feed directly into the next iteration:** wire Bucket A/C wins into the next UniOMR training/eval run and Bucket B/D wins into the next `omr-northstar` / `bekern2musicxml` update (and note that when `suite31_hw` runs alongside OMR-NorthStar, run `learn-from-suite31` in tandem so both benchmarks stay synchronized).

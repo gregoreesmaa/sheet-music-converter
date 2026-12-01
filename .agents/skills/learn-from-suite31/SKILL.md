@@ -96,6 +96,6 @@ Spawn additional read-only 3-scout panels whenever the eyeball reports expose a 
 ## Step 4 — Synthesize Ranked Action Plan, Implement, Commit & Push
 
 1. **Synthesize all scout reports into one ranked root-cause table** (Bugs → Router/Arch → Data/Aug → Grammar/Decode → Vocab), citing exact measured numbers and expected `Note F1` gain.
-2. **Proceed autonomously** (do not pause for routine confirmation unless hitting a genuinely irreversible or ambiguous fork).
+2. **Proceed autonomously — act on ALL ready findings immediately:** Do **not** park ready CPU/code/data/preprocess/exporter fixes waiting for the user to ask. The moment scout reports return, immediately fan out **every** ready, non-overlapping fix in parallel (deferring only items with genuine hard dependencies on a future training run).
 3. **Implement fixes in parallel non-overlapping CPU subagents** with mandatory unit tests (`test_uni_omr.py`, `test_uni_decode.py`, `bekern-decode` round-trip, `0` eval overlap, and a 5-second GPU VRAM/speed preflight).
-4. **Update `progress.md` / `todo.md`, commit, and push** (using `Gregor Eesmaa <6941817+gregoreesmaa@users.noreply.github.com>`) **before** launching the next GPU training run.
+4. **Update `progress.md` / `todo.md`, commit, and push immediately after every verified change** (using `Gregor Eesmaa <6941817+gregoreesmaa@users.noreply.github.com>`) in the main repo and any touched companion repo **before** launching the next GPU training run.
