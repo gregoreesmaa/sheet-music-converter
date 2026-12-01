@@ -3092,15 +3092,18 @@
     "gpu": "CPU",
     "est_minutes": 180,
     "est_cu": 0.0,
-    "script": "experiments/2026-12-01T08-10-exp-d2-hwsim-failure-clusters/PLAN.md",
+    "script": "experiments/2026-12-01T08-10-exp-d2-hwsim-failure-clusters/kaggle_kernel/run_exp_d2.py",
     "readme": "experiments/2026-12-01T08-10-exp-d2-hwsim-failure-clusters/README.md",
     "plan": "experiments/2026-12-01T08-10-exp-d2-hwsim-failure-clusters/PLAN.md",
     "hf_eval_target": "evals/2026-12-01T08-10-exp-d2-hwsim-failure-clusters.json",
     "hf_run_target": "runs/2026-12-01T08-10-exp-d2-hwsim-failure-clusters.json",
-    "status": "QUEUED",
+    "kaggle_kernel": "gregoreesmaa/omr-exp-d2-hwsim-v098",
+    "status": "RUNNING",
+    "started_at": "2026-12-01T08:30:58Z",
     "depends_on": [],
     "datasets": [
-      "datasets/hwsim_v095_failure_clusters_4500.tar"
+      "datasets/iter17a/exp_d2_source_scores_pool.tar.gz",
+      "datasets/iter17a/exp_d2_hwsim_v098/"
     ],
     "note": "Wave 21 P0 targeted synthetic HW curriculum on Kaggle CPU or Local CPU (3 slices: 1500 sparse 3-4st + 1000 mixed-key + 2000 hairline sepia/bordered SQs), followed by 4k A/B. Gate: faint-sepia >= 0.16, berceuse 3/3 & lindaraja 4/4, >= +2.5 pp HW F1."
   },
@@ -3120,7 +3123,9 @@
     "hf_eval_target": "evals/exp_inf03_mbr_step008000.json",
     "hf_run_target": "runs/2026-12-01T08-10-exp-inf03-multicontrast-mbr.json",
     "kaggle_kernel": "gregoreesmaa/omr-exp-inf03-mbr",
-    "status": "RUNNING",
+    "status": "DONE",
+    "verdict": "DISCARD",
+    "completed_at": "2026-12-01T08:25:00Z",
     "started_at": "2026-12-01T06:21:00Z",
     "depends_on": [],
     "datasets": [

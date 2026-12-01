@@ -1,7 +1,7 @@
 # `2026-12-01T08-10-exp-inf03-multicontrast-mbr` — Confidence-Gated Multi-Contrast × Multi-Scale Structural-MBR Reranking (`EXP-INF-03`)
 
 - **Experiment ID:** `2026-12-01T08-10-exp-inf03-multicontrast-mbr` (`EXP-INF-03`, Wave 21)
-- **Status:** `QUEUED`
+- **Status:** `DONE` (`DISCARD` — see [OUTCOME.md](OUTCOME.md))
 - **Priority:** `P1`
 - **Primary Platform:** **Kaggle `2× T4` (FP16 ONLY — NEVER `--bf16`!)** (`30.00h/wk` quota verified ACTIVE via `omr-dec1-gpu-probe`) or Local RTX 4080 SUPER
 - **Baseline:** `iter16b_s2` `4k` EMA + `EXP-INF-01` Bucket C inference stack (`suite31_hw` + NorthStar v0.2)
