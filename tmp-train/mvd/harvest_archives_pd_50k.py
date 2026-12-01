@@ -382,7 +382,7 @@ def check_music_page_sanity(pil_img: Image.Image) -> Tuple[bool, int, int, str]:
     # Adaptive local background subtraction (handles sepia iron-gall & yellowing)
     bg = cv2.GaussianBlur(roi, (0, 0), sigmaX=21, sigmaY=21)
     diff = bg.astype(np.int16) - roi.astype(np.int16)
-    ink = (diff > 18).astype(np.uint8)
+    ink = (diff > 15).astype(np.uint8)
     ink_frac = float(ink.mean())
     if ink_frac < 0.010:
         return False, 0, 0, f"blank(ink={ink_frac:.4f})"
@@ -395,7 +395,7 @@ def check_music_page_sanity(pil_img: Image.Image) -> Tuple[bool, int, int, str]:
     horiz = cv2.morphologyEx(ink_v2, cv2.MORPH_OPEN, np.ones((1, horiz_w), np.uint8))
 
     hproj = horiz.mean(axis=1)
-    active = np.where(hproj > 0.09)[0]
+    active = np.where(hproj > 0.075)[0]
     lines: List[float] = []
     if len(active) > 0:
         start = int(active[0])
@@ -511,12 +511,12 @@ _HOST_SEMS_LOCK = threading.Lock()
 _HOST_LIMITS: Dict[str, int] = {
     "content.staatsbibliothek-berlin.de": 2,
     "oai.sbb.berlin": 2,
-    "polona2.pl": 6,
-    "zas.bn.org.pl": 6,
-    "www.e-manuscripta.ch": 6,
-    "images.iiif.slub-dresden.de": 8,
-    "iiif.slub-dresden.de": 6,
-    "digital.slub-dresden.de": 4,
+    "polona2.pl": 8,
+    "zas.bn.org.pl": 12,
+    "www.e-manuscripta.ch": 10,
+    "images.iiif.slub-dresden.de": 14,
+    "iiif.slub-dresden.de": 8,
+    "digital.slub-dresden.de": 6,
 }
 
 
@@ -1073,16 +1073,27 @@ def resolve_polona_work_canvases(
         sc = scans[cidx]
         if not isinstance(sc, dict):
             continue
-        # Prefer medium/large JPEG resource
+        # Prefer fast CDN 'huge' thumbnail (~1000-1200px) when >= 900px, else full JPEG resource
         best_url = ""
-        for res in sc.get("resources") or []:
-            if not isinstance(res, dict):
+        best_dim = 0
+        for th in sc.get("thumbnails") or []:
+            if not isinstance(th, dict):
                 continue
-            if str(res.get("mime", "")).lower() == "image/jpeg":
-                u = str(res.get("url", "")).strip()
-                if u.startswith(("http://", "https://")):
-                    best_url = u
-                    break
+            dims = th.get("dimensions") or {}
+            mdim = max(int(dims.get("width") or 0), int(dims.get("height") or 0))
+            u = str(th.get("url", "")).strip()
+            if u.startswith(("http://", "https://")) and mdim >= 900 and mdim > best_dim:
+                best_url = u
+                best_dim = mdim
+        if not best_url:
+            for res in sc.get("resources") or []:
+                if not isinstance(res, dict):
+                    continue
+                if str(res.get("mime", "")).lower() == "image/jpeg":
+                    u = str(res.get("url", "")).strip()
+                    if u.startswith(("http://", "https://")):
+                        best_url = u
+                        break
         if best_url:
             out_urls.append((cidx, best_url))
 
@@ -1245,11 +1256,11 @@ def harvest_archives(
     with concurrent.futures.ThreadPoolExecutor(max_workers=4) as ex:
         futs = {}
         if "slub_dresden" in enabled:
-            futs[ex.submit(discover_slub_works, make_session(), 700, eval_slugs)] = "slub_dresden"
+            futs[ex.submit(discover_slub_works, make_session(), 1200, eval_slugs)] = "slub_dresden"
         if "e_manuscripta" in enabled:
-            futs[ex.submit(discover_emanuscripta_works, make_session(), 1200, eval_slugs)] = "e_manuscripta"
+            futs[ex.submit(discover_emanuscripta_works, make_session(), 1500, eval_slugs)] = "e_manuscripta"
         if "polona_pl" in enabled:
-            futs[ex.submit(discover_polona_works, make_session(), 700, eval_slugs)] = "polona_pl"
+            futs[ex.submit(discover_polona_works, make_session(), 1200, eval_slugs)] = "polona_pl"
         if "sbb_berlin" in enabled:
             futs[ex.submit(discover_sbb_works, make_session(), 350, eval_slugs)] = "sbb_berlin"
 
@@ -1516,8 +1527,8 @@ def main() -> int:
     ap.add_argument(
         "--archives",
         type=str,
-        default="slub_dresden,e_manuscripta,polona_pl,sbb_berlin",
-        help="Comma-separated archives to enable",
+        default="slub_dresden,e_manuscripta,polona_pl",
+        help="Comma-separated archives to enable (optional: sbb_berlin)",
     )
     args = ap.parse_args()
 
