@@ -1,7 +1,7 @@
 # `2026-12-01T08-10-exp-d2-hwsim-failure-clusters` — Targeted `hw-score-sim` v0.9.5+ Failure-Cluster Synthesis (`EXP-D2`)
 
 - **Experiment ID:** `2026-12-01T08-10-exp-d2-hwsim-failure-clusters` (`EXP-D2`, Wave 21)
-- **Status:** `QUEUED`
+- **Status:** `DONE` (`PROMOTE` — `3,475` verified pages on HF `datasets/iter17a/exp_d2_hwsim_v098/`, ready for `iter17b`; see [OUTCOME.md](OUTCOME.md))
 - **Priority:** `P0`
 - **Primary Platform:** **Kaggle CPU** (or Local CPU `7800X3D`, `~3 CPU-hr`) for rendering + **Modal/Colab A100** or Local 4080S (4k warm-start A/B)
 - **Baseline:** `iter16b_s2` `4k` EMA (`HW 0.2765 / 0.2538`, faint-sepia 3-piece mean `0.090`, Debussy `berceuse` 3→2 & `lindaraja` 4→3 staff collapses, `NS 34.42`, `HWM CFR 70%`)

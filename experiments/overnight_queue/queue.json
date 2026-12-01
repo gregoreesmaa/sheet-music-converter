@@ -3102,14 +3102,46 @@
     "hf_eval_target": "evals/2026-12-01T08-10-exp-d2-hwsim-failure-clusters.json",
     "hf_run_target": "runs/2026-12-01T08-10-exp-d2-hwsim-failure-clusters.json",
     "kaggle_kernel": "gregoreesmaa/omr-exp-d2-hwsim-v098",
-    "status": "RUNNING",
+    "status": "DONE",
+    "verdict": "PROMOTE",
     "started_at": "2026-12-01T08:30:58Z",
+    "completed_at": "2026-12-01T15:04:58Z",
+    "elapsed_sec": 17728.1,
+    "outcome": "experiments/2026-12-01T08-10-exp-d2-hwsim-failure-clusters/OUTCOME.md",
+    "summary": "PROMOTE (ready for iter17b): Generated 3,475 verified hw-score-sim v0.9.8 pages across 5 shards (1,351.53 MB, 0 OOV, 0 eval overlap, 0 GPU burn) on Kaggle CPU: sq_4st_landscape 1,125 (100%), faint_sepia_bleed 832, high_bleed_sepia_irongall 775, dense_archival_8_12st 743. Uploaded to HF datasets/iter17a/exp_d2_hwsim_v098/.",
     "depends_on": [],
     "datasets": [
       "datasets/iter17a/exp_d2_source_scores_pool.tar.gz",
       "datasets/iter17a/exp_d2_hwsim_v098/"
     ],
     "note": "Wave 21 P0 targeted synthetic HW curriculum on Kaggle CPU or Local CPU (3 slices: 1500 sparse 3-4st + 1000 mixed-key + 2000 hairline sepia/bordered SQs), followed by 4k A/B. Gate: faint-sepia >= 0.16, berceuse 3/3 & lindaraja 4/4, >= +2.5 pp HW F1."
+  },
+  {
+    "id": "2026-12-01T18-10-exp-d3-v0104-contclef-modern-4500",
+    "short_id": "exp-d3",
+    "title": "EXP-D3: +4,500 Targeted hw-score-sim v0.10.4 Continuation-Clef Quartets/Archival (2,250) + 20c-21c Modern Presets (2,250)",
+    "wave": 21,
+    "priority": 5,
+    "provider": "kaggle_cpu",
+    "gpu": "CPU",
+    "est_minutes": 360,
+    "est_cu": 0.0,
+    "script": "experiments/2026-12-01T18-10-exp-d3-v0104-contclef-modern-4500/kaggle_kernel/run_exp_d3.py",
+    "readme": "experiments/2026-12-01T18-10-exp-d3-v0104-contclef-modern-4500/README.md",
+    "plan": "experiments/2026-12-01T18-10-exp-d3-v0104-contclef-modern-4500/PLAN.md",
+    "hf_eval_target": "datasets/iter17a/exp_d3_hwsim_v0104/summary_exp_d3.json",
+    "hf_run_target": "runs/2026-12-01T18-10-exp-d3-v0104-contclef-modern-4500.json",
+    "kaggle_kernel": "gregoreesmaa/omr-exp-d3-hwsim-v0104",
+    "status": "RUNNING",
+    "started_at": "2026-12-01T16:12:55Z",
+    "depends_on": [
+      "2026-12-01T08-10-exp-d2-hwsim-failure-clusters"
+    ],
+    "datasets": [
+      "datasets/iter17a/exp_d2_source_scores_pool.tar.gz",
+      "datasets/iter17a/exp_d3_hwsim_v0104/"
+    ],
+    "note": "Wave 21 P0 Kaggle CPU (0 GPU burn): 2,250 multi-system archival pages with omit_continuation_clefs_keys=True (1,125 SQ + 1,125 dense 6-10st) + 2,250 modern 20c-21c presets (450 each across 5 modern_presets.py styles). Streamed in 750-page .tar shards to HF datasets/iter17a/exp_d3_hwsim_v0104/."
   },
   {
     "id": "2026-12-01T08-10-exp-inf03-multicontrast-mbr",

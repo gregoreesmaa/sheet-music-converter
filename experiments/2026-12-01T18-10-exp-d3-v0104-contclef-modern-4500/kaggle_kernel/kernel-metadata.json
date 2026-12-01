@@ -1,0 +1,17 @@
+{
+  "id": "gregoreesmaa/omr-exp-d3-hwsim-v0104",
+  "title": "omr-exp-d3-hwsim-v0104",
+  "code_file": "run_exp_d3.py",
+  "language": "python",
+  "kernel_type": "script",
+  "is_private": true,
+  "enable_gpu": false,
+  "enable_tpu": false,
+  "enable_internet": true,
+  "dataset_sources": [
+    "gregoreesmaa/omr-hf-auth"
+  ],
+  "competition_sources": [],
+  "kernel_sources": [],
+  "model_sources": []
+}
