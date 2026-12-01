@@ -18,15 +18,16 @@ commercial-purity, and zero-eval-leakage gates:
      ``torch.cuda.empty_cache()``.
   3. Clean termination: ``hit_eos == True`` (not truncated at ``--max-len``).
   4. High confidence: ``mtp_acc >= --min-mtp-acc`` (default ``0.93``) AND
-     ``mean_token_logprob >= --min-mean-logprob`` (default ``-0.25``).
+     ``mean_token_logprob >= --min-mean-logprob`` (default ``-0.09``).
   5. Canonicalization & Vocab: ``bekern_canon`` idempotent AND ``0`` OOV tokens
      vs ``web/models/iter15/vocab.json``.
   6. Strict ``assembly-serialize.exe bekern-decode`` (``rc == 0``, NO
      ``--lenient``) producing valid non-empty note JSON.
   7. Non-degenerate music gates: ``>= 2`` systems, ``>= 4`` measures,
-     ``>= 25`` note tokens, rest-bar fraction ``<= 0.35``, and predicted
-     ``n_systems`` consistent with visual ``n_staves`` (within ``±1`` of the
-     visual ``n_staves / staves_per_sys`` estimate and ``<= n_staves + 1``).
+     ``>= 25`` note tokens, rest-bar fraction ``<= 0.35``, visual ``n_bars >= 4``
+     (computed inline via ``hw_bar_sanity_check`` when missing from index),
+     ``abs(pred_total_staves - visual_n_staves) <= max(1, int(0.15 * visual_n_staves))``,
+     anti-repetition / degenerate-loop gates, and printed-score contamination guard.
 """
 
 from __future__ import annotations
@@ -35,6 +36,7 @@ import argparse
 from dataclasses import asdict, dataclass
 import hashlib
 import json
+import os
 from pathlib import Path
 import re
 import sys
@@ -87,6 +89,12 @@ _FORBIDDEN_REGEXES: Tuple[Tuple[str, re.Pattern[str]], ...] = (
     ("nc_license", re.compile(r"(?:by[-_ ]?nc|(?<![a-z0-9])nc(?![a-z0-9]))", re.I)),
 )
 
+# Printed-score contamination blockers (Polish songbooks, IA engraved sheet music, etc.)
+_PRINTED_SUSPECT_SUBDIRS: Tuple[str, ...] = ("folk_choral_jazz",)
+_PRINTED_EDITION_RE: re.Pattern[str] = re.compile(
+    r"(?:śpiewnik|spiewnik|songbook|verlag|edition|engraved|printed)", re.I
+)
+
 
 # ---------------------------------------------------------------------------
 # Data Structures
@@ -101,6 +109,7 @@ class IndexCandidate:
     archive: str
     license: str
     n_staves: Optional[int] = None
+    n_bars: Optional[int] = None
     width: Optional[int] = None
     height: Optional[int] = None
     dhash: Optional[str] = None
@@ -133,13 +142,17 @@ class HarvestGateConfig:
     """Strict quality, confidence, and purity thresholds."""
 
     min_mtp_acc: float = 0.93
-    min_mean_logprob: float = -0.25
+    min_mean_logprob: float = -0.09
     min_systems: int = 2
     min_measures: int = 4
     min_notes: int = 25
     max_rest_bar_frac: float = 0.35
     min_eval_dhash_dist: int = 8
     sys_count_tol: float = 1.0
+    total_staves_frac_tol: float = 0.15
+    min_visual_bars: int = 4
+    max_consec_4gram_jaccard: float = 0.75
+    exclude_printed_suspects: bool = True
 
 
 # ---------------------------------------------------------------------------
@@ -181,6 +194,11 @@ def parse_index_row(raw: Dict[str, Any], index_file: str = "") -> Optional[Index
         archive=archive,
         license=lic,
         n_staves=_opt_int(raw.get("n_staves")),
+        n_bars=_opt_int(
+            raw.get("n_bars_detected")
+            if raw.get("n_bars_detected") is not None
+            else raw.get("n_bars")
+        ),
         width=_opt_int(raw.get("width") if raw.get("width") is not None else raw.get("orig_w")),
         height=_opt_int(raw.get("height") if raw.get("height") is not None else raw.get("orig_h")),
         dhash=(str(raw.get("dhash") or raw.get("dhash_hex") or "").strip() or None),
@@ -283,12 +301,78 @@ def check_eval_leakage(
     return True, "ok"
 
 
+def sample_candidates_with_archive_cap(
+    candidates: Sequence[IndexCandidate],
+    limit: Optional[int],
+    max_archive_frac: float = 0.35,
+) -> List[IndexCandidate]:
+    """Sample up to ``limit`` candidates while capping any single archive at ``max_archive_frac``."""
+    if limit is None or int(limit) <= 0:
+        return list(candidates)
+    lim = int(limit)
+    frac = float(max_archive_frac)
+    if frac <= 0.0 or frac >= 1.0:
+        return list(candidates[:lim])
+    cap = max(1, int(lim * frac))
+    out: List[IndexCandidate] = []
+    per_archive: Dict[str, int] = {}
+    for cand in candidates:
+        arch = cand.archive.strip().lower() or "unknown"
+        if per_archive.get(arch, 0) >= cap:
+            continue
+        out.append(cand)
+        per_archive[arch] = per_archive.get(arch, 0) + 1
+        if len(out) >= lim:
+            break
+    return out
+
+
+def check_printed_score_contamination(cand: IndexCandidate) -> Tuple[bool, str]:
+    """Reject printed-score suspect subdirs and printed-edition metadata titles."""
+    norm_path = _norm_path_key(cand.image_path)
+    arch_low = cand.archive.lower()
+    bucket_low = cand.style_bucket.lower()
+    for sub in _PRINTED_SUSPECT_SUBDIRS:
+        if sub in norm_path or sub in arch_low or sub in bucket_low:
+            return False, f"printed_suspect:{sub}"
+    if cand.title:
+        m = _PRINTED_EDITION_RE.search(cand.title)
+        if m:
+            return False, f"printed_suspect:title:{m.group(0).lower()}"
+    return True, "ok"
+
+
+def _import_hw_bar_sanity_check() -> Any:
+    """Lazily import ``hw_bar_sanity_check`` without clobbering ``CUDA_VISIBLE_DEVICES``."""
+    prev_cuda = os.environ.get("CUDA_VISIBLE_DEVICES")
+    try:
+        import hw_bar_sanity_check as hbc  # noqa: PLC0415
+    finally:
+        if prev_cuda is None:
+            os.environ.pop("CUDA_VISIBLE_DEVICES", None)
+        else:
+            os.environ["CUDA_VISIBLE_DEVICES"] = prev_cuda
+    return hbc
+
+
+def compute_visual_staves_and_bars(
+    pil_im: Image.Image,
+    *,
+    orig_w: Optional[int] = None,
+    orig_h: Optional[int] = None,
+) -> Tuple[Optional[int], Optional[int]]:
+    """Compute visual ``(n_staves, n_bars_detected)`` inline via ``hw_bar_sanity_check`` (~15 ms CPU)."""
+    hbc = _import_hw_bar_sanity_check()
+    res = hbc.analyze_page_image(pil_im, orig_w=orig_w, orig_h=orig_h)
+    return _opt_int(res.get("n_staves")), _opt_int(res.get("n_bars_detected"))
+
+
 def check_pre_decode_gates(
     cand: IndexCandidate,
     guard: Optional[EvalLeakageGuard],
     cfg: HarvestGateConfig,
 ) -> List[str]:
-    """Fast pre-decode rejections (index flags, commercial purity, eval leakage)."""
+    """Fast pre-decode rejections (index flags, commercial purity, printed guard, eval leakage, visual bars)."""
     reasons: List[str] = []
     if not cand.passed:
         reasons.append("index_not_passed")
@@ -296,6 +380,14 @@ def check_pre_decode_gates(
         reasons.append("index_not_music")
     if cand.is_double_spread:
         reasons.append("double_spread")
+
+    if cfg.exclude_printed_suspects:
+        ok_print, print_reason = check_printed_score_contamination(cand)
+        if not ok_print:
+            reasons.append(print_reason)
+
+    if cand.n_bars is not None and int(cand.n_bars) < int(cfg.min_visual_bars):
+        reasons.append(f"too_few_visual_bars({cand.n_bars}<{cfg.min_visual_bars})")
 
     ok_comm, comm_reason = check_commercial_purity(cand)
     if not ok_comm:
@@ -419,6 +511,7 @@ def compute_music_stats(systems: Sequence[Sequence[str]]) -> Dict[str, Any]:
         "n_rest_only_measures": n_rest_only_measures,
         "rest_bar_frac": round(rest_bar_frac, 6),
         "staves_per_sys_list": staves_per_sys_list,
+        "pred_total_staves": int(sum(staves_per_sys_list)),
         "mean_staves_per_sys": round(mean_staves_per_sys, 4),
         "n_tokens": n_tokens,
     }
@@ -429,24 +522,84 @@ def check_visual_staves_consistency(
     mean_staves_per_sys: float,
     n_staves: Optional[int],
     tol: float = 1.0,
+    pred_total_staves: Optional[int] = None,
+    total_staves_frac_tol: float = 0.15,
 ) -> Tuple[bool, str]:
-    """Verify predicted ``n_systems`` matches visual ``n_staves``-derived estimate.
+    """Verify predicted total staves matches visual ``n_staves``.
 
-    Computes ``est_systems = n_staves / max(1.0, mean_staves_per_sys)`` and
-    requires ``abs(n_systems - est_systems) <= tol`` AND ``n_systems <= n_staves + 1``.
-    When ``n_staves`` is absent/``None`` (e.g. ``verified_20c21c_index.jsonl``),
-    returns ``(True, "no_visual_staves")``.
+    Enforces ``abs(pred_total_staves - visual_n_staves) <= max(1, int(total_staves_frac_tol * visual_n_staves))``
+    (where ``pred_total_staves = sum(staves_in_each_predicted_system)``) AND
+    ``n_systems <= visual_n_staves + 1``.
+    When ``n_staves`` is ``None``, returns ``(True, "no_visual_staves")``.
     """
-    if n_staves is None or int(n_staves) <= 0:
+    if n_staves is None:
         return True, "no_visual_staves"
     vis_staves = int(n_staves)
-    est_systems = float(vis_staves) / max(1.0, float(mean_staves_per_sys))
-    if abs(float(n_systems) - est_systems) <= float(tol) + 1e-6 and n_systems <= vis_staves + 1:
+    if vis_staves <= 0:
+        return False, f"sys_staves_mismatch(vis_staves={vis_staves})"
+    pred_total = (
+        int(pred_total_staves)
+        if pred_total_staves is not None
+        else int(round(float(n_systems) * max(1.0, float(mean_staves_per_sys))))
+    )
+    max_diff = max(1, int(float(total_staves_frac_tol) * vis_staves))
+    if abs(pred_total - vis_staves) <= max_diff and n_systems <= vis_staves + 1:
         return True, "ok"
     return (
         False,
-        f"sys_staves_mismatch(pred_sys={n_systems},est_sys={est_systems:.2f},vis_staves={vis_staves})",
+        f"sys_staves_mismatch(pred_total={pred_total},vis_staves={vis_staves},tol={max_diff},pred_sys={n_systems})",
     )
+
+
+def check_degenerate_repetition(
+    systems: Sequence[Sequence[str]],
+    max_consec_4gram_jaccard: float = 0.75,
+) -> List[str]:
+    """Zero-cost CPU anti-loop / repetition gate across predicted systems."""
+    reasons: List[str] = []
+    n_systems = len(systems)
+    if n_systems < 3:
+        return reasons
+
+    # 1. Identical token length across all systems (n_systems >= 3)
+    sys_lens = [len(s) for s in systems]
+    if len(set(sys_lens)) == 1:
+        reasons.append(
+            f"degenerate_identical_sys_lens(n_sys={n_systems},len={sys_lens[0]})"
+        )
+
+    # 2. Identical notes/bars ratio across all systems within 1e-6 (n_systems >= 4)
+    if n_systems >= 4:
+        ratios: List[float] = []
+        all_have_bars = True
+        for s in systems:
+            n_bars = sum(1 for t in s if t in CLOSING_BARLINES)
+            if n_bars <= 0:
+                all_have_bars = False
+                break
+            n_notes = _count_notes_in_tokens(s)
+            ratios.append(float(n_notes) / float(n_bars))
+        if all_have_bars and ratios and (max(ratios) - min(ratios) <= 1e-6):
+            reasons.append(
+                f"degenerate_identical_notes_per_bar(n_sys={n_systems},ratio={ratios[0]:.4f})"
+            )
+
+    # 3. High mean consecutive-system 4-gram Jaccard similarity (n_systems >= 3)
+    ngrams: List[Set[Tuple[str, ...]]] = [
+        {tuple(s[j : j + 4]) for j in range(len(s) - 3)} if len(s) >= 4 else set()
+        for s in systems
+    ]
+    jaccs: List[float] = []
+    for i in range(n_systems - 1):
+        union = ngrams[i] | ngrams[i + 1]
+        jaccs.append((len(ngrams[i] & ngrams[i + 1]) / float(len(union))) if union else 0.0)
+    mean_jacc = sum(jaccs) / float(len(jaccs)) if jaccs else 0.0
+    if mean_jacc > float(max_consec_4gram_jaccard):
+        reasons.append(
+            f"degenerate_consec_4gram_jaccard(mean={mean_jacc:.4f}>{max_consec_4gram_jaccard})"
+        )
+
+    return reasons
 
 
 def check_strict_bekern_decode(
@@ -560,9 +713,20 @@ def evaluate_decoded_page(
         mean_staves_per_sys=stats["mean_staves_per_sys"],
         n_staves=cand.n_staves,
         tol=cfg.sys_count_tol,
+        pred_total_staves=stats["pred_total_staves"],
+        total_staves_frac_tol=cfg.total_staves_frac_tol,
     )
     if not ok_vis:
         reject_reasons.append(vis_reason)
+
+    if cand.n_bars is not None and int(cand.n_bars) < int(cfg.min_visual_bars):
+        reject_reasons.append(f"too_few_visual_bars({cand.n_bars}<{cfg.min_visual_bars})")
+
+    rep_reasons = check_degenerate_repetition(
+        canon_systems,
+        max_consec_4gram_jaccard=cfg.max_consec_4gram_jaccard,
+    )
+    reject_reasons.extend(rep_reasons)
 
     # Strict bekern-decode gate (only skip subprocess if already rejected on cheap gates
     # OR if canon_systems is empty; always runs before any page can be accepted).
@@ -659,6 +823,8 @@ def build_manifest_row(
         row["height"] = int(cand.height)
     if cand.n_staves is not None:
         row["n_staves_visual"] = int(cand.n_staves)
+    if cand.n_bars is not None:
+        row["n_bars_visual"] = int(cand.n_bars)
     if cand.dhash:
         row["dhash"] = cand.dhash
     if cand.era:
@@ -810,7 +976,11 @@ def run_harvest(args: argparse.Namespace) -> Dict[str, Any]:
         _rng = _random.Random(int(shuffle_seed))
         _rng.shuffle(candidates)
     if args.limit and int(args.limit) > 0:
-        candidates = candidates[: int(args.limit)]
+        candidates = sample_candidates_with_archive_cap(
+            candidates,
+            limit=int(args.limit),
+            max_archive_frac=float(getattr(args, "max_archive_frac", 0.35)),
+        )
 
     seen: Set[str] = (
         _load_seen_keys(manifest_path, ledger_path) if bool(args.resume) else set()
@@ -826,6 +996,7 @@ def run_harvest(args: argparse.Namespace) -> Dict[str, Any]:
         min_measures=int(args.min_measures),
         min_notes=int(args.min_notes),
         max_rest_bar_frac=float(args.max_rest_bar_frac),
+        exclude_printed_suspects=bool(getattr(args, "exclude_printed_suspects", True)),
     )
 
     model, model_cfg, ckpt_meta = ev.load_uni_checkpoint(args.ckpt, device=device)
@@ -906,6 +1077,42 @@ def run_harvest(args: argparse.Namespace) -> Dict[str, Any]:
                 with Image.open(img_path) as raw_im:
                     if cand.width is None or cand.height is None:
                         cand.width, cand.height = raw_im.size
+                    if cand.n_staves is None or cand.n_bars is None:
+                        vis_staves, vis_bars = compute_visual_staves_and_bars(
+                            raw_im, orig_w=cand.width, orig_h=cand.height
+                        )
+                        if cand.n_staves is None:
+                            cand.n_staves = vis_staves
+                        if cand.n_bars is None:
+                            cand.n_bars = vis_bars
+                    inline_pre_reasons: List[str] = []
+                    if cand.n_bars is not None and int(cand.n_bars) < int(gate_cfg.min_visual_bars):
+                        inline_pre_reasons.append(
+                            f"too_few_visual_bars({cand.n_bars}<{gate_cfg.min_visual_bars})"
+                        )
+                    if max_staves > 0 and cand.n_staves is not None and int(cand.n_staves) > max_staves:
+                        inline_pre_reasons.append(
+                            f"too_many_visual_staves({cand.n_staves}>{max_staves})"
+                        )
+                    if inline_pre_reasons:
+                        counts["pre_rejected"] += 1
+                        for r in inline_pre_reasons:
+                            k = r.split("(", 1)[0]
+                            reason_hist[k] = reason_hist.get(k, 0) + 1
+                        lf.write(
+                            json.dumps(
+                                {
+                                    "image": cand.image_path,
+                                    "status": "pre_rejected",
+                                    "reasons": inline_pre_reasons,
+                                },
+                                ensure_ascii=False,
+                            )
+                            + "\n"
+                        )
+                        lf.flush()
+                        seen.add(norm_key)
+                        continue
                     dec = decode_page_model(
                         model,
                         model_cfg,
@@ -1081,8 +1288,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument(
         "--min-mean-logprob",
         type=float,
-        default=-0.25,
-        help="Min teacher-forced mean token log-probability.",
+        default=-0.09,
+        help="Min teacher-forced mean token log-probability (default: -0.09).",
     )
     p.add_argument("--max-dim", type=int, default=1536, help="Max image dimension for decode.")
     p.add_argument("--max-len", type=int, default=3584, help="Max decode token length.")
@@ -1140,6 +1347,18 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--max-rest-bar-frac", type=float, default=0.35)
     p.add_argument("--max-staves", type=int, default=0, help="Optional upper cap on visual n_staves (0 = no cap).")
     p.add_argument("--shuffle-seed", type=int, default=None, help="Optional deterministic shuffle seed across archives before --limit.")
+    p.add_argument(
+        "--exclude-printed-suspects",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Skip folk_choral_jazz subdirs and printed-edition metadata titles (default: True).",
+    )
+    p.add_argument(
+        "--max-archive-frac",
+        type=float,
+        default=0.35,
+        help="Cap any single archive at this fraction of --limit when sampling candidates (default: 0.35).",
+    )
     p.add_argument("--log-every", type=int, default=25)
     return p
 
