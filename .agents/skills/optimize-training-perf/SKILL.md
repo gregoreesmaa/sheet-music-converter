@@ -77,7 +77,7 @@ Before launching any 24k–64k flagship run (or after changing data loading, aug
 
 ## 3. Empirical Speed Ledger
 
-Update this table whenever a verified 20-step perf gate or flagship run establishes a new measured throughput:
+**Mandatory Sync Rule:** Whenever a 20-step perf gate or flagship/ablation run establishes a new measured throughput (`steps/s`, VRAM, GPU util), update this table AND commit+push **immediately** — never leave measured speeds only in chat!
 
 | Hardware Tier | Precision & Flags | Eff. Batch (`bs × ga`) | Baseline (`iter15` / `iter16a`) | Target (Pre-Launch Goal) | Notes |
 |---|---|---|---|---|---|
