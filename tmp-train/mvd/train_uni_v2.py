@@ -81,6 +81,7 @@ from uni_omr import (  # noqa: E402
     PAD_ID,
     SYS_ID,
     SYS_TOKEN,
+    UNI_ID_TO_TOKEN,
     VOCAB_SIZE,
     AsyncThreadPrefetcher,
     GPUEmaShadow,
@@ -120,6 +121,10 @@ from uni_omr_v2 import (  # noqa: E402
     set_bekern_full_stage,
     warm_start_from_v265_checkpoint,
     warm_start_patch_merger_2x2_to_1x2,
+)
+from rlvr_verifier import (  # noqa: E402
+    compute_grpo_advantages,
+    score_bekern_rollout,
 )
 
 
@@ -2155,6 +2160,48 @@ def build_ce_token_weights(
     return weights
 
 
+def build_sys_y_targets(
+    target_ids: torch.Tensor,
+    sys_token_id: int = SYS_ID,
+    pad_token_id: int = PAD_ID,
+    eos_token_id: Optional[int] = None,
+) -> torch.Tensor:
+    """Build normalized vertical system-progress targets ``y = (sys_idx + 0.5) / n_systems`` in ``(0, 1)``.
+
+    Vectorized, branchless, zero CUDA-CPU syncs.
+
+    Args:
+        target_ids: ``(B, T)`` or ``(T,)`` target token IDs (typically ``tgt_out = seq[:, 1:]``).
+        sys_token_id: Token ID for ``<sys>`` separator (increments ``sys_idx`` at each occurrence).
+        pad_token_id: Token ID for ``<pad>`` (masked out with ``-1.0``).
+        eos_token_id: Optional ``<eos>`` token ID; when provided, sequences whose only non-pad
+            tokens are ``<eos>`` (e.g. negative-control blank pages) have ``n_systems == 0`` and
+            are masked out with ``-1.0``.
+
+    Returns:
+        Float32 tensor matching ``target_ids.shape`` with values in ``(0, 1)`` for valid tokens
+        and ``-1.0`` for ``<pad>`` positions or sequences with ``n_systems == 0``.
+    """
+    squeeze_1d = target_ids.ndim == 1
+    ids = target_ids.unsqueeze(0) if squeeze_1d else target_ids
+    non_pad = ids != int(pad_token_id)
+    if eos_token_id is not None:
+        has_content = (non_pad & (ids != int(eos_token_id))).any(dim=1)
+    else:
+        has_content = non_pad.any(dim=1)
+
+    is_sys = (ids == int(sys_token_id)) & non_pad
+    sys_idx = is_sys.cumsum(dim=1)
+    n_systems = has_content.to(torch.float32) * (is_sys.sum(dim=1).to(torch.float32) + 1.0)
+
+    denom = n_systems.clamp(min=1.0).unsqueeze(1)
+    y = (sys_idx.to(torch.float32) + 0.5) / denom
+
+    valid = non_pad & (n_systems.unsqueeze(1) > 0.0)
+    out = torch.where(valid, y, torch.full_like(y, -1.0))
+    return out.squeeze(0) if squeeze_1d else out
+
+
 @contextlib.contextmanager
 def _skip_dead_aux_heads(
     model: nn.Module,
@@ -2225,6 +2272,7 @@ def forward_and_loss_v2(
     text_byte_inputs: Optional[torch.Tensor] = None,
     sys_y_target: Optional[torch.Tensor] = None,
     sys_y_mask: Optional[torch.Tensor] = None,
+    use_sys_y_aux: bool = False,
     staff_seg_target: Optional[torch.Tensor] = None,
     use_bf16: bool = False,
     device: Optional[torch.device] = None,
@@ -2238,6 +2286,15 @@ def forward_and_loss_v2(
     # Empty targets (<bos> <eos> only, e.g. neg_control) get sys_count_target = 0.0.
     has_content = ((tgt_out != PAD_ID) & (tgt_out != EOS_ID)).any(dim=1).to(torch.float32)
     sys_count_target = has_content * ((seq == SYS_ID).sum(dim=1).to(torch.float32) + 1.0)
+
+    # EXP-ARCH-03: opt-in normalized vertical-progress targets for SysYHead on full-page batches.
+    if sys_y_target is None and use_sys_y_aux and kind == "fullpage" and sys_y_loss_weight > 0.0:
+        sys_y_target = build_sys_y_targets(
+            tgt_out,
+            sys_token_id=SYS_ID,
+            pad_token_id=PAD_ID,
+            eos_token_id=EOS_ID,
+        )
 
     # Determine which aux heads actually have active targets & weights so dead heads are skipped.
     need_sys_y = (sys_y_target is not None) and (sys_y_loss_weight > 0.0)
@@ -4428,6 +4485,7 @@ def run_train_v2(args: argparse.Namespace) -> Dict[str, Any]:
         "ce_loss",
         "mtp_loss",
         "saliency_loss",
+        "sys_y_loss",
         "stroke_hog_loss",
         "text_aux_loss",
         "bd3_repair_loss",
@@ -4575,6 +4633,7 @@ def run_train_v2(args: argparse.Namespace) -> Dict[str, Any]:
                         mtp_loss_weight=float(args.mtp_loss_weight),
                         saliency_loss_weight=float(args.saliency_loss_weight),
                         sys_y_loss_weight=float(args.sys_y_loss_weight),
+                        use_sys_y_aux=bool(args.use_sys_y_aux),
                         sys_count_loss_weight=float(args.sys_count_loss_weight),
                         staff_seg_loss_weight=float(args.staff_seg_loss_weight),
                         stroke_hog_weight=float(args.stroke_hog_weight),
@@ -4655,6 +4714,11 @@ def run_train_v2(args: argparse.Namespace) -> Dict[str, Any]:
                     if kd_teacher_ce_cap > 0.0
                     else ""
                 )
+                sys_y_note = (
+                    f", sys_y={last_row['sys_y_loss']:.4f}"
+                    if (bool(getattr(args, "use_sys_y_aux", False)) or last_row.get("sys_y_loss", 0.0) > 0.0)
+                    else ""
+                )
                 txt_note = (
                     f", txt={last_row['text_aux_loss']:.4f}"
                     if (last_row.get("text_aux_loss", 0.0) > 0.0 or (text_aux_loss_weight is not None and float(text_aux_loss_weight) > 0.0))
@@ -4669,7 +4733,7 @@ def run_train_v2(args: argparse.Namespace) -> Dict[str, Any]:
                     f"[UniOMRv2 {'dry-run' if args.dry_run else 'train'} | {last_kind}] "
                     f"step {step}/{steps} | lr={cur_lr:.2e} | loss={last_row['loss']:.4f} "
                     f"(ce={last_row['ce_loss']:.4f}, mtp={last_row['mtp_loss']:.4f}, "
-                    f"hog={last_row['stroke_hog_loss']:.4f}{txt_note}{bd3_note}, "
+                    f"hog={last_row['stroke_hog_loss']:.4f}{sys_y_note}{txt_note}{bd3_note}, "
                     f"kd={last_row['kd_loss']:.4f}{kd_gate_note})"
                     f"{strip_note} | tokens {last_n_in}->{last_n_out}",
                     flush=True,
@@ -5011,7 +5075,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="EXP-ARCH-02: use anisotropic PatchMerger1x2 (/8 vertical x /16 horizontal) instead of 2x2 (/16 x /16)",
     )
     p.add_argument("--mtp-k", type=int, default=4)
-    p.add_argument("--use-sys-y-aux", action="store_true", default=True)
+    p.add_argument(
+        "--use-sys-y-aux",
+        action="store_true",
+        default=False,
+        help="EXP-ARCH-03: enable SysYHead vertical-progress supervision on full-page batches (default: False)",
+    )
     p.add_argument("--no-use-sys-y-aux", dest="use_sys_y_aux", action="store_false")
     p.add_argument("--use-sys-count-aux", action="store_true", default=True)
     p.add_argument("--no-use-sys-count-aux", dest="use_sys_count_aux", action="store_false")
