@@ -50,6 +50,7 @@ import eval_sys_gate as esg  # noqa: E402
 import grammar  # noqa: E402
 import preprocess_archival  # noqa: E402
 import preprocess_dewarp  # noqa: E402
+import twopass_system_crop  # noqa: E402
 import uni_omr  # noqa: E402
 import uni_omr_v2  # noqa: E402
 
@@ -2282,6 +2283,7 @@ def _is_v2_checkpoint(
 def load_uni_checkpoint(
     ckpt_path: str | Path,
     device: torch.device,
+    aniso_patch_merger: bool = False,
 ) -> Tuple[Any, Any, Dict[str, Any]]:
     """Load a ``UniOMRNet`` (v1) or ``UniOMRv2Net`` (v2) checkpoint onto ``device`` in eval mode.
 
@@ -2319,9 +2321,35 @@ def load_uni_checkpoint(
         for tup_k in ("backbone_channels", "backbone_blocks", "yoco_cross_banks"):
             if tup_k in filtered_cfg and isinstance(filtered_cfg[tup_k], list):
                 filtered_cfg[tup_k] = tuple(int(x) for x in filtered_cfg[tup_k])
+        if "aniso_patch_merger" not in filtered_cfg:
+            pm_w = sd.get("encoder.patch_merger.fc1.weight")
+            if isinstance(pm_w, torch.Tensor) and pm_w.ndim == 2 and pm_w.shape[1] == 2 * pm_w.shape[0]:
+                filtered_cfg["aniso_patch_merger"] = True
+        if aniso_patch_merger:
+            filtered_cfg["aniso_patch_merger"] = True
         cfg: Any = uni_omr_v2.UniOMRv2Config(**filtered_cfg)
         model: Any = uni_omr_v2.UniOMRv2Net(cfg)
         arch_name = "uni_omr_v2"
+        if cfg.aniso_patch_merger:
+            pm_key = "encoder.patch_merger.fc1.weight"
+            pm_w = sd.get(pm_key)
+            dst_w = model.state_dict().get(pm_key)
+            if (
+                isinstance(pm_w, torch.Tensor)
+                and isinstance(dst_w, torch.Tensor)
+                and pm_w.ndim == 2
+                and dst_w.ndim == 2
+                and pm_w.shape[0] == dst_w.shape[0]
+                and pm_w.shape[1] == 2 * dst_w.shape[1]
+                and (pm_w.shape[1] % 4 == 0)
+            ):
+                sd = dict(sd)
+                sd[pm_key] = uni_omr_v2.warm_start_patch_merger_2x2_to_1x2(pm_w).to(dtype=dst_w.dtype)
+                print(
+                    f"[load_uni_checkpoint] zero-shock PatchMerger2x2 -> PatchMerger1x2 transfer: "
+                    f"{pm_key}:{tuple(pm_w.shape)}->{tuple(dst_w.shape)}",
+                    flush=True,
+                )
     else:
         valid_fields = {f.name for f in fields(uni_omr.UniOMRConfig)}
         filtered_cfg = {k: v for k, v in cfg_dict.items() if k in valid_fields}
@@ -2842,7 +2870,11 @@ def evaluate_suite31(args: argparse.Namespace) -> Dict[str, Any]:
     if bool(getattr(args, "no_cudnn", False)):
         torch.backends.cudnn.enabled = False
     device = torch.device(args.device)
-    model, cfg, ckpt_meta = load_uni_checkpoint(args.ckpt, device=device)
+    model, cfg, ckpt_meta = load_uni_checkpoint(
+        args.ckpt,
+        device=device,
+        aniso_patch_merger=bool(getattr(args, "aniso_patch_merger", False)),
+    )
     _, pieces = resolve_manifest_pieces(args.manifest)
 
     if args.pieces:
@@ -2866,6 +2898,10 @@ def evaluate_suite31(args: argparse.Namespace) -> Dict[str, Any]:
     use_unitsize_norm = bool(getattr(args, "unitsize_norm", False))
     use_archival_autocrop = bool(getattr(args, "archival_autocrop", False))
     use_sepia_contrast_boost = bool(getattr(args, "sepia_contrast_boost", False))
+    use_two_pass_crop = bool(getattr(args, "two_pass_crop", False))
+    two_pass_crop_max_dim = int(getattr(args, "two_pass_crop_max_dim", 1280))
+    if two_pass_crop_max_dim < 128:
+        raise ValueError(f"--two-pass-crop-max-dim must be >= 128, got {two_pass_crop_max_dim}")
     ilms_alpha = float(getattr(args, "ilms_alpha", 0.0))
     ilms_conf_thr = float(getattr(args, "ilms_conf_thr", 0.85))
     if ilms_alpha < 0.0:
@@ -2919,6 +2955,8 @@ def evaluate_suite31(args: argparse.Namespace) -> Dict[str, Any]:
         mode_tag += "+dewarp"
     if use_unitsize_norm:
         mode_tag += "+unitsize"
+    if use_two_pass_crop:
+        mode_tag += f"+2pass({two_pass_crop_max_dim})"
     if ttt_mode != "none":
         skip_tag = f",skip={ttt_conf_skip_thr:.3f}" if ttt_conf_skip_thr is not None else ""
         mode_tag += f"+ttt({ttt_mode}{skip_tag})"
@@ -3020,7 +3058,44 @@ def evaluate_suite31(args: argparse.Namespace) -> Dict[str, Any]:
                     work_rgb, dw_meta = preprocess_dewarp.oemer_staffline_vertical_dewarp(work_rgb)
                     pre_meta.update(dw_meta)
 
-                if not tta_scales:
+                if use_two_pass_crop and not tta_scales:
+                    tp_res = twopass_system_crop.decode_twopass_crops(
+                        model=model,
+                        cfg=cfg,
+                        full_img_pil=work_rgb,
+                        crop_max_dim=two_pass_crop_max_dim,
+                        pass1_max_dim=int(args.max_dim),
+                        max_len_per_sys=min(int(args.max_len), 1536),
+                        device=device,
+                        use_bf16=use_bf16,
+                        use_grammar=args.use_grammar,
+                        strict_grammar=args.strict_grammar,
+                        use_mtp_spec=args.use_mtp_spec,
+                        decode_guard_cfg=_build_decode_guard_cfg(args),
+                        all_rest_gate=bool(getattr(args, "all_rest_gate", False)),
+                    )
+                    pred_raw_toks = tp_res["pred_raw_toks"]
+                    page_hit_eos = bool(tp_res["hit_eos"])
+                    mtp_stats = tp_res["mtp_stats"]
+                    elapsed = float(tp_res["elapsed_secs"])
+                    decode_aux_out["sys_count_pred"] = float(tp_res["expected_sys_count"])
+                    pre_meta["two_pass_crop"] = {
+                        "crop_max_dim": two_pass_crop_max_dim,
+                        "expected_sys_count": round(float(tp_res["expected_sys_count"]), 4),
+                        "n_boxes": len(tp_res["boxes"]),
+                        "boxes": [list(b) for b in tp_res["boxes"]],
+                    }
+                    hyp_page_toks, n_sys = stitch_uni_tokens(pred_raw_toks)
+
+                    hyp_txt = workdir / f"uni-{slug}-{domain}-hyp-bekern.txt"
+                    hyp_txt.write_text(" ".join(hyp_page_toks) + "\n", encoding="utf-8")
+                    hyp_notes = workdir / f"uni-{slug}-{domain}-hyp-notes.json"
+                    p_dec = esg.run_cli([
+                        esg.ASER, "bekern-decode", "--input", str(hyp_txt), "--out", str(hyp_notes),
+                    ])
+                    bekern_decode_ok = (p_dec.returncode == 0) and hyp_notes.exists()
+                    dec_rc = int(p_dec.returncode)
+                elif not tta_scales:
                     if use_unitsize_norm:
                         target_dim, us_meta = preprocess_dewarp.estimate_unitsize_max_dim(
                             work_rgb, base_max_dim=int(args.max_dim)
@@ -3338,6 +3413,8 @@ def evaluate_suite31(args: argparse.Namespace) -> Dict[str, Any]:
             "unitsize_norm": use_unitsize_norm,
             "archival_autocrop": use_archival_autocrop,
             "sepia_contrast_boost": use_sepia_contrast_boost,
+            "two_pass_crop": use_two_pass_crop,
+            "two_pass_crop_max_dim": two_pass_crop_max_dim if use_two_pass_crop else None,
             "ilms_alpha": ilms_alpha,
             "ilms_conf_thr": ilms_conf_thr,
             "ttt_mode": ttt_mode,
@@ -3530,6 +3607,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Temporarily override model.router.max_mem_tokens at eval time when supported (default: 4608; <=0 keeps checkpoint value)",
     )
     ap.add_argument(
+        "--aniso-patch-merger",
+        action="store_true",
+        default=False,
+        help="EXP-ARCH-02: evaluate with anisotropic PatchMerger1x2 (/8 vertical x /16 horizontal), auto-projecting 2x2 checkpoints via zero-shock warm-start",
+    )
+    ap.add_argument(
         "--tta-scales",
         type=str,
         default="",
@@ -3621,6 +3704,21 @@ def build_arg_parser() -> argparse.ArgumentParser:
             "Opt-in runaway <staff> loop breaker: suppress <staff> once current measure "
             "reaches max(header_staves + 2, N) (default: None = off)."
         ),
+    )
+    ap.add_argument(
+        "--two-pass-crop",
+        action="store_true",
+        default=False,
+        help=(
+            "Opt-in EXP-INF-02A 2-pass high-res per-system crop decoding "
+            "(segments full-res page via DP valley cutting + encoder saliency and decodes each system crop; default: False)."
+        ),
+    )
+    ap.add_argument(
+        "--two-pass-crop-max-dim",
+        type=int,
+        default=1280,
+        help="Max dimension for each cropped system strip when --two-pass-crop is enabled (default: 1280)",
     )
     ap.add_argument(
         "--device",
