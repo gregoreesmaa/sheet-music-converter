@@ -719,3 +719,115 @@ def test_watch_milestones_guard_and_gates(tmp_path, monkeypatch):
     assert res["verdict"] == "STOP" and (tmp_path / "STOP.flag").is_file()
     ns.gates = None
     assert wm._run_gates(ns, 16000, rep) is None
+
+
+# ----------------------------------------------------------------------------- P0 training pipeline fixes
+def test_aniso_patch_merger_autoscales_max_mem_tokens():
+    # 1. Trainer auto-scales max_mem_tokens=6144 when --aniso-patch-merger is set without explicit override
+    ns_aniso = t.build_arg_parser().parse_args(
+        ["--out-dir", "OUT", "--preset", "iter15_pro200m", "--aniso-patch-merger"]
+    )
+    cfg_aniso = t._build_cfg_from_args(ns_aniso)
+    assert cfg_aniso.aniso_patch_merger is True
+    assert cfg_aniso.max_mem_tokens == 6144
+
+    # 2. Explicit user override is respected even with --aniso-patch-merger
+    ns_override = t.build_arg_parser().parse_args(
+        ["--out-dir", "OUT", "--preset", "iter15_pro200m", "--aniso-patch-merger", "--max-mem-tokens", "4096"]
+    )
+    cfg_override = t._build_cfg_from_args(ns_override)
+    assert cfg_override.aniso_patch_merger is True
+    assert cfg_override.max_mem_tokens == 4096
+
+    # 3. Standard /16 merger keeps preset default (3072)
+    ns_std = t.build_arg_parser().parse_args(["--out-dir", "OUT", "--preset", "iter15_pro200m"])
+    cfg_std = t._build_cfg_from_args(ns_std)
+    assert cfg_std.aniso_patch_merger is False
+    assert cfg_std.max_mem_tokens == 3072
+
+    # 4. recipe_iter18 explicitly sets --max-mem-tokens 6144, and apply_platform sets it for any aniso run
+    r18 = rec.get_recipe("iter18")
+    assert r18.stage("s2_full").flags["--max-mem-tokens"] == 6144
+    cmd_18, _ = rec.build_train_cmd(
+        recipe=r18, stage="s2_full", platform="colab_a100", python_exe="py",
+        train_script="train_uni_v2.py", out_dir="OUT", inputs=INPUTS,
+    )
+    assert cmd_18[cmd_18.index("--max-mem-tokens") + 1] == "6144"
+
+    cmd_ad_hoc, _ = _build(platform="colab_a100", overrides=["--aniso-patch-merger=true"])
+    assert cmd_ad_hoc[cmd_ad_hoc.index("--max-mem-tokens") + 1] == "6144"
+    cmd_ad_hoc_ov, _ = _build(
+        platform="colab_a100", overrides=["--aniso-patch-merger=true", "--max-mem-tokens=5120"]
+    )
+    assert cmd_ad_hoc_ov[cmd_ad_hoc_ov.index("--max-mem-tokens") + 1] == "5120"
+
+
+def test_is_pre_degraded_path_ignores_exp_d2_d3_d4_dirs():
+    import uni_omr as uo
+
+    # EXP-D2 / D3 / D4 directory names must NOT trigger pre-degraded bypass
+    assert uo._is_pre_degraded_path("/content/data/exp_d2_hwsim_v098/p0001.jpg") is False
+    assert uo._is_pre_degraded_path("/content/data/exp_d3_hwsim_v0104/p0001.jpg") is False
+    assert uo._is_pre_degraded_path("/content/data/exp_d4_hwsim_v0106/p0001.jpg") is False
+    assert uo._is_pre_degraded_path(r"D:\tmp\exp_d2_hwsim_v098\p0001.jpg") is False
+    assert uo._is_pre_degraded_path(Path("/content/data/exp_d3_hwsim_v0104/page_0042.png")) is False
+
+    # Genuine photo-degrade directories and degraded/photo/_dN filenames MUST return True
+    assert uo._is_pre_degraded_path("/content/data/photo_degrade_iter15/p_048524.jpg") is True
+    assert uo._is_pre_degraded_path(r"D:\tmp\photo-degrade\p_0001.jpg") is True
+    assert uo._is_pre_degraded_path("data-gen/score-corpus/degraded10/page_01.jpg") is True
+    assert uo._is_pre_degraded_path("foo_d2.jpg") is True
+    assert uo._is_pre_degraded_path("foo_photo.jpg") is True
+    assert uo._is_pre_degraded_path("/content/data/clean_dir/foo_degraded.png") is True
+
+
+def test_hw_phone_photo_online_augmentations():
+    import random
+    import numpy as np
+    from PIL import Image
+    import uni_omr as uo
+
+    # Synthetic white page with crisp horizontal staff lines
+    h, w = 256, 192
+    base = np.full((h, w, 3), 245, dtype=np.uint8)
+    for y in range(20, h - 20, 12):
+        base[y : y + 2, 16 : w - 16] = 20
+    base_pil = Image.fromarray(base, mode="RGB")
+
+    # 1. Tilt-shift defocus blur (array + PIL, deterministic, spatially varying)
+    out_ts1 = uo._apply_tilt_shift_defocus(base, random.Random(11))
+    out_ts2 = uo._apply_tilt_shift_defocus(base, random.Random(11))
+    assert isinstance(out_ts1, np.ndarray) and out_ts1.shape == base.shape and out_ts1.dtype == np.uint8
+    assert np.array_equal(out_ts1, out_ts2)
+    assert not np.array_equal(out_ts1, base)
+    out_ts_pil = uo._apply_tilt_shift_defocus(base_pil, random.Random(11))
+    assert isinstance(out_ts_pil, Image.Image) and out_ts_pil.size == (w, h)
+    # Verify spatial variation: some rows stay nearly identical while others are blurred
+    row_diff = np.abs(out_ts1.astype(np.int16) - base.astype(np.int16)).mean(axis=(1, 2))
+    assert row_diff.min() < 1.0 and row_diff.max() > 5.0
+
+    # 2. Diagonal fold crease (array + PIL, deterministic, modifies image)
+    out_fc1 = uo._apply_diagonal_fold_crease(base, random.Random(22))
+    out_fc2 = uo._apply_diagonal_fold_crease(base, random.Random(22))
+    assert isinstance(out_fc1, np.ndarray) and out_fc1.shape == base.shape and out_fc1.dtype == np.uint8
+    assert np.array_equal(out_fc1, out_fc2)
+    assert not np.array_equal(out_fc1, base)
+    out_fc_pil = uo._apply_diagonal_fold_crease(base_pil, random.Random(22))
+    assert isinstance(out_fc_pil, Image.Image) and out_fc_pil.size == (w, h)
+
+    # 3. Translucent highlighter band (array + PIL, deterministic, tinted translucent ROI)
+    out_hl1 = uo._apply_translucent_highlighter_band(base, random.Random(33))
+    out_hl2 = uo._apply_translucent_highlighter_band(base, random.Random(33))
+    assert isinstance(out_hl1, np.ndarray) and out_hl1.shape == base.shape and out_hl1.dtype == np.uint8
+    assert np.array_equal(out_hl1, out_hl2)
+    assert not np.array_equal(out_hl1, base)
+    # Multiply blend never brightens pixels above original
+    assert int((out_hl1.astype(np.int16) - base.astype(np.int16)).max()) <= 0
+    out_hl_pil = uo._apply_translucent_highlighter_band(base_pil, random.Random(33))
+    assert isinstance(out_hl_pil, Image.Image) and out_hl_pil.size == (w, h)
+
+    # 4. End-to-end apply_online_augment with is_hw=True stays shape-preserving & deterministic
+    aug1 = uo.apply_online_augment(base, rng=random.Random(1234), is_hw=True)
+    aug2 = uo.apply_online_augment(base, rng=random.Random(1234), is_hw=True)
+    assert isinstance(aug1, np.ndarray) and aug1.shape == base.shape
+    assert np.array_equal(aug1, aug2)

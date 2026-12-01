@@ -191,6 +191,46 @@ def uni_omr_v2_tiny(**overrides: Any) -> UniOMRv2Config:
     return UniOMRv2Config(**params)
 
 
+def _build_cfg_from_args(args: argparse.Namespace) -> UniOMRv2Config:
+    """Resolve ``UniOMRv2Config`` from parsed CLI ``args``.
+
+    Auto-scales ``max_mem_tokens=6144`` (2x the ``/16`` default ``3072``) when
+    ``--aniso-patch-merger`` (``PatchMerger1x2``) is enabled and ``--max-mem-tokens``
+    was not explicitly overridden by the user.
+    """
+    cfg_overrides: Dict[str, Any] = dict(
+        grad_checkpoint=bool(args.grad_checkpoint),
+        dropout=float(args.dropout),
+        mixstyle_prob=float(args.mixstyle_prob),
+        tok_dropout=float(args.tok_dropout),
+        keep_ratio=float(args.keep_ratio),
+        dynamic_routing=bool(args.dynamic_routing),
+        adaptive_ink_target=bool(getattr(args, "adaptive_ink_target", True)),
+        mtp_k=int(args.mtp_k),
+        use_sys_y_aux=bool(args.use_sys_y_aux and float(args.sys_y_loss_weight) > 0.0),
+        use_sys_count_aux=bool(args.use_sys_count_aux and float(args.sys_count_loss_weight) > 0.0),
+        use_staff_seg_aux=bool(args.use_staff_seg_aux and float(args.staff_seg_loss_weight) > 0.0),
+        use_stroke_hog_head=bool(args.stroke_hog_weight > 0.0),
+    )
+    if args.max_mem_tokens is not None:
+        cfg_overrides["max_mem_tokens"] = int(args.max_mem_tokens)
+    if getattr(args, "n_axial_layers", None) is not None:
+        cfg_overrides["n_axial_layers"] = int(args.n_axial_layers)
+    if getattr(args, "n_global_layers", None) is not None:
+        cfg_overrides["n_global_layers"] = int(args.n_global_layers)
+    if getattr(args, "vrfm_band_alpha", None) is not None:
+        cfg_overrides["vrfm_band_alpha"] = float(args.vrfm_band_alpha)
+    if getattr(args, "n_register_tokens", None) is not None:
+        cfg_overrides["n_register_tokens"] = int(args.n_register_tokens)
+    if getattr(args, "rope_jitter", None) is not None:
+        cfg_overrides["rope_jitter"] = float(args.rope_jitter)
+    if bool(getattr(args, "aniso_patch_merger", False)):
+        cfg_overrides["aniso_patch_merger"] = True
+        if args.max_mem_tokens is None:
+            cfg_overrides["max_mem_tokens"] = 6144
+    return build_v2_config(args.preset, **cfg_overrides)
+
+
 def build_v2_config(preset: str, **overrides: Any) -> UniOMRv2Config:
     """Build a ``UniOMRv2Config`` from ``small_45m``, ``edge85m``, ``pro200m``, ``iter15_pro200m``, ``iter16_pro200m``, ``iter16_edge85m``, or ``tiny``."""
     p = str(preset).strip().lower()
@@ -4168,35 +4208,7 @@ def run_train_v2(args: argparse.Namespace) -> Dict[str, Any]:
         except Exception:
             pass
 
-    cfg_overrides: Dict[str, Any] = dict(
-        grad_checkpoint=bool(args.grad_checkpoint),
-        dropout=float(args.dropout),
-        mixstyle_prob=float(args.mixstyle_prob),
-        tok_dropout=float(args.tok_dropout),
-        keep_ratio=float(args.keep_ratio),
-        dynamic_routing=bool(args.dynamic_routing),
-        adaptive_ink_target=bool(getattr(args, "adaptive_ink_target", True)),
-        mtp_k=int(args.mtp_k),
-        use_sys_y_aux=bool(args.use_sys_y_aux and float(args.sys_y_loss_weight) > 0.0),
-        use_sys_count_aux=bool(args.use_sys_count_aux and float(args.sys_count_loss_weight) > 0.0),
-        use_staff_seg_aux=bool(args.use_staff_seg_aux and float(args.staff_seg_loss_weight) > 0.0),
-        use_stroke_hog_head=bool(args.stroke_hog_weight > 0.0),
-    )
-    if args.max_mem_tokens is not None:
-        cfg_overrides["max_mem_tokens"] = int(args.max_mem_tokens)
-    if getattr(args, "n_axial_layers", None) is not None:
-        cfg_overrides["n_axial_layers"] = int(args.n_axial_layers)
-    if getattr(args, "n_global_layers", None) is not None:
-        cfg_overrides["n_global_layers"] = int(args.n_global_layers)
-    if getattr(args, "vrfm_band_alpha", None) is not None:
-        cfg_overrides["vrfm_band_alpha"] = float(args.vrfm_band_alpha)
-    if getattr(args, "n_register_tokens", None) is not None:
-        cfg_overrides["n_register_tokens"] = int(args.n_register_tokens)
-    if getattr(args, "rope_jitter", None) is not None:
-        cfg_overrides["rope_jitter"] = float(args.rope_jitter)
-    if bool(getattr(args, "aniso_patch_merger", False)):
-        cfg_overrides["aniso_patch_merger"] = True
-    cfg = build_v2_config(args.preset, **cfg_overrides)
+    cfg = _build_cfg_from_args(args)
 
     use_bf16 = bool(args.bf16 and device.type == "cuda")
     strip_batch_size = (

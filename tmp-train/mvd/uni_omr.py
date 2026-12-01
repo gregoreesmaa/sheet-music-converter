@@ -3126,6 +3126,161 @@ def _apply_specular_glare(img: Union[Image.Image, np.ndarray], rng: Any) -> Unio
     return Image.fromarray(out_arr, mode="L" if is_gray else "RGB") if is_pil else out_arr
 
 
+def _apply_diagonal_fold_crease(img: Union[Image.Image, np.ndarray], rng: Any) -> Union[Image.Image, np.ndarray]:
+    """Fast diagonal paper-fold crease (shadow valley + specular ridge) via 96x96 mask upsample."""
+    is_pil = isinstance(img, Image.Image)
+    if is_pil:
+        is_gray = img.mode == "L"
+        src_img = img if img.mode in ("L", "RGB") else img.convert("RGB")
+        w, h = src_img.size
+        if w < 32 or h < 32:
+            return src_img
+        arr = np.asarray(src_img, dtype=np.uint8)
+    else:
+        arr = np.asarray(img, dtype=np.uint8)
+        is_gray = arr.ndim == 2
+        h, w = arr.shape[:2]
+        if w < 32 or h < 32:
+            return arr
+
+    mw, mh = 96, 96
+    xs = np.linspace(0.0, 1.0, mw, dtype=np.float32).reshape(1, mw)
+    ys = np.linspace(0.0, 1.0, mh, dtype=np.float32).reshape(mh, 1)
+    cx = rng.uniform(0.20, 0.80)
+    cy = rng.uniform(0.20, 0.80)
+    sign = 1.0 if rng.random() < 0.5 else -1.0
+    theta = sign * rng.uniform(0.25, 1.32)  # ~14..76 deg diagonal crease
+    ct = np.float32(math.cos(theta))
+    st = np.float32(math.sin(theta))
+    d = (xs - cx) * ct + (ys - cy) * st
+
+    width = np.float32(rng.uniform(0.008, 0.022))
+    shadow_depth = np.float32(rng.uniform(0.14, 0.34))
+    ridge_gain = np.float32(rng.uniform(0.05, 0.14))
+    plane_step = np.float32(rng.uniform(0.02, 0.06))
+
+    inv_w = np.float32(1.0) / width
+    valley = np.exp(-((d - np.float32(0.55) * width) * inv_w) ** 2)
+    ridge = np.exp(-((d + np.float32(0.55) * width) * inv_w) ** 2)
+    half_plane = np.clip(d * (inv_w * np.float32(0.5)), -1.0, 1.0)
+    gain_small = np.clip(1.0 - shadow_depth * valley + ridge_gain * ridge + plane_step * half_plane, 0.45, 1.35)
+
+    # Map gain in [0, 2.0) to uint8 via scale=1/128.0 for zero float32 full-res alloc
+    mult_u8 = np.clip(np.round(gain_small * 128.0), 0.0, 255.0).astype(np.uint8)
+    if not is_gray:
+        mult_u8 = np.repeat(mult_u8[..., None], 3, axis=2)
+
+    if _cv2 is not None:
+        mult_full = _cv2.resize(mult_u8, (w, h), interpolation=_cv2.INTER_LINEAR)
+        out_arr = _cv2.multiply(arr, mult_full, scale=1.0 / 128.0)
+    else:
+        mult_pil = Image.fromarray(mult_u8, mode="L" if is_gray else "RGB").resize(
+            (w, h), Image.Resampling.BILINEAR
+        )
+        mult_u16 = np.asarray(mult_pil, dtype=np.uint16)
+        out_arr = np.minimum((arr.astype(np.uint16) * mult_u16 + 64) >> 7, 255).astype(np.uint8)
+    return Image.fromarray(out_arr, mode="L" if is_gray else "RGB") if is_pil else out_arr
+
+
+def _apply_translucent_highlighter_band(img: Union[Image.Image, np.ndarray], rng: Any) -> Union[Image.Image, np.ndarray]:
+    """Fast translucent neon highlighter band via multiply-blend on a small ROI (preserves ink legibility)."""
+    is_pil = isinstance(img, Image.Image)
+    if is_pil:
+        is_gray = img.mode == "L"
+        src_img = img if img.mode in ("L", "RGB") else img.convert("RGB")
+        w, h = src_img.size
+        if w < 32 or h < 32 or is_gray:
+            return src_img
+        out_arr = np.array(src_img, dtype=np.uint8, copy=True)
+    else:
+        src_arr = np.asarray(img, dtype=np.uint8)
+        if src_arr.ndim != 3 or src_arr.shape[2] != 3:
+            return src_arr
+        h, w = src_arr.shape[:2]
+        if w < 32 or h < 32:
+            return src_arr
+        out_arr = src_arr.copy()
+
+    palette = (
+        (255.0, 250.0, 120.0),  # yellow
+        (165.0, 255.0, 145.0),  # green
+        (255.0, 175.0, 215.0),  # pink
+        (150.0, 240.0, 255.0),  # cyan
+        (255.0, 205.0, 130.0),  # orange
+    )
+    n_bands = 1 if rng.random() < 0.75 else 2
+    for _ in range(n_bands):
+        col = rng.choice(palette)
+        alpha = rng.uniform(0.28, 0.52)
+        bh = max(4, int(round(h * rng.uniform(0.015, 0.045))))
+        y0 = rng.randint(max(0, int(h * 0.06)), max(0, h - bh - max(1, int(h * 0.06))))
+        y1 = min(h, y0 + bh)
+        x0 = rng.randint(int(w * 0.04), max(int(w * 0.04), int(w * 0.55)))
+        bw = max(8, int(round(w * rng.uniform(0.18, 0.55))))
+        x1 = min(w, x0 + bw)
+        if y1 <= y0 or x1 <= x0:
+            continue
+        # Soft vertical feather at top/bottom 2px so band edges look natural
+        band_h = y1 - y0
+        v_prof = np.ones((band_h, 1, 1), dtype=np.float32)
+        if band_h >= 6:
+            v_prof[0, 0, 0] = 0.45
+            v_prof[1, 0, 0] = 0.80
+            v_prof[-2, 0, 0] = 0.80
+            v_prof[-1, 0, 0] = 0.45
+        eff_alpha = v_prof * np.float32(alpha)
+        color_norm = np.array([col[0] / 255.0, col[1] / 255.0, col[2] / 255.0], dtype=np.float32).reshape(1, 1, 3)
+        mult = 1.0 - eff_alpha * (1.0 - color_norm)
+        roi = out_arr[y0:y1, x0:x1].astype(np.float32) * mult
+        out_arr[y0:y1, x0:x1] = np.clip(roi, 0.0, 255.0).astype(np.uint8)
+
+    return Image.fromarray(out_arr, mode="RGB") if is_pil else out_arr
+
+
+def _apply_tilt_shift_defocus(img: Union[Image.Image, np.ndarray], rng: Any) -> Union[Image.Image, np.ndarray]:
+    """Spatially-varying tilt-shift defocus blur (top/bottom/band, sigma=1.2..2.6) for phone-photo HW."""
+    is_pil = isinstance(img, Image.Image)
+    if is_pil:
+        src_img = img if img.mode == "RGB" else img.convert("RGB")
+        w, h = src_img.size
+        if w < 32 or h < 32:
+            return src_img
+        arr = np.asarray(src_img, dtype=np.uint8)
+    else:
+        arr = np.asarray(img, dtype=np.uint8)
+        h, w = arr.shape[:2]
+        if w < 32 or h < 32:
+            return arr
+
+    sigma = rng.uniform(1.2, 2.6)
+    blurred = _fast_gaussian_blur(arr, sigma)
+    assert isinstance(blurred, np.ndarray)
+
+    ys = np.linspace(0.0, 1.0, h, dtype=np.float32)
+    mode = rng.choice(("top", "bottom", "band"))
+    ramp = max(0.08, rng.uniform(0.10, 0.22))
+    if mode == "top":
+        cut = rng.uniform(0.22, 0.46)
+        alpha = np.clip((cut + ramp * 0.5 - ys) / ramp, 0.0, 1.0)
+    elif mode == "bottom":
+        cut = rng.uniform(0.54, 0.78)
+        alpha = np.clip((ys - (cut - ramp * 0.5)) / ramp, 0.0, 1.0)
+    else:
+        # Sharp focus band in the middle; top & bottom out of focus
+        center = rng.uniform(0.28, 0.72)
+        half_band = rng.uniform(0.15, 0.28)
+        dist = np.abs(ys - center)
+        alpha = np.clip((dist - half_band) / ramp, 0.0, 1.0)
+
+    a_u16 = np.clip(np.round(alpha * 256.0), 0.0, 256.0).astype(np.uint16).reshape(h, 1, 1)
+    if arr.ndim == 2:
+        a_u16 = a_u16.reshape(h, 1)
+    out_arr = ((arr.astype(np.uint16) * (256 - a_u16) + blurred.astype(np.uint16) * a_u16 + 128) >> 8).astype(
+        np.uint8
+    )
+    return Image.fromarray(out_arr, mode="RGB") if is_pil else out_arr
+
+
 def _apply_thin_ink_dropout(img: Union[Image.Image, np.ndarray], rng: Any) -> Union[Image.Image, np.ndarray]:
     """Fast thin-ink / staff-line dropout & faint pencil erosion via masked morphological dilation."""
     is_pil = isinstance(img, Image.Image)
@@ -4025,12 +4180,24 @@ def apply_online_augment(
     if r.random() < 0.15 and orig_w >= 32 and orig_h >= 32:
         out = _apply_specular_glare(out, r)
 
+    # E4. Diagonal paper-fold crease (p=0.12)
+    if r.random() < 0.12 and orig_w >= 32 and orig_h >= 32:
+        out = _apply_diagonal_fold_crease(out, r)
+
+    # E5. Translucent neon highlighter band (p=0.08)
+    if r.random() < 0.08 and orig_w >= 32 and orig_h >= 32:
+        out = _apply_translucent_highlighter_band(out, r)
+
     # F1. Low-res round-trip + defocus + contrast compression (no >=1280px gate; both HW & printed)
     lowres_p = (0.25 if orig_w > orig_h else 0.15) if is_hw else 0.12
     if r.random() < lowres_p and orig_w >= 32 and orig_h >= 32:
         out = _apply_hw_lowres_defocus_compress(out, r)
     elif r.random() < 0.28:
         out = _fast_gaussian_blur(out, r.uniform(0.3, 1.0))
+
+    # F1b. Spatially-varying tilt-shift defocus blur on HW phone photos (p=0.18, sigma=1.2..2.6)
+    if is_hw and r.random() < 0.18 and orig_w >= 32 and orig_h >= 32:
+        out = _apply_tilt_shift_defocus(out, r)
 
     # F2. JPEG compression artifacts
     if r.random() < 0.40:
@@ -4215,11 +4382,28 @@ def _cap_token_ids(ids: List[int], max_seq_len: int) -> List[int]:
 
 
 _PRE_DEGRADED_RE = re.compile(r"(?:degraded|photo|_d\d+)", re.IGNORECASE)
+_PRE_DEGRADED_DIR_RE = re.compile(r"(?:photo[-_]?degrade|degraded\d*)", re.IGNORECASE)
 
 
 def _is_pre_degraded_path(path: Any) -> bool:
-    """Return True if path indicates an already photo-degraded image."""
-    return bool(_PRE_DEGRADED_RE.search(str(path)))
+    """Return True if path indicates an already photo-degraded image.
+
+    Matches ``_PRE_DEGRADED_RE`` against the **filename** (so parent directory
+    experiment tags like ``exp_d2_hwsim_v098`` / ``exp_d3_hwsim_v0104`` do NOT
+    falsely bypass online augmentation), while still catching explicit
+    photo-degradation directories (``photo_degrade*``, ``degraded*``).
+    """
+    norm = str(path).replace("\\", "/")
+    slash = norm.rfind("/")
+    if slash >= 0:
+        parent, name = norm[:slash], norm[slash + 1 :]
+    else:
+        parent, name = "", norm
+    if _PRE_DEGRADED_RE.search(name):
+        return True
+    if parent and _PRE_DEGRADED_DIR_RE.search(parent):
+        return True
+    return False
 
 
 def _maybe_canonicalize_voices(tokens: List[str], enabled: bool) -> List[str]:

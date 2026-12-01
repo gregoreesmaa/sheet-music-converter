@@ -297,6 +297,7 @@ def recipe_iter18() -> Recipe:
         {
             "--stratified-preset": "v6_hw85",
             "--aniso-patch-merger": True,
+            "--max-mem-tokens": 6144,
             "--use-sys-y-aux": True,
             "--sys-y-loss-weight": 0.25,
             "--struct-token-loss-weight": 3.0,
@@ -365,13 +366,15 @@ def apply_platform(flags: Mapping[str, Any], platform: str, *, vram_gb: Optional
         out.pop("--torch-compile-mode", None)
         warns.append("dropped --torch-compile on local Windows (Linux CUDA A100/H100 only)")
     bs, ga = prof.batch_size, prof.grad_accum
-    if out.get("--aniso-patch-merger") and bs > 1:
-        bs = max(1, bs // 2)
-        ga = ga * (prof.batch_size // bs)
-        warns.append(
-            f"halved --batch-size {prof.batch_size}->{bs} (grad-accum {prof.grad_accum}->{ga}) "
-            f"for --aniso-patch-merger VRAM safety on {platform}"
-        )
+    if out.get("--aniso-patch-merger"):
+        out.setdefault("--max-mem-tokens", 6144)
+        if bs > 1:
+            bs = max(1, bs // 2)
+            ga = ga * (prof.batch_size // bs)
+            warns.append(
+                f"halved --batch-size {prof.batch_size}->{bs} (grad-accum {prof.grad_accum}->{ga}) "
+                f"for --aniso-patch-merger VRAM safety on {platform}"
+            )
     out["--batch-size"] = bs
     out["--grad-accum"] = ga
     out["--num-workers"] = prof.num_workers
