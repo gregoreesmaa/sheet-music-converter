@@ -81,7 +81,7 @@ For each item, record: **Root Cause → Affected Metric(s) → Exact Bucket `(A/
 
 ## Step 4 — Verify, Commit & Feed Into Next Iteration
 
-1. **Zero-Drop Disposition Rule (act on ALL ready findings immediately):** Every finding across all 6 scouts MUST receive an explicit disposition — **`ACT-NOW`** (dispatched immediately in parallel CPU subagents across Buckets A/B/C/D without waiting for user prompting), **`DEFER-BLOCKED`** (genuine hard dependency such as frozen `v0.2` scorer or future GPU stage, logged in `todo.md`), or **`DROP`** (explicit low-ROI rationale logged in `todo.md`). **Never silently drop or park a ready finding.**
+1. **Zero-Drop Disposition Rule (act on ALL ready findings immediately):** Every finding across all 6 scouts MUST receive an explicit disposition — **`ACT-NOW`** (dispatched immediately in parallel CPU subagents across Buckets A/B/C/D without waiting for user prompting), **`DEFER-BLOCKED`** (genuine hard dependency such as frozen `v0.2` scorer or future GPU stage, logged in `todo.md`), or **`DROP`** (disputing/rejecting unnecessary or low-ROI recommendations is explicitly allowed — just state your evidence-backed rationale and log it in `todo.md`). **Never silently drop or park a ready finding.**
 2. **Unit-test every fix on CPU** before touching the GPU:
    - Run relevant unit suites (`test_uni_omr.py`, `test_uni_decode.py`, `bekern2musicxml` round-trip tests, `omr-northstar` / `cer.py` tests).
    - Re-score affected NorthStar pieces on CPU (or verify `Oracle GT == 1.0` for Bucket D harness fixes) to prove the fix works without regressions.
