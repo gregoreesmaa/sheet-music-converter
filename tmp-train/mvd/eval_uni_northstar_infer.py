@@ -200,6 +200,9 @@ def main() -> int:
             mem_blank=None,
         )
         seq_ids = seq[0].detach().cpu().tolist()
+        del img_t, seq
+        if device.type == "cuda":
+            torch.cuda.empty_cache()
         toks = E.decode_uni_compat(seq_ids, vocab_size=int(cfg.vocab_size), skip_special=True)
         hit_eos = eos_id in seq_ids[1:]
         if not hit_eos:
