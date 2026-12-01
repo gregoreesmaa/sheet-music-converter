@@ -412,6 +412,11 @@ class UniOMRv2EncoderONNX(nn.Module):
         enc = model.encoder
         self.axial_layers = enc.axial_layers
         self.patch_merger = enc.patch_merger
+        self.aniso_patch_merger = bool(getattr(model.cfg, "aniso_patch_merger", False)) or isinstance(
+            enc.patch_merger, uni_omr_v2.PatchMerger1x2
+        )
+        self.patch_stride_h = 8 if self.aniso_patch_merger else 16
+        self.patch_stride_w = 16
         self.router = enc.router
         self.pos2d_proj = enc.pos2d_proj
         self.n_register_tokens = int(model.cfg.n_register_tokens) if enc.register_tokens is not None else 0
@@ -567,10 +572,13 @@ class UniOMRv2EncoderONNX(nn.Module):
         return x
 
     def _patch_merger_4d_onnx(self, x: torch.Tensor, h_m: Any, w_m: Any) -> torch.Tensor:
-        """4D PatchMerger2x2 for B=1 (zero 6D permute)."""
+        """4D PatchMerger2x2 or PatchMerger1x2 for B=1 (zero 6D permute)."""
         pm = self.patch_merger
         x = _rms_norm_onnx(x, pm.norm.weight, pm.norm.eps)
-        x = x.reshape(h_m, 2, w_m, 2 * self.d_model).transpose(1, 2).reshape(1, h_m, w_m, 4 * self.d_model)
+        if self.aniso_patch_merger:
+            x = x.reshape(1, h_m, w_m, 2 * self.d_model)
+        else:
+            x = x.reshape(h_m, 2, w_m, 2 * self.d_model).transpose(1, 2).reshape(1, h_m, w_m, 4 * self.d_model)
         return pm.fc2(F.silu(pm.fc1(x)))
 
     def _compute_ink_and_paper_gate_f32(
@@ -631,8 +639,8 @@ class UniOMRv2EncoderONNX(nn.Module):
         )
         local_ink = ((local_bg - luma) / local_bg.clamp(min=0.15)).clamp(0.0, 1.0) * paper_px
 
-        # Merged grid is /16 (H, W are multiples of 16 -> exact fixed-stride pooling).
-        ks = (16, 16)
+        # Merged grid is /16x/16 (PatchMerger2x2) or /8x/16 (PatchMerger1x2).
+        ks = (self.patch_stride_h, self.patch_stride_w)
         ink_max = F.max_pool2d(local_ink, kernel_size=ks, stride=ks)
         ink_avg = F.avg_pool2d(local_ink, kernel_size=ks, stride=ks)
         local_ink_grid = 0.5 * ink_max + 0.5 * ink_avg
@@ -685,8 +693,8 @@ class UniOMRv2EncoderONNX(nn.Module):
         tokens_flat = merged_2d.permute(0, 2, 3, 1).reshape(1, -1, self.d_model)  # (1, N, D)
 
         if self.static_hw is not None:
-            h_m = self.static_hw[0] // 16
-            w_m = self.static_hw[1] // 16
+            h_m = self.static_hw[0] // self.patch_stride_h
+            w_m = self.static_hw[1] // self.patch_stride_w
             n_total = h_m * w_m
             ys = torch.arange(h_m, dtype=torch.float32)
             xs = torch.arange(w_m, dtype=torch.float32)
@@ -830,8 +838,8 @@ class UniOMRv2EncoderONNX(nn.Module):
         if self.static_hw is not None:
             h_p = self.static_hw[0] // 8
             w_p = self.static_hw[1] // 8
-            h_m = self.static_hw[0] // 16
-            w_m = self.static_hw[1] // 16
+            h_m = self.static_hw[0] // self.patch_stride_h
+            w_m = self.static_hw[1] // self.patch_stride_w
             h_m_t = None
             w_m_t = None
             row_cos, row_sin = self._axial_rope_onnx(w_p, None)
@@ -844,9 +852,9 @@ class UniOMRv2EncoderONNX(nn.Module):
             w_p = feat_2d.shape[3]
             h_p_t = f_shape[2]
             w_p_t = f_shape[3]
-            h_m = h_p // 2
+            h_m = h_p if self.aniso_patch_merger else (h_p // 2)
             w_m = w_p // 2
-            h_m_t = h_p_t // 2
+            h_m_t = h_p_t if self.aniso_patch_merger else (h_p_t // 2)
             w_m_t = w_p_t // 2
             row_cos, row_sin = self._axial_rope_onnx(w_p, w_p_t)
             col_cos, col_sin = self._axial_rope_onnx(h_p, h_p_t)
@@ -2596,7 +2604,8 @@ def _export_npu_target(
     cross_k_pack_heads, cross_k_pack_width = _cross_k_pack_dims(cfg)
 
     # Compute exact static k_mem produced by encoder for this bucket.
-    n_grid = (h_st // 16) * (w_st // 16)
+    patch_stride_h = 8 if bool(getattr(cfg, "aniso_patch_merger", False)) else 16
+    n_grid = (h_st // patch_stride_h) * (w_st // 16)
     n_bg = int(model.encoder.router.n_bg_summary)
     eff_k_kept = max(1, min(n_grid - 1 if n_grid > 1 else 1, int(npu_k_mem) - n_bg))
     eff_k_mem = eff_k_kept + n_bg
@@ -2830,6 +2839,7 @@ def export_all_targets(
             "vocab_size": int(cfg.vocab_size),
             "mtp_k": int(cfg.mtp_k),
             "max_mem_tokens": int(cfg.max_mem_tokens),
+            "aniso_patch_merger": bool(getattr(cfg, "aniso_patch_merger", False)),
         },
         "targets": target_entries,
     }

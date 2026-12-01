@@ -1606,5 +1606,79 @@ class TestExportUniV2ONNXFlagshipTiny(unittest.TestCase):
                 onnx.checker.check_model(str(self.out_fp32 / entry[key]))
 
 
+class TestAnisoPatchMergerExport(unittest.TestCase):
+    """Iter 17 PatchMerger1x2 (aniso_patch_merger=True) + SysYHead ONNX parity."""
+
+    def test_aniso_patch_merger_dynamic_and_static_parity(self) -> None:
+        torch.manual_seed(17)
+        cfg = uni_omr_v2.UniOMRv2Config(
+            d_model=64,
+            n_heads=4,
+            n_kv_heads=2,
+            n_axial_layers=0,
+            n_global_layers=2,
+            n_dec_layers=4,
+            vocab_size=32,
+            pad_id=0,
+            bos_id=1,
+            eos_id=2,
+            sys_id=3,
+            backbone_channels=(16, 32, 48, 64),
+            backbone_blocks=(1, 1, 1, 1),
+            aniso_patch_merger=True,
+            use_sys_y_aux=True,
+            use_yoco_cla=True,
+            yoco_cross_banks=(0, 2),
+            yoco_cross_kv_heads=4,
+            yoco_self_kv_heads=2,
+            use_diff_cross_attn=True,
+            use_coordkey_ca=True,
+            coord_dim=8,
+            coord_mlp_hidden=16,
+            coord_n_freqs=4,
+            mode_gate_layers=2,
+            mode_gate_rank=8,
+            use_chained_mtp=True,
+            use_quantvla_head_temp=True,
+            mtp_k=4,
+            max_mem_tokens=128,
+        )
+        model = uni_omr_v2.UniOMRv2Net(cfg).eval()
+        self.assertIsInstance(model.encoder.patch_merger, uni_omr_v2.PatchMerger1x2)
+        self.assertIsNotNone(model.sys_y_head)
+
+        img_t = torch.rand(1, 3, 128, 96, dtype=torch.float32)
+        img_np = img_t.numpy()
+        with torch.no_grad():
+            pt_mem, _, pt_rinfo = model.encode_image(img_t, return_aux=False)
+            self.assertEqual(pt_rinfo["grid_hw"], (16, 6))
+            pt_banks = model.precompute_cross_kv(pt_mem, coord_feat=pt_rinfo["coord_feat"])
+            pt_cks = [pt_banks["cross_banks"][model._cross_bank_of_layer[i]][0].numpy() for i in range(cfg.n_dec_layers)]
+            pt_cvs = [pt_banks["cross_banks"][model._cross_bank_of_layer[i]][1].numpy() for i in range(cfg.n_dec_layers)]
+
+        with tempfile.TemporaryDirectory() as td:
+            out_dir = Path(td)
+            manifest = exp.export_all_targets(
+                model=model,
+                cfg=cfg,
+                out_dir=out_dir,
+                targets=("webgpu", "cpu"),
+                quantize=False,
+                dummy_hw=(128, 128),
+            )
+            self.assertTrue(manifest["model"]["aniso_patch_merger"])
+            for target in ("webgpu", "cpu"):
+                entry = manifest["targets"][target]
+                enc_sess = _make_ort_session(out_dir / entry["encoder_file"])
+                outs = enc_sess.run(None, {"image": img_np})
+                n_dec = cfg.n_dec_layers
+                ort_cks, ort_cvs = outs[:n_dec], outs[n_dec:]
+                max_diff = max(
+                    max(float(np.max(np.abs(a - b))) for a, b in zip(ort_cks, pt_cks)),
+                    max(float(np.max(np.abs(a - b))) for a, b in zip(ort_cvs, pt_cvs)),
+                )
+                self.assertLess(max_diff, 1e-3, f"aniso {target} encoder diff={max_diff}")
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

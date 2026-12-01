@@ -65,7 +65,9 @@ sendClientLog('info', 'client_boot', {
 });
 
 // DOM refs
+const DEFAULT_MODEL_KEY = 'iter17a_4k';
 const MODEL_DIRS = {
+  iter17a_4k: './models/iter17a_4k',
   student: './models',
   iter14: './models/iter14',
   iter15: './models/iter15',
@@ -74,7 +76,7 @@ function modelLabelForDir(dir) {
   for (const [key, path] of Object.entries(MODEL_DIRS)) {
     if (path === dir) return key;
   }
-  return dir || 'student';
+  return dir || DEFAULT_MODEL_KEY;
 }
 const els = {
   badgeBackend: document.getElementById('badge-backend'),
@@ -323,10 +325,10 @@ function initWorker() {
 
   const params = new URLSearchParams(location.search);
   const forceBackend = params.get('backend') || undefined;
-  const modelKey = params.get('model') || 'student';
-  const modelDir = MODEL_DIRS[modelKey] || MODEL_DIRS.student;
+  const modelKey = params.get('model') || DEFAULT_MODEL_KEY;
+  const modelDir = MODEL_DIRS[modelKey] || MODEL_DIRS[DEFAULT_MODEL_KEY];
   if (els.modelPicker) {
-    els.modelPicker.value = MODEL_DIRS[modelKey] ? modelKey : 'student';
+    els.modelPicker.value = MODEL_DIRS[modelKey] ? modelKey : DEFAULT_MODEL_KEY;
     els.modelPicker.addEventListener('change', () => {
       params.set('model', els.modelPicker.value);
       location.search = params.toString();
