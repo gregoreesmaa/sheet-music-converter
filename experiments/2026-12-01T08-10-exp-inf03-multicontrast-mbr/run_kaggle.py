@@ -125,9 +125,14 @@ def _setup_repos_and_rust() -> Tuple[Path, Path, Path]:
     mscz_root = WORK_ROOT / "mscz-rs"
 
     if not (repo_root / ".git").exists():
-        _run_cmd(["git", "clone", "--depth", "1", REPO_GIT_URL, str(repo_root)])
+        _run_cmd(["git", "clone", "--depth", "1", "--branch", "master", "--single-branch", REPO_GIT_URL, str(repo_root)])
     else:
-        _run_cmd(["git", "pull", "--ff-only"], cwd=repo_root)
+        _run_cmd(["git", "fetch", "--depth", "1", "origin", "master"], cwd=repo_root)
+        _run_cmd(["git", "checkout", "-B", "master", "FETCH_HEAD"], cwd=repo_root)
+
+    assert (repo_root / "tmp-train" / "mvd" / "decode_flags.py").exists(), (
+        f"Expected tmp-train/mvd/decode_flags.py on master in {repo_root}"
+    )
 
     if not (mscz_root / ".git").exists():
         _run_cmd(["git", "clone", "--depth", "1", MSCZ_GIT_URL, str(mscz_root)])
@@ -481,7 +486,7 @@ def main() -> None:
     from huggingface_hub import HfApi, hf_hub_download
 
     import decode_flags as _dflags  # type: ignore
-    import eval_suite31_gate as esg  # type: ignore
+    import eval_sys_gate as esg  # type: ignore
     import eval_uni_suite31 as ev  # type: ignore
     import preprocess_archival  # type: ignore
     import uni_omr  # type: ignore
