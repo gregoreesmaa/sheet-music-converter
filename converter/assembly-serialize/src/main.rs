@@ -7,7 +7,10 @@ use std::process::ExitCode;
 
 use assembly_serialize::{
     bekern::{to_bekern, to_bekern_full, to_bekern_v2},
-    decode::{decode_bekern, decode_bekern_unmerged},
+    decode::{
+        decode_bekern, decode_bekern_lenient, decode_bekern_unmerged,
+        decode_bekern_unmerged_lenient, DecodeWarnings,
+    },
     lattice::{rank_measures, read_lattice},
     example_input, has_errors,
     musicxml_import::{
@@ -200,6 +203,10 @@ struct BekernDecodeArgs {
     /// Where to write the decoded note-list JSON.
     #[arg(long)]
     out: PathBuf,
+    /// Loss-tolerant OMR recovery: skip stray invalid/orphan tokens and drop
+    /// unmatched closers instead of failing the whole page with exit code 1.
+    #[arg(long, default_value_t = false)]
+    lenient: bool,
 }
 
 #[derive(Args, Debug)]
@@ -218,6 +225,10 @@ struct Bekern2MusicxmlArgs {
     /// `<out>/<stem>_lattice.json`, ranked for review.
     #[arg(long)]
     lattice_in: Option<PathBuf>,
+    /// Loss-tolerant OMR recovery: skip stray invalid/orphan tokens and drop
+    /// unmatched closers instead of failing the whole page with exit code 1.
+    #[arg(long, default_value_t = false)]
+    lenient: bool,
 }
 
 #[derive(Args, Debug)]
@@ -432,8 +443,26 @@ fn cmd_bekern2musicxml(a: &Bekern2MusicxmlArgs) -> Result<(), Err> {
         fs::read_to_string(&a.input).map_err(|e| format!("read {}: {e}", a.input.display()))?;
     // Link-faithful decode: the strict-xml oracle compares tie
     // segments, so every tie link must render as its own note.
-    let input =
-        decode_bekern_unmerged(&text).map_err(|e| format!("{}: {e}", a.input.display()))?;
+    let (input, warnings) = if a.lenient {
+        decode_bekern_unmerged_lenient(&text)
+            .map_err(|e| format!("{}: {e}", a.input.display()))?
+    } else {
+        (
+            decode_bekern_unmerged(&text).map_err(|e| format!("{}: {e}", a.input.display()))?,
+            DecodeWarnings::default(),
+        )
+    };
+    if a.lenient && !warnings.is_empty() {
+        eprintln!(
+            "warning: {}: lenient decode recovered {} issue(s) (malformed_headers={}, unclosed_spans={}, orphan_closers={}, skipped_tokens={})",
+            a.input.display(),
+            warnings.total(),
+            warnings.malformed_headers,
+            warnings.unclosed_spans,
+            warnings.orphan_closers,
+            warnings.skipped_tokens
+        );
+    }
     let stem = a
         .stem
         .clone()
@@ -712,7 +741,25 @@ fn cmd_split(a: &SplitArgs) -> Result<(), Err> {
 fn cmd_bekern_decode(a: &BekernDecodeArgs) -> Result<(), Err> {
     let text =
         fs::read_to_string(&a.input).map_err(|e| format!("read {}: {e}", a.input.display()))?;
-    let score = decode_bekern(&text).map_err(|e| format!("{}: {e}", a.input.display()))?;
+    let (score, warnings) = if a.lenient {
+        decode_bekern_lenient(&text).map_err(|e| format!("{}: {e}", a.input.display()))?
+    } else {
+        (
+            decode_bekern(&text).map_err(|e| format!("{}: {e}", a.input.display()))?,
+            DecodeWarnings::default(),
+        )
+    };
+    if a.lenient && !warnings.is_empty() {
+        eprintln!(
+            "warning: {}: lenient decode recovered {} issue(s) (malformed_headers={}, unclosed_spans={}, orphan_closers={}, skipped_tokens={})",
+            a.input.display(),
+            warnings.total(),
+            warnings.malformed_headers,
+            warnings.unclosed_spans,
+            warnings.orphan_closers,
+            warnings.skipped_tokens
+        );
+    }
     let n: usize = score.parts.iter().map(|p| p.notes.len()).sum();
     write_file(&a.out, serde_json::to_string_pretty(&score)?.as_bytes())?;
     println!(
@@ -786,6 +833,7 @@ mod cli_tests {
             out: out.clone(),
             stem,
             lattice_in: None,
+            lenient: false,
         })
         .expect("bekern2musicxml succeeds");
         (dir, out)
@@ -896,6 +944,7 @@ mod cli_tests {
             out: hyp_out.clone(),
             stem: Some("page".to_string()),
             lattice_in: None,
+            lenient: false,
         })
         .expect("bekern2musicxml succeeds");
 
@@ -932,6 +981,7 @@ mod cli_tests {
             out: dir.join("out"),
             stem: None,
             lattice_in: None,
+            lenient: false,
         })
         .expect_err("truncated stream must fail");
         assert!(
@@ -964,6 +1014,7 @@ mod cli_tests {
             out: out.clone(),
             stem: Some("page".to_string()),
             lattice_in: Some(lat),
+            lenient: false,
         })
         .expect("bekern2musicxml with lattice succeeds");
         let text =
@@ -997,6 +1048,7 @@ mod cli_tests {
             out: dir.join("out"),
             stem: Some("page".to_string()),
             lattice_in: Some(lat),
+            lenient: false,
         })
         .expect_err("bad lattice must fail");
         assert!(err.to_string().contains("confidence"), "names the violation: {err}");
@@ -1030,10 +1082,63 @@ mod cli_tests {
             out: out_mxl.clone(),
             stem: Some("p1".to_string()),
             lattice_in: None,
+            lenient: false,
         })
         .expect("bekern2musicxml auto-detects <schema:full>");
         let out_xml = fs::read_to_string(out_mxl.join("p1.musicxml")).expect("read xml");
         assert!(out_xml.contains("<step>C</step>"));
         assert!(out_xml.contains("<step>D</step>"));
+    }
+
+    #[test]
+    fn bekern_decode_and_musicxml_lenient_recovers_greedy_typos() {
+        let dir = scratch_dir("lenient");
+        let input = dir.join("noisy-bekern.txt");
+        // Covers the 3 exact greedy-decoding rc=1 failure classes:
+        // (1) duplicate/dangling duration ("quarter quarter C 4", "half voice-2"),
+        // (2) orphan tuplet-stop ("tuplet-stop" without matching start),
+        // (3) orphan pitch without duration ("D 4" before "quarter E 4").
+        let noisy = "clef-G-2 key+0 time-4-4 \
+            voice-1 quarter quarter C 4 half voice-2 D 4 quarter E 4 \
+            16th G 4 tuplet-stop bar";
+        fs::write(&input, noisy).expect("write noisy");
+
+        let strict_out = dir.join("strict-notes.json");
+        assert!(
+            cmd_bekern_decode(&BekernDecodeArgs {
+                input: input.clone(),
+                out: strict_out,
+                lenient: false,
+            })
+            .is_err(),
+            "strict bekern-decode must still fail on syntax typos"
+        );
+
+        let lenient_out = dir.join("lenient-notes.json");
+        cmd_bekern_decode(&BekernDecodeArgs {
+            input: input.clone(),
+            out: lenient_out.clone(),
+            lenient: true,
+        })
+        .expect("lenient bekern-decode recovers all 3 typo classes");
+        let notes_json = fs::read_to_string(&lenient_out).expect("read lenient notes");
+        let score: ScoreInput = serde_json::from_str(&notes_json).expect("valid ScoreInput json");
+        let pitches: Vec<String> = score
+            .parts
+            .iter()
+            .flat_map(|p| p.notes.iter().filter_map(|n| n.pitch.clone()))
+            .collect();
+        assert_eq!(pitches, vec!["C4", "E4", "G4"]);
+
+        let mxl_out = dir.join("mxl-lenient");
+        cmd_bekern2musicxml(&Bekern2MusicxmlArgs {
+            input,
+            out: mxl_out.clone(),
+            stem: Some("noisy".to_string()),
+            lattice_in: None,
+            lenient: true,
+        })
+        .expect("lenient bekern2musicxml succeeds");
+        assert!(mxl_out.join("noisy.musicxml").is_file());
     }
 }
