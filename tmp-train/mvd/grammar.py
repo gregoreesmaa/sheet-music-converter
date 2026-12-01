@@ -226,6 +226,7 @@ BAR_HASH_CONSEC_LIMIT = 5
 BAR_HASH_WINDOW_SIZE = 12
 BAR_HASH_WINDOW_LIMIT = 8
 MULTI_VOICE_BAR_HASH_CONSEC_LIMIT = 3
+STAFF_BAR_HIST_CAP = 12
 MAX_HEADER_STAVES_DEFAULT = 24
 SINGLE_STAFF_HEADER_REPEAT_LIMIT = 2
 SYS_DUP_SIM_THRESHOLD = 0.90
@@ -313,6 +314,7 @@ class PrefixState:
                  'completed_systems',
                  'cur_bar_tokens', 'sys_bar_hashes', 'bar_repeat_forbidden_tok',
                  'last_mv_bar_canon', 'mv_bar_consec',
+                 'cur_staff_bar_notes', 'staff_bar_history',
                  'last_was_time', 'header_clefs', 'header_keys', 'header_times',
                  'first_sys_staves', 'cur_hdr_tuple', 'completed_hdr_tuples',
                  'comp_num', 'comp_digits', 'comp_val',
@@ -403,6 +405,8 @@ class PrefixState:
         self.bar_repeat_forbidden_tok = None
         self.last_mv_bar_canon = None
         self.mv_bar_consec = 0
+        self.cur_staff_bar_notes = []
+        self.staff_bar_history = {}
         self.last_was_time = False
         self.header_clefs = 0
         self.header_keys = 0
@@ -497,6 +501,8 @@ class PrefixState:
         c.bar_repeat_forbidden_tok = self.bar_repeat_forbidden_tok
         c.last_mv_bar_canon = list(self.last_mv_bar_canon) if self.last_mv_bar_canon is not None else None
         c.mv_bar_consec = self.mv_bar_consec
+        c.cur_staff_bar_notes = list(self.cur_staff_bar_notes)
+        c.staff_bar_history = {k: list(v) for k, v in self.staff_bar_history.items()}
         c.last_was_time = self.last_was_time
         c.header_clefs = self.header_clefs
         c.header_keys = self.header_keys
@@ -629,6 +635,18 @@ class PrefixState:
     def _is_pure_rest_bar(bar_toks):
         return not any(t in STEPS for t in bar_toks)
 
+    def _commit_staff_bar_notes(self):
+        """Record current staff's canonical (dur, step, oct) bar signature across <sys>."""
+        sidx = self.staves_in_bar
+        hist = self.staff_bar_history.get(sidx)
+        if hist is None:
+            hist = []
+            self.staff_bar_history[sidx] = hist
+        hist.append(tuple(self.cur_staff_bar_notes))
+        if len(hist) > STAFF_BAR_HIST_CAP:
+            del hist[:-STAFF_BAR_HIST_CAP]
+        self.cur_staff_bar_notes = []
+
     def _record_completed_bar(self):
         if not self.cur_bar_tokens or self._is_pure_rest_bar(self.cur_bar_tokens):
             self.sys_bar_hashes.append(None)
@@ -741,6 +759,8 @@ class PrefixState:
         self.bar_repeat_forbidden_tok = None
         self.last_mv_bar_canon = None
         self.mv_bar_consec = 0
+        self.cur_staff_bar_notes = []
+        # NOTE: self.staff_bar_history deliberately persists across <sys>!
         self.last_was_time = False
         self.header_clefs = 0
         self.header_keys = 0
@@ -1119,6 +1139,10 @@ class PrefixState:
                 self.consec_bar_rest_bars += 1
             else:
                 self.consec_bar_rest_bars = 0
+            if self.cur_bar_tokens:
+                self._commit_staff_bar_notes()
+            else:
+                self.cur_staff_bar_notes = []
             self._record_completed_bar()
             self.bars_in_system += 1
             self.cur_bar_tokens = []
@@ -1164,6 +1188,7 @@ class PrefixState:
                 raise ValueError('unclosed tuplet before staff separator %r' % t)
             if self.staves_in_bar >= MAX_STAVES_PER_BAR:
                 raise ValueError('staves per bar cap exceeded (%d)' % MAX_STAVES_PER_BAR)
+            self._commit_staff_bar_notes()
             self.staves_in_bar += 1
             self._ensure_staff_spanner()
             self.seg_has_bar_rest = False
@@ -1331,6 +1356,7 @@ class PrefixState:
                 self.bar_has_pitched = True
                 self.consec_bar_rest_bars = 0
                 self.seg_has_bar_rest = False
+                self.cur_staff_bar_notes.append(t)
                 return 'dur'
             if t == REST:
                 self.ev_base = None
@@ -1402,6 +1428,7 @@ class PrefixState:
             self.ev_dots = 0
             self.ev_mods = 0
             self.ev_alters = 0
+            self.cur_staff_bar_notes.append(t)
             self.mode = 'dur'
         elif self.mode == 'grace':
             if self.allow_percussion_tab and t == UNPITCHED:
@@ -1419,6 +1446,7 @@ class PrefixState:
             self.ev_mods = 0
             self.ev_alters = 0
             self.ev_grace = True
+            self.cur_staff_bar_notes.append(t)
             self.mode = 'dur'
         elif self.mode == 'unpitched':
             if t not in DURATIONS:
@@ -1436,16 +1464,19 @@ class PrefixState:
             self.ev_dots = 0
             self.ev_mods = 0
             self.ev_alters = 0
+            self.cur_staff_bar_notes.append(t)
             self.mode = 'dur'
         elif self.mode == 'dur':
             if t not in STEPS:
                 raise ValueError('bad step token %r' % t)
             self.bar_has_pitched = True
             self.consec_bar_rest_bars = 0
+            self.cur_staff_bar_notes.append(t)
             self.mode = 'step'
         elif self.mode == 'step':
             if t not in OCTAVES:
                 raise ValueError('bad octave token %r' % t)
+            self.cur_staff_bar_notes.append(t)
             self.mode = 'pitch-tail'
         elif self.mode == 'pitch-tail':
             if self.strict and t in ALTERS and self.alter_seen:
@@ -1835,6 +1866,31 @@ class PrefixState:
                 and cur_non_cos == self.last_mv_bar_canon[:m]
             ):
                 return self.last_mv_bar_canon[m]
+        # 0c. Per-staff multi-measure (n in {2, 3, 4}) loop breaker across <sys>.
+        # Tracks per-staff canonical (dur, step, oct) bar signatures across the
+        # whole page (NOT reset on <sys>). When a staff has emitted the same
+        # non-empty n-bar pattern twice consecutively and is starting the 3rd
+        # repeat (matching >=2 note tokens of pat[0]), forbid the next
+        # loop-continuing token.
+        cur_sn = self.cur_staff_bar_notes
+        m_sn = len(cur_sn)
+        if m_sn >= 2:
+            shist = self.staff_bar_history.get(self.staves_in_bar)
+            if shist and len(shist) >= 4:
+                cur_sn_t = tuple(cur_sn)
+                for pat_n in (2, 3, 4):
+                    if len(shist) < 2 * pat_n:
+                        continue
+                    pat = shist[-pat_n:]
+                    ref_bar = pat[0]
+                    if not ref_bar or len(ref_bar) <= m_sn:
+                        continue
+                    if len(set(pat)) <= 1:
+                        continue
+                    if shist[-2 * pat_n : -pat_n] != pat:
+                        continue
+                    if cur_sn_t == ref_bar[:m_sn]:
+                        return ref_bar[m_sn]
         r = self.recent
         n = len(r)
         # 1. Conservative 8..16-token n-gram loop guard (bar: >3x, non-bar ostinato: >=8x)

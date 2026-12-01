@@ -1,7 +1,7 @@
 """Decode NorthStar dev-v1 pages (117) with a UniOMR v2 checkpoint -> per-page MusicXML.
 
-Mirrors the milestone-watch recipe: max-dim 1536, max-len 3584, grammar +
-MTP-spec decoding, oemer dewarp, bf16, cuDNN off; bekern -> MusicXML via
+Mirrors the milestone-watch recipe: max-dim 1536, max-len 4096, grammar +
+MTP-spec decoding, suppress-early-eos, oemer dewarp, bf16, cuDNN off; bekern -> MusicXML via
 ``dual_verifier.bekern_to_musicxml`` (Rust binary when present, else the
 python fallback — per-page status tag records which).
 """
@@ -100,6 +100,7 @@ def build_ns_flags_summary(
             "fail": int(n_fail),
             "max_len": int(max_len),
             # NorthStar has no beKern GT reference; rest_bar_excess == raw rest_bar_hyp.
+            "rest_bar_hyp_unreferenced": rest_bar_hyp_total,
             "rest_bar_hyp_total": rest_bar_hyp_total,
             "rest_bar_excess_unreferenced": True,
             "pages": dict(page_flags),
@@ -108,15 +109,19 @@ def build_ns_flags_summary(
     return summ
 
 
-def build_args() -> argparse.Namespace:
+def build_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     ap = argparse.ArgumentParser(description="UniOMR NorthStar inference to MusicXML")
     ap.add_argument("--ckpt", required=True)
     ap.add_argument("--manifest", required=True)
     ap.add_argument("--pred-dir", required=True)
     ap.add_argument("--max-dim", type=int, default=1536)
-    ap.add_argument("--max-len", type=int, default=3584)
+    ap.add_argument("--max-len", type=int, default=4096)
     ap.add_argument("--limit-pages", type=int, default=0)
-    ap.add_argument("--suppress-early-eos", action="store_true", default=False)
+    ap.add_argument(
+        "--suppress-early-eos",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+    )
     ap.add_argument("--eos-penalty", type=float, default=8.0)
     ap.add_argument("--eos-min-sys-gap", type=int, default=2)
     ap.add_argument("--eos-min-tokens-per-sys", type=int, default=180)
@@ -126,7 +131,7 @@ def build_args() -> argparse.Namespace:
     ap.add_argument("--all-rest-penalty", type=float, default=10.0)
     ap.add_argument("--max-sys-overrun", type=int, default=None)
     ap.add_argument("--max-staves-per-measure", type=int, default=None)
-    return ap.parse_args()
+    return ap.parse_args(argv)
 
 
 def main() -> int:
@@ -212,6 +217,7 @@ def main() -> int:
         hyp_toks, _ = E.stitch_uni_tokens(toks)
         # No reference bekern on NorthStar: only no_eos/rest-bar are measurable.
         pf = decode_flags.decode_flags(hit_eos=hit_eos, hyp_toks=hyp_toks)
+        pf["rest_bar_hyp_unreferenced"] = int(pf.get("rest_bar_hyp", 0) or 0)
         pf["rest_bar_excess_unreferenced"] = True
         page_flags[pid] = pf
         tag = export_page_musicxml(hyp_toks, out_xml, rust_avail=rust_avail)
@@ -238,7 +244,7 @@ def main() -> int:
     (pred_dir / "ns_infer_flags.json").write_text(json.dumps(summ, indent=2), encoding="utf-8")
     print(
         f"[ns-infer] decode flags: truncated={summ['truncated_count']} no_eos={summ['no_eos_count']} "
-        f"rest_bar_hyp={summ['rest_bar_hyp_total']} (unreferenced)",
+        f"rest_bar_hyp_unreferenced={summ['rest_bar_hyp_unreferenced']}",
         flush=True,
     )
     if n_ok_py:

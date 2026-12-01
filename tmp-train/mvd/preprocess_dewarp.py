@@ -25,6 +25,11 @@ logger = logging.getLogger(__name__)
 DEFAULT_DEWARP_PROXY_MAX_DIM = 1280
 DEFAULT_DEWARP_AUTO_SKIP_PX = 1.5
 DEFAULT_DEWARP_MAX_DY_GUARD_PX = 40.0
+DEFAULT_DEWARP_MAX_DY_GUARD_FRAC = 0.04
+DEFAULT_DESKEW_MAX_ANGLE_DEG = 8.0
+DEFAULT_DESKEW_MIN_ANGLE_DEG = 0.35
+DEFAULT_DESKEW_PROXY_MAX_DIM = 512
+DEFAULT_DESKEW_MIN_GAIN = 1.03
 
 DEFAULT_UNITSIZE_BASE_DIM = 1408
 DEFAULT_UNITSIZE_MIN_DIM = 1152
@@ -172,34 +177,33 @@ def crop_dark_borders(
     }
 
 
-def oemer_staffline_vertical_dewarp(
+def rigid_deskew_page(
     img_pil: Any,
-    auto_skip_px: float = DEFAULT_DEWARP_AUTO_SKIP_PX,
-    proxy_max_dim: int = DEFAULT_DEWARP_PROXY_MAX_DIM,
-    max_dy_guard_px: Optional[float] = DEFAULT_DEWARP_MAX_DY_GUARD_PX,
+    max_angle_deg: float = DEFAULT_DESKEW_MAX_ANGLE_DEG,
+    min_angle_deg: float = DEFAULT_DESKEW_MIN_ANGLE_DEG,
+    proxy_max_dim: int = DEFAULT_DESKEW_PROXY_MAX_DIM,
+    min_gain: float = DEFAULT_DESKEW_MIN_GAIN,
 ) -> Tuple[Any, Dict[str, Any]]:
-    """Staffline-aware vertical ``y(x)`` dewarping with fast proxy-scale estimation.
+    """Fast deterministic global rigid deskew (``[-8 deg, +8 deg]``) via horizontal projection profile.
 
-    Extracts horizontal staff-line ridge responses on a ``<= proxy_max_dim``
-    downscaled grayscale proxy, tracks sequential vertical phase shifts across
-    24 column stripes outward from the page center via 1D cross-correlation,
-    fits a Gaussian-smoothed displacement curve ``y(x)`` clamped to ``|dy| <= 3% H``,
-    and remaps the full-resolution image with replicate paper-border fill.
-
-    Clean flat pages whose peak-to-peak vertical shift is ``< auto_skip_px``
-    return the original ``img_pil`` object untouched (bit-identical, zero drift).
+    Runs a coarse-to-fine search (`0.5 deg` -> `0.1 deg`) on a ``<= 512px`` grayscale
+    vertical-gradient proxy (masked against exterior dark borders), maximizing horizontal
+    staffline projection sharpness. Auto-skips and returns ``img_pil`` untouched
+    (bit-identical) when ``|angle| < min_angle_deg`` or projection gain is below ``min_gain``.
     """
     import cv2
     import numpy as np
     from PIL import Image
-    from scipy.ndimage import gaussian_filter1d
 
     t0 = time.perf_counter()
     w, h = img_pil.size
-    if h < 128 or w < 128:
-        return img_pil, {"dewarp_ms": 0.0, "max_dy_px": 0.0, "skipped": True}
+    if h < 128 or w < 128 or float(max_angle_deg) <= 0.0:
+        return img_pil, {
+            "deskew_applied": False,
+            "deskew_angle_deg": 0.0,
+            "deskew_ms": round((time.perf_counter() - t0) * 1000.0, 2),
+        }
 
-    # Estimate the 24-stripe shift curve at <= proxy_max_dim for <80ms CPU speed.
     max_side = max(w, h)
     if proxy_max_dim > 0 and max_side > proxy_max_dim:
         scale = float(proxy_max_dim) / float(max_side)
@@ -209,11 +213,159 @@ def oemer_staffline_vertical_dewarp(
             img_pil.convert("L").resize((pw, ph), Image.Resampling.BILINEAR),
             dtype=np.float32,
         )
+    else:
+        pw, ph = w, h
+        gray = np.asarray(img_pil.convert("L"), dtype=np.float32)
+
+    border_mask = _edge_dark_border_mask(gray, dilate_px=6)
+    paper_mask = 1.0 - border_mask
+    inv = (255.0 - gray) * paper_mask
+    grad_y = np.abs(cv2.Sobel(inv, cv2.CV_32F, 0, 1, ksize=3)) * paper_mask
+    max_g = float(grad_y.max())
+    if max_g < 1e-3:
+        return img_pil, {
+            "deskew_applied": False,
+            "deskew_angle_deg": 0.0,
+            "deskew_ms": round((time.perf_counter() - t0) * 1000.0, 2),
+        }
+    edge_u8 = np.clip(grad_y * (255.0 / max_g), 0.0, 255.0).astype(np.uint8)
+    center = (pw * 0.5, ph * 0.5)
+
+    def _proj_score(angle_deg: float) -> float:
+        if angle_deg == 0.0:
+            rot = edge_u8
+        else:
+            mat = cv2.getRotationMatrix2D(center, float(angle_deg), 1.0)
+            rot = cv2.warpAffine(
+                edge_u8,
+                mat,
+                (pw, ph),
+                flags=cv2.INTER_LINEAR,
+                borderMode=cv2.BORDER_CONSTANT,
+                borderValue=0,
+            )
+        row_proj = rot.mean(axis=1, dtype=np.float32)
+        diff = np.diff(row_proj)
+        return float(np.var(row_proj) + float(np.mean(diff * diff)))
+
+    score_0 = _proj_score(0.0)
+    if score_0 <= 1e-6:
+        return img_pil, {
+            "deskew_applied": False,
+            "deskew_angle_deg": 0.0,
+            "deskew_ms": round((time.perf_counter() - t0) * 1000.0, 2),
+        }
+
+    # Coarse search at 0.5 deg steps across [-max_angle_deg, +max_angle_deg].
+    lim = float(max_angle_deg)
+    n_half = int(round(lim * 2.0))
+    best_coarse = 0.0
+    best_coarse_score = score_0
+    for k in range(-n_half, n_half + 1):
+        if k == 0:
+            continue
+        ang = k * 0.5
+        sc = _proj_score(ang)
+        if sc > best_coarse_score:
+            best_coarse_score = sc
+            best_coarse = ang
+
+    # Fine search at 0.1 deg steps around best_coarse.
+    best_angle = best_coarse
+    best_score = best_coarse_score
+    for dk in range(-5, 6):
+        ang = round(best_coarse + dk * 0.1, 2)
+        if ang < -lim or ang > lim or ang == best_coarse:
+            continue
+        sc = _proj_score(ang)
+        if sc > best_score:
+            best_score = sc
+            best_angle = ang
+
+    if abs(best_angle) < float(min_angle_deg) or best_score < score_0 * float(min_gain):
+        return img_pil, {
+            "deskew_applied": False,
+            "deskew_angle_deg": 0.0,
+            "deskew_ms": round((time.perf_counter() - t0) * 1000.0, 2),
+        }
+
+    rgb = np.asarray(img_pil.convert("RGB"))
+    mat_full = cv2.getRotationMatrix2D((w * 0.5, h * 0.5), float(best_angle), 1.0)
+    rotated = cv2.warpAffine(
+        rgb,
+        mat_full,
+        (w, h),
+        flags=cv2.INTER_LINEAR,
+        borderMode=cv2.BORDER_REPLICATE,
+    )
+    return Image.fromarray(rotated), {
+        "deskew_applied": True,
+        "deskew_angle_deg": round(float(best_angle), 2),
+        "deskew_ms": round((time.perf_counter() - t0) * 1000.0, 2),
+    }
+
+
+def oemer_staffline_vertical_dewarp(
+    img_pil: Any,
+    auto_skip_px: float = DEFAULT_DEWARP_AUTO_SKIP_PX,
+    proxy_max_dim: int = DEFAULT_DEWARP_PROXY_MAX_DIM,
+    max_dy_guard_px: Optional[float] = DEFAULT_DEWARP_MAX_DY_GUARD_PX,
+    rigid_deskew: bool = True,
+) -> Tuple[Any, Dict[str, Any]]:
+    """Staffline-aware vertical ``y(x)`` dewarping with pre-dewarp rigid deskew.
+
+    First applies fast global rigid deskew (``[-8 deg, +8 deg]``) so benign
+    2-5 deg phone tilt does not trip the residual curvature guard. Then extracts
+    horizontal staff-line ridge responses on a ``<= proxy_max_dim`` downscaled
+    grayscale proxy, tracks sequential vertical phase shifts across 24 column
+    stripes outward from the page center via 1D cross-correlation, fits a
+    Gaussian-smoothed displacement curve ``y(x)`` clamped to ``|dy| <= 3% H``,
+    guards residual curvature at ``min(40px, 0.04 * H)``, and remaps the
+    full-resolution image with replicate paper-border fill.
+
+    Clean flat pages whose rigid angle and peak-to-peak vertical shift are
+    below skip thresholds return the original ``img_pil`` object untouched
+    (bit-identical, zero drift).
+    """
+    import cv2
+    import numpy as np
+    from PIL import Image
+    from scipy.ndimage import gaussian_filter1d
+
+    t0 = time.perf_counter()
+    w, h = img_pil.size
+    if h < 128 or w < 128:
+        return img_pil, {
+            "dewarp_ms": 0.0,
+            "max_dy_px": 0.0,
+            "skipped": True,
+            "deskew_applied": False,
+            "deskew_angle_deg": 0.0,
+            "deskew_ms": 0.0,
+        }
+
+    if rigid_deskew:
+        work_pil, deskew_meta = rigid_deskew_page(img_pil)
+    else:
+        work_pil = img_pil
+        deskew_meta = {"deskew_applied": False, "deskew_angle_deg": 0.0, "deskew_ms": 0.0}
+    deskew_applied = bool(deskew_meta["deskew_applied"])
+
+    # Estimate the 24-stripe shift curve at <= proxy_max_dim for <80ms CPU speed.
+    max_side = max(w, h)
+    if proxy_max_dim > 0 and max_side > proxy_max_dim:
+        scale = float(proxy_max_dim) / float(max_side)
+        pw = max(64, int(round(w * scale)))
+        ph = max(64, int(round(h * scale)))
+        gray = np.asarray(
+            work_pil.convert("L").resize((pw, ph), Image.Resampling.BILINEAR),
+            dtype=np.float32,
+        )
         x_scale_back = float(w) / float(pw)
         y_scale_back = float(h) / float(ph)
     else:
         pw, ph = w, h
-        gray = np.asarray(img_pil.convert("L"), dtype=np.float32)
+        gray = np.asarray(work_pil.convert("L"), dtype=np.float32)
         x_scale_back = 1.0
         y_scale_back = 1.0
 
@@ -279,30 +431,43 @@ def oemer_staffline_vertical_dewarp(
     col_dy = np.interp(col_x, centers_orig, shifts_orig).astype(np.float32)
 
     peak_to_peak = float(col_dy.max() - col_dy.min())
+    eff_guard_px: Optional[float] = None
+    if max_dy_guard_px is not None and float(max_dy_guard_px) > 0.0:
+        if float(max_dy_guard_px) <= DEFAULT_DEWARP_MAX_DY_GUARD_PX:
+            eff_guard_px = min(
+                float(max_dy_guard_px), DEFAULT_DEWARP_MAX_DY_GUARD_FRAC * float(h)
+            )
+        else:
+            eff_guard_px = float(max_dy_guard_px)
+
     if peak_to_peak < float(auto_skip_px):
         ms = (time.perf_counter() - t0) * 1000.0
-        return img_pil, {
+        return work_pil, {
             "dewarp_ms": round(ms, 2),
             "max_dy_px": round(peak_to_peak, 2),
-            "skipped": True,
+            "skipped": not deskew_applied,
+            "vertical_dewarp_skipped": True,
+            "deskew_applied": deskew_applied,
+            "deskew_angle_deg": deskew_meta["deskew_angle_deg"],
+            "deskew_ms": deskew_meta["deskew_ms"],
             "guard_triggered": False,
         }
-    if (
-        max_dy_guard_px is not None
-        and float(max_dy_guard_px) > 0.0
-        and peak_to_peak > float(max_dy_guard_px)
-    ):
+    if eff_guard_px is not None and peak_to_peak > eff_guard_px:
         ms = (time.perf_counter() - t0) * 1000.0
         logger.warning(
-            "oemer_staffline_vertical_dewarp: max_dy_px=%.2f exceeds guard %.2f px; "
-            "falling back to unwarped image",
+            "oemer_staffline_vertical_dewarp: residual max_dy_px=%.2f exceeds guard %.2f px; "
+            "skipping vertical warp",
             peak_to_peak,
-            float(max_dy_guard_px),
+            eff_guard_px,
         )
-        return img_pil, {
+        return work_pil, {
             "dewarp_ms": round(ms, 2),
             "max_dy_px": round(peak_to_peak, 2),
-            "skipped": True,
+            "skipped": not deskew_applied,
+            "vertical_dewarp_skipped": True,
+            "deskew_applied": deskew_applied,
+            "deskew_angle_deg": deskew_meta["deskew_angle_deg"],
+            "deskew_ms": deskew_meta["deskew_ms"],
             "guard_triggered": True,
             "skip_reason": "max_dy_guard",
         }
@@ -311,7 +476,7 @@ def oemer_staffline_vertical_dewarp(
     row_y = np.arange(h, dtype=np.float32)[:, None]
     map_y = (row_y + col_dy[None, :]).astype(np.float32)
 
-    rgb = np.asarray(img_pil.convert("RGB"))
+    rgb = np.asarray(work_pil.convert("RGB"))
     remapped = cv2.remap(
         rgb,
         map_x,
@@ -324,6 +489,10 @@ def oemer_staffline_vertical_dewarp(
         "dewarp_ms": round(ms, 2),
         "max_dy_px": round(peak_to_peak, 2),
         "skipped": False,
+        "vertical_dewarp_skipped": False,
+        "deskew_applied": deskew_applied,
+        "deskew_angle_deg": deskew_meta["deskew_angle_deg"],
+        "deskew_ms": deskew_meta["deskew_ms"],
         "guard_triggered": False,
     }
 

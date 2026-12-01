@@ -77,6 +77,12 @@ def conversion_counters(conv_statuses: Mapping[str, str], flags: Optional[Mappin
     if flags is not None:
         out["no_eos"] = sum(1 for f in flags.values() if f.get("no_eos"))
         out["truncated"] = sum(1 for f in flags.values() if f.get("truncated"))
+        rest_hyp = sum(
+            int(f.get("rest_bar_hyp", f.get("rest_bar_excess", 0)) or 0)
+            for f in flags.values()
+        )
+        out["rest_bar_hyp_unreferenced"] = rest_hyp
+        out["rest_bar_excess_unreferenced"] = True
         out["rest_bar_excess"] = sum(int(f.get("rest_bar_excess", 0) or 0) for f in flags.values())
     return out
 
@@ -281,8 +287,9 @@ def run_suite31_eval(
     manifest_path: Path,
     out_json: Path,
     max_dim: int = 1536,
-    max_len: int = 3584,
+    max_len: int = 4096,
     use_oemer_dewarp: bool = True,
+    suppress_early_eos: bool = True,
 ) -> Dict[str, Any]:
     """Run `eval_uni_suite31.py` on `suite31_hw` (90 pages) as a clean subprocess."""
     out_json.parent.mkdir(parents=True, exist_ok=True)
@@ -304,6 +311,8 @@ def run_suite31_eval(
         "--out",
         str(out_json),
     ]
+    if suppress_early_eos:
+        cmd.append("--suppress-early-eos")
     if os.name == "nt":
         cmd.append("--no-cudnn")
     if use_oemer_dewarp:
@@ -365,9 +374,10 @@ def run_northstar_eval(
     aser_bin: Path,
     run_dir: Path,
     max_dim: int = 1536,
-    max_len: int = 3584,
+    max_len: int = 4096,
     max_mem_tokens: int = 4608,
     use_oemer_dewarp: bool = True,
+    suppress_early_eos: bool = True,
 ) -> Dict[str, Any]:
     """Run UniOMR inference on OMR-NorthStar v0.2 (117p) and score via `eval_northstar_runner.py`."""
     if str(MVD_DIR) not in sys.path:
@@ -416,6 +426,7 @@ def run_northstar_eval(
         use_grammar=True,
         strict_grammar=False,
         use_mtp_spec=True,
+        suppress_early_eos=bool(suppress_early_eos),
     )
 
     latencies: Dict[str, float] = {}
@@ -481,9 +492,12 @@ def run_northstar_eval(
                 if eos_id not in seq_ids[1:]:
                     pred_raw_toks = eus.trim_truncated_tokens(pred_raw_toks)
                 hyp_page_toks, _ = eus.stitch_uni_tokens(pred_raw_toks)
-                page_flags[pid] = dflags.decode_flags(
+                pf = dflags.decode_flags(
                     hit_eos=eos_id in seq_ids[1:], hyp_toks=hyp_page_toks
                 )
+                pf["rest_bar_hyp_unreferenced"] = int(pf.get("rest_bar_hyp", 0) or 0)
+                pf["rest_bar_excess_unreferenced"] = True
+                page_flags[pid] = pf
                 _atomic_write_text(out_bek, " ".join(hyp_page_toks) + "\n")
                 xml_str, _ok, status = _bekern_to_musicxml(
                     hyp_page_toks,
@@ -678,6 +692,7 @@ def poll_once(args: argparse.Namespace, hf_token: Optional[str]) -> int:
                     max_dim=args.max_dim,
                     max_len=args.max_len,
                     use_oemer_dewarp=not args.no_oemer_dewarp,
+                    suppress_early_eos=bool(args.suppress_early_eos),
                 )
                 if not args.skip_suite31
                 else None
@@ -694,6 +709,7 @@ def poll_once(args: argparse.Namespace, hf_token: Optional[str]) -> int:
                     max_dim=args.max_dim,
                     max_len=args.max_len,
                     use_oemer_dewarp=not args.no_oemer_dewarp,
+                    suppress_early_eos=bool(args.suppress_early_eos),
                 )
                 if not args.skip_northstar
                 else None
@@ -762,7 +778,13 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     p.add_argument("--aser-bin", type=Path, default=DEFAULT_ASER_BIN)
     p.add_argument("--leaderboard", type=Path, default=None)
     p.add_argument("--max-dim", type=int, default=1536)
-    p.add_argument("--max-len", type=int, default=3584)
+    p.add_argument("--max-len", type=int, default=4096)
+    p.add_argument(
+        "--suppress-early-eos",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Suppress premature <eos> using sys_count_pred (default: enabled).",
+    )
     p.add_argument("--no-oemer-dewarp", action="store_true")
     p.add_argument("--skip-suite31", action="store_true")
     p.add_argument("--skip-northstar", action="store_true")
