@@ -182,14 +182,36 @@ def main() -> int:
             d2_shards.append(str(r["shard"]))
     print(f"[iter18-manifest] EXP-D2: {len(d2_rows)} kept (raw={len(raw_d2)}, eval_overlap={d2_overlap})", flush=True)
 
-    # 3. Check EXP-D3 manifest (optional, auto-included when present on HF)
-    has_d3 = HF_EXP_D3_MANIFEST in repo_files
+    # 3. Check EXP-D3 manifests (optional; supports manifest_exp_d3.jsonl + per-shard manifest_shard_*.jsonl)
+    d3_prefix = "datasets/iter17a/exp_d3_hwsim_v0104"
+    d3_manifest_files: List[str] = []
+    if HF_EXP_D3_MANIFEST in repo_files:
+        d3_manifest_files.append(HF_EXP_D3_MANIFEST)
+    for p in sorted(repo_files):
+        if p.startswith(f"{d3_prefix}/manifest_shard_") and p.endswith(".jsonl") and p not in d3_manifest_files:
+            d3_manifest_files.append(p)
+    has_d3 = bool(d3_manifest_files)
     d3_rows: List[Dict[str, Any]] = []
     d3_overlap = 0
     d3_shards: List[str] = []
     if has_d3:
-        pd3 = hf_hub_download(args.repo_id, HF_EXP_D3_MANIFEST, repo_type="dataset")
-        raw_d3 = [json.loads(l) for l in open(pd3, encoding="utf-8") if l.strip()]
+        raw_d3: List[Dict[str, Any]] = []
+        seen_d3_keys: Set[Tuple[str, str]] = set()
+        for mf in d3_manifest_files:
+            pd3 = hf_hub_download(args.repo_id, mf, repo_type="dataset")
+            for l in open(pd3, encoding="utf-8"):
+                if not l.strip():
+                    continue
+                r = json.loads(l)
+                shard_name = str(r.get("shard") or "")
+                img_rel = str(r.get("image_rel") or r.get("image") or "")
+                if shard_name and f"{d3_prefix}/{shard_name}" not in repo_files:
+                    continue
+                key = (shard_name, img_rel)
+                if key in seen_d3_keys:
+                    continue
+                seen_d3_keys.add(key)
+                raw_d3.append(r)
         for r in raw_d3:
             if r.get("ok") is False:
                 continue
@@ -199,7 +221,11 @@ def main() -> int:
             d3_rows.append(convert_exp_row(r, "exp_d3_hwsim_v0104", "hwsim_v0104"))
             if r.get("shard"):
                 d3_shards.append(str(r["shard"]))
-        print(f"[iter18-manifest] EXP-D3: {len(d3_rows)} kept (raw={len(raw_d3)}, eval_overlap={d3_overlap})", flush=True)
+        print(
+            f"[iter18-manifest] EXP-D3 ({len(d3_manifest_files)} manifests, {len(set(d3_shards))} shards): "
+            f"{len(d3_rows)} kept (raw={len(raw_d3)}, eval_overlap={d3_overlap})",
+            flush=True,
+        )
     else:
         print(
             "[iter18-manifest] EXP-D3 manifest not yet on HF; building Iter 18 manifest with iter16b + EXP-D2 "
