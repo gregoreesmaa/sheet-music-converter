@@ -58,6 +58,20 @@ def test_colab_rules_a100_h100():
     assert cmd[cmd.index("--batch-size") + 1] == "8"
 
 
+def test_aniso_patch_merger_halves_batch_size_on_colab_a100_h100():
+    cmd_a100, warns_a100 = _build(platform="colab_a100", overrides=["aniso-patch-merger=true"])
+    assert cmd_a100[cmd_a100.index("--batch-size") + 1] == "2"
+    assert cmd_a100[cmd_a100.index("--grad-accum") + 1] == "8"
+    assert any("aniso-patch-merger" in w for w in warns_a100)
+    cmd_h100, _ = _build(platform="colab_h100", overrides=["aniso-patch-merger=true"])
+    assert cmd_h100[cmd_h100.index("--batch-size") + 1] == "4"
+    assert cmd_h100[cmd_h100.index("--grad-accum") + 1] == "4"
+    cmd_l4, warns_l4 = _build(platform="colab_l4", overrides=["aniso-patch-merger=true"])
+    assert cmd_l4[cmd_l4.index("--batch-size") + 1] == "1"
+    assert cmd_l4[cmd_l4.index("--grad-accum") + 1] == "16"
+    assert not any("aniso-patch-merger" in w for w in warns_l4)
+
+
 def test_local_uses_async_prefetcher_not_spawn_workers():
     cmd, _ = _build(platform="local")
     assert cmd[cmd.index("--num-workers") + 1] == "0"
