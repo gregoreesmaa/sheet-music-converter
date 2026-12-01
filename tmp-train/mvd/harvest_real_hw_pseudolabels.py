@@ -35,6 +35,7 @@ from __future__ import annotations
 import argparse
 from collections import Counter
 from dataclasses import asdict, dataclass
+import gc
 import hashlib
 import json
 import os
@@ -44,7 +45,13 @@ import statistics
 import sys
 import tempfile
 import time
+import traceback
 from typing import Any, Callable, Dict, List, Optional, Sequence, Set, Tuple
+
+if "PYTORCH_CUDA_ALLOC_CONF" not in os.environ:
+    os.environ["PYTORCH_CUDA_ALLOC_CONF"] = (
+        "max_split_size_mb:128" if sys.platform == "win32" else "expandable_segments:True"
+    )
 
 import numpy as np
 from PIL import Image
@@ -221,6 +228,10 @@ class HarvestGateConfig:
     tail_2bar_jaccard: float = 0.85
     tail_2bar_transposed_tok_jaccard: float = 0.65
     tail_2bar_transposed_rhythm_jaccard: float = 0.92
+    max_cross_sys_bar_copy_frac: float = 0.50
+    cross_sys_bar_copy_jaccard: float = 0.85
+    max_dup_voice_bar_frac: float = 0.70
+    min_dup_voice_bars: int = 3
     intra_manifest_dhash_max_dist: int = 12
 
 
@@ -1064,6 +1075,38 @@ def check_phantom_staves(systems: Sequence[Sequence[str]]) -> List[str]:
     return reasons
 
 
+def _split_bar_voice_streams(bar_toks: Sequence[str]) -> Dict[str, List[str]]:
+    """Split a bar's tokens into per-(staff, voice) streams for duplicate-voice detection."""
+    has_staff = "<staff>" in bar_toks
+    streams: Dict[str, List[str]] = {}
+    staff_idx = 0
+    cur_voice: Optional[str] = None
+    cur_toks: List[str] = []
+
+    def _flush() -> None:
+        if cur_voice is None:
+            return
+        key = f"s{staff_idx}:{cur_voice}" if has_staff else cur_voice
+        streams.setdefault(key, []).extend(cur_toks)
+
+    for tok in bar_toks:
+        if tok == "<staff>":
+            _flush()
+            staff_idx += 1
+            cur_voice = None
+            cur_toks = []
+        elif tok.startswith("voice-"):
+            _flush()
+            cur_voice = tok
+            cur_toks = []
+        else:
+            if cur_voice is None:
+                cur_voice = "voice-1"
+            cur_toks.append(tok)
+    _flush()
+    return streams
+
+
 def check_degenerate_repetition(
     systems: Sequence[Sequence[str]],
     max_consec_4gram_jaccard: float = 0.75,
@@ -1076,6 +1119,10 @@ def check_degenerate_repetition(
     tail_2bar_jaccard: float = 0.85,
     tail_2bar_transposed_tok_jaccard: float = 0.65,
     tail_2bar_transposed_rhythm_jaccard: float = 0.92,
+    max_cross_sys_bar_copy_frac: float = 0.50,
+    cross_sys_bar_copy_jaccard: float = 0.85,
+    max_dup_voice_bar_frac: float = 0.70,
+    min_dup_voice_bars: int = 3,
 ) -> List[str]:
     """Zero-cost CPU anti-loop / repetition gate across and within predicted systems."""
     reasons: List[str] = []
@@ -1084,11 +1131,15 @@ def check_degenerate_repetition(
     flagged_tail_2bar = False
     total_non_rest_bars = 0
     repeated_pitch_run_bars = 0
+    sys_non_rest_bars: List[List[List[str]]] = []
+    voice_pair_total: Counter[Tuple[str, str]] = Counter()
+    voice_pair_ident: Counter[Tuple[str, str]] = Counter()
 
     # 0. Per-system bar-level checks (run for ANY n_systems >= 1):
     #    - >=3 identical consecutive non-rest bars OR >=4 similar consecutive non-rest bars
     #    - Tail 2-bar block duplication: (b[-4], b[-3]) vs (b[-2], b[-1])
     #    - Repeated-pitch run loop across page bars
+    #    - Collect non-rest bars for cross-system copy & duplicate-voice checks
     for s_idx, sys_toks in enumerate(systems):
         bars: List[List[str]] = []
         cur_m: List[str] = []
@@ -1100,14 +1151,27 @@ def check_degenerate_repetition(
             else:
                 cur_m.append(tok)
 
+        cur_non_rest: List[List[str]] = []
         for b in bars:
             bar_notes, run_note_frac = _bar_repeated_pitch_run_note_frac(
                 b, min_run_len=int(repeated_pitch_run_min_len)
             )
             if bar_notes > 0:
+                cur_non_rest.append(b)
                 total_non_rest_bars += 1
                 if run_note_frac >= float(repeated_pitch_run_bar_note_frac):
                     repeated_pitch_run_bars += 1
+                v_streams = _split_bar_voice_streams(b)
+                v_keys = sorted(v_streams.keys())
+                for vi in range(len(v_keys)):
+                    for vj in range(vi + 1, len(v_keys)):
+                        va, vb = v_keys[vi], v_keys[vj]
+                        ta, tb = v_streams[va], v_streams[vb]
+                        if _count_notes_in_tokens(ta) > 0 or _count_notes_in_tokens(tb) > 0:
+                            voice_pair_total[(va, vb)] += 1
+                            if ta == tb:
+                                voice_pair_ident[(va, vb)] += 1
+        sys_non_rest_bars.append(cur_non_rest)
 
         if not flagged_tail_2bar and len(bars) >= 4:
             b_m4, b_m3, b_m2, b_m1 = bars[-4], bars[-3], bars[-2], bars[-1]
@@ -1180,6 +1244,45 @@ def check_degenerate_repetition(
             reasons.append(
                 f"degenerate_repeated_pitch_runs(bars={repeated_pitch_run_bars}/{total_non_rest_bars}={run_bar_frac:.3f}>={max_repeated_pitch_run_bar_frac})"
             )
+
+    # 0b. Cross-system consecutive verbatim/near-verbatim bar copy gate (n_systems >= 2)
+    for i in range(len(sys_non_rest_bars) - 1):
+        b1 = sys_non_rest_bars[i]
+        b2 = sys_non_rest_bars[i + 1]
+        if not b1 or not b2:
+            continue
+        m12 = sum(
+            1
+            for x in b1
+            if any(_multiset_jaccard(x, y) >= float(cross_sys_bar_copy_jaccard) for y in b2)
+        )
+        m21 = sum(
+            1
+            for y in b2
+            if any(_multiset_jaccard(y, x) >= float(cross_sys_bar_copy_jaccard) for x in b1)
+        )
+        shared_frac = float(m12 + m21) / float(len(b1) + len(b2))
+        if min(m12, m21) >= 3 and shared_frac >= float(max_cross_sys_bar_copy_frac):
+            reasons.append(
+                f"degenerate_cross_sys_bar_copy(sys={i}-{i + 1},shared={m12}/{len(b1)}+{m21}/{len(b2)}={shared_frac:.3f}>={max_cross_sys_bar_copy_frac})"
+            )
+            break
+
+    # 0c. Duplicate-voice / duplicate-staff gate (n_systems >= 1)
+    best_dup_voice: Optional[Tuple[float, Tuple[str, str], int, int]] = None
+    for pair, tot in voice_pair_total.items():
+        if tot < int(min_dup_voice_bars):
+            continue
+        ident = voice_pair_ident.get(pair, 0)
+        frac = float(ident) / float(tot)
+        if frac >= float(max_dup_voice_bar_frac):
+            if best_dup_voice is None or frac > best_dup_voice[0]:
+                best_dup_voice = (frac, pair, ident, tot)
+    if best_dup_voice is not None:
+        frac, (va, vb), ident, tot = best_dup_voice
+        reasons.append(
+            f"degenerate_duplicate_voice({va}={vb},bars={ident}/{tot}={frac:.3f}>={max_dup_voice_bar_frac})"
+        )
 
     n_systems = len(systems)
     if n_systems < 3:
@@ -1367,6 +1470,10 @@ def evaluate_decoded_page(
         tail_2bar_jaccard=cfg.tail_2bar_jaccard,
         tail_2bar_transposed_tok_jaccard=cfg.tail_2bar_transposed_tok_jaccard,
         tail_2bar_transposed_rhythm_jaccard=cfg.tail_2bar_transposed_rhythm_jaccard,
+        max_cross_sys_bar_copy_frac=cfg.max_cross_sys_bar_copy_frac,
+        cross_sys_bar_copy_jaccard=cfg.cross_sys_bar_copy_jaccard,
+        max_dup_voice_bar_frac=cfg.max_dup_voice_bar_frac,
+        min_dup_voice_bars=cfg.min_dup_voice_bars,
     )
     reject_reasons.extend(rep_reasons)
 
@@ -1485,6 +1592,32 @@ def build_manifest_row(
 # ---------------------------------------------------------------------------
 
 
+def _is_cuda_oom_error(exc: BaseException) -> bool:
+    """Return True if ``exc`` is a CUDA out-of-memory error (including WDDM AcceleratorError)."""
+    if isinstance(exc, torch.cuda.OutOfMemoryError):
+        return True
+    msg = str(exc).lower()
+    if "out of memory" in msg and (
+        "cuda" in msg
+        or "allocator" in msg
+        or "accelerator" in type(exc).__name__.lower()
+        or "cublas" in msg
+    ):
+        return True
+    return False
+
+
+def _cleanup_cuda_memory(device: torch.device, *, run_gc: bool = False) -> None:
+    """Release cached CUDA memory (and optionally run Python GC first)."""
+    if run_gc:
+        gc.collect()
+    if device.type == "cuda":
+        try:
+            torch.cuda.empty_cache()
+        except RuntimeError:
+            pass
+
+
 def decode_page_model(
     model: Any,
     cfg: Any,
@@ -1497,83 +1630,99 @@ def decode_page_model(
     use_mtp_spec: bool,
     use_bf16: bool,
     min_mtp_acc_for_logprob: float = 0.0,
+    oom_retries: int = 1,
 ) -> DecodeResult:
     """Decode a single page with grammar + MTP-spec + bf16 and per-page CUDA cleanup."""
     rgb = pil_im.convert("RGB")
     resized = uni_omr._resize_fullpage_pil(rgb, int(max_dim))
-    img_t: Optional[torch.Tensor] = None
-    seq: Optional[torch.Tensor] = None
-    t0 = time.perf_counter()
-    try:
-        img_t = uni_omr._pil_to_chw_tensor(resized).unsqueeze(0).to(device)
-        pad_id, _, eos_id, _, _, _ = ev._vocab_spec(int(cfg.vocab_size))
-        ctx = (
-            torch.autocast(device_type="cuda", dtype=torch.bfloat16)
-            if (use_bf16 and device.type == "cuda")
-            else ev._nullcontext()
-        )
-        with torch.no_grad(), ctx:
-            if use_mtp_spec:
-                seq, mtp_stats = ev.generate_mtp_spec(
-                    model,
-                    img_t,
-                    max_len=int(max_len),
-                    use_grammar=bool(use_grammar),
-                    strict_grammar=False,
-                    return_stats=True,
-                )
-                mtp_acc = float(mtp_stats.get("acceptance_rate", 0.0))
-            elif use_grammar:
-                seq, _ = ev.generate_constrained(
-                    model,
-                    img_t,
-                    max_len=int(max_len),
-                    strict=False,
-                    return_info=True,
-                )
-                mtp_acc = 1.0
-            else:
-                seq = model.generate(img_t, max_len=int(max_len))
-                mtp_acc = 1.0
+    pad_id, _, eos_id, _, _, _ = ev._vocab_spec(int(cfg.vocab_size))
+    max_attempts = max(0, int(oom_retries)) + 1
 
-            seq_ids = seq[0].detach().cpu().tolist()
-            hit_eos = eos_id in seq_ids[1:]
-
-            mean_lp: Optional[float] = None
-            if hit_eos and mtp_acc >= float(min_mtp_acc_for_logprob):
-                mean_lp = float(
-                    ev.compute_sequence_mean_logprob(
-                        model, img_t, seq, pad_id=pad_id
+    for attempt in range(max_attempts):
+        img_t: Optional[torch.Tensor] = None
+        seq: Optional[torch.Tensor] = None
+        hit_oom = False
+        t0 = time.perf_counter()
+        try:
+            img_t = uni_omr._pil_to_chw_tensor(resized).unsqueeze(0).to(device)
+            ctx = (
+                torch.autocast(device_type="cuda", dtype=torch.bfloat16)
+                if (use_bf16 and device.type == "cuda")
+                else ev._nullcontext()
+            )
+            with torch.inference_mode(), ctx:
+                if use_mtp_spec:
+                    seq, mtp_stats = ev.generate_mtp_spec(
+                        model,
+                        img_t,
+                        max_len=int(max_len),
+                        use_grammar=bool(use_grammar),
+                        strict_grammar=False,
+                        return_stats=True,
                     )
-                )
+                    mtp_acc = float(mtp_stats.get("acceptance_rate", 0.0))
+                elif use_grammar:
+                    seq, _ = ev.generate_constrained(
+                        model,
+                        img_t,
+                        max_len=int(max_len),
+                        strict=False,
+                        return_info=True,
+                    )
+                    mtp_acc = 1.0
+                else:
+                    seq = model.generate(img_t, max_len=int(max_len))
+                    mtp_acc = 1.0
 
-        if device.type == "cuda":
-            torch.cuda.synchronize()
-        elapsed = max(1e-6, time.perf_counter() - t0)
-        raw_tokens = ev.decode_uni_compat(
-            seq_ids, vocab_size=int(cfg.vocab_size), skip_special=True
-        )
-        return DecodeResult(
-            raw_tokens=raw_tokens,
-            hit_eos=hit_eos,
-            mtp_acc=mtp_acc,
-            mean_token_logprob=mean_lp,
-            n_generated_tokens=max(0, len(seq_ids) - 1),
-            elapsed_secs=elapsed,
-            max_len=int(max_len),
-        )
-    finally:
-        del img_t, seq
-        if device.type == "cuda":
-            try:
-                torch.cuda.empty_cache()
-            except RuntimeError:
-                pass
+                seq_ids = seq[0].detach().cpu().tolist()
+                hit_eos = eos_id in seq_ids[1:]
+
+                mean_lp: Optional[float] = None
+                if hit_eos and mtp_acc >= float(min_mtp_acc_for_logprob):
+                    mean_lp = float(
+                        ev.compute_sequence_mean_logprob(
+                            model, img_t, seq, pad_id=pad_id
+                        )
+                    )
+
+            if device.type == "cuda":
+                torch.cuda.synchronize()
+            elapsed = max(1e-6, time.perf_counter() - t0)
+            raw_tokens = ev.decode_uni_compat(
+                seq_ids, vocab_size=int(cfg.vocab_size), skip_special=True
+            )
+            return DecodeResult(
+                raw_tokens=raw_tokens,
+                hit_eos=hit_eos,
+                mtp_acc=mtp_acc,
+                mean_token_logprob=mean_lp,
+                n_generated_tokens=max(0, len(seq_ids) - 1),
+                elapsed_secs=elapsed,
+                max_len=int(max_len),
+            )
+        except Exception as exc:  # noqa: BLE001
+            hit_oom = _is_cuda_oom_error(exc)
+            if hit_oom and exc.__traceback__ is not None:
+                traceback.clear_frames(exc.__traceback__)
+            if hit_oom and attempt + 1 < max_attempts:
+                continue
+            raise
+        finally:
+            del img_t, seq
+            _cleanup_cuda_memory(device, run_gc=hit_oom)
+
+    raise RuntimeError("decode_page_model exhausted retry attempts unexpectedly")
 
 
 def _load_seen_keys(manifest_path: Path, ledger_path: Path) -> Set[str]:
+    """Load already-decided image keys for ``--resume``.
+
+    Skips ``accepted``, ``rejected``, and ``pre_rejected`` rows, while intentionally
+    excluding transient ``status == "error"`` ledger rows so OOM/transient failures
+    are always re-attempted on resume.
+    """
     seen: Set[str] = set()
-    for p in (manifest_path, ledger_path):
+    for p, is_ledger in ((manifest_path, False), (ledger_path, True)):
         if not p.is_file():
             continue
         with p.open("r", encoding="utf-8") as fh:
@@ -1585,6 +1734,10 @@ def _load_seen_keys(manifest_path: Path, ledger_path: Path) -> Set[str]:
                     obj = json.loads(line)
                 except Exception:  # noqa: BLE001
                     continue
+                if is_ledger:
+                    status = str(obj.get("status") or "").strip().lower()
+                    if status == "error":
+                        continue
                 img = obj.get("image") or obj.get("image_path")
                 if img:
                     seen.add(_norm_path_key(str(img)))
@@ -1913,6 +2066,10 @@ def run_harvest(args: argparse.Namespace) -> Dict[str, Any]:
                         flush=True,
                     )
             except Exception as exc:  # noqa: BLE001
+                exc_name = type(exc).__name__
+                exc_msg = str(exc)
+                if exc.__traceback__ is not None:
+                    traceback.clear_frames(exc.__traceback__)
                 counts["errors"] += 1
                 reason_hist["exception"] = reason_hist.get("exception", 0) + 1
                 lf.write(
@@ -1920,19 +2077,20 @@ def run_harvest(args: argparse.Namespace) -> Dict[str, Any]:
                         {
                             "image": cand.image_path,
                             "status": "error",
-                            "reasons": [f"exception:{type(exc).__name__}:{exc}"],
+                            "reasons": [f"exception:{exc_name}:{exc_msg}"],
                         },
                         ensure_ascii=False,
                     )
                     + "\n"
                 )
                 lf.flush()
-                seen.add(norm_key)
-                if device.type == "cuda":
-                    try:
-                        torch.cuda.empty_cache()
-                    except RuntimeError:
-                        pass
+                _cleanup_cuda_memory(device, run_gc=True)
+                first_line = exc_msg.splitlines()[0][:120] if exc_msg else ""
+                print(
+                    f"[{idx:05d}/{len(candidates):05d}] {img_path.name:36s} | "
+                    f"ERROR    | {exc_name}: {first_line}",
+                    flush=True,
+                )
 
     elapsed_total = round(time.perf_counter() - t_start, 2)
     summary = {

@@ -1073,3 +1073,165 @@ def test_repeated_pitch_runs_tail_2bar_and_near_max_len_gates(real_vocab: set[st
         ok_dec,
     )
     assert res_ok["accepted"], f"Expected clean decode below max_len to pass: {res_ok['reject_reasons']}"
+
+
+def test_resume_skips_decided_statuses_but_retries_error_rows(tmp_path: Path) -> None:
+    manifest = tmp_path / "manifest_real_hw_pseudo.jsonl"
+    ledger = tmp_path / "processed_ledger.jsonl"
+    manifest.write_text(
+        json.dumps({"image": "D:/tmp/rism/acc_manifest.jpg"}) + "\n", encoding="utf-8"
+    )
+    ledger.write_text(
+        "\n".join(
+            [
+                json.dumps({"image": r"D:\tmp\rism\acc.jpg", "status": "accepted"}),
+                json.dumps({"image": r"D:\tmp\rism\rej.jpg", "status": "rejected"}),
+                json.dumps({"image": r"D:\tmp\rism\pre.jpg", "status": "pre_rejected"}),
+                json.dumps({"image": r"D:\tmp\rism\oom_only.jpg", "status": "error"}),
+                json.dumps({"image": r"D:\tmp\rism\oom_then_rej.jpg", "status": "error"}),
+                json.dumps({"image": r"D:\tmp\rism\oom_then_rej.jpg", "status": "rejected"}),
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    seen = h._load_seen_keys(manifest, ledger)
+    assert h._norm_path_key(r"D:\tmp\rism\acc_manifest.jpg") in seen
+    assert h._norm_path_key(r"D:\tmp\rism\acc.jpg") in seen
+    assert h._norm_path_key(r"D:\tmp\rism\rej.jpg") in seen
+    assert h._norm_path_key(r"D:\tmp\rism\pre.jpg") in seen
+    assert h._norm_path_key(r"D:\tmp\rism\oom_then_rej.jpg") in seen
+    # Transient error-only row must NOT be skipped on --resume
+    assert h._norm_path_key(r"D:\tmp\rism\oom_only.jpg") not in seen
+
+
+def test_cuda_oom_detection_and_decode_retry_and_inference_mode(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from types import SimpleNamespace
+    from PIL import Image
+    import torch
+
+    class AcceleratorError(RuntimeError):
+        pass
+
+    assert h._is_cuda_oom_error(AcceleratorError("CUDA error: out of memory")) is True
+    assert h._is_cuda_oom_error(RuntimeError("CUDA out of memory. Tried to allocate 128 MiB")) is True
+    assert h._is_cuda_oom_error(RuntimeError("shape mismatch")) is False
+    assert h._is_cuda_oom_error(ValueError("bad image")) is False
+
+    pad_id, bos_id, eos_id, _, _, _ = h.ev._vocab_spec(256)
+    cfg = SimpleNamespace(vocab_size=256)
+    pil_im = Image.new("RGB", (64, 64), color=(240, 235, 220))
+
+    # 1. First attempt raises WDDM AcceleratorError OOM -> gc+empty_cache -> retry succeeds under inference_mode
+    calls = {"n": 0, "inf_mode": []}
+    cleanup_calls: list[bool] = []
+
+    def _fake_generate_mtp_spec(model, img_t, **kwargs):
+        calls["n"] += 1
+        calls["inf_mode"].append(torch.is_inference_mode_enabled())
+        if calls["n"] == 1:
+            raise AcceleratorError("CUDA error: out of memory")
+        seq = torch.tensor([[bos_id, 10, 11, eos_id]], dtype=torch.long)
+        return seq, {"acceptance_rate": 0.96}
+
+    def _fake_mean_lp(model, img_t, seq, pad_id):
+        assert torch.is_inference_mode_enabled()
+        return -0.04
+
+    monkeypatch.setattr(h.ev, "generate_mtp_spec", _fake_generate_mtp_spec)
+    monkeypatch.setattr(h.ev, "compute_sequence_mean_logprob", _fake_mean_lp)
+    monkeypatch.setattr(
+        h,
+        "_cleanup_cuda_memory",
+        lambda device, *, run_gc=False: cleanup_calls.append(bool(run_gc)),
+    )
+
+    res = h.decode_page_model(
+        model=object(),
+        cfg=cfg,
+        pil_im=pil_im,
+        device=torch.device("cpu"),
+        max_dim=64,
+        max_len=32,
+        use_grammar=True,
+        use_mtp_spec=True,
+        use_bf16=False,
+        min_mtp_acc_for_logprob=0.90,
+        oom_retries=1,
+    )
+    assert calls["n"] == 2
+    assert calls["inf_mode"] == [True, True]
+    assert cleanup_calls == [True, False]
+    assert res.hit_eos is True
+    assert res.mtp_acc == pytest.approx(0.96)
+    assert res.mean_token_logprob == pytest.approx(-0.04)
+
+    # 2. Persistent OOM across both attempts cleans up with run_gc=True and re-raises
+    cleanup_calls.clear()
+
+    def _always_oom(model, img_t, **kwargs):
+        raise AcceleratorError("CUDA error: out of memory")
+
+    monkeypatch.setattr(h.ev, "generate_mtp_spec", _always_oom)
+    with pytest.raises(AcceleratorError, match="out of memory"):
+        h.decode_page_model(
+            model=object(),
+            cfg=cfg,
+            pil_im=pil_im,
+            device=torch.device("cpu"),
+            max_dim=64,
+            max_len=32,
+            use_grammar=True,
+            use_mtp_spec=True,
+            use_bf16=False,
+            oom_retries=1,
+        )
+    assert cleanup_calls == [True, True]
+
+
+def test_cross_system_bar_copy_and_duplicate_voice_gates() -> None:
+    # 1. Cross-system verbatim/near-verbatim bar copy (>= 50% symmetric share across consecutive systems)
+    b1 = ["voice-1", "quarter", "C", "4", "quarter", "D", "4", "quarter", "E", "4", "quarter", "F", "4"]
+    b2 = ["voice-1", "eighth", "G", "4", "eighth", "A", "4", "quarter", "B", "4", "half", "C", "5"]
+    b3 = ["voice-1", "half", "D", "5", "quarter", "E", "5", "quarter", "F", "5"]
+    b4 = ["voice-1", "quarter", "G", "5", "quarter", "F", "5", "quarter", "E", "5", "quarter", "D", "5"]
+    b5 = ["voice-1", "half", "A", "4", "half", "B", "4"]
+    b6 = ["voice-1", "quarter", "F", "4", "quarter", "G", "4", "half", "A", "4"]
+
+    sys_0 = ["clef-G-2", "key+0", "time-4-4"] + b1 + ["bar"] + b2 + ["bar"] + b3 + ["bar"] + b4 + ["bar"]
+    # Phantom copy of 3/4 bars from sys_0 -> shared = (3+3)/(4+4) = 0.75 >= 0.50 -> REJECT
+    sys_1_copy = ["clef-G-2", "key+0", "time-4-4"] + b1 + ["bar"] + b2 + ["bar"] + b3 + ["bar"] + b5 + ["bar"]
+    rep_cs = h.check_degenerate_repetition([sys_0, sys_1_copy])
+    assert any("degenerate_cross_sys_bar_copy" in r for r in rep_cs)
+
+    # Only 2/5 + 2/4 = 4/9 = 0.444 < 0.50 shared (legitimate recurring accompaniment motif) -> PASS
+    sys_0_legit = ["clef-G-2", "key+0", "time-4-4"] + b1 + ["bar"] + b2 + ["bar"] + b3 + ["bar"] + b4 + ["bar"] + b5 + ["bar"]
+    sys_1_legit = ["clef-G-2", "key+0", "time-4-4"] + b1 + ["bar"] + b2 + ["bar"] + b6 + ["bar"] + ["voice-1", "whole", "E", "4", "bar"]
+    rep_legit = h.check_degenerate_repetition([sys_0_legit, sys_1_legit])
+    assert not any("degenerate_cross_sys_bar_copy" in r for r in rep_legit)
+
+    # 2. Duplicate-voice gate: voice-4 and voice-5 identical in 4/4 (100% >= 70%) non-rest bars -> REJECT
+    dup_bars: list[str] = ["clef-G-2", "key+0", "time-4-4", "clef-F-4", "key+0", "time-4-4"]
+    for p1, p2 in [("C", "D"), ("E", "F"), ("G", "A"), ("B", "C")]:
+        bass = ["half", p1, "3", "half", p2, "3"]
+        dup_bars.extend(
+            ["voice-1", "quarter", p1, "5", "quarter", p2, "5", "half", "G", "5"]
+            + ["voice-4"] + bass
+            + ["voice-5"] + bass
+            + ["bar"]
+        )
+    rep_dup = h.check_degenerate_repetition([dup_bars])
+    assert any("degenerate_duplicate_voice(voice-4=voice-5" in r for r in rep_dup)
+
+    # Distinct voices (0% identical) -> PASS
+    distinct_bars: list[str] = ["clef-G-2", "key+0", "time-4-4", "clef-F-4", "key+0", "time-4-4"]
+    for p1, p2 in [("C", "D"), ("E", "F"), ("G", "A"), ("B", "C")]:
+        distinct_bars.extend(
+            ["voice-1", "quarter", p1, "5", "quarter", p2, "5", "half", "G", "5"]
+            + ["voice-4", "half", p1, "3", "half", p2, "3"]
+            + ["voice-5", "whole", p1, "2"]
+            + ["bar"]
+        )
+    assert not any("degenerate_duplicate_voice" in r for r in h.check_degenerate_repetition([distinct_bars]))
