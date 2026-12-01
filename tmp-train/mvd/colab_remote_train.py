@@ -122,7 +122,18 @@ def main() -> int:
                        uploaded=set(plan["uploaded_milestones"]), log=log)
     syncer.start()
     try:
-        rc = subprocess.run(cmd, cwd=str(REPO)).returncode
+        proc = subprocess.Popen(
+            cmd,
+            cwd=str(REPO),
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            bufsize=1,
+        )
+        assert proc.stdout is not None
+        for line in proc.stdout:
+            print(line, end="", flush=True)
+        rc = proc.wait()
     finally:
         syncer.stop(final=True)
     log(f"train rc={rc}")
