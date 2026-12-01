@@ -756,7 +756,10 @@ def decode_page_model(
     finally:
         del img_t, seq
         if device.type == "cuda":
-            torch.cuda.empty_cache()
+            try:
+                torch.cuda.empty_cache()
+            except RuntimeError:
+                pass
 
 
 def _load_seen_keys(manifest_path: Path, ledger_path: Path) -> Set[str]:
@@ -794,7 +797,20 @@ def run_harvest(args: argparse.Namespace) -> Dict[str, Any]:
 
     vocab = load_vocab(args.vocab)
     guard = EvalLeakageGuard.from_files()
-    candidates = load_index_candidates(args.index, limit=args.limit)
+    candidates = load_index_candidates(args.index, limit=0)
+    max_staves = int(getattr(args, "max_staves", 0) or 0)
+    if max_staves > 0:
+        candidates = [
+            c for c in candidates
+            if c.n_staves is None or int(c.n_staves) <= max_staves
+        ]
+    shuffle_seed = getattr(args, "shuffle_seed", None)
+    if shuffle_seed is not None:
+        import random as _random
+        _rng = _random.Random(int(shuffle_seed))
+        _rng.shuffle(candidates)
+    if args.limit and int(args.limit) > 0:
+        candidates = candidates[: int(args.limit)]
 
     seen: Set[str] = (
         _load_seen_keys(manifest_path, ledger_path) if bool(args.resume) else set()
@@ -999,7 +1015,10 @@ def run_harvest(args: argparse.Namespace) -> Dict[str, Any]:
                 lf.flush()
                 seen.add(norm_key)
                 if device.type == "cuda":
-                    torch.cuda.empty_cache()
+                    try:
+                        torch.cuda.empty_cache()
+                    except RuntimeError:
+                        pass
 
     elapsed_total = round(time.perf_counter() - t_start, 2)
     summary = {
@@ -1119,6 +1138,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--min-measures", type=int, default=4)
     p.add_argument("--min-notes", type=int, default=25)
     p.add_argument("--max-rest-bar-frac", type=float, default=0.35)
+    p.add_argument("--max-staves", type=int, default=0, help="Optional upper cap on visual n_staves (0 = no cap).")
+    p.add_argument("--shuffle-seed", type=int, default=None, help="Optional deterministic shuffle seed across archives before --limit.")
     p.add_argument("--log-every", type=int, default=25)
     return p
 
