@@ -233,9 +233,9 @@ def get_host_semaphore(url: str) -> threading.Semaphore:
             if "staatsbibliothek-berlin.de" in host:
                 limit = 3
             elif "rism.online" in host:
-                limit = 6
-            elif "slub-dresden.de" in host or "digitale-sammlungen.de" in host:
                 limit = 8
+            elif "slub-dresden.de" in host or "digitale-sammlungen.de" in host:
+                limit = 12
             elif "onb.ac.at" in host or "e-manuscripta.ch" in host:
                 limit = 6
             else:
