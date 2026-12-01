@@ -1259,6 +1259,45 @@ def recover_majority_systems(
         out_vis["system_staff_counts"] = [target_staves] * len(new_crops)
         return out_vis, "merged_system_split"
 
+    # Case 1b: Lossless even-offset regrouping for 2-staff piano pages on equally-ruled paper
+    # (e.g. [2, 1, 1, 2, 2, 2] or [6, 1, 1, 2, 2, 2, 2]): requires >=2 confirmed 2-staff
+    # systems, even total staff count >= 6, and every existing 2-staff system aligned at an
+    # even offset in the flattened staff list (zero staves dropped, refuses odd-offset shifts).
+    total_staves = sum(counts)
+    if target_staves == 2 and total_staves >= 6 and (total_staves % 2 == 0):
+        offset = 0
+        even_aligned = True
+        for c in counts:
+            if c == 2 and (offset % 2 != 0):
+                even_aligned = False
+                break
+            offset += c
+        if even_aligned:
+            flat_staves = [st for c in crops for st in c["staves"]]
+            pad_y = max(4, int(round(0.45 * med_sh)))
+            new_crops = []
+            for off in range(0, len(flat_staves), 2):
+                sub_st = flat_staves[off : off + 2]
+                y_top = max(0, sub_st[0]["y_top"] - pad_y)
+                y_bot = min(h_page, sub_st[-1]["y_bot"] + pad_y)
+                x_left = max(0, min(s["x_left"] for s in sub_st))
+                x_right = max(s["x_right"] for s in sub_st)
+                new_crops.append({
+                    "y_top": int(y_top),
+                    "y_bot": int(y_bot),
+                    "x_left": int(x_left),
+                    "x_right": int(x_right),
+                    "staves": sub_st,
+                })
+            _clamp_system_crops_to_midpoints(new_crops, h_page)
+            out_vis = dict(vis)
+            out_vis["system_crops"] = new_crops
+            out_vis["visual_n_systems"] = len(new_crops)
+            out_vis["visual_n_staves"] = 2
+            out_vis["all_systems_uniform"] = True
+            out_vis["system_staff_counts"] = [2] * len(new_crops)
+            return out_vis, "even_pair_regroup"
+
     # Case 2: Single spurious top/bottom edge outlier drop (e.g., [2,2,2,2,1] or [1,2,2,2,2])
     if len(crops) >= 3 and n_match == len(crops) - 1:
         bad_idxs = [i for i, c in enumerate(counts) if c != target_staves]
@@ -2816,6 +2855,7 @@ def slice_page_modelfree(
     ms_bar_xs_rel: List[List[float]] = []
     ms_inks: List[np.ndarray] = []
     ms_bands_list: List[List[Tuple[int, int]]] = []
+    ms_x_origins: List[int] = []
 
     for s_idx, sc in enumerate(sys_crops):
         m_est, bar_xs, b_conf = estimate_system_measures_from_barlines(ink_vert, sc)
@@ -2838,6 +2878,43 @@ def slice_page_modelfree(
             ms_bar_xs_rel.append([])
         ms_inks.append(ms_ink)
         ms_bands_list.append(ms_bands)
+        ms_x_origins.append(int(ink_x_origin))
+
+    # v2.5: Physical System-0 indented opening title trim (e.g. "Praeludium", "Fuga", "Allegro").
+    # When System 0's left-most inter-staff vertical brace/barline is shifted right by > 4% of
+    # page width relative to Systems 1..N, trim ms_inks[0] to start at the physical brace so
+    # the cursive title text to the left of the brace does not corrupt System-0 DTW alignment.
+    if n_staves >= 2 and n_systems >= 2 and ink_vert.shape[1] > 100:
+        W_page = int(ink_vert.shape[1])
+        x_scan0 = int(W_page * 0.06)
+        x_scan1 = int(W_page * 0.35)
+        brace_xs: List[int] = []
+        for sc in sys_crops:
+            st_list = sc.get("staves", [])
+            if len(st_list) >= 2:
+                yg0 = int(st_list[0]["y_bot"])
+                yg1 = int(st_list[1]["y_top"])
+                if yg1 <= yg0:
+                    yg0, yg1 = int(sc["y_top"]), int(sc["y_bot"])
+                strip = ink_vert[yg0:yg1, x_scan0:x_scan1]
+                if strip.size > 0:
+                    col_cov = (strip > 0).mean(axis=0)
+                    hits = np.where(col_cov >= 0.45)[0]
+                    brace_xs.append(int(x_scan0 + hits[0]) if len(hits) > 0 else -1)
+                else:
+                    brace_xs.append(-1)
+            else:
+                brace_xs.append(-1)
+        rest_xs = [x for x in brace_xs[1:] if x >= 0]
+        if brace_xs and brace_xs[0] >= 0 and rest_xs:
+            med_rest = float(np.median(rest_xs))
+            if (brace_xs[0] - med_rest) > 0.04 * W_page:
+                dx = max(0, (brace_xs[0] - 4) - ms_x_origins[0])
+                if 0 < dx < int(ms_inks[0].shape[1] * 0.35):
+                    trimmed = ms_inks[0][:, dx:]
+                    if trimmed.sum() >= 10.0:
+                        ms_inks[0] = trimmed
+                        ms_bar_xs_rel[0] = [bx - float(dx) for bx in ms_bar_xs_rel[0] if bx - float(dx) > 0.0]
 
     bank_mgr = VerovioBankManager(tk, indexed, n_staves=n_staves, render_fn=render_fn)
 
@@ -2923,8 +3000,9 @@ def slice_page_modelfree(
         cand_cache[key] = ev
         return ev
 
-    # Global K-Best Viterbi DP (unpenalized; k=16 to resolve adjacent ±1-bar neighbors vs distinct paths)
-    k_best_dp = 16
+    # Global K-Best Viterbi DP (unpenalized; scale k with n_systems so 8-system pages
+    # resolve adjacent ±1-bar neighbors and find the true distinct runner-up path)
+    k_best_dp = max(16, 8 * n_systems)
     topk_paths = solve_kbest_viterbi_dp(
         n_systems=n_systems,
         n_measures=n_measures,
