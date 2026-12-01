@@ -172,7 +172,8 @@
     "lr=0.00015",
     "warmup-steps=300",
     "wsd-decay-frac=0.25",
-    "max-seq-len=4096"
+    "max-seq-len=4096",
+    "max-mem-tokens=6144"
   ],
   "milestones": [
     2000,
@@ -181,5 +182,5 @@
     12000,
     16000
   ],
-  "git_commit": "690380cd058c71d8f27773d6f134006d252176fc"
+  "git_commit": "6101d9c8206783796f05f12bf41f94b943be92e0"
 }
