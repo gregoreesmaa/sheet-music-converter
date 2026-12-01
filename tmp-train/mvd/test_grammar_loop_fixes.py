@@ -425,10 +425,14 @@ class GrammarLoopFixesTest(unittest.TestCase):
                 # suite31_page_refs emits flat page-level bekern without <sys> separators;
                 # enforce per-system caps when <sys> is present, and disable only for flat streams.
                 has_sys = "<sys>" in toks
+                # Multi-voice MusicXML GT converted by bekern-encode can emit per-voice
+                # hairpin-stop tokens after a single shared start (or cross-page stop),
+                # so GT roundtrip disables the decode-time orphan hairpin-stop mask.
                 st = grammar.PrefixState(
                     strict=False,
                     max_bars_per_system=grammar.MAX_BARS_PER_SYSTEM if has_sys else None,
                     max_tokens_per_system=grammar.MAX_TOKENS_PER_SYSTEM if has_sys else None,
+                    forbid_orphan_hairpin_stop=False,
                 )
                 for idx, tok in enumerate(toks):
                     if tok == "<sys>":

@@ -79,10 +79,10 @@ Before launching any 24k–64k flagship run (or after changing data loading, aug
 
 **Mandatory Sync Rule:** Whenever a 20-step perf gate or flagship/ablation run establishes a new measured throughput (`steps/s`, VRAM, GPU util), update this table AND commit+push **immediately** — never leave measured speeds only in chat!
 
-| Hardware Tier | Precision & Flags | Eff. Batch (`bs × ga`) | Baseline (`iter15` / `iter16a`) | Target (Pre-Launch Goal) | Notes |
+| Hardware Tier | Precision & Flags | Eff. Batch (`bs × ga`) | Baseline (`iter15` / `iter16a` / `iter16b`) | Target (Pre-Launch Goal) | Notes |
 |---|---|---|---|---|---|
-| **Local RTX 4080 SUPER** (Win11, 16 GB) | BF16, NCHW, `--no-cudnn`, `1280px` | `1 × 8 = 8` (or `1 × 16 = 16`) | `0.25` → `0.45–0.53 steps/s` | `>= 0.55 steps/s` (`eff_bs=8`) | Keep VRAM `<= 13.8 GB`; fix `num_workers=0` + `AsyncThreadPrefetcher` |
-| **Colab A100** (Linux, 40 GB) | BF16, NCHW, cuDNN+buckets, `1536px` | `4 × 4 = 16` | `0.46 steps/s` | **`>= 0.70 steps/s`** | Cut DataLoader oversubscription; fuse/eliminate syncs; scale strip bs |
+| **Local RTX 4080 SUPER** (Win11, 16 GB) | BF16, NCHW, `--no-cudnn`, `1280px` (`4096 tok`) | `1 × 8 = 8` (or `1 × 16 = 16`) | `0.25` → `0.45–0.53` → **`0.542 steps/s`** (`iter16b`) | `>= 0.55 steps/s` (`eff_bs=8`) | `11.3–12.5 GB <= 13.8 GB` (`AsyncThreadPrefetcher` + fused CE); `1536px` also verified `<= 13.8 GB` |
+| **Colab A100** (Linux, 40 GB) | BF16, NCHW, cuDNN+buckets, `1536px` (`4096 tok`) | `4 × 4 = 16` | `0.46` (`iter16a`) → **`0.50 steps/s`** (`iter16b`) | **`>= 0.70 steps/s`** | Beats `iter16a` `0.46` despite longer `4096`-tok context; cut DataLoader oversubscription + scale strip bs for `>= 0.70` |
 | **Colab H100** (Linux, 80 GB) | BF16, NCHW, cuDNN+Flash+Hopper SDPA, `1536px` | `8 × 2 = 16` | *(TBD — record first 20-step gate)* | **`>= 1.50 steps/s`** | Test `grad_checkpoint=False` + `torch.compile` within `<= 72 GB` VRAM |
 | **Colab L4** (Linux, 24 GB) | BF16, NCHW, cuDNN+buckets, `1536px` | `1 × 16 = 16` | *(TBD)* | `>= 0.18 steps/s` | Test `bs=2, ga=8` within `<= 21 GB` VRAM |
 

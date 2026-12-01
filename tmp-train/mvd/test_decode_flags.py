@@ -417,3 +417,114 @@ def test_cli_wiring_runaway_loop_breakers_suite31_and_northstar(monkeypatch):
     ns_on = nsi.build_args()
     assert ns_on.max_sys_overrun == 1
     assert ns_on.max_staves_per_measure == 12
+
+
+def test_fsa_forbids_orphan_hairpin_stop_and_allows_matched_pair():
+    import pytest
+    import data
+    import grammar
+
+    hp_cresc_id = data.TOKEN_TO_ID["hairpin-cresc-start"]
+    hp_dim_id = data.TOKEN_TO_ID["hairpin-dim-start"]
+    hp_stop_id = data.TOKEN_TO_ID["hairpin-stop"]
+
+    st = grammar.PrefixState(strict=False)
+    for tok in ("clef-G-2", "key+0", "time-4-4", "quarter", "C", "4"):
+        st.step(tok)
+
+    # Orphan hairpin-stop must be masked out and rejected before any hairpin start.
+    assert st.in_hairpin is False
+    allow, _ = st.allowed()
+    assert hp_stop_id not in allow
+    assert hp_cresc_id in allow
+    assert hp_dim_id in allow
+    with pytest.raises(ValueError, match="orphan hairpin-stop"):
+        st.step("hairpin-stop")
+
+    # Valid hairpin-cresc-start -> note -> hairpin-stop is allowed.
+    st.step("hairpin-cresc-start")
+    assert st.in_hairpin is True
+    for tok in ("quarter", "D", "4"):
+        st.step(tok)
+    allow, _ = st.allowed()
+    assert hp_stop_id in allow
+    st.step("hairpin-stop")
+    assert st.in_hairpin is False
+
+    # After closing, another orphan hairpin-stop is masked out again.
+    for tok in ("quarter", "E", "4"):
+        st.step(tok)
+    allow, _ = st.allowed()
+    assert hp_stop_id not in allow
+    with pytest.raises(ValueError, match="orphan hairpin-stop"):
+        st.step("hairpin-stop")
+
+    # hairpin-dim-start also opens in_hairpin and allows hairpin-stop.
+    st.step("hairpin-dim-start")
+    assert st.in_hairpin is True
+    for tok in ("quarter", "F", "4"):
+        st.step(tok)
+    assert hp_stop_id in st.allowed()[0]
+    st.step("hairpin-stop")
+    assert st.in_hairpin is False
+
+
+def test_fsa_hairpin_state_resets_on_sys_and_preserves_on_copy():
+    import data
+    import grammar
+
+    hp_stop_id = data.TOKEN_TO_ID["hairpin-stop"]
+
+    st = grammar.PrefixState(strict=False)
+    for tok in ("clef-G-2", "key+0", "time-4-4", "hairpin-cresc-start", "quarter", "C", "4"):
+        st.step(tok)
+    assert st.in_hairpin is True
+    assert hp_stop_id in st.allowed()[0]
+
+    # copy() preserves in_hairpin independently.
+    cloned = st.copy()
+    assert cloned.in_hairpin is True
+    cloned.step("hairpin-stop")
+    assert cloned.in_hairpin is False
+    assert st.in_hairpin is True
+
+    # <sys> (reset_system) resets in_hairpin to False and masks orphan hairpin-stop.
+    st.reset_system()
+    assert st.in_hairpin is False
+    for tok in ("clef-G-2", "key+0", "time-4-4", "quarter", "G", "4"):
+        st.step(tok)
+    assert hp_stop_id not in st.allowed()[0]
+
+    # Opt-out forbid_orphan_hairpin_stop=False permits GT-compatible multi-voice stops.
+    st_gt = grammar.PrefixState(strict=False, forbid_orphan_hairpin_stop=False)
+    for tok in ("clef-G-2", "key+0", "time-4-4", "quarter", "C", "4"):
+        st_gt.step(tok)
+    assert hp_stop_id in st_gt.allowed()[0]
+    st_gt.step("hairpin-stop")
+    assert st_gt.in_hairpin is False
+
+
+def test_train_uni_v2_hairpin_tokens_receive_expr_token_loss_weight():
+    import torch
+    import data
+    import train_uni_v2 as tv2
+
+    assert "hairpin-" in tv2._EXPR_TOKEN_PREFIXES
+    hp_toks = [t for t in data.VOCAB if t.startswith("hairpin-")]
+    assert hp_toks == ["hairpin-cresc-start", "hairpin-dim-start", "hairpin-stop"]
+    for tok in hp_toks:
+        assert tv2._is_expr_token(tok), f"{tok} missing from _is_expr_token"
+
+    weights = tv2.build_ce_token_weights(
+        vocab_size=len(data.VOCAB),
+        state_weight=1.0,
+        expr_weight=1.75,
+        device=torch.device("cpu"),
+        dtype=torch.float32,
+    )
+    for tok in hp_toks:
+        tid = data.TOKEN_TO_ID[tok]
+        assert float(weights[tid]) == 1.75
+    # Non-expressive pitch/duration tokens remain unweighted (1.0).
+    assert float(weights[data.TOKEN_TO_ID["quarter"]]) == 1.0
+    assert float(weights[data.TOKEN_TO_ID["C"]]) == 1.0

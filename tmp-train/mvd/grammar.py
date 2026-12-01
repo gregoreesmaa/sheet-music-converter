@@ -58,6 +58,10 @@ MODS = (
 )
 DYNS = frozenset(t for t in data.VOCAB if t.startswith('dyn-'))
 HAIRS = frozenset(t for t in data.VOCAB if t.startswith('hairpin-'))
+HAIRPIN_STOP = 'hairpin-stop'
+HAIRPIN_STARTS = frozenset(
+    t for t in HAIRS if t != HAIRPIN_STOP
+) | frozenset(['hairpin-cresc-start', 'hairpin-dim-start', 'hairpin-cresc', 'hairpin-dim', 'hairpin-start'])
 OTTAVAS = frozenset(t for t in data.VOCAB if t.startswith('ottava-'))
 VOLTAS = frozenset(t for t in data.VOCAB if t.startswith('volta-'))
 BAR_LEFT = frozenset(['bar-repeat-left'])
@@ -314,6 +318,7 @@ class PrefixState:
                  'comp_num', 'comp_digits', 'comp_val',
                  'in_text_span', 'txt_toks', 'bar_txt_spans',
                  'staff_spanners', 'onset_spanner_starts',
+                 'in_hairpin', 'forbid_orphan_hairpin_stop',
                  'allow_percussion_tab', 'vocab_map')
 
     def __init__(
@@ -324,6 +329,7 @@ class PrefixState:
         max_bars_per_system=MAX_BARS_PER_SYSTEM,
         max_tokens_per_system=MAX_TOKENS_PER_SYSTEM,
         max_tuplet_depth=1,
+        forbid_orphan_hairpin_stop=True,
     ):
         self.mode = 'bound'
         self.header_open = True
@@ -415,6 +421,9 @@ class PrefixState:
         # bekern-full per-staff u16 active-spanner bitmasks + per-onset start guard
         self.staff_spanners = [0]
         self.onset_spanner_starts = 0
+        # Legacy unnumbered hairpin open state (prevents orphan hairpin-stop tokens)
+        self.in_hairpin = False
+        self.forbid_orphan_hairpin_stop = bool(forbid_orphan_hairpin_stop)
         # Gate-D opt-in: percussion/tab grammar transitions (OFF by default).
         self.allow_percussion_tab = bool(allow_percussion_tab)
         if vocab_map is not None:
@@ -503,6 +512,8 @@ class PrefixState:
         c.bar_txt_spans = self.bar_txt_spans
         c.staff_spanners = list(self.staff_spanners)
         c.onset_spanner_starts = self.onset_spanner_starts
+        c.in_hairpin = self.in_hairpin
+        c.forbid_orphan_hairpin_stop = self.forbid_orphan_hairpin_stop
         c.allow_percussion_tab = self.allow_percussion_tab
         c.vocab_map = self.vocab_map
         return c
@@ -566,6 +577,8 @@ class PrefixState:
         if self.last_dir_tok == tok:
             return False
         if self.recent and self.recent[-1] == tok:
+            return False
+        if self.forbid_orphan_hairpin_stop and tok == HAIRPIN_STOP and not self.in_hairpin:
             return False
         return True
 
@@ -771,6 +784,7 @@ class PrefixState:
         self.txt_toks = 0
         self.bar_txt_spans = 0
         self.onset_spanner_starts = 0
+        self.in_hairpin = False
         self.recent.append('<sys>')
         if len(self.recent) > RECENT_WINDOW_KEEP:
             del self.recent[:-RECENT_WINDOW_KEEP]
@@ -1270,6 +1284,12 @@ class PrefixState:
                 prev_tok = self.recent[-2] if len(self.recent) >= 2 else None
                 if self.dir_run >= MAX_CONSEC_DIR_TOKENS or self.last_dir_tok == t or prev_tok == t:
                     raise ValueError('consecutive or capped direction token %r' % t)
+                if t == HAIRPIN_STOP:
+                    if self.forbid_orphan_hairpin_stop and not self.in_hairpin:
+                        raise ValueError('orphan hairpin-stop without open hairpin')
+                    self.in_hairpin = False
+                elif t in HAIRPIN_STARTS:
+                    self.in_hairpin = True
                 if t in SPANNER_DIR_TOKENS:
                     self._apply_spanner(t)
                 self.dir_run += 1

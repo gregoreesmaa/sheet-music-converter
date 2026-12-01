@@ -982,7 +982,7 @@ def validate_system_bekern(tokens: Sequence[str]) -> Tuple[bool, str]:
     if oov:
         return False, f"oov_tokens:{oov[:5]}"
 
-    st = grammar.PrefixState(strict=False)
+    st = grammar.PrefixState(strict=False, forbid_orphan_hairpin_stop=False)
     for tok in tokens:
         try:
             st.step(tok)

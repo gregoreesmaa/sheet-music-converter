@@ -92,6 +92,8 @@ class TestBekernV2AFSA(unittest.TestCase):
         _probe_from(["clef-G-2", "key+0", "time-4-4", "rest", "quarter"])
         # State 9: After barline (SHORT_PICKUP_TIMES, BAR_LEFT, VOLTAS, etc.)
         _probe_from(["clef-G-2", "key+0", "time-4-4", "quarter", "C", "4", "bar"])
+        # State 10: Inside open hairpin (hairpin-stop requires an open hairpin)
+        _probe_from(["clef-G-2", "key+0", "time-4-4", "hairpin-cresc-start", "quarter", "C", "4"])
 
         missing = [t for t in data.VOCAB if t not in reachable]
         self.assertEqual(missing, [], f"Unreachable/dead VOCAB tokens: {missing}")
@@ -150,6 +152,7 @@ class TestBekernV2AFSA(unittest.TestCase):
                     strict=False,
                     max_bars_per_system=grammar.MAX_BARS_PER_SYSTEM if has_sys else None,
                     max_tokens_per_system=grammar.MAX_TOKENS_PER_SYSTEM if has_sys else None,
+                    forbid_orphan_hairpin_stop=False,
                 )
                 for idx, tok in enumerate(toks):
                     if tok == "<sys>":
@@ -199,6 +202,10 @@ class TestBekernV2AFSA(unittest.TestCase):
                 st = grammar.PrefixState(strict=strict)
                 for p in ("clef-G-2", "key+0", "time-4-4"):
                     st.step(p)
+                if tok == "hairpin-stop":
+                    st.step("hairpin-cresc-start")
+                    for p in ("quarter", "C", "4"):
+                        st.step(p)
                 allow0, _ = st.allowed()
                 self.assertIn(_T[tok], allow0, f"strict={strict}: first {tok} blocked")
                 st.step(tok)
@@ -213,7 +220,7 @@ class TestBekernV2AFSA(unittest.TestCase):
             st = grammar.PrefixState(strict=strict)
             for p in ("clef-G-2", "key+0", "time-4-4", "voice-1"):
                 st.step(p)
-            for tok in ("volta-1", "bar-repeat-left", "dyn-pp"):
+            for tok in ("hairpin-cresc-start", "bar-repeat-left", "dyn-pp"):
                 allow, _ = st.allowed()
                 self.assertIn(_T[tok], allow)
                 st.step(tok)
