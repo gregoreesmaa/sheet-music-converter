@@ -72,7 +72,7 @@ REPO_ROOT = SCRIPT_DIR.parents[1]
 if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
-USER_AGENT = "sheet-music-converter-research/1.0 (NIFC-Polish-HW-harvester; CPU-only)"
+USER_AGENT = "SheetMusicConverterBot/1.0 (+https://github.com/gregoreesmaa/sheet-music-converter)"
 DEFAULT_REPO_DIR = Path(r"D:\tmp\nifc-polish-scores-repo")
 DEFAULT_OUT_DIR = Path(r"D:\tmp\nifc-polish-hw")
 DEFAULT_UNLABELED_DIR = Path(r"D:\tmp\unlabeled-10k-real\nifc_hw\images")

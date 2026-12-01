@@ -231,10 +231,14 @@ resolves to the WSL stub and fails. Each crate also runs standalone —
     archival full pages), `D:\tmp\real-hw-train-debussy` (`440` strips),
     `D:\tmp\real-hw-train` (`36` Mozart SQ strips; exclude `hw-mozart-k458`),
     `D:\tmp\unlabeled-10k-real\rism_hw` (`5,707` unlabeled RISM pages).
-  - **QUARANTINED (DO NOT USE FOR FULL-PAGE / TRAINING):**
-    `D:\tmp\corpus10x-NC\cvc-muscima` (`CC-BY-NC`), `D:\tmp\rism-pdm-hw-intl`
-    (opening-staff incipits only, NOT full-page aligned), and the `80.8%`
-    barline-corrupted strips in `D:\tmp\hw-sim-train-v03-clean\stage2_strips\`.
+  - **QUARANTINED (DO NOT USE FOR FULL-PAGE / COMMERCIAL TRAINING):**
+    `D:\tmp\corpus10x-NC\cvc-muscima` (`CC-BY-NC`), `D:\tmp\debussy-omr`
+    (BnF Gallica non-commercial ToS — internal eval-only unless replaced or
+    licensed), `openewld` (EU life+70 territorial copyright risk — exclude
+    from commercial-clean builds unless composer & lyricist death <= 1950),
+    `D:\tmp\rism-pdm-hw-intl` (opening-staff incipits only, NOT full-page
+    aligned), and the `80.8%` barline-corrupted strips in
+    `D:\tmp\hw-sim-train-v03-clean\stage2_strips\`.
 - photo-degrade `--gpu` (off by default) runs the dense stages
   (paper grain, page bend, defocus blur, perspective, rotation,
   lighting + chromatic aberration fused in one round-trip, noise) on the

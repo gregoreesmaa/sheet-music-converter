@@ -54,7 +54,7 @@ from scipy.signal import find_peaks
 SCRIPT_DIR = Path(__file__).resolve().parent
 REPO_ROOT = SCRIPT_DIR.parents[1]
 
-USER_AGENT = "sheet-music-converter-research/1.0 (RISM-IIIF-PD-50k; CPU-only)"
+USER_AGENT = "SheetMusicConverterBot/1.0 (+https://github.com/gregoreesmaa/sheet-music-converter)"
 RISM_API_BASE = "https://rism.online"
 RISM_HEADERS = {
     "Accept": "application/ld+json",
@@ -352,6 +352,22 @@ def is_allowed_url(url: str) -> bool:
     return any(host == suf or host.endswith("." + suf) for suf in ALLOWED_DOMAIN_SUFFIXES)
 
 
+_TDM_OPTED_OUT_HOSTS: Set[str] = set()
+_TDM_OPTED_OUT_LOCK = threading.Lock()
+
+
+def is_tdm_reserved_host(host: str) -> bool:
+    with _TDM_OPTED_OUT_LOCK:
+        return host in _TDM_OPTED_OUT_HOSTS
+
+
+def mark_tdm_reserved_host(host: str) -> None:
+    if not host:
+        return
+    with _TDM_OPTED_OUT_LOCK:
+        _TDM_OPTED_OUT_HOSTS.add(host)
+
+
 def http_get(
     session: requests.Session,
     url: str,
@@ -361,6 +377,9 @@ def http_get(
     retries: int = 3,
     allow_redirects: bool = True,
 ) -> Optional[requests.Response]:
+    host = (urlparse(url).hostname or "").lower()
+    if host and is_tdm_reserved_host(host):
+        return None
     sem = get_host_semaphore(url)
     for attempt in range(retries):
         try:
@@ -372,6 +391,12 @@ def http_get(
                     timeout=timeout,
                     allow_redirects=allow_redirects,
                 )
+            # EU DSM Art. 4 machine-readable TDM opt-out (W3C TDMRep: TDM-Reservation: 1)
+            if r.headers.get("TDM-Reservation", "").strip() == "1":
+                if host:
+                    mark_tdm_reserved_host(host)
+                r.close()
+                return None
             if r.status_code == 200:
                 return r
             if r.status_code in (400, 401, 403, 404, 410, 451):

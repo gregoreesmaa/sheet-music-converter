@@ -209,6 +209,7 @@ class EvalBlocklist:
 ALLOWED_LICENSES = {
     "cc0", "cc0-1.0", "cc-zero", "publicdomain", "public domain",
     "pdm 1.0", "pdm-1.0", "cc-by-4.0", "cc-by-3.0", "cc-by",
+    "eu-2019/1024-art14 / popc-2.3.2-pd",
     "mit", "bsd", "bsd-3-clause", "bsd-2-clause",
 }
 
@@ -1400,8 +1401,19 @@ def load_curated_symbolic_sources(
     _add_mxl_dir("malerlab_ossq_omr", Path(r"D:\tmp\corpus100k\raw\ossq-omr\scores"), "CC0-1.0", (".musicxml",), dedup_stems=sq_stems)
     _add_mxl_dir("openscore_string_quartets", Path(r"D:\tmp\openscore-sq-repo\scores"), "CC0-1.0", (".mxl",), dedup_stems=sq_stems)
 
-    # 3. OpenEWLD Jazz Lead Sheets (Public Domain)
-    _add_mxl_dir("openewld_jazz", Path(r"D:\tmp\corpus10x\openewld\scores"), "Public Domain", (".mxl",))
+    # 3. OpenEWLD Jazz Lead Sheets — EU life+70 territorial copyright risk!
+    #    QUARANTINED from commercial-clean builds by default: US pre-1930 PD lead sheets
+    #    frequently remain in-copyright under EU life+70 (composers/lyricists who died > 1950).
+    #    Exclude from commercial-clean builds unless every composer & lyricist death <= 1950.
+    include_openewld_eu_risk = os.environ.get("ALLOW_OPENEWLD_EU_RISK", "").strip() == "1"
+    if include_openewld_eu_risk:
+        _add_mxl_dir("openewld_jazz", Path(r"D:\tmp\corpus10x\openewld\scores"), "US-PD-Only (EU-life+70-RISK)", (".mxl",))
+    else:
+        print(
+            "[CURATED][QUARANTINE] Skipping openewld_jazz (EU life+70 territorial copyright risk; "
+            "exclude from commercial-clean builds unless composer & lyricist death <= 1950)",
+            flush=True,
+        )
 
     # 4. DCML Bach Chorales (CC0-1.0)
     _add_mxl_dir("dcml_bach_chorales", Path(r"D:\tmp\corpus100k\raw\dcml-bach-chorales\MS3"), "CC0-1.0", (".mscx",))
@@ -1549,29 +1561,39 @@ def load_tier_c_archival_sources(
             sha = hashlib.sha256(str(p.name).encode()).hexdigest()
             _emit_img(
                 "debussy_bnf_and_real_hw_local",
-                f"nifc_hw_{p.stem}", str(p), p.stem, "NIFC", "CC0-1.0",
+                f"nifc_hw_{p.stem}", str(p), p.stem, "NIFC", "EU-2019/1024-Art14 / POPC-2.3.2-PD",
                 sha, 1400, 1800, "portrait", 80.0,
             )
         print(f"[TIER-C] nifc_hw -> debussy_bnf_and_real_hw_local: {len(out)-c0} pages", flush=True)
 
     # 5. Debussy BnF train_pages (D:\tmp\debussy-omr\train_pages\manifest.json)
+    #    QUARANTINED: BnF Gallica ToS prohibits commercial reuse without a license.
+    #    Excluded from commercial manifests by default (internal eval-only unless licensed).
+    include_quarantined_nc = os.environ.get("ALLOW_QUARANTINED_NC_SOURCES", "").strip() == "1"
     if DEBUSSY_MANIFEST.exists():
-        c0 = len(out)
-        dm = json.loads(DEBUSSY_MANIFEST.read_text(encoding="utf-8"))
-        for p in dm.get("pages", []):
-            fn = p.get("filename") or p.get("file") or ""
-            ip = str(DEBUSSY_MANIFEST.parent / fn) if fn else ""
-            if not ip or not os.path.exists(ip):
-                continue
-            w, h = int(p.get("width", 1400)), int(p.get("height", 1800))
-            orient = "landscape" if w > h else "portrait"
-            sha = hashlib.sha256(ip.encode()).hexdigest()
-            _emit_img(
-                "debussy_bnf_and_real_hw_local",
-                f"debussy_{Path(ip).stem}", ip, p.get("document_id", Path(ip).stem),
-                "Claude Debussy", "Public Domain", sha, w, h, orient, 85.0,
+        if not include_quarantined_nc:
+            print(
+                "[TIER-C][QUARANTINE] Excluding debussy-omr (BnF-Gallica-NC-ToS) from commercial manifest "
+                "(set ALLOW_QUARANTINED_NC_SOURCES=1 only for non-commercial internal experiments)",
+                flush=True,
             )
-        print(f"[TIER-C] debussy_bnf -> debussy_bnf_and_real_hw_local: {len(out)-c0} pages", flush=True)
+        else:
+            c0 = len(out)
+            dm = json.loads(DEBUSSY_MANIFEST.read_text(encoding="utf-8"))
+            for p in dm.get("pages", []):
+                fn = p.get("filename") or p.get("file") or ""
+                ip = str(DEBUSSY_MANIFEST.parent / fn) if fn else ""
+                if not ip or not os.path.exists(ip):
+                    continue
+                w, h = int(p.get("width", 1400)), int(p.get("height", 1800))
+                orient = "landscape" if w > h else "portrait"
+                sha = hashlib.sha256(ip.encode()).hexdigest()
+                _emit_img(
+                    "debussy_bnf_and_real_hw_local",
+                    f"debussy_{Path(ip).stem}", ip, p.get("document_id", Path(ip).stem),
+                    "Claude Debussy", "BnF-Gallica-NC-ToS (QUARANTINED-NON-COMMERCIAL)", sha, w, h, orient, 85.0,
+                )
+            print(f"[TIER-C] debussy_bnf -> debussy_bnf_and_real_hw_local: {len(out)-c0} pages", flush=True)
 
     return out
 

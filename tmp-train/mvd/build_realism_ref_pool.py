@@ -40,7 +40,8 @@ IMAGE_EXTS = {".jpg", ".jpeg", ".png", ".webp", ".tif", ".tiff"}
 
 DEFAULT_ARCHIVE_DIRS: List[Tuple[str, Path]] = [
     ("rism_hw", Path(r"D:\tmp\unlabeled-10k-real\rism_hw\images")),
-    ("debussy_archive", Path(r"D:\tmp\debussy-omr\train_pages")),
+    # QUARANTINED (BnF Gallica non-commercial ToS): excluded from commercial-clean reference pools
+    # ("debussy_archive", Path(r"D:\tmp\debussy-omr\train_pages")),
     ("nifc_polish_hw", Path(r"D:\tmp\nifc-polish-hw\pages")),
     ("pdm_openscore_hw", Path(r"D:\tmp\pdm-openscore-hw\pages")),
     ("pdm_openscore_sq_hw", Path(r"D:\tmp\pdm-openscore-sq-hw\pages")),

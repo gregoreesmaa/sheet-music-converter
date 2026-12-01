@@ -48,7 +48,7 @@ import pymupdf
 import requests
 from PIL import Image
 
-USER_AGENT = "sheet-music-converter-research/1.0 (public-domain-omr-dataset; contact: research@local)"
+USER_AGENT = "SheetMusicConverterBot/1.0 (+https://github.com/gregoreesmaa/sheet-music-converter)"
 REPO_ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_HW500_DIR = REPO_ROOT / "data-gen" / "score-corpus" / "handwritten-500" / "handwritten"
 DEFAULT_GATE20_MANIFEST = REPO_ROOT / "data-gen" / "score-corpus" / "gate20" / "gate_manifest.json"

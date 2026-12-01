@@ -101,7 +101,7 @@ from harvest_unlabeled_10k import (  # noqa: E402
     resize_and_encode_jpeg,
 )
 
-USER_AGENT = "sheet-music-converter-research/1.0 (intl-PDM-1.0-harvester; CPU-only)"
+USER_AGENT = "SheetMusicConverterBot/1.0 (+https://github.com/gregoreesmaa/sheet-music-converter)"
 DEFAULT_OUT_DIR = Path(r"D:\tmp\rism-pdm-hw-intl")
 REAL_HW_CORPUS_ROOT = Path(r"D:\tmp\real-hw-corpus")
 SUITE31_HW_MANIFEST = REPO_ROOT / "data-gen" / "score-corpus" / "suite31" / "suite31_hw_manifest.json"
