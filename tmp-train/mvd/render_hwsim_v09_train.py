@@ -218,7 +218,11 @@ def discover_jobs(
     return out
 
 
-def sample_job_config(seed: int, preset: str = "v09") -> Dict[str, Any]:
+def sample_job_config(
+    seed: int,
+    preset: str = "v09",
+    ink_contrast_mode: Optional[str] = None,
+) -> Dict[str, Any]:
     """Deterministic archival-dense (page size, compact/dense layout, ink/sepia) for a job seed."""
     r = random.Random(seed)
     if preset == "archival_sq_dense":
@@ -234,6 +238,7 @@ def sample_job_config(seed: int, preset: str = "v09") -> Dict[str, Any]:
             "historical_era": False,
             "clean_paper": False,
             "preset": preset,
+            "ink_contrast_mode": ink_contrast_mode,
         }
     if preset == "v091_archival":
         if r.random() < 0.60:
@@ -252,6 +257,7 @@ def sample_job_config(seed: int, preset: str = "v09") -> Dict[str, Any]:
             "historical_era": False,
             "clean_paper": False,
             "preset": preset,
+            "ink_contrast_mode": ink_contrast_mode,
         }
     if r.random() < 0.68:
         w = r.randint(940, 1290)
@@ -269,6 +275,7 @@ def sample_job_config(seed: int, preset: str = "v09") -> Dict[str, Any]:
         "historical_era": False,
         "clean_paper": False,
         "preset": preset,
+        "ink_contrast_mode": ink_contrast_mode,
     }
 
 
@@ -331,6 +338,7 @@ def _render_one(job: Dict[str, Any], vocab: Set[str], mods: Dict[str, Any]) -> D
         return {"stem": stem, "ok": False, "error": "too_many_parts:%d" % len(parsed.parts)}
 
     preset = str(cfg.get("preset", "v09"))
+    ink_mode = cfg.get("ink_contrast_mode")
     if preset in ("v091_archival", "archival_sq_dense"):
         sampler = ScribeSampler(
             "wild_archive",
@@ -340,21 +348,23 @@ def _render_one(job: Dict[str, Any], vocab: Set[str], mods: Dict[str, Any]) -> D
             archival_layout=cfg["archival_layout"],
             archival_diversity=True,
             scan_ink=True,
-            ink_contrast_mode="mixed",
+            ink_contrast_mode=ink_mode if ink_mode is not None else "mixed",
             scanner_border_prob=0.28,
             bottom_blank_staves_prob=0.28,
         )
     else:
-        sampler = ScribeSampler(
-            "wild_archive",
-            master_seed=int(job["seed"]),
-            historical_era=bool(cfg["historical_era"]),
-            dense_archival=True,
-            archival_layout=cfg["archival_layout"],
-            archival_diversity=True,
-            scan_ink=True,
-            sepia_mode=cfg["sepia_mode"],
-        )
+        sampler_kwargs: Dict[str, Any] = {
+            "master_seed": int(job["seed"]),
+            "historical_era": bool(cfg["historical_era"]),
+            "dense_archival": True,
+            "archival_layout": cfg["archival_layout"],
+            "archival_diversity": True,
+            "scan_ink": True,
+            "sepia_mode": cfg["sepia_mode"],
+        }
+        if ink_mode is not None:
+            sampler_kwargs["ink_contrast_mode"] = ink_mode
+        sampler = ScribeSampler("wild_archive", **sampler_kwargs)
     style, rseed = sampler.sample(stem, int(job.get("variant_idx", 0)))
     tmp_png = work / "page.png"
     gt = render_score_handwritten(
@@ -602,7 +612,8 @@ def run(args: argparse.Namespace) -> int:
         if j["stem"] not in done
     ]
     print(
-        f"preset={preset} min_parts={eff_min_parts} max_parts={eff_max_parts} variants={eff_variants} "
+        f"preset={preset} ink_contrast_mode={args.ink_contrast_mode} min_parts={eff_min_parts} "
+        f"max_parts={eff_max_parts} variants={eff_variants} "
         f"jobs available: {len(jobs)} already_ok: {len(done_ok)} already_fail: {len(done_fail)}",
         flush=True,
     )
@@ -717,7 +728,7 @@ def run(args: argparse.Namespace) -> int:
                         workers.append(spawn_worker())
                         continue
                     job = queue.pop(0)
-                    job["cfg"] = sample_job_config(job["seed"], preset=preset)
+                    job["cfg"] = sample_job_config(job["seed"], preset=preset, ink_contrast_mode=args.ink_contrast_mode)
                     job["out_dir"] = str(out)
                     job["min_parts"] = eff_min_parts
                     job["max_parts"] = eff_max_parts
@@ -843,6 +854,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     ap.add_argument("--max-parts", type=int, default=None, help="Maximum parts per score (default: 4 in archival_sq_dense, 6 otherwise)")
     ap.add_argument("--variants-per-score", type=int, default=None, help="Distinct scribe/layout variants per openscore_sq score (default: 6 in archival_sq_dense)")
     ap.add_argument("--max-xml-mb", type=float, default=1.5, help="Max uncompressed XML size in MB (openscore_sq automatically allows up to 20 MB in v091 presets)")
+    ap.add_argument(
+        "--ink-contrast-mode",
+        choices=("mixed", "bold", "faint_sepia", "pencil_hairline", "faint_sepia_bleed"),
+        default=None,
+        help="Optional override for ScribeSampler ink_contrast_mode (default: None = preset default)",
+    )
     args = ap.parse_args(argv)
     if args.worker_loop:
         return worker_loop(Path(args.worker_loop))
