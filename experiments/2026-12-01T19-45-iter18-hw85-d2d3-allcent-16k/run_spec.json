@@ -1,0 +1,185 @@
+{
+  "tag": "iter18_s2",
+  "recipe": "iter18",
+  "stage": "s2_full",
+  "steps": 16000,
+  "repo_id": "gregoreesmaa/sheet-music-converter-omr",
+  "init_hf_path": "checkpoints/iter17a_s2/milestones/step_004000_ema.pt",
+  "teacher_hf_path": "checkpoints/iter14_v2a_stage2_16k/uni_omr_v2_ema_latest.pt",
+  "data_shards": [
+    [
+      "datasets/iter15_v2a/shards/iter15_shard_00.tar",
+      "iter15_local_data"
+    ],
+    [
+      "datasets/iter15_v2a/shards/iter15_shard_01.tar",
+      "iter15_local_data"
+    ],
+    [
+      "datasets/iter15_v2a/shards/iter15_shard_02.tar",
+      "iter15_local_data"
+    ],
+    [
+      "datasets/iter15_v2a/shards/iter15_shard_03.tar",
+      "iter15_local_data"
+    ],
+    [
+      "datasets/iter15_v2a/shards/iter15_shard_04.tar",
+      "iter15_local_data"
+    ],
+    [
+      "datasets/iter15_v2a/shards/iter15_shard_05.tar",
+      "iter15_local_data"
+    ],
+    [
+      "datasets/iter15_v2a/shards/iter15_shard_06.tar",
+      "iter15_local_data"
+    ],
+    [
+      "datasets/iter15_v2a/shards/iter15_shard_07.tar",
+      "iter15_local_data"
+    ],
+    [
+      "datasets/iter15_v2a/shards/iter15_shard_08.tar",
+      "iter15_local_data"
+    ],
+    [
+      "datasets/iter15_v2a/shards/iter15_shard_09.tar",
+      "iter15_local_data"
+    ],
+    [
+      "datasets/iter15_v2a/shards/iter15_shard_10.tar",
+      "iter15_local_data"
+    ],
+    [
+      "datasets/iter15_v2a/shards/iter15_shard_11.tar",
+      "iter15_local_data"
+    ],
+    [
+      "datasets/iter15_v2a/shards/iter15_shard_12.tar",
+      "iter15_local_data"
+    ],
+    [
+      "datasets/iter15_v2a/shards/iter15_shard_13.tar",
+      "iter15_local_data"
+    ],
+    [
+      "datasets/iter16a/iter16_manifest_and_bekerns.tar.gz",
+      "iter16_data"
+    ],
+    [
+      "datasets/iter16a/hwsim_v08_train.tar",
+      "hwsim-v08-train"
+    ],
+    [
+      "datasets/iter16a/real_hw_strips_iter7.tar",
+      "real-hw-strips-iter7"
+    ],
+    [
+      "datasets/iter16b/hwsim_v09_train_00.tar",
+      "hwsim-v09-train"
+    ],
+    [
+      "datasets/iter16b/hwsim_v09_train_01.tar",
+      "hwsim-v09-train"
+    ],
+    [
+      "datasets/iter16b/hwsim_v09_train_02.tar",
+      "hwsim-v09-train"
+    ],
+    [
+      "datasets/iter16b/hwsim_v091_sq_train_00.tar",
+      "hwsim-v091-sq-train"
+    ],
+    [
+      "datasets/iter16b/hwsim_v091_sq_train_01.tar",
+      "hwsim-v091-sq-train"
+    ],
+    [
+      "datasets/iter16b/hwsim_v091_archival_train.tar",
+      "hwsim-v091-archival-train"
+    ],
+    [
+      "datasets/iter16b/iter16b_real_hw_and_manifest.tar.gz",
+      "."
+    ],
+    [
+      "datasets/iter17a/exp_d2_hwsim_v098/exp_d2_hwsim_v098_shard_00.tar",
+      "exp_d2_hwsim_v098"
+    ],
+    [
+      "datasets/iter17a/exp_d2_hwsim_v098/exp_d2_hwsim_v098_shard_01.tar",
+      "exp_d2_hwsim_v098"
+    ],
+    [
+      "datasets/iter17a/exp_d2_hwsim_v098/exp_d2_hwsim_v098_shard_02.tar",
+      "exp_d2_hwsim_v098"
+    ],
+    [
+      "datasets/iter17a/exp_d2_hwsim_v098/exp_d2_hwsim_v098_shard_03.tar",
+      "exp_d2_hwsim_v098"
+    ],
+    [
+      "datasets/iter17a/exp_d2_hwsim_v098/exp_d2_hwsim_v098_shard_04.tar",
+      "exp_d2_hwsim_v098"
+    ],
+    [
+      "datasets/iter17a/exp_d3_hwsim_v0104/exp_d3_hwsim_v0104_shard_00.tar",
+      "exp_d3_hwsim_v0104"
+    ],
+    [
+      "datasets/iter17a/exp_d3_hwsim_v0104/exp_d3_hwsim_v0104_shard_01.tar",
+      "exp_d3_hwsim_v0104"
+    ],
+    [
+      "datasets/iter17a/exp_d3_hwsim_v0104/exp_d3_hwsim_v0104_shard_02.tar",
+      "exp_d3_hwsim_v0104"
+    ],
+    [
+      "datasets/iter17a/exp_d3_hwsim_v0104/exp_d3_hwsim_v0104_shard_03.tar",
+      "exp_d3_hwsim_v0104"
+    ],
+    [
+      "datasets/iter17a/exp_d3_hwsim_v0104/exp_d3_hwsim_v0104_shard_04.tar",
+      "exp_d3_hwsim_v0104"
+    ],
+    [
+      "datasets/iter18/rism_all_centuries_style_4096.tar",
+      "rism_all_centuries_style_4096"
+    ],
+    [
+      "datasets/iter18/iter18_manifest.tar.gz",
+      "."
+    ]
+  ],
+  "input_flags": {
+    "--fullpage-manifest": "/content/data/iter18_data/uni_fullpage_iter18_colab.jsonl",
+    "--hw-strip-dirs": "/content/data/real-hw-strips-iter7",
+    "--rism-style-dir": "/content/data/rism_all_centuries_style_4096"
+  },
+  "overrides": [
+    "stratified-preset=v6_hw85",
+    "aniso-patch-merger=true",
+    "use-sys-y-aux=true",
+    "sys-y-loss-weight=0.25",
+    "struct-token-loss-weight=3.0",
+    "kd-prob=0.2",
+    "kd-hw-scale=0.0",
+    "rism-fda-prob=0.35",
+    "rism-adain-prob=0.30",
+    "rism-style-max-cached=4096",
+    "muon-lr=0.0002",
+    "lr=0.00015",
+    "warmup-steps=300",
+    "wsd-decay-frac=0.25",
+    "max-seq-len=4096"
+  ],
+  "milestones": [
+    2000,
+    4000,
+    8000,
+    12000,
+    16000
+  ],
+  "git_commit": "690380cd058c71d8f27773d6f134006d252176fc"
+}
