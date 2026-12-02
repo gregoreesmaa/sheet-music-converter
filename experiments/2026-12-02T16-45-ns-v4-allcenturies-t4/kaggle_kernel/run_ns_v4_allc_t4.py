@@ -1,0 +1,658 @@
+#!/usr/bin/env python3
+"""Noisy-Student v4 Wave-2 All-Centuries Pure-HW Harvester on Kaggle 2x Tesla T4 (FP16 ONLY).
+
+Runs our all-time record teacher (`checkpoints/iter18_s2/milestones/step_004000_ema.pt`,
+NS=47.32, HWM=31.31, HW=0.3317) over `datasets/iter18/rism_all_centuries_style_4096.tar`
+(4,096 verified pure-HW 18c-21c manuscript pages, 335 MB, commercial-safe, 0 eval overlap),
+deduplicating against Wave-1 (`datasets/iter19/real_hw_pseudo_v4_t4/manifest_real_hw_pseudo_v4_t4.jsonl`)
+via bucket exclusion (`18c19c_rism_hw`), stem match, and 64-bit perceptual dHash (Hamming <= 4).
+
+Runs in 500-page chunks across all available T4 GPUs (2x T4 in parallel on Kaggle)
+using strict FP16 autocast (`--fp16 --no-bf16`), grammar-constrained MTP self-speculative
+decoding, and strict `assembly-serialize bekern-decode` verification.
+
+Every 500-page chunk immediately uploads:
+  - `datasets/iter19/real_hw_pseudo_v4_allc_t4/manifest_chunk_XX.jsonl`
+  - `datasets/iter19/real_hw_pseudo_v4_allc_t4/bekerns_chunk_XX.tar.gz`
+  - `datasets/iter19/real_hw_pseudo_v4_allc_t4/summary_chunk_XX.json`
+  - Rolling merged `datasets/iter19/real_hw_pseudo_v4_allc_t4/manifest_real_hw_pseudo_v4_allc_t4.jsonl`
+  - Final `datasets/iter19/real_hw_pseudo_v4_allc_t4/summary_v4_allc_t4.json`
+  - Run ledger `runs/2026-12-02T16-45-ns-v4-allcenturies-t4.json`
+"""
+
+from __future__ import annotations
+
+from datetime import datetime, timezone
+import glob
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import tarfile
+import time
+from typing import Any, Dict, List, Optional, Set, Tuple
+
+EXP_ID = "2026-12-02T16-45-ns-v4-allcenturies-t4"
+HF_REPO_ID = "gregoreesmaa/sheet-music-converter-omr"
+HF_CKPT_PATH = "checkpoints/iter18_s2/milestones/step_004000_ema.pt"
+HF_DATASET_TAR = "datasets/iter18/rism_all_centuries_style_4096.tar"
+HF_WAVE1_MANIFEST = "datasets/iter19/real_hw_pseudo_v4_t4/manifest_real_hw_pseudo_v4_t4.jsonl"
+HF_OUT_PREFIX = "datasets/iter19/real_hw_pseudo_v4_allc_t4"
+HF_RUN_LEDGER = f"runs/{EXP_ID}.json"
+
+REPO_GIT_URL = "https://github.com/gregoreesmaa/sheet-music-converter.git"
+MSCZ_GIT_URL = "https://github.com/gregoreesmaa/mscz-rs.git"
+
+WORK_ROOT = Path("/tmp/work_ns_v4_allc")
+CHUNK_SIZE = 500
+SOFT_BUDGET_MINUTES = 630  # 10.5h soft cutoff inside Kaggle's 12h hard limit
+SOURCE_TAG = "noisy_student_iter18s2_4k_v4_allc_t4"
+
+# Skip 18c19c_rism_hw bucket since Wave-1 already harvested 100% (5,707/5,707) of rism_hw at full res.
+SKIP_BUCKETS = frozenset({"18c19c_rism_hw"})
+DHASH_MAX_HAMMING = 4
+
+# Strict pure-HW harvest filters
+MIN_MTP_ACC = 0.93
+MIN_MEAN_LOGPROB = -0.09
+MAX_STAVES = 12
+MAX_DIM = 1536
+MAX_LEN = 3584
+
+
+def _log(msg: str) -> None:
+    ts = datetime.now(timezone.utc).strftime("%H:%M:%S")
+    print(f"[{ts}][NS-v4-AllC-T4] {msg}", flush=True)
+
+
+def _run_cmd(
+    cmd: Any,
+    *,
+    cwd: Optional[Path] = None,
+    env: Optional[Dict[str, str]] = None,
+    shell: bool = False,
+) -> None:
+    _log(f"RUN: {cmd if isinstance(cmd, str) else ' '.join(map(str, cmd))}")
+    subprocess.run(
+        cmd,
+        cwd=str(cwd) if cwd is not None else None,
+        env=env,
+        shell=shell,
+        check=True,
+    )
+
+
+def _read_hf_token() -> str:
+    """Read HF_TOKEN cleanly from env, private Kaggle dataset, or Kaggle secrets (never print)."""
+    tok = os.environ.get("HF_TOKEN", "").strip()
+    if tok:
+        return tok
+    for p in sorted(glob.glob("/kaggle/input/**/hf_token.txt", recursive=True)):
+        try:
+            cand = Path(p).read_text(encoding="utf-8").strip()
+            if cand:
+                return cand
+        except OSError:
+            continue
+    try:
+        from kaggle_secrets import UserSecretsClient  # type: ignore
+
+        cand = (UserSecretsClient().get_secret("HF_TOKEN") or "").strip()
+        if cand:
+            return cand
+    except Exception:
+        pass
+    raise RuntimeError(
+        "HF_TOKEN not found in env, /kaggle/input/**/hf_token.txt, or kaggle_secrets."
+    )
+
+
+def _ensure_python_deps() -> None:
+    needed: List[str] = []
+    for mod, pkg in [
+        ("huggingface_hub", "huggingface_hub"),
+        ("PIL", "pillow"),
+        ("numpy", "numpy"),
+    ]:
+        try:
+            __import__(mod)
+        except ImportError:
+            needed.append(pkg)
+    if needed:
+        _run_cmd([sys.executable, "-m", "pip", "install", "-q", *needed])
+
+
+def _check_gpus() -> int:
+    import torch
+
+    if not torch.cuda.is_available():
+        raise RuntimeError("No CUDA GPU detected! Ensure enable_gpu=true in kernel-metadata.json.")
+    n_gpus = torch.cuda.device_count()
+    for i in range(n_gpus):
+        name = torch.cuda.get_device_name(i)
+        cc = torch.cuda.get_device_capability(i)
+        mem_gb = torch.cuda.get_device_properties(i).total_memory / (1024**3)
+        _log(f"GPU {i}: {name} | cc={cc[0]}.{cc[1]} | VRAM={mem_gb:.2f} GiB | forcing FP16 (--fp16 --no-bf16)")
+    return n_gpus
+
+
+def _setup_repo_and_rust(work_root: Path) -> Tuple[Path, Path]:
+    work_root.mkdir(parents=True, exist_ok=True)
+    repo_root = work_root / "sheet-music-converter"
+    if not (repo_root / ".git").exists():
+        _run_cmd([
+            "git", "clone", "--depth", "1", "--branch", "master", "--single-branch",
+            REPO_GIT_URL, str(repo_root),
+        ])
+    else:
+        _run_cmd(["git", "fetch", "--depth", "1", "origin", "master"], cwd=repo_root)
+        _run_cmd(["git", "checkout", "-B", "master", "FETCH_HEAD"], cwd=repo_root)
+
+    commit = subprocess.check_output(
+        ["git", "rev-parse", "--short", "HEAD"], cwd=str(repo_root), text=True
+    ).strip()
+    _log(f"sheet-music-converter @ {commit}")
+
+    # Build assembly-serialize binary for strict bekern-decode gate
+    aser_bin: Optional[Path] = None
+    for rel in ("release/assembly-serialize", "debug/assembly-serialize"):
+        cand = repo_root / "converter" / "assembly-serialize" / "target" / rel
+        if cand.exists():
+            aser_bin = cand
+            break
+
+    if aser_bin is None:
+        mscz_root = repo_root.parent / "mscz-rs"
+        if not (mscz_root / ".git").exists():
+            _run_cmd(["git", "clone", "--depth", "1", MSCZ_GIT_URL, str(mscz_root)])
+        cargo_bin_dir = Path.home() / ".cargo" / "bin"
+        env = os.environ.copy()
+        env["PATH"] = f"{cargo_bin_dir}:{env.get('PATH', '')}"
+        if shutil.which("cargo", path=env["PATH"]) is None:
+            _log("Installing minimal Rust toolchain via rustup...")
+            _run_cmd(
+                "curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs "
+                "| sh -s -- -y --default-toolchain stable --profile minimal",
+                shell=True,
+                env=env,
+            )
+        aser_manifest = repo_root / "converter" / "assembly-serialize" / "Cargo.toml"
+        _run_cmd(["cargo", "build", "--release", "--manifest-path", str(aser_manifest)], env=env)
+        aser_bin = aser_manifest.parent / "target" / "release" / "assembly-serialize"
+
+    assert aser_bin is not None and aser_bin.exists(), f"Missing assembly-serialize binary: {aser_bin}"
+    _run_cmd([str(aser_bin), "bekern-decode", "--help"])
+    return repo_root, aser_bin
+
+
+def _compute_dhash_int(img_path: Path) -> Optional[int]:
+    """Compute 64-bit difference hash matching harvest_real_hw_pseudolabels.py."""
+    try:
+        import numpy as np
+        from PIL import Image
+
+        with Image.open(img_path) as im:
+            arr = np.asarray(im.convert("L").resize((9, 8), Image.Resampling.BILINEAR), dtype=np.int16)
+        diff = arr[:, 1:] > arr[:, :-1]
+        val = 0
+        for bit in diff.flatten():
+            val = (val << 1) | int(bool(bit))
+        return val
+    except Exception:
+        return None
+
+
+def _load_wave1_dedup(work_root: Path, hf_token: str) -> Tuple[Set[str], List[int]]:
+    """Download Wave-1 manifest to deduplicate stems & perceptual dHashes."""
+    from huggingface_hub import hf_hub_download
+
+    stems: Set[str] = set()
+    dhashes: List[int] = []
+    try:
+        p = Path(
+            hf_hub_download(
+                repo_id=HF_REPO_ID,
+                repo_type="dataset",
+                filename=HF_WAVE1_MANIFEST,
+                local_dir=str(work_root / "wave1_ref"),
+                token=hf_token,
+            )
+        )
+        for line in p.read_text(encoding="utf-8").splitlines():
+            line = line.strip()
+            if not line:
+                continue
+            row = json.loads(line)
+            for key in ("image_rel", "image"):
+                v = str(row.get(key) or "").strip()
+                if v:
+                    stems.add(Path(v).stem.lower())
+            dh = str(row.get("dhash") or "").strip()
+            if dh:
+                try:
+                    dhashes.append(int(dh, 16))
+                except ValueError:
+                    pass
+        _log(f"Loaded Wave-1 dedup reference: {len(stems)} stems, {len(dhashes)} dHashes")
+    except Exception as exc:  # noqa: BLE001
+        _log(f"Warning: could not load Wave-1 manifest for dedup: {exc}")
+    return stems, dhashes
+
+
+def _download_inputs(work_root: Path, hf_token: str) -> Tuple[Path, Path]:
+    from huggingface_hub import hf_hub_download
+
+    hf_cache = work_root / "hf_cache"
+    hf_cache.mkdir(parents=True, exist_ok=True)
+
+    _log(f"Downloading teacher checkpoint: {HF_CKPT_PATH}")
+    ckpt_dl = hf_hub_download(
+        repo_id=HF_REPO_ID,
+        repo_type="dataset",
+        filename=HF_CKPT_PATH,
+        local_dir=str(work_root / "ckpt_dl"),
+        token=hf_token,
+    )
+    ckpt_path = Path(ckpt_dl)
+    assert ckpt_path.is_file(), f"Checkpoint missing: {ckpt_path}"
+    _log(f"Checkpoint ready: {ckpt_path} ({ckpt_path.stat().st_size / 1e6:.1f} MB)")
+
+    data_dir = work_root / "all_centuries_hw"
+    if not data_dir.exists() or not any(data_dir.rglob("*.jpg")):
+        _log(f"Downloading dataset archive: {HF_DATASET_TAR}")
+        tar_dl = Path(
+            hf_hub_download(
+                repo_id=HF_REPO_ID,
+                repo_type="dataset",
+                filename=HF_DATASET_TAR,
+                local_dir=str(work_root / "tar_dl"),
+                token=hf_token,
+            )
+        )
+        _log(f"Extracting {tar_dl} ({tar_dl.stat().st_size / 1e6:.1f} MB) -> {data_dir}")
+        data_dir.mkdir(parents=True, exist_ok=True)
+        with tarfile.open(tar_dl, "r:*") as tf:
+            tf.extractall(path=data_dir)
+        try:
+            tar_dl.unlink()
+        except OSError:
+            pass
+        shutil.rmtree(work_root / "tar_dl", ignore_errors=True)
+        _log("Deleted .tar archive after extraction to preserve disk budget.")
+
+    return ckpt_path, data_dir
+
+
+def _build_allc_index(
+    data_dir: Path,
+    w1_stems: Set[str],
+    w1_dhashes: List[int],
+) -> List[Dict[str, Any]]:
+    """Build deduplicated index rows for all-centuries pure-HW images."""
+    exts = {".jpg", ".jpeg", ".png", ".tif", ".tiff", ".webp"}
+    img_files = sorted(
+        p for p in data_dir.rglob("*") if p.is_file() and p.suffix.lower() in exts
+    )
+
+    rows: List[Dict[str, Any]] = []
+    skipped_bucket = 0
+    skipped_stem = 0
+    skipped_dhash = 0
+
+    for p in img_files:
+        bucket = p.parent.name
+        if bucket in SKIP_BUCKETS:
+            skipped_bucket += 1
+            continue
+        if p.stem.lower() in w1_stems:
+            skipped_stem += 1
+            continue
+        if w1_dhashes:
+            dh = _compute_dhash_int(p)
+            if dh is not None and any((dh ^ w).bit_count() <= DHASH_MAX_HAMMING for w in w1_dhashes):
+                skipped_dhash += 1
+                continue
+
+        if bucket.startswith("18c19c_"):
+            era = "18c19c"
+            archive = bucket[len("18c19c_") :]
+        elif bucket.startswith("20c21c_"):
+            era = "20c21c"
+            archive = bucket[len("20c21c_") :]
+        else:
+            era = "all_centuries"
+            archive = bucket
+
+        rows.append({
+            "image_path": str(p.resolve()),
+            "image_rel": p.relative_to(data_dir).as_posix(),
+            "archive": archive,
+            "license": "PDM 1.0",
+            "composer": "",
+            "title": f"{bucket}_{p.stem}",
+            "era": era,
+            "style_bucket": bucket,
+            "passed": True,
+            "is_music": True,
+            "synthetic": False,
+            "is_double_spread": False,
+        })
+
+    _log(
+        f"Indexed {len(rows)} fresh all-centuries pure-HW images from {data_dir} "
+        f"(skipped: bucket={skipped_bucket}, stem={skipped_stem}, dhash={skipped_dhash})"
+    )
+    return rows
+
+
+def _list_completed_hf_chunks(hf_token: str) -> Set[int]:
+    from huggingface_hub import HfApi
+
+    api = HfApi(token=hf_token)
+    done: Set[int] = set()
+    try:
+        files = api.list_repo_files(HF_REPO_ID, repo_type="dataset")
+        prefix = f"{HF_OUT_PREFIX}/summary_chunk_"
+        for f in files:
+            if f.startswith(prefix) and f.endswith(".json"):
+                stem = f[len(prefix) : -len(".json")]
+                if stem.isdigit():
+                    done.add(int(stem))
+    except Exception as exc:  # noqa: BLE001
+        _log(f"Warning: could not list existing HF chunks: {exc}")
+    return done
+
+
+def _upload_file(api: Any, local_path: Path, repo_path: str) -> None:
+    for attempt in range(3):
+        try:
+            api.upload_file(
+                path_or_fileobj=str(local_path),
+                path_in_repo=repo_path,
+                repo_id=HF_REPO_ID,
+                repo_type="dataset",
+            )
+            return
+        except Exception as exc:  # noqa: BLE001
+            _log(f"HF upload retry {attempt + 1}/3 for {repo_path}: {exc}")
+            time.sleep(5 * (attempt + 1))
+    raise RuntimeError(f"Failed to upload {repo_path} to HF after 3 attempts.")
+
+
+def _update_run_ledger(
+    api: Any,
+    work_root: Path,
+    *,
+    status: str,
+    completed_chunks: List[int],
+    total_chunks: int,
+    total_decoded: int,
+    total_accepted: int,
+    elapsed_min: float,
+) -> None:
+    ledger = {
+        "exp_id": EXP_ID,
+        "provider": "kaggle_t4_fp16",
+        "kernel": "gregoreesmaa/omr-ns-v4-allcenturies-t4",
+        "status": status,
+        "teacher_ckpt": HF_CKPT_PATH,
+        "dataset": HF_DATASET_TAR,
+        "out_prefix": HF_OUT_PREFIX,
+        "completed_chunks": sorted(completed_chunks),
+        "total_chunks": total_chunks,
+        "total_decoded": total_decoded,
+        "total_accepted": total_accepted,
+        "accept_rate": round(total_accepted / max(1, total_decoded), 4),
+        "elapsed_minutes": round(elapsed_min, 2),
+        "updated_at": datetime.now(timezone.utc).isoformat(),
+    }
+    p = work_root / "run_ledger.json"
+    p.write_text(json.dumps(ledger, indent=2) + "\n", encoding="utf-8")
+    try:
+        _upload_file(api, p, HF_RUN_LEDGER)
+    except Exception as exc:  # noqa: BLE001
+        _log(f"Warning: ledger upload failed: {exc}")
+
+
+def _package_and_upload_chunk(
+    api: Any,
+    chunk_id: int,
+    chunk_out: Path,
+    data_dir: Path,
+    all_manifests: List[Path],
+    work_root: Path,
+) -> Tuple[int, int]:
+    """Rewrite relative paths, tar accepted bekerns, upload chunk + rolling merged manifest."""
+    raw_manifest = chunk_out / "manifest_real_hw_pseudo.jsonl"
+    summary_path = chunk_out / "summary.json"
+    bekerns_dir = chunk_out / "bekerns"
+
+    norm_manifest = chunk_out / f"manifest_chunk_{chunk_id:02d}.jsonl"
+    kept_rows: List[str] = []
+    if raw_manifest.is_file():
+        with raw_manifest.open("r", encoding="utf-8") as fh:
+            for line in fh:
+                line = line.strip()
+                if not line:
+                    continue
+                row = json.loads(line)
+                img_abs = Path(row["image"])
+                try:
+                    rel = img_abs.relative_to(data_dir).as_posix()
+                except ValueError:
+                    rel = img_abs.name
+                row["image_rel"] = rel
+                row["bekern_rels"] = [Path(b).name for b in row.get("bekerns", [])]
+                row["chunk_id"] = chunk_id
+                kept_rows.append(json.dumps(row, ensure_ascii=False))
+    norm_manifest.write_text(
+        ("\n".join(kept_rows) + "\n") if kept_rows else "", encoding="utf-8"
+    )
+    all_manifests.append(norm_manifest)
+
+    bek_tar = chunk_out / f"bekerns_chunk_{chunk_id:02d}.tar.gz"
+    with tarfile.open(bek_tar, "w:gz") as tf:
+        if bekerns_dir.is_dir():
+            for txt in sorted(bekerns_dir.glob("*.txt")):
+                tf.add(txt, arcname=txt.name)
+
+    decoded = 0
+    accepted = len(kept_rows)
+    if summary_path.is_file():
+        s = json.loads(summary_path.read_text(encoding="utf-8"))
+        decoded = int(s.get("counts", {}).get("decoded", 0))
+        accepted = int(s.get("counts", {}).get("accepted", accepted))
+
+    _upload_file(api, norm_manifest, f"{HF_OUT_PREFIX}/manifest_chunk_{chunk_id:02d}.jsonl")
+    _upload_file(api, bek_tar, f"{HF_OUT_PREFIX}/bekerns_chunk_{chunk_id:02d}.tar.gz")
+    if summary_path.is_file():
+        _upload_file(api, summary_path, f"{HF_OUT_PREFIX}/summary_chunk_{chunk_id:02d}.json")
+
+    merged_path = work_root / "manifest_real_hw_pseudo_v4_allc_t4.jsonl"
+    with merged_path.open("w", encoding="utf-8") as out_f:
+        for mp in sorted(all_manifests):
+            if mp.is_file():
+                txt = mp.read_text(encoding="utf-8")
+                if txt:
+                    out_f.write(txt)
+    _upload_file(api, merged_path, f"{HF_OUT_PREFIX}/manifest_real_hw_pseudo_v4_allc_t4.jsonl")
+
+    _log(
+        f"Uploaded chunk {chunk_id:02d}: decoded={decoded}, accepted={accepted} "
+        f"({100.0 * accepted / max(1, decoded):.1f}%) -> HF {HF_OUT_PREFIX}/"
+    )
+    return decoded, accepted
+
+
+def _launch_chunk_proc(
+    repo_root: Path,
+    ckpt_path: Path,
+    aser_bin: Path,
+    chunk_idx_path: Path,
+    chunk_out: Path,
+    gpu_id: int,
+) -> subprocess.Popen:
+    cmd = [
+        sys.executable,
+        "-u",
+        str(repo_root / "tmp-train" / "mvd" / "harvest_real_hw_pseudolabels.py"),
+        "--ckpt", str(ckpt_path),
+        "--index", str(chunk_idx_path),
+        "--out-dir", str(chunk_out),
+        "--fp16",
+        "--no-bf16",
+        "--use-grammar",
+        "--use-mtp-spec",
+        "--min-mtp-acc", str(MIN_MTP_ACC),
+        "--min-mean-logprob", str(MIN_MEAN_LOGPROB),
+        "--max-staves", str(MAX_STAVES),
+        "--max-dim", str(MAX_DIM),
+        "--max-len", str(MAX_LEN),
+        "--source-tag", SOURCE_TAG,
+        "--aser-bin", str(aser_bin),
+        "--log-every", "25",
+        "--resume",
+    ]
+    env = os.environ.copy()
+    env["CUDA_VISIBLE_DEVICES"] = str(gpu_id)
+    env["PYTHONUNBUFFERED"] = "1"
+    _log(f"Launching chunk on GPU {gpu_id}: {chunk_idx_path.name} -> {chunk_out.name}")
+    return subprocess.Popen(cmd, env=env)
+
+
+def main() -> int:
+    t0 = time.monotonic()
+    _ensure_python_deps()
+    hf_token = _read_hf_token()
+    n_gpus = _check_gpus()
+
+    from huggingface_hub import HfApi
+
+    api = HfApi(token=hf_token)
+    repo_root, aser_bin = _setup_repo_and_rust(WORK_ROOT)
+    ckpt_path, data_dir = _download_inputs(WORK_ROOT, hf_token)
+    w1_stems, w1_dhashes = _load_wave1_dedup(WORK_ROOT, hf_token)
+
+    all_rows = _build_allc_index(data_dir, w1_stems, w1_dhashes)
+    assert len(all_rows) > 0, "No all-centuries images left after deduplication!"
+
+    chunks_dir = WORK_ROOT / "chunks"
+    chunks_dir.mkdir(parents=True, exist_ok=True)
+    chunk_specs: List[Tuple[int, Path, Path]] = []
+    for cid, start in enumerate(range(0, len(all_rows), CHUNK_SIZE)):
+        batch = all_rows[start : start + CHUNK_SIZE]
+        idx_p = chunks_dir / f"index_chunk_{cid:02d}.jsonl"
+        with idx_p.open("w", encoding="utf-8") as fh:
+            for r in batch:
+                fh.write(json.dumps(r, ensure_ascii=False) + "\n")
+        out_p = chunks_dir / f"out_chunk_{cid:02d}"
+        chunk_specs.append((cid, idx_p, out_p))
+
+    done_on_hf = _list_completed_hf_chunks(hf_token)
+    if done_on_hf:
+        _log(f"Skipping chunks already uploaded to HF: {sorted(done_on_hf)}")
+
+    pending = [spec for spec in chunk_specs if spec[0] not in done_on_hf]
+    completed_chunks: List[int] = sorted(done_on_hf)
+    all_manifests: List[Path] = []
+    total_decoded = 0
+    total_accepted = 0
+
+    _update_run_ledger(
+        api, WORK_ROOT,
+        status="running",
+        completed_chunks=completed_chunks,
+        total_chunks=len(chunk_specs),
+        total_decoded=total_decoded,
+        total_accepted=total_accepted,
+        elapsed_min=(time.monotonic() - t0) / 60.0,
+    )
+
+    active: Dict[int, Tuple[int, Path, Path, subprocess.Popen, int]] = {}
+    next_ptr = 0
+
+    while next_ptr < len(pending) or active:
+        elapsed_min = (time.monotonic() - t0) / 60.0
+        if elapsed_min < SOFT_BUDGET_MINUTES:
+            for gpu_id in range(n_gpus):
+                if gpu_id not in active and next_ptr < len(pending):
+                    cid, idx_p, out_p = pending[next_ptr]
+                    next_ptr += 1
+                    proc = _launch_chunk_proc(repo_root, ckpt_path, aser_bin, idx_p, out_p, gpu_id)
+                    active[gpu_id] = (cid, idx_p, out_p, proc, 0)
+        elif not active:
+            _log(f"Soft time budget ({SOFT_BUDGET_MINUTES} min) reached; stopping cleanly.")
+            break
+
+        time.sleep(10)
+        finished_gpus: List[int] = []
+        for gpu_id, (cid, idx_p, out_p, proc, retries) in list(active.items()):
+            rc = proc.poll()
+            if rc is None:
+                continue
+            finished_gpus.append(gpu_id)
+            if rc == 42 and retries < 5:
+                _log(f"Chunk {cid:02d} on GPU {gpu_id} exited rc=42 (CUDA OOM); resuming (retry {retries + 1}/5)...")
+                new_proc = _launch_chunk_proc(repo_root, ckpt_path, aser_bin, idx_p, out_p, gpu_id)
+                active[gpu_id] = (cid, idx_p, out_p, new_proc, retries + 1)
+                finished_gpus.remove(gpu_id)
+                continue
+            if rc != 0:
+                _log(f"ERROR: Chunk {cid:02d} on GPU {gpu_id} failed with rc={rc}!")
+                dec, acc = _package_and_upload_chunk(api, cid, out_p, data_dir, all_manifests, WORK_ROOT)
+                total_decoded += dec
+                total_accepted += acc
+                continue
+
+            dec, acc = _package_and_upload_chunk(api, cid, out_p, data_dir, all_manifests, WORK_ROOT)
+            total_decoded += dec
+            total_accepted += acc
+            completed_chunks.append(cid)
+            _update_run_ledger(
+                api, WORK_ROOT,
+                status="running",
+                completed_chunks=completed_chunks,
+                total_chunks=len(chunk_specs),
+                total_decoded=total_decoded,
+                total_accepted=total_accepted,
+                elapsed_min=(time.monotonic() - t0) / 60.0,
+            )
+
+        for g in finished_gpus:
+            active.pop(g, None)
+
+    final_status = "completed" if len(completed_chunks) == len(chunk_specs) else "preempted"
+    elapsed_min = (time.monotonic() - t0) / 60.0
+    summary = {
+        "exp_id": EXP_ID,
+        "status": final_status,
+        "teacher_ckpt": HF_CKPT_PATH,
+        "dataset": HF_DATASET_TAR,
+        "total_images": len(all_rows),
+        "completed_chunks": sorted(completed_chunks),
+        "total_chunks": len(chunk_specs),
+        "total_decoded": total_decoded,
+        "total_accepted": total_accepted,
+        "accept_rate": round(total_accepted / max(1, total_decoded), 4),
+        "elapsed_minutes": round(elapsed_min, 2),
+    }
+    sum_path = WORK_ROOT / "summary_v4_allc_t4.json"
+    sum_path.write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
+    _upload_file(api, sum_path, f"{HF_OUT_PREFIX}/summary_v4_allc_t4.json")
+    _update_run_ledger(
+        api, WORK_ROOT,
+        status=final_status,
+        completed_chunks=completed_chunks,
+        total_chunks=len(chunk_specs),
+        total_decoded=total_decoded,
+        total_accepted=total_accepted,
+        elapsed_min=elapsed_min,
+    )
+    _log(f"DONE ({final_status}) in {elapsed_min:.1f} min | decoded={total_decoded} | accepted={total_accepted}")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
