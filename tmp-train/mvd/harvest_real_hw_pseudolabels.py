@@ -113,6 +113,7 @@ _HARD_BANNED_ARCHIVES: frozenset[str] = frozenset(
         "commons_wikimedia",
         "wikimedia_commons",
         "internet_archive",
+        "nifc-polish-hw",
     }
 )
 
@@ -126,7 +127,6 @@ _VERIFIED_MANUSCRIPT_ARCHIVES: frozenset[str] = frozenset(
         "rism-gold-multicanvas",
         "pdm-openscore-hw",
         "pdm-openscore-sq-hw",
-        "nifc-polish-hw",
         "onb_vienna",
         "contemporary_21c",
         "bach_digital",
