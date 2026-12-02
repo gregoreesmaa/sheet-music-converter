@@ -29,6 +29,7 @@ import decode_flags
 import eval_northstar_runner as ns_runner
 import eval_uni_suite31 as E
 import preprocess_dewarp
+import struct_mbr
 import uni_omr
 from dual_verifier import (
     bekern_to_musicxml,
@@ -119,12 +120,19 @@ def build_ns_flags_summary(
     n_ok_py: int,
     n_fail: int,
     max_len: int,
+    mbr_enabled: bool = False,
+    mbr_triggered_count: Optional[int] = None,
+    mbr_swapped_count: Optional[int] = None,
 ) -> Dict[str, Any]:
     """Build ``ns_infer_flags.json`` payload with explicit unreferenced rest-bar note."""
     summ = decode_flags.summarize_flags(
         [{"p_" + k: v for k, v in f.items()} for f in page_flags.values()], "p_"
     )
     rest_bar_hyp_total = sum(int(f.get("rest_bar_hyp", 0) or 0) for f in page_flags.values())
+    if mbr_triggered_count is None:
+        mbr_triggered_count = sum(1 for f in page_flags.values() if f.get("mbr_triggered"))
+    if mbr_swapped_count is None:
+        mbr_swapped_count = sum(1 for f in page_flags.values() if f.get("mbr_swapped"))
     summ.update(
         {
             "n_pages": int(n_pages),
@@ -133,6 +141,9 @@ def build_ns_flags_summary(
             "py_fallback": int(n_ok_py),
             "fail": int(n_fail),
             "max_len": int(max_len),
+            "struct_mbr_enabled": bool(mbr_enabled),
+            "mbr_triggered_count": int(mbr_triggered_count),
+            "mbr_swapped_count": int(mbr_swapped_count),
             # NorthStar has no beKern GT reference; rest_bar_excess == raw rest_bar_hyp.
             "rest_bar_hyp_unreferenced": rest_bar_hyp_total,
             "rest_bar_hyp_total": rest_bar_hyp_total,
@@ -165,7 +176,87 @@ def build_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     ap.add_argument("--all-rest-penalty", type=float, default=10.0)
     ap.add_argument("--max-sys-overrun", type=int, default=None)
     ap.add_argument("--max-staves-per-measure", type=int, default=None)
+    ap.add_argument(
+        "--struct-mbr",
+        action="store_true",
+        default=False,
+        help="Enable confidence-gated multi-contrast x multi-scale structural-MBR reranking.",
+    )
     return ap.parse_args(argv)
+
+
+def _decode_view_candidate(
+    *,
+    view_name: str,
+    pil_im: Image.Image,
+    model: Any,
+    cfg: Any,
+    dec_args: Any,
+    device: torch.device,
+    eos_id: int,
+    all_rest_gate: bool,
+    compute_logprob: bool,
+) -> Dict[str, Any]:
+    """Decode one prepared PIL view and return a structured candidate record."""
+    img_t = uni_omr._pil_to_chw_tensor(pil_im).unsqueeze(0).to(device)
+    aux_out: Dict[str, Any] = {}
+    seq, mtp_stats, _, mean_lp = E._decode_single_view(
+        model=model,
+        cfg=cfg,
+        img_t=img_t,
+        args=dec_args,
+        device=device,
+        use_bf16=True,
+        beam_size=1,
+        beam_length_penalty=0.6,
+        measure_beam_size=1,
+        measure_beam_cap=4,
+        measure_beam_lp=2.0,
+        measure_beam_max_window=64,
+        compute_logprob=bool(compute_logprob),
+        ilms_alpha=0.0,
+        ilms_conf_thr=0.85,
+        mem_blank=None,
+        aux_out=aux_out,
+    )
+    seq_ids = seq[0].detach().cpu().tolist()
+    del img_t, seq
+    if device.type == "cuda":
+        torch.cuda.empty_cache()
+    toks = E.decode_uni_compat(
+        seq_ids,
+        vocab_size=int(cfg.vocab_size),
+        skip_special=True,
+        text_spans=aux_out.get("text_spans"),
+    )
+    hit_eos = eos_id in seq_ids[1:]
+    if not hit_eos:
+        toks = E.trim_truncated_tokens(toks, vocab_size=int(cfg.vocab_size))
+    if all_rest_gate:
+        toks, _ = decode_flags.filter_all_rest_systems(toks)
+    toks_clean = E.truncate_duplicate_trailing_systems(toks)
+    hyp_toks, _ = E.stitch_uni_tokens(toks_clean)
+    # No reference bekern on NorthStar: only no_eos/rest-bar are measurable.
+    pf = decode_flags.decode_flags(hit_eos=hit_eos, hyp_toks=hyp_toks)
+    pf["rest_bar_hyp_unreferenced"] = int(pf.get("rest_bar_hyp", 0) or 0)
+    pf["rest_bar_excess_unreferenced"] = True
+    mtp_acc = (
+        float(mtp_stats["acceptance_rate"])
+        if isinstance(mtp_stats, dict) and mtp_stats.get("acceptance_rate") is not None
+        else None
+    )
+    return {
+        "view": view_name,
+        "toks": toks_clean,
+        "hyp_toks": hyp_toks,
+        "hit_eos": hit_eos,
+        "mean_logprob": mean_lp,
+        "mtp_acc": mtp_acc,
+        "sys_count_pred": aux_out.get("sys_count_pred"),
+        "emitted_sys": struct_mbr.count_emitted_systems(toks_clean),
+        "rest_bar_excess": int(pf.get("rest_bar_excess", 0) or 0),
+        "pf": pf,
+    }
 
 
 def main() -> int:
@@ -211,6 +302,7 @@ def main() -> int:
     rust_bin = find_assembly_serialize_bin()
     rust_avail = rust_bin is not None and rust_bin.exists()
     print(f"[ns-infer] rust bin: {rust_bin if rust_avail else 'absent (python fallback)'}", flush=True)
+    use_struct_mbr = bool(args.struct_mbr)
     t0 = time.perf_counter()
     for i, rec in enumerate(pages, 1):
         pid = rec["page_id"]
@@ -221,48 +313,51 @@ def main() -> int:
             work_rgb = raw_im.convert("RGB")
         work_rgb, _ = preprocess_dewarp.oemer_staffline_vertical_dewarp(work_rgb)
         pil_im = uni_omr._resize_fullpage_pil(work_rgb, int(args.max_dim))
-        img_t = uni_omr._pil_to_chw_tensor(pil_im).unsqueeze(0).to(device)
-        aux_out: Dict[str, Any] = {}
-        seq, _, _, _ = E._decode_single_view(
+        pass1_cand = _decode_view_candidate(
+            view_name="orig",
+            pil_im=pil_im,
             model=model,
             cfg=cfg,
-            img_t=img_t,
-            args=dec_args,
+            dec_args=dec_args,
             device=device,
-            use_bf16=True,
-            beam_size=1,
-            beam_length_penalty=0.6,
-            measure_beam_size=1,
-            measure_beam_cap=4,
-            measure_beam_lp=2.0,
-            measure_beam_max_window=64,
-            compute_logprob=False,
-            ilms_alpha=0.0,
-            ilms_conf_thr=0.85,
-            mem_blank=None,
-            aux_out=aux_out,
+            eos_id=eos_id,
+            all_rest_gate=bool(args.all_rest_gate),
+            compute_logprob=use_struct_mbr,
         )
-        seq_ids = seq[0].detach().cpu().tolist()
-        del img_t, seq
-        if device.type == "cuda":
-            torch.cuda.empty_cache()
-        toks = E.decode_uni_compat(
-            seq_ids,
-            vocab_size=int(cfg.vocab_size),
-            skip_special=True,
-            text_spans=aux_out.get("text_spans"),
-        )
-        hit_eos = eos_id in seq_ids[1:]
-        if not hit_eos:
-            toks = E.trim_truncated_tokens(toks, vocab_size=int(cfg.vocab_size))
-        if bool(args.all_rest_gate):
-            toks, _ = decode_flags.filter_all_rest_systems(toks)
-        toks_clean = E.truncate_duplicate_trailing_systems(toks)
-        hyp_toks, _ = E.stitch_uni_tokens(toks_clean)
-        # No reference bekern on NorthStar: only no_eos/rest-bar are measurable.
-        pf = decode_flags.decode_flags(hit_eos=hit_eos, hyp_toks=hyp_toks)
-        pf["rest_bar_hyp_unreferenced"] = int(pf.get("rest_bar_hyp", 0) or 0)
-        pf["rest_bar_excess_unreferenced"] = True
+        toks_clean = pass1_cand["toks"]
+        pf = dict(pass1_cand["pf"])
+        if use_struct_mbr:
+            if struct_mbr.should_trigger_struct_mbr(pass1_cand):
+                extra_views = struct_mbr.generate_mbr_views(
+                    work_rgb,
+                    base_max_dim=int(args.max_dim),
+                )
+                candidates = [pass1_cand]
+                for view in extra_views:
+                    candidates.append(
+                        _decode_view_candidate(
+                            view_name=str(view["name"]),
+                            pil_im=view["image"],
+                            model=model,
+                            cfg=cfg,
+                            dec_args=dec_args,
+                            device=device,
+                            eos_id=eos_id,
+                            all_rest_gate=bool(args.all_rest_gate),
+                            compute_logprob=True,
+                        )
+                    )
+                winner = struct_mbr.select_best_mbr_candidate(candidates)
+                toks_clean = winner["toks"]
+                pf = dict(winner["pf"])
+                pf["mbr_triggered"] = True
+                pf["mbr_swapped"] = bool(winner["mbr_swapped"])
+                pf["mbr_selected_view"] = str(winner.get("view", "orig"))
+                pf["mbr_score"] = round(float(winner["mbr_score"]), 4)
+            else:
+                pf["mbr_triggered"] = False
+                pf["mbr_swapped"] = False
+                pf["mbr_selected_view"] = "orig"
         page_flags[pid] = pf
         # Pass pre-stitched toks_clean (with <sys> intact) so _prepare_bekern_and_breaks
         # accurately injects <print new-system="yes"/> and preserves bekern-full <sys> anchors.
@@ -286,11 +381,17 @@ def main() -> int:
         n_ok_py=n_ok_py,
         n_fail=n_fail,
         max_len=int(args.max_len),
+        mbr_enabled=use_struct_mbr,
     )
     (pred_dir / "ns_infer_flags.json").write_text(json.dumps(summ, indent=2), encoding="utf-8")
+    mbr_msg = (
+        f" mbr_triggered={summ['mbr_triggered_count']} mbr_swapped={summ['mbr_swapped_count']}"
+        if use_struct_mbr
+        else ""
+    )
     print(
         f"[ns-infer] decode flags: truncated={summ['truncated_count']} no_eos={summ['no_eos_count']} "
-        f"rest_bar_hyp_unreferenced={summ['rest_bar_hyp_unreferenced']}",
+        f"rest_bar_hyp_unreferenced={summ['rest_bar_hyp_unreferenced']}{mbr_msg}",
         flush=True,
     )
     if n_ok_py:
