@@ -185,3 +185,52 @@ Every new dataset build or training manifest MUST pass **100% of these checks** 
 | 6 | **Layer-3 & Negative Controls** | All 6 tags (`<sys_lyr>`, `<harm>`, `<tempo>`, `<dir>`, `<reh>`, `<fb>`) verified at `>= 0.99` SVG-text parity on smoke gate; `harmony_page_rate ∈ [0.06, 0.10]` across all 3 renderers + 1-staff & PVG; `0%` `<harm>` regex violations; `>= 2.0%` `neg_control` (50/50 blank staves & prose, 50/50 clean & photo); `layer_mask` (`15` vs `14`) strictly enforced. |
 | 7 | **Styles & Functional Purposes** | Corpus spans Baroque/Classical/Romantic, Jazz/Real-Book/Swing, Folk/Pop/Hymnal, and 20c–21c contemporary idioms across performance parts (`<multirest>`, `mrep-*`), conductor/full scores, piano/PVG/Lieder, lead sheets/rhythm charts, choral/SATB, composer drafts vs. fair copies, and pedagogical/etude layouts. |
 | 8 | **Commercial, Leakage & Provenance** | `100%` positive allowlist (`CC0`/`PDM 1.0`/`CC-BY 4.0`/`MIT`/`Apache-2.0`); `0` quarantined/NC/Gallica rows; `0` `Global EvalBlocklist` or melodic n-gram hits; `0` OOV tokens; `100%` FSA pass & `<= 3950` tokens on both heads; `100%` of new rows carry `source_score`, `source_sha256`, `page_idx_1based`, `measure_ranges`, `generator_version`, `bekern_version`, `era` (+ `style`/`purpose` where available). |
+| 9 | **GOLD & Real-HW Harvest Parity (§7)** | Every GOLD matching/slicing batch and normal real-HW harvest (IIIF crawls, Noisy-Student pseudo-label waves, `real_hw_stitched`) passes `audit_hw_variance.py`: per-composer `<= 15%`, per-work `<= 5%`, active 19c–21c era targeting (`>= 35%` 19c–21c real-HW floor), `T4`/`T5`/`T3` + style/purpose stratification, `65/35` phone-photo/clean parity (no double-degradation), and full per-row surgical provenance. |
+
+---
+
+## 7. Applying `VARIANCE.md` to GOLD Scores & Normal Real-HW Harvests
+
+`VARIANCE.md` applies **equally** to our **GOLD real-manuscript matching/slicing pipelines** (`match_cross_archive_gold.py`, `align_gold_via_bekern.py`, `harvest_gold_v2.py`) and to every **normal real-HW harvest** (unlabeled IIIF crawls, Noisy-Student pseudo-label waves, and `real_hw_stitched` compositions). Unfiltered archival crawls naturally over-index on 18c Baroque single-composer pockets (e.g., Bach/Telemann/Sammartini copyist sets) and clean flat-bed scans — which directly contradicts our generalization goals unless actively governed.
+
+### 7.1 Era Diversity & Anti-18c Over-Concentration
+- **Active 19c–21c targeting:** Every GOLD discovery wave and IIIF real-HW crawl MUST actively target **19c Romantic** (Schubert, Schumann, Mendelssohn, Chopin, Brahms, Liszt, Dvořák, Verdi, Tchaikovsky, Grieg, etc.) and **20c–21c commercial-clean PD/CC0/CC-BY** handwritten manuscripts (early-20c PD composers with death `<= 1950`, folk-song field notebooks, band/choral manuscripts, jazz/lead-sheet sketches, open-license contemporary HW) to achieve and maintain the **`>= 35%` 19c–21c real-HW floor** (and track `20c_21c` separately from `19c` so 19c alone does not hide a 20c–21c blind spot).
+- **Avoid 18c Baroque over-concentration:** When ranking GOLD candidates or scheduling IIIF download quotas, down-weight already-saturated `<=18c` composers/archives once `<=18c` exceeds `65%` of the active real-HW pool.
+
+### 7.2 Instrumentation, Style & Purpose Stratification + Hard Concentration Caps
+- **Priority tier stratification:** Actively prioritize underrepresented multi-staff and high-leverage tiers in GOLD ranking and IIIF crawling:
+  - **`T4`** — 4-staff string quartets & SATB open-score chamber/choral manuscripts (including omitted-clef continuation systems).
+  - **`T5`** — 3-staff vocal+piano (Lieder/PVG) and 5+ staff choral/orchestral/band full scores.
+  - **`T3`** — 2-staff dense piano / keyboard autographs and fair copies.
+  - **Style & purpose breadth:** Actively sample beyond 18c classical chamber parts into **band/orchestral full scores, jazz/lead-sheet charts, folk/hymnal/liturgical books, vocal/choral scores, and pedagogical/educational manuscripts** (both rapid composer drafts and clean copyist fair copies).
+- **Hard diversity caps (enforced per harvest batch & pre-merge):**
+  - **Per-composer cap:** **`<= 15%`** of any GOLD or real-HW harvest batch (flag & cap before promotion if any single composer exceeds `15%`).
+  - **Per-work cap:** **`<= 5%`** of any GOLD or real-HW harvest batch (prevents a single 80-page opera or symphony manuscript from dominating a harvest).
+
+### 7.3 65/35 Photo/Clean Parity on GOLD & Clean Archival Real-HW
+- Clean archival GOLD slices and clean IIIF real-HW scans MUST NEVER collapse to clean-scan-only training exposure.
+- Every promoted GOLD or real-HW batch MUST achieve effective **`65%` phone-photo / `35%` clean scan** parity via one of two sanctioned paths:
+  1. **Offline paired phone-photo variants:** Generate `*_photo.jpg` variants using `photo-degrade.exe --cpu --format jpeg --max-width 2480 --suffix _photo` (naming them `*_photo.jpg` so `_is_pre_degraded_path` blocks double-degradation).
+  2. **Online phone-photo augmentation:** Apply online phone-photo augmentation at **`p >= 0.60`** on clean archival real-HW rows during training (staff-preserving perspective, defocus, crease, lighting/shadow, JPEG round-trip) — **NEVER** apply `do_archival` double-degradation on top of already-archival real manuscripts.
+
+### 7.4 Mandatory Per-Row Surgical Provenance on GOLD & Real-HW Manifests
+Every promoted GOLD or real-HW manifest row MUST record (in addition to `image`/`bekerns`/`source_score`/`measure_ranges` where applicable):
+- `era_bucket`: `"<=18c"`, `"19c"`, `"20c_21c"`, or `"unknown"` (never leave silently uncategorized if composer/date metadata exists).
+- `instrumentation_tier`: `"T4"`, `"T5"`, `"T3"`, `"other_multistaff"`, or `"single_or_unknown"`.
+- `style_bucket`: e.g., `"baroque_classical"`, `"romantic"`, `"jazz_lead_sheet"`, `"folk_hymnal_liturgical"`, `"contemporary_20c_21c"`, `"band_orchestral"`, `"unknown"`.
+- `purpose_bucket`: e.g., `"chamber_quartet"`, `"vocal_pvg_choral"`, `"solo_piano"`, `"conductor_full_score"`, `"performance_part"`, `"lead_sheet"`, `"composer_draft"`, `"pedagogical"`, `"unknown"`.
+- `orientation`: `"portrait"` or `"landscape"` (verified from `width`/`height`; target `~30–38%` landscape).
+- `license`: positive commercial allowlist string (`CC0 1.0`, `PDM 1.0`, `CC-BY 4.0`, `MIT`, `Apache-2.0`; strictly zero `CC-BY-NC`, BnF Gallica, or unverified OpenEWLD).
+- `archive`: canonical source archive identifier (e.g., `slub_dresden`, `bsb`, `sbb`, `onb`, `loc`, `polona_pl`, `e_manuscripta`, `rism_pdm_hw`).
+- `photo_or_clean`: `"photo"` or `"clean"` (aligned with `*_photo.jpg` filename guard).
+
+### 7.5 Mandatory Pre-Merge Variance Audit Gate (`audit_hw_variance.py`)
+Before merging **any** GOLD manifest or normal real-HW manifest into a training mix, run:
+```bash
+.\.venv\Scripts\python.exe tmp-train/mvd/audit_hw_variance.py <manifest1.jsonl> [manifest2.jsonl ...] --out <report.json>
+```
+Verify and record:
+- `0` license allowlist violations (zero `CC-BY-NC`, Gallica, OpenEWLD, or unknown licenses).
+- Top-composer share `<= 15%` and top-work share `<= 5%` (or apply stratified subsampling / capping before merge).
+- Era (`<=18c` / `19c` / `20c_21c`), instrumentation tier (`T4` / `T5` / `T3`), style/purpose, orientation (`portrait` vs `landscape`), and `photo_or_clean` distributions logged, with the **Actionable Gap Report** feeding directly into the next GOLD & real-HW harvest wave's query priorities.
+
