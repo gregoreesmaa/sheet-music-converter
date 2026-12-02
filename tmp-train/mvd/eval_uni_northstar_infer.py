@@ -24,28 +24,47 @@ if str(_THIS_DIR) not in sys.path:
 
 from PIL import Image
 
+import bekern_full
 import decode_flags
 import eval_northstar_runner as ns_runner
 import eval_uni_suite31 as E
 import preprocess_dewarp
 import uni_omr
-from dual_verifier import bekern_to_musicxml, find_assembly_serialize_bin
+from dual_verifier import (
+    bekern_to_musicxml,
+    bekern_to_musicxml_fallback,
+    find_assembly_serialize_bin,
+)
 
 EMPTY_VALID_MUSICXML = ns_runner.EMPTY_VALID_MUSICXML
+
+_ABSTENTION_SPECIAL_TOKENS = frozenset(
+    {
+        "<bos>",
+        "<eos>",
+        "<pad>",
+        "<sys>",
+        "<schema:v1>",
+        "<schema:v2a>",
+        "<schema:full>",
+    }
+)
 
 
 def is_empty_abstention(tokens: Sequence[str]) -> bool:
     """Return True when decoded tokens contain no musical content (clean abstention).
 
     Strips special/structural tags (``<bos>``, ``<eos>``, ``<pad>``, ``<sys>``,
-    etc.) and whitespace. Any note, rest, bar-rest, barline, or header token
-    counts as non-empty so rest-only hallucinations are NOT masked as abstention.
+    ``<schema:*>``) and whitespace. Any note, rest, bar-rest, barline, header,
+    or Layer 0/1/2/3 tag (e.g. ``<multirest>``, ``<part>``, ``<harm>``) counts
+    as non-empty so rest-only or structural hallucinations are NOT masked as
+    abstention.
     """
     for tok in tokens:
         t = str(tok).strip()
         if not t:
             continue
-        if t.startswith("<") and t.endswith(">"):
+        if t in _ABSTENTION_SPECIAL_TOKENS:
             continue
         return False
     return True
@@ -64,15 +83,30 @@ def export_page_musicxml(
     MusicXML 3.1 with 0 notes and 0 measures) and return ``"ok-empty-abstain"``
     so negative-control pages are scored conclusively rather than marked
     ``missing`` / ``INCONCLUSIVE``.
+
+    When using the default exporter with ``rust_avail=True``, calls Rust
+    strictly (``use_fallback=False``) first and only falls back to Python
+    (returning ``"ok-py-fallback"``) if Rust fails — never mislabeling a
+    Python fallback as ``"ok-rust"``.
     """
     if is_empty_abstention(hyp_toks):
         out_xml.write_text(EMPTY_VALID_MUSICXML, encoding="utf-8")
         return "ok-empty-abstain"
-    fn = exporter if exporter is not None else bekern_to_musicxml
-    xml_text = fn(hyp_toks)
+    if exporter is not None:
+        xml_text = exporter(hyp_toks)
+        if xml_text and xml_text.strip():
+            out_xml.write_text(xml_text, encoding="utf-8")
+            return "ok-rust" if rust_avail else "ok-py-fallback"
+        return "fail"
+    if rust_avail:
+        xml_text = bekern_to_musicxml(hyp_toks, use_fallback=False)
+        if xml_text and xml_text.strip():
+            out_xml.write_text(xml_text, encoding="utf-8")
+            return "ok-rust"
+    xml_text = bekern_to_musicxml_fallback(hyp_toks)
     if xml_text and xml_text.strip():
         out_xml.write_text(xml_text, encoding="utf-8")
-        return "ok-rust" if rust_avail else "ok-py-fallback"
+        return "ok-py-fallback"
     return "fail"
 
 
@@ -139,7 +173,7 @@ def main() -> int:
     torch.backends.cudnn.enabled = False
     device = torch.device("cuda")
     model, cfg, meta = E.load_uni_checkpoint(args.ckpt, device)
-    is_bekern_full = bool(getattr(cfg, "bekern_full", False)) or int(cfg.vocab_size) == 746
+    is_bekern_full = bool(getattr(cfg, "bekern_full", False)) or int(cfg.vocab_size) == bekern_full.FULL_VOCAB_SIZE
     print(
         f"[ns-infer] arch={meta['arch']} step={meta.get('step')} "
         f"vocab_size={int(cfg.vocab_size)} bekern_full={is_bekern_full} "
@@ -223,13 +257,16 @@ def main() -> int:
             toks = E.trim_truncated_tokens(toks, vocab_size=int(cfg.vocab_size))
         if bool(args.all_rest_gate):
             toks, _ = decode_flags.filter_all_rest_systems(toks)
-        hyp_toks, _ = E.stitch_uni_tokens(toks)
+        toks_clean = E.truncate_duplicate_trailing_systems(toks)
+        hyp_toks, _ = E.stitch_uni_tokens(toks_clean)
         # No reference bekern on NorthStar: only no_eos/rest-bar are measurable.
         pf = decode_flags.decode_flags(hit_eos=hit_eos, hyp_toks=hyp_toks)
         pf["rest_bar_hyp_unreferenced"] = int(pf.get("rest_bar_hyp", 0) or 0)
         pf["rest_bar_excess_unreferenced"] = True
         page_flags[pid] = pf
-        tag = export_page_musicxml(hyp_toks, out_xml, rust_avail=rust_avail)
+        # Pass pre-stitched toks_clean (with <sys> intact) so _prepare_bekern_and_breaks
+        # accurately injects <print new-system="yes"/> and preserves bekern-full <sys> anchors.
+        tag = export_page_musicxml(toks_clean, out_xml, rust_avail=rust_avail)
         if tag == "ok-rust":
             n_ok_rust += 1
         elif tag == "ok-empty-abstain":

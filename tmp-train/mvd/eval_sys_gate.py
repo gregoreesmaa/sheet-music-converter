@@ -78,10 +78,18 @@ _STEPS = frozenset('ABCDEFG')
 _OCTAVES = frozenset(str(d) for d in range(10))
 _DURS = frozenset(('long', 'breve', 'whole', 'half', 'quarter', 'eighth',
                    '16th', '32nd', '64th', '128th'))
+_TEXT_SPAN_OPEN_TOKENS = frozenset(('<sys_lyr>', '<harm>', '<tempo>', '<dir>', '<reh>', '<fb>'))
+_TEXT_SPAN_CLOSE_TOKEN = '</text_span>'
 _NON_TAIL_PREFIXES = ('clef-', 'key', 'time-', 'voice-', 'bar', 'dyn-',
-                      'hairpin-', 'tuplet-')
-_NON_TAIL_EXACT = (_STEPS | _OCTAVES | _DURS
-                   | frozenset(('rest', 'bar-rest', 'chord', 'grace')))
+                      'hairpin-', 'tuplet-', 'tup-open', 'ottava-', 'pedal-',
+                      '15ma-', '15mb-', 'volta-', 'mrep-', 'multirest-', '<schema:')
+_NON_TAIL_EXACT = (_STEPS | _OCTAVES | _DURS | _TEXT_SPAN_OPEN_TOKENS
+                   | frozenset(('rest', 'bar-rest', 'chord', 'grace',
+                                _TEXT_SPAN_CLOSE_TOKEN, '<sys>', '<schema:full>',
+                                '<part>', '<staff-def>', '<staff>', '<group>',
+                                '<multirest>', '<pickup>', '<transpose>',
+                                '<inst-change>', 'tup-open', 'tup-close',
+                                '15-stop', 'D.C.', 'D.S.', 'Segno', 'Coda', 'Fine')))
 
 
 def _is_alter(tok):
@@ -114,6 +122,17 @@ def canonicalize_bekern_tail_order(toks):
     i, n = 0, len(toks)
     while i < n:
         t = toks[i]
+        # Skip Layer-3 text spans verbatim so free-text words (e.g. "dot", "A 4") are never reordered.
+        if t in _TEXT_SPAN_OPEN_TOKENS:
+            out.append(t)
+            i += 1
+            while i < n:
+                out.append(toks[i])
+                if toks[i] == _TEXT_SPAN_CLOSE_TOKEN:
+                    i += 1
+                    break
+                i += 1
+            continue
         # Pitched note pitch pair: <step> <octave>
         if t in _STEPS and i + 1 < n and toks[i + 1] in _OCTAVES:
             out.append(t)
@@ -288,7 +307,8 @@ def stitch_page_toks(sys_toks_list, init_ctx=None):
 
 def run_cli(args, timeout=600):
     p = subprocess.run([str(a) for a in args], capture_output=True,
-                       text=True, cwd=str(REPO_ROOT), timeout=timeout)
+                       text=True, encoding="utf-8", errors="replace",
+                       cwd=str(REPO_ROOT), timeout=timeout)
     return p
 
 

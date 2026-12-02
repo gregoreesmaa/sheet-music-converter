@@ -282,16 +282,35 @@ def find_assembly_serialize_bin() -> Optional[Path]:
     return None
 
 
+_DV_TEXT_SPAN_OPENS = frozenset(("<sys_lyr>", "<harm>", "<tempo>", "<dir>", "<reh>", "<fb>"))
+_DV_TEXT_SPAN_CLOSE = "</text_span>"
+
+
 def _count_chunk_measures(chunk: Sequence[str]) -> int:
-    n_bars = sum(1 for t in chunk if t in grammar.BAR_LIKES)
+    # Filter out Layer-3 text span payloads and <schema:*> tokens so end-of-system
+    # lyrics/text after the final barline never over-count measures.
+    music_toks: List[str] = []
+    in_span = False
+    for t in chunk:
+        if in_span:
+            if t == _DV_TEXT_SPAN_CLOSE:
+                in_span = False
+            continue
+        if t in _DV_TEXT_SPAN_OPENS:
+            in_span = True
+            continue
+        if t.startswith("<schema:"):
+            continue
+        music_toks.append(t)
+    n_bars = sum(1 for t in music_toks if t in grammar.BAR_LIKES)
     if n_bars > 0:
-        last_bar = max(i for i, t in enumerate(chunk) if t in grammar.BAR_LIKES)
+        last_bar = max(i for i, t in enumerate(music_toks) if t in grammar.BAR_LIKES)
         has_tail = any(
             t not in grammar.BAR_LIKES and not t.startswith(("clef-", "key", "time-"))
-            for t in chunk[last_bar + 1 :]
+            for t in music_toks[last_bar + 1 :]
         )
         return n_bars + (1 if has_tail else 0)
-    return 1 if chunk else 0
+    return 1 if music_toks else 0
 
 
 def _prepare_bekern_and_breaks(
@@ -300,10 +319,11 @@ def _prepare_bekern_and_breaks(
     raw_toks = rlvr_grpo._as_tokens(bekern)
     if not raw_toks:
         return [], []
+    cleaned_toks = eval_s31.truncate_duplicate_trailing_systems(raw_toks)
 
     chunks: List[List[str]] = []
     cur: List[str] = []
-    for tok in raw_toks:
+    for tok in cleaned_toks:
         if tok == uni_omr.SYS_TOKEN:
             if cur:
                 chunks.append(cur)
@@ -323,7 +343,7 @@ def _prepare_bekern_and_breaks(
                 new_sys_measures.append(cum_m + 1)
             cum_m += _count_chunk_measures(ch)
 
-    stitched, _ = eval_s31.stitch_uni_tokens(raw_toks)
+    stitched, _ = eval_s31.stitch_uni_tokens(cleaned_toks)
     return stitched, new_sys_measures
 
 
@@ -341,6 +361,9 @@ def _inject_system_breaks(musicxml: str, new_sys_measures: Sequence[int]) -> str
         except ValueError:
             return full
         if m_num in targets:
+            tail = musicxml[match.end() : match.end() + 96]
+            if 'new-system="yes"' in tail:
+                return full
             return full + '<print new-system="yes"/>'
         return full
 
@@ -607,6 +630,8 @@ def bekern_to_musicxml(
                     cmd,
                     capture_output=True,
                     text=True,
+                    encoding="utf-8",
+                    errors="replace",
                     timeout=timeout_s,
                 )
                 xml_path = out_dir / "pred.musicxml"

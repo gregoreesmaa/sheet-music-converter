@@ -3818,8 +3818,26 @@ class UniOMRv2Net(nn.Module):
 
             if use_cache:
                 new_past_kvs_out = {"self_banks": new_self_banks, "cross_banks": new_cross_banks}
+            elif out_extra is not None and self.cfg.bekern_full and not use_text_emb:
+                out_extra["music_past_kvs"] = {
+                    "self_banks": [
+                        (kv[0].detach(), kv[1].detach()) if kv is not None else None
+                        for kv in new_self_banks
+                    ],
+                    "cross_banks": [
+                        (kv[0].detach(), kv[1].detach()) if kv is not None else None
+                        for kv in new_cross_banks
+                    ],
+                }
         else:
             new_past_kvs: List[Any] = []
+            want_music_kv = (
+                (not use_cache)
+                and (out_extra is not None)
+                and self.cfg.bekern_full
+                and (not use_text_emb)
+                and (not use_dec_full_ckpt)
+            )
             for idx, layer in enumerate(self.dec_layers):
                 layer_past = past_kvs[idx] if past_kvs is not None else None
                 need_cross_kv = (not use_cache) or (layer_past is None) or (layer_past[1] is None)
@@ -3830,7 +3848,7 @@ class UniOMRv2Net(nn.Module):
                 else:
                     layer_mem = mem_final
 
-                if use_cache:
+                if use_cache or want_music_kv:
                     x, layer_kv = layer(
                         x, memory=layer_mem, rope_cos=cos1d, rope_sin=sin1d,
                         past_kv=layer_past, use_cache=True, coord_feat=coord_feat,
@@ -3855,6 +3873,16 @@ class UniOMRv2Net(nn.Module):
                     )
             if use_cache:
                 new_past_kvs_out = new_past_kvs
+            elif want_music_kv:
+                out_extra["music_past_kvs"] = [
+                    (
+                        (entry[0][0].detach(), entry[0][1].detach()) if entry[0] is not None else None,
+                        (entry[1][0].detach(), entry[1][1].detach()) if entry[1] is not None else None,
+                    )
+                    if entry is not None
+                    else None
+                    for entry in new_past_kvs
+                ]
 
         h = self.dec_norm(x)
 
@@ -4064,6 +4092,68 @@ class UniOMRv2Net(nn.Module):
                 c_out = (ckv[0][b : b + 1].clone(), ckv[1][b : b + 1].clone()) if ckv is not None else None
                 sliced.append((s_out, c_out))
         return sliced
+
+    def _slice_music_prefix_kvs(self, past_kvs: Any, b: int, end_pos: int) -> Any:
+        """Slice single-sample ``b`` music-stream KV prefix through ``[:end_pos]`` (inclusive of open_tok_id)."""
+        if past_kvs is None:
+            return None
+        if isinstance(past_kvs, dict):
+            return {
+                "self_banks": [
+                    (kv[0][b : b + 1, :, :end_pos, :], kv[1][b : b + 1, :, :end_pos, :])
+                    if kv is not None
+                    else None
+                    for kv in past_kvs["self_banks"]
+                ],
+                "cross_banks": [
+                    (kv[0][b : b + 1], kv[1][b : b + 1]) if kv is not None else None
+                    for kv in past_kvs["cross_banks"]
+                ],
+            }
+        sliced: List[Any] = []
+        for entry in past_kvs:
+            if entry is None:
+                sliced.append(None)
+            else:
+                skv, ckv = entry
+                s_out = (
+                    (skv[0][b : b + 1, :, :end_pos, :], skv[1][b : b + 1, :, :end_pos, :])
+                    if skv is not None
+                    else None
+                )
+                c_out = (ckv[0][b : b + 1], ckv[1][b : b + 1]) if ckv is not None else None
+                sliced.append((s_out, c_out))
+        return sliced
+
+    @staticmethod
+    def _split_text_byte_spans(
+        tbi_row: torch.Tensor,
+        tbt_row: torch.Tensor,
+    ) -> List[Tuple[torch.Tensor, torch.Tensor]]:
+        """Split flat concatenated ``[TEXT_BOS, b1..., TEXT_BOS, c1...]`` into per-span ``(in, tgt)`` pairs."""
+        in_list = tbi_row.detach().cpu().tolist()
+        tgt_list = tbt_row.detach().cpu().tolist()
+        n = min(len(in_list), len(tgt_list))
+        spans: List[Tuple[torch.Tensor, torch.Tensor]] = []
+        cur_start: Optional[int] = None
+        for idx in range(n):
+            iv = int(in_list[idx])
+            tv = int(tgt_list[idx])
+            if iv == bekern_full.TEXT_PAD_ID or tv == bekern_full.TEXT_PAD_ID:
+                if cur_start is not None and idx > cur_start:
+                    spans.append((tbi_row[cur_start:idx], tbt_row[cur_start:idx]))
+                    cur_start = None
+                break
+            if iv == bekern_full.TEXT_BOS_ID:
+                if cur_start is not None and idx > cur_start:
+                    spans.append((tbi_row[cur_start:idx], tbt_row[cur_start:idx]))
+                cur_start = idx
+            if tv == bekern_full.TEXT_EOS_ID and cur_start is not None:
+                spans.append((tbi_row[cur_start : idx + 1], tbt_row[cur_start : idx + 1]))
+                cur_start = None
+        if cur_start is not None and n > cur_start:
+            spans.append((tbi_row[cur_start:n], tbt_row[cur_start:n]))
+        return spans
 
     @torch.no_grad()
     def _decode_utf8_text_span(
@@ -4281,6 +4371,9 @@ class UniOMRv2Net(nn.Module):
             out["mem_final"] = mem[-1]
         if self.cfg.bekern_full:
             out["mem_levels"] = mem
+            out["tgt_ids"] = tgt_ids
+            if "music_past_kvs" in extra:
+                out["music_past_kvs"] = extra["music_past_kvs"]
         return out
 
     def compute_loss(
@@ -4461,11 +4554,75 @@ class UniOMRv2Net(nn.Module):
         text_logits: Optional[torch.Tensor] = out.get("text_logits")
         if self.cfg.bekern_full:
             # bekern-full: NEVER call legacy build_text_aux_targets; supervise lm_head_text strictly on UTF-8 byte targets.
+            # Condition each text span on the exact same music-stream prefix KV + open_tok_id used by _decode_utf8_text_span().
             if text_byte_targets is not None and self.lm_head_text is not None and eff_text_aux_w > 0.0:
                 tbt = text_byte_targets.reshape(-1).to(device=logits.device, dtype=torch.long)
                 valid_tb = tbt != bekern_full.TEXT_PAD_ID
                 mem_for_text = out.get("mem_levels", out.get("mem_final"))
+                music_past_kvs = out.get("music_past_kvs")
+                tgt_ids_out: Optional[torch.Tensor] = out.get("tgt_ids")
+                coord_feat_out: Optional[torch.Tensor] = rinfo.get("coord_feat")
                 if (
+                    text_byte_inputs is not None
+                    and self.tok_emb_text is not None
+                    and music_past_kvs is not None
+                    and tgt_ids_out is not None
+                ):
+                    ce_sum: Optional[torch.Tensor] = None
+                    n_valid_tb = 0
+                    bsz_tb = min(int(text_byte_inputs.shape[0]), int(tgt_ids_out.shape[0]))
+                    for b in range(bsz_tb):
+                        if layer_masks is not None:
+                            lm_b = int(layer_masks[b].item())
+                            if (lm_b & bekern_full.LAYER_BIT_L3) == 0:
+                                continue
+                        spans_b = self._split_text_byte_spans(text_byte_inputs[b], text_byte_targets[b])
+                        if not spans_b:
+                            continue
+                        tgt_b_list = tgt_ids_out[b].detach().cpu().tolist()
+                        open_positions = [
+                            pos
+                            for pos, tid in enumerate(tgt_b_list)
+                            if int(tid) in bekern_full.TEXT_SPAN_OPEN_TOKEN_IDS
+                        ]
+                        n_pairs = min(len(open_positions), len(spans_b))
+                        if n_pairs <= 0:
+                            continue
+                        coord_b = coord_feat_out[b : b + 1] if coord_feat_out is not None else None
+                        for k in range(n_pairs):
+                            open_pos = open_positions[k]
+                            span_in, span_tgt = spans_b[k]
+                            prefix_kvs = self._slice_music_prefix_kvs(
+                                music_past_kvs, b, end_pos=open_pos + 1
+                            )
+                            _, _, _, span_logits, _ = self._decode_tokens_impl(
+                                span_in.unsqueeze(0).to(device=logits.device, dtype=torch.long),
+                                memory=None,
+                                return_mtp=False,
+                                return_aux=False,
+                                past_kvs=prefix_kvs,
+                                use_cache=True,
+                                apply_tok_dropout=False,
+                                coord_feat=coord_b,
+                                use_text_emb=True,
+                            )
+                            assert span_logits is not None
+                            st_dev = span_tgt.to(device=span_logits.device, dtype=torch.long)
+                            cnt_k = int((st_dev != bekern_full.TEXT_PAD_ID).sum().item())
+                            if cnt_k > 0:
+                                loss_k = F.cross_entropy(
+                                    span_logits[0],
+                                    st_dev,
+                                    ignore_index=bekern_full.TEXT_PAD_ID,
+                                    reduction="sum",
+                                )
+                                ce_sum = loss_k if ce_sum is None else (ce_sum + loss_k)
+                                n_valid_tb += cnt_k
+                    if ce_sum is not None and n_valid_tb > 0:
+                        text_aux_loss = (ce_sum / float(n_valid_tb)).to(logits.dtype)
+                    else:
+                        text_aux_loss = logits.new_zeros(())
+                elif (
                     text_byte_inputs is not None
                     and self.tok_emb_text is not None
                     and mem_for_text is not None
@@ -4477,7 +4634,7 @@ class UniOMRv2Net(nn.Module):
                         return_aux=False,
                         use_cache=False,
                         apply_tok_dropout=False,
-                        coord_feat=rinfo.get("coord_feat"),
+                        coord_feat=coord_feat_out,
                         use_text_emb=True,
                     )
                     assert byte_logits is not None

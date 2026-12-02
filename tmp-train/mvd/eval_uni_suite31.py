@@ -171,18 +171,53 @@ def trim_truncated_tokens(
         t in bekern_full.SCHEMA_TOKENS
         or t in bekern_full.TEXT_SPAN_OPEN_TOKENS
         or t == bekern_full.TEXT_SPAN_CLOSE_TOKEN
+        or bekern_full._TUP_OPEN_PARAM_RE.match(t) is not None
+        or bekern_full._MULTIREST_PARAM_RE.match(t) is not None
         for t in toks
     )
     st: Any = bekern_full.BekernFullGrammarState(strict=False) if use_full else grammar.PrefixState(strict=False)
     last_complete = 0
     for i, tok in enumerate(toks):
         if tok == uni_omr.SYS_TOKEN:
+            if use_full and st.in_text_span:
+                break
             st.reset_system()
             continue
-        try:
-            st.step(tok)
-        except ValueError:
-            break
+        if use_full and st.in_text_span:
+            if tok == bekern_full.TEXT_SPAN_CLOSE_TOKEN:
+                try:
+                    st.step(tok)
+                except ValueError:
+                    break
+            else:
+                # Free-text UTF-8 payload token inside <open> ... </text_span>:
+                # never feed OOV words into BekernFullGrammarState.step().
+                continue
+        else:
+            try:
+                if use_full:
+                    m_tup = bekern_full._TUP_OPEN_PARAM_RE.match(tok)
+                    m_mr = bekern_full._MULTIREST_PARAM_RE.match(tok) if m_tup is None else None
+                    if m_tup is not None:
+                        parts = (
+                            ["tup-open"]
+                            + bekern_full._decompose_uint_tokens(m_tup.group(1))
+                            + [":"]
+                            + bekern_full._decompose_uint_tokens(m_tup.group(2))
+                        )
+                        for p in parts:
+                            st.step(p)
+                    elif m_mr is not None:
+                        if st.multirest_state == 0:
+                            st.step("<multirest>")
+                        for p in bekern_full._decompose_uint_tokens(m_mr.group(1)):
+                            st.step(p)
+                    else:
+                        st.step(tok)
+                else:
+                    st.step(tok)
+            except ValueError:
+                break
         _, eos_ok = st.allowed()
         if not eos_ok:
             continue
@@ -193,6 +228,7 @@ def trim_truncated_tokens(
             or tok == grammar.TIE_STOP
             or tok == grammar.TUPLET_STOP
             or tok == bekern_full.TEXT_SPAN_CLOSE_TOKEN
+            or (use_full and bekern_full._MULTIREST_PARAM_RE.match(tok) is not None)
             or ms.mode in ("pitch-tail", "tiestart", "rest-tail")
         ):
             last_complete = i + 1
@@ -2374,6 +2410,19 @@ def stitch_uni_tokens(pred_toks: Sequence[str]) -> Tuple[List[str], int]:
 
     if not chunks:
         return [], 0
+    is_bekern_full = any(
+        t == "<schema:full>" or t in bekern_full.TEXT_SPAN_OPEN_TOKENS
+        for t in cleaned_toks
+    )
+    if is_bekern_full:
+        # Preserve <sys> boundaries for bekern-full so System 2..K Layer-3 @i anchors
+        # do not collapse onto System 1 and <print new-system="yes"/> is retained.
+        out_full: List[str] = []
+        for idx, ch in enumerate(chunks):
+            if idx > 0:
+                out_full.append(uni_omr.SYS_TOKEN)
+            out_full.extend(esg.canonicalize_bekern_tail_order(ch))
+        return out_full, len(chunks)
     if len(chunks) == 1:
         return esg.canonicalize_bekern_tail_order(chunks[0]), 1
     return esg.stitch_page_toks(chunks), len(chunks)
@@ -3263,9 +3312,12 @@ def evaluate_suite31(args: argparse.Namespace) -> Dict[str, Any]:
                     hyp_txt = workdir / f"uni-{slug}-{domain}-hyp-bekern.txt"
                     hyp_txt.write_text(" ".join(hyp_page_toks) + "\n", encoding="utf-8")
                     hyp_notes = workdir / f"uni-{slug}-{domain}-hyp-notes.json"
-                    p_dec = esg.run_cli([
+                    _tp_dec_cmd = [
                         esg.ASER, "bekern-decode", "--input", str(hyp_txt), "--out", str(hyp_notes),
-                    ])
+                    ]
+                    if _is_bekern_full_vocab(int(cfg.vocab_size)) or bool(getattr(cfg, "bekern_full", False)):
+                        _tp_dec_cmd.append("--lenient")
+                    p_dec = esg.run_cli(_tp_dec_cmd)
                     bekern_decode_ok = (p_dec.returncode == 0) and hyp_notes.exists()
                     dec_rc = int(p_dec.returncode)
                 elif not tta_scales:

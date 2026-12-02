@@ -4731,9 +4731,12 @@ class UniFullPageDataset(Dataset):
 
                 enc = _bf.encode_bekern_full_sequence(text_to_enc, add_bos_eos=True)
                 ids = _cap_token_ids(enc["music_ids"], self.max_seq_len)
+                max_open_pos = max(0, len(ids) - 1)
                 tb_in_list: List[int] = []
                 tb_tgt_list: List[int] = []
-                for span in enc["text_spans"]:
+                for span, meta in zip(enc["text_spans"], enc["text_span_meta"]):
+                    if int(meta.get("music_open_idx", -1)) >= max_open_pos:
+                        continue
                     if len(span) >= 2:
                         tb_in_list.extend(span[:-1])
                         tb_tgt_list.extend(span[1:])

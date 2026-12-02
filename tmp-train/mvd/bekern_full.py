@@ -40,6 +40,7 @@ from __future__ import annotations
 
 import re
 import sys
+import unicodedata
 from pathlib import Path
 from typing import Any, Dict, FrozenSet, List, Optional, Sequence, Set, Tuple, Union
 
@@ -96,6 +97,8 @@ __all__ = [
     "TEXT_EOS_ID",
     "TEXT_PAD_ID",
     "TEXT_VOCAB_SIZE",
+    "normalize_text_span",
+    "sanitize_decoded_text_span",
     "encode_text_span_utf8",
     "decode_text_span_utf8",
     # Encode / decode helpers
@@ -646,9 +649,54 @@ TEXT_PAD_ID: int = 258
 TEXT_VOCAB_SIZE: int = 259
 
 
+_TEXT_SPAN_PUNCT_TABLE = str.maketrans(
+    {
+        "\u2019": "'",  # right single quotation mark
+        "\u2018": "'",  # left single quotation mark
+        "\u201c": '"',  # left double quotation mark
+        "\u201d": '"',  # right double quotation mark
+        "\u2013": "-",  # en dash
+        "\u2014": "-",  # em dash
+        "\u2212": "-",  # minus sign
+        "\u00a0": " ",  # non-breaking space
+        "\u200b": None,  # zero-width space
+        "\ufeff": None,  # BOM / zero-width no-break space
+        "\u00ad": None,  # soft hyphen
+    }
+)
+
+_CONTROL_TOKENS_IN_TEXT_RE = re.compile(
+    r"<sys_lyr\s+v=\d+>|"
+    + "|".join(
+        re.escape(tok)
+        for tok in (
+            TEXT_SPAN_CLOSE_TOKEN,
+            "<sys>",
+            "<bos>",
+            "<eos>",
+            "<pad>",
+            *SCHEMA_TOKENS,
+            *TEXT_SPAN_OPEN_TOKENS,
+        )
+    )
+)
+
+
+def normalize_text_span(text: str) -> str:
+    """Apply NFC Unicode normalization and canonical punctuation normalization."""
+    return unicodedata.normalize("NFC", text).translate(_TEXT_SPAN_PUNCT_TABLE)
+
+
+def sanitize_decoded_text_span(text: str) -> str:
+    """Strip hallucinated structural control tokens from a decoded UTF-8 text span."""
+    cleaned = _CONTROL_TOKENS_IN_TEXT_RE.sub(" ", text)
+    return " ".join(cleaned.split())
+
+
 def encode_text_span_utf8(text: str, add_bos_eos: bool = True) -> List[int]:
     """Encode a Unicode string to UTF-8 byte IDs ``0..255`` (+ optional BOS/EOS)."""
-    raw = list(text.encode("utf-8"))
+    norm_text = normalize_text_span(text)
+    raw = list(norm_text.encode("utf-8"))
     if add_bos_eos:
         return [TEXT_BOS_ID] + raw + [TEXT_EOS_ID]
     return raw
@@ -742,7 +790,7 @@ def encode_bekern_full_sequence(
     for tok in raw_toks:
         if in_span:
             if tok == TEXT_SPAN_CLOSE_TOKEN:
-                payload_str = " ".join(cur_payload)
+                payload_str = normalize_text_span(" ".join(cur_payload))
                 byte_ids = encode_text_span_utf8(payload_str, add_bos_eos=True)
                 text_spans.append(byte_ids)
                 text_span_meta.append(
@@ -791,7 +839,7 @@ def encode_bekern_full_sequence(
         music_ids.append(tid)
 
     if in_span:
-        payload_str = " ".join(cur_payload)
+        payload_str = normalize_text_span(" ".join(cur_payload))
         byte_ids = encode_text_span_utf8(payload_str, add_bos_eos=True)
         text_spans.append(byte_ids)
         text_span_meta.append(
@@ -859,9 +907,13 @@ def decode_bekern_full_sequence(
     out: List[str] = []
     idx = 0
     n_toks = len(tok_stream)
+    in_open_span = False
     while idx < n_toks:
         i, tok = tok_stream[idx]
-        if tok == "tup-open":
+        if tok == "<sys>" and in_open_span:
+            out.append(TEXT_SPAN_CLOSE_TOKEN)
+            in_open_span = False
+        if not in_open_span and tok == "tup-open":
             j = idx + 1
             a_parts: List[str] = []
             while j < n_toks and tok_stream[j][1] in _UINT_ARG_SET:
@@ -877,7 +929,7 @@ def decode_bekern_full_sequence(
                     out.append(f"tup-open-{''.join(a_parts)}:{''.join(n_parts)}")
                     idx = k
                     continue
-        if tok == "<multirest>":
+        if not in_open_span and tok == "<multirest>":
             j = idx + 1
             d_parts: List[str] = []
             while j < n_toks and tok_stream[j][1] in _UINT_ARG_SET:
@@ -891,14 +943,26 @@ def decode_bekern_full_sequence(
                 idx += 1
             continue
 
-        out.append(tok)
-        if i in TEXT_SPAN_OPEN_TOKEN_IDS and span_idx < len(spans_list):
-            sp = spans_list[span_idx]
-            span_idx += 1
-            decoded = sp if isinstance(sp, str) else decode_text_span_utf8(sp)
-            if decoded:
-                out.append(decoded)
+        if i in TEXT_SPAN_OPEN_TOKEN_IDS:
+            if in_open_span:
+                out.append(TEXT_SPAN_CLOSE_TOKEN)
+            out.append(tok)
+            in_open_span = True
+            if span_idx < len(spans_list):
+                sp = spans_list[span_idx]
+                span_idx += 1
+                decoded = sp if isinstance(sp, str) else decode_text_span_utf8(sp)
+                decoded = sanitize_decoded_text_span(decoded)
+                if decoded:
+                    out.append(decoded)
+        elif tok == TEXT_SPAN_CLOSE_TOKEN:
+            out.append(tok)
+            in_open_span = False
+        else:
+            out.append(tok)
         idx += 1
+    if in_open_span:
+        out.append(TEXT_SPAN_CLOSE_TOKEN)
     return " ".join(out)
 
 

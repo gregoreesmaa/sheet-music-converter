@@ -688,3 +688,252 @@ def test_v7_hw85_full_preset_weights_and_zero_legacy_printed_stability():
     assert hw_w == pytest.approx(0.850, abs=1e-9)
     assert nc_w == pytest.approx(0.005, abs=1e-9)
     assert (aw["rare_printed"] / pr_w) == pytest.approx(0.025 / 0.145, abs=1e-9)
+
+
+# ---------------------------------------------------------------------------
+# (i) Fixer X1: Train/Infer text-head conditioning parity & bekern-full eval/codec fixes
+# ---------------------------------------------------------------------------
+
+def test_layer3_text_head_train_vs_infer_conditioning_parity():
+    """Training per-span prefix-KV conditioning must match _decode_utf8_text_span step-by-step logits."""
+    torch.manual_seed(123)
+    cfg = _make_tiny_746_cfg(dropout=0.0, tok_dropout=0.0)
+    model = v2.UniOMRv2Net(cfg)
+    model.eval()
+
+    bekern_str = (
+        "<schema:full> clef-G-2 key+0 time-4-4 "
+        "quarter C 4 <harm> Cmaj7 </text_span> "
+        "quarter D 4 quarter E 4 quarter F 4 bar "
+        "<sys_lyr> @0 Hel- @1 lo </text_span>"
+    )
+    enc = bekern_full.encode_bekern_full_sequence(bekern_str, add_bos_eos=True)
+    music_ids = enc["music_ids"]
+    spans = enc["text_spans"]
+    meta = enc["text_span_meta"]
+    assert len(spans) == 2
+
+    img = torch.randn(1, 3, 64, 96)
+    seq = torch.tensor([music_ids], dtype=torch.long)
+    tgt_ids = seq[:, :-1]
+    targets = seq[:, 1:]
+
+    # 1. Training forward path: single forward pass populates music_past_kvs
+    with torch.no_grad():
+        out = model(img, tgt_ids)
+        assert "music_past_kvs" in out
+        music_past_kvs = out["music_past_kvs"]
+        coord_feat = out["router_info"].get("coord_feat")
+
+        # Also encode image once for inference-style step-by-step comparison
+        mem, _, rinfo = model.encode_image(img, return_aux=False)
+        infer_coord = rinfo.get("coord_feat")
+
+        for k, (span_bytes, sp_meta) in enumerate(zip(spans, meta)):
+            open_pos = int(sp_meta["music_open_idx"])
+            open_tok_id = int(tgt_ids[0, open_pos].item())
+            assert open_tok_id in bekern_full.TEXT_SPAN_OPEN_TOKEN_IDS
+
+            span_in = torch.tensor([span_bytes[:-1]], dtype=torch.long)  # [TEXT_BOS, b1, ..., bL]
+
+            # (A) Training conditioned forward: slice music_past_kvs[:open_pos + 1] + parallel span_in
+            prefix_kvs = model._slice_music_prefix_kvs(music_past_kvs, 0, end_pos=open_pos + 1)
+            _, _, _, train_logits, _ = model._decode_tokens_impl(
+                span_in,
+                memory=None,
+                return_mtp=False,
+                return_aux=False,
+                past_kvs=prefix_kvs,
+                use_cache=True,
+                apply_tok_dropout=False,
+                coord_feat=coord_feat,
+                use_text_emb=True,
+            )
+            assert train_logits is not None
+
+            # (B) Inference conditioned path (exact mirror of _decode_utf8_text_span):
+            #     run music prefix [:open_pos], then prefill open_tok_id, then step bytes one-by-one.
+            infer_kvs = model.precompute_cross_kv(mem, coord_feat=infer_coord)
+            for p_idx in range(open_pos):
+                _, _, _, _, infer_kvs = model._decode_tokens_impl(
+                    tgt_ids[:, p_idx : p_idx + 1],
+                    memory=None,
+                    return_mtp=False,
+                    return_aux=False,
+                    past_kvs=infer_kvs,
+                    use_cache=True,
+                    apply_tok_dropout=False,
+                    use_text_emb=False,
+                )
+            open_t = torch.tensor([[open_tok_id]], dtype=torch.long)
+            _, _, _, _, infer_kvs = model._decode_tokens_impl(
+                open_t,
+                memory=None,
+                return_mtp=False,
+                return_aux=False,
+                past_kvs=infer_kvs,
+                use_cache=True,
+                apply_tok_dropout=False,
+                use_text_emb=False,
+            )
+            step_logits_list = []
+            for j in range(span_in.shape[1]):
+                _, _, _, st_logits, infer_kvs = model._decode_tokens_impl(
+                    span_in[:, j : j + 1],
+                    memory=None,
+                    return_mtp=False,
+                    return_aux=False,
+                    past_kvs=infer_kvs,
+                    use_cache=True,
+                    apply_tok_dropout=False,
+                    use_text_emb=True,
+                )
+                assert st_logits is not None
+                step_logits_list.append(st_logits)
+            infer_logits = torch.cat(step_logits_list, dim=1)
+
+            max_diff = (train_logits - infer_logits).abs().max().item()
+            assert max_diff < 1e-4, f"span {k} train/infer logit mismatch: max_diff={max_diff}"
+
+    # 2. Verify compute_loss computes finite text_aux_loss & grads on L3-annotated rows
+    model.train()
+    tb_in = []
+    tb_tgt = []
+    for sp in spans:
+        tb_in.extend(sp[:-1])
+        tb_tgt.extend(sp[1:])
+    tbi_t = torch.tensor([tb_in], dtype=torch.long)
+    tbt_t = torch.tensor([tb_tgt], dtype=torch.long)
+    out_tr = model(img, tgt_ids)
+    losses = model.compute_loss(
+        out_tr,
+        targets,
+        layer_masks=torch.tensor([bekern_full.SCHEMA_LAYER_BITS["full"]], dtype=torch.long),
+        text_byte_inputs=tbi_t,
+        text_byte_targets=tbt_t,
+        text_aux_loss_weight=1.0,
+    )
+    assert float(losses["text_aux_loss"].item()) > 0.0
+    assert torch.isfinite(losses["text_aux_loss"])
+    model.zero_grad()
+    losses["text_aux_loss"].backward()
+    assert model.tok_emb_text is not None and model.tok_emb_text.weight.grad is not None
+    assert model.tok_emb_text.weight.grad.abs().max().item() > 0.0
+    assert model.lm_head_text is not None and model.lm_head_text.weight.grad is not None
+    assert model.lm_head_text.weight.grad.abs().max().item() > 0.0
+
+
+def test_trim_truncated_tokens_handles_layer3_free_text_and_recomposed_tokens():
+    """trim_truncated_tokens must not crash or truncate on Layer-3 free text, tup-open-A:N, or multirest-N."""
+    toks = [
+        "<schema:full>", "clef-G-2", "key+0", "time-4-4",
+        "<multirest>", "multirest-4", "bar",
+        "tup-open-3:2", "eighth", "C", "4", "eighth", "D", "4", "eighth", "E", "4", "tup-close",
+        "<harm>", "Cmaj7", "</text_span>",
+        "half", "F", "4", "bar",
+        "<sys_lyr>", "@0", "Hel-", "@1", "lo", "world", "</text_span>",
+        # Trailing truncated incomplete span & note:
+        "<dir>", "dolce", "espressivo",
+    ]
+    trimmed = E.trim_truncated_tokens(toks, vocab_size=bekern_full.FULL_VOCAB_SIZE)
+    assert "multirest-4" in trimmed
+    assert "tup-open-3:2" in trimmed
+    assert "Cmaj7" in trimmed
+    assert "world" in trimmed
+    assert trimmed[-1] == "</text_span>"
+    assert "<dir>" not in trimmed and "dolce" not in trimmed
+
+
+def test_stitch_uni_tokens_preserves_sys_for_bekern_full_and_breaks():
+    """stitch_uni_tokens must preserve <sys> for bekern-full and _prepare_bekern_and_breaks must not over-count."""
+    toks = [
+        "<schema:full>", "clef-G2", "key0", "time-4/4",
+        "whole", "C", "4", "bar",
+        "<sys_lyr>", "@0", "One", "</text_span>",
+        "<sys>",
+        "clef-G2", "key0", "time-4/4",
+        "whole", "D", "4", "bar",
+        "<sys_lyr>", "@0", "Two", "</text_span>",
+    ]
+    stitched, n_sys = E.stitch_uni_tokens(toks)
+    assert n_sys == 2
+    assert "<sys>" in stitched
+    sys_idx = stitched.index("<sys>")
+    assert "One" in stitched[:sys_idx]
+    assert "Two" in stitched[sys_idx + 1 :]
+
+    dv_stitched, new_sys_measures = dv._prepare_bekern_and_breaks(toks)
+    assert "<sys>" in dv_stitched
+    assert new_sys_measures == [2]
+
+
+def test_canonicalize_bekern_tail_order_preserves_layer3_text_spans():
+    """canonicalize_bekern_tail_order must reorder music note tails while leaving Layer-3 text verbatim."""
+    import eval_sys_gate as esg
+
+    toks = [
+        "<schema:full>", "clef-G2", "key0", "time-4/4",
+        "quarter", "C", "4", "stacc", "dot", "a-1",
+        "<harm>", "Cmaj7", "dot", "</text_span>",
+        "tup-open-3:2", "eighth", "D", "4", "eighth", "E", "4", "eighth", "F", "4", "tup-close",
+        "bar",
+        "<sys_lyr>", "@0", "A", "4", "stacc", "dot", "a-1", "word", "</text_span>",
+    ]
+    out = esg.canonicalize_bekern_tail_order(toks)
+    # Music note tail IS canonicalized: C 4 a-1 dot stacc
+    c_idx = out.index("C")
+    assert out[c_idx : c_idx + 5] == ["C", "4", "a-1", "dot", "stacc"]
+    # Layer-3 <harm> and <sys_lyr> spans are preserved verbatim
+    h_idx = out.index("<harm>")
+    assert out[h_idx : h_idx + 4] == ["<harm>", "Cmaj7", "dot", "</text_span>"]
+    l_idx = out.index("<sys_lyr>")
+    assert out[l_idx : l_idx + 9] == ["<sys_lyr>", "@0", "A", "4", "stacc", "dot", "a-1", "word", "</text_span>"]
+
+
+def test_bekern_full_unicode_normalization_and_control_token_sanitization():
+    """encode_text_span_utf8 normalizes NFC/smart-quotes; decode_bekern_full_sequence strips control tokens & closes spans."""
+    raw_text = "e\u0301 \u2018don\u2019t\u2019 \u201chi\u201d a\u2013b\u2014c\u2212d\u00a0x\u200b\ufeff\u00ady"
+    encoded = bekern_full.encode_text_span_utf8(raw_text, add_bos_eos=True)
+    decoded = bekern_full.decode_text_span_utf8(encoded)
+    assert decoded == "\u00e9 'don't' \"hi\" a-b-c-d xy"
+
+    # Control-token injection inside decoded UTF-8 span + unclosed span guard
+    music_ids = [
+        bekern_full.BOS_ID,
+        bekern_full.FULL_TOKEN_TO_ID["<schema:full>"],
+        bekern_full.FULL_TOKEN_TO_ID["<harm>"],
+        bekern_full.TEXT_SPAN_CLOSE_TOKEN_ID,
+        bekern_full.FULL_TOKEN_TO_ID["<sys_lyr>"],
+        # Intentionally omit TEXT_SPAN_CLOSE_TOKEN_ID before EOS to test unclosed-span guard
+        bekern_full.EOS_ID,
+    ]
+    injected_spans = [
+        bekern_full.encode_text_span_utf8("Cmaj7 </text_span> <sys> <harm> G7", add_bos_eos=True),
+        bekern_full.encode_text_span_utf8("@0 Hello <dir> world", add_bos_eos=True),
+    ]
+    seq_str = bekern_full.decode_bekern_full_sequence(music_ids, text_spans=injected_spans, skip_special=True)
+    toks = seq_str.split()
+    assert toks == [
+        "<schema:full>", "<harm>", "Cmaj7", "G7", "</text_span>",
+        "<sys_lyr>", "@0", "Hello", "world", "</text_span>",
+    ]
+
+
+def test_northstar_export_honest_fallback_label_and_abstention_allowlist(tmp_path: Path, monkeypatch):
+    """export_page_musicxml must return 'ok-py-fallback' when Rust fails; is_empty_abstention uses explicit allowlist."""
+    assert ns_infer.is_empty_abstention(["<bos>", "<schema:full>", "<sys>", "<eos>"]) is True
+    assert ns_infer.is_empty_abstention(["<multirest>"]) is False
+    assert ns_infer.is_empty_abstention(["<harm>"]) is False
+    assert ns_infer.is_empty_abstention(["<part>"]) is False
+
+    # Simulate Rust failure (returns None when use_fallback=False) -> must label as ok-py-fallback
+    monkeypatch.setattr(ns_infer, "bekern_to_musicxml", lambda toks, use_fallback=True: None)
+    out_xml = tmp_path / "fallback_test.musicxml"
+    tag = ns_infer.export_page_musicxml(
+        ["clef-G2", "key0", "time-4/4", "whole", "C", "4", "bar"],
+        out_xml,
+        rust_avail=True,
+    )
+    assert tag == "ok-py-fallback"
+    assert out_xml.is_file()
+    assert "<score-partwise" in out_xml.read_text(encoding="utf-8")
