@@ -33,15 +33,22 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 MVD_DIR = REPO_ROOT / "tmp-train" / "mvd"
 sys.path.insert(0, str(MVD_DIR))
 
+import bekern_full  # noqa: E402
 import build_iter18_manifest as b18  # noqa: E402
 import train_uni_v2  # noqa: E402
 
 DEFAULT_REPO_ID = "gregoreesmaa/sheet-music-converter-omr"
 HF_ITER18_MANIFEST = "datasets/iter18/uni_fullpage_iter18_colab.jsonl"
 HF_BEKERN_FULL_TAR = "datasets/iter19/iter19_bekern_full_labels.tar.gz"
+HF_RERENDER_FULL_PREFIX = "datasets/iter19/rerender_full_v1"
+HF_RERENDER_FULL_MANIFEST = f"{HF_RERENDER_FULL_PREFIX}/manifest.jsonl"
 HF_EXP_D4_MANIFEST = "datasets/iter19/exp_d4_hwsim_v0106/manifest_exp_d4.jsonl"
 HF_EXP_D5_MANIFEST = "datasets/iter19/exp_d5_hwsim_v01010/manifest_exp_d5.jsonl"
+HF_EXP_D6_PREFIX = "datasets/iter19/exp_d6_hwsim_v01012_full"
 HF_GOLD_V32_V4_MANIFEST = "datasets/iter19/real_hw_gold_v32_v4/manifest_real_hw_gold_v32_v4.jsonl"
+HF_GOLD_V2_FULL_MANIFEST = "datasets/iter19/real_hw_gold_v2_full/manifest_real_hw_gold_v2_full.jsonl"
+HF_PSEUDO_V4_T4_PREFIX = "datasets/iter19/real_hw_pseudo_v4_t4"
+HF_PSEUDO_V4_T4_MANIFEST = f"{HF_PSEUDO_V4_T4_PREFIX}/manifest_real_hw_pseudo_v4_t4.jsonl"
 
 HF_OUT_TAR = "datasets/iter19/iter19_manifest.tar.gz"
 HF_OUT_JSONL = "datasets/iter19/uni_fullpage_iter19_colab.jsonl"
@@ -249,9 +256,94 @@ def main() -> int:
         d5_rows.append(out)
     print(f"[iter19-manifest] EXP-D5 kept={len(d5_rows)} (eval_overlap={d5_overlap})", flush=True)
 
-    # 6. Append Gold real-HW pseudo-labels v3.2 + v4 (lm=14)
+    # 6. Append rerender_full_v1 (fresh multi-DPI native --full printed + neg_control, lm=15)
+    rr_rows: List[Dict[str, Any]] = []
+    rr_stats = Counter()
+    if HF_RERENDER_FULL_MANIFEST in repo_files:
+        prr = hf_hub_download(args.repo_id, HF_RERENDER_FULL_MANIFEST, repo_type="dataset", token=token)
+        for l in open(prr, encoding="utf-8"):
+            if not l.strip():
+                continue
+            r = json.loads(l)
+            if b18.check_eval_overlap(r, eval_stems):
+                rr_stats["eval_overlap"] += 1
+                continue
+            dom = str(r.get("domain") or "multi_renderer_printed").strip().lower()
+            img_name = Path(str(r["image"]).replace("\\", "/")).name
+            beks = [
+                f"/content/data/rerender_full_v1/bekerns/{Path(str(b).replace('\\', '/')).name}"
+                for b in (r.get("bekerns") or [])
+            ]
+            if dom != "neg_control" and not beks:
+                rr_stats["empty_bekerns"] += 1
+                continue
+            out: Dict[str, Any] = {
+                "image": f"/content/data/rerender_full_v1/images/{img_name}",
+                "bekerns": [] if dom == "neg_control" else beks,
+                "domain": dom,
+                "source": str(r.get("source") or "rerender_full_v1"),
+                "bekern_version": "full",
+                "bekern_canon": True,
+                "layer_mask": 15,
+                "width": int(r.get("width") or 0),
+                "height": int(r.get("height") or 0),
+                "group": str(r.get("group") or img_name),
+            }
+            prov = r.get("provenance") or {}
+            l3c = r.get("layer3_counts") or prov.get("layer3_counts")
+            if l3c:
+                out["layer3_counts"] = l3c
+                for k, v in l3c.items():
+                    l3_spans[k] += int(v)
+            out["has_layer3"] = bool(r.get("has_layer3") or prov.get("has_layer3_text"))
+            rr_rows.append(out)
+            rr_stats[f"kept_{dom}_lm15"] += 1
+    print(f"[iter19-manifest] rerender_full_v1 kept={len(rr_rows)}, stats={dict(rr_stats)}", flush=True)
+
+    # 7. Append EXP-D6 (all uploaded hwsim v0.10.12 --full shards, preserving exact per-row layer_mask 15 / 14)
+    d6_rows: List[Dict[str, Any]] = []
+    d6_stats = Counter()
+    d6_manifest_files = sorted(
+        f for f in repo_files
+        if f.startswith(f"{HF_EXP_D6_PREFIX}/manifest_shard_") and f.endswith(".jsonl")
+    )
+    for mf_hf in d6_manifest_files:
+        shard_num = mf_hf.rsplit("manifest_shard_", 1)[1].replace(".jsonl", "")
+        tar_hf = f"{HF_EXP_D6_PREFIX}/exp_d6_hwsim_v01012_full_shard_{shard_num}.tar"
+        if tar_hf not in repo_files:
+            d6_stats["skipped_missing_tar"] += 1
+            continue
+        pd6 = hf_hub_download(args.repo_id, mf_hf, repo_type="dataset", token=token)
+        for l in open(pd6, encoding="utf-8"):
+            if not l.strip():
+                continue
+            r = json.loads(l)
+            if r.get("ok") is False:
+                d6_stats["not_ok"] += 1
+                continue
+            if b18.check_eval_overlap(r, eval_stems):
+                d6_stats["eval_overlap"] += 1
+                continue
+            out = b18.convert_exp_row(r, "exp_d6_hwsim_v01012_full", "hwsim_v01012_full")
+            lm = int(r.get("layer_mask", 14))
+            if lm not in (14, 15):
+                lm = 14
+            out["bekern_version"] = "full"
+            out["layer_mask"] = lm
+            out["has_layer3"] = bool(r.get("has_layer3_text", False)) and (lm == 15)
+            if r.get("layer3_counts"):
+                out["layer3_counts"] = r["layer3_counts"]
+                if lm == 15:
+                    for k, v in r["layer3_counts"].items():
+                        l3_spans[k] += int(v)
+            d6_rows.append(out)
+            d6_stats[f"kept_lm{lm}"] += 1
+    print(f"[iter19-manifest] EXP-D6 shards={len(d6_manifest_files)}, kept={len(d6_rows)}, stats={dict(d6_stats)}", flush=True)
+
+    # 8. Append Gold real-HW pseudo-labels v3.2 + v4 (lm=14)
     gold_rows: List[Dict[str, Any]] = []
     gold_overlap = 0
+    seen_pseudo_img_stems: Set[str] = set()
     if HF_GOLD_V32_V4_MANIFEST in repo_files:
         pgold = hf_hub_download(args.repo_id, HF_GOLD_V32_V4_MANIFEST, repo_type="dataset", token=token)
         for l in open(pgold, encoding="utf-8"):
@@ -264,17 +356,127 @@ def main() -> int:
             r["domain"] = "real_hw_pseudo"
             r["layer_mask"] = 14
             gold_rows.append(r)
+            # Track base stem without trailing _<12hex> uid so v4_t4 deduplicates cleanly
+            stem = Path(r["image"]).stem
+            base_stem = stem.rsplit("_", 1)[0] if len(stem.rsplit("_", 1)[-1]) == 12 else stem
+            seen_pseudo_img_stems.add(base_stem.lower())
     print(f"[iter19-manifest] real_hw_gold_v32_v4 kept={len(gold_rows)} (eval_overlap={gold_overlap})", flush=True)
 
-    merged = full_rows + carry_rows + d4_rows + d5_rows + gold_rows
+    # 9. Append Kaggle T4 Wave-1 Gold real-HW pseudo-labels (real_hw_pseudo_v4_t4, lm=14)
+    t4_rows: List[Dict[str, Any]] = []
+    t4_stats = Counter()
+    if (
+        HF_PSEUDO_V4_T4_MANIFEST in repo_files
+        and f"{HF_PSEUDO_V4_T4_PREFIX}/images_v4_t4.tar" in repo_files
+    ):
+        # Verify every bekern file exists in the chunk tarballs and passes bekern_full OOV check
+        t4_bek_members: Set[str] = set()
+        t4_oov_beks: Set[str] = set()
+        chunk_tars = sorted(
+            f for f in repo_files
+            if f.startswith(f"{HF_PSEUDO_V4_T4_PREFIX}/bekerns_chunk_") and f.endswith(".tar.gz")
+        )
+        for ct in chunk_tars:
+            pct = hf_hub_download(args.repo_id, ct, repo_type="dataset", token=token)
+            with tarfile.open(pct, "r:gz") as tf:
+                for m in tf.getmembers():
+                    if not m.isfile():
+                        continue
+                    bn = Path(m.name).name
+                    t4_bek_members.add(bn)
+                    fobj = tf.extractfile(m)
+                    if fobj is not None:
+                        txt = fobj.read().decode("utf-8", errors="replace")
+                        try:
+                            bekern_full.encode_bekern_full_sequence(txt)
+                        except ValueError:
+                            t4_oov_beks.add(bn)
 
-    # 7. Hard safety invariants: zero Layer-3 poisoning, zero eval overlap, exact v7_hw85_full buckets
+        pt4 = hf_hub_download(args.repo_id, HF_PSEUDO_V4_T4_MANIFEST, repo_type="dataset", token=token)
+        for l in open(pt4, encoding="utf-8"):
+            if not l.strip():
+                continue
+            r = json.loads(l)
+            if b18.check_eval_overlap(r, eval_stems):
+                t4_stats["eval_overlap"] += 1
+                continue
+            img_name = Path(str(r["image"]).replace("\\", "/")).name
+            img_stem = Path(img_name).stem.lower()
+            if img_stem in seen_pseudo_img_stems:
+                t4_stats["dup_with_v32_v4"] += 1
+                continue
+            bek_names = [Path(str(b).replace("\\", "/")).name for b in (r.get("bekerns") or [])]
+            if not bek_names or not all(bn in t4_bek_members for bn in bek_names):
+                t4_stats["missing_bekern_in_tar"] += 1
+                continue
+            if any(bn in t4_oov_beks for bn in bek_names):
+                t4_stats["oov_dropped"] += 1
+                continue
+            out = {
+                "image": f"/content/data/real_hw_pseudo_v4_t4/images/{img_name}",
+                "bekerns": [f"/content/data/real_hw_pseudo_v4_t4/{bn}" for bn in bek_names],
+                "domain": "real_hw_pseudo",
+                "source": str(r.get("source") or "noisy_student_iter18s2_4k_v4_t4"),
+                "bekern_version": "v2a",
+                "bekern_canon": True,
+                "layer_mask": 14,
+                "license": r.get("license", "PDM 1.0"),
+                "archive": r.get("archive", ""),
+                "width": int(r.get("width") or 0),
+                "height": int(r.get("height") or 0),
+                "n_systems": len(bek_names),
+                "n_notes": int(r.get("n_notes") or 0),
+                "mtp_acc": float(r.get("mtp_acc") or 0.0),
+                "mean_token_logprob": float(r.get("mean_token_logprob") or 0.0),
+                "group": img_stem,
+            }
+            seen_pseudo_img_stems.add(img_stem)
+            t4_rows.append(out)
+            t4_stats["kept"] += 1
+    print(f"[iter19-manifest] real_hw_pseudo_v4_t4 kept={len(t4_rows)}, stats={dict(t4_stats)}", flush=True)
+
+    # 10. Append eyeball-verified promoted GOLD --full real-HW pages (real_hw_gold_v2_full, lm=14)
+    gold_v2_rows: List[Dict[str, Any]] = []
+    gold_v2_overlap = 0
+    if HF_GOLD_V2_FULL_MANIFEST in repo_files:
+        pg2 = hf_hub_download(args.repo_id, HF_GOLD_V2_FULL_MANIFEST, repo_type="dataset", token=token)
+        for l in open(pg2, encoding="utf-8"):
+            if not l.strip():
+                continue
+            r = json.loads(l)
+            if b18.check_eval_overlap(r, eval_stems):
+                gold_v2_overlap += 1
+                continue
+            r["domain"] = "real_hw_archival"
+            r["bekern_version"] = "full"
+            r["layer_mask"] = 14
+            gold_v2_rows.append(r)
+    print(f"[iter19-manifest] real_hw_gold_v2_full kept={len(gold_v2_rows)} (eval_overlap={gold_v2_overlap})", flush=True)
+
+    merged = (
+        full_rows
+        + carry_rows
+        + rr_rows
+        + d4_rows
+        + d5_rows
+        + d6_rows
+        + gold_rows
+        + t4_rows
+        + gold_v2_rows
+    )
+
+    # 11. Hard safety invariants: zero Layer-3 poisoning, zero eval overlap, exact v7_hw85_full buckets
     lm_by_dom = Counter()
     for r in merged:
         dom = str(r.get("domain") or "")
         lm = int(r["layer_mask"])
         lm_by_dom[(dom, lm)] += 1
-        if lm == 15 and dom not in ("multi_renderer_printed", "rare_printed", "neg_control"):
+        is_clean_d6 = (
+            dom == "synth_hw"
+            and r.get("bekern_version") == "full"
+            and str(r.get("source") or "").startswith("hwsim_v01012_full")
+        )
+        if lm == 15 and dom not in ("multi_renderer_printed", "rare_printed", "neg_control") and not is_clean_d6:
             raise RuntimeError(f"LAYER-3 POISONING GUARD FAILED: domain={dom}, layer_mask={lm}, img={r['image']}")
         if lm == 15 and dom != "neg_control" and r.get("bekern_version") != "full":
             raise RuntimeError(f"LAYER-3 NON-FULL GUARD FAILED: domain={dom}, version={r.get('bekern_version')}")
@@ -290,17 +492,35 @@ def main() -> int:
     print(f"[iter19-manifest] v7_hw85_full buckets: {bucket_counts}", flush=True)
     print(f"[iter19-manifest] v7_hw85_full active_weights: {active_weights}", flush=True)
 
-    # Verify all active v7_hw85_full buckets are populated
-    for bkt in ("real_hw_archival", "real_hw_stitched", "synth_hw", "multi_renderer_printed", "rare_printed", "neg_control"):
+    # Verify all 7 active v7_hw85_full buckets are populated
+    for bkt in (
+        "real_hw_archival",
+        "real_hw_stitched",
+        "real_hw_pseudo",
+        "synth_hw",
+        "multi_renderer_printed",
+        "rare_printed",
+        "neg_control",
+    ):
         assert bucket_counts.get(bkt, 0) > 0, f"Empty required v7_hw85_full bucket: {bkt}"
+
+    total_lm15 = sum(c for (_, lm), c in lm_by_dom.items() if lm == 15)
+    total_lm14 = sum(c for (_, lm), c in lm_by_dom.items() if lm == 14)
 
     summary = {
         "total_rows": len(merged),
+        "total_lm15": total_lm15,
+        "total_lm14": total_lm14,
         "bekern_full_upgraded_rows": len(full_rows),
         "iter18_carried_rows": len(carry_rows),
+        "rerender_full_v1_rows": len(rr_rows),
         "exp_d4_rows": len(d4_rows),
         "exp_d5_rows": len(d5_rows),
+        "exp_d6_rows": len(d6_rows),
+        "exp_d6_shards": len(d6_manifest_files),
         "real_hw_gold_v32_v4_rows": len(gold_rows),
+        "real_hw_pseudo_v4_t4_rows": len(t4_rows),
+        "real_hw_gold_v2_full_rows": len(gold_v2_rows),
         "eval_overlap_count": 0,
         "layer3_spans_lm15": dict(l3_spans),
         "domain_layer_mask_counts": {f"{d}:lm{lm}": c for (d, lm), c in sorted(lm_by_dom.items())},
@@ -331,7 +551,7 @@ def main() -> int:
                 path_in_repo=HF_OUT_TAR,
                 repo_id=args.repo_id,
                 repo_type="dataset",
-                commit_message=f"iter19: upload iter19_manifest.tar.gz ({len(merged)} rows; full_lm15={lm_by_dom[('multi_renderer_printed', 15)]}, D4={len(d4_rows)}, D5={len(d5_rows)}, gold_v32_v4={len(gold_rows)})",
+                commit_message=f"iter19 Stage-2: upload iter19_manifest.tar.gz ({len(merged)} rows; lm15={total_lm15}, lm14={total_lm14}, rr={len(rr_rows)}, D6={len(d6_rows)}, gold_v32_v4={len(gold_rows)}, t4={len(t4_rows)}, gold_v2_full={len(gold_v2_rows)})",
             )
             api.upload_file(
                 path_or_fileobj=str(jsonl_path),
