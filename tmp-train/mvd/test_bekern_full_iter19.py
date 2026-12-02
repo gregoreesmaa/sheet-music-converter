@@ -424,7 +424,7 @@ def test_recipe_iter19_dry_parse_all_platforms(platform: str, stage: str):
     assert ns.max_mem_tokens == 6144
     assert ns.use_sys_y_aux is True
     assert ns.sys_y_loss_weight == pytest.approx(0.25)
-    assert ns.stratified_preset == "v6_hw85"
+    assert ns.stratified_preset == "v7_hw85_full"
     assert ns.steps == (2000 if stage == "stage1" else 16000)
     # Build real UniOMRv2Config from parsed CLI args and verify 746-vocab + aniso1x2.
     cfg = t._build_cfg_from_args(ns)
@@ -433,3 +433,258 @@ def test_recipe_iter19_dry_parse_all_platforms(platform: str, stage: str):
     assert cfg.aniso_patch_merger is True
     assert cfg.max_mem_tokens == 6144
     assert cfg.use_sys_y_aux is True
+
+
+# ---------------------------------------------------------------------------
+# (g) Multi-system <schema:*> dedup in FullPageDataset & relative manifest paths
+# ---------------------------------------------------------------------------
+
+def test_fullpage_dataset_multisystem_strips_duplicate_schema_tokens(tmp_path: Path):
+    """Per-system s00..s02 files each starting with <schema:full> must join with ONE <schema:full> at pos 0."""
+    from PIL import Image
+    import uni_omr
+
+    img_path = tmp_path / "page_00.png"
+    Image.new("RGB", (64, 64), color=(255, 255, 255)).save(img_path)
+
+    s00 = tmp_path / "page_00_s00.txt"
+    s01 = tmp_path / "page_00_s01.txt"
+    s02 = tmp_path / "page_00_s02.txt"
+    s00.write_text(
+        "<schema:full> clef-G-2 key+0 time-4-4 quarter C 4 quarter D 4 quarter E 4 quarter F 4 bar "
+        "<harm> @0 Cmaj7 </text_span>\n",
+        encoding="utf-8",
+    )
+    s01.write_text(
+        "<schema:full> clef-G-2 key+0 time-4-4 quarter G 4 quarter A 4 quarter B 4 quarter C 5 bar\n",
+        encoding="utf-8",
+    )
+    s02.write_text(
+        "<schema:full> clef-G-2 key+0 time-4-4 half C 5 half G 4 bar "
+        "<tempo> @0 Allegro </text_span>\n",
+        encoding="utf-8",
+    )
+
+    ds = uni_omr.UniFullPageDataset(
+        pairs=[(img_path, [s00, s01, s02], "printed", "full")],
+        fullpage_max_dim=64,
+        max_seq_len=512,
+        augment=False,
+        bekern_full=True,
+    )
+    item = ds[0]
+    assert item["layer_mask"] == bekern_full.SCHEMA_LAYER_BITS["full"]
+
+    seq_ids = item["seq"].tolist()
+    assert seq_ids[0] == bekern_full.BOS_ID
+    assert seq_ids[-1] == bekern_full.EOS_ID
+    body_ids = seq_ids[1:-1]
+    body_toks = [bekern_full.FULL_ID_TO_TOKEN[tid] for tid in body_ids]
+
+    assert body_toks[0] == "<schema:full>"
+    schema_occurrences = [tok for tok in body_toks if tok.startswith("<schema:")]
+    assert schema_occurrences == ["<schema:full>"], f"Duplicate schema tokens leaked: {schema_occurrences}"
+    assert body_toks.count("<sys>") == 2
+
+    # Must pass BekernFullGrammarState(strict=False) with 0 errors.
+    st = bekern_full.BekernFullGrammarState(strict=False)
+    for tid in body_ids:
+        allowed = E._allowed_ids_for_state(st, bekern_full.FULL_VOCAB_SIZE)
+        assert tid in allowed, (
+            f"Token {bekern_full.FULL_ID_TO_TOKEN[tid]!r} (id={tid}) rejected by BekernFullGrammarState"
+        )
+        st = E._advance_grammar_state(st, tid, strict=False, vocab_size=bekern_full.FULL_VOCAB_SIZE)
+        assert not st.broken
+
+    # Backward compatibility: legacy v2a (no prefix), v1 (no prefix), and <schema:v2> alias.
+    v2_s00 = tmp_path / "v2_s00.txt"
+    v2_s01 = tmp_path / "v2_s01.txt"
+    v2_s00.write_text("<schema:v2> clef-G-2 quarter C 4 bar\n", encoding="utf-8")
+    v2_s01.write_text("<schema:v2> clef-G-2 quarter D 4 bar\n", encoding="utf-8")
+    v1_s00 = tmp_path / "v1_s00.txt"
+    v1_s00.write_text("clef-G-2 quarter E 4 bar\n", encoding="utf-8")
+    ds_compat = uni_omr.UniFullPageDataset(
+        pairs=[
+            (img_path, [v2_s00, v2_s01], "printed", "v2a"),
+            (img_path, [v1_s00], "real_hw", "v1"),
+        ],
+        fullpage_max_dim=64,
+        max_seq_len=512,
+        augment=False,
+        bekern_full=True,
+    )
+    item_v2 = ds_compat[0]
+    toks_v2 = [bekern_full.FULL_ID_TO_TOKEN[tid] for tid in item_v2["seq"].tolist()[1:-1]]
+    assert toks_v2[0] == "<schema:v2a>"
+    assert [tok for tok in toks_v2 if tok.startswith("<schema:")] == ["<schema:v2a>"]
+    assert item_v2["layer_mask"] == bekern_full.SCHEMA_LAYER_BITS["v2a"]
+
+    item_v1 = ds_compat[1]
+    toks_v1 = [bekern_full.FULL_ID_TO_TOKEN[tid] for tid in item_v1["seq"].tolist()[1:-1]]
+    assert toks_v1[0] == "<schema:v1>"
+    assert item_v1["layer_mask"] == bekern_full.SCHEMA_LAYER_BITS["v1"]
+
+
+def test_load_fullpage_manifest_rows_resolves_relative_paths_from_any_cwd(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """Relative image/bekerns paths in manifest JSONL must resolve against manifest_path.parent from any CWD."""
+    import json
+    from PIL import Image
+
+    bundle = tmp_path / "bundle"
+    (bundle / "imgs").mkdir(parents=True)
+    (bundle / "beks").mkdir(parents=True)
+    other_cwd = tmp_path / "elsewhere"
+    other_cwd.mkdir()
+
+    img_file = bundle / "imgs" / "p0.png"
+    Image.new("RGB", (32, 32), color=(255, 255, 255)).save(img_file)
+    b0 = bundle / "beks" / "p0_s00.txt"
+    b1 = bundle / "beks" / "p0_s01.txt"
+    b0.write_text("<schema:full> clef-G-2 quarter C 4 bar\n", encoding="utf-8")
+    b1.write_text("<schema:full> clef-G-2 quarter D 4 bar\n", encoding="utf-8")
+
+    manifest_path = bundle / "manifest.jsonl"
+    manifest_rows = [
+        {
+            "image": "imgs/p0.png",
+            "bekerns": ["beks/p0_s00.txt", "beks/p0_s01.txt"],
+            "domain": "printed",
+            "bekern_version": "full",
+            "layer_mask": 15,
+        },
+        {
+            # Missing second bekern file -> must be dropped cleanly.
+            "image": "imgs/p0.png",
+            "bekerns": ["beks/p0_s00.txt", "beks/missing_s01.txt"],
+            "domain": "printed",
+            "bekern_version": "full",
+        },
+        {
+            # Absolute paths must still work unchanged.
+            "image": str(img_file.resolve()),
+            "bekerns": [str(b0.resolve())],
+            "domain": "printed",
+            "bekern_version": "v2a",
+        },
+    ]
+    manifest_path.write_text(
+        "\n".join(json.dumps(r) for r in manifest_rows) + "\n",
+        encoding="utf-8",
+    )
+
+    monkeypatch.chdir(other_cwd)
+    loaded = t.load_fullpage_manifest_rows(manifest_path)
+    assert len(loaded) == 2
+
+    img0, beks0, dom0, ver0, mask0 = loaded[0]
+    assert img0 == img_file.resolve() and img0.is_file()
+    assert beks0 == [b0.resolve(), b1.resolve()]
+    assert all(p.is_file() for p in beks0)
+    assert (dom0, ver0, mask0) == ("printed", "full", 15)
+
+    img2, beks2, dom2, ver2 = loaded[1]
+    assert img2 == img_file.resolve()
+    assert beks2 == [b0.resolve()]
+    assert (dom2, ver2) == ("printed", "v2a")
+
+
+# ---------------------------------------------------------------------------
+# (h) neg_control empty target under bekern_full=True & v7_hw85_full preset
+# ---------------------------------------------------------------------------
+
+def test_neg_control_bekern_full_empty_seq_and_zero_sys_targets(tmp_path: Path):
+    """neg_control (bekerns: []) under bekern_full=True must emit [BOS, EOS], text_spans=[], sys_count=0, sys_y=-1."""
+    import json
+    from PIL import Image
+    import uni_omr
+
+    img_file = tmp_path / "neg_control_blank.png"
+    Image.new("RGB", (64, 64), color=(255, 255, 255)).save(img_file)
+
+    manifest_path = tmp_path / "neg_manifest.jsonl"
+    row = {
+        "image": img_file.name,
+        "bekerns": [],
+        "domain": "neg_control",
+        "bekern_version": "full",
+        "layer_mask": 15,
+    }
+    manifest_path.write_text(json.dumps(row) + "\n", encoding="utf-8")
+
+    loaded = t.load_fullpage_manifest_rows(manifest_path)
+    assert len(loaded) == 1
+    assert loaded[0] == (img_file.resolve(), [], "neg_control", "full", 15)
+
+    # Direct encoder check on empty string.
+    enc_empty = bekern_full.encode_bekern_full_sequence("", add_bos_eos=True)
+    assert enc_empty["music_ids"] == [bekern_full.BOS_ID, bekern_full.EOS_ID]
+    assert enc_empty["text_spans"] == []
+
+    # End-to-end UniFullPageDataset(bekern_full=True) check.
+    ds = uni_omr.UniFullPageDataset(
+        pairs=loaded,
+        fullpage_max_dim=64,
+        max_seq_len=512,
+        augment=False,
+        bekern_full=True,
+    )
+    item = ds[0]
+    assert item["seq"].tolist() == [bekern_full.BOS_ID, bekern_full.EOS_ID]
+    assert item["text_byte_in"].tolist() == []
+    assert item["text_byte_tgt"].tolist() == []
+    assert item["domain"] == "neg_control"
+    assert item["layer_mask"] == 15
+
+    # Verify train_uni_v2 sys_count_target == 0.0 and build_sys_y_targets == -1.0.
+    seq = item["seq"].unsqueeze(0)  # (1, 2): [[BOS_ID, EOS_ID]]
+    tgt_out = seq[:, 1:]  # (1, 1): [[EOS_ID]]
+    has_content = ((tgt_out != bekern_full.PAD_ID) & (tgt_out != bekern_full.EOS_ID)).any(dim=1).to(torch.float32)
+    sys_count_target = has_content * ((seq == bekern_full.SYS_ID).sum(dim=1).to(torch.float32) + 1.0)
+    assert sys_count_target.item() == 0.0
+
+    sys_y_target = t.build_sys_y_targets(
+        tgt_out,
+        sys_token_id=bekern_full.SYS_ID,
+        pad_token_id=bekern_full.PAD_ID,
+        eos_token_id=bekern_full.EOS_ID,
+    )
+    assert sys_y_target.shape == (1, 1)
+    assert sys_y_target.item() == -1.0
+
+
+def test_v7_hw85_full_preset_weights_and_zero_legacy_printed_stability():
+    """v7_hw85_full folds legacy_printed into multi_renderer_printed with zero renormalization drift."""
+    w = t.STRATIFIED_FULLPAGE_WEIGHTS_V7_HW85_FULL
+    assert sum(w.values()) == pytest.approx(1.0, abs=1e-9)
+    assert w["legacy_printed"] == pytest.approx(0.0, abs=1e-9)
+    assert w["real_hw_pseudo"] == pytest.approx(0.0, abs=1e-9)
+    assert (w["multi_renderer_printed"] + w["rare_printed"]) == pytest.approx(0.145, abs=1e-9)
+    assert w["multi_renderer_printed"] == pytest.approx(0.120, abs=1e-9)
+    assert w["rare_printed"] == pytest.approx(0.025, abs=1e-9)
+    assert (w["real_hw_archival"] + w["real_hw_stitched"] + w["synth_hw"]) == pytest.approx(0.850, abs=1e-9)
+    assert w["neg_control"] == pytest.approx(0.005, abs=1e-9)
+
+    # With 0 legacy_printed rows, ArchivalStratifiedFullPageSampler must keep exact 14.5% PR / 85.0% HW / 0.5% NC.
+    dummy_pairs = [
+        ("D:/tmp/real_hw_archival/p0.jpg", [], "real_hw"),
+        ("D:/tmp/real_hw_stitched_1s2s/p1.jpg", [], "real_hw"),
+        ("D:/tmp/hwsim_v098/p2.jpg", [], "synth_hw"),
+        ("D:/tmp/verovio/p4.jpg", [], "verovio"),
+        ("D:/tmp/rare/p5.jpg", [], "lilypond"),
+        ("D:/tmp/neg_control/p6.jpg", [], "neg_control"),
+    ]
+    sampler = t.ArchivalStratifiedFullPageSampler(dummy_pairs, preset="v7_hw85_full")
+    b_counts = sampler.bucket_counts()
+    assert b_counts.get("legacy_printed", 0) == 0
+
+    aw = sampler.active_weights
+    assert sum(aw.values()) == pytest.approx(1.0, abs=1e-9)
+    pr_w = aw["multi_renderer_printed"] + aw["rare_printed"]
+    hw_w = aw["real_hw_archival"] + aw["real_hw_stitched"] + aw["synth_hw"]
+    nc_w = aw["neg_control"]
+    assert pr_w == pytest.approx(0.145, abs=1e-9)
+    assert hw_w == pytest.approx(0.850, abs=1e-9)
+    assert nc_w == pytest.approx(0.005, abs=1e-9)
+    assert (aw["rare_printed"] / pr_w) == pytest.approx(0.025 / 0.145, abs=1e-9)

@@ -3468,6 +3468,21 @@ STRATIFIED_FULLPAGE_WEIGHTS_V6_HW85: Dict[str, float] = {
     "neg_control": 0.005,
 }
 
+# Iter 19 bekern-full HW-dominant (85% HW / 14.5% Printed / 0.5% Neg; legacy_printed folded into multi_renderer_printed):
+# 30.0% clean Real HW (14% archival + 16% stitched) + 55.0% Synth HW = 85.0% HW;
+# 14.5% Printed (12.0% multi_renderer_printed + 2.5% rare_printed -> 17.2% rare share, zero weight collapse when legacy_printed is empty);
+# 0.5% neg_control.
+STRATIFIED_FULLPAGE_WEIGHTS_V7_HW85_FULL: Dict[str, float] = {
+    "real_hw_archival": 0.140,
+    "real_hw_pseudo": 0.000,
+    "real_hw_stitched": 0.160,
+    "synth_hw": 0.550,
+    "legacy_printed": 0.000,
+    "multi_renderer_printed": 0.120,
+    "rare_printed": 0.025,
+    "neg_control": 0.005,
+}
+
 _STITCHED_HW_MARKERS: Tuple[str, ...] = (
     "1s2s",
     "stitched",
@@ -3540,6 +3555,8 @@ class ArchivalStratifiedFullPageSampler(StratifiedFullPageSampler):
         preset_norm = str(preset or "v2").strip().lower()
         if weights is not None:
             raw_weights = dict(weights)
+        elif preset_norm == "v7_hw85_full":
+            raw_weights = dict(STRATIFIED_FULLPAGE_WEIGHTS_V7_HW85_FULL)
         elif preset_norm == "v6_hw85":
             raw_weights = dict(STRATIFIED_FULLPAGE_WEIGHTS_V6_HW85)
         elif preset_norm == "v5_iter16b_24k":
@@ -3553,7 +3570,7 @@ class ArchivalStratifiedFullPageSampler(StratifiedFullPageSampler):
         else:
             raw_weights = dict(STRATIFIED_FULLPAGE_WEIGHTS_V2)
         support_v3 = (
-            preset_norm in ("v3", "v4_hw70", "v5_iter16_24k", "v5_iter16b_24k", "v6_hw85")
+            preset_norm in ("v3", "v4_hw70", "v5_iter16_24k", "v5_iter16b_24k", "v6_hw85", "v7_hw85_full")
             or "real_hw_pseudo" in raw_weights
             or "neg_control" in raw_weights
         )
@@ -3739,6 +3756,38 @@ def _check_startup_eval_leakage(fp_pairs: Sequence[Tuple[Any, ...]]) -> None:
     )
 
 
+def load_fullpage_manifest_rows(manifest_path: Path) -> List[Tuple[Any, ...]]:
+    """Load full-page manifest JSONL rows, resolving relative paths against ``manifest_path.parent``."""
+    mp = Path(manifest_path)
+    if not mp.is_file():
+        return []
+    base_dir = mp.resolve().parent
+    rows: List[Tuple[Any, ...]] = []
+    for raw_line in mp.read_text(encoding="utf-8").splitlines():
+        raw_line = raw_line.strip()
+        if not raw_line:
+            continue
+        rec = json.loads(raw_line)
+        img_p = Path(rec["image"])
+        if not img_p.is_absolute():
+            img_p = base_dir / img_p
+        beks: List[Path] = []
+        for b in rec.get("bekerns", []):
+            bp = Path(b)
+            if not bp.is_absolute():
+                bp = base_dir / bp
+            beks.append(bp)
+        domain = str(rec.get("domain", "")).strip().lower()
+        bekern_version = str(rec.get("bekern_version", "v2a")).strip().lower()
+        has_valid_beks = bool(beks) and all(b.is_file() for b in beks)
+        if img_p.is_file() and (has_valid_beks or (not beks and _is_neg_control_row(img_p, domain))):
+            if rec.get("layer_mask") is not None:
+                rows.append((img_p, beks, domain, bekern_version, int(rec["layer_mask"])))
+            else:
+                rows.append((img_p, beks, domain, bekern_version))
+    return rows
+
+
 def _build_datasets_and_iters(
     args: argparse.Namespace,
     cfg: UniOMRv2Config,
@@ -3782,22 +3831,7 @@ def _build_datasets_and_iters(
         if args.fullpage_dirs:
             fp_pairs.extend(discover_fullpage_pairs(args.fullpage_dirs))
         if args.fullpage_manifest:
-            mp = Path(args.fullpage_manifest)
-            if mp.is_file():
-                for raw_line in mp.read_text(encoding="utf-8").splitlines():
-                    raw_line = raw_line.strip()
-                    if not raw_line:
-                        continue
-                    rec = json.loads(raw_line)
-                    img_p = Path(rec["image"])
-                    beks = [Path(b) for b in rec.get("bekerns", [])]
-                    domain = str(rec.get("domain", "")).strip().lower()
-                    bekern_version = str(rec.get("bekern_version", "v2a")).strip().lower()
-                    if img_p.is_file() and (beks or _is_neg_control_row(img_p, domain)):
-                        if rec.get("layer_mask") is not None:
-                            fp_pairs.append((img_p, beks, domain, bekern_version, int(rec["layer_mask"])))
-                        else:
-                            fp_pairs.append((img_p, beks, domain, bekern_version))
+            fp_pairs.extend(load_fullpage_manifest_rows(Path(args.fullpage_manifest)))
         max_sys_cap = int(getattr(args, "max_systems_per_page", 16))
         if fp_pairs and max_sys_cap > 0:
             fp_pairs, n_dropped_sys = filter_fullpage_pairs_by_systems(
@@ -4010,7 +4044,7 @@ def _build_datasets_and_iters(
             if strat_preset is None:
                 strat_preset = "v2" if bool(getattr(args, "split_archival_hw", False)) else "v1"
             strat_preset = str(strat_preset).strip().lower()
-            if strat_preset in ("v2", "v3", "v4_hw70", "v5_iter16_24k", "v5_iter16b_24k", "v6_hw85"):
+            if strat_preset in ("v2", "v3", "v4_hw70", "v5_iter16_24k", "v5_iter16b_24k", "v6_hw85", "v7_hw85_full"):
                 fp_strat_sampler: Optional[StratifiedFullPageSampler] = ArchivalStratifiedFullPageSampler(
                     fp_tr, preset=strat_preset
                 )
@@ -5770,9 +5804,9 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--stratified-fullpage", action="store_true", default=True)
     p.add_argument(
         "--stratified-preset",
-        choices=["v1", "v2", "v3", "v4_hw70", "v5_iter16_24k", "v5_iter16b_24k", "v6_hw85"],
+        choices=["v1", "v2", "v3", "v4_hw70", "v5_iter16_24k", "v5_iter16b_24k", "v6_hw85", "v7_hw85_full"],
         default=None,
-        help="Stratified full-page weight preset: v1 (5-bucket), v2 (6-bucket archival), v3 (8-bucket w/ real_hw_pseudo & neg_control), v4_hw70 (30/70 HW-heavy promoted in i15-09), v5_iter16_24k (60/39.5/0.5 HW/Printed/Neg), v5_iter16b_24k (65/34.5/0.5 HW/Printed/Neg for Iter 16b), v6_hw85 (85/14.5/0.5 HW-dominant for Iter 18)",
+        help="Stratified full-page weight preset: v1 (5-bucket), v2 (6-bucket archival), v3 (8-bucket w/ real_hw_pseudo & neg_control), v4_hw70 (30/70 HW-heavy promoted in i15-09), v5_iter16_24k (60/39.5/0.5 HW/Printed/Neg), v5_iter16b_24k (65/34.5/0.5 HW/Printed/Neg for Iter 16b), v6_hw85 (85/14.5/0.5 HW-dominant for Iter 18), v7_hw85_full (85/14.5/0.5 HW-dominant for Iter 19 bekern-full, legacy_printed folded into multi_renderer_printed)",
     )
     p.add_argument(
         "--split-archival-hw",

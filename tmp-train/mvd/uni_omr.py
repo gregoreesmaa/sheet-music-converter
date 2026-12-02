@@ -4681,18 +4681,34 @@ class UniFullPageDataset(Dataset):
             cached_seq = self._seq_cache.get(sample_idx)
             cached_extra = self._bf_extra_cache.get(sample_idx)
             if cached_seq is None or cached_extra is None:
+                _schema_prefixes = frozenset(
+                    ("<schema:v1>", "<schema:v2>", "<schema:v2a>", "<schema:full>")
+                )
                 raw_parts: List[str] = []
+                detected_schema_tok: Optional[str] = None
                 for b_path in bekern_paths:
                     p_txt = Path(b_path).read_text(encoding="utf-8").strip()
+                    if not p_txt:
+                        continue
+                    # Strip any leading <schema:*> token from every per-system file so
+                    # multi-system pages (s00..sK) never emit duplicate <schema:*> after <sys>.
+                    while True:
+                        split_p = p_txt.split(None, 1)
+                        if not split_p or split_p[0] not in _schema_prefixes:
+                            break
+                        if detected_schema_tok is None and not raw_parts:
+                            detected_schema_tok = (
+                                "<schema:v2a>" if split_p[0] == "<schema:v2>" else split_p[0]
+                            )
+                        p_txt = split_p[1].strip() if len(split_p) > 1 else ""
                     if p_txt:
                         raw_parts.append(p_txt)
                 full_text = f" {SYS_TOKEN} ".join(raw_parts)
-                first_tok = full_text.split(None, 1)[0] if full_text else ""
 
                 if row_layer_mask is not None:
                     layer_mask = int(row_layer_mask) & 0b1111
-                elif first_tok in _bf.SCHEMA_TOKEN_TO_BITS:
-                    layer_mask = int(_bf.SCHEMA_TOKEN_TO_BITS[first_tok])
+                elif detected_schema_tok in _bf.SCHEMA_TOKEN_TO_BITS:
+                    layer_mask = int(_bf.SCHEMA_TOKEN_TO_BITS[detected_schema_tok])
                 elif bekern_version == "v1":
                     layer_mask = int(_bf.SCHEMA_LAYER_BITS["v1"])
                 elif bekern_version in ("full", "bekern-full"):
@@ -4700,16 +4716,18 @@ class UniFullPageDataset(Dataset):
                 else:
                     layer_mask = int(_bf.SCHEMA_LAYER_BITS["v2a"])
 
-                if first_tok not in _bf.SCHEMA_TOKEN_TO_BITS:
-                    if bekern_version == "v1" or layer_mask == _bf.SCHEMA_LAYER_BITS["v1"]:
+                if not raw_parts:
+                    text_to_enc = ""
+                else:
+                    if detected_schema_tok in _bf.SCHEMA_TOKEN_TO_BITS:
+                        schema_tok = detected_schema_tok
+                    elif bekern_version == "v1" or layer_mask == _bf.SCHEMA_LAYER_BITS["v1"]:
                         schema_tok = "<schema:v1>"
                     elif bekern_version in ("full", "bekern-full") or layer_mask == _bf.SCHEMA_LAYER_BITS["full"]:
                         schema_tok = "<schema:full>"
                     else:
                         schema_tok = "<schema:v2a>"
                     text_to_enc = f"{schema_tok} {full_text}".strip()
-                else:
-                    text_to_enc = full_text
 
                 enc = _bf.encode_bekern_full_sequence(text_to_enc, add_bos_eos=True)
                 ids = _cap_token_ids(enc["music_ids"], self.max_seq_len)
@@ -6394,16 +6412,34 @@ def run_train(args: argparse.Namespace, cfg: UniOMRConfig) -> Dict[str, Any]:
             if args.fullpage_manifest:
                 mp = Path(args.fullpage_manifest)
                 if mp.is_file():
+                    base_dir = mp.resolve().parent
+                    _neg_markers = ("neg_control", "neg-control", "negative_control")
                     for raw_line in mp.read_text(encoding="utf-8").splitlines():
                         raw_line = raw_line.strip()
                         if not raw_line:
                             continue
                         rec = json.loads(raw_line)
                         img_p = Path(rec["image"])
-                        beks = [Path(b) for b in rec.get("bekerns", [])]
+                        if not img_p.is_absolute():
+                            img_p = base_dir / img_p
+                        beks: List[Path] = []
+                        for b in rec.get("bekerns", []):
+                            bp = Path(b)
+                            if not bp.is_absolute():
+                                bp = base_dir / bp
+                            beks.append(bp)
                         domain = str(rec.get("domain", "")).strip().lower()
-                        if img_p.is_file() and beks:
-                            fp_pairs.append((img_p, beks, domain))
+                        bekern_version = str(rec.get("bekern_version", "v2a")).strip().lower()
+                        p_str = str(img_p).replace("\\", "/").lower()
+                        is_neg = domain in _neg_markers or any(
+                            tok in p_str or tok in domain for tok in _neg_markers
+                        )
+                        has_valid_beks = bool(beks) and all(b.is_file() for b in beks)
+                        if img_p.is_file() and (has_valid_beks or (not beks and is_neg)):
+                            if rec.get("layer_mask") is not None:
+                                fp_pairs.append((img_p, beks, domain, bekern_version, int(rec["layer_mask"])))
+                            else:
+                                fp_pairs.append((img_p, beks, domain, bekern_version))
             max_sys_cap = int(getattr(args, "max_systems_per_page", 16))
             if fp_pairs and max_sys_cap > 0:
                 fp_pairs, n_dropped_sys = filter_fullpage_pairs_by_systems(
