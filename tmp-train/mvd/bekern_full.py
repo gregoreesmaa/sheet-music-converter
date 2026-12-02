@@ -1014,6 +1014,72 @@ class BekernFullGrammarState:
         """Open hairpin channels on the current staff (``music_state.staves_in_bar``)."""
         return self.open_hairpins_by_staff.get(self.music_state.staves_in_bar, set())
 
+    @property
+    def broken(self) -> bool:
+        return bool(self.music_state.broken)
+
+    @broken.setter
+    def broken(self, val: bool) -> None:
+        self.music_state.broken = bool(val)
+
+    @property
+    def recent(self) -> List[str]:
+        return self.music_state.recent
+
+    @property
+    def header_open(self) -> bool:
+        return bool(self.music_state.header_open)
+
+    @property
+    def vocab_map(self) -> Dict[str, int]:
+        return self.music_state.vocab_map
+
+    @property
+    def vcurs(self) -> List[float]:
+        return self.music_state.vcurs
+
+    @property
+    def seg(self) -> int:
+        return int(self.music_state.seg)
+
+    @property
+    def opened(self) -> Set[int]:
+        return self.music_state.opened
+
+    @property
+    def tsig(self) -> Optional[float]:
+        return self.music_state.tsig
+
+    def _pending_value(self) -> float:
+        return float(self.music_state._pending_value())
+
+    def has_open_tuplet(self) -> bool:
+        return bool(self.music_state.has_open_tuplet() or (self.tup_mode is not None))
+
+    def cycle_forbidden(self, **kwargs: Any) -> Optional[str]:
+        """Delegate tight-cycle & n=2..4 bar per-staff loop breaking to ``music_state``."""
+        if (
+            self.in_text_span
+            or self.transpose_args_left > 0
+            or self.multirest_state == 1
+            or self.tup_mode is not None
+        ):
+            return None
+        return self.music_state.cycle_forbidden(**kwargs)
+
+    def reset_system(self) -> None:
+        """Advance to a new system on ``<sys>`` while preserving cross-system loop & spanner state."""
+        self.music_state.reset_system()
+        self.in_text_span = False
+        self.active_text_tag = None
+        self.text_span_tokens = 0
+        self.transpose_args_left = 0
+        self.multirest_state = 0
+        self.tup_mode = None
+        self.tup_a_str = ""
+        self.tup_second_tok = ""
+        self.tup_n_str = ""
+
     def copy(self) -> "BekernFullGrammarState":
         c = BekernFullGrammarState.__new__(BekernFullGrammarState)
         c.music_state = self.music_state.copy()

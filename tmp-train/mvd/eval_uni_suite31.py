@@ -113,13 +113,34 @@ def _vocab_spec(
     return spec
 
 
+def _is_bekern_full_vocab(vocab_size: Optional[int]) -> bool:
+    return vocab_size is not None and int(vocab_size) == bekern_full.FULL_VOCAB_SIZE
+
+
+def _make_grammar_state(
+    vocab_size: int,
+    strict: bool = False,
+    vocab_map: Optional[Dict[str, int]] = None,
+) -> Any:
+    """Instantiate ``BekernFullGrammarState`` for 746-vocab models, else ``PrefixState``."""
+    if _is_bekern_full_vocab(vocab_size):
+        return bekern_full.BekernFullGrammarState(strict=strict)
+    return grammar.PrefixState(strict=strict, vocab_map=vocab_map)
+
+
 def decode_uni_compat(
     ids: Sequence[int],
     vocab_size: Optional[int] = None,
     skip_special: bool = True,
+    text_spans: Optional[Sequence[Any]] = None,
 ) -> List[str]:
     """Decode UniOMR token IDs using ``vocab_size``'s special-ID layout."""
     vsz = int(vocab_size) if vocab_size is not None else uni_omr.VOCAB_SIZE
+    if vsz == bekern_full.FULL_VOCAB_SIZE:
+        seq_str = bekern_full.decode_bekern_full_sequence(
+            ids, text_spans=text_spans, skip_special=skip_special
+        )
+        return seq_str.split() if seq_str else []
     pad_id, bos_id, eos_id, _, _, id_to_tok = _vocab_spec(vsz)
     out: List[str] = []
     for idx in ids:
@@ -134,15 +155,25 @@ def decode_uni_compat(
     return out
 
 
-def trim_truncated_tokens(toks: Sequence[str]) -> List[str]:
+def trim_truncated_tokens(
+    toks: Sequence[str],
+    vocab_size: Optional[int] = None,
+) -> List[str]:
     """Trim trailing incomplete note/chord/rest/voice tokens on max_len truncation.
 
-    Walks ``toks`` with ``grammar.PrefixState(strict=False)`` (resetting on
-    ``<sys>``) and cuts back to the last complete bar or completed event
-    boundary so ``bekern-decode`` does not crash on partial trailing tokens
+    Walks ``toks`` with ``BekernFullGrammarState(strict=False)`` (for 746-vocab /
+    ``<schema:*>`` / Layer 3 spans) or ``grammar.PrefixState(strict=False)``
+    (resetting on ``<sys>``) and cuts back to the last complete bar or completed
+    event boundary so ``bekern-decode`` does not crash on partial trailing tokens
     (e.g. ``quarter C`` -> ``missing step in measure 0``).
     """
-    st = grammar.PrefixState(strict=False)
+    use_full = _is_bekern_full_vocab(vocab_size) or any(
+        t in bekern_full.SCHEMA_TOKENS
+        or t in bekern_full.TEXT_SPAN_OPEN_TOKENS
+        or t == bekern_full.TEXT_SPAN_CLOSE_TOKEN
+        for t in toks
+    )
+    st: Any = bekern_full.BekernFullGrammarState(strict=False) if use_full else grammar.PrefixState(strict=False)
     last_complete = 0
     for i, tok in enumerate(toks):
         if tok == uni_omr.SYS_TOKEN:
@@ -155,12 +186,14 @@ def trim_truncated_tokens(toks: Sequence[str]) -> List[str]:
         _, eos_ok = st.allowed()
         if not eos_ok:
             continue
+        ms = st.music_state if use_full else st
         if (
             tok in grammar.BAR_LIKES
             or tok == grammar.BAR_REST
             or tok == grammar.TIE_STOP
             or tok == grammar.TUPLET_STOP
-            or st.mode in ("pitch-tail", "tiestart", "rest-tail")
+            or tok == bekern_full.TEXT_SPAN_CLOSE_TOKEN
+            or ms.mode in ("pitch-tail", "tiestart", "rest-tail")
         ):
             last_complete = i + 1
     if last_complete > 0:
@@ -168,11 +201,11 @@ def trim_truncated_tokens(toks: Sequence[str]) -> List[str]:
     return []
 
 
-def _allowed_ids_for_state(state: grammar.PrefixState, vocab_size: int) -> List[int]:
+def _allowed_ids_for_state(state: Any, vocab_size: int) -> List[int]:
     """Return legal token IDs for ``state`` in the UniOMR vocabulary.
 
-    Allows ``sys_id`` and ``eos_id`` whenever ``PrefixState`` permits
-    end-of-system (``eos_ok`` or immediately after a barline). To avoid
+    Allows ``sys_id`` and ``eos_id`` whenever ``PrefixState`` / ``BekernFullGrammarState``
+    permits end-of-system (``eos_ok`` or immediately after a barline). To avoid
     degenerate empty systems, ``sys_id`` is only offered once at least
     one token has been emitted in the current system.
     """
@@ -197,8 +230,9 @@ def _allowed_ids_for_state(state: grammar.PrefixState, vocab_size: int) -> List[
             allow_ids.discard(cyc_id)
 
     after_bar = bool(state.recent) and (state.recent[-1] in grammar.BAR_LIKES)
+    is_full_state = isinstance(state, bekern_full.BekernFullGrammarState)
     can_end_sys = (
-        bool(eos_ok or after_bar)
+        bool(eos_ok or (after_bar and (not is_full_state or state.can_emit_eos())))
         and (not state.has_open_tuplet())
         and (not state.in_text_span)
     )
@@ -956,8 +990,17 @@ def generate_constrained(
         else None
     )
     finished = [False] * B
-    states = [grammar.PrefixState(strict=strict, vocab_map=tok_to_id) for _ in range(B)]
+    states = [_make_grammar_state(vocab_size, strict=strict, vocab_map=tok_to_id) for _ in range(B)]
     out_tokens: List[torch.Tensor] = [cur_ids]
+    can_decode_text = (
+        _is_bekern_full_vocab(vocab_size)
+        and bool(getattr(model.cfg, "bekern_full", False))
+        and getattr(model, "tok_emb_text", None) is not None
+        and getattr(model, "lm_head_text", None) is not None
+        and hasattr(model, "_decode_utf8_text_span")
+    )
+    text_spans_per_batch: List[List[List[int]]] = [[] for _ in range(B)]
+    pending_close = [False] * B
 
     for _ in range(max_len):
         dec_kwargs: Dict[str, Any] = dict(
@@ -975,20 +1018,24 @@ def generate_constrained(
             if finished[b]:
                 next_ids.append(pad_id)
                 continue
-            row_l = (
-                _apply_decode_guard_logits(
-                    step_logits[b],
-                    guards[b],
-                    eos_id=eos_id,
-                    rest_ids=rest_ids,
-                    bar_rest_id=bar_rest_id,
-                    sys_id=sys_id,
-                    staff_id=staff_id,
+            if can_decode_text and pending_close[b]:
+                tok_id = bekern_full.TEXT_SPAN_CLOSE_TOKEN_ID
+                pending_close[b] = False
+            else:
+                row_l = (
+                    _apply_decode_guard_logits(
+                        step_logits[b],
+                        guards[b],
+                        eos_id=eos_id,
+                        rest_ids=rest_ids,
+                        bar_rest_id=bar_rest_id,
+                        sys_id=sys_id,
+                        staff_id=staff_id,
+                    )
+                    if guards is not None
+                    else step_logits[b]
                 )
-                if guards is not None
-                else step_logits[b]
-            )
-            tok_id = _select_constrained_token(row_l, states[b])
+                tok_id = _select_constrained_token(row_l, states[b])
             next_ids.append(tok_id)
             if tok_id == eos_id:
                 finished[b] = True
@@ -998,6 +1045,19 @@ def generate_constrained(
                 )
                 if guards is not None:
                     guards[b].update(id_to_tok.get(tok_id))
+                if can_decode_text and tok_id in bekern_full.TEXT_SPAN_OPEN_TOKEN_IDS:
+                    mem_b = model._slice_mem_batch(mem, b)
+                    coord_b = coord_feat[b : b + 1] if coord_feat is not None else None
+                    past_kvs_b = model._slice_past_kvs_batch(past_kvs, b)
+                    span_bytes = model._decode_utf8_text_span(
+                        mem_b,
+                        coord_b,
+                        max_len=128,
+                        past_kvs_b=past_kvs_b,
+                        open_tok_id=int(tok_id),
+                    )
+                    text_spans_per_batch[b].append(span_bytes)
+                    pending_close[b] = True
 
         next_tok = torch.tensor(next_ids, dtype=torch.long, device=device)
         out_tokens.append(next_tok.unsqueeze(1))
@@ -1006,6 +1066,8 @@ def generate_constrained(
         cur_ids = next_tok.unsqueeze(1)
 
     seq = torch.cat(out_tokens, dim=1)
+    if can_decode_text:
+        router_info["text_spans"] = text_spans_per_batch[0] if B == 1 else text_spans_per_batch
     if return_info:
         return seq, router_info
     return seq
@@ -1116,7 +1178,7 @@ def generate_conf_gated_ilms(
     vocab_size = int(model.cfg.vocab_size)
     _, bos_id, eos_id, _, tok_to_id, id_to_tok = _vocab_spec(vocab_size)
     state = (
-        grammar.PrefixState(strict=strict_grammar, vocab_map=tok_to_id)
+        _make_grammar_state(vocab_size, strict=strict_grammar, vocab_map=tok_to_id)
         if use_grammar
         else None
     )
@@ -1435,8 +1497,18 @@ def generate_mtp_spec(
         return (bos, stats) if return_stats else bos
 
     finished = [False] * B
+    is_bekern_full = _is_bekern_full_vocab(vocab_size)
+    can_decode_text = (
+        is_bekern_full
+        and bool(getattr(model.cfg, "bekern_full", False))
+        and getattr(model, "tok_emb_text", None) is not None
+        and getattr(model, "lm_head_text", None) is not None
+        and hasattr(model, "_decode_utf8_text_span")
+    )
+    text_spans_per_batch: List[List[List[int]]] = [[] for _ in range(B)]
+    pending_close = [False] * B
     states = (
-        [grammar.PrefixState(strict=strict_grammar, vocab_map=tok_to_id) for _ in range(B)]
+        [_make_grammar_state(vocab_size, strict=strict_grammar, vocab_map=tok_to_id) for _ in range(B)]
         if (use_grammar or use_measure_beam)
         else None
     )
@@ -1457,6 +1529,32 @@ def generate_mtp_spec(
     )
 
     def _pick_step(step_logits: torch.Tensor) -> torch.Tensor:
+        if can_decode_text and any(pending_close):
+            forced: List[int] = []
+            for b in range(B):
+                if finished[b]:
+                    forced.append(pad_id)
+                elif pending_close[b]:
+                    forced.append(bekern_full.TEXT_SPAN_CLOSE_TOKEN_ID)
+                else:
+                    row_l = (
+                        _apply_decode_guard_logits(
+                            step_logits[b],
+                            guards[b],
+                            eos_id=eos_id,
+                            rest_ids=rest_ids,
+                            bar_rest_id=bar_rest_id,
+                            sys_id=sys_id,
+                            staff_id=staff_id,
+                        )
+                        if guards is not None
+                        else step_logits[b]
+                    )
+                    if use_grammar and states is not None:
+                        forced.append(_select_constrained_token(row_l, states[b]))
+                    else:
+                        forced.append(int(torch.argmax(row_l).item()))
+            return torch.tensor(forced, dtype=torch.long, device=device)
         if not use_grammar:
             if guards is None:
                 tok = step_logits.argmax(dim=-1)
@@ -1554,13 +1652,44 @@ def generate_mtp_spec(
                 )
         return trigger_repair
 
+    def _maybe_decode_text_spans(tok: torch.Tensor, cur_kv: Any) -> None:
+        if not can_decode_text:
+            return
+        for b in range(B):
+            if finished[b]:
+                continue
+            tid = int(tok[b].item())
+            if pending_close[b] and tid == bekern_full.TEXT_SPAN_CLOSE_TOKEN_ID:
+                pending_close[b] = False
+            elif tid in bekern_full.TEXT_SPAN_OPEN_TOKEN_IDS:
+                mem_b = model._slice_mem_batch(mem, b)
+                coord_b = coord_feat[b : b + 1] if coord_feat is not None else None
+                past_kvs_b = model._slice_past_kvs_batch(cur_kv, b)
+                span_bytes = model._decode_utf8_text_span(
+                    mem_b,
+                    coord_b,
+                    max_len=128,
+                    past_kvs_b=past_kvs_b,
+                    open_tok_id=tid,
+                )
+                text_spans_per_batch[b].append(span_bytes)
+                pending_close[b] = True
+
     def _extract_drafts(mtp_logits_list: List[torch.Tensor], pos_idx: int) -> List[torch.Tensor]:
+        if is_bekern_full and any(pending_close):
+            return []
         drafts_out: List[torch.Tensor] = []
         for m_logits in mtp_logits_list:
             d = m_logits[:, pos_idx, :].argmax(dim=-1)
             for b in range(B):
                 if finished[b]:
                     d[b] = pad_id
+            # Mitigation #6: stop MTP-4 speculative drafting at any music<->text mode-switch token.
+            if is_bekern_full and any(
+                (not finished[b]) and bekern_full.is_mode_switch_token(int(d[b].item()))
+                for b in range(B)
+            ):
+                break
             drafts_out.append(d)
         return drafts_out
 
@@ -1587,8 +1716,13 @@ def generate_mtp_spec(
 
     cur_tok = _pick_step(logits0[:, -1, :])
     _commit_token(cur_tok)
+    _maybe_decode_text_spans(cur_tok, past_kvs)
     gen_len = 1
-    drafts = _extract_drafts(mtp0, -1) if n_mtp > 0 else []
+    _cur_is_msw = is_bekern_full and any(
+        (not finished[b]) and bekern_full.is_mode_switch_token(int(cur_tok[b].item()))
+        for b in range(B)
+    )
+    drafts = _extract_drafts(mtp0, -1) if (n_mtp > 0 and not _cur_is_msw) else []
 
     draft_proposed = 0
     draft_accepted = 0
@@ -1715,8 +1849,13 @@ def generate_mtp_spec(
                     _apply_measure_repair(new_past_kvs)
                 else:
                     cur_tok = target_j
-                    drafts = _extract_drafts(v_mtp, j) if n_mtp > 0 else []
                     past_kvs = _truncate_past_kvs(new_past_kvs, past_len + 1 + n_acc)
+                    _maybe_decode_text_spans(cur_tok, past_kvs)
+                    _is_msw = is_bekern_full and any(
+                        (not finished[b]) and bekern_full.is_mode_switch_token(int(cur_tok[b].item()))
+                        for b in range(B)
+                    )
+                    drafts = _extract_drafts(v_mtp, j) if (n_mtp > 0 and not _is_msw) else []
                 mismatched = True
                 break
 
@@ -1729,11 +1868,18 @@ def generate_mtp_spec(
                 _apply_measure_repair(new_past_kvs)
             else:
                 cur_tok = bonus_tok
-                drafts = _extract_drafts(v_mtp, m) if n_mtp > 0 else []
                 past_kvs = new_past_kvs
+                _maybe_decode_text_spans(cur_tok, past_kvs)
+                _is_msw = is_bekern_full and any(
+                    (not finished[b]) and bekern_full.is_mode_switch_token(int(cur_tok[b].item()))
+                    for b in range(B)
+                )
+                drafts = _extract_drafts(v_mtp, m) if (n_mtp > 0 and not _is_msw) else []
 
     elapsed = max(1e-6, time.perf_counter() - t0)
     seq = torch.cat(out_tokens, dim=1)
+    if can_decode_text:
+        router_info["text_spans"] = text_spans_per_batch[0] if B == 1 else text_spans_per_batch
     # Count non-PAD generated tokens (excluding BOS).
     total_gen_toks = int((seq[:, 1:] != pad_id).sum().item())
 
@@ -1919,7 +2065,7 @@ def generate_beam(
 
         # Active beam tuples: (tokens, raw_score, grammar_state, guard_state)
         init_state = (
-            grammar.PrefixState(strict=strict_grammar, vocab_map=tok_to_id)
+            _make_grammar_state(vocab_size, strict=strict_grammar, vocab_map=tok_to_id)
             if use_grammar
             else None
         )
@@ -2327,6 +2473,25 @@ def load_uni_checkpoint(
                 filtered_cfg["aniso_patch_merger"] = True
         if aniso_patch_merger:
             filtered_cfg["aniso_patch_merger"] = True
+        # Auto-detect bekern-full (746-vocab + Layer 3 UTF-8 text head) from config or tok_emb shape.
+        _tok_w = sd.get("tok_emb.weight")
+        _sd_vocab = int(_tok_w.shape[0]) if isinstance(_tok_w, torch.Tensor) and _tok_w.ndim == 2 else 0
+        if (
+            bool(filtered_cfg.get("bekern_full", False))
+            or int(filtered_cfg.get("vocab_size", 0) or 0) == bekern_full.FULL_VOCAB_SIZE
+            or _sd_vocab == bekern_full.FULL_VOCAB_SIZE
+        ):
+            filtered_cfg["bekern_full"] = True
+            filtered_cfg["vocab_size"] = bekern_full.FULL_VOCAB_SIZE
+            filtered_cfg.setdefault("pad_id", bekern_full.PAD_ID)
+            filtered_cfg.setdefault("bos_id", bekern_full.BOS_ID)
+            filtered_cfg.setdefault("eos_id", bekern_full.EOS_ID)
+            filtered_cfg.setdefault("sys_id", bekern_full.SYS_ID)
+            filtered_cfg.setdefault("music_vocab_end", bekern_full.MUSIC_VOCAB_END)
+            filtered_cfg.setdefault("text_vocab_size", bekern_full.TEXT_VOCAB_SIZE)
+            filtered_cfg.setdefault("text_aux_vocab_size", bekern_full.TEXT_VOCAB_SIZE)
+            if "lm_head_text.weight" in sd or "tok_emb_text.weight" in sd:
+                filtered_cfg["use_text_aux_head"] = True
         cfg: Any = uni_omr_v2.UniOMRv2Config(**filtered_cfg)
         model: Any = uni_omr_v2.UniOMRv2Net(cfg)
         arch_name = "uni_omr_v2"
@@ -2509,7 +2674,13 @@ def compute_fsa_beat_metrics(
     Matches the proven ``ov-36``/``ov-36b`` ``fsa_beat_score`` formula, augmented with
     explicit degenerate-loop detection (``has_loop``).
     """
-    st = grammar.PrefixState(strict=False)
+    use_full = any(
+        t in bekern_full.SCHEMA_TOKENS
+        or t in bekern_full.TEXT_SPAN_OPEN_TOKENS
+        or t == bekern_full.TEXT_SPAN_CLOSE_TOKEN
+        for t in hyp_page_toks
+    )
+    st: Any = bekern_full.BekernFullGrammarState(strict=False) if use_full else grammar.PrefixState(strict=False)
     n_bars = 0
     n_both_ok = 0
     meter_errs: List[float] = []
@@ -2860,6 +3031,8 @@ def _decode_single_view(
     if aux_out is not None and isinstance(router_info_out, dict):
         if router_info_out.get("sys_count_pred") is not None:
             aux_out["sys_count_pred"] = float(router_info_out["sys_count_pred"])
+        if router_info_out.get("text_spans") is not None:
+            aux_out["text_spans"] = router_info_out["text_spans"]
     if device.type == "cuda":
         torch.cuda.synchronize()
     elapsed = max(1e-6, time.perf_counter() - t0)
@@ -3158,11 +3331,16 @@ def evaluate_suite31(args: argparse.Namespace) -> Dict[str, Any]:
                         pre_meta["ttt_elapsed_secs"] = ttt_page_stats["elapsed_secs"]
                     seq_ids = seq[0].detach().cpu().tolist()
                     pred_raw_toks = decode_uni_compat(
-                        seq_ids, vocab_size=int(cfg.vocab_size), skip_special=True
+                        seq_ids,
+                        vocab_size=int(cfg.vocab_size),
+                        skip_special=True,
+                        text_spans=decode_aux_out.get("text_spans"),
                     )
                     page_hit_eos = eos_id in seq_ids[1:]
                     if not page_hit_eos:
-                        pred_raw_toks = trim_truncated_tokens(pred_raw_toks)
+                        pred_raw_toks = trim_truncated_tokens(
+                            pred_raw_toks, vocab_size=int(cfg.vocab_size)
+                        )
                     if bool(getattr(args, "all_rest_gate", False)):
                         pred_raw_toks, _ = _dflags.filter_all_rest_systems(pred_raw_toks)
                     hyp_page_toks, n_sys = stitch_uni_tokens(pred_raw_toks)
@@ -3170,9 +3348,12 @@ def evaluate_suite31(args: argparse.Namespace) -> Dict[str, Any]:
                     hyp_txt = workdir / f"uni-{slug}-{domain}-hyp-bekern.txt"
                     hyp_txt.write_text(" ".join(hyp_page_toks) + "\n", encoding="utf-8")
                     hyp_notes = workdir / f"uni-{slug}-{domain}-hyp-notes.json"
-                    p_dec = esg.run_cli([
+                    _dec_cmd = [
                         esg.ASER, "bekern-decode", "--input", str(hyp_txt), "--out", str(hyp_notes),
-                    ])
+                    ]
+                    if _is_bekern_full_vocab(int(cfg.vocab_size)) or bool(getattr(cfg, "bekern_full", False)):
+                        _dec_cmd.append("--lenient")
+                    p_dec = esg.run_cli(_dec_cmd)
                     bekern_decode_ok = (p_dec.returncode == 0) and hyp_notes.exists()
                     dec_rc = int(p_dec.returncode)
                 else:
@@ -3205,10 +3386,15 @@ def evaluate_suite31(args: argparse.Namespace) -> Dict[str, Any]:
                         v_seq_ids = v_seq[0].detach().cpu().tolist()
                         v_hit_eos = eos_id in v_seq_ids[1:]
                         v_pred_raw = decode_uni_compat(
-                            v_seq_ids, vocab_size=int(cfg.vocab_size), skip_special=True
+                            v_seq_ids,
+                            vocab_size=int(cfg.vocab_size),
+                            skip_special=True,
+                            text_spans=v_aux_out.get("text_spans"),
                         )
                         if not v_hit_eos:
-                            v_pred_raw = trim_truncated_tokens(v_pred_raw)
+                            v_pred_raw = trim_truncated_tokens(
+                                v_pred_raw, vocab_size=int(cfg.vocab_size)
+                            )
                         if bool(getattr(args, "all_rest_gate", False)):
                             v_pred_raw, _ = _dflags.filter_all_rest_systems(v_pred_raw)
                         v_hyp_page_toks, v_n_sys = stitch_uni_tokens(v_pred_raw)
@@ -3216,9 +3402,12 @@ def evaluate_suite31(args: argparse.Namespace) -> Dict[str, Any]:
                         v_hyp_txt = workdir / f"uni-{slug}-{domain}-s{scale_dim}-hyp-bekern.txt"
                         v_hyp_txt.write_text(" ".join(v_hyp_page_toks) + "\n", encoding="utf-8")
                         v_hyp_notes = workdir / f"uni-{slug}-{domain}-s{scale_dim}-hyp-notes.json"
-                        v_dec = esg.run_cli([
+                        _v_dec_cmd = [
                             esg.ASER, "bekern-decode", "--input", str(v_hyp_txt), "--out", str(v_hyp_notes),
-                        ])
+                        ]
+                        if _is_bekern_full_vocab(int(cfg.vocab_size)) or bool(getattr(cfg, "bekern_full", False)):
+                            _v_dec_cmd.append("--lenient")
+                        v_dec = esg.run_cli(_v_dec_cmd)
                         v_bekern_ok = (v_dec.returncode == 0) and v_hyp_notes.exists()
                         v_fsa = compute_fsa_beat_metrics(
                             v_hyp_page_toks, hit_eos=v_hit_eos, bekern_decode_ok=v_bekern_ok

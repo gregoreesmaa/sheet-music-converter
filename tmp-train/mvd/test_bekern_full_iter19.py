@@ -1,0 +1,435 @@
+"""CPU-only unit tests for Iter 19 bekern-full (746-vocab + Layer 3) plumbing.
+
+Covers:
+  (a) 265 -> 746 zero-shock warm-start transfer parity (exact 0.0 bit-match on old 265 logits & MTP heads).
+  (b) Stage-1 frozen slice guard (bit-exact [:265] invariance under AdamW weight decay) & Stage-2 unfreeze.
+  (c) HARD P0 Layer-3 Non-Poisoning Invariant: legacy v2/v1/strip batches produce EXACT 0.0 gradient
+      on all Layer-3 LM-head/MTP-head logits, text_mode_gate, lm_head_text, and tok_emb_text.
+  (d) grammar.py + BekernFullGrammarState 746-vocab FSA + n=2..4 bar per-staff loop breaker
+      across <sys> and Layer-3 text spans (lyrics/harmony/tempo/dir) + trim_truncated_tokens.
+  (e) eval_uni_suite31.py & eval_uni_northstar_infer.py vocab auto-detection, constrained/MTP decode,
+      and MusicXML export emitting <lyric>, <words>, <harmony> via assembly-serialize --lenient.
+  (f) recipe_iter19() stage1/stage2 dry-parse on colab_a100, colab_h100, colab_l4, and local.
+"""
+from __future__ import annotations
+
+import os
+import sys
+from pathlib import Path
+
+os.environ.setdefault("CUDA_VISIBLE_DEVICES", "")
+HERE = Path(__file__).resolve().parent
+if str(HERE) not in sys.path:
+    sys.path.insert(0, str(HERE))
+
+import pytest  # noqa: E402
+import torch  # noqa: E402
+
+import bekern_full  # noqa: E402
+import dual_verifier as dv  # noqa: E402
+import eval_uni_northstar_infer as ns_infer  # noqa: E402
+import eval_uni_suite31 as E  # noqa: E402
+import iter_recipe as rec  # noqa: E402
+import train_uni_v2 as t  # noqa: E402
+import uni_omr_v2 as v2  # noqa: E402
+
+
+def _tiny_iter18_kwargs() -> dict:
+    return dict(
+        d_model=64,
+        n_heads=4,
+        n_kv_heads=2,
+        n_axial_layers=0,
+        n_global_layers=2,
+        n_dec_layers=2,
+        ffn_mult=2.0,
+        dec_ffn_mult=2.0,
+        axial_ffn_mult=2.0,
+        backbone_channels=(16, 32, 48, 64),
+        backbone_blocks=(1, 1, 1, 1),
+        backbone_expand=2.0,
+        router_hidden=32,
+        max_mem_tokens=256,
+        mtp_k=4,
+        aniso_patch_merger=True,
+        use_yoco_cla=True,
+        yoco_cross_banks=(0, 1),
+        yoco_cross_kv_heads=4,
+        yoco_self_kv_heads=2,
+        use_resformer_v_res=True,
+        use_diff_cross_attn=True,
+        use_coordkey_ca=True,
+        mode_gate_layers=1,
+        mode_gate_rank=8,
+        use_chained_mtp=True,
+        use_quantvla_head_temp=True,
+        use_bd3_repair_head=True,
+        bd3_d_rep=32,
+        bd3_n_heads=2,
+        bd3_d_ff=64,
+        bd3_n_layers=1,
+        dropout=0.0,
+        tok_dropout=0.0,
+        mixstyle_prob=0.0,
+    )
+
+
+def _make_tiny_746_cfg(**extra) -> v2.UniOMRv2Config:
+    kw = _tiny_iter18_kwargs()
+    kw.update(
+        bekern_full=True,
+        vocab_size=bekern_full.FULL_VOCAB_SIZE,
+        pad_id=bekern_full.PAD_ID,
+        bos_id=bekern_full.BOS_ID,
+        eos_id=bekern_full.EOS_ID,
+        sys_id=bekern_full.SYS_ID,
+        music_vocab_end=bekern_full.MUSIC_VOCAB_END,
+        use_text_aux_head=True,
+        text_vocab_size=bekern_full.TEXT_VOCAB_SIZE,
+        text_aux_vocab_size=bekern_full.TEXT_VOCAB_SIZE,
+    )
+    kw.update(extra)
+    return v2.UniOMRv2Config(**kw)
+
+
+# ---------------------------------------------------------------------------
+# (a) 265 -> 746 warm-start transfer parity
+# ---------------------------------------------------------------------------
+
+def test_warm_start_265_to_746_exact_music_logit_parity(tmp_path: Path):
+    torch.manual_seed(19)
+    cfg265 = v2.UniOMRv2Config(**_tiny_iter18_kwargs(), vocab_size=265, bekern_full=False)
+    m265 = v2.UniOMRv2Net(cfg265).eval()
+
+    ckpt_path = tmp_path / "iter18_s2_v265.pt"
+    torch.save({"arch": "uni_omr_v2", "step": 16000, "cfg": {"vocab_size": 265}, "model": m265.state_dict()}, ckpt_path)
+
+    m746 = v2.UniOMRv2Net(_make_tiny_746_cfg()).eval()
+    info = t.load_v2_checkpoint(m746, ckpt_path, encoder_only=False)
+    assert info["old_vocab_size"] == 265
+    assert info["new_vocab_size"] == 746
+    assert "tok_emb.weight" in info["vocab_expanded"]
+    assert "lm_head.weight" in info["vocab_expanded"]
+    assert info["shape_skipped"] == []
+
+    img = torch.randn(1, 3, 64, 64)
+    toks = torch.tensor([[bekern_full.BOS_ID, 5, 12, 34, 88, bekern_full.SYS_ID, 15]], dtype=torch.long)
+    with torch.no_grad():
+        mem265, _, r265 = m265.encode_image(img)
+        l265, mtp265, _ = m265.decode_tokens(toks, memory=mem265, return_mtp=True, coord_feat=r265.get("coord_feat"))
+        mem746, _, r746 = m746.encode_image(img)
+        l746, mtp746, _ = m746.decode_tokens(toks, memory=mem746, return_mtp=True, coord_feat=r746.get("coord_feat"))
+
+    assert (l265 - l746[:, :, :265]).abs().max().item() == 0.0
+    assert len(mtp265) == len(mtp746) == 3
+    for a, b in zip(mtp265, mtp746):
+        assert (a - b[:, :, :265]).abs().max().item() == 0.0
+
+
+# ---------------------------------------------------------------------------
+# (b) Stage-1 frozen slice guard & Stage-2 unfreeze
+# ---------------------------------------------------------------------------
+
+def test_bekern_full_stage1_frozen_slices_and_stage2_unfreeze():
+    torch.manual_seed(7)
+    model = v2.UniOMRv2Net(_make_tiny_746_cfg()).train()
+
+    st1 = v2.set_bekern_full_stage(model, 1)
+    assert st1["stage"] == 1
+    assert st1["frozen_params"] > 0
+    assert st1["trainable_params"] > 0
+    assert st1["n_hooks"] >= 2
+
+    # Backbone & decoder blocks must be frozen; new vocab / text_mode_gate / text head trainable.
+    for name, p in model.named_parameters():
+        if name.startswith("backbone.") or name.startswith("encoder.global_layers."):
+            assert not p.requires_grad, f"{name} should be frozen in stage 1"
+        if name.startswith(("text_mode_gate.", "lm_head_text.", "tok_emb_text.")):
+            assert p.requires_grad, f"{name} should be trainable in stage 1"
+
+    tok_old_snap = model.tok_emb.weight[:265].detach().clone()
+    lm_old_snap = model.lm_head.weight[:265].detach().clone()
+    tok_new_snap = model.tok_emb.weight[265:].detach().clone()
+    lm_new_snap = model.lm_head.weight[265:].detach().clone()
+
+    opt = torch.optim.AdamW([p for p in model.parameters() if p.requires_grad], lr=1e-2, weight_decay=0.1)
+    img = torch.randn(1, 3, 64, 64)
+    # Include a <schema:full> sequence with a Layer-3 open/close span so new slices get gradients.
+    seq_ids = [
+        bekern_full.BOS_ID,
+        bekern_full.FULL_TOKEN_TO_ID["<schema:full>"],
+        bekern_full.FULL_TOKEN_TO_ID["clef-G-2"],
+        bekern_full.FULL_TOKEN_TO_ID["quarter"],
+        bekern_full.FULL_TOKEN_TO_ID["C"],
+        bekern_full.FULL_TOKEN_TO_ID["4"],
+        bekern_full.FULL_TOKEN_TO_ID["bar"],
+        bekern_full.FULL_TOKEN_TO_ID["<harm>"],
+        bekern_full.FULL_TOKEN_TO_ID["</text_span>"],
+        bekern_full.EOS_ID,
+    ]
+    seq = torch.tensor([seq_ids], dtype=torch.long)
+    out = model(img, seq[:, :-1], return_mtp=True, return_aux=True, targets=seq[:, 1:])
+    losses = model.compute_loss(
+        out,
+        seq[:, 1:],
+        layer_masks=torch.tensor([bekern_full.SCHEMA_LAYER_BITS["full"]], dtype=torch.long),
+        label_smoothing=0.05,
+        bd3_repair_weight=0.25,
+    )
+    opt.zero_grad()
+    losses["loss"].backward()
+    assert model.tok_emb.weight.grad[:265].abs().max().item() == 0.0
+    assert model.lm_head.weight.grad[:265].abs().max().item() == 0.0
+    assert model.lm_head.weight.grad[265:].abs().max().item() > 0.0
+    assert model.text_mode_gate.weight.grad.abs().max().item() > 0.0
+
+    opt.step()
+    restored = v2.restore_bekern_full_stage1_frozen_slices(model)
+    assert restored >= 2
+    # Legacy [:265] slices must be bit-exact invariant even under AdamW weight decay.
+    assert (model.tok_emb.weight[:265] - tok_old_snap).abs().max().item() == 0.0
+    assert (model.lm_head.weight[:265] - lm_old_snap).abs().max().item() == 0.0
+    # New [265:] slices must have updated.
+    assert (model.lm_head.weight[265:] - lm_new_snap).abs().max().item() > 0.0
+    assert (model.tok_emb.weight[265:] - tok_new_snap).abs().max().item() > 0.0
+
+    # Stage 2: full unfreeze, all hooks cleared.
+    st2 = v2.set_bekern_full_stage(model, 2)
+    assert st2["stage"] == 2
+    assert st2["frozen_params"] == 0
+    assert st2["n_hooks"] == 0
+    assert all(p.requires_grad for p in model.parameters())
+
+
+# ---------------------------------------------------------------------------
+# (c) HARD P0 Layer-3 Non-Poisoning Invariant
+# ---------------------------------------------------------------------------
+
+@pytest.mark.parametrize("pass_explicit_mask", [True, False])
+@pytest.mark.parametrize("label_smoothing", [0.0, 0.05])
+def test_legacy_v2_rows_produce_zero_layer3_suppression_grad(
+    pass_explicit_mask: bool,
+    label_smoothing: float,
+):
+    """Legacy v2/v1/strip batches MUST produce EXACT 0.0 gradient on all Layer-3 params/logits."""
+    torch.manual_seed(42)
+    model = v2.UniOMRv2Net(_make_tiny_746_cfg()).train()
+    img = torch.randn(2, 3, 64, 64)
+    # Pure legacy v2 tokens (0..264) — simulating iter16b / EXP-D2..D5 / real_hw / hw_strips.
+    seq_ids = [
+        bekern_full.BOS_ID,
+        bekern_full.FULL_TOKEN_TO_ID["clef-G-2"],
+        bekern_full.FULL_TOKEN_TO_ID["key+0"],
+        bekern_full.FULL_TOKEN_TO_ID["time-4-4"],
+        bekern_full.FULL_TOKEN_TO_ID["quarter"],
+        bekern_full.FULL_TOKEN_TO_ID["C"],
+        bekern_full.FULL_TOKEN_TO_ID["4"],
+        bekern_full.FULL_TOKEN_TO_ID["bar"],
+        bekern_full.EOS_ID,
+    ]
+    seq = torch.tensor([seq_ids, seq_ids], dtype=torch.long)
+
+    out = model(img, seq[:, :-1], return_mtp=True, return_aux=True, targets=seq[:, 1:])
+    # Retain gradients on main & MTP logits to verify per-logit Layer-3 gradient directly.
+    out["logits"].retain_grad()
+    for ml in out["mtp_logits"]:
+        ml.retain_grad()
+
+    lm_arg = (
+        torch.tensor(
+            [bekern_full.SCHEMA_LAYER_BITS["v2a"], bekern_full.SCHEMA_LAYER_BITS["v1"]],
+            dtype=torch.long,
+        )
+        if pass_explicit_mask
+        else None
+    )
+    losses = model.compute_loss(
+        out,
+        seq[:, 1:],
+        layer_masks=lm_arg,
+        label_smoothing=label_smoothing,
+        mtp_loss_weight=0.30,
+        bd3_repair_weight=0.25,
+        bd3_n_views=1,
+    )
+    model.zero_grad(set_to_none=True)
+    losses["loss"].backward()
+
+    l3_start = bekern_full.MUSIC_VOCAB_END  # 471 (all Layer 3 tokens: 471..745)
+    assert l3_start == 471
+    # 1. Exact 0.0 gradient on all Layer-3 LM-head rows & main logits.
+    assert out["logits"].grad[:, :, l3_start:].abs().max().item() == 0.0
+    assert model.lm_head.weight.grad[l3_start:].abs().max().item() == 0.0
+    # 2. Exact 0.0 gradient on all Layer-3 MTP-head logits.
+    for idx, ml in enumerate(out["mtp_logits"]):
+        assert ml.grad[:, :, l3_start:].abs().max().item() == 0.0, f"MTP head {idx} leaked L3 grad!"
+    # 3. Exact 0.0 gradient on text_mode_gate (weight & bias).
+    assert model.text_mode_gate is not None
+    if model.text_mode_gate.weight.grad is not None:
+        assert model.text_mode_gate.weight.grad.abs().max().item() == 0.0
+    if model.text_mode_gate.bias.grad is not None:
+        assert model.text_mode_gate.bias.grad.abs().max().item() == 0.0
+    # 4. Exact 0.0 gradient on Layer-3 UTF-8 text head & text embeddings.
+    if model.lm_head_text is not None and model.lm_head_text.weight.grad is not None:
+        assert model.lm_head_text.weight.grad.abs().max().item() == 0.0
+    if model.tok_emb_text is not None and model.tok_emb_text.weight.grad is not None:
+        assert model.tok_emb_text.weight.grad.abs().max().item() == 0.0
+    # 5. Sanity: active Layer-1 music rows DO receive non-zero gradient!
+    assert model.lm_head.weight.grad[:261].abs().max().item() > 0.0
+
+
+# ---------------------------------------------------------------------------
+# (d) grammar.py + BekernFullGrammarState 746-vocab FSA + n=2..4 bar loop breaker
+# ---------------------------------------------------------------------------
+
+def test_bekern_full_grammar_fsa_text_spans_and_multibar_loop_breaker():
+    st = E._make_grammar_state(bekern_full.FULL_VOCAB_SIZE, strict=False)
+    assert isinstance(st, bekern_full.BekernFullGrammarState)
+
+    # 1. Walk a bekern-full sequence with <schema:full>, lyrics, harmony, tempo, and <sys>.
+    seq = [
+        "<schema:full>",
+        "clef-G-2", "key+0", "time-4-4",
+        "quarter", "C", "4", "quarter", "D", "4", "quarter", "E", "4", "quarter", "F", "4", "bar",
+        "<sys_lyr>", "v=1", "@0", "lyr-beg", "@1", "lyr-end", "</text_span>",
+        "<harm>", "@0", "</text_span>",
+        "<tempo>", "@0", "</text_span>",
+    ]
+    for tok in seq:
+        allowed = E._allowed_ids_for_state(st, bekern_full.FULL_VOCAB_SIZE)
+        tid = bekern_full.FULL_TOKEN_TO_ID[tok]
+        assert tid in allowed, f"token {tok!r} (id={tid}) wrongly blocked by 746-vocab FSA"
+        st = E._advance_grammar_state(st, tid, strict=False, vocab_size=bekern_full.FULL_VOCAB_SIZE)
+        assert not st.broken
+
+    # Inside a text span, <eos> and <sys> must be blocked; after </text_span>, both are legal.
+    st_open = st.copy()
+    st_open = E._advance_grammar_state(
+        st_open, bekern_full.FULL_TOKEN_TO_ID["<dir>"], strict=False, vocab_size=bekern_full.FULL_VOCAB_SIZE
+    )
+    allowed_in_span = E._allowed_ids_for_state(st_open, bekern_full.FULL_VOCAB_SIZE)
+    assert bekern_full.EOS_ID not in allowed_in_span
+    assert bekern_full.SYS_ID not in allowed_in_span
+    assert bekern_full.TEXT_SPAN_CLOSE_TOKEN_ID in allowed_in_span
+
+    # 2. Verify n=2 bar per-staff loop breaker across <sys> + Layer-3 text spans!
+    st2 = E._make_grammar_state(bekern_full.FULL_VOCAB_SIZE, strict=False)
+    bar_a = ["quarter", "C", "4", "quarter", "D", "4", "bar"]
+    bar_b = ["quarter", "E", "4", "quarter", "F", "4", "bar"]
+    prefix = (
+        ["<schema:full>", "clef-G-2", "key+0", "time-4-4"]
+        + bar_a + bar_b
+        + ["<harm>", "@0", "</text_span>", "<sys>", "clef-G-2", "key+0", "time-4-4"]
+        + bar_a + bar_b
+        + ["quarter", "C"]  # 3rd repeat of pat[0] = bar_a -> next token '4' must be forbidden!
+    )
+    for tok in prefix:
+        tid = bekern_full.FULL_TOKEN_TO_ID[tok]
+        st2 = E._advance_grammar_state(st2, tid, strict=False, vocab_size=bekern_full.FULL_VOCAB_SIZE)
+        assert not st2.broken
+    assert st2.cycle_forbidden() == "4"
+    allowed_after_loop = E._allowed_ids_for_state(st2, bekern_full.FULL_VOCAB_SIZE)
+    assert bekern_full.FULL_TOKEN_TO_ID["4"] not in allowed_after_loop
+
+    # 3. Verify trim_truncated_tokens preserves <schema:full> + complete bars + text spans.
+    trunc = seq + ["quarter", "G"]  # incomplete trailing note
+    trimmed = E.trim_truncated_tokens(trunc, vocab_size=bekern_full.FULL_VOCAB_SIZE)
+    assert trimmed == seq
+
+
+# ---------------------------------------------------------------------------
+# (e) eval_uni_suite31 & eval_uni_northstar_infer auto-detection & MusicXML
+# ---------------------------------------------------------------------------
+
+def test_eval_auto_detects_746_vocab_and_exports_layer3_musicxml(tmp_path: Path):
+    torch.manual_seed(11)
+    cfg = _make_tiny_746_cfg()
+    model = v2.UniOMRv2Net(cfg).eval()
+
+    # Save checkpoint WITHOUT explicit bekern_full flag in cfg to prove auto-detection from vocab_size/tok_emb.
+    ckpt_path = tmp_path / "tiny_746.pt"
+    raw_cfg = {k: getattr(cfg, k) for k in ("d_model", "n_heads", "n_kv_heads", "n_axial_layers",
+                                            "n_global_layers", "n_dec_layers", "ffn_mult", "dec_ffn_mult",
+                                            "axial_ffn_mult", "backbone_channels", "backbone_blocks",
+                                            "backbone_expand", "router_hidden", "max_mem_tokens", "mtp_k",
+                                            "aniso_patch_merger", "use_yoco_cla", "yoco_cross_banks",
+                                            "yoco_cross_kv_heads", "yoco_self_kv_heads", "use_resformer_v_res",
+                                            "use_diff_cross_attn", "use_coordkey_ca", "mode_gate_layers",
+                                            "mode_gate_rank", "use_chained_mtp", "use_quantvla_head_temp",
+                                            "use_bd3_repair_head", "bd3_d_rep", "bd3_n_heads", "bd3_d_ff",
+                                            "bd3_n_layers", "vocab_size")}
+    torch.save({"arch": "uni_omr_v2", "step": 2000, "cfg": raw_cfg, "model": model.state_dict()}, ckpt_path)
+
+    loaded_model, loaded_cfg, meta = E.load_uni_checkpoint(ckpt_path, torch.device("cpu"))
+    assert meta["arch"] == "uni_omr_v2"
+    assert loaded_cfg.bekern_full is True
+    assert int(loaded_cfg.vocab_size) == 746
+    pad_id, bos_id, eos_id, sys_id, tok_to_id, _ = E._vocab_spec(int(loaded_cfg.vocab_size))
+    assert (pad_id, bos_id, eos_id, sys_id) == (261, 262, 263, 264)
+    assert "<schema:full>" in tok_to_id and "<sys_lyr>" in tok_to_id
+
+    # Smoke-run generate_constrained + generate_mtp_spec on CPU with 746-vocab FSA.
+    img = torch.randn(1, 3, 64, 64)
+    seq_c, _ = E.generate_constrained(loaded_model, img, max_len=12, strict=False, return_info=True)
+    seq_m, st_m = E.generate_mtp_spec(loaded_model, img, max_len=12, use_grammar=True, return_stats=True)
+    assert seq_c.shape[0] == 1 and seq_m.shape[0] == 1
+    assert isinstance(st_m, dict)
+
+    # Verify MusicXML export via eval_uni_northstar_infer.export_page_musicxml emits Layer-3 XML tags!
+    rust_bin = dv.find_assembly_serialize_bin()
+    if rust_bin is not None and rust_bin.exists():
+        hyp_toks = (
+            "<schema:full> clef-G-2 key-0 time-4-4 quarter C 4 quarter D 4 quarter E 4 quarter F 4 bar "
+            "<sys_lyr> v=1 @0 Hel lyr-beg @1 lo lyr-end </text_span> "
+            "<harm> @0 Cmaj7 </text_span> "
+            "<tempo> @0 Allegro </text_span> "
+            "<dir> @0 espressivo </text_span>"
+        ).split()
+        out_xml = tmp_path / "ns_page.musicxml"
+        tag = ns_infer.export_page_musicxml(hyp_toks, out_xml, rust_avail=True)
+        assert tag == "ok-rust"
+        xml_text = out_xml.read_text(encoding="utf-8")
+        assert "<lyric" in xml_text
+        assert "<harmony" in xml_text
+        assert "<words" in xml_text
+        assert "Allegro" in xml_text and "espressivo" in xml_text
+
+
+# ---------------------------------------------------------------------------
+# (f) recipe_iter19() dry-parse on colab_a100 / colab_h100 / colab_l4 / local
+# ---------------------------------------------------------------------------
+
+@pytest.mark.parametrize("platform", ["colab_a100", "colab_h100", "colab_l4", "local"])
+@pytest.mark.parametrize("stage", ["stage1", "stage2"])
+def test_recipe_iter19_dry_parse_all_platforms(platform: str, stage: str):
+    r = rec.get_recipe("iter19")
+    assert r.tag == "iter19"
+    cmd, _ = rec.build_train_cmd(
+        recipe=r,
+        stage=stage,
+        platform=platform,
+        python_exe="python",
+        train_script="tmp-train/mvd/train_uni_v2.py",
+        out_dir="OUT_ITER19",
+        inputs={
+            "--fullpage-manifest": "D:/tmp/uni_fullpage_iter19.jsonl",
+            "--hw-strip-dirs": "D:/tmp/real-hw-strips-iter7",
+        },
+        init_from="D:/tmp/iter18_s2/step_016000_ema.pt",
+    )
+    ns = t.build_arg_parser().parse_args(cmd[3:])
+    assert ns.bekern_full is True
+    assert ns.bekern_full_stage == (1 if stage == "stage1" else 2)
+    assert ns.aniso_patch_merger is True
+    assert ns.max_mem_tokens == 6144
+    assert ns.use_sys_y_aux is True
+    assert ns.sys_y_loss_weight == pytest.approx(0.25)
+    assert ns.stratified_preset == "v6_hw85"
+    assert ns.steps == (2000 if stage == "stage1" else 16000)
+    # Build real UniOMRv2Config from parsed CLI args and verify 746-vocab + aniso1x2.
+    cfg = t._build_cfg_from_args(ns)
+    assert cfg.bekern_full is True
+    assert cfg.vocab_size == 746
+    assert cfg.aniso_patch_merger is True
+    assert cfg.max_mem_tokens == 6144
+    assert cfg.use_sys_y_aux is True

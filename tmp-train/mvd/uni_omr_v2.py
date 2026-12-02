@@ -4321,6 +4321,35 @@ class UniOMRv2Net(nn.Module):
             else None
         )
         pad_id = self.cfg.resolved_pad_id()
+        # HARD P0 INVARIANT (Layer-3 Non-Poisoning): when bekern_full=True, NEVER fall through to
+        # unmasked CE/MTP/BD3/text_mode_gate on legacy v1/v2a rows. Auto-derive 4-bit layer_masks
+        # defaulting to v2a (0b0110: L3=0, L0=0) unless <schema:full> explicitly enables L3!
+        if bool(getattr(self.cfg, "bekern_full", False)) and layer_masks is None:
+            bsz_lm = int(targets.shape[0])
+            eff_lm = torch.full(
+                (bsz_lm,),
+                bekern_full.SCHEMA_LAYER_BITS["v2a"],
+                device=targets.device,
+                dtype=torch.long,
+            )
+            if is_v1_schema is not None:
+                v1_b = is_v1_schema.to(device=targets.device, dtype=torch.bool)
+                eff_lm = torch.where(
+                    v1_b,
+                    torch.full_like(eff_lm, bekern_full.SCHEMA_LAYER_BITS["v1"]),
+                    eff_lm,
+                )
+            if targets.shape[1] > 0:
+                first_toks = targets[:, 0]
+                for s_tok, s_bits in bekern_full.SCHEMA_TOKEN_TO_BITS.items():
+                    s_tid = bekern_full.FULL_TOKEN_TO_ID[s_tok]
+                    eff_lm = torch.where(
+                        first_toks == s_tid,
+                        torch.full_like(eff_lm, s_bits),
+                        eff_lm,
+                    )
+            layer_masks = eff_lm
+
         if layer_masks is not None:
             ce_loss = bekern_full.masked_layer_cross_entropy(
                 logits, targets, layer_masks, label_smoothing=ls, weight=ce_w

@@ -576,6 +576,7 @@ def bekern_to_musicxml(
     aser_bin: Optional[Path] = None,
     use_fallback: bool = True,
     timeout_s: float = 15.0,
+    lenient: bool = True,
 ) -> Optional[str]:
     """Convert ``bekern`` -> MusicXML via Rust ``assembly-serialize`` with Python fallback."""
     stitched, new_sys_measures = _prepare_bekern_and_breaks(bekern)
@@ -590,17 +591,20 @@ def bekern_to_musicxml(
             out_dir = td_path / "out"
             in_txt.write_text(" ".join(stitched) + "\n", encoding="utf-8")
             try:
+                cmd = [
+                    str(exe),
+                    "bekern2musicxml",
+                    "--input",
+                    str(in_txt),
+                    "--out",
+                    str(out_dir),
+                    "--stem",
+                    "pred",
+                ]
+                if lenient:
+                    cmd.append("--lenient")
                 proc = subprocess.run(
-                    [
-                        str(exe),
-                        "bekern2musicxml",
-                        "--input",
-                        str(in_txt),
-                        "--out",
-                        str(out_dir),
-                        "--stem",
-                        "pred",
-                    ],
+                    cmd,
                     capture_output=True,
                     text=True,
                     timeout=timeout_s,

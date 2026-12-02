@@ -228,6 +228,19 @@ def _build_cfg_from_args(args: argparse.Namespace) -> UniOMRv2Config:
         cfg_overrides["aniso_patch_merger"] = True
         if args.max_mem_tokens is None:
             cfg_overrides["max_mem_tokens"] = 6144
+    if bool(getattr(args, "bekern_full", False)):
+        cfg_overrides.update(
+            bekern_full=True,
+            vocab_size=bekern_full.FULL_VOCAB_SIZE,
+            pad_id=bekern_full.PAD_ID,
+            bos_id=bekern_full.BOS_ID,
+            eos_id=bekern_full.EOS_ID,
+            sys_id=bekern_full.SYS_ID,
+            music_vocab_end=bekern_full.MUSIC_VOCAB_END,
+            use_text_aux_head=True,
+            text_vocab_size=bekern_full.TEXT_VOCAB_SIZE,
+            text_aux_vocab_size=bekern_full.TEXT_VOCAB_SIZE,
+        )
     return build_v2_config(args.preset, **cfg_overrides)
 
 
@@ -2697,7 +2710,17 @@ def forward_and_loss_v2(
                         t_v = int(getattr(teacher_v1.cfg, "vocab_size", out["logits"].shape[-1]))
                         s_v = int(out["logits"].shape[-1])
                         t_vocab_smaller = (t_v < s_v) and (t_v >= 4)
-                        if t_vocab_smaller:
+                        is_bf_student = bool(getattr(model.cfg, "bekern_full", False)) or (s_v == bekern_full.FULL_VOCAB_SIZE)
+                        bf_slice_kd = is_bf_student and t_vocab_smaller and (t_v == bekern_full.LEGACY_VOCAB_SIZE)
+                        if bf_slice_kd:
+                            # bekern-full keeps specials 261..264 in-place: map tokens >= 265 to PAD_ID
+                            # and compute KD strictly on [:265] so Layer-3 logits receive ZERO KD gradient.
+                            t_tgt_in = torch.where(
+                                src_tgt_in >= t_v,
+                                torch.full_like(src_tgt_in, bekern_full.PAD_ID),
+                                src_tgt_in,
+                            )
+                        elif t_vocab_smaller:
                             t_base = t_v - 4
                             s_base = s_v - 4
                             t_pad_id = t_base
@@ -2729,7 +2752,7 @@ def forward_and_loss_v2(
                                 compute_ink_recall=False,
                             )
                         t_logits_inf = t_out["logits"]
-                        if t_vocab_smaller:
+                        if t_vocab_smaller and not bf_slice_kd:
                             t_base = t_v - 4
                             s_base = s_v - 4
                             exp_logits = t_logits_inf.new_full(
@@ -2744,7 +2767,10 @@ def forward_and_loss_v2(
                     # _GeneralizedJSDAutograd consumes teacher_logits inside no_grad without saving it,
                     # so no extra (B, T, V) clone is needed. Use unmasked s_logits_raw when teacher
                     # shares full vocab (prevents +5000 * p_t JSD spike on v1 rows).
-                    s_logits_for_kd = out["logits"] if t_vocab_smaller else s_logits_raw
+                    if bf_slice_kd:
+                        s_logits_for_kd = s_logits_raw[..., :t_v]
+                    else:
+                        s_logits_for_kd = out["logits"] if t_vocab_smaller else s_logits_raw
                     if slice_active:
                         s_logits_kd = s_logits_for_kd.index_select(0, active_idx)
                         tgt_out_kd = tgt_out.index_select(0, active_idx)
@@ -2753,7 +2779,13 @@ def forward_and_loss_v2(
                         s_logits_kd = s_logits_for_kd
                         tgt_out_kd = tgt_out
                         sw_kd = sample_kd_weights
-                    if t_vocab_smaller:
+                    if bf_slice_kd:
+                        tgt_out_kd = torch.where(
+                            tgt_out_kd >= t_v,
+                            torch.full_like(tgt_out_kd, bekern_full.PAD_ID),
+                            tgt_out_kd,
+                        )
+                    elif t_vocab_smaller:
                         # Mask newly appended student-only tokens (t_base..s_base-1) out of teacher KD (branchless, 0 syncs).
                         t_base = t_v - 4
                         s_base = s_v - 4
@@ -5387,11 +5419,17 @@ def build_arg_parser() -> argparse.ArgumentParser:
         default="small_45m",
     )
     p.add_argument(
+        "--bekern-full",
+        action="store_true",
+        default=False,
+        help="Enable bekern-full 746-vocab + Layer 3 UTF-8 text head + 4-bit layer CE masking on any preset",
+    )
+    p.add_argument(
         "--bekern-full-stage",
         type=int,
         choices=[0, 1, 2],
         default=0,
-        help="Iter 16 bekern-full 2-stage freeze/unfreeze: 0=off/standard, 1=freeze core (new tokens+registers+ModeGate+text head only), 2=joint unfreeze",
+        help="Iter 16/19 bekern-full 2-stage freeze/unfreeze: 0=off/standard, 1=freeze core (new tokens+registers+ModeGate+text head only), 2=joint unfreeze",
     )
     p.add_argument("--init-from", type=str, default=None, help="Warm-start full UniOMRv2 weights (strict=False, step resets to 0)")
     p.add_argument(

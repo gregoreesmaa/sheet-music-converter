@@ -139,8 +139,10 @@ def main() -> int:
     torch.backends.cudnn.enabled = False
     device = torch.device("cuda")
     model, cfg, meta = E.load_uni_checkpoint(args.ckpt, device)
+    is_bekern_full = bool(getattr(cfg, "bekern_full", False)) or int(cfg.vocab_size) == 746
     print(
         f"[ns-infer] arch={meta['arch']} step={meta.get('step')} "
+        f"vocab_size={int(cfg.vocab_size)} bekern_full={is_bekern_full} "
         f"missing={len(meta['missing_keys'])}",
         flush=True,
     )
@@ -186,6 +188,7 @@ def main() -> int:
         work_rgb, _ = preprocess_dewarp.oemer_staffline_vertical_dewarp(work_rgb)
         pil_im = uni_omr._resize_fullpage_pil(work_rgb, int(args.max_dim))
         img_t = uni_omr._pil_to_chw_tensor(pil_im).unsqueeze(0).to(device)
+        aux_out: Dict[str, Any] = {}
         seq, _, _, _ = E._decode_single_view(
             model=model,
             cfg=cfg,
@@ -203,15 +206,21 @@ def main() -> int:
             ilms_alpha=0.0,
             ilms_conf_thr=0.85,
             mem_blank=None,
+            aux_out=aux_out,
         )
         seq_ids = seq[0].detach().cpu().tolist()
         del img_t, seq
         if device.type == "cuda":
             torch.cuda.empty_cache()
-        toks = E.decode_uni_compat(seq_ids, vocab_size=int(cfg.vocab_size), skip_special=True)
+        toks = E.decode_uni_compat(
+            seq_ids,
+            vocab_size=int(cfg.vocab_size),
+            skip_special=True,
+            text_spans=aux_out.get("text_spans"),
+        )
         hit_eos = eos_id in seq_ids[1:]
         if not hit_eos:
-            toks = E.trim_truncated_tokens(toks)
+            toks = E.trim_truncated_tokens(toks, vocab_size=int(cfg.vocab_size))
         if bool(args.all_rest_gate):
             toks, _ = decode_flags.filter_all_rest_systems(toks)
         hyp_toks, _ = E.stitch_uni_tokens(toks)
