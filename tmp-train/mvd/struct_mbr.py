@@ -35,8 +35,9 @@ _ABSTENTION_SPECIAL_TOKENS = frozenset(
 TRIGGER_MEAN_LOGPROB_THR = -0.10
 TRIGGER_MTP_ACC_THR = 0.90
 TRIGGER_SYS_PRED_MIN = 1.5
-TRIGGER_SYS_DIFF_MIN = 1
+TRIGGER_SYS_DIFF_MIN = 0.85
 TRIGGER_RBE_MAX = 2
+TRIGGER_CONSEC_REST_BARS_MIN = 4
 
 # Negative-control clean abstention guard
 NC_ABSTAIN_MIN_LOGPROB = -0.05
@@ -112,7 +113,35 @@ def count_emitted_systems(tokens: Sequence[str]) -> int:
     return systems
 
 
-def should_trigger_struct_mbr(pass1_meta: Mapping[str, Any]) -> bool:
+def max_consecutive_rest_bars(tokens: Sequence[str]) -> int:
+    """Return the longest run of consecutive full-bar rests (``bar-rest``) in ``tokens``.
+
+    Barlines (``bar`` / ``bar-*`` except ``bar-rest``) and structural tags
+    (``<staff>``, ``<sys>``, ``<bos>``, ``<eos>``, ``<pad>``, ``<schema:*>``)
+    do not break a run; any pitched note or other musical token resets the run.
+    """
+    best = 0
+    cur = 0
+    for tok in tokens:
+        t = str(tok).strip()
+        if not t:
+            continue
+        if t == "bar-rest":
+            cur += 1
+            if cur > best:
+                best = cur
+        elif t == "bar" or t.startswith("bar-") or t == "<staff>" or t in _ABSTENTION_SPECIAL_TOKENS:
+            continue
+        else:
+            cur = 0
+    return best
+
+
+def should_trigger_struct_mbr(
+    pass1_meta: Mapping[str, Any],
+    *,
+    rest_bar_excess_unreferenced: Optional[bool] = None,
+) -> bool:
     """Return True iff Pass 1 shows a low-confidence or structural anomaly.
 
     Clean high-confidence pages return ``False`` (0% latency overhead).
@@ -120,8 +149,11 @@ def should_trigger_struct_mbr(pass1_meta: Mapping[str, Any]) -> bool:
       1. ``not hit_eos`` (truncated)
       2. ``mean_logprob < -0.10``
       3. ``mtp_acc < 0.90``
-      4. ``sys_count_pred >= 1.5`` and ``abs(emitted_sys - round(sys_count_pred)) >= 1``
-      5. ``rest_bar_excess > 2``
+      4. ``sys_count_pred >= 1.5`` and ``abs(emitted_sys - sys_count_pred) >= 0.85``
+      5. Referenced: ``rest_bar_excess > 2``.
+         Unreferenced (``rest_bar_excess_unreferenced=True``, e.g. NorthStar
+         where no beKern GT exists): ``max_consecutive_rest_bars(toks) >= 4``
+         (does NOT trigger on raw scattered ``rest_bar_hyp > 2``).
     """
     if not bool(pass1_meta.get("hit_eos", True)):
         return True
@@ -139,12 +171,22 @@ def should_trigger_struct_mbr(pass1_meta: Mapping[str, Any]) -> bool:
         emitted_sys = pass1_meta.get("emitted_sys")
         if emitted_sys is None:
             emitted_sys = count_emitted_systems(pass1_meta.get("toks") or ())
-        if abs(int(emitted_sys) - round(float(sys_pred))) >= TRIGGER_SYS_DIFF_MIN:
+        if abs(int(emitted_sys) - float(sys_pred)) >= TRIGGER_SYS_DIFF_MIN - 1e-9:
             return True
 
-    rbe = pass1_meta.get("rest_bar_excess")
-    if rbe is not None and int(rbe) > TRIGGER_RBE_MAX:
-        return True
+    if rest_bar_excess_unreferenced is None:
+        unreferenced = bool(pass1_meta.get("rest_bar_excess_unreferenced", False))
+    else:
+        unreferenced = bool(rest_bar_excess_unreferenced)
+
+    if unreferenced:
+        toks = pass1_meta.get("toks") or pass1_meta.get("hyp_toks") or ()
+        if max_consecutive_rest_bars(toks) >= TRIGGER_CONSEC_REST_BARS_MIN:
+            return True
+    else:
+        rbe = pass1_meta.get("rest_bar_excess")
+        if rbe is not None and int(rbe) > TRIGGER_RBE_MAX:
+            return True
 
     return False
 

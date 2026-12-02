@@ -1605,6 +1605,8 @@ def generate_mtp_spec(
                 for b in range(B):
                     if finished[b]:
                         tok[b] = pad_id
+                if tok.device != device:
+                    tok = tok.to(device)
                 return tok
             picked_ug: List[int] = []
             for b in range(B):
@@ -1758,7 +1760,7 @@ def generate_mtp_spec(
         else []
     )
 
-    cur_tok = _pick_step(logits0[:, -1, :])
+    cur_tok = _pick_step(logits0[:, -1, :].float().cpu())
     _commit_token(cur_tok)
     _maybe_decode_text_spans(cur_tok, past_kvs)
     gen_len = 1
@@ -1857,13 +1859,16 @@ def generate_mtp_spec(
             past_kvs=past_kvs,
             use_cache=True,
         )
+        # Speed-11: move tiny (B, 1+m, V) logits to CPU once per verify pass so
+        # _select_constrained_token hits its zero-allocation CPU fast path.
+        v_logits_cpu = v_logits.float().cpu()
         verify_passes += 1
         draft_proposed += m
 
         n_acc = 0
         mismatched = False
         for j in range(m):
-            target_j = _pick_step(v_logits[:, j, :])
+            target_j = _pick_step(v_logits_cpu[:, j, :])
             draft_j = drafts[j]
             # For already-finished items, force draft_j == pad_id so they match target_j.
             if any(finished):
@@ -1905,7 +1910,7 @@ def generate_mtp_spec(
 
         if not mismatched and not all(finished):
             # All m drafts matched: emit the free bonus token from position m!
-            bonus_tok = _pick_step(v_logits[:, m, :])
+            bonus_tok = _pick_step(v_logits_cpu[:, m, :])
             trig = _commit_token(bonus_tok)
             gen_len += 1
             if trig:

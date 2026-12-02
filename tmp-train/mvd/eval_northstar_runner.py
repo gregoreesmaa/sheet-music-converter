@@ -222,6 +222,9 @@ def evaluate_manifest(
         page_metrics_list.append(pm)
         pq = scoring.compute_page_quality(pm)
 
+        s_expr_music = getattr(pm, "s_expr_music", None)
+        s_expr_text = getattr(pm, "s_expr_text", None)
+
         row: dict[str, Any] = {
             "page_id": pid,
             "work_id": wid,
@@ -234,6 +237,8 @@ def evaluate_manifest(
             "s_note": round(pm.s_note, 4),
             "s_struct": round(pm.s_struct, 4),
             "s_expr": round(pm.s_expr, 4),
+            "s_expr_music": round(float(s_expr_music), 4) if s_expr_music is not None else None,
+            "s_expr_text": round(float(s_expr_text), 4) if s_expr_text is not None else None,
             "s_play": round(pm.s_play, 4),
             "wfpp": round(pq.effective_wfpp, 4),
             "ntsr": round(pq.ntsr, 4),

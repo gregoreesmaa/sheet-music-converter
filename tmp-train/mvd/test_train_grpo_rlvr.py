@@ -111,18 +111,39 @@ def test_reward_neg_control_clean_abstention_vs_hallucination():
     res_eos_only = tgr.compute_omr_sequence_reward(["<bos>", "<eos>"], ["<bos>", "<eos>"])
     assert math.isclose(res_eos_only["reward"], 1.0, abs_tol=1e-6)
 
-    # Partial hallucination (10 tokens -> -0.5)
+    # Step-floor penalty (Plan-11): 1 token -> -0.50 - 0.50 * (1/10) = -0.55
+    res_1 = tgr.compute_omr_sequence_reward(["clef-G2"], [])
+    assert res_1["is_neg_control"] is True
+    assert math.isclose(res_1["nc_fp_penalty"], 0.55, abs_tol=1e-6)
+    assert math.isclose(res_1["reward"], -0.55, abs_tol=1e-6)
+
+    # Partial hallucination (5 tokens -> -0.50 - 0.50 * 0.5 = -0.75)
+    halluc_5 = ["clef-G2", "k0", "t4/4", "quarter", "C"]
+    res_5 = tgr.compute_omr_sequence_reward(halluc_5, [])
+    assert res_5["is_neg_control"] is True
+    assert math.isclose(res_5["nc_fp_penalty"], 0.75, abs_tol=1e-6)
+    assert math.isclose(res_5["reward"], -0.75, abs_tol=1e-6)
+
+    # Saturated hallucination (10 tokens -> -1.0)
     halluc_10 = ["clef-G2", "k0", "t4/4", "quarter", "C", "4", "quarter", "D", "4", "bar"]
     res_10 = tgr.compute_omr_sequence_reward(halluc_10, [])
     assert res_10["is_neg_control"] is True
-    assert math.isclose(res_10["nc_fp_penalty"], 0.5, abs_tol=1e-6)
-    assert math.isclose(res_10["reward"], -0.5, abs_tol=1e-6)
+    assert math.isclose(res_10["nc_fp_penalty"], 1.0, abs_tol=1e-6)
+    assert math.isclose(res_10["reward"], -1.0, abs_tol=1e-6)
 
-    # Heavy hallucination (>= 20 tokens -> -1.0)
+    # Heavy hallucination (>= 10 tokens -> clamped at -1.0)
     halluc_25 = halluc_10 * 2 + ["half", "E", "4", "half", "F"]
     res_25 = tgr.compute_omr_sequence_reward(halluc_25, [])
     assert math.isclose(res_25["nc_fp_penalty"], 1.0, abs_tol=1e-6)
     assert math.isclose(res_25["reward"], -1.0, abs_tol=1e-6)
+
+
+def test_reward_preparsed_ref_exact_parity():
+    pr = tgr._prepare_ref(_TWO_SYS_REF)
+    dropped = _TWO_SYS_REF.split("<sys>")[0].strip()
+    r_direct = tgr.compute_omr_sequence_reward(dropped, _TWO_SYS_REF)
+    r_cached = tgr.compute_omr_sequence_reward(dropped, _TWO_SYS_REF, _parsed_ref=pr)
+    assert r_direct == r_cached
 
 
 def test_reward_bekern_full_with_layer3_spans():
@@ -282,6 +303,7 @@ def test_grpo_step_backward_finite_nonzero_grads(
     assert torch.isfinite(loss)
     assert stats["n_neg_ctrl"] == 1
     assert stats["kl_loss"] >= 0.0
+    assert 0.0 <= stats["zero_var_frac"] <= 1.0
 
     loss.backward()
 
@@ -300,6 +322,30 @@ def test_grpo_step_backward_finite_nonzero_grads(
     for name, p in ref_model.named_parameters():
         assert p.grad is None, f"Frozen ref param {name} should not receive gradients"
         assert torch.equal(p, ref_weights_before[name])
+
+
+def test_grpo_neg_control_adaptive_max_len_cap_and_zero_var_tracking():
+    torch.manual_seed(99)
+    model = _make_tiny_v2_model(bekern_full_mode=False, aniso=False)
+    ref_model = tgr.make_frozen_reference(model)
+    images = torch.rand((1, 3, 64, 64), dtype=torch.float32)
+
+    cfg = tgr.GRPOTrainerConfig(
+        group_size=2,
+        max_len=128,
+        temperature=0.8,
+        top_p=0.95,
+        clip_eps=0.2,
+        kl_beta=0.04,
+        use_grammar=True,
+    )
+    loss, stats = tgr.grpo_rlvr_step(model, ref_model, images, [[]], cfg=cfg)
+    assert torch.isfinite(loss)
+    assert stats["n_neg_ctrl"] == 1
+    # BOS + at most 64 generated tokens when all rows in batch are neg_control
+    assert stats["seq_len"] <= 65
+    assert "zero_var_frac" in stats
+    assert stats["zero_var_frac"] in (0.0, 1.0)
 
 
 # ---------------------------------------------------------------------------

@@ -2048,7 +2048,7 @@ def _fast_resize_rgb(img: Image.Image, size: Tuple[int, int]) -> Image.Image:
         else:
             arr = np.asarray(img.convert("RGB"), dtype=np.uint8)
         h, w = arr.shape[:2]
-        interp = _cv2.INTER_AREA if (tw < w or th < h) else _cv2.INTER_LINEAR
+        interp = _cv2.INTER_AREA if (tw < w * 0.75 or th < h * 0.75) else _cv2.INTER_LINEAR
         resized = _cv2.resize(arr, (tw, th), interpolation=interp)
         return Image.fromarray(resized, mode="RGB")
     rgb = img if img.mode == "RGB" else img.convert("RGB")
@@ -2507,10 +2507,8 @@ def _apply_archival_border_and_colorbar(
     pad_b = max(4, int(round(orig_h * r.uniform(0.025, 0.085))))
     cw = orig_w + pad_l + pad_r
     ch = orig_h + pad_t + pad_b
-    canvas = Image.new("RGB", (cw, ch), dark_fill)
-    canvas.paste(img, (pad_l, pad_t))
 
-    # Paint a small archival colorbar strip strictly inside one padded border (zero-copy ImageDraw)
+    # Paint a small archival colorbar strip strictly inside one padded border
     swatches = (
         (20, 20, 20),
         (120, 120, 120),
@@ -2520,8 +2518,8 @@ def _apply_archival_border_and_colorbar(
         (45, 80, 175),
         (215, 190, 50),
     )
-    draw = ImageDraw.Draw(canvas)
     side = r.choice(("left", "right", "bottom"))
+    bar_rects: List[Tuple[int, int, int, int, Tuple[int, int, int]]] = []
     if side in ("left", "right"):
         margin_w = pad_l if side == "left" else pad_r
         bar_w = max(2, min(margin_w - 2, int(round(margin_w * 0.60))))
@@ -2529,25 +2527,48 @@ def _apply_archival_border_and_colorbar(
             bar_h = max(len(swatches) * 3, int(round(ch * r.uniform(0.18, 0.36))))
             y0 = r.randint(pad_t, max(pad_t, ch - pad_b - bar_h))
             x0 = (max(1, (pad_l - bar_w) // 2)) if side == "left" else (cw - pad_r + max(1, (pad_r - bar_w) // 2))
+            x1 = min(cw - 1, x0 + bar_w)
             step_h = max(1, bar_h // len(swatches))
             for idx, col in enumerate(swatches):
                 sy0 = y0 + idx * step_h
                 sy1 = min(ch - 1, sy0 + step_h)
                 if sy1 > sy0:
-                    draw.rectangle([x0, sy0, min(cw - 1, x0 + bar_w), sy1], fill=col)
+                    bar_rects.append((x0, sy0, x1, sy1, col))
     else:
         bar_h = max(2, min(pad_b - 2, int(round(pad_b * 0.60))))
         if bar_h >= 2:
             bar_w = max(len(swatches) * 3, int(round(cw * r.uniform(0.18, 0.36))))
             x0 = r.randint(pad_l, max(pad_l, cw - pad_r - bar_w))
             y0 = ch - pad_b + max(1, (pad_b - bar_h) // 2)
+            y1 = min(ch - 1, y0 + bar_h)
             step_w = max(1, bar_w // len(swatches))
             for idx, col in enumerate(swatches):
                 sx0 = x0 + idx * step_w
                 sx1 = min(cw - 1, sx0 + step_w)
                 if sx1 > sx0:
-                    draw.rectangle([sx0, y0, sx1, min(ch - 1, y0 + bar_h)], fill=col)
+                    bar_rects.append((sx0, y0, sx1, y1, col))
 
+    if _cv2 is not None:
+        arr = np.asarray(img if img.mode == "RGB" else img.convert("RGB"), dtype=np.uint8)
+        canvas_arr = _cv2.copyMakeBorder(
+            arr,
+            pad_t,
+            pad_b,
+            pad_l,
+            pad_r,
+            _cv2.BORDER_CONSTANT,
+            value=(int(dark_fill[0]), int(dark_fill[1]), int(dark_fill[2])),
+        )
+        for rx0, ry0, rx1, ry1, col in bar_rects:
+            canvas_arr[ry0 : ry1 + 1, rx0 : rx1 + 1] = col
+        resized = _cv2.resize(canvas_arr, (orig_w, orig_h), interpolation=_cv2.INTER_LINEAR)
+        return Image.fromarray(resized, mode="RGB")
+
+    canvas = Image.new("RGB", (cw, ch), dark_fill)
+    canvas.paste(img, (pad_l, pad_t))
+    draw = ImageDraw.Draw(canvas)
+    for rx0, ry0, rx1, ry1, col in bar_rects:
+        draw.rectangle([rx0, ry0, rx1, ry1], fill=col)
     return _fast_resize_rgb(canvas, (orig_w, orig_h))
 
 
@@ -3253,9 +3274,6 @@ def _apply_tilt_shift_defocus(img: Union[Image.Image, np.ndarray], rng: Any) -> 
             return arr
 
     sigma = rng.uniform(1.2, 2.6)
-    blurred = _fast_gaussian_blur(arr, sigma)
-    assert isinstance(blurred, np.ndarray)
-
     ys = np.linspace(0.0, 1.0, h, dtype=np.float32)
     mode = rng.choice(("top", "bottom", "band"))
     ramp = max(0.08, rng.uniform(0.10, 0.22))
@@ -3272,12 +3290,65 @@ def _apply_tilt_shift_defocus(img: Union[Image.Image, np.ndarray], rng: Any) -> 
         dist = np.abs(ys - center)
         alpha = np.clip((dist - half_band) / ramp, 0.0, 1.0)
 
-    a_u16 = np.clip(np.round(alpha * 256.0), 0.0, 256.0).astype(np.uint16).reshape(h, 1, 1)
-    if arr.ndim == 2:
-        a_u16 = a_u16.reshape(h, 1)
-    out_arr = ((arr.astype(np.uint16) * (256 - a_u16) + blurred.astype(np.uint16) * a_u16 + 128) >> 8).astype(
-        np.uint8
-    )
+    a_1d = np.clip(np.round(alpha * 256.0), 0.0, 256.0).astype(np.uint16)
+    out_arr = arr.copy()
+    active = a_1d > 0
+    if np.any(active):
+        pad = math.ceil(3.0 * sigma) + 2
+        padded_mask = np.empty(h + 2, dtype=np.bool_)
+        padded_mask[0] = False
+        padded_mask[1:-1] = active
+        padded_mask[-1] = False
+        edges = np.flatnonzero(padded_mask[1:] != padded_mask[:-1])
+        merged_segs: List[Tuple[int, int]] = []
+        for idx in range(0, len(edges), 2):
+            y0, y1 = int(edges[idx]), int(edges[idx + 1])
+            if merged_segs and y0 - pad <= merged_segs[-1][1] + pad:
+                merged_segs[-1] = (merged_segs[-1][0], y1)
+            else:
+                merged_segs.append((y0, y1))
+
+        is_2d = arr.ndim == 2
+        for y0, y1 in merged_segs:
+            crop0 = max(0, y0 - pad)
+            crop1 = min(h, y1 + pad)
+            blurred_crop = _fast_gaussian_blur(arr[crop0:crop1], sigma)
+            assert isinstance(blurred_crop, np.ndarray)
+            sub_blur = blurred_crop[y0 - crop0 : y1 - crop0]
+            sub_a = a_1d[y0:y1]
+
+            full_idx = np.flatnonzero(sub_a == 256)
+            if full_idx.size > 0:
+                f0, f1 = int(full_idx[0]), int(full_idx[-1]) + 1
+                if full_idx.size == f1 - f0:
+                    out_arr[y0 + f0 : y0 + f1] = sub_blur[f0:f1]
+                else:
+                    out_arr[y0 + full_idx] = sub_blur[full_idx]
+
+            ramp_idx = np.flatnonzero((sub_a > 0) & (sub_a < 256))
+            if ramp_idx.size > 0:
+                r0, r1 = int(ramp_idx[0]), int(ramp_idx[-1]) + 1
+                if ramp_idx.size == r1 - r0:
+                    a_r = sub_a[r0:r1].reshape(-1, 1) if is_2d else sub_a[r0:r1].reshape(-1, 1, 1)
+                    out_arr[y0 + r0 : y0 + r1] = (
+                        (
+                            arr[y0 + r0 : y0 + r1].astype(np.uint16) * (256 - a_r)
+                            + sub_blur[r0:r1].astype(np.uint16) * a_r
+                            + 128
+                        )
+                        >> 8
+                    ).astype(np.uint8)
+                else:
+                    a_r = sub_a[ramp_idx].reshape(-1, 1) if is_2d else sub_a[ramp_idx].reshape(-1, 1, 1)
+                    out_arr[y0 + ramp_idx] = (
+                        (
+                            arr[y0 + ramp_idx].astype(np.uint16) * (256 - a_r)
+                            + sub_blur[ramp_idx].astype(np.uint16) * a_r
+                            + 128
+                        )
+                        >> 8
+                    ).astype(np.uint8)
+
     return Image.fromarray(out_arr, mode="RGB") if is_pil else out_arr
 
 
@@ -5572,7 +5643,15 @@ def collate_uni_batch(
     max_t = max(int(s["seq"].shape[0]) for s in samples)
 
     is_u8 = B > 0 and samples[0]["image"].dtype == torch.uint8
-    if is_u8:
+    fast_single_img = (
+        B == 1
+        and int(samples[0]["image"].shape[1]) == max_h
+        and int(samples[0]["image"].shape[2]) == max_w
+        and samples[0]["image"].dtype in (torch.uint8, torch.float32)
+    )
+    if fast_single_img:
+        images = samples[0]["image"].unsqueeze(0)
+    elif is_u8:
         images = torch.full((B, 3, max_h, max_w), 255, dtype=torch.uint8)
     else:
         images = torch.ones((B, 3, max_h, max_w), dtype=torch.float32)
@@ -5591,7 +5670,8 @@ def collate_uni_batch(
     for i, s in enumerate(samples):
         im = s["image"]
         _, h, w = im.shape
-        images[i, :, :h, :w] = im
+        if not fast_single_img:
+            images[i, :, :h, :w] = im
         orig_hw.append((int(h), int(w)))
         sq = s["seq"]
         t_len = int(sq.shape[0])

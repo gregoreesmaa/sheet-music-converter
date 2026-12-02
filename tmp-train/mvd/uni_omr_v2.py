@@ -307,7 +307,7 @@ def _get_grad_ckpt_thresholds(device: torch.device) -> Tuple[int, int, int]:
     if vram_gb >= 64.0:
         return (12288, 8192, 4096)
     if vram_gb >= 20.0:
-        return (6144, 4096, 2048)
+        return (6400, 4096, 2048)
     return (2048, 1024, 512)
 
 
@@ -818,7 +818,7 @@ class AnisotropicMusicBlock(nn.Module):
         h = self.gn1(h)
         h = self.pw2(F.gelu(self.pw1(h)))
         h = self.gn2(h)
-        return F.silu(x + h)
+        return F.silu(x + h, inplace=True)
 
 
 class _AnisoStage(nn.Module):
@@ -1208,7 +1208,7 @@ class PatchMerger2x2(nn.Module):
             W += pad_w
         h_m, w_m = H // 2, W // 2
         x = x.reshape(B, h_m, 2, w_m, 2, D).permute(0, 1, 3, 2, 4, 5).reshape(B, h_m, w_m, 4 * D)
-        return self.fc2(F.silu(self.fc1(x)))
+        return self.fc2(F.silu(self.fc1(x), inplace=True))
 
 
 class PatchMerger1x2(nn.Module):
@@ -1230,7 +1230,7 @@ class PatchMerger1x2(nn.Module):
             W += pad_w
         w_m = W // 2
         x = x.reshape(B, H, w_m, 2 * D)
-        return self.fc2(F.silu(self.fc1(x)))
+        return self.fc2(F.silu(self.fc1(x), inplace=True))
 
 
 def warm_start_patch_merger_2x2_to_1x2(w_2x2: torch.Tensor) -> torch.Tensor:
@@ -1566,8 +1566,13 @@ class InkTokenRouterV2(nn.Module):
         kept_scores = torch.gather(score_flat, 1, kept_idx)
         kept_gate = (0.5 + 0.5 * torch.sigmoid(kept_scores)).unsqueeze(-1)
 
-        idx_feat = kept_idx.unsqueeze(-1).expand(-1, -1, D)
-        kept_tokens = torch.gather(tokens_flat, 1, idx_feat) * kept_gate
+        if not torch.onnx.is_in_onnx_export():
+            batch_off = (torch.arange(B, device=kept_idx.device, dtype=kept_idx.dtype) * N).unsqueeze(1)
+            flat_idx = (kept_idx + batch_off).reshape(-1)
+            kept_tokens = tokens_flat.reshape(B * N, D).index_select(0, flat_idx).view(B, k, D) * kept_gate
+        else:
+            idx_feat = kept_idx.unsqueeze(-1).expand(-1, -1, D)
+            kept_tokens = torch.gather(tokens_flat, 1, idx_feat) * kept_gate
 
         kept_coords = base_coords[0][kept_idx]
 
@@ -1802,9 +1807,9 @@ class HybridAxialMergerEncoder(nn.Module):
         """
         _, _, H_p, W_p = feat_2d.shape
         compute_dtype = _active_compute_dtype(feat_2d)
-        x = feat_2d.permute(0, 2, 3, 1).contiguous()  # (B, H', W', D)
-        if x.dtype != compute_dtype:
-            x = x.to(dtype=compute_dtype)
+        x = feat_2d.permute(0, 2, 3, 1).to(
+            dtype=compute_dtype, memory_format=torch.contiguous_format
+        )  # (B, H', W', D)
 
         use_ckpt = self.training and self.cfg.grad_checkpoint and torch.is_grad_enabled()
         if len(self.axial_layers) > 0:
@@ -2678,6 +2683,34 @@ class GroupedQueryAttention(nn.Module):
         B, n_kv, L, hd = x.shape
         return x.unsqueeze(2).expand(B, n_kv, self.n_rep, L, hd).reshape(B, self.n_heads, L, hd)
 
+    def _get_or_build_v12(
+        self,
+        v: torch.Tensor,
+        shared_v12: Optional[torch.Tensor] = None,
+    ) -> torch.Tensor:
+        """Return pre-expanded DiffAttn value tensor ``(B, 2*H, Lk, hd)``, caching on detached KV tensors."""
+        if shared_v12 is not None:
+            return shared_v12
+        if (not torch.onnx.is_in_onnx_export()) and (not v.requires_grad):
+            cached = getattr(v, "_uni_v12_cache", None)
+            if (
+                isinstance(cached, torch.Tensor)
+                and cached.device == v.device
+                and cached.dtype == v.dtype
+                and cached.shape[0] == v.shape[0]
+                and cached.shape[1] == 2 * self.n_heads
+                and cached.shape[2] == v.shape[2]
+                and cached.shape[3] == v.shape[3]
+            ):
+                return cached
+            v12 = self._expand_kv(v).repeat(1, 2, 1, 1)
+            try:
+                setattr(v, "_uni_v12_cache", v12)
+            except Exception:
+                pass
+            return v12
+        return self._expand_kv(v).repeat(1, 2, 1, 1)
+
     def _compute_lambda(self, dtype: torch.dtype) -> torch.Tensor:
         lam_1 = torch.exp(torch.sum(self.lambda_q1.float() * self.lambda_k1.float()).clamp(-20.0, 20.0))
         lam_2 = torch.exp(torch.sum(self.lambda_q2.float() * self.lambda_k2.float()).clamp(-20.0, 20.0))
@@ -2800,8 +2833,12 @@ class GroupedQueryAttention(nn.Module):
                 q1 = q1 * ht
                 q2 = q2 * ht
 
+            shared_v12: Optional[torch.Tensor] = None
             if shared_kv is not None:
-                k_packed, v = shared_kv
+                if len(shared_kv) == 3:
+                    k_packed, v, shared_v12 = shared_kv
+                else:
+                    k_packed, v = shared_kv
             elif is_cross and past_kv is not None:
                 k_packed, v = past_kv
             else:
@@ -2822,8 +2859,7 @@ class GroupedQueryAttention(nn.Module):
                     .reshape(Bk, nk2 * self.n_rep, Lk_p, dk)
                 )
             q12 = torch.cat([q1, q2], dim=1)
-            v_exp = self._expand_kv(v)
-            v12 = v_exp.repeat(1, 2, 1, 1)
+            v12 = self._get_or_build_v12(v, shared_v12=shared_v12)
             attn_mask_12 = (
                 attn_mask.repeat(1, 2, 1, 1)
                 if (attn_mask is not None and attn_mask.ndim == 4 and attn_mask.shape[1] == self.n_heads)
@@ -2835,7 +2871,7 @@ class GroupedQueryAttention(nn.Module):
             out = self.subln(attn1 - lam * attn2) * (1.0 - self.lambda_init)
             out = self.o_proj(out.transpose(1, 2).reshape(B, Lq, self.d_model))
             if return_v_cur:
-                return out, present_kv, v_raw_cur
+                return out, (k_packed, v, v12), v_raw_cur
             if use_cache:
                 return out, present_kv
             return out
@@ -3263,8 +3299,8 @@ class _ActiveClassLabelSmoothedCE(torch.autograd.Function):
             del buf
 
             safe_t_idx = safe_t.unsqueeze(-1)
-            nll = -lp.gather(-1, safe_t_idx).squeeze(-1)
             lp.masked_fill_(masked_cols, 0.0)
+            nll = -lp.gather(-1, safe_t_idx).squeeze(-1)
             smooth = -lp.sum(dim=-1) / n_act.squeeze(-1)
             per_tok = (1.0 - ls) * nll + ls * smooth
             loss = (per_tok * scale).sum()
@@ -3578,6 +3614,8 @@ class UniOMRv2Net(nn.Module):
                     bank_mem = mem_final
                 ca = self.dec_layers[prod_idx].cross_attn
                 k, v = ca.compute_kv(bank_mem, coord_feat=coord_feat, v0=cross_v0)
+                if ca.use_diff_attn and (not torch.onnx.is_in_onnx_export()) and (not v.requires_grad):
+                    ca._get_or_build_v12(v)
                 if bank_idx == 0:
                     cross_v0 = v
                 cross_banks.append((k, v))
@@ -3595,6 +3633,8 @@ class UniOMRv2Net(nn.Module):
                 layer_mem = mem_final
             ca = layer.cross_attn
             k, v = ca.compute_kv(layer_mem, coord_feat=coord_feat, v0=cross_v0_std)
+            if ca.use_diff_attn and (not torch.onnx.is_in_onnx_export()) and (not v.requires_grad):
+                ca._get_or_build_v12(v)
             if idx == 0:
                 cross_v0_std = v
             past_kvs.append((None, (k, v)))
@@ -3745,6 +3785,11 @@ class UniOMRv2Net(nn.Module):
                     ss_v = None if (layer.owns_self_kv or cur_self_kv is None) else cur_self_kv[1]
                     sc_k = None if (layer.owns_cross_kv or cur_cross_kv is None) else cur_cross_kv[0]
                     sc_v = None if (layer.owns_cross_kv or cur_cross_kv is None) else cur_cross_kv[1]
+                    sc_v12 = (
+                        None
+                        if (layer.owns_cross_kv or cur_cross_kv is None or len(cur_cross_kv) < 3)
+                        else cur_cross_kv[2]
+                    )
 
                     def _run_yoco_layer(
                         _x: torch.Tensor,
@@ -3756,12 +3801,16 @@ class UniOMRv2Net(nn.Module):
                         _ssv: Optional[torch.Tensor],
                         _sck: Optional[torch.Tensor],
                         _scv: Optional[torch.Tensor],
+                        _scv12: Optional[torch.Tensor],
                         _sv0: Optional[torch.Tensor],
                         _cv0: Optional[torch.Tensor],
                         _layer: GQADecoderLayer = layer,
                     ) -> Any:
                         _ss = (_ssk, _ssv) if (_ssk is not None and _ssv is not None) else None
-                        _sc = (_sck, _scv) if (_sck is not None and _scv is not None) else None
+                        if _sck is not None and _scv is not None:
+                            _sc: Any = (_sck, _scv, _scv12) if _scv12 is not None else (_sck, _scv)
+                        else:
+                            _sc = None
                         return _layer(
                             _x,
                             _mem,
@@ -3786,6 +3835,7 @@ class UniOMRv2Net(nn.Module):
                         ss_v,
                         sc_k,
                         sc_v,
+                        sc_v12,
                         self_v0,
                         cross_v0,
                         use_reentrant=False,
@@ -3812,7 +3862,9 @@ class UniOMRv2Net(nn.Module):
                         self_v0 = self_v_cur
                 if layer.owns_cross_kv:
                     cur_cross_kv = cross_kv_out
-                    new_cross_banks[cross_bank_idx] = cross_kv_out
+                    new_cross_banks[cross_bank_idx] = (
+                        (cross_kv_out[0], cross_kv_out[1]) if cross_kv_out is not None else None
+                    )
                     if idx == 0:
                         cross_v0 = cross_v_cur
 
@@ -3977,7 +4029,7 @@ class UniOMRv2Net(nn.Module):
         elif want_aux and not use_cache:
             if self.sys_y_head is not None:
                 sys_y_pred = self.sys_y_head(h)
-            if self.lm_head_text is not None:
+            if self.lm_head_text is not None and not self.cfg.bekern_full:
                 text_logits = self.lm_head_text(h)
 
         return logits, mtp_logits, sys_y_pred, text_logits, new_past_kvs_out
@@ -4465,10 +4517,24 @@ class UniOMRv2Net(nn.Module):
                     )
             layer_masks = eff_lm
 
+        layer_suppress_mask: Optional[torch.Tensor] = None
         if layer_masks is not None:
-            ce_loss = bekern_full.masked_layer_cross_entropy(
-                logits, targets, layer_masks, label_smoothing=ls, weight=ce_w
+            target_mask, layer_suppress_mask = bekern_full.build_layer_ce_masks(
+                targets, layer_masks, vocab_size=V
             )
+            masked_targets = torch.where(
+                target_mask,
+                targets.to(dtype=torch.long),
+                torch.full_like(targets, pad_id, dtype=torch.long),
+            )
+            ce_loss = _active_class_label_smoothed_ce(
+                logits,
+                masked_targets,
+                layer_suppress_mask.unsqueeze(1),
+                label_smoothing=ls,
+                pad_id=pad_id,
+                weight=ce_w,
+            ).to(logits.dtype)
         elif out.get("v1_mask_btv") is not None and ls > 0.0:
             ce_loss = _active_class_label_smoothed_ce(
                 logits, targets, out["v1_mask_btv"], label_smoothing=ls, pad_id=pad_id, weight=ce_w
@@ -4497,13 +4563,25 @@ class UniOMRv2Net(nn.Module):
                 shift = idx + 1
                 if T > shift:
                     shifted_tgts[idx, :, :-shift] = targets[:, shift:]
-            if layer_masks is not None:
-                mtp_acc = logits.new_zeros((), dtype=torch.float32)
-                for idx in range(n_mtp):
-                    mtp_acc = mtp_acc + bekern_full.masked_layer_cross_entropy(
-                        mtp_logits[idx], shifted_tgts[idx], layer_masks, label_smoothing=ls
-                    ).float()
-                mtp_loss = mtp_acc / float(n_mtp)
+            if layer_suppress_mask is not None:
+                mtp_stacked = torch.stack(mtp_logits, dim=0)  # (M, B, T, V)
+                active_vocab = ~layer_suppress_mask  # (B, V)
+                valid_mtp = (shifted_tgts >= 0) & (shifted_tgts < V) & (shifted_tgts != pad_id)
+                safe_mtp = shifted_tgts.clamp(min=0, max=max(0, V - 1))
+                tgt_active_mtp = active_vocab.unsqueeze(0).expand(n_mtp, -1, -1).gather(2, safe_mtp)
+                masked_shifted_tgts = torch.where(
+                    valid_mtp & tgt_active_mtp,
+                    shifted_tgts.to(dtype=torch.long),
+                    torch.full_like(shifted_tgts, pad_id, dtype=torch.long),
+                )
+                mtp_loss = _active_class_label_smoothed_ce(
+                    mtp_stacked,
+                    masked_shifted_tgts,
+                    layer_suppress_mask.unsqueeze(0).unsqueeze(2),
+                    label_smoothing=ls,
+                    pad_id=pad_id,
+                    reduce_per_head=True,
+                )
             elif out.get("v1_mask_btv") is not None and ls > 0.0:
                 mtp_stacked = torch.stack(mtp_logits, dim=0)  # (M, B, T, V)
                 mtp_loss = _active_class_label_smoothed_ce(
@@ -4681,6 +4759,7 @@ class UniOMRv2Net(nn.Module):
                     text_aux_loss = logits.new_zeros(())
             else:
                 text_aux_loss = logits.new_zeros(())
+            out.pop("music_past_kvs", None)
         elif text_logits is not None and eff_text_aux_w > 0.0:
             text_tgt, _ = build_text_aux_targets(
                 targets,
@@ -4700,11 +4779,15 @@ class UniOMRv2Net(nn.Module):
         text_gate_logits: Optional[torch.Tensor] = out.get("text_gate_logits")
         eff_text_gate_w = float(text_gate_loss_weight) if self.cfg.bekern_full else 0.0
         if self.cfg.bekern_full and text_gate_logits is not None and eff_text_gate_w > 0.0:
-            open_ids_t = torch.tensor(
-                sorted(bekern_full.TEXT_SPAN_OPEN_TOKEN_IDS),
-                device=targets.device,
-                dtype=targets.dtype,
-            )
+            open_ids_key = (targets.device, targets.dtype)
+            open_ids_t = bekern_full._OPEN_IDS_TENSOR_CACHE.get(open_ids_key)
+            if open_ids_t is None:
+                open_ids_t = torch.tensor(
+                    sorted(bekern_full.TEXT_SPAN_OPEN_TOKEN_IDS),
+                    device=targets.device,
+                    dtype=targets.dtype,
+                )
+                bekern_full._OPEN_IDS_TENSOR_CACHE[open_ids_key] = open_ids_t
             is_text_open_target = torch.isin(targets, open_ids_t).to(torch.float32)
             gate_valid = targets != pad_id
             if layer_masks is not None:
@@ -4717,14 +4800,11 @@ class UniOMRv2Net(nn.Module):
                     lm_t = lm_t.expand(targets.shape[0])
                 l3_row = ((lm_t & bekern_full.LAYER_BIT_L3) != 0).unsqueeze(1)
                 gate_valid = gate_valid & l3_row
-            if bool(gate_valid.any()):
-                per_pos_bce = F.binary_cross_entropy_with_logits(
-                    text_gate_logits.float(), is_text_open_target, reduction="none"
-                )
-                gv_f = gate_valid.to(torch.float32)
-                text_gate_loss = ((per_pos_bce * gv_f).sum() / gv_f.sum().clamp(min=1.0)).to(logits.dtype)
-            else:
-                text_gate_loss = text_gate_logits.sum() * 0.0
+            per_pos_bce = F.binary_cross_entropy_with_logits(
+                text_gate_logits.float(), is_text_open_target, reduction="none"
+            )
+            gv_f = gate_valid.to(torch.float32)
+            text_gate_loss = ((per_pos_bce * gv_f).sum() / gv_f.sum().clamp(min=1.0)).to(logits.dtype)
         else:
             text_gate_loss = logits.new_zeros(())
 

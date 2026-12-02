@@ -221,8 +221,6 @@ def _decode_view_candidate(
     )
     seq_ids = seq[0].detach().cpu().tolist()
     del img_t, seq
-    if device.type == "cuda":
-        torch.cuda.empty_cache()
     toks = E.decode_uni_compat(
         seq_ids,
         vocab_size=int(cfg.vocab_size),
@@ -255,6 +253,7 @@ def _decode_view_candidate(
         "sys_count_pred": aux_out.get("sys_count_pred"),
         "emitted_sys": struct_mbr.count_emitted_systems(toks_clean),
         "rest_bar_excess": int(pf.get("rest_bar_excess", 0) or 0),
+        "rest_bar_excess_unreferenced": True,
         "pf": pf,
     }
 
@@ -327,7 +326,9 @@ def main() -> int:
         toks_clean = pass1_cand["toks"]
         pf = dict(pass1_cand["pf"])
         if use_struct_mbr:
-            if struct_mbr.should_trigger_struct_mbr(pass1_cand):
+            if struct_mbr.should_trigger_struct_mbr(
+                pass1_cand, rest_bar_excess_unreferenced=True
+            ):
                 extra_views = struct_mbr.generate_mbr_views(
                     work_rgb,
                     base_max_dim=int(args.max_dim),
@@ -372,6 +373,8 @@ def main() -> int:
             n_fail += 1
         if i % 20 == 0 or i == len(pages):
             print(f"[ns-infer] {i}/{len(pages)} pages decoded ({pid}, {tag})", flush=True)
+    if device.type == "cuda":
+        torch.cuda.empty_cache()
     dt = time.perf_counter() - t0
     summ = build_ns_flags_summary(
         page_flags,

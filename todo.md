@@ -1,6 +1,6 @@
 # Master Task Checklist — `todo.md`
 
-Target: [goal.md](goal.md) | Measured State: [progress.md](progress.md)
+Target: [goal.md](goal.md) | Measured State: [progress.md](progress.md) | **48-Hour Master Execution Plan:** [PLAN_48H.md](PLAN_48H.md)
 
 Detailed task specifications are broken down by phase in the [`todo/`](todo/) folder so each task is **small, self-contained, unambiguous, and verifiable with a single command**—designed so any coding agent can execute one task at a time without guesswork.
 
@@ -279,7 +279,7 @@ Standing frontier prototypes built & CPU-verified ahead of schedule; queue on GP
 - [x] **`iter16b_s2` `4k` EMA & `iter16b_fastadapt_ab` `4k` EMA scored (2026-12-01):** `iter16b_s2` `4k` EMA set all-time HW records: `suite31_hw` **HW `0.2765 / 0.2538`** (`+3.55 / +3.26 pp` vs `16a 8k`, beats `14 v2a` `0.265 / 0.245`), PR `0.9329 / 0.9270` (`0.9551 / 0.9498` ex-`aloha-oe`), All-45 `0.7287 / 0.7176`; **NorthStar v0.2 `NS 34.42`, `HWM 25.01`** (new record, T4 SQs `+3.58 / +6.11`, first-ever positive-utility T4 `schubert-d810` `33.02 / 31.56`, `4/4` non-vacuous NC PASS `NMHR=0.0%`). `iter16b_fastadapt_ab` `4k` EMA: **`0.7330`** All-45 clean record, PR `0.9457 / 0.9471` (`100%` DecOK), HW `0.2620 / 0.2277`.
 - [x] Post-`16b 4k` opt-in runaway loop breaker (`decode_flags.py`): added `--max-sys-overrun` & `--max-staves-per-measure` (default-off, bit-identical when disabled) wired into `eval_uni_suite31.py` and `eval_uni_northstar_infer.py` (`22 passed` on CPU).
 - [x] **Monitor `iter16b_s2` (`24k`, Colab) & `iter16b_s3_1536_struct3`:** `iter16b_s2` completed full `24k` and closed as `ITERATE -> iter17a_s2` (`experiments/2026-12-01T00-20-iter16b-v091-structfix-24k/OUTCOME.md`).
-- [ ] **Active Flagship Runs (`Iter 19`, `Iter 18`, & Data/GOLD Pipelines):**
+- [ ] **Active Flagship Runs (`Iter 19`, `Iter 20`, RLVR & Data/GOLD Pipelines — see [PLAN_48H.md](PLAN_48H.md) for 48h Gantt, Kill Criteria, Speed Multipliers & `VARIANCE.md` Gates):**
   - [x] **`iter17a_s2`** (`experiments/2026-12-01T15-05-iter17a-aniso1x2-sysy-16k/OUTCOME.md`, `ITERATE -> iter18_s2`): Peaked at `2k` (`NS=38.56`) / `4k + P0` (`NS=38.47`, `HWM=28.95`, `HW=0.3301/0.2862`, `all45=0.7572`, `100%/100%` DecOK); `8k` regressed on HW (`0.2904/0.2640`, `HWM=26.93`, `NS=37.81`) under `v5` mix + `3072` token cap -> stopped early at ~8.5k (saved ~7.5k steps Colab CU).
   - [x] **`exp-hw01-nokd-wsd8k`** (`experiments/2026-12-02T05-35-exp-hw01-nokd-wsd8k/OUTCOME.md`, **`ITERATE -> iter19`**): Completed full `8k` WSD. `2k`: `PR 0.9580/0.9571`, `HW11_valid 0.3946/0.3706`, **`NS = NS_nc = 44.66`** (`4/4` NC PASS, **`CDR 90.02`**, **`RWP 90.26`**); `4k`: `HW11_valid 0.4049/0.3385`, `NS 42.88` (`NS_nc 40.20`, `1` FP NC); `8k`: **all-time record `HW11_valid clean 0.4285`** (`HW14 0.3556`, `All45 0.7662`), drifted on `NS 37.98` / `HWM CFR 70%` / `NMHR 50%` (`1,418` FP). Promoted `no-KD` + `--tok-dropout 0.12` (`9bb7a30`) and hardened `v7_hw85_full` (`neg_control 2.0%`, `real_hw_pseudo 6.0%`, `synth_hw 47.5%`).
   - [ ] **`iter18_s2`** (`experiments/2026-12-01T19-45-iter18-hw85-d2d3-allcent-16k/`): `2k` `NS 42.00`; **`4k` new record `NS 47.32`** (`HWM 31.31`, `CFR 40%`, `3/4` NC `53` FP, `HW11_valid 0.3960/0.3305`); `6.32k` `NS 43.54` (`4/4` NC PASS, `HW11_valid 0.4084/0.3205`, `PR_clean 0.9335` due to `aloha-oe` collapse `0.2093`).

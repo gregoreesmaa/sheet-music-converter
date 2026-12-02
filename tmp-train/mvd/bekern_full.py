@@ -409,6 +409,37 @@ def token_layer_of(tok_or_id: Union[int, str]) -> int:
     return -1
 
 
+_VOCAB_LAYER_MASK_CACHE: Dict[Tuple[int, Any], Tuple[Any, Any]] = {}
+
+
+def _get_vocab_layer_bits(vocab_size: int, device):
+    """Return device-cached ``(is_layered, vocab_bits)`` tensors of shape ``(vocab_size,)``."""
+    import torch
+
+    v = int(vocab_size)
+    key = (v, device)
+    cached = _VOCAB_LAYER_MASK_CACHE.get(key)
+    if cached is not None:
+        return cached
+    if v <= len(TOKEN_LAYER_ID):
+        layer_list = list(TOKEN_LAYER_ID[:v])
+    else:
+        layer_list = list(TOKEN_LAYER_ID) + [-1] * (v - len(TOKEN_LAYER_ID))
+    vocab_layers = torch.tensor(layer_list, dtype=torch.long, device=device)  # (V,)
+
+    # For each layer l in {0, 1, 2, 3}, bit value is 1 << (3 - l).
+    # For universal tokens (layer == -1), bit_for_vocab is 0 -> always active.
+    is_layered = vocab_layers >= 0  # (V,)
+    vocab_bits = torch.where(
+        is_layered,
+        torch.bitwise_left_shift(torch.ones_like(vocab_layers), 3 - vocab_layers.clamp(min=0)),
+        torch.zeros_like(vocab_layers),
+    )  # (V,)
+    val = (is_layered, vocab_bits)
+    _VOCAB_LAYER_MASK_CACHE[key] = val
+    return val
+
+
 def build_layer_ce_masks(
     target_ids,
     layer_masks,
@@ -462,20 +493,7 @@ def build_layer_ce_masks(
         raise ValueError(f"layer_masks shape {tuple(lm.shape)} incompatible with batch size {bsz}")
 
     v = int(vocab_size)
-    if v <= len(TOKEN_LAYER_ID):
-        layer_list = list(TOKEN_LAYER_ID[:v])
-    else:
-        layer_list = list(TOKEN_LAYER_ID) + [-1] * (v - len(TOKEN_LAYER_ID))
-    vocab_layers = torch.tensor(layer_list, dtype=torch.long, device=device)  # (V,)
-
-    # For each layer l in {0, 1, 2, 3}, bit value is 1 << (3 - l).
-    # For universal tokens (layer == -1), bit_for_vocab is 0 -> always active.
-    is_layered = vocab_layers >= 0  # (V,)
-    vocab_bits = torch.where(
-        is_layered,
-        torch.bitwise_left_shift(torch.ones_like(vocab_layers), 3 - vocab_layers.clamp(min=0)),
-        torch.zeros_like(vocab_layers),
-    )  # (V,)
+    is_layered, vocab_bits = _get_vocab_layer_bits(v, device)
 
     # (B, V): True iff vocab token v is active (either universal or its layer bit is set).
     active_vocab = (~is_layered).unsqueeze(0) | ((lm.unsqueeze(1) & vocab_bits.unsqueeze(0)) != 0)
@@ -513,8 +531,6 @@ def masked_layer_cross_entropy(
         target_ids, layer_masks, vocab_size=vocab_size
     )
     masked_logits = logits.masked_fill(logit_suppress_mask.unsqueeze(1), float("-inf"))
-    if not bool(target_mask.any()):
-        return logits.sum() * 0.0
 
     eps = float(label_smoothing)
     if eps <= 0.0:
@@ -524,13 +540,24 @@ def masked_layer_cross_entropy(
             torch.full_like(target_ids, -100, dtype=torch.long),
         )
         w = weight.to(device=logits.device, dtype=logits.dtype) if weight is not None else None
-        return F.cross_entropy(
+        ce_sum = F.cross_entropy(
             masked_logits.reshape(bsz * seq_len, vocab_size),
             masked_targets.reshape(bsz * seq_len),
             weight=w,
             ignore_index=-100,
             label_smoothing=0.0,
+            reduction="sum",
         )
+        if w is not None:
+            safe_tgt = target_ids.to(dtype=torch.long).clamp(min=0, max=max(0, vocab_size - 1))
+            denom = torch.where(
+                target_mask,
+                w.float()[safe_tgt],
+                torch.zeros((), device=logits.device, dtype=torch.float32),
+            ).sum()
+        else:
+            denom = target_mask.to(torch.float32).sum()
+        return (ce_sum.float() / denom.clamp(min=1e-8)).to(logits.dtype)
 
     # Manual active-class-only label smoothing in float32 for numerical stability.
     active_mask = ~logit_suppress_mask  # (B, V)
@@ -550,9 +577,9 @@ def masked_layer_cross_entropy(
     if weight is not None:
         w_f = weight.to(device=logits.device, dtype=per_tok.dtype)
         tok_w = torch.where(target_mask, w_f[safe_tgt], torch.zeros_like(per_tok))
-        loss = (per_tok * tok_w).sum() / tok_w.sum().clamp(min=1e-12)
+        loss = (per_tok * tok_w).sum() / tok_w.sum().clamp(min=1e-8)
     else:
-        loss = per_tok.sum() / valid_f.sum().clamp(min=1.0)
+        loss = per_tok.sum() / valid_f.sum().clamp(min=1e-8)
     return loss.to(logits.dtype)
 
 

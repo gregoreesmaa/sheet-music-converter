@@ -212,3 +212,132 @@ def test_real_hw_phone_photo_augment_speed_budget():
         times_ms.append((time.perf_counter() - t0) * 1000.0)
     med_ms = sorted(times_ms)[len(times_ms) // 2]
     assert med_ms < 60.0, f"apply_real_hw_phone_photo_augment median too slow: {med_ms:.2f} ms"
+
+
+def _naive_lcs_f1(seq_a, seq_b) -> float:
+    na, nb = len(seq_a), len(seq_b)
+    if na == 0 or nb == 0:
+        return 0.0
+    prev = [0] * (nb + 1)
+    for x in seq_a:
+        cur = [0] * (nb + 1)
+        for j, y in enumerate(seq_b, 1):
+            if x == y:
+                cur[j] = prev[j - 1] + 1
+            else:
+                a, b = prev[j], cur[j - 1]
+                cur[j] = a if a >= b else b
+        prev = cur
+    return (2.0 * prev[nb]) / float(na + nb)
+
+
+def test_lcs_f1_bitparallel_matches_naive_dp():
+    import align_gold_via_bekern as agb
+
+    rng = random.Random(20261202)
+    # Edge cases: empty, single, identical, disjoint
+    edge_pairs = [
+        ([], []),
+        ([], [1, 2, 3]),
+        ([5], [5]),
+        ([1, 2, 3], [4, 5, 6]),
+        ([-2, 0, 2, 4, -1], [-2, 0, 2, 4, -1]),
+    ]
+    for a, b in edge_pairs:
+        assert agb.lcs_f1(a, b) == _naive_lcs_f1(a, b)
+
+    # 50 random pairs (including negative pitch intervals and lengths up to 180)
+    for i in range(50):
+        na = rng.randint(1, 180)
+        nb = rng.randint(1, 180)
+        vocab_hi = rng.choice((4, 12, 24))
+        seq_a = [rng.randint(-vocab_hi, vocab_hi) for _ in range(na)]
+        seq_b = [rng.randint(-vocab_hi, vocab_hi) for _ in range(nb)]
+        got = agb.lcs_f1(seq_a, seq_b)
+        ref = _naive_lcs_f1(seq_a, seq_b)
+        assert abs(got - ref) == 0.0, f"Mismatch on pair {i}: got={got} ref={ref}"
+
+
+def _reference_tilt_shift_defocus(arr: np.ndarray, rng: random.Random) -> np.ndarray:
+    h, w = arr.shape[:2]
+    sigma = rng.uniform(1.2, 2.6)
+    blurred = uni_omr._fast_gaussian_blur(arr, sigma)
+    assert isinstance(blurred, np.ndarray)
+    ys = np.linspace(0.0, 1.0, h, dtype=np.float32)
+    mode = rng.choice(("top", "bottom", "band"))
+    ramp = max(0.08, rng.uniform(0.10, 0.22))
+    if mode == "top":
+        cut = rng.uniform(0.22, 0.46)
+        alpha = np.clip((cut + ramp * 0.5 - ys) / ramp, 0.0, 1.0)
+    elif mode == "bottom":
+        cut = rng.uniform(0.54, 0.78)
+        alpha = np.clip((ys - (cut - ramp * 0.5)) / ramp, 0.0, 1.0)
+    else:
+        center = rng.uniform(0.28, 0.72)
+        half_band = rng.uniform(0.15, 0.28)
+        dist = np.abs(ys - center)
+        alpha = np.clip((dist - half_band) / ramp, 0.0, 1.0)
+    a_u16 = np.clip(np.round(alpha * 256.0), 0.0, 256.0).astype(np.uint16).reshape(h, 1, 1)
+    if arr.ndim == 2:
+        a_u16 = a_u16.reshape(h, 1)
+    return ((arr.astype(np.uint16) * (256 - a_u16) + blurred.astype(np.uint16) * a_u16 + 128) >> 8).astype(np.uint8)
+
+
+def test_tilt_shift_defocus_roi_bitexact_matches_reference():
+    arr_rgb = np.asarray(_make_staff_page(192, 256, parchment=True), dtype=np.uint8)
+    arr_gray = arr_rgb[:, :, 0].copy()
+
+    for seed in range(24):
+        rng_fast = random.Random(seed)
+        rng_ref = random.Random(seed)
+        out_fast = uni_omr._apply_tilt_shift_defocus(arr_rgb, rng_fast)
+        out_ref = _reference_tilt_shift_defocus(arr_rgb, rng_ref)
+        max_diff = int(np.max(np.abs(out_fast.astype(np.int16) - out_ref.astype(np.int16))))
+        assert max_diff == 0, f"RGB tilt-shift ROI mismatch on seed={seed}: max_abs_diff={max_diff}"
+        assert rng_fast.random() == rng_ref.random(), f"RNG state diverged on seed={seed}"
+
+    # Verify 2D grayscale array bit-exactness as well
+    for seed in range(6):
+        rng_fast = random.Random(100 + seed)
+        rng_ref = random.Random(100 + seed)
+        out_fast = uni_omr._apply_tilt_shift_defocus(arr_gray, rng_fast)
+        out_ref = _reference_tilt_shift_defocus(arr_gray, rng_ref)
+        assert int(np.max(np.abs(out_fast.astype(np.int16) - out_ref.astype(np.int16)))) == 0
+
+
+def test_collate_uni_batch_single_fast_path():
+    # Exact multiple-of-16 dimensions -> B==1 fast path avoids full+copy
+    img_u8 = torch.randint(0, 255, (3, 64, 80), dtype=torch.uint8)
+    seq = torch.tensor([uni_omr.BOS_ID, uni_omr.EOS_ID], dtype=torch.long)
+    batch_u8 = uni_omr.collate_uni_batch([{"image": img_u8, "seq": seq, "sample_id": "s0"}])
+    assert batch_u8["images"].shape == (1, 3, 64, 80)
+    assert batch_u8["images"].dtype == torch.uint8
+    assert batch_u8["images"].data_ptr() == img_u8.data_ptr()
+    assert torch.equal(batch_u8["images"][0], img_u8)
+
+    img_f32 = torch.rand((3, 64, 80), dtype=torch.float32)
+    batch_f32 = uni_omr.collate_uni_batch([{"image": img_f32, "seq": seq, "sample_id": "s1"}])
+    assert batch_f32["images"].shape == (1, 3, 64, 80)
+    assert batch_f32["images"].dtype == torch.float32
+    assert batch_f32["images"].data_ptr() == img_f32.data_ptr()
+
+    # fixed_hw_buckets=True snaps upward -> pads with white (255) instead of fast path
+    img_small = torch.zeros((3, 64, 80), dtype=torch.uint8)
+    batch_pad = uni_omr.collate_uni_batch(
+        [{"image": img_small, "seq": seq, "sample_id": "s2"}],
+        fixed_hw_buckets=True,
+    )
+    assert batch_pad["images"].shape[2] >= 64 and batch_pad["images"].shape[3] >= 80
+    assert batch_pad["images"].data_ptr() != img_small.data_ptr()
+    assert int(batch_pad["images"][0, :, 64:, :].min()) == 255
+
+
+def test_archival_border_and_colorbar_fast_path():
+    pil_img = _make_staff_page(256, 320, parchment=True)
+    for seed in range(9):
+        out = uni_omr._apply_archival_border_and_colorbar(pil_img, random.Random(seed), (18, 16, 15))
+        assert isinstance(out, Image.Image)
+        assert out.mode == "RGB"
+        assert out.size == pil_img.size
+        # Outer border corner should be dark fill
+        assert max(out.getpixel((0, 0))) < 40

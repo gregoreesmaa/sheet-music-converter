@@ -152,6 +152,90 @@ def test_trigger_fires_on_rest_bar_excess_above_two():
     assert struct_mbr.should_trigger_struct_mbr({**base, "rest_bar_excess": 3}) is True
 
 
+def test_trigger_unreferenced_rest_bar_excess_skips_raw_count_and_uses_consec_run():
+    # Scattered full-bar rests (6 total, max consecutive = 2) MUST NOT false-trigger
+    # when rest_bar_excess_unreferenced=True (e.g., NorthStar without beKern GT).
+    scattered_toks = [
+        "clef-G2",
+        "bar-rest", "bar", "bar-rest", "bar", "4c", "bar",
+        "bar-rest", "bar", "4d", "bar",
+        "bar-rest", "bar", "bar-rest", "bar", "4e", "bar",
+        "bar-rest", "bar",
+    ]
+    base = {
+        "hit_eos": True,
+        "mean_logprob": -0.04,
+        "mtp_acc": 0.96,
+        "sys_count_pred": 4.0,
+        "emitted_sys": 4,
+        "rest_bar_excess": 6,
+        "toks": scattered_toks,
+    }
+    assert struct_mbr.max_consecutive_rest_bars(scattered_toks) == 2
+    # Via explicit keyword argument
+    assert (
+        struct_mbr.should_trigger_struct_mbr(base, rest_bar_excess_unreferenced=True)
+        is False
+    )
+    # Via metadata flag
+    assert (
+        struct_mbr.should_trigger_struct_mbr(
+            {**base, "rest_bar_excess_unreferenced": True}
+        )
+        is False
+    )
+    # Without toks when unreferenced, raw rest_bar_excess must not false-trigger
+    assert (
+        struct_mbr.should_trigger_struct_mbr(
+            {k: v for k, v in base.items() if k != "toks"},
+            rest_bar_excess_unreferenced=True,
+        )
+        is False
+    )
+
+    # 3 consecutive full-bar rests -> still below threshold (4)
+    consec_3 = ["clef-G2", "bar-rest", "bar", "bar-rest", "bar", "bar-rest", "bar", "4c", "bar"]
+    assert struct_mbr.max_consecutive_rest_bars(consec_3) == 3
+    assert (
+        struct_mbr.should_trigger_struct_mbr(
+            {**base, "toks": consec_3}, rest_bar_excess_unreferenced=True
+        )
+        is False
+    )
+
+    # 4 consecutive full-bar rests -> genuine rest-hallucination run -> triggers
+    consec_4 = [
+        "clef-G2",
+        "bar-rest", "bar", "bar-rest", "bar", "bar-rest", "bar", "bar-rest", "bar",
+    ]
+    assert struct_mbr.max_consecutive_rest_bars(consec_4) == 4
+    assert (
+        struct_mbr.should_trigger_struct_mbr(
+            {**base, "toks": consec_4}, rest_bar_excess_unreferenced=True
+        )
+        is True
+    )
+
+
+def test_trigger_sys_count_continuous_threshold_eliminates_half_rounding_jitter():
+    base = {
+        "hit_eos": True,
+        "mean_logprob": -0.05,
+        "mtp_acc": 0.95,
+        "emitted_sys": 4,
+        "rest_bar_excess": 0,
+    }
+    # +/-0.5 rounding boundary jitter (4.51 -> round=5, 3.49 -> round=3) must NOT trigger
+    assert struct_mbr.should_trigger_struct_mbr({**base, "sys_count_pred": 4.51}) is False
+    assert struct_mbr.should_trigger_struct_mbr({**base, "sys_count_pred": 3.49}) is False
+    # Just below 0.85 continuous threshold -> must NOT trigger
+    assert struct_mbr.should_trigger_struct_mbr({**base, "sys_count_pred": 4.84}) is False
+    assert struct_mbr.should_trigger_struct_mbr({**base, "sys_count_pred": 3.16}) is False
+    # At and above 0.85 continuous threshold -> MUST trigger
+    assert struct_mbr.should_trigger_struct_mbr({**base, "sys_count_pred": 4.85}) is True
+    assert struct_mbr.should_trigger_struct_mbr({**base, "sys_count_pred": 3.15}) is True
+
+
 # ---------------------------------------------------------------------------
 # 2. CLAHE & hi-res view generation tests
 # ---------------------------------------------------------------------------

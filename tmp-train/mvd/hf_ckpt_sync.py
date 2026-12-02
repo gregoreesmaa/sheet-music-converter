@@ -68,26 +68,32 @@ class Syncer(threading.Thread):
         self.out_dir, self.tag, self.repo_id, self.token = Path(out_dir), tag, repo_id, token
         self.uploaded = set(uploaded)
         self.interval = interval
-        self._upload = upload_fn or self._hf_upload
+        self._upload_fn = upload_fn
+        self._api: Optional[Any] = None
         self._halt = threading.Event()
         self._sig: Dict[str, Tuple[int, int]] = {}
         self.log = log
 
-    def _hf_upload(self, path: Path, repo_path: str) -> None:
-        from huggingface_hub import HfApi
+    def _get_api(self) -> Any:
+        if self._api is None:
+            from huggingface_hub import HfApi
 
-        HfApi(token=self.token).upload_file(path_or_fileobj=str(path), path_in_repo=repo_path,
-                                            repo_id=self.repo_id, repo_type="dataset")
+            self._api = HfApi(token=self.token)
+        return self._api
+
+    def _hf_upload(self, path: Path, repo_path: str) -> None:
+        self._get_api().upload_file(path_or_fileobj=str(path), path_in_repo=repo_path,
+                                    repo_id=self.repo_id, repo_type="dataset")
 
     def sync_once(self) -> int:
-        n = 0
+        pending_milestones: List[Tuple[int, Path, str]] = []
         for step, name in scan_new_milestones([p.name for p in self.out_dir.glob("*.pt")], self.uploaded):
             p = self.out_dir / name
-            self._upload(p, milestone_repo_path(self.tag, step))
-            self.uploaded.add(step)
-            n += 1
-            self.log(f"[sync] milestone {step} uploaded")
+            pending_milestones.append((step, p, milestone_repo_path(self.tag, step)))
+
         pre = latest_prefix(self.tag)
+        pending_rolling: List[Tuple[str, Tuple[int, int], Path, str]] = []
+        now = time.time()
         for fname in ROLLING_FILENAMES:
             p = self.out_dir / fname
             if not p.is_file():
@@ -96,12 +102,52 @@ class Syncer(threading.Thread):
             sig = (st.st_size, int(st.st_mtime))
             if self._sig.get(fname) == sig:
                 continue
-            if time.time() - st.st_mtime < 5:  # still being written (trainer writes tmp+rename, belt & braces)
+            if now - st.st_mtime < 5:  # still being written (trainer writes tmp+rename, belt & braces)
                 continue
-            self._upload(p, f"{pre}/{fname}")
+            pending_rolling.append((fname, sig, p, f"{pre}/{fname}"))
+
+        if not pending_milestones and not pending_rolling:
+            return 0
+
+        if self._upload_fn is not None:
+            n = 0
+            for step, p, repo_path in pending_milestones:
+                self._upload_fn(p, repo_path)
+                self.uploaded.add(step)
+                n += 1
+                self.log(f"[sync] milestone {step} uploaded")
+            for fname, sig, p, repo_path in pending_rolling:
+                self._upload_fn(p, repo_path)
+                self._sig[fname] = sig
+                n += 1
+            return n
+
+        from huggingface_hub import CommitOperationAdd
+
+        ops = [
+            CommitOperationAdd(path_in_repo=repo_path, path_or_fileobj=str(p))
+            for _, p, repo_path in pending_milestones
+        ] + [
+            CommitOperationAdd(path_in_repo=repo_path, path_or_fileobj=str(p))
+            for _, _, p, repo_path in pending_rolling
+        ]
+        parts = []
+        if pending_milestones:
+            parts.append("milestones=" + ",".join(str(step) for step, _, _ in pending_milestones))
+        if pending_rolling:
+            parts.append("rolling=" + ",".join(fname for fname, _, _, _ in pending_rolling))
+        self._get_api().create_commit(
+            repo_id=self.repo_id,
+            repo_type="dataset",
+            operations=ops,
+            commit_message=f"sync {self.tag}: {'; '.join(parts)}",
+        )
+        for step, _, _ in pending_milestones:
+            self.uploaded.add(step)
+            self.log(f"[sync] milestone {step} uploaded")
+        for fname, sig, _, _ in pending_rolling:
             self._sig[fname] = sig
-            n += 1
-        return n
+        return len(ops)
 
     def run(self) -> None:
         while not self._halt.wait(self.interval):
@@ -112,6 +158,8 @@ class Syncer(threading.Thread):
 
     def stop(self, final: bool = True) -> None:
         self._halt.set()
+        if self.is_alive() and threading.current_thread() is not self:
+            self.join(timeout=120.0)
         if final:
             try:
                 self.sync_once()

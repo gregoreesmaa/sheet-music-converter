@@ -161,12 +161,59 @@ def _fast_tok_lcs_f1(pred_toks: Sequence[str], ref_toks: Sequence[str]) -> float
     return (2.0 * float(lcs_len)) / float(n_p + n_r)
 
 
+@dataclass
+class _ParsedRef:
+    """Pre-parsed reference sequence reused across all ``G`` rollouts of a page."""
+
+    ref_clean: List[str]
+    is_neg_control: bool
+    n_sys_ref: int
+    ref_bars: List[Any]
+    rest_ref: int
+    max_voice_ref: int
+    n_staff_ref: int
+
+
+def _prepare_ref(
+    ref_toks: Union[str, Sequence[str], Sequence[int]],
+    *,
+    id2tok: Optional[Id2Tok] = None,
+    is_neg_control: Optional[bool] = None,
+) -> _ParsedRef:
+    """Normalize and structurally parse a reference sequence once per page."""
+    ref_clean = _normalize_tokens(ref_toks, id2tok=id2tok)
+    neg_ctrl = (len(ref_clean) == 0) if is_neg_control is None else bool(is_neg_control)
+    if neg_ctrl and len(ref_clean) == 0:
+        return _ParsedRef(
+            ref_clean=ref_clean,
+            is_neg_control=True,
+            n_sys_ref=0,
+            ref_bars=[],
+            rest_ref=0,
+            max_voice_ref=0,
+            n_staff_ref=0,
+        )
+    ref_music = _strip_layer3_and_schema(ref_clean)
+    n_sys_ref, ref_bars, rest_ref, max_voice_ref = rlvr_verifier._parse_bekern_structure(ref_music)
+    n_staff_ref = sum(1 for t in ref_music if t == "<staff>")
+    return _ParsedRef(
+        ref_clean=ref_clean,
+        is_neg_control=False,
+        n_sys_ref=n_sys_ref,
+        ref_bars=ref_bars,
+        rest_ref=rest_ref,
+        max_voice_ref=max_voice_ref,
+        n_staff_ref=n_staff_ref,
+    )
+
+
 def compute_omr_sequence_reward(
     pred_toks: Union[str, Sequence[str], Sequence[int]],
     ref_toks: Union[str, Sequence[str], Sequence[int]],
     *,
     id2tok: Optional[Id2Tok] = None,
     is_neg_control: Optional[bool] = None,
+    _parsed_ref: Optional[_ParsedRef] = None,
 ) -> Dict[str, Any]:
     """Compute composite sequence-level OMR reward in pure Python (< 5 ms/sample on CPU).
 
@@ -177,14 +224,18 @@ def compute_omr_sequence_reward(
             - 0.50 * nc_fp_penalty``
 
     Negative-control rows (``ref_toks == []``):
-      ``R = +1.0`` if ``pred_toks == []`` (clean abstention),
-      else ``-1.0 * min(1.0, len(pred_toks) / 20.0)``.
+      ``R = +1.0`` iff ``pred_toks == []`` (clean abstention),
+      else ``-0.50 - 0.50 * min(1.0, len(pred_toks) / 10.0)`` (step-floor penalty).
     """
     pred_clean = _normalize_tokens(pred_toks, id2tok=id2tok)
-    ref_clean = _normalize_tokens(ref_toks, id2tok=id2tok)
+    pr = (
+        _parsed_ref
+        if _parsed_ref is not None
+        else _prepare_ref(ref_toks, id2tok=id2tok, is_neg_control=is_neg_control)
+    )
+    ref_clean = pr.ref_clean
 
-    neg_ctrl = (len(ref_clean) == 0) if is_neg_control is None else bool(is_neg_control)
-    if neg_ctrl and len(ref_clean) == 0:
+    if pr.is_neg_control:
         if len(pred_clean) == 0:
             return {
                 "reward": 1.0,
@@ -203,9 +254,9 @@ def compute_omr_sequence_reward(
                 "n_staff_pred": 0,
                 "n_staff_ref": 0,
             }
-        nc_fp = min(1.0, float(len(pred_clean)) / 20.0)
+        nc_fp = 0.50 + 0.50 * min(1.0, float(len(pred_clean)) / 10.0)
         return {
-            "reward": float(-1.0 * nc_fp),
+            "reward": float(-nc_fp),
             "tok_lcs": 0.0,
             "bar_note_f1": 0.0,
             "sys_completeness": 0.0,
@@ -227,10 +278,12 @@ def compute_omr_sequence_reward(
 
     # 2. Music-layer structural parse (strip <schema:*> & Layer-3 text spans)
     pred_music = _strip_layer3_and_schema(pred_clean)
-    ref_music = _strip_layer3_and_schema(ref_clean)
 
     n_sys_pred, pred_bars, rest_pred, max_voice_pred = rlvr_verifier._parse_bekern_structure(pred_music)
-    n_sys_ref, ref_bars, rest_ref, max_voice_ref = rlvr_verifier._parse_bekern_structure(ref_music)
+    n_sys_ref = pr.n_sys_ref
+    ref_bars = pr.ref_bars
+    rest_ref = pr.rest_ref
+    max_voice_ref = pr.max_voice_ref
 
     # 3. Per-bar pitched-note multiset F1
     bar_note_f1 = rlvr_verifier._compute_bar_note_f1(pred_bars, ref_bars)
@@ -251,7 +304,7 @@ def compute_omr_sequence_reward(
 
     # 6. <staff> and multi-voice drop consistency penalty
     n_staff_pred = sum(1 for t in pred_music if t == "<staff>")
-    n_staff_ref = sum(1 for t in ref_music if t == "<staff>")
+    n_staff_ref = pr.n_staff_ref
     staff_sep_drop = (
         max(0.0, float(n_staff_ref - n_staff_pred) / float(n_staff_ref))
         if n_staff_ref > 0
@@ -309,8 +362,17 @@ def _model_vocab_size(model: nn.Module) -> int:
     return int(bekern_full.LEGACY_VOCAB_SIZE)
 
 
+_SUPPORTS_KWARG_CACHE: Dict[Tuple[Any, str], bool] = {}
+
+
 def _supports_kwarg(fn: Any, name: str) -> bool:
-    return name in inspect.signature(fn).parameters
+    key = (getattr(fn, "__func__", fn), name)
+    cached = _SUPPORTS_KWARG_CACHE.get(key)
+    if cached is not None:
+        return cached
+    res = name in inspect.signature(fn).parameters
+    _SUPPORTS_KWARG_CACHE[key] = res
+    return res
 
 
 def _encode_v2_with_coord(
@@ -336,12 +398,41 @@ def _repeat_optional_tensor(t: Optional[torch.Tensor], repeats: int) -> Optional
     return t.repeat_interleave(repeats, dim=0)
 
 
+def _repeat_past_kvs(past_kvs: Any, repeats: int) -> Any:
+    """Repeat precomputed cross-attention K/V banks along the batch dim by ``repeats``."""
+    if past_kvs is None or repeats == 1:
+        return past_kvs
+    if isinstance(past_kvs, dict):
+        return {
+            "self_banks": list(past_kvs["self_banks"]),
+            "cross_banks": [
+                (k.repeat_interleave(repeats, dim=0), v.repeat_interleave(repeats, dim=0))
+                for k, v in past_kvs["cross_banks"]
+            ],
+        }
+    return [
+        (
+            self_kv,
+            (
+                cross_kv[0].repeat_interleave(repeats, dim=0),
+                cross_kv[1].repeat_interleave(repeats, dim=0),
+            )
+            if cross_kv is not None
+            else None,
+        )
+        for self_kv, cross_kv in past_kvs
+    ]
+
+
 def _decode_v2_step(
     model: nn.Module,
     cur_ids: torch.Tensor,
     memory: Optional[Any],
     past_kvs: Optional[Any],
     coord_feat: Optional[torch.Tensor] = None,
+    *,
+    has_return_aux: Optional[bool] = None,
+    has_coord_feat: Optional[bool] = None,
 ) -> Tuple[torch.Tensor, Any]:
     """Run one KV-cached decoder step on ``UniOMRv2Net`` (supports CoordKey-CA & YOCO-CLA)."""
     kwargs: Dict[str, Any] = dict(
@@ -351,10 +442,15 @@ def _decode_v2_step(
         use_cache=True,
         apply_tok_dropout=False,
     )
-    if _supports_kwarg(model.decode_tokens, "return_aux"):
+    if has_return_aux is None:
+        has_return_aux = _supports_kwarg(model.decode_tokens, "return_aux")
+    if has_return_aux:
         kwargs["return_aux"] = False
-    if coord_feat is not None and _supports_kwarg(model.decode_tokens, "coord_feat"):
-        kwargs["coord_feat"] = coord_feat
+    if coord_feat is not None:
+        if has_coord_feat is None:
+            has_coord_feat = _supports_kwarg(model.decode_tokens, "coord_feat")
+        if has_coord_feat:
+            kwargs["coord_feat"] = coord_feat
     out = model.decode_tokens(cur_ids, **kwargs)
     return out[0], out[2]
 
@@ -394,7 +490,13 @@ def sample_v2_rollouts(
     keep_ratio_override: Optional[float] = None,
     amp_dtype: Optional[torch.dtype] = None,
 ) -> rlvr_grpo.RolloutBatch:
-    """Sample ``G`` rollouts per page under ``BekernFullGrammarState`` (746) or ``PrefixState`` (265)."""
+    """Sample ``G`` rollouts per page under ``BekernFullGrammarState`` (746) or ``PrefixState`` (265).
+
+    Uses ``@torch.no_grad()`` (rather than ``torch.inference_mode()``) because the
+    trainable ``model`` lazily populates RoPE caches (``rope1d``, ``encoder.rope2d``,
+    ``encoder.axial_rope``) on unseen ``(H, W, L)`` shapes; allocating those caches
+    under ``inference_mode()`` would poison the subsequent autograd backward pass.
+    """
     G = int(group_size)
     if G < 1:
         raise ValueError(f"group_size must be >= 1, got {G}")
@@ -410,19 +512,31 @@ def sample_v2_rollouts(
         vocab_size = _model_vocab_size(model)
         pad_id, bos_id, eos_id, _, tok_to_id, _ = eval_s31._vocab_spec(vocab_size)
 
+        # Hoist signature checks once outside the decode loop
+        has_return_aux = _supports_kwarg(model.decode_tokens, "return_aux")
+        has_coord_feat = _supports_kwarg(model.decode_tokens, "coord_feat")
+
         with torch.amp.autocast("cuda", dtype=amp_dtype, enabled=use_amp):
             mem, coord_feat = _encode_v2_with_coord(
                 model, images, keep_ratio_override=keep_ratio_override
             )
-        mem_exp = rlvr_grpo._repeat_memory(mem, G)
-        coord_exp = _repeat_optional_tensor(coord_feat, G)
+            if hasattr(model, "precompute_cross_kv"):
+                past_kvs: Optional[Any] = _repeat_past_kvs(
+                    model.precompute_cross_kv(mem, coord_feat=coord_feat), G
+                )
+                mem_exp: Optional[Any] = None
+                coord_exp: Optional[torch.Tensor] = None
+            else:
+                mem_exp = rlvr_grpo._repeat_memory(mem, G)
+                coord_exp = _repeat_optional_tensor(coord_feat, G)
+                past_kvs = None
 
         N = B * G
         cur_ids = torch.full((N, 1), bos_id, dtype=torch.long, device=device)
-        past_kvs: Optional[Any] = None
-        finished = torch.zeros(N, dtype=torch.bool, device=device)
+        finished_cpu: List[bool] = [False] * N
 
         states: Optional[List[Any]] = None
+        allowed_idx_cache: Dict[Tuple[int, ...], torch.Tensor] = {}
         if use_grammar:
             states = [
                 eval_s31._make_grammar_state(
@@ -431,9 +545,9 @@ def sample_v2_rollouts(
                 for _ in range(N)
             ]
 
-        out_tokens: List[torch.Tensor] = [cur_ids]
-        old_lp_steps: List[torch.Tensor] = []
-        mask_steps: List[torch.Tensor] = []
+        out_tokens_cpu: List[torch.Tensor] = [torch.full((N, 1), bos_id, dtype=torch.long)]
+        old_lp_steps_cpu: List[torch.Tensor] = []
+        mask_steps_cpu: List[torch.Tensor] = []
 
         for _ in range(int(max_len)):
             with torch.amp.autocast("cuda", dtype=amp_dtype, enabled=use_amp):
@@ -443,70 +557,83 @@ def sample_v2_rollouts(
                     memory=mem_exp if past_kvs is None else None,
                     past_kvs=past_kvs,
                     coord_feat=coord_exp if past_kvs is None else None,
+                    has_return_aux=has_return_aux,
+                    has_coord_feat=has_coord_feat,
                 )
-            raw_step = logits[:, -1, :].float()  # (N, V)
-            raw_log_probs = F.log_softmax(raw_step, dim=-1)
+            # Single D2H transfer per step; all FSA masking, top-p sampling & EOS checks run on CPU
+            raw_step_cpu = logits[:, -1, :].float().cpu()  # (N, V)
+            raw_log_probs_cpu = F.log_softmax(raw_step_cpu, dim=-1)
 
             if states is not None:
-                masked_step = torch.full_like(raw_step, float("-inf"))
+                masked_step_cpu = torch.full_like(raw_step_cpu, float("-inf"))
                 for idx in range(N):
-                    if bool(finished[idx]):
-                        masked_step[idx, pad_id] = 0.0
+                    if finished_cpu[idx]:
+                        masked_step_cpu[idx, pad_id] = 0.0
                         continue
                     allowed = eval_s31._allowed_ids_for_state(states[idx], vocab_size)
                     if allowed:
-                        idx_t = torch.tensor(allowed, dtype=torch.long, device=device)
-                        masked_step[idx, idx_t] = raw_step[idx, idx_t]
+                        key = tuple(allowed)
+                        idx_t = allowed_idx_cache.get(key)
+                        if idx_t is None:
+                            idx_t = torch.tensor(allowed, dtype=torch.long)
+                            allowed_idx_cache[key] = idx_t
+                        masked_step_cpu[idx, idx_t] = raw_step_cpu[idx, idx_t]
                     else:
-                        masked_step[idx] = raw_step[idx]
-                sample_logits = masked_step
+                        masked_step_cpu[idx] = raw_step_cpu[idx]
+                sample_logits_cpu = masked_step_cpu
             else:
-                sample_logits = raw_step.clone()
-                sample_logits[:, pad_id] = float("-inf")
-                sample_logits[:, bos_id] = float("-inf")
+                sample_logits_cpu = raw_step_cpu.clone()
+                sample_logits_cpu[:, pad_id] = float("-inf")
+                sample_logits_cpu[:, bos_id] = float("-inf")
 
-            next_tok = rlvr_grpo.sample_top_p(
-                sample_logits, temperature=temperature, top_p=top_p
+            next_tok_cpu = rlvr_grpo.sample_top_p(
+                sample_logits_cpu, temperature=temperature, top_p=top_p
             )
-            active = ~finished
-            next_tok = torch.where(active, next_tok, torch.full_like(next_tok, pad_id))
+            active_cpu = [not f for f in finished_cpu]
+            next_tok_list = next_tok_cpu.tolist()
+            for idx in range(N):
+                if not active_cpu[idx]:
+                    next_tok_list[idx] = pad_id
 
-            step_lp = raw_log_probs.gather(-1, next_tok.unsqueeze(-1)).squeeze(-1)
-            step_lp = torch.where(active, step_lp, torch.zeros_like(step_lp))
+            next_tok_cpu = torch.tensor(next_tok_list, dtype=torch.long)
+            active_mask_cpu = torch.tensor(active_cpu, dtype=torch.float32)
 
-            out_tokens.append(next_tok.unsqueeze(1))
-            old_lp_steps.append(step_lp.unsqueeze(1))
-            mask_steps.append(active.to(torch.float32).unsqueeze(1))
+            step_lp_cpu = raw_log_probs_cpu.gather(-1, next_tok_cpu.unsqueeze(-1)).squeeze(-1)
+            step_lp_cpu = step_lp_cpu * active_mask_cpu
+
+            out_tokens_cpu.append(next_tok_cpu.unsqueeze(1))
+            old_lp_steps_cpu.append(step_lp_cpu.unsqueeze(1))
+            mask_steps_cpu.append(active_mask_cpu.unsqueeze(1))
 
             if states is not None:
                 for idx in range(N):
-                    if bool(active[idx]):
+                    if active_cpu[idx]:
                         states[idx] = eval_s31._advance_grammar_state(
                             states[idx],
-                            int(next_tok[idx].item()),
+                            next_tok_list[idx],
                             strict=strict_grammar,
                             vocab_size=vocab_size,
                         )
 
-            finished = finished | (next_tok == eos_id)
-            if bool(finished.all()):
+            for idx in range(N):
+                if not finished_cpu[idx] and next_tok_list[idx] == eos_id:
+                    finished_cpu[idx] = True
+            if all(finished_cpu):
                 break
-            cur_ids = next_tok.unsqueeze(1)
+            cur_ids = next_tok_cpu.unsqueeze(1).to(device, non_blocking=True)
 
-        seq_flat = torch.cat(out_tokens, dim=1)         # (B*G, L)
-        old_lp_flat = torch.cat(old_lp_steps, dim=1)    # (B*G, L-1)
-        mask_flat = torch.cat(mask_steps, dim=1)        # (B*G, L-1)
+        seq_flat_cpu = torch.cat(out_tokens_cpu, dim=1)       # (B*G, L)
+        old_lp_flat_cpu = torch.cat(old_lp_steps_cpu, dim=1)  # (B*G, L-1)
+        mask_flat_cpu = torch.cat(mask_steps_cpu, dim=1)      # (B*G, L-1)
 
-        L = int(seq_flat.shape[1])
-        seq_ids = seq_flat.view(B, G, L)
-        old_log_probs = old_lp_flat.view(B, G, L - 1)
-        action_mask = mask_flat.view(B, G, L - 1)
+        L = int(seq_flat_cpu.shape[1])
+        seq_ids_cpu = seq_flat_cpu.view(B, G, L)
 
         decoded: List[List[List[str]]] = []
         for b in range(B):
             row: List[List[str]] = []
             for g in range(G):
-                ids_list = seq_ids[b, g].tolist()
+                ids_list = seq_ids_cpu[b, g].tolist()
                 row.append(
                     eval_s31.decode_uni_compat(
                         ids_list, vocab_size=vocab_size, skip_special=True
@@ -514,12 +641,17 @@ def sample_v2_rollouts(
                 )
             decoded.append(row)
 
+        seq_ids = seq_ids_cpu.to(device, non_blocking=True)
+        old_log_probs = old_lp_flat_cpu.view(B, G, L - 1).to(device, non_blocking=True)
+        action_mask = mask_flat_cpu.view(B, G, L - 1).to(device, non_blocking=True)
+        terminated_eos = torch.tensor(finished_cpu, dtype=torch.bool, device=device).view(B, G)
+
         return rlvr_grpo.RolloutBatch(
             seq_ids=seq_ids,
             old_log_probs=old_log_probs,
             action_mask=action_mask,
             decoded_tokens=decoded,
-            terminated_eos=finished.view(B, G),
+            terminated_eos=terminated_eos,
         )
     finally:
         if was_training:
@@ -542,9 +674,15 @@ def compute_v2_sequence_logprobs(
         raise ValueError(f"seq_ids length must be >= 2 (BOS + >=1 token), got {L}")
 
     use_amp = (amp_dtype is not None) and (images.device.type == "cuda")
+    first_param = next(model.parameters(), None)
+    img_in = (
+        images.to(dtype=first_param.dtype)
+        if (first_param is not None and first_param.dtype != images.dtype and not use_amp)
+        else images
+    )
     with torch.amp.autocast("cuda", dtype=amp_dtype, enabled=use_amp):
         mem, coord_feat = _encode_v2_with_coord(
-            model, images, keep_ratio_override=keep_ratio_override
+            model, img_in, keep_ratio_override=keep_ratio_override
         )
         mem_exp = rlvr_grpo._repeat_memory(mem, G)
         coord_exp = _repeat_optional_tensor(coord_feat, G)
@@ -554,8 +692,12 @@ def compute_v2_sequence_logprobs(
         tgt_ids = flat_seq[:, 1:]
 
         logits = _decode_v2_full(model, inp_ids, mem_exp, coord_feat=coord_exp)
-    log_probs = F.log_softmax(logits.float(), dim=-1)
-    tok_lp = log_probs.gather(-1, tgt_ids.unsqueeze(-1)).squeeze(-1)
+    V = int(logits.shape[-1])
+    tok_lp = -F.cross_entropy(
+        logits.float().reshape(-1, V),
+        tgt_ids.reshape(-1),
+        reduction="none",
+    )
     return tok_lp.view(B, G, L - 1)
 
 
@@ -599,11 +741,12 @@ def grpo_rlvr_step(
 ) -> Tuple[torch.Tensor, Dict[str, Any]]:
     """Run one complete EXP-L1 GRPO/RLVR step on a batch of pages.
 
-    1. Samples ``G`` FSA-constrained rollouts per page.
-    2. Scores each rollout with ``compute_omr_sequence_reward``.
-    3. Computes group-normalized advantages ``(r_i - mean(r)) / (std(r) + 1e-6)``.
-    4. Evaluates current policy & frozen EMA reference log-probs.
-    5. Computes clipped GRPO surrogate + KL-to-reference penalty (``--kl-beta 0.04``).
+    1. Pre-parses references once per page and caps ``neg_control`` rollout length to 64.
+    2. Samples ``G`` FSA-constrained rollouts per page.
+    3. Scores each rollout with ``compute_omr_sequence_reward``.
+    4. Computes group-normalized advantages ``(r_i - mean(r)) / (std(r) + 1e-6)``.
+    5. Evaluates current policy & frozen EMA reference log-probs.
+    6. Computes clipped GRPO surrogate + KL-to-reference penalty (``--kl-beta 0.04``).
     """
     c = cfg if cfg is not None else GRPOTrainerConfig()
     B = int(images.shape[0])
@@ -612,11 +755,15 @@ def grpo_rlvr_step(
             f"Expected {B} reference sequences to match images batch, got {len(ref_tokens_batch)}"
         )
 
+    parsed_refs = [_prepare_ref(ref_b) for ref_b in ref_tokens_batch]
+    all_neg_ctrl = all(pr.is_neg_control for pr in parsed_refs)
+    eff_max_len = min(int(c.max_len), 64) if all_neg_ctrl else int(c.max_len)
+
     rollouts = sample_v2_rollouts(
         model,
         images,
         group_size=c.group_size,
-        max_len=c.max_len,
+        max_len=eff_max_len,
         temperature=c.temperature,
         top_p=c.top_p,
         use_grammar=c.use_grammar,
@@ -626,7 +773,6 @@ def grpo_rlvr_step(
     )
 
     G = int(c.group_size)
-    rewards = torch.zeros((B, G), dtype=torch.float32, device=images.device)
     metric_keys = (
         "tok_lcs",
         "bar_note_f1",
@@ -637,17 +783,25 @@ def grpo_rlvr_step(
     )
     sums: Dict[str, float] = {k: 0.0 for k in metric_keys}
     n_neg_ctrl = 0
+    rewards_rows: List[List[float]] = []
 
     for b in range(B):
-        ref_b = ref_tokens_batch[b]
+        pr_b = parsed_refs[b]
+        if pr_b.is_neg_control:
+            n_neg_ctrl += 1
+        row_rewards: List[float] = []
         for g in range(G):
-            res = compute_omr_sequence_reward(rollouts.decoded_tokens[b][g], ref_b)
-            rewards[b, g] = float(res["reward"])
-            if g == 0 and res["is_neg_control"]:
-                n_neg_ctrl += 1
+            res = compute_omr_sequence_reward(
+                rollouts.decoded_tokens[b][g],
+                ref_tokens_batch[b],
+                _parsed_ref=pr_b,
+            )
+            row_rewards.append(float(res["reward"]))
             for k in metric_keys:
                 sums[k] += float(res[k])
+        rewards_rows.append(row_rewards)
 
+    rewards = torch.tensor(rewards_rows, dtype=torch.float32, device=images.device)
     advantages = rlvr_grpo.compute_group_advantages(rewards, eps=c.adv_eps)
 
     new_log_probs = compute_v2_sequence_logprobs(
@@ -657,7 +811,7 @@ def grpo_rlvr_step(
         keep_ratio_override=c.keep_ratio_override,
         amp_dtype=amp_dtype,
     )
-    with torch.no_grad():
+    with torch.inference_mode():
         ref_was_training = ref_model.training
         ref_model.eval()
         try:
@@ -671,6 +825,7 @@ def grpo_rlvr_step(
         finally:
             if ref_was_training:
                 ref_model.train()
+    ref_log_probs = ref_log_probs.clone()
 
     loss_dict = rlvr_grpo.grpo_loss(
         new_log_probs,
@@ -683,6 +838,8 @@ def grpo_rlvr_step(
     )
 
     denom = float(max(1, B * G))
+    group_std = rewards.std(dim=-1, unbiased=False)
+    zero_var_frac = float((group_std < 1e-4).float().mean().item())
     stats: Dict[str, Any] = {
         "loss": float(loss_dict["loss"].detach().item()),
         "pg_loss": float(loss_dict["pg_loss"].detach().item()),
@@ -691,6 +848,7 @@ def grpo_rlvr_step(
         "clip_frac": float(loss_dict["clip_frac"].detach().item()),
         "mean_reward": float(rewards.mean().item()),
         "std_reward": float(rewards.std(unbiased=False).item()),
+        "zero_var_frac": zero_var_frac,
         "mean_tok_lcs": sums["tok_lcs"] / denom,
         "mean_bar_note_f1": sums["bar_note_f1"] / denom,
         "mean_sys_completeness": sums["sys_completeness"] / denom,
@@ -890,6 +1048,7 @@ def run_cpu_smoke(args: argparse.Namespace) -> Dict[str, Any]:
             "pg_loss": float(stats["pg_loss"]),
             "kl_loss": float(stats["kl_loss"]),
             "mean_reward": float(stats["mean_reward"]),
+            "zero_var_frac": float(stats["zero_var_frac"]),
             "grad_norm": grad_norm,
         }
         history.append(entry)
@@ -897,7 +1056,8 @@ def run_cpu_smoke(args: argparse.Namespace) -> Dict[str, Any]:
             f"[cpu-smoke] step={step}/{n_steps} vocab={cfg.vocab_size} "
             f"aniso={cfg.aniso_patch_merger} loss={entry['loss']:.4f} "
             f"pg={entry['pg_loss']:.4f} kl={entry['kl_loss']:.4f} "
-            f"rew={entry['mean_reward']:.4f} grad_norm={grad_norm:.4f}"
+            f"rew={entry['mean_reward']:.4f} zvar={entry['zero_var_frac']:.2f} "
+            f"grad_norm={grad_norm:.4f}"
         )
 
     return {"vocab_size": int(cfg.vocab_size), "steps": n_steps, "history": history}
@@ -937,6 +1097,9 @@ def train_grpo_rlvr(args: argparse.Namespace) -> None:
     else:
         ref_model = make_frozen_reference(model)
 
+    if amp_dtype == torch.bfloat16 and device.type == "cuda":
+        ref_model = ref_model.to(dtype=torch.bfloat16)
+
     rows = train_uni_v2.load_fullpage_manifest_rows(Path(args.manifest))
     if not rows:
         raise RuntimeError(f"No valid rows found in manifest: {args.manifest}")
@@ -946,11 +1109,13 @@ def train_grpo_rlvr(args: argparse.Namespace) -> None:
         f"max_mem={cfg.max_mem_tokens}, kl_beta={args.kl_beta}, G={args.group_size})"
     )
 
-    optimizer = torch.optim.AdamW(
-        model.parameters(),
+    adamw_kwargs: Dict[str, Any] = dict(
         lr=float(args.lr),
         weight_decay=float(args.weight_decay),
     )
+    if device.type == "cuda":
+        adamw_kwargs["fused"] = True
+    optimizer = torch.optim.AdamW(model.parameters(), **adamw_kwargs)
 
     grpo_cfg = GRPOTrainerConfig(
         group_size=int(args.group_size),
@@ -973,6 +1138,7 @@ def train_grpo_rlvr(args: argparse.Namespace) -> None:
     for step in range(1, int(args.max_steps) + 1):
         optimizer.zero_grad(set_to_none=True)
         accum_loss = 0.0
+        accum_zero_var = 0.0
         last_stats: Dict[str, Any] = {}
 
         for _ in range(grad_accum):
@@ -998,6 +1164,7 @@ def train_grpo_rlvr(args: argparse.Namespace) -> None:
             if torch.isfinite(scaled_loss):
                 scaled_loss.backward()
                 accum_loss += float(scaled_loss.detach().item())
+            accum_zero_var += float(stats.get("zero_var_frac", 0.0))
             last_stats = stats
 
         grad_norm = float(torch.nn.utils.clip_grad_norm_(model.parameters(), float(args.grad_clip)))
@@ -1005,10 +1172,12 @@ def train_grpo_rlvr(args: argparse.Namespace) -> None:
 
         if step == 1 or (step % max(1, int(args.log_every)) == 0) or step == int(args.max_steps):
             elapsed = time.perf_counter() - t0
+            mean_zvar = accum_zero_var / float(grad_accum)
             print(
                 f"[grpo] step={step}/{args.max_steps} loss={accum_loss:.4f} "
                 f"pg={last_stats.get('pg_loss', 0.0):.4f} kl={last_stats.get('kl_loss', 0.0):.4f} "
                 f"rew={last_stats.get('mean_reward', 0.0):.4f} "
+                f"zvar={mean_zvar:.2f} "
                 f"lcs={last_stats.get('mean_tok_lcs', 0.0):.3f} "
                 f"barF1={last_stats.get('mean_bar_note_f1', 0.0):.3f} "
                 f"sys={last_stats.get('mean_sys_completeness', 0.0):.3f} "

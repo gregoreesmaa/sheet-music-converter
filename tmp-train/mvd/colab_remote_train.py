@@ -13,11 +13,13 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tarfile
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 REPO = Path("/content/repo")
 MVD = REPO / "tmp-train" / "mvd"
@@ -49,18 +51,84 @@ def shard_marker_path(data_root: Path, hf_path: str) -> Path:
     return data_root / ".extracted" / f"{safe}.done"
 
 
-def _dl(token: str, repo_id: str, hf_path: str, dst: Path) -> Path:
+def _dl(token: str, repo_id: str, hf_path: str, dst: Path, cache_dir: Optional[Path] = None) -> Path:
     from huggingface_hub import hf_hub_download
 
     dst.parent.mkdir(parents=True, exist_ok=True)
-    cache = Path("/tmp/hf_dl_cache")
+    cache = cache_dir if cache_dir is not None else Path("/tmp/hf_dl_cache")
     p = hf_hub_download(repo_id=repo_id, repo_type="dataset", filename=hf_path, token=token, local_dir=str(cache))
     os.replace(p, dst)
     return dst
 
 
+def _extract_archive(archive_path: Path, dst: Path) -> None:
+    dst.mkdir(parents=True, exist_ok=True)
+    name_lower = archive_path.name.lower()
+    is_gz = name_lower.endswith(".tar.gz") or name_lower.endswith(".tgz")
+    tar_bin = shutil.which("tar")
+    if tar_bin:
+        if is_gz:
+            pigz_bin = shutil.which("pigz")
+            if pigz_bin:
+                cmd = [tar_bin, "--use-compress-program", pigz_bin, "-xf", str(archive_path), "-C", str(dst)]
+            else:
+                cmd = [tar_bin, "-xzf", str(archive_path), "-C", str(dst)]
+        else:
+            cmd = [tar_bin, "-xf", str(archive_path), "-C", str(dst)]
+        res = subprocess.run(cmd, capture_output=True, text=True)
+        if res.returncode == 0:
+            return
+        log(f"native tar rc={res.returncode} for {archive_path.name}, falling back to tarfile: {res.stderr.strip()}")
+    with tarfile.open(archive_path) as tf:
+        try:
+            tf.extractall(dst, filter="data")
+        except TypeError:
+            tf.extractall(dst)
+
+
+def _download_and_extract_shards(
+    token: str,
+    repo_id: str,
+    data_shards: Sequence[Sequence[str]],
+    data_root: Path,
+    max_workers: int = 4,
+) -> None:
+    pending: List[Tuple[int, str, str, Path]] = []
+    for idx, (hf_path, subdir) in enumerate(data_shards):
+        marker = shard_marker_path(data_root, hf_path)
+        if marker.is_file():
+            continue
+        pending.append((idx, hf_path, subdir, marker))
+    if not pending:
+        return
+
+    workers = max(1, min(max_workers, len(pending)))
+    log(f"downloading + extracting {len(pending)} shard(s) with {workers} parallel worker(s)")
+
+    def _process_one(item: Tuple[int, str, str, Path]) -> str:
+        idx, hf_path, subdir, marker = item
+        suffix = ".tar.gz" if hf_path.lower().endswith((".tar.gz", ".tgz")) else ".tar"
+        shard_tmp = Path(f"/tmp/hf_shard_work_{idx:03d}")
+        tp = shard_tmp / f"shard_{idx:03d}{suffix}"
+        dst = data_root / subdir
+        try:
+            _dl(token, repo_id, hf_path, tp, cache_dir=shard_tmp / "cache")
+            _extract_archive(tp, dst)
+            marker.parent.mkdir(parents=True, exist_ok=True)
+            marker.write_text("ok\n", encoding="utf-8")
+            log(f"extracted {hf_path} -> {dst}")
+            return hf_path
+        finally:
+            shutil.rmtree(shard_tmp, ignore_errors=True)
+
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        futs = [pool.submit(_process_one, item) for item in pending]
+        for fut in as_completed(futs):
+            fut.result()
+
+
 def main() -> int:
-    os.environ.setdefault("HF_HUB_ENABLE_HF_TRANSFER", "1")
+    os.environ.setdefault("HF_XET_HIGH_PERFORMANCE", "1")
     spec: Dict[str, Any] = json.loads(SPEC_PATH.read_text(encoding="utf-8"))
     token = TOKEN_PATH.read_text(encoding="utf-8").strip()
     tag, repo_id = spec["tag"], spec["repo_id"]
@@ -92,19 +160,7 @@ def main() -> int:
     if spec.get("teacher_hf_path"):
         teacher = _dl(token, repo_id, spec["teacher_hf_path"], Path("/content/teacher.pt"))
 
-    for hf_path, subdir in spec.get("data_shards", []):
-        marker = shard_marker_path(DATA_ROOT, hf_path)
-        if marker.is_file():
-            continue
-        tp = _dl(token, repo_id, hf_path, Path("/content/_shard.tar"))
-        dst = DATA_ROOT / subdir
-        dst.mkdir(parents=True, exist_ok=True)
-        with tarfile.open(tp) as tf:
-            tf.extractall(dst)
-        marker.parent.mkdir(parents=True, exist_ok=True)
-        marker.write_text("ok\n", encoding="utf-8")
-        tp.unlink()
-        log(f"extracted {hf_path} -> {dst}")
+    _download_and_extract_shards(token, repo_id, spec.get("data_shards", []), DATA_ROOT, max_workers=4)
 
     cmd, warns = iter_recipe.build_train_cmd(
         recipe=iter_recipe.get_recipe(spec["recipe"]), stage=spec["stage"], platform=platform,
