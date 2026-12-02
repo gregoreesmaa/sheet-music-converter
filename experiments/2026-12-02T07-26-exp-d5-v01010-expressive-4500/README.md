@@ -1,7 +1,7 @@
 # `2026-12-02T07-26-exp-d5-v01010-expressive-4500` — `hw-score-sim` `v0.10.10` Expressive + De-Collapsed Full-Page Synthesis (`EXP-D5`)
 
 - **Experiment ID:** `2026-12-02T07-26-exp-d5-v01010-expressive-4500` (`EXP-D5`, Wave 23)
-- **Status:** `QUEUED / RUNNING` (Kaggle CPU `gregoreesmaa/omr-exp-d5-hwsim-v01010`, `0` GPU burn)
+- **Status:** `CLOSED (PROMOTE)` — `3,887 / 4,500` verified pages (`92.77%` expressive, `352,569` expressive tokens, `161` 7–10 staff pages, `0` OOV, `0` eval overlap, `2,336.22 MB` across `shard_00..05.tar`, `5.95 h` Kaggle CPU, `0` GPU burn). See [OUTCOME.md](OUTCOME.md).
 - **Priority:** `P0`
 - **Primary Platform:** **Kaggle CPU** (`0` GPU quota burn, `<= 11 h` soft time budget)
 - **Predecessor:** `EXP-D4` (`4,500` `hw-score-sim` `v0.10.6`+ pages, `PROMOTE`)
