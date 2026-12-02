@@ -1235,3 +1235,29 @@ def test_cross_system_bar_copy_and_duplicate_voice_gates() -> None:
             + ["bar"]
         )
     assert not any("degenerate_duplicate_voice" in r for r in h.check_degenerate_repetition([distinct_bars]))
+
+
+def test_fp16_arg_and_mutual_exclusion(tmp_path: Path) -> None:
+    parser = h.build_arg_parser()
+    args = parser.parse_args(["--ckpt", "dummy.pt", "--index", "idx.jsonl", "--fp16"])
+    assert args.fp16 is True
+
+    args_default = parser.parse_args(["--ckpt", "dummy.pt", "--index", "idx.jsonl"])
+    assert args_default.fp16 is False
+    assert args_default.bf16 is True
+
+    im = h.Image.new("RGB", (64, 64), (240, 235, 220))
+    with pytest.raises(ValueError, match="Cannot enable both use_bf16 and use_fp16"):
+        h.decode_page_model(
+            model=None,
+            cfg=type("Cfg", (), {"vocab_size": 100})(),
+            pil_im=im,
+            device=h.torch.device("cpu"),
+            max_dim=64,
+            max_len=16,
+            use_grammar=False,
+            use_mtp_spec=False,
+            use_bf16=True,
+            use_fp16=True,
+        )
+

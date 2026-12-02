@@ -1629,10 +1629,13 @@ def decode_page_model(
     use_grammar: bool,
     use_mtp_spec: bool,
     use_bf16: bool,
+    use_fp16: bool = False,
     min_mtp_acc_for_logprob: float = 0.0,
     oom_retries: int = 1,
 ) -> DecodeResult:
-    """Decode a single page with grammar + MTP-spec + bf16 and per-page CUDA cleanup."""
+    """Decode a single page with grammar + MTP-spec + bf16/fp16 and per-page CUDA cleanup."""
+    if use_bf16 and use_fp16:
+        raise ValueError("Cannot enable both use_bf16 and use_fp16 simultaneously.")
     rgb = pil_im.convert("RGB")
     resized = uni_omr._resize_fullpage_pil(rgb, int(max_dim))
     pad_id, _, eos_id, _, _, _ = ev._vocab_spec(int(cfg.vocab_size))
@@ -1645,11 +1648,12 @@ def decode_page_model(
         t0 = time.perf_counter()
         try:
             img_t = uni_omr._pil_to_chw_tensor(resized).unsqueeze(0).to(device)
-            ctx = (
-                torch.autocast(device_type="cuda", dtype=torch.bfloat16)
-                if (use_bf16 and device.type == "cuda")
-                else ev._nullcontext()
-            )
+            if device.type == "cuda" and use_fp16:
+                ctx = torch.autocast(device_type="cuda", dtype=torch.float16)
+            elif device.type == "cuda" and use_bf16:
+                ctx = torch.autocast(device_type="cuda", dtype=torch.bfloat16)
+            else:
+                ctx = ev._nullcontext()
             with torch.inference_mode(), ctx:
                 if use_mtp_spec:
                     seq, mtp_stats = ev.generate_mtp_spec(
@@ -1825,10 +1829,23 @@ def run_harvest(args: argparse.Namespace) -> Dict[str, Any]:
 
     model, model_cfg, ckpt_meta = ev.load_uni_checkpoint(args.ckpt, device=device)
 
+    use_fp16 = bool(getattr(args, "fp16", False))
+    use_bf16 = bool(getattr(args, "bf16", True)) and not use_fp16
+    if device.type == "cuda" and use_bf16:
+        cc_major = torch.cuda.get_device_capability(device)[0]
+        if cc_major < 8:
+            print(
+                f"[Real-HW Pseudo-Harvester] WARNING: CUDA device cc={cc_major}.x lacks native BF16; "
+                "falling back to FP16 autocast to avoid slow BF16 emulation.",
+                flush=True,
+            )
+            use_bf16 = False
+            use_fp16 = True
+
     print(
         f"[Real-HW Pseudo-Harvester] ckpt={args.ckpt} (arch={ckpt_meta['arch']}, "
         f"step={ckpt_meta['step']}) | device={device} | cudnn={torch.backends.cudnn.enabled} | "
-        f"bf16={args.bf16} | candidates={len(candidates)} (resume_skip={len(seen)}) | "
+        f"bf16={use_bf16} | fp16={use_fp16} | candidates={len(candidates)} (resume_skip={len(seen)}) | "
         f"max_dim={args.max_dim} | max_len={args.max_len} | "
         f"min_mtp={gate_cfg.min_mtp_acc:g} | min_lp={gate_cfg.min_mean_logprob:g}",
         flush=True,
@@ -1980,7 +1997,8 @@ def run_harvest(args: argparse.Namespace) -> Dict[str, Any]:
                         max_len=int(args.max_len),
                         use_grammar=bool(args.use_grammar),
                         use_mtp_spec=bool(args.use_mtp_spec),
-                        use_bf16=bool(args.bf16),
+                        use_bf16=use_bf16,
+                        use_fp16=use_fp16,
                         min_mtp_acc_for_logprob=gate_cfg.min_mtp_acc,
                     )
                 counts["decoded"] += 1
@@ -2190,7 +2208,13 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--bf16",
         action=argparse.BooleanOptionalAction,
         default=True,
-        help="Enable BF16 autocast on CUDA (default: True).",
+        help="Enable BF16 autocast on CUDA (default: True; overridden by --fp16 or cc<8).",
+    )
+    p.add_argument(
+        "--fp16",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help="Enable FP16 autocast on CUDA (mandatory on Turing T4 cc<8; overrides default --bf16).",
     )
     p.add_argument(
         "--no-cudnn",
