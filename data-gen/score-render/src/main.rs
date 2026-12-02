@@ -547,10 +547,12 @@ fn write_font_style(out_dir: &Path, font: &str) -> Result<PathBuf, String> {
 }
 
 /// All score-text `*FontFace` style keys: setting them re-skins every lyric,
-/// dynamic, title, fingering and mark in one go.
+/// dynamic, title, fingering and mark in one go. Excludes `figuredBassFontFace`
+/// because MuseScore relies on the specialized `MScoreBC` font for figured-bass
+/// glyphs.
 const TEXT_FONT_KEYS: &[&str] = &[
     "bendFontFace", "chordSymbolAFontFace", "chordSymbolBFontFace", "composerFontFace",
-    "defaultFontFace", "dynamicsFontFace", "expressionFontFace", "figuredBassFontFace",
+    "defaultFontFace", "dynamicsFontFace", "expressionFontFace",
     "fingeringFontFace", "footerFontFace", "frameFontFace", "glissandoFontFace",
     "hairpinFontFace", "headerFontFace", "instrumentChangeFontFace", "letRingFontFace",
     "lhGuitarFingeringFontFace", "longInstrumentFontFace", "lyricistFontFace",
@@ -567,9 +569,9 @@ const TEXT_FONT_KEYS: &[&str] = &[
 ];
 
 /// Style selecting a music-font/text-font combo. `None` leaves that axis at
-/// the score default. Text fonts apply to musicalTextFont plus every text
-/// style key; a missing music font keeps "<music> Text" pairing off and the
-/// text font carries dynamics/lyrics/titles on its own.
+/// the score default. `<musicalTextFont>` stays strictly paired to
+/// `<musicalSymbolFont>` (`"<music> Text"`) and is never overwritten by Latin
+/// text fonts; text fonts apply only to `TEXT_FONT_KEYS`.
 /// European metric paper-size preset (dimensions in mm; converted to inches in `.mss`).
 #[derive(Debug, Clone, PartialEq)]
 struct PageSizeSpec {
@@ -605,17 +607,26 @@ fn parse_page_size(spec: &str) -> Result<PageSizeSpec, String> {
 fn combo_style_mss_with_page(music: Option<&str>, text: Option<&str>, page: Option<&PageSizeSpec>) -> String {
     let mut s = String::from("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<museScore version=\"4.00\">\n  <Style>\n");
     if let Some(p) = page {
-        s.push_str(&format!("    <pageWidth>{:.4}</pageWidth>\n", p.width_mm / 25.4));
-        s.push_str(&format!("    <pageHeight>{:.4}</pageHeight>\n", p.height_mm / 25.4));
+        let width_in = p.width_mm / 25.4;
+        let height_in = p.height_mm / 25.4;
+        let printable_mm = (p.width_mm - 2.0 * 15.0).max(p.width_mm * 0.75);
+        let printable_in = printable_mm / 25.4;
+        let margin_x_in = ((p.width_mm - printable_mm) * 0.5) / 25.4;
+        let margin_y_in = 15.0 / 25.4;
+        s.push_str(&format!("    <pageWidth>{:.4}</pageWidth>\n", width_in));
+        s.push_str(&format!("    <pageHeight>{:.4}</pageHeight>\n", height_in));
+        s.push_str(&format!("    <pagePrintableWidth>{:.4}</pagePrintableWidth>\n", printable_in));
+        s.push_str(&format!("    <pageEvenLeftMargin>{:.4}</pageEvenLeftMargin>\n", margin_x_in));
+        s.push_str(&format!("    <pageOddLeftMargin>{:.4}</pageOddLeftMargin>\n", margin_x_in));
+        s.push_str(&format!("    <pageEvenTopMargin>{:.4}</pageEvenTopMargin>\n", margin_y_in));
+        s.push_str(&format!("    <pageOddTopMargin>{:.4}</pageOddTopMargin>\n", margin_y_in));
         if let Some(sp) = p.spatium_mm {
             s.push_str(&format!("    <Spatium>{:.3}</Spatium>\n", sp));
         }
     }
     if let Some(m) = music {
         s.push_str(&format!("    <musicalSymbolFont>{m}</musicalSymbolFont>\n"));
-        s.push_str(&format!("    <musicalTextFont>{}</musicalTextFont>\n", text.unwrap_or(&format!("{m} Text"))));
-    } else if let Some(t) = text {
-        s.push_str(&format!("    <musicalTextFont>{t}</musicalTextFont>\n"));
+        s.push_str(&format!("    <musicalTextFont>{m} Text</musicalTextFont>\n"));
     }
     if let Some(t) = text {
         for key in TEXT_FONT_KEYS {
@@ -1736,13 +1747,18 @@ mod tests {
     fn combo_style_covers_symbols_text_and_all_text_keys() {
         let s = combo_style_mss(Some("Bravura"), Some("Edwin"));
         assert!(s.contains("<musicalSymbolFont>Bravura</musicalSymbolFont>"));
-        assert!(s.contains("<musicalTextFont>Edwin</musicalTextFont>"));
+        assert!(s.contains("<musicalTextFont>Bravura Text</musicalTextFont>"));
+        assert!(!s.contains("<musicalTextFont>Edwin</musicalTextFont>"));
         assert!(s.contains("<lyricsOddFontFace>Edwin</lyricsOddFontFace>"));
         assert!(s.contains("<titleFontFace>Edwin</titleFontFace>"));
-        // No music font: text still restyles everything, symbols untouched.
+        assert!(!s.contains("figuredBassFontFace"));
+        assert!(!TEXT_FONT_KEYS.contains(&"figuredBassFontFace"));
+        // No music font: text still restyles text keys, musical symbol/text fonts untouched.
         let t = combo_style_mss(None, Some("Edwin"));
         assert!(!t.contains("musicalSymbolFont"));
+        assert!(!t.contains("musicalTextFont"));
         assert!(t.contains("<dynamicsFontFace>Edwin</dynamicsFontFace>"));
+        assert!(!t.contains("figuredBassFontFace"));
     }
 
     #[test]
@@ -1751,12 +1767,30 @@ mod tests {
         let s = combo_style_mss_with_page(Some("Bravura"), None, Some(&a4));
         assert!(s.contains("<pageWidth>8.2677</pageWidth>"));
         assert!(s.contains("<pageHeight>11.6929</pageHeight>"));
+        assert!(s.contains("<pagePrintableWidth>7.0866</pagePrintableWidth>"));
+        assert!(s.contains("<pageEvenLeftMargin>0.5906</pageEvenLeftMargin>"));
+        assert!(s.contains("<pageOddLeftMargin>0.5906</pageOddLeftMargin>"));
         assert!(!s.contains("<Spatium>"));
+
+        let a5 = parse_page_size("a5").unwrap();
+        let sa5 = combo_style_mss_with_page(Some("Bravura"), None, Some(&a5));
+        let pw_a5: f64 = sa5
+            .split("<pageWidth>").nth(1).unwrap()
+            .split("</pageWidth>").next().unwrap()
+            .parse().unwrap();
+        let ppw_a5: f64 = sa5
+            .split("<pagePrintableWidth>").nth(1).unwrap()
+            .split("</pagePrintableWidth>").next().unwrap()
+            .parse().unwrap();
+        assert!(ppw_a5 < pw_a5, "a5 pagePrintableWidth ({ppw_a5}) must be < pageWidth ({pw_a5})");
+        assert!(sa5.contains("<pagePrintableWidth>4.6457</pagePrintableWidth>"));
+        assert!(sa5.contains("<Spatium>1.450</Spatium>"));
 
         let b4 = parse_page_size("b4").unwrap();
         let sb = combo_style_mss_with_page(None, None, Some(&b4));
         assert!(sb.contains("<pageWidth>9.8425</pageWidth>"));
         assert!(sb.contains("<pageHeight>13.8976</pageHeight>"));
+        assert!(sb.contains("<pagePrintableWidth>8.6614</pagePrintableWidth>"));
         assert!(sb.contains("<Spatium>1.550</Spatium>"));
 
         let custom = parse_page_size("210x148").unwrap();

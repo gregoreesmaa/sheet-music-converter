@@ -671,9 +671,10 @@ fn cmd_bekern(a: &BekernArgs) -> Result<(), Err> {
         .into_iter()
         .filter(|e| e.measure >= start && e.measure <= end)
         .collect();
-    // Measure spans start mid-score: carry the clef/key/time signature
-    // in effect at the span start, not the score-initial header.
-    let headers = if a.measures.is_some() {
+    // Pages after page 1 and mid-score measure spans start after measure 1:
+    // carry the clef/key/time signature in effect at `start`, not the
+    // score-initial header.
+    let headers = if a.measures.is_some() || start > 1 {
         staff_headers_at_measure(&xml, start)
             .map_err(|e| format!("{}: {e}", a.input.display()))?
     } else {
@@ -1140,5 +1141,46 @@ mod cli_tests {
         })
         .expect("lenient bekern2musicxml succeeds");
         assert!(mxl_out.join("noisy.musicxml").is_file());
+    }
+
+    #[test]
+    fn bekern_page_gt_1_uses_active_headers_at_page_start() {
+        let dir = scratch_dir("page2-headers");
+        let xml_path = dir.join("score.musicxml");
+        let xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<score-partwise version="3.1">
+<part-list><score-part id="P1"><part-name>Piano</part-name></score-part></part-list>
+<part id="P1">
+<measure number="1">
+<attributes><divisions>2</divisions><clef><sign>G</sign><line>2</line></clef><key><fifths>0</fifths></key><time><beats>4</beats><beat-type>4</beat-type></time></attributes>
+<note><pitch><step>C</step><octave>4</octave></pitch><duration>2</duration><voice>1</voice></note>
+</measure>
+<measure number="2">
+<attributes><clef><sign>F</sign><line>4</line></clef><key><fifths>-2</fifths></key><time><beats>3</beats><beat-type>4</beat-type></time></attributes>
+<note><pitch><step>D</step><octave>3</octave></pitch><duration>2</duration><voice>1</voice></note>
+</measure>
+<measure number="3">
+<print new-page="yes" page-number="2"/>
+<note><pitch><step>E</step><octave>3</octave></pitch><duration>2</duration><voice>1</voice></note>
+</measure>
+</part>
+</score-partwise>"#;
+        fs::write(&xml_path, xml).expect("write xml");
+        let out_bek = dir.join("bek");
+        cmd_bekern(&BekernArgs {
+            input: xml_path,
+            out: out_bek.clone(),
+            page: Some(2),
+            measures: None,
+            stem: "p2".to_string(),
+            v2: false,
+            full: false,
+        })
+        .expect("bekern --page 2 succeeds");
+        let toks = fs::read_to_string(out_bek.join("p2-bekern.txt")).expect("read p2");
+        assert!(toks.contains("clef-F-4"), "expected active F-4 clef on page 2, got: {toks}");
+        assert!(toks.contains("key-2"), "expected active key-2 on page 2, got: {toks}");
+        assert!(toks.contains("time-3-4"), "expected active time-3-4 on page 2, got: {toks}");
+        assert!(!toks.contains("clef-G-2"), "stale m1 clef leaked to page 2: {toks}");
     }
 }
