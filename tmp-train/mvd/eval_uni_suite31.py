@@ -2916,7 +2916,7 @@ def evaluate_suite31(args: argparse.Namespace) -> Dict[str, Any]:
         float(ttt_conf_skip_thr_raw) if ttt_conf_skip_thr_raw is not None else None
     )
     max_keep_ratio_override = getattr(args, "max_keep_ratio_override", None)
-    max_mem_tokens_raw = getattr(args, "max_mem_tokens", 4608)
+    max_mem_tokens_raw = getattr(args, "max_mem_tokens", 0)
     max_mem_tokens_override: Optional[int] = (
         int(max_mem_tokens_raw)
         if (max_mem_tokens_raw is not None and int(max_mem_tokens_raw) > 0)
@@ -3603,8 +3603,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
     ap.add_argument(
         "--max-mem-tokens",
         type=int,
-        default=4608,
-        help="Temporarily override model.router.max_mem_tokens at eval time when supported (default: 4608; <=0 keeps checkpoint value)",
+        default=0,
+        help="Temporarily override model.router.max_mem_tokens at eval time when supported (default: 0 = keep checkpoint value)",
     )
     ap.add_argument(
         "--aniso-patch-merger",
