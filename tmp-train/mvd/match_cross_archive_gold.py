@@ -74,6 +74,7 @@ DEFAULT_OUT_JSONL = DEFAULT_OUT_DIR / "gold_candidates_ranked.jsonl"
 DEFAULT_OUT_SUMMARY = DEFAULT_OUT_DIR / "gold_candidates_summary.json"
 
 DEFAULT_VERIFIED_HW_INDEX = Path(r"D:\tmp\hw-corpus-50k\verified_hw_index.jsonl")
+DEFAULT_VERIFIED_20C21C_INDEX = Path(r"D:\tmp\hw-corpus-20c21c\verified_20c21c_index.jsonl")
 DEFAULT_RISM_IIIF_MANIFEST = Path(r"D:\tmp\hw-corpus-50k\rism_iiif\manifest.jsonl")
 DEFAULT_ARCHIVES_PD_MANIFEST = Path(r"D:\tmp\hw-corpus-50k\archives_pd\manifest.jsonl")
 DEFAULT_RISM_PDM_HW_MANIFEST = Path(r"D:\tmp\rism-pdm-hw\manifest.jsonl")
@@ -84,6 +85,13 @@ DEFAULT_PDM_OPENSCORE_HW = Path(r"D:\tmp\pdm-openscore-hw\manifest.jsonl")
 DEFAULT_PDM_OPENSCORE_SQ_HW = Path(r"D:\tmp\pdm-openscore-sq-hw\manifest.jsonl")
 DEFAULT_PDM_BACH_CHOPIN_HW = Path(r"D:\tmp\pdm-bach-chopin-hw\manifest.jsonl")
 DEFAULT_NIFC_POLISH_HW = Path(r"D:\tmp\nifc-polish-hw\manifest.jsonl")
+# Swarm 1-10 Real-HW archival manifests
+DEFAULT_ARCHIVE_SLUB_MANIFEST = Path(r"D:\tmp\hw_scale_100x\archive_slub\manifest.jsonl")
+DEFAULT_ARCHIVE_BSB_SBB_MANIFEST = Path(r"D:\tmp\hw_scale_100x\archive_bsb_sbb\manifest.jsonl")
+DEFAULT_ARCHIVE_ONB_LOC_BACH_MANIFEST = Path(r"D:\tmp\hw_scale_100x\archive_onb_loc_bach\manifest.jsonl")
+DEFAULT_ARCHIVE_INTL_PDM_MANIFEST = Path(r"D:\tmp\hw_scale_100x\archive_intl_pdm\manifest.jsonl")
+DEFAULT_ARCHIVE_MODERN_20C21C_MANIFEST = Path(r"D:\tmp\hw_scale_100x\archive_modern_20c21c\manifest.jsonl")
+DEFAULT_REAL_HW_EXPANDED_MANIFEST = Path(r"D:\tmp\hw_scale_100x\real_hw_expanded\manifest_real_hw_expanded.jsonl")
 
 DEFAULT_DIGITAL_CATALOG = Path(r"D:\tmp\hw_gold_harvest_v2\digital_catalog.json")
 DEFAULT_CORPUS100K_MANIFEST = Path(r"D:\tmp\corpus100k\corpus100k_manifest.jsonl")
@@ -96,6 +104,8 @@ DEFAULT_DCML_BACH_DIR = Path(r"D:\tmp\corpus100k\raw\dcml-bach-chorales")
 DEFAULT_BACH_CHORALES_FB_DIR = Path(r"D:\tmp\bach-chorales-fb")
 DEFAULT_NIFC_CHOPIN_DIR = Path(r"D:\tmp\nifc-chopin-repo\kern")
 DEFAULT_NIFC_POLISH_DIR = Path(r"D:\tmp\nifc-polish-scores-repo")
+DEFAULT_DIGITAL_SCORES_INTL_MANIFEST = Path(r"D:\tmp\hw_scale_100x\digital_scores_intl\manifest_digital_scores.jsonl")
+DEFAULT_DIGITAL_SCORES_PD_MANIFEST = Path(r"D:\tmp\hw_scale_100x\digital_scores_pd\manifest_pd_digital_scores_all_eras.jsonl")
 DEFAULT_PAE_100K_GOLD = Path(r"D:\tmp\hw-align\rism_pae_100k_gold_matches.jsonl")
 DEFAULT_PAE_INDEX = Path(r"D:\tmp\hw-align\digital_opening_100k_index.pkl.gz")
 
@@ -253,13 +263,28 @@ def strip_accents(text: str) -> str:
     )
 
 
+_RE_PD_QUALIFIED = re.compile(
+    r"^pd(?:\s*\((?:pre-\d{4}_ms|author_death<=19[0-5]\d|verified[^)]*)\))?$",
+    re.I,
+)
+
+
 def is_commercial_clean_license(license_str: str) -> bool:
     low = (license_str or "").strip().lower()
     if not low:
         return False
     if any(bad in low for bad in FORBIDDEN_LICENSE_SUBSTRINGS):
         return False
+    if _RE_PD_QUALIFIED.match(low):
+        return True
     return any(ok in low for ok in ALLOWED_LICENSE_SUBSTRINGS)
+
+
+def normalize_output_license(license_str: str) -> str:
+    s = (license_str or "").strip()
+    if s.lower() == "pd":
+        return "Public Domain"
+    return s
 
 
 def is_excluded_path(path_or_id: str) -> bool:
@@ -907,6 +932,9 @@ def build_digital_catalog(
     corpus100k_manifest: Path = DEFAULT_CORPUS100K_MANIFEST,
     pdmx_csv: Path = DEFAULT_PDMX_CSV,
     pdmx_mxl_dir: Path = DEFAULT_PDMX_MXL_DIR,
+    digital_scores_intl_manifest: Path = DEFAULT_DIGITAL_SCORES_INTL_MANIFEST,
+    digital_scores_pd_manifest: Path = DEFAULT_DIGITAL_SCORES_PD_MANIFEST,
+    extra_digital_manifests: Sequence[Path] = (),
 ) -> DigitalScoreCatalog:
     """Build the unified commercial-clean digital score catalog."""
     cat = DigitalScoreCatalog()
@@ -1178,6 +1206,114 @@ def build_digital_catalog(
                     "quality_rank": (2, is_best, is_rated, -rating, -n_notes, qm_stem),
                 })
 
+    # 11. Swarm-9R digital_scores_intl (4,981 commercial-clean PD/CC0/CC-BY-4.0 scores)
+    if digital_scores_intl_manifest.is_file():
+        with digital_scores_intl_manifest.open("r", encoding="utf-8", errors="replace") as f:
+            for line in f:
+                if not line.strip():
+                    continue
+                try:
+                    r = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                p_str = str(r.get("path") or "").strip()
+                if not p_str:
+                    continue
+                comp_raw = str(r.get("composer") or "")
+                title_raw = str(r.get("title") or Path(p_str).stem)
+                cat_raw = str(r.get("catalog_key") or "")
+                comp = extract_composer(f"{comp_raw} {title_raw} {cat_raw} {p_str}")
+                if not comp:
+                    continue
+                cats = extract_catalog_keys(f"{comp_raw} {title_raw} {cat_raw}", composer_hint=comp)
+                src_repo = str(r.get("source_repo") or "digital_scores_intl")
+                lic = normalize_output_license(str(r.get("license") or ""))
+                cat.add_record({
+                    "corpus": "digital_scores_intl",
+                    "work_id": f"intl:{Path(p_str).stem}",
+                    "path": p_str,
+                    "composer": comp,
+                    "title": title_raw,
+                    "cats": cats,
+                    "license": lic,
+                    "n_staves": int(r.get("n_staves") or 0),
+                    "quality_rank": (1, 0 if "PDMX" not in src_repo else 1, title_raw),
+                })
+
+    # 12. Swarm-5 digital_scores_pd all-eras (8,417 commercial-clean MusicXML scores, 85.4% 19c-20c)
+    if digital_scores_pd_manifest.is_file():
+        with digital_scores_pd_manifest.open("r", encoding="utf-8", errors="replace") as f:
+            for line in f:
+                if not line.strip():
+                    continue
+                try:
+                    r = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                p_str = str(r.get("musicxml") or r.get("path") or "").strip()
+                if not p_str:
+                    continue
+                comp_raw = str(r.get("composer") or "")
+                title_raw = str(r.get("title") or Path(p_str).stem)
+                opus_raw = str(r.get("opus") or "")
+                comp = extract_composer(f"{comp_raw} {title_raw} {opus_raw} {p_str}")
+                if not comp:
+                    continue
+                cats = extract_catalog_keys(f"{comp_raw} {title_raw} {opus_raw}", composer_hint=comp)
+                corp = str(r.get("corpus") or "digital_scores_pd")
+                lic = normalize_output_license(str(r.get("license") or ""))
+                q_tier = 0 if corp in (
+                    "openscore_lieder", "openscore_string_quartets", "malerlab_ossq_omr",
+                    "nifc_chopin", "nifc_polish",
+                ) else 1
+                cat.add_record({
+                    "corpus": corp,
+                    "work_id": f"pd_all_eras:{corp}:{Path(p_str).stem}",
+                    "path": p_str,
+                    "composer": comp,
+                    "title": title_raw,
+                    "cats": cats,
+                    "license": lic,
+                    "n_staves": int(r.get("n_staves") or 0),
+                    "quality_rank": (q_tier, title_raw),
+                })
+
+    # 13. Any extra user-supplied digital score manifests
+    for extra_mp in extra_digital_manifests:
+        if not extra_mp.is_file():
+            continue
+        with extra_mp.open("r", encoding="utf-8", errors="replace") as f:
+            for line in f:
+                if not line.strip():
+                    continue
+                try:
+                    r = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                p_str = str(r.get("musicxml") or r.get("path") or "").strip()
+                if not p_str:
+                    continue
+                comp_raw = str(r.get("composer") or "")
+                title_raw = str(r.get("title") or Path(p_str).stem)
+                cat_raw = str(r.get("catalog_key") or r.get("opus") or "")
+                comp = extract_composer(f"{comp_raw} {title_raw} {cat_raw} {p_str}")
+                if not comp:
+                    continue
+                cats = extract_catalog_keys(f"{comp_raw} {title_raw} {cat_raw}", composer_hint=comp)
+                corp = str(r.get("corpus") or extra_mp.stem)
+                lic = normalize_output_license(str(r.get("license") or ""))
+                cat.add_record({
+                    "corpus": corp,
+                    "work_id": f"{corp}:{Path(p_str).stem}",
+                    "path": p_str,
+                    "composer": comp,
+                    "title": title_raw,
+                    "cats": cats,
+                    "license": lic,
+                    "n_staves": int(r.get("n_staves") or 0),
+                    "quality_rank": (1, title_raw),
+                })
+
     return cat
 
 
@@ -1230,6 +1366,14 @@ def load_all_manuscript_pages(
     pdm_openscore_sq_hw: Path = DEFAULT_PDM_OPENSCORE_SQ_HW,
     pdm_bach_chopin_hw: Path = DEFAULT_PDM_BACH_CHOPIN_HW,
     nifc_polish_hw: Path = DEFAULT_NIFC_POLISH_HW,
+    verified_20c21c_index: Path = DEFAULT_VERIFIED_20C21C_INDEX,
+    archive_slub_manifest: Path = DEFAULT_ARCHIVE_SLUB_MANIFEST,
+    archive_bsb_sbb_manifest: Path = DEFAULT_ARCHIVE_BSB_SBB_MANIFEST,
+    archive_onb_loc_bach_manifest: Path = DEFAULT_ARCHIVE_ONB_LOC_BACH_MANIFEST,
+    archive_intl_pdm_manifest: Path = DEFAULT_ARCHIVE_INTL_PDM_MANIFEST,
+    archive_modern_20c21c_manifest: Path = DEFAULT_ARCHIVE_MODERN_20C21C_MANIFEST,
+    real_hw_expanded_manifest: Path = DEFAULT_REAL_HW_EXPANDED_MANIFEST,
+    extra_hw_manifests: Sequence[Path] = (),
 ) -> Tuple[List[Dict[str, Any]], Dict[str, int]]:
     """Load and deduplicate all commercial-clean manuscript pages across local archives."""
     pages_by_path: Dict[str, Dict[str, Any]] = {}
@@ -1480,6 +1624,215 @@ def load_all_manuscript_pages(
                     "manuscript_license": str(r.get("license") or ""),
                     "n_staves": 0,
                     "n_bars": 0,
+                })
+
+    # 8. verified_20c21c_index.jsonl (4,882 real 20c/21c historical HW pages; skip synthetic)
+    if verified_20c21c_index.is_file():
+        with verified_20c21c_index.open("r", encoding="utf-8", errors="replace") as f:
+            for line in f:
+                if not line.strip():
+                    continue
+                r = json.loads(line)
+                if r.get("synthetic"):
+                    continue
+                p_str = str(r.get("image_path") or r.get("path") or "")
+                _register({
+                    "manuscript_page_path": p_str,
+                    "rism_id": str(r.get("rism_id") or "").strip(),
+                    "archive_work_id": f"v20c21c:{Path(p_str).stem}",
+                    "archive_source": f"verified_20c21c:{r.get('source', '')}",
+                    "canvas_idx": 0,
+                    "composer": str(r.get("composer") or ""),
+                    "title": str(r.get("title") or ""),
+                    "pae": "",
+                    "bekern": "",
+                    "manuscript_license": normalize_output_license(str(r.get("license") or "")),
+                    "n_staves": 0,
+                    "n_bars": 0,
+                    "era_bucket": str(r.get("era_bucket") or r.get("era") or "20c_21c"),
+                })
+
+    def _clean_ms_composer(raw: Any) -> str:
+        s = str(raw or "").strip()
+        if s.lower().startswith(("http://", "https://")):
+            return ""
+        return s
+
+    # 9. Swarm-1 archive_slub (2,230 pages)
+    if archive_slub_manifest.is_file():
+        with archive_slub_manifest.open("r", encoding="utf-8", errors="replace") as f:
+            for line in f:
+                if not line.strip():
+                    continue
+                r = json.loads(line)
+                p_str = str(r.get("image") or r.get("path") or "")
+                rid = str(r.get("rism_id") or "").strip()
+                slub_id = str(r.get("slub_id") or "").strip()
+                _register({
+                    "manuscript_page_path": p_str,
+                    "rism_id": rid,
+                    "archive_work_id": f"rism:{rid}" if rid else (f"slub:{slub_id}" if slub_id else Path(p_str).stem),
+                    "archive_source": "archive_slub",
+                    "canvas_idx": int(r.get("canvas_idx") or 0),
+                    "composer": _clean_ms_composer(r.get("composer")),
+                    "title": str(r.get("title") or ""),
+                    "pae": str(r.get("pae") or ""),
+                    "bekern": "",
+                    "manuscript_license": normalize_output_license(str(r.get("license") or "")),
+                    "n_staves": int(r.get("n_staves_est") or r.get("n_staves") or 0),
+                    "n_bars": 0,
+                })
+
+    # 10. Swarm-2 archive_bsb_sbb (2,285 pages)
+    if archive_bsb_sbb_manifest.is_file():
+        with archive_bsb_sbb_manifest.open("r", encoding="utf-8", errors="replace") as f:
+            for line in f:
+                if not line.strip():
+                    continue
+                r = json.loads(line)
+                p_str = str(r.get("image") or r.get("path") or "")
+                rid = str(r.get("rism_id") or "").strip()
+                cat_id = str(r.get("catalog_id") or "").strip()
+                _register({
+                    "manuscript_page_path": p_str,
+                    "rism_id": rid,
+                    "archive_work_id": f"rism:{rid}" if rid else (f"bsb:{cat_id}" if cat_id else Path(p_str).stem),
+                    "archive_source": f"archive_bsb_sbb:{r.get('archive', '')}",
+                    "canvas_idx": int(r.get("canvas_idx") or 0),
+                    "composer": _clean_ms_composer(r.get("composer")),
+                    "title": str(r.get("title") or ""),
+                    "pae": str(r.get("pae") or ""),
+                    "bekern": "",
+                    "manuscript_license": normalize_output_license(str(r.get("license") or "")),
+                    "n_staves": int(r.get("n_staves_est") or r.get("n_staves") or 0),
+                    "n_bars": 0,
+                })
+
+    # 11. Swarm-3 archive_onb_loc_bach (1,978 pages)
+    if archive_onb_loc_bach_manifest.is_file():
+        with archive_onb_loc_bach_manifest.open("r", encoding="utf-8", errors="replace") as f:
+            for line in f:
+                if not line.strip():
+                    continue
+                r = json.loads(line)
+                p_str = str(r.get("path") or r.get("image") or "")
+                rid = str(r.get("rism_id") or "").strip()
+                _register({
+                    "manuscript_page_path": p_str,
+                    "rism_id": rid,
+                    "archive_work_id": f"rism:{rid}" if rid else Path(p_str).stem,
+                    "archive_source": f"archive_onb_loc_bach:{r.get('archive', '')}",
+                    "canvas_idx": int(r.get("canvas_index") or r.get("canvas_idx") or 0),
+                    "composer": _clean_ms_composer(r.get("composer")),
+                    "title": str(r.get("title") or ""),
+                    "pae": str(r.get("pae") or ""),
+                    "bekern": "",
+                    "manuscript_license": normalize_output_license(str(r.get("license") or "")),
+                    "n_staves": int(r.get("n_staves") or 0),
+                    "n_bars": int(r.get("n_bars") or 0),
+                })
+
+    # 12. Swarm-4 archive_intl_pdm (2,160 pages)
+    if archive_intl_pdm_manifest.is_file():
+        with archive_intl_pdm_manifest.open("r", encoding="utf-8", errors="replace") as f:
+            for line in f:
+                if not line.strip():
+                    continue
+                r = json.loads(line)
+                p_str = str(r.get("image") or r.get("path") or "")
+                rid = str(r.get("rism_id") or "").strip()
+                cat_id = str(r.get("catalog_id") or "").strip()
+                _register({
+                    "manuscript_page_path": p_str,
+                    "rism_id": rid,
+                    "archive_work_id": f"rism:{rid}" if rid else (f"intl:{cat_id}" if cat_id else Path(p_str).stem),
+                    "archive_source": f"archive_intl_pdm:{r.get('country', '')}",
+                    "canvas_idx": int(r.get("canvas_index") or r.get("canvas_idx") or 0),
+                    "composer": _clean_ms_composer(r.get("composer")),
+                    "title": str(r.get("title") or ""),
+                    "pae": str(r.get("pae") or ""),
+                    "bekern": "",
+                    "manuscript_license": normalize_output_license(str(r.get("license") or "")),
+                    "n_staves": int(r.get("n_staves") or 0),
+                    "n_bars": 0,
+                    "era_bucket": str(r.get("era_bucket") or ""),
+                })
+
+    # 13. Swarm-8R archive_modern_20c21c (911 pages)
+    if archive_modern_20c21c_manifest.is_file():
+        with archive_modern_20c21c_manifest.open("r", encoding="utf-8", errors="replace") as f:
+            for line in f:
+                if not line.strip():
+                    continue
+                r = json.loads(line)
+                p_str = str(r.get("image_path") or r.get("image") or r.get("path") or "")
+                src_id = str(r.get("source_id") or "").strip()
+                _register({
+                    "manuscript_page_path": p_str,
+                    "rism_id": str(r.get("rism_id") or "").strip(),
+                    "archive_work_id": src_id or Path(p_str).stem,
+                    "archive_source": f"archive_modern_20c21c:{r.get('archive', '')}",
+                    "canvas_idx": int(r.get("canvas_idx") or 0),
+                    "composer": _clean_ms_composer(r.get("composer")),
+                    "title": str(r.get("title") or ""),
+                    "pae": str(r.get("pae") or ""),
+                    "bekern": "",
+                    "manuscript_license": normalize_output_license(str(r.get("license") or "")),
+                    "n_staves": int(r.get("staves") or r.get("n_staves") or 0),
+                    "n_bars": 0,
+                    "era_bucket": str(r.get("era_bucket") or r.get("era") or "20c_21c"),
+                })
+
+    # 14. Lead real_hw_expanded (1,601 pages, 987 with PAE incipits)
+    if real_hw_expanded_manifest.is_file():
+        with real_hw_expanded_manifest.open("r", encoding="utf-8", errors="replace") as f:
+            for line in f:
+                if not line.strip():
+                    continue
+                r = json.loads(line)
+                p_str = str(r.get("path") or r.get("image") or "")
+                rid = str(r.get("rism_id") or "").strip()
+                _register({
+                    "manuscript_page_path": p_str,
+                    "rism_id": rid,
+                    "archive_work_id": f"rism:{rid}" if rid else Path(p_str).stem,
+                    "archive_source": f"real_hw_expanded:{r.get('archive', '')}",
+                    "canvas_idx": int(r.get("canvas_idx") or 0),
+                    "composer": _clean_ms_composer(r.get("composer")),
+                    "title": str(r.get("title") or ""),
+                    "pae": str(r.get("pae") or ""),
+                    "bekern": "",
+                    "manuscript_license": normalize_output_license(str(r.get("license") or "")),
+                    "n_staves": int(r.get("n_staves_est") or r.get("n_staves") or 0),
+                    "n_bars": int(r.get("n_bars_est") or r.get("n_bars") or 0),
+                    "era_bucket": str(r.get("era_bucket") or ""),
+                })
+
+    # 15. Any extra user-supplied real-HW manifests
+    for extra_mp in extra_hw_manifests:
+        if not extra_mp.is_file():
+            continue
+        with extra_mp.open("r", encoding="utf-8", errors="replace") as f:
+            for line in f:
+                if not line.strip():
+                    continue
+                r = json.loads(line)
+                p_str = str(r.get("image_path") or r.get("image") or r.get("path") or "")
+                rid = str(r.get("rism_id") or "").strip()
+                _register({
+                    "manuscript_page_path": p_str,
+                    "rism_id": rid,
+                    "archive_work_id": f"rism:{rid}" if rid else str(r.get("work_id") or Path(p_str).stem),
+                    "archive_source": f"extra:{extra_mp.parent.name}",
+                    "canvas_idx": int(r.get("canvas_idx") or r.get("canvas_index") or 0),
+                    "composer": _clean_ms_composer(r.get("composer")),
+                    "title": str(r.get("title") or ""),
+                    "pae": str(r.get("pae") or ""),
+                    "bekern": str(r.get("bekern") or ""),
+                    "manuscript_license": normalize_output_license(str(r.get("license") or "")),
+                    "n_staves": int(r.get("n_staves") or r.get("n_staves_est") or 0),
+                    "n_bars": int(r.get("n_bars") or r.get("n_bars_est") or 0),
+                    "era_bucket": str(r.get("era_bucket") or r.get("era") or ""),
                 })
 
     return list(pages_by_path.values()), dict(source_counts)
@@ -1768,6 +2121,8 @@ def run_cross_archive_match(
             "is_file_on_disk": is_on_disk,
             "m_start_candidates": [0, 1],
         }
+        if pg.get("era_bucket"):
+            row["era_bucket"] = pg["era_bucket"]
         if extra:
             row.update(extra)
         best_by_pair[pair_key] = row
@@ -2017,6 +2372,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     ap.add_argument("--max-digital-per-page", type=int, default=3)
     ap.add_argument("--skip-live-pae", action="store_true", help="Skip live SymbolicIndex PAE scan (use precomputed only)")
     ap.add_argument("--no-file-check", action="store_true", help="Skip Path.is_file() check on manuscript pages")
+    ap.add_argument("--extra-hw-manifests", type=Path, nargs="*", default=[], help="Additional real-HW JSONL manifests")
+    ap.add_argument("--extra-digital-manifests", type=Path, nargs="*", default=[], help="Additional digital score JSONL manifests")
     args = ap.parse_args(argv)
 
     t0 = time.perf_counter()
@@ -2024,7 +2381,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     guards = mfs.build_combined_leakage_guards()
 
     print("[Swarm-6] Building unified commercial-clean digital score catalog...", flush=True)
-    catalog = build_digital_catalog()
+    catalog = build_digital_catalog(extra_digital_manifests=args.extra_digital_manifests)
     print(f"  Digital catalog indexed: {len(catalog.records)} unique scores ({dict(catalog.corpus_counts)})", flush=True)
 
     print("[Swarm-6] Loading verified_hw_index quality & perceptual dHash metadata...", flush=True)
@@ -2032,7 +2389,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     print(f"  verified_hw_index rows: {len(verified_q)}", flush=True)
 
     print("[Swarm-6] Loading all local PDM 1.0 manuscript manifests...", flush=True)
-    ms_pages, ms_src_counts = load_all_manuscript_pages()
+    ms_pages, ms_src_counts = load_all_manuscript_pages(extra_hw_manifests=args.extra_hw_manifests)
     print(f"  Loaded {len(ms_pages)} deduplicated manuscript pages ({ms_src_counts})", flush=True)
 
     print("[Swarm-6] Loading precomputed PAE GOLD matches...", flush=True)
