@@ -278,6 +278,63 @@ def test_legacy_v2_rows_produce_zero_layer3_suppression_grad(
     assert model.lm_head.weight.grad[:261].abs().max().item() > 0.0
 
 
+@pytest.mark.parametrize("label_smoothing", [0.0, 0.05])
+def test_layer_mask_14_hwsim_rows_produce_zero_layer3_grad(label_smoothing: float):
+    """hwsim bekern-full rows (layer_mask=14 = 0b1110: L0+L1+L2 active, L3 masked) MUST have EXACT 0.0 L3 grad."""
+    torch.manual_seed(1914)
+    model = v2.UniOMRv2Net(_make_tiny_746_cfg()).train()
+    img = torch.randn(1, 3, 64, 64)
+    # bekern-full sequence with L0 (<part>), L1 (tup-open/close), L2 (marcato), and NO Layer-3 text spans.
+    seq_ids = [
+        bekern_full.BOS_ID,
+        bekern_full.FULL_TOKEN_TO_ID["<schema:full>"],
+        bekern_full.FULL_TOKEN_TO_ID["<part>"],
+        bekern_full.FULL_TOKEN_TO_ID["clef-G-2"],
+        bekern_full.FULL_TOKEN_TO_ID["key+0"],
+        bekern_full.FULL_TOKEN_TO_ID["time-4-4"],
+        bekern_full.FULL_TOKEN_TO_ID["marcato"],
+        bekern_full.FULL_TOKEN_TO_ID["quarter"],
+        bekern_full.FULL_TOKEN_TO_ID["C"],
+        bekern_full.FULL_TOKEN_TO_ID["4"],
+        bekern_full.FULL_TOKEN_TO_ID["bar"],
+        bekern_full.EOS_ID,
+    ]
+    seq = torch.tensor([seq_ids], dtype=torch.long)
+    out = model(img, seq[:, :-1], return_mtp=True, return_aux=True, targets=seq[:, 1:])
+    out["logits"].retain_grad()
+    for ml in out["mtp_logits"]:
+        ml.retain_grad()
+
+    losses = model.compute_loss(
+        out,
+        seq[:, 1:],
+        layer_masks=torch.tensor([14], dtype=torch.long),  # 0b1110 = L0|L1|L2, L3 OFF
+        label_smoothing=label_smoothing,
+        mtp_loss_weight=0.30,
+        bd3_repair_weight=0.25,
+        bd3_n_views=1,
+    )
+    model.zero_grad(set_to_none=True)
+    losses["loss"].backward()
+
+    l3_start = bekern_full.MUSIC_VOCAB_END  # 471
+    assert out["logits"].grad[:, :, l3_start:].abs().max().item() == 0.0
+    assert model.lm_head.weight.grad[l3_start:].abs().max().item() == 0.0
+    for idx, ml in enumerate(out["mtp_logits"]):
+        assert ml.grad[:, :, l3_start:].abs().max().item() == 0.0, f"MTP head {idx} leaked L3 grad on layer_mask=14!"
+    if model.text_mode_gate is not None:
+        if model.text_mode_gate.weight.grad is not None:
+            assert model.text_mode_gate.weight.grad.abs().max().item() == 0.0
+        if model.text_mode_gate.bias.grad is not None:
+            assert model.text_mode_gate.bias.grad.abs().max().item() == 0.0
+    if model.lm_head_text is not None and model.lm_head_text.weight.grad is not None:
+        assert model.lm_head_text.weight.grad.abs().max().item() == 0.0
+    if model.tok_emb_text is not None and model.tok_emb_text.weight.grad is not None:
+        assert model.tok_emb_text.weight.grad.abs().max().item() == 0.0
+    # Active L0/L1/L2 tokens (265..470) MUST receive non-zero gradient!
+    assert model.lm_head.weight.grad[265:l3_start].abs().max().item() > 0.0
+
+
 # ---------------------------------------------------------------------------
 # (d) grammar.py + BekernFullGrammarState 746-vocab FSA + n=2..4 bar loop breaker
 # ---------------------------------------------------------------------------
@@ -426,6 +483,24 @@ def test_recipe_iter19_dry_parse_all_platforms(platform: str, stage: str):
     assert ns.sys_y_loss_weight == pytest.approx(0.25)
     assert ns.stratified_preset == "v7_hw85_full"
     assert ns.steps == (2000 if stage == "stage1" else 16000)
+    # EXP-HW-01 proven winning settings: no-KD, tok-dropout 0.12, struct-loss 3.0, 4096 style pool.
+    assert ns.tok_dropout == pytest.approx(0.12)
+    assert ns.teacher_ckpt is None
+    assert not any(a.startswith("--kd-") or a.startswith("--teacher-") for a in cmd)
+    assert ns.struct_token_loss_weight == pytest.approx(3.0)
+    assert ns.rism_fda_prob == pytest.approx(0.35)
+    assert ns.rism_adain_prob == pytest.approx(0.30)
+    assert ns.rism_style_max_cached == 4096
+    assert ns.max_seq_len == 4096
+    assert ns.use_sys_count_aux is True
+    assert ns.canonicalize_strips is True
+    assert ns.cass_start_frac == pytest.approx(0.05)
+    # Raw recipe flags must not carry stale KD defaults.
+    st_flags = r.stage(stage).flags
+    assert st_flags["--tok-dropout"] == pytest.approx(0.12)
+    assert st_flags["--kd-prob"] == 0.0
+    assert st_flags["--kd-hw-scale"] == 0.0
+    assert "--teacher-max-dim" not in st_flags
     # Build real UniOMRv2Config from parsed CLI args and verify 746-vocab + aniso1x2.
     cfg = t._build_cfg_from_args(ns)
     assert cfg.bekern_full is True
@@ -433,6 +508,7 @@ def test_recipe_iter19_dry_parse_all_platforms(platform: str, stage: str):
     assert cfg.aniso_patch_merger is True
     assert cfg.max_mem_tokens == 6144
     assert cfg.use_sys_y_aux is True
+    assert cfg.tok_dropout == pytest.approx(0.12)
 
 
 # ---------------------------------------------------------------------------

@@ -326,19 +326,23 @@ def recipe_iter18() -> Recipe:
 
 
 def recipe_iter19() -> Recipe:
-    """Iter 19: bekern-full (746-vocab + Layer 3 lyrics/words/tempo/harmony) + aniso1x2 + v7_hw85_full (2-stage)."""
+    """Iter 19: bekern-full (746-vocab + Layer 3 lyrics/words/tempo/harmony/reh/fb) + EXP-HW-01 winners + v7_hw85_full."""
     base = recipe_iter18()
+    _stale_kd = ("--teacher-max-dim", "--kd-beta", "--kd-alpha", "--kd-temp", "--kd-teacher-ce-cap", "--kd-stop-frac")
 
     # Stage 1: Freeze music backbone & legacy 0..264 slices; warm up new 265..745 embeddings/heads +
     # text_mode_gate + Layer 3 UTF-8 text head for 2,000 steps.
     st1 = copy.deepcopy(base.stage("s2_full"))
+    for k in _stale_kd:
+        st1.flags.pop(k, None)
     st1.name = "stage1"
     st1.steps = 2000
     st1.milestones = (1000, 2000)
     st1.notes = (
-        "Iter 19 Stage 1 (2k warmup): 265->746 zero-shock warm-start from iter18_s2; freezes core "
+        "Iter 19 Stage 1 (2k warmup): 265->746 zero-shock warm-start from EXP-HW-01 8k / iter18_s2; freezes core "
         "backbone + legacy 0..264 vocab slices; trains new 265..745 embeddings/LM head, ModeGate, "
-        "text_mode_gate, and Layer 3 UTF-8 text head on bekern-full + legacy v2 (layer-masked, 0 L3 poisoning)."
+        "text_mode_gate, and Layer 3 UTF-8 text head on bekern-full + legacy v2 (layer-masked, 0 L3 poisoning), "
+        "no-KD, tok-dropout 0.12."
     )
     st1.flags.update(
         {
@@ -349,6 +353,7 @@ def recipe_iter19() -> Recipe:
             "--use-sys-y-aux": True,
             "--sys-y-loss-weight": 0.25,
             "--stratified-preset": "v7_hw85_full",
+            "--tok-dropout": 0.12,
             "--kd-prob": 0.0,
             "--kd-hw-scale": 0.0,
             "--steps": 2000,
@@ -363,14 +368,16 @@ def recipe_iter19() -> Recipe:
 
     # Stage 2: Unfreeze full network for joint bekern-full + v7_hw85_full training (16k steps).
     st2 = copy.deepcopy(base.stage("s2_full"))
+    for k in _stale_kd:
+        st2.flags.pop(k, None)
     st2.name = "stage2"
     st2.steps = 16000
     st2.milestones = (2000, 4000, 8000, 12000, 16000)
     st2.notes = (
         "Iter 19 Stage 2 (16k joint fine-tune): full network unfrozen from Stage-1 EMA with "
         "bekern-full (746-vocab + Layer 3 UTF-8 text head + 4-bit layer CE masking), "
-        "aniso-patch-merger (max_mem_tokens=6144), use-sys-y-aux (0.25), v7_hw85_full (85% HW / 14.5% PR / 0.5% NC), "
-        "kd-prob 0.0."
+        "EXP-HW-01 winners (no-KD, tok-dropout 0.12, aniso-patch-merger 6144, sys-y aux 0.25, "
+        "struct-token-loss-weight 3.0, 4096 All-Centuries style pool), v7_hw85_full (85% HW / 14.5% PR / 0.5% NC)."
     )
     st2.flags.update(
         {
@@ -381,6 +388,7 @@ def recipe_iter19() -> Recipe:
             "--use-sys-y-aux": True,
             "--sys-y-loss-weight": 0.25,
             "--stratified-preset": "v7_hw85_full",
+            "--tok-dropout": 0.12,
             "--kd-prob": 0.0,
             "--kd-hw-scale": 0.0,
             "--steps": 16000,
@@ -391,8 +399,9 @@ def recipe_iter19() -> Recipe:
         tag="iter19",
         preset="iter15_pro200m",
         description=(
-            "Iter 19 bekern-full (746-vocab + Layer 3 lyrics/words/tempo/harmony): 2-stage zero-shock "
-            "warm-start from iter18_s2, aniso-patch-merger (6144), sys-y aux (0.25), v7_hw85_full, 0 L3 poisoning."
+            "Iter 19 bekern-full (746-vocab + Layer 3 lyrics/words/tempo/harmony/reh/fb): 2-stage zero-shock "
+            "warm-start from EXP-HW-01 / iter18_s2, no-KD, tok-dropout 0.12, aniso-patch-merger (6144), "
+            "sys-y aux (0.25), v7_hw85_full, 0 L3 poisoning."
         ),
         stages=[st1, st2],
         gates="iter16b",
