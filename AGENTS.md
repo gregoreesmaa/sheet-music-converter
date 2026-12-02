@@ -87,6 +87,14 @@ resolves to the WSL stub and fails. Each crate also runs standalone —
   `.agents/skills/optimize-training-perf/SKILL.md` and pass the 20-step perf
   gate (`GPU util >= 85%`, `data-wait <= 15%`, Windows 4080S `VRAM <= 13.8 GB`)
   plus the numerical/gradient Parity Gate before launching.
+- **Training data variance & 19c–21c era coverage (MANDATORY):** Every new
+  training dataset, synthetic-HW batch, real-HW harvest, or printed re-render
+  MUST satisfy [`VARIANCE.md`](VARIANCE.md) (18c–21c era balance with strong
+  19c–21c coverage `>= 35%` real / `>= 50%` synth HW, 4 DPI buckets, `65/35`
+  photo/clean parity, anti-variance-collapse gates `variance_ratio ∈ [0.85, 1.25]`
+  & `within_page_std_ratio >= 0.85`, layout/font/musical/Layer-3/`neg_control`
+  quotas, commercial allowlist, and per-row surgical provenance) before
+  training.
 - **Git checkpoint before training:** Always run tests, commit, and push
   (using `Gregor Eesmaa <6941817+gregoreesmaa@users.noreply.github.com>`)
   after every set of code/doc changes **before** launching a new GPU
@@ -111,6 +119,10 @@ resolves to the WSL stub and fails. Each crate also runs standalone —
 - `progress.md` — the current measured state: what is done and verified
   on disk, what is queued, what is next. Numbers there are measured, not
   projected.
+- `VARIANCE.md` — mandatory training-data variance & 19c–21c era-coverage
+  standard (era floors, DPI/scale buckets, photo/clean & anti-collapse gates,
+  layout/font/musical/Layer-3/`neg_control` quotas, commercial allowlist,
+  surgical provenance, and pre-training variance checklist).
 - `docs/UNIOMR.md` — UniOMR neural OMR architecture, training, and eval reference.
 - `.agents/skills/optimize-training-perf/SKILL.md` — mandatory pre-launch
   20-step training perf gate, 3-axis optimization checklist, empirical speed
