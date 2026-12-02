@@ -4229,6 +4229,326 @@ def apply_online_augment(
     return _as_pil(out) if is_pil else _as_arr(out)
 
 
+_REAL_HW_PHOTO_AUG_DOMAINS = frozenset(
+    ("real_hw_archival", "real_hw_stitched", "real_hw_pseudo")
+)
+
+
+def _estimate_page_edge_fill(arr: np.ndarray) -> Tuple[int, int, int]:
+    """Estimate paper-edge RGB fill from subsampled 1-px border strips."""
+    h, w = arr.shape[:2]
+    if h < 4 or w < 4:
+        return (240, 236, 228)
+    sx = max(1, w // 64)
+    sy = max(1, h // 64)
+    samples = np.concatenate(
+        [
+            arr[0, ::sx],
+            arr[h - 1, ::sx],
+            arr[::sy, 0],
+            arr[::sy, w - 1],
+        ],
+        axis=0,
+    )
+    med = np.median(samples, axis=0)
+    return (int(round(float(med[0]))), int(round(float(med[1]))), int(round(float(med[2]))))
+
+
+def _apply_clean_phone_photo_augment(
+    img: Union[Image.Image, np.ndarray],
+    rng: Optional[random.Random] = None,
+    *,
+    desk_border_p: float = 0.35,
+    persp_p: float = 0.65,
+    persp_max_jit: float = 0.045,
+    rot_p: float = 0.70,
+    rot_max_deg: float = 3.5,
+    illum_p: float = 0.85,
+    contrast_p: float = 0.75,
+    cast_shadow_p: float = 0.30,
+    defocus_p: float = 0.60,
+    tilt_shift_share: float = 0.50,
+    jpeg_p: float = 0.80,
+    jpeg_q_range: Tuple[int, int] = (55, 88),
+    noise_p: float = 0.50,
+    noise_sigma_range: Tuple[float, float] = (2.0, 6.5),
+) -> Union[Image.Image, np.ndarray]:
+    """Staff-preserving phone-photo camera augmentation (no synthetic archival/1-bit/markup).
+
+    Simulates handheld phone capture of real archival manuscripts or blank-staff
+    negative controls: optional subtle desk border, gentle perspective + rotation
+    (<= 3.5 deg), uneven illumination/shadow gradient & vignette, exposure/contrast
+    shift, cast shadow, tilt-shift or Gaussian defocus, JPEG (q in [55, 88])
+    recompression, and mild sensor noise.
+    """
+    r = rng if rng is not None else random
+    is_pil = isinstance(img, Image.Image)
+    if _cv2 is not None:
+        if is_pil:
+            out: Union[Image.Image, np.ndarray] = np.asarray(
+                img if img.mode == "RGB" else img.convert("RGB"), dtype=np.uint8
+            )
+        else:
+            out = np.asarray(img, dtype=np.uint8)
+        orig_h, orig_w = out.shape[:2]
+    else:
+        if is_pil:
+            out = img if img.mode == "RGB" else img.convert("RGB")
+        else:
+            out = Image.fromarray(np.asarray(img, dtype=np.uint8), mode="RGB")
+        orig_w, orig_h = out.size
+
+    def _as_pil(x: Union[Image.Image, np.ndarray]) -> Image.Image:
+        return x if isinstance(x, Image.Image) else Image.fromarray(x, mode="RGB")
+
+    def _as_arr(x: Union[Image.Image, np.ndarray]) -> np.ndarray:
+        return np.asarray(x, dtype=np.uint8) if isinstance(x, Image.Image) else x
+
+    page_fill = _estimate_page_edge_fill(_as_arr(out))
+    has_dark_border = False
+    dark_fill = (25, 22, 20)
+
+    # 1. Optional subtle dark/wood desk border framing (1-6% on 1-4 sides)
+    if r.random() < desk_border_p and orig_w >= 32 and orig_h >= 32:
+        has_dark_border = True
+        if r.random() < 0.40:
+            wr = r.randint(40, 108)
+            wg = min(wr - r.randint(6, 24), r.randint(28, 76))
+            wb = min(wg - r.randint(6, 20), r.randint(18, 54))
+            dark_fill = (wr, max(16, wg), max(10, wb))
+        else:
+            base = r.randint(8, 58)
+            dark_fill = (
+                max(0, min(70, base + r.randint(-5, 8))),
+                max(0, min(70, base + r.randint(-5, 6))),
+                max(0, min(70, base + r.randint(-6, 5))),
+            )
+        if r.random() < 0.50:
+            sides = [True, True, True, True]
+        else:
+            n_sides = r.randint(1, 3)
+            sides = [False, False, False, False]
+            for idx in r.sample((0, 1, 2, 3), n_sides):
+                sides[idx] = True
+        pad_l = max(1, int(round(orig_w * r.uniform(0.01, 0.06)))) if sides[0] else 0
+        pad_r = max(1, int(round(orig_w * r.uniform(0.01, 0.06)))) if sides[1] else 0
+        pad_t = max(1, int(round(orig_h * r.uniform(0.01, 0.06)))) if sides[2] else 0
+        pad_b = max(1, int(round(orig_h * r.uniform(0.01, 0.06)))) if sides[3] else 0
+        cw = orig_w + pad_l + pad_r
+        ch = orig_h + pad_t + pad_b
+        if _cv2 is not None:
+            canvas_arr = _cv2.copyMakeBorder(
+                _as_arr(out), pad_t, pad_b, pad_l, pad_r, _cv2.BORDER_CONSTANT, value=dark_fill
+            )
+            out = _cv2.resize(canvas_arr, (orig_w, orig_h), interpolation=_cv2.INTER_LINEAR)
+        else:
+            canvas = Image.new("RGB", (cw, ch), dark_fill)
+            canvas.paste(_as_pil(out), (pad_l, pad_t))
+            out = canvas.resize((orig_w, orig_h), Image.Resampling.BILINEAR)
+
+    # 2. Gentle perspective keystone + rotation (+/-3.5 deg), fused on OpenCV when fills match
+    do_persp = (r.random() < persp_p) and orig_w >= 32 and orig_h >= 32
+    src_pts: Optional[List[Tuple[float, float]]] = None
+    dst_pts: Optional[List[Tuple[float, float]]] = None
+    p_fill: Tuple[int, int, int] = page_fill
+    if do_persp:
+        w_f, h_f = float(orig_w), float(orig_h)
+        min_jit = min(0.008, persp_max_jit * 0.5)
+        src_pts = [(0.0, 0.0), (w_f, 0.0), (w_f, h_f), (0.0, h_f)]
+        dst_pts = [
+            (w_f * r.uniform(min_jit, persp_max_jit), h_f * r.uniform(min_jit, persp_max_jit)),
+            (w_f * (1.0 - r.uniform(min_jit, persp_max_jit)), h_f * r.uniform(min_jit, persp_max_jit)),
+            (w_f * (1.0 - r.uniform(min_jit, persp_max_jit)), h_f * (1.0 - r.uniform(min_jit, persp_max_jit))),
+            (w_f * r.uniform(min_jit, persp_max_jit), h_f * (1.0 - r.uniform(min_jit, persp_max_jit))),
+        ]
+        p_fill = dark_fill if (has_dark_border or r.random() < 0.35) else page_fill
+
+    do_rot = (r.random() < rot_p) and orig_w >= 32 and orig_h >= 32
+    angle = 0.0
+    rot_fill: Tuple[int, int, int] = page_fill
+    if do_rot:
+        angle = r.uniform(-rot_max_deg, rot_max_deg)
+        rot_fill = dark_fill if (has_dark_border and r.random() < 0.70) else page_fill
+
+    if do_persp and do_rot and _cv2 is not None and p_fill == rot_fill:
+        arr_geo = _as_arr(out)
+        h_g, w_g = arr_geo.shape[:2]
+        H_p = _cv2.getPerspectiveTransform(
+            np.asarray(src_pts, dtype=np.float32),
+            np.asarray(dst_pts, dtype=np.float32),
+        )
+        M_r = _rotation_affine_matrix(w_g, h_g, angle, expand=True)
+        H_r = np.eye(3, dtype=np.float64)
+        H_r[:2, :] = M_r
+        out = _cv2.warpPerspective(
+            arr_geo,
+            H_r @ H_p,
+            (w_g, h_g),
+            flags=_cv2.INTER_LINEAR,
+            borderMode=_cv2.BORDER_CONSTANT,
+            borderValue=(int(rot_fill[0]), int(rot_fill[1]), int(rot_fill[2])),
+        )
+    else:
+        if do_persp and src_pts is not None and dst_pts is not None:
+            out = _fast_perspective(out, src_pts, dst_pts, p_fill)
+        if do_rot:
+            out = _fast_rotate(out, angle, rot_fill, expand=True)
+
+    # 3. Uneven illumination / vignette / white-balance tint + exposure & contrast shift
+    do_illum = r.random() < illum_p
+    do_bright = r.random() < 0.75
+    do_contrast = r.random() < contrast_p
+    if do_illum or do_bright or do_contrast:
+        bright_fac = r.uniform(0.80, 1.16) if do_bright else 1.0
+        c_fac = r.uniform(0.78, 1.24) if do_contrast else 1.0
+        if _cv2 is not None:
+            arr_u8 = _as_arr(out)
+            h, w = arr_u8.shape[:2]
+            if do_illum or do_bright:
+                mw, mh = 64, 64
+                if do_illum:
+                    xs = np.linspace(-0.5, 0.5, mw, dtype=np.float32).reshape(1, mw, 1)
+                    ys = np.linspace(-0.5, 0.5, mh, dtype=np.float32).reshape(mh, 1, 1)
+                    tint = np.array(
+                        [r.uniform(0.94, 1.04), r.uniform(0.92, 1.02), r.uniform(0.84, 1.02)],
+                        dtype=np.float32,
+                    ).reshape(1, 1, 3)
+                    gx = r.uniform(-0.38, 0.38)
+                    gy = r.uniform(-0.38, 0.38)
+                    vig = r.uniform(0.05, 0.32)
+                    r2 = (xs * xs + ys * ys) * 2.0
+                    illum_small = (
+                        np.clip(1.0 + gx * xs + gy * ys - vig * r2, 0.45, 1.15)
+                        * tint
+                        * np.float32(bright_fac)
+                    )
+                else:
+                    illum_small = np.full((mh, mw, 3), bright_fac, dtype=np.float32)
+                mult_small = np.clip(np.round(illum_small * 128.0), 0.0, 255.0).astype(np.uint8)
+                mult_full = _cv2.resize(mult_small, (w, h), interpolation=_cv2.INTER_LINEAR)
+                arr_u8 = _cv2.multiply(arr_u8, mult_full, scale=1.0 / 128.0)
+            if do_contrast:
+                vals = np.arange(256, dtype=np.float32)
+                lut = np.clip(
+                    vals * np.float32(c_fac) + np.float32(127.5 * (1.0 - c_fac)), 0.0, 255.0
+                ).astype(np.uint8)
+                arr_u8 = _cv2.LUT(arr_u8, lut)
+            out = arr_u8
+        else:
+            arr_f = np.array(_as_pil(out), dtype=np.float32)
+            h, w = arr_f.shape[:2]
+            if do_illum:
+                xs = np.linspace(-0.5, 0.5, w, dtype=np.float32).reshape(1, w, 1)
+                ys = np.linspace(-0.5, 0.5, h, dtype=np.float32).reshape(h, 1, 1)
+                tint = np.array(
+                    [r.uniform(0.94, 1.04), r.uniform(0.92, 1.02), r.uniform(0.84, 1.02)],
+                    dtype=np.float32,
+                ).reshape(1, 1, 3)
+                gx = r.uniform(-0.38, 0.38)
+                gy = r.uniform(-0.38, 0.38)
+                vig = r.uniform(0.05, 0.32)
+                r2 = (xs * xs + ys * ys) * 2.0
+                illum = np.clip(1.0 + gx * xs + gy * ys - vig * r2, 0.45, 1.15)
+                arr_f *= illum * tint * np.float32(bright_fac)
+            elif bright_fac != 1.0:
+                arr_f *= np.float32(bright_fac)
+            if do_contrast:
+                arr_f = arr_f * np.float32(c_fac) + np.float32(127.5 * (1.0 - c_fac))
+            np.clip(arr_f, 0.0, 255.0, out=arr_f)
+            out = Image.fromarray(arr_f.astype(np.uint8), mode="RGB")
+
+    # 4. Cast shadow (hand/phone/music-stand shadow)
+    if r.random() < cast_shadow_p and orig_w >= 32 and orig_h >= 32:
+        out = _apply_cast_shadow(out, r)
+
+    # 5. Tilt-shift or gentle Gaussian defocus
+    if r.random() < defocus_p and orig_w >= 32 and orig_h >= 32:
+        if r.random() < tilt_shift_share:
+            out = _apply_tilt_shift_defocus(out, r)
+        else:
+            out = _fast_gaussian_blur(out, r.uniform(0.35, 1.15))
+
+    # 6. JPEG recompression (q in [55, 88] — preserves faint staff lines)
+    if r.random() < jpeg_p:
+        q_lo, q_hi = int(jpeg_q_range[0]), int(jpeg_q_range[1])
+        out = _fast_jpeg_roundtrip(out, r.randint(q_lo, q_hi))
+
+    # 7. Mild Gaussian sensor noise
+    if r.random() < noise_p:
+        sigma = r.uniform(float(noise_sigma_range[0]), float(noise_sigma_range[1]))
+        np_rng = np.random.default_rng(r.randint(0, 2**31 - 1))
+        if _cv2 is not None:
+            arr_u8 = _as_arr(out)
+            h, w = arr_u8.shape[:2]
+            th, tw = min(256, h), min(256, w)
+            tile = np_rng.standard_normal((th, tw), dtype=np.float32) * np.float32(sigma)
+            pos = np.clip(tile, 0.0, 255.0).astype(np.uint8)
+            neg = np.clip(-tile, 0.0, 255.0).astype(np.uint8)
+            ny = (h + th - 1) // th
+            nx = (w + tw - 1) // tw
+            pos_f = _cv2.cvtColor(_cv2.repeat(pos, ny, nx)[:h, :w], _cv2.COLOR_GRAY2RGB)
+            neg_f = _cv2.cvtColor(_cv2.repeat(neg, ny, nx)[:h, :w], _cv2.COLOR_GRAY2RGB)
+            out = _cv2.subtract(_cv2.add(arr_u8, pos_f), neg_f)
+        else:
+            arr_n = np.array(_as_pil(out), dtype=np.float32)
+            noise = np_rng.standard_normal((arr_n.shape[0], arr_n.shape[1], 1), dtype=np.float32) * np.float32(sigma)
+            arr_n += noise
+            np.clip(arr_n, 0.0, 255.0, out=arr_n)
+            out = Image.fromarray(arr_n.astype(np.uint8), mode="RGB")
+
+    return _as_pil(out) if is_pil else _as_arr(out)
+
+
+def apply_real_hw_phone_photo_augment(
+    img: Union[Image.Image, np.ndarray],
+    rng: Optional[random.Random] = None,
+) -> Union[Image.Image, np.ndarray]:
+    """Online phone-photo augmentation for clean real-HW archival/stitched/pseudo scans."""
+    return _apply_clean_phone_photo_augment(
+        img,
+        rng=rng,
+        desk_border_p=0.35,
+        persp_p=0.65,
+        persp_max_jit=0.045,
+        rot_p=0.70,
+        rot_max_deg=3.5,
+        illum_p=0.85,
+        contrast_p=0.75,
+        cast_shadow_p=0.30,
+        defocus_p=0.60,
+        tilt_shift_share=0.50,
+        jpeg_p=0.80,
+        jpeg_q_range=(55, 88),
+        noise_p=0.50,
+        noise_sigma_range=(2.0, 6.5),
+    )
+
+
+def apply_neg_control_photo_augment(
+    img: Union[Image.Image, np.ndarray],
+    rng: Optional[random.Random] = None,
+) -> Union[Image.Image, np.ndarray]:
+    """Online paper/lighting/camera augmentation for blank-staff negative controls."""
+    return _apply_clean_phone_photo_augment(
+        img,
+        rng=rng,
+        desk_border_p=0.30,
+        persp_p=0.55,
+        persp_max_jit=0.045,
+        rot_p=0.60,
+        rot_max_deg=3.5,
+        illum_p=0.85,
+        contrast_p=0.70,
+        cast_shadow_p=0.25,
+        defocus_p=0.50,
+        tilt_shift_share=0.40,
+        jpeg_p=0.75,
+        jpeg_q_range=(55, 88),
+        noise_p=0.45,
+        noise_sigma_range=(2.0, 6.5),
+    )
+
+
 def _resize_strip_pil(img: Image.Image, strip_height: int = 192, max_strip_width: int = 1024) -> Image.Image:
     orig_w, orig_h = img.size
     target_h = _round_mult16(strip_height, min_val=16)
@@ -4567,6 +4887,8 @@ class UniFullPageDataset(Dataset):
         rism_fda_beta: float = 0.02,
         canonicalize_voices: bool = True,
         bekern_full: bool = False,
+        real_hw_photo_aug_prob: Optional[float] = None,
+        neg_control_aug_prob: float = 0.50,
     ) -> None:
         self.pairs = list(pairs)
         self.fullpage_max_dim = int(fullpage_max_dim)
@@ -4582,6 +4904,12 @@ class UniFullPageDataset(Dataset):
         self.rism_fda_beta = float(rism_fda_beta)
         self.canonicalize_voices = bool(canonicalize_voices)
         self.bekern_full = bool(bekern_full)
+        self.real_hw_photo_aug_prob: Optional[float] = (
+            float(max(0.0, min(1.0, real_hw_photo_aug_prob)))
+            if real_hw_photo_aug_prob is not None
+            else None
+        )
+        self.neg_control_aug_prob = float(max(0.0, min(1.0, neg_control_aug_prob)))
         self._batch_target_dim: Optional[int] = None
         self._seq_cache: Dict[int, np.ndarray] = {}
         self._bf_extra_cache: Dict[int, Tuple[int, np.ndarray, np.ndarray]] = {}
@@ -4644,29 +4972,43 @@ class UniFullPageDataset(Dataset):
 
         arr = _load_and_resize_fullpage_array(img_path, target_dim)
         if self.augment and self.aug_prob > 0.0:
-            if (not _is_pre_degraded_path(img_path)) and random.random() < self.aug_prob:
-                use_pool = (
-                    None
-                    if domain in (
-                        "real_hw",
-                        "real_hw_pseudo",
-                        "real_hw_archival",
-                        "real_hw_stitched",
-                        "rism_pseudo",
-                        "pseudo_hw",
-                        "neg_control",
+            if not _is_pre_degraded_path(img_path):
+                if domain in _REAL_HW_PHOTO_AUG_DOMAINS:
+                    hw_photo_p = (
+                        self.real_hw_photo_aug_prob
+                        if self.real_hw_photo_aug_prob is not None
+                        else max(0.60, self.aug_prob)
                     )
-                    else self.rism_style_pool
-                )
-                arr = apply_online_augment(
-                    arr,
-                    is_hw=is_hw,
-                    is_strip=False,
-                    rism_style_pool=use_pool,
-                    rism_fda_prob=self.rism_fda_prob,
-                    rism_adain_prob=self.rism_adain_prob,
-                    rism_fda_beta=self.rism_fda_beta,
-                )  # type: ignore[assignment]
+                    if random.random() < hw_photo_p:
+                        arr = apply_real_hw_phone_photo_augment(arr)  # type: ignore[assignment]
+                    elif random.random() < 0.25:
+                        arr = apply_clean_scale_jitter(arr)  # type: ignore[assignment]
+                elif domain == "neg_control":
+                    if random.random() < self.neg_control_aug_prob:
+                        arr = apply_neg_control_photo_augment(arr)  # type: ignore[assignment]
+                    elif random.random() < 0.25:
+                        arr = apply_clean_scale_jitter(arr)  # type: ignore[assignment]
+                elif random.random() < self.aug_prob:
+                    use_pool = (
+                        None
+                        if domain in (
+                            "real_hw",
+                            "rism_pseudo",
+                            "pseudo_hw",
+                        )
+                        else self.rism_style_pool
+                    )
+                    arr = apply_online_augment(
+                        arr,
+                        is_hw=is_hw,
+                        is_strip=False,
+                        rism_style_pool=use_pool,
+                        rism_fda_prob=self.rism_fda_prob,
+                        rism_adain_prob=self.rism_adain_prob,
+                        rism_fda_beta=self.rism_fda_beta,
+                    )  # type: ignore[assignment]
+                elif random.random() < 0.25:
+                    arr = apply_clean_scale_jitter(arr)  # type: ignore[assignment]
             elif random.random() < 0.25:
                 arr = apply_clean_scale_jitter(arr)  # type: ignore[assignment]
         img_t = _hwc_u8_to_chw_tensor(arr, self.return_uint8)
