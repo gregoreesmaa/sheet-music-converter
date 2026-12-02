@@ -800,6 +800,7 @@ def build_config_from_args(args: argparse.Namespace) -> UniOMRv2Config:
     overrides: Dict[str, Any] = {
         "max_mem_tokens": int(args.max_mem_tokens),
         "aniso_patch_merger": bool(args.aniso_patch_merger),
+        "grad_checkpoint": bool(getattr(args, "grad_checkpoint", False)),
         "use_sys_y_aux": False,
         "use_sys_count_aux": False,
         "use_staff_seg_aux": False,
@@ -1053,6 +1054,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     ap.add_argument("--max-height", type=int, default=1536, help="Max input image height (default: 1536).")
     ap.add_argument("--no-cudnn", action="store_true", help="Disable cuDNN (mandatory on Windows cuDNN 9.10).")
     ap.add_argument("--bf16", action="store_true", help="Enable CUDA bfloat16 autocast.")
+    ap.add_argument("--grad-checkpoint", action="store_true", help="Enable gradient checkpointing to fit L4/A100 VRAM.")
     ap.add_argument("--max-steps", type=int, default=2000, help="Total GRPO optimizer steps (default: 2000).")
     ap.add_argument("--save-every", type=int, default=250, help="Checkpoint save interval in steps (default: 250).")
     ap.add_argument("--log-every", type=int, default=10, help="Console log interval in steps (default: 10).")
