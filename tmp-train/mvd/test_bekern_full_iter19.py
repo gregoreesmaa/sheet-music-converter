@@ -731,22 +731,28 @@ def test_neg_control_bekern_full_empty_seq_and_zero_sys_targets(tmp_path: Path):
 
 
 def test_v7_hw85_full_preset_weights_and_zero_legacy_printed_stability():
-    """v7_hw85_full folds legacy_printed into multi_renderer_printed with zero renormalization drift."""
+    """v7_hw85_full folds legacy_printed into multi_renderer_printed, activates 6% real_hw_pseudo, and anchors 2% neg_control."""
     w = t.STRATIFIED_FULLPAGE_WEIGHTS_V7_HW85_FULL
     assert sum(w.values()) == pytest.approx(1.0, abs=1e-9)
     assert w["legacy_printed"] == pytest.approx(0.0, abs=1e-9)
-    assert w["real_hw_pseudo"] == pytest.approx(0.0, abs=1e-9)
+    assert w["real_hw_archival"] == pytest.approx(0.140, abs=1e-9)
+    assert w["real_hw_stitched"] == pytest.approx(0.160, abs=1e-9)
+    assert w["real_hw_pseudo"] == pytest.approx(0.060, abs=1e-9)
+    assert w["synth_hw"] == pytest.approx(0.475, abs=1e-9)
     assert (w["multi_renderer_printed"] + w["rare_printed"]) == pytest.approx(0.145, abs=1e-9)
     assert w["multi_renderer_printed"] == pytest.approx(0.120, abs=1e-9)
     assert w["rare_printed"] == pytest.approx(0.025, abs=1e-9)
-    assert (w["real_hw_archival"] + w["real_hw_stitched"] + w["synth_hw"]) == pytest.approx(0.850, abs=1e-9)
-    assert w["neg_control"] == pytest.approx(0.005, abs=1e-9)
+    assert (
+        w["real_hw_archival"] + w["real_hw_stitched"] + w["real_hw_pseudo"] + w["synth_hw"]
+    ) == pytest.approx(0.835, abs=1e-9)
+    assert w["neg_control"] == pytest.approx(0.020, abs=1e-9)
 
-    # With 0 legacy_printed rows, ArchivalStratifiedFullPageSampler must keep exact 14.5% PR / 85.0% HW / 0.5% NC.
+    # With 0 legacy_printed rows, ArchivalStratifiedFullPageSampler must keep exact 14.5% PR / 83.5% HW / 2.0% NC.
     dummy_pairs = [
         ("D:/tmp/real_hw_archival/p0.jpg", [], "real_hw"),
         ("D:/tmp/real_hw_stitched_1s2s/p1.jpg", [], "real_hw"),
-        ("D:/tmp/hwsim_v098/p2.jpg", [], "synth_hw"),
+        ("D:/tmp/real_hw_pseudo/p2.jpg", [], "real_hw_pseudo"),
+        ("D:/tmp/hwsim_v098/p3.jpg", [], "synth_hw"),
         ("D:/tmp/verovio/p4.jpg", [], "verovio"),
         ("D:/tmp/rare/p5.jpg", [], "lilypond"),
         ("D:/tmp/neg_control/p6.jpg", [], "neg_control"),
@@ -754,15 +760,17 @@ def test_v7_hw85_full_preset_weights_and_zero_legacy_printed_stability():
     sampler = t.ArchivalStratifiedFullPageSampler(dummy_pairs, preset="v7_hw85_full")
     b_counts = sampler.bucket_counts()
     assert b_counts.get("legacy_printed", 0) == 0
+    assert b_counts.get("real_hw_pseudo", 0) == 1
 
     aw = sampler.active_weights
     assert sum(aw.values()) == pytest.approx(1.0, abs=1e-9)
     pr_w = aw["multi_renderer_printed"] + aw["rare_printed"]
-    hw_w = aw["real_hw_archival"] + aw["real_hw_stitched"] + aw["synth_hw"]
+    hw_w = aw["real_hw_archival"] + aw["real_hw_stitched"] + aw["real_hw_pseudo"] + aw["synth_hw"]
     nc_w = aw["neg_control"]
     assert pr_w == pytest.approx(0.145, abs=1e-9)
-    assert hw_w == pytest.approx(0.850, abs=1e-9)
-    assert nc_w == pytest.approx(0.005, abs=1e-9)
+    assert hw_w == pytest.approx(0.835, abs=1e-9)
+    assert nc_w == pytest.approx(0.020, abs=1e-9)
+    assert aw["real_hw_pseudo"] == pytest.approx(0.060, abs=1e-9)
     assert (aw["rare_printed"] / pr_w) == pytest.approx(0.025 / 0.145, abs=1e-9)
 
 

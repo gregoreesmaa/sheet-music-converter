@@ -377,7 +377,7 @@ def recipe_iter19() -> Recipe:
         "Iter 19 Stage 2 (16k joint fine-tune): full network unfrozen from Stage-1 EMA with "
         "bekern-full (746-vocab + Layer 3 UTF-8 text head + 4-bit layer CE masking), "
         "EXP-HW-01 winners (no-KD, tok-dropout 0.12, aniso-patch-merger 6144, sys-y aux 0.25, "
-        "struct-token-loss-weight 3.0, 4096 All-Centuries style pool), v7_hw85_full (85% HW / 14.5% PR / 0.5% NC)."
+        "struct-token-loss-weight 3.0, 4096 All-Centuries style pool), v7_hw85_full (83.5% HW w/ 6% real_hw_pseudo / 14.5% PR / 2.0% NC)."
     )
     st2.flags.update(
         {

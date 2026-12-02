@@ -3468,19 +3468,19 @@ STRATIFIED_FULLPAGE_WEIGHTS_V6_HW85: Dict[str, float] = {
     "neg_control": 0.005,
 }
 
-# Iter 19 bekern-full HW-dominant (85% HW / 14.5% Printed / 0.5% Neg; legacy_printed folded into multi_renderer_printed):
-# 30.0% clean Real HW (14% archival + 16% stitched) + 55.0% Synth HW = 85.0% HW;
+# Iter 19 bekern-full HW-dominant anti-drift (83.5% HW / 14.5% Printed / 2.0% Neg; legacy_printed folded into multi_renderer_printed):
+# 36.0% Real HW (14.0% archival + 16.0% stitched + 6.0% real_hw_pseudo) + 47.5% Synth HW = 83.5% HW;
 # 14.5% Printed (12.0% multi_renderer_printed + 2.5% rare_printed -> 17.2% rare share, zero weight collapse when legacy_printed is empty);
-# 0.5% neg_control.
+# 2.0% neg_control (4x stronger NC anchor vs 0.5% to prevent >4k blank-staff hallucination).
 STRATIFIED_FULLPAGE_WEIGHTS_V7_HW85_FULL: Dict[str, float] = {
     "real_hw_archival": 0.140,
-    "real_hw_pseudo": 0.000,
+    "real_hw_pseudo": 0.060,
     "real_hw_stitched": 0.160,
-    "synth_hw": 0.550,
+    "synth_hw": 0.475,
     "legacy_printed": 0.000,
     "multi_renderer_printed": 0.120,
     "rare_printed": 0.025,
-    "neg_control": 0.005,
+    "neg_control": 0.020,
 }
 
 _STITCHED_HW_MARKERS: Tuple[str, ...] = (
@@ -5806,7 +5806,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--stratified-preset",
         choices=["v1", "v2", "v3", "v4_hw70", "v5_iter16_24k", "v5_iter16b_24k", "v6_hw85", "v7_hw85_full"],
         default=None,
-        help="Stratified full-page weight preset: v1 (5-bucket), v2 (6-bucket archival), v3 (8-bucket w/ real_hw_pseudo & neg_control), v4_hw70 (30/70 HW-heavy promoted in i15-09), v5_iter16_24k (60/39.5/0.5 HW/Printed/Neg), v5_iter16b_24k (65/34.5/0.5 HW/Printed/Neg for Iter 16b), v6_hw85 (85/14.5/0.5 HW-dominant for Iter 18), v7_hw85_full (85/14.5/0.5 HW-dominant for Iter 19 bekern-full, legacy_printed folded into multi_renderer_printed)",
+        help="Stratified full-page weight preset: v1 (5-bucket), v2 (6-bucket archival), v3 (8-bucket w/ real_hw_pseudo & neg_control), v4_hw70 (30/70 HW-heavy promoted in i15-09), v5_iter16_24k (60/39.5/0.5 HW/Printed/Neg), v5_iter16b_24k (65/34.5/0.5 HW/Printed/Neg for Iter 16b), v6_hw85 (85/14.5/0.5 HW-dominant for Iter 18), v7_hw85_full (83.5/14.5/2.0 HW/Printed/Neg w/ 6% real_hw_pseudo & 2% neg_control for Iter 19 bekern-full, legacy_printed folded into multi_renderer_printed)",
     )
     p.add_argument(
         "--split-archival-hw",
