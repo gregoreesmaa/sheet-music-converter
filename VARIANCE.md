@@ -121,6 +121,25 @@ All 6 Layer-3 tags MUST be represented with strict visual↔label parity:
   2. **Prose / title / libretto / table-of-contents pages** (dense text-only pages with zero music notation).
 - Render **50% clean scan / 50% phone-photo (`*_photo.jpg`)** to guard the `4/4 NC PASS` (`NMHR = 0%`) gate.
 
+### 4.6 Musical Styles, Genres & Functional Purposes
+Training data MUST NOT over-concentrate on a single genre (e.g., 18c classical chamber music) or a single document purpose (e.g., clean conservatory editions). Every full-scale corpus build MUST cover both **musical style/genre breadth** AND **functional document purposes**:
+
+- **Musical Styles / Genres:**
+  1. **Baroque & Early Classical:** continuo / figured bass (`<fb>`), C-clefs (`C-1..C-4`), ornaments, dense contrapuntal voices, chorales.
+  2. **Classical & Romantic:** solo keyboard, Lieder / art songs (voice + piano), string quartets & chamber ensembles, orchestral/choral scores, expressive hairpins/tempos/pedaling.
+  3. **Jazz, Big-Band, Swing & Real-Book:** chord-symbol lead sheets (`<harm>` with extensions/alterations/slash bass), rhythm-section slash/comping charts, horn/sax/trumpet/vibes/bass/drum parts, jazz/hand-lettered fonts (`MuseJazz`, `Petaluma`, `Finale Broadway`), triplets & heavy syncopation.
+  4. **Folk, Traditional, Pop/Rock & Hymnals:** strophic multi-verse lyrics (`<sys_lyr>`), closed- & open-score SATB hymnals, PVG (piano-vocal-guitar) arrangements, guitar TAB + chord symbols, pickup/anacrusis dance tunes.
+  5. **20c–21c Contemporary, Film/Stage & Experimental:** asymmetric/changing meters (`5/4`, `7/8`, `11/8`), dense accidentals/chromaticism, rehearsal-lettered pit/studio charts, modern handwritten sketches.
+
+- **Functional Purposes (How Real Musicians Create & Use Scores):**
+  1. **Instrumental Performance Parts:** single-staff band/orchestra/jazz parts featuring multi-measure rests (`<multirest>`), `%` bar repeats (`mrep-*`), cue notes, rehearsal letters (`<reh>`), and compact page-turn layouts.
+  2. **Conductor / Full Scores:** dense multi-staff vertical systems (`4–15+` staves), transposed parts, omitted-clef/key continuation systems, cutaway/tacet staves, and system braces/brackets.
+  3. **Solo Piano / Keyboard & Vocal-Piano (PVG / Lieder):** 2-staff grand staves with cross-staff beaming/voicing/pedaling, and 3-staff voice+piano layouts with aligned multi-verse lyrics.
+  4. **Lead Sheets & Rhythm-Section Charts:** single-staff melody + `<harm>` chord changes, slash-rhythm guitar/piano comping bars, walking-bass lines, and drum/percussion charts.
+  5. **Choral / Vocal / Hymnal Editions:** 2-staff closed-score SATB and 4-staff open-score SATB with multi-verse strophic lyrics, verse numbers, and melisma extenders.
+  6. **Composer Drafts / Working Sketches vs. Copyist Fair Copies:** rapid pencil/ballpoint working manuscripts (uneven bar spacing, scratch-outs, abbreviated headers, margin notes) alongside clean archival/arranger fair copies and rehearsal-marked performer copies (bowings, fingerings, circled dynamics).
+  7. **Pedagogical / Study / Method Books:** etudes, scales, fingering/bowing annotations, short numbered exercises, and mixed instructional prose + notation pages.
+
 ---
 
 ## 5. Commercial Hygiene, Layer-3 Non-Poisoning & Surgical Provenance
@@ -148,6 +167,7 @@ Every newly generated manifest row MUST record full surgical provenance (plus on
 - `generator_version` (`engraver` + `engraver_version` / `hw_sim_version` / `mscz_rs_commit`)
 - `bekern_version` (`"full"` or `"v2"`)
 - `era` (`"18c"`, `"19c"`, `"20c"`, `"21c"`, or `"modern_20c_21c"`)
+- `style` / `purpose` (when available from metadata or preset, e.g., `"classical_chamber"`, `"jazz_lead_sheet"`, `"band_part"`, `"conductor_score"`, `"pvg_vocal"`, `"hymnal_satb"`, `"composer_draft"`, `"fair_copy"`)
 
 ---
 
@@ -163,4 +183,5 @@ Every new dataset build or training manifest MUST pass **100% of these checks** 
 | 4 | **Anti-Variance-Collapse** | `variance_ratio ∈ [0.85, 1.25]`; `within_page_std_ratio >= 0.85` (never `< 0.60`); multi-mode paper `L*a*b*` chroma & decoupled ink warmth; bidirectional ductus slant; `~30–38%` landscape orientation. |
 | 5 | **Layout, Fonts & Musical Breadth** | Margins `3%–18%`; `tight`/`normal`/`loose` spacing stress; metric page sizes; 6 MuseScore + 5 Verovio fonts (`<musicalTextFont>` & `MScoreBC` preserved); `1–10` staves (incl. 4-staff SQs with omitted-clef continuations); rare clefs (`C-1/2/3/4`, `F-3`, `G-2-8va/8vb`, `TAB`, percussion) & rare meters; interior & final stub pages included; distinct slur vs. tie tokens & geometry. |
 | 6 | **Layer-3 & Negative Controls** | All 6 tags (`<sys_lyr>`, `<harm>`, `<tempo>`, `<dir>`, `<reh>`, `<fb>`) verified at `>= 0.99` SVG-text parity on smoke gate; `harmony_page_rate ∈ [0.06, 0.10]` across all 3 renderers + 1-staff & PVG; `0%` `<harm>` regex violations; `>= 2.0%` `neg_control` (50/50 blank staves & prose, 50/50 clean & photo); `layer_mask` (`15` vs `14`) strictly enforced. |
-| 7 | **Commercial, Leakage & Provenance** | `100%` positive allowlist (`CC0`/`PDM 1.0`/`CC-BY 4.0`/`MIT`/`Apache-2.0`); `0` quarantined/NC/Gallica rows; `0` `Global EvalBlocklist` or melodic n-gram hits; `0` OOV tokens; `100%` FSA pass & `<= 3950` tokens on both heads; `100%` of new rows carry `source_score`, `source_sha256`, `page_idx_1based`, `measure_ranges`, `generator_version`, `bekern_version`, `era`. |
+| 7 | **Styles & Functional Purposes** | Corpus spans Baroque/Classical/Romantic, Jazz/Real-Book/Swing, Folk/Pop/Hymnal, and 20c–21c contemporary idioms across performance parts (`<multirest>`, `mrep-*`), conductor/full scores, piano/PVG/Lieder, lead sheets/rhythm charts, choral/SATB, composer drafts vs. fair copies, and pedagogical/etude layouts. |
+| 8 | **Commercial, Leakage & Provenance** | `100%` positive allowlist (`CC0`/`PDM 1.0`/`CC-BY 4.0`/`MIT`/`Apache-2.0`); `0` quarantined/NC/Gallica rows; `0` `Global EvalBlocklist` or melodic n-gram hits; `0` OOV tokens; `100%` FSA pass & `<= 3950` tokens on both heads; `100%` of new rows carry `source_score`, `source_sha256`, `page_idx_1based`, `measure_ranges`, `generator_version`, `bekern_version`, `era` (+ `style`/`purpose` where available). |
