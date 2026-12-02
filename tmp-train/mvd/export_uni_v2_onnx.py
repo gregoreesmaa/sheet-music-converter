@@ -1032,6 +1032,9 @@ class UniOMRv2DecoderDynamicONNX(nn.Module):
         self.dec_norm = model.dec_norm
         self.lm_head = model.lm_head
         self.mtp_heads = model.mtp_heads
+        self.text_mode_gate = (
+            model.text_mode_gate if bool(getattr(model.cfg, "bekern_full", False)) else None
+        )
         self.use_chained_mtp = bool(model.cfg.use_chained_mtp)
         self.use_diff_attn = bool(model.cfg.use_diff_cross_attn)
         self.use_coordkey = bool(model.cfg.use_coordkey_ca)
@@ -1186,6 +1189,9 @@ class UniOMRv2DecoderDynamicONNX(nn.Module):
                 )
                 mtp_logits.append(self.lm_head(h_mtp))  # (1, T, vocab_size)
 
+        if self.text_mode_gate is not None:
+            text_gate_prob = torch.sigmoid(self.text_mode_gate(h_out)).squeeze(-1)
+            return (logits, *mtp_logits, *present_ks, *present_vs, text_gate_prob)
         return (logits, *mtp_logits, *present_ks, *present_vs)
 
     def forward(
@@ -1310,6 +1316,9 @@ class UniOMRv2DecoderDynamicONNX(nn.Module):
                 )
                 mtp_logits.append(self.lm_head(h_mtp))  # (1, T, vocab_size)
 
+        if self.text_mode_gate is not None:
+            text_gate_prob = torch.sigmoid(self.text_mode_gate(h_out)).squeeze(-1)
+            return (logits, *mtp_logits, *present_ks, *present_vs, text_gate_prob)
         return (logits, *mtp_logits, *present_ks, *present_vs)
 
 
@@ -1368,6 +1377,9 @@ class UniOMRv2DecoderNPUONNX(nn.Module):
         self.dec_norm = model.dec_norm
         self.lm_head = model.lm_head
         self.mtp_heads = model.mtp_heads
+        self.text_mode_gate = (
+            model.text_mode_gate if bool(getattr(model.cfg, "bekern_full", False)) else None
+        )
         self.use_chained_mtp = bool(model.cfg.use_chained_mtp)
         self.use_diff_attn = bool(model.cfg.use_diff_cross_attn)
         self.use_coordkey = bool(model.cfg.use_coordkey_ca)
@@ -1518,6 +1530,9 @@ class UniOMRv2DecoderNPUONNX(nn.Module):
                 )
                 mtp_logits.append(self.lm_head(h_mtp))
 
+        if self.text_mode_gate is not None:
+            text_gate_prob = torch.sigmoid(self.text_mode_gate(h_out)).squeeze(-1)
+            return (logits, *mtp_logits, *present_ks, *present_vs, text_gate_prob)
         return (logits, *mtp_logits, *present_ks, *present_vs)
 
     def forward(
@@ -1639,6 +1654,9 @@ class UniOMRv2DecoderNPUONNX(nn.Module):
                 )
                 mtp_logits.append(self.lm_head(h_mtp))
 
+        if self.text_mode_gate is not None:
+            text_gate_prob = torch.sigmoid(self.text_mode_gate(h_out)).squeeze(-1)
+            return (logits, *mtp_logits, *present_ks, *present_vs, text_gate_prob)
         return (logits, *mtp_logits, *present_ks, *present_vs)
 
 
@@ -2381,6 +2399,9 @@ def build_vocab_json_v2(
         "eos_id": eos_id,
         "sys_id": sys_id,
         "vocab_size": vocab_size,
+        "bekern_full": bool(getattr(cfg, "bekern_full", False)),
+        "music_vocab_end": int(cfg.resolved_music_vocab_end()),
+        "mode_gate_conf_thresh": float(getattr(cfg, "mode_gate_conf_thresh", 0.75)),
         "max_dim": 1280,
         "d_model": int(cfg.d_model),
         "n_axial_layers": int(cfg.n_axial_layers),
@@ -2475,16 +2496,20 @@ def _export_dynamic_target(
         + [f"cross_v_{i}" for i in range(n_dec)]
     )
     mtp_out_names = [f"mtp_logits_{i}" for i in range(n_mtp_heads)]
+    has_text_mode_gate = dec_wrapper.text_mode_gate is not None
     dec_out_names = (
         ["logits"]
         + mtp_out_names
         + [f"present_k_{i}" for i in range(n_dec)]
         + [f"present_v_{i}" for i in range(n_dec)]
+        + (["text_gate_prob"] if has_text_mode_gate else [])
     )
     dec_dyn_axes: Dict[str, Dict[int, str]] = {
         "token_ids": {1: "seq_len"},
         "logits": {1: "seq_len"},
     }
+    if has_text_mode_gate:
+        dec_dyn_axes["text_gate_prob"] = {1: "seq_len"}
     for m_name in mtp_out_names:
         dec_dyn_axes[m_name] = {1: "seq_len"}
     for i in range(n_dec):
@@ -2574,6 +2599,7 @@ def _export_dynamic_target(
         "kv_mode": "dynamic_slice",
         "quant_format": quant_format,
         "chunked_sdpa_q": attn_chunk_q if use_chunked_sdpa else None,
+        "has_text_mode_gate": has_text_mode_gate,
     }
 
 
@@ -2660,11 +2686,13 @@ def _export_npu_target(
         + [f"cross_v_{i}" for i in range(n_dec)]
     )
     mtp_out_names = [f"mtp_logits_{i}" for i in range(n_mtp_heads)]
+    has_text_mode_gate = dec_wrapper.text_mode_gate is not None
     dec_out_names = (
         ["logits"]
         + mtp_out_names
         + [f"present_k_{i}" for i in range(n_dec)]
         + [f"present_v_{i}" for i in range(n_dec)]
+        + (["text_gate_prob"] if has_text_mode_gate else [])
     )
     with torch.no_grad():
         torch.onnx.export(
@@ -2712,6 +2740,7 @@ def _export_npu_target(
         "kv_max_len": int(npu_kv_max_len),
         "kv_mode": "static_ring_buffer",
         "quant_format": quant_format,
+        "has_text_mode_gate": has_text_mode_gate,
     }
 
 
@@ -2837,6 +2866,14 @@ def export_all_targets(
             "n_global_layers": int(cfg.n_global_layers),
             "n_dec_layers": int(cfg.n_dec_layers),
             "vocab_size": int(cfg.vocab_size),
+            "bekern_full": bool(getattr(cfg, "bekern_full", False)),
+            "has_text_mode_gate": bool(getattr(cfg, "bekern_full", False))
+            and (getattr(model, "text_mode_gate", None) is not None),
+            "mode_gate_conf_thresh": float(getattr(cfg, "mode_gate_conf_thresh", 0.75)),
+            "music_vocab_end": int(cfg.resolved_music_vocab_end()),
+            "text_vocab_size": int(getattr(cfg, "text_vocab_size", 0))
+            if bool(getattr(cfg, "bekern_full", False))
+            else 0,
             "mtp_k": int(cfg.mtp_k),
             "max_mem_tokens": int(cfg.max_mem_tokens),
             "aniso_patch_merger": bool(getattr(cfg, "aniso_patch_merger", False)),

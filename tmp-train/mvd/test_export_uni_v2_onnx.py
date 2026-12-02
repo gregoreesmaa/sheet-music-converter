@@ -1680,5 +1680,263 @@ class TestAnisoPatchMergerExport(unittest.TestCase):
                 self.assertLess(max_diff, 1e-3, f"aniso {target} encoder diff={max_diff}")
 
 
+class TestBekernFullAnisoExport(unittest.TestCase):
+    """Iter 19 bekern-full (746-vocab + text_mode_gate) + PatchMerger1x2 ONNX parity."""
+
+    def test_bekern_full_aniso_pytorch_vs_onnx_parity(self) -> None:
+        import bekern_full
+
+        torch.manual_seed(19)
+        cfg = uni_omr_v2.UniOMRv2Config(
+            d_model=64,
+            n_heads=4,
+            n_kv_heads=2,
+            n_axial_layers=0,
+            n_global_layers=2,
+            n_dec_layers=4,
+            ffn_mult=2.0,
+            dropout=0.0,
+            backbone_channels=(16, 32, 48, 64),
+            backbone_blocks=(1, 1, 1, 1),
+            backbone_expand=2.0,
+            router_hidden=32,
+            max_mem_tokens=64,
+            n_bg_summary=4,
+            mtp_k=3,
+            irope_nope_every=4,
+            n_register_tokens=2,
+            aniso_patch_merger=True,
+            use_sys_y_aux=False,
+            use_sys_count_aux=False,
+            use_staff_seg_aux=False,
+            use_stroke_hog_head=False,
+            use_yoco_cla=True,
+            yoco_cross_banks=(0, 2),
+            yoco_cross_kv_heads=4,
+            yoco_self_kv_heads=2,
+            use_resformer_v_res=True,
+            use_diff_cross_attn=True,
+            use_coordkey_ca=True,
+            coord_dim=8,
+            coord_mlp_hidden=16,
+            coord_n_freqs=4,
+            mode_gate_layers=2,
+            mode_gate_rank=8,
+            use_chained_mtp=True,
+            use_quantvla_head_temp=True,
+            bekern_full=True,
+            vocab_size=bekern_full.FULL_VOCAB_SIZE,
+            pad_id=bekern_full.PAD_ID,
+            bos_id=bekern_full.BOS_ID,
+            eos_id=bekern_full.EOS_ID,
+            sys_id=bekern_full.SYS_ID,
+            music_vocab_end=bekern_full.MUSIC_VOCAB_END,
+            text_vocab_size=bekern_full.TEXT_VOCAB_SIZE,
+            text_aux_vocab_size=bekern_full.TEXT_VOCAB_SIZE,
+            mode_gate_conf_thresh=0.75,
+        )
+        model = uni_omr_v2.UniOMRv2Net(cfg).eval()
+        self.assertIsInstance(model.encoder.patch_merger, uni_omr_v2.PatchMerger1x2)
+        self.assertIsNotNone(model.text_mode_gate)
+        # Perturb zero-init gates + text_mode_gate so parity cannot pass vacuously.
+        self.assertGreater(_perturb_gate_params(model, seed=1901), 0)
+        g = torch.Generator().manual_seed(1902)
+        with torch.no_grad():
+            model.text_mode_gate.weight.copy_(torch.randn(model.text_mode_gate.weight.shape, generator=g) * 0.5)
+            model.text_mode_gate.bias.copy_(torch.tensor([0.25], dtype=torch.float32))
+
+        rng = np.random.default_rng(19)
+        img = np.full((1, 3, 128, 96), 0.92, dtype=np.float32)
+        img[:, :, :4, :] = 0.05
+        img[:, :, -4:, :] = 0.05
+        for y in range(20, 108, 12):
+            img[:, :, y : y + 2, 10:86] = 0.08
+        img += rng.normal(0.0, 0.02, size=img.shape).astype(np.float32)
+        img_np = np.clip(img, 0.0, 1.0)
+        img_t = torch.from_numpy(img_np)
+
+        n_dec = int(cfg.n_dec_layers)
+        self_kv = int(cfg.yoco_self_kv_heads or cfg.n_kv_heads)
+        hd = int(cfg.d_model) // int(cfg.n_heads)
+        n_mtp = len(model.mtp_heads)
+        bank_of = tuple(model._cross_bank_of_layer)
+
+        # Include BOS + <schema:full> + legacy music token + high (>265) Layer-2/3 tokens.
+        schema_full_id = bekern_full.FULL_TOKEN_TO_ID["<schema:full>"]
+        high_tok_id = bekern_full.FULL_VOCAB_SIZE - 5
+        tok0 = torch.tensor([[bekern_full.BOS_ID]], dtype=torch.long)
+        tok1 = torch.tensor([[schema_full_id, 10, 265, high_tok_id]], dtype=torch.long)
+
+        with torch.no_grad():
+            pt_mem, _, pt_rinfo = model.encode_image(img_t, return_aux=False)
+            self.assertEqual(pt_rinfo["grid_hw"], (16, 6))
+            pt_coord = pt_rinfo["coord_feat"]
+            pt_banks = model.precompute_cross_kv(pt_mem, coord_feat=pt_coord)
+            pt_cks = [pt_banks["cross_banks"][bank_of[i]][0].numpy() for i in range(n_dec)]
+            pt_cvs = [pt_banks["cross_banks"][bank_of[i]][1].numpy() for i in range(n_dec)]
+
+            pt_l0, pt_m0, pt_p1 = model.decode_tokens(
+                tok0, memory=None, return_mtp=True, return_aux=False,
+                past_kvs=pt_banks, use_cache=True, coord_feat=pt_coord, greedy_chain_mtp=True,
+            )
+            pt_tg0 = model._last_text_gate_prob.numpy()
+            pt_l1, pt_m1, _ = model.decode_tokens(
+                tok1, memory=None, return_mtp=True, return_aux=False,
+                past_kvs=pt_p1, use_cache=True, coord_feat=pt_coord, greedy_chain_mtp=True,
+            )
+            # Full-sequence reference for all-T text_gate_prob on [tok0, tok1].
+            extra_full: Dict[str, torch.Tensor] = {}
+            model._decode_tokens_impl(
+                torch.cat([tok0, tok1], dim=1), pt_mem,
+                return_mtp=False, return_aux=False, past_kvs=None, use_cache=False,
+                coord_feat=pt_coord, out_extra=extra_full,
+            )
+            pt_tg_all = torch.sigmoid(extra_full["text_gate_logits"]).numpy()
+
+        with tempfile.TemporaryDirectory(prefix="uni_v2_bekern_full_aniso_") as td:
+            out_dir = Path(td)
+            manifest = exp.export_all_targets(
+                model=model,
+                cfg=cfg,
+                out_dir=out_dir,
+                targets=("webgpu", "npu", "cpu"),
+                opset=17,
+                quantize=False,
+                attn_chunk_q=8,
+                npu_hw=(128, 96),
+                npu_k_mem=20,
+                npu_kv_max_len=16,
+                npu_dec_t=2,
+                dummy_hw=(64, 64),
+            )
+            # 1. Verify manifest.json & vocab.json metadata
+            m_meta = manifest["model"]
+            self.assertEqual(m_meta["vocab_size"], 746)
+            self.assertTrue(m_meta["bekern_full"])
+            self.assertTrue(m_meta["has_text_mode_gate"])
+            self.assertTrue(m_meta["aniso_patch_merger"])
+            self.assertAlmostEqual(m_meta["mode_gate_conf_thresh"], 0.75)
+            self.assertEqual(m_meta["music_vocab_end"], bekern_full.MUSIC_VOCAB_END)
+            self.assertEqual(m_meta["text_vocab_size"], bekern_full.TEXT_VOCAB_SIZE)
+
+            vocab_meta = json.loads((out_dir / "vocab.json").read_text(encoding="utf-8"))
+            self.assertEqual(vocab_meta["vocab_size"], 746)
+            self.assertEqual(len(vocab_meta["vocab"]), 746)
+            self.assertTrue(vocab_meta["bekern_full"])
+            self.assertEqual(vocab_meta["pad_id"], bekern_full.PAD_ID)
+            self.assertEqual(vocab_meta["bos_id"], bekern_full.BOS_ID)
+            self.assertEqual(vocab_meta["eos_id"], bekern_full.EOS_ID)
+            self.assertEqual(vocab_meta["sys_id"], bekern_full.SYS_ID)
+
+            # 2. Verify ONNX checker & NPU static shapes
+            for target in ("webgpu", "npu", "cpu"):
+                entry = manifest["targets"][target]
+                self.assertTrue(entry["has_text_mode_gate"])
+                for key in ("encoder_file", "decoder_file"):
+                    onnx.checker.check_model(str(out_dir / entry[key]))
+            self.assertEqual(_check_no_dynamic_dims(out_dir / manifest["targets"]["npu"]["encoder_file"]), [])
+            self.assertEqual(_check_no_dynamic_dims(out_dir / manifest["targets"]["npu"]["decoder_file"]), [])
+
+            # 3. Verify PyTorch vs ONNX parity (max_diff < 1e-4) on dynamic targets (webgpu, cpu)
+            for target in ("webgpu", "cpu"):
+                entry = manifest["targets"][target]
+                enc_sess = _make_ort_session(out_dir / entry["encoder_file"])
+                dec_sess = _make_ort_session(out_dir / entry["decoder_file"])
+
+                enc_outs = enc_sess.run(None, {"image": img_np})
+                ort_cks, ort_cvs = enc_outs[:n_dec], enc_outs[n_dec:]
+                enc_diff = max(
+                    max(float(np.max(np.abs(a - b))) for a, b in zip(ort_cks, pt_cks)),
+                    max(float(np.max(np.abs(a - b))) for a, b in zip(ort_cvs, pt_cvs)),
+                )
+                self.assertLess(enc_diff, 1e-4, f"bekern_full {target} encoder diff={enc_diff}")
+
+                def _run_dec(toks: np.ndarray, pos: int, pks, pvs):
+                    feed: Dict[str, np.ndarray] = {
+                        "token_ids": toks.astype(np.int64),
+                        "step_pos": np.array([pos], dtype=np.int64),
+                    }
+                    for i in range(n_dec):
+                        feed[f"past_k_{i}"] = pks[i]
+                        feed[f"past_v_{i}"] = pvs[i]
+                        feed[f"cross_k_{i}"] = ort_cks[i]
+                        feed[f"cross_v_{i}"] = ort_cvs[i]
+                    outs = dec_sess.run(None, feed)
+                    logits = outs[0]
+                    mtps = outs[1 : 1 + n_mtp]
+                    nk = outs[1 + n_mtp : 1 + n_mtp + n_dec]
+                    nv = outs[1 + n_mtp + n_dec : 1 + n_mtp + 2 * n_dec]
+                    tg = outs[-1]
+                    return logits, mtps, nk, nv, tg
+
+                ek = [np.zeros((1, self_kv, 0, hd), dtype=np.float32) for _ in range(n_dec)]
+                ev = [np.zeros((1, self_kv, 0, hd), dtype=np.float32) for _ in range(n_dec)]
+                l0, m0, pk1, pv1, tg0 = _run_dec(tok0.numpy(), 0, ek, ev)
+                self.assertEqual(l0.shape, (1, 1, 746))
+                self.assertEqual(tg0.shape, (1, 1))
+                d_l0 = float(np.max(np.abs(l0 - pt_l0.numpy())))
+                d_m0 = max(float(np.max(np.abs(a - b.numpy()))) for a, b in zip(m0, pt_m0))
+                d_tg0 = float(np.max(np.abs(tg0[:, -1] - pt_tg0)))
+                self.assertLess(d_l0, 1e-4, f"{target} T=1 logits diff={d_l0}")
+                self.assertLess(d_m0, 1e-4, f"{target} T=1 mtp diff={d_m0}")
+                self.assertLess(d_tg0, 1e-4, f"{target} T=1 text_gate_prob diff={d_tg0}")
+
+                l1, m1, _, _, tg1 = _run_dec(tok1.numpy(), 1, pk1, pv1)
+                self.assertEqual(l1.shape, (1, 4, 746))
+                self.assertEqual(tg1.shape, (1, 4))
+                d_l1 = float(np.max(np.abs(l1 - pt_l1.numpy())))
+                d_m1 = max(float(np.max(np.abs(a - b.numpy()))) for a, b in zip(m1, pt_m1))
+                d_tg1 = float(np.max(np.abs(tg1 - pt_tg_all[:, 1:])))
+                self.assertLess(d_l1, 1e-4, f"{target} T=4 logits diff={d_l1}")
+                self.assertLess(d_m1, 1e-4, f"{target} T=4 mtp diff={d_m1}")
+                self.assertLess(d_tg1, 1e-4, f"{target} T=4 text_gate_prob diff={d_tg1}")
+                print(
+                    f"[parity-bekern-full-aniso:{target}] enc={enc_diff:.2e} "
+                    f"T1={d_l0:.2e} T4={d_l1:.2e} mtp={max(d_m0, d_m1):.2e} tg={max(d_tg0, d_tg1):.2e}",
+                    flush=True,
+                )
+
+            # 4. Verify NPU static ring-buffer parity (max_diff < 1e-4)
+            npu_entry = manifest["targets"]["npu"]
+            kv_max_len = npu_entry["kv_max_len"]
+            static_k_mem = npu_entry["static_k_mem"]
+            n_grid = (128 // 8) * (96 // 16)
+            keep_override = (static_k_mem - cfg.n_bg_summary) / float(n_grid)
+            with torch.no_grad():
+                pt_mem_s, _, pt_rinfo_s = model.encode_image(
+                    img_t, keep_ratio_override=keep_override, return_aux=False
+                )
+                pt_coord_s = pt_rinfo_s["coord_feat"]
+                pt_banks_s = model.precompute_cross_kv(pt_mem_s, coord_feat=pt_coord_s)
+                t_npu = torch.tensor([[bekern_full.BOS_ID, schema_full_id]], dtype=torch.long)
+                pt_ln, pt_mn, _ = model.decode_tokens(
+                    t_npu, memory=None, return_mtp=True, return_aux=False,
+                    past_kvs=pt_banks_s, use_cache=True, coord_feat=pt_coord_s, greedy_chain_mtp=True,
+                )
+                pt_tgn = model._last_text_gate_prob.numpy()
+
+            npu_enc = _make_ort_session(out_dir / npu_entry["encoder_file"])
+            npu_dec = _make_ort_session(out_dir / npu_entry["decoder_file"])
+            npu_eouts = npu_enc.run(None, {"image": img_np})
+            npu_cks, npu_cvs = npu_eouts[:n_dec], npu_eouts[n_dec:]
+            feed_n: Dict[str, np.ndarray] = {
+                "token_ids": t_npu.numpy().astype(np.int64),
+                "step_pos": np.array([0], dtype=np.int64),
+            }
+            for i in range(n_dec):
+                feed_n[f"past_k_{i}"] = np.zeros((1, self_kv, kv_max_len, hd), dtype=np.float32)
+                feed_n[f"past_v_{i}"] = np.zeros((1, self_kv, kv_max_len, hd), dtype=np.float32)
+                feed_n[f"cross_k_{i}"] = npu_cks[i]
+                feed_n[f"cross_v_{i}"] = npu_cvs[i]
+            n_outs = npu_dec.run(None, feed_n)
+            d_ln = float(np.max(np.abs(n_outs[0] - pt_ln.numpy())))
+            d_mn = max(float(np.max(np.abs(a - b.numpy()))) for a, b in zip(n_outs[1 : 1 + n_mtp], pt_mn))
+            d_tgn = float(np.max(np.abs(n_outs[-1][:, -1] - pt_tgn)))
+            self.assertLess(d_ln, 1e-4, f"npu bekern_full logits diff={d_ln}")
+            self.assertLess(d_mn, 1e-4, f"npu bekern_full mtp diff={d_mn}")
+            self.assertLess(d_tgn, 1e-4, f"npu bekern_full text_gate_prob diff={d_tgn}")
+            print(f"[parity-bekern-full-aniso:npu] logits={d_ln:.2e} mtp={d_mn:.2e} tg={d_tgn:.2e}", flush=True)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
