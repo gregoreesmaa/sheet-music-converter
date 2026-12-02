@@ -660,7 +660,7 @@ def test_sample_candidates_with_archive_cap() -> None:
         ({"archive": "rism-gold-multicanvas"}, True),
         ({"archive": "pdm-openscore-hw"}, True),
         ({"archive": "pdm-openscore-sq-hw"}, True),
-        ({"archive": "nifc-polish-hw"}, True),
+        ({"archive": "nifc-polish-hw"}, False),
         (
             {
                 "archive": "archives_pd",
