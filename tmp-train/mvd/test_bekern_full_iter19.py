@@ -1021,3 +1021,74 @@ def test_northstar_export_honest_fallback_label_and_abstention_allowlist(tmp_pat
     assert tag == "ok-py-fallback"
     assert out_xml.is_file()
     assert "<score-partwise" in out_xml.read_text(encoding="utf-8")
+
+
+def test_utf8_text_span_repetition_guard_breaks_and_preserves_normal_text():
+    """_decode_utf8_text_span breaks cyclic loops early and keeps valid text intact."""
+    cfg = _make_tiny_746_cfg(dropout=0.0, tok_dropout=0.0)
+    model = v2.UniOMRv2Net(cfg).eval()
+    mem = torch.zeros((1, 4, cfg.d_model))
+
+    def _run_scripted(script: list[int]) -> list[int]:
+        idx = {"i": 0}
+
+        def _fake_decode(toks, **kwargs):
+            pos = idx["i"]
+            idx["i"] += 1
+            nxt = script[pos] if pos < len(script) else bekern_full.TEXT_EOS_ID
+            logits = torch.full((1, 1, bekern_full.TEXT_VOCAB_SIZE), -10.0)
+            logits[0, 0, nxt] = 10.0
+            return None, None, None, logits, kwargs.get("past_kvs")
+
+        model._decode_tokens_impl = _fake_decode  # type: ignore[method-assign]
+        return model._decode_utf8_text_span(mem, coord_b=None, max_len=128, past_kvs_b={})
+
+    # 1. Cyclic " @" loop (like under-trained 2k Layer-3) must break well before max_len=128.
+    loop_script = list(b"@r ") + list(b" @" * 40)
+    out_loop = _run_scripted(loop_script)
+    assert out_loop[0] == bekern_full.TEXT_BOS_ID
+    assert out_loop[-1] == bekern_full.TEXT_EOS_ID
+    assert len(out_loop) < 20, f"expected early repetition break, got len={len(out_loop)}"
+    decoded = bytes(b for b in out_loop[1:-1] if b < 256).decode("utf-8")
+    assert decoded == "@r  @"
+
+    # 2. Legitimate musical text must pass through untouched.
+    ok_text = b"Allegro ma non troppo (poco a poco cresc.)"
+    out_ok = _run_scripted(list(ok_text) + [bekern_full.TEXT_EOS_ID])
+    assert out_ok[0] == bekern_full.TEXT_BOS_ID
+    assert out_ok[-1] == bekern_full.TEXT_EOS_ID
+    assert bytes(out_ok[1:-1]) == ok_text
+
+
+def test_quartet_sparse_staff_rust_musicxml_routes_all_four_parts():
+    """End-to-end Rust bekern2musicxml routes all 4 quartet parts P1..P4 cleanly."""
+    import xml.etree.ElementTree as ET
+    import dual_verifier
+
+    exe = dual_verifier.find_assembly_serialize_bin()
+    if exe is None or not exe.exists():
+        pytest.skip("assembly-serialize binary not built")
+
+    toks = (
+        "<schema:full> <part> <staff-def> clef-G-2 key+0 time-4-4 "
+        "<part> <staff-def> clef-G-2 key+0 time-4-4 "
+        "<part> <staff-def> clef-C-3 key+0 time-4-4 "
+        "<part> <staff-def> clef-F-4 key+0 time-4-4 "
+        "dyn-f voice-1 whole D 4 chord whole B 4 "
+        "<staff> dyn-f voice-2 whole G 3 chord whole F 4 "
+        "dyn-f voice-3 whole B 3 chord whole D 4 "
+        "dyn-f voice-4 whole G 2 bar "
+        "voice-1 whole C 5 voice-2 whole E 4 voice-3 whole G 3 voice-4 whole C 3 bar "
+        "<sys> "
+        "voice-1 whole D 5 voice-2 whole F 4 voice-3 whole A 3 voice-4 whole G 2 bar"
+    ).split()
+    xml_text = dual_verifier.bekern_to_musicxml(toks, aser_bin=exe, use_fallback=False)
+    assert xml_text is not None and "<score-partwise" in xml_text
+    root = ET.fromstring(xml_text)
+    parts = root.findall("part")
+    assert len(parts) == 4
+    counts = [
+        sum(1 for n in pt.findall(".//note") if n.find("pitch") is not None)
+        for pt in parts
+    ]
+    assert counts == [4, 4, 4, 3], f"expected [4, 4, 4, 3] pitched notes across P1..P4, got {counts}"

@@ -4209,6 +4209,28 @@ class UniOMRv2Net(nn.Module):
             out_bytes.append(nxt)
             if nxt == bekern_full.TEXT_EOS_ID:
                 break
+            # Cyclic repetition guard: break early if the UTF-8 byte head enters a
+            # degenerate loop (e.g. " @" repeated 6+ times in under-trained Layer-3).
+            body_len = len(out_bytes) - 1
+            if body_len >= 6:
+                loop_p = 0
+                for p in range(1, 9):
+                    reps = 6 if p <= 2 else 4
+                    if p * reps <= body_len:
+                        pat = out_bytes[-p:]
+                        if all(
+                            out_bytes[-(r + 1) * p : -r * p] == pat
+                            for r in range(1, reps)
+                        ):
+                            loop_p = p
+                            break
+                if loop_p > 0:
+                    while (
+                        len(out_bytes) - 1 >= 2 * loop_p
+                        and out_bytes[-loop_p:] == out_bytes[-2 * loop_p : -loop_p]
+                    ):
+                        del out_bytes[-loop_p:]
+                    break
             cur = torch.tensor([[nxt]], dtype=torch.long, device=device)
         if out_bytes[-1] != bekern_full.TEXT_EOS_ID:
             out_bytes.append(bekern_full.TEXT_EOS_ID)
