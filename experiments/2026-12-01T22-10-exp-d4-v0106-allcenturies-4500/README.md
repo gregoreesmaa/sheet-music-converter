@@ -1,7 +1,7 @@
 # `2026-12-01T22-10-exp-d4-v0106-allcenturies-4500` — `hw-score-sim` `v0.10.6` All-Centuries Full-Page Synthesis (`EXP-D4`)
 
 - **Experiment ID:** `2026-12-01T22-10-exp-d4-v0106-allcenturies-4500` (`EXP-D4`, Wave 22)
-- **Status:** `QUEUED / RUNNING` (Kaggle CPU `gregoreesmaa/omr-exp-d4-hwsim-v0106`, `0` GPU burn)
+- **Status:** `COMPLETED (PROMOTE)` — `4,500 / 4,500` pages verified on HF (`6/6` shards, `2,547.10 MB`, `0` OOV, `0` eval overlap, `0` GPU burn; see [OUTCOME.md](OUTCOME.md))
 - **Priority:** `P0`
 - **Primary Platform:** **Kaggle CPU** (`0` GPU quota burn, `<= 11 h` soft time budget)
 - **Predecessor:** `EXP-D3` (`4,500` `hw-score-sim` `v0.10.4/v0.10.5` pages, `PROMOTE`)
