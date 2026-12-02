@@ -99,6 +99,15 @@ resolves to the WSL stub and fails. Each crate also runs standalone —
   (using `Gregor Eesmaa <6941817+gregoreesmaa@users.noreply.github.com>`)
   after every set of code/doc changes **before** launching a new GPU
   training run, so every run maps cleanly to an exact pushed commit.
+- **Full Autonomous Operation (MANDATORY):** Operate end-to-end without
+  pausing to ask for confirmation on routine engineering or compute-allocation
+  decisions — including stopping superseded/regressed cloud runs whose
+  checkpoints are already archived on HF, pivoting freed Colab/Kaggle/local
+  GPU slots to higher-ROI experiments (e.g., `iter19`, `EXP-L1` GRPO/RLVR,
+  data-gen waves), applying verified audit fixes, committing/pushing, and
+  updating WebUI to strictly better checkpoints. Only pause for genuinely
+  destructive/irreversible actions (deleting unarchived checkpoints/data),
+  hard external blocks, or explicit product/goal-gate changes.
 
 ## Split-off companion repos
 
