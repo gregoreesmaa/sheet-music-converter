@@ -57,6 +57,14 @@ import uni_omr_v2  # noqa: E402
 
 DEFAULT_MANIFEST = REPO_ROOT / "data-gen" / "score-corpus" / "suite31" / "suite31_hw_manifest.json"
 
+# Known bad-GT D-B handwritten pieces (frozen at 0.08-0.10 across all runs due to
+# mismatched/corrupted archival GT; excluded from first-class HW11_valid / All42_valid).
+BAD_GT_DB3_PIECES: frozenset[str] = frozenset({
+    "hw-hensel-morgengruss-d-b",
+    "hw-mendelssohn-herbstlied-d-b",
+    "hw-hensel-im-herbste-d-b",
+})
+
 
 # ---------------------------------------------------------------------------
 # Helpers: Backward-Compat Vocab IDs, Grammar Masking, Truncation & KV Slicing
@@ -2979,6 +2987,30 @@ def _summarize_slice(rows: Sequence[Dict[str, Any]], domain: str) -> Dict[str, A
     }
 
 
+def summarize_suite31_rows(piece_rows: Sequence[Dict[str, Any]]) -> Dict[str, Dict[str, Any]]:
+    """Build the full Suite31+HW summary dict, including first-class HW11_valid & All42_valid."""
+    printed_rows = [r for r in piece_rows if not r.get("handwritten")]
+    hw_rows = [r for r in piece_rows if r.get("handwritten")]
+    hw_bad_gt_db3_rows = [r for r in hw_rows if r.get("piece") in BAD_GT_DB3_PIECES]
+    hw11_valid_rows = [r for r in hw_rows if r.get("piece") not in BAD_GT_DB3_PIECES]
+    all42_valid_rows = [r for r in piece_rows if r.get("piece") not in BAD_GT_DB3_PIECES]
+
+    return {
+        "printed_clean": _summarize_slice(printed_rows, "clean"),
+        "printed_photo": _summarize_slice(printed_rows, "photo"),
+        "hw_clean": _summarize_slice(hw_rows, "clean"),
+        "hw_photo": _summarize_slice(hw_rows, "photo"),
+        "hw11_valid_clean": _summarize_slice(hw11_valid_rows, "clean"),
+        "hw11_valid_photo": _summarize_slice(hw11_valid_rows, "photo"),
+        "hw_bad_gt_db3_clean": _summarize_slice(hw_bad_gt_db3_rows, "clean"),
+        "hw_bad_gt_db3_photo": _summarize_slice(hw_bad_gt_db3_rows, "photo"),
+        "all45_clean": _summarize_slice(piece_rows, "clean"),
+        "all45_photo": _summarize_slice(piece_rows, "photo"),
+        "all42_valid_clean": _summarize_slice(all42_valid_rows, "clean"),
+        "all42_valid_photo": _summarize_slice(all42_valid_rows, "photo"),
+    }
+
+
 def _decode_single_view(
     model: Any,
     cfg: Any,
@@ -3619,17 +3651,7 @@ def evaluate_suite31(args: argparse.Namespace) -> Dict[str, Any]:
 
             piece_rows.append(prow)
 
-    printed_rows = [r for r in piece_rows if not r["handwritten"]]
-    hw_rows = [r for r in piece_rows if r["handwritten"]]
-
-    summary = {
-        "printed_clean": _summarize_slice(printed_rows, "clean"),
-        "printed_photo": _summarize_slice(printed_rows, "photo"),
-        "hw_clean": _summarize_slice(hw_rows, "clean"),
-        "hw_photo": _summarize_slice(hw_rows, "photo"),
-        "all45_clean": _summarize_slice(piece_rows, "clean"),
-        "all45_photo": _summarize_slice(piece_rows, "photo"),
-    }
+    summary = summarize_suite31_rows(piece_rows)
 
     _print_summary_table(summary, mode_tag=mode_tag)
 
@@ -3701,34 +3723,42 @@ def _fmt_f(val: Optional[float], width: int = 6, prec: int = 4) -> str:
 
 
 def _print_summary_table(summary: Dict[str, Dict[str, Any]], mode_tag: str) -> None:
-    print("=" * 112, flush=True)
+    print("=" * 116, flush=True)
     print(f"UniOMR Suite31+HW Summary ({mode_tag})", flush=True)
-    print("=" * 112, flush=True)
+    print("=" * 116, flush=True)
     print(
-        f"{'Slice':15s} | {'N':>3s} | {'Tok F1':>7s} | {'TokLCS':>7s} | {'Tok SER':>7s} | "
+        f"{'Slice':19s} | {'N':>3s} | {'Tok F1':>7s} | {'TokLCS':>7s} | {'Tok SER':>7s} | "
         f"{'Note F1':>7s} | {'Note SER':>8s} | {'H/R':>6s} | {'DecOK':>6s} | {'Tok/s':>6s} | {'MTP Acc':>7s}",
         flush=True,
     )
-    print("-" * 112, flush=True)
+    print("-" * 116, flush=True)
     for key in (
         "printed_clean",
         "printed_photo",
         "hw_clean",
         "hw_photo",
+        "hw11_valid_clean",
+        "hw11_valid_photo",
+        "hw_bad_gt_db3_clean",
+        "hw_bad_gt_db3_photo",
         "all45_clean",
         "all45_photo",
+        "all42_valid_clean",
+        "all42_valid_photo",
     ):
+        if key not in summary:
+            continue
         s = summary[key]
         dec_pct = f"{s['decode_ok_rate'] * 100.0:5.1f}%" if s["decode_ok_rate"] is not None else "   n/a"
         print(
-            f"{key:15s} | {s['n_scored']:3d} | {_fmt_f(s['tok_f1_mean'], 7, 4)} | "
+            f"{key:19s} | {s['n_scored']:3d} | {_fmt_f(s['tok_f1_mean'], 7, 4)} | "
             f"{_fmt_f(s.get('tok_lcs_mean'), 7, 4)} | {_fmt_f(s['tok_ser_mean'], 7, 4)} | "
             f"{_fmt_f(s['note_f1_mean'], 7, 4)} | {_fmt_f(s['note_ser_mean'], 8, 4)} | "
             f"{_fmt_f(s.get('note_hr_ratio_mean'), 6, 3)} | {dec_pct:>6s} | "
             f"{_fmt_f(s['tok_per_sec_mean'], 6, 1)} | {_fmt_f(s['mtp_acceptance_rate'], 7, 3)}",
             flush=True,
         )
-    print("=" * 112, flush=True)
+    print("=" * 116, flush=True)
 
 
 def build_arg_parser() -> argparse.ArgumentParser:

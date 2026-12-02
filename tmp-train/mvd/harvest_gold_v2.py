@@ -157,6 +157,20 @@ TARGET_COMPOSERS: Tuple[str, ...] = (
     "mendelssohn",
 )
 
+# Priority order for continuation-canvas expansion (multi-staff quartets & Bach/Mozart/Handel/Beethoven first)
+CONTINUATION_PRIORITY_COMPOSERS: Tuple[str, ...] = (
+    "mozart",
+    "bach",
+    "handel",
+    "beethoven",
+    "haydn",
+    "schubert",
+    "chopin",
+    "schumann",
+    "brahms",
+    "mendelssohn",
+)
+
 COMPOSER_FULL_NAME: Dict[str, str] = {
     "bach": "Bach",
     "mozart": "Mozart",
@@ -1067,6 +1081,151 @@ def _count_score_staves(score_path: Path) -> int:
         return 0
 
 
+def select_continuation_canvases(
+    ms_rows: Sequence[Dict[str, Any]],
+    *,
+    min_canvas: int = 2,
+    max_canvas: int = 20,
+    exclude_image_paths: Optional[Set[str]] = None,
+    min_staves_est: int = 2,
+    max_pages_per_work: Optional[int] = None,
+) -> List[Dict[str, Any]]:
+    """Select & prioritize continuation canvases (c02..c20) for multi-canvas GOLD expansion.
+
+    Filters to ``min_canvas <= canvas_idx <= max_canvas`` and ``n_staves_est >= min_staves_est``,
+    excludes already-accepted/already-tried ``exclude_image_paths``, deduplicates by ``path``,
+    and prioritizes multi-staff works from Bach/Mozart/Handel/Beethoven/Haydn first.
+    """
+    excluded = set(exclude_image_paths or ())
+    comp_rank = {c: i for i, c in enumerate(CONTINUATION_PRIORITY_COMPOSERS)}
+
+    by_work: Dict[str, List[Dict[str, Any]]] = defaultdict(list)
+    seen_paths: Set[str] = set()
+    for row in ms_rows:
+        img_path = str(row.get("path") or "")
+        if not img_path or img_path in excluded or img_path in seen_paths:
+            continue
+        cidx = int(row.get("canvas_idx") or 0)
+        if cidx < min_canvas or cidx > max_canvas:
+            continue
+        n_st_est = int(row.get("n_staves_est") or 0)
+        if n_st_est < min_staves_est:
+            continue
+        seen_paths.add(img_path)
+        rid = str(row.get("rism_id") or "")
+        by_work[rid].append(row)
+
+    # Within each work, sort by ascending canvas_idx and optionally cap per-work pages
+    selected: List[Dict[str, Any]] = []
+    for rid, rows in by_work.items():
+        rows.sort(key=lambda r: int(r.get("canvas_idx") or 0))
+        if max_pages_per_work is not None and max_pages_per_work > 0:
+            rows = rows[:max_pages_per_work]
+        selected.extend(rows)
+
+    # Sort globally: priority composers first, then higher staff count (multi-staff SQ/piano),
+    # then rism_id and ascending canvas_idx.
+    selected.sort(
+        key=lambda r: (
+            comp_rank.get(str(r.get("target_composer") or "").lower(), len(comp_rank)),
+            -int(r.get("n_staves_est") or 0),
+            str(r.get("rism_id") or ""),
+            int(r.get("canvas_idx") or 0),
+        )
+    )
+    return selected
+
+
+def build_continuation_candidates(
+    cont_rows: Sequence[Dict[str, Any]],
+    catalog: Dict[str, List[Dict[str, Any]]],
+    pdmx_paths: Dict[str, Path],
+    guard: Sequence[Tuple[str, Any]],
+    *,
+    max_scores_per_page: int = 2,
+    already_tried_pairs: Optional[Set[Tuple[str, str]]] = None,
+    accepted_end_bars: Optional[Dict[Tuple[str, str], Dict[int, int]]] = None,
+    stave_counter: Any = _count_score_staves,
+    check_files_exist: bool = True,
+) -> List[Dict[str, Any]]:
+    """Build modelfree_slicer-compatible candidate dicts for continuation canvases (c02..c20)."""
+    seen_pair: Set[Tuple[str, str]] = set(already_tried_pairs or ())
+    end_bars_map = accepted_end_bars or {}
+    stave_cache: Dict[str, int] = {}
+    cand_rows: List[Dict[str, Any]] = []
+
+    for ms in cont_rows:
+        comp = ms.get("target_composer") or ""
+        ck = ms.get("target_catalog_key") or ""
+        key = f"{comp}|{ck}"
+        scores = catalog.get(key) or []
+        if not scores and ck.count(":") >= 2:
+            parent_key = f"{comp}|{':'.join(ck.split(':')[:2])}"
+            scores = catalog.get(parent_key) or []
+        if not scores:
+            continue
+
+        img_path = str(ms.get("path") or "")
+        cidx = int(ms.get("canvas_idx") or 1)
+        rid_prefixed = f"{ms.get('archive', 'rism')}_{ms.get('rism_id', 'unk')}"
+
+        for sc in scores[:max_scores_per_page]:
+            if sc.get("corpus") == "pdmx":
+                sp = pdmx_paths.get(sc.get("mxl_member") or "")
+                if sp is None or (check_files_exist and not sp.is_file()):
+                    continue
+                score_path = str(sp)
+            else:
+                score_path = str(sc.get("path") or "")
+                if not score_path or (check_files_exist and not Path(score_path).is_file()):
+                    continue
+
+            if (img_path, score_path) in seen_pair:
+                continue
+            seen_pair.add((img_path, score_path))
+
+            if is_eval_blocked(f"{ms.get('composer', '')} {ms.get('title', '')} {score_path}", guard):
+                continue
+
+            if score_path not in stave_cache:
+                stave_cache[score_path] = int(stave_counter(Path(score_path)))
+            n_staves = stave_cache[score_path]
+            if n_staves < 1 or n_staves > 8:
+                continue
+
+            # If the immediately preceding canvas of this (rism_id, score_path) was accepted,
+            # lock m_start_candidates to [prev_m_end - 1, prev_m_end, prev_m_end + 1];
+            # otherwise test movement/work opening [0, 1] on this continuation canvas.
+            prev_ends = end_bars_map.get((rid_prefixed, score_path)) or {}
+            if (cidx - 1) in prev_ends:
+                pe = int(prev_ends[cidx - 1])
+                m_cands = [max(0, pe - 1), pe, pe + 1]
+            else:
+                m_cands = [0, 1]
+
+            cand_rows.append({
+                "image_path": img_path,
+                "work_source_path": score_path,
+                "score_path": score_path,
+                "work_n_staves": n_staves,
+                "rism_id": rid_prefixed,
+                "orig_rism_id": str(ms.get("rism_id") or ""),
+                "work_id": f"{sc['corpus']}:{Path(score_path).stem}",
+                "composer": ms.get("composer") or sc.get("composer") or "",
+                "title": ms.get("title") or sc.get("title") or "",
+                "catalog_key": ms.get("target_catalog_key") or sc.get("catalog_key") or "",
+                "iiif_manifest": ms.get("manifest_url") or "",
+                "license": ms.get("license") or "",
+                "archive": ms.get("archive") or "",
+                "canvas_idx": cidx,
+                "digital_corpus": sc.get("corpus") or "",
+                "digital_license": sc.get("license") or "",
+                "m_start_candidates": m_cands,
+                "continuation_canvas": True,
+            })
+    return cand_rows
+
+
 def cmd_match_and_slice(args: argparse.Namespace) -> int:
     out_dir: Path = args.out_dir
     cat_path = out_dir / "digital_catalog.json"
@@ -1093,6 +1252,126 @@ def cmd_match_and_slice(args: argparse.Namespace) -> int:
 
     print(f"[match-and-slice] Loaded {len(ms_rows)} fetched manuscript pages.")
 
+    continuation_mode = bool(getattr(args, "continuation_canvases", False))
+    max_scores_per_page = int(getattr(args, "max_scores_per_page", 2))
+
+    if continuation_mode:
+        # Exclude already-accepted images and gather accepted m_end hints for c-1 -> c chaining
+        accepted_imgs: Set[str] = set()
+        accepted_end_bars: Dict[Tuple[str, str], Dict[int, int]] = defaultdict(dict)
+        for m_p in (
+            out_dir / "sliced" / "manifest.jsonl",
+            out_dir / "manifest_gold_promoted.jsonl",
+            out_dir / "manifest_gold_promoted_v2.jsonl",
+        ):
+            if not m_p.is_file():
+                continue
+            for line in m_p.read_text(encoding="utf-8", errors="replace").splitlines():
+                if not line.strip():
+                    continue
+                try:
+                    rec = json.loads(line)
+                except Exception:
+                    continue
+                oimg = str(rec.get("orig_image_path") or "")
+                if oimg:
+                    accepted_imgs.add(oimg)
+                rid_p = str(rec.get("rism_id") or "")
+                sp_p = str(rec.get("work_source_path") or rec.get("source_score") or "")
+                sbs = rec.get("system_breaks") or []
+                m_c = re.search(r"_c(\d+)\.jpg$", oimg, re.I)
+                if rid_p and sp_p and sbs and m_c:
+                    accepted_end_bars[(rid_p, sp_p)][int(m_c.group(1))] = int(sbs[-1][1])
+
+        # Also skip (image_path, score_path) pairs already tried in opening candidates.jsonl
+        already_tried_pairs: Set[Tuple[str, str]] = set()
+        orig_cand_path = out_dir / "candidates.jsonl"
+        if orig_cand_path.is_file():
+            for line in orig_cand_path.read_text(encoding="utf-8", errors="replace").splitlines():
+                if not line.strip():
+                    continue
+                try:
+                    d = json.loads(line)
+                    ip = str(d.get("image_path") or "")
+                    sp = str(d.get("work_source_path") or d.get("score_path") or "")
+                    if ip and sp:
+                        already_tried_pairs.add((ip, sp))
+                except Exception:
+                    pass
+
+        selected_rows = select_continuation_canvases(
+            ms_rows,
+            min_canvas=int(getattr(args, "min_canvas", 2)),
+            max_canvas=int(getattr(args, "max_canvas", 20)),
+            exclude_image_paths=accepted_imgs,
+            min_staves_est=2,
+            max_pages_per_work=getattr(args, "max_pages_per_work", None),
+        )
+        max_cont = int(getattr(args, "max_continuation_pages", 0) or 0)
+        if max_cont > 0:
+            selected_rows = selected_rows[:max_cont]
+        print(
+            f"[match-and-slice] --continuation-canvases: selected {len(selected_rows)} canvases "
+            f"(c{getattr(args, 'min_canvas', 2):02d}..c{getattr(args, 'max_canvas', 20):02d}, "
+            f"excluded {len(accepted_imgs)} accepted imgs, {len(already_tried_pairs)} prior pairs)."
+        )
+
+        # Identify PDMX members needed for selected continuation canvases
+        needed_pdmx: Set[str] = set()
+        for row in selected_rows:
+            comp = row.get("target_composer") or ""
+            ck = row.get("target_catalog_key") or ""
+            key = f"{comp}|{ck}"
+            scores = catalog.get(key) or []
+            if not scores and ck.count(":") >= 2:
+                scores = catalog.get(f"{comp}|{':'.join(ck.split(':')[:2])}") or []
+            for sc in scores[:max_scores_per_page]:
+                if sc.get("corpus") == "pdmx" and sc.get("mxl_member"):
+                    needed_pdmx.add(sc["mxl_member"])
+
+        pdmx_dir = out_dir / "pdmx_mxl"
+        pdmx_paths = _extract_pdmx_members(Path(args.pdmx_mxl_tar), needed_pdmx, pdmx_dir)
+
+        cand_rows = build_continuation_candidates(
+            selected_rows,
+            catalog,
+            pdmx_paths,
+            guard,
+            max_scores_per_page=max_scores_per_page,
+            already_tried_pairs=already_tried_pairs,
+            accepted_end_bars=accepted_end_bars,
+        )
+        cand_path = out_dir / "candidates_continuation.jsonl"
+        with cand_path.open("w", encoding="utf-8") as cf:
+            for r in cand_rows:
+                cf.write(json.dumps(r, ensure_ascii=False) + "\n")
+        print(
+            f"[match-and-slice] Wrote {len(cand_rows)} continuation candidates to {cand_path}. "
+            f"Running modelfree_slicer.py...",
+            flush=True,
+        )
+        if not cand_rows:
+            print("[match-and-slice] No continuation candidates to slice.")
+            return 0
+        sliced_dir = out_dir / "sliced_continuation"
+        cmd = [
+            sys.executable,
+            "-u",
+            str(MVD_DIR / "modelfree_slicer.py"),
+            "--gold-jsonl",
+            str(cand_path),
+            "--out-dir",
+            str(sliced_dir),
+            "--xml-cache-dir",
+            str(out_dir / "_xml_cache"),
+            "--workers",
+            str(args.workers),
+            "--resume",
+        ]
+        proc = subprocess.run(cmd, cwd=str(REPO_ROOT))
+        print(f"[match-and-slice] modelfree_slicer.py (continuation) exited with code {proc.returncode}")
+        return proc.returncode
+
     # Keep only the first N opening music canvases per rism_id as seeds (all canvases remain
     # on disk for modelfree_slicer.py's automatic sequential multi-page chaining!).
     by_rid: Dict[str, List[Dict[str, Any]]] = defaultdict(list)
@@ -1117,8 +1396,8 @@ def cmd_match_and_slice(args: argparse.Namespace) -> int:
             scores = catalog.get(parent_key) or []
         if not scores:
             continue
-        # Pair with up to top 2 digital scores per manuscript page
-        for sc in scores[:2]:
+        # Pair with up to top N digital scores per manuscript page
+        for sc in scores[:max_scores_per_page]:
             if sc.get("corpus") == "pdmx" and sc.get("mxl_member"):
                 needed_pdmx.add(sc["mxl_member"])
             matched_pairs.append((row, sc))
@@ -1314,15 +1593,16 @@ def cmd_promote_full(args: argparse.Namespace) -> int:
 
     # Load candidate metadata by image_path for full surgical provenance
     cand_meta: Dict[str, Dict[str, Any]] = {}
-    if cand_path.is_file():
-        for line in cand_path.read_text(encoding="utf-8", errors="replace").splitlines():
-            if not line.strip():
-                continue
-            try:
-                d = json.loads(line)
-                cand_meta[str(d.get("image_path") or "")] = d
-            except Exception:
-                pass
+    for cp in (cand_path, out_dir / "candidates_continuation.jsonl"):
+        if cp.is_file():
+            for line in cp.read_text(encoding="utf-8", errors="replace").splitlines():
+                if not line.strip():
+                    continue
+                try:
+                    d = json.loads(line)
+                    cand_meta[str(d.get("image_path") or "")] = d
+                except Exception:
+                    pass
 
     guard = mfs.build_combined_leakage_guards()
     eval_windows, n_eval_files = prom.build_eval_64tok_index()
@@ -1336,12 +1616,30 @@ def cmd_promote_full(args: argparse.Namespace) -> int:
     stats = Counter()
     seen_img: Set[str] = set()
 
+    append_existing = getattr(args, "append_existing", None)
+    if append_existing and Path(append_existing).is_file():
+        for line in Path(append_existing).read_text(encoding="utf-8", errors="replace").splitlines():
+            if not line.strip():
+                continue
+            try:
+                ex_row = json.loads(line)
+            except Exception:
+                continue
+            oimg = str(ex_row.get("orig_image_path") or ex_row.get("image") or "")
+            if oimg and oimg not in seen_img:
+                seen_img.add(oimg)
+                promoted.append(ex_row)
+                stats["preserved_existing"] += 1
+
     sliced_manifests: List[Path] = []
     if sliced_manifest.is_file():
         sliced_manifests.append(sliced_manifest)
+    cont_sliced_manifest = out_dir / "sliced_continuation" / "manifest.jsonl"
+    if cont_sliced_manifest.is_file():
+        sliced_manifests.append(cont_sliced_manifest)
     for em in (args.extra_sliced_manifests or []):
         ep = Path(em)
-        if ep.is_file():
+        if ep.is_file() and ep not in sliced_manifests:
             sliced_manifests.append(ep)
 
     for sm_path in sliced_manifests:
@@ -1444,12 +1742,13 @@ def cmd_promote_full(args: argparse.Namespace) -> int:
         promoted.append(row_out)
         stats["promoted"] += 1
 
-    out_manifest = out_dir / "manifest_gold_promoted.jsonl"
+    out_manifest = Path(getattr(args, "out_manifest", None) or (out_dir / "manifest_gold_promoted.jsonl"))
     with out_manifest.open("w", encoding="utf-8") as mf:
         for r in promoted:
             mf.write(json.dumps(r, ensure_ascii=False) + "\n")
 
-    montage_path = build_eyeball_montage(promoted, out_dir / "gold_eyeball_montage.png")
+    out_montage = Path(getattr(args, "out_montage", None) or (out_dir / "gold_eyeball_montage.png"))
+    montage_path = build_eyeball_montage(promoted, out_montage, max_tiles=max(12, len(promoted)))
     print(f"[promote-full] Promoted {len(promoted)} single-page GOLD pairs -> {out_manifest}")
     print(f"[promote-full] Stats: {dict(stats)}")
     if montage_path:
@@ -1598,6 +1897,12 @@ def main() -> int:
     p3 = sub.add_parser("match-and-slice")
     p3.add_argument("--pdmx-mxl-tar", type=Path, default=DEFAULT_PDMX_MXL_TAR)
     p3.add_argument("--max-opening-canvases", type=int, default=2)
+    p3.add_argument("--continuation-canvases", action="store_true", help="Scan continuation canvases (c02..c20) across all works")
+    p3.add_argument("--min-canvas", type=int, default=2)
+    p3.add_argument("--max-canvas", type=int, default=20)
+    p3.add_argument("--max-scores-per-page", type=int, default=2)
+    p3.add_argument("--max-pages-per-work", type=int, default=None)
+    p3.add_argument("--max-continuation-pages", type=int, default=0)
     p3.add_argument("--workers", type=int, default=10)
 
     p3b = sub.add_parser("chain-accepted")
@@ -1605,6 +1910,9 @@ def main() -> int:
 
     p4 = sub.add_parser("promote-full")
     p4.add_argument("--extra-sliced-manifests", nargs="*", default=[])
+    p4.add_argument("--append-existing", type=Path, default=None)
+    p4.add_argument("--out-manifest", type=Path, default=None)
+    p4.add_argument("--out-montage", type=Path, default=None)
 
     args = ap.parse_args()
     if args.cmd == "index-digital":
