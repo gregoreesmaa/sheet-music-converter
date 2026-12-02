@@ -65,8 +65,9 @@ sendClientLog('info', 'client_boot', {
 });
 
 // DOM refs
-const DEFAULT_MODEL_KEY = 'iter17a_4k';
+const DEFAULT_MODEL_KEY = 'iter18_s2_4k';
 const MODEL_DIRS = {
+  iter18_s2_4k: './models/iter18_s2_4k',
   iter17a_4k: './models/iter17a_4k',
   student: './models',
   iter14: './models/iter14',
