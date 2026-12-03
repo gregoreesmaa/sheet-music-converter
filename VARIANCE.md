@@ -8,13 +8,20 @@
 
 ## Axis 1 — Musical Content, Polyphony, Instruments & Layer-3 Semantics
 
-### 1.1 Instrumentation Tiers, Styles & Functional Purposes
-Define canonical tiers once (referenced across printed, synth, GOLD, and real-HW pools):
-- **`T1_solo` (`1` staff):** Solo melody/part, etude, folk/lead sheet, unaccompanied string/wind/vocal, percussion.
-- **`T3_keyboard` (`2` staves):** Dense piano/harpsichord/accordion/harp, romantic salon, ragtime/jazz piano.
-- **`T4_quartet_satb` (`4` staves):** String quartets (including omitted-clef continuation systems) & open-score SATB choral.
-- **`T5_vocal_ensemble` (`3` or `5–10+` staves):** Vocal+piano (Lieder/PVG), chamber ensembles, wind/big-band, orchestral conductor scores.
-- **Genres & Functional Purposes (P1):** Span Baroque/Classical/Romantic, Jazz/Real-Book/Swing, Folk/Pop/Hymnal/Liturgical, and 20c–21c contemporary idioms across performance parts (`<multirest>`, `mrep-1/2/4`), conductor full scores, solo piano/PVG/Lieder, lead sheets/rhythm charts, choral/SATB, composer drafts vs. copyist fair copies, and pedagogical/etude books.
+### 1.1 Instrumentation Tiers, Styles & Functional Purposes (Target Volume Distributions)
+Every full-page training build targets explicit volume bands across four orthogonal slices (each summing to `100%`):
+
+| Instrumentation Tier | Target % | Musical Style / Genre | Target % | Functional Purpose | Target % |
+|---|---:|---|---:|---|---:|
+| **`T1_solo`** (`1` staff) | **22–28%** | Baroque / Classical | **25–30%** | Solo Piano / Keyboard | **20–25%** |
+| **`T3_keyboard`** (`2` staves) | **25–30%** | 19c Romantic / Art Song | **25–30%** | Performance Parts (`<multirest>`, `mrep-*`) | **18–22%** |
+| **`T4_quartet_satb`** (`4` staves, incl. omitted-clef) | **18–24%** | Folk / Traditional / Pop / Hymnal / Liturgical | **15–20%** | Chamber / String Quartet (`T4`) | **15–20%** |
+| **`T5_vocal_ensemble`** (`3` or `5–10+` staves) | **22–28%** | **Jazz / Swing / Real-Book / Lead Sheet** | **10–15%** | Vocal / PVG / Lieder / Choral SATB | **15–20%** |
+| — | — | 20c–21c Contemporary / Band / Film / Stage | **10–15%** | Conductor / Full Ensemble Scores (`5–10+` staves) | **10–14%** |
+| — | — | — | — | Lead Sheets / Rhythm / Slash Charts | **6–10%** |
+| — | — | — | — | Pedagogical / Etudes & Composer Drafts | **5–8%** |
+
+**Overall Training Domain Mix (`iter20+` target, sums to `100%`):** `synth_hw` **35–40%** · `real_hw_stitched` **18–22%** · `real_hw_archival + GOLD` **12–16%** · `real_hw_pseudo` **10–14%** · `printed + pre_engraved` **14–18%** · `neg_control` **2.0–3.5%**.
 
 ### 1.2 Notation Breadth & Schema-Feasible Quotas (`bekern-full` `746`-vocab + `mscz-rs@8743e68`)
 - **Native today (P1 target quotas):**
@@ -46,9 +53,9 @@ Define canonical tiers once (referenced across printed, synth, GOLD, and real-HW
 
 ## Axis 2 — Page Layout, Engraving & Third-Party Pre-Engraved Coverage
 
-### 2.1 Live Re-Renderers vs. External Pre-Engraved Families
-- **Live synthetic re-rendering (P1):** `60%` Verovio / `30%` MuseScore 4 / `10%` OSMD (live LilyPond = Phase-2 opt-in). Preserve `<musicalTextFont>` and `MScoreBC` figured bass across all 6 MuseScore + 5 Verovio fonts.
-- **External pre-engraved scores (non-MuseScore, non-Verovio — P1):** Mandatory commercial-clean coverage across **Dorico** (e.g., DoReMi `CC-BY-4.0`), **Sibelius / Finale / Capella** (`PD`/`CC0`/`CC-BY` editions verified via PDF `/Creator`/`/Producer`), **LilyPond** (Mutopia `CC0`/`PD`), and **real 19c–20c commercial metal-plate engravings** (Breitkopf, Peters, Schirmer, Boosey, Ricordi, Dover via `PDM 1.0`/`CC0` archives — `50/50` EU/US engraving balance).
+### 2.1 Live Re-Renderers vs. External Pre-Engraved Families (Target Printed Split = `100%`)
+- **Live synthetic re-rendering (`65%` of printed pool, `60/30/10` internal split — P1):** `39%` Verovio / `19.5%` MuseScore 4 / `6.5%` OSMD (live LilyPond = Phase-2 opt-in). Preserve `<musicalTextFont>` and `MScoreBC` figured bass across all 6 MuseScore + 5 Verovio fonts.
+- **External pre-engraved scores (`35%` of printed pool, non-MuseScore/non-Verovio — P1):** **`12%` 19c–20c commercial metal plates** (Breitkopf, Peters, Schirmer, Boosey, Ricordi, Dover via `PDM 1.0`/`CC0`, `50/50` EU/US) · **`13%` LilyPond** (Mutopia `CC0`/`PD` + DeepScoresV2 `CC-BY-4.0` 5 fonts incl. `lilyjazz`) · **`10%` Dorico / Sibelius / Finale / Capella** (verified `PD`/`CC0`/`CC-BY` editions via PDF `/Creator`/`/Producer`; note `DoReMi` is quarantined until explicit dataset license exists).
 
 ### 2.2 Layout Geometry, Page Positions & Structural Edge Cases
 - **Margins, Spacing & Orientation:** Margins `3%–18%`; `tight`/`normal`/`loose` spacing stress; European metric page sizes (`a4`, `a4_land`, `a5`, `a5_land`, `b4`, `folio`); **`30–38%` landscape** orientation.
