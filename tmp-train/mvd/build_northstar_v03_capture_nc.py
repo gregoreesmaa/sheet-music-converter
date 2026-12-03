@@ -43,7 +43,9 @@ os.environ["TMP"] = TEMP_ROOT
 
 import argparse
 import collections
+import glob
 import hashlib
+import io
 import json
 import math
 import pathlib
@@ -58,8 +60,8 @@ import xml.etree.ElementTree as ET
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Set, Tuple
 
-import pymupdf as fitz
 import numpy as np
+import resvg_py
 import verovio
 from PIL import Image, ImageDraw, ImageFilter, ImageFont
 
@@ -68,6 +70,7 @@ NORTHSTAR_REPO = pathlib.Path(r"C:\Users\grego\projects\omr-northstar")
 V02_MANIFEST = pathlib.Path(r"D:\tmp\northstar-eval-pack-v0.2\manifest.json")
 OUT_ROOT = pathlib.Path(r"D:\tmp\northstar-eval-pack-v0.3\staging_capture_nc")
 
+SCORE_RENDER_EXE = REPO_ROOT / "data-gen" / "score-render" / "target" / "release" / "score-render.exe"
 PHOTO_DEGRADE_EXE = REPO_ROOT / "data-gen" / "photo-degrade" / "target" / "release" / "photo-degrade.exe"
 MUSESCORE_EXE = pathlib.Path(r"C:\Program Files\MuseScore 4\bin\MuseScore4.exe")
 LILYPOND_BIN_DIR = pathlib.Path(
@@ -75,12 +78,7 @@ LILYPOND_BIN_DIR = pathlib.Path(
     r"\LilyPond.LilyPond_Microsoft.Winget.Source_8wekyb3d8bbwe\lilypond-2.24.4\bin"
 )
 OSMD_RUNNER_MJS = pathlib.Path(r"D:\tmp\osmd-runner\render_osmd_batch.mjs")
-LABELLED_ENGRAVERS_MANIFEST = pathlib.Path(
-    r"D:\tmp\hw_scale_100x\pre_engraved\labelled_engravers\manifest.jsonl"
-)
-SCOREWRITER_XML_DIR = pathlib.Path(
-    r"D:\tmp\hw_scale_100x\pre_engraved\labelled_engravers\zenodo_scorewriter\xml"
-)
+PRE_ENGRAVED_ROOT = pathlib.Path(r"D:\tmp\hw_scale_100x\pre_engraved")
 
 ACTIVE_TRAIN_MANIFESTS: Tuple[pathlib.Path, ...] = (
     pathlib.Path(r"D:\tmp\uni_fullpage_iter16.jsonl"),
@@ -320,7 +318,7 @@ def extract_optics_codec(
         "codec": codec,
     }
     if jpeg_q is not None:
-        out["jpeg_quality"] = jpeg_q
+        out["quality_factor"] = jpeg_q
     return out
 
 
@@ -365,7 +363,7 @@ def extract_capture_artifacts(
         if optics_codec.get("blur_sigma_px", 0.0) >= 1.1:
             tags.add("blur")
 
-        jq = optics_codec.get("jpeg_quality")
+        jq = optics_codec.get("quality_factor")
         if isinstance(jq, int) and jq <= 65:
             tags.add("jpeg_low_q")
 
@@ -382,8 +380,6 @@ def extract_capture_artifacts(
         if str(params.get("frame_mode", "")) in ("inset", "detached"):
             tags.add("desk_border")
 
-    if not tags:
-        tags.add("clean")
     return sorted(tags)
 
 
@@ -841,6 +837,30 @@ def build_nc_v03(
 # ---------------------------------------------------------------------------
 
 
+def _infer_era_for_work(work_id: str, page_id: str = "") -> str:
+    """Infer NorthStar era bucket ('<=18c', '19c', '20c_21c') from work_id/page_id."""
+    s = f"{work_id} {page_id}".lower()
+    if any(k in s for k in ("bach", "haydn", "mozart", "handel", "vivaldi", "scarlatti", "telemann", "strathspey", "fiddle")):
+        return "<=18c"
+    if any(k in s for k in ("joplin", "schoenberg", "debussy", "ravel", "stravinsky", "bartok", "prokofiev", "gershwin", "repeats-melody")):
+        return "20c_21c"
+    return "19c"
+
+
+def _dhash64(img_path: pathlib.Path) -> Optional[int]:
+    try:
+        with Image.open(img_path) as im:
+            im = im.convert("L").resize((9, 8), Image.Resampling.BILINEAR)
+            px = list(im.get_flattened_data())
+            h = 0
+            for r in range(8):
+                for c in range(8):
+                    h = (h << 1) | (1 if px[r * 9 + c] > px[r * 9 + c + 1] else 0)
+            return h
+    except Exception:
+        return None
+
+
 def _render_verovio_single_page(
     xml_path: pathlib.Path,
     dst_png: pathlib.Path,
@@ -866,38 +886,58 @@ def _render_verovio_single_page(
     cur_scale = scale
     while tk.getPageCount() > 1 and cur_scale > 22:
         cur_scale -= 3
-        tk.setOption("scale", cur_scale)
+        tk.setOptions({"scale": cur_scale})
         tk.redoLayout()
     if tk.getPageCount() != 1:
         return False
     svg = tk.renderToSVG(1)
-    doc = fitz.open(stream=svg.encode("utf-8"), filetype="svg")
-    try:
-        page = doc[0]
-        target_w = 2100 if landscape else 1650
-        zoom = target_w / max(1.0, page.rect.width)
-        pix = page.get_pixmap(matrix=fitz.Matrix(zoom, zoom), alpha=False)
+    target_w = 2100 if landscape else 1650
+    png_bytes = resvg_py.svg_to_bytes(svg_string=svg, width=target_w, background="#ffffff")
+    with Image.open(io.BytesIO(png_bytes)) as im:
+        im.load()
+        rgb = im.convert("RGB")
         dst_png.parent.mkdir(parents=True, exist_ok=True)
-        pix.save(str(dst_png))
-    finally:
-        doc.close()
+        rgb.save(dst_png, format="PNG")
     return dst_png.is_file()
 
 
-def _render_musescore_single_page(xml_path: pathlib.Path, dst_png: pathlib.Path) -> bool:
+def _render_musescore_single_page(
+    xml_path: pathlib.Path,
+    dst_png: pathlib.Path,
+    *,
+    engraving_font: Optional[str] = None,
+) -> bool:
     ms_tmp = pathlib.Path(tempfile.mkdtemp(prefix=f"ms4_{os.getpid()}_", dir=TEMP_ROOT))
     out_dir = ms_tmp / "out"
     out_dir.mkdir(parents=True, exist_ok=True)
-    out_base = out_dir / "page.png"
     try:
         env = _subproc_env({"TEMP": str(ms_tmp), "TMP": str(ms_tmp)})
         # NEVER set QT_QPA_PLATFORM=offscreen on Windows
         env.pop("QT_QPA_PLATFORM", None)
-        cmd = [str(MUSESCORE_EXE), "-r", "200", "-o", str(out_base), str(xml_path)]
-        res = subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=90)
-        if res.returncode != 0:
-            return False
-        pngs = sorted(out_dir.glob("page*.png"))
+        if engraving_font and SCORE_RENDER_EXE.is_file():
+            in_dir = ms_tmp / "in"
+            in_dir.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(xml_path, in_dir / xml_path.name)
+            cmd = [
+                str(SCORE_RENDER_EXE),
+                "--input", str(in_dir),
+                "--out", str(out_dir),
+                "--renderer", "musescore",
+                "--musescore-dpi", "200",
+                "--musescore-fonts", engraving_font,
+                "--require-backend",
+            ]
+            res = subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=120)
+            if res.returncode != 0:
+                return False
+            pngs = sorted(out_dir.glob("*.png"))
+        else:
+            out_base = out_dir / "page.png"
+            cmd = [str(MUSESCORE_EXE), "-r", "200", "-o", str(out_base), str(xml_path)]
+            res = subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=90)
+            if res.returncode != 0:
+                return False
+            pngs = sorted(out_dir.glob("page*.png"))
         if len(pngs) != 1:
             return False
         with Image.open(pngs[0]) as im:
@@ -932,22 +972,27 @@ def _render_lilypond_single_page(xml_path: pathlib.Path, dst_png: pathlib.Path) 
         )
         if res1.returncode != 0 or not ly_path.is_file():
             return False
-        # Inject compact paper settings so 1-page pieces stay on 1 page cleanly
-        ly_txt = ly_path.read_text(encoding="utf-8", errors="replace")
-        ly_txt = "#(set-global-staff-size 17)\n\\paper { page-count = #1 tagline = ##f }\n" + ly_txt
-        ly_path.write_text(ly_txt, encoding="utf-8")
+        ly_orig = ly_path.read_text(encoding="utf-8", errors="replace")
+        pngs: List[pathlib.Path] = []
+        for staff_sz in (17, 14):
+            for old_p in lp_tmp.glob("render*.png"):
+                old_p.unlink(missing_ok=True)
+            ly_txt = f"#(set-global-staff-size {staff_sz})\n\\paper {{ page-count = #1 tagline = ##f }}\n" + ly_orig
+            ly_path.write_text(ly_txt, encoding="utf-8")
 
-        out_prefix = lp_tmp / "render"
-        res2 = subprocess.run(
-            [str(lp_exe), "--png", "-dresolution=200", "-o", str(out_prefix), str(ly_path)],
-            env=_subproc_env(),
-            capture_output=True,
-            text=True,
-            timeout=90,
-        )
-        if res2.returncode != 0:
-            return False
-        pngs = sorted(lp_tmp.glob("render*.png"))
+            out_prefix = lp_tmp / "render"
+            res2 = subprocess.run(
+                [str(lp_exe), "--png", "-dresolution=200", "-o", str(out_prefix), str(ly_path)],
+                env=_subproc_env(),
+                capture_output=True,
+                text=True,
+                timeout=90,
+            )
+            if res2.returncode != 0:
+                continue
+            pngs = sorted(lp_tmp.glob("render*.png"))
+            if len(pngs) == 1:
+                break
         if len(pngs) != 1:
             return False
         with Image.open(pngs[0]) as im:
@@ -1018,6 +1063,7 @@ def _make_cdr_record(
     engraver: str,
     complexity_tier: str,
     repertoire_stratum: str,
+    era: str,
     source_dataset: str,
     source_type: str,
     music_license: str,
@@ -1040,6 +1086,8 @@ def _make_cdr_record(
         "split": "dev-v1",
         "domain": "CDR",
         "complexity_tier": complexity_tier,
+        "tier": complexity_tier,
+        "era": era,
         "visual_tier": "E",
         "visual_severity": "V1",
         "repertoire_stratum": repertoire_stratum,
@@ -1073,7 +1121,11 @@ def build_multi_engraver_cdr(
     v02_cdr_pages: List[Dict[str, Any]],
     out_dir: pathlib.Path,
 ) -> List[Dict[str, Any]]:
-    """Build 28 Multi-Engraver Protocol-B CDR pages across 7 engravers (4 each = 14.3% <= 15% cap)."""
+    """Build 28 Multi-Engraver Protocol-B CDR pages across 7 live engraver-font engines (4 works x 7 = 28).
+
+    Every shared paired_anchor_id uses the EXACT same single-page MusicXML GT (n_gt > 0)
+    and has ZERO overlap with D:\\tmp\\hw_scale_100x\\pre_engraved\\ (no zenodo:8305206).
+    """
     img_dir = out_dir / "images"
     gt_dir = out_dir / "gt"
     img_dir.mkdir(parents=True, exist_ok=True)
@@ -1081,28 +1133,21 @@ def build_multi_engraver_cdr(
 
     records: List[Dict[str, Any]] = []
 
-    # 1) Select 4 diverse single-page v0.2 works that render cleanly across ALL 4 live engravers:
-    #    Verovio, MuseScore 4, LilyPond, OSMD.
     preferred_slugs = [
-        "cdr-repeats-melody",
         "cdr-fiddle-strathspey",
         "cdr-bach-bwv66.6",
-        "cdr-schoenberg-op19-2",
         "cdr-bach-bwv244-15",
         "cdr-beethoven-ode-joy",
         "cdr-mozart-k545-1",
         "cdr-chopin-prelude-op28-7",
+        "cdr-schoenberg-op19-2",
     ]
     by_pid = {p["page_id"]: p for p in v02_cdr_pages}
     candidates = [by_pid[s] for s in preferred_slugs if s in by_pid] + [
-        p for p in v02_cdr_pages if p["page_id"] not in preferred_slugs
+        p for p in v02_cdr_pages if p["page_id"] not in preferred_slugs and p["page_id"] != "cdr-repeats-melody"
     ]
 
-    verovio_fonts = ("Leipzig", "Bravura", "Petaluma", "Leland")
-    osmd_fonts = ("Bravura", "Gonville", "Petaluma", "Bravura")
-    osmd_params = ("default", "compact", "compacttight", "default")
-
-    selected_live: List[Tuple[Dict[str, Any], pathlib.Path, pathlib.Path, pathlib.Path, pathlib.Path]] = []
+    selected_live: List[Tuple[Dict[str, Any], pathlib.Path, Dict[str, pathlib.Path]]] = []
     for cand in candidates:
         if len(selected_live) >= 4:
             break
@@ -1115,55 +1160,71 @@ def build_multi_engraver_cdr(
             shutil.copy2(src_xml, dst_gt)
 
         idx = len(selected_live)
-        v_png = img_dir / f"cdr-verovio-{stem}.png"
-        m_png = img_dir / f"cdr-musescore4-{stem}.png"
-        l_png = img_dir / f"cdr-lilypond-{stem}.png"
-        o_png = img_dir / f"cdr-osmd-{stem}.png"
+        paths = {
+            "verovio-leipzig": img_dir / f"cdr-verovio-leipzig-{stem}.png",
+            "verovio-bravura": img_dir / f"cdr-verovio-bravura-{stem}.png",
+            "verovio-petaluma": img_dir / f"cdr-verovio-petaluma-{stem}.png",
+            "musescore4-leland": img_dir / f"cdr-musescore4-leland-{stem}.png",
+            "musescore4-bravura": img_dir / f"cdr-musescore4-bravura-{stem}.png",
+            "lilypond": img_dir / f"cdr-lilypond-{stem}.png",
+            "osmd-bravura": img_dir / f"cdr-osmd-bravura-{stem}.png",
+        }
 
-        ok_l = _render_lilypond_single_page(dst_gt, l_png)
-        if not ok_l:
-            print(f"[INFO] Skipping {stem} for live 4-engraver quad (LilyPond != 1 page)")
+        if not _render_lilypond_single_page(dst_gt, paths["lilypond"]):
+            print(f"[INFO] Skipping {stem} for live 7-engraver set (LilyPond != 1 page)")
             continue
-        ok_m = _render_musescore_single_page(dst_gt, m_png)
-        if not ok_m:
-            l_png.unlink(missing_ok=True)
-            print(f"[INFO] Skipping {stem} for live 4-engraver quad (MuseScore4 != 1 page)")
+        if not _render_musescore_single_page(dst_gt, paths["musescore4-leland"]):
+            paths["lilypond"].unlink(missing_ok=True)
+            print(f"[INFO] Skipping {stem} for live 7-engraver set (MuseScore4 Leland != 1 page)")
             continue
-        ok_v = _render_verovio_single_page(
-            dst_gt, v_png, font=verovio_fonts[idx], landscape=(idx == 3), scale=38
-        )
-        if not ok_v:
-            l_png.unlink(missing_ok=True)
-            m_png.unlink(missing_ok=True)
+        if not _render_musescore_single_page(dst_gt, paths["musescore4-bravura"], engraving_font="Bravura"):
+            paths["lilypond"].unlink(missing_ok=True)
+            paths["musescore4-leland"].unlink(missing_ok=True)
+            print(f"[INFO] Skipping {stem} for live 7-engraver set (MuseScore4 Bravura != 1 page)")
+            continue
+        ok_v1 = _render_verovio_single_page(dst_gt, paths["verovio-leipzig"], font="Leipzig", landscape=(idx == 3), scale=38)
+        ok_v2 = _render_verovio_single_page(dst_gt, paths["verovio-bravura"], font="Bravura", landscape=(idx == 2), scale=36)
+        ok_v3 = _render_verovio_single_page(dst_gt, paths["verovio-petaluma"], font="Petaluma", landscape=False, scale=36)
+        if not (ok_v1 and ok_v2 and ok_v3):
+            for k, p in paths.items():
+                if k != "osmd-bravura":
+                    p.unlink(missing_ok=True)
             continue
 
-        selected_live.append((cand, dst_gt, v_png, m_png, l_png))
+        selected_live.append((cand, dst_gt, paths))
 
     if len(selected_live) < 4:
-        raise RuntimeError(f"Could only render {len(selected_live)}/4 live 4-engraver works")
+        raise RuntimeError(f"Could only render {len(selected_live)}/4 live 7-engraver works")
 
-    # Render the 4 selected works in OSMD in one Playwright batch
     osmd_jobs = []
-    for idx, (cand, dst_gt, _, _, _) in enumerate(selected_live):
+    for idx, (cand, dst_gt, paths) in enumerate(selected_live):
         stem = cand["page_id"].replace("cdr-", "")
-        o_png = img_dir / f"cdr-osmd-{stem}.png"
         osmd_jobs.append({
             "score_id": stem,
             "xml_path": str(dst_gt),
-            "png_path": str(o_png),
+            "png_path": str(paths["osmd-bravura"]),
             "viewport_w": 1150 if idx != 3 else 1350,
             "zoom": 0.92,
             "margin_px": 36,
-            "font": osmd_fonts[idx],
-            "drawing_params": osmd_params[idx],
+            "font": "Bravura",
+            "drawing_params": "default" if idx % 2 == 0 else "compact",
             "draw_title": False,
         })
     osmd_ok = _render_osmd_batch(osmd_jobs)
 
-    for idx, (cand, dst_gt, v_png, m_png, l_png) in enumerate(selected_live):
+    engraver_specs = (
+        ("verovio-leipzig", "Verovio (Leipzig)", "northstar-v0.3-live-verovio(font=Leipzig)"),
+        ("verovio-bravura", "Verovio (Bravura)", "northstar-v0.3-live-verovio(font=Bravura)"),
+        ("verovio-petaluma", "Verovio (Petaluma)", "northstar-v0.3-live-verovio(font=Petaluma)"),
+        ("musescore4-leland", "MuseScore 4 (Leland)", "northstar-v0.3-live-musescore4(font=Leland)"),
+        ("musescore4-bravura", "MuseScore 4 (Bravura)", "northstar-v0.3-live-musescore4(font=Bravura)"),
+        ("lilypond", "LilyPond 2.24", "northstar-v0.3-live-lilypond(2.24.4)"),
+        ("osmd-bravura", "OSMD (Bravura)", "northstar-v0.3-live-osmd(font=Bravura)"),
+    )
+
+    for cand, dst_gt, paths in selected_live:
         stem = cand["page_id"].replace("cdr-", "")
-        o_png = img_dir / f"cdr-osmd-{stem}.png"
-        if not osmd_ok.get(stem) or not o_png.is_file():
+        if not osmd_ok.get(stem) or not paths["osmd-bravura"].is_file():
             raise RuntimeError(f"OSMD render failed for {stem}")
 
         anchor_id = cand.get("paired_anchor_id") or f"anchor-{stem}"
@@ -1171,13 +1232,9 @@ def build_multi_engraver_cdr(
         ct = cand["complexity_tier"]
         rs = cand["repertoire_stratum"]
         ml = cand["license"]["music_license"]
+        era = cand.get("era") or _infer_era_for_work(work_id, cand["page_id"])
 
-        for eng_slug, eng_name, img_p, src_ds in (
-            ("verovio", "Verovio", v_png, f"northstar-v0.3-live-verovio(font={verovio_fonts[idx]})"),
-            ("musescore4", "MuseScore 4", m_png, "northstar-v0.3-live-musescore4"),
-            ("lilypond", "LilyPond", l_png, "northstar-v0.3-live-lilypond(2.24.4)"),
-            ("osmd", "OSMD", o_png, f"northstar-v0.3-live-osmd(font={osmd_fonts[idx]})"),
-        ):
+        for eng_slug, eng_name, src_ds in engraver_specs:
             records.append(
                 _make_cdr_record(
                     page_id=f"cdr-{eng_slug}-{stem}",
@@ -1186,105 +1243,12 @@ def build_multi_engraver_cdr(
                     engraver=eng_name,
                     complexity_tier=ct,
                     repertoire_stratum=rs,
+                    era=era,
                     source_dataset=src_ds,
                     source_type="born_digital_render",
                     music_license=ml,
                     image_license="CC0-1.0",
-                    dst_img=img_p,
-                    dst_gt=dst_gt,
-                )
-            )
-
-    # 2) Banked commercial engravers: Dorico, Finale, Sibelius (4 shared single-page works each = 12 pages)
-    #    Source: zenodo:8305206:scorewriter-comparison (CC-BY-4.0, 0 DoReMi!)
-    sw_rows = [
-        json.loads(line)
-        for line in LABELLED_ENGRAVERS_MANIFEST.read_text(encoding="utf-8").splitlines()
-        if line.strip() and "scorewriter" in line
-    ]
-    # Group single-page works by (engraver_family, test_name)
-    by_work_pages: Dict[Tuple[str, str], List[Dict[str, Any]]] = collections.defaultdict(list)
-    for r in sw_rows:
-        eng = r["engraver_family"]
-        stem = pathlib.Path(r["image"]).stem
-        base = stem.rsplit("_p", 1)[0]
-        by_work_pages[(eng, base)].append(r)
-
-    # Map (engraver, canonical_test_name) -> (img_path, xml_path)
-    def _norm_test_name(title: str) -> str:
-        t = re.sub(r"\b(Dorico|Finale|Sibelius|MuseScore|native|plug-?in)\b", "", title, flags=re.I)
-        t = re.sub(r"[^A-Za-z0-9]+", "", t).lower()
-        return t
-
-    sw_index: Dict[Tuple[str, str], Tuple[pathlib.Path, pathlib.Path, str]] = {}
-    sib_xmls = list(SCOREWRITER_XML_DIR.glob("*Sibelius*native*"))
-    for (eng, base), items in by_work_pages.items():
-        if len(items) != 1:
-            continue  # Strictly single-page works only!
-        row = items[0]
-        if row.get("license") != "CC-BY-4.0":
-            continue
-        img_p = pathlib.Path(row["image"])
-        if not img_p.is_file():
-            continue
-        tkey = _norm_test_name(str(row.get("title", "")))
-        xml_p: Optional[pathlib.Path] = pathlib.Path(row["xml_path"]) if row.get("xml_path") else None
-        if eng == "sibelius" and (xml_p is None or not xml_p.is_file()):
-            # Match exact Sibelius native MusicXML by test name
-            for cand_x in sib_xmls:
-                if tkey and tkey in _norm_test_name(cand_x.name):
-                    xml_p = cand_x
-                    break
-        if xml_p is not None and xml_p.is_file():
-            sw_index[(eng, tkey)] = (img_p, xml_p, str(row.get("title", tkey)))
-
-    # Pick 4 test works present across ALL 3 engravers (Dorico, Finale, Sibelius)
-    preferred_tests = [
-        ("articulationtest", "T2", "T2.1"),
-        ("barlinestest", "T1", "T1.2"),
-        ("keysignaturestest", "T1", "T1.1"),
-        ("timesignaturestest", "T1", "T1.1"),
-        ("fermatatest", "T1", "T1.2"),
-        ("ornamenttest", "T2", "T2.1"),
-        ("repeatstest", "T2", "T2.2"),
-        ("restpositionstest", "T1", "T1.2"),
-    ]
-    chosen_sw: List[Tuple[str, str, str]] = []
-    for tkey, ct, rs in preferred_tests:
-        if len(chosen_sw) >= 4:
-            break
-        if all((eng, tkey) in sw_index for eng in ("dorico", "finale", "sibelius")):
-            chosen_sw.append((tkey, ct, rs))
-
-    if len(chosen_sw) < 4:
-        raise RuntimeError(f"Only found {len(chosen_sw)}/4 shared Dorico/Finale/Sibelius single-page works")
-
-    eng_display = {"dorico": "Dorico", "finale": "Finale", "sibelius": "Sibelius"}
-    for tkey, ct, rs in chosen_sw:
-        anchor_id = f"anchor-sw-{tkey}"
-        work_id = f"work-sw-{tkey}"
-        for eng in ("dorico", "finale", "sibelius"):
-            src_img, src_xml, _ = sw_index[(eng, tkey)]
-            dst_img = img_dir / f"cdr-{eng}-{tkey}.jpg"
-            dst_gt = gt_dir / f"gt-sw-{eng}-{tkey}.musicxml"
-            # Copy image as clean RGB JPEG (preserving pre-engraved quality)
-            with Image.open(src_img) as im:
-                im.load()
-                im.convert("RGB").save(dst_img, format="JPEG", quality=92)
-            shutil.copy2(src_xml, dst_gt)
-            records.append(
-                _make_cdr_record(
-                    page_id=f"cdr-{eng}-{tkey}",
-                    work_id=work_id,
-                    paired_anchor_id=anchor_id,
-                    engraver=eng_display[eng],
-                    complexity_tier=ct,
-                    repertoire_stratum=rs,
-                    source_dataset="zenodo:8305206:scorewriter-comparison",
-                    source_type="pre_engraved_commercial_scorewriter",
-                    music_license="CC-BY-4.0",
-                    image_license="CC-BY-4.0",
-                    dst_img=dst_img,
+                    dst_img=paths[eng_slug],
                     dst_gt=dst_gt,
                 )
             )
@@ -1371,6 +1335,7 @@ def build_varied_rwp_als(
             ct = cand["complexity_tier"]
             rs = cand["repertoire_stratum"]
             ml = cand["license"]["music_license"]
+            era = cand.get("era") or _infer_era_for_work(work_id, cand["page_id"])
 
             for domain, cfg, seed_off, protocol, src_type in (
                 ("ALS", als_configs[idx], 2000, "D1", "archival_scan_v03"),
@@ -1406,6 +1371,8 @@ def build_varied_rwp_als(
                     "split": "dev-v1",
                     "domain": domain,
                     "complexity_tier": ct,
+                    "tier": ct,
+                    "era": era,
                     "visual_tier": vtier,
                     "visual_severity": vsev,
                     "repertoire_stratum": rs,
@@ -1445,7 +1412,7 @@ def build_varied_rwp_als(
 def validate_staging_pack(manifest: Dict[str, Any], out_dir: pathlib.Path) -> Dict[str, Any]:
     if str(NORTHSTAR_REPO) not in sys.path:
         sys.path.insert(0, str(NORTHSTAR_REPO))
-    from omr_northstar import cer, validate as ns_validate  # type: ignore
+    from omr_northstar import cer, scoring, validate as ns_validate  # type: ignore
 
     errors: List[str] = []
 
@@ -1459,6 +1426,9 @@ def validate_staging_pack(manifest: Dict[str, Any], out_dir: pathlib.Path) -> Di
     # 2. Every image & GT MusicXML exists, valid PIL RGB/L, valid MusicXML self-oracle
     img_sha_set: Set[str] = set()
     img_names: Set[str] = set()
+    page_dhashes: Dict[str, int] = {}
+    anchor_gt_shas: Dict[str, Set[str]] = collections.defaultdict(set)
+
     for p in pages:
         ip = pathlib.Path(p["image_path"])
         gp = pathlib.Path(p["gt_musicxml"])
@@ -1470,15 +1440,24 @@ def validate_staging_pack(manifest: Dict[str, Any], out_dir: pathlib.Path) -> Di
             continue
         img_sha_set.add(_sha256_file(ip))
         img_names.add(ip.name.lower())
+        dh = _dhash64(ip)
+        if dh is not None and not p.get("is_negative_control"):
+            page_dhashes[p["page_id"]] = dh
+        if "clean" in (p.get("capture_artifacts") or []):
+            errors.append(f"'clean' tag must not appear in capture_artifacts on {p['page_id']}")
+        if "jpeg_quality" in (p.get("optics_codec") or {}):
+            errors.append(f"legacy optics_codec.jpeg_quality found on {p['page_id']} (use quality_factor)")
         with Image.open(ip) as im:
             im.load()
             if im.mode not in ("RGB", "L"):
                 errors.append(f"non-RGB/L image mode {im.mode}: {ip.name}")
-        # Self-oracle MusicXML parseability check
+        # Self-oracle MusicXML parseability & scoring check
         try:
             xml_txt = gp.read_text(encoding="utf-8", errors="replace")
             ET.fromstring(xml_txt)
             if not p.get("is_negative_control"):
+                if p.get("era") not in ("<=18c", "19c", "20c_21c"):
+                    errors.append(f"missing/invalid era {p.get('era')!r} on music page {p['page_id']}")
                 res = cer.score_musicxml_pair(
                     xml_txt,
                     xml_txt,
@@ -1487,11 +1466,26 @@ def validate_staging_pack(manifest: Dict[str, Any], out_dir: pathlib.Path) -> Di
                     domain=p["domain"],
                     tier=p["complexity_tier"],
                 )
-                cer_val = float(getattr(res, "cer", getattr(res, "cer_total", 0.0)))
-                if cer_val > 1e-6:
-                    errors.append(f"oracle CER={cer_val} for {p['page_id']}")
+                ps = scoring.compute_page_quality(res)
+                if not res.parseable:
+                    errors.append(f"oracle not parseable for {p['page_id']}")
+                if res.n_gt <= 0:
+                    errors.append(f"zero-note GT (n_gt={res.n_gt}) on music page {p['page_id']}")
+                if res.s_note < 0.999 or res.s_struct < 0.999 or ps.q_score < 99.9:
+                    errors.append(
+                        f"oracle self-check failed for {p['page_id']}: "
+                        f"s_note={res.s_note:.4f}, s_struct={res.s_struct:.4f}, q_score={ps.q_score:.2f}"
+                    )
+                aid = p.get("paired_anchor_id")
+                if aid:
+                    anchor_gt_shas[aid].add(_sha256_file(gp))
         except Exception as exc:
             errors.append(f"invalid GT XML {gp.name}: {exc}")
+
+    # Verify Protocol-B paired_anchor_id invariant: every shared anchor has identical GT XML
+    for aid, shas in anchor_gt_shas.items():
+        if len(shas) > 1:
+            errors.append(f"paired_anchor_id '{aid}' maps to {len(shas)} distinct GT MusicXML files")
 
     # 3. Quota checks
     nc_pages = [p for p in pages if p.get("is_negative_control")]
@@ -1539,7 +1533,7 @@ def validate_staging_pack(manifest: Dict[str, Any], out_dir: pathlib.Path) -> Di
     wc_vals = {p["photometry"]["weber_contrast"] for p in rwp_als}
     ev_vals = {p["photometry"]["illumination_gradient_ev"] for p in rwp_als}
     blur_vals = {p["optics_codec"]["blur_sigma_px"] for p in rwp_als}
-    jq_vals = {p["optics_codec"].get("jpeg_quality") for p in rwp_als}
+    jq_vals = {p["optics_codec"].get("quality_factor") for p in rwp_als}
     all_art_tags = collections.Counter(t for p in rwp_als for t in p.get("capture_artifacts", []))
 
     for name, s in (("staff_space_px", ss_vals), ("rotation_deg", rot_vals), ("weber_contrast", wc_vals), ("illumination_gradient_ev", ev_vals), ("blur_sigma_px", blur_vals)):
@@ -1549,23 +1543,44 @@ def validate_staging_pack(manifest: Dict[str, Any], out_dir: pathlib.Path) -> Di
         if all_art_tags[req_tag] < 1:
             errors.append(f"RWP+ALS missing required capture_artifacts tag '{req_tag}'")
     for p in rwp_als + [x for x in nc_pages if x["optics_codec"]["codec"] == "jpeg"]:
-        jq = p["optics_codec"].get("jpeg_quality")
+        jq = p["optics_codec"].get("quality_factor")
         if not isinstance(jq, int) or not (40 <= jq <= 92):
-            errors.append(f"JPEG quality {jq} out of [40, 92] on {p['page_id']}")
+            errors.append(f"JPEG quality_factor {jq} out of [40, 92] on {p['page_id']}")
 
-    # 4. Zero eval/train contamination check against active training manifests
+    # 4. Zero eval/train contamination check against active training manifests + pre_engraved dHash
     train_hits: List[str] = []
-    # Check scorewriter stems & exact filenames against active training manifests
-    check_tokens = {"zenodo_scorewriter", "scorewriter-comparison", "staging_capture_nc"}
-    for p in pages:
-        check_tokens.add(pathlib.Path(p["image_path"]).name.lower())
     for tm in ACTIVE_TRAIN_MANIFESTS:
         if not tm.is_file():
             continue
         txt = tm.read_text(encoding="utf-8", errors="ignore").lower()
-        for tok in ("zenodo_scorewriter", "scorewriter-comparison", "staging_capture_nc", "northstar-eval-pack-v0.3"):
+        for tok in ("staging_capture_nc", "northstar-eval-pack-v0.3"):
             if tok in txt:
                 train_hits.append(f"{tm.name}: matched '{tok}'")
+
+    # Check 64-bit dHash (Hamming <= 4) against pre_engraved manifests
+    pre_mfs = sorted(glob.glob(str(PRE_ENGRAVED_ROOT / "**" / "manifest.jsonl"), recursive=True))
+    pre_imgs: List[pathlib.Path] = []
+    for pmf in pre_mfs:
+        with open(pmf, encoding="utf-8") as f:
+            for line in f:
+                if not line.strip():
+                    continue
+                r = json.loads(line)
+                ip = r.get("image") or r.get("image_path") or ""
+                if ip and os.path.isfile(ip):
+                    pre_imgs.append(pathlib.Path(ip))
+    pre_dhashes: Set[int] = set()
+    if pre_imgs:
+        from concurrent.futures import ThreadPoolExecutor
+        with ThreadPoolExecutor(max_workers=16) as ex:
+            for h in ex.map(_dhash64, pre_imgs):
+                if h is not None:
+                    pre_dhashes.add(h)
+    for pid, dh in page_dhashes.items():
+        for ph in pre_dhashes:
+            if (dh ^ ph).bit_count() <= 4:
+                train_hits.append(f"pre_engraved dHash overlap (ham<={(dh ^ ph).bit_count()}) on {pid}")
+                break
     if train_hits:
         errors.extend([f"train contamination: {h}" for h in train_hits])
 
@@ -1614,9 +1629,12 @@ def main() -> int:
     t0 = time.time()
     out_dir: pathlib.Path = args.out_dir
     out_dir.mkdir(parents=True, exist_ok=True)
-    (out_dir / "images").mkdir(parents=True, exist_ok=True)
-    (out_dir / "gt").mkdir(parents=True, exist_ok=True)
-    (out_dir / "params").mkdir(parents=True, exist_ok=True)
+    # Clean stale artifacts before regenerating so zero dropped/old files linger
+    for sub in ("images", "gt", "params"):
+        sub_p = out_dir / sub
+        if sub_p.exists():
+            shutil.rmtree(sub_p)
+        sub_p.mkdir(parents=True, exist_ok=True)
 
     empty_gt = out_dir / "gt" / "empty_gt.musicxml"
     empty_gt.write_text(EMPTY_VALID_MUSICXML, encoding="utf-8")
