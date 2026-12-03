@@ -515,14 +515,27 @@ def run_photo_degrade_cpu_batch(
     results: Dict[int, Tuple[str, int, int]] = {}
     pending: List[Tuple[int, pathlib.Path, str]] = []
 
+    def _ensure_max_width_2480(jpg_path: pathlib.Path) -> Tuple[str, int, int]:
+        with Image.open(jpg_path) as im:
+            w, h = im.size
+            if w > 2480:
+                scale = 2480.0 / float(w)
+                new_h = max(1, int(round(h * scale)))
+                resized = im.convert("RGB").resize((2480, new_h), Image.Resampling.LANCZOS)
+                tmp = jpg_path.with_suffix(".tmp.jpg")
+                resized.save(tmp, format="JPEG", quality=86, subsampling=2)
+                tmp.replace(jpg_path)
+                return norm_path(str(jpg_path)), 2480, new_h
+            return norm_path(str(jpg_path)), w, h
+
     for idx, r in enumerate(rows_to_degrade):
         src = pathlib.Path(r["image"])
         h = hashlib.sha256(f"{norm_path(str(src))}:{seed}".encode("utf-8")).hexdigest()[:12]
-        base_stem = f"i20_{idx:06d}_{h}"
+        # Content-addressed + `_h` prefix so hex hashes starting with `d[0-9]` NEVER match `_d\d+` / `_DOUBLE_DEG_NAME_RE`!
+        base_stem = f"i20_h{h}"
         expected = staging_out / f"{base_stem}_photo.jpg"
         if expected.is_file():
-            with Image.open(expected) as im:
-                results[idx] = (norm_path(str(expected)), im.width, im.height)
+            results[idx] = _ensure_max_width_2480(expected)
         else:
             pending.append((idx, src, base_stem))
 
@@ -566,8 +579,7 @@ def run_photo_degrade_cpu_batch(
         for base_stem, idx in stem_to_idx.items():
             out_jpg = staging_out / f"{base_stem}_photo.jpg"
             if out_jpg.is_file():
-                with Image.open(out_jpg) as im:
-                    results[idx] = (norm_path(str(out_jpg)), im.width, im.height)
+                results[idx] = _ensure_max_width_2480(out_jpg)
 
     if staging_in.exists():
         shutil.rmtree(staging_in, ignore_errors=True)
@@ -643,9 +655,17 @@ def canonicalize_row(
         stats["rej:invalid_dims"] += 1
         return None
 
-    # Capture detection (match audit_hw_variance.py: check basename against _PRE_DEGRADED_RE, or explicit capture=='photo')
+    # Capture detection (match audit_hw_variance.py: check basename against _PRE_DEGRADED_RE, provenance.degraded, or explicit capture=='photo')
     img_name = img_path.name
-    is_photo = str(raw.get("capture") or "").lower() == "photo" or img_name.lower().endswith("_photo.jpg")
+    is_photo = (
+        str(raw.get("capture") or "").lower() == "photo"
+        or bool(prov.get("degraded"))
+        or bool(raw.get("double_degraded"))
+        or img_name.lower().endswith("_photo.jpg")
+    )
+    if bool(raw.get("double_degraded")) or bool(prov.get("double_degraded")):
+        stats["rej:double_degraded"] += 1
+        return None
     capture = "photo" if is_photo else "clean"
 
     # Enforce photo naming hygiene; defer clean >2480 or false _PRE_DEGRADED_RE match clamping until after balance
@@ -871,7 +891,13 @@ def balance_and_assemble(
             cur_rate = n_photo / len(drows)
             if cur_rate < 0.57:
                 need = int(round(target_photo_rate * len(drows))) - n_photo
-                clean_indices = [i for i, r in enumerate(drows) if r["capture"] == "clean"]
+                clean_indices = [
+                    i
+                    for i, r in enumerate(drows)
+                    if r["capture"] == "clean"
+                    and not (isinstance(r.get("provenance"), dict) and r["provenance"].get("degraded"))
+                    and not PRE_DEGRADED_RE.search(pathlib.Path(r["image"]).name)
+                ]
                 rng.shuffle(clean_indices)
                 pick = clean_indices[: max(0, min(need, len(clean_indices)))]
                 if pick:
