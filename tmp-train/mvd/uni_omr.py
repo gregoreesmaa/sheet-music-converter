@@ -89,7 +89,14 @@ def _get_cuda_sdpa_backends(device: torch.device) -> List[Any]:
     ):
         try:
             cc_maj, _ = torch.cuda.get_device_capability(device)
-            if cc_maj >= 8:
+            if cc_maj >= 9 and hasattr(_SDPBackend, "CUDNN_ATTENTION"):
+                backends = [
+                    _SDPBackend.CUDNN_ATTENTION,
+                    _SDPBackend.FLASH_ATTENTION,
+                    _SDPBackend.EFFICIENT_ATTENTION,
+                    _SDPBackend.MATH,
+                ]
+            elif cc_maj >= 8:
                 backends = [
                     _SDPBackend.FLASH_ATTENTION,
                     _SDPBackend.EFFICIENT_ATTENTION,
@@ -237,7 +244,7 @@ class SwiGLU(nn.Module):
         super().__init__()
         self.w_gate_up = nn.Linear(d_model, d_ff * 2, bias=False)
         self.w_down = nn.Linear(d_ff, d_model, bias=False)
-        self.drop = nn.Dropout(dropout)
+        self.drop = nn.Dropout(dropout, inplace=True)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         gate, up = self.w_gate_up(x).chunk(2, dim=-1)
@@ -2194,15 +2201,86 @@ def _add_archival_empty_staves(arr: np.ndarray, r: Any) -> None:
 
 
 def _apply_system1_left_indent(
-    img: Image.Image,
+    img: Union[Image.Image, np.ndarray],
     rng: Any,
     paper_fill: Optional[Tuple[int, int, int]] = None,
-) -> Image.Image:
+    *,
+    in_place: bool = False,
+) -> Union[Image.Image, np.ndarray]:
     """Apply 15-35% left indentation to System 1 (compressing horizontally so 0 notes are clipped)."""
-    out = img.copy() if img.mode == "RGB" else img.convert("RGB")
+    is_pil = isinstance(img, Image.Image)
+    if _cv2 is not None:
+        if is_pil:
+            src_pil = img if img.mode == "RGB" else img.convert("RGB")
+            arr = np.asarray(src_pil, dtype=np.uint8)
+        else:
+            arr = np.asarray(img, dtype=np.uint8)
+        h, w = arr.shape[:2]
+        if w < 128 or h < 256:
+            if is_pil:
+                return src_pil if in_place else src_pil.copy()
+            return arr if (in_place and arr.flags.writeable) else arr.copy()
+        gray_u8 = _cv2.cvtColor(arr, _cv2.COLOR_RGB2GRAY)
+        row_means = _cv2.reduce(gray_u8, 1, _cv2.REDUCE_AVG, dtype=_cv2.CV_32F).reshape(-1) * np.float32(1.0 / 255.0)
+        paper_level = float(np.percentile(row_means, 90.0))
+        ink_thr = paper_level - 0.025
+        ink_rows = np.where(row_means < ink_thr)[0]
+        if len(ink_rows) == 0:
+            if is_pil:
+                return src_pil if in_place else src_pil.copy()
+            return arr if (in_place and arr.flags.writeable) else arr.copy()
+        y0 = int(ink_rows[0])
+        if y0 > int(h * 0.35):
+            if is_pil:
+                return src_pil if in_place else src_pil.copy()
+            return arr if (in_place and arr.flags.writeable) else arr.copy()
+        min_gap = max(14, int(round(h * 0.035)))
+        max_y1 = min(h, y0 + int(round(h * 0.36)))
+        quiet_run = 0
+        y1 = max_y1
+        found_gap = False
+        for y in range(y0, max_y1):
+            if row_means[y] >= ink_thr:
+                quiet_run += 1
+                if quiet_run >= min_gap:
+                    y1 = y - quiet_run + 1
+                    found_gap = True
+                    break
+            else:
+                quiet_run = 0
+        band_h = y1 - y0
+        if not found_gap or band_h < max(12, int(round(h * 0.03))):
+            if is_pil:
+                return src_pil if in_place else src_pil.copy()
+            return arr if (in_place and arr.flags.writeable) else arr.copy()
+        pad_y = max(2, min(4, y0))
+        crop_y0 = max(0, y0 - pad_y)
+        crop_y1 = min(h, y1 + pad_y)
+        crop_h = crop_y1 - crop_y0
+        indent_px = max(8, int(round(w * rng.uniform(0.15, 0.35))))
+        new_band_w = w - indent_px
+        if new_band_w < 32:
+            if is_pil:
+                return src_pil if in_place else src_pil.copy()
+            return arr if (in_place and arr.flags.writeable) else arr.copy()
+        band_arr = _cv2.resize(arr[crop_y0:crop_y1, :], (new_band_w, crop_h), interpolation=_cv2.INTER_LINEAR)
+        if paper_fill is None:
+            top_strip = arr[: max(2, crop_y0), :]
+            if top_strip.size >= 3:
+                med = np.median(top_strip.reshape(-1, 3), axis=0)
+                paper_fill = (int(round(float(med[0]))), int(round(float(med[1]))), int(round(float(med[2]))))
+            else:
+                paper_fill = (248, 246, 240)
+        out_arr = arr if ((not is_pil) and in_place and arr.flags.writeable) else arr.copy()
+        out_arr[crop_y0:crop_y1, :indent_px] = paper_fill
+        out_arr[crop_y0:crop_y1, indent_px:] = band_arr
+        return Image.fromarray(out_arr, mode="RGB") if is_pil else out_arr
+
+    pil_in = img if is_pil else Image.fromarray(np.asarray(img, dtype=np.uint8), mode="RGB")
+    out = pil_in if (in_place and is_pil and pil_in.mode == "RGB") else (pil_in.copy() if pil_in.mode == "RGB" else pil_in.convert("RGB"))
     w, h = out.size
     if w < 128 or h < 256:
-        return out
+        return out if is_pil else np.asarray(out, dtype=np.uint8)
     gray = np.asarray(out.convert("L"), dtype=np.float32) * (1.0 / 255.0)
     row_means = gray.mean(axis=1)
     # Use relative paper-baseline threshold so off-white / cream paper works cleanly
@@ -2211,10 +2289,10 @@ def _apply_system1_left_indent(
     # Locate the first ink band (System 1) in the upper half of the page
     ink_rows = np.where(row_means < ink_thr)[0]
     if len(ink_rows) == 0:
-        return out
+        return out if is_pil else np.asarray(out, dtype=np.uint8)
     y0 = int(ink_rows[0])
     if y0 > int(h * 0.35):
-        return out
+        return out if is_pil else np.asarray(out, dtype=np.uint8)
     min_gap = max(14, int(round(h * 0.035)))
     max_y1 = min(h, y0 + int(round(h * 0.36)))
     quiet_run = 0
@@ -2231,7 +2309,7 @@ def _apply_system1_left_indent(
             quiet_run = 0
     band_h = y1 - y0
     if not found_gap or band_h < max(12, int(round(h * 0.03))):
-        return out
+        return out if is_pil else np.asarray(out, dtype=np.uint8)
     pad_y = max(2, min(4, y0))
     crop_y0 = max(0, y0 - pad_y)
     crop_y1 = min(h, y1 + pad_y)
@@ -2239,7 +2317,7 @@ def _apply_system1_left_indent(
     indent_px = max(8, int(round(w * rng.uniform(0.15, 0.35))))
     new_band_w = w - indent_px
     if new_band_w < 32:
-        return out
+        return out if is_pil else np.asarray(out, dtype=np.uint8)
     band = out.crop((0, crop_y0, w, crop_y1)).resize((new_band_w, crop_h), Image.Resampling.BILINEAR)
     if paper_fill is None:
         # Estimate paper tone from top margin
@@ -2252,11 +2330,11 @@ def _apply_system1_left_indent(
     draw = ImageDraw.Draw(out)
     draw.rectangle([0, crop_y0, indent_px, crop_y1 - 1], fill=paper_fill)
     out.paste(band, (indent_px, crop_y0))
-    return out
+    return out if is_pil else np.asarray(out, dtype=np.uint8)
 
 
 def _is_region_quiet(
-    img: Image.Image,
+    img: Union[Image.Image, np.ndarray],
     x0: int,
     y0: int,
     x1: int,
@@ -2264,6 +2342,26 @@ def _is_region_quiet(
     min_luma: float = 0.95,
 ) -> bool:
     """Return True iff the candidate box has mean luma > min_luma (strict quiet zone)."""
+    if isinstance(img, np.ndarray):
+        h, w = img.shape[:2]
+        cx0 = max(0, min(w - 1, int(x0)))
+        cy0 = max(0, min(h - 1, int(y0)))
+        cx1 = max(cx0 + 1, min(w, int(x1)))
+        cy1 = max(cy0 + 1, min(h, int(y1)))
+        roi = img[cy0:cy1, cx0:cx1]
+        if roi.size == 0:
+            return False
+        if roi.ndim == 3 and roi.shape[2] >= 3:
+            if _cv2 is not None:
+                gray = _cv2.cvtColor(roi, _cv2.COLOR_RGB2GRAY)
+                return float(gray.mean()) * (1.0 / 255.0) > min_luma
+            luma = (
+                roi[..., 0].astype(np.float32) * np.float32(0.299)
+                + roi[..., 1].astype(np.float32) * np.float32(0.587)
+                + roi[..., 2].astype(np.float32) * np.float32(0.114)
+            )
+            return float(luma.mean()) * (1.0 / 255.0) > min_luma
+        return float(roi.mean()) * (1.0 / 255.0) > min_luma
     w, h = img.size
     cx0 = max(0, min(w - 1, int(x0)))
     cy0 = max(0, min(h - 1, int(y0)))
@@ -2276,12 +2374,25 @@ def _is_region_quiet(
     return float(arr.mean()) > min_luma
 
 
-def _apply_corner_sticky_note(img: Image.Image, rng: Any) -> Image.Image:
+def _apply_corner_sticky_note(
+    img: Union[Image.Image, np.ndarray],
+    rng: Any,
+    *,
+    in_place: bool = False,
+) -> Union[Image.Image, np.ndarray]:
     """Draw a small opaque corner sticky-note / archival label occlusion (5-12% W x H) only on quiet corners."""
-    out = img.copy() if img.mode == "RGB" else img.convert("RGB")
-    w, h = out.size
-    if w < 64 or h < 64:
-        return out
+    is_pil = isinstance(img, Image.Image)
+    if is_pil:
+        out_pil = img if (in_place and img.mode == "RGB") else (img.copy() if img.mode == "RGB" else img.convert("RGB"))
+        w, h = out_pil.size
+        if w < 64 or h < 64:
+            return out_pil
+    else:
+        arr = np.asarray(img, dtype=np.uint8)
+        h, w = arr.shape[:2]
+        if w < 64 or h < 64:
+            return arr if (in_place and arr.flags.writeable) else arr.copy()
+
     nw = max(6, int(round(w * rng.uniform(0.05, 0.12))))
     nh = max(6, int(round(h * rng.uniform(0.05, 0.12))))
     margin_x = int(round(w * rng.uniform(0.0, 0.025)))
@@ -2292,8 +2403,11 @@ def _apply_corner_sticky_note(img: Image.Image, rng: Any) -> Image.Image:
     x1 = min(w - 1, x0 + nw)
     y1 = min(h - 1, y0 + nh)
 
-    if not _is_region_quiet(out, x0, y0, x1 + 1, y1 + 1, min_luma=0.95):
-        return out
+    src_check: Union[Image.Image, np.ndarray] = out_pil if is_pil else arr
+    if not _is_region_quiet(src_check, x0, y0, x1 + 1, y1 + 1, min_luma=0.95):
+        if is_pil:
+            return out_pil
+        return arr if (in_place and arr.flags.writeable) else arr.copy()
 
     # Pale yellow, pale pink, or pale kraft/brown archival label
     palette = (
@@ -2308,9 +2422,19 @@ def _apply_corner_sticky_note(img: Image.Image, rng: Any) -> Image.Image:
         max(0, min(255, bb + rng.randint(-8, 8))),
     )
     edge = (max(0, fill[0] - 28), max(0, fill[1] - 28), max(0, fill[2] - 28))
-    draw = ImageDraw.Draw(out)
-    draw.rectangle([x0, y0, x1, y1], fill=fill, outline=edge, width=1)
-    return out
+    if is_pil:
+        draw = ImageDraw.Draw(out_pil)
+        draw.rectangle([x0, y0, x1, y1], fill=fill, outline=edge, width=1)
+        return out_pil
+
+    out_arr = arr if (in_place and arr.flags.writeable) else arr.copy()
+    roi = out_arr[y0 : y1 + 1, x0 : x1 + 1]
+    roi[:] = fill
+    roi[0, :] = edge
+    roi[-1, :] = edge
+    roi[:, 0] = edge
+    roi[:, -1] = edge
+    return out_arr
 
 
 def _fast_gaussian_blur(img: Union[Image.Image, np.ndarray], radius: float) -> Union[Image.Image, np.ndarray]:
@@ -2573,22 +2697,35 @@ def _apply_archival_border_and_colorbar(
 
 
 def _apply_composer_scratchouts(
-    img: Image.Image,
+    img: Union[Image.Image, np.ndarray],
     rng: Any,
     is_hw: bool = True,
-) -> Image.Image:
+    *,
+    in_place: bool = False,
+) -> Union[Image.Image, np.ndarray]:
     """Simulate compact composer/copyist deletions (phantom ink + heavy cancellation).
 
     Draws 1-3 compact (15-55 x 12-35 px) phantom notehead/stem fragments and cancels
     them with diagonal cross-hatching, zig-zag strikethroughs, or smudged ink blotches.
-    Uses ``ImageDraw.Draw(out, "RGBA")`` directly on the RGB canvas for <1 ms speed.
+    When given a uint8 ``np.ndarray``, draws onto a tiny ROI PIL buffer instead of copying
+    the full 5+ MB RGB frame (bit-exact with full-frame PIL draw).
     """
-    out = img.copy() if img.mode == "RGB" else img.convert("RGB")
-    w, h = out.size
-    if w < 48 or h < 48:
-        return out
+    is_pil = isinstance(img, Image.Image)
+    if is_pil:
+        out_pil = img if (in_place and img.mode == "RGB") else (img.copy() if img.mode == "RGB" else img.convert("RGB"))
+        w, h = out_pil.size
+        if w < 48 or h < 48:
+            return out_pil
+        full_draw: Optional[ImageDraw.ImageDraw] = ImageDraw.Draw(out_pil, "RGBA")
+        out_arr: Optional[np.ndarray] = None
+    else:
+        src_arr = np.asarray(img, dtype=np.uint8)
+        h, w = src_arr.shape[:2]
+        if w < 48 or h < 48:
+            return src_arr if (in_place and src_arr.flags.writeable) else src_arr.copy()
+        full_draw = None
+        out_arr = src_arr if (in_place and src_arr.flags.writeable) else None
 
-    draw = ImageDraw.Draw(out, "RGBA")
     n_patches = rng.randint(1, 3)
     max_bw = min(55, max(16, w // 4))
     max_bh = min(35, max(13, h // 4))
@@ -2636,8 +2773,28 @@ def _apply_composer_scratchouts(
         y1 = y0 + bh
 
         # Strict quiet-zone check: never occlude real musical ink
-        if not _is_region_quiet(out, x0, y0, x1, y1, min_luma=0.95):
+        src_check: Union[Image.Image, np.ndarray] = out_pil if is_pil else (out_arr if out_arr is not None else src_arr)
+        if not _is_region_quiet(src_check, x0, y0, x1, y1, min_luma=0.95):
             continue
+
+        if is_pil:
+            assert full_draw is not None
+            draw = full_draw
+            ox, oy = 0, 0
+            roi_pil: Optional[Image.Image] = None
+            rx0 = ry0 = rx1 = ry1 = 0
+        else:
+            if out_arr is None:
+                out_arr = src_arr.copy()
+            pad_x = max(6, bw // 3 + 6)
+            pad_y = 6
+            rx0 = max(0, x0 - pad_x)
+            ry0 = max(0, y0 - pad_y)
+            rx1 = min(w, x1 + pad_x + 1)
+            ry1 = min(h, y1 + pad_y + 1)
+            roi_pil = Image.fromarray(out_arr[ry0:ry1, rx0:rx1], mode="RGB")
+            draw = ImageDraw.Draw(roi_pil, "RGBA")
+            ox, oy = rx0, ry0
 
         # 1. Phantom ink cluster: 1-3 tiny noteheads + stems + optional beam/scribble
         ink_phantom = _sample_ink(170, 230)
@@ -2649,11 +2806,11 @@ def _apply_composer_scratchouts(
             ny = rng.randint(y0 + max(3, bh // 3), max(y0 + max(3, bh // 3), y1 - 3))
             rx = rng.randint(2, 4)
             ry = rng.randint(2, 3)
-            draw.ellipse([nx - rx, ny - ry, nx + rx, ny + ry], fill=ink_phantom)
+            draw.ellipse([nx - rx - ox, ny - ry - oy, nx + rx - ox, ny + ry - oy], fill=ink_phantom)
             stem_x = min(x1 - 1, nx + rx)
             stem_y = max(y0 + 1, ny - rng.randint(max(6, bh // 2), max(7, bh - 2)))
-            draw.line([(stem_x, ny), (stem_x, stem_y)], fill=ink_phantom, width=rng.randint(1, 2))
-            stem_tops.append((stem_x, stem_y))
+            draw.line([(stem_x - ox, ny - oy), (stem_x - ox, stem_y - oy)], fill=ink_phantom, width=rng.randint(1, 2))
+            stem_tops.append((stem_x - ox, stem_y - oy))
         if len(stem_tops) >= 2:
             draw.line([stem_tops[0], stem_tops[-1]], fill=ink_phantom, width=2)
 
@@ -2666,7 +2823,10 @@ def _apply_composer_scratchouts(
                 cx = x0 + int(round(frac * bw))
                 dx = rng.randint(max(3, bw // 6), max(4, bw // 3))
                 draw.line(
-                    [(max(0, cx - dx), y1 + rng.randint(-2, 2)), (min(w - 1, cx + dx), y0 + rng.randint(-2, 2))],
+                    [
+                        (max(0, cx - dx) - ox, y1 + rng.randint(-2, 2) - oy),
+                        (min(w - 1, cx + dx) - ox, y0 + rng.randint(-2, 2) - oy),
+                    ],
                     fill=_sample_ink(190, 245),
                     width=rng.randint(1, 3),
                 )
@@ -2676,7 +2836,10 @@ def _apply_composer_scratchouts(
                 cx = x0 + int(round(frac * bw))
                 dx = rng.randint(max(3, bw // 6), max(4, bw // 3))
                 draw.line(
-                    [(max(0, cx - dx), y0 + rng.randint(-2, 2)), (min(w - 1, cx + dx), y1 + rng.randint(-2, 2))],
+                    [
+                        (max(0, cx - dx) - ox, y0 + rng.randint(-2, 2) - oy),
+                        (min(w - 1, cx + dx) - ox, y1 + rng.randint(-2, 2) - oy),
+                    ],
                     fill=_sample_ink(185, 240),
                     width=rng.randint(1, 2),
                 )
@@ -2686,12 +2849,15 @@ def _apply_composer_scratchouts(
             for k in range(n_pts):
                 px = x0 + int(round((k / max(1, n_pts - 1)) * bw)) + rng.randint(-2, 2)
                 py = (y0 + rng.randint(0, max(1, bh // 4))) if (k % 2 == 0) else (y1 - rng.randint(0, max(1, bh // 4)))
-                pts.append((max(0, min(w - 1, px)), max(0, min(h - 1, py))))
+                pts.append((max(0, min(w - 1, px)) - ox, max(0, min(h - 1, py)) - oy))
             draw.line(pts, fill=_sample_ink(200, 250), width=rng.randint(2, 3))
             # Reinforcing horizontal cancel slash
             ym = (y0 + y1) // 2
             draw.line(
-                [(max(0, x0 - 2), ym + rng.randint(-3, 3)), (min(w - 1, x1 + 2), ym + rng.randint(-3, 3))],
+                [
+                    (max(0, x0 - 2) - ox, ym + rng.randint(-3, 3) - oy),
+                    (min(w - 1, x1 + 2) - ox, ym + rng.randint(-3, 3) - oy),
+                ],
                 fill=_sample_ink(190, 245),
                 width=rng.randint(2, 3),
             )
@@ -2703,20 +2869,27 @@ def _apply_composer_scratchouts(
                 by0 = rng.randint(y0, max(y0, y1 - max(5, bh // 3)))
                 bx1 = min(x1, bx0 + rng.randint(max(6, bw // 3), max(7, int(bw * 0.75))))
                 by1 = min(y1, by0 + rng.randint(max(5, bh // 3), max(6, int(bh * 0.75))))
-                draw.ellipse([bx0, by0, bx1, by1], fill=_sample_ink(105, 175))
+                draw.ellipse([bx0 - ox, by0 - oy, bx1 - ox, by1 - oy], fill=_sample_ink(105, 175))
             for _ in range(rng.randint(3, 5)):
                 sx0 = rng.randint(x0, x1)
                 sy0 = rng.randint(y0, y1)
                 sx1 = rng.randint(x0, x1)
                 sy1 = rng.randint(y0, y1)
-                draw.line([(sx0, sy0), (sx1, sy1)], fill=_sample_ink(200, 250), width=rng.randint(2, 4))
+                draw.line([(sx0 - ox, sy0 - oy), (sx1 - ox, sy1 - oy)], fill=_sample_ink(200, 250), width=rng.randint(2, 4))
 
-    return out
+        if roi_pil is not None and out_arr is not None:
+            out_arr[ry0:ry1, rx0:rx1] = np.asarray(roi_pil, dtype=np.uint8)
+
+    if is_pil:
+        return out_pil
+    return out_arr if out_arr is not None else (src_arr if (in_place and src_arr.flags.writeable) else src_arr.copy())
 
 
 def _apply_performer_pencil_markup(
     img: Image.Image,
     rng: Any,
+    *,
+    in_place: bool = False,
 ) -> Image.Image:
     """Simulate realistic musicians' pencil & translucent highlighter markings on printed scores.
 
@@ -2724,7 +2897,7 @@ def _apply_performer_pencil_markup(
     (``V`` / ``Π``) / breath commas, and/or 1-2 translucent highlighter bands while keeping
     underlying printed notation 100% legible.
     """
-    out = img.copy() if img.mode == "RGB" else img.convert("RGB")
+    out = img if (in_place and img.mode == "RGB") else (img.copy() if img.mode == "RGB" else img.convert("RGB"))
     w, h = out.size
     if w < 48 or h < 48:
         return out
@@ -2855,9 +3028,11 @@ def _apply_archival_verse_block(
     img: Image.Image,
     rng: Any,
     ink_rgb_u8: Tuple[int, int, int],
+    *,
+    in_place: bool = False,
 ) -> Image.Image:
     """Draw a fast handwritten-style verse/prose cursive squiggle block in bottom/top margin."""
-    out = img.copy() if img.mode == "RGB" else img.convert("RGB")
+    out = img if (in_place and img.mode == "RGB") else (img.copy() if img.mode == "RGB" else img.convert("RGB"))
     w, h = out.size
     if w < 64 or h < 64:
         return out
@@ -2908,9 +3083,11 @@ def _apply_archival_watermark_stain(
     img: Image.Image,
     rng: Any,
     ink_rgb_u8: Tuple[int, int, int],
+    *,
+    in_place: bool = False,
 ) -> Image.Image:
     """Draw a faint semi-transparent archival watermark or corner botanical/ink-stain blob."""
-    out = img.copy() if img.mode == "RGB" else img.convert("RGB")
+    out = img if (in_place and img.mode == "RGB") else (img.copy() if img.mode == "RGB" else img.convert("RGB"))
     w, h = out.size
     if w < 64 or h < 64:
         return out
@@ -3459,12 +3636,18 @@ class RismStylePool:
             sel_rng = random.Random(self.seed)
             paths = sel_rng.sample(paths, self.max_cached)
 
-        loaded: List[np.ndarray] = []
-        stats_list: List[Tuple[np.ndarray, np.ndarray]] = []
-        rfft_list: List[Tuple[torch.Tensor, torch.Tensor, int, int, int]] = []
         sz = self.ref_size
         max_b = max(1, min(64, sz // 2 - 1))
-        for p in paths:
+
+        def _load_one_ref(
+            p: Path,
+        ) -> Optional[
+            Tuple[
+                np.ndarray,
+                Tuple[np.ndarray, np.ndarray],
+                Tuple[torch.Tensor, torch.Tensor, int, int, int],
+            ]
+        ]:
             try:
                 with Image.open(p) as raw:
                     arr = _load_and_resize_rgb_array(p, sz, sz, raw)
@@ -3487,11 +3670,25 @@ class RismStylePool:
                 fft_sty = torch.fft.rfft2(sty_t, dim=(-2, -1))
                 pos_amp = torch.abs(fft_sty[:, : max_b + 1, : max_b + 1]).contiguous()
                 neg_amp = torch.abs(fft_sty[:, sh - max_b :, : max_b + 1]).contiguous()
-                loaded.append(arr)
-                stats_list.append((t_mean, t_std))
-                rfft_list.append((pos_amp, neg_amp, max_b, sh, sw))
+                return arr, (t_mean, t_std), (pos_amp, neg_amp, max_b, sh, sw)
             except Exception:
-                continue
+                return None
+
+        n_workers = min(8, max(1, os.cpu_count() or 4), len(paths))
+        if n_workers > 1 and len(paths) >= 4:
+            with ThreadPoolExecutor(max_workers=n_workers, thread_name_prefix="rism_pool") as ex:
+                results = list(ex.map(_load_one_ref, paths))
+        else:
+            results = [_load_one_ref(p) for p in paths]
+
+        loaded: List[np.ndarray] = []
+        stats_list: List[Tuple[np.ndarray, np.ndarray]] = []
+        rfft_list: List[Tuple[torch.Tensor, torch.Tensor, int, int, int]] = []
+        for item in results:
+            if item is not None:
+                loaded.append(item[0])
+                stats_list.append(item[1])
+                rfft_list.append(item[2])
         self._refs = tuple(loaded)
         self._stats = tuple(stats_list)
         self._rfft_amps = tuple(rfft_list)
@@ -3902,7 +4099,7 @@ def apply_online_augment(
     if do_archival:
         # Historical Manuscript / Archival Mode (continues into geometry, desk border & lighting below!)
         if (not is_strip) and r.random() < 0.10 and orig_w >= 128 and orig_h >= 256:
-            out = _apply_system1_left_indent(_as_pil(out), r)
+            out = _apply_system1_left_indent(out, r, in_place=(out is not img))
 
         # Sample warm parchment/amber paper RGB ~(195..245, 165..232, 115..210) with R > G > B
         pr = r.uniform(195.0, 245.0)
@@ -4004,19 +4201,21 @@ def apply_online_augment(
 
         # Composer/copyist scratch-outs on archival pages (p=0.22 HW, p=0.06 printed)
         if r.random() < (0.22 if is_hw else 0.06) * extreme_scale:
-            out = _apply_composer_scratchouts(_as_pil(out), r, is_hw=True)
+            out = _apply_composer_scratchouts(out, r, is_hw=True, in_place=(out is not img))
 
         # Handwritten-style verse/prose text block in bottom/top margin quiet area (p=0.20, disabled on strips)
         if (not is_strip) and r.random() < 0.20 * clutter_scale and orig_w >= 64 and orig_h >= 64:
-            out = _apply_archival_verse_block(_as_pil(out), r, ink_rgb_u8)
+            pil_out = _as_pil(out)
+            out = _apply_archival_verse_block(pil_out, r, ink_rgb_u8, in_place=(pil_out is not img))
 
         # Faint semi-transparent watermark or corner botanical/ink-stain blob (p=0.15)
         if r.random() < 0.15 * clutter_scale and orig_w >= 64 and orig_h >= 64:
-            out = _apply_archival_watermark_stain(_as_pil(out), r, ink_rgb_u8)
+            pil_out = _as_pil(out)
+            out = _apply_archival_watermark_stain(pil_out, r, ink_rgb_u8, in_place=(pil_out is not img))
 
         # Corner opaque sticky-note / archival label occlusion (p=0.12, disabled on strips)
         if (not is_strip) and r.random() < 0.12 * extreme_scale and orig_w >= 64 and orig_h >= 64:
-            out = _apply_corner_sticky_note(_as_pil(out), r)
+            out = _apply_corner_sticky_note(out, r, in_place=(out is not img))
 
         if r.random() < 0.25 * clutter_scale and orig_w >= 48 and orig_h >= 48:
             has_dark_border = True
@@ -4028,13 +4227,14 @@ def apply_online_augment(
     else:
         # Pre-warp paper-surface manual corrections, HW layout/sticky-note, & performer markup
         if is_hw and (not is_strip) and r.random() < 0.10 and orig_w >= 128 and orig_h >= 256:
-            out = _apply_system1_left_indent(_as_pil(out), r)
+            out = _apply_system1_left_indent(out, r, in_place=(out is not img))
         if r.random() < (0.22 if is_hw else 0.06) * extreme_scale:
-            out = _apply_composer_scratchouts(_as_pil(out), r, is_hw=is_hw)
+            out = _apply_composer_scratchouts(out, r, is_hw=is_hw, in_place=(out is not img))
         if is_hw and (not is_strip) and r.random() < 0.12 * extreme_scale and orig_w >= 64 and orig_h >= 64:
-            out = _apply_corner_sticky_note(_as_pil(out), r)
+            out = _apply_corner_sticky_note(out, r, in_place=(out is not img))
         if not is_hw and r.random() < 0.18 * clutter_scale:
-            out = _apply_performer_pencil_markup(_as_pil(out), r)
+            pil_out = _as_pil(out)
+            out = _apply_performer_pencil_markup(pil_out, r, in_place=(pil_out is not img))
         if _cv2 is not None and isinstance(out, Image.Image):
             out = np.asarray(out, dtype=np.uint8)
 
@@ -4231,7 +4431,9 @@ def apply_online_augment(
         if _cv2 is not None:
             arr_u8 = _as_arr(out)
             h, w = arr_u8.shape[:2]
-            if illum_roll < 0.72 or do_bright:
+            can_inplace = (out is not img) and arr_u8.flags.writeable
+            do_illum_e1 = illum_roll < 0.72
+            if do_illum_e1:
                 mw, mh = 64, 64
                 xs = np.linspace(-0.5, 0.5, mw, dtype=np.float32).reshape(1, mw, 1)
                 ys = np.linspace(-0.5, 0.5, mh, dtype=np.float32).reshape(mh, 1, 1)
@@ -4249,7 +4451,7 @@ def apply_online_augment(
                     vig = r.uniform(0.0, 0.35)
                     r2 = (xs * xs + ys * ys) * 2.0
                     illum_small = np.clip(1.0 + gx * xs + gy * ys - vig * r2, 0.40, 1.15) * tint * np.float32(bright_fac)
-                elif illum_roll < 0.72:
+                else:
                     tint = (
                         np.ones((1, 1, 3), dtype=np.float32)
                         if do_archival
@@ -4261,16 +4463,37 @@ def apply_online_augment(
                     gx = r.uniform(-0.20, 0.20)
                     gy = r.uniform(-0.20, 0.20)
                     illum_small = np.clip(1.0 + gx * xs + gy * ys, 0.72, 1.15) * tint * np.float32(bright_fac)
-                else:
-                    illum_small = np.full((mh, mw, 3), bright_fac, dtype=np.float32)
                 # Map gain in [0, 2.0) to uint8 via scale=1/128.0 so gain > 1.0 works with zero float32 full-res alloc
                 mult_small = np.clip(np.round(illum_small * 128.0), 0.0, 255.0).astype(np.uint8)
                 mult_full = _cv2.resize(mult_small, (w, h), interpolation=_cv2.INTER_LINEAR)
-                arr_u8 = _cv2.multiply(arr_u8, mult_full, scale=1.0 / 128.0)
-            if do_contrast:
-                vals = np.arange(256, dtype=np.float32)
-                lut = np.clip(vals * np.float32(c_fac) + np.float32(127.5 * (1.0 - c_fac)), 0.0, 255.0).astype(np.uint8)
-                arr_u8 = _cv2.LUT(arr_u8, lut)
+                if can_inplace:
+                    _cv2.multiply(arr_u8, mult_full, dst=arr_u8, scale=1.0 / 128.0)
+                else:
+                    arr_u8 = _cv2.multiply(arr_u8, mult_full, scale=1.0 / 128.0)
+                    can_inplace = True
+                if do_contrast:
+                    vals = np.arange(256, dtype=np.float32)
+                    lut = np.clip(vals * np.float32(c_fac) + np.float32(127.5 * (1.0 - c_fac)), 0.0, 255.0).astype(np.uint8)
+                    _cv2.LUT(arr_u8, lut, dst=arr_u8)
+            else:
+                # Uniform brightness and/or contrast -> single fused 256-entry LUT (bit-exact with cv2.multiply + cv2.LUT)
+                lut: Optional[np.ndarray] = None
+                if do_bright:
+                    m_u8 = int(np.clip(np.round(bright_fac * 128.0), 0.0, 255.0))
+                    lut = _cv2.multiply(
+                        np.arange(256, dtype=np.uint8).reshape(1, 256),
+                        np.full((1, 256), m_u8, dtype=np.uint8),
+                        scale=1.0 / 128.0,
+                    ).reshape(256)
+                if do_contrast:
+                    vals = np.arange(256, dtype=np.float32)
+                    c_lut = np.clip(vals * np.float32(c_fac) + np.float32(127.5 * (1.0 - c_fac)), 0.0, 255.0).astype(np.uint8)
+                    lut = c_lut[lut] if lut is not None else c_lut
+                if lut is not None:
+                    if can_inplace:
+                        _cv2.LUT(arr_u8, lut, dst=arr_u8)
+                    else:
+                        arr_u8 = _cv2.LUT(arr_u8, lut)
             out = arr_u8
         else:
             arr = np.array(_as_pil(out), dtype=np.float32)
@@ -4347,22 +4570,12 @@ def apply_online_augment(
         jpeg_q_lo = 35 if sev is None else int(round(72 - 37 * sev))
         out = _fast_jpeg_roundtrip(out, r.randint(jpeg_q_lo, 88))
 
-    # F3. Additive Gaussian sensor noise (fast tiled uint8 cv2.add/subtract ~3 ms vs 29 ms float32)
+    # F3. Additive Gaussian sensor noise (tile-in-place uint8 cv2.add/subtract, bit-exact)
     if r.random() < 0.45:
         sigma = r.uniform(2.5, 9.0)
         np_rng = np.random.default_rng(r.randint(0, 2**31 - 1))
         if _cv2 is not None:
-            arr_u8 = _as_arr(out)
-            h, w = arr_u8.shape[:2]
-            th, tw = min(256, h), min(256, w)
-            tile = np_rng.standard_normal((th, tw), dtype=np.float32) * np.float32(sigma)
-            pos = np.clip(tile, 0.0, 255.0).astype(np.uint8)
-            neg = np.clip(-tile, 0.0, 255.0).astype(np.uint8)
-            ny = (h + th - 1) // th
-            nx = (w + tw - 1) // tw
-            pos_f = _cv2.cvtColor(_cv2.repeat(pos, ny, nx)[:h, :w], _cv2.COLOR_GRAY2RGB)
-            neg_f = _cv2.cvtColor(_cv2.repeat(neg, ny, nx)[:h, :w], _cv2.COLOR_GRAY2RGB)
-            out = _cv2.subtract(_cv2.add(arr_u8, pos_f), neg_f)
+            out = _apply_tiled_u8_noise_cv2(_as_arr(out), np_rng, sigma, in_place=(out is not img))
         else:
             arr = np.array(_as_pil(out), dtype=np.float32)
             noise = np_rng.standard_normal((arr.shape[0], arr.shape[1], 1), dtype=np.float32) * np.float32(sigma)
@@ -4371,6 +4584,32 @@ def apply_online_augment(
             out = Image.fromarray(arr.astype(np.uint8), mode="RGB")
 
     return _as_pil(out) if is_pil else _as_arr(out)
+
+
+def _apply_tiled_u8_noise_cv2(
+    arr_u8: np.ndarray,
+    np_rng: Any,
+    sigma: float,
+    *,
+    in_place: bool = False,
+) -> np.ndarray:
+    """Apply 256x256 tiled Gaussian sensor noise via tile-in-place cv2.add/subtract (bit-exact)."""
+    dst = arr_u8 if (in_place and arr_u8.flags.writeable) else arr_u8.copy()
+    h, w = dst.shape[:2]
+    th, tw = min(256, h), min(256, w)
+    tile = np_rng.standard_normal((th, tw), dtype=np.float32) * np.float32(sigma)
+    pos_rgb = _cv2.cvtColor(np.clip(tile, 0.0, 255.0).astype(np.uint8), _cv2.COLOR_GRAY2RGB)
+    neg_rgb = _cv2.cvtColor(np.clip(-tile, 0.0, 255.0).astype(np.uint8), _cv2.COLOR_GRAY2RGB)
+    for y0 in range(0, h, th):
+        y1 = min(h, y0 + th)
+        ph = y1 - y0
+        for x0 in range(0, w, tw):
+            x1 = min(w, x0 + tw)
+            pw = x1 - x0
+            roi = dst[y0:y1, x0:x1]
+            _cv2.add(roi, pos_rgb[:ph, :pw], dst=roi)
+            _cv2.subtract(roi, neg_rgb[:ph, :pw], dst=roi)
+    return dst
 
 
 _REAL_HW_PHOTO_AUG_DOMAINS = frozenset(
@@ -4558,35 +4797,57 @@ def _apply_clean_phone_photo_augment(
         if _cv2 is not None:
             arr_u8 = _as_arr(out)
             h, w = arr_u8.shape[:2]
-            if do_illum or do_bright:
+            can_inplace = (out is not img) and arr_u8.flags.writeable
+            if do_illum:
                 mw, mh = 64, 64
-                if do_illum:
-                    xs = np.linspace(-0.5, 0.5, mw, dtype=np.float32).reshape(1, mw, 1)
-                    ys = np.linspace(-0.5, 0.5, mh, dtype=np.float32).reshape(mh, 1, 1)
-                    tint = np.array(
-                        [r.uniform(0.94, 1.04), r.uniform(0.92, 1.02), r.uniform(0.84, 1.02)],
-                        dtype=np.float32,
-                    ).reshape(1, 1, 3)
-                    gx = r.uniform(-0.38, 0.38)
-                    gy = r.uniform(-0.38, 0.38)
-                    vig = r.uniform(0.05, 0.32)
-                    r2 = (xs * xs + ys * ys) * 2.0
-                    illum_small = (
-                        np.clip(1.0 + gx * xs + gy * ys - vig * r2, 0.45, 1.15)
-                        * tint
-                        * np.float32(bright_fac)
-                    )
-                else:
-                    illum_small = np.full((mh, mw, 3), bright_fac, dtype=np.float32)
+                xs = np.linspace(-0.5, 0.5, mw, dtype=np.float32).reshape(1, mw, 1)
+                ys = np.linspace(-0.5, 0.5, mh, dtype=np.float32).reshape(mh, 1, 1)
+                tint = np.array(
+                    [r.uniform(0.94, 1.04), r.uniform(0.92, 1.02), r.uniform(0.84, 1.02)],
+                    dtype=np.float32,
+                ).reshape(1, 1, 3)
+                gx = r.uniform(-0.38, 0.38)
+                gy = r.uniform(-0.38, 0.38)
+                vig = r.uniform(0.05, 0.32)
+                r2 = (xs * xs + ys * ys) * 2.0
+                illum_small = (
+                    np.clip(1.0 + gx * xs + gy * ys - vig * r2, 0.45, 1.15)
+                    * tint
+                    * np.float32(bright_fac)
+                )
                 mult_small = np.clip(np.round(illum_small * 128.0), 0.0, 255.0).astype(np.uint8)
                 mult_full = _cv2.resize(mult_small, (w, h), interpolation=_cv2.INTER_LINEAR)
-                arr_u8 = _cv2.multiply(arr_u8, mult_full, scale=1.0 / 128.0)
-            if do_contrast:
-                vals = np.arange(256, dtype=np.float32)
-                lut = np.clip(
-                    vals * np.float32(c_fac) + np.float32(127.5 * (1.0 - c_fac)), 0.0, 255.0
-                ).astype(np.uint8)
-                arr_u8 = _cv2.LUT(arr_u8, lut)
+                if can_inplace:
+                    _cv2.multiply(arr_u8, mult_full, dst=arr_u8, scale=1.0 / 128.0)
+                else:
+                    arr_u8 = _cv2.multiply(arr_u8, mult_full, scale=1.0 / 128.0)
+                    can_inplace = True
+                if do_contrast:
+                    vals = np.arange(256, dtype=np.float32)
+                    lut = np.clip(
+                        vals * np.float32(c_fac) + np.float32(127.5 * (1.0 - c_fac)), 0.0, 255.0
+                    ).astype(np.uint8)
+                    _cv2.LUT(arr_u8, lut, dst=arr_u8)
+            else:
+                lut: Optional[np.ndarray] = None
+                if do_bright:
+                    m_u8 = int(np.clip(np.round(bright_fac * 128.0), 0.0, 255.0))
+                    lut = _cv2.multiply(
+                        np.arange(256, dtype=np.uint8).reshape(1, 256),
+                        np.full((1, 256), m_u8, dtype=np.uint8),
+                        scale=1.0 / 128.0,
+                    ).reshape(256)
+                if do_contrast:
+                    vals = np.arange(256, dtype=np.float32)
+                    c_lut = np.clip(
+                        vals * np.float32(c_fac) + np.float32(127.5 * (1.0 - c_fac)), 0.0, 255.0
+                    ).astype(np.uint8)
+                    lut = c_lut[lut] if lut is not None else c_lut
+                if lut is not None:
+                    if can_inplace:
+                        _cv2.LUT(arr_u8, lut, dst=arr_u8)
+                    else:
+                        arr_u8 = _cv2.LUT(arr_u8, lut)
             out = arr_u8
         else:
             arr_f = np.array(_as_pil(out), dtype=np.float32)
@@ -4632,17 +4893,7 @@ def _apply_clean_phone_photo_augment(
         sigma = r.uniform(float(noise_sigma_range[0]), float(noise_sigma_range[1]))
         np_rng = np.random.default_rng(r.randint(0, 2**31 - 1))
         if _cv2 is not None:
-            arr_u8 = _as_arr(out)
-            h, w = arr_u8.shape[:2]
-            th, tw = min(256, h), min(256, w)
-            tile = np_rng.standard_normal((th, tw), dtype=np.float32) * np.float32(sigma)
-            pos = np.clip(tile, 0.0, 255.0).astype(np.uint8)
-            neg = np.clip(-tile, 0.0, 255.0).astype(np.uint8)
-            ny = (h + th - 1) // th
-            nx = (w + tw - 1) // tw
-            pos_f = _cv2.cvtColor(_cv2.repeat(pos, ny, nx)[:h, :w], _cv2.COLOR_GRAY2RGB)
-            neg_f = _cv2.cvtColor(_cv2.repeat(neg, ny, nx)[:h, :w], _cv2.COLOR_GRAY2RGB)
-            out = _cv2.subtract(_cv2.add(arr_u8, pos_f), neg_f)
+            out = _apply_tiled_u8_noise_cv2(_as_arr(out), np_rng, sigma, in_place=(out is not img))
         else:
             arr_n = np.array(_as_pil(out), dtype=np.float32)
             noise = np_rng.standard_normal((arr_n.shape[0], arr_n.shape[1], 1), dtype=np.float32) * np.float32(sigma)
@@ -4778,11 +5029,12 @@ def _load_and_resize_rgb_array(
     target_h: int,
     raw: Image.Image,
 ) -> np.ndarray:
-    """Fast JPEG draft + RGB decode + OpenCV INTER_AREA/INTER_LINEAR resize to uint8 (H, W, 3)."""
+    """Fast JPEG draft + RGB/L decode + iterative 2x INTER_AREA + final resize to uint8 (H, W, 3)."""
     if raw.format == "JPEG":
         raw.draft("RGB", (target_w, target_h))
     if _cv2 is not None:
-        if raw.mode == "RGB":
+        is_gray = raw.mode == "L"
+        if is_gray or raw.mode == "RGB":
             arr = np.asarray(raw, dtype=np.uint8)
         elif raw.mode == "RGBA":
             arr = _cv2.cvtColor(np.asarray(raw, dtype=np.uint8), _cv2.COLOR_RGBA2RGB)
@@ -4790,14 +5042,24 @@ def _load_and_resize_rgb_array(
             arr = np.asarray(raw.convert("RGB"), dtype=np.uint8)
         h, w = arr.shape[:2]
         if (w, h) != (target_w, target_h):
-            # Use INTER_AREA for strong downscales (<0.75x) to prevent staff-line aliasing;
-            # use INTER_LINEAR for mild downscales (>=0.75x) or upscales (~5.7x faster than non-integer INTER_AREA).
-            interp = (
-                _cv2.INTER_AREA
-                if (target_w * 4 < w * 3 or target_h * 4 < h * 3)
-                else _cv2.INTER_LINEAR
-            )
-            arr = _cv2.resize(arr, (target_w, target_h), interpolation=interp)
+            # Iterative exact 2x integer INTER_AREA decimation for high-res (>=2x) inputs:
+            # uses OpenCV's fast SIMD box-filter path while preserving anti-aliased staff lines.
+            if target_w > 0 and target_h > 0:
+                while w >= 2 * target_w and h >= 2 * target_h:
+                    w //= 2
+                    h //= 2
+                    arr = _cv2.resize(arr, (w, h), interpolation=_cv2.INTER_AREA)
+            if (w, h) != (target_w, target_h):
+                # Use INTER_AREA for strong remaining downscales (<0.75x) to prevent staff-line aliasing;
+                # use INTER_LINEAR for mild downscales (>=0.75x) or upscales (~5.7x faster than non-integer INTER_AREA).
+                interp = (
+                    _cv2.INTER_AREA
+                    if (target_w * 4 < w * 3 or target_h * 4 < h * 3)
+                    else _cv2.INTER_LINEAR
+                )
+                arr = _cv2.resize(arr, (target_w, target_h), interpolation=interp)
+        if is_gray:
+            arr = _cv2.cvtColor(arr, _cv2.COLOR_GRAY2RGB)
         elif not arr.flags.writeable:
             arr = arr.copy()
         return arr
@@ -4829,6 +5091,12 @@ def _load_and_resize_strip_array(
 
 
 def _hwc_u8_to_chw_tensor(arr: np.ndarray, return_uint8: bool) -> torch.Tensor:
+    if return_uint8 and _cv2 is not None and arr.ndim == 3 and arr.shape[2] == 3 and arr.dtype == np.uint8:
+        h, w, _ = arr.shape
+        out = torch.empty((3, h, w), dtype=torch.uint8)
+        out_np = out.numpy()
+        _cv2.split(np.ascontiguousarray(arr), (out_np[0], out_np[1], out_np[2]))
+        return out
     t = torch.from_numpy(np.ascontiguousarray(arr)).permute(2, 0, 1)
     if return_uint8:
         return t.contiguous()
@@ -5205,23 +5473,38 @@ def make_sample_id(img_path: Union[str, Path]) -> str:
     return f"{p.stem}_{h8}"
 
 
-def _sample_weighted_fullpage_dim(base_dim: int, rng: Optional[random.Random] = None) -> int:
+def _sample_weighted_fullpage_dim(
+    base_dim: int,
+    rng: Optional[random.Random] = None,
+    fixed_hw_buckets: bool = False,
+) -> int:
     """Weighted realistic multi-scale max_dim (multiple of 16):
     20% (1024..1152px), 30% (1280..1408px), 50% (1536px), capped by base_dim.
+    When ``fixed_hw_buckets=True``, drops 1088/1344 so sampled max_dims match
+    canonical ``FIXED_HW_BUCKETS`` long sides (1024, 1152, 1280, 1408, 1536).
     """
     r = rng if rng is not None else random
     u = r.random()
-    if u < 0.20:
-        choices = (1024, 1088, 1152)
-    elif u < 0.50:
-        choices = (1280, 1344, 1408)
+    if fixed_hw_buckets:
+        if u < 0.20:
+            choices: Tuple[int, ...] = (1024, 1152)
+        elif u < 0.50:
+            choices = (1280, 1408)
+        else:
+            choices = (1536,)
+        all_choices: Tuple[int, ...] = (1024, 1152, 1280, 1408, 1536)
     else:
-        choices = (1536,)
+        if u < 0.20:
+            choices = (1024, 1088, 1152)
+        elif u < 0.50:
+            choices = (1280, 1344, 1408)
+        else:
+            choices = (1536,)
+        all_choices = (1024, 1088, 1152, 1280, 1344, 1408, 1536)
     hi = max(16, int(base_dim))
     valid = [c for c in choices if c <= hi]
     if valid:
         return int(r.choice(valid))
-    all_choices = (1024, 1088, 1152, 1280, 1344, 1408, 1536)
     valid_all = [c for c in all_choices if c <= hi]
     if valid_all:
         return int(valid_all[-1]) if u >= 0.50 else int(r.choice(valid_all))
@@ -5749,17 +6032,40 @@ class StratifiedFullPageSampler:
         return out
 
 
+_CANONICAL_PORTRAIT_ASPECT_THRESHOLDS: Tuple[float, ...] = (0.65, 0.74, 0.79)
+_CANONICAL_LANDSCAPE_ASPECT_THRESHOLDS: Tuple[float, ...] = (1.0 / 0.79, 1.0 / 0.74, 1.0 / 0.65)
+
+
+def _canonical_aspect_bin(aspect: float, is_land: bool) -> int:
+    """Map ``(aspect=W/H, is_land)`` to a canonical aspect bin matching ``FIXED_HW_BUCKETS``."""
+    if not is_land:
+        for b, thr in enumerate(_CANONICAL_PORTRAIT_ASPECT_THRESHOLDS):
+            if aspect <= thr:
+                return b
+        return len(_CANONICAL_PORTRAIT_ASPECT_THRESHOLDS)
+    offset = len(_CANONICAL_PORTRAIT_ASPECT_THRESHOLDS) + 1
+    for b, thr in enumerate(_CANONICAL_LANDSCAPE_ASPECT_THRESHOLDS):
+        if aspect < thr:
+            return offset + b
+    return offset + len(_CANONICAL_LANDSCAPE_ASPECT_THRESHOLDS)
+
+
 def build_aspect_len_buckets(
     pairs: Sequence[Tuple[Any, ...]],
     batch_size: int,
 ) -> Tuple[List[int], List[int], int]:
-    """Compute 2D ``(aspect_bucket_id, bekern_bytes, n_buckets)`` metadata for full-page pairs."""
+    """Compute 2D ``(aspect_bucket_id, bekern_bytes, n_buckets)`` metadata for full-page pairs.
+
+    Probes image headers and bekern byte sizes in parallel (preserving exact deterministic
+    ``0..n-1`` order via ``ThreadPoolExecutor.map``) and assigns samples to canonical
+    aspect bins aligned with ``FIXED_HW_BUCKETS`` (narrow / A4 / US-Letter / wide for both
+    portrait and landscape), compacted to contiguous bucket IDs.
+    """
     n_samples = len(pairs)
-    sample_bucket_id: List[int] = [0] * n_samples
-    sample_bytes: List[int] = [0] * n_samples
-    portrait_items: List[Tuple[float, int]] = []
-    landscape_items: List[Tuple[float, int]] = []
-    for i, entry in enumerate(pairs):
+    if n_samples == 0:
+        return [], [], 1
+
+    def _probe_one(entry: Tuple[Any, ...]) -> Tuple[int, int]:
         sz = _fast_image_size(entry[0])
         if sz is not None and sz[1] > 0:
             w_i, h_i = sz
@@ -5768,27 +6074,23 @@ def build_aspect_len_buckets(
         else:
             aspect = 0.75
             is_land = False
-        sample_bytes[i] = _fast_bekern_bytes(entry[1])
-        if is_land:
-            landscape_items.append((aspect, i))
-        else:
-            portrait_items.append((aspect, i))
+        raw_bin = _canonical_aspect_bin(aspect, is_land)
+        b_sz = _fast_bekern_bytes(entry[1])
+        return raw_bin, b_sz
 
-    next_bid = 0
-    bs = max(1, int(batch_size))
-    for group in (portrait_items, landscape_items):
-        if not group:
-            continue
-        group.sort(key=lambda t: t[0])
-        n_g = len(group)
-        n_q = min(4, max(1, n_g // bs))
-        for q in range(n_q):
-            lo = (q * n_g) // n_q
-            hi = ((q + 1) * n_g) // n_q
-            for _, sample_idx in group[lo:hi]:
-                sample_bucket_id[sample_idx] = next_bid
-            next_bid += 1
-    return sample_bucket_id, sample_bytes, max(1, next_bid)
+    n_workers = min(16, max(1, os.cpu_count() or 4), n_samples)
+    if n_workers > 1 and n_samples >= 32:
+        with ThreadPoolExecutor(max_workers=n_workers, thread_name_prefix="aspect_probe") as ex:
+            probed = list(ex.map(_probe_one, pairs))
+    else:
+        probed = [_probe_one(entry) for entry in pairs]
+
+    raw_bins = [r_bin for r_bin, _ in probed]
+    sample_bytes = [b_sz for _, b_sz in probed]
+    unique_bins = sorted(set(raw_bins))
+    bin_remap = {rb: cid for cid, rb in enumerate(unique_bins)}
+    sample_bucket_id = [bin_remap[rb] for rb in raw_bins]
+    return sample_bucket_id, sample_bytes, max(1, len(unique_bins))
 
 
 def _normalize_aspect_len_buckets(
@@ -5891,9 +6193,21 @@ def build_2d_batches_with_neg_guard(
                 batches.append(combined[j : j + bs])
             continue
 
-        # Distribute k_neg zero-byte rows at <= 1 per batch across n_b batches.
+        # Distribute k_neg zero-byte rows at <= 1 per batch across n_b batches,
+        # placing them on the lowest-sample_bytes positive slots to minimize decoder padding.
         n_b = max(k_neg, (len(sorted_pos) + k_neg + bs - 1) // bs)
-        neg_slots = set((j * n_b) // k_neg for j in range(k_neg))
+        if sorted_pos:
+            n_pos = len(sorted_pos)
+            slot_scores: List[Tuple[int, int]] = []
+            for s in range(n_b):
+                lo = (s * n_pos) // n_b
+                hi = max(lo + 1, ((s + 1) * n_pos) // n_b)
+                s_max_b = max(sample_bytes[sorted_pos[p]] for p in range(lo, min(hi, n_pos)))
+                slot_scores.append((s_max_b, s))
+            slot_scores.sort()
+            neg_slots = set(s for _, s in slot_scores[:k_neg])
+        else:
+            neg_slots = set(range(k_neg))
         pos_budgets = [(bs - 1) if (slot in neg_slots) else bs for slot in range(n_b)]
         excess = sum(pos_budgets) - len(sorted_pos)
         for slot in range(n_b - 1, -1, -1):
@@ -5928,14 +6242,14 @@ def build_2d_batches_with_neg_guard(
 
 
 def _dl_worker_init_fn(worker_id: int, base_seed: int = 42) -> None:
-    """Per-worker DataLoader init: cap OpenMP/OpenCV threads to 1 and set deterministic RNG seeds."""
+    """Per-worker DataLoader init: cap OpenMP to 1, disable OpenCV thread pool (0), and set RNG seeds."""
     try:
         torch.set_num_threads(1)
     except Exception:
         pass
     if _cv2 is not None:
         try:
-            _cv2.setNumThreads(1)
+            _cv2.setNumThreads(0)
         except Exception:
             pass
     w_seed = (int(base_seed) + int(worker_id)) % (2**32)
@@ -5965,11 +6279,13 @@ class MultiScaleBatchSampler:
         stratified_sampler: Optional[StratifiedFullPageSampler] = None,
         aspect_len_buckets: Optional[Any] = None,
         length_window: Optional[int] = None,
+        fixed_hw_buckets: bool = False,
     ) -> None:
         self.num_samples = int(num_samples)
         self.batch_size = max(1, int(batch_size))
         self.base_dim = int(base_dim)
         self.shuffle = bool(shuffle)
+        self.fixed_hw_buckets = bool(fixed_hw_buckets)
         self._rng = random.Random(seed) if seed is not None else None
         self.stratified_sampler = stratified_sampler
         eff_window = (
@@ -6014,12 +6330,16 @@ class MultiScaleBatchSampler:
                 rng=r,
             )
             for batch_idx in batches:
-                batch_dim = _sample_weighted_fullpage_dim(self.base_dim, rng=self._rng)
+                batch_dim = _sample_weighted_fullpage_dim(
+                    self.base_dim, rng=self._rng, fixed_hw_buckets=self.fixed_hw_buckets
+                )
                 yield [(idx, batch_dim) for idx in batch_idx]
         else:
             for i in range(0, len(indices), self.batch_size):
                 batch_idx = indices[i : i + self.batch_size]
-                batch_dim = _sample_weighted_fullpage_dim(self.base_dim, rng=self._rng)
+                batch_dim = _sample_weighted_fullpage_dim(
+                    self.base_dim, rng=self._rng, fixed_hw_buckets=self.fixed_hw_buckets
+                )
                 yield [(idx, batch_dim) for idx in batch_idx]
 
 
@@ -6027,32 +6347,51 @@ FIXED_HW_BUCKETS: Tuple[Tuple[int, int], ...] = (
     # Portrait (H >= W)
     (896, 640),
     (1024, 768),
+    (1024, 832),
     (1152, 832),
+    (1152, 896),
     (1280, 960),
+    (1280, 1024),
     (1408, 1024),
     (1408, 1152),
     (1536, 896),
+    (1536, 1088),
     (1536, 1152),
     (1536, 1280),
     # Landscape (W > H)
     (640, 896),
     (768, 1024),
+    (832, 1024),
     (832, 1152),
+    (896, 1152),
     (960, 1280),
+    (1024, 1280),
     (1024, 1408),
     (1152, 1408),
     (896, 1536),
+    (1088, 1536),
     (1152, 1536),
     (1280, 1536),
 )
 
+FIXED_STRIP_W_BUCKETS: Tuple[int, ...] = (512, 768, 1024, 1280, 1536, 2048)
+
 
 def _snap_to_fixed_hw_bucket(h: int, w: int) -> Tuple[int, int]:
-    """Snap ``(h, w)`` up to the smallest enclosing canonical ``FIXED_HW_BUCKETS`` entry.
+    """Snap ``(h, w)`` up to the smallest enclosing canonical bucket.
 
-    Never crops: if ``(h, w)`` exceeds every canonical bucket, falls back to
-    multiple-of-64 ceiling padding.
+    For strip batches (``h <= 256``), preserves mult-16 height and snaps width to
+    ``FIXED_STRIP_W_BUCKETS`` (avoiding 3x+ vertical padding waste). For full pages,
+    snaps to the smallest enclosing ``FIXED_HW_BUCKETS`` entry; if ``(h, w)`` exceeds
+    every canonical bucket, falls back to multiple-of-64 ceiling padding.
     """
+    if int(h) <= 256:
+        pad_h = _round_mult16(int(h), min_val=16)
+        for bw in FIXED_STRIP_W_BUCKETS:
+            if bw >= int(w):
+                return pad_h, bw
+        pad_w = max(64, ((int(w) + 63) // 64) * 64)
+        return pad_h, pad_w
     is_portrait = h >= w
     enclosing = [
         (bh, bw) for bh, bw in FIXED_HW_BUCKETS if bh >= h and bw >= w
@@ -6075,6 +6414,7 @@ def _snap_to_fixed_hw_bucket(h: int, w: int) -> Tuple[int, int]:
 def collate_uni_batch(
     samples: Sequence[Dict[str, Any]],
     fixed_hw_buckets: bool = False,
+    max_seq_len: Optional[int] = None,
 ) -> Dict[str, Any]:
     """Pad variable-resolution images (white paper=1.0 or 255) and sequences (``PAD_ID``)."""
     B = len(samples)
@@ -6085,7 +6425,15 @@ def collate_uni_batch(
     else:
         max_h = _round_mult16(raw_max_h, min_val=16)
         max_w = _round_mult16(raw_max_w, min_val=16)
-    max_t = max(int(s["seq"].shape[0]) for s in samples)
+    raw_max_t = max(int(s["seq"].shape[0]) for s in samples)
+    if fixed_hw_buckets:
+        t_dec = max(1, raw_max_t - 1)
+        t_pad = ((t_dec + 63) // 64) * 64
+        if max_seq_len is not None and int(max_seq_len) >= 2:
+            t_pad = min(t_pad, max(1, int(max_seq_len) - 1))
+        max_t = max(raw_max_t, t_pad + 1)
+    else:
+        max_t = raw_max_t
 
     is_u8 = B > 0 and samples[0]["image"].dtype == torch.uint8
     fast_single_img = (
@@ -6096,17 +6444,20 @@ def collate_uni_batch(
     )
     if fast_single_img:
         images = samples[0]["image"].unsqueeze(0)
+        pad_val: Any = 255 if is_u8 else 1.0
     elif is_u8:
-        images = torch.full((B, 3, max_h, max_w), 255, dtype=torch.uint8)
+        images = torch.empty((B, 3, max_h, max_w), dtype=torch.uint8)
+        pad_val = 255
     else:
-        images = torch.ones((B, 3, max_h, max_w), dtype=torch.float32)
+        images = torch.empty((B, 3, max_h, max_w), dtype=torch.float32)
+        pad_val = 1.0
     has_bekern_full = any("layer_mask" in s for s in samples)
     seq_pad_id = PAD_ID
     if has_bekern_full:
         import bekern_full as _bf
 
         seq_pad_id = _bf.PAD_ID
-    seqs = torch.full((B, max_t), seq_pad_id, dtype=torch.long)
+    seqs = torch.empty((B, max_t), dtype=torch.long)
     sample_ids: List[str] = []
     domains: List[str] = []
     bekern_versions: List[str] = []
@@ -6117,10 +6468,16 @@ def collate_uni_batch(
         _, h, w = im.shape
         if not fast_single_img:
             images[i, :, :h, :w] = im
+            if w < max_w:
+                images[i, :, :h, w:] = pad_val
+            if h < max_h:
+                images[i, :, h:, :] = pad_val
         orig_hw.append((int(h), int(w)))
         sq = s["seq"]
         t_len = int(sq.shape[0])
         seqs[i, :t_len] = sq
+        if t_len < max_t:
+            seqs[i, t_len:] = seq_pad_id
         orig_seq_len.append(t_len)
         sample_ids.append(str(s.get("sample_id", i)))
         domains.append(str(s.get("domain") or ("hw" if s.get("kind") == "hw_strip" else "printed")))
@@ -6291,8 +6648,11 @@ class AsyncThreadPrefetcher:
         self.max_workers = max(1, int(max_workers))
         self.prefetch_batches = max(6, min(16, max(int(prefetch_batches), self.max_workers * 2)))
         self.fixed_hw_buckets = bool(fixed_hw_buckets)
+        ds_max_seq = getattr(dataset, "max_seq_len", None)
         if self.fixed_hw_buckets and collate_fn is collate_uni_batch:
-            self.collate_fn = lambda batch_samples: collate_uni_batch(batch_samples, fixed_hw_buckets=True)
+            self.collate_fn = lambda batch_samples: collate_uni_batch(
+                batch_samples, fixed_hw_buckets=True, max_seq_len=ds_max_seq
+            )
         else:
             self.collate_fn = collate_fn
         self._rng = random.Random(seed) if seed is not None else random.Random()
@@ -6367,7 +6727,9 @@ class AsyncThreadPrefetcher:
             self._pos = end
         if self._is_multiscale_fp:
             batch_dim = _sample_weighted_fullpage_dim(
-                int(getattr(self.dataset, "fullpage_max_dim")), rng=self._rng
+                int(getattr(self.dataset, "fullpage_max_dim")),
+                rng=self._rng,
+                fixed_hw_buckets=self.fixed_hw_buckets,
             )
             return [(i, batch_dim) for i in idxs]
         return idxs

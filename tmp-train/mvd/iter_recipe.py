@@ -58,9 +58,14 @@ class PlatformProfile:
     no_cudnn: bool
     max_vram_gb: Optional[float] = None
     strip_batch_size: Optional[int] = None
-    # None = keep stage default (grad_checkpoint=True for safety on A100/L4/Local).
-    # H100 80 GB may opt out via `--set --grad-checkpoint=false` after passing the 20-step VRAM gate (<= 72 GB).
+    # None = keep stage default (grad_checkpoint=True for safety on A100-40GB/L4/Local).
+    # False = disable grad_checkpoint by default on 80 GB cards (verified by 20-step VRAM gate <= 72 GB).
     grad_checkpoint: Optional[bool] = None
+    pin_memory: bool = False
+    persistent_workers: bool = False
+    prefetch_factor: Optional[int] = None
+    # Single-loader (--curriculum fullpage) worker count when distinct from mixed-curriculum num_workers.
+    fullpage_num_workers: Optional[int] = None
 
 
 PLATFORMS: Dict[str, PlatformProfile] = {
@@ -68,10 +73,28 @@ PLATFORMS: Dict[str, PlatformProfile] = {
     # num_workers=0 + prefetch_threads=4 activates AsyncThreadPrefetcher (avoids Windows spawn + WDDM pin_memory=True).
     "local": PlatformProfile("local", 1, 8, 1280, 0, 4, True, 14.0),
     # Linux Colab profiles use persistent DataLoader workers (prefetch_threads=0 avoids dead flag + thread clamp).
-    "colab_a100": PlatformProfile("colab", 4, 4, 1536, 6, 0, False, strip_batch_size=8),
-    # H100 80 GB: grad_checkpoint stays True by default; opt out via `--set --grad-checkpoint=false` behind 20-step VRAM gate (<= 72 GB).
-    "colab_h100": PlatformProfile("colab", 8, 2, 1536, 8, 0, False, strip_batch_size=12),
-    "colab_l4": PlatformProfile("colab", 1, 16, 1536, 2, 0, False),
+    "colab_a100": PlatformProfile(
+        "colab", 4, 4, 1536, 6, 0, False,
+        strip_batch_size=8,
+        pin_memory=True, persistent_workers=True, prefetch_factor=4,
+        fullpage_num_workers=8,
+    ),
+    "colab_a100_80": PlatformProfile(
+        "colab", 8, 2, 1536, 8, 0, False,
+        strip_batch_size=12, grad_checkpoint=False,
+        pin_memory=True, persistent_workers=True, prefetch_factor=4,
+        fullpage_num_workers=8,
+    ),
+    "colab_h100": PlatformProfile(
+        "colab", 8, 2, 1536, 8, 0, False,
+        strip_batch_size=12, grad_checkpoint=False,
+        pin_memory=True, persistent_workers=True, prefetch_factor=4,
+        fullpage_num_workers=12,
+    ),
+    "colab_l4": PlatformProfile(
+        "colab", 1, 16, 1536, 2, 0, False,
+        pin_memory=True, persistent_workers=True, prefetch_factor=4,
+    ),
 }
 
 
@@ -443,6 +466,7 @@ def recipe_iter20() -> Recipe:
             "--wsd-decay-frac": 0.15,
             "--eval-every": 2000,
             "--best-min-step": 2000,
+            "--torch-compile": True,
         }
     )
 
@@ -491,40 +515,71 @@ def check_input_paths(flags: Mapping[str, Any]) -> List[str]:
     return bad
 
 
-def apply_platform(flags: Mapping[str, Any], platform: str, *, vram_gb: Optional[float] = None) -> Tuple[Flags, List[str]]:
+def _override_keys(overrides: Sequence[str]) -> set[str]:
+    keys: set[str] = set()
+    for ov in overrides:
+        k = ov.split("=", 1)[0].strip()
+        if not k:
+            continue
+        if not k.startswith("--"):
+            k = "--" + k
+        keys.add(k)
+    return keys
+
+
+def apply_platform(
+    flags: Mapping[str, Any],
+    platform: str,
+    *,
+    vram_gb: Optional[float] = None,
+    explicit_overrides: Optional[Sequence[str]] = None,
+) -> Tuple[Flags, List[str]]:
     """Return ``(flags', warnings)`` with platform-safe overrides applied (inputs untouched)."""
-    prof = PLATFORMS[platform if platform in PLATFORMS else "local"]
     if platform not in PLATFORMS:
         raise ValueError(f"unknown platform {platform!r}")
+    prof = PLATFORMS[platform]
+    ov_keys = _override_keys(explicit_overrides or ())
+    is_linux_colab = prof.name != "local"
     out: Flags = dict(flags)
     warns: List[str] = []
     if CHANNELS_LAST in out:
         out.pop(CHANNELS_LAST)
         warns.append("dropped --channels-last (Windows cuDNN 9.10 recompile / Colab fused-Adam resume crash)")
-    if prof.name == "local" and "--torch-compile" in out:
+    if prof.name == "local" and ("--torch-compile" in out or "--torch-compile-mode" in out):
         out.pop("--torch-compile", None)
         out.pop("--torch-compile-mode", None)
         warns.append("dropped --torch-compile on local Windows (Linux CUDA A100/H100 only)")
     bs, ga = prof.batch_size, prof.grad_accum
+    user_bs = is_linux_colab and "--batch-size" in ov_keys
+    user_ga = is_linux_colab and "--grad-accum" in ov_keys
     if out.get("--aniso-patch-merger"):
         out.setdefault("--max-mem-tokens", 6144)
-        if bs > 1:
+        if not user_bs and bs > 1 and (vram_gb is None or vram_gb < 64.0):
             bs = max(1, bs // 2)
             ga = ga * (prof.batch_size // bs)
             warns.append(
                 f"halved --batch-size {prof.batch_size}->{bs} (grad-accum {prof.grad_accum}->{ga}) "
                 f"for --aniso-patch-merger VRAM safety on {platform}"
             )
-    out["--batch-size"] = bs
-    out["--grad-accum"] = ga
-    out["--num-workers"] = prof.num_workers
+    if not user_bs:
+        out["--batch-size"] = bs
+    if not user_ga:
+        out["--grad-accum"] = ga
+    if not (is_linux_colab and "--num-workers" in ov_keys):
+        nw = (
+            prof.fullpage_num_workers
+            if (out.get("--curriculum") == "fullpage" and prof.fullpage_num_workers is not None)
+            else prof.num_workers
+        )
+        out["--num-workers"] = nw
     out["--prefetch-threads"] = prof.prefetch_threads
     if prof.strip_batch_size is not None and "--strip-batch-size" in out:
         out["--strip-batch-size"] = prof.strip_batch_size
-    if prof.grad_checkpoint is True:
-        out["--grad-checkpoint"] = True
-    elif prof.grad_checkpoint is False:
-        out.pop("--grad-checkpoint", None)
+    if not (is_linux_colab and "--grad-checkpoint" in ov_keys):
+        if prof.grad_checkpoint is True:
+            out["--grad-checkpoint"] = True
+        elif prof.grad_checkpoint is False:
+            out.pop("--grad-checkpoint", None)
     if "--fullpage-max-dim" in out:
         cap = prof.fullpage_max_dim
         if int(out["--fullpage-max-dim"]) > cap:
@@ -534,8 +589,8 @@ def apply_platform(flags: Mapping[str, Any], platform: str, *, vram_gb: Optional
         out["--no-cudnn"] = True
     else:
         out.pop("--no-cudnn", None)  # Linux cuDNN + fixed buckets is fast
-    if prof.max_vram_gb is not None and vram_gb is not None and vram_gb < 15.0:
-        # 16 GB card: anything beyond B=1 risks WDDM swap.
+    if vram_gb is not None and vram_gb < 15.0:
+        # < 15 GB card: anything beyond B=1 risks OOM / WDDM swap.
         out["--batch-size"] = 1
     return out, warns
 
@@ -612,7 +667,12 @@ def build_train_cmd(
     violations = check_input_paths(flags)
     if violations:
         raise ValueError("training-input denylist violation: " + "; ".join(violations))
-    flags, warns = apply_platform(flags, platform, vram_gb=vram_gb)
+    flags, warns = apply_platform(
+        flags,
+        platform,
+        vram_gb=vram_gb,
+        explicit_overrides=tuple(_override_keys(overrides)),
+    )
     flags["--out-dir"] = str(out_dir)
     ms = tuple(milestones) if milestones is not None else st.milestones
     if ms:

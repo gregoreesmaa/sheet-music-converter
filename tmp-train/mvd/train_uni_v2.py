@@ -60,7 +60,7 @@ from typing import Any, Dict, Iterator, List, Mapping, Optional, Sequence, Tuple
 import numpy as np
 try:
     import cv2 as _cv2
-    _cv2.setNumThreads(1)
+    _cv2.setNumThreads(0)
 except Exception:
     pass
 import torch
@@ -1395,6 +1395,29 @@ def _muon_adjust_lr(lr: float, adjust_lr_fn: Optional[str], param_shape: torch.S
     return float(lr) * ratio
 
 
+def _ns_ortho_bf16(
+    x: torch.Tensor,
+    transposed: bool,
+    a: float,
+    b: float,
+    c: float,
+    eps: float,
+    ns_steps: int,
+) -> torch.Tensor:
+    """Batched quintic Newton-Schulz orthogonalization in bfloat16."""
+    if transposed:
+        x = x.transpose(1, 2)
+    norms = x.norm(dim=(-2, -1), keepdim=True).clamp(min=eps)
+    x = x / norms
+    for _ in range(ns_steps):
+        gram = torch.bmm(x, x.transpose(1, 2))
+        gram_upd = torch.baddbmm(gram, gram, gram, beta=b, alpha=c)
+        x = torch.baddbmm(x, gram_upd, x, beta=a, alpha=1.0)
+    if transposed:
+        x = x.transpose(1, 2)
+    return x
+
+
 class BatchedMuon(torch.optim.Optimizer):
     """Shape-batched ``bmm`` Muon optimizer with exact parity to ``torch.optim.Muon``.
 
@@ -1414,6 +1437,7 @@ class BatchedMuon(torch.optim.Optimizer):
         eps: float = 1e-7,
         ns_steps: int = 5,
         adjust_lr_fn: Optional[str] = "match_rms_adamw",
+        compile_ns: bool = False,
     ) -> None:
         if lr < 0.0:
             raise ValueError(f"Invalid lr: {lr}")
@@ -1442,6 +1466,12 @@ class BatchedMuon(torch.optim.Optimizer):
             for p in group["params"]:
                 if p.ndim != 2:
                     raise ValueError(f"BatchedMuon only supports 2D parameters, got shape {tuple(p.shape)}")
+        self._ns_fn: Any = _ns_ortho_bf16
+        if compile_ns and (not sys.platform.startswith("win")) and torch.cuda.is_available():
+            try:
+                self._ns_fn = torch.compile(_ns_ortho_bf16, dynamic=False)
+            except Exception:
+                self._ns_fn = _ns_ortho_bf16
 
     @torch.no_grad()
     def step(self, closure: Any = None) -> Any:
@@ -1460,9 +1490,10 @@ class BatchedMuon(torch.optim.Optimizer):
             ns_steps = int(group["ns_steps"])
             adjust_lr_fn = group["adjust_lr_fn"]
 
-            buckets: Dict[
-                Tuple[Tuple[int, int], torch.dtype, torch.device],
-                Tuple[List[torch.Tensor], List[torch.Tensor], List[torch.Tensor]],
+            # Hoist foreach momentum & weight-decay across all shape buckets per (dtype, device)
+            dev_groups: Dict[
+                Tuple[torch.dtype, torch.device],
+                Tuple[List[torch.Tensor], List[torch.Tensor], List[torch.Tensor], List[Tuple[int, int]]],
             ] = {}
             for p in group["params"]:
                 grad = p.grad
@@ -1475,41 +1506,45 @@ class BatchedMuon(torch.optim.Optimizer):
                 if buf is None:
                     buf = torch.zeros_like(p)
                     state["momentum_buffer"] = buf
-                key = ((int(p.shape[0]), int(p.shape[1])), p.dtype, p.device)
-                entry = buckets.get(key)
-                if entry is None:
-                    buckets[key] = ([p], [grad], [buf])
+                dk = (p.dtype, p.device)
+                shape_hw = (int(p.shape[0]), int(p.shape[1]))
+                dg = dev_groups.get(dk)
+                if dg is None:
+                    dev_groups[dk] = ([p], [grad], [buf], [shape_hw])
                 else:
-                    entry[0].append(p)
-                    entry[1].append(grad)
-                    entry[2].append(buf)
+                    dg[0].append(p)
+                    dg[1].append(grad)
+                    dg[2].append(buf)
+                    dg[3].append(shape_hw)
 
-            for (shape_hw, p_dtype, _), (ps, gs, bufs) in buckets.items():
-                torch._foreach_lerp_(bufs, gs, 1.0 - momentum)
+            for _, (all_ps, all_gs, all_bufs, all_shapes) in dev_groups.items():
+                torch._foreach_lerp_(all_bufs, all_gs, 1.0 - momentum)
                 if nesterov:
-                    updates = torch._foreach_lerp(gs, bufs, momentum)
+                    all_updates = torch._foreach_lerp(all_gs, all_bufs, momentum)
                 else:
-                    updates = bufs
-
-                # Batched quintic Newton-Schulz orthogonalization in bfloat16
-                x = torch.stack(updates, dim=0).to(torch.bfloat16)
-                transposed = shape_hw[0] > shape_hw[1]
-                if transposed:
-                    x = x.transpose(1, 2).contiguous()
-                norms = x.norm(dim=(-2, -1), keepdim=True).clamp(min=eps)
-                x.div_(norms)
-                for _ in range(ns_steps):
-                    gram = torch.bmm(x, x.transpose(1, 2))
-                    gram_upd = torch.baddbmm(gram, gram, gram, beta=b, alpha=c)
-                    x = torch.baddbmm(x, gram_upd, x, beta=a, alpha=1.0)
-                if transposed:
-                    x = x.transpose(1, 2)
-
-                ortho_list = list(x.to(p_dtype).unbind(0))
-                adj_lr = _muon_adjust_lr(lr, adjust_lr_fn, ps[0].shape)
+                    all_updates = all_bufs
                 if wd != 0.0:
-                    torch._foreach_mul_(ps, 1.0 - lr * wd)
-                torch._foreach_add_(ps, ortho_list, alpha=-adj_lr)
+                    torch._foreach_mul_(all_ps, 1.0 - lr * wd)
+
+                shape_buckets: Dict[
+                    Tuple[int, int],
+                    Tuple[List[torch.Tensor], List[torch.Tensor]],
+                ] = {}
+                for p, upd, shape_hw in zip(all_ps, all_updates, all_shapes):
+                    sb = shape_buckets.get(shape_hw)
+                    if sb is None:
+                        shape_buckets[shape_hw] = ([p], [upd])
+                    else:
+                        sb[0].append(p)
+                        sb[1].append(upd)
+
+                for shape_hw, (ps, updates) in shape_buckets.items():
+                    x = torch.stack(updates, dim=0).to(torch.bfloat16)
+                    transposed = shape_hw[0] > shape_hw[1]
+                    x = self._ns_fn(x, transposed, a, b, c, eps, ns_steps)
+                    ortho_list = list(x.unbind(0))
+                    adj_lr = _muon_adjust_lr(lr, adjust_lr_fn, ps[0].shape)
+                    torch._foreach_add_(ps, ortho_list, alpha=-adj_lr)
 
         return loss
 
@@ -1561,6 +1596,7 @@ def build_optimizer_v2(
     device_type: str = "cpu",
     allow_cpu_muon: bool = False,
     no_decay_1d: bool = False,
+    compile_muon_ns: bool = False,
 ) -> HybridOptimizerV2:
     """Build native ``torch.optim.Muon`` (2D Transformer matrices) + ``AdamW`` (rest).
 
@@ -1626,6 +1662,7 @@ def build_optimizer_v2(
                 nesterov=True,
                 ns_steps=5,
                 adjust_lr_fn="match_rms_adamw",
+                compile_ns=bool(compile_muon_ns and device_type == "cuda"),
             )
             opts: List[Tuple[torch.optim.Optimizer, float]] = [(opt_muon, eff_muon_lr)]
             nodecay_names: List[str] = []
@@ -1828,16 +1865,59 @@ def parse_ema_milestone_steps(spec: str) -> set[int]:
 
 
 def _snapshot_to_cpu(obj: Any) -> Any:
-    """Recursively snapshot tensors to independent CPU copies for safe async serialization."""
-    if isinstance(obj, torch.Tensor):
-        return obj.detach().to(device="cpu", copy=True)
-    if isinstance(obj, dict):
-        return {k: _snapshot_to_cpu(v) for k, v in obj.items()}
-    if isinstance(obj, list):
-        return [_snapshot_to_cpu(v) for v in obj]
-    if isinstance(obj, tuple):
-        return tuple(_snapshot_to_cpu(v) for v in obj)
-    return obj
+    """Recursively snapshot tensors to independent CPU copies for safe async serialization.
+
+    On Linux CUDA, stages CUDA tensors into pinned CPU buffers via ``non_blocking=True``
+    and performs a single ``torch.cuda.current_stream().synchronize()`` at the end.
+    On Windows (WDDM) or CPU, uses standard blocking copy without ``pin_memory=True``.
+    """
+    use_pinned_async = sys.platform != "win32"
+    did_async_cuda_copy = False
+
+    def _rec(x: Any) -> Any:
+        nonlocal did_async_cuda_copy
+        if isinstance(x, torch.Tensor):
+            t = x.detach()
+            if use_pinned_async and t.is_cuda:
+                dst = torch.empty(t.shape, dtype=t.dtype, pin_memory=True)
+                dst.copy_(t, non_blocking=True)
+                did_async_cuda_copy = True
+                return dst
+            return t.to(device="cpu", copy=True)
+        if isinstance(x, dict):
+            return {k: _rec(v) for k, v in x.items()}
+        if isinstance(x, list):
+            return [_rec(v) for v in x]
+        if isinstance(x, tuple):
+            return tuple(_rec(v) for v in x)
+        return x
+
+    out = _rec(obj)
+    if did_async_cuda_copy:
+        torch.cuda.current_stream().synchronize()
+    return out
+
+
+def _snapshot_ema_state_dict(
+    gpu_ema: GPUEmaShadow,
+    model: UniOMRv2Net,
+    *,
+    copy_cpu_tensors: bool = False,
+) -> Dict[str, torch.Tensor]:
+    """Return a CPU state_dict for ``gpu_ema`` without duplicating CUDA-sourced copies."""
+    shadow = getattr(gpu_ema, "shadow", None)
+    if copy_cpu_tensors and isinstance(shadow, dict):
+        return _snapshot_to_cpu(shadow)
+    ema_sd = gpu_ema.cpu_state_dict(model)
+    if copy_cpu_tensors:
+        # Only copy tensors that were already on CPU (CUDA tensors from cpu_state_dict are fresh).
+        src_map = shadow if isinstance(shadow, dict) else ema_sd
+        if any(isinstance(v, torch.Tensor) and v.device.type == "cpu" for v in src_map.values()):
+            ema_sd = {
+                k: (v.detach().to(device="cpu", copy=True) if isinstance(v, torch.Tensor) else v)
+                for k, v in ema_sd.items()
+            }
+    return ema_sd
 
 
 def prepare_v2_latest_payloads(
@@ -1862,7 +1942,7 @@ def prepare_v2_latest_payloads(
     cfg_dict = asdict(cfg)
     latest_path = out_dir / "uni_omr_v2_latest.pt"
     if copy_cpu_tensors:
-        model_sd = {k: v.detach().to(device="cpu", copy=True) for k, v in model.state_dict().items()}
+        model_sd = _snapshot_to_cpu(model.state_dict())
     else:
         model_sd = {k: v.detach().cpu() for k, v in model.state_dict().items()}
     latest_payload: Dict[str, Any] = _stamp_iteration(
@@ -1893,9 +1973,7 @@ def prepare_v2_latest_payloads(
     ema_payload: Optional[Dict[str, Any]] = None
     if gpu_ema is not None:
         ema_path = out_dir / "uni_omr_v2_ema_latest.pt"
-        ema_sd = gpu_ema.cpu_state_dict(model)
-        if copy_cpu_tensors:
-            ema_sd = _snapshot_to_cpu(ema_sd)
+        ema_sd = _snapshot_ema_state_dict(gpu_ema, model, copy_cpu_tensors=copy_cpu_tensors)
         ema_payload = _stamp_iteration(
             {
                 "cfg": cfg_dict,
@@ -1958,6 +2036,68 @@ def atomic_save_v2_latest(
     return _write_v2_latest_payloads(latest_path, latest_payload, ema_path, ema_payload)
 
 
+def prepare_v2_ema_milestone_payload(
+    out_dir: Path,
+    model: UniOMRv2Net,
+    cfg: UniOMRv2Config,
+    step: int,
+    gpu_ema: Optional[GPUEmaShadow],
+    best_ema_ser: float = float("inf"),
+    zero_pad_step: bool = False,
+    copy_cpu_tensors: bool = False,
+    preset: str = "",
+) -> Tuple[Optional[Path], Optional[Dict[str, Any]]]:
+    """Build CPU-resident payload for an EMA milestone checkpoint ``uni_omr_v2_ema_step{N}.pt``."""
+    if gpu_ema is None:
+        return None, None
+    cfg_dict = asdict(cfg)
+    fname = f"uni_omr_v2_ema_step{int(step):06d}.pt" if zero_pad_step else f"uni_omr_v2_ema_step{int(step)}.pt"
+    milestone_path = out_dir / fname
+    payload = _stamp_iteration(
+        {
+            "cfg": cfg_dict,
+            "config": cfg_dict,
+            "vocab": _model_vocab_list(cfg),
+            "step": int(step),
+            "best_val_ser": float(best_ema_ser),
+            "ema_decay": float(gpu_ema.decay),
+            "model": _snapshot_ema_state_dict(gpu_ema, model, copy_cpu_tensors=copy_cpu_tensors),
+        },
+        cfg,
+        preset,
+    )
+    return milestone_path, payload
+
+
+def _write_v2_ema_milestone_payload(
+    out_dir: Path,
+    milestone_path: Path,
+    payload: Dict[str, Any],
+    keep_last: int = 0,
+    protected_steps: Optional[set[int]] = None,
+) -> Path:
+    """Atomically write a prepared EMA milestone checkpoint and optionally prune older ones."""
+    atomic_save_checkpoint(milestone_path, payload)
+    if int(keep_last) > 0:
+        prot = set(protected_steps) if protected_steps else set()
+        existing: List[Tuple[int, Path]] = []
+        prefix = "uni_omr_v2_ema_step"
+        for p in out_dir.glob(f"{prefix}*.pt"):
+            stem = p.stem
+            if stem.startswith(prefix):
+                tail = stem[len(prefix):]
+                if tail.isdigit() and int(tail) not in prot:
+                    existing.append((int(tail), p))
+        existing.sort(key=lambda pair: pair[0])
+        while len(existing) > int(keep_last):
+            _, old_p = existing.pop(0)
+            try:
+                old_p.unlink()
+            except OSError:
+                pass
+    return milestone_path
+
+
 def atomic_save_v2_ema_milestone(
     out_dir: Path,
     model: UniOMRv2Net,
@@ -1977,45 +2117,26 @@ def atomic_save_v2_ema_milestone(
     newest ``keep_last`` milestones (by step number), skipping any ``protected_steps``.
     ``keep_last <= 0`` keeps all.
     """
-    if gpu_ema is None:
-        return None
-    cfg_dict = asdict(cfg)
-    fname = f"uni_omr_v2_ema_step{int(step):06d}.pt" if zero_pad_step else f"uni_omr_v2_ema_step{int(step)}.pt"
-    milestone_path = out_dir / fname
-    atomic_save_checkpoint(
-        milestone_path,
-        _stamp_iteration(
-            {
-                "cfg": cfg_dict,
-                "config": cfg_dict,
-                "vocab": _model_vocab_list(cfg),
-                "step": int(step),
-                "best_val_ser": float(best_ema_ser),
-                "ema_decay": float(gpu_ema.decay),
-                "model": gpu_ema.cpu_state_dict(model),
-            },
-            cfg,
-            preset,
-        ),
+    milestone_path, payload = prepare_v2_ema_milestone_payload(
+        out_dir=out_dir,
+        model=model,
+        cfg=cfg,
+        step=step,
+        gpu_ema=gpu_ema,
+        best_ema_ser=best_ema_ser,
+        zero_pad_step=zero_pad_step,
+        copy_cpu_tensors=False,
+        preset=preset,
     )
-    if int(keep_last) > 0:
-        prot = protected_steps or set()
-        existing: List[Tuple[int, Path]] = []
-        prefix = "uni_omr_v2_ema_step"
-        for p in out_dir.glob(f"{prefix}*.pt"):
-            stem = p.stem
-            if stem.startswith(prefix):
-                tail = stem[len(prefix):]
-                if tail.isdigit() and int(tail) not in prot:
-                    existing.append((int(tail), p))
-        existing.sort(key=lambda pair: pair[0])
-        while len(existing) > int(keep_last):
-            _, old_p = existing.pop(0)
-            try:
-                old_p.unlink()
-            except OSError:
-                pass
-    return milestone_path
+    if milestone_path is None or payload is None:
+        return None
+    return _write_v2_ema_milestone_payload(
+        out_dir=out_dir,
+        milestone_path=milestone_path,
+        payload=payload,
+        keep_last=keep_last,
+        protected_steps=protected_steps,
+    )
 
 
 def ensure_v2_best_checkpoints(
@@ -4030,6 +4151,12 @@ def _build_datasets_and_iters(
     canonicalize_strips = bool(getattr(args, "canonicalize_strips", False))
     aug_curriculum_ramp = bool(getattr(args, "aug_curriculum_ramp", False))
     max_image_repeats = max(0, int(getattr(args, "max_image_repeats", 0)))
+    fixed_hw_buckets = bool(getattr(args, "fixed_hw_buckets", False))
+    bucketed_collate_fn: Any = (
+        functools.partial(collate_uni_batch, fixed_hw_buckets=True)
+        if fixed_hw_buckets
+        else collate_uni_batch
+    )
     st_train_ds: Optional[UniStripDataset] = None
     hw_train_ds: Optional[UniStripDataset] = None
     if st_tr or st_va:
@@ -4086,6 +4213,7 @@ def _build_datasets_and_iters(
                 prefetch_batches=3,
                 collate_fn=collate_uni_batch,
                 seed=args.seed + 101 + int(start_step),
+                fixed_hw_buckets=fixed_hw_buckets,
             )
             prefetchers.append(pf)
             strip_train_iter = pf
@@ -4096,7 +4224,7 @@ def _build_datasets_and_iters(
                     st_train_ds,
                     batch_size=strip_batch_size,
                     shuffle=True,
-                    collate_fn=collate_uni_batch,
+                    collate_fn=bucketed_collate_fn,
                     **_linux_dl_kwargs(_st_nw, device, base_seed=args.seed + 101 + int(start_step)),
                 )
             )
@@ -4156,6 +4284,7 @@ def _build_datasets_and_iters(
                 prefetch_batches=3,
                 collate_fn=collate_uni_batch,
                 seed=args.seed + 202 + int(start_step),
+                fixed_hw_buckets=fixed_hw_buckets,
             )
             prefetchers.append(pf)
             hw_strip_train_iter = pf
@@ -4166,7 +4295,7 @@ def _build_datasets_and_iters(
                     hw_train_ds,
                     batch_size=strip_batch_size,
                     shuffle=True,
-                    collate_fn=collate_uni_batch,
+                    collate_fn=bucketed_collate_fn,
                     **_linux_dl_kwargs(_hw_nw, device, base_seed=args.seed + 202 + int(start_step)),
                 )
             )
@@ -4251,7 +4380,8 @@ def _build_datasets_and_iters(
             rism_fda_beta=rism_fda_beta,
             bekern_full=use_bekern_full_ds,
             aug_curriculum_ramp=aug_curriculum_ramp,
-            require_bekern_full_gt=require_bekern_full_gt,
+            # fp_pairs was already strictly filtered above; skip duplicate 16.8k disk re-scan
+            require_bekern_full_gt=False,
         )
         if aug_curriculum_ramp:
             init_aug_st = fp_train_ds.set_aug_curriculum_step(float(init_step_frac))
@@ -4289,12 +4419,7 @@ def _build_datasets_and_iters(
             return_uint8=True,
             bekern_full=use_bekern_full_ds,
         ) if fp_hw_va else None
-        fixed_hw_buckets = bool(getattr(args, "fixed_hw_buckets", False))
-        fp_collate_fn: Any = (
-            functools.partial(collate_uni_batch, fixed_hw_buckets=True)
-            if fixed_hw_buckets
-            else collate_uni_batch
-        )
+        fp_collate_fn: Any = bucketed_collate_fn
         if prefetch_threads > 0 and args.num_workers == 0 and len(fp_tr) > 0:
             pf = AsyncThreadPrefetcher(
                 fp_train_ds,
@@ -4370,18 +4495,51 @@ def _build_datasets_and_iters(
     }
 
 
+def _compute_empty_cache_threshold_bytes(
+    device: torch.device,
+    platform: Optional[str] = None,
+    total_memory_bytes: Optional[int] = None,
+) -> int:
+    """Return periodic ``torch.cuda.empty_cache()`` threshold (Windows WDDM only; 0 on Linux)."""
+    plat = sys.platform if platform is None else str(platform)
+    if device.type != "cuda" or plat != "win32":
+        return 0
+    if total_memory_bytes is None:
+        total_memory_bytes = int(torch.cuda.get_device_properties(device).total_memory)
+    return int(0.86 * int(total_memory_bytes))
+
+
+def _fullpage_eval_batch_cap(
+    device: torch.device,
+    eval_batch_size: int,
+    total_memory_bytes: Optional[int] = None,
+) -> int:
+    """Scale full-page eval batch cap by GPU VRAM (8 on >=70GB, 4 on >=32GB, 2 on <32GB)."""
+    cap = 2
+    if device.type == "cuda":
+        if total_memory_bytes is None:
+            total_memory_bytes = int(torch.cuda.get_device_properties(device).total_memory)
+        vram_gb = float(total_memory_bytes) / float(1024 ** 3)
+        if vram_gb >= 70.0:
+            cap = 8
+        elif vram_gb >= 32.0:
+            cap = 4
+    return min(max(1, int(eval_batch_size)), cap)
+
+
 def _maybe_compile_v2_model(
     model: UniOMRv2Net,
     *,
     enabled: bool,
     mode: str,
     device: torch.device,
+    fixed_hw_buckets: bool = True,
 ) -> int:
     """Opt-in in-place submodule ``torch.compile`` for Linux CUDA (Colab A100/H100).
 
-    Uses ``nn.Module.compile(dynamic=True, mode=mode)`` on backbone + encoder/decoder
-    transformer blocks so ``model.state_dict()`` keys keep zero ``_orig_mod.`` prefix and
-    ``GPUEmaShadow`` / ``QATInt4ControllerV2`` / checkpoint save+resume stay 100% unchanged.
+    Uses ``nn.Module.compile(...)`` on backbone + encoder/decoder/head submodules so
+    ``model.state_dict()`` keys keep zero ``_orig_mod.`` prefix and ``GPUEmaShadow`` /
+    ``QATInt4ControllerV2`` / checkpoint save+resume stay 100% unchanged.
     Safely no-ops on Windows (no Triton) and CPU.
     """
     if not enabled:
@@ -4393,15 +4551,32 @@ def _maybe_compile_v2_model(
         print("[UniOMRv2 compile] skipped on Windows (Linux CUDA A100/H100 only)", flush=True)
         return 0
     compiled = 0
-    targets: List[nn.Module] = [model.backbone]
+    backbone_dynamic = not bool(fixed_hw_buckets)
+    model.backbone.compile(dynamic=backbone_dynamic, mode=str(mode))
+    compiled += 1
+    targets: List[nn.Module] = []
     targets.extend(list(model.encoder.axial_layers))
     targets.extend(list(model.encoder.global_layers))
     targets.extend(list(model.dec_layers))
+    if getattr(model.encoder, "patch_merger", None) is not None:
+        targets.append(model.encoder.patch_merger)
+    if getattr(model, "stroke_hog_head", None) is not None:
+        targets.append(model.stroke_hog_head)
+    if getattr(model, "staff_seg_head", None) is not None:
+        targets.append(model.staff_seg_head)
+    if getattr(model, "deepstack_fusions", None) is not None:
+        targets.extend(list(model.deepstack_fusions))
+    if getattr(model, "mtp_heads", None) is not None:
+        targets.extend(list(model.mtp_heads))
+    bd3_head = getattr(model, "bd3_repair_head", None)
+    if bd3_head is not None and getattr(bd3_head, "layers", None) is not None:
+        targets.extend(list(bd3_head.layers))
     for sub in targets:
         sub.compile(dynamic=True, mode=str(mode))
         compiled += 1
     print(
-        f"[UniOMRv2 compile] enabled in-place torch.compile(dynamic=True, mode={mode!r}) "
+        f"[UniOMRv2 compile] enabled in-place torch.compile("
+        f"backbone_dynamic={backbone_dynamic}, others_dynamic=True, mode={mode!r}) "
         f"on {compiled} submodules",
         flush=True,
     )
@@ -4448,11 +4623,11 @@ def run_train_v2(args: argparse.Namespace) -> Dict[str, Any]:
     elif prefetch_threads > 0:
         torch.set_num_threads(1)
     if prefetch_threads > 0 or cpu_threads_req is not None:
-        # Cap OpenCV internal thread pool to 1 when using multi-threaded AsyncThreadPrefetcher
-        # so 6 worker threads don't spawn 6x16=96 OpenCV threads fighting over CPU cores on Windows.
+        # Disable OpenCV internal thread pool (0) when using multi-threaded prefetchers/workers
+        # so worker threads don't spawn nested OpenCV thread pools fighting over CPU cores.
         try:
             import cv2 as _cv2_mod  # type: ignore[import-not-found]
-            _cv2_mod.setNumThreads(1)
+            _cv2_mod.setNumThreads(0)
         except Exception:
             pass
 
@@ -4581,6 +4756,7 @@ def run_train_v2(args: argparse.Namespace) -> Dict[str, Any]:
         enabled=bool(getattr(args, "torch_compile", False)),
         mode=str(getattr(args, "torch_compile_mode", "default")),
         device=device,
+        fixed_hw_buckets=bool(getattr(args, "fixed_hw_buckets", False)),
     )
 
     # Optional online frozen v1 teacher & offline Top-K cache
@@ -4629,6 +4805,11 @@ def run_train_v2(args: argparse.Namespace) -> Dict[str, Any]:
         weight_decay=float(args.weight_decay),
         device_type=device.type,
         no_decay_1d=bool(getattr(args, "no_decay_1d", False)),
+        compile_muon_ns=bool(
+            getattr(args, "torch_compile", False)
+            and device.type == "cuda"
+            and (not sys.platform.startswith("win"))
+        ),
     )
 
     steps = min(args.steps, 2) if args.dry_run else int(args.steps)
@@ -4783,11 +4964,7 @@ def run_train_v2(args: argparse.Namespace) -> Dict[str, Any]:
     prog_res_sched = parse_prog_res_schedule(getattr(args, "prog_res_schedule", ""))
     cass_start_frac = float(getattr(args, "cass_start_frac", 0.0))
     eval_ema_only = bool(getattr(args, "eval_ema_only", False))
-    empty_cache_threshold_bytes = (
-        int(0.86 * torch.cuda.get_device_properties(device).total_memory)
-        if device.type == "cuda"
-        else 0
-    )
+    empty_cache_threshold_bytes = _compute_empty_cache_threshold_bytes(device)
 
     strip_mixer = StripDomainMixer(hw_frac=float(args.hw_frac))
     has_any_strip = (strip_train_iter is not None) or (hw_strip_train_iter is not None)
@@ -4902,7 +5079,7 @@ def run_train_v2(args: argparse.Namespace) -> Dict[str, Any]:
                 else:
                     picked.append(_pop_strip(pr_strip_pool, strip_train_iter, "strip"))
                     picked_domains.append("printed")
-            b = collate_uni_batch(picked)
+            b = collate_uni_batch(picked, fixed_hw_buckets=bool(getattr(args, "fixed_hw_buckets", False)))
             kind = "mixed_strip" if (0 < n_hw < strip_batch_size) else ("hw_strip" if n_hw > 0 else "strip")
             raw_doms = list(b.get("domains", []))
             doms = [
@@ -4996,35 +5173,43 @@ def run_train_v2(args: argparse.Namespace) -> Dict[str, Any]:
         val_sers: List[float] = []
         val_f1s: List[float] = []
         strip_sers: List[float] = []
-        with torch.inference_mode():
-            for tag, val_ds, bs in (
-                ("strip_val", strip_val_ds, eval_batch_size),
-                ("hw_strip_val", hw_strip_val_ds, eval_batch_size),
-                ("fullpage_val", fullpage_val_ds, min(eval_batch_size, 2)),
-                ("fullpage_hw_val", fullpage_hw_val_ds, min(eval_batch_size, 2)),
-            ):
-                if val_ds is None:
-                    continue
-                m = eval_dataset_v2(
-                    model,
-                    val_ds,
-                    device=device,
-                    max_len=args.eval_max_len,
-                    batch_size=bs,
-                    use_bf16=use_bf16,
-                )
-                eval_rec[tag] = m
-                ser_v = float(m["ser"])
-                f1_v = float(m["token_f1"])
-                val_sers.append(ser_v)
-                val_f1s.append(f1_v)
-                if tag in ("strip_val", "hw_strip_val"):
-                    strip_sers.append(ser_v)
-                print(
-                    f"  [eval {tag} @ {step_label}] SER={ser_v:.4f} F1={f1_v:.4f} "
-                    f"sys_exact={m['sys_count_exact']:.3f} comp={m['mean_compression_x']:.2f}x",
-                    flush=True,
-                )
+        fp_eval_bs = _fullpage_eval_batch_cap(device, eval_batch_size)
+        prev_cudnn_benchmark = bool(torch.backends.cudnn.benchmark)
+        if device.type == "cuda":
+            torch.backends.cudnn.benchmark = False
+        try:
+            with torch.inference_mode():
+                for tag, val_ds, bs in (
+                    ("strip_val", strip_val_ds, eval_batch_size),
+                    ("hw_strip_val", hw_strip_val_ds, eval_batch_size),
+                    ("fullpage_val", fullpage_val_ds, fp_eval_bs),
+                    ("fullpage_hw_val", fullpage_hw_val_ds, fp_eval_bs),
+                ):
+                    if val_ds is None:
+                        continue
+                    m = eval_dataset_v2(
+                        model,
+                        val_ds,
+                        device=device,
+                        max_len=args.eval_max_len,
+                        batch_size=bs,
+                        use_bf16=use_bf16,
+                    )
+                    eval_rec[tag] = m
+                    ser_v = float(m["ser"])
+                    f1_v = float(m["token_f1"])
+                    val_sers.append(ser_v)
+                    val_f1s.append(f1_v)
+                    if tag in ("strip_val", "hw_strip_val"):
+                        strip_sers.append(ser_v)
+                    print(
+                        f"  [eval {tag} @ {step_label}] SER={ser_v:.4f} F1={f1_v:.4f} "
+                        f"sys_exact={m['sys_count_exact']:.3f} comp={m['mean_compression_x']:.2f}x",
+                        flush=True,
+                    )
+        finally:
+            if device.type == "cuda":
+                torch.backends.cudnn.benchmark = prev_cudnn_benchmark
         mean_ser = round(float(np.mean(val_sers)) if val_sers else float("inf"), 6)
         mean_f1 = round(float(np.mean(val_f1s)) if val_f1s else 0.0, 6)
         fp_ser = float(eval_rec["fullpage_val"]["ser"]) if "fullpage_val" in eval_rec else None
@@ -5115,7 +5300,7 @@ def run_train_v2(args: argparse.Namespace) -> Dict[str, Any]:
         if (out_dir is not None and not args.dry_run)
         else None
     )
-    pending_ckpt_future: Optional[Future[Tuple[Path, Optional[Path]]]] = None
+    pending_ckpt_future: Optional[Future[Any]] = None
 
     def _wait_pending_ckpt() -> None:
         nonlocal pending_ckpt_future
@@ -5346,6 +5531,7 @@ def run_train_v2(args: argparse.Namespace) -> Dict[str, Any]:
                 qat_ctrl.refresh_cache()
             if (
                 device.type == "cuda"
+                and empty_cache_threshold_bytes > 0
                 and (step - last_empty_cache_step) >= 25
                 and torch.cuda.memory_reserved(device) > empty_cache_threshold_bytes
             ):
@@ -5458,19 +5644,43 @@ def run_train_v2(args: argparse.Namespace) -> Dict[str, Any]:
                 and gpu_ema is not None
                 and step in ema_milestone_steps
             ):
-                mp = atomic_save_v2_ema_milestone(
-                    out_dir,
-                    model,
-                    cfg,
-                    step=step,
-                    gpu_ema=gpu_ema,
-                    best_ema_ser=best_ema_ser,
-                    keep_last=0,
-                    zero_pad_step=True,
-                    preset=str(getattr(args, "preset", "") or ""),
-                )
-                if mp is not None:
-                    print(f"  [milestone-exact @ step {step}] saved {mp.name}", flush=True)
+                if ckpt_executor is not None:
+                    _wait_pending_ckpt()
+                    mp, mp_payload = prepare_v2_ema_milestone_payload(
+                        out_dir,
+                        model,
+                        cfg,
+                        step=step,
+                        gpu_ema=gpu_ema,
+                        best_ema_ser=best_ema_ser,
+                        zero_pad_step=True,
+                        copy_cpu_tensors=True,
+                        preset=str(getattr(args, "preset", "") or ""),
+                    )
+                    if mp is not None and mp_payload is not None:
+                        pending_ckpt_future = ckpt_executor.submit(
+                            _write_v2_ema_milestone_payload,
+                            out_dir,
+                            mp,
+                            mp_payload,
+                            0,
+                            None,
+                        )
+                        print(f"  [milestone-exact @ step {step}] queued async {mp.name}", flush=True)
+                else:
+                    mp = atomic_save_v2_ema_milestone(
+                        out_dir,
+                        model,
+                        cfg,
+                        step=step,
+                        gpu_ema=gpu_ema,
+                        best_ema_ser=best_ema_ser,
+                        keep_last=0,
+                        zero_pad_step=True,
+                        preset=str(getattr(args, "preset", "") or ""),
+                    )
+                    if mp is not None:
+                        print(f"  [milestone-exact @ step {step}] saved {mp.name}", flush=True)
 
             # Periodic milestone EMA snapshots (default every 4,000 steps)
             if (
@@ -5481,19 +5691,43 @@ def run_train_v2(args: argparse.Namespace) -> Dict[str, Any]:
                 and (step % save_ema_milestones == 0)
                 and (step not in ema_milestone_steps)
             ):
-                mp = atomic_save_v2_ema_milestone(
-                    out_dir,
-                    model,
-                    cfg,
-                    step=step,
-                    gpu_ema=gpu_ema,
-                    best_ema_ser=best_ema_ser,
-                    keep_last=keep_ema_milestones,
-                    protected_steps=ema_milestone_steps,
-                    preset=str(getattr(args, "preset", "") or ""),
-                )
-                if mp is not None:
-                    print(f"  [milestone @ step {step}] saved {mp.name}", flush=True)
+                if ckpt_executor is not None:
+                    _wait_pending_ckpt()
+                    mp, mp_payload = prepare_v2_ema_milestone_payload(
+                        out_dir,
+                        model,
+                        cfg,
+                        step=step,
+                        gpu_ema=gpu_ema,
+                        best_ema_ser=best_ema_ser,
+                        zero_pad_step=False,
+                        copy_cpu_tensors=True,
+                        preset=str(getattr(args, "preset", "") or ""),
+                    )
+                    if mp is not None and mp_payload is not None:
+                        pending_ckpt_future = ckpt_executor.submit(
+                            _write_v2_ema_milestone_payload,
+                            out_dir,
+                            mp,
+                            mp_payload,
+                            keep_ema_milestones,
+                            set(ema_milestone_steps),
+                        )
+                        print(f"  [milestone @ step {step}] queued async {mp.name}", flush=True)
+                else:
+                    mp = atomic_save_v2_ema_milestone(
+                        out_dir,
+                        model,
+                        cfg,
+                        step=step,
+                        gpu_ema=gpu_ema,
+                        best_ema_ser=best_ema_ser,
+                        keep_last=keep_ema_milestones,
+                        protected_steps=ema_milestone_steps,
+                        preset=str(getattr(args, "preset", "") or ""),
+                    )
+                    if mp is not None:
+                        print(f"  [milestone @ step {step}] saved {mp.name}", flush=True)
 
             # Periodic validation
             should_eval = (
@@ -5519,26 +5753,45 @@ def run_train_v2(args: argparse.Namespace) -> Dict[str, Any]:
                     sel_ser = float(eval_rec["composite_val_ser"])
                     if out_dir is not None and can_update_best and sel_ser < best_val_ser:
                         best_val_ser = sel_ser
-                        atomic_save_checkpoint(
-                            out_dir / "uni_omr_v2_best.pt",
-                            _stamp_iteration(
-                                {
-                                    "step": step,
-                                    "val_ser": best_val_ser,
-                                    "mean_val_ser": float(eval_rec["mean_val_ser"]),
-                                    "composite_val_ser": best_val_ser,
-                                    "fullpage_val_ser": eval_rec.get("fullpage_val_ser"),
-                                    "fullpage_hw_val_ser": eval_rec.get("fullpage_hw_val_ser"),
-                                    "cfg": asdict(cfg),
-                                    "config": asdict(cfg),
-                                    "vocab": _model_vocab_list(cfg),
-                                    "model": {k: v.detach().cpu() for k, v in model.state_dict().items()},
-                                },
-                                cfg,
-                                str(getattr(args, "preset", "") or ""),
-                            ),
+                        best_path = out_dir / "uni_omr_v2_best.pt"
+                        if ckpt_executor is not None:
+                            _wait_pending_ckpt()
+                        best_payload = _stamp_iteration(
+                            {
+                                "step": step,
+                                "val_ser": best_val_ser,
+                                "mean_val_ser": float(eval_rec["mean_val_ser"]),
+                                "composite_val_ser": best_val_ser,
+                                "fullpage_val_ser": eval_rec.get("fullpage_val_ser"),
+                                "fullpage_hw_val_ser": eval_rec.get("fullpage_hw_val_ser"),
+                                "cfg": asdict(cfg),
+                                "config": asdict(cfg),
+                                "vocab": _model_vocab_list(cfg),
+                                "model": (
+                                    _snapshot_to_cpu(model.state_dict())
+                                    if ckpt_executor is not None
+                                    else {k: v.detach().cpu() for k, v in model.state_dict().items()}
+                                ),
+                            },
+                            cfg,
+                            str(getattr(args, "preset", "") or ""),
                         )
-                        print(f"  [best @ step {step}] updated uni_omr_v2_best.pt (composite_ser={best_val_ser:.4f})", flush=True)
+                        if ckpt_executor is not None:
+                            pending_ckpt_future = ckpt_executor.submit(
+                                atomic_save_checkpoint,
+                                best_path,
+                                best_payload,
+                            )
+                            print(
+                                f"  [best @ step {step}] queued async uni_omr_v2_best.pt (composite_ser={best_val_ser:.4f})",
+                                flush=True,
+                            )
+                        else:
+                            atomic_save_checkpoint(best_path, best_payload)
+                            print(
+                                f"  [best @ step {step}] updated uni_omr_v2_best.pt (composite_ser={best_val_ser:.4f})",
+                                flush=True,
+                            )
                 if gpu_ema is not None:
                     with gpu_ema.swap_into(model, qat_ctrl=qat_ctrl):
                         ema_eval = _run_eval_suite(f"{step} EMA")
@@ -5552,27 +5805,46 @@ def run_train_v2(args: argparse.Namespace) -> Dict[str, Any]:
                     ema_ser = float(ema_eval["composite_val_ser"])
                     if out_dir is not None and can_update_best and ema_ser < best_ema_ser:
                         best_ema_ser = ema_ser
-                        atomic_save_checkpoint(
-                            out_dir / "uni_omr_v2_ema_best.pt",
-                            _stamp_iteration(
-                                {
-                                    "step": step,
-                                    "val_ser": best_ema_ser,
-                                    "mean_val_ser": float(ema_eval["mean_val_ser"]),
-                                    "composite_val_ser": best_ema_ser,
-                                    "fullpage_val_ser": ema_eval.get("fullpage_val_ser"),
-                                    "fullpage_hw_val_ser": ema_eval.get("fullpage_hw_val_ser"),
-                                    "ema_decay": gpu_ema_decay,
-                                    "cfg": asdict(cfg),
-                                    "config": asdict(cfg),
-                                    "vocab": _model_vocab_list(cfg),
-                                    "model": gpu_ema.cpu_state_dict(model),
-                                },
-                                cfg,
-                                str(getattr(args, "preset", "") or ""),
-                            ),
+                        ema_best_path = out_dir / "uni_omr_v2_ema_best.pt"
+                        if ckpt_executor is not None:
+                            _wait_pending_ckpt()
+                        ema_best_payload = _stamp_iteration(
+                            {
+                                "step": step,
+                                "val_ser": best_ema_ser,
+                                "mean_val_ser": float(ema_eval["mean_val_ser"]),
+                                "composite_val_ser": best_ema_ser,
+                                "fullpage_val_ser": ema_eval.get("fullpage_val_ser"),
+                                "fullpage_hw_val_ser": ema_eval.get("fullpage_hw_val_ser"),
+                                "ema_decay": gpu_ema_decay,
+                                "cfg": asdict(cfg),
+                                "config": asdict(cfg),
+                                "vocab": _model_vocab_list(cfg),
+                                "model": _snapshot_ema_state_dict(
+                                    gpu_ema,
+                                    model,
+                                    copy_cpu_tensors=(ckpt_executor is not None),
+                                ),
+                            },
+                            cfg,
+                            str(getattr(args, "preset", "") or ""),
                         )
-                        print(f"  [ema_best @ step {step}] updated uni_omr_v2_ema_best.pt (composite_ser={best_ema_ser:.4f})", flush=True)
+                        if ckpt_executor is not None:
+                            pending_ckpt_future = ckpt_executor.submit(
+                                atomic_save_checkpoint,
+                                ema_best_path,
+                                ema_best_payload,
+                            )
+                            print(
+                                f"  [ema_best @ step {step}] queued async uni_omr_v2_ema_best.pt (composite_ser={best_ema_ser:.4f})",
+                                flush=True,
+                            )
+                        else:
+                            atomic_save_checkpoint(ema_best_path, ema_best_payload)
+                            print(
+                                f"  [ema_best @ step {step}] updated uni_omr_v2_ema_best.pt (composite_ser={best_ema_ser:.4f})",
+                                flush=True,
+                            )
                     elif out_dir is not None and not can_update_best:
                         print(
                             f"  [ema_best @ step {step}] skipped update (step < best_min_step={best_min_step}, "

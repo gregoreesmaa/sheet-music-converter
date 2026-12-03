@@ -199,6 +199,45 @@ class RMSNorm(_BaseRMSNorm):
         return x * norm * self.weight
 
 
+class GroupNorm(nn.GroupNorm):
+    """BF16/FP16-preserving GroupNorm under AMP autocast (zero state_dict change)."""
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        if torch.is_autocast_enabled(x.device.type) and not torch.onnx.is_in_onnx_export():
+            dt = torch.get_autocast_dtype(x.device.type)
+            if dt in (torch.bfloat16, torch.float16):
+                w = self.weight.to(dt) if self.weight is not None else None
+                b = self.bias.to(dt) if self.bias is not None else None
+                with torch.amp.autocast(device_type=x.device.type, enabled=False):
+                    return F.group_norm(x.to(dt), self.num_groups, w, b, self.eps)
+        return super().forward(x)
+
+
+def _fused_unit_rms_norm(x: torch.Tensor, dim: int, eps: float) -> torch.Tensor:
+    """Apply weightless ``F.rms_norm`` preserving BF16/FP16 under autocast."""
+    if x.dtype in (torch.bfloat16, torch.float16):
+        with torch.amp.autocast(device_type=x.device.type, enabled=False):
+            return F.rms_norm(x, (dim,), None, eps)
+    return F.rms_norm(x, (dim,), None, eps)
+
+
+class _UniqueIndexSelect(torch.autograd.Function):
+    """Non-atomic backward for unique-index row gather via ``index_copy_``."""
+
+    @staticmethod
+    def forward(ctx: Any, x: torch.Tensor, idx: torch.Tensor) -> torch.Tensor:
+        ctx.save_for_backward(idx)
+        ctx.num_rows = int(x.shape[0])
+        return x.index_select(0, idx)
+
+    @staticmethod
+    def backward(ctx: Any, grad_out: torch.Tensor) -> Tuple[torch.Tensor, None]:
+        (idx,) = ctx.saved_tensors
+        grad_x = grad_out.new_zeros((ctx.num_rows,) + tuple(grad_out.shape[1:]))
+        grad_x.index_copy_(0, idx, grad_out)
+        return grad_x, None
+
+
 class MTPHead(_BaseMTPHead):
     """ONNX-safe MTP projection head using v2 fused ``RMSNorm`` (zero state_dict change)."""
 
@@ -275,6 +314,39 @@ def _apply_rope_single(x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor) ->
 
 _CUDA_SDPA_BACKENDS_CACHE: Dict[int, List[Any]] = {}
 _DEVICE_VRAM_GB_CACHE: Dict[int, float] = {}
+_VALID_MUSIC_BODY_CACHE: Dict[Tuple[torch.device, torch.dtype], torch.Tensor] = {}
+_TEXT_OPEN_LUT_CACHE: Dict[Tuple[int, torch.device], torch.Tensor] = {}
+_POS_WEIGHT_CACHE: Dict[Tuple[float, torch.device], torch.Tensor] = {}
+
+
+def _get_valid_music_body_pool(device: torch.device, dtype: torch.dtype) -> torch.Tensor:
+    key = (device, dtype)
+    pool = _VALID_MUSIC_BODY_CACHE.get(key)
+    if pool is None:
+        pool = torch.tensor(bekern_full.VALID_MUSIC_BODY_TOKEN_IDS, device=device, dtype=dtype)
+        _VALID_MUSIC_BODY_CACHE[key] = pool
+    return pool
+
+
+def _get_text_open_lut(vocab_size: int, device: torch.device) -> torch.Tensor:
+    key = (int(vocab_size), device)
+    lut = _TEXT_OPEN_LUT_CACHE.get(key)
+    if lut is None:
+        lut = torch.zeros(int(vocab_size), device=device, dtype=torch.bool)
+        valid_ids = [int(tid) for tid in bekern_full.TEXT_SPAN_OPEN_TOKEN_IDS if 0 <= int(tid) < int(vocab_size)]
+        if valid_ids:
+            lut[torch.tensor(valid_ids, device=device, dtype=torch.long)] = True
+        _TEXT_OPEN_LUT_CACHE[key] = lut
+    return lut
+
+
+def _get_pos_weight_tensor(val: float, device: torch.device) -> torch.Tensor:
+    key = (float(val), device)
+    t = _POS_WEIGHT_CACHE.get(key)
+    if t is None:
+        t = torch.tensor(float(val), device=device, dtype=torch.float32)
+        _POS_WEIGHT_CACHE[key] = t
+    return t
 
 
 def _get_cuda_sdpa_backends(device: torch.device) -> List[Any]:
@@ -297,10 +369,23 @@ def _get_cuda_sdpa_backends(device: torch.device) -> List[Any]:
                     _SDPBackend.EFFICIENT_ATTENTION,
                     _SDPBackend.MATH,
                 ]
+                if major >= 9 and hasattr(_SDPBackend, "CUDNN_ATTENTION"):
+                    backends = [_SDPBackend.CUDNN_ATTENTION] + backends
         except Exception:
             pass
     _CUDA_SDPA_BACKENDS_CACHE[idx] = backends
     return backends
+
+
+def _should_pad_diff_qk(device: torch.device, in_onnx: bool) -> bool:
+    """Return True when FlashAttention-2 / cuDNN SDPA is active and benefits from d_qk == d_v."""
+    if in_onnx or device.type != "cuda" or _SDPBackend is None:
+        return False
+    backends = _get_cuda_sdpa_backends(device)
+    return (
+        (hasattr(_SDPBackend, "FLASH_ATTENTION") and _SDPBackend.FLASH_ATTENTION in backends)
+        or (hasattr(_SDPBackend, "CUDNN_ATTENTION") and _SDPBackend.CUDNN_ATTENTION in backends)
+    )
 
 
 def _get_device_vram_gb(device: torch.device) -> float:
@@ -322,6 +407,8 @@ def _get_grad_ckpt_thresholds(device: torch.device) -> Tuple[int, int, int]:
     """Return ``(global_thr, dec_full_thr, dec_ffn_thr)`` scaled by total GPU VRAM."""
     vram_gb = _get_device_vram_gb(device)
     if vram_gb >= 64.0:
+        return (24576, 16384, 8192)
+    if vram_gb >= 32.0:
         return (12288, 8192, 4096)
     if vram_gb >= 20.0:
         return (6400, 4096, 2048)
@@ -335,12 +422,15 @@ def _sdpa(
     attn_mask: Optional[torch.Tensor] = None,
     is_causal: bool = False,
     enable_gqa: bool = False,
+    scale: Optional[float] = None,
 ) -> torch.Tensor:
-    """SDPA wrapper: FlashAttention-2 -> CUTLASS on Linux Ampere+, CUTLASS on Windows (avoids cuDNN 9.10 stalls)."""
+    """SDPA wrapper: cuDNN (Hopper+) -> FlashAttention-2 -> CUTLASS on Linux, CUTLASS on Windows."""
     sdpa_kwargs: Dict[str, Any] = dict(attn_mask=attn_mask, dropout_p=0.0, is_causal=is_causal)
     if enable_gqa:
         sdpa_kwargs["enable_gqa"] = True
-    if q.device.type == "cuda" and _sdpa_kernel is not None:
+    if scale is not None:
+        sdpa_kwargs["scale"] = scale
+    if q.device.type == "cuda" and _sdpa_kernel is not None and not torch.compiler.is_compiling():
         backends = _get_cuda_sdpa_backends(q.device)
         if _SDPA_HAS_SET_PRIORITY:
             with _sdpa_kernel(backends, set_priority=True):
@@ -824,11 +914,11 @@ class AnisotropicMusicBlock(nn.Module):
         self.dw_horiz = nn.Conv2d(c4, c4, kernel_size=(1, 9), padding=(0, 4), groups=c4, bias=False)
         self.dw_vert = nn.Conv2d(c4, c4, kernel_size=(9, 1), padding=(4, 0), groups=c4, bias=False)
         self.dw_local = nn.Conv2d(c4, c4, kernel_size=(3, 3), padding=(1, 1), groups=c4, bias=False)
-        self.gn1 = nn.GroupNorm(g, channels)
+        self.gn1 = GroupNorm(g, channels)
 
         self.pw1 = nn.Conv2d(channels, hidden, kernel_size=1, bias=False)
         self.pw2 = nn.Conv2d(hidden, channels, kernel_size=1, bias=False)
-        self.gn2 = nn.GroupNorm(g, channels)
+        self.gn2 = GroupNorm(g, channels)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         x_h, x_v, x_l, x_id = torch.split(x, self.split_sizes, dim=1)
@@ -852,7 +942,7 @@ class _AnisoStage(nn.Module):
         g = _group_count(out_ch, 16)
         self.down = nn.Sequential(
             nn.Conv2d(in_ch, out_ch, kernel_size=3, stride=stride, padding=1, bias=False),
-            nn.GroupNorm(g, out_ch),
+            GroupNorm(g, out_ch),
             nn.SiLU(inplace=True),
         )
         self.blocks = nn.Sequential(
@@ -869,10 +959,10 @@ class _P2LateralFuse(nn.Module):
     def __init__(self, p2_ch: int, target_ch: int) -> None:
         super().__init__()
         self.proj = nn.Conv2d(p2_ch * 4, target_ch, kernel_size=1, bias=False)
-        self.norm = nn.GroupNorm(_group_count(target_ch, 16), target_ch)
+        self.norm = GroupNorm(_group_count(target_ch, 16), target_ch)
 
     def forward(self, p2_unshuffled: torch.Tensor, target_hw: Tuple[int, int]) -> torch.Tensor:
-        out = F.silu(self.norm(self.proj(p2_unshuffled)))
+        out = F.silu(self.norm(self.proj(p2_unshuffled)), inplace=True)
         if out.shape[-2:] != target_hw:
             out = F.interpolate(out, size=target_hw, mode="bilinear", align_corners=False)
         return out
@@ -915,7 +1005,7 @@ class AnisotropicMusicBackbone(nn.Module):
 
         self.mixstyle = MixStyle2d(p=mixstyle_prob, alpha=0.1)
         self.proj = nn.Conv2d(c4, d_model, kernel_size=1, bias=False)
-        self.out_norm = nn.GroupNorm(_group_count(d_model, 16), d_model)
+        self.out_norm = GroupNorm(_group_count(d_model, 16), d_model)
 
     def forward(
         self,
@@ -1024,7 +1114,7 @@ class AspectNormalizedRoPE2D(nn.Module):
         half_dim = head_dim // 2
         inv_freq = 1.0 / (base ** (torch.arange(0, half_dim, 2, dtype=torch.float32) / half_dim))
         self.register_buffer("inv_freq", inv_freq, persistent=False)
-        self._grid_cache: "OrderedDict[Tuple[int, int, torch.device, torch.dtype], Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]]" = OrderedDict()
+        self._grid_cache: "OrderedDict[Tuple[int, int, torch.device, torch.dtype], Tuple[torch.Tensor, torch.Tensor]]" = OrderedDict()
         self._max_cache_size: int = 32
 
     def _get_grid_cos_sin(
@@ -1033,7 +1123,7 @@ class AspectNormalizedRoPE2D(nn.Module):
         w_p: int,
         device: torch.device,
         dtype: torch.dtype,
-    ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
         key = (h_p, w_p, device, dtype)
         cached = _lru_get(self._grid_cache, key)
         if cached is not None:
@@ -1068,7 +1158,9 @@ class AspectNormalizedRoPE2D(nn.Module):
             cos_center = torch.cat([cos_ch, cos_ch], dim=-1)
             sin_center = torch.cat([sin_ch, sin_ch], dim=-1)
 
-            val = (cos_grid, sin_grid, cos_center, sin_center)
+            cos_ext = torch.cat([cos_grid, cos_center], dim=0)
+            sin_ext = torch.cat([sin_grid, sin_center], dim=0)
+            val = (cos_ext, sin_ext)
             _lru_put(self._grid_cache, key, val, self._max_cache_size)
             return val
 
@@ -1080,6 +1172,7 @@ class AspectNormalizedRoPE2D(nn.Module):
         dtype: torch.dtype,
         coords: Optional[torch.Tensor] = None,
         is_full_grid: bool = False,
+        kept_idx_ext: Optional[torch.Tensor] = None,
     ) -> Tuple[torch.Tensor, torch.Tensor]:
         """Fast cached 2D-RoPE lookup for router-indexed grid tokens (exact parity with ``forward``)."""
         if self.training and self.rope_jitter > 0.0:
@@ -1087,17 +1180,23 @@ class AspectNormalizedRoPE2D(nn.Module):
                 raise ValueError("coords must be provided when rope_jitter > 0 during training")
             return self.forward(coords, grid_hw=grid_hw, dtype=dtype)
         h_p, w_p = int(grid_hw[0]), int(grid_hw[1])
-        cos_grid, sin_grid, cos_center, sin_center = self._get_grid_cos_sin(h_p, w_p, kept_idx.device, dtype)
+        cos_ext, sin_ext = self._get_grid_cos_sin(h_p, w_p, kept_idx.device, dtype)
         B = kept_idx.shape[0]
         if is_full_grid and n_bg_summary == 0:
-            cos = cos_grid.unsqueeze(0).expand(B, -1, -1)
-            sin = sin_grid.unsqueeze(0).expand(B, -1, -1)
+            n_grid = h_p * w_p
+            cos = cos_ext[:n_grid].unsqueeze(0).expand(B, -1, -1)
+            sin = sin_ext[:n_grid].unsqueeze(0).expand(B, -1, -1)
         else:
-            cos = cos_grid[kept_idx]
-            sin = sin_grid[kept_idx]
-            if n_bg_summary > 0:
-                cos = torch.cat([cos, cos_center.expand(B, n_bg_summary, -1)], dim=1)
-                sin = torch.cat([sin, sin_center.expand(B, n_bg_summary, -1)], dim=1)
+            if kept_idx_ext is None:
+                if n_bg_summary > 0:
+                    bg_idx = torch.full(
+                        (B, n_bg_summary), h_p * w_p, device=kept_idx.device, dtype=kept_idx.dtype
+                    )
+                    kept_idx_ext = torch.cat([kept_idx, bg_idx], dim=1)
+                else:
+                    kept_idx_ext = kept_idx
+            cos = F.embedding(kept_idx_ext, cos_ext)
+            sin = F.embedding(kept_idx_ext, sin_ext)
         return cos.unsqueeze(1), sin.unsqueeze(1)
 
     def forward(
@@ -1157,10 +1256,13 @@ class _SelfAttention(nn.Module):
     ) -> torch.Tensor:
         B, L, _ = x.shape
         q, k, v = self.qkv_proj(x).chunk(3, dim=-1)
-        q = self.q_norm(q.view(B, L, self.n_heads, self.head_dim)).transpose(1, 2)
-        k = self.k_norm(k.view(B, L, self.n_heads, self.head_dim)).transpose(1, 2)
+        q = self.q_norm(q.view(B, L, self.n_heads, self.head_dim))
+        k = self.k_norm(k.view(B, L, self.n_heads, self.head_dim))
+        # Apply RoPE in contiguous (B, L, H, Dh) layout before transposing to (B, H, L, Dh)
+        q, k = apply_rope(q, k, rope_cos.transpose(1, 2), rope_sin.transpose(1, 2))
+        q = q.transpose(1, 2)
+        k = k.transpose(1, 2)
         v = v.view(B, L, self.n_heads, self.head_dim).transpose(1, 2)
-        q, k = apply_rope(q, k, rope_cos, rope_sin)
         out = _sdpa(q, k, v, attn_mask=None, is_causal=False)
         out = out.transpose(1, 2).reshape(B, L, self.d_model)
         return self.o_proj(out)
@@ -1305,7 +1407,7 @@ class InkTokenRouterV2(nn.Module):
         hidden = max(32, int(router_hidden))
         self.saliency_net = nn.Sequential(
             nn.Conv2d(d_model, hidden, kernel_size=3, padding=1, bias=False),
-            nn.GroupNorm(_group_count(hidden, 8), hidden),
+            GroupNorm(_group_count(hidden, 8), hidden),
             nn.SiLU(inplace=True),
             nn.Conv2d(hidden, 1, kernel_size=1, bias=True),
         )
@@ -1316,7 +1418,7 @@ class InkTokenRouterV2(nn.Module):
         self.bg_val_proj = nn.Linear(d_model, d_model, bias=False)
         self.bg_out_norm = RMSNorm(d_model)
         self._inv_sqrt_d: float = 1.0 / math.sqrt(d_model)
-        self._grid_cache: "OrderedDict[Tuple[int, int, torch.device], Tuple[torch.Tensor, torch.Tensor]]" = OrderedDict()
+        self._grid_cache: "OrderedDict[Tuple[int, int, torch.device], torch.Tensor]" = OrderedDict()
         self._grid_cache_max: int = 64
 
     @staticmethod
@@ -1361,16 +1463,19 @@ class InkTokenRouterV2(nn.Module):
         # Edge-connected dark-border mask: 2 cumsums (0 flips) — bit-identical to 4-edge scan.
         # Since (luma < dark_thr) implies bright_i == 0 (dark_thr <= bright_thr),
         # cs_y == cs_y[:, :, -1:, :] iff no bright pixel at y..H-1.
-        bright_i = (luma >= bright_thr).to(torch.int32)
-        cs_y = bright_i.cumsum(dim=2)
-        cs_x = bright_i.cumsum(dim=3)
+        in_onnx = torch.onnx.is_in_onnx_export()
+        cs_dtype = torch.int16 if (max(_lh, _lw) < 32767 and not in_onnx) else torch.int32
+        bright_i = (luma >= bright_thr).to(cs_dtype)
+        cs_y = bright_i.cumsum(dim=2, dtype=cs_dtype)
+        cs_x = bright_i.cumsum(dim=3, dtype=cs_dtype)
         edge_dark = (
             (cs_y == 0)
             | (cs_y == cs_y[:, :, -1:, :])
             | (cs_x == 0)
             | (cs_x == cs_x[:, :, :, -1:])
         )
-        border_px = (edge_dark & (luma < dark_thr)).to(luma.dtype)
+        dil_dtype = torch.float16 if (not in_onnx) else luma.dtype
+        border_px = (edge_dark & (luma < dark_thr)).to(dil_dtype)
 
         # Dilate ONLY the outer border mask by 6px in pixel space (separable 1x13 + 13x1)
         border_dilated_px = F.max_pool2d(
@@ -1378,7 +1483,7 @@ class InkTokenRouterV2(nn.Module):
             kernel_size=(13, 1),
             stride=1,
             padding=(6, 0),
-        )
+        ).to(luma.dtype)
         paper_px = (1.0 - border_dilated_px).clamp_(0.0, 1.0)
 
         local_bg = F.avg_pool2d(
@@ -1446,15 +1551,15 @@ class InkTokenRouterV2(nn.Module):
         ink_target: Optional[torch.Tensor] = None
         paper_mask_grid: Optional[torch.Tensor] = None
         if images is not None:
-            local_ink_grid, paper_gate, paper_mask_grid = self._compute_ink_and_paper_gate(
+            local_ink_grid_f32, paper_gate, paper_mask_grid = self._compute_ink_and_paper_gate(
                 images, H_p, W_p, patch_stride_hw=self.patch_stride_hw
             )
-            local_ink_grid = local_ink_grid.to(saliency_logits.dtype)
+            local_ink_grid = local_ink_grid_f32.to(saliency_logits.dtype)
             paper_gate = paper_gate.to(saliency_logits.dtype)
             saliency_prob = saliency_prob * paper_gate
             flat_ink: Optional[torch.Tensor] = None
             if getattr(self, "adaptive_ink_target", False):
-                flat_ink = local_ink_grid.flatten(1).float()
+                flat_ink = local_ink_grid_f32.flatten(1)
                 flat_paper = paper_mask_grid.flatten(1)
                 if torch.onnx.is_in_onnx_export():
                     k30 = max(1, min(N, int(round(0.30 * max(0, N - 1))) + 1))
@@ -1463,10 +1568,10 @@ class InkTokenRouterV2(nn.Module):
                     # Sync-free exact linear-interpolation 30th percentile over valid paper tokens
                     sorted_ink, _ = flat_ink.masked_fill(~flat_paper, float("inf")).sort(dim=1)
                     n_valid = flat_paper.sum(dim=1)
-                    pos = (n_valid - 1).clamp(min=0).to(torch.float64) * 0.30
+                    pos = (n_valid - 1).clamp(min=0).to(torch.float32) * 0.30
                     lo = pos.floor().to(torch.long)
                     hi = pos.ceil().to(torch.long)
-                    frac = (pos - lo.to(torch.float64)).to(flat_ink.dtype).unsqueeze(1)
+                    frac = (pos - lo.to(torch.float32)).unsqueeze(1)
                     v_lo = sorted_ink.gather(1, lo.unsqueeze(1))
                     v_hi = sorted_ink.gather(1, hi.unsqueeze(1))
                     q30 = v_lo + frac * (v_hi - v_lo)
@@ -1481,7 +1586,7 @@ class InkTokenRouterV2(nn.Module):
             else:
                 ink_target = ((local_ink_grid > 0.04) & paper_mask_grid).to(saliency_logits.dtype)
             if self.use_ink_prior:
-                flat_f = flat_ink if flat_ink is not None else local_ink_grid.flatten(1).float()
+                flat_f = flat_ink if flat_ink is not None else local_ink_grid_f32.flatten(1)
                 denom = (
                     (flat_f.mean(dim=-1) + 2.5 * flat_f.std(dim=-1, unbiased=False))
                     .clamp(min=1e-4)
@@ -1503,21 +1608,20 @@ class InkTokenRouterV2(nn.Module):
         )
 
         gkey = (H_p, W_p, feat_2d.device)
-        cached_grid = _lru_get(self._grid_cache, gkey)
-        if cached_grid is None:
+        base_coords_ext = _lru_get(self._grid_cache, gkey)
+        if base_coords_ext is None:
             ys = torch.arange(H_p, device=feat_2d.device, dtype=torch.float32)
             xs = torch.arange(W_p, device=feat_2d.device, dtype=torch.float32)
             grid_y, grid_x = torch.meshgrid(ys, xs, indexing="ij")
-            base_coords = torch.stack([grid_y.reshape(-1), grid_x.reshape(-1)], dim=-1).unsqueeze(0)
+            base_coords = torch.stack([grid_y.reshape(-1), grid_x.reshape(-1)], dim=-1)
             base_center = torch.tensor(
-                [[[(H_p - 1) * 0.5, (W_p - 1) * 0.5]]],
+                [[(H_p - 1) * 0.5, (W_p - 1) * 0.5]],
                 device=feat_2d.device,
                 dtype=torch.float32,
             )
-            _lru_put(self._grid_cache, gkey, (base_coords, base_center), self._grid_cache_max)
-        else:
-            base_coords, base_center = cached_grid
-        grid_coords = base_coords.expand(B, -1, -1)
+            base_coords_ext = torch.cat([base_coords, base_center], dim=0)
+            _lru_put(self._grid_cache, gkey, base_coords_ext, self._grid_cache_max)
+        grid_coords = base_coords_ext[:N].unsqueeze(0).expand(B, -1, -1)
 
         if self.dynamic_routing and keep_ratio_override is None:
             if self.training:
@@ -1535,15 +1639,18 @@ class InkTokenRouterV2(nn.Module):
                         flat_paper_p10 = paper_mask_grid.flatten(1)
                         sorted_sc, _ = sf.masked_fill(~flat_paper_p10, float("inf")).sort(dim=1)
                         n_valid_p10 = flat_paper_p10.sum(dim=1)
-                        pos10 = (n_valid_p10 - 1).clamp(min=0).to(torch.float64) * 0.10
+                        pos10 = (n_valid_p10 - 1).clamp(min=0).to(torch.float32) * 0.10
                         lo10 = pos10.floor().to(torch.long)
                         hi10 = pos10.ceil().to(torch.long)
-                        frac10 = (pos10 - lo10.to(torch.float64)).to(sf.dtype).unsqueeze(1)
+                        frac10 = (pos10 - lo10.to(torch.float32)).unsqueeze(1)
                         v_lo10 = sorted_sc.gather(1, lo10.unsqueeze(1))
                         v_hi10 = sorted_sc.gather(1, hi10.unsqueeze(1))
                         q10_masked = v_lo10 + frac10 * (v_hi10 - v_lo10)
-                        q10_fallback = torch.quantile(sf, 0.10, dim=1, keepdim=True)
-                        p10 = torch.where(n_valid_p10.unsqueeze(1) > 0, q10_masked, q10_fallback).to(score_flat.dtype)
+                        if bool((n_valid_p10 == 0).any()):
+                            q10_fallback = torch.quantile(sf, 0.10, dim=1, keepdim=True)
+                            p10 = torch.where(n_valid_p10.unsqueeze(1) > 0, q10_masked, q10_fallback).to(score_flat.dtype)
+                        else:
+                            p10 = q10_masked.to(score_flat.dtype)
                     else:
                         p10 = torch.quantile(score_flat.float(), 0.10, dim=1, keepdim=True).to(score_flat.dtype)
                     thr = max(self.saliency_thr, 0.15)
@@ -1566,6 +1673,7 @@ class InkTokenRouterV2(nn.Module):
                 "k_kept": N,
                 "n_bg_summary": 0,
                 "kept_idx": kept_idx,
+                "kept_idx_ext": kept_idx,
                 "saliency_map": score,
                 "saliency_logits": saliency_logits,
                 "ink_target": ink_target,
@@ -1578,21 +1686,33 @@ class InkTokenRouterV2(nn.Module):
         max_kept = max(1, self.max_mem_tokens - self.n_bg_summary)
         k = max(1, min(k, N - 1 if N > 1 else 1, max_kept))
 
-        _, topk_idx = torch.topk(score_flat, k=k, dim=1, largest=True, sorted=False)
-        kept_idx, _ = torch.sort(topk_idx, dim=1)
+        in_onnx = torch.onnx.is_in_onnx_export()
+        _, topk_idx = torch.topk(score_flat.detach(), k=k, dim=1, largest=True, sorted=False)
+        if (not in_onnx) and N <= 2_147_483_647:
+            kept_idx = torch.sort(topk_idx.to(torch.int32), dim=1).values.to(torch.long)
+        else:
+            kept_idx, _ = torch.sort(topk_idx, dim=1)
 
         kept_scores = torch.gather(score_flat, 1, kept_idx)
         kept_gate = (0.5 + 0.5 * torch.sigmoid(kept_scores)).unsqueeze(-1)
 
-        if not torch.onnx.is_in_onnx_export():
+        if not in_onnx:
             batch_off = (torch.arange(B, device=kept_idx.device, dtype=kept_idx.dtype) * N).unsqueeze(1)
             flat_idx = (kept_idx + batch_off).reshape(-1)
-            kept_tokens = tokens_flat.reshape(B * N, D).index_select(0, flat_idx).view(B, k, D) * kept_gate
+            kept_tokens = (
+                _UniqueIndexSelect.apply(tokens_flat.reshape(B * N, D), flat_idx).view(B, k, D) * kept_gate
+            )
         else:
             idx_feat = kept_idx.unsqueeze(-1).expand(-1, -1, D)
             kept_tokens = torch.gather(tokens_flat, 1, idx_feat) * kept_gate
 
-        kept_coords = base_coords[0][kept_idx]
+        if self.n_bg_summary > 0:
+            bg_idx = torch.full((B, self.n_bg_summary), N, device=kept_idx.device, dtype=kept_idx.dtype)
+            kept_idx_ext = torch.cat([kept_idx, bg_idx], dim=1)
+        else:
+            kept_idx_ext = kept_idx
+
+        out_coords = F.embedding(kept_idx_ext, base_coords_ext)
 
         kept_mask = torch.zeros(B, N, device=feat_2d.device, dtype=torch.bool)
         kept_mask.scatter_(1, kept_idx, True)
@@ -1603,15 +1723,12 @@ class InkTokenRouterV2(nn.Module):
                 n_ink = tgt_mask.sum(dim=1)
                 kept_ink = (tgt_mask & kept_mask).sum(dim=1)
                 has_ink = n_ink > 0
-                if bool(has_ink.any()):
-                    per_sample = torch.where(
-                        has_ink,
-                        kept_ink.float() / n_ink.clamp(min=1).float(),
-                        torch.ones_like(n_ink, dtype=torch.float32),
-                    )
-                    ink_recall = float(per_sample.mean().item())
-                else:
-                    ink_recall = 1.0
+                per_sample = torch.where(
+                    has_ink,
+                    kept_ink.float() / n_ink.clamp(min=1).float(),
+                    torch.ones_like(n_ink, dtype=torch.float32),
+                )
+                ink_recall = float(per_sample.mean().item())
         else:
             ink_recall = 1.0
 
@@ -1625,9 +1742,7 @@ class InkTokenRouterV2(nn.Module):
         pooled = torch.bmm(bg_attn, tokens_flat)
         bg_tokens = self.bg_out_norm(self.bg_val_proj(pooled))
 
-        center_coord = base_center.expand(B, self.n_bg_summary, 2)
         out_tokens = torch.cat([kept_tokens, bg_tokens], dim=1)
-        out_coords = torch.cat([kept_coords, center_coord], dim=1)
 
         info = {
             "n_in": N,
@@ -1635,6 +1750,7 @@ class InkTokenRouterV2(nn.Module):
             "k_kept": k,
             "n_bg_summary": self.n_bg_summary,
             "kept_idx": kept_idx,
+            "kept_idx_ext": kept_idx_ext,
             "saliency_map": score,
             "saliency_logits": saliency_logits,
             "ink_target": ink_target,
@@ -1652,7 +1768,7 @@ class GlobalEncoderLayer(nn.Module):
         self.self_attn = _SelfAttention(d_model, n_heads)
         self.norm2 = RMSNorm(d_model)
         self.ffn = SwiGLU(d_model, d_ff, dropout=dropout)
-        self.drop = nn.Dropout(dropout)
+        self.drop = nn.Dropout(dropout, inplace=True)
 
     def forward(self, x: torch.Tensor, rope_cos: torch.Tensor, rope_sin: torch.Tensor) -> torch.Tensor:
         x = x + self.drop(self.self_attn(self.norm1(x), rope_cos=rope_cos, rope_sin=rope_sin))
@@ -1724,7 +1840,7 @@ class HybridAxialMergerEncoder(nn.Module):
             for _ in range(cfg.n_global_layers)
         ])
         self.enc_norm = RMSNorm(d_model)
-        self._pos2d_grid_cache: "OrderedDict[Tuple[int, int, torch.device, torch.dtype], Tuple[torch.Tensor, torch.Tensor]]" = OrderedDict()
+        self._pos2d_grid_cache: "OrderedDict[Tuple[int, int, torch.device, torch.dtype], torch.Tensor]" = OrderedDict()
         self._pos2d_cache_max: int = 32
         self._reg_rope_cache: "OrderedDict[Tuple[torch.device, torch.dtype, int], Tuple[torch.Tensor, torch.Tensor]]" = OrderedDict()
         self._reg_rope_cache_max: int = 8
@@ -1735,7 +1851,7 @@ class HybridAxialMergerEncoder(nn.Module):
         w_p: int,
         device: torch.device,
         dtype: torch.dtype,
-    ) -> Tuple[torch.Tensor, torch.Tensor]:
+    ) -> torch.Tensor:
         key = (h_p, w_p, device, dtype)
         cached = _lru_get(self._pos2d_grid_cache, key)
         if cached is not None:
@@ -1768,9 +1884,9 @@ class HybridAxialMergerEncoder(nn.Module):
                 pe_c = F.pad(pe_c, (0, d - pe_c.shape[-1]))
             pe_center = pe_c.to(dtype)
 
-            val = (pe_grid, pe_center)
-            _lru_put(self._pos2d_grid_cache, key, val, self._pos2d_cache_max)
-            return val
+            pe_ext = torch.cat([pe_grid, pe_center], dim=0)
+            _lru_put(self._pos2d_grid_cache, key, pe_ext, self._pos2d_cache_max)
+            return pe_ext
 
     def _sinusoidal_pos2d_indexed(
         self,
@@ -1779,16 +1895,22 @@ class HybridAxialMergerEncoder(nn.Module):
         n_bg_summary: int,
         dtype: torch.dtype,
         is_full_grid: bool = False,
+        kept_idx_ext: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         h_p, w_p = int(grid_hw[0]), int(grid_hw[1])
-        pe_grid, pe_center = self._get_pos2d_grid(h_p, w_p, kept_idx.device, dtype)
+        pe_ext = self._get_pos2d_grid(h_p, w_p, kept_idx.device, dtype)
         B = kept_idx.shape[0]
         if is_full_grid and n_bg_summary == 0:
-            return pe_grid.unsqueeze(0).expand(B, -1, -1)
-        pe = pe_grid[kept_idx]
-        if n_bg_summary > 0:
-            pe = torch.cat([pe, pe_center.expand(B, n_bg_summary, -1)], dim=1)
-        return pe
+            return pe_ext[: h_p * w_p].unsqueeze(0).expand(B, -1, -1)
+        if kept_idx_ext is None:
+            if n_bg_summary > 0:
+                bg_idx = torch.full(
+                    (B, n_bg_summary), h_p * w_p, device=kept_idx.device, dtype=kept_idx.dtype
+                )
+                kept_idx_ext = torch.cat([kept_idx, bg_idx], dim=1)
+            else:
+                kept_idx_ext = kept_idx
+        return F.embedding(kept_idx_ext, pe_ext)
 
     def _sinusoidal_pos2d(
         self,
@@ -1857,11 +1979,17 @@ class HybridAxialMergerEncoder(nn.Module):
         # and slice them off after global layers so DeepStack/decoder shapes remain identical.
         grid_hw = router_info["grid_hw"]
         kept_idx = router_info["kept_idx"]
+        kept_idx_ext = router_info.get("kept_idx_ext")
         n_bg = int(router_info["n_bg_summary"])
         is_full_grid = bool(router_info.get("is_full_grid", False))
         pos2d = self.pos2d_proj(
             self._sinusoidal_pos2d_indexed(
-                kept_idx, grid_hw=grid_hw, n_bg_summary=n_bg, dtype=routed_tokens.dtype, is_full_grid=is_full_grid
+                kept_idx,
+                grid_hw=grid_hw,
+                n_bg_summary=n_bg,
+                dtype=routed_tokens.dtype,
+                is_full_grid=is_full_grid,
+                kept_idx_ext=kept_idx_ext,
             )
         )
         cos2d, sin2d = self.rope2d.forward_indexed(
@@ -1871,6 +1999,7 @@ class HybridAxialMergerEncoder(nn.Module):
             dtype=routed_tokens.dtype,
             coords=routed_coords,
             is_full_grid=is_full_grid,
+            kept_idx_ext=kept_idx_ext,
         )
         mem = routed_tokens + pos2d
 
@@ -1896,10 +2025,10 @@ class HybridAxialMergerEncoder(nn.Module):
         mem_global_mid = mem_post_merger
         global_ckpt_thr = _get_grad_ckpt_thresholds(mem.device)[0]
         for i, layer in enumerate(self.global_layers):
-            if use_ckpt and (mem.shape[0] * mem.shape[1] > global_ckpt_thr):
+            if use_ckpt and (mem.shape[0] * (mem.shape[1] - n_reg) > global_ckpt_thr):
                 mem = _ckpt_call(layer, layer, mem, cos2d, sin2d)
             else:
-                mem = layer(mem, rope_cos=cos2d, rope_sin=sin2d)
+                mem = layer(mem, cos2d, sin2d)
             if i == mid_idx:
                 mem_global_mid = mem[:, n_reg:, :] if n_reg > 0 else mem
 
@@ -1963,7 +2092,7 @@ class StaffSegHead(nn.Module):
         self.p3_proj = nn.Conv2d(p3_ch, mid_ch // 2, kernel_size=1, bias=False)
         self.head = nn.Sequential(
             nn.Conv2d(mid_ch, mid_ch, kernel_size=3, padding=1, bias=False),
-            nn.GroupNorm(g, mid_ch),
+            GroupNorm(g, mid_ch),
             nn.SiLU(inplace=True),
             nn.Conv2d(mid_ch, 1, kernel_size=1, bias=True),
         )
@@ -1988,7 +2117,7 @@ class StrokeHogHead(nn.Module):
         g = _group_count(mid_ch, 8)
         self.net = nn.Sequential(
             nn.Conv2d(in_ch, mid_ch, kernel_size=3, padding=1, bias=False),
-            nn.GroupNorm(g, mid_ch),
+            GroupNorm(g, mid_ch),
             nn.SiLU(inplace=True),
             nn.Conv2d(mid_ch, self.n_bins, kernel_size=1, bias=True),
         )
@@ -2028,20 +2157,25 @@ def compute_stroke_hog_target(
         w_lo = 1.0 - w_hi
 
         B, _, H, W = luma_f.shape
-        hog_full = luma_f.new_zeros((B, n_bins, H, W), dtype=torch.float32)
-        if n_bins >= 2:
-            # bin_hi = (bin_lo + 1) % n_bins != bin_lo everywhere, so scatter_ is bit-identical
-            # to scatter_add_ on zero-initialized hog_full while eliminating atomicAdd contention.
-            hog_full.scatter_(1, bin_lo, mag * w_lo)
-            hog_full.scatter_(1, bin_hi, mag.mul_(w_hi))
-        else:
-            hog_full.scatter_add_(1, bin_lo, mag * w_lo)
-            hog_full.scatter_add_(1, bin_hi, mag.mul_(w_hi))
-
         h_t, w_t = int(target_hw[0]), int(target_hw[1])
         if H == 4 * h_t and W == 4 * w_t:
-            hog_pooled = F.avg_pool2d(hog_full, kernel_size=4, stride=4)
+            # Direct /4-pooled scatter_add_: 16x less memory than full-res (B, n_bins, H, W)
+            v_lo = (mag * w_lo).view(B, h_t, 4, w_t, 4).permute(0, 1, 3, 2, 4).reshape(B, h_t, w_t, 16)
+            v_hi = mag.mul_(w_hi).view(B, h_t, 4, w_t, 4).permute(0, 1, 3, 2, 4).reshape(B, h_t, w_t, 16)
+            b_lo = bin_lo.view(B, h_t, 4, w_t, 4).permute(0, 1, 3, 2, 4).reshape(B, h_t, w_t, 16)
+            b_hi = bin_hi.view(B, h_t, 4, w_t, 4).permute(0, 1, 3, 2, 4).reshape(B, h_t, w_t, 16)
+            hog_4d = luma_f.new_zeros((B, h_t, w_t, n_bins), dtype=torch.float32)
+            hog_4d.scatter_add_(3, b_lo, v_lo)
+            hog_4d.scatter_add_(3, b_hi, v_hi)
+            hog_pooled = hog_4d.permute(0, 3, 1, 2).mul_(1.0 / 16.0)
         else:
+            hog_full = luma_f.new_zeros((B, n_bins, H, W), dtype=torch.float32)
+            if n_bins >= 2:
+                hog_full.scatter_(1, bin_lo, mag * w_lo)
+                hog_full.scatter_(1, bin_hi, mag.mul_(w_hi))
+            else:
+                hog_full.scatter_add_(1, bin_lo, mag * w_lo)
+                hog_full.scatter_add_(1, bin_hi, mag.mul_(w_hi))
             hog_pooled = F.adaptive_avg_pool2d(hog_full, (h_t, w_t))
         norm = hog_pooled.pow(2).sum(dim=1, keepdim=True).add_(1e-4).sqrt_()
         return hog_pooled.div_(norm)
@@ -2127,6 +2261,35 @@ class FourierCoordMLP(nn.Module):
         self.register_buffer("freqs", freqs, persistent=False)
         self.fc1 = nn.Linear(in_dim, hidden_dim, bias=True)
         self.fc2 = nn.Linear(hidden_dim, out_dim, bias=True)
+        self._feat_grid_cache: "OrderedDict[Tuple[int, int, torch.device, torch.dtype], torch.Tensor]" = OrderedDict()
+        self._feat_grid_cache_max: int = 32
+
+    def _get_feat_grid(
+        self,
+        h_p: int,
+        w_p: int,
+        device: torch.device,
+        dtype: torch.dtype,
+    ) -> torch.Tensor:
+        key = (h_p, w_p, device, dtype)
+        cached = _lru_get(self._feat_grid_cache, key)
+        if cached is not None:
+            return cached
+        with torch.no_grad():
+            ys = torch.arange(h_p, device=device, dtype=torch.float32) / float(max(1, h_p - 1))
+            xs = torch.arange(w_p, device=device, dtype=torch.float32) / float(max(1, w_p - 1))
+            gy, gx = torch.meshgrid(ys, xs, indexing="ij")
+            y_all = torch.cat([gy.reshape(-1), torch.tensor([0.5], device=device, dtype=torch.float32)], dim=0)
+            x_all = torch.cat([gx.reshape(-1), torch.tensor([0.5], device=device, dtype=torch.float32)], dim=0)
+            f = self.freqs if self.freqs.device == device else self.freqs.to(device)
+            fy = y_all.unsqueeze(-1) * f
+            fx = x_all.unsqueeze(-1) * f
+            feat_ext = torch.cat(
+                [y_all.unsqueeze(-1), x_all.unsqueeze(-1), fy.sin(), fy.cos(), fx.sin(), fx.cos()],
+                dim=-1,
+            ).to(dtype)
+            _lru_put(self._feat_grid_cache, key, feat_ext, self._feat_grid_cache_max)
+            return feat_ext
 
     def forward(
         self,
@@ -2135,36 +2298,26 @@ class FourierCoordMLP(nn.Module):
         n_bg_summary: int,
         dtype: torch.dtype,
         is_full_grid: bool = False,
+        kept_idx_ext: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         """Return shared spatial coordinate features ``(B, Lk, out_dim)``."""
         h_p, w_p = int(grid_hw[0]), int(grid_hw[1])
         device = kept_idx.device
         B = kept_idx.shape[0]
+        feat_ext = self._get_feat_grid(h_p, w_p, device, dtype)
 
         if is_full_grid and n_bg_summary == 0:
-            ys = torch.arange(h_p, device=device, dtype=torch.float32) / float(max(1, h_p - 1))
-            xs = torch.arange(w_p, device=device, dtype=torch.float32) / float(max(1, w_p - 1))
-            gy, gx = torch.meshgrid(ys, xs, indexing="ij")
-            y_norm = gy.reshape(1, -1).expand(B, -1)
-            x_norm = gx.reshape(1, -1).expand(B, -1)
+            feats = feat_ext[: h_p * w_p].unsqueeze(0).expand(B, -1, -1)
         else:
-            y_idx = torch.div(kept_idx, w_p, rounding_mode="floor").to(torch.float32)
-            x_idx = (kept_idx % w_p).to(torch.float32)
-            y_norm = y_idx / float(max(1, h_p - 1))
-            x_norm = x_idx / float(max(1, w_p - 1))
-            if n_bg_summary > 0:
-                cy = torch.full((B, n_bg_summary), 0.5, device=device, dtype=torch.float32)
-                cx = torch.full((B, n_bg_summary), 0.5, device=device, dtype=torch.float32)
-                y_norm = torch.cat([y_norm, cy], dim=1)
-                x_norm = torch.cat([x_norm, cx], dim=1)
-
-        f = self.freqs if self.freqs.device == device else self.freqs.to(device)
-        fy = y_norm.unsqueeze(-1) * f
-        fx = x_norm.unsqueeze(-1) * f
-        feats = torch.cat(
-            [y_norm.unsqueeze(-1), x_norm.unsqueeze(-1), fy.sin(), fy.cos(), fx.sin(), fx.cos()],
-            dim=-1,
-        ).to(dtype)
+            if kept_idx_ext is None:
+                if n_bg_summary > 0:
+                    bg_idx = torch.full(
+                        (B, n_bg_summary), h_p * w_p, device=device, dtype=kept_idx.dtype
+                    )
+                    kept_idx_ext = torch.cat([kept_idx, bg_idx], dim=1)
+                else:
+                    kept_idx_ext = kept_idx
+            feats = F.embedding(kept_idx_ext, feat_ext)
         return self.fc2(F.silu(self.fc1(feats)))
 
 
@@ -2270,8 +2423,9 @@ class _BD3RepairLayer(nn.Module):
         rope_sin: torch.Tensor,
         block_size: int = 32,
         block_attn_mask: Optional[torch.Tensor] = None,
+        n_views: int = 1,
     ) -> torch.Tensor:
-        B, T, D = x.shape
+        BV, T, D = x.shape
 
         # 1. Bidirectional intra-cell (block-local) self-attention (BD3-LM style)
         h = self.norm1(x)
@@ -2280,29 +2434,42 @@ class _BD3RepairLayer(nn.Module):
 
         T_pad = h_pad.shape[1]
         n_blk = T_pad // block_size
-        h_blk = h_pad.view(B * n_blk, block_size, D)
+        h_blk = h_pad.view(BV * n_blk, block_size, D)
         q, k, v = self.qkv_proj(h_blk).chunk(3, dim=-1)
-        q = self.sa_q_norm(q.view(B * n_blk, block_size, self.n_heads, self.head_dim)).transpose(1, 2)
-        k = self.sa_k_norm(k.view(B * n_blk, block_size, self.n_heads, self.head_dim)).transpose(1, 2)
-        v = v.view(B * n_blk, block_size, self.n_heads, self.head_dim).transpose(1, 2)
+        q = self.sa_q_norm(q.view(BV * n_blk, block_size, self.n_heads, self.head_dim)).transpose(1, 2)
+        k = self.sa_k_norm(k.view(BV * n_blk, block_size, self.n_heads, self.head_dim)).transpose(1, 2)
+        v = v.view(BV * n_blk, block_size, self.n_heads, self.head_dim).transpose(1, 2)
 
         c_blk = rope_cos[:, :, :block_size, :]
         s_blk = rope_sin[:, :, :block_size, :]
         q, k = apply_rope(q, k, c_blk, s_blk)
 
         sa_out = _sdpa(q, k, v, attn_mask=block_attn_mask, is_causal=False, enable_gqa=False)
-        sa_out = sa_out.transpose(1, 2).reshape(B, T_pad, D)[:, :T, :]
+        sa_out = sa_out.transpose(1, 2).reshape(BV, T_pad, D)[:, :T, :]
         x = x + self.drop(self.sa_o_proj(sa_out))
 
-        # 2. Visual cross-attention to projected encoder memory
+        # 2. Visual cross-attention to projected encoder memory (shared ca_kv across n_views)
         h2 = self.norm2(x)
-        Lk = mem_rep.shape[1]
-        cq = self.ca_q_norm(self.ca_q_proj(h2).view(B, T, self.n_heads, self.head_dim)).transpose(1, 2)
+        B_mem, Lk, _ = mem_rep.shape
+        cq = self.ca_q_norm(self.ca_q_proj(h2).view(BV, T, self.n_heads, self.head_dim)).transpose(1, 2)
         ck, cv = self.ca_kv_proj(mem_rep).chunk(2, dim=-1)
-        ck = self.ca_k_norm(ck.view(B, Lk, self.n_heads, self.head_dim)).transpose(1, 2)
-        cv = cv.view(B, Lk, self.n_heads, self.head_dim).transpose(1, 2)
-        ca_out = _sdpa(cq, ck, cv, attn_mask=None, is_causal=False, enable_gqa=False)
-        ca_out = ca_out.transpose(1, 2).reshape(B, T, D)
+        ck = self.ca_k_norm(ck.view(B_mem, Lk, self.n_heads, self.head_dim)).transpose(1, 2)
+        cv = cv.view(B_mem, Lk, self.n_heads, self.head_dim).transpose(1, 2)
+        if n_views > 1 and BV == n_views * B_mem:
+            cq_b = (
+                cq.view(n_views, B_mem, self.n_heads, T, self.head_dim)
+                .permute(1, 2, 0, 3, 4)
+                .reshape(B_mem, self.n_heads, n_views * T, self.head_dim)
+            )
+            ca_out_b = _sdpa(cq_b, ck, cv, attn_mask=None, is_causal=False, enable_gqa=False)
+            ca_out = (
+                ca_out_b.view(B_mem, self.n_heads, n_views, T, self.head_dim)
+                .permute(2, 0, 3, 1, 4)
+                .reshape(BV, T, D)
+            )
+        else:
+            ca_out = _sdpa(cq, ck, cv, attn_mask=None, is_causal=False, enable_gqa=False)
+            ca_out = ca_out.transpose(1, 2).reshape(BV, T, D)
         x = x + self.drop(self.ca_o_proj(ca_out))
 
         # 3. SwiGLU FFN
@@ -2350,6 +2517,7 @@ class BD3ReMDMRepairHead(nn.Module):
         mem_final: torch.Tensor,
         lm_head: nn.Linear,
         key_valid_mask: Optional[torch.Tensor] = None,
+        n_views: int = 1,
     ) -> torch.Tensor:
         compute_dtype = _active_compute_dtype(tok_embeds)
         x = self.in_proj(tok_embeds.to(compute_dtype))
@@ -2357,7 +2525,7 @@ class BD3ReMDMRepairHead(nn.Module):
         x = torch.where(mask_flags.unsqueeze(-1), m_emb, x)
 
         mem_rep = self.mem_proj(mem_final.to(compute_dtype))
-        B, T, _ = x.shape
+        BV, T, _ = x.shape
         cos1d, sin1d = self.rope1d(self.block_size, device=x.device, dtype=x.dtype)
         cos1d = cos1d[:, :, : self.block_size, :]
         sin1d = sin1d[:, :, : self.block_size, :]
@@ -2366,18 +2534,20 @@ class BD3ReMDMRepairHead(nn.Module):
         block_attn_mask: Optional[torch.Tensor] = None
         if key_valid_mask is not None or pad_t > 0:
             if key_valid_mask is None:
-                kv_mask = torch.ones((B, T), device=x.device, dtype=torch.bool)
+                kv_mask = torch.ones((BV, T), device=x.device, dtype=torch.bool)
             else:
                 kv_mask = key_valid_mask.to(device=x.device, dtype=torch.bool)
+                if n_views > 1 and kv_mask.shape[0] * n_views == BV:
+                    kv_mask = kv_mask.unsqueeze(0).expand(n_views, -1, -1).reshape(BV, T)
             if pad_t > 0:
                 kv_mask = F.pad(kv_mask, (0, pad_t), value=False)
             n_blk = (T + pad_t) // self.block_size
-            kv_blk = kv_mask.view(B * n_blk, self.block_size)
+            kv_blk = kv_mask.view(BV * n_blk, self.block_size)
             all_false = ~kv_blk.any(dim=1, keepdim=True)
             first_slot = torch.zeros((1, self.block_size), device=x.device, dtype=torch.bool)
             first_slot[:, 0] = True
             kv_blk = kv_blk | (all_false & first_slot)
-            block_attn_mask = kv_blk.view(B * n_blk, 1, 1, self.block_size)
+            block_attn_mask = kv_blk.view(BV * n_blk, 1, 1, self.block_size)
 
         for layer in self.layers:
             x = layer(
@@ -2387,6 +2557,7 @@ class BD3ReMDMRepairHead(nn.Module):
                 sin1d,
                 block_size=self.block_size,
                 block_attn_mask=block_attn_mask,
+                n_views=n_views,
             )
 
         h_out = self.out_proj(self.out_norm(x))
@@ -2431,9 +2602,7 @@ def sample_bd3_complementary_views(
 
     views: List[Tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = []
     valid_body_pool: Optional[torch.Tensor] = (
-        torch.tensor(bekern_full.VALID_MUSIC_BODY_TOKEN_IDS, device=tgt_y.device, dtype=tgt_y.dtype)
-        if bekern_full_mode
-        else None
+        _get_valid_music_body_pool(tgt_y.device, tgt_y.dtype) if bekern_full_mode else None
     )
     for m in masks:
         corrupt_unmasked = (torch.rand(tgt_y.shape, device=tgt_y.device) < 0.10) & valid & (~m)
@@ -2460,16 +2629,19 @@ def compute_bd3_repair_loss(
     v2a_token_ids: Optional[Sequence[int]] = None,
     has_v1_schema: Optional[bool] = None,
     layer_masks: Optional[torch.Tensor] = None,
+    layer_target_mask: Optional[torch.Tensor] = None,
+    layer_suppress_mask: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
-    """Complementary masked-diffusion + single-token corruption repair loss."""
+    """Complementary masked-diffusion + single-token corruption repair loss (vectorized across views)."""
     if model.bd3_repair_head is None:
         return mem_final.new_zeros(())
     pad_id = model.cfg.resolved_pad_id()
     bos_id = model.cfg.resolved_bos_id()
     eos_id = model.cfg.resolved_eos_id()
+    V = int(model.cfg.vocab_size)
     views = sample_bd3_complementary_views(
         tgt_y,
-        vocab_size=int(model.cfg.vocab_size),
+        vocab_size=V,
         pad_id=pad_id,
         bos_id=bos_id,
         eos_id=eos_id,
@@ -2477,11 +2649,9 @@ def compute_bd3_repair_loss(
         music_vocab_end=model.cfg.resolved_music_vocab_end(),
         bekern_full_mode=bool(getattr(model.cfg, "bekern_full", False)),
     )
-    layer_suppress_mask: Optional[torch.Tensor] = None
-    layer_target_mask: Optional[torch.Tensor] = None
-    if layer_masks is not None:
+    if layer_masks is not None and (layer_target_mask is None or layer_suppress_mask is None):
         layer_target_mask, layer_suppress_mask = bekern_full.build_layer_ce_masks(
-            tgt_y, layer_masks, vocab_size=int(model.cfg.vocab_size)
+            tgt_y, layer_masks, vocab_size=V
         )
     v1_v2a_mask: Optional[torch.Tensor] = None
     if (
@@ -2497,44 +2667,51 @@ def compute_bd3_repair_loss(
         )
         if v2a_idx.numel() > 0:
             is_v1_bool = is_v1_schema.to(device=tgt_y.device, dtype=torch.bool)
-            v2a_col_mask = torch.zeros(int(model.cfg.vocab_size), device=tgt_y.device, dtype=torch.bool)
+            v2a_col_mask = torch.zeros(V, device=tgt_y.device, dtype=torch.bool)
             v2a_col_mask[v2a_idx] = True
             v1_v2a_mask = is_v1_bool[:, None, None] & v2a_col_mask[None, None, :]
-    total_loss = torch.zeros((), device=tgt_y.device, dtype=torch.float32)
-    safe_targets = tgt_y.clamp(0, int(model.cfg.vocab_size) - 1).reshape(-1)
+
+    n_v = len(views)
+    B, T = tgt_y.shape
+    corrupt_all = torch.cat([v[0] for v in views], dim=0)
+    mask_all = torch.cat([v[1] for v in views], dim=0)
+    sup_all = torch.stack([v[2] for v in views], dim=0)  # (n_v, B, T)
     key_valid_mask = tgt_y != pad_id
-    for corrupt_ids, mask_flags, supervise in views:
-        tok_emb = model.tok_emb(corrupt_ids)
-        logits = model.bd3_repair_head(
-            tok_emb,
-            mask_flags,
-            mem_final,
-            model.lm_head,
-            key_valid_mask=key_valid_mask,
-        )
-        eff_sup = supervise & layer_target_mask if layer_target_mask is not None else supervise
-        if layer_suppress_mask is not None:
-            logits = logits.masked_fill(layer_suppress_mask.unsqueeze(1), float("-inf"))
-        elif v1_v2a_mask is not None:
-            logits = logits.masked_fill(v1_v2a_mask, -1e4)
-        eff_sup_flat = eff_sup.reshape(-1)
-        masked_targets = torch.where(
-            eff_sup_flat,
-            safe_targets,
-            torch.full_like(safe_targets, -100),
-        )
-        per_tok = F.cross_entropy(
-            logits.reshape(-1, logits.size(-1)),
-            masked_targets,
-            ignore_index=-100,
-            reduction="none",
-        )
-        per_tok_safe = torch.where(
-            eff_sup_flat, per_tok.float(), torch.zeros_like(per_tok, dtype=torch.float32)
-        )
-        loss_v = per_tok_safe.sum() / eff_sup_flat.float().sum().clamp(min=1.0)
-        total_loss = total_loss + loss_v
-    return (total_loss / float(len(views))).to(mem_final.dtype)
+
+    tok_emb_all = model.tok_emb(corrupt_all)
+    logits_all = model.bd3_repair_head(
+        tok_emb_all,
+        mask_all,
+        mem_final,
+        model.lm_head,
+        key_valid_mask=key_valid_mask,
+        n_views=n_v,
+    )
+    logits_v = logits_all.view(n_v, B, T, V)
+
+    eff_sup = sup_all & layer_target_mask.unsqueeze(0) if layer_target_mask is not None else sup_all
+    safe_targets = tgt_y.clamp(0, V - 1).unsqueeze(0).expand(n_v, -1, -1)
+    masked_targets = torch.where(
+        eff_sup,
+        safe_targets,
+        torch.full_like(safe_targets, -100),
+    )
+    if layer_suppress_mask is not None:
+        masked_cols = layer_suppress_mask.unsqueeze(0).unsqueeze(2)
+    elif v1_v2a_mask is not None:
+        masked_cols = v1_v2a_mask.unsqueeze(0)
+    else:
+        masked_cols = torch.zeros((1, 1, 1, V), device=logits_v.device, dtype=torch.bool)
+
+    loss = _active_class_label_smoothed_ce(
+        logits_v,
+        masked_targets,
+        masked_cols,
+        label_smoothing=0.0,
+        pad_id=-100,
+        reduce_per_head=True,
+    )
+    return loss.to(mem_final.dtype)
 
 
 # ---------------------------------------------------------------------------
@@ -2688,6 +2865,20 @@ class GroupedQueryAttention(nn.Module):
             self.register_buffer("head_temp", torch.ones(1, n_heads, 1, 1))
         else:
             self.head_temp: Optional[torch.Tensor] = None
+        self._ht_ver: Optional[Tuple[int, int]] = None
+        self._ht_is_unit: bool = True
+
+    def _head_temp_is_unit(self) -> bool:
+        """Return True if ``head_temp`` is absent or all-ones (cached by tensor id + ``_version``)."""
+        if self.head_temp is None:
+            return True
+        if torch.onnx.is_in_onnx_export() or torch.compiler.is_compiling():
+            return False
+        ver = (id(self.head_temp), int(self.head_temp._version))
+        if ver != self._ht_ver:
+            self._ht_is_unit = bool(torch.all(self.head_temp == 1.0).item())
+            self._ht_ver = ver
+        return self._ht_is_unit
 
     def _expand_kv(self, x: torch.Tensor) -> torch.Tensor:
         if self.n_rep == 1:
@@ -2703,7 +2894,7 @@ class GroupedQueryAttention(nn.Module):
         """Return pre-expanded DiffAttn value tensor ``(B, 2*H, Lk, hd)``, caching on detached KV tensors."""
         if shared_v12 is not None:
             return shared_v12
-        if (not torch.onnx.is_in_onnx_export()) and (not v.requires_grad):
+        if (not torch.onnx.is_in_onnx_export()) and (not v.requires_grad) and (not torch.compiler.is_compiling()):
             cached = getattr(v, "_uni_v12_cache", None)
             if (
                 isinstance(cached, torch.Tensor)
@@ -2738,16 +2929,33 @@ class GroupedQueryAttention(nn.Module):
         """Project K (packed if Diff/CoordKey) and V (with optional ResFormer v_res)."""
         assert self.owns_kv and self.k_proj is not None and self.v_proj is not None
         B, Lk, _ = kv_in.shape
-        v = self.v_proj(kv_in).view(B, Lk, self.n_kv_heads, self.head_dim).transpose(1, 2)
+        in_onnx = torch.onnx.is_in_onnx_export()
+        can_fuse_kv = (
+            (not in_onnx)
+            and (self.k_proj.bias is None and self.v_proj.bias is None)
+            and (not _is_qat_linear_active(self.k_proj))
+            and (not _is_qat_linear_active(self.v_proj))
+        )
+        if can_fuse_kv:
+            w_kv = torch.cat((self.k_proj.weight, self.v_proj.weight), dim=0)
+            k_raw_flat, v_raw_flat = F.linear(kv_in, w_kv).split((self.kv_dim, self.kv_dim), dim=-1)
+        else:
+            k_raw_flat = self.k_proj(kv_in)
+            v_raw_flat = self.v_proj(kv_in)
+
+        v = v_raw_flat.view(B, Lk, self.n_kv_heads, self.head_dim).transpose(1, 2)
         if self.use_v_res and v0 is not None and self.v_res_alpha is not None:
             g = torch.sigmoid(self.v_res_alpha).to(v.dtype)
             v = (1.0 - g) * v + g * v0
 
         if self.use_diff_attn:
             assert self.k1_norm is not None and self.k2_norm is not None
-            k_c_raw = self.k_proj(kv_in).view(B, Lk, self.n_kv_heads, 2, self.half_dim)
-            k1 = self.k1_norm(k_c_raw[:, :, :, 0, :]).transpose(1, 2)
-            k2 = self.k2_norm(k_c_raw[:, :, :, 1, :]).transpose(1, 2)
+            k_c_raw = k_raw_flat.view(B, Lk, self.n_kv_heads, 2, self.half_dim)
+            use_fused_diff_rms = (
+                _HAS_F_RMS_NORM
+                and (not in_onnx)
+                and (float(self.k1_norm.eps) == float(self.k2_norm.eps))
+            )
             if self.use_coordkey:
                 if coord_feat is None:
                     raise RuntimeError("coord_feat must be provided for CoordKey cross-attention")
@@ -2755,14 +2963,33 @@ class GroupedQueryAttention(nn.Module):
                 k_s_raw = self.k_coord_proj(coord_feat.to(kv_in.dtype)).view(
                     B, Lk, self.n_kv_heads, 2, self.half_coord_dim
                 )
-                k_s1 = self.k_s1_norm(k_s_raw[:, :, :, 0, :]).transpose(1, 2)
-                k_s2 = self.k_s2_norm(k_s_raw[:, :, :, 1, :]).transpose(1, 2)
-                k1 = torch.cat([k1, k_s1], dim=-1)  # (B, n_kv, Lk, half_dim + half_coord_dim = 40)
-                k2 = torch.cat([k2, k_s2], dim=-1)  # (B, n_kv, Lk, 40)
-            k_out = torch.cat([k1, k2], dim=1)      # (B, 2*n_kv, Lk, 40 or 32)
+                if use_fused_diff_rms and (float(self.k_s1_norm.eps) == float(self.k_s2_norm.eps)):
+                    w_kc = torch.stack((self.k1_norm.weight, self.k2_norm.weight), dim=0).to(k_c_raw.dtype)
+                    w_ks = torch.stack((self.k_s1_norm.weight, self.k_s2_norm.weight), dim=0).to(k_s_raw.dtype)
+                    k_c_norm = _fused_unit_rms_norm(k_c_raw, self.half_dim, self.k1_norm.eps) * w_kc
+                    k_s_norm = _fused_unit_rms_norm(k_s_raw, self.half_coord_dim, self.k_s1_norm.eps) * w_ks
+                    k_both = torch.cat((k_c_norm, k_s_norm), dim=-1)
+                    k_out = k_both.permute(0, 3, 2, 1, 4).reshape(B, 2 * self.n_kv_heads, Lk, -1)
+                else:
+                    k1 = self.k1_norm(k_c_raw[:, :, :, 0, :]).transpose(1, 2)
+                    k2 = self.k2_norm(k_c_raw[:, :, :, 1, :]).transpose(1, 2)
+                    k_s1 = self.k_s1_norm(k_s_raw[:, :, :, 0, :]).transpose(1, 2)
+                    k_s2 = self.k_s2_norm(k_s_raw[:, :, :, 1, :]).transpose(1, 2)
+                    k1 = torch.cat([k1, k_s1], dim=-1)
+                    k2 = torch.cat([k2, k_s2], dim=-1)
+                    k_out = torch.cat([k1, k2], dim=1)
+            else:
+                if use_fused_diff_rms:
+                    w_kc = torch.stack((self.k1_norm.weight, self.k2_norm.weight), dim=0).to(k_c_raw.dtype)
+                    k_c_norm = _fused_unit_rms_norm(k_c_raw, self.half_dim, self.k1_norm.eps) * w_kc
+                    k_out = k_c_norm.permute(0, 3, 2, 1, 4).reshape(B, 2 * self.n_kv_heads, Lk, self.half_dim)
+                else:
+                    k1 = self.k1_norm(k_c_raw[:, :, :, 0, :]).transpose(1, 2)
+                    k2 = self.k2_norm(k_c_raw[:, :, :, 1, :]).transpose(1, 2)
+                    k_out = torch.cat([k1, k2], dim=1)
         else:
             assert self.k_norm is not None
-            k_c = self.k_norm(self.k_proj(kv_in).view(B, Lk, self.n_kv_heads, self.head_dim)).transpose(1, 2)
+            k_c = self.k_norm(k_raw_flat.view(B, Lk, self.n_kv_heads, self.head_dim)).transpose(1, 2)
             if self.use_coordkey:
                 if coord_feat is None:
                     raise RuntimeError("coord_feat must be provided for CoordKey cross-attention")
@@ -2811,6 +3038,11 @@ class GroupedQueryAttention(nn.Module):
         if self.use_diff_attn:
             assert not is_causal, "Differential Attention does not support causal masking"
             assert self.q1_norm is not None and self.q2_norm is not None and self.subln is not None
+            use_fused_diff_rms = (
+                _HAS_F_RMS_NORM
+                and (not in_onnx)
+                and (float(self.q1_norm.eps) == float(self.q2_norm.eps))
+            )
             if self.use_coordkey:
                 assert self.q_coord_proj is not None and self.q_s1_norm is not None and self.q_s2_norm is not None
                 can_fuse_qc = (
@@ -2829,25 +3061,43 @@ class GroupedQueryAttention(nn.Module):
                 else:
                     q_c_raw = self.q_proj(q_mod).view(B, Lq, self.n_heads, 2, self.half_dim)
                     q_s_raw = self.q_coord_proj(q_mod).view(B, Lq, self.n_heads, 2, self.half_coord_dim)
-                q1 = self.q1_norm(q_c_raw[:, :, :, 0, :]).transpose(1, 2)
-                q2 = self.q2_norm(q_c_raw[:, :, :, 1, :]).transpose(1, 2)
-                q_s1 = self.q_s1_norm(q_s_raw[:, :, :, 0, :]).transpose(1, 2)
-                q_s2 = self.q_s2_norm(q_s_raw[:, :, :, 1, :]).transpose(1, 2)
-                q1 = torch.cat([q1, q_s1], dim=-1)  # (B, H, Lq, 40)
-                q2 = torch.cat([q2, q_s2], dim=-1)  # (B, H, Lq, 40)
+                if use_fused_diff_rms and (float(self.q_s1_norm.eps) == float(self.q_s2_norm.eps)):
+                    w_qc = torch.stack((self.q1_norm.weight, self.q2_norm.weight), dim=0).to(q_c_raw.dtype)
+                    w_qs = torch.stack((self.q_s1_norm.weight, self.q_s2_norm.weight), dim=0).to(q_s_raw.dtype)
+                    q_c_norm = _fused_unit_rms_norm(q_c_raw, self.half_dim, self.q1_norm.eps) * w_qc
+                    q_s_norm = _fused_unit_rms_norm(q_s_raw, self.half_coord_dim, self.q_s1_norm.eps) * w_qs
+                    q_both = torch.cat((q_c_norm, q_s_norm), dim=-1)
+                    q12 = q_both.permute(0, 3, 2, 1, 4).reshape(B, 2 * self.n_heads, Lq, -1)
+                else:
+                    q1 = self.q1_norm(q_c_raw[:, :, :, 0, :]).transpose(1, 2)
+                    q2 = self.q2_norm(q_c_raw[:, :, :, 1, :]).transpose(1, 2)
+                    q_s1 = self.q_s1_norm(q_s_raw[:, :, :, 0, :]).transpose(1, 2)
+                    q_s2 = self.q_s2_norm(q_s_raw[:, :, :, 1, :]).transpose(1, 2)
+                    q1 = torch.cat([q1, q_s1], dim=-1)  # (B, H, Lq, 40)
+                    q2 = torch.cat([q2, q_s2], dim=-1)  # (B, H, Lq, 40)
+                    q12 = torch.cat([q1, q2], dim=1)
             else:
                 q_c_raw = self.q_proj(q_mod).view(B, Lq, self.n_heads, 2, self.half_dim)
-                q1 = self.q1_norm(q_c_raw[:, :, :, 0, :]).transpose(1, 2)
-                q2 = self.q2_norm(q_c_raw[:, :, :, 1, :]).transpose(1, 2)
+                if use_fused_diff_rms:
+                    w_qc = torch.stack((self.q1_norm.weight, self.q2_norm.weight), dim=0).to(q_c_raw.dtype)
+                    q_c_norm = _fused_unit_rms_norm(q_c_raw, self.half_dim, self.q1_norm.eps) * w_qc
+                    q12 = q_c_norm.permute(0, 3, 2, 1, 4).reshape(B, 2 * self.n_heads, Lq, self.half_dim)
+                else:
+                    q1 = self.q1_norm(q_c_raw[:, :, :, 0, :]).transpose(1, 2)
+                    q2 = self.q2_norm(q_c_raw[:, :, :, 1, :]).transpose(1, 2)
+                    q12 = torch.cat([q1, q2], dim=1)
 
-            if self.head_temp is not None:
-                ht = self.head_temp.to(q1.dtype)
-                q1 = q1 * ht
-                q2 = q2 * ht
+            if not self._head_temp_is_unit():
+                assert self.head_temp is not None
+                ht = self.head_temp.to(q12.dtype)
+                q12 = q12 * ht.repeat(1, 2, 1, 1)
 
             shared_v12: Optional[torch.Tensor] = None
+            shared_k12_pad: Optional[torch.Tensor] = None
             if shared_kv is not None:
-                if len(shared_kv) == 3:
+                if len(shared_kv) == 4:
+                    k_packed, v, shared_v12, shared_k12_pad = shared_kv
+                elif len(shared_kv) == 3:
                     k_packed, v, shared_v12 = shared_kv
                 else:
                     k_packed, v = shared_kv
@@ -2860,30 +3110,64 @@ class GroupedQueryAttention(nn.Module):
                 v_raw_cur = v
 
             present_kv = (k_packed, v)
-            # Batch (q1, q2) and (k1, k2) along head dim -> 1 CUTLASS SDPA call instead of 2
-            if self.n_rep == 1:
-                k12_exp = k_packed
-            else:
-                Bk, nk2, Lk_p, dk = k_packed.shape
-                k12_exp = (
-                    k_packed.unsqueeze(2)
-                    .expand(Bk, nk2, self.n_rep, Lk_p, dk)
-                    .reshape(Bk, nk2 * self.n_rep, Lk_p, dk)
-                )
-            q12 = torch.cat([q1, q2], dim=1)
             v12 = self._get_or_build_v12(v, shared_v12=shared_v12)
             attn_mask_12 = (
                 attn_mask.repeat(1, 2, 1, 1)
                 if (attn_mask is not None and attn_mask.ndim == 4 and attn_mask.shape[1] == self.n_heads)
                 else attn_mask
             )
-            attn12 = _sdpa(q12, k12_exp, v12, attn_mask=attn_mask_12, is_causal=False, enable_gqa=False)
+
+            d_qk = int(q12.shape[-1])
+            d_v = int(v12.shape[-1])
+            k12_pad_out: Optional[torch.Tensor] = None
+            if d_qk < d_v and _should_pad_diff_qk(q12.device, in_onnx):
+                pad_qk = d_v - d_qk
+                q12_sdpa = F.pad(q12, (0, pad_qk))
+                if shared_k12_pad is not None:
+                    k12_sdpa = shared_k12_pad
+                else:
+                    if self.n_rep == 1:
+                        k12_exp = k_packed
+                    else:
+                        Bk, nk2, Lk_p, dk = k_packed.shape
+                        k12_exp = (
+                            k_packed.unsqueeze(2)
+                            .expand(Bk, nk2, self.n_rep, Lk_p, dk)
+                            .reshape(Bk, nk2 * self.n_rep, Lk_p, dk)
+                        )
+                    k12_sdpa = F.pad(k12_exp, (0, pad_qk))
+                k12_pad_out = k12_sdpa
+                attn12 = _sdpa(
+                    q12_sdpa,
+                    k12_sdpa,
+                    v12,
+                    attn_mask=attn_mask_12,
+                    is_causal=False,
+                    enable_gqa=False,
+                    scale=1.0 / math.sqrt(d_qk),
+                )
+            else:
+                # Batch (q1, q2) and (k1, k2) along head dim -> 1 SDPA call instead of 2
+                if self.n_rep == 1:
+                    k12_exp = k_packed
+                else:
+                    Bk, nk2, Lk_p, dk = k_packed.shape
+                    k12_exp = (
+                        k_packed.unsqueeze(2)
+                        .expand(Bk, nk2, self.n_rep, Lk_p, dk)
+                        .reshape(Bk, nk2 * self.n_rep, Lk_p, dk)
+                    )
+                attn12 = _sdpa(q12, k12_exp, v12, attn_mask=attn_mask_12, is_causal=False, enable_gqa=False)
+
             attn1, attn2 = attn12.chunk(2, dim=1)
-            lam = self._compute_lambda(q1.dtype)
+            lam = self._compute_lambda(q12.dtype)
             out = self.subln(attn1 - lam * attn2) * (1.0 - self.lambda_init)
             out = self.o_proj(out.transpose(1, 2).reshape(B, Lq, self.d_model))
             if return_v_cur:
-                return out, (k_packed, v, v12), v_raw_cur
+                bank_tuple: Any = (
+                    (k_packed, v, v12, k12_pad_out) if k12_pad_out is not None else (k_packed, v, v12)
+                )
+                return out, bank_tuple, v_raw_cur
             if use_cache:
                 return out, present_kv
             return out
@@ -2986,7 +3270,8 @@ class GroupedQueryAttention(nn.Module):
                     k = torch.cat([past_kv[0], k], dim=2)
                     v = torch.cat([past_kv[1], v], dim=2)
 
-        if self.head_temp is not None:
+        if not self._head_temp_is_unit():
+            assert self.head_temp is not None
             q = q * self.head_temp.to(q.dtype)
 
         present_kv = (k, v) if (use_cache or return_v_cur) else None
@@ -3117,10 +3402,12 @@ class GQADecoderLayer(nn.Module):
         self_v0: Optional[torch.Tensor] = None,
         cross_v0: Optional[torch.Tensor] = None,
         return_bank_state: bool = False,
+        self_attn_mask: Optional[torch.Tensor] = None,
     ) -> Any:
         h = self.norm1(x)
         r_cos = rope_cos if self.use_rope else None
         r_sin = rope_sin if self.use_rope else None
+        sa_is_causal = self_attn_mask is None
 
         if return_bank_state:
             self_past = past_kv[0] if past_kv is not None else None
@@ -3130,7 +3417,8 @@ class GQADecoderLayer(nn.Module):
                 h if self.owns_self_kv else None,
                 rope_cos=r_cos,
                 rope_sin=r_sin,
-                is_causal=True,
+                is_causal=sa_is_causal,
+                attn_mask=self_attn_mask,
                 past_kv=self_past if self.owns_self_kv else None,
                 use_cache=use_cache,
                 is_cross=False,
@@ -3164,7 +3452,8 @@ class GQADecoderLayer(nn.Module):
                 h, h,
                 rope_cos=r_cos,
                 rope_sin=r_sin,
-                is_causal=True,
+                is_causal=sa_is_causal,
+                attn_mask=self_attn_mask,
                 past_kv=self_past,
                 use_cache=True,
                 is_cross=False,
@@ -3181,8 +3470,27 @@ class GQADecoderLayer(nn.Module):
             x = x + self.drop(self.ffn(self.norm3(x)))
             return x, (new_self_kv, new_cross_kv)
 
-        x = x + self.drop(self.self_attn(h, h, rope_cos=r_cos, rope_sin=r_sin, is_causal=True))
-        x = x + self.drop(self.cross_attn(self.norm2(x), memory, is_cross=True, coord_feat=coord_feat))
+        self_past = past_kv[0] if past_kv is not None else None
+        cross_past = past_kv[1] if past_kv is not None else None
+        x = x + self.drop(
+            self.self_attn(
+                h, h,
+                rope_cos=r_cos,
+                rope_sin=r_sin,
+                is_causal=sa_is_causal,
+                attn_mask=self_attn_mask,
+                past_kv=self_past,
+                is_cross=False,
+            )
+        )
+        x = x + self.drop(
+            self.cross_attn(
+                self.norm2(x), memory,
+                past_kv=cross_past,
+                is_cross=True,
+                coord_feat=coord_feat,
+            )
+        )
         if checkpoint_ffn and torch.is_grad_enabled():
             x = x + self.drop(_ckpt_call(self.ffn, self.ffn, self.norm3(x)))
         else:
@@ -3260,12 +3568,85 @@ class _CachedRoPE1D(RoPE1D):
         return cos[:, :, :seq_len, :], sin[:, :, :seq_len, :]
 
 
+try:
+    import triton  # type: ignore[import-not-found]
+    import triton.language as tl  # type: ignore[import-not-found]
+
+    _HAS_TRITON: bool = True
+except Exception:
+    triton = None  # type: ignore[assignment]
+    tl = None  # type: ignore[assignment]
+    _HAS_TRITON = False
+
+
+if _HAS_TRITON:
+
+    @triton.jit
+    def _triton_active_ce_fwd_bwd_kernel(
+        logits_ptr,
+        targets_ptr,
+        scale_ptr,
+        mc_ptr,
+        out_loss_ptr,
+        grad_ptr,
+        stride_l_row,
+        stride_g_row,
+        stride_mc_row,
+        T_len,
+        B_len,
+        V: tl.constexpr,
+        LS: tl.constexpr,
+        NEED_GRAD: tl.constexpr,
+        MC_PER_ROW: tl.constexpr,
+        BLOCK_V: tl.constexpr,
+    ):
+        row = tl.program_id(0)
+        cols = tl.arange(0, BLOCK_V)
+        in_v = cols < V
+
+        if MC_PER_ROW:
+            mc_row = row
+        else:
+            mc_row = (row // T_len) % B_len
+
+        mc = tl.load(mc_ptr + mc_row * stride_mc_row + cols, mask=in_v, other=True)
+        active = in_v & (~mc)
+
+        z = tl.load(logits_ptr + row * stride_l_row + cols, mask=in_v, other=-1e30).to(tl.float32)
+        z_m = tl.where(active, z, -1e30)
+        z_max = tl.max(z_m, axis=0)
+        exp_z = tl.where(active, tl.exp(z_m - z_max), 0.0)
+        sum_exp = tl.sum(exp_z, axis=0)
+        lse = z_max + tl.log(tl.maximum(sum_exp, 1e-38))
+
+        lp = tl.where(active, z - lse, 0.0)
+        n_act = tl.maximum(tl.sum(active.to(tl.float32), axis=0), 1.0)
+
+        t_i = tl.load(targets_ptr + row)
+        s_i = tl.load(scale_ptr + row)
+
+        is_tgt = (cols == t_i) & in_v
+        nll = -tl.sum(tl.where(is_tgt, lp, 0.0), axis=0)
+        smooth = -tl.sum(lp, axis=0) / n_act
+        row_loss = ((1.0 - LS) * nll + LS * smooth) * s_i
+        tl.store(out_loss_ptr + row, row_loss)
+
+        if NEED_GRAD:
+            p = tl.where(active, exp_z / tl.maximum(sum_exp, 1e-38), 0.0)
+            tgt_act = tl.sum(tl.where(is_tgt, active.to(tl.float32), 0.0), axis=0)
+            g = tl.where(active, p - (LS / n_act), 0.0)
+            g = g - tl.where(is_tgt, (1.0 - LS) * tgt_act, 0.0)
+            g = g * s_i
+            tl.store(grad_ptr + row * stride_g_row + cols, g, mask=in_v)
+
+
 class _ActiveClassLabelSmoothedCE(torch.autograd.Function):
     """Fused analytic active-class-only label-smoothed CE (1 in-place FP32 buffer, saves only grad in logits.dtype).
 
     Supports both 3D ``(B, T, V)`` (``reduce_per_head=False``) and 4D ``(M, B, T, V)``
     batched MTP heads (``reduce_per_head=True``, normalizing each head by its own valid
     weight sum and averaging over ``M`` — bit-exact to calling per head and dividing by ``M``).
+    Uses a single-pass Triton kernel on CUDA when ``triton`` is available and ``V <= 1024``.
     """
 
     @staticmethod
@@ -3300,36 +3681,91 @@ class _ActiveClassLabelSmoothedCE(torch.autograd.Function):
                 denom = w.sum().clamp(min=1e-8)
                 scale = w / denom
 
-            # Compute active class counts on the unexpanded mask (e.g. (B, 1, V) instead of (M, B, T, V)).
-            active_small = ~masked_cols
-            n_act = active_small.sum(dim=-1, keepdim=True).clamp(min=1).to(torch.float32)
+            use_triton = (
+                _HAS_TRITON
+                and logits.is_cuda
+                and (V <= 1024)
+                and (not torch.onnx.is_in_onnx_export())
+                and (logits.ndim in (3, 4))
+            )
+            if use_triton:
+                logits_2d = logits.detach().reshape(-1, V).contiguous()
+                n_rows = int(logits_2d.shape[0])
+                safe_t_1d = safe_t.reshape(-1).contiguous()
+                scale_1d = scale.reshape(-1).contiguous()
+                B_len = int(logits.shape[-3])
+                T_len = int(logits.shape[-2])
 
-            # Fused log_softmax + in-place reuse of lp buffer for smooth & analytic grad
-            buf = logits.detach().to(torch.float32, copy=True)
-            buf.masked_fill_(masked_cols, -1e30)
-            lp = F.log_softmax(buf, dim=-1)
-            del buf
+                # Check if masked_cols depends only on (B, V) (shape (B, 1, V) or (1, B, 1, V) or (1, 1, 1, V))
+                mc_per_row = False
+                if masked_cols.ndim == logits.ndim and masked_cols.shape[-2] == 1 and (
+                    masked_cols.ndim == 3 or masked_cols.shape[0] == 1
+                ):
+                    mc_2d = masked_cols.expand(
+                        *((1,) * (masked_cols.ndim - 3)), B_len, 1, V
+                    ).reshape(B_len, V).contiguous()
+                else:
+                    mc_2d = masked_cols.expand(logits.shape).reshape(n_rows, V).contiguous()
+                    mc_per_row = True
 
-            safe_t_idx = safe_t.unsqueeze(-1)
-            lp.masked_fill_(masked_cols, 0.0)
-            nll = -lp.gather(-1, safe_t_idx).squeeze(-1)
-            smooth = -lp.sum(dim=-1) / n_act.squeeze(-1)
-            per_tok = (1.0 - ls) * nll + ls * smooth
-            loss = (per_tok * scale).sum()
+                out_loss = torch.empty((n_rows,), device=logits.device, dtype=torch.float32)
+                if need_grad:
+                    grad_2d = torch.empty_like(logits_2d)
+                else:
+                    grad_2d = logits_2d  # unused dummy ptr when NEED_GRAD=False
 
-            if need_grad:
-                # Analytic gradient wrt z_v:
-                #   a_v * (p_v - ls / n_act) - (1 - ls) * a_{y_i} * 1_{v == y_i}
-                lp.exp_()
-                lp.sub_(ls / n_act)
-                lp.masked_fill_(masked_cols, 0.0)
-                tgt_active = active_small.expand(lp.shape).gather(-1, safe_t_idx).to(torch.float32)
-                lp.scatter_add_(-1, safe_t_idx, tgt_active.mul_(-(1.0 - ls)))
-                lp.mul_(scale.unsqueeze(-1))
-                grad_logits = lp.to(logits.dtype)
+                block_v = int(triton.next_power_of_2(V))
+                _triton_active_ce_fwd_bwd_kernel[(n_rows,)](
+                    logits_2d,
+                    safe_t_1d,
+                    scale_1d,
+                    mc_2d,
+                    out_loss,
+                    grad_2d,
+                    logits_2d.stride(0),
+                    grad_2d.stride(0),
+                    mc_2d.stride(0),
+                    T_len,
+                    B_len,
+                    V=V,
+                    LS=ls,
+                    NEED_GRAD=need_grad,
+                    MC_PER_ROW=mc_per_row,
+                    BLOCK_V=block_v,
+                )
+                loss = out_loss.sum()
+                grad_logits = grad_2d.view(logits.shape) if need_grad else None
             else:
-                grad_logits = None
-            del lp
+                # Compute active class counts on the unexpanded mask (e.g. (B, 1, V) instead of (M, B, T, V)).
+                active_small = ~masked_cols
+                n_act = active_small.sum(dim=-1, keepdim=True).clamp(min=1).to(torch.float32)
+
+                # Fused log_softmax + in-place reuse of lp buffer for smooth & analytic grad
+                buf = logits.detach().to(torch.float32, copy=True)
+                buf.masked_fill_(masked_cols, -1e30)
+                lp = F.log_softmax(buf, dim=-1)
+                del buf
+
+                safe_t_idx = safe_t.unsqueeze(-1)
+                lp.masked_fill_(masked_cols, 0.0)
+                nll = -lp.gather(-1, safe_t_idx).squeeze(-1)
+                smooth = -lp.sum(dim=-1) / n_act.squeeze(-1)
+                per_tok = (1.0 - ls) * nll + ls * smooth
+                loss = (per_tok * scale).sum()
+
+                if need_grad:
+                    # Analytic gradient wrt z_v:
+                    #   a_v * (p_v - ls / n_act) - (1 - ls) * a_{y_i} * 1_{v == y_i}
+                    lp.exp_()
+                    lp.sub_(ls / n_act)
+                    lp.masked_fill_(masked_cols, 0.0)
+                    tgt_active = active_small.expand(lp.shape).gather(-1, safe_t_idx).to(torch.float32)
+                    lp.scatter_add_(-1, safe_t_idx, tgt_active.mul_(-(1.0 - ls)))
+                    lp.mul_(scale.unsqueeze(-1))
+                    grad_logits = lp.to(logits.dtype)
+                else:
+                    grad_logits = None
+                del lp
 
         if need_grad:
             ctx.save_for_backward(grad_logits)
@@ -3340,7 +3776,11 @@ class _ActiveClassLabelSmoothedCE(torch.autograd.Function):
         ctx: Any, grad_output: torch.Tensor
     ) -> Tuple[Optional[torch.Tensor], None, None, None, None, None, None]:
         (grad_logits,) = ctx.saved_tensors
-        return grad_logits * grad_output.to(grad_logits.dtype), None, None, None, None, None, None
+        g_scale = grad_output.to(grad_logits.dtype)
+        if not torch.is_grad_enabled():
+            grad_logits.mul_(g_scale)
+            return grad_logits, None, None, None, None, None, None
+        return grad_logits * g_scale, None, None, None, None, None, None
 
 
 def _active_class_label_smoothed_ce(
@@ -3585,6 +4025,7 @@ class UniOMRv2Net(nn.Module):
                 n_bg_summary=int(router_info["n_bg_summary"]),
                 dtype=mem_final.dtype,
                 is_full_grid=bool(router_info.get("is_full_grid", False)),
+                kept_idx_ext=router_info.get("kept_idx_ext"),
             )
             router_info["coord_feat"] = coord_feat
 
@@ -3666,6 +4107,9 @@ class UniOMRv2Net(nn.Module):
         greedy_chain_mtp: bool = False,
         use_text_emb: bool = False,
         out_extra: Optional[Dict[str, Any]] = None,
+        rope_positions: Optional[torch.Tensor] = None,
+        rope_max_pos: Optional[int] = None,
+        self_attn_mask: Optional[torch.Tensor] = None,
     ) -> Tuple[
         torch.Tensor,
         List[torch.Tensor],
@@ -3681,11 +4125,7 @@ class UniOMRv2Net(nn.Module):
             eos_id = self.cfg.resolved_eos_id()
             sys_id = self.cfg.resolved_sys_id()
             if self.cfg.bekern_full:
-                body_pool = torch.tensor(
-                    bekern_full.VALID_MUSIC_BODY_TOKEN_IDS,
-                    device=inp_ids.device,
-                    dtype=inp_ids.dtype,
-                )
+                body_pool = _get_valid_music_body_pool(inp_ids.device, inp_ids.dtype)
                 rand_toks = body_pool[
                     torch.randint(0, int(body_pool.numel()), inp_ids.shape, device=inp_ids.device)
                 ]
@@ -3725,9 +4165,15 @@ class UniOMRv2Net(nn.Module):
         elif past_kvs is not None and len(past_kvs) > 0 and past_kvs[0] is not None and past_kvs[0][0] is not None:
             past_len = int(past_kvs[0][0][0].shape[2])
 
-        cos_all, sin_all = self.rope1d(past_len + T, device=x.device, dtype=compute_dtype)
-        cos1d = cos_all[:, :, past_len : past_len + T, :]
-        sin1d = sin_all[:, :, past_len : past_len + T, :]
+        if rope_positions is not None:
+            req_len = int(rope_max_pos) if rope_max_pos is not None else (int(rope_positions.max().item()) + 1)
+            cos_all, sin_all = self.rope1d(req_len, device=x.device, dtype=compute_dtype)
+            cos1d = cos_all[:, :, rope_positions, :]
+            sin1d = sin_all[:, :, rope_positions, :]
+        else:
+            cos_all, sin_all = self.rope1d(past_len + T, device=x.device, dtype=compute_dtype)
+            cos1d = cos_all[:, :, past_len : past_len + T, :]
+            sin1d = sin_all[:, :, past_len : past_len + T, :]
 
         mem_final: Optional[torch.Tensor] = None
         level_mems: Optional[Tuple[torch.Tensor, torch.Tensor]] = None
@@ -3740,7 +4186,7 @@ class UniOMRv2Net(nn.Module):
 
         bt = int(x.shape[0] * x.shape[1])
         _, dec_full_thr, dec_ffn_thr = _get_grad_ckpt_thresholds(x.device)
-        can_dec_ckpt = self.cfg.grad_checkpoint and torch.is_grad_enabled()
+        can_dec_ckpt = self.cfg.grad_checkpoint and torch.is_grad_enabled() and (past_kvs is None) and (self_attn_mask is None)
         use_dec_full_ckpt = can_dec_ckpt and (bt > dec_full_thr)
         use_dec_ffn_ckpt = can_dec_ckpt and (dec_ffn_thr < bt <= dec_full_thr)
 
@@ -3791,6 +4237,7 @@ class UniOMRv2Net(nn.Module):
                         self_v0=self_v0,
                         cross_v0=cross_v0,
                         return_bank_state=True,
+                        self_attn_mask=self_attn_mask,
                     )
                 elif use_dec_full_ckpt:
                     ss_k = None if (layer.owns_self_kv or cur_self_kv is None) else cur_self_kv[0]
@@ -3801,6 +4248,11 @@ class UniOMRv2Net(nn.Module):
                         None
                         if (layer.owns_cross_kv or cur_cross_kv is None or len(cur_cross_kv) < 3)
                         else cur_cross_kv[2]
+                    )
+                    sc_k12_pad = (
+                        None
+                        if (layer.owns_cross_kv or cur_cross_kv is None or len(cur_cross_kv) < 4)
+                        else cur_cross_kv[3]
                     )
 
                     def _run_yoco_layer(
@@ -3814,13 +4266,19 @@ class UniOMRv2Net(nn.Module):
                         _sck: Optional[torch.Tensor],
                         _scv: Optional[torch.Tensor],
                         _scv12: Optional[torch.Tensor],
+                        _sck12p: Optional[torch.Tensor],
                         _sv0: Optional[torch.Tensor],
                         _cv0: Optional[torch.Tensor],
                         _layer: GQADecoderLayer = layer,
                     ) -> Any:
                         _ss = (_ssk, _ssv) if (_ssk is not None and _ssv is not None) else None
                         if _sck is not None and _scv is not None:
-                            _sc: Any = (_sck, _scv, _scv12) if _scv12 is not None else (_sck, _scv)
+                            if _scv12 is not None and _sck12p is not None:
+                                _sc: Any = (_sck, _scv, _scv12, _sck12p)
+                            elif _scv12 is not None:
+                                _sc = (_sck, _scv, _scv12)
+                            else:
+                                _sc = (_sck, _scv)
                         else:
                             _sc = None
                         return _layer(
@@ -3849,6 +4307,7 @@ class UniOMRv2Net(nn.Module):
                         sc_k,
                         sc_v,
                         sc_v12,
+                        sc_k12_pad,
                         self_v0,
                         cross_v0,
                     )
@@ -3858,6 +4317,14 @@ class UniOMRv2Net(nn.Module):
                         memory=layer_mem,
                         rope_cos=cos1d,
                         rope_sin=sin1d,
+                        past_kv=(
+                            (
+                                self_banks_in[self_bank_idx] if layer.owns_self_kv else None,
+                                past_c if layer.owns_cross_kv else None,
+                            )
+                            if past_kvs is not None
+                            else None
+                        ),
                         checkpoint_ffn=use_dec_ffn_ckpt,
                         coord_feat=coord_feat,
                         shared_self_kv=None if layer.owns_self_kv else cur_self_kv,
@@ -3865,6 +4332,7 @@ class UniOMRv2Net(nn.Module):
                         self_v0=self_v0,
                         cross_v0=cross_v0,
                         return_bank_state=True,
+                        self_attn_mask=self_attn_mask,
                     )
 
                 if layer.owns_self_kv:
@@ -3904,7 +4372,7 @@ class UniOMRv2Net(nn.Module):
             )
             for idx, layer in enumerate(self.dec_layers):
                 layer_past = past_kvs[idx] if past_kvs is not None else None
-                need_cross_kv = (not use_cache) or (layer_past is None) or (layer_past[1] is None)
+                need_cross_kv = (layer_past is None) or (layer_past[1] is None)
                 if (not need_cross_kv) or (mem_final is None):
                     layer_mem = None
                 elif level_mems is not None and idx < len(self.deepstack_fusions):
@@ -3916,6 +4384,7 @@ class UniOMRv2Net(nn.Module):
                     x, layer_kv = layer(
                         x, memory=layer_mem, rope_cos=cos1d, rope_sin=sin1d,
                         past_kv=layer_past, use_cache=True, coord_feat=coord_feat,
+                        self_attn_mask=self_attn_mask,
                     )
                     new_past_kvs.append(layer_kv)
                 elif use_dec_full_ckpt:
@@ -3930,7 +4399,9 @@ class UniOMRv2Net(nn.Module):
                 else:
                     x = layer(
                         x, memory=layer_mem, rope_cos=cos1d, rope_sin=sin1d,
+                        past_kv=layer_past,
                         checkpoint_ffn=use_dec_ffn_ckpt, coord_feat=coord_feat,
+                        self_attn_mask=self_attn_mask,
                     )
             if use_cache:
                 new_past_kvs_out = new_past_kvs
@@ -3948,6 +4419,7 @@ class UniOMRv2Net(nn.Module):
         h = self.dec_norm(x)
 
         want_mtp = self.training if return_mtp is None else bool(return_mtp)
+        mtp_logits_stacked: Optional[torch.Tensor] = None
         if want_mtp and len(self.mtp_heads) > 0:
             if self.cfg.use_chained_mtp:
                 B_t, T_t = tgt_ids.shape
@@ -3967,9 +4439,10 @@ class UniOMRv2Net(nn.Module):
                         h_k = head(h_prev, next_emb)
                         h_states.append(h_k)
                         h_prev = h_k
-                    all_logits = self.lm_head(torch.cat(h_states, dim=0)).split(B_t, dim=0)
-                    logits = all_logits[0]
-                    mtp_logits = list(all_logits[1:])
+                    all_logits_4d = self.lm_head(torch.cat(h_states, dim=0)).view(1 + n_mtp_h, B_t, T_t, -1)
+                    logits = all_logits_4d[0]
+                    mtp_logits_stacked = all_logits_4d[1:]
+                    mtp_logits = list(mtp_logits_stacked.unbind(0))
                 else:
                     logits = self.lm_head(h)
                     mtp_logits = []
@@ -4017,10 +4490,14 @@ class UniOMRv2Net(nn.Module):
                     all_h = torch.stack([h, *(head(h) for head in self.mtp_heads)], dim=0)
                 all_logits = self.lm_head(all_h)
                 logits = all_logits[0]
-                mtp_logits = list(all_logits[1:].unbind(0))
+                mtp_logits_stacked = all_logits[1:]
+                mtp_logits = list(mtp_logits_stacked.unbind(0))
         else:
             logits = self.lm_head(h)
             mtp_logits = []
+
+        if out_extra is not None and mtp_logits_stacked is not None:
+            out_extra["mtp_logits_stacked"] = mtp_logits_stacked
 
         want_aux = self.training if return_aux is None else bool(return_aux)
         sys_y_pred: Optional[torch.Tensor] = None
@@ -4155,6 +4632,40 @@ class UniOMRv2Net(nn.Module):
                 c_out = (ckv[0][b : b + 1].clone(), ckv[1][b : b + 1].clone()) if ckv is not None else None
                 sliced.append((s_out, c_out))
         return sliced
+
+    def _slice_music_kvs_batch(self, past_kvs: Any, b: int) -> Tuple[Any, int]:
+        """Return zero-copy single-sample ``b`` view of ``music_past_kvs`` and its ``T_music`` length."""
+        if past_kvs is None:
+            return None, 0
+        if isinstance(past_kvs, dict):
+            sb0 = past_kvs["self_banks"][0] if past_kvs.get("self_banks") else None
+            t_music = int(sb0[0].shape[2]) if sb0 is not None else 0
+            return (
+                {
+                    "self_banks": [
+                        (kv[0][b : b + 1], kv[1][b : b + 1]) if kv is not None else None
+                        for kv in past_kvs["self_banks"]
+                    ],
+                    "cross_banks": [
+                        (kv[0][b : b + 1], kv[1][b : b + 1]) if kv is not None else None
+                        for kv in past_kvs["cross_banks"]
+                    ],
+                },
+                t_music,
+            )
+        t_music = 0
+        sliced: List[Any] = []
+        for entry in past_kvs:
+            if entry is None:
+                sliced.append(None)
+            else:
+                skv, ckv = entry
+                if skv is not None and t_music == 0:
+                    t_music = int(skv[0].shape[2])
+                s_out = (skv[0][b : b + 1], skv[1][b : b + 1]) if skv is not None else None
+                c_out = (ckv[0][b : b + 1], ckv[1][b : b + 1]) if ckv is not None else None
+                sliced.append((s_out, c_out))
+        return sliced, t_music
 
     def _slice_music_prefix_kvs(self, past_kvs: Any, b: int, end_pos: int) -> Any:
         """Slice single-sample ``b`` music-stream KV prefix through ``[:end_pos]`` (inclusive of open_tok_id)."""
@@ -4430,7 +4941,7 @@ class UniOMRv2Net(nn.Module):
             return_aux=return_aux,
             coord_feat=eff_coord_feat,
             targets=targets,
-            out_extra=extra if self.cfg.bekern_full else None,
+            out_extra=extra,
         )
         out: Dict[str, Any] = {
             "logits": logits,
@@ -4441,6 +4952,8 @@ class UniOMRv2Net(nn.Module):
             "stroke_hog_pred": aux_enc["stroke_hog_pred"],
             "router_info": router_info,
         }
+        if "mtp_logits_stacked" in extra:
+            out["mtp_logits_stacked"] = extra["mtp_logits_stacked"]
         if text_logits is not None:
             out["text_logits"] = text_logits
         if "text_gate_logits" in extra:
@@ -4521,7 +5034,9 @@ class UniOMRv2Net(nn.Module):
                     )
             layer_masks = eff_lm
 
+        target_mask: Optional[torch.Tensor] = None
         layer_suppress_mask: Optional[torch.Tensor] = None
+        masked_targets: Optional[torch.Tensor] = None
         if layer_masks is not None:
             target_mask, layer_suppress_mask = bekern_full.build_layer_ce_masks(
                 targets, layer_masks, vocab_size=V
@@ -4552,42 +5067,37 @@ class UniOMRv2Net(nn.Module):
                 label_smoothing=ls,
             )
 
-        # MTP-4 auxiliary losses (unified single contiguous cross_entropy over PAD-padded shifted targets)
+        # MTP-4 auxiliary losses (zero-copy mtp_logits_stacked + reused masked_targets)
         mtp_logits: List[torch.Tensor] = out.get("mtp_logits", [])
+        mtp_stacked_opt: Optional[torch.Tensor] = out.get("mtp_logits_stacked")
         T = targets.shape[1]
-        if mtp_logits and T > 1:
-            n_mtp = len(mtp_logits)
+        if (mtp_stacked_opt is not None or mtp_logits) and T > 1:
+            if mtp_stacked_opt is not None and not any(ml.retains_grad for ml in mtp_logits):
+                mtp_stacked = mtp_stacked_opt
+            else:
+                mtp_stacked = torch.stack(mtp_logits, dim=0)  # (M, B, T, V)
+            n_mtp = int(mtp_stacked.shape[0])
+            base_mtp_tgts = masked_targets if masked_targets is not None else targets
             shifted_tgts = torch.full(
                 (n_mtp, targets.shape[0], T),
                 pad_id,
                 device=targets.device,
-                dtype=targets.dtype,
+                dtype=base_mtp_tgts.dtype,
             )
             for idx in range(n_mtp):
                 shift = idx + 1
                 if T > shift:
-                    shifted_tgts[idx, :, :-shift] = targets[:, shift:]
+                    shifted_tgts[idx, :, :-shift] = base_mtp_tgts[:, shift:]
             if layer_suppress_mask is not None:
-                mtp_stacked = torch.stack(mtp_logits, dim=0)  # (M, B, T, V)
-                active_vocab = ~layer_suppress_mask  # (B, V)
-                valid_mtp = (shifted_tgts >= 0) & (shifted_tgts < V) & (shifted_tgts != pad_id)
-                safe_mtp = shifted_tgts.clamp(min=0, max=max(0, V - 1))
-                tgt_active_mtp = active_vocab.unsqueeze(0).expand(n_mtp, -1, -1).gather(2, safe_mtp)
-                masked_shifted_tgts = torch.where(
-                    valid_mtp & tgt_active_mtp,
-                    shifted_tgts.to(dtype=torch.long),
-                    torch.full_like(shifted_tgts, pad_id, dtype=torch.long),
-                )
                 mtp_loss = _active_class_label_smoothed_ce(
                     mtp_stacked,
-                    masked_shifted_tgts,
+                    shifted_tgts,
                     layer_suppress_mask.unsqueeze(0).unsqueeze(2),
                     label_smoothing=ls,
                     pad_id=pad_id,
                     reduce_per_head=True,
                 )
             elif out.get("v1_mask_btv") is not None and ls > 0.0:
-                mtp_stacked = torch.stack(mtp_logits, dim=0)  # (M, B, T, V)
                 mtp_loss = _active_class_label_smoothed_ce(
                     mtp_stacked,
                     shifted_tgts,
@@ -4597,7 +5107,6 @@ class UniOMRv2Net(nn.Module):
                     reduce_per_head=True,
                 )
             else:
-                mtp_stacked = torch.stack(mtp_logits, dim=0)  # (M, B, T, V)
                 shifted_flat = shifted_tgts.reshape(-1)
                 mtp_valid = (shifted_flat != pad_id).to(torch.float32)
                 mtp_per_tok = F.cross_entropy(
@@ -4661,7 +5170,6 @@ class UniOMRv2Net(nn.Module):
             # Condition each text span on the exact same music-stream prefix KV + open_tok_id used by _decode_utf8_text_span().
             if text_byte_targets is not None and self.lm_head_text is not None and eff_text_aux_w > 0.0:
                 tbt = text_byte_targets.reshape(-1).to(device=logits.device, dtype=torch.long)
-                valid_tb = tbt != bekern_full.TEXT_PAD_ID
                 mem_for_text = out.get("mem_levels", out.get("mem_final"))
                 music_past_kvs = out.get("music_past_kvs")
                 tgt_ids_out: Optional[torch.Tensor] = out.get("tgt_ids")
@@ -4673,11 +5181,16 @@ class UniOMRv2Net(nn.Module):
                     and tgt_ids_out is not None
                 ):
                     ce_sum: Optional[torch.Tensor] = None
-                    n_valid_tb = 0
+                    n_valid_tb: Optional[torch.Tensor] = None
                     bsz_tb = min(int(text_byte_inputs.shape[0]), int(tgt_ids_out.shape[0]))
+                    lm_list = (
+                        layer_masks.detach().cpu().tolist()
+                        if layer_masks is not None
+                        else None
+                    )
                     for b in range(bsz_tb):
-                        if layer_masks is not None:
-                            lm_b = int(layer_masks[b].item())
+                        if lm_list is not None:
+                            lm_b = int(lm_list[b]) if isinstance(lm_list, list) else int(lm_list)
                             if (lm_b & bekern_full.LAYER_BIT_L3) == 0:
                                 continue
                         spans_b = self._split_text_byte_spans(text_byte_inputs[b], text_byte_targets[b])
@@ -4693,37 +5206,70 @@ class UniOMRv2Net(nn.Module):
                         if n_pairs <= 0:
                             continue
                         coord_b = coord_feat_out[b : b + 1] if coord_feat_out is not None else None
+                        row_kvs, t_music = self._slice_music_kvs_batch(music_past_kvs, b)
+                        # Pack all n_pairs spans of row b into ONE (1, L_all) decoder pass with
+                        # exact per-token RoPE positions and prefix + intra-span causal mask.
+                        span_ins = [spans_b[k][0] for k in range(n_pairs)]
+                        span_tgts = [spans_b[k][1] for k in range(n_pairs)]
+                        packed_in = torch.cat(span_ins, dim=0).to(device=logits.device, dtype=torch.long)
+                        packed_tgt = torch.cat(span_tgts, dim=0).to(device=logits.device, dtype=torch.long)
+                        rope_pos_vals: List[int] = []
+                        open_pos_vals: List[int] = []
+                        span_id_vals: List[int] = []
+                        offset_vals: List[int] = []
+                        max_rope_pos = 0
                         for k in range(n_pairs):
-                            open_pos = open_positions[k]
-                            span_in, span_tgt = spans_b[k]
-                            prefix_kvs = self._slice_music_prefix_kvs(
-                                music_past_kvs, b, end_pos=open_pos + 1
-                            )
-                            _, _, _, span_logits, _ = self._decode_tokens_impl(
-                                span_in.unsqueeze(0).to(device=logits.device, dtype=torch.long),
-                                memory=None,
-                                return_mtp=False,
-                                return_aux=False,
-                                past_kvs=prefix_kvs,
-                                use_cache=True,
-                                apply_tok_dropout=False,
-                                coord_feat=coord_b,
-                                use_text_emb=True,
-                            )
-                            assert span_logits is not None
-                            st_dev = span_tgt.to(device=span_logits.device, dtype=torch.long)
-                            cnt_k = int((st_dev != bekern_full.TEXT_PAD_ID).sum().item())
-                            if cnt_k > 0:
-                                loss_k = F.cross_entropy(
-                                    span_logits[0],
-                                    st_dev,
-                                    ignore_index=bekern_full.TEXT_PAD_ID,
-                                    reduction="sum",
-                                )
-                                ce_sum = loss_k if ce_sum is None else (ce_sum + loss_k)
-                                n_valid_tb += cnt_k
-                    if ce_sum is not None and n_valid_tb > 0:
-                        text_aux_loss = (ce_sum / float(n_valid_tb)).to(logits.dtype)
+                            op = int(open_positions[k])
+                            lk = int(span_ins[k].shape[0])
+                            base = op + 1
+                            if base + lk > max_rope_pos:
+                                max_rope_pos = base + lk
+                            for j in range(lk):
+                                rope_pos_vals.append(base + j)
+                                open_pos_vals.append(op)
+                                span_id_vals.append(k)
+                                offset_vals.append(j)
+                        dev = logits.device
+                        rope_positions = torch.tensor(rope_pos_vals, device=dev, dtype=torch.long)
+                        open_pos_t = torch.tensor(open_pos_vals, device=dev, dtype=torch.long).unsqueeze(1)
+                        span_id_t = torch.tensor(span_id_vals, device=dev, dtype=torch.long)
+                        offset_t = torch.tensor(offset_vals, device=dev, dtype=torch.long)
+                        music_cols = torch.arange(t_music, device=dev, dtype=torch.long).unsqueeze(0)
+                        prefix_mask = music_cols <= open_pos_t
+                        intra_mask = (span_id_t.unsqueeze(1) == span_id_t.unsqueeze(0)) & (
+                            offset_t.unsqueeze(0) <= offset_t.unsqueeze(1)
+                        )
+                        packed_mask = torch.cat((prefix_mask, intra_mask), dim=1).unsqueeze(0).unsqueeze(0)
+                        _, _, _, span_logits, _ = self._decode_tokens_impl(
+                            packed_in.unsqueeze(0),
+                            memory=None,
+                            return_mtp=False,
+                            return_aux=False,
+                            past_kvs=row_kvs,
+                            use_cache=False,
+                            apply_tok_dropout=False,
+                            coord_feat=coord_b,
+                            use_text_emb=True,
+                            rope_positions=rope_positions,
+                            rope_max_pos=max_rope_pos,
+                            self_attn_mask=packed_mask,
+                        )
+                        assert span_logits is not None
+                        loss_b = F.cross_entropy(
+                            span_logits[0],
+                            packed_tgt,
+                            ignore_index=bekern_full.TEXT_PAD_ID,
+                            reduction="sum",
+                        ).float()
+                        cnt_b = (packed_tgt != bekern_full.TEXT_PAD_ID).sum().to(torch.float32)
+                        ce_sum = loss_b if ce_sum is None else (ce_sum + loss_b)
+                        n_valid_tb = cnt_b if n_valid_tb is None else (n_valid_tb + cnt_b)
+                    if ce_sum is not None and n_valid_tb is not None:
+                        text_aux_loss = torch.where(
+                            n_valid_tb > 0.0,
+                            ce_sum / n_valid_tb.clamp(min=1.0),
+                            ce_sum * 0.0,
+                        ).to(logits.dtype)
                     else:
                         text_aux_loss = logits.new_zeros(())
                 elif (
@@ -4742,23 +5288,25 @@ class UniOMRv2Net(nn.Module):
                         use_text_emb=True,
                     )
                     assert byte_logits is not None
-                    if bool(valid_tb.any()):
-                        text_aux_loss = F.cross_entropy(
-                            byte_logits.reshape(-1, byte_logits.shape[-1]),
-                            tbt.to(device=byte_logits.device),
-                            ignore_index=bekern_full.TEXT_PAD_ID,
-                        ).to(logits.dtype)
-                    else:
-                        text_aux_loss = (byte_logits.sum() * 0.0).to(logits.dtype)
+                    tbt_dev = tbt.to(device=byte_logits.device)
+                    per_tb = F.cross_entropy(
+                        byte_logits.reshape(-1, byte_logits.shape[-1]),
+                        tbt_dev,
+                        ignore_index=bekern_full.TEXT_PAD_ID,
+                        reduction="none",
+                    ).float()
+                    v_tb_f = (tbt_dev != bekern_full.TEXT_PAD_ID).to(torch.float32)
+                    text_aux_loss = ((per_tb * v_tb_f).sum() / v_tb_f.sum().clamp(min=1.0)).to(logits.dtype)
                 elif text_logits is not None and text_logits.shape[:2] == text_byte_targets.shape[:2]:
-                    if bool(valid_tb.any()):
-                        text_aux_loss = F.cross_entropy(
-                            text_logits.reshape(-1, text_logits.shape[-1]),
-                            tbt.to(device=text_logits.device),
-                            ignore_index=bekern_full.TEXT_PAD_ID,
-                        ).to(logits.dtype)
-                    else:
-                        text_aux_loss = (text_logits.sum() * 0.0).to(logits.dtype)
+                    tbt_dev = tbt.to(device=text_logits.device)
+                    per_tb = F.cross_entropy(
+                        text_logits.reshape(-1, text_logits.shape[-1]),
+                        tbt_dev,
+                        ignore_index=bekern_full.TEXT_PAD_ID,
+                        reduction="none",
+                    ).float()
+                    v_tb_f = (tbt_dev != bekern_full.TEXT_PAD_ID).to(torch.float32)
+                    text_aux_loss = ((per_tb * v_tb_f).sum() / v_tb_f.sum().clamp(min=1.0)).to(logits.dtype)
                 else:
                     text_aux_loss = logits.new_zeros(())
             else:
@@ -4783,16 +5331,9 @@ class UniOMRv2Net(nn.Module):
         text_gate_logits: Optional[torch.Tensor] = out.get("text_gate_logits")
         eff_text_gate_w = float(text_gate_loss_weight) if self.cfg.bekern_full else 0.0
         if self.cfg.bekern_full and text_gate_logits is not None and eff_text_gate_w > 0.0:
-            open_ids_key = (targets.device, targets.dtype)
-            open_ids_t = bekern_full._OPEN_IDS_TENSOR_CACHE.get(open_ids_key)
-            if open_ids_t is None:
-                open_ids_t = torch.tensor(
-                    sorted(bekern_full.TEXT_SPAN_OPEN_TOKEN_IDS),
-                    device=targets.device,
-                    dtype=targets.dtype,
-                )
-                bekern_full._OPEN_IDS_TENSOR_CACHE[open_ids_key] = open_ids_t
-            is_text_open_target = torch.isin(targets, open_ids_t).to(torch.float32)
+            open_lut = _get_text_open_lut(V, targets.device)
+            in_range = (targets >= 0) & (targets < V)
+            is_text_open_target = (in_range & open_lut[targets.clamp(0, max(0, V - 1))]).to(torch.float32)
             gate_valid = targets != pad_id
             if layer_masks is not None:
                 lm_t = (
@@ -4804,10 +5345,8 @@ class UniOMRv2Net(nn.Module):
                     lm_t = lm_t.expand(targets.shape[0])
                 l3_row = ((lm_t & bekern_full.LAYER_BIT_L3) != 0).unsqueeze(1)
                 gate_valid = gate_valid & l3_row
-            pos_weight_t = torch.tensor(
-                float(self.cfg.text_mode_gate_pos_weight),
-                device=text_gate_logits.device,
-                dtype=torch.float32,
+            pos_weight_t = _get_pos_weight_tensor(
+                float(self.cfg.text_mode_gate_pos_weight), text_gate_logits.device
             )
             per_pos_bce = F.binary_cross_entropy_with_logits(
                 text_gate_logits.float(),
@@ -4833,6 +5372,8 @@ class UniOMRv2Net(nn.Module):
                 v2a_token_ids=v2a_token_ids,
                 has_v1_schema=has_v1_schema,
                 layer_masks=layer_masks,
+                layer_target_mask=target_mask,
+                layer_suppress_mask=layer_suppress_mask,
             ).to(logits.dtype)
         else:
             bd3_repair_loss = logits.new_zeros(())

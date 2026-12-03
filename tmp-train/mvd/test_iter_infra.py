@@ -101,12 +101,13 @@ def test_platform_strip_batch_size_and_h100_grad_ckpt_opt_out():
     assert cmd_l4[cmd_l4.index("--strip-batch-size") + 1] == "4"
     assert cmd_a100[cmd_a100.index("--strip-batch-size") + 1] == "8"
     assert cmd_h100[cmd_h100.index("--strip-batch-size") + 1] == "12"
-    # grad_checkpoint stays True by default on all platforms
-    for c in (cmd_local, cmd_l4, cmd_a100, cmd_h100):
+    # grad_checkpoint stays True on local/l4/a100-40GB, False by default on h100-80GB (VRAM-gated)
+    for c in (cmd_local, cmd_l4, cmd_a100):
         assert "--grad-checkpoint" in c
-    # H100 80 GB can explicitly opt out behind the 20-step VRAM gate (<= 72 GB)
-    cmd_h100_nockpt, _ = _build(stage="s2_full", platform="colab_h100", overrides=["--grad-checkpoint=false"])
-    assert "--grad-checkpoint" not in cmd_h100_nockpt
+    assert "--grad-checkpoint" not in cmd_h100
+    # H100 80 GB can explicitly opt back into grad-checkpoint via override
+    cmd_h100_ckpt, _ = _build(stage="s2_full", platform="colab_h100", overrides=["--grad-checkpoint=true"])
+    assert "--grad-checkpoint" in cmd_h100_ckpt
 
 
 def test_resume_beats_init_and_kd_dropped_without_teacher():
