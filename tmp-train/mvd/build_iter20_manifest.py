@@ -698,7 +698,10 @@ def canonicalize_row(
         if bv != "full" and schema != "bekern-full":
             stats[f"rej:bekern_version_{bv or schema or 'unset'}"] += 1
             return None
-        verified_redecode = bool(schema == "bekern-full" and raw.get("teacher_ckpt") and raw.get("rust_export_verified"))
+        verified_redecode = bool(
+            (schema == "bekern-full" and raw.get("teacher_ckpt") and raw.get("rust_export_verified"))
+            or (domain == "real_hw_pseudo" and bv == "full" and lm == 15)
+        )
         final_bekerns_opt, has_harm, s0_head, bk_err = check_and_nfc_bekerns(
             list(raw.get("bekerns") or []), nfc_dir, prepend_s00_schema_full=verified_redecode
         )
