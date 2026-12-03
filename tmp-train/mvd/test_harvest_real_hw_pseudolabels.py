@@ -1261,3 +1261,81 @@ def test_fp16_arg_and_mutual_exclusion(tmp_path: Path) -> None:
             use_fp16=True,
         )
 
+
+def test_resolve_harvest_vocab_auto_detects_bekern_full() -> None:
+    vocab_746, is_full_746 = h.resolve_harvest_vocab(h.DEFAULT_VOCAB_PATH, vocab_size=746)
+    assert is_full_746 is True
+    assert "<schema:full>" in vocab_746
+    assert "<dir>" in vocab_746
+    assert "</text_span>" in vocab_746
+    assert len(vocab_746) == 746
+
+    # Free-text payload inside Layer-3 span is allowed; bogus token outside span is OOV
+    oov_clean = h.find_oov_tokens(
+        [["<schema:full>", "clef-G-2", "<dir>", "Allegro", "</text_span>", "bar"]],
+        vocab_746,
+        is_bekern_full=True,
+    )
+    assert oov_clean == []
+    oov_bad = h.find_oov_tokens(
+        [["<schema:full>", "clef-G-2", "<dir>", "Allegro", "</text_span>", "BOGUS_TOK"]],
+        vocab_746,
+        is_bekern_full=True,
+    )
+    assert oov_bad == ["BOGUS_TOK"]
+
+    vocab_747, is_full_747 = h.resolve_harvest_vocab(h.DEFAULT_VOCAB_PATH, vocab_size=747)
+    assert is_full_747 is True
+    assert len(vocab_747) == 747
+
+    vocab_v2a, is_full_v2a = h.resolve_harvest_vocab(h.DEFAULT_VOCAB_PATH, vocab_size=558)
+    assert is_full_v2a is False
+    assert "<schema:full>" not in vocab_v2a
+
+
+def test_build_manifest_row_bekern_full_metadata() -> None:
+    cand = h.IndexCandidate(
+        image_path="D:/tmp/example.jpg",
+        archive="rism:onb_vienna",
+        license="PDM 1.0",
+        width=1200,
+        height=1600,
+        n_staves=4,
+        n_bars=8,
+    )
+    eval_res = {
+        "stats": {
+            "n_systems": 2,
+            "n_measures": 8,
+            "n_notes": 40,
+            "rest_bar_frac": 0.0,
+            "n_tokens": 220,
+        },
+        "mtp_acc": 0.96,
+        "mean_token_logprob": -0.05,
+    }
+    row_full = h.build_manifest_row(
+        cand=cand,
+        eval_res=eval_res,
+        bekern_paths=["bekerns/ex_s00.txt", "bekerns/ex_s01.txt"],
+        ckpt="checkpoints/exp_l2_grpo_iter19_full/step_000400.pt",
+        ckpt_step=400,
+        max_dim=1536,
+        bekern_version="full",
+        layer_mask=15,
+    )
+    assert row_full["bekern_version"] == "full"
+    assert row_full["layer_mask"] == 15
+
+    row_v2a = h.build_manifest_row(
+        cand=cand,
+        eval_res=eval_res,
+        bekern_paths=["bekerns/ex_s00.txt"],
+        ckpt="checkpoints/exp_l1/step_000400.pt",
+        ckpt_step=400,
+        max_dim=1536,
+    )
+    assert row_v2a["bekern_version"] == "v2a"
+    assert row_v2a["layer_mask"] == 14
+
+

@@ -63,6 +63,7 @@ if str(_THIS_DIR) not in sys.path:
     sys.path.insert(0, str(_THIS_DIR))
 
 import bekern_canon  # noqa: E402
+import bekern_full  # noqa: E402
 import eval_sys_gate as esg  # noqa: E402
 import eval_uni_suite31 as ev  # noqa: E402
 from fingerprint_harvester import EvalLeakageGuard  # noqa: E402
@@ -248,6 +249,16 @@ def load_vocab(vocab_path: Path | str = DEFAULT_VOCAB_PATH) -> Set[str]:
     if isinstance(payload, list):
         return {str(t) for t in payload}
     raise ValueError(f"Unsupported vocab.json format at {vocab_path}")
+
+
+def resolve_harvest_vocab(
+    vocab_path: Path | str = DEFAULT_VOCAB_PATH,
+    vocab_size: Optional[int] = None,
+) -> Tuple[Set[str], bool]:
+    """Resolve allowed vocab set and ``is_bekern_full`` flag from checkpoint ``vocab_size``."""
+    if vocab_size is not None and bekern_full.is_bekern_full_vocab_size(int(vocab_size)):
+        return set(bekern_full.FULL_VOCAB[: int(vocab_size)]), True
+    return load_vocab(vocab_path), False
 
 
 def _opt_int(val: Any) -> Optional[int]:
@@ -792,11 +803,33 @@ def canonicalize_systems(
 def find_oov_tokens(
     systems: Sequence[Sequence[str]],
     vocab: Set[str],
+    is_bekern_full: bool = False,
 ) -> List[str]:
-    """Return sorted unique tokens not present in ``vocab``."""
+    """Return sorted unique tokens not present in ``vocab``.
+
+    When ``is_bekern_full=True``, free-text UTF-8 payload tokens inside Layer-3
+    spans (``<dir> ... </text_span>`` etc.) and parameterized tuplet/multirest
+    tokens emitted by ``eval_uni_suite31.decode_ids_to_tokens`` are allowed.
+    """
     oov: Set[str] = set()
     for sys_toks in systems:
+        in_text_span = False
         for tok in sys_toks:
+            if is_bekern_full:
+                if in_text_span:
+                    if tok == bekern_full.TEXT_SPAN_CLOSE_TOKEN:
+                        in_text_span = False
+                    continue
+                if tok in bekern_full.TEXT_SPAN_OPEN_TOKENS:
+                    in_text_span = True
+                    if tok not in vocab:
+                        oov.add(tok)
+                    continue
+                if (
+                    bekern_full._TUP_OPEN_PARAM_RE.match(tok) is not None
+                    or bekern_full._MULTIREST_PARAM_RE.match(tok) is not None
+                ):
+                    continue
             if tok not in vocab:
                 oov.add(tok)
     return sorted(oov)
@@ -1399,6 +1432,7 @@ def evaluate_decoded_page(
     vocab: Set[str],
     cfg: HarvestGateConfig,
     strict_decode_fn: Callable[[Sequence[str]], Tuple[bool, str]],
+    is_bekern_full: bool = False,
 ) -> Dict[str, Any]:
     """Evaluate all post-decode anti-hallucination & quality gates on a page."""
     reject_reasons: List[str] = []
@@ -1423,7 +1457,7 @@ def evaluate_decoded_page(
     if not is_idempotent:
         reject_reasons.append("bekern_canon_not_idempotent")
 
-    oov = find_oov_tokens(canon_systems, vocab)
+    oov = find_oov_tokens(canon_systems, vocab, is_bekern_full=is_bekern_full)
     if oov:
         reject_reasons.append(f"oov_tokens({len(oov)}:{','.join(oov[:5])})")
 
@@ -1543,15 +1577,19 @@ def build_manifest_row(
     max_dim: int,
     domain: str = DEFAULT_DOMAIN,
     source_tag: str = DEFAULT_SOURCE_TAG,
+    bekern_version: str = "v2a",
+    layer_mask: Optional[int] = None,
 ) -> Dict[str, Any]:
     """Construct a training-ready full-page manifest row preserving provenance."""
     stats = eval_res["stats"]
+    eff_layer_mask = int(layer_mask) if layer_mask is not None else (15 if bekern_version == "full" else 14)
     row: Dict[str, Any] = {
         "image": cand.image_path.replace("\\", "/"),
         "bekerns": list(bekern_paths),
         "domain": domain,
         "source": source_tag,
-        "bekern_version": "v2a",
+        "bekern_version": str(bekern_version),
+        "layer_mask": eff_layer_mask,
         "bekern_canon": True,
         "license": cand.license,
         "archive": cand.archive,
@@ -1781,7 +1819,6 @@ def run_harvest(args: argparse.Namespace) -> Dict[str, Any]:
     summary_path = out_dir / "summary.json"
     bekerns_dir = out_dir / "bekerns"
 
-    vocab = load_vocab(args.vocab)
     guard = EvalLeakageGuard.from_files()
     include_noisy_archives = bool(getattr(args, "include_noisy_archives", False))
     candidates = load_index_candidates(args.index, limit=None)
@@ -1828,6 +1865,14 @@ def run_harvest(args: argparse.Namespace) -> Dict[str, Any]:
     )
 
     model, model_cfg, ckpt_meta = ev.load_uni_checkpoint(args.ckpt, device=device)
+    vocab, is_bekern_full = resolve_harvest_vocab(args.vocab, int(model_cfg.vocab_size))
+    bekern_version = "full" if is_bekern_full else "v2a"
+    layer_mask = 15 if is_bekern_full else 14
+    print(
+        f"[Real-HW Pseudo-Harvester] Schema={bekern_version} "
+        f"(model_vocab={model_cfg.vocab_size}, allowed_vocab={len(vocab)}, layer_mask={layer_mask})",
+        flush=True,
+    )
 
     use_fp16 = bool(getattr(args, "fp16", False))
     use_bf16 = bool(getattr(args, "bf16", True)) and not use_fp16
@@ -2017,6 +2062,7 @@ def run_harvest(args: argparse.Namespace) -> Dict[str, Any]:
                     vocab=vocab,
                     cfg=gate_cfg,
                     strict_decode_fn=_strict_decode,
+                    is_bekern_full=is_bekern_full,
                 )
 
                 if eval_res["accepted"]:
@@ -2035,6 +2081,8 @@ def run_harvest(args: argparse.Namespace) -> Dict[str, Any]:
                         max_dim=int(args.max_dim),
                         domain=DEFAULT_DOMAIN,
                         source_tag=str(args.source_tag),
+                        bekern_version=bekern_version,
+                        layer_mask=layer_mask,
                     )
                     mf.write(json.dumps(row, ensure_ascii=False) + "\n")
                     mf.flush()
