@@ -6411,6 +6411,151 @@ def _snap_to_fixed_hw_bucket(h: int, w: int) -> Tuple[int, int]:
     return pad_h, pad_w
 
 
+def _split_text_byte_spans_cpu(
+    in_list: Sequence[int],
+    tgt_list: Sequence[int],
+    pad_id: int,
+    bos_id: int,
+    eos_id: int,
+) -> List[Tuple[List[int], List[int]]]:
+    """Split flat concatenated ``[TEXT_BOS, b1..., TEXT_BOS, c1...]`` into per-span ``(in, tgt)`` lists."""
+    n = min(len(in_list), len(tgt_list))
+    spans: List[Tuple[List[int], List[int]]] = []
+    cur_start: Optional[int] = None
+    for idx in range(n):
+        iv = int(in_list[idx])
+        tv = int(tgt_list[idx])
+        if iv == pad_id or tv == pad_id:
+            if cur_start is not None and idx > cur_start:
+                spans.append((list(in_list[cur_start:idx]), list(tgt_list[cur_start:idx])))
+                cur_start = None
+            break
+        if iv == bos_id:
+            if cur_start is not None and idx > cur_start:
+                spans.append((list(in_list[cur_start:idx]), list(tgt_list[cur_start:idx])))
+            cur_start = idx
+        if tv == eos_id and cur_start is not None:
+            spans.append((list(in_list[cur_start : idx + 1]), list(tgt_list[cur_start : idx + 1])))
+            cur_start = None
+    if cur_start is not None and n > cur_start:
+        spans.append((list(in_list[cur_start:n]), list(tgt_list[cur_start:n])))
+    return spans
+
+
+def pack_l3_text_spans_cpu(
+    tgt_ids_cpu: torch.Tensor,
+    lm_vals: Optional[Sequence[int]],
+    samples_tbi: Sequence[Any],
+    samples_tbt: Sequence[Any],
+) -> Tuple[Optional[torch.Tensor], Optional[torch.Tensor], List[int], int]:
+    """Pre-pack Layer-3 UTF-8 text spans on CPU inside ``collate_uni_batch``.
+
+    Matches ``UniOMRv2Net.compute_loss``'s on-the-fly span packer bit-for-bit so
+    ``compute_loss`` runs with zero GPU->CPU syncs and zero mid-forward H2D copies.
+    """
+    import bekern_full as _bf
+
+    open_ids = _bf.TEXT_SPAN_OPEN_TOKEN_IDS
+    text_pad = _bf.TEXT_PAD_ID
+    text_bos = _bf.TEXT_BOS_ID
+    text_eos = _bf.TEXT_EOS_ID
+    l3_bit = _bf.LAYER_BIT_L3
+
+    bsz_tb = min(int(tgt_ids_cpu.shape[0]), len(samples_tbi), len(samples_tbt))
+    l3_indices: List[int] = []
+    rows_in: List[List[int]] = []
+    rows_tgt: List[List[int]] = []
+    rows_rope: List[List[int]] = []
+    rows_open: List[List[int]] = []
+    rows_span: List[List[int]] = []
+    rows_off: List[List[int]] = []
+    max_rope_pos = 0
+
+    for b in range(bsz_tb):
+        if lm_vals is not None:
+            if (int(lm_vals[b]) & l3_bit) == 0:
+                continue
+        raw_in = samples_tbi[b]
+        raw_tgt = samples_tbt[b]
+        if raw_in is None or raw_tgt is None:
+            continue
+        in_list = raw_in.tolist() if isinstance(raw_in, torch.Tensor) else list(raw_in)
+        tgt_list = raw_tgt.tolist() if isinstance(raw_tgt, torch.Tensor) else list(raw_tgt)
+        if not in_list or not tgt_list:
+            continue
+        spans_b = _split_text_byte_spans_cpu(in_list, tgt_list, text_pad, text_bos, text_eos)
+        if not spans_b:
+            continue
+        tgt_row = tgt_ids_cpu[b].tolist()
+        open_positions = [pos for pos, tid in enumerate(tgt_row) if tid in open_ids]
+        n_pairs = min(len(open_positions), len(spans_b))
+        if n_pairs <= 0:
+            continue
+        r_in: List[int] = []
+        r_tgt: List[int] = []
+        r_rope: List[int] = []
+        r_open: List[int] = []
+        r_span: List[int] = []
+        r_off: List[int] = []
+        for k in range(n_pairs):
+            op = int(open_positions[k])
+            s_in, s_tgt = spans_b[k]
+            lk = len(s_in)
+            base = op + 1
+            if base + lk > max_rope_pos:
+                max_rope_pos = base + lk
+            r_in.extend(s_in)
+            r_tgt.extend(s_tgt)
+            r_rope.extend(range(base, base + lk))
+            r_open.extend([op] * lk)
+            r_span.extend([k] * lk)
+            r_off.extend(range(lk))
+        if r_in:
+            l3_indices.append(b)
+            rows_in.append(r_in)
+            rows_tgt.append(r_tgt)
+            rows_rope.append(r_rope)
+            rows_open.append(r_open)
+            rows_span.append(r_span)
+            rows_off.append(r_off)
+
+    if not l3_indices:
+        return None, None, [], 0
+
+    b_l3 = len(l3_indices)
+    l_max = max(len(r) for r in rows_in)
+    l_pad = ((l_max + 7) // 8) * 8 if b_l3 > 1 else l_max
+    in_mat: List[List[int]] = []
+    tgt_mat: List[List[int]] = []
+    rope_mat: List[List[int]] = []
+    open_mat: List[List[int]] = []
+    span_mat: List[List[int]] = []
+    off_mat: List[List[int]] = []
+    for i in range(b_l3):
+        pad_n = l_pad - len(rows_in[i])
+        if pad_n > 0:
+            in_mat.append(rows_in[i] + [text_pad] * pad_n)
+            tgt_mat.append(rows_tgt[i] + [text_pad] * pad_n)
+            rope_mat.append(rows_rope[i] + [0] * pad_n)
+            open_mat.append(rows_open[i] + [0] * pad_n)
+            span_mat.append(rows_span[i] + [-1] * pad_n)
+            off_mat.append(rows_off[i] + [0] * pad_n)
+        else:
+            in_mat.append(rows_in[i])
+            tgt_mat.append(rows_tgt[i])
+            rope_mat.append(rows_rope[i])
+            open_mat.append(rows_open[i])
+            span_mat.append(rows_span[i])
+            off_mat.append(rows_off[i])
+
+    meta_t = torch.tensor(
+        [in_mat, tgt_mat, rope_mat, open_mat, span_mat, off_mat],
+        dtype=torch.long,
+    )
+    idx_t = torch.tensor(l3_indices, dtype=torch.long)
+    return meta_t, idx_t, l3_indices, max_rope_pos
+
+
 def collate_uni_batch(
     samples: Sequence[Dict[str, Any]],
     fixed_hw_buckets: bool = False,
@@ -6526,9 +6671,23 @@ def collate_uni_batch(
                     tb_targets[i, : int(t_tg.shape[0])] = t_tg
             out_batch["text_byte_inputs"] = tb_inputs
             out_batch["text_byte_targets"] = tb_targets
+            l3_meta, l3_idx, l3_idx_list, l3_max_rope = pack_l3_text_spans_cpu(
+                seqs[:, :-1],
+                lm_vals,
+                [s.get("text_byte_in") for s in samples],
+                [s.get("text_byte_tgt") for s in samples],
+            )
+            out_batch["l3_packed_meta"] = l3_meta
+            out_batch["l3_packed_indices"] = l3_idx
+            out_batch["l3_packed_indices_list"] = l3_idx_list
+            out_batch["l3_max_rope_pos"] = l3_max_rope
         else:
             out_batch["text_byte_inputs"] = None
             out_batch["text_byte_targets"] = None
+            out_batch["l3_packed_meta"] = None
+            out_batch["l3_packed_indices"] = None
+            out_batch["l3_packed_indices_list"] = []
+            out_batch["l3_max_rope_pos"] = 0
     return out_batch
 
 

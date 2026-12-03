@@ -2515,6 +2515,7 @@ def forward_and_loss_v2(
     layer_masks: Optional[torch.Tensor] = None,
     text_byte_targets: Optional[torch.Tensor] = None,
     text_byte_inputs: Optional[torch.Tensor] = None,
+    l3_packed: Optional[Dict[str, Any]] = None,
     sys_y_target: Optional[torch.Tensor] = None,
     sys_y_mask: Optional[torch.Tensor] = None,
     use_sys_y_aux: bool = False,
@@ -2746,6 +2747,8 @@ def forward_and_loss_v2(
             extra_loss_kwargs["text_byte_targets"] = text_byte_targets
         if text_byte_inputs is not None:
             extra_loss_kwargs["text_byte_inputs"] = text_byte_inputs
+        if l3_packed is not None:
+            extra_loss_kwargs["l3_packed"] = l3_packed
 
         losses = model.compute_loss(
             out,
@@ -5059,6 +5062,7 @@ def run_train_v2(args: argparse.Namespace) -> Dict[str, Any]:
         Optional[torch.Tensor],
         Optional[torch.Tensor],
         Optional[torch.Tensor],
+        Optional[Dict[str, Any]],
     ]:
         if not use_real_data:
             bs_syn = args.batch_size if want_fp else strip_batch_size
@@ -5071,19 +5075,35 @@ def run_train_v2(args: argparse.Namespace) -> Dict[str, Any]:
                 with_uv=False,
             )
             sids = [f"syn_{step_idx}_{micro_idx}_{i}" for i in range(bs_syn)]
-            return imgs, sq, sids, ("fullpage" if want_fp else "strip"), [""] * bs_syn, None, False, None, None, None
+            return imgs, sq, sids, ("fullpage" if want_fp else "strip"), [""] * bs_syn, None, False, None, None, None, None
 
         def _extract_bekern_extras(
             batch_dict: Dict[str, Any],
-        ) -> Tuple[Optional[torch.Tensor], Optional[torch.Tensor], Optional[torch.Tensor]]:
+        ) -> Tuple[
+            Optional[torch.Tensor],
+            Optional[torch.Tensor],
+            Optional[torch.Tensor],
+            Optional[Dict[str, Any]],
+        ]:
             nb = device.type == "cuda"
             lm = batch_dict.get("layer_masks")
             tbi = batch_dict.get("text_byte_inputs")
             tbt = batch_dict.get("text_byte_targets")
+            l3_packed: Optional[Dict[str, Any]] = None
+            if "l3_packed_indices_list" in batch_dict:
+                l3_meta = batch_dict.get("l3_packed_meta")
+                l3_idx = batch_dict.get("l3_packed_indices")
+                l3_packed = {
+                    "meta": l3_meta.to(device, non_blocking=nb) if isinstance(l3_meta, torch.Tensor) else None,
+                    "indices": l3_idx.to(device, non_blocking=nb) if isinstance(l3_idx, torch.Tensor) else None,
+                    "indices_list": list(batch_dict["l3_packed_indices_list"]),
+                    "max_rope_pos": int(batch_dict.get("l3_max_rope_pos", 0)),
+                }
             return (
                 lm.to(device, non_blocking=nb) if isinstance(lm, torch.Tensor) else None,
                 tbi.to(device, non_blocking=nb) if isinstance(tbi, torch.Tensor) else None,
                 tbt.to(device, non_blocking=nb) if isinstance(tbt, torch.Tensor) else None,
+                l3_packed,
             )
 
         img_dtype = torch.bfloat16 if use_bf16 else torch.float32
@@ -5099,7 +5119,7 @@ def run_train_v2(args: argparse.Namespace) -> Dict[str, Any]:
             if isinstance(is_v1, torch.Tensor):
                 has_v1 = bool(is_v1.any())
                 is_v1 = is_v1.to(device, non_blocking=(device.type == "cuda"))
-            lm, tbi, tbt = _extract_bekern_extras(b)
+            lm, tbi, tbt, l3_packed = _extract_bekern_extras(b)
             return (
                 imgs,
                 b["seq"].to(device, non_blocking=(device.type == "cuda")),
@@ -5111,6 +5131,7 @@ def run_train_v2(args: argparse.Namespace) -> Dict[str, Any]:
                 lm,
                 tbi,
                 tbt,
+                l3_packed,
             )
 
         if mix_strip_domains:
@@ -5146,7 +5167,7 @@ def run_train_v2(args: argparse.Namespace) -> Dict[str, Any]:
             if isinstance(is_v1, torch.Tensor):
                 has_v1 = bool(is_v1.any())
                 is_v1 = is_v1.to(device, non_blocking=(device.type == "cuda"))
-            lm, tbi, tbt = _extract_bekern_extras(b)
+            lm, tbi, tbt, l3_packed = _extract_bekern_extras(b)
             return (
                 imgs,
                 b["seq"].to(device, non_blocking=(device.type == "cuda")),
@@ -5158,6 +5179,7 @@ def run_train_v2(args: argparse.Namespace) -> Dict[str, Any]:
                 lm,
                 tbi,
                 tbt,
+                l3_packed,
             )
 
         if strip_train_iter is not None and hw_strip_train_iter is not None:
@@ -5177,7 +5199,7 @@ def run_train_v2(args: argparse.Namespace) -> Dict[str, Any]:
             if isinstance(is_v1, torch.Tensor):
                 has_v1 = bool(is_v1.any())
                 is_v1 = is_v1.to(device, non_blocking=(device.type == "cuda"))
-            lm, tbi, tbt = _extract_bekern_extras(b)
+            lm, tbi, tbt, l3_packed = _extract_bekern_extras(b)
             return (
                 imgs,
                 b["seq"].to(device, non_blocking=(device.type == "cuda")),
@@ -5189,6 +5211,7 @@ def run_train_v2(args: argparse.Namespace) -> Dict[str, Any]:
                 lm,
                 tbi,
                 tbt,
+                l3_packed,
             )
         it = hw_strip_train_iter if hw_strip_train_iter is not None else strip_train_iter
         kind = "hw_strip" if hw_strip_train_iter is not None else "strip"
@@ -5204,7 +5227,7 @@ def run_train_v2(args: argparse.Namespace) -> Dict[str, Any]:
         if isinstance(is_v1, torch.Tensor):
             has_v1 = bool(is_v1.any())
             is_v1 = is_v1.to(device, non_blocking=(device.type == "cuda"))
-        lm, tbi, tbt = _extract_bekern_extras(b)
+        lm, tbi, tbt, l3_packed = _extract_bekern_extras(b)
         return (
             imgs,
             b["seq"].to(device, non_blocking=(device.type == "cuda")),
@@ -5216,6 +5239,7 @@ def run_train_v2(args: argparse.Namespace) -> Dict[str, Any]:
             lm,
             tbi,
             tbt,
+            l3_packed,
         )
 
     def _run_eval_suite(step_label: Any) -> Dict[str, Any]:
@@ -5459,6 +5483,7 @@ def run_train_v2(args: argparse.Namespace) -> Dict[str, Any]:
                     batch_layer_masks,
                     batch_text_byte_inputs,
                     batch_text_byte_targets,
+                    batch_l3_packed,
                 ) = _next_batch(
                     step, micro, want_fp=step_is_fp
                 )
@@ -5543,6 +5568,7 @@ def run_train_v2(args: argparse.Namespace) -> Dict[str, Any]:
                         layer_masks=batch_layer_masks,
                         text_byte_inputs=batch_text_byte_inputs,
                         text_byte_targets=batch_text_byte_targets,
+                        l3_packed=batch_l3_packed,
                         is_v1_schema=is_v1_schema,
                         has_v1_schema=has_v1_schema,
                         schema_mask_v1=schema_mask_v1,

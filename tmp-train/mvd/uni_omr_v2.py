@@ -5100,6 +5100,7 @@ class UniOMRv2Net(nn.Module):
         text_byte_targets: Optional[torch.Tensor] = None,
         text_byte_inputs: Optional[torch.Tensor] = None,
         text_gate_loss_weight: float = 0.1,
+        l3_packed: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, torch.Tensor]:
         """Compute combined CE + MTP-4 + router saliency + layout & stroke-HOG + optional text/BD3 losses."""
         logits: torch.Tensor = out["logits"]
@@ -5287,109 +5288,131 @@ class UniOMRv2Net(nn.Module):
                     and tgt_ids_out is not None
                 ):
                     dev = logits.device
-                    bsz_tb = min(int(text_byte_inputs.shape[0]), int(tgt_ids_out.shape[0]))
-                    # Batched CPU extraction once per step (bool is_open is 8x smaller than int64 tgt_ids_out).
-                    is_open = _get_text_open_lut(V, tgt_ids_out.device)[
-                        tgt_ids_out[:bsz_tb].clamp(0, V - 1)
-                    ]
-                    lm_list = (
-                        layer_masks[:bsz_tb].detach().cpu().tolist()
-                        if layer_masks is not None
-                        else None
-                    )
-                    tbi_rows = text_byte_inputs[:bsz_tb].detach().cpu().tolist()
-                    tbt_rows = text_byte_targets[:bsz_tb].detach().cpu().tolist()
-                    is_open_rows = is_open.detach().cpu().tolist()
-
+                    meta_t: Optional[torch.Tensor] = None
+                    l3_idx_t: Optional[torch.Tensor] = None
                     l3_indices: List[int] = []
-                    rows_in: List[List[int]] = []
-                    rows_tgt: List[List[int]] = []
-                    rows_rope: List[List[int]] = []
-                    rows_open: List[List[int]] = []
-                    rows_span: List[List[int]] = []
-                    rows_off: List[List[int]] = []
                     max_rope_pos = 0
 
-                    for b in range(bsz_tb):
-                        if lm_list is not None:
-                            lm_b = int(lm_list[b]) if isinstance(lm_list, list) else int(lm_list)
-                            if (lm_b & bekern_full.LAYER_BIT_L3) == 0:
-                                continue
-                        spans_b = self._split_text_byte_spans_lists(tbi_rows[b], tbt_rows[b])
-                        if not spans_b:
-                            continue
-                        open_positions = [pos for pos, flag in enumerate(is_open_rows[b]) if flag]
-                        n_pairs = min(len(open_positions), len(spans_b))
-                        if n_pairs <= 0:
-                            continue
-                        r_in: List[int] = []
-                        r_tgt: List[int] = []
-                        r_rope: List[int] = []
-                        r_open: List[int] = []
-                        r_span: List[int] = []
-                        r_off: List[int] = []
-                        for k in range(n_pairs):
-                            op = int(open_positions[k])
-                            s_in, s_tgt = spans_b[k]
-                            lk = len(s_in)
-                            base = op + 1
-                            if base + lk > max_rope_pos:
-                                max_rope_pos = base + lk
-                            r_in.extend(s_in)
-                            r_tgt.extend(s_tgt)
-                            r_rope.extend(range(base, base + lk))
-                            r_open.extend([op] * lk)
-                            r_span.extend([k] * lk)
-                            r_off.extend(range(lk))
-                        if r_in:
-                            l3_indices.append(b)
-                            rows_in.append(r_in)
-                            rows_tgt.append(r_tgt)
-                            rows_rope.append(r_rope)
-                            rows_open.append(r_open)
-                            rows_span.append(r_span)
-                            rows_off.append(r_off)
-
-                    if l3_indices:
-                        b_l3 = len(l3_indices)
-                        l_max = max(len(r) for r in rows_in)
-                        l_pad = ((l_max + 7) // 8) * 8 if b_l3 > 1 else l_max
-                        in_mat: List[List[int]] = []
-                        tgt_mat: List[List[int]] = []
-                        rope_mat: List[List[int]] = []
-                        open_mat: List[List[int]] = []
-                        span_mat: List[List[int]] = []
-                        off_mat: List[List[int]] = []
-                        for i in range(b_l3):
-                            pad_n = l_pad - len(rows_in[i])
-                            if pad_n > 0:
-                                in_mat.append(rows_in[i] + [bekern_full.TEXT_PAD_ID] * pad_n)
-                                tgt_mat.append(rows_tgt[i] + [bekern_full.TEXT_PAD_ID] * pad_n)
-                                rope_mat.append(rows_rope[i] + [0] * pad_n)
-                                open_mat.append(rows_open[i] + [0] * pad_n)
-                                span_mat.append(rows_span[i] + [-1] * pad_n)
-                                off_mat.append(rows_off[i] + [0] * pad_n)
-                            else:
-                                in_mat.append(rows_in[i])
-                                tgt_mat.append(rows_tgt[i])
-                                rope_mat.append(rows_rope[i])
-                                open_mat.append(rows_open[i])
-                                span_mat.append(rows_span[i])
-                                off_mat.append(rows_off[i])
-
-                        # Single stacked H2D transfer for all 6 (B_l3, L_pad) int64 tensors.
-                        meta_t = torch.tensor(
-                            [in_mat, tgt_mat, rope_mat, open_mat, span_mat, off_mat],
-                            device=dev,
-                            dtype=torch.long,
+                    if l3_packed is not None:
+                        # Zero-sync pre-packed L3 metadata from collate_uni_batch (CPU worker) + async H2D.
+                        l3_indices = list(l3_packed.get("indices_list") or [])
+                        meta_t = l3_packed.get("meta")
+                        l3_idx_t = l3_packed.get("indices")
+                        max_rope_pos = int(l3_packed.get("max_rope_pos", 0))
+                        if l3_indices and meta_t is not None:
+                            if meta_t.device != dev:
+                                meta_t = meta_t.to(device=dev, non_blocking=(dev.type == "cuda"))
+                            if l3_idx_t is not None and l3_idx_t.device != dev:
+                                l3_idx_t = l3_idx_t.to(device=dev, non_blocking=(dev.type == "cuda"))
+                        else:
+                            l3_indices = []
+                            meta_t = None
+                    else:
+                        bsz_tb = min(int(text_byte_inputs.shape[0]), int(tgt_ids_out.shape[0]))
+                        # Batched CPU extraction fallback (unit tests / external callers without pre-packed L3).
+                        is_open = _get_text_open_lut(V, tgt_ids_out.device)[
+                            tgt_ids_out[:bsz_tb].clamp(0, V - 1)
+                        ]
+                        lm_list = (
+                            layer_masks[:bsz_tb].detach().cpu().tolist()
+                            if layer_masks is not None
+                            else None
                         )
+                        tbi_rows = text_byte_inputs[:bsz_tb].detach().cpu().tolist()
+                        tbt_rows = text_byte_targets[:bsz_tb].detach().cpu().tolist()
+                        is_open_rows = is_open.detach().cpu().tolist()
+
+                        rows_in: List[List[int]] = []
+                        rows_tgt: List[List[int]] = []
+                        rows_rope: List[List[int]] = []
+                        rows_open: List[List[int]] = []
+                        rows_span: List[List[int]] = []
+                        rows_off: List[List[int]] = []
+
+                        for b in range(bsz_tb):
+                            if lm_list is not None:
+                                lm_b = int(lm_list[b]) if isinstance(lm_list, list) else int(lm_list)
+                                if (lm_b & bekern_full.LAYER_BIT_L3) == 0:
+                                    continue
+                            spans_b = self._split_text_byte_spans_lists(tbi_rows[b], tbt_rows[b])
+                            if not spans_b:
+                                continue
+                            open_positions = [pos for pos, flag in enumerate(is_open_rows[b]) if flag]
+                            n_pairs = min(len(open_positions), len(spans_b))
+                            if n_pairs <= 0:
+                                continue
+                            r_in: List[int] = []
+                            r_tgt: List[int] = []
+                            r_rope: List[int] = []
+                            r_open: List[int] = []
+                            r_span: List[int] = []
+                            r_off: List[int] = []
+                            for k in range(n_pairs):
+                                op = int(open_positions[k])
+                                s_in, s_tgt = spans_b[k]
+                                lk = len(s_in)
+                                base = op + 1
+                                if base + lk > max_rope_pos:
+                                    max_rope_pos = base + lk
+                                r_in.extend(s_in)
+                                r_tgt.extend(s_tgt)
+                                r_rope.extend(range(base, base + lk))
+                                r_open.extend([op] * lk)
+                                r_span.extend([k] * lk)
+                                r_off.extend(range(lk))
+                            if r_in:
+                                l3_indices.append(b)
+                                rows_in.append(r_in)
+                                rows_tgt.append(r_tgt)
+                                rows_rope.append(r_rope)
+                                rows_open.append(r_open)
+                                rows_span.append(r_span)
+                                rows_off.append(r_off)
+
+                        if l3_indices:
+                            b_l3_fb = len(l3_indices)
+                            l_max = max(len(r) for r in rows_in)
+                            l_pad = ((l_max + 7) // 8) * 8 if b_l3_fb > 1 else l_max
+                            in_mat: List[List[int]] = []
+                            tgt_mat: List[List[int]] = []
+                            rope_mat: List[List[int]] = []
+                            open_mat: List[List[int]] = []
+                            span_mat: List[List[int]] = []
+                            off_mat: List[List[int]] = []
+                            for i in range(b_l3_fb):
+                                pad_n = l_pad - len(rows_in[i])
+                                if pad_n > 0:
+                                    in_mat.append(rows_in[i] + [bekern_full.TEXT_PAD_ID] * pad_n)
+                                    tgt_mat.append(rows_tgt[i] + [bekern_full.TEXT_PAD_ID] * pad_n)
+                                    rope_mat.append(rows_rope[i] + [0] * pad_n)
+                                    open_mat.append(rows_open[i] + [0] * pad_n)
+                                    span_mat.append(rows_span[i] + [-1] * pad_n)
+                                    off_mat.append(rows_off[i] + [0] * pad_n)
+                                else:
+                                    in_mat.append(rows_in[i])
+                                    tgt_mat.append(rows_tgt[i])
+                                    rope_mat.append(rows_rope[i])
+                                    open_mat.append(rows_open[i])
+                                    span_mat.append(rows_span[i])
+                                    off_mat.append(rows_off[i])
+
+                            # Single stacked H2D transfer for all 6 (B_l3, L_pad) int64 tensors.
+                            meta_t = torch.tensor(
+                                [in_mat, tgt_mat, rope_mat, open_mat, span_mat, off_mat],
+                                device=dev,
+                                dtype=torch.long,
+                            )
+
+                    if l3_indices and meta_t is not None:
+                        b_l3 = len(l3_indices)
                         packed_in, packed_tgt, rope_positions, open_pos_t, span_id_t, offset_t = meta_t.unbind(0)
 
                         total_b = int(tgt_ids_out.shape[0])
                         need_idx_t = (b_l3 > 1) and not (b_l3 == total_b and l3_indices == list(range(total_b)))
-                        l3_idx_t = (
-                            torch.tensor(l3_indices, device=dev, dtype=torch.long) if need_idx_t else None
-                        )
+                        if need_idx_t and l3_idx_t is None:
+                            l3_idx_t = torch.tensor(l3_indices, device=dev, dtype=torch.long)
+                        elif not need_idx_t:
+                            l3_idx_t = None
                         batch_kvs, t_music = self._select_music_kvs_batch(
                             music_past_kvs, l3_indices, idx_t=l3_idx_t
                         )

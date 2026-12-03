@@ -729,3 +729,268 @@ def test_causal_offset_mask_bypasses_cache_when_compiling() -> None:
         m_comp = v2._get_causal_offset_mask(4, 6, dev)
     assert len(v2._CAUSAL_MASK_CACHE) == 0
     assert torch.equal(m_eager, m_comp)
+
+
+def test_l3_prepacked_collate_bit_exact_and_zero_sync() -> None:
+    """Perf-R3-02: collate_uni_batch L3 pre-packing is bit-exact and zero-sync in compute_loss."""
+    from uni_omr import collate_uni_batch
+
+    torch.manual_seed(42)
+    cfg = v2.UniOMRv2Config(
+        d_model=64,
+        n_heads=4,
+        n_kv_heads=2,
+        n_axial_layers=1,
+        n_global_layers=1,
+        n_dec_layers=4,
+        backbone_channels=(16, 32, 48, 64),
+        backbone_blocks=(1, 1, 1, 1),
+        dropout=0.0,
+        bekern_full=True,
+        use_text_aux_head=True,
+        text_vocab_size=bekern_full.TEXT_VOCAB_SIZE,
+        vocab_size=bekern_full.FULL_VOCAB_SIZE,
+        use_yoco_cla=True,
+        use_resformer_v_res=True,
+        use_diff_cross_attn=True,
+        use_coordkey_ca=True,
+        mode_gate_layers=2,
+        use_chained_mtp=False,
+        mtp_k=0,
+        grad_checkpoint=False,
+    )
+    model = v2.UniOMRv2Net(cfg)
+    model.eval()
+
+    open_ids = sorted(bekern_full.TEXT_SPAN_OPEN_TOKEN_IDS)
+    open_a, open_b = open_ids[0], open_ids[min(1, len(open_ids) - 1)]
+    close_id = bekern_full.TEXT_SPAN_CLOSE_TOKEN_ID
+    schema_full = bekern_full.FULL_TOKEN_TO_ID["<schema:full>"]
+    schema_v2a = bekern_full.FULL_TOKEN_TO_ID["<schema:v2a>"]
+    body_id = bekern_full.VALID_MUSIC_BODY_TOKEN_IDS[0]
+    TBOS, TEOS = bekern_full.TEXT_BOS_ID, bekern_full.TEXT_EOS_ID
+
+    # --- Case 1: Mixed L3 + non-L3 batch (rows 0 and 2 have L3, row 1 is v2a without L3) ---
+    samples_mixed = [
+        {
+            "image": torch.rand(3, 64, 64),
+            "seq": torch.tensor(
+                [
+                    bekern_full.BOS_ID, schema_full, body_id, open_a, close_id,
+                    body_id, body_id, open_b, close_id, body_id, bekern_full.EOS_ID,
+                ],
+                dtype=torch.long,
+            ),
+            "sample_id": "s0",
+            "bekern_version": "full",
+            "layer_mask": bekern_full.SCHEMA_LAYER_BITS["full"],
+            "text_byte_in": [TBOS, 65, 66, 67, TBOS, 70, 71],
+            "text_byte_tgt": [65, 66, 67, TEOS, 70, 71, TEOS],
+        },
+        {
+            "image": torch.rand(3, 64, 64),
+            "seq": torch.tensor(
+                [bekern_full.BOS_ID, schema_v2a, body_id, body_id, body_id, bekern_full.EOS_ID],
+                dtype=torch.long,
+            ),
+            "sample_id": "s1",
+            "bekern_version": "v2a",
+            "layer_mask": bekern_full.SCHEMA_LAYER_BITS["v2a"],
+            "text_byte_in": None,
+            "text_byte_tgt": None,
+        },
+        {
+            "image": torch.rand(3, 64, 64),
+            "seq": torch.tensor(
+                [
+                    bekern_full.BOS_ID, schema_full, body_id, body_id, open_a, close_id,
+                    body_id, open_b, close_id, body_id, open_a, close_id, body_id, bekern_full.EOS_ID,
+                ],
+                dtype=torch.long,
+            ),
+            "sample_id": "s2",
+            "bekern_version": "full",
+            "layer_mask": bekern_full.SCHEMA_LAYER_BITS["full"],
+            "text_byte_in": [TBOS, 97, 98, TBOS, 100, 101, 102, TBOS, 110, 111],
+            "text_byte_tgt": [97, 98, TEOS, 100, 101, 102, TEOS, 110, 111, TEOS],
+        },
+    ]
+    batch = collate_uni_batch(samples_mixed)
+    assert batch["l3_packed_indices_list"] == [0, 2]
+    assert isinstance(batch["l3_packed_meta"], torch.Tensor)
+    assert batch["l3_packed_meta"].shape[0] == 6
+    assert batch["l3_packed_meta"].shape[1] == 2
+    assert batch["l3_packed_meta"].shape[2] % 8 == 0
+    assert isinstance(batch["l3_packed_indices"], torch.Tensor)
+    assert batch["l3_packed_indices"].tolist() == [0, 2]
+    assert batch["l3_max_rope_pos"] > 0
+
+    l3_packed = {
+        "meta": batch["l3_packed_meta"],
+        "indices": batch["l3_packed_indices"],
+        "indices_list": batch["l3_packed_indices_list"],
+        "max_rope_pos": batch["l3_max_rope_pos"],
+    }
+
+    images = batch["images"]
+    seq = batch["seq"]
+    tgt_in = seq[:, :-1]
+    tgt_out = seq[:, 1:]
+
+    # Pre-packed path: assert ZERO .cpu() and ZERO .tolist() calls inside compute_loss
+    out_a = model(images, tgt_in, targets=tgt_out)
+    sync_calls: list[str] = []
+    orig_cpu = torch.Tensor.cpu
+    orig_tolist = torch.Tensor.tolist
+
+    def _spy_cpu(self: torch.Tensor, *args, **kwargs):
+        sync_calls.append("cpu")
+        return orig_cpu(self, *args, **kwargs)
+
+    def _spy_tolist(self: torch.Tensor, *args, **kwargs):
+        sync_calls.append("tolist")
+        return orig_tolist(self, *args, **kwargs)
+
+    with (
+        mock.patch.object(torch.Tensor, "cpu", _spy_cpu),
+        mock.patch.object(torch.Tensor, "tolist", _spy_tolist),
+    ):
+        losses_packed = model.compute_loss(
+            out_a,
+            tgt_out,
+            layer_masks=batch["layer_masks"],
+            text_byte_inputs=batch["text_byte_inputs"],
+            text_byte_targets=batch["text_byte_targets"],
+            l3_packed=l3_packed,
+            text_aux_loss_weight=1.0,
+            mtp_loss_weight=0.0,
+            saliency_loss_weight=0.0,
+            sys_y_loss_weight=0.0,
+            sys_count_loss_weight=0.0,
+            staff_seg_loss_weight=0.0,
+            stroke_hog_loss_weight=0.0,
+            text_gate_loss_weight=0.1,
+        )
+    assert sync_calls == [], f"Unexpected CPU sync calls in pre-packed compute_loss: {sync_calls}"
+    model.zero_grad()
+    losses_packed["loss"].backward()
+    grads_packed = {
+        n: p.grad.clone() for n, p in model.named_parameters() if p.grad is not None
+    }
+
+    # Fallback path (l3_packed=None)
+    out_b = model(images, tgt_in, targets=tgt_out)
+    losses_fb = model.compute_loss(
+        out_b,
+        tgt_out,
+        layer_masks=batch["layer_masks"],
+        text_byte_inputs=batch["text_byte_inputs"],
+        text_byte_targets=batch["text_byte_targets"],
+        l3_packed=None,
+        text_aux_loss_weight=1.0,
+        mtp_loss_weight=0.0,
+        saliency_loss_weight=0.0,
+        sys_y_loss_weight=0.0,
+        sys_count_loss_weight=0.0,
+        staff_seg_loss_weight=0.0,
+        stroke_hog_loss_weight=0.0,
+        text_gate_loss_weight=0.1,
+    )
+    model.zero_grad()
+    losses_fb["loss"].backward()
+
+    assert float((losses_packed["loss"] - losses_fb["loss"]).detach().abs()) == 0.0
+    assert float((losses_packed["text_aux_loss"] - losses_fb["text_aux_loss"]).detach().abs()) == 0.0
+    assert float(losses_packed["text_aux_loss"].detach()) > 0.0
+    assert set(grads_packed.keys()) == {
+        n for n, p in model.named_parameters() if p.grad is not None
+    }
+    for name, gp in grads_packed.items():
+        gf = dict(model.named_parameters())[name].grad
+        assert gf is not None
+        assert float((gp - gf).abs().max()) == 0.0, f"Non-zero grad diff on {name}"
+
+    # --- Case 2: Empty-L3 batches (both no-text AND masked-out L3=0 with text bytes present) ---
+    for masked_with_bytes in (False, True):
+        samples_empty = [
+            {
+                "image": torch.rand(3, 64, 64),
+                "seq": torch.tensor(
+                    [bekern_full.BOS_ID, schema_v2a, body_id, open_a, close_id, bekern_full.EOS_ID],
+                    dtype=torch.long,
+                ),
+                "sample_id": "e0",
+                "bekern_version": "v2a",
+                "layer_mask": bekern_full.SCHEMA_LAYER_BITS["v2a"],
+                "text_byte_in": [TBOS, 65, 66] if masked_with_bytes else None,
+                "text_byte_tgt": [65, 66, TEOS] if masked_with_bytes else None,
+            },
+            {
+                "image": torch.rand(3, 64, 64),
+                "seq": torch.tensor(
+                    [bekern_full.BOS_ID, schema_v2a, body_id, body_id, bekern_full.EOS_ID],
+                    dtype=torch.long,
+                ),
+                "sample_id": "e1",
+                "bekern_version": "v2a",
+                "layer_mask": bekern_full.SCHEMA_LAYER_BITS["v2a"],
+                "text_byte_in": None,
+                "text_byte_tgt": None,
+            },
+        ]
+        b_empty = collate_uni_batch(samples_empty)
+        assert b_empty["l3_packed_meta"] is None
+        assert b_empty["l3_packed_indices"] is None
+        assert b_empty["l3_packed_indices_list"] == []
+        assert b_empty["l3_max_rope_pos"] == 0
+
+        l3_empty = {
+            "meta": b_empty["l3_packed_meta"],
+            "indices": b_empty["l3_packed_indices"],
+            "indices_list": b_empty["l3_packed_indices_list"],
+            "max_rope_pos": b_empty["l3_max_rope_pos"],
+        }
+        e_in = b_empty["seq"][:, :-1]
+        e_out = b_empty["seq"][:, 1:]
+        out_ea = model(b_empty["images"], e_in, targets=e_out)
+        sync_calls.clear()
+        with (
+            mock.patch.object(torch.Tensor, "cpu", _spy_cpu),
+            mock.patch.object(torch.Tensor, "tolist", _spy_tolist),
+        ):
+            le_packed = model.compute_loss(
+                out_ea,
+                e_out,
+                layer_masks=b_empty["layer_masks"],
+                text_byte_inputs=b_empty["text_byte_inputs"],
+                text_byte_targets=b_empty["text_byte_targets"],
+                l3_packed=l3_empty,
+                text_aux_loss_weight=1.0,
+                mtp_loss_weight=0.0,
+                saliency_loss_weight=0.0,
+                sys_y_loss_weight=0.0,
+                sys_count_loss_weight=0.0,
+                staff_seg_loss_weight=0.0,
+                stroke_hog_loss_weight=0.0,
+                text_gate_loss_weight=0.1,
+            )
+        assert sync_calls == [], f"Unexpected CPU sync in empty-L3 compute_loss: {sync_calls}"
+        out_eb = model(b_empty["images"], e_in, targets=e_out)
+        le_fb = model.compute_loss(
+            out_eb,
+            e_out,
+            layer_masks=b_empty["layer_masks"],
+            text_byte_inputs=b_empty["text_byte_inputs"],
+            text_byte_targets=b_empty["text_byte_targets"],
+            l3_packed=None,
+            text_aux_loss_weight=1.0,
+            mtp_loss_weight=0.0,
+            saliency_loss_weight=0.0,
+            sys_y_loss_weight=0.0,
+            sys_count_loss_weight=0.0,
+            staff_seg_loss_weight=0.0,
+            stroke_hog_loss_weight=0.0,
+            text_gate_loss_weight=0.1,
+        )
+        assert float(le_packed["text_aux_loss"].detach()) == 0.0
+        assert float((le_packed["loss"] - le_fb["loss"]).detach().abs()) == 0.0
