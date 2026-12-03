@@ -159,6 +159,7 @@ DEFAULT_SOURCES: List[Tuple[str, pathlib.Path]] = [
     ("pd_landscape_600", pathlib.Path(r"D:\tmp\rerender_full\pd_landscape_600\manifest.jsonl")),
     ("t4_bach_fb_240", pathlib.Path(r"D:\tmp\rerender_full\t4_bach_fb_240\manifest.jsonl")),
     ("neg_controls_v3", pathlib.Path(r"D:\tmp\neg-controls-v3\manifest.jsonl")),
+    ("neg_control_chord_lyric_hard", pathlib.Path(r"D:\tmp\neg-controls-v3\chord_lyric_hard_200\manifest.jsonl")),
 ]
 
 IMAGE_EXTS = frozenset({".png", ".jpg", ".jpeg", ".webp", ".tif", ".tiff", ".bmp"})
