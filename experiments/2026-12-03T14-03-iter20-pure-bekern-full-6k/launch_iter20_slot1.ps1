@@ -89,12 +89,13 @@ if ($DryRun) {
     exit 0
 }
 
-# Provision Colab Slot 1 (H100 -> A100 -> L4 fallback, 20 rounds)
+# Provision Colab Slot 1 (Rounds 1-10: H100 -> A100 only; Rounds 11-20: allow L4 fallback)
 $env:COLAB_CLI_ASSIGN_RETRIES = "0"
 $ErrorActionPreference = "Continue"
 $created = $false
 for ($round = 1; $round -le 20; $round++) {
-    foreach ($gpu in @("H100", "A100", "L4")) {
+    $tiers = if ($round -le 10) { @("H100", "A100") } else { @("H100", "A100", "L4") }
+    foreach ($gpu in $tiers) {
         Write-Output "[$sess] Round $round/20: Attempting Colab GPU=$gpu for $sess..."
         & .\.venv\Scripts\colab.exe new -s $sess --gpu $gpu
         if ($LASTEXITCODE -eq 0) {
@@ -105,7 +106,7 @@ for ($round = 1; $round -le 20; $round++) {
         Start-Sleep -Seconds 5
     }
     if ($created) { break }
-    Write-Output "[$sess] Transient 503 on H100/A100/L4; waiting 60s before retry..."
+    Write-Output "[$sess] Transient 503 on $($tiers -join '/'); waiting 60s before retry..."
     Start-Sleep -Seconds 60
 }
 if (-not $created) {
