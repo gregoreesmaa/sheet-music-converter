@@ -104,7 +104,7 @@ CANONICAL_ROW_SCHEMA_FIELDS: Tuple[str, ...] = (
 )
 
 # Strict <harm> hygiene regexes (aligned with VARIANCE.md §1.4 & build_full_rerender_v1.py)
-HARM_VALID_ROOT_RE = re.compile(r"^[A-G]")
+HARM_VALID_ROOT_RE = re.compile(r"^(?:[A-G]|N\.C\.|NC)")
 HARM_DOUBLE_ROOT_RE = re.compile(r"^[A-G](?:##|bb|[#b])?[A-G]")
 HARM_LEAKED_ENUM_RE = re.compile(
     r"(?:major-seventh|minor-seventh|half-diminished|diminished-seventh|"
@@ -1367,6 +1367,8 @@ def validate_harm_span(text: str) -> Optional[str]:
     if not chords:
         return "harm_empty"
     for s in chords:
+        if s in {"N.C.", "NC"}:
+            continue
         if not HARM_VALID_ROOT_RE.match(s):
             return f"harm_rootless:{s[:40]}"
         if HARM_DOUBLE_ROOT_RE.match(s):
@@ -1464,6 +1466,10 @@ def validate_canonical_row(row: Dict[str, Any]) -> Optional[str]:
         return "invalid_image"
     if not isinstance(row["bekerns"], list) or not row["bekerns"]:
         return "invalid_bekerns"
+    if any(not isinstance(p, str) or not p.lower().endswith((".txt", ".bekern")) for p in row["bekerns"]):
+        return "invalid_bekerns_not_file_paths"
+    if row.get("bekern_version") != "full":
+        return f"invalid_bekern_version:{row.get('bekern_version')}"
     if row["layer_mask"] not in (0, 14, 15):
         return f"invalid_layer_mask:{row['layer_mask']}"
     if row["domain"] not in (
@@ -1558,10 +1564,22 @@ def _build_one_score(
     if not ok:
         raise RuntimeError(f"Gate 5.3 validation failed on {stem}: {err}")
 
+    # Persist per-system .txt bekern files under <out_dir>/bekerns/ and store file paths in row["bekerns"]
+    bekern_dir = out_dir / "bekerns"
+    bekern_dir.mkdir(parents=True, exist_ok=True)
+    bekern_paths: List[str] = []
+    for s_idx, stxt in enumerate(sys_texts):
+        bk_path = bekern_dir / f"{stem}_s{s_idx:02d}.txt"
+        tmp_bk = bk_path.with_suffix(".txt.tmp")
+        tmp_bk.write_text(stxt + "\n", encoding="utf-8")
+        os.replace(tmp_bk, bk_path)
+        bekern_paths.append(str(bk_path).replace("\\", "/"))
+
     sha256 = hashlib.sha256(visual_xml).hexdigest()
     row: Dict[str, Any] = {
-        "image": str(xml_path),
-        "bekerns": sys_texts,
+        "image": str(xml_path).replace("\\", "/"),
+        "bekerns": bekern_paths,
+        "bekern_version": "full",
         "layer_mask": 15,
         "domain": "printed",
         "license": CANONICAL_LICENSE,

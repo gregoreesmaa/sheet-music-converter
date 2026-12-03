@@ -239,7 +239,10 @@ def test_sanitize_musicxml_rejects_empty_measures() -> None:
 # ---------------------------------------------------------------------------
 
 def test_harm_negative_regexes() -> None:
-    for good in ("C", "F#m7", "Bbmaj7/D", "G7sus4", "Ebm", "Cdim7", "A/C#", "@0 F#7", "@12 Bm7/D", "@0 C @16 G7"):
+    for good in (
+        "C", "F#m7", "Bbmaj7/D", "G7sus4", "Ebm", "Cdim7", "A/C#",
+        "@0 F#7", "@12 Bm7/D", "@0 C @16 G7", "N.C.", "NC", "@0 N.C.", "@8 NC",
+    ):
         assert bfr.validate_harm_span(good) is None, f"Unexpected reject for {good}"
 
     # Rootless
@@ -538,10 +541,13 @@ def test_v3_layout_geometry_and_renderer_weights() -> None:
 # ---------------------------------------------------------------------------
 
 def test_r1_harm_injection_cap_and_default_photo_rate() -> None:
-    # Default photo rate is 0.65 (strictly inside [0.55, 0.68])
+    # Default photo rate is 0.65 (strictly inside [0.55, 0.68]) and default NC share is 300/10300 = 2.91% in [2.0%, 3.5%]
     ns = bfr.parse_args([])
     assert ns.photo_rate == pytest.approx(0.65)
     assert 0.55 <= ns.photo_rate <= 0.68
+    assert ns.target_neg_control == 300
+    nc_rate = ns.target_neg_control / (ns.target_printed + ns.target_neg_control)
+    assert 0.02 <= nc_rate <= 0.035
 
     # Simulate 200 scores with 0% native harmony -> procedural injection lands in [0.06, 0.095]
     n_harm_0 = 0

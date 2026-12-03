@@ -664,13 +664,13 @@ def resolve_bekern_entry(
             try:
                 with open(s, "rb") as fh:
                     raw = fh.read(max_bytes)
-                val = raw.decode("utf-8", errors="replace")
+                val = raw.decode("utf-8", errors="replace").strip()
             except Exception:
                 val = None
         if cache is not None and len(cache) < 50000:
             cache[s] = val
         return val
-    return entry
+    return s
 
 
 def normalize_license(lic: str) -> str:
@@ -1797,12 +1797,15 @@ def audit_rows(
         l3c_raw = _get_field(row, "layer3_counts")
         l3c = l3c_raw if isinstance(l3c_raw, dict) else {}
         if domain == "printed":
-            has_bk_or_harm_meta = (
-                (isinstance(bekerns, list) and len(bekerns) > 0)
-                or "has_harm" in row
-                or isinstance(l3c_raw, dict)
-            )
-            if has_bk_or_harm_meta:
+            has_harm_meta = ("has_harm" in row) or isinstance(l3c_raw, dict)
+            has_resolved_bk = False
+            if not has_harm_meta and isinstance(bekerns, list) and len(bekerns) > 0:
+                for sys_entry in bekerns:
+                    sys_txt = resolve_bekern_entry(sys_entry, cache=bekern_cache)
+                    if isinstance(sys_txt, str) and sys_txt:
+                        has_resolved_bk = True
+                        break
+            if has_harm_meta or has_resolved_bk:
                 printed_bekern_pages += 1
                 if harm_spans or row.get("has_harm") or int(l3c.get("harm", 0) or 0) > 0:
                     printed_harm_pages += 1

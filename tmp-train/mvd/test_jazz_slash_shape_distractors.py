@@ -211,8 +211,17 @@ def test_end_to_end_mini_pack_and_canonical_schema(d_tmp_dir: pathlib.Path) -> N
     assert len(rows) == 9
     for row in rows:
         assert row["license"] == "CC0-1.0"
+        assert row["bekern_version"] == "full"
         assert b.validate_canonical_row(row) is None
         assert ahv.validate_v3_row_schema(row) == []
+        # Verify per-system .txt bekern files exist under bekerns/ and resolve cleanly
+        assert len(row["bekerns"]) > 0
+        for bk_p in row["bekerns"]:
+            assert bk_p.endswith(".txt")
+            assert "/bekerns/" in bk_p.replace("\\", "/")
+            assert pathlib.Path(bk_p).is_file()
+            resolved = ahv.resolve_bekern_entry(bk_p)
+            assert isinstance(resolved, str) and len(resolved) > 0
         # Verify .musicxml.gz sidecar exists
         assert (d_tmp_dir / row["xml_ref"]["xml_entry"]).is_file()
 
@@ -226,7 +235,11 @@ def test_full_600_pack_on_disk_if_present() -> None:
     cats = {}
     for row in rows:
         assert row["license"] == "CC0-1.0"
+        assert row.get("bekern_version") == "full"
+        assert b.validate_canonical_row(row) is None
         assert ahv.validate_v3_row_schema(row) == []
+        for bk_p in row["bekerns"]:
+            assert bk_p.endswith(".txt") and pathlib.Path(bk_p).is_file()
         cats[row["category"]] = cats.get(row["category"], 0) + 1
     assert cats.get("jazz_slash", 0) >= 200
     assert cats.get("shape_note", 0) >= 200

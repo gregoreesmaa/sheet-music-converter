@@ -287,37 +287,50 @@ def _make_paper_canvas(
     np_rng: np.random.Generator,
     aged: bool = False,
 ) -> Image.Image:
-    """Create a neutral white or light-ivory paper canvas matching positive score Lab stats (L*~91-93, a*~0.1, b* in [0, 3.0])."""
+    """Create a pure-white (RGB 252..255, p95=255) or warm-neutral ivory paper canvas matching positive score Lab stats."""
     if aged:
-        base_r = rng.randint(236, 251)
-        base_g = rng.randint(max(232, base_r - 2), base_r)
-        base_b = rng.randint(max(227, base_g - 4), base_g)
+        base_r = rng.randint(249, 255)
+        # Keep R >= G >= B with slight warm bias so a* stays >= 0 (no green cast)
+        d_rg = rng.randint(0, 2)
+        d_gb = rng.randint(0, 3)
+        base_g = max(246, base_r - d_rg)
+        base_b = max(242, base_g - d_gb)
+        noise_std = rng.uniform(0.6, 2.4)
     else:
-        base_r = rng.randint(239, 254)
-        base_g = rng.randint(max(237, base_r - 2), base_r)
-        base_b = rng.randint(max(234, base_g - 2), base_g)
+        # Match clean music renders: pure white RGB (252..255) with p95 == 255
+        if rng.random() < 0.85:
+            base_r = base_g = base_b = 255
+            noise_std = 0.0
+        else:
+            base_v = rng.randint(252, 255)
+            base_r = base_v
+            base_g = max(252, base_v - rng.randint(0, 1))
+            base_b = max(252, base_g - rng.randint(0, 1))
+            noise_std = rng.uniform(0.0, 0.4)
+
+    if noise_std <= 0.05 and not aged:
+        return Image.new("RGB", (w, h), (base_r, base_g, base_b))
 
     arr = np.empty((h, w, 3), dtype=np.float32)
     arr[:, :, 0] = base_r
     arr[:, :, 1] = base_g
     arr[:, :, 2] = base_b
 
-    noise_std = rng.uniform(1.2, 3.8) if aged else rng.uniform(0.3, 1.5)
-    if noise_std > 0.6:
+    if noise_std > 0.35:
         sh, sw = max(8, h // 16), max(8, w // 16)
-        mottle = np_rng.normal(0.0, noise_std * 0.8, size=(sh, sw)).astype(np.float32)
+        mottle = np_rng.normal(0.0, noise_std * 0.75, size=(sh, sw)).astype(np.float32)
         mottle_img = Image.fromarray(np.clip(mottle + 128.0, 0, 255).astype(np.uint8), mode="L")
         mottle_up = np.asarray(mottle_img.resize((w, h), Image.BILINEAR), dtype=np.float32) - 128.0
         arr += mottle_up[:, :, None]
-        fine = np_rng.normal(0.0, noise_std * 0.35, size=(h, w, 1)).astype(np.float32)
+        fine = np_rng.normal(0.0, noise_std * 0.30, size=(h, w, 1)).astype(np.float32)
         arr += fine
 
     if aged:
         yy = np.linspace(-1.0, 1.0, h, dtype=np.float32)[:, None]
         xx = np.linspace(-1.0, 1.0, w, dtype=np.float32)[None, :]
-        grad_x = rng.uniform(-4.0, 4.0) * xx
-        grad_y = rng.uniform(-4.0, 4.0) * yy
-        vig = -rng.uniform(1.0, 6.0) * (xx * xx + yy * yy)
+        grad_x = rng.uniform(-3.5, 3.5) * xx
+        grad_y = rng.uniform(-3.5, 3.5) * yy
+        vig = -rng.uniform(0.5, 4.5) * (xx * xx + yy * yy)
         arr += (grad_x + grad_y + vig)[:, :, None]
 
     return Image.fromarray(np.clip(arr, 0, 255).astype(np.uint8), mode="RGB")
@@ -329,36 +342,43 @@ def _normalize_photo_degraded_file(
     max_width: int = MAX_IMAGE_WIDTH,
     jpeg_quality: int = 88,
 ) -> Tuple[int, int]:
-    """Trim extreme dark desk borders on ~82% of photo-degraded NC pages and balance exposure to match positive pages."""
+    """Balance photo-degraded NC border darkness and exposure/contrast variance to match positive pages."""
     with Image.open(img_path) as im:
         rgb = im.convert("RGB")
         w0, h0 = rgb.size
-        # Trim outer dark desk pad on ~82% of photo pages so border_dark matches positive pages (~7-10%)
-        if rng.random() < 0.82:
+        # Trim outer dark desk pad on ~68% of photo pages so border_dark spans both cropped scans & desk photos
+        if rng.random() < 0.68:
             arr = np.asarray(rgb, dtype=np.uint8)
             gray = arr.mean(axis=2)
-            # Find bounding box of non-desk page area (pixels > 100)
             row_ok = (gray > 100).mean(axis=1) > 0.35
             col_ok = (gray > 100).mean(axis=0) > 0.35
             ys = np.where(row_ok)[0]
             xs = np.where(col_ok)[0]
             if len(ys) > h0 * 0.65 and len(xs) > w0 * 0.65:
-                # Keep a small random margin (0-1.5% inset into page) so no thick black desk remains
-                y0 = min(int(ys[0]) + int(h0 * rng.uniform(0.005, 0.025)), h0 // 4)
-                y1 = max(int(ys[-1]) - int(h0 * rng.uniform(0.005, 0.025)), (3 * h0) // 4)
-                x0 = min(int(xs[0]) + int(w0 * rng.uniform(0.005, 0.025)), w0 // 4)
-                x1 = max(int(xs[-1]) - int(w0 * rng.uniform(0.005, 0.025)), (3 * w0) // 4)
+                y0 = min(int(ys[0]) + int(h0 * rng.uniform(0.005, 0.022)), h0 // 4)
+                y1 = max(int(ys[-1]) - int(h0 * rng.uniform(0.005, 0.022)), (3 * h0) // 4)
+                x0 = min(int(xs[0]) + int(w0 * rng.uniform(0.005, 0.022)), w0 // 4)
+                x1 = max(int(xs[-1]) - int(w0 * rng.uniform(0.005, 0.022)), (3 * w0) // 4)
                 if (x1 - x0) > 200 and (y1 - y0) > 200:
                     rgb = rgb.crop((x0, y0, x1, y1))
 
-        # Gently align mean exposure toward positive page brightness (target mean ~228..246)
+        # Broaden exposure & contrast spread to overlap both phone-photo renders and bright scanned scores
         arr_f = np.asarray(rgb, dtype=np.float32)
         cur_mean = float(arr_f.mean())
-        target_mean = rng.uniform(228.0, 246.0)
-        if cur_mean > 1.0 and abs(cur_mean - target_mean) > 3.0:
-            delta = (target_mean - cur_mean) * 0.88
-            arr_f = np.clip(arr_f + delta, 0.0, 255.0)
-            rgb = Image.fromarray(arr_f.astype(np.uint8), mode="RGB")
+        u_exp = rng.random()
+        if u_exp < 0.40:
+            target_mean = rng.uniform(182.0, 224.0)
+        else:
+            target_mean = rng.uniform(225.0, 250.0)
+        if cur_mean > 1.0 and abs(cur_mean - target_mean) > 4.0:
+            delta = (target_mean - cur_mean) * 0.78
+            arr_f = arr_f + delta
+        # Slight contrast stretch so ink-vs-paper std matches positive photo/scan pages
+        contrast = rng.uniform(1.02, 1.22)
+        m_post = float(arr_f.mean())
+        arr_f = m_post + (arr_f - m_post) * contrast
+        arr_f = np.clip(arr_f, 0.0, 255.0)
+        rgb = Image.fromarray(arr_f.astype(np.uint8), mode="RGB")
 
         w1, h1 = rgb.size
         if w1 > max_width:
@@ -471,13 +491,13 @@ def _render_blank_staves(
     draw = ImageDraw.Draw(img)
 
     if hand_ruled:
-        ink_r = rng.randint(68, 132)
-        ink_g = max(0, ink_r - rng.randint(6, 22))
-        ink_b = max(0, ink_g - rng.randint(8, 28))
+        ink_r = rng.randint(45, 98)
+        ink_g = max(0, ink_r - rng.randint(4, 16))
+        ink_b = max(0, ink_g - rng.randint(6, 22))
         ink = (ink_r, ink_g, ink_b)
     else:
-        ink_v = rng.randint(40, 105) if aged else rng.randint(15, 70)
-        ink = (ink_v, max(0, ink_v - rng.randint(0, 6)), max(0, ink_v - rng.randint(0, 12)))
+        ink_v = rng.randint(15, 62) if aged else rng.randint(0, 32)
+        ink = (ink_v, max(0, ink_v - rng.randint(0, 4)), max(0, ink_v - rng.randint(0, 8)))
 
     scale = min(w, h) / 1400.0
     line_w = max(1, int(round(rng.choice([1, 1, 2, 2]) * max(0.8, scale))))
@@ -636,8 +656,8 @@ def _render_text_page(
         _draw_foxing(img, rng)
     draw = ImageDraw.Draw(img)
 
-    ink_v = rng.randint(35, 92) if aged else rng.randint(12, 52)
-    ink = (ink_v, max(0, ink_v - rng.randint(0, 6)), max(0, ink_v - rng.randint(0, 12)))
+    ink_v = rng.randint(16, 60) if aged else rng.randint(0, 28)
+    ink = (ink_v, max(0, ink_v - rng.randint(0, 4)), max(0, ink_v - rng.randint(0, 8)))
     scale = min(w, h) / 1400.0
     margin_x = int(w * rng.uniform(0.09, 0.14))
     max_w = w - 2 * margin_x
@@ -1266,29 +1286,43 @@ def _build_plan(
     rng.shuffle(captures)
 
     # Round-robin bucket assignment within portrait and landscape -> 100% bucket coverage
+    # Apply continuous (W, H) jitter around bucket sizes to match positive page-size variance
     p_idx = 0
     l_idx = 0
     plan: List[Dict[str, Any]] = []
     for idx, (cat, sub, aged, era) in enumerate(items):
         orient = orientations[idx]
         if orient == "landscape":
-            w, h = LANDSCAPE_BUCKETS[l_idx % len(LANDSCAPE_BUCKETS)]
+            bw, bh = LANDSCAPE_BUCKETS[l_idx % len(LANDSCAPE_BUCKETS)]
             l_idx += 1
+            scale_j = rng.uniform(0.92, 1.18)
+            ar_j = rng.uniform(0.93, 1.07)
+            w = min(MAX_IMAGE_WIDTH, max(640, int(round(bw * scale_j))))
+            h = max(480, int(round(bh * scale_j * ar_j)))
+            if h >= w:
+                h = max(480, int(round(w * rng.uniform(0.68, 0.85))))
         else:
-            w, h = PORTRAIT_BUCKETS[p_idx % len(PORTRAIT_BUCKETS)]
+            bw, bh = PORTRAIT_BUCKETS[p_idx % len(PORTRAIT_BUCKETS)]
             p_idx += 1
+            scale_j = rng.uniform(0.92, 1.24)
+            ar_j = rng.uniform(0.93, 1.09)
+            w = min(MAX_IMAGE_WIDTH, max(640, int(round(bw * scale_j))))
+            h = min(3508, max(w + 64, int(round(bh * scale_j * ar_j))))
 
+        # Keep clean NC pages predominantly crisp white (p95=255) matching clean music renders;
+        # preserve aged paper on hand-ruled blank staves and photo captures.
+        eff_aged = aged if (captures[idx] == "photo" or sub == "blank_staves_hand_ruled") else False
         plan.append(
             {
                 "idx": idx,
                 "neg_category": cat,
                 "neg_subtype": sub,
-                "aged": aged,
+                "aged": eff_aged,
                 "era": era,
                 "target_orientation": orient,
                 "width": w,
                 "height": h,
-                "hw_bucket": f"{w}x{h}",
+                "hw_bucket": f"{bw}x{bh}",
                 "capture": captures[idx],
             }
         )
@@ -1344,7 +1378,7 @@ def _render_one_item(
         img.save(stage_path, format="JPEG", quality=jpeg_q, subsampling=2)
         return {**spec, "stem": stem, "stage_path": stage_path}
 
-    img = _maybe_add_subtle_border(img, rng, prob=0.12)
+    img = _maybe_add_subtle_border(img, rng, prob=0.04)
     out_path = pages_dir / f"{stem}.jpg"
     img.save(out_path, format="JPEG", quality=jpeg_q, subsampling=2)
     return {**spec, "stem": stem, "final_path": out_path}
@@ -1373,7 +1407,7 @@ def _run_photo_degrade_batch_cpu(
         "--profile",
         "office-scan",
         "--strength",
-        "0.25",
+        "0.35",
         "--coarsen-aging",
         "--input",
         str(stage_dir),

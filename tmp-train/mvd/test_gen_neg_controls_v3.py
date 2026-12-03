@@ -188,11 +188,31 @@ def test_clean_paper_canvas_neutral_not_yellowed() -> None:
     import random
 
     b_vals = []
+    clean_p95s = []
     for i in range(40):
         rng = random.Random(100 + i)
         np_rng = np.random.default_rng(100 + i)
-        im = gen._make_paper_canvas(160, 160, rng, np_rng, aged=(i % 3 == 0))
+        is_aged = (i % 3 == 0)
+        im = gen._make_paper_canvas(160, 160, rng, np_rng, aged=is_aged)
         arr = np.asarray(im, dtype=np.float32)
         # Approximate yellow cast (R+G)/2 - B; neutral ivory should stay very small
         b_vals.append(float((0.5 * (arr[:, :, 0] + arr[:, :, 1]) - arr[:, :, 2]).mean()))
+        if not is_aged:
+            clean_p95s.append(float(np.percentile(arr.mean(axis=2), 95)))
     assert float(np.mean(b_vals)) <= 6.5, f"Paper canvas too yellowed: mean RGB-yellow={np.mean(b_vals):.2f}"
+    # Clean non-aged NC canvas should match clean music renders (RGB 252..255, p95 >= 252, median p95 == 255)
+    assert float(np.median(clean_p95s)) >= 254.0
+    assert min(clean_p95s) >= 251.0
+
+
+def test_continuous_wh_jitter_in_plan() -> None:
+    plan = gen._build_plan(count=100, seed=20261203)
+    unique_wh = {(r["width"], r["height"]) for r in plan}
+    # Continuous jitter should produce far more unique (W, H) pairs than the 16 discrete buckets
+    assert len(unique_wh) >= 60
+    for r in plan:
+        assert r["width"] <= gen.MAX_IMAGE_WIDTH
+        if r["target_orientation"] == "landscape":
+            assert r["width"] > r["height"]
+        else:
+            assert r["height"] > r["width"]

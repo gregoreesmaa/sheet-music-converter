@@ -656,3 +656,23 @@ def test_r1_fixes_work_id_bekern_paths_provenance_sp1024_license_and_multimanife
     # Standalone neg_control shard has 100% NC (>4% hard cap), but combined has 3% NC -> must PASS --strict!
     rc_multi = ahv.main(shard_paths + ["--strict", "--require-v3-schema"])
     assert rc_multi == 0
+
+
+def test_r2_fixes_crlf_bekern_strip_and_unresolved_remote_harm_denom(tmp_path: Path):
+    # 1. Windows CRLF trailing newline in .txt bekern file must NOT trigger bekern_canon_non_idempotent
+    crlf_bk = tmp_path / "sys_crlf.txt"
+    crlf_bk.write_bytes(b"<schema:full> clef-G-2 key+0 time-4-4 quarter C 4 bar\r\n")
+    resolved = ahv.resolve_bekern_entry(str(crlf_bk))
+    assert resolved == "<schema:full> clef-G-2 key+0 time-4-4 quarter C 4 bar"
+    r_crlf = _make_v3_row(1, bekerns=[str(crlf_bk)])
+    rep_crlf = ahv.audit_rows([r_crlf])
+    assert "bekern_canon_non_idempotent" not in {b["code"] for b in rep_crlf["p0_blockers"]}
+
+    # 2. Unresolved remote .txt paths without has_harm/layer3_counts must NOT inflate printed_bekern_pages
+    remote_rows = [
+        _make_v3_row(i, domain="printed", bekerns=[f"/remote/nonexistent/p{i:03d}_s00.txt"])
+        for i in range(20)
+    ]
+    rep_remote = ahv.audit_rows(remote_rows)
+    assert rep_remote["harm_audit"]["printed_bekern_pages"] == 0
+    assert "harm_page_rate" not in {b["code"] for b in rep_remote["p0_blockers"]}

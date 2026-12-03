@@ -343,7 +343,7 @@ LAYER3_TAG_TO_COUNT_KEY: Dict[str, str] = {
 }
 
 # Strict <harm> negative regexes (§5.1)
-HARM_VALID_ROOT_RE = re.compile(r"^[A-G]")
+HARM_VALID_ROOT_RE = re.compile(r"^(?:[A-G]|N\.C\.|NC)")
 HARM_DOUBLE_ROOT_RE = re.compile(r"^[A-G](?:##|bb|[#b])?[A-G]")
 HARM_LEAKED_ENUM_RE = re.compile(
     r"(?:dominant-|major-|minor-|diminished|augmented|suspended-|half-diminished)",
@@ -1863,6 +1863,8 @@ def validate_harm_span(text: str) -> Optional[str]:
     if not chords:
         return "harm_empty"
     for s in chords:
+        if s in {"N.C.", "NC"}:
+            continue
         if not HARM_VALID_ROOT_RE.match(s):
             return f"harm_rootless:{s[:40]}"
         if HARM_DOUBLE_ROOT_RE.match(s):
@@ -3584,11 +3586,11 @@ def run_pipeline(args: argparse.Namespace) -> Dict[str, Any]:
                 done_keys.add(pathlib.Path(r["image"]).stem.replace("_photo", ""))
 
     if args.smoke_50:
-        total_pr = 50
+        total_pr = 60
         n_vrv_target, n_ms_target, n_osmd_target = compute_renderer_targets(
             total_pr, args.verovio_weight, args.musescore_weight, args.osmd_weight
         )
-        n_nc_target = 4
+        n_nc_target = 2
         save_svg = True
     else:
         total_pr = int(args.target_printed)
@@ -4046,9 +4048,9 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     ap = argparse.ArgumentParser(description="Full Native bekern-full Re-Render Builder v1 (VARIANCE.md v3)")
     ap.add_argument("--out-dir", type=str, default=str(RERENDER_ROOT / "smoke50"))
     ap.add_argument("--input-dir", type=str, default=None, help="Optional directory of manifest.jsonl/MusicXML scores (e.g. digital_scores_instruments)")
-    ap.add_argument("--smoke-50", action="store_true", help="Run 50-page + 4 NC stratified smoke gate")
+    ap.add_argument("--smoke-50", action="store_true", help="Run 60-page + 2 NC stratified smoke gate (3.23%% NC)")
     ap.add_argument("--target-printed", type=int, default=10000)
-    ap.add_argument("--target-neg-control", type=int, default=400)
+    ap.add_argument("--target-neg-control", type=int, default=300)
     ap.add_argument("--verovio-weight", type=float, default=0.60, help="Live renderer weight for Verovio (default 0.60)")
     ap.add_argument("--musescore-weight", type=float, default=0.30, help="Live renderer weight for MuseScore 4 (default 0.30)")
     ap.add_argument("--osmd-weight", type=float, default=0.10, help="Live renderer weight for OSMD (default 0.10)")
