@@ -896,13 +896,16 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         f"[prune_bad_real_hw] Processed {rep['n_total']} pages in {rep['meta']['elapsed_secs']}s: "
         f"KEPT={rep['n_kept']} REJECTED={rep['n_rejected']} ({rep['reject_rate_pct']}%)"
     )
+    def _fmt(val: Any) -> str:
+        return f"{val:.4f}" if isinstance(val, (int, float)) else "n/a"
+
     print(
-        f"  BEFORE: N={b['N']} mean_LCS={b['mean_tok_lcs']:.4f} med_LCS={b['median_tok_lcs']:.4f} "
-        f"p10_LCS={b['p10_tok_lcs']:.4f} >=0.80_LCS={b['pct_above_0.80_lcs']}% >=0.85_F1={b['pct_above_0.85_f1']}%"
+        f"  BEFORE: N={b['N']} mean_LCS={_fmt(b['mean_tok_lcs'])} med_LCS={_fmt(b['median_tok_lcs'])} "
+        f"p10_LCS={_fmt(b['p10_tok_lcs'])} >=0.80_LCS={b['pct_above_0.80_lcs']}% >=0.85_F1={b['pct_above_0.85_f1']}%"
     )
     print(
-        f"  AFTER : N={a['N']} mean_LCS={a['mean_tok_lcs']:.4f} med_LCS={a['median_tok_lcs']:.4f} "
-        f"p10_LCS={a['p10_tok_lcs']:.4f} >=0.80_LCS={a['pct_above_0.80_lcs']}% >=0.85_F1={a['pct_above_0.85_f1']}%"
+        f"  AFTER : N={a['N']} mean_LCS={_fmt(a['mean_tok_lcs'])} med_LCS={_fmt(a['median_tok_lcs'])} "
+        f"p10_LCS={_fmt(a['p10_tok_lcs'])} >=0.80_LCS={a['pct_above_0.80_lcs']}% >=0.85_F1={a['pct_above_0.85_f1']}%"
     )
     hi = rep["high_lcs_gt98_retention"]
     print(f"  Clean LCS>0.98 retention: {hi['kept']}/{hi['total']} ({hi['retention_pct']}%)")
