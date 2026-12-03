@@ -434,7 +434,7 @@ def recipe_iter20() -> Recipe:
             "--max-mem-tokens": 6144,
             "--use-sys-y-aux": True,
             "--sys-y-loss-weight": 0.25,
-            "--stratified-preset": "v7_hw85_full",
+            "--stratified-preset": "v8_iter20_pure",
             "--rism-style-max-cached": 1500,
             "--tok-dropout": 0.12,
             "--kd-prob": 0.0,

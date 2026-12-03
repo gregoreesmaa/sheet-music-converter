@@ -3555,6 +3555,20 @@ STRATIFIED_FULLPAGE_WEIGHTS_V7_HW85_FULL: Dict[str, float] = {
     "neg_control": 0.020,
 }
 
+# Iter 20+: 100% pure bekern-full self-contained tar shards (generic sXX/pXXXXX.png paths
+# where domain="printed" classifies into legacy_printed). Guarantees printed rows are
+# actively sampled (~25-30% printed, ~65-70% HW, ~3% neg_control) alongside real-HW & synth-HW.
+STRATIFIED_FULLPAGE_WEIGHTS_V8_ITER20_PURE: Dict[str, float] = {
+    "real_hw_archival": 0.100,
+    "real_hw_pseudo": 0.100,
+    "real_hw_stitched": 0.050,
+    "synth_hw": 0.450,
+    "legacy_printed": 0.220,
+    "multi_renderer_printed": 0.040,
+    "rare_printed": 0.010,
+    "neg_control": 0.030,
+}
+
 _STITCHED_HW_MARKERS: Tuple[str, ...] = (
     "1s2s",
     "stitched",
@@ -3629,6 +3643,8 @@ class ArchivalStratifiedFullPageSampler(StratifiedFullPageSampler):
         preset_norm = str(preset or "v2").strip().lower()
         if weights is not None:
             raw_weights = dict(weights)
+        elif preset_norm == "v8_iter20_pure":
+            raw_weights = dict(STRATIFIED_FULLPAGE_WEIGHTS_V8_ITER20_PURE)
         elif preset_norm == "v7_hw85_full":
             raw_weights = dict(STRATIFIED_FULLPAGE_WEIGHTS_V7_HW85_FULL)
         elif preset_norm == "v6_hw85":
@@ -3644,7 +3660,7 @@ class ArchivalStratifiedFullPageSampler(StratifiedFullPageSampler):
         else:
             raw_weights = dict(STRATIFIED_FULLPAGE_WEIGHTS_V2)
         support_v3 = (
-            preset_norm in ("v3", "v4_hw70", "v5_iter16_24k", "v5_iter16b_24k", "v6_hw85", "v7_hw85_full")
+            preset_norm in ("v3", "v4_hw70", "v5_iter16_24k", "v5_iter16b_24k", "v6_hw85", "v7_hw85_full", "v8_iter20_pure")
             or "real_hw_pseudo" in raw_weights
             or "neg_control" in raw_weights
         )
@@ -4166,7 +4182,7 @@ def _build_datasets_and_iters(
             if strat_preset is None:
                 strat_preset = "v2" if bool(getattr(args, "split_archival_hw", False)) else "v1"
             strat_preset = str(strat_preset).strip().lower()
-            if strat_preset in ("v2", "v3", "v4_hw70", "v5_iter16_24k", "v5_iter16b_24k", "v6_hw85", "v7_hw85_full"):
+            if strat_preset in ("v2", "v3", "v4_hw70", "v5_iter16_24k", "v5_iter16b_24k", "v6_hw85", "v7_hw85_full", "v8_iter20_pure"):
                 fp_strat_sampler: Optional[StratifiedFullPageSampler] = ArchivalStratifiedFullPageSampler(
                     fp_tr, preset=strat_preset, max_image_repeats=max_image_repeats
                 )
@@ -6016,7 +6032,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--stratified-fullpage", action="store_true", default=True)
     p.add_argument(
         "--stratified-preset",
-        choices=["v1", "v2", "v3", "v4_hw70", "v5_iter16_24k", "v5_iter16b_24k", "v6_hw85", "v7_hw85_full"],
+        choices=["v1", "v2", "v3", "v4_hw70", "v5_iter16_24k", "v5_iter16b_24k", "v6_hw85", "v7_hw85_full", "v8_iter20_pure"],
         default=None,
         help="Stratified full-page weight preset: v1 (5-bucket), v2 (6-bucket archival), v3 (8-bucket w/ real_hw_pseudo & neg_control), v4_hw70 (30/70 HW-heavy promoted in i15-09), v5_iter16_24k (60/39.5/0.5 HW/Printed/Neg), v5_iter16b_24k (65/34.5/0.5 HW/Printed/Neg for Iter 16b), v6_hw85 (85/14.5/0.5 HW-dominant for Iter 18), v7_hw85_full (83.5/14.5/2.0 HW/Printed/Neg w/ 6% real_hw_pseudo & 2% neg_control for Iter 19 bekern-full, legacy_printed folded into multi_renderer_printed)",
     )
