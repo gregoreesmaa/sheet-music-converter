@@ -237,42 +237,96 @@ def test_trigger_sys_count_continuous_threshold_eliminates_half_rounding_jitter(
 
 
 # ---------------------------------------------------------------------------
-# 2. CLAHE & hi-res view generation tests
+# 2. Illumination-divided (bg_flat), CLAHE & hi-res view generation tests
 # ---------------------------------------------------------------------------
 
 
-def test_generate_mbr_views_produces_clahe_and_hires_complementary_views():
+def _make_uneven_parchment_image(w: int = 1200, h: int = 1600) -> Image.Image:
+    """Create a synthetic aged parchment score with strong illumination gradient + paper grain."""
+    rng = np.random.default_rng(42)
+    # Strong left-to-right lighting gradient (120 -> 225) + yellow/sepia tint + paper grain
+    x_grad = np.linspace(120.0, 225.0, w, dtype=np.float32)[None, :]
+    grain = rng.normal(0.0, 4.0, size=(h, w)).astype(np.float32)
+    r = np.clip(x_grad + 8.0 + grain, 0, 255)
+    g = np.clip(x_grad + 0.0 + grain, 0, 255)
+    b = np.clip(x_grad - 24.0 + grain, 0, 255)
+    arr = np.stack([r, g, b], axis=-1).astype(np.uint8)
+    # Draw dark faded iron-gall staff lines (40 intensity units darker than local bg)
+    for y in range(200, h - 200, 140):
+        arr[y : y + 3, 120 : w - 120] = np.clip(
+            arr[y : y + 3, 120 : w - 120].astype(np.int16) - 45, 0, 255
+        ).astype(np.uint8)
+    return Image.fromarray(arr, mode="RGB")
+
+
+def test_generate_mbr_views_defaults_to_bg_flat_and_hires():
     faded = _make_faded_score_image(w=2400, h=3200)
     views = struct_mbr.generate_mbr_views(faded, base_max_dim=1536)
     assert len(views) == 2
 
-    v_clahe, v_hires = views[0], views[1]
-    assert v_clahe["name"] == "clahe"
-    assert v_clahe["max_dim"] == 1536
-    assert v_clahe["image"].mode == "RGB"
-    assert max(v_clahe["image"].size) <= 1536
-    assert v_clahe["image"].size[0] % 16 == 0
-    assert v_clahe["image"].size[1] % 16 == 0
+    v_bg, v_hires = views[0], views[1]
+    assert v_bg["name"] == "bg_flat"
+    assert v_bg["max_dim"] == 1536
+    assert v_bg["image"].mode == "RGB"
+    assert max(v_bg["image"].size) <= 1536
+    assert v_bg["image"].size[0] % 16 == 0
+    assert v_bg["image"].size[1] % 16 == 0
 
-    # CLAHE should boost local contrast on a faded low-contrast image
-    base_resized = faded.resize(v_clahe["image"].size, Image.Resampling.BICUBIC)
+    # bg_flat should lift background near 245 and preserve/enhance ink contrast
+    base_resized = faded.resize(v_bg["image"].size, Image.Resampling.BICUBIC)
     base_std = float(np.asarray(base_resized, dtype=np.float32).std())
-    clahe_std = float(np.asarray(v_clahe["image"], dtype=np.float32).std())
-    assert clahe_std > base_std
+    bg_std = float(np.asarray(v_bg["image"], dtype=np.float32).std())
+    assert bg_std > base_std
 
     expected_hires_dim = min(2048, int(1536 * 1.18))
     assert v_hires["name"] == "hires"
     assert v_hires["max_dim"] == expected_hires_dim
     assert v_hires["image"].mode == "RGB"
-    assert max(v_hires["image"].size) > max(v_clahe["image"].size)
+    assert max(v_hires["image"].size) > max(v_bg["image"].size)
     assert max(v_hires["image"].size) <= expected_hires_dim
     assert v_hires["image"].size[0] % 16 == 0
     assert v_hires["image"].size[1] % 16 == 0
 
 
+def test_apply_bg_flat_flattens_parchment_gradient_without_amplifying_grain():
+    parchment = _make_uneven_parchment_image(w=1024, h=1280)
+    bg_flat = struct_mbr.apply_bg_flat_rgb(parchment)
+    clahe = struct_mbr.apply_clahe_rgb(parchment)
+
+    assert bg_flat.mode == "RGB"
+    assert bg_flat.size == parchment.size
+
+    # Measure background illumination gradient across empty top margin (y=20..120)
+    orig_top = np.asarray(parchment.convert("L"), dtype=np.float32)[20:120, 80:-80]
+    flat_top = np.asarray(bg_flat.convert("L"), dtype=np.float32)[20:120, 80:-80]
+    clahe_top = np.asarray(clahe.convert("L"), dtype=np.float32)[20:120, 80:-80]
+
+    # Left vs right background mean difference collapses under bg_flat
+    orig_lr_diff = abs(float(orig_top[:, :120].mean() - orig_top[:, -120:].mean()))
+    flat_lr_diff = abs(float(flat_top[:, :120].mean() - flat_top[:, -120:].mean()))
+    assert orig_lr_diff > 60.0
+    assert flat_lr_diff < 10.0
+
+    # Local grain patch std in empty margin stays much lower than grain-amplifying CLAHE
+    flat_patch_std = float(flat_top[:, 200:320].std())
+    clahe_patch_std = float(clahe_top[:, 200:320].std())
+    assert flat_patch_std < clahe_patch_std
+
+
+def test_generate_mbr_views_supports_clahe_selection_and_rejects_unknown():
+    faded = _make_faded_score_image(w=1600, h=2000)
+    views = struct_mbr.generate_mbr_views(
+        faded, base_max_dim=1024, view_names=("clahe", "bg_flat", "hires")
+    )
+    assert [v["name"] for v in views] == ["clahe", "bg_flat", "hires"]
+    with pytest.raises(ValueError, match="Unknown MBR view name"):
+        struct_mbr.generate_mbr_views(faded, base_max_dim=1024, view_names=("bogus",))
+
+
 def test_generate_mbr_views_caps_hires_at_2048_and_handles_grayscale():
     gray = Image.new("L", (2400, 3000), color=200)
     views = struct_mbr.generate_mbr_views(gray, base_max_dim=1900)
+    assert views[0]["name"] == "bg_flat"
     assert views[0]["image"].mode == "RGB"
     assert views[1]["image"].mode == "RGB"
     assert views[1]["max_dim"] == 2048
@@ -448,6 +502,114 @@ def test_select_best_mbr_rescues_false_empty_on_real_music_page():
 def test_select_best_mbr_rejects_empty_candidates():
     with pytest.raises(ValueError):
         struct_mbr.select_best_mbr_candidate([])
+
+
+def _make_distinct_systems(n_systems: int, bars_per_sys: int = 4) -> List[str]:
+    """Build a non-repetitive multi-system score with distinct measures."""
+    pitches = ["c", "d", "e", "f", "g", "a", "b"]
+    durs = ["2", "4", "8", "16"]
+    toks: List[str] = []
+    idx = 0
+    for s in range(n_systems):
+        if s > 0:
+            toks.append("<sys>")
+        toks.append("clef-G2")
+        for _ in range(bars_per_sys):
+            d1 = durs[(idx // 7) % len(durs)]
+            d2 = durs[(idx // 3) % len(durs)]
+            p1 = pitches[idx % len(pitches)]
+            p2 = pitches[(idx * 3 + 1) % len(pitches)]
+            p3 = pitches[(idx * 5 + 2) % len(pitches)]
+            toks.extend([f"{d1}{p1}", f"{d2}{p2}", f"4{p3}", f"8{p1}", "bar"])
+            idx += 1
+    return toks
+
+
+def test_measure_repeat_ratio_distinguishes_distinct_vs_looping_measures():
+    assert struct_mbr.measure_repeat_ratio([]) == 0.0
+    assert struct_mbr.measure_repeat_ratio(["clef-G2", "4c", "4d", "bar"]) == 0.0
+
+    distinct = _make_distinct_systems(4, bars_per_sys=4)
+    assert struct_mbr.measure_repeat_ratio(distinct) == 0.0
+
+    # Runaway 2-bar loop repeated 6 times -> 12 measures, 11 bigrams, 3 unique -> 8/11
+    loop_toks = ["clef-G2"] + ["4c", "4d", "bar", "4e", "4f", "bar"] * 6
+    ratio = struct_mbr.measure_repeat_ratio(loop_toks)
+    assert ratio > struct_mbr.REPEAT_RATIO_THR
+    assert ratio == pytest.approx(8.0 / 11.0)
+
+
+def test_select_best_mbr_penalizes_looping_view_despite_higher_logprob():
+    # Reproduces mozart-k464 photo MBR regression:
+    # A repetitive looping view gets artificially higher mean_logprob (-0.03)
+    # than the clean non-looping orig view (-0.16); repeat penalty must block it.
+    clean_toks = _make_distinct_systems(4, bars_per_sys=4)
+    loop_sys = ["clef-G2", "4c", "4d", "bar", "4e", "4f", "bar", "4c", "4d", "bar", "4e", "4f", "bar"]
+    loop_toks: List[str] = []
+    for s in range(4):
+        if s > 0:
+            loop_toks.append("<sys>")
+        loop_toks.extend(loop_sys)
+
+    cands = [
+        {
+            "view": "orig",
+            "toks": clean_toks,
+            "hit_eos": True,
+            "sys_count_pred": 4.0,
+            "mean_logprob": -0.16,
+            "rest_bar_excess": 0,
+        },
+        {
+            "view": "bg_flat",
+            "toks": loop_toks,
+            "hit_eos": True,
+            "sys_count_pred": 4.0,
+            "mean_logprob": -0.03,
+            "rest_bar_excess": 0,
+        },
+    ]
+    winner = struct_mbr.select_best_mbr_candidate(cands)
+    assert winner["view"] == "orig"
+    assert winner["mbr_swapped"] is False
+    assert winner["mbr_breakdown"]["repeat_penalty"] == 0.0
+    sc_loop = struct_mbr._score_candidate(cands[1], mean_pairwise_lcs=0.0)
+    assert sc_loop["measure_repeat_ratio"] > struct_mbr.REPEAT_RATIO_THR
+    assert sc_loop["repeat_penalty"] < -0.35
+
+
+def test_score_candidate_penalizes_system_overrun_beyond_ceil_plus_one():
+    clean_4 = _make_distinct_systems(4, bars_per_sys=3)
+    overrun_7 = _make_distinct_systems(7, bars_per_sys=3)
+
+    # sys_count_pred = 4.2 -> ceil(4.2) + 1 = 6; emitted 7 -> sys_overrun = 1
+    sc_clean = struct_mbr._score_candidate(
+        {
+            "view": "orig",
+            "toks": clean_4,
+            "hit_eos": True,
+            "sys_count_pred": 4.2,
+            "mean_logprob": -0.15,
+            "rest_bar_excess": 0,
+        },
+        mean_pairwise_lcs=0.5,
+    )
+    sc_over = struct_mbr._score_candidate(
+        {
+            "view": "hires",
+            "toks": overrun_7,
+            "hit_eos": True,
+            "sys_count_pred": 4.2,
+            "mean_logprob": -0.02,
+            "rest_bar_excess": 0,
+        },
+        mean_pairwise_lcs=0.5,
+    )
+    assert sc_clean["sys_overrun"] == 0
+    assert sc_clean["sys_overrun_penalty"] == 0.0
+    assert sc_over["sys_overrun"] == 1
+    assert sc_over["sys_overrun_penalty"] == pytest.approx(struct_mbr.WEIGHT_SYS_OVERRUN * 1)
+    assert sc_clean["total_score"] > sc_over["total_score"]
 
 
 # ---------------------------------------------------------------------------

@@ -9,12 +9,13 @@ python fallback — per-page status tag records which).
 from __future__ import annotations
 
 import argparse
+import contextlib
 import json
 import sys
 import time
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any, Callable, Dict, Mapping, Optional, Sequence
+from typing import Any, Callable, Dict, Iterator, Mapping, Optional, Sequence, Tuple
 
 import torch
 
@@ -111,6 +112,46 @@ def export_page_musicxml(
     return "fail"
 
 
+def resolve_max_sys_overrun(raw: Optional[int]) -> Optional[int]:
+    """Normalize ``--max-sys-overrun``: ``None`` or ``< 0`` disables the guard."""
+    if raw is None:
+        return None
+    val = int(raw)
+    return None if val < 0 else val
+
+
+@contextlib.contextmanager
+def override_eval_max_mem_tokens(
+    model: Any,
+    cfg: Any,
+    max_mem_tokens: Optional[int],
+) -> Iterator[None]:
+    """Temporarily override ``cfg.max_mem_tokens``, ``model.cfg.max_mem_tokens``,
+    and the model router's ``max_mem_tokens`` budget during eval.
+
+    When ``max_mem_tokens`` is ``None`` or ``<= 0``, cleanly no-ops and keeps
+    the checkpoint's original values.
+    """
+    if max_mem_tokens is None or int(max_mem_tokens) <= 0:
+        yield
+        return
+    val = int(max_mem_tokens)
+    saved: list[Tuple[Any, int]] = []
+    seen_ids: set[int] = set()
+    for obj in (cfg, getattr(model, "cfg", None)):
+        if obj is not None and id(obj) not in seen_ids and hasattr(obj, "max_mem_tokens"):
+            seen_ids.add(id(obj))
+            saved.append((obj, int(getattr(obj, "max_mem_tokens"))))
+    with E.override_max_mem_tokens(model, val):
+        for obj, _ in saved:
+            setattr(obj, "max_mem_tokens", val)
+        try:
+            yield
+        finally:
+            for obj, orig in saved:
+                setattr(obj, "max_mem_tokens", orig)
+
+
 def build_ns_flags_summary(
     page_flags: Mapping[str, Mapping[str, Any]],
     *,
@@ -123,6 +164,8 @@ def build_ns_flags_summary(
     mbr_enabled: bool = False,
     mbr_triggered_count: Optional[int] = None,
     mbr_swapped_count: Optional[int] = None,
+    max_sys_overrun: Optional[int] = None,
+    max_mem_tokens: Optional[int] = None,
 ) -> Dict[str, Any]:
     """Build ``ns_infer_flags.json`` payload with explicit unreferenced rest-bar note."""
     summ = decode_flags.summarize_flags(
@@ -141,6 +184,8 @@ def build_ns_flags_summary(
             "py_fallback": int(n_ok_py),
             "fail": int(n_fail),
             "max_len": int(max_len),
+            "max_sys_overrun": max_sys_overrun,
+            "max_mem_tokens": max_mem_tokens,
             "struct_mbr_enabled": bool(mbr_enabled),
             "mbr_triggered_count": int(mbr_triggered_count),
             "mbr_swapped_count": int(mbr_swapped_count),
@@ -161,6 +206,12 @@ def build_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     ap.add_argument("--pred-dir", required=True)
     ap.add_argument("--max-dim", type=int, default=1536)
     ap.add_argument("--max-len", type=int, default=4096)
+    ap.add_argument(
+        "--max-mem-tokens",
+        type=int,
+        default=None,
+        help="Temporarily override model.cfg.max_mem_tokens and router.max_mem_tokens at eval time (default: None = keep checkpoint value).",
+    )
     ap.add_argument("--limit-pages", type=int, default=0)
     ap.add_argument(
         "--suppress-early-eos",
@@ -174,13 +225,24 @@ def build_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     ap.add_argument("--all-rest-max-bars", type=int, default=3)
     ap.add_argument("--max-consec-rest-bars", type=int, default=4)
     ap.add_argument("--all-rest-penalty", type=float, default=10.0)
-    ap.add_argument("--max-sys-overrun", type=int, default=None)
+    ap.add_argument(
+        "--max-sys-overrun",
+        type=int,
+        default=1,
+        help="Cap emitted systems at round(sys_pred) + N (default: 1; pass -1 to disable).",
+    )
     ap.add_argument("--max-staves-per-measure", type=int, default=None)
     ap.add_argument(
         "--struct-mbr",
         action="store_true",
         default=False,
         help="Enable confidence-gated multi-contrast x multi-scale structural-MBR reranking.",
+    )
+    ap.add_argument(
+        "--mbr-views",
+        type=str,
+        default=None,
+        help="Comma-separated extra MBR view names (default: bg_flat,hires; also supports clahe).",
     )
     return ap.parse_args(argv)
 
@@ -264,10 +326,22 @@ def main() -> int:
     device = torch.device("cuda")
     model, cfg, meta = E.load_uni_checkpoint(args.ckpt, device)
     is_bekern_full = bool(getattr(cfg, "bekern_full", False)) or bekern_full.is_bekern_full_vocab_size(int(cfg.vocab_size))
+    max_sys_overrun = resolve_max_sys_overrun(args.max_sys_overrun)
+    max_mem_tokens_override = (
+        int(args.max_mem_tokens)
+        if args.max_mem_tokens is not None and int(args.max_mem_tokens) > 0
+        else None
+    )
+    mbr_view_names: Tuple[str, ...] = (
+        tuple(v.strip() for v in str(args.mbr_views).split(",") if v.strip())
+        if args.mbr_views
+        else struct_mbr.DEFAULT_MBR_VIEWS
+    )
     print(
         f"[ns-infer] arch={meta['arch']} step={meta.get('step')} "
         f"vocab_size={int(cfg.vocab_size)} bekern_full={is_bekern_full} "
-        f"missing={len(meta['missing_keys'])}",
+        f"missing={len(meta['missing_keys'])} max_sys_overrun={max_sys_overrun} "
+        f"max_mem_tokens={max_mem_tokens_override if max_mem_tokens_override is not None else getattr(cfg, 'max_mem_tokens', None)}",
         flush=True,
     )
     dec_args = SimpleNamespace(
@@ -283,7 +357,7 @@ def main() -> int:
         all_rest_max_bars=int(args.all_rest_max_bars),
         max_consec_rest_bars=int(args.max_consec_rest_bars),
         all_rest_penalty=float(args.all_rest_penalty),
-        max_sys_overrun=args.max_sys_overrun,
+        max_sys_overrun=max_sys_overrun,
         max_staves_per_measure=args.max_staves_per_measure,
     )
     _, _, eos_id, _, _, _ = E._vocab_spec(int(cfg.vocab_size))
@@ -303,76 +377,78 @@ def main() -> int:
     print(f"[ns-infer] rust bin: {rust_bin if rust_avail else 'absent (python fallback)'}", flush=True)
     use_struct_mbr = bool(args.struct_mbr)
     t0 = time.perf_counter()
-    for i, rec in enumerate(pages, 1):
-        pid = rec["page_id"]
-        out_xml = pred_dir / f"{pid}.musicxml"
-        if out_xml.is_file():
-            continue
-        with Image.open(rec["image_path"]) as raw_im:
-            work_rgb = raw_im.convert("RGB")
-        work_rgb, _ = preprocess_dewarp.oemer_staffline_vertical_dewarp(work_rgb)
-        pil_im = uni_omr._resize_fullpage_pil(work_rgb, int(args.max_dim))
-        pass1_cand = _decode_view_candidate(
-            view_name="orig",
-            pil_im=pil_im,
-            model=model,
-            cfg=cfg,
-            dec_args=dec_args,
-            device=device,
-            eos_id=eos_id,
-            all_rest_gate=bool(args.all_rest_gate),
-            compute_logprob=use_struct_mbr,
-        )
-        toks_clean = pass1_cand["toks"]
-        pf = dict(pass1_cand["pf"])
-        if use_struct_mbr:
-            if struct_mbr.should_trigger_struct_mbr(
-                pass1_cand, rest_bar_excess_unreferenced=True
-            ):
-                extra_views = struct_mbr.generate_mbr_views(
-                    work_rgb,
-                    base_max_dim=int(args.max_dim),
-                )
-                candidates = [pass1_cand]
-                for view in extra_views:
-                    candidates.append(
-                        _decode_view_candidate(
-                            view_name=str(view["name"]),
-                            pil_im=view["image"],
-                            model=model,
-                            cfg=cfg,
-                            dec_args=dec_args,
-                            device=device,
-                            eos_id=eos_id,
-                            all_rest_gate=bool(args.all_rest_gate),
-                            compute_logprob=True,
-                        )
+    with override_eval_max_mem_tokens(model, cfg, max_mem_tokens_override):
+        for i, rec in enumerate(pages, 1):
+            pid = rec["page_id"]
+            out_xml = pred_dir / f"{pid}.musicxml"
+            if out_xml.is_file():
+                continue
+            with Image.open(rec["image_path"]) as raw_im:
+                work_rgb = raw_im.convert("RGB")
+            work_rgb, _ = preprocess_dewarp.oemer_staffline_vertical_dewarp(work_rgb)
+            pil_im = uni_omr._resize_fullpage_pil(work_rgb, int(args.max_dim))
+            pass1_cand = _decode_view_candidate(
+                view_name="orig",
+                pil_im=pil_im,
+                model=model,
+                cfg=cfg,
+                dec_args=dec_args,
+                device=device,
+                eos_id=eos_id,
+                all_rest_gate=bool(args.all_rest_gate),
+                compute_logprob=use_struct_mbr,
+            )
+            toks_clean = pass1_cand["toks"]
+            pf = dict(pass1_cand["pf"])
+            if use_struct_mbr:
+                if struct_mbr.should_trigger_struct_mbr(
+                    pass1_cand, rest_bar_excess_unreferenced=True
+                ):
+                    extra_views = struct_mbr.generate_mbr_views(
+                        work_rgb,
+                        base_max_dim=int(args.max_dim),
+                        view_names=mbr_view_names,
                     )
-                winner = struct_mbr.select_best_mbr_candidate(candidates)
-                toks_clean = winner["toks"]
-                pf = dict(winner["pf"])
-                pf["mbr_triggered"] = True
-                pf["mbr_swapped"] = bool(winner["mbr_swapped"])
-                pf["mbr_selected_view"] = str(winner.get("view", "orig"))
-                pf["mbr_score"] = round(float(winner["mbr_score"]), 4)
+                    candidates = [pass1_cand]
+                    for view in extra_views:
+                        candidates.append(
+                            _decode_view_candidate(
+                                view_name=str(view["name"]),
+                                pil_im=view["image"],
+                                model=model,
+                                cfg=cfg,
+                                dec_args=dec_args,
+                                device=device,
+                                eos_id=eos_id,
+                                all_rest_gate=bool(args.all_rest_gate),
+                                compute_logprob=True,
+                            )
+                        )
+                    winner = struct_mbr.select_best_mbr_candidate(candidates)
+                    toks_clean = winner["toks"]
+                    pf = dict(winner["pf"])
+                    pf["mbr_triggered"] = True
+                    pf["mbr_swapped"] = bool(winner["mbr_swapped"])
+                    pf["mbr_selected_view"] = str(winner.get("view", "orig"))
+                    pf["mbr_score"] = round(float(winner["mbr_score"]), 4)
+                else:
+                    pf["mbr_triggered"] = False
+                    pf["mbr_swapped"] = False
+                    pf["mbr_selected_view"] = "orig"
+            page_flags[pid] = pf
+            # Pass pre-stitched toks_clean (with <sys> intact) so _prepare_bekern_and_breaks
+            # accurately injects <print new-system="yes"/> and preserves bekern-full <sys> anchors.
+            tag = export_page_musicxml(toks_clean, out_xml, rust_avail=rust_avail)
+            if tag == "ok-rust":
+                n_ok_rust += 1
+            elif tag == "ok-empty-abstain":
+                n_ok_empty += 1
+            elif tag == "ok-py-fallback":
+                n_ok_py += 1
             else:
-                pf["mbr_triggered"] = False
-                pf["mbr_swapped"] = False
-                pf["mbr_selected_view"] = "orig"
-        page_flags[pid] = pf
-        # Pass pre-stitched toks_clean (with <sys> intact) so _prepare_bekern_and_breaks
-        # accurately injects <print new-system="yes"/> and preserves bekern-full <sys> anchors.
-        tag = export_page_musicxml(toks_clean, out_xml, rust_avail=rust_avail)
-        if tag == "ok-rust":
-            n_ok_rust += 1
-        elif tag == "ok-empty-abstain":
-            n_ok_empty += 1
-        elif tag == "ok-py-fallback":
-            n_ok_py += 1
-        else:
-            n_fail += 1
-        if i % 20 == 0 or i == len(pages):
-            print(f"[ns-infer] {i}/{len(pages)} pages decoded ({pid}, {tag})", flush=True)
+                n_fail += 1
+            if i % 20 == 0 or i == len(pages):
+                print(f"[ns-infer] {i}/{len(pages)} pages decoded ({pid}, {tag})", flush=True)
     if device.type == "cuda":
         torch.cuda.empty_cache()
     dt = time.perf_counter() - t0
@@ -385,6 +461,8 @@ def main() -> int:
         n_fail=n_fail,
         max_len=int(args.max_len),
         mbr_enabled=use_struct_mbr,
+        max_sys_overrun=max_sys_overrun,
+        max_mem_tokens=max_mem_tokens_override,
     )
     (pred_dir / "ns_infer_flags.json").write_text(json.dumps(summ, indent=2), encoding="utf-8")
     mbr_msg = (

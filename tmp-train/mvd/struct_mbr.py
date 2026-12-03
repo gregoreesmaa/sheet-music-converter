@@ -1,18 +1,19 @@
 """Confidence-Gated Multi-Contrast x Multi-Scale Structural-MBR Reranker (EXP-INF-03).
 
-Pure CPU (PIL + numpy + OpenCV CLAHE; zero torch dependency) module for
+Pure CPU (PIL + numpy; optional OpenCV CLAHE; zero torch dependency) module for
 eliminating tail catastrophic OMR failures (truncation, dropped systems,
-iron-gall/low-contrast photo derailment) with 0% latency overhead on clean
-high-confidence pages.
+runaway repetition loops, iron-gall/low-contrast photo derailment) with 0%
+latency overhead on clean high-confidence pages.
 """
 
 from __future__ import annotations
 
 import difflib
-from typing import Any, Dict, List, Mapping, Optional, Sequence
+import math
+from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 
 import numpy as np
-from PIL import Image, ImageOps
+from PIL import Image, ImageFilter, ImageOps
 
 try:
     import cv2  # type: ignore
@@ -50,12 +51,22 @@ WEIGHT_RBE_PENALTY = -0.08
 RBE_CAP = 10
 WEIGHT_LOGPROB = 1.5
 WEIGHT_PAIRWISE_LCS = 0.40
+REPEAT_RATIO_THR = 0.35
+WEIGHT_REPEAT_PENALTY = -1.0
+WEIGHT_SYS_OVERRUN = -0.40
 
 # View generation defaults
 HIRES_SCALE = 1.18
 HIRES_CAP_DIM = 2048
 CLAHE_CLIP_LIMIT = 2.0
 CLAHE_TILE_GRID = (8, 8)
+BG_FLAT_TARGET = 245.0
+BG_FLAT_GAMMA = 1.12
+BG_FLAT_DOWNSAMPLE = 4
+BG_FLAT_CLOSE_SIZE = 7
+BG_FLAT_BLUR_RADIUS = 12.0
+BG_FLAT_MIN_BG = 32.0
+DEFAULT_MBR_VIEWS: Tuple[str, ...] = ("bg_flat", "hires")
 
 
 def _round_mult16(val: float, *, min_val: int = 16, max_val: int = 2048) -> int:
@@ -135,6 +146,40 @@ def max_consecutive_rest_bars(tokens: Sequence[str]) -> int:
         else:
             cur = 0
     return best
+
+
+def measure_repeat_ratio(tokens: Sequence[str]) -> float:
+    """Return the fraction of repeated consecutive measure bigrams in ``tokens``.
+
+    Measures are delimited by barlines (``bar`` / ``bar-*`` except ``bar-rest``)
+    and system breaks (``<sys>``). Returns ``0.0`` when fewer than 2 non-empty
+    measures are present. High values (e.g. ``> 0.35``) indicate runaway
+    measure/system repetition loops that otherwise inflate ``mean_logprob``.
+    """
+    measures: List[Tuple[str, ...]] = []
+    cur: List[str] = []
+    for tok in tokens:
+        t = str(tok).strip()
+        if not t:
+            continue
+        if t == "<sys>" or t == "bar" or (t.startswith("bar-") and t != "bar-rest"):
+            if cur:
+                measures.append(tuple(cur))
+                cur = []
+            continue
+        if t in _ABSTENTION_SPECIAL_TOKENS:
+            continue
+        cur.append(t)
+    if cur:
+        measures.append(tuple(cur))
+
+    if len(measures) < 2:
+        return 0.0
+
+    bigrams = [(measures[i], measures[i + 1]) for i in range(len(measures) - 1)]
+    n_total = len(bigrams)
+    n_unique = len(set(bigrams))
+    return float(n_total - n_unique) / float(n_total)
 
 
 def should_trigger_struct_mbr(
@@ -233,37 +278,102 @@ def apply_clahe_rgb(
     return Image.fromarray(out_rgb, mode="RGB")
 
 
+def apply_bg_flat_rgb(
+    img_pil: Image.Image,
+    *,
+    target_bg: float = BG_FLAT_TARGET,
+    gamma: float = BG_FLAT_GAMMA,
+    downsample: int = BG_FLAT_DOWNSAMPLE,
+    close_size: int = BG_FLAT_CLOSE_SIZE,
+    blur_radius: float = BG_FLAT_BLUR_RADIUS,
+    min_bg: float = BG_FLAT_MIN_BG,
+) -> Image.Image:
+    """Illumination-divided (background-flattened) view in pure PIL + NumPy.
+
+    Estimates the slowly-varying paper background via downsampled morphological
+    closing (``MaxFilter`` -> ``MinFilter``) + large-kernel Gaussian blur,
+    divides luminance by the estimated background (``clip(img / bg * 245, 0, 255)``),
+    and applies a gentle gamma curve. Flattens uneven lighting, aged parchment,
+    and iron-gall bleed-through without amplifying high-frequency paper grain.
+    """
+    luma_im = img_pil if img_pil.mode == "L" else img_pil.convert("L")
+    w, h = luma_im.size
+    ds = max(1, int(downsample))
+    ds_w = max(8, w // ds)
+    ds_h = max(8, h // ds)
+
+    c_size = int(close_size)
+    if c_size < 3:
+        c_size = 3
+    if c_size % 2 == 0:
+        c_size += 1
+    erode_size = max(3, c_size - 2)
+    if erode_size % 2 == 0:
+        erode_size -= 1
+
+    bg_small = luma_im.resize((ds_w, ds_h), Image.Resampling.BILINEAR)
+    bg_small = bg_small.filter(ImageFilter.MaxFilter(size=c_size))
+    bg_small = bg_small.filter(ImageFilter.MinFilter(size=erode_size))
+    if float(blur_radius) > 0.0:
+        bg_small = bg_small.filter(ImageFilter.GaussianBlur(radius=float(blur_radius)))
+    bg_full = bg_small.resize((w, h), Image.Resampling.BILINEAR)
+
+    luma = np.asarray(luma_im, dtype=np.float32)
+    bg = np.maximum(np.asarray(bg_full, dtype=np.float32), float(min_bg))
+    flat = np.clip(luma / bg * float(target_bg), 0.0, 255.0)
+    if abs(float(gamma) - 1.0) > 1e-6:
+        flat = np.clip(255.0 * np.power(flat / 255.0, float(gamma)), 0.0, 255.0)
+    out_u8 = np.rint(flat).astype(np.uint8)
+    out_rgb = np.repeat(out_u8[:, :, None], 3, axis=2)
+    return Image.fromarray(out_rgb, mode="RGB")
+
+
 def generate_mbr_views(
     img_pil: Image.Image,
     base_max_dim: int = 1536,
+    *,
+    view_names: Sequence[str] = DEFAULT_MBR_VIEWS,
 ) -> List[Dict[str, Any]]:
-    """Produce 2 complementary views on top of Pass 1 (``orig @ base_max_dim``).
+    """Produce complementary views on top of Pass 1 (``orig @ base_max_dim``).
 
-    * View 2 (``clahe``): CLAHE adaptive local-contrast normalized RGB at
-      ``base_max_dim`` (rescues faded iron-gall & low-contrast phone photos).
-    * View 3 (``hires``): Higher-resolution RGB at
+    Default views (``DEFAULT_MBR_VIEWS = ("bg_flat", "hires")``):
+    * ``bg_flat``: Illumination-divided / background-flattened RGB at
+      ``base_max_dim`` (flattens aged parchment, shadows, and iron-gall
+      bleed-through without amplifying paper grain like CLAHE).
+    * ``hires``: Higher-resolution RGB at
       ``min(2048, int(base_max_dim * 1.18))`` (rescues dense 4-staff quartets
       and 6-system Debussy pages).
+    * ``clahe`` (opt-in via ``view_names``): CLAHE adaptive local-contrast
+      normalized RGB at ``base_max_dim``.
     """
     base_dim = max(16, int(base_max_dim))
     hires_dim = min(HIRES_CAP_DIM, int(base_dim * HIRES_SCALE))
     hires_dim = max(base_dim, hires_dim)
 
     rgb = img_pil if img_pil.mode == "RGB" else img_pil.convert("RGB")
-    base_rgb = _resize_to_max_dim(rgb, base_dim, allow_upscale=False)
-    clahe_img = apply_clahe_rgb(base_rgb)
-
-    hires_img = _resize_to_max_dim(
-        rgb,
-        hires_dim,
-        allow_upscale=True,
-        max_upscale=HIRES_SCALE,
-    )
-
-    return [
-        {"name": "clahe", "image": clahe_img, "max_dim": base_dim},
-        {"name": "hires", "image": hires_img, "max_dim": hires_dim},
-    ]
+    base_rgb: Optional[Image.Image] = None
+    out: List[Dict[str, Any]] = []
+    for raw_name in view_names:
+        name = str(raw_name).strip().lower()
+        if name == "bg_flat":
+            if base_rgb is None:
+                base_rgb = _resize_to_max_dim(rgb, base_dim, allow_upscale=False)
+            out.append({"name": "bg_flat", "image": apply_bg_flat_rgb(base_rgb), "max_dim": base_dim})
+        elif name == "clahe":
+            if base_rgb is None:
+                base_rgb = _resize_to_max_dim(rgb, base_dim, allow_upscale=False)
+            out.append({"name": "clahe", "image": apply_clahe_rgb(base_rgb), "max_dim": base_dim})
+        elif name == "hires":
+            hires_img = _resize_to_max_dim(
+                rgb,
+                hires_dim,
+                allow_upscale=True,
+                max_upscale=HIRES_SCALE,
+            )
+            out.append({"name": "hires", "image": hires_img, "max_dim": hires_dim})
+        else:
+            raise ValueError(f"Unknown MBR view name: {raw_name!r}")
+    return out
 
 
 def pairwise_tok_lcs(toks_a: Sequence[str], toks_b: Sequence[str]) -> float:
@@ -288,13 +398,27 @@ def _score_candidate(
     eos_bonus = WEIGHT_EOS_BONUS if hit_eos else 0.0
 
     sys_pred = cand.get("sys_count_pred")
+    sys_overrun = 0
+    sys_overrun_penalty = 0.0
     if sys_pred is not None and float(sys_pred) >= TRIGGER_SYS_PRED_MIN:
         emitted_sys = cand.get("emitted_sys")
         if emitted_sys is None:
             emitted_sys = count_emitted_systems(toks)
-        sys_match_score = WEIGHT_SYS_MISMATCH * abs(int(emitted_sys) - round(float(sys_pred)))
+        emitted_sys_i = int(emitted_sys)
+        sys_pred_f = float(sys_pred)
+        sys_match_score = WEIGHT_SYS_MISMATCH * abs(emitted_sys_i - round(sys_pred_f))
+        sys_overrun = max(0, emitted_sys_i - (math.ceil(sys_pred_f) + 1))
+        if sys_overrun > 0:
+            sys_overrun_penalty = WEIGHT_SYS_OVERRUN * float(sys_overrun)
     else:
         sys_match_score = 0.0
+
+    repeat_ratio = measure_repeat_ratio(toks)
+    repeat_penalty = (
+        WEIGHT_REPEAT_PENALTY * (repeat_ratio - REPEAT_RATIO_THR)
+        if repeat_ratio > REPEAT_RATIO_THR
+        else 0.0
+    )
 
     if bool(cand.get("rest_bar_excess_unreferenced", False)):
         rbe = max(0, max_consecutive_rest_bars(toks) - (TRIGGER_CONSEC_REST_BARS_MIN - 1))
@@ -309,6 +433,8 @@ def _score_candidate(
     total_score = (
         eos_bonus
         + sys_match_score
+        + sys_overrun_penalty
+        + repeat_penalty
         + rbe_penalty
         + logprob_term
         + pairwise_lcs_consensus
@@ -316,6 +442,10 @@ def _score_candidate(
     return {
         "eos_bonus": round(eos_bonus, 6),
         "sys_match_score": round(sys_match_score, 6),
+        "sys_overrun": int(sys_overrun),
+        "sys_overrun_penalty": round(sys_overrun_penalty, 6),
+        "measure_repeat_ratio": round(repeat_ratio, 6),
+        "repeat_penalty": round(repeat_penalty, 6),
         "rbe_penalty": round(rbe_penalty, 6),
         "logprob_term": round(logprob_term, 6),
         "mean_pairwise_tok_lcs": round(float(mean_pairwise_lcs), 6),

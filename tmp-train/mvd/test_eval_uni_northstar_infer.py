@@ -177,3 +177,78 @@ def test_build_ns_flags_summary_marks_rest_bar_excess_unreferenced():
     assert summ["rest_bar_hyp_total"] == 2
     assert summ["rest_bar_excess_total"] == 2
     assert summ["rest_bar_excess_unreferenced"] is True
+
+
+def test_build_args_max_sys_overrun_default_one_and_disable_via_neg_one():
+    base = ["--ckpt", "m.pt", "--manifest", "man.json", "--pred-dir", "out"]
+    args_def = nsi.build_args(base)
+    assert args_def.max_sys_overrun == 1
+    assert nsi.resolve_max_sys_overrun(args_def.max_sys_overrun) == 1
+
+    args_dis = nsi.build_args(base + ["--max-sys-overrun", "-1"])
+    assert args_dis.max_sys_overrun == -1
+    assert nsi.resolve_max_sys_overrun(args_dis.max_sys_overrun) is None
+    assert nsi.resolve_max_sys_overrun(None) is None
+
+    args_zero = nsi.build_args(base + ["--max-sys-overrun", "0"])
+    assert nsi.resolve_max_sys_overrun(args_zero.max_sys_overrun) == 0
+
+
+def test_build_args_max_mem_tokens_and_override_context_manager():
+    from types import SimpleNamespace
+
+    base = ["--ckpt", "m.pt", "--manifest", "man.json", "--pred-dir", "out"]
+    args_def = nsi.build_args(base)
+    assert args_def.max_mem_tokens is None
+
+    args_over = nsi.build_args(base + ["--max-mem-tokens", "9216", "--mbr-views", "bg_flat,hires"])
+    assert args_over.max_mem_tokens == 9216
+    assert args_over.mbr_views == "bg_flat,hires"
+
+    # Mock UniOMR v2 model (encoder.router + model.cfg + standalone cfg)
+    router = SimpleNamespace(max_mem_tokens=4096, n_bg_summary=16)
+    model_cfg = SimpleNamespace(max_mem_tokens=4096)
+    standalone_cfg = SimpleNamespace(max_mem_tokens=4096)
+    model = SimpleNamespace(encoder=SimpleNamespace(router=router), cfg=model_cfg)
+
+    # No-op when None
+    with nsi.override_eval_max_mem_tokens(model, standalone_cfg, None):
+        assert router.max_mem_tokens == 4096
+        assert model_cfg.max_mem_tokens == 4096
+        assert standalone_cfg.max_mem_tokens == 4096
+
+    # Temporarily overrides all three and restores cleanly
+    with nsi.override_eval_max_mem_tokens(model, standalone_cfg, 9216):
+        assert router.max_mem_tokens == 9216
+        assert model_cfg.max_mem_tokens == 9216
+        assert standalone_cfg.max_mem_tokens == 9216
+    assert router.max_mem_tokens == 4096
+    assert model_cfg.max_mem_tokens == 4096
+    assert standalone_cfg.max_mem_tokens == 4096
+
+    # Restores cleanly even when an exception is raised inside the block
+    with pytest.raises(RuntimeError, match="boom"):
+        with nsi.override_eval_max_mem_tokens(model, standalone_cfg, 8192):
+            assert router.max_mem_tokens == 8192
+            assert model_cfg.max_mem_tokens == 8192
+            raise RuntimeError("boom")
+    assert router.max_mem_tokens == 4096
+    assert model_cfg.max_mem_tokens == 4096
+    assert standalone_cfg.max_mem_tokens == 4096
+
+
+def test_build_ns_flags_summary_records_max_sys_overrun_and_max_mem_tokens():
+    f1 = DF.decode_flags(hit_eos=True, hyp_toks=["4c", "4d"])
+    summ = nsi.build_ns_flags_summary(
+        {"p1": f1},
+        n_pages=1,
+        n_ok_rust=1,
+        n_ok_empty=0,
+        n_ok_py=0,
+        n_fail=0,
+        max_len=4096,
+        max_sys_overrun=1,
+        max_mem_tokens=9216,
+    )
+    assert summ["max_sys_overrun"] == 1
+    assert summ["max_mem_tokens"] == 9216
