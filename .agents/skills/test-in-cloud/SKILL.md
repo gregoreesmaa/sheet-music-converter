@@ -34,7 +34,7 @@ description: >-
 4. **Security & License Hygiene:**
    - **NEVER** hardcode or echo API tokens in scripts, configs, git commits, HF datasets, or stdout logs.
    - Always read credentials from local/secret stores: `~/.cache/huggingface/token` (or `HF_TOKEN` secret), `~/.modal.toml`, `~/.secrets/kaggle-token.txt` / `~/.kaggle/access_token`.
-   - **Strictly permissive data only** (CC0 / Public Domain / CC-BY / MIT / BSD / Apache). NEVER upload or train on `CC-BY-NC` (e.g., quarantined `cvc-muscima`) or unaligned incipit sets (`rism-pdm-hw-intl`).
+   - **Strictly permissive data only** (CC0 / Public Domain / CC-BY / MIT / BSD / Apache). NEVER upload or train on quarantined sources: `cvc-muscima` (`CC-BY-NC`), `debussy-omr` / BnF Gallica (non-commercial ToS — internal eval-only), unverified `openewld` (EU life+70 copyright risk), `DoReMi` (non-commercial / unverified), `rism-pdm-hw-intl` (unaligned opening-staff incipits), or `hw-sim-train-v03-clean/stage2_strips` (barline-corrupted strips).
 
 5. **Living Skill Amendment Rule (MANDATORY):**
    - Whenever **ANY** agent discovers a new platform quirk, CLI flag change, quota ceiling, GPU dtype gotcha, rate limit, or failure mode on Colab, Modal, Kaggle, or Hugging Face, **IMMEDIATELY amend that provider's `SKILL.md`** under `## Empirical Learnings & Gotchas` before moving on.

@@ -29,11 +29,11 @@ Never pool `clean + photo` or `typeset + hw` into a single headline metric. `eva
 | :--- | :---: | :--- | :--- |
 | `typeset` | **31** | Frozen `suite31_manifest.json` (Sheetly benchmark bundle) | 1–5+ staves: monophonic folk/repeats, lead sheet, piano (classical/romantic/ragtime/atonal), Lieder/aria/choral, string quartets, renaissance 5-voice. Head-to-head comparable to Audiveris (`0.884` clean / `0.504` photo) and Sheetly (`0.974` clean / `0.973` photo). |
 | `hw_landscape` | **5** | IMSLP Public Domain holographs + OpenScore `CC0-1.0` | Landscape string quartet manuscripts (`hw-beethoven-op135`, `hw-mozart-k464`, `hw-mozart-k387`, `hw-mozart-k421`, `hw-schubert-d810`). |
-| `hw_portrait_debussy` | **4** | `HugoSchtr/debussy-omr` (BnF Gallica), `CC-BY-4.0` | Portrait piano manuscripts (`hw-debussy-vetement-du-blesse`, `hw-debussy-berceuse-heroique`, `hw-debussy-la-plus-que-lente`, `hw-debussy-lindaraja`). |
+| `hw_portrait_debussy` | **4** | `HugoSchtr/debussy-omr` (BnF Gallica), `CC-BY-4.0` annotations + **BnF Gallica non-commercial ToS** scans | Portrait piano manuscripts (`hw-debussy-vetement-du-blesse`, `hw-debussy-berceuse-heroique`, `hw-debussy-la-plus-que-lente`, `hw-debussy-lindaraja`). **Internal evaluation only; excluded from commercial training and commercial redistribution** (replaced in NorthStar v0.3 by permissive-only HWM). |
 | `hw_portrait_pdm` | **5** | SBB Berlin `PDM 1.0` + OpenScore Lieder `CC0-1.0` | Commercial-safe portrait Lieder manuscripts, zero Gallica caveat (`hw-hensel-morgengruss-d-b`, `hw-mendelssohn-herbstlied-d-b`, `hw-beethoven-das-blumchen-wunderhold-d-b`, `hw-cornelius-botschaft-d-b`, `hw-hensel-im-herbste-d-b`). |
 | `hw_all` | **14** | Union of all 3 handwritten sub-strata | Always reported alongside the 3 individual HW sub-strata. |
 
-All 14 handwritten pieces are **strictly non-NC** (`Public Domain` / `PDM 1.0` / `CC0-1.0` / `CC-BY-4.0`) and **work-level disjoint** from all training corpora (`D:/tmp/real-hw-corpus/`, `D:/tmp/real-hw-train-debussy/`, `D:/tmp/unlabeled-10k-real/`).
+All 14 handwritten pieces have non-NC annotations (`Public Domain` / `PDM 1.0` / `CC0-1.0` / `CC-BY-4.0`) and are **work-level disjoint** from all training corpora (`D:/tmp/real-hw-corpus/`, `D:/tmp/real-hw-train-debussy/`, `D:/tmp/unlabeled-10k-real/`). **BnF Gallica caveat:** the 4 `hw_portrait_debussy` scans (`HugoSchtr/debussy-omr`) remain subject to BnF Gallica's non-commercial ToS and are therefore restricted to **internal evaluation only** (excluded from commercial training and commercial redistribution; replaced in NorthStar v0.3 by permissive-only HWM).
 
 ---
 

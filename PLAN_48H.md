@@ -63,7 +63,7 @@ All 6 active compute tiers run continuously in parallel with zero idle GPU slots
 | Step | **Continue Gate** | **WebUI Auto-Promote Gate** | **Early-Stop Trigger** |
 | :--- | :--- | :--- | :--- |
 | **`2k`** | `NS_nc >= 45.0`, `4/4 NC PASS`, `S_expr_text >= 0.45`, `PR >= 0.945` | `NS_nc > 44.66` & `4/4 NC` & `HW11 >= 0.40/0.37` | `PR < 0.940` or `DecOK < 98%` or `S_expr_text < 0.25` |
-| **`4k`** | `NS_nc >= 49.0`, `HW11 >= 0.44/0.39`, `CFR_HWM <= 38%`, `4/4 NC` | Strictly beats incumbent `NS_nc` + all §5.3 checks | `NS_nc < 44.0` or `NMHR > 0%` |
+| **`4k`** | `NS_nc >= 49.0`, `HW11 >= 0.44/0.39`, `CFR_HWM <= 38%`, `4/4 NC` | Strictly beats incumbent `NS_nc` + all §5.2 checks | `NS_nc < 44.0` or `NMHR > 0%` |
 | **`6k`** | `NS_nc >= 51.0`, `HW11 >= 0.46/0.41`, `S_expr_text >= 0.65`, `4/4 NC` | Strictly beats `4k` `NS_nc` + `4/4 NC` | **`>= 2` Drift Signals** (below) |
 | **`8k`** | `NS_nc >= 53.0`, `HW11 >= 0.48/0.43`, `CFR_HWM <= 32%`, `4/4 NC` | Strictly beats `6k` `NS_nc` + `4/4 NC` | **`>= 2` Drift Signals** or `NS_nc` flat `< +0.5` vs `4k` |
 | **`12k / 16k`** | Monotonic `NS_nc` / `HWM` gain with `4/4 NC PASS` | Strictly beats `8k` `NS_nc` + `4/4 NC` | Any `>= 2` Drift Signals → stop & keep peak EMA |
@@ -90,7 +90,7 @@ All 6 active compute tiers run continuously in parallel with zero idle GPU slots
 All `5/5` valid string-quartet autographs in `suite31_hw` omit clefs/key signatures on systems `2..N`, causing massive pitch-shift `CFR` on `HWM`. We attack this from 4 independent angles simultaneously:
 1. **`mscz-rs` Modal-`k` Key/Clef Propagation:** Deterministic modal key-signature (`k`) & clef resolution across systems in `bekern2musicxml` so a single misread system-2 header cannot poison downstream measures.
 2. **Cross-`<sys>` State Carry-Over:** Explicitly carry forward active per-staff `(clef, key, time)` across `<sys>` breaks when omitted by the manuscript/decoder, only overriding on explicit mid-piece changes.
-3. **Training Data Parity (`hw-score-sim` R21–R28 + `VARIANCE.md`):** Enforce **`T4 >= 12%`** training share with realistic system `2..N` clef/key omission on 3–6 staff chamber/SQ pages.
+3. **Training Data Parity (`hw-score-sim` R21–R28 + `VARIANCE.md` v3):** Enforce **`T4_quartet_satb` (4-staff) = `18–24%`** (and `T3_keyboard` 2-staff = `26–32%`) training share with realistic system `2..N` clef/key omission on 4-staff chamber/SQ/SATB pages.
 4. **`EXP-INF-03` Confidence-Gated 5-View MBR (`fsa_logprob_mbr_struct`):** Run multi-contrast × multi-scale structural MBR reranking ONLY on low-confidence / high-`CFR` HW pages to rescue borderline clef/staff-count hypotheses without slowing clean printed pages.
 
 ### 3.5 Permanent `4/4 NC PASS` Gate (`Plan-11`)
@@ -114,7 +114,7 @@ All `5/5` valid string-quartet autographs in `suite31_hw` omit clefs/key signatu
 Before `iter20_s2` launches (`T+24h–30h`), the unified manifest MUST pass every [`VARIANCE.md`](VARIANCE.md) gate:
 - **Composer Cap:** **`bach <= 15%`** of total rows (eliminate Baroque/chorale over-representation).
 - **Modern Era Floor:** Real HW **`<=18c <= 45%`**, **`19c >= 20%`**, **`20c–21c >= 35%`** (combined **`19c–21c >= 55%`**, `era=unknown <= 5%`); Synth HW **`50–65%` 20c–21c modern presets** (`VARIANCE.md` §3.1).
-- **Hard Layout Quota:** **`T4 >= 12%`** (4+ staff chamber/SQ with system `2..N` omitted clefs/keys, dense 2-staff piano).
+- **Hard Layout Quota (`VARIANCE.md` v3):** **`T3_keyboard` (2-staff dense piano/organ/harp) = `26–32%`** and **`T4_quartet_satb` (4-staff chamber/SQ/SATB with system `2..N` omitted clefs/keys) = `18–24%`**.
 - **Domain & Anti-Collapse Gates:** **`65/35` photo/clean** parity, 4 DPI buckets, `variance_ratio ∈ [0.85, 1.25]`, `within_page_std_ratio >= 0.85`, commercial allowlist (`0` NC/Gallica/OpenEWLD-EU leaks), `0` OOV, `0` eval overlap.
 
 ### 4.4 `hw-score-sim` R21–R28 Realism Sprint (`Plan-07`)

@@ -3,7 +3,7 @@
 Breaks single-engraver (MuseScore-only) bias by rendering the same MusicXML
 scores through independent layout/engraving engines:
 
-1. **Verovio** (Python ``verovio`` C++ toolkit + ``pymupdf`` SVG->PNG):
+1. **Verovio** (Python ``verovio`` C++ toolkit + ``resvg_py`` SVG->PNG):
    Supports 5 built-in SMuFL fonts (``Leipzig``, ``Bravura``, ``Gootville``,
    ``Petaluma``, ``Leland``) and extracts **engraver-exact** system boxes and
    per-system measure spans directly from Verovio's SVG DOM (``<g class="system">``,

@@ -56,7 +56,7 @@ Single source of truth: **`<user>/sheet-music-converter-omr`** (`repo_type="data
     └── <run_id>.json
 ```
 
-**License hygiene:** Only upload strictly permissive assets (CC0 / PD / CC-BY / MIT / BSD / Apache). NEVER upload quarantined `CC-BY-NC` (`cvc-muscima`) or unaligned incipit data (`rism-pdm-hw-intl`).
+**License hygiene:** Only upload strictly permissive assets (CC0 / PD / CC-BY / MIT / BSD / Apache). NEVER upload quarantined sources: `cvc-muscima` (`CC-BY-NC`), `debussy-omr` / BnF Gallica (non-commercial ToS — internal eval-only), unverified `openewld` (EU life+70 copyright risk), `DoReMi` (non-commercial / unverified), `rism-pdm-hw-intl` (unaligned opening-staff incipits), or `hw-sim-train-v03-clean/stage2_strips` (barline-corrupted strips).
 
 ---
 

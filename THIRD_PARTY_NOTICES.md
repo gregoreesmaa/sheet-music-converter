@@ -34,9 +34,11 @@ Each crate retains its original copyright notices and license terms as distribut
 
 ## Offline-Only Training & Data-Preparation Tools (Not Shipped in Runtime)
 
-The following external tool is used **strictly offline** during synthetic training-data generation and archival manuscript alignment (Python data-prep pipelines only) and is **never** linked into, bundled with, or required by the shipping Rust crates, WASM module, WebUI, or ONNX inference runtime:
+The following external tools are used **strictly offline** during synthetic training-data generation and archival manuscript alignment (local/offline data-prep pipelines only) and are **never** linked into, bundled with, or required by the shipping Rust crates, WASM module, WebUI, or ONNX inference runtime:
 
 - **Verovio** (RISM Digital Center) — licensed under **LGPL-3.0-or-later** (`GNU Lesser General Public License v3.0 or later`). Used offline via its standalone Python bindings to render MusicXML/MEI into SVG/PNG images for synthetic data generation and model-free GOLD bar-alignment helpers.
+- **MuseScore 4** (Muse Group) — licensed under **GPL-3.0** (`GNU General Public License v3.0`). Invoked strictly offline as an external subprocess in `data-gen/score-render` to render clean MusicXML/MSCX training pages; never linked into or required by any converter or inference binary.
+- **LilyPond** (The LilyPond Authors) — licensed under **GPL-3.0-or-later** (`GNU General Public License v3.0 or later`). Invoked strictly offline as an external subprocess in multi-engraver synthetic data-prep (`tmp-train/mvd/multi_engrave.py`) to diversify engraving styles; never linked into or required by any converter or inference binary.
 
 ---
 
