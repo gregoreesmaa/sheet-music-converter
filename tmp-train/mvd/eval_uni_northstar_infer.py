@@ -271,8 +271,8 @@ def build_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     ap.add_argument(
         "--max-sys-overrun",
         type=int,
-        default=1,
-        help="Cap emitted systems at round(sys_pred) + N (default: 1; pass -1 to disable).",
+        default=None,
+        help="Opt-in cap on emitted systems at round(sys_pred) + N (default: None = disabled; pass >=0 to enable or -1 to disable).",
     )
     ap.add_argument("--max-staves-per-measure", type=int, default=None)
     ap.add_argument(

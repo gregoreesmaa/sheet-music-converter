@@ -179,11 +179,15 @@ def test_build_ns_flags_summary_marks_rest_bar_excess_unreferenced():
     assert summ["rest_bar_excess_unreferenced"] is True
 
 
-def test_build_args_max_sys_overrun_default_one_and_disable_via_neg_one():
+def test_build_args_max_sys_overrun_default_disabled_and_opt_in():
     base = ["--ckpt", "m.pt", "--manifest", "man.json", "--pred-dir", "out"]
     args_def = nsi.build_args(base)
-    assert args_def.max_sys_overrun == 1
-    assert nsi.resolve_max_sys_overrun(args_def.max_sys_overrun) == 1
+    assert args_def.max_sys_overrun is None
+    assert nsi.resolve_max_sys_overrun(args_def.max_sys_overrun) is None
+
+    args_en = nsi.build_args(base + ["--max-sys-overrun", "1"])
+    assert args_en.max_sys_overrun == 1
+    assert nsi.resolve_max_sys_overrun(args_en.max_sys_overrun) == 1
 
     args_dis = nsi.build_args(base + ["--max-sys-overrun", "-1"])
     assert args_dis.max_sys_overrun == -1

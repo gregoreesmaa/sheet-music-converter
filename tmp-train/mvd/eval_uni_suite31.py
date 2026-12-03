@@ -833,15 +833,29 @@ def _estimate_visual_sys_count(images: torch.Tensor) -> List[float]:
     B = int(images.shape[0])
     out: List[float] = []
     img_f = images.detach().float()
-    if img_f.numel() > 0 and float(img_f.max().item()) > 1.5:
-        img_f = img_f / 255.0
+    if img_f.numel() > 0:
+        min_v = float(img_f.min().item())
+        max_v = float(img_f.max().item())
+        if min_v < -0.05 and max_v <= 4.0:
+            # Un-normalize ImageNet-normalized tensors ((x - mean) / std) back to [0, 1]
+            if img_f.shape[1] == 3:
+                mean = torch.tensor([0.485, 0.456, 0.406], device=img_f.device, dtype=img_f.dtype).view(1, 3, 1, 1)
+                std = torch.tensor([0.229, 0.224, 0.225], device=img_f.device, dtype=img_f.dtype).view(1, 3, 1, 1)
+                img_f = img_f * std + mean
+            else:
+                img_f = img_f * 0.226 + 0.449
+        elif max_v > 1.5:
+            img_f = img_f / 255.0
     # Convert (B, C, H, W) -> luma (B, H, W) in [0, 1]
     luma = img_f.mean(dim=1).clamp(0.0, 1.0)
     H = int(luma.shape[1])
     min_band_h = max(3, int(round(H * 0.015)))
     min_gap_h = max(2, int(round(H * 0.010)))
     for b in range(B):
-        row_ink = (1.0 - luma[b]).mean(dim=-1)  # (H,)
+        # Background-relative ink density so sepia/archival/photo pages don't merge into 1 band
+        row_luma = luma[b].mean(dim=-1)  # (H,)
+        bg_luma = float(torch.quantile(row_luma, 0.90).item()) if H > 0 else 1.0
+        row_ink = (bg_luma - row_luma).clamp(min=0.0)
         peak = float(row_ink.max().item()) if H > 0 else 0.0
         if peak < 0.02:
             out.append(0.0)
