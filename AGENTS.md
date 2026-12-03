@@ -13,7 +13,7 @@ Everything is Rust, split into small single-purpose crates.
 | `data-gen/hand-ink` | Clean render PNG → handwritten-ink-variant PNG + per-file JSON params. Deterministic Rust port of `tmp-train/hw-synth/v3` level `v3_high` (seeded smooth wobble ≤5 px, ink jitter, paper grain; topology-preserving, labels still apply). SplitMix64 per-file streams, tmp+rename, `--resume`. Sits between `render` and `vary` (`render → hand-ink → vary → degrade → pack`); run the binary directly, the orchestrator does not sequence it. |
 | `data-gen/dataset-pack` | Validate image↔notation pairs by stem, train/val/test split, SHA-256 manifest, DVC-friendly layout. |
 | `data-gen/score-corpus` | Real training source: 4 OpenScore Lieder `.mscx` (voice + piano, provenance in `README-source.txt`), `renders/` (MuseScore PNGs + `.musicxml` + JSON), `renders-fonts/` (corpus × 6 engraving fonts), `degraded10/` (10 phone-photo JPEGs + params JSON). Not fixtures — regenerable. |
-| `data-gen/pipeline-orchestrator` | Drives `render → vary → degrade → pack` from one TOML config. **Std-only, zero-dep** (builds offline on render farms). Stage bodies are deterministic placeholders behind the `(seed, stage, key)` contract — see below. |
+| `data-gen/pipeline-orchestrator` | Drives `render → vary → degrade → pack` from one TOML config. Config/RNG/hashing/CLI are std-only, with a single permissive `image 0.25` (`jpeg` feature) dependency for JPEG output. Stage bodies are deterministic placeholders behind the `(seed, stage, key)` contract — see below. |
 | `converter/ingest-cleanup` | Photo → deskewed binary image. EXIF normalize, then quality gates: Laplacian-variance blur reject, glare-fraction reject. |
 | `converter/layout-staff` | Cleaned image → staff systems JSON + staff-probability map (classical fallback; neural hook). |
 | `converter/symbol-detect` | Crops + staff map → glyph boxes/labels JSON. `GlyphDetector` trait: `classical` blob stub default, `OnnxDetectorHook` for learned models. |
@@ -62,7 +62,7 @@ resolves to the WSL stub and fails. Each crate also runs standalone —
   `2` fail-after trip. Orchestrator configs: paths resolve relative to the
   config file. `test-musicxml.toml`-style throwaway configs live next to
   `config.example.toml` — don't commit secrets in them (there are none).
-- **Deps:** orchestrators stay std-only. Stage crates may use crates.io
+- **Deps:** `converter/pipeline-orchestrator` stays std-only; `data-gen/pipeline-orchestrator` keeps config/RNG/hashing/CLI std-only with `image 0.25` (`jpeg`) for JPEG output. Stage crates may use crates.io
   (`image 0.25` with `png`+`jpeg`, `clap 4` derive, `zip 2` for `.mscz`,
   `kamadak-exif`, `rand`/`rand_chacha`, `serde`, `sha2`, `walkdir`).
 - **Licenses:** keep the stack permissive (MIT/BSD/Apache). No AGPL/GPL
@@ -89,8 +89,9 @@ resolves to the WSL stub and fails. Each crate also runs standalone —
   plus the numerical/gradient Parity Gate before launching.
 - **Training data variance & 19c–21c era coverage (MANDATORY):** Every new
   training dataset, synthetic-HW batch, real-HW harvest, or printed re-render
-  MUST satisfy [`VARIANCE.md`](VARIANCE.md) (18c–21c era balance with strong
-  19c–21c coverage `>= 35%` real / `>= 50%` synth HW, 4 DPI buckets, `65/35`
+  MUST satisfy [`VARIANCE.md`](VARIANCE.md) (18c–21c era balance: real HW
+  `<=18c <= 45%`, `19c >= 20%`, `20c–21c >= 35%` [combined `19c–21c >= 55%`,
+  `era=unknown <= 5%`] / synth HW `50–65%` 20c–21c modern presets, 4 DPI buckets, `65/35`
   photo/clean parity, anti-variance-collapse gates `variance_ratio ∈ [0.85, 1.25]`
   & `within_page_std_ratio >= 0.85`, layout/font/musical/Layer-3/`neg_control`
   quotas, commercial allowlist, and per-row surgical provenance) before
@@ -240,21 +241,18 @@ resolves to the WSL stub and fails. Each crate also runs standalone —
     (unbuffered stdout), keep VRAM `< 14 GB` (Windows WDDM silently swaps to
     system RAM instead of throwing OOM), and use PowerShell `;` (never `&&`).
 - **Active external `D:\tmp` data & checkpoint map (outside git — never delete):**
-  - Current Iter 15 64k EMA warm-start checkpoint: `D:\tmp\iter15-milestones\step_064000_ema.pt`
-    (`0.9398` PR clean / `0.9369` PR photo, `0.209` HW clean / `0.224` HW photo, `0.7125 / 0.7150` all45 Strict Note F1; NorthStar v0.2 `31.35`, HWM `21.46`; Iter 14 `v2a` same-pack reference `35.75` / HWM `24.46`, HW `0.265 / 0.245`).
-  - Active Iter 16a run: `iter16a_s2` (Colab A100 `iter16a-s2-a100`, HF `checkpoints/iter16a_s2/`, local staging `D:\tmp\iter16a_s2`) + `iter16a_kdhw` A/B arm (`--kd-hw-scale 0.5`, local RTX 4080 SUPER, `D:\tmp\iter16a_kdhw`); tracked in `experiments/2026-11-30T18-10-iter16a-ordering-remix-24k/`.
-  - `suite31_hw` OOD reports: `D:\tmp\uni-omr-suite31-ood\`.
-  - Clean Iter 16 full-page manifest: `D:\tmp\uni_fullpage_iter16.jsonl`
-    (`55,261` rows; `1,130` poisoned/double-degraded real-HW rows purged, `bekern_canon` canonicalized, `0` OOV, `0` eval overlap).
+  - Current WebUI / NorthStar champion (`EXP-L1 400`, promoted `50b2276`, `experiments/2026-12-02T23-05-exp-l1-grpo-rlvr-hw/OUTCOME.md`): NorthStar v0.2 `NS = NS_nc = 54.86`, `HWM 37.24`, `CFR_HWM 25.00%`, `4/4` NC PASS (`NMHR 0.0%`), `suite31_hw` `PR 0.9537/0.9538`, `HW14 0.3903/0.3392`, `HW11_valid 0.4724/0.4087` (`EXP-L1 800` `suite31_hw` HW champion: `HW11_valid 0.5019/0.4235`, `NS_nc 51.36`).
+  - Active Flagship Stage 2 (`iter19_s2`, Colab Slot 1 `iter19-slot1`, `experiments/2026-12-02T14-00-iter19-bekern-full-s1-s2/`): first unfrozen `bekern-full` + Layer-3 text run; `step_002000_ema.pt` verified at `PR 0.9795/0.9526`, `HW11_valid 0.4653/0.3999`, `NS = NS_nc = 51.98`, `CDR 91.29`, `RWP 90.88`, `S_expr_text 0.2566`, `median_wFPP 25.00`, `4/4` NC PASS.
+  - Active RLVR run (`EXP-L2`, Colab Slot 2, `10ffdf4`): `bekern-full` GRPO/RLVR warm-started from `iter19_s2 2k` EMA.
+  - `suite31_hw` OOD reports: `D:\tmp\uni-omr-suite31-ood\`; NorthStar v0.2 reports: `D:\tmp\northstar-eval-runs-v0.2\`.
+  - Active `iter19` unified full-page manifest (`49,647` rows, `9ccb69b`, `0` OOV, `0` eval overlap; archived `D:\tmp\uni_fullpage_iter16.jsonl`).
   - Clean HW strips: `D:\tmp\real-hw-strips-iter7\` (`6,213` strips,
     `35.3%` real HW, `0` barline corruption, `0` `mozart-k458`).
-  - Real HW sources: `D:\tmp\debussy-omr\train_pages\` (`84` uncomposed
-    archival full pages), `D:\tmp\real-hw-train-debussy` (`440` strips),
-    `D:\tmp\real-hw-train` (`36` Mozart SQ strips; exclude `hw-mozart-k458`),
+  - Real HW sources: `D:\tmp\real-hw-train` (`36` Mozart SQ strips; exclude `hw-mozart-k458`),
     `D:\tmp\unlabeled-10k-real\rism_hw` (`5,707` unlabeled RISM pages).
   - **QUARANTINED (DO NOT USE FOR FULL-PAGE / COMMERCIAL TRAINING):**
-    `D:\tmp\corpus10x-NC\cvc-muscima` (`CC-BY-NC`), `D:\tmp\debussy-omr`
-    (BnF Gallica non-commercial ToS — internal eval-only unless replaced or
+    `D:\tmp\corpus10x-NC\cvc-muscima` (`CC-BY-NC`), `D:\tmp\debussy-omr` and
+    `D:\tmp\real-hw-train-debussy` (BnF Gallica non-commercial ToS — internal eval-only unless replaced or
     licensed), `openewld` (EU life+70 territorial copyright risk — exclude
     from commercial-clean builds unless composer & lyricist death <= 1950),
     `D:\tmp\rism-pdm-hw-intl` (opening-staff incipits only, NOT full-page

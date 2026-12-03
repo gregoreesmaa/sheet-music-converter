@@ -7,7 +7,7 @@ description: Mandatory pipeline for matching real historical handwritten manuscr
 
 Real historical handwritten manuscripts are our highest-leverage training data for closing the `suite31_hw` / `OMR-NorthStar` HWM gap — **but** unverified or unsliced matches poison OMR training (e.g., multi-page labels paired with single pages, 1-staff partbooks paired with 4-staff scores, title pages, or transposed/re-arranged editions).
 
-**Standing Rule:** Whenever GOLD matches are detected (via RISM PAE opening incipits, fingerprint retrieval, or targeted Digital→RISM IIIF API lookups), they **MUST** pass every gate of this promotion pipeline **and** satisfy [`VARIANCE.md`](../../../VARIANCE.md) (§7) before being merged into any training manifest.
+**Standing Rule:** Whenever GOLD matches are detected (via RISM PAE opening incipits, fingerprint retrieval, or targeted Digital→RISM IIIF API lookups), they **MUST** pass every gate of this promotion pipeline **and** satisfy [`VARIANCE.md`](../../../VARIANCE.md) (v3: §3.1, §4.2, §5–§6) before being merged into any training manifest.
 
 ---
 
@@ -23,8 +23,8 @@ Real historical handwritten manuscripts are our highest-leverage training data f
    - **Alignment & rarity thresholds:** `n_notes >= 8`, `interval_f1 >= 0.85`, `rhythm_f1 >= 0.75`, and IDF-weighted `vote_score >= 3.0`.
    - **Attractor guard (for OMR-decoded queries):** Exclude synthetic prefixes at retrieval, reject duplicate normalized decode hashes (`> 1` distinct image), and reject attractor works (`> 2` distinct query images hitting the same `work_id`).
    - **Keep SILVER out:** Empirical eyeball audits showed ~67% of SILVER (transposed/time-mismatched) hits are false positives; do **not** promote SILVER matches in bulk.
-3. **Variance-Guided Candidate Ranking & Diversity Caps (`VARIANCE.md` §7):**
-   - **19c–21c Era Targeting:** Actively boost 19c Romantic and 20c–21c PD/CC0/CC-BY manuscripts in candidate ranking and IIIF query queues to meet the `>= 35%` 19c–21c real-HW floor and prevent `<=18c` Baroque over-concentration.
+3. **Variance-Guided Candidate Ranking & Diversity Caps (`VARIANCE.md` §3.1, §5.1):**
+   - **19c–21c Era Targeting (`VARIANCE.md` §3.1):** Actively boost 19c Romantic and 20c–21c PD/CC0/CC-BY manuscripts in candidate ranking and IIIF query queues to satisfy the real-HW era floors/caps (`<=18c <= 45%`, `19c >= 20%`, `20c–21c >= 35%`, combined `19c–21c >= 55%`, `era=unknown <= 5%`) and prevent `<=18c` Baroque over-concentration.
    - **Instrumentation, Style & Purpose Stratification:** Prioritize underrepresented `T4` string quartets/SATB, `T5` vocal+piano/choral/orchestral, and `T3` dense piano alongside band/orchestral, jazz/lead-sheet, folk/liturgical, and pedagogical manuscripts.
    - **Hard Concentration Caps:** Enforce **per-composer `<= 15%`** and **per-work `<= 5%`** in candidate selection and multi-canvas expansion so no single composer or multi-movement manuscript dominates a GOLD wave.
 
@@ -47,13 +47,13 @@ Every genuine opening manuscript page typically fits **fewer measures and differ
 
 1. **Inter-Staff Barline Hinting (CPU):** On each detected physical system `s = 1..S`, scan vertical ink runs across the inter-staff gaps (with slight horizontal dilation for ±5° slant) to estimate approximate measure count `M_est(s)`.
 2. **Whole-System Verovio Render-Compare & Margin Abstention (CPU):**
-   - For each system `s`, test candidate end-bars `k ∈ [M_est(s) - 2 .. M_est(s) + 2]` by rendering `(m_start, k)` in-process with `verovio` + `resvg_py`, piecewise-linearly aligning to manuscript barlines/horizontal extent, and scoring **notehead density + stem/beam rhythm + staff-locked pitch height** against the manuscript pixels.
+   - For each system `s`, test candidate end-bars `k ∈ [M_est(s) - 2 .. M_est(s) + 2]` by rendering `(m_start, k)` via the offline-only `verovio` + `resvg_py` data-prep helper (never linked into the shipping Rust/WASM/ONNX converter runtime), piecewise-linearly aligning to manuscript barlines/horizontal extent, and scoring **notehead density + stem/beam rhythm + staff-locked pitch height** against the manuscript pixels.
    - **Abstain on ambiguity:** Require the winning end-bar `k*` to clear `k* ± 1` by a strict margin (rejecting ambiguous 1-staff or low-margin systems rather than guessing).
 3. **Exact Single-Page Label Export & Surgical Provenance:**
    - Slice the digital work's MusicXML per system via `assembly-serialize.exe bekern --v2 --measures S..E` (`bekern_version="v2a"`) or per-measure bekern/kern slice (`bekern_version="v1"`).
    - Validate `0` OOV tokens against `data.VOCAB`, `PrefixState(strict=False)` grammar sanity, and `0` eval overlap.
-   - Save normalized `1536px` JPEG Q95 pages + per-system `.txt` labels + `manifest.jsonl` (`domain="real_hw"`, `source="rism_gold_aligned_*"`), recording mandatory per-row `VARIANCE.md` §7.4 provenance: `era_bucket`, `instrumentation_tier`, `style_bucket`, `purpose_bucket`, `orientation`, `license`, `archive`, and `photo_or_clean`.
-   - **65/35 Phone-Photo Parity (`VARIANCE.md` §7.3):** Pair clean archival GOLD pages with `photo-degrade.exe --cpu --format jpeg --max-width 2480 --suffix _photo` phone-photo variants (targeting `65%` phone-photo / `35%` clean scan effective exposure) OR verify they receive online phone-photo aug (`p >= 0.60`, never `do_archival` double-degradation) during training.
+   - Save normalized `1536px` JPEG Q95 pages + per-system `.txt` labels + `manifest.jsonl` (`domain="real_hw_gold"`), recording the mandatory `VARIANCE.md` §6.2 14-Field Canonical Row Schema: `image`, `bekerns`, `layer_mask` (`15|14|0`), `domain`, `license`, `source_id`, `xml_ref`, `generator`, `capture` (`clean|photo`), `era` (`<=18c|19c|20c_21c|unknown`), `style`, `purpose`, `tier`, and `orientation` (`portrait|landscape`).
+   - **65/35 Phone-Photo Parity (`VARIANCE.md` §4.2):** Pair clean archival GOLD pages with `photo-degrade.exe --cpu --format jpeg --max-width 2480 --suffix _photo` phone-photo variants (targeting `65%` phone-photo / `35%` clean scan effective exposure) OR verify they receive online phone-photo aug (`p >= 0.60`, never `do_archival` double-degradation) during training.
 
 ---
 
@@ -62,6 +62,6 @@ Every genuine opening manuscript page typically fits **fewer measures and differ
 1. **Visual Eyeball Spot-Check:** Open a sample of promoted pages (`read_file` on `.jpg` + sliced per-system `.txt`) to verify exact measure count, system count, key/clef/time, and check for manuscript-specific shorthands (e.g., beat-repeat slashes `//` vs written-out arpeggios, `8va` vs ledger lines).
 2. **Mandatory Pre-Merge Variance Audit Gate (`audit_hw_variance.py`):**
    - Run `.\.venv\Scripts\python.exe tmp-train/mvd/audit_hw_variance.py <gold_manifest.jsonl> --out <audit.json>` before merging into any training manifest.
-   - Verify: `0` commercial-allowlist license violations, per-composer `<= 15%`, per-work `<= 5%`, `photo_or_clean` & `orientation` logged, and review the **Actionable Gap Report** (missing 19c–21c eras, `T4`/`T5`/`T3` tiers, styles/purposes) to steer the next GOLD & real-HW harvest wave.
+   - Verify: `0` commercial-allowlist license violations (`VARIANCE.md` §6.1), per-composer `<= 15%`, per-work `<= 5%`, and all 14 `VARIANCE.md` §6.2 canonical fields (incl. `capture`, `era`, `tier`, `orientation`) logged, and review the **Actionable Gap Report** (missing 19c–21c eras, `T4`/`T5`/`T3` tiers, styles/purposes) to steer the next GOLD & real-HW harvest wave.
 3. **Promote into Training Manifest:** Only after Stages 1–4 pass, merge `D:\tmp\rism-gold-aligned-*\manifest.jsonl` into the active full-page training manifest and re-verify `0` eval overlap.
 4. **Multi-Canvas Expansion (Variance-Capped Follow-Up):** For verified GOLD `work_id`s, fetch remaining IIIF canvases (`total_canvases`) and run Stages 2–4 locked to that known `work_id` to multiply clean real-HW pages by 5–10× — **subject to the `<= 5%` per-work and `<= 15%` per-composer batch caps**.

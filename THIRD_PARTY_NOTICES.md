@@ -32,6 +32,14 @@ Each crate retains its original copyright notices and license terms as distribut
 
 ---
 
+## Offline-Only Training & Data-Preparation Tools (Not Shipped in Runtime)
+
+The following external tool is used **strictly offline** during synthetic training-data generation and archival manuscript alignment (Python data-prep pipelines only) and is **never** linked into, bundled with, or required by the shipping Rust crates, WASM module, WebUI, or ONNX inference runtime:
+
+- **Verovio** (RISM Digital Center) — licensed under **LGPL-3.0-or-later** (`GNU Lesser General Public License v3.0 or later`). Used offline via its standalone Python bindings to render MusicXML/MEI into SVG/PNG images for synthetic data generation and model-free GOLD bar-alignment helpers.
+
+---
+
 ## Training & Benchmark Data Attributions
 
 ### CC-BY-4.0 (Attribution Required)

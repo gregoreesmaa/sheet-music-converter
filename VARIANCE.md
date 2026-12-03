@@ -24,7 +24,7 @@
 
 **Overall `iter20+` Domain Mix (midpoints = `100.0%`):** `synth_hw` **34–39%** · `real_hw_stitched` **18–22%** · `real_hw_archival + GOLD` **12–16%** · `real_hw_pseudo` **10–14%** (`[P0] <= 15%` cap) · `printed + pre_engraved` **13–17.5%** · `neg_control` **2.0–3.5%** (`[P0] <= 4.0%` cap).
 
-### 1.2 Notation Breadth (`bekern-full` `746`-vocab + `mscz-rs@8743e68`)
+### 1.2 Notation Breadth (`bekern-full` `747`-vocab + `mscz-rs@c980f2a` & `bekern_full.py@c9cbe4d`)
 
 | Category (`[P1]` Native Today) | Floor / Cap | Required Constructs |
 |---|---|---|
@@ -42,7 +42,7 @@
 
 ### 1.3 Instrument Labels, Transposition vs. Concert-Pitch & Doubling (`[P1]`, `iter20+`)
 - **Model-learned concert pitch:** No post-hoc transposition overrides. Train **70/30**: **transposed** conductor scores (differing part keys → `<transpose> <dia> <chr>`, incl. Piccolo `+12`, Tenor `-14`, Bari `-21`, Contrabass/Guitar `-12`, Glockenspiel `+24`) vs. **concert-pitch** (shared part keys, ±`"Concert Pitch"`/`"Score in C"`/`"Klingend"` → octave-only shifts).
-- **Single-part edge headers & doubling:** Include 1-part sheets with page-1 top/edge instrument headers + `<transpose>` GT, and `>=2–3%` mid-piece doubling (`"To Flute"`, `"Take Clarinet in Bb"`, `"Mut. in Cor Anglais"`) paired with `<inst-change>` + updated `<transpose>`. *(Native: `<transpose>` `-24..24`, `<inst-change>`; pre-`iter20`: `<part_name>` `746→747` + mid-bar `<transpose>` emit.)*
+- **Single-part edge headers & doubling:** Include 1-part sheets with page-1 top/edge instrument headers + `<transpose>` GT, and `>=2–3%` mid-piece doubling (`"To Flute"`, `"Take Clarinet in Bb"`, `"Mut. in Cor Anglais"`) paired with `<inst-change>` + updated `<transpose>`. *(Native in `747`-vocab: `<transpose>` `-24..24`, `<inst-change>`, `<part_name>`, and mid-bar `<transpose>` emit — landed in `mscz-rs@c980f2a` & `bekern_full.py@c9cbe4d`.)*
 
 ### 1.4 Layer-3 Text Tags, Multilingual UTF-8 & Negative Controls
 - **`[P0]` Printed `<harm>` hygiene:** `harmony_page_rate ∈ [0.06, 0.10]` across all 3 live renderers + 1-staff & PVG; `0%` `<harm>` regex leaks (`^[A-G][#b]?...`).

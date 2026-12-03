@@ -81,9 +81,9 @@ Must record:
    ```powershell
    git add experiments/YYYY-MM-DDTHH-MM-<slug>/
    git -c user.name="Gregor Eesmaa" -c user.email="6941817+gregoreesmaa@users.noreply.github.com" commit -m "exp(<slug>): add experiment README and PLAN"
-   git push origin HEAD:main
+   git push origin master
    ```
-   *(If the remote branch is `master` or `main`, push cleanly so every launched experiment maps to a pushed commit SHA!)*
+   *(Standard branch for `sheet-music-converter` is `origin master`; use `origin main` for companion repos so every launched experiment maps to a pushed commit SHA!)*
 3. **Launch & Record Query IDs:** Launch the run with `--save-every-minutes 5.0`. If cloud launch returns a new `app_id` / kernel URL, immediately record it in `PLAN.md` (and commit/push).
 4. **Mandatory Early Health Check-In (3–5 min after launch):** Within **3–5 minutes** of launching ANY local or cloud experiment, inspect live logs & GPU state (`modal app logs <app_id>`, `kaggle kernels status <slug>`, or `manage_task status` + `nvidia-smi`) to verify:
    - Zero startup/auth/import/OOM crashes or silent hangs.

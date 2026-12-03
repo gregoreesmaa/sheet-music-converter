@@ -18,7 +18,7 @@ description: >-
 ## Mandatory 7-Step Completion Checklist
 
 ### 1. Pull & Verify All Artifacts
-- **Cloud runs:** Download `evals/<exp_id>.json` and `runs/<exp_id>.json` from `gregoreesmaa/sheet-music-converter-omr` via `huggingface_hub.hf_hub_download(...)`. Verify the remote VM/container is stopped (`colab sessions` / `modal app list`) so zero idle credits or compute units are burned.
+- **Cloud runs:** Download `evals/<exp_id>.json` and `runs/<exp_id>.json` from `gregoreesmaa/sheet-music-converter-omr` via `huggingface_hub.hf_hub_download(...)`. Verify the remote VM/container is stopped (`colab ls` / `modal app list`) so zero idle credits or compute units are burned.
 - **Local runs:** Verify final checkpoint (`uni_omr_best.pt` / `uni_omr_ema_latest.pt`) and run the full 45-piece `suite31_hw` OOD benchmark (`suite31_hw_manifest.json` + `suite31_hw_clean_gt_manifest.json`) via `learn-from-suite31` if not already scored.
 
 ### 2. Mandatory Post-Result Scrutiny (`## Scrutiny & Anomaly Check`)
@@ -43,7 +43,7 @@ If any new cloud, hardware, PyTorch, or tooling quirk was discovered, **immediat
 
 | Verdict | Mandatory Immediate Action |
 |---|---|
-| **`PROMOTE`** | **MANDATORY IMMEDIATE IMPLEMENTATION — NEVER leave a `PROMOTE` sitting in `OUTCOME.md`!** Immediately implement and wire the winning flag, architecture, loss, data source, or inference upgrade into the **next main model iteration** (`train_uni_v2.py` / `uni_omr_v2.py` / `eval_uni_suite31.py` / companion repo AND `experiments/.../launch_iter{N+1}.ps1`), add & run CPU unit tests (`CUDA_VISIBLE_DEVICES=""`), update `todo.md` + `progress.md`, and commit & push cleanly to `origin main`. |
+| **`PROMOTE`** | **MANDATORY IMMEDIATE IMPLEMENTATION — NEVER leave a `PROMOTE` sitting in `OUTCOME.md`!** Immediately implement and wire the winning flag, architecture, loss, data source, or inference upgrade into the **next main model iteration** (`train_uni_v2.py` / `uni_omr_v2.py` / `eval_uni_suite31.py` / companion repo AND `experiments/.../launch_iter{N+1}.ps1`), add & run CPU unit tests (`CUDA_VISIBLE_DEVICES=""`), update `todo.md` + `progress.md`, and commit & push cleanly to `origin master` (and `origin main` for companion repos). |
 | **`ITERATE`** | **ALWAYS immediately formulate, implement, and queue a follow-up experiment** (`experiments/YYYY-MM-DDTHH-MM-<slug>/{README.md, PLAN.md, run_*.py}`) directly targeting the diagnosed bottleneck/asymmetry, register it in the DAG queue (`experiments/overnight_queue/queue.json` with `depends_on: ["<this_exp_id>"]`), and link the successor ID inside this experiment's `OUTCOME.md`. **NEVER leave an `ITERATE` verdict dangling without a queued successor!** |
 | **`DISCARD`** | Document the exact root cause and falsified hypothesis in `OUTCOME.md` + `todo.md` so no future agent wastes compute repeating it. |
 

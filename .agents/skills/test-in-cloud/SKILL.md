@@ -22,8 +22,8 @@ description: >-
    - Never bundle 3 unrelated changes into one cloud ablation — if it regresses or wins, you must know why.
 
 2. **Budget & Duration Discipline:**
-   - **Proxy ablations:** `2k–4k` steps (~15–30 min on Modal L4/A10G). Use these to kill bad ideas cheaply before committing overnight compute.
-   - **Full runs:** `8k–36k` steps (Local 4080 SUPER overnight, Kaggle 2×T4 background, or Modal A100/H100 sprint).
+   - **Proxy ablations:** `2k–4k` steps (~15–30 min on Colab `L4`/`A100`, or Modal `L4`/`A10G` burst standby if explicitly needed). Use these to kill bad ideas cheaply before committing overnight compute.
+   - **Full runs:** `8k–36k` steps (Colab `H100 > A100 > Local RTX 4080 SUPER` fallback race; Kaggle `2× T4` FP16 for background decoding/eval/data prep).
    - Always pass `--save-every-minutes 5.0` locally and sync rolling checkpoints to Hugging Face every 15–30 min (and on clean exit / SIGTERM) so spot preemptions or timeouts lose `<= 5–15 min` of GPU work.
 
 3. **Mandatory `suite31_hw` Eval Gate:**
@@ -37,7 +37,7 @@ description: >-
    - **Strictly permissive data only** (CC0 / Public Domain / CC-BY / MIT / BSD / Apache). NEVER upload or train on `CC-BY-NC` (e.g., quarantined `cvc-muscima`) or unaligned incipit sets (`rism-pdm-hw-intl`).
 
 5. **Living Skill Amendment Rule (MANDATORY):**
-   - Whenever **ANY** agent discovers a new platform quirk, CLI flag change, quota ceiling, GPU dtype gotcha, rate limit, or failure mode on Modal, Kaggle, or Hugging Face, **IMMEDIATELY amend that provider's `SKILL.md`** under `## Empirical Learnings & Gotchas` before moving on.
+   - Whenever **ANY** agent discovers a new platform quirk, CLI flag change, quota ceiling, GPU dtype gotcha, rate limit, or failure mode on Colab, Modal, Kaggle, or Hugging Face, **IMMEDIATELY amend that provider's `SKILL.md`** under `## Empirical Learnings & Gotchas` before moving on.
    - Do not leave hard-won cloud debugging lessons buried in chat logs.
 
 ---
@@ -48,8 +48,11 @@ All compute providers pull identical sharded datasets/manifests from and push ch
 
 | Provider | Free / Cost | Hardware & Precision | Best Workload | Avoid For |
 |---|---|---|---|---|
-| **Google Colab** (`cloud-colab`) | `~2,426 CU` Pro+ pool (`~2.33 CU/hr` on `L4`, `~11–13` on `A100`, `~15–18` on `H100`) | `H100` (80 GB) / `A100` (40 GB) / `L4` (24 GB) — **BF16 native**, `torch 2.14.1+cu130` pre-installed | Flagship Iter training (`H100 > A100 > Local` fallback race), overnight DAG runner (`run_queue_colab.py --max-parallel 2`), `15–60 min` BF16 ablations, fast Rust+ONNX builds | Leaving named sessions idle (ALWAYS `colab stop -s <name>` in `finally`); large `colab upload` of `.pt` files; `--channels-last` |
-| **Modal** (`cloud-modal`) | `$30/mo` free credit *(DO NOT USE for flagship Iter training)* | `L4` (24 GB), `A10G` (24 GB), `A100` (40/80 GB), `H100` (80 GB) — **BF16 native** | Legacy / opt-in only when explicitly requested by user | Flagship Iter training (use Colab `H100 > A100 > Local` instead); burning `$30/mo` on jobs that fit on Colab/Kaggle/Local |
+| **Google Colab** (`cloud-colab`) | `~2,426 CU` Pro+ pool (`~2.33 CU/hr` on `L4`, `~11–13` on `A100`, `~15–18` on `H100`) | `H100` (80 GB) / `A100` (40 GB) / `L4` (24 GB) — **BF16 native**, `torch 2.14.1+cu130` pre-installed | Flagship Iter training (`H100 > A100 > Local` fallback race), RLVR (`EXP-L1`/`EXP-L2`), overnight DAG runner (`run_queue_colab.py --max-parallel 2`), `15–60 min` BF16 ablations, fast Rust+ONNX builds | Leaving named sessions idle (ALWAYS `colab stop -s <name>` in `finally`); large `colab upload` of `.pt` files; `--channels-last` |
+| **Modal** (`cloud-modal`) | `$30/mo` free credit *(burst standby / opt-in only; DO NOT USE for flagship Iter training)* | `L4` (24 GB), `A10G` (24 GB), `A100` (40/80 GB), `H100` (80 GB) — **BF16 native** | Burst spillover when Colab hits the `CU < 300` guard or suffers `>45 min` preemption, or when explicitly requested by user | Flagship Iter training (use Colab `H100 > A100 > Local` instead); burning `$30/mo` on jobs that fit on Colab/Kaggle/Local |
+| **Kaggle** (`cloud-kaggle`) | `30 hrs/wk` free (`2× T4`, refreshes weekly; cap at `28h/30h`) | `2× T4` (14.56 GiB × 2, Turing SM 7.5) — **FP16/FP32 ONLY (NO native BF16!)**, HF auth via private dataset `gregoreesmaa/omr-hf-auth` | Cooperative parallel DAG worker (`run_queue_kaggle.py --max-parallel 2`, tail-first) for T4/FP16-safe eval, decoding, TTA, pseudo-label waves & CPU data prep (`0` GPU burn) | Anything requiring `--bf16` or >20 GB `/kaggle/working` disk (unpack to `/tmp`) |
+| **Local RTX 4080 SUPER** | `~$0.05/hr` electricity | `1× 4080 SUPER` (16 GB, Ada SM 8.9) — **BF16 native** (`--no-cudnn`, NCHW, `VRAM <= 13.8 GB`) | Immediate local start during Colab fallback race, short local ablations, and fast interactive `suite31_hw` + NorthStar v0.2 OOD evals | Parallel 4-way hyperparameter sweeps |
+| **Hugging Face Hub** (`cloud-huggingface`) | `$0` private dataset storage & bandwidth (`100 GB` cap) | Private Dataset Repo (`datasets/`, `manifests/`, `checkpoints/`, `evals/`, `code/`, `runs/`) | Single source of truth for sharded data, code bundles, rolling checkpoints, and `suite31_hw` eval JSONs | Uploading 50k tiny raw PNGs (always tar/zip into 1–2 GB shards) or per-step commits |
 
 ---
 
@@ -68,15 +71,12 @@ All flagship Iter training runs (e.g. `Iter 15`, `Iter 16`, `Iter 17+`) **MUST**
    - If `H100` provisions within the 10-minute window: trigger a clean `A100` flush to HF `latest/`, stop the `A100` session, and seamlessly resume on `H100` from HF `latest/`.
    - If `H100` does not provision within 10 minutes: stop polling `H100` and let `A100` run uninterrupted (re-racing `H100 + A100` on any subsequent auto-resume segment).
 4. **Respect the 2-session Colab cap:**
-   - Check `colab sessions` before racing. If the overnight DAG queue holds 1 slot, the flagship Iter race uses the 2nd slot (stopping any losing session immediately). If 2 Colab slots are already full, stay on Local RTX 4080 SUPER and retry on backoff until a slot frees.
+   - Check `colab ls` before racing. If the overnight DAG queue holds 1 slot, the flagship Iter race uses the 2nd slot (stopping any losing session immediately). If 2 Colab slots are already full, stay on Local RTX 4080 SUPER and retry on backoff until a slot frees.
 5. **Mandatory Colab & HF hygiene:**
    - **NO Modal** for flagship Iter training.
    - **NEVER use `colab upload` for large `.pt` checkpoints** — always restore from HF `checkpoints/<run_tag>/latest/` (or `--init-hf-path`).
    - **ALWAYS strip `--channels-last`** on Colab `A100`/`H100` (causes fused-Adam resume crash on Colab; enforced by `iter_recipe.py`).
    - **ALWAYS run `hf_prune.py --apply --loop`** (`--prune-loop` in `run_colab_iter.py`) so overwritten rolling `latest/` LFS versions never push the private HF repo toward its 100 GB storage cap.
-| **Kaggle** (`cloud-kaggle`) | `30 hrs/wk` free (`2× T4`, refreshes weekly) | `2× T4` (14.56 GiB × 2, Turing SM 7.5) — **FP16/FP32 ONLY (NO native BF16!)**, HF auth via private dataset `gregoreesmaa/omr-hf-auth` | Cooperative parallel DAG worker (`run_queue_kaggle.py --max-parallel 2`, tail-first) for T4/FP16-safe eval, decoding, TTA, RLVR/pseudo-label sweeps & data prep | Anything requiring `--bf16` or >20 GB `/kaggle/working` disk (unpack to `/tmp`) |
-| **Local RTX 4080 SUPER** | `~$0.05/hr` electricity | `1× 4080 SUPER` (16 GB, Ada SM 8.9) — **BF16 native** | Primary overnight production runs (`Iter 10.5`, `Iter 11`, `Iter 12`) and fast interactive `suite31_hw` OOD evals | Parallel 4-way hyperparameter sweeps |
-| **Hugging Face Hub** (`cloud-huggingface`) | `$0` private dataset storage & bandwidth | Private Dataset Repo (`datasets/`, `manifests/`, `checkpoints/`, `evals/`, `code/`, `runs/`) | Single source of truth for sharded data, code bundles, rolling checkpoints, and `suite31_hw` eval JSONs | Uploading 50k tiny raw PNGs (always tar/zip into 1–2 GB shards) or per-step commits |
 
 ---
 
@@ -120,15 +120,15 @@ To guarantee that **no two providers duplicate the same trial** and that **preem
 
 ### Round-Robin Scheduling Rules
 
-1. **Before dispatching**, pull `runs/*.json` from HF to check active trials and remaining budgets (Modal `$30/mo`, Kaggle `30 hrs/wk`, Local GPU busy/idle).
+1. **Before dispatching**, pull `runs/*.json` from HF and check `colab ls` / `colab usage` to verify active trials and remaining budgets (Colab CU pool, Kaggle `30 hrs/wk`, Local GPU busy/idle, Modal `$30/mo` burst standby).
 2. **Assign by fit & availability:**
-   - Need BF16 + fast parallel feedback (`<= 45 min`) → **Modal** (`L4` / `A10G`, up to 3–5 concurrent).
-   - Need multi-hour background throughput and model runs cleanly in `--fp16` → **Kaggle** (`2× T4`).
-   - Need full overnight production run (`8k–36k` steps) or quick OOD eval → **Local 4080 SUPER**.
+   - Need BF16 flagship training, RLVR, or fast proxy feedback → **Google Colab** (`H100 > A100 > L4`, respecting the 2-session cap and `CU >= 300` guard; Modal `L4`/`A10G`/`A100` burst standby only if Colab is blocked/low-CU or explicitly requested).
+   - Need multi-hour background throughput and workload runs cleanly in `--fp16` (or CPU-only data gen) → **Kaggle** (`2× T4` up to `28h/30h` cap, or Kaggle CPU).
+   - Need immediate fallback-race start, short local ablation, or quick `suite31_hw`/NorthStar OOD eval → **Local RTX 4080 SUPER**.
 3. **Claim before start:** Write/update `runs/<run_id>.json` with `"status": "running"` and `"provider": "<provider>"` before starting training.
 4. **Preemption / Timeout Handoff:**
-   - If a Kaggle 12h kernel or Modal run stops before `target_steps`, its exit handler uploads `latest.pt` and updates `runs/<run_id>.json` (`status: "preempted"`, `current_step`, `last_ckpt`).
-   - Any other provider (e.g., Local or Modal) can resume from `last_ckpt` — **except** do not resume a BF16 optimizer state into Kaggle FP16 `GradScaler` without verifying precision compatibility.
+   - If a Colab, Kaggle 12h kernel, or Modal run stops before `target_steps`, its exit handler uploads `latest.pt` and updates `runs/<run_id>.json` (`status: "preempted"`, `current_step`, `last_ckpt`).
+   - Any other BF16-capable provider (e.g., Colab, Local, or Modal) can resume from `last_ckpt` — **except** do not resume a BF16 optimizer state into Kaggle FP16 `GradScaler` without verifying precision compatibility.
 5. **Completion & Eval:**
    - Once `current_step >= target_steps`, set `status: "trained"`, run `suite31_hw` (on the same GPU if time remains, or on Local 4080 SUPER), upload `evals/<run_id>_suite31_hw.json`, set `status: "evaluated"`, and invoke `learn-from-suite31`.
 
@@ -139,6 +139,6 @@ To guarantee that **no two providers duplicate the same trial** and that **preem
 1. **Code checkpoint:** Run unit tests locally, `git commit` + `git push`, record `git rev-parse HEAD`.
 2. **Data sync:** Confirm required dataset shards (`datasets/*.tar`) and manifest (`manifests/*.jsonl`) exist on HF (`cloud-huggingface`).
 3. **Register run:** Create `runs/<run_id>.json` with single-variable `hypothesis` and `commit_sha`.
-4. **Launch:** Dispatch via `cloud-modal` (`modal run --detach`) or `cloud-kaggle` (`kaggle kernels push`).
+4. **Launch:** Dispatch via `cloud-colab` (`run_colab_iter.py` / `colab run`), `cloud-kaggle` (`kaggle kernels push`), or `cloud-modal` (`modal run --detach`, burst standby / opt-in only).
 5. **Monitor & collect:** Check logs/status without tight polling; fetch `evals/<run_id>_suite31_hw.json` once done.
 6. **Learn & amend:** Run `learn-from-suite31`, update `progress.md`, and immediately log any new cloud quirks in the relevant provider `SKILL.md`.
