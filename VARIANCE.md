@@ -187,6 +187,7 @@ Every new dataset build or training manifest MUST pass **100% of these checks** 
 | 8 | **Commercial, Leakage & Provenance** | `100%` positive allowlist (`CC0`/`PDM 1.0`/`CC-BY 4.0`/`MIT`/`Apache-2.0`); `0` quarantined/NC/Gallica rows; `0` `Global EvalBlocklist` or melodic n-gram hits; `0` OOV tokens; `100%` FSA pass & `<= 3950` tokens on both heads; `100%` of new rows carry `source_score`, `source_sha256`, `page_idx_1based`, `measure_ranges`, `generator_version`, `bekern_version`, `era` (+ `style`/`purpose` where available). |
 | 9 | **GOLD & Real-HW Harvest Parity (§7)** | Every GOLD matching/slicing batch and normal real-HW harvest (IIIF crawls, Noisy-Student pseudo-label waves, `real_hw_stitched`) passes `audit_hw_variance.py`: per-composer `<= 15%`, per-work `<= 5%`, active 19c–21c era targeting (`>= 35%` 19c–21c real-HW floor), `T4`/`T5`/`T3` + style/purpose stratification, `65/35` phone-photo/clean parity (no double-degradation), and full per-row surgical provenance. |
 | 10 | **Instrument Labels, Transposition & Doubling (§8)** | Printed re-renders & synthetic-HW batches include both **transposed** and **concert-pitch** conductor scores (so the model learns concert pitch from cross-part key-signature parity), **single-part scores** with top/edge page-1 instrument headers, and **mid-piece instrument swaps (`<inst-change>` + `<transpose>`)** across brass, woodwinds, saxes, strings, percussion & octave-transposing instruments. |
+| 11 | **Non-MuseScore / Non-Verovio Pre-Engraved Coverage (§9)** | Printed training data MUST include pre-engraved scores from outside our own MuseScore/Verovio/OSMD renderers: **Dorico** (e.g., DoReMi `CC-BY-4.0`), **Sibelius / Finale / Capella** (`PD`/`CC0`/`CC-BY` editions), **LilyPond** (e.g., Mutopia `CC0`/`PD`), and **real 19c–20c commercial plate engravings** (Breitkopf, Peters, Schirmer, Dover via `PDM 1.0`/`CC0` archives) — both labelled/GOLD-aligned and pseudo-labeled, `65/35` photo/clean. |
 
 ---
 
@@ -254,5 +255,22 @@ For exported `.mscz` / `.musicxml` files to play back at the exact sounding pitc
 ### 8.3 Mid-Piece Instrument Swaps / Doubling (`<inst-change>`)
 - Woodwind/pit/big-band/orchestral parts frequently codify mid-piece instrument switches (e.g., `"To Flute"`, `"Take Clarinet in Bb"`, `"Switch to Soprano Sax"`, `"Mut. in Cor Anglais"`, `"Back to Alto Sax"`).
 - Training data MUST include explicit mid-piece doubling examples (target `>= 2–3%` of single-part & ensemble re-renders / synthetic-HW pages) pairing the printed/handwritten cue text with `<inst-change>` + updated `<transpose> <dia> <chr>` tokens, and `mscz-rs` MUST round-trip both mid-score MusicXML `<attributes><transpose>` and `.mscx` `<InstrumentChange>` / `<transposeDiatonic>` / `<transposeChromatic>` cleanly.
+
+---
+
+## 9. Non-MuseScore / Non-Verovio Pre-Engraved Commercial & Third-Party Engravers
+
+Relying solely on our own MuseScore / Verovio / OSMD renders creates an **engraver-style blind spot** when users photograph or scan scores published by **Sibelius, Finale, Dorico, Capella, LilyPond, or 19c–20c commercial metal-plate publishers** (Breitkopf & Härtel, Edition Peters, G. Schirmer, Durand, Dover, Ricordi). Each engraver has distinct glyph proportions, beam thicknesses, slur tapers, chord-symbol fonts, slash-notation styling, and spacing algorithms.
+
+### 9.1 Required Pre-Engraved Source Families (100% Commercial-Clean Allowlist)
+1. **Dorico (`CC-BY-4.0`):** Labelled Dorico-engraved corpora (e.g., **DoReMi** MusicXML + PNGs) — modern commercial engraving geometry, slurs, beams, and dense polyphony.
+2. **Sibelius & Finale (`PD` / `CC0` / `CC-BY-4.0`):** Pre-engraved Sibelius/Finale PDFs & paired MusicXML editions (e.g., verified `CC0`/`PD` CPDL choral/ensemble editions, open jazz/band charts, commercial-clean academic datasets; inspect PDF `/Producer`/`/Creator` metadata to tag `engraver_family` accurately).
+3. **LilyPond (`CC0` / `PD` / `CC-BY-4.0`):** Pre-engraved LilyPond editions (e.g., **Mutopia Project** `CC0`/`PD` PDFs + sources) — distinct classical engraving proportions and micro-spacing.
+4. **19c–20c Commercial Metal-Plate / Lithograph Engravings (`PDM 1.0` / `CC0`):** Real scanned published editions (Breitkopf, Peters, Schirmer, Boosey, Ricordi, etc. from Internet Archive, BSB, SLUB, ÖNB `PDM 1.0` — strictly excluding BnF Gallica & `CC-BY-NC`), capturing authentic punch-engraved typography, ink bleed, aging, and non-digital page layout.
+
+### 9.2 Integration & Provenance Rules
+- Every pre-engraved page MUST be tagged with `engraver_family` (`dorico`, `sibelius`, `finale`, `lilypond`, `historical_plate_19c`, `historical_plate_20c`, `other_commercial`), `domain` (`pre_engraved_labeled` or `pre_engraved_unlabeled`), `license`, `era_bucket`, and `photo_or_clean` (paired `65/35` with `photo-degrade.exe --cpu` when clean).
+- Labelled pre-engraved scores (MusicXML/MXL paired) enter SFT directly after `0`-OOV `bekern --full` verification and `Global EvalBlocklist` filtering; unlabeled pre-engraved scans enter via Noisy-Student self-training or cross-archive GOLD DP alignment (`align_gold_via_bekern.py`).
+
 
 
