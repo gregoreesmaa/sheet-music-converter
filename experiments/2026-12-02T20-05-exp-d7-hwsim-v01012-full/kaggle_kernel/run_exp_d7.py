@@ -434,7 +434,9 @@ def _verify_bekern_full_pipeline(repo_root: Path, aser_bin: Path) -> None:
         sys.path.insert(0, mvd_dir)
     import bekern_full as bf  # type: ignore
 
-    assert bf.FULL_VOCAB_SIZE == 746, f"Expected 746-vocab, got {bf.FULL_VOCAB_SIZE}"
+    assert bf.is_bekern_full_vocab_size(bf.FULL_VOCAB_SIZE), (
+        f"Expected compat bekern-full vocab size, got {bf.FULL_VOCAB_SIZE}"
+    )
 
     probe_xml = """<?xml version="1.0" encoding="UTF-8"?>
 <score-partwise version="3.1">

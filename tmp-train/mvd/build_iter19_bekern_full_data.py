@@ -45,8 +45,29 @@ import time
 import zipfile
 from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
 
-# Zero-byte C: drive cache enforcement for Hugging Face
-os.environ.setdefault("HF_HOME", "D:/tmp/rerender_full/cache/hf_home")
+def _pin_d_drive_env() -> None:
+    """Ensure Windows temp and Hugging Face caches never write to C:."""
+    if os.name != "nt":
+        return
+    defaults = {
+        "TEMP": r"D:\tmp\rerender_full\tmp",
+        "TMP": r"D:\tmp\rerender_full\tmp",
+        "HF_HOME": r"D:\tmp\rerender_full\cache\hf_home",
+        "HF_HUB_CACHE": r"D:\tmp\rerender_full\cache\hf_home\hub",
+        "HF_XET_CACHE": r"D:\tmp\rerender_full\cache\hf_home\xet",
+    }
+    for key, val in defaults.items():
+        cur = os.environ.get(key, "").strip()
+        if not cur or cur.upper().startswith("C:"):
+            os.environ[key] = val
+    for p in (defaults["TEMP"], defaults["HF_HOME"], defaults["HF_HUB_CACHE"], defaults["HF_XET_CACHE"]):
+        try:
+            os.makedirs(p, exist_ok=True)
+        except OSError:
+            pass
+
+
+_pin_d_drive_env()
 os.environ.setdefault("HF_TOKEN_PATH", "C:/Users/grego/.cache/huggingface/token")
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent.parent
