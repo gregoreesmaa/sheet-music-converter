@@ -954,3 +954,141 @@ def test_runtime_require_bekern_full_gt_and_l3_poison_auto_clamp(tmp_path: Path,
     assert "[WARN]" in out_guard and "auto-clamped" in out_guard
 
 
+# ---------------------------------------------------------------------------
+# (f) text_mode_gate pos_weight=32.0 BCE & --mode-gate-thresh eval override
+# ---------------------------------------------------------------------------
+
+
+def test_text_mode_gate_bce_uses_pos_weight_32_for_positive_gradient():
+    import torch
+    import bekern_full as bf
+    import uni_omr_v2
+
+    cfg_pos = uni_omr_v2.UniOMRv2Config(
+        d_model=64,
+        n_heads=4,
+        n_kv_heads=2,
+        n_axial_layers=1,
+        n_global_layers=1,
+        n_dec_layers=1,
+        backbone_channels=(16, 32, 48, 64),
+        backbone_blocks=(1, 1, 1, 1),
+        vocab_size=bf.FULL_VOCAB_SIZE,
+        bekern_full=True,
+        use_text_aux_head=True,
+        text_vocab_size=bf.TEXT_VOCAB_SIZE,
+        max_mem_tokens=64,
+        n_bg_summary=2,
+    )
+    assert cfg_pos.text_mode_gate_pos_weight == pytest.approx(32.0)
+
+    model_pos = uni_omr_v2.UniOMRv2Net(cfg_pos)
+    assert model_pos.text_mode_gate is not None
+    assert model_pos.text_mode_gate.bias.item() == pytest.approx(-2.0)
+
+    cfg_unw = uni_omr_v2.UniOMRv2Config(
+        d_model=64,
+        n_heads=4,
+        n_kv_heads=2,
+        n_axial_layers=1,
+        n_global_layers=1,
+        n_dec_layers=1,
+        backbone_channels=(16, 32, 48, 64),
+        backbone_blocks=(1, 1, 1, 1),
+        vocab_size=bf.FULL_VOCAB_SIZE,
+        bekern_full=True,
+        use_text_aux_head=True,
+        text_vocab_size=bf.TEXT_VOCAB_SIZE,
+        max_mem_tokens=64,
+        n_bg_summary=2,
+        text_mode_gate_pos_weight=1.0,
+    )
+    model_unw = uni_omr_v2.UniOMRv2Net(cfg_unw)
+
+    open_tid = sorted(bf.TEXT_SPAN_OPEN_TOKEN_IDS)[0]
+    non_open_tid = bf.FULL_TOKEN_TO_ID["bar"]
+    targets = torch.tensor([[non_open_tid, open_tid, non_open_tid, non_open_tid]], dtype=torch.long)
+    layer_masks = torch.tensor([15], dtype=torch.long)
+    dummy_logits = torch.zeros((1, 4, bf.FULL_VOCAB_SIZE), dtype=torch.float32)
+
+    gate_logits_pos = torch.full((1, 4), -2.0, dtype=torch.float32, requires_grad=True)
+    losses_pos = model_pos.compute_loss(
+        {"logits": dummy_logits, "text_gate_logits": gate_logits_pos, "router_info": {"saliency_loss": torch.tensor(0.0)}},
+        targets,
+        layer_masks=layer_masks,
+        text_gate_loss_weight=1.0,
+    )
+    losses_pos["text_gate_loss"].backward()
+    grad_pos = gate_logits_pos.grad.detach().clone()
+
+    gate_logits_unw = torch.full((1, 4), -2.0, dtype=torch.float32, requires_grad=True)
+    losses_unw = model_unw.compute_loss(
+        {"logits": dummy_logits, "text_gate_logits": gate_logits_unw, "router_info": {"saliency_loss": torch.tensor(0.0)}},
+        targets,
+        layer_masks=layer_masks,
+        text_gate_loss_weight=1.0,
+    )
+    losses_unw["text_gate_loss"].backward()
+    grad_unw = gate_logits_unw.grad.detach().clone()
+
+    # Positive (text-open) position gradient scales by exactly pos_weight=32.0; negative positions unchanged
+    assert grad_pos[0, 1].item() < 0.0
+    assert grad_unw[0, 1].item() < 0.0
+    assert (grad_pos[0, 1] / grad_unw[0, 1]).item() == pytest.approx(32.0, rel=1e-4)
+    assert grad_pos[0, 0].item() == pytest.approx(grad_unw[0, 0].item(), rel=1e-4)
+    assert grad_pos[0, 2].item() == pytest.approx(grad_unw[0, 2].item(), rel=1e-4)
+
+
+def test_northstar_infer_mode_gate_thresh_cli_and_context_manager():
+    from types import SimpleNamespace
+    import eval_uni_northstar_infer as nsi
+
+    base = ["--ckpt", "m.pt", "--manifest", "man.json", "--pred-dir", "out"]
+    args_def = nsi.build_args(base)
+    assert args_def.mode_gate_thresh is None
+
+    args_zero = nsi.build_args(base + ["--mode-gate-thresh", "0.0"])
+    assert args_zero.mode_gate_thresh == pytest.approx(0.0)
+
+    args_low = nsi.build_args(base + ["--mode-gate-thresh", "0.15"])
+    assert args_low.mode_gate_thresh == pytest.approx(0.15)
+
+    model_cfg = SimpleNamespace(mode_gate_conf_thresh=0.75)
+    standalone_cfg = SimpleNamespace(mode_gate_conf_thresh=0.75)
+    model = SimpleNamespace(cfg=model_cfg)
+
+    # None cleanly no-ops
+    with nsi.override_eval_mode_gate_thresh(model, standalone_cfg, None):
+        assert model_cfg.mode_gate_conf_thresh == pytest.approx(0.75)
+        assert standalone_cfg.mode_gate_conf_thresh == pytest.approx(0.75)
+
+    # 0.0 is a valid override (disables gate masking) and restores cleanly
+    with nsi.override_eval_mode_gate_thresh(model, standalone_cfg, 0.0):
+        assert model_cfg.mode_gate_conf_thresh == pytest.approx(0.0)
+        assert standalone_cfg.mode_gate_conf_thresh == pytest.approx(0.0)
+    assert model_cfg.mode_gate_conf_thresh == pytest.approx(0.75)
+    assert standalone_cfg.mode_gate_conf_thresh == pytest.approx(0.75)
+
+    # Restores cleanly even on exception
+    with pytest.raises(RuntimeError, match="boom"):
+        with nsi.override_eval_mode_gate_thresh(model, standalone_cfg, 0.15):
+            assert model_cfg.mode_gate_conf_thresh == pytest.approx(0.15)
+            assert standalone_cfg.mode_gate_conf_thresh == pytest.approx(0.15)
+            raise RuntimeError("boom")
+    assert model_cfg.mode_gate_conf_thresh == pytest.approx(0.75)
+    assert standalone_cfg.mode_gate_conf_thresh == pytest.approx(0.75)
+
+    summ = nsi.build_ns_flags_summary(
+        {},
+        n_pages=0,
+        n_ok_rust=0,
+        n_ok_empty=0,
+        n_ok_py=0,
+        n_fail=0,
+        max_len=4096,
+        mode_gate_thresh=0.15,
+    )
+    assert summ["mode_gate_thresh"] == pytest.approx(0.15)
+
+
+

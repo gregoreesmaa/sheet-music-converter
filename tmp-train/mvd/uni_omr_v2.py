@@ -441,6 +441,7 @@ class UniOMRv2Config:
     use_text_aux_head: bool = False
     text_vocab_size: int = 0
     mode_gate_conf_thresh: float = 0.75
+    text_mode_gate_pos_weight: float = 32.0
 
     # Iter 17 EXP-ARCH-02: opt-in anisotropic 1x2 patch merger (/8 vertical x /16 horizontal)
     aniso_patch_merger: bool = False
@@ -4803,8 +4804,16 @@ class UniOMRv2Net(nn.Module):
                     lm_t = lm_t.expand(targets.shape[0])
                 l3_row = ((lm_t & bekern_full.LAYER_BIT_L3) != 0).unsqueeze(1)
                 gate_valid = gate_valid & l3_row
+            pos_weight_t = torch.tensor(
+                float(self.cfg.text_mode_gate_pos_weight),
+                device=text_gate_logits.device,
+                dtype=torch.float32,
+            )
             per_pos_bce = F.binary_cross_entropy_with_logits(
-                text_gate_logits.float(), is_text_open_target, reduction="none"
+                text_gate_logits.float(),
+                is_text_open_target,
+                pos_weight=pos_weight_t,
+                reduction="none",
             )
             gv_f = gate_valid.to(torch.float32)
             text_gate_loss = ((per_pos_bce * gv_f).sum() / gv_f.sum().clamp(min=1.0)).to(logits.dtype)

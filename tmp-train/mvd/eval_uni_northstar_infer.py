@@ -152,6 +152,41 @@ def override_eval_max_mem_tokens(
                 setattr(obj, "max_mem_tokens", orig)
 
 
+@contextlib.contextmanager
+def override_eval_mode_gate_thresh(
+    model: Any,
+    cfg: Any,
+    mode_gate_thresh: Optional[float],
+) -> Iterator[None]:
+    """Temporarily override ``cfg.mode_gate_conf_thresh`` and ``model.cfg.mode_gate_conf_thresh`` during eval.
+
+    When ``mode_gate_thresh`` is ``None``, cleanly no-ops and keeps the
+    checkpoint's original value. Values like ``0.0`` are valid overrides
+    (disabling ``text_mode_gate`` masking).
+    """
+    if mode_gate_thresh is None:
+        yield
+        return
+    val = float(mode_gate_thresh)
+    saved: list[Tuple[Any, bool, Any]] = []
+    seen_ids: set[int] = set()
+    for obj in (cfg, getattr(model, "cfg", None)):
+        if obj is not None and id(obj) not in seen_ids:
+            seen_ids.add(id(obj))
+            had_attr = hasattr(obj, "mode_gate_conf_thresh")
+            saved.append((obj, had_attr, getattr(obj, "mode_gate_conf_thresh", None)))
+    for obj, _, _ in saved:
+        setattr(obj, "mode_gate_conf_thresh", val)
+    try:
+        yield
+    finally:
+        for obj, had_attr, orig in saved:
+            if had_attr:
+                setattr(obj, "mode_gate_conf_thresh", orig)
+            else:
+                delattr(obj, "mode_gate_conf_thresh")
+
+
 def build_ns_flags_summary(
     page_flags: Mapping[str, Mapping[str, Any]],
     *,
@@ -166,6 +201,7 @@ def build_ns_flags_summary(
     mbr_swapped_count: Optional[int] = None,
     max_sys_overrun: Optional[int] = None,
     max_mem_tokens: Optional[int] = None,
+    mode_gate_thresh: Optional[float] = None,
 ) -> Dict[str, Any]:
     """Build ``ns_infer_flags.json`` payload with explicit unreferenced rest-bar note."""
     summ = decode_flags.summarize_flags(
@@ -186,6 +222,7 @@ def build_ns_flags_summary(
             "max_len": int(max_len),
             "max_sys_overrun": max_sys_overrun,
             "max_mem_tokens": max_mem_tokens,
+            "mode_gate_thresh": mode_gate_thresh,
             "struct_mbr_enabled": bool(mbr_enabled),
             "mbr_triggered_count": int(mbr_triggered_count),
             "mbr_swapped_count": int(mbr_swapped_count),
@@ -211,6 +248,12 @@ def build_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
         type=int,
         default=None,
         help="Temporarily override model.cfg.max_mem_tokens and router.max_mem_tokens at eval time (default: None = keep checkpoint value).",
+    )
+    ap.add_argument(
+        "--mode-gate-thresh",
+        type=float,
+        default=None,
+        help="Temporarily override cfg.mode_gate_conf_thresh at eval time (default: None = keep checkpoint value; e.g. 0.0 disables text_mode_gate masking).",
     )
     ap.add_argument("--limit-pages", type=int, default=0)
     ap.add_argument(
@@ -332,6 +375,11 @@ def main() -> int:
         if args.max_mem_tokens is not None and int(args.max_mem_tokens) > 0
         else None
     )
+    mode_gate_thresh_override = (
+        float(args.mode_gate_thresh)
+        if args.mode_gate_thresh is not None
+        else None
+    )
     mbr_view_names: Tuple[str, ...] = (
         tuple(v.strip() for v in str(args.mbr_views).split(",") if v.strip())
         if args.mbr_views
@@ -341,7 +389,8 @@ def main() -> int:
         f"[ns-infer] arch={meta['arch']} step={meta.get('step')} "
         f"vocab_size={int(cfg.vocab_size)} bekern_full={is_bekern_full} "
         f"missing={len(meta['missing_keys'])} max_sys_overrun={max_sys_overrun} "
-        f"max_mem_tokens={max_mem_tokens_override if max_mem_tokens_override is not None else getattr(cfg, 'max_mem_tokens', None)}",
+        f"max_mem_tokens={max_mem_tokens_override if max_mem_tokens_override is not None else getattr(cfg, 'max_mem_tokens', None)} "
+        f"mode_gate_thresh={mode_gate_thresh_override if mode_gate_thresh_override is not None else getattr(cfg, 'mode_gate_conf_thresh', None)}",
         flush=True,
     )
     dec_args = SimpleNamespace(
@@ -377,7 +426,10 @@ def main() -> int:
     print(f"[ns-infer] rust bin: {rust_bin if rust_avail else 'absent (python fallback)'}", flush=True)
     use_struct_mbr = bool(args.struct_mbr)
     t0 = time.perf_counter()
-    with override_eval_max_mem_tokens(model, cfg, max_mem_tokens_override):
+    with (
+        override_eval_max_mem_tokens(model, cfg, max_mem_tokens_override),
+        override_eval_mode_gate_thresh(model, cfg, mode_gate_thresh_override),
+    ):
         for i, rec in enumerate(pages, 1):
             pid = rec["page_id"]
             out_xml = pred_dir / f"{pid}.musicxml"
@@ -463,6 +515,7 @@ def main() -> int:
         mbr_enabled=use_struct_mbr,
         max_sys_overrun=max_sys_overrun,
         max_mem_tokens=max_mem_tokens_override,
+        mode_gate_thresh=mode_gate_thresh_override,
     )
     (pred_dir / "ns_infer_flags.json").write_text(json.dumps(summ, indent=2), encoding="utf-8")
     mbr_msg = (
