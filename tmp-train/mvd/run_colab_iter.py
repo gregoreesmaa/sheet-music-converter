@@ -30,6 +30,32 @@ from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 REPO = HERE.parents[1]
+
+
+def _pin_d_drive_env() -> None:
+    """Ensure Windows temp and Hugging Face caches never write to C:."""
+    if os.name != "nt":
+        return
+    defaults = {
+        "TEMP": r"D:\tmp\rerender_full\tmp",
+        "TMP": r"D:\tmp\rerender_full\tmp",
+        "HF_HOME": r"D:\tmp\rerender_full\cache\hf_home",
+        "HF_HUB_CACHE": r"D:\tmp\rerender_full\cache\hf_home\hub",
+        "HF_XET_CACHE": r"D:\tmp\rerender_full\cache\hf_home\xet",
+    }
+    for key, val in defaults.items():
+        cur = os.environ.get(key, "").strip()
+        if not cur or cur.upper().startswith("C:"):
+            os.environ[key] = val
+    for p in (defaults["TEMP"], defaults["HF_HOME"], defaults["HF_HUB_CACHE"], defaults["HF_XET_CACHE"]):
+        try:
+            Path(p).mkdir(parents=True, exist_ok=True)
+        except OSError:
+            pass
+
+
+_pin_d_drive_env()
+
 COLAB_EXE = REPO / ".venv" / "Scripts" / "colab.exe" if os.name == "nt" else Path("colab")
 HF_REPO_ID = "gregoreesmaa/sheet-music-converter-omr"
 MAX_UPLOAD_MB = 25.0
@@ -531,7 +557,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     a = ap.parse_args(argv)
     a.session = a.session or a.tag.replace("_", "-")[:32]
 
-    work = Path(os.environ.get("TEMP", "/tmp")) / f"colab-iter-{a.tag}"
+    _pin_d_drive_env()
+    default_tmp = r"D:\tmp\rerender_full\tmp" if os.name == "nt" else "/tmp"
+    work = Path(os.environ.get("TEMP", default_tmp)) / f"colab-iter-{a.tag}"
     work.mkdir(parents=True, exist_ok=True)
     bundle = work / "mvd_bundle.tar.gz"
     commit = build_bundle(bundle, a.allow_dirty)

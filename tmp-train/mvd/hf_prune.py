@@ -23,6 +23,31 @@ from typing import Any, Callable, Dict, List, Optional, Sequence, Set
 DEFAULT_REPO = "gregoreesmaa/sheet-music-converter-omr"
 
 
+def _pin_d_drive_env() -> None:
+    """Ensure Windows temp and Hugging Face caches never write to C:."""
+    if os.name != "nt":
+        return
+    defaults = {
+        "TEMP": r"D:\tmp\rerender_full\tmp",
+        "TMP": r"D:\tmp\rerender_full\tmp",
+        "HF_HOME": r"D:\tmp\rerender_full\cache\hf_home",
+        "HF_HUB_CACHE": r"D:\tmp\rerender_full\cache\hf_home\hub",
+        "HF_XET_CACHE": r"D:\tmp\rerender_full\cache\hf_home\xet",
+    }
+    for key, val in defaults.items():
+        cur = os.environ.get(key, "").strip()
+        if not cur or cur.upper().startswith("C:"):
+            os.environ[key] = val
+    for p in (defaults["TEMP"], defaults["HF_HOME"], defaults["HF_HUB_CACHE"], defaults["HF_XET_CACHE"]):
+        try:
+            Path(p).mkdir(parents=True, exist_ok=True)
+        except OSError:
+            pass
+
+
+_pin_d_drive_env()
+
+
 @dataclass
 class PrunePlan:
     orphans: List[Any]
@@ -47,20 +72,54 @@ def plan_prune(
         reason = "HEAD lists zero LFS files; refusing to orphan everything"
     elif orphans and not force:
         total = orphan_bytes + live_bytes
-        if total > 0 and orphan_bytes / total > max_orphan_frac and live_bytes < 1:
-            reason = "orphans are ~100% of bytes and no live bytes; refusing (use --force)"
+        if total > 0 and orphan_bytes / total > max_orphan_frac:
+            reason = (
+                f"orphan share {orphan_bytes / total:.4f} exceeds max_orphan_frac={max_orphan_frac}; "
+                "refusing (use --force)"
+            )
     return PrunePlan(orphans, orphan_bytes, live_bytes, reason)
 
 
-def prune_once(api: Any, repo: str, *, apply: bool, max_orphan_frac: float = 0.98, force: bool = False) -> Dict[str, Any]:
+def _current_head_oids(api: Any, repo: str) -> Set[str]:
     info = api.dataset_info(repo, files_metadata=True)
-    current = {s.lfs.sha256 for s in info.siblings if getattr(s, "lfs", None)}
+    return {s.lfs.sha256 for s in info.siblings if getattr(s, "lfs", None)}
+
+
+def prune_once(api: Any, repo: str, *, apply: bool, max_orphan_frac: float = 0.98, force: bool = False) -> Dict[str, Any]:
+    # List LFS objects BEFORE fetching HEAD metadata so any upload committed
+    # between the two calls is guaranteed to appear in `current` (never deleted).
     lfs = list(api.list_lfs_files(repo, repo_type="dataset"))
+    current = _current_head_oids(api, repo)
+    if not current and lfs:
+        plan = plan_prune(lfs, current, max_orphan_frac=max_orphan_frac, force=force)
+        return {
+            "orphans": len(plan.orphans),
+            "orphan_gb": round(plan.orphan_bytes / 1e9, 3),
+            "live_gb": round(plan.live_bytes / 1e9, 3),
+            "deleted": 0,
+            "refused": plan.refuse_reason or "HEAD lists zero LFS files; aborting prune",
+            "applied": bool(apply),
+        }
     plan = plan_prune(lfs, current, max_orphan_frac=max_orphan_frac, force=force)
     deleted = 0
     if plan.refuse_reason is None and plan.orphans and apply:
-        api.permanently_delete_lfs_files(repo, plan.orphans, repo_type="dataset")
-        deleted = len(plan.orphans)
+        # Second HEAD verification immediately before deletion so concurrent uploads
+        # that landed after the first snapshot can never be permanently deleted.
+        current_verify = _current_head_oids(api, repo)
+        if not current_verify:
+            return {
+                "orphans": len(plan.orphans),
+                "orphan_gb": round(plan.orphan_bytes / 1e9, 3),
+                "live_gb": round(plan.live_bytes / 1e9, 3),
+                "deleted": 0,
+                "refused": "second HEAD verification listed zero LFS files; aborting prune",
+                "applied": bool(apply),
+            }
+        safe_current = current | current_verify
+        plan = plan_prune(lfs, safe_current, max_orphan_frac=max_orphan_frac, force=force)
+        if plan.refuse_reason is None and plan.orphans:
+            api.permanently_delete_lfs_files(repo, plan.orphans, repo_type="dataset")
+            deleted = len(plan.orphans)
     return {
         "orphans": len(plan.orphans),
         "orphan_gb": round(plan.orphan_bytes / 1e9, 3),

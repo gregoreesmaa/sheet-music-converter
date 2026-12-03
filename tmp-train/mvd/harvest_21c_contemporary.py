@@ -45,9 +45,9 @@ import requests
 from PIL import Image, ImageOps
 
 try:
-    import pymupdf  # type: ignore
+    import pypdfium2 as pdfium  # type: ignore
 except ImportError:
-    pymupdf = None  # type: ignore
+    pdfium = None  # type: ignore
 
 USER_AGENT = "SheetMusicConverterBot/1.0 (+https://github.com/gregoreesmaa/sheet-music-converter)"
 DEFAULT_OUT_DIR = Path(r"D:\tmp\hw-corpus-20c21c\contemporary_21c")
@@ -621,12 +621,12 @@ class Contemporary21cHarvester:
         license_url: str,
         source_url: str,
     ) -> int:
-        if pymupdf is None:
-            self.rejected["no_pymupdf"] += 1
+        if pdfium is None:
+            self.rejected["no_pypdfium2"] += 1
             return 0
         saved = 0
         try:
-            doc = pymupdf.open(stream=pdf_bytes, filetype="pdf")
+            doc = pdfium.PdfDocument(pdf_bytes)
         except Exception:
             self.rejected["pdf_open_error"] += 1
             return 0
@@ -635,14 +635,19 @@ class Contemporary21cHarvester:
             for pno in range(n_pages):
                 if len(self.records) >= self.max_pages:
                     break
-                page = doc.load_page(pno)
-                # Render at ~150-180 DPI (enough for max_dim=1600)
-                rect = page.rect
-                longest_pt = max(rect.width, rect.height, 1.0)
-                zoom = min(2.5, max(1.0, float(self.max_dim) / longest_pt))
-                mat = pymupdf.Matrix(zoom, zoom)
-                pix = page.get_pixmap(matrix=mat, alpha=False)
-                img = Image.frombytes("RGB", [pix.width, pix.height], pix.samples)
+                page = doc[pno]
+                try:
+                    # Render at ~150-180 DPI (enough for max_dim=1600)
+                    w_pt, h_pt = page.get_size()
+                    longest_pt = max(float(w_pt), float(h_pt), 1.0)
+                    zoom = min(2.5, max(1.0, float(self.max_dim) / longest_pt))
+                    bitmap = page.render(scale=zoom)
+                    try:
+                        img = bitmap.to_pil().convert("RGB")
+                    finally:
+                        bitmap.close()
+                finally:
+                    page.close()
                 page_url = f"{source_url}#page={pno + 1}"
                 if page_url in self.seen_sources:
                     continue

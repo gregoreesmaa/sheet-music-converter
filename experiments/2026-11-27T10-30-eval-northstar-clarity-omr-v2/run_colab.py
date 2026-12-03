@@ -113,7 +113,6 @@ def _ensure_packages() -> None:
     needed: List[str] = []
     for mod, pkg in (
         ("huggingface_hub", "huggingface_hub>=0.26"),
-        ("fitz", "pymupdf"),
         ("ultralytics", "ultralytics"),
         ("timm", "timm"),
         ("transformers", "transformers>=4.45.0"),
@@ -225,21 +224,12 @@ def _ensure_northstar_pack(vol_root: pathlib.Path, hf_token: Optional[str]) -> p
 
 def _image_to_single_page_pdf(img_path: pathlib.Path, pdf_path: pathlib.Path, dpi: int = 300) -> None:
     """Wrap a page image into a single-page PDF sized so rendering at `dpi` preserves native pixels."""
-    import fitz  # type: ignore[import-not-found]
     from PIL import Image
 
     pdf_path.parent.mkdir(parents=True, exist_ok=True)
-    with Image.open(img_path) as im:
-        w_px, h_px = im.size
-    w_pt = max(72.0, w_px * 72.0 / float(dpi))
-    h_pt = max(72.0, h_px * 72.0 / float(dpi))
-
-    doc = fitz.open()
-    page = doc.new_page(width=w_pt, height=h_pt)
-    page.insert_image(fitz.Rect(0, 0, w_pt, h_pt), filename=str(img_path))
     tmp_pdf = pdf_path.with_suffix(".pdf.tmp")
-    doc.save(str(tmp_pdf))
-    doc.close()
+    with Image.open(img_path) as im:
+        im.convert("RGB").save(str(tmp_pdf), format="PDF", resolution=float(dpi))
     os.replace(tmp_pdf, pdf_path)
 
 

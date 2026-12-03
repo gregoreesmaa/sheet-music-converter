@@ -866,7 +866,9 @@ def main() -> None:
     args = ap.parse_args()
 
     assert args.aser.exists(), f"assembly-serialize binary not found: {args.aser}"
-    assert bf.FULL_VOCAB_SIZE == 746, f"Expected FULL_VOCAB_SIZE=746, got {bf.FULL_VOCAB_SIZE}"
+    assert bf.is_bekern_full_vocab_size(bf.FULL_VOCAB_SIZE), (
+        f"Unexpected bekern-full FULL_VOCAB_SIZE: {bf.FULL_VOCAB_SIZE}"
+    )
 
     out_dir: pathlib.Path = args.out_dir
     out_dir.mkdir(parents=True, exist_ok=True)

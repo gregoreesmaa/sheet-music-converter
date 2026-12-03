@@ -153,7 +153,14 @@ def main() -> int:
         if not resume.is_file():
             resume = None
         log(f"restored {len(plan['restore'])} file(s) from HF latest/ -> resume={resume}")
-    elif spec.get("init_hf_path"):
+    elif plan.get("has_ema_ckpt"):
+        for rf in plan["restore"]:
+            _dl(token, repo_id, rf, out_dir / Path(rf).name)
+        ema_latest = out_dir / "uni_omr_v2_ema_latest.pt"
+        if ema_latest.is_file():
+            init_from = ema_latest
+            log(f"HF latest/ missing uni_omr_v2_latest.pt; falling back to --init-from {ema_latest}")
+    if resume is None and init_from is None and spec.get("init_hf_path"):
         init_from = _dl(token, repo_id, spec["init_hf_path"], Path("/content/init.pt"))
         log(f"warm-start --init-from {spec['init_hf_path']}")
     teacher: Optional[Path] = None

@@ -44,9 +44,13 @@ from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Set, Tuple
 
 import numpy as np
-import pymupdf
 import requests
 from PIL import Image
+
+try:
+    import pypdfium2 as pdfium  # type: ignore
+except ImportError:
+    pdfium = None  # type: ignore
 
 USER_AGENT = "SheetMusicConverterBot/1.0 (+https://github.com/gregoreesmaa/sheet-music-converter)"
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -907,11 +911,17 @@ def process_ia_item(
         return 0
 
     saved_count = 0
+    if pdfium is None:
+        state.add_rejected("failed")
+        state.mark_item_processed(item_key)
+        session.close()
+        return 0
     try:
-        doc = pymupdf.open(stream=pr.content, filetype="pdf")
+        doc = pdfium.PdfDocument(pr.content)
     except Exception:
         state.add_rejected("failed")
         state.mark_item_processed(item_key)
+        session.close()
         return 0
 
     try:
@@ -940,13 +950,19 @@ def process_ia_item(
                         break
             try:
                 page = doc[pidx]
-                rect = page.rect
-                longest_pt = max(rect.width, rect.height, 1.0)
-                # Rasterize directly near target max_dim (<= 1600 px, max ~180 DPI)
-                scale = min(180.0 / 72.0, max_dim / longest_pt)
-                scale = max(0.5, scale)
-                pix = page.get_pixmap(matrix=pymupdf.Matrix(scale, scale), alpha=False)
-                im = Image.frombytes("RGB", (pix.width, pix.height), pix.samples)
+                try:
+                    w_pt, h_pt = page.get_size()
+                    longest_pt = max(float(w_pt), float(h_pt), 1.0)
+                    # Rasterize directly near target max_dim (<= 1600 px, max ~180 DPI)
+                    scale = min(180.0 / 72.0, max_dim / longest_pt)
+                    scale = max(0.5, scale)
+                    bitmap = page.render(scale=scale)
+                    try:
+                        im = bitmap.to_pil().convert("RGB")
+                    finally:
+                        bitmap.close()
+                finally:
+                    page.close()
                 rendered.append((pidx, im))
             except Exception:
                 continue

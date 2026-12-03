@@ -397,6 +397,8 @@ def _package_and_upload_chunk(
     meta_by_rel: Dict[str, Dict[str, Any]],
     all_manifests: List[Path],
     work_root: Path,
+    *,
+    upload_summary_sentinel: bool = True,
 ) -> Tuple[int, int]:
     """Rewrite relative paths, attach GOLD alignment metadata, tar accepted bekerns, upload."""
     raw_manifest = chunk_out / "manifest_real_hw_pseudo.jsonl"
@@ -444,7 +446,7 @@ def _package_and_upload_chunk(
 
     _upload_file(api, norm_manifest, f"{HF_OUT_PREFIX}/manifest_chunk_{chunk_id:02d}.jsonl")
     _upload_file(api, bek_tar, f"{HF_OUT_PREFIX}/bekerns_chunk_{chunk_id:02d}.tar.gz")
-    if summary_path.is_file():
+    if upload_summary_sentinel and summary_path.is_file():
         _upload_file(api, summary_path, f"{HF_OUT_PREFIX}/summary_chunk_{chunk_id:02d}.json")
 
     merged_path = work_root / "manifest_real_hw_pseudo_v4_wave5_t4.jsonl"
@@ -577,8 +579,17 @@ def main() -> int:
                 finished_gpus.remove(gpu_id)
                 continue
             if rc != 0:
-                _log(f"ERROR: Chunk {cid:02d} on GPU {gpu_id} failed with rc={rc}!")
-                dec, acc = _package_and_upload_chunk(api, cid, out_p, data_dir, meta_by_rel, all_manifests, WORK_ROOT)
+                _log(f"ERROR: Chunk {cid:02d} on GPU {gpu_id} failed with rc={rc}! Uploading partial outputs WITHOUT summary sentinel.")
+                dec, acc = _package_and_upload_chunk(
+                    api,
+                    cid,
+                    out_p,
+                    data_dir,
+                    meta_by_rel,
+                    all_manifests,
+                    WORK_ROOT,
+                    upload_summary_sentinel=False,
+                )
                 total_decoded += dec
                 total_accepted += acc
                 continue
