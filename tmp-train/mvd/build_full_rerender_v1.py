@@ -199,6 +199,24 @@ GATE20_EXCLUSION = REPO_ROOT / "data-gen" / "score-corpus" / "gate20" / "exclusi
 MAX_DUAL_HEAD_TOKENS = 3950
 MIN_STAFF_SPACE_PX = 6.5
 MAX_IMAGE_WIDTH = 2480
+DEFAULT_HARM_TARGET_RATE = 0.08
+MAX_HARM_RATE_CAP = 0.095  # Strictly inside VARIANCE.md v3 §1.4 [0.06, 0.10] band
+DEFAULT_PHOTO_RATE = 0.65  # Inside VARIANCE.md v3 §4.2 [0.55, 0.68] band
+
+
+def should_inject_procedural_harmony(
+    n_ready: int,
+    n_harm: int,
+    target_rate: float = DEFAULT_HARM_TARGET_RATE,
+    max_rate: float = MAX_HARM_RATE_CAP,
+) -> bool:
+    """Return True iff injecting procedural <harmony> keeps total rate strictly inside [0.06, 0.10]."""
+    next_total = n_ready + 1
+    next_rate = (n_harm + 1) / float(next_total)
+    if next_rate > max_rate:
+        return False
+    cur_rate = (n_harm / float(n_ready)) if n_ready > 0 else 0.0
+    return cur_rate < target_rate
 
 VEROVIO_FONTS: Tuple[str, ...] = ("Leipzig", "Bravura", "Petaluma", "Gootville", "Leland")
 MUSESCORE_ENGRAVING_FONTS: Tuple[str, ...] = (
@@ -2822,136 +2840,79 @@ def generate_neg_controls(
     photo_rate: float = 0.50,
     landscape_rate: float = 0.34,
 ) -> List[Dict[str, Any]]:
-    """Generate `count` deterministic `neg_control` pages (50% blank staves, 50% prose/title/paper)."""
-    out_dir.mkdir(parents=True, exist_ok=True)
-    font_paths = neg_gen._discover_fonts()
+    """Generate `count` deterministic `neg_control` pages by delegating to `gen_neg_controls_iter14` v3 stratified plan.
+
+    Guarantees VARIANCE.md v3 §1.4 quotas: <=35% blank_staves, <=35% prose_text, >=30% hard_confounder.
+    """
+    if count <= 0:
+        return []
+    out_dir = pathlib.Path(out_dir)
+    nc_root = out_dir / "neg_controls_v3"
+    nc_root.mkdir(parents=True, exist_ok=True)
+
+    summary = neg_gen.generate_neg_controls(
+        out_dir=nc_root,
+        count=count,
+        seed=master_seed,
+        photo_degrade_bin=PHOTO_DEGRADE_BIN,
+        temp_root=RERENDER_ROOT / "tmp",
+        photo_rate=photo_rate,
+        landscape_rate=landscape_rate,
+    )
+    manifest_p = pathlib.Path(summary["manifest_path"])
+    raw_rows = [
+        json.loads(line)
+        for line in manifest_p.read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
+
     rows: List[Dict[str, Any]] = []
-
-    for i in range(count):
-        s = stream_seed(master_seed, "neg_control", f"nc_{i:04d}")
-        rng = random.Random(s)
-        np_rng = np.random.default_rng(s & 0xFFFFFFFF)
-
-        page_size = sample_page_size(rng, landscape_rate=landscape_rate)
-        w_mm, h_mm, _ = PAGE_SIZE_MM[page_size]
-        dpi = rng.randint(150, 240)
-        w = min(MAX_IMAGE_WIDTH, int(round((w_mm / 25.4) * dpi)))
-        h = int(round((h_mm / 25.4) * dpi))
-        aged = rng.random() < 0.35
-
-        img = neg_gen._make_paper_canvas(w, h, rng, np_rng, aged=aged)
-        draw = ImageDraw.Draw(img)
-
-        kind = "blank_staves" if (i % 2 == 0) else ("prose_title" if (i % 4 == 1) else "blank_noisy_paper")
-        if kind == "blank_staves":
-            n_staves = rng.randint(6, 12)
-            margin_x = int(w * rng.uniform(0.06, 0.12))
-            margin_top = int(h * rng.uniform(0.08, 0.14))
-            margin_bot = int(h * rng.uniform(0.08, 0.12))
-            usable_h = max(200, h - margin_top - margin_bot)
-            step_y = usable_h / max(1, n_staves)
-            line_sp = max(7.0, min(14.0, step_y * 0.11))
-            ink = rng.randint(25, 65) if aged else rng.randint(10, 35)
-            for s_idx in range(n_staves):
-                y0 = margin_top + s_idx * step_y
-                for l_idx in range(5):
-                    y = int(round(y0 + l_idx * line_sp))
-                    draw.line([(margin_x, y), (w - margin_x, y)], fill=(ink, ink, ink), width=max(1, int(round(line_sp / 7.0))))
-                # Optional left/right barline
-                draw.line([(margin_x, int(y0)), (margin_x, int(y0 + 4 * line_sp))], fill=(ink, ink, ink), width=2)
-                draw.line([(w - margin_x, int(y0)), (w - margin_x, int(y0 + 4 * line_sp))], fill=(ink, ink, ink), width=2)
-        elif kind == "prose_title":
-            ink = rng.randint(25, 55)
-            f_title = neg_gen._load_font(font_paths, rng, max(28, int(w * 0.038)))
-            f_sub = neg_gen._load_font(font_paths, rng, max(20, int(w * 0.022)))
-            f_body = neg_gen._load_font(font_paths, rng, max(16, int(w * 0.016)))
-            title = rng.choice(neg_gen.TITLES)
-            comp = rng.choice(neg_gen.COMPOSERS)
-            draw.text((int(w * 0.12), int(h * 0.12)), title, fill=(ink, ink, ink), font=f_title)
-            draw.text((int(w * 0.12), int(h * 0.18)), comp, fill=(ink, ink, ink), font=f_sub)
-            draw.line([(int(w * 0.12), int(h * 0.23)), (int(w * 0.88), int(h * 0.23))], fill=(ink, ink, ink), width=2)
-            y_cur = int(h * 0.27)
-            for para in rng.sample(neg_gen.PROGRAM_PARAGRAPHS, k=min(3, len(neg_gen.PROGRAM_PARAGRAPHS))):
-                words = para.split()
-                line_buf: List[str] = []
-                for wd in words:
-                    line_buf.append(wd)
-                    if len(" ".join(line_buf)) >= 68:
-                        draw.text((int(w * 0.12), y_cur), " ".join(line_buf), fill=(ink, ink, ink), font=f_body)
-                        y_cur += int(h * 0.025)
-                        line_buf = []
-                if line_buf:
-                    draw.text((int(w * 0.12), y_cur), " ".join(line_buf), fill=(ink, ink, ink), font=f_body)
-                    y_cur += int(h * 0.04)
-
-        p_stem = f"nc_{i:06d}"
-        clean_jpg = out_dir / f"{p_stem}.jpg"
-        w_out, h_out, jpeg_q, _ = save_clean_jpeg(img, clean_jpg, rng)
-
-        degraded = (i % 2 == 1) if count <= 10 else (rng.random() < photo_rate)
-        final_img = clean_jpg
-        deg_seed: Optional[int] = None
-        if degraded:
-            deg_seed = stream_seed(master_seed, "photo_degrade_nc", p_stem) & 0x7FFFFFFF
-            photo_jpg, perr = run_photo_degrade_cpu(clean_jpg, out_dir, deg_seed)
-            if photo_jpg and not perr:
-                clean_jpg.unlink(missing_ok=True)
-                final_img = photo_jpg
-                with Image.open(final_img) as pim:
-                    w_out, h_out = pim.width, pim.height
-            else:
-                degraded = False
-                deg_seed = None
+    for i, base in enumerate(raw_rows):
+        final_img = pathlib.Path(base["image"])
+        w_out = int(base["width"])
+        h_out = int(base["height"])
+        degraded = base.get("capture") == "photo"
+        neg_cat = str(base.get("neg_category") or "hard_confounder")
+        neg_sub = str(base.get("neg_subtype") or neg_cat)
+        p_stem = final_img.stem
 
         ok53, _, err53 = validate_gate_5_3([], is_neg_control=True)
         assert ok53, f"neg_control Gate 5.3 failed: {err53}"
         assert w_out <= MAX_IMAGE_WIDTH, f"neg_control width {w_out} > {MAX_IMAGE_WIDTH}"
 
-        row_nc = {
-            "image": str(final_img).replace("\\", "/"),
-            "bekerns": [],
+        row_nc: Dict[str, Any] = {
+            **base,
             "bekern_version": "full",
-            "layer_mask": 15,
-            "domain": "neg_control",
             "license": "CC0-1.0",
-            "source_id": "neg_control",
-            "xml_ref": None,
-            "generator": "neg_control@1.0",
-            "capture": "photo" if degraded else "clean",
-            "era": "unknown",
-            "style": "neg_control",
-            "purpose": "neg_control",
-            "tier": "neg_control",
-            "orientation": "landscape" if w_out > h_out else "portrait",
             "source": "rerender_full_v1_neg_control",
-            "group": f"neg_control__{kind}",
-            "width": w_out,
-            "height": h_out,
+            "group": f"neg_control__{neg_cat}",
             "provenance": {
-                "source_id": "neg_control",
+                "source_id": base.get("source_id", "neg_controls_v3"),
                 "source_score": f"neg_control/{p_stem}",
                 "source_sha256": hashlib.sha256(final_img.read_bytes()).hexdigest(),
                 "canonical_xml_sha256": None,
                 "xml_entry": None,
-                "source_converter": "pil_neg_control",
-                "source_converter_version": "1.0",
+                "source_converter": "neg_controls_v3",
+                "source_converter_version": "3.0",
                 "hw_sim_version": None,
                 "page_idx_1based": 1,
                 "n_pages_in_score": 1,
                 "measure_range_indexing": "xml_ordinal_1based_inclusive",
                 "measure_ranges": [],
                 "engraver": "neg_control",
-                "engraver_version": "1.0",
+                "engraver_version": "3.0",
                 "music_font": None,
                 "text_font": None,
-                "page_size": page_size,
-                "dpi": dpi,
+                "page_size": base.get("hw_bucket", f"{w_out}x{h_out}"),
+                "dpi": 180,
                 "min_staff_space_px": None,
-                "jpeg_quality": jpeg_q,
+                "jpeg_quality": 88,
                 "degraded": degraded,
-                "degrade_seed": deg_seed,
-                "render_seed": s,
+                "degrade_seed": (master_seed & 0x7FFFFFFF) if degraded else None,
+                "render_seed": neg_gen._item_seed(master_seed, i),
                 "mscz_rs_commit": mscz_rs_commit,
+                "neg_category": neg_cat,
+                "neg_subtype": neg_sub,
                 "has_layer3_text": False,
                 "rendered_layer3_tags": [],
                 "layer3_counts": {k: 0 for k in LAYER3_TAG_TO_COUNT_KEY.values()},
@@ -3669,9 +3630,10 @@ def run_pipeline(args: argparse.Namespace) -> Dict[str, Any]:
         pdmx_other_pool = [c for c in cands if c["source_id"] == "pdmx_dedup_clean" and not c["has_harmony_tag"]]
 
         # Determine how many PDMX members to extract in one streaming pass
+        # Cap native PDMX harmony pool at <=5% so combined native + procedural <harm> stays in [0.06, 0.10]
         total_needed_scores = max(60, int((n_vrv_target + n_ms_target + n_osmd_target) * 1.5))
-        selected_pdmx_harm = pdmx_harm_pool[: min(len(pdmx_harm_pool), max(20, int(total_needed_scores * 0.25)))]
-        selected_pdmx_other = pdmx_other_pool[: min(len(pdmx_other_pool), max(25, int(total_needed_scores * 0.35)))]
+        selected_pdmx_harm = pdmx_harm_pool[: min(len(pdmx_harm_pool), max(1, int(total_needed_scores * 0.05)))]
+        selected_pdmx_other = pdmx_other_pool[: min(len(pdmx_other_pool), max(25, int(total_needed_scores * 0.45)))]
 
         pdmx_needed_members: Set[str] = set()
         pdmx_tar_path: Optional[pathlib.Path] = None
@@ -3699,6 +3661,7 @@ def run_pipeline(args: argparse.Namespace) -> Dict[str, Any]:
 
     # Pre-load, XML-rights check, EvalBlocklist melodic fingerprint check, and sanitize candidates
     ready_scores: List[Dict[str, Any]] = []
+    harm_ready_count = 0
     prep_stats: collections.Counter[str] = collections.Counter()
     san_dir = work_dir / "sanitized_xml"
     san_dir.mkdir(parents=True, exist_ok=True)
@@ -3745,12 +3708,20 @@ def run_pipeline(args: argparse.Namespace) -> Dict[str, Any]:
             if san_err or not san_bytes or not san_sha:
                 continue
 
-        # Procedural harmony supplement (~8% target on scores without <harmony>, §1.4 [0.06, 0.10] band)
-        if not xstats["has_harmony"] and (idx % 12 == 0):
+        # Procedural harmony supplement capped so total (native + procedural) stays strictly in [0.06, 0.10]
+        if not xstats["has_harmony"] and should_inject_procedural_harmony(
+            n_ready=len(ready_scores),
+            n_harm=harm_ready_count,
+            target_rate=DEFAULT_HARM_TARGET_RATE,
+            max_rate=MAX_HARM_RATE_CAP,
+        ):
             harm_bytes = inject_procedural_harmonies(san_bytes, stream_seed(args.seed, "proc_harm", cand["score_id"]))
             san_bytes, san_sha, xstats, san_err = sanitize_musicxml(harm_bytes)
             if san_err or not san_bytes or not san_sha:
                 continue
+
+        if xstats["has_harmony"]:
+            harm_ready_count += 1
 
         # VARIANCE.md v3 §1.4: Jazz chord shorthand (Δ/ø/-7) & Continental H/B visual renders
         harm_style_info: Dict[str, Any] = {

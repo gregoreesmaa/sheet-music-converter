@@ -531,3 +531,73 @@ def test_v3_layout_geometry_and_renderer_weights() -> None:
     # Custom weights normalized cleanly
     v, m, o = bfr.compute_renderer_targets(120, 0.50, 0.35, 0.15)
     assert v + m + o == 120 and v == 60 and m == 42 and o == 18
+
+
+# ---------------------------------------------------------------------------
+# 12. R1 Fixes: <harm> Rate Cap, Default Photo Rate & v3 Stratified NegControls
+# ---------------------------------------------------------------------------
+
+def test_r1_harm_injection_cap_and_default_photo_rate() -> None:
+    # Default photo rate is 0.65 (strictly inside [0.55, 0.68])
+    ns = bfr.parse_args([])
+    assert ns.photo_rate == pytest.approx(0.65)
+    assert 0.55 <= ns.photo_rate <= 0.68
+
+    # Simulate 200 scores with 0% native harmony -> procedural injection lands in [0.06, 0.095]
+    n_harm_0 = 0
+    for n_ready in range(200):
+        if bfr.should_inject_procedural_harmony(n_ready=n_ready, n_harm=n_harm_0):
+            n_harm_0 += 1
+    assert 0.06 <= (n_harm_0 / 200.0) <= 0.095
+
+    # Simulate 200 scores with 6% native harmony -> combined rate stays <= 0.095
+    n_harm_6 = 0
+    for n_ready in range(200):
+        has_native = (n_ready % 17 == 0)  # ~6% native
+        if has_native:
+            n_harm_6 += 1
+        elif bfr.should_inject_procedural_harmony(n_ready=n_ready, n_harm=n_harm_6):
+            n_harm_6 += 1
+    assert 0.06 <= (n_harm_6 / 200.0) <= 0.095
+
+    # Simulate 200 scores where native harmony is already 10% -> 0 procedural injections added
+    n_harm_10 = 0
+    proc_added = 0
+    for n_ready in range(200):
+        if n_ready % 10 == 0:
+            n_harm_10 += 1
+        elif bfr.should_inject_procedural_harmony(n_ready=n_ready, n_harm=n_harm_10):
+            n_harm_10 += 1
+            proc_added += 1
+    assert proc_added == 0
+
+
+def test_r1_generate_neg_controls_delegates_to_v3_stratified_plan() -> None:
+    import os
+    import shutil
+    import time
+    from collections import Counter
+
+    d_tmp = pathlib.Path(r"D:\tmp\rerender_full\tmp") / f"pytest_bfr_nc_{os.getpid()}_{int(time.time() * 1000)}"
+    d_tmp.mkdir(parents=True, exist_ok=True)
+    try:
+        rows = bfr.generate_neg_controls(
+            count=20,
+            out_dir=d_tmp,
+            master_seed=12345,
+            mscz_rs_commit="testcommit",
+            photo_rate=0.50,
+            landscape_rate=0.35,
+        )
+        assert len(rows) == 20
+        cats = Counter(r["neg_category"] for r in rows)
+        assert cats["blank_staves"] / 20 <= 0.35
+        assert cats["hard_confounder"] / 20 >= 0.30
+        for r in rows:
+            assert bfr.validate_canonical_row_schema(r) is None
+            assert r["bekerns"] == []
+            assert r["layer_mask"] == 15
+            assert r["provenance"]["engraver"] == "neg_control"
+            assert r["width"] <= bfr.MAX_IMAGE_WIDTH
+    finally:
+        shutil.rmtree(d_tmp, ignore_errors=True)

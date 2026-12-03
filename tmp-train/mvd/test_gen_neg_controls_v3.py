@@ -171,3 +171,28 @@ def test_legacy_exports_for_build_full_rerender_v1() -> None:
     assert len(gen.TITLES) > 0
     assert len(gen.COMPOSERS) > 0
     assert len(gen.PROGRAM_PARAGRAPHS) > 0
+
+
+def test_clamp_image_file_max_width_clamps_oversized_photo(d_tmp_dir: Path) -> None:
+    over_p = d_tmp_dir / "oversized_photo.jpg"
+    Image.new("RGB", (2640, 1980), (240, 240, 238)).save(over_p, format="JPEG", quality=88)
+    w, h, sf = gen.clamp_image_file_max_width(over_p, max_width=gen.MAX_IMAGE_WIDTH)
+    assert w == gen.MAX_IMAGE_WIDTH
+    assert h == int(round(1980 * (gen.MAX_IMAGE_WIDTH / 2640.0)))
+    assert sf < 1.0
+    with Image.open(over_p) as im:
+        assert im.size == (w, h)
+
+
+def test_clean_paper_canvas_neutral_not_yellowed() -> None:
+    import random
+
+    b_vals = []
+    for i in range(40):
+        rng = random.Random(100 + i)
+        np_rng = np.random.default_rng(100 + i)
+        im = gen._make_paper_canvas(160, 160, rng, np_rng, aged=(i % 3 == 0))
+        arr = np.asarray(im, dtype=np.float32)
+        # Approximate yellow cast (R+G)/2 - B; neutral ivory should stay very small
+        b_vals.append(float((0.5 * (arr[:, :, 0] + arr[:, :, 1]) - arr[:, :, 2]).mean()))
+    assert float(np.mean(b_vals)) <= 6.5, f"Paper canvas too yellowed: mean RGB-yellow={np.mean(b_vals):.2f}"

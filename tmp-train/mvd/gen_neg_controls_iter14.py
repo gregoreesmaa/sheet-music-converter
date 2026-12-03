@@ -287,48 +287,144 @@ def _make_paper_canvas(
     np_rng: np.random.Generator,
     aged: bool = False,
 ) -> Image.Image:
+    """Create a neutral white or light-ivory paper canvas matching positive score Lab stats (L*~91-93, a*~0.1, b* in [0, 3.0])."""
     if aged:
-        base_r = rng.randint(212, 244)
-        base_g = rng.randint(192, min(232, base_r - 5))
-        base_b = rng.randint(152, min(204, base_g - 12))
+        base_r = rng.randint(236, 251)
+        base_g = rng.randint(max(232, base_r - 2), base_r)
+        base_b = rng.randint(max(227, base_g - 4), base_g)
     else:
-        v = rng.randint(242, 255)
-        base_r, base_g, base_b = v, v, rng.randint(max(235, v - 6), v)
+        base_r = rng.randint(239, 254)
+        base_g = rng.randint(max(237, base_r - 2), base_r)
+        base_b = rng.randint(max(234, base_g - 2), base_g)
 
     arr = np.empty((h, w, 3), dtype=np.float32)
     arr[:, :, 0] = base_r
     arr[:, :, 1] = base_g
     arr[:, :, 2] = base_b
 
-    noise_std = rng.uniform(4.0, 11.0) if aged else rng.uniform(0.5, 2.8)
+    noise_std = rng.uniform(1.2, 3.8) if aged else rng.uniform(0.3, 1.5)
     if noise_std > 0.6:
         sh, sw = max(8, h // 16), max(8, w // 16)
-        mottle = np_rng.normal(0.0, noise_std * 0.9, size=(sh, sw)).astype(np.float32)
+        mottle = np_rng.normal(0.0, noise_std * 0.8, size=(sh, sw)).astype(np.float32)
         mottle_img = Image.fromarray(np.clip(mottle + 128.0, 0, 255).astype(np.uint8), mode="L")
         mottle_up = np.asarray(mottle_img.resize((w, h), Image.BILINEAR), dtype=np.float32) - 128.0
         arr += mottle_up[:, :, None]
-        fine = np_rng.normal(0.0, noise_std * 0.42, size=(h, w, 1)).astype(np.float32)
+        fine = np_rng.normal(0.0, noise_std * 0.35, size=(h, w, 1)).astype(np.float32)
         arr += fine
 
     if aged:
         yy = np.linspace(-1.0, 1.0, h, dtype=np.float32)[:, None]
         xx = np.linspace(-1.0, 1.0, w, dtype=np.float32)[None, :]
-        grad_x = rng.uniform(-16.0, 16.0) * xx
-        grad_y = rng.uniform(-16.0, 16.0) * yy
-        vig = -rng.uniform(4.0, 20.0) * (xx * xx + yy * yy)
+        grad_x = rng.uniform(-4.0, 4.0) * xx
+        grad_y = rng.uniform(-4.0, 4.0) * yy
+        vig = -rng.uniform(1.0, 6.0) * (xx * xx + yy * yy)
         arr += (grad_x + grad_y + vig)[:, :, None]
 
     return Image.fromarray(np.clip(arr, 0, 255).astype(np.uint8), mode="RGB")
 
 
+def _normalize_photo_degraded_file(
+    img_path: Path,
+    rng: random.Random,
+    max_width: int = MAX_IMAGE_WIDTH,
+    jpeg_quality: int = 88,
+) -> Tuple[int, int]:
+    """Trim extreme dark desk borders on ~82% of photo-degraded NC pages and balance exposure to match positive pages."""
+    with Image.open(img_path) as im:
+        rgb = im.convert("RGB")
+        w0, h0 = rgb.size
+        # Trim outer dark desk pad on ~82% of photo pages so border_dark matches positive pages (~7-10%)
+        if rng.random() < 0.82:
+            arr = np.asarray(rgb, dtype=np.uint8)
+            gray = arr.mean(axis=2)
+            # Find bounding box of non-desk page area (pixels > 100)
+            row_ok = (gray > 100).mean(axis=1) > 0.35
+            col_ok = (gray > 100).mean(axis=0) > 0.35
+            ys = np.where(row_ok)[0]
+            xs = np.where(col_ok)[0]
+            if len(ys) > h0 * 0.65 and len(xs) > w0 * 0.65:
+                # Keep a small random margin (0-1.5% inset into page) so no thick black desk remains
+                y0 = min(int(ys[0]) + int(h0 * rng.uniform(0.005, 0.025)), h0 // 4)
+                y1 = max(int(ys[-1]) - int(h0 * rng.uniform(0.005, 0.025)), (3 * h0) // 4)
+                x0 = min(int(xs[0]) + int(w0 * rng.uniform(0.005, 0.025)), w0 // 4)
+                x1 = max(int(xs[-1]) - int(w0 * rng.uniform(0.005, 0.025)), (3 * w0) // 4)
+                if (x1 - x0) > 200 and (y1 - y0) > 200:
+                    rgb = rgb.crop((x0, y0, x1, y1))
+
+        # Gently align mean exposure toward positive page brightness (target mean ~228..246)
+        arr_f = np.asarray(rgb, dtype=np.float32)
+        cur_mean = float(arr_f.mean())
+        target_mean = rng.uniform(228.0, 246.0)
+        if cur_mean > 1.0 and abs(cur_mean - target_mean) > 3.0:
+            delta = (target_mean - cur_mean) * 0.88
+            arr_f = np.clip(arr_f + delta, 0.0, 255.0)
+            rgb = Image.fromarray(arr_f.astype(np.uint8), mode="RGB")
+
+        w1, h1 = rgb.size
+        if w1 > max_width:
+            scale_factor = max_width / float(w1)
+            h1 = max(1, int(round(h1 * scale_factor)))
+            w1 = max_width
+            rgb = rgb.resize((w1, h1), Image.Resampling.LANCZOS)
+
+    tmp = img_path.with_suffix(".norm.tmp.jpg")
+    rgb.save(tmp, format="JPEG", quality=jpeg_quality, subsampling=2)
+    os.replace(tmp, img_path)
+    return w1, h1
+
+
+def _maybe_add_subtle_border(img: Image.Image, rng: random.Random, prob: float = 0.12) -> Image.Image:
+    """Match positive scanned-page border darkness (~10-12% of clean pages have subtle dark edge margins)."""
+    if rng.random() >= prob:
+        return img
+    draw = ImageDraw.Draw(img)
+    w, h = img.size
+    col_v = rng.randint(24, 64)
+    col = (col_v, col_v, col_v)
+    edges = rng.sample(["top", "bottom", "left", "right"], k=rng.randint(2, 4))
+    for edge in edges:
+        if edge == "top":
+            t = max(2, int(h * rng.uniform(0.012, 0.038)))
+            draw.rectangle((0, 0, w, t), fill=col)
+        elif edge == "bottom":
+            t = max(2, int(h * rng.uniform(0.012, 0.038)))
+            draw.rectangle((0, h - t, w, h), fill=col)
+        elif edge == "left":
+            t = max(2, int(w * rng.uniform(0.012, 0.038)))
+            draw.rectangle((0, 0, t, h), fill=col)
+        else:
+            t = max(2, int(w * rng.uniform(0.012, 0.038)))
+            draw.rectangle((w - t, 0, w, h), fill=col)
+    return img
+
+
+def clamp_image_file_max_width(
+    img_path: Path,
+    max_width: int = MAX_IMAGE_WIDTH,
+    jpeg_quality: int = 88,
+) -> Tuple[int, int, float]:
+    """Hard-clamp an on-disk image to `width <= max_width` (LANCZOS, atomic replace)."""
+    with Image.open(img_path) as im:
+        w0, h0 = im.size
+        if w0 <= max_width:
+            return w0, h0, 1.0
+        scale_factor = max_width / float(w0)
+        new_h = max(1, int(round(h0 * scale_factor)))
+        resized = im.convert("RGB").resize((max_width, new_h), Image.Resampling.LANCZOS)
+    tmp = img_path.with_suffix(".clamp.tmp.jpg")
+    resized.save(tmp, format="JPEG", quality=jpeg_quality, subsampling=2)
+    os.replace(tmp, img_path)
+    return max_width, new_h, scale_factor
+
+
 def _draw_foxing(img: Image.Image, rng: random.Random) -> None:
     draw = ImageDraw.Draw(img, "RGBA")
     w, h = img.size
-    for _ in range(rng.randint(8, 36)):
+    for _ in range(rng.randint(3, 12)):
         cx = rng.randint(0, w)
         cy = rng.randint(0, h)
-        r = rng.randint(2, max(6, min(w, h) // 70))
-        col = (rng.randint(130, 180), rng.randint(95, 145), rng.randint(55, 100), rng.randint(16, 48))
+        r = rng.randint(2, max(5, min(w, h) // 90))
+        col = (rng.randint(170, 205), rng.randint(155, 190), rng.randint(135, 170), rng.randint(10, 24))
         draw.ellipse((cx - r, cy - r, cx + r, cy + r), fill=col)
 
 
@@ -693,11 +789,11 @@ def _render_notebook_grid(
     scale = min(w, h) / 1400.0
     variant = rng.choice(["college_ruled", "graph_grid", "dot_grid", "ledger_pad"])
 
-    # Slight paper tint for modern legal/engineering pads
-    if not aged and rng.random() < 0.25:
-        tint = rng.choice([(252, 248, 214), (236, 248, 240), (242, 246, 252)])
+    # Subtle neutral paper tint for modern legal/engineering pads (keeps b* in [0, 3.0])
+    if not aged and rng.random() < 0.20:
+        tint = rng.choice([(252, 251, 244), (246, 252, 248), (248, 250, 254)])
         arr = np.asarray(img, dtype=np.float32)
-        arr = arr * 0.55 + np.array(tint, dtype=np.float32)[None, None, :] * 0.45
+        arr = arr * 0.85 + np.array(tint, dtype=np.float32)[None, None, :] * 0.15
         img = Image.fromarray(np.clip(arr, 0, 255).astype(np.uint8), mode="RGB")
         draw = ImageDraw.Draw(img)
 
@@ -1112,7 +1208,12 @@ def _render_ruled_or_blank(
     return img
 
 
-def _build_plan(count: int, seed: int) -> List[Dict[str, Any]]:
+def _build_plan(
+    count: int,
+    seed: int,
+    photo_rate: float = 0.50,
+    landscape_rate: float = 0.33,
+) -> List[Dict[str, Any]]:
     """Build a deterministic, stratified generation plan satisfying VARIANCE.md v3 §1.4.
 
     Guarantees:
@@ -1120,8 +1221,8 @@ def _build_plan(count: int, seed: int) -> List[Dict[str, Any]]:
       - prose_text:   32% (<= 35%), split across title_page, program_notes, multilingual_text
       - hard_confounder: 36% (>= 30%), split equally across notebook_grid, chord_lyric_sheet,
                          table_diagram_chart, unreadable_glare_blur
-      - landscape: 33% (within 25-40%), stratified across all canonical (H, W) buckets (>= 80% coverage)
-      - capture:   50/50 clean vs photo, stratified across subtypes & orientations
+      - landscape: ~33% (within 25-40%), stratified across all canonical (H, W) buckets (>= 80% coverage)
+      - capture:   photo_rate (default 50/50 clean vs photo), stratified across subtypes & orientations
     """
     if count <= 0:
         return []
@@ -1154,13 +1255,13 @@ def _build_plan(count: int, seed: int) -> List[Dict[str, Any]]:
     rng = random.Random(seed)
     rng.shuffle(items)
 
-    # Exact 33% landscape (strictly in [25%, 40%] for any count >= 10)
-    n_landscape = int(round(count * 0.33))
+    # Stratified landscape fraction (default 33%, strictly in [25%, 40%] for any count >= 10)
+    n_landscape = int(round(count * max(0.0, min(1.0, float(landscape_rate)))))
     orientations = ["landscape"] * n_landscape + ["portrait"] * (count - n_landscape)
     rng.shuffle(orientations)
 
-    # Exact 50/50 clean vs photo
-    n_photo = count // 2
+    # Stratified clean vs photo (default 50/50)
+    n_photo = int(round(count * max(0.0, min(1.0, float(photo_rate)))))
     captures = ["photo"] * n_photo + ["clean"] * (count - n_photo)
     rng.shuffle(captures)
 
@@ -1243,6 +1344,7 @@ def _render_one_item(
         img.save(stage_path, format="JPEG", quality=jpeg_q, subsampling=2)
         return {**spec, "stem": stem, "stage_path": stage_path}
 
+    img = _maybe_add_subtle_border(img, rng, prob=0.12)
     out_path = pages_dir / f"{stem}.jpg"
     img.save(out_path, format="JPEG", quality=jpeg_q, subsampling=2)
     return {**spec, "stem": stem, "final_path": out_path}
@@ -1268,6 +1370,11 @@ def _run_photo_degrade_batch_cpu(
     cmd = [
         str(photo_degrade_bin),
         "--cpu",
+        "--profile",
+        "office-scan",
+        "--strength",
+        "0.25",
+        "--coarsen-aging",
         "--input",
         str(stage_dir),
         "--out-dir",
@@ -1296,6 +1403,8 @@ def generate_neg_controls(
     photo_degrade_bin: Path = DEFAULT_PHOTO_DEGRADE_BIN,
     temp_root: Path = DEFAULT_TEMP_ROOT,
     workers: int = 0,
+    photo_rate: float = 0.50,
+    landscape_rate: float = 0.33,
 ) -> Dict[str, Any]:
     """Generate `count` VARIANCE.md v3 negative-control pages and write manifest.jsonl."""
     t0 = time.time()
@@ -1310,7 +1419,7 @@ def generate_neg_controls(
 
     font_paths = _discover_fonts()
     unicode_fonts = _discover_unicode_fonts()
-    plan = _build_plan(count=count, seed=seed)
+    plan = _build_plan(count=count, seed=seed, photo_rate=photo_rate, landscape_rate=landscape_rate)
     n_workers = workers if workers > 0 else min(8, max(1, os.cpu_count() or 4))
 
     try:
@@ -1354,15 +1463,13 @@ def generate_neg_controls(
                 params_json.unlink(missing_ok=True)
                 if not (final_path.is_file() and final_path.stat().st_size > 0):
                     raise RuntimeError(f"Missing photo-degrade output: {final_path}")
+                norm_rng = random.Random(_item_seed(seed ^ 0x5A5A5A5A, int(rec["idx"])))
+                w_out, h_out = _normalize_photo_degraded_file(final_path, norm_rng, max_width=MAX_IMAGE_WIDTH)
             else:
                 final_path = Path(rec["final_path"])
                 if not (final_path.is_file() and final_path.stat().st_size > 0):
                     raise RuntimeError(f"Missing clean output: {final_path}")
-
-            with Image.open(final_path) as im:
-                w_out, h_out = im.size
-            if w_out > MAX_IMAGE_WIDTH:
-                raise RuntimeError(f"Image exceeds max_width={MAX_IMAGE_WIDTH}: {final_path} ({w_out}x{h_out})")
+                w_out, h_out, _ = clamp_image_file_max_width(final_path, max_width=MAX_IMAGE_WIDTH)
 
             actual_orient = "landscape" if w_out > h_out else "portrait"
 

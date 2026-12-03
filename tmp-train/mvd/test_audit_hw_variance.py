@@ -579,3 +579,80 @@ def test_performance_60k_rows_under_50s():
     assert rep["row_count"] == 60000
     assert rep["p0_pass"] is True
     assert elapsed < 50.0, f"60k-row audit took {elapsed:.2f}s (> 50s budget)"
+
+
+def test_r1_fixes_work_id_bekern_paths_provenance_sp1024_license_and_multimanifest(tmp_path: Path):
+    # 1. extract_work_id must NOT collapse on source_id
+    r_a = {"source_id": "openscore_lieder", "xml_ref": {"sha256": "aaa"}, "image": "a.jpg"}
+    r_b = {"source_id": "openscore_lieder", "xml_ref": {"sha256": "bbb"}, "image": "b.jpg"}
+    assert ahv.extract_work_id(r_a) != ahv.extract_work_id(r_b)
+    assert ahv.extract_work_id(r_a) == "xml:aaa"
+
+    # 2. License normalization (CC0-1.0 == CC0 1.0, PDM-1.0 == PDM 1.0, CC-BY-4.0 == CC-BY 4.0)
+    assert ahv.normalize_license("CC0-1.0") == ahv.normalize_license("CC0 1.0") == "CC0 1.0"
+    assert ahv.normalize_license("PDM-1.0") == ahv.normalize_license("PDM 1.0") == "PDM 1.0"
+    assert ahv.normalize_license("CC-BY-4.0") == ahv.normalize_license("CC-BY 4.0") == "CC-BY 4.0"
+    assert ahv.check_license_compliance({"license": "CC0-1.0"}) == (True, "CC0 1.0")
+    assert ahv.check_license_compliance({"license": "PDM-1.0"}) == (True, "PDM 1.0")
+    assert ahv.check_license_compliance({"license": "CC-BY-4.0"}) == (True, "CC-BY 4.0")
+
+    # 3. bekern .txt/.bekern file paths on disk are read for harm, canon, L3, and notation tails
+    s0_bad_harm = tmp_path / "sys0.txt"
+    s0_bad_harm.write_text(
+        "<schema:full> <harm> Cdominant-seventh </text_span> clef-G-2 voice-2 quarter C 4 stacc dot bar",
+        encoding="utf-8",
+    )
+    s1_leak_schema = tmp_path / "sys1.bekern"
+    s1_leak_schema.write_text(
+        "<schema:full> clef-G-2 tup-open quarter D 4 bar",
+        encoding="utf-8",
+    )
+    r_disk = _make_v3_row(1, bekerns=[str(s0_bad_harm), str(s1_leak_schema)])
+    rep_disk = ahv.audit_rows([r_disk])
+    codes_disk = {b["code"] for b in rep_disk["p0_blockers"]}
+    assert "harm_regex_leak" in codes_disk
+    assert "bekern_canon_non_idempotent" in codes_disk
+    assert "l3_schema_full_not_s00_only" in codes_disk
+    assert rep_disk["notation_tail_distribution"]["multi_voice"]["count"] == 1
+    assert rep_disk["notation_tail_distribution"]["tuplet"]["count"] == 1
+
+    # 4. Nested provenance fallback + sp@1024 uses 1024 / max(w, h) + capture=='photo' enforces *_photo.jpg
+    r_prov_bad = _make_v3_row(
+        2,
+        width=1200,
+        height=1800,
+        capture="photo",
+        image="D:/tmp/item_00002_photo.png",  # photo capture without offline_degraded -> still must end in *_photo.jpg
+    )
+    del r_prov_bad["min_staff_space_px"]
+    del r_prov_bad["dpi"]
+    r_prov_bad["provenance"] = {
+        "min_staff_space_px": 7.0,  # 7.0 * (1024 / 1800) = 3.98 < 4.5! (would falsely pass with 1024 / 1200 = 5.97)
+        "dpi": 200,
+        "jpeg_quality": 85,
+        "layer3_counts": {"harm": 1},
+        "canonical_xml_sha256": "shared_prov_sha",
+        "degraded": True,
+    }
+    r_prov_val = _make_v3_row(3, split="val", xml_ref=None)
+    r_prov_val["provenance"] = {"canonical_xml_sha256": "shared_prov_sha"}
+    rep_prov = ahv.audit_rows([r_prov_bad, r_prov_val])
+    codes_prov = {b["code"] for b in rep_prov["p0_blockers"]}
+    assert "staff_space_1024_floor" in codes_prov
+    assert "photo_naming_not_photo_jpg" in codes_prov
+    assert "group_split_leak" in codes_prov
+    assert rep_prov["harm_audit"]["printed_harm_pages"] >= 1
+
+    # 5. Multi-manifest --strict evaluates corpus-ratio gates on COMBINED_ALL_MANIFESTS
+    full_rows = _make_compliant_full_corpus(100)
+    by_dom: Dict[str, List[Dict[str, Any]]] = {}
+    for r in full_rows:
+        by_dom.setdefault(r["domain"], []).append(r)
+    shard_paths = []
+    for dom, dom_rows in sorted(by_dom.items()):
+        sp = tmp_path / f"shard_{dom}.jsonl"
+        sp.write_text("\n".join(json.dumps(x) for x in dom_rows) + "\n", encoding="utf-8")
+        shard_paths.append(str(sp))
+    # Standalone neg_control shard has 100% NC (>4% hard cap), but combined has 3% NC -> must PASS --strict!
+    rc_multi = ahv.main(shard_paths + ["--strict", "--require-v3-schema"])
+    assert rc_multi == 0

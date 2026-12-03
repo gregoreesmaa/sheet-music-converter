@@ -237,7 +237,25 @@ HARM_LEAKED_ENUM_RE = re.compile(
     r"(?:dominant-|major-|minor-|diminished|augmented|suspended-|half-diminished)",
     re.IGNORECASE,
 )
-_HARM_TAG_SPAN_RE = re.compile(r"<harm>\s*(.*?)\s*(?:</harm>|<end_harm>|(?=<[a-z_]+>)|$)")
+_HARM_TAG_SPAN_RE = re.compile(r"<harm>\s*(.*?)\s*(?:</harm>|</text_span>|<end_harm>|(?=<[a-z_]+>)|$)")
+_BEKERN_PATH_RE = re.compile(r"^[^\r\n]{1,512}\.(?:txt|bekern)$", re.IGNORECASE)
+
+# Corpus-ratio P0 codes evaluated on COMBINED_ALL_MANIFESTS in multi-manifest --strict mode
+CORPUS_RATIO_P0_CODES = frozenset({
+    "pseudo_share_cap",
+    "neg_control_hard_cap",
+    "neg_control_band",
+    "harm_page_rate",
+    "real_hw_era_unknown_cap",
+    "real_hw_era_18c_cap",
+    "real_hw_era_19c_floor",
+    "real_hw_era_20c_21c_floor",
+    "synth_hw_era_unknown_cap",
+    "synth_hw_era_20c_21c_band",
+    "global_p_eff_band",
+    "composer_cap_exceeded",
+    "work_cap_exceeded",
+})
 
 # EvalBlocklist explicit tokens (§6.1 — suite31_hw 45p + NorthStar v0.2 + gate20 + mozart-k458)
 EXPLICIT_EVAL_SUBSTRINGS: Tuple[str, ...] = (
@@ -609,9 +627,67 @@ def extract_composer(row: Dict[str, Any]) -> Tuple[str, str]:
     return "unknown", ""
 
 
+def _get_field(row: Dict[str, Any], *keys: str) -> Any:
+    """Look up keys at top-level of `row`, falling back to nested `row['provenance']`."""
+    for k in keys:
+        v = row.get(k)
+        if v is not None:
+            return v
+    prov = row.get("provenance")
+    if isinstance(prov, dict):
+        for k in keys:
+            v = prov.get(k)
+            if v is not None:
+                return v
+    return None
+
+
+def resolve_bekern_entry(
+    entry: Any,
+    cache: Optional[Dict[str, Optional[str]]] = None,
+    max_bytes: int = 512 * 1024,
+) -> Optional[str]:
+    """Resolve a `bekerns` entry: inline bekern text, or read `.txt`/`.bekern` file on disk.
+
+    Returns None when `entry` is not a str or is a `.txt`/`.bekern` path not present on disk.
+    """
+    if not isinstance(entry, str):
+        return None
+    s = entry.strip()
+    if not s:
+        return ""
+    if _BEKERN_PATH_RE.match(s):
+        if cache is not None and s in cache:
+            return cache[s]
+        val: Optional[str] = None
+        if os.path.isfile(s):
+            try:
+                with open(s, "rb") as fh:
+                    raw = fh.read(max_bytes)
+                val = raw.decode("utf-8", errors="replace")
+            except Exception:
+                val = None
+        if cache is not None and len(cache) < 50000:
+            cache[s] = val
+        return val
+    return entry
+
+
+def normalize_license(lic: str) -> str:
+    """Normalize equivalent permissive license spellings (CC0-1.0 == CC0 1.0, PDM-1.0 == PDM 1.0, CC-BY-4.0 == CC-BY 4.0)."""
+    s = re.sub(r"\s+", " ", (lic or "").strip())
+    if not s or BLOCKED_LICENSE_RE.search(s):
+        return s
+    s = re.sub(r"^(?:cc0|cc[\s\-]*zero)(?:[\s\-]*1\.0)?(?=$|\s|\()", "CC0 1.0", s, flags=re.IGNORECASE)
+    s = re.sub(r"^pdm(?:[\s\-]*1\.0)?(?=$|\s|\()", "PDM 1.0", s, flags=re.IGNORECASE)
+    s = re.sub(r"^cc[\s\-]*by(?:[\s\-]*4\.0)?(?=$|\s|\()", "CC-BY 4.0", s, flags=re.IGNORECASE)
+    s = re.sub(r"^apache[\s\-]*2\.0(?=$|\s|\()", "Apache 2.0", s, flags=re.IGNORECASE)
+    return s
+
+
 def extract_work_id(row: Dict[str, Any]) -> str:
     """Return a canonical work-level identifier for per-work concentration checks."""
-    for k in ("archive_work_id", "work_id", "digital_work_id", "rism_id", "catalog_id", "slub_id", "source_id"):
+    for k in ("archive_work_id", "work_id", "digital_work_id", "rism_id", "catalog_id", "slub_id"):
         v = row.get(k)
         if v is not None and str(v).strip():
             return f"{k}:{str(v).strip()}"
@@ -947,7 +1023,10 @@ def validate_harm_span(text: str) -> Optional[str]:
     return None
 
 
-def extract_harm_spans(row: Dict[str, Any]) -> List[str]:
+def extract_harm_spans(
+    row: Dict[str, Any],
+    bekern_cache: Optional[Dict[str, Optional[str]]] = None,
+) -> List[str]:
     spans: List[str] = []
     if isinstance(row.get("harm_spans"), list):
         for s in row["harm_spans"]:
@@ -955,7 +1034,8 @@ def extract_harm_spans(row: Dict[str, Any]) -> List[str]:
                 spans.append(s)
     bekerns = row.get("bekerns")
     if isinstance(bekerns, list):
-        for sys_txt in bekerns:
+        for sys_entry in bekerns:
+            sys_txt = resolve_bekern_entry(sys_entry, cache=bekern_cache)
             if isinstance(sys_txt, str) and "<harm>" in sys_txt:
                 for m in _HARM_TAG_SPAN_RE.finditer(sys_txt):
                     spans.append(m.group(1))
@@ -1046,11 +1126,14 @@ def check_license_compliance(row: Dict[str, Any]) -> Tuple[bool, str]:
     if not licenses_found:
         return False, "missing_or_unknown_license"
 
+    norm_licenses: List[str] = []
     for lic in licenses_found:
         if BLOCKED_LICENSE_RE.search(lic):
             return False, f"blocked_license:{lic}"
-        if not ALLOWED_LICENSE_RE.match(lic.strip()):
+        lic_norm = normalize_license(lic)
+        if not ALLOWED_LICENSE_RE.match(lic_norm):
             return False, f"non_allowlisted_license:{lic}"
+        norm_licenses.append(lic_norm)
 
     # 20c PD gate (§6.1 line 3)
     # 1. Check XML/row rights/creator text for copyright markers
@@ -1061,7 +1144,7 @@ def check_license_compliance(row: Dict[str, Any]) -> Tuple[bool, str]:
                 return False, f"pd_20c_copyright_marker:{rk}"
 
     # 2. If relying on PD/PDM (not CC0/CC-BY/MIT/Apache-2.0) and death_year > 1950 -> reject
-    all_modern_open = all(bool(MODERN_OPEN_LICENSE_RE.match(l.strip())) for l in licenses_found)
+    all_modern_open = all(bool(MODERN_OPEN_LICENSE_RE.match(l.strip())) for l in norm_licenses)
     if not all_modern_open:
         death_yr = _extract_death_year(row)
         if death_yr is not None and death_yr > 1950:
@@ -1075,7 +1158,7 @@ def check_license_compliance(row: Dict[str, Any]) -> Tuple[bool, str]:
             if not is_trad:
                 return False, f"pd_20c_death_after_1950:{death_yr}"
 
-    return True, licenses_found[0]
+    return True, norm_licenses[0]
 
 
 def check_eval_blocklist(
@@ -1230,7 +1313,7 @@ def _dist_dict(counter: Counter, total: int) -> Dict[str, Dict[str, Any]]:
 
 def _extract_group_keys(row: Dict[str, Any]) -> List[str]:
     keys: List[str] = []
-    sha = row.get("canonical_xml_sha256")
+    sha = _get_field(row, "canonical_xml_sha256")
     if not sha and isinstance(row.get("xml_ref"), dict):
         sha = row["xml_ref"].get("sha256")
     if isinstance(sha, str) and sha.strip():
@@ -1330,6 +1413,7 @@ def _spot_check_pixels(
 def _spot_check_bekern_canon(
     rows: Sequence[Dict[str, Any]],
     sample_n: int = 500,
+    bekern_cache: Optional[Dict[str, Optional[str]]] = None,
 ) -> Dict[str, Any]:
     """Sample up to `sample_n` rows with non-empty `bekerns` and verify `bekern_canon` idempotency."""
     res: Dict[str, Any] = {
@@ -1357,11 +1441,13 @@ def _spot_check_bekern_canon(
         picked = candidates
 
     for row_idx, bk in picked:
-        res["checked_rows"] += 1
+        row_checked = False
         row_bad = False
-        for sys_idx, s in enumerate(bk):
+        for sys_idx, entry in enumerate(bk):
+            s = resolve_bekern_entry(entry, cache=bekern_cache)
             if not isinstance(s, str) or not s.strip():
                 continue
+            row_checked = True
             res["checked_systems"] += 1
             canon = _bekern_canon.canonicalize_bekern_text(s)
             if canon != s:
@@ -1369,6 +1455,8 @@ def _spot_check_bekern_canon(
                 if len(res["samples"]) < 10:
                     res["samples"].append(f"row {row_idx} sys {sys_idx}: non_idempotent")
                 break
+        if row_checked:
+            res["checked_rows"] += 1
         if row_bad:
             res["non_idempotent_rows"] += 1
     return res
@@ -1449,6 +1537,7 @@ def audit_rows(
     row_list = list(rows)
     total = len(row_list)
     bl_re = eval_blocklist_re or _DEFAULT_EVAL_BLOCKLIST_RE
+    bekern_cache: Dict[str, Optional[str]] = {}
 
     composer_counts: Counter = Counter()
     work_counts: Counter = Counter()
@@ -1612,19 +1701,24 @@ def audit_rows(
             elif w > MAX_WIDTH_PX:
                 max_width_exceeded_count += 1
 
-        sp_raw = row.get("min_staff_space_px", row.get("staff_space_px"))
+        sp_raw = _get_field(row, "min_staff_space_px", "staff_space_px")
+        sp_1024 = _get_field(row, "sp_at_1024", "staff_space_at_1024", "sp1024")
         if isinstance(sp_raw, (int, float)):
             if sp_raw < MIN_STAFF_SPACE_RAW_PX:
                 staff_space_raw_fail_count += 1
-            if isinstance(w, (int, float)) and w > 1024 and row.get("sp_at_1024") is None:
-                sp_1024_est = float(sp_raw) * (1024.0 / float(w))
+            if (
+                sp_1024 is None
+                and isinstance(w, (int, float))
+                and isinstance(h, (int, float))
+                and max(w, h) > 1024
+            ):
+                sp_1024_est = float(sp_raw) * (1024.0 / float(max(w, h)))
                 if sp_1024_est < MIN_STAFF_SPACE_1024_PX:
                     staff_space_1024_fail_count += 1
-        sp_1024 = row.get("sp_at_1024", row.get("staff_space_at_1024", row.get("sp1024")))
         if isinstance(sp_1024, (int, float)) and sp_1024 < MIN_STAFF_SPACE_1024_PX:
             staff_space_1024_fail_count += 1
 
-        dpi = row.get("dpi")
+        dpi = _get_field(row, "dpi")
         if isinstance(dpi, (int, float)) and dpi > 0:
             if dpi > 300:
                 dpi_bucket_counts[">300"] += 1
@@ -1639,7 +1733,7 @@ def audit_rows(
             else:
                 dpi_bucket_counts["<115"] += 1
 
-        jq = row.get("jpeg_quality", row.get("jpeg_q"))
+        jq = _get_field(row, "jpeg_quality", "jpeg_q")
         if isinstance(jq, (int, float)):
             jpeg_q_total += 1
             if jq < 65:
@@ -1648,7 +1742,7 @@ def audit_rows(
         # Axis 4.2: Double-degradation & `*_photo.jpg` / `_PRE_DEGRADED_RE` consistency
         img_path = get_image_path(row)
         img_name = Path(img_path).name if img_path else ""
-        if row.get("double_degraded") or (img_name and _DOUBLE_DEG_NAME_RE.search(img_name)):
+        if _get_field(row, "double_degraded") or (img_name and _DOUBLE_DEG_NAME_RE.search(img_name)):
             double_deg_count += 1
         if row.get("do_archival") and (domain in REAL_HW_DOMAINS or domain in SYNTH_HW_DOMAINS):
             do_archival_hw_count += 1
@@ -1671,7 +1765,8 @@ def audit_rows(
                 if not matches_pre_deg:
                     photo_missing_marker_count += 1
                 is_offline_photo = bool(
-                    row.get("offline_degraded")
+                    row.get("capture") == "photo"
+                    or _get_field(row, "offline_degraded", "degraded")
                     or "photo-degrade" in str(row.get("generator") or "").lower()
                     or "photo_degrade" in str(row.get("generator") or "").lower()
                 )
@@ -1691,7 +1786,7 @@ def audit_rows(
                 neg_control_bad_mask_count += 1
 
         # Axis 1.4: <harm> rate & regex leaks
-        harm_spans = extract_harm_spans(row)
+        harm_spans = extract_harm_spans(row, bekern_cache=bekern_cache)
         for hs in harm_spans:
             herr = validate_harm_span(hs)
             if herr:
@@ -1699,15 +1794,16 @@ def audit_rows(
                 if len(harm_leak_samples) < 10:
                     harm_leak_samples.append(f"row {idx}:{herr}")
 
+        l3c_raw = _get_field(row, "layer3_counts")
+        l3c = l3c_raw if isinstance(l3c_raw, dict) else {}
         if domain == "printed":
             has_bk_or_harm_meta = (
                 (isinstance(bekerns, list) and len(bekerns) > 0)
                 or "has_harm" in row
-                or isinstance(row.get("layer3_counts"), dict)
+                or isinstance(l3c_raw, dict)
             )
             if has_bk_or_harm_meta:
                 printed_bekern_pages += 1
-                l3c = row.get("layer3_counts") if isinstance(row.get("layer3_counts"), dict) else {}
                 if harm_spans or row.get("has_harm") or int(l3c.get("harm", 0) or 0) > 0:
                     printed_harm_pages += 1
 
@@ -1722,33 +1818,37 @@ def audit_rows(
                     l3_mask15_incomplete_count += 1
 
         if isinstance(bekerns, list) and bekerns:
-            bekern_pages_total += 1
-            for s_idx, sys_txt in enumerate(bekerns):
-                if isinstance(sys_txt, str):
+            resolved_sys: List[Tuple[int, str]] = []
+            for s_idx, sys_entry in enumerate(bekerns):
+                sys_txt = resolve_bekern_entry(sys_entry, cache=bekern_cache)
+                if isinstance(sys_txt, str) and sys_txt:
+                    resolved_sys.append((s_idx, sys_txt))
                     if s_idx > 0 and "<schema:full>" in sys_txt:
                         l3_schema_full_leak_count += 1
-            joined_bk = " ".join(s for s in bekerns if isinstance(s, str))
-            if len(joined_bk.split()) > MAX_TOKENS_PER_HEAD:
-                l3_tok_overflow_count += 1
-            # P1 notation tails
-            if "voice-2" in joined_bk:
-                notation_tail_counts["multi_voice"] += 1
-            if "xstaff-" in joined_bk:
-                notation_tail_counts["xstaff"] += 1
-            if "grace" in joined_bk or "cue" in joined_bk:
-                notation_tail_counts["grace_cue"] += 1
-            if "tup-open" in joined_bk:
-                notation_tail_counts["tuplet"] += 1
-            if "tremolo" in joined_bk:
-                notation_tail_counts["tremolo"] += 1
-            if "bar-repeat" in joined_bk or "volta-" in joined_bk:
-                notation_tail_counts["repeat"] += 1
-            if "mrep-" in joined_bk:
-                notation_tail_counts["mrep"] += 1
-            if "clef-p-2" in joined_bk or "nh-x" in joined_bk:
-                notation_tail_counts["percussion"] += 1
-            if "nh-slash" in joined_bk:
-                notation_tail_counts["slash"] += 1
+            if resolved_sys:
+                bekern_pages_total += 1
+                joined_bk = " ".join(txt for _, txt in resolved_sys)
+                if len(joined_bk.split()) > MAX_TOKENS_PER_HEAD:
+                    l3_tok_overflow_count += 1
+                # P1 notation tails
+                if "voice-2" in joined_bk:
+                    notation_tail_counts["multi_voice"] += 1
+                if "xstaff-" in joined_bk:
+                    notation_tail_counts["xstaff"] += 1
+                if "grace" in joined_bk or "cue" in joined_bk:
+                    notation_tail_counts["grace_cue"] += 1
+                if "tup-open" in joined_bk:
+                    notation_tail_counts["tuplet"] += 1
+                if "tremolo" in joined_bk:
+                    notation_tail_counts["tremolo"] += 1
+                if "bar-repeat" in joined_bk or "volta-" in joined_bk:
+                    notation_tail_counts["repeat"] += 1
+                if "mrep-" in joined_bk:
+                    notation_tail_counts["mrep"] += 1
+                if "clef-p-2" in joined_bk or "nh-x" in joined_bk:
+                    notation_tail_counts["percussion"] += 1
+                if "nh-slash" in joined_bk:
+                    notation_tail_counts["slash"] += 1
 
         if isinstance(row.get("n_music_ids"), int) and row["n_music_ids"] > MAX_TOKENS_PER_HEAD:
             l3_tok_overflow_count += 1
@@ -1817,7 +1917,7 @@ def audit_rows(
                 provenance_present[pf] += 1
 
     # Spot checks: bekern_canon idempotency & pixel hygiene
-    canon_audit = _spot_check_bekern_canon(row_list, sample_n=canon_sample_n)
+    canon_audit = _spot_check_bekern_canon(row_list, sample_n=canon_sample_n, bekern_cache=bekern_cache)
     pixel_audit = _spot_check_pixels(row_list, sample_n=pixel_sample_n) if check_pixels else {
         "checked": 0,
         "corrupt_count": 0,
@@ -2375,6 +2475,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         variance_stats=var_stats,
     )
 
+    is_multi = len(args.manifests) > 1
     for mpath_str in args.manifests:
         p = Path(mpath_str)
         if not p.exists():
@@ -2385,12 +2486,20 @@ def main(argv: Optional[List[str]] = None) -> int:
         rep = audit_rows(rows, name=label, **audit_kwargs)
         manifest_reports[str(p)] = rep
         all_rows.extend(rows)
-        if not rep["p0_pass"]:
-            any_p0_fail = True
+        if not is_multi:
+            if not rep["p0_pass"]:
+                any_p0_fail = True
+        else:
+            # In multi-manifest mode, corpus-ratio P0 gates are evaluated on COMBINED_ALL_MANIFESTS;
+            # only non-ratio per-row P0 blockers on individual shards fail directly.
+            for b in rep.get("p0_blockers", []):
+                code = str(b.get("code", ""))
+                if code not in CORPUS_RATIO_P0_CODES and not code.startswith("domain_p_eff_band:"):
+                    any_p0_fail = True
 
     combined = (
         audit_rows(all_rows, name="COMBINED_ALL_MANIFESTS", **audit_kwargs)
-        if len(args.manifests) > 1
+        if is_multi
         else None
     )
     if combined is not None and not combined["p0_pass"]:
