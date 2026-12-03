@@ -144,15 +144,31 @@ COPYRIGHT_RISK_RE = re.compile(
     r"morricone|hans zimmer|hisaishi|yiruma|einaudi|tiersen|piaf|aznavour|jacques brel|"
     r"brassens|gainsbourg|legrand|poulenc|milhaud|honegger|villa-lobos|joaquin rodrigo|"
     r"hindemith|khachaturian|kabalevsky|carl orff|vaughan williams|william walton|"
-    r"takemitsu|penderecki|arvo part|philip glass|steve reich|john adams)",
+    r"takemitsu|penderecki|arvo part|philip glass|steve reich|john adams|"
+    r"jacob gade|pham duy|phạm duy)",
     re.IGNORECASE,
 )
 
-COPYRIGHT_XML_RE = re.compile(r"(©|copyright|all rights reserved)", re.IGNORECASE)
+COPYRIGHT_XML_RE = re.compile(
+    r"(©|copyright|all rights reserved|non-?profit|non-?commercial|personal\s+use|educational\s+use)",
+    re.IGNORECASE,
+)
+NON_COMMERCIAL_RIGHTS_RE = re.compile(
+    r"(non-?profit|non-?commercial|personal\s+use|educational\s+use)",
+    re.IGNORECASE,
+)
 PD_WAIVER_RE = re.compile(r"(copyright\s+waiver|cc0|public\s+domain\s+dedication|no\s+copyright|pdm\s*1\.0)", re.IGNORECASE)
+# Reject Latin-1 mojibake-corrupted metadata (broken UTF-8 decoded as Latin-1, e.g. Korean/CJK/Cyrillic/Vietnamese/UTF-8 accents)
+MOJIBAKE_RE = re.compile(
+    r"([\x80-\x9f\ufffd]|"
+    r"[ÃÂÐÑÒÓÔÕÖàáâãäåæçèéêëìíîï][\x80-\xbf]|"
+    r"[ÃÂÐÑÒÓÔÕÖëìíîï]{2,})"
+)
 
 
 def _is_restrictive_rights(val: str) -> bool:
+    if NON_COMMERCIAL_RIGHTS_RE.search(val):
+        return True
     if PD_WAIVER_RE.search(val):
         return False
     return bool(COPYRIGHT_XML_RE.search(val))
@@ -740,18 +756,26 @@ def is_clean_permissive_score(r: Dict[str, Any], xml_text: str) -> bool:
         return False
     title = str(r.get("title") or "")
     comp = str(r.get("composer") or "")
+    if MOJIBAKE_RE.search(title) or MOJIBAKE_RE.search(comp):
+        return False
     combined = f"{title} {comp}".lower()
     if any(q in combined for q in QUARANTINE_SUBSTRINGS):
         return False
     if PROFANITY_SPAM_RE.search(combined) or COPYRIGHT_RISK_RE.search(combined):
         return False
+    if NON_COMMERCIAL_RIGHTS_RE.search(combined):
+        return False
     if POST_1950_DEATH_RE.search(combined):
         return False
-    # Check XML metadata & lyric/text tags for copyright, post-1950 arrangers, or profanity/spam
+    # Check XML metadata & lyric/text tags for copyright, non-commercial rights, mojibake, post-1950 arrangers, or profanity/spam
     for tag in ("rights", "credit-words", "creator", "work-title", "movement-title", "part-name", "words", "text"):
         for m in re.finditer(rf"<{tag}[^>]*>([^<]+)</{tag}>", xml_text, re.IGNORECASE):
             val = m.group(1)
             if tag == "rights" and _is_restrictive_rights(val):
+                return False
+            if tag in ("rights", "credit-words") and NON_COMMERCIAL_RIGHTS_RE.search(val):
+                return False
+            if tag in ("work-title", "movement-title", "creator", "credit-words", "part-name", "rights") and MOJIBAKE_RE.search(val):
                 return False
             if PROFANITY_SPAM_RE.search(val):
                 return False
@@ -1213,6 +1237,38 @@ def build_repertoire_entries(
         elif tb == "target_C_mid_piece_swap" and len(cands_by_bucket["cond_inst_change"]) < 12:
             cands_by_bucket["cond_inst_change"].append({**r, "_path": p, "_src": "part1_conductor"})
 
+    # Prefer verified PD sources (pool3: digital_scores_pd, composers dead <= 1950) FIRST for utf8_lyrics
+    # (and also collect figured_bass / pedal / octave_shift / rehearsal) before falling back to pool2 (PDMX).
+    utf8_pd_composers: Counter[str] = Counter()
+    for r in pool3:
+        if all(len(cands_by_bucket[b]) >= 10 for b in ("figured_bass", "pedal", "utf8_lyrics", "octave_shift", "rehearsal")):
+            break
+        p = Path(r["musicxml"])
+        if not p.is_file():
+            continue
+        if r.get("license") not in ALLOWED_LICENSES:
+            continue
+        if _overlaps_repertoire_tails(r, p, disjoint):
+            continue
+        try:
+            txt = read_musicxml_text(p)
+        except Exception:
+            continue
+        if not is_clean_permissive_score(r, txt):
+            continue
+        feats = detect_xml_features(txt)
+        comp_key = _norm_title(str(r.get("composer") or ""))
+        if "chopin" in comp_key or "chopipn" in comp_key:
+            comp_key = "chopin"
+        if "utf8_lyrics" in feats and len(cands_by_bucket["utf8_lyrics"]) < 10:
+            # Diversify composers (<=2 per composer) and skip composers with post-1950 death dates
+            if "quilter" not in comp_key and utf8_pd_composers[comp_key] < 2:
+                cands_by_bucket["utf8_lyrics"].append({**r, "_path": p, "_src": "digital_scores_pd", "_feats": sorted(feats)})
+                utf8_pd_composers[comp_key] += 1
+        for feat_key in ("figured_bass", "pedal", "octave_shift", "rehearsal"):
+            if feat_key in feats and len(cands_by_bucket[feat_key]) < 10:
+                cands_by_bucket[feat_key].append({**r, "_path": p, "_src": "digital_scores_pd", "_feats": sorted(feats)})
+
     # Scan pool2 (single-part, multirest, perc, tab, harmony, slash, rehearsal, pedal, octave_shift, utf8_lyrics)
     for r in pool2:
         p = Path(r["path"])
@@ -1245,28 +1301,6 @@ def build_repertoire_entries(
         for feat_key in ("figured_bass", "percussion", "tab", "rehearsal", "pedal", "octave_shift", "utf8_lyrics"):
             if feat_key in feats and len(cands_by_bucket[feat_key]) < 12:
                 cands_by_bucket[feat_key].append({**r, "_path": p, "_src": "part2_single_rare", "_feats": sorted(feats)})
-
-    # Top up figured_bass / pedal / utf8_lyrics / octave_shift from pool3 (PD digital scores) if needed
-    for r in pool3:
-        if all(len(cands_by_bucket[b]) >= 10 for b in ("figured_bass", "pedal", "utf8_lyrics", "octave_shift", "rehearsal")):
-            break
-        p = Path(r["musicxml"])
-        if not p.is_file():
-            continue
-        if r.get("license") not in ALLOWED_LICENSES:
-            continue
-        if _overlaps_repertoire_tails(r, p, disjoint):
-            continue
-        try:
-            txt = read_musicxml_text(p)
-        except Exception:
-            continue
-        if not is_clean_permissive_score(r, txt):
-            continue
-        feats = detect_xml_features(txt)
-        for feat_key in ("figured_bass", "pedal", "utf8_lyrics", "octave_shift", "rehearsal"):
-            if feat_key in feats and len(cands_by_bucket[feat_key]) < 10:
-                cands_by_bucket[feat_key].append({**r, "_path": p, "_src": "digital_scores_pd", "_feats": sorted(feats)})
 
     from omr_northstar import cer, scoring  # type: ignore
 
@@ -1557,14 +1591,18 @@ def validate_manifest_part(manifest_path: Path, disjoint: Optional[Dict[str, Any
             f"s_note={res.s_note}, s_struct={res.s_struct}, bsvr={res.bsvr}, wfpp={res.wfpp}, q={ps.q_score}"
         )
 
-        # Check copyright & profanity cleanliness on GT XML & metadata
+        # Check copyright, non-commercial rights, mojibake & profanity cleanliness on GT XML & metadata
         prov = p["provenance"]
         meta_str = f"{prov.get('title','')} {prov.get('composer','')}"
         assert not COPYRIGHT_RISK_RE.search(meta_str), f"Copyright risk on {pid}: {meta_str}"
         assert not PROFANITY_SPAM_RE.search(meta_str), f"Profanity/spam risk on {pid}: {meta_str}"
+        assert not MOJIBAKE_RE.search(meta_str), f"Mojibake metadata on {pid}: {meta_str}"
         assert not PROFANITY_SPAM_RE.search(xml_txt), f"Profanity/spam in XML on {pid}"
         for m in re.finditer(r"<rights[^>]*>([^<]+)</rights>", xml_txt, re.IGNORECASE):
-            assert not _is_restrictive_rights(m.group(1)), f"Copyright marker in <rights> on {pid}: {m.group(1)}"
+            assert not _is_restrictive_rights(m.group(1)), f"Copyright/nonprofit marker in <rights> on {pid}: {m.group(1)}"
+        for m in re.finditer(r"<credit-words[^>]*>([^<]+)</credit-words>", xml_txt, re.IGNORECASE):
+            assert not NON_COMMERCIAL_RIGHTS_RE.search(m.group(1)), f"Non-commercial marker in <credit-words> on {pid}: {m.group(1)}"
+            assert not MOJIBAKE_RE.search(m.group(1)), f"Mojibake in <credit-words> on {pid}: {m.group(1)}"
 
         domains[p["domain"]] += 1
         tiers[p["tier"]] += 1
