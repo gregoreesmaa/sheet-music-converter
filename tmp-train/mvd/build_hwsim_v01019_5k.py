@@ -496,7 +496,7 @@ def main() -> int:
     ap.add_argument("--photo-rate", type=float, default=0.65)
     ap.add_argument("--landscape-rate", type=float, default=0.36)
     ap.add_argument("--seed", type=int, default=20261230)
-    ap.add_argument("--era-mode", choices=["mixed", "historical_only"], default="mixed")
+    ap.add_argument("--era-mode", choices=["mixed", "historical_only", "modern_only"], default="mixed")
     ap.add_argument("--stem-prefix", default="hw19")
     ap.add_argument("--manifest-name", default="manifest.jsonl")
     args = ap.parse_args()
@@ -524,6 +524,8 @@ def main() -> int:
 
     # Interleaved era schedule: 57% 20c_21c (all 5 modern presets) + 25% 19c + 18% <=18c
     def _pick_era(i: int) -> Tuple[str, Optional[str]]:
+        if args.era_mode == "modern_only":
+            return "20c_21c", MODERN_PRESETS[i % len(MODERN_PRESETS)]
         if args.era_mode == "historical_only":
             # 1250 19c / 900 <=18c = 58.1% 19c / 41.9% <=18c
             return ("19c", None) if ((i * 37 + 7) % 100) < 58 else ("<=18c", None)
