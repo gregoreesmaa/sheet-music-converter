@@ -31,6 +31,7 @@ from __future__ import annotations
 
 import argparse
 import collections
+from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import json
 import os
@@ -64,7 +65,14 @@ PHOTO_DEGRADE_BIN = (
 DEFAULT_V03_BLOCKLIST = pathlib.Path(r"D:\tmp\northstar-eval-pack-v0.3\v03_eval_blocklist.json")
 DEFAULT_BAD_HW_BLOCKLIST = pathlib.Path(r"D:\tmp\real_hw_train_diag\pruned_bad_real_hw_blocklist.json")
 
-PRE_DEGRADED_RE = re.compile(r"(_photo|_deg|_degraded|degraded10)", re.I)
+# Exact `_PRE_DEGRADED_RE` from `uni_omr.py` / `audit_hw_variance.py` (§4.2)
+PRE_DEGRADED_RE = re.compile(r"(?:degraded|photo|_d\d+)", re.I)
+MAX_TOKENS_PER_HEAD = 3950
+
+try:
+    import bekern_canon as _bekern_canon  # type: ignore
+except Exception:
+    _bekern_canon = None
 
 QUARANTINE_SUBSTRINGS = (
     "cvc-muscima",
@@ -141,13 +149,13 @@ DOMAIN_MAP = {
 DEFAULT_SOURCES: List[Tuple[str, pathlib.Path]] = [
     ("iter19_lm15", pathlib.Path(r"D:\tmp\iter19_bekern_full\manifest_bekern_full_text.jsonl")),
     ("phase1_printed_10k", pathlib.Path(r"D:\tmp\rerender_full\phase1_printed_10k\manifest.jsonl")),
-    ("jazz_slash_shape", pathlib.Path(r"D:\tmp\hw_scale_100x\jazz_slash_shape_distractors\manifest.jsonl")),
-    ("multilingual_l3", pathlib.Path(r"D:\tmp\hw_scale_100x\multilingual_l3_boost\manifest.jsonl")),
     ("variance_boost_1200", pathlib.Path(r"D:\tmp\rerender_full\variance_boost_1200\manifest.jsonl")),
     ("nonlatin_unicode", pathlib.Path(r"D:\tmp\rerender_full\nonlatin_unicode_boost\manifest.jsonl")),
     ("instruments_5k", pathlib.Path(r"D:\tmp\rerender_full\instruments_5k\manifest.jsonl")),
     ("neg_controls_v3", pathlib.Path(r"D:\tmp\neg-controls-v3\manifest.jsonl")),
 ]
+
+IMAGE_EXTS = frozenset({".png", ".jpg", ".jpeg", ".webp", ".tif", ".tiff", ".bmp"})
 
 
 def norm_path(p: str) -> str:
@@ -377,8 +385,11 @@ def infer_style_purpose(row: Dict[str, Any], domain: str, era: str, tier: str) -
 def check_and_nfc_bekerns(
     bekern_paths: List[str],
     nfc_dir: pathlib.Path,
+    *,
+    strip_s01_schema_full: bool = True,
 ) -> Tuple[Optional[List[str]], bool, str, Optional[str]]:
-    """Verify `<schema:full>` on s00 only, verify files exist, enforce NFC normalization.
+    """Verify `<schema:full>` on s00, strip any redundant `<schema:full>` on s01+,
+    enforce `bekern_canon` idempotency, Unicode NFC, and `<= 3950` token budget.
 
     Returns (final_paths_or_None, has_harm, s0_head, error_reason).
     """
@@ -387,29 +398,53 @@ def check_and_nfc_bekerns(
     out_paths: List[str] = []
     has_harm = False
     s0_head = ""
+    total_tokens = 0
 
     for idx, bp in enumerate(bekern_paths):
         p = pathlib.Path(bp)
         if not p.is_file():
             return None, False, "", "missing_bekern_file"
-        txt = p.read_text(encoding="utf-8")
+        orig_txt = p.read_text(encoding="utf-8")
+        txt = orig_txt
+
         if idx == 0:
             if not txt.lstrip().startswith("<schema:full>"):
                 return None, False, "", "missing_schema_full_on_s00"
-            s0_head = txt[:400]
         else:
             if "<schema:full>" in txt:
-                return None, False, "", "schema_full_leak_outside_s00"
+                if strip_s01_schema_full:
+                    txt = re.sub(r"^\s*<schema:full>\s*", "", txt)
+                    if "<schema:full>" in txt:
+                        return None, False, "", "schema_full_leak_outside_s00"
+                else:
+                    return None, False, "", "schema_full_leak_outside_s00"
+
+        if _bekern_canon is not None:
+            try:
+                txt = _bekern_canon.canonicalize_bekern_text(txt)
+            except Exception:
+                return None, False, "", "bekern_canon_error"
+
+        txt = unicodedata.normalize("NFC", txt)
+
+        if idx == 0:
+            if not txt.lstrip().startswith("<schema:full>"):
+                return None, False, "", "missing_schema_full_after_canon"
+            s0_head = txt[:400]
+
+        total_tokens += len(txt.split())
+        if total_tokens > MAX_TOKENS_PER_HEAD:
+            return None, False, "", "token_budget_exceeded"
+
         if "<harm>" in txt:
             has_harm = True
 
-        nfc_txt = unicodedata.normalize("NFC", txt)
-        if nfc_txt != txt:
-            h = hashlib.sha256(norm_path(bp).encode("utf-8")).hexdigest()[:12]
+        if txt != orig_txt:
+            h = hashlib.sha256((norm_path(bp) + "\0" + txt[:64]).encode("utf-8")).hexdigest()[:12]
             dst = nfc_dir / h[:2] / f"{p.stem}_{h}.txt"
             dst.parent.mkdir(parents=True, exist_ok=True)
             if not dst.is_file():
-                dst.write_text(nfc_txt, encoding="utf-8")
+                dst.write_text(txt, encoding="utf-8")
             out_paths.append(norm_path(str(dst)))
         else:
             out_paths.append(norm_path(str(p)))
@@ -432,9 +467,10 @@ def clamp_clean_image_to_2480(
 ) -> Tuple[pathlib.Path, int, int]:
     """Downscale clean image if width > max_width, bake EXIF, composite RGBA onto white."""
     h = hashlib.sha256(norm_path(str(img_path)).encode("utf-8")).hexdigest()[:12]
-    # Keep stem free of _photo/_deg markers!
-    safe_stem = re.sub(r"(_photo|_deg|_degraded|degraded10)", "_cln", img_path.stem, flags=re.I)
-    dst = clamp_dir / h[:2] / f"{safe_stem}_{h}.jpg"
+    # Keep stem free of _PRE_DEGRADED_RE markers (degraded|photo|_d\d+)!
+    # Prefix hash with `_h` so hex hashes starting with `d[0-9]` NEVER match `_d\d+`!
+    safe_stem = re.sub(r"(?:degraded|photo|_d\d+)", "_cln", img_path.stem, flags=re.I)
+    dst = clamp_dir / h[:2] / f"{safe_stem}_h{h}.jpg"
     if dst.is_file():
         with Image.open(dst) as im:
             return dst, im.width, im.height
@@ -566,6 +602,9 @@ def canonicalize_row(
         stats["rej:no_image"] += 1
         return None
     img_path = pathlib.Path(img_raw)
+    if img_path.suffix.lower() not in IMAGE_EXTS:
+        stats["rej:non_image_ext"] += 1
+        return None
     if not img_path.is_file():
         stats["rej:missing_image"] += 1
         return None
@@ -594,29 +633,30 @@ def canonicalize_row(
     # Check staff-space floor if recorded
     prov = raw.get("provenance") if isinstance(raw.get("provenance"), dict) else {}
     sp_raw = raw.get("min_staff_space_px", prov.get("min_staff_space_px"))
-    w, h = get_image_dims(img_path, raw)
+    try:
+        w, h = get_image_dims(img_path, raw)
+    except Exception:
+        stats["rej:corrupt_image"] += 1
+        return None
     if w <= 0 or h <= 0:
         stats["rej:invalid_dims"] += 1
         return None
 
-    # Capture detection
-    is_photo = bool(PRE_DEGRADED_RE.search(norm_path(str(img_path)))) or str(raw.get("capture") or "").lower() == "photo"
+    # Capture detection (match audit_hw_variance.py: check basename against _PRE_DEGRADED_RE, or explicit capture=='photo')
+    img_name = img_path.name
+    is_photo = str(raw.get("capture") or "").lower() == "photo" or img_name.lower().endswith("_photo.jpg")
     capture = "photo" if is_photo else "clean"
 
-    # Enforce photo naming hygiene & max_width <= 2480
+    # Enforce photo naming hygiene; defer clean >2480 or false _PRE_DEGRADED_RE match clamping until after balance
     final_img = norm_path(str(img_path))
+    needs_clamp = False
     if capture == "photo":
         if not final_img.lower().endswith("_photo.jpg") or w > 2480:
             stats["rej:photo_naming_or_width"] += 1
             return None
     else:
-        if PRE_DEGRADED_RE.search(final_img):
-            # Clean image path accidentally matches _PRE_DEGRADED_RE -> clone to clean path
-            dst, w, h = clamp_clean_image_to_2480(img_path, clamp_dir, max_width=2480)
-            final_img = norm_path(str(dst))
-        elif w > 2480:
-            dst, w, h = clamp_clean_image_to_2480(img_path, clamp_dir, max_width=2480)
-            final_img = norm_path(str(dst))
+        if PRE_DEGRADED_RE.search(img_name) or w > 2480:
+            needs_clamp = True
 
     if sp_raw is not None:
         try:
@@ -698,6 +738,7 @@ def canonicalize_row(
         "group": str(raw.get("group") or f"{source_id}__{pathlib.Path(final_img).stem}"),
         "_origin_stream": source_tag,
         "_has_harm": has_harm,
+        "_needs_clamp": needs_clamp,
     }
     if prov:
         out_row["provenance"] = prov
@@ -846,6 +887,37 @@ def balance_and_assemble(
                             drows[row_i]["capture"] = "photo"
                             drows[row_i]["orientation"] = "landscape" if pw > ph else "portrait"
                             pd_upgraded += 1
+
+    # 4b. Clamp any remaining kept clean rows that had w > 2480, false _PRE_DEGRADED_RE match, or RGBA/alpha PNG (in parallel!)
+    clamp_dir = work_dir / "clamped_clean"
+    to_clamp: List[Dict[str, Any]] = []
+    for drows in by_dom.values():
+        for r in drows:
+            if r.get("capture") != "clean":
+                continue
+            if r.get("_needs_clamp"):
+                to_clamp.append(r)
+                continue
+            p_str = r.get("image", "")
+            if p_str.lower().endswith(".png"):
+                try:
+                    with Image.open(p_str) as im:
+                        if im.mode in ("RGBA", "LA", "PA") or (im.mode == "P" and "transparency" in im.info):
+                            to_clamp.append(r)
+                except Exception:
+                    pass
+    if to_clamp:
+        print(f"[CLAMP] Downscaling/sanitizing {len(to_clamp)} kept clean images to <=2480px RGB (8 threads)...", flush=True)
+        def _do_clamp(row: Dict[str, Any]) -> None:
+            dst, cw, ch = clamp_clean_image_to_2480(pathlib.Path(row["image"]), clamp_dir, max_width=2480)
+            row["image"] = norm_path(str(dst))
+            row["width"] = int(cw)
+            row["height"] = int(ch)
+            row["orientation"] = "landscape" if cw > ch else "portrait"
+            row["_needs_clamp"] = False
+
+        with ThreadPoolExecutor(max_workers=8) as ex:
+            list(ex.map(_do_clamp, to_clamp))
 
     # 5. Flatten, strip internal keys, deduplicate by image path
     final_rows: List[Dict[str, Any]] = []

@@ -49,8 +49,14 @@ def test_rejects_pre_bekern_full_and_quarantine(tmp_path: pathlib.Path) -> None:
     r_pre = {"image": str(img), "bekerns": [str(bk_bad)], "domain": "printed", "layer_mask": 15, "bekern_version": "full"}
     assert b20.canonicalize_row(r_pre, "t", bl, tmp_path / "nfc", tmp_path / "cl", stats) is None
 
-    # <schema:full> leak on s01 rejected
-    r_leak = {"image": str(img), "bekerns": [str(bk_ok), str(bk_leak)], "domain": "printed", "layer_mask": 15, "bekern_version": "full"}
+    # Leading <schema:full> on s01 is cleanly stripped to a sanitized copy; mid-text leak is rejected
+    r_strip = {"image": str(img), "bekerns": [str(bk_ok), str(bk_leak)], "domain": "printed", "layer_mask": 15, "bekern_version": "full"}
+    c_strip = b20.canonicalize_row(r_strip, "t", bl, tmp_path / "nfc", tmp_path / "cl", stats)
+    assert c_strip is not None
+    assert "<schema:full>" not in pathlib.Path(c_strip["bekerns"][1]).read_text(encoding="utf-8")
+
+    bk_mid_leak = _make_bekern(tmp_path / "s01_mid_leak.txt", "clef-G-2 <schema:full> 4d\n")
+    r_leak = {"image": str(img), "bekerns": [str(bk_ok), str(bk_mid_leak)], "domain": "printed", "layer_mask": 15, "bekern_version": "full"}
     assert b20.canonicalize_row(r_leak, "t", bl, tmp_path / "nfc", tmp_path / "cl", stats) is None
 
     # Quarantined licenses / sources rejected
@@ -89,13 +95,18 @@ def test_nfc_normalization_and_2480_clamp_and_v3_schema(tmp_path: pathlib.Path) 
     crow = b20.canonicalize_row(raw, "iter19_lm15", bl, tmp_path / "nfc", tmp_path / "cl", stats)
     assert crow is not None
     assert crow["domain"] == "printed"
-    assert crow["width"] <= 2480
-    assert crow["capture"] == "clean"
+    assert crow["_needs_clamp"] is True
+    # Run balance_and_assemble to execute deferred clamp
+    final_rows, _ = b20.balance_and_assemble([crow], work_dir=tmp_path / "work", apply_photo_degrade=False)
+    assert len(final_rows) == 1
+    out_row = final_rows[0]
+    assert out_row["width"] <= 2480
+    assert out_row["capture"] == "clean"
     # Verify NFC copy written and normalized
-    out_txt = pathlib.Path(crow["bekerns"][0]).read_text(encoding="utf-8")
+    out_txt = pathlib.Path(out_row["bekerns"][0]).read_text(encoding="utf-8")
     assert out_txt == unicodedata.normalize("NFC", out_txt)
     # Verify 14-field v3 schema passes audit_hw_variance validator
-    assert ahv.validate_v3_row_schema(crow) == []
+    assert ahv.validate_v3_row_schema(out_row) == []
 
 
 def test_balance_and_assemble_hits_quotas(tmp_path: pathlib.Path) -> None:
