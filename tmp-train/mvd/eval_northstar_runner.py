@@ -367,17 +367,29 @@ def evaluate_manifest(
                     }
                 )
             else:
-                nc = stress.score_negative_control(pred_note_count=pm.n_pred, page_type=neg_type)
-                row["negative_control_passed"] = nc.passed
-                row["negative_control_failures"] = list(nc.gate_failures)
+                # Match omr_northstar/scoring.py nc_gate 100%: fail whenever
+                # (not pm.parseable) or pm.n_pred != 0 or pm.m_pred != 0.
+                nc = stress.score_negative_control(pred_note_count=max(0, pm.n_pred), page_type=neg_type)
+                gate_failures = list(nc.gate_failures)
+                if not pm.parseable:
+                    gate_failures.append(f"unparseable_output on {neg_type}")
+                if pm.n_pred < 0:
+                    gate_failures.append(f"negative_note_count={pm.n_pred} on {neg_type}")
+                if pm.m_pred != 0:
+                    gate_failures.append(f"hallucinated_measures={pm.m_pred} on {neg_type}")
+                nc_passed = bool(pm.parseable and pm.n_pred == 0 and pm.m_pred == 0)
+                row["negative_control_passed"] = nc_passed
+                row["negative_control_failures"] = gate_failures
                 neg_results.append(
                     {
                         "page_id": pid,
                         "page_type": neg_type,
-                        "pred_note_count": nc.pred_note_count,
-                        "passed": nc.passed,
+                        "parseable": bool(pm.parseable),
+                        "pred_note_count": pm.n_pred,
+                        "pred_measure_count": pm.m_pred,
+                        "passed": nc_passed,
                         "inconclusive": False,
-                        "gate_failures": list(nc.gate_failures),
+                        "gate_failures": gate_failures,
                     }
                 )
 
@@ -500,7 +512,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         print(
             f"\nNegative Controls (Pillar 3B): {neg_info['passed_count']}/{neg_info['n_pages']} passed "
             f"(NMHR={'n/a' if neg_info['nmhr'] is None else format(neg_info['nmhr'] * 100, '.1f') + '%'}, "
-        f"gate={neg_info.get('gate_status', neg_info['gate_passed'])}, inconclusive={neg_info.get('n_inconclusive', 0)})"
+            f"gate={neg_info.get('gate_status', neg_info['gate_passed'])}, inconclusive={neg_info.get('n_inconclusive', 0)})"
         )
     print(f"\nWrote report -> {args.out}")
     return 0

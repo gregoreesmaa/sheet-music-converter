@@ -80,12 +80,32 @@ LILYPOND_BIN_DIR = pathlib.Path(
 OSMD_RUNNER_MJS = pathlib.Path(r"D:\tmp\osmd-runner\render_osmd_batch.mjs")
 PRE_ENGRAVED_ROOT = pathlib.Path(r"D:\tmp\hw_scale_100x\pre_engraved")
 
-ACTIVE_TRAIN_MANIFESTS: Tuple[pathlib.Path, ...] = (
-    pathlib.Path(r"D:\tmp\uni_fullpage_iter16.jsonl"),
-    pathlib.Path(r"D:\tmp\uni_fullpage_iter16b_ready.jsonl"),
-    pathlib.Path(r"D:\tmp\uni_fullpage_iter16c_ready.jsonl"),
-    pathlib.Path(r"D:\tmp\uni_fullpage_commercial_clean.jsonl"),
+ACTIVE_TRAIN_MANIFEST_PATTERNS: Tuple[str, ...] = (
+    r"D:\tmp\uni_fullpage_iter16*.jsonl",
+    r"D:\tmp\uni_fullpage_commercial_clean.jsonl",
+    r"D:\tmp\hw_scale_100x\pre_engraved\**\manifest.jsonl",
+    r"D:\tmp\hw_scale_100x\unified_*.jsonl",
+    r"D:\tmp\iter19_bekern_full\manifest_bekern_full_text.jsonl",
+    r"D:\tmp\colab-iter19\manifest_real_hw_gold_*.jsonl",
+    r"D:\tmp\hw_gold_harvest_v2\manifest_gold_promoted*.jsonl",
+    r"D:\tmp\rism-gold-modelfree-iter16\manifest.jsonl",
+    r"D:\tmp\real-hw-pseudolabels*\manifest_real_hw_pseudo.jsonl",
 )
+
+
+def discover_active_train_manifests() -> Tuple[pathlib.Path, ...]:
+    paths: List[pathlib.Path] = []
+    seen: Set[str] = set()
+    for pat in ACTIVE_TRAIN_MANIFEST_PATTERNS:
+        for hit in sorted(glob.glob(pat, recursive=True)):
+            norm = os.path.normpath(hit).lower()
+            if norm not in seen and os.path.isfile(hit):
+                seen.add(norm)
+                paths.append(pathlib.Path(hit))
+    return tuple(paths)
+
+
+ACTIVE_TRAIN_MANIFESTS: Tuple[pathlib.Path, ...] = discover_active_train_manifests()
 
 EMPTY_VALID_MUSICXML = (
     '<?xml version="1.0" encoding="UTF-8"?>\n'

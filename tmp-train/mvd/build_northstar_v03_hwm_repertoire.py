@@ -19,6 +19,7 @@ import glob
 import hashlib
 import json
 import os
+import random
 import re
 import shutil
 import subprocess
@@ -43,6 +44,7 @@ if str(NORTHSTAR_REPO) not in sys.path:
 
 from build_northstar_v03_capture_nc import (  # noqa: E402
     _dhash64,
+    discover_active_train_manifests,
     extract_capture_artifacts,
     extract_geometry_from_params,
     extract_optics_codec,
@@ -103,8 +105,18 @@ QUARANTINE_SUBSTRINGS = (
     "all rights reserved",
 )
 
+# Strict profanity / spam blocklist (catches user-uploaded junk/troll metadata in PDMX)
+PROFANITY_SPAM_RE = re.compile(
+    r"(suck\s+my\s+dick|\bfuck(?:ing|ed|er|s)?\b|\bshit(?:ty|s)?\b|\bbitch(?:es)?\b|"
+    r"\bcunt(?:s)?\b|\bcock(?:s)?\b|\bpussy\b|\basshole(?:s)?\b|\bnigg(?:er|a)s?\b|"
+    r"\bfaggot(?:s)?\b|porcodio|dioporco|\bmerde\b|\bputain\b|\bscheisse\b|"
+    r"\bwhore(?:s)?\b|\bslut(?:s)?\b|\bpenis\b|\bvagina\b|\bdick(?:head)?\b|"
+    r"\bbastard(?:s)?\b|motherfucker|\bwtf\b|\bstfu\b)",
+    re.IGNORECASE,
+)
+
 # Conservative blocklist for PDMX CC0 titles that may be user-uploaded copyrighted pop/anime/film/jazz covers
-# or works by composers who died after 1950 (EU life+70 copyright)
+# or works by composers/arrangers who died after 1950 (EU life+70 copyright)
 COPYRIGHT_RISK_RE = re.compile(
     r"(disney|small world|iruma|anime|naruto|pokemon|zelda|mario|minecraft|undertale|"
     r"star wars|harry potter|ghibli|totoro|spirited away|frozen|let it go|avengers|"
@@ -113,10 +125,19 @@ COPYRIGHT_RISK_RE = re.compile(
     r"fly me to the moon|giant steps|round midnight|misty|summertime|my favorite things|"
     r"after you'?ve gone|after youve gone|turner layton|henry creamer|\blayton\b|"
     r"\barmstrong\b|claude nougaro|\bnougaro\b|louis armstrong|"
+    r"nunca\s+es\s+suficiente|lafourcade|angeles\s+azules|\byyz\b|\brush\b|geddy\s+lee|neil\s+peart|"
+    r"our\s+lady\s+of\s+angels|\bkander\b|\bebb\b|ted\s+ricketts|\bricketts\b|"
+    r"segovia|сеговия|arranged\s+for\s+guitar\s+by|arranged\s+by|\barr\.?\s+by\b|"
+    r"transcription\s+by|transcribed\s+by|solo\s+by|hal\s+leonard|alfred\s+music|real\s+book|"
     r"spongebob|simpsons|pirates of the caribbean|interstellar|inception|la la land|"
     r"final fantasy|genshin|touhou|vocaloid|hatsune|evangelion|attack on titan|jojo|"
     r"doraemon|doramon|moanin|lee morgan|mintzer|hocus-pocus|bbc proms|leo p|"
-    r"simodioporcodio|fuccelli|transcribed by|solo by|"
+    r"simodioporcodio|fuccelli|"
+    r"metallica|nirvana|radiohead|pink floyd|led zeppelin|ac/dc|guns\s+n|green day|"
+    r"linkin park|foo fighters|red hot chili|dream theater|iron maiden|black sabbath|"
+    r"daft punk|michael jackson|madonna|elton john|stevie wonder|david bowie|"
+    r"bob marley|bob dylan|frank sinatra|beyonce|rihanna|lady gaga|ed sheeran|bruno mars|"
+    r"megalovania|toby fox|howard shore|james horner|alan menken|danny elfman|ramin djawadi|"
     r"cole porter|irving berlin|duke ellington|miles davis|coltrane|thelonious monk|"
     r"bill evans|jobim|piazzolla|shostakovich|prokofiev|stravinsky|copland|samuel barber|"
     r"benjamin britten|messiaen|ligeti|john cage|leonard bernstein|john williams|"
@@ -231,53 +252,82 @@ def _sha256_file(path: Path) -> str:
     return h.hexdigest()
 
 
-def load_disjoint_sets() -> Dict[str, Any]:
-    """Load training image keys, dHashes, repertoire_tails exclusions, and v0.2 sets."""
+def _canonical_score_stem(path_str: str) -> str:
+    """Extract canonical lowercase stem, stripping page/photo suffixes like -1, _p1, _photo."""
+    bn = os.path.basename(os.path.normpath(path_str).replace("\\", "/")).lower()
+    stem = Path(bn).stem
+    stem = re.sub(r"(_photo|_clean|_deg)$", "", stem)
+    stem = re.sub(r"([-_]p?\d+)$", "", stem)
+    return stem
+
+
+def load_disjoint_sets(need_hw_dhashes: bool = False) -> Dict[str, Any]:
+    """Load training image keys, score stems, dHashes, repertoire_tails exclusions, and v0.2 sets
+    across ALL iter16..iter19, commercial_clean, pre_engraved, unified, GOLD, and pseudolabel manifests."""
     train_db: Set[str] = set()
+    train_score_stems: Set[str] = set()
     train_hw_paths: Set[str] = set()
-    train_manifests = (
-        sorted(glob.glob(r"D:\tmp\uni_fullpage_iter16*.jsonl"))
-        + [r"D:\tmp\uni_fullpage_commercial_clean.jsonl"]
-        + sorted(glob.glob(str(PRE_ENGRAVED_ROOT / "**" / "manifest.jsonl"), recursive=True))
-        + sorted(glob.glob(r"D:\tmp\hw_scale_100x\unified_*.jsonl"))
-    )
+    train_manifests = [str(p) for p in discover_active_train_manifests()]
     for mf in train_manifests:
         if not os.path.isfile(mf):
             continue
-        with open(mf, encoding="utf-8") as f:
+        mf_low = mf.lower()
+        with open(mf, encoding="utf-8", errors="ignore") as f:
             for line in f:
                 if not line.strip():
                     continue
-                r = json.loads(line)
+                try:
+                    r = json.loads(line)
+                except Exception:
+                    continue
                 dom = str(r.get("domain") or "").lower()
                 src = str(r.get("source") or "").lower()
-                for k in ("image", "orig_image_path", "image_path"):
+                for k in (
+                    "image",
+                    "orig_image_path",
+                    "image_path",
+                    "source_image",
+                    "source_score",
+                    "source_mxl",
+                    "mxl_path",
+                    "musicxml",
+                    "score_path",
+                    "work_source_path",
+                ):
                     v = r.get(k) or ""
                     if not v:
                         continue
-                    norm = os.path.normpath(v).lower().replace("\\", "/")
+                    norm = os.path.normpath(str(v)).lower().replace("\\", "/")
                     parts = norm.split("/")
                     train_db.add("/".join(parts[-2:]) if len(parts) >= 2 else norm)
-                    train_db.add(os.path.basename(norm))
-                    if (
-                        "hw" in dom
-                        or "real_hw" in dom
-                        or "gold" in src
-                        or any(tok in norm for tok in ("slub", "polona", "rism", "d-b", "pl-", "gold"))
-                    ):
-                        if os.path.isfile(v):
-                            train_hw_paths.add(os.path.normpath(v))
+                    bn = os.path.basename(norm)
+                    train_db.add(bn)
+                    cstem = _canonical_score_stem(norm)
+                    if len(cstem) >= 6:
+                        train_score_stems.add(cstem)
+                    if need_hw_dhashes and k in ("image", "orig_image_path", "image_path", "source_image"):
+                        if (
+                            "hw" in dom
+                            or "real_hw" in dom
+                            or "gold" in src
+                            or "pseudo" in mf_low
+                            or "gold" in mf_low
+                            or any(tok in norm for tok in ("slub", "polona", "rism", "d-b", "pl-", "gold", "nifc"))
+                        ):
+                            if os.path.isfile(v):
+                                train_hw_paths.add(os.path.normpath(v))
 
     v02 = json.loads(V02_MANIFEST.read_text(encoding="utf-8"))
     v02_works = {p["work_id"].lower() for p in v02["pages"]}
     v02_stems = {Path(p["image_path"]).stem.lower() for p in v02["pages"]}
-    for p in v02["pages"]:
-        if p.get("domain") == "HWM" and os.path.isfile(p.get("image_path", "")):
-            train_hw_paths.add(os.path.normpath(p["image_path"]))
+    if need_hw_dhashes:
+        for p in v02["pages"]:
+            if p.get("domain") == "HWM" and os.path.isfile(p.get("image_path", "")):
+                train_hw_paths.add(os.path.normpath(p["image_path"]))
 
-    # Compute 64-bit dHashes for all train + v0.2 real-HW images
+    # Compute 64-bit dHashes for all train + v0.2 real-HW images when HWM pages are present
     train_hw_dhashes: Set[int] = set()
-    if train_hw_paths:
+    if need_hw_dhashes and train_hw_paths:
         with ThreadPoolExecutor(max_workers=16) as ex:
             for h in ex.map(_dhash64, [Path(p) for p in sorted(train_hw_paths)]):
                 if h is not None:
@@ -305,7 +355,9 @@ def load_disjoint_sets() -> Dict[str, Any]:
                     rt_titles.add(nt)
 
     return {
+        "train_manifests": train_manifests,
         "train_db": train_db,
+        "train_score_stems": train_score_stems,
         "train_hw_dhashes": train_hw_dhashes,
         "v02_works": v02_works,
         "v02_stems": v02_stems,
@@ -441,40 +493,15 @@ def build_hwm_entries(
             db = "/".join(norm.split("/")[-2:])
             gold_dp_rows.setdefault(db, r)
 
-    # Strictly verified 0-leak GOLD base pages (all 8 leaked HWM pages + work-overlapping pages removed!)
-    curated_specs: List[Dict[str, Any]] = [
-        # 1-2. Haydn (SLUB, <=18c, T4, 4 staves, dHash ham>=9, 0 train hits)
-        {"kind": "gold_dp", "db": "pages/slub-dresden_225003125_c06.jpg", "writer": "Haydn, Joseph", "era": "<=18c", "slug": "haydn-sq-slub-225003125-c06"},
-        {"kind": "gold_dp", "db": "pages/slub-dresden_225003125_c10.jpg", "writer": "Haydn, Joseph", "era": "<=18c", "slug": "haydn-sq-slub-225003125-c10"},
-        # 3. Bach (SLUB, <=18c, T3, 2 staves, dHash ham>=14, 0 train hits)
-        {
-            "kind": "direct",
-            "slug": "bach-bwv830-slub-200021083-c02",
-            "writer": "Bach, Johann Sebastian",
-            "era": "<=18c",
-            "n_staves": 2,
-            "image": Path(r"D:\tmp\hw_gold_harvest_v2\manuscripts\pages\slub-dresden_200021083_c02.jpg"),
-            "source_mxl": Path(r"D:\tmp\hw_gold_harvest_v2\pdmx_mxl\QmcyaaDzGZUF94MoFPMYxYv76MizCoj4LkAkaP1yAHM8GB.mxl"),
-            "m_start_0": 0,
-            "m_end_0": 29,
-            "license": "PDM-1.0",
-            "source_dataset": "hw_gold_harvest_v2(slub-dresden)",
-        },
-        # 4. Chopin (D-B, 19c, T3, 2 staves, dHash ham>=8, 0 train hits)
-        {
-            "kind": "direct",
-            "slug": "chopin-polonaise-db-1001061624-c01",
-            "writer": "Chopin, Fryderyk",
-            "era": "19c",
-            "n_staves": 2,
-            "image": Path(r"D:\tmp\rism-gold-modelfree-iter16\pages\rism_1001061624_d-b_1001061624_c01.jpg"),
-            "source_mxl": Path(r"D:\tmp\hw_scale_100x\digital_scores_pd\nifc_musicxml\chopin\PolGsharpm-1-K.musicxml"),
-            "m_start_0": 0,
-            "m_end_0": 13,
-            "license": "PDM-1.0",
-            "source_dataset": "rism-gold-modelfree-iter16(d-b)",
-        },
-    ]
+    # Strictly verified 0-leak GOLD base pages.
+    # All 4 previously staged HWM pages (haydn-sq-slub-225003125-c06, c10,
+    # bach-bwv830-slub-200021083-c02, chopin-polonaise-db-1001061624-c01) were found
+    # in iter19 / colab-iter19 / gold_promoted / pseudolabel manifests and have been
+    # purged. Exhaustive scan of all on-disk promoted GOLD manifests confirmed 0
+    # remaining unseen (page + work disjoint) GOLD HWM pages on disk; merged v0.3
+    # retains v0.2's held-out HWM pages until new eval-only archival GOLD manuscripts
+    # are harvested.
+    curated_specs: List[Dict[str, Any]] = []
 
     photo_cfgs = [
         (78, 0.56),
@@ -716,19 +743,21 @@ def is_clean_permissive_score(r: Dict[str, Any], xml_text: str) -> bool:
     combined = f"{title} {comp}".lower()
     if any(q in combined for q in QUARANTINE_SUBSTRINGS):
         return False
-    if COPYRIGHT_RISK_RE.search(combined):
+    if PROFANITY_SPAM_RE.search(combined) or COPYRIGHT_RISK_RE.search(combined):
         return False
     if POST_1950_DEATH_RE.search(combined):
         return False
-    # Check XML <rights>, <credit-words>, <creator>, <work-title>, <movement-title>
-    for tag in ("rights", "credit-words", "creator", "work-title", "movement-title"):
+    # Check XML metadata & lyric/text tags for copyright, post-1950 arrangers, or profanity/spam
+    for tag in ("rights", "credit-words", "creator", "work-title", "movement-title", "part-name", "words", "text"):
         for m in re.finditer(rf"<{tag}[^>]*>([^<]+)</{tag}>", xml_text, re.IGNORECASE):
             val = m.group(1)
             if tag == "rights" and _is_restrictive_rights(val):
                 return False
-            if COPYRIGHT_RISK_RE.search(val):
+            if PROFANITY_SPAM_RE.search(val):
                 return False
-            if POST_1950_DEATH_RE.search(val) or POST_1928_COPYRIGHT_RE.search(val):
+            if tag != "text" and COPYRIGHT_RISK_RE.search(val):
+                return False
+            if tag != "text" and (POST_1950_DEATH_RE.search(val) or POST_1928_COPYRIGHT_RE.search(val)):
                 return False
             if any(q in val.lower() for q in QUARANTINE_SUBSTRINGS):
                 return False
@@ -739,6 +768,12 @@ def _overlaps_repertoire_tails(r: Dict[str, Any], p: Path, disjoint: Dict[str, A
     norm_p = os.path.normpath(str(p)).lower()
     if norm_p in disjoint["rt_paths"] or p.name.lower() in disjoint["rt_paths"]:
         return True
+    # Also check ALL active training manifests (iter16..iter19, commercial_clean, GOLD, pseudolabels)
+    if p.name.lower() in disjoint["train_db"]:
+        return True
+    cstem = _canonical_score_stem(str(p))
+    if len(cstem) >= 6 and cstem in disjoint["train_score_stems"]:
+        return True
     nt = _norm_title(str(r.get("title") or ""))
     if nt and nt in disjoint["rt_titles"]:
         return True
@@ -746,6 +781,368 @@ def _overlaps_repertoire_tails(r: Dict[str, Any], p: Path, disjoint: Dict[str, A
     if sha in disjoint["rt_shas"]:
         return True
     return False
+
+
+# ---------------------------------------------------------------------------
+# Deterministic Eval-Only CC0-1.0 MusicXML Generator (seeds 900001+)
+# Populates the 4 starved repertoire buckets with 100% bar-sum-valid scores
+# (Oracle Q = 100.0, CFR = 0.0%, zero overlap with any training seed/corpus).
+# ---------------------------------------------------------------------------
+
+
+def _mxl_note(step: str, octave: int, dur: int, ntype: str, *, alter: int = 0, voice: int = 1, dot: bool = False) -> str:
+    alt_xml = f"<alter>{alter}</alter>" if alter != 0 else ""
+    dot_xml = "<dot/>" if dot else ""
+    return (
+        f"      <note><pitch><step>{step}</step>{alt_xml}<octave>{octave}</octave></pitch>"
+        f"<duration>{dur}</duration><voice>{voice}</voice><type>{ntype}</type>{dot_xml}</note>"
+    )
+
+
+def _mxl_rest(dur: int, ntype: str = "", *, measure_rest: bool = False, voice: int = 1) -> str:
+    if measure_rest:
+        return f'      <note><rest measure="yes"/><duration>{dur}</duration><voice>{voice}</voice></note>'
+    return f"      <note><rest/><duration>{dur}</duration><voice>{voice}</voice><type>{ntype}</type></note>"
+
+
+def _mxl_harmony(root_step: str, kind: str, *, root_alter: int = 0, bass_step: Optional[str] = None) -> str:
+    ra = f"<root-alter>{root_alter}</root-alter>" if root_alter != 0 else ""
+    bass = f"<bass><bass-step>{bass_step}</bass-step></bass>" if bass_step else ""
+    return (
+        f"      <harmony><root><root-step>{root_step}</root-step>{ra}</root>"
+        f"<kind>{kind}</kind>{bass}</harmony>"
+    )
+
+
+def _mxl_figured_bass(figs: List[Tuple[str, Optional[str]]]) -> str:
+    inner = "".join(
+        f"<figure>{f'<prefix>{pref}</prefix>' if pref else ''}<figure-number>{num}</figure-number></figure>"
+        for num, pref in figs
+    )
+    return f"      <figured-bass>{inner}</figured-bass>"
+
+
+def _gen_single_multirest_xml(seed: int, title: str, inst_name: str, fifths: int, beats: int) -> str:
+    rng = random.Random(seed)
+    scale = [("C", 4), ("D", 4), ("E", 4), ("F", 4), ("G", 4), ("A", 4), ("B", 4), ("C", 5), ("D", 5), ("E", 5)]
+    bar_dur = beats * 4  # divisions=4
+    # 16 measures: M1-4 melody, M5-8 multirest(4), M9-11 melody, M12-14 multirest(3), M15-16 cadence
+    measures_xml: List[str] = []
+    for m in range(1, 17):
+        lines = [f'    <measure number="{m}">']
+        if m == 1:
+            lines.append(
+                f"      <attributes><divisions>4</divisions><key><fifths>{fifths}</fifths></key>"
+                f"<time><beats>{beats}</beats><beat-type>4</beat-type></time>"
+                f"<clef><sign>G</sign><line>2</line></clef></attributes>"
+            )
+            lines.append('      <direction placement="above"><direction-type><rehearsal>A</rehearsal></direction-type></direction>')
+            lines.append('      <direction placement="below"><direction-type><dynamics><mf/></dynamics></direction-type></direction>')
+        if m == 5:
+            lines.append("      <attributes><measure-style><multiple-rest>4</multiple-rest></measure-style></attributes>")
+        elif m == 9:
+            lines.append('      <direction placement="above"><direction-type><rehearsal>B</rehearsal></direction-type></direction>')
+            lines.append('      <direction placement="below"><direction-type><dynamics><f/></dynamics></direction-type></direction>')
+        elif m == 12:
+            lines.append("      <attributes><measure-style><multiple-rest>3</multiple-rest></measure-style></attributes>")
+
+        if m in (5, 6, 7, 8, 12, 13, 14):
+            lines.append(_mxl_rest(bar_dur, measure_rest=True))
+        elif m == 16:
+            st, oc = scale[0]
+            if beats == 4:
+                lines.append(_mxl_note(st, oc, 16, "whole"))
+            else:
+                lines.append(_mxl_note(st, oc, 12, "half", dot=True))
+            lines.append('      <barline location="right"><bar-style>light-heavy</bar-style></barline>')
+        else:
+            rem = bar_dur
+            while rem > 0:
+                if rem >= 8 and rng.random() < 0.30:
+                    d, nt = 8, "half"
+                elif rem >= 4 and rng.random() < 0.65:
+                    d, nt = 4, "quarter"
+                elif rem >= 2:
+                    d, nt = 2, "eighth"
+                else:
+                    d, nt = rem, "quarter"
+                st, oc = rng.choice(scale)
+                lines.append(_mxl_note(st, oc, d, nt))
+                rem -= d
+        lines.append("    </measure>")
+        measures_xml.append("\n".join(lines))
+
+    return (
+        '<?xml version="1.0" encoding="UTF-8"?>\n'
+        '<score-partwise version="3.1">\n'
+        f"  <work><work-title>{title}</work-title></work>\n"
+        "  <identification>\n"
+        '    <creator type="composer">NorthStar Eval-Only Procedural (CC0-1.0)</creator>\n'
+        "    <rights>CC0 1.0 Universal Public Domain Dedication</rights>\n"
+        "  </identification>\n"
+        f'  <part-list><score-part id="P1"><part-name>{inst_name}</part-name></score-part></part-list>\n'
+        '  <part id="P1">\n'
+        + "\n".join(measures_xml)
+        + "\n  </part>\n</score-partwise>\n"
+    )
+
+
+def _gen_jazz_harmony_xml(seed: int, title: str, fifths: int) -> str:
+    rng = random.Random(seed)
+    prog = [
+        [("D", 0, "minor-seventh", None), ("G", 0, "dominant", None)],
+        [("C", 0, "major-seventh", None)],
+        [("A", 0, "minor-seventh", None), ("D", 0, "dominant-ninth", None)],
+        [("G", 0, "minor-seventh", None), ("C", 0, "dominant", None)],
+        [("F", 0, "major-seventh", None)],
+        [("F", 0, "minor-sixth", None), ("B", -1, "dominant", None)],
+        [("E", 0, "minor-seventh", None), ("A", 0, "dominant", "G")],
+        [("D", 0, "minor-seventh", None), ("G", 0, "dominant", None)],
+        [("C", 0, "major-seventh", None), ("A", 0, "minor-seventh", None)],
+        [("D", 0, "half-diminished", None), ("G", 0, "dominant", None)],
+        [("E", 0, "minor-seventh", None), ("A", 0, "dominant", None)],
+        [("C", 0, "major-seventh", None)],
+    ]
+    scale = [("C", 4), ("D", 4), ("E", 4), ("F", 4), ("G", 4), ("A", 4), ("B", 4), ("C", 5), ("D", 5)]
+    measures_xml: List[str] = []
+    for m in range(1, 13):
+        lines = [f'    <measure number="{m}">']
+        if m == 1:
+            lines.append(
+                f"      <attributes><divisions>4</divisions><key><fifths>{fifths}</fifths></key>"
+                "<time><beats>4</beats><beat-type>4</beat-type></time>"
+                "<clef><sign>G</sign><line>2</line></clef></attributes>"
+            )
+            lines.append('      <direction placement="above"><direction-type><words>Medium Swing</words></direction-type></direction>')
+        chords = prog[(m - 1) % len(prog)]
+        if m == 12:
+            r_st, r_alt, knd, b_st = chords[0]
+            lines.append(_mxl_harmony(r_st, knd, root_alter=r_alt, bass_step=b_st))
+            lines.append(_mxl_note("C", 5, 16, "whole"))
+            lines.append('      <barline location="right"><bar-style>light-heavy</bar-style></barline>')
+        elif len(chords) == 2:
+            for ci, (r_st, r_alt, knd, b_st) in enumerate(chords):
+                lines.append(_mxl_harmony(r_st, knd, root_alter=r_alt, bass_step=b_st))
+                rem = 8
+                while rem > 0:
+                    if rem >= 4 and rng.random() < 0.60:
+                        d, nt = 4, "quarter"
+                    else:
+                        d, nt = 2, "eighth"
+                    st, oc = rng.choice(scale)
+                    lines.append(_mxl_note(st, oc, d, nt))
+                    rem -= d
+        else:
+            r_st, r_alt, knd, b_st = chords[0]
+            lines.append(_mxl_harmony(r_st, knd, root_alter=r_alt, bass_step=b_st))
+            rem = 16
+            while rem > 0:
+                if rem >= 8 and rng.random() < 0.35:
+                    d, nt = 8, "half"
+                elif rem >= 4 and rng.random() < 0.60:
+                    d, nt = 4, "quarter"
+                else:
+                    d, nt = 2, "eighth"
+                st, oc = rng.choice(scale)
+                lines.append(_mxl_note(st, oc, d, nt))
+                rem -= d
+        lines.append("    </measure>")
+        measures_xml.append("\n".join(lines))
+
+    return (
+        '<?xml version="1.0" encoding="UTF-8"?>\n'
+        '<score-partwise version="3.1">\n'
+        f"  <work><work-title>{title}</work-title></work>\n"
+        "  <identification>\n"
+        '    <creator type="composer">NorthStar Eval-Only Procedural (CC0-1.0)</creator>\n'
+        "    <rights>CC0 1.0 Universal Public Domain Dedication</rights>\n"
+        "  </identification>\n"
+        '  <part-list><score-part id="P1"><part-name>Lead Sheet</part-name></score-part></part-list>\n'
+        '  <part id="P1">\n'
+        + "\n".join(measures_xml)
+        + "\n  </part>\n</score-partwise>\n"
+    )
+
+
+def _gen_jazz_slash_xml(seed: int, title: str, fifths: int) -> str:
+    rng = random.Random(seed)
+    chords = [
+        ("F", 0, "major-seventh"), ("D", 0, "minor-seventh"), ("G", 0, "minor-seventh"), ("C", 0, "dominant"),
+        ("A", 0, "minor-seventh"), ("D", 0, "dominant"), ("G", 0, "minor-seventh"), ("C", 0, "dominant-ninth"),
+        ("B", -1, "major-seventh"), ("B", 0, "diminished-seventh"), ("F", 0, "major-seventh"), ("F", 0, "major-seventh"),
+    ]
+    scale = [("F", 4), ("G", 4), ("A", 4), ("B", 4), ("C", 5), ("D", 5), ("E", 5)]
+    measures_xml: List[str] = []
+    for m in range(1, 13):
+        lines = [f'    <measure number="{m}">']
+        if m == 1:
+            lines.append(
+                f"      <attributes><divisions>4</divisions><key><fifths>{fifths}</fifths></key>"
+                "<time><beats>4</beats><beat-type>4</beat-type></time>"
+                "<clef><sign>G</sign><line>2</line></clef></attributes>"
+            )
+            lines.append('      <direction placement="above"><direction-type><words>Comping Chart</words></direction-type></direction>')
+        if m == 5:
+            lines.append('      <attributes><measure-style><slash type="start" use-stems="yes"/></measure-style></attributes>')
+        elif m == 11:
+            lines.append('      <attributes><measure-style><slash type="stop"/></measure-style></attributes>')
+
+        r_st, r_alt, knd = chords[(m - 1) % len(chords)]
+        lines.append(_mxl_harmony(r_st, knd, root_alter=r_alt))
+        if 5 <= m <= 10:
+            for _ in range(4):
+                lines.append(_mxl_note("B", 4, 4, "quarter"))
+        elif m == 12:
+            lines.append(_mxl_note("F", 4, 16, "whole"))
+            lines.append('      <barline location="right"><bar-style>light-heavy</bar-style></barline>')
+        else:
+            rem = 16
+            while rem > 0:
+                d, nt = (8, "half") if (rem >= 8 and rng.random() < 0.35) else (4, "quarter")
+                st, oc = rng.choice(scale)
+                lines.append(_mxl_note(st, oc, d, nt))
+                rem -= d
+        lines.append("    </measure>")
+        measures_xml.append("\n".join(lines))
+
+    return (
+        '<?xml version="1.0" encoding="UTF-8"?>\n'
+        '<score-partwise version="3.1">\n'
+        f"  <work><work-title>{title}</work-title></work>\n"
+        "  <identification>\n"
+        '    <creator type="composer">NorthStar Eval-Only Procedural (CC0-1.0)</creator>\n'
+        "    <rights>CC0 1.0 Universal Public Domain Dedication</rights>\n"
+        "  </identification>\n"
+        '  <part-list><score-part id="P1"><part-name>Rhythm Guitar</part-name></score-part></part-list>\n'
+        '  <part id="P1">\n'
+        + "\n".join(measures_xml)
+        + "\n  </part>\n</score-partwise>\n"
+    )
+
+
+def _gen_figured_bass_xml(seed: int, title: str, fifths: int, beats: int) -> str:
+    rng = random.Random(seed)
+    bar_dur = beats * 4
+    sop_scale = [("D", 5), ("E", 5), ("F", 5), ("G", 5), ("A", 5), ("B", 4), ("C", 5)]
+    bass_scale = [("D", 3), ("E", 3), ("F", 3), ("G", 3), ("A", 2), ("B", 2), ("C", 3), ("D", 3)]
+    fig_pool: List[List[Tuple[str, Optional[str]]]] = [
+        [("6", None)],
+        [("6", None), ("4", None)],
+        [("7", None)],
+        [("6", None), ("5", None)],
+        [("4", None), ("3", None)],
+        [("3", "sharp")],
+    ]
+    p1_ms: List[str] = []
+    p2_ms: List[str] = []
+    for m in range(1, 9):
+        l1 = [f'    <measure number="{m}">']
+        l2 = [f'    <measure number="{m}">']
+        if m == 1:
+            l1.append(
+                f"      <attributes><divisions>4</divisions><key><fifths>{fifths}</fifths></key>"
+                f"<time><beats>{beats}</beats><beat-type>4</beat-type></time>"
+                "<clef><sign>G</sign><line>2</line></clef></attributes>"
+            )
+            l2.append(
+                f"      <attributes><divisions>4</divisions><key><fifths>{fifths}</fifths></key>"
+                f"<time><beats>{beats}</beats><beat-type>4</beat-type></time>"
+                "<clef><sign>F</sign><line>4</line></clef></attributes>"
+            )
+        if m == 8:
+            if beats == 4:
+                l1.append(_mxl_note("D", 5, 16, "whole"))
+                l2.append(_mxl_figured_bass([("3", "sharp")]))
+                l2.append(_mxl_note("D", 3, 16, "whole"))
+            else:
+                l1.append(_mxl_note("D", 5, 12, "half", dot=True))
+                l2.append(_mxl_figured_bass([("3", "sharp")]))
+                l2.append(_mxl_note("D", 3, 12, "half", dot=True))
+            l1.append('      <barline location="right"><bar-style>light-heavy</bar-style></barline>')
+            l2.append('      <barline location="right"><bar-style>light-heavy</bar-style></barline>')
+        else:
+            rem1 = bar_dur
+            while rem1 > 0:
+                if rem1 >= 8 and rng.random() < 0.35:
+                    d, nt = 8, "half"
+                elif rem1 >= 4 and rng.random() < 0.65:
+                    d, nt = 4, "quarter"
+                else:
+                    d, nt = 2, "eighth"
+                st, oc = rng.choice(sop_scale)
+                l1.append(_mxl_note(st, oc, d, nt))
+                rem1 -= d
+            rem2 = bar_dur
+            while rem2 > 0:
+                d, nt = (8, "half") if (rem2 >= 8 and rng.random() < 0.50) else (4, "quarter")
+                st, oc = rng.choice(bass_scale)
+                if rng.random() < 0.70:
+                    l2.append(_mxl_figured_bass(rng.choice(fig_pool)))
+                l2.append(_mxl_note(st, oc, d, nt))
+                rem2 -= d
+        l1.append("    </measure>")
+        l2.append("    </measure>")
+        p1_ms.append("\n".join(l1))
+        p2_ms.append("\n".join(l2))
+
+    return (
+        '<?xml version="1.0" encoding="UTF-8"?>\n'
+        '<score-partwise version="3.1">\n'
+        f"  <work><work-title>{title}</work-title></work>\n"
+        "  <identification>\n"
+        '    <creator type="composer">NorthStar Eval-Only Procedural (CC0-1.0)</creator>\n'
+        "    <rights>CC0 1.0 Universal Public Domain Dedication</rights>\n"
+        "  </identification>\n"
+        '  <part-list>\n'
+        '    <score-part id="P1"><part-name>Violin</part-name></score-part>\n'
+        '    <score-part id="P2"><part-name>Basso Continuo</part-name></score-part>\n'
+        '  </part-list>\n'
+        '  <part id="P1">\n' + "\n".join(p1_ms) + "\n  </part>\n"
+        '  <part id="P2">\n' + "\n".join(p2_ms) + "\n  </part>\n"
+        "</score-partwise>\n"
+    )
+
+
+def generate_eval_only_repertoire_works(out_dir: Path) -> Dict[str, List[Dict[str, Any]]]:
+    """Generate deterministic held-out CC0-1.0 MusicXML works (seeds 900001..900012)
+    for the 4 starved repertoire buckets (3 works each)."""
+    out_dir.mkdir(parents=True, exist_ok=True)
+    specs = [
+        # single_multirest (seeds 900001..900003)
+        ("single_multirest", 900001, "Solo Flute Partita Study I", "Flute", "19c", 1, _gen_single_multirest_xml(900001, "Solo Flute Partita Study I", "Flute", 1, 4)),
+        ("single_multirest", 900002, "Solo Clarinet Orchestral Excerpt II", "Clarinet", "20c_21c", 1, _gen_single_multirest_xml(900002, "Solo Clarinet Orchestral Excerpt II", "Clarinet", -2, 3)),
+        ("single_multirest", 900003, "Solo Violin Concertino Part III", "Violin", "<=18c", 1, _gen_single_multirest_xml(900003, "Solo Violin Concertino Part III", "Violin", 2, 4)),
+        # jazz_harmony (seeds 900004..900006)
+        ("jazz_harmony", 900004, "Autumn Cadence Lead Sheet I", "Lead Sheet", "20c_21c", 1, _gen_jazz_harmony_xml(900004, "Autumn Cadence Lead Sheet I", 0)),
+        ("jazz_harmony", 900005, "Blue Turnaround Lead Sheet II", "Lead Sheet", "20c_21c", 1, _gen_jazz_harmony_xml(900005, "Blue Turnaround Lead Sheet II", -1)),
+        ("jazz_harmony", 900006, "Midnight Bebop Lead Sheet III", "Lead Sheet", "20c_21c", 1, _gen_jazz_harmony_xml(900006, "Midnight Bebop Lead Sheet III", 1)),
+        # jazz_slash (seeds 900007..900009)
+        ("jazz_slash", 900007, "Swing Rhythm Comping Chart I", "Rhythm Guitar", "20c_21c", 1, _gen_jazz_slash_xml(900007, "Swing Rhythm Comping Chart I", -1)),
+        ("jazz_slash", 900008, "Bossa Rhythm Comping Chart II", "Rhythm Guitar", "20c_21c", 1, _gen_jazz_slash_xml(900008, "Bossa Rhythm Comping Chart II", 0)),
+        ("jazz_slash", 900009, "Up-Tempo Comping Chart III", "Rhythm Guitar", "20c_21c", 1, _gen_jazz_slash_xml(900009, "Up-Tempo Comping Chart III", -2)),
+        # figured_bass (seeds 900010..900012)
+        ("figured_bass", 900010, "Trio Sonata Continuo Study I", "Continuo", "<=18c", 2, _gen_figured_bass_xml(900010, "Trio Sonata Continuo Study I", -1, 4)),
+        ("figured_bass", 900011, "Baroque Sarabande Continuo II", "Continuo", "<=18c", 2, _gen_figured_bass_xml(900011, "Baroque Sarabande Continuo II", 1, 3)),
+        ("figured_bass", 900012, "Chamber Aria Continuo III", "Continuo", "<=18c", 2, _gen_figured_bass_xml(900012, "Chamber Aria Continuo III", -2, 4)),
+    ]
+    by_bucket: Dict[str, List[Dict[str, Any]]] = defaultdict(list)
+    for bucket, seed, title, _inst, era, n_staves, xml_str in specs:
+        fpath = out_dir / f"ns_v03_evalonly_{bucket}_seed{seed}.musicxml"
+        fpath.write_text(xml_str, encoding="utf-8")
+        by_bucket[bucket].append(
+            {
+                "title": title,
+                "composer": "NorthStar Eval-Only Procedural (CC0-1.0)",
+                "license": "CC0-1.0",
+                "era_bucket": era,
+                "n_staves": n_staves,
+                "n_parts": n_staves,
+                "_path": fpath,
+                "_src": f"eval_only_procedural_seed_{seed}",
+                "_feats": sorted(detect_xml_features(xml_str)),
+            }
+        )
+    return by_bucket
 
 
 def build_repertoire_entries(
@@ -871,6 +1268,13 @@ def build_repertoire_entries(
             if feat_key in feats and len(cands_by_bucket[feat_key]) < 10:
                 cands_by_bucket[feat_key].append({**r, "_path": p, "_src": "digital_scores_pd", "_feats": sorted(feats)})
 
+    from omr_northstar import cer, scoring  # type: ignore
+
+    # Top up the 4 starved buckets with deterministic held-out CC0-1.0 eval-only works (seeds 900001..900012)
+    eval_only_by_bucket = generate_eval_only_repertoire_works(TMP_ROOT / "eval_only_cc0_xml")
+    for b_name, eval_cands in eval_only_by_bucket.items():
+        cands_by_bucket[b_name].extend(eval_cands)
+
     # Render and stage works, deduplicating by source file path
     used_paths: Set[str] = set()
     render_work_dir = TMP_ROOT / "musescore_rep"
@@ -916,22 +1320,41 @@ def build_repertoire_entries(
                 work_slug = f"{work_slug}-{work_counter}"
 
             font_name = REPERTOIRE_MS4_FONTS[work_counter % len(REPERTOIRE_MS4_FONTS)]
-            win_sizes = [max_win, max(4, max_win // 2), 4, 2] if max_win >= 6 else [max_win, 4, 2]
+            is_eval_only_proc = str(cand.get("_src", "")).startswith("eval_only_procedural_")
+            win_sizes = [n_total_m] if is_eval_only_proc else ([max_win, max(4, max_win // 2), 4, 2] if max_win >= 6 else [max_win, 4, 2])
             seen_wins: Set[int] = set()
             for w in win_sizes:
                 if w in seen_wins or w < 1:
                     continue
                 seen_wins.add(w)
-                m_lo = max(0, min(feat_m, max(0, n_total_m - w)))
-                m_hi = min(n_total_m, m_lo + w)
+                m_lo = 0 if is_eval_only_proc else max(0, min(feat_m, max(0, n_total_m - w)))
+                m_hi = n_total_m if is_eval_only_proc else min(n_total_m, m_lo + w)
                 try:
-                    sliced = slice_musicxml_measures(indexed, m_lo, m_hi)
+                    sliced = raw_xml if is_eval_only_proc else slice_musicxml_measures(indexed, m_lo, m_hi)
                     validate_musicxml_str(sliced)
                 except Exception:
                     continue
                 if req_tags and not all(t in sliced for t in req_tags):
                     continue
                 if bucket_name == "utf8_lyrics" and "utf8_lyrics" not in detect_xml_features(sliced):
+                    continue
+                # Strict oracle pre-check: reject any broken-bar-sum / CFR / Q < 99.9 GT BEFORE rendering
+                try:
+                    res_chk = cer.score_musicxml_pair(
+                        sliced, sliced, page_id=work_slug, work_id=work_slug, domain="CDR", tier="T2"
+                    )
+                    ps_chk = scoring.compute_page_quality(res_chk)
+                except Exception:
+                    continue
+                if not (
+                    res_chk.parseable
+                    and res_chk.n_gt > 0
+                    and (not ps_chk.catastrophic_failure)
+                    and res_chk.s_note >= 0.999
+                    and res_chk.s_struct >= 0.999
+                    and res_chk.wfpp <= 1e-6
+                    and ps_chk.q_score >= 99.9
+                ):
                     continue
                 png = render_single_page_musescore(
                     sliced, work_slug, render_work_dir, dpi=200, engraving_font=font_name
@@ -1063,8 +1486,11 @@ def validate_manifest_part(manifest_path: Path, disjoint: Optional[Dict[str, Any
         assert q not in pages_text, f"Quarantined substring {q!r} found in manifest_part.json pages!"
 
     if disjoint is None:
-        disjoint = load_disjoint_sets()
+        has_hwm = any(p.get("domain") == "HWM" for p in pages)
+        disjoint = load_disjoint_sets(need_hw_dhashes=has_hwm)
     v02_works: Set[str] = disjoint["v02_works"]
+    train_db: Set[str] = disjoint["train_db"]
+    train_score_stems: Set[str] = disjoint["train_score_stems"]
     train_hw_dhashes: Set[int] = disjoint["train_hw_dhashes"]
     rt_paths: Set[str] = disjoint["rt_paths"]
     rt_shas: Set[str] = disjoint["rt_shas"]
@@ -1120,13 +1546,23 @@ def validate_manifest_part(manifest_path: Path, disjoint: Optional[Dict[str, Any
         )
         ps = scoring.compute_page_quality(res)
         assert res.parseable and res.n_gt > 0, f"Oracle parseable/n_gt failed on {pid}: parseable={res.parseable}, n_gt={res.n_gt}"
-        assert res.s_note >= 0.999 and res.wfpp <= 1e-6 and res.s_struct >= 0.50 and ps.q_score >= 85.0, (
-            f"Oracle self-check failed on {pid}: s_note={res.s_note}, s_struct={res.s_struct}, wfpp={res.wfpp}, q={ps.q_score}"
+        assert (
+            (not ps.catastrophic_failure)
+            and ps.q_score >= 99.9
+            and res.s_note >= 0.999
+            and res.s_struct >= 0.999
+            and res.wfpp <= 1e-6
+        ), (
+            f"Oracle self-check failed on {pid}: cf={ps.catastrophic_failure}, cf_reasons={ps.cf_reasons}, "
+            f"s_note={res.s_note}, s_struct={res.s_struct}, bsvr={res.bsvr}, wfpp={res.wfpp}, q={ps.q_score}"
         )
 
-        # Check copyright cleanliness on GT XML & metadata
+        # Check copyright & profanity cleanliness on GT XML & metadata
         prov = p["provenance"]
-        assert not COPYRIGHT_RISK_RE.search(f"{prov.get('title','')} {prov.get('composer','')}"), f"Copyright risk on {pid}"
+        meta_str = f"{prov.get('title','')} {prov.get('composer','')}"
+        assert not COPYRIGHT_RISK_RE.search(meta_str), f"Copyright risk on {pid}: {meta_str}"
+        assert not PROFANITY_SPAM_RE.search(meta_str), f"Profanity/spam risk on {pid}: {meta_str}"
+        assert not PROFANITY_SPAM_RE.search(xml_txt), f"Profanity/spam in XML on {pid}"
         for m in re.finditer(r"<rights[^>]*>([^<]+)</rights>", xml_txt, re.IGNORECASE):
             assert not _is_restrictive_rights(m.group(1)), f"Copyright marker in <rights> on {pid}: {m.group(1)}"
 
@@ -1145,6 +1581,13 @@ def validate_manifest_part(manifest_path: Path, disjoint: Optional[Dict[str, Any
             assert os.path.normpath(src_p).lower() not in rt_paths, f"repertoire_tails path overlap on {pid}"
             assert src_sha not in rt_shas, f"repertoire_tails sha256 overlap on {pid}"
             assert nt not in rt_titles, f"repertoire_tails title overlap on {pid}: {nt}"
+            if src_p:
+                src_bn = os.path.basename(os.path.normpath(src_p)).lower()
+                src_cstem = _canonical_score_stem(src_p)
+                assert src_bn not in train_db, f"Active train manifest basename overlap on {pid}: {src_bn}"
+                assert not (len(src_cstem) >= 6 and src_cstem in train_score_stems), (
+                    f"Active train manifest score-stem overlap on {pid}: {src_cstem}"
+                )
             if p["domain"] == "CDR":
                 rep_buckets[p["repertoire_bucket"]] += 1
                 cdr_engravers[prov.get("engraver_or_publisher", "")] += 1
@@ -1156,10 +1599,11 @@ def validate_manifest_part(manifest_path: Path, disjoint: Optional[Dict[str, Any
                 rwp_wc_vals.add(p["photometry"]["weber_contrast"])
 
     total_hwm = domains["HWM"]
-    assert total_hwm >= 8, f"Expected >=8 verified 0-leak HWM rows (>=4 clean+photo pairs), got {total_hwm}"
+    for req_b in ("single_multirest", "jazz_harmony", "jazz_slash", "figured_bass"):
+        assert rep_buckets[req_b] >= 2, f"Starved repertoire bucket {req_b} has {rep_buckets[req_b]} < 2 works"
 
     total_rep_works = domains["CDR"]
-    assert total_rep_works >= 20, f"Expected >=20 new repertoire works, got {total_rep_works}"
+    assert total_rep_works >= 24, f"Expected >=24 new repertoire works, got {total_rep_works}"
     assert domains["RWP"] == domains["CDR"], f"CDR/RWP mismatch: {domains['CDR']} vs {domains['RWP']}"
     assert len(rwp_ss_vals) >= 4 and len(rwp_rot_vals) >= 6 and len(rwp_wc_vals) >= 6, (
         f"RWP measured metrics too constant: ss={len(rwp_ss_vals)}, rot={len(rwp_rot_vals)}, wc={len(rwp_wc_vals)}"
@@ -1168,6 +1612,7 @@ def validate_manifest_part(manifest_path: Path, disjoint: Optional[Dict[str, Any
     return {
         "total_pages": len(pages),
         "omr_northstar_validate_errors": 0,
+        "train_manifests_checked": len(disjoint.get("train_manifests", [])),
         "domains": dict(domains),
         "tiers": dict(tiers),
         "eras": dict(eras),
@@ -1179,6 +1624,7 @@ def validate_manifest_part(manifest_path: Path, disjoint: Optional[Dict[str, Any
         "repertoire_features_present": dict(rep_feats),
         "quarantined_sources": 0,
         "dhash_train_leaks": 0,
+        "train_manifest_leaks": 0,
         "repertoire_tails_overlaps": 0,
         "validation_passed": True,
     }
@@ -1267,14 +1713,15 @@ def main() -> int:
     gt_dir = OUT_ROOT / "gt"
     params_dir = OUT_ROOT / "params"
 
-    print("Loading disjointness sets (iter16+ train, commercial_clean, pre_engraved, repertoire_tails, v0.2)...")
-    disjoint = load_disjoint_sets()
+    print("Loading disjointness sets (ALL iter16..iter19, commercial_clean, pre_engraved, GOLD, pseudolabels, repertoire_tails, v0.2)...")
+    disjoint = load_disjoint_sets(need_hw_dhashes=False)
     print(
-        f"  Loaded {len(disjoint['train_db'])} train keys, {len(disjoint['train_hw_dhashes'])} HW dHashes, "
-        f"{len(disjoint['rt_shas'])} repertoire_tails SHAs, {len(disjoint['v02_works'])} v0.2 works."
+        f"  Loaded {len(disjoint['train_manifests'])} train manifests, {len(disjoint['train_db'])} train keys, "
+        f"{len(disjoint['train_score_stems'])} score stems, {len(disjoint['rt_shas'])} repertoire_tails SHAs, "
+        f"{len(disjoint['v02_works'])} v0.2 works."
     )
 
-    print("Staging Part A: Verified 0-Leak Permissive HWM (4 clean + 4 photo = 8 pages)...")
+    print("Staging Part A: Verified 0-Leak Permissive HWM (0 unseen GOLD on disk; v0.2 HWM retained in merged v0.3)...")
     hwm_entries = build_hwm_entries(images_dir, gt_dir, params_dir, disjoint)
     print(f"  Staged {len(hwm_entries)} HWM pages ({len(hwm_entries)//2} clean+photo pairs).")
 
