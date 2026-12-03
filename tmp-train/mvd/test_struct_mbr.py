@@ -648,21 +648,21 @@ def test_select_best_mbr_requires_margin_over_clean_pass1_and_skips_identical():
     orig_toks = _make_distinct_systems(4, bars_per_sys=4)
     alt_toks = _make_distinct_systems(4, bars_per_sys=4) + ["4g", "bar"]
 
-    # Tiny +0.03 score edge does not override structurally healthy Pass 1
+    # Tiny +0.015 score edge (1.5 * 0.01) does not override structurally healthy Pass 1
     w_hold = struct_mbr.select_best_mbr_candidate(
         [
             {"view": "orig", "toks": orig_toks, "hit_eos": True, "sys_count_pred": 4.0, "mean_logprob": -0.15, "rest_bar_excess": 0},
-            {"view": "hires", "toks": alt_toks, "hit_eos": True, "sys_count_pred": 4.0, "mean_logprob": -0.13, "rest_bar_excess": 0},
+            {"view": "hires", "toks": alt_toks, "hit_eos": True, "sys_count_pred": 4.0, "mean_logprob": -0.14, "rest_bar_excess": 0},
         ]
     )
     assert w_hold["view"] == "orig"
     assert w_hold["mbr_swapped"] is False
 
-    # Clear +0.15 score edge DOES override Pass 1
+    # Clear +0.06 score edge (1.5 * 0.04) DOES override Pass 1
     w_swap = struct_mbr.select_best_mbr_candidate(
         [
-            {"view": "orig", "toks": orig_toks, "hit_eos": True, "sys_count_pred": 4.0, "mean_logprob": -0.25, "rest_bar_excess": 0},
-            {"view": "hires", "toks": alt_toks, "hit_eos": True, "sys_count_pred": 4.0, "mean_logprob": -0.12, "rest_bar_excess": 0},
+            {"view": "orig", "toks": orig_toks, "hit_eos": True, "sys_count_pred": 4.0, "mean_logprob": -0.19, "rest_bar_excess": 0},
+            {"view": "hires", "toks": alt_toks, "hit_eos": True, "sys_count_pred": 4.0, "mean_logprob": -0.15, "rest_bar_excess": 0},
         ]
     )
     assert w_swap["view"] == "hires"
