@@ -38,6 +38,11 @@ from PIL import Image
 Image.MAX_IMAGE_PIXELS = None
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[2]
+_MVD_DIR = pathlib.Path(__file__).resolve().parent
+if str(_MVD_DIR) not in sys.path:
+    sys.path.insert(0, str(_MVD_DIR))
+
+import bekern_canon  # noqa: E402
 
 # ---------------------------------------------------------------------------
 # Constants & Policy Lists
@@ -54,7 +59,9 @@ QUARANTINE_SUBSTRINGS = (
     "openewld",
     "doremi",
     "gallica",
+    "bnf",
     "btv1b",
+    "rism-pdm-hw-intl",
 )
 
 PERMISSIVE_LICENSE_TOKENS = (
@@ -153,6 +160,13 @@ def is_permissive_license(lic: str) -> bool:
     return normalize_allowlist_license(lic) is not None
 
 
+_CATALOG_SLUG_RE = re.compile(
+    r"(?:^|[^a-z0-9])((?:op|bwv|kv?|d|hwv|hob|woo)[-._\s]?\d+)(?:[^a-z0-9]|$)",
+    re.I,
+)
+_COMPACT_CATALOG_RE = re.compile(r"\b(op|bwv|kv?|d|hwv|hob|woo)[-._\s]+(\d+)", re.I)
+
+
 def _norm_eval_token(s: str) -> str:
     return re.sub(r"[-_\s]+", "-", (s or "").strip().lower()).strip("-")
 
@@ -165,7 +179,7 @@ def _add_eval_slug(slugs: Set[str], raw: str) -> None:
     norm = _norm_eval_token(v)
     if norm:
         slugs.add(norm)
-    for prefix in ("work-", "hw-", "hw_", "cdr-", "rwp-", "als-", "hwm-"):
+    for prefix in ("work-", "hw-", "hw_", "cdr-", "rwp-", "als-", "hwm-", "anchor-"):
         if v.startswith(prefix):
             stripped = v[len(prefix) :]
             if stripped:
@@ -173,18 +187,31 @@ def _add_eval_slug(slugs: Set[str], raw: str) -> None:
                 sn = _norm_eval_token(stripped)
                 if sn:
                     slugs.add(sn)
+    # Extract >=4-char catalog slugs (e.g. d810, op133, op135, k464, bwv66)
+    for m in _CATALOG_SLUG_RE.finditer(v):
+        compact = re.sub(r"[-._\s]+", "", m.group(1).lower())
+        if len(compact) >= 4:
+            slugs.add(compact)
 
 
 def match_eval_slug(eval_tokens: Set[str], *fields: str) -> Optional[str]:
-    """Check raw and hyphen/underscore-normalized fields against eval_tokens."""
+    """Check raw, hyphen/underscore-normalized, and compact-catalog fields against eval_tokens."""
     for f in fields:
         if not f:
             continue
         low = f.lower()
         norm = _norm_eval_token(f)
+        compact = _COMPACT_CATALOG_RE.sub(r"\1\2", low)
         for tok in eval_tokens:
-            if tok in low or tok in norm:
-                return tok
+            if len(tok) < 4:
+                continue
+            if len(tok) < 6:
+                pat = rf"(?:^|[^a-z0-9]){re.escape(tok)}(?:[^a-z0-9]|$)"
+                if re.search(pat, low) or re.search(pat, compact):
+                    return tok
+            else:
+                if tok in low or tok in norm or tok in compact:
+                    return tok
     return None
 
 
@@ -240,7 +267,7 @@ def load_eval_exclusion_sets() -> Tuple[Set[str], Set[str]]:
         for item in items:
             if not isinstance(item, dict):
                 continue
-            for k in ("work_id", "page_id", "slug"):
+            for k in ("work_id", "page_id", "slug", "paired_anchor_id"):
                 _add_eval_slug(slugs, str(item.get(k) or ""))
             s_sha = str(item.get("sha256") or item.get("image_sha256") or "").strip().lower()
             if s_sha:
@@ -283,9 +310,10 @@ def build_clean_strips(
     eval_overlap_kept = 0
     missing_pair = 0
 
-    # Extract specific work identifiers from eval_slugs that could collide with strips
-    eval_tokens = {s for s in eval_slugs if len(s) >= 6}
+    # Extract specific work identifiers from eval_slugs that could collide with strips (>=4-char catalog slugs)
+    eval_tokens = {s for s in eval_slugs if len(s) >= 4}
     seen_image_shas: Set[str] = set()
+    canonicalized_count = 0
 
     for img_path in images:
         stem = img_path.stem
@@ -318,10 +346,12 @@ def build_clean_strips(
             continue
         seen_image_shas.add(img_sha)
 
-        # Offline degraded strips (_d0/_d1.jpg) MUST end in *_photo.jpg per VARIANCE.md §4.2
-        is_degraded = bool(re.search(r"_d\d+$", stem)) or stem.endswith("_photo")
-        if is_degraded and not stem.endswith("_photo"):
-            out_stem = f"{stem}_photo"
+        # Offline degraded strips (_d0/_d1.jpg) MUST end in *_photo.jpg without _d\d+_photo (VARIANCE.md §4.2)
+        m_deg = re.search(r"_d(\d+)$", stem)
+        is_degraded = bool(m_deg) or stem.endswith("_photo")
+        if m_deg:
+            # Replace _d0/_d1 with _v0_photo/_v1_photo so _DOUBLE_DEG_NAME_RE never fires and d0/d1 never collide
+            out_stem = re.sub(r"_d(\d+)$", r"_v\1_photo", stem)
             out_ext = ".jpg" if img_path.suffix.lower() in (".jpg", ".jpeg") else img_path.suffix.lower()
             dst_img = out_dir / f"{out_stem}{out_ext}"
             dst_bek = out_dir / f"{out_stem}-bekern.txt"
@@ -330,13 +360,16 @@ def build_clean_strips(
             dst_img = out_dir / img_path.name
             dst_bek = out_dir / bekern_path.name
 
-        # Link image + bekern into out_dir (NTFS hardlink = 0 extra bytes on D:)
+        # Hardlink image into out_dir (0 extra bytes on D:) and write canonicalized bekern as a fresh file
         try:
             os.link(img_path, dst_img)
-            os.link(bekern_path, dst_bek)
         except OSError:
             shutil.copy2(img_path, dst_img)
-            shutil.copy2(bekern_path, dst_bek)
+        raw_bek = bekern_path.read_text(encoding="utf-8", errors="replace")
+        canon_bek = bekern_canon.canonicalize_bekern_text(raw_bek)
+        if canon_bek != raw_bek.strip():
+            canonicalized_count += 1
+        dst_bek.write_text(canon_bek + "\n", encoding="utf-8")
 
         fam = stem.split("_")[0].lower()
         kept_by_family[fam] += 1
@@ -362,7 +395,7 @@ def build_clean_strips(
             lic = "CC0 1.0"
             domain = "hw_sim"
             generator = "hw_score_sim@v1"
-            era = "unknown"
+            era = "19c"
             style = "synthetic_strip"
             purpose = "strip_training"
             tier = "T3_keyboard"
@@ -371,7 +404,7 @@ def build_clean_strips(
             lic = "PDM 1.0"
             domain = "real_hw_stitched"
             generator = "real_archive@v1"
-            era = "unknown"
+            era = "19c"
             style = "historical_strip"
             purpose = "strip_training"
             tier = "T3_keyboard"
@@ -400,7 +433,7 @@ def build_clean_strips(
                 "family": fam,
                 "source": src_name,
                 "image_sha256": img_sha,
-                "bekern_bytes": bekern_path.stat().st_size,
+                "bekern_bytes": dst_bek.stat().st_size,
             }
         )
 
@@ -430,6 +463,7 @@ def build_clean_strips(
         "quarantined_rows_in_output": quarantined_kept,
         "eval_overlap_rows_in_output": eval_overlap_kept,
         "missing_pair_rows": missing_pair,
+        "canonicalized_bekern_count": canonicalized_count,
         "elapsed_sec": round(time.time() - t0, 2),
     }
     report_path = out_dir / "clean_strips_report.json"
@@ -1511,16 +1545,41 @@ def curate_repertoire_tails(max_workers: int = 12) -> Dict[str, Any]:
     return report
 
 
-def _pre_engraved_v3_row(row: Dict[str, Any], sub_kind: str) -> Optional[Dict[str, Any]]:
+def _pre_engraved_v3_row(
+    row: Dict[str, Any],
+    sub_kind: str,
+    *,
+    eval_tokens: Optional[Set[str]] = None,
+    eval_hashes: Optional[Set[str]] = None,
+) -> Optional[Dict[str, Any]]:
     """Canonicalize a pre_engraved manifest row into the 14-field v3 Canonical Row Schema."""
     img = str(row.get("image") or "").strip()
     if not img:
         return None
-    if is_quarantined_name(img) is not None or is_quarantined_name(str(row.get("archive") or "")) is not None:
-        return None
+    archive_s = str(row.get("archive") or "")
+    source_s = str(row.get("source") or "")
+    work_id_s = str(row.get("work_id") or "")
+    composer_s = str(row.get("composer") or "")
+    title_s = str(row.get("title") or "")
+    engraver_s = str(row.get("engraver_family") or "")
+
+    for fld in (img, archive_s, source_s, work_id_s, composer_s, title_s, engraver_s):
+        if is_quarantined_name(fld) is not None:
+            return None
+
+    if eval_tokens:
+        combined_ct = f"{composer_s} {title_s}".strip()
+        if match_eval_slug(eval_tokens, img, work_id_s, composer_s, title_s, combined_ct) is not None:
+            return None
+
     lic = normalize_allowlist_license(str(row.get("license") or ""))
     if lic is None:
         return None
+
+    img_p = pathlib.Path(img)
+    if eval_hashes and img_p.is_file():
+        if sha256_file(img_p) in eval_hashes:
+            return None
 
     engraver = str(row.get("engraver_family") or "unknown").strip().lower()
     raw_era = row.get("era") or row.get("era_bucket")
@@ -1533,16 +1592,16 @@ def _pre_engraved_v3_row(row: Dict[str, Any], sub_kind: str) -> Optional[Dict[st
 
     w = int(row.get("width") or 0)
     h = int(row.get("height") or 0)
-    if (w <= 0 or h <= 0) and pathlib.Path(img).is_file():
+    if (w <= 0 or h <= 0) and img_p.is_file():
         try:
-            with Image.open(img) as im:
+            with Image.open(img_p) as im:
                 w, h = im.size
         except Exception:
             w, h = 0, 0
     orient = "landscape" if (w > h and w > 0) else "portrait"
 
     src = str(row.get("source") or row.get("archive") or sub_kind).strip()
-    wid = str(row.get("work_id") or pathlib.Path(img).stem).strip()
+    wid = str(row.get("work_id") or img_p.stem).strip()
     bekerns = row.get("bekerns") if isinstance(row.get("bekerns"), list) else []
     layer_mask = 15 if bekerns else 0
     capture = "photo" if img.lower().endswith("_photo.jpg") else "clean"
@@ -1573,10 +1632,12 @@ def _pre_engraved_v3_row(row: Dict[str, Any], sub_kind: str) -> Optional[Dict[st
 
 
 def cleanup_pre_engraved(pre_dir: pathlib.Path = PRE_ENGRAVED_DIR) -> Dict[str, Any]:
-    """Purge leftover DoReMi files + ingest_doremi.py, drop CC-BY-3.0, update summary.json, write v3 sidecars."""
+    """Purge leftover DoReMi/quarantined/eval/CC-BY-3.0 files, rewrite manifests & v3 sidecars, update summary.json."""
     t0 = time.time()
     cp_dir = pre_dir / "commercial_plates_and_pdfs"
     le_dir = pre_dir / "labelled_engravers"
+    eval_slugs, eval_hashes = load_eval_exclusion_sets()
+    eval_tokens = {s for s in eval_slugs if len(s) >= 4}
 
     # 1. Physically delete leftover doremi_*.jpg files + ingest_doremi.py
     deleted_doremi_imgs = 0
@@ -1593,21 +1654,36 @@ def cleanup_pre_engraved(pre_dir: pathlib.Path = PRE_ENGRAVED_DIR) -> Dict[str, 
     if dorico_dir.is_dir() and not any(dorico_dir.iterdir()):
         dorico_dir.rmdir()
 
-    # 2. Rewrite commercial_plates_and_pdfs/manifest.jsonl (standardized licenses) + manifest_v3.jsonl + summary.json
+    # 2. Rewrite commercial_plates_and_pdfs/manifest.jsonl + manifest_v3.jsonl + delete dropped files + update summary.json
     cp_manifest = cp_dir / "manifest.jsonl"
     cp_v3_manifest = cp_dir / "manifest_v3.jsonl"
     cp_kept: List[Dict[str, Any]] = []
     cp_dropped = 0
+    cp_deleted_imgs = 0
     if cp_manifest.is_file():
         for line in cp_manifest.read_text(encoding="utf-8").splitlines():
             if not line.strip():
                 continue
             row = json.loads(line)
-            v3 = _pre_engraved_v3_row(row, "commercial_plates_and_pdfs")
+            v3 = _pre_engraved_v3_row(
+                row,
+                "commercial_plates_and_pdfs",
+                eval_tokens=eval_tokens,
+                eval_hashes=eval_hashes,
+            )
             if v3 is None:
                 cp_dropped += 1
+                img_str = str(row.get("image") or "").strip()
+                if img_str:
+                    p = pathlib.Path(img_str)
+                    if p.is_file():
+                        p.unlink(missing_ok=True)
+                        cp_deleted_imgs += 1
                 continue
             cp_kept.append(v3)
+        with open(cp_manifest, "w", encoding="utf-8") as fout:
+            for r in cp_kept:
+                fout.write(json.dumps(r, ensure_ascii=False) + "\n")
         with open(cp_v3_manifest, "w", encoding="utf-8") as fout:
             for r in cp_kept:
                 fout.write(json.dumps(r, ensure_ascii=False) + "\n")
@@ -1629,19 +1705,31 @@ def cleanup_pre_engraved(pre_dir: pathlib.Path = PRE_ENGRAVED_DIR) -> Dict[str, 
             json.dumps(summary_obj, indent=2, ensure_ascii=False) + "\n", encoding="utf-8"
         )
 
-    # 3. Drop CC-BY-3.0 rows from labelled_engravers/manifest.jsonl + write manifest_v3.jsonl
+    # 3. Drop CC-BY-3.0 / quarantined / eval-overlapping rows from labelled_engravers/manifest.jsonl + manifest_v3.jsonl
     le_manifest = le_dir / "manifest.jsonl"
     le_v3_manifest = le_dir / "manifest_v3.jsonl"
     le_kept: List[Dict[str, Any]] = []
     le_dropped_by_lic: Dict[str, int] = collections.Counter()
+    le_deleted_imgs = 0
     if le_manifest.is_file():
         for line in le_manifest.read_text(encoding="utf-8").splitlines():
             if not line.strip():
                 continue
             row = json.loads(line)
-            v3 = _pre_engraved_v3_row(row, "labelled_engravers")
+            v3 = _pre_engraved_v3_row(
+                row,
+                "labelled_engravers",
+                eval_tokens=eval_tokens,
+                eval_hashes=eval_hashes,
+            )
             if v3 is None:
                 le_dropped_by_lic[str(row.get("license") or "unknown")] += 1
+                img_str = str(row.get("image") or "").strip()
+                if img_str:
+                    p = pathlib.Path(img_str)
+                    if p.is_file():
+                        p.unlink(missing_ok=True)
+                        le_deleted_imgs += 1
                 continue
             le_kept.append(v3)
         with open(le_manifest, "w", encoding="utf-8") as fout:
@@ -1651,15 +1739,50 @@ def cleanup_pre_engraved(pre_dir: pathlib.Path = PRE_ENGRAVED_DIR) -> Dict[str, 
             for r in le_kept:
                 fout.write(json.dumps(r, ensure_ascii=False) + "\n")
 
+    # 4. Purge CC-BY-3.0 / quarantined / eval-overlapping rows + files from labelled_engravers/mutopia/mutopia_manifest.jsonl
+    mut_manifest = le_dir / "mutopia" / "mutopia_manifest.jsonl"
+    mut_kept: List[Dict[str, Any]] = []
+    mut_dropped = 0
+    mut_deleted_imgs = 0
+    if mut_manifest.is_file():
+        for line in mut_manifest.read_text(encoding="utf-8").splitlines():
+            if not line.strip():
+                continue
+            row = json.loads(line)
+            v3 = _pre_engraved_v3_row(
+                row,
+                "labelled_engravers",
+                eval_tokens=eval_tokens,
+                eval_hashes=eval_hashes,
+            )
+            if v3 is None:
+                mut_dropped += 1
+                img_str = str(row.get("image") or "").strip()
+                if img_str:
+                    p = pathlib.Path(img_str)
+                    if p.is_file():
+                        p.unlink(missing_ok=True)
+                        mut_deleted_imgs += 1
+                continue
+            mut_kept.append(v3)
+        with open(mut_manifest, "w", encoding="utf-8") as fout:
+            for r in mut_kept:
+                fout.write(json.dumps(r, ensure_ascii=False) + "\n")
+
     return {
         "deleted_doremi_imgs": deleted_doremi_imgs,
         "deleted_ingest_script": deleted_ingest_script,
         "commercial_plates_kept": len(cp_kept),
         "commercial_plates_dropped": cp_dropped,
+        "commercial_plates_deleted_imgs": cp_deleted_imgs,
         "commercial_plates_v3_manifest": str(cp_v3_manifest),
         "labelled_engravers_kept": len(le_kept),
         "labelled_engravers_dropped_by_license": dict(le_dropped_by_lic),
+        "labelled_engravers_deleted_imgs": le_deleted_imgs,
         "labelled_engravers_v3_manifest": str(le_v3_manifest),
+        "mutopia_kept": len(mut_kept),
+        "mutopia_dropped": mut_dropped,
+        "mutopia_deleted_imgs": mut_deleted_imgs,
         "elapsed_sec": round(time.time() - t0, 2),
     }
 

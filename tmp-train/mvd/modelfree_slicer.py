@@ -333,6 +333,7 @@ _QUARANTINE_SUBSTRINGS: Tuple[str, ...] = (
     "cvc-muscima",
     "muscima",
     "gallica",
+    "bnf",
     "bnf.fr",
     "btv1b",
     "rism-pdm-hw-intl",
@@ -340,7 +341,7 @@ _QUARANTINE_SUBSTRINGS: Tuple[str, ...] = (
 
 _BLOCKED_LICENSE_RE = re.compile(
     r"(?:^|[^a-z])(?:nc|nd|arr)(?:[^a-z]|$)"
-    r"|non[- ]?commercial|no[- ]?derivatives|all rights reserved|in copyright|cc[- ]by[- ]?3\.0",
+    r"|non[- ]?commercial|no[- ]?derivatives|all rights reserved|in copyright|cc[- ]by[- ]?3\.0|licenses/by/3\.0",
     re.IGNORECASE,
 )
 
@@ -3494,10 +3495,14 @@ def _process_work_group(
     min_sys_score: float,
     done_stems: Sequence[str] = (),
     spread_cache_dir: Optional[Path] = None,
+    done_m_end: Optional[Dict[str, int]] = None,
+    done_status: Optional[Dict[str, str]] = None,
 ) -> List[Dict[str, Any]]:
     """Process all pages belonging to one work (with double-spread _L->_R & multi-page c->c+1..N chaining)."""
     tk, xml_cache, guards = _get_worker_resources()
     local_seen_stems: Set[str] = set(done_stems)
+    _done_m_end: Dict[str, int] = dict(done_m_end or {})
+    _done_status: Dict[str, str] = dict(done_status or {})
     results: List[Dict[str, Any]] = []
     _spread_dir = spread_cache_dir or (pages_dir.parent / "_spread_cache")
 
@@ -3508,6 +3513,7 @@ def _process_work_group(
         *,
         next_m_start: Optional[int] = None,
         is_cover_skip: bool = False,
+        allow_seen: bool = False,
     ) -> Optional[Dict[str, Any]]:
         spread_half = row.get("_spread_half")
         # If we just finished left half of a double-spread, chain to right half _R
@@ -3515,7 +3521,7 @@ def _process_work_group(
             r_path = Path(str(row["_spread_right_path"]))
             if r_path.is_file():
                 r_stem = sanitize_page_stem(rism_id, r_path)
-                if r_stem not in local_seen_stems:
+                if allow_seen or r_stem not in local_seen_stems:
                     nxt = dict(row)
                     nxt["image_path"] = str(r_path)
                     nxt["_spread_half"] = "R"
@@ -3534,7 +3540,7 @@ def _process_work_group(
         if nxt_path is None or not nxt_path.is_file():
             return None
         nxt_stem = sanitize_page_stem(rism_id, nxt_path)
-        if nxt_stem in local_seen_stems:
+        if not allow_seen and nxt_stem in local_seen_stems:
             return None
         nxt = dict(row)
         nxt["image_path"] = str(nxt_path)
@@ -3553,11 +3559,7 @@ def _process_work_group(
         return None
 
     for seed_row in rows:
-        seed_stem = sanitize_page_stem(
-            str(seed_row.get("rism_id", "")), Path(str(seed_row.get("image_path", "")))
-        )
-        if seed_stem in local_seen_stems:
-            continue
+        visited_in_chain: Set[str] = set()
         cur_row: Optional[Dict[str, Any]] = seed_row
         while cur_row is not None:
             row = cur_row
@@ -3566,6 +3568,39 @@ def _process_work_group(
             rism_id = str(row.get("rism_id", ""))
             img_path = Path(str(row.get("image_path", "")))
             page_stem = sanitize_page_stem(rism_id, img_path)
+            if page_stem in visited_in_chain:
+                break
+            visited_in_chain.add(page_stem)
+
+            # On --resume, fast-forward past already-processed canvases while preserving m_end offsets
+            if page_stem in local_seen_stems:
+                if page_stem in _done_m_end:
+                    nxt = _make_next_spread_or_canvas_row(
+                        row,
+                        rism_id,
+                        img_path,
+                        next_m_start=_done_m_end[page_stem],
+                        allow_seen=True,
+                    )
+                    if nxt is not None:
+                        nxt["_resumed_chain"] = True
+                        cur_row = nxt
+                elif _done_status.get(page_stem) == "rej_non_music":
+                    cover_skips = int(row.get("_cover_skips", 0))
+                    m_cands = tuple(row.get("m_start_candidates", (0, 1)))
+                    if 0 in m_cands and (row.get("_spread_half") == "L" or cover_skips < 3):
+                        nxt = _make_next_spread_or_canvas_row(
+                            row,
+                            rism_id,
+                            img_path,
+                            is_cover_skip=(row.get("_spread_half") != "L"),
+                            allow_seen=True,
+                        )
+                        if nxt is not None:
+                            nxt["_resumed_chain"] = True
+                            cur_row = nxt
+                continue
+
             local_seen_stems.add(page_stem)
 
             try:
@@ -3595,7 +3630,26 @@ def _process_work_group(
                             row_r["_spread_half"] = "R"
                             row_r["_spread_orig_path"] = str(img_path)
                             row_r["_spread_gutter_x"] = int(x_cut)
+                            if l_stem in _done_m_end:
+                                row_r["m_start_candidates"] = (_done_m_end[l_stem],)
+                                row_r["_resumed_chain"] = True
                             cur_row = row_r
+                        elif r_stem in _done_m_end:
+                            # Both _L and _R already processed on a prior run -> chain to next physical canvas
+                            row_r_done = dict(row)
+                            row_r_done["image_path"] = str(path_r)
+                            row_r_done["_spread_half"] = "R"
+                            row_r_done["_spread_orig_path"] = str(img_path)
+                            nxt = _make_next_spread_or_canvas_row(
+                                row_r_done,
+                                rism_id,
+                                path_r,
+                                next_m_start=_done_m_end[r_stem],
+                                allow_seen=True,
+                            )
+                            if nxt is not None:
+                                nxt["_resumed_chain"] = True
+                                cur_row = nxt
                         # Never fall through to process unsplit double-spread on --resume
                         continue
 
@@ -3724,6 +3778,9 @@ def _process_work_group(
                         )
 
                 m_start_cands = row.get("m_start_candidates", (0, 1))
+                if row.get("_resumed_chain") and m_start_cands and min(m_start_cands) >= indexed.n_measures:
+                    vis.clear()
+                    continue
                 res = slice_page_modelfree(
                     vis,
                     indexed,
@@ -3868,6 +3925,8 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
     manifest_path = out_dir / "manifest.jsonl"
 
     done_stems: Set[str] = set()
+    done_m_end: Dict[str, int] = {}
+    done_status: Dict[str, str] = {}
     accepted_rows: List[Dict[str, Any]] = []
     counts: Counter[str] = Counter()
     if args.resume and state_path.is_file():
@@ -3876,12 +3935,16 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
                 continue
             try:
                 rec = json.loads(line)
-                done_stems.add(str(rec["page_stem"]))
+                pstem = str(rec["page_stem"])
+                done_stems.add(pstem)
                 st = rec.get("status")
                 if st:
                     counts[str(st)] += 1
+                    done_status[pstem] = str(st)
                 if st == "accepted" and "entry" in rec:
                     accepted_rows.append(rec["entry"])
+                    if "m_end" in rec["entry"]:
+                        done_m_end[pstem] = int(rec["entry"]["m_end"])
             except Exception:
                 continue
     elif not args.resume:
@@ -3926,12 +3989,15 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
 
     # Group pending rows by normalized resolved_source_path for work-level XML/Verovio reuse
     work_groups: Dict[str, List[Dict[str, Any]]] = {}
-    seen_stems: Set[str] = set(done_stems)
+    queued_seed_stems: Set[str] = set()
     for row in clean_golds:
         stem = sanitize_page_stem(str(row.get("rism_id", "")), Path(str(row.get("image_path", ""))))
-        if stem in seen_stems:
+        if stem in queued_seed_stems:
             continue
-        seen_stems.add(stem)
+        # Only skip already-done seeds if they cannot chain to _R or c02..cN
+        if stem in done_stems and stem not in done_m_end and done_status.get(stem) != "rej_non_music":
+            continue
+        queued_seed_stems.add(stem)
         rpath = str(row.get("resolved_source_path", "")).strip()
         wkey = str(Path(rpath).resolve()).lower() if rpath else str(row.get("work_id", ""))
         work_groups.setdefault(wkey, []).append(row)
@@ -3967,6 +4033,8 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
         min_dp_margin=args.min_dp_margin,
         min_sys_score=args.min_sys_score,
         done_stems=tuple(done_stems),
+        done_m_end=done_m_end,
+        done_status=done_status,
     )
 
     if args.workers <= 1:

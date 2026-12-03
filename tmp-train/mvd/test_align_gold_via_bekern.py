@@ -19,6 +19,8 @@ if str(MVD_DIR) not in sys.path:
 
 import align_gold_via_bekern as agb  # noqa: E402
 import build_clean_strips_and_tails as bcst  # noqa: E402
+import diagnose_real_hw_train as drht  # noqa: E402
+import filter_pseudo_hw_topo as fpht  # noqa: E402
 import modelfree_slicer as mfs  # noqa: E402
 
 
@@ -129,3 +131,63 @@ def test_build_clean_strips_eval_blocklist_and_license_allowlist() -> None:
     assert "ds0072-3" in slugs  # gate20/exclusion.json loaded
     assert bcst.match_eval_slug(slugs, "Mozart_K464_quartet") is not None
     assert bcst.is_quarantined_name("hw-mozart-k458") is not None
+
+
+def test_r2_url_licenses_and_rism_pdm_hw_intl_blocked() -> None:
+    """R2: URL-form by-nc/by-nd/by/3.0, non-allowlisted digital_license, and rism-pdm-hw-intl are blocked."""
+    assert not agb.is_commercial_clean("slub-dresden", "https://creativecommons.org/licenses/by-nc/4.0/")
+    assert not agb.is_commercial_clean("slub-dresden", "https://creativecommons.org/licenses/by-nd/4.0/")
+    assert not agb.is_commercial_clean("slub-dresden", "https://creativecommons.org/licenses/by/3.0/")
+    assert not agb.is_commercial_clean("slub-dresden", "PDM 1.0", digital_license="https://creativecommons.org/licenses/by/3.0/")
+    assert not agb.is_commercial_clean("slub-dresden", "PDM 1.0", digital_license="Custom Proprietary License")
+    assert not agb.is_commercial_clean("slub-dresden", "PDM 1.0", image_path=r"D:\tmp\rism-pdm-hw-intl\page01.jpg")
+    assert agb.is_commercial_clean("slub-dresden", "PDM 1.0", digital_license="CC-BY-4.0")
+
+    # modelfree_slicer: licenses/by/3.0 and bare bnf blocked
+    assert mfs.check_quarantine_and_license({"license": "https://creativecommons.org/licenses/by/3.0/"})[0] is True
+    assert mfs.check_quarantine_and_license({"archive": "bnf"})[0] is True
+
+
+def test_r2_pre_engraved_full_field_quarantine_and_short_catalog_slugs() -> None:
+    """R2: build_clean_strips_and_tails checks bnf, rism-pdm-hw-intl, paired_anchor_id, >=4-char catalog slugs, and full fields."""
+    assert bcst.is_quarantined_name("bnf_archive") is not None
+    assert bcst.is_quarantined_name(r"D:\tmp\rism-pdm-hw-intl\foo.jpg") is not None
+
+    slugs, _ = bcst.load_eval_exclusion_sets()
+    eval_tokens = {s for s in slugs if len(s) >= 4}
+    # paired_anchor_id loaded & stripped of anchor-
+    assert "repeats-melody" in slugs or "fiddle-strathspey" in slugs
+    # >=4-char catalog slugs matched on combined composer+title
+    assert bcst.match_eval_slug(eval_tokens, "Mozart String Quartet K. 464") is not None
+    assert bcst.match_eval_slug(eval_tokens, "Beethoven Grosse Fuge Op. 133") is not None
+
+    # _pre_engraved_v3_row rejects quarantined composer/title/source/work_id/engraver_family
+    base = {
+        "image": r"D:\tmp\fake_clean_page.jpg",
+        "license": "PDM 1.0",
+        "composer": "DebussyC",
+        "title": "Clair de Lune",
+    }
+    assert bcst._pre_engraved_v3_row(base, "labelled_engravers", eval_tokens=eval_tokens) is None
+
+    eval_row = {
+        "image": r"D:\tmp\fake_clean_page.jpg",
+        "license": "PDM 1.0",
+        "composer": "Wolfgang Amadeus Mozart",
+        "title": "String Quartet K. 464",
+    }
+    assert bcst._pre_engraved_v3_row(eval_row, "labelled_engravers", eval_tokens=eval_tokens) is None
+
+
+def test_r2_topo_header_clef_bar_break_and_missing_path() -> None:
+    """R2: header-clef scan breaks on BAR_LIKES; missing .txt path returns ref_sys=0."""
+    # Single-staff system with a mid-piece clef change after a barline and NO voice- token
+    toks = ["clef-G-2", "key+0", "time-4-4", "quarter", "C", "5", "bar", "clef-F-4", "quarter", "C", "3", "bar"]
+    assert fpht.count_staves_in_system_tokens(toks) == 1
+    assert drht.count_staves_in_system(toks) == 1
+
+    # Missing .txt/.bekern file path must NOT be parsed as 1-staff text
+    topo = fpht.extract_ref_topology([r"D:\tmp\does_not_exist_12345\sys_00.txt"])
+    assert topo["ref_sys"] == 0
+    assert topo["ref_staves"] == 0
+    assert topo["ref_total_staves"] == 0

@@ -60,7 +60,7 @@ def count_staves_in_system_tokens(sys_toks: Sequence[str]) -> int:
     """Count staves in one bekern system from header clefs or ``<staff>`` separators."""
     header_clefs = 0
     for tok in sys_toks:
-        if tok.startswith("voice-"):
+        if tok.startswith("voice-") or tok in grammar.BAR_LIKES:
             break
         if tok.startswith("clef-"):
             header_clefs += 1
@@ -81,12 +81,23 @@ def extract_ref_topology(bekerns: Sequence[str]) -> Dict[str, Any]:
     for item in bekerns:
         text = ""
         if isinstance(item, (str, Path)):
-            s = str(item)
+            s = str(item).strip()
             p = Path(s)
-            if ("\n" not in s) and (" " not in s or p.suffix.lower() in {".txt", ".bekern", ".krn"}) and p.exists():
-                text = p.read_text(encoding="utf-8", errors="replace").strip()
+            is_path_like = isinstance(item, Path) or (
+                ("\n" not in s)
+                and (
+                    p.suffix.lower() in {".txt", ".bekern", ".krn"}
+                    or (" " not in s and ("/" in s or "\\" in s))
+                )
+            )
+            if is_path_like:
+                if p.is_file():
+                    text = p.read_text(encoding="utf-8", errors="replace").strip()
+                else:
+                    # Missing bekern file path: fail cleanly (do not parse the path string as 1-staff text)
+                    text = ""
             else:
-                text = s.strip()
+                text = s
         toks = text.split() if text else []
         if toks:
             sys_staves.append(count_staves_in_system_tokens(toks))

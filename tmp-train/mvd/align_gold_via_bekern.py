@@ -209,15 +209,19 @@ STRICT_BLOCKED_ARCHIVE_SUBSTRINGS: Tuple[str, ...] = (
     "e-manuscripta",
     "wikimedia",
     "archive.org",
+    "rism-pdm-hw-intl",
 )
 
 STRICT_BLOCKED_LICENSES: Tuple[re.Pattern[str], ...] = (
     re.compile(r"\bcc[- ]by[- ]nc\b", re.I),
+    re.compile(r"licenses/by-nc", re.I),
     re.compile(r"\bnon[- ]?commercial\b", re.I),
     re.compile(r"\bno[- ]?derivatives\b|\bcc[- ]by[- ]nd\b", re.I),
+    re.compile(r"licenses/by-nd", re.I),
     re.compile(r"\bin copyright\b|\binc\b", re.I),
     re.compile(r"\ball rights reserved\b", re.I),
     re.compile(r"\bcc[- ]by[- ]?3\.0\b", re.I),
+    re.compile(r"licenses/by/3\.0", re.I),
 )
 
 PRIORITY_TIER_ORDER: Dict[str, int] = {
@@ -252,7 +256,9 @@ STRICT_ACCEPT_LICENSES: Tuple[re.Pattern[str], ...] = (
     re.compile(r"\bcc0\b", re.I),
     re.compile(r"\bcc-zero\b", re.I),
     re.compile(r"creativecommons\.org/licenses/by/4\.0", re.I),
-    re.compile(r"\bcc[- ]by\s*4\.0\b", re.I),
+    re.compile(r"\bcc[- ]by[- ]?4\.0\b", re.I),
+    re.compile(r"\bmit\b", re.I),
+    re.compile(r"\bapache[- ]2\.0\b", re.I),
     re.compile(r"public domain", re.I),
 )
 
@@ -582,8 +588,12 @@ def is_commercial_clean(
         return False
     if any(pat.search(lic) for pat in STRICT_BLOCKED_LICENSES):
         return False
-    if digital_license and any(pat.search(digital_license) for pat in STRICT_BLOCKED_LICENSES):
-        return False
+    dlic = (digital_license or "").strip()
+    if dlic:
+        if any(pat.search(dlic) for pat in STRICT_BLOCKED_LICENSES):
+            return False
+        if not any(pat.search(dlic) for pat in STRICT_ACCEPT_LICENSES):
+            return False
     return any(pat.search(lic) for pat in STRICT_ACCEPT_LICENSES)
 
 
@@ -2497,16 +2507,48 @@ def run_ranked_pipeline(
     queue_rows: List[Dict[str, Any]] = []
     queue_tier_counts: collections.Counter[str] = collections.Counter()
     queue_xml_count = 0
+    queue_rejected_license = 0
+    queue_rejected_eval = 0
     for k in unlabelled_keys:
         cands = ranked_by_img[k]
         on_disk_cands = [c for c in cands if c.get("is_file_on_disk")]
         if not on_disk_cands:
             continue
-        top = on_disk_cands[0]
+        clean_cands: List[Dict[str, Any]] = []
+        saw_lic_reject = False
+        saw_eval_reject = False
+        for c in on_disk_cands:
+            if not is_commercial_clean(
+                str(c.get("archive_source", "")),
+                str(c.get("manuscript_license", "")),
+                str(c.get("digital_license", "")),
+                image_path=str(c.get("image_path", "")),
+                score_path=str(c.get("score_path", "")),
+            ):
+                saw_lic_reject = True
+                continue
+            if blocklist.check_metadata(
+                str(c.get("rism_id", "")),
+                str(c.get("composer", "")),
+                str(c.get("title", "")),
+                str(c.get("catalog_key", "")),
+                str(c.get("image_path", "")),
+                str(c.get("score_path", "")),
+            ) is not None:
+                saw_eval_reject = True
+                continue
+            clean_cands.append(c)
+        if not clean_cands:
+            if saw_eval_reject:
+                queue_rejected_eval += 1
+            elif saw_lic_reject:
+                queue_rejected_license += 1
+            continue
+        top = clean_cands[0]
         img_p = top["image_path"]
         if not os.path.isfile(img_p):
             continue
-        has_xml = any(c.get("is_xml_parseable") for c in on_disk_cands)
+        has_xml = any(c.get("is_xml_parseable") for c in clean_cands)
         if has_xml:
             queue_xml_count += 1
         tier = str(top.get("priority_tier") or "T_other_multistaff")
@@ -2525,7 +2567,7 @@ def run_ranked_pipeline(
                 "work_n_staves": top.get("work_n_staves"),
                 "ms_n_staves": top.get("ms_n_staves"),
                 "has_xml_score": has_xml,
-                "n_on_disk_scores": len(on_disk_cands),
+                "n_on_disk_scores": len(clean_cands),
                 "top_score_path": top.get("score_path", ""),
                 "manuscript_license": top.get("manuscript_license", ""),
                 "digital_license": top.get("digital_license", ""),

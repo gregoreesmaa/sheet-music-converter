@@ -81,7 +81,7 @@ def count_staves_in_system(sys_toks: Sequence[str]) -> int:
     """Estimate number of staves in one bekern system from header clefs or ``<staff>``."""
     header_clefs = 0
     for t in sys_toks:
-        if t.startswith("voice-"):
+        if t.startswith("voice-") or t in grammar.BAR_LIKES:
             break
         if t.startswith("clef-"):
             header_clefs += 1
@@ -363,7 +363,7 @@ def render_contact_sheets(
             img_path = rec.get("image", "")
             try:
                 with Image.open(img_path) as raw_im:
-                    thumb = raw_im.convert("RGB")
+                    thumb = ImageOps.exif_transpose(raw_im).convert("RGB")
                 thumb = ImageOps.contain(thumb, (body_w, body_h), Image.Resampling.LANCZOS)
                 px = x0 + pad + (body_w - thumb.width) // 2
                 py = y0 + header_h + pad + (body_h - thumb.height) // 2
