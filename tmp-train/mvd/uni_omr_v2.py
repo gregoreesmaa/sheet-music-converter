@@ -500,7 +500,7 @@ class UniOMRv2Config:
         if self.pad_id is not None:
             return int(self.pad_id)
         v = int(self.vocab_size)
-        if self.bekern_full or v == bekern_full.FULL_VOCAB_SIZE:
+        if self.bekern_full or bekern_full.is_bekern_full_vocab_size(v):
             return bekern_full.PAD_ID
         return PAD_ID if v == VOCAB_SIZE else (v - 4)
 
@@ -509,7 +509,7 @@ class UniOMRv2Config:
         if self.bos_id is not None:
             return int(self.bos_id)
         v = int(self.vocab_size)
-        if self.bekern_full or v == bekern_full.FULL_VOCAB_SIZE:
+        if self.bekern_full or bekern_full.is_bekern_full_vocab_size(v):
             return bekern_full.BOS_ID
         return BOS_ID if v == VOCAB_SIZE else (v - 3)
 
@@ -518,7 +518,7 @@ class UniOMRv2Config:
         if self.eos_id is not None:
             return int(self.eos_id)
         v = int(self.vocab_size)
-        if self.bekern_full or v == bekern_full.FULL_VOCAB_SIZE:
+        if self.bekern_full or bekern_full.is_bekern_full_vocab_size(v):
             return bekern_full.EOS_ID
         return EOS_ID if v == VOCAB_SIZE else (v - 2)
 
@@ -527,7 +527,7 @@ class UniOMRv2Config:
         if self.sys_id is not None:
             return int(self.sys_id)
         v = int(self.vocab_size)
-        if self.bekern_full or v == bekern_full.FULL_VOCAB_SIZE:
+        if self.bekern_full or bekern_full.is_bekern_full_vocab_size(v):
             return bekern_full.SYS_ID
         return SYS_ID if v == VOCAB_SIZE else (v - 1)
 
@@ -536,7 +536,7 @@ class UniOMRv2Config:
         if self.music_vocab_end is not None:
             return int(self.music_vocab_end)
         v = int(self.vocab_size)
-        if self.bekern_full or v == bekern_full.FULL_VOCAB_SIZE:
+        if self.bekern_full or bekern_full.is_bekern_full_vocab_size(v):
             return bekern_full.MUSIC_VOCAB_END
         if v == VOCAB_SIZE:
             return len(data.VOCAB)

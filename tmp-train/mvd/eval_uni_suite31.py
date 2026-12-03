@@ -89,21 +89,21 @@ def _vocab_spec(
     cached = _VOCAB_SPEC_CACHE.get(vsz)
     if cached is not None:
         return cached
-    if vsz == bekern_full.FULL_VOCAB_SIZE:
+    if bekern_full.is_bekern_full_vocab_size(vsz):
         spec = (
             bekern_full.PAD_ID,
             bekern_full.BOS_ID,
             bekern_full.EOS_ID,
             bekern_full.SYS_ID,
-            dict(bekern_full.FULL_TOKEN_TO_ID),
-            dict(bekern_full.FULL_ID_TO_TOKEN),
+            {t: i for t, i in bekern_full.FULL_TOKEN_TO_ID.items() if i < vsz},
+            {i: t for i, t in bekern_full.FULL_ID_TO_TOKEN.items() if i < vsz},
         )
         _VOCAB_SPEC_CACHE[vsz] = spec
         return spec
     n_base = vsz - 4
     if n_base < 0 or n_base > len(data.VOCAB):
         raise ValueError(
-            f"Unsupported vocab_size={vocab_size} (expected 4..{len(data.VOCAB) + 4} or {bekern_full.FULL_VOCAB_SIZE})"
+            f"Unsupported vocab_size={vocab_size} (expected 4..{len(data.VOCAB) + 4} or {sorted(bekern_full.COMPAT_FULL_VOCAB_SIZES)})"
         )
     pad_id = vsz - 4
     bos_id = vsz - 3
@@ -122,7 +122,7 @@ def _vocab_spec(
 
 
 def _is_bekern_full_vocab(vocab_size: Optional[int]) -> bool:
-    return vocab_size is not None and int(vocab_size) == bekern_full.FULL_VOCAB_SIZE
+    return bekern_full.is_bekern_full_vocab_size(vocab_size)
 
 
 def _make_grammar_state(
@@ -130,9 +130,9 @@ def _make_grammar_state(
     strict: bool = False,
     vocab_map: Optional[Dict[str, int]] = None,
 ) -> Any:
-    """Instantiate ``BekernFullGrammarState`` for 746-vocab models, else ``PrefixState``."""
+    """Instantiate ``BekernFullGrammarState`` for bekern-full (746/747) models, else ``PrefixState``."""
     if _is_bekern_full_vocab(vocab_size):
-        return bekern_full.BekernFullGrammarState(strict=strict)
+        return bekern_full.BekernFullGrammarState(strict=strict, vocab_size=int(vocab_size))
     return grammar.PrefixState(strict=strict, vocab_map=vocab_map)
 
 
@@ -144,7 +144,7 @@ def decode_uni_compat(
 ) -> List[str]:
     """Decode UniOMR token IDs using ``vocab_size``'s special-ID layout."""
     vsz = int(vocab_size) if vocab_size is not None else uni_omr.VOCAB_SIZE
-    if vsz == bekern_full.FULL_VOCAB_SIZE:
+    if bekern_full.is_bekern_full_vocab_size(vsz):
         seq_str = bekern_full.decode_bekern_full_sequence(
             ids, text_spans=text_spans, skip_special=skip_special
         )
@@ -183,7 +183,12 @@ def trim_truncated_tokens(
         or bekern_full._MULTIREST_PARAM_RE.match(t) is not None
         for t in toks
     )
-    st: Any = bekern_full.BekernFullGrammarState(strict=False) if use_full else grammar.PrefixState(strict=False)
+    _bf_vsz = int(vocab_size) if _is_bekern_full_vocab(vocab_size) else bekern_full.FULL_VOCAB_SIZE
+    st: Any = (
+        bekern_full.BekernFullGrammarState(strict=False, vocab_size=_bf_vsz)
+        if use_full
+        else grammar.PrefixState(strict=False)
+    )
     last_complete = 0
     for i, tok in enumerate(toks):
         if tok == uni_omr.SYS_TOKEN:
@@ -2535,16 +2540,22 @@ def load_uni_checkpoint(
                 filtered_cfg["aniso_patch_merger"] = True
         if aniso_patch_merger:
             filtered_cfg["aniso_patch_merger"] = True
-        # Auto-detect bekern-full (746-vocab + Layer 3 UTF-8 text head) from config or tok_emb shape.
+        # Auto-detect bekern-full (746/747-vocab + Layer 3 UTF-8 text head) from config or tok_emb shape.
         _tok_w = sd.get("tok_emb.weight")
         _sd_vocab = int(_tok_w.shape[0]) if isinstance(_tok_w, torch.Tensor) and _tok_w.ndim == 2 else 0
+        _cfg_vocab = int(filtered_cfg.get("vocab_size", 0) or 0)
         if (
             bool(filtered_cfg.get("bekern_full", False))
-            or int(filtered_cfg.get("vocab_size", 0) or 0) == bekern_full.FULL_VOCAB_SIZE
-            or _sd_vocab == bekern_full.FULL_VOCAB_SIZE
+            or bekern_full.is_bekern_full_vocab_size(_cfg_vocab)
+            or bekern_full.is_bekern_full_vocab_size(_sd_vocab)
         ):
             filtered_cfg["bekern_full"] = True
-            filtered_cfg["vocab_size"] = bekern_full.FULL_VOCAB_SIZE
+            if bekern_full.is_bekern_full_vocab_size(_sd_vocab):
+                filtered_cfg["vocab_size"] = _sd_vocab
+            elif bekern_full.is_bekern_full_vocab_size(_cfg_vocab):
+                filtered_cfg["vocab_size"] = _cfg_vocab
+            else:
+                filtered_cfg["vocab_size"] = bekern_full.FULL_VOCAB_SIZE
             filtered_cfg.setdefault("pad_id", bekern_full.PAD_ID)
             filtered_cfg.setdefault("bos_id", bekern_full.BOS_ID)
             filtered_cfg.setdefault("eos_id", bekern_full.EOS_ID)
@@ -2742,7 +2753,11 @@ def compute_fsa_beat_metrics(
         or t == bekern_full.TEXT_SPAN_CLOSE_TOKEN
         for t in hyp_page_toks
     )
-    st: Any = bekern_full.BekernFullGrammarState(strict=False) if use_full else grammar.PrefixState(strict=False)
+    st: Any = (
+        bekern_full.BekernFullGrammarState(strict=False, vocab_size=bekern_full.FULL_VOCAB_SIZE)
+        if use_full
+        else grammar.PrefixState(strict=False)
+    )
     n_bars = 0
     n_both_ok = 0
     meter_errs: List[float] = []

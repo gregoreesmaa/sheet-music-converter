@@ -132,8 +132,9 @@ from rlvr_verifier import (  # noqa: E402
 
 def _model_vocab_list(cfg: UniOMRv2Config) -> List[str]:
     """Return the exact serialized vocab list for ``cfg`` (``FULL_VOCAB`` for bekern-full else ``data.VOCAB``)."""
-    if bool(getattr(cfg, "bekern_full", False)) or int(getattr(cfg, "vocab_size", VOCAB_SIZE)) == bekern_full.FULL_VOCAB_SIZE:
-        return list(bekern_full.FULL_VOCAB)
+    vsz = int(getattr(cfg, "vocab_size", VOCAB_SIZE))
+    if bool(getattr(cfg, "bekern_full", False)) or bekern_full.is_bekern_full_vocab_size(vsz):
+        return list(bekern_full.FULL_VOCAB[:vsz])
     return list(data.VOCAB)
 
 
@@ -342,16 +343,24 @@ def load_v2_checkpoint(
         if isinstance(ck.get("vocab"), list):
             ckpt_vocab = [str(t) for t in ck["vocab"]]
             if old_v is None:
-                old_v = len(ckpt_vocab) + 4
+                old_v = (
+                    len(ckpt_vocab)
+                    if bekern_full.is_bekern_full_vocab_size(len(ckpt_vocab))
+                    else (len(ckpt_vocab) + 4)
+                )
     if old_v is None and "tok_emb.weight" in raw_sd and raw_sd["tok_emb.weight"].ndim == 2:
         old_v = int(raw_sd["tok_emb.weight"].shape[0])
 
-    # Iter 16 bekern-full warm-start: legacy vocab_size=265 -> bekern-full vocab_size=446
-    # Preserves special tokens 261..264 in-place and appends 265..445 cleanly.
+    # Iter 16+ bekern-full append-only warm-start:
+    #   - legacy vocab_size=265 -> bekern-full (746 or 747)
+    #   - append-only bekern-full expansion (e.g. iter19 746 -> iter20 747)
+    # Preserves all existing token indices [:old_v] (including specials 261..264) in-place
+    # and freshly initializes newly appended rows [old_v:new_v].
     if (
         (not encoder_only)
-        and (old_v == bekern_full.LEGACY_VOCAB_SIZE)
-        and (new_v == bekern_full.FULL_VOCAB_SIZE or bool(getattr(model.cfg, "bekern_full", False)))
+        and (old_v is not None)
+        and (old_v == bekern_full.LEGACY_VOCAB_SIZE or bekern_full.is_bekern_full_vocab_size(old_v))
+        and (bekern_full.is_bekern_full_vocab_size(new_v) or bool(getattr(model.cfg, "bekern_full", False)))
         and (new_v > old_v)
     ):
         info = warm_start_from_v265_checkpoint(model, ck)
@@ -369,18 +378,22 @@ def load_v2_checkpoint(
         return info
 
     # Guard: never fall through to legacy _expand_vocab_tensor (which shifts trailing 4 specials)
-    # when loading into a bekern-full model from a non-265 mismatched vocab size!
+    # when loading into a bekern-full model from an unsupported mismatched vocab size!
     if (
         (not encoder_only)
         and bool(getattr(model.cfg, "bekern_full", False))
         and (old_v is not None)
         and (old_v != new_v)
-        and (old_v != bekern_full.LEGACY_VOCAB_SIZE)
+        and not (
+            (old_v == bekern_full.LEGACY_VOCAB_SIZE or bekern_full.is_bekern_full_vocab_size(old_v))
+            and (new_v > old_v)
+        )
     ):
         raise ValueError(
             f"Cannot load {ckpt_path} with vocab_size={old_v} into bekern-full model "
-            f"(vocab_size={new_v}): only exact match ({new_v}) or v265 warm-start "
-            f"({bekern_full.LEGACY_VOCAB_SIZE}) is supported."
+            f"(vocab_size={new_v}): only exact match ({new_v}) or append-only warm-start "
+            f"from v{bekern_full.LEGACY_VOCAB_SIZE} or smaller bekern-full vocab "
+            f"({sorted(bekern_full.COMPAT_FULL_VOCAB_SIZES)}) is supported."
         )
 
     can_vocab_expand = (
@@ -2712,8 +2725,10 @@ def forward_and_loss_v2(
                         t_v = int(getattr(teacher_v1.cfg, "vocab_size", out["logits"].shape[-1]))
                         s_v = int(out["logits"].shape[-1])
                         t_vocab_smaller = (t_v < s_v) and (t_v >= 4)
-                        is_bf_student = bool(getattr(model.cfg, "bekern_full", False)) or (s_v == bekern_full.FULL_VOCAB_SIZE)
-                        bf_slice_kd = is_bf_student and t_vocab_smaller and (t_v == bekern_full.LEGACY_VOCAB_SIZE)
+                        is_bf_student = bool(getattr(model.cfg, "bekern_full", False)) or bekern_full.is_bekern_full_vocab_size(s_v)
+                        bf_slice_kd = is_bf_student and t_vocab_smaller and (
+                            t_v == bekern_full.LEGACY_VOCAB_SIZE or bekern_full.is_bekern_full_vocab_size(t_v)
+                        )
                         if bf_slice_kd:
                             # bekern-full keeps specials 261..264 in-place: map tokens >= 265 to PAD_ID
                             # and compute KD strictly on [:265] so Layer-3 logits receive ZERO KD gradient.
@@ -2824,8 +2839,9 @@ def forward_and_loss_v2(
 
 def _resolve_id2tok(cfg: UniOMRv2Config) -> Dict[int, str]:
     """Return the exact ``id -> token`` mapping (including specials) for ``cfg``."""
-    if bool(getattr(cfg, "bekern_full", False)) or int(getattr(cfg, "vocab_size", VOCAB_SIZE)) == bekern_full.FULL_VOCAB_SIZE:
-        return dict(bekern_full.FULL_ID_TO_TOKEN)
+    vsz = int(getattr(cfg, "vocab_size", VOCAB_SIZE))
+    if bool(getattr(cfg, "bekern_full", False)) or bekern_full.is_bekern_full_vocab_size(vsz):
+        return {i: t for i, t in bekern_full.FULL_ID_TO_TOKEN.items() if i < vsz}
     return dict(UNI_ID_TO_TOKEN)
 
 
@@ -3349,7 +3365,7 @@ def eval_dataset_v2(
         ref_cpu = seqs.detach().cpu().tolist()
         _use_bf_dec = (
             bool(getattr(model.cfg, "bekern_full", False))
-            or int(getattr(model.cfg, "vocab_size", VOCAB_SIZE)) == bekern_full.FULL_VOCAB_SIZE
+            or bekern_full.is_bekern_full_vocab_size(int(getattr(model.cfg, "vocab_size", VOCAB_SIZE)))
         )
         _decode_fn = bekern_full.decode_full if _use_bf_dec else decode_uni
         for p_row, r_row in zip(pred_cpu, ref_cpu):
