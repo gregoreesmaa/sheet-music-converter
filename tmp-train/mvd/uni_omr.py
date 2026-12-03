@@ -5118,27 +5118,6 @@ def _pil_to_chw_uint8(img: Image.Image) -> torch.Tensor:
 _SEQ_CACHE_DTYPE = np.int16 if VOCAB_SIZE <= 32767 else np.int32
 
 
-_PINNED_U8_STAGING: Dict[Tuple[int, ...], torch.Tensor] = {}
-_PINNED_U8_STAGING_MAX: int = 16
-
-
-def _get_main_thread_pinned_u8(shape: Tuple[int, ...]) -> Optional[torch.Tensor]:
-    """Return a reusable pinned CPU uint8 staging buffer (main thread only, never worker threads)."""
-    if threading.current_thread() is not threading.main_thread():
-        return None
-    buf = _PINNED_U8_STAGING.get(shape)
-    if buf is not None:
-        return buf
-    if len(_PINNED_U8_STAGING) >= _PINNED_U8_STAGING_MAX:
-        _PINNED_U8_STAGING.clear()
-    try:
-        buf = torch.empty(shape, dtype=torch.uint8, pin_memory=True)
-        _PINNED_U8_STAGING[shape] = buf
-        return buf
-    except Exception:
-        return None
-
-
 def _images_to_device_float(
     images: torch.Tensor,
     device: torch.device,
@@ -5151,11 +5130,14 @@ def _images_to_device_float(
         and src.device.type == "cpu"
         and src.dtype == torch.uint8
         and (not src.is_pinned())
+        and threading.current_thread() is threading.main_thread()
     ):
-        pinned = _get_main_thread_pinned_u8(tuple(src.shape))
-        if pinned is not None:
-            pinned.copy_(src)
-            src = pinned
+        # Use PyTorch's CachingHostAllocator (event-tracked, race-free across
+        # consecutive non_blocking H2D copies) instead of manual buffer reuse.
+        try:
+            src = src.pin_memory()
+        except Exception:
+            pass
     t = src.to(device, non_blocking=non_blocking)
     target_dtype = dtype if dtype is not None else torch.float32
     if t.dtype == torch.uint8:
