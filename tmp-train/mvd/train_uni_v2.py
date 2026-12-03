@@ -102,6 +102,8 @@ from uni_omr import (  # noqa: E402
     _strip_group_key,
     classify_fullpage_bucket,
     collate_uni_batch,
+    compute_aug_curriculum_state,
+    compute_epoch_repeat_stats,
     compute_token_f1,
     decode_uni,
     discover_fullpage_pairs,
@@ -3549,9 +3551,11 @@ class ArchivalStratifiedFullPageSampler(StratifiedFullPageSampler):
         weights: Optional[Dict[str, float]] = None,
         epoch_size: Optional[int] = None,
         preset: str = "v2",
+        max_image_repeats: int = 0,
     ) -> None:
         self.num_samples = len(pairs)
-        self.epoch_size = int(epoch_size) if epoch_size is not None else self.num_samples
+        self.raw_epoch_size = int(epoch_size) if epoch_size is not None else self.num_samples
+        self.max_image_repeats = max(0, int(max_image_repeats))
         preset_norm = str(preset or "v2").strip().lower()
         if weights is not None:
             raw_weights = dict(weights)
@@ -3594,6 +3598,7 @@ class ArchivalStratifiedFullPageSampler(StratifiedFullPageSampler):
             self.active_weights: Dict[str, float] = {k: 1.0 / max(1, len(non_empty)) for k in non_empty}
         else:
             self.active_weights = {k: v / w_sum for k, v in active.items()}
+        self._finalize_epoch_size()
 
 
 def split_fullpage_train_val_with_hw(
@@ -3902,6 +3907,10 @@ def _build_datasets_and_iters(
         )
 
     canonicalize_strips = bool(getattr(args, "canonicalize_strips", False))
+    aug_curriculum_ramp = bool(getattr(args, "aug_curriculum_ramp", False))
+    max_image_repeats = max(0, int(getattr(args, "max_image_repeats", 0)))
+    st_train_ds: Optional[UniStripDataset] = None
+    hw_train_ds: Optional[UniStripDataset] = None
     if st_tr or st_va:
         st_train_ds = UniStripDataset(
             st_tr,
@@ -3917,7 +3926,10 @@ def _build_datasets_and_iters(
             rism_adain_prob=rism_adain_prob,
             rism_fda_beta=rism_fda_beta,
             canonicalize_strips=canonicalize_strips,
+            aug_curriculum_ramp=aug_curriculum_ramp,
         )
+        if aug_curriculum_ramp:
+            st_train_ds.set_aug_curriculum_step(float(init_step_frac))
         if st_tr:
             clean_datasets_for_cache.append((
                 "printed_strips",
@@ -3983,7 +3995,10 @@ def _build_datasets_and_iters(
             rism_adain_prob=rism_adain_prob,
             rism_fda_beta=rism_fda_beta,
             canonicalize_strips=canonicalize_strips,
+            aug_curriculum_ramp=aug_curriculum_ramp,
         )
+        if aug_curriculum_ramp:
+            hw_train_ds.set_aug_curriculum_step(float(init_step_frac))
         if hw_tr:
             clean_datasets_for_cache.append((
                 "hw_strips",
@@ -4046,16 +4061,48 @@ def _build_datasets_and_iters(
             strat_preset = str(strat_preset).strip().lower()
             if strat_preset in ("v2", "v3", "v4_hw70", "v5_iter16_24k", "v5_iter16b_24k", "v6_hw85", "v7_hw85_full"):
                 fp_strat_sampler: Optional[StratifiedFullPageSampler] = ArchivalStratifiedFullPageSampler(
-                    fp_tr, preset=strat_preset
+                    fp_tr, preset=strat_preset, max_image_repeats=max_image_repeats
                 )
             else:
-                fp_strat_sampler = StratifiedFullPageSampler(fp_tr)
+                fp_strat_sampler = StratifiedFullPageSampler(fp_tr, max_image_repeats=max_image_repeats)
             b_counts = fp_strat_sampler.bucket_counts()
             print(
                 f"[UniOMRv2 data] fullpage_strata ({strat_preset})={b_counts} "
                 f"weights={ {k: round(v, 3) for k, v in fp_strat_sampler.active_weights.items()} }",
                 flush=True,
             )
+            rep_stats = fp_strat_sampler.compute_repeat_stats()
+            per_b_max = {
+                k: f"{v['effective_max_repeats']}x"
+                for k, v in rep_stats["per_bucket"].items()
+            }
+            print(
+                f"[UniOMRv2 data] fullpage_repeat_stats: cap={rep_stats['max_image_repeats_cap']} "
+                f"epoch={rep_stats['effective_epoch_size']}/{rep_stats['raw_epoch_size']} "
+                f"max_repeats={rep_stats['effective_max_repeats']}x "
+                f"(uncapped={rep_stats['uncapped_max_repeats']}x) per_bucket={per_b_max}",
+                flush=True,
+            )
+            if rep_stats["capped_buckets"]:
+                capped_summary = {
+                    k: f"{v['uncapped_quota']}->{v['effective_quota']} ({v['uncapped_max_repeats']}x->{v['effective_max_repeats']}x)"
+                    for k, v in rep_stats["capped_buckets"].items()
+                }
+                print(
+                    f"[UniOMRv2 data] fullpage_repeat_cap applied (--max-image-repeats={max_image_repeats}): {capped_summary}",
+                    flush=True,
+                )
+            elif max_image_repeats == 0 and int(rep_stats["uncapped_max_repeats"]) > 4:
+                high_rep = {
+                    k: f"{v['uncapped_max_repeats']}x"
+                    for k, v in rep_stats["per_bucket"].items()
+                    if int(v["uncapped_max_repeats"]) > 4
+                }
+                print(
+                    f"[WARN] fullpage sampler has buckets exceeding VARIANCE.md §5.1 4x repeat cap: {high_rep} "
+                    f"(pass --max-image-repeats 4 to enforce cap)",
+                    flush=True,
+                )
             cfg_weights = getattr(fp_strat_sampler, "raw_weights", {})
             for b_name, b_w in cfg_weights.items():
                 if float(b_w) > 0.0 and int(b_counts.get(b_name, 0)) == 0:
@@ -4080,7 +4127,16 @@ def _build_datasets_and_iters(
             rism_adain_prob=rism_adain_prob,
             rism_fda_beta=rism_fda_beta,
             bekern_full=use_bekern_full_ds,
+            aug_curriculum_ramp=aug_curriculum_ramp,
         )
+        if aug_curriculum_ramp:
+            init_aug_st = fp_train_ds.set_aug_curriculum_step(float(init_step_frac))
+            print(
+                f"[UniOMRv2 aug-ramp] enabled (VARIANCE.md §4.4): init step_frac={init_aug_st['step_frac']:.3f} "
+                f"severity={init_aug_st['severity']:.3f} aug_prob={init_aug_st['aug_prob']:.3f} "
+                f"clean_frac={init_aug_st['clean_frac']:.3f}",
+                flush=True,
+            )
         if fp_tr:
             clean_datasets_for_cache.append((
                 "fullpage",
@@ -4177,6 +4233,8 @@ def _build_datasets_and_iters(
         "strip_train_iter": strip_train_iter,
         "hw_strip_train_iter": hw_strip_train_iter,
         "fullpage_train_iter": fullpage_train_iter,
+        "st_train_ds": st_train_ds,
+        "hw_train_ds": hw_train_ds,
         "fp_train_ds": fp_train_ds,
         "fp_batch_sampler": fp_batch_sampler,
         "strip_val_ds": strip_val_ds,
@@ -4585,8 +4643,12 @@ def run_train_v2(args: argparse.Namespace) -> Dict[str, Any]:
     strip_train_iter = ds_bundle["strip_train_iter"]
     hw_strip_train_iter = ds_bundle["hw_strip_train_iter"]
     fullpage_train_iter = ds_bundle["fullpage_train_iter"]
+    st_train_ds = ds_bundle.get("st_train_ds")
+    hw_train_ds = ds_bundle.get("hw_train_ds")
     fp_train_ds = ds_bundle.get("fp_train_ds")
     fp_batch_sampler = ds_bundle.get("fp_batch_sampler")
+    aug_curriculum_ramp = bool(getattr(args, "aug_curriculum_ramp", False))
+    _aug_ramp_last_phase: Optional[str] = None
     strip_val_ds = ds_bundle["strip_val_ds"]
     hw_strip_val_ds = ds_bundle["hw_strip_val_ds"]
     fullpage_val_ds = ds_bundle["fullpage_val_ds"]
@@ -4939,6 +5001,28 @@ def run_train_v2(args: argparse.Namespace) -> Dict[str, Any]:
     try:
         for step in range(start_step + 1, steps + 1):
             step_frac = float(step) / float(max(1, steps))
+            if aug_curriculum_ramp:
+                aug_st: Optional[Dict[str, float]] = None
+                if fp_train_ds is not None:
+                    aug_st = fp_train_ds.set_aug_curriculum_step(step_frac)
+                if st_train_ds is not None:
+                    st_train_ds.set_aug_curriculum_step(step_frac)
+                if hw_train_ds is not None:
+                    hw_train_ds.set_aug_curriculum_step(step_frac)
+                if aug_st is not None:
+                    cur_phase = (
+                        "warmup"
+                        if step_frac <= 0.20
+                        else ("ramp" if step_frac <= 0.85 else "cooldown")
+                    )
+                    if cur_phase != _aug_ramp_last_phase:
+                        _aug_ramp_last_phase = cur_phase
+                        print(
+                            f"[UniOMRv2 aug-ramp] step {step}/{steps} ({step_frac:.2%}) phase={cur_phase} "
+                            f"severity={aug_st['severity']:.3f} aug_prob={aug_st['aug_prob']:.3f} "
+                            f"clean_frac={aug_st['clean_frac']:.3f}",
+                            flush=True,
+                        )
             if prog_res_sched and fp_train_ds is not None:
                 target_fp_dim = resolve_prog_res_dim(prog_res_sched, step_frac)
                 if target_fp_dim is not None and int(fp_train_ds.fullpage_max_dim) != int(target_fp_dim):
@@ -5764,6 +5848,18 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--augment", action="store_true", default=True)
     p.add_argument("--no-augment", dest="augment", action="store_false")
     p.add_argument("--aug-prob", type=float, default=0.75)
+    p.add_argument(
+        "--aug-curriculum-ramp",
+        action="store_true",
+        default=False,
+        help="Opt-in VARIANCE.md §4.4 step-based augmentation curriculum ramp (Stage 1 mild; Stage 2 linear ramp 20%%->85%%, 0.5x cooldown 85%%->100%%, clean >= 35%%)",
+    )
+    p.add_argument(
+        "--max-image-repeats",
+        type=int,
+        default=0,
+        help="Opt-in VARIANCE.md §5.1 post-sampler per-epoch unique-image repeat cap (0 = off; 4 for VARIANCE.md v3)",
+    )
     p.add_argument(
         "--rism-style-dir",
         type=str,

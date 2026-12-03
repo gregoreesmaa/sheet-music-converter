@@ -3712,6 +3712,65 @@ def apply_color_adain(
     return Image.fromarray(out_u8, mode="RGB") if is_pil else out_u8
 
 
+def compute_aug_curriculum_state(
+    step_frac: float,
+    base_aug_prob: float,
+    *,
+    stage: str = "fullpage",
+    ramp_start_frac: float = 0.20,
+    cooldown_start_frac: float = 0.85,
+    cooldown_scale: float = 0.50,
+    min_clean_frac: float = 0.35,
+) -> Dict[str, float]:
+    """Compute VARIANCE.md §4.4 step-based augmentation curriculum state.
+
+    - Stage 1 (``stage == "strip"``): clean/mild only (``severity = 0.0``),
+      ``aug_prob <= 0.50`` and clean share ``>= min_clean_frac``.
+    - Stage 2 (``stage == "fullpage"``):
+      - ``step_frac <= ramp_start_frac`` (0..20%): ``severity = 0.0`` (mild).
+      - ``ramp_start_frac < step_frac <= cooldown_start_frac`` (20..85%):
+        linear ramp ``severity: 0.0 -> 1.0``.
+      - ``step_frac > cooldown_start_frac`` (final 15% cooldown):
+        linear decay ``severity: 1.0 -> cooldown_scale`` (0.5x at 100%).
+      - ``aug_prob`` is capped at ``1.0 - min_clean_frac`` (<= 0.65 so clean >= 35%)
+        and ramps smoothly from ``min(cap, 0.50)`` to ``cap`` with ``severity``.
+    """
+    sf = max(0.0, min(1.0, float(step_frac)))
+    base_p = max(0.0, min(1.0, float(base_aug_prob)))
+    min_clean = max(0.0, min(1.0, float(min_clean_frac)))
+    max_photo_prob = max(0.0, 1.0 - min_clean)
+    cap_prob = min(base_p, max_photo_prob)
+    warmup_prob = min(cap_prob, 0.50)
+
+    if str(stage).strip().lower() == "strip":
+        severity = 0.0
+        eff_prob = warmup_prob
+    else:
+        r_start = max(0.0, min(1.0, float(ramp_start_frac)))
+        c_start = max(r_start, min(1.0, float(cooldown_start_frac)))
+        c_scale = max(0.0, min(1.0, float(cooldown_scale)))
+        if sf <= r_start:
+            severity = 0.0
+        elif sf <= c_start:
+            span = max(1e-9, c_start - r_start)
+            severity = (sf - r_start) / span
+        else:
+            span = max(1e-9, 1.0 - c_start)
+            t = (sf - c_start) / span
+            severity = 1.0 - (1.0 - c_scale) * t
+        severity = max(0.0, min(1.0, float(severity)))
+        eff_prob = warmup_prob + (cap_prob - warmup_prob) * severity
+
+    eff_prob = max(0.0, min(max_photo_prob, float(eff_prob)))
+    return {
+        "step_frac": sf,
+        "severity": float(severity),
+        "aug_prob": eff_prob,
+        "clean_frac": 1.0 - eff_prob,
+        "max_photo_prob": max_photo_prob,
+    }
+
+
 def apply_online_augment(
     img: Union[Image.Image, np.ndarray],
     rng: Optional[random.Random] = None,
@@ -3723,6 +3782,7 @@ def apply_online_augment(
     rism_adain_prob: float = 0.0,
     rism_fda_beta: float = 0.02,
     postwarp_1bit_prob: Optional[float] = None,
+    aug_severity: Optional[float] = None,
 ) -> Union[Image.Image, np.ndarray]:
     """Online phone-photo, scanner, and historical manuscript degradation.
 
@@ -3758,6 +3818,12 @@ def apply_online_augment(
 
     def _as_arr(x: Union[Image.Image, np.ndarray]) -> np.ndarray:
         return np.asarray(x, dtype=np.uint8) if isinstance(x, Image.Image) else x
+
+    sev: Optional[float] = (
+        max(0.0, min(1.0, float(aug_severity))) if aug_severity is not None else None
+    )
+    clutter_scale = 1.0 if sev is None else (0.25 + 0.75 * sev)
+    extreme_scale = 1.0 if sev is None else sev
 
     has_dark_border = False
     dark_fill = (25, 22, 20)
@@ -3937,22 +4003,22 @@ def apply_online_augment(
             out = arr_u8 if _cv2 is not None else Image.fromarray(arr_u8, mode="RGB")
 
         # Composer/copyist scratch-outs on archival pages (p=0.22 HW, p=0.06 printed)
-        if r.random() < (0.22 if is_hw else 0.06):
+        if r.random() < (0.22 if is_hw else 0.06) * extreme_scale:
             out = _apply_composer_scratchouts(_as_pil(out), r, is_hw=True)
 
         # Handwritten-style verse/prose text block in bottom/top margin quiet area (p=0.20, disabled on strips)
-        if (not is_strip) and r.random() < 0.20 and orig_w >= 64 and orig_h >= 64:
+        if (not is_strip) and r.random() < 0.20 * clutter_scale and orig_w >= 64 and orig_h >= 64:
             out = _apply_archival_verse_block(_as_pil(out), r, ink_rgb_u8)
 
         # Faint semi-transparent watermark or corner botanical/ink-stain blob (p=0.15)
-        if r.random() < 0.15 and orig_w >= 64 and orig_h >= 64:
+        if r.random() < 0.15 * clutter_scale and orig_w >= 64 and orig_h >= 64:
             out = _apply_archival_watermark_stain(_as_pil(out), r, ink_rgb_u8)
 
         # Corner opaque sticky-note / archival label occlusion (p=0.12, disabled on strips)
-        if (not is_strip) and r.random() < 0.12 and orig_w >= 64 and orig_h >= 64:
+        if (not is_strip) and r.random() < 0.12 * extreme_scale and orig_w >= 64 and orig_h >= 64:
             out = _apply_corner_sticky_note(_as_pil(out), r)
 
-        if r.random() < 0.25 and orig_w >= 48 and orig_h >= 48:
+        if r.random() < 0.25 * clutter_scale and orig_w >= 48 and orig_h >= 48:
             has_dark_border = True
             base_d = r.randint(6, 36)
             dark_fill = (base_d, max(4, base_d - 1), max(4, base_d - 2))
@@ -3963,11 +4029,11 @@ def apply_online_augment(
         # Pre-warp paper-surface manual corrections, HW layout/sticky-note, & performer markup
         if is_hw and (not is_strip) and r.random() < 0.10 and orig_w >= 128 and orig_h >= 256:
             out = _apply_system1_left_indent(_as_pil(out), r)
-        if r.random() < (0.22 if is_hw else 0.06):
+        if r.random() < (0.22 if is_hw else 0.06) * extreme_scale:
             out = _apply_composer_scratchouts(_as_pil(out), r, is_hw=is_hw)
-        if is_hw and (not is_strip) and r.random() < 0.12 and orig_w >= 64 and orig_h >= 64:
+        if is_hw and (not is_strip) and r.random() < 0.12 * extreme_scale and orig_w >= 64 and orig_h >= 64:
             out = _apply_corner_sticky_note(_as_pil(out), r)
-        if not is_hw and r.random() < 0.18:
+        if not is_hw and r.random() < 0.18 * clutter_scale:
             out = _apply_performer_pencil_markup(_as_pil(out), r)
         if _cv2 is not None and isinstance(out, Image.Image):
             out = np.asarray(out, dtype=np.uint8)
@@ -4070,7 +4136,10 @@ def apply_online_augment(
     p_fill_d2: Tuple[int, int, int] = page_fill
     if do_persp:
         w_f, h_f = float(orig_w), float(orig_h)
-        max_jit = 0.04 if is_strip else 0.09
+        if sev is None:
+            max_jit = 0.04 if is_strip else 0.09
+        else:
+            max_jit = (0.02 + 0.02 * sev) if is_strip else (0.03 + 0.06 * sev)
         src_pts_d2 = [(0.0, 0.0), (w_f, 0.0), (w_f, h_f), (0.0, h_f)]
         dst_pts_d2 = [
             (w_f * r.uniform(0.01, max_jit), h_f * r.uniform(0.01, max_jit)),
@@ -4085,7 +4154,10 @@ def apply_online_augment(
     angle_d3 = 0.0
     rot_fill_d3: Tuple[int, int, int] = page_fill
     if do_rot:
-        max_ang = 1.5 if is_strip else 7.0
+        if sev is None:
+            max_ang = 1.5 if is_strip else 7.0
+        else:
+            max_ang = (0.75 + 0.75 * sev) if is_strip else (2.5 + 4.5 * sev)
         angle_d3 = r.uniform(-max_ang, max_ang)
         if do_postwarp_1bit:
             rot_fill_d3 = (0, 0, 0)
@@ -4244,35 +4316,36 @@ def apply_online_augment(
             out = Image.fromarray(arr.astype(np.uint8), mode="RGB")
 
     # E2. Cast shadow (hand/phone/stand shadow band or half-plane, p=0.25)
-    if r.random() < 0.25 and orig_w >= 32 and orig_h >= 32:
+    if r.random() < 0.25 * clutter_scale and orig_w >= 32 and orig_h >= 32:
         out = _apply_cast_shadow(out, r)
 
     # E3. Specular glare / flash hotspot (p=0.15)
-    if r.random() < 0.15 and orig_w >= 32 and orig_h >= 32:
+    if r.random() < 0.15 * clutter_scale and orig_w >= 32 and orig_h >= 32:
         out = _apply_specular_glare(out, r)
 
     # E4. Diagonal paper-fold crease (p=0.12)
-    if r.random() < 0.12 and orig_w >= 32 and orig_h >= 32:
+    if r.random() < 0.12 * clutter_scale and orig_w >= 32 and orig_h >= 32:
         out = _apply_diagonal_fold_crease(out, r)
 
     # E5. Translucent neon highlighter band (p=0.08)
-    if r.random() < 0.08 and orig_w >= 32 and orig_h >= 32:
+    if r.random() < 0.08 * clutter_scale and orig_w >= 32 and orig_h >= 32:
         out = _apply_translucent_highlighter_band(out, r)
 
     # F1. Low-res round-trip + defocus + contrast compression (no >=1280px gate; both HW & printed)
     lowres_p = (0.25 if orig_w > orig_h else 0.15) if is_hw else 0.12
-    if r.random() < lowres_p and orig_w >= 32 and orig_h >= 32:
+    if r.random() < lowres_p * clutter_scale and orig_w >= 32 and orig_h >= 32:
         out = _apply_hw_lowres_defocus_compress(out, r)
     elif r.random() < 0.28:
         out = _fast_gaussian_blur(out, r.uniform(0.3, 1.0))
 
     # F1b. Spatially-varying tilt-shift defocus blur on HW phone photos (p=0.18, sigma=1.2..2.6)
-    if is_hw and r.random() < 0.18 and orig_w >= 32 and orig_h >= 32:
+    if is_hw and r.random() < 0.18 * clutter_scale and orig_w >= 32 and orig_h >= 32:
         out = _apply_tilt_shift_defocus(out, r)
 
-    # F2. JPEG compression artifacts
+    # F2. JPEG compression artifacts (VARIANCE.md §4.4: Stage 1 / sev=0 keeps q >= 72)
     if r.random() < 0.40:
-        out = _fast_jpeg_roundtrip(out, r.randint(35, 88))
+        jpeg_q_lo = 35 if sev is None else int(round(72 - 37 * sev))
+        out = _fast_jpeg_roundtrip(out, r.randint(jpeg_q_lo, 88))
 
     # F3. Additive Gaussian sensor noise (fast tiled uint8 cv2.add/subtract ~3 ms vs 29 ms float32)
     if r.random() < 0.45:
@@ -4301,8 +4374,18 @@ def apply_online_augment(
 
 
 _REAL_HW_PHOTO_AUG_DOMAINS = frozenset(
-    ("real_hw_archival", "real_hw_stitched", "real_hw_pseudo")
+    (
+        "real_hw_archival",
+        "real_hw_stitched",
+        "real_hw_pseudo",
+        "real_hw_gold",
+        "real_hw",
+        "rism_pseudo",
+        "pseudo_hw",
+    )
 )
+_SYNTH_HW_DOMAINS = frozenset(("synth_hw", "hw_sim", "hw"))
+_ALL_HW_DOMAINS = _REAL_HW_PHOTO_AUG_DOMAINS | _SYNTH_HW_DOMAINS
 
 
 def _estimate_page_edge_fill(arr: np.ndarray) -> Tuple[int, int, int]:
@@ -4573,50 +4656,98 @@ def _apply_clean_phone_photo_augment(
 def apply_real_hw_phone_photo_augment(
     img: Union[Image.Image, np.ndarray],
     rng: Optional[random.Random] = None,
+    *,
+    aug_severity: Optional[float] = None,
 ) -> Union[Image.Image, np.ndarray]:
-    """Online phone-photo augmentation for clean real-HW archival/stitched/pseudo scans."""
+    """Online phone-photo augmentation for clean real-HW archival/gold/stitched/pseudo scans."""
+    if aug_severity is None:
+        return _apply_clean_phone_photo_augment(
+            img,
+            rng=rng,
+            desk_border_p=0.35,
+            persp_p=0.65,
+            persp_max_jit=0.045,
+            rot_p=0.70,
+            rot_max_deg=3.5,
+            illum_p=0.85,
+            contrast_p=0.75,
+            cast_shadow_p=0.30,
+            defocus_p=0.60,
+            tilt_shift_share=0.50,
+            jpeg_p=0.80,
+            jpeg_q_range=(55, 88),
+            noise_p=0.50,
+            noise_sigma_range=(2.0, 6.5),
+        )
+    sev = max(0.0, min(1.0, float(aug_severity)))
+    scale = 0.25 + 0.75 * sev
+    q_lo = int(round(72 - 17 * sev))
     return _apply_clean_phone_photo_augment(
         img,
         rng=rng,
-        desk_border_p=0.35,
-        persp_p=0.65,
-        persp_max_jit=0.045,
+        desk_border_p=0.35 * scale,
+        persp_p=0.65 * scale,
+        persp_max_jit=0.015 + 0.030 * sev,
         rot_p=0.70,
-        rot_max_deg=3.5,
+        rot_max_deg=1.5 + 2.0 * sev,
         illum_p=0.85,
         contrast_p=0.75,
-        cast_shadow_p=0.30,
-        defocus_p=0.60,
-        tilt_shift_share=0.50,
+        cast_shadow_p=0.30 * scale,
+        defocus_p=0.60 * scale,
+        tilt_shift_share=0.50 * sev,
         jpeg_p=0.80,
-        jpeg_q_range=(55, 88),
+        jpeg_q_range=(q_lo, 88),
         noise_p=0.50,
-        noise_sigma_range=(2.0, 6.5),
+        noise_sigma_range=(1.5, 3.0 + 3.5 * sev),
     )
 
 
 def apply_neg_control_photo_augment(
     img: Union[Image.Image, np.ndarray],
     rng: Optional[random.Random] = None,
+    *,
+    aug_severity: Optional[float] = None,
 ) -> Union[Image.Image, np.ndarray]:
     """Online paper/lighting/camera augmentation for blank-staff negative controls."""
+    if aug_severity is None:
+        return _apply_clean_phone_photo_augment(
+            img,
+            rng=rng,
+            desk_border_p=0.30,
+            persp_p=0.55,
+            persp_max_jit=0.045,
+            rot_p=0.60,
+            rot_max_deg=3.5,
+            illum_p=0.85,
+            contrast_p=0.70,
+            cast_shadow_p=0.25,
+            defocus_p=0.50,
+            tilt_shift_share=0.40,
+            jpeg_p=0.75,
+            jpeg_q_range=(55, 88),
+            noise_p=0.45,
+            noise_sigma_range=(2.0, 6.5),
+        )
+    sev = max(0.0, min(1.0, float(aug_severity)))
+    scale = 0.25 + 0.75 * sev
+    q_lo = int(round(72 - 17 * sev))
     return _apply_clean_phone_photo_augment(
         img,
         rng=rng,
-        desk_border_p=0.30,
-        persp_p=0.55,
-        persp_max_jit=0.045,
+        desk_border_p=0.30 * scale,
+        persp_p=0.55 * scale,
+        persp_max_jit=0.015 + 0.030 * sev,
         rot_p=0.60,
-        rot_max_deg=3.5,
+        rot_max_deg=1.5 + 2.0 * sev,
         illum_p=0.85,
         contrast_p=0.70,
-        cast_shadow_p=0.25,
-        defocus_p=0.50,
-        tilt_shift_share=0.40,
+        cast_shadow_p=0.25 * scale,
+        defocus_p=0.50 * scale,
+        tilt_shift_share=0.40 * sev,
         jpeg_p=0.75,
-        jpeg_q_range=(55, 88),
+        jpeg_q_range=(q_lo, 88),
         noise_p=0.45,
-        noise_sigma_range=(2.0, 6.5),
+        noise_sigma_range=(1.5, 3.0 + 3.5 * sev),
     )
 
 
@@ -4832,6 +4963,7 @@ class UniStripDataset(Dataset):
         canonicalize_voices: bool = True,
         canonicalize_strips: bool = False,
         bekern_version: str = "v1",
+        aug_curriculum_ramp: bool = False,
     ) -> None:
         self.pairs = list(pairs)
         self.strip_height = int(strip_height)
@@ -4839,6 +4971,14 @@ class UniStripDataset(Dataset):
         self.max_seq_len = int(max_seq_len)
         self.augment = bool(augment)
         self.aug_prob = float(max(0.0, min(1.0, aug_prob)))
+        self._base_aug_prob = self.aug_prob
+        self.aug_curriculum_ramp = bool(aug_curriculum_ramp)
+        self._aug_step_frac_shared: Optional[torch.Tensor] = (
+            torch.tensor([0.0], dtype=torch.float32).share_memory_()
+            if self.aug_curriculum_ramp
+            else None
+        )
+        self._aug_severity: Optional[float] = 0.0 if self.aug_curriculum_ramp else None
         self.kind = str(kind)
         self.return_uint8 = bool(return_uint8)
         self.is_hw = bool(is_hw) if is_hw is not None else (self.kind == "hw_strip")
@@ -4852,6 +4992,16 @@ class UniStripDataset(Dataset):
         self._seq_cache: Dict[int, np.ndarray] = {}
         self._sample_id_cache: Dict[int, str] = {}
 
+    def set_aug_curriculum_step(self, step_frac: float) -> Dict[str, float]:
+        """Update VARIANCE.md §4.4 Stage-1 strip curriculum state (thread & worker safe)."""
+        st = compute_aug_curriculum_state(step_frac, self._base_aug_prob, stage="strip")
+        if self._aug_step_frac_shared is not None:
+            self._aug_step_frac_shared[0] = float(st["step_frac"])
+        if self.aug_curriculum_ramp:
+            self.aug_prob = float(st["aug_prob"])
+            self._aug_severity = float(st["severity"])
+        return st
+
     def __len__(self) -> int:
         return len(self.pairs)
 
@@ -4859,18 +5009,31 @@ class UniStripDataset(Dataset):
         sample_idx = int(idx)
         img_path, bekern_path = self.pairs[sample_idx]
         arr = _load_and_resize_strip_array(img_path, self.strip_height, self.max_strip_width)
-        if self.augment and self.aug_prob > 0.0:
-            if (not _is_pre_degraded_path(img_path)) and random.random() < self.aug_prob:
+        if self.aug_curriculum_ramp and self._aug_step_frac_shared is not None:
+            cur_st = compute_aug_curriculum_state(
+                float(self._aug_step_frac_shared[0].item()),
+                self._base_aug_prob,
+                stage="strip",
+            )
+            eff_aug_prob = float(cur_st["aug_prob"])
+            eff_aug_sev: Optional[float] = float(cur_st["severity"])
+        else:
+            eff_aug_prob = self.aug_prob
+            eff_aug_sev = None
+        if self.augment and eff_aug_prob > 0.0:
+            if (not _is_pre_degraded_path(img_path)) and random.random() < eff_aug_prob:
                 p_low = str(img_path).lower()
                 use_pool = None if ("real_hw" in p_low or "real-hw" in p_low or "debussy" in p_low) else self.rism_style_pool
                 arr = apply_online_augment(
                     arr,
                     is_hw=self.is_hw,
+                    hw_archival_prob=(0.0 if self.is_hw else None),
                     is_strip=True,
                     rism_style_pool=use_pool,
                     rism_fda_prob=self.rism_fda_prob,
                     rism_adain_prob=self.rism_adain_prob,
                     rism_fda_beta=self.rism_fda_beta,
+                    aug_severity=eff_aug_sev,
                 )  # type: ignore[assignment]
             elif random.random() < 0.25:
                 arr = apply_clean_scale_jitter(arr)  # type: ignore[assignment]
@@ -4960,12 +5123,21 @@ class UniFullPageDataset(Dataset):
         bekern_full: bool = False,
         real_hw_photo_aug_prob: Optional[float] = None,
         neg_control_aug_prob: float = 0.50,
+        aug_curriculum_ramp: bool = False,
     ) -> None:
         self.pairs = list(pairs)
         self.fullpage_max_dim = int(fullpage_max_dim)
         self.max_seq_len = int(max_seq_len)
         self.augment = bool(augment)
         self.aug_prob = float(max(0.0, min(1.0, aug_prob)))
+        self._base_aug_prob = self.aug_prob
+        self.aug_curriculum_ramp = bool(aug_curriculum_ramp)
+        self._aug_step_frac_shared: Optional[torch.Tensor] = (
+            torch.tensor([0.0], dtype=torch.float32).share_memory_()
+            if self.aug_curriculum_ramp
+            else None
+        )
+        self._aug_severity: Optional[float] = 0.0 if self.aug_curriculum_ramp else None
         self.multi_scale = bool(multi_scale)
         self.return_uint8 = bool(return_uint8)
         self.domains = [str(d).strip().lower() for d in domains] if domains is not None else None
@@ -4985,6 +5157,16 @@ class UniFullPageDataset(Dataset):
         self._seq_cache: Dict[int, np.ndarray] = {}
         self._bf_extra_cache: Dict[int, Tuple[int, np.ndarray, np.ndarray]] = {}
         self._sample_id_cache: Dict[int, str] = {}
+
+    def set_aug_curriculum_step(self, step_frac: float) -> Dict[str, float]:
+        """Update VARIANCE.md §4.4 Stage-2 full-page curriculum state (thread & worker safe)."""
+        st = compute_aug_curriculum_state(step_frac, self._base_aug_prob, stage="fullpage")
+        if self._aug_step_frac_shared is not None:
+            self._aug_step_frac_shared[0] = float(st["step_frac"])
+        if self.aug_curriculum_ramp:
+            self.aug_prob = float(st["aug_prob"])
+            self._aug_severity = float(st["severity"])
+        return st
 
     def set_target_dim(self, dim: Optional[int]) -> None:
         """Set a shared per-batch target max_dim (pass None to clear)."""
@@ -5030,53 +5212,66 @@ class UniFullPageDataset(Dataset):
             bekern_version = str(entry[3]).strip().lower() if len(entry) > 3 else "v2a"
             if len(entry) > 4 and entry[4] is not None:
                 row_layer_mask = int(entry[4])
-        is_hw = domain in (
-            "hw",
-            "real_hw",
-            "synth_hw",
-            "real_hw_pseudo",
-            "real_hw_archival",
-            "real_hw_stitched",
-            "rism_pseudo",
-            "pseudo_hw",
-        )
+        is_hw = domain in _ALL_HW_DOMAINS
 
         arr = _load_and_resize_fullpage_array(img_path, target_dim)
-        if self.augment and self.aug_prob > 0.0:
+        if self.aug_curriculum_ramp and self._aug_step_frac_shared is not None:
+            cur_st = compute_aug_curriculum_state(
+                float(self._aug_step_frac_shared[0].item()),
+                self._base_aug_prob,
+                stage="fullpage",
+            )
+            eff_aug_prob = float(cur_st["aug_prob"])
+            eff_aug_sev: Optional[float] = float(cur_st["severity"])
+            max_photo_p = float(cur_st["max_photo_prob"])
+        else:
+            eff_aug_prob = self.aug_prob
+            eff_aug_sev = None
+            max_photo_p = 1.0
+
+        if self.augment and eff_aug_prob > 0.0:
             if not _is_pre_degraded_path(img_path):
                 if domain in _REAL_HW_PHOTO_AUG_DOMAINS:
                     hw_photo_p = (
                         self.real_hw_photo_aug_prob
                         if self.real_hw_photo_aug_prob is not None
-                        else max(0.60, self.aug_prob)
+                        else max(0.60, eff_aug_prob)
                     )
+                    if self.aug_curriculum_ramp:
+                        hw_photo_p = min(hw_photo_p, max_photo_p)
                     if random.random() < hw_photo_p:
-                        arr = apply_real_hw_phone_photo_augment(arr)  # type: ignore[assignment]
+                        arr = (
+                            apply_real_hw_phone_photo_augment(arr, aug_severity=eff_aug_sev)
+                            if eff_aug_sev is not None
+                            else apply_real_hw_phone_photo_augment(arr)
+                        )  # type: ignore[assignment]
                     elif random.random() < 0.25:
                         arr = apply_clean_scale_jitter(arr)  # type: ignore[assignment]
                 elif domain == "neg_control":
                     if random.random() < self.neg_control_aug_prob:
-                        arr = apply_neg_control_photo_augment(arr)  # type: ignore[assignment]
+                        arr = (
+                            apply_neg_control_photo_augment(arr, aug_severity=eff_aug_sev)
+                            if eff_aug_sev is not None
+                            else apply_neg_control_photo_augment(arr)
+                        )  # type: ignore[assignment]
                     elif random.random() < 0.25:
                         arr = apply_clean_scale_jitter(arr)  # type: ignore[assignment]
-                elif random.random() < self.aug_prob:
+                elif random.random() < eff_aug_prob:
                     use_pool = (
                         None
-                        if domain in (
-                            "real_hw",
-                            "rism_pseudo",
-                            "pseudo_hw",
-                        )
+                        if domain in _REAL_HW_PHOTO_AUG_DOMAINS
                         else self.rism_style_pool
                     )
                     arr = apply_online_augment(
                         arr,
                         is_hw=is_hw,
+                        hw_archival_prob=(0.0 if is_hw else None),
                         is_strip=False,
                         rism_style_pool=use_pool,
                         rism_fda_prob=self.rism_fda_prob,
                         rism_adain_prob=self.rism_adain_prob,
                         rism_fda_beta=self.rism_fda_beta,
+                        aug_severity=eff_aug_sev,
                     )  # type: ignore[assignment]
                 elif random.random() < 0.25:
                     arr = apply_clean_scale_jitter(arr)  # type: ignore[assignment]
@@ -5213,10 +5408,14 @@ def classify_fullpage_bucket(img_path: Any, domain: str = "") -> str:
     """Classify a full-page sample into one of the 5 domain/renderer stratification buckets."""
     dom = str(domain or "").strip().lower()
     p_str = str(img_path).replace("\\", "/").lower()
-    if dom in ("real_hw", "real_hw_archival", "real_hw_stitched") or "real_hw" in p_str or "debussy" in p_str:
+    if (
+        dom in ("real_hw", "real_hw_archival", "real_hw_stitched", "real_hw_gold")
+        or "real_hw" in p_str
+        or "debussy" in p_str
+    ):
         return "real_hw"
     if (
-        dom in ("hw", "synth_hw")
+        dom in ("hw", "synth_hw", "hw_sim")
         or "hw-sim-v04" in p_str
         or "hw-sim-v05" in p_str
         or "hw-sim" in p_str
@@ -5236,6 +5435,32 @@ def classify_fullpage_bucket(img_path: Any, domain: str = "") -> str:
     return "legacy_printed"
 
 
+def compute_epoch_repeat_stats(indices: Sequence[int]) -> Dict[str, Any]:
+    """Compute per-image repeat statistics for an epoch index stream (VARIANCE.md §5.1)."""
+    if not indices:
+        return {
+            "total_draws": 0,
+            "unique_images": 0,
+            "max_repeats": 0,
+            "mean_repeats": 0.0,
+            "over_4x_images": 0,
+        }
+    counts: Dict[int, int] = {}
+    for idx in indices:
+        i = int(idx)
+        counts[i] = counts.get(i, 0) + 1
+    vals = list(counts.values())
+    max_r = max(vals)
+    over_4 = sum(1 for v in vals if v > 4)
+    return {
+        "total_draws": len(indices),
+        "unique_images": len(counts),
+        "max_repeats": int(max_r),
+        "mean_repeats": float(len(indices)) / float(len(counts)),
+        "over_4x_images": int(over_4),
+    }
+
+
 class StratifiedFullPageSampler:
     """5-bucket domain/renderer-stratified epoch index sampler for ``UniFullPageDataset``."""
 
@@ -5244,9 +5469,11 @@ class StratifiedFullPageSampler:
         pairs: Sequence[Tuple[Any, ...]],
         weights: Optional[Dict[str, float]] = None,
         epoch_size: Optional[int] = None,
+        max_image_repeats: int = 0,
     ) -> None:
         self.num_samples = len(pairs)
-        self.epoch_size = int(epoch_size) if epoch_size is not None else self.num_samples
+        self.raw_epoch_size = int(epoch_size) if epoch_size is not None else self.num_samples
+        self.max_image_repeats = max(0, int(max_image_repeats))
         raw_weights = dict(STRATIFIED_FULLPAGE_WEIGHTS if weights is None else weights)
         self.buckets: Dict[str, List[int]] = {k: [] for k in raw_weights}
         for idx, entry in enumerate(pairs):
@@ -5260,17 +5487,23 @@ class StratifiedFullPageSampler:
             self.active_weights: Dict[str, float] = {k: 1.0 / max(1, len(non_empty)) for k in non_empty}
         else:
             self.active_weights = {k: v / w_sum for k, v in active.items()}
+        self._finalize_epoch_size()
+
+    def _finalize_epoch_size(self) -> None:
+        quotas = self._compute_quotas(apply_repeat_cap=True)
+        self.epoch_size = int(sum(quotas.values()))
 
     def bucket_counts(self) -> Dict[str, int]:
         return {k: len(v) for k, v in self.buckets.items()}
 
-    def sample_epoch(self, rng: random.Random) -> List[int]:
-        if self.epoch_size <= 0 or not self.active_weights:
-            return []
+    def _compute_quotas(self, *, apply_repeat_cap: bool = True) -> Dict[str, int]:
+        raw_es = int(getattr(self, "raw_epoch_size", getattr(self, "epoch_size", 0)))
+        if raw_es <= 0 or not self.active_weights:
+            return {}
         quotas: Dict[str, int] = {}
         for k, w in self.active_weights.items():
-            quotas[k] = max(1, int(round(self.epoch_size * w))) if self.epoch_size >= len(self.active_weights) else 0
-        diff = self.epoch_size - sum(quotas.values())
+            quotas[k] = max(1, int(round(raw_es * w))) if raw_es >= len(self.active_weights) else 0
+        diff = raw_es - sum(quotas.values())
         if diff != 0:
             order = sorted(self.active_weights.keys(), key=lambda b: self.active_weights[b], reverse=True)
             step = 1 if diff > 0 else -1
@@ -5284,7 +5517,62 @@ class StratifiedFullPageSampler:
                 i += 1
                 if i > len(order) * (rem + 2):
                     break
+        cap = int(getattr(self, "max_image_repeats", 0))
+        if apply_repeat_cap and cap > 0:
+            for k in list(quotas.keys()):
+                n_pool = len(self.buckets.get(k, ()))
+                if n_pool > 0:
+                    quotas[k] = min(quotas[k], n_pool * cap)
+                else:
+                    quotas[k] = 0
+        return quotas
 
+    def compute_repeat_stats(self) -> Dict[str, Any]:
+        """Compute per-bucket and overall repeat statistics (VARIANCE.md §5.1)."""
+        raw_quotas = self._compute_quotas(apply_repeat_cap=False)
+        eff_quotas = self._compute_quotas(apply_repeat_cap=True)
+        per_bucket: Dict[str, Dict[str, Any]] = {}
+        capped_buckets: Dict[str, Dict[str, Any]] = {}
+        max_uncapped = 0
+        max_eff = 0
+        total_eff = 0
+        total_unique = 0
+        for k, q_raw in raw_quotas.items():
+            n_pool = len(self.buckets.get(k, ()))
+            q_eff = eff_quotas.get(k, 0)
+            if n_pool <= 0:
+                continue
+            r_raw = (q_raw + n_pool - 1) // n_pool if q_raw > 0 else 0
+            r_eff = (q_eff + n_pool - 1) // n_pool if q_eff > 0 else 0
+            max_uncapped = max(max_uncapped, r_raw)
+            max_eff = max(max_eff, r_eff)
+            total_eff += q_eff
+            total_unique += min(n_pool, q_eff)
+            info = {
+                "pool_size": int(n_pool),
+                "uncapped_quota": int(q_raw),
+                "effective_quota": int(q_eff),
+                "uncapped_max_repeats": int(r_raw),
+                "effective_max_repeats": int(r_eff),
+            }
+            per_bucket[k] = info
+            if q_eff < q_raw:
+                capped_buckets[k] = info
+        return {
+            "max_image_repeats_cap": int(getattr(self, "max_image_repeats", 0)),
+            "raw_epoch_size": int(getattr(self, "raw_epoch_size", self.epoch_size)),
+            "effective_epoch_size": int(total_eff),
+            "unique_images_sampled": int(total_unique),
+            "uncapped_max_repeats": int(max_uncapped),
+            "effective_max_repeats": int(max_eff),
+            "per_bucket": per_bucket,
+            "capped_buckets": capped_buckets,
+        }
+
+    def sample_epoch(self, rng: random.Random) -> List[int]:
+        quotas = self._compute_quotas(apply_repeat_cap=True)
+        if not quotas:
+            return []
         out: List[int] = []
         for k, q in quotas.items():
             if q <= 0:
@@ -7043,8 +7331,12 @@ def run_train(args: argparse.Namespace, cfg: UniOMRConfig) -> Dict[str, Any]:
         if fp_tr or fp_va:
             fp_multi_scale = bool(getattr(args, "multi_scale", False))
             fp_stratified = bool(getattr(args, "stratified_fullpage", False))
+            max_img_repeats = int(getattr(args, "max_image_repeats", 0))
+            aug_curr_ramp = bool(getattr(args, "aug_curriculum_ramp", False))
             fp_strat_sampler: Optional[StratifiedFullPageSampler] = (
-                StratifiedFullPageSampler(fp_tr) if (fp_stratified and len(fp_tr) > 0) else None
+                StratifiedFullPageSampler(fp_tr, max_image_repeats=max_img_repeats)
+                if (fp_stratified and len(fp_tr) > 0)
+                else None
             )
             fp_train_ds = UniFullPageDataset(
                 fp_tr,
@@ -7055,6 +7347,7 @@ def run_train(args: argparse.Namespace, cfg: UniOMRConfig) -> Dict[str, Any]:
                 multi_scale=fp_multi_scale,
                 return_uint8=True,
                 canonicalize_voices=canon_voices,
+                aug_curriculum_ramp=aug_curr_ramp,
             )
             fullpage_val_ds = UniFullPageDataset(
                 fp_va,
@@ -7802,6 +8095,18 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--max-seq-len", type=int, default=1024, help="Max token sequence length")
     p.add_argument("--augment", action="store_true", help="Enable online phone-photo degradation on train")
     p.add_argument("--aug-prob", type=float, default=0.75, help="Probability of applying online augmentation when --augment is set (default: 0.75)")
+    p.add_argument(
+        "--aug-curriculum-ramp",
+        action="store_true",
+        default=False,
+        help="Opt-in VARIANCE.md §4.4 step-based augmentation curriculum ramp (mild 0-20%%, linear ramp 20-85%%, 0.5x cooldown 85-100%%, clean >= 35%%)",
+    )
+    p.add_argument(
+        "--max-image-repeats",
+        type=int,
+        default=0,
+        help="Opt-in VARIANCE.md §5.1 post-sampler per-epoch unique-image repeat cap (0 = off; 4 for VARIANCE.md v3)",
+    )
     p.add_argument(
         "--canonicalize-voices",
         action=argparse.BooleanOptionalAction,
