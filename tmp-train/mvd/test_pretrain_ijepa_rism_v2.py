@@ -8,14 +8,16 @@ import os
 os.environ["CUDA_VISIBLE_DEVICES"] = ""
 
 from dataclasses import asdict
+import json
 from pathlib import Path
 import random
 import sys
 import tempfile
-from typing import List
+from typing import List, Tuple
 
 import numpy as np
 from PIL import Image, ImageDraw
+import pytest
 import torch
 
 _THIS_DIR = Path(__file__).resolve().parent
@@ -28,6 +30,7 @@ from pretrain_ijepa_rism_v2 import (  # noqa: E402
     EMAEncoderTeacherV2,
     StrokeHOGHead,
     UnlabeledPageBatchPrefetcher,
+    apply_mild_photometric_aug,
     build_argparser,
     build_optimizer_v2,
     compute_gram_anchoring_loss,
@@ -35,6 +38,7 @@ from pretrain_ijepa_rism_v2 import (  # noqa: E402
     discover_unlabeled_images,
     encode_student_aligned_v2,
     freeze_non_encoder_params_v2,
+    load_supervised_warmstart,
     run_pretrain,
     save_ijepa_v2_checkpoint,
     vjepa21_forward_loss,
@@ -339,12 +343,289 @@ def test_cli_run_pretrain_smoke() -> None:
     print("[PASS] test_cli_run_pretrain_smoke")
 
 
+def _make_tiny_aniso_cfg(vocab_size: int = 746) -> UniOMRv2Config:
+    return UniOMRv2Config(
+        d_model=64,
+        n_heads=4,
+        n_kv_heads=2,
+        n_axial_layers=1,
+        n_global_layers=2,
+        n_dec_layers=1,
+        ffn_mult=2.0,
+        axial_ffn_mult=2.0,
+        dropout=0.0,
+        vocab_size=vocab_size,
+        backbone_channels=(16, 32, 48, 64),
+        backbone_blocks=(1, 1, 1, 1),
+        backbone_expand=1.5,
+        keep_ratio=0.5,
+        dynamic_routing=True,
+        min_keep_ratio=0.25,
+        max_keep_ratio=0.75,
+        max_mem_tokens=256,
+        n_bg_summary=2,
+        use_ink_prior=True,
+        router_hidden=32,
+        n_register_tokens=4,
+        aniso_patch_merger=True,
+        grad_checkpoint=False,
+        mtp_k=1,
+    )
+
+
+def _make_staff_image_tensor(batch: int = 1, h: int = 128, w: int = 128) -> torch.Tensor:
+    img = torch.full((batch, 3, h, w), 0.90, dtype=torch.float32)
+    for y in (24, 30, 36, 42, 48, 76, 82, 88, 94, 100):
+        img[:, :, y : y + 2, 12 : w - 12] = 0.15
+    for x in range(20, w - 20, 14):
+        img[:, :, 26:34, x : x + 4] = 0.10
+        img[:, :, 78:86, x : x + 4] = 0.10
+    return img
+
+
+def _save_tiny_supervised_ckpt(path: Path, vocab_size: int) -> Tuple[UniOMRv2Net, UniOMRv2Config]:
+    torch.manual_seed(123 + vocab_size)
+    cfg = _make_tiny_aniso_cfg(vocab_size=vocab_size)
+    net = UniOMRv2Net(cfg)
+    payload = {
+        "cfg": asdict(cfg),
+        "step": 4000,
+        "model": {k: v.detach().cpu().clone() for k, v in net.state_dict().items()},
+    }
+    torch.save(payload, str(path))
+    return net, cfg
+
+
+@pytest.mark.parametrize("vocab_size", [746, 747])
+def test_supervised_warmstart_746_and_747_vocab(tmp_path: Path, vocab_size: int) -> None:
+    ckpt_path = tmp_path / f"iter19_v{vocab_size}.pt"
+    ref_net, _ = _save_tiny_supervised_ckpt(ckpt_path, vocab_size=vocab_size)
+
+    model, cfg, vocab, report = load_supervised_warmstart(ckpt_path)
+
+    assert cfg.vocab_size == vocab_size
+    assert len(vocab) == vocab_size
+    assert report["vocab_size"] == vocab_size
+    assert report["backbone_tensors"] > 0
+    assert report["patch_merger_tensors"] > 0
+    assert report["router_tensors"] > 0
+    assert report["decoder_frozen_tensors"] > 0
+    assert report["shape_mismatches"] == []
+
+    ref_sd = ref_net.state_dict()
+    loaded_sd = model.state_dict()
+    for prefix in ("backbone.", "encoder.patch_merger.", "encoder.router."):
+        keys = [k for k in ref_sd if k.startswith(prefix)]
+        assert len(keys) > 0
+        for k in keys:
+            assert torch.equal(ref_sd[k], loaded_sd[k]), f"Mismatch on {k}"
+
+
+def test_frozen_gram_teacher_and_decoder_and_trainable_encoder_1step(tmp_path: Path) -> None:
+    ckpt_path = tmp_path / "iter19_v746.pt"
+    _save_tiny_supervised_ckpt(ckpt_path, vocab_size=746)
+
+    student, cfg, _, _ = load_supervised_warmstart(ckpt_path)
+    freeze_non_encoder_params_v2(student)
+
+    teacher = EMAEncoderTeacherV2(student)
+    gram_teacher = EMAEncoderTeacherV2(student)
+    predictors = DeepStackPredictors(cfg.d_model)
+    stroke_hog_head = StrokeHOGHead(in_ch=student.backbone.p2_ch, n_bins=8)
+
+    gram_before = {k: v.detach().clone() for k, v in gram_teacher.state_dict().items()}
+    decoder_before = {
+        k: v.detach().clone()
+        for k, v in student.state_dict().items()
+        if not k.startswith("backbone.") and not k.startswith("encoder.")
+    }
+    assert len(decoder_before) > 0
+
+    for p in gram_teacher.parameters():
+        assert p.requires_grad is False
+    for name, p in student.named_parameters():
+        if name.startswith("backbone.") or name.startswith("encoder."):
+            assert p.requires_grad is True, f"Expected trainable encoder param: {name}"
+        else:
+            assert p.requires_grad is False, f"Expected frozen non-encoder param: {name}"
+
+    opt, all_trainable = build_optimizer_v2(
+        student=student,
+        predictors=predictors,
+        stroke_hog_head=stroke_hog_head,
+        optimizer_name="adamw",
+        lr=1e-3,
+        device_type="cpu",
+    )
+
+    student.train()
+    predictors.train()
+    stroke_hog_head.train()
+    teacher.eval()
+    gram_teacher.eval()
+
+    images = _make_staff_image_tensor(batch=1, h=128, w=128)
+    rng = random.Random(42)
+
+    opt.zero_grad(set_to_none=True)
+    losses = vjepa21_forward_loss(
+        student=student,
+        teacher=teacher,
+        gram_teacher=gram_teacher,
+        predictors=predictors,
+        stroke_hog_head=stroke_hog_head,
+        images=images,
+        rng=rng,
+        use_bf16=False,
+        device_type="cpu",
+        gram_weight=0.5,
+        stroke_hog_weight=0.25,
+        router_cons_weight=0.2,
+        vicreg_var_weight=1.0,
+        vicreg_cov_weight=0.04,
+        compute_rank_stats=True,
+    )
+
+    for key in (
+        "loss",
+        "jepa_masked",
+        "jepa_visible",
+        "deep_sup",
+        "gram",
+        "stroke_hog",
+        "router_loss",
+        "vicreg_loss",
+    ):
+        assert torch.isfinite(losses[key]), f"Non-finite loss {key}: {losses[key]}"
+    assert "mem_erank" in losses and losses["mem_erank"] > 0.0
+
+    losses["loss"].backward()
+
+    for name, p in gram_teacher.named_parameters():
+        assert p.grad is None, f"gram_teacher param received grad: {name}"
+    for name, p in student.named_parameters():
+        if not name.startswith("backbone.") and not name.startswith("encoder."):
+            assert p.grad is None, f"Frozen non-encoder param received grad: {name}"
+
+    backbone_grad = sum(
+        float(p.grad.abs().sum().item())
+        for n, p in student.named_parameters()
+        if n.startswith("backbone.") and p.grad is not None
+    )
+    merger_grad = sum(
+        float(p.grad.abs().sum().item())
+        for n, p in student.named_parameters()
+        if n.startswith("encoder.patch_merger.") and p.grad is not None
+    )
+    router_grad = sum(
+        float(p.grad.abs().sum().item())
+        for n, p in student.named_parameters()
+        if n.startswith("encoder.router.") and p.grad is not None
+    )
+    assert backbone_grad > 0.0, "backbone received zero gradient"
+    assert merger_grad > 0.0, "encoder.patch_merger received zero gradient"
+    assert router_grad > 0.0, "encoder.router received zero gradient"
+
+    torch.nn.utils.clip_grad_norm_(all_trainable, max_norm=1.0)
+    opt.step()
+
+    for k, v0 in gram_before.items():
+        assert torch.equal(v0, gram_teacher.state_dict()[k]), f"gram_teacher mutated on {k}"
+    for k, v0 in decoder_before.items():
+        assert torch.equal(v0, student.state_dict()[k]), f"frozen decoder mutated on {k}"
+
+
+def test_no_archival_double_aging_guard() -> None:
+    images = _make_staff_image_tensor(batch=2, h=64, w=64)
+    aug = apply_mild_photometric_aug(images, rng=random.Random(7), do_archival=False)
+    assert aug.shape == images.shape
+    assert float(aug.min()) >= 0.0 and float(aug.max()) <= 1.0
+
+    with pytest.raises(ValueError, match="do_archival=True is forbidden"):
+        apply_mild_photometric_aug(images, rng=random.Random(7), do_archival=True)
+
+
+def test_mem_erank_collapse_guardrail_stops_cleanly(tmp_path: Path) -> None:
+    ckpt_path = tmp_path / "iter19_v747.pt"
+    _save_tiny_supervised_ckpt(ckpt_path, vocab_size=747)
+
+    img_dir = tmp_path / "unlabeled_hw"
+    img_dir.mkdir(parents=True, exist_ok=True)
+    arr = (_make_staff_image_tensor(batch=1, h=128, w=128)[0].permute(1, 2, 0).numpy() * 255).astype(np.uint8)
+    Image.fromarray(arr).save(img_dir / "page_001.png")
+
+    out_dir = tmp_path / "out_ssl"
+    args = build_argparser().parse_args(
+        [
+            "--init-from",
+            str(ckpt_path),
+            "--image-dir",
+            str(img_dir),
+            "--out-dir",
+            str(out_dir),
+            "--steps",
+            "3",
+            "--batch-size",
+            "1",
+            "--grad-accum",
+            "1",
+            "--max-dim",
+            "128",
+            "--no-multi-scale",
+            "--optimizer",
+            "adamw",
+            "--device",
+            "cpu",
+            "--log-every",
+            "1",
+            "--erank-every",
+            "1",
+            "--min-mem-erank",
+            "999.0",
+            "--erank-collapse-patience",
+            "1",
+            "--erank-collapse-action",
+            "stop",
+            "--save-every",
+            "0",
+            "--save-every-minutes",
+            "0",
+        ]
+    )
+
+    summary = run_pretrain(args)
+    assert summary["collapse_guard_triggered"] is True
+    assert summary["stopped_early"] is True
+    assert summary["last_step"] == 1
+    assert summary["do_archival"] is False
+    assert summary["vocab_size"] == 747
+    assert (out_dir / "uni_omr_v2_ijepa_last.pt").is_file()
+    log_data = json.loads((out_dir / "vjepa21_train_log.json").read_text(encoding="utf-8"))
+    assert log_data["collapse_guard_triggered"] is True
+    assert log_data["do_archival"] is False
+
+
+def test_discover_unlabeled_images_multi_dir(tmp_path: Path) -> None:
+    d1 = tmp_path / "rism_a"
+    d2 = tmp_path / "rism_b"
+    d1.mkdir()
+    d2.mkdir()
+    img = Image.fromarray(np.full((32, 32, 3), 220, dtype=np.uint8))
+    img.save(d1 / "a.png")
+    img.save(d2 / "b.jpg")
+
+    found_csv = discover_unlabeled_images(f"{d1},{d2},{d1}")
+    assert len(found_csv) == 2
+    assert {p.name for p in found_csv} == {"a.png", "b.jpg"}
+
+
 def main() -> int:
     test_two_training_steps_end_to_end()
     test_gram_anchoring_zero_then_nonzero()
     test_atomic_checkpoint_save_and_load()
     test_cli_run_pretrain_smoke()
-    print("ALL 4 TESTS PASSED!")
+    test_no_archival_double_aging_guard()
+    print("ALL STANDALONE TESTS PASSED!")
     return 0
 
 

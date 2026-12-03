@@ -46,7 +46,7 @@ from __future__ import annotations
 import argparse
 from concurrent.futures import Future, ThreadPoolExecutor
 import copy
-from dataclasses import asdict
+from dataclasses import asdict, fields as _dc_fields
 import json
 import math
 import os
@@ -69,6 +69,10 @@ if str(_THIS_DIR) not in sys.path:
     sys.path.insert(0, str(_THIS_DIR))
 
 import data  # noqa: E402
+try:
+    import bekern_full as _bekern_full  # noqa: E402
+except ImportError:
+    _bekern_full = None  # type: ignore[assignment]
 from uni_omr import (  # noqa: E402
     _fast_image_is_landscape,
     _pil_to_chw_tensor,
@@ -93,6 +97,16 @@ uni_omr_v2_edge85m = getattr(
     "uni_omr_v2_edge85m",
     lambda **kw: UniOMRv2Net(UniOMRv2Config.edge85m(**kw)),
 )
+uni_omr_v2_pro200m = getattr(
+    _u2,
+    "uni_omr_v2_pro200m",
+    lambda **kw: UniOMRv2Net(UniOMRv2Config.pro200m(**kw)),
+)
+uni_omr_v2_iter15_pro200m = getattr(
+    _u2,
+    "uni_omr_v2_iter15_pro200m",
+    lambda **kw: UniOMRv2Net(UniOMRv2Config.iter15_pro200m(**kw)),
+)
 
 _IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".webp"}
 _ENCODER_SUBMODULES = ("backbone", "encoder")
@@ -102,16 +116,32 @@ _ENCODER_SUBMODULES = ("backbone", "encoder")
 # Image Discovery & Multi-Scale Orientation-Bucketed Loader
 # ---------------------------------------------------------------------------
 
-def discover_unlabeled_images(image_dir: str | Path) -> List[Path]:
-    """Recursively discover ``.png/.jpg/.jpeg/.webp`` images under ``image_dir``."""
-    root = Path(image_dir)
-    if not root.is_dir():
-        raise FileNotFoundError(f"Image directory not found: {root}")
+def discover_unlabeled_images(image_dir: str | Path | Sequence[str | Path]) -> List[Path]:
+    """Recursively discover ``.png/.jpg/.jpeg/.webp`` images under one or more directories.
+
+    Accepts a single path, a comma-separated string of paths, or a sequence of paths.
+    """
+    if isinstance(image_dir, (str, Path)):
+        raw_parts = [p.strip() for p in str(image_dir).split(",") if p.strip()]
+    else:
+        raw_parts = [str(p).strip() for p in image_dir if str(p).strip()]
+    if not raw_parts:
+        raise ValueError("image_dir must contain at least one directory path")
+
     found: List[Path] = []
-    for dirpath, _dirnames, filenames in os.walk(root):
-        for fn in filenames:
-            if os.path.splitext(fn)[1].lower() in _IMAGE_EXTS:
-                found.append(Path(dirpath) / fn)
+    seen: set[str] = set()
+    for part in raw_parts:
+        root = Path(part)
+        if not root.is_dir():
+            raise FileNotFoundError(f"Image directory not found: {root}")
+        for dirpath, _dirnames, filenames in os.walk(root):
+            for fn in filenames:
+                if os.path.splitext(fn)[1].lower() in _IMAGE_EXTS:
+                    p = Path(dirpath) / fn
+                    key = str(p.resolve())
+                    if key not in seen:
+                        seen.add(key)
+                        found.append(p)
     found.sort()
     return found
 
@@ -277,24 +307,35 @@ def estimate_paper_tone_p85(image: torch.Tensor) -> torch.Tensor:
 def apply_mild_photometric_aug(
     images: torch.Tensor,
     rng: Optional[random.Random] = None,
+    do_archival: bool = False,
 ) -> torch.Tensor:
-    """Apply mild gamma, contrast, brightness, sepia warmth, and sensor noise jitter to ``(B, 3, H, W)``."""
+    """Apply mild gamma, contrast, brightness, neutral white-balance, and sensor noise jitter to ``(B, 3, H, W)``.
+
+    ``do_archival`` MUST remain ``False`` on real-HW unlabeled manuscripts to guarantee
+    zero archival double-aging (no sepia yellowing, foxing, stain, or bleed-through).
+    """
+    if do_archival:
+        raise ValueError(
+            "do_archival=True is forbidden in RISM real-HW SSL pretraining "
+            "(prevents archival double-aging on already-historical manuscripts)"
+        )
     r = rng if rng is not None else random
     out = images.float().clone()
     for b in range(out.shape[0]):
         im = out[b]
         if r.random() < 0.75:
-            gamma = r.uniform(0.82, 1.22)
+            gamma = r.uniform(0.85, 1.18)
             im = im.clamp(min=1e-5).pow(gamma)
         if r.random() < 0.75:
-            contrast = r.uniform(0.82, 1.18)
+            contrast = r.uniform(0.85, 1.15)
             mean_val = im.mean()
             im = (im - mean_val) * contrast + mean_val
         if r.random() < 0.65:
-            im = im + r.uniform(-0.06, 0.06)
+            im = im + r.uniform(-0.05, 0.05)
         if r.random() < 0.75:
+            # Symmetric neutral white-balance jitter (zero sepia/yellowing bias)
             gains = torch.tensor(
-                [r.uniform(0.94, 1.06), r.uniform(0.93, 1.05), r.uniform(0.88, 1.04)],
+                [r.uniform(0.96, 1.04), r.uniform(0.96, 1.04), r.uniform(0.96, 1.04)],
                 device=im.device,
                 dtype=im.dtype,
             ).view(3, 1, 1)
@@ -551,14 +592,16 @@ class EMAEncoderTeacherV2(nn.Module):
         _, _, H_p, W_p = feat_2d.shape
         x = feat_2d.permute(0, 2, 3, 1).contiguous()
 
-        row_cos, row_sin = enc.axial_rope(W_p, device=x.device, dtype=x.dtype)
-        col_cos, col_sin = enc.axial_rope(H_p, device=x.device, dtype=x.dtype)
-        for layer in enc.axial_layers:
-            x = layer(x, row_cos, row_sin, col_cos, col_sin)
+        if len(enc.axial_layers) > 0:
+            row_cos, row_sin = enc.axial_rope(W_p, device=x.device, dtype=x.dtype)
+            col_cos, col_sin = enc.axial_rope(H_p, device=x.device, dtype=x.dtype)
+            for layer in enc.axial_layers:
+                x = layer(x, row_cos, row_sin, col_cos, col_sin)
 
         merged = enc.patch_merger(x)
         merged_2d = merged.permute(0, 3, 1, 2).contiguous()
         _, _, H_m, W_m = merged_2d.shape
+        patch_stride_hw = getattr(enc.router, "patch_stride_hw", (16, 16))
 
         if forced_kept_idx is not None and forced_routed_coords is not None and forced_info is not None:
             routed_tokens, sal_logits = _route_at_fixed_indices(
@@ -576,7 +619,7 @@ class EMAEncoderTeacherV2(nn.Module):
         else:
             routed_tokens, routed_coords, router_info = enc.router(merged_2d, images=images)
             local_ink_grid, paper_gate, effective_paper = InkTokenRouterV2._compute_ink_and_paper_gate(
-                images, H_m, W_m
+                images, H_m, W_m, patch_stride_hw=patch_stride_hw
             )
             router_info["local_ink_grid"] = local_ink_grid
             router_info["paper_gate"] = paper_gate
@@ -589,14 +632,26 @@ class EMAEncoderTeacherV2(nn.Module):
         cos2d, sin2d = enc.rope2d(routed_coords, grid_hw=grid_hw, dtype=routed_tokens.dtype)
         mem = routed_tokens + pos2d
 
+        n_reg = int(getattr(enc.cfg, "n_register_tokens", 0)) if getattr(enc, "register_tokens", None) is not None else 0
+        if n_reg > 0 and enc.register_tokens is not None:
+            B_reg = mem.shape[0]
+            reg = enc.register_tokens.expand(B_reg, -1, -1).to(mem.dtype)
+            mem = torch.cat([reg, mem], dim=1)
+            ones_c = torch.ones((B_reg, 1, n_reg, cos2d.shape[-1]), device=cos2d.device, dtype=cos2d.dtype)
+            zeros_s = torch.zeros((B_reg, 1, n_reg, sin2d.shape[-1]), device=sin2d.device, dtype=sin2d.dtype)
+            cos2d = torch.cat([ones_c, cos2d], dim=2)
+            sin2d = torch.cat([zeros_s, sin2d], dim=2)
+
         n_global = len(enc.global_layers)
         mid_idx = max(0, (n_global // 2) - 1)
         mem_global_mid = mem_post_merger
         for i, layer in enumerate(enc.global_layers):
             mem = layer(mem, rope_cos=cos2d, rope_sin=sin2d)
             if i == mid_idx:
-                mem_global_mid = mem
+                mem_global_mid = mem[:, n_reg:, :] if n_reg > 0 else mem
 
+        if n_reg > 0:
+            mem = mem[:, n_reg:, :]
         mem_final = enc.enc_norm(mem) + pos2d
         return (mem_post_merger, mem_global_mid, mem_final), routed_coords, router_info
 
@@ -615,11 +670,25 @@ def _route_at_fixed_indices(
     N = H_m * W_m
 
     sal_logits = router.saliency_net(merged_2d)
+    vrfm_alpha = float(getattr(router, "vrfm_band_alpha", 0.0))
+    if vrfm_alpha > 0.0 and H_m >= 3:
+        row_mean = sal_logits.mean(dim=3, keepdim=True)
+        row_smooth = F.avg_pool2d(
+            row_mean,
+            kernel_size=(3, 1),
+            stride=1,
+            padding=(1, 0),
+            count_include_pad=False,
+        )
+        sal_logits = sal_logits + vrfm_alpha * row_smooth
     p_gate = paper_gate.to(device=merged_2d.device, dtype=sal_logits.dtype)
     sal_prob = torch.sigmoid(sal_logits) * p_gate
 
     if router.use_ink_prior:
-        local_ink, _, _ = InkTokenRouterV2._compute_ink_and_paper_gate(images, H_m, W_m)
+        patch_stride_hw = getattr(router, "patch_stride_hw", (16, 16))
+        local_ink, _, _ = InkTokenRouterV2._compute_ink_and_paper_gate(
+            images, H_m, W_m, patch_stride_hw=patch_stride_hw
+        )
         local_ink = local_ink.to(sal_logits.dtype)
         flat_f = local_ink.flatten(1).float()
         denom = (
@@ -648,9 +717,11 @@ def _route_at_fixed_indices(
     kept_mask = torch.zeros(B, N, device=merged_2d.device, dtype=torch.bool)
     kept_mask.scatter_(1, kept_idx, True)
 
-    bg_q = router.bg_queries.expand(B, -1, -1)
-    bg_q_proj = F.linear(bg_q, router.bg_key_proj.weight.t()).to(tokens_flat.dtype)
-    bg_logits = torch.bmm(bg_q_proj, tokens_flat.transpose(1, 2)) / math.sqrt(D)
+    inv_sqrt_d = float(getattr(router, "_inv_sqrt_d", 1.0 / math.sqrt(D)))
+    bg_q_proj = (
+        F.linear(router.bg_queries, router.bg_key_proj.weight.t()).to(tokens_flat.dtype) * inv_sqrt_d
+    ).expand(B, -1, -1)
+    bg_logits = torch.bmm(bg_q_proj, tokens_flat.transpose(1, 2))
     bg_logits = bg_logits - score_flat.unsqueeze(1)
     bg_logits = bg_logits.masked_fill(kept_mask.unsqueeze(1), -1e4)
     bg_attn = F.softmax(bg_logits, dim=-1)
@@ -684,19 +755,19 @@ def encode_student_aligned_v2(
     _, _, H_p, W_p = feat_2d.shape
     x = feat_2d.permute(0, 2, 3, 1).contiguous()
 
-    row_cos, row_sin = enc.axial_rope(W_p, device=x.device, dtype=x.dtype)
-    col_cos, col_sin = enc.axial_rope(H_p, device=x.device, dtype=x.dtype)
-
     use_ckpt = student.training and student.cfg.grad_checkpoint and torch.is_grad_enabled()
-    for layer in enc.axial_layers:
-        if use_ckpt:
-            x = _grad_ckpt(
-                lambda _x, _rc, _rs, _cc, _cs, _l=layer: _l(_x, _rc, _rs, _cc, _cs),
-                x, row_cos, row_sin, col_cos, col_sin,
-                use_reentrant=False,
-            )
-        else:
-            x = layer(x, row_cos, row_sin, col_cos, col_sin)
+    if len(enc.axial_layers) > 0:
+        row_cos, row_sin = enc.axial_rope(W_p, device=x.device, dtype=x.dtype)
+        col_cos, col_sin = enc.axial_rope(H_p, device=x.device, dtype=x.dtype)
+        for layer in enc.axial_layers:
+            if use_ckpt:
+                x = _grad_ckpt(
+                    lambda _x, _rc, _rs, _cc, _cs, _l=layer: _l(_x, _rc, _rs, _cc, _cs),
+                    x, row_cos, row_sin, col_cos, col_sin,
+                    use_reentrant=False,
+                )
+            else:
+                x = layer(x, row_cos, row_sin, col_cos, col_sin)
 
     merged = enc.patch_merger(x)
     merged_2d = merged.permute(0, 3, 1, 2).contiguous()
@@ -717,6 +788,16 @@ def encode_student_aligned_v2(
     cos2d, sin2d = enc.rope2d(teacher_routed_coords, grid_hw=grid_hw, dtype=routed_tokens.dtype)
     mem = routed_tokens + pos2d
 
+    n_reg = int(getattr(enc.cfg, "n_register_tokens", 0)) if getattr(enc, "register_tokens", None) is not None else 0
+    if n_reg > 0 and enc.register_tokens is not None:
+        B_reg = mem.shape[0]
+        reg = enc.register_tokens.expand(B_reg, -1, -1).to(mem.dtype)
+        mem = torch.cat([reg, mem], dim=1)
+        ones_c = torch.ones((B_reg, 1, n_reg, cos2d.shape[-1]), device=cos2d.device, dtype=cos2d.dtype)
+        zeros_s = torch.zeros((B_reg, 1, n_reg, sin2d.shape[-1]), device=sin2d.device, dtype=sin2d.dtype)
+        cos2d = torch.cat([ones_c, cos2d], dim=2)
+        sin2d = torch.cat([zeros_s, sin2d], dim=2)
+
     n_global = len(enc.global_layers)
     mid_idx = max(0, (n_global // 2) - 1)
     mem_global_mid = mem_post_merger
@@ -730,8 +811,10 @@ def encode_student_aligned_v2(
         else:
             mem = layer(mem, rope_cos=cos2d, rope_sin=sin2d)
         if i == mid_idx:
-            mem_global_mid = mem
+            mem_global_mid = mem[:, n_reg:, :] if n_reg > 0 else mem
 
+    if n_reg > 0:
+        mem = mem[:, n_reg:, :]
     mem_final = enc.enc_norm(mem) + pos2d
     return (mem_post_merger, mem_global_mid, mem_final), sal_logits_s, p2
 
@@ -1208,8 +1291,8 @@ def vjepa21_forward_loss(
         else:
             mem_final_gram = target_levels[2]
 
-        # 3. Student input: mild photometric aug + MiniCPM-V 4.5 local ink corruption + HTR-VT span masking
-        aug_images = apply_mild_photometric_aug(images, rng=rng)
+        # 3. Student input: mild photometric aug (zero archival double-aging) + MiniCPM-V 4.5 local ink corruption + HTR-VT span masking
+        aug_images = apply_mild_photometric_aug(images, rng=rng, do_archival=False)
         student_images, grid_mask, _ = apply_ink_span_mask_and_corruption(
             aug_images,
             local_ink_grid,
@@ -1279,40 +1362,156 @@ def _parse_level_weights(spec: str) -> Tuple[float, float, float]:
     return (parts[0], parts[1], parts[2])
 
 
-def _load_or_build_model(args: argparse.Namespace) -> Tuple[UniOMRv2Net, UniOMRv2Config, List[str]]:
+def _extract_ckpt_state_dict(ck: Dict[str, Any], init_from: str | Path) -> Dict[str, torch.Tensor]:
+    """Extract a clean state_dict from a UniOMR v2 checkpoint (supports model/ema_model/state_dict)."""
+    raw_sd: Optional[Dict[str, torch.Tensor]] = None
+    for key in ("model", "ema_model", "state_dict", "model_state_dict"):
+        candidate = ck.get(key)
+        if isinstance(candidate, dict) and candidate:
+            raw_sd = candidate
+            break
+    if raw_sd is None:
+        raise ValueError(
+            f"--init-from must be a checkpoint dict with 'model'/'ema_model'/'state_dict' key: {init_from}"
+        )
+    # Strip optional torch.compile '_orig_mod.' prefix
+    cleaned: Dict[str, torch.Tensor] = {}
+    for k, v in raw_sd.items():
+        nk = k[10:] if k.startswith("_orig_mod.") else k
+        cleaned[nk] = v
+    return cleaned
+
+
+def _resolve_vocab_for_size(vocab_size: int, ckpt_vocab: Optional[Sequence[str]] = None) -> List[str]:
+    """Resolve vocabulary list for 746/747 bekern-full or 261 legacy checkpoints."""
+    if ckpt_vocab is not None and len(ckpt_vocab) == int(vocab_size):
+        return list(ckpt_vocab)
+    if _bekern_full is not None and int(vocab_size) in (746, 747):
+        return list(_bekern_full.FULL_VOCAB[: int(vocab_size)])
+    if int(vocab_size) == len(data.VOCAB):
+        return list(data.VOCAB)
+    if ckpt_vocab is not None:
+        return list(ckpt_vocab)
+    return list(data.VOCAB)
+
+
+def load_supervised_warmstart(
+    init_from: str | Path,
+    grad_checkpoint: Optional[bool] = None,
+) -> Tuple[UniOMRv2Net, UniOMRv2Config, List[str], Dict[str, Any]]:
+    """Load a supervised UniOMR v2 checkpoint (746 or 747 vocab, or legacy 261) for encoder-only SSL.
+
+    Loads ``backbone``, ``encoder.patch_merger``, ``encoder.router``, and the full encoder stack,
+    while preserving decoder weights in the model (to be frozen before training).
+    """
+    init_path = Path(init_from)
+    try:
+        ck = torch.load(str(init_path), map_location="cpu", weights_only=True)
+    except Exception:
+        ck = torch.load(str(init_path), map_location="cpu", weights_only=False)
+    if not isinstance(ck, dict):
+        raise ValueError(f"--init-from must be a checkpoint dict: {init_path}")
+
+    sd = _extract_ckpt_state_dict(ck, init_path)
+
+    raw_cfg = dict(ck.get("cfg") or ck.get("config") or {})
+    for tuple_key in ("backbone_channels", "backbone_blocks", "yoco_cross_banks"):
+        if tuple_key in raw_cfg and isinstance(raw_cfg[tuple_key], list):
+            raw_cfg[tuple_key] = tuple(raw_cfg[tuple_key])
+    if grad_checkpoint is not None:
+        raw_cfg["grad_checkpoint"] = bool(grad_checkpoint)
+
+    # Infer exact vocab_size from checkpoint weights (supports both 746 and 747 bekern-full checkpoints)
+    inferred_vocab_size: Optional[int] = None
+    for vk in ("tok_emb.weight", "lm_head.weight"):
+        if vk in sd and isinstance(sd[vk], torch.Tensor) and sd[vk].ndim == 2:
+            inferred_vocab_size = int(sd[vk].shape[0])
+            break
+    if inferred_vocab_size is not None:
+        raw_cfg["vocab_size"] = inferred_vocab_size
+
+    valid_fields = {f.name for f in _dc_fields(UniOMRv2Config)}
+    filtered_cfg = {k: v for k, v in raw_cfg.items() if k in valid_fields}
+    cfg = UniOMRv2Config(**filtered_cfg) if filtered_cfg else UniOMRv2Config.small_45m()
+    if inferred_vocab_size is not None and cfg.vocab_size != inferred_vocab_size:
+        cfg.vocab_size = inferred_vocab_size
+
+    init_vocab = _resolve_vocab_for_size(cfg.vocab_size, ckpt_vocab=ck.get("vocab"))
+    model = UniOMRv2Net(cfg)
+    model_sd = model.state_dict()
+
+    # Load all shape-compatible tensors (backbone + encoder.patch_merger + encoder.router + decoder)
+    matched_sd: Dict[str, torch.Tensor] = {}
+    shape_mismatches: List[str] = []
+    for k, v in sd.items():
+        if k in model_sd:
+            if tuple(v.shape) == tuple(model_sd[k].shape):
+                matched_sd[k] = v
+            else:
+                shape_mismatches.append(f"{k}:{tuple(v.shape)}!={tuple(model_sd[k].shape)}")
+
+    inc = model.load_state_dict(matched_sd, strict=False)
+
+    n_backbone = sum(1 for k in matched_sd if k.startswith("backbone."))
+    n_patch_merger = sum(1 for k in matched_sd if k.startswith("encoder.patch_merger."))
+    n_router = sum(1 for k in matched_sd if k.startswith("encoder.router."))
+    n_encoder_other = sum(
+        1
+        for k in matched_sd
+        if k.startswith("encoder.")
+        and not k.startswith("encoder.patch_merger.")
+        and not k.startswith("encoder.router.")
+    )
+    n_decoder = sum(1 for k in matched_sd if not k.startswith("backbone.") and not k.startswith("encoder."))
+
+    if n_backbone == 0 or n_patch_merger == 0 or n_router == 0:
+        raise RuntimeError(
+            f"Supervised warm-start {init_path} failed to load required encoder submodules: "
+            f"backbone={n_backbone}, patch_merger={n_patch_merger}, router={n_router}, "
+            f"shape_mismatches={shape_mismatches[:5]}"
+        )
+
+    load_report = {
+        "init_from": str(init_path),
+        "vocab_size": int(cfg.vocab_size),
+        "vocab_len": len(init_vocab),
+        "backbone_tensors": n_backbone,
+        "patch_merger_tensors": n_patch_merger,
+        "router_tensors": n_router,
+        "encoder_other_tensors": n_encoder_other,
+        "decoder_frozen_tensors": n_decoder,
+        "missing_keys": len(inc.missing_keys),
+        "unexpected_keys": len(inc.unexpected_keys),
+        "shape_mismatches": shape_mismatches,
+    }
+    print(
+        f"[V-JEPA2.1 init] supervised warm-start loaded {init_path} "
+        f"(vocab={cfg.vocab_size}, backbone={n_backbone}, patch_merger={n_patch_merger}, "
+        f"router={n_router}, enc_other={n_encoder_other}, dec_frozen={n_decoder}, "
+        f"missing={len(inc.missing_keys)}, mismatches={len(shape_mismatches)})",
+        flush=True,
+    )
+    return model, cfg, init_vocab, load_report
+
+
+def _load_or_build_model(args: argparse.Namespace) -> Tuple[UniOMRv2Net, UniOMRv2Config, List[str], Optional[Dict[str, Any]]]:
     init_vocab = list(data.VOCAB)
     if args.init_from:
-        ck = torch.load(str(args.init_from), map_location="cpu", weights_only=True)
-        if not isinstance(ck, dict) or "model" not in ck:
-            raise ValueError(f"--init-from must be a checkpoint dict with 'model' key: {args.init_from}")
-        raw_cfg = dict(ck.get("cfg") or ck.get("config") or {})
-        if "backbone_channels" in raw_cfg:
-            raw_cfg["backbone_channels"] = tuple(raw_cfg["backbone_channels"])
-        if "backbone_blocks" in raw_cfg:
-            raw_cfg["backbone_blocks"] = tuple(raw_cfg["backbone_blocks"])
-        if args.grad_checkpoint is not None:
-            raw_cfg["grad_checkpoint"] = bool(args.grad_checkpoint)
-        cfg = UniOMRv2Config(**raw_cfg) if raw_cfg else UniOMRv2Config.small_45m()
-        if "vocab" in ck:
-            init_vocab = list(ck["vocab"])
-        model = UniOMRv2Net(cfg)
-        inc = model.load_state_dict(ck["model"], strict=False)
-        print(
-            f"[V-JEPA2.1 init] loaded {args.init_from} "
-            f"(missing={len(inc.missing_keys)}, unexpected={len(inc.unexpected_keys)})",
-            flush=True,
-        )
-        return model, cfg, init_vocab
+        return load_supervised_warmstart(args.init_from, grad_checkpoint=args.grad_checkpoint)
 
     overrides: Dict[str, Any] = {}
     if args.grad_checkpoint is not None:
         overrides["grad_checkpoint"] = bool(args.grad_checkpoint)
     if args.preset == "edge85m":
         model = uni_omr_v2_edge85m(**overrides)
+    elif args.preset == "pro200m":
+        model = uni_omr_v2_pro200m(**overrides)
+    elif args.preset == "iter15_pro200m":
+        model = uni_omr_v2_iter15_pro200m(**overrides)
     else:
         model = uni_omr_v2_small_45m(**overrides)
     print(f"[V-JEPA2.1 init] initialized fresh UniOMRv2Net preset={args.preset}", flush=True)
-    return model, model.cfg, init_vocab
+    return model, model.cfg, init_vocab, None
 
 
 def run_pretrain(args: argparse.Namespace) -> Dict[str, Any]:
@@ -1331,7 +1530,7 @@ def run_pretrain(args: argparse.Namespace) -> Dict[str, Any]:
         if hasattr(torch.backends.cuda, "enable_mem_efficient_sdp"):
             torch.backends.cuda.enable_mem_efficient_sdp(True)
 
-    student, cfg, init_vocab = _load_or_build_model(args)
+    student, cfg, init_vocab, load_report = _load_or_build_model(args)
     student = student.to(device)
     if args.channels_last:
         student.backbone.to(memory_format=torch.channels_last)
@@ -1403,16 +1602,30 @@ def run_pretrain(args: argparse.Namespace) -> Dict[str, Any]:
     vicreg_var_w = float(getattr(args, "vicreg_var_weight", 0.0))
     vicreg_cov_w = float(getattr(args, "vicreg_cov_weight", 0.0))
     router_loss_mode = str(getattr(args, "router_loss_mode", "bce"))
+    erank_every = int(getattr(args, "erank_every", 0))
+    if erank_every <= 0:
+        erank_every = max(1, int(args.log_every))
+    min_mem_erank = float(getattr(args, "min_mem_erank", 8.0))
+    erank_patience = max(1, int(getattr(args, "erank_collapse_patience", 2)))
+    erank_action = str(getattr(args, "erank_collapse_action", "stop"))
+    erank_breaches = 0
+    collapse_guard_triggered = False
+    collapse_reason: Optional[str] = None
+    stopped_early = False
+    last_step = 0
+
     if getattr(args, "disable_random_gram", False) and not args.init_from and float(args.gram_weight) > 0.0:
         print("[V-JEPA2.1 cfg] --disable-random-gram active with no --init-from: setting gram_weight=0.0", flush=True)
 
     try:
         for step in range(1, args.steps + 1):
+            last_step = step
             lr_mult = cosine_lr_mult(step - 1, args.steps, warmup_steps=warmup_steps)
             opt.set_lr_mult(lr_mult)
             opt.zero_grad(set_to_none=True)
 
             is_log_step = (step == 1 or step % args.log_every == 0 or step == args.steps)
+            is_erank_step = (step == 1 or step % erank_every == 0 or step == args.steps)
             acc = {
                 "loss": 0.0,
                 "jepa_masked": 0.0,
@@ -1451,7 +1664,7 @@ def run_pretrain(args: argparse.Namespace) -> Dict[str, Any]:
                         vicreg_var_weight=vicreg_var_w,
                         vicreg_cov_weight=vicreg_cov_w,
                         router_loss_mode=router_loss_mode,
-                        compute_rank_stats=(is_log_step and micro_idx == 0),
+                        compute_rank_stats=((is_log_step or is_erank_step) and micro_idx == 0),
                     )
                     scaled_loss = losses["loss"] / float(args.grad_accum)
                     if not torch.isfinite(scaled_loss):
@@ -1562,6 +1775,28 @@ def run_pretrain(args: argparse.Namespace) -> Dict[str, Any]:
                     use_teacher_encoder=not args.save_student_weights,
                 )
 
+            # mem_erank collapse guardrail
+            if rank_stats and min_mem_erank > 0.0:
+                cur_erank = float(rank_stats["mem_erank"])
+                if cur_erank < min_mem_erank:
+                    erank_breaches += 1
+                    collapse_guard_triggered = True
+                    collapse_reason = (
+                        f"mem_erank={cur_erank:.2f} < min_mem_erank={min_mem_erank:.2f} "
+                        f"at step {step} (breach {erank_breaches}/{erank_patience}, action={erank_action})"
+                    )
+                    print(
+                        f"[V-JEPA2.1 COLLAPSE GUARD] {collapse_reason} "
+                        f"(post_erank={rank_stats['post_erank']:.2f}, tok_std={rank_stats['tok_std']:.4f}, "
+                        f"within_cos={rank_stats['within_cos']:.4f})",
+                        flush=True,
+                    )
+                    if erank_action == "stop" and erank_breaches >= erank_patience:
+                        stopped_early = True
+                        break
+                else:
+                    erank_breaches = 0
+
             # 5-minute atomic rolling autosave
             if autosave_interval_s > 0.0 and (time.monotonic() - last_autosave_t) >= autosave_interval_s:
                 save_ijepa_v2_checkpoint(
@@ -1583,13 +1818,21 @@ def run_pretrain(args: argparse.Namespace) -> Dict[str, Any]:
         student=student,
         teacher=teacher,
         cfg=cfg,
-        step=args.steps,
+        step=last_step if last_step > 0 else args.steps,
         loss_val=ema_loss_track if ema_loss_track is not None else float("nan"),
         vocab=init_vocab,
         use_teacher_encoder=not args.save_student_weights,
     )
     summary = {
         "steps": args.steps,
+        "last_step": last_step,
+        "stopped_early": stopped_early,
+        "collapse_guard_triggered": collapse_guard_triggered,
+        "collapse_reason": collapse_reason,
+        "min_mem_erank": min_mem_erank,
+        "do_archival": False,
+        "vocab_size": int(cfg.vocab_size),
+        "load_report": load_report,
         "num_images": len(image_paths),
         "optimizer": opt.mode,
         "best_ema_loss": best_ema_loss,
@@ -1605,9 +1848,9 @@ def build_argparser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         description="V-JEPA 2.1 + DINOv3 Gram Anchoring + MonkeyOCRv2 Stroke-HOG SSL pretraining for UniOMR v2."
     )
-    p.add_argument("--init-from", type=str, default=None, help="Optional warm-start UniOMRv2 checkpoint (.pt)")
-    p.add_argument("--preset", type=str, choices=("small_45m", "edge85m"), default="small_45m")
-    p.add_argument("--image-dir", type=str, required=True, help="Directory of unlabeled pages (e.g. D:\\tmp\\unlabeled-10k-real\\rism_hw)")
+    p.add_argument("--init-from", type=str, default=None, help="Optional supervised warm-start UniOMRv2 checkpoint (.pt; supports 746/747 bekern-full & 261 legacy)")
+    p.add_argument("--preset", type=str, choices=("small_45m", "edge85m", "pro200m", "iter15_pro200m"), default="small_45m")
+    p.add_argument("--image-dir", type=str, required=True, help="Directory (or comma-separated directories) of unlabeled real-HW pages (e.g. D:\\tmp\\unlabeled-10k-real\\rism_hw)")
     p.add_argument("--out-dir", type=str, required=True, help="Output directory for checkpoints and logs")
     p.add_argument("--steps", type=int, default=4000, help="Total optimizer steps (default: 4000)")
     p.add_argument("--batch-size", type=int, default=2, help="Per-microbatch size (default: 2)")
@@ -1641,6 +1884,10 @@ def build_argparser() -> argparse.ArgumentParser:
     p.add_argument("--save-every", type=int, default=500, help="Save periodic checkpoint every N steps (default: 500)")
     p.add_argument("--save-every-minutes", type=float, default=5.0, help="Atomic rolling autosave interval in minutes (default: 5.0)")
     p.add_argument("--log-every", type=int, default=25, help="Log progress every N steps (default: 25)")
+    p.add_argument("--erank-every", type=int, default=0, help="Evaluate mem_erank collapse guardrail every N steps (0 = same as --log-every)")
+    p.add_argument("--min-mem-erank", type=float, default=8.0, help="Minimum healthy mem_erank before triggering collapse guardrail (default: 8.0; <=0 disables)")
+    p.add_argument("--erank-collapse-patience", type=int, default=2, help="Consecutive mem_erank < --min-mem-erank checks before stopping (default: 2)")
+    p.add_argument("--erank-collapse-action", type=str, choices=("stop", "warn"), default="stop", help="Action on mem_erank collapse guardrail breach (default: stop)")
     p.add_argument("--seed", type=int, default=42)
     return p
 
