@@ -549,6 +549,7 @@ def run_photo_degrade_cpu_batch(
 
         cmd = [
             str(PHOTO_DEGRADE_BIN),
+            "--cpu",
             "--input", str(staging_in),
             "--out-dir", str(staging_out),
             "--format", "jpeg",
