@@ -513,7 +513,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                         ref_staves = estimate_page_staves(ref_systems)
 
                         with Image.open(img_path) as raw_im:
-                            work_rgb = raw_im.convert("RGB")
+                            work_rgb = ImageOps.exif_transpose(raw_im).convert("RGB")
                         img_w, img_h = work_rgb.size
                         dewarp_applied = False
                         if args.oemer_dewarp:

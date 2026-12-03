@@ -64,6 +64,10 @@ import xml.etree.ElementTree as ET
 import zipfile
 
 os.environ["CUDA_VISIBLE_DEVICES"] = ""
+os.environ["TEMP"] = r"D:\tmp\rerender_full\tmp"
+os.environ["TMP"] = r"D:\tmp\rerender_full\tmp"
+os.environ["TMPDIR"] = r"D:\tmp\rerender_full\tmp"
+os.makedirs(r"D:\tmp\rerender_full\tmp", exist_ok=True)
 
 import cv2
 import numpy as np
@@ -321,6 +325,50 @@ def build_combined_leakage_guards(
     return guards
 
 
+_QUARANTINE_SUBSTRINGS: Tuple[str, ...] = (
+    "deb_",
+    "debussy",
+    "doremi",
+    "openewld",
+    "cvc-muscima",
+    "muscima",
+    "gallica",
+    "bnf.fr",
+    "btv1b",
+    "rism-pdm-hw-intl",
+)
+
+_BLOCKED_LICENSE_RE = re.compile(
+    r"(?:^|[^a-z])(?:nc|nd|arr)(?:[^a-z]|$)"
+    r"|non[- ]?commercial|no[- ]?derivatives|all rights reserved|in copyright|cc[- ]by[- ]?3\.0",
+    re.IGNORECASE,
+)
+
+
+def check_quarantine_and_license(row: Dict[str, Any]) -> Tuple[bool, str]:
+    """Reject quarantined sources (deb_*, DoReMi, openewld, cvc-muscima, gallica) and NC/blocked licenses."""
+    path_fields = (
+        str(row.get("image_path", "")),
+        str(row.get("work_source_path", "")),
+        str(row.get("resolved_source_path", "")),
+        str(row.get("rism_id", "")),
+        str(row.get("work_id", "")),
+        str(row.get("archive", "")),
+        str(row.get("archive_source", "")),
+        str(row.get("source", "")),
+        str(row.get("title", "")),
+    )
+    joined_low = " ".join(path_fields).lower()
+    for q in _QUARANTINE_SUBSTRINGS:
+        if q in joined_low:
+            return True, f"quarantine:{q}"
+    for lic_key in ("license", "manuscript_license", "digital_license"):
+        lic_val = str(row.get(lic_key) or "").strip()
+        if lic_val and _BLOCKED_LICENSE_RE.search(lic_val):
+            return True, f"blocked_license:{lic_key}={lic_val}"
+    return False, ""
+
+
 def check_eval_overlap(
     row: Dict[str, Any], guards: Sequence[Tuple[str, fh.EvalLeakageGuard]]
 ) -> Tuple[bool, str]:
@@ -392,18 +440,20 @@ def convert_to_musicxml(src_path: Path, cache_dir: Path) -> Optional[Path]:
     if ext == ".krn":
         try:
             import music21
+            from music21.musicxml import m21ToXml
 
             score = music21.converter.parse(
                 str(src_path), forceSource=True, storePickle=False
             )
-            tmp_xml = out_xml.with_name(f"{out_xml.name}.tmp.{os.getpid()}")
             try:
-                score.write("musicxml", fp=str(tmp_xml))
-                if tmp_xml.is_file() and tmp_xml.stat().st_size > 100:
-                    os.replace(tmp_xml, out_xml)
-                    return out_xml
-            finally:
-                tmp_xml.unlink(missing_ok=True)
+                xml_bytes = m21ToXml.GeneralObjectExporter(score).parse()
+            except Exception:
+                gex = m21ToXml.GeneralObjectExporter(score)
+                gex.makeNotation = False
+                xml_bytes = gex.parse()
+            if isinstance(xml_bytes, (bytes, bytearray)) and len(xml_bytes) > 100:
+                atomic_write_bytes(out_xml, bytes(xml_bytes))
+                return out_xml
         except Exception:
             return None
 
@@ -3473,7 +3523,8 @@ def _process_work_group(
                     if next_m_start is not None:
                         nxt["m_start_candidates"] = (next_m_start,)
                     leaked, _ = check_eval_overlap(nxt, guards)
-                    if not leaked:
+                    blocked, _ = check_quarantine_and_license(nxt)
+                    if not leaked and not blocked:
                         return nxt
             return None
 
@@ -3496,11 +3547,17 @@ def _process_work_group(
         if is_cover_skip:
             nxt["_cover_skips"] = int(row.get("_cover_skips", 0)) + 1
         leaked, _ = check_eval_overlap(nxt, guards)
-        if not leaked:
+        blocked, _ = check_quarantine_and_license(nxt)
+        if not leaked and not blocked:
             return nxt
         return None
 
     for seed_row in rows:
+        seed_stem = sanitize_page_stem(
+            str(seed_row.get("rism_id", "")), Path(str(seed_row.get("image_path", "")))
+        )
+        if seed_stem in local_seen_stems:
+            continue
         cur_row: Optional[Dict[str, Any]] = seed_row
         while cur_row is not None:
             row = cur_row
@@ -3523,6 +3580,7 @@ def _process_work_group(
                     if split_res is not None:
                         path_l, path_r, x_cut = split_res
                         l_stem = sanitize_page_stem(rism_id, path_l)
+                        r_stem = sanitize_page_stem(rism_id, path_r)
                         if l_stem not in local_seen_stems:
                             row_l = dict(row)
                             row_l["image_path"] = str(path_l)
@@ -3531,7 +3589,15 @@ def _process_work_group(
                             row_l["_spread_right_path"] = str(path_r)
                             row_l["_spread_gutter_x"] = int(x_cut)
                             cur_row = row_l
-                            continue
+                        elif r_stem not in local_seen_stems:
+                            row_r = dict(row)
+                            row_r["image_path"] = str(path_r)
+                            row_r["_spread_half"] = "R"
+                            row_r["_spread_orig_path"] = str(img_path)
+                            row_r["_spread_gutter_x"] = int(x_cut)
+                            cur_row = row_r
+                        # Never fall through to process unsplit double-spread on --resume
+                        continue
 
                 # Stage 2: Visual Canvas & Physical Staff-Count Gate
                 matched_staff = row.get("matched_staff")
@@ -3838,8 +3904,13 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
 
     guards = build_combined_leakage_guards()
     leaked_rows: List[Tuple[str, str]] = []
+    quarantined_rows: List[Tuple[str, str]] = []
     clean_golds: List[Dict[str, Any]] = []
     for row in raw_rows:
+        is_quar, quar_reason = check_quarantine_and_license(row)
+        if is_quar:
+            quarantined_rows.append((str(row.get("rism_id", "")), quar_reason))
+            continue
         is_leak, leak_reason = check_eval_overlap(row, guards)
         if is_leak:
             leaked_rows.append((str(row.get("rism_id", "")), leak_reason))
@@ -3847,8 +3918,8 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
             clean_golds.append(row)
 
     print(
-        f"[Step 0] Loaded {len(raw_rows)} GOLD matches | Eval overlap: {len(leaked_rows)} | "
-        f"Resumed done: {len(done_stems)}",
+        f"[Step 0] Loaded {len(raw_rows)} GOLD matches | Quarantined/NC: {len(quarantined_rows)} | "
+        f"Eval overlap: {len(leaked_rows)} | Resumed done: {len(done_stems)}",
         flush=True,
     )
     assert len(leaked_rows) == 0, f"Eval overlap detected: {leaked_rows}"
@@ -3895,7 +3966,7 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
         aser_bin=args.aser_bin,
         min_dp_margin=args.min_dp_margin,
         min_sys_score=args.min_sys_score,
-        done_stems=tuple(seen_stems),
+        done_stems=tuple(done_stems),
     )
 
     if args.workers <= 1:

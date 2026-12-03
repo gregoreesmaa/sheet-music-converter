@@ -28,8 +28,16 @@ import zipfile
 from typing import Any, Dict, Iterable, List, Optional, Set, Tuple
 
 # Ensure all temp files stay on D: (zero bytes on C:)
-os.environ.setdefault("TEMP", r"D:\tmp\rerender_full\tmp")
-os.environ.setdefault("TMP", r"D:\tmp\rerender_full\tmp")
+os.environ["TEMP"] = r"D:\tmp\rerender_full\tmp"
+os.environ["TMP"] = r"D:\tmp\rerender_full\tmp"
+os.environ["TMPDIR"] = r"D:\tmp\rerender_full\tmp"
+os.makedirs(r"D:\tmp\rerender_full\tmp", exist_ok=True)
+
+from PIL import Image
+
+Image.MAX_IMAGE_PIXELS = None
+
+REPO_ROOT = pathlib.Path(__file__).resolve().parents[2]
 
 # ---------------------------------------------------------------------------
 # Constants & Policy Lists
@@ -74,8 +82,9 @@ FORBIDDEN_LICENSE_TOKENS = (
     "gallica",
 )
 
-SUITE31_MANIFEST = pathlib.Path(r"data-gen\score-corpus\suite31\suite31_hw_manifest.json")
+SUITE31_MANIFEST = REPO_ROOT / "data-gen" / "score-corpus" / "suite31" / "suite31_hw_manifest.json"
 NORTHSTAR_MANIFEST = pathlib.Path(r"D:\tmp\northstar-eval-pack-v0.2\manifest.json")
+GATE20_EXCLUSION = REPO_ROOT / "data-gen" / "score-corpus" / "gate20" / "exclusion.json"
 
 STRIPS_SRC_DIR = pathlib.Path(r"D:\tmp\real-hw-strips-iter7")
 STRIPS_OUT_DIR = pathlib.Path(r"D:\tmp\real-hw-strips-clean-v2")
@@ -83,6 +92,45 @@ STRIPS_OUT_DIR = pathlib.Path(r"D:\tmp\real-hw-strips-clean-v2")
 HW_SCALE_DIR = pathlib.Path(r"D:\tmp\hw_scale_100x")
 ERA_REPORT_PATH = HW_SCALE_DIR / "era_backfill_report.json"
 REPERTOIRE_OUT_DIR = HW_SCALE_DIR / "repertoire_tails"
+PRE_ENGRAVED_DIR = HW_SCALE_DIR / "pre_engraved"
+
+RE_XML_RIGHTS = re.compile(r"<rights[^>]*>(.*?)</rights>", re.I | re.S)
+RE_XML_COPYRIGHT = re.compile(r"(?:©|\bcopyright\b|\ball\s+rights\s+reserved\b)", re.I)
+
+
+def normalize_allowlist_license(lic: str) -> Optional[str]:
+    """Map license string to strict VARIANCE.md §6.1 allowlist or return None."""
+    if not lic:
+        return None
+    low = lic.lower().strip()
+    if re.search(r"(^|[^a-z])(nc|nd|arr)([^a-z]|$)", low):
+        return None
+    for bad in (
+        "non-commercial",
+        "noncommercial",
+        "no-derivatives",
+        "all rights reserved",
+        "copyrighted",
+        "in copyright",
+        "gallica",
+        "cc-by-3.0",
+        "cc-by 3.0",
+        "cc by 3.0",
+        "licenses/by/3.0",
+    ):
+        if bad in low:
+            return None
+    if any(k in low for k in ("cc0", "cc-zero", "publicdomain/zero/1.0")):
+        return "CC0 1.0"
+    if any(k in low for k in ("pdm", "public domain mark", "publicdomain/mark/1.0")):
+        return "PDM 1.0"
+    if any(k in low for k in ("cc-by-4.0", "cc-by 4.0", "cc by 4.0", "licenses/by/4.0")):
+        return "CC-BY 4.0"
+    if re.search(r"(^|[^a-z])mit([^a-z]|$)", low):
+        return "MIT"
+    if "apache-2.0" in low or "apache 2.0" in low:
+        return "Apache-2.0"
+    return None
 
 
 def sha256_file(path: pathlib.Path) -> str:
@@ -94,7 +142,7 @@ def sha256_file(path: pathlib.Path) -> str:
 
 
 def is_quarantined_name(text: str) -> Optional[str]:
-    low = text.lower()
+    low = (text or "").lower()
     for q in QUARANTINE_SUBSTRINGS:
         if q in low:
             return q
@@ -102,22 +150,42 @@ def is_quarantined_name(text: str) -> Optional[str]:
 
 
 def is_permissive_license(lic: str) -> bool:
-    if not lic:
-        return False
-    low = lic.lower().strip()
-    # Check forbidden tokens with word boundaries where short (nc, nd, arr)
-    if re.search(r"(^|[^a-z])(nc|nd|arr)([^a-z]|$)", low):
-        return False
-    for bad in ("non-commercial", "noncommercial", "no-derivatives", "all rights reserved", "copyrighted", "gallica"):
-        if bad in low:
-            return False
-    for ok in PERMISSIVE_LICENSE_TOKENS:
-        if ok == "pd":
-            if low == "pd" or re.search(r"(^|[^a-z])pd([^a-z]|$)", low):
-                return True
-        elif ok in low:
-            return True
-    return False
+    return normalize_allowlist_license(lic) is not None
+
+
+def _norm_eval_token(s: str) -> str:
+    return re.sub(r"[-_\s]+", "-", (s or "").strip().lower()).strip("-")
+
+
+def _add_eval_slug(slugs: Set[str], raw: str) -> None:
+    v = (raw or "").strip().lower()
+    if not v:
+        return
+    slugs.add(v)
+    norm = _norm_eval_token(v)
+    if norm:
+        slugs.add(norm)
+    for prefix in ("work-", "hw-", "hw_", "cdr-", "rwp-", "als-", "hwm-"):
+        if v.startswith(prefix):
+            stripped = v[len(prefix) :]
+            if stripped:
+                slugs.add(stripped)
+                sn = _norm_eval_token(stripped)
+                if sn:
+                    slugs.add(sn)
+
+
+def match_eval_slug(eval_tokens: Set[str], *fields: str) -> Optional[str]:
+    """Check raw and hyphen/underscore-normalized fields against eval_tokens."""
+    for f in fields:
+        if not f:
+            continue
+        low = f.lower()
+        norm = _norm_eval_token(f)
+        for tok in eval_tokens:
+            if tok in low or tok in norm:
+                return tok
+    return None
 
 
 def load_eval_exclusion_sets() -> Tuple[Set[str], Set[str]]:
@@ -132,15 +200,39 @@ def load_eval_exclusion_sets() -> Tuple[Set[str], Set[str]]:
             if not isinstance(item, dict):
                 continue
             for k in ("slug", "work_id", "id", "piece_id"):
-                v = str(item.get(k) or "").strip().lower()
-                if v:
-                    slugs.add(v)
-                    if v.startswith("work-"):
-                        slugs.add(v[5:])
+                _add_eval_slug(slugs, str(item.get(k) or ""))
+            for sub_k in ("clean", "photo"):
+                sub = item.get(sub_k)
+                if isinstance(sub, dict):
+                    s_sha = str(sub.get("sha256") or "").strip().lower()
+                    if s_sha:
+                        hashes.add(s_sha)
+                    f_rel = str(sub.get("file") or "").strip()
+                    if f_rel:
+                        fp = SUITE31_MANIFEST.parent / f_rel
+                        if fp.exists() and not s_sha:
+                            hashes.add(sha256_file(fp))
             for k in ("clean_img", "photo_img", "image_path", "image"):
                 p = str(item.get(k) or "").strip()
-                if p and pathlib.Path(p).exists():
-                    hashes.add(sha256_file(pathlib.Path(p)))
+                if p:
+                    fp = pathlib.Path(p)
+                    if not fp.is_absolute():
+                        fp = SUITE31_MANIFEST.parent / fp
+                    if fp.exists():
+                        hashes.add(sha256_file(fp))
+
+    if GATE20_EXCLUSION.exists():
+        try:
+            g20 = json.loads(GATE20_EXCLUSION.read_text(encoding="utf-8"))
+            vals: Iterable[Any] = (
+                (item for v in g20.values() if isinstance(v, list) for item in v)
+                if isinstance(g20, dict)
+                else (g20 if isinstance(g20, list) else ())
+            )
+            for item in vals:
+                _add_eval_slug(slugs, str(item or ""))
+        except Exception:
+            pass
 
     if NORTHSTAR_MANIFEST.exists():
         data = json.loads(NORTHSTAR_MANIFEST.read_text(encoding="utf-8"))
@@ -149,17 +241,16 @@ def load_eval_exclusion_sets() -> Tuple[Set[str], Set[str]]:
             if not isinstance(item, dict):
                 continue
             for k in ("work_id", "page_id", "slug"):
-                v = str(item.get(k) or "").strip().lower()
-                if v:
-                    slugs.add(v)
-                    if v.startswith("work-"):
-                        slugs.add(v[5:])
+                _add_eval_slug(slugs, str(item.get(k) or ""))
+            s_sha = str(item.get("sha256") or item.get("image_sha256") or "").strip().lower()
+            if s_sha:
+                hashes.add(s_sha)
             p = str(item.get("image_path") or "").strip()
             if p:
                 fp = pathlib.Path(p)
                 if not fp.is_absolute():
                     fp = NORTHSTAR_MANIFEST.parent / fp
-                if fp.exists():
+                if fp.exists() and not s_sha:
                     hashes.add(sha256_file(fp))
 
     return slugs, hashes
@@ -194,6 +285,7 @@ def build_clean_strips(
 
     # Extract specific work identifiers from eval_slugs that could collide with strips
     eval_tokens = {s for s in eval_slugs if len(s) >= 6}
+    seen_image_shas: Set[str] = set()
 
     for img_path in images:
         stem = img_path.stem
@@ -205,12 +297,7 @@ def build_clean_strips(
             continue
 
         # Check eval slug overlap (e.g. hw-mozart-k464, hw-mozart-k387, hw-mozart-k421, mozart-k458)
-        low_stem = stem.lower()
-        ev_hit = None
-        for tok in eval_tokens:
-            if tok in low_stem:
-                ev_hit = tok
-                break
+        ev_hit = match_eval_slug(eval_tokens, stem, img_path.name)
         if ev_hit is not None:
             purged_by_reason[f"eval_slug:{ev_hit}"] += 1
             continue
@@ -225,9 +312,25 @@ def build_clean_strips(
             purged_by_reason["eval_sha256"] += 1
             continue
 
+        # Deduplicate bit-identical strips (e.g. 16x Mozart moz_r00..moz_r15 copies)
+        if img_sha in seen_image_shas:
+            purged_by_reason["duplicate_image_sha256"] += 1
+            continue
+        seen_image_shas.add(img_sha)
+
+        # Offline degraded strips (_d0/_d1.jpg) MUST end in *_photo.jpg per VARIANCE.md §4.2
+        is_degraded = bool(re.search(r"_d\d+$", stem)) or stem.endswith("_photo")
+        if is_degraded and not stem.endswith("_photo"):
+            out_stem = f"{stem}_photo"
+            out_ext = ".jpg" if img_path.suffix.lower() in (".jpg", ".jpeg") else img_path.suffix.lower()
+            dst_img = out_dir / f"{out_stem}{out_ext}"
+            dst_bek = out_dir / f"{out_stem}-bekern.txt"
+        else:
+            out_stem = stem
+            dst_img = out_dir / img_path.name
+            dst_bek = out_dir / bekern_path.name
+
         # Link image + bekern into out_dir (NTFS hardlink = 0 extra bytes on D:)
-        dst_img = out_dir / img_path.name
-        dst_bek = out_dir / bekern_path.name
         try:
             os.link(img_path, dst_img)
             os.link(bekern_path, dst_bek)
@@ -238,24 +341,64 @@ def build_clean_strips(
         fam = stem.split("_")[0].lower()
         kept_by_family[fam] += 1
 
+        try:
+            with Image.open(img_path) as im:
+                w, h = im.size
+            orient = "landscape" if w >= h else "portrait"
+        except Exception:
+            orient = "landscape"
+
         if fam == "moz":
             src_name = "real_hw_mozart_sq_bl_pd"
-            lic = "PDM-1.0"
+            lic = "PDM 1.0"
+            domain = "real_hw_stitched"
+            generator = "real_archive@v1"
+            era = "<=18c"
+            style = "classical_chamber"
+            purpose = "autograph_strip"
+            tier = "T4_quartet_satb"
         elif fam == "hwsim":
             src_name = "hw_score_sim_pd"
-            lic = "CC0-1.0"
+            lic = "CC0 1.0"
+            domain = "hw_sim"
+            generator = "hw_score_sim@v1"
+            era = "unknown"
+            style = "synthetic_strip"
+            purpose = "strip_training"
+            tier = "T3_keyboard"
         else:
             src_name = f"strips_{fam}"
-            lic = "PDM-1.0"
+            lic = "PDM 1.0"
+            domain = "real_hw_stitched"
+            generator = "real_archive@v1"
+            era = "unknown"
+            style = "historical_strip"
+            purpose = "strip_training"
+            tier = "T3_keyboard"
 
         manifest_rows.append(
             {
-                "stem": stem,
+                # 14-field Canonical Row Schema (VARIANCE.md §6.2)
+                "image": str(dst_img),
+                "bekerns": [str(dst_bek)],
+                "layer_mask": 14,
+                "domain": domain,
+                "license": lic,
+                "source_id": f"{src_name}:{out_stem}",
+                "xml_ref": None,
+                "generator": generator,
+                "capture": "photo" if is_degraded else "clean",
+                "era": era,
+                "style": style,
+                "purpose": purpose,
+                "tier": tier,
+                "orientation": orient,
+                # Legacy convenience metadata
+                "stem": out_stem,
                 "image_path": str(dst_img),
                 "bekern_path": str(dst_bek),
                 "family": fam,
                 "source": src_name,
-                "license": lic,
                 "image_sha256": img_sha,
                 "bekern_bytes": bekern_path.stat().st_size,
             }
@@ -266,8 +409,7 @@ def build_clean_strips(
     for f in out_imgs:
         if is_quarantined_name(f.name) is not None:
             quarantined_kept += 1
-        low = f.stem.lower()
-        if any(tok in low for tok in eval_tokens):
+        if match_eval_slug(eval_tokens, f.stem, f.name) is not None:
             eval_overlap_kept += 1
 
     manifest_path = out_dir / "manifest.jsonl"
@@ -1152,6 +1294,12 @@ def inspect_digital_score(item: Dict[str, Any]) -> Optional[Dict[str, Any]]:
     if not txt:
         return None
 
+    # VARIANCE.md §6.1: drop any XML carrying © / Copyright / All Rights Reserved in <rights>
+    if ext != ".krn":
+        for rm in RE_XML_RIGHTS.finditer(txt):
+            if RE_XML_COPYRIGHT.search(rm.group(1)):
+                return None
+
     buckets: List[str] = []
     max_abs_fifths = 0
     n_parts = item.get("n_parts")
@@ -1256,21 +1404,30 @@ def collect_permissive_score_candidates() -> Tuple[List[Dict[str, Any]], Dict[st
                     continue
                 stats["total_input_rows"] += 1
                 d = json.loads(line)
-                lic = str(d.get("license") or "").strip()
-                if not is_permissive_license(lic):
+                lic_raw = str(d.get("license") or "").strip()
+                lic = normalize_allowlist_license(lic_raw)
+                if lic is None:
                     stats["skipped_license"] += 1
                     continue
                 p = str(d.get("musicxml") or d.get("path") or d.get("file_path") or "").strip()
                 if not p:
                     stats["skipped_no_path"] += 1
                     continue
-                if is_quarantined_name(p) is not None:
+                composer = str(d.get("composer") or "")
+                title = str(d.get("title") or "")
+                corpus = str(d.get("corpus") or "")
+                source_repo = str(d.get("source_repo") or "")
+                src_raw = str(d.get("source") or "")
+                if any(
+                    is_quarantined_name(x) is not None
+                    for x in (p, composer, title, corpus, source_repo, src_raw)
+                ):
                     stats["skipped_quarantine"] += 1
                     continue
-                low_p = p.lower()
-                if any(tok in low_p for tok in eval_tokens):
+                if match_eval_slug(eval_tokens, p, composer, title, corpus, source_repo, src_raw) is not None:
                     stats["skipped_eval_overlap"] += 1
                     continue
+                low_p = p.lower()
                 if low_p in seen_paths:
                     stats["skipped_dup_path"] += 1
                     continue
@@ -1282,14 +1439,14 @@ def collect_permissive_score_candidates() -> Tuple[List[Dict[str, Any]], Dict[st
                 if sha:
                     seen_shas.add(sha)
 
-                src_label = str(d.get("corpus") or d.get("source_repo") or d.get("source") or pool_name)
+                src_label = str(corpus or source_repo or src_raw or pool_name)
                 candidates.append(
                     {
                         "path": p,
                         "source": f"{pool_name}:{src_label}",
                         "license": lic,
-                        "composer": str(d.get("composer") or ""),
-                        "title": str(d.get("title") or ""),
+                        "composer": composer,
+                        "title": title,
                         "n_parts": d.get("n_parts"),
                         "n_staves": d.get("n_staves"),
                         "sha256": sha,
@@ -1354,20 +1511,173 @@ def curate_repertoire_tails(max_workers: int = 12) -> Dict[str, Any]:
     return report
 
 
+def _pre_engraved_v3_row(row: Dict[str, Any], sub_kind: str) -> Optional[Dict[str, Any]]:
+    """Canonicalize a pre_engraved manifest row into the 14-field v3 Canonical Row Schema."""
+    img = str(row.get("image") or "").strip()
+    if not img:
+        return None
+    if is_quarantined_name(img) is not None or is_quarantined_name(str(row.get("archive") or "")) is not None:
+        return None
+    lic = normalize_allowlist_license(str(row.get("license") or ""))
+    if lic is None:
+        return None
+
+    engraver = str(row.get("engraver_family") or "unknown").strip().lower()
+    raw_era = row.get("era") or row.get("era_bucket")
+    era = norm_era_tag(raw_era)
+    if era is None:
+        comp = clean_composer_str(row.get("composer"))
+        title = str(row.get("title") or "")
+        hit = match_composer_era(comp) or match_composer_era(title)
+        era = hit[0] if hit else (parse_era_from_dates(f"{comp} {title}") or "unknown")
+
+    w = int(row.get("width") or 0)
+    h = int(row.get("height") or 0)
+    if (w <= 0 or h <= 0) and pathlib.Path(img).is_file():
+        try:
+            with Image.open(img) as im:
+                w, h = im.size
+        except Exception:
+            w, h = 0, 0
+    orient = "landscape" if (w > h and w > 0) else "portrait"
+
+    src = str(row.get("source") or row.get("archive") or sub_kind).strip()
+    wid = str(row.get("work_id") or pathlib.Path(img).stem).strip()
+    bekerns = row.get("bekerns") if isinstance(row.get("bekerns"), list) else []
+    layer_mask = 15 if bekerns else 0
+    capture = "photo" if img.lower().endswith("_photo.jpg") else "clean"
+
+    out = dict(row)
+    out.update(
+        {
+            "image": img,
+            "bekerns": bekerns,
+            "layer_mask": layer_mask,
+            "domain": "pre_engraved",
+            "license": lic,
+            "source_id": f"{src}:{wid}",
+            "xml_ref": None,
+            "generator": f"{engraver}@pre_engraved",
+            "capture": capture,
+            "era": era,
+            "era_bucket": era,
+            "style": "pre_engraved_plate" if "plate" in engraver else f"pre_engraved_{engraver}",
+            "purpose": "pre_engraved_labeled" if sub_kind == "labelled_engravers" else "pre_engraved_unlabeled",
+            "tier": "T3_keyboard",
+            "orientation": orient,
+            "width": w,
+            "height": h,
+        }
+    )
+    return out
+
+
+def cleanup_pre_engraved(pre_dir: pathlib.Path = PRE_ENGRAVED_DIR) -> Dict[str, Any]:
+    """Purge leftover DoReMi files + ingest_doremi.py, drop CC-BY-3.0, update summary.json, write v3 sidecars."""
+    t0 = time.time()
+    cp_dir = pre_dir / "commercial_plates_and_pdfs"
+    le_dir = pre_dir / "labelled_engravers"
+
+    # 1. Physically delete leftover doremi_*.jpg files + ingest_doremi.py
+    deleted_doremi_imgs = 0
+    deleted_ingest_script = False
+    ingest_py = cp_dir / "ingest_doremi.py"
+    if ingest_py.is_file():
+        ingest_py.unlink()
+        deleted_ingest_script = True
+    for fp in list(pre_dir.rglob("doremi_*")):
+        if fp.is_file():
+            fp.unlink()
+            deleted_doremi_imgs += 1
+    dorico_dir = cp_dir / "pages" / "dorico"
+    if dorico_dir.is_dir() and not any(dorico_dir.iterdir()):
+        dorico_dir.rmdir()
+
+    # 2. Rewrite commercial_plates_and_pdfs/manifest.jsonl (standardized licenses) + manifest_v3.jsonl + summary.json
+    cp_manifest = cp_dir / "manifest.jsonl"
+    cp_v3_manifest = cp_dir / "manifest_v3.jsonl"
+    cp_kept: List[Dict[str, Any]] = []
+    cp_dropped = 0
+    if cp_manifest.is_file():
+        for line in cp_manifest.read_text(encoding="utf-8").splitlines():
+            if not line.strip():
+                continue
+            row = json.loads(line)
+            v3 = _pre_engraved_v3_row(row, "commercial_plates_and_pdfs")
+            if v3 is None:
+                cp_dropped += 1
+                continue
+            cp_kept.append(v3)
+        with open(cp_v3_manifest, "w", encoding="utf-8") as fout:
+            for r in cp_kept:
+                fout.write(json.dumps(r, ensure_ascii=False) + "\n")
+        # Also update summary.json from actual kept rows & on-disk pages
+        pages_dir = cp_dir / "pages"
+        disk_bytes = sum(f.stat().st_size for f in pages_dir.rglob("*") if f.is_file()) if pages_dir.is_dir() else 0
+        comp_counts = collections.Counter(str(r.get("composer") or "Anonymous") for r in cp_kept)
+        summary_obj = {
+            "total_pages": len(cp_kept),
+            "unique_works": len({str(r.get("work_id") or r["image"]) for r in cp_kept}),
+            "by_engraver_family": dict(collections.Counter(str(r.get("engraver_family") or "unknown") for r in cp_kept)),
+            "by_license": dict(collections.Counter(r["license"] for r in cp_kept)),
+            "by_archive": dict(collections.Counter(str(r.get("archive") or "unknown") for r in cp_kept)),
+            "by_era_bucket": dict(collections.Counter(r["era"] for r in cp_kept)),
+            "top_composers": comp_counts.most_common(8),
+            "disk_mb": round(disk_bytes / (1024 * 1024), 2),
+        }
+        (cp_dir / "summary.json").write_text(
+            json.dumps(summary_obj, indent=2, ensure_ascii=False) + "\n", encoding="utf-8"
+        )
+
+    # 3. Drop CC-BY-3.0 rows from labelled_engravers/manifest.jsonl + write manifest_v3.jsonl
+    le_manifest = le_dir / "manifest.jsonl"
+    le_v3_manifest = le_dir / "manifest_v3.jsonl"
+    le_kept: List[Dict[str, Any]] = []
+    le_dropped_by_lic: Dict[str, int] = collections.Counter()
+    if le_manifest.is_file():
+        for line in le_manifest.read_text(encoding="utf-8").splitlines():
+            if not line.strip():
+                continue
+            row = json.loads(line)
+            v3 = _pre_engraved_v3_row(row, "labelled_engravers")
+            if v3 is None:
+                le_dropped_by_lic[str(row.get("license") or "unknown")] += 1
+                continue
+            le_kept.append(v3)
+        with open(le_manifest, "w", encoding="utf-8") as fout:
+            for r in le_kept:
+                fout.write(json.dumps(r, ensure_ascii=False) + "\n")
+        with open(le_v3_manifest, "w", encoding="utf-8") as fout:
+            for r in le_kept:
+                fout.write(json.dumps(r, ensure_ascii=False) + "\n")
+
+    return {
+        "deleted_doremi_imgs": deleted_doremi_imgs,
+        "deleted_ingest_script": deleted_ingest_script,
+        "commercial_plates_kept": len(cp_kept),
+        "commercial_plates_dropped": cp_dropped,
+        "commercial_plates_v3_manifest": str(cp_v3_manifest),
+        "labelled_engravers_kept": len(le_kept),
+        "labelled_engravers_dropped_by_license": dict(le_dropped_by_lic),
+        "labelled_engravers_v3_manifest": str(le_v3_manifest),
+        "elapsed_sec": round(time.time() - t0, 2),
+    }
+
+
 def main() -> int:
-    ap = argparse.ArgumentParser(description="Gap-T6: Clean strips, era backfill, and repertoire tails curation.")
-    ap.add_argument("--only", choices=["all", "strips", "era", "repertoire"], default="all")
+    ap = argparse.ArgumentParser(description="Gap-T6: Clean strips, era backfill, repertoire tails, and pre_engraved hygiene.")
+    ap.add_argument("--only", choices=["all", "strips", "era", "repertoire", "pre_engraved"], default="all")
     ap.add_argument("--workers", type=int, default=12)
     args = ap.parse_args()
 
     summary: Dict[str, Any] = {}
     if args.only in ("all", "strips"):
-        print("[1/3] Building commercial-clean strips at D:\\tmp\\real-hw-strips-clean-v2\\ ...", flush=True)
+        print("[1/4] Building commercial-clean strips at D:\\tmp\\real-hw-strips-clean-v2\\ ...", flush=True)
         summary["strips"] = build_clean_strips()
         print(json.dumps(summary["strips"], indent=2), flush=True)
 
     if args.only in ("all", "era"):
-        print("[2/3] Backfilling era metadata -> D:\\tmp\\hw_scale_100x\\era_backfill_report.json ...", flush=True)
+        print("[2/4] Backfilling era metadata -> D:\\tmp\\hw_scale_100x\\era_backfill_report.json ...", flush=True)
         summary["era"] = backfill_era_metadata()
         print(
             json.dumps(
@@ -1378,7 +1688,7 @@ def main() -> int:
         )
 
     if args.only in ("all", "repertoire"):
-        print("[3/3] Curating missing repertoire tails -> D:\\tmp\\hw_scale_100x\\repertoire_tails\\manifest.jsonl ...", flush=True)
+        print("[3/4] Curating missing repertoire tails -> D:\\tmp\\hw_scale_100x\\repertoire_tails\\manifest.jsonl ...", flush=True)
         summary["repertoire"] = curate_repertoire_tails(max_workers=args.workers)
         print(
             json.dumps(
@@ -1387,6 +1697,11 @@ def main() -> int:
             ),
             flush=True,
         )
+
+    if args.only in ("all", "pre_engraved"):
+        print("[4/4] Cleaning pre_engraved (DoReMi purge, CC-BY-3.0 drop, v3 sidecars) ...", flush=True)
+        summary["pre_engraved"] = cleanup_pre_engraved()
+        print(json.dumps(summary["pre_engraved"], indent=2), flush=True)
 
     return 0
 

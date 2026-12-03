@@ -38,9 +38,10 @@ import pathlib
 os.environ["CUDA_VISIBLE_DEVICES"] = ""
 os.environ.setdefault("OMP_NUM_THREADS", "1")
 os.environ.setdefault("PYTHONDONTWRITEBYTECODE", "1")
-os.environ.setdefault("TEMP", r"D:\tmp\rerender_full\tmp")
-os.environ.setdefault("TMP", r"D:\tmp\rerender_full\tmp")
-os.environ.setdefault("TMPDIR", r"D:\tmp\rerender_full\tmp")
+os.environ["TEMP"] = r"D:\tmp\rerender_full\tmp"
+os.environ["TMP"] = r"D:\tmp\rerender_full\tmp"
+os.environ["TMPDIR"] = r"D:\tmp\rerender_full\tmp"
+os.makedirs(r"D:\tmp\rerender_full\tmp", exist_ok=True)
 os.environ.setdefault("HF_HOME", r"D:\tmp\rerender_full\cache\hf_home")
 os.environ.setdefault("MPLCONFIGDIR", r"D:\tmp\rerender_full\cache\mpl")
 
@@ -159,8 +160,11 @@ STRICT_ALLOWED_ARCHIVES: Set[str] = {
     "archive_bsb_sbb",
     "archive_bsb_sbb:sbb",
     "archive_bsb_sbb:bsb",
+    "sbb",
+    "bsb",
     "archive_onb_loc_bach",
     "archive_onb_loc_bach:d-leb",
+    "d-leb",
     "archive_intl_pdm",
     "archive_modern_20c21c",
     "archives_pd:polona_pl",
@@ -179,6 +183,9 @@ STRICT_ALLOWED_ARCHIVES: Set[str] = {
     "rism_iiif:d-b",
     "rism_iiif:d-dl",
     "rism_iiif:d-mbs",
+    "d-b",
+    "d-dl",
+    "d-mbs",
     "rism_hw_unlabeled",
     "real_hw_expanded",
     "real_hw_expanded:slub-dresden",
@@ -193,6 +200,9 @@ STRICT_ALLOWED_ARCHIVES: Set[str] = {
 STRICT_BLOCKED_ARCHIVE_SUBSTRINGS: Tuple[str, ...] = (
     "gallica",
     "bnf",
+    "btv1b",
+    "deb_",
+    "doremi",
     "cvc-muscima",
     "muscima",
     "openewld",
@@ -206,6 +216,8 @@ STRICT_BLOCKED_LICENSES: Tuple[re.Pattern[str], ...] = (
     re.compile(r"\bnon[- ]?commercial\b", re.I),
     re.compile(r"\bno[- ]?derivatives\b|\bcc[- ]by[- ]nd\b", re.I),
     re.compile(r"\bin copyright\b|\binc\b", re.I),
+    re.compile(r"\ball rights reserved\b", re.I),
+    re.compile(r"\bcc[- ]by[- ]?3\.0\b", re.I),
 )
 
 PRIORITY_TIER_ORDER: Dict[str, int] = {
@@ -297,21 +309,36 @@ def get_mscz_rs_commit() -> str:
 # ---------------------------------------------------------------------------
 
 
+def _strip_xml_namespaces(root: ET.Element) -> ET.Element:
+    """Strip `{namespace}` prefixes from all tags in an ElementTree in-place."""
+    for el in root.iter():
+        if isinstance(el.tag, str) and "}" in el.tag:
+            el.tag = el.tag.rsplit("}", 1)[1]
+    return root
+
+
 def extract_melodic_ngrams(
     xml_bytes_or_root: bytes | ET.Element,
 ) -> Tuple[Set[Tuple[Tuple[int, int], ...]], Set[Tuple[Tuple[int, int], ...]]]:
-    """Extract canonical signed pitch-interval + quantized rhythm n-grams from MusicXML."""
+    """Extract canonical signed pitch-interval + quantized rhythm n-grams from MusicXML.
+
+    Strips XML namespaces and tracks per-`(part, staff, voice)` onset streams
+    across `<backup>` / `<forward>` so multi-staff / multi-voice measures are
+    never interleaved.
+    """
     root = (
         ET.fromstring(xml_bytes_or_root)
         if isinstance(xml_bytes_or_root, (bytes, bytearray))
         else xml_bytes_or_root
     )
+    _strip_xml_namespaces(root)
     ng12: Set[Tuple[Tuple[int, int], ...]] = set()
     ng10: Set[Tuple[Tuple[int, int], ...]] = set()
 
-    for part in root.findall("part"):
+    for p_idx, part in enumerate(root.findall("part")):
         divisions = 1
-        stream: List[Tuple[int, int]] = []  # (midi, dur_bucket)
+        # Per-(staff, voice) chronological streams across the part
+        sv_streams: Dict[Tuple[str, str], List[Tuple[int, int]]] = collections.defaultdict(list)
         for meas in part.findall("measure"):
             div_el = meas.find("./attributes/divisions")
             if div_el is not None and div_el.text:
@@ -319,60 +346,95 @@ def extract_melodic_ngrams(
                     divisions = max(1, int(float(div_el.text.strip())))
                 except ValueError:
                     pass
-            for note in meas.findall("note"):
-                if note.find("grace") is not None or note.find("rest") is not None:
-                    continue
-                if note.find("chord") is not None:
-                    continue
-                pitch = note.find("pitch")
-                if pitch is None:
-                    continue
-                step_el = pitch.find("step")
-                oct_el = pitch.find("octave")
-                if step_el is None or oct_el is None or not step_el.text or not oct_el.text:
-                    continue
-                step = step_el.text.strip().upper()
-                if step not in STEP_TO_SEMITONE:
-                    continue
-                try:
-                    octv = int(oct_el.text.strip())
-                except ValueError:
-                    continue
-                alter_el = pitch.find("alter")
-                alter = 0
-                if alter_el is not None and alter_el.text:
+            cursor = 0
+            last_onset = 0
+            by_sv_meas: Dict[Tuple[str, str], Dict[int, Tuple[int, int]]] = collections.defaultdict(dict)
+            for child in meas:
+                tag = child.tag
+                if tag == "backup":
+                    d_el = child.find("duration")
+                    if d_el is not None and d_el.text:
+                        try:
+                            cursor = max(0, cursor - int(round(float(d_el.text.strip()))))
+                        except ValueError:
+                            pass
+                elif tag == "forward":
+                    d_el = child.find("duration")
+                    if d_el is not None and d_el.text:
+                        try:
+                            cursor += int(round(float(d_el.text.strip())))
+                        except ValueError:
+                            pass
+                elif tag == "note":
+                    if child.find("grace") is not None:
+                        continue
+                    is_chord = child.find("chord") is not None
+                    onset = last_onset if is_chord else cursor
+                    dur_ticks = 0
+                    dur_el = child.find("duration")
+                    if dur_el is not None and dur_el.text:
+                        try:
+                            dur_ticks = int(round(float(dur_el.text.strip())))
+                        except ValueError:
+                            dur_ticks = 0
+                    if not is_chord:
+                        last_onset = cursor
+                        cursor += dur_ticks
+                    if child.find("rest") is not None:
+                        continue
+                    pitch = child.find("pitch")
+                    if pitch is None:
+                        continue
+                    step_el = pitch.find("step")
+                    oct_el = pitch.find("octave")
+                    if step_el is None or oct_el is None or not step_el.text or not oct_el.text:
+                        continue
+                    step = step_el.text.strip().upper()
+                    if step not in STEP_TO_SEMITONE:
+                        continue
                     try:
-                        alter = int(round(float(alter_el.text.strip())))
+                        octv = int(oct_el.text.strip())
                     except ValueError:
-                        alter = 0
-                midi = (octv + 1) * 12 + STEP_TO_SEMITONE[step] + alter
-                dur_el = note.find("duration")
-                quarters = 1.0
-                if dur_el is not None and dur_el.text:
-                    try:
-                        quarters = float(dur_el.text.strip()) / float(divisions)
-                    except ValueError:
-                        quarters = 1.0
-                stream.append((midi, _quantize_quarters(quarters)))
+                        continue
+                    alter_el = pitch.find("alter")
+                    alter = 0
+                    if alter_el is not None and alter_el.text:
+                        try:
+                            alter = int(round(float(alter_el.text.strip())))
+                        except ValueError:
+                            alter = 0
+                    midi = (octv + 1) * 12 + STEP_TO_SEMITONE[step] + alter
+                    quarters = (dur_ticks / float(divisions)) if dur_ticks > 0 else 1.0
+                    dur_b = _quantize_quarters(quarters)
+                    staff = (child.findtext("staff") or "1").strip()
+                    voice = (child.findtext("voice") or "1").strip()
+                    prev = by_sv_meas[(staff, voice)].get(onset)
+                    if prev is None or midi > prev[0]:
+                        by_sv_meas[(staff, voice)][onset] = (midi, dur_b)
 
-        if len(stream) < 11:
-            continue
-        pairs: List[Tuple[int, int]] = []
-        for i in range(1, len(stream)):
-            diff = max(-24, min(24, stream[i][0] - stream[i - 1][0]))
-            pairs.append((diff, stream[i][1]))
-        for n, target in ((12, ng12), (10, ng10)):
-            if len(pairs) < n:
+            for sv_key, onset_map in by_sv_meas.items():
+                for t in sorted(onset_map):
+                    sv_streams[sv_key].append(onset_map[t])
+
+        for stream in sv_streams.values():
+            if len(stream) < 11:
                 continue
-            for i in range(0, len(pairs) - n + 1):
-                win = tuple(pairs[i : i + n])
-                ivs = [p[0] for p in win]
-                if len(set(ivs)) < 4:
+            pairs: List[Tuple[int, int]] = []
+            for i in range(1, len(stream)):
+                diff = max(-24, min(24, stream[i][0] - stream[i - 1][0]))
+                pairs.append((diff, stream[i][1]))
+            for n, target in ((12, ng12), (10, ng10)):
+                if len(pairs) < n:
                     continue
-                # Reject purely monotonic scales/arpeggios
-                if all(x >= 0 for x in ivs) or all(x <= 0 for x in ivs):
-                    continue
-                target.add(win)
+                for i in range(0, len(pairs) - n + 1):
+                    win = tuple(pairs[i : i + n])
+                    ivs = [p[0] for p in win]
+                    if len(set(ivs)) < 4:
+                        continue
+                    # Reject purely monotonic scales/arpeggios
+                    if all(x >= 0 for x in ivs) or all(x <= 0 for x in ivs):
+                        continue
+                    target.add(win)
 
     return ng12, ng10
 
@@ -502,14 +564,16 @@ def is_commercial_clean(
     license_str: str,
     digital_license: str = "",
     image_path: str = "",
+    score_path: str = "",
 ) -> bool:
     arch = (archive or "").strip().lower()
     # Normalize prefixed archive_source like "hw_gold_v2:slub-dresden"
     if ":" in arch:
         arch = arch.split(":", 1)[1].strip()
     img_low = (image_path or "").lower()
+    score_low = (score_path or "").lower()
     for blk in STRICT_BLOCKED_ARCHIVE_SUBSTRINGS:
-        if blk in arch or blk in img_low:
+        if blk in arch or blk in img_low or blk in score_low:
             return False
     if arch not in STRICT_ALLOWED_ARCHIVES:
         return False
@@ -1057,13 +1121,22 @@ def extract_mxl_measures(
     xml_bytes: bytes,
 ) -> Tuple[List[MeasureSignature], Dict[str, Any]]:
     """Parse MusicXML into 1-based XML ordinal `MeasureSignature`s."""
-    root = ET.fromstring(xml_bytes)
+    root = _strip_xml_namespaces(ET.fromstring(xml_bytes))
     parts = root.findall("part")
     if not parts:
-        return [], {"n_parts": 0, "n_staves": 0, "n_measures": 0, "work_title": ""}
+        return [], {
+            "n_parts": 0,
+            "n_staves": 0,
+            "n_measures": 0,
+            "part_measure_counts": [],
+            "part_measure_mismatch": False,
+            "work_title": "",
+        }
 
-    n_measures = max(len(p.findall("measure")) for p in parts)
     part_measures: List[List[ET.Element]] = [p.findall("measure") for p in parts]
+    part_measure_counts = [len(pm) for pm in part_measures]
+    part_measure_mismatch = len(set(part_measure_counts)) > 1
+    n_measures = max(part_measure_counts) if part_measure_counts else 0
     part_divisions: List[int] = [1] * len(parts)
     n_staves = 0
     for p in parts:
@@ -1202,13 +1275,20 @@ def extract_mxl_measures(
         "n_parts": len(parts),
         "n_staves": n_staves,
         "n_measures": n_measures,
+        "part_measure_counts": part_measure_counts,
+        "part_measure_mismatch": part_measure_mismatch,
         "work_title": work_title,
     }
     return sigs, meta
 
 
 def parse_bekern_system_signature(bekern_text: str, sys_idx: int = 0) -> SystemSignature:
-    """Parse a predicted `v2a` bekern system string into a `SystemSignature`."""
+    """Parse a predicted `v2a` bekern system string into a `SystemSignature`.
+
+    Tracks `<staff>` separators within each measure so multi-staff `voice-1`
+    streams are keyed by `(cur_staff, cur_voice)` (`f"s{cur_staff}_{cur_voice}"`)
+    instead of interleaving all staves into a single voice stream.
+    """
     toks = bekern_text.strip().split()
     n_staves_hdr = 0
     for t in toks:
@@ -1218,7 +1298,9 @@ def parse_bekern_system_signature(bekern_text: str, sys_idx: int = 0) -> SystemS
             n_staves_hdr += 1
     n_staves = max(1, n_staves_hdr)
     n_measures = 0
+    cur_staff = 0
     cur_voice = "voice-1"
+    in_body = False
     voice_pitches: Dict[str, List[int]] = collections.defaultdict(list)
     voice_rhythms: Dict[str, List[int]] = collections.defaultdict(list)
     rhythm_hist: Dict[int, int] = {}
@@ -1230,26 +1312,39 @@ def parse_bekern_system_signature(bekern_text: str, sys_idx: int = 0) -> SystemS
     while i < n:
         tok = toks[i]
         if tok in BAR_TOKENS:
+            in_body = True
             if has_events_since_bar:
                 n_measures += 1
                 has_events_since_bar = False
+            cur_staff = 0
+            cur_voice = "voice-1"
+            i += 1
+            continue
+        if tok == "<staff>":
+            if in_body:
+                cur_staff += 1
+                cur_voice = "voice-1"
             i += 1
             continue
         if tok.startswith("voice-"):
+            in_body = True
             cur_voice = tok
             i += 1
             continue
         if tok == "bar-rest":
+            in_body = True
             has_events_since_bar = True
             i += 1
             continue
         if tok == "rest":
+            in_body = True
             has_events_since_bar = True
             i += 2  # skip duration
             continue
 
         is_chord = False
         if tok == "chord":
+            in_body = True
             is_chord = True
             i += 1
             if i >= n:
@@ -1260,6 +1355,7 @@ def parse_bekern_system_signature(bekern_text: str, sys_idx: int = 0) -> SystemS
             step = toks[i + 1]
             oct_tok = toks[i + 2]
             if step in STEP_TO_SEMITONE and oct_tok.isdigit():
+                in_body = True
                 quarters = DUR_NAME_TO_QUARTERS[tok]
                 octv = int(oct_tok)
                 alter = 0
@@ -1282,13 +1378,14 @@ def parse_bekern_system_signature(bekern_text: str, sys_idx: int = 0) -> SystemS
                 rhythm_hist[dur_b] = rhythm_hist.get(dur_b, 0) + 1
                 total_notes += 1
                 has_events_since_bar = True
-                if is_chord and voice_pitches[cur_voice]:
+                sv_key = f"s{cur_staff}_{cur_voice}"
+                if is_chord and voice_pitches[sv_key]:
                     # Keep highest pitch at chord onset
-                    if midi > voice_pitches[cur_voice][-1]:
-                        voice_pitches[cur_voice][-1] = midi
+                    if midi > voice_pitches[sv_key][-1]:
+                        voice_pitches[sv_key][-1] = midi
                 else:
-                    voice_pitches[cur_voice].append(midi)
-                    voice_rhythms[cur_voice].append(dur_b)
+                    voice_pitches[sv_key].append(midi)
+                    voice_rhythms[sv_key].append(dur_b)
                 i = j
                 continue
         i += 1
@@ -1307,8 +1404,8 @@ def parse_bekern_system_signature(bekern_text: str, sys_idx: int = 0) -> SystemS
         for k, v in _intervals_to_bigrams(ivs).items():
             interval_bigrams[k] = interval_bigrams.get(k, 0) + v
 
-    # Primary melodic voice: voice-1 if non-empty, else longest voice
-    mel_vk = "voice-1" if voice_streams.get("voice-1", ((), ()))[0] else ""
+    # Primary melodic voice: staff 0 voice-1 ("s0_voice-1") if non-empty, else longest voice
+    mel_vk = "s0_voice-1" if voice_streams.get("s0_voice-1", ((), ()))[0] else ""
     if not mel_vk and voice_streams:
         mel_vk = max(voice_streams.keys(), key=lambda k: len(voice_streams[k][0]))
     mel_p, mel_r = voice_streams.get(mel_vk, ((), ()))
@@ -1943,6 +2040,11 @@ def run_pipeline(
             sha = hashlib.sha256(xml_bytes).hexdigest()
             fp_hit = blocklist.check_xml_fingerprint(xml_bytes)
             measures, meta = extract_mxl_measures(xml_bytes)
+            if meta.get("part_measure_mismatch"):
+                mxl_cache[key] = {
+                    "error": f"part_measure_mismatch:{meta.get('part_measure_counts')}",
+                }
+                return mxl_cache[key]
             xml_out = xml_cache_dir / f"{sp.stem}_{sha[:12]}.musicxml"
             if not xml_out.is_file():
                 tmp_x = xml_out.with_suffix(".tmp")
@@ -1989,7 +2091,12 @@ def run_pipeline(
         }
 
         # Gate 1: Commercial-clean archive & license
-        if not is_commercial_clean(archive, license_str):
+        if not is_commercial_clean(
+            archive,
+            license_str,
+            digital_license=prow.get("digital_license", ""),
+            image_path=str(img_path),
+        ):
             diag["reject_reason"] = f"non_commercial_or_blocked_archive:{archive}"
             reject_hist["non_commercial_or_blocked_archive"] += 1
             diagnostics.append(diag)
@@ -2043,7 +2150,17 @@ def run_pipeline(
         staff_mismatch_any = False
 
         for c in cands:
-            mxl_info = _get_mxl(c["score_path"])
+            c_dig_lic = str(c.get("digital_license") or prow.get("digital_license") or "")
+            c_score_path = str(c.get("score_path") or "")
+            if not is_commercial_clean(
+                archive,
+                license_str,
+                digital_license=c_dig_lic,
+                image_path=str(img_path),
+                score_path=c_score_path,
+            ):
+                continue
+            mxl_info = _get_mxl(c_score_path)
             if mxl_info.get("error"):
                 continue
             if mxl_info.get("fp_hit"):
@@ -2457,6 +2574,11 @@ def run_ranked_pipeline(
             sha = hashlib.sha256(xml_bytes).hexdigest()
             fp_hit = blocklist.check_xml_fingerprint(xml_bytes)
             measures, meta = extract_mxl_measures(xml_bytes)
+            if meta.get("part_measure_mismatch"):
+                mxl_cache[key] = {
+                    "error": f"part_measure_mismatch:{meta.get('part_measure_counts')}",
+                }
+                return mxl_cache[key]
             xml_out = xml_cache_dir / f"{sp.stem}_{sha[:12]}.musicxml"
             if not xml_out.is_file():
                 tmp_x = xml_out.with_suffix(".tmp")
@@ -2560,7 +2682,19 @@ def run_ranked_pipeline(
         staff_mismatch_any = False
 
         for c in xml_cands:
-            mxl_info = _get_mxl(c["score_path"])
+            c_arch = str(c.get("archive_source") or archive)
+            c_lic = str(c.get("manuscript_license") or license_str)
+            c_dig_lic = str(c.get("digital_license") or "")
+            c_score_path = str(c.get("score_path") or "")
+            if not is_commercial_clean(
+                c_arch,
+                c_lic,
+                digital_license=c_dig_lic,
+                image_path=str(img_path),
+                score_path=c_score_path,
+            ):
+                continue
+            mxl_info = _get_mxl(c_score_path)
             if mxl_info.get("error"):
                 continue
             if mxl_info.get("fp_hit"):
@@ -2736,7 +2870,7 @@ def run_ranked_pipeline(
             "rism_id": best_cand.get("rism_id", ""),
             "archive": archive,
             "license": license_str,
-            "digital_license": digital_lic,
+            "digital_license": str(best_cand.get("digital_license") or ""),
             "pseudo_manifest_source": prow.get("_pseudo_manifest_source", ""),
             "mscz_rs_commit": mscz_commit,
         }
