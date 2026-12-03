@@ -2334,7 +2334,7 @@ def load_v2_model(
 
     if ckpt_path is not None:
         ck = torch.load(str(ckpt_path), map_location="cpu", weights_only=False)
-        cfg_dict = ck.get("config", {}) if isinstance(ck, dict) else {}
+        cfg_dict = (ck.get("config") or ck.get("cfg") or {}) if isinstance(ck, dict) else {}
         valid_fields = {f.name for f in fields(uni_omr_v2.UniOMRv2Config)}
         filtered: Dict[str, Any] = {}
         for k, v in cfg_dict.items():
