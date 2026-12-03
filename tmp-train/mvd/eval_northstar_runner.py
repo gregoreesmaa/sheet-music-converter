@@ -29,12 +29,14 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import dataclasses
 import json
 import os
 import pathlib
 import sys
 import xml.etree.ElementTree as ET
 import zipfile
+from collections import defaultdict
 from typing import Any, Mapping, Sequence
 
 DEFAULT_NORTHSTAR_ROOT = pathlib.Path(r"C:\Users\grego\projects\omr-northstar")
@@ -103,6 +105,83 @@ def _atomic_write_json(path: pathlib.Path, payload: Mapping[str, Any]) -> None:
     tmp = path.with_suffix(path.suffix + ".tmp")
     tmp.write_text(json.dumps(payload, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
     os.replace(tmp, path)
+
+
+CANONICAL_ERAS: tuple[str, ...] = ("<=18c", "19c", "20c_21c")
+
+
+def _summarize_slice_rows(rows: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
+    n = len(rows)
+    return {
+        "count": n,
+        "mean_q": round(sum(float(r["q_score"]) for r in rows) / n, 4),
+        "mean_s_note": round(sum(float(r["s_note"]) for r in rows) / n, 4),
+        "mean_s_struct": round(sum(float(r["s_struct"]) for r in rows) / n, 4),
+        "mean_s_expr": round(sum(float(r["s_expr"]) for r in rows) / n, 4),
+        "cfr": round(sum(1 for r in rows if r.get("catastrophic_failure")) / n, 4),
+    }
+
+
+def compute_metadata_slices(per_page_rows: Sequence[Mapping[str, Any]]) -> dict[str, dict[str, dict[str, Any]]]:
+    """Compute automated era (<=18c/19c/20c_21c) and capture_artifacts slice summaries.
+
+    Negative-control pages are excluded, matching the music-page scoring scope.
+    """
+    by_era_rows: dict[str, list[Mapping[str, Any]]] = defaultdict(list)
+    by_artifact_rows: dict[str, list[Mapping[str, Any]]] = defaultdict(list)
+
+    for row in per_page_rows:
+        if row.get("is_negative_control"):
+            continue
+        era = row.get("era")
+        if isinstance(era, str) and era.strip():
+            by_era_rows[era.strip()].append(row)
+        artifacts = row.get("capture_artifacts")
+        if isinstance(artifacts, Sequence) and not isinstance(artifacts, (str, bytes)):
+            seen: set[str] = set()
+            for tag in artifacts:
+                if isinstance(tag, str) and tag.strip():
+                    clean_tag = tag.strip()
+                    if clean_tag not in seen:
+                        seen.add(clean_tag)
+                        by_artifact_rows[clean_tag].append(row)
+
+    ordered_eras = [e for e in CANONICAL_ERAS if e in by_era_rows] + sorted(
+        e for e in by_era_rows if e not in CANONICAL_ERAS
+    )
+    return {
+        "by_era": {e: _summarize_slice_rows(by_era_rows[e]) for e in ordered_eras},
+        "by_capture_artifact": {
+            tag: _summarize_slice_rows(by_artifact_rows[tag])
+            for tag in sorted(by_artifact_rows)
+        },
+    }
+
+
+def format_metadata_slices(slices: Mapping[str, Mapping[str, Mapping[str, Any]]]) -> str:
+    """Format era and capture_artifacts slice summaries as a concise text table."""
+    lines: list[str] = []
+    by_era = slices.get("by_era") or {}
+    if by_era:
+        lines.append("Era Slices:")
+        for era, stats in by_era.items():
+            lines.append(
+                f"  {era:<8s} (n={stats['count']:>3d}): "
+                f"Q={stats['mean_q']:6.2f}  Note={stats['mean_s_note']:.3f}  "
+                f"Struct={stats['mean_s_struct']:.3f}  Expr={stats['mean_s_expr']:.3f}  "
+                f"CFR={stats['cfr'] * 100:4.1f}%"
+            )
+    by_art = slices.get("by_capture_artifact") or {}
+    if by_art:
+        lines.append("Capture Artifact Slices:")
+        for tag, stats in by_art.items():
+            lines.append(
+                f"  {tag:<18s} (n={stats['count']:>3d}): "
+                f"Q={stats['mean_q']:6.2f}  Note={stats['mean_s_note']:.3f}  "
+                f"Struct={stats['mean_s_struct']:.3f}  Expr={stats['mean_s_expr']:.3f}  "
+                f"CFR={stats['cfr'] * 100:4.1f}%"
+            )
+    return "\n".join(lines)
 
 
 def backfill_legacy_manifest_metadata(manifest: dict[str, Any]) -> int:
@@ -180,6 +259,15 @@ def evaluate_manifest(
         neg_type = str(rec.get("negative_control_type", "non_music"))
         prov = rec.get("provenance") if isinstance(rec.get("provenance"), Mapping) else {}
         engraver = prov.get("engraver_or_publisher") or rec.get("engraver")
+        source_type = prov.get("source_type") or rec.get("source_type")
+        visual_severity = rec.get("visual_severity")
+        era = str(rec["era"]).strip() if isinstance(rec.get("era"), str) and rec["era"].strip() else None
+        raw_ca = rec.get("capture_artifacts")
+        capture_artifacts = (
+            [str(x).strip() for x in raw_ca if isinstance(x, str) and x.strip()]
+            if isinstance(raw_ca, Sequence) and not isinstance(raw_ca, (str, bytes))
+            else []
+        )
 
         gt_path = pathlib.Path(rec["gt_musicxml"])
         gt_xml = read_musicxml_file(gt_path)
@@ -219,6 +307,12 @@ def evaluate_manifest(
             engraver=str(engraver) if engraver else None,
             latency_s=lat,
         )
+        if hasattr(pm, "source_type") and hasattr(pm, "visual_severity"):
+            pm = dataclasses.replace(
+                pm,
+                source_type=str(source_type) if source_type else None,
+                visual_severity=str(visual_severity) if visual_severity else None,
+            )
         page_metrics_list.append(pm)
         pq = scoring.compute_page_quality(pm)
 
@@ -230,6 +324,10 @@ def evaluate_manifest(
             "work_id": wid,
             "domain": dom,
             "tier": tier,
+            "era": era,
+            "capture_artifacts": capture_artifacts,
+            "visual_severity": str(visual_severity) if visual_severity else None,
+            "source_type": str(source_type) if source_type else None,
             "is_negative_control": is_neg,
             "pred_source": pred_source,
             "parseable": pm.parseable,
@@ -321,6 +419,10 @@ def evaluate_manifest(
         bootstrap_seed=bootstrap_seed,
     )
 
+    metadata_slices = compute_metadata_slices(per_page_rows)
+    if metadata_slices["by_era"] or metadata_slices["by_capture_artifact"]:
+        report["layer4_forensic_pack"]["metadata_slices"] = metadata_slices
+
     if strict_validate:
         r_errs = validate.validate_report(report)
         if r_errs:
@@ -364,9 +466,35 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     _atomic_write_json(args.out, report)
     if args.per_page_out is not None:
-        _atomic_write_json(args.per_page_out, {"system_name": args.system_name, "pages": per_page_rows})
+        per_page_payload: dict[str, Any] = {
+            "system_name": args.system_name,
+            "pages": per_page_rows,
+        }
+        slices = compute_metadata_slices(per_page_rows)
+        if slices["by_era"] or slices["by_capture_artifact"]:
+            per_page_payload["metadata_slices"] = slices
+        _atomic_write_json(args.per_page_out, per_page_payload)
 
     print(scorecard)
+    axes = report.get("layer1_headline", {}).get("axes_macro", {})
+    if axes.get("s_expr_music") is not None or axes.get("s_expr_text") is not None:
+        print(
+            f"\nExpressive Split: s_expr={axes.get('s_expr')} "
+            f"(s_expr_music={axes.get('s_expr_music')}, s_expr_text={axes.get('s_expr_text')})"
+        )
+    p_deltas = report.get("layer2_matrix_and_deltas", {}).get("paired_deltas", {})
+    if p_deltas.get("delta_hwm_photo") is not None:
+        print(f"HWM Photo Delta: delta_hwm_photo={p_deltas['delta_hwm_photo']:+.2f}")
+    cfr_reason = report.get("layer4_forensic_pack", {}).get("cfr_by_reason", {})
+    nonzero_cfr = {k: v for k, v in cfr_reason.items() if v}
+    if nonzero_cfr:
+        cfr_str = ", ".join(f"{k}={v * 100:.1f}%" for k, v in nonzero_cfr.items())
+        print(f"CFR by Reason: {cfr_str}")
+    slices_text = format_metadata_slices(
+        report.get("layer4_forensic_pack", {}).get("metadata_slices", {})
+    )
+    if slices_text:
+        print(f"\n{slices_text}")
     neg_info = report.get("layer2_matrix_and_deltas", {}).get("adversarial_scorecard", {}).get("negative_control")
     if neg_info:
         print(
