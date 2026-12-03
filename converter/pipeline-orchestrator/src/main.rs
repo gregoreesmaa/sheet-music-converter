@@ -318,8 +318,8 @@ fn load_config(path: &Path, seed_override: Option<u64>) -> Result<Config, String
         return Err("[layout].systems_per_page must be in 1..=32".to_string());
     }
     let page_width = get_i64(&m, "layout", "page_width")?.unwrap_or(2480);
-    if page_width <= 0 {
-        return Err("[layout].page_width must be > 0".to_string());
+    if page_width < 32 {
+        return Err("[layout].page_width must be >= 32".to_string());
     }
     let page_height = get_i64(&m, "layout", "page_height")?.unwrap_or(3508);
     if page_height <= 0 {
@@ -549,13 +549,25 @@ fn recover_pages(cfg: &Config) -> Result<Vec<Page>, String> {
         .collect())
 }
 
-fn load_state(path: &Path) -> HashSet<(String, String)> {
+fn load_state(path: &Path, expected_seed: u64) -> Result<HashSet<(String, String)>, String> {
     let mut set = HashSet::new();
     let Ok(text) = fs::read_to_string(path) else {
-        return set;
+        return Ok(set);
     };
     for line in text.lines() {
-        let mut parts = line.split_whitespace();
+        let trimmed = line.trim();
+        if let Some(s) = trimmed.strip_prefix("seed=") {
+            if let Ok(found) = s.parse::<u64>() {
+                if found != expected_seed {
+                    return Err(format!(
+                        "state seed mismatch in {}: recorded seed={found}, current seed={expected_seed}",
+                        path.display()
+                    ));
+                }
+            }
+            continue;
+        }
+        let mut parts = trimmed.split_whitespace();
         match (parts.next(), parts.next(), parts.next()) {
             (Some(v), Some(stage), Some(unit)) if v == STATE_VERSION => {
                 set.insert((stage.to_string(), unit.to_string()));
@@ -563,7 +575,11 @@ fn load_state(path: &Path) -> HashSet<(String, String)> {
             _ => {}
         }
     }
-    set
+    Ok(set)
+}
+
+fn init_fresh_state(path: &Path, seed: u64) -> Result<(), String> {
+    write_file(path, format!("seed={seed}\n").as_bytes())
 }
 
 fn append_state(path: &Path, stage: &str, unit: &str) -> Result<(), String> {
@@ -612,7 +628,7 @@ fn derive_systems(cfg: &Config, page: &Page) -> Vec<SystemBox> {
     let n = cfg.layout.systems_per_page;
     let w = cfg.layout.page_width;
     let h = cfg.layout.page_height;
-    let margin = (w / 20).max(16);
+    let margin = (w / 20).max(16).min(w.saturating_sub(1) / 2);
     let band = h / (n as u32 + 1);
     let mut systems = Vec::with_capacity(n);
     for id in 0..n {
@@ -624,7 +640,7 @@ fn derive_systems(cfg: &Config, page: &Page) -> Vec<SystemBox> {
             id,
             x: margin + rng.below((margin / 2 + 1) as u64) as u32,
             y,
-            w: w - 2 * margin,
+            w: w.saturating_sub(2 * margin).max(1),
             h: sys_h.min(h.saturating_sub(y)),
         });
     }
@@ -633,10 +649,16 @@ fn derive_systems(cfg: &Config, page: &Page) -> Vec<SystemBox> {
 
 fn write_file(path: &Path, bytes: &[u8]) -> Result<(), String> {
     if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)
-            .map_err(|e| format!("cannot create dir {}: {e}", parent.display()))?;
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent)
+                .map_err(|e| format!("cannot create dir {}: {e}", parent.display()))?;
+        }
     }
-    fs::write(path, bytes).map_err(|e| format!("cannot write {}: {e}", path.display()))
+    let mut tmp_os = path.as_os_str().to_os_string();
+    tmp_os.push(".tmp");
+    let tmp = PathBuf::from(tmp_os);
+    fs::write(&tmp, bytes).map_err(|e| format!("cannot write {}: {e}", tmp.display()))?;
+    fs::rename(&tmp, path).map_err(|e| format!("cannot rename to {}: {e}", path.display()))
 }
 
 // --- ingest: validate the page image, record its identity ------------------
@@ -975,7 +997,16 @@ fn run() -> Result<(), String> {
         return Ok(());
     }
 
-    let state = load_state(&cfg.state_file);
+    let state = if args.resume {
+        let loaded = load_state(&cfg.state_file, cfg.seed)?;
+        if !cfg.state_file.exists() {
+            init_fresh_state(&cfg.state_file, cfg.seed)?;
+        }
+        loaded
+    } else {
+        init_fresh_state(&cfg.state_file, cfg.seed)?;
+        HashSet::new()
+    };
     let mut done: usize = 0;
     let mut skipped: usize = 0;
 
@@ -1038,5 +1069,63 @@ fn main() -> ExitCode {
             eprintln!("error: {e}");
             ExitCode::FAILURE
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn state_seed_mismatch_is_rejected_and_fresh_truncates() {
+        let dir = std::env::temp_dir().join(format!("conv-orch-state-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let state_path = dir.join(".pipeline-state");
+        init_fresh_state(&state_path, 42).unwrap();
+        append_state(&state_path, "ingest", "p1").unwrap();
+        let loaded = load_state(&state_path, 42).unwrap();
+        assert!(loaded.contains(&("ingest".to_string(), "p1".to_string())));
+        assert!(load_state(&state_path, 99).is_err());
+        // Fresh run truncates previous entries and updates seed.
+        init_fresh_state(&state_path, 99).unwrap();
+        let fresh = load_state(&state_path, 99).unwrap();
+        assert!(fresh.is_empty());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn derive_systems_handles_small_page_width() {
+        let cfg = Config {
+            seed: 1,
+            out_dir: PathBuf::from("out"),
+            state_file: PathBuf::from("out/.pipeline-state"),
+            ingest: IngestCfg {
+                enabled: true,
+                input_dir: PathBuf::from("in"),
+                extensions: vec!["png".to_string()],
+            },
+            layout: LayoutCfg {
+                enabled: true,
+                systems_per_page: 2,
+                page_width: 16,
+                page_height: 100,
+            },
+            symbols: SymbolsCfg {
+                enabled: true,
+                symbols_per_system: 4,
+                min_confidence: 0.5,
+            },
+            serialize: SerializeCfg {
+                enabled: true,
+                format: "musicxml".to_string(),
+            },
+        };
+        let page = Page {
+            name: "p1".to_string(),
+            source: PathBuf::from("in/p1.png"),
+        };
+        let sys = derive_systems(&cfg, &page);
+        assert_eq!(sys.len(), 2);
+        assert!(sys.iter().all(|s| s.w >= 1));
     }
 }

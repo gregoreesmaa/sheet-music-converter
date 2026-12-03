@@ -449,6 +449,7 @@ impl State {
         use std::io::Write as _;
         let record = format!("{stage}\t{key}\n");
         let mut f = fs::OpenOptions::new()
+            .create(true)
             .append(true)
             .open(&self.path)
             .map_err(|e| format!("cannot append to {}: {e}", self.path.display()))?;
@@ -567,6 +568,9 @@ struct Note {
 /// (notes, systems, w, h); all randomness must enter via `notes`.
 fn draw_score(notes: &[Note], systems: u64, w: u32, h: u32) -> GrayImage {
     let mut img = GrayImage::from_pixel(w, h, Luma([255u8]));
+    if w < 17 || h < 17 {
+        return img;
+    }
     let put = |img: &mut GrayImage, x: i64, y: i64, v: u8| {
         if x >= 0 && y >= 0 && (x as u32) < w && (y as u32) < h {
             img.put_pixel(x as u32, y as u32, Luma([v]));
@@ -1242,6 +1246,27 @@ mod tests {
         let path = dir.join("bad.toml");
         std::fs::write(&path, text).unwrap();
         assert!(load_config(&path, None).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn draw_score_small_dims_and_mark_done_creates_file() {
+        let notes = vec![Note {
+            pitch: 60,
+            dur: 4,
+            x: 5,
+            y: 5,
+        }];
+        let img = draw_score(&notes, 2, 12, 12);
+        assert_eq!((img.width(), img.height()), (12, 12));
+
+        let dir = std::env::temp_dir().join(format!("dg-orch-mark-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let state_path = dir.join(".pipeline-state");
+        let mut st = State::load(&state_path);
+        st.mark_done("render", "r0000").unwrap();
+        assert!(st.contains("render", "r0000"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

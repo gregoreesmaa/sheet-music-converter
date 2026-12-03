@@ -5,7 +5,7 @@
 
 use std::collections::BTreeMap;
 use std::fs;
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 
 use clap::{Args, Parser, Subcommand};
@@ -420,11 +420,14 @@ fn valid_pairs(root: &Path) -> Result<Vec<(String, SideFile, SideFile)>, String>
 // ---------- splitting ----------
 
 fn norm_ratios(train: f64, val: f64, test: f64) -> Result<(f64, f64, f64), String> {
+    if !train.is_finite() || !val.is_finite() || !test.is_finite() {
+        return Err("ratios must be finite".into());
+    }
     if train < 0.0 || val < 0.0 || test < 0.0 {
         return Err("ratios must be >= 0".into());
     }
     let sum = train + val + test;
-    if sum <= 0.0 {
+    if !sum.is_finite() || sum <= 0.0 {
         return Err("ratios must sum to > 0".into());
     }
     Ok((train / sum, val / sum, test / sum))
@@ -475,11 +478,12 @@ fn write_splits(out: &Path, assignment: &BTreeMap<String, String>) -> Result<(),
     for name in ["train", "val", "test"] {
         let mut ids = per.remove(name).unwrap_or_default();
         ids.sort();
-        let mut f = fs::File::create(dir.join(format!("{name}.txt")))
-            .map_err(|e| format!("write {name}.txt: {e}"))?;
+        let mut buf = String::new();
         for id in ids {
-            writeln!(f, "{id}").map_err(|e| format!("write {name}.txt: {e}"))?;
+            buf.push_str(id);
+            buf.push('\n');
         }
+        write_atomic(&dir.join(format!("{name}.txt")), buf.as_bytes())?;
     }
     Ok(())
 }
@@ -531,12 +535,13 @@ fn pack(a: &PackArgs) -> Result<(), String> {
         })
         .collect();
     records.sort_by(|x, y| x.id.cmp(&y.id));
-    let mut mf = fs::File::create(a.out.join("manifest.jsonl"))
-        .map_err(|e| format!("write manifest.jsonl: {e}"))?;
+    let mut manifest_buf = String::new();
     for r in &records {
         let line = serde_json::to_string(r).map_err(|e| e.to_string())?;
-        writeln!(mf, "{line}").map_err(|e| format!("write manifest.jsonl: {e}"))?;
+        manifest_buf.push_str(&line);
+        manifest_buf.push('\n');
     }
+    write_atomic(&a.out.join("manifest.jsonl"), manifest_buf.as_bytes())?;
 
     let counts = count_splits(&assignment);
     let meta = DatasetMeta {
@@ -549,9 +554,11 @@ fn pack(a: &PackArgs) -> Result<(), String> {
         total: records.len(),
     };
     write_json(&a.out.join("dataset-meta.json"), &meta)?;
-    fs::write(a.out.join("DATASET_CARD.md"), dataset_card(&meta, &rep, a))
-        .map_err(|e| format!("write DATASET_CARD.md: {e}"))?;
-    fs::write(a.out.join("dvc.yaml"), dvc_yaml(a)).map_err(|e| format!("write dvc.yaml: {e}"))?;
+    write_atomic(
+        &a.out.join("DATASET_CARD.md"),
+        dataset_card(&meta, &rep, a).as_bytes(),
+    )?;
+    write_atomic(&a.out.join("dvc.yaml"), dvc_yaml(a).as_bytes())?;
     ensure_gitignore(&a.out)?;
 
     println!(
@@ -659,7 +666,7 @@ fn ensure_gitignore(out: &Path) -> Result<(), String> {
     if gi.exists() {
         return Ok(());
     }
-    fs::write(
+    write_atomic(
         &gi,
         concat!(
             "# dataset-pack: raw data lives in DVC, descriptors live in git.\n",
@@ -676,9 +683,9 @@ fn ensure_gitignore(out: &Path) -> Result<(), String> {
             "!DATASET_CARD.md\n",
             "!dvc.yaml\n",
             "!validation.json\n",
-        ),
-    )
-    .map_err(|e| format!("write .gitignore: {e}"))?;
+        )
+        .as_bytes(),
+    )?;
     Ok(())
 }
 
@@ -834,21 +841,23 @@ fn find_split_leaks(assignment: &BTreeMap<String, String>) -> Vec<PairProblem> {
 /// Box sidecars: `<stem>-boxes.json` anywhere under `root`, keyed by the
 /// stem minus the `-boxes` suffix (`ds0001-1-boxes.json` -> `ds0001-1`).
 fn discover_box_files(root: &Path) -> BTreeMap<String, PathBuf> {
-    let mut map = BTreeMap::new();
-    for entry in WalkDir::new(root)
+    let mut paths: Vec<PathBuf> = WalkDir::new(root)
         .follow_links(false)
         .into_iter()
         .filter_map(|e| e.ok())
         .filter(|e| e.file_type().is_file())
-    {
-        let p = entry.path();
+        .map(|e| e.into_path())
+        .collect();
+    paths.sort();
+    let mut map = BTreeMap::new();
+    for p in paths {
         let is_json = p.extension().and_then(|e| e.to_str()) == Some("json");
         if !is_json {
             continue;
         }
         if let Some(stem) = p.file_stem().and_then(|s| s.to_str()) {
             if let Some(base) = stem.strip_suffix("-boxes") {
-                map.insert(base.to_string(), p.to_path_buf());
+                map.insert(base.to_string(), p);
             }
         }
     }
@@ -1150,15 +1159,22 @@ fn strict_params_problems(root: &Path, pairs: &[(String, SideFile, SideFile)]) -
     problems
 }
 
-fn write_json<T: Serialize>(path: &Path, value: &T) -> Result<(), String> {
+fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
     if let Some(parent) = path.parent() {
         if !parent.as_os_str().is_empty() {
             fs::create_dir_all(parent).map_err(|e| format!("mkdir {}: {e}", parent.display()))?;
         }
     }
+    let mut tmp_os = path.as_os_str().to_os_string();
+    tmp_os.push(".tmp");
+    let tmp = PathBuf::from(tmp_os);
+    fs::write(&tmp, bytes).map_err(|e| format!("write {}: {e}", tmp.display()))?;
+    fs::rename(&tmp, path).map_err(|e| format!("rename {}: {e}", path.display()))
+}
+
+fn write_json<T: Serialize>(path: &Path, value: &T) -> Result<(), String> {
     let text = serde_json::to_string_pretty(value).map_err(|e| e.to_string())?;
-    fs::write(path, text + "\n").map_err(|e| format!("write {}: {e}", path.display()))?;
-    Ok(())
+    write_atomic(path, (text + "\n").as_bytes())
 }
 
 #[cfg(test)]
@@ -1452,5 +1468,13 @@ mod tests {
         let k = kinds(&problems);
         assert!(k.contains(&"params-seed-missing".to_string()), "{k:?}");
         assert!(k.contains(&"params-stem-mismatch".to_string()), "{k:?}");
+    }
+
+    #[test]
+    fn norm_ratios_rejects_nan_and_inf() {
+        assert!(norm_ratios(f64::NAN, 0.1, 0.1).is_err());
+        assert!(norm_ratios(0.8, f64::INFINITY, 0.1).is_err());
+        assert!(norm_ratios(0.8, 0.1, f64::NEG_INFINITY).is_err());
+        assert!(norm_ratios(0.8, 0.1, 0.1).is_ok());
     }
 }

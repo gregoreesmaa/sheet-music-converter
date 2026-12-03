@@ -135,7 +135,9 @@ impl OnnxPatchModel {
         let outputs = session
             .run(ort::inputs!["patch" => tensor])
             .map_err(|e| format!("run: {e}"))?;
-        let (_shape, data) = outputs["logits"]
+        let (_shape, data) = outputs
+            .get("logits")
+            .ok_or_else(|| "missing 'logits' output tensor".to_string())?
             .try_extract_tensor::<f32>()
             .map_err(|e| format!("output: {e}"))?;
         if n == 0 || data.len() % n != 0 {

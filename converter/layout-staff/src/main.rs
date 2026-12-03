@@ -142,16 +142,42 @@ fn run(args: &Args) -> Result<(), String> {
         );
         let json = serde_json::to_string_pretty(&record)
             .map_err(|e| format!("cannot serialize layout: {e}"))?;
-        std::fs::write(&json_path, json + "\n")
-            .map_err(|e| format!("cannot write {}: {e}", json_path.display()))?;
-        layout
-            .prob_image()
-            .save(&map_path)
-            .map_err(|e| format!("cannot write {}: {e}", map_path.display()))?;
+        write_atomic(&json_path, (json + "\n").as_bytes())?;
+        save_image_atomic(&layout.prob_image(), &map_path)?;
         println!("{} -> {}", path.display(), json_path.display());
         println!("  probmap -> {}", map_path.display());
     }
     Ok(())
+}
+
+fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| format!("cannot create {}: {e}", parent.display()))?;
+        }
+    }
+    let mut tmp_os = path.as_os_str().to_os_string();
+    tmp_os.push(".tmp");
+    let tmp = PathBuf::from(tmp_os);
+    std::fs::write(&tmp, bytes).map_err(|e| format!("cannot write {}: {e}", tmp.display()))?;
+    std::fs::rename(&tmp, path).map_err(|e| format!("cannot rename to {}: {e}", path.display()))
+}
+
+fn save_image_atomic(img: &GrayImage, path: &Path) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| format!("cannot create {}: {e}", parent.display()))?;
+        }
+    }
+    let fmt = image::ImageFormat::from_path(path).unwrap_or(image::ImageFormat::Png);
+    let mut tmp_os = path.as_os_str().to_os_string();
+    tmp_os.push(".tmp");
+    let tmp = PathBuf::from(tmp_os);
+    img.save_with_format(&tmp, fmt)
+        .map_err(|e| format!("cannot write {}: {e}", tmp.display()))?;
+    std::fs::rename(&tmp, path).map_err(|e| format!("cannot rename to {}: {e}", path.display()))
 }
 
 /// Pick the detector backend by name. New neural backends get an arm here.

@@ -287,10 +287,14 @@ impl OnnxHeatModel {
         let outputs = session
             .run(ort::inputs!["input" => tensor])
             .map_err(|e| format!("run: {e}"))?;
-        let (heat_shape, heat_data) = outputs["heat"]
+        let (heat_shape, heat_data) = outputs
+            .get("heat")
+            .ok_or_else(|| "missing 'heat' output tensor".to_string())?
             .try_extract_tensor::<f32>()
             .map_err(|e| format!("output heat: {e}"))?;
-        let (wh_shape, wh_data) = outputs["wh"]
+        let (wh_shape, wh_data) = outputs
+            .get("wh")
+            .ok_or_else(|| "missing 'wh' output tensor".to_string())?
             .try_extract_tensor::<f32>()
             .map_err(|e| format!("output wh: {e}"))?;
         if heat_shape.len() != 4 || wh_shape.len() != 4 {

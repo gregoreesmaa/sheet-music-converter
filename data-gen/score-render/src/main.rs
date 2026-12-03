@@ -452,7 +452,7 @@ fn render_batch_musescore(
     }
     let tag = style.and_then(|s| s.file_stem()).and_then(|s| s.to_str()).unwrap_or("default");
     let job_path = std::env::temp_dir().join(format!("score-render-{tag}-{}.json", std::process::id()));
-    if fs::write(&job_path, job_file_json(&entries)).is_err() {
+    if write_atomic(&job_path, job_file_json(&entries).as_bytes()).is_err() {
         return Vec::new();
     }
     let snapshot = |d: &Path| -> Vec<PathBuf> {
@@ -661,8 +661,24 @@ fn write_combo_style_with_page(out_dir: &Path, music: Option<&str>, text: Option
         name.push_str(&slug(&p.name));
     }
     let path = dir.join(format!("{name}.mss"));
-    fs::write(&path, combo_style_mss_with_page(music, text, page)).map_err(|e| format!("write {}: {e}", path.display()))?;
+    write_atomic(&path, combo_style_mss_with_page(music, text, page).as_bytes())
+        .map_err(|e| format!("write {}: {e}", path.display()))?;
     Ok(path)
+}
+
+/// Write bytes atomically via `<path>.tmp` + `rename` so a killed run never
+/// leaves a half-written artifact.
+fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent)?;
+        }
+    }
+    let mut tmp_os = path.as_os_str().to_os_string();
+    tmp_os.push(".tmp");
+    let tmp = PathBuf::from(tmp_os);
+    fs::write(&tmp, bytes)?;
+    fs::rename(&tmp, path)
 }
 
 /// Write `<out>/.styles/<combo>.mss` for a music/text font combo.
@@ -679,8 +695,18 @@ fn find_musescore(explicit: Option<&Path>) -> Option<PathBuf> {
         }
         return None;
     }
+    let shard = std::env::temp_dir().join(format!("score-render-ms-{}", std::process::id()));
+    let _ = fs::create_dir_all(&shard);
     for name in ["MuseScore4", "musescore", "mscore"] {
-        if Command::new(name).arg("--version").output().map(|o| o.status.success()).unwrap_or(false) {
+        if Command::new(name)
+            .env_remove("QT_QPA_PLATFORM")
+            .env("TEMP", &shard)
+            .env("TMP", &shard)
+            .arg("--version")
+            .output()
+            .map(|o| o.status.success())
+            .unwrap_or(false)
+        {
             return Some(PathBuf::from(name));
         }
     }
@@ -779,6 +805,9 @@ impl ScoreRenderer for MuseScoreRenderer {
             .collect();
         pages.sort();
         if pages.is_empty() {
+            if self.require_backend {
+                return Err("refusing stub fallback: musescore export produced no PNG and --require-backend is set".into());
+            }
             let mut o = self.fallback.render(job, png, _width, _height)?;
             o.backend_used = "stub (musescore produced no png)".into();
             o.warnings.push("musescore export produced no PNG; used stub fallback".into());
@@ -1369,7 +1398,7 @@ fn write_ground_truth(
         symbols_json,
         warnings.join(", ")
     );
-    fs::write(path, body)
+    write_atomic(path, body.as_bytes())
 }
 
 // ---- Minimal PNG encoder (truecolor, stored deflate, no deps) ----
@@ -1471,7 +1500,7 @@ fn write_stub_png(path: &Path, width: u32, height: u32) -> std::io::Result<()> {
     chunk(&mut png, b"IHDR", &ihdr);
     chunk(&mut png, b"IDAT", &zit);
     chunk(&mut png, b"IEND", &[]);
-    fs::write(path, png)
+    write_atomic(path, &png)
 }
 
 fn main() {

@@ -117,7 +117,9 @@ impl OnnxRowModel {
         let outputs = session
             .run(ort::inputs!["patch" => tensor])
             .map_err(|e| format!("run: {e}"))?;
-        let (_shape, data) = outputs["logit"]
+        let (_shape, data) = outputs
+            .get("logit")
+            .ok_or_else(|| "missing 'logit' output tensor".to_string())?
             .try_extract_tensor::<f32>()
             .map_err(|e| format!("output: {e}"))?;
         if data.len() != n {

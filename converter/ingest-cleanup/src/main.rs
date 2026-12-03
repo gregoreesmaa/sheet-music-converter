@@ -175,19 +175,7 @@ fn run(args: &Args) -> Result<(), GateFailure> {
     println!("binarize: threshold {t}");
     let binary = binarize(&deskewed, t);
 
-    if let Some(parent) = args.output.parent() {
-        if !parent.as_os_str().is_empty() {
-            std::fs::create_dir_all(parent).map_err(|e| {
-                fail(
-                    1,
-                    format!("cannot create output dir {}: {e}", parent.display()),
-                )
-            })?;
-        }
-    }
-    binary
-        .save(&args.output)
-        .map_err(|e| fail(1, format!("cannot write {}: {e}", args.output.display())))?;
+    save_image_atomic(&binary, &args.output).map_err(|e| fail(1, e))?;
     println!(
         "output: {} ({}x{}, angle {angle:+.2} deg, threshold {t})",
         args.output.display(),
@@ -199,6 +187,22 @@ fn run(args: &Args) -> Result<(), GateFailure> {
         eprintln!("ingest-cleanup: warning: quality gate failed but --force kept the output");
     }
     Ok(())
+}
+
+fn save_image_atomic(img: &GrayImage, path: &Path) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| format!("cannot create output dir {}: {e}", parent.display()))?;
+        }
+    }
+    let fmt = image::ImageFormat::from_path(path).unwrap_or(image::ImageFormat::Png);
+    let mut tmp_os = path.as_os_str().to_os_string();
+    tmp_os.push(".tmp");
+    let tmp = PathBuf::from(tmp_os);
+    img.save_with_format(&tmp, fmt)
+        .map_err(|e| format!("cannot write {}: {e}", tmp.display()))?;
+    std::fs::rename(&tmp, path).map_err(|e| format!("cannot rename to {}: {e}", path.display()))
 }
 
 fn verdict(ok: bool) -> &'static str {
