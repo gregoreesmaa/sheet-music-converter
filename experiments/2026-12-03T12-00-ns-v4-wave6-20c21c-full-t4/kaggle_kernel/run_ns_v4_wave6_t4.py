@@ -31,7 +31,7 @@ os.environ.setdefault("HF_XET_HIGH_PERFORMANCE", "1")
 
 EXP_ID = "2026-12-03T12-00-ns-v4-wave6-20c21c-full-t4"
 HF_REPO_ID = "gregoreesmaa/sheet-music-converter-omr"
-HF_CKPT_PATH = "checkpoints/exp_l2_grpo_iter19_full/step_000400.pt"
+HF_CKPT_PATH = "checkpoints/exp_l2b_grpo_v2_drgrpo_unlabeled/step_000400.pt"
 HF_OUT_PREFIX = "datasets/iter20/real_hw_pseudo_v4_wave6_20c21c_full_t4"
 HF_RUN_LEDGER = f"runs/{EXP_ID}.json"
 
@@ -41,7 +41,7 @@ MSCZ_GIT_URL = "https://github.com/gregoreesmaa/mscz-rs.git"
 WORK_ROOT = Path("/tmp/work_ns_v4_wave6")
 CHUNK_SIZE = 365  # 2,162 pages -> 6 balanced chunks across 2x T4 (~1.5-2.0h wall clock)
 SOFT_BUDGET_MINUTES = 600
-SOURCE_TAG = "noisy_student_exp_l2_400_bekern_full_v4_wave6_t4"
+SOURCE_TAG = "noisy_student_exp_l2b_400_bekern_full_v4_wave6_t4"
 
 # Strict pure-HW harvest filters
 MIN_MTP_ACC = 0.93
