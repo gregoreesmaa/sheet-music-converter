@@ -186,6 +186,7 @@ Every new dataset build or training manifest MUST pass **100% of these checks** 
 | 7 | **Styles & Functional Purposes** | Corpus spans Baroque/Classical/Romantic, Jazz/Real-Book/Swing, Folk/Pop/Hymnal, and 20c–21c contemporary idioms across performance parts (`<multirest>`, `mrep-*`), conductor/full scores, piano/PVG/Lieder, lead sheets/rhythm charts, choral/SATB, composer drafts vs. fair copies, and pedagogical/etude layouts. |
 | 8 | **Commercial, Leakage & Provenance** | `100%` positive allowlist (`CC0`/`PDM 1.0`/`CC-BY 4.0`/`MIT`/`Apache-2.0`); `0` quarantined/NC/Gallica rows; `0` `Global EvalBlocklist` or melodic n-gram hits; `0` OOV tokens; `100%` FSA pass & `<= 3950` tokens on both heads; `100%` of new rows carry `source_score`, `source_sha256`, `page_idx_1based`, `measure_ranges`, `generator_version`, `bekern_version`, `era` (+ `style`/`purpose` where available). |
 | 9 | **GOLD & Real-HW Harvest Parity (§7)** | Every GOLD matching/slicing batch and normal real-HW harvest (IIIF crawls, Noisy-Student pseudo-label waves, `real_hw_stitched`) passes `audit_hw_variance.py`: per-composer `<= 15%`, per-work `<= 5%`, active 19c–21c era targeting (`>= 35%` 19c–21c real-HW floor), `T4`/`T5`/`T3` + style/purpose stratification, `65/35` phone-photo/clean parity (no double-degradation), and full per-row surgical provenance. |
+| 10 | **Instrument Labels, Transposition & Doubling (§8)** | Printed re-renders & synthetic-HW batches include both **transposed** and **concert-pitch** conductor scores (so the model learns concert pitch from cross-part key-signature parity), **single-part scores** with top/edge page-1 instrument headers, and **mid-piece instrument swaps (`<inst-change>` + `<transpose>`)** across brass, woodwinds, saxes, strings, percussion & octave-transposing instruments. |
 
 ---
 
@@ -233,4 +234,25 @@ Verify and record:
 - `0` license allowlist violations (zero `CC-BY-NC`, Gallica, OpenEWLD, or unknown licenses).
 - Top-composer share `<= 15%` and top-work share `<= 5%` (or apply stratified subsampling / capping before merge).
 - Era (`<=18c` / `19c` / `20c_21c`), instrumentation tier (`T4` / `T5` / `T3`), style/purpose, orientation (`portrait` vs `landscape`), and `photo_or_clean` distributions logged, with the **Actionable Gap Report** feeding directly into the next GOLD & real-HW harvest wave's query priorities.
+
+---
+
+## 8. Instrument Labeling, Transposition vs. Concert-Pitch & Mid-Piece Doubling (`iter20+`)
+
+For exported `.mscz` / `.musicxml` files to play back at the exact sounding pitch in MuseScore — without brittle post-hoc overrides — the model MUST learn instrument identity, transposition, concert-pitch detection, and mid-piece instrument swaps **end-to-end** from training data:
+
+### 8.1 Conductor Scores: Transposed vs. Concert-Pitch Contrast
+- **Model-learned concert pitch:** Do NOT hardcode transposition rules on top of model outputs. Instead, train on a balanced contrast of:
+  - **Transposed conductor scores (~70% of multi-part transposing scores):** Key signatures differ across parts according to each instrument's transposition (e.g., Bb Trumpet / Tenor Sax `+2` fifths, Eb Alto / Bari Sax `+3` fifths, Horn in F `+1` fifth, Clarinet in A `-3` fifths) → ground-truth emits `<part_name>` + exact `<transpose> <dia> <chr>` (including octave-transposing instruments: Piccolo `+12`, Tenor Sax `-14`, Bari Sax `-21`, Contrabass/Guitar `-12`, Glockenspiel `+24`).
+  - **Concert-pitch conductor scores (~30% of multi-part transposing scores):** All parts share the same concert key signature (with or without explicit `"Concert Pitch"` / `"Score in C"` / `"Klingend"` headers) → ground-truth emits `<part_name>` with **no chromatic transposition** (preserving only pure octave shifts where written, e.g., Piccolo/Contrabass/Guitar).
+- **Multilingual & abbreviated labels:** Include full names on System 1 and abbreviated names on System 2+ across English, German, French, Italian, and Dutch (`Alto Sax 1` / `A. Sax`, `Trumpet in Bb` / `Tpt. 2`, `Horn in F` / `Cor en Fa`, `Trompete in B`, `Klarinette in A`, `Contrabass` / `Cb.`).
+
+### 8.2 Single-Part Scores (Page-1 Top/Edge Instrument Headers)
+- Single-part performance sheets (band, big-band, pit orchestra, chamber parts) routinely print the instrument name at the **top-left / top-edge of page 1** (and as a running header on continuation pages), NOT in the left staff margin.
+- Printed re-renders and synthetic-HW part generations MUST include **page-1 top-edge / corner instrument headers** paired with the part's `<part_name>` and `<transpose>` ground truth (covering Bb/Eb/F/A/C/octave-transposing solo parts as well as unpitched percussion/drumset).
+
+### 8.3 Mid-Piece Instrument Swaps / Doubling (`<inst-change>`)
+- Woodwind/pit/big-band/orchestral parts frequently codify mid-piece instrument switches (e.g., `"To Flute"`, `"Take Clarinet in Bb"`, `"Switch to Soprano Sax"`, `"Mut. in Cor Anglais"`, `"Back to Alto Sax"`).
+- Training data MUST include explicit mid-piece doubling examples (target `>= 2–3%` of single-part & ensemble re-renders / synthetic-HW pages) pairing the printed/handwritten cue text with `<inst-change>` + updated `<transpose> <dia> <chr>` tokens, and `mscz-rs` MUST round-trip both mid-score MusicXML `<attributes><transpose>` and `.mscx` `<InstrumentChange>` / `<transposeDiatonic>` / `<transposeChromatic>` cleanly.
+
 
