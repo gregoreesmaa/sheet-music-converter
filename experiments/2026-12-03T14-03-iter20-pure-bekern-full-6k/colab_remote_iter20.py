@@ -135,9 +135,11 @@ def main() -> int:
     subprocess.run([sys.executable, "-m", "pip", "install", "-q", "huggingface_hub"], check=True)
     ensure_repo_master(spec["git_repo_url"], spec.get("git_branch", "master"))
 
+    import importlib
+    importlib.invalidate_caches()
     if str(MVD) not in sys.path:
         sys.path.insert(0, str(MVD))
-    import hf_sync as hs
+    import hf_ckpt_sync as hs
     import iter_recipe
     import torch
     from huggingface_hub import HfApi
