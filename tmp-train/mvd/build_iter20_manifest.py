@@ -605,10 +605,11 @@ def run_photo_degrade_cpu_batch(
         for idx, src, base_stem in chunk:
             ext = src.suffix.lower() if src.suffix.lower() in (".png", ".jpg", ".jpeg") else ".png"
             dst_in = staging_in / f"{base_stem}{ext}"
-            try:
-                os.link(src, dst_in)
-            except OSError:
-                shutil.copy2(src, dst_in)
+            if not dst_in.exists():
+                try:
+                    os.link(src, dst_in)
+                except OSError:
+                    shutil.copy2(src, dst_in)
             stem_to_idx[base_stem] = idx
 
         cmd = [
@@ -897,7 +898,12 @@ def balance_and_assemble(
 ) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
     rng = random.Random(seed)
     by_dom: Dict[str, List[Dict[str, Any]]] = collections.defaultdict(list)
+    seen_input_img: Set[str] = set()
     for r in all_rows:
+        ik = r["image"].lower()
+        if ik in seen_input_img:
+            continue
+        seen_input_img.add(ik)
         by_dom[r["domain"]].append(r)
 
     # 1. Balance printed pool so `<harm>` rate lands inside [0.06, 0.10] (target ~0.080)
