@@ -296,7 +296,10 @@ def _score_candidate(
     else:
         sys_match_score = 0.0
 
-    rbe = int(cand.get("rest_bar_excess", 0) or 0)
+    if bool(cand.get("rest_bar_excess_unreferenced", False)):
+        rbe = max(0, max_consecutive_rest_bars(toks) - (TRIGGER_CONSEC_REST_BARS_MIN - 1))
+    else:
+        rbe = int(cand.get("rest_bar_excess", 0) or 0)
     rbe_penalty = WEIGHT_RBE_PENALTY * min(RBE_CAP, max(0, rbe))
 
     mean_lp = cand.get("mean_logprob")

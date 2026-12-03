@@ -625,3 +625,243 @@ def test_grpo_rlvr_vocab_autodetect_deterministic_logprobs_and_schema_nc(tmp_pat
     assert torch.allclose(lp_train, lp_eval, atol=1e-5, rtol=1e-5)
     lp_train.sum().backward()
     assert any(p.grad is not None and p.grad.abs().sum().item() > 0 for p in model.parameters())
+
+
+def test_r2_fixes_resume_vocab_grad_ckpt_eval_mbr_part_name_and_grpo_resume(tmp_path: Path, monkeypatch):
+    import json
+    import types
+    import torch
+    from PIL import Image
+    import bekern_full
+    import eval_uni_suite31 as E
+    import eval_sys_gate
+    import dual_verifier
+    import struct_mbr
+    import train_grpo_rlvr as grpo
+    import uni_omr_v2
+    from uni_omr_v2 import UniOMRv2Net
+
+    # 1. train_uni_v2._build_cfg_from_args preserves 746-vocab from --resume (cfg and tok_emb fallback)
+    cfg_746_ref = train_uni_v2._build_cfg_from_args(
+        train_uni_v2.build_arg_parser().parse_args(["--preset", "tiny", "--bekern-full"])
+    )
+    cfg_746_ref.vocab_size = 746
+    m_746 = UniOMRv2Net(cfg_746_ref)
+    ckpt_746_cfg = tmp_path / "resume_746_cfg.pt"
+    torch.save({"cfg": {"vocab_size": 746, "bekern_full": True}, "model": m_746.state_dict()}, str(ckpt_746_cfg))
+    ckpt_746_sd = tmp_path / "resume_746_sd_only.pt"
+    torch.save({"model": m_746.state_dict()}, str(ckpt_746_sd))
+
+    for ckpt_p in (ckpt_746_cfg, ckpt_746_sd):
+        args_res = train_uni_v2.build_arg_parser().parse_args(
+            ["--preset", "tiny", "--bekern-full", "--resume", str(ckpt_p)]
+        )
+        cfg_res = train_uni_v2._build_cfg_from_args(args_res)
+        assert cfg_res.vocab_size == 746
+        assert cfg_res.bekern_full is True
+        m_loaded = UniOMRv2Net(cfg_res)
+        m_loaded.load_state_dict(m_746.state_dict(), strict=True)
+
+    # 2. uni_omr_v2 grad_checkpoint stays active inside model.eval() during GRPO compute_v2_sequence_logprobs
+    ckpt_calls = []
+    real_grad_ckpt = uni_omr_v2._grad_ckpt
+
+    def _spy_grad_ckpt(*args, **kwargs):
+        ckpt_calls.append(1)
+        return real_grad_ckpt(*args, **kwargs)
+
+    monkeypatch.setattr(uni_omr_v2, "_grad_ckpt", _spy_grad_ckpt)
+    cfg_gc = train_uni_v2.uni_omr_v2_tiny(
+        grad_checkpoint=True,
+        use_sys_y_aux=False,
+        use_sys_count_aux=False,
+        use_staff_seg_aux=False,
+        use_stroke_hog_head=False,
+    )
+    m_gc = UniOMRv2Net(cfg_gc)
+    imgs_gc = torch.rand((1, 3, 64, 64), dtype=torch.float32)
+    seq_gc = torch.tensor([[[cfg_gc.resolved_bos_id(), 1, 2, cfg_gc.resolved_eos_id()]]], dtype=torch.long)
+    m_gc.train()
+    lp_gc = grpo.compute_v2_sequence_logprobs(m_gc, imgs_gc, seq_gc)
+    assert len(ckpt_calls) > 0, "Expected _grad_ckpt to fire inside compute_v2_sequence_logprobs even under model.eval()"
+    lp_gc.sum().backward()
+    assert any(p.grad is not None and p.grad.abs().sum().item() > 0 for p in m_gc.parameters())
+    monkeypatch.setattr(uni_omr_v2, "_grad_ckpt", real_grad_ckpt)
+
+    # 3a. compute_fsa_beat_metrics and trim_truncated_tokens detect bekern-full-only tokens without <schema:full>
+    full_only_toks = ["clef-G-2", "time-4-4", "quarter", "C", "4", "fing-1", "quarter", "D", "4", "half", "E", "4", "bar"]
+    fsa_m = E.compute_fsa_beat_metrics(full_only_toks, hit_eos=True, bekern_decode_ok=True)
+    assert fsa_m["broken_steps"] == 0
+    trimmed = E.trim_truncated_tokens(full_only_toks + ["quarter", "F"])
+    assert trimmed == full_only_toks
+
+    # 3b. generate_beam, generate_conf_gated_ilms, and _decode_single_view wire text_mode_gate + _decode_utf8_text_span + router_info
+    open_id = bekern_full.FULL_TOKEN_TO_ID["<tempo>"]
+    close_id = bekern_full.TEXT_SPAN_CLOSE_TOKEN_ID
+    eos_id = bekern_full.EOS_ID
+
+    class _DummyTextSpanModel:
+        def __init__(self, gate_prob_val: float):
+            self.cfg = types.SimpleNamespace(
+                vocab_size=bekern_full.FULL_VOCAB_SIZE,
+                bekern_full=True,
+                mode_gate_conf_thresh=0.70,
+            )
+            self.tok_emb_text = object()
+            self.lm_head_text = object()
+            self.text_mode_gate = object()
+            self.sys_count_head = object()
+            self._gate_prob_val = gate_prob_val
+            self._last_text_gate_prob = None
+            self.span_calls = []
+
+        def encode_image(self, images, keep_ratio_override=None, return_aux=False):
+            B = int(images.shape[0])
+            aux = {"sys_count_pred": torch.full((B, 1), 2.5)} if return_aux else None
+            return torch.zeros((B, 4, 8)), aux, {}
+
+        def _slice_mem_batch(self, mem, b):
+            return mem[b : b + 1]
+
+        def _slice_past_kvs_batch(self, past_kvs, b):
+            return past_kvs
+
+        def _decode_utf8_text_span(self, mem_b, coord_b, max_len=128, past_kvs_b=None, open_tok_id=None):
+            self.span_calls.append(int(open_tok_id))
+            return [bekern_full.TEXT_BOS_ID, ord("A"), ord("l"), ord("l"), bekern_full.TEXT_EOS_ID]
+
+        def decode_tokens(self, ids, memory=None, return_mtp=False, past_kvs=None, use_cache=True, **kw):
+            B, T = ids.shape
+            logits = torch.full((B, T, bekern_full.FULL_VOCAB_SIZE), -10.0)
+            for b in range(B):
+                last_tok = int(ids[b, -1].item())
+                if last_tok == bekern_full.BOS_ID:
+                    logits[b, -1, open_id] = 10.0
+                    logits[b, -1, eos_id] = 5.0
+                elif last_tok == open_id:
+                    logits[b, -1, close_id] = 10.0
+                else:
+                    logits[b, -1, eos_id] = 10.0
+            self._last_text_gate_prob = torch.full((B,), self._gate_prob_val)
+            if past_kvs is None:
+                k = torch.zeros((B, 1, 4, 8))
+                v = torch.zeros((B, 1, 4, 8))
+                past_kvs = [(None, (k, v))]
+            return logits, [], past_kvs
+
+    # Gate blocks <tempo> when gate_prob < 0.70
+    m_block = _DummyTextSpanModel(gate_prob_val=0.20)
+    seq_b_blk, info_b_blk = E.generate_beam(m_block, torch.zeros((1, 3, 32, 32)), max_len=6, beam_size=2, use_grammar=False, return_info=True)
+    assert open_id not in seq_b_blk[0].tolist()
+    assert info_b_blk["text_spans"] == []
+
+    m_block2 = _DummyTextSpanModel(gate_prob_val=0.20)
+    seq_i_blk, st_i_blk = E.generate_conf_gated_ilms(m_block2, torch.zeros((1, 3, 32, 32)), mem_blank=None, max_len=6, use_grammar=False, return_stats=True)
+    assert open_id not in seq_i_blk[0].tolist()
+    assert st_i_blk["router_info"]["text_spans"] == []
+
+    # Gate allows <tempo> when gate_prob >= 0.70, decodes span and forces </text_span>
+    m_allow = _DummyTextSpanModel(gate_prob_val=0.90)
+    seq_b_ok, info_b_ok = E.generate_beam(m_allow, torch.zeros((1, 3, 32, 32)), max_len=6, beam_size=2, use_grammar=False, return_info=True)
+    assert open_id in seq_b_ok[0].tolist() and close_id in seq_b_ok[0].tolist()
+    assert len(info_b_ok["text_spans"]) == 1
+    assert m_allow.span_calls == [open_id]
+
+    m_allow2 = _DummyTextSpanModel(gate_prob_val=0.90)
+    aux_out: dict = {}
+    dummy_args = types.SimpleNamespace(
+        max_len=6,
+        use_grammar=False,
+        strict_grammar=False,
+        use_mtp_spec=False,
+        eos_min_sys_ratio=0.0,
+        max_rest_run=0,
+        max_sys_overrun=-1,
+        rest_penalty=0.0,
+        no_sys_head_for_guard=False,
+    )
+    seq_sv, _, _, _ = E._decode_single_view(
+        m_allow2,
+        m_allow2.cfg,
+        torch.zeros((1, 3, 32, 32)),
+        dummy_args,
+        torch.device("cpu"),
+        use_bf16=False,
+        beam_size=1,
+        beam_length_penalty=0.6,
+        measure_beam_size=1,
+        ilms_alpha=0.40,
+        ilms_conf_thr=0.85,
+        mem_blank=torch.zeros((1, 4, 8)),
+        aux_out=aux_out,
+    )
+    assert open_id in seq_sv[0].tolist() and close_id in seq_sv[0].tolist()
+    assert aux_out["sys_count_pred"] == pytest.approx(2.5)
+    assert len(aux_out["text_spans"]) == 1
+
+    # 4. struct_mbr._score_candidate uses excess consecutive rest bars when rest_bar_excess_unreferenced=True
+    scattered_toks = ["bar-rest", "bar", "quarter", "C", "4", "bar", "bar-rest", "bar", "quarter", "D", "4", "bar", "bar-rest", "bar"]
+    sc_scattered = struct_mbr._score_candidate(
+        {"toks": scattered_toks, "hit_eos": True, "rest_bar_excess": 8, "rest_bar_excess_unreferenced": True},
+        mean_pairwise_lcs=1.0,
+    )
+    assert sc_scattered["rbe_penalty"] == 0.0
+
+    consec5_toks = ["bar-rest", "bar", "bar-rest", "bar", "bar-rest", "bar", "bar-rest", "bar", "bar-rest", "bar"]
+    sc_consec = struct_mbr._score_candidate(
+        {"toks": consec5_toks, "hit_eos": True, "rest_bar_excess": 0, "rest_bar_excess_unreferenced": True},
+        mean_pairwise_lcs=1.0,
+    )
+    expected_pen = struct_mbr.WEIGHT_RBE_PENALTY * (5 - (struct_mbr.TRIGGER_CONSEC_REST_BARS_MIN - 1))
+    assert sc_consec["rbe_penalty"] == pytest.approx(expected_pen)
+
+    # 5. <part_name> in eval_sys_gate._TEXT_SPAN_OPEN_TOKENS & dual_verifier._DV_TEXT_SPAN_OPENS
+    assert "<part_name>" in eval_sys_gate._TEXT_SPAN_OPEN_TOKENS
+    assert "<part_name>" in eval_sys_gate._NON_TAIL_EXACT
+    assert "<part_name>" in dual_verifier._DV_TEXT_SPAN_OPENS
+    assert dual_verifier._count_chunk_measures(["clef-G2", "quarter", "C", "4", "bar", "<part_name>", "Violin", "I", "</text_span>"]) == 1
+
+    # 6. train_grpo_rlvr --resume-from continues from start_step + 1 and preserves vocab_size=746
+    img_path = tmp_path / "page.png"
+    Image.new("RGB", (64, 64), (255, 255, 255)).save(str(img_path))
+    bk_path = tmp_path / "page.bekern"
+    bk_path.write_text("clef-G2 k0 t4/4 quarter C 4 quarter D 4 quarter E 4 quarter F 4 bar\n", encoding="utf-8")
+    manifest_path = tmp_path / "manifest.jsonl"
+    manifest_path.write_text(json.dumps({"image": str(img_path), "bekerns": [str(bk_path)]}) + "\n", encoding="utf-8")
+
+    out_dir = tmp_path / "grpo_out"
+    args_save = grpo.build_arg_parser().parse_args(
+        ["--preset", "tiny", "--max-mem-tokens", "64", "--manifest", str(manifest_path), "--out-dir", str(out_dir)]
+    )
+    cfg_grpo = grpo.build_config_from_args(args_save)
+    m_grpo = UniOMRv2Net(cfg_grpo)
+    opt_grpo = torch.optim.AdamW(m_grpo.parameters(), lr=1e-5)
+    saved_step5 = grpo.save_grpo_checkpoint(out_dir, m_grpo, opt_grpo, step=5, args=args_save)
+
+    args_resume = grpo.build_arg_parser().parse_args(
+        [
+            "--preset", "tiny",
+            "--max-mem-tokens", "64",
+            "--manifest", str(manifest_path),
+            "--out-dir", str(out_dir),
+            "--resume-from", str(saved_step5),
+            "--max-steps", "6",
+            "--save-every", "1",
+            "--group-size", "2",
+            "--max-len", "8",
+            "--max-width", "64",
+            "--max-height", "64",
+            "--no-grammar",
+        ]
+    )
+    grpo.train_grpo_rlvr(args_resume)
+    assert (out_dir / "step_000006.pt").is_file()
+    assert not (out_dir / "step_000001.pt").is_file()
+    ckpt6 = torch.load(str(out_dir / "step_000006.pt"), map_location="cpu", weights_only=False)
+    assert int(ckpt6["step"]) == 6
+
+    args_res_746 = grpo.build_arg_parser().parse_args(
+        ["--preset", "tiny", "--bekern-full", "--resume-from", str(ckpt_746_cfg)]
+    )
+    assert grpo.build_config_from_args(args_res_746).vocab_size == 746
+

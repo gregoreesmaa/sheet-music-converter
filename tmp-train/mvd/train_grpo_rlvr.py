@@ -1004,7 +1004,9 @@ def build_config_from_args(args: argparse.Namespace) -> UniOMRv2Config:
         "use_staff_seg_aux": False,
         "use_stroke_hog_head": False,
     }
-    ckpt_vsz = _infer_ckpt_vocab_size(getattr(args, "init_from", None))
+    ckpt_vsz = _infer_ckpt_vocab_size(
+        getattr(args, "resume_from", None) or getattr(args, "init_from", None)
+    )
     use_bekern_full = bool(args.bekern_full) or (
         ckpt_vsz is not None and bekern_full.is_bekern_full_vocab_size(ckpt_vsz)
     )
@@ -1135,13 +1137,33 @@ def train_grpo_rlvr(args: argparse.Namespace) -> None:
 
     cfg = build_config_from_args(args)
     model = UniOMRv2Net(cfg).to(device)
-    if args.init_from:
+    start_step = 0
+    resume_opt_state: Optional[Dict[str, Any]] = None
+    if getattr(args, "resume_from", None):
+        resume_path = Path(args.resume_from)
+        if not resume_path.is_file():
+            raise FileNotFoundError(f"--resume-from checkpoint not found: {resume_path}")
+        resume_ckpt = torch.load(str(resume_path), map_location="cpu", weights_only=False)
+        if not isinstance(resume_ckpt, dict):
+            raise ValueError(f"--resume-from checkpoint must be a dict: {resume_path}")
+        sd = resume_ckpt.get("model", resume_ckpt.get("state_dict", resume_ckpt))
+        model.load_state_dict(sd, strict=True)
+        start_step = int(resume_ckpt.get("step", 0))
+        resume_opt_state = resume_ckpt.get("optimizer")
+        print(f"[resume] loaded GRPO checkpoint {resume_path} (start_step={start_step})")
+    elif args.init_from:
         load_info = train_uni_v2.load_v2_checkpoint(model, Path(args.init_from), encoder_only=False)
         print(f"[init] loaded policy checkpoint {args.init_from}: {load_info}")
 
     if args.ref_ckpt:
         ref_model = UniOMRv2Net(cfg).to(device)
         train_uni_v2.load_v2_checkpoint(ref_model, Path(args.ref_ckpt), encoder_only=False)
+        ref_model.eval()
+        for p in ref_model.parameters():
+            p.requires_grad_(False)
+    elif getattr(args, "resume_from", None) and args.init_from:
+        ref_model = UniOMRv2Net(cfg).to(device)
+        train_uni_v2.load_v2_checkpoint(ref_model, Path(args.init_from), encoder_only=False)
         ref_model.eval()
         for p in ref_model.parameters():
             p.requires_grad_(False)
@@ -1167,6 +1189,9 @@ def train_grpo_rlvr(args: argparse.Namespace) -> None:
     if device.type == "cuda":
         adamw_kwargs["fused"] = True
     optimizer = torch.optim.AdamW(model.parameters(), **adamw_kwargs)
+    if resume_opt_state is not None:
+        optimizer.load_state_dict(resume_opt_state)
+        print(f"[resume] restored AdamW optimizer state from step {start_step}")
 
     grpo_cfg = GRPOTrainerConfig(
         group_size=int(args.group_size),
@@ -1180,13 +1205,16 @@ def train_grpo_rlvr(args: argparse.Namespace) -> None:
     )
 
     out_dir = Path(args.out_dir)
-    rng = random.Random(int(args.seed))
+    if start_step >= int(args.max_steps):
+        print(f"[resume] start_step={start_step} >= max_steps={args.max_steps}; nothing to do.")
+        return
+    rng = random.Random(int(args.seed) + start_step)
     grad_accum = max(1, int(args.grad_accum))
     batch_size = max(1, int(args.batch_size))
 
     model.train()
     t0 = time.perf_counter()
-    for step in range(1, int(args.max_steps) + 1):
+    for step in range(start_step + 1, int(args.max_steps) + 1):
         optimizer.zero_grad(set_to_none=True)
         accum_loss = 0.0
         accum_zero_var = 0.0
@@ -1221,7 +1249,7 @@ def train_grpo_rlvr(args: argparse.Namespace) -> None:
         grad_norm = float(torch.nn.utils.clip_grad_norm_(model.parameters(), float(args.grad_clip)))
         optimizer.step()
 
-        if step == 1 or (step % max(1, int(args.log_every)) == 0) or step == int(args.max_steps):
+        if step == start_step + 1 or (step % max(1, int(args.log_every)) == 0) or step == int(args.max_steps):
             elapsed = time.perf_counter() - t0
             mean_zvar = accum_zero_var / float(grad_accum)
             print(
@@ -1245,6 +1273,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
         description="EXP-L1 Sequence-Level GRPO / RLVR Post-Trainer for UniOMR v2 (265 & 746 vocab)."
     )
     ap.add_argument("--init-from", type=str, default=None, help="Warm-start UniOMRv2Net checkpoint path.")
+    ap.add_argument(
+        "--resume-from",
+        type=str,
+        default=None,
+        help="Resume GRPO training from a saved checkpoint (restores model, optimizer, and step counter).",
+    )
     ap.add_argument("--ref-ckpt", type=str, default=None, help="Optional separate frozen EMA reference checkpoint.")
     ap.add_argument("--manifest", type=str, default=None, help="Full-page JSONL manifest path.")
     ap.add_argument("--out-dir", type=str, default="out/grpo_rlvr", help="Output directory for checkpoints.")

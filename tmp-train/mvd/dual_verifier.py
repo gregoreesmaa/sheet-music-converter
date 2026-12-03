@@ -282,7 +282,7 @@ def find_assembly_serialize_bin() -> Optional[Path]:
     return None
 
 
-_DV_TEXT_SPAN_OPENS = frozenset(("<sys_lyr>", "<harm>", "<tempo>", "<dir>", "<reh>", "<fb>"))
+_DV_TEXT_SPAN_OPENS = frozenset(("<sys_lyr>", "<harm>", "<tempo>", "<dir>", "<reh>", "<fb>", "<part_name>"))
 _DV_TEXT_SPAN_CLOSE = "</text_span>"
 
 

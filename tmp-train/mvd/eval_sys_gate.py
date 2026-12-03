@@ -78,7 +78,7 @@ _STEPS = frozenset('ABCDEFG')
 _OCTAVES = frozenset(str(d) for d in range(10))
 _DURS = frozenset(('long', 'breve', 'whole', 'half', 'quarter', 'eighth',
                    '16th', '32nd', '64th', '128th'))
-_TEXT_SPAN_OPEN_TOKENS = frozenset(('<sys_lyr>', '<harm>', '<tempo>', '<dir>', '<reh>', '<fb>'))
+_TEXT_SPAN_OPEN_TOKENS = frozenset(('<sys_lyr>', '<harm>', '<tempo>', '<dir>', '<reh>', '<fb>', '<part_name>'))
 _TEXT_SPAN_CLOSE_TOKEN = '</text_span>'
 _NON_TAIL_PREFIXES = ('clef-', 'key', 'time-', 'voice-', 'bar', 'dyn-',
                       'hairpin-', 'tuplet-', 'tup-open', 'ottava-', 'pedal-',

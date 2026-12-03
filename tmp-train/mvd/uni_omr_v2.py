@@ -62,6 +62,23 @@ import torch.nn as nn
 import torch.nn.functional as F
 from torch.utils.checkpoint import checkpoint as _grad_ckpt
 
+
+def _ckpt_call(mod: nn.Module, fn: Any, *args: Any) -> Any:
+    """Invoke ``_grad_ckpt`` while pinning ``mod``'s ``.training`` mode across backward recomputation."""
+    fwd_training = mod.training
+
+    def _wrapped(*w_args: Any) -> Any:
+        if mod.training == fwd_training:
+            return fn(*w_args)
+        prev = mod.training
+        mod.train(fwd_training)
+        try:
+            return fn(*w_args)
+        finally:
+            mod.train(prev)
+
+    return _grad_ckpt(_wrapped, *args, use_reentrant=False)
+
 # Ensure sibling imports resolve regardless of CWD.
 _THIS_DIR = Path(__file__).resolve().parent
 if str(_THIS_DIR) not in sys.path:
@@ -1811,16 +1828,13 @@ class HybridAxialMergerEncoder(nn.Module):
             dtype=compute_dtype, memory_format=torch.contiguous_format
         )  # (B, H', W', D)
 
-        use_ckpt = self.training and self.cfg.grad_checkpoint and torch.is_grad_enabled()
+        use_ckpt = self.cfg.grad_checkpoint and torch.is_grad_enabled()
         if len(self.axial_layers) > 0:
             row_cos, row_sin = self.axial_rope(W_p, device=x.device, dtype=compute_dtype)
             col_cos, col_sin = self.axial_rope(H_p, device=x.device, dtype=compute_dtype)
             for layer in self.axial_layers:
                 if use_ckpt:
-                    x = _grad_ckpt(
-                        layer, x, row_cos, row_sin, col_cos, col_sin,
-                        use_reentrant=False,
-                    )
+                    x = _ckpt_call(layer, layer, x, row_cos, row_sin, col_cos, col_sin)
                 else:
                     x = layer(x, row_cos, row_sin, col_cos, col_sin)
 
@@ -1882,10 +1896,7 @@ class HybridAxialMergerEncoder(nn.Module):
         global_ckpt_thr = _get_grad_ckpt_thresholds(mem.device)[0]
         for i, layer in enumerate(self.global_layers):
             if use_ckpt and (mem.shape[0] * mem.shape[1] > global_ckpt_thr):
-                mem = _grad_ckpt(
-                    layer, mem, cos2d, sin2d,
-                    use_reentrant=False,
-                )
+                mem = _ckpt_call(layer, layer, mem, cos2d, sin2d)
             else:
                 mem = layer(mem, rope_cos=cos2d, rope_sin=sin2d)
             if i == mid_idx:
@@ -3139,8 +3150,8 @@ class GQADecoderLayer(nn.Module):
                 return_v_cur=True,
             )
             x = x + self.drop(ca_out)
-            if checkpoint_ffn and self.training and torch.is_grad_enabled():
-                x = x + self.drop(_grad_ckpt(self.ffn, self.norm3(x), use_reentrant=False))
+            if checkpoint_ffn and torch.is_grad_enabled():
+                x = x + self.drop(_ckpt_call(self.ffn, self.ffn, self.norm3(x)))
             else:
                 x = x + self.drop(self.ffn(self.norm3(x)))
             return x, self_kv_out, cross_kv_out, self_v_cur, cross_v_cur
@@ -3171,8 +3182,8 @@ class GQADecoderLayer(nn.Module):
 
         x = x + self.drop(self.self_attn(h, h, rope_cos=r_cos, rope_sin=r_sin, is_causal=True))
         x = x + self.drop(self.cross_attn(self.norm2(x), memory, is_cross=True, coord_feat=coord_feat))
-        if checkpoint_ffn and self.training and torch.is_grad_enabled():
-            x = x + self.drop(_grad_ckpt(self.ffn, self.norm3(x), use_reentrant=False))
+        if checkpoint_ffn and torch.is_grad_enabled():
+            x = x + self.drop(_ckpt_call(self.ffn, self.ffn, self.norm3(x)))
         else:
             x = x + self.drop(self.ffn(self.norm3(x)))
         return x
@@ -3728,7 +3739,7 @@ class UniOMRv2Net(nn.Module):
 
         bt = int(x.shape[0] * x.shape[1])
         _, dec_full_thr, dec_ffn_thr = _get_grad_ckpt_thresholds(x.device)
-        can_dec_ckpt = self.training and self.cfg.grad_checkpoint and torch.is_grad_enabled()
+        can_dec_ckpt = self.cfg.grad_checkpoint and torch.is_grad_enabled()
         use_dec_full_ckpt = can_dec_ckpt and (bt > dec_full_thr)
         use_dec_ffn_ckpt = can_dec_ckpt and (dec_ffn_thr < bt <= dec_full_thr)
 
@@ -3824,7 +3835,8 @@ class UniOMRv2Net(nn.Module):
                             return_bank_state=True,
                         )
 
-                    x, self_kv_out, cross_kv_out, self_v_cur, cross_v_cur = _grad_ckpt(
+                    x, self_kv_out, cross_kv_out, self_v_cur, cross_v_cur = _ckpt_call(
+                        layer,
                         _run_yoco_layer,
                         x,
                         layer_mem,
@@ -3838,7 +3850,6 @@ class UniOMRv2Net(nn.Module):
                         sc_v12,
                         self_v0,
                         cross_v0,
-                        use_reentrant=False,
                     )
                 else:
                     x, self_kv_out, cross_kv_out, self_v_cur, cross_v_cur = layer(
@@ -3908,16 +3919,13 @@ class UniOMRv2Net(nn.Module):
                     new_past_kvs.append(layer_kv)
                 elif use_dec_full_ckpt:
                     if coord_feat is not None:
-                        x = _grad_ckpt(
+                        x = _ckpt_call(
+                            layer,
                             lambda _x, _m, _c, _s, _cf, _l=layer: _l(_x, _m, _c, _s, coord_feat=_cf),
                             x, layer_mem, cos1d, sin1d, coord_feat,
-                            use_reentrant=False,
                         )
                     else:
-                        x = _grad_ckpt(
-                            layer, x, layer_mem, cos1d, sin1d,
-                            use_reentrant=False,
-                        )
+                        x = _ckpt_call(layer, layer, x, layer_mem, cos1d, sin1d)
                 else:
                     x = layer(
                         x, memory=layer_mem, rope_cos=cos1d, rope_sin=sin1d,

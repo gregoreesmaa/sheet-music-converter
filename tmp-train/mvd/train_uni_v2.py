@@ -55,7 +55,7 @@ from pathlib import Path
 import random
 import sys
 import time
-from typing import Any, Dict, Iterator, List, Optional, Sequence, Tuple
+from typing import Any, Dict, Iterator, List, Mapping, Optional, Sequence, Tuple, Union
 
 import numpy as np
 try:
@@ -194,7 +194,46 @@ def uni_omr_v2_tiny(**overrides: Any) -> UniOMRv2Config:
     return UniOMRv2Config(**params)
 
 
-def _build_cfg_from_args(args: argparse.Namespace) -> UniOMRv2Config:
+def _infer_ckpt_vocab_size(
+    ckpt_or_path: Optional[Union[str, Path, Mapping[str, Any]]],
+) -> Optional[int]:
+    """Inspect a checkpoint dict or file's ``vocab_size`` (e.g. 265, 746, 747) before model init."""
+    if ckpt_or_path is None:
+        return None
+    if isinstance(ckpt_or_path, Mapping):
+        ckpt: Any = ckpt_or_path
+    else:
+        p = Path(ckpt_or_path)
+        if not p.is_file():
+            return None
+        try:
+            ckpt = torch.load(str(p), map_location="cpu", weights_only=True)
+        except Exception:
+            try:
+                ckpt = torch.load(str(p), map_location="cpu", weights_only=False)
+            except Exception:
+                return None
+    if not isinstance(ckpt, Mapping):
+        return None
+    raw_cfg = ckpt.get("cfg")
+    if isinstance(raw_cfg, Mapping) and raw_cfg.get("vocab_size") is not None:
+        return int(raw_cfg["vocab_size"])
+    sd = ckpt.get("model", ckpt.get("state_dict", ckpt))
+    if isinstance(sd, Mapping):
+        for k in ("tok_emb.weight", "lm_head.weight"):
+            t = sd.get(k)
+            if isinstance(t, torch.Tensor) and t.ndim == 2:
+                return int(t.shape[0])
+    raw_vocab = ckpt.get("vocab")
+    if isinstance(raw_vocab, (list, tuple)) and len(raw_vocab) > 0:
+        return int(len(raw_vocab))
+    return None
+
+
+def _build_cfg_from_args(
+    args: argparse.Namespace,
+    resume_ckpt: Optional[Mapping[str, Any]] = None,
+) -> UniOMRv2Config:
     """Resolve ``UniOMRv2Config`` from parsed CLI ``args``.
 
     Auto-scales ``max_mem_tokens=6144`` (2x the ``/16`` default ``3072``) when
@@ -231,10 +270,21 @@ def _build_cfg_from_args(args: argparse.Namespace) -> UniOMRv2Config:
         cfg_overrides["aniso_patch_merger"] = True
         if args.max_mem_tokens is None:
             cfg_overrides["max_mem_tokens"] = 6144
-    if bool(getattr(args, "bekern_full", False)):
+    resume_vsz = _infer_ckpt_vocab_size(
+        resume_ckpt if resume_ckpt is not None else getattr(args, "resume", None)
+    )
+    use_bekern_full = bool(getattr(args, "bekern_full", False)) or (
+        resume_vsz is not None and bekern_full.is_bekern_full_vocab_size(resume_vsz)
+    )
+    if use_bekern_full:
+        eff_vsz = (
+            int(resume_vsz)
+            if (resume_vsz is not None and bekern_full.is_bekern_full_vocab_size(resume_vsz))
+            else int(bekern_full.FULL_VOCAB_SIZE)
+        )
         cfg_overrides.update(
             bekern_full=True,
-            vocab_size=bekern_full.FULL_VOCAB_SIZE,
+            vocab_size=eff_vsz,
             pad_id=bekern_full.PAD_ID,
             bos_id=bekern_full.BOS_ID,
             eos_id=bekern_full.EOS_ID,
@@ -244,6 +294,8 @@ def _build_cfg_from_args(args: argparse.Namespace) -> UniOMRv2Config:
             text_vocab_size=bekern_full.TEXT_VOCAB_SIZE,
             text_aux_vocab_size=bekern_full.TEXT_VOCAB_SIZE,
         )
+    elif resume_vsz is not None and resume_vsz > 0:
+        cfg_overrides["vocab_size"] = int(resume_vsz)
     return build_v2_config(args.preset, **cfg_overrides)
 
 
@@ -4348,7 +4400,18 @@ def run_train_v2(args: argparse.Namespace) -> Dict[str, Any]:
         except Exception:
             pass
 
-    cfg = _build_cfg_from_args(args)
+    resume_ckpt: Optional[Dict[str, Any]] = None
+    resume_path: Optional[Path] = None
+    if getattr(args, "resume", None):
+        resume_path = Path(args.resume)
+        if not resume_path.is_file():
+            raise FileNotFoundError(f"--resume checkpoint not found: {resume_path}")
+        try:
+            resume_ckpt = torch.load(str(resume_path), map_location="cpu", weights_only=True)
+        except Exception:
+            resume_ckpt = torch.load(str(resume_path), map_location="cpu", weights_only=False)
+
+    cfg = _build_cfg_from_args(args, resume_ckpt=resume_ckpt)
 
     use_bf16 = bool(args.bf16 and device.type == "cuda")
     strip_batch_size = (
@@ -4402,16 +4465,7 @@ def run_train_v2(args: argparse.Namespace) -> Dict[str, Any]:
         return {"precomputed_samples": n_cached, "cache_dir": str(args.teacher_cache_dir)}
 
     model = UniOMRv2Net(cfg).to(device)
-    resume_ckpt: Optional[Dict[str, Any]] = None
-    resume_path: Optional[Path] = None
-    if getattr(args, "resume", None):
-        resume_path = Path(args.resume)
-        if not resume_path.is_file():
-            raise FileNotFoundError(f"--resume checkpoint not found: {resume_path}")
-        try:
-            resume_ckpt = torch.load(str(resume_path), map_location="cpu", weights_only=True)
-        except Exception:
-            resume_ckpt = torch.load(str(resume_path), map_location="cpu", weights_only=False)
+    if resume_ckpt is not None and resume_path is not None:
         check_iteration_compatible(resume_ckpt, cfg, context="--resume")
         check_preset_compatible(
             resume_ckpt, str(getattr(args, "preset", "") or ""), context="--resume"
