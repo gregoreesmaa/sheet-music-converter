@@ -107,7 +107,7 @@ def test_warm_start_265_to_746_exact_music_logit_parity(tmp_path: Path):
     m746 = v2.UniOMRv2Net(_make_tiny_746_cfg()).eval()
     info = t.load_v2_checkpoint(m746, ckpt_path, encoder_only=False)
     assert info["old_vocab_size"] == 265
-    assert info["new_vocab_size"] == 746
+    assert info["new_vocab_size"] == bekern_full.FULL_VOCAB_SIZE == 747
     assert "tok_emb.weight" in info["vocab_expanded"]
     assert "lm_head.weight" in info["vocab_expanded"]
     assert info["shape_skipped"] == []
@@ -420,7 +420,7 @@ def test_eval_auto_detects_746_vocab_and_exports_layer3_musicxml(tmp_path: Path)
     loaded_model, loaded_cfg, meta = E.load_uni_checkpoint(ckpt_path, torch.device("cpu"))
     assert meta["arch"] == "uni_omr_v2"
     assert loaded_cfg.bekern_full is True
-    assert int(loaded_cfg.vocab_size) == 746
+    assert int(loaded_cfg.vocab_size) == bekern_full.FULL_VOCAB_SIZE == 747
     pad_id, bos_id, eos_id, sys_id, tok_to_id, _ = E._vocab_spec(int(loaded_cfg.vocab_size))
     assert (pad_id, bos_id, eos_id, sys_id) == (261, 262, 263, 264)
     assert "<schema:full>" in tok_to_id and "<sys_lyr>" in tok_to_id
@@ -504,7 +504,7 @@ def test_recipe_iter19_dry_parse_all_platforms(platform: str, stage: str):
     # Build real UniOMRv2Config from parsed CLI args and verify 746-vocab + aniso1x2.
     cfg = t._build_cfg_from_args(ns)
     assert cfg.bekern_full is True
-    assert cfg.vocab_size == 746
+    assert cfg.vocab_size == bekern_full.FULL_VOCAB_SIZE == 747
     assert cfg.aniso_patch_merger is True
     assert cfg.max_mem_tokens == 6144
     assert cfg.use_sys_y_aux is True
@@ -1092,3 +1092,110 @@ def test_quartet_sparse_staff_rust_musicxml_routes_all_four_parts():
         for pt in parts
     ]
     assert counts == [4, 4, 4, 3], f"expected [4, 4, 4, 3] pitched notes across P1..P4, got {counts}"
+
+
+# ---------------------------------------------------------------------------
+# (j) VARIANCE.md v3 §1.3: <part_name> (746 -> 747) + mid-bar <transpose>
+# ---------------------------------------------------------------------------
+
+def test_part_name_747_append_only_compat_codec_mask_and_fsa():
+    """<part_name> is strictly appended at index 746 (0..745 unchanged for 746-vocab iter19 checkpoints)."""
+    assert bekern_full.LEGACY_FULL_VOCAB_SIZE == 746
+    assert bekern_full.FULL_VOCAB_SIZE == 747
+    assert bekern_full.MUSIC_VOCAB_END == 471
+    assert bekern_full.FULL_TOKEN_TO_ID["<part_name>"] == 746
+    assert bekern_full.FULL_ID_TO_TOKEN[746] == "<part_name>"
+    assert bekern_full.FULL_ID_TO_TOKEN[477] == "</text_span>"
+    assert bekern_full.FULL_ID_TO_TOKEN[745] == "v=8"
+    assert bekern_full.is_bekern_full_vocab_size(746) is True
+    assert bekern_full.is_bekern_full_vocab_size(747) is True
+    assert bekern_full.is_bekern_full_vocab_size(265) is False
+    assert "<part_name>" in bekern_full.TEXT_SPAN_OPEN_TOKENS
+    assert 746 in bekern_full.TEXT_SPAN_OPEN_TOKEN_IDS
+    assert bekern_full.is_mode_switch_token(746) is True
+    assert bekern_full.token_layer_of("<part_name>") == 3
+
+    # Dual-head encode / decode round-trip with <part_name> + mid-bar <inst-change> <transpose>
+    seq_str = (
+        "<schema:full> <part> <part_name> Clarinet in Bb </text_span> "
+        "<staff-def> clef-G-2 key+2 time-4-4 <transpose> -1 -2 "
+        "half D 4 <inst-change> <transpose> -8 -14 half E 4 bar "
+        "<dir> @1 Take Bass Clarinet </text_span>"
+    )
+    enc = bekern_full.encode_bekern_full_sequence(seq_str, add_bos_eos=True)
+    assert len(enc["text_spans"]) == 2
+    assert enc["text_span_meta"][0]["tag"] == "<part_name>"
+    assert enc["text_span_meta"][0]["text"] == "Clarinet in Bb"
+    assert enc["text_span_meta"][1]["tag"] == "<dir>"
+    assert enc["text_span_meta"][1]["text"] == "@1 Take Bass Clarinet"
+
+    reconstructed = bekern_full.decode_bekern_full_sequence(
+        enc["music_ids"], text_spans=enc["text_spans"], skip_special=True
+    )
+    assert reconstructed == seq_str
+
+    # BD3-LM is_music_body mask must be False on <part_name> and </text_span>
+    body_mask = bekern_full.compute_is_music_body_mask(enc["music_ids"])
+    pn_pos = enc["music_ids"].index(746)
+    assert bool(body_mask[pn_pos].item()) is False
+    assert bool(body_mask[pn_pos + 1].item()) is False  # </text_span>
+
+    # Layer-masking: layer_mask=14 (L3 off) suppresses ID 746; layer_mask=15 activates ID 746.
+    _, suppress_14 = bekern_full.build_layer_ce_masks(
+        torch.tensor([enc["music_ids"][1:]], dtype=torch.long),
+        torch.tensor([14], dtype=torch.long),
+        vocab_size=747,
+    )
+    _, suppress_15 = bekern_full.build_layer_ce_masks(
+        torch.tensor([enc["music_ids"][1:]], dtype=torch.long),
+        torch.tensor([15], dtype=torch.long),
+        vocab_size=747,
+    )
+    assert bool(suppress_14[0, 746].item()) is True
+    assert bool(suppress_15[0, 746].item()) is False
+
+    # Backward-compat 746-vocab mask build still works without index error.
+    _, suppress_746 = bekern_full.build_layer_ce_masks(
+        torch.tensor([[bekern_full.FULL_TOKEN_TO_ID["clef-G-2"]]], dtype=torch.long),
+        torch.tensor([15], dtype=torch.long),
+        vocab_size=746,
+    )
+    assert suppress_746.shape == (1, 746)
+
+    # FSA: 747-vocab state accepts <part_name> + mid-bar <inst-change> <transpose>;
+    # 746-vocab state blocks ID 746 so iter19 checkpoints never index out of bounds.
+    st746 = bekern_full.BekernFullGrammarState(strict=False, vocab_size=746)
+    allowed_746, _ = st746.allowed()
+    assert 746 not in allowed_746
+
+    st747 = bekern_full.BekernFullGrammarState(strict=False, vocab_size=747)
+    for tid in enc["music_ids"][1:-1]:
+        allowed_747, _ = st747.allowed()
+        assert tid in allowed_747, f"token {bekern_full.FULL_ID_TO_TOKEN[tid]!r} (id={tid}) blocked by 747 FSA"
+        st747.step(tid)
+        assert not st747.broken
+
+
+def test_part_name_and_midbar_transpose_rust_musicxml_roundtrip():
+    """End-to-end Rust assembly-serialize exports <part-name> and mid-bar doubling <transpose> cleanly."""
+    import xml.etree.ElementTree as ET
+    import dual_verifier
+
+    exe = dual_verifier.find_assembly_serialize_bin()
+    if exe is None or not exe.exists():
+        pytest.skip("assembly-serialize binary not built")
+
+    toks = (
+        "<schema:full> "
+        "<part> <part_name> Flute </text_span> <staff-def> clef-G-2 key+0 time-4-4 "
+        "voice-1 half C 5 <inst-change> <transpose> 7 12 half D 5 bar "
+        "<inst-change> <transpose> 0 0 voice-1 whole E 5 bar "
+        "<dir> @1 To Piccolo </text_span> <dir> @2 To Flute </text_span>"
+    ).split()
+    xml_text = dual_verifier.bekern_to_musicxml(toks, aser_bin=exe, use_fallback=False)
+    assert xml_text is not None and "<score-partwise" in xml_text
+    root = ET.fromstring(xml_text)
+    part_names = [el.text for el in root.findall(".//part-list/score-part/part-name")]
+    assert part_names == ["Flute"], f"expected ['Flute'], got {part_names}"
+    assert "<octave-change>1</octave-change>" in xml_text
+    assert "<transpose><diatonic>0</diatonic><chromatic>0</chromatic></transpose>" in xml_text

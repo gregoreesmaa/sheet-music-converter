@@ -58,6 +58,9 @@ __all__ = [
     "EOS_ID",
     "SYS_ID",
     "LEGACY_VOCAB_SIZE",
+    "LEGACY_FULL_VOCAB_SIZE",
+    "COMPAT_FULL_VOCAB_SIZES",
+    "is_bekern_full_vocab_size",
     "MUSIC_VOCAB_END",
     "FULL_VOCAB_SIZE",
     "FULL_VOCAB",
@@ -249,13 +252,16 @@ LAYER2_NEW_TOKENS: Tuple[str, ...] = (
     "harmonics",
 )
 
-TEXT_SPAN_OPEN_TOKENS: Tuple[str, ...] = (
+_BASE_TEXT_SPAN_OPEN_TOKENS: Tuple[str, ...] = (
     "<sys_lyr>",
     "<harm>",
     "<tempo>",
     "<dir>",
     "<reh>",
     "<fb>",
+)
+TEXT_SPAN_OPEN_TOKENS: Tuple[str, ...] = _BASE_TEXT_SPAN_OPEN_TOKENS + (
+    "<part_name>",
 )
 TEXT_SPAN_CLOSE_TOKEN: str = "</text_span>"
 
@@ -268,12 +274,15 @@ LAYER3_LYRIC_MARKERS: Tuple[str, ...] = (
 LAYER3_ANCHORS: Tuple[str, ...] = tuple(f"@{i}" for i in range(256))
 LAYER3_VERSES: Tuple[str, ...] = tuple(f"v={i}" for i in range(1, 9))
 
+# Strictly append-only: preserve 746-vocab indices 0..745 bit-for-bit for iter19
+# checkpoint backward compatibility and append `<part_name>` at index 746 (VARIANCE.md v3 §1.3).
 LAYER3_TOKENS: Tuple[str, ...] = (
-    TEXT_SPAN_OPEN_TOKENS
+    _BASE_TEXT_SPAN_OPEN_TOKENS
     + (TEXT_SPAN_CLOSE_TOKEN,)
     + LAYER3_LYRIC_MARKERS
     + LAYER3_ANCHORS
     + LAYER3_VERSES
+    + ("<part_name>",)
 )
 
 MODE_SWITCH_TOKENS: Tuple[str, ...] = TEXT_SPAN_OPEN_TOKENS + (TEXT_SPAN_CLOSE_TOKEN,)
@@ -314,6 +323,13 @@ def build_bekern_full_vocab() -> Tuple[List[str], Dict[str, int], Dict[int, str]
 
 FULL_VOCAB, FULL_TOKEN_TO_ID, FULL_ID_TO_TOKEN, MUSIC_VOCAB_END = build_bekern_full_vocab()
 FULL_VOCAB_SIZE: int = len(FULL_VOCAB)
+LEGACY_FULL_VOCAB_SIZE: int = 746
+COMPAT_FULL_VOCAB_SIZES: FrozenSet[int] = frozenset((LEGACY_FULL_VOCAB_SIZE, FULL_VOCAB_SIZE))
+
+
+def is_bekern_full_vocab_size(vocab_size: Optional[int]) -> bool:
+    """Return True for any append-only ``bekern-full`` vocab size (746 iter19 or 747 iter20+)."""
+    return vocab_size is not None and int(vocab_size) in COMPAT_FULL_VOCAB_SIZES
 
 SCHEMA_TOKEN_IDS: FrozenSet[int] = frozenset(FULL_TOKEN_TO_ID[t] for t in SCHEMA_TOKENS)
 TEXT_SPAN_OPEN_TOKEN_IDS: FrozenSet[int] = frozenset(
@@ -1073,7 +1089,9 @@ class BekernFullGrammarState:
         strict: bool = False,
         allow_percussion_tab: bool = False,
         max_tuplet_depth: int = 1,
+        vocab_size: int = FULL_VOCAB_SIZE,
     ) -> None:
+        self.vocab_size: int = int(vocab_size)
         self.music_state = grammar.PrefixState(
             strict=strict,
             allow_percussion_tab=allow_percussion_tab,
@@ -1173,6 +1191,7 @@ class BekernFullGrammarState:
 
     def copy(self) -> "BekernFullGrammarState":
         c = BekernFullGrammarState.__new__(BekernFullGrammarState)
+        c.vocab_size = self.vocab_size
         c.music_state = self.music_state.copy()
         c.pos = self.pos
         c.schema = self.schema
@@ -1285,7 +1304,7 @@ class BekernFullGrammarState:
             else:
                 allow.update(_EXT_MUSIC_PASSTHROUGH_IDS)
             if not self.music_state.has_open_tuplet():
-                allow.update(TEXT_SPAN_OPEN_TOKEN_IDS)
+                allow.update(tid for tid in TEXT_SPAN_OPEN_TOKEN_IDS if tid < self.vocab_size)
 
         return allow, eos_ok
 
