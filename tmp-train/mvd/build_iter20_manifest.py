@@ -151,6 +151,7 @@ DEFAULT_SOURCES: List[Tuple[str, pathlib.Path]] = [
     ("phase1_printed_10k", pathlib.Path(r"D:\tmp\rerender_full\phase1_printed_10k\manifest.jsonl")),
     ("variance_boost_1200", pathlib.Path(r"D:\tmp\rerender_full\variance_boost_1200\manifest.jsonl")),
     ("nonlatin_unicode", pathlib.Path(r"D:\tmp\rerender_full\nonlatin_unicode_boost\manifest.jsonl")),
+    ("nonlatin_unicode_v2", pathlib.Path(r"D:\tmp\rerender_full\nonlatin_unicode_boost_v2\manifest.jsonl")),
     ("instruments_5k", pathlib.Path(r"D:\tmp\rerender_full\instruments_5k\manifest.jsonl")),
     ("jazz_slash_600", pathlib.Path(r"D:\tmp\rerender_full\jazz_slash_600\manifest.jsonl")),
     ("multilingual_l3_500", pathlib.Path(r"D:\tmp\rerender_full\multilingual_l3_500\manifest.jsonl")),
