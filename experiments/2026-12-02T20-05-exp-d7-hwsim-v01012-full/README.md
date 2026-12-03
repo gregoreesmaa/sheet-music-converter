@@ -1,7 +1,7 @@
 # `2026-12-02T20-05-exp-d7-hwsim-v01012-full` — `hw-score-sim@08f5148` Round-19 `v0.10.12` Native `bekern --full` Full-Page Synthesis (`EXP-D7`)
 
 - **Experiment ID:** `2026-12-02T20-05-exp-d7-hwsim-v01012-full` (`EXP-D7`)
-- **Status:** `QUEUED / RUNNING` (Kaggle CPU `gregoreesmaa/omr-exp-d7-hwsim-v01012-full`, `0` GPU burn)
+- **Status:** `COMPLETED — PROMOTE` (Kaggle CPU `gregoreesmaa/omr-exp-d7-hwsim-v01012-full`, `4,500 / 4,500` pages, `8.97 h`, `0` GPU burn; see [OUTCOME.md](OUTCOME.md))
 - **Priority:** `P0`
 - **Primary Platform:** **Kaggle CPU** (`enable_gpu: false`, `0` GPU quota burn, `<= 11 h` soft time budget, `< 5 GB` disk footprint)
 - **Predecessor:** `EXP-D6` (`4,106 / 4,500` `hw-score-sim@c6d7f06` native `bekern --full` pages, `layer_mask=15` `73.48%`, `PROMOTE -> iter19 Stage 2`)
