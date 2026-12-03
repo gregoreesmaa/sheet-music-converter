@@ -1,0 +1,18 @@
+{
+  "id": "gregoreesmaa/omr-ns-v4-wave5-exp-l1-400-t4",
+  "title": "omr-ns-v4-wave5-exp-l1-400-t4",
+  "code_file": "run_ns_v4_wave5_t4.py",
+  "language": "python",
+  "kernel_type": "script",
+  "is_private": true,
+  "enable_gpu": true,
+  "enable_tpu": false,
+  "enable_internet": true,
+  "dataset_sources": [
+    "gregoreesmaa/omr-hf-auth",
+    "gregoreesmaa/omr-ns-v4-wave5-input"
+  ],
+  "competition_sources": [],
+  "kernel_sources": [],
+  "model_sources": []
+}
