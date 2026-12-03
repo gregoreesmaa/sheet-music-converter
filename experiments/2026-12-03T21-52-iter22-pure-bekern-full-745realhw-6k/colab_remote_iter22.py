@@ -123,6 +123,8 @@ def _download_and_extract_shards(
 
 def main() -> int:
     os.environ.setdefault("HF_XET_HIGH_PERFORMANCE", "1")
+    os.environ.setdefault("TORCHINDUCTOR_CACHE_DIR", "/content/inductor_cache")
+    os.environ.setdefault("TORCHINDUCTOR_FX_GRAPH_CACHE", "1")
     spec: Dict[str, Any] = json.loads(SPEC_PATH.read_text(encoding="utf-8"))
     token = TOKEN_PATH.read_text(encoding="utf-8").strip()
     os.environ["HF_TOKEN"] = token
@@ -188,7 +190,7 @@ def main() -> int:
             out_dir=str(perf_dir),
             inputs=spec.get("input_flags", {}),
             init_from=str(init_from) if init_from else None,
-            overrides=[*spec.get("overrides", []), "log-every=5", "eval-every=999999", "save-every-minutes=999"],
+            overrides=[*spec.get("overrides", []), "log-every=1", "eval-every=999999", "save-every-minutes=999"],
             steps=20,
             vram_gb=None,
         )
