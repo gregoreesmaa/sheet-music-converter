@@ -315,14 +315,32 @@ def test_ranked_candidates_and_pooled_pseudo_dedup(tmp_path: pathlib.Path) -> No
     mxl_f.write_bytes(b"PK")
     krn_f = tmp_path / "b.krn"
     krn_f.write_text("**kern\n", encoding="utf-8")
+    mscx_f = tmp_path / "c.mscx"
+    mscx_f.write_text("<museScore/>", encoding="utf-8")
+    json_f = tmp_path / "d.json"
+    json_f.write_text("{}", encoding="utf-8")
 
     ranked_p = tmp_path / "ranked.jsonl"
     rows = [
         {
             "manuscript_page_path": str(tmp_path / "p1.jpg"),
+            "matched_digital_score_path": str(json_f),
+            "priority_tier": "T_single_or_unknown",
+            "priority_rank": 9,
+            "is_file_on_disk": True,
+        },
+        {
+            "manuscript_page_path": str(tmp_path / "p1.jpg"),
             "matched_digital_score_path": str(krn_f),
             "priority_tier": "T_other_multistaff",
             "priority_rank": 5,
+            "is_file_on_disk": True,
+        },
+        {
+            "manuscript_page_path": str(tmp_path / "p1.jpg"),
+            "matched_digital_score_path": str(mscx_f),
+            "priority_tier": "T3_keyboard_piano",
+            "priority_rank": 3,
             "is_file_on_disk": True,
         },
         {
@@ -336,13 +354,15 @@ def test_ranked_candidates_and_pooled_pseudo_dedup(tmp_path: pathlib.Path) -> No
     ranked_p.write_text("\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8")
 
     by_img, all_rows = agb.load_ranked_candidates(ranked_p)
-    assert len(all_rows) == 2
+    assert len(all_rows) == 4
     img_key = os.path.normpath(str(tmp_path / "p1.jpg")).lower()
-    assert len(by_img[img_key]) == 2
-    # T4 sorted before T_other
+    assert len(by_img[img_key]) == 4
+    # T4 -> T3 -> T_other -> T_single
     assert by_img[img_key][0]["priority_tier"] == "T4_string_quartet"
     assert by_img[img_key][0]["is_xml_parseable"] is True
-    assert by_img[img_key][1]["is_xml_parseable"] is False
+    assert by_img[img_key][1]["is_xml_parseable"] is True  # .mscx
+    assert by_img[img_key][2]["is_xml_parseable"] is True  # .krn
+    assert by_img[img_key][3]["is_xml_parseable"] is False  # .json
 
     # Pooled pseudolabels keep highest (ckpt_step, mtp_acc)
     m1 = tmp_path / "m1.jsonl"
@@ -537,6 +557,118 @@ def test_harvest_variance_provenance_and_extractors() -> None:
     assert row["style_bucket"]
     assert row["purpose_bucket"]
     assert row["instrumentation_tier"]
+
+
+# ---------------------------------------------------------------------------
+# 9. Humdrum `.krn` & MuseScore `.mscx`/`.mscz` Digital Score Conversion
+# ---------------------------------------------------------------------------
+
+
+def test_read_krn_score_and_dp_alignment(tmp_path: pathlib.Path) -> None:
+    krn_content = "\n".join(
+        [
+            "!!!OTL: Synthetic Kern Test",
+            "**kern",
+            "*clefG2",
+            "*k[]",
+            "*M4/4",
+            "=1",
+            "4c",
+            "4e",
+            "4g",
+            "4f#",
+            "=2",
+            "4g",
+            "4b-",
+            "4a",
+            "4d",
+            "=3",
+            "4e",
+            "4cc",
+            "4b",
+            "4g#",
+            "=4",
+            "4a",
+            "4f",
+            "4d",
+            "4g",
+            "==",
+            "*-",
+        ]
+    )
+    krn_path = tmp_path / "synthetic.krn"
+    krn_path.write_text(krn_content + "\n", encoding="utf-8")
+    cache_dir = tmp_path / "xml_cache"
+
+    xml_b1 = agb.read_mxl_xml_bytes(krn_path, cache_dir=cache_dir)
+    cached_files = list(cache_dir.glob("krn_*.musicxml"))
+    assert len(cached_files) == 1
+    # Deterministic cache hit returns identical bytes
+    xml_b2 = agb.read_mxl_xml_bytes(krn_path, cache_dir=cache_dir)
+    assert xml_b1 == xml_b2
+
+    measures, meta = agb.extract_mxl_measures(xml_b1)
+    assert meta["n_staves"] == 1
+    assert meta["n_measures"] == 4
+    assert measures[0].melody_pitches == (60, 64, 67, 66)
+
+    sys0 = agb.parse_bekern_system_signature(_notes_to_bekern_v2a(SAMPLE_MEASURES[0:2]), 0)
+    sys1 = agb.parse_bekern_system_signature(_notes_to_bekern_v2a(SAMPLE_MEASURES[2:4]), 1)
+    aln = agb.align_systems_to_measures([sys0, sys1], measures)
+    assert aln is not None
+    assert aln.measure_ranges == [[1, 2], [3, 4]]
+    assert aln.min_sys_score >= 0.99
+    assert aln.min_pitch_score >= 0.99
+
+
+def test_read_mscx_score_isolated_env_and_cache(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    mscx_path = tmp_path / "chorale.mscx"
+    mscx_path.write_text("<museScore version='4.0'></museScore>", encoding="utf-8")
+    fake_ms = tmp_path / "MuseScore4.exe"
+    fake_ms.write_bytes(b"stub")
+    cache_dir = tmp_path / "xml_cache"
+    expected_xml = _make_musicxml(SAMPLE_MEASURES[:2], n_staves=2, work_title="Chorale MSCX")
+
+    monkeypatch.setenv("QT_QPA_PLATFORM", "offscreen")
+    calls: list[dict[str, object]] = []
+
+    def _fake_run(cmd, env=None, **kwargs):
+        calls.append({"cmd": list(cmd), "env": dict(env or {})})
+        out_xml = pathlib.Path(cmd[cmd.index("-o") + 1])
+        out_xml.parent.mkdir(parents=True, exist_ok=True)
+        out_xml.write_bytes(expected_xml)
+
+        class _Res:
+            returncode = 0
+            stdout = ""
+            stderr = ""
+
+        return _Res()
+
+    monkeypatch.setattr(agb.subprocess, "run", _fake_run)
+
+    xml_b1 = agb.read_mxl_xml_bytes(mscx_path, cache_dir=cache_dir, musescore_bin=fake_ms)
+    assert xml_b1 == expected_xml
+    assert len(calls) == 1
+    env_used = calls[0]["env"]
+    assert "QT_QPA_PLATFORM" not in env_used
+    assert str(env_used["TEMP"]).lower().startswith(r"d:\tmp\rerender_full\tmp")
+    assert str(env_used["LOCALAPPDATA"]).lower().startswith(r"d:\tmp\rerender_full")
+
+    # Second call MUST hit cache_dir without invoking MuseScore again
+    xml_b2 = agb.read_mxl_xml_bytes(mscx_path, cache_dir=cache_dir, musescore_bin=fake_ms)
+    assert xml_b2 == expected_xml
+    assert len(calls) == 1
+
+
+def test_read_unsupported_extension_raises(tmp_path: pathlib.Path) -> None:
+    bad = tmp_path / "score.json"
+    bad.write_text("{}", encoding="utf-8")
+    with pytest.raises(ValueError, match="Unsupported digital score extension"):
+        agb.read_mxl_xml_bytes(bad)
+
 
 
 

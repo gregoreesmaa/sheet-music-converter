@@ -51,6 +51,7 @@ import hashlib
 import json
 import math
 import re
+import shutil
 import subprocess
 import sys
 import unicodedata
@@ -91,6 +92,8 @@ PHOTO_DEGRADE_BIN = (
     / f"photo-degrade{_BIN_EXT}"
 )
 MSCZ_RS_DIR = pathlib.Path(r"C:\Users\grego\projects\mscz-rs")
+MUSESCORE_BIN = pathlib.Path(r"C:\Program Files\MuseScore 4\bin\MuseScore4.exe")
+RERENDER_ROOT = pathlib.Path(r"D:\tmp\rerender_full")
 
 DEFAULT_PSEUDO_MANIFEST = pathlib.Path(
     r"D:\tmp\real-hw-pseudolabels-v4-goldpool996\manifest_real_hw_pseudo.jsonl"
@@ -213,7 +216,8 @@ PRIORITY_TIER_ORDER: Dict[str, int] = {
     "T_single_or_unknown": 4,
 }
 
-XML_SCORE_EXTS: Set[str] = {".mxl", ".musicxml", ".xml"}
+XML_SCORE_EXTS: Set[str] = {".mxl", ".musicxml", ".xml", ".mscx", ".mscz", ".krn"}
+SUPPORTED_SCORE_EXTS: Set[str] = XML_SCORE_EXTS
 
 DEFAULT_PSEUDO_MANIFESTS_ALL7: Tuple[pathlib.Path, ...] = (
     pathlib.Path(r"D:\tmp\real-hw-pseudolabels-v1\manifest_real_hw_pseudo.jsonl"),
@@ -885,9 +889,135 @@ def _intervals_to_bigrams(intervals: Sequence[int]) -> Dict[Tuple[int, int], int
     return bg
 
 
-def read_mxl_xml_bytes(score_path: pathlib.Path) -> bytes:
-    """Read raw MusicXML bytes from a `.mxl` (ZIP) or plain `.musicxml`/`.xml` file."""
-    if score_path.suffix.lower() == ".mxl":
+def _build_isolated_musescore_env(temp_subdir: pathlib.Path) -> Dict[str, str]:
+    """Return a MuseScore 4 subprocess env with zero C: writes and no QT_QPA_PLATFORM."""
+    env = dict(os.environ)
+    # CRITICAL Windows MuseScore 4 gotcha: NEVER set QT_QPA_PLATFORM=offscreen
+    env.pop("QT_QPA_PLATFORM", None)
+    temp_subdir.mkdir(parents=True, exist_ok=True)
+    appdata_local = RERENDER_ROOT / "appdata" / "local"
+    appdata_roaming = RERENDER_ROOT / "appdata" / "roaming"
+    xdg_cache = RERENDER_ROOT / "xdg" / "cache"
+    xdg_config = RERENDER_ROOT / "xdg" / "config"
+    xdg_data = RERENDER_ROOT / "xdg" / "data"
+    for d in (appdata_local, appdata_roaming, xdg_cache, xdg_config, xdg_data):
+        d.mkdir(parents=True, exist_ok=True)
+    env["TEMP"] = str(temp_subdir)
+    env["TMP"] = str(temp_subdir)
+    env["TMPDIR"] = str(temp_subdir)
+    env["LOCALAPPDATA"] = str(appdata_local)
+    env["APPDATA"] = str(appdata_roaming)
+    env["XDG_CACHE_HOME"] = str(xdg_cache)
+    env["XDG_CONFIG_HOME"] = str(xdg_config)
+    env["XDG_DATA_HOME"] = str(xdg_data)
+    return env
+
+
+def convert_krn_to_musicxml_bytes(
+    krn_path: pathlib.Path,
+    cache_dir: Optional[pathlib.Path] = None,
+) -> bytes:
+    """Deterministically convert a Humdrum `.krn` file to MusicXML bytes via music21.
+
+    Uses in-memory `parseData(..., format="humdrum")` (no pickle cache on disk) and
+    `GeneralObjectExporter` with a `makeNotation=False` fallback for irregular measures.
+    When `cache_dir` is provided, caches converted bytes atomically under `cache_dir`.
+    """
+    raw = krn_path.read_bytes()
+    src_sha = hashlib.sha256(raw).hexdigest()
+    cached: Optional[pathlib.Path] = None
+    if cache_dir is not None:
+        cache_dir.mkdir(parents=True, exist_ok=True)
+        cached = cache_dir / f"krn_{src_sha[:16]}.musicxml"
+        if cached.is_file() and cached.stat().st_size > 0:
+            return cached.read_bytes()
+
+    import music21
+    from music21.musicxml import m21ToXml
+
+    krn_text = raw.decode("utf-8", errors="replace")
+    sc = music21.converter.parseData(krn_text, format="humdrum")
+    try:
+        xml_bytes = m21ToXml.GeneralObjectExporter(sc).parse()
+    except Exception:
+        gex = m21ToXml.GeneralObjectExporter(sc)
+        gex.makeNotation = False
+        xml_bytes = gex.parse()
+
+    if not isinstance(xml_bytes, (bytes, bytearray)) or not xml_bytes:
+        raise ValueError(f"Empty MusicXML produced from {krn_path}")
+    xml_bytes = bytes(xml_bytes)
+    root = ET.fromstring(xml_bytes)
+    if not root.findall("part"):
+        raise ValueError(f"No <part> elements in converted MusicXML from {krn_path}")
+
+    if cached is not None:
+        tmp_out = cached.with_suffix(f".tmp.{os.getpid()}")
+        tmp_out.write_bytes(xml_bytes)
+        os.replace(tmp_out, cached)
+    return xml_bytes
+
+
+def convert_mscx_to_musicxml_bytes(
+    mscx_path: pathlib.Path,
+    cache_dir: Optional[pathlib.Path] = None,
+    musescore_bin: pathlib.Path = MUSESCORE_BIN,
+) -> bytes:
+    """Deterministically convert a MuseScore `.mscx`/`.mscz` file to MusicXML bytes.
+
+    Invokes headless `MuseScore4.exe -o <tmp.musicxml> <input>` with an isolated
+    per-invocation `D:\\tmp\\rerender_full\\tmp\\...` TEMP shard and no `QT_QPA_PLATFORM`.
+    """
+    raw = mscx_path.read_bytes()
+    src_sha = hashlib.sha256(raw).hexdigest()
+    cached: Optional[pathlib.Path] = None
+    if cache_dir is not None:
+        cache_dir.mkdir(parents=True, exist_ok=True)
+        cached = cache_dir / f"mscx_{src_sha[:16]}.musicxml"
+        if cached.is_file() and cached.stat().st_size > 0:
+            return cached.read_bytes()
+
+    if not musescore_bin.is_file():
+        raise FileNotFoundError(f"MuseScore binary not found: {musescore_bin}")
+
+    work_tmp = RERENDER_ROOT / "tmp" / f"align_ms_{os.getpid()}_{src_sha[:10]}"
+    env = _build_isolated_musescore_env(work_tmp)
+    tmp_xml = work_tmp / f"out_{src_sha[:10]}.musicxml"
+    try:
+        r = subprocess.run(
+            [str(musescore_bin), "-o", str(tmp_xml), str(mscx_path)],
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+        if r.returncode != 0 or not tmp_xml.is_file() or tmp_xml.stat().st_size == 0:
+            err = (r.stderr or r.stdout or f"rc={r.returncode}").strip().splitlines()
+            tail = err[-1][:120] if err else f"rc={r.returncode}"
+            raise RuntimeError(f"musescore_mscx_convert_failed:{tail}")
+        xml_bytes = tmp_xml.read_bytes()
+    finally:
+        shutil.rmtree(work_tmp, ignore_errors=True)
+
+    root = ET.fromstring(xml_bytes)
+    if not root.findall("part"):
+        raise ValueError(f"No <part> elements in converted MusicXML from {mscx_path}")
+
+    if cached is not None:
+        tmp_out = cached.with_suffix(f".tmp.{os.getpid()}")
+        tmp_out.write_bytes(xml_bytes)
+        os.replace(tmp_out, cached)
+    return xml_bytes
+
+
+def read_mxl_xml_bytes(
+    score_path: pathlib.Path,
+    cache_dir: Optional[pathlib.Path] = None,
+    musescore_bin: pathlib.Path = MUSESCORE_BIN,
+) -> bytes:
+    """Read or convert digital score bytes (`.mxl`, `.musicxml`, `.xml`, `.krn`, `.mscx`, `.mscz`) to MusicXML."""
+    ext = score_path.suffix.lower()
+    if ext == ".mxl":
         with zipfile.ZipFile(score_path, "r") as zf:
             names = zf.namelist()
             # Prefer container.xml rootfile if present
@@ -912,7 +1042,15 @@ def read_mxl_xml_bytes(score_path: pathlib.Path) -> bytes:
             if not xml_names:
                 raise ValueError(f"No MusicXML payload found in {score_path}")
             return zf.read(xml_names[0])
-    return score_path.read_bytes()
+    if ext in (".musicxml", ".xml"):
+        return score_path.read_bytes()
+    if ext == ".krn":
+        return convert_krn_to_musicxml_bytes(score_path, cache_dir=cache_dir)
+    if ext in (".mscx", ".mscz"):
+        return convert_mscx_to_musicxml_bytes(
+            score_path, cache_dir=cache_dir, musescore_bin=musescore_bin
+        )
+    raise ValueError(f"Unsupported digital score extension: {ext or '<none>'}")
 
 
 def extract_mxl_measures(
@@ -1801,7 +1939,7 @@ def run_pipeline(
             mxl_cache[key] = {"error": f"missing_mxl:{sp.name}"}
             return mxl_cache[key]
         try:
-            xml_bytes = read_mxl_xml_bytes(sp)
+            xml_bytes = read_mxl_xml_bytes(sp, cache_dir=xml_cache_dir)
             sha = hashlib.sha256(xml_bytes).hexdigest()
             fp_hit = blocklist.check_xml_fingerprint(xml_bytes)
             measures, meta = extract_mxl_measures(xml_bytes)
@@ -2315,7 +2453,7 @@ def run_ranked_pipeline(
             mxl_cache[key] = {"error": f"non_xml_ext:{sp.suffix.lower()}"}
             return mxl_cache[key]
         try:
-            xml_bytes = read_mxl_xml_bytes(sp)
+            xml_bytes = read_mxl_xml_bytes(sp, cache_dir=xml_cache_dir)
             sha = hashlib.sha256(xml_bytes).hexdigest()
             fp_hit = blocklist.check_xml_fingerprint(xml_bytes)
             measures, meta = extract_mxl_measures(xml_bytes)
