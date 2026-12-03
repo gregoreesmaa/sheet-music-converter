@@ -281,9 +281,14 @@ def infer_era(row: Dict[str, Any], domain: str) -> str:
     if raw in ("<=18c", "19c", "20c_21c"):
         return raw
     prov = row.get("provenance") if isinstance(row.get("provenance"), dict) else {}
-    p_era = str(prov.get("era") or prov.get("era_bucket") or "").strip()
+    p_era = str(row.get("era_bucket") or prov.get("era") or prov.get("era_bucket") or "").strip()
     if p_era in ("<=18c", "19c", "20c_21c"):
         return p_era
+    p_era_low = p_era.lower()
+    if p_era_low in ("folk_choral_jazz", "stage_salon_pedagogy", "early20c_modernist", "contemporary_21c", "modern_20c21c"):
+        return "20c_21c"
+    if p_era_low in ("18c", "18c19c", "baroque", "classical"):
+        return "<=18c"
     if domain == "neg_control":
         return "unknown"
 
@@ -292,16 +297,18 @@ def infer_era(row: Dict[str, Any], domain: str) -> str:
         + " "
         + str(row.get("source") or "")
         + " "
+        + str(row.get("archive") or "")
+        + " "
         + str(row.get("source_score") or "")
         + " "
         + str(row.get("group") or "")
     ).lower()
-    if any(k in src for k in ("bach", "bwv", "mozart", "haydn", "handel", "vivaldi", "baroque", "18c", "rism_18")):
-        return "<=18c"
-    if any(k in src for k in ("lieder", "schubert", "schumann", "brahms", "chopin", "beethoven", "mendelssohn", "quartet", "romantic", "19c", "viardot")):
-        return "19c"
-    if any(k in src for k in ("jazz", "modern", "20c", "21c", "pdmx", "real_book", "swing", "nonlatin", "multilingual", "pop", "contemporary")):
+    if any(k in src for k in ("20c21c", "jazz", "modern", "20c", "21c", "pdmx", "real_book", "swing", "nonlatin", "multilingual", "pop", "contemporary")):
         return "20c_21c"
+    if any(k in src for k in ("bach", "bwv", "mozart", "haydn", "handel", "vivaldi", "baroque", "18c", "rism", "slub", "onb", "bsb")):
+        return "<=18c"
+    if any(k in src for k in ("lieder", "schubert", "schumann", "brahms", "chopin", "beethoven", "mendelssohn", "quartet", "romantic", "19c", "viardot", "polona", "pdm-openscore")):
+        return "19c"
     return "19c"
 
 
@@ -681,8 +688,9 @@ def canonicalize_row(
         final_bekerns: List[str] = []
     else:
         bv = str(raw.get("bekern_version") or "").strip().lower()
-        if bv != "full":
-            stats[f"rej:bekern_version_{bv or 'unset'}"] += 1
+        schema = str(raw.get("schema") or "").strip().lower()
+        if bv != "full" and schema != "bekern-full":
+            stats[f"rej:bekern_version_{bv or schema or 'unset'}"] += 1
             return None
         final_bekerns_opt, has_harm, s0_head, bk_err = check_and_nfc_bekerns(
             list(raw.get("bekerns") or []), nfc_dir
