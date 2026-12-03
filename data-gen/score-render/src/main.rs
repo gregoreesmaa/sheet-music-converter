@@ -793,17 +793,11 @@ impl ScoreRenderer for MuseScoreRenderer {
             o.warnings.push("musescore --export-to exited non-zero; used stub fallback".into());
             return Ok(o);
         }
-        let mut pages: Vec<String> = fs::read_dir(out_dir)
+        let after_png: Vec<PathBuf> = fs::read_dir(out_dir)
             .map_err(|e| format!("list {}: {e}", out_dir.display()))?
             .filter_map(|e| e.ok().map(|e| e.path()))
-            .filter(|p| {
-                !before.contains(p)
-                    && p.extension().and_then(|x| x.to_str()).map(|x| x.eq_ignore_ascii_case("png")).unwrap_or(false)
-                    && p.file_stem().and_then(|s| s.to_str()).map(|s| s.starts_with(stem)).unwrap_or(false)
-            })
-            .filter_map(|p| p.file_name().and_then(|s| s.to_str()).map(|s| s.to_string()))
             .collect();
-        pages.sort();
+        let pages = new_unit_files(&before, &after_png, stem, "png");
         if pages.is_empty() {
             if self.require_backend {
                 return Err("refusing stub fallback: musescore export produced no PNG and --require-backend is set".into());
@@ -832,17 +826,10 @@ impl ScoreRenderer for MuseScoreRenderer {
         // empties `symbols`; PNG + MusicXML output is unaffected.
         let mut symbols = Vec::new();
         if run_export(&out_dir.join(format!("{stem}.svg"))).unwrap_or(false) {
-            let svg_files: Vec<String> = fs::read_dir(out_dir)
-                .map(|rd| rd.filter_map(|e| e.ok().map(|e| e.path())).collect::<Vec<PathBuf>>())
-                .unwrap_or_default()
-                .into_iter()
-                .filter(|p| {
-                    !before.contains(p)
-                        && p.extension().and_then(|x| x.to_str()).map(|x| x.eq_ignore_ascii_case("svg")).unwrap_or(false)
-                        && p.file_stem().and_then(|s| s.to_str()).map(|s| s.starts_with(stem)).unwrap_or(false)
-                })
-                .filter_map(|p| p.file_name().and_then(|s| s.to_str()).map(|s| s.to_string()))
-                .collect();
+            let after_svg: Vec<PathBuf> = fs::read_dir(out_dir)
+                .map(|rd| rd.filter_map(|e| e.ok().map(|e| e.path())).collect())
+                .unwrap_or_default();
+            let svg_files = new_unit_files(&before, &after_svg, stem, "svg");
             match &self.symbox_bin {
                 Some(bin) => {
                     let pairs = pair_page_files(&pages, &svg_files);

@@ -584,8 +584,10 @@ fn init_fresh_state(path: &Path, seed: u64) -> Result<(), String> {
 
 fn append_state(path: &Path, stage: &str, unit: &str) -> Result<(), String> {
     if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)
-            .map_err(|e| format!("cannot create state dir {}: {e}", parent.display()))?;
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent)
+                .map_err(|e| format!("cannot create state dir {}: {e}", parent.display()))?;
+        }
     }
     use std::io::Write as _;
     let mut f = fs::OpenOptions::new()

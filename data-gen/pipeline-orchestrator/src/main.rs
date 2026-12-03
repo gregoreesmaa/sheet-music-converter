@@ -429,11 +429,17 @@ impl State {
 
     fn fresh(path: &Path, seed: u64) -> Result<Self, String> {
         if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent)
-                .map_err(|e| format!("cannot create {}: {e}", parent.display()))?;
+            if !parent.as_os_str().is_empty() {
+                fs::create_dir_all(parent)
+                    .map_err(|e| format!("cannot create {}: {e}", parent.display()))?;
+            }
         }
         let header = format!("{STATE_VERSION}\nseed={seed}\n");
-        fs::write(path, header).map_err(|e| format!("cannot write {}: {e}", path.display()))?;
+        let mut tmp_os = path.as_os_str().to_os_string();
+        tmp_os.push(".tmp");
+        let tmp = PathBuf::from(tmp_os);
+        fs::write(&tmp, header).map_err(|e| format!("cannot write {}: {e}", tmp.display()))?;
+        fs::rename(&tmp, path).map_err(|e| format!("cannot rename to {}: {e}", path.display()))?;
         Ok(Self {
             path: path.to_path_buf(),
             done: HashSet::new(),
@@ -545,8 +551,10 @@ fn stage_dir(cfg: &Config, stage: &str) -> PathBuf {
 
 fn write_artifact(path: &Path, body: &str) -> Result<(), String> {
     if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)
-            .map_err(|e| format!("cannot create {}: {e}", parent.display()))?;
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent)
+                .map_err(|e| format!("cannot create {}: {e}", parent.display()))?;
+        }
     }
     // Write-then-rename so a killed run never leaves a half-written file
     // that a later --resume would mistake for complete.
@@ -636,8 +644,10 @@ fn render_notes_to_jpeg(notes: &[Note], systems: u64, w: u32, h: u32, quality: u
 
 fn write_bytes_artifact(path: &Path, bytes: &[u8]) -> Result<(), String> {
     if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)
-            .map_err(|e| format!("cannot create {}: {e}", parent.display()))?;
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent)
+                .map_err(|e| format!("cannot create {}: {e}", parent.display()))?;
+        }
     }
     let tmp = path.with_extension("tmp");
     fs::write(&tmp, bytes).map_err(|e| format!("cannot write {}: {e}", tmp.display()))?;
@@ -925,23 +935,27 @@ fn run() -> Result<i32, String> {
         .map_err(|e| format!("cannot create {}: {e}", cfg.out_dir.display()))?;
 
     let mut state = if args.resume {
-        let st = State::load(&cfg.state_file);
-        // Guard against resuming a different dataset.
-        if let Ok(text) = fs::read_to_string(&cfg.state_file) {
-            for line in text.lines() {
-                if let Some(seed) = line.strip_prefix("seed=") {
-                    if seed.trim() != cfg.seed.to_string() {
-                        return Err(format!(
-                            "state file {} belongs to seed={seed}, but this run uses seed={} \
-                             (drop --resume or point [global].state_file elsewhere)",
-                            cfg.state_file.display(),
-                            cfg.seed
-                        ));
+        if !cfg.state_file.exists() {
+            State::fresh(&cfg.state_file, cfg.seed)?
+        } else {
+            let st = State::load(&cfg.state_file);
+            // Guard against resuming a different dataset.
+            if let Ok(text) = fs::read_to_string(&cfg.state_file) {
+                for line in text.lines() {
+                    if let Some(seed) = line.strip_prefix("seed=") {
+                        if seed.trim() != cfg.seed.to_string() {
+                            return Err(format!(
+                                "state file {} belongs to seed={seed}, but this run uses seed={} \
+                                 (drop --resume or point [global].state_file elsewhere)",
+                                cfg.state_file.display(),
+                                cfg.seed
+                            ));
+                        }
                     }
                 }
             }
+            st
         }
-        st
     } else {
         State::fresh(&cfg.state_file, cfg.seed)?
     };
