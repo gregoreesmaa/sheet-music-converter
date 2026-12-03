@@ -461,6 +461,40 @@ def get_image_dims(img_path: pathlib.Path, row: Dict[str, Any]) -> Tuple[int, in
         return im.size
 
 
+def ensure_photo_jpg_path(
+    img_path: pathlib.Path,
+    photo_rename_dir: pathlib.Path,
+    max_width: int = 2480,
+) -> Tuple[pathlib.Path, int, int]:
+    """Ensure an already-photo-degraded image ends in `*_photo.jpg` and has width <= max_width."""
+    h = hashlib.sha256(norm_path(str(img_path)).encode("utf-8")).hexdigest()[:12]
+    safe_stem = re.sub(r"(?:degraded|photo|_d\d+)", "_p", img_path.stem, flags=re.I)
+    dst = photo_rename_dir / h[:2] / f"{safe_stem}_h{h}_photo.jpg"
+    if dst.is_file():
+        with Image.open(dst) as im:
+            return dst, im.width, im.height
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    with Image.open(img_path) as im:
+        im = ImageOps.exif_transpose(im)
+        w, ht = im.size
+        if img_path.suffix.lower() in (".jpg", ".jpeg") and w <= max_width and im.mode == "RGB":
+            try:
+                os.link(img_path, dst)
+                return dst, w, ht
+            except OSError:
+                pass
+        im = im.convert("RGB")
+        if w > max_width:
+            scale = max_width / float(w)
+            ht = max(1, int(round(ht * scale)))
+            im = im.resize((max_width, ht), Image.Resampling.LANCZOS)
+            w = max_width
+        tmp = dst.with_suffix(".tmp.jpg")
+        im.save(tmp, format="JPEG", quality=86, subsampling=2)
+        tmp.replace(dst)
+        return dst, w, ht
+
+
 def clamp_clean_image_to_2480(
     img_path: pathlib.Path,
     clamp_dir: pathlib.Path,
@@ -672,10 +706,10 @@ def canonicalize_row(
     # Enforce photo naming hygiene; defer clean >2480 or false _PRE_DEGRADED_RE match clamping until after balance
     final_img = norm_path(str(img_path))
     needs_clamp = False
+    needs_photo_rename = False
     if capture == "photo":
         if not final_img.lower().endswith("_photo.jpg") or w > 2480:
-            stats["rej:photo_naming_or_width"] += 1
-            return None
+            needs_photo_rename = True
     else:
         if PRE_DEGRADED_RE.search(img_name) or w > 2480:
             needs_clamp = True
@@ -761,6 +795,7 @@ def canonicalize_row(
         "_origin_stream": source_tag,
         "_has_harm": has_harm,
         "_needs_clamp": needs_clamp,
+        "_needs_photo_rename": needs_photo_rename,
     }
     if prov:
         out_row["provenance"] = prov
@@ -858,6 +893,52 @@ def balance_and_assemble(
     kept_printed = pr_priority + pr_legacy_nonharm[:need_legacy]
     by_dom["printed"] = kept_printed
 
+    # 1b. Enforce VARIANCE.md §3.1 [P0] synth_hw era band: 20c_21c in [50%, 65%] (target ~57%), unknown <= 5%
+    hw_sim_rows = by_dom.get("hw_sim", [])
+    if len(hw_sim_rows) >= 20:
+        s_20 = [r for r in hw_sim_rows if r["era"] == "20c_21c"]
+        s_hist = [r for r in hw_sim_rows if r["era"] in ("<=18c", "19c")]
+        s_unk = [r for r in hw_sim_rows if r["era"] == "unknown"]
+        rng.shuffle(s_20)
+        rng.shuffle(s_hist)
+        rng.shuffle(s_unk)
+        if s_20 and s_hist:
+            # Target 57% 20c_21c, 43% historical (<=18c + 19c)
+            max_hist_for_20 = int(round(len(s_20) * (0.43 / 0.57)))
+            max_20_for_hist = int(round(len(s_hist) * (0.57 / 0.43)))
+            kept_20 = s_20[: min(len(s_20), max_20_for_hist)] if len(s_20) / (len(s_20) + len(s_hist)) > 0.64 else s_20
+            kept_hist = s_hist[: min(len(s_hist), max_hist_for_20)] if len(s_20) / (len(s_20) + len(s_hist)) < 0.51 else s_hist
+            known_n = len(kept_20) + len(kept_hist)
+            kept_unk = s_unk[: int(known_n * 0.04)]
+            by_dom["hw_sim"] = kept_20 + kept_hist + kept_unk
+
+    # 1c. Enforce VARIANCE.md §3.1 [P0] real_hw era floors: <=18c <= 45%, 19c >= 20%, 20c_21c >= 35%, unknown <= 5%
+    real_hw_all = [r for k in ("real_hw_gold", "real_hw_pseudo", "real_hw_stitched") for r in by_dom.get(k, [])]
+    if len(real_hw_all) >= 20:
+        r_18 = [r for r in real_hw_all if r["era"] == "<=18c"]
+        r_19 = [r for r in real_hw_all if r["era"] == "19c"]
+        r_20 = [r for r in real_hw_all if r["era"] == "20c_21c"]
+        r_unk = [r for r in real_hw_all if r["era"] == "unknown"]
+        # Only rebalance if we have rows in all required eras and a P0 floor/cap would otherwise trip
+        known_tot = len(r_18) + len(r_19) + len(r_20)
+        if known_tot >= 20 and r_19 and r_20:
+            if (len(r_18) / known_tot > 0.44) or (len(r_19) / known_tot < 0.21) or (len(r_20) / known_tot < 0.36):
+                # Cap each era against the tightest bottleneck so <=18c <= 42%, 19c >= 21%, 20c_21c >= 37%
+                max_total_by_19 = int(len(r_19) / 0.21)
+                max_total_by_20 = int(len(r_20) / 0.37)
+                target_known = min(known_tot, max_total_by_19, max_total_by_20)
+                if target_known >= 20:
+                    rng.shuffle(r_18)
+                    rng.shuffle(r_19)
+                    rng.shuffle(r_20)
+                    rng.shuffle(r_unk)
+                    k_18 = min(len(r_18), int(target_known * 0.40))
+                    k_20 = min(len(r_20), max(int(target_known * 0.38), target_known - k_18 - len(r_19)))
+                    k_19 = min(len(r_19), target_known - k_18 - k_20)
+                    kept_real = r_18[:k_18] + r_19[:k_19] + r_20[:k_20] + r_unk[: int(target_known * 0.04)]
+                    for k in ("real_hw_gold", "real_hw_pseudo", "real_hw_stitched"):
+                        by_dom[k] = [r for r in kept_real if r["domain"] == k]
+
     # 2. Enforce real_hw_pseudo <= 15% of total non-NC music rows (preliminary)
     music_non_pseudo = sum(len(v) for k, v in by_dom.items() if k not in ("neg_control", "real_hw_pseudo"))
     max_pseudo = int(music_non_pseudo * 0.14 / 0.86)
@@ -946,6 +1027,27 @@ def balance_and_assemble(
 
         with ThreadPoolExecutor(max_workers=8) as ex:
             list(ex.map(_do_clamp, to_clamp))
+
+    # 4c. Rename/clamp any kept photo rows missing `*_photo.jpg` suffix or width > 2480 (e.g. EXP-D8)
+    photo_rename_dir = work_dir / "photo_renamed"
+    to_photo_rename: List[Dict[str, Any]] = [
+        r
+        for drows in by_dom.values()
+        for r in drows
+        if r.get("capture") == "photo" and r.get("_needs_photo_rename")
+    ]
+    if to_photo_rename:
+        print(f"[PHOTO-RENAME] Normalizing {len(to_photo_rename)} photo paths to *_photo.jpg (<=2480px)...", flush=True)
+        def _do_photo_rename(row: Dict[str, Any]) -> None:
+            dst, pw, ph = ensure_photo_jpg_path(pathlib.Path(row["image"]), photo_rename_dir, max_width=2480)
+            row["image"] = norm_path(str(dst))
+            row["width"] = int(pw)
+            row["height"] = int(ph)
+            row["orientation"] = "landscape" if pw > ph else "portrait"
+            row["_needs_photo_rename"] = False
+
+        with ThreadPoolExecutor(max_workers=8) as ex:
+            list(ex.map(_do_photo_rename, to_photo_rename))
 
     # 5. Flatten, strip internal keys, deduplicate by image path
     final_rows: List[Dict[str, Any]] = []
