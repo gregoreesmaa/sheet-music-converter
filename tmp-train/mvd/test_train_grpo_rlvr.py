@@ -684,3 +684,230 @@ def test_cli_defaults_and_cpu_smoke_bekern_full_1step():
     # End-to-end main() smoke with --cpu-smoke --bekern-full --max-steps 1
     rc = tgr.main(["--cpu-smoke", "--bekern-full", "--max-steps", "1"])
     assert rc == 0
+
+
+# ---------------------------------------------------------------------------
+# 9. Unlabeled Real-HW Structural GRPO Tests (--unlabeled-hw-manifest / 70/30)
+# ---------------------------------------------------------------------------
+
+def test_unlabeled_structural_reward_valid_vs_broken_loop_trunc_and_sys_consistency():
+    # 1. Valid 2-system bekern with matching expected_sys_count=2.0 -> high reward
+    res_ok = tgr.compute_unlabeled_omr_sequence_reward(
+        _VALID_BEKERN_TWO_SYS, terminated_eos=True, expected_sys_count=2.0
+    )
+    assert res_ok["is_unlabeled"] is True
+    assert res_ok["parse_ok"] is True
+    assert math.isclose(res_ok["r_meter"], 1.0, abs_tol=1e-6)
+    assert math.isclose(res_ok["r_sys_consist"], 1.0, abs_tol=1e-6)
+    assert math.isclose(res_ok["r_density"], 1.0, abs_tol=1e-6)
+    assert res_ok["reward"] > 0.90
+
+    # 2. Valid bekern-full with Layer-3 text spans & dynamics -> also high reward
+    valid_full = (
+        "<schema:full> <tempo> Allegro </text_span> "
+        "clef-G-2 key+0 time-4-4 dyn-f quarter C 4 stacc quarter D 4 quarter E 4 quarter F 4 bar "
+        "half G 4 half A 4 bar <sys> "
+        "clef-G-2 key+0 quarter B 4 quarter C 5 quarter D 5 quarter E 5 bar whole C 5 bar"
+    )
+    res_full = tgr.compute_unlabeled_omr_sequence_reward(
+        valid_full, terminated_eos=True, expected_sys_count=2.0
+    )
+    assert res_full["parse_ok"] is True
+    assert res_full["reward"] > 0.90
+
+    # 3. Empty or syntax-invalid sequence -> 0.0
+    assert tgr.compute_unlabeled_omr_sequence_reward([], terminated_eos=True)["reward"] == 0.0
+    assert tgr.compute_unlabeled_omr_sequence_reward("bar bar bar", terminated_eos=True)["reward"] == 0.0
+
+    # 4. Broken meter -> strictly lower reward
+    broken_meter = (
+        "clef-G-2 key+0 time-4-4 quarter C 4 quarter D 4 quarter E 4 quarter F 4 bar "
+        "quarter G 4 quarter A 4 quarter B 4 bar <sys> "
+        "clef-G-2 key+0 quarter B 4 quarter C 5 quarter D 5 bar whole C 5 bar"
+    )
+    res_bad_meter = tgr.compute_unlabeled_omr_sequence_reward(
+        broken_meter, terminated_eos=True, expected_sys_count=2.0
+    )
+    assert res_bad_meter["r_meter"] < 0.5
+    assert res_bad_meter["reward"] < res_ok["reward"] - 0.25
+
+    # 5. Truncation (terminated_eos=False) -> strictly lower than clean <eos>
+    res_trunc = tgr.compute_unlabeled_omr_sequence_reward(
+        _VALID_BEKERN_TWO_SYS, terminated_eos=False, expected_sys_count=2.0
+    )
+    assert res_trunc["no_eos_penalty"] == 1.0
+    assert res_trunc["reward"] < res_ok["reward"] - 0.25
+
+    # 6. Repetition loop -> heavily penalized
+    unit9 = "quarter C 4 quarter D 4 half E 4"
+    looped = _VALID_BEKERN_TWO_SYS + " " + " ".join([unit9] * 5)
+    res_loop = tgr.compute_unlabeled_omr_sequence_reward(
+        looped, terminated_eos=True, expected_sys_count=2.0
+    )
+    assert res_loop["has_loop"] is True
+    assert res_loop["loop_penalty"] == 1.0
+    assert res_loop["reward"] < 0.25
+
+    # 7. SysCountHead / visual staff-count mismatch (1 system emitted when 4 expected)
+    one_sys = _VALID_BEKERN_FOUR_SYS.split(" <sys> ")[0]
+    res_match4 = tgr.compute_unlabeled_omr_sequence_reward(
+        _VALID_BEKERN_FOUR_SYS, terminated_eos=True, expected_sys_count=4.0
+    )
+    res_drop1of4 = tgr.compute_unlabeled_omr_sequence_reward(
+        one_sys, terminated_eos=True, expected_sys_count=4.0
+    )
+    assert res_drop1of4["n_sys_pred"] == 1
+    assert math.isclose(res_drop1of4["r_sys_consist"], 0.25, abs_tol=1e-6)
+    assert res_drop1of4["dropped_system_penalty"] == 1.0
+    assert res_drop1of4["reward"] < res_match4["reward"] - 0.12
+
+    # 8. Rest-bar collapse (mostly bar-rest) -> penalized via r_density
+    rest_collapse = (
+        "clef-G-2 key+0 time-4-4 quarter C 4 quarter D 4 quarter E 4 quarter F 4 bar "
+        + " ".join(["bar-rest bar"] * 6)
+    )
+    res_rest = tgr.compute_unlabeled_omr_sequence_reward(
+        rest_collapse, terminated_eos=True, expected_sys_count=1.0
+    )
+    assert res_rest["r_density"] < 0.5
+    assert res_rest["reward"] < res_ok["reward"]
+
+
+def test_visual_sys_count_and_mixed_grpo_step_with_syscount_head():
+    # White page with 3 distinct dark horizontal staff bands -> visual estimate == 3.0
+    img_bands = torch.ones((3, 96, 64), dtype=torch.float32)
+    for y0 in (12, 42, 72):
+        img_bands[:, y0 : y0 + 8, 6:58] = 0.1
+    est = tgr.estimate_visual_system_count(img_bands)
+    assert est == 3.0
+
+    # Blank uniform page -> None
+    assert tgr.estimate_visual_system_count(torch.ones((3, 64, 64), dtype=torch.float32)) is None
+
+    # End-to-end mixed [labeled, neg_control, unlabeled] GRPO step with SysCountHead enabled
+    torch.manual_seed(2026)
+    cfg_v2 = train_uni_v2.uni_omr_v2_tiny(
+        max_mem_tokens=256,
+        use_sys_y_aux=False,
+        use_sys_count_aux=True,
+        use_staff_seg_aux=False,
+        use_stroke_hog_head=False,
+    )
+    model = UniOMRv2Net(cfg_v2)
+    ref_model = tgr.make_frozen_reference(model)
+    assert ref_model.sys_count_head is not None
+
+    with torch.no_grad():
+        model.lm_head.weight.add_(0.05 * torch.randn_like(model.lm_head.weight))
+
+    images = torch.rand((3, 3, 64, 64), dtype=torch.float32)
+    ref_batch = [_VALID_BEKERN_TWO_SYS, [], None]
+    grpo_cfg = tgr.GRPOTrainerConfig(
+        group_size=4,
+        max_len=10,
+        temperature=0.9,
+        top_p=0.95,
+        dr_grpo=True,
+        zero_var_skip=False,
+        use_grammar=True,
+    )
+
+    model.train()
+    loss, stats = tgr.grpo_rlvr_step(
+        model,
+        ref_model,
+        images,
+        ref_batch,
+        cfg=grpo_cfg,
+        is_unlabeled_batch=[False, False, True],
+    )
+    assert torch.isfinite(loss)
+    assert stats["n_unlabeled"] == 1
+    assert stats["n_neg_ctrl"] == 1
+    assert "mean_unlabeled_reward" in stats
+    assert "mean_labeled_reward" in stats
+
+    loss.backward()
+    assert model.lm_head.weight.grad is not None
+    assert torch.isfinite(model.lm_head.weight.grad).all()
+    assert float(model.lm_head.weight.grad.abs().sum().item()) > 0.0
+    for p in ref_model.parameters():
+        assert p.grad is None
+
+
+def test_unlabeled_manifest_loader_and_mixed_70_30_batch_sampling(tmp_path: Path):
+    import random as _random
+
+    # Write a tiny 3-row unlabeled real-HW JSONL manifest covering diverse schema keys
+    manifest_p = tmp_path / "unlabeled_hw.jsonl"
+    manifest_p.write_text(
+        "\n".join(
+            [
+                '{"image": "rism_0001.png", "n_sys": 4, "domain": "rism_hw"}',
+                '{"image_path": "modern20c_0002.jpg", "expected_sys_count": 3}',
+                '{"path": "archival_0003.png"}',
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    urows = tgr.load_unlabeled_hw_manifest_rows(manifest_p, check_exists=False)
+    assert len(urows) == 3
+    assert urows[0].expected_sys_count == 4.0
+    assert urows[0].domain == "rism_hw"
+    assert urows[1].expected_sys_count == 3.0
+    assert urows[2].expected_sys_count is None
+
+    labeled_rows = [
+        (Path("data/hw/solo_p1.png"), [Path("s1.bekern")], "real_hw", "full", 15),
+        (Path("data/printed/p1.png"), [Path("p1.bekern")], "printed", "full", 15),
+        (Path("data/nc/blank.png"), [], "neg_control", "full", 15),
+    ]
+    sampler = tgr.CurriculumSampler(labeled_rows)
+
+    # Backward-compat: unlabeled_frac=0.0 -> 0% unlabeled
+    rng0 = _random.Random(42)
+    items0 = tgr.sample_mixed_batch_items(
+        200, labeled_rows, rng0, sampler=sampler, unlabeled_rows=urows, unlabeled_frac=0.0
+    )
+    assert sum(1 for it in items0 if it["is_unlabeled"]) == 0
+
+    # Mixed 70/30 sampling -> ~30% unlabeled real-HW, ~70% labeled anchor
+    rng30 = _random.Random(42)
+    items30 = tgr.sample_mixed_batch_items(
+        2000, labeled_rows, rng30, sampler=sampler, unlabeled_rows=urows, unlabeled_frac=0.30
+    )
+    n_unlab = sum(1 for it in items30 if it["is_unlabeled"])
+    unlab_rate = n_unlab / 2000.0
+    assert 0.26 < unlab_rate < 0.34, f"Expected ~0.30 unlabeled rate, got {unlab_rate:.4f}"
+    for it in items30:
+        if it["is_unlabeled"]:
+            assert it["bekern_paths"] is None
+            assert it["bucket"] == "hw"
+        else:
+            assert it["bekern_paths"] is not None
+
+
+def test_cli_unlabeled_flags_and_cpu_smoke_unlabeled():
+    parser = tgr.build_arg_parser()
+    defaults = parser.parse_args([])
+    assert defaults.unlabeled_hw_manifest is None
+    assert defaults.unlabeled_frac == 0.0
+
+    parsed = parser.parse_args(
+        ["--unlabeled-hw-manifest", "rism_unlabeled.jsonl", "--unlabeled-frac", "0.30"]
+    )
+    assert parsed.unlabeled_hw_manifest == "rism_unlabeled.jsonl"
+    assert math.isclose(parsed.unlabeled_frac, 0.30, abs_tol=1e-9)
+
+    smoke_args = parser.parse_args(
+        ["--cpu-smoke", "--bekern-full", "--unlabeled-frac", "0.30", "--max-steps", "1"]
+    )
+    res = tgr.run_cpu_smoke(smoke_args)
+    assert res["use_unlabeled_smoke"] is True
+    assert res["steps"] == 1
+    assert res["history"][0]["n_unlabeled"] == 1.0
+    assert math.isfinite(res["history"][0]["loss"])
+
+    rc = tgr.main(["--cpu-smoke", "--bekern-full", "--unlabeled-frac", "0.30", "--max-steps", "1"])
+    assert rc == 0

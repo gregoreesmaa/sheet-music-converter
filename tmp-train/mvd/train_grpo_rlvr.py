@@ -77,6 +77,14 @@ W_NO_EOS: float = 0.30
 W_LOOP: float = 0.35
 W_NC_FP: float = 0.50
 
+# Unlabeled structural reward weights (for --unlabeled-hw-manifest)
+W_UNLABELED_BASE_WITH_SYS: float = 0.65
+W_UNLABELED_SYS_CONSIST: float = 0.20
+W_UNLABELED_DENSITY_WITH_SYS: float = 0.15
+W_UNLABELED_BASE_NO_SYS: float = 0.80
+W_UNLABELED_DENSITY_NO_SYS: float = 0.20
+UNLABELED_NO_EOS_MULT: float = 0.70
+
 _SPECIAL_SKIP = frozenset(("<pad>", "<bos>", "PAD", "BOS"))
 _SPECIAL_EOS = frozenset(("<eos>", "EOS"))
 _SCHEMA_TOKENS = frozenset(bekern_full.SCHEMA_TOKENS)
@@ -530,6 +538,175 @@ def compute_omr_sequence_reward(
         "n_bars_ref": int(m_ref),
         "n_staff_pred": int(n_staff_pred),
         "n_staff_ref": int(n_staff_ref),
+    }
+
+
+def estimate_visual_system_count(image: torch.Tensor) -> Optional[float]:
+    """Fast horizontal ink-projection fallback to estimate visual system bands on a ``(3, H, W)`` page.
+
+    Used only when neither manifest metadata nor ``SysCountHead`` is available on an
+    unlabeled real-HW page. Returns ``None`` on blank / near-uniform pages.
+    """
+    if image.ndim == 4:
+        image = image[0]
+    if image.ndim != 3:
+        return None
+    with torch.no_grad():
+        gray = image.detach().float().mean(dim=0)  # (H, W) in [0, 1]
+        h = int(gray.shape[0])
+        if h < 16:
+            return None
+        row_ink = (1.0 - gray).mean(dim=1)  # (H,)
+        spread = float((row_ink.max() - row_ink.min()).item())
+        if spread < 0.03:
+            return None
+        k = max(3, min(31, (h // 64) | 1))
+        smoothed = F.avg_pool1d(
+            row_ink.view(1, 1, h), kernel_size=k, stride=1, padding=k // 2
+        ).view(-1)
+        thr = float(smoothed.mean().item()) + 0.5 * float(smoothed.std(unbiased=False).item())
+        active = (smoothed > thr).tolist()
+        min_band = max(2, h // 100)
+        bands = 0
+        run = 0
+        for flag in active:
+            if flag:
+                run += 1
+            else:
+                if run >= min_band:
+                    bands += 1
+                run = 0
+        if run >= min_band:
+            bands += 1
+        if bands <= 0:
+            return None
+        return float(min(16, bands))
+
+
+def compute_unlabeled_omr_sequence_reward(
+    pred_toks: Union[str, Sequence[str], Sequence[int]],
+    *,
+    id2tok: Optional[Id2Tok] = None,
+    terminated_eos: bool = True,
+    expected_sys_count: Optional[float] = None,
+) -> Dict[str, Any]:
+    """Compute label-free structural RLVR reward in ``[0, 1]`` for unlabeled real-HW pages.
+
+    Wraps ``rlvr_grpo.compute_unlabeled_structural_reward`` (supporting both 265-vocab
+    ``v2a`` and 746-vocab ``bekern-full`` with Layer-3 spans) and augments it with:
+      1. Non-degenerate note density & anti-rest-collapse (``r_density``).
+      2. ``SysCountHead`` / visual staff-count consistency (``r_sys_consist``) when
+         ``expected_sys_count > 0.5`` is available.
+      3. Full-sequence repetition-loop guard (including Layer-3 text spans) and
+         clean ``<eos>`` termination penalty.
+    """
+    pred_clean = _normalize_tokens(pred_toks, id2tok=id2tok)
+    pred_music = _strip_layer3_and_schema(pred_clean)
+    fsa_toks = [t for t in pred_music if t in _LEGACY_FSA_VOCAB]
+
+    base = rlvr_grpo.compute_unlabeled_structural_reward(
+        fsa_toks, terminated_eos=bool(terminated_eos)
+    )
+    n_sys_pred, pred_bars, rest_pred, _ = rlvr_verifier._parse_bekern_structure(pred_music)
+    n_bars_pred = len(pred_bars)
+    n_notes = int(base["n_notes"])
+    parse_ok = bool(base["parse_ok"])
+
+    # Detect loops on both FSA-filtered tokens and raw full-vocab tokens (e.g. Layer-3 text loops)
+    has_loop_full = bool(base["has_loop"]) or bool(rlvr_grpo.has_repetition_loop(pred_clean))
+
+    # Non-degenerate note density & anti-rest-bar collapse
+    if parse_ok and n_notes > 0:
+        notes_per_sys = float(n_notes) / float(max(1, n_sys_pred))
+        note_density = min(1.0, notes_per_sys / 4.0) * min(1.0, float(n_notes) / 4.0)
+        rest_ratio = float(rest_pred) / float(max(1, n_bars_pred)) if n_bars_pred >= 2 else 0.0
+        non_rest_factor = (
+            1.0 if rest_ratio <= 0.50 else max(0.0, 1.0 - (rest_ratio - 0.50) / 0.50)
+        )
+        r_density = float(note_density * non_rest_factor)
+    else:
+        r_density = 0.0
+
+    # SysCountHead / visual staff-count consistency
+    has_exp_sys = expected_sys_count is not None and float(expected_sys_count) > 0.5
+    if has_exp_sys:
+        exp_sys = float(expected_sys_count)
+        r_sys_consist = max(
+            0.0, 1.0 - abs(float(n_sys_pred) - exp_sys) / max(exp_sys, 1.0)
+        )
+    else:
+        exp_sys = 0.0
+        r_sys_consist = 1.0 if n_sys_pred >= 1 else 0.0
+
+    if not parse_ok or n_notes == 0:
+        reward = 0.0
+    else:
+        base_rew = float(base["reward"])
+        if has_exp_sys:
+            reward = (
+                W_UNLABELED_BASE_WITH_SYS * base_rew
+                + W_UNLABELED_SYS_CONSIST * r_sys_consist
+                + W_UNLABELED_DENSITY_WITH_SYS * r_density
+            )
+        else:
+            reward = (
+                W_UNLABELED_BASE_NO_SYS * base_rew
+                + W_UNLABELED_DENSITY_NO_SYS * r_density
+            )
+        if has_loop_full and not bool(base["has_loop"]):
+            reward *= float(rlvr_grpo.UNLABELED_LOOP_MULT)
+        if not bool(terminated_eos):
+            reward *= UNLABELED_NO_EOS_MULT
+        reward = float(max(0.0, min(1.0, reward)))
+
+    no_eos_penalty = 0.0 if bool(terminated_eos) else 1.0
+    loop_penalty = 1.0 if has_loop_full else 0.0
+    dropped_system_penalty = (
+        1.0
+        if (
+            has_exp_sys
+            and exp_sys >= 2.0
+            and (
+                float(n_sys_pred) < exp_sys - 1.0
+                or (float(n_sys_pred) / max(1.0, exp_sys)) < 0.75
+            )
+        )
+        else 0.0
+    )
+
+    return {
+        "reward": float(reward),
+        "tok_lcs": 0.0,
+        "bar_note_f1": 0.0,
+        "sys_completeness": float(r_sys_consist),
+        "r_meter": float(base["r_meter"]),
+        "expr_l3_f1": 0.0,
+        "use_expr_weight": False,
+        "rest_bar_excess": 0,
+        "rbe_penalty": 0.0,
+        "staff_drop_penalty": 0.0,
+        "dropped_system_penalty": float(dropped_system_penalty),
+        "no_eos_penalty": float(no_eos_penalty),
+        "loop_penalty": float(loop_penalty),
+        "has_loop": bool(has_loop_full),
+        "terminated_eos": bool(terminated_eos),
+        "nc_fp_penalty": 0.0,
+        "is_neg_control": False,
+        "is_unlabeled": True,
+        "r_parse": float(base["r_parse"]),
+        "r_rhythm": float(base["r_rhythm"]),
+        "r_completeness": float(base["r_completeness"]),
+        "r_sys_consist": float(r_sys_consist),
+        "r_density": float(r_density),
+        "expected_sys_count": float(exp_sys) if has_exp_sys else None,
+        "parse_ok": bool(parse_ok),
+        "n_notes": int(n_notes),
+        "n_sys_pred": int(n_sys_pred),
+        "n_sys_ref": int(round(exp_sys)) if has_exp_sys else 0,
+        "n_bars_pred": int(n_bars_pred),
+        "n_bars_ref": 0,
+        "n_staff_pred": sum(1 for t in pred_music if t == "<staff>"),
+        "n_staff_ref": 0,
     }
 
 
@@ -1029,28 +1206,67 @@ def compute_grpo_loss(
     }
 
 
+def _predict_sys_counts_from_model(
+    ref_model: nn.Module,
+    images: torch.Tensor,
+    *,
+    keep_ratio_override: Optional[float] = None,
+    amp_dtype: Optional[torch.dtype] = None,
+) -> Optional[List[float]]:
+    """Run frozen ``ref_model.sys_count_head`` if present; returns ``None`` when unavailable."""
+    if getattr(ref_model, "sys_count_head", None) is None:
+        return None
+    use_amp = (amp_dtype is not None) and (images.device.type == "cuda")
+    first_param = next(ref_model.parameters(), None)
+    img_in = (
+        images.to(dtype=first_param.dtype)
+        if (first_param is not None and first_param.dtype != images.dtype and not use_amp)
+        else images
+    )
+    was_training = ref_model.training
+    ref_model.eval()
+    try:
+        with torch.inference_mode():
+            with torch.amp.autocast("cuda", dtype=amp_dtype, enabled=use_amp):
+                out = ref_model.encode_image(
+                    img_in,
+                    keep_ratio_override=keep_ratio_override,
+                    return_aux=True,
+                )
+                aux_enc = out[1] if len(out) >= 2 and isinstance(out[1], dict) else {}
+                pred = aux_enc.get("sys_count_pred", None)
+                if pred is None:
+                    return None
+                vals = pred.detach().float().clamp(min=0.0, max=20.0).cpu().tolist()
+                return [float(v) for v in vals]
+    finally:
+        if was_training:
+            ref_model.train()
+
+
 def grpo_rlvr_step(
     model: nn.Module,
     ref_model: nn.Module,
     images: torch.Tensor,
-    ref_tokens_batch: Sequence[Union[str, Sequence[str]]],
+    ref_tokens_batch: Sequence[Optional[Union[str, Sequence[str]]]],
     *,
     cfg: Optional[GRPOTrainerConfig] = None,
     amp_dtype: Optional[torch.dtype] = None,
     layer_masks: Optional[Sequence[Optional[int]]] = None,
     is_bekern_full: Optional[bool] = None,
+    is_unlabeled_batch: Optional[Sequence[bool]] = None,
+    expected_sys_counts: Optional[Sequence[Optional[float]]] = None,
 ) -> Tuple[torch.Tensor, Dict[str, Any]]:
     """Run one complete NorthStar Verifier v2 + Dr. GRPO step on a batch of pages.
 
-    1. Pre-parses references once per page and caps ``neg_control`` rollout length to 64.
-    2. Samples ``G`` FSA-constrained rollouts per page (default ``max_len=1536``).
-    3. Scores each rollout with Verifier v2 ``compute_omr_sequence_reward`` (including
-       ``terminated_eos``, steepened ``rbe_penalty``, ``dropped_system_penalty``,
-       ``r_meter``, ``loop_penalty``, and ``expr_l3_f1`` when ``bekern_full``/``layer_mask==15``).
-    4. Computes Dr. GRPO mean-centered advantages (or standard GRPO) and cleanly skips
-       zero-variance rollout groups when ``zero_var_skip=True``.
-    5. Evaluates frozen EMA reference & current policy log-probs.
-    6. Computes clipped Dr. GRPO surrogate (constant ``max_gen_len`` denominator) + KL penalty.
+    Supports mixed labeled + unlabeled real-HW batches:
+      - Labeled rows (``is_unlabeled=False``): scored with Verifier v2
+        ``compute_omr_sequence_reward``.
+      - Unlabeled rows (``is_unlabeled=True`` or ``ref_tokens_batch[b] is None``):
+        scored with ``compute_unlabeled_omr_sequence_reward`` combining valid
+        ``bekern`` FSA grammar, beat-conservation ``r_meter``, anti-looping,
+        clean ``<eos>``, non-degenerate note density, and ``SysCountHead`` /
+        visual staff-count consistency.
     """
     c = cfg if cfg is not None else GRPOTrainerConfig()
     B = int(images.shape[0])
@@ -1062,22 +1278,65 @@ def grpo_rlvr_step(
         raise ValueError(
             f"Expected {B} layer_masks to match images batch, got {len(layer_masks)}"
         )
+    if is_unlabeled_batch is not None and len(is_unlabeled_batch) != B:
+        raise ValueError(
+            f"Expected {B} is_unlabeled_batch flags to match images batch, got {len(is_unlabeled_batch)}"
+        )
+    if expected_sys_counts is not None and len(expected_sys_counts) != B:
+        raise ValueError(
+            f"Expected {B} expected_sys_counts to match images batch, got {len(expected_sys_counts)}"
+        )
+
+    unlabeled_flags: List[bool] = [
+        (bool(is_unlabeled_batch[b]) if is_unlabeled_batch is not None else False)
+        or (ref_tokens_batch[b] is None)
+        for b in range(B)
+    ]
 
     eff_full_flag = (
         bool(is_bekern_full)
         if is_bekern_full is not None
         else bekern_full.is_bekern_full_vocab_size(_model_vocab_size(model))
     )
-    parsed_refs = [
-        _prepare_ref(
-            ref_tokens_batch[b],
+    parsed_refs: List[Optional[_ParsedRef]] = [
+        None
+        if unlabeled_flags[b]
+        else _prepare_ref(
+            ref_tokens_batch[b],  # type: ignore[arg-type]
             is_bekern_full=eff_full_flag if (layer_masks is None or layer_masks[b] is None) else None,
             layer_mask=layer_masks[b] if layer_masks is not None else None,
         )
         for b in range(B)
     ]
-    all_neg_ctrl = all(pr.is_neg_control for pr in parsed_refs)
+    all_neg_ctrl = all(
+        (not unlabeled_flags[b]) and (parsed_refs[b] is not None) and parsed_refs[b].is_neg_control  # type: ignore[union-attr]
+        for b in range(B)
+    )
     eff_max_len = min(int(c.max_len), 64) if all_neg_ctrl else int(c.max_len)
+
+    # Resolve expected system counts for unlabeled rows (explicit -> SysCountHead -> visual ink fallback)
+    eff_expected_sys: List[Optional[float]] = [
+        float(expected_sys_counts[b])
+        if (expected_sys_counts is not None and expected_sys_counts[b] is not None)
+        else None
+        for b in range(B)
+    ]
+    need_sys_idx = [
+        b for b in range(B) if unlabeled_flags[b] and eff_expected_sys[b] is None
+    ]
+    if need_sys_idx:
+        idx_t = torch.tensor(need_sys_idx, dtype=torch.long, device=images.device)
+        head_preds = _predict_sys_counts_from_model(
+            ref_model,
+            images.index_select(0, idx_t),
+            keep_ratio_override=c.keep_ratio_override,
+            amp_dtype=amp_dtype,
+        )
+        for pos, b in enumerate(need_sys_idx):
+            if head_preds is not None and head_preds[pos] > 0.5:
+                eff_expected_sys[b] = float(head_preds[pos])
+            else:
+                eff_expected_sys[b] = estimate_visual_system_count(images[b])
 
     rollouts = sample_v2_rollouts(
         model,
@@ -1108,12 +1367,20 @@ def grpo_rlvr_step(
     )
     sums: Dict[str, float] = {k: 0.0 for k in metric_keys}
     n_neg_ctrl = 0
+    n_unlabeled = 0
     n_eos = 0
+    unlabeled_rew_sum = 0.0
+    unlabeled_rew_cnt = 0
+    labeled_rew_sum = 0.0
+    labeled_rew_cnt = 0
     rewards_rows: List[List[float]] = []
 
     for b in range(B):
+        is_unlab = unlabeled_flags[b]
         pr_b = parsed_refs[b]
-        if pr_b.is_neg_control:
+        if is_unlab:
+            n_unlabeled += 1
+        elif pr_b is not None and pr_b.is_neg_control:
             n_neg_ctrl += 1
         row_rewards: List[float] = []
         for g in range(G):
@@ -1124,12 +1391,23 @@ def grpo_rlvr_step(
             )
             if eos_flag:
                 n_eos += 1
-            res = compute_omr_sequence_reward(
-                rollouts.decoded_tokens[b][g],
-                ref_tokens_batch[b],
-                terminated_eos=eos_flag,
-                _parsed_ref=pr_b,
-            )
+            if is_unlab:
+                res = compute_unlabeled_omr_sequence_reward(
+                    rollouts.decoded_tokens[b][g],
+                    terminated_eos=eos_flag,
+                    expected_sys_count=eff_expected_sys[b],
+                )
+                unlabeled_rew_sum += float(res["reward"])
+                unlabeled_rew_cnt += 1
+            else:
+                res = compute_omr_sequence_reward(
+                    rollouts.decoded_tokens[b][g],
+                    ref_tokens_batch[b],  # type: ignore[arg-type]
+                    terminated_eos=eos_flag,
+                    _parsed_ref=pr_b,
+                )
+                labeled_rew_sum += float(res["reward"])
+                labeled_rew_cnt += 1
             row_rewards.append(float(res["reward"]))
             for k in metric_keys:
                 sums[k] += float(res[k])
@@ -1142,6 +1420,12 @@ def grpo_rlvr_step(
     active_group_mask = group_std >= 1e-4
     zero_var_frac = float((~active_group_mask).float().mean().item())
     denom = float(max(1, B * G))
+    mean_unlabeled_reward = (
+        unlabeled_rew_sum / float(unlabeled_rew_cnt) if unlabeled_rew_cnt > 0 else 0.0
+    )
+    mean_labeled_reward = (
+        labeled_rew_sum / float(labeled_rew_cnt) if labeled_rew_cnt > 0 else 0.0
+    )
 
     if c.zero_var_skip and not bool(active_group_mask.any().item()):
         first_p = next((p for p in model.parameters() if p.requires_grad), None)
@@ -1158,6 +1442,8 @@ def grpo_rlvr_step(
             "clip_frac": 0.0,
             "mean_reward": float(rewards.mean().item()),
             "std_reward": float(rewards.std(unbiased=False).item()),
+            "mean_labeled_reward": float(mean_labeled_reward),
+            "mean_unlabeled_reward": float(mean_unlabeled_reward),
             "zero_var_frac": zero_var_frac,
             "skipped_zero_var": True,
             "dr_grpo": bool(c.dr_grpo),
@@ -1174,6 +1460,7 @@ def grpo_rlvr_step(
             "mean_loop_penalty": sums["loop_penalty"] / denom,
             "mean_nc_fp_penalty": sums["nc_fp_penalty"] / denom,
             "n_neg_ctrl": int(n_neg_ctrl),
+            "n_unlabeled": int(n_unlabeled),
             "seq_len": int(rollouts.seq_ids.shape[-1]),
             "rewards": rewards.detach(),
             "advantages": advantages.detach(),
@@ -1221,6 +1508,8 @@ def grpo_rlvr_step(
         "clip_frac": float(loss_dict["clip_frac"].detach().item()),
         "mean_reward": float(rewards.mean().item()),
         "std_reward": float(rewards.std(unbiased=False).item()),
+        "mean_labeled_reward": float(mean_labeled_reward),
+        "mean_unlabeled_reward": float(mean_unlabeled_reward),
         "zero_var_frac": zero_var_frac,
         "skipped_zero_var": False,
         "dr_grpo": bool(c.dr_grpo),
@@ -1237,6 +1526,7 @@ def grpo_rlvr_step(
         "mean_loop_penalty": sums["loop_penalty"] / denom,
         "mean_nc_fp_penalty": sums["nc_fp_penalty"] / denom,
         "n_neg_ctrl": int(n_neg_ctrl),
+        "n_unlabeled": int(n_unlabeled),
         "seq_len": int(rollouts.seq_ids.shape[-1]),
         "rewards": rewards.detach(),
         "advantages": advantages.detach(),
@@ -1513,6 +1803,144 @@ def _row_layer_mask(row: Tuple[Any, ...]) -> Optional[int]:
     return None
 
 
+@dataclass
+class UnlabeledHWRow:
+    """Single unlabeled real-HW page entry loaded from ``--unlabeled-hw-manifest``."""
+
+    image_path: Path
+    expected_sys_count: Optional[float] = None
+    domain: str = "unlabeled_real_hw"
+
+
+_UNLABELED_IMG_KEYS = ("image", "image_path", "img", "img_path", "path", "file")
+_UNLABELED_SYS_KEYS = ("expected_sys_count", "n_sys", "n_systems", "sys_count", "staff_count")
+
+
+def load_unlabeled_hw_manifest_rows(
+    manifest_path: Union[str, Path],
+    *,
+    check_exists: bool = True,
+) -> List[UnlabeledHWRow]:
+    """Load unlabeled real-HW page rows from a JSONL manifest (or directory of images).
+
+    Accepts JSONL objects with any of ``image`` / ``image_path`` / ``img`` / ``path`` / ``file``
+    plus optional ``n_sys`` / ``n_systems`` / ``expected_sys_count`` / ``staff_count`` metadata,
+    or plain-text lines containing one image path per line.
+    """
+    mp = Path(manifest_path)
+    if not mp.exists():
+        raise FileNotFoundError(f"Unlabeled HW manifest not found: {mp}")
+    if mp.is_dir():
+        return [
+            UnlabeledHWRow(image_path=p)
+            for p in rlvr_grpo.collect_unlabeled_image_paths(mp)
+        ]
+
+    base_dir = mp.parent
+    out: List[UnlabeledHWRow] = []
+    with mp.open("r", encoding="utf-8") as f:
+        for raw_line in f:
+            line = raw_line.strip()
+            if not line or line.startswith("#"):
+                continue
+            img_val: Optional[str] = None
+            exp_sys: Optional[float] = None
+            domain = "unlabeled_real_hw"
+            if line.startswith("{"):
+                try:
+                    obj = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                if not isinstance(obj, dict):
+                    continue
+                for k in _UNLABELED_IMG_KEYS:
+                    v = obj.get(k)
+                    if isinstance(v, str) and v.strip():
+                        img_val = v.strip()
+                        break
+                for sk in _UNLABELED_SYS_KEYS:
+                    sv = obj.get(sk)
+                    if sv is not None:
+                        try:
+                            fval = float(sv)
+                            if math.isfinite(fval) and fval > 0.0:
+                                exp_sys = fval
+                                break
+                        except (TypeError, ValueError):
+                            pass
+                if obj.get("domain"):
+                    domain = str(obj["domain"]).strip() or domain
+                elif obj.get("source"):
+                    domain = str(obj["source"]).strip() or domain
+            else:
+                img_val = line
+
+            if not img_val:
+                continue
+            p = Path(img_val)
+            if not p.is_absolute() and not p.exists():
+                cand = base_dir / p
+                if cand.exists() or not check_exists:
+                    p = cand
+            if check_exists and not p.is_file():
+                continue
+            out.append(UnlabeledHWRow(image_path=p, expected_sys_count=exp_sys, domain=domain))
+    return out
+
+
+def sample_mixed_batch_items(
+    batch_size: int,
+    labeled_rows: Sequence[Tuple[Any, ...]],
+    rng: random.Random,
+    *,
+    sampler: Optional[CurriculumSampler] = None,
+    unlabeled_rows: Optional[Sequence[UnlabeledHWRow]] = None,
+    unlabeled_frac: float = 0.0,
+) -> List[Dict[str, Any]]:
+    """Sample a mixed batch of labeled anchor rows + optional unlabeled real-HW rows.
+
+    Uses ``rlvr_grpo.mix_labeled_unlabeled_flags`` so ``unlabeled_frac == 0.0`` (default)
+    or ``unlabeled_rows is None`` preserves 100% labeled sampling identically.
+    """
+    eff_frac = (
+        float(max(0.0, min(1.0, unlabeled_frac)))
+        if (unlabeled_rows is not None and len(unlabeled_rows) > 0)
+        else 0.0
+    )
+    flags = rlvr_grpo.mix_labeled_unlabeled_flags(batch_size, unlabeled_frac=eff_frac, rng=rng)
+    items: List[Dict[str, Any]] = []
+    for is_unlab in flags:
+        if is_unlab and unlabeled_rows:
+            urow = rng.choice(unlabeled_rows)
+            items.append(
+                {
+                    "is_unlabeled": True,
+                    "image_path": urow.image_path,
+                    "bucket": "hw",
+                    "bekern_paths": None,
+                    "layer_mask": None,
+                    "expected_sys_count": urow.expected_sys_count,
+                }
+            )
+        else:
+            if sampler is not None:
+                row, bkt = sampler.sample(rng)
+            else:
+                row = rng.choice(labeled_rows)
+                bkt = classify_curriculum_row(row)[0]
+            items.append(
+                {
+                    "is_unlabeled": False,
+                    "image_path": row[0],
+                    "bucket": bkt,
+                    "bekern_paths": row[1],
+                    "layer_mask": _row_layer_mask(row),
+                    "expected_sys_count": None,
+                }
+            )
+    return items
+
+
 def save_grpo_checkpoint(
     out_dir: Path,
     model: UniOMRv2Net,
@@ -1574,18 +2002,49 @@ def _infer_ckpt_vocab_size(ckpt_path: Optional[Union[str, Path]]) -> Optional[in
     return None
 
 
+def _ckpt_has_sys_count_head(ckpt_path: Optional[Union[str, Path]]) -> bool:
+    """Return True if a checkpoint contains ``sys_count_head.*`` weights."""
+    if not ckpt_path:
+        return False
+    p = Path(ckpt_path)
+    if not p.is_file():
+        return False
+    try:
+        ckpt = torch.load(str(p), map_location="cpu", weights_only=False)
+    except Exception:
+        return False
+    if not isinstance(ckpt, dict):
+        return False
+    sd = ckpt.get("model", ckpt.get("state_dict", ckpt))
+    if isinstance(sd, dict):
+        return any(str(k).startswith("sys_count_head.") for k in sd.keys())
+    return False
+
+
 def build_config_from_args(args: argparse.Namespace) -> UniOMRv2Config:
     """Construct ``UniOMRv2Config`` honoring ``--preset``, ``--bekern-full``, ``--aniso-patch-merger``, ``--max-mem-tokens``.
 
     Auto-detects ``vocab_size`` from ``--init-from`` (e.g. ``746`` vs ``747``) so
     746-vocab checkpoints are never silently expanded to 747 with uninitialized rows.
+    Enables ``use_sys_count_aux`` when ``--unlabeled-hw-manifest`` + ``--unlabeled-frac > 0``
+    is active and the checkpoint carries trained ``SysCountHead`` weights.
     """
+    ckpt_ref_path = (
+        getattr(args, "ref_ckpt", None)
+        or getattr(args, "resume_from", None)
+        or getattr(args, "init_from", None)
+    )
+    want_unlabeled = bool(getattr(args, "unlabeled_hw_manifest", None)) and (
+        float(getattr(args, "unlabeled_frac", 0.0)) > 0.0
+    )
+    use_sys_count = bool(want_unlabeled and _ckpt_has_sys_count_head(ckpt_ref_path))
+
     overrides: Dict[str, Any] = {
         "max_mem_tokens": int(args.max_mem_tokens),
         "aniso_patch_merger": bool(args.aniso_patch_merger),
         "grad_checkpoint": bool(getattr(args, "grad_checkpoint", False)),
         "use_sys_y_aux": False,
-        "use_sys_count_aux": False,
+        "use_sys_count_aux": use_sys_count,
         "use_staff_seg_aux": False,
         "use_stroke_hog_head": False,
     }
@@ -1623,11 +2082,15 @@ def run_cpu_smoke(args: argparse.Namespace) -> Dict[str, Any]:
     torch.manual_seed(int(args.seed))
     random.seed(int(args.seed))
 
+    use_unlabeled_smoke = (
+        float(getattr(args, "unlabeled_frac", 0.0)) > 0.0
+        or bool(getattr(args, "unlabeled_hw_manifest", None))
+    )
     tiny_overrides: Dict[str, Any] = dict(
         max_mem_tokens=min(256, int(args.max_mem_tokens)),
         aniso_patch_merger=bool(args.aniso_patch_merger),
         use_sys_y_aux=False,
-        use_sys_count_aux=False,
+        use_sys_count_aux=use_unlabeled_smoke,
         use_staff_seg_aux=False,
         use_stroke_hog_head=False,
     )
@@ -1669,14 +2132,20 @@ def run_cpu_smoke(args: argparse.Namespace) -> Dict[str, Any]:
         if bool(args.bekern_full)
         else "clef-G-2 key+0 time-4-4 quarter C 4 quarter D 4 quarter E 4 quarter F 4 bar"
     )
-    ref_batch: List[Union[str, List[str]]] = [sample_music, []]  # 1 music + 1 neg_control
+    ref_batch: List[Optional[Union[str, List[str]]]] = [sample_music, []]  # 1 music + 1 neg_control
     layer_masks: List[Optional[int]] = [15 if bool(args.bekern_full) else None, None]
+    is_unlabeled_batch: List[bool] = [False, False]
+    if use_unlabeled_smoke:
+        ref_batch.append(None)  # +1 unlabeled real-HW structural GRPO prompt
+        layer_masks.append(None)
+        is_unlabeled_batch.append(True)
+    smoke_bs = len(ref_batch)
     n_steps = min(2, max(1, int(args.max_steps)))
     history: List[Dict[str, float]] = []
 
     model.train()
     for step in range(1, n_steps + 1):
-        images = torch.rand((2, 3, 64, 64), dtype=torch.float32)
+        images = torch.rand((smoke_bs, 3, 64, 64), dtype=torch.float32)
         optimizer.zero_grad(set_to_none=True)
         loss, stats = grpo_rlvr_step(
             model,
@@ -1686,6 +2155,7 @@ def run_cpu_smoke(args: argparse.Namespace) -> Dict[str, Any]:
             cfg=grpo_cfg,
             layer_masks=layer_masks,
             is_bekern_full=bool(args.bekern_full),
+            is_unlabeled_batch=is_unlabeled_batch if use_unlabeled_smoke else None,
         )
         if not torch.isfinite(loss):
             raise RuntimeError(f"Non-finite GRPO smoke loss at step {step}: {loss.item()}")
@@ -1702,18 +2172,25 @@ def run_cpu_smoke(args: argparse.Namespace) -> Dict[str, Any]:
             "kl_loss": float(stats["kl_loss"]),
             "mean_reward": float(stats["mean_reward"]),
             "zero_var_frac": float(stats["zero_var_frac"]),
+            "n_unlabeled": float(stats.get("n_unlabeled", 0)),
             "grad_norm": grad_norm,
         }
         history.append(entry)
         print(
             f"[cpu-smoke] step={step}/{n_steps} vocab={cfg.vocab_size} "
             f"aniso={cfg.aniso_patch_merger} dr_grpo={grpo_cfg.dr_grpo} "
+            f"unlab={int(stats.get('n_unlabeled', 0))} "
             f"loss={entry['loss']:.4f} pg={entry['pg_loss']:.4f} kl={entry['kl_loss']:.4f} "
             f"rew={entry['mean_reward']:.4f} zvar={entry['zero_var_frac']:.2f} "
             f"eos={stats.get('eos_rate', 0.0):.2f} grad_norm={grad_norm:.4f}"
         )
 
-    return {"vocab_size": int(cfg.vocab_size), "steps": n_steps, "history": history}
+    return {
+        "vocab_size": int(cfg.vocab_size),
+        "steps": n_steps,
+        "use_unlabeled_smoke": bool(use_unlabeled_smoke),
+        "history": history,
+    }
 
 
 def train_grpo_rlvr(args: argparse.Namespace) -> None:
@@ -1777,6 +2254,25 @@ def train_grpo_rlvr(args: argparse.Namespace) -> None:
     if not rows:
         raise RuntimeError(f"No valid rows found in manifest: {args.manifest}")
 
+    unlabeled_frac = float(getattr(args, "unlabeled_frac", 0.0))
+    if not (0.0 <= unlabeled_frac <= 1.0):
+        raise ValueError(f"--unlabeled-frac must be in [0.0, 1.0], got {unlabeled_frac}")
+    unlabeled_manifest_arg = getattr(args, "unlabeled_hw_manifest", None)
+    unlabeled_rows: List[UnlabeledHWRow] = []
+    if unlabeled_frac > 0.0:
+        if not unlabeled_manifest_arg:
+            raise ValueError("--unlabeled-frac > 0 requires --unlabeled-hw-manifest.")
+        unlabeled_rows = load_unlabeled_hw_manifest_rows(Path(unlabeled_manifest_arg))
+        if not unlabeled_rows:
+            raise RuntimeError(
+                f"No valid unlabeled real-HW rows found in --unlabeled-hw-manifest: {unlabeled_manifest_arg}"
+            )
+    elif unlabeled_manifest_arg:
+        print(
+            f"[unlabeled] note: --unlabeled-hw-manifest={unlabeled_manifest_arg} provided with "
+            f"--unlabeled-frac=0.0 (disabled; pass e.g. --unlabeled-frac 0.30 to enable)."
+        )
+
     use_curriculum = bool(getattr(args, "hw_curriculum", True))
     sampler: Optional[CurriculumSampler] = CurriculumSampler(rows) if use_curriculum else None
     photo_aug_prob = float(getattr(args, "photo_aug_prob", 0.50))
@@ -1787,6 +2283,11 @@ def train_grpo_rlvr(args: argparse.Namespace) -> None:
         f"max_mem={cfg.max_mem_tokens}, max_len={args.max_len}, "
         f"dr_grpo={getattr(args, 'dr_grpo', True)}, kl_beta={args.kl_beta}, G={args.group_size})"
     )
+    if unlabeled_rows:
+        print(
+            f"[unlabeled] enabled: {len(unlabeled_rows)} real-HW pages from {unlabeled_manifest_arg} "
+            f"(unlabeled_frac={unlabeled_frac:.2f}, sys_count_head={getattr(ref_model, 'sys_count_head', None) is not None})"
+        )
     if sampler is not None:
         print(f"[curriculum] enabled (--hw-curriculum): {sampler.summary}, photo_aug_prob={photo_aug_prob:.2f}")
 
@@ -1831,27 +2332,49 @@ def train_grpo_rlvr(args: argparse.Namespace) -> None:
         n_active_micro = 0
         last_stats: Dict[str, Any] = {}
 
+        accum_unlabeled = 0
         for _ in range(grad_accum):
-            if sampler is not None:
-                sampled_pairs = [sampler.sample(rng) for _ in range(batch_size)]
-                chosen = [p[0] for p in sampled_pairs]
-                chosen_buckets = [p[1] for p in sampled_pairs]
-            else:
-                chosen = [rng.choice(rows) for _ in range(batch_size)]
-                chosen_buckets = [classify_curriculum_row(r)[0] for r in chosen]
+            batch_items = sample_mixed_batch_items(
+                batch_size,
+                rows,
+                rng,
+                sampler=sampler,
+                unlabeled_rows=unlabeled_rows if unlabeled_rows else None,
+                unlabeled_frac=unlabeled_frac,
+            )
 
             img_tensors: List[torch.Tensor] = []
-            for r, bkt in zip(chosen, chosen_buckets):
+            ref_toks_batch: List[Optional[List[str]]] = []
+            row_lmasks: List[Optional[int]] = []
+            is_unlabeled_batch: List[bool] = []
+            expected_sys_counts: List[Optional[float]] = []
+
+            for item in batch_items:
                 im_t = load_page_tensor(
-                    r[0], max_width=int(args.max_width), max_height=int(args.max_height)
+                    item["image_path"],
+                    max_width=int(args.max_width),
+                    max_height=int(args.max_height),
                 )
-                if use_curriculum and bkt == "hw" and photo_aug_prob > 0.0 and rng.random() < photo_aug_prob:
+                if (
+                    use_curriculum
+                    and item["bucket"] == "hw"
+                    and photo_aug_prob > 0.0
+                    and rng.random() < photo_aug_prob
+                ):
                     im_t = apply_online_photo_aug(im_t, rng)
                 img_tensors.append(im_t)
+                if item["is_unlabeled"]:
+                    ref_toks_batch.append(None)
+                    row_lmasks.append(None)
+                    is_unlabeled_batch.append(True)
+                    expected_sys_counts.append(item["expected_sys_count"])
+                else:
+                    ref_toks_batch.append(load_ref_tokens_from_files(item["bekern_paths"]))
+                    row_lmasks.append(item["layer_mask"])
+                    is_unlabeled_batch.append(False)
+                    expected_sys_counts.append(None)
 
             images = pad_image_batch(img_tensors).to(device, non_blocking=True)
-            ref_toks_batch = [load_ref_tokens_from_files(r[1]) for r in chosen]
-            row_lmasks = [_row_layer_mask(r) for r in chosen]
 
             loss, stats = grpo_rlvr_step(
                 model,
@@ -1862,6 +2385,8 @@ def train_grpo_rlvr(args: argparse.Namespace) -> None:
                 amp_dtype=amp_dtype,
                 layer_masks=row_lmasks,
                 is_bekern_full=bool(cfg.bekern_full),
+                is_unlabeled_batch=is_unlabeled_batch if any(is_unlabeled_batch) else None,
+                expected_sys_counts=expected_sys_counts if any(is_unlabeled_batch) else None,
             )
             if not stats.get("skipped_zero_var", False):
                 scaled_loss = loss / float(grad_accum)
@@ -1870,6 +2395,7 @@ def train_grpo_rlvr(args: argparse.Namespace) -> None:
                     accum_loss += float(scaled_loss.detach().item())
                     n_active_micro += 1
             accum_zero_var += float(stats.get("zero_var_frac", 0.0))
+            accum_unlabeled += int(stats.get("n_unlabeled", 0))
             last_stats = stats
 
         if n_active_micro > 0:
@@ -1881,10 +2407,15 @@ def train_grpo_rlvr(args: argparse.Namespace) -> None:
         if step == start_step + 1 or (step % max(1, int(args.log_every)) == 0) or step == int(args.max_steps):
             elapsed = time.perf_counter() - t0
             mean_zvar = accum_zero_var / float(grad_accum)
+            unlab_str = (
+                f" unlab={accum_unlabeled}/{grad_accum * batch_size}"
+                if unlabeled_rows
+                else ""
+            )
             print(
                 f"[grpo] step={step}/{args.max_steps} loss={accum_loss:.4f} "
                 f"pg={last_stats.get('pg_loss', 0.0):.4f} kl={last_stats.get('kl_loss', 0.0):.4f} "
-                f"rew={last_stats.get('mean_reward', 0.0):.4f} "
+                f"rew={last_stats.get('mean_reward', 0.0):.4f}{unlab_str} "
                 f"zvar={mean_zvar:.2f} eos={last_stats.get('eos_rate', 0.0):.2f} "
                 f"lcs={last_stats.get('mean_tok_lcs', 0.0):.3f} "
                 f"barF1={last_stats.get('mean_bar_note_f1', 0.0):.3f} "
@@ -1912,6 +2443,18 @@ def build_arg_parser() -> argparse.ArgumentParser:
     )
     ap.add_argument("--ref-ckpt", type=str, default=None, help="Optional separate frozen EMA reference checkpoint.")
     ap.add_argument("--manifest", type=str, default=None, help="Full-page JSONL manifest path.")
+    ap.add_argument(
+        "--unlabeled-hw-manifest",
+        type=str,
+        default=None,
+        help="Optional JSONL manifest (or image dir) of unlabeled real-HW pages for structural GRPO.",
+    )
+    ap.add_argument(
+        "--unlabeled-frac",
+        type=float,
+        default=0.0,
+        help="Fraction of GRPO prompts sampled from --unlabeled-hw-manifest (default: 0.0; recommended: 0.30).",
+    )
     ap.add_argument("--out-dir", type=str, default="out/grpo_rlvr", help="Output directory for checkpoints.")
     ap.add_argument(
         "--preset",
@@ -2002,7 +2545,12 @@ __all__ = [
     "W_LOOP",
     "W_NC_FP",
     "GRPOTrainerConfig",
+    "UnlabeledHWRow",
     "compute_omr_sequence_reward",
+    "compute_unlabeled_omr_sequence_reward",
+    "estimate_visual_system_count",
+    "load_unlabeled_hw_manifest_rows",
+    "sample_mixed_batch_items",
     "compute_advantages",
     "compute_grpo_loss",
     "classify_curriculum_row",
