@@ -1415,7 +1415,7 @@ def inspect_digital_score(item: Dict[str, Any]) -> Optional[Dict[str, Any]]:
 
 def collect_permissive_score_candidates() -> Tuple[List[Dict[str, Any]], Dict[str, int]]:
     eval_slugs, _ = load_eval_exclusion_sets()
-    eval_tokens = {s for s in eval_slugs if len(s) >= 6}
+    eval_tokens = {s for s in eval_slugs if len(s) >= 4}
 
     sources = [
         ("digital_scores_pd", HW_SCALE_DIR / "digital_scores_pd" / "manifest_pd_digital_scores_all_eras.jsonl"),
@@ -1458,7 +1458,8 @@ def collect_permissive_score_candidates() -> Tuple[List[Dict[str, Any]], Dict[st
                 ):
                     stats["skipped_quarantine"] += 1
                     continue
-                if match_eval_slug(eval_tokens, p, composer, title, corpus, source_repo, src_raw) is not None:
+                combined_ct = f"{composer} {title}".strip()
+                if match_eval_slug(eval_tokens, p, composer, title, combined_ct, corpus, source_repo, src_raw) is not None:
                     stats["skipped_eval_overlap"] += 1
                     continue
                 low_p = p.lower()
@@ -1769,6 +1770,46 @@ def cleanup_pre_engraved(pre_dir: pathlib.Path = PRE_ENGRAVED_DIR) -> Dict[str, 
             for r in mut_kept:
                 fout.write(json.dumps(r, ensure_ascii=False) + "\n")
 
+    # 5. Purge orphaned or CC-BY-3.0 / by/3.0 / Debussy .ly/.zip source files under labelled_engravers/mutopia/ly/
+    mut_ly_dir = le_dir / "mutopia" / "ly"
+    mut_deleted_ly = 0
+    if mut_ly_dir.is_dir():
+        mut_ref_ly: Set[str] = {
+            pathlib.Path(str(r.get("xml_path") or "").strip()).resolve().as_posix().lower()
+            for r in mut_kept
+            if str(r.get("xml_path") or "").strip()
+        }
+        re_mut_bad = re.compile(r"cc-by-3\.0|by/3\.0|debussy", re.I)
+
+        def _ly_has_bad_marker(fp: pathlib.Path) -> bool:
+            if re_mut_bad.search(fp.name):
+                return True
+            try:
+                if fp.suffix.lower() == ".zip":
+                    with zipfile.ZipFile(fp, "r") as zf:
+                        for name in zf.namelist():
+                            if re_mut_bad.search(name):
+                                return True
+                            if name.lower().endswith(".ly"):
+                                txt = zf.read(name).decode("utf-8", errors="ignore")
+                                if re_mut_bad.search(txt):
+                                    return True
+                else:
+                    txt = fp.read_text(encoding="utf-8", errors="ignore")
+                    if re_mut_bad.search(txt):
+                        return True
+            except Exception:
+                return False
+            return False
+
+        for fp in list(mut_ly_dir.rglob("*")):
+            if not fp.is_file() or fp.suffix.lower() not in (".ly", ".zip"):
+                continue
+            is_orphan = mut_manifest.is_file() and (fp.resolve().as_posix().lower() not in mut_ref_ly)
+            if is_orphan or _ly_has_bad_marker(fp):
+                fp.unlink(missing_ok=True)
+                mut_deleted_ly += 1
+
     return {
         "deleted_doremi_imgs": deleted_doremi_imgs,
         "deleted_ingest_script": deleted_ingest_script,
@@ -1783,6 +1824,7 @@ def cleanup_pre_engraved(pre_dir: pathlib.Path = PRE_ENGRAVED_DIR) -> Dict[str, 
         "mutopia_kept": len(mut_kept),
         "mutopia_dropped": mut_dropped,
         "mutopia_deleted_imgs": mut_deleted_imgs,
+        "mutopia_deleted_ly": mut_deleted_ly,
         "elapsed_sec": round(time.time() - t0, 2),
     }
 

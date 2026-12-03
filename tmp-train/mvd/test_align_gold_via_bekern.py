@@ -191,3 +191,96 @@ def test_r2_topo_header_clef_bar_break_and_missing_path() -> None:
     assert topo["ref_sys"] == 0
     assert topo["ref_staves"] == 0
     assert topo["ref_total_staves"] == 0
+
+
+def test_r3_collect_permissive_eval_4char_split_and_mutopia_ly_cleanup(tmp_path: pathlib.Path, monkeypatch) -> None:
+    """R3: collect_permissive_score_candidates catches 4-char eval slugs (k464) & split composer+title; cleanup_pre_engraved purges mutopia/ly orphans & CC-BY-3.0/Debussy."""
+    pd_dir = tmp_path / "digital_scores_pd"
+    pd_dir.mkdir(parents=True, exist_ok=True)
+    manifest_fp = pd_dir / "manifest_pd_digital_scores_all_eras.jsonl"
+    rows = [
+        # 4-char catalog eval slug ('k464') alone in path/title -> must be skipped
+        {
+            "musicxml": str(tmp_path / "quartet_k464_mvt1.mxl"),
+            "license": "CC0-1.0",
+            "composer": "Anonymous",
+            "title": "Quartet in A major K. 464",
+        },
+        # Split composer + title matching 'mozart-k464' / 'beethoven-op133' -> must be skipped
+        {
+            "musicxml": str(tmp_path / "work_0002.mxl"),
+            "license": "PDM-1.0",
+            "composer": "Wolfgang Amadeus Mozart",
+            "title": "String Quartet No. 18 K. 464",
+        },
+        # Split composer + title matching 'beethoven-op133' -> must be skipped
+        {
+            "musicxml": str(tmp_path / "work_0003.mxl"),
+            "license": "CC-BY-4.0",
+            "composer": "Ludwig van Beethoven",
+            "title": "Grosse Fuge Op. 133",
+        },
+        # Clean non-eval permissive candidate -> must be kept
+        {
+            "musicxml": str(tmp_path / "haydn_hob_iii_17.mxl"),
+            "license": "CC0-1.0",
+            "composer": "Joseph Haydn",
+            "title": "String Quartet Op. 9 No. 4",
+        },
+    ]
+    manifest_fp.write_text("\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8")
+
+    monkeypatch.setattr(bcst, "HW_SCALE_DIR", tmp_path)
+    cands, stats = bcst.collect_permissive_score_candidates()
+    assert len(cands) == 1
+    assert cands[0]["composer"] == "Joseph Haydn"
+    assert stats.get("skipped_eval_overlap", 0) == 3
+
+    # Verify cleanup_pre_engraved purges orphaned & CC-BY-3.0/by/3.0/Debussy .ly/.zip files
+    pre_dir = tmp_path / "pre_engraved"
+    mut_dir = pre_dir / "labelled_engravers" / "mutopia"
+    ly_dir = mut_dir / "ly"
+    pages_dir = mut_dir / "pages"
+    ly_dir.mkdir(parents=True, exist_ok=True)
+    pages_dir.mkdir(parents=True, exist_ok=True)
+
+    good_img = pages_dir / "mutopia_100_p001.jpg"
+    good_img.write_bytes(b"\xff\xd8\xff\xd9")
+    good_ly = ly_dir / "mutopia_100.ly"
+    good_ly.write_text('copyright = "Public Domain"\ncomposer = "Bach"\n', encoding="utf-8")
+
+    bad_cc3_ly = ly_dir / "mutopia_999.ly"
+    bad_cc3_ly.write_text('copyright = "https://creativecommons.org/licenses/by/3.0/"\n', encoding="utf-8")
+
+    orphan_ly = ly_dir / "mutopia_888.ly"
+    orphan_ly.write_text('copyright = "Public Domain"\n', encoding="utf-8")
+
+    bad_deb_zip = ly_dir / "mutopia_777.zip"
+    with zipfile.ZipFile(bad_deb_zip, "w") as zf:
+        zf.writestr("piece.ly", 'composer = "Claude Debussy"\n')
+
+    mut_manifest = mut_dir / "mutopia_manifest.jsonl"
+    mut_manifest.write_text(
+        json.dumps(
+            {
+                "image": str(good_img),
+                "xml_path": str(good_ly),
+                "license": "PDM 1.0",
+                "composer": "BachJS",
+                "title": "Invention No. 1",
+                "engraver_family": "lilypond",
+                "width": 100,
+                "height": 100,
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    res = bcst.cleanup_pre_engraved(pre_dir=pre_dir)
+    assert res["mutopia_kept"] == 1
+    assert res["mutopia_deleted_ly"] == 3
+    assert good_ly.exists()
+    assert not bad_cc3_ly.exists()
+    assert not orphan_ly.exists()
+    assert not bad_deb_zip.exists()
