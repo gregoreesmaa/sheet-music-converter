@@ -642,6 +642,15 @@ def canonicalize_row(
         return None
 
     lm = raw.get("layer_mask")
+    # Verified real_hw_gold XML-aligned slices with bekern_version=="full" and real L3 text (n_text_bytes > 0)
+    # may carry legacy layer_mask=14 from align_gold_via_bekern.py; promote to 15 when verified full.
+    if (
+        lm == 14
+        and domain == "real_hw_gold"
+        and str(raw.get("bekern_version") or "").lower() == "full"
+        and int(raw.get("n_text_bytes") or 0) > 0
+    ):
+        lm = 15
     if lm != 15:
         stats[f"rej:layer_mask_{lm}"] += 1
         return None
@@ -1096,6 +1105,9 @@ def main() -> int:
     ap.add_argument("--pack-shards", action="store_true")
     ap.add_argument("--shards-dir", default=r"D:\tmp\iter20_shards")
     ap.add_argument("--shard-size", type=int, default=2000)
+    ap.add_argument("--upload-hf", action="store_true", help="Upload packed shards + Colab manifest to HF datasets/iter20/")
+    ap.add_argument("--hf-repo", default="gregoreesmaa/sheet-music-converter-omr")
+    ap.add_argument("--hf-prefix", default="datasets/iter20")
     args = ap.parse_args()
 
     t0 = time.time()
@@ -1166,8 +1178,29 @@ def main() -> int:
     if args.pack_shards:
         shards_dir = pathlib.Path(args.shards_dir)
         colab_m = shards_dir / "uni_fullpage_iter20_colab.jsonl"
-        pack_iter20_shards(final_rows, shards_dir, colab_m, shard_size=args.shard_size)
-        print(f"[PACKED] Colab manifest -> {colab_m}", flush=True)
+        shard_paths = pack_iter20_shards(final_rows, shards_dir, colab_m, shard_size=args.shard_size)
+        print(f"[PACKED] Colab manifest -> {colab_m} ({len(shard_paths)} shards)", flush=True)
+        if args.upload_hf:
+            from huggingface_hub import HfApi  # type: ignore
+
+            api = HfApi()
+            pfx = args.hf_prefix.strip("/")
+            to_upload: List[Tuple[pathlib.Path, str]] = [
+                (colab_m, f"{pfx}/uni_fullpage_iter20_colab.jsonl"),
+                (sum_path, f"{pfx}/manifest_summary.json"),
+            ]
+            for sp in shard_paths:
+                to_upload.append((sp, f"{pfx}/shards/{sp.name}"))
+            total_mb = sum(p.stat().st_size for p, _ in to_upload) / (1024**2)
+            print(f"[HF-UPLOAD] Uploading {len(to_upload)} files ({total_mb:.1f} MB) -> {args.hf_repo}/{pfx}/ ...", flush=True)
+            for local_p, remote_p in to_upload:
+                api.upload_file(
+                    path_or_fileobj=str(local_p),
+                    path_in_repo=remote_p,
+                    repo_id=args.hf_repo,
+                    repo_type="dataset",
+                )
+                print(f"[HF-UPLOAD] Uploaded {remote_p} ({local_p.stat().st_size / (1024**2):.1f} MB)", flush=True)
     return 0
 
 
