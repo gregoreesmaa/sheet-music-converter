@@ -19,6 +19,7 @@ import {
   selectV2Target,
   runV2DynamicDecodeLoop,
   runV2NpuStaticDecodeLoop,
+  detectRepetitionLoop,
 } from './v2_runtime.js';
 import { shouldForwardClientLog } from './log_filter.js';
 import { buildStagePayload } from './stage_log.js';
@@ -952,6 +953,32 @@ function sanitizeSingleSystem(tokens) {
       continue;
     }
 
+    // Compositional v2 time signature: 'time' <num_digits> '/' <den_digits>
+    if ((cls & CLS_TIME_KW) !== 0) {
+      let j = i + 1;
+      const numToks = [];
+      while (j < n && DIGIT_SET.has(tokens[j]) && numToks.length < 2) {
+        numToks.push(tokens[j]);
+        j += 1;
+      }
+      if (numToks.length > 0 && j < n && tokens[j] === '/') {
+        j += 1;
+        const denToks = [];
+        while (j < n && DIGIT_SET.has(tokens[j]) && denToks.length < 2) {
+          denToks.push(tokens[j]);
+          j += 1;
+        }
+        if (denToks.length > 0) {
+          out.push(t, ...numToks, '/', ...denToks);
+          lastVoiceTok = null;
+          i = j;
+          continue;
+        }
+      }
+      i += 1;
+      continue;
+    }
+
     if ((cls & CLS_BAR_CLOSE) !== 0) {
       out.push(t);
       seg = 0;
@@ -991,6 +1018,33 @@ function sanitizeSingleSystem(tokens) {
       pendingTuplets += 1;
       out.push(t);
       lastVoiceTok = null;
+      i += 1;
+      continue;
+    }
+
+    // Compositional v2 tuplet opener: 'tuplet-start' <actual_digits> '/' <normal_digits>
+    if ((cls & CLS_TUPLET_KW) !== 0) {
+      let j = i + 1;
+      const aToks = [];
+      while (j < n && DIGIT_SET.has(tokens[j]) && aToks.length < 2) {
+        aToks.push(tokens[j]);
+        j += 1;
+      }
+      if (aToks.length > 0 && j < n && tokens[j] === '/') {
+        j += 1;
+        const nToks = [];
+        while (j < n && DIGIT_SET.has(tokens[j]) && nToks.length < 2) {
+          nToks.push(tokens[j]);
+          j += 1;
+        }
+        if (nToks.length > 0) {
+          pendingTuplets += 1;
+          out.push(t, ...aToks, '/', ...nToks);
+          lastVoiceTok = null;
+          i = j;
+          continue;
+        }
+      }
       i += 1;
       continue;
     }
@@ -1057,6 +1111,26 @@ function sanitizeSingleSystem(tokens) {
       segLast[seg] = false;
       out.push(t);
       lastVoiceTok = null;
+      i += 1;
+      continue;
+    }
+
+    // Compositional v2 multi-bar rest: 'multi-rest' <count_digits>
+    if ((cls & CLS_MULTIREST) !== 0) {
+      let j = i + 1;
+      const cntToks = [];
+      while (j < n && DIGIT_SET.has(tokens[j]) && cntToks.length < 3) {
+        cntToks.push(tokens[j]);
+        j += 1;
+      }
+      if (cntToks.length > 0) {
+        drainTuplets();
+        segLast[seg] = false;
+        out.push(t, ...cntToks);
+        lastVoiceTok = null;
+        i = j;
+        continue;
+      }
       i += 1;
       continue;
     }
@@ -1137,9 +1211,13 @@ function sanitizeSingleSystem(tokens) {
   return out;
 }
 
-export function sanitizeBekernForMscz(rawText) {
+export function sanitizeBekernForMscz(rawText, { bekernFull = false } = {}) {
   const raw = String(rawText ?? '').trim();
   if (!raw) return '';
+  if (bekernFull) {
+    // Bypass 265-only token stripper so bekern-full tokens (265..746) are preserved.
+    return raw.split(/\s+/).filter(Boolean).join(' ');
+  }
   const allTokens = raw.split(/\s+/);
   const systems = [];
   let cur = [];
@@ -1581,9 +1659,36 @@ function splitSystemIntoHeaderAndMeasures(sysText) {
   const toks = sysText.split(/\s+/).filter(Boolean);
   const header = [];
   let i = 0;
-  while (i < toks.length && (classifyBekernToken(toks[i]) & CLS_HEADER) !== 0) {
-    header.push(toks[i]);
-    i += 1;
+  while (i < toks.length) {
+    const cls = classifyBekernToken(toks[i]);
+    if ((cls & CLS_HEADER) !== 0) {
+      header.push(toks[i]);
+      i += 1;
+    } else if ((cls & CLS_TIME_KW) !== 0) {
+      // Compositional time signature in header: time <num> / <den>
+      let j = i + 1;
+      const numToks = [];
+      while (j < toks.length && DIGIT_SET.has(toks[j]) && numToks.length < 2) {
+        numToks.push(toks[j]);
+        j += 1;
+      }
+      if (numToks.length > 0 && j < toks.length && toks[j] === '/') {
+        j += 1;
+        const denToks = [];
+        while (j < toks.length && DIGIT_SET.has(toks[j]) && denToks.length < 2) {
+          denToks.push(toks[j]);
+          j += 1;
+        }
+        if (denToks.length > 0) {
+          header.push(toks[i], ...numToks, '/', ...denToks);
+          i = j;
+          continue;
+        }
+      }
+      break;
+    } else {
+      break;
+    }
   }
   const measures = [];
   let cur = [];
@@ -1802,10 +1907,13 @@ function normalizeVocab(raw) {
   const sysId = raw.sys_id ?? tokenToId['<sys>'] ?? 236;
 
   const nHeads = raw.n_heads ?? 6;
+  const selfKvHeads = raw.self_kv_heads ?? raw.n_kv_heads ?? nHeads;
+  const vocabSize = raw.vocab_size ?? idToToken.length;
   return {
     idToToken,
     tokenToId,
-    vocabSize: raw.vocab_size ?? idToToken.length,
+    vocabSize,
+    bekernFull: Boolean(raw.bekern_full) || vocabSize >= 746,
     padId,
     bosId,
     eosId,
@@ -1813,7 +1921,8 @@ function normalizeVocab(raw) {
     maxDim: raw.max_dim ?? 1280,
     nDecLayers: raw.n_dec_layers ?? 6,
     nHeads,
-    nKvHeads: raw.n_kv_heads ?? nHeads,
+    nKvHeads: selfKvHeads,
+    selfKvHeads,
     headDim: raw.head_dim ?? 64,
   };
 }
@@ -1967,47 +2076,6 @@ async function warmupWebGpuSessions(ort, encSession, decSession, vocab) {
   }
 }
 
-function detectRepetitionLoop(tokenIds, idToToken = null) {
-  const n = tokenIds.length;
-  if (n >= 24) {
-    const last = tokenIds[n - 1];
-    let run = 1;
-    while (run < 24 && tokenIds[n - 1 - run] === last) run++;
-    if (run >= 24) return { detected: true, period: 1, cutAt: n - run };
-  }
-  // Never falsely kill legitimate multi-bar rests (bar-rest bar x N) or normal
-  // musical ostinatos (e.g. 4-8 repeated chords/measures):
-  //   - For short periods p=2..5 (like "bar-rest bar" or "quarter C 4"),
-  //     require >= 32 consecutive repeats (>= 64 tokens for bar-rest bar!).
-  //   - For medium/long periods p=6..32, require >= 6 consecutive repeats
-  //     (and >= 48 tokens total in the loop).
-  const maxP = Math.min(32, Math.floor(n / 6));
-  for (let p = 2; p <= maxP; p++) {
-    const minReps = p <= 5 ? Math.max(16, Math.ceil(64 / p)) : Math.max(6, Math.ceil(48 / p));
-    if (n < p * (minReps + 1)) continue;
-    let match = true;
-    const span = p * minReps;
-    for (let k = 0; k < span; k++) {
-      if (tokenIds[n - 1 - k] !== tokenIds[n - 1 - k - p]) {
-        match = false;
-        break;
-      }
-    }
-    if (match) {
-      // Allow up to 64 consecutive bar-rest measures (e.g. orchestral parts)
-      if (p === 2 && idToToken) {
-        const t0 = idToToken[tokenIds[n - 1]];
-        const t1 = idToToken[tokenIds[n - 2]];
-        if ((t0 === 'bar' && t1 === 'bar-rest') || (t1 === 'bar' && t0 === 'bar-rest')) {
-          if (n < 130) continue;
-        }
-      }
-      return { detected: true, period: p, cutAt: n - span };
-    }
-  }
-  return { detected: false };
-}
-
 function trimToCleanBoundary(tokens) {
   for (let i = tokens.length - 1; i >= 0; i--) {
     const t = tokens[i];
@@ -2103,7 +2171,9 @@ async function handleInit(msg = {}) {
       state.isV2 = true;
       state.v2Manifest = v2Manifest;
       state.vocab = normalizeVocab({ ...(v2Manifest.model || {}), ...vocabRaw });
-      state.fsa = new BekernFsa(state.vocab.idToToken);
+      // Bypass the 265-only BekernFsa when bekern_full === true so tokens 265..746
+      // are never permanently masked out.
+      state.fsa = state.vocab.bekernFull ? null : new BekernFsa(state.vocab.idToToken);
       state.modelIo = { ...(v2Manifest.model || {}), ...vocabRaw };
 
       const preferred = msg?.forceBackend || 'auto';
@@ -2117,7 +2187,13 @@ async function handleInit(msg = {}) {
         try {
           const nLayers = state.vocab.nDecLayers || 8;
           const nMtpHeads = Math.max(0, Number(selected.mtpK || 1) - 1);
+          const hasTextModeGate = Boolean(
+            selected.entry?.has_text_mode_gate ?? v2Manifest.model?.has_text_mode_gate,
+          );
           const decOutLoc = { logits: 'cpu' };
+          if (hasTextModeGate) {
+            decOutLoc.text_gate_prob = 'cpu';
+          }
           for (let m = 0; m < nMtpHeads; m++) {
             decOutLoc[`mtp_logits_${m}`] = 'cpu';
           }
@@ -2373,8 +2449,9 @@ async function handleRecognizePage(msg) {
 
     const generatedIds = [];
     const generatedTokens = [];
-    const fsa = state.fsa || new BekernFsa(idToToken);
-    fsa.reset();
+    const isBekernFull = Boolean(state.vocab.bekernFull);
+    const fsa = isBekernFull ? null : (state.fsa || new BekernFsa(idToToken));
+    if (fsa) fsa.reset();
     let curId = bosId;
     let systemCount = 1;
     let stoppedByLoop = false;
@@ -2447,6 +2524,7 @@ async function handleRecognizePage(msg) {
           fsa,
           ort,
           vocabSize,
+          idToToken,
           onProgress: v2Progress,
           shouldCancel: () => state.cancelRequested,
         })
@@ -2463,6 +2541,7 @@ async function handleRecognizePage(msg) {
           nKvHeads,
           headDim,
           vocabSize,
+          idToToken,
           onProgress: v2Progress,
           shouldCancel: () => state.cancelRequested,
         });
@@ -2475,10 +2554,14 @@ async function handleRecognizePage(msg) {
       for (const tokId of v2Res.tokenIds) {
         emitToken(tokId);
       }
-      const loopCheck = detectRepetitionLoop(generatedIds, idToToken);
-      if (loopCheck.detected) {
+      if (v2Res.stoppedByLoop) {
         stoppedByLoop = true;
-        generatedTokens.length = Math.max(0, loopCheck.cutAt);
+      } else {
+        const loopCheck = detectRepetitionLoop(generatedIds, idToToken);
+        if (loopCheck.detected) {
+          stoppedByLoop = true;
+          generatedTokens.length = Math.max(0, loopCheck.cutAt);
+        }
       }
     } else {
       // Optional 1-shot KV-cache prefill for <prev_state> ... </prev_state> (legacy v1)
@@ -2692,7 +2775,7 @@ async function handleRecognizePage(msg) {
     }
 
     const rawFinalTokens = stoppedByLoop ? trimToCleanBoundary(generatedTokens) : generatedTokens;
-    const sanitizedRaw = sanitizeBekernForMscz(rawFinalTokens.join(' '));
+    const sanitizedRaw = sanitizeBekernForMscz(rawFinalTokens.join(' '), { bekernFull: isBekernFull });
     const sanitizedBekern = prevTailState
       ? applyCrossPageHeaderCarryover(sanitizedRaw, prevTailState)
       : sanitizedRaw;

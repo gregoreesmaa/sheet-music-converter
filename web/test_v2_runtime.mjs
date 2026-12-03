@@ -664,6 +664,114 @@ function testInt4Disposition() {
   console.log('[PASS] Test 6: int4 disposition (auto never int4-on-webgpu, force paths intact)');
 }
 
+// ---------------------------------------------------------------------------
+// Test 7: Non-KV output disposal (text_gate_prob, extra outputs),
+//         cross_v_0 headDim inference under Diff/CoordKey, and online
+//         repetition-loop early stopping in dynamic + NPU decode loops.
+// ---------------------------------------------------------------------------
+
+async function testDisposalAndCrossVGeometryAndLoopStop() {
+  const VOCAB = 16;
+  const BOS = 14;
+  const EOS = 15;
+  const LAYERS = 2;
+  const KV_HEADS = 2;
+  const HEAD_DIM = 8;
+
+  // Diff/CoordKey cross_k_0 has packed dims [1, 4, 6, 6] != cross_v_0 [1, 2, 6, 8].
+  // inferKvGeometry MUST infer nKvHeads=2 and headDim=8 from cross_v_0!
+  const crossKv = {};
+  for (let i = 0; i < LAYERS; i++) {
+    crossKv[`cross_k_${i}`] = new MockTensor('float32', null, [1, KV_HEADS * 2, 6, 6], { gpuResident: true });
+    crossKv[`cross_v_${i}`] = new MockTensor('float32', null, [1, KV_HEADS, 6, HEAD_DIM], { gpuResident: true });
+  }
+
+  // 7a. Dynamic loop: verify cross_v_0 geometry, text_gate_prob disposal, and online loop stop
+  const dynDisposedGates = [];
+  let dynSteps = 0;
+  const dynSession = {
+    async run(feeds) {
+      dynSteps += 1;
+      // Confirm past_k_0 was allocated with cross_v_0's (KV_HEADS=2, HEAD_DIM=8), NOT cross_k_0's (4, 6)!
+      assert.equal(feeds.past_k_0.dims[1], KV_HEADS);
+      assert.equal(feeds.past_k_0.dims[3], HEAD_DIM);
+      const stepPos = Number(feeds.step_pos.data[0]);
+      const T = feeds.token_ids.dims[1];
+      const tg = new MockTensor('float32', new Float32Array(T), [1, T]);
+      dynDisposedGates.push(tg);
+      const out = {
+        logits: makeOneHotLogits(VOCAB, Array(T).fill(3)),
+        text_gate_prob: tg,
+      };
+      for (let i = 0; i < LAYERS; i++) {
+        out[`present_k_${i}`] = new MockTensor('float32', null, [1, KV_HEADS, stepPos + T, HEAD_DIM], { gpuResident: true });
+        out[`present_v_${i}`] = new MockTensor('float32', null, [1, KV_HEADS, stepPos + T, HEAD_DIM], { gpuResident: true });
+      }
+      return out;
+    },
+  };
+
+  const dynRes = await runV2DynamicDecodeLoop({
+    decoderSession: dynSession,
+    crossKv,
+    bosId: BOS,
+    eosId: EOS,
+    maxTokens: 200,
+    mtpK: 1,
+    fsa: null,
+    ort: mockOrt,
+  });
+  assert.equal(dynRes.stoppedByLoop, true, 'dynamic loop must stop early on repetition loop');
+  assert.ok(dynSteps <= 30, `dynamic loop should stop early (ran ${dynSteps} steps, maxTokens=200)`);
+  assert.equal(dynDisposedGates.length, dynSteps);
+  for (const tg of dynDisposedGates) {
+    assert.equal(tg.disposed, true, 'text_gate_prob must be disposed every dynamic decode step');
+  }
+
+  // 7b. NPU static loop: verify text_gate_prob disposal + online loop stop
+  const KV_MAX_LEN = 64;
+  const npuDisposedGates = [];
+  let npuSteps = 0;
+  const npuSession = {
+    async run(feeds) {
+      npuSteps += 1;
+      assert.equal(feeds.past_k_0.dims[1], KV_HEADS);
+      assert.equal(feeds.past_k_0.dims[3], HEAD_DIM);
+      const tg = new MockTensor('float32', new Float32Array(1), [1, 1]);
+      npuDisposedGates.push(tg);
+      const out = {
+        logits: makeOneHotLogits(VOCAB, [5]),
+        text_gate_prob: tg,
+      };
+      for (let i = 0; i < LAYERS; i++) {
+        out[`present_k_${i}`] = new MockTensor('float32', new Float32Array(KV_HEADS * KV_MAX_LEN * HEAD_DIM), [1, KV_HEADS, KV_MAX_LEN, HEAD_DIM]);
+        out[`present_v_${i}`] = new MockTensor('float32', new Float32Array(KV_HEADS * KV_MAX_LEN * HEAD_DIM), [1, KV_HEADS, KV_MAX_LEN, HEAD_DIM]);
+      }
+      return out;
+    },
+  };
+
+  const npuRes = await runV2NpuStaticDecodeLoop({
+    decoderSession: npuSession,
+    crossKv,
+    kvMaxLen: KV_MAX_LEN,
+    bosId: BOS,
+    eosId: EOS,
+    maxTokens: 64,
+    fsa: null,
+    ort: mockOrt,
+  });
+  assert.equal(npuRes.stoppedByLoop, true, 'NPU loop must stop early on repetition loop');
+  assert.ok(npuSteps <= 30, `NPU loop should stop early (ran ${npuSteps} steps, maxTokens=64)`);
+  for (const tg of npuDisposedGates) {
+    assert.equal(tg.disposed, true, 'text_gate_prob must be disposed every NPU decode step');
+  }
+
+  console.log(
+    `[PASS] Test 7: text_gate_prob disposal + cross_v_0 Diff/CoordKey geometry + online loop stop (dyn=${dynSteps} steps, npu=${npuSteps} steps)`,
+  );
+}
+
 async function main() {
   testSelectV2Target();
   await testDynamicDecodeLoop();
@@ -671,7 +779,8 @@ async function main() {
   testShaderF16Selection();
   testStagePayloads();
   testInt4Disposition();
-  console.log('ALL v2_runtime TESTS PASSED (6/6)');
+  await testDisposalAndCrossVGeometryAndLoopStop();
+  console.log('ALL v2_runtime TESTS PASSED (7/7)');
 }
 
 main().catch((err) => {

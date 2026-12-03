@@ -199,6 +199,55 @@ function disposeTensor(t) {
   }
 }
 
+function disposeNonKvOutputs(out) {
+  if (!out || typeof out !== 'object') return;
+  for (const [key, tensor] of Object.entries(out)) {
+    if (key.startsWith('present_k_') || key.startsWith('present_v_')) continue;
+    disposeTensor(tensor);
+  }
+}
+
+export function detectRepetitionLoop(tokenIds, idToToken = null) {
+  const n = tokenIds.length;
+  if (n >= 24) {
+    const last = tokenIds[n - 1];
+    let run = 1;
+    while (run < 24 && tokenIds[n - 1 - run] === last) run++;
+    if (run >= 24) return { detected: true, period: 1, cutAt: n - run };
+  }
+  // Never falsely kill legitimate multi-bar rests (bar-rest bar x N) or normal
+  // musical ostinatos (e.g. 4-8 repeated chords/measures):
+  //   - For short periods p=2..5 (like "bar-rest bar" or "quarter C 4"),
+  //     require >= 32 consecutive repeats (>= 64 tokens for bar-rest bar!).
+  //   - For medium/long periods p=6..32, require >= 6 consecutive repeats
+  //     (and >= 48 tokens total in the loop).
+  const maxP = Math.min(32, Math.floor(n / 6));
+  for (let p = 2; p <= maxP; p++) {
+    const minReps = p <= 5 ? Math.max(16, Math.ceil(64 / p)) : Math.max(6, Math.ceil(48 / p));
+    if (n < p * (minReps + 1)) continue;
+    let match = true;
+    const span = p * minReps;
+    for (let k = 0; k < span; k++) {
+      if (tokenIds[n - 1 - k] !== tokenIds[n - 1 - k - p]) {
+        match = false;
+        break;
+      }
+    }
+    if (match) {
+      // Allow up to 64 consecutive bar-rest measures (e.g. orchestral parts)
+      if (p === 2 && idToToken) {
+        const t0 = idToToken[tokenIds[n - 1]];
+        const t1 = idToToken[tokenIds[n - 2]];
+        if ((t0 === 'bar' && t1 === 'bar-rest') || (t1 === 'bar' && t0 === 'bar-rest')) {
+          if (n < 130) continue;
+        }
+      }
+      return { detected: true, period: p, cutAt: n - span };
+    }
+  }
+  return { detected: false };
+}
+
 async function readLogitsData(tensor) {
   if (typeof tensor.getData === 'function') {
     return await tensor.getData();
@@ -237,16 +286,20 @@ function inferKvGeometry(crossKv, opts = {}) {
   let nDecLayers = opts.nDecLayers;
   if (!Number.isInteger(nDecLayers) || nDecLayers <= 0) {
     let count = 0;
-    while (crossKv && crossKv[`cross_k_${count}`]) count++;
+    while (crossKv && (crossKv[`cross_v_${count}`] || crossKv[`cross_k_${count}`])) count++;
     nDecLayers = count;
   }
   if (nDecLayers <= 0) {
     throw new Error('Could not determine nDecLayers from crossKv or options.');
   }
+  // Prefer cross_v_0 dims: V geometry (1, n_kv, n_mem, head_dim) is invariant
+  // under Differential cross-attn (2*n_kv, half_dim) and CoordKey (+coord_dim).
+  const cv0 = crossKv?.cross_v_0;
   const ck0 = crossKv?.cross_k_0;
-  const dims = ck0?.dims || [];
-  const nKvHeads = opts.nKvHeads ?? dims[1];
-  const headDim = opts.headDim ?? dims[3];
+  const vDims = cv0?.dims || [];
+  const kDims = ck0?.dims || [];
+  const nKvHeads = opts.nKvHeads ?? vDims[1] ?? kDims[1];
+  const headDim = opts.headDim ?? vDims[3] ?? kDims[3];
   if (!Number.isInteger(nKvHeads) || nKvHeads <= 0 || !Number.isInteger(headDim) || headDim <= 0) {
     throw new Error(`Invalid KV geometry: nKvHeads=${nKvHeads}, headDim=${headDim}`);
   }
@@ -311,6 +364,8 @@ export async function runV2DynamicDecodeLoop({
   nKvHeads: optKvHeads,
   headDim: optHeadDim,
   vocabSize: optVocabSize,
+  idToToken = null,
+  detectLoop = true,
   onProgress = null,
   shouldCancel = null,
 }) {
@@ -336,6 +391,7 @@ export async function runV2DynamicDecodeLoop({
   let pendingDrafts = null; // null only on initial BOS prefill (or when nMtpHeads === 0)
   let hitEos = false;
   let cancelled = false;
+  let stoppedByLoop = false;
   let steps = 0;
   let t1FallbackSteps = 0;
   let totalDrafted = 0;
@@ -403,19 +459,23 @@ export async function runV2DynamicDecodeLoop({
       pastK = nextPastK;
       pastV = nextPastV;
 
-      // Read CPU logits & All-T MTP logits, then immediately dispose them.
-      const logitsTensor = out.logits;
-      const vocabSize = optVocabSize ?? logitsTensor.dims[logitsTensor.dims.length - 1];
-      const logitsData = await readLogitsData(logitsTensor);
-      disposeTensor(logitsTensor);
-
+      // Read CPU logits & All-T MTP logits, and guarantee disposal of ALL non-KV
+      // outputs (including `text_gate_prob`, `logits`, `mtp_logits_*`) per step.
+      let vocabSize;
+      let logitsData;
       const mtpDataList = [];
-      for (let m = 0; m < nMtpHeads; m++) {
-        const mt = out[`mtp_logits_${m}`];
-        if (mt) {
-          mtpDataList.push(await readLogitsData(mt));
-          disposeTensor(mt);
+      try {
+        const logitsTensor = out.logits;
+        vocabSize = optVocabSize ?? logitsTensor.dims[logitsTensor.dims.length - 1];
+        logitsData = await readLogitsData(logitsTensor);
+        for (let m = 0; m < nMtpHeads; m++) {
+          const mt = out[`mtp_logits_${m}`];
+          if (mt) {
+            mtpDataList.push(await readLogitsData(mt));
+          }
         }
+      } finally {
+        disposeNonKvOutputs(out);
       }
 
       const maxRemaining = maxTokens - tokenIds.length;
@@ -462,6 +522,14 @@ export async function runV2DynamicDecodeLoop({
       // on-GPU by `past_k[:, :, :step_pos, :]` on the next step!
       acceptedLen += acceptedCount;
 
+      if (!hitEos && detectLoop) {
+        const loopCheck = detectRepetitionLoop(tokenIds, idToToken);
+        if (loopCheck.detected) {
+          stoppedByLoop = true;
+          tokenIds.length = Math.max(0, loopCheck.cutAt);
+        }
+      }
+
       if (typeof onProgress === 'function') {
         onProgress({
           steps,
@@ -469,10 +537,11 @@ export async function runV2DynamicDecodeLoop({
           acceptedCount,
           acceptedLen,
           hitEos,
+          stoppedByLoop,
         });
       }
 
-      if (hitEos || tokenIds.length >= maxTokens) {
+      if (hitEos || stoppedByLoop || tokenIds.length >= maxTokens) {
         break;
       }
 
@@ -496,6 +565,7 @@ export async function runV2DynamicDecodeLoop({
     tokenIds,
     hitEos,
     cancelled,
+    stoppedByLoop,
     steps,
     acceptedLen,
     t1FallbackSteps,
@@ -545,6 +615,8 @@ export async function runV2NpuStaticDecodeLoop({
   fsa = null,
   ort,
   vocabSize: optVocabSize,
+  idToToken = null,
+  detectLoop = true,
   onProgress = null,
   shouldCancel = null,
 }) {
@@ -573,6 +645,7 @@ export async function runV2NpuStaticDecodeLoop({
   let stepPos = 0;
   let hitEos = false;
   let cancelled = false;
+  let stoppedByLoop = false;
   let steps = 0;
 
   try {
@@ -627,17 +700,15 @@ export async function runV2NpuStaticDecodeLoop({
       pastK = nextPastK;
       pastV = nextPastV;
 
-      // Dispose any unused MTP outputs if the static NPU graph exports them.
-      for (const key of Object.keys(out)) {
-        if (key.startsWith('mtp_logits_')) {
-          disposeTensor(out[key]);
-        }
+      let vocabSize;
+      let logitsData;
+      try {
+        const logitsTensor = out.logits;
+        vocabSize = optVocabSize ?? logitsTensor.dims[logitsTensor.dims.length - 1];
+        logitsData = await readLogitsData(logitsTensor);
+      } finally {
+        disposeNonKvOutputs(out);
       }
-
-      const logitsTensor = out.logits;
-      const vocabSize = optVocabSize ?? logitsTensor.dims[logitsTensor.dims.length - 1];
-      const logitsData = await readLogitsData(logitsTensor);
-      disposeTensor(logitsTensor);
 
       const nextTok = selectTokenAt(fsa, logitsData, vocabSize, 0);
       stepFsa(fsa, nextTok);
@@ -650,16 +721,25 @@ export async function runV2NpuStaticDecodeLoop({
         curToken = nextTok;
       }
 
+      if (!hitEos && detectLoop) {
+        const loopCheck = detectRepetitionLoop(tokenIds, idToToken);
+        if (loopCheck.detected) {
+          stoppedByLoop = true;
+          tokenIds.length = Math.max(0, loopCheck.cutAt);
+        }
+      }
+
       if (typeof onProgress === 'function') {
         onProgress({
           steps,
           tokens: tokenIds.length,
           stepPos,
           hitEos,
+          stoppedByLoop,
         });
       }
 
-      if (hitEos) break;
+      if (hitEos || stoppedByLoop) break;
     }
   } finally {
     for (let i = 0; i < L; i++) {
@@ -672,6 +752,7 @@ export async function runV2NpuStaticDecodeLoop({
     tokenIds,
     hitEos,
     cancelled,
+    stoppedByLoop,
     steps,
     stepPos,
   };

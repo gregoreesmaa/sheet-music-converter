@@ -1811,7 +1811,8 @@ class TestBekernFullAnisoExport(unittest.TestCase):
             )
             # 1. Verify manifest.json & vocab.json metadata
             m_meta = manifest["model"]
-            self.assertEqual(m_meta["vocab_size"], 746)
+            self.assertEqual(m_meta["vocab_size"], bekern_full.FULL_VOCAB_SIZE)
+            self.assertEqual(m_meta["vocab_size"], 747)
             self.assertTrue(m_meta["bekern_full"])
             self.assertTrue(m_meta["has_text_mode_gate"])
             self.assertTrue(m_meta["aniso_patch_merger"])
@@ -1820,8 +1821,10 @@ class TestBekernFullAnisoExport(unittest.TestCase):
             self.assertEqual(m_meta["text_vocab_size"], bekern_full.TEXT_VOCAB_SIZE)
 
             vocab_meta = json.loads((out_dir / "vocab.json").read_text(encoding="utf-8"))
-            self.assertEqual(vocab_meta["vocab_size"], 746)
-            self.assertEqual(len(vocab_meta["vocab"]), 746)
+            self.assertEqual(vocab_meta["vocab_size"], bekern_full.FULL_VOCAB_SIZE)
+            self.assertEqual(len(vocab_meta["vocab"]), bekern_full.FULL_VOCAB_SIZE)
+            self.assertEqual(vocab_meta["self_kv_heads"], self_kv)
+            self.assertEqual(vocab_meta["n_kv_heads"], self_kv)
             self.assertTrue(vocab_meta["bekern_full"])
             self.assertEqual(vocab_meta["pad_id"], bekern_full.PAD_ID)
             self.assertEqual(vocab_meta["bos_id"], bekern_full.BOS_ID)
@@ -1872,7 +1875,7 @@ class TestBekernFullAnisoExport(unittest.TestCase):
                 ek = [np.zeros((1, self_kv, 0, hd), dtype=np.float32) for _ in range(n_dec)]
                 ev = [np.zeros((1, self_kv, 0, hd), dtype=np.float32) for _ in range(n_dec)]
                 l0, m0, pk1, pv1, tg0 = _run_dec(tok0.numpy(), 0, ek, ev)
-                self.assertEqual(l0.shape, (1, 1, 746))
+                self.assertEqual(l0.shape, (1, 1, bekern_full.FULL_VOCAB_SIZE))
                 self.assertEqual(tg0.shape, (1, 1))
                 d_l0 = float(np.max(np.abs(l0 - pt_l0.numpy())))
                 d_m0 = max(float(np.max(np.abs(a - b.numpy()))) for a, b in zip(m0, pt_m0))
@@ -1882,7 +1885,7 @@ class TestBekernFullAnisoExport(unittest.TestCase):
                 self.assertLess(d_tg0, 1e-4, f"{target} T=1 text_gate_prob diff={d_tg0}")
 
                 l1, m1, _, _, tg1 = _run_dec(tok1.numpy(), 1, pk1, pv1)
-                self.assertEqual(l1.shape, (1, 4, 746))
+                self.assertEqual(l1.shape, (1, 4, bekern_full.FULL_VOCAB_SIZE))
                 self.assertEqual(tg1.shape, (1, 4))
                 d_l1 = float(np.max(np.abs(l1 - pt_l1.numpy())))
                 d_m1 = max(float(np.max(np.abs(a - b.numpy()))) for a, b in zip(m1, pt_m1))
@@ -1936,6 +1939,52 @@ class TestBekernFullAnisoExport(unittest.TestCase):
             self.assertLess(d_mn, 1e-4, f"npu bekern_full mtp diff={d_mn}")
             self.assertLess(d_tgn, 1e-4, f"npu bekern_full text_gate_prob diff={d_tgn}")
             print(f"[parity-bekern-full-aniso:npu] logits={d_ln:.2e} mtp={d_mn:.2e} tg={d_tgn:.2e}", flush=True)
+
+    def test_bekern_full_746_compat_and_yoco_kv_heads_and_load_v2_model(self) -> None:
+        import bekern_full
+
+        # 1. Legacy 746 bekern_full vocab compat + YOCO heterogeneous self_kv_heads
+        cfg_746 = uni_omr_v2.UniOMRv2Config(
+            d_model=64,
+            n_heads=4,
+            n_kv_heads=2,
+            n_axial_layers=1,
+            n_global_layers=1,
+            n_dec_layers=2,
+            vocab_size=746,
+            bekern_full=True,
+            use_yoco_cla=True,
+            yoco_self_kv_heads=1,
+            yoco_cross_kv_heads=2,
+            yoco_cross_banks=(0, 0),
+        )
+        v746 = exp.build_vocab_json_v2(cfg_746)
+        self.assertEqual(v746["vocab_size"], 746)
+        self.assertEqual(len(v746["vocab"]), 746)
+        self.assertEqual(v746["vocab"], list(bekern_full.FULL_VOCAB[:746]))
+        self.assertTrue(v746["bekern_full"])
+        self.assertEqual(v746["n_kv_heads"], 1)
+        self.assertEqual(v746["self_kv_heads"], 1)
+        self.assertEqual(v746["cross_kv_heads"], 2)
+
+        # 2. load_v2_model: dataclass cfg normalization + _orig_mod. prefix stripping + fail-fast
+        model, cfg = exp.build_tiny_test_model(seed=11)
+        prefixed_sd = {f"_orig_mod.{k}": v.clone() for k, v in model.state_dict().items()}
+        with tempfile.TemporaryDirectory(prefix="uni_v2_load_test_") as td:
+            ckpt_ok = Path(td) / "compiled_dataclass.pt"
+            torch.save({"config": cfg, "model": prefixed_sd, "step": 123}, ckpt_ok)
+            loaded, loaded_cfg, meta = exp.load_v2_model(ckpt_path=ckpt_ok)
+            self.assertEqual(loaded_cfg.d_model, cfg.d_model)
+            self.assertEqual(meta["missing_keys"], [])
+            for k, v in model.state_dict().items():
+                self.assertTrue(torch.equal(loaded.state_dict()[k], v), f"weight mismatch for {k}")
+
+            # Dropping a core non-auxiliary weight must fail fast
+            broken_sd = {k: v for k, v in prefixed_sd.items() if k != "_orig_mod.lm_head.weight"}
+            ckpt_bad = Path(td) / "missing_core.pt"
+            torch.save({"config": cfg, "model": broken_sd}, ckpt_bad)
+            with self.assertRaisesRegex(RuntimeError, "non-auxiliary"):
+                exp.load_v2_model(ckpt_path=ckpt_bad)
 
 
 if __name__ == "__main__":

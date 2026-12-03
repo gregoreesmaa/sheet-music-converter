@@ -45,12 +45,40 @@ class StaticIsolatedHandler(SimpleHTTPRequestHandler):
         ".musicxml": "application/vnd.recordare.musicxml+xml; charset=utf-8",
     }
 
-    def _is_forbidden_path(self) -> bool:
-        raw_path = unquote(self.path.split("?", 1)[0]).replace("\\", "/").lower()
-        parts = [p for p in raw_path.split("/") if p]
-        if "certs" in parts:
+    _FORBIDDEN_SUFFIXES = (".key", ".pem", ".pfx", ".p12")
+    _FORBIDDEN_FILENAMES = frozenset({"client_logs.jsonl", "serve_lan.py"})
+
+    @classmethod
+    def _has_forbidden_segments(cls, parts: list[str]) -> bool:
+        norm_parts = [p.rstrip(". ").lower() for p in parts if p]
+        if "certs" in norm_parts:
             return True
-        if raw_path.endswith((".key", ".pem", ".pfx", ".p12")):
+        if norm_parts:
+            leaf = norm_parts[-1]
+            if leaf in cls._FORBIDDEN_FILENAMES or leaf.endswith(cls._FORBIDDEN_SUFFIXES):
+                return True
+        return False
+
+    def _is_forbidden_path(self) -> bool:
+        # 1. Inspect raw URL path (stripped of query '?' and fragment '#') with
+        #    Windows NTFS trailing-dot/space normalization so non-existent paths
+        #    like /certs./telkutaga.key. or /foo.key#x are always rejected with 403.
+        raw_path = unquote(self.path.split("?", 1)[0].split("#", 1)[0]).replace("\\", "/")
+        if self._has_forbidden_segments(raw_path.split("/")):
+            return True
+
+        # 2. Canonicalize translated filesystem path and enforce strict containment
+        #    inside serve_dir.resolve() (blocks symlink escapes & path traversal).
+        try:
+            serve_root = Path(self.directory).resolve()
+            resolved = Path(self.translate_path(self.path)).resolve()
+            if not resolved.is_relative_to(serve_root):
+                return True
+            rel = resolved.relative_to(serve_root)
+        except (OSError, ValueError):
+            return True
+
+        if self._has_forbidden_segments(list(rel.parts)):
             return True
         return False
 
@@ -68,7 +96,7 @@ class StaticIsolatedHandler(SimpleHTTPRequestHandler):
 
     def do_POST(self) -> None:
         """Crude Rollbar-like client telemetry/error sink (POST /__log)."""
-        clean_path = self.path.split("?", 1)[0]
+        clean_path = self.path.split("?", 1)[0].split("#", 1)[0]
         if clean_path != "/__log":
             self.send_error(404, "Not Found")
             return

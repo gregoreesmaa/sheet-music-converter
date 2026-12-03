@@ -977,4 +977,25 @@ WebAssembly.instantiateStreaming = origInstantiateStreaming;
   console.log('[PASS] (models-root) no hardcoded ./models outside the modelRoot default');
 }
 
+// ---------------------------------------------------------------------------
+// Compositional v2 sanitizer handlers (time, tuplet-start, multi-rest, /)
+// and bekern_full bypass in sanitizeBekernForMscz
+// ---------------------------------------------------------------------------
+{
+  const compSrc =
+    'clef-G-2 key+0 time 1 2 / 8 tuplet-start 3 / 2 eighth C 4 eighth D 4 eighth E 4 tuplet-stop bar multi-rest 1 2 bar';
+  const compClean = sanitizeBekernForMscz(compSrc);
+  assert.equal(compClean, compSrc, 'Compositional v2 tokens (time, tuplet-start, multi-rest, /) must be preserved');
+
+  // Dangling/malformed compositional prefixes are dropped cleanly
+  const badComp = 'clef-G-2 key+0 time 3 bar quarter C 4 bar tuplet-start 3 bar multi-rest bar';
+  const badCompClean = sanitizeBekernForMscz(badComp);
+  assert.equal(badCompClean, 'clef-G-2 key+0 bar quarter C 4 bar bar bar');
+
+  // bekernFull bypass preserves tokens 265..746 without stripping
+  const fullSrc = '<schema:full> <part> clef-G-2 key+0 time-4-4 quarter C 4 stem-up <sys_lyr> hello </text_span> bar';
+  assert.equal(sanitizeBekernForMscz(fullSrc, { bekernFull: true }), fullSrc);
+  console.log('[PASS] (v2-comp + bekern-full) compositional sanitizer handlers + bekern_full bypass');
+}
+
 console.log('ALL TESTS PASSED');

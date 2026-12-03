@@ -25,7 +25,7 @@ Runs strictly on CPU (never touches CUDA).
 from __future__ import annotations
 
 import argparse
-from dataclasses import fields
+from dataclasses import asdict, fields, is_dataclass
 import json
 import math
 import os
@@ -2323,6 +2323,22 @@ def build_tiny_test_model(seed: int = 42) -> Tuple[uni_omr_v2.UniOMRv2Net, uni_o
     return model, cfg
 
 
+_AUX_HEAD_PREFIXES = (
+    "sys_y_head.",
+    "sys_count_head.",
+    "staff_seg_head.",
+    "stroke_hog_head.",
+)
+
+
+def _is_auxiliary_key(key: str, cfg: uni_omr_v2.UniOMRv2Config) -> bool:
+    if key.startswith(_AUX_HEAD_PREFIXES):
+        return True
+    if not bool(getattr(cfg, "bekern_full", False)) and key.startswith("lm_head_text."):
+        return True
+    return False
+
+
 def load_v2_model(
     ckpt_path: Optional[Path] = None,
     preset: Optional[str] = None,
@@ -2334,7 +2350,13 @@ def load_v2_model(
 
     if ckpt_path is not None:
         ck = torch.load(str(ckpt_path), map_location="cpu", weights_only=False)
-        cfg_dict = (ck.get("config") or ck.get("cfg") or {}) if isinstance(ck, dict) else {}
+        raw_cfg = (ck.get("config") or ck.get("cfg") or {}) if isinstance(ck, dict) else {}
+        if is_dataclass(raw_cfg) and not isinstance(raw_cfg, type):
+            cfg_dict = asdict(raw_cfg)
+        elif isinstance(raw_cfg, dict):
+            cfg_dict = raw_cfg
+        else:
+            cfg_dict = dict(vars(raw_cfg)) if hasattr(raw_cfg, "__dict__") else {}
         valid_fields = {f.name for f in fields(uni_omr_v2.UniOMRv2Config)}
         filtered: Dict[str, Any] = {}
         for k, v in cfg_dict.items():
@@ -2345,7 +2367,18 @@ def load_v2_model(
         cfg = uni_omr_v2.UniOMRv2Config(**filtered)
         model = uni_omr_v2.UniOMRv2Net(cfg)
         sd = ck["model"] if isinstance(ck, dict) and "model" in ck else ck
+        if isinstance(sd, dict):
+            sd = {
+                (k[len("_orig_mod."):] if k.startswith("_orig_mod.") else k): v
+                for k, v in sd.items()
+            }
         inc = model.load_state_dict(sd, strict=False)
+        non_aux_missing = [k for k in inc.missing_keys if not _is_auxiliary_key(k, cfg)]
+        if non_aux_missing:
+            raise RuntimeError(
+                f"Checkpoint {ckpt_path} is missing {len(non_aux_missing)} non-auxiliary weight(s): "
+                f"{non_aux_missing[:10]}"
+            )
         model.strip_aux_heads(strip_mtp=False)
         model.eval()
         return model, cfg, {
@@ -2372,11 +2405,12 @@ def build_vocab_json_v2(
     ckpt_vocab: Optional[List[str]] = None,
 ) -> Dict[str, Any]:
     vocab_size = int(cfg.vocab_size)
-    if bool(getattr(cfg, "bekern_full", False)) or vocab_size == bekern_full.FULL_VOCAB_SIZE:
+    is_full_vocab = bool(getattr(cfg, "bekern_full", False)) or bekern_full.is_bekern_full_vocab_size(vocab_size)
+    if is_full_vocab:
         full_vocab = (
             list(ckpt_vocab)
             if (ckpt_vocab and len(ckpt_vocab) == vocab_size)
-            else list(bekern_full.FULL_VOCAB)
+            else list(bekern_full.FULL_VOCAB[:vocab_size])
         )
         pad_id = cfg.resolved_pad_id()
         bos_id = cfg.resolved_bos_id()
@@ -2391,6 +2425,8 @@ def build_vocab_json_v2(
         sys_id = vocab_size - 1
         full_vocab = base_vocab + ["<pad>", "<bos>", "<eos>", uni_omr_v2.SYS_TOKEN]
     assert len(full_vocab) == vocab_size
+    self_kv_heads = _yoco_self_kv_heads(cfg)
+    cross_kv_heads = _yoco_cross_kv_heads(cfg)
     return {
         "arch": "uni_omr_v2",
         "vocab": full_vocab,
@@ -2399,7 +2435,7 @@ def build_vocab_json_v2(
         "eos_id": eos_id,
         "sys_id": sys_id,
         "vocab_size": vocab_size,
-        "bekern_full": bool(getattr(cfg, "bekern_full", False)),
+        "bekern_full": is_full_vocab,
         "music_vocab_end": int(cfg.resolved_music_vocab_end()),
         "mode_gate_conf_thresh": float(getattr(cfg, "mode_gate_conf_thresh", 0.75)),
         "max_dim": 1280,
@@ -2408,7 +2444,9 @@ def build_vocab_json_v2(
         "n_global_layers": int(cfg.n_global_layers),
         "n_dec_layers": int(cfg.n_dec_layers),
         "n_heads": int(cfg.n_heads),
-        "n_kv_heads": int(cfg.n_kv_heads),
+        "n_kv_heads": int(self_kv_heads),
+        "self_kv_heads": int(self_kv_heads),
+        "cross_kv_heads": int(cross_kv_heads),
         "head_dim": int(cfg.d_model) // int(cfg.n_heads),
         "mtp_k": int(cfg.mtp_k),
         "max_mem_tokens": int(cfg.max_mem_tokens),
@@ -2588,7 +2626,9 @@ def _export_dynamic_target(
         "total_bytes": enc_bytes + dec_bytes,
         "d_model": int(cfg.d_model),
         "n_heads": n_heads,
-        "n_kv_heads": n_kv_heads,
+        "n_kv_heads": int(self_kv_heads),
+        "self_kv_heads": int(self_kv_heads),
+        "cross_kv_heads": int(cross_kv_heads),
         "head_dim": head_dim,
         "n_dec_layers": n_dec,
         "mtp_k": mtp_k,
@@ -2730,7 +2770,9 @@ def _export_npu_target(
         "total_bytes": enc_bytes + dec_bytes,
         "d_model": int(cfg.d_model),
         "n_heads": n_heads,
-        "n_kv_heads": n_kv_heads,
+        "n_kv_heads": int(self_kv_heads),
+        "self_kv_heads": int(self_kv_heads),
+        "cross_kv_heads": int(cross_kv_heads),
         "head_dim": head_dim,
         "n_dec_layers": n_dec,
         "mtp_k": mtp_k,
@@ -2860,7 +2902,9 @@ def export_all_targets(
         "model": {
             "d_model": int(cfg.d_model),
             "n_heads": int(cfg.n_heads),
-            "n_kv_heads": int(cfg.n_kv_heads),
+            "n_kv_heads": int(_yoco_self_kv_heads(cfg)),
+            "self_kv_heads": int(_yoco_self_kv_heads(cfg)),
+            "cross_kv_heads": int(_yoco_cross_kv_heads(cfg)),
             "head_dim": int(cfg.d_model) // int(cfg.n_heads),
             "n_axial_layers": int(cfg.n_axial_layers),
             "n_global_layers": int(cfg.n_global_layers),
