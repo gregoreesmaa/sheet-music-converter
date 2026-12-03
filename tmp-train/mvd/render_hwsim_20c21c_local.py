@@ -353,35 +353,36 @@ def main() -> int:
     kept_rows: List[Dict[str, Any]] = []
     errs: collections.Counter = collections.Counter()
 
-    with ProcessPoolExecutor(
+    ex = ProcessPoolExecutor(
         max_workers=args.workers,
         initializer=_init_worker,
         initargs=(str(ASER_BIN), str(PHOTO_BIN), args.photo_rate, args.landscape_rate),
-    ) as ex:
+    )
+    try:
         futs = [ex.submit(_render_one, j) for j in jobs]
-        for fut in as_completed(futs):
-            res = fut.result()
-            if res.get("ok"):
-                kept_rows.append(res["row"])
-                if len(kept_rows) % 100 == 0 or len(kept_rows) == args.target:
-                    el = time.time() - t0
-                    print(
-                        f"[PROGRESS] kept={len(kept_rows)}/{args.target} ({len(kept_rows)/max(1e-3,el):.2f} pg/s) "
-                        f"errs={dict(errs.most_common(4))}",
-                        flush=True,
-                    )
-                if len(kept_rows) >= args.target:
-                    for rf in futs:
-                        rf.cancel()
-                    break
-            else:
-                errs[str(res.get("error", "unknown")).split(":")[0]] += 1
-
-    tmp_m = manifest_out.with_suffix(".jsonl.tmp")
-    with tmp_m.open("w", encoding="utf-8") as f:
-        for r in kept_rows:
-            f.write(json.dumps(r, ensure_ascii=False) + "\n")
-    tmp_m.replace(manifest_out)
+        with manifest_out.open("w", encoding="utf-8") as mf:
+            for fut in as_completed(futs):
+                res = fut.result()
+                if res.get("ok"):
+                    row = res["row"]
+                    kept_rows.append(row)
+                    mf.write(json.dumps(row, ensure_ascii=False) + "\n")
+                    mf.flush()
+                    if len(kept_rows) % 100 == 0 or len(kept_rows) == args.target:
+                        el = time.time() - t0
+                        print(
+                            f"[PROGRESS] kept={len(kept_rows)}/{args.target} ({len(kept_rows)/max(1e-3,el):.2f} pg/s) "
+                            f"errs={dict(errs.most_common(4))}",
+                            flush=True,
+                        )
+                    if len(kept_rows) >= args.target:
+                        for rf in futs:
+                            rf.cancel()
+                        break
+                else:
+                    errs[str(res.get("error", "unknown")).split(":")[0]] += 1
+    finally:
+        ex.shutdown(wait=False, cancel_futures=True)
 
     print(
         f"[DONE] Wrote {len(kept_rows)} pure bekern-full 20c_21c hw_sim rows -> {manifest_out} "
