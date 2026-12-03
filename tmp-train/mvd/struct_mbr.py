@@ -54,6 +54,7 @@ WEIGHT_PAIRWISE_LCS = 0.40
 REPEAT_RATIO_THR = 0.35
 WEIGHT_REPEAT_PENALTY = -1.0
 WEIGHT_SYS_OVERRUN = -0.40
+SWAP_MARGIN_CLEAN_PASS1 = 0.08
 
 # View generation defaults
 HIRES_SCALE = 1.18
@@ -392,12 +393,14 @@ def pairwise_tok_lcs(toks_a: Sequence[str], toks_b: Sequence[str]) -> float:
 def _score_candidate(
     cand: Mapping[str, Any],
     mean_pairwise_lcs: float,
+    *,
+    ref_sys_pred: Optional[float] = None,
 ) -> Dict[str, float]:
     toks = cand.get("toks") or ()
     hit_eos = bool(cand.get("hit_eos", False))
     eos_bonus = WEIGHT_EOS_BONUS if hit_eos else 0.0
 
-    sys_pred = cand.get("sys_count_pred")
+    sys_pred = ref_sys_pred if ref_sys_pred is not None else cand.get("sys_count_pred")
     sys_overrun = 0
     sys_overrun_penalty = 0.0
     if sys_pred is not None and float(sys_pred) >= TRIGGER_SYS_PRED_MIN:
@@ -481,13 +484,21 @@ def select_best_mbr_candidate(
         for i in range(n):
             mean_lcs_per_cand[i] = sum(sim[i][j] for j in range(n) if j != i) / float(n - 1)
 
-    breakdowns = [_score_candidate(candidates[i], mean_lcs_per_cand[i]) for i in range(n)]
-    scores = [b["total_score"] for b in breakdowns]
-
-    # Guard: preserve high-confidence Pass 1 clean abstention (negative controls)
+    # Score all candidates against a single shared reference sys_count_pred from Pass 1
+    # (native training resolution) so an OOD view cannot earn a spurious sys-match bonus
+    # by under-predicting its own sys_count_pred.
     pass1 = candidates[0]
     pass1_lp = pass1.get("mean_logprob")
     pass1_sys_pred = pass1.get("sys_count_pred")
+    ref_sys_pred: Optional[float] = float(pass1_sys_pred) if pass1_sys_pred is not None else None
+
+    breakdowns = [
+        _score_candidate(candidates[i], mean_lcs_per_cand[i], ref_sys_pred=ref_sys_pred)
+        for i in range(n)
+    ]
+    scores = [b["total_score"] for b in breakdowns]
+
+    # Guard: preserve high-confidence Pass 1 clean abstention (negative controls)
     if (
         is_empty_abstention(tok_lists[0])
         and pass1_lp is not None
@@ -508,10 +519,26 @@ def select_best_mbr_candidate(
         )
         return winner
 
+    # Hysteresis: when Pass 1 is structurally healthy (hit EOS, non-empty, no repeat loop,
+    # no rest-bar excess, no system overrun), require a meaningful score margin before
+    # overriding it with an OOD view. Broken Pass 1 candidates swap at margin 0.0.
+    pass1_clean = (
+        bool(pass1.get("hit_eos", False))
+        and not is_empty_abstention(tok_lists[0])
+        and breakdowns[0]["repeat_penalty"] == 0.0
+        and breakdowns[0]["rbe_penalty"] == 0.0
+        and breakdowns[0]["sys_overrun"] == 0
+    )
+    swap_margin = SWAP_MARGIN_CLEAN_PASS1 if pass1_clean else 0.0
+
     best_idx = 0
     best_score = scores[0]
     for i in range(1, n):
-        if scores[i] > best_score:
+        # Never swap to a view that produced the exact same token sequence (e.g. blank-staff abstention)
+        if tok_lists[i] == tok_lists[0]:
+            continue
+        req_margin = swap_margin if best_idx == 0 else 0.0
+        if scores[i] > best_score + req_margin:
             best_score = scores[i]
             best_idx = i
 

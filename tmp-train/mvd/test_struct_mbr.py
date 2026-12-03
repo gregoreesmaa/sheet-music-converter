@@ -617,6 +617,68 @@ def test_score_candidate_penalizes_system_overrun_beyond_ceil_plus_one():
     assert sc_clean["total_score"] > sc_over["total_score"]
 
 
+def test_select_best_mbr_uses_shared_pass1_sys_pred_not_ood_view_pred():
+    """OOD hires view must not win a spurious +0.25 sys-match bonus by under-predicting its own sys_count_pred."""
+    orig_toks = _make_distinct_systems(7, bars_per_sys=6)
+    hires_toks = _make_distinct_systems(7, bars_per_sys=5)  # drops bars
+    cands = [
+        {
+            "view": "orig",
+            "toks": orig_toks,
+            "hit_eos": True,
+            "sys_count_pred": 8.0,  # native 1536px reference
+            "mean_logprob": -0.14,
+            "rest_bar_excess": 0,
+        },
+        {
+            "view": "hires",
+            "toks": hires_toks,
+            "hit_eos": True,
+            "sys_count_pred": 7.0,  # OOD under-prediction that would self-match 7==7
+            "mean_logprob": -0.13,  # tiny +0.015 logprob noise
+            "rest_bar_excess": 0,
+        },
+    ]
+    winner = struct_mbr.select_best_mbr_candidate(cands)
+    assert winner["view"] == "orig"
+    assert winner["mbr_swapped"] is False
+
+
+def test_select_best_mbr_requires_margin_over_clean_pass1_and_skips_identical():
+    orig_toks = _make_distinct_systems(4, bars_per_sys=4)
+    alt_toks = _make_distinct_systems(4, bars_per_sys=4) + ["4g", "bar"]
+
+    # Tiny +0.03 score edge does not override structurally healthy Pass 1
+    w_hold = struct_mbr.select_best_mbr_candidate(
+        [
+            {"view": "orig", "toks": orig_toks, "hit_eos": True, "sys_count_pred": 4.0, "mean_logprob": -0.15, "rest_bar_excess": 0},
+            {"view": "hires", "toks": alt_toks, "hit_eos": True, "sys_count_pred": 4.0, "mean_logprob": -0.13, "rest_bar_excess": 0},
+        ]
+    )
+    assert w_hold["view"] == "orig"
+    assert w_hold["mbr_swapped"] is False
+
+    # Clear +0.15 score edge DOES override Pass 1
+    w_swap = struct_mbr.select_best_mbr_candidate(
+        [
+            {"view": "orig", "toks": orig_toks, "hit_eos": True, "sys_count_pred": 4.0, "mean_logprob": -0.25, "rest_bar_excess": 0},
+            {"view": "hires", "toks": alt_toks, "hit_eos": True, "sys_count_pred": 4.0, "mean_logprob": -0.12, "rest_bar_excess": 0},
+        ]
+    )
+    assert w_swap["view"] == "hires"
+    assert w_swap["mbr_swapped"] is True
+
+    # Identical token sequences (e.g. blank-staff abstentions) never swap
+    w_ident = struct_mbr.select_best_mbr_candidate(
+        [
+            {"view": "orig", "toks": [], "hit_eos": True, "sys_count_pred": 5.0, "mean_logprob": -0.04, "rest_bar_excess": 0},
+            {"view": "hires", "toks": [], "hit_eos": True, "sys_count_pred": 5.0, "mean_logprob": -0.01, "rest_bar_excess": 0},
+        ]
+    )
+    assert w_ident["view"] == "orig"
+    assert w_ident["mbr_swapped"] is False
+
+
 # ---------------------------------------------------------------------------
 # 4. eval_uni_northstar_infer CLI flag & ns_infer_flags.json integration tests
 # ---------------------------------------------------------------------------
