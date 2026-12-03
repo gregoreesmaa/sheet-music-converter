@@ -156,6 +156,7 @@ DEFAULT_SOURCES: List[Tuple[str, pathlib.Path]] = [
     ("jazz_slash_600", pathlib.Path(r"D:\tmp\rerender_full\jazz_slash_600\manifest.jsonl")),
     ("multilingual_l3_500", pathlib.Path(r"D:\tmp\rerender_full\multilingual_l3_500\manifest.jsonl")),
     ("intl_pd_1500", pathlib.Path(r"D:\tmp\rerender_full\intl_pd_1500\manifest.jsonl")),
+    ("pd_landscape_600", pathlib.Path(r"D:\tmp\rerender_full\pd_landscape_600\manifest.jsonl")),
     ("neg_controls_v3", pathlib.Path(r"D:\tmp\neg-controls-v3\manifest.jsonl")),
 ]
 
