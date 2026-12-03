@@ -165,7 +165,7 @@ def test_router_kept_idx_ext_and_coordmlp_embedding_parity() -> None:
     fx = x_norm.unsqueeze(-1) * cmlp.freqs
     feats_ref = torch.cat([y_norm.unsqueeze(-1), x_norm.unsqueeze(-1), fy.sin(), fy.cos(), fx.sin(), fx.cos()], dim=-1)
     out_ref = cmlp.fc2(F.silu(cmlp.fc1(feats_ref)))
-    assert float((out_opt - out_ref).abs().max()) <= 1e-6
+    assert float((out_opt - out_ref).detach().abs().max()) <= 1e-6
 
     # Check backward through router (_UniqueIndexSelect)
     tokens.pow(2).mean().backward()
@@ -193,7 +193,7 @@ def test_contiguous_2d_rope_self_attention_parity() -> None:
     out_ref = F.scaled_dot_product_attention(q, k, v, is_causal=False).transpose(1, 2).reshape(B, L, D)
     y_ref = sa.o_proj(out_ref)
 
-    assert float((y_opt - y_ref).abs().max()) <= 1e-5
+    assert float((y_opt - y_ref).detach().abs().max()) <= 1e-5
     g = torch.randn_like(y_opt)
     (y_opt * g).sum().backward()
     (y_ref * g).sum().backward()
@@ -272,7 +272,7 @@ def test_diff_coordkey_fused_rms_padding_and_head_temp_parity() -> None:
         gkv_unfused = kv_in.grad.clone()
         gcf_unfused = cf.grad.clone()
 
-    assert float((y_fused - y_unfused).abs().max()) <= 1e-5
+    assert float((y_fused - y_unfused).detach().abs().max()) <= 1e-5
     assert _grad_cos(gq_fused, gq_unfused) >= 0.99999
     assert _grad_cos(gkv_fused, gkv_unfused) >= 0.99999
     assert _grad_cos(gcf_fused, gcf_unfused) >= 0.99999
@@ -288,7 +288,7 @@ def test_diff_coordkey_fused_rms_padding_and_head_temp_parity() -> None:
         (y_pad * g).sum().backward()
         gq_pad = q_in.grad.clone()
 
-    assert float((y_pad - y_fused).abs().max()) <= 1e-5
+    assert float((y_pad - y_fused).detach().abs().max()) <= 1e-5
     assert _grad_cos(gq_pad, gq_fused) >= 0.99999
 
     # 3. head_temp fast-path caching: unit -> non-unit -> unit
@@ -296,7 +296,7 @@ def test_diff_coordkey_fused_rms_padding_and_head_temp_parity() -> None:
     gqa.head_temp.fill_(1.5)
     assert gqa._head_temp_is_unit() is False
     y_ht = gqa(q_in.detach(), kv_in.detach(), is_cross=True, coord_feat=cf.detach())
-    assert float((y_ht - y_fused.detach()).abs().max()) > 1e-3
+    assert float((y_ht - y_fused.detach()).detach().abs().max()) > 1e-3
     gqa.head_temp.fill_(1.0)
     assert gqa._head_temp_is_unit() is True
 
@@ -419,7 +419,7 @@ def test_l3_batched_span_packing_exact_parity(use_yoco_cla: bool) -> None:
     loss_serial.backward()
     grad_serial = model.lm_head_text.weight.grad.clone()
 
-    assert float((loss_batched - loss_serial).abs()) <= 1e-5
+    assert float((loss_batched - loss_serial).detach().abs()) <= 1e-5
     assert _grad_cos(grad_batched, grad_serial) >= 0.99999
     assert float((grad_batched - grad_serial).abs().max()) <= 1e-5
 
@@ -498,7 +498,7 @@ def test_vectorized_bd3_forward_backward_parity() -> None:
     g_mem_ref = mem_ref.grad.clone()
     g_proj_ref = model.bd3_repair_head.mem_proj.weight.grad.clone()
 
-    assert float((loss_vec - loss_ref).abs()) <= 1e-5
+    assert float((loss_vec - loss_ref).detach().abs()) <= 1e-5
     assert _grad_cos(g_mem_vec, g_mem_ref) >= 0.99999
     assert _grad_cos(g_proj_vec, g_proj_ref) >= 0.99999
 
@@ -550,8 +550,8 @@ def test_zerocopy_mtp4_and_inplace_active_ce_parity() -> None:
     out_no_stack = dict(out)
     out_no_stack.pop("mtp_logits_stacked")
     losses_ref = model.compute_loss(out_no_stack, targets, layer_masks=layer_masks, label_smoothing=0.05)
-    assert float((losses_opt["mtp_loss"] - losses_ref["mtp_loss"]).abs()) <= 1e-6
-    assert float((losses_opt["loss"] - losses_ref["loss"]).abs()) <= 1e-6
+    assert float((losses_opt["mtp_loss"] - losses_ref["mtp_loss"]).detach().abs()) <= 1e-6
+    assert float((losses_opt["loss"] - losses_ref["loss"]).detach().abs()) <= 1e-6
 
     # Verify in-place backward of _ActiveClassLabelSmoothedCE matches out-of-place grad
     logits_a = torch.randn(2, 8, 32, requires_grad=True)
@@ -564,3 +564,168 @@ def test_zerocopy_mtp4_and_inplace_active_ce_parity() -> None:
     lb = v2._active_class_label_smoothed_ce(logits_b, tgts, mc, label_smoothing=0.1, pad_id=0)
     gb = torch.autograd.grad(lb * 2.5, logits_b, create_graph=False)[0]
     assert float((logits_a.grad - gb).abs().max()) <= 1e-6
+
+
+@pytest.mark.parametrize("use_yoco_cla", [True, False])
+def test_l3_cross_batch_mixed_rows_parity(use_yoco_cla: bool) -> None:
+    """Multi-row (B=3: 2 mixed-length L3 rows + 1 non-L3 row) forward + backward parity vs serial decode."""
+    torch.manual_seed(9)
+    cfg = v2.UniOMRv2Config(
+        d_model=64,
+        n_heads=4,
+        n_kv_heads=2,
+        n_axial_layers=1,
+        n_global_layers=1,
+        n_dec_layers=4,
+        backbone_channels=(16, 32, 48, 64),
+        backbone_blocks=(1, 1, 1, 1),
+        dropout=0.0,
+        bekern_full=True,
+        use_text_aux_head=True,
+        text_vocab_size=bekern_full.TEXT_VOCAB_SIZE,
+        vocab_size=bekern_full.FULL_VOCAB_SIZE,
+        use_yoco_cla=use_yoco_cla,
+        use_resformer_v_res=use_yoco_cla,
+        use_diff_cross_attn=use_yoco_cla,
+        use_coordkey_ca=use_yoco_cla,
+        mode_gate_layers=2 if use_yoco_cla else 0,
+        use_chained_mtp=False,
+        mtp_k=0,
+        grad_checkpoint=False,
+    )
+    model = v2.UniOMRv2Net(cfg)
+    model.eval()
+
+    B = 3
+    img = torch.rand(B, 3, 64, 64)
+    open_ids = sorted(bekern_full.TEXT_SPAN_OPEN_TOKEN_IDS)
+    open_a, open_b = open_ids[0], open_ids[min(1, len(open_ids) - 1)]
+    close_id = bekern_full.TEXT_SPAN_CLOSE_TOKEN_ID
+    schema_full = bekern_full.FULL_TOKEN_TO_ID["<schema:full>"]
+    schema_v2a = bekern_full.FULL_TOKEN_TO_ID["<schema:v2a>"]
+    body_id = bekern_full.VALID_MUSIC_BODY_TOKEN_IDS[0]
+
+    # Row 0: full schema, 3 text spans (total 13 bytes -> pads to 16 with B_l3=2)
+    # Row 1: v2a schema (non-L3! must be skipped via index_select path)
+    # Row 2: full schema, 1 short text span (total 3 bytes -> heavily padded to 16)
+    tgt_ids = torch.tensor(
+        [
+            [bekern_full.BOS_ID, schema_full, body_id, open_a, close_id, body_id, body_id, open_b, close_id, body_id, body_id, body_id, open_a, close_id, body_id, body_id],
+            [bekern_full.BOS_ID, schema_v2a, body_id, body_id, body_id, body_id, body_id, body_id, body_id, body_id, body_id, body_id, body_id, body_id, bekern_full.PAD_ID, bekern_full.PAD_ID],
+            [bekern_full.BOS_ID, schema_full, body_id, body_id, body_id, open_b, close_id, body_id, body_id, body_id, body_id, body_id, bekern_full.PAD_ID, bekern_full.PAD_ID, bekern_full.PAD_ID, bekern_full.PAD_ID],
+        ],
+        dtype=torch.long,
+    )
+    targets = torch.roll(tgt_ids, shifts=-1, dims=1)
+    targets[:, -1] = bekern_full.EOS_ID
+    layer_masks = torch.tensor(
+        [
+            bekern_full.SCHEMA_LAYER_BITS["full"],
+            bekern_full.SCHEMA_LAYER_BITS["v2a"],
+            bekern_full.SCHEMA_LAYER_BITS["full"],
+        ],
+        dtype=torch.long,
+    )
+
+    TBOS, TEOS, TPAD = bekern_full.TEXT_BOS_ID, bekern_full.TEXT_EOS_ID, bekern_full.TEXT_PAD_ID
+    r0_in = [TBOS, 65, 66, 67, 68, TBOS, 70, 71, TBOS, 80, 81, 82, 83]
+    r0_tg = [65, 66, 67, 68, TEOS, 70, 71, TEOS, 80, 81, 82, 83, TEOS]
+    r1_in = [TPAD] * 13
+    r1_tg = [TPAD] * 13
+    r2_in = [TBOS, 97, 98] + [TPAD] * 10
+    r2_tg = [97, 98, TEOS] + [TPAD] * 10
+    tbi = torch.tensor([r0_in, r1_in, r2_in], dtype=torch.long)
+    tbt = torch.tensor([r0_tg, r1_tg, r2_tg], dtype=torch.long)
+
+    out = model(img, tgt_ids, targets=targets)
+    saved_kvs = out["music_past_kvs"]
+    coord_feat_out = out["router_info"].get("coord_feat")
+
+    # 1. Cross-batch packed path via compute_loss (verify single _decode_tokens_impl call)
+    orig_decode = model._decode_tokens_impl
+    decode_calls: list[tuple[int, int]] = []
+
+    def _counting_decode(inp_ids: torch.Tensor, *args: object, **kwargs: object) -> object:
+        decode_calls.append((int(inp_ids.shape[0]), int(inp_ids.shape[1])))
+        return orig_decode(inp_ids, *args, **kwargs)
+
+    with mock.patch.object(model, "_decode_tokens_impl", side_effect=_counting_decode):
+        losses = model.compute_loss(
+            out,
+            targets,
+            layer_masks=layer_masks,
+            text_byte_inputs=tbi,
+            text_byte_targets=tbt,
+            text_aux_loss_weight=1.0,
+            mtp_loss_weight=0.0,
+            saliency_loss_weight=0.0,
+            sys_y_loss_weight=0.0,
+            sys_count_loss_weight=0.0,
+            staff_seg_loss_weight=0.0,
+            stroke_hog_loss_weight=0.0,
+            text_gate_loss_weight=0.0,
+        )
+    assert decode_calls == [(2, 16)]  # B_l3=2 (rows 0 & 2), L_pad=16 (aligned multiple of 8)
+    loss_batched = losses["text_aux_loss"]
+    model.zero_grad()
+    loss_batched.backward()
+    grads_batched = {
+        name: p.grad.clone()
+        for name, p in model.named_parameters()
+        if p.grad is not None and p.grad.abs().max() > 0
+    }
+    assert "lm_head_text.weight" in grads_batched
+    assert "tok_emb_text.weight" in grads_batched
+    for g in grads_batched.values():
+        assert torch.isfinite(g).all()
+
+    # 2. Serial per-row, per-span reference
+    ce_sum_ref = torch.zeros(())
+    n_val_ref = 0
+    for b in (0, 2):
+        spans_b = model._split_text_byte_spans(tbi[b], tbt[b])
+        open_positions = [
+            pos for pos, tid in enumerate(tgt_ids[b].tolist()) if int(tid) in bekern_full.TEXT_SPAN_OPEN_TOKEN_IDS
+        ]
+        coord_b = coord_feat_out[b : b + 1] if coord_feat_out is not None else None
+        for k in range(min(len(open_positions), len(spans_b))):
+            span_in, span_tgt = spans_b[k]
+            prefix_kvs = model._slice_music_prefix_kvs(saved_kvs, b, end_pos=open_positions[k] + 1)
+            _, _, _, span_logits, _ = model._decode_tokens_impl(
+                span_in.unsqueeze(0),
+                memory=None,
+                return_mtp=False,
+                return_aux=False,
+                past_kvs=prefix_kvs,
+                use_cache=True,
+                apply_tok_dropout=False,
+                coord_feat=coord_b,
+                use_text_emb=True,
+            )
+            ce_sum_ref = ce_sum_ref + F.cross_entropy(
+                span_logits[0], span_tgt, ignore_index=TPAD, reduction="sum"
+            )
+            n_val_ref += int((span_tgt != TPAD).sum().item())
+    loss_serial = ce_sum_ref / float(n_val_ref)
+    model.zero_grad()
+    loss_serial.backward()
+
+    assert float((loss_batched - loss_serial).detach().abs()) <= 1e-5
+    for name, gb in grads_batched.items():
+        gs = dict(model.named_parameters())[name].grad
+        assert gs is not None
+        assert float((gb - gs).abs().max()) <= 1e-5, f"grad max diff mismatch for {name}"
+        assert _grad_cos(gb, gs) >= 0.99999, f"grad cos mismatch for {name}"
+
+
+def test_causal_offset_mask_bypasses_cache_when_compiling() -> None:
+    v2._CAUSAL_MASK_CACHE.clear()
+    dev = torch.device("cpu")
+    m_eager = v2._get_causal_offset_mask(4, 6, dev)
+    assert len(v2._CAUSAL_MASK_CACHE) == 1
+
+    v2._CAUSAL_MASK_CACHE.clear()
+    with mock.patch.object(torch.compiler, "is_compiling", return_value=True):
+        m_comp = v2._get_causal_offset_mask(4, 6, dev)
+    assert len(v2._CAUSAL_MASK_CACHE) == 0
+    assert torch.equal(m_eager, m_comp)

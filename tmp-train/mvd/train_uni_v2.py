@@ -1397,24 +1397,19 @@ def _muon_adjust_lr(lr: float, adjust_lr_fn: Optional[str], param_shape: torch.S
 
 def _ns_ortho_bf16(
     x: torch.Tensor,
-    transposed: bool,
     a: float,
     b: float,
     c: float,
     eps: float,
     ns_steps: int,
 ) -> torch.Tensor:
-    """Batched quintic Newton-Schulz orthogonalization in bfloat16."""
-    if transposed:
-        x = x.transpose(1, 2)
+    """Batched quintic Newton-Schulz orthogonalization in bfloat16 (expects rows <= cols)."""
     norms = x.norm(dim=(-2, -1), keepdim=True).clamp(min=eps)
     x = x / norms
     for _ in range(ns_steps):
         gram = torch.bmm(x, x.transpose(1, 2))
         gram_upd = torch.baddbmm(gram, gram, gram, beta=b, alpha=c)
         x = torch.baddbmm(x, gram_upd, x, beta=a, alpha=1.0)
-    if transposed:
-        x = x.transpose(1, 2)
     return x
 
 
@@ -1469,7 +1464,7 @@ class BatchedMuon(torch.optim.Optimizer):
         self._ns_fn: Any = _ns_ortho_bf16
         if compile_ns and (not sys.platform.startswith("win")) and torch.cuda.is_available():
             try:
-                self._ns_fn = torch.compile(_ns_ortho_bf16, dynamic=False)
+                self._ns_fn = torch.compile(_ns_ortho_bf16, dynamic=True)
             except Exception:
                 self._ns_fn = _ns_ortho_bf16
 
@@ -1519,29 +1514,36 @@ class BatchedMuon(torch.optim.Optimizer):
 
             for _, (all_ps, all_gs, all_bufs, all_shapes) in dev_groups.items():
                 torch._foreach_lerp_(all_bufs, all_gs, 1.0 - momentum)
-                if nesterov:
-                    all_updates = torch._foreach_lerp(all_gs, all_bufs, momentum)
-                else:
-                    all_updates = all_bufs
                 if wd != 0.0:
                     torch._foreach_mul_(all_ps, 1.0 - lr * wd)
 
                 shape_buckets: Dict[
                     Tuple[int, int],
-                    Tuple[List[torch.Tensor], List[torch.Tensor]],
+                    Tuple[List[torch.Tensor], List[torch.Tensor], List[torch.Tensor]],
                 ] = {}
-                for p, upd, shape_hw in zip(all_ps, all_updates, all_shapes):
+                for p, g, buf, shape_hw in zip(all_ps, all_gs, all_bufs, all_shapes):
                     sb = shape_buckets.get(shape_hw)
                     if sb is None:
-                        shape_buckets[shape_hw] = ([p], [upd])
+                        shape_buckets[shape_hw] = ([p], [g], [buf])
                     else:
                         sb[0].append(p)
-                        sb[1].append(upd)
+                        sb[1].append(g)
+                        sb[2].append(buf)
 
-                for shape_hw, (ps, updates) in shape_buckets.items():
-                    x = torch.stack(updates, dim=0).to(torch.bfloat16)
-                    transposed = shape_hw[0] > shape_hw[1]
-                    x = self._ns_fn(x, transposed, a, b, c, eps, ns_steps)
+                for (h, w), (ps, gs, bufs) in shape_buckets.items():
+                    if nesterov:
+                        updates = torch._foreach_lerp(gs, bufs, momentum)
+                    else:
+                        updates = bufs
+                    x = torch.empty((len(updates), h, w), dtype=torch.bfloat16, device=ps[0].device)
+                    torch.stack(updates, dim=0, out=x)
+                    del updates
+                    transposed = h > w
+                    if transposed:
+                        x = x.transpose(1, 2)
+                    x = self._ns_fn(x, a, b, c, eps, ns_steps)
+                    if transposed:
+                        x = x.transpose(1, 2)
                     ortho_list = list(x.unbind(0))
                     adj_lr = _muon_adjust_lr(lr, adjust_lr_fn, ps[0].shape)
                     torch._foreach_add_(ps, ortho_list, alpha=-adj_lr)
@@ -4153,7 +4155,7 @@ def _build_datasets_and_iters(
     max_image_repeats = max(0, int(getattr(args, "max_image_repeats", 0)))
     fixed_hw_buckets = bool(getattr(args, "fixed_hw_buckets", False))
     bucketed_collate_fn: Any = (
-        functools.partial(collate_uni_batch, fixed_hw_buckets=True)
+        functools.partial(collate_uni_batch, fixed_hw_buckets=True, max_seq_len=args.max_seq_len)
         if fixed_hw_buckets
         else collate_uni_batch
     )
@@ -4444,6 +4446,7 @@ def _build_datasets_and_iters(
                 seed=args.seed + 303 + int(start_step),
                 stratified_sampler=fp_strat_sampler,
                 aspect_len_buckets=fp_train_ds,
+                fixed_hw_buckets=fixed_hw_buckets,
             )
             fullpage_train_iter = _infinite_loader(
                 DataLoader(
@@ -4550,9 +4553,16 @@ def _maybe_compile_v2_model(
     if sys.platform.startswith("win"):
         print("[UniOMRv2 compile] skipped on Windows (Linux CUDA A100/H100 only)", flush=True)
         return 0
+    if hasattr(torch, "_dynamo") and hasattr(torch._dynamo, "config"):
+        torch._dynamo.config.recompile_limit = max(int(torch._dynamo.config.recompile_limit), 96)
+        if hasattr(torch._dynamo.config, "cache_size_limit"):
+            torch._dynamo.config.cache_size_limit = max(int(torch._dynamo.config.cache_size_limit), 96)
+        if hasattr(torch._dynamo.config, "accumulated_recompile_limit"):
+            torch._dynamo.config.accumulated_recompile_limit = max(
+                int(torch._dynamo.config.accumulated_recompile_limit), 512
+            )
     compiled = 0
-    backbone_dynamic = not bool(fixed_hw_buckets)
-    model.backbone.compile(dynamic=backbone_dynamic, mode=str(mode))
+    model.backbone.compile(dynamic=True, mode=str(mode))
     compiled += 1
     targets: List[nn.Module] = []
     targets.extend(list(model.encoder.axial_layers))
@@ -4576,11 +4586,54 @@ def _maybe_compile_v2_model(
         compiled += 1
     print(
         f"[UniOMRv2 compile] enabled in-place torch.compile("
-        f"backbone_dynamic={backbone_dynamic}, others_dynamic=True, mode={mode!r}) "
+        f"backbone_dynamic=True, others_dynamic=True, mode={mode!r}) "
         f"on {compiled} submodules",
         flush=True,
     )
     return compiled
+
+
+def _configure_cuda_sdp_backends(
+    device: torch.device,
+    *,
+    no_cudnn: bool = False,
+    platform: Optional[str] = None,
+    cc_major: Optional[int] = None,
+) -> Dict[str, Any]:
+    """Configure CUDA SDPA backend enablement and Hopper global priority order."""
+    plat = sys.platform if platform is None else str(platform)
+    if cc_major is None:
+        cc_major, _ = torch.cuda.get_device_capability(device)
+    _is_linux_hopper = (plat != "win32") and (int(cc_major) >= 9) and (not bool(no_cudnn))
+    _is_linux_ampere_plus = (plat != "win32") and (int(cc_major) >= 8)
+    if hasattr(torch.backends.cuda, "enable_cudnn_sdp"):
+        torch.backends.cuda.enable_cudnn_sdp(_is_linux_hopper)
+    if hasattr(torch.backends.cuda, "enable_flash_sdp"):
+        torch.backends.cuda.enable_flash_sdp(_is_linux_ampere_plus)
+    if hasattr(torch.backends.cuda, "enable_mem_efficient_sdp"):
+        torch.backends.cuda.enable_mem_efficient_sdp(True)
+    new_order: Optional[List[int]] = None
+    if (
+        _is_linux_hopper
+        and hasattr(torch._C, "_set_sdp_priority_order")
+        and hasattr(torch._C, "_get_sdp_priority_order")
+    ):
+        from torch.nn.attention import SDPBackend
+
+        cur_order = list(torch._C._get_sdp_priority_order())
+        preferred = [
+            int(SDPBackend.CUDNN_ATTENTION.value),
+            int(SDPBackend.FLASH_ATTENTION.value),
+            int(SDPBackend.EFFICIENT_ATTENTION.value),
+            int(SDPBackend.MATH.value),
+        ]
+        new_order = [v for v in preferred if v in cur_order] + [x for x in cur_order if x not in preferred]
+        torch._C._set_sdp_priority_order(new_order)
+    return {
+        "is_linux_hopper": _is_linux_hopper,
+        "is_linux_ampere_plus": _is_linux_ampere_plus,
+        "priority_order": new_order,
+    }
 
 
 def run_train_v2(args: argparse.Namespace) -> Dict[str, Any]:
@@ -4598,19 +4651,12 @@ def run_train_v2(args: argparse.Namespace) -> Dict[str, Any]:
             torch.backends.cudnn.enabled = False
         elif sys.platform != "win32" and bool(getattr(args, "fixed_hw_buckets", False)):
             torch.backends.cudnn.benchmark = True
-        # On Linux Hopper (H100, cc >= 9.0), keep Flash + cuDNN SDPA enabled.
+        # On Linux Hopper (H100, cc >= 9.0, unless --no-cudnn), prioritize cuDNN SDPA
+        # (WGMMA+TMA FMHA) ahead of Flash + CUTLASS EFFICIENT_ATTENTION.
         # On Linux Ampere/Ada (cc >= 8.0), enable FlashAttention-2 + CUTLASS EFFICIENT_ATTENTION
         # (keep cuDNN SDPA disabled for cc < 9 to avoid cuDNN 9.10 CPU plan recompilation).
         # On Windows (and pre-Ampere GPUs), force CUTLASS EFFICIENT_ATTENTION globally.
-        _cc_major, _cc_minor = torch.cuda.get_device_capability(device)
-        _is_linux_hopper = (sys.platform != "win32") and (_cc_major >= 9)
-        _is_linux_ampere_plus = (sys.platform != "win32") and (_cc_major >= 8)
-        if hasattr(torch.backends.cuda, "enable_cudnn_sdp"):
-            torch.backends.cuda.enable_cudnn_sdp(_is_linux_hopper)
-        if hasattr(torch.backends.cuda, "enable_flash_sdp"):
-            torch.backends.cuda.enable_flash_sdp(_is_linux_ampere_plus)
-        if hasattr(torch.backends.cuda, "enable_mem_efficient_sdp"):
-            torch.backends.cuda.enable_mem_efficient_sdp(True)
+        _configure_cuda_sdp_backends(device, no_cudnn=bool(getattr(args, "no_cudnn", False)))
 
     prefetch_threads = (
         (6 if (device.type == "cuda" and not args.dry_run) else 0)
@@ -5079,7 +5125,11 @@ def run_train_v2(args: argparse.Namespace) -> Dict[str, Any]:
                 else:
                     picked.append(_pop_strip(pr_strip_pool, strip_train_iter, "strip"))
                     picked_domains.append("printed")
-            b = collate_uni_batch(picked, fixed_hw_buckets=bool(getattr(args, "fixed_hw_buckets", False)))
+            b = collate_uni_batch(
+                picked,
+                fixed_hw_buckets=bool(getattr(args, "fixed_hw_buckets", False)),
+                max_seq_len=args.max_seq_len,
+            )
             kind = "mixed_strip" if (0 < n_hw < strip_batch_size) else ("hw_strip" if n_hw > 0 else "strip")
             raw_doms = list(b.get("domains", []))
             doms = [
@@ -5525,6 +5575,7 @@ def run_train_v2(args: argparse.Namespace) -> Dict[str, Any]:
             if grad_clip > 0.0:
                 torch.nn.utils.clip_grad_norm_(trainable_params, grad_clip)
             opt.step()
+            opt.zero_grad(set_to_none=True)
             if bekern_stage == 1:
                 restore_bekern_full_stage1_frozen_slices(model)
             if qat_ctrl is not None and qat_ctrl.enabled:

@@ -1,18 +1,25 @@
-"""CPU-only parity and unit tests for PerfImpl-R1-C trainer optimizations in train_uni_v2.py.
+"""CPU-only parity and unit tests for PerfImpl-R1-C & PerfImpl-R2-B trainer optimizations in train_uni_v2.py.
 
 Covers:
-  1. BatchedMuon.step() exact numerical parity vs pre-optimization reference (max_abs_diff <= 1e-6).
+  1. BatchedMuon.step() exact numerical parity vs pre-optimization reference (max_abs_diff <= 1e-6)
+     and dynamic=True compilation with outside-transposition + preallocated BF16 stack.
   2. Async checkpoint save/reload parity & snapshot isolation (latest, EMA latest, EMA milestones).
   3. Windows vs Linux gating for periodic torch.cuda.empty_cache() threshold.
   4. Full-page eval batch cap scaling by GPU VRAM.
-  5. Expanded _maybe_compile_v2_model submodule targets and backbone dynamic flag.
+  5. Expanded _maybe_compile_v2_model targets, always-dynamic backbone, and Dynamo limit bumps.
+  6. Hopper global SDP priority order and --no-cudnn / Windows / Ampere guards.
+  7. DataLoader wiring for fixed_hw_buckets (MultiScaleBatchSampler) & max_seq_len (collate_uni_batch),
+     plus post-opt.step() opt.zero_grad(set_to_none=True).
 """
 
 from __future__ import annotations
 
+import ast
 from concurrent.futures import ThreadPoolExecutor
+import functools
 from pathlib import Path
 import sys
+from types import SimpleNamespace
 from typing import Any, Dict, List, Tuple
 
 import pytest
@@ -151,6 +158,59 @@ def test_batched_muon_compile_ns_flag_safe_on_cpu() -> None:
     opt = tv2.BatchedMuon(p, lr=1e-3, compile_ns=True)
     opt.step()
     assert torch.isfinite(p[0]).all()
+
+
+def test_batched_muon_compile_ns_uses_dynamic_true_and_outside_transpose(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    compile_calls: List[Tuple[Any, Dict[str, Any]]] = []
+    seen_shapes: List[Tuple[int, int, int]] = []
+
+    def _fake_compile(fn: Any, **kwargs: Any) -> Any:
+        compile_calls.append((fn, dict(kwargs)))
+
+        def _wrapped(x: torch.Tensor, *args: Any, **kw: Any) -> torch.Tensor:
+            seen_shapes.append(tuple(int(d) for d in x.shape))
+            assert x.dtype == torch.bfloat16
+            assert x.shape[1] <= x.shape[2], f"Expected rows <= cols inside _ns_ortho_bf16, got {tuple(x.shape)}"
+            return fn(x, *args, **kw)
+
+        return _wrapped
+
+    monkeypatch.setattr(tv2.sys, "platform", "linux")
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch, "compile", _fake_compile)
+
+    torch.manual_seed(77)
+    shapes = [(16, 8), (16, 8), (8, 16), (12, 12)]
+    p_opt = [nn.Parameter(torch.randn(r, c, dtype=torch.float32)) for r, c in shapes]
+    p_ref = [nn.Parameter(p.detach().clone()) for p in p_opt]
+    for po, pr in zip(p_opt, p_ref):
+        g = torch.randn_like(po)
+        po.grad = g.clone()
+        pr.grad = g.clone()
+
+    opt = tv2.BatchedMuon(p_opt, lr=1e-3, weight_decay=0.01, compile_ns=True)
+    assert len(compile_calls) == 1
+    assert compile_calls[0][0] is tv2._ns_ortho_bf16
+    assert compile_calls[0][1].get("dynamic") is True
+
+    opt.step()
+    assert sorted(seen_shapes) == [(1, 8, 16), (1, 12, 12), (2, 8, 16)]
+
+    ref_state: Dict[int, torch.Tensor] = {}
+    _reference_batched_muon_step(
+        p_ref,
+        ref_state,
+        lr=1e-3,
+        wd=0.01,
+        momentum=0.95,
+        nesterov=True,
+        ns_steps=5,
+        adjust_lr_fn="match_rms_adamw",
+    )
+    max_diff = max((po.detach() - pr.detach()).abs().max().item() for po, pr in zip(p_opt, p_ref))
+    assert max_diff <= 1e-6, f"BatchedMuon dynamic=True parity drifted: max_abs_diff={max_diff}"
 
 
 # ---------------------------------------------------------------------------
@@ -334,17 +394,26 @@ def test_maybe_compile_v2_model_targets_and_guards(monkeypatch: pytest.MonkeyPat
 
     monkeypatch.setattr(nn.Module, "compile", _fake_compile)
 
-    # Guard 1: Windows MUST no-op
+    # Guard 1: Windows MUST no-op (and NOT bump Dynamo limits)
+    monkeypatch.setattr(torch._dynamo.config, "recompile_limit", 8)
+    if hasattr(torch._dynamo.config, "cache_size_limit"):
+        monkeypatch.setattr(torch._dynamo.config, "cache_size_limit", 8)
+    if hasattr(torch._dynamo.config, "accumulated_recompile_limit"):
+        monkeypatch.setattr(torch._dynamo.config, "accumulated_recompile_limit", 64)
+
     monkeypatch.setattr(tv2.sys, "platform", "win32")
     assert tv2._maybe_compile_v2_model(model, enabled=True, mode="default", device=torch.device("cuda", 0)) == 0
     assert compile_calls == []
+    assert int(torch._dynamo.config.recompile_limit) == 8
 
-    # Guard 2: CPU MUST no-op
+    # Guard 2: CPU MUST no-op (and NOT bump Dynamo limits)
     monkeypatch.setattr(tv2.sys, "platform", "linux")
     assert tv2._maybe_compile_v2_model(model, enabled=True, mode="default", device=torch.device("cpu")) == 0
     assert compile_calls == []
+    assert int(torch._dynamo.config.recompile_limit) == 8
 
-    # Linux CUDA with fixed_hw_buckets=True -> backbone dynamic=False, all others dynamic=True
+    # Linux CUDA with fixed_hw_buckets=True -> backbone MUST STILL be dynamic=True,
+    # all others dynamic=True, and Dynamo limits bumped (>=96 / >=96 / >=512).
     n = tv2._maybe_compile_v2_model(
         model,
         enabled=True,
@@ -364,9 +433,14 @@ def test_maybe_compile_v2_model_targets_and_guards(monkeypatch: pytest.MonkeyPat
     }
     assert n == 1 + len(expected_other_ids)
     by_id = {mid: dyn for mid, dyn, _ in compile_calls}
-    assert by_id[id(model.backbone)] is False
+    assert by_id[id(model.backbone)] is True
     for mid in expected_other_ids:
         assert by_id[mid] is True
+    assert int(torch._dynamo.config.recompile_limit) >= 96
+    if hasattr(torch._dynamo.config, "cache_size_limit"):
+        assert int(torch._dynamo.config.cache_size_limit) >= 96
+    if hasattr(torch._dynamo.config, "accumulated_recompile_limit"):
+        assert int(torch._dynamo.config.accumulated_recompile_limit) >= 512
 
     # Linux CUDA with fixed_hw_buckets=False -> backbone dynamic=True
     compile_calls.clear()
@@ -379,3 +453,203 @@ def test_maybe_compile_v2_model_targets_and_guards(monkeypatch: pytest.MonkeyPat
     )
     by_id2 = {mid: dyn for mid, dyn, _ in compile_calls}
     assert by_id2[id(model.backbone)] is True
+
+
+# ---------------------------------------------------------------------------
+# 6. Hopper global SDP priority order & --no-cudnn / platform guards
+# ---------------------------------------------------------------------------
+
+
+def test_configure_cuda_sdp_backends_hopper_priority_and_guards(monkeypatch: pytest.MonkeyPatch) -> None:
+    from torch.nn.attention import SDPBackend
+
+    flags: Dict[str, bool] = {}
+    monkeypatch.setattr(torch.backends.cuda, "enable_cudnn_sdp", lambda v: flags.__setitem__("cudnn", bool(v)))
+    monkeypatch.setattr(torch.backends.cuda, "enable_flash_sdp", lambda v: flags.__setitem__("flash", bool(v)))
+    monkeypatch.setattr(torch.backends.cuda, "enable_mem_efficient_sdp", lambda v: flags.__setitem__("eff", bool(v)))
+
+    orig_order = (
+        list(torch._C._get_sdp_priority_order())
+        if hasattr(torch._C, "_get_sdp_priority_order")
+        else None
+    )
+    cuda_dev = torch.device("cuda", 0)
+    try:
+        # Linux Hopper (cc=9) with cuDNN enabled -> CUDNN_ATTENTION prioritized first
+        res = tv2._configure_cuda_sdp_backends(cuda_dev, no_cudnn=False, platform="linux", cc_major=9)
+        assert res["is_linux_hopper"] is True
+        assert flags == {"cudnn": True, "flash": True, "eff": True}
+        if orig_order is not None:
+            expected_prefix = [
+                int(SDPBackend.CUDNN_ATTENTION.value),
+                int(SDPBackend.FLASH_ATTENTION.value),
+                int(SDPBackend.EFFICIENT_ATTENTION.value),
+                int(SDPBackend.MATH.value),
+            ]
+            actual_order = list(torch._C._get_sdp_priority_order())
+            assert actual_order[:4] == expected_prefix
+            assert sorted(actual_order) == sorted(orig_order)
+
+        # Reset priority order and verify --no-cudnn disables Hopper cuDNN SDPA + skips priority override
+        if orig_order is not None:
+            torch._C._set_sdp_priority_order(orig_order)
+        res_nocudnn = tv2._configure_cuda_sdp_backends(cuda_dev, no_cudnn=True, platform="linux", cc_major=9)
+        assert res_nocudnn["is_linux_hopper"] is False
+        assert res_nocudnn["priority_order"] is None
+        assert flags == {"cudnn": False, "flash": True, "eff": True}
+        if orig_order is not None:
+            assert list(torch._C._get_sdp_priority_order()) == orig_order
+
+        # Linux Ampere (cc=8) -> flash + efficient, no cuDNN SDPA
+        res_amp = tv2._configure_cuda_sdp_backends(cuda_dev, no_cudnn=False, platform="linux", cc_major=8)
+        assert res_amp["is_linux_hopper"] is False
+        assert res_amp["is_linux_ampere_plus"] is True
+        assert flags == {"cudnn": False, "flash": True, "eff": True}
+
+        # Windows (even cc=9) -> efficient only
+        res_win = tv2._configure_cuda_sdp_backends(cuda_dev, no_cudnn=False, platform="win32", cc_major=9)
+        assert res_win["is_linux_hopper"] is False
+        assert res_win["is_linux_ampere_plus"] is False
+        assert flags == {"cudnn": False, "flash": False, "eff": True}
+    finally:
+        if orig_order is not None and hasattr(torch._C, "_set_sdp_priority_order"):
+            torch._C._set_sdp_priority_order(orig_order)
+
+
+# ---------------------------------------------------------------------------
+# 7. DataLoader wiring (fixed_hw_buckets + max_seq_len) & post-step zero_grad
+# ---------------------------------------------------------------------------
+
+
+def test_dataloader_wiring_fixed_hw_buckets_and_max_seq_len(monkeypatch: pytest.MonkeyPatch) -> None:
+    sampler_kwargs_seen: List[Dict[str, Any]] = []
+    dl_collate_fns: List[Any] = []
+
+    class _DummySampler:
+        def __init__(self, *args: Any, **kwargs: Any) -> None:
+            sampler_kwargs_seen.append(dict(kwargs))
+
+        def __iter__(self) -> Any:
+            return iter([])
+
+        def __len__(self) -> int:
+            return 0
+
+    class _DummyDataLoader:
+        def __init__(self, *args: Any, **kwargs: Any) -> None:
+            dl_collate_fns.append(kwargs.get("collate_fn"))
+
+        def __iter__(self) -> Any:
+            return iter([])
+
+    class _DummyFullPageDataset:
+        def __init__(self, *args: Any, **kwargs: Any) -> None:
+            self.fullpage_max_dim = kwargs.get("fullpage_max_dim", 1280)
+
+        def __len__(self) -> int:
+            return 8
+
+    dummy_fp_tr = [(Path(f"p{i}.png"), Path(f"p{i}.bekern")) for i in range(4)]
+
+    monkeypatch.setattr(tv2, "load_fullpage_manifest_rows", lambda *a, **kw: dummy_fp_tr)
+    monkeypatch.setattr(tv2, "_check_startup_eval_leakage", lambda *a, **kw: None)
+    monkeypatch.setattr(tv2, "split_fullpage_train_val_with_hw", lambda pairs, **kw: (list(pairs), [], []))
+    monkeypatch.setattr(tv2, "MultiScaleBatchSampler", _DummySampler)
+    monkeypatch.setattr(tv2, "DataLoader", _DummyDataLoader)
+    monkeypatch.setattr(tv2, "UniFullPageDataset", _DummyFullPageDataset)
+
+    args = SimpleNamespace(
+        strip_dirs=[],
+        hw_strip_dirs=[],
+        fullpage_dirs=[],
+        fullpage_manifest="dummy_manifest.jsonl",
+        max_systems_per_page=0,
+        val_count=0,
+        val_real_hw_count=0,
+        require_bekern_full_gt=False,
+        rism_style_dir="",
+        rism_fda_prob=0.0,
+        rism_adain_prob=0.0,
+        rism_fda_beta=0.02,
+        rism_style_max_cached=16,
+        canonicalize_strips=False,
+        aug_curriculum_ramp=False,
+        max_image_repeats=0,
+        fixed_hw_buckets=True,
+        max_seq_len=3584,
+        fullpage_max_dim=1280,
+        prog_res_schedule="",
+        stratified_fullpage=False,
+        augment=False,
+        aug_prob=0.0,
+        multi_scale=True,
+        batch_size=2,
+        num_workers=0,
+        seed=42,
+        curriculum="fullpage",
+    )
+    cfg = _tiny_v2_cfg()
+
+    tv2._build_datasets_and_iters(
+        args,
+        cfg,
+        device=torch.device("cpu"),
+        strip_batch_size=4,
+        prefetch_threads=0,
+        start_step=0,
+        init_step_frac=0.0,
+    )
+
+    assert len(sampler_kwargs_seen) == 1
+    assert sampler_kwargs_seen[0]["fixed_hw_buckets"] is True
+    assert len(dl_collate_fns) == 1
+    cf = dl_collate_fns[0]
+    assert isinstance(cf, functools.partial)
+    assert cf.func is tv2.collate_uni_batch
+    assert cf.keywords.get("fixed_hw_buckets") is True
+    assert cf.keywords.get("max_seq_len") == 3584
+
+
+def test_mixed_strip_collate_and_post_step_zero_grad_in_source() -> None:
+    src = (_THIS_DIR / "train_uni_v2.py").read_text(encoding="utf-8")
+    tree = ast.parse(src)
+
+    # Verify mixed-strip collate_uni_batch call passes both fixed_hw_buckets and max_seq_len
+    mixed_calls = []
+    for node in ast.walk(tree):
+        if (
+            isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Name)
+            and node.func.id == "collate_uni_batch"
+        ):
+            kw_names = {kw.arg for kw in node.keywords}
+            if "fixed_hw_buckets" in kw_names:
+                mixed_calls.append(kw_names)
+    assert mixed_calls, "Expected direct collate_uni_batch(..., fixed_hw_buckets=...) call"
+    assert all("max_seq_len" in kws for kws in mixed_calls), (
+        f"Expected max_seq_len on all fixed_hw_buckets collate_uni_batch calls, got {mixed_calls}"
+    )
+
+    # Verify opt.zero_grad(set_to_none=True) appears immediately after opt.step() in run_train_v2
+    found_post_step_zero_grad = False
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.For, ast.If, ast.Try, ast.FunctionDef)):
+            body = getattr(node, "body", [])
+            for idx in range(len(body) - 1):
+                s0, s1 = body[idx], body[idx + 1]
+                if (
+                    isinstance(s0, ast.Expr)
+                    and isinstance(s0.value, ast.Call)
+                    and isinstance(s0.value.func, ast.Attribute)
+                    and isinstance(s0.value.func.value, ast.Name)
+                    and s0.value.func.value.id == "opt"
+                    and s0.value.func.attr == "step"
+                    and isinstance(s1, ast.Expr)
+                    and isinstance(s1.value, ast.Call)
+                    and isinstance(s1.value.func, ast.Attribute)
+                    and isinstance(s1.value.func.value, ast.Name)
+                    and s1.value.func.value.id == "opt"
+                    and s1.value.func.attr == "zero_grad"
+                ):
+                    found_post_step_zero_grad = True
+    assert found_post_step_zero_grad, "Expected opt.zero_grad(set_to_none=True) immediately after opt.step()"

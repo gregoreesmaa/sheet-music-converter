@@ -2,11 +2,17 @@
 """Parity & safety tests for Round-1 training-perf recipe and Colab iter21 runner."""
 from __future__ import annotations
 
+import errno
 import importlib.util
+import json
+import os
 import sys
+import tarfile
+import threading
+import time
 from pathlib import Path
-from types import SimpleNamespace
-from typing import Dict, List, Optional
+from types import ModuleType, SimpleNamespace
+from typing import Dict, List, Optional, Set
 
 import pytest
 
@@ -15,6 +21,7 @@ REPO_ROOT = MVD_DIR.parent.parent
 if str(MVD_DIR) not in sys.path:
     sys.path.insert(0, str(MVD_DIR))
 
+import hf_ckpt_sync as hs  # noqa: E402
 import iter_recipe  # noqa: E402
 
 
@@ -246,3 +253,345 @@ def test_colab_remote_iter21_dispatch_env_and_fallback(tmp_path: Path, monkeypat
     res_disk = cr.setup_data_root(data_root=data_disk, shm_root=fake_shm)
     assert res_disk == data_disk
     assert data_disk.is_dir() and not data_disk.is_symlink()
+
+
+def test_dl_exdev_cross_device_atomic_fallback_and_non_exdev_raises(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cr = _load_colab_remote()
+
+    src = tmp_path / "cache" / "downloaded.bin"
+    src.parent.mkdir(parents=True, exist_ok=True)
+    src.write_bytes(b"cross-device-payload-12345")
+    dst = tmp_path / "shm_data" / "manifest.jsonl"
+
+    fake_hf = ModuleType("huggingface_hub")
+    fake_hf.hf_hub_download = lambda **kwargs: str(src)  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "huggingface_hub", fake_hf)
+
+    real_replace = os.replace
+    calls: List[tuple[str, str]] = []
+
+    def fake_replace(a: str | os.PathLike[str], b: str | os.PathLike[str]) -> None:
+        calls.append((str(a), str(b)))
+        if Path(a) == src and Path(b) == dst:
+            raise OSError(errno.EXDEV, "Invalid cross-device link")
+        real_replace(a, b)
+
+    monkeypatch.setattr(cr.os, "replace", fake_replace)
+
+    out = cr._dl("tok", "repo/id", "path/manifest.jsonl", dst, cache_dir=tmp_path / "cache")
+    assert out == dst
+    assert dst.read_bytes() == b"cross-device-payload-12345"
+    assert not src.exists()
+    assert not dst.with_name(f".{dst.name}.tmp").exists()
+    # First attempt was src -> dst (EXDEV), second was atomic .tmp -> dst
+    assert len(calls) == 2
+    assert Path(calls[1][0]) == dst.with_name(f".{dst.name}.tmp")
+    assert Path(calls[1][1]) == dst
+
+    # Non-EXDEV OSError must propagate rather than silently falling back
+    src2 = tmp_path / "cache" / "downloaded2.bin"
+    src2.write_bytes(b"denied")
+    fake_hf.hf_hub_download = lambda **kwargs: str(src2)  # type: ignore[attr-defined]
+
+    def fail_eacces(a: str | os.PathLike[str], b: str | os.PathLike[str]) -> None:
+        raise OSError(errno.EACCES, "Permission denied")
+
+    monkeypatch.setattr(cr.os, "replace", fail_eacces)
+    with pytest.raises(OSError) as exc_info:
+        cr._dl("tok", "repo/id", "path/f2", tmp_path / "dst2", cache_dir=tmp_path / "cache")
+    assert exc_info.value.errno == errno.EACCES
+
+
+def test_perf_gate_overrides_in_hf_rolling_filenames(tmp_path: Path) -> None:
+    assert "perf_gate_overrides.json" in hs.ROLLING_FILENAMES
+
+    remote_files = [
+        "checkpoints/iter21/latest/uni_omr_v2_latest.pt",
+        "checkpoints/iter21/latest/perf_gate_overrides.json",
+    ]
+    plan = hs.plan_restore(remote_files, "iter21")
+    assert plan["has_ckpt"] is True
+    assert "checkpoints/iter21/latest/perf_gate_overrides.json" in plan["restore"]
+
+    (tmp_path / "perf_gate_overrides.json").write_text(
+        json.dumps({"platform": "colab_h100", "overrides": []}) + "\n", encoding="utf-8"
+    )
+    uploaded: List[str] = []
+    syncer = hs.Syncer(
+        out_dir=tmp_path,
+        tag="iter21",
+        repo_id="r",
+        token="t",
+        uploaded=set(),
+        upload_fn=lambda _p, rp: uploaded.append(rp),
+        log=lambda _m: None,
+    )
+    assert syncer.sync_once(final=True) == 1
+    assert uploaded == ["checkpoints/iter21/latest/perf_gate_overrides.json"]
+
+
+def test_perf_gate_overrides_resume_platform_match_vs_mismatch(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cr = _load_colab_remote()
+    out_dir = tmp_path / "runs" / "iter21"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    perf_dir = tmp_path / "perf_gate_tmp"
+    resume_ckpt = out_dir / "uni_omr_v2_latest.pt"
+    resume_ckpt.write_bytes(b"ckpt-state")
+
+    spec = {
+        "recipe": "iter20",
+        "stage": "stage2",
+        "input_flags": {"--fullpage-manifest": "/content/data/m.jsonl"},
+        "overrides": [],
+    }
+
+    gate_calls: List[List[str]] = []
+
+    def fake_gate_once(cmd: List[str], _cwd: Path, _cap_gb: float):
+        gate_calls.append(list(cmd))
+        return 0, 22.5, 1.2, False
+
+    monkeypatch.setattr(cr, "_run_perf_gate_once", fake_gate_once)
+
+    # 1. Fresh start persists {"platform": ..., "overrides": ...}
+    rc, ov = cr._resolve_perf_gate_overrides(
+        spec=spec,
+        iter_recipe_mod=iter_recipe,
+        platform="colab_a100",
+        vram=40.0,
+        cap_gb=36.0,
+        out_dir=out_dir,
+        resume=None,
+        init_from=tmp_path / "init.pt",
+        base_overrides=[],
+        perf_dir=perf_dir,
+        python_exe="python",
+        train_script=Path("train_uni_v2.py"),
+        repo_dir=tmp_path,
+    )
+    assert rc == 0 and ov == []
+    assert len(gate_calls) == 1
+    saved = json.loads((out_dir / "perf_gate_overrides.json").read_text(encoding="utf-8"))
+    assert saved == {"platform": "colab_a100", "overrides": []}
+
+    # 2. Resume on SAME platform reuses cached overrides without running perf gate
+    (out_dir / "perf_gate_overrides.json").write_text(
+        json.dumps({"platform": "colab_a100", "overrides": ["--grad-checkpoint=true"]}) + "\n",
+        encoding="utf-8",
+    )
+    gate_calls.clear()
+    rc_match, ov_match = cr._resolve_perf_gate_overrides(
+        spec=spec,
+        iter_recipe_mod=iter_recipe,
+        platform="colab_a100",
+        vram=40.0,
+        cap_gb=36.0,
+        out_dir=out_dir,
+        resume=resume_ckpt,
+        init_from=None,
+        base_overrides=[],
+        perf_dir=perf_dir,
+        python_exe="python",
+        train_script=Path("train_uni_v2.py"),
+        repo_dir=tmp_path,
+    )
+    assert rc_match == 0
+    assert ov_match == ["--grad-checkpoint=true"]
+    assert gate_calls == []
+
+    # 3. Resume on DIFFERENT platform (A100-40GB -> H100-80GB) re-runs perf gate into perf_dir
+    #    using init_from=str(resume), never mutating out_dir, and updates perf_gate_overrides.json
+    gate_calls.clear()
+    rc_mis, ov_mis = cr._resolve_perf_gate_overrides(
+        spec=spec,
+        iter_recipe_mod=iter_recipe,
+        platform="colab_h100",
+        vram=80.0,
+        cap_gb=72.0,
+        out_dir=out_dir,
+        resume=resume_ckpt,
+        init_from=None,
+        base_overrides=[],
+        perf_dir=perf_dir,
+        python_exe="python",
+        train_script=Path("train_uni_v2.py"),
+        repo_dir=tmp_path,
+    )
+    assert rc_mis == 0 and ov_mis == []
+    assert len(gate_calls) == 1
+    gate_flags = _parse_argv_flags(gate_calls[0])
+    assert gate_flags["--out-dir"] == str(perf_dir)
+    assert gate_flags["--init-from"] == str(resume_ckpt)
+    assert "--resume" not in gate_flags
+    assert resume_ckpt.read_bytes() == b"ckpt-state"
+    updated = json.loads((out_dir / "perf_gate_overrides.json").read_text(encoding="utf-8"))
+    assert updated == {"platform": "colab_h100", "overrides": []}
+
+    # 4. Resume with missing perf_gate_overrides.json also re-runs perf gate safely
+    (out_dir / "perf_gate_overrides.json").unlink()
+    gate_calls.clear()
+    rc_missing, _ = cr._resolve_perf_gate_overrides(
+        spec=spec,
+        iter_recipe_mod=iter_recipe,
+        platform="colab_h100",
+        vram=80.0,
+        cap_gb=72.0,
+        out_dir=out_dir,
+        resume=resume_ckpt,
+        init_from=None,
+        base_overrides=[],
+        perf_dir=perf_dir,
+        python_exe="python",
+        train_script=Path("train_uni_v2.py"),
+        repo_dir=tmp_path,
+    )
+    assert rc_missing == 0 and len(gate_calls) == 1
+    assert (out_dir / "perf_gate_overrides.json").is_file()
+
+
+def test_stage_all_inputs_overlaps_downloads_with_isolated_caches(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cr = _load_colab_remote()
+
+    # Create a tiny valid tar archive payload in memory to write when shards are "downloaded"
+    sample_tar = tmp_path / "sample.tar"
+    sample_file = tmp_path / "hello.txt"
+    sample_file.write_text("hi\n", encoding="utf-8")
+    with tarfile.open(sample_tar, "w") as tf:
+        tf.add(sample_file, arcname="hello.txt")
+    tar_bytes = sample_tar.read_bytes()
+
+    work_root = tmp_path / "work"
+    data_root = tmp_path / "data"
+    out_dir = tmp_path / "runs" / "iter21"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    init_dst = tmp_path / "init_iter21.pt"
+
+    lock = threading.Lock()
+    active = 0
+    max_active = 0
+    seen_caches: List[Path] = []
+    seen_paths: Set[str] = set()
+    barrier = threading.Barrier(4, timeout=5.0)
+
+    def fake_dl(
+        _token: str,
+        _repo_id: str,
+        hf_path: str,
+        dst: Path,
+        cache_dir: Optional[Path] = None,
+    ) -> Path:
+        nonlocal active, max_active
+        assert cache_dir is not None
+        with lock:
+            active += 1
+            max_active = max(max_active, active)
+            seen_caches.append(cache_dir)
+            seen_paths.add(hf_path)
+        try:
+            # All 4 tasks (init + manifest + 2 shards) MUST reach the barrier concurrently
+            barrier.wait()
+            time.sleep(0.02)
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            if hf_path.endswith(".tar"):
+                dst.write_bytes(tar_bytes)
+            else:
+                dst.write_bytes(b"payload:" + hf_path.encode("utf-8"))
+            return dst
+        finally:
+            with lock:
+                active -= 1
+
+    monkeypatch.setattr(cr, "_dl", fake_dl)
+
+    spec = {
+        "init_hf_path": "checkpoints/exp_l2/step_000800_ema.pt",
+        "manifest_hf_path": "datasets/iter21/uni_fullpage_iter21_colab.jsonl",
+        "data_shards": [
+            ["datasets/iter21/shard_00.tar", "s0"],
+            ["datasets/iter21/shard_01.tar", "s1"],
+        ],
+    }
+    plan = {"has_ckpt": False, "has_ema_ckpt": False, "restore": [], "uploaded_milestones": []}
+
+    resume, init_from, manifest_dst = cr._stage_all_inputs(
+        token="tok",
+        repo_id="repo/id",
+        plan=plan,
+        spec=spec,
+        out_dir=out_dir,
+        data_root=data_root,
+        init_dst=init_dst,
+        work_root=work_root,
+        max_workers=8,
+    )
+
+    assert resume is None
+    assert init_from == init_dst and init_dst.is_file()
+    assert manifest_dst == data_root / "iter21" / "uni_fullpage_iter21_colab.jsonl"
+    assert manifest_dst.is_file()
+    assert (data_root / "s0" / "hello.txt").is_file()
+    assert (data_root / "s1" / "hello.txt").is_file()
+    # Concurrency & isolated per-task cache_dir under work_root / hf_work_*
+    assert max_active == 4
+    assert len(seen_caches) == 4
+    assert len(set(seen_caches)) == 4
+    for c in seen_caches:
+        assert c.parent.parent == work_root
+        assert c.parent.name.startswith("hf_work_")
+    # All temporary work dirs cleaned up
+    assert not list(work_root.glob("hf_work_*")) if work_root.exists() else True
+
+    # Also verify restore branch overlaps rolling files + manifest in the same pool
+    out_dir_r = tmp_path / "runs" / "iter21_resume"
+    out_dir_r.mkdir(parents=True, exist_ok=True)
+    barrier_r = threading.Barrier(3, timeout=5.0)
+    seen_caches_r: List[Path] = []
+
+    def fake_dl_resume(
+        _token: str,
+        _repo_id: str,
+        hf_path: str,
+        dst: Path,
+        cache_dir: Optional[Path] = None,
+    ) -> Path:
+        assert cache_dir is not None
+        with lock:
+            seen_caches_r.append(cache_dir)
+        barrier_r.wait()
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        dst.write_bytes(b"restored:" + hf_path.encode("utf-8"))
+        return dst
+
+    monkeypatch.setattr(cr, "_dl", fake_dl_resume)
+    plan_r = {
+        "has_ckpt": True,
+        "has_ema_ckpt": False,
+        "restore": [
+            "checkpoints/iter21/latest/uni_omr_v2_latest.pt",
+            "checkpoints/iter21/latest/perf_gate_overrides.json",
+        ],
+        "uploaded_milestones": [],
+    }
+    # Shards already have .done markers from the previous run, so only 2 restore + 1 manifest = 3 concurrent tasks
+    resume_r, init_r, manifest_r = cr._stage_all_inputs(
+        token="tok",
+        repo_id="repo/id",
+        plan=plan_r,
+        spec=spec,
+        out_dir=out_dir_r,
+        data_root=data_root,
+        init_dst=init_dst,
+        work_root=work_root,
+        max_workers=8,
+    )
+    assert resume_r == out_dir_r / "uni_omr_v2_latest.pt"
+    assert init_r is None
+    assert (out_dir_r / "perf_gate_overrides.json").is_file()
+    assert manifest_r.is_file()
+    assert len(set(seen_caches_r)) == 3

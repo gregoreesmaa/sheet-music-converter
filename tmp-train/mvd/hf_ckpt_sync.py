@@ -2,7 +2,7 @@
 """HF checkpoint sync primitives shared by the Colab remote runner (pure planners + a syncer thread).
 
 Layout per run tag (``<repo>``: private dataset hub):
-  checkpoints/<tag>/latest/{uni_omr_v2_latest.pt, uni_omr_v2_ema_latest.pt, train_log.json, run_state.json}
+  checkpoints/<tag>/latest/{uni_omr_v2_latest.pt, uni_omr_v2_ema_latest.pt, train_log.json, run_state.json, perf_gate_overrides.json}
   checkpoints/<tag>/milestones/step_XXXXXX_ema.pt        (permanent, never overwritten)
 
 Resume policy: HF ``latest/`` restore ONLY (no large ``colab upload``); if ``latest/`` is empty and an
@@ -22,6 +22,7 @@ ROLLING_FILENAMES: Tuple[str, ...] = (
     "uni_omr_v2_ema_latest.pt",
     "train_log.json",
     "run_state.json",
+    "perf_gate_overrides.json",
 )
 _EMA_STEP_RE = re.compile(r"^uni_omr_v2_ema_step(\d+)\.pt$")
 

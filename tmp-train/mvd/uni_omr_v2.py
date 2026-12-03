@@ -292,6 +292,11 @@ def _get_sobel_kxy(device: torch.device) -> torch.Tensor:
 
 
 def _get_causal_offset_mask(lq: int, past_len: int, device: torch.device) -> torch.Tensor:
+    if torch.compiler.is_compiling():
+        total_k = past_len + lq
+        row_idx = torch.arange(lq, device=device).unsqueeze(1) + past_len
+        col_idx = torch.arange(total_k, device=device).unsqueeze(0)
+        return col_idx <= row_idx
     key = (lq, past_len, device)
     mask = _lru_get(_CAUSAL_MASK_CACHE, key)
     if mask is None:
@@ -3604,40 +3609,49 @@ if _HAS_TRITON:
         cols = tl.arange(0, BLOCK_V)
         in_v = cols < V
 
-        if MC_PER_ROW:
-            mc_row = row
-        else:
-            mc_row = (row // T_len) % B_len
-
-        mc = tl.load(mc_ptr + mc_row * stride_mc_row + cols, mask=in_v, other=True)
-        active = in_v & (~mc)
-
-        z = tl.load(logits_ptr + row * stride_l_row + cols, mask=in_v, other=-1e30).to(tl.float32)
-        z_m = tl.where(active, z, -1e30)
-        z_max = tl.max(z_m, axis=0)
-        exp_z = tl.where(active, tl.exp(z_m - z_max), 0.0)
-        sum_exp = tl.sum(exp_z, axis=0)
-        lse = z_max + tl.log(tl.maximum(sum_exp, 1e-38))
-
-        lp = tl.where(active, z - lse, 0.0)
-        n_act = tl.maximum(tl.sum(active.to(tl.float32), axis=0), 1.0)
-
-        t_i = tl.load(targets_ptr + row)
         s_i = tl.load(scale_ptr + row)
+        if s_i == 0.0:
+            tl.store(out_loss_ptr + row, 0.0)
+            if NEED_GRAD:
+                tl.store(
+                    grad_ptr + row * stride_g_row + cols,
+                    tl.zeros([BLOCK_V], dtype=tl.float32),
+                    mask=in_v,
+                )
+        else:
+            if MC_PER_ROW:
+                mc_row = row
+            else:
+                mc_row = (row // T_len) % B_len
 
-        is_tgt = (cols == t_i) & in_v
-        nll = -tl.sum(tl.where(is_tgt, lp, 0.0), axis=0)
-        smooth = -tl.sum(lp, axis=0) / n_act
-        row_loss = ((1.0 - LS) * nll + LS * smooth) * s_i
-        tl.store(out_loss_ptr + row, row_loss)
+            mc = tl.load(mc_ptr + mc_row * stride_mc_row + cols, mask=in_v, other=True)
+            active = in_v & (mc == 0)
 
-        if NEED_GRAD:
-            p = tl.where(active, exp_z / tl.maximum(sum_exp, 1e-38), 0.0)
-            tgt_act = tl.sum(tl.where(is_tgt, active.to(tl.float32), 0.0), axis=0)
-            g = tl.where(active, p - (LS / n_act), 0.0)
-            g = g - tl.where(is_tgt, (1.0 - LS) * tgt_act, 0.0)
-            g = g * s_i
-            tl.store(grad_ptr + row * stride_g_row + cols, g, mask=in_v)
+            z = tl.load(logits_ptr + row * stride_l_row + cols, mask=in_v, other=-1e30).to(tl.float32)
+            z_m = tl.where(active, z, -1e30)
+            z_max = tl.max(z_m, axis=0)
+            exp_z = tl.where(active, tl.exp(z_m - z_max), 0.0)
+            sum_exp = tl.sum(exp_z, axis=0)
+            lse = z_max + tl.log(tl.maximum(sum_exp, 1e-38))
+
+            lp = tl.where(active, z - lse, 0.0)
+            n_act = tl.maximum(tl.sum(active.to(tl.float32), axis=0), 1.0)
+
+            t_i = tl.load(targets_ptr + row)
+
+            is_tgt = (cols == t_i) & in_v
+            nll = -tl.sum(tl.where(is_tgt, lp, 0.0), axis=0)
+            smooth = -tl.sum(lp, axis=0) / n_act
+            row_loss = ((1.0 - LS) * nll + LS * smooth) * s_i
+            tl.store(out_loss_ptr + row, row_loss)
+
+            if NEED_GRAD:
+                p = tl.where(active, exp_z / tl.maximum(sum_exp, 1e-38), 0.0)
+                tgt_act = tl.sum(tl.where(is_tgt, active.to(tl.float32), 0.0), axis=0)
+                g = tl.where(active, p - (LS / n_act), 0.0)
+                g = g - tl.where(is_tgt, (1.0 - LS) * tgt_act, 0.0)
+                g = g * s_i
+                tl.store(grad_ptr + row * stride_g_row + cols, g, mask=in_v)
 
 
 class _ActiveClassLabelSmoothedCE(torch.autograd.Function):
@@ -4168,8 +4182,12 @@ class UniOMRv2Net(nn.Module):
         if rope_positions is not None:
             req_len = int(rope_max_pos) if rope_max_pos is not None else (int(rope_positions.max().item()) + 1)
             cos_all, sin_all = self.rope1d(req_len, device=x.device, dtype=compute_dtype)
-            cos1d = cos_all[:, :, rope_positions, :]
-            sin1d = sin_all[:, :, rope_positions, :]
+            if rope_positions.ndim == 2:
+                cos1d = cos_all[0, 0, rope_positions, :].unsqueeze(1)
+                sin1d = sin_all[0, 0, rope_positions, :].unsqueeze(1)
+            else:
+                cos1d = cos_all[:, :, rope_positions, :]
+                sin1d = sin_all[:, :, rope_positions, :]
         else:
             cos_all, sin_all = self.rope1d(past_len + T, device=x.device, dtype=compute_dtype)
             cos1d = cos_all[:, :, past_len : past_len + T, :]
@@ -4667,6 +4685,66 @@ class UniOMRv2Net(nn.Module):
                 sliced.append((s_out, c_out))
         return sliced, t_music
 
+    def _select_music_kvs_batch(
+        self,
+        past_kvs: Any,
+        indices: List[int],
+        idx_t: Optional[torch.Tensor] = None,
+    ) -> Tuple[Any, int]:
+        """Select batch rows ``indices`` from ``music_past_kvs`` (zero-copy when full or single-row)."""
+        if past_kvs is None:
+            return None, 0
+        if isinstance(past_kvs, dict):
+            sb0 = past_kvs["self_banks"][0] if past_kvs.get("self_banks") else None
+            total_b = int(sb0[0].shape[0]) if sb0 is not None else 0
+            t_music = int(sb0[0].shape[2]) if sb0 is not None else 0
+            if len(indices) == total_b and indices == list(range(total_b)):
+                return past_kvs, t_music
+            if len(indices) == 1:
+                return self._slice_music_kvs_batch(past_kvs, indices[0])
+            if idx_t is None:
+                ref = sb0[0] if sb0 is not None else past_kvs["cross_banks"][0][0]
+                idx_t = torch.tensor(indices, device=ref.device, dtype=torch.long)
+            return (
+                {
+                    "self_banks": [
+                        (kv[0].index_select(0, idx_t), kv[1].index_select(0, idx_t)) if kv is not None else None
+                        for kv in past_kvs["self_banks"]
+                    ],
+                    "cross_banks": [
+                        (kv[0].index_select(0, idx_t), kv[1].index_select(0, idx_t)) if kv is not None else None
+                        for kv in past_kvs["cross_banks"]
+                    ],
+                },
+                t_music,
+            )
+        total_b = 0
+        t_music = 0
+        ref_t: Optional[torch.Tensor] = None
+        for entry in past_kvs:
+            if entry is not None and entry[0] is not None:
+                ref_t = entry[0][0]
+                total_b = int(ref_t.shape[0])
+                t_music = int(ref_t.shape[2])
+                break
+        if len(indices) == total_b and indices == list(range(total_b)):
+            return past_kvs, t_music
+        if len(indices) == 1:
+            return self._slice_music_kvs_batch(past_kvs, indices[0])
+        if idx_t is None:
+            assert ref_t is not None
+            idx_t = torch.tensor(indices, device=ref_t.device, dtype=torch.long)
+        selected: List[Any] = []
+        for entry in past_kvs:
+            if entry is None:
+                selected.append(None)
+            else:
+                skv, ckv = entry
+                s_out = (skv[0].index_select(0, idx_t), skv[1].index_select(0, idx_t)) if skv is not None else None
+                c_out = (ckv[0].index_select(0, idx_t), ckv[1].index_select(0, idx_t)) if ckv is not None else None
+                selected.append((s_out, c_out))
+        return selected, t_music
+
     def _slice_music_prefix_kvs(self, past_kvs: Any, b: int, end_pos: int) -> Any:
         """Slice single-sample ``b`` music-stream KV prefix through ``[:end_pos]`` (inclusive of open_tok_id)."""
         if past_kvs is None:
@@ -4698,6 +4776,34 @@ class UniOMRv2Net(nn.Module):
                 c_out = (ckv[0][b : b + 1], ckv[1][b : b + 1]) if ckv is not None else None
                 sliced.append((s_out, c_out))
         return sliced
+
+    @staticmethod
+    def _split_text_byte_spans_lists(
+        in_list: List[int],
+        tgt_list: List[int],
+    ) -> List[Tuple[List[int], List[int]]]:
+        """Split already-extracted Python int lists into per-span ``(in, tgt)`` lists (0 device syncs)."""
+        n = min(len(in_list), len(tgt_list))
+        spans: List[Tuple[List[int], List[int]]] = []
+        cur_start: Optional[int] = None
+        for idx in range(n):
+            iv = int(in_list[idx])
+            tv = int(tgt_list[idx])
+            if iv == bekern_full.TEXT_PAD_ID or tv == bekern_full.TEXT_PAD_ID:
+                if cur_start is not None and idx > cur_start:
+                    spans.append((in_list[cur_start:idx], tgt_list[cur_start:idx]))
+                    cur_start = None
+                break
+            if iv == bekern_full.TEXT_BOS_ID:
+                if cur_start is not None and idx > cur_start:
+                    spans.append((in_list[cur_start:idx], tgt_list[cur_start:idx]))
+                cur_start = idx
+            if tv == bekern_full.TEXT_EOS_ID and cur_start is not None:
+                spans.append((in_list[cur_start : idx + 1], tgt_list[cur_start : idx + 1]))
+                cur_start = None
+        if cur_start is not None and n > cur_start:
+            spans.append((in_list[cur_start:n], tgt_list[cur_start:n]))
+        return spans
 
     @staticmethod
     def _split_text_byte_spans(
@@ -5180,91 +5286,162 @@ class UniOMRv2Net(nn.Module):
                     and music_past_kvs is not None
                     and tgt_ids_out is not None
                 ):
-                    ce_sum: Optional[torch.Tensor] = None
-                    n_valid_tb: Optional[torch.Tensor] = None
+                    dev = logits.device
                     bsz_tb = min(int(text_byte_inputs.shape[0]), int(tgt_ids_out.shape[0]))
+                    # Batched CPU extraction once per step (bool is_open is 8x smaller than int64 tgt_ids_out).
+                    is_open = _get_text_open_lut(V, tgt_ids_out.device)[
+                        tgt_ids_out[:bsz_tb].clamp(0, V - 1)
+                    ]
                     lm_list = (
-                        layer_masks.detach().cpu().tolist()
+                        layer_masks[:bsz_tb].detach().cpu().tolist()
                         if layer_masks is not None
                         else None
                     )
+                    tbi_rows = text_byte_inputs[:bsz_tb].detach().cpu().tolist()
+                    tbt_rows = text_byte_targets[:bsz_tb].detach().cpu().tolist()
+                    is_open_rows = is_open.detach().cpu().tolist()
+
+                    l3_indices: List[int] = []
+                    rows_in: List[List[int]] = []
+                    rows_tgt: List[List[int]] = []
+                    rows_rope: List[List[int]] = []
+                    rows_open: List[List[int]] = []
+                    rows_span: List[List[int]] = []
+                    rows_off: List[List[int]] = []
+                    max_rope_pos = 0
+
                     for b in range(bsz_tb):
                         if lm_list is not None:
                             lm_b = int(lm_list[b]) if isinstance(lm_list, list) else int(lm_list)
                             if (lm_b & bekern_full.LAYER_BIT_L3) == 0:
                                 continue
-                        spans_b = self._split_text_byte_spans(text_byte_inputs[b], text_byte_targets[b])
+                        spans_b = self._split_text_byte_spans_lists(tbi_rows[b], tbt_rows[b])
                         if not spans_b:
                             continue
-                        tgt_b_list = tgt_ids_out[b].detach().cpu().tolist()
-                        open_positions = [
-                            pos
-                            for pos, tid in enumerate(tgt_b_list)
-                            if int(tid) in bekern_full.TEXT_SPAN_OPEN_TOKEN_IDS
-                        ]
+                        open_positions = [pos for pos, flag in enumerate(is_open_rows[b]) if flag]
                         n_pairs = min(len(open_positions), len(spans_b))
                         if n_pairs <= 0:
                             continue
-                        coord_b = coord_feat_out[b : b + 1] if coord_feat_out is not None else None
-                        row_kvs, t_music = self._slice_music_kvs_batch(music_past_kvs, b)
-                        # Pack all n_pairs spans of row b into ONE (1, L_all) decoder pass with
-                        # exact per-token RoPE positions and prefix + intra-span causal mask.
-                        span_ins = [spans_b[k][0] for k in range(n_pairs)]
-                        span_tgts = [spans_b[k][1] for k in range(n_pairs)]
-                        packed_in = torch.cat(span_ins, dim=0).to(device=logits.device, dtype=torch.long)
-                        packed_tgt = torch.cat(span_tgts, dim=0).to(device=logits.device, dtype=torch.long)
-                        rope_pos_vals: List[int] = []
-                        open_pos_vals: List[int] = []
-                        span_id_vals: List[int] = []
-                        offset_vals: List[int] = []
-                        max_rope_pos = 0
+                        r_in: List[int] = []
+                        r_tgt: List[int] = []
+                        r_rope: List[int] = []
+                        r_open: List[int] = []
+                        r_span: List[int] = []
+                        r_off: List[int] = []
                         for k in range(n_pairs):
                             op = int(open_positions[k])
-                            lk = int(span_ins[k].shape[0])
+                            s_in, s_tgt = spans_b[k]
+                            lk = len(s_in)
                             base = op + 1
                             if base + lk > max_rope_pos:
                                 max_rope_pos = base + lk
-                            for j in range(lk):
-                                rope_pos_vals.append(base + j)
-                                open_pos_vals.append(op)
-                                span_id_vals.append(k)
-                                offset_vals.append(j)
-                        dev = logits.device
-                        rope_positions = torch.tensor(rope_pos_vals, device=dev, dtype=torch.long)
-                        open_pos_t = torch.tensor(open_pos_vals, device=dev, dtype=torch.long).unsqueeze(1)
-                        span_id_t = torch.tensor(span_id_vals, device=dev, dtype=torch.long)
-                        offset_t = torch.tensor(offset_vals, device=dev, dtype=torch.long)
-                        music_cols = torch.arange(t_music, device=dev, dtype=torch.long).unsqueeze(0)
-                        prefix_mask = music_cols <= open_pos_t
-                        intra_mask = (span_id_t.unsqueeze(1) == span_id_t.unsqueeze(0)) & (
-                            offset_t.unsqueeze(0) <= offset_t.unsqueeze(1)
+                            r_in.extend(s_in)
+                            r_tgt.extend(s_tgt)
+                            r_rope.extend(range(base, base + lk))
+                            r_open.extend([op] * lk)
+                            r_span.extend([k] * lk)
+                            r_off.extend(range(lk))
+                        if r_in:
+                            l3_indices.append(b)
+                            rows_in.append(r_in)
+                            rows_tgt.append(r_tgt)
+                            rows_rope.append(r_rope)
+                            rows_open.append(r_open)
+                            rows_span.append(r_span)
+                            rows_off.append(r_off)
+
+                    if l3_indices:
+                        b_l3 = len(l3_indices)
+                        l_max = max(len(r) for r in rows_in)
+                        l_pad = ((l_max + 7) // 8) * 8 if b_l3 > 1 else l_max
+                        in_mat: List[List[int]] = []
+                        tgt_mat: List[List[int]] = []
+                        rope_mat: List[List[int]] = []
+                        open_mat: List[List[int]] = []
+                        span_mat: List[List[int]] = []
+                        off_mat: List[List[int]] = []
+                        for i in range(b_l3):
+                            pad_n = l_pad - len(rows_in[i])
+                            if pad_n > 0:
+                                in_mat.append(rows_in[i] + [bekern_full.TEXT_PAD_ID] * pad_n)
+                                tgt_mat.append(rows_tgt[i] + [bekern_full.TEXT_PAD_ID] * pad_n)
+                                rope_mat.append(rows_rope[i] + [0] * pad_n)
+                                open_mat.append(rows_open[i] + [0] * pad_n)
+                                span_mat.append(rows_span[i] + [-1] * pad_n)
+                                off_mat.append(rows_off[i] + [0] * pad_n)
+                            else:
+                                in_mat.append(rows_in[i])
+                                tgt_mat.append(rows_tgt[i])
+                                rope_mat.append(rows_rope[i])
+                                open_mat.append(rows_open[i])
+                                span_mat.append(rows_span[i])
+                                off_mat.append(rows_off[i])
+
+                        # Single stacked H2D transfer for all 6 (B_l3, L_pad) int64 tensors.
+                        meta_t = torch.tensor(
+                            [in_mat, tgt_mat, rope_mat, open_mat, span_mat, off_mat],
+                            device=dev,
+                            dtype=torch.long,
                         )
-                        packed_mask = torch.cat((prefix_mask, intra_mask), dim=1).unsqueeze(0).unsqueeze(0)
+                        packed_in, packed_tgt, rope_positions, open_pos_t, span_id_t, offset_t = meta_t.unbind(0)
+
+                        total_b = int(tgt_ids_out.shape[0])
+                        need_idx_t = (b_l3 > 1) and not (b_l3 == total_b and l3_indices == list(range(total_b)))
+                        l3_idx_t = (
+                            torch.tensor(l3_indices, device=dev, dtype=torch.long) if need_idx_t else None
+                        )
+                        batch_kvs, t_music = self._select_music_kvs_batch(
+                            music_past_kvs, l3_indices, idx_t=l3_idx_t
+                        )
+                        if coord_feat_out is None:
+                            coord_l3 = None
+                        elif b_l3 == int(coord_feat_out.shape[0]) and l3_indices == list(
+                            range(int(coord_feat_out.shape[0]))
+                        ):
+                            coord_l3 = coord_feat_out
+                        elif b_l3 == 1:
+                            b0 = l3_indices[0]
+                            coord_l3 = coord_feat_out[b0 : b0 + 1]
+                        else:
+                            assert l3_idx_t is not None
+                            coord_l3 = coord_feat_out.index_select(0, l3_idx_t)
+
+                        valid_q = span_id_t >= 0
+                        music_cols = torch.arange(t_music, device=dev, dtype=torch.long).view(1, 1, t_music)
+                        prefix_mask = (music_cols <= open_pos_t.unsqueeze(2)) & valid_q.unsqueeze(2)
+                        intra_mask = (
+                            valid_q.unsqueeze(2)
+                            & valid_q.unsqueeze(1)
+                            & (span_id_t.unsqueeze(2) == span_id_t.unsqueeze(1))
+                            & (offset_t.unsqueeze(1) <= offset_t.unsqueeze(2))
+                        )
+                        packed_mask = torch.cat((prefix_mask, intra_mask), dim=2)
+                        # Padded queries attend ONLY to column 0 (prevents all-False softmax -> NaN in backward).
+                        packed_mask[:, :, 0] = packed_mask[:, :, 0] | (~valid_q)
+                        packed_mask = packed_mask.unsqueeze(1)
+
                         _, _, _, span_logits, _ = self._decode_tokens_impl(
-                            packed_in.unsqueeze(0),
+                            packed_in,
                             memory=None,
                             return_mtp=False,
                             return_aux=False,
-                            past_kvs=row_kvs,
+                            past_kvs=batch_kvs,
                             use_cache=False,
                             apply_tok_dropout=False,
-                            coord_feat=coord_b,
+                            coord_feat=coord_l3,
                             use_text_emb=True,
                             rope_positions=rope_positions,
                             rope_max_pos=max_rope_pos,
                             self_attn_mask=packed_mask,
                         )
                         assert span_logits is not None
-                        loss_b = F.cross_entropy(
-                            span_logits[0],
-                            packed_tgt,
+                        ce_sum = F.cross_entropy(
+                            span_logits.reshape(-1, span_logits.shape[-1]),
+                            packed_tgt.reshape(-1),
                             ignore_index=bekern_full.TEXT_PAD_ID,
                             reduction="sum",
                         ).float()
-                        cnt_b = (packed_tgt != bekern_full.TEXT_PAD_ID).sum().to(torch.float32)
-                        ce_sum = loss_b if ce_sum is None else (ce_sum + loss_b)
-                        n_valid_tb = cnt_b if n_valid_tb is None else (n_valid_tb + cnt_b)
-                    if ce_sum is not None and n_valid_tb is not None:
+                        n_valid_tb = (packed_tgt != bekern_full.TEXT_PAD_ID).sum().to(torch.float32)
                         text_aux_loss = torch.where(
                             n_valid_tb > 0.0,
                             ce_sum / n_valid_tb.clamp(min=1.0),
