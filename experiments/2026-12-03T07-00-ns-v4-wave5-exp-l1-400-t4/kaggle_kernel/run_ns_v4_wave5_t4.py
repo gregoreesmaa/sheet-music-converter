@@ -202,21 +202,31 @@ def _download_inputs(work_root: Path, hf_token: str) -> Tuple[Path, Path]:
     _log(f"Checkpoint ready: {ckpt_path} ({ckpt_path.stat().st_size / 1e6:.1f} MB)")
 
     # Prefer pre-mounted Kaggle dataset (0s download, 0 HF private storage used!)
-    kaggle_ds_dir = Path("/kaggle/input/omr-ns-v4-wave5-input")
-    if (kaggle_ds_dir / "wave5_index.jsonl").is_file():
+    # Note: Kaggle auto-unpacks uploaded .tar files into a nested subdir (e.g.
+    # /kaggle/input/omr-ns-v4-wave5-input/ns_v4_wave5_input/wave5_index.jsonl) and
+    # newer Kaggle runtimes may mount under /kaggle/input/datasets/<user>/<slug>/...
+    # so always discover recursively via glob.
+    idx_hits = sorted(glob.glob("/kaggle/input/**/wave5_index.jsonl", recursive=True))
+    if idx_hits:
+        kaggle_ds_dir = Path(idx_hits[0]).parent.resolve()
         _log(f"Using pre-extracted Kaggle dataset directly: {kaggle_ds_dir}")
         return ckpt_path, kaggle_ds_dir
 
     data_dir = work_root / "wave5_hw"
     if not data_dir.exists() or not any(data_dir.rglob("*.jpg")):
-        local_tar = kaggle_ds_dir / "ns_v4_wave5_input.tar"
-        if local_tar.is_file():
+        tar_hits = sorted(glob.glob("/kaggle/input/**/ns_v4_wave5_input.tar", recursive=True))
+        local_tar = Path(tar_hits[0]) if tar_hits else None
+        if local_tar is not None and local_tar.is_file():
             _log(f"Extracting mounted Kaggle dataset tar: {local_tar} ({local_tar.stat().st_size / 1e6:.1f} MB) -> {data_dir}")
             data_dir.mkdir(parents=True, exist_ok=True)
             with tarfile.open(local_tar, "r:*") as tf:
                 tf.extractall(path=data_dir)
         else:
-            _log(f"Downloading dataset archive: {HF_DATASET_TAR} (HF_XET_HIGH_PERFORMANCE=1)")
+            _log(
+                "Mounted Kaggle dataset not found under /kaggle/input "
+                f"(top-level entries: {sorted(glob.glob('/kaggle/input/*'))}); "
+                f"falling back to HF: {HF_DATASET_TAR}"
+            )
             tar_dl = Path(
                 hf_hub_download(
                     repo_id=HF_REPO_ID,
@@ -237,7 +247,7 @@ def _download_inputs(work_root: Path, hf_token: str) -> Tuple[Path, Path]:
             shutil.rmtree(work_root / "tar_dl", ignore_errors=True)
             _log("Deleted .tar archive after extraction to preserve <15 GB disk budget.")
 
-    return ckpt_path, data_dir
+    return ckpt_path, data_dir.resolve()
 
 
 def _build_wave5_index(data_dir: Path) -> Tuple[List[Dict[str, Any]], Dict[str, Dict[str, Any]]]:
