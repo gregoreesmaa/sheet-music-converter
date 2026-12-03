@@ -1,10 +1,18 @@
 #!/usr/bin/env python3
-"""Variance & commercial-hygiene auditor for GOLD & real-HW OMR manifests.
+"""VARIANCE.md v3 6-Axis CI Auditor for OMR training manifests.
 
-Enforces VARIANCE.md §7 across GOLD candidate/aligned manifests and normal real-HW
-harvests (IIIF crawls, Noisy-Student pseudo-label pools, real_hw_stitched).
+Enforces ALL `[P0]` hard CI blockers (`--strict` Exit 2) and tracks `[P1]`
+target quotas (`WARN`) across all 6 axes of `VARIANCE.md` v3:
+  - Axis 1: Musical Content, Domain Mix, `<harm>` Hygiene & `neg_control`
+  - Axis 2: Page Layout, Live vs. Pre-Engraved Split & Valid Dims
+  - Axis 3: Unified 18c-21c Era Floors/Caps (Real HW & Synth HW)
+  - Axis 4: Resolution, Staff-Space Floor, 65/35 `p_eff` Parity & Zero-Double-Deg
+  - Axis 5: Anti-Collapse, Concentration Caps, Split/dHash Dedup, `bekern_canon`,
+            Strip Overlap, Pixel Hygiene, Cross-Modal Alignment & L3 Non-Poisoning
+  - Axis 6: Commercial Allowlist, 4-Line Quarantine, 20c-PD Gate, `EvalBlocklist`,
+            & 14-Field Canonical Row Schema (`--require-v3-schema`)
 
-100% CPU, stdlib + optional Pillow only (zero torch).
+100% CPU, stdlib + optional Pillow only (zero torch), designed for < 50s on 60k rows.
 """
 
 from __future__ import annotations
@@ -14,36 +22,161 @@ import json
 import os
 import re
 import sys
-from collections import Counter
+from collections import Counter, defaultdict
 from pathlib import Path
-from typing import Any, Dict, Iterable, List, Optional, Tuple
+from typing import Any, Dict, Iterable, List, Optional, Sequence, Set, Tuple
 
 try:
     from PIL import Image  # type: ignore
 except Exception:  # pragma: no cover
     Image = None
 
+# Optional local bekern_canon import (same directory)
+_THIS_DIR = str(Path(__file__).resolve().parent)
+if _THIS_DIR not in sys.path:
+    sys.path.insert(0, _THIS_DIR)
+
+try:
+    import bekern_canon as _bekern_canon  # type: ignore
+except Exception:  # pragma: no cover
+    _bekern_canon = None
+
 
 # ---------------------------------------------------------------------------
-# Constants & Thresholds (VARIANCE.md §1, §3, §5, §6, §7)
+# Constants & Thresholds (VARIANCE.md v3 Axes 1-6)
 # ---------------------------------------------------------------------------
 
+# Axis 1 caps & bands
+PSEUDO_SHARE_CAP = 0.15
+NEG_CONTROL_MIN = 0.02
+NEG_CONTROL_MAX = 0.035
+NEG_CONTROL_HARD_CAP = 0.04
+HARM_RATE_MIN = 0.06
+HARM_RATE_MAX = 0.10
+
+# Axis 2 layout & engraver targets
+LANDSCAPE_TARGET_MIN = 0.30
+LANDSCAPE_TARGET_MAX = 0.38
+LIVE_PRINTED_TARGET_MIN = 0.58
+LIVE_PRINTED_TARGET_MAX = 0.72
+
+# Axis 3 era floors & caps (§3.1)
+REAL_HW_ERA_18C_CAP = 0.45
+REAL_HW_ERA_19C_FLOOR = 0.20
+REAL_HW_ERA_20C_21C_FLOOR = 0.35
+ERA_UNKNOWN_CAP = 0.05
+SYNTH_HW_ERA_20C_21C_MIN = 0.50
+SYNTH_HW_ERA_20C_21C_MAX = 0.65
+
+# Legacy aliases kept for backward compatibility
+ERA_19_21_FLOOR = 0.35
+ERA_18C_CEILING = 0.45
+
+# Axis 4 resolution & capture (§4.1-4.2)
+MAX_WIDTH_PX = 2480
+MIN_STAFF_SPACE_RAW_PX = 6.5
+MIN_STAFF_SPACE_1024_PX = 4.5
+P_EFF_MIN = 0.55
+P_EFF_MAX = 0.68
+P_EFF_HARD_CAP = 0.70
+PHOTO_TARGET_MIN = 0.55
+
+# Axis 5 distribution & hygiene (§5.1-5.2)
 COMPOSER_CAP = 0.15
 WORK_CAP = 0.05
-ERA_19_21_FLOOR = 0.35
-ERA_18C_CEILING = 0.65
-PHOTO_TARGET_MIN = 0.60
-LANDSCAPE_TARGET_MIN = 0.25
-LANDSCAPE_TARGET_MAX = 0.45
+VARIANCE_RATIO_P0_FLOOR = 0.35
+VARIANCE_RATIO_P1_MIN = 0.85
+VARIANCE_RATIO_P1_MAX = 1.25
+WITHIN_PAGE_STD_P0_FLOOR = 0.60
+WITHIN_PAGE_STD_P1_FLOOR = 0.85
+PSEUDO_MIN_MTP_ACC = 0.93
+PSEUDO_MIN_LOGPROB = -0.09
+MAX_TOKENS_PER_HEAD = 3950
+MAX_STITCHED_PAGES_PER_STRIP = 8
 
-QUARANTINED_SUBSTRINGS = (
+# Canonical domain taxonomy (§6.2)
+CANONICAL_DOMAINS = frozenset({
+    "printed",
+    "pre_engraved",
+    "hw_sim",
+    "real_hw_gold",
+    "real_hw_pseudo",
+    "real_hw_stitched",
+    "neg_control",
+})
+REAL_HW_DOMAINS = frozenset({"real_hw_gold", "real_hw_pseudo", "real_hw_stitched"})
+SYNTH_HW_DOMAINS = frozenset({"hw_sim"})
+PRINTED_DOMAINS = frozenset({"printed", "pre_engraved"})
+CLEAN_SOURCE_DOMAINS = frozenset({
+    "printed",
+    "pre_engraved",
+    "hw_sim",
+    "real_hw_gold",
+    "real_hw_pseudo",
+    "real_hw_stitched",
+})
+
+CANONICAL_ERAS = frozenset({"<=18c", "19c", "20c_21c", "unknown"})
+CANONICAL_CAPTURES = frozenset({"clean", "photo"})
+CANONICAL_ORIENTATIONS = frozenset({"portrait", "landscape"})
+CANONICAL_LAYER_MASKS = frozenset({0, 14, 15})
+CANONICAL_TIERS = frozenset({
+    "T1_solo",
+    "T3_keyboard",
+    "T4_quartet_satb",
+    "T5_vocal_ensemble",
+    "T1",
+    "T3",
+    "T4",
+    "T5",
+    "neg_control",
+})
+
+V3_REQUIRED_FIELDS: Tuple[str, ...] = (
+    "image",
+    "bekerns",
+    "layer_mask",
+    "domain",
+    "license",
+    "source_id",
+    "xml_ref",
+    "generator",
+    "capture",
+    "era",
+    "style",
+    "purpose",
+    "tier",
+    "orientation",
+)
+
+# Axis 6 quarantine & allowlist (§6.1)
+QUARANTINED_SUBSTRINGS: Tuple[str, ...] = (
     "cvc-muscima",
     "corpus10x-nc",
     "debussy-omr",
     "gallica",
     "bnf.fr",
     "openewld",
+    "doremi",
+    "rism-pdm-hw-intl",
+    "hw-sim-train-v03-clean/stage2_strips",
 )
+_QUARANTINE_HARD_SUBSTRINGS: Tuple[str, ...] = (
+    "cvc-muscima",
+    "corpus10x-nc",
+    "debussy-omr",
+    "gallica",
+    "bnf.fr",
+    "doremi",
+    "rism-pdm-hw-intl",
+    "hw-sim-train-v03-clean/stage2_strips",
+)
+_QUARANTINE_HARD_RE = re.compile(
+    "|".join(re.escape(s) for s in _QUARANTINE_HARD_SUBSTRINGS),
+    re.IGNORECASE,
+)
+_DEB_PREFIX_RE = re.compile(r"(?:^|[/\\\s])deb_[a-z0-9]", re.IGNORECASE)
+_OPENEWLD_RE = re.compile(r"openewld", re.IGNORECASE)
 
 BLOCKED_LICENSE_RE = re.compile(
     r"(?:\bnc\b|non[- ]?commercial|cc[- ]?by[- ]?nc|all rights reserved|copyright|gallica|restricted|in copyright)",
@@ -66,7 +199,66 @@ ALLOWED_LICENSE_RE = re.compile(
     re.IGNORECASE,
 )
 
+MODERN_OPEN_LICENSE_RE = re.compile(
+    r"(?:^(?:cc0|cc[\s\-]*zero|cc[\s\-]*by|mit|apache[\s\-]*2\.0)\b|creativecommons\.org/publicdomain/zero/1\.0)",
+    re.IGNORECASE,
+)
+
+COPYRIGHT_MARKER_RE = re.compile(
+    r"(?:©|\(c\)|\bcopyright\b|\ball\s+rights\s+reserved\b)",
+    re.IGNORECASE,
+)
+NO_COPYRIGHT_EXEMPT_RE = re.compile(
+    r"(?:no\s+copyright|public\s+domain|cc0|pdm)",
+    re.IGNORECASE,
+)
+
+# Exact `_PRE_DEGRADED_RE` from `uni_omr.py` (§4.2)
+_PRE_DEGRADED_RE = re.compile(r"(?:degraded|photo|_d\d+)", re.IGNORECASE)
+_DOUBLE_DEG_NAME_RE = re.compile(
+    r"(?:_photo.*_photo|degraded.*photo|photo.*degraded|_photo_d\d+|_d\d+_photo|_d\d+.*_d\d+)",
+    re.IGNORECASE,
+)
 PHOTO_PATH_RE = re.compile(r"(?:_photo(?:_\d+)?\.(?:jpg|jpeg|png|webp)$|[/\\]photo[/\\])", re.IGNORECASE)
+PHOTO_JPG_SUFFIX_RE = re.compile(r"_photo\.jpg$", re.IGNORECASE)
+
+# Live vs pre-engraved markers (§2.1)
+_LIVE_RENDERER_RE = re.compile(r"\b(?:musescore|score[-_]?render|verovio|osmd)\b", re.IGNORECASE)
+_PRE_ENGRAVED_ENGRAVER_RE = re.compile(
+    r"\b(?:lilypond|mutopia|deepscores|dorico|sibelius|finale|capella|breitkopf|peters|schirmer|boosey|ricordi|dover|metal[-_]?plate)\b",
+    re.IGNORECASE,
+)
+
+# Strict `<harm>` negative regexes (§1.4)
+_ANCHOR_TOK_RE = re.compile(r"^(?:@\d+|s=\d+|v=\d+)$")
+HARM_VALID_ROOT_RE = re.compile(r"^(?:[A-G]|N\.C\.|NC)")
+HARM_DOUBLE_ROOT_RE = re.compile(r"^[A-G](?:##|bb|[#b])?[A-G]")
+HARM_LEAKED_ENUM_RE = re.compile(
+    r"(?:dominant-|major-|minor-|diminished|augmented|suspended-|half-diminished)",
+    re.IGNORECASE,
+)
+_HARM_TAG_SPAN_RE = re.compile(r"<harm>\s*(.*?)\s*(?:</harm>|<end_harm>|(?=<[a-z_]+>)|$)")
+
+# EvalBlocklist explicit tokens (§6.1 — suite31_hw 45p + NorthStar v0.2 + gate20 + mozart-k458)
+EXPLICIT_EVAL_SUBSTRINGS: Tuple[str, ...] = (
+    "mozart-k458", "k458", "k.458", "k_458", "k155", "k.155", "k_155",
+    "k464", "k.464", "k_464", "k387", "k.387", "k_387", "k421", "k.421", "k_421",
+    "dichterliebe", "lindenbaum", "grosse-fuge", "grosse_fuge", "op133", "op.133",
+    "op18n1", "op.18_no.1", "op18_no1", "op135", "op.135",
+    "op74n1", "op.74_no.1", "op41n1", "op.41_no.1",
+    "bwv66.6", "bwv_66.6", "bwv066", "mazurka06-2", "op6_no2", "op.6_no.2",
+    "foster-leadsheet", "beach-prayer", "aloha-oe", "airds-air", "maple-leaf",
+    "schoenberg-op19", "clara-polonaise", "clara-op17", "cpebach-h186",
+    "verdi-la-donna", "la_donna_e_mobile", "handel-lascia", "lascia_ch_io_pianga",
+    "palestrina-agnus", "luca-gloria", "weber-concertino",
+    "ryans-jig", "ryans-hornpipe", "oneills-tune", "essen-altdeu", "essen-ballad",
+    "fiddle-strathspey", "repeats-melody",
+    "d810", "d.810", "death_and_the_maiden", "tod_und_das_madchen",
+    "morgengruss", "herbstlied", "das_blumchen_wunderhold", "blumchen_wunderhold",
+    "botschaft", "im_herbste", "vetement_du_blesse", "berceuse_heroique",
+    "la_plus_que_lente", "lindaraja",
+)
+
 YEAR_RANGE_RE = re.compile(r"\b(1[5-9]\d{2}|20[0-2]\d)c?\s*[-–—]\s*(1[5-9]\d{2}|20[0-2]\d)c?\b")
 SINGLE_YEAR_RE = re.compile(r"\b(1[5-9]\d{2}|20[0-2]\d)\b")
 STRIP_CANVAS_RE = re.compile(r"(?:_c\d+|_p\d+|_page_\d+|_s\d+|_clean|_photo)$", re.IGNORECASE)
@@ -271,6 +463,73 @@ COMPOSER_ERA_MAP: Dict[str, str] = {
     "castro": "20c_21c",
 }
 
+_COMPOSER_ERA_LONG_RE = re.compile(
+    r"\b(" + "|".join(re.escape(k) for k in sorted(COMPOSER_ERA_MAP, key=len, reverse=True) if len(k) >= 5) + r")\b",
+    re.IGNORECASE,
+)
+
+
+def _compile_eval_blocklist_re(extra_tokens: Iterable[str] = ()) -> re.Pattern[str]:
+    norm_toks: Set[str] = set()
+    for t in list(EXPLICIT_EVAL_SUBSTRINGS) + list(extra_tokens):
+        s = re.sub(r"[^a-z0-9]+", "-", str(t).strip().lower()).strip("-")
+        if len(s) >= 4:
+            norm_toks.add(s)
+    # Match bounded by `-` on normalized string `-...-`
+    parts = [re.escape(t) for t in sorted(norm_toks, key=len, reverse=True)]
+    return re.compile(r"-(?:" + "|".join(parts) + r")-")
+
+
+_DEFAULT_EVAL_BLOCKLIST_RE = _compile_eval_blocklist_re()
+
+
+def load_eval_blocklist_tokens(
+    suite31_path: Optional[Path] = None,
+    northstar_path: Optional[Path] = None,
+    gate20_path: Optional[Path] = None,
+) -> Set[str]:
+    """Load additional eval slug/work_id tokens from eval manifests if present."""
+    tokens: Set[str] = set()
+    if suite31_path and suite31_path.is_file():
+        try:
+            obj = json.loads(suite31_path.read_text(encoding="utf-8"))
+            pieces = obj if isinstance(obj, list) else obj.get("pieces", [])
+            for p in pieces:
+                slug = str(p.get("slug", "")).strip().lower()
+                if len(slug) >= 4:
+                    tokens.add(slug)
+                    if slug.startswith("hw-") and len(slug) >= 7:
+                        tokens.add(slug[3:])
+        except Exception:
+            pass
+    if northstar_path and northstar_path.is_file():
+        try:
+            dns = json.loads(northstar_path.read_text(encoding="utf-8"))
+            pages = dns if isinstance(dns, list) else dns.get("pages", [])
+            for pg in pages:
+                if pg.get("is_negative_control"):
+                    continue
+                for k in ("page_id", "work_id", "paired_anchor_id"):
+                    val = str(pg.get(k) or "").strip().lower()
+                    if len(val) >= 5:
+                        tokens.add(val)
+                        stripped = re.sub(r"^(?:cdr|rwp|als|hwm|work|anchor)-", "", val)
+                        if len(stripped) >= 5:
+                            tokens.add(stripped)
+        except Exception:
+            pass
+    if gate20_path and gate20_path.is_file():
+        try:
+            g20 = json.loads(gate20_path.read_text(encoding="utf-8"))
+            vals = g20 if isinstance(g20, list) else [x for v in g20.values() if isinstance(v, list) for x in v]
+            for item in vals:
+                s = str(item).strip().lower()
+                if len(s) >= 4:
+                    tokens.add(s)
+        except Exception:
+            pass
+    return tokens
+
 
 # ---------------------------------------------------------------------------
 # Normalization & Inference Helpers
@@ -296,7 +555,6 @@ def _is_garbage_composer(val: str) -> bool:
         "null",
     }:
         return True
-    # Looks like a work title rather than composer (e.g., "2 Singspiele (Excerpts)")
     if re.match(r"^\d+\s+", s):
         return True
     return False
@@ -304,7 +562,6 @@ def _is_garbage_composer(val: str) -> bool:
 
 def _clean_composer_name(raw: str) -> str:
     s = raw.strip()
-    # Strip parenthetical dates like "(1653-1713)" or "(1797-1828)"
     s = re.sub(r"\([^)]*\)", "", s).strip()
     s = s.replace("_", " ")
     s = re.sub(r"\s+", " ", s).strip(" ,;-")
@@ -324,7 +581,6 @@ def extract_composer(row: Dict[str, Any]) -> Tuple[str, str]:
         if isinstance(v, str) and not _is_garbage_composer(v):
             raw_candidates.append(v.strip())
 
-    # Extract from matched_digital_score_path / work_source_path (e.g. OpenScore paths)
     for k in ("matched_digital_score_path", "work_source_path", "source_score"):
         p = row.get(k)
         if isinstance(p, str) and p:
@@ -336,13 +592,14 @@ def extract_composer(row: Dict[str, Any]) -> Tuple[str, str]:
                         raw_candidates.append(cand)
                         break
 
-    # Check constituent_strips source_page for known composer tokens in stitched rows
     if not raw_candidates and isinstance(row.get("constituent_strips"), list):
         for st in row["constituent_strips"]:
-            sp = str(st.get("source_page", "")).lower()
-            for comp in COMPOSER_ERA_MAP:
-                if len(comp) >= 5 and comp in sp:
-                    return comp, comp
+            if isinstance(st, dict):
+                sp = str(st.get("source_page", "")).lower()
+                m = _COMPOSER_ERA_LONG_RE.search(sp)
+                if m:
+                    c = m.group(1).lower()
+                    return c, c
 
     if raw_candidates:
         raw = raw_candidates[0]
@@ -354,10 +611,13 @@ def extract_composer(row: Dict[str, Any]) -> Tuple[str, str]:
 
 def extract_work_id(row: Dict[str, Any]) -> str:
     """Return a canonical work-level identifier for per-work concentration checks."""
-    for k in ("archive_work_id", "work_id", "digital_work_id", "rism_id", "catalog_id", "slub_id"):
+    for k in ("archive_work_id", "work_id", "digital_work_id", "rism_id", "catalog_id", "slub_id", "source_id"):
         v = row.get(k)
         if v is not None and str(v).strip():
             return f"{k}:{str(v).strip()}"
+    xml_ref = row.get("xml_ref")
+    if isinstance(xml_ref, dict) and xml_ref.get("sha256"):
+        return f"xml:{str(xml_ref['sha256']).strip()}"
     if row.get("group"):
         return f"group:{str(row['group']).strip()}"
     if row.get("slug"):
@@ -377,6 +637,55 @@ def get_image_path(row: Dict[str, Any]) -> str:
         if isinstance(v, str) and v.strip():
             return v.strip()
     return ""
+
+
+def infer_domain(row: Dict[str, Any]) -> str:
+    """Infer canonical VARIANCE.md v3 domain."""
+    raw = row.get("domain")
+    if isinstance(raw, str) and raw.strip():
+        s = raw.strip().lower().replace("-", "_")
+        if s in CANONICAL_DOMAINS:
+            return s
+        if s in {"synth_hw", "hw_synth", "hw_score_sim"}:
+            return "hw_sim"
+        if s in {"real_hw_archival", "gold", "real_hw"}:
+            return "real_hw_gold"
+        if s in {"pseudo", "noisy_student", "pseudo_hw"}:
+            return "real_hw_pseudo"
+        if s in {"stitched", "stitched_hw"}:
+            return "real_hw_stitched"
+        if s in {"negative_control", "nc", "neg"}:
+            return "neg_control"
+        if s in {"printed_live", "live_printed", "render"}:
+            return "printed"
+        if s in {"preengraved", "external_printed", "metal_plate"}:
+            return "pre_engraved"
+
+    if row.get("is_negative_control"):
+        return "neg_control"
+
+    blob = " ".join(
+        str(row.get(k, "") or "")
+        for k in ("generator", "source", "archive", "digital_corpus", "image", "image_path", "source_id")
+    ).lower()
+
+    if "neg_control" in blob or "negative_control" in blob:
+        return "neg_control"
+    if isinstance(row.get("constituent_strips"), list) and row["constituent_strips"]:
+        return "real_hw_stitched"
+    if "stitched" in blob:
+        return "real_hw_stitched"
+    if "pseudo" in blob or "min_mtp_acc" in row or "mtp_acc" in row:
+        return "real_hw_pseudo"
+    if "hw_sim" in blob or "hw-sim" in blob or "hw-score-sim" in blob or "synth_hw" in blob:
+        return "hw_sim"
+    if "pre_engraved" in blob or _PRE_ENGRAVED_ENGRAVER_RE.search(blob):
+        return "pre_engraved"
+    if _LIVE_RENDERER_RE.search(blob):
+        return "printed"
+    if any(k in row for k in ("archive", "rism_id", "slub_id", "manuscript_license", "manuscript_page_path")):
+        return "real_hw_gold"
+    return "real_hw_gold"
 
 
 def _year_to_era(year: int) -> str:
@@ -399,8 +708,9 @@ def infer_era(row: Dict[str, Any], composer_key: str, composer_raw: str) -> str:
                 return "19c"
             if s in {"20c_21c", "20c", "21c", "modern", "modern_20c_21c", "contemporary"}:
                 return "20c_21c"
+            if s == "unknown":
+                return "unknown"
 
-    # 1. Explicit date range in composer or license_evidence or date/year
     text_for_dates = " ".join(
         str(row.get(k, "") or "")
         for k in ("composer", "license_evidence", "date", "year", "title")
@@ -411,22 +721,19 @@ def infer_era(row: Dict[str, Any], composer_key: str, composer_raw: str) -> str:
         if 1500 <= birth <= death <= 2026:
             return _year_to_era(death)
 
-    # 2. Explicit composer dictionary lookup
     if composer_key in COMPOSER_ERA_MAP:
         return COMPOSER_ERA_MAP[composer_key]
     low_raw = (composer_raw + " " + str(row.get("title", ""))).lower()
-    for comp, era in COMPOSER_ERA_MAP.items():
-        if len(comp) >= 5 and re.search(rf"\b{re.escape(comp)}\b", low_raw):
-            return era
+    m_comp = _COMPOSER_ERA_LONG_RE.search(low_raw)
+    if m_comp:
+        return COMPOSER_ERA_MAP[m_comp.group(1).lower()]
 
-    # 3. Single year fallback (from license_evidence / date / year, avoiding catalog numbers)
     for k in ("license_evidence", "date", "year"):
         v = str(row.get(k, "") or "")
         m_yr = SINGLE_YEAR_RE.search(v)
         if m_yr:
             return _year_to_era(int(m_yr.group(1)))
 
-    # 4. Archive/country hints for 20c-21c international modern collections
     archive_low = str(row.get("archive", "") or "").lower()
     if any(tok in archive_low for tok in ("estonian", "etmm", "gaylord", "contemporary", "20c", "21c")):
         return "20c_21c"
@@ -435,8 +742,8 @@ def infer_era(row: Dict[str, Any], composer_key: str, composer_raw: str) -> str:
 
 
 def infer_instrumentation_tier(row: Dict[str, Any]) -> str:
-    """Return one of 'T4', 'T5', 'T3', 'other_multistaff', 'single_or_unknown'."""
-    for k in ("instrumentation_tier", "priority_tier"):
+    """Return one of 'T4', 'T5', 'T3', 'T1', 'other_multistaff', 'single_or_unknown'."""
+    for k in ("tier", "instrumentation_tier", "priority_tier"):
         v = row.get(k)
         if isinstance(v, str) and v.strip():
             up = v.strip().upper()
@@ -446,6 +753,8 @@ def infer_instrumentation_tier(row: Dict[str, Any]) -> str:
                 return "T5"
             if up.startswith("T3"):
                 return "T3"
+            if up.startswith("T1"):
+                return "T1"
             if up in {"OTHER_MULTISTAFF", "MULTISTAFF"}:
                 return "other_multistaff"
             if up in {"SINGLE_OR_UNKNOWN", "SINGLE"}:
@@ -501,14 +810,14 @@ def infer_instrumentation_tier(row: Dict[str, Any]) -> str:
             break
 
     if n_staves is not None:
+        if n_staves == 1:
+            return "T1"
         if n_staves == 4:
             return "T4"
-        if n_staves >= 5:
+        if n_staves == 3 or n_staves >= 5:
             return "T5"
         if n_staves == 2:
             return "T3"
-        if n_staves >= 2:
-            return "other_multistaff"
     return "single_or_unknown"
 
 
@@ -597,7 +906,7 @@ def infer_orientation(row: Dict[str, Any], read_image_dims: bool = False) -> str
 
 
 def infer_photo_or_clean(row: Dict[str, Any]) -> str:
-    for k in ("photo_or_clean", "variation"):
+    for k in ("capture", "photo_or_clean", "variation"):
         v = row.get(k)
         if isinstance(v, str) and v.strip():
             s = v.strip().lower()
@@ -614,27 +923,101 @@ def infer_photo_or_clean(row: Dict[str, Any]) -> str:
     return "unknown"
 
 
+# ---------------------------------------------------------------------------
+# Axis-Specific Validators (v3 P0)
+# ---------------------------------------------------------------------------
+
+def validate_harm_span(text: str) -> Optional[str]:
+    """Validate a single `<harm>` text span against §1.4 negative regexes."""
+    raw = (text or "").strip()
+    if not raw:
+        return "harm_empty"
+    chords = [t for t in raw.split() if not _ANCHOR_TOK_RE.match(t)]
+    if not chords:
+        return "harm_empty"
+    for s in chords:
+        if s in {"N.C.", "NC"}:
+            continue
+        if not HARM_VALID_ROOT_RE.match(s):
+            return f"harm_rootless:{s[:40]}"
+        if HARM_DOUBLE_ROOT_RE.match(s):
+            return f"harm_double_root:{s[:40]}"
+        if HARM_LEAKED_ENUM_RE.search(s):
+            return f"harm_leaked_enum:{s[:40]}"
+    return None
+
+
+def extract_harm_spans(row: Dict[str, Any]) -> List[str]:
+    spans: List[str] = []
+    if isinstance(row.get("harm_spans"), list):
+        for s in row["harm_spans"]:
+            if isinstance(s, str):
+                spans.append(s)
+    bekerns = row.get("bekerns")
+    if isinstance(bekerns, list):
+        for sys_txt in bekerns:
+            if isinstance(sys_txt, str) and "<harm>" in sys_txt:
+                for m in _HARM_TAG_SPAN_RE.finditer(sys_txt):
+                    spans.append(m.group(1))
+    return spans
+
+
+def _extract_death_year(row: Dict[str, Any]) -> Optional[int]:
+    for k in ("composer_death_year", "author_death_year", "death_year"):
+        v = row.get(k)
+        if isinstance(v, (int, float)) and 1400 <= int(v) <= 2026:
+            return int(v)
+    comp = str(row.get("composer") or "")
+    m = YEAR_RANGE_RE.search(comp)
+    if m:
+        b, d = int(m.group(1)), int(m.group(2))
+        if 1400 <= b <= d <= 2026:
+            return d
+    return None
+
+
 def check_license_compliance(row: Dict[str, Any]) -> Tuple[bool, str]:
-    """Return (is_compliant, reason_or_license)."""
-    # Check paths/archives/sources for quarantined sources first
+    """Return (is_compliant, reason_or_license) enforcing VARIANCE.md §6.1 4-line rule."""
+    quarantine_fields = (
+        "image",
+        "image_path",
+        "manuscript_page_path",
+        "path",
+        "archive",
+        "archive_source",
+        "source",
+        "source_id",
+        "slug",
+        "digital_corpus",
+        "generator",
+        "iiif_manifest",
+        "manifest_url",
+    )
     quarantine_blob = " ".join(
-        str(row.get(k, "") or "")
-        for k in (
-            "image",
-            "image_path",
-            "manuscript_page_path",
-            "path",
-            "archive",
-            "archive_source",
-            "source",
-            "digital_corpus",
-            "iiif_manifest",
-            "manifest_url",
-        )
-    ).lower()
-    for bad in QUARANTINED_SUBSTRINGS:
-        if bad in quarantine_blob:
-            return False, f"quarantined_source:{bad}"
+        str(row.get(k, "") or "").replace("\\", "/") for k in quarantine_fields
+    )
+
+    m_hard = _QUARANTINE_HARD_RE.search(quarantine_blob)
+    if m_hard:
+        return False, f"quarantined_source:{m_hard.group(0).lower()}"
+
+    # Check `deb_*` prefix on path / stem / source_id / slug
+    for k in ("image", "image_path", "manuscript_page_path", "path", "source_id", "slug"):
+        val = str(row.get(k, "") or "").replace("\\", "/")
+        if val and _DEB_PREFIX_RE.search(val):
+            return False, "quarantined_source:deb_prefix"
+
+    # Check openewld (quarantined unless BOTH composer & lyricist death <= 1950)
+    if _OPENEWLD_RE.search(quarantine_blob):
+        c_death = row.get("composer_death_year")
+        l_death = row.get("lyricist_death_year")
+        if not (
+            isinstance(c_death, (int, float))
+            and isinstance(l_death, (int, float))
+            and int(c_death) <= 1950
+            and int(l_death) <= 1950
+        ):
+            return False, "quarantined_source:openewld"
 
     licenses_found: List[str] = []
     for k in ("license", "manuscript_license", "digital_license"):
@@ -642,15 +1025,20 @@ def check_license_compliance(row: Dict[str, Any]) -> Tuple[bool, str]:
         if isinstance(v, str) and v.strip():
             licenses_found.append(v.strip())
 
-    # Also check constituent_strips for real_hw_stitched manifests
     strips = row.get("constituent_strips")
     if isinstance(strips, list):
         for st in strips:
             if isinstance(st, dict):
-                st_blob = f"{st.get('source_pool', '')} {st.get('source_page', '')} {st.get('archive', '')}".lower()
-                for bad in QUARANTINED_SUBSTRINGS:
-                    if bad in st_blob:
-                        return False, f"quarantined_strip:{bad}"
+                st_blob = (
+                    f"{st.get('source_pool', '')} {st.get('source_page', '')} {st.get('archive', '')}"
+                ).replace("\\", "/")
+                mh = _QUARANTINE_HARD_RE.search(st_blob)
+                if mh:
+                    return False, f"quarantined_strip:{mh.group(0).lower()}"
+                if _DEB_PREFIX_RE.search(st_blob):
+                    return False, "quarantined_strip:deb_prefix"
+                if _OPENEWLD_RE.search(st_blob):
+                    return False, "quarantined_strip:openewld"
                 sl = st.get("license")
                 if isinstance(sl, str) and sl.strip():
                     licenses_found.append(sl.strip())
@@ -664,7 +1052,165 @@ def check_license_compliance(row: Dict[str, Any]) -> Tuple[bool, str]:
         if not ALLOWED_LICENSE_RE.match(lic.strip()):
             return False, f"non_allowlisted_license:{lic}"
 
+    # 20c PD gate (§6.1 line 3)
+    # 1. Check XML/row rights/creator text for copyright markers
+    for rk in ("rights", "xml_rights", "xml_creator", "copyright"):
+        rv = row.get(rk)
+        if isinstance(rv, str) and rv.strip():
+            if COPYRIGHT_MARKER_RE.search(rv) and not NO_COPYRIGHT_EXEMPT_RE.search(rv):
+                return False, f"pd_20c_copyright_marker:{rk}"
+
+    # 2. If relying on PD/PDM (not CC0/CC-BY/MIT/Apache-2.0) and death_year > 1950 -> reject
+    all_modern_open = all(bool(MODERN_OPEN_LICENSE_RE.match(l.strip())) for l in licenses_found)
+    if not all_modern_open:
+        death_yr = _extract_death_year(row)
+        if death_yr is not None and death_yr > 1950:
+            is_trad = bool(
+                re.search(
+                    r"\b(?:traditional|folk|hymn)\b",
+                    f"{row.get('composer', '')} {row.get('style', '')} {row.get('title', '')}",
+                    re.IGNORECASE,
+                )
+            )
+            if not is_trad:
+                return False, f"pd_20c_death_after_1950:{death_yr}"
+
     return True, licenses_found[0]
+
+
+def check_eval_blocklist(
+    row: Dict[str, Any],
+    blocklist_re: re.Pattern[str] = _DEFAULT_EVAL_BLOCKLIST_RE,
+) -> Optional[str]:
+    """Return matched eval token if row leaks suite31_hw / NorthStar / gate20 / mozart-k458."""
+    fields = [
+        row.get(k)
+        for k in (
+            "image",
+            "image_path",
+            "source_id",
+            "work_id",
+            "archive_work_id",
+            "slug",
+            "title",
+            "matched_digital_score_path",
+            "work_source_path",
+            "source_score",
+        )
+    ]
+    strips = row.get("constituent_strips")
+    if isinstance(strips, list):
+        for st in strips:
+            if isinstance(st, dict):
+                fields.append(st.get("source_page"))
+                fields.append(st.get("strip_id"))
+    blob = " ".join(str(f) for f in fields if f)
+    if not blob:
+        return None
+    norm = "-" + re.sub(r"[^a-z0-9]+", "-", blob.lower()).strip("-") + "-"
+    m = blocklist_re.search(norm)
+    if m:
+        return m.group(0).strip("-")
+    return None
+
+
+def check_pre_engraved_consistency(row: Dict[str, Any], domain: str) -> Optional[str]:
+    """Enforce §2.1: 0 MuseScore/Verovio/OSMD mislabels in `pre_engraved` and generator vs source consistency."""
+    gen = str(row.get("generator") or "")
+    src = " ".join(
+        str(row.get(k) or "") for k in ("source", "source_id", "archive", "digital_corpus")
+    )
+    if domain == "pre_engraved":
+        if _LIVE_RENDERER_RE.search(gen):
+            return f"pre_engraved_live_generator:{gen}"
+        if _LIVE_RENDERER_RE.search(src):
+            return f"pre_engraved_live_source:{src[:60]}"
+    elif domain == "printed":
+        if _PRE_ENGRAVED_ENGRAVER_RE.search(gen):
+            return f"printed_pre_engraved_generator:{gen}"
+    return None
+
+
+def validate_v3_row_schema(row: Dict[str, Any]) -> List[str]:
+    """Validate the 14-field Canonical Row Schema (VARIANCE.md §6.2)."""
+    errs: List[str] = []
+    for f in V3_REQUIRED_FIELDS:
+        if f not in row:
+            errs.append(f"missing:{f}")
+    if errs:
+        return errs
+
+    if not isinstance(row["image"], str) or not row["image"].strip():
+        errs.append("invalid:image")
+    if not isinstance(row["bekerns"], list) or not all(isinstance(x, str) for x in row["bekerns"]):
+        errs.append("invalid:bekerns")
+    if not isinstance(row["layer_mask"], int) or isinstance(row["layer_mask"], bool) or row["layer_mask"] not in CANONICAL_LAYER_MASKS:
+        errs.append("invalid:layer_mask")
+    if row["domain"] not in CANONICAL_DOMAINS:
+        errs.append(f"invalid:domain={row['domain']}")
+    if not isinstance(row["license"], str) or not row["license"].strip():
+        errs.append("invalid:license")
+    if not isinstance(row["source_id"], str) or not row["source_id"].strip():
+        errs.append("invalid:source_id")
+
+    xr = row["xml_ref"]
+    if xr is not None:
+        if not isinstance(xr, dict):
+            errs.append("invalid:xml_ref")
+        else:
+            for k in ("sha256", "xml_entry", "page", "measures"):
+                if k not in xr:
+                    errs.append(f"invalid:xml_ref.{k}")
+            if "page" in xr and (
+                not isinstance(xr["page"], list)
+                or len(xr["page"]) != 2
+                or not all(isinstance(v, int) for v in xr["page"])
+            ):
+                errs.append("invalid:xml_ref.page")
+            if "measures" in xr and not isinstance(xr["measures"], list):
+                errs.append("invalid:xml_ref.measures")
+
+    gen = row["generator"]
+    if not isinstance(gen, str) or "@" not in gen or not gen.split("@", 1)[0].strip() or not gen.split("@", 1)[1].strip():
+        errs.append("invalid:generator")
+    if row["capture"] not in CANONICAL_CAPTURES:
+        errs.append(f"invalid:capture={row['capture']}")
+    if row["era"] not in CANONICAL_ERAS:
+        errs.append(f"invalid:era={row['era']}")
+    if not isinstance(row["style"], str) or not row["style"].strip():
+        errs.append("invalid:style")
+    if not isinstance(row["purpose"], str) or not row["purpose"].strip():
+        errs.append("invalid:purpose")
+    if not isinstance(row["tier"], str) or row["tier"] not in CANONICAL_TIERS:
+        errs.append(f"invalid:tier={row['tier']}")
+    if row["orientation"] not in CANONICAL_ORIENTATIONS:
+        errs.append(f"invalid:orientation={row['orientation']}")
+    return errs
+
+
+def compute_dhash64(img_path: str) -> Optional[str]:
+    """Compute 64-bit difference hash (16 hex chars) via Pillow."""
+    if Image is None or not img_path or not os.path.exists(img_path):
+        return None
+    try:
+        with Image.open(img_path) as im:
+            g = im.convert("L").resize((9, 8))
+            px = list(g.getdata())
+        bits = 0
+        for row_idx in range(8):
+            off = row_idx * 9
+            for col_idx in range(8):
+                bits = (bits << 1) | (1 if px[off + col_idx] > px[off + col_idx + 1] else 0)
+        return f"{bits:016x}"
+    except Exception:
+        return None
+
+
+def _hamming_hex64(a: str, b: str) -> int:
+    try:
+        return (int(a, 16) ^ int(b, 16)).bit_count()
+    except Exception:
+        return 64
 
 
 # ---------------------------------------------------------------------------
@@ -682,14 +1228,159 @@ def _dist_dict(counter: Counter, total: int) -> Dict[str, Dict[str, Any]]:
     }
 
 
+def _extract_group_keys(row: Dict[str, Any]) -> List[str]:
+    keys: List[str] = []
+    sha = row.get("canonical_xml_sha256")
+    if not sha and isinstance(row.get("xml_ref"), dict):
+        sha = row["xml_ref"].get("sha256")
+    if isinstance(sha, str) and sha.strip():
+        keys.append(f"xml:{sha.strip()}")
+    for k in ("work_id", "archive_work_id", "digital_work_id", "rism_id", "manuscript_id", "scribe_id"):
+        v = row.get(k)
+        if v is not None and str(v).strip():
+            keys.append(f"{k}:{str(v).strip()}")
+    return keys
+
+
+def _strip_key(st: Dict[str, Any]) -> str:
+    for k in ("strip_id", "id", "path", "image"):
+        v = st.get(k)
+        if isinstance(v, str) and v.strip():
+            return v.strip()
+    sp = str(st.get("source_page") or "").strip()
+    idx = st.get("strip_idx", st.get("sys_idx", ""))
+    if sp:
+        return f"{sp}#{idx}"
+    return ""
+
+
+def _spot_check_pixels(
+    rows: Sequence[Dict[str, Any]],
+    sample_n: int = 200,
+) -> Dict[str, Any]:
+    """Spot-check up to `sample_n` existing local images for corrupt/EXIF/RGBA/dims."""
+    result: Dict[str, Any] = {
+        "checked": 0,
+        "corrupt_count": 0,
+        "exif_unbaked_count": 0,
+        "rgba_uncomposited_count": 0,
+        "max_width_exceeded_count": 0,
+        "invalid_dims_count": 0,
+        "samples": [],
+    }
+    if Image is None or sample_n <= 0:
+        return result
+
+    existing: List[Tuple[int, str]] = []
+    for idx, r in enumerate(rows):
+        p = get_image_path(r)
+        if p and os.path.isfile(p):
+            existing.append((idx, p))
+
+    if not existing:
+        return result
+
+    if len(existing) > sample_n:
+        step = len(existing) / sample_n
+        picked = [existing[int(i * step)] for i in range(sample_n)]
+    else:
+        picked = existing
+
+    for row_idx, path in picked:
+        result["checked"] += 1
+        try:
+            with Image.open(path) as im:
+                mode = im.mode
+                w, h = im.size
+                exif_ori = None
+                try:
+                    exif = im.getexif()
+                    if exif:
+                        exif_ori = exif.get(274)
+                except Exception:
+                    exif_ori = None
+                has_alpha_info = (
+                    path.lower().endswith(".png")
+                    and (mode in {"RGBA", "LA", "PA"} or "transparency" in im.info)
+                )
+                im.load()
+            if w <= 0 or h <= 0:
+                result["invalid_dims_count"] += 1
+                if len(result["samples"]) < 10:
+                    result["samples"].append(f"row {row_idx}: invalid_dims {w}x{h}")
+            if w > MAX_WIDTH_PX:
+                result["max_width_exceeded_count"] += 1
+                if len(result["samples"]) < 10:
+                    result["samples"].append(f"row {row_idx}: width={w}>{MAX_WIDTH_PX}")
+            if exif_ori is not None and int(exif_ori) != 1:
+                result["exif_unbaked_count"] += 1
+                if len(result["samples"]) < 10:
+                    result["samples"].append(f"row {row_idx}: exif_orientation={exif_ori}")
+            if mode in {"RGBA", "LA", "PA"} or has_alpha_info:
+                result["rgba_uncomposited_count"] += 1
+                if len(result["samples"]) < 10:
+                    result["samples"].append(f"row {row_idx}: rgba_mode={mode}")
+        except Exception as exc:
+            result["corrupt_count"] += 1
+            if len(result["samples"]) < 10:
+                result["samples"].append(f"row {row_idx}: corrupt:{type(exc).__name__}")
+    return result
+
+
+def _spot_check_bekern_canon(
+    rows: Sequence[Dict[str, Any]],
+    sample_n: int = 500,
+) -> Dict[str, Any]:
+    """Sample up to `sample_n` rows with non-empty `bekerns` and verify `bekern_canon` idempotency."""
+    res: Dict[str, Any] = {
+        "checked_rows": 0,
+        "checked_systems": 0,
+        "non_idempotent_rows": 0,
+        "samples": [],
+    }
+    if _bekern_canon is None or sample_n <= 0:
+        return res
+
+    candidates: List[Tuple[int, List[str]]] = []
+    for idx, r in enumerate(rows):
+        bk = r.get("bekerns")
+        if isinstance(bk, list) and bk and any(isinstance(s, str) and s.strip() for s in bk):
+            candidates.append((idx, bk))
+
+    if not candidates:
+        return res
+
+    if len(candidates) > sample_n:
+        step = len(candidates) / sample_n
+        picked = [candidates[int(i * step)] for i in range(sample_n)]
+    else:
+        picked = candidates
+
+    for row_idx, bk in picked:
+        res["checked_rows"] += 1
+        row_bad = False
+        for sys_idx, s in enumerate(bk):
+            if not isinstance(s, str) or not s.strip():
+                continue
+            res["checked_systems"] += 1
+            canon = _bekern_canon.canonicalize_bekern_text(s)
+            if canon != s:
+                row_bad = True
+                if len(res["samples"]) < 10:
+                    res["samples"].append(f"row {row_idx} sys {sys_idx}: non_idempotent")
+                break
+        if row_bad:
+            res["non_idempotent_rows"] += 1
+    return res
+
+
 def build_gap_report(summary: Dict[str, Any]) -> List[Dict[str, Any]]:
-    """Produce prioritized, actionable variance gap items for the next harvest wave."""
+    """Produce prioritized, actionable variance gap items from P0 blockers & P1 warnings."""
     gaps: List[Dict[str, Any]] = []
-    total = summary["row_count"]
-    if total == 0:
+    if summary["row_count"] == 0:
         return [{"priority": "HIGH", "category": "empty", "message": "Manifest has 0 rows."}]
 
-    # 1. License / quarantine blockers
+    # Preserve legacy category names expected by downstream callers/tests
     lic = summary["license_compliance"]
     if lic["non_compliant_count"] > 0:
         gaps.append({
@@ -697,135 +1388,46 @@ def build_gap_report(summary: Dict[str, Any]) -> List[Dict[str, Any]]:
             "category": "license_allowlist",
             "message": (
                 f"{lic['non_compliant_count']} rows ({lic['non_compliant_share']*100:.1f}%) failed "
-                f"commercial allowlist / quarantine checks: {lic['violation_reasons']}. "
-                "Purge before merging into training."
+                f"commercial allowlist / quarantine checks: {lic['violation_reasons']}."
             ),
         })
 
-    # 2. Era gaps
-    era = summary["era_distribution"]
-    s_18 = era.get("<=18c", {}).get("share", 0.0)
-    s_19 = era.get("19c", {}).get("share", 0.0)
-    s_20 = era.get("20c_21c", {}).get("share", 0.0)
-    s_unk = era.get("unknown", {}).get("share", 0.0)
-    s_19_21 = round(s_19 + s_20, 4)
-    if s_19_21 < ERA_19_21_FLOOR:
-        gaps.append({
-            "priority": "HIGH",
-            "category": "era_19c_21c_floor",
-            "message": (
-                f"19c+20c_21c share is {s_19_21*100:.1f}% (19c={s_19*100:.1f}%, 20c_21c={s_20*100:.1f}%, "
-                f"unknown={s_unk*100:.1f}%), below the >=35% VARIANCE.md floor. "
-                "Prioritize 19c Romantic & 20c-21c PD/CC0/CC-BY harvests (Polona, e-manuscripta, ETMM, LOC, Stanford, modern CC0/CC-BY)."
-            ),
-        })
-    if s_20 < 0.15:
-        gaps.append({
-            "priority": "HIGH",
-            "category": "era_20c_21c_shortfall",
-            "message": (
-                f"20c_21c real-HW share is only {s_20*100:.1f}%. Target early-20c PD (death<=1950), "
-                "folk/band/choral notebooks, and 21c CC0/CC-BY handwritten manuscripts."
-            ),
-        })
-    if s_18 > ERA_18C_CEILING:
-        gaps.append({
-            "priority": "MEDIUM",
-            "category": "era_18c_overconcentration",
-            "message": f"<=18c share is {s_18*100:.1f}% (>65% ceiling). Down-weight 18c Baroque in next harvest wave.",
-        })
-
-    # 3. Composer & work concentration caps
     if summary["composer_cap_flagged"]:
         top_c = summary["top_composers"][0] if summary["top_composers"] else {}
         gaps.append({
-            "priority": "HIGH",
+            "priority": "CRITICAL",
             "category": "composer_cap",
             "message": (
                 f"Top composer '{top_c.get('name')}' accounts for {top_c.get('share', 0)*100:.1f}% "
-                f"(exceeds <=15% cap). Cap per-composer rows before promotion."
+                "(exceeds <=15% P0 cap)."
             ),
         })
     if summary["work_cap_flagged"]:
         top_w = summary["top_works"][0] if summary["top_works"] else {}
         gaps.append({
-            "priority": "HIGH",
+            "priority": "CRITICAL",
             "category": "work_cap",
             "message": (
                 f"Top work '{top_w.get('work_id')}' accounts for {top_w.get('share', 0)*100:.1f}% "
-                f"(exceeds <=5% cap). Subsample canvases per work before promotion."
+                "(exceeds <=5% P0 cap)."
             ),
         })
 
-    # 4. Instrumentation tier gaps
-    tiers = summary["instrumentation_tier_distribution"]
-    underrep_tiers = [t for t in ("T4", "T5", "T3") if tiers.get(t, {}).get("share", 0.0) < 0.10]
-    if underrep_tiers:
+    seen_codes = {"license_allowlist", "composer_cap_exceeded", "work_cap_exceeded"}
+    for b in summary.get("p0_blockers", []):
+        if b["code"] in seen_codes:
+            continue
+        gaps.append({
+            "priority": "CRITICAL",
+            "category": b["code"],
+            "message": f"[Axis {b['axis']} P0] {b['message']}",
+        })
+    for w in summary.get("p1_warnings", []):
         gaps.append({
             "priority": "MEDIUM",
-            "category": "instrumentation_tiers",
-            "message": (
-                f"Underrepresented priority tiers (<10% each): {', '.join(underrep_tiers)}. "
-                "Boost T4 (string quartets/SATB), T5 (vocal+piano/choral/orchestral), and T3 (piano) in GOLD/IIIF queries."
-            ),
+            "category": w["code"],
+            "message": f"[Axis {w['axis']} P1] {w['message']}",
         })
-
-    # 5. Style & purpose coverage
-    styles = summary["style_distribution"]
-    missing_styles = [
-        s for s in ("jazz_lead_sheet", "folk_hymnal_liturgical", "contemporary_20c_21c", "band_orchestral", "romantic")
-        if styles.get(s, {}).get("share", 0.0) < 0.05
-    ]
-    if missing_styles:
-        gaps.append({
-            "priority": "MEDIUM",
-            "category": "style_breadth",
-            "message": f"Missing/sparse styles (<5%): {', '.join(missing_styles)}.",
-        })
-
-    purposes = summary["purpose_distribution"]
-    missing_purposes = [
-        p for p in ("chamber_quartet", "vocal_pvg_choral", "solo_piano", "conductor_full_score", "lead_sheet", "pedagogical")
-        if purposes.get(p, {}).get("share", 0.0) < 0.05
-    ]
-    if missing_purposes:
-        gaps.append({
-            "priority": "MEDIUM",
-            "category": "purpose_breadth",
-            "message": f"Missing/sparse functional purposes (<5%): {', '.join(missing_purposes)}.",
-        })
-
-    # 6. Photo vs clean parity
-    photo_dist = summary["photo_or_clean_distribution"]
-    photo_share = photo_dist.get("photo", {}).get("share", 0.0)
-    if photo_share < PHOTO_TARGET_MIN:
-        gaps.append({
-            "priority": "HIGH",
-            "category": "photo_clean_parity",
-            "message": (
-                f"Offline phone-photo share is {photo_share*100:.1f}% (<60% target). "
-                "Pair clean archival scans with `photo-degrade.exe --cpu --suffix _photo` OR ensure "
-                "online phone-photo aug p>=0.60 (never do_archival double-degradation)."
-            ),
-        })
-
-    # 7. Orientation parity
-    ori = summary["orientation_distribution"]
-    land_share = ori.get("landscape", {}).get("share", 0.0)
-    unk_ori = ori.get("unknown", {}).get("share", 0.0)
-    if unk_ori > 0.25:
-        gaps.append({
-            "priority": "LOW",
-            "category": "orientation_metadata",
-            "message": f"{unk_ori*100:.1f}% of rows lack width/height/orientation metadata. Populate orientation in provenance.",
-        })
-    elif land_share < LANDSCAPE_TARGET_MIN or land_share > LANDSCAPE_TARGET_MAX:
-        gaps.append({
-            "priority": "LOW",
-            "category": "orientation_balance",
-            "message": f"Landscape share is {land_share*100:.1f}% (target ~30-38% landscape / 62-70% portrait).",
-        })
-
     return gaps
 
 
@@ -833,22 +1435,93 @@ def audit_rows(
     rows: Iterable[Dict[str, Any]],
     name: str = "manifest",
     read_image_dims: bool = False,
+    *,
+    p_on: float = 0.0,
+    min_distribution_rows: int = 20,
+    require_v3_schema: bool = False,
+    check_pixels: bool = True,
+    pixel_sample_n: int = 200,
+    canon_sample_n: int = 500,
+    eval_blocklist_re: Optional[re.Pattern[str]] = None,
+    variance_stats: Optional[Dict[str, float]] = None,
 ) -> Dict[str, Any]:
-    """Audit an iterable of manifest row dicts and return a structured report."""
-    total = 0
+    """Audit an iterable of manifest row dicts against VARIANCE.md v3 (Axes 1-6)."""
+    row_list = list(rows)
+    total = len(row_list)
+    bl_re = eval_blocklist_re or _DEFAULT_EVAL_BLOCKLIST_RE
+
     composer_counts: Counter = Counter()
     work_counts: Counter = Counter()
+    domain_counts: Counter = Counter()
     era_counts: Counter = Counter()
+    real_hw_era_counts: Counter = Counter()
+    synth_hw_era_counts: Counter = Counter()
     tier_counts: Counter = Counter()
     style_counts: Counter = Counter()
     purpose_counts: Counter = Counter()
     orientation_counts: Counter = Counter()
     photo_counts: Counter = Counter()
+    domain_photo_counts: Dict[str, Counter] = defaultdict(Counter)
     archive_counts: Counter = Counter()
+    dpi_bucket_counts: Counter = Counter()
+    notation_tail_counts: Counter = Counter()
+    provenance_present: Counter = Counter()
+
+    # Per-row P0 violation trackers
     license_ok = 0
     license_bad = 0
     violation_reasons: Counter = Counter()
-    provenance_present: Counter = Counter()
+    eval_leak_count = 0
+    eval_leak_samples: List[str] = []
+    pre_engraved_mislabel_count = 0
+    pre_engraved_samples: List[str] = []
+    invalid_dims_count = 0
+    max_width_exceeded_count = 0
+    staff_space_raw_fail_count = 0
+    staff_space_1024_fail_count = 0
+    double_deg_count = 0
+    do_archival_hw_count = 0
+    photo_missing_marker_count = 0
+    photo_not_jpg_count = 0
+    clean_false_marker_count = 0
+    neg_control_bad_bekerns_count = 0
+    neg_control_bad_mask_count = 0
+    harm_leak_count = 0
+    harm_leak_samples: List[str] = []
+    printed_bekern_pages = 0
+    printed_harm_pages = 0
+    l3_bad_mask_count = 0
+    l3_mask15_incomplete_count = 0
+    l3_schema_full_leak_count = 0
+    l3_oov_count = 0
+    l3_fsa_fail_count = 0
+    l3_tok_overflow_count = 0
+    l3_decorative_text_count = 0
+    alignment_fail_count = 0
+    pseudo_recursive_count = 0
+    pseudo_mtp_fail_count = 0
+    pseudo_logprob_fail_count = 0
+    v3_schema_fail_count = 0
+    v3_schema_samples: List[str] = []
+    jpeg_q_low_count = 0
+    jpeg_q_total = 0
+    bekern_pages_total = 0
+
+    # Cross-split & strip overlap trackers
+    group_splits: Dict[str, Set[str]] = defaultdict(set)
+    dhash_splits: Dict[str, Set[str]] = defaultdict(set)
+    dhash_by_split: Dict[str, Set[str]] = defaultdict(set)
+    strip_splits: Dict[str, Set[str]] = defaultdict(set)
+    strip_page_counts: Counter = Counter()
+
+    # Variance stats (can come from explicit dict or row-level summary metadata)
+    var_ratios: List[float] = []
+    within_std_ratios: List[float] = []
+    if variance_stats:
+        if "variance_ratio" in variance_stats and variance_stats["variance_ratio"] is not None:
+            var_ratios.append(float(variance_stats["variance_ratio"]))
+        if "within_page_std_ratio" in variance_stats and variance_stats["within_page_std_ratio"] is not None:
+            within_std_ratios.append(float(variance_stats["within_page_std_ratio"]))
 
     prov_fields = (
         "era_bucket",
@@ -861,16 +1534,24 @@ def audit_rows(
         "photo_or_clean",
     )
 
-    for row in rows:
-        total += 1
+    for idx, row in enumerate(row_list):
+        domain = infer_domain(row)
+        domain_counts[domain] += 1
+
         comp_key, comp_raw = extract_composer(row)
-        composer_counts[comp_key] += 1
+        if domain != "neg_control":
+            composer_counts[comp_key] += 1
 
         work_id = extract_work_id(row)
-        work_counts[work_id] += 1
+        if domain != "neg_control":
+            work_counts[work_id] += 1
 
         era = infer_era(row, comp_key, comp_raw)
         era_counts[era] += 1
+        if domain in REAL_HW_DOMAINS:
+            real_hw_era_counts[era] += 1
+        elif domain in SYNTH_HW_DOMAINS:
+            synth_hw_era_counts[era] += 1
 
         tier = infer_instrumentation_tier(row)
         tier_counts[tier] += 1
@@ -886,10 +1567,12 @@ def audit_rows(
 
         p_or_c = infer_photo_or_clean(row)
         photo_counts[p_or_c] += 1
+        domain_photo_counts[domain][p_or_c] += 1
 
         arch = str(row.get("archive") or row.get("archive_source") or row.get("source") or "unknown")
         archive_counts[arch] += 1
 
+        # Axis 6: License & quarantine & 20c-PD
         ok, reason = check_license_compliance(row)
         if ok:
             license_ok += 1
@@ -897,27 +1580,628 @@ def audit_rows(
             license_bad += 1
             violation_reasons[reason] += 1
 
+        # Axis 6: EvalBlocklist leakage
+        if domain != "neg_control":
+            eval_hit = check_eval_blocklist(row, bl_re)
+            if eval_hit:
+                eval_leak_count += 1
+                if len(eval_leak_samples) < 10:
+                    eval_leak_samples.append(f"row {idx}:{eval_hit}")
+
+        # Axis 6: v3 Canonical Row Schema
+        if require_v3_schema:
+            s_errs = validate_v3_row_schema(row)
+            if s_errs:
+                v3_schema_fail_count += 1
+                if len(v3_schema_samples) < 10:
+                    v3_schema_samples.append(f"row {idx}:{','.join(s_errs[:4])}")
+
+        # Axis 2: pre_engraved mislabel check
+        pe_err = check_pre_engraved_consistency(row, domain)
+        if pe_err:
+            pre_engraved_mislabel_count += 1
+            if len(pre_engraved_samples) < 10:
+                pre_engraved_samples.append(f"row {idx}:{pe_err}")
+
+        # Axis 2 & 4: Dims, max_width, staff_space, DPI, JPEG q
+        w = row.get("width")
+        h = row.get("height")
+        if w is not None or h is not None:
+            if not isinstance(w, (int, float)) or not isinstance(h, (int, float)) or w <= 0 or h <= 0:
+                invalid_dims_count += 1
+            elif w > MAX_WIDTH_PX:
+                max_width_exceeded_count += 1
+
+        sp_raw = row.get("min_staff_space_px", row.get("staff_space_px"))
+        if isinstance(sp_raw, (int, float)):
+            if sp_raw < MIN_STAFF_SPACE_RAW_PX:
+                staff_space_raw_fail_count += 1
+            if isinstance(w, (int, float)) and w > 1024 and row.get("sp_at_1024") is None:
+                sp_1024_est = float(sp_raw) * (1024.0 / float(w))
+                if sp_1024_est < MIN_STAFF_SPACE_1024_PX:
+                    staff_space_1024_fail_count += 1
+        sp_1024 = row.get("sp_at_1024", row.get("staff_space_at_1024", row.get("sp1024")))
+        if isinstance(sp_1024, (int, float)) and sp_1024 < MIN_STAFF_SPACE_1024_PX:
+            staff_space_1024_fail_count += 1
+
+        dpi = row.get("dpi")
+        if isinstance(dpi, (int, float)) and dpi > 0:
+            if dpi > 300:
+                dpi_bucket_counts[">300"] += 1
+            elif dpi >= 250:
+                dpi_bucket_counts["250-300"] += 1
+            elif dpi >= 190:
+                dpi_bucket_counts["190-240"] += 1
+            elif dpi >= 150:
+                dpi_bucket_counts["150-185"] += 1
+            elif dpi >= 115:
+                dpi_bucket_counts["115-145"] += 1
+            else:
+                dpi_bucket_counts["<115"] += 1
+
+        jq = row.get("jpeg_quality", row.get("jpeg_q"))
+        if isinstance(jq, (int, float)):
+            jpeg_q_total += 1
+            if jq < 65:
+                jpeg_q_low_count += 1
+
+        # Axis 4.2: Double-degradation & `*_photo.jpg` / `_PRE_DEGRADED_RE` consistency
+        img_path = get_image_path(row)
+        img_name = Path(img_path).name if img_path else ""
+        if row.get("double_degraded") or (img_name and _DOUBLE_DEG_NAME_RE.search(img_name)):
+            double_deg_count += 1
+        if row.get("do_archival") and (domain in REAL_HW_DOMAINS or domain in SYNTH_HW_DOMAINS):
+            do_archival_hw_count += 1
+
+        explicit_cap = None
+        for ck in ("capture", "photo_or_clean", "variation"):
+            cv = row.get(ck)
+            if isinstance(cv, str) and cv.strip():
+                low_c = cv.strip().lower()
+                if "photo" in low_c:
+                    explicit_cap = "photo"
+                    break
+                if "clean" in low_c or "scan" in low_c:
+                    explicit_cap = "clean"
+                    break
+
+        if img_name:
+            matches_pre_deg = bool(_PRE_DEGRADED_RE.search(img_name))
+            if explicit_cap == "photo":
+                if not matches_pre_deg:
+                    photo_missing_marker_count += 1
+                is_offline_photo = bool(
+                    row.get("offline_degraded")
+                    or "photo-degrade" in str(row.get("generator") or "").lower()
+                    or "photo_degrade" in str(row.get("generator") or "").lower()
+                )
+                if is_offline_photo and not PHOTO_JPG_SUFFIX_RE.search(img_name):
+                    photo_not_jpg_count += 1
+            elif explicit_cap == "clean":
+                if matches_pre_deg:
+                    clean_false_marker_count += 1
+
+        # Axis 1.4: neg_control row hygiene
+        bekerns = row.get("bekerns")
+        lmask = row.get("layer_mask")
+        if domain == "neg_control":
+            if bekerns is not None and bekerns != []:
+                neg_control_bad_bekerns_count += 1
+            if lmask is not None and lmask != 15:
+                neg_control_bad_mask_count += 1
+
+        # Axis 1.4: <harm> rate & regex leaks
+        harm_spans = extract_harm_spans(row)
+        for hs in harm_spans:
+            herr = validate_harm_span(hs)
+            if herr:
+                harm_leak_count += 1
+                if len(harm_leak_samples) < 10:
+                    harm_leak_samples.append(f"row {idx}:{herr}")
+
+        if domain == "printed":
+            has_bk_or_harm_meta = (
+                (isinstance(bekerns, list) and len(bekerns) > 0)
+                or "has_harm" in row
+                or isinstance(row.get("layer3_counts"), dict)
+            )
+            if has_bk_or_harm_meta:
+                printed_bekern_pages += 1
+                l3c = row.get("layer3_counts") if isinstance(row.get("layer3_counts"), dict) else {}
+                if harm_spans or row.get("has_harm") or int(l3c.get("harm", 0) or 0) > 0:
+                    printed_harm_pages += 1
+
+        # Axis 5.2: L3 non-poisoning
+        if lmask is not None:
+            if not isinstance(lmask, int) or isinstance(lmask, bool) or lmask not in CANONICAL_LAYER_MASKS:
+                l3_bad_mask_count += 1
+            elif lmask == 15 and domain != "neg_control":
+                if row.get("l3_all_6_rendered") is False:
+                    l3_mask15_incomplete_count += 1
+                elif isinstance(row.get("l3_tags_rendered_count"), int) and row["l3_tags_rendered_count"] < 6:
+                    l3_mask15_incomplete_count += 1
+
+        if isinstance(bekerns, list) and bekerns:
+            bekern_pages_total += 1
+            for s_idx, sys_txt in enumerate(bekerns):
+                if isinstance(sys_txt, str):
+                    if s_idx > 0 and "<schema:full>" in sys_txt:
+                        l3_schema_full_leak_count += 1
+            joined_bk = " ".join(s for s in bekerns if isinstance(s, str))
+            if len(joined_bk.split()) > MAX_TOKENS_PER_HEAD:
+                l3_tok_overflow_count += 1
+            # P1 notation tails
+            if "voice-2" in joined_bk:
+                notation_tail_counts["multi_voice"] += 1
+            if "xstaff-" in joined_bk:
+                notation_tail_counts["xstaff"] += 1
+            if "grace" in joined_bk or "cue" in joined_bk:
+                notation_tail_counts["grace_cue"] += 1
+            if "tup-open" in joined_bk:
+                notation_tail_counts["tuplet"] += 1
+            if "tremolo" in joined_bk:
+                notation_tail_counts["tremolo"] += 1
+            if "bar-repeat" in joined_bk or "volta-" in joined_bk:
+                notation_tail_counts["repeat"] += 1
+            if "mrep-" in joined_bk:
+                notation_tail_counts["mrep"] += 1
+            if "clef-p-2" in joined_bk or "nh-x" in joined_bk:
+                notation_tail_counts["percussion"] += 1
+            if "nh-slash" in joined_bk:
+                notation_tail_counts["slash"] += 1
+
+        if isinstance(row.get("n_music_ids"), int) and row["n_music_ids"] > MAX_TOKENS_PER_HEAD:
+            l3_tok_overflow_count += 1
+        if isinstance(row.get("n_text_bytes"), int) and row["n_text_bytes"] > MAX_TOKENS_PER_HEAD:
+            l3_tok_overflow_count += 1
+        if isinstance(row.get("oov_count"), int) and row["oov_count"] > 0:
+            l3_oov_count += 1
+        if row.get("fsa_valid") is False:
+            l3_fsa_fail_count += 1
+        if row.get("decorative_text_overlay") or (
+            isinstance(row.get("decorative_text_prob"), (int, float)) and row["decorative_text_prob"] > 0
+        ):
+            l3_decorative_text_count += 1
+
+        # Axis 5.2: Cross-modal alignment
+        if domain in {"real_hw_gold", "pre_engraved", "real_hw_stitched"}:
+            v_sys = row.get("visual_system_count", row.get("detected_systems"))
+            if isinstance(v_sys, int) and isinstance(bekerns, list) and v_sys != len(bekerns):
+                alignment_fail_count += 1
+            if row.get("is_blank_ink") and isinstance(bekerns, list) and len(bekerns) > 0:
+                alignment_fail_count += 1
+            if row.get("is_unsliced_multipage"):
+                alignment_fail_count += 1
+
+        # Axis 5.2: Pseudo-label drift guard
+        if domain == "real_hw_pseudo":
+            if row.get("recursive_pseudo") or str(row.get("source_domain") or "").lower() == "real_hw_pseudo":
+                pseudo_recursive_count += 1
+            mtp = row.get("min_mtp_acc", row.get("mtp_acc"))
+            if isinstance(mtp, (int, float)) and mtp < PSEUDO_MIN_MTP_ACC:
+                pseudo_mtp_fail_count += 1
+            lp = row.get("min_logprob", row.get("mean_logprob"))
+            if isinstance(lp, (int, float)) and lp < PSEUDO_MIN_LOGPROB:
+                pseudo_logprob_fail_count += 1
+
+        # Axis 5.1: Group-split & dHash cross-split dedup
+        split = str(row.get("split") or "").strip().lower()
+        if split:
+            for gk in _extract_group_keys(row):
+                group_splits[gk].add(split)
+            dh = row.get("dhash") or row.get("phash")
+            if isinstance(dh, str) and dh.strip():
+                dh_norm = dh.strip().lower()
+                dhash_splits[dh_norm].add(split)
+                dhash_by_split[split].add(dh_norm)
+
+        # Axis 5.2: Constituent strip overlap in stitched rows
+        strips = row.get("constituent_strips")
+        if isinstance(strips, list):
+            for st in strips:
+                if isinstance(st, dict):
+                    sk = _strip_key(st)
+                    if sk:
+                        strip_page_counts[sk] += 1
+                        if split:
+                            strip_splits[sk].add(split)
+
+        # Optional row-level variance stats
+        if isinstance(row.get("variance_ratio"), (int, float)):
+            var_ratios.append(float(row["variance_ratio"]))
+        if isinstance(row.get("within_page_std_ratio"), (int, float)):
+            within_std_ratios.append(float(row["within_page_std_ratio"]))
+
         for pf in prov_fields:
             if row.get(pf) not in (None, ""):
                 provenance_present[pf] += 1
 
+    # Spot checks: bekern_canon idempotency & pixel hygiene
+    canon_audit = _spot_check_bekern_canon(row_list, sample_n=canon_sample_n)
+    pixel_audit = _spot_check_pixels(row_list, sample_n=pixel_sample_n) if check_pixels else {
+        "checked": 0,
+        "corrupt_count": 0,
+        "exif_unbaked_count": 0,
+        "rgba_uncomposited_count": 0,
+        "max_width_exceeded_count": 0,
+        "invalid_dims_count": 0,
+        "samples": [],
+    }
+    max_width_exceeded_count += pixel_audit["max_width_exceeded_count"]
+    invalid_dims_count += pixel_audit["invalid_dims_count"]
+
+    # Cross-split leak counts
+    group_leak_keys = [k for k, sp in group_splits.items() if len(sp) > 1]
+    dhash_leak_keys = [k for k, sp in dhash_splits.items() if len(sp) > 1]
+    # Also check near-duplicate 64-bit hex dHashes (Hamming <= 4) across splits if small enough
+    if not dhash_leak_keys and len(dhash_by_split) >= 2:
+        split_names = sorted(dhash_by_split.keys())
+        # Band-indexed 4x16-bit pigeonhole lookup for fast O(N) Hamming <= 3 detection
+        band_index: Dict[Tuple[int, str], List[Tuple[str, str]]] = defaultdict(list)
+        for sp_name in split_names:
+            for h in dhash_by_split[sp_name]:
+                if len(h) == 16:
+                    for b in range(4):
+                        band = h[b * 4 : (b + 1) * 4]
+                        for other_sp, other_h in band_index.get((b, band), ()):
+                            if other_sp != sp_name and _hamming_hex64(h, other_h) <= 4:
+                                dhash_leak_keys.append(f"{h}~{other_h}")
+                                break
+                        band_index[(b, band)].append((sp_name, h))
+                        if len(dhash_leak_keys) >= 20:
+                            break
+                if len(dhash_leak_keys) >= 20:
+                    break
+
+    strip_overlap_keys = [k for k, sp in strip_splits.items() if len(sp) > 1]
+    strip_overused = [k for k, cnt in strip_page_counts.items() if cnt > MAX_STITCHED_PAGES_PER_STRIP]
+
+    # Concentration metrics (over non-neg_control rows, or total if all nc)
+    non_nc_total = total - domain_counts.get("neg_control", 0)
+    conc_denom = non_nc_total if non_nc_total > 0 else total
+
     known_composers = [(k, v) for k, v in composer_counts.most_common() if k != "unknown"]
     top_composers = [
-        {"name": k, "count": v, "share": _pct(v, total)}
+        {"name": k, "count": v, "share": _pct(v, conc_denom)}
         for k, v in known_composers[:10]
     ]
     top_composer_share = top_composers[0]["share"] if top_composers else 0.0
-    unknown_composer_share = _pct(composer_counts.get("unknown", 0), total)
+    unknown_composer_share = _pct(composer_counts.get("unknown", 0), conc_denom)
 
     top_works = [
-        {"work_id": k, "count": v, "share": _pct(v, total)}
+        {"work_id": k, "count": v, "share": _pct(v, conc_denom)}
         for k, v in work_counts.most_common(10)
     ]
     top_work_share = top_works[0]["share"] if top_works else 0.0
 
+    # Global & per-domain p_eff (§4.2)
+    def _calc_p_eff(c: Counter) -> Tuple[float, float, int]:
+        n_pc = c.get("photo", 0) + c.get("clean", 0)
+        if n_pc == 0:
+            return 0.0, 0.0, 0
+        p_off = c.get("photo", 0) / n_pc
+        p_eff = p_off + (1.0 - p_off) * p_on
+        return round(p_off, 4), round(p_eff, 4), n_pc
+
+    non_nc_photo_counts: Counter = Counter()
+    for dom, c in domain_photo_counts.items():
+        if dom != "neg_control":
+            non_nc_photo_counts += c
+    global_p_off, global_p_eff, global_pc_n = _calc_p_eff(non_nc_photo_counts)
+    per_domain_p_eff: Dict[str, Dict[str, Any]] = {}
+    for dom in sorted(domain_photo_counts.keys()):
+        d_off, d_eff, d_n = _calc_p_eff(domain_photo_counts[dom])
+        per_domain_p_eff[dom] = {"n": d_n, "p_off": d_off, "p_eff": d_eff}
+
+    # -----------------------------------------------------------------------
+    # Assemble ALL [P0] Hard Blockers & [P1] Warnings
+    # -----------------------------------------------------------------------
+    p0_blockers: List[Dict[str, Any]] = []
+    p1_warnings: List[Dict[str, Any]] = []
+
+    def add_p0(axis: int, code: str, message: str, details: Any = None) -> None:
+        entry: Dict[str, Any] = {"axis": axis, "code": code, "message": message}
+        if details is not None:
+            entry["details"] = details
+        p0_blockers.append(entry)
+
+    def add_p1(axis: int, code: str, message: str, details: Any = None) -> None:
+        entry: Dict[str, Any] = {"axis": axis, "code": code, "message": message}
+        if details is not None:
+            entry["details"] = details
+        p1_warnings.append(entry)
+
+    # --- AXIS 1 P0 ---
+    if total >= min_distribution_rows:
+        pseudo_share = domain_counts.get("real_hw_pseudo", 0) / total
+        if pseudo_share > PSEUDO_SHARE_CAP:
+            add_p0(1, "pseudo_share_cap", f"real_hw_pseudo share is {pseudo_share*100:.2f}% (> {PSEUDO_SHARE_CAP*100:.1f}% P0 cap).")
+
+        nc_count = domain_counts.get("neg_control", 0)
+        nc_share = nc_count / total
+        if nc_share > NEG_CONTROL_HARD_CAP:
+            add_p0(1, "neg_control_hard_cap", f"neg_control share is {nc_share*100:.2f}% (> {NEG_CONTROL_HARD_CAP*100:.1f}% hard cap).")
+        elif total >= 30 and len(domain_counts) > 1 and (nc_share < NEG_CONTROL_MIN or nc_share > NEG_CONTROL_MAX):
+            add_p0(
+                1,
+                "neg_control_band",
+                f"neg_control share is {nc_share*100:.2f}% (outside [{NEG_CONTROL_MIN*100:.1f}%, {NEG_CONTROL_MAX*100:.1f}%] P0 band).",
+            )
+
+    if neg_control_bad_bekerns_count > 0:
+        add_p0(1, "neg_control_nonempty_bekerns", f"{neg_control_bad_bekerns_count} neg_control rows have non-empty `bekerns`.")
+    if neg_control_bad_mask_count > 0:
+        add_p0(1, "neg_control_layer_mask", f"{neg_control_bad_mask_count} neg_control rows have `layer_mask != 15`.")
+    if harm_leak_count > 0:
+        add_p0(1, "harm_regex_leak", f"{harm_leak_count} `<harm>` spans failed §1.4 negative regexes.", harm_leak_samples)
+    if printed_bekern_pages >= min_distribution_rows:
+        harm_rate = printed_harm_pages / printed_bekern_pages
+        if harm_rate < HARM_RATE_MIN or harm_rate > HARM_RATE_MAX:
+            add_p0(
+                1,
+                "harm_page_rate",
+                f"Printed `<harm>` page rate is {harm_rate*100:.2f}% (outside [{HARM_RATE_MIN*100:.0f}%, {HARM_RATE_MAX*100:.0f}%] P0 band).",
+            )
+
+    # --- AXIS 2 P0 ---
+    if pre_engraved_mislabel_count > 0:
+        add_p0(
+            2,
+            "pre_engraved_mislabel",
+            f"{pre_engraved_mislabel_count} rows have `pre_engraved` / `printed` generator-vs-source mislabels.",
+            pre_engraved_samples,
+        )
+    if invalid_dims_count > 0:
+        add_p0(2, "invalid_dims", f"{invalid_dims_count} rows have invalid image dimensions (<= 0).")
+
+    # --- AXIS 3 P0 ---
+    n_real_hw = sum(real_hw_era_counts.values())
+    if n_real_hw >= min_distribution_rows:
+        unk_real = real_hw_era_counts.get("unknown", 0) / n_real_hw
+        if unk_real > ERA_UNKNOWN_CAP:
+            add_p0(3, "real_hw_era_unknown_cap", f"Real-HW `era=unknown` is {unk_real*100:.2f}% (> 5.0% P0 cap).")
+        known_real = n_real_hw - real_hw_era_counts.get("unknown", 0)
+        if known_real > 0:
+            s18 = real_hw_era_counts.get("<=18c", 0) / known_real
+            s19 = real_hw_era_counts.get("19c", 0) / known_real
+            s20 = real_hw_era_counts.get("20c_21c", 0) / known_real
+            if s18 > REAL_HW_ERA_18C_CAP:
+                add_p0(3, "real_hw_era_18c_cap", f"Real-HW `<=18c` is {s18*100:.2f}% (> 45.0% P0 cap).")
+            if s19 < REAL_HW_ERA_19C_FLOOR:
+                add_p0(3, "real_hw_era_19c_floor", f"Real-HW `19c` is {s19*100:.2f}% (< 20.0% P0 floor).")
+            if s20 < REAL_HW_ERA_20C_21C_FLOOR:
+                add_p0(3, "real_hw_era_20c_21c_floor", f"Real-HW `20c_21c` is {s20*100:.2f}% (< 35.0% P0 floor).")
+
+    n_synth_hw = sum(synth_hw_era_counts.values())
+    if n_synth_hw >= min_distribution_rows:
+        unk_synth = synth_hw_era_counts.get("unknown", 0) / n_synth_hw
+        if unk_synth > ERA_UNKNOWN_CAP:
+            add_p0(3, "synth_hw_era_unknown_cap", f"Synth-HW `era=unknown` is {unk_synth*100:.2f}% (> 5.0% P0 cap).")
+        known_synth = n_synth_hw - synth_hw_era_counts.get("unknown", 0)
+        if known_synth > 0:
+            s20_s = synth_hw_era_counts.get("20c_21c", 0) / known_synth
+            if s20_s < SYNTH_HW_ERA_20C_21C_MIN or s20_s > SYNTH_HW_ERA_20C_21C_MAX:
+                add_p0(
+                    3,
+                    "synth_hw_era_20c_21c_band",
+                    f"Synth-HW `20c_21c` is {s20_s*100:.2f}% (outside [50.0%, 65.0%] P0 band).",
+                )
+
+    # --- AXIS 4 P0 ---
+    if max_width_exceeded_count > 0:
+        add_p0(4, "max_width_exceeded", f"{max_width_exceeded_count} rows exceed `max_width <= {MAX_WIDTH_PX}` px.")
+    if staff_space_raw_fail_count > 0:
+        add_p0(4, "staff_space_raw_floor", f"{staff_space_raw_fail_count} rows have `min_staff_space_px < {MIN_STAFF_SPACE_RAW_PX}`.")
+    if staff_space_1024_fail_count > 0:
+        add_p0(4, "staff_space_1024_floor", f"{staff_space_1024_fail_count} rows have `sp@1024 < {MIN_STAFF_SPACE_1024_PX}`.")
+    if double_deg_count > 0:
+        add_p0(4, "double_degraded", f"{double_deg_count} double-degraded rows detected (must be 0).")
+    if do_archival_hw_count > 0:
+        add_p0(4, "do_archival_on_hw", f"{do_archival_hw_count} real/synth HW rows have `do_archival=True` (must be 0).")
+    if photo_missing_marker_count > 0:
+        add_p0(
+            4,
+            "photo_missing_pre_degraded_marker",
+            f"{photo_missing_marker_count} photo rows do not match `_PRE_DEGRADED_RE` (risk of online double-degradation).",
+        )
+    if photo_not_jpg_count > 0:
+        add_p0(
+            4,
+            "photo_naming_not_photo_jpg",
+            f"{photo_not_jpg_count} offline photo-degraded rows do not end in `*_photo.jpg`.",
+        )
+    if clean_false_marker_count > 0:
+        add_p0(
+            4,
+            "clean_false_pre_degraded_match",
+            f"{clean_false_marker_count} clean rows match `_PRE_DEGRADED_RE` (causes false online aug skip).",
+        )
+    if global_pc_n >= min_distribution_rows:
+        if global_p_eff < P_EFF_MIN or global_p_eff > P_EFF_MAX:
+            add_p0(
+                4,
+                "global_p_eff_band",
+                f"Global `p_eff`={global_p_eff:.4f} (p_off={global_p_off:.4f}, p_on={p_on:.2f}) outside [{P_EFF_MIN}, {P_EFF_MAX}].",
+            )
+    for dom in sorted(CLEAN_SOURCE_DOMAINS):
+        info = per_domain_p_eff.get(dom)
+        if info and info["n"] >= min_distribution_rows:
+            if info["p_eff"] < P_EFF_MIN or info["p_eff"] > P_EFF_MAX:
+                add_p0(
+                    4,
+                    f"domain_p_eff_band:{dom}",
+                    f"Domain `{dom}` `p_eff`={info['p_eff']:.4f} (n={info['n']}) outside [{P_EFF_MIN}, {P_EFF_MAX}].",
+                )
+
+    # --- AXIS 5 P0 ---
+    if var_ratios:
+        vr_min = min(var_ratios)
+        if vr_min < VARIANCE_RATIO_P0_FLOOR:
+            add_p0(5, "anti_collapse_variance_ratio", f"`variance_ratio`={vr_min:.4f} (< {VARIANCE_RATIO_P0_FLOOR} P0 floor).")
+        elif vr_min < VARIANCE_RATIO_P1_MIN or max(var_ratios) > VARIANCE_RATIO_P1_MAX:
+            add_p1(5, "anti_collapse_variance_ratio_band", f"`variance_ratio` outside [{VARIANCE_RATIO_P1_MIN}, {VARIANCE_RATIO_P1_MAX}] P1 target.")
+    if within_std_ratios:
+        ws_min = min(within_std_ratios)
+        if ws_min < WITHIN_PAGE_STD_P0_FLOOR:
+            add_p0(5, "anti_collapse_within_page_std", f"`within_page_std_ratio`={ws_min:.4f} (< {WITHIN_PAGE_STD_P0_FLOOR} P0 floor).")
+        elif ws_min < WITHIN_PAGE_STD_P1_FLOOR:
+            add_p1(5, "anti_collapse_within_page_std_band", f"`within_page_std_ratio`={ws_min:.4f} (< {WITHIN_PAGE_STD_P1_FLOOR} P1 target).")
+
+    if conc_denom >= min_distribution_rows:
+        if top_composer_share > COMPOSER_CAP:
+            add_p0(
+                5,
+                "composer_cap_exceeded",
+                f"Top composer '{top_composers[0]['name']}' share is {top_composer_share*100:.2f}% (> 15.0% P0 cap).",
+            )
+        if top_work_share > WORK_CAP:
+            add_p0(
+                5,
+                "work_cap_exceeded",
+                f"Top work '{top_works[0]['work_id']}' share is {top_work_share*100:.2f}% (> 5.0% P0 cap).",
+            )
+
+    if group_leak_keys:
+        add_p0(5, "group_split_leak", f"{len(group_leak_keys)} group keys leaked across train/val/eval splits.", group_leak_keys[:10])
+    if dhash_leak_keys:
+        add_p0(5, "dhash_cross_split_leak", f"{len(dhash_leak_keys)} perceptual dHash/pHash collisions across splits.", dhash_leak_keys[:10])
+    if strip_overlap_keys:
+        add_p0(5, "stitched_strip_cross_split_overlap", f"{len(strip_overlap_keys)} constituent strips overlap across splits.", strip_overlap_keys[:10])
+    if canon_audit["non_idempotent_rows"] > 0:
+        add_p0(
+            5,
+            "bekern_canon_non_idempotent",
+            f"{canon_audit['non_idempotent_rows']}/{canon_audit['checked_rows']} sampled rows failed `bekern_canon` idempotency.",
+            canon_audit["samples"],
+        )
+    if pixel_audit["corrupt_count"] > 0:
+        add_p0(5, "pixel_corrupt_image", f"{pixel_audit['corrupt_count']} corrupt/truncated images found in pixel spot-check.", pixel_audit["samples"])
+    if pixel_audit["exif_unbaked_count"] > 0:
+        add_p0(5, "pixel_unbaked_exif_orientation", f"{pixel_audit['exif_unbaked_count']} images have unbaked EXIF orientation != 1.", pixel_audit["samples"])
+    if pixel_audit["rgba_uncomposited_count"] > 0:
+        add_p0(5, "pixel_uncomposited_rgba", f"{pixel_audit['rgba_uncomposited_count']} uncomposited RGBA/alpha images found.", pixel_audit["samples"])
+    if alignment_fail_count > 0:
+        add_p0(5, "cross_modal_alignment_fail", f"{alignment_fail_count} rows failed cross-modal image<->GT alignment checks.")
+    if pseudo_recursive_count > 0:
+        add_p0(5, "pseudo_recursive_label", f"{pseudo_recursive_count} recursive pseudo-on-pseudo rows detected.")
+    if pseudo_mtp_fail_count > 0:
+        add_p0(5, "pseudo_mtp_acc_floor", f"{pseudo_mtp_fail_count} pseudo rows have `min_mtp_acc < {PSEUDO_MIN_MTP_ACC}`.")
+    if pseudo_logprob_fail_count > 0:
+        add_p0(5, "pseudo_logprob_floor", f"{pseudo_logprob_fail_count} pseudo rows have `min_logprob < {PSEUDO_MIN_LOGPROB}`.")
+    if l3_bad_mask_count > 0:
+        add_p0(5, "l3_invalid_layer_mask", f"{l3_bad_mask_count} rows have `layer_mask` outside {{0, 14, 15}}.")
+    if l3_mask15_incomplete_count > 0:
+        add_p0(5, "l3_mask15_incomplete", f"{l3_mask15_incomplete_count} rows have `layer_mask=15` without all 6 L3 tags rendered.")
+    if l3_schema_full_leak_count > 0:
+        add_p0(5, "l3_schema_full_not_s00_only", f"{l3_schema_full_leak_count} systems have `<schema:full>` outside `bekerns[0]`.")
+    if l3_oov_count > 0:
+        add_p0(5, "l3_oov_tokens", f"{l3_oov_count} rows have OOV tokens (`oov_count > 0`).")
+    if l3_fsa_fail_count > 0:
+        add_p0(5, "l3_fsa_invalid", f"{l3_fsa_fail_count} rows failed FSA grammar validation.")
+    if l3_tok_overflow_count > 0:
+        add_p0(5, "l3_token_budget_exceeded", f"{l3_tok_overflow_count} rows exceed `<= {MAX_TOKENS_PER_HEAD}` tokens/head.")
+    if l3_decorative_text_count > 0:
+        add_p0(5, "l3_decorative_text_overlay", f"{l3_decorative_text_count} rows have decorative text overlays enabled (must be 0.0).")
+
+    # --- AXIS 6 P0 ---
+    if license_bad > 0:
+        add_p0(
+            6,
+            "license_allowlist",
+            f"{license_bad} rows failed §6.1 commercial allowlist / quarantine / 20c-PD gate.",
+            dict(violation_reasons.most_common(20)),
+        )
+    if eval_leak_count > 0:
+        add_p0(6, "eval_leakage", f"{eval_leak_count} rows matched Global EvalBlocklist.", eval_leak_samples)
+    if require_v3_schema and v3_schema_fail_count > 0:
+        add_p0(
+            6,
+            "v3_schema_violation",
+            f"{v3_schema_fail_count} rows failed the 14-field Canonical Row Schema (§6.2).",
+            v3_schema_samples,
+        )
+
+    # -----------------------------------------------------------------------
+    # Assemble [P1] WARN Trackers (never Exit 2)
+    # -----------------------------------------------------------------------
+    if total >= min_distribution_rows:
+        # §1.1 Instrumentation Tier targets (T1 22-28%, T3 26-32%, T4 18-24%, T5 22-28%)
+        tier_targets = {
+            "T1": (0.22, 0.28),
+            "T3": (0.26, 0.32),
+            "T4": (0.18, 0.24),
+            "T5": (0.22, 0.28),
+        }
+        for tk, (lo, hi) in tier_targets.items():
+            sh = tier_counts.get(tk, 0) / total
+            if sh < lo or sh > hi:
+                add_p1(1, f"tier_quota:{tk}", f"Tier `{tk}` share is {sh*100:.1f}% (target {lo*100:.0f}-{hi*100:.0f}%).")
+
+        # §2.1 Live vs Pre-Engraved 65/35 split (among printed + pre_engraved)
+        n_pr_total = domain_counts.get("printed", 0) + domain_counts.get("pre_engraved", 0)
+        if n_pr_total >= min_distribution_rows:
+            live_sh = domain_counts.get("printed", 0) / n_pr_total
+            if live_sh < LIVE_PRINTED_TARGET_MIN or live_sh > LIVE_PRINTED_TARGET_MAX:
+                add_p1(
+                    2,
+                    "printed_engraver_split",
+                    f"Live printed share among printed+pre_engraved is {live_sh*100:.1f}% (target ~65/35).",
+                )
+
+        # §2.2 Landscape 30-38%
+        known_ori = total - orientation_counts.get("unknown", 0)
+        if known_ori >= min_distribution_rows:
+            land_sh = orientation_counts.get("landscape", 0) / known_ori
+            if land_sh < LANDSCAPE_TARGET_MIN or land_sh > LANDSCAPE_TARGET_MAX:
+                add_p1(
+                    2,
+                    "landscape_quota",
+                    f"Landscape share is {land_sh*100:.1f}% (target 30-38%).",
+                )
+
+        # §4.1 4 DPI buckets
+        n_dpi = sum(dpi_bucket_counts.values())
+        if n_dpi >= min_distribution_rows:
+            if dpi_bucket_counts.get(">300", 0) > 0:
+                add_p1(4, "dpi_over_300", f"{dpi_bucket_counts['>300']} rows have DPI > 300 (target 0% waste).")
+            if dpi_bucket_counts.get("115-145", 0) / n_dpi > 0.15:
+                add_p1(4, "dpi_115_145_cap", f"DPI 115-145 share is {dpi_bucket_counts['115-145']/n_dpi*100:.1f}% (> 15% target cap).")
+
+        # §4.1 JPEG quality tail
+        if jpeg_q_total >= min_distribution_rows and jpeg_q_low_count / jpeg_q_total > 0.03:
+            add_p1(4, "jpeg_q_low_tail", f"JPEG q<65 share is {jpeg_q_low_count/jpeg_q_total*100:.1f}% (> 3% target cap).")
+
+        # §1.2 Notation tails (when bekerns present)
+        if bekern_pages_total >= min_distribution_rows:
+            tail_floors = {
+                "multi_voice": 0.15,
+                "xstaff": 0.04,
+                "grace_cue": 0.08,
+                "tuplet": 0.06,
+                "tremolo": 0.04,
+                "repeat": 0.08,
+                "mrep": 0.03,
+                "percussion": 0.03,
+                "slash": 0.03,
+            }
+            for k, floor in tail_floors.items():
+                sh = notation_tail_counts.get(k, 0) / bekern_pages_total
+                if sh < floor:
+                    add_p1(1, f"notation_tail:{k}", f"Notation tail `{k}` is {sh*100:.1f}% (< {floor*100:.0f}% P1 target).")
+
+        # §5.1 Stitched strip reuse cap
+        if strip_overused:
+            add_p1(5, "stitched_strip_reuse_cap", f"{len(strip_overused)} unique strips used in > {MAX_STITCHED_PAGES_PER_STRIP} stitched pages.")
+
     summary: Dict[str, Any] = {
         "name": name,
+        "schema_version": "variance_v3",
         "row_count": total,
+        "p0_pass": len(p0_blockers) == 0,
+        "p0_blocker_count": len(p0_blockers),
+        "p0_blockers": p0_blockers,
+        "p1_warning_count": len(p1_warnings),
+        "p1_warnings": p1_warnings,
         "unique_works": len(work_counts),
         "unique_composers_known": len(known_composers),
         "unknown_composer_share": unknown_composer_share,
@@ -927,13 +2211,47 @@ def audit_rows(
         "top_work_share": top_work_share,
         "work_cap_flagged": top_work_share > WORK_CAP,
         "top_works": top_works,
+        "domain_distribution": _dist_dict(domain_counts, total),
         "era_distribution": _dist_dict(era_counts, total),
+        "real_hw_era_distribution": _dist_dict(real_hw_era_counts, n_real_hw),
+        "synth_hw_era_distribution": _dist_dict(synth_hw_era_counts, n_synth_hw),
         "instrumentation_tier_distribution": _dist_dict(tier_counts, total),
         "style_distribution": _dist_dict(style_counts, total),
         "purpose_distribution": _dist_dict(purpose_counts, total),
         "orientation_distribution": _dist_dict(orientation_counts, total),
         "photo_or_clean_distribution": _dist_dict(photo_counts, total),
+        "p_eff_summary": {
+            "p_on": p_on,
+            "global_p_off": global_p_off,
+            "global_p_eff": global_p_eff,
+            "per_domain": per_domain_p_eff,
+        },
+        "dpi_distribution": _dist_dict(dpi_bucket_counts, sum(dpi_bucket_counts.values())),
+        "notation_tail_distribution": _dist_dict(notation_tail_counts, bekern_pages_total),
         "archive_distribution": _dist_dict(archive_counts, total),
+        "harm_audit": {
+            "printed_bekern_pages": printed_bekern_pages,
+            "printed_harm_pages": printed_harm_pages,
+            "printed_harm_rate": _pct(printed_harm_pages, printed_bekern_pages),
+            "regex_leak_count": harm_leak_count,
+            "leak_samples": harm_leak_samples,
+        },
+        "bekern_canon_audit": canon_audit,
+        "pixel_hygiene_audit": pixel_audit,
+        "split_dedup_audit": {
+            "group_leak_count": len(group_leak_keys),
+            "dhash_leak_count": len(dhash_leak_keys),
+            "strip_overlap_count": len(strip_overlap_keys),
+        },
+        "eval_blocklist_audit": {
+            "leak_count": eval_leak_count,
+            "samples": eval_leak_samples,
+        },
+        "v3_schema_audit": {
+            "enforced": require_v3_schema,
+            "violation_count": v3_schema_fail_count,
+            "samples": v3_schema_samples,
+        },
         "license_compliance": {
             "compliant_count": license_ok,
             "non_compliant_count": license_bad,
@@ -961,13 +2279,14 @@ def load_jsonl(path: Path) -> List[Dict[str, Any]]:
 
 
 def render_markdown(report: Dict[str, Any]) -> str:
-    lines: List[str] = ["# HW & GOLD Variance Audit Report", ""]
+    lines: List[str] = ["# VARIANCE.md v3 — 6-Axis CI Audit Report", ""]
     sections = list(report["manifests"].values())
     if "combined" in report and report["combined"]:
         sections.append(report["combined"])
 
     for sec in sections:
-        lines.append(f"## {sec['name']} (`{sec['row_count']:,}` rows)")
+        verdict = "PASS" if sec.get("p0_pass", True) else f"FAIL ({sec.get('p0_blocker_count', 0)} P0 blockers)"
+        lines.append(f"## {sec['name']} (`{sec['row_count']:,}` rows) — **{verdict}**")
         lines.append(
             f"- **Works / Composers:** {sec['unique_works']:,} unique works | "
             f"{sec['unique_composers_known']:,} known composers "
@@ -976,64 +2295,85 @@ def render_markdown(report: Dict[str, Any]) -> str:
         tc = sec["top_composers"][0] if sec["top_composers"] else {"name": "none", "share": 0.0}
         tw = sec["top_works"][0] if sec["top_works"] else {"work_id": "none", "share": 0.0}
         lines.append(
-            f"- **Concentration Caps:** top composer `{tc['name']}` = {tc['share']*100:.1f}% "
-            f"({'FLAG >15%' if sec['composer_cap_flagged'] else 'OK <=15%'}) | "
+            f"- **Concentration Caps (P0):** top composer `{tc['name']}` = {tc['share']*100:.1f}% "
+            f"({'FAIL >15%' if sec['composer_cap_flagged'] else 'OK <=15%'}) | "
             f"top work `{tw['work_id']}` = {tw['share']*100:.1f}% "
-            f"({'FLAG >5%' if sec['work_cap_flagged'] else 'OK <=5%'})"
+            f"({'FAIL >5%' if sec['work_cap_flagged'] else 'OK <=5%'})"
         )
         era_str = ", ".join(
             f"{k}={sec['era_distribution'].get(k, {}).get('share', 0)*100:.1f}%"
             for k in ("<=18c", "19c", "20c_21c", "unknown")
         )
-        lines.append(f"- **Era:** {era_str}")
-        tier_str = ", ".join(
-            f"{k}={sec['instrumentation_tier_distribution'].get(k, {}).get('share', 0)*100:.1f}%"
-            for k in ("T4", "T5", "T3", "other_multistaff", "single_or_unknown")
+        lines.append(f"- **Era (All):** {era_str}")
+        pe = sec.get("p_eff_summary", {})
+        lines.append(
+            f"- **Photo / Clean (`p_eff`):** p_off={pe.get('global_p_off', 0)*100:.1f}%, "
+            f"p_on={pe.get('p_on', 0)*100:.1f}%, p_eff={pe.get('global_p_eff', 0)*100:.1f}%"
         )
-        lines.append(f"- **Instrumentation Tiers:** {tier_str}")
-        ori_str = ", ".join(
-            f"{k}={sec['orientation_distribution'].get(k, {}).get('share', 0)*100:.1f}%"
-            for k in ("portrait", "landscape", "square", "unknown")
-        )
-        lines.append(f"- **Orientation:** {ori_str}")
-        pc_str = ", ".join(
-            f"{k}={sec['photo_or_clean_distribution'].get(k, {}).get('share', 0)*100:.1f}%"
-            for k in ("photo", "clean", "unknown")
-        )
-        lines.append(f"- **Photo / Clean:** {pc_str}")
         lic = sec["license_compliance"]
         lines.append(
-            f"- **License Allowlist:** {'PASS' if lic['pass'] else 'FAIL'} "
+            f"- **License & Quarantine (P0):** {'PASS' if lic['pass'] else 'FAIL'} "
             f"({lic['compliant_count']:,} ok, {lic['non_compliant_count']:,} violations)"
         )
-        if sec["gap_report"]:
-            lines.append("- **Actionable Gaps:**")
-            for g in sec["gap_report"]:
-                lines.append(f"  - **[{g['priority']}] `{g['category']}`:** {g['message']}")
+        if sec.get("p0_blockers"):
+            lines.append("- **[P0] Hard Blockers (Exit 2):**")
+            for b in sec["p0_blockers"]:
+                lines.append(f"  - **[Axis {b['axis']}] `{b['code']}`:** {b['message']}")
+        if sec.get("p1_warnings"):
+            lines.append(f"- **[P1] Quota Warnings ({len(sec['p1_warnings'])}):**")
+            for w in sec["p1_warnings"][:15]:
+                lines.append(f"  - **[Axis {w['axis']}] `{w['code']}`:** {w['message']}")
         lines.append("")
     return "\n".join(lines)
 
 
 def main(argv: Optional[List[str]] = None) -> int:
-    ap = argparse.ArgumentParser(description="Audit GOLD & real-HW manifests against VARIANCE.md §7.")
+    ap = argparse.ArgumentParser(description="VARIANCE.md v3 6-Axis CI Auditor for OMR manifests.")
     ap.add_argument("manifests", nargs="+", help="One or more .jsonl manifest paths.")
     ap.add_argument("--out", type=str, default="", help="Write structured JSON report to this path.")
     ap.add_argument("--md-out", type=str, default="", help="Write markdown summary to this path.")
-    ap.add_argument(
-        "--read-image-dims",
-        action="store_true",
-        help="Read image headers via PIL when width/height are missing.",
-    )
-    ap.add_argument(
-        "--strict",
-        action="store_true",
-        help="Exit with code 2 if any license allowlist violation is detected.",
-    )
+    ap.add_argument("--read-image-dims", action="store_true", help="Read image headers via PIL when width/height are missing.")
+    ap.add_argument("--strict", action="store_true", help="Exit with code 2 if ANY [P0] blocker is detected.")
+    ap.add_argument("--require-v3-schema", action="store_true", help="Enforce 14-field Canonical Row Schema (§6.2) as a [P0] blocker.")
+    ap.add_argument("--p-on", type=float, default=0.0, help="Online phone-photo augmentation probability (default 0.0).")
+    ap.add_argument("--min-distribution-rows", type=int, default=20, help="Minimum rows required to evaluate corpus-ratio P0 gates (default 20).")
+    ap.add_argument("--no-check-pixels", action="store_true", help="Disable PIL pixel-hygiene spot check on local files.")
+    ap.add_argument("--pixel-sample-n", type=int, default=200, help="Max local images to spot-check for pixel hygiene.")
+    ap.add_argument("--canon-sample-n", type=int, default=500, help="Max rows to spot-check for bekern_canon idempotency.")
+    ap.add_argument("--variance-stats", type=str, default="", help="Optional JSON file with variance_ratio / within_page_std_ratio.")
+    ap.add_argument("--suite31-manifest", type=str, default="", help="Optional suite31_hw_manifest.json path for EvalBlocklist.")
+    ap.add_argument("--northstar-manifest", type=str, default="", help="Optional NorthStar manifest JSON path for EvalBlocklist.")
+    ap.add_argument("--gate20-manifest", type=str, default="", help="Optional gate20 exclusion JSON path for EvalBlocklist.")
     args = ap.parse_args(argv)
+
+    extra_eval_tokens = load_eval_blocklist_tokens(
+        suite31_path=Path(args.suite31_manifest) if args.suite31_manifest else None,
+        northstar_path=Path(args.northstar_manifest) if args.northstar_manifest else None,
+        gate20_path=Path(args.gate20_manifest) if args.gate20_manifest else None,
+    )
+    bl_re = _compile_eval_blocklist_re(extra_eval_tokens) if extra_eval_tokens else _DEFAULT_EVAL_BLOCKLIST_RE
+
+    var_stats: Optional[Dict[str, float]] = None
+    if args.variance_stats:
+        vp = Path(args.variance_stats)
+        if vp.is_file():
+            var_stats = json.loads(vp.read_text(encoding="utf-8"))
 
     manifest_reports: Dict[str, Any] = {}
     all_rows: List[Dict[str, Any]] = []
-    any_license_fail = False
+    any_p0_fail = False
+
+    audit_kwargs = dict(
+        read_image_dims=args.read_image_dims,
+        p_on=args.p_on,
+        min_distribution_rows=args.min_distribution_rows,
+        require_v3_schema=args.require_v3_schema,
+        check_pixels=not args.no_check_pixels,
+        pixel_sample_n=args.pixel_sample_n,
+        canon_sample_n=args.canon_sample_n,
+        eval_blocklist_re=bl_re,
+        variance_stats=var_stats,
+    )
 
     for mpath_str in args.manifests:
         p = Path(mpath_str)
@@ -1042,17 +2382,19 @@ def main(argv: Optional[List[str]] = None) -> int:
             return 1
         rows = load_jsonl(p)
         label = f"{p.parent.name}/{p.name}"
-        rep = audit_rows(rows, name=label, read_image_dims=args.read_image_dims)
+        rep = audit_rows(rows, name=label, **audit_kwargs)
         manifest_reports[str(p)] = rep
         all_rows.extend(rows)
-        if not rep["license_compliance"]["pass"]:
-            any_license_fail = True
+        if not rep["p0_pass"]:
+            any_p0_fail = True
 
     combined = (
-        audit_rows(all_rows, name="COMBINED_ALL_MANIFESTS", read_image_dims=args.read_image_dims)
+        audit_rows(all_rows, name="COMBINED_ALL_MANIFESTS", **audit_kwargs)
         if len(args.manifests) > 1
         else None
     )
+    if combined is not None and not combined["p0_pass"]:
+        any_p0_fail = True
 
     full_report = {
         "manifests": manifest_reports,
@@ -1072,7 +2414,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         md_p.parent.mkdir(parents=True, exist_ok=True)
         md_p.write_text(md, encoding="utf-8")
 
-    if args.strict and any_license_fail:
+    if args.strict and any_p0_fail:
         return 2
     return 0
 

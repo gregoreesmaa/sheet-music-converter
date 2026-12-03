@@ -1,18 +1,123 @@
 #!/usr/bin/env python3
-"""Unit tests for tmp-train/mvd/audit_hw_variance.py."""
+"""Comprehensive unit & CI-gate tests for VARIANCE.md v3 auditor (`audit_hw_variance.py`)."""
 
 from __future__ import annotations
 
 import json
+import time
 from pathlib import Path
+from typing import Any, Dict, List
 
 import pytest
+from PIL import Image
 
 import audit_hw_variance as ahv
 
 
+# ---------------------------------------------------------------------------
+# Helpers for building v3-compliant fixtures
+# ---------------------------------------------------------------------------
+
+def _make_v3_row(idx: int, **overrides: Any) -> Dict[str, Any]:
+    """Create a valid 14-field v3 row that passes all per-row P0 checks."""
+    is_photo = (idx % 10) < 6  # 60% photo -> inside [0.55, 0.68]
+    capture = "photo" if is_photo else "clean"
+    ext = "_photo.jpg" if is_photo else "_clean.png"
+    ori = "landscape" if (idx % 3 == 0) else "portrait"
+    w, h = (1800, 1200) if ori == "landscape" else (1200, 1800)
+    tiers = ("T1_solo", "T3_keyboard", "T4_quartet_satb", "T5_vocal_ensemble")
+    row: Dict[str, Any] = {
+        "image": f"D:/tmp/synth/item_{idx:05d}{ext}",
+        "bekerns": ["<schema:full> clef-G-2 key-0 time-4/4 quarter C 4 bar"],
+        "layer_mask": 15,
+        "domain": "printed",
+        "license": "CC0 1.0",
+        "source_id": f"src_{idx:05d}",
+        "xml_ref": {
+            "sha256": f"sha_{idx:05d}",
+            "xml_entry": f"score_{idx:05d}.musicxml",
+            "page": [1, 2],
+            "measures": [[1, 4]],
+        },
+        "generator": "verovio@4.3.1",
+        "capture": capture,
+        "era": "19c",
+        "style": "romantic",
+        "purpose": "solo_piano",
+        "tier": tiers[idx % 4],
+        "orientation": ori,
+        "composer": f"Composer{idx}",
+        "work_id": f"work_{idx:05d}",
+        "width": w,
+        "height": h,
+        "min_staff_space_px": 10.0,
+        "dpi": 200,
+        "split": "train",
+    }
+    row.update(overrides)
+    return row
+
+
+def _make_compliant_full_corpus(n: int = 100) -> List[Dict[str, Any]]:
+    """Build a 100-row multi-domain manifest that passes EVERY [P0] gate in VARIANCE.md v3."""
+    rows: List[Dict[str, Any]] = []
+    # 30 real_hw_gold: 10 <=18c (33.3%<=45%), 8 19c (26.7%>=20%), 12 20c_21c (40%>=35%)
+    for i in range(30):
+        era = "<=18c" if i < 10 else ("19c" if i < 18 else "20c_21c")
+        rows.append(_make_v3_row(
+            i,
+            domain="real_hw_gold",
+            generator="gold_harvest@2.5",
+            era=era,
+            xml_ref=None,
+        ))
+    # 30 hw_sim: 18 20c_21c (60% in [50%, 65%]), 12 19c
+    for i in range(30, 60):
+        era = "20c_21c" if (i - 30) < 18 else "19c"
+        rows.append(_make_v3_row(
+            i,
+            domain="hw_sim",
+            generator="hw-score-sim@0.9",
+            era=era,
+        ))
+    # 25 printed: 2 with valid <harm> (8% in [6%, 10%])
+    for i in range(60, 85):
+        bk = ["<schema:full> clef-G-2 key-0 time-4/4 quarter C 4 bar"]
+        if i in (60, 61):
+            bk = ["<schema:full> <harm> @0 Cmaj7 G7/B </harm> clef-G-2 key-0 time-4/4 quarter C 4 bar"]
+        rows.append(_make_v3_row(
+            i,
+            domain="printed",
+            generator="verovio@4.3.1",
+            bekerns=bk,
+        ))
+    # 12 pre_engraved
+    for i in range(85, 97):
+        rows.append(_make_v3_row(
+            i,
+            domain="pre_engraved",
+            generator="lilypond@2.24",
+            source="mutopia",
+        ))
+    # 3 neg_control (3.0% in [2.0%, 3.5%])
+    for i in range(97, 100):
+        rows.append(_make_v3_row(
+            i,
+            domain="neg_control",
+            generator="nc_harvest@1.0",
+            bekerns=[],
+            layer_mask=15,
+            xml_ref=None,
+            tier="neg_control",
+        ))
+    return rows
+
+
+# ---------------------------------------------------------------------------
+# Existing backward-compatibility tests
+# ---------------------------------------------------------------------------
+
 def test_composer_and_era_inference_heuristics():
-    # Garbage URI composer falls back to query_composer
     row_slub = {
         "composer": "http://id.loc.gov/vocabulary/relators/cre",
         "query_composer": "schubert",
@@ -23,7 +128,6 @@ def test_composer_and_era_inference_heuristics():
     assert ck == "schubert"
     assert ahv.infer_era(row_slub, ck, raw) == "19c"
 
-    # Explicit date range overrides / resolves lesser-known composers
     row_dates = {
         "composer": "Sammartini, Giovanni Battista (1700c-1775)",
         "license": "PD (pre-1900_ms)",
@@ -32,7 +136,6 @@ def test_composer_and_era_inference_heuristics():
     assert ck2 == "sammartini"
     assert ahv.infer_era(row_dates, ck2, raw2) == "<=18c"
 
-    # 20c composer via path extraction
     row_gold = {
         "composer": "",
         "matched_digital_score_path": r"D:\tmp\openscore-sq-repo\scores\Bartok,_Bela\Quartet_No.1\q1.mxl",
@@ -43,7 +146,6 @@ def test_composer_and_era_inference_heuristics():
     assert ck3 == "bartok"
     assert ahv.infer_era(row_gold, ck3, raw3) == "20c_21c"
 
-    # Explicit era_bucket wins
     row_explicit = {"composer": "Bach, J.S.", "era_bucket": "20c_21c"}
     assert ahv.infer_era(row_explicit, "bach", "Bach, J.S.") == "20c_21c"
 
@@ -67,37 +169,60 @@ def test_license_allowlist_and_quarantine():
     )[0] is True
     assert ahv.extract_composer({"composer": "Anonymus"})[0] == "unknown"
 
-    # Blocked / quarantined
-    ok, reason = ahv.check_license_compliance({"license": "CC-BY-NC-4.0"})
-    assert ok is False and "blocked_license" in reason
+    # Full 4-line quarantine (§6.1)
+    assert ahv.check_license_compliance({"license": "CC-BY-NC-4.0"})[0] is False
+    assert ahv.check_license_compliance({"license": "PDM 1.0", "archive": "BnF Gallica"})[0] is False
+    assert ahv.check_license_compliance({"license": "PDM 1.0", "image": r"D:\tmp\corpus10x-NC\cvc-muscima\p1.png"})[0] is False
+    assert ahv.check_license_compliance({"license": "PDM 1.0", "source": "openewld"})[0] is False
+    assert ahv.check_license_compliance({"license": "PDM 1.0", "image": r"D:\tmp\deb_0042.jpg"})[0] is False
+    assert ahv.check_license_compliance({"license": "CC0 1.0", "source": "DoReMi"})[0] is False
+    assert ahv.check_license_compliance({"license": "PDM 1.0", "image": r"D:\tmp\rism-pdm-hw-intl\p1.jpg"})[0] is False
+    assert ahv.check_license_compliance({"license": "CC0 1.0", "image": r"D:\tmp\hw-sim-train-v03-clean\stage2_strips\s1.png"})[0] is False
+    assert ahv.check_license_compliance({"title": "No license field"}) == (False, "missing_or_unknown_license")
 
-    ok, reason = ahv.check_license_compliance({"license": "PDM 1.0", "archive": "BnF Gallica"})
-    assert ok is False and "quarantined_source" in reason
+    # openewld exception: both composer & lyricist death <= 1950 allowed
+    assert ahv.check_license_compliance({
+        "license": "PDM 1.0",
+        "source": "openewld",
+        "composer_death_year": 1937,
+        "lyricist_death_year": 1945,
+    })[0] is True
+    # openewld with lyricist > 1950 rejected
+    assert ahv.check_license_compliance({
+        "license": "PDM 1.0",
+        "source": "openewld",
+        "composer_death_year": 1937,
+        "lyricist_death_year": 1983,
+    })[0] is False
 
-    ok, reason = ahv.check_license_compliance(
-        {"license": "PDM 1.0", "image": r"D:\tmp\corpus10x-NC\cvc-muscima\p1.png"}
-    )
-    assert ok is False and "quarantined_source" in reason
+    # 20c PD gate: PD/PDM with death > 1950 rejected, CC-BY 4.0 allowed
+    ok, reason = ahv.check_license_compliance({
+        "license": "PDM 1.0",
+        "composer": "Stravinsky, Igor (1882-1971)",
+    })
+    assert ok is False and "pd_20c_death_after_1950" in reason
+    assert ahv.check_license_compliance({
+        "license": "CC-BY 4.0",
+        "composer": "Contemporary, Alice (1980-2020)",
+    })[0] is True
 
-    ok, reason = ahv.check_license_compliance({"license": "PDM 1.0", "source": "openewld"})
-    assert ok is False and "quarantined_source" in reason
-
-    ok, reason = ahv.check_license_compliance({"title": "No license field"})
-    assert ok is False and reason == "missing_or_unknown_license"
+    # XML rights copyright marker rejected
+    ok, reason = ahv.check_license_compliance({
+        "license": "PDM 1.0",
+        "xml_rights": "© 1962 Universal Edition. All Rights Reserved.",
+    })
+    assert ok is False and "pd_20c_copyright_marker" in reason
 
     # Quarantined constituent strip inside stitched row
     ok, reason = ahv.check_license_compliance({
         "license": "PDM 1.0",
-        "constituent_strips": [
-            {"source_pool": "debussy-omr", "license": "PDM 1.0"},
-        ],
+        "constituent_strips": [{"source_pool": "debussy-omr", "license": "PDM 1.0"}],
     })
     assert ok is False and "quarantined_strip" in reason
 
 
 def test_tiers_orientation_photo_and_caps():
     rows = []
-    # 20 rows: 4 from same composer (20% > 15% cap) and 2 from same work (10% > 5% cap)
     for i in range(4):
         rows.append({
             "image": f"D:/tmp/p_{i}_clean.jpg",
@@ -137,6 +262,10 @@ def test_tiers_orientation_photo_and_caps():
     assert rep["instrumentation_tier_distribution"]["T3"]["count"] == 8
     assert rep["style_distribution"]["jazz_lead_sheet"]["count"] == 8
 
+    # Both composer & work caps are now P0 blockers in v3!
+    p0_codes = {b["code"] for b in rep["p0_blockers"]}
+    assert "composer_cap_exceeded" in p0_codes
+    assert "work_cap_exceeded" in p0_codes
     gap_cats = {g["category"] for g in rep["gap_report"]}
     assert "composer_cap" in gap_cats
     assert "work_cap" in gap_cats
@@ -188,3 +317,265 @@ def test_cli_end_to_end_and_strict_mode(tmp_path: Path):
     data2 = json.loads(out_json.read_text(encoding="utf-8"))
     assert data2["combined"]["row_count"] == 2
     assert data2["combined"]["license_compliance"]["non_compliant_count"] == 1
+
+
+# ---------------------------------------------------------------------------
+# VARIANCE.md v3 Full 6-Axis [P0] Gate Tests
+# ---------------------------------------------------------------------------
+
+def test_v3_compliant_full_corpus_passes_strict_and_schema(tmp_path: Path):
+    rows = _make_compliant_full_corpus(100)
+    mf = tmp_path / "v3_compliant.jsonl"
+    mf.write_text("\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8")
+
+    rc = ahv.main([str(mf), "--strict", "--require-v3-schema"])
+    assert rc == 0
+    rep = ahv.audit_rows(rows, require_v3_schema=True)
+    assert rep["p0_pass"] is True
+    assert rep["p0_blockers"] == []
+
+
+def test_axis1_pseudo_nc_and_harm_p0_gates():
+    # 1. real_hw_pseudo > 15%
+    rows = _make_compliant_full_corpus(100)
+    for i in range(16):
+        rows[i]["domain"] = "real_hw_pseudo"
+    rep = ahv.audit_rows(rows)
+    assert "pseudo_share_cap" in {b["code"] for b in rep["p0_blockers"]}
+
+    # 2. neg_control > 4% hard cap, non-empty bekerns, layer_mask != 15
+    rows_nc = _make_compliant_full_corpus(100)
+    for i in range(95, 100):  # 5% > 4%
+        rows_nc[i]["domain"] = "neg_control"
+        rows_nc[i]["bekerns"] = []
+        rows_nc[i]["layer_mask"] = 15
+    rows_nc[99]["bekerns"] = ["clef-G-2 quarter C 4 bar"]
+    rows_nc[98]["layer_mask"] = 14
+    rep_nc = ahv.audit_rows(rows_nc)
+    codes_nc = {b["code"] for b in rep_nc["p0_blockers"]}
+    assert "neg_control_hard_cap" in codes_nc
+    assert "neg_control_nonempty_bekerns" in codes_nc
+    assert "neg_control_layer_mask" in codes_nc
+
+    # 3. neg_control < 2.0% band
+    rows_nc_low = _make_compliant_full_corpus(100)
+    for r in rows_nc_low[97:]:
+        r["domain"] = "printed"
+        r["bekerns"] = ["<schema:full> clef-G-2 key-0 time-4/4 quarter C 4 bar"]
+    rep_nc_low = ahv.audit_rows(rows_nc_low)
+    assert "neg_control_band" in {b["code"] for b in rep_nc_low["p0_blockers"]}
+
+    # 4. <harm> regex leaks & printed <harm> rate out of [0.06, 0.10]
+    rows_harm = _make_compliant_full_corpus(100)
+    rows_harm[60]["bekerns"] = ["<schema:full> <harm> dominant-seventh CD7 </harm> clef-G-2 quarter C 4 bar"]
+    rows_harm[61]["bekerns"] = ["<schema:full> clef-G-2 quarter C 4 bar"]
+    rep_harm = ahv.audit_rows(rows_harm)
+    codes_h = {b["code"] for b in rep_harm["p0_blockers"]}
+    assert "harm_regex_leak" in codes_h
+    assert "harm_page_rate" in codes_h  # 1/25 = 4% < 6%
+
+
+def test_axis2_pre_engraved_mislabel_and_invalid_dims():
+    r1 = _make_v3_row(1, domain="pre_engraved", generator="musescore@4.3")
+    r2 = _make_v3_row(2, domain="printed", generator="lilypond@2.24")
+    r3 = _make_v3_row(3, width=0, height=1200)
+    rep = ahv.audit_rows([r1, r2, r3])
+    codes = {b["code"] for b in rep["p0_blockers"]}
+    assert "pre_engraved_mislabel" in codes
+    assert "invalid_dims" in codes
+
+
+def test_axis3_era_floors_and_caps_real_and_synth_hw():
+    # Real HW violations: <=18c > 45%, 19c < 20%, 20c_21c < 35%, unknown > 5%
+    real_bad = [_make_v3_row(i, domain="real_hw_gold", era="<=18c") for i in range(15)]
+    real_bad += [_make_v3_row(i, domain="real_hw_gold", era="19c") for i in range(15, 17)]
+    real_bad += [_make_v3_row(i, domain="real_hw_gold", era="20c_21c") for i in range(17, 20)]
+    real_bad += [_make_v3_row(i, domain="real_hw_gold", era="unknown", composer="Anon") for i in range(20, 23)]
+    rep_r = ahv.audit_rows(real_bad)
+    codes_r = {b["code"] for b in rep_r["p0_blockers"]}
+    assert "real_hw_era_18c_cap" in codes_r
+    assert "real_hw_era_19c_floor" in codes_r
+    assert "real_hw_era_20c_21c_floor" in codes_r
+    assert "real_hw_era_unknown_cap" in codes_r
+
+    # Synth HW violations: 20c_21c > 65% (too high) and < 50% (too low)
+    synth_hi = [_make_v3_row(i, domain="hw_sim", era="20c_21c") for i in range(20)]
+    assert "synth_hw_era_20c_21c_band" in {b["code"] for b in ahv.audit_rows(synth_hi)["p0_blockers"]}
+    synth_lo = [_make_v3_row(i, domain="hw_sim", era="19c") for i in range(20)]
+    assert "synth_hw_era_20c_21c_band" in {b["code"] for b in ahv.audit_rows(synth_lo)["p0_blockers"]}
+
+
+def test_axis4_resolution_capture_p_eff_and_double_deg():
+    bad_rows = [
+        _make_v3_row(1, width=2600),  # > 2480
+        _make_v3_row(2, min_staff_space_px=5.9),  # < 6.5 raw
+        _make_v3_row(3, sp_at_1024=4.1),  # < 4.5 sp@1024
+        _make_v3_row(4, double_degraded=True),
+        _make_v3_row(5, domain="real_hw_gold", do_archival=True),
+        _make_v3_row(6, capture="photo", image="D:/tmp/clean_name.jpg"),  # missing _PRE_DEGRADED_RE
+        _make_v3_row(7, capture="photo", offline_degraded=True, image="D:/tmp/x_photo.png"),  # not *_photo.jpg
+        _make_v3_row(8, capture="clean", image="D:/tmp/my_photo_scan.png"),  # false _PRE_DEGRADED_RE
+    ]
+    rep = ahv.audit_rows(bad_rows)
+    codes = {b["code"] for b in rep["p0_blockers"]}
+    assert "max_width_exceeded" in codes
+    assert "staff_space_raw_floor" in codes
+    assert "staff_space_1024_floor" in codes
+    assert "double_degraded" in codes
+    assert "do_archival_on_hw" in codes
+    assert "photo_missing_pre_degraded_marker" in codes
+    assert "photo_naming_not_photo_jpg" in codes
+    assert "clean_false_pre_degraded_match" in codes
+
+    # p_eff band check: clean-only fails with p_on=0, passes with p_on=0.62
+    clean_20 = [_make_v3_row(i, capture="clean", image=f"D:/tmp/c_{i:03d}_clean.png") for i in range(20)]
+    rep_zero = ahv.audit_rows(clean_20, p_on=0.0)
+    assert "global_p_eff_band" in {b["code"] for b in rep_zero["p0_blockers"]}
+    assert "domain_p_eff_band:printed" in {b["code"] for b in rep_zero["p0_blockers"]}
+    rep_on = ahv.audit_rows(clean_20, p_on=0.62)
+    assert "global_p_eff_band" not in {b["code"] for b in rep_on["p0_blockers"]}
+    assert "domain_p_eff_band:printed" not in {b["code"] for b in rep_on["p0_blockers"]}
+
+
+def test_axis5_hygiene_dedup_canon_strips_l3_and_anti_collapse():
+    rows = [
+        _make_v3_row(1, split="train", work_id="shared_w", dhash="0123456789abcdef"),
+        _make_v3_row(2, split="val", work_id="shared_w", dhash="0123456789abcdee"),  # Hamming 1!
+        # Non-idempotent bekern (stacc dot -> dot stacc)
+        _make_v3_row(3, bekerns=["<schema:full> clef-G-2 quarter C 4 stacc dot bar"]),
+        # Stitched strip overlap across splits
+        _make_v3_row(
+            4,
+            domain="real_hw_stitched",
+            split="train",
+            constituent_strips=[{"strip_id": "strip_99", "license": "PDM 1.0"}],
+        ),
+        _make_v3_row(
+            5,
+            domain="real_hw_stitched",
+            split="val",
+            constituent_strips=[{"strip_id": "strip_99", "license": "PDM 1.0"}],
+        ),
+        # L3 non-poisoning violations
+        _make_v3_row(6, layer_mask=7),
+        _make_v3_row(7, layer_mask=15, l3_tags_rendered_count=3),
+        _make_v3_row(8, bekerns=["<schema:full> clef-G-2 bar", "<schema:full> clef-G-2 bar"]),
+        _make_v3_row(9, oov_count=2, fsa_valid=False, n_music_ids=4001, decorative_text_prob=0.1),
+        # Cross-modal alignment & pseudo drift guard
+        _make_v3_row(10, domain="real_hw_gold", visual_system_count=3),
+        _make_v3_row(11, domain="real_hw_pseudo", recursive_pseudo=True, min_mtp_acc=0.88, min_logprob=-0.25),
+    ]
+    rep = ahv.audit_rows(
+        rows,
+        variance_stats={"variance_ratio": 0.25, "within_page_std_ratio": 0.50},
+    )
+    codes = {b["code"] for b in rep["p0_blockers"]}
+    assert "group_split_leak" in codes
+    assert "dhash_cross_split_leak" in codes
+    assert "bekern_canon_non_idempotent" in codes
+    assert "stitched_strip_cross_split_overlap" in codes
+    assert "l3_invalid_layer_mask" in codes
+    assert "l3_mask15_incomplete" in codes
+    assert "l3_schema_full_not_s00_only" in codes
+    assert "l3_oov_tokens" in codes
+    assert "l3_fsa_invalid" in codes
+    assert "l3_token_budget_exceeded" in codes
+    assert "l3_decorative_text_overlay" in codes
+    assert "cross_modal_alignment_fail" in codes
+    assert "pseudo_recursive_label" in codes
+    assert "pseudo_mtp_acc_floor" in codes
+    assert "pseudo_logprob_floor" in codes
+    assert "anti_collapse_variance_ratio" in codes
+    assert "anti_collapse_within_page_std" in codes
+
+
+def test_axis5_pixel_hygiene_corrupt_exif_and_rgba(tmp_path: Path):
+    # 1. Corrupt image
+    corrupt_p = tmp_path / "corrupt_clean.jpg"
+    corrupt_p.write_bytes(b"not a real jpeg")
+
+    # 2. Unbaked EXIF orientation = 6
+    exif_p = tmp_path / "exif_clean.jpg"
+    im_rgb = Image.new("RGB", (64, 64), (255, 255, 255))
+    exif = im_rgb.getexif()
+    exif[274] = 6
+    im_rgb.save(exif_p, format="JPEG", exif=exif)
+
+    # 3. Uncomposited RGBA PNG
+    rgba_p = tmp_path / "rgba_clean.png"
+    Image.new("RGBA", (64, 64), (255, 255, 255, 128)).save(rgba_p, format="PNG")
+
+    rows = [
+        _make_v3_row(1, capture="clean", image=str(corrupt_p)),
+        _make_v3_row(2, capture="clean", image=str(exif_p)),
+        _make_v3_row(3, capture="clean", image=str(rgba_p)),
+    ]
+    rep = ahv.audit_rows(rows, check_pixels=True)
+    codes = {b["code"] for b in rep["p0_blockers"]}
+    assert "pixel_corrupt_image" in codes
+    assert "pixel_unbaked_exif_orientation" in codes
+    assert "pixel_uncomposited_rgba" in codes
+
+
+def test_axis6_eval_blocklist_and_v3_schema_flag(tmp_path: Path):
+    # EvalBlocklist leak (mozart-k458)
+    r_leak = _make_v3_row(1, title="Mozart String Quartet K.458")
+    rep_leak = ahv.audit_rows([r_leak])
+    assert "eval_leakage" in {b["code"] for b in rep_leak["p0_blockers"]}
+
+    # Legacy row missing v3 fields: passes without --require-v3-schema, fails Exit 2 with --require-v3-schema
+    legacy_row = {
+        "image": "legacy_photo.jpg",
+        "composer": "Bartok, Bela (1881-1945)",
+        "license": "CC0 1.0",
+        "width": 1200,
+        "height": 1600,
+    }
+    mf = tmp_path / "legacy.jsonl"
+    mf.write_text(json.dumps(legacy_row) + "\n", encoding="utf-8")
+    assert ahv.main([str(mf), "--strict"]) == 0
+    assert ahv.main([str(mf), "--strict", "--require-v3-schema"]) == 2
+
+
+def test_p1_warn_trackers_do_not_trigger_exit_2(tmp_path: Path):
+    rows = _make_compliant_full_corpus(100)
+    # Skew landscape to 0% (P1 warn), set DPI > 300 (P1 warn), set variance_ratio=0.75 (P1 warn, >=0.35 P0 floor)
+    for r in rows:
+        r["orientation"] = "portrait"
+        r["width"], r["height"] = 1200, 1800
+        r["dpi"] = 350
+    rep = ahv.audit_rows(
+        rows,
+        require_v3_schema=True,
+        variance_stats={"variance_ratio": 0.75, "within_page_std_ratio": 0.75},
+    )
+    assert rep["p0_pass"] is True
+    p1_codes = {w["code"] for w in rep["p1_warnings"]}
+    assert "landscape_quota" in p1_codes
+    assert "dpi_over_300" in p1_codes
+    assert "anti_collapse_variance_ratio_band" in p1_codes
+    assert "anti_collapse_within_page_std_band" in p1_codes
+
+    mf = tmp_path / "p1_warn_only.jsonl"
+    mf.write_text("\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8")
+    assert ahv.main([str(mf), "--strict", "--require-v3-schema"]) == 0
+
+
+def test_performance_60k_rows_under_50s():
+    """Verify VARIANCE.md §6.3 CPU performance budget (< 50s on 60,000 rows)."""
+    base = _make_compliant_full_corpus(100)
+    rows_60k = []
+    for chunk in range(600):
+        for j, r in enumerate(base):
+            copy = dict(r)
+            idx = chunk * 100 + j
+            copy["source_id"] = f"s_{idx}"
+            copy["work_id"] = f"w_{idx}"
+            copy["composer"] = f"C_{idx % 50}"
+            rows_60k.append(copy)
+    t0 = time.perf_counter()
+    rep = ahv.audit_rows(rows_60k, require_v3_schema=True, check_pixels=False)
+    elapsed = time.perf_counter() - t0
+    assert rep["row_count"] == 60000
+    assert rep["p0_pass"] is True
+    assert elapsed < 50.0, f"60k-row audit took {elapsed:.2f}s (> 50s budget)"
