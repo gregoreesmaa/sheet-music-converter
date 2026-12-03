@@ -69,7 +69,7 @@ spec = {
         "--fullpage-manifest": "/content/data/iter21/uni_fullpage_iter21_colab.jsonl",
         "--rism-style-dir": "/content/data/rism_style_1500",
     },
-    "overrides": [],
+    "overrides": ["torch-compile=false"],
     "milestones": [2000, 4000, 6000],
     "git_commit": git_commit,
 }
