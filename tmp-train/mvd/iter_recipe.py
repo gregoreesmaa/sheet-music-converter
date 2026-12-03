@@ -408,11 +408,60 @@ def recipe_iter19() -> Recipe:
     )
 
 
+def recipe_iter20() -> Recipe:
+    """Iter 20: 100% pure bekern-full (747-vocab + pos_weight=32 text_mode_gate), tight 6k SFT cycle."""
+    base = recipe_iter19()
+    st2 = copy.deepcopy(base.stage("stage2"))
+    st2.name = "stage2"
+    st2.steps = 6000
+    st2.milestones = (2000, 4000, 6000)
+    st2.notes = (
+        "Iter 20 (6k tight SFT cycle): 100% pure bekern-full (747-vocab, --require-bekern-full-gt, "
+        "text_mode_gate_pos_weight=32.0, NFC-normalized Unicode, VARIANCE.md v3 Exit-0 manifest) + "
+        "--aug-curriculum-ramp + --max-image-repeats 4 + aniso-patch-merger (6144) + sys-y aux (0.25) + "
+        "struct-token-loss-weight 3.0 + no-KD + tok-dropout 0.12."
+    )
+    st2.flags.update(
+        {
+            "--bekern-full": True,
+            "--bekern-full-stage": 2,
+            "--require-bekern-full-gt": True,
+            "--aug-curriculum-ramp": True,
+            "--max-image-repeats": 4,
+            "--aniso-patch-merger": True,
+            "--max-mem-tokens": 6144,
+            "--use-sys-y-aux": True,
+            "--sys-y-loss-weight": 0.25,
+            "--stratified-preset": "v7_hw85_full",
+            "--tok-dropout": 0.12,
+            "--kd-prob": 0.0,
+            "--kd-hw-scale": 0.0,
+            "--steps": 6000,
+            "--wsd-decay-frac": 0.15,
+            "--eval-every": 2000,
+            "--best-min-step": 2000,
+        }
+    )
+
+    return Recipe(
+        tag="iter20",
+        preset="iter15_pro200m",
+        description=(
+            "Iter 20 pure bekern-full (747-vocab, text_mode_gate_pos_weight=32.0, VARIANCE.md v3 Exit-0): "
+            "tight 6k SFT cycle with --aug-curriculum-ramp, --max-image-repeats 4, --require-bekern-full-gt, "
+            "aniso-patch-merger (6144), sys-y aux (0.25), no-KD, tok-dropout 0.12."
+        ),
+        stages=[st2],
+        gates="iter16b",
+    )
+
+
 RECIPES = {
     "iter16a": recipe_iter16a,
     "iter16b": recipe_iter16b,
     "iter18": recipe_iter18,
     "iter19": recipe_iter19,
+    "iter20": recipe_iter20,
 }
 
 
