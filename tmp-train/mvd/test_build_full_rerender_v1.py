@@ -287,3 +287,247 @@ def test_procedural_harmonizer_produces_valid_harmonies() -> None:
     harms = [el for el in root.iter() if el.tag.split("}")[-1] == "harmony"]
     assert len(harms) == 1
     assert harms[0].find("root/root-step").text == "C"
+
+
+# ---------------------------------------------------------------------------
+# 6. [P0] MuseScore Font Preservation (`MScoreBC` & `<musicalTextFont>`)
+# ---------------------------------------------------------------------------
+
+def test_p0_musescore_font_preservation(tmp_path: pathlib.Path) -> None:
+    # [P0] figuredBassFontFace MUST NOT be overwritten (preserves MScoreBC)
+    assert "figuredBassFontFace" not in bfr.MUSESCORE_TEXT_FONT_KEYS
+
+    for m_font in bfr.MUSESCORE_ENGRAVING_FONTS:
+        style_p = tmp_path / f"style_{m_font.replace(' ', '_')}.mss"
+        bfr.write_musescore_style_mss(
+            style_p,
+            music_font=m_font,
+            text_font="Edwin",
+            page_size="a4",
+            margin_frac=0.12,
+            layout_profile="cutaway",
+            spacing_profile="tight",
+        )
+        txt = style_p.read_text(encoding="utf-8")
+        assert "<figuredBassFontFace>" not in txt
+        assert f"<musicalSymbolFont>{m_font}</musicalSymbolFont>" in txt
+        assert f"<musicalTextFont>{m_font} Text</musicalTextFont>" in txt
+        assert "<musicalTextFont>Edwin</musicalTextFont>" not in txt
+        assert "<hideEmptyStaves>1</hideEmptyStaves>" in txt
+        assert "<pageOddLeftMargin>" in txt
+        assert "<measureSpacing>1.05</measureSpacing>" in txt
+
+
+# ---------------------------------------------------------------------------
+# 7. [P0] Hard `max_width <= 2480` Clamp (Clean & Post-Degrade)
+# ---------------------------------------------------------------------------
+
+def test_p0_hard_max_width_clamp(tmp_path: pathlib.Path) -> None:
+    import random
+    from PIL import Image
+
+    # Oversized clean image -> clamped to 2480
+    big_im = Image.new("RGB", (2800, 3600), (255, 255, 255))
+    clean_p = tmp_path / "big_clean.jpg"
+    w, h, q, sf = bfr.save_clean_jpeg(big_im, clean_p, random.Random(1))
+    assert w == bfr.MAX_IMAGE_WIDTH
+    assert h == int(round(3600 * (2480 / 2800)))
+    assert 72 <= q <= 92
+    assert sf < 1.0
+
+    # Oversized post-degrade file on disk -> hard clamped to <= 2480
+    over_p = tmp_path / "post_deg_over.jpg"
+    Image.new("RGB", (2640, 3300), (240, 240, 235)).save(over_p, format="JPEG", quality=85)
+    w2, h2, sf2 = bfr.clamp_image_file_max_width(over_p, max_width=bfr.MAX_IMAGE_WIDTH)
+    assert w2 == bfr.MAX_IMAGE_WIDTH
+    assert h2 == int(round(3300 * (2480 / 2640)))
+    assert sf2 < 1.0
+    with Image.open(over_p) as checked:
+        assert checked.width == bfr.MAX_IMAGE_WIDTH
+
+    # Already-compliant image -> untouched
+    ok_p = tmp_path / "ok.jpg"
+    Image.new("RGB", (1800, 2400), (255, 255, 255)).save(ok_p, format="JPEG", quality=85)
+    w3, h3, sf3 = bfr.clamp_image_file_max_width(ok_p, max_width=bfr.MAX_IMAGE_WIDTH)
+    assert (w3, h3, sf3) == (1800, 2400, 1.0)
+
+
+# ---------------------------------------------------------------------------
+# 8. VARIANCE.md v3 §6.2: 14-Field Canonical Row Schema & Normalizers
+# ---------------------------------------------------------------------------
+
+def test_canonical_row_schema_14_fields() -> None:
+    assert len(bfr.CANONICAL_ROW_SCHEMA_FIELDS) == 14
+    valid_printed = {
+        "image": "D:/tmp/rerender_full/p01.jpg",
+        "bekerns": ["D:/tmp/rerender_full/p01_s00.txt"],
+        "layer_mask": 15,
+        "domain": "printed",
+        "license": "CC0-1.0",
+        "source_id": "openscore_lieder",
+        "xml_ref": {
+            "sha256": "abc123",
+            "xml_entry": "sidecars/xml/abc123.musicxml.gz",
+            "page": [1, 2],
+            "measures": [[1, 4]],
+        },
+        "generator": "verovio@6.4.1",
+        "capture": "photo",
+        "era": "19c",
+        "style": "romantic_art_song",
+        "purpose": "vocal_choral",
+        "tier": "T5_vocal_ensemble",
+        "orientation": "portrait",
+        "width": 1654,
+        "height": 2339,
+    }
+    assert bfr.validate_canonical_row_schema(valid_printed) is None
+
+    # Width > 2480 fails schema validation
+    bad_w = dict(valid_printed, width=2500)
+    assert bfr.validate_canonical_row_schema(bad_w) is not None
+
+    # Missing field fails
+    bad_missing = dict(valid_printed)
+    del bad_missing["orientation"]
+    assert "missing_field:orientation" in (bfr.validate_canonical_row_schema(bad_missing) or "")
+
+    # Valid neg_control
+    valid_nc = dict(
+        valid_printed,
+        bekerns=[],
+        domain="neg_control",
+        xml_ref=None,
+        generator="neg_control@1.0",
+        era="unknown",
+        style="neg_control",
+        purpose="neg_control",
+        tier="neg_control",
+    )
+    assert bfr.validate_canonical_row_schema(valid_nc) is None
+
+    # Normalizers
+    assert bfr.normalize_era("18c") == "<=18c"
+    assert bfr.normalize_era("21c") == "20c_21c"
+    assert bfr.normalize_era("", composer="J. S. Bach") == "<=18c"
+    assert bfr.normalize_era("", composer="Edward Elgar") == "20c_21c"
+    assert bfr.normalize_tier(1) == "T1_solo"
+    assert bfr.normalize_tier(2) == "T3_keyboard"
+    assert bfr.normalize_tier(4) == "T4_quartet_satb"
+    assert bfr.normalize_tier(6) == "T5_vocal_ensemble"
+
+
+# ---------------------------------------------------------------------------
+# 9. VARIANCE.md v3 §1.3: Transposed vs Concert-Pitch & Mid-Piece Doubling
+# ---------------------------------------------------------------------------
+
+def test_v3_transposition_concert_pitch_and_doubling() -> None:
+    # Bb Clarinet written D4 in key of D (+2 fifths) -> sounds C4 in key of C (0 fifths)
+    measures_xml = "".join(
+        f'<measure number="{i}">'
+        + (
+            "<attributes><divisions>1</divisions><key><fifths>2</fifths></key>"
+            "<time><beats>4</beats><beat-type>4</beat-type></time>"
+            "<clef><sign>G</sign><line>2</line></clef>"
+            "<transpose><diatonic>-1</diatonic><chromatic>-2</chromatic></transpose></attributes>"
+            if i == 1
+            else ""
+        )
+        + "<note><pitch><step>D</step><octave>4</octave></pitch><duration>4</duration><type>whole</type></note>"
+        + "</measure>"
+        for i in range(1, 9)
+    )
+    xml_bytes = (
+        '<?xml version="1.0" encoding="UTF-8"?>'
+        '<score-partwise version="3.1">'
+        '<part-list><score-part id="P1"><part-name>Clarinet in Bb</part-name></score-part></part-list>'
+        f'<part id="P1">{measures_xml}</part>'
+        "</score-partwise>"
+    ).encode("utf-8")
+
+    # Transposed mode preserves <transpose> and written D4
+    tr_out, tr_info = bfr.apply_transposition_and_doubling(xml_bytes, mode="transposed", seed=7, inject_doubling=False)
+    assert tr_info["transposition_mode"] == "transposed"
+    assert tr_info["parts_converted_to_concert"] == 0
+    tr_root = ET.fromstring(tr_out)
+    assert tr_root.find(".//transpose") is not None
+    assert tr_root.find(".//note/pitch/step").text == "D"
+
+    # Concert-pitch mode shifts D4 -> C4, key +2 -> 0, drops <transpose>, and injects doubling cue
+    cp_out, cp_info = bfr.apply_transposition_and_doubling(xml_bytes, mode="concert_pitch", seed=7, inject_doubling=True)
+    assert cp_info["transposition_mode"] == "concert_pitch"
+    assert cp_info["parts_converted_to_concert"] == 1
+    assert cp_info["doubling_injected"] is True
+    assert cp_info["doubling_text"] in bfr._DOUBLING_CUES
+    cp_root = ET.fromstring(cp_out)
+    assert cp_root.find(".//transpose") is None
+    assert cp_root.find(".//key/fifths").text == "0"
+    assert cp_root.find(".//note/pitch/step").text == "C"
+    words_texts = [el.text for el in cp_root.iter("words") if el.text]
+    assert cp_info["doubling_text"] in words_texts
+
+
+# ---------------------------------------------------------------------------
+# 10. VARIANCE.md v3 §1.4: Jazz Shorthand (Δ/ø/-7) & Continental H/B
+# ---------------------------------------------------------------------------
+
+def test_v3_jazz_shorthand_and_continental_hb_harmonies() -> None:
+    xml_bytes = b"""<?xml version="1.0" encoding="UTF-8"?>
+    <score-partwise version="3.1">
+      <part-list><score-part id="P1"><part-name>Piano</part-name></score-part></part-list>
+      <part id="P1">
+        <measure number="1">
+          <attributes><divisions>1</divisions></attributes>
+          <harmony><root><root-step>B</root-step></root><kind>half-diminished</kind></harmony>
+          <note><pitch><step>B</step><octave>4</octave></pitch><duration>2</duration><type>half</type></note>
+          <harmony><root><root-step>C</root-step></root><kind>major-seventh</kind></harmony>
+          <note><pitch><step>C</step><octave>5</octave></pitch><duration>1</duration><type>quarter</type></note>
+          <harmony><root><root-step>D</root-step></root><kind>minor-seventh</kind></harmony>
+          <note><pitch><step>D</step><octave>5</octave></pitch><duration>1</duration><type>quarter</type></note>
+        </measure>
+      </part>
+    </score-partwise>"""
+
+    styled, info = bfr.style_harmonies_v3(xml_bytes, seed=123, jazz_rate=1.0, continental_rate=1.0)
+    assert info["jazz_shorthand_applied"] is True
+    assert info["continental_hb_applied"] is True
+    assert info["harmonies_styled"] == 3
+
+    root = ET.fromstring(styled)
+    harms = list(root.iter("harmony"))
+    assert len(harms) == 3
+    # Canonical elements preserved; visual `text` attributes applied
+    assert harms[0].find("root/root-step").text == "B"
+    assert harms[0].find("root/root-step").attrib.get("text") == "H"
+    assert harms[0].find("kind").text == "half-diminished"
+    assert harms[0].find("kind").attrib.get("text") in ("ø7", "ø")
+    assert harms[1].find("kind").text == "major-seventh"
+    assert harms[1].find("kind").attrib.get("text") in ("Δ7", "Δ")
+    assert harms[2].find("kind").text == "minor-seventh"
+    assert harms[2].find("kind").attrib.get("text") == "-7"
+
+
+# ---------------------------------------------------------------------------
+# 11. VARIANCE.md v3 §2.2 & §2.1: Layout Geometry & Renderer Mix Weights
+# ---------------------------------------------------------------------------
+
+def test_v3_layout_geometry_and_renderer_weights() -> None:
+    import random
+
+    rng = random.Random(2026)
+    land_cnt = 0
+    profiles = set()
+    for i in range(1000):
+        g = bfr.sample_layout_geometry(rng, n_staves=(i % 6) + 1, landscape_rate=0.34)
+        assert 0.03 <= g["margin_frac"] <= 0.18
+        if g["page_size"] in bfr.LANDSCAPE_PAGE_SIZES:
+            land_cnt += 1
+        profiles.add(g["layout_profile"])
+    assert 0.30 <= land_cnt / 1000.0 <= 0.38
+    assert {"standard", "pocket", "large_print", "cutaway"}.issubset(profiles)
+
+    # Default 60/30/10 renderer mix
+    assert bfr.compute_renderer_targets(100, 0.60, 0.30, 0.10) == (60, 30, 10)
+    # Custom weights normalized cleanly
+    v, m, o = bfr.compute_renderer_targets(120, 0.50, 0.35, 0.15)
+    assert v + m + o == 120 and v == 60 and m == 42 and o == 18

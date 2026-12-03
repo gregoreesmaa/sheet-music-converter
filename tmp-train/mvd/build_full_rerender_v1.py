@@ -223,15 +223,21 @@ PAGE_SIZE_MM: Dict[str, Tuple[float, float, Optional[float]]] = {
     "a4": (210.0, 297.0, None),
     "a4_land": (297.0, 210.0, None),
     "a5": (148.0, 210.0, 1.45),
+    "a5_land": (210.0, 148.0, 1.45),
     "b4": (250.0, 353.0, 1.55),
+    "b4_land": (353.0, 250.0, 1.55),
     "folio": (240.0, 355.0, 1.55),
     "216x279": (216.0, 279.0, None),
+    "279x216": (279.0, 216.0, None),
 }
+PORTRAIT_PAGE_SIZES: Tuple[str, ...] = ("a4", "a5", "b4", "folio", "216x279")
+LANDSCAPE_PAGE_SIZES: Tuple[str, ...] = ("a4_land", "a5_land", "b4_land", "279x216")
 
-# All 60 MuseScore *FontFace keys (from score-render/src/main.rs)
+# MuseScore *FontFace keys (from score-render/src/main.rs).
+# [P0] `figuredBassFontFace` is intentionally EXCLUDED so MuseScore preserves `MScoreBC` for figured bass!
 MUSESCORE_TEXT_FONT_KEYS: Tuple[str, ...] = (
     "bendFontFace", "chordSymbolAFontFace", "chordSymbolBFontFace", "composerFontFace",
-    "defaultFontFace", "dynamicsFontFace", "expressionFontFace", "figuredBassFontFace",
+    "defaultFontFace", "dynamicsFontFace", "expressionFontFace",
     "fingeringFontFace", "footerFontFace", "frameFontFace", "glissandoFontFace",
     "hairpinFontFace", "headerFontFace", "instrumentChangeFontFace", "letRingFontFace",
     "lhGuitarFingeringFontFace", "longInstrumentFontFace", "lyricistFontFace",
@@ -246,6 +252,68 @@ MUSESCORE_TEXT_FONT_KEYS: Tuple[str, ...] = (
     "user3FontFace", "user4FontFace", "user5FontFace", "user6FontFace", "user7FontFace",
     "user8FontFace", "user9FontFace", "voltaFontFace",
 )
+
+# VARIANCE.md v3 §6.2: 14-Field Canonical Row Schema
+CANONICAL_ROW_SCHEMA_FIELDS: Tuple[str, ...] = (
+    "image",
+    "bekerns",
+    "layer_mask",
+    "domain",
+    "license",
+    "source_id",
+    "xml_ref",
+    "generator",
+    "capture",
+    "era",
+    "style",
+    "purpose",
+    "tier",
+    "orientation",
+)
+
+VALID_CANONICAL_DOMAINS: FrozenSet[str] = frozenset(
+    {
+        "printed",
+        "pre_engraved",
+        "hw_sim",
+        "real_hw_gold",
+        "real_hw_pseudo",
+        "real_hw_stitched",
+        "neg_control",
+    }
+)
+VALID_CANONICAL_ERAS: FrozenSet[str] = frozenset({"<=18c", "19c", "20c_21c", "unknown"})
+VALID_CANONICAL_CAPTURES: FrozenSet[str] = frozenset({"clean", "photo"})
+VALID_CANONICAL_ORIENTATIONS: FrozenSet[str] = frozenset({"portrait", "landscape"})
+
+
+def musescore_musical_text_font(music_font: str) -> str:
+    """Return the companion SMuFL text font name for a MuseScore engraving font (`{music_font} Text`)."""
+    mf = (music_font or "Leland").strip()
+    return mf if mf.endswith(" Text") else f"{mf} Text"
+
+
+def compute_renderer_targets(
+    total_printed: int,
+    verovio_weight: float = 0.60,
+    musescore_weight: float = 0.30,
+    osmd_weight: float = 0.10,
+) -> Tuple[int, int, int]:
+    """Allocate `total_printed` across (Verovio, MuseScore 4, OSMD) from configurable weights."""
+    total = max(0, int(total_printed))
+    wv = max(0.0, float(verovio_weight))
+    wm = max(0.0, float(musescore_weight))
+    wo = max(0.0, float(osmd_weight))
+    wsum = wv + wm + wo
+    if wsum <= 0.0:
+        wv, wm, wo, wsum = 0.60, 0.30, 0.10, 1.0
+    n_vrv = int(round(total * (wv / wsum)))
+    n_ms = int(round(total * (wm / wsum)))
+    n_osmd = max(0, total - n_vrv - n_ms)
+    # Adjust rounding drift if n_vrv + n_ms > total
+    if n_vrv + n_ms > total:
+        n_vrv = max(0, total - n_ms)
+    return n_vrv, n_ms, n_osmd
 
 LAYER3_TAG_TO_COUNT_KEY: Dict[str, str] = {
     "<sys_lyr>": "sys_lyr",
@@ -1014,9 +1082,530 @@ _HARMONY_TEMPLATES = (
     ("dominant", (0, 4, 7, 10)),
     ("major-seventh", (0, 4, 7, 11)),
     ("minor-seventh", (0, 3, 7, 10)),
+    ("half-diminished", (0, 3, 6, 10)),
     ("diminished", (0, 3, 6)),
+    ("augmented", (0, 4, 8)),
     ("suspended-fourth", (0, 5, 7)),
 )
+
+# VARIANCE.md v3 §1.4: Jazz chord shorthand visual text mapping (canonical <kind> preserved)
+_JAZZ_KIND_SHORTHAND: Dict[str, Tuple[str, ...]] = {
+    "major-seventh": ("Δ7", "Δ"),
+    "half-diminished": ("ø7", "ø"),
+    "minor-seventh": ("-7",),
+    "minor": ("-",),
+    "diminished-seventh": ("°7",),
+    "diminished": ("°",),
+    "augmented": ("+",),
+}
+
+# VARIANCE.md v3 §1.3: Transposition & mid-piece doubling helpers
+_DIATONIC_STEPS = ("C", "D", "E", "F", "G", "A", "B")
+_DIATONIC_TO_IDX = {s: i for i, s in enumerate(_DIATONIC_STEPS)}
+# Semitone offset (mod 12) -> fifths delta for standard transposing instruments
+_SEMITONE_TO_FIFTHS_DELTA: Dict[int, int] = {
+    0: 0,
+    1: -5,   # Db / C#
+    2: 2,    # D (+2 fifths)
+    3: -3,   # Eb (-3 fifths)
+    4: 4,    # E (+4 fifths)
+    5: -1,   # F (-1 fifth)
+    6: 6,    # F#
+    7: 1,    # G (+1 fifth)
+    8: -4,   # Ab (-4 fifths)
+    9: 3,    # A (+3 fifths)
+    10: -2,  # Bb (-2 fifths)
+    11: 5,   # B (+5 fifths)
+}
+_CONCERT_PITCH_HEADERS: Tuple[str, ...] = ("Concert Pitch", "Score in C", "Klingend")
+_DOUBLING_CUES: Tuple[str, ...] = (
+    "To Flute",
+    "Take Clarinet in Bb",
+    "Mut. in Cor Anglais",
+    "To Piccolo",
+    "To Bass Clarinet",
+    "Take Alto Sax in Eb",
+)
+
+
+def style_harmonies_v3(
+    xml_bytes: bytes,
+    seed: int,
+    jazz_rate: float = 0.20,
+    continental_rate: float = 0.10,
+) -> Tuple[bytes, Dict[str, Any]]:
+    """Apply VARIANCE.md v3 §1.4 jazz shorthand (`Δ`/`ø`/`-7`) & Continental `H`/`B` visual renders.
+
+    Preserves canonical `<root-step>`, `<root-alter>`, and `<kind>` element text so `assembly-serialize`
+    always emits canonical `bekern-full` `<harm>` targets while engravers render visual shorthand/H/B.
+    """
+    info: Dict[str, Any] = {
+        "jazz_shorthand_applied": False,
+        "continental_hb_applied": False,
+        "harmonies_styled": 0,
+    }
+    try:
+        root = ET.fromstring(xml_bytes)
+    except Exception:
+        return xml_bytes, info
+
+    harms = [el for el in root.iter() if el.tag.split("}")[-1] == "harmony"]
+    if not harms:
+        return xml_bytes, info
+
+    rng = random.Random(seed)
+    apply_jazz = rng.random() < max(0.0, min(1.0, float(jazz_rate)))
+    apply_cont = rng.random() < max(0.0, min(1.0, float(continental_rate)))
+    if not apply_jazz and not apply_cont:
+        return xml_bytes, info
+
+    styled_cnt = 0
+    for h_el in harms:
+        touched = False
+        if apply_jazz:
+            for ch in h_el:
+                if ch.tag.split("}")[-1] == "kind" and ch.text:
+                    k_txt = ch.text.strip().lower()
+                    opts = _JAZZ_KIND_SHORTHAND.get(k_txt)
+                    if opts:
+                        ch.attrib["text"] = rng.choice(opts)
+                        ch.attrib["use-symbols"] = "yes"
+                        info["jazz_shorthand_applied"] = True
+                        touched = True
+        if apply_cont:
+            for parent_tag, step_tag, alter_tag in (
+                ("root", "root-step", "root-alter"),
+                ("bass", "bass-step", "bass-alter"),
+            ):
+                for sub in h_el:
+                    if sub.tag.split("}")[-1] != parent_tag:
+                        continue
+                    step_el = None
+                    alter_val = 0
+                    for gch in sub:
+                        gtag = gch.tag.split("}")[-1]
+                        if gtag == step_tag:
+                            step_el = gch
+                        elif gtag == alter_tag and gch.text:
+                            try:
+                                alter_val = int(round(float(gch.text.strip())))
+                            except ValueError:
+                                alter_val = 0
+                    if step_el is not None and (step_el.text or "").strip().upper() == "B":
+                        if alter_val == 0:
+                            step_el.attrib["text"] = "H"
+                            info["continental_hb_applied"] = True
+                            touched = True
+                        elif alter_val == -1:
+                            step_el.attrib["text"] = "B"
+                            info["continental_hb_applied"] = True
+                            touched = True
+        if touched:
+            styled_cnt += 1
+
+    info["harmonies_styled"] = styled_cnt
+    if styled_cnt == 0:
+        return xml_bytes, info
+    return b'<?xml version="1.0" encoding="UTF-8"?>\n' + ET.tostring(root, encoding="utf-8"), info
+
+
+def _transpose_pitch_element(
+    pitch_el: ET.Element,
+    diatonic: int,
+    chromatic: int,
+    ns_prefix: str = "",
+) -> None:
+    """Shift a MusicXML `<pitch>` element by `(diatonic, chromatic)` sounding offset."""
+    step_el = pitch_el.find(f"{ns_prefix}step")
+    oct_el = pitch_el.find(f"{ns_prefix}octave")
+    if step_el is None or oct_el is None or not step_el.text or not oct_el.text:
+        return
+    step = step_el.text.strip().upper()
+    if step not in _DIATONIC_TO_IDX:
+        return
+    try:
+        octave = int(oct_el.text.strip())
+    except ValueError:
+        return
+    alter_el = pitch_el.find(f"{ns_prefix}alter")
+    alter = 0
+    if alter_el is not None and alter_el.text:
+        try:
+            alter = int(round(float(alter_el.text.strip())))
+        except ValueError:
+            alter = 0
+
+    old_midi = (octave + 1) * 12 + STEP_TO_SEMITONE[step] + alter
+    new_midi = max(12, min(115, old_midi + chromatic))
+
+    # Compute target diatonic step & octave
+    old_dia_abs = octave * 7 + _DIATONIC_TO_IDX[step]
+    new_dia_abs = old_dia_abs + diatonic
+    new_oct = new_dia_abs // 7
+    new_step = _DIATONIC_STEPS[new_dia_abs % 7]
+    nat_midi = (new_oct + 1) * 12 + STEP_TO_SEMITONE[new_step]
+    new_alter = new_midi - nat_midi
+
+    # Fall back to clean chromatic spelling if double-double accidental would result
+    if abs(new_alter) > 2:
+        new_step, new_alter = _PC_TO_STEP_ALTER[new_midi % 12]
+        new_oct = (new_midi - STEP_TO_SEMITONE[new_step] - new_alter) // 12 - 1
+
+    step_el.text = new_step
+    oct_el.text = str(new_oct)
+    if new_alter != 0:
+        if alter_el is None:
+            alter_el = ET.Element(f"{ns_prefix}alter")
+            # Insert <alter> right after <step> (MusicXML schema order: step, alter, octave)
+            children = list(pitch_el)
+            ins = children.index(step_el) + 1 if step_el in children else 1
+            pitch_el.insert(ins, alter_el)
+        alter_el.text = str(new_alter)
+    elif alter_el is not None:
+        pitch_el.remove(alter_el)
+
+
+def apply_transposition_and_doubling(
+    xml_bytes: bytes,
+    mode: str = "transposed",
+    seed: int = 0,
+    inject_doubling: bool = False,
+) -> Tuple[bytes, Dict[str, Any]]:
+    """Apply VARIANCE.md v3 §1.3 70/30 transposed vs concert-pitch toggle & mid-piece doubling cues."""
+    info: Dict[str, Any] = {
+        "transposition_mode": "concert_pitch" if mode == "concert_pitch" else "transposed",
+        "parts_converted_to_concert": 0,
+        "concert_header_added": None,
+        "doubling_injected": False,
+        "doubling_text": None,
+        "doubling_measure": None,
+    }
+    try:
+        root = ET.fromstring(xml_bytes)
+    except Exception:
+        return xml_bytes, info
+
+    parts = [el for el in root.iter() if el.tag.split("}")[-1] == "part"]
+    if not parts:
+        return xml_bytes, info
+
+    rng = random.Random(seed)
+    ns_prefix = ""
+    if parts[0].tag.startswith("{"):
+        ns_prefix = parts[0].tag.split("}", 1)[0] + "}"
+
+    modified = False
+
+    # 1. Concert-pitch conversion (convert non-octave transposing parts to sounding concert pitch)
+    if mode == "concert_pitch":
+        for part in parts:
+            cur_dia = 0
+            cur_chr = 0
+            cur_oct_chg = 0
+            part_converted = False
+            for meas in (ch for ch in part if ch.tag.split("}")[-1] == "measure"):
+                for el in list(meas):
+                    etag = el.tag.split("}")[-1]
+                    if etag == "attributes":
+                        tr = el.find(f"{ns_prefix}transpose")
+                        if tr is not None:
+                            d_el = tr.find(f"{ns_prefix}diatonic")
+                            c_el = tr.find(f"{ns_prefix}chromatic")
+                            o_el = tr.find(f"{ns_prefix}octave-change")
+                            dia = int(d_el.text.strip()) if (d_el is not None and d_el.text) else 0
+                            chm = int(c_el.text.strip()) if (c_el is not None and c_el.text) else 0
+                            octc = int(o_el.text.strip()) if (o_el is not None and o_el.text) else 0
+                            total_chr = chm + 12 * octc
+                            if total_chr % 12 != 0:
+                                cur_dia = dia
+                                cur_chr = chm
+                                cur_oct_chg = octc
+                                part_converted = True
+                                # Keep octave-only shift if instrument is octave-transposing, else drop <transpose>
+                                if octc != 0:
+                                    for sub in list(tr):
+                                        tr.remove(sub)
+                                    ET.SubElement(tr, f"{ns_prefix}diatonic").text = "0"
+                                    ET.SubElement(tr, f"{ns_prefix}chromatic").text = "0"
+                                    ET.SubElement(tr, f"{ns_prefix}octave-change").text = str(octc)
+                                else:
+                                    el.remove(tr)
+                            else:
+                                cur_dia, cur_chr, cur_oct_chg = 0, 0, 0
+                        # Shift <key><fifths> to match concert pitch
+                        if cur_chr % 12 != 0:
+                            key_el = el.find(f"{ns_prefix}key")
+                            if key_el is not None:
+                                fif_el = key_el.find(f"{ns_prefix}fifths")
+                                if fif_el is not None and fif_el.text:
+                                    try:
+                                        old_f = int(fif_el.text.strip())
+                                        delta_f = _SEMITONE_TO_FIFTHS_DELTA.get(cur_chr % 12, 0)
+                                        new_f = old_f + delta_f
+                                        while new_f > 7:
+                                            new_f -= 12
+                                        while new_f < -7:
+                                            new_f += 12
+                                        fif_el.text = str(new_f)
+                                    except ValueError:
+                                        pass
+                    elif etag == "note" and cur_chr % 12 != 0:
+                        pitch_el = el.find(f"{ns_prefix}pitch")
+                        if pitch_el is not None:
+                            _transpose_pitch_element(pitch_el, cur_dia, cur_chr, ns_prefix=ns_prefix)
+                            # Remove stale explicit accidental so engraver derives from new key/pitch
+                            acc_el = el.find(f"{ns_prefix}accidental")
+                            if acc_el is not None:
+                                el.remove(acc_el)
+            if part_converted:
+                info["parts_converted_to_concert"] += 1
+                modified = True
+
+        # Add concert-pitch header word on measure 1 (~60% of concert-pitch scores when converted)
+        if info["parts_converted_to_concert"] > 0 and rng.random() < 0.60:
+            first_measures = [ch for ch in parts[0] if ch.tag.split("}")[-1] == "measure"]
+            if first_measures:
+                hdr = rng.choice(_CONCERT_PITCH_HEADERS)
+                dir_el = ET.Element(f"{ns_prefix}direction", {"placement": "above"})
+                dt_el = ET.SubElement(dir_el, f"{ns_prefix}direction-type")
+                ET.SubElement(dt_el, f"{ns_prefix}words").text = hdr
+                ins = 0
+                for idx, ch in enumerate(list(first_measures[0])):
+                    if ch.tag.split("}")[-1] == "note":
+                        ins = idx
+                        break
+                first_measures[0].insert(ins, dir_el)
+                info["concert_header_added"] = hdr
+                modified = True
+
+    # 2. Mid-piece doubling cue injection (>= 2-3% target on eligible multi-measure parts)
+    if inject_doubling:
+        target_part = rng.choice(parts)
+        p_measures = [ch for ch in target_part if ch.tag.split("}")[-1] == "measure"]
+        if len(p_measures) >= 6:
+            m_idx = rng.randint(3, min(len(p_measures) - 2, 16))
+            meas = p_measures[m_idx]
+            cue = rng.choice(_DOUBLING_CUES)
+            dir_el = ET.Element(f"{ns_prefix}direction", {"placement": "above"})
+            dt_el = ET.SubElement(dir_el, f"{ns_prefix}direction-type")
+            ET.SubElement(dt_el, f"{ns_prefix}words").text = cue
+            ins = 0
+            for idx, ch in enumerate(list(meas)):
+                if ch.tag.split("}")[-1] == "note":
+                    ins = idx
+                    break
+            meas.insert(ins, dir_el)
+            info["doubling_injected"] = True
+            info["doubling_text"] = cue
+            info["doubling_measure"] = m_idx + 1
+            modified = True
+
+    if not modified:
+        return xml_bytes, info
+    return b'<?xml version="1.0" encoding="UTF-8"?>\n' + ET.tostring(root, encoding="utf-8"), info
+
+
+# ---------------------------------------------------------------------------
+# 4b. VARIANCE.md v3 §6.2 Canonical 14-Field Normalizers & Schema Validator
+# ---------------------------------------------------------------------------
+
+_ERA_18C_COMPOSERS: FrozenSet[str] = frozenset(
+    {
+        "bach", "handel", "haendel", "vivaldi", "telemann", "corelli", "scarlatti",
+        "pergolesi", "haydn", "mozart", "gluck", "boccherini", "purcell", "rameau",
+        "couperin", "albinoni", "tartini", "buxtehude", "pachelbel", "monteverdi",
+        "lully", "clementi", "palestrina", "byrd", "tallis", "dowland", "lasso",
+        "lassus", "schutz", "schuetz", "praetorius", "gabrieli", "playford",
+    }
+)
+_ERA_19C_COMPOSERS: FrozenSet[str] = frozenset(
+    {
+        "beethoven", "schubert", "schumann", "mendelssohn", "hensel", "chopin",
+        "liszt", "brahms", "wagner", "verdi", "berlioz", "rossini", "bellini",
+        "donizetti", "paganini", "weber", "bruckner", "dvorak", "tchaikovsky",
+        "mussorgsky", "rimsky-korsakov", "borodin", "grieg", "franck", "bizet",
+        "saint-saens", "faure", "offenbach", "strauss", "czerny", "hummel",
+        "smetana", "wolf", "puccini", "sullivan", "foster", "sousa", "kalinnikov",
+        "stanford", "chaminade", "viardot", "burgmuller", "heller", "kuhlau",
+    }
+)
+_ERA_20C_COMPOSERS: FrozenSet[str] = frozenset(
+    {
+        "mahler", "debussy", "ravel", "bartok", "rachmaninoff", "rachmaninov",
+        "scriabin", "elgar", "holst", "nielsen", "janacek", "joplin", "ives",
+        "satie", "reger", "busoni", "granados", "albeniz", "beach", "glazunov",
+    }
+)
+
+
+def normalize_era(raw_era: str = "", composer: str = "", source_id: str = "") -> str:
+    """Normalize era into VARIANCE.md v3 §6.2 canonical values: `<=18c|19c|20c_21c|unknown`."""
+    e = (raw_era or "").strip().lower()
+    if e in ("<=18c", "18c", "17c", "16c", "baroque", "classical"):
+        return "<=18c"
+    if e in ("19c", "romantic"):
+        return "19c"
+    if e in ("20c_21c", "20c", "21c", "20c-21c", "contemporary", "modern"):
+        return "20c_21c"
+    comp_norm = _norm_text(composer)
+    comp_tokens = set(re.findall(r"[a-z]+(?:-[a-z]+)?", comp_norm))
+    if comp_tokens & _ERA_18C_COMPOSERS:
+        return "<=18c"
+    if comp_tokens & _ERA_20C_COMPOSERS:
+        return "20c_21c"
+    if comp_tokens & _ERA_19C_COMPOSERS:
+        return "19c"
+    sid = (source_id or "").strip().lower()
+    if sid == "dcml_bach_chorales":
+        return "<=18c"
+    if sid in ("openscore_lieder", "openscore_string_quartets", "malerlab_ossq_omr"):
+        return "19c"
+    return "unknown"
+
+
+def normalize_tier(n_staves: int, raw_tier: str = "") -> str:
+    """Normalize instrumentation tier into §1.1 canonical values (`T1_solo|T3_keyboard|T4_quartet_satb|T5_vocal_ensemble`)."""
+    t = (raw_tier or "").strip().lower()
+    if t in ("t1_solo", "1_staff_solo"):
+        return "T1_solo"
+    if t in ("t3_keyboard", "2_staff_keyboard"):
+        return "T3_keyboard"
+    if t in ("t4_quartet_satb", "4_staff_sq_satb"):
+        return "T4_quartet_satb"
+    if t in ("t5_vocal_ensemble", "3_staff_pvg_lieder", "5plus_staff_ensemble_orch"):
+        return "T5_vocal_ensemble"
+    if n_staves <= 1:
+        return "T1_solo"
+    if n_staves == 2:
+        return "T3_keyboard"
+    if n_staves == 4:
+        return "T4_quartet_satb"
+    return "T5_vocal_ensemble"
+
+
+def normalize_style(raw_style: str = "", source_id: str = "", era: str = "unknown") -> str:
+    """Normalize musical style/genre into §1.1 canonical labels."""
+    s = (raw_style or "").strip().lower()
+    if s in ("baroque_classical", "baroque_early_classical"):
+        return "baroque_classical"
+    if s in ("romantic_art_song", "classical_romantic"):
+        return "romantic_art_song"
+    if s in ("folk_pop_hymnal", "folk_traditional_hymnal"):
+        return "folk_pop_hymnal"
+    if s in ("jazz_swing", "jazz_ragtime_lead_sheet"):
+        return "jazz_swing"
+    if s in ("contemporary_band", "20c_21c_contemporary"):
+        return "contemporary_band"
+    sid = (source_id or "").strip().lower()
+    if sid == "dcml_bach_chorales":
+        return "baroque_classical"
+    if sid == "openscore_lieder":
+        return "romantic_art_song"
+    if era == "<=18c":
+        return "baroque_classical"
+    if era == "20c_21c":
+        return "contemporary_band"
+    return "romantic_art_song"
+
+
+def normalize_purpose(
+    raw_purpose: str = "",
+    source_id: str = "",
+    n_staves: int = 2,
+    has_lyrics: bool = False,
+    has_harmony: bool = False,
+) -> str:
+    """Normalize functional purpose into §1.1 canonical labels."""
+    p = (raw_purpose or "").strip().lower()
+    mapping = {
+        "solo_keyboard": "solo_keyboard",
+        "performance_part": "performance_part",
+        "instrumental_part": "performance_part",
+        "chamber_quartet": "chamber_quartet",
+        "chamber_ensemble": "chamber_quartet",
+        "vocal_choral": "vocal_choral",
+        "pvg_lieder": "vocal_choral",
+        "choral_vocal_hymnal": "vocal_choral",
+        "conductor_ensemble": "conductor_ensemble",
+        "conductor_full_score": "conductor_ensemble",
+        "lead_sheet": "lead_sheet",
+        "pedagogical_draft": "pedagogical_draft",
+    }
+    if p in mapping:
+        return mapping[p]
+    sid = (source_id or "").strip().lower()
+    if sid == "openscore_lieder":
+        return "vocal_choral"
+    if sid in ("openscore_string_quartets", "malerlab_ossq_omr"):
+        return "chamber_quartet"
+    if sid == "dcml_bach_chorales":
+        return "vocal_choral"
+    if n_staves >= 5:
+        return "conductor_ensemble"
+    if n_staves == 4:
+        return "vocal_choral" if has_lyrics else "chamber_quartet"
+    if n_staves == 1:
+        return "lead_sheet" if has_harmony else "performance_part"
+    if has_lyrics:
+        return "vocal_choral"
+    return "solo_keyboard"
+
+
+def normalize_license(raw_lic: str = "", source_id: str = "") -> str:
+    """Return canonical commercial-allowlist license string."""
+    lic = (raw_lic or "").strip()
+    if lic:
+        low = lic.lower()
+        if "cc0" in low:
+            return "CC0-1.0"
+        if "pdm" in low or "public domain" in low:
+            return "PDM-1.0"
+        if "cc-by" in low or "cc by" in low:
+            return "CC-BY-4.0"
+        if low == "mit":
+            return "MIT"
+        if "apache" in low:
+            return "Apache-2.0"
+    spec = PHASE1_ALLOWLIST.get((source_id or "").strip().lower())
+    if spec:
+        return str(spec["license"])
+    return "CC0-1.0"
+
+
+def validate_canonical_row_schema(row: Dict[str, Any]) -> Optional[str]:
+    """Validate a manifest row against VARIANCE.md v3 §6.2 14-field Canonical Row Schema."""
+    for field in CANONICAL_ROW_SCHEMA_FIELDS:
+        if field not in row:
+            return f"missing_field:{field}"
+    if row["domain"] not in VALID_CANONICAL_DOMAINS:
+        return f"invalid_domain:{row['domain']}"
+    if row["layer_mask"] not in (0, 14, 15):
+        return f"invalid_layer_mask:{row['layer_mask']}"
+    if row["capture"] not in VALID_CANONICAL_CAPTURES:
+        return f"invalid_capture:{row['capture']}"
+    if row["era"] not in VALID_CANONICAL_ERAS:
+        return f"invalid_era:{row['era']}"
+    if row["orientation"] not in VALID_CANONICAL_ORIENTATIONS:
+        return f"invalid_orientation:{row['orientation']}"
+    if not isinstance(row["generator"], str) or "@" not in row["generator"]:
+        return f"invalid_generator:{row['generator']}"
+    if not row["license"] or not isinstance(row["license"], str):
+        return f"invalid_license:{row['license']}"
+    if row["domain"] == "neg_control":
+        if row["xml_ref"] is not None:
+            return "neg_control_xml_ref_not_none"
+        if row["bekerns"] != []:
+            return "neg_control_bekerns_not_empty"
+    else:
+        xref = row["xml_ref"]
+        if not isinstance(xref, dict):
+            return "missing_xml_ref_dict"
+        for k in ("sha256", "xml_entry", "page", "measures"):
+            if k not in xref:
+                return f"xml_ref_missing:{k}"
+    if "width" in row and row["width"] is not None and int(row["width"]) > MAX_IMAGE_WIDTH:
+        return f"width_exceeds_max:{row['width']}>{MAX_IMAGE_WIDTH}"
+    return None
 
 
 def inject_procedural_harmonies(xml_bytes: bytes, seed: int) -> bytes:
@@ -1412,16 +2001,69 @@ def export_page_bekerns_full(
 # ---------------------------------------------------------------------------
 
 def sample_dpi_bucket(rng: random.Random, n_staves: int, page_size: str) -> int:
-    """Sample DPI across 4 realistic buckets (§3.2). 115-145 restricted to <=4 staves & non-A5."""
+    """Sample DPI across 4 realistic buckets (VARIANCE.md §4.1). 115-145 restricted to <=4 staves & non-A5."""
     u = rng.random()
-    allow_low = (n_staves <= 4) and (page_size != "a5")
+    allow_low = (n_staves <= 4) and (not page_size.startswith("a5"))
     if allow_low and u < 0.15:
         return rng.randint(115, 145)
     if u < 0.45:
-        return rng.randint(150, 195)
+        return rng.randint(150, 185)
     if u < 0.80:
-        return rng.randint(200, 250)
-    return rng.randint(260, 300)
+        return rng.randint(190, 240)
+    return rng.randint(250, 300)
+
+
+def sample_page_size(rng: random.Random, landscape_rate: float = 0.34) -> str:
+    """Sample page size with VARIANCE.md §2.2 target `30-38%` landscape rate."""
+    if rng.random() < max(0.0, min(1.0, float(landscape_rate))):
+        return rng.choice(LANDSCAPE_PAGE_SIZES)
+    return rng.choice(PORTRAIT_PAGE_SIZES)
+
+
+def sample_layout_geometry(
+    rng: random.Random,
+    n_staves: int,
+    landscape_rate: float = 0.34,
+) -> Dict[str, Any]:
+    """Sample VARIANCE.md v3 §2.2 layout geometry knobs (margins 3-18%, 30-38% landscape, pocket/large-print/cutaway)."""
+    page_size = sample_page_size(rng, landscape_rate=landscape_rate)
+    margin_frac = round(rng.uniform(0.03, 0.18), 4)
+    spacing_profile = rng.choice(("tight", "normal", "normal", "loose"))
+
+    u = rng.random()
+    layout_profile = "standard"
+    if n_staves >= 4 and u < 0.07:
+        layout_profile = "pocket"
+    elif n_staves <= 3 and u < 0.08:
+        layout_profile = "large_print"
+    elif n_staves >= 3 and u < 0.13:
+        layout_profile = "cutaway"
+
+    return {
+        "page_size": page_size,
+        "margin_frac": margin_frac,
+        "spacing_profile": spacing_profile,
+        "layout_profile": layout_profile,
+    }
+
+
+def clamp_image_file_max_width(
+    img_path: pathlib.Path,
+    max_width: int = MAX_IMAGE_WIDTH,
+    jpeg_quality: int = 88,
+) -> Tuple[int, int, float]:
+    """Hard-clamp an on-disk image to `width <= max_width` (fixes [P0] >2480px post-degrade breach)."""
+    with Image.open(img_path) as im:
+        w0, h0 = im.size
+        if w0 <= max_width:
+            return w0, h0, 1.0
+        scale_factor = max_width / float(w0)
+        new_h = max(1, int(round(h0 * scale_factor)))
+        resized = im.convert("RGB").resize((max_width, new_h), Image.Resampling.LANCZOS)
+    tmp = img_path.with_suffix(".clamp.tmp.jpg")
+    resized.save(tmp, format="JPEG", quality=jpeg_quality, subsampling=2)
+    os.replace(tmp, img_path)
+    return max_width, new_h, scale_factor
 
 
 def save_clean_jpeg(
@@ -1452,7 +2094,11 @@ def run_photo_degrade_cpu(
     seed: int,
     photo_degrade_bin: pathlib.Path = PHOTO_DEGRADE_BIN,
 ) -> Tuple[Optional[pathlib.Path], Optional[str]]:
-    """Run `photo-degrade.exe --cpu --format jpeg --max-width 2480 --suffix _photo` (NEVER GPU!)."""
+    """Run `photo-degrade.exe --cpu --format jpeg --max-width 2480 --suffix _photo` (NEVER GPU!).
+
+    Enforces a post-degrade hard clamp `width <= MAX_IMAGE_WIDTH` so rotation/framing expansion can
+    never exceed 2480px.
+    """
     out_dir.mkdir(parents=True, exist_ok=True)
     env = build_isolated_env()
     cmd = [
@@ -1478,6 +2124,8 @@ def run_photo_degrade_cpu(
     out_jpg = out_dir / f"{input_img.stem}_photo.jpg"
     if not (out_jpg.is_file() and out_jpg.stat().st_size > 0):
         return None, "photo_degrade_missing_output"
+    # [P0] Hard clamp post-degrade width <= 2480 (rotation/framing can expand canvas past 2480)
+    clamp_image_file_max_width(out_jpg, max_width=MAX_IMAGE_WIDTH)
     # Remove params JSON sidecar to keep working footprint lean
     params_json = out_dir / f"{input_img.stem}_photo_params.json"
     params_json.unlink(missing_ok=True)
@@ -1535,6 +2183,7 @@ def render_score_verovio(
     seed: int,
     max_pages_to_sample: int = 2,
     save_svg: bool = False,
+    landscape_rate: float = 0.34,
 ) -> Tuple[List[Dict[str, Any]], Optional[str]]:
     """Render up to `max_pages_to_sample` pages with Verovio 6.4.1 + resvg_py."""
     import resvg_py
@@ -1547,19 +2196,26 @@ def render_score_verovio(
 
     rng = random.Random(seed)
     font = rng.choice(VEROVIO_FONTS)
-    page_size = rng.choice(tuple(PAGE_SIZE_MM.keys()))
+    geom = sample_layout_geometry(rng, n_staves, landscape_rate=landscape_rate)
+    page_size = geom["page_size"]
+    margin_frac = geom["margin_frac"]
+    stress = geom["spacing_profile"]
+    layout_profile = geom["layout_profile"]
     w_mm, h_mm, _ = PAGE_SIZE_MM[page_size]
     dpi = sample_dpi_bucket(rng, n_staves, page_size)
 
     # Verovio pageWidth / pageHeight are in 1/10 mm units
     page_w_vrv = int(round(w_mm * 10))
     page_h_vrv = int(round(h_mm * 10))
-    scale = rng.randint(34, 48)
-    margin_frac = rng.uniform(0.03, 0.14)
-    margin_lr = int(round(page_w_vrv * margin_frac))
-    margin_tb = int(round(page_h_vrv * margin_frac))
+    if layout_profile == "pocket":
+        scale = rng.randint(30, 36)
+    elif layout_profile == "large_print":
+        scale = rng.randint(48, 56)
+    else:
+        scale = rng.randint(34, 48)
+    margin_lr = min(500, int(round(page_w_vrv * margin_frac)))
+    margin_tb = min(500, int(round(page_h_vrv * margin_frac)))
 
-    stress = rng.choice(("tight", "normal", "normal", "loose"))
     if stress == "tight":
         sp_lin, sp_nonlin = round(rng.uniform(0.16, 0.22), 3), round(rng.uniform(0.45, 0.55), 3)
     elif stress == "loose":
@@ -1568,27 +2224,28 @@ def render_score_verovio(
         sp_lin, sp_nonlin = round(rng.uniform(0.22, 0.30), 3), round(rng.uniform(0.55, 0.65), 3)
 
     tk = verovio.toolkit()
-    vrv_ver = str(tk.getVersion())
+    vrv_ver = str(tk.getVersion()).split("[")[0].strip()
 
     # Allow one retry with larger scale if dense page overflows 3950 tokens or min_staff_space < 6.5
-    tk.setOptions(
-        {
-            "font": font,
-            "pageWidth": page_w_vrv,
-            "pageHeight": page_h_vrv,
-            "scale": scale,
-            "pageMarginTop": margin_tb,
-            "pageMarginBottom": margin_tb,
-            "pageMarginLeft": margin_lr,
-            "pageMarginRight": margin_lr,
-            "spacingLinear": sp_lin,
-            "spacingNonLinear": sp_nonlin,
-            "adjustPageHeight": False,
-            "breaks": "auto",
-            "footer": "none",
-            "header": "none",
-        }
-    )
+    tk_opts: Dict[str, Any] = {
+        "font": font,
+        "pageWidth": page_w_vrv,
+        "pageHeight": page_h_vrv,
+        "scale": scale,
+        "pageMarginTop": margin_tb,
+        "pageMarginBottom": margin_tb,
+        "pageMarginLeft": margin_lr,
+        "pageMarginRight": margin_lr,
+        "spacingLinear": sp_lin,
+        "spacingNonLinear": sp_nonlin,
+        "adjustPageHeight": False,
+        "breaks": "auto",
+        "footer": "none",
+        "header": "none",
+    }
+    if layout_profile == "cutaway":
+        tk_opts["condense"] = "auto"
+    tk.setOptions(tk_opts)
     if not tk.loadData(xml_bytes.decode("utf-8", errors="replace")):
         return [], "verovio_load_failed"
 
@@ -1682,6 +2339,9 @@ def render_score_verovio(
                 "music_font": font,
                 "text_font": "Times",
                 "page_size": page_size,
+                "margin_frac": margin_frac,
+                "spacing_profile": stress,
+                "layout_profile": layout_profile,
                 "dpi": dpi,
                 "min_staff_space_px": ss_px_final,
                 "jpeg_quality": jpeg_q,
@@ -1703,20 +2363,53 @@ def write_musescore_style_mss(
     music_font: str,
     text_font: str,
     page_size: str,
+    margin_frac: float = 0.07,
+    layout_profile: str = "standard",
+    spacing_profile: str = "normal",
 ) -> float:
-    """Write a MuseScore 4 `.mss` style file and return `spatium_mm`."""
+    """Write a MuseScore 4 `.mss` style file and return `spatium_mm`.
+
+    [P0] Preserves `<musicalTextFont>{music_font} Text</musicalTextFont>` and omits
+    `figuredBassFontFace` so MuseScore retains `MScoreBC` for figured bass!
+    """
     w_mm, h_mm, sp_opt = PAGE_SIZE_MM[page_size]
     spatium_mm = sp_opt if sp_opt is not None else 1.74978
+    if layout_profile == "pocket":
+        spatium_mm = round(spatium_mm * 0.80, 4)
+    elif layout_profile == "large_print":
+        spatium_mm = round(spatium_mm * 1.22, 4)
+
+    mf = max(0.03, min(0.18, float(margin_frac)))
+    w_in = w_mm / 25.4
+    h_in = h_mm / 25.4
+    margin_lr_in = w_in * mf
+    margin_tb_in = h_in * mf
+    printable_w_in = max(1.0, w_in - 2.0 * margin_lr_in)
+
+    music_text_font = musescore_musical_text_font(music_font)
     lines = [
         '<?xml version="1.0" encoding="UTF-8"?>',
         '<museScore version="4.00">',
         '  <Style>',
-        f'    <pageWidth>{w_mm / 25.4:.4f}</pageWidth>',
-        f'    <pageHeight>{h_mm / 25.4:.4f}</pageHeight>',
+        f'    <pageWidth>{w_in:.4f}</pageWidth>',
+        f'    <pageHeight>{h_in:.4f}</pageHeight>',
+        f'    <pagePrintableWidth>{printable_w_in:.4f}</pagePrintableWidth>',
+        f'    <pageEvenLeftMargin>{margin_lr_in:.4f}</pageEvenLeftMargin>',
+        f'    <pageOddLeftMargin>{margin_lr_in:.4f}</pageOddLeftMargin>',
+        f'    <pageEvenTopMargin>{margin_tb_in:.4f}</pageEvenTopMargin>',
+        f'    <pageEvenBottomMargin>{margin_tb_in:.4f}</pageEvenBottomMargin>',
+        f'    <pageOddTopMargin>{margin_tb_in:.4f}</pageOddTopMargin>',
+        f'    <pageOddBottomMargin>{margin_tb_in:.4f}</pageOddBottomMargin>',
         f'    <Spatium>{spatium_mm:.4f}</Spatium>',
         f'    <musicalSymbolFont>{music_font}</musicalSymbolFont>',
-        f'    <musicalTextFont>{text_font}</musicalTextFont>',
+        f'    <musicalTextFont>{music_text_font}</musicalTextFont>',
     ]
+    if layout_profile == "cutaway":
+        lines.append('    <hideEmptyStaves>1</hideEmptyStaves>')
+    if spacing_profile == "tight":
+        lines.append('    <measureSpacing>1.05</measureSpacing>')
+    elif spacing_profile == "loose":
+        lines.append('    <measureSpacing>1.45</measureSpacing>')
     for key in MUSESCORE_TEXT_FONT_KEYS:
         lines.append(f'    <{key}>{text_font}</{key}>')
     lines.extend(['  </Style>', '</museScore>', ''])
@@ -1789,17 +2482,30 @@ def render_batch_musescore(
     errors: List[str] = []
     rendered_pages: List[Dict[str, Any]] = []
 
-    # Group by (music_font, text_font, page_size, dpi)
-    groups: Dict[Tuple[str, str, str, int], List[Dict[str, Any]]] = collections.defaultdict(list)
+    # Group by (music_font, text_font, page_size, dpi, margin_bucket, layout_profile, spacing_profile)
+    groups: Dict[Tuple[str, str, str, int, float, str, str], List[Dict[str, Any]]] = collections.defaultdict(list)
     for j in jobs:
-        key = (j["music_font"], j["text_font"], j["page_size"], int(j["dpi"]))
+        # Quantize margin_frac to 3 buckets (0.05, 0.10, 0.16) so MS4 -j batching stays fast
+        raw_mf = float(j.get("margin_frac", 0.08))
+        mf_q = min((0.05, 0.10, 0.16), key=lambda x: abs(x - raw_mf))
+        lp = str(j.get("layout_profile", "standard"))
+        sp = str(j.get("spacing_profile", "normal"))
+        key = (j["music_font"], j["text_font"], j["page_size"], int(j["dpi"]), mf_q, lp, sp)
         groups[key].append(j)
 
     assert_no_lingering_musescore()
 
-    for g_idx, ((m_font, t_font, pg_size, dpi), g_jobs) in enumerate(groups.items()):
+    for g_idx, ((m_font, t_font, pg_size, dpi, mf_q, lp, sp), g_jobs) in enumerate(groups.items()):
         style_path = work_dir / f"style_{g_idx:03d}.mss"
-        spatium_mm = write_musescore_style_mss(style_path, m_font, t_font, pg_size)
+        spatium_mm = write_musescore_style_mss(
+            style_path,
+            m_font,
+            t_font,
+            pg_size,
+            margin_frac=mf_q,
+            layout_profile=lp,
+            spacing_profile=sp,
+        )
 
         batch_out = work_dir / f"batch_{g_idx:03d}"
         if batch_out.exists():
@@ -1951,6 +2657,9 @@ def render_batch_musescore(
                         "music_font": m_font,
                         "text_font": t_font,
                         "page_size": pg_size,
+                        "margin_frac": mf_q,
+                        "layout_profile": lp,
+                        "spacing_profile": sp,
                         "dpi": dpi,
                         "min_staff_space_px": ss_px,
                         "jpeg_quality": jpeg_q,
@@ -2111,6 +2820,7 @@ def generate_neg_controls(
     master_seed: int,
     mscz_rs_commit: str,
     photo_rate: float = 0.50,
+    landscape_rate: float = 0.34,
 ) -> List[Dict[str, Any]]:
     """Generate `count` deterministic `neg_control` pages (50% blank staves, 50% prose/title/paper)."""
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -2122,7 +2832,7 @@ def generate_neg_controls(
         rng = random.Random(s)
         np_rng = np.random.default_rng(s & 0xFFFFFFFF)
 
-        page_size = rng.choice(("a4", "a4_land", "b4", "216x279"))
+        page_size = sample_page_size(rng, landscape_rate=landscape_rate)
         w_mm, h_mm, _ = PAGE_SIZE_MM[page_size]
         dpi = rng.randint(150, 240)
         w = min(MAX_IMAGE_WIDTH, int(round((w_mm / 25.4) * dpi)))
@@ -2195,49 +2905,61 @@ def generate_neg_controls(
 
         ok53, _, err53 = validate_gate_5_3([], is_neg_control=True)
         assert ok53, f"neg_control Gate 5.3 failed: {err53}"
+        assert w_out <= MAX_IMAGE_WIDTH, f"neg_control width {w_out} > {MAX_IMAGE_WIDTH}"
 
-        rows.append(
-            {
-                "image": str(final_img).replace("\\", "/"),
-                "bekerns": [],
-                "bekern_version": "full",
-                "layer_mask": 15,
-                "domain": "neg_control",
-                "source": "rerender_full_v1_neg_control",
-                "group": f"neg_control__{kind}",
-                "width": w_out,
-                "height": h_out,
-                "provenance": {
-                    "source_id": "neg_control",
-                    "source_score": f"neg_control/{p_stem}",
-                    "source_sha256": hashlib.sha256(final_img.read_bytes()).hexdigest(),
-                    "canonical_xml_sha256": None,
-                    "xml_entry": None,
-                    "source_converter": "pil_neg_control",
-                    "source_converter_version": "1.0",
-                    "hw_sim_version": None,
-                    "page_idx_1based": 1,
-                    "n_pages_in_score": 1,
-                    "measure_range_indexing": "xml_ordinal_1based_inclusive",
-                    "measure_ranges": [],
-                    "engraver": "neg_control",
-                    "engraver_version": "1.0",
-                    "music_font": None,
-                    "text_font": None,
-                    "page_size": page_size,
-                    "dpi": dpi,
-                    "min_staff_space_px": None,
-                    "jpeg_quality": jpeg_q,
-                    "degraded": degraded,
-                    "degrade_seed": deg_seed,
-                    "render_seed": s,
-                    "mscz_rs_commit": mscz_rs_commit,
-                    "has_layer3_text": False,
-                    "rendered_layer3_tags": [],
-                    "layer3_counts": {k: 0 for k in LAYER3_TAG_TO_COUNT_KEY.values()},
-                },
-            }
-        )
+        row_nc = {
+            "image": str(final_img).replace("\\", "/"),
+            "bekerns": [],
+            "bekern_version": "full",
+            "layer_mask": 15,
+            "domain": "neg_control",
+            "license": "CC0-1.0",
+            "source_id": "neg_control",
+            "xml_ref": None,
+            "generator": "neg_control@1.0",
+            "capture": "photo" if degraded else "clean",
+            "era": "unknown",
+            "style": "neg_control",
+            "purpose": "neg_control",
+            "tier": "neg_control",
+            "orientation": "landscape" if w_out > h_out else "portrait",
+            "source": "rerender_full_v1_neg_control",
+            "group": f"neg_control__{kind}",
+            "width": w_out,
+            "height": h_out,
+            "provenance": {
+                "source_id": "neg_control",
+                "source_score": f"neg_control/{p_stem}",
+                "source_sha256": hashlib.sha256(final_img.read_bytes()).hexdigest(),
+                "canonical_xml_sha256": None,
+                "xml_entry": None,
+                "source_converter": "pil_neg_control",
+                "source_converter_version": "1.0",
+                "hw_sim_version": None,
+                "page_idx_1based": 1,
+                "n_pages_in_score": 1,
+                "measure_range_indexing": "xml_ordinal_1based_inclusive",
+                "measure_ranges": [],
+                "engraver": "neg_control",
+                "engraver_version": "1.0",
+                "music_font": None,
+                "text_font": None,
+                "page_size": page_size,
+                "dpi": dpi,
+                "min_staff_space_px": None,
+                "jpeg_quality": jpeg_q,
+                "degraded": degraded,
+                "degrade_seed": deg_seed,
+                "render_seed": s,
+                "mscz_rs_commit": mscz_rs_commit,
+                "has_layer3_text": False,
+                "rendered_layer3_tags": [],
+                "layer3_counts": {k: 0 for k in LAYER3_TAG_TO_COUNT_KEY.values()},
+            },
+        }
+        schema_err = validate_canonical_row_schema(row_nc)
+        assert schema_err is None, f"neg_control canonical schema error: {schema_err}"
+        rows.append(row_nc)
     return rows
 
 
@@ -2558,6 +3280,142 @@ def discover_candidates(
     return all_cands, dict(stats)
 
 
+def discover_candidates_from_dir(
+    input_dir: pathlib.Path,
+    eval_bl: EvalBlocklist,
+    seed: int = 20261202,
+    max_staves: int = 12,
+) -> Tuple[List[Dict[str, Any]], Dict[str, int]]:
+    """Discover commercial-clean candidates from a directory containing `manifest.jsonl` files or `.mxl`/`.musicxml`."""
+    stats: collections.Counter[str] = collections.Counter()
+    seen_paths: Set[str] = set()
+    by_bucket: Dict[str, List[Dict[str, Any]]] = collections.defaultdict(list)
+
+    manifest_files = sorted(input_dir.rglob("manifest.jsonl"))
+    if manifest_files:
+        for mf in manifest_files:
+            with mf.open("r", encoding="utf-8") as fh:
+                for raw in fh:
+                    s = raw.strip()
+                    if not s:
+                        continue
+                    r = json.loads(s)
+                    p_str = str(r.get("path") or "").strip()
+                    if not p_str:
+                        continue
+                    p_norm = p_str.lower()
+                    if p_norm in seen_paths:
+                        continue
+                    seen_paths.add(p_norm)
+                    stats["total_unique_scores"] += 1
+
+                    lic = str(r.get("license") or "").strip()
+                    lic_low = lic.lower()
+                    if not lic or re.search(r"\b(?:nc|nd|inc)\b|non[-_ ]?commercial|all\s+rights\s+reserved", lic_low):
+                        stats["rej_license"] += 1
+                        continue
+                    if not any(tok in lic_low for tok in ("cc0", "pdm", "public domain", "cc-by", "mit", "apache")):
+                        stats["rej_license_unknown"] += 1
+                        continue
+
+                    comp = str(r.get("composer") or "")
+                    title = str(r.get("title") or "")
+                    sc = str(r.get("stem") or pathlib.Path(p_str).stem)
+                    sid = str(r.get("source") or r.get("source_id") or "instruments_bank")
+                    ev_rej = eval_bl.check_metadata(sc, p_str, comp, title)
+                    if ev_rej:
+                        stats["rej_eval_meta"] += 1
+                        continue
+
+                    n_staves = int(r.get("n_staves") or 2)
+                    n_meas = int(r.get("n_measures") or 0)
+                    if n_staves > max_staves:
+                        stats["rej_too_many_staves"] += 1
+                        continue
+
+                    ext = pathlib.Path(p_str).suffix.lower().lstrip(".")
+                    if ext not in ("mxl", "musicxml", "xml", "mscx"):
+                        stats["rej_ext"] += 1
+                        continue
+
+                    bucket = str(r.get("target_bucket") or sid)
+                    by_bucket[bucket].append(
+                        {
+                            "score_id": sc,
+                            "source_id": sid,
+                            "path": p_str,
+                            "format": ext,
+                            "sha256": str(r.get("source_sha256") or r.get("sha256") or ""),
+                            "composer": comp,
+                            "title": title,
+                            "license": normalize_license(lic, sid),
+                            "era_bucket": str(r.get("era_bucket") or ""),
+                            "instrumentation_tier": str(r.get("instrumentation_tier") or ""),
+                            "style_bucket": str(r.get("style_bucket") or ""),
+                            "purpose_bucket": str(r.get("purpose_bucket") or ""),
+                            "target_bucket": bucket,
+                            "has_transpose": bool(r.get("has_transpose")),
+                            "has_inst_change": bool(r.get("has_inst_change")),
+                            "allow_reason": "ok_dir_manifest",
+                            "n_measures_est": n_meas,
+                            "n_staves_est": n_staves,
+                            "has_harmony_tag": False,
+                            "v2_tags": [],
+                        }
+                    )
+                    stats[f"kept_{bucket}"] += 1
+    else:
+        for p in sorted(input_dir.rglob("*")):
+            if not p.is_file() or p.suffix.lower() not in (".mxl", ".musicxml", ".xml"):
+                continue
+            sc = p.stem
+            ev_rej = eval_bl.check_metadata(sc, str(p))
+            if ev_rej:
+                stats["rej_eval_meta"] += 1
+                continue
+            bucket = p.parent.name or "dir_xml"
+            by_bucket[bucket].append(
+                {
+                    "score_id": sc,
+                    "source_id": "instruments_bank",
+                    "path": str(p),
+                    "format": p.suffix.lower().lstrip("."),
+                    "sha256": "",
+                    "composer": "",
+                    "title": sc,
+                    "license": "CC0-1.0",
+                    "era_bucket": "",
+                    "instrumentation_tier": "",
+                    "style_bucket": "",
+                    "purpose_bucket": "",
+                    "target_bucket": bucket,
+                    "has_transpose": False,
+                    "has_inst_change": False,
+                    "allow_reason": "ok_dir_scan",
+                    "n_measures_est": 0,
+                    "n_staves_est": 2,
+                    "has_harmony_tag": False,
+                    "v2_tags": [],
+                }
+            )
+            stats[f"kept_{bucket}"] += 1
+
+    # Shuffle within each bucket and interleave buckets for rich diversity
+    rng = random.Random(seed)
+    bucket_lists: List[List[Dict[str, Any]]] = []
+    for bname, items in sorted(by_bucket.items()):
+        rng.shuffle(items)
+        bucket_lists.append(items)
+
+    interleaved: List[Dict[str, Any]] = []
+    max_len = max((len(b) for b in bucket_lists), default=0)
+    for i in range(max_len):
+        for b in bucket_lists:
+            if i < len(b):
+                interleaved.append(b[i])
+    return interleaved, dict(stats)
+
+
 def finalize_rendered_page(
     rp: Dict[str, Any],
     out_dir: pathlib.Path,
@@ -2568,7 +3426,7 @@ def finalize_rendered_page(
     xml_stats: Dict[str, Any],
     run_svg_audit: bool = False,
 ) -> Tuple[Optional[Dict[str, Any]], Optional[Dict[str, Any]], Optional[str]]:
-    """Export per-system `bekern --full`, run Gate 5.3, optionally photo-degrade, build provenance row."""
+    """Export per-system `bekern --full`, run Gate 5.3, optionally photo-degrade, build 14-field canonical row."""
     cand = rp["cand"]
     p_stem = rp["page_stem"]
     bekern_dir = out_dir / "bekerns"
@@ -2621,9 +3479,27 @@ def finalize_rendered_page(
             degraded = False
             deg_seed = None
 
+    # [P0] Hard clamp width <= MAX_IMAGE_WIDTH on ALL rendered pages (clean & photo)
+    if w_out > MAX_IMAGE_WIDTH:
+        w_out, h_out, _ = clamp_image_file_max_width(final_img, max_width=MAX_IMAGE_WIDTH)
+
     is_rare = bool(xml_stats.get("is_rare") or meta53["layer3_counts"].get("fb", 0) > 0)
-    domain = "rare_printed" if is_rare else "multi_renderer_printed"
+    sub_domain = "rare_printed" if is_rare else "multi_renderer_printed"
     has_l3 = any(v > 0 for v in meta53["layer3_counts"].values())
+
+    n_staves_eff = int(xml_stats.get("n_staves") or cand.get("n_staves_est") or 2)
+    era = normalize_era(cand.get("era_bucket", ""), cand.get("composer", ""), cand["source_id"])
+    tier = normalize_tier(n_staves_eff, cand.get("instrumentation_tier", ""))
+    style = normalize_style(cand.get("style_bucket", ""), cand["source_id"], era)
+    purpose = normalize_purpose(
+        cand.get("purpose_bucket", ""),
+        cand["source_id"],
+        n_staves_eff,
+        bool(xml_stats.get("has_lyrics")),
+        bool(xml_stats.get("has_harmony") or meta53["layer3_counts"].get("harm", 0) > 0),
+    )
+    lic = normalize_license(cand.get("license", ""), cand["source_id"])
+    orientation = "landscape" if w_out > h_out else "portrait"
 
     clean_slug = re.sub(r"[^a-zA-Z0-9._-]+", "_", cand["score_id"])[:80]
     row = {
@@ -2631,7 +3507,22 @@ def finalize_rendered_page(
         "bekerns": [str(bp).replace("\\", "/") for bp in bk_paths],
         "bekern_version": "full",
         "layer_mask": 15,
-        "domain": domain,
+        "domain": "printed",
+        "license": lic,
+        "source_id": cand["source_id"],
+        "xml_ref": {
+            "sha256": canon_sha,
+            "xml_entry": xml_entry,
+            "page": [int(rp["page_idx_1based"]), int(rp["n_pages_in_score"])],
+            "measures": rp["measure_ranges"],
+        },
+        "generator": f"{rp['engraver']}@{rp['engraver_version']}",
+        "capture": "photo" if degraded else "clean",
+        "era": era,
+        "style": style,
+        "purpose": purpose,
+        "tier": tier,
+        "orientation": orientation,
         "source": f"rerender_full_v1_{rp['engraver']}",
         "group": f"{cand['source_id']}__{clean_slug}",
         "width": w_out,
@@ -2642,6 +3533,8 @@ def finalize_rendered_page(
             "source_sha256": cand.get("sha256", ""),
             "canonical_xml_sha256": canon_sha,
             "xml_entry": xml_entry,
+            "sub_domain": sub_domain,
+            "target_bucket": cand.get("target_bucket"),
             "source_converter": "musescore4" if cand["format"] == "mscx" else "native_musicxml",
             "source_converter_version": rp["engraver_version"] if cand["format"] == "mscx" else "3.1",
             "hw_sim_version": None,
@@ -2654,6 +3547,9 @@ def finalize_rendered_page(
             "music_font": rp["music_font"],
             "text_font": rp["text_font"],
             "page_size": rp["page_size"],
+            "margin_frac": rp.get("margin_frac"),
+            "layout_profile": rp.get("layout_profile", "standard"),
+            "spacing_profile": rp.get("spacing_profile", "normal"),
             "dpi": rp["dpi"],
             "min_staff_space_px": rp["min_staff_space_px"],
             "jpeg_quality": rp["jpeg_quality"],
@@ -2664,8 +3560,13 @@ def finalize_rendered_page(
             "has_layer3_text": has_l3,
             "rendered_layer3_tags": meta53["rendered_layer3_tags"],
             "layer3_counts": meta53["layer3_counts"],
+            "transposition_info": cand.get("_transposition_info"),
+            "harmony_style_info": cand.get("_harmony_style_info"),
         },
     }
+    schema_err = validate_canonical_row_schema(row)
+    if schema_err:
+        return None, None, f"schema:{schema_err}"
     return row, svg_audit, None
 
 
@@ -2722,78 +3623,86 @@ def run_pipeline(args: argparse.Namespace) -> Dict[str, Any]:
                 done_keys.add(pathlib.Path(r["image"]).stem.replace("_photo", ""))
 
     if args.smoke_50:
-        n_vrv_target = 30
-        n_ms_target = 15
-        n_osmd_target = 5
+        total_pr = 50
+        n_vrv_target, n_ms_target, n_osmd_target = compute_renderer_targets(
+            total_pr, args.verovio_weight, args.musescore_weight, args.osmd_weight
+        )
         n_nc_target = 4
         save_svg = True
     else:
         total_pr = int(args.target_printed)
-        n_vrv_target = int(round(total_pr * 0.60))
-        n_ms_target = int(round(total_pr * 0.30))
-        n_osmd_target = total_pr - n_vrv_target - n_ms_target
+        n_vrv_target, n_ms_target, n_osmd_target = compute_renderer_targets(
+            total_pr, args.verovio_weight, args.musescore_weight, args.osmd_weight
+        )
         n_nc_target = int(args.target_neg_control)
         save_svg = False
 
     print(
-        f"[START] build_full_rerender_v1 | smoke50={args.smoke_50} | "
+        f"[START] build_full_rerender_v1 | smoke50={args.smoke_50} | input_dir={args.input_dir or 'corpus100k'} | "
         f"targets: vrv={n_vrv_target} ms={n_ms_target} osmd={n_osmd_target} nc={n_nc_target} | "
-        f"photo_rate={args.photo_rate} | mscz_rs={mscz_rs_commit[:10]} | "
-        f"C_free={c_free_start / (1024**3):.2f} GB",
+        f"photo_rate={args.photo_rate} | landscape_rate={args.landscape_rate} | "
+        f"concert_pitch_rate={args.concert_pitch_rate} | doubling_rate={args.doubling_rate} | "
+        f"mscz_rs={mscz_rs_commit[:10]} | C_free={c_free_start / (1024**3):.2f} GB",
         flush=True,
     )
 
     eval_bl = EvalBlocklist.from_manifests(load_fingerprints=True)
     print(f"[EVAL_BLOCKLIST] {json.dumps(eval_bl.summary())}", flush=True)
 
-    cands, disc_stats = discover_candidates(
-        CORPUS100K_MANIFEST, eval_bl, seed=args.seed
-    )
-    print(f"[DISCOVER] kept={len(cands)} stats={json.dumps(disc_stats)}", flush=True)
-
-    # Partition candidates into rich pools so smoke50 & full run cover lyrics, harmony, chamber/SQ, chorales, rare
-    lieder_pool = [c for c in cands if c["source_id"] == "openscore_lieder"]
-    sq_pool = [c for c in cands if c["source_id"] in ("openscore_string_quartets", "malerlab_ossq_omr")]
-    bach_pool = [c for c in cands if c["source_id"] == "dcml_bach_chorales"]
-    pdmx_harm_pool = [c for c in cands if c["source_id"] == "pdmx_dedup_clean" and c["has_harmony_tag"]]
-    pdmx_other_pool = [c for c in cands if c["source_id"] == "pdmx_dedup_clean" and not c["has_harmony_tag"]]
-
-    # Determine how many PDMX members to extract in one streaming pass
-    total_needed_scores = max(60, int((n_vrv_target + n_ms_target + n_osmd_target) * 1.5))
-    selected_pdmx_harm = pdmx_harm_pool[: min(len(pdmx_harm_pool), max(20, int(total_needed_scores * 0.25)))]
-    selected_pdmx_other = pdmx_other_pool[: min(len(pdmx_other_pool), max(25, int(total_needed_scores * 0.35)))]
-
-    pdmx_needed_members: Set[str] = set()
-    pdmx_tar_path: Optional[pathlib.Path] = None
-    for c in selected_pdmx_harm + selected_pdmx_other:
-        if "::" in c["path"]:
-            tp, mem = c["path"].split("::", 1)
-            pdmx_tar_path = pathlib.Path(tp)
-            pdmx_needed_members.add(mem)
-
     pdmx_extracted: Dict[str, pathlib.Path] = {}
-    if pdmx_tar_path and pdmx_needed_members:
-        print(f"[PDMX] Streaming extraction of {len(pdmx_needed_members)} verified PD members...", flush=True)
-        pdmx_extracted = extract_pdmx_members_streaming(
-            pdmx_tar_path, pdmx_needed_members, xml_cache_dir / "pdmx"
+    if args.input_dir:
+        interleaved, disc_stats = discover_candidates_from_dir(
+            pathlib.Path(args.input_dir), eval_bl, seed=args.seed
         )
-        print(f"[PDMX] Extracted {len(pdmx_extracted)}/{len(pdmx_needed_members)} XMLs", flush=True)
+        print(f"[DISCOVER_DIR] kept={len(interleaved)} stats={json.dumps(disc_stats)}", flush=True)
+    else:
+        cands, disc_stats = discover_candidates(
+            CORPUS100K_MANIFEST, eval_bl, seed=args.seed
+        )
+        print(f"[DISCOVER] kept={len(cands)} stats={json.dumps(disc_stats)}", flush=True)
 
-    # Interleave pools for balanced stratum coverage
-    interleaved: List[Dict[str, Any]] = []
-    pools = [lieder_pool, pdmx_harm_pool[:len(selected_pdmx_harm)], sq_pool, bach_pool, selected_pdmx_other]
-    max_len = max((len(p) for p in pools), default=0)
-    for i in range(max_len):
-        for p in pools:
-            if i < len(p):
-                interleaved.append(p[i])
+        # Partition candidates into rich pools so smoke50 & full run cover lyrics, harmony, chamber/SQ, chorales, rare
+        lieder_pool = [c for c in cands if c["source_id"] == "openscore_lieder"]
+        sq_pool = [c for c in cands if c["source_id"] in ("openscore_string_quartets", "malerlab_ossq_omr")]
+        bach_pool = [c for c in cands if c["source_id"] == "dcml_bach_chorales"]
+        pdmx_harm_pool = [c for c in cands if c["source_id"] == "pdmx_dedup_clean" and c["has_harmony_tag"]]
+        pdmx_other_pool = [c for c in cands if c["source_id"] == "pdmx_dedup_clean" and not c["has_harmony_tag"]]
+
+        # Determine how many PDMX members to extract in one streaming pass
+        total_needed_scores = max(60, int((n_vrv_target + n_ms_target + n_osmd_target) * 1.5))
+        selected_pdmx_harm = pdmx_harm_pool[: min(len(pdmx_harm_pool), max(20, int(total_needed_scores * 0.25)))]
+        selected_pdmx_other = pdmx_other_pool[: min(len(pdmx_other_pool), max(25, int(total_needed_scores * 0.35)))]
+
+        pdmx_needed_members: Set[str] = set()
+        pdmx_tar_path: Optional[pathlib.Path] = None
+        for c in selected_pdmx_harm + selected_pdmx_other:
+            if "::" in c["path"]:
+                tp, mem = c["path"].split("::", 1)
+                pdmx_tar_path = pathlib.Path(tp)
+                pdmx_needed_members.add(mem)
+
+        if pdmx_tar_path and pdmx_needed_members:
+            print(f"[PDMX] Streaming extraction of {len(pdmx_needed_members)} verified PD members...", flush=True)
+            pdmx_extracted = extract_pdmx_members_streaming(
+                pdmx_tar_path, pdmx_needed_members, xml_cache_dir / "pdmx"
+            )
+            print(f"[PDMX] Extracted {len(pdmx_extracted)}/{len(pdmx_needed_members)} XMLs", flush=True)
+
+        # Interleave pools for balanced stratum coverage
+        interleaved = []
+        pools = [lieder_pool, pdmx_harm_pool[:len(selected_pdmx_harm)], sq_pool, bach_pool, selected_pdmx_other]
+        max_len = max((len(p) for p in pools), default=0)
+        for i in range(max_len):
+            for p in pools:
+                if i < len(p):
+                    interleaved.append(p[i])
 
     # Pre-load, XML-rights check, EvalBlocklist melodic fingerprint check, and sanitize candidates
     ready_scores: List[Dict[str, Any]] = []
     prep_stats: collections.Counter[str] = collections.Counter()
     san_dir = work_dir / "sanitized_xml"
     san_dir.mkdir(parents=True, exist_ok=True)
-    needed_ready = max(45, int((n_vrv_target + n_ms_target + n_osmd_target) * 1.25))
+    needed_ready = max(60, int((n_vrv_target + n_ms_target + n_osmd_target) * 1.6))
 
     for idx, cand in enumerate(interleaved):
         if len(ready_scores) >= needed_ready:
@@ -2821,21 +3730,52 @@ def run_pipeline(args: argparse.Namespace) -> Dict[str, Any]:
             prep_stats[f"san_{san_err}"] += 1
             continue
 
-        # Procedural harmony supplement if needed (~8% target)
-        if (
-            not xstats["has_harmony"]
-            and cand["source_id"] in ("dcml_bach_chorales", "openscore_lieder")
-            and (idx % 12 == 0)
-        ):
+        # VARIANCE.md v3 §1.3: 70/30 transposed vs concert-pitch toggle & >=2-3% mid-piece doubling
+        tr_rng = random.Random(stream_seed(args.seed, "transposition", cand["score_id"]))
+        tr_mode = "concert_pitch" if tr_rng.random() < args.concert_pitch_rate else "transposed"
+        do_doubling = tr_rng.random() < args.doubling_rate
+        tr_bytes, tr_info = apply_transposition_and_doubling(
+            san_bytes,
+            mode=tr_mode,
+            seed=stream_seed(args.seed, "transposition_apply", cand["score_id"]) & 0x7FFFFFFF,
+            inject_doubling=do_doubling,
+        )
+        if tr_bytes != san_bytes:
+            san_bytes, san_sha, xstats, san_err = sanitize_musicxml(tr_bytes)
+            if san_err or not san_bytes or not san_sha:
+                continue
+
+        # Procedural harmony supplement (~8% target on scores without <harmony>, §1.4 [0.06, 0.10] band)
+        if not xstats["has_harmony"] and (idx % 12 == 0):
             harm_bytes = inject_procedural_harmonies(san_bytes, stream_seed(args.seed, "proc_harm", cand["score_id"]))
             san_bytes, san_sha, xstats, san_err = sanitize_musicxml(harm_bytes)
             if san_err or not san_bytes or not san_sha:
                 continue
 
+        # VARIANCE.md v3 §1.4: Jazz chord shorthand (Δ/ø/-7) & Continental H/B visual renders
+        harm_style_info: Dict[str, Any] = {
+            "jazz_shorthand_applied": False,
+            "continental_hb_applied": False,
+            "harmonies_styled": 0,
+        }
+        if xstats["has_harmony"]:
+            st_bytes, harm_style_info = style_harmonies_v3(
+                san_bytes,
+                seed=stream_seed(args.seed, "harm_style", cand["score_id"]) & 0x7FFFFFFF,
+                jazz_rate=args.jazz_harm_rate,
+                continental_rate=args.continental_harm_rate,
+            )
+            if st_bytes != san_bytes:
+                san_bytes, san_sha, xstats, san_err = sanitize_musicxml(st_bytes)
+                if san_err or not san_bytes or not san_sha:
+                    continue
+
         san_path = san_dir / f"s_{idx:05d}_{san_sha[:12]}.musicxml"
         san_path.write_bytes(san_bytes)
         cand = dict(cand)
         cand["sha256"] = src_sha
+        cand["_transposition_info"] = tr_info
+        cand["_harmony_style_info"] = harm_style_info
         ready_scores.append(
             {
                 "cand": cand,
@@ -2866,13 +3806,14 @@ def run_pipeline(args: argparse.Namespace) -> Dict[str, Any]:
 
     # --- 1. OSMD (10%) ---
     osmd_selected: List[Dict[str, Any]] = []
-    for s in osmd_pool:
-        if len(osmd_selected) >= n_osmd_target + 8:
-            break
-        s_copy = dict(s)
-        s_copy["render_seed"] = stream_seed(args.seed, "osmd", s["score_stem"]) & 0x7FFFFFFF
-        osmd_selected.append(s_copy)
-        used_stems.add(s["score_stem"])
+    if n_osmd_target > 0:
+        for s in osmd_pool:
+            if len(osmd_selected) >= n_osmd_target + 8:
+                break
+            s_copy = dict(s)
+            s_copy["render_seed"] = stream_seed(args.seed, "osmd", s["score_stem"]) & 0x7FFFFFFF
+            osmd_selected.append(s_copy)
+            used_stems.add(s["score_stem"])
 
     if osmd_selected:
         print(f"[OSMD] Rendering {len(osmd_selected)} single-page scores (<=32 bars)...", flush=True)
@@ -2906,26 +3847,31 @@ def run_pipeline(args: argparse.Namespace) -> Dict[str, Any]:
     ms_rng = random.Random(stream_seed(args.seed, "ms_plan", "batch"))
     # Prefer <= 2 pages per score so we get rich score diversity; quantize DPI to bucket centers for fast -j batching
     _MS_DPI_BUCKETS = (130, 175, 225, 280)
-    for s in ms_candidates[: max(n_ms_target, 14)]:
-        m_font = MUSESCORE_ENGRAVING_FONTS[len(ms_jobs) % len(MUSESCORE_ENGRAVING_FONTS)]
-        t_font = MUSESCORE_TEXT_FONTS[len(ms_jobs) % len(MUSESCORE_TEXT_FONTS)]
-        pg_size = list(PAGE_SIZE_MM.keys())[len(ms_jobs) % len(PAGE_SIZE_MM)]
-        raw_dpi = sample_dpi_bucket(ms_rng, s["n_staves"], pg_size)
-        dpi = min(_MS_DPI_BUCKETS, key=lambda d: abs(d - raw_dpi))
-        ms_jobs.append(
-            {
-                **s,
-                "music_font": m_font,
-                "text_font": t_font,
-                "page_size": pg_size,
-                "dpi": dpi,
-                "max_pages": 2,
-                "render_seed": stream_seed(args.seed, "musescore4", s["score_stem"]) & 0x7FFFFFFF,
-            }
-        )
-        used_stems.add(s["score_stem"])
-        if len(ms_jobs) >= max(10, int(n_ms_target * 0.85)):
-            break
+    if n_ms_target > 0:
+        for s in ms_candidates[: max(n_ms_target, 14)]:
+            m_font = MUSESCORE_ENGRAVING_FONTS[len(ms_jobs) % len(MUSESCORE_ENGRAVING_FONTS)]
+            t_font = MUSESCORE_TEXT_FONTS[len(ms_jobs) % len(MUSESCORE_TEXT_FONTS)]
+            geom = sample_layout_geometry(ms_rng, s["n_staves"], landscape_rate=args.landscape_rate)
+            pg_size = geom["page_size"]
+            raw_dpi = sample_dpi_bucket(ms_rng, s["n_staves"], pg_size)
+            dpi = min(_MS_DPI_BUCKETS, key=lambda d: abs(d - raw_dpi))
+            ms_jobs.append(
+                {
+                    **s,
+                    "music_font": m_font,
+                    "text_font": t_font,
+                    "page_size": pg_size,
+                    "margin_frac": geom["margin_frac"],
+                    "layout_profile": geom["layout_profile"],
+                    "spacing_profile": geom["spacing_profile"],
+                    "dpi": dpi,
+                    "max_pages": int(args.max_pages_per_score),
+                    "render_seed": stream_seed(args.seed, "musescore4", s["score_stem"]) & 0x7FFFFFFF,
+                }
+            )
+            used_stems.add(s["score_stem"])
+            if len(ms_jobs) >= max(10, int(n_ms_target * 0.90)):
+                break
 
     if ms_jobs:
         print(f"[MUSESCORE4] Rendering {len(ms_jobs)} scores across 6 engraving fonts...", flush=True)
@@ -2969,8 +3915,9 @@ def run_pipeline(args: argparse.Namespace) -> Dict[str, Any]:
             out_dir=pages_dir,
             page_stem_prefix=s["score_stem"],
             seed=r_seed,
-            max_pages_to_sample=2,
+            max_pages_to_sample=int(args.max_pages_per_score),
             save_svg=save_svg,
+            landscape_rate=args.landscape_rate,
         )
         if verr:
             rej_counts[f"vrv:{verr.split(':')[0]}"] += 1
@@ -3001,6 +3948,7 @@ def run_pipeline(args: argparse.Namespace) -> Dict[str, Any]:
         master_seed=args.seed,
         mscz_rs_commit=mscz_rs_commit,
         photo_rate=0.50,
+        landscape_rate=args.landscape_rate,
     )
     all_rows.extend(nc_rows)
     print(f"[NEG_CONTROL] Generated {len(nc_rows)}/{n_nc_target} pages", flush=True)
@@ -3028,7 +3976,35 @@ def run_pipeline(args: argparse.Namespace) -> Dict[str, Any]:
     # Aggregate scorecard
     by_engraver = collections.Counter(r["provenance"]["engraver"] for r in all_rows)
     by_domain = collections.Counter(r["domain"] for r in all_rows)
+    by_orientation = collections.Counter(r.get("orientation", "unknown") for r in all_rows)
+    by_tier = collections.Counter(r.get("tier", "unknown") for r in all_rows)
+    by_era = collections.Counter(r.get("era", "unknown") for r in all_rows)
+    by_capture = collections.Counter(r.get("capture", "unknown") for r in all_rows)
     photo_cnt = sum(1 for r in all_rows if r["provenance"].get("degraded"))
+    widths = [int(r.get("width") or 0) for r in all_rows]
+    max_width_px = max(widths) if widths else 0
+    gt_2480_pages = sum(1 for w in widths if w > MAX_IMAGE_WIDTH)
+    schema_ok_cnt = sum(1 for r in all_rows if validate_canonical_row_schema(r) is None)
+    tr_modes = collections.Counter(
+        (r.get("provenance") or {}).get("transposition_info", {}).get("transposition_mode", "none")
+        for r in all_rows
+        if r.get("domain") != "neg_control" and isinstance((r.get("provenance") or {}).get("transposition_info"), dict)
+    )
+    doubling_cnt = sum(
+        1 for r in all_rows
+        if isinstance((r.get("provenance") or {}).get("transposition_info"), dict)
+        and r["provenance"]["transposition_info"].get("doubling_injected")
+    )
+    jazz_harm_cnt = sum(
+        1 for r in all_rows
+        if isinstance((r.get("provenance") or {}).get("harmony_style_info"), dict)
+        and r["provenance"]["harmony_style_info"].get("jazz_shorthand_applied")
+    )
+    cont_harm_cnt = sum(
+        1 for r in all_rows
+        if isinstance((r.get("provenance") or {}).get("harmony_style_info"), dict)
+        and r["provenance"]["harmony_style_info"].get("continental_hb_applied")
+    )
     l3_totals = collections.Counter()
     harm_pages = 0
     for r in all_rows:
@@ -3060,8 +4036,19 @@ def run_pipeline(args: argparse.Namespace) -> Dict[str, Any]:
         "elapsed_s": round(time.time() - t0, 1),
         "mscz_rs_commit": mscz_rs_commit,
         "total_pages": len(all_rows),
+        "max_width_px": max_width_px,
+        "gt_2480_pages": gt_2480_pages,
+        "canonical_schema_pass_rate": round(schema_ok_cnt / max(1, len(all_rows)), 4),
         "by_engraver": dict(by_engraver),
         "by_domain": dict(by_domain),
+        "by_capture": dict(by_capture),
+        "by_orientation": dict(by_orientation),
+        "by_tier": dict(by_tier),
+        "by_era": dict(by_era),
+        "transposition_modes": dict(tr_modes),
+        "doubling_injected_pages": doubling_cnt,
+        "jazz_harm_pages": jazz_harm_cnt,
+        "continental_harm_pages": cont_harm_cnt,
         "photo_pages": photo_cnt,
         "clean_pages": len(all_rows) - photo_cnt,
         "photo_rate_actual": round(photo_cnt / max(1, len(all_rows)), 4),
@@ -3085,12 +4072,22 @@ def run_pipeline(args: argparse.Namespace) -> Dict[str, Any]:
 
 
 def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
-    ap = argparse.ArgumentParser(description="Full Native bekern-full Re-Render Builder v1")
+    ap = argparse.ArgumentParser(description="Full Native bekern-full Re-Render Builder v1 (VARIANCE.md v3)")
     ap.add_argument("--out-dir", type=str, default=str(RERENDER_ROOT / "smoke50"))
+    ap.add_argument("--input-dir", type=str, default=None, help="Optional directory of manifest.jsonl/MusicXML scores (e.g. digital_scores_instruments)")
     ap.add_argument("--smoke-50", action="store_true", help="Run 50-page + 4 NC stratified smoke gate")
     ap.add_argument("--target-printed", type=int, default=10000)
     ap.add_argument("--target-neg-control", type=int, default=400)
+    ap.add_argument("--verovio-weight", type=float, default=0.60, help="Live renderer weight for Verovio (default 0.60)")
+    ap.add_argument("--musescore-weight", type=float, default=0.30, help="Live renderer weight for MuseScore 4 (default 0.30)")
+    ap.add_argument("--osmd-weight", type=float, default=0.10, help="Live renderer weight for OSMD (default 0.10)")
     ap.add_argument("--photo-rate", type=float, default=0.65)
+    ap.add_argument("--landscape-rate", type=float, default=0.34, help="Target landscape page fraction (VARIANCE.md §2.2: 0.30-0.38)")
+    ap.add_argument("--concert-pitch-rate", type=float, default=0.30, help="Concert-pitch share vs transposed (VARIANCE.md §1.3: 30/70)")
+    ap.add_argument("--doubling-rate", type=float, default=0.03, help="Mid-piece doubling injection rate (VARIANCE.md §1.3: >=2-3%%)")
+    ap.add_argument("--jazz-harm-rate", type=float, default=0.20, help="Jazz chord shorthand rate on <harm> scores (VARIANCE.md §1.4: >=15%%)")
+    ap.add_argument("--continental-harm-rate", type=float, default=0.10, help="Continental H/B visual rate on <harm> scores (VARIANCE.md §1.4: >=8%%)")
+    ap.add_argument("--max-pages-per-score", type=int, default=2)
     ap.add_argument("--seed", type=int, default=20261202)
     ap.add_argument("--resume", action="store_true")
     ap.add_argument("--pack-shards", action="store_true")
