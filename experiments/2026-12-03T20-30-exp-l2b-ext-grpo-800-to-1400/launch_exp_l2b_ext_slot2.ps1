@@ -1,4 +1,4 @@
-param(
+﻿param(
     [string]$sess = "exp-l2b-ext-slot2",
     [string]$InitHfPath = "checkpoints/exp_l2b_grpo_v2_drgrpo_unlabeled/step_000800.pt",
     [string]$Tag = "exp_l2b_ext_grpo_800_1400",
@@ -108,14 +108,13 @@ if ($DryRun) {
     exit 0
 }
 
-# Provision Colab Slot 2 (Rounds 1-10: A100 -> H100; Rounds 11-20: allow L4 fallback)
+# Provision Colab Slot 2 (Strictly H100 -> A100 ONLY — NO L4 fallback!)
 $env:COLAB_CLI_ASSIGN_RETRIES = "0"
 $ErrorActionPreference = "Continue"
 $created = $false
-for ($round = 1; $round -le 20; $round++) {
-    $tiers = if ($round -le 10) { @("A100", "H100") } else { @("A100", "H100", "L4") }
-    foreach ($gpu in $tiers) {
-        Write-Output "[$sess] Round $round/20: Attempting Colab GPU=$gpu for $sess..."
+for ($round = 1; $round -le 30; $round++) {
+    foreach ($gpu in @("H100", "A100")) {
+        Write-Output "[$sess] Round $round/30: Attempting Colab GPU=$gpu for $sess..."
         & .\.venv\Scripts\colab.exe new -s $sess --gpu $gpu
         if ($LASTEXITCODE -eq 0) {
             Write-Output "[$sess] Provisioned $gpu for $sess!"
@@ -125,11 +124,11 @@ for ($round = 1; $round -le 20; $round++) {
         Start-Sleep -Seconds 5
     }
     if ($created) { break }
-    Write-Output "[$sess] Transient 503 on $($tiers -join '/'); waiting 60s before retry..."
+    Write-Output "[$sess] Transient 503 on H100/A100; waiting 60s before retry..."
     Start-Sleep -Seconds 60
 }
 if (-not $created) {
-    Write-Error "Failed to provision A100/H100/L4 for $sess after 20 rounds"
+    Write-Error "Failed to provision H100/A100 for $sess after 30 rounds"
     exit 1
 }
 
