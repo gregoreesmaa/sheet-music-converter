@@ -1527,6 +1527,7 @@ def audit_rows(
     p_on: float = 0.0,
     min_distribution_rows: int = 20,
     require_v3_schema: bool = False,
+    require_bekern_full: bool = False,
     check_pixels: bool = True,
     pixel_sample_n: int = 200,
     canon_sample_n: int = 500,
@@ -1582,6 +1583,10 @@ def audit_rows(
     l3_bad_mask_count = 0
     l3_mask15_incomplete_count = 0
     l3_schema_full_leak_count = 0
+    pre_bekern_full_l3_poison_count = 0
+    pre_bekern_full_l3_poison_samples: List[str] = []
+    non_bekern_full_count = 0
+    non_bekern_full_samples: List[str] = []
     l3_oov_count = 0
     l3_fsa_fail_count = 0
     l3_tok_overflow_count = 0
@@ -1810,7 +1815,7 @@ def audit_rows(
                 if harm_spans or row.get("has_harm") or int(l3c.get("harm", 0) or 0) > 0:
                     printed_harm_pages += 1
 
-        # Axis 5.2: L3 non-poisoning
+        # Axis 5.2: L3 non-poisoning & pre-bekern-full guards
         if lmask is not None:
             if not isinstance(lmask, int) or isinstance(lmask, bool) or lmask not in CANONICAL_LAYER_MASKS:
                 l3_bad_mask_count += 1
@@ -1819,6 +1824,41 @@ def audit_rows(
                     l3_mask15_incomplete_count += 1
                 elif isinstance(row.get("l3_tags_rendered_count"), int) and row["l3_tags_rendered_count"] < 6:
                     l3_mask15_incomplete_count += 1
+
+        if domain != "neg_control":
+            bv_norm = str(row.get("bekern_version") or "").strip().lower()
+            has_beks = isinstance(bekerns, list) and len(bekerns) > 0
+            s0_txt = resolve_bekern_entry(bekerns[0], cache=bekern_cache) if has_beks else None
+            s0_has_schema_full = isinstance(s0_txt, str) and s0_txt.startswith("<schema:full>")
+            declares_full = (lmask == 15) or (bv_norm in ("full", "bekern-full"))
+
+            # Always-on [P0]: music row declaring layer_mask==15 or bekern_version=="full"
+            # MUST start with <schema:full> on bekerns[0].
+            if has_beks and declares_full and s0_txt is not None and not s0_has_schema_full:
+                pre_bekern_full_l3_poison_count += 1
+                if len(pre_bekern_full_l3_poison_samples) < 10:
+                    head_snip = s0_txt[:32].replace("\n", " ")
+                    pre_bekern_full_l3_poison_samples.append(
+                        f"row {idx}:layer_mask={lmask},bv={bv_norm or 'unset'},s0={head_snip!r}"
+                    )
+
+            # Opt-in [P0] (--require-bekern-full): reject ANY pre-bekern-full music row.
+            if require_bekern_full:
+                nf_reasons: List[str] = []
+                if not has_beks:
+                    nf_reasons.append("empty_bekerns")
+                elif s0_txt is None:
+                    nf_reasons.append("unresolved_bekern_s0")
+                elif not s0_has_schema_full:
+                    nf_reasons.append("missing_schema_full_on_s0")
+                if bv_norm not in ("full", "bekern-full"):
+                    nf_reasons.append(f"bekern_version={bv_norm or 'unset'}")
+                if lmask != 15:
+                    nf_reasons.append(f"layer_mask={lmask}")
+                if nf_reasons:
+                    non_bekern_full_count += 1
+                    if len(non_bekern_full_samples) < 10:
+                        non_bekern_full_samples.append(f"row {idx}:{','.join(nf_reasons)}")
 
         if isinstance(bekerns, list) and bekerns:
             resolved_sys: List[Tuple[int, str]] = []
@@ -2197,6 +2237,20 @@ def audit_rows(
         add_p0(5, "l3_mask15_incomplete", f"{l3_mask15_incomplete_count} rows have `layer_mask=15` without all 6 L3 tags rendered.")
     if l3_schema_full_leak_count > 0:
         add_p0(5, "l3_schema_full_not_s00_only", f"{l3_schema_full_leak_count} systems have `<schema:full>` outside `bekerns[0]`.")
+    if pre_bekern_full_l3_poison_count > 0:
+        add_p0(
+            5,
+            "pre_bekern_full_l3_poison",
+            f"{pre_bekern_full_l3_poison_count} music rows declare `layer_mask=15` or `bekern_version=full` without `<schema:full>` on `bekerns[0]`.",
+            pre_bekern_full_l3_poison_samples,
+        )
+    if require_bekern_full and non_bekern_full_count > 0:
+        add_p0(
+            5,
+            "require_bekern_full_violation",
+            f"{non_bekern_full_count} music rows are pre-bekern-full (missing `<schema:full>` on `bekerns[0]`, `bekern_version != 'full'`, or `layer_mask != 15`).",
+            non_bekern_full_samples,
+        )
     if l3_oov_count > 0:
         add_p0(5, "l3_oov_tokens", f"{l3_oov_count} rows have OOV tokens (`oov_count > 0`).")
     if l3_fsa_fail_count > 0:
@@ -2355,6 +2409,13 @@ def audit_rows(
             "violation_count": v3_schema_fail_count,
             "samples": v3_schema_samples,
         },
+        "bekern_full_audit": {
+            "enforced": require_bekern_full,
+            "l3_poison_count": pre_bekern_full_l3_poison_count,
+            "l3_poison_samples": pre_bekern_full_l3_poison_samples,
+            "non_full_music_count": non_bekern_full_count,
+            "non_full_music_samples": non_bekern_full_samples,
+        },
         "license_compliance": {
             "compliant_count": license_ok,
             "non_compliant_count": license_bad,
@@ -2438,6 +2499,11 @@ def main(argv: Optional[List[str]] = None) -> int:
     ap.add_argument("--read-image-dims", action="store_true", help="Read image headers via PIL when width/height are missing.")
     ap.add_argument("--strict", action="store_true", help="Exit with code 2 if ANY [P0] blocker is detected.")
     ap.add_argument("--require-v3-schema", action="store_true", help="Enforce 14-field Canonical Row Schema (§6.2) as a [P0] blocker.")
+    ap.add_argument(
+        "--require-bekern-full",
+        action="store_true",
+        help="Opt-in [P0] blocker: reject ANY non-neg_control music row missing `<schema:full>` on `bekerns[0]`, `bekern_version != 'full'`, or `layer_mask != 15`.",
+    )
     ap.add_argument("--p-on", type=float, default=0.0, help="Online phone-photo augmentation probability (default 0.0).")
     ap.add_argument("--min-distribution-rows", type=int, default=20, help="Minimum rows required to evaluate corpus-ratio P0 gates (default 20).")
     ap.add_argument("--no-check-pixels", action="store_true", help="Disable PIL pixel-hygiene spot check on local files.")
@@ -2471,6 +2537,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         p_on=args.p_on,
         min_distribution_rows=args.min_distribution_rows,
         require_v3_schema=args.require_v3_schema,
+        require_bekern_full=args.require_bekern_full,
         check_pixels=not args.no_check_pixels,
         pixel_sample_n=args.pixel_sample_n,
         canon_sample_n=args.canon_sample_n,

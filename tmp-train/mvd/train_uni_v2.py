@@ -100,12 +100,14 @@ from uni_omr import (  # noqa: E402
     _lr_for_step,
     _make_synthetic_batch,
     _strip_group_key,
+    _bekern_entry_starts_with_schema_full,
     classify_fullpage_bucket,
     collate_uni_batch,
     compute_aug_curriculum_state,
     compute_epoch_repeat_stats,
     compute_token_f1,
     decode_uni,
+    filter_require_bekern_full_pairs,
     discover_fullpage_pairs,
     filter_fullpage_pairs_by_systems,
     discover_strip_pairs,
@@ -3829,13 +3831,23 @@ def _check_startup_eval_leakage(fp_pairs: Sequence[Tuple[Any, ...]]) -> None:
     )
 
 
-def load_fullpage_manifest_rows(manifest_path: Path) -> List[Tuple[Any, ...]]:
-    """Load full-page manifest JSONL rows, resolving relative paths against ``manifest_path.parent``."""
+def load_fullpage_manifest_rows(
+    manifest_path: Path,
+    *,
+    require_bekern_full_gt: bool = False,
+) -> List[Tuple[Any, ...]]:
+    """Load full-page manifest JSONL rows, resolving relative paths against ``manifest_path.parent``.
+
+    When ``require_bekern_full_gt=True``, strictly drops any non-``neg_control`` row whose
+    ``bekerns[0]`` does not begin with ``<schema:full>`` or ``bekern_version != 'full'``,
+    logging exact dropped counts by source.
+    """
     mp = Path(manifest_path)
     if not mp.is_file():
         return []
     base_dir = mp.resolve().parent
     rows: List[Tuple[Any, ...]] = []
+    dropped_by_source: Dict[str, int] = {}
     for raw_line in mp.read_text(encoding="utf-8").splitlines():
         raw_line = raw_line.strip()
         if not raw_line:
@@ -3853,11 +3865,25 @@ def load_fullpage_manifest_rows(manifest_path: Path) -> List[Tuple[Any, ...]]:
         domain = str(rec.get("domain", "")).strip().lower()
         bekern_version = str(rec.get("bekern_version", "v2a")).strip().lower()
         has_valid_beks = bool(beks) and all(b.is_file() for b in beks)
-        if img_p.is_file() and (has_valid_beks or (not beks and _is_neg_control_row(img_p, domain))):
+        is_neg = (not beks) and _is_neg_control_row(img_p, domain)
+        if img_p.is_file() and (has_valid_beks or is_neg):
+            if require_bekern_full_gt and not is_neg:
+                is_full_ver = bekern_version in ("full", "bekern-full")
+                has_s0_full = bool(beks) and _bekern_entry_starts_with_schema_full(beks[0])
+                if not (is_full_ver and has_s0_full):
+                    src_k = str(rec.get("source_id") or "").strip() or f"{domain or 'unknown'}:{img_p.parent.name}"
+                    dropped_by_source[src_k] = dropped_by_source.get(src_k, 0) + 1
+                    continue
             if rec.get("layer_mask") is not None:
                 rows.append((img_p, beks, domain, bekern_version, int(rec["layer_mask"])))
             else:
                 rows.append((img_p, beks, domain, bekern_version))
+    if dropped_by_source:
+        print(
+            f"[WARN] [v2-data] --require-bekern-full-gt dropped {sum(dropped_by_source.values())} "
+            f"pre-bekern-full rows from {mp.name} ({len(rows)} kept); dropped_by_source={dropped_by_source}",
+            flush=True,
+        )
     return rows
 
 
@@ -3899,12 +3925,23 @@ def _build_datasets_and_iters(
                 seed=args.seed,
             )
 
+    require_bekern_full_gt = bool(getattr(args, "require_bekern_full_gt", False))
     if args.fullpage_dirs or args.fullpage_manifest:
         fp_pairs: List[Tuple[Any, ...]] = []
         if args.fullpage_dirs:
-            fp_pairs.extend(discover_fullpage_pairs(args.fullpage_dirs))
+            dir_pairs = discover_fullpage_pairs(args.fullpage_dirs)
+            if require_bekern_full_gt and dir_pairs:
+                dir_pairs, _, _ = filter_require_bekern_full_pairs(
+                    dir_pairs, log_prefix="[v2-data:fullpage_dirs]"
+                )
+            fp_pairs.extend(dir_pairs)
         if args.fullpage_manifest:
-            fp_pairs.extend(load_fullpage_manifest_rows(Path(args.fullpage_manifest)))
+            fp_pairs.extend(
+                load_fullpage_manifest_rows(
+                    Path(args.fullpage_manifest),
+                    require_bekern_full_gt=require_bekern_full_gt,
+                )
+            )
         max_sys_cap = int(getattr(args, "max_systems_per_page", 16))
         if fp_pairs and max_sys_cap > 0:
             fp_pairs, n_dropped_sys = filter_fullpage_pairs_by_systems(
@@ -3995,6 +4032,7 @@ def _build_datasets_and_iters(
             rism_fda_beta=rism_fda_beta,
             canonicalize_strips=canonicalize_strips,
             aug_curriculum_ramp=aug_curriculum_ramp,
+            require_bekern_full_gt=require_bekern_full_gt,
         )
         if aug_curriculum_ramp:
             st_train_ds.set_aug_curriculum_step(float(init_step_frac))
@@ -4064,6 +4102,7 @@ def _build_datasets_and_iters(
             rism_fda_beta=rism_fda_beta,
             canonicalize_strips=canonicalize_strips,
             aug_curriculum_ramp=aug_curriculum_ramp,
+            require_bekern_full_gt=require_bekern_full_gt,
         )
         if aug_curriculum_ramp:
             hw_train_ds.set_aug_curriculum_step(float(init_step_frac))
@@ -4196,6 +4235,7 @@ def _build_datasets_and_iters(
             rism_fda_beta=rism_fda_beta,
             bekern_full=use_bekern_full_ds,
             aug_curriculum_ramp=aug_curriculum_ramp,
+            require_bekern_full_gt=require_bekern_full_gt,
         )
         if aug_curriculum_ramp:
             init_aug_st = fp_train_ds.set_aug_curriculum_step(float(init_step_frac))
@@ -5903,6 +5943,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
     )
     p.add_argument("--fullpage-dirs", nargs="*", default=[])
     p.add_argument("--fullpage-manifest", type=str, default=None)
+    p.add_argument(
+        "--require-bekern-full-gt",
+        action="store_true",
+        default=False,
+        help="Strictly drop any non-neg_control row whose bekerns[0] does not start with <schema:full> or bekern_version != 'full', logging dropped counts by source.",
+    )
     p.add_argument("--max-systems-per-page", type=int, default=16, help="Drop full-page rows with more than this many systems (default: 16; 0 disables)")
     p.add_argument("--strip-height", type=int, default=192)
     p.add_argument("--max-strip-width", type=int, default=1024)

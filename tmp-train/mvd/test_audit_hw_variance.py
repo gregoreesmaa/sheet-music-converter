@@ -676,3 +676,84 @@ def test_r2_fixes_crlf_bekern_strip_and_unresolved_remote_harm_denom(tmp_path: P
     rep_remote = ahv.audit_rows(remote_rows)
     assert rep_remote["harm_audit"]["printed_bekern_pages"] == 0
     assert "harm_page_rate" not in {b["code"] for b in rep_remote["p0_blockers"]}
+
+
+def test_pre_bekern_full_l3_poison_always_on_and_require_bekern_full_gate(tmp_path: Path):
+    # 1. Always-on [P0] pre_bekern_full_l3_poison: music row declaring layer_mask=15 or bekern_version=full
+    #    without <schema:full> on bekerns[0] MUST fail Exit 2 even without --require-bekern-full.
+    v2a_file = tmp_path / "legacy_s00.txt"
+    v2a_file.write_text("<schema:v2a> clef-G-2 key+0 time-4-4 quarter C 4 bar\n", encoding="utf-8")
+
+    r_poison_lm15 = _make_v3_row(
+        1,
+        bekerns=["clef-G-2 key+0 time-4-4 quarter C 4 bar"],
+        layer_mask=15,
+        bekern_version="v2a",
+    )
+    r_poison_bv_full = _make_v3_row(
+        2,
+        bekerns=[str(v2a_file)],
+        layer_mask=14,
+        bekern_version="full",
+    )
+    rep_poison = ahv.audit_rows([r_poison_lm15, r_poison_bv_full])
+    codes_poison = {b["code"] for b in rep_poison["p0_blockers"]}
+    assert "pre_bekern_full_l3_poison" in codes_poison
+    assert rep_poison["bekern_full_audit"]["l3_poison_count"] == 2
+
+    mf_poison = tmp_path / "poison.jsonl"
+    mf_poison.write_text(json.dumps(r_poison_lm15) + "\n", encoding="utf-8")
+    assert ahv.main([str(mf_poison), "--strict"]) == 2
+
+    # 2. Legacy v2a row (layer_mask=14, bekern_version="v2a", <schema:v2a>):
+    #    passes without --require-bekern-full, FAILS Exit 2 with --require-bekern-full.
+    r_legacy_ok = _make_v3_row(
+        3,
+        bekerns=[str(v2a_file)],
+        layer_mask=14,
+        bekern_version="v2a",
+    )
+    rep_leg_off = ahv.audit_rows([r_legacy_ok], require_bekern_full=False)
+    assert "pre_bekern_full_l3_poison" not in {b["code"] for b in rep_leg_off["p0_blockers"]}
+    assert "require_bekern_full_violation" not in {b["code"] for b in rep_leg_off["p0_blockers"]}
+
+    rep_leg_on = ahv.audit_rows([r_legacy_ok], require_bekern_full=True)
+    assert "require_bekern_full_violation" in {b["code"] for b in rep_leg_on["p0_blockers"]}
+    assert rep_leg_on["bekern_full_audit"]["non_full_music_count"] == 1
+
+    mf_leg = tmp_path / "legacy_v2a.jsonl"
+    mf_leg.write_text(json.dumps(r_legacy_ok) + "\n", encoding="utf-8")
+    assert ahv.main([str(mf_leg), "--strict"]) == 0
+    assert ahv.main([str(mf_leg), "--strict", "--require-bekern-full"]) == 2
+
+    # 3. Pure bekern-full music row + neg_control (bekerns=[], layer_mask=15) PASSES --require-bekern-full!
+    full_file = tmp_path / "full_s00.txt"
+    full_file.write_text("<schema:full> clef-G-2 key+0 time-4-4 quarter C 4 bar\n", encoding="utf-8")
+    r_pure_full = _make_v3_row(
+        4,
+        bekerns=[str(full_file)],
+        layer_mask=15,
+        bekern_version="full",
+    )
+    r_nc = _make_v3_row(
+        5,
+        domain="neg_control",
+        bekerns=[],
+        layer_mask=15,
+        xml_ref=None,
+        tier="neg_control",
+    )
+    mf_clean = tmp_path / "pure_full_and_nc.jsonl"
+    mf_clean.write_text(
+        json.dumps(r_pure_full) + "\n" + json.dumps(r_nc) + "\n",
+        encoding="utf-8",
+    )
+    assert ahv.main([str(mf_clean), "--strict", "--require-bekern-full"]) == 0
+
+    # 4. Pure <schema:full> text with wrong bekern_version or layer_mask!=15 still fails --require-bekern-full.
+    r_wrong_bv = _make_v3_row(6, bekerns=[str(full_file)], layer_mask=15, bekern_version="v2a")
+    r_wrong_lm = _make_v3_row(7, bekerns=[str(full_file)], layer_mask=14, bekern_version="full")
+    rep_meta = ahv.audit_rows([r_wrong_bv, r_wrong_lm], require_bekern_full=True)
+    assert "require_bekern_full_violation" in {b["code"] for b in rep_meta["p0_blockers"]}
+    assert rep_meta["bekern_full_audit"]["non_full_music_count"] == 2
+

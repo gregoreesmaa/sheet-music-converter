@@ -865,3 +865,92 @@ def test_r2_fixes_resume_vocab_grad_ckpt_eval_mbr_part_name_and_grpo_resume(tmp_
     )
     assert grpo.build_config_from_args(args_res_746).vocab_size == 746
 
+
+# ---------------------------------------------------------------------------
+# (e) Pre-bekern-full runtime defense-in-depth (--require-bekern-full-gt & L3 clamp)
+# ---------------------------------------------------------------------------
+
+
+def test_runtime_require_bekern_full_gt_and_l3_poison_auto_clamp(tmp_path: Path, capsys):
+    import json
+    import bekern_full as bf
+
+    # 1. CLI flags default False and opt-in True on both train_uni_v2 and uni_omr
+    assert train_uni_v2.build_arg_parser().parse_args([]).require_bekern_full_gt is False
+    assert train_uni_v2.build_arg_parser().parse_args(["--require-bekern-full-gt"]).require_bekern_full_gt is True
+    assert uni_omr.build_arg_parser().parse_args([]).require_bekern_full_gt is False
+    assert uni_omr.build_arg_parser().parse_args(["--require-bekern-full-gt"]).require_bekern_full_gt is True
+
+    # Build 4 real fixture rows on disk
+    img_full = tmp_path / "pure_full.png"
+    img_poison = tmp_path / "poison_l3.png"
+    img_v2a = tmp_path / "legacy_v2a.png"
+    img_nc = tmp_path / "neg_control_001.png"
+    for p in (img_full, img_poison, img_v2a, img_nc):
+        _make_staff_page(width=128, height=128).save(p)
+
+    bek_full = tmp_path / "pure_full_s00.txt"
+    bek_full.write_text("<schema:full> clef-G-2 key+0 time-4-4 quarter C 4 bar\n", encoding="utf-8")
+    bek_poison = tmp_path / "poison_s00.txt"
+    bek_poison.write_text("clef-G-2 key+0 time-4-4 quarter C 4 bar\n", encoding="utf-8")
+    bek_v2a = tmp_path / "legacy_v2a_s00.txt"
+    bek_v2a.write_text("<schema:v2a> clef-G-2 key+0 time-4-4 quarter C 4 bar\n", encoding="utf-8")
+
+    mf = tmp_path / "mixed_manifest.jsonl"
+    recs = [
+        {"image": str(img_full), "bekerns": [str(bek_full)], "domain": "printed", "bekern_version": "full", "layer_mask": 15, "source_id": "src_full"},
+        {"image": str(img_poison), "bekerns": [str(bek_poison)], "domain": "printed", "bekern_version": "full", "layer_mask": 15, "source_id": "src_poison"},
+        {"image": str(img_v2a), "bekerns": [str(bek_v2a)], "domain": "hw_sim", "bekern_version": "v2a", "layer_mask": 14, "source_id": "src_legacy"},
+        {"image": str(img_nc), "bekerns": [], "domain": "neg_control", "bekern_version": "full", "layer_mask": 15, "source_id": "src_nc"},
+    ]
+    mf.write_text("\n".join(json.dumps(r) for r in recs) + "\n", encoding="utf-8")
+
+    # 2. train_uni_v2.load_fullpage_manifest_rows(require_bekern_full_gt=True) drops pre-full rows & logs by source
+    rows_all = train_uni_v2.load_fullpage_manifest_rows(mf, require_bekern_full_gt=False)
+    assert len(rows_all) == 4
+    rows_strict = train_uni_v2.load_fullpage_manifest_rows(mf, require_bekern_full_gt=True)
+    assert len(rows_strict) == 2
+    kept_names = {p[0].name for p in rows_strict}
+    assert kept_names == {"pure_full.png", "neg_control_001.png"}
+    out_strict = capsys.readouterr().out
+    assert "dropped 2 pre-bekern-full rows" in out_strict
+    assert "src_poison" in out_strict and "src_legacy" in out_strict
+
+    # 3. UniFullPageDataset(require_bekern_full_gt=True) filters pairs & logs exact dropped counts by source
+    ds_strict = uni_omr.UniFullPageDataset(
+        rows_all,
+        fullpage_max_dim=128,
+        augment=False,
+        bekern_full=True,
+        require_bekern_full_gt=True,
+    )
+    assert len(ds_strict) == 2
+    assert sum(ds_strict.dropped_non_bekern_full_counts.values()) == 2
+
+    # 4. Always-on L3 poison auto-clamp (even with require_bekern_full_gt=False):
+    #    poisoned music row (layer_mask=15, bekern_version="full", lacking <schema:full>) MUST clamp to <= 14
+    #    with a loud [WARN], while pure bekern-full and neg_control retain layer_mask=15.
+    ds_guard = uni_omr.UniFullPageDataset(
+        rows_all,
+        fullpage_max_dim=128,
+        augment=False,
+        bekern_full=True,
+        require_bekern_full_gt=False,
+    )
+    _ = capsys.readouterr()  # clear buffer
+    item_full = ds_guard[0]
+    item_poison = ds_guard[1]
+    item_v2a = ds_guard[2]
+    item_nc = ds_guard[3]
+
+    assert item_full["layer_mask"] == 15
+    assert item_poison["layer_mask"] == 14
+    assert (item_poison["layer_mask"] & bf.LAYER_BIT_L3) == 0
+    assert bf.FULL_TOKEN_TO_ID["<schema:full>"] not in item_poison["seq"].tolist()
+    assert item_v2a["layer_mask"] == 14
+    assert item_nc["layer_mask"] == 15
+    assert ds_guard._l3_poison_clamped_count == 1
+    out_guard = capsys.readouterr().out
+    assert "[WARN]" in out_guard and "auto-clamped" in out_guard
+
+

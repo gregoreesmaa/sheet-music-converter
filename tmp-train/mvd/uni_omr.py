@@ -4942,6 +4942,107 @@ def _maybe_canonicalize_bekern(tokens: List[str], enabled: bool) -> List[str]:
     return tokens
 
 
+_NEG_CONTROL_MARKERS: Tuple[str, ...] = ("neg_control", "neg-control", "negative_control")
+
+
+def _bekern_entry_starts_with_schema_full(entry: Any) -> bool:
+    """Fast check whether a bekern file path or inline string begins with ``<schema:full>``."""
+    if isinstance(entry, Path):
+        try:
+            with entry.open("rb") as fh:
+                head = fh.read(64).decode("utf-8", errors="replace").lstrip()
+            return head.startswith("<schema:full>")
+        except Exception:
+            return False
+    if isinstance(entry, str):
+        s = entry.strip()
+        if not s:
+            return False
+        if s.startswith("<schema:full>"):
+            return True
+        if os.path.isfile(s):
+            try:
+                with open(s, "rb") as fh:
+                    head = fh.read(64).decode("utf-8", errors="replace").lstrip()
+                return head.startswith("<schema:full>")
+            except Exception:
+                return False
+    return False
+
+
+def _is_neg_control_fullpage_entry(img_path: Any, domain: str) -> bool:
+    dom = str(domain or "").strip().lower()
+    p_str = str(img_path).replace("\\", "/").lower()
+    return dom in _NEG_CONTROL_MARKERS or any(
+        tok in p_str or tok in dom for tok in _NEG_CONTROL_MARKERS
+    )
+
+
+def filter_require_bekern_full_pairs(
+    pairs: Sequence[Any],
+    *,
+    domains: Optional[Sequence[str]] = None,
+    log_prefix: str = "[UniOMR data]",
+) -> Tuple[List[Any], Optional[List[str]], Dict[str, int]]:
+    """Drop non-``neg_control`` full-page rows lacking ``<schema:full>`` on ``bekerns[0]`` or ``bekern_version=='full'``.
+
+    Returns ``(kept_pairs, kept_domains, dropped_counts_by_source)`` and logs exact dropped counts by source.
+    """
+    kept: List[Any] = []
+    kept_domains: Optional[List[str]] = [] if domains is not None else None
+    dropped_by_source: Dict[str, int] = {}
+
+    for idx, entry in enumerate(pairs):
+        if isinstance(entry, dict):
+            img_path = entry["image"]
+            bekern_paths = entry.get("bekerns", ())
+            if "domain" in entry and entry["domain"] is not None:
+                domain = str(entry["domain"]).strip().lower()
+            elif domains is not None:
+                domain = str(domains[idx]).strip().lower()
+            else:
+                domain = ""
+            bekern_version = str(entry.get("bekern_version", "v2a")).strip().lower()
+            src_label = str(entry.get("source_id") or "").strip()
+        else:
+            img_path, bekern_paths = entry[0], entry[1]
+            if len(entry) > 2:
+                domain = str(entry[2]).strip().lower()
+            elif domains is not None:
+                domain = str(domains[idx]).strip().lower()
+            else:
+                domain = ""
+            bekern_version = str(entry[3]).strip().lower() if len(entry) > 3 else "v2a"
+            src_label = ""
+
+        if not src_label:
+            src_label = f"{domain or 'unknown'}:{Path(img_path).parent.name}"
+
+        if not bekern_paths and _is_neg_control_fullpage_entry(img_path, domain):
+            kept.append(entry)
+            if kept_domains is not None and domains is not None:
+                kept_domains.append(str(domains[idx]).strip().lower())
+            continue
+
+        is_full_ver = bekern_version in ("full", "bekern-full")
+        has_s0_full = bool(bekern_paths) and _bekern_entry_starts_with_schema_full(bekern_paths[0])
+        if is_full_ver and has_s0_full:
+            kept.append(entry)
+            if kept_domains is not None and domains is not None:
+                kept_domains.append(str(domains[idx]).strip().lower())
+        else:
+            dropped_by_source[src_label] = dropped_by_source.get(src_label, 0) + 1
+
+    total_dropped = sum(dropped_by_source.values())
+    if total_dropped > 0:
+        print(
+            f"[WARN] {log_prefix} --require-bekern-full-gt dropped {total_dropped} pre-bekern-full rows "
+            f"({len(kept)} kept); dropped_by_source={dropped_by_source}",
+            flush=True,
+        )
+    return kept, kept_domains, dropped_by_source
+
+
 class UniStripDataset(Dataset):
     """Real single-staff strip dataset ``(png, *-bekern.txt)``."""
 
@@ -4964,8 +5065,33 @@ class UniStripDataset(Dataset):
         canonicalize_strips: bool = False,
         bekern_version: str = "v1",
         aug_curriculum_ramp: bool = False,
+        require_bekern_full_gt: bool = False,
     ) -> None:
-        self.pairs = list(pairs)
+        self.bekern_version = str(bekern_version).strip().lower()
+        self.require_bekern_full_gt = bool(require_bekern_full_gt)
+        self.dropped_non_bekern_full_counts: Dict[str, int] = {}
+        raw_pairs = list(pairs)
+        if self.require_bekern_full_gt:
+            kept_strips: List[Tuple[Path, Path]] = []
+            dropped_src: Dict[str, int] = {}
+            is_full_ver = self.bekern_version in ("full", "bekern-full")
+            for img_p, bek_p in raw_pairs:
+                if is_full_ver and _bekern_entry_starts_with_schema_full(bek_p):
+                    kept_strips.append((img_p, bek_p))
+                else:
+                    src_k = f"{kind}:{Path(img_p).parent.name}"
+                    dropped_src[src_k] = dropped_src.get(src_k, 0) + 1
+            self.pairs = kept_strips
+            self.dropped_non_bekern_full_counts = dropped_src
+            if dropped_src:
+                print(
+                    f"[WARN] [UniStripDataset:{kind}] --require-bekern-full-gt dropped "
+                    f"{sum(dropped_src.values())} pre-bekern-full strips ({len(kept_strips)} kept); "
+                    f"dropped_by_source={dropped_src}",
+                    flush=True,
+                )
+        else:
+            self.pairs = raw_pairs
         self.strip_height = int(strip_height)
         self.max_strip_width = int(max_strip_width)
         self.max_seq_len = int(max_seq_len)
@@ -5124,8 +5250,24 @@ class UniFullPageDataset(Dataset):
         real_hw_photo_aug_prob: Optional[float] = None,
         neg_control_aug_prob: float = 0.50,
         aug_curriculum_ramp: bool = False,
+        require_bekern_full_gt: bool = False,
     ) -> None:
-        self.pairs = list(pairs)
+        self.require_bekern_full_gt = bool(require_bekern_full_gt)
+        self.dropped_non_bekern_full_counts: Dict[str, int] = {}
+        self._l3_poison_clamped_count: int = 0
+        self._l3_poison_clamped_logged: int = 0
+        raw_pairs = list(pairs)
+        raw_domains = [str(d).strip().lower() for d in domains] if domains is not None else None
+        if self.require_bekern_full_gt:
+            kept_p, kept_d, dropped_src = filter_require_bekern_full_pairs(
+                raw_pairs, domains=raw_domains, log_prefix="[UniFullPageDataset]"
+            )
+            self.pairs = kept_p
+            self.domains = kept_d
+            self.dropped_non_bekern_full_counts = dropped_src
+        else:
+            self.pairs = raw_pairs
+            self.domains = raw_domains
         self.fullpage_max_dim = int(fullpage_max_dim)
         self.max_seq_len = int(max_seq_len)
         self.augment = bool(augment)
@@ -5140,7 +5282,6 @@ class UniFullPageDataset(Dataset):
         self._aug_severity: Optional[float] = 0.0 if self.aug_curriculum_ramp else None
         self.multi_scale = bool(multi_scale)
         self.return_uint8 = bool(return_uint8)
-        self.domains = [str(d).strip().lower() for d in domains] if domains is not None else None
         self.rism_style_pool = rism_style_pool
         self.rism_fda_prob = float(max(0.0, min(1.0, rism_fda_prob)))
         self.rism_adain_prob = float(max(0.0, min(1.0, rism_adain_prob)))
@@ -5326,6 +5467,22 @@ class UniFullPageDataset(Dataset):
                 else:
                     layer_mask = int(_bf.SCHEMA_LAYER_BITS["v2a"])
 
+                # Always-on defense-in-depth: NEVER allow a pre-bekern-full music row
+                # (lacking <schema:full> on bekerns[0]) to train with Layer-3 enabled (layer_mask == 15).
+                if raw_parts and detected_schema_tok != "<schema:full>" and (layer_mask & _bf.LAYER_BIT_L3):
+                    orig_lm = layer_mask
+                    layer_mask = int(layer_mask) & ~int(_bf.LAYER_BIT_L3)  # <= 14 (clears L3 bit0)
+                    self._l3_poison_clamped_count += 1
+                    if self._l3_poison_clamped_logged < 20 or (self._l3_poison_clamped_count % 500 == 0):
+                        self._l3_poison_clamped_logged += 1
+                        print(
+                            f"[WARN] [UniFullPageDataset] pre-bekern-full L3 poison guard auto-clamped "
+                            f"layer_mask {orig_lm}->{layer_mask} for non-<schema:full> music row "
+                            f"(domain={domain or 'unknown'}, bv={bekern_version}, detected={detected_schema_tok}, "
+                            f"img={Path(img_path).name}, total_clamped={self._l3_poison_clamped_count})",
+                            flush=True,
+                        )
+
                 if not raw_parts:
                     text_to_enc = ""
                 else:
@@ -5333,8 +5490,6 @@ class UniFullPageDataset(Dataset):
                         schema_tok = detected_schema_tok
                     elif bekern_version == "v1" or layer_mask == _bf.SCHEMA_LAYER_BITS["v1"]:
                         schema_tok = "<schema:v1>"
-                    elif bekern_version in ("full", "bekern-full") or layer_mask == _bf.SCHEMA_LAYER_BITS["full"]:
-                        schema_tok = "<schema:full>"
                     else:
                         schema_tok = "<schema:v2a>"
                     text_to_enc = f"{schema_tok} {full_text}".strip()
@@ -7155,6 +7310,11 @@ def run_train(args: argparse.Namespace, cfg: UniOMRConfig) -> Dict[str, Any]:
                                 fp_pairs.append((img_p, beks, domain, bekern_version, int(rec["layer_mask"])))
                             else:
                                 fp_pairs.append((img_p, beks, domain, bekern_version))
+            require_bekern_full_gt = bool(getattr(args, "require_bekern_full_gt", False))
+            if fp_pairs and require_bekern_full_gt:
+                fp_pairs, _, _ = filter_require_bekern_full_pairs(
+                    fp_pairs, log_prefix="[UniOMR data]"
+                )
             max_sys_cap = int(getattr(args, "max_systems_per_page", 16))
             if fp_pairs and max_sys_cap > 0:
                 fp_pairs, n_dropped_sys = filter_fullpage_pairs_by_systems(
@@ -7228,6 +7388,7 @@ def run_train(args: argparse.Namespace, cfg: UniOMRConfig) -> Dict[str, Any]:
 
         canon_voices = bool(getattr(args, "canonicalize_voices", True))
         aug_curr_ramp = bool(getattr(args, "aug_curriculum_ramp", False))
+        require_bf_gt = bool(getattr(args, "require_bekern_full_gt", False))
         strip_train_ds: Optional[UniStripDataset] = None
         hw_train_ds: Optional[UniStripDataset] = None
         fp_train_ds: Optional[UniFullPageDataset] = None
@@ -7243,6 +7404,7 @@ def run_train(args: argparse.Namespace, cfg: UniOMRConfig) -> Dict[str, Any]:
                 return_uint8=True,
                 canonicalize_voices=canon_voices,
                 aug_curriculum_ramp=aug_curr_ramp,
+                require_bekern_full_gt=require_bf_gt,
             )
             strip_val_ds = UniStripDataset(
                 st_va,
@@ -7295,6 +7457,7 @@ def run_train(args: argparse.Namespace, cfg: UniOMRConfig) -> Dict[str, Any]:
                 return_uint8=True,
                 canonicalize_voices=canon_voices,
                 aug_curriculum_ramp=aug_curr_ramp,
+                require_bekern_full_gt=require_bf_gt,
             )
             hw_strip_val_ds = UniStripDataset(
                 hw_va,
@@ -7355,6 +7518,7 @@ def run_train(args: argparse.Namespace, cfg: UniOMRConfig) -> Dict[str, Any]:
                 return_uint8=True,
                 canonicalize_voices=canon_voices,
                 aug_curriculum_ramp=aug_curr_ramp,
+                require_bekern_full_gt=require_bf_gt,
             )
             fullpage_val_ds = UniFullPageDataset(
                 fp_va,
@@ -8099,6 +8263,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--fullpage-frac", type=float, default=0.65, help="Fraction of mixed-curriculum steps sampled from fullpage data when both strips and fullpage exist (default: 0.65)")
     p.add_argument("--fullpage-dirs", nargs="*", default=[], help="Directories of full-page training pairs")
     p.add_argument("--fullpage-manifest", type=str, default=None, help="Path to full-page manifest.jsonl")
+    p.add_argument(
+        "--require-bekern-full-gt",
+        action="store_true",
+        default=False,
+        help="Strictly drop any non-neg_control row whose bekerns[0] does not start with <schema:full> or bekern_version != 'full', logging dropped counts by source.",
+    )
     p.add_argument("--max-systems-per-page", type=int, default=16, help="Drop full-page rows with more than this many systems (default: 16; 0 disables)")
     p.add_argument("--stratified-fullpage", action="store_true", help="Enable 5-bucket domain/renderer-stratified full-page sampling (legacy_printed 26%%, multi_renderer_printed 22%%, rare_printed 7%%, synth_hw 27%%, real_hw 18%%)")
     p.add_argument("--uv-mask-dir", type=str, default=None, help="Directory of photo-degrade UV flow masks")
