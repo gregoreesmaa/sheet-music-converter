@@ -66,7 +66,7 @@ BG_FLAT_DOWNSAMPLE = 4
 BG_FLAT_CLOSE_SIZE = 7
 BG_FLAT_BLUR_RADIUS = 12.0
 BG_FLAT_MIN_BG = 32.0
-DEFAULT_MBR_VIEWS: Tuple[str, ...] = ("bg_flat", "hires")
+DEFAULT_MBR_VIEWS: Tuple[str, ...] = ("hires",)
 
 
 def _round_mult16(val: float, *, min_val: int = 16, max_val: int = 2048) -> int:

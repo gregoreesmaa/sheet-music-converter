@@ -285,7 +285,7 @@ def build_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
         "--mbr-views",
         type=str,
         default=None,
-        help="Comma-separated extra MBR view names (default: bg_flat,hires; also supports clahe).",
+        help="Comma-separated extra MBR view names (default: hires; also supports bg_flat, clahe).",
     )
     return ap.parse_args(argv)
 

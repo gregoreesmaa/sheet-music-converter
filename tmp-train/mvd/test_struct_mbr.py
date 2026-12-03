@@ -259,9 +259,15 @@ def _make_uneven_parchment_image(w: int = 1200, h: int = 1600) -> Image.Image:
     return Image.fromarray(arr, mode="RGB")
 
 
-def test_generate_mbr_views_defaults_to_bg_flat_and_hires():
+def test_generate_mbr_views_defaults_to_hires_and_supports_bg_flat():
     faded = _make_faded_score_image(w=2400, h=3200)
-    views = struct_mbr.generate_mbr_views(faded, base_max_dim=1536)
+    default_views = struct_mbr.generate_mbr_views(faded, base_max_dim=1536)
+    assert len(default_views) == 1
+    assert default_views[0]["name"] == "hires"
+
+    views = struct_mbr.generate_mbr_views(
+        faded, base_max_dim=1536, view_names=("bg_flat", "hires")
+    )
     assert len(views) == 2
 
     v_bg, v_hires = views[0], views[1]
@@ -326,11 +332,10 @@ def test_generate_mbr_views_supports_clahe_selection_and_rejects_unknown():
 def test_generate_mbr_views_caps_hires_at_2048_and_handles_grayscale():
     gray = Image.new("L", (2400, 3000), color=200)
     views = struct_mbr.generate_mbr_views(gray, base_max_dim=1900)
-    assert views[0]["name"] == "bg_flat"
+    assert views[0]["name"] == "hires"
     assert views[0]["image"].mode == "RGB"
-    assert views[1]["image"].mode == "RGB"
-    assert views[1]["max_dim"] == 2048
-    assert max(views[1]["image"].size) <= 2048
+    assert views[0]["max_dim"] == 2048
+    assert max(views[0]["image"].size) <= 2048
 
 
 # ---------------------------------------------------------------------------

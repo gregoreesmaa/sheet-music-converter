@@ -336,3 +336,30 @@ def test_decode_with_strip_fallback_empty_reverts_to_full_page() -> None:
     assert res["used_strip_fallback"] is False
     assert res["stitched_toks"] == full_toks
     assert res["n_bands"] == 2
+
+
+def test_decode_with_strip_fallback_rejects_under_segmented_bands() -> None:
+    """Probe C guard: 2-band under-segmentation on a dense page must revert with 0 strip decode calls."""
+    img = _make_soft_band_page(n_bands=2, width=500, height=700)
+    full_toks = ["clef-G-2", "key+0", "time-4-4", "quarter", "C", "4", "bar"]
+    calls = 0
+
+    def _should_not_run(_crop: Image.Image) -> List[str]:
+        nonlocal calls
+        calls += 1
+        return ["quarter", "D", "4"]
+
+    res = decode_with_strip_fallback(
+        img,
+        _should_not_run,
+        sys_y_centers=[0.25, 0.75],
+        hit_eos=False,
+        emitted_sys=2,
+        sys_pred=6.0,
+        full_page_toks=full_toks,
+    )
+    assert res["used_strip_fallback"] is False
+    assert res["n_bands"] == 2
+    assert res["stitched_toks"] == full_toks
+    assert res["trigger_reason"] == "under_segmented_bands(2_lt_5)"
+    assert calls == 0

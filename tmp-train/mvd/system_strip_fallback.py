@@ -641,6 +641,7 @@ def decode_with_strip_fallback(
     sys_pred: Optional[float] = None,
     full_page_toks: Optional[Sequence[str]] = None,
     force: bool = False,
+    min_bands: Optional[int] = None,
 ) -> Dict[str, Any]:
     """Run confidence-gated coarse-to-fine system-strip fallback decoding.
 
@@ -690,6 +691,26 @@ def decode_with_strip_fallback(
     )
     band_boxes: List[Tuple[int, int]] = [b["box"] for b in bands]
     band_sources: List[str] = [b["source"] for b in bands]
+
+    # Guard against visual under-segmentation (e.g. archival/photo page collapsing to 1-2 giant bands)
+    if not force and full_page_toks is not None:
+        if min_bands is not None:
+            req_bands = max(1, int(min_bands))
+        elif sys_pred is not None and math.isfinite(float(sys_pred)) and float(sys_pred) > 0.0:
+            sp_i = int(round(float(sys_pred)))
+            req_bands = max(3, sp_i - 1) if sp_i >= 3 else max(2, sp_i)
+        else:
+            req_bands = 3
+        if len(bands) < req_bands:
+            return {
+                "used_strip_fallback": False,
+                "n_bands": len(bands),
+                "band_boxes": band_boxes,
+                "band_sources": band_sources,
+                "stitched_toks": list(full_page_toks),
+                "per_band_toks": [],
+                "trigger_reason": f"under_segmented_bands({len(bands)}_lt_{req_bands})",
+            }
 
     per_band_toks: List[List[str]] = []
     for b in bands:
