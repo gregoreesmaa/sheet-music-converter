@@ -153,6 +153,7 @@ DEFAULT_SOURCES: List[Tuple[str, pathlib.Path]] = [
     ("nonlatin_unicode", pathlib.Path(r"D:\tmp\rerender_full\nonlatin_unicode_boost\manifest.jsonl")),
     ("instruments_5k", pathlib.Path(r"D:\tmp\rerender_full\instruments_5k\manifest.jsonl")),
     ("jazz_slash_600", pathlib.Path(r"D:\tmp\rerender_full\jazz_slash_600\manifest.jsonl")),
+    ("multilingual_l3_500", pathlib.Path(r"D:\tmp\rerender_full\multilingual_l3_500\manifest.jsonl")),
     ("neg_controls_v3", pathlib.Path(r"D:\tmp\neg-controls-v3\manifest.jsonl")),
 ]
 
