@@ -194,7 +194,7 @@ def _render_one(job: Dict[str, Any]) -> Dict[str, Any]:
                 master_seed=seed & 0x7FFFFFFF,
                 archival_diversity=True,
                 historical_era=True,
-                era="19c",
+                era="historical",
             )
             raw_style, _ = sampler.sample(stem, 0)
             style_label = "archival_19c"
@@ -204,7 +204,7 @@ def _render_one(job: Dict[str, Any]) -> Dict[str, Any]:
                 master_seed=seed & 0x7FFFFFFF,
                 archival_diversity=True,
                 historical_era=True,
-                era="18c",
+                era="historical",
             )
             raw_style, _ = sampler.sample(stem, 0)
             style_label = "archival_18c"
@@ -496,12 +496,15 @@ def main() -> int:
     ap.add_argument("--photo-rate", type=float, default=0.65)
     ap.add_argument("--landscape-rate", type=float, default=0.36)
     ap.add_argument("--seed", type=int, default=20261230)
+    ap.add_argument("--era-mode", choices=["mixed", "historical_only"], default="mixed")
+    ap.add_argument("--stem-prefix", default="hw19")
+    ap.add_argument("--manifest-name", default="manifest.jsonl")
     args = ap.parse_args()
 
     t0 = time.time()
     out_dir = pathlib.Path(args.out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
-    manifest_out = out_dir / "manifest.jsonl"
+    manifest_out = out_dir / args.manifest_name
 
     pools = discover_stratified_pools(args.seed)
     print("[POOLS]", {k: len(v) for k, v in pools.items()}, flush=True)
@@ -521,6 +524,9 @@ def main() -> int:
 
     # Interleaved era schedule: 57% 20c_21c (all 5 modern presets) + 25% 19c + 18% <=18c
     def _pick_era(i: int) -> Tuple[str, Optional[str]]:
+        if args.era_mode == "historical_only":
+            # 1250 19c / 900 <=18c = 58.1% 19c / 41.9% <=18c
+            return ("19c", None) if ((i * 37 + 7) % 100) < 58 else ("<=18c", None)
         m = (i * 37 + 11) % 100
         if m < 57:
             return "20c_21c", MODERN_PRESETS[i % len(MODERN_PRESETS)]
@@ -540,10 +546,11 @@ def main() -> int:
         sp = plist[cur % len(plist)]
         pool_cursors[tag] = cur + 1
         era, preset = _pick_era(i)
-        do_photo = ((i * 13 + 3) % 20) < int(round(args.photo_rate * 20))
+        # Use coprime stride (17) against 100 so photo_rate is completely uncorrelated with era!
+        do_photo = ((i * 17 + 3) % 100) < int(round(args.photo_rate * 100))
         jobs.append(
             {
-                "stem": f"hw19_{i:05d}",
+                "stem": f"{args.stem_prefix}_{i:05d}",
                 "score_path": str(sp),
                 "pool_tag": tag,
                 "era": era,
