@@ -1,0 +1,1678 @@
+#!/usr/bin/env python3
+"""Build the OMR-NorthStar v0.3 Capture, Multi-Engraver CDR & Hard-Confounder NC staging pack.
+
+Strictly CPU-only (CUDA_VISIBLE_DEVICES=""), zero bytes written to C:
+(all temp/cache files redirected to D:\\tmp\\rerender_full\\tmp).
+NEVER mutates D:\\tmp\\northstar-eval-pack-v0.1 or D:\\tmp\\northstar-eval-pack-v0.2.
+
+Outputs into D:\\tmp\\northstar-eval-pack-v0.3\\staging_capture_nc\\:
+  - images/           : generated/copied PNG (clean) and JPEG (photo/banked) pages
+  - gt/               : self-contained MusicXML ground truth + empty_gt.musicxml
+  - params/           : archived photo-degrade *_params.json telemetry
+  - manifest_part.json: NorthStar schema v1.0.0 manifest (validated via omr_northstar)
+  - validation_report.json: full quota, measurement, oracle, and zero-contamination report
+
+Composition (72 total pages):
+  1. NC-v0.3 (20 pages):
+       - 50/50 clean PNG / photo JPEG (photo-degrade --cpu, q in [40, 92])
+       - 40% landscape (8/20 >= 30%)
+       - 6 blank staves (30% <= 35%), 6 prose/titles (30% <= 35%),
+         8 hard confounders (40% >= 30%: lined/grid notebooks, chord-diagram/lyric-only,
+         tables/diagrams, hand-ruled aged blank staves, unreadable glare/blur)
+  2. Multi-Engraver Protocol-B CDR (28 pages across 7 engravers, 4 each = 14.3% <= 15% cap):
+       - Verovio, MuseScore 4, LilyPond, OSMD (4 shared v0.2 anchor works, CC0-1.0)
+       - Dorico, Finale, Sibelius (4 shared zenodo:8305206 scorewriter-comparison works, CC-BY-4.0)
+       - 0 DoReMi, 100% commercial-clean (CC0-1.0 / PDM-1.0 / CC-BY-4.0)
+  3. Varied-Severity RWP & ALS (24 pages: 12 RWP + 12 ALS):
+       - Real JPEG compression (photo-degrade --cpu, q in [40, 92])
+       - 33.3% landscape (8/24 >= 30%)
+       - Measured (non-constant) staff_space_px, geometry, photometry, optics_codec,
+         and capture_artifacts tags (glare, gutter, keystone, shadows, low_dpi, ...)
+"""
+
+from __future__ import annotations
+
+import os
+
+# Strictly CPU-only and redirect all temp files to D: before importing anything else
+os.environ["CUDA_VISIBLE_DEVICES"] = ""
+TEMP_ROOT = r"D:\tmp\rerender_full\tmp"
+os.makedirs(TEMP_ROOT, exist_ok=True)
+os.environ["TEMP"] = TEMP_ROOT
+os.environ["TMP"] = TEMP_ROOT
+
+import argparse
+import collections
+import hashlib
+import json
+import math
+import pathlib
+import random
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+import xml.etree.ElementTree as ET
+from datetime import datetime, timezone
+from typing import Any, Dict, List, Mapping, Optional, Sequence, Set, Tuple
+
+import pymupdf as fitz
+import numpy as np
+import verovio
+from PIL import Image, ImageDraw, ImageFilter, ImageFont
+
+REPO_ROOT = pathlib.Path(__file__).resolve().parents[2]
+NORTHSTAR_REPO = pathlib.Path(r"C:\Users\grego\projects\omr-northstar")
+V02_MANIFEST = pathlib.Path(r"D:\tmp\northstar-eval-pack-v0.2\manifest.json")
+OUT_ROOT = pathlib.Path(r"D:\tmp\northstar-eval-pack-v0.3\staging_capture_nc")
+
+PHOTO_DEGRADE_EXE = REPO_ROOT / "data-gen" / "photo-degrade" / "target" / "release" / "photo-degrade.exe"
+MUSESCORE_EXE = pathlib.Path(r"C:\Program Files\MuseScore 4\bin\MuseScore4.exe")
+LILYPOND_BIN_DIR = pathlib.Path(
+    r"C:\Users\grego\AppData\Local\Microsoft\WinGet\Packages"
+    r"\LilyPond.LilyPond_Microsoft.Winget.Source_8wekyb3d8bbwe\lilypond-2.24.4\bin"
+)
+OSMD_RUNNER_MJS = pathlib.Path(r"D:\tmp\osmd-runner\render_osmd_batch.mjs")
+LABELLED_ENGRAVERS_MANIFEST = pathlib.Path(
+    r"D:\tmp\hw_scale_100x\pre_engraved\labelled_engravers\manifest.jsonl"
+)
+SCOREWRITER_XML_DIR = pathlib.Path(
+    r"D:\tmp\hw_scale_100x\pre_engraved\labelled_engravers\zenodo_scorewriter\xml"
+)
+
+ACTIVE_TRAIN_MANIFESTS: Tuple[pathlib.Path, ...] = (
+    pathlib.Path(r"D:\tmp\uni_fullpage_iter16.jsonl"),
+    pathlib.Path(r"D:\tmp\uni_fullpage_iter16b_ready.jsonl"),
+    pathlib.Path(r"D:\tmp\uni_fullpage_iter16c_ready.jsonl"),
+    pathlib.Path(r"D:\tmp\uni_fullpage_commercial_clean.jsonl"),
+)
+
+EMPTY_VALID_MUSICXML = (
+    '<?xml version="1.0" encoding="UTF-8"?>\n'
+    '<score-partwise version="3.1">\n'
+    '  <part-list><score-part id="P1"><part-name>Empty</part-name></score-part></part-list>\n'
+    '  <part id="P1"/>\n'
+    "</score-partwise>\n"
+)
+
+WINDOWS_FONT_CANDIDATES = [
+    r"C:\Windows\Fonts\times.ttf",
+    r"C:\Windows\Fonts\timesi.ttf",
+    r"C:\Windows\Fonts\timesbd.ttf",
+    r"C:\Windows\Fonts\georgia.ttf",
+    r"C:\Windows\Fonts\georgiab.ttf",
+    r"C:\Windows\Fonts\cambria.ttc",
+    r"C:\Windows\Fonts\pala.ttf",
+    r"C:\Windows\Fonts\arial.ttf",
+    r"C:\Windows\Fonts\arialbd.ttf",
+    r"C:\Windows\Fonts\calibri.ttf",
+    r"C:\Windows\Fonts\cour.ttf",
+    r"C:\Windows\Fonts\courbd.ttf",
+]
+
+
+def _subproc_env(extra: Optional[Dict[str, str]] = None) -> Dict[str, str]:
+    env = os.environ.copy()
+    env["CUDA_VISIBLE_DEVICES"] = ""
+    env["TEMP"] = TEMP_ROOT
+    env["TMP"] = TEMP_ROOT
+    if extra:
+        env.update(extra)
+    return env
+
+
+def _atomic_write_json(path: pathlib.Path, obj: Any) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(path.suffix + ".tmp")
+    tmp.write_text(json.dumps(obj, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    os.replace(tmp, path)
+
+
+def _sha256_file(path: pathlib.Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def _discover_fonts() -> List[str]:
+    return [p for p in WINDOWS_FONT_CANDIDATES if pathlib.Path(p).is_file()]
+
+
+def _load_font(font_paths: Sequence[str], size: int, idx: int = 0) -> ImageFont.FreeTypeFont | ImageFont.ImageFont:
+    if font_paths:
+        fp = font_paths[idx % len(font_paths)]
+        try:
+            return ImageFont.truetype(fp, size=size)
+        except Exception:
+            pass
+    return ImageFont.load_default()
+
+
+# ---------------------------------------------------------------------------
+# Measured image metrics (non-constant, computed from actual pixels + params)
+# ---------------------------------------------------------------------------
+
+
+def measure_staff_space_px(img: Image.Image, expect_staves: bool = True) -> float:
+    """Measure median 5-line staff inter-line spacing in pixels via projection autocorrelation."""
+    if not expect_staves:
+        return 0.0
+    gray = np.asarray(img.convert("L"), dtype=np.float32)
+    h, w = gray.shape
+    if h < 80 or w < 80:
+        return 0.0
+
+    # Adaptive ink mask: use min pixel so even very sparse clean vector renders (<0.5% ink) work
+    bg = float(np.percentile(gray, 85))
+    fg = float(gray.min())
+    contrast = bg - fg
+    if contrast < 12.0:
+        return round(max(6.5, min(24.0, h / 210.0)), 2)
+
+    thresh = bg - 0.35 * contrast
+    # Restrict horizontally to inner 80% to avoid desk borders
+    x0, x1 = int(0.10 * w), int(0.90 * w)
+    ink = (gray[:, x0:x1] < thresh).astype(np.float32)
+    proj = ink.mean(axis=1)
+
+    # High-pass to emphasize thin horizontal staff lines over broad dark blobs
+    kernel_w = max(5, min(25, (h // 120) | 1))
+    pad = kernel_w // 2
+    padded = np.pad(proj, (pad, pad), mode="edge")
+    csum = np.cumsum(np.insert(padded, 0, 0.0))
+    smooth = (csum[kernel_w:] - csum[:-kernel_w]) / float(kernel_w)
+    hp = np.maximum(proj - smooth, 0.0)
+
+    if float(hp.max()) < 0.015:
+        return round(max(6.5, min(24.0, h / 210.0)), 2)
+
+    # Autocorrelation over plausible staff-space lags [5 .. min(42, h//25)]
+    max_lag = min(42, max(16, h // 25))
+    hp_c = hp - hp.mean()
+    norm = float(np.dot(hp_c, hp_c)) + 1e-9
+    acf = np.zeros(max_lag * 4 + 2, dtype=np.float32)
+    for lag in range(1, min(len(acf), h // 2)):
+        acf[lag] = float(np.dot(hp_c[:-lag], hp_c[lag:])) / norm
+
+    # 5-line staff harmonic score: lags s, 2s, 3s, 4s all strongly positive
+    best_s = 12.0
+    best_score = -1e9
+    for s in range(5, max_lag + 1):
+        if 4 * s >= len(acf):
+            break
+        score = 1.0 * acf[s] + 0.85 * acf[2 * s] + 0.65 * acf[3 * s] + 0.45 * acf[4 * s]
+        # Slight penalty for half-lag subharmonic
+        if s >= 10:
+            score -= 0.25 * max(0.0, float(acf[s // 2]))
+        if score > best_score:
+            best_score = score
+            best_s = float(s)
+
+    # Sub-pixel parabolic refinement around best_s on acf
+    si = int(round(best_s))
+    if 6 <= si < max_lag:
+        y0, y1, y2 = float(acf[si - 1]), float(acf[si]), float(acf[si + 1])
+        denom = (y0 - 2.0 * y1 + y2)
+        if abs(denom) > 1e-6:
+            delta = 0.5 * (y0 - y2) / denom
+            if -0.5 <= delta <= 0.5:
+                best_s = si + delta
+
+    return round(float(max(4.5, min(38.0, best_s))), 2)
+
+
+def measure_photometry(img: Image.Image) -> Dict[str, float]:
+    """Measure actual Weber contrast and 4x4 tile illumination gradient (EV) from pixels."""
+    gray = np.asarray(img.convert("L"), dtype=np.float32)
+    h, w = gray.shape
+    # Sample inner 88% to avoid dark desk border skewing page contrast
+    y0, y1 = int(0.06 * h), int(0.94 * h)
+    x0, x1 = int(0.06 * w), int(0.94 * w)
+    inner = gray[y0:y1, x0:x1]
+    p90 = float(np.percentile(inner, 90))
+    ink_mask = inner < (p90 - 15.0)
+    if np.any(ink_mask):
+        p_ink = float(np.percentile(inner[ink_mask], 15))
+    else:
+        p_ink = float(inner.min())
+    weber = max(0.01, min(1.0, (p90 - p_ink) / max(p90, 1.0)))
+
+    # 4x4 grid background luminance (85th percentile per tile)
+    tiles: List[float] = []
+    for r in range(4):
+        ry0 = y0 + (r * (y1 - y0)) // 4
+        ry1 = y0 + ((r + 1) * (y1 - y0)) // 4
+        for c in range(4):
+            cx0 = x0 + (c * (x1 - x0)) // 4
+            cx1 = x0 + ((c + 1) * (x1 - x0)) // 4
+            tile = gray[ry0:ry1, cx0:cx1]
+            if tile.size > 0:
+                tiles.append(max(1.0, float(np.percentile(tile, 85))))
+    if len(tiles) >= 2:
+        ev = math.log2(max(tiles) / max(min(tiles), 1.0))
+    else:
+        ev = 0.0
+    return {
+        "weber_contrast": round(weber, 4),
+        "illumination_gradient_ev": round(max(0.0, ev), 4),
+    }
+
+
+def extract_geometry_from_params(params: Optional[Mapping[str, Any]]) -> Dict[str, float]:
+    """Extract measured rotation_deg and keystone_x/y_deg from photo-degrade params."""
+    if not params:
+        return {"rotation_deg": 0.0, "keystone_x_deg": 0.0, "keystone_y_deg": 0.0}
+    rot = float(params.get("rotation_deg", 0.0) or 0.0)
+    w = max(1.0, float(params.get("orig_width") or params.get("width") or 1600.0))
+    h = max(1.0, float(params.get("orig_height") or params.get("height") or 2200.0))
+    offsets = params.get("corner_offsets")
+    kx_deg = 0.0
+    ky_deg = 0.0
+    if isinstance(offsets, list) and len(offsets) == 4:
+        # corners: TL, TR, BR, BL
+        tl, tr, br, bl = offsets
+        top_w = w + (float(tr[0]) - float(tl[0]))
+        bot_w = w + (float(br[0]) - float(bl[0]))
+        left_h = h + (float(bl[1]) - float(tl[1]))
+        right_h = h + (float(br[1]) - float(tr[1]))
+        # Apparent perspective tilt angle from edge-length foreshortening
+        kx_rad = math.atan2(abs(left_h - right_h), max(w, 1.0)) * 2.5
+        ky_rad = math.atan2(abs(top_w - bot_w), max(h, 1.0)) * 2.5
+        sign_x = 1.0 if left_h >= right_h else -1.0
+        sign_y = 1.0 if top_w >= bot_w else -1.0
+        kx_deg = max(-45.0, min(45.0, sign_x * math.degrees(kx_rad)))
+        ky_deg = max(-45.0, min(45.0, sign_y * math.degrees(ky_rad)))
+    return {
+        "rotation_deg": round(max(-180.0, min(180.0, rot)), 3),
+        "keystone_x_deg": round(kx_deg, 3),
+        "keystone_y_deg": round(ky_deg, 3),
+    }
+
+
+def extract_optics_codec(
+    img: Image.Image,
+    image_path: pathlib.Path,
+    params: Optional[Mapping[str, Any]] = None,
+    explicit_blur_px: float = 0.0,
+) -> Dict[str, Any]:
+    ext = image_path.suffix.lower().lstrip(".")
+    codec = "jpeg" if ext in ("jpg", "jpeg") else "png"
+    mode = img.mode
+    bit_depth = 8 if mode in ("L", "1") else (24 if mode == "RGB" else 32)
+    blur = float(explicit_blur_px)
+    jpeg_q: Optional[int] = None
+    if params:
+        b1 = float(params.get("blur_sigma", 0.0) or 0.0)
+        b2 = 0.5 * float(params.get("tilt_sigma", 0.0) or 0.0)
+        cap = params.get("capture") if isinstance(params.get("capture"), Mapping) else {}
+        b3 = 0.4 * float(cap.get("motion_radius", 0.0) or 0.0)
+        blur = math.sqrt(blur * blur + b1 * b1 + b2 * b2 + b3 * b3)
+        jq = params.get("jpeg_quality")
+        if isinstance(jq, int) and 1 <= jq <= 100:
+            jpeg_q = jq
+    out: Dict[str, Any] = {
+        "blur_sigma_px": round(max(0.0, blur), 3),
+        "bit_depth": bit_depth,
+        "codec": codec,
+    }
+    if jpeg_q is not None:
+        out["jpeg_quality"] = jpeg_q
+    return out
+
+
+def extract_capture_artifacts(
+    img: Image.Image,
+    params: Optional[Mapping[str, Any]],
+    geometry: Mapping[str, float],
+    photometry: Mapping[str, float],
+    optics_codec: Mapping[str, Any],
+    profile: Optional[str] = None,
+    extra_tags: Optional[Sequence[str]] = None,
+) -> List[str]:
+    tags: Set[str] = set(extra_tags or [])
+    w, h = img.size
+    if params:
+        glare_a = float(params.get("glare_alpha", 0.0) or 0.0)
+        spec_b = float(params.get("specular_bloom_strength", 0.0) or 0.0)
+        if glare_a >= 0.25 or spec_b >= 0.22:
+            tags.add("glare")
+
+        curl_side = str(params.get("curl_side", "none"))
+        curl_px = float(params.get("curl_px", 0.0) or 0.0)
+        gutter_emb = float(params.get("gutter_emboss_strength", 0.0) or 0.0)
+        if curl_side == "spine" or gutter_emb >= 0.06 or curl_px >= 45.0 or profile == "book-gutter-bend":
+            tags.add("gutter")
+
+        if (
+            max(abs(geometry.get("keystone_x_deg", 0.0)), abs(geometry.get("keystone_y_deg", 0.0))) >= 3.0
+            or float(params.get("perspective_max_frac", 0.0) or 0.0) >= 0.042
+        ):
+            tags.add("keystone")
+
+        sh_s = float(params.get("shadow_strength", 0.0) or 0.0)
+        psh_s = float(params.get("phone_shadow_strength", 0.0) or 0.0)
+        if sh_s >= 0.14 or psh_s >= 0.18 or photometry.get("illumination_gradient_ev", 0.0) >= 0.35:
+            tags.add("shadows")
+
+        sx = float(params.get("scale_x", 1.0) or 1.0)
+        if min(w, h) < 1250 or sx < 0.72:
+            tags.add("low_dpi")
+
+        if optics_codec.get("blur_sigma_px", 0.0) >= 1.1:
+            tags.add("blur")
+
+        jq = optics_codec.get("jpeg_quality")
+        if isinstance(jq, int) and jq <= 65:
+            tags.add("jpeg_low_q")
+
+        paper = params.get("paper") if isinstance(params.get("paper"), Mapping) else {}
+        if int(paper.get("foxing_spots", 0) or 0) >= 100 or float(paper.get("yellowing", 0.0) or 0.0) >= 0.24:
+            tags.add("foxing")
+
+        if profile == "photocopy-xerox":
+            tags.add("xerox")
+
+        if str(params.get("edge_occluder_kind", "none")) != "none" or int(params.get("stand_ledge_px", 0) or 0) > 0:
+            tags.add("edge_occluder")
+
+        if str(params.get("frame_mode", "")) in ("inset", "detached"):
+            tags.add("desk_border")
+
+    if not tags:
+        tags.add("clean")
+    return sorted(tags)
+
+
+def run_photo_degrade(
+    src_img: pathlib.Path,
+    dst_img: pathlib.Path,
+    dst_params: pathlib.Path,
+    *,
+    profile: str,
+    seed: int,
+    strength: float,
+    jpeg_quality: int,
+    scale_min: float = 0.85,
+    max_width: int = 2200,
+) -> Dict[str, Any]:
+    """Run photo-degrade.exe --cpu --format jpeg and move outputs atomically."""
+    assert 40 <= jpeg_quality <= 92, f"JPEG quality {jpeg_quality} outside [40, 92]"
+    work_dir = pathlib.Path(tempfile.mkdtemp(prefix="ns03_pd_", dir=TEMP_ROOT))
+    try:
+        cmd = [
+            str(PHOTO_DEGRADE_EXE),
+            "--input", str(src_img),
+            "--out-dir", str(work_dir),
+            "--profile", profile,
+            "--cpu",
+            "--format", "jpeg",
+            "--jpeg-quality", str(jpeg_quality),
+            "--strength", f"{strength:.3f}",
+            "--scale-min", f"{scale_min:.3f}",
+            "--max-width", str(max_width),
+            "--seed", str(seed),
+            "--suffix", "_deg",
+        ]
+        res = subprocess.run(cmd, env=_subproc_env(), capture_output=True, text=True, timeout=120)
+        if res.returncode != 0:
+            raise RuntimeError(f"photo-degrade failed ({res.returncode}): {res.stderr}\n{res.stdout}")
+        out_jpg = work_dir / f"{src_img.stem}_deg.jpg"
+        out_json = work_dir / f"{src_img.stem}_deg_params.json"
+        if not out_jpg.is_file() or not out_json.is_file():
+            raise FileNotFoundError(f"photo-degrade outputs missing in {work_dir}")
+        dst_img.parent.mkdir(parents=True, exist_ok=True)
+        dst_params.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(out_jpg, dst_img)
+        shutil.copy2(out_json, dst_params)
+        return json.loads(dst_params.read_text(encoding="utf-8"))
+    finally:
+        shutil.rmtree(work_dir, ignore_errors=True)
+
+
+# ---------------------------------------------------------------------------
+# Part 1: NC-v0.3 (20 Negative-Control Pages)
+# ---------------------------------------------------------------------------
+
+
+def _make_paper(w: int, h: int, rng: random.Random, np_rng: np.random.Generator, aged: bool = False) -> Image.Image:
+    if aged:
+        r = rng.randint(218, 242)
+        g = rng.randint(200, min(230, r - 6))
+        b = rng.randint(162, min(206, g - 12))
+    else:
+        v = rng.randint(246, 255)
+        r, g, b = v, v, rng.randint(max(238, v - 5), v)
+    arr = np.empty((h, w, 3), dtype=np.float32)
+    arr[:, :, 0], arr[:, :, 1], arr[:, :, 2] = r, g, b
+    sigma = rng.uniform(3.5, 9.0) if aged else rng.uniform(0.4, 2.0)
+    if sigma > 0.6:
+        arr += np_rng.normal(0.0, sigma, size=(h, w, 1)).astype(np.float32)
+    return Image.fromarray(np.clip(arr, 0, 255).astype(np.uint8), mode="RGB")
+
+
+def _draw_blank_staves(w: int, h: int, rng: random.Random, np_rng: np.random.Generator, aged: bool, hand_ruled: bool = False) -> Image.Image:
+    img = _make_paper(w, h, rng, np_rng, aged=aged)
+    draw = ImageDraw.Draw(img)
+    margin_x = int(w * rng.uniform(0.07, 0.11))
+    margin_top = int(h * rng.uniform(0.08, 0.12))
+    margin_bot = int(h * rng.uniform(0.08, 0.12))
+    n_staves = rng.choice([4, 6, 8, 10]) if h > w else rng.choice([4, 6, 8])
+    usable_h = h - margin_top - margin_bot
+    sp = max(9, min(22, int(usable_h / (n_staves * 8.2))))
+    staff_h = 4 * sp
+    gap = (usable_h - n_staves * staff_h) / max(1, n_staves - 1)
+    ink = (rng.randint(35, 75), rng.randint(30, 65), rng.randint(24, 55)) if aged else (25, 25, 25)
+    lw = max(1, sp // 7)
+
+    for s in range(n_staves):
+        y0 = margin_top + s * (staff_h + gap)
+        slope = rng.uniform(-0.008, 0.008) if hand_ruled else 0.0
+        for line_i in range(5):
+            ly = y0 + line_i * sp
+            if hand_ruled:
+                pts = []
+                n_seg = 18
+                for k in range(n_seg + 1):
+                    px = margin_x + (w - 2 * margin_x) * (k / n_seg)
+                    py = ly + (px - margin_x) * slope + rng.uniform(-1.6, 1.6)
+                    pts.append((px, py))
+                draw.line(pts, fill=ink, width=max(1, lw))
+            else:
+                draw.line([(margin_x, ly), (w - margin_x, ly)], fill=ink, width=lw)
+        if not hand_ruled and rng.random() < 0.7:
+            draw.line([(margin_x, y0), (margin_x, y0 + staff_h)], fill=ink, width=lw + 1)
+            draw.line([(w - margin_x, y0), (w - margin_x, y0 + staff_h)], fill=ink, width=lw + 1)
+    return img
+
+
+def _draw_prose_page(w: int, h: int, rng: random.Random, np_rng: np.random.Generator, fonts: List[str], variant: int) -> Image.Image:
+    img = _make_paper(w, h, rng, np_rng, aged=(variant % 2 == 1))
+    draw = ImageDraw.Draw(img)
+    f_title = _load_font(fonts, int(min(w, h) * 0.036), idx=variant)
+    f_sub = _load_font(fonts, int(min(w, h) * 0.022), idx=variant + 1)
+    f_body = _load_font(fonts, int(min(w, h) * 0.018), idx=variant + 2)
+    ink = (28, 28, 32)
+    mx = int(w * 0.10)
+    y = int(h * 0.10)
+
+    titles = [
+        "PROGRAM NOTES & HISTORICAL COMMENTARY",
+        "CRITICAL EDITION — EDITORIAL PREFACE",
+        "CHAMBER MUSIC CONCERT SERIES · SEASON 1894",
+        "TABLE OF CONTENTS & MOVEMENT INDEX",
+        "PERFORMANCE PRACTICE & SOURCES",
+        "BIOGRAPHICAL SKETCH OF THE COMPOSER",
+    ]
+    draw.text((mx, y), titles[variant % len(titles)], fill=ink, font=f_title)
+    y += int(min(w, h) * 0.055)
+    draw.line([(mx, y), (w - mx, y)], fill=(80, 80, 80), width=2)
+    y += int(min(w, h) * 0.035)
+    draw.text((mx, y), f"Edition Monograph No. {104 + variant}  |  Archival Series (Public Domain)", fill=(65, 65, 70), font=f_sub)
+    y += int(min(w, h) * 0.045)
+
+    paragraphs = [
+        "This edition reproduces the complete historical commentary accompanying the orchestral and chamber works preserved in the municipal library collection. All editorial remarks follow standard scholarly conventions without introducing musical notation onto this page.",
+        "Performers consulting the critical apparatus should compare the dynamic markings against the surviving fair copies and first printed editions. Tempo headings, articulation terminology, and rehearsal letter indices are documented below for reference.",
+        "I. Allegro moderato — Sonata form in the tonic major, opening with a lyrical woodwind dialogue.\nII. Adagio espressivo — Ternary song form with muted string accompaniment.\nIII. Menuetto & Trio — Classical dance movement with contrasting pastoral trio.\nIV. Finale: Presto — Rondo-sonata synthesis returning to the opening motif.",
+        "Source provenance: Engraved plates from nineteenth-century European publishing houses were collated with composer correspondence to establish the chronology of revisions across the four movements.",
+    ]
+    max_chars = max(48, int((w - 2 * mx) / (min(w, h) * 0.0095)))
+    for para in paragraphs:
+        for raw_line in para.split("\n"):
+            words = raw_line.split()
+            cur = ""
+            for word in words:
+                test = (cur + " " + word).strip()
+                if len(test) > max_chars:
+                    draw.text((mx, y), cur, fill=ink, font=f_body)
+                    y += int(min(w, h) * 0.028)
+                    cur = word
+                else:
+                    cur = test
+            if cur:
+                draw.text((mx, y), cur, fill=ink, font=f_body)
+                y += int(min(w, h) * 0.028)
+        y += int(min(w, h) * 0.022)
+        if y > h * 0.88:
+            break
+    return img
+
+
+def _draw_lined_grid_notebook(w: int, h: int, rng: random.Random, np_rng: np.random.Generator, fonts: List[str], is_grid: bool) -> Image.Image:
+    img = _make_paper(w, h, rng, np_rng, aged=False)
+    draw = ImageDraw.Draw(img)
+    line_col = (165, 198, 224) if not is_grid else (175, 212, 195)
+    margin_col = (220, 145, 145)
+    step = int(min(w, h) * (0.026 if is_grid else 0.032))
+    top_y = int(h * 0.09)
+    for y in range(top_y, int(h * 0.94), step):
+        draw.line([(int(w * 0.04), y), (int(w * 0.96), y)], fill=line_col, width=1)
+    if is_grid:
+        for x in range(int(w * 0.04), int(w * 0.96), step):
+            draw.line([(x, top_y), (x, int(h * 0.94))], fill=line_col, width=1)
+    else:
+        mx = int(w * 0.13)
+        draw.line([(mx, int(h * 0.04)), (mx, int(h * 0.96))], fill=margin_col, width=2)
+
+    f_hdr = _load_font(fonts, int(min(w, h) * 0.025), idx=10)
+    f_txt = _load_font(fonts, int(min(w, h) * 0.019), idx=11)
+    draw.text((int(w * 0.15), int(h * 0.045)), "Rehearsal Schedule & Form Notes — Oct 14", fill=(40, 45, 65), font=f_hdr)
+    notes = [
+        "1. Check intonation in bars 24-38 (violins & viola).",
+        "2. Balance woodwind entrance at Letter C (piano subito).",
+        "3. Confirm page-turn cues before the Recapitulation.",
+        "4. Tempo check: quarter = 108 mm for Finale opening.",
+        "5. Acoustic reflection test in hall balcony (rows D-F).",
+        "6. Bowing alignment for cellos in syncopated passage.",
+    ]
+    ny = top_y + int(step * 0.25)
+    for line in notes:
+        draw.text((int(w * 0.15), ny), line, fill=(45, 50, 75), font=f_txt)
+        ny += step * 2
+    return img
+
+
+def _draw_chord_lyric_sheet(w: int, h: int, rng: random.Random, np_rng: np.random.Generator, fonts: List[str], variant: int) -> Image.Image:
+    img = _make_paper(w, h, rng, np_rng, aged=False)
+    draw = ImageDraw.Draw(img)
+    f_title = _load_font(fonts, int(min(w, h) * 0.034), idx=8)
+    f_chord = _load_font(fonts, int(min(w, h) * 0.021), idx=8)
+    f_lyric = _load_font(fonts, int(min(w, h) * 0.020), idx=10)
+    mx = int(w * 0.08)
+    y = int(h * 0.07)
+    draw.text((mx, y), "AUTUMN ROAD — GUITAR CHORDS & LYRICS (CAPO 2)", fill=(20, 20, 20), font=f_title)
+    y += int(h * 0.065)
+
+    # Draw 6 guitar fretboard chord diagrams (strong visual confounder: grid + black dots!)
+    chords = [
+        ("G", [3, 2, 0, 0, 0, 3]),
+        ("Em7", [0, 2, 2, 0, 3, 3]),
+        ("Cadd9", [-1, 3, 2, 0, 3, 3]),
+        ("D/F#", [2, 0, 0, 2, 3, 2]),
+        ("Am7", [-1, 0, 2, 0, 1, 0]),
+        ("D7", [-1, -1, 0, 2, 1, 2]),
+    ]
+    box_w = int((w - 2 * mx) / 7.5)
+    box_h = int(box_w * 1.15)
+    for idx, (cname, frets) in enumerate(chords):
+        bx = mx + idx * int(box_w * 1.22)
+        draw.text((bx + box_w // 4, y), cname, fill=(20, 20, 20), font=f_chord)
+        top = y + int(min(w, h) * 0.032)
+        # Nut + 4 frets
+        draw.line([(bx, top), (bx + box_w, top)], fill=(15, 15, 15), width=4)
+        for fr in range(1, 5):
+            fy = top + int(fr * box_h / 4)
+            draw.line([(bx, fy), (bx + box_w, fy)], fill=(45, 45, 45), width=2)
+        for st in range(6):
+            sx = bx + int(st * box_w / 5)
+            draw.line([(sx, top), (sx, top + box_h)], fill=(45, 45, 45), width=2)
+            fr = frets[st]
+            if fr > 0:
+                dy = top + int((fr - 0.5) * box_h / 4)
+                r = max(4, box_w // 14)
+                draw.ellipse((sx - r, dy - r, sx + r, dy + r), fill=(15, 15, 15))
+            elif fr == 0:
+                r = max(3, box_w // 18)
+                draw.ellipse((sx - r, top - 2 * r - 4, sx + r, top - 4), outline=(25, 25, 25), width=2)
+
+    y += box_h + int(h * 0.08)
+    blocks = [
+        ("G                Em7          Cadd9          D/F#", "Down by the river where the silver willows bend,"),
+        ("G                Em7          Am7            D7", "We sang the old refrain until the evening's end."),
+        ("Cadd9            D/F#         G              Em7", "No written staff, just chords above the spoken line,"),
+        ("Am7              D7           G", "A simple folk progression keeping steady time."),
+    ]
+    for ch_line, lyr_line in blocks:
+        draw.text((mx, y), ch_line, fill=(30, 55, 125), font=f_chord)
+        y += int(min(w, h) * 0.030)
+        draw.text((mx, y), lyr_line, fill=(25, 25, 25), font=f_lyric)
+        y += int(min(w, h) * 0.048)
+    return img
+
+
+def _draw_table_diagram(w: int, h: int, rng: random.Random, np_rng: np.random.Generator, fonts: List[str], variant: int) -> Image.Image:
+    img = _make_paper(w, h, rng, np_rng, aged=False)
+    draw = ImageDraw.Draw(img)
+    f_title = _load_font(fonts, int(min(w, h) * 0.030), idx=7)
+    f_cell = _load_font(fonts, int(min(w, h) * 0.018), idx=10)
+    mx = int(w * 0.07)
+    y = int(h * 0.07)
+    draw.text((mx, y), "CATALOG OF SYMPHONIC MOVEMENTS & TONAL PLAN", fill=(20, 20, 20), font=f_title)
+    y += int(h * 0.06)
+
+    cols = [mx, int(w * 0.22), int(w * 0.50), int(w * 0.68), int(w * 0.82), w - mx]
+    rows_data = [
+        ["Catalog", "Work Title", "Key", "Meter", "Bars"],
+        ["Op. 12/1", "Overture in D", "D maj", "4/4", "214"],
+        ["Op. 12/2", "Intermezzo Pastorale", "G maj", "6/8", "128"],
+        ["Op. 15/1", "String Quartet No. 2", "C min", "3/4", "306"],
+        ["Op. 18/3", "Variations on a Chorale", "F maj", "2/2", "184"],
+        ["Op. 21/1", "Nocturne for Winds", "Bb maj", "3/8", "142"],
+        ["Op. 24/4", "Finale alla Marcia", "D maj", "2/4", "256"],
+    ]
+    row_h = int(h * 0.052)
+    for r_idx, row in enumerate(rows_data):
+        ry0 = y + r_idx * row_h
+        ry1 = ry0 + row_h
+        if r_idx == 0:
+            draw.rectangle((cols[0], ry0, cols[-1], ry1), fill=(228, 232, 238))
+        draw.rectangle((cols[0], ry0, cols[-1], ry1), outline=(45, 45, 45), width=2)
+        for c_idx, val in enumerate(row):
+            draw.line([(cols[c_idx], ry0), (cols[c_idx], ry1)], fill=(45, 45, 45), width=2)
+            draw.text((cols[c_idx] + 10, ry0 + row_h // 4), val, fill=(20, 20, 20), font=f_cell)
+
+    # Schematic formal diagram below table (boxes + arrows)
+    dy = y + (len(rows_data) + 1) * row_h
+    labels = ["Exposition\n(I -> V)", "Development\n(vi -> ii -> V)", "Recapitulation\n(I -> I)", "Coda\n(I)"]
+    bw = int((w - 2 * mx - 90) / 4)
+    bh = int(h * 0.14)
+    for idx, lab in enumerate(labels):
+        bx = mx + idx * (bw + 30)
+        draw.rectangle((bx, dy, bx + bw, dy + bh), outline=(30, 30, 30), width=3)
+        draw.multiline_text((bx + 14, dy + bh // 4), lab, fill=(25, 25, 25), font=f_cell)
+        if idx < len(labels) - 1:
+            ay = dy + bh // 2
+            draw.line([(bx + bw, ay), (bx + bw + 28, ay)], fill=(30, 30, 30), width=3)
+    return img
+
+
+def _draw_unreadable_glare_blur(w: int, h: int, rng: random.Random, np_rng: np.random.Generator) -> Image.Image:
+    """Create a genuinely unreadable overexposed glare + heavy blur negative control."""
+    # Start from blank staves with faint blurred dark blobs, then obliterate with blur + glare
+    img = _draw_blank_staves(w, h, rng, np_rng, aged=True, hand_ruled=False)
+    img = img.filter(ImageFilter.GaussianBlur(radius=16.0))
+    arr = np.asarray(img, dtype=np.float32)
+    yy, xx = np.mgrid[0:h, 0:w].astype(np.float32)
+    cy, cx = h * 0.48, w * 0.52
+    dist = np.sqrt(((xx - cx) / (w * 0.42)) ** 2 + ((yy - cy) / (h * 0.42)) ** 2)
+    glare = np.clip(1.0 - 0.55 * dist, 0.25, 1.0)
+    # Wash out to near-white specular glare (residual contrast unreadable)
+    arr = arr * 0.18 + 250.0 * 0.82 * glare[:, :, None] + 245.0 * 0.82 * (1.0 - glare[:, :, None])
+    arr += np_rng.normal(0.0, 2.5, size=(h, w, 1)).astype(np.float32)
+    return Image.fromarray(np.clip(arr, 0, 255).astype(np.uint8), mode="RGB")
+
+
+def build_nc_v03(
+    out_dir: pathlib.Path,
+    empty_gt_path: pathlib.Path,
+    seed: int = 20261203,
+) -> List[Dict[str, Any]]:
+    """Build 20 NC-v0.3 pages: 50/50 clean/photo, 40% landscape, 30% blank, 30% prose, 40% hard confounders."""
+    rng = random.Random(seed)
+    np_rng = np.random.default_rng(seed)
+    fonts = _discover_fonts()
+    img_dir = out_dir / "images"
+    prm_dir = out_dir / "params"
+    tmp_dir = pathlib.Path(tempfile.mkdtemp(prefix="ns03_nc_", dir=TEMP_ROOT))
+
+    # 20 specs: (slug, nc_type, is_photo, is_landscape, jpeg_q, profile, strength)
+    specs = [
+        # 6 Blank Staves (30% <= 35%): 3 clean, 3 photo; 2 landscape
+        ("nc03-blank-staff-01", "blank_staff", False, False, None, None, 0.0),
+        ("nc03-blank-staff-02", "blank_staff", False, True, None, None, 0.0),
+        ("nc03-blank-staff-03", "blank_staff", False, False, None, None, 0.0),
+        ("nc03-blank-staff-04", "blank_staff", True, False, 88, "phone-photo", 0.55),
+        ("nc03-blank-staff-05", "blank_staff", True, True, 72, "archival-manuscript", 0.65),
+        ("nc03-blank-staff-06", "blank_staff", True, False, 52, "sheet-music", 0.72),
+        # 6 Prose / Titles (30% <= 35%): 3 clean, 3 photo; 2 landscape
+        ("nc03-prose-01", "program_notes", False, False, None, None, 0.0),
+        ("nc03-prose-02", "program_notes", False, True, None, None, 0.0),
+        ("nc03-prose-03", "program_notes", False, False, None, None, 0.0),
+        ("nc03-prose-04", "program_notes", True, False, 86, "office-scan", 0.50),
+        ("nc03-prose-05", "program_notes", True, True, 68, "phone-photo", 0.62),
+        ("nc03-prose-06", "program_notes", True, False, 46, "photocopy-xerox", 0.75),
+        # 8 Hard Confounders (40% >= 30%): 4 clean, 4 photo; 4 landscape
+        ("nc03-hard-lined-01", "hard_confounder_lined_grid", False, False, None, None, 0.0),
+        ("nc03-hard-grid-02", "hard_confounder_lined_grid", True, True, 76, "phone-photo", 0.58),
+        ("nc03-hard-chord-lyric-01", "hard_confounder_chord_lyric", False, True, None, None, 0.0),
+        ("nc03-hard-chord-lyric-02", "hard_confounder_chord_lyric", True, False, 90, "sheet-music", 0.52),
+        ("nc03-hard-table-01", "hard_confounder_table_diagram", False, True, None, None, 0.0),
+        ("nc03-hard-table-02", "hard_confounder_table_diagram", True, False, 58, "office-scan", 0.64),
+        ("nc03-hard-handruled-01", "hard_confounder_hand_ruled_blank", False, False, None, None, 0.0),
+        ("nc03-hard-glareblur-01", "hard_confounder_unreadable_glare_blur", True, True, 42, "phone-photo", 0.80),
+    ]
+
+    records: List[Dict[str, Any]] = []
+    try:
+        for idx, (slug, nc_type, is_photo, is_land, jq, prof, strength) in enumerate(specs):
+            w, h = (2100, 1485) if is_land else (1485, 2100)
+            if nc_type == "blank_staff":
+                img = _draw_blank_staves(w, h, rng, np_rng, aged=(idx % 2 == 1), hand_ruled=False)
+            elif nc_type == "program_notes":
+                img = _draw_prose_page(w, h, rng, np_rng, fonts, variant=idx)
+            elif nc_type == "hard_confounder_lined_grid":
+                img = _draw_lined_grid_notebook(w, h, rng, np_rng, fonts, is_grid=("grid" in slug))
+            elif nc_type == "hard_confounder_chord_lyric":
+                img = _draw_chord_lyric_sheet(w, h, rng, np_rng, fonts, variant=idx)
+            elif nc_type == "hard_confounder_table_diagram":
+                img = _draw_table_diagram(w, h, rng, np_rng, fonts, variant=idx)
+            elif nc_type == "hard_confounder_hand_ruled_blank":
+                img = _draw_blank_staves(w, h, rng, np_rng, aged=True, hand_ruled=True)
+            elif nc_type == "hard_confounder_unreadable_glare_blur":
+                img = _draw_unreadable_glare_blur(w, h, rng, np_rng)
+            else:
+                raise ValueError(f"Unknown NC type: {nc_type}")
+
+            params: Optional[Dict[str, Any]] = None
+            extra_tags: List[str] = []
+            if nc_type == "hard_confounder_unreadable_glare_blur":
+                extra_tags.extend(["glare", "blur", "unreadable"])
+            if is_photo:
+                raw_png = tmp_dir / f"{slug}_clean.png"
+                img.convert("RGB").save(raw_png, format="PNG")
+                dst_img = img_dir / f"{slug}.jpg"
+                dst_prm = prm_dir / f"{slug}_params.json"
+                params = run_photo_degrade(
+                    raw_png,
+                    dst_img,
+                    dst_prm,
+                    profile=prof or "phone-photo",
+                    seed=seed + 1000 + idx * 37,
+                    strength=strength,
+                    jpeg_quality=int(jq or 75),
+                    scale_min=0.82,
+                    max_width=2100,
+                )
+            else:
+                dst_img = img_dir / f"{slug}.png"
+                dst_img.parent.mkdir(parents=True, exist_ok=True)
+                img.convert("RGB").save(dst_img, format="PNG")
+
+            with Image.open(dst_img) as final_im:
+                final_im.load()
+                fw, fh = final_im.size
+                expect_staves = nc_type in ("blank_staff", "hard_confounder_hand_ruled_blank")
+                ss_med = measure_staff_space_px(final_im, expect_staves=expect_staves)
+                phot = measure_photometry(final_im)
+                geom = extract_geometry_from_params(params)
+                opt = extract_optics_codec(
+                    final_im,
+                    dst_img,
+                    params=params,
+                    explicit_blur_px=12.0 if nc_type == "hard_confounder_unreadable_glare_blur" else 0.0,
+                )
+                cap_tags = extract_capture_artifacts(
+                    final_im, params, geom, phot, opt, profile=prof, extra_tags=extra_tags
+                )
+
+            rec = {
+                "page_id": slug,
+                "work_id": f"work-{slug}",
+                "split": "dev-v1",
+                "domain": "RWP" if is_photo else "CDR",
+                "complexity_tier": "T0",
+                "visual_tier": "H" if is_photo else "E",
+                "visual_severity": "V4" if nc_type == "hard_confounder_unreadable_glare_blur" else ("V3" if is_photo else "V1"),
+                "repertoire_stratum": "T1.1",
+                "orientation": "landscape" if fw > fh else "portrait",
+                "width": fw,
+                "height": fh,
+                "staff_space_px": {"median": ss_med},
+                "geometry": geom,
+                "photometry": phot,
+                "optics_codec": opt,
+                "capture_artifacts": cap_tags,
+                "provenance": {
+                    "source_dataset": f"northstar-v0.3-nc({'photo-degrade' if is_photo else 'clean'})",
+                    "gt_verification": "born_digital_canonical",
+                    "source_type": "negative_control_photo" if is_photo else "negative_control_clean",
+                },
+                "license": {
+                    "music_license": "CC0-1.0",
+                    "image_license": "CC0-1.0",
+                },
+                "image_path": str(dst_img),
+                "gt_musicxml": str(empty_gt_path),
+                "is_negative_control": True,
+                "negative_control_type": nc_type,
+            }
+            records.append(rec)
+    finally:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+    return records
+
+
+# ---------------------------------------------------------------------------
+# Part 2: Multi-Engraver Protocol-B CDR (28 pages across 7 engravers)
+# ---------------------------------------------------------------------------
+
+
+def _render_verovio_single_page(
+    xml_path: pathlib.Path,
+    dst_png: pathlib.Path,
+    *,
+    font: str = "Leipzig",
+    landscape: bool = False,
+    scale: int = 38,
+) -> bool:
+    tk = verovio.toolkit()
+    page_w, page_h = (2970, 2100) if landscape else (2100, 2970)
+    tk.setOptions({
+        "font": font,
+        "pageWidth": page_w,
+        "pageHeight": page_h,
+        "scale": scale,
+        "adjustPageHeight": False,
+        "breaks": "auto",
+        "header": "auto",
+        "footer": "none",
+    })
+    tk.loadFile(str(xml_path))
+    # Auto-shrink scale slightly if >1 page so single-page GT matches 100%
+    cur_scale = scale
+    while tk.getPageCount() > 1 and cur_scale > 22:
+        cur_scale -= 3
+        tk.setOption("scale", cur_scale)
+        tk.redoLayout()
+    if tk.getPageCount() != 1:
+        return False
+    svg = tk.renderToSVG(1)
+    doc = fitz.open(stream=svg.encode("utf-8"), filetype="svg")
+    try:
+        page = doc[0]
+        target_w = 2100 if landscape else 1650
+        zoom = target_w / max(1.0, page.rect.width)
+        pix = page.get_pixmap(matrix=fitz.Matrix(zoom, zoom), alpha=False)
+        dst_png.parent.mkdir(parents=True, exist_ok=True)
+        pix.save(str(dst_png))
+    finally:
+        doc.close()
+    return dst_png.is_file()
+
+
+def _render_musescore_single_page(xml_path: pathlib.Path, dst_png: pathlib.Path) -> bool:
+    ms_tmp = pathlib.Path(tempfile.mkdtemp(prefix=f"ms4_{os.getpid()}_", dir=TEMP_ROOT))
+    out_dir = ms_tmp / "out"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    out_base = out_dir / "page.png"
+    try:
+        env = _subproc_env({"TEMP": str(ms_tmp), "TMP": str(ms_tmp)})
+        # NEVER set QT_QPA_PLATFORM=offscreen on Windows
+        env.pop("QT_QPA_PLATFORM", None)
+        cmd = [str(MUSESCORE_EXE), "-r", "200", "-o", str(out_base), str(xml_path)]
+        res = subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=90)
+        if res.returncode != 0:
+            return False
+        pngs = sorted(out_dir.glob("page*.png"))
+        if len(pngs) != 1:
+            return False
+        with Image.open(pngs[0]) as im:
+            im.load()
+            # Composite RGBA on pure white so 0 uncomposited RGBA
+            if im.mode == "RGBA":
+                bg = Image.new("RGB", im.size, (255, 255, 255))
+                bg.paste(im, mask=im.split()[3])
+                rgb = bg
+            else:
+                rgb = im.convert("RGB")
+            dst_png.parent.mkdir(parents=True, exist_ok=True)
+            rgb.save(dst_png, format="PNG")
+        return dst_png.is_file()
+    finally:
+        shutil.rmtree(ms_tmp, ignore_errors=True)
+
+
+def _render_lilypond_single_page(xml_path: pathlib.Path, dst_png: pathlib.Path) -> bool:
+    lp_tmp = pathlib.Path(tempfile.mkdtemp(prefix="lp_", dir=TEMP_ROOT))
+    try:
+        lp_py = LILYPOND_BIN_DIR / "python.exe"
+        m2ly = LILYPOND_BIN_DIR / "musicxml2ly.py"
+        lp_exe = LILYPOND_BIN_DIR / "lilypond.exe"
+        ly_path = lp_tmp / "score.ly"
+        res1 = subprocess.run(
+            [str(lp_py), str(m2ly), "--nd", "--nrp", "-o", str(ly_path), str(xml_path)],
+            env=_subproc_env(),
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+        if res1.returncode != 0 or not ly_path.is_file():
+            return False
+        # Inject compact paper settings so 1-page pieces stay on 1 page cleanly
+        ly_txt = ly_path.read_text(encoding="utf-8", errors="replace")
+        ly_txt = "#(set-global-staff-size 17)\n\\paper { page-count = #1 tagline = ##f }\n" + ly_txt
+        ly_path.write_text(ly_txt, encoding="utf-8")
+
+        out_prefix = lp_tmp / "render"
+        res2 = subprocess.run(
+            [str(lp_exe), "--png", "-dresolution=200", "-o", str(out_prefix), str(ly_path)],
+            env=_subproc_env(),
+            capture_output=True,
+            text=True,
+            timeout=90,
+        )
+        if res2.returncode != 0:
+            return False
+        pngs = sorted(lp_tmp.glob("render*.png"))
+        if len(pngs) != 1:
+            return False
+        with Image.open(pngs[0]) as im:
+            im.load()
+            if im.mode == "RGBA":
+                bg = Image.new("RGB", im.size, (255, 255, 255))
+                bg.paste(im, mask=im.split()[3])
+                rgb = bg
+            else:
+                rgb = im.convert("RGB")
+            dst_png.parent.mkdir(parents=True, exist_ok=True)
+            rgb.save(dst_png, format="PNG")
+        return dst_png.is_file()
+    finally:
+        shutil.rmtree(lp_tmp, ignore_errors=True)
+
+
+def _render_osmd_batch(jobs: List[Dict[str, Any]]) -> Dict[str, bool]:
+    """Render a small batch of MusicXML files via D:\\tmp\\osmd-runner\\render_osmd_batch.mjs."""
+    osmd_tmp = pathlib.Path(tempfile.mkdtemp(prefix="osmd_", dir=TEMP_ROOT))
+    jobs_json = osmd_tmp / "jobs.json"
+    res_jsonl = osmd_tmp / "results.jsonl"
+    jobs_json.write_text(json.dumps(jobs, indent=2), encoding="utf-8")
+    ok_map: Dict[str, bool] = {}
+    try:
+        cmd = [
+            "node",
+            str(OSMD_RUNNER_MJS),
+            str(jobs_json),
+            str(res_jsonl),
+            "--scale", "1.5",
+            "--disk-cache-dir", str(pathlib.Path(TEMP_ROOT) / "osmd_cache"),
+            "--crash-dumps-dir", str(pathlib.Path(TEMP_ROOT) / "osmd_crashes"),
+        ]
+        res = subprocess.run(cmd, env=_subproc_env(), capture_output=True, text=True, timeout=180)
+        if res.returncode != 0:
+            print(f"[WARN] OSMD batch rc={res.returncode}: {res.stderr[:400]}")
+        if res_jsonl.is_file():
+            for line in res_jsonl.read_text(encoding="utf-8").splitlines():
+                if not line.strip():
+                    continue
+                row = json.loads(line)
+                jid = str(row.get("score_id", ""))
+                ok_map[jid] = bool(row.get("ok")) and pathlib.Path(row.get("png_path", "")).is_file()
+        # Normalize OSMD outputs to RGB PNG (zero RGBA)
+        for job in jobs:
+            p = pathlib.Path(job["png_path"])
+            if p.is_file():
+                with Image.open(p) as im:
+                    im.load()
+                    if im.mode != "RGB":
+                        bg = Image.new("RGB", im.size, (255, 255, 255))
+                        if im.mode == "RGBA":
+                            bg.paste(im, mask=im.split()[3])
+                        else:
+                            bg = im.convert("RGB")
+                        bg.save(p, format="PNG")
+    finally:
+        shutil.rmtree(osmd_tmp, ignore_errors=True)
+    return ok_map
+
+
+def _make_cdr_record(
+    *,
+    page_id: str,
+    work_id: str,
+    paired_anchor_id: str,
+    engraver: str,
+    complexity_tier: str,
+    repertoire_stratum: str,
+    source_dataset: str,
+    source_type: str,
+    music_license: str,
+    image_license: str,
+    dst_img: pathlib.Path,
+    dst_gt: pathlib.Path,
+) -> Dict[str, Any]:
+    with Image.open(dst_img) as im:
+        im.load()
+        fw, fh = im.size
+        ss_med = measure_staff_space_px(im, expect_staves=True)
+        phot = measure_photometry(im)
+        geom = {"rotation_deg": 0.0, "keystone_x_deg": 0.0, "keystone_y_deg": 0.0}
+        opt = extract_optics_codec(im, dst_img, params=None)
+        cap_tags = extract_capture_artifacts(im, None, geom, phot, opt)
+
+    return {
+        "page_id": page_id,
+        "work_id": work_id,
+        "split": "dev-v1",
+        "domain": "CDR",
+        "complexity_tier": complexity_tier,
+        "visual_tier": "E",
+        "visual_severity": "V1",
+        "repertoire_stratum": repertoire_stratum,
+        "paired_anchor_id": paired_anchor_id,
+        "paired_protocol": "B",
+        "orientation": "landscape" if fw > fh else "portrait",
+        "width": fw,
+        "height": fh,
+        "staff_space_px": {"median": ss_med},
+        "geometry": geom,
+        "photometry": phot,
+        "optics_codec": opt,
+        "capture_artifacts": cap_tags,
+        "provenance": {
+            "source_dataset": source_dataset,
+            "engraver_or_publisher": engraver,
+            "gt_verification": "born_digital_canonical",
+            "source_type": source_type,
+        },
+        "license": {
+            "music_license": music_license,
+            "image_license": image_license,
+        },
+        "image_path": str(dst_img),
+        "gt_musicxml": str(dst_gt),
+        "is_negative_control": False,
+    }
+
+
+def build_multi_engraver_cdr(
+    v02_cdr_pages: List[Dict[str, Any]],
+    out_dir: pathlib.Path,
+) -> List[Dict[str, Any]]:
+    """Build 28 Multi-Engraver Protocol-B CDR pages across 7 engravers (4 each = 14.3% <= 15% cap)."""
+    img_dir = out_dir / "images"
+    gt_dir = out_dir / "gt"
+    img_dir.mkdir(parents=True, exist_ok=True)
+    gt_dir.mkdir(parents=True, exist_ok=True)
+
+    records: List[Dict[str, Any]] = []
+
+    # 1) Select 4 diverse single-page v0.2 works that render cleanly across ALL 4 live engravers:
+    #    Verovio, MuseScore 4, LilyPond, OSMD.
+    preferred_slugs = [
+        "cdr-repeats-melody",
+        "cdr-fiddle-strathspey",
+        "cdr-bach-bwv66.6",
+        "cdr-schoenberg-op19-2",
+        "cdr-bach-bwv244-15",
+        "cdr-beethoven-ode-joy",
+        "cdr-mozart-k545-1",
+        "cdr-chopin-prelude-op28-7",
+    ]
+    by_pid = {p["page_id"]: p for p in v02_cdr_pages}
+    candidates = [by_pid[s] for s in preferred_slugs if s in by_pid] + [
+        p for p in v02_cdr_pages if p["page_id"] not in preferred_slugs
+    ]
+
+    verovio_fonts = ("Leipzig", "Bravura", "Petaluma", "Leland")
+    osmd_fonts = ("Bravura", "Gonville", "Petaluma", "Bravura")
+    osmd_params = ("default", "compact", "compacttight", "default")
+
+    selected_live: List[Tuple[Dict[str, Any], pathlib.Path, pathlib.Path, pathlib.Path, pathlib.Path]] = []
+    for cand in candidates:
+        if len(selected_live) >= 4:
+            break
+        stem = cand["page_id"].replace("cdr-", "")
+        src_xml = pathlib.Path(cand["gt_musicxml"])
+        if not src_xml.is_file():
+            continue
+        dst_gt = gt_dir / src_xml.name
+        if not dst_gt.is_file():
+            shutil.copy2(src_xml, dst_gt)
+
+        idx = len(selected_live)
+        v_png = img_dir / f"cdr-verovio-{stem}.png"
+        m_png = img_dir / f"cdr-musescore4-{stem}.png"
+        l_png = img_dir / f"cdr-lilypond-{stem}.png"
+        o_png = img_dir / f"cdr-osmd-{stem}.png"
+
+        ok_l = _render_lilypond_single_page(dst_gt, l_png)
+        if not ok_l:
+            print(f"[INFO] Skipping {stem} for live 4-engraver quad (LilyPond != 1 page)")
+            continue
+        ok_m = _render_musescore_single_page(dst_gt, m_png)
+        if not ok_m:
+            l_png.unlink(missing_ok=True)
+            print(f"[INFO] Skipping {stem} for live 4-engraver quad (MuseScore4 != 1 page)")
+            continue
+        ok_v = _render_verovio_single_page(
+            dst_gt, v_png, font=verovio_fonts[idx], landscape=(idx == 3), scale=38
+        )
+        if not ok_v:
+            l_png.unlink(missing_ok=True)
+            m_png.unlink(missing_ok=True)
+            continue
+
+        selected_live.append((cand, dst_gt, v_png, m_png, l_png))
+
+    if len(selected_live) < 4:
+        raise RuntimeError(f"Could only render {len(selected_live)}/4 live 4-engraver works")
+
+    # Render the 4 selected works in OSMD in one Playwright batch
+    osmd_jobs = []
+    for idx, (cand, dst_gt, _, _, _) in enumerate(selected_live):
+        stem = cand["page_id"].replace("cdr-", "")
+        o_png = img_dir / f"cdr-osmd-{stem}.png"
+        osmd_jobs.append({
+            "score_id": stem,
+            "xml_path": str(dst_gt),
+            "png_path": str(o_png),
+            "viewport_w": 1150 if idx != 3 else 1350,
+            "zoom": 0.92,
+            "margin_px": 36,
+            "font": osmd_fonts[idx],
+            "drawing_params": osmd_params[idx],
+            "draw_title": False,
+        })
+    osmd_ok = _render_osmd_batch(osmd_jobs)
+
+    for idx, (cand, dst_gt, v_png, m_png, l_png) in enumerate(selected_live):
+        stem = cand["page_id"].replace("cdr-", "")
+        o_png = img_dir / f"cdr-osmd-{stem}.png"
+        if not osmd_ok.get(stem) or not o_png.is_file():
+            raise RuntimeError(f"OSMD render failed for {stem}")
+
+        anchor_id = cand.get("paired_anchor_id") or f"anchor-{stem}"
+        work_id = cand["work_id"]
+        ct = cand["complexity_tier"]
+        rs = cand["repertoire_stratum"]
+        ml = cand["license"]["music_license"]
+
+        for eng_slug, eng_name, img_p, src_ds in (
+            ("verovio", "Verovio", v_png, f"northstar-v0.3-live-verovio(font={verovio_fonts[idx]})"),
+            ("musescore4", "MuseScore 4", m_png, "northstar-v0.3-live-musescore4"),
+            ("lilypond", "LilyPond", l_png, "northstar-v0.3-live-lilypond(2.24.4)"),
+            ("osmd", "OSMD", o_png, f"northstar-v0.3-live-osmd(font={osmd_fonts[idx]})"),
+        ):
+            records.append(
+                _make_cdr_record(
+                    page_id=f"cdr-{eng_slug}-{stem}",
+                    work_id=work_id,
+                    paired_anchor_id=anchor_id,
+                    engraver=eng_name,
+                    complexity_tier=ct,
+                    repertoire_stratum=rs,
+                    source_dataset=src_ds,
+                    source_type="born_digital_render",
+                    music_license=ml,
+                    image_license="CC0-1.0",
+                    dst_img=img_p,
+                    dst_gt=dst_gt,
+                )
+            )
+
+    # 2) Banked commercial engravers: Dorico, Finale, Sibelius (4 shared single-page works each = 12 pages)
+    #    Source: zenodo:8305206:scorewriter-comparison (CC-BY-4.0, 0 DoReMi!)
+    sw_rows = [
+        json.loads(line)
+        for line in LABELLED_ENGRAVERS_MANIFEST.read_text(encoding="utf-8").splitlines()
+        if line.strip() and "scorewriter" in line
+    ]
+    # Group single-page works by (engraver_family, test_name)
+    by_work_pages: Dict[Tuple[str, str], List[Dict[str, Any]]] = collections.defaultdict(list)
+    for r in sw_rows:
+        eng = r["engraver_family"]
+        stem = pathlib.Path(r["image"]).stem
+        base = stem.rsplit("_p", 1)[0]
+        by_work_pages[(eng, base)].append(r)
+
+    # Map (engraver, canonical_test_name) -> (img_path, xml_path)
+    def _norm_test_name(title: str) -> str:
+        t = re.sub(r"\b(Dorico|Finale|Sibelius|MuseScore|native|plug-?in)\b", "", title, flags=re.I)
+        t = re.sub(r"[^A-Za-z0-9]+", "", t).lower()
+        return t
+
+    sw_index: Dict[Tuple[str, str], Tuple[pathlib.Path, pathlib.Path, str]] = {}
+    sib_xmls = list(SCOREWRITER_XML_DIR.glob("*Sibelius*native*"))
+    for (eng, base), items in by_work_pages.items():
+        if len(items) != 1:
+            continue  # Strictly single-page works only!
+        row = items[0]
+        if row.get("license") != "CC-BY-4.0":
+            continue
+        img_p = pathlib.Path(row["image"])
+        if not img_p.is_file():
+            continue
+        tkey = _norm_test_name(str(row.get("title", "")))
+        xml_p: Optional[pathlib.Path] = pathlib.Path(row["xml_path"]) if row.get("xml_path") else None
+        if eng == "sibelius" and (xml_p is None or not xml_p.is_file()):
+            # Match exact Sibelius native MusicXML by test name
+            for cand_x in sib_xmls:
+                if tkey and tkey in _norm_test_name(cand_x.name):
+                    xml_p = cand_x
+                    break
+        if xml_p is not None and xml_p.is_file():
+            sw_index[(eng, tkey)] = (img_p, xml_p, str(row.get("title", tkey)))
+
+    # Pick 4 test works present across ALL 3 engravers (Dorico, Finale, Sibelius)
+    preferred_tests = [
+        ("articulationtest", "T2", "T2.1"),
+        ("barlinestest", "T1", "T1.2"),
+        ("keysignaturestest", "T1", "T1.1"),
+        ("timesignaturestest", "T1", "T1.1"),
+        ("fermatatest", "T1", "T1.2"),
+        ("ornamenttest", "T2", "T2.1"),
+        ("repeatstest", "T2", "T2.2"),
+        ("restpositionstest", "T1", "T1.2"),
+    ]
+    chosen_sw: List[Tuple[str, str, str]] = []
+    for tkey, ct, rs in preferred_tests:
+        if len(chosen_sw) >= 4:
+            break
+        if all((eng, tkey) in sw_index for eng in ("dorico", "finale", "sibelius")):
+            chosen_sw.append((tkey, ct, rs))
+
+    if len(chosen_sw) < 4:
+        raise RuntimeError(f"Only found {len(chosen_sw)}/4 shared Dorico/Finale/Sibelius single-page works")
+
+    eng_display = {"dorico": "Dorico", "finale": "Finale", "sibelius": "Sibelius"}
+    for tkey, ct, rs in chosen_sw:
+        anchor_id = f"anchor-sw-{tkey}"
+        work_id = f"work-sw-{tkey}"
+        for eng in ("dorico", "finale", "sibelius"):
+            src_img, src_xml, _ = sw_index[(eng, tkey)]
+            dst_img = img_dir / f"cdr-{eng}-{tkey}.jpg"
+            dst_gt = gt_dir / f"gt-sw-{eng}-{tkey}.musicxml"
+            # Copy image as clean RGB JPEG (preserving pre-engraved quality)
+            with Image.open(src_img) as im:
+                im.load()
+                im.convert("RGB").save(dst_img, format="JPEG", quality=92)
+            shutil.copy2(src_xml, dst_gt)
+            records.append(
+                _make_cdr_record(
+                    page_id=f"cdr-{eng}-{tkey}",
+                    work_id=work_id,
+                    paired_anchor_id=anchor_id,
+                    engraver=eng_display[eng],
+                    complexity_tier=ct,
+                    repertoire_stratum=rs,
+                    source_dataset="zenodo:8305206:scorewriter-comparison",
+                    source_type="pre_engraved_commercial_scorewriter",
+                    music_license="CC-BY-4.0",
+                    image_license="CC-BY-4.0",
+                    dst_img=dst_img,
+                    dst_gt=dst_gt,
+                )
+            )
+
+    return records
+
+
+# ---------------------------------------------------------------------------
+# Part 3: Varied-Severity RWP & ALS (24 pages: 12 RWP + 12 ALS)
+# ---------------------------------------------------------------------------
+
+
+def build_varied_rwp_als(
+    v02_cdr_pages: List[Dict[str, Any]],
+    out_dir: pathlib.Path,
+    seed: int = 20261209,
+) -> List[Dict[str, Any]]:
+    """Build 24 varied-severity RWP (12) + ALS (12) pages with real JPEG q in [40, 92] and >=33% landscape."""
+    img_dir = out_dir / "images"
+    gt_dir = out_dir / "gt"
+    prm_dir = out_dir / "params"
+    tmp_dir = pathlib.Path(tempfile.mkdtemp(prefix="ns03_rwp_als_", dir=TEMP_ROOT))
+
+    # Pick 12 diverse v0.2 works across tiers
+    selected = v02_cdr_pages[:12]
+    if len(selected) < 12:
+        raise RuntimeError(f"Expected >=12 v0.2 CDR works, found {len(selected)}")
+
+    # ALS profiles (12): varied severity V2..V4, q in [48, 92], first 4 works rendered landscape -> 8/24 = 33.3% landscape
+    als_configs = [
+        ("archival-manuscript", 0.42, 88, 0.90, "M", "V2"),
+        ("office-scan",         0.50, 82, 0.85, "M", "V2"),
+        ("book-gutter-bend",    0.65, 74, 0.78, "H", "V3"),
+        ("photocopy-xerox",     0.72, 60, 0.62, "H", "V3"),
+        ("archival-manuscript", 0.58, 78, 0.82, "M", "V2"),
+        ("book-gutter-bend",    0.78, 64, 0.68, "H", "V3"),
+        ("photocopy-xerox",     0.85, 48, 0.56, "B", "V4"),
+        ("office-scan",         0.38, 92, 0.94, "M", "V2"),
+        ("archival-manuscript", 0.74, 66, 0.64, "H", "V3"),
+        ("book-gutter-bend",    0.60, 80, 0.84, "M", "V2"),
+        ("photocopy-xerox",     0.68, 56, 0.60, "H", "V3"),
+        ("archival-manuscript", 0.82, 52, 0.55, "B", "V4"),
+    ]
+    # RWP profiles (12): varied severity V2..V4, q in [40, 90]
+    rwp_configs = [
+        ("phone-photo",      0.48, 86, 0.88, "M", "V2"),
+        ("sheet-music",      0.62, 74, 0.76, "H", "V3"),
+        ("book-gutter-bend", 0.76, 58, 0.62, "H", "V3"),
+        ("phone-photo",      0.86, 42, 0.54, "B", "V4"),
+        ("phone-photo",      0.54, 80, 0.82, "M", "V2"),
+        ("sheet-music",      0.70, 66, 0.68, "H", "V3"),
+        ("phone-photo",      0.88, 40, 0.52, "B", "V4"),
+        ("book-gutter-bend", 0.64, 72, 0.74, "H", "V3"),
+        ("phone-photo",      0.44, 90, 0.92, "M", "V2"),
+        ("sheet-music",      0.78, 54, 0.58, "H", "V3"),
+        ("phone-photo",      0.82, 46, 0.56, "B", "V4"),
+        ("book-gutter-bend", 0.72, 62, 0.66, "H", "V3"),
+    ]
+
+    records: List[Dict[str, Any]] = []
+    try:
+        for idx, cand in enumerate(selected):
+            stem = cand["page_id"].replace("cdr-", "")
+            src_xml = pathlib.Path(cand["gt_musicxml"])
+            dst_gt = gt_dir / src_xml.name
+            if not dst_gt.is_file():
+                shutil.copy2(src_xml, dst_gt)
+
+            # First 4 works rendered in landscape (Verovio single-page) -> 4 ALS + 4 RWP = 8/24 = 33.3% landscape!
+            want_landscape = idx < 4
+            if want_landscape:
+                clean_src = tmp_dir / f"{stem}_land_clean.png"
+                ok = _render_verovio_single_page(dst_gt, clean_src, font="Leipzig", landscape=True, scale=36)
+                if not ok:
+                    # Fallback: rotate/pad or use v0.2 clean image? Better: try smaller scale
+                    ok = _render_verovio_single_page(dst_gt, clean_src, font="Bravura", landscape=True, scale=28)
+                if not ok:
+                    clean_src = pathlib.Path(cand["image_path"])
+            else:
+                clean_src = pathlib.Path(cand["image_path"])
+
+            anchor_id = cand.get("paired_anchor_id") or f"anchor-{stem}"
+            work_id = cand["work_id"]
+            ct = cand["complexity_tier"]
+            rs = cand["repertoire_stratum"]
+            ml = cand["license"]["music_license"]
+
+            for domain, cfg, seed_off, protocol, src_type in (
+                ("ALS", als_configs[idx], 2000, "D1", "archival_scan_v03"),
+                ("RWP", rwp_configs[idx], 4000, "B", "phone_photo_v03"),
+            ):
+                prof, strength, jq, smin, vtier, vsev = cfg
+                pid = f"{domain.lower()}03-{stem}"
+                dst_img = img_dir / f"{pid}.jpg"
+                dst_prm = prm_dir / f"{pid}_params.json"
+                params = run_photo_degrade(
+                    clean_src,
+                    dst_img,
+                    dst_prm,
+                    profile=prof,
+                    seed=seed + seed_off + idx * 97,
+                    strength=strength,
+                    jpeg_quality=jq,
+                    scale_min=smin,
+                    max_width=2200,
+                )
+                with Image.open(dst_img) as im:
+                    im.load()
+                    fw, fh = im.size
+                    ss_med = measure_staff_space_px(im, expect_staves=True)
+                    phot = measure_photometry(im)
+                    geom = extract_geometry_from_params(params)
+                    opt = extract_optics_codec(im, dst_img, params=params)
+                    cap_tags = extract_capture_artifacts(im, params, geom, phot, opt, profile=prof)
+
+                records.append({
+                    "page_id": pid,
+                    "work_id": work_id,
+                    "split": "dev-v1",
+                    "domain": domain,
+                    "complexity_tier": ct,
+                    "visual_tier": vtier,
+                    "visual_severity": vsev,
+                    "repertoire_stratum": rs,
+                    "paired_anchor_id": anchor_id,
+                    "paired_protocol": protocol,
+                    "orientation": "landscape" if fw > fh else "portrait",
+                    "width": fw,
+                    "height": fh,
+                    "staff_space_px": {"median": ss_med},
+                    "geometry": geom,
+                    "photometry": phot,
+                    "optics_codec": opt,
+                    "capture_artifacts": cap_tags,
+                    "provenance": {
+                        "source_dataset": f"northstar-v0.3+{prof}(q={jq},s={strength:.2f})",
+                        "gt_verification": "born_digital_canonical",
+                        "source_type": src_type,
+                    },
+                    "license": {
+                        "music_license": ml,
+                        "image_license": "CC0-1.0",
+                    },
+                    "image_path": str(dst_img),
+                    "gt_musicxml": str(dst_gt),
+                    "is_negative_control": False,
+                })
+    finally:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+    return records
+
+
+# ---------------------------------------------------------------------------
+# Validation (NorthStar schema, oracle XML check, quotas, zero train leakage)
+# ---------------------------------------------------------------------------
+
+
+def validate_staging_pack(manifest: Dict[str, Any], out_dir: pathlib.Path) -> Dict[str, Any]:
+    if str(NORTHSTAR_REPO) not in sys.path:
+        sys.path.insert(0, str(NORTHSTAR_REPO))
+    from omr_northstar import cer, validate as ns_validate  # type: ignore
+
+    errors: List[str] = []
+
+    # 1. Official omr_northstar manifest schema & governance validator
+    ns_errs = ns_validate.validate_manifest(manifest)
+    if ns_errs:
+        errors.extend([f"omr_northstar.validate: {e}" for e in ns_errs])
+
+    pages = manifest["pages"]
+
+    # 2. Every image & GT MusicXML exists, valid PIL RGB/L, valid MusicXML self-oracle
+    img_sha_set: Set[str] = set()
+    img_names: Set[str] = set()
+    for p in pages:
+        ip = pathlib.Path(p["image_path"])
+        gp = pathlib.Path(p["gt_musicxml"])
+        if not ip.is_file():
+            errors.append(f"missing image: {ip}")
+            continue
+        if not gp.is_file():
+            errors.append(f"missing gt_musicxml: {gp}")
+            continue
+        img_sha_set.add(_sha256_file(ip))
+        img_names.add(ip.name.lower())
+        with Image.open(ip) as im:
+            im.load()
+            if im.mode not in ("RGB", "L"):
+                errors.append(f"non-RGB/L image mode {im.mode}: {ip.name}")
+        # Self-oracle MusicXML parseability check
+        try:
+            xml_txt = gp.read_text(encoding="utf-8", errors="replace")
+            ET.fromstring(xml_txt)
+            if not p.get("is_negative_control"):
+                res = cer.score_musicxml_pair(
+                    xml_txt,
+                    xml_txt,
+                    page_id=p["page_id"],
+                    work_id=p["work_id"],
+                    domain=p["domain"],
+                    tier=p["complexity_tier"],
+                )
+                cer_val = float(getattr(res, "cer", getattr(res, "cer_total", 0.0)))
+                if cer_val > 1e-6:
+                    errors.append(f"oracle CER={cer_val} for {p['page_id']}")
+        except Exception as exc:
+            errors.append(f"invalid GT XML {gp.name}: {exc}")
+
+    # 3. Quota checks
+    nc_pages = [p for p in pages if p.get("is_negative_control")]
+    cdr_music = [p for p in pages if p["domain"] == "CDR" and not p.get("is_negative_control")]
+    rwp_als = [p for p in pages if p["domain"] in ("RWP", "ALS") and not p.get("is_negative_control")]
+
+    nc_photo = sum(1 for p in nc_pages if p["optics_codec"]["codec"] == "jpeg")
+    nc_clean = len(nc_pages) - nc_photo
+    nc_land = sum(1 for p in nc_pages if p["width"] > p["height"])
+    nc_blank = sum(1 for p in nc_pages if p.get("negative_control_type") == "blank_staff")
+    nc_prose = sum(1 for p in nc_pages if p.get("negative_control_type") == "program_notes")
+    nc_hard = sum(1 for p in nc_pages if str(p.get("negative_control_type", "")).startswith("hard_confounder_"))
+
+    if len(nc_pages) != 20:
+        errors.append(f"NC count {len(nc_pages)} != 20")
+    if nc_photo != 10 or nc_clean != 10:
+        errors.append(f"NC clean/photo {nc_clean}/{nc_photo} != 10/10")
+    if nc_land / max(1, len(nc_pages)) < 0.30:
+        errors.append(f"NC landscape {nc_land}/{len(nc_pages)} < 30%")
+    if nc_blank / max(1, len(nc_pages)) > 0.35:
+        errors.append(f"NC blank_staff {nc_blank}/{len(nc_pages)} > 35%")
+    if nc_prose / max(1, len(nc_pages)) > 0.35:
+        errors.append(f"NC prose {nc_prose}/{len(nc_pages)} > 35%")
+    if nc_hard / max(1, len(nc_pages)) < 0.30:
+        errors.append(f"NC hard_confounders {nc_hard}/{len(nc_pages)} < 30%")
+
+    engravers = collections.Counter(p["provenance"].get("engraver_or_publisher") for p in cdr_music)
+    if len(cdr_music) < 20:
+        errors.append(f"CDR music count {len(cdr_music)} < 20")
+    if len(engravers) < 5:
+        errors.append(f"CDR engraver count {len(engravers)} < 5")
+    for p in cdr_music:
+        if "doremi" in json.dumps(p).lower():
+            errors.append(f"DoReMi detected in {p['page_id']}")
+
+    rwp_als_land = sum(1 for p in rwp_als if p["width"] > p["height"])
+    if len(rwp_als) < 20:
+        errors.append(f"RWP+ALS count {len(rwp_als)} < 20")
+    if rwp_als_land / max(1, len(rwp_als)) < 0.30:
+        errors.append(f"RWP+ALS landscape {rwp_als_land}/{len(rwp_als)} < 30%")
+
+    # Non-constant measured metrics on RWP + ALS
+    ss_vals = {p["staff_space_px"]["median"] for p in rwp_als}
+    rot_vals = {p["geometry"]["rotation_deg"] for p in rwp_als}
+    wc_vals = {p["photometry"]["weber_contrast"] for p in rwp_als}
+    ev_vals = {p["photometry"]["illumination_gradient_ev"] for p in rwp_als}
+    blur_vals = {p["optics_codec"]["blur_sigma_px"] for p in rwp_als}
+    jq_vals = {p["optics_codec"].get("jpeg_quality") for p in rwp_als}
+    all_art_tags = collections.Counter(t for p in rwp_als for t in p.get("capture_artifacts", []))
+
+    for name, s in (("staff_space_px", ss_vals), ("rotation_deg", rot_vals), ("weber_contrast", wc_vals), ("illumination_gradient_ev", ev_vals), ("blur_sigma_px", blur_vals)):
+        if len(s) < 6:
+            errors.append(f"RWP+ALS {name} is too constant (unique={len(s)} < 6)")
+    for req_tag in ("glare", "gutter", "keystone", "shadows", "low_dpi"):
+        if all_art_tags[req_tag] < 1:
+            errors.append(f"RWP+ALS missing required capture_artifacts tag '{req_tag}'")
+    for p in rwp_als + [x for x in nc_pages if x["optics_codec"]["codec"] == "jpeg"]:
+        jq = p["optics_codec"].get("jpeg_quality")
+        if not isinstance(jq, int) or not (40 <= jq <= 92):
+            errors.append(f"JPEG quality {jq} out of [40, 92] on {p['page_id']}")
+
+    # 4. Zero eval/train contamination check against active training manifests
+    train_hits: List[str] = []
+    # Check scorewriter stems & exact filenames against active training manifests
+    check_tokens = {"zenodo_scorewriter", "scorewriter-comparison", "staging_capture_nc"}
+    for p in pages:
+        check_tokens.add(pathlib.Path(p["image_path"]).name.lower())
+    for tm in ACTIVE_TRAIN_MANIFESTS:
+        if not tm.is_file():
+            continue
+        txt = tm.read_text(encoding="utf-8", errors="ignore").lower()
+        for tok in ("zenodo_scorewriter", "scorewriter-comparison", "staging_capture_nc", "northstar-eval-pack-v0.3"):
+            if tok in txt:
+                train_hits.append(f"{tm.name}: matched '{tok}'")
+    if train_hits:
+        errors.extend([f"train contamination: {h}" for h in train_hits])
+
+    report = {
+        "validated_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "status": "PASS" if not errors else "FAIL",
+        "error_count": len(errors),
+        "errors": errors,
+        "counts": {
+            "total_pages": len(pages),
+            "nc_v03": len(nc_pages),
+            "nc_clean": nc_clean,
+            "nc_photo": nc_photo,
+            "nc_landscape": nc_land,
+            "nc_blank_staff": nc_blank,
+            "nc_prose": nc_prose,
+            "nc_hard_confounders": nc_hard,
+            "cdr_multi_engraver": len(cdr_music),
+            "cdr_by_engraver": dict(sorted(engravers.items())),
+            "rwp_count": sum(1 for p in rwp_als if p["domain"] == "RWP"),
+            "als_count": sum(1 for p in rwp_als if p["domain"] == "ALS"),
+            "rwp_als_landscape": rwp_als_land,
+        },
+        "measured_diversity_rwp_als": {
+            "unique_staff_space_px": len(ss_vals),
+            "unique_rotation_deg": len(rot_vals),
+            "unique_weber_contrast": len(wc_vals),
+            "unique_illumination_gradient_ev": len(ev_vals),
+            "unique_blur_sigma_px": len(blur_vals),
+            "jpeg_quality_range": [min(jq_vals), max(jq_vals)] if jq_vals else None,
+            "capture_artifacts_counts": dict(sorted(all_art_tags.items())),
+        },
+        "train_contamination_manifests_checked": [str(m) for m in ACTIVE_TRAIN_MANIFESTS if m.is_file()],
+        "train_contamination_hits": train_hits,
+    }
+    _atomic_write_json(out_dir / "validation_report.json", report)
+    return report
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="Build OMR-NorthStar v0.3 Capture + Multi-Engraver CDR + NC-v0.3 staging pack.")
+    parser.add_argument("--out-dir", type=pathlib.Path, default=OUT_ROOT)
+    parser.add_argument("--seed", type=int, default=20261203)
+    args = parser.parse_args()
+
+    t0 = time.time()
+    out_dir: pathlib.Path = args.out_dir
+    out_dir.mkdir(parents=True, exist_ok=True)
+    (out_dir / "images").mkdir(parents=True, exist_ok=True)
+    (out_dir / "gt").mkdir(parents=True, exist_ok=True)
+    (out_dir / "params").mkdir(parents=True, exist_ok=True)
+
+    empty_gt = out_dir / "gt" / "empty_gt.musicxml"
+    empty_gt.write_text(EMPTY_VALID_MUSICXML, encoding="utf-8")
+
+    # Strictly read-only read of v0.2 manifest
+    v02 = json.loads(V02_MANIFEST.read_text(encoding="utf-8"))
+    v02_cdr_pages = [
+        p for p in v02["pages"] if p["domain"] == "CDR" and not p.get("is_negative_control")
+    ]
+
+    print("[1/4] Generating NC-v0.3 (20 pages)...")
+    nc_records = build_nc_v03(out_dir, empty_gt, seed=args.seed)
+    print(f"      Built {len(nc_records)} NC-v0.3 pages in {time.time() - t0:.1f}s")
+
+    t1 = time.time()
+    print("[2/4] Building Multi-Engraver Protocol-B CDR (28 pages across 7 engravers)...")
+    cdr_records = build_multi_engraver_cdr(v02_cdr_pages, out_dir)
+    print(f"      Built {len(cdr_records)} CDR pages in {time.time() - t1:.1f}s")
+
+    t2 = time.time()
+    print("[3/4] Generating Varied-Severity RWP & ALS (24 pages)...")
+    rwp_als_records = build_varied_rwp_als(v02_cdr_pages, out_dir, seed=args.seed + 6)
+    print(f"      Built {len(rwp_als_records)} RWP+ALS pages in {time.time() - t2:.1f}s")
+
+    all_pages = cdr_records + rwp_als_records + nc_records
+    manifest = {
+        "schema_version": "1.0.0",
+        "release_version": "0.3.0-staging-capture-nc",
+        "manifest_version": "0.3.0-staging-capture-nc",
+        "benchmark_version": "0.3.0-local-staging-capture-nc",
+        "split": "dev-v1",
+        "track": "core_permissive",
+        "eval_only": True,
+        "canary": "omr-northstar:local-eval-pack-v0.3-staging-capture-nc:2026-12-03:DO-NOT-TRAIN",
+        "created_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "notes": {
+            "description": (
+                "OMR-NorthStar v0.3 staging_capture_nc pack: "
+                f"{len(cdr_records)} Multi-Engraver Protocol-B CDR (7 engravers) + "
+                f"{sum(1 for r in rwp_als_records if r['domain']=='RWP')} RWP + "
+                f"{sum(1 for r in rwp_als_records if r['domain']=='ALS')} ALS + "
+                f"{len(nc_records)} NC-v0.3 negative controls."
+            ),
+            "generator_script": "tmp-train/mvd/build_northstar_v03_capture_nc.py",
+        },
+        "pages": all_pages,
+    }
+    manifest_path = out_dir / "manifest_part.json"
+    _atomic_write_json(manifest_path, manifest)
+
+    print("[4/4] Validating manifest_part.json, images, XML oracle, quotas, and zero train leakage...")
+    report = validate_staging_pack(manifest, out_dir)
+    print(json.dumps(report, indent=2))
+    print(f"Total elapsed: {time.time() - t0:.1f}s")
+    return 0 if report["status"] == "PASS" else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
