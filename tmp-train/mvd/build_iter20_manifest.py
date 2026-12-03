@@ -400,6 +400,7 @@ def check_and_nfc_bekerns(
     nfc_dir: pathlib.Path,
     *,
     strip_s01_schema_full: bool = True,
+    prepend_s00_schema_full: bool = False,
 ) -> Tuple[Optional[List[str]], bool, str, Optional[str]]:
     """Verify `<schema:full>` on s00, strip any redundant `<schema:full>` on s01+,
     enforce `bekern_canon` idempotency, Unicode NFC, and `<= 3950` token budget.
@@ -422,7 +423,10 @@ def check_and_nfc_bekerns(
 
         if idx == 0:
             if not txt.lstrip().startswith("<schema:full>"):
-                return None, False, "", "missing_schema_full_on_s00"
+                if prepend_s00_schema_full and txt.strip():
+                    txt = "<schema:full> " + txt.lstrip()
+                else:
+                    return None, False, "", "missing_schema_full_on_s00"
         else:
             if "<schema:full>" in txt:
                 if strip_s01_schema_full:
@@ -692,8 +696,9 @@ def canonicalize_row(
         if bv != "full" and schema != "bekern-full":
             stats[f"rej:bekern_version_{bv or schema or 'unset'}"] += 1
             return None
+        verified_redecode = bool(schema == "bekern-full" and raw.get("teacher_ckpt") and raw.get("rust_export_verified"))
         final_bekerns_opt, has_harm, s0_head, bk_err = check_and_nfc_bekerns(
-            list(raw.get("bekerns") or []), nfc_dir
+            list(raw.get("bekerns") or []), nfc_dir, prepend_s00_schema_full=verified_redecode
         )
         if bk_err or not final_bekerns_opt:
             stats[f"rej:bekern_{bk_err}"] += 1
