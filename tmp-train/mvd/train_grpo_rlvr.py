@@ -1,11 +1,15 @@
 #!/usr/bin/env python3
-"""Sequence-Level GRPO / RLVR Post-Training for UniOMR v2 (EXP-L1).
+"""Sequence-Level GRPO / RLVR Post-Training for UniOMR v2 (NorthStar Verifier v2 + Dr. GRPO).
 
 Directly optimizes free-run sequence ordering (``tok_lcs``), bar/voice structure
-(``bar_note_f1``), system completeness (``sys_completeness``), rest-bar excess
-(``rest_bar_excess``), multi-staff consistency (``staff_drop_penalty``), and
-blank-page abstention (``neg_control``) using Group-Relative Policy Optimization
-(GRPO) anchored to a frozen EMA reference policy (``--kl-beta 0.04``).
+(``bar_note_f1``), system completeness (``sys_completeness``), beat conservation
+(``r_meter``), expressive/Layer-3 token accuracy (``expr_l3_f1`` when
+``bekern_full`` / ``layer_mask == 15``), rest-bar excess (steepened
+``rbe_penalty``), multi-staff consistency (``staff_drop_penalty``), dropped-system
+cliffs (``dropped_system_penalty``), clean ``<eos>`` termination
+(``no_eos_penalty``), anti-looping (``loop_penalty``), and blank-page abstention
+(``neg_control``) using Dr. GRPO / GRPO anchored to a frozen EMA reference policy
+(``--kl-beta 0.04``).
 
 Supports BOTH ``265``-vocab (``v2a``) and ``746``-vocab (``bekern-full``)
 ``UniOMRv2Net`` checkpoints, including ``--aniso-patch-merger`` (``PatchMerger1x2``),
@@ -19,6 +23,7 @@ Reuses existing utilities from ``rlvr_verifier.py``, ``rlvr_grpo.py``,
 from __future__ import annotations
 
 import argparse
+import bisect
 import copy
 from dataclasses import asdict, dataclass
 import inspect
@@ -49,14 +54,27 @@ from uni_omr_v2 import UniOMRv2Config, UniOMRv2Net  # noqa: E402
 
 
 # ---------------------------------------------------------------------------
-# Composite Sequence Reward Weights (EXP-L1)
+# Composite Sequence Reward Weights (NorthStar-Aligned Verifier v2)
 # ---------------------------------------------------------------------------
 
-W_TOK_LCS: float = 0.45
-W_BAR_NOTE_F1: float = 0.35
+# Positive weights (standard / non-full rows, sum = 1.00)
+W_TOK_LCS: float = 0.40
+W_BAR_NOTE_F1: float = 0.30
 W_SYS_COMPLETENESS: float = 0.20
-W_REST_BAR_EXCESS: float = 0.15
+W_METER: float = 0.10
+
+# Positive weights (bekern-full / layer_mask == 15 rows, sum = 1.00)
+W_TOK_LCS_FULL: float = 0.30
+W_BAR_NOTE_F1_FULL: float = 0.25
+W_EXPR_L3: float = 0.15
+
+# Penalty weights (NorthStar-Aligned Verifier v2)
+W_REST_BAR_EXCESS: float = 0.30
+RBE_SATURATION: float = 5.0
 W_STAFF_DROP: float = 0.25
+W_DROPPED_SYS: float = 0.35
+W_NO_EOS: float = 0.30
+W_LOOP: float = 0.35
 W_NC_FP: float = 0.50
 
 _SPECIAL_SKIP = frozenset(("<pad>", "<bos>", "PAD", "BOS"))
@@ -64,6 +82,16 @@ _SPECIAL_EOS = frozenset(("<eos>", "EOS"))
 _SCHEMA_TOKENS = frozenset(bekern_full.SCHEMA_TOKENS)
 _TEXT_SPAN_OPENS = frozenset(bekern_full.TEXT_SPAN_OPEN_TOKENS)
 _TEXT_SPAN_CLOSE = str(bekern_full.TEXT_SPAN_CLOSE_TOKEN)
+_LEGACY_FSA_VOCAB = frozenset(
+    tok
+    for tok in bekern_full.FULL_VOCAB[: bekern_full.LEGACY_VOCAB_SIZE]
+    if tok not in _SPECIAL_SKIP and tok not in _SPECIAL_EOS
+)
+_EXPR_L23_TOKENS = frozenset(
+    tok
+    for tok, tid in bekern_full.FULL_TOKEN_TO_ID.items()
+    if bekern_full.TOKEN_LAYER_ID[tid] in (2, 3)
+)
 
 Id2Tok = Union[Mapping[int, str], Sequence[str]]
 
@@ -134,6 +162,45 @@ def _strip_layer3_and_schema(toks: Sequence[str]) -> List[str]:
     return music
 
 
+def _extract_expr_layer3_tokens(toks: Sequence[str]) -> List[str]:
+    """Extract Layer-2 expressive music tokens and Layer-3 text-span tokens."""
+    out: List[str] = []
+    in_text_span = False
+    for tok in toks:
+        if in_text_span:
+            out.append(tok)
+            if tok == _TEXT_SPAN_CLOSE:
+                in_text_span = False
+            continue
+        if tok in _TEXT_SPAN_OPENS:
+            in_text_span = True
+            out.append(tok)
+            continue
+        if tok in _EXPR_L23_TOKENS:
+            out.append(tok)
+    return out
+
+
+def _compute_r_meter(music_toks: Sequence[str]) -> Tuple[bool, float, int, int]:
+    """Compute beat-conservation score ``r_meter`` via ``rlvr_grpo._walk_parse_and_meter``."""
+    fsa_toks = [t for t in music_toks if t in _LEGACY_FSA_VOCAB]
+    if not fsa_toks:
+        return False, 0.0, 0, 0
+    parse_ok, _n_notes, n_valid_bars, n_checked_bars = rlvr_grpo._walk_parse_and_meter(
+        fsa_toks, tol=rlvr_grpo.METER_TOL
+    )
+    if not parse_ok:
+        return False, 0.0, 0, 0
+    if n_checked_bars > 0:
+        return (
+            True,
+            float(n_valid_bars) / float(n_checked_bars),
+            int(n_valid_bars),
+            int(n_checked_bars),
+        )
+    return True, 1.0, 0, 0
+
+
 def _fast_tok_lcs_f1(pred_toks: Sequence[str], ref_toks: Sequence[str]) -> float:
     """Exact bit-parallel token LCS F1 (``2 * LCS / (|pred| + |ref|)``) in O(|b|*|a|/64)."""
     n_p = len(pred_toks)
@@ -166,7 +233,11 @@ class _ParsedRef:
     """Pre-parsed reference sequence reused across all ``G`` rollouts of a page."""
 
     ref_clean: List[str]
+    ref_music: List[str]
+    ref_expr: List[str]
     is_neg_control: bool
+    use_expr_weight: bool
+    ref_meter_parse_ok: bool
     n_sys_ref: int
     ref_bars: List[Any]
     rest_ref: int
@@ -179,16 +250,28 @@ def _prepare_ref(
     *,
     id2tok: Optional[Id2Tok] = None,
     is_neg_control: Optional[bool] = None,
+    is_bekern_full: Optional[bool] = None,
+    layer_mask: Optional[int] = None,
 ) -> _ParsedRef:
     """Normalize and structurally parse a reference sequence once per page."""
     ref_clean = _normalize_tokens(ref_toks, id2tok=id2tok)
     ref_music = _strip_layer3_and_schema(ref_clean)
     has_no_music = len(ref_music) == 0 and all(t in _SCHEMA_TOKENS for t in ref_clean)
     neg_ctrl = has_no_music if is_neg_control is None else bool(is_neg_control)
+    if layer_mask is not None:
+        use_expr = (int(layer_mask) & 0b1111) == 15
+    elif is_bekern_full is not None:
+        use_expr = bool(is_bekern_full)
+    else:
+        use_expr = bool(ref_clean) and (ref_clean[0] == "<schema:full>")
     if neg_ctrl:
         return _ParsedRef(
             ref_clean=ref_clean,
+            ref_music=[],
+            ref_expr=[],
             is_neg_control=True,
+            use_expr_weight=use_expr,
+            ref_meter_parse_ok=False,
             n_sys_ref=0,
             ref_bars=[],
             rest_ref=0,
@@ -197,9 +280,15 @@ def _prepare_ref(
         )
     n_sys_ref, ref_bars, rest_ref, max_voice_ref = rlvr_verifier._parse_bekern_structure(ref_music)
     n_staff_ref = sum(1 for t in ref_music if t == "<staff>")
+    ref_meter_parse_ok, _, _, _ = _compute_r_meter(ref_music)
+    ref_expr = _extract_expr_layer3_tokens(ref_clean) if use_expr else []
     return _ParsedRef(
         ref_clean=ref_clean,
+        ref_music=ref_music,
+        ref_expr=ref_expr,
         is_neg_control=False,
+        use_expr_weight=use_expr,
+        ref_meter_parse_ok=ref_meter_parse_ok,
         n_sys_ref=n_sys_ref,
         ref_bars=ref_bars,
         rest_ref=rest_ref,
@@ -214,25 +303,42 @@ def compute_omr_sequence_reward(
     *,
     id2tok: Optional[Id2Tok] = None,
     is_neg_control: Optional[bool] = None,
+    terminated_eos: bool = True,
+    is_bekern_full: Optional[bool] = None,
+    layer_mask: Optional[int] = None,
     _parsed_ref: Optional[_ParsedRef] = None,
 ) -> Dict[str, Any]:
-    """Compute composite sequence-level OMR reward in pure Python (< 5 ms/sample on CPU).
+    """Compute NorthStar-Aligned Verifier v2 sequence-level OMR reward (< 5 ms/sample on CPU).
 
     Normal music rows (``ref_toks != []``):
-      ``R = 0.45 * tok_lcs + 0.35 * bar_note_f1 + 0.20 * sys_completeness
-            - 0.15 * min(1.0, rest_bar_excess / 10.0)
-            - 0.25 * staff_drop_penalty
-            - 0.50 * nc_fp_penalty``
+      Standard (non-full):
+        ``pos = 0.40 * tok_lcs + 0.30 * bar_note_f1 + 0.20 * sys_completeness + 0.10 * r_meter``
+      Full-layer (``bekern_full`` / ``layer_mask == 15``):
+        ``pos = 0.30 * tok_lcs + 0.25 * bar_note_f1 + 0.20 * sys_completeness
+                + 0.10 * r_meter + 0.15 * expr_l3_f1``
+      Penalties:
+        ``- 0.30 * min(1.0, rest_bar_excess / 5.0)``
+        ``- 0.25 * staff_drop_penalty``
+        ``- 0.35 * dropped_system_penalty``  (when ``pred_sys < ref_sys - 1`` or ``pred_sys/ref_sys < 0.75``)
+        ``- 0.30 * no_eos_penalty``          (when ``not terminated_eos``)
+        ``- 0.35 * loop_penalty``            (when ``rlvr_grpo.has_repetition_loop(pred_clean)``)
+        ``- 0.50 * nc_fp_penalty``
 
     Negative-control rows (``ref_toks == []``):
       ``R = +1.0`` iff ``pred_toks == []`` (clean abstention),
-      else ``-0.50 - 0.50 * min(1.0, len(pred_toks) / 10.0)`` (step-floor penalty).
+      else ``-0.50 - 0.50 * min(1.0, len(pred_toks) / 10.0)`` (step-floor penalty in ``[-1.0, -0.5]``).
     """
     pred_clean = _normalize_tokens(pred_toks, id2tok=id2tok)
     pr = (
         _parsed_ref
         if _parsed_ref is not None
-        else _prepare_ref(ref_toks, id2tok=id2tok, is_neg_control=is_neg_control)
+        else _prepare_ref(
+            ref_toks,
+            id2tok=id2tok,
+            is_neg_control=is_neg_control,
+            is_bekern_full=is_bekern_full,
+            layer_mask=layer_mask,
+        )
     )
     ref_clean = pr.ref_clean
 
@@ -244,9 +350,17 @@ def compute_omr_sequence_reward(
                 "tok_lcs": 1.0,
                 "bar_note_f1": 1.0,
                 "sys_completeness": 1.0,
+                "r_meter": 1.0,
+                "expr_l3_f1": 0.0,
+                "use_expr_weight": False,
                 "rest_bar_excess": 0,
                 "rbe_penalty": 0.0,
                 "staff_drop_penalty": 0.0,
+                "dropped_system_penalty": 0.0,
+                "no_eos_penalty": 0.0,
+                "loop_penalty": 0.0,
+                "has_loop": False,
+                "terminated_eos": bool(terminated_eos),
                 "nc_fp_penalty": 0.0,
                 "is_neg_control": True,
                 "n_sys_pred": 0,
@@ -262,9 +376,17 @@ def compute_omr_sequence_reward(
             "tok_lcs": 0.0,
             "bar_note_f1": 0.0,
             "sys_completeness": 0.0,
+            "r_meter": 0.0,
+            "expr_l3_f1": 0.0,
+            "use_expr_weight": False,
             "rest_bar_excess": 0,
             "rbe_penalty": 0.0,
             "staff_drop_penalty": 0.0,
+            "dropped_system_penalty": 0.0,
+            "no_eos_penalty": 0.0,
+            "loop_penalty": 0.0,
+            "has_loop": False,
+            "terminated_eos": bool(terminated_eos),
             "nc_fp_penalty": float(nc_fp),
             "is_neg_control": True,
             "n_sys_pred": 0,
@@ -300,11 +422,30 @@ def compute_omr_sequence_reward(
         bar_match = max(0.0, 1.0 - abs(m_pred - m_ref) / float(max(m_ref, 1)))
         sys_completeness = float(sys_match * bar_match)
 
-    # 5. Rest-bar excess penalty
-    rest_bar_excess = max(0, int(rest_pred) - int(rest_ref))
-    rbe_penalty = min(1.0, float(rest_bar_excess) / 10.0)
+    # 5. Beat-conservation score (r_meter via rlvr_grpo._walk_parse_and_meter)
+    if pr.ref_meter_parse_ok:
+        _meter_ok, r_meter, _, _ = _compute_r_meter(pred_music)
+    else:
+        r_meter = 1.0 if pred_music == pr.ref_music else 0.0
 
-    # 6. <staff> and multi-voice drop consistency penalty
+    # 6. Expressive (Layer-2) & Layer-3 token F1 when bekern_full / layer_mask == 15
+    use_expr = pr.use_expr_weight
+    if layer_mask is not None:
+        use_expr = (int(layer_mask) & 0b1111) == 15
+    elif is_bekern_full is not None:
+        use_expr = bool(is_bekern_full)
+    if use_expr:
+        pred_expr = _extract_expr_layer3_tokens(pred_clean)
+        ref_expr = pr.ref_expr if pr.use_expr_weight else _extract_expr_layer3_tokens(ref_clean)
+        expr_l3_f1 = _fast_tok_lcs_f1(pred_expr, ref_expr)
+    else:
+        expr_l3_f1 = 0.0
+
+    # 7. Steepened rest-bar excess penalty: -0.30 * min(1.0, rbe / 5.0)
+    rest_bar_excess = max(0, int(rest_pred) - int(rest_ref))
+    rbe_penalty = min(1.0, float(rest_bar_excess) / RBE_SATURATION)
+
+    # 8. <staff> and multi-voice drop consistency penalty
     n_staff_pred = sum(1 for t in pred_music if t == "<staff>")
     n_staff_ref = pr.n_staff_ref
     staff_sep_drop = (
@@ -319,15 +460,49 @@ def compute_omr_sequence_reward(
     )
     staff_drop_penalty = min(1.0, max(staff_sep_drop, voice_drop))
 
-    # 7. Negative-control false-positive penalty (0.0 on normal music rows)
+    # 9. Dropped-system cliff penalty (-0.35 when pred_sys < ref_sys - 1 or pred_sys/ref_sys < 0.75)
+    dropped_system = (
+        n_sys_ref > 0
+        and (
+            n_sys_pred < n_sys_ref - 1
+            or (float(n_sys_pred) / float(max(1, n_sys_ref))) < 0.75
+        )
+    )
+    dropped_system_penalty = 1.0 if dropped_system else 0.0
+
+    # 10. Truncation / no-EOS penalty (-0.30 when rollout did not emit <eos>)
+    no_eos_penalty = 0.0 if bool(terminated_eos) else 1.0
+
+    # 11. Repetition-loop penalty (-0.35 via rlvr_grpo.has_repetition_loop)
+    has_loop = bool(rlvr_grpo.has_repetition_loop(pred_clean))
+    loop_penalty = 1.0 if has_loop else 0.0
+
+    # 12. Negative-control false-positive penalty (0.0 on normal music rows)
     nc_fp_penalty = 0.0
 
+    if use_expr:
+        pos_reward = (
+            W_TOK_LCS_FULL * tok_lcs
+            + W_BAR_NOTE_F1_FULL * bar_note_f1
+            + W_SYS_COMPLETENESS * sys_completeness
+            + W_METER * r_meter
+            + W_EXPR_L3 * expr_l3_f1
+        )
+    else:
+        pos_reward = (
+            W_TOK_LCS * tok_lcs
+            + W_BAR_NOTE_F1 * bar_note_f1
+            + W_SYS_COMPLETENESS * sys_completeness
+            + W_METER * r_meter
+        )
+
     reward = (
-        W_TOK_LCS * tok_lcs
-        + W_BAR_NOTE_F1 * bar_note_f1
-        + W_SYS_COMPLETENESS * sys_completeness
+        pos_reward
         - W_REST_BAR_EXCESS * rbe_penalty
         - W_STAFF_DROP * staff_drop_penalty
+        - W_DROPPED_SYS * dropped_system_penalty
+        - W_NO_EOS * no_eos_penalty
+        - W_LOOP * loop_penalty
         - W_NC_FP * nc_fp_penalty
     )
 
@@ -336,9 +511,17 @@ def compute_omr_sequence_reward(
         "tok_lcs": float(tok_lcs),
         "bar_note_f1": float(bar_note_f1),
         "sys_completeness": float(sys_completeness),
+        "r_meter": float(r_meter),
+        "expr_l3_f1": float(expr_l3_f1),
+        "use_expr_weight": bool(use_expr),
         "rest_bar_excess": int(rest_bar_excess),
         "rbe_penalty": float(rbe_penalty),
         "staff_drop_penalty": float(staff_drop_penalty),
+        "dropped_system_penalty": float(dropped_system_penalty),
+        "no_eos_penalty": float(no_eos_penalty),
+        "loop_penalty": float(loop_penalty),
+        "has_loop": bool(has_loop),
+        "terminated_eos": bool(terminated_eos),
         "nc_fp_penalty": float(nc_fp_penalty),
         "is_neg_control": False,
         "n_sys_pred": int(n_sys_pred),
@@ -484,7 +667,7 @@ def sample_v2_rollouts(
     images: torch.Tensor,
     *,
     group_size: int = 4,
-    max_len: int = 512,
+    max_len: int = 1536,
     temperature: float = 0.7,
     top_p: float = 0.95,
     use_grammar: bool = True,
@@ -713,20 +896,22 @@ def compute_v2_sequence_logprobs(
 
 
 # ---------------------------------------------------------------------------
-# GRPO Training Step & Frozen Reference Anchor
+# GRPO / Dr. GRPO Loss, Training Step & Frozen Reference Anchor
 # ---------------------------------------------------------------------------
 
 @dataclass
 class GRPOTrainerConfig:
-    """Hyperparameters for EXP-L1 Sequence-Level GRPO / RLVR post-training."""
+    """Hyperparameters for NorthStar Verifier v2 + Dr. GRPO post-training."""
 
     group_size: int = 4
-    max_len: int = 512
+    max_len: int = 1536
     temperature: float = 0.7
     top_p: float = 0.95
     clip_eps: float = 0.2
     kl_beta: float = 0.04
     adv_eps: float = 1e-6
+    dr_grpo: bool = True
+    zero_var_skip: bool = True
     use_grammar: bool = True
     strict_grammar: bool = False
     keep_ratio_override: Optional[float] = None
@@ -741,6 +926,109 @@ def make_frozen_reference(model: nn.Module) -> nn.Module:
     return ref_model
 
 
+def compute_advantages(
+    rewards: torch.Tensor,
+    *,
+    dr_grpo: bool = True,
+    eps: float = 1e-6,
+) -> torch.Tensor:
+    """Compute group advantages for Dr. GRPO or standard GRPO.
+
+    - ``dr_grpo=True`` (Liu et al., 2025): mean-centered ``R_i - mean(R)`` (no
+      question-level std-division bias).
+    - ``dr_grpo=False``: standard GRPO ``(R_i - mean(R)) / (std(R) + eps)``.
+    """
+    r = rewards.float()
+    mean = r.mean(dim=-1, keepdim=True)
+    if dr_grpo:
+        return r - mean
+    std = r.std(dim=-1, unbiased=False, keepdim=True)
+    return (r - mean) / (std + float(eps))
+
+
+def compute_grpo_loss(
+    new_log_probs: torch.Tensor,
+    old_log_probs: torch.Tensor,
+    ref_log_probs: torch.Tensor,
+    advantages: torch.Tensor,
+    action_mask: torch.Tensor,
+    *,
+    clip_eps: float = 0.2,
+    kl_beta: float = 0.04,
+    dr_grpo: bool = True,
+    max_gen_len: Optional[int] = None,
+    active_group_mask: Optional[torch.Tensor] = None,
+) -> Dict[str, torch.Tensor]:
+    """Compute clipped GRPO / Dr. GRPO surrogate + unbiased ``k3`` KL penalty.
+
+    When ``dr_grpo=True``, divides sequence token sums by the constant
+    ``n_active_rollouts * max_gen_len`` instead of variable ``mask.sum()``,
+    eliminating length-inflation bias on negative-advantage rollouts.
+
+    When ``active_group_mask`` (shape ``(B,)`` bool) is provided, zero-variance
+    groups are masked out cleanly from the policy-gradient & KL sums.
+    """
+    new_lp = new_log_probs.float()
+    old_lp = old_log_probs.detach().float()
+    ref_lp = ref_log_probs.detach().float()
+    adv = advantages.detach().float().unsqueeze(-1)
+    mask = action_mask.to(dtype=torch.float32)
+
+    if active_group_mask is not None:
+        g_mask = active_group_mask.to(device=mask.device, dtype=torch.float32)
+        if mask.ndim == 3:
+            eff_mask = mask * g_mask.view(-1, 1, 1)
+            n_active_rollouts = float(g_mask.sum().item()) * float(mask.shape[1])
+        else:
+            eff_mask = mask * g_mask.view(-1, 1)
+            n_active_rollouts = float(g_mask.sum().item())
+    else:
+        eff_mask = mask
+        n_active_rollouts = float(mask[..., 0].numel())
+
+    log_ratio = (new_lp - old_lp).clamp(-20.0, 20.0)
+    ratio = torch.exp(log_ratio)
+    clipped_ratio = torch.clamp(ratio, 1.0 - float(clip_eps), 1.0 + float(clip_eps))
+
+    surr1 = ratio * adv
+    surr2 = clipped_ratio * adv
+    pg_per_tok = -torch.minimum(surr1, surr2)
+
+    # Unbiased non-negative Schulman k3 KL estimator: KL(pi || pi_ref)
+    ref_log_diff = (ref_lp - new_lp).clamp(-20.0, 20.0)
+    kl_per_tok = torch.exp(ref_log_diff) - ref_log_diff - 1.0
+
+    tok_denom = eff_mask.sum().clamp(min=1.0)
+    if dr_grpo:
+        eff_max_len = (
+            int(max_gen_len)
+            if (max_gen_len is not None and int(max_gen_len) > 0)
+            else int(mask.shape[-1])
+        )
+        loss_denom: Union[float, torch.Tensor] = max(
+            1.0, float(n_active_rollouts) * float(eff_max_len)
+        )
+    else:
+        loss_denom = tok_denom
+
+    pg_loss = (pg_per_tok * eff_mask).sum() / loss_denom
+    kl_loss = (kl_per_tok * eff_mask).sum() / loss_denom
+    total_loss = pg_loss + float(kl_beta) * kl_loss
+
+    with torch.no_grad():
+        mean_ratio = (ratio * eff_mask).sum() / tok_denom
+        clipped = ((ratio - clipped_ratio).abs() > 1e-7).to(torch.float32)
+        clip_frac = (clipped * eff_mask).sum() / tok_denom
+
+    return {
+        "loss": total_loss,
+        "pg_loss": pg_loss,
+        "kl_loss": kl_loss,
+        "mean_ratio": mean_ratio,
+        "clip_frac": clip_frac,
+    }
+
+
 def grpo_rlvr_step(
     model: nn.Module,
     ref_model: nn.Module,
@@ -749,15 +1037,20 @@ def grpo_rlvr_step(
     *,
     cfg: Optional[GRPOTrainerConfig] = None,
     amp_dtype: Optional[torch.dtype] = None,
+    layer_masks: Optional[Sequence[Optional[int]]] = None,
+    is_bekern_full: Optional[bool] = None,
 ) -> Tuple[torch.Tensor, Dict[str, Any]]:
-    """Run one complete EXP-L1 GRPO/RLVR step on a batch of pages.
+    """Run one complete NorthStar Verifier v2 + Dr. GRPO step on a batch of pages.
 
     1. Pre-parses references once per page and caps ``neg_control`` rollout length to 64.
-    2. Samples ``G`` FSA-constrained rollouts per page.
-    3. Scores each rollout with ``compute_omr_sequence_reward``.
-    4. Computes group-normalized advantages ``(r_i - mean(r)) / (std(r) + 1e-6)``.
-    5. Evaluates current policy & frozen EMA reference log-probs.
-    6. Computes clipped GRPO surrogate + KL-to-reference penalty (``--kl-beta 0.04``).
+    2. Samples ``G`` FSA-constrained rollouts per page (default ``max_len=1536``).
+    3. Scores each rollout with Verifier v2 ``compute_omr_sequence_reward`` (including
+       ``terminated_eos``, steepened ``rbe_penalty``, ``dropped_system_penalty``,
+       ``r_meter``, ``loop_penalty``, and ``expr_l3_f1`` when ``bekern_full``/``layer_mask==15``).
+    4. Computes Dr. GRPO mean-centered advantages (or standard GRPO) and cleanly skips
+       zero-variance rollout groups when ``zero_var_skip=True``.
+    5. Evaluates frozen EMA reference & current policy log-probs.
+    6. Computes clipped Dr. GRPO surrogate (constant ``max_gen_len`` denominator) + KL penalty.
     """
     c = cfg if cfg is not None else GRPOTrainerConfig()
     B = int(images.shape[0])
@@ -765,8 +1058,24 @@ def grpo_rlvr_step(
         raise ValueError(
             f"Expected {B} reference sequences to match images batch, got {len(ref_tokens_batch)}"
         )
+    if layer_masks is not None and len(layer_masks) != B:
+        raise ValueError(
+            f"Expected {B} layer_masks to match images batch, got {len(layer_masks)}"
+        )
 
-    parsed_refs = [_prepare_ref(ref_b) for ref_b in ref_tokens_batch]
+    eff_full_flag = (
+        bool(is_bekern_full)
+        if is_bekern_full is not None
+        else bekern_full.is_bekern_full_vocab_size(_model_vocab_size(model))
+    )
+    parsed_refs = [
+        _prepare_ref(
+            ref_tokens_batch[b],
+            is_bekern_full=eff_full_flag if (layer_masks is None or layer_masks[b] is None) else None,
+            layer_mask=layer_masks[b] if layer_masks is not None else None,
+        )
+        for b in range(B)
+    ]
     all_neg_ctrl = all(pr.is_neg_control for pr in parsed_refs)
     eff_max_len = min(int(c.max_len), 64) if all_neg_ctrl else int(c.max_len)
 
@@ -788,12 +1097,18 @@ def grpo_rlvr_step(
         "tok_lcs",
         "bar_note_f1",
         "sys_completeness",
+        "r_meter",
+        "expr_l3_f1",
         "rbe_penalty",
         "staff_drop_penalty",
+        "dropped_system_penalty",
+        "no_eos_penalty",
+        "loop_penalty",
         "nc_fp_penalty",
     )
     sums: Dict[str, float] = {k: 0.0 for k in metric_keys}
     n_neg_ctrl = 0
+    n_eos = 0
     rewards_rows: List[List[float]] = []
 
     for b in range(B):
@@ -802,9 +1117,17 @@ def grpo_rlvr_step(
             n_neg_ctrl += 1
         row_rewards: List[float] = []
         for g in range(G):
+            eos_flag = (
+                bool(rollouts.terminated_eos[b, g].item())
+                if rollouts.terminated_eos is not None
+                else True
+            )
+            if eos_flag:
+                n_eos += 1
             res = compute_omr_sequence_reward(
                 rollouts.decoded_tokens[b][g],
                 ref_tokens_batch[b],
+                terminated_eos=eos_flag,
                 _parsed_ref=pr_b,
             )
             row_rewards.append(float(res["reward"]))
@@ -813,7 +1136,49 @@ def grpo_rlvr_step(
         rewards_rows.append(row_rewards)
 
     rewards = torch.tensor(rewards_rows, dtype=torch.float32, device=images.device)
-    advantages = rlvr_grpo.compute_group_advantages(rewards, eps=c.adv_eps)
+    advantages = compute_advantages(rewards, dr_grpo=c.dr_grpo, eps=c.adv_eps)
+
+    group_std = rewards.std(dim=-1, unbiased=False)
+    active_group_mask = group_std >= 1e-4
+    zero_var_frac = float((~active_group_mask).float().mean().item())
+    denom = float(max(1, B * G))
+
+    if c.zero_var_skip and not bool(active_group_mask.any().item()):
+        first_p = next((p for p in model.parameters() if p.requires_grad), None)
+        zero_loss = (
+            (first_p.reshape(-1)[0] * 0.0).float()
+            if first_p is not None
+            else torch.zeros((), dtype=torch.float32, device=images.device)
+        )
+        stats: Dict[str, Any] = {
+            "loss": 0.0,
+            "pg_loss": 0.0,
+            "kl_loss": 0.0,
+            "mean_ratio": 1.0,
+            "clip_frac": 0.0,
+            "mean_reward": float(rewards.mean().item()),
+            "std_reward": float(rewards.std(unbiased=False).item()),
+            "zero_var_frac": zero_var_frac,
+            "skipped_zero_var": True,
+            "dr_grpo": bool(c.dr_grpo),
+            "eos_rate": float(n_eos) / denom,
+            "mean_tok_lcs": sums["tok_lcs"] / denom,
+            "mean_bar_note_f1": sums["bar_note_f1"] / denom,
+            "mean_sys_completeness": sums["sys_completeness"] / denom,
+            "mean_r_meter": sums["r_meter"] / denom,
+            "mean_expr_l3_f1": sums["expr_l3_f1"] / denom,
+            "mean_rbe_penalty": sums["rbe_penalty"] / denom,
+            "mean_staff_drop_penalty": sums["staff_drop_penalty"] / denom,
+            "mean_dropped_system_penalty": sums["dropped_system_penalty"] / denom,
+            "mean_no_eos_penalty": sums["no_eos_penalty"] / denom,
+            "mean_loop_penalty": sums["loop_penalty"] / denom,
+            "mean_nc_fp_penalty": sums["nc_fp_penalty"] / denom,
+            "n_neg_ctrl": int(n_neg_ctrl),
+            "seq_len": int(rollouts.seq_ids.shape[-1]),
+            "rewards": rewards.detach(),
+            "advantages": advantages.detach(),
+        }
+        return zero_loss, stats
 
     # Compute frozen reference log-probs first under inference_mode() so reference
     # activations are freed before the policy autograd graph is allocated (lower peak VRAM).
@@ -835,7 +1200,7 @@ def grpo_rlvr_step(
         amp_dtype=amp_dtype,
     )
 
-    loss_dict = rlvr_grpo.grpo_loss(
+    loss_dict = compute_grpo_loss(
         new_log_probs,
         rollouts.old_log_probs,
         ref_log_probs,
@@ -843,12 +1208,12 @@ def grpo_rlvr_step(
         rollouts.action_mask,
         clip_eps=c.clip_eps,
         kl_beta=c.kl_beta,
+        dr_grpo=c.dr_grpo,
+        max_gen_len=eff_max_len,
+        active_group_mask=active_group_mask if c.zero_var_skip else None,
     )
 
-    denom = float(max(1, B * G))
-    group_std = rewards.std(dim=-1, unbiased=False)
-    zero_var_frac = float((group_std < 1e-4).float().mean().item())
-    stats: Dict[str, Any] = {
+    stats = {
         "loss": float(loss_dict["loss"].detach().item()),
         "pg_loss": float(loss_dict["pg_loss"].detach().item()),
         "kl_loss": float(loss_dict["kl_loss"].detach().item()),
@@ -857,11 +1222,19 @@ def grpo_rlvr_step(
         "mean_reward": float(rewards.mean().item()),
         "std_reward": float(rewards.std(unbiased=False).item()),
         "zero_var_frac": zero_var_frac,
+        "skipped_zero_var": False,
+        "dr_grpo": bool(c.dr_grpo),
+        "eos_rate": float(n_eos) / denom,
         "mean_tok_lcs": sums["tok_lcs"] / denom,
         "mean_bar_note_f1": sums["bar_note_f1"] / denom,
         "mean_sys_completeness": sums["sys_completeness"] / denom,
+        "mean_r_meter": sums["r_meter"] / denom,
+        "mean_expr_l3_f1": sums["expr_l3_f1"] / denom,
         "mean_rbe_penalty": sums["rbe_penalty"] / denom,
         "mean_staff_drop_penalty": sums["staff_drop_penalty"] / denom,
+        "mean_dropped_system_penalty": sums["dropped_system_penalty"] / denom,
+        "mean_no_eos_penalty": sums["no_eos_penalty"] / denom,
+        "mean_loop_penalty": sums["loop_penalty"] / denom,
         "mean_nc_fp_penalty": sums["nc_fp_penalty"] / denom,
         "n_neg_ctrl": int(n_neg_ctrl),
         "seq_len": int(rollouts.seq_ids.shape[-1]),
@@ -926,6 +1299,218 @@ def pad_image_batch(imgs: Sequence[torch.Tensor]) -> torch.Tensor:
         _, h, w = t.shape
         batch[i, :, :h, :w] = t
     return batch
+
+
+# ---------------------------------------------------------------------------
+# Hard-HW Photo & T4 Curriculum Sampler (--hw-curriculum)
+# ---------------------------------------------------------------------------
+
+_NC_HINTS = ("neg_control", "neg-control", "blank", "empty_page")
+_HW_DOMAIN_HINTS = ("hw", "handwritten", "manuscript", "rism", "muscima", "archival")
+_HW_PATH_HINTS = ("hw", "handwritten", "manuscript")
+_T4_STAFF4_HINTS = (
+    "t4",
+    "quartet",
+    "4staff",
+    "4-staff",
+    "4_staff",
+    "satb",
+    "choral",
+    "orchestr",
+    "string_quartet",
+    "/sq_",
+    "_sq_",
+)
+_PHOTO_HINTS = ("photo", "degrad", "camera", "phone")
+_HARD_PRINTED_HINTS = (
+    "photo",
+    "degrad",
+    "t4",
+    "quartet",
+    "4staff",
+    "4-staff",
+    "dense",
+    "orchestr",
+    "poly",
+    "grand",
+    "hard",
+)
+
+
+def classify_curriculum_row(row: Tuple[Any, ...]) -> Tuple[str, float, bool]:
+    """Classify a manifest row into ``('hw' | 'printed' | 'nc', rel_weight, is_t4_hw)``.
+
+    - ``nc``: empty ``bekerns`` or explicit ``neg_control`` domain/path.
+    - ``hw``: handwritten/manuscript domain or path, with ``2.0x`` boost for T4/4-staff
+      scores and ``1.25x`` boost for photo-degraded HW.
+    - ``printed``: remaining rows, with ``2.0x`` boost for hard/photo/multi-staff printed.
+    """
+    img_p = row[0]
+    beks = row[1] if len(row) >= 2 else []
+    domain = str(row[2]).strip().lower() if len(row) >= 3 and row[2] is not None else ""
+    path_str = str(img_p).lower().replace("\\", "/")
+
+    if (not beks) or any(h in domain for h in _NC_HINTS) or any(h in path_str for h in _NC_HINTS):
+        return "nc", 1.0, False
+
+    is_hw = any(h in domain for h in _HW_DOMAIN_HINTS) or any(h in path_str for h in _HW_PATH_HINTS)
+    if is_hw:
+        w = 1.0
+        is_t4 = any(h in domain or h in path_str for h in _T4_STAFF4_HINTS)
+        if is_t4:
+            w *= 2.0
+        if any(h in domain or h in path_str for h in _PHOTO_HINTS):
+            w *= 1.25
+        return "hw", w, is_t4
+
+    w = 2.0 if any(h in domain or h in path_str for h in _HARD_PRINTED_HINTS) else 1.0
+    return "printed", w, False
+
+
+def compute_hw_curriculum_weights(
+    rows: Sequence[Tuple[Any, ...]],
+    *,
+    hw_frac: float = 0.70,
+    printed_frac: float = 0.20,
+    nc_frac: float = 0.10,
+) -> Tuple[List[float], Dict[str, Any]]:
+    """Compute stratified sampling probabilities (70% HW / 20% hard printed / 10% NC).
+
+    Gracefully renormalizes over non-empty buckets so weights always sum to ``1.0``.
+    """
+    n = len(rows)
+    if n == 0:
+        return [], {"hw": 0, "printed": 0, "nc": 0, "t4_hw": 0, "bucket_mass": {}}
+
+    target_fracs = {"hw": float(hw_frac), "printed": float(printed_frac), "nc": float(nc_frac)}
+    buckets: List[str] = []
+    rel_weights: List[float] = []
+    bucket_counts = {"hw": 0, "printed": 0, "nc": 0}
+    bucket_rel_sums = {"hw": 0.0, "printed": 0.0, "nc": 0.0}
+    t4_hw_count = 0
+
+    for row in rows:
+        bkt, rel_w, is_t4 = classify_curriculum_row(row)
+        buckets.append(bkt)
+        rel_weights.append(rel_w)
+        bucket_counts[bkt] += 1
+        bucket_rel_sums[bkt] += rel_w
+        if is_t4:
+            t4_hw_count += 1
+
+    active_mass = sum(target_fracs[k] for k in ("hw", "printed", "nc") if bucket_counts[k] > 0)
+    if active_mass <= 0.0:
+        uniform = [1.0 / float(n)] * n
+        return uniform, {
+            "hw": bucket_counts["hw"],
+            "printed": bucket_counts["printed"],
+            "nc": bucket_counts["nc"],
+            "t4_hw": t4_hw_count,
+            "bucket_mass": {k: 0.0 for k in ("hw", "printed", "nc")},
+        }
+
+    eff_fracs = {
+        k: (target_fracs[k] / active_mass if bucket_counts[k] > 0 else 0.0)
+        for k in ("hw", "printed", "nc")
+    }
+    probs: List[float] = []
+    for bkt, rel_w in zip(buckets, rel_weights):
+        denom = bucket_rel_sums[bkt]
+        probs.append(eff_fracs[bkt] * (rel_w / denom) if denom > 0.0 else 0.0)
+
+    total_p = sum(probs)
+    if total_p > 0.0:
+        probs = [p / total_p for p in probs]
+
+    return probs, {
+        "hw": bucket_counts["hw"],
+        "printed": bucket_counts["printed"],
+        "nc": bucket_counts["nc"],
+        "t4_hw": t4_hw_count,
+        "bucket_mass": eff_fracs,
+    }
+
+
+class CurriculumSampler:
+    """O(log N) stratified curriculum sampler over manifest rows."""
+
+    def __init__(
+        self,
+        rows: Sequence[Tuple[Any, ...]],
+        *,
+        hw_frac: float = 0.70,
+        printed_frac: float = 0.20,
+        nc_frac: float = 0.10,
+    ) -> None:
+        self.rows = list(rows)
+        self.weights, self.summary = compute_hw_curriculum_weights(
+            self.rows, hw_frac=hw_frac, printed_frac=printed_frac, nc_frac=nc_frac
+        )
+        self.buckets = [classify_curriculum_row(r)[0] for r in self.rows]
+        self._cdf: List[float] = []
+        acc = 0.0
+        for w in self.weights:
+            acc += w
+            self._cdf.append(acc)
+        if self._cdf:
+            self._cdf[-1] = 1.0
+
+    def sample(self, rng: random.Random) -> Tuple[Tuple[Any, ...], str]:
+        if not self.rows:
+            raise RuntimeError("Cannot sample from empty CurriculumSampler.")
+        u = rng.random()
+        idx = bisect.bisect_left(self._cdf, u)
+        if idx >= len(self.rows):
+            idx = len(self.rows) - 1
+        return self.rows[idx], self.buckets[idx]
+
+
+def apply_online_photo_aug(img: torch.Tensor, rng: random.Random) -> torch.Tensor:
+    """Fast, notation-preserving online photo augmentation for ``(3, H, W)`` float32 tensors."""
+    out = img.clone()
+    # 1. Contrast & brightness jitter
+    contrast = rng.uniform(0.82, 1.18)
+    brightness = rng.uniform(-0.08, 0.08)
+    mean_val = float(out.mean().item())
+    out = (out - mean_val) * contrast + mean_val + brightness
+
+    # 2. Slight warm/cool paper color cast
+    tint = torch.tensor(
+        [rng.uniform(0.95, 1.05), rng.uniform(0.96, 1.04), rng.uniform(0.92, 1.04)],
+        dtype=out.dtype,
+    ).view(3, 1, 1)
+    out = out * tint
+
+    # 3. Linear illumination gradient (phone shadow / uneven lamp)
+    if rng.random() < 0.70:
+        _, h, w = out.shape
+        amp = rng.uniform(0.05, 0.16)
+        if rng.random() < 0.5:
+            ramp = torch.linspace(-amp, amp, steps=w, dtype=out.dtype).view(1, 1, w)
+        else:
+            ramp = torch.linspace(-amp, amp, steps=h, dtype=out.dtype).view(1, h, 1)
+        if rng.random() < 0.5:
+            ramp = -ramp
+        out = out + ramp
+
+    # 4. Light Gaussian sensor noise (seeded locally from rng for determinism)
+    if rng.random() < 0.70:
+        sigma = rng.uniform(0.005, 0.025)
+        gen = torch.Generator(device=out.device)
+        gen.manual_seed(rng.randint(0, 2**31 - 1))
+        noise = torch.randn(out.shape, generator=gen, dtype=out.dtype, device=out.device) * sigma
+        out = out + noise
+
+    return out.clamp_(0.0, 1.0)
+
+
+def _row_layer_mask(row: Tuple[Any, ...]) -> Optional[int]:
+    """Extract optional ``layer_mask`` int from a manifest row tuple."""
+    if len(row) >= 5 and row[4] is not None:
+        return int(row[4])
+    if len(row) >= 4 and str(row[3]).strip().lower() in ("full", "bekern-full"):
+        return 15
+    return None
 
 
 def save_grpo_checkpoint(
@@ -1034,7 +1619,7 @@ def build_config_from_args(args: argparse.Namespace) -> UniOMRv2Config:
 
 
 def run_cpu_smoke(args: argparse.Namespace) -> Dict[str, Any]:
-    """Run a 2-step CPU smoke test on a tiny synthetic ``UniOMRv2Net`` (265-vocab or 746-vocab)."""
+    """Run a 1-2 step CPU smoke test on a tiny synthetic ``UniOMRv2Net`` (265-vocab or 746-vocab)."""
     torch.manual_seed(int(args.seed))
     random.seed(int(args.seed))
 
@@ -1072,16 +1657,20 @@ def run_cpu_smoke(args: argparse.Namespace) -> Dict[str, Any]:
         top_p=float(args.top_p),
         clip_eps=float(args.clip_eps),
         kl_beta=float(args.kl_beta),
+        dr_grpo=bool(getattr(args, "dr_grpo", True)),
+        zero_var_skip=bool(getattr(args, "zero_var_skip", True)),
         use_grammar=not bool(args.no_grammar),
         strict_grammar=bool(args.strict_grammar),
     )
 
     sample_music = (
-        "<schema:full> clef-G2 k0 t4/4 quarter C 4 quarter D 4 quarter E 4 quarter F 4 bar"
+        "<schema:full> <tempo> Allegro </text_span> "
+        "clef-G-2 key+0 time-4-4 dyn-f quarter C 4 quarter D 4 quarter E 4 quarter F 4 bar"
         if bool(args.bekern_full)
-        else "clef-G2 k0 t4/4 quarter C 4 quarter D 4 quarter E 4 quarter F 4 bar"
+        else "clef-G-2 key+0 time-4-4 quarter C 4 quarter D 4 quarter E 4 quarter F 4 bar"
     )
     ref_batch: List[Union[str, List[str]]] = [sample_music, []]  # 1 music + 1 neg_control
+    layer_masks: List[Optional[int]] = [15 if bool(args.bekern_full) else None, None]
     n_steps = min(2, max(1, int(args.max_steps)))
     history: List[Dict[str, float]] = []
 
@@ -1089,12 +1678,23 @@ def run_cpu_smoke(args: argparse.Namespace) -> Dict[str, Any]:
     for step in range(1, n_steps + 1):
         images = torch.rand((2, 3, 64, 64), dtype=torch.float32)
         optimizer.zero_grad(set_to_none=True)
-        loss, stats = grpo_rlvr_step(model, ref_model, images, ref_batch, cfg=grpo_cfg)
+        loss, stats = grpo_rlvr_step(
+            model,
+            ref_model,
+            images,
+            ref_batch,
+            cfg=grpo_cfg,
+            layer_masks=layer_masks,
+            is_bekern_full=bool(args.bekern_full),
+        )
         if not torch.isfinite(loss):
             raise RuntimeError(f"Non-finite GRPO smoke loss at step {step}: {loss.item()}")
-        loss.backward()
-        grad_norm = float(torch.nn.utils.clip_grad_norm_(model.parameters(), float(args.grad_clip)))
-        optimizer.step()
+        if not stats.get("skipped_zero_var", False):
+            loss.backward()
+            grad_norm = float(torch.nn.utils.clip_grad_norm_(model.parameters(), float(args.grad_clip)))
+            optimizer.step()
+        else:
+            grad_norm = 0.0
         entry = {
             "step": float(step),
             "loss": float(stats["loss"]),
@@ -1107,17 +1707,17 @@ def run_cpu_smoke(args: argparse.Namespace) -> Dict[str, Any]:
         history.append(entry)
         print(
             f"[cpu-smoke] step={step}/{n_steps} vocab={cfg.vocab_size} "
-            f"aniso={cfg.aniso_patch_merger} loss={entry['loss']:.4f} "
-            f"pg={entry['pg_loss']:.4f} kl={entry['kl_loss']:.4f} "
+            f"aniso={cfg.aniso_patch_merger} dr_grpo={grpo_cfg.dr_grpo} "
+            f"loss={entry['loss']:.4f} pg={entry['pg_loss']:.4f} kl={entry['kl_loss']:.4f} "
             f"rew={entry['mean_reward']:.4f} zvar={entry['zero_var_frac']:.2f} "
-            f"grad_norm={grad_norm:.4f}"
+            f"eos={stats.get('eos_rate', 0.0):.2f} grad_norm={grad_norm:.4f}"
         )
 
     return {"vocab_size": int(cfg.vocab_size), "steps": n_steps, "history": history}
 
 
 def train_grpo_rlvr(args: argparse.Namespace) -> None:
-    """Run full EXP-L1 GRPO/RLVR post-training over ``--manifest``."""
+    """Run full NorthStar Verifier v2 + Dr. GRPO post-training over ``--manifest``."""
     if bool(args.no_cudnn):
         torch.backends.cudnn.enabled = False
 
@@ -1176,11 +1776,19 @@ def train_grpo_rlvr(args: argparse.Namespace) -> None:
     rows = train_uni_v2.load_fullpage_manifest_rows(Path(args.manifest))
     if not rows:
         raise RuntimeError(f"No valid rows found in manifest: {args.manifest}")
+
+    use_curriculum = bool(getattr(args, "hw_curriculum", True))
+    sampler: Optional[CurriculumSampler] = CurriculumSampler(rows) if use_curriculum else None
+    photo_aug_prob = float(getattr(args, "photo_aug_prob", 0.50))
+
     print(
         f"[data] loaded {len(rows)} manifest rows from {args.manifest} "
         f"(vocab={cfg.vocab_size}, aniso={cfg.aniso_patch_merger}, "
-        f"max_mem={cfg.max_mem_tokens}, kl_beta={args.kl_beta}, G={args.group_size})"
+        f"max_mem={cfg.max_mem_tokens}, max_len={args.max_len}, "
+        f"dr_grpo={getattr(args, 'dr_grpo', True)}, kl_beta={args.kl_beta}, G={args.group_size})"
     )
+    if sampler is not None:
+        print(f"[curriculum] enabled (--hw-curriculum): {sampler.summary}, photo_aug_prob={photo_aug_prob:.2f}")
 
     adamw_kwargs: Dict[str, Any] = dict(
         lr=float(args.lr),
@@ -1200,6 +1808,8 @@ def train_grpo_rlvr(args: argparse.Namespace) -> None:
         top_p=float(args.top_p),
         clip_eps=float(args.clip_eps),
         kl_beta=float(args.kl_beta),
+        dr_grpo=bool(getattr(args, "dr_grpo", True)),
+        zero_var_skip=bool(getattr(args, "zero_var_skip", True)),
         use_grammar=not bool(args.no_grammar),
         strict_grammar=bool(args.strict_grammar),
     )
@@ -1218,18 +1828,30 @@ def train_grpo_rlvr(args: argparse.Namespace) -> None:
         optimizer.zero_grad(set_to_none=True)
         accum_loss = 0.0
         accum_zero_var = 0.0
+        n_active_micro = 0
         last_stats: Dict[str, Any] = {}
 
         for _ in range(grad_accum):
-            chosen = [rng.choice(rows) for _ in range(batch_size)]
-            img_tensors = [
-                load_page_tensor(
+            if sampler is not None:
+                sampled_pairs = [sampler.sample(rng) for _ in range(batch_size)]
+                chosen = [p[0] for p in sampled_pairs]
+                chosen_buckets = [p[1] for p in sampled_pairs]
+            else:
+                chosen = [rng.choice(rows) for _ in range(batch_size)]
+                chosen_buckets = [classify_curriculum_row(r)[0] for r in chosen]
+
+            img_tensors: List[torch.Tensor] = []
+            for r, bkt in zip(chosen, chosen_buckets):
+                im_t = load_page_tensor(
                     r[0], max_width=int(args.max_width), max_height=int(args.max_height)
                 )
-                for r in chosen
-            ]
+                if use_curriculum and bkt == "hw" and photo_aug_prob > 0.0 and rng.random() < photo_aug_prob:
+                    im_t = apply_online_photo_aug(im_t, rng)
+                img_tensors.append(im_t)
+
             images = pad_image_batch(img_tensors).to(device, non_blocking=True)
             ref_toks_batch = [load_ref_tokens_from_files(r[1]) for r in chosen]
+            row_lmasks = [_row_layer_mask(r) for r in chosen]
 
             loss, stats = grpo_rlvr_step(
                 model,
@@ -1238,16 +1860,23 @@ def train_grpo_rlvr(args: argparse.Namespace) -> None:
                 ref_toks_batch,
                 cfg=grpo_cfg,
                 amp_dtype=amp_dtype,
+                layer_masks=row_lmasks,
+                is_bekern_full=bool(cfg.bekern_full),
             )
-            scaled_loss = loss / float(grad_accum)
-            if torch.isfinite(scaled_loss):
-                scaled_loss.backward()
-                accum_loss += float(scaled_loss.detach().item())
+            if not stats.get("skipped_zero_var", False):
+                scaled_loss = loss / float(grad_accum)
+                if torch.isfinite(scaled_loss):
+                    scaled_loss.backward()
+                    accum_loss += float(scaled_loss.detach().item())
+                    n_active_micro += 1
             accum_zero_var += float(stats.get("zero_var_frac", 0.0))
             last_stats = stats
 
-        grad_norm = float(torch.nn.utils.clip_grad_norm_(model.parameters(), float(args.grad_clip)))
-        optimizer.step()
+        if n_active_micro > 0:
+            grad_norm = float(torch.nn.utils.clip_grad_norm_(model.parameters(), float(args.grad_clip)))
+            optimizer.step()
+        else:
+            grad_norm = 0.0
 
         if step == start_step + 1 or (step % max(1, int(args.log_every)) == 0) or step == int(args.max_steps):
             elapsed = time.perf_counter() - t0
@@ -1256,10 +1885,12 @@ def train_grpo_rlvr(args: argparse.Namespace) -> None:
                 f"[grpo] step={step}/{args.max_steps} loss={accum_loss:.4f} "
                 f"pg={last_stats.get('pg_loss', 0.0):.4f} kl={last_stats.get('kl_loss', 0.0):.4f} "
                 f"rew={last_stats.get('mean_reward', 0.0):.4f} "
-                f"zvar={mean_zvar:.2f} "
+                f"zvar={mean_zvar:.2f} eos={last_stats.get('eos_rate', 0.0):.2f} "
                 f"lcs={last_stats.get('mean_tok_lcs', 0.0):.3f} "
                 f"barF1={last_stats.get('mean_bar_note_f1', 0.0):.3f} "
                 f"sys={last_stats.get('mean_sys_completeness', 0.0):.3f} "
+                f"meter={last_stats.get('mean_r_meter', 0.0):.3f} "
+                f"expr={last_stats.get('mean_expr_l3_f1', 0.0):.3f} "
                 f"grad={grad_norm:.3f} elapsed={elapsed:.1f}s"
             )
 
@@ -1270,7 +1901,7 @@ def train_grpo_rlvr(args: argparse.Namespace) -> None:
 
 def build_arg_parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(
-        description="EXP-L1 Sequence-Level GRPO / RLVR Post-Trainer for UniOMR v2 (265 & 746 vocab)."
+        description="NorthStar Verifier v2 + Dr. GRPO Post-Trainer for UniOMR v2 (265 & 746 vocab)."
     )
     ap.add_argument("--init-from", type=str, default=None, help="Warm-start UniOMRv2Net checkpoint path.")
     ap.add_argument(
@@ -1296,7 +1927,38 @@ def build_arg_parser() -> argparse.ArgumentParser:
     ap.add_argument("--top-p", type=float, default=0.95, help="Rollout nucleus top-p (default: 0.95).")
     ap.add_argument("--clip-eps", type=float, default=0.2, help="Clipped PPO/GRPO surrogate epsilon (default: 0.2).")
     ap.add_argument("--kl-beta", type=float, default=0.04, help="Frozen EMA reference KL penalty weight (default: 0.04).")
-    ap.add_argument("--max-len", type=int, default=512, help="Max rollout tokens per page (default: 512).")
+    ap.add_argument(
+        "--max-len",
+        "--max-gen-len",
+        dest="max_len",
+        type=int,
+        default=1536,
+        help="Max rollout tokens per page (default: 1536).",
+    )
+    ap.add_argument(
+        "--dr-grpo",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Use Dr. GRPO fixed-length (max_gen_len) normalization & mean-centered advantages (default: True).",
+    )
+    ap.add_argument(
+        "--zero-var-skip",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Skip zero-variance rollout groups cleanly without wasted backward updates (default: True).",
+    )
+    ap.add_argument(
+        "--hw-curriculum",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Stratified Hard-HW/T4 curriculum sampler (70%% HW w/ T4 boost + photo aug, 20%% hard printed, 10%% NC; default: True).",
+    )
+    ap.add_argument(
+        "--photo-aug-prob",
+        type=float,
+        default=0.50,
+        help="Online photo augmentation probability on HW rows when --hw-curriculum is enabled (default: 0.50).",
+    )
     ap.add_argument("--no-grammar", action="store_true", help="Disable FSA grammar constraints during rollouts.")
     ap.add_argument("--strict-grammar", action="store_true", help="Enable strict FSA mode during rollouts.")
     ap.add_argument("--lr", type=float, default=1e-5, help="AdamW learning rate (default: 1e-5).")
@@ -1313,7 +1975,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     ap.add_argument("--save-every", type=int, default=250, help="Checkpoint save interval in steps (default: 250).")
     ap.add_argument("--log-every", type=int, default=10, help="Console log interval in steps (default: 10).")
     ap.add_argument("--seed", type=int, default=42, help="Random seed (default: 42).")
-    ap.add_argument("--cpu-smoke", action="store_true", help="Run tiny synthetic 2-step CPU smoke test.")
+    ap.add_argument("--cpu-smoke", action="store_true", help="Run tiny synthetic 1-2 step CPU smoke test.")
     return ap
 
 
@@ -1328,11 +1990,25 @@ __all__ = [
     "W_TOK_LCS",
     "W_BAR_NOTE_F1",
     "W_SYS_COMPLETENESS",
+    "W_METER",
+    "W_TOK_LCS_FULL",
+    "W_BAR_NOTE_F1_FULL",
+    "W_EXPR_L3",
     "W_REST_BAR_EXCESS",
+    "RBE_SATURATION",
     "W_STAFF_DROP",
+    "W_DROPPED_SYS",
+    "W_NO_EOS",
+    "W_LOOP",
     "W_NC_FP",
     "GRPOTrainerConfig",
     "compute_omr_sequence_reward",
+    "compute_advantages",
+    "compute_grpo_loss",
+    "classify_curriculum_row",
+    "compute_hw_curriculum_weights",
+    "CurriculumSampler",
+    "apply_online_photo_aug",
     "sample_v2_rollouts",
     "compute_v2_sequence_logprobs",
     "make_frozen_reference",

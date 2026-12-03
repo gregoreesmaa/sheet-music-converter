@@ -72,19 +72,26 @@ def test_reward_dropped_system_penalized():
 
 
 def test_reward_rest_bar_runaway_penalized():
-    # Append 12 hallucinated rest bars (exceeds saturation threshold of 10)
+    # Steepened Verifier v2: -0.30 * min(1.0, rbe / 5.0)
+    # Append 12 hallucinated rest bars (exceeds saturation threshold of 5)
     runaway = _TWO_SYS_REF + " " + " ".join(["bar-rest bar"] * 12)
     res_runaway = tgr.compute_omr_sequence_reward(runaway, _TWO_SYS_REF)
 
     assert res_runaway["rest_bar_excess"] == 12
     assert math.isclose(res_runaway["rbe_penalty"], 1.0, abs_tol=1e-6)
 
-    # Partial excess (5 rests -> 0.5 penalty)
-    partial = _TWO_SYS_REF + " " + " ".join(["bar-rest bar"] * 5)
+    # Saturated at 5 rests -> 1.0 penalty
+    sat5 = _TWO_SYS_REF + " " + " ".join(["bar-rest bar"] * 5)
+    res_sat5 = tgr.compute_omr_sequence_reward(sat5, _TWO_SYS_REF)
+    assert res_sat5["rest_bar_excess"] == 5
+    assert math.isclose(res_sat5["rbe_penalty"], 1.0, abs_tol=1e-6)
+
+    # Partial excess (2 rests -> 2/5 = 0.4 penalty)
+    partial = _TWO_SYS_REF + " " + " ".join(["bar-rest bar"] * 2)
     res_partial = tgr.compute_omr_sequence_reward(partial, _TWO_SYS_REF)
-    assert res_partial["rest_bar_excess"] == 5
-    assert math.isclose(res_partial["rbe_penalty"], 0.5, abs_tol=1e-6)
-    assert res_runaway["reward"] < res_partial["reward"] < 1.0
+    assert res_partial["rest_bar_excess"] == 2
+    assert math.isclose(res_partial["rbe_penalty"], 0.4, abs_tol=1e-6)
+    assert res_runaway["reward"] < res_sat5["reward"] < res_partial["reward"] < 1.0
 
 
 def test_reward_staff_drop_penalized():
@@ -398,3 +405,282 @@ def test_cli_flags_and_cpu_smoke():
     assert res_v2a["vocab_size"] == 265
     assert res_v2a["steps"] == 2
     assert len(res_v2a["history"]) == 2
+
+
+# ---------------------------------------------------------------------------
+# 5. NorthStar Verifier v2 Tests (EOS, Dropped-Sys Cliff, Meter, Loop, Expr/L3)
+# ---------------------------------------------------------------------------
+
+_VALID_BEKERN_TWO_SYS = (
+    "clef-G-2 key+0 time-4-4 quarter C 4 quarter D 4 quarter E 4 quarter F 4 bar "
+    "half G 4 half A 4 bar "
+    "<sys> "
+    "clef-G-2 key+0 quarter B 4 quarter C 5 quarter D 5 quarter E 5 bar "
+    "whole C 5 bar"
+)
+
+_VALID_BEKERN_FOUR_SYS = " <sys> ".join(
+    [
+        "clef-G-2 key+0 time-4-4 quarter C 4 quarter D 4 quarter E 4 quarter F 4 bar",
+        "clef-G-2 key+0 half G 4 half A 4 bar",
+        "clef-G-2 key+0 quarter B 4 quarter C 5 quarter D 5 quarter E 5 bar",
+        "clef-G-2 key+0 whole C 5 bar",
+    ]
+)
+
+
+def test_reward_no_eos_truncation_penalty():
+    res_eos = tgr.compute_omr_sequence_reward(
+        _VALID_BEKERN_TWO_SYS, _VALID_BEKERN_TWO_SYS, terminated_eos=True
+    )
+    res_trunc = tgr.compute_omr_sequence_reward(
+        _VALID_BEKERN_TWO_SYS, _VALID_BEKERN_TWO_SYS, terminated_eos=False
+    )
+    assert math.isclose(res_eos["reward"], 1.0, abs_tol=1e-6)
+    assert res_eos["no_eos_penalty"] == 0.0
+    assert res_trunc["no_eos_penalty"] == 1.0
+    assert math.isclose(res_eos["reward"] - res_trunc["reward"], 0.30, abs_tol=1e-6)
+
+
+def test_reward_dropped_system_cliff_penalty():
+    systems = _VALID_BEKERN_FOUR_SYS.split(" <sys> ")
+    # 3/4 systems: ratio == 0.75 and pred_sys == ref_sys - 1 -> NO cliff penalty
+    pred_3of4 = " <sys> ".join(systems[:3])
+    res_3of4 = tgr.compute_omr_sequence_reward(pred_3of4, _VALID_BEKERN_FOUR_SYS)
+    assert res_3of4["n_sys_ref"] == 4
+    assert res_3of4["n_sys_pred"] == 3
+    assert res_3of4["dropped_system_penalty"] == 0.0
+
+    # 2/4 systems: pred_sys < ref_sys - 1 AND 2/4 = 0.50 < 0.75 -> -0.35 cliff penalty
+    pred_2of4 = " <sys> ".join(systems[:2])
+    res_2of4 = tgr.compute_omr_sequence_reward(pred_2of4, _VALID_BEKERN_FOUR_SYS)
+    assert res_2of4["n_sys_pred"] == 2
+    assert res_2of4["dropped_system_penalty"] == 1.0
+    assert res_2of4["reward"] < res_3of4["reward"] - 0.35
+
+    # 1/2 systems: ratio = 0.50 < 0.75 -> -0.35 cliff penalty even though diff == 1
+    pred_1of2 = _VALID_BEKERN_TWO_SYS.split(" <sys> ")[0]
+    res_1of2 = tgr.compute_omr_sequence_reward(pred_1of2, _VALID_BEKERN_TWO_SYS)
+    assert res_1of2["dropped_system_penalty"] == 1.0
+
+
+def test_reward_meter_conservation_and_violation():
+    res_ok = tgr.compute_omr_sequence_reward(_VALID_BEKERN_TWO_SYS, _VALID_BEKERN_TWO_SYS)
+    assert math.isclose(res_ok["r_meter"], 1.0, abs_tol=1e-6)
+    assert math.isclose(res_ok["reward"], 1.0, abs_tol=1e-6)
+
+    # Break interior bar beat count (3 quarters in 4/4 instead of 4 quarters / 2 halves)
+    broken_meter = (
+        "clef-G-2 key+0 time-4-4 quarter C 4 quarter D 4 quarter E 4 quarter F 4 bar "
+        "quarter G 4 quarter A 4 quarter B 4 bar "
+        "<sys> "
+        "clef-G-2 key+0 quarter B 4 quarter C 5 quarter D 5 bar "
+        "whole C 5 bar"
+    )
+    res_bad = tgr.compute_omr_sequence_reward(broken_meter, _VALID_BEKERN_TWO_SYS)
+    assert res_bad["r_meter"] < 0.5
+    assert res_bad["reward"] < res_ok["reward"]
+
+
+def test_reward_repetition_loop_penalty():
+    # 8-token pattern repeated 5 times -> triggers rlvr_grpo.has_repetition_loop
+    unit = "quarter C 4 quarter D 4 bar"  # 7 tokens -> use 8 tokens
+    unit8 = "quarter C 4 quarter D 4 half E 4"  # 9 tokens
+    looped = _VALID_BEKERN_TWO_SYS + " " + " ".join([unit8] * 5)
+    res_loop = tgr.compute_omr_sequence_reward(looped, _VALID_BEKERN_TWO_SYS)
+    assert res_loop["has_loop"] is True
+    assert res_loop["loop_penalty"] == 1.0
+
+    # Non-looping baseline has loop_penalty == 0.0
+    res_clean = tgr.compute_omr_sequence_reward(_VALID_BEKERN_TWO_SYS, _VALID_BEKERN_TWO_SYS)
+    assert res_clean["has_loop"] is False
+    assert res_clean["loop_penalty"] == 0.0
+    assert res_loop["reward"] < res_clean["reward"] - 0.35
+
+
+def test_reward_expr_layer3_f1_weight():
+    ref_full = (
+        "<schema:full> "
+        "<tempo> Allegro </text_span> "
+        "clef-G-2 key+0 time-4-4 dyn-f quarter C 4 stacc quarter D 4 quarter E 4 quarter F 4 bar "
+        "half G 4 half A 4 bar"
+    )
+    # Exact match with layer_mask == 15 -> reward == 1.0, expr_l3_f1 == 1.0
+    res_exact = tgr.compute_omr_sequence_reward(ref_full, ref_full, layer_mask=15)
+    assert res_exact["use_expr_weight"] is True
+    assert math.isclose(res_exact["expr_l3_f1"], 1.0, abs_tol=1e-6)
+    assert math.isclose(res_exact["reward"], 1.0, abs_tol=1e-6)
+
+    # Prediction drops all expressive & Layer-3 tokens -> expr_l3_f1 == 0.0
+    pred_no_expr = (
+        "<schema:full> "
+        "clef-G-2 key+0 time-4-4 quarter C 4 quarter D 4 quarter E 4 quarter F 4 bar "
+        "half G 4 half A 4 bar"
+    )
+    res_no_expr_full = tgr.compute_omr_sequence_reward(pred_no_expr, ref_full, layer_mask=15)
+    assert res_no_expr_full["use_expr_weight"] is True
+    assert math.isclose(res_no_expr_full["expr_l3_f1"], 0.0, abs_tol=1e-6)
+
+    # Same prediction on legacy v2a row (layer_mask=6) -> expr weight disabled
+    res_no_expr_v2a = tgr.compute_omr_sequence_reward(pred_no_expr, ref_full, layer_mask=6)
+    assert res_no_expr_v2a["use_expr_weight"] is False
+    assert res_no_expr_full["reward"] < res_no_expr_v2a["reward"]
+
+
+# ---------------------------------------------------------------------------
+# 6. Dr. GRPO Loss Parity, Fixed-Length Normalization & Zero-Var Skip Tests
+# ---------------------------------------------------------------------------
+
+def test_dr_grpo_loss_fixed_length_and_legacy_parity():
+    rewards = torch.tensor([[0.2, 0.5, 0.8, 0.9]], dtype=torch.float32)
+
+    # Legacy mode (dr_grpo=False) matches rlvr_grpo.grpo_loss bit-for-bit
+    adv_legacy = tgr.compute_advantages(rewards, dr_grpo=False, eps=1e-6)
+    adv_ref = rlvr_grpo.compute_group_advantages(rewards, eps=1e-6)
+    assert torch.allclose(adv_legacy, adv_ref, atol=1e-7)
+
+    old_lp = torch.full((1, 4, 8), -1.2, dtype=torch.float32)
+    ref_lp = old_lp - 0.1
+    new_lp = (old_lp + 0.05).detach().requires_grad_(True)
+    mask = torch.ones((1, 4, 8), dtype=torch.float32)
+    mask[:, :, 4:] = 0.0  # 4 active tokens per rollout
+
+    out_legacy = tgr.compute_grpo_loss(
+        new_lp, old_lp, ref_lp, adv_legacy, mask, clip_eps=0.2, kl_beta=0.04, dr_grpo=False
+    )
+    out_rlvr = rlvr_grpo.grpo_loss(
+        new_lp, old_lp, ref_lp, adv_ref, mask, clip_eps=0.2, kl_beta=0.04
+    )
+    for k in ("loss", "pg_loss", "kl_loss", "mean_ratio", "clip_frac"):
+        assert torch.allclose(out_legacy[k], out_rlvr[k], atol=1e-7), f"Mismatch on {k}"
+
+    # Dr. GRPO advantages are mean-centered without std division
+    adv_dr = tgr.compute_advantages(rewards, dr_grpo=True)
+    assert torch.allclose(adv_dr, rewards - rewards.mean(dim=-1, keepdim=True), atol=1e-7)
+
+    # Dr. GRPO divides by constant (B*G*max_gen_len) instead of variable mask.sum():
+    # doubling active tokens with identical per-token values doubles pg_loss & kl_loss linearly!
+    mask_short = torch.zeros((1, 4, 8), dtype=torch.float32)
+    mask_short[:, :, :4] = 1.0
+    mask_long = torch.ones((1, 4, 8), dtype=torch.float32)
+
+    out_short = tgr.compute_grpo_loss(
+        new_lp, old_lp, ref_lp, adv_dr, mask_short, clip_eps=0.2, kl_beta=0.04, dr_grpo=True, max_gen_len=1536
+    )
+    out_long = tgr.compute_grpo_loss(
+        new_lp, old_lp, ref_lp, adv_dr, mask_long, clip_eps=0.2, kl_beta=0.04, dr_grpo=True, max_gen_len=1536
+    )
+    assert math.isclose(
+        float(out_long["kl_loss"].item()), 2.0 * float(out_short["kl_loss"].item()), rel_tol=1e-5
+    )
+
+
+def test_zero_var_skip_skips_cleanly():
+    torch.manual_seed(7)
+    model = _make_tiny_v2_model(bekern_full_mode=False, aniso=False)
+    ref_model = tgr.make_frozen_reference(model)
+    images = torch.rand((1, 3, 64, 64), dtype=torch.float32)
+
+    # Temperature=0.0 (greedy) guarantees all G=4 rollouts are identical -> zero variance!
+    cfg = tgr.GRPOTrainerConfig(
+        group_size=4,
+        max_len=8,
+        temperature=0.0,
+        top_p=1.0,
+        dr_grpo=True,
+        zero_var_skip=True,
+        use_grammar=True,
+    )
+    loss, stats = tgr.grpo_rlvr_step(model, ref_model, images, [_VALID_BEKERN_TWO_SYS], cfg=cfg)
+    assert stats["skipped_zero_var"] is True
+    assert math.isclose(stats["zero_var_frac"], 1.0, abs_tol=1e-6)
+    assert math.isclose(float(loss.detach().item()), 0.0, abs_tol=1e-7)
+    assert math.isclose(stats["loss"], 0.0, abs_tol=1e-7)
+
+
+# ---------------------------------------------------------------------------
+# 7. Hard-HW Photo & T4 Curriculum Sampler Tests
+# ---------------------------------------------------------------------------
+
+def test_hw_curriculum_sampler_stratification_and_t4_boost():
+    import random as _random
+
+    rows = [
+        (Path("data/hw/solo_page1.png"), [Path("s1.bekern")], "real_hw", "full", 15),
+        (Path("data/hw/t4_quartet_page2.png"), [Path("s2.bekern")], "real_hw", "full", 15),
+        (Path("data/hw/photo_degraded_page3.png"), [Path("s3.bekern")], "synth_hw", "full", 15),
+        (Path("data/printed/clean_p1.png"), [Path("p1.bekern")], "printed", "full", 15),
+        (Path("data/printed/photo_t4_p2.png"), [Path("p2.bekern")], "printed", "full", 15),
+        (Path("data/nc/blank_p1.png"), [], "neg_control", "full", 15),
+    ]
+    weights, summary = tgr.compute_hw_curriculum_weights(rows)
+    assert len(weights) == len(rows)
+    assert math.isclose(sum(weights), 1.0, abs_tol=1e-7)
+    assert summary["hw"] == 3
+    assert summary["printed"] == 2
+    assert summary["nc"] == 1
+    assert summary["t4_hw"] == 1
+
+    # Exact 70% HW / 20% hard printed / 10% NC bucket probability masses
+    assert math.isclose(sum(weights[:3]), 0.70, abs_tol=1e-6)
+    assert math.isclose(sum(weights[3:5]), 0.20, abs_tol=1e-6)
+    assert math.isclose(weights[5], 0.10, abs_tol=1e-6)
+
+    # T4 HW row gets 2.0x weight over plain HW row
+    assert math.isclose(weights[1] / weights[0], 2.0, rel_tol=1e-6)
+    # Photo HW row gets 1.25x weight over plain HW row
+    assert math.isclose(weights[2] / weights[0], 1.25, rel_tol=1e-6)
+    # Hard/photo printed row gets 2.0x weight over plain printed row
+    assert math.isclose(weights[4] / weights[3], 2.0, rel_tol=1e-6)
+
+    # Empirical sampling sanity check
+    sampler = tgr.CurriculumSampler(rows)
+    rng = _random.Random(123)
+    counts = {"hw": 0, "printed": 0, "nc": 0}
+    for _ in range(2000):
+        _, bkt = sampler.sample(rng)
+        counts[bkt] += 1
+    assert 0.65 < counts["hw"] / 2000.0 < 0.75
+    assert 0.16 < counts["printed"] / 2000.0 < 0.24
+    assert 0.07 < counts["nc"] / 2000.0 < 0.13
+
+    # Graceful renormalization when NC bucket is empty
+    w_no_nc, _ = tgr.compute_hw_curriculum_weights(rows[:5])
+    assert math.isclose(sum(w_no_nc[:3]), 0.70 / 0.90, abs_tol=1e-6)
+    assert math.isclose(sum(w_no_nc[3:5]), 0.20 / 0.90, abs_tol=1e-6)
+
+    # Online photo aug preserves shape, [0, 1] range, and determinism
+    img = torch.full((3, 32, 32), 0.75, dtype=torch.float32)
+    aug1 = tgr.apply_online_photo_aug(img, _random.Random(77))
+    aug2 = tgr.apply_online_photo_aug(img, _random.Random(77))
+    assert aug1.shape == img.shape
+    assert torch.equal(aug1, aug2)
+    assert float(aug1.min().item()) >= 0.0
+    assert float(aug1.max().item()) <= 1.0
+    assert not torch.equal(aug1, img)
+
+
+# ---------------------------------------------------------------------------
+# 8. CLI Defaults & --cpu-smoke --bekern-full --max-steps 1 End-to-End Test
+# ---------------------------------------------------------------------------
+
+def test_cli_defaults_and_cpu_smoke_bekern_full_1step():
+    parser = tgr.build_arg_parser()
+    defaults = parser.parse_args([])
+    assert defaults.max_len == 1536
+    assert defaults.dr_grpo is True
+    assert defaults.zero_var_skip is True
+    assert defaults.hw_curriculum is True
+
+    # --max-gen-len alias and --no-* toggles
+    custom = parser.parse_args(
+        ["--max-gen-len", "1024", "--no-dr-grpo", "--no-zero-var-skip", "--no-hw-curriculum"]
+    )
+    assert custom.max_len == 1024
+    assert custom.dr_grpo is False
+    assert custom.zero_var_skip is False
+    assert custom.hw_curriculum is False
+
+    # End-to-end main() smoke with --cpu-smoke --bekern-full --max-steps 1
+    rc = tgr.main(["--cpu-smoke", "--bekern-full", "--max-steps", "1"])
+    assert rc == 0
