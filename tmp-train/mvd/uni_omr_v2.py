@@ -4019,7 +4019,9 @@ class UniOMRv2Net(nn.Module):
         if self.cfg.bekern_full and self.text_mode_gate is not None and not use_text_emb:
             if use_cache:
                 with torch.no_grad():
-                    self._last_text_gate_prob = torch.sigmoid(self.text_mode_gate(h[:, -1, :])).squeeze(-1)
+                    _gate_seq = torch.sigmoid(self.text_mode_gate(h)).squeeze(-1)
+                    self._last_text_gate_probs_seq = _gate_seq
+                    self._last_text_gate_prob = _gate_seq[:, -1]
             elif out_extra is not None:
                 out_extra["text_gate_logits"] = self.text_mode_gate(h).squeeze(-1)
         if out_extra is not None:
@@ -4313,9 +4315,14 @@ class UniOMRv2Net(nn.Module):
         past_kvs: Any = self.precompute_cross_kv(mem, coord_feat=coord_feat)
         finished = torch.zeros(B, dtype=torch.bool, device=device)
         out_tokens: List[torch.Tensor] = [cur_ids]
-        text_open_ids: Optional[torch.Tensor] = (
-            torch.tensor(sorted(bekern_full.TEXT_SPAN_OPEN_TOKEN_IDS), dtype=torch.long, device=device)
+        _valid_text_open_ids = (
+            [tid for tid in sorted(bekern_full.TEXT_SPAN_OPEN_TOKEN_IDS) if tid < int(self.cfg.vocab_size)]
             if (self.cfg.bekern_full and self.text_mode_gate is not None)
+            else []
+        )
+        text_open_ids: Optional[torch.Tensor] = (
+            torch.tensor(_valid_text_open_ids, dtype=torch.long, device=device)
+            if _valid_text_open_ids
             else None
         )
         text_spans_per_batch: List[List[List[int]]] = [[] for _ in range(B)]
@@ -4328,7 +4335,6 @@ class UniOMRv2Net(nn.Module):
 
         step = 0
         while step < max_len:
-            extra: Dict[str, Any] = {}
             logits, _, _, _, past_kvs = self._decode_tokens_impl(
                 cur_ids,
                 memory=None,
@@ -4337,7 +4343,7 @@ class UniOMRv2Net(nn.Module):
                 past_kvs=past_kvs,
                 use_cache=True,
                 apply_tok_dropout=False,
-                out_extra=extra if use_mtp_draft else None,
+                out_extra=None,
             )
             step_logits = logits[:, -1, :]
             # Mitigation #5: confidence-gated Layer 3 text span entry (p_text >= mode_gate_conf_thresh)
@@ -4378,17 +4384,6 @@ class UniOMRv2Net(nn.Module):
                         )
                         text_spans_per_batch[b].append(span_bytes)
                         pending_close[b] = True
-
-            # Optional speculative MTP-4 drafting (guarded by bekern_full.is_mode_switch_token).
-            if (
-                use_mtp_draft
-                and B == 1
-                and not bool(finished[0].item())
-                and not bool(pending_close[0].item())
-                and len(self.mtp_heads) > 0
-                and "h_last" in extra
-            ):
-                _ = self.draft_mtp_tokens(extra["h_last"], int(next_tok[0].item()))
 
             finished = finished | (next_tok == eos_id)
             if bool(finished.all()):

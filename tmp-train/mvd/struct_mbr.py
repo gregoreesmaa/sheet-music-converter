@@ -155,10 +155,30 @@ def should_trigger_struct_mbr(
          where no beKern GT exists): ``max_consecutive_rest_bars(toks) >= 4``
          (does NOT trigger on raw scattered ``rest_bar_hyp > 2``).
     """
-    if not bool(pass1_meta.get("hit_eos", True)):
+    hit_eos = bool(pass1_meta.get("hit_eos", True))
+    if not hit_eos:
         return True
 
     mean_lp = pass1_meta.get("mean_logprob")
+    sys_pred = pass1_meta.get("sys_count_pred")
+
+    # Guard: clean high-confidence negative-control abstentions ([BOS, EOS]) must NOT
+    # trigger 3x MBR decoding even if mtp_acc is None or 0.0 (no drafts proposed).
+    has_empty_abstention = (
+        ("toks" in pass1_meta and is_empty_abstention(pass1_meta.get("toks") or ()))
+        or (
+            "toks" not in pass1_meta
+            and pass1_meta.get("emitted_sys") is not None
+            and int(pass1_meta["emitted_sys"]) == 0
+        )
+    )
+    if (
+        has_empty_abstention
+        and (mean_lp is None or float(mean_lp) > NC_ABSTAIN_MIN_LOGPROB)
+        and (sys_pred is None or float(sys_pred) < NC_ABSTAIN_MAX_SYS_PRED)
+    ):
+        return False
+
     if mean_lp is not None and float(mean_lp) < TRIGGER_MEAN_LOGPROB_THR:
         return True
 
@@ -166,7 +186,6 @@ def should_trigger_struct_mbr(
     if mtp_acc is not None and float(mtp_acc) < TRIGGER_MTP_ACC_THR:
         return True
 
-    sys_pred = pass1_meta.get("sys_count_pred")
     if sys_pred is not None and float(sys_pred) >= TRIGGER_SYS_PRED_MIN:
         emitted_sys = pass1_meta.get("emitted_sys")
         if emitted_sys is None:

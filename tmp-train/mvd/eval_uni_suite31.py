@@ -971,6 +971,22 @@ def _build_decode_guard_cfg(args: Any) -> Optional[_dflags.DecodeGuardConfig]:
 
 
 @torch.no_grad()
+def _apply_text_mode_gate_logits(
+    row_l: torch.Tensor,
+    text_open_ids: Sequence[int],
+    gate_prob: Optional[float],
+    conf_thresh: float,
+) -> torch.Tensor:
+    """Mask Layer 3 text-span open tokens when ``text_mode_gate`` probability is below threshold."""
+    if not text_open_ids or gate_prob is None or gate_prob >= conf_thresh:
+        return row_l
+    out = row_l.clone()
+    for tid in text_open_ids:
+        if 0 <= tid < out.shape[-1]:
+            out[tid] = float("-inf")
+    return out
+
+
 def generate_constrained(
     model: uni_omr.UniOMRNet,
     images: torch.Tensor,
@@ -1007,12 +1023,11 @@ def generate_constrained(
         router_info["sys_count_pred"] = sys_preds[0] if B == 1 else sys_preds
     device = images.device
     vocab_size = int(model.cfg.vocab_size)
-    pad_id, bos_id, eos_id, _, tok_to_id, id_to_tok = _vocab_spec(vocab_size)
+    pad_id, bos_id, eos_id, sys_id, tok_to_id, id_to_tok = _vocab_spec(vocab_size)
 
     guards: Optional[List[_dflags.DecodeGuardState]] = None
     rest_ids: Tuple[int, ...] = ()
     bar_rest_id: Optional[int] = tok_to_id.get("bar-rest")
-    sys_id: Optional[int] = tok_to_id.get("<sys>")
     staff_id: Optional[int] = tok_to_id.get("<staff>")
     if decode_guard_cfg is not None and decode_guard_cfg.active:
         if decode_guard_cfg.needs_expected_sys_count:
@@ -1048,6 +1063,17 @@ def generate_constrained(
         and getattr(model, "lm_head_text", None) is not None
         and hasattr(model, "_decode_utf8_text_span")
     )
+    _has_text_mode_gate = (
+        _is_bekern_full_vocab(vocab_size)
+        and bool(getattr(model.cfg, "bekern_full", False))
+        and getattr(model, "text_mode_gate", None) is not None
+    )
+    _text_open_ids_list: List[int] = (
+        [tid for tid in sorted(bekern_full.TEXT_SPAN_OPEN_TOKEN_IDS) if tid < vocab_size]
+        if _has_text_mode_gate
+        else []
+    )
+    _mode_gate_conf_thresh = float(getattr(model.cfg, "mode_gate_conf_thresh", 0.70))
     text_spans_per_batch: List[List[List[int]]] = [[] for _ in range(B)]
     pending_close = [False] * B
 
@@ -1062,6 +1088,7 @@ def generate_constrained(
             dec_kwargs["coord_feat"] = coord_feat
         logits, _, past_kvs = model.decode_tokens(cur_ids, **dec_kwargs)
         step_logits = logits[:, -1, :]  # (B, V)
+        gate_probs = getattr(model, "_last_text_gate_prob", None) if _text_open_ids_list else None
         next_ids: List[int] = []
         for b in range(B):
             if finished[b]:
@@ -1084,6 +1111,13 @@ def generate_constrained(
                     if guards is not None
                     else step_logits[b]
                 )
+                if _text_open_ids_list and gate_probs is not None and b < int(gate_probs.numel()):
+                    row_l = _apply_text_mode_gate_logits(
+                        row_l,
+                        _text_open_ids_list,
+                        float(gate_probs[b].item()),
+                        _mode_gate_conf_thresh,
+                    )
                 tok_id = _select_constrained_token(row_l, states[b])
             next_ids.append(tok_id)
             if tok_id == eos_id:
@@ -1225,7 +1259,7 @@ def generate_conf_gated_ilms(
 
     device = images.device
     vocab_size = int(model.cfg.vocab_size)
-    _, bos_id, eos_id, _, tok_to_id, id_to_tok = _vocab_spec(vocab_size)
+    _, bos_id, eos_id, sys_id, tok_to_id, id_to_tok = _vocab_spec(vocab_size)
     state = (
         _make_grammar_state(vocab_size, strict=strict_grammar, vocab_map=tok_to_id)
         if use_grammar
@@ -1234,7 +1268,6 @@ def generate_conf_gated_ilms(
     guard_state: Optional[_dflags.DecodeGuardState] = None
     rest_ids: Tuple[int, ...] = ()
     bar_rest_id: Optional[int] = tok_to_id.get("bar-rest")
-    sys_id: Optional[int] = tok_to_id.get("<sys>")
     staff_id: Optional[int] = tok_to_id.get("<staff>")
     if decode_guard_cfg is not None and decode_guard_cfg.active:
         if decode_guard_cfg.needs_expected_sys_count:
@@ -1472,7 +1505,7 @@ def generate_mtp_spec(
             "mtp_k": 1 + len(model.mtp_heads),
             "draft_proposed": tot_prop,
             "draft_accepted": tot_acc,
-            "acceptance_rate": round(tot_acc / max(1, tot_prop), 6) if tot_prop > 0 else 0.0,
+            "acceptance_rate": round(tot_acc / tot_prop, 6) if tot_prop > 0 else None,
             "verify_passes": tot_passes,
             "tokens_generated": total_gen_toks,
             "mean_tokens_per_pass": round(total_gen_toks / max(1, tot_passes), 3),
@@ -1507,7 +1540,6 @@ def generate_mtp_spec(
     guards: Optional[List[_dflags.DecodeGuardState]] = None
     rest_ids: Tuple[int, ...] = ()
     bar_rest_id: Optional[int] = tok_to_id.get("bar-rest")
-    sys_id: Optional[int] = tok_to_id.get("<sys>")
     staff_id: Optional[int] = tok_to_id.get("<staff>")
     if decode_guard_cfg is not None and decode_guard_cfg.active:
         if decode_guard_cfg.needs_expected_sys_count:
@@ -1533,7 +1565,7 @@ def generate_mtp_spec(
             "mtp_k": 1 + n_mtp,
             "draft_proposed": 0,
             "draft_accepted": 0,
-            "acceptance_rate": 0.0,
+            "acceptance_rate": None,
             "verify_passes": 0,
             "tokens_generated": 0,
             "mean_tokens_per_pass": 0.0,
@@ -1554,6 +1586,17 @@ def generate_mtp_spec(
         and getattr(model, "lm_head_text", None) is not None
         and hasattr(model, "_decode_utf8_text_span")
     )
+    _has_text_mode_gate = (
+        is_bekern_full
+        and bool(getattr(model.cfg, "bekern_full", False))
+        and getattr(model, "text_mode_gate", None) is not None
+    )
+    _text_open_ids_list: List[int] = (
+        [tid for tid in sorted(bekern_full.TEXT_SPAN_OPEN_TOKEN_IDS) if tid < vocab_size]
+        if _has_text_mode_gate
+        else []
+    )
+    _mode_gate_conf_thresh = float(getattr(model.cfg, "mode_gate_conf_thresh", 0.70))
     text_spans_per_batch: List[List[List[int]]] = [[] for _ in range(B)]
     pending_close = [False] * B
     states = (
@@ -1577,7 +1620,33 @@ def generate_mtp_spec(
         else None
     )
 
-    def _pick_step(step_logits: torch.Tensor) -> torch.Tensor:
+    def _pick_step(
+        step_logits: torch.Tensor,
+        gate_probs: Optional[torch.Tensor] = None,
+    ) -> torch.Tensor:
+        def _prep_row(b: int) -> torch.Tensor:
+            row_l = (
+                _apply_decode_guard_logits(
+                    step_logits[b],
+                    guards[b],
+                    eos_id=eos_id,
+                    rest_ids=rest_ids,
+                    bar_rest_id=bar_rest_id,
+                    sys_id=sys_id,
+                    staff_id=staff_id,
+                )
+                if guards is not None
+                else step_logits[b]
+            )
+            if _text_open_ids_list and gate_probs is not None and b < int(gate_probs.numel()):
+                row_l = _apply_text_mode_gate_logits(
+                    row_l,
+                    _text_open_ids_list,
+                    float(gate_probs[b].item()),
+                    _mode_gate_conf_thresh,
+                )
+            return row_l
+
         if can_decode_text and any(pending_close):
             forced: List[int] = []
             for b in range(B):
@@ -1586,26 +1655,14 @@ def generate_mtp_spec(
                 elif pending_close[b]:
                     forced.append(bekern_full.TEXT_SPAN_CLOSE_TOKEN_ID)
                 else:
-                    row_l = (
-                        _apply_decode_guard_logits(
-                            step_logits[b],
-                            guards[b],
-                            eos_id=eos_id,
-                            rest_ids=rest_ids,
-                            bar_rest_id=bar_rest_id,
-                            sys_id=sys_id,
-                            staff_id=staff_id,
-                        )
-                        if guards is not None
-                        else step_logits[b]
-                    )
+                    row_l = _prep_row(b)
                     if use_grammar and states is not None:
                         forced.append(_select_constrained_token(row_l, states[b]))
                     else:
                         forced.append(int(torch.argmax(row_l).item()))
             return torch.tensor(forced, dtype=torch.long, device=device)
         if not use_grammar:
-            if guards is None:
+            if guards is None and not (_text_open_ids_list and gate_probs is not None):
                 tok = step_logits.argmax(dim=-1)
                 for b in range(B):
                     if finished[b]:
@@ -1618,16 +1675,7 @@ def generate_mtp_spec(
                 if finished[b]:
                     picked_ug.append(pad_id)
                 else:
-                    row_l = _apply_decode_guard_logits(
-                        step_logits[b],
-                        guards[b],
-                        eos_id=eos_id,
-                        rest_ids=rest_ids,
-                        bar_rest_id=bar_rest_id,
-                        sys_id=sys_id,
-                        staff_id=staff_id,
-                    )
-                    picked_ug.append(int(torch.argmax(row_l).item()))
+                    picked_ug.append(int(torch.argmax(_prep_row(b)).item()))
             return torch.tensor(picked_ug, dtype=torch.long, device=device)
         assert states is not None
         picked: List[int] = []
@@ -1635,20 +1683,7 @@ def generate_mtp_spec(
             if finished[b]:
                 picked.append(pad_id)
             else:
-                row_l = (
-                    _apply_decode_guard_logits(
-                        step_logits[b],
-                        guards[b],
-                        eos_id=eos_id,
-                        rest_ids=rest_ids,
-                        bar_rest_id=bar_rest_id,
-                        sys_id=sys_id,
-                        staff_id=staff_id,
-                    )
-                    if guards is not None
-                    else step_logits[b]
-                )
-                picked.append(_select_constrained_token(row_l, states[b]))
+                picked.append(_select_constrained_token(_prep_row(b), states[b]))
         return torch.tensor(picked, dtype=torch.long, device=device)
 
     def _commit_token(tok: torch.Tensor) -> bool:
@@ -1765,7 +1800,8 @@ def generate_mtp_spec(
         else []
     )
 
-    cur_tok = _pick_step(logits0[:, -1, :].float().cpu())
+    gate0 = getattr(model, "_last_text_gate_prob", None) if _text_open_ids_list else None
+    cur_tok = _pick_step(logits0[:, -1, :].float().cpu(), gate_probs=gate0)
     _commit_token(cur_tok)
     _maybe_decode_text_spans(cur_tok, past_kvs)
     gen_len = 1
@@ -1867,13 +1903,20 @@ def generate_mtp_spec(
         # Speed-11: move tiny (B, 1+m, V) logits to CPU once per verify pass so
         # _select_constrained_token hits its zero-allocation CPU fast path.
         v_logits_cpu = v_logits.float().cpu()
+        v_gate_seq = getattr(model, "_last_text_gate_probs_seq", None) if _text_open_ids_list else None
+        v_gate_last = getattr(model, "_last_text_gate_prob", None) if _text_open_ids_list else None
         verify_passes += 1
         draft_proposed += m
 
         n_acc = 0
         mismatched = False
         for j in range(m):
-            target_j = _pick_step(v_logits_cpu[:, j, :])
+            gate_j = (
+                v_gate_seq[:, j]
+                if (v_gate_seq is not None and v_gate_seq.ndim == 2 and j < int(v_gate_seq.shape[1]))
+                else None
+            )
+            target_j = _pick_step(v_logits_cpu[:, j, :], gate_probs=gate_j)
             draft_j = drafts[j]
             # For already-finished items, force draft_j == pad_id so they match target_j.
             if any(finished):
@@ -1915,7 +1958,12 @@ def generate_mtp_spec(
 
         if not mismatched and not all(finished):
             # All m drafts matched: emit the free bonus token from position m!
-            bonus_tok = _pick_step(v_logits_cpu[:, m, :])
+            gate_m = (
+                v_gate_seq[:, m]
+                if (v_gate_seq is not None and v_gate_seq.ndim == 2 and m < int(v_gate_seq.shape[1]))
+                else v_gate_last
+            )
+            bonus_tok = _pick_step(v_logits_cpu[:, m, :], gate_probs=gate_m)
             trig = _commit_token(bonus_tok)
             gen_len += 1
             if trig:
@@ -1941,7 +1989,7 @@ def generate_mtp_spec(
         "mtp_k": 1 + n_mtp,
         "draft_proposed": int(draft_proposed),
         "draft_accepted": int(draft_accepted),
-        "acceptance_rate": round(draft_accepted / max(1, draft_proposed), 6) if draft_proposed > 0 else 0.0,
+        "acceptance_rate": round(draft_accepted / draft_proposed, 6) if draft_proposed > 0 else None,
         "verify_passes": int(verify_passes),
         "tokens_generated": total_gen_toks,
         "mean_tokens_per_pass": round(total_gen_toks / max(1, verify_passes), 3),
@@ -2066,7 +2114,7 @@ def generate_beam(
         router_info["sys_count_pred"] = sys_preds[0] if B == 1 else sys_preds
     device = images.device
     vocab_size = int(model.cfg.vocab_size)
-    pad_id, bos_id, eos_id, _, tok_to_id, id_to_tok = _vocab_spec(vocab_size)
+    pad_id, bos_id, eos_id, sys_id, tok_to_id, id_to_tok = _vocab_spec(vocab_size)
     if decode_guard_cfg is not None and decode_guard_cfg.needs_expected_sys_count:
         exp_counts, from_sys_pred = _resolve_expected_sys_counts_with_source(
             images, aux_enc, expected_sys_count
@@ -2079,7 +2127,6 @@ def generate_beam(
         else ()
     )
     bar_rest_id: Optional[int] = tok_to_id.get("bar-rest")
-    sys_id: Optional[int] = tok_to_id.get("<sys>")
     staff_id: Optional[int] = tok_to_id.get("<staff>")
 
     if max_len <= 0:
@@ -2751,6 +2798,8 @@ def compute_fsa_beat_metrics(
         t in bekern_full.SCHEMA_TOKENS
         or t in bekern_full.TEXT_SPAN_OPEN_TOKENS
         or t == bekern_full.TEXT_SPAN_CLOSE_TOKEN
+        or bekern_full._TUP_OPEN_PARAM_RE.match(t) is not None
+        or bekern_full._MULTIREST_PARAM_RE.match(t) is not None
         for t in hyp_page_toks
     )
     st: Any = (
@@ -2766,19 +2815,52 @@ def compute_fsa_beat_metrics(
 
     for tok in hyp_page_toks:
         if tok == uni_omr.SYS_TOKEN:
+            if use_full and st.in_text_span:
+                broken_steps += 1
             st.reset_system()
             continue
-        if tok in grammar.BAR_LIKES:
-            m_err, v_err = _measure_violation_errors(st)
-            n_bars += 1
-            meter_errs.append(min(4.0, float(m_err)))
-            voice_errs.append(min(4.0, float(v_err)))
-            if m_err <= 1e-3 and v_err <= 1e-3:
-                n_both_ok += 1
-        try:
-            st.step(tok)
-        except ValueError:
-            broken_steps += 1
+        if use_full and st.in_text_span:
+            if tok == bekern_full.TEXT_SPAN_CLOSE_TOKEN:
+                try:
+                    st.step(tok)
+                except ValueError:
+                    broken_steps += 1
+            else:
+                # Free-text UTF-8 payload token inside <open> ... </text_span>:
+                # never feed OOV words into BekernFullGrammarState.step().
+                continue
+        else:
+            if tok in grammar.BAR_LIKES:
+                m_err, v_err = _measure_violation_errors(st)
+                n_bars += 1
+                meter_errs.append(min(4.0, float(m_err)))
+                voice_errs.append(min(4.0, float(v_err)))
+                if m_err <= 1e-3 and v_err <= 1e-3:
+                    n_both_ok += 1
+            try:
+                if use_full:
+                    m_tup = bekern_full._TUP_OPEN_PARAM_RE.match(tok)
+                    m_mr = bekern_full._MULTIREST_PARAM_RE.match(tok) if m_tup is None else None
+                    if m_tup is not None:
+                        parts = (
+                            ["tup-open"]
+                            + bekern_full._decompose_uint_tokens(m_tup.group(1))
+                            + [":"]
+                            + bekern_full._decompose_uint_tokens(m_tup.group(2))
+                        )
+                        for p in parts:
+                            st.step(p)
+                    elif m_mr is not None:
+                        if st.multirest_state == 0:
+                            st.step("<multirest>")
+                        for p in bekern_full._decompose_uint_tokens(m_mr.group(1)):
+                            st.step(p)
+                    else:
+                        st.step(tok)
+                else:
+                    st.step(tok)
+            except ValueError:
+                broken_steps += 1
 
     has_loop = detect_token_loop(hyp_page_toks)
     beat_ok_rate = (float(n_both_ok) / float(n_bars)) if n_bars > 0 else 0.0
@@ -3648,7 +3730,11 @@ def evaluate_suite31(args: argparse.Namespace) -> Dict[str, Any]:
                     prow[pfx + "measure_beam_repaired"] = mtp_stats.get("measure_beam_repaired", 0)
 
                 mtp_str = (
-                    f" mtp_acc={mtp_stats['acceptance_rate']:.2f}"
+                    (
+                        f" mtp_acc={mtp_stats['acceptance_rate']:.2f}"
+                        if mtp_stats.get("acceptance_rate") is not None
+                        else " mtp_acc=n/a"
+                    )
                     if mtp_stats is not None
                     else ""
                 )

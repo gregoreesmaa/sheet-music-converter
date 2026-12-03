@@ -343,3 +343,285 @@ def test_cli_flags_default_off_and_opt_in():
     a_v1_on = p_v1.parse_args(["--aug-curriculum-ramp", "--max-image-repeats", "4"])
     assert a_v1_on.aug_curriculum_ramp is True
     assert a_v1_on.max_image_repeats == 4
+
+
+# ---------------------------------------------------------------------------
+# (d) R1 Review Fixes: uni_omr_v2, uni_omr, eval_uni_suite31, struct_mbr, GRPO
+# ---------------------------------------------------------------------------
+
+
+def test_v2_generate_vocab_746_filters_text_open_ids_and_skips_dead_mtp_draft():
+    import torch
+    import bekern_full
+    from uni_omr_v2 import UniOMRv2Net
+
+    cfg = train_uni_v2.uni_omr_v2_tiny(
+        bekern_full=True,
+        vocab_size=746,
+        pad_id=bekern_full.PAD_ID,
+        bos_id=bekern_full.BOS_ID,
+        eos_id=bekern_full.EOS_ID,
+        sys_id=bekern_full.SYS_ID,
+        music_vocab_end=bekern_full.MUSIC_VOCAB_END,
+        use_text_aux_head=True,
+        text_vocab_size=bekern_full.TEXT_VOCAB_SIZE,
+        text_aux_vocab_size=bekern_full.TEXT_VOCAB_SIZE,
+        mode_gate_conf_thresh=0.99,
+    )
+    model = UniOMRv2Net(cfg).eval()
+    assert model.text_mode_gate is not None
+    # Force gate_block=True so scatter_ is exercised on vocab_size=746 (<part_name>=746 must be filtered).
+    with torch.no_grad():
+        model.text_mode_gate.weight.zero_()
+        model.text_mode_gate.bias.fill_(-10.0)
+
+    img = torch.rand((1, 3, 64, 64), dtype=torch.float32)
+    with mock.patch.object(model, "draft_mtp_tokens", wraps=model.draft_mtp_tokens) as m_draft:
+        seq = model.generate(img, max_len=4, use_mtp_draft=True)
+    assert seq.shape[0] == 1 and seq.shape[1] >= 2
+    assert m_draft.call_count == 0
+
+
+def test_apply_online_augment_hw_default_archival_zero_and_empty_domain_hw_path(tmp_path: Path):
+    arr = np.asarray(_make_staff_page(256, 320, parchment=True), dtype=np.uint8)
+    with mock.patch.object(uni_omr, "_apply_archival_verse_block") as m_verse, mock.patch.object(
+        uni_omr, "_apply_archival_watermark_stain"
+    ) as m_stain, mock.patch.object(
+        uni_omr, "_apply_archival_border_and_colorbar"
+    ) as m_border:
+        for s in range(40):
+            _ = uni_omr.apply_online_augment(arr, rng=random.Random(500 + s), is_hw=True)
+    assert m_verse.call_count == 0
+    assert m_stain.call_count == 0
+    assert m_border.call_count == 0
+
+    # Empty domain on a hw-sim path must still be detected as HW via classify_fullpage_bucket.
+    hw_dir = tmp_path / "hw-sim-v05"
+    hw_dir.mkdir()
+    img_path = hw_dir / "page_001.png"
+    _make_staff_page(parchment=True).save(img_path)
+    bek_path = _write_dummy_bekern(hw_dir / "page_001_s00.txt")
+    ds = uni_omr.UniFullPageDataset(
+        [(img_path, [bek_path], "")],
+        fullpage_max_dim=192,
+        augment=True,
+        aug_prob=1.0,
+    )
+    seen = []
+    orig_fn = uni_omr.apply_online_augment
+
+    def _spy(*args, **kwargs):
+        seen.append((kwargs.get("is_hw"), kwargs.get("hw_archival_prob")))
+        return orig_fn(*args, **kwargs)
+
+    with mock.patch.object(uni_omr, "apply_online_augment", side_effect=_spy):
+        random.seed(11)
+        for _ in range(10):
+            _ = ds[0]
+    assert len(seen) == 10
+    assert all(is_hw is True and p == 0.0 for is_hw, p in seen)
+
+
+def test_eval_decoders_sys_id_265_and_fsa_beat_metrics_and_nc_mbr_guard():
+    import torch
+    import bekern_full
+    import decode_flags
+    import eval_uni_suite31 as E
+    import struct_mbr
+
+    # 1. _vocab_spec(265) unpacks sys_id=264 even though tok_to_id does not contain "<sys>".
+    _, _, _, sys_id_265, tok_to_id_265, _ = E._vocab_spec(265)
+    assert sys_id_265 == 264
+    assert "<sys>" not in tok_to_id_265
+
+    # 2. compute_fsa_beat_metrics mirrors trim_truncated_tokens (text spans, tup-open, <multirest>).
+    toks_l3 = [
+        "<schema:full>",
+        "clef-G-2",
+        "key+0",
+        "time-4-4",
+        "<dir>",
+        "Allegro",
+        "ma",
+        "non",
+        "troppo",
+        "</text_span>",
+        "tup-open-3:2",
+        "quarter",
+        "C",
+        "4",
+        "quarter",
+        "D",
+        "4",
+        "quarter",
+        "E",
+        "4",
+        "tup-close",
+        "half",
+        "F",
+        "4",
+        "bar",
+        "multirest-4",
+        "bar",
+    ]
+    m = E.compute_fsa_beat_metrics(toks_l3, hit_eos=True, bekern_decode_ok=True)
+    assert m["broken_steps"] == 0
+    assert m["n_bars"] == 2
+
+    # 3. Clean NC abstention ([BOS, EOS]) returns acceptance_rate=None in generate_mtp_spec
+    #    and does NOT trigger 3x MBR in struct_mbr.should_trigger_struct_mbr.
+    class _DummyEosModel:
+        def __init__(self, vocab_size: int = 265):
+            self.cfg = type("Cfg", (), {"vocab_size": vocab_size, "bekern_full": False})()
+            self.mtp_heads = [object(), object()]
+            _, _, self.eos_id, _, _, _ = E._vocab_spec(vocab_size)
+
+        def encode_image(self, images, keep_ratio_override=None, return_aux=False):
+            return torch.zeros((images.shape[0], 4, 8)), None, {}
+
+        def decode_tokens(self, ids, memory=None, return_mtp=False, past_kvs=None, use_cache=True, **kw):
+            B, T = ids.shape
+            logits = torch.full((B, T, self.cfg.vocab_size), -10.0)
+            logits[:, :, self.eos_id] = 10.0
+            mtp = [logits.clone() for _ in self.mtp_heads] if return_mtp else []
+            return logits, mtp, past_kvs
+
+    seq, stats = E.generate_mtp_spec(_DummyEosModel(265), torch.zeros((1, 3, 32, 32)), max_len=16)
+    assert stats["draft_proposed"] == 0
+    assert stats["acceptance_rate"] is None
+
+    nc_meta = {
+        "hit_eos": True,
+        "mean_logprob": -0.01,
+        "mtp_acc": stats["acceptance_rate"],
+        "sys_count_pred": 0.05,
+        "emitted_sys": 0,
+        "rest_bar_excess": 0,
+        "toks": [],
+    }
+    assert struct_mbr.should_trigger_struct_mbr(nc_meta) is False
+    # Even legacy callers passing mtp_acc=0.0 on clean NC abstention must not trigger 3x MBR.
+    assert struct_mbr.should_trigger_struct_mbr({**nc_meta, "mtp_acc": 0.0}) is False
+
+    # 4. text_mode_gate blocks text-span open tokens in generate_constrained & generate_mtp_spec.
+    open_tid = sorted(t for t in bekern_full.TEXT_SPAN_OPEN_TOKEN_IDS if t < 746)[0]
+
+    class _DummyGatedModel:
+        def __init__(self):
+            self.cfg = type(
+                "Cfg",
+                (),
+                {"vocab_size": 746, "bekern_full": True, "mode_gate_conf_thresh": 0.80},
+            )()
+            self.mtp_heads = [object()]
+            self.text_mode_gate = object()
+            self._last_text_gate_prob = None
+            self._last_text_gate_probs_seq = None
+            self.step = 0
+
+        def encode_image(self, images, keep_ratio_override=None, return_aux=False):
+            self.step = 0
+            return torch.zeros((images.shape[0], 4, 8)), None, {}
+
+        def decode_tokens(self, ids, memory=None, return_mtp=False, past_kvs=None, use_cache=True, **kw):
+            B, T = ids.shape
+            logits = torch.full((B, T, 746), -10.0)
+            # Prefer text-span open token, with EOS as second choice.
+            logits[:, :, open_tid] = 10.0
+            logits[:, :, bekern_full.EOS_ID] = 5.0
+            # Gate prob 0.10 < 0.80 => must mask out open_tid and fall back to EOS!
+            self._last_text_gate_probs_seq = torch.full((B, T), 0.10)
+            self._last_text_gate_prob = torch.full((B,), 0.10)
+            mtp = [logits.clone()] if return_mtp else []
+            return logits, mtp, past_kvs
+
+    gm = _DummyGatedModel()
+    seq_c = E.generate_constrained(gm, torch.zeros((1, 3, 32, 32)), max_len=4)
+    assert open_tid not in seq_c[0].tolist()
+    seq_m, _ = E.generate_mtp_spec(gm, torch.zeros((1, 3, 32, 32)), max_len=4, use_grammar=True)
+    assert open_tid not in seq_m[0].tolist()
+
+    # 5. DecodeGuard max_sys_overrun applies on 265-vocab models (sys_id=264).
+    class _DummySysModel:
+        def __init__(self):
+            self.cfg = type("Cfg", (), {"vocab_size": 265, "bekern_full": False})()
+            self.mtp_heads = []
+
+        def encode_image(self, images, keep_ratio_override=None, return_aux=False):
+            return torch.zeros((images.shape[0], 4, 8)), None, {}
+
+        def decode_tokens(self, ids, memory=None, return_mtp=False, past_kvs=None, use_cache=True, **kw):
+            B, T = ids.shape
+            logits = torch.full((B, T, 265), -10.0)
+            logits[:, :, 264] = 10.0  # <sys>
+            logits[:, :, 263] = 5.0   # <eos>
+            if past_kvs is None:
+                k = torch.zeros((B, 1, 4, 8))
+                v = torch.zeros((B, 1, 4, 8))
+                past_kvs = [(None, (k, v))]
+            return logits, [], past_kvs
+
+    dguard = decode_flags.DecodeGuardConfig(max_sys_overrun=0)
+    sm = _DummySysModel()
+    seq_g = E.generate_constrained(sm, torch.zeros((1, 3, 32, 32)), max_len=6, decode_guard_cfg=dguard, expected_sys_count=1.0)
+    assert 264 not in seq_g[0].tolist()
+    seq_ilms, _ = E.generate_conf_gated_ilms(sm, torch.zeros((1, 3, 32, 32)), mem_blank=None, max_len=6, decode_guard_cfg=dguard, expected_sys_count=1.0)
+    assert 264 not in seq_ilms[0].tolist()
+    seq_mtp, _ = E.generate_mtp_spec(sm, torch.zeros((1, 3, 32, 32)), max_len=6, use_grammar=True, decode_guard_cfg=dguard, expected_sys_count=1.0)
+    assert 264 not in seq_mtp[0].tolist()
+    seq_bm = E.generate_beam(sm, torch.zeros((1, 3, 32, 32)), max_len=6, beam_size=1, use_grammar=True, decode_guard_cfg=dguard, expected_sys_count=1.0)
+    assert 264 not in seq_bm[0].tolist()
+
+
+def test_grpo_rlvr_vocab_autodetect_deterministic_logprobs_and_schema_nc(tmp_path: Path):
+    import torch
+    import bekern_full
+    import train_grpo_rlvr as grpo
+    from uni_omr_v2 import UniOMRv2Net
+
+    # 1. Auto-detect vocab_size=746 from --init-from so it is NOT expanded to 747.
+    ckpt_746 = tmp_path / "init_746.pt"
+    torch.save({"cfg": {"vocab_size": 746, "bekern_full": True}, "model": {}}, str(ckpt_746))
+    args = grpo.build_arg_parser().parse_args(
+        ["--preset", "tiny", "--bekern-full", "--init-from", str(ckpt_746)]
+    )
+    cfg_746 = grpo.build_config_from_args(args)
+    assert cfg_746.vocab_size == 746
+    assert cfg_746.bekern_full is True
+
+    # 2. _prepare_ref honors is_neg_control=True even when ref_clean is ["<schema:full>"].
+    pr1 = grpo._prepare_ref(["<schema:full>"], is_neg_control=True)
+    assert pr1.is_neg_control is True
+    pr2 = grpo._prepare_ref(["<schema:full>"])
+    assert pr2.is_neg_control is True
+    rew_ok = grpo.compute_omr_sequence_reward(["<schema:full>"], ["<schema:full>"], is_neg_control=True)
+    assert rew_ok["reward"] == pytest.approx(1.0)
+    rew_fp = grpo.compute_omr_sequence_reward(["<schema:full>", "quarter", "C", "4"], ["<schema:full>"], is_neg_control=True)
+    assert rew_fp["reward"] < 0.0
+
+    # 3. compute_v2_sequence_logprobs eliminates train/eval dropout/RoPE-jitter/mixstyle mismatch
+    #    and preserves gradients when model is in train() mode.
+    torch.manual_seed(7)
+    cfg_t = train_uni_v2.uni_omr_v2_tiny(
+        dropout=0.3,
+        rope_jitter=0.15,
+        mixstyle_prob=0.8,
+        use_sys_y_aux=False,
+        use_sys_count_aux=False,
+        use_staff_seg_aux=False,
+        use_stroke_hog_head=False,
+    )
+    model = UniOMRv2Net(cfg_t)
+    images = torch.rand((1, 3, 64, 64), dtype=torch.float32)
+    seq_ids = torch.tensor([[[cfg_t.resolved_bos_id(), 1, 2, cfg_t.resolved_eos_id()]]], dtype=torch.long)
+
+    model.eval()
+    with torch.no_grad():
+        lp_eval = grpo.compute_v2_sequence_logprobs(model, images, seq_ids)
+
+    model.train()
+    lp_train = grpo.compute_v2_sequence_logprobs(model, images, seq_ids)
+    assert model.training is True
+    assert torch.allclose(lp_train, lp_eval, atol=1e-5, rtol=1e-5)
+    lp_train.sum().backward()
+    assert any(p.grad is not None and p.grad.abs().sum().item() > 0 for p in model.parameters())

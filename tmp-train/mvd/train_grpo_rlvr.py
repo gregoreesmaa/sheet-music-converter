@@ -182,8 +182,10 @@ def _prepare_ref(
 ) -> _ParsedRef:
     """Normalize and structurally parse a reference sequence once per page."""
     ref_clean = _normalize_tokens(ref_toks, id2tok=id2tok)
-    neg_ctrl = (len(ref_clean) == 0) if is_neg_control is None else bool(is_neg_control)
-    if neg_ctrl and len(ref_clean) == 0:
+    ref_music = _strip_layer3_and_schema(ref_clean)
+    has_no_music = len(ref_music) == 0 and all(t in _SCHEMA_TOKENS for t in ref_clean)
+    neg_ctrl = has_no_music if is_neg_control is None else bool(is_neg_control)
+    if neg_ctrl:
         return _ParsedRef(
             ref_clean=ref_clean,
             is_neg_control=True,
@@ -193,7 +195,6 @@ def _prepare_ref(
             max_voice_ref=0,
             n_staff_ref=0,
         )
-    ref_music = _strip_layer3_and_schema(ref_clean)
     n_sys_ref, ref_bars, rest_ref, max_voice_ref = rlvr_verifier._parse_bekern_structure(ref_music)
     n_staff_ref = sum(1 for t in ref_music if t == "<staff>")
     return _ParsedRef(
@@ -236,7 +237,8 @@ def compute_omr_sequence_reward(
     ref_clean = pr.ref_clean
 
     if pr.is_neg_control:
-        if len(pred_clean) == 0:
+        pred_non_schema = [t for t in pred_clean if t not in _SCHEMA_TOKENS]
+        if len(pred_non_schema) == 0:
             return {
                 "reward": 1.0,
                 "tok_lcs": 1.0,
@@ -254,7 +256,7 @@ def compute_omr_sequence_reward(
                 "n_staff_pred": 0,
                 "n_staff_ref": 0,
             }
-        nc_fp = 0.50 + 0.50 * min(1.0, float(len(pred_clean)) / 10.0)
+        nc_fp = 0.50 + 0.50 * min(1.0, float(len(pred_non_schema)) / 10.0)
         return {
             "reward": float(-nc_fp),
             "tok_lcs": 0.0,
@@ -680,18 +682,27 @@ def compute_v2_sequence_logprobs(
         if (first_param is not None and first_param.dtype != images.dtype and not use_amp)
         else images
     )
-    with torch.amp.autocast("cuda", dtype=amp_dtype, enabled=use_amp):
-        mem, coord_feat = _encode_v2_with_coord(
-            model, img_in, keep_ratio_override=keep_ratio_override
-        )
-        mem_exp = rlvr_grpo._repeat_memory(mem, G)
-        coord_exp = _repeat_optional_tensor(coord_feat, G)
+    # Run deterministic eval-mode forward (autograd remains active when grad is enabled)
+    # so dropout, RoPE jitter, and MixStyle never create train/eval log-prob mismatch
+    # against sample_v2_rollouts() or the frozen eval-mode reference policy.
+    was_training = model.training
+    model.eval()
+    try:
+        with torch.amp.autocast("cuda", dtype=amp_dtype, enabled=use_amp):
+            mem, coord_feat = _encode_v2_with_coord(
+                model, img_in, keep_ratio_override=keep_ratio_override
+            )
+            mem_exp = rlvr_grpo._repeat_memory(mem, G)
+            coord_exp = _repeat_optional_tensor(coord_feat, G)
 
-        flat_seq = seq_ids.reshape(B * G, L)
-        inp_ids = flat_seq[:, :-1]
-        tgt_ids = flat_seq[:, 1:]
+            flat_seq = seq_ids.reshape(B * G, L)
+            inp_ids = flat_seq[:, :-1]
+            tgt_ids = flat_seq[:, 1:]
 
-        logits = _decode_v2_full(model, inp_ids, mem_exp, coord_feat=coord_exp)
+            logits = _decode_v2_full(model, inp_ids, mem_exp, coord_feat=coord_exp)
+    finally:
+        if was_training:
+            model.train()
     V = int(logits.shape[-1])
     tok_lp = -F.cross_entropy(
         logits.float().reshape(-1, V),
@@ -804,6 +815,18 @@ def grpo_rlvr_step(
     rewards = torch.tensor(rewards_rows, dtype=torch.float32, device=images.device)
     advantages = rlvr_grpo.compute_group_advantages(rewards, eps=c.adv_eps)
 
+    # Compute frozen reference log-probs first under inference_mode() so reference
+    # activations are freed before the policy autograd graph is allocated (lower peak VRAM).
+    with torch.inference_mode():
+        ref_log_probs = compute_v2_sequence_logprobs(
+            ref_model,
+            images,
+            rollouts.seq_ids,
+            keep_ratio_override=c.keep_ratio_override,
+            amp_dtype=amp_dtype,
+        )
+    ref_log_probs = ref_log_probs.clone()
+
     new_log_probs = compute_v2_sequence_logprobs(
         model,
         images,
@@ -811,21 +834,6 @@ def grpo_rlvr_step(
         keep_ratio_override=c.keep_ratio_override,
         amp_dtype=amp_dtype,
     )
-    with torch.inference_mode():
-        ref_was_training = ref_model.training
-        ref_model.eval()
-        try:
-            ref_log_probs = compute_v2_sequence_logprobs(
-                ref_model,
-                images,
-                rollouts.seq_ids,
-                keep_ratio_override=c.keep_ratio_override,
-                amp_dtype=amp_dtype,
-            )
-        finally:
-            if ref_was_training:
-                ref_model.train()
-    ref_log_probs = ref_log_probs.clone()
 
     loss_dict = rlvr_grpo.grpo_loss(
         new_log_probs,
@@ -953,8 +961,40 @@ def save_grpo_checkpoint(
 # Model Construction, CPU Smoke Test & Main Loop
 # ---------------------------------------------------------------------------
 
+def _infer_ckpt_vocab_size(ckpt_path: Optional[Union[str, Path]]) -> Optional[int]:
+    """Inspect a checkpoint's vocab_size (e.g. 265, 746, 747) without loading weights to GPU."""
+    if not ckpt_path:
+        return None
+    p = Path(ckpt_path)
+    if not p.is_file():
+        return None
+    try:
+        ckpt = torch.load(str(p), map_location="cpu", weights_only=False)
+    except Exception:
+        return None
+    if not isinstance(ckpt, dict):
+        return None
+    raw_cfg = ckpt.get("cfg")
+    if isinstance(raw_cfg, dict) and raw_cfg.get("vocab_size") is not None:
+        return int(raw_cfg["vocab_size"])
+    sd = ckpt.get("model", ckpt.get("state_dict", ckpt))
+    if isinstance(sd, dict):
+        for k in ("tok_emb.weight", "lm_head.weight"):
+            t = sd.get(k)
+            if isinstance(t, torch.Tensor) and t.ndim == 2:
+                return int(t.shape[0])
+    raw_vocab = ckpt.get("vocab")
+    if isinstance(raw_vocab, (list, tuple)) and len(raw_vocab) > 0:
+        return int(len(raw_vocab))
+    return None
+
+
 def build_config_from_args(args: argparse.Namespace) -> UniOMRv2Config:
-    """Construct ``UniOMRv2Config`` honoring ``--preset``, ``--bekern-full``, ``--aniso-patch-merger``, ``--max-mem-tokens``."""
+    """Construct ``UniOMRv2Config`` honoring ``--preset``, ``--bekern-full``, ``--aniso-patch-merger``, ``--max-mem-tokens``.
+
+    Auto-detects ``vocab_size`` from ``--init-from`` (e.g. ``746`` vs ``747``) so
+    746-vocab checkpoints are never silently expanded to 747 with uninitialized rows.
+    """
     overrides: Dict[str, Any] = {
         "max_mem_tokens": int(args.max_mem_tokens),
         "aniso_patch_merger": bool(args.aniso_patch_merger),
@@ -964,10 +1004,19 @@ def build_config_from_args(args: argparse.Namespace) -> UniOMRv2Config:
         "use_staff_seg_aux": False,
         "use_stroke_hog_head": False,
     }
-    if bool(args.bekern_full):
+    ckpt_vsz = _infer_ckpt_vocab_size(getattr(args, "init_from", None))
+    use_bekern_full = bool(args.bekern_full) or (
+        ckpt_vsz is not None and bekern_full.is_bekern_full_vocab_size(ckpt_vsz)
+    )
+    if use_bekern_full:
+        eff_vsz = (
+            int(ckpt_vsz)
+            if (ckpt_vsz is not None and bekern_full.is_bekern_full_vocab_size(ckpt_vsz))
+            else int(bekern_full.FULL_VOCAB_SIZE)
+        )
         overrides.update(
             bekern_full=True,
-            vocab_size=bekern_full.FULL_VOCAB_SIZE,
+            vocab_size=eff_vsz,
             pad_id=bekern_full.PAD_ID,
             bos_id=bekern_full.BOS_ID,
             eos_id=bekern_full.EOS_ID,
@@ -977,6 +1026,8 @@ def build_config_from_args(args: argparse.Namespace) -> UniOMRv2Config:
             text_vocab_size=bekern_full.TEXT_VOCAB_SIZE,
             text_aux_vocab_size=bekern_full.TEXT_VOCAB_SIZE,
         )
+    elif ckpt_vsz is not None and ckpt_vsz > 0:
+        overrides["vocab_size"] = int(ckpt_vsz)
     return train_uni_v2.build_v2_config(args.preset, **overrides)
 
 

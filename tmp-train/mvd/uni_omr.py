@@ -3850,7 +3850,7 @@ def apply_online_augment(
                 )
                 did_rism_transfer = True
 
-    archival_p = (0.55 if is_hw else 0.12) if hw_archival_prob is None else float(hw_archival_prob)
+    archival_p = (0.0 if is_hw else 0.12) if hw_archival_prob is None else float(hw_archival_prob)
     do_archival = (not did_rism_transfer) and (r.random() < archival_p)
     do_1bit = (not did_rism_transfer) and (not do_archival) and (r.random() < 0.15)
     pw_1bit_p = (0.08 if (not is_hw and not is_strip) else 0.0) if postwarp_1bit_prob is None else float(postwarp_1bit_prob)
@@ -5212,7 +5212,9 @@ class UniFullPageDataset(Dataset):
             bekern_version = str(entry[3]).strip().lower() if len(entry) > 3 else "v2a"
             if len(entry) > 4 and entry[4] is not None:
                 row_layer_mask = int(entry[4])
-        is_hw = domain in _ALL_HW_DOMAINS
+        is_hw = (domain in _ALL_HW_DOMAINS) or (
+            classify_fullpage_bucket(img_path, domain) in ("real_hw", "synth_hw")
+        )
 
         arr = _load_and_resize_fullpage_array(img_path, target_dim)
         if self.aug_curriculum_ramp and self._aug_step_frac_shared is not None:
@@ -6864,7 +6866,7 @@ def run_unsup_ema_round(
                 continue
 
             accepted += 1
-            strong_img = apply_online_augment(base_img, rng=r)
+            strong_img = apply_online_augment(base_img, rng=r, hw_archival_prob=0.0)
             strong_t = _pil_to_chw_tensor(strong_img).unsqueeze(0).to(device, non_blocking=True)
             tgt_in = pseudo_seq[:, :-1]
             tgt_out = pseudo_seq[:, 1:]
@@ -7225,6 +7227,10 @@ def run_train(args: argparse.Namespace, cfg: UniOMRConfig) -> Dict[str, Any]:
                 )
 
         canon_voices = bool(getattr(args, "canonicalize_voices", True))
+        aug_curr_ramp = bool(getattr(args, "aug_curriculum_ramp", False))
+        strip_train_ds: Optional[UniStripDataset] = None
+        hw_train_ds: Optional[UniStripDataset] = None
+        fp_train_ds: Optional[UniFullPageDataset] = None
         if st_tr or st_va:
             strip_train_ds = UniStripDataset(
                 st_tr,
@@ -7236,6 +7242,7 @@ def run_train(args: argparse.Namespace, cfg: UniOMRConfig) -> Dict[str, Any]:
                 kind="strip",
                 return_uint8=True,
                 canonicalize_voices=canon_voices,
+                aug_curriculum_ramp=aug_curr_ramp,
             )
             strip_val_ds = UniStripDataset(
                 st_va,
@@ -7287,6 +7294,7 @@ def run_train(args: argparse.Namespace, cfg: UniOMRConfig) -> Dict[str, Any]:
                 kind="hw_strip",
                 return_uint8=True,
                 canonicalize_voices=canon_voices,
+                aug_curriculum_ramp=aug_curr_ramp,
             )
             hw_strip_val_ds = UniStripDataset(
                 hw_va,
@@ -7332,7 +7340,6 @@ def run_train(args: argparse.Namespace, cfg: UniOMRConfig) -> Dict[str, Any]:
             fp_multi_scale = bool(getattr(args, "multi_scale", False))
             fp_stratified = bool(getattr(args, "stratified_fullpage", False))
             max_img_repeats = int(getattr(args, "max_image_repeats", 0))
-            aug_curr_ramp = bool(getattr(args, "aug_curriculum_ramp", False))
             fp_strat_sampler: Optional[StratifiedFullPageSampler] = (
                 StratifiedFullPageSampler(fp_tr, max_image_repeats=max_img_repeats)
                 if (fp_stratified and len(fp_tr) > 0)
@@ -7660,6 +7667,15 @@ def run_train(args: argparse.Namespace, cfg: UniOMRConfig) -> Dict[str, Any]:
 
     try:
         for step in range(1, steps + 1):
+            if aug_curr_ramp:
+                step_frac = float(step) / float(max(1, steps))
+                if fp_train_ds is not None:
+                    fp_train_ds.set_aug_curriculum_step(step_frac)
+                if strip_train_ds is not None:
+                    strip_train_ds.set_aug_curriculum_step(step_frac)
+                if hw_train_ds is not None:
+                    hw_train_ds.set_aug_curriculum_step(step_frac)
+
             if qat_ctrl is not None and (not qat_ctrl.enabled) and step >= qat_start_step:
                 qat_ctrl.enable()
                 print(

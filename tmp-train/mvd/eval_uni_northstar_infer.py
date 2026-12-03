@@ -263,7 +263,7 @@ def main() -> int:
     torch.backends.cudnn.enabled = False
     device = torch.device("cuda")
     model, cfg, meta = E.load_uni_checkpoint(args.ckpt, device)
-    is_bekern_full = bool(getattr(cfg, "bekern_full", False)) or int(cfg.vocab_size) == bekern_full.FULL_VOCAB_SIZE
+    is_bekern_full = bool(getattr(cfg, "bekern_full", False)) or bekern_full.is_bekern_full_vocab_size(int(cfg.vocab_size))
     print(
         f"[ns-infer] arch={meta['arch']} step={meta.get('step')} "
         f"vocab_size={int(cfg.vocab_size)} bekern_full={is_bekern_full} "
