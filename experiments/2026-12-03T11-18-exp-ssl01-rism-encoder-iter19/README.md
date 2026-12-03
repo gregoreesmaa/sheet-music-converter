@@ -1,7 +1,7 @@
 # EXP-SSL-01 — Supervised-Init RISM Real-HW Encoder SSL (`iter19_s2 2k` Warm-Start)
 
 **Experiment ID:** `2026-12-03T11-18-exp-ssl01-rism-encoder-iter19`  
-**Status:** `PLANNED` → `RUNNING` (Colab Slot 1 `exp-ssl01-slot1`)  
+**Status:** `COMPLETED (DISCARDED)` — see [OUTCOME.md](OUTCOME.md)  
 **Baseline SHA:** `b923581` (SSL code `7527b60`)  
 **Baseline Checkpoint:** `checkpoints/iter19_s2/milestones/step_002000_ema.pt` (`746`-vocab `bekern-full` `iter15_pro200m` + `PatchMerger1x2`: `suite31_hw` `PR 0.9795/0.9526`, `HW11_valid 0.4653/0.3999`, NorthStar v0.2 `NS = NS_nc = 51.98`, `HWM 34.01`, `CFR_HWM 30.0%`, `4/4` NC PASS).
 
