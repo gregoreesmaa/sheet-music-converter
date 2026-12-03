@@ -607,3 +607,108 @@ def test_r1_generate_neg_controls_delegates_to_v3_stratified_plan() -> None:
             assert r["width"] <= bfr.MAX_IMAGE_WIDTH
     finally:
         shutil.rmtree(d_tmp, ignore_errors=True)
+
+
+# ---------------------------------------------------------------------------
+# 13. R3 Fixes: MS4 Landscape `<page-layout>` Stripping & `sp@1024 >= 4.5` Gate
+# ---------------------------------------------------------------------------
+
+def test_r3_strip_page_layout_for_musescore() -> None:
+    raw = b"""<?xml version="1.0" encoding="UTF-8"?>
+    <score-partwise version="3.1">
+      <defaults>
+        <scaling><millimeters>7.0</millimeters><tenths>40</tenths></scaling>
+        <page-layout>
+          <page-height>1683</page-height>
+          <page-width>1190</page-width>
+          <page-margins type="both">
+            <left-margin>70</left-margin><right-margin>70</right-margin>
+          </page-margins>
+        </page-layout>
+        <word-font font-family="Edwin"/>
+      </defaults>
+      <part-list><score-part id="P1"><part-name>P1</part-name></score-part></part-list>
+      <part id="P1">
+        <measure number="1">
+          <print new-page="yes">
+            <page-layout>
+              <page-height>1683</page-height>
+              <page-width>1190</page-width>
+            </page-layout>
+            <system-layout><system-distance>100</system-distance></system-layout>
+          </print>
+          <attributes><divisions>1</divisions></attributes>
+          <note><pitch><step>C</step><octave>4</octave></pitch><duration>4</duration><type>whole</type></note>
+        </measure>
+      </part>
+    </score-partwise>"""
+
+    stripped = bfr.strip_page_layout_for_musescore(raw)
+    root = ET.fromstring(stripped)
+    assert root.find(".//page-layout") is None
+    # Sibling tags inside <defaults> and <print> must be preserved
+    assert root.find("./defaults/scaling") is not None
+    assert root.find("./defaults/word-font") is not None
+    assert root.find(".//print/system-layout") is not None
+    assert root.find(".//note/pitch/step").text == "C"
+
+    # No-op when <page-layout> is already absent
+    assert bfr.strip_page_layout_for_musescore(stripped) == stripped
+
+
+def test_r3_sp_at_1024_gate_and_spatium_clamp(tmp_path: pathlib.Path) -> None:
+    # 1. Every (page_size, layout_profile) in write_musescore_style_mss must guarantee sp@1024 >= 4.5
+    for pg_size, (w_mm, h_mm, _) in bfr.PAGE_SIZE_MM.items():
+        for lp in ("standard", "pocket", "large_print", "cutaway"):
+            style_p = tmp_path / f"st_{pg_size}_{lp}.mss"
+            sp_mm = bfr.write_musescore_style_mss(
+                style_p,
+                music_font="Leland",
+                text_font="Edwin",
+                page_size=pg_size,
+                margin_frac=0.08,
+                layout_profile=lp,
+                spacing_profile="normal",
+            )
+            sp_1024 = (sp_mm / max(w_mm, h_mm)) * 1024.0
+            assert sp_1024 >= bfr.MIN_STAFF_SPACE_1024_PX, (
+                f"{pg_size}/{lp} produced sp@1024={sp_1024:.2f} < {bfr.MIN_STAFF_SPACE_1024_PX}"
+            )
+
+    # 2. Schema gate rejects sp@1024 < 4.5 (e.g. sc_00021_p03: 7.99 * 1024 / 2046 = 4.00)
+    base_row = {
+        "image": "D:/tmp/rerender_full/p01.jpg",
+        "bekerns": ["D:/tmp/rerender_full/p01_s00.txt"],
+        "layer_mask": 15,
+        "domain": "printed",
+        "license": "CC0-1.0",
+        "source_id": "openscore_lieder",
+        "xml_ref": {
+            "sha256": "abc123",
+            "xml_entry": "sidecars/xml/abc123.musicxml.gz",
+            "page": [1, 2],
+            "measures": [[1, 4]],
+        },
+        "generator": "musescore4@4.x",
+        "capture": "clean",
+        "era": "20c_21c",
+        "style": "contemporary_band",
+        "purpose": "conductor_ensemble",
+        "tier": "T5_vocal_ensemble",
+        "orientation": "portrait",
+        "width": 1447,
+        "height": 2046,
+        "provenance": {"min_staff_space_px": 7.99},
+    }
+    assert bfr.compute_sp_at_1024(7.99, 1447, 2046) < bfr.MIN_STAFF_SPACE_1024_PX
+    err = bfr.validate_canonical_row_schema(base_row)
+    assert err is not None and "staff_space_1024_floor" in err
+
+    # Raw staff-space floor < 6.5 also rejected
+    raw_bad = dict(base_row, provenance={"min_staff_space_px": 6.2})
+    err_raw = bfr.validate_canonical_row_schema(raw_bad)
+    assert err_raw is not None and "staff_space_raw_floor" in err_raw
+
+    # Passing row (9.5 * 1024 / 2046 = 4.75 >= 4.5)
+    good_row = dict(base_row, provenance={"min_staff_space_px": 9.5})
+    assert bfr.validate_canonical_row_schema(good_row) is None

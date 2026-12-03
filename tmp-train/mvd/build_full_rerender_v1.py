@@ -198,7 +198,16 @@ GATE20_EXCLUSION = REPO_ROOT / "data-gen" / "score-corpus" / "gate20" / "exclusi
 
 MAX_DUAL_HEAD_TOKENS = 3950
 MIN_STAFF_SPACE_PX = 6.5
+MIN_STAFF_SPACE_1024_PX = 4.5
 MAX_IMAGE_WIDTH = 2480
+
+
+def compute_sp_at_1024(min_staff_space_px: float, width: int, height: int) -> float:
+    """Return effective staff-space height (px) when long side is resized to 1024 px."""
+    max_dim = max(int(width), int(height))
+    if max_dim <= 0:
+        return 0.0
+    return float(min_staff_space_px) * (1024.0 / float(max_dim))
 DEFAULT_HARM_TARGET_RATE = 0.08
 MAX_HARM_RATE_CAP = 0.095  # Strictly inside VARIANCE.md v3 §1.4 [0.06, 0.10] band
 DEFAULT_PHOTO_RATE = 0.65  # Inside VARIANCE.md v3 §4.2 [0.55, 0.68] band
@@ -1623,6 +1632,18 @@ def validate_canonical_row_schema(row: Dict[str, Any]) -> Optional[str]:
                 return f"xml_ref_missing:{k}"
     if "width" in row and row["width"] is not None and int(row["width"]) > MAX_IMAGE_WIDTH:
         return f"width_exceeds_max:{row['width']}>{MAX_IMAGE_WIDTH}"
+    sp_raw = row.get("min_staff_space_px")
+    if sp_raw is None and isinstance(row.get("provenance"), dict):
+        sp_raw = row["provenance"].get("min_staff_space_px")
+    if isinstance(sp_raw, (int, float)):
+        if float(sp_raw) < MIN_STAFF_SPACE_PX:
+            return f"staff_space_raw_floor:{sp_raw}<{MIN_STAFF_SPACE_PX}"
+        w_val = row.get("width")
+        h_val = row.get("height")
+        if isinstance(w_val, (int, float)) and isinstance(h_val, (int, float)) and max(w_val, h_val) > 0:
+            sp_1024 = compute_sp_at_1024(float(sp_raw), int(w_val), int(h_val))
+            if sp_1024 < MIN_STAFF_SPACE_1024_PX:
+                return f"staff_space_1024_floor:{sp_1024:.2f}<{MIN_STAFF_SPACE_1024_PX}"
     return None
 
 
@@ -2335,7 +2356,10 @@ def render_score_verovio(
         out_jpg = out_dir / f"{p_stem}.jpg"
         w_out, h_out, jpeg_q, sc_fac = save_clean_jpeg(rgb, out_jpg, rng)
         ss_px_final = round(ss_px * sc_fac, 2)
-        if ss_px_final < MIN_STAFF_SPACE_PX:
+        if (
+            ss_px_final < MIN_STAFF_SPACE_PX
+            or compute_sp_at_1024(ss_px_final, w_out, h_out) < MIN_STAFF_SPACE_1024_PX
+        ):
             out_jpg.unlink(missing_ok=True)
             continue
 
@@ -2378,6 +2402,27 @@ def render_score_verovio(
 # 9. Renderer 2: MuseScore 4 Batch `-j` (30%)
 # ---------------------------------------------------------------------------
 
+def strip_page_layout_for_musescore(xml_bytes: bytes) -> bytes:
+    """Strip `<page-layout>` inside `<defaults>` and `<print>` so MuseScore 4 honors `.mss` page dimensions."""
+    try:
+        root = ET.fromstring(xml_bytes)
+    except Exception:
+        return xml_bytes
+
+    removed = 0
+    for el in root.iter():
+        tag = el.tag.split("}")[-1]
+        if tag in ("defaults", "print"):
+            to_remove = [ch for ch in list(el) if ch.tag.split("}")[-1] == "page-layout"]
+            for ch in to_remove:
+                el.remove(ch)
+                removed += 1
+
+    if removed == 0:
+        return xml_bytes
+    return ET.tostring(root, encoding="utf-8", xml_declaration=True)
+
+
 def write_musescore_style_mss(
     style_path: pathlib.Path,
     music_font: str,
@@ -2391,6 +2436,7 @@ def write_musescore_style_mss(
 
     [P0] Preserves `<musicalTextFont>{music_font} Text</musicalTextFont>` and omits
     `figuredBassFontFace` so MuseScore retains `MScoreBC` for figured bass!
+    Clamps `spatium_mm` so `sp@1024 = (spatium_mm / max(w_mm, h_mm)) * 1024` stays safely >= 4.5.
     """
     w_mm, h_mm, sp_opt = PAGE_SIZE_MM[page_size]
     spatium_mm = sp_opt if sp_opt is not None else 1.74978
@@ -2398,6 +2444,11 @@ def write_musescore_style_mss(
         spatium_mm = round(spatium_mm * 0.80, 4)
     elif layout_profile == "large_print":
         spatium_mm = round(spatium_mm * 1.22, 4)
+
+    # Guarantee sp@1024 >= 4.5 (with 8% headroom for photo-degrade framing/rotation expansion)
+    min_spatium_mm = round((MIN_STAFF_SPACE_1024_PX / 1024.0) * max(w_mm, h_mm) * 1.08, 4)
+    if spatium_mm < min_spatium_mm:
+        spatium_mm = min_spatium_mm
 
     mf = max(0.03, min(0.18, float(margin_frac)))
     w_in = w_mm / 25.4
@@ -2535,13 +2586,19 @@ def render_batch_musescore(
         ms_entries: List[Dict[str, Any]] = []
         for j in g_jobs:
             stem = j["score_stem"]
+            src_xml_path = pathlib.Path(j["xml_path"])
+            ms_in_xml = batch_out / f"{stem}_ms_in.musicxml"
+            raw_in = j.get("xml_bytes")
+            if raw_in is None:
+                raw_in = src_xml_path.read_bytes()
+            ms_in_xml.write_bytes(strip_page_layout_for_musescore(raw_in))
             outs = [
                 str(batch_out / f"{stem}.png"),
                 str(batch_out / f"{stem}.musicxml"),
             ]
             if save_svg:
                 outs.append(str(batch_out / f"{stem}.svg"))
-            ms_entries.append({"in": str(j["xml_path"]), "out": outs})
+            ms_entries.append({"in": str(ms_in_xml), "out": outs})
 
         job_json = work_dir / f"ms_job_{g_idx:03d}.json"
         job_json.write_text(json.dumps(ms_entries, indent=2), encoding="utf-8")
@@ -2644,9 +2701,10 @@ def render_batch_musescore(
                 out_jpg = out_dir / f"{p_stem}.jpg"
                 w_out, h_out, jpeg_q, sc_fac = save_clean_jpeg(im, out_jpg, rng)
                 ss_px = round((spatium_mm / 25.4) * dpi * sc_fac, 2)
-                if ss_px < MIN_STAFF_SPACE_PX:
+                sp_1024 = compute_sp_at_1024(ss_px, w_out, h_out)
+                if ss_px < MIN_STAFF_SPACE_PX or sp_1024 < MIN_STAFF_SPACE_1024_PX:
                     out_jpg.unlink(missing_ok=True)
-                    errors.append(f"ms_staff_space:{p_stem}:{ss_px}")
+                    errors.append(f"ms_staff_space:{p_stem}:{ss_px}:sp1024={sp_1024:.2f}")
                     continue
 
                 svg_dst: Optional[pathlib.Path] = None
@@ -2797,9 +2855,10 @@ def render_batch_osmd(
         w_out, h_out, jpeg_q, sc_fac = save_clean_jpeg(im, out_jpg, j["_rng"])
         # VexFlow default staff space is 10 CSS px * zoom * deviceScaleFactor
         ss_px = round(10.0 * float(rec.get("zoom", 1.0)) * float(rec.get("deviceScaleFactor", 1.5)) * sc_fac, 2)
-        if ss_px < MIN_STAFF_SPACE_PX:
+        sp_1024 = compute_sp_at_1024(ss_px, w_out, h_out)
+        if ss_px < MIN_STAFF_SPACE_PX or sp_1024 < MIN_STAFF_SPACE_1024_PX:
             out_jpg.unlink(missing_ok=True)
-            errors.append(f"osmd_staff_space:{p_stem}:{ss_px}")
+            errors.append(f"osmd_staff_space:{p_stem}:{ss_px}:sp1024={sp_1024:.2f}")
             continue
 
         rendered_pages.append(
@@ -3443,8 +3502,25 @@ def finalize_rendered_page(
             deg_seed = None
 
     # [P0] Hard clamp width <= MAX_IMAGE_WIDTH on ALL rendered pages (clean & photo)
+    ss_px_eff = rp.get("min_staff_space_px")
     if w_out > MAX_IMAGE_WIDTH:
-        w_out, h_out, _ = clamp_image_file_max_width(final_img, max_width=MAX_IMAGE_WIDTH)
+        w_out, h_out, clamp_sf = clamp_image_file_max_width(final_img, max_width=MAX_IMAGE_WIDTH)
+        if isinstance(ss_px_eff, (int, float)):
+            ss_px_eff = round(float(ss_px_eff) * clamp_sf, 2)
+
+    # [P0] Enforce staff_space_raw >= 6.5 AND sp@1024 >= 4.5 AFTER photo-degrade / clamp
+    if isinstance(ss_px_eff, (int, float)):
+        if float(ss_px_eff) < MIN_STAFF_SPACE_PX:
+            final_img.unlink(missing_ok=True)
+            for bp in bk_paths:
+                bp.unlink(missing_ok=True)
+            return None, None, f"staff_space_raw_floor:{ss_px_eff}<{MIN_STAFF_SPACE_PX}"
+        sp_1024 = compute_sp_at_1024(float(ss_px_eff), w_out, h_out)
+        if sp_1024 < MIN_STAFF_SPACE_1024_PX:
+            final_img.unlink(missing_ok=True)
+            for bp in bk_paths:
+                bp.unlink(missing_ok=True)
+            return None, None, f"staff_space_1024_floor:{sp_1024:.2f}<{MIN_STAFF_SPACE_1024_PX}"
 
     is_rare = bool(xml_stats.get("is_rare") or meta53["layer3_counts"].get("fb", 0) > 0)
     sub_domain = "rare_printed" if is_rare else "multi_renderer_printed"
@@ -3514,7 +3590,7 @@ def finalize_rendered_page(
             "layout_profile": rp.get("layout_profile", "standard"),
             "spacing_profile": rp.get("spacing_profile", "normal"),
             "dpi": rp["dpi"],
-            "min_staff_space_px": rp["min_staff_space_px"],
+            "min_staff_space_px": ss_px_eff,
             "jpeg_quality": rp["jpeg_quality"],
             "degraded": degraded,
             "degrade_seed": deg_seed,
