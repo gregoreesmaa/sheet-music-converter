@@ -727,17 +727,20 @@ _CONTROL_TOKENS_IN_TEXT_RE = re.compile(
 
 def normalize_text_span(text: str) -> str:
     """Apply NFC Unicode normalization and canonical punctuation normalization."""
-    return unicodedata.normalize("NFC", text).translate(_TEXT_SPAN_PUNCT_TABLE)
+    return unicodedata.normalize(
+        "NFC",
+        unicodedata.normalize("NFC", text).translate(_TEXT_SPAN_PUNCT_TABLE),
+    )
 
 
 def sanitize_decoded_text_span(text: str) -> str:
-    """Strip hallucinated structural control tokens from a decoded UTF-8 text span."""
+    """Strip hallucinated structural control tokens and enforce NFC on a decoded UTF-8 text span."""
     cleaned = _CONTROL_TOKENS_IN_TEXT_RE.sub(" ", text)
-    return " ".join(cleaned.split())
+    return unicodedata.normalize("NFC", " ".join(cleaned.split()))
 
 
 def encode_text_span_utf8(text: str, add_bos_eos: bool = True) -> List[int]:
-    """Encode a Unicode string to UTF-8 byte IDs ``0..255`` (+ optional BOS/EOS)."""
+    """Encode a Unicode string to NFC-normalized UTF-8 byte IDs ``0..255`` (+ optional BOS/EOS)."""
     norm_text = normalize_text_span(text)
     raw = list(norm_text.encode("utf-8"))
     if add_bos_eos:
@@ -746,7 +749,7 @@ def encode_text_span_utf8(text: str, add_bos_eos: bool = True) -> List[int]:
 
 
 def decode_text_span_utf8(ids: Sequence[int], errors: str = "replace") -> str:
-    """Decode UTF-8 byte IDs (stopping at ``TEXT_EOS_ID``) back to Unicode text."""
+    """Decode UTF-8 byte IDs (stopping at ``TEXT_EOS_ID``) back to NFC-normalized Unicode text."""
     buf = bytearray()
     for raw_i in ids:
         i = int(raw_i)
@@ -756,7 +759,7 @@ def decode_text_span_utf8(ids: Sequence[int], errors: str = "replace") -> str:
             continue
         if 0 <= i <= 255:
             buf.append(i)
-    return bytes(buf).decode("utf-8", errors=errors)
+    return unicodedata.normalize("NFC", bytes(buf).decode("utf-8", errors=errors))
 
 
 # ---------------------------------------------------------------------------
@@ -818,7 +821,7 @@ def encode_bekern_full_sequence(
       ``<dir>``, ``<reh>``, ``<fb>`` ... ``</text_span>``) into UTF-8 byte ID lists
       via ``encode_text_span_utf8()``.
     """
-    norm = _SYS_LYR_ATTR_RE.sub(r"<sys_lyr> \1", text)
+    norm = _SYS_LYR_ATTR_RE.sub(r"<sys_lyr> \1", unicodedata.normalize("NFC", text))
     raw_toks = norm.split()
 
     music_ids: List[int] = [BOS_ID] if add_bos_eos else []
