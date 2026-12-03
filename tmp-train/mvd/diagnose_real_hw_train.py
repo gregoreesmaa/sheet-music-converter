@@ -394,7 +394,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--max-dim", type=int, default=1536)
     p.add_argument("--max-len", type=int, default=3584)
     p.add_argument("--bf16", action=argparse.BooleanOptionalAction, default=True)
-    p.add_argument("--no-cudnn", action=argparse.BooleanOptionalAction, default=True)
+    p.add_argument("--no-cudnn", action="store_true", default=True)
     p.add_argument("--use-grammar", action=argparse.BooleanOptionalAction, default=True)
     p.add_argument("--strict-grammar", action="store_true", default=False)
     p.add_argument("--use-mtp-spec", action=argparse.BooleanOptionalAction, default=True)
