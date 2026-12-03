@@ -646,14 +646,49 @@ def test_r3_strip_page_layout_for_musescore() -> None:
     stripped = bfr.strip_page_layout_for_musescore(raw)
     root = ET.fromstring(stripped)
     assert root.find(".//page-layout") is None
+    assert root.find("./defaults/scaling") is None
     # Sibling tags inside <defaults> and <print> must be preserved
-    assert root.find("./defaults/scaling") is not None
     assert root.find("./defaults/word-font") is not None
     assert root.find(".//print/system-layout") is not None
     assert root.find(".//note/pitch/step").text == "C"
 
-    # No-op when <page-layout> is already absent
+    # No-op when <page-layout> and <scaling> are already absent
     assert bfr.strip_page_layout_for_musescore(stripped) == stripped
+
+
+def test_r4_parse_spatium_mm_from_xml() -> None:
+    xml_with_scaling = ET.fromstring(
+        """<score-partwise version="3.1">
+          <defaults>
+            <scaling><millimeters>5.6</millimeters><tenths>40</tenths></scaling>
+          </defaults>
+        </score-partwise>"""
+    )
+    assert abs(bfr.parse_spatium_mm_from_xml(xml_with_scaling, 1.95) - 1.4) < 1e-6
+
+    # Namespaced MusicXML + non-40 tenths
+    xml_ns = ET.fromstring(
+        """<score-partwise xmlns="http://www.musicxml.org/ns/musicxml" version="3.1">
+          <defaults>
+            <scaling><millimeters>8.4</millimeters><tenths>42</tenths></scaling>
+          </defaults>
+        </score-partwise>"""
+    )
+    assert abs(bfr.parse_spatium_mm_from_xml(xml_ns, 1.75) - 2.0) < 1e-6
+
+    # Missing <scaling> falls back to .mss spatium_mm
+    xml_missing = ET.fromstring(
+        """<score-partwise version="3.1"><defaults><word-font font-family="Edwin"/></defaults></score-partwise>"""
+    )
+    assert bfr.parse_spatium_mm_from_xml(xml_missing, 1.88) == 1.88
+
+    # Invalid / zero tenths falls back safely
+    xml_bad = ET.fromstring(
+        """<score-partwise version="3.1">
+          <defaults><scaling><millimeters>7.0</millimeters><tenths>0</tenths></scaling></defaults>
+        </score-partwise>"""
+    )
+    assert bfr.parse_spatium_mm_from_xml(xml_bad, 1.88) == 1.88
 
 
 def test_r3_sp_at_1024_gate_and_spatium_clamp(tmp_path: pathlib.Path) -> None:

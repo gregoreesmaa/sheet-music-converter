@@ -2403,7 +2403,7 @@ def render_score_verovio(
 # ---------------------------------------------------------------------------
 
 def strip_page_layout_for_musescore(xml_bytes: bytes) -> bytes:
-    """Strip `<page-layout>` inside `<defaults>` and `<print>` so MuseScore 4 honors `.mss` page dimensions."""
+    """Strip `<page-layout>` (and `<scaling>` in `<defaults>`) so MuseScore 4 honors `.mss` page dimensions and `<Spatium>`."""
     try:
         root = ET.fromstring(xml_bytes)
     except Exception:
@@ -2412,15 +2412,48 @@ def strip_page_layout_for_musescore(xml_bytes: bytes) -> bytes:
     removed = 0
     for el in root.iter():
         tag = el.tag.split("}")[-1]
-        if tag in ("defaults", "print"):
+        if tag == "defaults":
+            to_remove = [ch for ch in list(el) if ch.tag.split("}")[-1] in ("page-layout", "scaling")]
+        elif tag == "print":
             to_remove = [ch for ch in list(el) if ch.tag.split("}")[-1] == "page-layout"]
-            for ch in to_remove:
-                el.remove(ch)
-                removed += 1
+        else:
+            continue
+        for ch in to_remove:
+            el.remove(ch)
+            removed += 1
 
     if removed == 0:
         return xml_bytes
     return ET.tostring(root, encoding="utf-8", xml_declaration=True)
+
+
+def parse_spatium_mm_from_xml(root: ET.Element, fallback_mm: float) -> float:
+    """Parse actual rendered spatium (mm per staff space) from `<defaults><scaling>` in MusicXML.
+
+    In MusicXML, 10 tenths = 1 staff space, so `spatium_mm = (millimeters / tenths) * 10.0`.
+    Falls back to `fallback_mm` only when `<defaults><scaling>` is absent or invalid.
+    """
+    for el in root:
+        if el.tag.split("}")[-1] == "defaults":
+            for ch in el:
+                if ch.tag.split("}")[-1] == "scaling":
+                    mm_val: Optional[float] = None
+                    tenths_val: Optional[float] = None
+                    for sc in ch:
+                        sc_tag = sc.tag.split("}")[-1]
+                        if sc_tag == "millimeters" and sc.text:
+                            try:
+                                mm_val = float(sc.text.strip())
+                            except ValueError:
+                                pass
+                        elif sc_tag == "tenths" and sc.text:
+                            try:
+                                tenths_val = float(sc.text.strip())
+                            except ValueError:
+                                pass
+                    if mm_val is not None and tenths_val is not None and mm_val > 0.0 and tenths_val > 0.0:
+                        return (mm_val / tenths_val) * 10.0
+    return fallback_mm
 
 
 def write_musescore_style_mss(
@@ -2692,6 +2725,7 @@ def render_batch_musescore(
             else:
                 chosen_pos = sorted(rng.sample(range(len(sorted_pg_nums)), max_pg))
 
+            actual_spatium_mm = parse_spatium_mm_from_xml(re_root, spatium_mm)
             for pos_i in chosen_pos:
                 pg_num = sorted_pg_nums[pos_i]
                 png_p = pngs[pos_i]
@@ -2700,7 +2734,7 @@ def render_batch_musescore(
                 p_stem = f"{stem}_p{pg_num:02d}"
                 out_jpg = out_dir / f"{p_stem}.jpg"
                 w_out, h_out, jpeg_q, sc_fac = save_clean_jpeg(im, out_jpg, rng)
-                ss_px = round((spatium_mm / 25.4) * dpi * sc_fac, 2)
+                ss_px = round((actual_spatium_mm / 25.4) * dpi * sc_fac, 2)
                 sp_1024 = compute_sp_at_1024(ss_px, w_out, h_out)
                 if ss_px < MIN_STAFF_SPACE_PX or sp_1024 < MIN_STAFF_SPACE_1024_PX:
                     out_jpg.unlink(missing_ok=True)
