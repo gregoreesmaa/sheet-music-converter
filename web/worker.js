@@ -1713,6 +1713,7 @@ export function compileBekernWithFallback(
     toMusicXml = null,
     validateSyntax = null,
     onWarn = null,
+    bekernFull = false,
   } = {},
 ) {
   const hasCustomSplit = typeof toMscz === 'function' || typeof toMusicXml === 'function';
@@ -1736,7 +1737,7 @@ export function compileBekernWithFallback(
         }
       : validateBekernSyntax;
 
-  const sanitized = sanitizeBekernForMscz(rawBekern);
+  const sanitized = sanitizeBekernForMscz(rawBekern, { bekernFull });
   try {
     const { msczBytes, musicXml } = compileBoth(sanitized, title);
     return { msczBytes, musicXml, bekern: sanitized, usedFallback: false, droppedMeasures: 0 };
@@ -2846,6 +2847,7 @@ function handleCompile(msg) {
   try {
     const { msczBytes, musicXml } = compileBekernWithFallback(bekern, title, {
       onWarn: (warnMsg) => sendWorkerLog('warn', warnMsg),
+      bekernFull: Boolean(msg.bekernFull ?? state.vocab?.bekernFull),
     });
     // Transfer the underlying ArrayBuffer zero-copy to the main thread
     const msczBuffer = msczBytes.buffer.slice(

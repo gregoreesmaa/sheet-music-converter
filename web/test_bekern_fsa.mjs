@@ -995,7 +995,24 @@ WebAssembly.instantiateStreaming = origInstantiateStreaming;
   // bekernFull bypass preserves tokens 265..746 without stripping
   const fullSrc = '<schema:full> <part> clef-G-2 key+0 time-4-4 quarter C 4 stem-up <sys_lyr> hello </text_span> bar';
   assert.equal(sanitizeBekernForMscz(fullSrc, { bekernFull: true }), fullSrc);
-  console.log('[PASS] (v2-comp + bekern-full) compositional sanitizer handlers + bekern_full bypass');
+
+  // compileBekernWithFallback forwards { bekernFull } to sanitizeBekernForMscz
+  let seenByCompiler = null;
+  const fullCompRes = compileBekernWithFallback(fullSrc, 'Bekern Full Test', {
+    bekernFull: true,
+    toMsczAndMusicXml: (txt, title) => {
+      seenByCompiler = txt;
+      return {
+        msczBytes: bekernToMscz(txt, title),
+        musicXml: bekernToMusicXml(txt, title),
+      };
+    },
+  });
+  assert.equal(seenByCompiler, fullSrc, 'compileBekernWithFallback({ bekernFull: true }) must preserve bekern-full tokens');
+  assert.equal(fullCompRes.bekern, fullSrc);
+  assertValidZip(fullCompRes.msczBytes, 'bekern-full compileBekernWithFallback');
+  assert.ok(fullCompRes.musicXml.includes('<score-partwise'));
+  console.log('[PASS] (v2-comp + bekern-full) compositional sanitizer handlers + bekern_full bypass + compileBekernWithFallback');
 }
 
 console.log('ALL TESTS PASSED');
