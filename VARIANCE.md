@@ -46,11 +46,13 @@
 
 ### 1.4 Layer-3 Text Tags, Multilingual UTF-8 & Negative Controls
 - **`[P0]` Printed `<harm>` hygiene:** `harmony_page_rate ∈ [0.06, 0.10]` across all 3 live renderers + 1-staff & PVG; `0%` `<harm>` regex leaks (`^[A-G][#b]?...`).
+- **`[P0]` Unicode NFC normalization:** `100%` of UTF-8 text spans across all `<schema:full>` Layer-3 tags (`<sys_lyr>`, `<harm>`, `<tempo>`, `<dir>`, `<reh>`, `<fb>`, `<part_name>`) MUST be Unicode NFC-normalized (`unicodedata.normalize("NFC", s)`) — prevents precomposed `é` (`U+00E9`) vs. decomposed `e + U+0301` from splitting byte-level token probability.
 - **`[P1]` All 6 Layer-3 tags (`<sys_lyr>`, `<harm>`, `<tempo>`, `<dir>`, `<reh>`, `<fb>`):**
   - `<harm>`: slash-bass (`G7/B`), altered tensions (`#9`/`b13`/`sus4`), `N.C.`, `>=15%` jazz shorthand (`Δ`/`ø`/`-7`), `>=8%` Continental `H`/`B` visual renders mapped to canonical targets.
   - `<fb>` (`>=4%` Baroque/continuo): multi-row stacks (`6/4`, `7/#5/3`), chromatic slashes/accidentals, extenders (`6___`).
   - `<tempo>`: graphic metronome & metric-modulation equations (`♩ = 120`, `♩. = 66`, `♩ = ♩.`, swing `♫ = ♩³♪`), 0 note hallucinations.
   - `<sys_lyr>` & `<reh>` (native 259-byte UTF-8): `>=25%` vocal/choral & `>=15%` `<tempo>`/`<dir>` with Latin-Extended/Nordic/Baltic/Slavic diacritics (`ä/ö/ü/õ/é/ñ/ł/ž/å/ø/æ`), `>=5%` bilingual stacked verses & 3–4+-verse melismatic stacks (`___`, hyphens, `‿`); `<reh>` `50%` letters / `35%` boxed bars / `15%` circled numerals. Include pure instrumental `layer_mask=15` true-negatives.
+  - **`[P1]` Non-Latin script quota:** `>=6%` of vocal/choral `<sys_lyr>` covering **Cyrillic** (Russian/Ukrainian/Bulgarian), **Greek**, **CJK** (Japanese/Chinese/Korean), and **RTL** (Hebrew/Arabic), plus European typographic ligatures/punctuation (`ß`, `œ`, `„…“`, `«…»`, `—`) across `<dir>`/`<tempo>`/`<sys_lyr>`.
 - **`[P0]` Negative Controls (`neg_control`):** **`2.0–3.5%`** (`<=4.0%` hard cap), `bekerns=[]`, `layer_mask=15`, `50/50` clean/photo, 0 pencil markup, `>=80%` of `(H,W)` buckets (`25–40%` landscape): `<=35%` blank staves (1–16 staves, hand-ruled, aged/skewed), `<=35%` prose/titles/covers/programs, `>=30%` **hard confounders** (lined/grid notebooks, chord-diagram/lyric-only sheets, tables/diagrams, unreadable glare/blur).
 
 ---
@@ -168,7 +170,7 @@
 
 | Axis | `[P0]` Hard Blocker (`--strict` Exit 2) | `[P1]` Tracked Quota (`--strict` Warn) |
 |---|---|---|
-| **1. Musical & L3** | `<harm>` rate & regex hygiene, `neg_control` band & empty `bekerns` (§1.4). | §1.1 volume tables, §1.2 notation breadth, §1.3 transposition/doubling, §1.4 L3/UTF-8/hard NC confounders. |
+| **1. Musical & L3** | `<harm>` rate & regex hygiene, Unicode NFC normalization on all `<schema:full>` text spans, `neg_control` band & empty `bekerns` (§1.4). | §1.1 volume tables, §1.2 notation breadth, §1.3 transposition/doubling, §1.4 L3/UTF-8, Non-Latin script quota (`>=6%` Cyrillic/Greek/CJK/RTL + typographic ligatures/punctuation), hard NC confounders. |
 | **2. Layout & Engravers** | `0` MuseScore/Verovio mislabeled in `pre_engraved`, valid dims (§2.1). | §2.1 `65/35` printed split, §2.2 geometry/continuation/tails/cutaway/heterogeneous-scale/TAB. |
 | **3. Era & HW** | Real-HW & synth-HW era floors/caps + `era=unknown <=5%` (§3.1). | §3.2 implements, substrates, allographs, morphology/scripts, edits (`[P2]` `<=3%`). |
 | **4. Resolution & Capture** | Raw/downscaled staff-space floor, `max_width`, `p_eff` (global & per-domain), `*_photo.jpg`, `0` double-deg, `0` false `_PRE_DEGRADED_RE` skips, `0` `do_archival` on real/aged HW (§4.1–4.2). | §4.1 DPI/`sp@1024`/JPEG tail, §4.3 15 capture artifact bands/caps, §4.4 curriculum ramp. |

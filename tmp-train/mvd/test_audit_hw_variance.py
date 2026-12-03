@@ -757,3 +757,78 @@ def test_pre_bekern_full_l3_poison_always_on_and_require_bekern_full_gate(tmp_pa
     assert "require_bekern_full_violation" in {b["code"] for b in rep_meta["p0_blockers"]}
     assert rep_meta["bekern_full_audit"]["non_full_music_count"] == 2
 
+
+def test_axis1_unicode_nfc_p0_and_nonlatin_script_p1(tmp_path: Path):
+    import unicodedata
+
+    # 1. NFD decomposed text inside <schema:full> text span MUST trigger [P0] unicode_non_nfc_text_span (Exit 2)
+    nfd_word = unicodedata.normalize("NFD", "Café")  # 'e' + U+0301
+    nfc_word = unicodedata.normalize("NFC", "Café")  # U+00E9
+    assert nfd_word != nfc_word
+
+    s0_nfd_file = tmp_path / "nfd_s00.txt"
+    s0_nfd_file.write_text(
+        f"<schema:full> clef-G-2 key+0 time-4-4 quarter C 4 bar <sys_lyr> v=1 @0 {nfd_word} </text_span>\n",
+        encoding="utf-8",
+    )
+    s1_nfd_inline = f"clef-G-2 quarter D 4 bar <dir> @0 {unicodedata.normalize('NFD', 'Träumerei')} </text_span>"
+
+    r_nfd_1 = _make_v3_row(1, bekerns=[str(s0_nfd_file)], bekern_version="full")
+    r_nfd_2 = _make_v3_row(
+        2,
+        bekerns=[
+            "<schema:full> clef-G-2 key+0 time-4-4 quarter C 4 bar",
+            s1_nfd_inline,
+        ],
+        bekern_version="full",
+    )
+    rep_nfd = ahv.audit_rows([r_nfd_1, r_nfd_2])
+    codes_nfd = {b["code"] for b in rep_nfd["p0_blockers"]}
+    assert "unicode_non_nfc_text_span" in codes_nfd
+    assert rep_nfd["unicode_nfc_audit"]["non_nfc_span_count"] == 2
+
+    mf_nfd = tmp_path / "nfd.jsonl"
+    mf_nfd.write_text(json.dumps(r_nfd_1) + "\n", encoding="utf-8")
+    assert ahv.main([str(mf_nfd), "--strict"]) == 2
+
+    # 2. NFC-normalized Latin + Cyrillic + Greek + CJK + RTL + European ligatures/punctuation PASSES P0
+    #    and satisfies [P1] nonlatin_script_coverage (>= 6% + all 4 scripts present)
+    rows_ok: List[Dict[str, Any]] = []
+    nonlatin_samples = [
+        "Вечерний звон — «тихо»",              # Cyrillic + em-dash + guillemets
+        "Άξιον εστίν „φως“",                    # Greek + German low-high quotes
+        "さくら 花が咲く 노래 春風",             # CJK (JP + KO + ZH)
+        "שלום עליכם مرحبا بالسلام",             # RTL (Hebrew + Arabic)
+    ]
+    for i in range(24):
+        if i < 4:
+            lyr = unicodedata.normalize("NFC", nonlatin_samples[i])
+        else:
+            lyr = unicodedata.normalize("NFC", f"{nfc_word} cœur süß — «voix»")
+        bk = [f"<schema:full> clef-G-2 key+0 time-4-4 quarter C 4 bar <sys_lyr> v=1 @0 {lyr} </text_span>"]
+        rows_ok.append(_make_v3_row(i, bekerns=bk, bekern_version="full"))
+
+    rep_ok = ahv.audit_rows(rows_ok, min_distribution_rows=20)
+    assert "unicode_non_nfc_text_span" not in {b["code"] for b in rep_ok["p0_blockers"]}
+    assert rep_ok["unicode_nfc_audit"]["non_nfc_span_count"] == 0
+    nl = rep_ok["nonlatin_script_coverage"]
+    assert nl["sys_lyr_pages"] == 24
+    assert nl["nonlatin_sys_lyr_pages"] == 4
+    assert nl["script_counts"] == {"cyrillic": 1, "greek": 1, "cjk": 1, "rtl": 1}
+    assert "nonlatin_script_coverage" not in {w["code"] for w in rep_ok["p1_warnings"]}
+
+    # 3. Missing scripts or < 6% non-Latin share emits [P1] nonlatin_script_coverage (WARN only, not P0)
+    rows_latin_only = [
+        _make_v3_row(
+            i,
+            bekerns=[f"<schema:full> clef-G-2 key+0 time-4-4 quarter C 4 bar <sys_lyr> v=1 @0 {nfc_word} </text_span>"],
+            bekern_version="full",
+        )
+        for i in range(25)
+    ]
+    rep_lo = ahv.audit_rows(rows_latin_only, min_distribution_rows=20)
+    assert "unicode_non_nfc_text_span" not in {b["code"] for b in rep_lo["p0_blockers"]}
+    assert "nonlatin_script_coverage" in {w["code"] for w in rep_lo["p1_warnings"]}
+    assert rep_lo["nonlatin_script_coverage"]["nonlatin_sys_lyr_pages"] == 0
+
+

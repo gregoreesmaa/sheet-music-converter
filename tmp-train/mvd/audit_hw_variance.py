@@ -22,6 +22,7 @@ import json
 import os
 import re
 import sys
+import unicodedata
 from collections import Counter, defaultdict
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Set, Tuple
@@ -53,6 +54,8 @@ NEG_CONTROL_MAX = 0.035
 NEG_CONTROL_HARD_CAP = 0.04
 HARM_RATE_MIN = 0.06
 HARM_RATE_MAX = 0.10
+NONLATIN_LYR_QUOTA_MIN = 0.06
+NONLATIN_SCRIPTS: Tuple[str, ...] = ("cyrillic", "greek", "cjk", "rtl")
 
 # Axis 2 layout & engraver targets
 LANDSCAPE_TARGET_MIN = 0.30
@@ -239,6 +242,24 @@ HARM_LEAKED_ENUM_RE = re.compile(
 )
 _HARM_TAG_SPAN_RE = re.compile(r"<harm>\s*(.*?)\s*(?:</harm>|</text_span>|<end_harm>|(?=<[a-z_]+>)|$)")
 _BEKERN_PATH_RE = re.compile(r"^[^\r\n]{1,512}\.(?:txt|bekern)$", re.IGNORECASE)
+
+# Layer-3 text span & Unicode NFC / Non-Latin script regexes (§1.4)
+_L3_TEXT_SPAN_RE = re.compile(
+    r"(<(?:sys_lyr|harm|tempo|dir|reh|fb|part_name)>)\s*(.*?)\s*(?:</text_span>|(?=<(?:sys_lyr|harm|tempo|dir|reh|fb|part_name)>)|$)",
+    re.S,
+)
+_SYS_LYR_SPAN_RE = re.compile(
+    r"<sys_lyr>\s*(.*?)\s*(?:</text_span>|(?=<(?:sys_lyr|harm|tempo|dir|reh|fb|part_name)>)|$)",
+    re.S,
+)
+_SCRIPT_CYRILLIC_RE = re.compile(r"[\u0400-\u052F\u2DE0-\u2DFF\uA640-\uA69F]")
+_SCRIPT_GREEK_RE = re.compile(r"[\u0370-\u03FF\u1F00-\u1FFF]")
+_SCRIPT_CJK_RE = re.compile(
+    r"[\u3040-\u30FF\u31F0-\u31FF\u3400-\u4DBF\u4E00-\u9FFF\uAC00-\uD7AF\u1100-\u11FF\u3130-\u318F\uFF66-\uFF9F]"
+)
+_SCRIPT_RTL_RE = re.compile(
+    r"[\u0590-\u05FF\u0600-\u06FF\u0750-\u077F\u08A0-\u08FF\uFB1D-\uFDFF\uFE70-\uFEFF]"
+)
 
 # Corpus-ratio P0 codes evaluated on COMBINED_ALL_MANIFESTS in multi-manifest --strict mode
 CORPUS_RATIO_P0_CODES = frozenset({
@@ -1042,6 +1063,42 @@ def extract_harm_spans(
     return spans
 
 
+def is_nfc_normalized(text: str) -> bool:
+    """Return True iff `text` is Unicode NFC-normalized (fast ASCII short-circuit)."""
+    if not text or text.isascii():
+        return True
+    return unicodedata.is_normalized("NFC", text)
+
+
+def find_non_nfc_text_spans(sys_txt: str) -> List[Tuple[str, str]]:
+    """Return list of `(tag, snippet)` for any Layer-3 text span in `sys_txt` that is not NFC."""
+    if not sys_txt or sys_txt.isascii():
+        return []
+    bad: List[Tuple[str, str]] = []
+    for m in _L3_TEXT_SPAN_RE.finditer(sys_txt):
+        tag = m.group(1)
+        span_body = m.group(2)
+        if not is_nfc_normalized(span_body):
+            bad.append((tag, span_body[:40]))
+    return bad
+
+
+def detect_nonlatin_scripts(text: str) -> Set[str]:
+    """Detect presence of Cyrillic, Greek, CJK, and RTL (Hebrew/Arabic) scripts in `text`."""
+    if not text or text.isascii():
+        return set()
+    found: Set[str] = set()
+    if _SCRIPT_CYRILLIC_RE.search(text):
+        found.add("cyrillic")
+    if _SCRIPT_GREEK_RE.search(text):
+        found.add("greek")
+    if _SCRIPT_CJK_RE.search(text):
+        found.add("cjk")
+    if _SCRIPT_RTL_RE.search(text):
+        found.add("rtl")
+    return found
+
+
 def _extract_death_year(row: Dict[str, Any]) -> Optional[int]:
     for k in ("composer_death_year", "author_death_year", "death_year"):
         v = row.get(k)
@@ -1578,6 +1635,11 @@ def audit_rows(
     neg_control_bad_mask_count = 0
     harm_leak_count = 0
     harm_leak_samples: List[str] = []
+    unicode_non_nfc_count = 0
+    unicode_non_nfc_samples: List[str] = []
+    sys_lyr_pages = 0
+    nonlatin_sys_lyr_pages = 0
+    nonlatin_script_counts: Counter = Counter()
     printed_bekern_pages = 0
     printed_harm_pages = 0
     l3_bad_mask_count = 0
@@ -1870,7 +1932,23 @@ def audit_rows(
                         l3_schema_full_leak_count += 1
             if resolved_sys:
                 bekern_pages_total += 1
+                is_schema_full_row = resolved_sys[0][0] == 0 and resolved_sys[0][1].startswith("<schema:full>")
+                if is_schema_full_row:
+                    for s_idx, sys_txt in resolved_sys:
+                        for tag, snip in find_non_nfc_text_spans(sys_txt):
+                            unicode_non_nfc_count += 1
+                            if len(unicode_non_nfc_samples) < 10:
+                                unicode_non_nfc_samples.append(f"row {idx} sys {s_idx}:{tag}:{snip!r}")
                 joined_bk = " ".join(txt for _, txt in resolved_sys)
+                if "<sys_lyr>" in joined_bk:
+                    sys_lyr_pages += 1
+                    row_scripts: Set[str] = set()
+                    for m_lyr in _SYS_LYR_SPAN_RE.finditer(joined_bk):
+                        row_scripts.update(detect_nonlatin_scripts(m_lyr.group(1)))
+                    if row_scripts:
+                        nonlatin_sys_lyr_pages += 1
+                        for sc in row_scripts:
+                            nonlatin_script_counts[sc] += 1
                 if len(joined_bk.split()) > MAX_TOKENS_PER_HEAD:
                     l3_tok_overflow_count += 1
                 # P1 notation tails
@@ -2077,6 +2155,13 @@ def audit_rows(
         add_p0(1, "neg_control_layer_mask", f"{neg_control_bad_mask_count} neg_control rows have `layer_mask != 15`.")
     if harm_leak_count > 0:
         add_p0(1, "harm_regex_leak", f"{harm_leak_count} `<harm>` spans failed §1.4 negative regexes.", harm_leak_samples)
+    if unicode_non_nfc_count > 0:
+        add_p0(
+            1,
+            "unicode_non_nfc_text_span",
+            f"{unicode_non_nfc_count} `<schema:full>` text spans are not Unicode NFC-normalized (§1.4).",
+            unicode_non_nfc_samples,
+        )
     if printed_bekern_pages >= min_distribution_rows:
         harm_rate = printed_harm_pages / printed_bekern_pages
         if harm_rate < HARM_RATE_MIN or harm_rate > HARM_RATE_MAX:
@@ -2346,6 +2431,32 @@ def audit_rows(
                 if sh < floor:
                     add_p1(1, f"notation_tail:{k}", f"Notation tail `{k}` is {sh*100:.1f}% (< {floor*100:.0f}% P1 target).")
 
+        # §1.4 Non-Latin script coverage in <sys_lyr> (>= 6% target + Cyrillic/Greek/CJK/RTL)
+        if sys_lyr_pages >= min_distribution_rows:
+            nl_share = nonlatin_sys_lyr_pages / sys_lyr_pages
+            missing_scripts = [sc for sc in NONLATIN_SCRIPTS if nonlatin_script_counts.get(sc, 0) == 0]
+            if nl_share < NONLATIN_LYR_QUOTA_MIN or missing_scripts:
+                msg = (
+                    f"Non-Latin `<sys_lyr>` share is {nl_share*100:.2f}% "
+                    f"(target >= {NONLATIN_LYR_QUOTA_MIN*100:.0f}%)"
+                )
+                if missing_scripts:
+                    msg += f"; missing scripts: {', '.join(missing_scripts)}."
+                else:
+                    msg += "."
+                add_p1(
+                    1,
+                    "nonlatin_script_coverage",
+                    msg,
+                    {
+                        "sys_lyr_pages": sys_lyr_pages,
+                        "nonlatin_sys_lyr_pages": nonlatin_sys_lyr_pages,
+                        "nonlatin_share": round(nl_share, 4),
+                        "script_counts": {sc: nonlatin_script_counts.get(sc, 0) for sc in NONLATIN_SCRIPTS},
+                        "missing_scripts": missing_scripts,
+                    },
+                )
+
         # §5.1 Stitched strip reuse cap
         if strip_overused:
             add_p1(5, "stitched_strip_reuse_cap", f"{len(strip_overused)} unique strips used in > {MAX_STITCHED_PAGES_PER_STRIP} stitched pages.")
@@ -2392,6 +2503,16 @@ def audit_rows(
             "printed_harm_rate": _pct(printed_harm_pages, printed_bekern_pages),
             "regex_leak_count": harm_leak_count,
             "leak_samples": harm_leak_samples,
+        },
+        "unicode_nfc_audit": {
+            "non_nfc_span_count": unicode_non_nfc_count,
+            "samples": unicode_non_nfc_samples,
+        },
+        "nonlatin_script_coverage": {
+            "sys_lyr_pages": sys_lyr_pages,
+            "nonlatin_sys_lyr_pages": nonlatin_sys_lyr_pages,
+            "nonlatin_share": _pct(nonlatin_sys_lyr_pages, sys_lyr_pages),
+            "script_counts": {sc: nonlatin_script_counts.get(sc, 0) for sc in NONLATIN_SCRIPTS},
         },
         "bekern_canon_audit": canon_audit,
         "pixel_hygiene_audit": pixel_audit,
