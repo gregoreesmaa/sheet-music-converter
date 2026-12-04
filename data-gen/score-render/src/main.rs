@@ -79,7 +79,7 @@ struct Config {
     /// Score-text fonts to render with (musescore backend only); empty = paired "<music> Text" or as-is.
     /// Combined with musescore_fonts as a full cross product.
     musescore_text_fonts: Vec<String>,
-    /// Paper sizes in European metric presets (`a4`, `a4_land`, `a5`, `a5_land`, `b4`, `folio`, or `WxH` in mm).
+    /// Paper sizes in European/US presets (`a3`, `a3_land`, `a4`, `a4_land`, `a5`, `a5_land`, `b4`, `folio`, `letter`, `letter_land`, `tabloid`, `tabloid_land`, `octavo`, or `WxH` in mm).
     musescore_page_sizes: Vec<String>,
     /// Disable `-j` job-file batching (one MuseScore launch per group).
     no_batch: bool,
@@ -584,12 +584,19 @@ struct PageSizeSpec {
 fn parse_page_size(spec: &str) -> Result<PageSizeSpec, String> {
     let key = spec.trim().to_ascii_lowercase();
     match key.as_str() {
+        "a3" => Ok(PageSizeSpec { name: "a3".into(), width_mm: 297.0, height_mm: 420.0, spatium_mm: None }),
+        "a3_land" | "a3-land" => Ok(PageSizeSpec { name: "a3_land".into(), width_mm: 420.0, height_mm: 297.0, spatium_mm: None }),
         "a4" => Ok(PageSizeSpec { name: "a4".into(), width_mm: 210.0, height_mm: 297.0, spatium_mm: None }),
         "a4_land" | "a4-land" => Ok(PageSizeSpec { name: "a4_land".into(), width_mm: 297.0, height_mm: 210.0, spatium_mm: None }),
         "a5" | "pocket" => Ok(PageSizeSpec { name: "a5".into(), width_mm: 148.0, height_mm: 210.0, spatium_mm: Some(1.45) }),
         "a5_land" | "a5-land" | "excerpt" => Ok(PageSizeSpec { name: "a5_land".into(), width_mm: 210.0, height_mm: 148.0, spatium_mm: None }),
         "b4" => Ok(PageSizeSpec { name: "b4".into(), width_mm: 250.0, height_mm: 353.0, spatium_mm: Some(1.55) }),
         "folio" => Ok(PageSizeSpec { name: "folio".into(), width_mm: 240.0, height_mm: 355.0, spatium_mm: Some(1.55) }),
+        "letter" | "us_letter" | "us-letter" => Ok(PageSizeSpec { name: "letter".into(), width_mm: 216.0, height_mm: 279.0, spatium_mm: None }),
+        "letter_land" | "letter-land" => Ok(PageSizeSpec { name: "letter_land".into(), width_mm: 279.0, height_mm: 216.0, spatium_mm: None }),
+        "tabloid" => Ok(PageSizeSpec { name: "tabloid".into(), width_mm: 279.0, height_mm: 432.0, spatium_mm: None }),
+        "tabloid_land" | "tabloid-land" | "ledger" => Ok(PageSizeSpec { name: "tabloid_land".into(), width_mm: 432.0, height_mm: 279.0, spatium_mm: None }),
+        "octavo" | "choral_octavo" | "choral-octavo" => Ok(PageSizeSpec { name: "octavo".into(), width_mm: 171.0, height_mm: 267.0, spatium_mm: None }),
         other => {
             let parts: Vec<&str> = other.split('x').collect();
             if parts.len() == 2 {
@@ -599,7 +606,7 @@ fn parse_page_size(spec: &str) -> Result<PageSizeSpec, String> {
                     return Ok(PageSizeSpec { name: format!("{}x{}mm", w.round() as u32, h.round() as u32), width_mm: w, height_mm: h, spatium_mm: None });
                 }
             }
-            Err(format!("unknown --musescore-page-sizes spec {spec:?} (use a4, a4_land, a5, a5_land, b4, folio, or WxH in mm)"))
+            Err(format!("unknown --musescore-page-sizes spec {spec:?} (use a3, a3_land, a4, a4_land, a5, a5_land, b4, folio, letter, letter_land, tabloid, tabloid_land, octavo, or WxH in mm)"))
         }
     }
 }
@@ -1811,6 +1818,33 @@ mod tests {
 
         let custom = parse_page_size("210x148").unwrap();
         assert_eq!(custom.name, "210x148mm");
+    }
+
+    #[test]
+    fn european_and_us_music_page_size_presets_parse_and_emit_mss() {
+        let cases = [
+            ("a3", "a3", 297.0, 420.0),
+            ("a3_land", "a3_land", 420.0, 297.0),
+            ("a3-land", "a3_land", 420.0, 297.0),
+            ("letter", "letter", 216.0, 279.0),
+            ("letter_land", "letter_land", 279.0, 216.0),
+            ("letter-land", "letter_land", 279.0, 216.0),
+            ("tabloid", "tabloid", 279.0, 432.0),
+            ("tabloid_land", "tabloid_land", 432.0, 279.0),
+            ("tabloid-land", "tabloid_land", 432.0, 279.0),
+            ("octavo", "octavo", 171.0, 267.0),
+        ];
+        for (raw, expected_name, w_mm, h_mm) in cases {
+            let spec = parse_page_size(raw).unwrap_or_else(|e| panic!("failed for {raw}: {e}"));
+            assert_eq!(spec.name, expected_name, "preset name for {raw}");
+            assert!((spec.width_mm - w_mm).abs() < 1e-9, "width_mm for {raw}");
+            assert!((spec.height_mm - h_mm).abs() < 1e-9, "height_mm for {raw}");
+            let mss = combo_style_mss_with_page(Some("Bravura"), None, Some(&spec));
+            let expected_w_in = format!("<pageWidth>{:.4}</pageWidth>", w_mm / 25.4);
+            let expected_h_in = format!("<pageHeight>{:.4}</pageHeight>", h_mm / 25.4);
+            assert!(mss.contains(&expected_w_in), "{raw}: missing {expected_w_in} in {mss}");
+            assert!(mss.contains(&expected_h_in), "{raw}: missing {expected_h_in} in {mss}");
+        }
     }
 
     #[test]

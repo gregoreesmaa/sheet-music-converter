@@ -924,6 +924,18 @@ def canonicalize_row(
         out_row["provenance"] = prov
     if raw.get("min_staff_space_px") is not None:
         out_row["min_staff_space_px"] = raw["min_staff_space_px"]
+    # Preserve VARIANCE.md v4 provenance & audit fields (fixes VarAudit-09 provenance-stripping bug)
+    hw_meta = raw.get("hw_meta") if raw.get("hw_meta") is not None else prov.get("hw_meta")
+    if hw_meta is not None:
+        out_row["hw_meta"] = hw_meta
+    if "has_chord_diagrams" in raw and raw["has_chord_diagrams"] is not None:
+        out_row["has_chord_diagrams"] = bool(raw["has_chord_diagrams"])
+    elif "has_chord_diagrams" in prov and prov["has_chord_diagrams"] is not None:
+        out_row["has_chord_diagrams"] = bool(prov["has_chord_diagrams"])
+    for meta_key in ("capture_profile", "binding_mode", "font"):
+        val = raw.get(meta_key) if raw.get(meta_key) is not None else prov.get(meta_key)
+        if val is not None and val != "":
+            out_row[meta_key] = val
     return out_row
 
 
@@ -1280,6 +1292,10 @@ def main() -> int:
     ap.add_argument("--summary-out", default=r"D:\tmp\uni_fullpage_iter20_summary.json")
     ap.add_argument("--work-dir", default=r"D:\tmp\iter20_prep")
     ap.add_argument("--extra-manifest", action="append", default=[], help="Extra manifest JSONL(s) (EXP-D8, Wave 5, 738 real-HW, etc.)")
+    ap.add_argument("--bigband-wave-jsonl", default=None, help="Optional VARIANCE.md v4 Big Band / Concert Band / Brass Band wave JSONL")
+    ap.add_argument("--pvg-wave-jsonl", default=None, help="Optional VARIANCE.md v4 PVG / Lead Sheet / chord-box wave JSONL")
+    ap.add_argument("--perc-tab-wave-jsonl", default=None, help="Optional VARIANCE.md v4 1-line percussion + Dual Standard/TAB wave JSONL")
+    ap.add_argument("--cutaway-parts-wave-jsonl", default=None, help="Optional VARIANCE.md v4 cutaway + 1-staff stand-parts wave JSONL")
     ap.add_argument("--no-defaults", action="store_true", help="Only load --extra-manifest paths")
     ap.add_argument("--v03-blocklist", default=str(DEFAULT_V03_BLOCKLIST))
     ap.add_argument("--bad-hw-blocklist", default=str(DEFAULT_BAD_HW_BLOCKLIST))
@@ -1316,6 +1332,14 @@ def main() -> int:
     for ep in args.extra_manifest:
         p = pathlib.Path(ep)
         sources.append((p.parent.name + "_" + p.stem, p))
+    for wave_tag, wave_path in (
+        ("v4_bigband_wave", args.bigband_wave_jsonl),
+        ("v4_pvg_wave", args.pvg_wave_jsonl),
+        ("v4_perc_tab_wave", args.perc_tab_wave_jsonl),
+        ("v4_cutaway_parts_wave", args.cutaway_parts_wave_jsonl),
+    ):
+        if wave_path:
+            sources.append((wave_tag, pathlib.Path(wave_path)))
 
     stats: collections.Counter = collections.Counter()
     canonical_rows: List[Dict[str, Any]] = []

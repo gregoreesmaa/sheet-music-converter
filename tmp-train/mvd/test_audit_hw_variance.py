@@ -940,4 +940,387 @@ def test_require_legal_chain_and_emit_legal_ledger(tmp_path: Path):
     assert ahv.main([str(mf_bad), "--strict", "--require-legal-chain"]) == 2
 
 
+# ---------------------------------------------------------------------------
+# VARIANCE.md v4 Joint-Coverage & Zero-Blind-Spot Tests
+# ---------------------------------------------------------------------------
+
+def test_v4_harm_rate_max_and_purpose_aliases():
+    assert ahv.HARM_RATE_MAX == 0.16
+
+    # 14% printed <harm> (7 / 50) MUST pass under HARM_RATE_MAX == 0.16
+    rows_14 = []
+    for i in range(50):
+        bk = ["<schema:full> <staff-def> clef-G-2 key-0 time-4/4 quarter C 4 bar"]
+        if i < 7:
+            bk = ["<schema:full> <staff-def> <harm> @0 Cmaj7 G7/B </harm> clef-G-2 quarter C 4 bar"]
+        rows_14.append(_make_v3_row(i, domain="printed", bekerns=bk))
+    rep_14 = ahv.audit_rows(rows_14)
+    assert "harm_page_rate" not in {b["code"] for b in rep_14["p0_blockers"]}
+
+    # 18% printed <harm> (9 / 50) MUST fail harm_page_rate (> 16%)
+    rows_18 = list(rows_14)
+    for i in (7, 8):
+        rows_18[i] = _make_v3_row(
+            i,
+            domain="printed",
+            bekerns=["<schema:full> <staff-def> <harm> @0 Am7 D7 </harm> clef-G-2 quarter C 4 bar"],
+        )
+    rep_18 = ahv.audit_rows(rows_18)
+    assert "harm_page_rate" in {b["code"] for b in rep_18["p0_blockers"]}
+
+    # Purpose alias normalization (VarAudit-07)
+    assert ahv.infer_purpose_bucket({"purpose": "performance_parts"}, "T1") == "performance_part"
+    assert ahv.infer_purpose_bucket({"purpose": "performance_part"}, "T1") == "performance_part"
+    assert ahv.infer_purpose_bucket({"purpose": "conductor_ensemble"}, "T5") == "conductor_full_score"
+    assert ahv.infer_purpose_bucket({"purpose": "conductor_full_score"}, "T5") == "conductor_full_score"
+
+
+def test_v4_structural_staves_cutaway_and_tier_nst_mismatch():
+    # Cutaway: sys0 has 5 staves, sys1 has 2 staves
+    sys0 = "<schema:full> " + " ".join("<staff-def> clef-G-2" for _ in range(5)) + " quarter C 4 bar"
+    sys1 = " ".join("<staff-def> clef-G-2" for _ in range(2)) + " quarter D 4 bar"
+    feat_cut = ahv.extract_bekern_structural_features([(0, sys0), (1, sys1)], f"{sys0} {sys1}")
+    assert feat_cut["n_sys"] == 2
+    assert feat_cut["max_staves"] == 5
+    assert feat_cut["min_staves"] == 2
+    assert feat_cut["is_cutaway"] is True
+    assert ahv.staves_to_band(feat_cut["max_staves"]) == "5-7"
+
+    # Non-cutaway: 2 systems each with 2 staves
+    feat_eq = ahv.extract_bekern_structural_features([(0, sys1), (1, sys1)], f"{sys1} {sys1}")
+    assert feat_eq["max_staves"] == 2
+    assert feat_eq["min_staves"] == 2
+    assert feat_eq["is_cutaway"] is False
+
+    # tier_nst_mismatch ([P1] warn): T1_solo declaring 2 staves in bekern
+    r_mismatch = _make_v3_row(1, tier="T1_solo", bekerns=[sys1])
+    # hw_sim percussion fallback ([P1] warn): percussion part using clef-G-2 without clef-p-2/lines-1..4
+    r_perc_fb = _make_v3_row(
+        2,
+        domain="hw_sim",
+        generator="hw-score-sim@1.0",
+        title="Snare Drum Percussion Etude",
+        tier="T1_solo",
+        bekerns=["<schema:full> <staff-def> clef-G-2 quarter C 4 bar"],
+    )
+    rep = ahv.audit_rows([r_mismatch, r_perc_fb])
+    p1_codes = {w["code"] for w in rep["p1_warnings"]}
+    assert "tier_nst_mismatch" in p1_codes
+    assert rep["joint_coverage_v4"]["tier_nst_mismatch"]["count"] == 1
+    assert "hw_sim_percussion_fallback" in p1_codes
+    assert rep["joint_coverage_v4"]["hw_sim_percussion_fallback"]["count"] == 1
+
+
+def test_v4_decoupled_cue_vs_grace_and_multirest_buckets():
+    r_grace = _make_v3_row(
+        1,
+        tier="T1_solo",
+        bekerns=["<schema:full> <staff-def> clef-G-2 grace eighth D 5 quarter C 5 bar"],
+    )
+    r_cue = _make_v3_row(
+        2,
+        tier="T1_solo",
+        bekerns=["<schema:full> <staff-def> clef-G-2 <multirest> 8 bar cue quarter E 5 bar"],
+    )
+    r_mr1 = _make_v3_row(
+        3,
+        tier="T1_solo",
+        bekerns=["<schema:full> <staff-def> clef-G-2 <multirest> 1 bar"],
+    )
+    r_mr_buckets = _make_v3_row(
+        4,
+        tier="T1_solo",
+        bekerns=[
+            "<schema:full> <staff-def> clef-G-2 <multirest> 2 bar <multirest> 6 bar "
+            "<multirest> 12 bar <multirest> 24 bar <multirest> 40 bar"
+        ],
+    )
+    rep = ahv.audit_rows([r_grace, r_cue, r_mr1, r_mr_buckets])
+    jc = rep["joint_coverage_v4"]
+    tails = rep["notation_tail_distribution"]
+
+    # Grace & cue cleanly decoupled
+    assert tails["grace"]["count"] == 1
+    assert tails["cue"]["count"] == 1
+    assert jc["primitives"]["cue"]["pages"] == 1
+
+    # Degenerate <multirest> 1 tracked separately from multirest_ge2
+    assert jc["primitives"]["multirest_ge2"]["pages"] == 2
+    assert jc["primitive_details"]["multirest_eq1_degenerate_pages"] == 1
+    assert jc["primitive_details"]["multirest_plus_cue_1staff_pages"] == 1
+    assert jc["surgical_triples"]["dense_1st_part_multirest_cue"]["pages"] == 1
+    buckets = jc["primitive_details"]["multirest_length_buckets"]
+    assert buckets == {"2-3": 1, "4-7": 1, "8-15": 2, "16-31": 1, "32+": 1}
+
+
+def test_v4_tab_empty_fret_guard_catches_broken_gt(tmp_path: Path):
+    r_broken_tab = _make_v3_row(
+        1,
+        tier="T1_solo",
+        bekerns=["<schema:full> <staff-def> clef-T-6 key-0 time-4/4 quarter C 4 bar"],
+    )
+    r_valid_tab = _make_v3_row(
+        2,
+        tier="T3_keyboard",
+        bekerns=[
+            "<schema:full> <staff-def> clef-G-2 <staff-def> clef-T-6 "
+            "quarter E 4 <staff> quarter fret-5 hopo bend bar"
+        ],
+    )
+
+    # Broken TAB alone: 100% empty-fret -> fails guard
+    mf_broken = tmp_path / "broken_tab.jsonl"
+    mf_broken.write_text(json.dumps(r_broken_tab) + "\n", encoding="utf-8")
+
+    # warn mode: Exit 0, P1 warn recorded
+    rep_warn = ahv.audit_rows([r_broken_tab], joint_coverage_mode="warn")
+    assert rep_warn["joint_coverage_v4"]["tab_empty_fret_guard"]["pass"] is False
+    assert rep_warn["joint_coverage_v4"]["tab_empty_fret_guard"]["tab_empty_fret_rate"] == 1.0
+    assert "joint_v4_tab_empty_fret_guard" in {w["code"] for w in rep_warn["p1_warnings"]}
+    assert ahv.main([str(mf_broken), "--joint-coverage-mode", "warn"]) == 0
+
+    # strict mode: Exit 2, P0 blocker recorded
+    rep_strict = ahv.audit_rows([r_broken_tab], joint_coverage_mode="strict")
+    assert rep_strict["joint_coverage_v4"]["p0_pass"] is False
+    assert "joint_v4_tab_empty_fret_guard" in {b["code"] for b in rep_strict["p0_blockers"]}
+    assert ahv.main([str(mf_broken), "--joint-coverage-mode", "strict"]) == 2
+
+    # Valid TAB: passes guard and records dual_std_tab, hopo, bend
+    rep_ok = ahv.audit_rows([r_valid_tab], joint_coverage_mode="strict")
+    jc_ok = rep_ok["joint_coverage_v4"]
+    assert jc_ok["tab_empty_fret_guard"]["pass"] is True
+    assert jc_ok["tab_empty_fret_guard"]["tab_empty_fret_pages"] == 0
+    assert jc_ok["primitive_details"]["dual_std_tab_pages"] == 1
+    assert jc_ok["primitive_details"]["hopo_pages"] == 1
+    assert jc_ok["primitive_details"]["bend_pages"] == 1
+
+
+def _make_v4_zero_blindspot_manifest() -> List[Dict[str, Any]]:
+    """Minimal manifest that populates all 14 primitives, 8 triples, and core 2D matrix cells."""
+    st1 = "<staff-def> clef-G-2"
+    st2 = "<staff-def> clef-G-2 <staff-def> clef-F-4"
+    st3 = "<staff-def> clef-G-2 <staff-def> clef-G-2 <staff-def> clef-F-4"
+    st4 = " ".join("<staff-def> clef-G-2" for _ in range(4))
+    st12 = " ".join("<staff-def> clef-G-2" for _ in range(12))
+
+    rows: List[Dict[str, Any]] = [
+        # 0: printed clean portrait 1-staff: multirest_ge2 + cue + mrep + nh_slash + dense_1st_part_multirest_cue
+        _make_v3_row(
+            0,
+            domain="printed",
+            capture="clean",
+            image="D:/tmp/v4/r0_clean.png",
+            orientation="portrait",
+            width=1200,
+            height=1800,
+            tier="T1_solo",
+            purpose="performance_parts",
+            capture_profile="flat_scan",
+            binding_mode="loose_leaf",
+            bekerns=[
+                f"<schema:full> {st1} <multirest> 8 bar cue quarter C 5 mrep-1 nh-slash bar"
+            ],
+        ),
+        # 1: printed photo landscape 1-staff: drumkit_perc + harmonics + breath + caesura
+        _make_v3_row(
+            1,
+            domain="printed",
+            capture="photo",
+            image="D:/tmp/v4/r1_photo.jpg",
+            orientation="landscape",
+            width=1800,
+            height=1200,
+            tier="T1_solo",
+            bekerns=[
+                "<schema:full> <staff-def> clef-p-2 lines-5 quarter C 4 harmonics breath caesura bar"
+            ],
+        ),
+        # 2: hw_sim clean portrait 2-staff: closed_satb_hymnal + pedaling + ottava_ext + Italian/Latin lyrics
+        _make_v3_row(
+            2,
+            domain="hw_sim",
+            generator="hw-score-sim@1.0",
+            capture="clean",
+            image="D:/tmp/v4/r2_clean.png",
+            orientation="portrait",
+            width=1200,
+            height=1800,
+            era="20c_21c",
+            tier="T3_keyboard",
+            style="folk_hymnal_liturgical",
+            hw_meta={
+                "subera": "late_20c",
+                "implement": "ballpoint_blue",
+                "substrate": "green_pad",
+                "binding": "spiral",
+                "is_tablet_stylus": False,
+                "has_rehearsal_marks": True,
+            },
+            bekerns=[
+                f"<schema:full> {st2} voice-2 pedal-sost-open ottava-8vb "
+                "<sys_lyr> Kyrie eleison, dolce amore </text_span> quarter C 4 <staff> quarter C 3 bar"
+            ],
+        ),
+        # 3: hw_sim photo landscape 2-staff: dual_std_tab + hopo + bend + tup_57911 + reh
+        _make_v3_row(
+            3,
+            domain="hw_sim",
+            generator="hw-score-sim@1.0",
+            capture="photo",
+            image="D:/tmp/v4/r3_photo.jpg",
+            orientation="landscape",
+            width=1800,
+            height=1200,
+            era="20c_21c",
+            tier="T3_keyboard",
+            bekerns=[
+                "<schema:full> <staff-def> clef-G-2 <staff-def> clef-T-6 <reh> A </text_span> "
+                "tup-open-5:4 quarter E 4 <staff> quarter fret-5 hopo bend bar"
+            ],
+        ),
+        # 4: real_hw_gold clean portrait 4-staff: Polish + Cyrillic lyrics
+        _make_v3_row(
+            4,
+            domain="real_hw_gold",
+            generator="gold_harvest@2.5",
+            capture="clean",
+            image="D:/tmp/v4/r4_clean.png",
+            orientation="portrait",
+            width=1200,
+            height=1800,
+            era="19c",
+            tier="T4_quartet_satb",
+            xml_ref=None,
+            bekerns=[
+                f"<schema:full> {st4} <sys_lyr> Pieśń łódź Привет </text_span> quarter C 4 bar"
+            ],
+        ),
+        # 5: real_hw_gold photo landscape 4-staff
+        _make_v3_row(
+            5,
+            domain="real_hw_gold",
+            generator="gold_harvest@2.5",
+            capture="photo",
+            image="D:/tmp/v4/r5_photo.jpg",
+            orientation="landscape",
+            width=1800,
+            height=1200,
+            era="20c_21c",
+            tier="T4_quartet_satb",
+            xml_ref=None,
+            hw_meta={
+                "subera": "early_21c",
+                "implement": "tablet_stylus",
+                "substrate": "dark_tablet",
+                "binding": "tablet",
+                "is_tablet_stylus": True,
+                "has_rehearsal_marks": False,
+            },
+            bekerns=[f"<schema:full> {st4} quarter D 4 bar"],
+        ),
+        # 6: printed clean landscape 12-staff cutaway: t6_landscape_band + cutaway_vocal_orch + orch_markings
+        _make_v3_row(
+            6,
+            domain="printed",
+            capture="clean",
+            image="D:/tmp/v4/r6_clean.png",
+            orientation="landscape",
+            width=1800,
+            height=1200,
+            tier="T5_vocal_ensemble",
+            purpose="conductor_ensemble",
+            style="band_orchestral",
+            bekerns=[
+                f"<schema:full> {st12} <dir> a2 div. </text_span> <inst-change> quarter C 4 bar",
+                f"{st4} quarter D 4 bar",
+            ],
+        ),
+        # 7: printed photo portrait 3-staff: pvg_chord_box (<harm> + <frame>)
+        _make_v3_row(
+            7,
+            domain="printed",
+            capture="photo",
+            image="D:/tmp/v4/r7_photo.jpg",
+            orientation="portrait",
+            width=1200,
+            height=1800,
+            tier="T5_vocal_ensemble",
+            purpose="vocal_pvg_choral",
+            bekerns=[
+                f"<schema:full> {st3} <harm> @0 Cmaj7 </harm> <frame> quarter C 4 bar"
+            ],
+        ),
+    ]
+    return rows
+
+
+def test_v4_joint_coverage_strict_cli_exit_2_on_blind_spot_and_exit_0_when_populated(tmp_path: Path):
+    rows_full = _make_v4_zero_blindspot_manifest()
+    mf_full = tmp_path / "v4_full.jsonl"
+    mf_full.write_text("\n".join(json.dumps(r) for r in rows_full) + "\n", encoding="utf-8")
+    out_json = tmp_path / "v4_full_report.json"
+
+    rc_ok = ahv.main([
+        str(mf_full),
+        "--joint-coverage-mode",
+        "strict",
+        "--min-joint-rows",
+        "5",
+        "--out",
+        str(out_json),
+    ])
+    assert rc_ok == 0
+
+    rep_data = json.loads(out_json.read_text(encoding="utf-8"))
+    sec = next(iter(rep_data["manifests"].values()))
+    jc = sec["joint_coverage_v4"]
+    assert jc["p0_pass"] is True
+    assert jc["zero_cell_blind_spot_count"] == 0
+    assert jc["hw_meta_coverage"]["rows_with_hw_meta"] == 2
+    assert jc["hw_meta_coverage"]["is_tablet_stylus_count"] == 1
+    assert jc["hw_meta_coverage"]["has_rehearsal_marks_count"] == 1
+    assert jc["capture_profile_distribution"]["flat_scan"] == 1
+    assert jc["binding_mode_distribution"]["loose_leaf"] == 1
+    assert jc["binding_mode_distribution"]["spiral"] == 1
+    assert jc["primitive_details"]["has_chord_diagrams_pages"] == 1
+    ml_hw_sim = jc["multilingual_sys_lyr_by_domain"]["hw_sim"]["tag_counts"]
+    assert ml_hw_sim.get("latin", 0) == 1
+    assert ml_hw_sim.get("italian", 0) == 1
+    ml_real_hw = jc["multilingual_sys_lyr_by_domain"]["real_hw"]["tag_counts"]
+    assert ml_real_hw.get("polish", 0) == 1
+    assert ml_real_hw.get("cyrillic", 0) == 1
+
+    # Remove `mrep-1` from row 0 -> creates a 0-cell blind spot on primitive `mrep`
+    rows_missing = _make_v4_zero_blindspot_manifest()
+    rows_missing[0]["bekerns"] = [rows_missing[0]["bekerns"][0].replace("mrep-1", "")]
+    mf_missing = tmp_path / "v4_missing.jsonl"
+    mf_missing.write_text("\n".join(json.dumps(r) for r in rows_missing) + "\n", encoding="utf-8")
+
+    # strict mode MUST fail Exit 2
+    rc_fail = ahv.main([
+        str(mf_missing),
+        "--joint-coverage-mode",
+        "strict",
+        "--min-joint-rows",
+        "5",
+    ])
+    assert rc_fail == 2
+
+    # warn mode MUST NOT fail Exit 2 (backward-compatible legacy behavior)
+    rc_warn = ahv.main([
+        str(mf_missing),
+        "--joint-coverage-mode",
+        "warn",
+        "--min-joint-rows",
+        "5",
+    ])
+    assert rc_warn == 0
+
+    # off mode disables joint_coverage_v4
+    rep_off = ahv.audit_rows(rows_missing, joint_coverage_mode="off", min_joint_rows=5)
+    assert rep_off["joint_coverage_v4"]["enabled"] is False
+    assert rep_off["joint_coverage_v4"]["p0_pass"] is True
+
+
+
 

@@ -54,9 +54,57 @@ NEG_CONTROL_MIN = 0.02
 NEG_CONTROL_MAX = 0.035
 NEG_CONTROL_HARD_CAP = 0.04
 HARM_RATE_MIN = 0.06
-HARM_RATE_MAX = 0.10
+HARM_RATE_MAX = 0.16
 NONLATIN_LYR_QUOTA_MIN = 0.06
 NONLATIN_SCRIPTS: Tuple[str, ...] = ("cyrillic", "greek", "cjk", "rtl")
+
+# VARIANCE.md v4 Joint-Coverage & Zero-Blind-Spot Constants
+TAB_EMPTY_FRET_MAX_RATE = 0.05
+DEFAULT_MIN_JOINT_ROWS = 10000
+STAFF_BANDS: Tuple[str, ...] = (
+    "0_nc",
+    "1",
+    "2",
+    "3",
+    "4",
+    "5-7",
+    "8-11",
+    "12-15",
+    "16-19",
+    "20-24",
+    "25+",
+)
+JOINT_MODALITIES: Tuple[str, ...] = ("printed", "hw_sim", "real_hw", "neg_control")
+JOINT_V4_PRIMITIVES: Tuple[str, ...] = (
+    "mrep",
+    "nh_slash",
+    "percussion",
+    "tab",
+    "multirest_ge2",
+    "cue",
+    "cutaway",
+    "pedaling",
+    "ottava_ext",
+    "tup_57911",
+    "harmonics",
+    "breath_caesura",
+    "reh",
+    "orch_markings",
+)
+JOINT_V4_TRIPLES: Tuple[str, ...] = (
+    "t6_landscape_band",
+    "pvg_chord_box",
+    "dual_std_tab",
+    "drumkit_perc",
+    "closed_satb_hymnal",
+    "cutaway_vocal_orch",
+    "dense_1st_part_multirest_cue",
+    "contemporary_hw_meta",
+)
+PURPOSE_ALIASES: Dict[str, str] = {
+    "performance_parts": "performance_part",
+    "conductor_ensemble": "conductor_full_score",
+}
 
 # Axis 2 layout & engraver targets
 LANDSCAPE_TARGET_MIN = 0.30
@@ -289,6 +337,46 @@ _SCRIPT_CJK_RE = re.compile(
 _SCRIPT_RTL_RE = re.compile(
     r"[\u0590-\u05FF\u0600-\u06FF\u0750-\u077F\u08A0-\u08FF\uFB1D-\uFDFF\uFE70-\uFEFF]"
 )
+
+# VARIANCE.md v4 Multilingual European <sys_lyr> regexes (Italian, Latin, Polish)
+_LYR_POLISH_RE = re.compile(r"[ąćęłńóśźżĄĆĘŁŃÓŚŹŻ]")
+_LYR_ITALIAN_RE = re.compile(
+    r"(?:[àèìòùÀÈÌÒÙ]|\b(?:amore|cuore|dolce|notte|cielo|sempre|senza|pietà|perché|così|donna|anima|gioia|cantare|stelle)\b)",
+    re.IGNORECASE,
+)
+_LYR_LATIN_RE = re.compile(
+    r"\b(?:kyrie|eleison|gloria|excelsis|credo|sanctus|benedictus|agnus|dei|requiem|aeternam|dona|nobis|pacem|alleluia|ave|maria|dominus|domine|christe|miserere|stabat|mater|laudate|magnificat)\b",
+    re.IGNORECASE,
+)
+
+# VARIANCE.md v4 Structural & 14 Mandatory Notation Primitive Regexes (single-pass, zero extra I/O)
+_V4_MREP_RE = re.compile(r"\bmrep-(?:1|2|4)\b")
+_V4_NH_SLASH_RE = re.compile(r"\bnh-slash\b")
+_V4_PERC_RE = re.compile(r"\b(?:clef-p-2|lines-[1234])\b")
+_V4_CLEF_G2_RE = re.compile(r"\bclef-G-2\b")
+_V4_PERC_HINT_RE = re.compile(r"\b(?:perc|percussion|drum|drums|drumkit|snare|timpani|cymbal|marimba|xylophone|battery)\b", re.IGNORECASE)
+_V4_CLEF_T_RE = re.compile(r"\bclef-T-\d+\b")
+_V4_FRET_RE = re.compile(r"\bfret-\d+\b")
+_V4_STD_CLEF_RE = re.compile(r"\bclef-[GFC](?:-\d+)?\b")
+_V4_NOTE_DUR_RE = re.compile(r"\b(?:breve|double-whole|whole|half|quarter|eighth|16th|32nd|64th)\b")
+_V4_HOPO_RE = re.compile(r"\bhopo\b")
+_V4_BEND_RE = re.compile(r"\bbend\b")
+_V4_MULTIREST_RE = re.compile(r"(?:<multirest>\s+(?:multirest-)?(\d+)|\bmultirest-(\d+)\b)")
+_V4_GRACE_RE = re.compile(r"\bgrace(?:-slash)?\b")
+_V4_CUE_RE = re.compile(r"\bcue\b")
+_V4_PEDAL_TOK_RE = re.compile(r"\b(?:pedal-sost-open|pedal-uc-open)\b")
+_V4_DIR_SPAN_RE = re.compile(
+    r"<dir>\s*(.*?)\s*(?:</text_span>|(?=<(?:sys_lyr|harm|tempo|dir|reh|fb|part_name)>)|$)",
+    re.S,
+)
+_V4_PEDAL_DIR_RE = re.compile(r"(?:\bped\.?(?:\s|$)|una\s+corda|tre\s+corde)", re.IGNORECASE)
+_V4_OTTAVA_EXT_RE = re.compile(r"\b(?:ottava-8vb|15ma-open|15mb-open)\b")
+_V4_TUP_57911_RE = re.compile(r"\btup-open-(?:5|7|9|11):|\btup-open\s+(?:5|7|9|11)\s*:")
+_V4_HARMONICS_RE = re.compile(r"\b(?:harmonics|nh-diamond)\b")
+_V4_BREATH_RE = re.compile(r"\bbreath\b")
+_V4_CAESURA_RE = re.compile(r"\bcaesura\b")
+_V4_ORCH_DIR_RE = re.compile(r"\b(?:a2|a\s*2|div\.?|unis\.?)\b", re.IGNORECASE)
+_V4_FRAME_RE = re.compile(r"<frame>")
 
 # Corpus-ratio P0 codes evaluated on COMBINED_ALL_MANIFESTS in multi-manifest --strict mode
 CORPUS_RATIO_P0_CODES = frozenset({
@@ -1126,11 +1214,17 @@ def infer_style_bucket(row: Dict[str, Any], era: str) -> str:
     return "unknown"
 
 
+def normalize_purpose(val: str) -> str:
+    """Normalize known purpose aliases (VarAudit-07)."""
+    s = (val or "").strip().lower()
+    return PURPOSE_ALIASES.get(s, s)
+
+
 def infer_purpose_bucket(row: Dict[str, Any], tier: str) -> str:
     for k in ("purpose_bucket", "purpose"):
         v = row.get(k)
         if isinstance(v, str) and v.strip():
-            return v.strip().lower()
+            return normalize_purpose(v)
 
     blob = " ".join(
         str(row.get(k, "") or "")
@@ -1279,6 +1373,189 @@ def detect_nonlatin_scripts(text: str) -> Set[str]:
     if _SCRIPT_RTL_RE.search(text):
         found.add("rtl")
     return found
+
+
+def detect_multilingual_lyr_tags(text: str) -> Set[str]:
+    """Detect non-Latin scripts + European vocal languages (Italian, Latin, Polish, Cyrillic, etc.) in `<sys_lyr>`."""
+    if not text:
+        return set()
+    found: Set[str] = set(detect_nonlatin_scripts(text))
+    if _LYR_POLISH_RE.search(text):
+        found.add("polish")
+    if _LYR_ITALIAN_RE.search(text):
+        found.add("italian")
+    if _LYR_LATIN_RE.search(text):
+        found.add("latin")
+    return found
+
+
+def staves_to_band(max_staves: Optional[int], is_nc: bool = False) -> str:
+    """Map exact max_staves to canonical VARIANCE.md v4 staff_band."""
+    if is_nc or max_staves == 0:
+        return "0_nc"
+    if max_staves is None or max_staves < 0:
+        return "unknown"
+    if max_staves == 1:
+        return "1"
+    if max_staves == 2:
+        return "2"
+    if max_staves == 3:
+        return "3"
+    if max_staves == 4:
+        return "4"
+    if max_staves <= 7:
+        return "5-7"
+    if max_staves <= 11:
+        return "8-11"
+    if max_staves <= 15:
+        return "12-15"
+    if max_staves <= 19:
+        return "16-19"
+    if max_staves <= 24:
+        return "20-24"
+    return "25+"
+
+
+def domain_to_modality(domain: str) -> str:
+    """Map canonical domain to coarse v4 joint-matrix modality."""
+    if domain in PRINTED_DOMAINS:
+        return "printed"
+    if domain in SYNTH_HW_DOMAINS:
+        return "hw_sim"
+    if domain in REAL_HW_DOMAINS:
+        return "real_hw"
+    return "neg_control"
+
+
+def _multirest_bucket(n: int) -> str:
+    if n <= 3:
+        return "2-3"
+    if n <= 7:
+        return "4-7"
+    if n <= 15:
+        return "8-15"
+    if n <= 31:
+        return "16-31"
+    return "32+"
+
+
+def extract_bekern_structural_features(
+    resolved_sys: Sequence[Tuple[int, str]],
+    joined_bk: str,
+) -> Dict[str, Any]:
+    """Single-pass structural & 14-primitive extraction from already-resolved bekern systems."""
+    n_sys = len(resolved_sys)
+    sys_staves: List[int] = []
+    for _, sys_txt in resolved_sys:
+        n_sd = sys_txt.count("<staff-def>")
+        if n_sd > 0:
+            sys_staves.append(n_sd)
+        else:
+            # Fallback for legacy rows without <staff-def>
+            n_st = sys_txt.count("<staff>")
+            if n_st > 0:
+                sys_staves.append(n_st + 1)
+            else:
+                sys_staves.append(1)
+
+    max_staves: Optional[int] = max(sys_staves) if sys_staves else None
+    min_staves: Optional[int] = min(sys_staves) if sys_staves else None
+    is_cutaway = bool(
+        n_sys >= 2
+        and max_staves is not None
+        and min_staves is not None
+        and min_staves < max_staves
+    )
+
+    has_mrep = bool(_V4_MREP_RE.search(joined_bk))
+    has_nh_slash = bool(_V4_NH_SLASH_RE.search(joined_bk))
+    has_percussion = bool(_V4_PERC_RE.search(joined_bk))
+    has_clef_g2 = bool(_V4_CLEF_G2_RE.search(joined_bk))
+
+    has_clef_t = bool(_V4_CLEF_T_RE.search(joined_bk))
+    has_fret = bool(_V4_FRET_RE.search(joined_bk))
+    has_std_clef = bool(_V4_STD_CLEF_RE.search(joined_bk))
+    has_notes = bool(_V4_NOTE_DUR_RE.search(joined_bk))
+    has_tab = has_clef_t or has_fret
+    dual_std_tab = has_std_clef and has_clef_t
+    tab_empty_fret = has_clef_t and has_notes and (not has_fret)
+    has_hopo = bool(_V4_HOPO_RE.search(joined_bk))
+    has_bend = bool(_V4_BEND_RE.search(joined_bk))
+
+    has_multirest_ge2 = False
+    has_multirest_eq1 = False
+    multirest_buckets: Set[str] = set()
+    if "multirest" in joined_bk:
+        for m_mr in _V4_MULTIREST_RE.finditer(joined_bk):
+            raw_n = m_mr.group(1) or m_mr.group(2)
+            if raw_n:
+                n_mr = int(raw_n)
+                if n_mr == 1:
+                    has_multirest_eq1 = True
+                elif n_mr >= 2:
+                    has_multirest_ge2 = True
+                    multirest_buckets.add(_multirest_bucket(n_mr))
+
+    has_grace = bool(_V4_GRACE_RE.search(joined_bk))
+    has_cue = bool(_V4_CUE_RE.search(joined_bk))
+    multirest_plus_cue = bool(max_staves == 1 and has_multirest_ge2 and has_cue)
+
+    has_pedaling = bool(_V4_PEDAL_TOK_RE.search(joined_bk))
+    has_orch_dir = False
+    if "<dir>" in joined_bk:
+        for m_dir in _V4_DIR_SPAN_RE.finditer(joined_bk):
+            dir_body = m_dir.group(1)
+            if not has_pedaling and _V4_PEDAL_DIR_RE.search(dir_body):
+                has_pedaling = True
+            if not has_orch_dir and _V4_ORCH_DIR_RE.search(dir_body):
+                has_orch_dir = True
+
+    has_ottava_ext = bool(_V4_OTTAVA_EXT_RE.search(joined_bk))
+    has_tup_57911 = bool(_V4_TUP_57911_RE.search(joined_bk))
+    has_harmonics = bool(_V4_HARMONICS_RE.search(joined_bk))
+    has_breath = bool(_V4_BREATH_RE.search(joined_bk))
+    has_caesura = bool(_V4_CAESURA_RE.search(joined_bk))
+    has_breath_caesura = has_breath or has_caesura
+    has_reh = "<reh>" in joined_bk
+    has_inst_change = "<inst-change>" in joined_bk
+    has_orch_markings = has_orch_dir or has_inst_change
+    has_frame = bool(_V4_FRAME_RE.search(joined_bk))
+
+    return {
+        "n_sys": n_sys,
+        "max_staves": max_staves,
+        "min_staves": min_staves,
+        "is_cutaway": is_cutaway,
+        "has_mrep": has_mrep,
+        "has_nh_slash": has_nh_slash,
+        "has_percussion": has_percussion,
+        "has_clef_g2": has_clef_g2,
+        "has_clef_t": has_clef_t,
+        "has_fret": has_fret,
+        "has_tab": has_tab,
+        "dual_std_tab": dual_std_tab,
+        "tab_empty_fret": tab_empty_fret,
+        "has_hopo": has_hopo,
+        "has_bend": has_bend,
+        "has_multirest_ge2": has_multirest_ge2,
+        "has_multirest_eq1": has_multirest_eq1,
+        "multirest_buckets": multirest_buckets,
+        "has_grace": has_grace,
+        "has_cue": has_cue,
+        "multirest_plus_cue": multirest_plus_cue,
+        "has_pedaling": has_pedaling,
+        "has_ottava_ext": has_ottava_ext,
+        "has_tup_57911": has_tup_57911,
+        "has_harmonics": has_harmonics,
+        "has_breath": has_breath,
+        "has_caesura": has_caesura,
+        "has_breath_caesura": has_breath_caesura,
+        "has_reh": has_reh,
+        "has_orch_dir": has_orch_dir,
+        "has_inst_change": has_inst_change,
+        "has_orch_markings": has_orch_markings,
+        "has_frame": has_frame,
+    }
 
 
 def _extract_death_year(row: Dict[str, Any]) -> Optional[int]:
@@ -1849,6 +2126,8 @@ def audit_rows(
     require_v3_schema: bool = False,
     require_bekern_full: bool = False,
     require_legal_chain: bool = False,
+    joint_coverage_mode: str = "warn",
+    min_joint_rows: int = DEFAULT_MIN_JOINT_ROWS,
     check_pixels: bool = True,
     pixel_sample_n: int = 200,
     canon_sample_n: int = 500,
@@ -1856,12 +2135,15 @@ def audit_rows(
     vault60_blocklist: Optional[Dict[str, Any]] = None,
     variance_stats: Optional[Dict[str, float]] = None,
 ) -> Dict[str, Any]:
-    """Audit an iterable of manifest row dicts against VARIANCE.md v3 (Axes 1-6)."""
+    """Audit an iterable of manifest row dicts against VARIANCE.md v3/v4 (Axes 1-6 + Joint Coverage)."""
     row_list = list(rows)
     total = len(row_list)
     bl_re = eval_blocklist_re or _DEFAULT_EVAL_BLOCKLIST_RE
     v60_bl = vault60_blocklist if vault60_blocklist is not None else _DEFAULT_VAULT60_BLOCKLIST
     bekern_cache: Dict[str, Optional[str]] = {}
+    jc_mode = str(joint_coverage_mode or "warn").strip().lower()
+    if jc_mode not in ("off", "warn", "strict"):
+        jc_mode = "warn"
 
     composer_counts: Counter = Counter()
     work_counts: Counter = Counter()
@@ -1879,6 +2161,33 @@ def audit_rows(
     dpi_bucket_counts: Counter = Counter()
     notation_tail_counts: Counter = Counter()
     provenance_present: Counter = Counter()
+
+    # VARIANCE.md v4 Joint-Coverage & Structural trackers
+    staff_band_counts: Counter = Counter()
+    tier_nst_mismatch_count = 0
+    tier_nst_mismatch_samples: List[str] = []
+    hw_sim_percussion_fallback_count = 0
+    hw_sim_percussion_fallback_samples: List[str] = []
+    v4_primitive_counts: Counter = Counter()
+    multirest_bucket_counts: Counter = Counter()
+    matrix_staff_x_ori: Dict[str, Counter] = defaultdict(Counter)
+    matrix_staff_x_mod: Dict[str, Counter] = defaultdict(Counter)
+    matrix_mod_x_cap: Dict[str, Counter] = defaultdict(Counter)
+    v4_triple_counts: Counter = Counter()
+    hw_meta_rows = 0
+    hw_meta_subera: Counter = Counter()
+    hw_meta_implement: Counter = Counter()
+    hw_meta_substrate: Counter = Counter()
+    hw_meta_binding: Counter = Counter()
+    hw_meta_tablet_stylus = 0
+    hw_meta_rehearsal_marks = 0
+    capture_profile_counts: Counter = Counter()
+    binding_mode_counts: Counter = Counter()
+    multiling_lyr_by_domain: Dict[str, Dict[str, Any]] = {
+        "printed": {"sys_lyr_pages": 0, "nonlatin_pages": 0, "tags": Counter()},
+        "hw_sim": {"sys_lyr_pages": 0, "nonlatin_pages": 0, "tags": Counter()},
+        "real_hw": {"sys_lyr_pages": 0, "nonlatin_pages": 0, "tags": Counter()},
+    }
 
     # Per-row P0 violation trackers
     license_ok = 0
@@ -2211,6 +2520,11 @@ def audit_rows(
                     if len(non_bekern_full_samples) < 10:
                         non_bekern_full_samples.append(f"row {idx}:{','.join(nf_reasons)}")
 
+        row_feat: Optional[Dict[str, Any]] = None
+        row_has_sys_lyr = False
+        row_has_multi_voice = False
+        modality = domain_to_modality(domain)
+
         if isinstance(bekerns, list) and bekerns:
             resolved_sys: List[Tuple[int, str]] = []
             for s_idx, sys_entry in enumerate(bekerns):
@@ -2230,22 +2544,42 @@ def audit_rows(
                                 unicode_non_nfc_samples.append(f"row {idx} sys {s_idx}:{tag}:{snip!r}")
                 joined_bk = " ".join(txt for _, txt in resolved_sys)
                 if "<sys_lyr>" in joined_bk:
+                    row_has_sys_lyr = True
                     sys_lyr_pages += 1
                     row_scripts: Set[str] = set()
+                    row_ml_tags: Set[str] = set()
                     for m_lyr in _SYS_LYR_SPAN_RE.finditer(joined_bk):
-                        row_scripts.update(detect_nonlatin_scripts(m_lyr.group(1)))
+                        lyr_body = m_lyr.group(1)
+                        row_scripts.update(detect_nonlatin_scripts(lyr_body))
+                        row_ml_tags.update(detect_multilingual_lyr_tags(lyr_body))
                     if row_scripts:
                         nonlatin_sys_lyr_pages += 1
                         for sc in row_scripts:
                             nonlatin_script_counts[sc] += 1
+                    if modality in multiling_lyr_by_domain:
+                        dom_ml = multiling_lyr_by_domain[modality]
+                        dom_ml["sys_lyr_pages"] += 1
+                        if row_scripts:
+                            dom_ml["nonlatin_pages"] += 1
+                        for tg in row_ml_tags:
+                            dom_ml["tags"][tg] += 1
                 if len(joined_bk.split()) > MAX_TOKENS_PER_HEAD:
                     l3_tok_overflow_count += 1
-                # P1 notation tails
+
+                # Single-pass v4 structural & 14-primitive extraction (zero extra disk I/O)
+                row_feat = extract_bekern_structural_features(resolved_sys, joined_bk)
+
+                # P1 notation tails (decoupling `cue` from `grace`, keeping `grace_cue` for legacy compat)
                 if "voice-2" in joined_bk:
+                    row_has_multi_voice = True
                     notation_tail_counts["multi_voice"] += 1
                 if "xstaff-" in joined_bk:
                     notation_tail_counts["xstaff"] += 1
-                if "grace" in joined_bk or "cue" in joined_bk:
+                if row_feat["has_grace"]:
+                    notation_tail_counts["grace"] += 1
+                if row_feat["has_cue"]:
+                    notation_tail_counts["cue"] += 1
+                if row_feat["has_grace"] or row_feat["has_cue"]:
                     notation_tail_counts["grace_cue"] += 1
                 if "tup-open" in joined_bk:
                     notation_tail_counts["tuplet"] += 1
@@ -2253,12 +2587,172 @@ def audit_rows(
                     notation_tail_counts["tremolo"] += 1
                 if "bar-repeat" in joined_bk or "volta-" in joined_bk:
                     notation_tail_counts["repeat"] += 1
-                if "mrep-" in joined_bk:
+                if row_feat["has_mrep"]:
                     notation_tail_counts["mrep"] += 1
-                if "clef-p-2" in joined_bk or "nh-x" in joined_bk:
+                if row_feat["has_percussion"] or "nh-x" in joined_bk:
                     notation_tail_counts["percussion"] += 1
-                if "nh-slash" in joined_bk:
+                if row_feat["has_nh_slash"]:
                     notation_tail_counts["slash"] += 1
+
+        # VARIANCE.md v4 Joint-Coverage bookkeeping (runs on all rows when jc_mode != 'off')
+        if jc_mode != "off":
+            row_max_staves: Optional[int] = None
+            if domain == "neg_control":
+                row_max_staves = 0
+            elif row_feat is not None and row_feat["max_staves"] is not None:
+                row_max_staves = row_feat["max_staves"]
+            else:
+                for sk in ("work_n_staves", "n_staves", "n_staves_est", "ms_n_staves"):
+                    sv = row.get(sk)
+                    if isinstance(sv, (int, float)) and sv > 0:
+                        row_max_staves = int(sv)
+                        break
+
+            staff_band = staves_to_band(row_max_staves, is_nc=(domain == "neg_control"))
+            staff_band_counts[staff_band] += 1
+            matrix_staff_x_ori[staff_band][orientation] += 1
+            matrix_staff_x_mod[staff_band][modality] += 1
+            matrix_mod_x_cap[modality][p_or_c] += 1
+
+            # Flag tier_nst_mismatch ([P1] warn): T1_solo / T1 with exact max_staves != 1
+            raw_tier_str = str(row.get("tier") or "").strip()
+            if (
+                domain != "neg_control"
+                and (raw_tier_str == "T1_solo" or tier == "T1")
+                and row_max_staves is not None
+                and row_max_staves > 0
+                and row_max_staves != 1
+            ):
+                tier_nst_mismatch_count += 1
+                if len(tier_nst_mismatch_samples) < 10:
+                    tier_nst_mismatch_samples.append(f"row {idx}:tier={raw_tier_str or tier},max_staves={row_max_staves}")
+
+            # hw_meta sub-schema & capture_profile / binding_mode
+            hw_meta = row.get("hw_meta")
+            has_hw_meta = isinstance(hw_meta, dict) and len(hw_meta) > 0
+            if has_hw_meta:
+                hw_meta_rows += 1
+                if isinstance(hw_meta.get("subera"), str) and hw_meta["subera"].strip():
+                    hw_meta_subera[hw_meta["subera"].strip().lower()] += 1
+                if isinstance(hw_meta.get("implement"), str) and hw_meta["implement"].strip():
+                    hw_meta_implement[hw_meta["implement"].strip().lower()] += 1
+                if isinstance(hw_meta.get("substrate"), str) and hw_meta["substrate"].strip():
+                    hw_meta_substrate[hw_meta["substrate"].strip().lower()] += 1
+                if isinstance(hw_meta.get("binding"), str) and hw_meta["binding"].strip():
+                    hw_meta_binding[hw_meta["binding"].strip().lower()] += 1
+                if hw_meta.get("is_tablet_stylus") is True:
+                    hw_meta_tablet_stylus += 1
+                if hw_meta.get("has_rehearsal_marks") is True:
+                    hw_meta_rehearsal_marks += 1
+
+            cap_prof = _get_field(row, "capture_profile")
+            if isinstance(cap_prof, str) and cap_prof.strip():
+                capture_profile_counts[cap_prof.strip().lower()] += 1
+            bind_mode = _get_field(row, "binding_mode")
+            if not bind_mode and has_hw_meta:
+                bind_mode = hw_meta.get("binding")
+            if isinstance(bind_mode, str) and bind_mode.strip():
+                binding_mode_counts[bind_mode.strip().lower()] += 1
+
+            has_chord_diagrams = bool(
+                (row_feat and row_feat["has_frame"])
+                or row.get("has_chord_diagrams")
+                or int(l3c.get("frame", 0) or 0) > 0
+            )
+            if has_chord_diagrams:
+                v4_primitive_counts["has_chord_diagrams"] += 1
+
+            if row_feat is not None:
+                if row_feat["has_mrep"]:
+                    v4_primitive_counts["mrep"] += 1
+                if row_feat["has_nh_slash"]:
+                    v4_primitive_counts["nh_slash"] += 1
+                if row_feat["has_percussion"]:
+                    v4_primitive_counts["percussion"] += 1
+                if row_feat["has_tab"]:
+                    v4_primitive_counts["tab"] += 1
+                if row_feat["has_clef_t"]:
+                    v4_primitive_counts["tab_clef_pages"] += 1
+                if row_feat["dual_std_tab"]:
+                    v4_primitive_counts["dual_std_tab"] += 1
+                if row_feat["tab_empty_fret"]:
+                    v4_primitive_counts["tab_empty_fret"] += 1
+                if row_feat["has_hopo"]:
+                    v4_primitive_counts["hopo"] += 1
+                if row_feat["has_bend"]:
+                    v4_primitive_counts["bend"] += 1
+                if row_feat["has_multirest_ge2"]:
+                    v4_primitive_counts["multirest_ge2"] += 1
+                    for mb in row_feat["multirest_buckets"]:
+                        multirest_bucket_counts[mb] += 1
+                if row_feat["has_multirest_eq1"]:
+                    v4_primitive_counts["multirest_eq1"] += 1
+                if row_feat["has_cue"]:
+                    v4_primitive_counts["cue"] += 1
+                if row_feat["multirest_plus_cue"]:
+                    v4_primitive_counts["multirest_plus_cue"] += 1
+                if row_feat["is_cutaway"]:
+                    v4_primitive_counts["cutaway"] += 1
+                if row_feat["has_pedaling"]:
+                    v4_primitive_counts["pedaling"] += 1
+                if row_feat["has_ottava_ext"]:
+                    v4_primitive_counts["ottava_ext"] += 1
+                if row_feat["has_tup_57911"]:
+                    v4_primitive_counts["tup_57911"] += 1
+                if row_feat["has_harmonics"]:
+                    v4_primitive_counts["harmonics"] += 1
+                if row_feat["has_breath"]:
+                    v4_primitive_counts["breath"] += 1
+                if row_feat["has_caesura"]:
+                    v4_primitive_counts["caesura"] += 1
+                if row_feat["has_breath_caesura"]:
+                    v4_primitive_counts["breath_caesura"] += 1
+                if row_feat["has_reh"]:
+                    v4_primitive_counts["reh"] += 1
+                if row_feat["has_orch_dir"]:
+                    v4_primitive_counts["orch_dir_markings"] += 1
+                if row_feat["has_inst_change"]:
+                    v4_primitive_counts["inst_change"] += 1
+                if row_feat["has_orch_markings"]:
+                    v4_primitive_counts["orch_markings"] += 1
+
+                # hw_sim percussion fallback check (perc part using clef-G-2 instead of clef-p-2 / lines-1..4)
+                if domain == "hw_sim" and (not row_feat["has_percussion"]) and row_feat["has_clef_g2"]:
+                    perc_blob = " ".join(
+                        str(row.get(pk) or "")
+                        for pk in ("title", "source_id", "style", "part_name", "instrument")
+                    )
+                    if row.get("is_percussion") or _V4_PERC_HINT_RE.search(perc_blob):
+                        hw_sim_percussion_fallback_count += 1
+                        if len(hw_sim_percussion_fallback_samples) < 10:
+                            hw_sim_percussion_fallback_samples.append(f"row {idx}:{row.get('source_id') or row.get('title') or 'perc'}")
+
+            # 8 Surgical Production Triples
+            row_has_harm = bool(harm_spans or row.get("has_harm") or int(l3c.get("harm", 0) or 0) > 0)
+            if row_max_staves is not None and row_max_staves >= 12 and orientation == "landscape":
+                v4_triple_counts["t6_landscape_band"] += 1
+            if (row_max_staves == 3 or purpose == "vocal_pvg_choral") and (row_has_harm or has_chord_diagrams):
+                v4_triple_counts["pvg_chord_box"] += 1
+            if row_feat and row_feat["dual_std_tab"]:
+                v4_triple_counts["dual_std_tab"] += 1
+            if row_feat and row_feat["has_percussion"]:
+                v4_triple_counts["drumkit_perc"] += 1
+            if (
+                (row_max_staves == 2 and row_has_multi_voice and row_has_sys_lyr)
+                or (style == "folk_hymnal_liturgical" and row_max_staves in (2, 4) and row_has_sys_lyr)
+            ):
+                v4_triple_counts["closed_satb_hymnal"] += 1
+            if row_feat and row_feat["is_cutaway"] and (
+                (row_max_staves is not None and row_max_staves >= 5)
+                or row_has_sys_lyr
+                or style == "band_orchestral"
+                or purpose in ("conductor_full_score", "vocal_pvg_choral")
+            ):
+                v4_triple_counts["cutaway_vocal_orch"] += 1
+            if row_feat and row_feat["multirest_plus_cue"]:
+                v4_triple_counts["dense_1st_part_multirest_cue"] += 1
+            if (domain in REAL_HW_DOMAINS or domain in SYNTH_HW_DOMAINS) and era == "20c_21c" and has_hw_meta:
+                v4_triple_counts["contemporary_hw_meta"] += 1
 
         if isinstance(row.get("n_music_ids"), int) and row["n_music_ids"] > MAX_TOKENS_PER_HEAD:
             l3_tok_overflow_count += 1
@@ -2757,9 +3251,181 @@ def audit_rows(
         if strip_overused:
             add_p1(5, "stitched_strip_reuse_cap", f"{len(strip_overused)} unique strips used in > {MAX_STITCHED_PAGES_PER_STRIP} stitched pages.")
 
+    # -----------------------------------------------------------------------
+    # VARIANCE.md v4 Joint-Coverage & Zero-Blind-Spot Evaluation
+    # -----------------------------------------------------------------------
+    if jc_mode == "off":
+        joint_coverage_v4: Dict[str, Any] = {
+            "mode": "off",
+            "enabled": False,
+            "p0_pass": True,
+        }
+    else:
+        tab_clef_pages = v4_primitive_counts.get("tab_clef_pages", 0)
+        tab_empty_fret_pages = v4_primitive_counts.get("tab_empty_fret", 0)
+        tab_empty_fret_rate = round(tab_empty_fret_pages / tab_clef_pages, 4) if tab_clef_pages > 0 else 0.0
+        tab_empty_fret_fail = tab_clef_pages > 0 and tab_empty_fret_rate > TAB_EMPTY_FRET_MAX_RATE
+
+        zero_cell_blind_spots: List[Dict[str, Any]] = []
+        for prim in JOINT_V4_PRIMITIVES:
+            cnt = v4_primitive_counts.get(prim, 0)
+            if cnt < 1:
+                zero_cell_blind_spots.append({"kind": "primitive", "key": prim, "pages": cnt, "min_pages": 1})
+        for tr in JOINT_V4_TRIPLES:
+            cnt = v4_triple_counts.get(tr, 0)
+            if cnt < 1:
+                zero_cell_blind_spots.append({"kind": "triple", "key": tr, "pages": cnt, "min_pages": 1})
+        for mod in ("printed", "hw_sim", "real_hw"):
+            for cap in ("clean", "photo"):
+                cnt = matrix_mod_x_cap[mod].get(cap, 0)
+                if cnt < 1:
+                    zero_cell_blind_spots.append({"kind": "modality_x_capture", "key": f"{mod}:{cap}", "pages": cnt, "min_pages": 1})
+        for band in ("1", "2", "4"):
+            for ori in ("portrait", "landscape"):
+                cnt = matrix_staff_x_ori[band].get(ori, 0)
+                if cnt < 1:
+                    zero_cell_blind_spots.append({"kind": "staff_band_x_orientation", "key": f"{band}:{ori}", "pages": cnt, "min_pages": 1})
+
+        if tier_nst_mismatch_count > 0:
+            add_p1(
+                1,
+                "tier_nst_mismatch",
+                f"{tier_nst_mismatch_count} rows declare `T1_solo`/`T1` but have structural `max_staves != 1`.",
+                tier_nst_mismatch_samples,
+            )
+        if hw_sim_percussion_fallback_count > 0:
+            add_p1(
+                1,
+                "hw_sim_percussion_fallback",
+                f"{hw_sim_percussion_fallback_count} `hw_sim` percussion rows fell back to `clef-G-2` without `clef-p-2`/`lines-1..4`.",
+                hw_sim_percussion_fallback_samples,
+            )
+
+        joint_p0_fail_reasons: List[str] = []
+        if tab_empty_fret_fail:
+            msg_tab = (
+                f"TAB empty-fret rate is {tab_empty_fret_rate*100:.2f}% "
+                f"({tab_empty_fret_pages}/{tab_clef_pages} TAB pages > {TAB_EMPTY_FRET_MAX_RATE*100:.0f}% cap)."
+            )
+            if jc_mode == "strict":
+                add_p0(1, "joint_v4_tab_empty_fret_guard", msg_tab)
+                joint_p0_fail_reasons.append("tab_empty_fret_guard")
+            else:
+                add_p1(1, "joint_v4_tab_empty_fret_guard", msg_tab)
+
+        enforced_zero_cells = total >= min_joint_rows
+        if enforced_zero_cells and zero_cell_blind_spots:
+            sample_keys = [f"{z['kind']}:{z['key']}" for z in zero_cell_blind_spots[:12]]
+            msg_zc = (
+                f"{len(zero_cell_blind_spots)} VARIANCE.md v4 zero-cell blind spots detected "
+                f"(total={total} >= min_joint_rows={min_joint_rows}): {', '.join(sample_keys)}."
+            )
+            if jc_mode == "strict":
+                add_p0(1, "joint_v4_zero_cell_blind_spots", msg_zc, zero_cell_blind_spots[:30])
+                joint_p0_fail_reasons.append("zero_cell_blind_spots")
+            else:
+                add_p1(1, "joint_v4_zero_cell_blind_spots", msg_zc, zero_cell_blind_spots[:30])
+
+        joint_p0_pass = len(joint_p0_fail_reasons) == 0
+
+        joint_coverage_v4 = {
+            "mode": jc_mode,
+            "enabled": True,
+            "min_joint_rows": min_joint_rows,
+            "zero_cell_gate_active": enforced_zero_cells,
+            "p0_pass": joint_p0_pass,
+            "p0_fail_reasons": joint_p0_fail_reasons,
+            "zero_cell_blind_spot_count": len(zero_cell_blind_spots),
+            "zero_cell_blind_spots": zero_cell_blind_spots,
+            "staff_band_distribution": {
+                b: {"count": staff_band_counts.get(b, 0), "share": _pct(staff_band_counts.get(b, 0), total)}
+                for b in STAFF_BANDS
+                if staff_band_counts.get(b, 0) > 0
+            },
+            "tier_nst_mismatch": {
+                "count": tier_nst_mismatch_count,
+                "samples": tier_nst_mismatch_samples,
+            },
+            "hw_sim_percussion_fallback": {
+                "count": hw_sim_percussion_fallback_count,
+                "samples": hw_sim_percussion_fallback_samples,
+            },
+            "primitives": {
+                p: {
+                    "pages": v4_primitive_counts.get(p, 0),
+                    "share": _pct(v4_primitive_counts.get(p, 0), bekern_pages_total),
+                }
+                for p in JOINT_V4_PRIMITIVES
+            },
+            "primitive_details": {
+                "multirest_eq1_degenerate_pages": v4_primitive_counts.get("multirest_eq1", 0),
+                "multirest_length_buckets": {
+                    b: multirest_bucket_counts.get(b, 0) for b in ("2-3", "4-7", "8-15", "16-31", "32+")
+                },
+                "multirest_plus_cue_1staff_pages": v4_primitive_counts.get("multirest_plus_cue", 0),
+                "dual_std_tab_pages": v4_primitive_counts.get("dual_std_tab", 0),
+                "hopo_pages": v4_primitive_counts.get("hopo", 0),
+                "bend_pages": v4_primitive_counts.get("bend", 0),
+                "breath_pages": v4_primitive_counts.get("breath", 0),
+                "caesura_pages": v4_primitive_counts.get("caesura", 0),
+                "orch_dir_markings_pages": v4_primitive_counts.get("orch_dir_markings", 0),
+                "inst_change_pages": v4_primitive_counts.get("inst_change", 0),
+                "has_chord_diagrams_pages": v4_primitive_counts.get("has_chord_diagrams", 0),
+            },
+            "tab_empty_fret_guard": {
+                "tab_clef_pages": tab_clef_pages,
+                "tab_empty_fret_pages": tab_empty_fret_pages,
+                "tab_empty_fret_rate": tab_empty_fret_rate,
+                "max_allowed_rate": TAB_EMPTY_FRET_MAX_RATE,
+                "pass": not tab_empty_fret_fail,
+            },
+            "matrices": {
+                "staff_band_x_orientation": {
+                    b: dict(matrix_staff_x_ori[b])
+                    for b in STAFF_BANDS
+                    if matrix_staff_x_ori.get(b)
+                },
+                "staff_band_x_modality": {
+                    b: dict(matrix_staff_x_mod[b])
+                    for b in STAFF_BANDS
+                    if matrix_staff_x_mod.get(b)
+                },
+                "modality_x_capture": {
+                    m: dict(matrix_mod_x_cap[m])
+                    for m in JOINT_MODALITIES
+                    if matrix_mod_x_cap.get(m)
+                },
+            },
+            "surgical_triples": {
+                tr: {"pages": v4_triple_counts.get(tr, 0), "share": _pct(v4_triple_counts.get(tr, 0), total)}
+                for tr in JOINT_V4_TRIPLES
+            },
+            "hw_meta_coverage": {
+                "rows_with_hw_meta": hw_meta_rows,
+                "share": _pct(hw_meta_rows, total),
+                "subera": dict(hw_meta_subera.most_common()),
+                "implement": dict(hw_meta_implement.most_common()),
+                "substrate": dict(hw_meta_substrate.most_common()),
+                "binding": dict(hw_meta_binding.most_common()),
+                "is_tablet_stylus_count": hw_meta_tablet_stylus,
+                "has_rehearsal_marks_count": hw_meta_rehearsal_marks,
+            },
+            "capture_profile_distribution": dict(capture_profile_counts.most_common()),
+            "binding_mode_distribution": dict(binding_mode_counts.most_common()),
+            "multilingual_sys_lyr_by_domain": {
+                dom: {
+                    "sys_lyr_pages": info["sys_lyr_pages"],
+                    "nonlatin_pages": info["nonlatin_pages"],
+                    "nonlatin_share": _pct(info["nonlatin_pages"], info["sys_lyr_pages"]),
+                    "tag_counts": dict(info["tags"].most_common()),
+                }
+                for dom, info in multiling_lyr_by_domain.items()
+            },
+        }
+
     summary: Dict[str, Any] = {
         "name": name,
-        "schema_version": "variance_v3",
+        "schema_version": "variance_v4",
         "row_count": total,
         "p0_pass": len(p0_blockers) == 0,
         "p0_blocker_count": len(p0_blockers),
@@ -2849,6 +3515,7 @@ def audit_rows(
         "explicit_provenance_coverage": {
             pf: _pct(provenance_present.get(pf, 0), total) for pf in prov_fields
         },
+        "joint_coverage_v4": joint_coverage_v4,
     }
     summary["gap_report"] = build_gap_report(summary)
     return summary
@@ -2902,6 +3569,18 @@ def render_markdown(report: Dict[str, Any]) -> str:
             f"- **License & Quarantine (P0):** {'PASS' if lic['pass'] else 'FAIL'} "
             f"({lic['compliant_count']:,} ok, {lic['non_compliant_count']:,} violations)"
         )
+        jc = sec.get("joint_coverage_v4")
+        if isinstance(jc, dict) and jc.get("enabled"):
+            jc_verdict = "PASS" if jc.get("p0_pass", True) else "FAIL"
+            zc_cnt = jc.get("zero_cell_blind_spot_count", 0)
+            tab_g = jc.get("tab_empty_fret_guard", {})
+            lines.append(
+                f"- **Joint Coverage v4 (`{jc.get('mode')}`):** {jc_verdict} | "
+                f"zero-cell blind spots={zc_cnt} | "
+                f"tab_empty_fret={tab_g.get('tab_empty_fret_pages', 0)}/{tab_g.get('tab_clef_pages', 0)} "
+                f"({tab_g.get('tab_empty_fret_rate', 0.0)*100:.1f}%) | "
+                f"tier_nst_mismatch={jc.get('tier_nst_mismatch', {}).get('count', 0)}"
+            )
         if sec.get("p0_blockers"):
             lines.append("- **[P0] Hard Blockers (Exit 2):**")
             for b in sec["p0_blockers"]:
@@ -3032,6 +3711,18 @@ def main(argv: Optional[List[str]] = None) -> int:
     )
     ap.add_argument("--p-on", type=float, default=0.0, help="Online phone-photo augmentation probability (default 0.0).")
     ap.add_argument("--min-distribution-rows", type=int, default=20, help="Minimum rows required to evaluate corpus-ratio P0 gates (default 20).")
+    ap.add_argument(
+        "--joint-coverage-mode",
+        choices=("off", "warn", "strict"),
+        default="warn",
+        help="VARIANCE.md v4 Joint-Coverage & Zero-Blind-Spot mode (default: warn; strict fails Exit 2 on [P0] zero-cell blind spots or tab_empty_fret > 5%%).",
+    )
+    ap.add_argument(
+        "--min-joint-rows",
+        type=int,
+        default=DEFAULT_MIN_JOINT_ROWS,
+        help="Minimum rows required to trigger [P0] zero-cell blind spots in joint-coverage mode (default 10000; override lower for unit testing).",
+    )
     ap.add_argument("--no-check-pixels", action="store_true", help="Disable PIL pixel-hygiene spot check on local files.")
     ap.add_argument("--pixel-sample-n", type=int, default=200, help="Max local images to spot-check for pixel hygiene.")
     ap.add_argument("--canon-sample-n", type=int, default=500, help="Max rows to spot-check for bekern_canon idempotency.")
@@ -3059,6 +3750,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     manifest_reports: Dict[str, Any] = {}
     all_rows: List[Dict[str, Any]] = []
     any_p0_fail = False
+    any_joint_p0_fail = False
 
     audit_kwargs = dict(
         read_image_dims=args.read_image_dims,
@@ -3067,6 +3759,8 @@ def main(argv: Optional[List[str]] = None) -> int:
         require_v3_schema=args.require_v3_schema,
         require_bekern_full=args.require_bekern_full,
         require_legal_chain=args.require_legal_chain,
+        joint_coverage_mode=args.joint_coverage_mode,
+        min_joint_rows=args.min_joint_rows,
         check_pixels=not args.no_check_pixels,
         pixel_sample_n=args.pixel_sample_n,
         canon_sample_n=args.canon_sample_n,
@@ -3089,12 +3783,18 @@ def main(argv: Optional[List[str]] = None) -> int:
         if not is_multi:
             if not rep["p0_pass"]:
                 any_p0_fail = True
+            if not rep.get("joint_coverage_v4", {}).get("p0_pass", True):
+                any_joint_p0_fail = True
         else:
-            # In multi-manifest mode, corpus-ratio P0 gates are evaluated on COMBINED_ALL_MANIFESTS;
+            # In multi-manifest mode, corpus-ratio & joint-coverage P0 gates are evaluated on COMBINED_ALL_MANIFESTS;
             # only non-ratio per-row P0 blockers on individual shards fail directly.
             for b in rep.get("p0_blockers", []):
                 code = str(b.get("code", ""))
-                if code not in CORPUS_RATIO_P0_CODES and not code.startswith("domain_p_eff_band:"):
+                if (
+                    code not in CORPUS_RATIO_P0_CODES
+                    and not code.startswith("domain_p_eff_band:")
+                    and not code.startswith("joint_v4_")
+                ):
                     any_p0_fail = True
 
     combined = (
@@ -3102,8 +3802,11 @@ def main(argv: Optional[List[str]] = None) -> int:
         if is_multi
         else None
     )
-    if combined is not None and not combined["p0_pass"]:
-        any_p0_fail = True
+    if combined is not None:
+        if not combined["p0_pass"]:
+            any_p0_fail = True
+        if not combined.get("joint_coverage_v4", {}).get("p0_pass", True):
+            any_joint_p0_fail = True
 
     full_report = {
         "manifests": manifest_reports,
@@ -3127,6 +3830,8 @@ def main(argv: Optional[List[str]] = None) -> int:
         emit_legal_ledger(Path(args.emit_legal_ledger), all_rows, full_report)
 
     if args.strict and any_p0_fail:
+        return 2
+    if args.joint_coverage_mode == "strict" and any_joint_p0_fail:
         return 2
     return 0
 
