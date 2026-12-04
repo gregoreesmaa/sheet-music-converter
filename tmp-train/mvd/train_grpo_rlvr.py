@@ -47,6 +47,7 @@ if str(_THIS_DIR) not in sys.path:
 
 import bekern_full  # noqa: E402
 import eval_uni_suite31 as eval_s31  # noqa: E402
+import rlvr_clean_verifier  # noqa: E402
 import rlvr_grpo  # noqa: E402
 import rlvr_verifier  # noqa: E402
 import train_uni_v2  # noqa: E402
@@ -1345,6 +1346,7 @@ class GRPOTrainerConfig:
     strict_grammar: bool = False
     keep_ratio_override: Optional[float] = None
     enable_v23_struct_rewards: bool = False
+    verifier_version: str = "v23"
 
 
 def make_frozen_reference(model: nn.Module) -> nn.Module:
@@ -1687,14 +1689,29 @@ def grpo_rlvr_step(
                 unlabeled_rew_sum += float(res["reward"])
                 unlabeled_rew_cnt += 1
             else:
-                res = compute_omr_sequence_reward(
-                    rollouts.decoded_tokens[b][g],
-                    ref_tokens_batch[b],  # type: ignore[arg-type]
-                    terminated_eos=eos_flag,
-                    _parsed_ref=pr_b,
-                    enable_v23_struct_rewards=bool(c.enable_v23_struct_rewards),
-                    expected_staves=exp_staves_b,
-                )
+                if str(c.verifier_version) == "v24_clean":
+                    is_nc_b = bool(pr_b.is_neg_control) if pr_b is not None else False
+                    lm_b = (
+                        15
+                        if (pr_b is not None and pr_b.use_expr_weight)
+                        else 14
+                    )
+                    res = rlvr_clean_verifier.compute_clean_rlvr_reward(
+                        rollouts.decoded_tokens[b][g],
+                        ref_tokens_batch[b],  # type: ignore[arg-type]
+                        is_neg_control=is_nc_b,
+                        terminated_eos=eos_flag,
+                        layer_mask=lm_b,
+                    )
+                else:
+                    res = compute_omr_sequence_reward(
+                        rollouts.decoded_tokens[b][g],
+                        ref_tokens_batch[b],  # type: ignore[arg-type]
+                        terminated_eos=eos_flag,
+                        _parsed_ref=pr_b,
+                        enable_v23_struct_rewards=bool(c.enable_v23_struct_rewards),
+                        expected_staves=exp_staves_b,
+                    )
                 labeled_rew_sum += float(res["reward"])
                 labeled_rew_cnt += 1
             row_rewards.append(float(res["reward"]))
@@ -2458,6 +2475,7 @@ def run_cpu_smoke(args: argparse.Namespace) -> Dict[str, Any]:
         use_grammar=not bool(args.no_grammar),
         strict_grammar=bool(args.strict_grammar),
         enable_v23_struct_rewards=bool(getattr(args, "enable_v23_struct_rewards", True)),
+        verifier_version=str(getattr(args, "verifier_version", "v23")),
     )
 
     sample_music = (
@@ -2649,6 +2667,7 @@ def train_grpo_rlvr(args: argparse.Namespace) -> None:
         use_grammar=not bool(args.no_grammar),
         strict_grammar=bool(args.strict_grammar),
         enable_v23_struct_rewards=bool(getattr(args, "enable_v23_struct_rewards", True)),
+        verifier_version=str(getattr(args, "verifier_version", "v23")),
     )
     if grpo_cfg.ppo_epochs <= 1 and grpo_cfg.clip_eps > 0.0:
         print(
@@ -2879,6 +2898,13 @@ def build_arg_parser() -> argparse.ArgumentParser:
         action=argparse.BooleanOptionalAction,
         default=True,
         help="Enable EXP-L3 LearnS31-03 + LearnNS-03 structural/staff-consistency & strict NC rewards (default: True).",
+    )
+    ap.add_argument(
+        "--verifier-version",
+        type=str,
+        choices=["v23", "v24_clean"],
+        default="v23",
+        help="Labeled RLVR verifier version: 'v23' (NorthStar Verifier v2+v23, default) or 'v24_clean' (3-term smooth multiplicative verifier).",
     )
     ap.add_argument(
         "--hw-curriculum",

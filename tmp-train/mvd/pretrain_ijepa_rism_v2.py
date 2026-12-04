@@ -304,6 +304,118 @@ def estimate_paper_tone_p85(image: torch.Tensor) -> torch.Tensor:
     return tone.clamp(0.0, 1.0).view(3, 1, 1)
 
 
+ZERO_HV_FLIP_POLICY: bool = True
+
+
+def apply_aspect_locked_crop(
+    images: torch.Tensor,
+    aspect_range: Tuple[float, float] = (0.85, 1.15),
+    scale_range: Tuple[float, float] = (0.85, 1.0),
+    rng: Optional[random.Random] = None,
+) -> torch.Tensor:
+    """Apply an aspect-locked random crop to ``(B, 3, H, W)`` with ZERO H/V flips.
+
+    The crop aspect ratio relative to the original page aspect ratio ``W / H`` is
+    strictly clamped to ``aspect_range`` (default ``[0.85, 1.15]``) so staff-line
+    spacing and notehead geometry are never distorted, and horizontal/vertical
+    flips are strictly forbidden (music notation is non-mirror-invariant).
+    """
+    a_min, a_max = float(aspect_range[0]), float(aspect_range[1])
+    s_min, s_max = float(scale_range[0]), float(scale_range[1])
+    if not (0.5 <= a_min <= 1.0 <= a_max <= 2.0):
+        raise ValueError(f"aspect_range must bracket 1.0 within [0.5, 2.0], got {aspect_range}")
+    if not (0.5 <= s_min <= s_max <= 1.0):
+        raise ValueError(f"scale_range must lie in [0.5, 1.0], got {scale_range}")
+
+    r = rng if rng is not None else random
+    B, _, H, W = images.shape
+    if H < 16 or W < 16:
+        return images
+
+    out = torch.empty_like(images)
+    for b in range(B):
+        scale = r.uniform(s_min, s_max)
+        rel_aspect = r.uniform(a_min, a_max)
+        # crop_h / H = h_frac, crop_w / W = w_frac with w_frac / h_frac == rel_aspect
+        # and h_frac * w_frac <= scale^2, clamped to <= 1.0 on both axes.
+        h_frac = min(1.0, scale / math.sqrt(rel_aspect))
+        w_frac = min(1.0, scale * math.sqrt(rel_aspect))
+        # Re-verify relative aspect ratio after clamping to 1.0
+        actual_rel = w_frac / max(1e-6, h_frac)
+        if actual_rel > a_max:
+            w_frac = h_frac * a_max
+        elif actual_rel < a_min:
+            h_frac = w_frac / a_min
+
+        ch = max(16, min(H, int(round(H * h_frac))))
+        cw = max(16, min(W, int(round(W * w_frac))))
+        top = r.randint(0, H - ch) if H > ch else 0
+        left = r.randint(0, W - cw) if W > cw else 0
+        crop = images[b : b + 1, :, top : top + ch, left : left + cw]
+        if ch == H and cw == W:
+            out[b] = crop[0]
+        else:
+            out[b] = F.interpolate(
+                crop.float(), size=(H, W), mode="bilinear", align_corners=False
+            ).to(images.dtype)[0]
+    return out
+
+
+def apply_asymmetric_photo_view(
+    images: torch.Tensor,
+    rng: Optional[random.Random] = None,
+) -> torch.Tensor:
+    """Apply pixel-aligned asymmetric phone-photo / bleed-through perturbation to student view ONLY.
+
+    Preserves exact 1-to-1 spatial alignment with the EMA teacher's ``kept_idx``
+    (zero H/V flips, zero perspective shift) while injecting realistic capture
+    perturbations: directional illumination ramp, mild defocus blur, faint
+    verso bleed-through ghosting, and photometric/sensor noise jitter.
+    """
+    r = rng if rng is not None else random
+    out = apply_mild_photometric_aug(images, rng=r, do_archival=False).float()
+    B, _, H, W = out.shape
+    device = out.device
+
+    for b in range(B):
+        im = out[b]
+
+        # 1. Smooth directional illumination / shadow gradient (vignette or oblique light)
+        if r.random() < 0.75:
+            yy = torch.linspace(-1.0, 1.0, H, device=device, dtype=torch.float32).view(H, 1)
+            xx = torch.linspace(-1.0, 1.0, W, device=device, dtype=torch.float32).view(1, W)
+            gx = r.uniform(-0.14, 0.14)
+            gy = r.uniform(-0.14, 0.14)
+            vig = r.uniform(0.0, 0.10)
+            illum = (1.0 + gx * xx + gy * yy - vig * (xx * xx + yy * yy) * 0.5).clamp(0.72, 1.18)
+            im = im * illum.unsqueeze(0)
+
+        # 2. Mild defocus blur (3x3 box/avg blend)
+        if r.random() < 0.45 and H >= 8 and W >= 8:
+            blur_alpha = r.uniform(0.20, 0.55)
+            blurred = F.avg_pool2d(im.unsqueeze(0), kernel_size=3, stride=1, padding=1)[0]
+            im = im * (1.0 - blur_alpha) + blurred * blur_alpha
+
+        # 3. Faint verso bleed-through ghost (spatially shifted low-opacity ink ghost; no flip)
+        if r.random() < 0.40 and H >= 16 and W >= 16:
+            shift_y = r.randint(-max(2, H // 32), max(2, H // 32))
+            shift_x = r.randint(-max(2, W // 32), max(2, W // 32))
+            ghost_alpha = r.uniform(0.04, 0.12)
+            shifted = torch.roll(im, shifts=(shift_y, shift_x), dims=(1, 2))
+            # Darken paper slightly where shifted verso has ink
+            paper_est = im.mean(dim=(1, 2), keepdim=True).clamp(min=0.5)
+            verso_ink = (paper_est - shifted).clamp(min=0.0)
+            im = im - ghost_alpha * verso_ink
+
+        # 4. Mild sensor grain / JPEG-like quantization jitter
+        if r.random() < 0.50:
+            sigma = r.uniform(0.008, 0.022)
+            im = im + torch.randn_like(im) * sigma
+
+        out[b] = im.clamp(0.0, 1.0)
+    return out.to(images.dtype)
+
+
 def apply_mild_photometric_aug(
     images: torch.Tensor,
     rng: Optional[random.Random] = None,
@@ -1266,8 +1378,13 @@ def vjepa21_forward_loss(
     vicreg_cov_weight: float = 0.0,
     router_loss_mode: str = "bce",
     compute_rank_stats: bool = False,
+    asymmetric_photo_view: bool = False,
+    aspect_locked_crop: bool = False,
+    mask_ratio_range: Tuple[float, float] = (0.45, 0.55),
 ) -> Dict[str, Any]:
     """Run one full V-JEPA 2.1 + Gram Anchoring + Stroke-HOG + VICReg forward pass and return loss dict."""
+    if aspect_locked_crop:
+        images = apply_aspect_locked_crop(images, aspect_range=(0.85, 1.15), scale_range=(0.85, 1.0), rng=rng)
     amp_ctx = (
         torch.amp.autocast(device_type=device_type, dtype=torch.bfloat16)
         if use_bf16
@@ -1291,12 +1408,15 @@ def vjepa21_forward_loss(
         else:
             mem_final_gram = target_levels[2]
 
-        # 3. Student input: mild photometric aug (zero archival double-aging) + MiniCPM-V 4.5 local ink corruption + HTR-VT span masking
-        aug_images = apply_mild_photometric_aug(images, rng=rng, do_archival=False)
+        # 3. Student input: mild photometric aug or asymmetric photo/bleed-through view (ZERO H/V flips) + local ink corruption + HTR-VT span masking
+        if asymmetric_photo_view:
+            aug_images = apply_asymmetric_photo_view(images, rng=rng)
+        else:
+            aug_images = apply_mild_photometric_aug(images, rng=rng, do_archival=False)
         student_images, grid_mask, _ = apply_ink_span_mask_and_corruption(
             aug_images,
             local_ink_grid,
-            mask_ratio_range=(0.45, 0.55),
+            mask_ratio_range=mask_ratio_range,
             corrupt_ratio_range=(0.10, 0.20),
             rng=rng,
         )
@@ -1665,6 +1785,12 @@ def run_pretrain(args: argparse.Namespace) -> Dict[str, Any]:
                         vicreg_cov_weight=vicreg_cov_w,
                         router_loss_mode=router_loss_mode,
                         compute_rank_stats=((is_log_step or is_erank_step) and micro_idx == 0),
+                        asymmetric_photo_view=bool(getattr(args, "asymmetric_photo_view", False)),
+                        aspect_locked_crop=bool(getattr(args, "aspect_locked_crop", False)),
+                        mask_ratio_range=(
+                            float(getattr(args, "mask_ratio_min", 0.45)),
+                            float(getattr(args, "mask_ratio_max", 0.55)),
+                        ),
                     )
                     scaled_loss = losses["loss"] / float(args.grad_accum)
                     if not torch.isfinite(scaled_loss):
@@ -1831,6 +1957,13 @@ def run_pretrain(args: argparse.Namespace) -> Dict[str, Any]:
         "collapse_reason": collapse_reason,
         "min_mem_erank": min_mem_erank,
         "do_archival": False,
+        "zero_hv_flips": ZERO_HV_FLIP_POLICY,
+        "asymmetric_photo_view": bool(getattr(args, "asymmetric_photo_view", False)),
+        "aspect_locked_crop": bool(getattr(args, "aspect_locked_crop", False)),
+        "mask_ratio_range": [
+            float(getattr(args, "mask_ratio_min", 0.45)),
+            float(getattr(args, "mask_ratio_max", 0.55)),
+        ],
         "vocab_size": int(cfg.vocab_size),
         "load_report": load_report,
         "num_images": len(image_paths),
@@ -1874,6 +2007,10 @@ def build_argparser() -> argparse.ArgumentParser:
     p.add_argument("--vicreg-var-weight", type=float, default=0.0, help="VICReg variance anti-collapse weight on post-merger & final tokens (default: 0.0; recommended 1.0)")
     p.add_argument("--vicreg-cov-weight", type=float, default=0.0, help="VICReg off-diagonal covariance penalty weight (default: 0.0; recommended 0.04)")
     p.add_argument("--disable-random-gram", action="store_true", help="Automatically disable Gram anchoring when --init-from is None (prevents anchoring to random-init collapsed Gram)")
+    p.add_argument("--asymmetric-photo-view", action="store_true", help="Apply asymmetric phone-photo / bleed-through perturbation to student view only (EMA teacher sees clean page; ZERO H/V flips)")
+    p.add_argument("--aspect-locked-crop", action="store_true", help="Apply aspect-locked random crop ([0.85, 1.15] relative aspect, ZERO H/V flips) before teacher/student encoding")
+    p.add_argument("--mask-ratio-min", type=float, default=0.45, help="Min anisotropic span mask ratio (default: 0.45; use 0.40 for 40-50%% Phase-0 SSL)")
+    p.add_argument("--mask-ratio-max", type=float, default=0.55, help="Max anisotropic span mask ratio (default: 0.55; use 0.50 for 40-50%% Phase-0 SSL)")
     p.add_argument("--bf16", action="store_true", help="Enable bfloat16 autocast")
     p.add_argument("--channels-last", action="store_true", help="Use NHWC channels_last for ConvBackbone")
     p.add_argument("--grad-checkpoint", dest="grad_checkpoint", action="store_true", default=None)
