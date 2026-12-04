@@ -202,8 +202,12 @@ class TestMegaHarvester(unittest.TestCase):
             attr_md = (out_dir / "ATTRIBUTION.md").read_text(encoding="utf-8")
             self.assertIn("PDM-1.0", attr_md)
             self.assertIn("Bavarian State Library", attr_md)
+            self.assertTrue((out_dir / "variance_report.json").is_file())
+            vr = json.loads((out_dir / "variance_report.json").read_text(encoding="utf-8"))
+            for key in ("era", "orientation", "staff_complexity", "concentration_caps", "regional_script_diversity", "resolution_aspect_buckets", "gates"):
+                self.assertIn(key, vr)
 
-    def test_sink_live_era_quotas(self) -> None:
+    def test_sink_live_era_and_archive_quotas(self) -> None:
         with tempfile.TemporaryDirectory(dir=r"D:\tmp\mega_corpus_200gb\tmp") as td:
             out_dir = Path(td) / "unlabeled_hw"
             sink = hm.MegaHarvestSink(
@@ -221,7 +225,31 @@ class TestMegaHarvester(unittest.TestCase):
             self.assertFalse(sink.can_accept_era("<=18c"))
             self.assertTrue(sink.can_accept_era("20c_21c"))
             self.assertTrue(sink.can_accept_era("19c"))
+            # Per-archive 35% cap
+            sink.saved_pages = 400
+            sink.by_source["rism_bsb"] = 140  # 35.0% -> capped!
+            sink.by_source["polona_pl"] = 40  # 10.0% -> open!
+            self.assertTrue(sink.archive_capped("rism_bsb"))
+            self.assertFalse(sink.archive_capped("polona_pl"))
             sink.close()
+
+    def test_load_dynamic_target_composers_schema(self) -> None:
+        with tempfile.TemporaryDirectory(dir=r"D:\tmp\mega_corpus_200gb\tmp") as td:
+            p = Path(td) / "target_composers_works.json"
+            p.write_text(
+                json.dumps({
+                    "composers": [
+                        {"composer_display": "Anonim", "era": "19c", "death_year": None},
+                        {"composer_display": "Chopin, Fryderyk", "era": "19c", "death_year": 1849},
+                        {"composer_display": "Bartok, Bela", "era": "20c_21c", "death_year": 1945},
+                    ]
+                }),
+                encoding="utf-8",
+            )
+            res = hm.load_dynamic_target_composers(p)
+            self.assertEqual(len(res), 2)
+            self.assertEqual(res[0][0], "Chopin, Fryderyk")
+            self.assertEqual(res[1][0], "Bartok, Bela")
 
 
 if __name__ == "__main__":

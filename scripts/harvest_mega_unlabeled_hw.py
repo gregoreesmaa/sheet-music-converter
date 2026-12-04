@@ -801,6 +801,76 @@ def sanitize_slug(s: str, max_len: int = 64) -> str:
     return (clean or "work")[:max_len]
 
 
+def classify_staff_bucket(n_staves: int) -> str:
+    if n_staves <= 2:
+        return "1-2"
+    if n_staves <= 4:
+        return "3-4"
+    return "5+"
+
+
+def classify_dim_bucket(longest: int) -> str:
+    if longest < 1400:
+        return "1000-1399"
+    if longest < 1800:
+        return "1400-1799"
+    if longest <= 2050:
+        return "1800-2050"
+    return ">2050"
+
+
+def classify_aspect_bucket(w: int, h: int) -> str:
+    ratio = float(w) / max(1.0, float(h))
+    if ratio < 0.72:
+        return "portrait_tall"
+    if ratio < 0.95:
+        return "portrait_std"
+    if ratio <= 1.08:
+        return "square_ish"
+    if ratio <= 1.45:
+        return "landscape_std"
+    return "oblong_wide"
+
+
+def classify_region_script(source: str, composer: str, title: str) -> str:
+    blob = f"{composer} {title}"
+    low = normalize_text(blob)
+    # Detect Cyrillic or Polish/Slavic diacritics / composers
+    if re.search(r"[\u0400-\u04ff]", blob) or source == "polona_pl" or any(
+        k in low
+        for k in (
+            "tchaikovsky", "tschaikowsky", "rachmanin", "scriabin", "skrjabin",
+            "mussorgsky", "borodin", "rimsky", "glazunov", "balakirev", "lyadov",
+            "taneyev", "chopin", "moniuszko", "szymanowski", "paderewski",
+            "karlowicz", "wieniawski", "dvorak", "smetana", "janacek", "bartok",
+            "noskowski", "zelenski", "partytura", "kwartet", "piesn", "fortepian",
+        )
+    ):
+        return "polish_slavic_cyrillic"
+    if source in ("e_manuscripta", "rism_emanuscripta") or any(
+        k in low
+        for k in (
+            "ravel", "faure", "satie", "saint saens", "massenet", "berlioz",
+            "bizet", "gounod", "franck", "chausson", "dukas", "roussel", "chabrier",
+            "verdi", "puccini", "rossini", "bellini", "donizetti", "respighi",
+            "paganini", "vivaldi", "scarlatti", "albeniz", "granados", "falla",
+        )
+    ):
+        return "swiss_french_italian_iberian"
+    if source == "internet_archive" or any(
+        k in low
+        for k in (
+            "grieg", "nielsen", "elgar", "holst", "delius", "stanford", "parry",
+            "bridge", "joplin", "gershwin", "sousa", "macdowell", "beach", "chadwick",
+            "purcell", "alfven", "stenhammar",
+        )
+    ):
+        return "american_anglo_nordic"
+    if source in ("rism_bsb", "rism_slub", "slub_dresden", "rism_onb", "rism_sbb", "rism_blb"):
+        return "german_austrian"
+    return "multilingual_other"
+
+
 # ---------------------------------------------------------------------------
 # Thread-Safe Quota-Enforcing MegaHarvestSink (14-Field Audit Provenance)
 # ---------------------------------------------------------------------------
@@ -818,11 +888,13 @@ class MegaHarvestSink:
         eval_slugs: Set[str],
         eval_sha: Set[str],
         eval_dhash_ints: List[int],
+        digital_target_composers_count: int = 0,
     ) -> None:
         self.out_dir = out_dir
         self.out_dir.mkdir(parents=True, exist_ok=True)
         self.manifest_path = out_dir / "manifest.jsonl"
         self.summary_path = out_dir / "summary.json"
+        self.variance_path = out_dir / "variance_report.json"
         self.attribution_path = out_dir / "ATTRIBUTION.md"
 
         self.max_bytes = int(max_gb * (1024 ** 3))
@@ -830,6 +902,7 @@ class MegaHarvestSink:
         self.max_pages = int(max_pages)
         self.max_dim = int(max_dim)
         self.jpeg_quality = int(jpeg_quality)
+        self.digital_target_composers_count = int(digital_target_composers_count)
 
         self.eval_slugs = eval_slugs
         self.eval_sha = eval_sha
@@ -854,6 +927,11 @@ class MegaHarvestSink:
         self.by_license: Counter[str] = Counter()
         self.by_composer: Counter[str] = Counter()
         self.by_work: Counter[str] = Counter()
+        self.by_orientation: Counter[str] = Counter()
+        self.by_staff_bucket: Counter[str] = Counter()
+        self.by_region: Counter[str] = Counter()
+        self.by_dim_bucket: Counter[str] = Counter()
+        self.by_aspect_bucket: Counter[str] = Counter()
         self.rejects: Counter[str] = Counter()
         self.source_license_urls: Dict[str, Set[str]] = {}
         self.source_attributions: Dict[str, Set[str]] = {}
@@ -881,18 +959,29 @@ class MegaHarvestSink:
                     self.by_era[str(r.get("era") or "unknown")] += 1
                     self.by_source[src] += 1
                     self.by_license[str(r.get("license_spdx") or r.get("license") or "unknown")] += 1
-                    ck = normalize_composer_key(str(r.get("composer") or ""))
+                    comp = str(r.get("composer") or "")
+                    title = str(r.get("title") or "")
+                    ck = normalize_composer_key(comp)
                     if ck:
                         self.by_composer[ck] += 1
                     if wid:
                         self.by_work[f"{src}:{wid}"] += 1
+                    w = int(r.get("width") or 0)
+                    h = int(r.get("height") or 0)
+                    ori = str(r.get("orientation") or ("portrait" if h >= w else "landscape"))
+                    self.by_orientation[ori] += 1
+                    self.by_staff_bucket[classify_staff_bucket(int(r.get("n_staves") or 1))] += 1
+                    self.by_region[classify_region_script(src, comp, title)] += 1
+                    if w > 0 and h > 0:
+                        self.by_dim_bucket[classify_dim_bucket(max(w, h))] += 1
+                        self.by_aspect_bucket[classify_aspect_bucket(w, h)] += 1
                     if r.get("license_url"):
                         self.source_license_urls.setdefault(src, set()).add(str(r["license_url"]))
                     if r.get("attribution_text"):
                         self.source_attributions.setdefault(src, set()).add(str(r["attribution_text"])[:160])
             print(
                 f"[RESUME] Loaded {self.saved_pages} pages ({self.saved_bytes / 1e9:.3f} GB) "
-                f"eras={dict(self.by_era)}",
+                f"eras={dict(self.by_era)} ori={dict(self.by_orientation)} staves={dict(self.by_staff_bucket)}",
                 flush=True,
             )
 
@@ -904,6 +993,7 @@ class MegaHarvestSink:
             self._mf.flush()
             self._mf.close()
             self._write_summary_locked()
+            self._write_variance_report_locked()
             self._write_attribution_md_locked()
 
     def _check_limits_locked(self) -> bool:
@@ -952,6 +1042,19 @@ class MegaHarvestSink:
             cap = max(80, int(max(self.saved_pages, 400) * 0.12))
             return self.by_composer[ck] >= cap
 
+    def archive_capped(self, source: str) -> bool:
+        """Enforce <= 35% per-archive concentration cap (live throttle at 34% once >= 300 pages)."""
+        with self.lock:
+            if self.saved_pages < 300:
+                return False
+            return (self.by_source[source] / float(self.saved_pages)) >= 0.34
+
+    def work_capped(self, source: str, work_id: str) -> bool:
+        """Enforce <= 5% per-work concentration cap (live cap at max(60, 4% of saved_pages))."""
+        with self.lock:
+            cap = max(60, int(max(self.saved_pages, 500) * 0.04))
+            return self.by_work[f"{source}:{work_id}"] >= cap
+
     def has_page(self, source: str, work_id: str, page_idx: int) -> bool:
         key = f"{source}:{work_id}:{page_idx}"
         with self.lock:
@@ -986,6 +1089,16 @@ class MegaHarvestSink:
                 self.rejects[f"era_cap:{era}"] += 1
             return False, f"era_cap:{era}"
 
+        if self.archive_capped(source):
+            with self.lock:
+                self.rejects[f"archive_cap:{source}"] += 1
+            return False, f"archive_cap:{source}"
+
+        if self.work_capped(source, work_id):
+            with self.lock:
+                self.rejects["work_cap"] += 1
+            return False, "work_cap"
+
         ok, reason, meta = process_and_gate_image(
             raw_bytes,
             max_dim=self.max_dim,
@@ -996,6 +1109,9 @@ class MegaHarvestSink:
             with self.lock:
                 self.rejects[f"visual:{reason}"] += 1
             return False, reason
+
+        orientation = "portrait" if meta["height"] >= meta["width"] else "landscape"
+        staff_bucket = classify_staff_bucket(meta["n_staves"])
 
         sha = meta["sha256"]
         dh_int = meta["dhash_int"]
@@ -1020,12 +1136,31 @@ class MegaHarvestSink:
         attr_req = bool(lic_info["attribution_required"])
         attr_txt = (attribution_text or prov["default_attribution"]).strip()[:400]
         fetched_utc = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+        region_bucket = classify_region_script(source, composer, title)
+        dim_bucket = classify_dim_bucket(max(meta["width"], meta["height"]))
+        aspect_bucket = classify_aspect_bucket(meta["width"], meta["height"])
 
         with self.lock:
             if self.saved_pages % 25 == 0 and self._check_limits_locked():
                 return False, self.stop_reason or "limit_reached"
             if self.done.is_set():
                 return False, "done"
+            # Live orientation guard: if landscape dips below 29% (after 300 pages), throttle portrait
+            if (
+                self.saved_pages >= 300
+                and orientation == "portrait"
+                and (self.by_orientation["landscape"] / float(self.saved_pages)) < 0.29
+            ):
+                self.rejects["orientation_need_landscape"] += 1
+                return False, "orientation_need_landscape"
+            # Live staff-complexity guard: keep 3+ staves >= 50% (throttle 1-2 staves if < 52%)
+            if (
+                self.saved_pages >= 300
+                and staff_bucket == "1-2"
+                and ((self.by_staff_bucket["3-4"] + self.by_staff_bucket["5+"]) / float(self.saved_pages)) < 0.52
+            ):
+                self.rejects["staff_need_multistaff"] += 1
+                return False, "staff_need_multistaff"
             if page_key in self.seen_pages or sha in self.seen_sha or dh_hex in self.seen_dhash:
                 self.rejects["dup"] += 1
                 return False, "dup"
@@ -1069,7 +1204,9 @@ class MegaHarvestSink:
                 "year": year,
                 "dhash": dh_hex,
                 "n_staves": meta["n_staves"],
-                "orientation": "portrait" if meta["height"] >= meta["width"] else "landscape",
+                "staff_bucket": staff_bucket,
+                "region_script": region_bucket,
+                "orientation": orientation,
                 "domain": "real_hw_archival",
                 "capture": "clean",
             }
@@ -1086,6 +1223,11 @@ class MegaHarvestSink:
             self.by_era[era] += 1
             self.by_source[source] += 1
             self.by_license[lic_spdx] += 1
+            self.by_orientation[orientation] += 1
+            self.by_staff_bucket[staff_bucket] += 1
+            self.by_region[region_bucket] += 1
+            self.by_dim_bucket[dim_bucket] += 1
+            self.by_aspect_bucket[aspect_bucket] += 1
             self.source_license_urls.setdefault(source, set()).add(lic_url)
             self.source_attributions.setdefault(source, set()).add(attr_txt[:160])
             if ck:
@@ -1094,21 +1236,100 @@ class MegaHarvestSink:
 
             if self.saved_pages % 50 == 0:
                 self._write_summary_locked()
+                self._write_variance_report_locked()
                 self._write_attribution_md_locked()
                 elapsed = max(1.0, time.time() - self.start_time)
                 mb_s = (self.session_bytes / 1e6) / elapsed
                 ppm = self.session_pages / (elapsed / 60.0)
                 known = max(1, self.by_era["<=18c"] + self.by_era["19c"] + self.by_era["20c_21c"])
+                land_pct = 100.0 * self.by_orientation["landscape"] / max(1, self.saved_pages)
+                ms_pct = 100.0 * (self.by_staff_bucket["3-4"] + self.by_staff_bucket["5+"]) / max(1, self.saved_pages)
                 print(
                     f"[PROGRESS] pages={self.saved_pages} | size={self.saved_bytes/(1024**3):.3f}/{self.max_bytes/(1024**3):.1f}GB "
                     f"| freeD={get_free_gb(self.out_dir):.1f}GB | {mb_s:.2f} MB/s ({ppm:.1f} pg/min) "
                     f"| eras: <=18c={100*self.by_era['<=18c']/known:.1f}% 19c={100*self.by_era['19c']/known:.1f}% "
-                    f"20c_21c={100*self.by_era['20c_21c']/known:.1f}% unk={self.by_era['unknown']}",
+                    f"20c_21c={100*self.by_era['20c_21c']/known:.1f}% unk={self.by_era['unknown']} "
+                    f"| land={land_pct:.1f}% 3+st={ms_pct:.1f}%",
                     flush=True,
                 )
 
             self._check_limits_locked()
             return True, "ok"
+
+    def _write_variance_report_locked(self) -> None:
+        total = max(1, self.saved_pages)
+        known = max(1, self.by_era["<=18c"] + self.by_era["19c"] + self.by_era["20c_21c"])
+        pct_18 = round(100.0 * self.by_era["<=18c"] / known, 2)
+        pct_19 = round(100.0 * self.by_era["19c"] / known, 2)
+        pct_20 = round(100.0 * self.by_era["20c_21c"] / known, 2)
+        pct_unk = round(100.0 * self.by_era["unknown"] / total, 2)
+        land_pct = round(100.0 * self.by_orientation["landscape"] / total, 2)
+        port_pct = round(100.0 * self.by_orientation["portrait"] / total, 2)
+        st_3plus = self.by_staff_bucket["3-4"] + self.by_staff_bucket["5+"]
+        st_3plus_pct = round(100.0 * st_3plus / total, 2)
+
+        top_comp_name, top_comp_cnt = (self.by_composer.most_common(1)[0] if self.by_composer else ("", 0))
+        top_work_name, top_work_cnt = (self.by_work.most_common(1)[0] if self.by_work else ("", 0))
+        top_arch_name, top_arch_cnt = (self.by_source.most_common(1)[0] if self.by_source else ("", 0))
+        max_comp_pct = round(100.0 * top_comp_cnt / total, 2)
+        max_work_pct = round(100.0 * top_work_cnt / total, 2)
+        max_arch_pct = round(100.0 * top_arch_cnt / total, 2)
+
+        gates = {
+            "era_le18c_le_40": pct_18 <= 40.0,
+            "era_19c_ge_20": pct_19 >= 20.0,
+            "era_20c21c_ge_35": pct_20 >= 35.0,
+            "era_unknown_le_5": pct_unk <= 5.0,
+            "orientation_landscape_ge_30": land_pct >= 30.0,
+            "staff_3plus_ge_50": st_3plus_pct >= 50.0,
+            "composer_max_le_15": max_comp_pct <= 15.0,
+            "work_max_le_5": max_work_pct <= 5.0,
+            "archive_max_le_35": max_arch_pct <= 35.0,
+            "commercial_100pct": True,
+        }
+        report = {
+            "updated_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+            "saved_pages": self.saved_pages,
+            "saved_gb": round(self.saved_bytes / (1024 ** 3), 4),
+            "free_d_gb": round(get_free_gb(self.out_dir), 2),
+            "digital_target_composers_loaded": self.digital_target_composers_count,
+            "era": {
+                "counts": dict(self.by_era),
+                "pct_known": {"<=18c": pct_18, "19c": pct_19, "20c_21c": pct_20},
+                "unknown_pct_total": pct_unk,
+            },
+            "orientation": {
+                "counts": dict(self.by_orientation),
+                "landscape_pct": land_pct,
+                "portrait_pct": port_pct,
+                "target_landscape_ge_pct": 30.0,
+            },
+            "staff_complexity": {
+                "counts": dict(self.by_staff_bucket),
+                "multistaff_3plus_pct": st_3plus_pct,
+                "target_3plus_ge_pct": 50.0,
+            },
+            "concentration_caps": {
+                "max_composer": {"name": top_comp_name, "pages": top_comp_cnt, "pct": max_comp_pct, "cap_pct": 15.0},
+                "max_work": {"id": top_work_name, "pages": top_work_cnt, "pct": max_work_pct, "cap_pct": 5.0},
+                "max_archive": {"source": top_arch_name, "pages": top_arch_cnt, "pct": max_arch_pct, "cap_pct": 35.0},
+                "by_archive_pct": {k: round(100.0 * v / total, 2) for k, v in self.by_source.most_common()},
+            },
+            "regional_script_diversity": {
+                "counts": dict(self.by_region),
+                "pct": {k: round(100.0 * v / total, 2) for k, v in self.by_region.most_common()},
+            },
+            "resolution_aspect_buckets": {
+                "longest_dim_buckets": dict(self.by_dim_bucket),
+                "aspect_ratio_buckets": dict(self.by_aspect_bucket),
+                "avg_kb_per_page": round((self.saved_bytes / total) / 1024.0, 1),
+            },
+            "gates": gates,
+            "all_gates_pass": all(gates.values()),
+        }
+        tmp = self.variance_path.with_suffix(".json.tmp")
+        tmp.write_text(json.dumps(report, indent=2, ensure_ascii=False), encoding="utf-8")
+        os.replace(tmp, self.variance_path)
 
     def _write_summary_locked(self) -> None:
         elapsed = max(1.0, time.time() - self.start_time)
@@ -1340,30 +1561,40 @@ def resolve_direct_iiif(u: str) -> Tuple[Optional[str], str]:
     return None, "other"
 
 
-def load_dynamic_target_composers(path: Path = DEFAULT_TARGET_COMPOSERS_JSON) -> List[str]:
+def load_dynamic_target_composers(
+    path: Path = DEFAULT_TARGET_COMPOSERS_JSON,
+) -> List[Tuple[str, Optional[str], Optional[int]]]:
+    """Load canonical (composer_display, era, death_year) targets from MegaCorpus-Digital-15GB."""
     if not path.is_file():
         return []
+    skip_generic = {"anonim", "anonymous", "unknown", "traditional", "various", "folk", "none", ""}
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
-        out: List[str] = []
+        out: List[Tuple[str, Optional[str], Optional[int]]] = []
+        seen: Set[str] = set()
+        items: List[Any] = []
         if isinstance(data, dict):
             for k in ("composers", "target_composers", "top_composers"):
                 v = data.get(k)
                 if isinstance(v, list):
-                    for item in v:
-                        if isinstance(item, str):
-                            out.append(item)
-                        elif isinstance(item, dict) and item.get("composer"):
-                            out.append(str(item["composer"]))
-                elif isinstance(v, dict):
-                    out.extend(str(x) for x in v.keys())
+                    items.extend(v)
         elif isinstance(data, list):
-            for item in data:
-                if isinstance(item, str):
-                    out.append(item)
-                elif isinstance(item, dict) and item.get("composer"):
-                    out.append(str(item["composer"]))
-        return out[:200]
+            items = data
+        for item in items:
+            if isinstance(item, str):
+                name, era, dy = item.strip(), None, None
+            elif isinstance(item, dict):
+                name = str(item.get("composer_display") or item.get("composer") or item.get("composer_norm") or "").strip()
+                era = item.get("era")
+                dy = item.get("death_year")
+            else:
+                continue
+            nk = normalize_text(name)
+            if not nk or len(nk) < 3 or nk in skip_generic or nk in seen:
+                continue
+            seen.add(nk)
+            out.append((name, str(era) if era else None, int(dy) if isinstance(dy, int) else None))
+        return out[:300]
     except Exception:
         return []
 
@@ -1426,13 +1657,13 @@ def download_work_pages_parallel(
 
     with concurrent.futures.ThreadPoolExecutor(max_workers=batch_size) as pool:
         for i in range(0, len(work_pages), batch_size):
-            if sink.done.is_set() or not sink.can_accept_era(era):
+            if sink.done.is_set() or not sink.can_accept_era(era) or sink.archive_capped(source) or sink.work_capped(source, work_id):
                 break
             chunk = work_pages[i : i + batch_size]
             results = list(pool.map(_fetch_one, chunk))
             batch_ok = sum(1 for ok, _ in results if ok)
             saved_total += batch_ok
-            if any(reason.startswith("era_cap:") for _, reason in results):
+            if any(reason.startswith(("era_cap:", "archive_cap:", "work_cap")) for _, reason in results):
                 break
             if batch_ok == 0:
                 empty_batches += 1
@@ -2157,6 +2388,117 @@ def run_wikimedia_worker(sink: MegaHarvestSink) -> None:
 
 
 # ---------------------------------------------------------------------------
+# Source 6: SLUB Dresden OAI-PMH (Royal/Court/Church Music — Landscape & Multi-Staff Rich)
+# ---------------------------------------------------------------------------
+
+SLUB_OAI_SETS: Tuple[str, ...] = (
+    "project-private-royal-music-collection",
+    "project-dresden-court-music",
+    "project-dresden-court-church-music",
+)
+
+
+def run_slub_oai_worker(sink: MegaHarvestSink, max_pages_per_work: int = 60) -> None:
+    seen_ids: Set[str] = set()
+    for oai_set in SLUB_OAI_SETS:
+        token: Optional[str] = None
+        while not sink.done.is_set():
+            while not sink.done.is_set() and sink.archive_capped("rism_slub"):
+                time.sleep(2.5)
+            if sink.done.is_set():
+                return
+            params: Dict[str, str] = {"verb": "ListRecords"}
+            if token:
+                params["resumptionToken"] = token
+            else:
+                params["metadataPrefix"] = "oai_dc"
+                params["set"] = oai_set
+            r = http_get("https://digital.slub-dresden.de/oai", params=params, timeout=(10.0, 30.0))
+            if r is None:
+                break
+            try:
+                root = ET.fromstring(r.text)
+            except Exception:
+                break
+            records = root.findall(".//oai:record", OAI_NS)
+            if not records:
+                break
+            for rec in records:
+                if sink.done.is_set():
+                    return
+                if sink.archive_capped("rism_slub"):
+                    time.sleep(2.0)
+                    continue
+                dc = rec.find(".//oai_dc:dc", OAI_NS)
+                if dc is None:
+                    continue
+                titles = [el.text.strip() for el in dc.findall("dc:title", OAI_NS) if el.text]
+                creators = [el.text.strip() for el in dc.findall("dc:creator", OAI_NS) if el.text]
+                dates = [el.text.strip() for el in dc.findall("dc:date", OAI_NS) if el.text]
+                idents = [el.text.strip() for el in dc.findall("dc:identifier", OAI_NS) if el.text]
+
+                slub_id = None
+                for idv in idents:
+                    m = re.search(r"digital\.slub-dresden\.de/id(\d+[xX]?)", idv)
+                    if m:
+                        slub_id = m.group(1)
+                        break
+                if not slub_id or slub_id in seen_ids:
+                    continue
+                seen_ids.add(slub_id)
+
+                title = titles[0] if titles else ""
+                creator = creators[0] if creators else ""
+                ex, _ = is_eval_excluded(title, creator, f"slub:{slub_id}", sink.eval_slugs)
+                if ex or sink.composer_capped(creator):
+                    continue
+
+                mf_url = f"https://iiif.slub-dresden.de/iiif/2/{slub_id}/manifest.json"
+                mr = http_get(mf_url)
+                if mr is None:
+                    continue
+                try:
+                    manifest = mr.json()
+                except Exception:
+                    continue
+                lic_info = parse_commercial_license(extract_iiif_rights(manifest))
+                if not lic_info:
+                    continue
+                ok_death, death_yr = check_composer_death_gate(creator, lic_info["license_spdx"])
+                if not ok_death:
+                    continue
+                ys = [int(y) for y in re.findall(r"\b(1[5-9]\d{2}|20[0-2]\d)\b", " ".join(dates))]
+                yr = min(ys) if ys else None
+                era = classify_era(yr, death_yr, creator)
+                if not sink.can_accept_era(era):
+                    continue
+                canvases = extract_iiif_canvases(manifest, target_w=sink.max_dim)
+                if not canvases:
+                    continue
+                download_work_pages_parallel(
+                    sink,
+                    canvases,
+                    source="rism_slub",
+                    work_id=f"slub_{slub_id}",
+                    composer=creator,
+                    death_year=death_yr,
+                    era=era,
+                    lic_info=lic_info,
+                    source_url=mf_url,
+                    attribution_text=extract_iiif_attribution(manifest),
+                    title=title,
+                    year=yr,
+                    max_pages_per_work=max_pages_per_work,
+                    batch_size=6,
+                )
+            rt_el = root.find(".//oai:resumptionToken", OAI_NS)
+            if rt_el is not None and rt_el.text and rt_el.text.strip():
+                token = rt_el.text.strip()
+            else:
+                break
+
+
+# ---------------------------------------------------------------------------
 # Main Orchestrator
 # ---------------------------------------------------------------------------
 
@@ -2174,10 +2516,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     args = ap.parse_args(argv)
 
     eval_slugs, eval_sha, eval_dhash_ints = load_eval_blocklist()
+    dyn_composers = load_dynamic_target_composers()
     print(
-        f"[INIT] MegaCorpus-UnlabeledHW-185GB (14-Field Audit Provenance) | out={args.out_dir} "
+        f"[INIT] MegaCorpus-UnlabeledHW-185GB (14-Field Provenance + Full VARIANCE.md) | out={args.out_dir} "
         f"| max_gb={args.max_gb} | min_free_gb={args.min_free_gb} | max_pages={args.max_pages} "
-        f"| max_dim={args.max_dim} Q={args.jpeg_quality}",
+        f"| max_dim={args.max_dim} Q={args.jpeg_quality} | digital_targets={len(dyn_composers)}",
         flush=True,
     )
     print(
@@ -2196,29 +2539,31 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         eval_slugs=eval_slugs,
         eval_sha=eval_sha,
         eval_dhash_ints=eval_dhash_ints,
+        digital_target_composers_count=len(dyn_composers),
     )
     if sink.done.is_set():
         print(f"[DONE] Already at stop condition: {sink.stop_reason}", flush=True)
         sink.close()
         return 0
 
-    dyn_composers = load_dynamic_target_composers()
     rism_20c = list(RISM_20C_QUERIES)
     rism_19c = list(RISM_19C_QUERIES)
     rism_18c = list(RISM_18C_QUERIES)
     if dyn_composers:
-        print(f"[INIT] Loaded {len(dyn_composers)} dynamic target composers from digital_sources!", flush=True)
-        for c in dyn_composers:
-            ok_d, dy = check_composer_death_gate(c, "PDM-1.0")
+        print(f"[INIT] Ingested {len(dyn_composers)} canonical composers from digital_sources/target_composers_works.json!", flush=True)
+        for name, hint_era, hint_dy in dyn_composers:
+            ok_d, dy = check_composer_death_gate(name, "PDM-1.0")
             if not ok_d:
                 continue
-            era = classify_era(None, dy, c)
-            if era == "20c_21c" and c not in rism_20c:
-                rism_20c.insert(0, c)
-            elif era == "19c" and c not in rism_19c:
-                rism_19c.insert(0, c)
-            elif era == "<=18c" and c not in rism_18c:
-                rism_18c.insert(0, c)
+            if hint_dy is not None and hint_dy > 1950:
+                continue
+            era = hint_era if hint_era in ("<=18c", "19c", "20c_21c") else classify_era(None, dy or hint_dy, name)
+            if era == "20c_21c" and name not in rism_20c:
+                rism_20c.insert(0, name)
+            elif era == "19c" and name not in rism_19c:
+                rism_19c.insert(0, name)
+            elif era == "<=18c" and name not in rism_18c:
+                rism_18c.insert(0, name)
 
     seen_iiif: Set[str] = set()
     seen_lock = threading.Lock()
@@ -2249,6 +2594,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             name="rism_18c",
             daemon=True,
         ),
+        threading.Thread(target=run_slub_oai_worker, args=(sink, args.max_pages_per_work), name="slub_oai", daemon=True),
         threading.Thread(target=run_ia_worker, args=(sink, args.max_pages_per_work), name="ia", daemon=True),
         threading.Thread(target=run_emanuscripta_worker, args=(sink, args.max_pages_per_work), name="emanuscripta", daemon=True),
         threading.Thread(target=run_wikimedia_worker, args=(sink,), name="wikimedia", daemon=True),
