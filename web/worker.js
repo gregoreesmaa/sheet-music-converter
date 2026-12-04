@@ -20,6 +20,7 @@ import {
   runV2DynamicDecodeLoop,
   runV2NpuStaticDecodeLoop,
   detectRepetitionLoop,
+  computeSafeWebGpuMaxDim,
 } from './v2_runtime.js';
 import { shouldForwardClientLog } from './log_filter.js';
 import { buildStagePayload } from './stage_log.js';
@@ -2387,11 +2388,11 @@ async function fetchJsonOptional(url) {
 // One `requestAdapter()` call only — never re-probed per stage.
 async function detectWebGpu() {
   if (typeof navigator === 'undefined' || !('gpu' in navigator)) {
-    return { hasWebGpu: false, shaderF16: false, adapter: null };
+    return { hasWebGpu: false, shaderF16: false, adapter: null, limits: null };
   }
   try {
     const adapter = await navigator.gpu.requestAdapter();
-    if (!adapter) return { hasWebGpu: false, shaderF16: false, adapter: null };
+    if (!adapter) return { hasWebGpu: false, shaderF16: false, adapter: null, limits: null };
     let shaderF16 = false;
     try {
       shaderF16 = adapter.features.has('shader-f16');
@@ -2412,9 +2413,21 @@ async function detectWebGpu() {
     } catch {
       adapterInfo = null;
     }
-    return { hasWebGpu: true, shaderF16, adapter: adapterInfo };
+    let limits = null;
+    try {
+      const lim = adapter.limits;
+      if (lim) {
+        limits = {
+          maxStorageBufferBindingSize: Number(lim.maxStorageBufferBindingSize) || 0,
+          maxBufferSize: Number(lim.maxBufferSize) || 0,
+        };
+      }
+    } catch {
+      limits = null;
+    }
+    return { hasWebGpu: true, shaderF16, adapter: adapterInfo, limits };
   } catch {
-    return { hasWebGpu: false, shaderF16: false, adapter: null };
+    return { hasWebGpu: false, shaderF16: false, adapter: null, limits: null };
   }
 }
 
@@ -2454,12 +2467,15 @@ async function createOrtSessionTimed(ort, url, provider, extraOpts = {}, tag = '
 }
 
 function postTargetSelection(selected, caps) {
+  const maxStorageBufferBindingSize = caps?.limits?.maxStorageBufferBindingSize || 0;
+  const maxBufferSize = caps?.limits?.maxBufferSize || 0;
   if (!selected) {
     sendStageLog('selectV2Target', {
       ok: false,
       modelDir: state.modelRoot,
       modelKey: state.modelKey,
       shaderF16: Boolean(caps && caps.shaderF16),
+      maxStorageBufferBindingSize,
     });
     return;
   }
@@ -2471,6 +2487,8 @@ function postTargetSelection(selected, caps) {
     precision: selected.precision,
     encoderFile: selected.encoderFile,
     shaderF16: Boolean(caps && caps.shaderF16),
+    maxStorageBufferBindingSize,
+    maxBufferSize,
     caps: { ...(caps || {}) },
   });
 }
@@ -2569,6 +2587,14 @@ function argmaxLastSlice(logitsData, vocabSize) {
 }
 
 async function handleInit(msg = {}) {
+  // Release any prior ORT sessions on re-init / model switch so old 390 MB
+  // weights + GPU buffers are never leaked across session reloads.
+  try { if (state.encoderSession?.release) await state.encoderSession.release(); } catch (_) {}
+  try { if (state.decoderSession?.release) await state.decoderSession.release(); } catch (_) {}
+  state.encoderSession = null;
+  state.decoderSession = null;
+  state.modelsReady = false;
+
   // Model root is selectable per init (default preserves the shipped student):
   // e.g. { modelDir: './models/iter14' } loads iter14's manifest + vocab + ONNX.
   state.modelRoot = String(msg?.modelDir || './models').replace(/\/+$/, '');
@@ -2606,13 +2632,14 @@ async function handleInit(msg = {}) {
     state.numThreads = threads;
 
     const gpu = msg?.forceBackend === 'wasm'
-      ? { hasWebGpu: false, shaderF16: false, adapter: null }
+      ? { hasWebGpu: false, shaderF16: false, adapter: null, limits: null }
       : await detectWebGpu();
     const hasWebNn = detectWebNn();
     state.capabilities = {
       webgpu: gpu.hasWebGpu,
       shaderF16: gpu.shaderF16,
       adapter: gpu.adapter || null,
+      limits: gpu.limits || null,
       webnn: hasWebNn,
       wasm: true,
     };
@@ -2720,6 +2747,19 @@ async function handleInit(msg = {}) {
       }
 
       state.modelsReady = true;
+      const requestedMaxDim = Math.max(Number(state.vocab.maxDim || state.modelIo.max_dim || 1536), 1536);
+      const safeDimInfo = computeSafeWebGpuMaxDim({
+        backend: state.backend,
+        requestedMaxDim,
+        maxStorageBufferBindingSize: state.capabilities.limits?.maxStorageBufferBindingSize ?? null,
+        maxBufferSize: state.capabilities.limits?.maxBufferSize ?? null,
+        nHeads: state.vocab.nHeads || state.modelIo.n_heads || 12,
+        anisoPatchMerger: Boolean(v2Manifest.model?.aniso_patch_merger),
+        chunkedSdpaQ: state.v2Target?.entry?.chunked_sdpa_q ?? null,
+      });
+      if (safeDimInfo.exceedsHardwareLimit) {
+        sendWorkerLog('warn', `WebGPU maxStorageBufferBindingSize=${state.capabilities.limits?.maxStorageBufferBindingSize || 0} is below optimal attention buffer size; clamping maxDim=${safeDimInfo.maxDim} (safeMaxNMem=${safeDimInfo.safeMaxNMem})`);
+      }
       self.postMessage({
         type: 'models-ready',
         arch: 'uni_omr_v2',
@@ -2729,7 +2769,8 @@ async function handleInit(msg = {}) {
         numThreads: state.numThreads,
         useMtp: state.useMtp,
         mtpK: state.mtpK,
-        maxDim: state.vocab.maxDim || state.modelIo.max_dim || 1280,
+        maxDim: safeDimInfo.maxDim,
+        safeMaxNMem: safeDimInfo.safeMaxNMem,
         maxTokens: state.modelIo.max_tokens || DEFAULT_MAX_TOKENS,
       });
       return;
@@ -2880,8 +2921,12 @@ async function handleRecognizePage(msg) {
   let nMem = 0;
 
   try {
-    const nchw = new Float32Array(nchwBuffer);
-    imgTensor = new ort.Tensor('float32', nchw, [1, 3, height, width]);
+    const maxStorageBufferBindingSize = state.capabilities.limits?.maxStorageBufferBindingSize || 0;
+    {
+      const nchw = new Float32Array(nchwBuffer);
+      imgTensor = new ort.Tensor('float32', nchw, [1, 3, height, width]);
+    }
+    msg.nchwBuffer = null;
 
     self.postMessage({
       type: 'progress',
@@ -2909,7 +2954,14 @@ async function handleRecognizePage(msg) {
     // Posted once per init; headless stalls before this line stay distinguishable.
     if (!state.firstEncodeLogged) {
       state.firstEncodeLogged = true;
-      sendStageLog('first-encode', { ok: true, provider: state.backend, ms: encMs, nMem });
+      sendStageLog('first-encode', {
+        ok: true,
+        provider: state.backend,
+        ms: encMs,
+        image: `${width}x${height}`,
+        nMem,
+        maxStorageBufferBindingSize,
+      });
     }
 
     const encodeMs = performance.now() - t0;
@@ -2920,9 +2972,11 @@ async function handleRecognizePage(msg) {
     }
 
     stage = 'decoding';
-    for (let i = 0; i < nLayers; i++) {
-      pastK.push(new ort.Tensor('float32', new Float32Array(0), [1, nKvHeads, 0, headDim]));
-      pastV.push(new ort.Tensor('float32', new Float32Array(0), [1, nKvHeads, 0, headDim]));
+    if (!state.isV2) {
+      for (let i = 0; i < nLayers; i++) {
+        pastK.push(new ort.Tensor('float32', new Float32Array(0), [1, nKvHeads, 0, headDim]));
+        pastV.push(new ort.Tensor('float32', new Float32Array(0), [1, nKvHeads, 0, headDim]));
+      }
     }
 
     const generatedIds = [];
@@ -2933,6 +2987,8 @@ async function handleRecognizePage(msg) {
     let curId = bosId;
     let systemCount = 1;
     let stoppedByLoop = false;
+    let loopPeriod = null;
+    let rawDecodeTokens = 0;
     let decodeSteps = 0;
     const decodeStart = performance.now();
 
@@ -3031,15 +3087,18 @@ async function handleRecognizePage(msg) {
       }
 
       decodeSteps = Number(v2Res.steps || 0);
+      rawDecodeTokens = Number(v2Res.rawTokens || v2Res.tokenIds.length || 0);
       for (const tokId of v2Res.tokenIds) {
         emitToken(tokId);
       }
       if (v2Res.stoppedByLoop) {
         stoppedByLoop = true;
+        loopPeriod = v2Res.loopPeriod ?? null;
       } else {
         const loopCheck = detectRepetitionLoop(generatedIds, idToToken);
         if (loopCheck.detected) {
           stoppedByLoop = true;
+          loopPeriod = loopCheck.period ?? null;
           generatedTokens.length = Math.max(0, loopCheck.cutAt);
         }
       }
@@ -3261,23 +3320,29 @@ async function handleRecognizePage(msg) {
       : sanitizedRaw;
     const tailState = extractPageTailState(sanitizedBekern);
     const finalTokenCount = sanitizedBekern ? sanitizedBekern.split(/\s+/).length : 0;
+    const effectiveGenTokens = Math.max(rawDecodeTokens, finalTokenCount);
     const decodeMs = performance.now() - decodeStart;
-    const tokPerSec = finalTokenCount / Math.max(0.001, decodeMs / 1000);
+    const tokPerSec = effectiveGenTokens / Math.max(0.001, decodeMs / 1000);
 
     // Log first-decode AFTER decoding finishes with real token count & throughput.
     if (!state.firstDecodeLogged) {
       state.firstDecodeLogged = true;
-      sendStageLog('first-decode', {
+      const firstDecPayload = {
         ok: true,
         provider: state.backend,
         ms: Math.round(decodeMs),
         encodeMs: Math.round(encMs),
+        image: `${width}x${height}`,
         tokens: finalTokenCount,
+        rawTokens: effectiveGenTokens,
         steps: decodeSteps || currentStep + 1,
         tokPerSec: Number(tokPerSec.toFixed(1)),
         stoppedByLoop,
         nMem,
-      });
+        maxStorageBufferBindingSize,
+      };
+      if (loopPeriod !== null) firstDecPayload.loopPeriod = loopPeriod;
+      sendStageLog('first-decode', firstDecPayload);
     }
 
     self.postMessage({
@@ -3319,12 +3384,16 @@ async function handleRecognizePage(msg) {
     });
   } finally {
     if (imgTensor && typeof imgTensor.dispose === 'function') imgTensor.dispose();
+    imgTensor = null;
     for (const t of pastK) if (t && typeof t.dispose === 'function') t.dispose();
     for (const t of pastV) if (t && typeof t.dispose === 'function') t.dispose();
+    pastK = [];
+    pastV = [];
     if (encOutputs) {
       for (const t of Object.values(encOutputs)) {
         if (t && typeof t.dispose === 'function') t.dispose();
       }
+      encOutputs = null;
     }
   }
 }

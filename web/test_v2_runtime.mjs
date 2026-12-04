@@ -4,6 +4,7 @@ import {
   runV2DynamicDecodeLoop,
   runV2NpuStaticDecodeLoop,
   computeAreaBudgetDims,
+  computeSafeWebGpuMaxDim,
   detectRepetitionLoop,
 } from './v2_runtime.js';
 import {
@@ -857,6 +858,196 @@ function testMultiStaffRepetitionLoop() {
   console.log('[PASS] Test 9: multi-staff detectRepetitionLoop (15-staff bar-rest <staff> safe; genuine loops still caught)');
 }
 
+function testSafeWebGpuMaxDim() {
+  const GIB = 1024 * 1024 * 1024;
+  const MIB = 1024 * 1024;
+
+  // 1. Desktop RTX 4080 SUPER (2 GiB storage limit, 4 GiB buffer limit) with aniso_patch_merger=true
+  const r4080 = computeSafeWebGpuMaxDim({
+    backend: 'webgpu',
+    requestedMaxDim: 1536,
+    maxStorageBufferBindingSize: 2 * GIB,
+    maxBufferSize: 4 * GIB,
+    nHeads: 12,
+    anisoPatchMerger: true,
+    chunkedSdpaQ: null,
+  });
+  assert.equal(r4080.exceedsHardwareLimit, false);
+  assert.ok(r4080.safeMaxNMem <= 5100, `safeMaxNMem (${r4080.safeMaxNMem}) must stay strictly below 5148 fast-zone / 6144 cliff`);
+  assert.ok(r4080.attnBudgetBytes <= Math.floor(1.15 * GIB));
+  assert.equal(r4080.maxDim % 16, 0);
+  const land4080 = computeAreaBudgetDims(2480, 1754, { maxDim: r4080.maxDim, maxEdge: 2048, minLongEdge: Math.min(1280, r4080.maxDim) });
+  assert.equal(land4080.targetW, 1280);
+  assert.equal(land4080.targetH, 896);
+  const estPatches = (land4080.targetW / 16) * (land4080.targetH / 8);
+  assert.ok(estPatches * 0.56 <= r4080.safeMaxNMem, `estimated dense nMem (${estPatches * 0.56}) must fit safeMaxNMem (${r4080.safeMaxNMem})`);
+  // Wide 2:1 landscape still gets wider long edge (> 1280) at same safe pixel budget
+  const wide4080 = computeAreaBudgetDims(4000, 2000, { maxDim: r4080.maxDim, maxEdge: 2048 });
+  assert.ok(wide4080.targetW >= 1488, `wide landscape should exceed 1280 long edge (got ${wide4080.targetW})`);
+
+  // 2. Non-aniso model (16x16 patches -> 2x patch area) gets full high-res (~1520)
+  const rNonAniso = computeSafeWebGpuMaxDim({
+    backend: 'webgpu',
+    requestedMaxDim: 1536,
+    maxStorageBufferBindingSize: 2 * GIB,
+    maxBufferSize: 4 * GIB,
+    nHeads: 12,
+    anisoPatchMerger: false,
+  });
+  assert.ok(rNonAniso.maxDim >= 1504, `non-aniso should stay high-res (got ${rNonAniso.maxDim})`);
+
+  // 3. 1 GiB storage limit GPU (e.g. Apple Silicon / Vulkan) clamps tighter
+  const r1Gib = computeSafeWebGpuMaxDim({
+    backend: 'webgpu',
+    requestedMaxDim: 1536,
+    maxStorageBufferBindingSize: 1 * GIB,
+    maxBufferSize: 2 * GIB,
+    nHeads: 12,
+    anisoPatchMerger: true,
+  });
+  assert.ok(r1Gib.attnBudgetBytes <= 768 * MIB);
+  assert.ok(r1Gib.safeMaxNMem <= 4096);
+  assert.ok(r1Gib.maxDim < r4080.maxDim);
+
+  // 4. Spec-min 128 MiB storage limit flags exceedsHardwareLimit and holds floor (896)
+  const r128Mib = computeSafeWebGpuMaxDim({
+    backend: 'webgpu',
+    requestedMaxDim: 1536,
+    maxStorageBufferBindingSize: 128 * MIB,
+    maxBufferSize: 256 * MIB,
+    nHeads: 12,
+    anisoPatchMerger: true,
+  });
+  assert.equal(r128Mib.exceedsHardwareLimit, true);
+  assert.equal(r128Mib.maxDim, 896);
+
+  // 5. WASM/CPU backend (chunked SDPA) caps at 1280; WebGPU with chunkedSdpaQ keeps 1536
+  const rWasm = computeSafeWebGpuMaxDim({ backend: 'wasm', requestedMaxDim: 1536, anisoPatchMerger: true });
+  assert.equal(rWasm.maxDim, 1280);
+  const rChunked = computeSafeWebGpuMaxDim({ backend: 'webgpu', requestedMaxDim: 1536, chunkedSdpaQ: 256, anisoPatchMerger: true });
+  assert.equal(rChunked.maxDim, 1536);
+
+  console.log(`[PASS] Test 10: computeSafeWebGpuMaxDim (4080S aniso->${r4080.maxDim}/${land4080.targetW}x${land4080.targetH}, 1GiB->${r1Gib.maxDim}, 128MiB->${r128Mib.maxDim}+warn, wasm->${rWasm.maxDim})`);
+}
+
+async function testZeroLeakMultiPageAndLoopTelemetry() {
+  const VOCAB = 16;
+  const BOS = 14;
+  const EOS = 15;
+  const LAYERS = 2;
+  const KV_HEADS = 2;
+  const HEAD_DIM = 8;
+
+  const allTensors = [];
+  const track = (t) => {
+    allTensors.push(t);
+    return t;
+  };
+  const trackingOrt = {
+    Tensor: class extends MockTensor {
+      constructor(type, data, dims) {
+        super(type, data, dims, { gpuResident: false });
+        allTensors.push(this);
+      }
+    },
+  };
+
+  // Run 3 normal pages + 1 error-throwing page; every single created tensor must be disposed.
+  for (let page = 0; page < 4; page++) {
+    const crossKv = {};
+    for (let i = 0; i < LAYERS; i++) {
+      crossKv[`cross_k_${i}`] = track(new MockTensor('float32', null, [1, KV_HEADS, 8, HEAD_DIM], { gpuResident: true }));
+      crossKv[`cross_v_${i}`] = track(new MockTensor('float32', null, [1, KV_HEADS, 8, HEAD_DIM], { gpuResident: true }));
+    }
+    let step = 0;
+    const decoderSession = {
+      async run(feeds) {
+        step += 1;
+        if (page === 3 && step === 2) {
+          throw new Error('simulated OOM at step 2');
+        }
+        const T = feeds.token_ids.dims[1];
+        const stepPos = Number(feeds.step_pos.data[0]);
+        const out = {
+          logits: track(makeOneHotLogits(VOCAB, step === 3 ? [EOS] : Array(T).fill(1))),
+          text_gate_prob: track(new MockTensor('float32', new Float32Array(T), [1, T, 1])),
+        };
+        for (let i = 0; i < LAYERS; i++) {
+          out[`present_k_${i}`] = track(new MockTensor('float32', null, [1, KV_HEADS, stepPos + T, HEAD_DIM], { gpuResident: true }));
+          out[`present_v_${i}`] = track(new MockTensor('float32', null, [1, KV_HEADS, stepPos + T, HEAD_DIM], { gpuResident: true }));
+        }
+        return out;
+      },
+    };
+    try {
+      await runV2DynamicDecodeLoop({
+        decoderSession,
+        crossKv,
+        bosId: BOS,
+        eosId: EOS,
+        maxTokens: 16,
+        mtpK: 1,
+        ort: trackingOrt,
+      });
+    } catch (err) {
+      assert.equal(page, 3, `Unexpected error on page ${page}: ${err}`);
+    } finally {
+      for (const t of Object.values(crossKv)) t.dispose();
+    }
+  }
+  const leaked = allTensors.filter((t) => !t.disposed);
+  assert.equal(leaked.length, 0, `Expected 0 leaked tensors across 4 pages (incl. error path), found ${leaked.length}`);
+
+  // Verify non-structural note loop on 15-staff score aborts promptly (< 384 tokens)
+  // AND runV2DynamicDecodeLoop returns accurate rawTokens + loopPeriod + loopCutAt.
+  const vocab = ['<pad>', '<bos>', '<eos>', '<part>', '<staff-def>', 'clef-G-2', '<staff>', 'bar-rest', 'bar', 'quarter', 'C', '4'];
+  const id = Object.fromEntries(vocab.map((t, i) => [t, i]));
+  const prefix15 = [];
+  for (let s = 0; s < 15; s++) prefix15.push(id['<part>'], id['<staff-def>'], id['clef-G-2']);
+  const noteLoop15 = [...prefix15];
+  for (let i = 0; i < 23; i++) noteLoop15.push(id['quarter'], id['C'], id['4']);
+  assert.ok(noteLoop15.length < 200, 'test sequence should be well below 384');
+  const lc = detectRepetitionLoop(noteLoop15, vocab);
+  assert.equal(lc.detected, true, 'non-structural note loop on 15-staff score must abort promptly before 384 tokens');
+  assert.equal(lc.period, 3);
+
+  // Verify loop telemetry in runV2DynamicDecodeLoop
+  const loopCrossKv = {
+    cross_k_0: new MockTensor('float32', null, [1, 2, 4, 8], { gpuResident: true }),
+    cross_v_0: new MockTensor('float32', null, [1, 2, 4, 8], { gpuResident: true }),
+  };
+  let loopStep = 0;
+  const seq = [id['quarter'], id['C'], id['4']];
+  const loopSession = {
+    async run(feeds) {
+      const tok = seq[loopStep % 3];
+      loopStep += 1;
+      const stepPos = Number(feeds.step_pos.data[0]);
+      return {
+        logits: makeOneHotLogits(vocab.length, [tok]),
+        present_k_0: new MockTensor('float32', null, [1, 2, stepPos + 1, 8], { gpuResident: true }),
+        present_v_0: new MockTensor('float32', null, [1, 2, stepPos + 1, 8], { gpuResident: true }),
+      };
+    },
+  };
+  const loopRes = await runV2DynamicDecodeLoop({
+    decoderSession: loopSession,
+    crossKv: loopCrossKv,
+    bosId: id['<bos>'],
+    eosId: id['<eos>'],
+    maxTokens: 200,
+    mtpK: 1,
+    ort: mockOrt,
+    idToToken: vocab,
+  });
+  assert.equal(loopRes.stoppedByLoop, true);
+  assert.equal(loopRes.loopPeriod % 3, 0, `loopPeriod (${loopRes.loopPeriod}) should be a multiple of 3`);
+  assert.ok(loopRes.rawTokens > loopRes.tokenIds.length, `rawTokens (${loopRes.rawTokens}) must exceed truncated tokenIds.length (${loopRes.tokenIds.length})`);
+  assert.equal(loopRes.loopCutAt, loopRes.tokenIds.length);
+
+  console.log(`[PASS] Test 11: zero-leak 4-page tensor disposal (${allTensors.length}/${allTensors.length} disposed) + prompt non-structural loop stop (rawTokens=${loopRes.rawTokens} -> cut=${loopRes.tokenIds.length}, period=${loopRes.loopPeriod})`);
+}
+
 async function main() {
   testSelectV2Target();
   await testDynamicDecodeLoop();
@@ -867,7 +1058,9 @@ async function main() {
   await testDisposalAndCrossVGeometryAndLoopStop();
   testAreaBudgetScaling();
   testMultiStaffRepetitionLoop();
-  console.log('ALL v2_runtime TESTS PASSED (9/9)');
+  testSafeWebGpuMaxDim();
+  await testZeroLeakMultiPageAndLoopTelemetry();
+  console.log('ALL v2_runtime TESTS PASSED (11/11)');
 }
 
 main().catch((err) => {

@@ -410,13 +410,14 @@ function canvasToNchw(canvas) {
 function preprocessImageToNchw(img, maxDim) {
   const origW = img.naturalWidth || img.width;
   const origH = img.naturalHeight || img.height;
-  // Floor at 1536 so existing web/models/*/vocab.json exports (which wrote
-  // legacy max_dim=1280) still receive full 1536^2 area-budget resolution.
-  const effMaxDim = Math.max(Number(maxDim) || 1536, 1536);
+  // Respect the worker's hardware-safe maxDim (computed from WebGPU storage
+  // buffer limits & patch stride so encoder self-attention never hits the
+  // CPU-fallback / WDDM-paging cliff).
+  const effMaxDim = Math.max(512, Number(maxDim) || 1072);
   const { targetW, targetH } = computeAreaBudgetDims(origW, origH, {
     maxDim: effMaxDim,
     maxEdge: 2048,
-    minLongEdge: 1280,
+    minLongEdge: Math.min(1280, effMaxDim),
     upscaleToBudget: false,
   });
 
@@ -431,6 +432,8 @@ function preprocessImageToNchw(img, maxDim) {
   ctx.drawImage(img, 0, 0, targetW, targetH);
 
   const { nchw } = canvasToNchw(canvas);
+  canvas.width = 0;
+  canvas.height = 0;
   return { nchw, origW, origH, targetW, targetH };
 }
 
@@ -467,36 +470,42 @@ async function loadPdfJs() {
 
 async function renderPdfPageToNchw(pdfDoc, pageNumber, maxDim) {
   const page = await pdfDoc.getPage(pageNumber);
-  const baseVp = page.getViewport({ scale: 1.0 });
-  const effMaxDim = Math.max(Number(maxDim) || 1536, 1536);
-  const { targetW, targetH } = computeAreaBudgetDims(baseVp.width, baseVp.height, {
-    maxDim: effMaxDim,
-    maxEdge: 2048,
-    minLongEdge: 1280,
-    upscaleToBudget: true,
-  });
+  try {
+    const baseVp = page.getViewport({ scale: 1.0 });
+    const effMaxDim = Math.max(512, Number(maxDim) || 1072);
+    const { targetW, targetH } = computeAreaBudgetDims(baseVp.width, baseVp.height, {
+      maxDim: effMaxDim,
+      maxEdge: 2048,
+      minLongEdge: Math.min(1280, effMaxDim),
+      upscaleToBudget: true,
+    });
 
-  const canvas = els.workCanvas;
-  canvas.width = targetW;
-  canvas.height = targetH;
-  const ctx = canvas.getContext('2d', { willReadFrequently: true });
-  // Fill white first so transparent PDFs never render black
-  ctx.fillStyle = '#ffffff';
-  ctx.fillRect(0, 0, targetW, targetH);
+    const canvas = els.workCanvas;
+    canvas.width = targetW;
+    canvas.height = targetH;
+    const ctx = canvas.getContext('2d', { willReadFrequently: true });
+    // Fill white first so transparent PDFs never render black
+    ctx.fillStyle = '#ffffff';
+    ctx.fillRect(0, 0, targetW, targetH);
 
-  const fitScale = Math.min(targetW / baseVp.width, targetH / baseVp.height);
-  const vp = page.getViewport({ scale: fitScale });
-  const offsetX = Math.floor((targetW - vp.width) / 2);
-  const offsetY = Math.floor((targetH - vp.height) / 2);
+    const fitScale = Math.min(targetW / baseVp.width, targetH / baseVp.height);
+    const vp = page.getViewport({ scale: fitScale });
+    const offsetX = Math.floor((targetW - vp.width) / 2);
+    const offsetY = Math.floor((targetH - vp.height) / 2);
 
-  ctx.save();
-  ctx.translate(offsetX, offsetY);
-  await page.render({ canvasContext: ctx, viewport: vp }).promise;
-  ctx.restore();
+    ctx.save();
+    ctx.translate(offsetX, offsetY);
+    await page.render({ canvasContext: ctx, viewport: vp }).promise;
+    ctx.restore();
 
-  const previewDataUrl = canvas.toDataURL('image/jpeg', 0.82);
-  const { nchw } = canvasToNchw(canvas);
-  return { nchw, targetW, targetH, previewDataUrl };
+    const previewDataUrl = canvas.toDataURL('image/jpeg', 0.82);
+    const { nchw } = canvasToNchw(canvas);
+    canvas.width = 0;
+    canvas.height = 0;
+    return { nchw, targetW, targetH, previewDataUrl };
+  } finally {
+    try { if (typeof page.cleanup === 'function') page.cleanup(); } catch (_) {}
+  }
 }
 
 async function renderPdfThumbnails(pdfDoc) {

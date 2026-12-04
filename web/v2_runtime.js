@@ -267,6 +267,101 @@ export function computeAreaBudgetDims(
   return { targetW, targetH, scale };
 }
 
+// Empirically verified WebGPU attention cliff for unchunked fp16_mixed encoder
+// (FP32 Softmax: nHeads * nMem^2 * 4 bytes):
+//   - nMem=5148 -> 1.185 GiB Softmax buffer -> 1.88 s on RTX 4080 SUPER
+//   - nMem=6144 -> 1.687 GiB Softmax buffer -> 165.8 s stall + WASM OOM on page 4
+// Capping single attention buffer <= 1.15 GiB (and <= 0.75 * maxStorageBufferBindingSize,
+// <= 0.50 * maxBufferSize) keeps encoder self-attention 100% in hardware WebGPU
+// without triggering Dawn/WDDM paging or WASM CPU fallback.
+const DEFAULT_WEGPU_STORAGE_LIMIT_BYTES = 128 * 1024 * 1024; // WebGPU spec minimum 128 MiB
+const DEFAULT_WEGPU_BUFFER_LIMIT_BYTES = 256 * 1024 * 1024;  // WebGPU spec minimum 256 MiB
+const DEFAULT_HARD_ATTN_BUDGET_BYTES = Math.floor(1.15 * 1024 * 1024 * 1024); // 1.15 GiB
+
+/**
+ * Compute the maximum safe `maxDim` (area-budget side length, multiple of 16)
+ * that keeps encoder self-attention strictly inside WebGPU storage/buffer
+ * limits and WDDM/WASM memory headroom.
+ */
+export function computeSafeWebGpuMaxDim({
+  backend = 'webgpu',
+  requestedMaxDim = 1536,
+  maxStorageBufferBindingSize = null,
+  maxBufferSize = null,
+  nHeads = 12,
+  anisoPatchMerger = false,
+  chunkedSdpaQ = null,
+  assumedKeepRatio = 0.56,
+  attnBytesPerElem = 4,
+  hardAttnBudgetBytes = DEFAULT_HARD_ATTN_BUDGET_BYTES,
+  minSafeMaxDim = 896,
+} = {}) {
+  const req = Math.max(16, Math.round((Number(requestedMaxDim) || 1536) / 16) * 16);
+  const heads = Math.max(1, Number(nHeads) || 12);
+  const bpe = Math.max(2, Number(attnBytesPerElem) || 4);
+  const patchArea = anisoPatchMerger ? 8 * 16 : 16 * 16; // 128 vs 256 px^2/patch
+  const keepRatio = Math.max(0.15, Math.min(1.0, Number(assumedKeepRatio) || 0.56));
+  const hasChunkedSdpa = Number(chunkedSdpaQ) > 0;
+
+  if (backend !== 'webgpu') {
+    // WASM/CPU uses chunked SDPA (O(chunk_q * nMem)), so no nMem^2 cliff;
+    // cap at 1280^2 (1.64 MP) to keep CPU encode latency & WASM heap comfortable.
+    const wasmMaxDim = Math.min(req, 1280);
+    return {
+      maxDim: wasmMaxDim,
+      safeMaxNMem: null,
+      attnBudgetBytes: null,
+      patchArea,
+      exceedsHardwareLimit: false,
+    };
+  }
+
+  if (hasChunkedSdpa) {
+    return {
+      maxDim: req,
+      safeMaxNMem: null,
+      attnBudgetBytes: null,
+      patchArea,
+      exceedsHardwareLimit: false,
+    };
+  }
+
+  const storageLimit =
+    Number(maxStorageBufferBindingSize) > 0
+      ? Number(maxStorageBufferBindingSize)
+      : DEFAULT_WEGPU_STORAGE_LIMIT_BYTES;
+  const bufferLimit =
+    Number(maxBufferSize) > 0
+      ? Number(maxBufferSize)
+      : DEFAULT_WEGPU_BUFFER_LIMIT_BYTES;
+
+  const attnBudgetBytes = Math.min(
+    Math.floor(storageLimit * 0.75),
+    Math.floor(bufferLimit * 0.5),
+    hardAttnBudgetBytes,
+  );
+
+  // Peak FP32 Softmax buffer: heads * nMem^2 * bpe <= attnBudgetBytes
+  const safeMaxNMem = Math.max(
+    1,
+    Math.floor(Math.sqrt(attnBudgetBytes / (heads * bpe))),
+  );
+  const safeMaxPatches = Math.floor(safeMaxNMem / keepRatio);
+  const safeMaxPixels = safeMaxPatches * patchArea;
+  const rawSafeDim = Math.floor(Math.sqrt(safeMaxPixels) / 16) * 16;
+  const floorDim = Math.max(16, Math.round((Number(minSafeMaxDim) || 896) / 16) * 16);
+  const exceedsHardwareLimit = rawSafeDim < floorDim;
+  const clampedDim = Math.min(req, Math.max(floorDim, rawSafeDim));
+
+  return {
+    maxDim: clampedDim,
+    safeMaxNMem,
+    attnBudgetBytes,
+    patchArea,
+    exceedsHardwareLimit,
+  };
+}
+
 export function detectRepetitionLoop(tokenIds, idToToken = null) {
   const n = tokenIds.length;
   if (n >= 24) {
@@ -285,21 +380,34 @@ export function detectRepetitionLoop(tokenIds, idToToken = null) {
     }
   }
   const isMultiStaff = staffDefCount >= 6;
-  if (isMultiStaff && n < 384) {
-    return { detected: false };
-  }
 
   // Never falsely kill legitimate multi-bar rests (bar-rest bar x N) or normal
   // musical ostinatos / multi-staff tacet blocks:
   //   - For short periods p=2..5 (like "bar-rest bar" or "<staff> bar-rest"),
   //     require >= 32 consecutive repeats (>= 64 tokens for bar-rest bar!).
   //   - For medium/long periods p=6..32, require >= 6 consecutive repeats
-  //     (and >= 48 tokens total in the loop), raised proportionally when a
-  //     score declares >= 6 <staff-def>s.
+  //     (and >= 48 tokens total in the loop).
+  //   - Only elevate thresholds for `isMultiStaff` when the repeating cycle
+  //     actually contains structural multi-staff tokens (`<staff>`, `<staff-def>`,
+  //     or `bar-rest`); genuine non-structural note/modifier loops abort promptly
+  //     instead of wasting 150+ extra decode steps.
   const maxP = Math.min(32, Math.floor(n / 6));
   for (let p = 2; p <= maxP; p++) {
+    let hasStructuralTok = false;
+    if (idToToken) {
+      for (let k = 0; k < p; k++) {
+        const tok = idToToken[tokenIds[n - 1 - k]];
+        if (tok === '<staff>' || tok === '<staff-def>' || tok === 'bar-rest') {
+          hasStructuralTok = true;
+          break;
+        }
+      }
+    }
+    if (isMultiStaff && hasStructuralTok && n < 384) {
+      continue;
+    }
     let minReps = p <= 5 ? Math.max(16, Math.ceil(64 / p)) : Math.max(6, Math.ceil(48 / p));
-    if (isMultiStaff) {
+    if (isMultiStaff && hasStructuralTok) {
       minReps = Math.max(minReps, staffDefCount + 8);
     }
     if (n < p * (minReps + 1)) continue;
@@ -329,7 +437,7 @@ export function detectRepetitionLoop(tokenIds, idToToken = null) {
       }
       // For multi-staff structural cycles (<staff> / <staff-def>), never abort
       // below 384 tokens even if <staff-def> wasn't used (e.g. legacy v265).
-      if (idToToken && n < 384) {
+      if (idToToken && n < 384 && hasStructuralTok) {
         let hasStaffTok = false;
         for (let k = 0; k < p; k++) {
           const tok = idToToken[tokenIds[n - 1 - k]];
@@ -490,6 +598,9 @@ export async function runV2DynamicDecodeLoop({
   let hitEos = false;
   let cancelled = false;
   let stoppedByLoop = false;
+  let loopPeriod = null;
+  let loopCutAt = null;
+  let rawTokens = 0;
   let steps = 0;
   let t1FallbackSteps = 0;
   let totalDrafted = 0;
@@ -619,12 +730,15 @@ export async function runV2DynamicDecodeLoop({
       // Any rejected draft slots beyond `acceptedLen` will be sliced off
       // on-GPU by `past_k[:, :, :step_pos, :]` on the next step!
       acceptedLen += acceptedCount;
+      rawTokens = tokenIds.length;
 
       if (!hitEos && detectLoop) {
         const loopCheck = detectRepetitionLoop(tokenIds, idToToken);
         if (loopCheck.detected) {
           stoppedByLoop = true;
-          tokenIds.length = Math.max(0, loopCheck.cutAt);
+          loopPeriod = loopCheck.period ?? null;
+          loopCutAt = Math.max(0, loopCheck.cutAt);
+          tokenIds.length = loopCutAt;
         }
       }
 
@@ -632,10 +746,12 @@ export async function runV2DynamicDecodeLoop({
         onProgress({
           steps,
           tokens: tokenIds.length,
+          rawTokens,
           acceptedCount,
           acceptedLen,
           hitEos,
           stoppedByLoop,
+          loopPeriod,
         });
       }
 
@@ -661,9 +777,12 @@ export async function runV2DynamicDecodeLoop({
 
   return {
     tokenIds,
+    rawTokens,
     hitEos,
     cancelled,
     stoppedByLoop,
+    loopPeriod,
+    loopCutAt,
     steps,
     acceptedLen,
     t1FallbackSteps,
@@ -744,6 +863,9 @@ export async function runV2NpuStaticDecodeLoop({
   let hitEos = false;
   let cancelled = false;
   let stoppedByLoop = false;
+  let loopPeriod = null;
+  let loopCutAt = null;
+  let rawTokens = 0;
   let steps = 0;
 
   try {
@@ -818,12 +940,15 @@ export async function runV2NpuStaticDecodeLoop({
         tokenIds.push(nextTok);
         curToken = nextTok;
       }
+      rawTokens = tokenIds.length;
 
       if (!hitEos && detectLoop) {
         const loopCheck = detectRepetitionLoop(tokenIds, idToToken);
         if (loopCheck.detected) {
           stoppedByLoop = true;
-          tokenIds.length = Math.max(0, loopCheck.cutAt);
+          loopPeriod = loopCheck.period ?? null;
+          loopCutAt = Math.max(0, loopCheck.cutAt);
+          tokenIds.length = loopCutAt;
         }
       }
 
@@ -831,9 +956,11 @@ export async function runV2NpuStaticDecodeLoop({
         onProgress({
           steps,
           tokens: tokenIds.length,
+          rawTokens,
           stepPos,
           hitEos,
           stoppedByLoop,
+          loopPeriod,
         });
       }
 
@@ -848,9 +975,12 @@ export async function runV2NpuStaticDecodeLoop({
 
   return {
     tokenIds,
+    rawTokens,
     hitEos,
     cancelled,
     stoppedByLoop,
+    loopPeriod,
+    loopCutAt,
     steps,
     stepPos,
   };
