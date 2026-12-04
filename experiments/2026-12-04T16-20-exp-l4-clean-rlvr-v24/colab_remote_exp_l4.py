@@ -238,20 +238,21 @@ def main() -> int:
         "--grad-checkpoint",
     ]
 
-    # Mandatory 20-step perf gate on fresh start
-    if resume_path is None:
+    # Mandatory perf gate on fresh start (5 steps @ ga=8 = 160 full-page rollouts)
+    perf_steps = int(spec.get("perf_gate_steps", 5))
+    if resume_path is None and perf_steps > 0:
         perf_dir = Path("/tmp/perf_gate_exp_l4")
         shutil.rmtree(perf_dir, ignore_errors=True)
         perf_dir.mkdir(parents=True, exist_ok=True)
         perf_cmd = [
             *base_args,
             "--init-from", str(init_path),
-            "--max-steps", "20",
+            "--max-steps", str(perf_steps),
             "--save-every", "999999",
             "--log-every", "1",
             "--out-dir", str(perf_dir),
         ]
-        log("=== MANDATORY 20-STEP PERF GATE (EXP-L4 v24_clean) ===")
+        log(f"=== MANDATORY {perf_steps}-STEP PERF GATE (EXP-L4 v24_clean, ga=8) ===")
         t0 = time.perf_counter()
         p_perf = subprocess.Popen(perf_cmd, cwd=str(REPO), stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, bufsize=1)
         assert p_perf.stdout is not None
@@ -260,15 +261,15 @@ def main() -> int:
         perf_rc = p_perf.wait()
         shutil.rmtree(perf_dir, ignore_errors=True)
         if perf_rc != 0:
-            log(f"HARD FAIL: 20-step perf gate exited with rc={perf_rc} after {time.perf_counter()-t0:.1f}s")
+            log(f"HARD FAIL: {perf_steps}-step perf gate exited with rc={perf_rc} after {time.perf_counter()-t0:.1f}s")
             return perf_rc
-        log(f"=== 20-STEP PERF GATE PASSED in {time.perf_counter()-t0:.1f}s -> launching 800-step EXP-L4 ===")
+        log(f"=== {perf_steps}-STEP PERF GATE PASSED in {time.perf_counter()-t0:.1f}s -> launching {spec.get('max_steps', 250)}-step EXP-L4 ===")
 
     cmd = [
         *base_args,
-        "--max-steps", str(spec.get("max_steps", 800)),
-        "--save-every", str(spec.get("save_every", 200)),
-        "--log-every", "10",
+        "--max-steps", str(spec.get("max_steps", 250)),
+        "--save-every", str(spec.get("save_every", 50)),
+        "--log-every", "5",
         "--out-dir", str(out_dir),
     ]
     if resume_path is not None:

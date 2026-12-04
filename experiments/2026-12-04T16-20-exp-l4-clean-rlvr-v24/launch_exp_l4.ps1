@@ -2,7 +2,10 @@ param(
     [string]$sess = "exp-l4-clean-rlvr-v24",
     [string]$InitHfPath = "checkpoints/iter24_s2/milestones/step_006000_ema.pt",
     [string]$Tag = "exp_l4_clean_rlvr_v24",
-    [int]$MaxSteps = 800,
+    [int]$MaxSteps = 250,
+    [int]$SaveEvery = 50,
+    [int]$PerfGateSteps = 5,
+    [switch]$ReuseExistingSession,
     [switch]$DryRun
 )
 
@@ -35,7 +38,9 @@ spec_dir = Path(sys.argv[1])
 init_hf_path = sys.argv[2]
 tag = sys.argv[3]
 max_steps = int(sys.argv[4])
-git_commit = sys.argv[5]
+save_every = int(sys.argv[5])
+perf_gate_steps = int(sys.argv[6])
+git_commit = sys.argv[7]
 
 repo_id = "gregoreesmaa/sheet-music-converter-omr"
 token = Path(os.environ["HF_TOKEN_PATH"]).read_text(encoding="utf-8").strip()
@@ -57,7 +62,8 @@ spec = {
     "tag": tag,
     "hf_ckpt_prefix": f"checkpoints/{tag}",
     "max_steps": max_steps,
-    "save_every": 200,
+    "save_every": save_every,
+    "perf_gate_steps": perf_gate_steps,
     "repo_id": repo_id,
     "git_repo_url": "https://github.com/gregoreesmaa/sheet-music-converter.git",
     "git_branch": "master",
@@ -74,7 +80,7 @@ print(f"[exp-l4-stager] Wrote {out_json} ({len(iter24_tars)} iter24 shards, init
 
 $specGenPath = "$specDir\_gen_exp_l4_spec.py"
 [System.IO.File]::WriteAllText($specGenPath, $specGenPy, (New-Object System.Text.UTF8Encoding($false)))
-& .\.venv\Scripts\python.exe $specGenPath $specDir $InitHfPath $Tag $MaxSteps $gitCommit
+& .\.venv\Scripts\python.exe $specGenPath $specDir $InitHfPath $Tag $MaxSteps $SaveEvery $PerfGateSteps $gitCommit
 if ($LASTEXITCODE -ne 0) { throw "EXP-L4 spec generation failed (rc=$LASTEXITCODE)" }
 
 if ($DryRun) {
@@ -82,28 +88,32 @@ if ($DryRun) {
     exit 0
 }
 
-# Strictly H100 -> A100 ONLY (ZERO L4 fallback!)
-$env:COLAB_CLI_ASSIGN_RETRIES = "0"
-$ErrorActionPreference = "Continue"
-$created = $false
-for ($round = 1; $round -le 30; $round++) {
-    foreach ($gpu in @("H100", "A100")) {
-        Write-Output "[$sess] Round $round/30: Attempting Colab GPU=$gpu for $sess..."
-        & .\.venv\Scripts\colab.exe new -s $sess --gpu $gpu
-        if ($LASTEXITCODE -eq 0) {
-            Write-Output "[$sess] Provisioned $gpu for $sess!"
-            $created = $true
-            break
+if (-not $ReuseExistingSession) {
+    # Strictly H100 -> A100 ONLY (ZERO L4 fallback!)
+    $env:COLAB_CLI_ASSIGN_RETRIES = "0"
+    $ErrorActionPreference = "Continue"
+    $created = $false
+    for ($round = 1; $round -le 30; $round++) {
+        foreach ($gpu in @("H100", "A100")) {
+            Write-Output "[$sess] Round $round/30: Attempting Colab GPU=$gpu for $sess..."
+            & .\.venv\Scripts\colab.exe new -s $sess --gpu $gpu
+            if ($LASTEXITCODE -eq 0) {
+                Write-Output "[$sess] Provisioned $gpu for $sess!"
+                $created = $true
+                break
+            }
+            Start-Sleep -Seconds 5
         }
-        Start-Sleep -Seconds 5
+        if ($created) { break }
+        Write-Output "[$sess] Transient 503 on H100/A100; waiting 60s before retry..."
+        Start-Sleep -Seconds 60
     }
-    if ($created) { break }
-    Write-Output "[$sess] Transient 503 on H100/A100; waiting 60s before retry..."
-    Start-Sleep -Seconds 60
-}
-if (-not $created) {
-    Write-Error "Failed to provision H100/A100 for $sess after 30 rounds"
-    exit 1
+    if (-not $created) {
+        Write-Error "Failed to provision H100/A100 for $sess after 30 rounds"
+        exit 1
+    }
+} else {
+    Write-Output "[$sess] Reusing warm existing Colab session $sess..."
 }
 
 $remoteScript = "experiments\2026-12-04T16-20-exp-l4-clean-rlvr-v24\colab_remote_exp_l4.py"
