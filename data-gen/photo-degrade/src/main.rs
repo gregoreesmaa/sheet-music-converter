@@ -4,7 +4,7 @@ use clap::Parser;
 use doc_photo_degrade::{
     collect_inputs, degrade_file_gpu, degrade_image_gpu, encode_jpeg, write_artifact,
     DegradeConfig, DocumentProfile, Gpu, MaskFormat, MaskRequest, OutputFormat, Preset,
-    StageToggles,
+    ProfileMix, StageToggles,
 };
 use image::{ImageFormat, Rgb, RgbImage};
 use std::path::PathBuf;
@@ -27,6 +27,12 @@ struct Args {
     /// or `sheet-music`. Explicit CLI flags override profile defaults.
     #[arg(long)]
     profile: Option<String>,
+
+    /// Multi-profile capture distribution sampled deterministically per file seed:
+    /// `single` (default) or `variance_v4` (40% phone-photo, 25% office-scan,
+    /// 15% photocopy-xerox, 12% book-gutter-bend, 8% archival-manuscript + ~12% spiral binding).
+    #[arg(long)]
+    profile_mix: Option<String>,
 
     /// Pipeline preset: `full` or `reduced`.
     #[arg(long)]
@@ -197,6 +203,14 @@ fn run(args: &Args) -> Result<(), String> {
         None
     };
 
+    let profile_mix = if let Some(ref mix_name) = args.profile_mix {
+        ProfileMix::from_str_name(mix_name).ok_or_else(|| {
+            format!("--profile-mix must be single|variance_v4, got `{mix_name}`")
+        })?
+    } else {
+        ProfileMix::Single
+    };
+
     if let Some(ref preset_name) = args.preset {
         let preset = match preset_name.trim().to_ascii_lowercase().as_str() {
             "full" => Preset::Full,
@@ -286,6 +300,9 @@ fn run(args: &Args) -> Result<(), String> {
     if let Some(p) = selected_profile {
         println!("document profile: {}", p.as_str());
     }
+    if profile_mix != ProfileMix::Single {
+        println!("profile mix: {}", profile_mix.as_str());
+    }
     if base_cfg.toggles.preset_name() != "full" {
         println!("pipeline preset: {}", base_cfg.toggles.preset_name());
     }
@@ -317,6 +334,18 @@ fn run(args: &Args) -> Result<(), String> {
                         .wrapping_add((i as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15));
                     let mut cfg = base_cfg_r.clone();
                     cfg.seed = file_seed;
+                    if profile_mix != ProfileMix::Single {
+                        profile_mix.apply_for_seed(&mut cfg, file_seed);
+                        if let Some(s) = args.strength {
+                            cfg.strength = s.clamp(0.0, 1.0);
+                        }
+                        if let Some(sm) = args.scale_min {
+                            cfg.scale_min = sm;
+                        }
+                        if let Some(q) = args.jpeg_quality {
+                            cfg.jpeg_quality = Some(q);
+                        }
+                    }
 
                     match degrade_file_gpu(path, &cfg, gpu_r) {
                         Ok(mut out) => {
@@ -551,6 +580,57 @@ mod tests {
         let bytes_b = std::fs::read(out_b.join("clean_d0.jpg")).unwrap();
         assert_eq!(bytes_a, bytes_b, "CPU runs must be bit-identical");
         assert!(out_a.join("clean_d0_params.json").exists());
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn cli_profile_mix_variance_v4_records_capture_profile_and_binding_mode() {
+        let tmp = std::env::temp_dir().join(format!(
+            "photo_degrade_cli_v4_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+
+        let in_path = tmp.join("clean.png");
+        let mut img = RgbImage::from_pixel(64, 64, Rgb([250, 248, 242]));
+        for x in 8..56 {
+            img.put_pixel(x, 32, Rgb([20, 20, 20]));
+        }
+        img.save(&in_path).unwrap();
+
+        let out_dir = tmp.join("out_v4");
+        let args = Args::try_parse_from([
+            "photo-degrade",
+            "--input",
+            in_path.to_str().unwrap(),
+            "--out-dir",
+            out_dir.to_str().unwrap(),
+            "--format",
+            "jpeg",
+            "--seed",
+            "42",
+            "--cpu",
+            "--profile-mix",
+            "variance_v4",
+            "--suffix",
+            "_v4",
+        ])
+        .unwrap();
+        run(&args).expect("run with --profile-mix variance_v4 should succeed");
+
+        let params_text =
+            std::fs::read_to_string(out_dir.join("clean_v4_params.json")).unwrap();
+        let params: serde_json::Value = serde_json::from_str(&params_text).unwrap();
+        assert!(
+            params.get("capture_profile").and_then(|v| v.as_str()).is_some(),
+            "params JSON must record capture_profile: {params_text}"
+        );
+        assert!(
+            params.get("binding_mode").and_then(|v| v.as_str()).is_some(),
+            "params JSON must record binding_mode: {params_text}"
+        );
 
         let _ = std::fs::remove_dir_all(&tmp);
     }
