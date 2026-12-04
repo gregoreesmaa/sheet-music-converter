@@ -77,6 +77,12 @@ W_NO_EOS: float = 0.30
 W_LOOP: float = 0.35
 W_NC_FP: float = 0.50
 
+# EXP-L3 (v23) Structural & Staff-Consistency Penalty Weights (LearnS31-03 + LearnNS-03)
+W_SCHEMA_STAFF_DEF: float = 0.50
+W_HEADER_BODY_STAFF: float = 0.40
+W_VOICE_OVERFLOW_COLLAPSE: float = 0.15
+_LEGACY_SCHEMA_TOKENS = frozenset(("<schema:v1>", "<schema:v2>", "<schema:v2a>"))
+
 # Unlabeled structural reward weights (for --unlabeled-hw-manifest)
 W_UNLABELED_BASE_WITH_SYS: float = 0.65
 W_UNLABELED_SYS_CONSIST: float = 0.20
@@ -305,6 +311,190 @@ def _prepare_ref(
     )
 
 
+def _analyze_header_and_body_staves(toks: Sequence[str]) -> Dict[str, Any]:
+    """Parse system-0 header staff definitions/clefs and modal body staff count."""
+    if not toks:
+        return {
+            "has_schema_full": False,
+            "has_legacy_schema": False,
+            "has_music": False,
+            "n_header_staff_defs": 0,
+            "n_header_clefs": 0,
+            "n_header_staves": 0,
+            "modal_body_staves": 0,
+            "has_any_staff_sep": False,
+            "has_voice_overflow": False,
+        }
+    has_schema_full = "<schema:full>" in toks
+    has_legacy_schema = any(t in _LEGACY_SCHEMA_TOKENS for t in toks)
+
+    # Locate boundary between system-0 header and body (skipping text spans in header)
+    n = len(toks)
+    in_text = False
+    body_start = n
+    hdr_staff_defs = 0
+    hdr_clefs = 0
+    for i, t in enumerate(toks):
+        if in_text:
+            if t == _TEXT_SPAN_CLOSE:
+                in_text = False
+            continue
+        if t in _TEXT_SPAN_OPENS:
+            in_text = True
+            continue
+        if t == "<staff-def>":
+            hdr_staff_defs += 1
+            continue
+        if t.startswith("clef-"):
+            hdr_clefs += 1
+            continue
+        if (
+            t in _SCHEMA_TOKENS
+            or t in ("<part>", "<group>", "</group>")
+            or t.startswith("key")
+            or t.startswith("time-")
+            or t.startswith("bar-repeat")
+        ):
+            continue
+        body_start = i
+        break
+
+    body_toks = toks[body_start:]
+    has_music = any(t not in _SCHEMA_TOKENS for t in toks)
+    n_header_staves = hdr_staff_defs if hdr_staff_defs > 0 else hdr_clefs
+
+    # Count staves per musical measure in body (1 + number of <staff> separators per bar)
+    measure_staves: List[int] = []
+    cur_staves = 1
+    cur_has_tok = False
+    has_any_staff_sep = False
+    has_voice_overflow = False
+    in_text = False
+    for t in body_toks:
+        if in_text:
+            if t == _TEXT_SPAN_CLOSE:
+                in_text = False
+            continue
+        if t in _TEXT_SPAN_OPENS:
+            in_text = True
+            continue
+        if t == "<sys>":
+            if cur_has_tok:
+                measure_staves.append(cur_staves)
+            cur_staves = 1
+            cur_has_tok = False
+            continue
+        if t == "bar" or t == "=" or (t.startswith("bar-") and t != "bar-rest"):
+            if cur_has_tok:
+                measure_staves.append(cur_staves)
+            cur_staves = 1
+            cur_has_tok = False
+            continue
+        if t == "<staff>":
+            cur_staves += 1
+            has_any_staff_sep = True
+            cur_has_tok = True
+            continue
+        if t in ("voice-3", "voice-4"):
+            has_voice_overflow = True
+        if t not in _SCHEMA_TOKENS:
+            cur_has_tok = True
+    if cur_has_tok:
+        measure_staves.append(cur_staves)
+
+    modal_body_staves = 0
+    if measure_staves:
+        counts: Dict[int, int] = {}
+        for s in measure_staves:
+            counts[s] = counts.get(s, 0) + 1
+        # Mode with tie-break toward larger staff count
+        modal_body_staves = max(counts.items(), key=lambda kv: (kv[1], kv[0]))[0]
+
+    return {
+        "has_schema_full": bool(has_schema_full),
+        "has_legacy_schema": bool(has_legacy_schema),
+        "has_music": bool(has_music),
+        "n_header_staff_defs": int(hdr_staff_defs),
+        "n_header_clefs": int(hdr_clefs),
+        "n_header_staves": int(n_header_staves),
+        "modal_body_staves": int(modal_body_staves),
+        "has_any_staff_sep": bool(has_any_staff_sep),
+        "has_voice_overflow": bool(has_voice_overflow),
+    }
+
+
+def compute_v23_structural_penalties(
+    pred_clean: Sequence[str],
+    *,
+    ref_clean: Optional[Sequence[str]] = None,
+    expected_staves: Optional[int] = None,
+) -> Dict[str, Any]:
+    """Compute EXP-L3 (LearnS31-03 + LearnNS-03) structural & staff-consistency penalties.
+
+    Returns a dict with:
+      - ``schema_staff_def_penalty`` (1.0 -> -0.50): non-empty ``<schema:full>`` missing
+        ``<staff-def>`` in header OR emitting any legacy ``<schema:v1|v2|v2a>`` token.
+      - ``header_body_staff_penalty`` (1.0 -> -0.40): ``n_header_staves != modal_body_staves``
+        or multi-staff header with zero ``<staff>`` delimiters in body.
+      - ``voice_overflow_collapse_penalty`` (1.0 -> -0.15): ``voice-3``/``voice-4`` overflow
+        while ``n_header_staves < 3`` on a ``>= 3``-staff page (from ``expected_staves`` or ``ref_clean``).
+      - ``total_v23_penalty``: weighted sum to subtract from reward.
+    """
+    pred_info = _analyze_header_and_body_staves(pred_clean)
+
+    # 1. Strict <staff-def> under <schema:full> & zero legacy schema tokens
+    schema_staff_def_pen = (
+        1.0
+        if pred_info["has_music"]
+        and (
+            pred_info["has_legacy_schema"]
+            or (pred_info["has_schema_full"] and pred_info["n_header_staff_defs"] == 0)
+        )
+        else 0.0
+    )
+
+    # 2. Header-vs-body staff-count consistency
+    n_hdr = pred_info["n_header_staves"]
+    modal_body = pred_info["modal_body_staves"]
+    header_body_mismatch = False
+    if n_hdr > 0 and modal_body > 0:
+        if n_hdr != modal_body:
+            header_body_mismatch = True
+        elif n_hdr > 1 and not pred_info["has_any_staff_sep"]:
+            header_body_mismatch = True
+    header_body_staff_pen = 1.0 if header_body_mismatch else 0.0
+
+    # 3. Duplicate-clef collapse / voice-3,4 overflow guard on >=3-staff pages
+    eff_exp_staves = expected_staves
+    if eff_exp_staves is None and ref_clean:
+        ref_info = _analyze_header_and_body_staves(ref_clean)
+        eff_exp_staves = max(ref_info["n_header_staves"], ref_info["modal_body_staves"])
+    voice_overflow_pen = (
+        1.0
+        if (
+            pred_info["has_voice_overflow"]
+            and n_hdr < 3
+            and eff_exp_staves is not None
+            and int(eff_exp_staves) >= 3
+        )
+        else 0.0
+    )
+
+    total_pen = (
+        W_SCHEMA_STAFF_DEF * schema_staff_def_pen
+        + W_HEADER_BODY_STAFF * header_body_staff_pen
+        + W_VOICE_OVERFLOW_COLLAPSE * voice_overflow_pen
+    )
+    return {
+        "schema_staff_def_penalty": float(schema_staff_def_pen),
+        "header_body_staff_penalty": float(header_body_staff_pen),
+        "voice_overflow_collapse_penalty": float(voice_overflow_pen),
+        "total_v23_penalty": float(total_pen),
+        "n_header_staff_defs": int(pred_info["n_header_staff_defs"]),
+        "modal_body_staves": int(modal_body),
+    }
+
+
 def compute_omr_sequence_reward(
     pred_toks: Union[str, Sequence[str], Sequence[int]],
     ref_toks: Union[str, Sequence[str], Sequence[int]],
@@ -315,6 +505,8 @@ def compute_omr_sequence_reward(
     is_bekern_full: Optional[bool] = None,
     layer_mask: Optional[int] = None,
     _parsed_ref: Optional[_ParsedRef] = None,
+    enable_v23_struct_rewards: bool = False,
+    expected_staves: Optional[int] = None,
 ) -> Dict[str, Any]:
     """Compute NorthStar-Aligned Verifier v2 sequence-level OMR reward (< 5 ms/sample on CPU).
 
@@ -370,6 +562,9 @@ def compute_omr_sequence_reward(
                 "has_loop": False,
                 "terminated_eos": bool(terminated_eos),
                 "nc_fp_penalty": 0.0,
+                "schema_staff_def_penalty": 0.0,
+                "header_body_staff_penalty": 0.0,
+                "voice_overflow_collapse_penalty": 0.0,
                 "is_neg_control": True,
                 "n_sys_pred": 0,
                 "n_sys_ref": 0,
@@ -378,7 +573,11 @@ def compute_omr_sequence_reward(
                 "n_staff_pred": 0,
                 "n_staff_ref": 0,
             }
-        nc_fp = 0.50 + 0.50 * min(1.0, float(len(pred_non_schema)) / 10.0)
+        nc_fp = (
+            1.0
+            if enable_v23_struct_rewards
+            else (0.50 + 0.50 * min(1.0, float(len(pred_non_schema)) / 10.0))
+        )
         return {
             "reward": float(-nc_fp),
             "tok_lcs": 0.0,
@@ -396,6 +595,9 @@ def compute_omr_sequence_reward(
             "has_loop": False,
             "terminated_eos": bool(terminated_eos),
             "nc_fp_penalty": float(nc_fp),
+            "schema_staff_def_penalty": 0.0,
+            "header_body_staff_penalty": 0.0,
+            "voice_overflow_collapse_penalty": 0.0,
             "is_neg_control": True,
             "n_sys_pred": 0,
             "n_sys_ref": 0,
@@ -504,6 +706,21 @@ def compute_omr_sequence_reward(
             + W_METER * r_meter
         )
 
+    v23_pen = (
+        compute_v23_structural_penalties(
+            pred_clean,
+            ref_clean=ref_clean,
+            expected_staves=expected_staves,
+        )
+        if enable_v23_struct_rewards
+        else {
+            "schema_staff_def_penalty": 0.0,
+            "header_body_staff_penalty": 0.0,
+            "voice_overflow_collapse_penalty": 0.0,
+            "total_v23_penalty": 0.0,
+        }
+    )
+
     reward = (
         pos_reward
         - W_REST_BAR_EXCESS * rbe_penalty
@@ -512,6 +729,7 @@ def compute_omr_sequence_reward(
         - W_NO_EOS * no_eos_penalty
         - W_LOOP * loop_penalty
         - W_NC_FP * nc_fp_penalty
+        - float(v23_pen["total_v23_penalty"])
     )
 
     return {
@@ -531,6 +749,9 @@ def compute_omr_sequence_reward(
         "has_loop": bool(has_loop),
         "terminated_eos": bool(terminated_eos),
         "nc_fp_penalty": float(nc_fp_penalty),
+        "schema_staff_def_penalty": float(v23_pen["schema_staff_def_penalty"]),
+        "header_body_staff_penalty": float(v23_pen["header_body_staff_penalty"]),
+        "voice_overflow_collapse_penalty": float(v23_pen["voice_overflow_collapse_penalty"]),
         "is_neg_control": False,
         "n_sys_pred": int(n_sys_pred),
         "n_sys_ref": int(n_sys_ref),
@@ -589,6 +810,8 @@ def compute_unlabeled_omr_sequence_reward(
     id2tok: Optional[Id2Tok] = None,
     terminated_eos: bool = True,
     expected_sys_count: Optional[float] = None,
+    enable_v23_struct_rewards: bool = False,
+    expected_staves: Optional[int] = None,
 ) -> Dict[str, Any]:
     """Compute label-free structural RLVR reward in ``[0, 1]`` for unlabeled real-HW pages.
 
@@ -674,6 +897,23 @@ def compute_unlabeled_omr_sequence_reward(
         else 0.0
     )
 
+    v23_pen = (
+        compute_v23_structural_penalties(
+            pred_clean,
+            ref_clean=None,
+            expected_staves=expected_staves,
+        )
+        if enable_v23_struct_rewards
+        else {
+            "schema_staff_def_penalty": 0.0,
+            "header_body_staff_penalty": 0.0,
+            "voice_overflow_collapse_penalty": 0.0,
+            "total_v23_penalty": 0.0,
+        }
+    )
+    if enable_v23_struct_rewards:
+        reward = float(max(-1.0, min(1.0, reward - float(v23_pen["total_v23_penalty"]))))
+
     return {
         "reward": float(reward),
         "tok_lcs": 0.0,
@@ -691,6 +931,9 @@ def compute_unlabeled_omr_sequence_reward(
         "has_loop": bool(has_loop_full),
         "terminated_eos": bool(terminated_eos),
         "nc_fp_penalty": 0.0,
+        "schema_staff_def_penalty": float(v23_pen["schema_staff_def_penalty"]),
+        "header_body_staff_penalty": float(v23_pen["header_body_staff_penalty"]),
+        "voice_overflow_collapse_penalty": float(v23_pen["voice_overflow_collapse_penalty"]),
         "is_neg_control": False,
         "is_unlabeled": True,
         "r_parse": float(base["r_parse"]),
@@ -1092,6 +1335,7 @@ class GRPOTrainerConfig:
     use_grammar: bool = True
     strict_grammar: bool = False
     keep_ratio_override: Optional[float] = None
+    enable_v23_struct_rewards: bool = False
 
 
 def make_frozen_reference(model: nn.Module) -> nn.Module:
@@ -1364,6 +1608,9 @@ def grpo_rlvr_step(
         "no_eos_penalty",
         "loop_penalty",
         "nc_fp_penalty",
+        "schema_staff_def_penalty",
+        "header_body_staff_penalty",
+        "voice_overflow_collapse_penalty",
     )
     sums: Dict[str, float] = {k: 0.0 for k in metric_keys}
     n_neg_ctrl = 0
@@ -1396,6 +1643,7 @@ def grpo_rlvr_step(
                     rollouts.decoded_tokens[b][g],
                     terminated_eos=eos_flag,
                     expected_sys_count=eff_expected_sys[b],
+                    enable_v23_struct_rewards=bool(c.enable_v23_struct_rewards),
                 )
                 unlabeled_rew_sum += float(res["reward"])
                 unlabeled_rew_cnt += 1
@@ -1405,6 +1653,7 @@ def grpo_rlvr_step(
                     ref_tokens_batch[b],  # type: ignore[arg-type]
                     terminated_eos=eos_flag,
                     _parsed_ref=pr_b,
+                    enable_v23_struct_rewards=bool(c.enable_v23_struct_rewards),
                 )
                 labeled_rew_sum += float(res["reward"])
                 labeled_rew_cnt += 1
@@ -2124,6 +2373,7 @@ def run_cpu_smoke(args: argparse.Namespace) -> Dict[str, Any]:
         zero_var_skip=bool(getattr(args, "zero_var_skip", True)),
         use_grammar=not bool(args.no_grammar),
         strict_grammar=bool(args.strict_grammar),
+        enable_v23_struct_rewards=bool(getattr(args, "enable_v23_struct_rewards", True)),
     )
 
     sample_music = (
@@ -2313,6 +2563,7 @@ def train_grpo_rlvr(args: argparse.Namespace) -> None:
         zero_var_skip=bool(getattr(args, "zero_var_skip", True)),
         use_grammar=not bool(args.no_grammar),
         strict_grammar=bool(args.strict_grammar),
+        enable_v23_struct_rewards=bool(getattr(args, "enable_v23_struct_rewards", True)),
     )
 
     out_dir = Path(args.out_dir)
@@ -2491,6 +2742,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Skip zero-variance rollout groups cleanly without wasted backward updates (default: True).",
     )
     ap.add_argument(
+        "--enable-v23-struct-rewards",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Enable EXP-L3 LearnS31-03 + LearnNS-03 structural/staff-consistency & strict NC rewards (default: True).",
+    )
+    ap.add_argument(
         "--hw-curriculum",
         action=argparse.BooleanOptionalAction,
         default=True,
@@ -2544,8 +2801,12 @@ __all__ = [
     "W_NO_EOS",
     "W_LOOP",
     "W_NC_FP",
+    "W_SCHEMA_STAFF_DEF",
+    "W_HEADER_BODY_STAFF",
+    "W_VOICE_OVERFLOW_COLLAPSE",
     "GRPOTrainerConfig",
     "UnlabeledHWRow",
+    "compute_v23_structural_penalties",
     "compute_omr_sequence_reward",
     "compute_unlabeled_omr_sequence_reward",
     "estimate_visual_system_count",
