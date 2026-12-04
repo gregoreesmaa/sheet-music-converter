@@ -91,6 +91,20 @@ def test_in_sys_measure_loop_guard_1bar_2bar_reset_and_short_rests() -> None:
         _feed(st4, ["quarter", pitch, "4", "quarter", pitch, "5", "bar"])
     assert st4.should_break_in_sys_measure_loop() is False
 
+    # (e) Near-duplicate multi-staff loop (1-token jitter in 1 staff across 3 bars, like als-mozart-k458-1)
+    st5 = DF.DecodeGuardState(cfg, expected_sys_count=2.0)
+    base_4st = [
+        "voice-1", "eighth", "B", "5", "16th", "B", "4", "16th", "A", "4",
+        "<staff>", "voice-1", "eighth", "D", "4", "eighth", "B", "4",
+        "<staff>", "voice-1", "eighth", "F", "4", "quarter", "F", "4",
+        "<staff>", "voice-1", "eighth", "B", "2", "quarter", "F", "3",
+    ]
+    _feed(st5, base_4st + ["bar"])
+    _feed(st5, base_4st[:12] + ["stacc"] + base_4st[12:] + ["bar"])  # 1-token jitter in P2
+    assert st5.should_break_in_sys_measure_loop() is False
+    _feed(st5, base_4st + ["bar"])
+    assert st5.should_break_in_sys_measure_loop() is True
+
 
 def test_eval_uni_suite31_default_max_len_is_4096_and_cli_defaults() -> None:
     """Test 3: eval_uni_suite31.py defaults --max-len to 4096, --min-max-dim 0, --max-in-sys-measure-repeat 3."""

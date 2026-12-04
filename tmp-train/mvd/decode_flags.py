@@ -5,6 +5,7 @@ Pure functions/dataclasses, no torch: unit-testable on CPU with synthetic output
 
 from __future__ import annotations
 
+from collections import Counter
 from dataclasses import dataclass
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
@@ -21,6 +22,25 @@ def is_barline_token(tok_str: Optional[str]) -> bool:
     if not tok_str:
         return False
     return tok_str == "bar" or tok_str == "=" or (tok_str.startswith("bar-") and tok_str != REST_BAR)
+
+
+def _measures_near_equal(
+    a: Tuple[str, ...],
+    b: Tuple[str, ...],
+    min_dice: float = 0.85,
+) -> bool:
+    """Fast O(|a|+|b|) near-duplicate measure check (catches multi-staff loops with 1-2 token jitter)."""
+    if a == b:
+        return True
+    la, lb = len(a), len(b)
+    if la == 0 or lb == 0:
+        return False
+    if abs(la - lb) > max(2, int((1.0 - min_dice) * max(la, lb) + 1)):
+        return False
+    ca = Counter(a)
+    cb = Counter(b)
+    overlap = sum((ca & cb).values())
+    return (2.0 * float(overlap) / float(la + lb)) >= min_dice
 
 
 @dataclass(frozen=True)
@@ -233,7 +253,13 @@ class DecodeGuardState:
             if any(len(m) < min_toks for m in cycle):
                 continue
             if all(
-                self.sys_measures[n - (rep + 1) * k : n - rep * k] == cycle
+                all(
+                    _measures_near_equal(
+                        self.sys_measures[n - (rep + 1) * k + off],
+                        cycle[off],
+                    )
+                    for off in range(k)
+                )
                 for rep in range(1, max_rep)
             ):
                 return True
