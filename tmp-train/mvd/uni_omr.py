@@ -5796,7 +5796,7 @@ class UniFullPageDataset(Dataset):
                 self._bf_extra_cache[sample_idx] = cached_extra
 
             cached_lm, cached_tbi, cached_tbt = cached_extra
-            return {
+            out_sample: Dict[str, Any] = {
                 "image": img_t,
                 "seq": torch.from_numpy(cached_seq).to(torch.long),
                 "sample_id": sample_id,
@@ -5807,6 +5807,18 @@ class UniFullPageDataset(Dataset):
                 "text_byte_in": torch.from_numpy(cached_tbi).to(torch.long),
                 "text_byte_tgt": torch.from_numpy(cached_tbt).to(torch.long),
             }
+            if isinstance(entry, dict) and (
+                entry.get("trust_mask") is not None or entry.get("trusted_measures") is not None
+            ):
+                tm = build_mplm_trust_mask(
+                    out_sample["seq"],
+                    trust_mask=entry.get("trust_mask"),
+                    trusted_measures=entry.get("trusted_measures"),
+                    bekern_full=True,
+                )
+                if tm is not None:
+                    out_sample["trust_mask"] = tm
+            return out_sample
 
         cached_seq = self._seq_cache.get(sample_idx)
         if cached_seq is None:
@@ -5819,7 +5831,7 @@ class UniFullPageDataset(Dataset):
             ids = _cap_token_ids(encode_uni(stitched, add_bos_eos=True), self.max_seq_len)
             cached_seq = np.asarray(ids, dtype=_SEQ_CACHE_DTYPE)
             self._seq_cache[sample_idx] = cached_seq
-        return {
+        out_sample = {
             "image": img_t,
             "seq": torch.from_numpy(cached_seq).to(torch.long),
             "sample_id": sample_id,
@@ -5827,6 +5839,18 @@ class UniFullPageDataset(Dataset):
             "domain": domain,
             "bekern_version": bekern_version,
         }
+        if isinstance(entry, dict) and (
+            entry.get("trust_mask") is not None or entry.get("trusted_measures") is not None
+        ):
+            tm = build_mplm_trust_mask(
+                out_sample["seq"],
+                trust_mask=entry.get("trust_mask"),
+                trusted_measures=entry.get("trusted_measures"),
+                bekern_full=False,
+            )
+            if tm is not None:
+                out_sample["trust_mask"] = tm
+        return out_sample
 
 
 STRATIFIED_FULLPAGE_WEIGHTS: Dict[str, float] = {
@@ -6550,6 +6574,96 @@ def pack_l3_text_spans_cpu(
     return meta_t, idx_t, l3_indices, max_rope_pos
 
 
+_MPLM_BAR_TOK_NAMES = frozenset({
+    "bar",
+    "bar-double",
+    "bar-light-heavy",
+    "bar-repeat-left",
+    "bar-repeat-right",
+    "=",
+    "==",
+})
+
+
+def build_mplm_trust_mask(
+    seq_ids: Union[torch.Tensor, Sequence[int]],
+    *,
+    trust_mask: Optional[Union[torch.Tensor, Sequence[Any]]] = None,
+    trusted_measures: Optional[Sequence[Any]] = None,
+    bekern_full: bool = False,
+) -> Optional[torch.Tensor]:
+    """Build a boolean per-token trust mask aligned to ``seq_ids`` (``<bos> ... <eos>``) for EXP-U05 M-PLM.
+
+    Returns ``None`` when neither ``trust_mask`` nor ``trusted_measures`` is provided.
+    Untrusted tokens (``False``) remain in ``tgt_in`` for full autoregressive prefix context
+    while their ``tgt_out`` targets are masked to ``PAD_ID`` during CE loss computation.
+    """
+    if trust_mask is None and trusted_measures is None:
+        return None
+    seq_t = seq_ids if isinstance(seq_ids, torch.Tensor) else torch.as_tensor(seq_ids, dtype=torch.long)
+    t_len = int(seq_t.shape[0])
+    if t_len == 0:
+        return torch.empty(0, dtype=torch.bool)
+
+    if trust_mask is not None:
+        raw = (
+            trust_mask.to(dtype=torch.bool)
+            if isinstance(trust_mask, torch.Tensor)
+            else torch.tensor([bool(v) for v in trust_mask], dtype=torch.bool)
+        )
+        out = torch.zeros(t_len, dtype=torch.bool)
+        out[0] = True  # <bos> position
+        if int(raw.shape[0]) == t_len:
+            out.copy_(raw)
+        elif int(raw.shape[0]) == t_len - 1:
+            out[1:] = raw
+        else:
+            n_copy = min(t_len, int(raw.shape[0]))
+            out[:n_copy] = raw[:n_copy]
+        return out
+
+    # Derive token-level trust mask from 0-based `trusted_measures` indices or `[lo, hi]` inclusive spans
+    allowed_measures: Set[int] = set()
+    for item in trusted_measures or ():
+        if isinstance(item, int):
+            allowed_measures.add(int(item))
+        elif isinstance(item, (list, tuple)) and len(item) == 2:
+            lo, hi = int(item[0]), int(item[1])
+            for m_i in range(lo, hi + 1):
+                allowed_measures.add(m_i)
+        elif isinstance(item, dict) and "start" in item and "end" in item:
+            for m_i in range(int(item["start"]), int(item["end"]) + 1):
+                allowed_measures.add(m_i)
+
+    if bekern_full:
+        import bekern_full as _bf
+
+        tok2id = _bf.FULL_TOKEN_TO_ID
+        bos_id, eos_id, sys_id, pad_id = _bf.BOS_ID, _bf.EOS_ID, _bf.SYS_ID, _bf.PAD_ID
+        schema_ids = set(_bf.SCHEMA_TOKEN_IDS)
+    else:
+        tok2id = data.TOKEN_TO_ID
+        bos_id, eos_id, sys_id, pad_id = BOS_ID, EOS_ID, SYS_ID, PAD_ID
+        schema_ids = set()
+
+    bar_ids = {int(tok2id[name]) for name in _MPLM_BAR_TOK_NAMES if name in tok2id}
+    out = torch.zeros(t_len, dtype=torch.bool)
+    cur_meas = 0
+    seq_list = seq_t.tolist()
+    for pos, tid in enumerate(seq_list):
+        if tid == bos_id or tid == eos_id or tid == sys_id or tid in schema_ids:
+            out[pos] = True
+            continue
+        if tid == pad_id:
+            out[pos] = False
+            continue
+        if cur_meas in allowed_measures:
+            out[pos] = True
+        if tid in bar_ids:
+            cur_meas += 1
+    return out
+
+
 def collate_uni_batch(
     samples: Sequence[Dict[str, Any]],
     fixed_hw_buckets: bool = False,
@@ -6634,6 +6748,19 @@ def collate_uni_batch(
         "orig_seq_len": orig_seq_len,
         "kind": samples[0].get("kind", "unknown") if B > 0 else "empty",
     }
+    if any(s.get("trust_mask") is not None for s in samples):
+        trust_masks = torch.ones((B, max_t), dtype=torch.bool)
+        for i, s in enumerate(samples):
+            t_len = orig_seq_len[i]
+            tm = s.get("trust_mask")
+            if tm is not None:
+                tm_t = tm.to(dtype=torch.bool) if isinstance(tm, torch.Tensor) else torch.as_tensor(tm, dtype=torch.bool)
+                n_copy = min(t_len, int(tm_t.shape[0]))
+                trust_masks[i, :t_len] = False
+                trust_masks[i, :n_copy] = tm_t[:n_copy]
+            if t_len < max_t:
+                trust_masks[i, t_len:] = False
+        out_batch["trust_masks"] = trust_masks
     if has_bekern_full:
         lm_vals: List[int] = []
         for i, s in enumerate(samples):
@@ -6695,6 +6822,7 @@ def unpack_collated_batch(batch: Dict[str, Any], fallback_kind: str) -> List[Dic
     layer_masks = batch.get("layer_masks")
     tb_inputs = batch.get("text_byte_inputs")
     tb_targets = batch.get("text_byte_targets")
+    trust_masks = batch.get("trust_masks")
     out: List[Dict[str, Any]] = []
     for i in range(B_loc):
         im = batch["images"][i]
@@ -6716,6 +6844,8 @@ def unpack_collated_batch(batch: Dict[str, Any], fallback_kind: str) -> List[Dic
             "domain": domains[i] if (domains is not None and i < len(domains)) else ("hw" if fallback_kind == "hw_strip" else "printed"),
             "bekern_version": bekern_versions[i] if (bekern_versions is not None and i < len(bekern_versions)) else "v2a",
         }
+        if isinstance(trust_masks, torch.Tensor) and i < int(trust_masks.shape[0]):
+            item["trust_mask"] = trust_masks[i, : int(sq.shape[0])]
         if layer_masks is not None and i < int(layer_masks.shape[0]):
             import bekern_full as _bf
 

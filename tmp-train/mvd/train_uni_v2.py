@@ -2265,8 +2265,52 @@ _CE_TOKEN_WEIGHT_CACHE: Dict[Tuple[int, float, float, float, torch.device, torch
 _STRUCT_TOKEN_EXACT: Tuple[str, ...] = ("<sys>", "<staff>", "bar")
 _STRUCT_TOKEN_PREFIXES: Tuple[str, ...] = ("bar-", "voice-")
 _STRUCT_TOKEN_EXCLUDE: Tuple[str, ...] = ("bar-rest",)
+_PSEUDO_DOMAIN_VALUES = frozenset({"real_hw_pseudo", "rism_pseudo", "pseudo_hw"})
+_PSEUDO_STRUCT_RKL_EXACT: Tuple[str, ...] = (
+    "<sys>",
+    "<staff>",
+    "<staff-def>",
+    "<part>",
+    "bar",
+    "=",
+    "==",
+    "<eos>",
+)
+_PSEUDO_STRUCT_RKL_PREFIXES: Tuple[str, ...] = ("bar-", "clef-", "key", "time-")
+_PSEUDO_STRUCT_MASK_CACHE: Dict[Tuple[int, torch.device], torch.Tensor] = {}
 _V2A_TOKEN_ID_CACHE: Dict[Tuple[int, torch.device], torch.Tensor] = {}
 _V2A_MASK_CACHE: Dict[Tuple[int, torch.device, torch.dtype], Tuple[torch.Tensor, torch.Tensor]] = {}
+
+
+def _is_pseudo_domain(dom: Optional[str]) -> bool:
+    return str(dom or "").strip().lower() in _PSEUDO_DOMAIN_VALUES
+
+
+def _get_pseudo_struct_token_mask(vocab_size: int, device: torch.device) -> torch.Tensor:
+    """Cached 1D bool mask of structural tokens locked by EXP-U05 Reverse-KL."""
+    key = (int(vocab_size), device)
+    cached = _PSEUDO_STRUCT_MASK_CACHE.get(key)
+    if cached is not None:
+        return cached
+    mask = torch.zeros(int(vocab_size), dtype=torch.bool)
+    id2tok: Dict[int, str] = {}
+    if bekern_full.is_bekern_full_vocab_size(int(vocab_size)):
+        id2tok = {i: t for i, t in bekern_full.FULL_ID_TO_TOKEN.items() if i < int(vocab_size)}
+    else:
+        id2tok = {i: t for i, t in UNI_ID_TO_TOKEN.items() if i < int(vocab_size)}
+    for tid, tok in id2tok.items():
+        if tok in _STRUCT_TOKEN_EXCLUDE:
+            continue
+        if tok in _PSEUDO_STRUCT_RKL_EXACT or any(tok.startswith(p) for p in _PSEUDO_STRUCT_RKL_PREFIXES):
+            mask[int(tid)] = True
+    # Always include EOS_ID even if vocab mapping omits literal "<eos>"
+    if 0 <= EOS_ID < int(vocab_size):
+        mask[EOS_ID] = True
+    if 0 <= SYS_ID < int(vocab_size):
+        mask[SYS_ID] = True
+    mask = mask.to(device=device)
+    _PSEUDO_STRUCT_MASK_CACHE[key] = mask
+    return mask
 
 
 def _get_v2a_token_ids(vocab_size: int, device: torch.device) -> torch.Tensor:
@@ -2520,17 +2564,35 @@ def forward_and_loss_v2(
     sys_y_mask: Optional[torch.Tensor] = None,
     use_sys_y_aux: bool = False,
     staff_seg_target: Optional[torch.Tensor] = None,
+    trust_masks: Optional[torch.Tensor] = None,
+    pseudo_struct_rkl_weight: float = 0.0,
+    pseudo_struct_rkl_temp: float = 1.0,
+    pseudo_ref_model: Optional[nn.Module] = None,
     use_bf16: bool = False,
     device: Optional[torch.device] = None,
 ) -> Tuple[Dict[str, torch.Tensor], Dict[str, Any]]:
-    """Run one forward + full loss computation (Supervised + Layout Aux + Sobel-HOG + KD + CASS)."""
+    """Run one forward + full loss computation (Supervised + Layout Aux + Sobel-HOG + KD + CASS + EXP-U05 M-PLM/RKL)."""
     dev = device if device is not None else images.device
     tgt_in = seq[:, :-1]
-    tgt_out = seq[:, 1:]
+    tgt_out_raw = seq[:, 1:]
+
+    # EXP-U05 M-PLM: opt-in per-token/measure trust mask. Keeps tgt_in 100% intact for full
+    # autoregressive context while masking untrusted tgt_out positions to PAD_ID (0 CE loss).
+    eff_trust_masks = trust_masks
+    if eff_trust_masks is None and isinstance(l3_packed, dict):
+        tm_cand = l3_packed.get("trust_masks")
+        if isinstance(tm_cand, torch.Tensor):
+            eff_trust_masks = tm_cand
+    if eff_trust_masks is not None:
+        pad_tok = bekern_full.PAD_ID if bool(getattr(model.cfg, "bekern_full", False)) else PAD_ID
+        tm_out = eff_trust_masks[:, 1:].to(device=tgt_out_raw.device, dtype=torch.bool)
+        tgt_out = torch.where(tm_out, tgt_out_raw, torch.full_like(tgt_out_raw, pad_tok))
+    else:
+        tgt_out = tgt_out_raw
 
     # Derive exact system count target from <sys> separator occurrences (0 syncs).
     # Empty targets (<bos> <eos> only, e.g. neg_control) get sys_count_target = 0.0.
-    has_content = ((tgt_out != PAD_ID) & (tgt_out != EOS_ID)).any(dim=1).to(torch.float32)
+    has_content = ((tgt_out_raw != PAD_ID) & (tgt_out_raw != EOS_ID)).any(dim=1).to(torch.float32)
     sys_count_target = has_content * ((seq == SYS_ID).sum(dim=1).to(torch.float32) + 1.0)
 
     # EXP-ARCH-03: opt-in normalized vertical-progress targets for SysYHead on full-page batches.
@@ -3008,6 +3070,75 @@ def forward_and_loss_v2(
 
         losses["kd_loss"] = kd_loss
         losses["kd_gate_frac"] = kd_gate_frac
+
+        # EXP-U05 KL-Lock: opt-in Reverse-KL (beta=0.0) against frozen ref on structural tokens
+        # of `real_hw_pseudo` rows so pseudo-label updates cannot drift syntax or inflate CFR_HWM.
+        rkl_w = float(pseudo_struct_rkl_weight)
+        ref_m = pseudo_ref_model if pseudo_ref_model is not None else teacher_v1
+        if rkl_w > 0.0 and ref_m is not None:
+            bsz_rkl = int(tgt_out_raw.shape[0])
+            if domains is not None:
+                pseudo_idx_list = [i for i, d in enumerate(domains) if _is_pseudo_domain(d)]
+            else:
+                pseudo_idx_list = list(range(bsz_rkl))
+            rkl_loss = s_logits_raw.new_zeros(())
+            if pseudo_idx_list:
+                p_idx = torch.tensor(pseudo_idx_list, device=dev, dtype=torch.long)
+                s_logits_p = s_logits_raw.index_select(0, p_idx)
+                tgt_raw_p = tgt_out_raw.index_select(0, p_idx)
+                s_v_rkl = int(s_logits_p.shape[-1])
+                pad_tok_rkl = bekern_full.PAD_ID if bool(getattr(model.cfg, "bekern_full", False)) else PAD_ID
+                struct_v_mask = _get_pseudo_struct_token_mask(s_v_rkl, dev)
+                is_struct_tok = struct_v_mask[tgt_raw_p.clamp(0, s_v_rkl - 1)] & (tgt_raw_p != pad_tok_rkl)
+                if bool(is_struct_tok.any()):
+                    rkl_targets = torch.where(
+                        is_struct_tok,
+                        tgt_raw_p,
+                        torch.full_like(tgt_raw_p, pad_tok_rkl),
+                    )
+                    with torch.no_grad():
+                        ref_imgs = images.index_select(0, p_idx)
+                        ref_tgt_in = tgt_in.index_select(0, p_idx)
+                        ref_is_v2 = isinstance(ref_m, UniOMRv2Net)
+                        if ref_is_v2:
+                            ref_out = ref_m(
+                                ref_imgs,
+                                ref_tgt_in,
+                                return_aux=False,
+                                return_mtp=False,
+                            )
+                        else:
+                            ref_out = ref_m(
+                                ref_imgs,
+                                ref_tgt_in,
+                                keep_ratio_override=0.45,
+                                return_aux=False,
+                                return_mtp=False,
+                                compute_ink_recall=False,
+                            )
+                        ref_logits = ref_out["logits"]
+                        del ref_out
+                    ref_v = int(ref_logits.shape[-1])
+                    if ref_v < s_v_rkl:
+                        s_logits_p = s_logits_p[..., :ref_v]
+                        rkl_targets = torch.where(
+                            rkl_targets >= ref_v,
+                            torch.full_like(rkl_targets, pad_tok_rkl),
+                            rkl_targets,
+                        )
+                    elif ref_v > s_v_rkl:
+                        ref_logits = ref_logits[..., :s_v_rkl]
+                    rkl_loss = compute_generalized_jsd_loss(
+                        s_logits_p,
+                        ref_logits,
+                        rkl_targets,
+                        beta=0.0,
+                        temp=float(pseudo_struct_rkl_temp),
+                        return_gate_frac=False,
+                    )
+                    del ref_logits
+                    losses["loss"] = losses["loss"] + rkl_w * rkl_loss
+            losses["pseudo_struct_rkl_loss"] = rkl_loss
 
     return losses, out
 
@@ -5308,6 +5439,11 @@ def run_train_v2(args: argparse.Namespace) -> Dict[str, Any]:
                     "indices_list": list(batch_dict["l3_packed_indices_list"]),
                     "max_rope_pos": int(batch_dict.get("l3_max_rope_pos", 0)),
                 }
+            tm = batch_dict.get("trust_masks")
+            if isinstance(tm, torch.Tensor):
+                if l3_packed is None:
+                    l3_packed = {}
+                l3_packed["trust_masks"] = tm.to(device, non_blocking=nb)
             return (
                 lm.to(device, non_blocking=nb) if isinstance(lm, torch.Tensor) else None,
                 tbi.to(device, non_blocking=nb) if isinstance(tbi, torch.Tensor) else None,
@@ -5781,6 +5917,8 @@ def run_train_v2(args: argparse.Namespace) -> Dict[str, Any]:
                         is_v1_schema=is_v1_schema,
                         has_v1_schema=has_v1_schema,
                         schema_mask_v1=schema_mask_v1,
+                        pseudo_struct_rkl_weight=float(getattr(args, "pseudo_struct_rkl_weight", 0.0)),
+                        pseudo_struct_rkl_temp=float(getattr(args, "pseudo_struct_rkl_temp", 1.0)),
                         use_bf16=use_bf16,
                         device=device,
                     )
@@ -6349,6 +6487,18 @@ def build_arg_parser() -> argparse.ArgumentParser:
         type=float,
         default=1.0,
         help="Stop teacher KD and free teacher weights once step / total_steps >= kd_stop_frac (default 1.0)",
+    )
+    p.add_argument(
+        "--pseudo-struct-rkl-weight",
+        type=float,
+        default=0.0,
+        help="EXP-U05 KL-Lock: opt-in Reverse-KL (beta=0.0) weight against frozen teacher on structural tokens of real_hw_pseudo rows (default 0.0 = disabled)",
+    )
+    p.add_argument(
+        "--pseudo-struct-rkl-temp",
+        type=float,
+        default=1.0,
+        help="EXP-U05 KL-Lock: softmax temperature for structural Reverse-KL (default 1.0)",
     )
 
     # Optimizer & WSD schedule
