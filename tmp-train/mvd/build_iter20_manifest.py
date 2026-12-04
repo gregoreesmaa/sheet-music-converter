@@ -816,7 +816,9 @@ def canonicalize_row(
     source_id = str(raw.get("source_id") or prov.get("source_id") or raw.get("source") or source_tag).strip() or source_tag
     era = infer_era(raw, domain)
     gen = infer_generator(raw, domain)
-    if require_v01019_hwsim and domain == "hw_sim" and gen != "hw-score-sim@0.10.19":
+    if require_v01019_hwsim and domain == "hw_sim" and not (
+        gen == "hw-score-sim@0.10.19" or "+dc3d9d3" in gen or "0.10.19" in gen
+    ):
         stats[f"rej:pre_v01019_hwsim:{gen}"] += 1
         return None
     tier = infer_tier(raw, domain, s0_head)
