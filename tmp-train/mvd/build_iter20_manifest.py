@@ -161,6 +161,7 @@ DEFAULT_SOURCES: List[Tuple[str, pathlib.Path]] = [
     ("perc_tab_rare_500", pathlib.Path(r"D:\tmp\rerender_full\perc_tab_rare_500\manifest.jsonl")),
     ("neg_controls_v3", pathlib.Path(r"D:\tmp\neg-controls-v3\manifest.jsonl")),
     ("neg_control_chord_lyric_hard", pathlib.Path(r"D:\tmp\neg-controls-v3\chord_lyric_hard_200\manifest.jsonl")),
+    ("neg_control_program_notes_hard", pathlib.Path(r"D:\tmp\neg-controls-v3\program_notes_hard_200\manifest.jsonl")),
 ]
 
 IMAGE_EXTS = frozenset({".png", ".jpg", ".jpeg", ".webp", ".tif", ".tiff", ".bmp"})
