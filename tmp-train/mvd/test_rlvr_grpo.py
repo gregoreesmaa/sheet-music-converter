@@ -575,11 +575,13 @@ def test_reward_ordering_and_penalties() -> None:
     assert m_exact["rbe_penalty"] == 0.0
     assert m_exact["staff_drop_penalty"] == 0.0
 
-    # 2. Bar-drift: insert an extra 'bar' right at the start of measure 1, shifting every downstream measure
+    # 2. Bar-drift: insert an extra 'bar' right at the start of measure 1, shifting every downstream measure.
+    #    With Needleman-Wunsch DP measure alignment, downstream bars still align cleanly (bar_note_f1 >= 0.85)
+    #    while sys_completeness & tok_lcs still penalize the extra barline so r_bar_drift < r_exact.
     bar_drift_toks = ["clef-G-2", "key+0", "time-4-4", "bar"] + ref_toks[3:]
     r_bar_drift, m_bar_drift = score_bekern_rollout(_encode_toks(bar_drift_toks), ref_ids, UNI_ID_TO_TOKEN)
-    assert r_bar_drift < 0.65, f"Expected bar-drift R < 0.65, got {r_bar_drift:.4f} ({m_bar_drift})"
-    assert m_bar_drift["bar_note_f1"] < 0.25
+    assert m_bar_drift["bar_note_f1"] >= 0.85, f"Expected DP-aligned bar_note_f1 >= 0.85, got {m_bar_drift}"
+    assert r_bar_drift < r_exact, f"Expected bar-drift R < r_exact ({r_exact:.4f}), got {r_bar_drift:.4f}"
 
     # 3. Rest-flood: replace most measures with excess bar-rest tokens
     rest_flood_toks = (

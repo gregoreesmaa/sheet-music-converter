@@ -558,20 +558,28 @@ def test_dr_grpo_loss_fixed_length_and_legacy_parity():
     adv_dr = tgr.compute_advantages(rewards, dr_grpo=True)
     assert torch.allclose(adv_dr, rewards - rewards.mean(dim=-1, keepdim=True), atol=1e-7)
 
-    # Dr. GRPO divides by constant (B*G*max_gen_len) instead of variable mask.sum():
-    # doubling active tokens with identical per-token values doubles pg_loss & kl_loss linearly!
+    # Dr. GRPO divides pg_loss by constant (B*G*max_gen_len) instead of variable mask.sum():
+    # doubling active tokens with identical per-token pg values doubles pg_loss linearly,
+    # while kl_loss is always token-averaged (tok_denom) so short pages keep equal KL strength!
     mask_short = torch.zeros((1, 4, 8), dtype=torch.float32)
     mask_short[:, :, :4] = 1.0
     mask_long = torch.ones((1, 4, 8), dtype=torch.float32)
 
+    # Give each rollout a distinct constant ratio so pg_loss != 0 under mean-centered adv_dr
+    per_rollout_delta = torch.tensor([[[0.02], [0.06], [0.10], [0.14]]], dtype=torch.float32)
+    new_lp_var = (old_lp + per_rollout_delta).detach().requires_grad_(True)
+
     out_short = tgr.compute_grpo_loss(
-        new_lp, old_lp, ref_lp, adv_dr, mask_short, clip_eps=0.2, kl_beta=0.04, dr_grpo=True, max_gen_len=1536
+        new_lp_var, old_lp, ref_lp, adv_dr, mask_short, clip_eps=0.2, kl_beta=0.04, dr_grpo=True, max_gen_len=1536
     )
     out_long = tgr.compute_grpo_loss(
-        new_lp, old_lp, ref_lp, adv_dr, mask_long, clip_eps=0.2, kl_beta=0.04, dr_grpo=True, max_gen_len=1536
+        new_lp_var, old_lp, ref_lp, adv_dr, mask_long, clip_eps=0.2, kl_beta=0.04, dr_grpo=True, max_gen_len=1536
     )
     assert math.isclose(
-        float(out_long["kl_loss"].item()), 2.0 * float(out_short["kl_loss"].item()), rel_tol=1e-5
+        float(out_long["pg_loss"].item()), 2.0 * float(out_short["pg_loss"].item()), rel_tol=1e-5
+    )
+    assert math.isclose(
+        float(out_long["kl_loss"].item()), float(out_short["kl_loss"].item()), rel_tol=1e-5
     )
 
 
@@ -911,3 +919,261 @@ def test_cli_unlabeled_flags_and_cpu_smoke_unlabeled():
 
     rc = tgr.main(["--cpu-smoke", "--bekern-full", "--unlabeled-frac", "0.30", "--max-steps", "1"])
     assert rc == 0
+
+
+# ---------------------------------------------------------------------------
+# 10. Silent Bug B3 Regression Tests (KL Parity, DP bar_note_f1, Clip, GradAccum, Unlabeled)
+# ---------------------------------------------------------------------------
+
+def test_b3_kl_loss_short_nc_vs_long_music_equal_per_token_strength():
+    """Prove 20-token NC and 1500-token music rollouts get identical KL strength under Dr. GRPO."""
+    delta = 0.25  # ref_lp - new_lp
+    expected_kl = math.exp(delta) - delta - 1.0
+
+    # Short 20-token NC rollout (zero advantages so total_loss == kl_beta * kl_loss)
+    new_short = torch.full((1, 4, 20), -1.25, dtype=torch.float32, requires_grad=True)
+    old_short = new_short.detach().clone()
+    ref_short = old_short + delta
+    mask_short = torch.ones((1, 4, 20), dtype=torch.float32)
+    adv_zero = torch.zeros((1, 4), dtype=torch.float32)
+
+    out_short = tgr.compute_grpo_loss(
+        new_short, old_short, ref_short, adv_zero, mask_short,
+        kl_beta=0.04, dr_grpo=True, max_gen_len=1536,
+    )
+    out_short["loss"].backward()
+
+    # Long 1500-token music rollout with identical per-token KL divergence
+    new_long = torch.full((1, 4, 1500), -1.25, dtype=torch.float32, requires_grad=True)
+    old_long = new_long.detach().clone()
+    ref_long = old_long + delta
+    mask_long = torch.ones((1, 4, 1500), dtype=torch.float32)
+
+    out_long = tgr.compute_grpo_loss(
+        new_long, old_long, ref_long, adv_zero, mask_long,
+        kl_beta=0.04, dr_grpo=True, max_gen_len=1536,
+    )
+    out_long["loss"].backward()
+
+    # Equal per-token average KL loss (1.0x parity, NOT 75x weaker on short pages!)
+    assert math.isclose(float(out_short["kl_loss"].item()), expected_kl, rel_tol=1e-5)
+    assert math.isclose(float(out_long["kl_loss"].item()), expected_kl, rel_tol=1e-5)
+    assert math.isclose(
+        float(out_short["kl_loss"].item()), float(out_long["kl_loss"].item()), rel_tol=1e-6
+    )
+
+    # Total KL gradient sum across sequence is identical (1.0x parity)
+    assert new_short.grad is not None and new_long.grad is not None
+    assert math.isclose(
+        float(new_short.grad.sum().item()), float(new_long.grad.sum().item()), rel_tol=1e-4
+    )
+    # Dead W_NC_FP constant is removed
+    assert not hasattr(tgr, "W_NC_FP")
+
+
+def test_b3_dp_bar_note_f1_one_bar_shift_staff_dot_chord_and_speed():
+    """Prove Needleman-Wunsch DP bar_note_f1 survives 1-bar shift (>=0.85), respects staff/dot/chord, and runs <2ms/page."""
+    import rlvr_verifier
+
+    steps = ["C", "D", "E", "F", "G", "A", "B"]
+    # Build a 16-bar score where every bar has unique pitch/octave pairs
+    bars_toks = []
+    for m in range(16):
+        octv = str(3 + (m // 7))
+        s0 = steps[m % 7]
+        s1 = steps[(m + 1) % 7]
+        s2 = steps[(m + 2) % 7]
+        s3 = steps[(m + 3) % 7]
+        bars_toks.append(f"quarter {s0} {octv} quarter {s1} {octv} quarter {s2} {octv} quarter {s3} {octv}")
+
+    ref_str = "clef-G-2 key+0 time-4-4 " + " bar ".join(bars_toks) + " bar"
+    # Drop the very first barline (merging bar 0 and bar 1, shifting bars 2..15 by 1 index!)
+    hyp_shifted_str = (
+        "clef-G-2 key+0 time-4-4 "
+        + bars_toks[0] + " " + bars_toks[1] + " bar "
+        + " bar ".join(bars_toks[2:]) + " bar"
+    )
+    _, ref_bars, _, _ = rlvr_verifier._parse_bekern_structure(ref_str.split())
+    _, hyp_bars, _, _ = rlvr_verifier._parse_bekern_structure(hyp_shifted_str.split())
+    assert len(ref_bars) == 16 and len(hyp_bars) == 15
+
+    f1_shifted = rlvr_verifier._compute_bar_note_f1(hyp_bars, ref_bars)
+    # 15 of 16 bars (60/64 notes = 0.9375) align cleanly instead of crashing to ~0.05!
+    assert f1_shifted >= 0.85, f"Expected DP bar_note_f1 >= 0.85 on 1-bar drop, got {f1_shifted:.4f}"
+
+    # Respects <staff>: moving a note across <staff> changes its staff index
+    ref_staff = "clef-G-2 quarter C 4 quarter D 4 <staff> clef-F-4 quarter C 4 quarter D 4 bar".split()
+    hyp_no_staff = "clef-G-2 quarter C 4 quarter D 4 quarter C 4 quarter D 4 bar".split()
+    _, rb_s, _, _ = rlvr_verifier._parse_bekern_structure(ref_staff)
+    _, hb_s, _, _ = rlvr_verifier._parse_bekern_structure(hyp_no_staff)
+    assert math.isclose(rlvr_verifier._compute_bar_note_f1(hb_s, rb_s), 0.5, abs_tol=1e-6)
+
+    # Respects dot: omitting dot on dotted notes lowers F1
+    ref_dot = "clef-G-2 quarter C 4 dot eighth D 4 quarter E 4 dot eighth F 4 bar".split()
+    hyp_nodot = "clef-G-2 quarter C 4 eighth D 4 quarter E 4 eighth F 4 bar".split()
+    _, rb_d, _, _ = rlvr_verifier._parse_bekern_structure(ref_dot)
+    _, hb_d, _, _ = rlvr_verifier._parse_bekern_structure(hyp_nodot)
+    assert math.isclose(rlvr_verifier._compute_bar_note_f1(hb_d, rb_d), 0.5, abs_tol=1e-6)
+
+    # Respects chord: omitting chord marker lowers F1
+    ref_chord = "clef-G-2 quarter C 4 chord quarter E 4 chord quarter G 4 bar".split()
+    hyp_nochord = "clef-G-2 quarter C 4 quarter E 4 quarter G 4 bar".split()
+    _, rb_c, _, _ = rlvr_verifier._parse_bekern_structure(ref_chord)
+    _, hb_c, _, _ = rlvr_verifier._parse_bekern_structure(hyp_nochord)
+    assert math.isclose(rlvr_verifier._compute_bar_note_f1(hb_c, rb_c), 1.0 / 3.0, abs_tol=1e-6)
+
+    # Speed test: 40-bar full page must run in < 2.0 ms/page in pure Python
+    page40_bars = [bars_toks[i % 16] for i in range(40)]
+    page40_ref = ("clef-G-2 key+0 time-4-4 " + " bar ".join(page40_bars) + " bar").split()
+    page40_hyp = (
+        "clef-G-2 key+0 time-4-4 "
+        + page40_bars[0] + " " + page40_bars[1] + " bar "
+        + " bar ".join(page40_bars[2:]) + " bar"
+    ).split()
+    _, r40, _, _ = rlvr_verifier._parse_bekern_structure(page40_ref)
+    _, h40, _, _ = rlvr_verifier._parse_bekern_structure(page40_hyp)
+    # Warm up
+    rlvr_verifier._compute_bar_note_f1(h40, r40)
+    t0 = time.perf_counter()
+    n_iter = 50
+    for _ in range(n_iter):
+        f1_40 = rlvr_verifier._compute_bar_note_f1(h40, r40)
+    avg_ms = ((time.perf_counter() - t0) / n_iter) * 1000.0
+    assert f1_40 >= 0.95
+    assert avg_ms < 2.0, f"Expected DP bar_note_f1 < 2.0 ms/page, got {avg_ms:.3f} ms"
+
+
+def test_b3_clip_eps_noop_on_1_epoch_and_active_on_multi_epoch():
+    """Prove clip_eps is disabled on 1-epoch on-policy updates and active when ppo_epochs > 1."""
+    old_lp = torch.full((1, 4, 6), -1.0, dtype=torch.float32)
+    ref_lp = old_lp.clone()
+    # Large off-policy shift: ratio = exp(0.8) ~= 2.225 > 1 + 0.2
+    new_lp = (old_lp + 0.8).detach().requires_grad_(True)
+    adv = torch.tensor([[1.0, 1.0, -1.0, -1.0]], dtype=torch.float32)
+    mask = torch.ones((1, 4, 6), dtype=torch.float32)
+
+    out_noclip = tgr.compute_grpo_loss(
+        new_lp, old_lp, ref_lp, adv, mask, clip_eps=0.2, apply_clip=False, kl_beta=0.04, dr_grpo=True
+    )
+    out_clip = tgr.compute_grpo_loss(
+        new_lp, old_lp, ref_lp, adv, mask, clip_eps=0.2, apply_clip=True, kl_beta=0.04, dr_grpo=True
+    )
+    assert float(out_noclip["clip_frac"].item()) == 0.0
+    assert float(out_clip["clip_frac"].item()) == 1.0
+    assert not math.isclose(float(out_noclip["pg_loss"].item()), float(out_clip["pg_loss"].item()), rel_tol=1e-3)
+
+    # Check grpo_rlvr_step stats["clip_active"] for ppo_epochs=1 vs ppo_epochs=2
+    torch.manual_seed(42)
+    model = _make_tiny_v2_model(bekern_full_mode=False, aniso=False)
+    ref_model = tgr.make_frozen_reference(model)
+    images = torch.rand((1, 3, 64, 64), dtype=torch.float32)
+
+    _, stats_e1 = tgr.grpo_rlvr_step(
+        model, ref_model, images, [_VALID_BEKERN_TWO_SYS],
+        cfg=tgr.GRPOTrainerConfig(group_size=2, max_len=6, ppo_epochs=1, clip_eps=0.2, zero_var_skip=False),
+    )
+    assert stats_e1["clip_active"] is False
+    assert stats_e1["clip_frac"] == 0.0
+
+    _, stats_e2 = tgr.grpo_rlvr_step(
+        model, ref_model, images, [_VALID_BEKERN_TWO_SYS],
+        cfg=tgr.GRPOTrainerConfig(group_size=2, max_len=6, ppo_epochs=2, clip_eps=0.2, zero_var_skip=False),
+    )
+    assert stats_e2["clip_active"] is True
+
+
+def test_b3_grad_accum_8_kl_and_pg_gradient_parity_and_zero_var_rescale():
+    """Prove grad_accum=8 preserves exact pg+kl gradient scale (including with zero-var skips)."""
+    torch.manual_seed(321)
+    model = _make_tiny_v2_model(bekern_full_mode=False, aniso=False)
+    ref_model = tgr.make_frozen_reference(model)
+    with torch.no_grad():
+        model.lm_head.weight.add_(0.05 * torch.randn_like(model.lm_head.weight))
+
+    images = torch.rand((1, 3, 64, 64), dtype=torch.float32)
+    seq_ids = torch.tensor([[[1, 5, 6, 7, 8, 2], [1, 5, 9, 10, 11, 2]]], dtype=torch.long)
+    action_mask = torch.ones((1, 2, 5), dtype=torch.float32)
+    adv = torch.tensor([[0.4, -0.4]], dtype=torch.float32)
+
+    with torch.inference_mode():
+        ref_lp = tgr.compute_v2_sequence_logprobs(ref_model, images, seq_ids).clone()
+    with torch.no_grad():
+        old_lp = tgr.compute_v2_sequence_logprobs(model, images, seq_ids).clone()
+
+    # 1. Baseline: grad_accum = 1
+    model.zero_grad(set_to_none=True)
+    new_lp_1 = tgr.compute_v2_sequence_logprobs(model, images, seq_ids)
+    loss_1 = tgr.compute_grpo_loss(
+        new_lp_1, old_lp, ref_lp, adv, action_mask,
+        apply_clip=False, kl_beta=0.04, dr_grpo=True, max_gen_len=1536,
+    )["loss"]
+    loss_1.backward()
+    grad_ga1 = model.lm_head.weight.grad.detach().clone()
+
+    # 2. grad_accum = 8 (all 8 active micro-steps)
+    grad_accum = 8
+    model.zero_grad(set_to_none=True)
+    for _ in range(grad_accum):
+        new_lp_k = tgr.compute_v2_sequence_logprobs(model, images, seq_ids)
+        loss_k = tgr.compute_grpo_loss(
+            new_lp_k, old_lp, ref_lp, adv, action_mask,
+            apply_clip=False, kl_beta=0.04, dr_grpo=True, max_gen_len=1536,
+        )["loss"]
+        (loss_k / float(grad_accum)).backward()
+    grad_ga8 = model.lm_head.weight.grad.detach().clone()
+    assert torch.allclose(grad_ga8, grad_ga1, rtol=1e-4, atol=1e-5)
+
+    # 3. grad_accum = 8 with 5 zero-var skipped micro-steps (only 3 active) + rescale_accumulated_grads
+    n_active = 3
+    model.zero_grad(set_to_none=True)
+    for _ in range(n_active):
+        new_lp_k = tgr.compute_v2_sequence_logprobs(model, images, seq_ids)
+        loss_k = tgr.compute_grpo_loss(
+            new_lp_k, old_lp, ref_lp, adv, action_mask,
+            apply_clip=False, kl_beta=0.04, dr_grpo=True, max_gen_len=1536,
+        )["loss"]
+        (loss_k / float(grad_accum)).backward()
+    tgr.rescale_accumulated_grads(model, float(grad_accum) / float(n_active))
+    grad_ga8_partial = model.lm_head.weight.grad.detach().clone()
+    assert torch.allclose(grad_ga8_partial, grad_ga1, rtol=1e-4, atol=1e-5)
+
+
+def test_b3_unlabeled_voice_overflow_collapse_and_unlabeled_frac_zero(tmp_path: Path):
+    """Prove unlabeled voice-3/4 single-staff collapse is penalized and --unlabeled-frac 0.0 works cleanly."""
+    # Single-staff header with voice-3/voice-4 overflow on an unlabeled page (expected_staves=None)
+    collapsed_unlab = (
+        "<schema:full> <staff-def> clef-G-2 key+0 time-4-4 "
+        "voice-1 quarter C 4 quarter D 4 quarter E 4 quarter F 4 "
+        "voice-3 whole G 3 bar"
+    )
+    clean_unlab = (
+        "<schema:full> <staff-def> clef-G-2 key+0 time-4-4 "
+        "voice-1 quarter C 4 quarter D 4 quarter E 4 quarter F 4 bar"
+    )
+    res_collapsed = tgr.compute_unlabeled_omr_sequence_reward(
+        collapsed_unlab, terminated_eos=True, expected_sys_count=1.0,
+        enable_v23_struct_rewards=True, expected_staves=None,
+    )
+    res_clean = tgr.compute_unlabeled_omr_sequence_reward(
+        clean_unlab, terminated_eos=True, expected_sys_count=1.0,
+        enable_v23_struct_rewards=True, expected_staves=None,
+    )
+    assert res_collapsed["voice_overflow_collapse_penalty"] == 1.0
+    assert res_clean["voice_overflow_collapse_penalty"] == 0.0
+    assert res_collapsed["reward"] <= res_clean["reward"] - tgr.W_VOICE_OVERFLOW_COLLAPSE + 1e-6
+
+    # Explicit expected_staves metadata in unlabeled JSONL manifest is parsed & respected
+    manifest_p = tmp_path / "unlab_staves.jsonl"
+    manifest_p.write_text('{"image": "sq_01.png", "n_sys": 2, "n_staves": 4}\n', encoding="utf-8")
+    urows = tgr.load_unlabeled_hw_manifest_rows(manifest_p, check_exists=False)
+    assert len(urows) == 1 and urows[0].expected_staves == 4
+
+    # --unlabeled-frac 0.0 runs cleanly with zero crashes even if --unlabeled-hw-manifest is provided
+    parser = tgr.build_arg_parser()
+    args_zero = parser.parse_args(
+        ["--cpu-smoke", "--bekern-full", "--unlabeled-hw-manifest", str(manifest_p), "--unlabeled-frac", "0.0", "--max-steps", "1"]
+    )
+    res_zero = tgr.run_cpu_smoke(args_zero)
+    assert res_zero["use_unlabeled_smoke"] is False
+    assert res_zero["history"][0]["n_unlabeled"] == 0.0
+    assert math.isfinite(res_zero["history"][0]["loss"])

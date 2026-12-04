@@ -75,7 +75,6 @@ W_STAFF_DROP: float = 0.25
 W_DROPPED_SYS: float = 0.35
 W_NO_EOS: float = 0.30
 W_LOOP: float = 0.35
-W_NC_FP: float = 0.50
 
 # EXP-L3 (v23) Structural & Staff-Consistency Penalty Weights (LearnS31-03 + LearnNS-03)
 W_SCHEMA_STAFF_DEF: float = 0.50
@@ -437,7 +436,10 @@ def compute_v23_structural_penalties(
       - ``header_body_staff_penalty`` (1.0 -> -0.40): ``n_header_staves != modal_body_staves``
         or multi-staff header with zero ``<staff>`` delimiters in body.
       - ``voice_overflow_collapse_penalty`` (1.0 -> -0.15): ``voice-3``/``voice-4`` overflow
-        while ``n_header_staves < 3`` on a ``>= 3``-staff page (from ``expected_staves`` or ``ref_clean``).
+        while ``n_header_staves < 3`` on a ``>= 3``-staff page (from ``expected_staves`` or
+        ``ref_clean``), OR in unlabeled mode (no ``ref_clean`` and no ``expected_staves``)
+        when ``voice-3``/``voice-4`` overflow occurs on a single-staff collapse
+        (``n_header_staves <= 1`` or ``modal_body_staves <= 1``).
       - ``total_v23_penalty``: weighted sum to subtract from reward.
     """
     pred_info = _analyze_header_and_body_staves(pred_clean)
@@ -464,21 +466,29 @@ def compute_v23_structural_penalties(
             header_body_mismatch = True
     header_body_staff_pen = 1.0 if header_body_mismatch else 0.0
 
-    # 3. Duplicate-clef collapse / voice-3,4 overflow guard on >=3-staff pages
+    # 3. Duplicate-clef collapse / voice-3,4 overflow guard
     eff_exp_staves = expected_staves
     if eff_exp_staves is None and ref_clean:
         ref_info = _analyze_header_and_body_staves(ref_clean)
         eff_exp_staves = max(ref_info["n_header_staves"], ref_info["modal_body_staves"])
-    voice_overflow_pen = (
-        1.0
-        if (
-            pred_info["has_voice_overflow"]
-            and n_hdr < 3
-            and eff_exp_staves is not None
-            and int(eff_exp_staves) >= 3
+    if eff_exp_staves is not None:
+        voice_overflow_pen = (
+            1.0
+            if (
+                pred_info["has_voice_overflow"]
+                and n_hdr < 3
+                and int(eff_exp_staves) >= 3
+            )
+            else 0.0
         )
-        else 0.0
-    )
+    else:
+        # Unlabeled mode without staff metadata: guard against single-staff collapse
+        # squeezing multi-staff polyphony into voice-3/voice-4 on 1 staff.
+        voice_overflow_pen = (
+            1.0
+            if (pred_info["has_voice_overflow"] and (n_hdr <= 1 or modal_body <= 1))
+            else 0.0
+        )
 
     total_pen = (
         W_SCHEMA_STAFF_DEF * schema_staff_def_pen
@@ -522,7 +532,6 @@ def compute_omr_sequence_reward(
         ``- 0.35 * dropped_system_penalty``  (when ``pred_sys < ref_sys - 1`` or ``pred_sys/ref_sys < 0.75``)
         ``- 0.30 * no_eos_penalty``          (when ``not terminated_eos``)
         ``- 0.35 * loop_penalty``            (when ``rlvr_grpo.has_repetition_loop(pred_clean)``)
-        ``- 0.50 * nc_fp_penalty``
 
     Negative-control rows (``ref_toks == []``):
       ``R = +1.0`` iff ``pred_toks == []`` (clean abstention),
@@ -1327,6 +1336,7 @@ class GRPOTrainerConfig:
     temperature: float = 0.7
     top_p: float = 0.95
     clip_eps: float = 0.2
+    ppo_epochs: int = 1
     kl_beta: float = 0.04
     adv_eps: float = 1e-6
     dr_grpo: bool = True
@@ -1374,6 +1384,7 @@ def compute_grpo_loss(
     action_mask: torch.Tensor,
     *,
     clip_eps: float = 0.2,
+    apply_clip: bool = True,
     kl_beta: float = 0.04,
     dr_grpo: bool = True,
     max_gen_len: Optional[int] = None,
@@ -1381,9 +1392,15 @@ def compute_grpo_loss(
 ) -> Dict[str, torch.Tensor]:
     """Compute clipped GRPO / Dr. GRPO surrogate + unbiased ``k3`` KL penalty.
 
-    When ``dr_grpo=True``, divides sequence token sums by the constant
+    When ``dr_grpo=True``, divides policy-gradient token sums by the constant
     ``n_active_rollouts * max_gen_len`` instead of variable ``mask.sum()``,
-    eliminating length-inflation bias on negative-advantage rollouts.
+    eliminating length-inflation bias on negative-advantage rollouts, while
+    keeping ``kl_loss`` token-averaged (``tok_denom``) so short NC pages receive
+    identical per-token KL strength as long music pages.
+
+    When ``apply_clip=False`` (e.g. 1-epoch on-policy updates where
+    ``new_log_probs == old_log_probs`` so PPO clipping is a no-op), skips ratio
+    clamping and uses ``-(ratio * adv)`` directly.
 
     When ``active_group_mask`` (shape ``(B,)`` bool) is provided, zero-variance
     groups are masked out cleanly from the policy-gradient & KL sums.
@@ -1408,11 +1425,15 @@ def compute_grpo_loss(
 
     log_ratio = (new_lp - old_lp).clamp(-20.0, 20.0)
     ratio = torch.exp(log_ratio)
-    clipped_ratio = torch.clamp(ratio, 1.0 - float(clip_eps), 1.0 + float(clip_eps))
-
-    surr1 = ratio * adv
-    surr2 = clipped_ratio * adv
-    pg_per_tok = -torch.minimum(surr1, surr2)
+    use_clip = bool(apply_clip) and (float(clip_eps) > 0.0)
+    if use_clip:
+        clipped_ratio = torch.clamp(ratio, 1.0 - float(clip_eps), 1.0 + float(clip_eps))
+        surr1 = ratio * adv
+        surr2 = clipped_ratio * adv
+        pg_per_tok = -torch.minimum(surr1, surr2)
+    else:
+        clipped_ratio = ratio
+        pg_per_tok = -(ratio * adv)
 
     # Unbiased non-negative Schulman k3 KL estimator: KL(pi || pi_ref)
     ref_log_diff = (ref_lp - new_lp).clamp(-20.0, 20.0)
@@ -1438,8 +1459,11 @@ def compute_grpo_loss(
 
     with torch.no_grad():
         mean_ratio = (ratio * eff_mask).sum() / tok_denom
-        clipped = ((ratio - clipped_ratio).abs() > 1e-7).to(torch.float32)
-        clip_frac = (clipped * eff_mask).sum() / tok_denom
+        if use_clip:
+            clipped = ((ratio - clipped_ratio).abs() > 1e-7).to(torch.float32)
+            clip_frac = (clipped * eff_mask).sum() / tok_denom
+        else:
+            clip_frac = torch.zeros((), dtype=torch.float32, device=new_lp.device)
 
     return {
         "loss": total_loss,
@@ -1500,6 +1524,7 @@ def grpo_rlvr_step(
     is_bekern_full: Optional[bool] = None,
     is_unlabeled_batch: Optional[Sequence[bool]] = None,
     expected_sys_counts: Optional[Sequence[Optional[float]]] = None,
+    expected_staves_batch: Optional[Sequence[Optional[int]]] = None,
 ) -> Tuple[torch.Tensor, Dict[str, Any]]:
     """Run one complete NorthStar Verifier v2 + Dr. GRPO step on a batch of pages.
 
@@ -1511,6 +1536,12 @@ def grpo_rlvr_step(
         ``bekern`` FSA grammar, beat-conservation ``r_meter``, anti-looping,
         clean ``<eos>``, non-degenerate note density, and ``SysCountHead`` /
         visual staff-count consistency.
+
+    Note on ``clip_eps``: on standard 1-epoch on-policy GRPO updates
+    (``cfg.ppo_epochs == 1``), ``new_log_probs == old_log_probs`` (ratio == 1.0),
+    so PPO clipping is a no-op; clipping is only applied when
+    ``cfg.ppo_epochs > 1`` (multi-epoch off-policy reuse), while the KL anchor
+    (``cfg.kl_beta``) provides trust-region regularization on 1-epoch updates.
     """
     c = cfg if cfg is not None else GRPOTrainerConfig()
     B = int(images.shape[0])
@@ -1529,6 +1560,10 @@ def grpo_rlvr_step(
     if expected_sys_counts is not None and len(expected_sys_counts) != B:
         raise ValueError(
             f"Expected {B} expected_sys_counts to match images batch, got {len(expected_sys_counts)}"
+        )
+    if expected_staves_batch is not None and len(expected_staves_batch) != B:
+        raise ValueError(
+            f"Expected {B} expected_staves_batch to match images batch, got {len(expected_staves_batch)}"
         )
 
     unlabeled_flags: List[bool] = [
@@ -1638,12 +1673,16 @@ def grpo_rlvr_step(
             )
             if eos_flag:
                 n_eos += 1
+            exp_staves_b = (
+                expected_staves_batch[b] if expected_staves_batch is not None else None
+            )
             if is_unlab:
                 res = compute_unlabeled_omr_sequence_reward(
                     rollouts.decoded_tokens[b][g],
                     terminated_eos=eos_flag,
                     expected_sys_count=eff_expected_sys[b],
                     enable_v23_struct_rewards=bool(c.enable_v23_struct_rewards),
+                    expected_staves=exp_staves_b,
                 )
                 unlabeled_rew_sum += float(res["reward"])
                 unlabeled_rew_cnt += 1
@@ -1654,6 +1693,7 @@ def grpo_rlvr_step(
                     terminated_eos=eos_flag,
                     _parsed_ref=pr_b,
                     enable_v23_struct_rewards=bool(c.enable_v23_struct_rewards),
+                    expected_staves=exp_staves_b,
                 )
                 labeled_rew_sum += float(res["reward"])
                 labeled_rew_cnt += 1
@@ -1676,6 +1716,8 @@ def grpo_rlvr_step(
         labeled_rew_sum / float(labeled_rew_cnt) if labeled_rew_cnt > 0 else 0.0
     )
 
+    clip_active = bool(int(c.ppo_epochs) > 1 and float(c.clip_eps) > 0.0)
+
     if c.zero_var_skip and not bool(active_group_mask.any().item()):
         first_p = next((p for p in model.parameters() if p.requires_grad), None)
         zero_loss = (
@@ -1689,6 +1731,7 @@ def grpo_rlvr_step(
             "kl_loss": 0.0,
             "mean_ratio": 1.0,
             "clip_frac": 0.0,
+            "clip_active": clip_active,
             "mean_reward": float(rewards.mean().item()),
             "std_reward": float(rewards.std(unbiased=False).item()),
             "mean_labeled_reward": float(mean_labeled_reward),
@@ -1736,6 +1779,8 @@ def grpo_rlvr_step(
         amp_dtype=amp_dtype,
     )
 
+    # On 1-epoch on-policy updates (ppo_epochs == 1), new_log_probs == old_log_probs so
+    # PPO ratio clipping is a no-op; only enable clipping when ppo_epochs > 1.
     loss_dict = compute_grpo_loss(
         new_log_probs,
         rollouts.old_log_probs,
@@ -1743,6 +1788,7 @@ def grpo_rlvr_step(
         advantages,
         rollouts.action_mask,
         clip_eps=c.clip_eps,
+        apply_clip=clip_active,
         kl_beta=c.kl_beta,
         dr_grpo=c.dr_grpo,
         max_gen_len=eff_max_len,
@@ -1755,6 +1801,7 @@ def grpo_rlvr_step(
         "kl_loss": float(loss_dict["kl_loss"].detach().item()),
         "mean_ratio": float(loss_dict["mean_ratio"].detach().item()),
         "clip_frac": float(loss_dict["clip_frac"].detach().item()),
+        "clip_active": clip_active,
         "mean_reward": float(rewards.mean().item()),
         "std_reward": float(rewards.std(unbiased=False).item()),
         "mean_labeled_reward": float(mean_labeled_reward),
@@ -2059,10 +2106,12 @@ class UnlabeledHWRow:
     image_path: Path
     expected_sys_count: Optional[float] = None
     domain: str = "unlabeled_real_hw"
+    expected_staves: Optional[int] = None
 
 
 _UNLABELED_IMG_KEYS = ("image", "image_path", "img", "img_path", "path", "file")
 _UNLABELED_SYS_KEYS = ("expected_sys_count", "n_sys", "n_systems", "sys_count", "staff_count")
+_UNLABELED_STAVES_KEYS = ("expected_staves", "n_staves", "staves_per_sys")
 
 
 def load_unlabeled_hw_manifest_rows(
@@ -2094,6 +2143,7 @@ def load_unlabeled_hw_manifest_rows(
                 continue
             img_val: Optional[str] = None
             exp_sys: Optional[float] = None
+            exp_staves: Optional[int] = None
             domain = "unlabeled_real_hw"
             if line.startswith("{"):
                 try:
@@ -2117,6 +2167,16 @@ def load_unlabeled_hw_manifest_rows(
                                 break
                         except (TypeError, ValueError):
                             pass
+                for stk in _UNLABELED_STAVES_KEYS:
+                    stv = obj.get(stk)
+                    if stv is not None:
+                        try:
+                            ival = int(stv)
+                            if ival > 0:
+                                exp_staves = ival
+                                break
+                        except (TypeError, ValueError):
+                            pass
                 if obj.get("domain"):
                     domain = str(obj["domain"]).strip() or domain
                 elif obj.get("source"):
@@ -2133,7 +2193,14 @@ def load_unlabeled_hw_manifest_rows(
                     p = cand
             if check_exists and not p.is_file():
                 continue
-            out.append(UnlabeledHWRow(image_path=p, expected_sys_count=exp_sys, domain=domain))
+            out.append(
+                UnlabeledHWRow(
+                    image_path=p,
+                    expected_sys_count=exp_sys,
+                    domain=domain,
+                    expected_staves=exp_staves,
+                )
+            )
     return out
 
 
@@ -2169,6 +2236,7 @@ def sample_mixed_batch_items(
                     "bekern_paths": None,
                     "layer_mask": None,
                     "expected_sys_count": urow.expected_sys_count,
+                    "expected_staves": urow.expected_staves,
                 }
             )
         else:
@@ -2185,6 +2253,7 @@ def sample_mixed_batch_items(
                     "bekern_paths": row[1],
                     "layer_mask": _row_layer_mask(row),
                     "expected_sys_count": None,
+                    "expected_staves": None,
                 }
             )
     return items
@@ -2326,15 +2395,29 @@ def build_config_from_args(args: argparse.Namespace) -> UniOMRv2Config:
     return train_uni_v2.build_v2_config(args.preset, **overrides)
 
 
+def rescale_accumulated_grads(model: nn.Module, scale: float) -> None:
+    """In-place rescale accumulated parameter gradients by ``scale`` (no-op if ``scale == 1.0``).
+
+    Used when ``0 < n_active_micro < grad_accum`` (some micro-steps skipped due
+    to zero reward variance) so accumulated ``pg_loss`` and ``kl_loss`` gradients
+    always represent the exact unweighted mean over active micro-steps without
+    dilution under ``grad_accum >= 8``.
+    """
+    s = float(scale)
+    if math.isclose(s, 1.0, rel_tol=1e-9, abs_tol=1e-9):
+        return
+    with torch.no_grad():
+        for p in model.parameters():
+            if p.grad is not None:
+                p.grad.mul_(s)
+
+
 def run_cpu_smoke(args: argparse.Namespace) -> Dict[str, Any]:
     """Run a 1-2 step CPU smoke test on a tiny synthetic ``UniOMRv2Net`` (265-vocab or 746-vocab)."""
     torch.manual_seed(int(args.seed))
     random.seed(int(args.seed))
 
-    use_unlabeled_smoke = (
-        float(getattr(args, "unlabeled_frac", 0.0)) > 0.0
-        or bool(getattr(args, "unlabeled_hw_manifest", None))
-    )
+    use_unlabeled_smoke = float(getattr(args, "unlabeled_frac", 0.0)) > 0.0
     tiny_overrides: Dict[str, Any] = dict(
         max_mem_tokens=min(256, int(args.max_mem_tokens)),
         aniso_patch_merger=bool(args.aniso_patch_merger),
@@ -2368,6 +2451,7 @@ def run_cpu_smoke(args: argparse.Namespace) -> Dict[str, Any]:
         temperature=float(args.temperature),
         top_p=float(args.top_p),
         clip_eps=float(args.clip_eps),
+        ppo_epochs=max(1, int(getattr(args, "ppo_epochs", 1))),
         kl_beta=float(args.kl_beta),
         dr_grpo=bool(getattr(args, "dr_grpo", True)),
         zero_var_skip=bool(getattr(args, "zero_var_skip", True)),
@@ -2558,6 +2642,7 @@ def train_grpo_rlvr(args: argparse.Namespace) -> None:
         temperature=float(args.temperature),
         top_p=float(args.top_p),
         clip_eps=float(args.clip_eps),
+        ppo_epochs=max(1, int(getattr(args, "ppo_epochs", 1))),
         kl_beta=float(args.kl_beta),
         dr_grpo=bool(getattr(args, "dr_grpo", True)),
         zero_var_skip=bool(getattr(args, "zero_var_skip", True)),
@@ -2565,6 +2650,12 @@ def train_grpo_rlvr(args: argparse.Namespace) -> None:
         strict_grammar=bool(args.strict_grammar),
         enable_v23_struct_rewards=bool(getattr(args, "enable_v23_struct_rewards", True)),
     )
+    if grpo_cfg.ppo_epochs <= 1 and grpo_cfg.clip_eps > 0.0:
+        print(
+            f"[grpo] note: ppo_epochs={grpo_cfg.ppo_epochs} (1-epoch on-policy GRPO); "
+            f"clip_eps={grpo_cfg.clip_eps} is disabled as a no-op — "
+            f"KL anchor (kl_beta={grpo_cfg.kl_beta}) provides trust-region regularization."
+        )
 
     out_dir = Path(args.out_dir)
     if start_step >= int(args.max_steps):
@@ -2578,10 +2669,18 @@ def train_grpo_rlvr(args: argparse.Namespace) -> None:
     t0 = time.perf_counter()
     for step in range(start_step + 1, int(args.max_steps) + 1):
         optimizer.zero_grad(set_to_none=True)
-        accum_loss = 0.0
+        accum_loss_unscaled = 0.0
+        accum_pg = 0.0
+        accum_kl = 0.0
         accum_zero_var = 0.0
+        accum_rew = 0.0
+        accum_eos = 0.0
+        accum_lcs = 0.0
+        accum_barf1 = 0.0
+        accum_sys = 0.0
+        accum_meter = 0.0
+        accum_expr = 0.0
         n_active_micro = 0
-        last_stats: Dict[str, Any] = {}
 
         accum_unlabeled = 0
         for _ in range(grad_accum):
@@ -2599,6 +2698,7 @@ def train_grpo_rlvr(args: argparse.Namespace) -> None:
             row_lmasks: List[Optional[int]] = []
             is_unlabeled_batch: List[bool] = []
             expected_sys_counts: List[Optional[float]] = []
+            expected_staves_batch: List[Optional[int]] = []
 
             for item in batch_items:
                 im_t = load_page_tensor(
@@ -2619,11 +2719,13 @@ def train_grpo_rlvr(args: argparse.Namespace) -> None:
                     row_lmasks.append(None)
                     is_unlabeled_batch.append(True)
                     expected_sys_counts.append(item["expected_sys_count"])
+                    expected_staves_batch.append(item.get("expected_staves"))
                 else:
                     ref_toks_batch.append(load_ref_tokens_from_files(item["bekern_paths"]))
                     row_lmasks.append(item["layer_mask"])
                     is_unlabeled_batch.append(False)
                     expected_sys_counts.append(None)
+                    expected_staves_batch.append(None)
 
             images = pad_image_batch(img_tensors).to(device, non_blocking=True)
 
@@ -2638,41 +2740,61 @@ def train_grpo_rlvr(args: argparse.Namespace) -> None:
                 is_bekern_full=bool(cfg.bekern_full),
                 is_unlabeled_batch=is_unlabeled_batch if any(is_unlabeled_batch) else None,
                 expected_sys_counts=expected_sys_counts if any(is_unlabeled_batch) else None,
+                expected_staves_batch=expected_staves_batch if any(s is not None for s in expected_staves_batch) else None,
             )
             if not stats.get("skipped_zero_var", False):
                 scaled_loss = loss / float(grad_accum)
                 if torch.isfinite(scaled_loss):
                     scaled_loss.backward()
-                    accum_loss += float(scaled_loss.detach().item())
+                    accum_loss_unscaled += float(loss.detach().item())
+                    accum_pg += float(stats.get("pg_loss", 0.0))
+                    accum_kl += float(stats.get("kl_loss", 0.0))
                     n_active_micro += 1
             accum_zero_var += float(stats.get("zero_var_frac", 0.0))
             accum_unlabeled += int(stats.get("n_unlabeled", 0))
-            last_stats = stats
+            accum_rew += float(stats.get("mean_reward", 0.0))
+            accum_eos += float(stats.get("eos_rate", 0.0))
+            accum_lcs += float(stats.get("mean_tok_lcs", 0.0))
+            accum_barf1 += float(stats.get("mean_bar_note_f1", 0.0))
+            accum_sys += float(stats.get("mean_sys_completeness", 0.0))
+            accum_meter += float(stats.get("mean_r_meter", 0.0))
+            accum_expr += float(stats.get("mean_expr_l3_f1", 0.0))
 
         if n_active_micro > 0:
+            # Rescale by grad_accum / n_active_micro so zero-var skipped micro-steps
+            # never dilute pg_loss or kl_loss gradient magnitude.
+            if n_active_micro < grad_accum:
+                rescale_accumulated_grads(model, float(grad_accum) / float(n_active_micro))
             grad_norm = float(torch.nn.utils.clip_grad_norm_(model.parameters(), float(args.grad_clip)))
             optimizer.step()
+            mean_loss = accum_loss_unscaled / float(n_active_micro)
+            mean_pg = accum_pg / float(n_active_micro)
+            mean_kl = accum_kl / float(n_active_micro)
         else:
             grad_norm = 0.0
+            mean_loss = 0.0
+            mean_pg = 0.0
+            mean_kl = 0.0
 
         if step == start_step + 1 or (step % max(1, int(args.log_every)) == 0) or step == int(args.max_steps):
             elapsed = time.perf_counter() - t0
-            mean_zvar = accum_zero_var / float(grad_accum)
+            ga_f = float(grad_accum)
+            mean_zvar = accum_zero_var / ga_f
             unlab_str = (
                 f" unlab={accum_unlabeled}/{grad_accum * batch_size}"
                 if unlabeled_rows
                 else ""
             )
             print(
-                f"[grpo] step={step}/{args.max_steps} loss={accum_loss:.4f} "
-                f"pg={last_stats.get('pg_loss', 0.0):.4f} kl={last_stats.get('kl_loss', 0.0):.4f} "
-                f"rew={last_stats.get('mean_reward', 0.0):.4f}{unlab_str} "
-                f"zvar={mean_zvar:.2f} eos={last_stats.get('eos_rate', 0.0):.2f} "
-                f"lcs={last_stats.get('mean_tok_lcs', 0.0):.3f} "
-                f"barF1={last_stats.get('mean_bar_note_f1', 0.0):.3f} "
-                f"sys={last_stats.get('mean_sys_completeness', 0.0):.3f} "
-                f"meter={last_stats.get('mean_r_meter', 0.0):.3f} "
-                f"expr={last_stats.get('mean_expr_l3_f1', 0.0):.3f} "
+                f"[grpo] step={step}/{args.max_steps} loss={mean_loss:.4f} "
+                f"pg={mean_pg:.4f} kl={mean_kl:.4f} "
+                f"rew={accum_rew / ga_f:.4f}{unlab_str} "
+                f"zvar={mean_zvar:.2f} eos={accum_eos / ga_f:.2f} "
+                f"lcs={accum_lcs / ga_f:.3f} "
+                f"barF1={accum_barf1 / ga_f:.3f} "
+                f"sys={accum_sys / ga_f:.3f} "
+                f"meter={accum_meter / ga_f:.3f} "
+                f"expr={accum_expr / ga_f:.3f} "
                 f"grad={grad_norm:.3f} elapsed={elapsed:.1f}s"
             )
 
@@ -2719,7 +2841,18 @@ def build_arg_parser() -> argparse.ArgumentParser:
     ap.add_argument("--group-size", type=int, default=4, help="GRPO rollout group size G (default: 4).")
     ap.add_argument("--temperature", type=float, default=0.7, help="Rollout sampling temperature (default: 0.7).")
     ap.add_argument("--top-p", type=float, default=0.95, help="Rollout nucleus top-p (default: 0.95).")
-    ap.add_argument("--clip-eps", type=float, default=0.2, help="Clipped PPO/GRPO surrogate epsilon (default: 0.2).")
+    ap.add_argument(
+        "--clip-eps",
+        type=float,
+        default=0.2,
+        help="Clipped PPO/GRPO surrogate epsilon (active only when --ppo-epochs > 1; default: 0.2).",
+    )
+    ap.add_argument(
+        "--ppo-epochs",
+        type=int,
+        default=1,
+        help="PPO policy update epochs per rollout batch (default: 1, on-policy where clip-eps is a no-op).",
+    )
     ap.add_argument("--kl-beta", type=float, default=0.04, help="Frozen EMA reference KL penalty weight (default: 0.04).")
     ap.add_argument(
         "--max-len",
@@ -2800,7 +2933,6 @@ __all__ = [
     "W_DROPPED_SYS",
     "W_NO_EOS",
     "W_LOOP",
-    "W_NC_FP",
     "W_SCHEMA_STAFF_DEF",
     "W_HEADER_BODY_STAFF",
     "W_VOICE_OVERFLOW_COLLAPSE",
@@ -2814,6 +2946,7 @@ __all__ = [
     "sample_mixed_batch_items",
     "compute_advantages",
     "compute_grpo_loss",
+    "rescale_accumulated_grads",
     "classify_curriculum_row",
     "compute_hw_curriculum_weights",
     "CurriculumSampler",
