@@ -6184,7 +6184,7 @@ class UniOMRv2Net(nn.Module):
         total_params = _count(self)
         backbone_params = _count(self.backbone)
         encoder_params = _count(self.encoder)
-        router_params = _count(self.encoder.router)
+        router_params = _count(getattr(self.encoder, "router", None))
         coord_mlp_params = _count(self.coord_mlp)
         deepstack_params = _count(self.deepstack_fusions)
         bd3_params = _count(self.bd3_repair_head)
@@ -6208,9 +6208,9 @@ class UniOMRv2Net(nn.Module):
 
         # Exact Hybrid FP16/INT4-QAT split (matching QATInt4ControllerV2 target roots, excluding MTP/aux):
         int4_roots: Tuple[Optional[nn.Module], ...] = (
-            self.encoder.axial_layers,
-            self.encoder.patch_merger,
-            self.encoder.global_layers,
+            getattr(self.encoder, "axial_layers", None),
+            getattr(self.encoder, "patch_merger", None),
+            getattr(self.encoder, "global_layers", None),
             self.deepstack_fusions,
             self.dec_layers,
             self.bd3_repair_head,
