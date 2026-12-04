@@ -5689,6 +5689,7 @@ class UniFullPageDataset(Dataset):
                     alpha=random.uniform(0.75, 1.0),
                     gamma=random.uniform(0.85, 1.25),
                     rng=random,
+                    bg_flatten=True,
                 )
                 arr = blended
             except Exception:

@@ -204,7 +204,158 @@ def extract_real_substrate(
         "ink_mask_frac": round(ink_mask_frac, 4),
         "residual_ink_frac": round(residual_ink_frac, 5),
         "mean_paper_luma": round(mean_paper_luma, 1),
+        "extraction_mode": "telea_inpaint",
+        "inpainted": True,
     }
+
+
+def _largest_rect_in_binary_grid(valid: np.ndarray) -> Tuple[int, int, int, int]:
+    """Return (y0, x0, y1, x1) of the maximum-area all-True rectangle in a 2D bool grid."""
+    gh, gw = valid.shape
+    heights = [0] * gw
+    best_area = 0
+    best_box = (0, 0, 0, 0)
+    for y in range(gh):
+        row = valid[y]
+        for x in range(gw):
+            heights[x] = heights[x] + 1 if row[x] else 0
+        # Standard O(gw) monotonic stack for largest rectangle in histogram
+        stack: List[Tuple[int, int]] = []  # (start_x, height)
+        for x in range(gw + 1):
+            cur_h = heights[x] if x < gw else 0
+            start = x
+            while stack and stack[-1][1] > cur_h:
+                sx, sh = stack.pop()
+                area = sh * (x - sx)
+                if area > best_area:
+                    best_area = area
+                    best_box = (y - sh + 1, sx, y + 1, x)
+                start = sx
+            if cur_h > 0 and (not stack or stack[-1][1] < cur_h):
+                stack.append((start, cur_h))
+    return best_box
+
+
+def extract_blank_margin_substrate(
+    img_rgb: np.ndarray,
+    *,
+    max_dim: int = 2000,
+    hp_kernel: int = 31,
+    ink_diff_thresh: float = 15.0,
+    dilate_px: int = 4,
+    min_margin_dim: int = 256,
+    max_aspect: float = 4.0,
+    max_residual_ink_frac: float = 0.015,
+    min_paper_luma: float = 120.0,
+) -> Tuple[Optional[np.ndarray], Dict[str, Any]]:
+    """Extract a genuinely ink-free archival paper patch (blank verso or clean margin).
+
+    Unlike `extract_real_substrate`, this NEVER runs TELEA inpainting — eliminating all
+    blurred inpaint ribbons by cropping only the largest contiguous ink-free, non-dark
+    paper rectangle on the page.
+    """
+    if img_rgb.ndim != 3 or img_rgb.shape[2] != 3:
+        return None, {"ok": False, "error": "not_rgb"}
+    h, w = img_rgb.shape[:2]
+    if min(h, w) < min_margin_dim:
+        return None, {"ok": False, "error": "too_small"}
+
+    if max(h, w) > max_dim:
+        sc = max_dim / float(max(h, w))
+        new_w = max(1, int(round(w * sc)))
+        new_h = max(1, int(round(h * sc)))
+        img_rgb = cv2.resize(img_rgb, (new_w, new_h), interpolation=cv2.INTER_AREA)
+        h, w = img_rgb.shape[:2]
+
+    k = hp_kernel if hp_kernel % 2 == 1 else hp_kernel + 1
+    gray = cv2.cvtColor(img_rgb, cv2.COLOR_RGB2GRAY).astype(np.float32)
+    bg = cv2.GaussianBlur(gray, (k, k), 0)
+    diff = bg - gray
+
+    raw_ink = (diff > float(ink_diff_thresh)).astype(np.uint8) * 255
+    close_k = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
+    ink_mask = cv2.morphologyEx(raw_ink, cv2.MORPH_CLOSE, close_k)
+    if dilate_px > 0:
+        dil_k = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * dilate_px + 1, 2 * dilate_px + 1))
+        ink_mask = cv2.dilate(ink_mask, dil_k, iterations=1)
+
+    # Valid paper = no ink AND brighter than dark scan/desk border threshold
+    valid_px = (ink_mask == 0) & (gray >= float(min_paper_luma))
+
+    # Downsample to an 8px block grid requiring 100% valid pixels in each block,
+    # then erode 1 cell (8px safety buffer from any ink or desk edge).
+    cell = 8
+    gh, gw = h // cell, w // cell
+    if gh < 4 or gw < 4:
+        return None, {"ok": False, "error": "too_small"}
+    trimmed = valid_px[: gh * cell, : gw * cell]
+    grid = trimmed.reshape(gh, cell, gw, cell).all(axis=(1, 3))
+    erode_k = np.ones((3, 3), dtype=np.uint8)
+    grid_safe = cv2.erode(grid.astype(np.uint8), erode_k, iterations=1) > 0
+
+    gy0, gx0, gy1, gx1 = _largest_rect_in_binary_grid(grid_safe)
+    y0, x0, y1, x1 = gy0 * cell, gx0 * cell, gy1 * cell, gx1 * cell
+    rh, rw = y1 - y0, x1 - x0
+    if min(rh, rw) < min_margin_dim:
+        return None, {
+            "ok": False,
+            "error": "no_blank_margin_found",
+            "best_margin_h": int(rh),
+            "best_margin_w": int(rw),
+        }
+
+    # Clamp extreme strip aspect ratio by center-cropping the long axis
+    if max_aspect > 1.0:
+        if rw > int(round(rh * max_aspect)):
+            target_w = int(round(rh * max_aspect))
+            dx = (rw - target_w) // 2
+            x0 += dx
+            x1 = x0 + target_w
+            rw = target_w
+        elif rh > int(round(rw * max_aspect)):
+            target_h = int(round(rw * max_aspect))
+            dy = (rh - target_h) // 2
+            y0 += dy
+            y1 = y0 + target_h
+            rh = target_h
+
+    crop_rgb = np.ascontiguousarray(img_rgb[y0:y1, x0:x1])
+    crop_gray = cv2.cvtColor(crop_rgb, cv2.COLOR_RGB2GRAY).astype(np.float32)
+    mean_paper_luma = float(np.mean(crop_gray))
+    if mean_paper_luma < min_paper_luma:
+        return None, {"ok": False, "error": "dark_non_paper", "mean_paper_luma": round(mean_paper_luma, 1)}
+
+    crop_bg = cv2.GaussianBlur(crop_gray, (k, k), 0)
+    residual_ink_frac = float(np.mean((crop_bg - crop_gray) > 18.0))
+    if residual_ink_frac > max_residual_ink_frac:
+        return None, {
+            "ok": False,
+            "error": "residual_ink_too_high",
+            "residual_ink_frac": round(residual_ink_frac, 5),
+        }
+
+    return crop_rgb, {
+        "ok": True,
+        "width": int(rw),
+        "height": int(rh),
+        "ink_mask_frac": 0.0,
+        "residual_ink_frac": round(residual_ink_frac, 5),
+        "mean_paper_luma": round(mean_paper_luma, 1),
+        "extraction_mode": "blank_margin",
+        "inpainted": False,
+        "crop_box": [int(x0), int(y0), int(x1), int(y1)],
+    }
+
+
+def _rng_randrange(rng: Any, stop: int) -> int:
+    """Draw uniform int in [0, stop) from either Python random.Random or numpy Generator."""
+    if stop <= 1:
+        return 0
+    if hasattr(rng, "randrange"):
+        return int(rng.randrange(stop))
+    if hasattr(rng, "integers"):
+        return int(rng.integers(0, stop))
+    return int(rng.randint(0, stop - 1))
 
 
 def blend_ink_on_real_substrate(
@@ -215,6 +366,8 @@ def blend_ink_on_real_substrate(
     gamma: float = 1.0,
     min_ink_snr: float = 3.5,
     rng: Any = None,
+    bg_flatten: bool = False,
+    bg_white_knee: float = 0.92,
 ) -> Tuple[np.ndarray, Dict[str, float]]:
     """Beer-Lambert multiplicative blending of clean foreground ink onto a real substrate.
 
@@ -224,6 +377,11 @@ def blend_ink_on_real_substrate(
     Uses aspect-preserving cover-resize + crop (never distorting stretch!) and automatically
     enforces `ink_snr >= min_ink_snr` (ratio of foreground ink contrast to substrate local
     luminance std) by gently boosting gamma / lifting substrate floor if needed.
+
+    When `bg_flatten=True`, estimates and divides out the local background paper field of
+    `clean_ink_rgb` (with adaptive white-floor knee clamping) before Beer-Lambert blending.
+    This eliminates double-paper artifacts (double yellowing, double vignette, double grain)
+    when `clean_ink_rgb` already has synthetic paper (e.g., `hw-score-sim` renders).
     """
     h, w = clean_ink_rgb.shape[:2]
     sh, sw = real_substrate_rgb.shape[:2]
@@ -231,10 +389,11 @@ def blend_ink_on_real_substrate(
         scale = max(float(w) / max(1.0, float(sw)), float(h) / max(1.0, float(sh)))
         rw = max(w, int(round(sw * scale)))
         rh = max(h, int(round(sh * scale)))
-        resized = cv2.resize(real_substrate_rgb, (rw, rh), interpolation=cv2.INTER_LINEAR)
+        interp = cv2.INTER_AREA if scale < 1.0 else cv2.INTER_LINEAR
+        resized = cv2.resize(real_substrate_rgb, (rw, rh), interpolation=interp)
         if rng is not None:
-            y0 = int(rng.randrange(rh - h + 1)) if rh > h else 0
-            x0 = int(rng.randrange(rw - w + 1)) if rw > w else 0
+            y0 = _rng_randrange(rng, rh - h + 1) if rh > h else 0
+            x0 = _rng_randrange(rng, rw - w + 1) if rw > w else 0
         else:
             y0 = (rh - h) // 2
             x0 = (rw - w) // 2
@@ -245,9 +404,30 @@ def blend_ink_on_real_substrate(
     clean_f = clean_ink_rgb.astype(np.float32)
     sub_f = sub.astype(np.float32)
 
-    # Estimate clean-paper white level per channel (98th percentile, clamped >= 235)
-    w_clean = np.maximum(235.0, np.percentile(clean_f.reshape(-1, 3), 98, axis=0)).astype(np.float32)
-    t_ink = np.clip(clean_f / w_clean[None, None, :], 0.02, 1.0)
+    if bg_flatten:
+        # Downscale 4x -> morphological dilation (removes dark ink) -> Gaussian blur -> upscale
+        # cleanly tracks local paper color/vignette without dipping around dense staves.
+        ds_w = max(8, w // 4)
+        ds_h = max(8, h // 4)
+        small = cv2.resize(clean_f, (ds_w, ds_h), interpolation=cv2.INTER_AREA)
+        dil_k = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (15, 15))
+        small_bg = cv2.dilate(small, dil_k, iterations=1)
+        small_bg = cv2.GaussianBlur(small_bg, (21, 21), 0)
+        bg_local = cv2.resize(small_bg, (w, h), interpolation=cv2.INTER_LINEAR)
+        t_raw = clean_f / np.maximum(bg_local, 60.0)
+        # Adaptive white-floor knee suppresses synthetic paper grain while preserving ink AA edges
+        t_raw_gray = np.mean(t_raw, axis=2)
+        paper_vals = t_raw_gray[t_raw_gray > 0.85]
+        if paper_vals.size > 100:
+            bg_noise_std = float(np.std(paper_vals))
+            eff_knee = float(np.clip(min(float(bg_white_knee), 1.0 - 2.5 * bg_noise_std), 0.84, 0.97))
+        else:
+            eff_knee = float(np.clip(bg_white_knee, 0.84, 0.97))
+        t_ink = np.clip(t_raw / eff_knee, 0.02, 1.0)
+    else:
+        # Estimate clean-paper white level per channel (98th percentile, clamped >= 235)
+        w_clean = np.maximum(235.0, np.percentile(clean_f.reshape(-1, 3), 98, axis=0)).astype(np.float32)
+        t_ink = np.clip(clean_f / w_clean[None, None, :], 0.02, 1.0)
 
     # Identify foreground ink pixels (transmission < 0.85) for SNR measurement
     t_gray = np.mean(t_ink, axis=2)
@@ -294,6 +474,7 @@ def blend_ink_on_real_substrate(
         "ink_snr": round(snr, 2),
         "ghost_ink_frac": round(ghost_frac, 5),
         "eff_gamma": round(eff_gamma, 3),
+        "bg_flattened": 1.0 if bg_flatten else 0.0,
     }
 
 
@@ -304,14 +485,24 @@ def _process_one(job: Dict[str, Any]) -> Dict[str, Any]:
         with Image.open(src_path) as im:
             im = ImageOps.exif_transpose(im).convert("RGB")
             img_rgb = np.asarray(im, dtype=np.uint8)
-        sub_rgb, meta = extract_real_substrate(
-            img_rgb,
-            max_dim=int(job["max_dim"]),
-            hp_kernel=int(job["hp_kernel"]),
-            dilate_px=int(job["dilate_px"]),
-            inpaint_radius=int(job["inpaint_radius"]),
-            max_residual_ink_frac=float(job["max_residual_ink_frac"]),
-        )
+        if job.get("extract_blank_margins"):
+            sub_rgb, meta = extract_blank_margin_substrate(
+                img_rgb,
+                max_dim=int(job["max_dim"]),
+                hp_kernel=int(job["hp_kernel"]),
+                dilate_px=int(job["dilate_px"]),
+                min_margin_dim=int(job.get("min_margin_dim", 256)),
+                max_residual_ink_frac=float(job["max_residual_ink_frac"]),
+            )
+        else:
+            sub_rgb, meta = extract_real_substrate(
+                img_rgb,
+                max_dim=int(job["max_dim"]),
+                hp_kernel=int(job["hp_kernel"]),
+                dilate_px=int(job["dilate_px"]),
+                inpaint_radius=int(job["inpaint_radius"]),
+                max_residual_ink_frac=float(job["max_residual_ink_frac"]),
+            )
         if not meta.get("ok") or sub_rgb is None:
             return {"ok": False, "error": meta.get("error", "extract_failed"), "era": job["era"]}
 
@@ -333,10 +524,14 @@ def _process_one(job: Dict[str, Any]) -> Dict[str, Any]:
             "ink_mask_frac": meta["ink_mask_frac"],
             "residual_ink_frac": meta["residual_ink_frac"],
             "mean_paper_luma": meta["mean_paper_luma"],
+            "extraction_mode": meta.get("extraction_mode", "telea_inpaint"),
+            "inpainted": bool(meta.get("inpainted", True)),
             "source_sha256": job.get("source_sha256") or "",
             "substrate_sha256": sub_sha,
             "file_bytes": out_jpg.stat().st_size,
         }
+        if "crop_box" in meta:
+            row["crop_box"] = meta["crop_box"]
         return {"ok": True, "row": row, "era": job["era"]}
     except Exception as exc:
         return {"ok": False, "error": f"exc:{type(exc).__name__}", "era": job["era"]}
@@ -466,6 +661,17 @@ def main() -> int:
     ap.add_argument("--workers", type=int, default=10)
     ap.add_argument("--seed", type=int, default=20261204)
     ap.add_argument("--resume", action="store_true")
+    ap.add_argument(
+        "--extract-blank-margins",
+        action="store_true",
+        help="Extract genuinely ink-free archival margins/versos with ZERO TELEA inpainting.",
+    )
+    ap.add_argument(
+        "--min-margin-dim",
+        type=int,
+        default=256,
+        help="Minimum height and width (px) of ink-free margin patch when --extract-blank-margins is set.",
+    )
     args = ap.parse_args()
 
     out_dir = pathlib.Path(args.out_dir)
@@ -502,8 +708,9 @@ def main() -> int:
         need_e = max(0, target_n - era_done[era])
         if need_e == 0:
             continue
-        # Oversample 1.8x per era to absorb quality-gate rejections
-        cands = [c for c in by_era[era] if c["source_image"].lower() not in done_srcs][: int(need_e * 1.8) + 40]
+        # Oversample per era to absorb quality-gate rejections (higher for blank-margin mode)
+        oversample = 4.0 if args.extract_blank_margins else 1.8
+        cands = [c for c in by_era[era] if c["source_image"].lower() not in done_srcs][: int(need_e * oversample) + 40]
         for c in cands:
             sid = f"sub_{era.replace('<=', 'le')}_{seq:05d}"
             seq += 1
@@ -522,6 +729,8 @@ def main() -> int:
                     "inpaint_radius": args.inpaint_radius,
                     "max_residual_ink_frac": args.max_residual_ink_frac,
                     "jpeg_quality": args.jpeg_quality,
+                    "extract_blank_margins": bool(args.extract_blank_margins),
+                    "min_margin_dim": int(args.min_margin_dim),
                 }
             )
 
