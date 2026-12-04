@@ -68,6 +68,7 @@ sendClientLog('info', 'client_boot', {
 const DEFAULT_MODEL_KEY = 'exp_l3_400';
 const MODEL_DIRS = {
   exp_l3_400: './models/exp_l3_400',
+  iter24_s2_6k: './models/iter24_s2_6k',
   exp_l3_200: './models/exp_l3_200',
   iter23_s2_2k: './models/iter23_s2_2k',
   exp_l1_400: './models/exp_l1_400',

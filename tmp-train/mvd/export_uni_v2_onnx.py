@@ -1842,6 +1842,7 @@ def _convert_fp16_mixed(fp32_path: Path, out_path: Path) -> bool:
         )
         _repair_fp16_range_inputs(fp16_proto, proto)
         _repair_fp16_types(fp16_proto, proto)
+        _repair_fp16_int64_casts(fp16_proto)
         onnx.save(fp16_proto, str(out_path))
         onnx.checker.check_model(str(out_path))
         import onnxruntime as ort
@@ -1862,6 +1863,82 @@ def _convert_fp16_mixed(fp32_path: Path, out_path: Path) -> bool:
         )
         traceback.print_exc(file=sys.stderr)
         return False
+
+
+def _repair_fp16_int64_casts(fp16_proto) -> int:
+    """Prevent ORT RemoveDuplicateCastTransformer from creating Cast(INT64 -> FLOAT16).
+
+    In ONNX Runtime WebGPU EP, ``RemoveDuplicateCastTransformer`` fuses
+    ``Cast(INT64 -> FLOAT32) -> Cast(FLOAT32 -> FLOAT16)`` into a single
+    ``Cast(INT64 -> FLOAT16)`` node while leaving it assigned to
+    ``WebGpuExecutionProvider`` (which has no INT64->FLOAT16 Cast kernel),
+    causing ``TransformerMemcpyImpl::ProcessInitializers`` to throw an uncaught
+    C++ exception during ``InferenceSession.create``. Routing INT64 through a
+    narrowing ``Cast(INT64 -> INT32) -> Cast(INT32 -> FLOAT16)`` avoids fusion
+    and uses WebGPU's native INT32->FLOAT16 Cast kernel.
+    """
+    from onnx import TensorProto, helper, shape_inference
+
+    inferred = shape_inference.infer_shapes(fp16_proto)
+    vt = {}
+    for vi in (
+        list(inferred.graph.input)
+        + list(inferred.graph.value_info)
+        + list(inferred.graph.output)
+    ):
+        if vi.type.HasField("tensor_type"):
+            vt[vi.name] = vi.type.tensor_type.elem_type
+    for init in fp16_proto.graph.initializer:
+        vt[init.name] = init.data_type
+
+    prod = {o: n for n in fp16_proto.graph.node for o in n.output}
+    new_nodes = []
+    fixed = 0
+    for idx, node in enumerate(fp16_proto.graph.node):
+        if node.op_type == "Cast" and node.input:
+            to_attr = next((a for a in node.attribute if a.name == "to"), None)
+            if to_attr is not None and to_attr.i == TensorProto.FLOAT16:
+                src_name = node.input[0]
+                src_type = vt.get(src_name, TensorProto.UNDEFINED)
+                parent = prod.get(src_name)
+                if src_type == TensorProto.INT64:
+                    i32_out = f"{node.name or f'cast_{idx}'}_i32"
+                    new_nodes.append(
+                        helper.make_node(
+                            "Cast",
+                            [src_name],
+                            [i32_out],
+                            name=f"{node.name or f'cast_{idx}'}_to_i32",
+                            to=TensorProto.INT32,
+                        )
+                    )
+                    node.input[0] = i32_out
+                    fixed += 1
+                elif parent is not None and parent.op_type == "Cast" and parent.input:
+                    p_to = next((a for a in parent.attribute if a.name == "to"), None)
+                    p_src_type = vt.get(parent.input[0], TensorProto.UNDEFINED)
+                    if (
+                        p_to is not None
+                        and p_to.i == TensorProto.FLOAT
+                        and p_src_type == TensorProto.INT64
+                    ):
+                        i32_out = f"{node.name or f'cast_{idx}'}_i32"
+                        new_nodes.append(
+                            helper.make_node(
+                                "Cast",
+                                [parent.input[0]],
+                                [i32_out],
+                                name=f"{node.name or f'cast_{idx}'}_to_i32",
+                                to=TensorProto.INT32,
+                            )
+                        )
+                        node.input[0] = i32_out
+                        fixed += 1
+        new_nodes.append(node)
+    if fixed:
+        del fp16_proto.graph.node[:]
+        fp16_proto.graph.node.extend(new_nodes)
+    return fixed
 
 
 _FP16_KEEP_FP32_OPS = frozenset({
