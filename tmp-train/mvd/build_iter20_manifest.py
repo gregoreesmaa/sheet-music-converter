@@ -1113,10 +1113,10 @@ def balance_and_assemble(
             return chosen, leftover
 
         nc_weights = [
-            ("prose_program", 0.42),
-            ("blank_staves", 0.30),
-            ("chord_lyric", 0.15),
-            ("confounders", 0.13),
+            ("prose_program", 0.32),
+            ("chord_lyric", 0.28),
+            ("blank_staves", 0.25),
+            ("confounders", 0.15),
         ]
         by_nc_cat: Dict[str, List[Dict[str, Any]]] = collections.defaultdict(list)
         for r in nc_pool:
@@ -1126,8 +1126,8 @@ def balance_and_assemble(
         leftovers: List[Dict[str, Any]] = []
         for cat, wt in nc_weights:
             q = int(round(desired_nc * wt))
-            # Never evict priority program_notes rows even if quota rounds slightly below count
-            if cat == "prose_program":
+            # Never evict priority hard NC rows (program_notes_hard_200 & chord_lyric_hard_200)
+            if cat in ("prose_program", "chord_lyric"):
                 n_pri = sum(1 for r in by_nc_cat.get(cat, []) if r.get("_nc_priority"))
                 q = max(q, min(desired_nc, n_pri))
             picked, rem = _pick_5050(by_nc_cat.get(cat, []), q)
