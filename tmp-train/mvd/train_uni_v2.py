@@ -1590,16 +1590,38 @@ class HybridOptimizerV2:
             for pg in opt.param_groups:
                 pg["lr"] = base_lr * s
 
-    def clip_grad_norm_(self, max_norm: float) -> Dict[str, float]:
-        """Decoupled gradient clipping: clip each sub-optimizer (Muon vs AdamW) independently.
+    def _opt_norm_key(self, idx: int, opt: torch.optim.Optimizer) -> str:
+        if isinstance(opt, BatchedMuon) or type(opt).__name__ == "Muon":
+            return "grad_norm_muon"
+        if isinstance(opt, (torch.optim.AdamW, torch.optim.Adam)):
+            return "grad_norm_adamw"
+        if self.mode == "muon+adamw" and idx == 0:
+            return "grad_norm_muon"
+        return f"grad_norm_{type(opt).__name__.lower()}_{idx}"
+
+    def clip_grad_norm_tensors_(
+        self,
+        max_norm: float,
+        muon_max_norm: Optional[float] = None,
+    ) -> Dict[str, torch.Tensor]:
+        """Decoupled gradient clipping returning on-device scalar tensors (zero GPU->CPU sync).
 
         Because Muon is Frobenius-scale-invariant, joint clipping lets 2D Transformer spikes
         shrink AdamW's effective step on backbone/embeddings/lm_head while leaving Muon untouched.
         """
-        norms: Dict[str, float] = {}
-        if float(max_norm) <= 0.0:
+        norms: Dict[str, torch.Tensor] = {}
+        adamw_limit = float(max_norm)
+        muon_limit = float(max_norm) if muon_max_norm is None else float(muon_max_norm)
+        if adamw_limit <= 0.0 and muon_limit <= 0.0:
             return norms
         for idx, (opt, _) in enumerate(self._opts):
+            key = self._opt_norm_key(idx, opt)
+            if key in norms:
+                key = f"{key}_{idx}"
+            is_muon = key.startswith("grad_norm_muon")
+            limit = muon_limit if is_muon else adamw_limit
+            if limit <= 0.0:
+                continue
             params = [
                 p
                 for pg in opt.param_groups
@@ -1607,9 +1629,34 @@ class HybridOptimizerV2:
                 if p.requires_grad and p.grad is not None
             ]
             if params:
-                gn = torch.nn.utils.clip_grad_norm_(params, float(max_norm))
-                norms[f"{type(opt).__name__}_{idx}"] = float(gn.item())
+                gn = torch.nn.utils.clip_grad_norm_(params, limit)
+                norms[key] = gn.detach()
         return norms
+
+    def clip_grad_norm_(
+        self,
+        max_norm: float,
+        muon_max_norm: Optional[float] = None,
+    ) -> Dict[str, float]:
+        """Decoupled gradient clipping: clip each sub-optimizer (Muon vs AdamW) independently."""
+        return {
+            k: float(v.item())
+            for k, v in self.clip_grad_norm_tensors_(max_norm, muon_max_norm=muon_max_norm).items()
+        }
+
+    @property
+    def muon_base_lr(self) -> Optional[float]:
+        for idx, (opt, base_lr) in enumerate(self._opts):
+            if self._opt_norm_key(idx, opt) == "grad_norm_muon":
+                return float(base_lr)
+        return None
+
+    @property
+    def adamw_base_lr(self) -> Optional[float]:
+        for idx, (opt, base_lr) in enumerate(self._opts):
+            if self._opt_norm_key(idx, opt) == "grad_norm_adamw":
+                return float(base_lr)
+        return None
 
     @property
     def optimizers(self) -> List[torch.optim.Optimizer]:
@@ -5311,10 +5358,11 @@ def run_train_v2(args: argparse.Namespace) -> Dict[str, Any]:
     state_token_loss_weight = float(getattr(args, "state_token_loss_weight", 1.0))
     expr_token_loss_weight = float(getattr(args, "expr_token_loss_weight", 1.0))
     struct_token_loss_weight = float(getattr(args, "struct_token_loss_weight", 1.0))
+    _muon_lr_note = f" | muon_lr={opt.muon_base_lr:.2e}" if opt.muon_base_lr is not None else ""
     print(
         f"[UniOMRv2 opt] mode={opt.mode} | muon_params={len(opt.muon_param_names)} | "
         f"adamw_params={len(opt.adamw_param_names)} | no_decay_params={len(opt.no_decay_param_names)} | "
-        f"lr={args.lr:.2e} | schedule={args.lr_schedule} | grad_clip={grad_clip:.2f} | "
+        f"lr={args.lr:.2e}{_muon_lr_note} | schedule={args.lr_schedule} | grad_clip={grad_clip:.2f} | "
         f"grad_accum={grad_accum} | strip_grad_accum={strip_grad_accum} (strip_bs={strip_batch_size})",
         flush=True,
     )
@@ -5773,7 +5821,8 @@ def run_train_v2(args: argparse.Namespace) -> Dict[str, Any]:
     last_time_save = time.perf_counter()
     last_empty_cache_step = -25
     last_logged_hist_idx = len(history)
-    trainable_params = [p for p in model.parameters() if p.requires_grad]
+    zero_gn_scalar_t = torch.zeros((), device=device, dtype=torch.float32)
+    zero_gn_pair_t = torch.zeros(2, device=device, dtype=torch.float32)
 
     _acc_keys: Tuple[str, ...] = (
         "loss",
@@ -5789,13 +5838,15 @@ def run_train_v2(args: argparse.Namespace) -> Dict[str, Any]:
     )
     pending_history_meta: List[Tuple[int, str, float, float, int, int]] = []
     pending_history_vals: List[torch.Tensor] = []
+    pending_history_gn: List[torch.Tensor] = []
 
     def _flush_pending_history() -> None:
         if not pending_history_vals:
             return
         # Single batched D2H transfer for all steps accumulated since the last log.
         vals_cpu = torch.stack(pending_history_vals, dim=0).cpu().tolist()
-        for meta, row_vals in zip(pending_history_meta, vals_cpu):
+        gn_cpu = torch.stack(pending_history_gn, dim=0).cpu().tolist()
+        for meta, row_vals, gn_vals in zip(pending_history_meta, vals_cpu, gn_cpu):
             s_idx, s_kind, s_lr, s_kd, s_nin, s_nout = meta
             row: Dict[str, Any] = {
                 "step": s_idx,
@@ -5804,12 +5855,15 @@ def run_train_v2(args: argparse.Namespace) -> Dict[str, Any]:
                 "kd_alpha": s_kd,
                 "n_in": s_nin,
                 "n_out": s_nout,
+                "grad_norm_muon": float(gn_vals[0]),
+                "grad_norm_adamw": float(gn_vals[1]),
             }
             for k_name, v in zip(_acc_keys, row_vals):
                 row[k_name] = float(v)
             history.append(row)
         pending_history_meta.clear()
         pending_history_vals.clear()
+        pending_history_gn.clear()
 
     ckpt_executor: Optional[ThreadPoolExecutor] = (
         ThreadPoolExecutor(max_workers=1, thread_name_prefix="ckpt-save")
@@ -6044,7 +6098,15 @@ def run_train_v2(args: argparse.Namespace) -> Dict[str, Any]:
                 continue
 
             if grad_clip > 0.0:
-                opt.clip_grad_norm_(grad_clip)
+                gn_tensors = opt.clip_grad_norm_tensors_(grad_clip)
+                gn_step_t = torch.stack(
+                    [
+                        gn_tensors.get("grad_norm_muon", zero_gn_scalar_t).float(),
+                        gn_tensors.get("grad_norm_adamw", zero_gn_scalar_t).float(),
+                    ]
+                )
+            else:
+                gn_step_t = zero_gn_pair_t
             opt.step()
             opt.zero_grad(set_to_none=True)
             if bekern_stage == 1:
@@ -6065,6 +6127,7 @@ def run_train_v2(args: argparse.Namespace) -> Dict[str, Any]:
 
             pending_history_meta.append((step, last_kind, cur_lr, cur_kd_alpha, last_n_in, last_n_out))
             pending_history_vals.append(acc_t)
+            pending_history_gn.append(gn_step_t)
             if step == 1 or (step % log_every == 0) or step == steps:
                 _flush_pending_history()
                 recent_rows = history[last_logged_hist_idx:]
@@ -6098,13 +6161,18 @@ def run_train_v2(args: argparse.Namespace) -> Dict[str, Any]:
                     if (float(getattr(args, "bd3_repair_weight", 0.0)) > 0.0 or last_row.get("bd3_repair_loss", 0.0) > 0.0)
                     else ""
                 )
+                gn_note = (
+                    f" | gn_m={last_row['grad_norm_muon']:.2f} gn_a={last_row['grad_norm_adamw']:.2f}"
+                    if opt.mode == "muon+adamw"
+                    else f" | gn_a={last_row['grad_norm_adamw']:.2f}"
+                )
                 print(
                     f"[UniOMRv2 {'dry-run' if args.dry_run else 'train'} | {last_kind}] "
                     f"step {step}/{steps} | lr={cur_lr:.2e} | loss={last_row['loss']:.4f} "
                     f"(ce={last_row['ce_loss']:.4f}, mtp={last_row['mtp_loss']:.4f}, "
                     f"hog={last_row['stroke_hog_loss']:.4f}{sys_y_note}{txt_note}{bd3_note}, "
                     f"kd={last_row['kd_loss']:.4f}{kd_gate_note})"
-                    f"{strip_note} | tokens {last_n_in}->{last_n_out}",
+                    f"{gn_note}{strip_note} | tokens {last_n_in}->{last_n_out}",
                     flush=True,
                 )
 
