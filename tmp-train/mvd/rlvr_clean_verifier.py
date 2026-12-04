@@ -415,8 +415,8 @@ def _fast_tok_lcs_f1(pred_toks: Sequence[str], ref_toks: Sequence[str]) -> float
 # 4 Orthogonal Zero-Hyperparameter Structural Invariants
 # ---------------------------------------------------------------------------
 
-def _check_strict_syntax_and_staves(toks: Sequence[str]) -> Tuple[float, float]:
-    """Return ``(strict_syntax_ok, staff_consist_ok)`` each in ``{0.0, 1.0}``.
+def _check_strict_syntax_and_staves_with_count(toks: Sequence[str]) -> Tuple[float, float, int]:
+    """Return ``(strict_syntax_ok, staff_consist_ok, n_staves)``.
 
     - ``strict_syntax_ok``:
         1. Non-empty music content.
@@ -428,7 +428,7 @@ def _check_strict_syntax_and_staves(toks: Sequence[str]) -> Tuple[float, float]:
         staff count across measures, and multi-staff headers emit ``<staff>`` separators.
     """
     if not toks:
-        return 0.0, 0.0
+        return 0.0, 0.0, 0
 
     has_schema_full = False
     has_legacy_schema = False
@@ -537,7 +537,173 @@ def _check_strict_syntax_and_staves(toks: Sequence[str]) -> Tuple[float, float]:
     else:
         staff_consist_ok = 1.0 if modal_body_staves == 1 else 0.0
 
-    return strict_syntax_ok, staff_consist_ok
+    n_pred_staves = n_header_staves if n_header_staves > 0 else modal_body_staves
+    return strict_syntax_ok, staff_consist_ok, n_pred_staves
+
+
+def _check_strict_syntax_and_staves(toks: Sequence[str]) -> Tuple[float, float]:
+    """Return ``(strict_syntax_ok, staff_consist_ok)`` each in ``{0.0, 1.0}``."""
+    s_ok, st_ok, _ = _check_strict_syntax_and_staves_with_count(toks)
+    return s_ok, st_ok
+
+
+def _count_declared_or_modal_staves(toks: Sequence[str]) -> int:
+    """Return header staff count (``<staff-def>`` or header ``clef-*``), falling back to modal body staves."""
+    if not toks:
+        return 0
+    hdr_staff_defs = 0
+    hdr_clefs = 0
+    in_text = False
+    body_start = len(toks)
+    for i, t in enumerate(toks):
+        if in_text:
+            if t == _TEXT_SPAN_CLOSE:
+                in_text = False
+            continue
+        if t in _TEXT_SPAN_OPENS:
+            in_text = True
+            continue
+        if t == "<staff-def>":
+            hdr_staff_defs += 1
+            continue
+        if t.startswith("clef-"):
+            hdr_clefs += 1
+            continue
+        if (
+            t in _SCHEMA_TOKENS
+            or t in ("<part>", "<group>", "</group>", "<transpose>")
+            or t.startswith("key")
+            or t.startswith("time-")
+            or t.startswith("bar-repeat")
+            or t.startswith("lines-")
+            or (t.lstrip("+-").isdigit() and len(t) <= 3)
+        ):
+            continue
+        body_start = i
+        break
+    if hdr_staff_defs > 0:
+        return hdr_staff_defs
+    if hdr_clefs > 0:
+        return hdr_clefs
+
+    measure_staves: List[int] = []
+    cur_staves = 1
+    cur_has_tok = False
+    in_text = False
+    for t in toks[body_start:]:
+        if in_text:
+            if t == _TEXT_SPAN_CLOSE:
+                in_text = False
+            continue
+        if t in _TEXT_SPAN_OPENS:
+            in_text = True
+            continue
+        if t in _SYS_TOKENS or _is_barline(t):
+            if cur_has_tok:
+                measure_staves.append(cur_staves)
+            cur_staves = 1
+            cur_has_tok = False
+            continue
+        if t == _STAFF_SEP:
+            cur_staves += 1
+            cur_has_tok = True
+            continue
+        if t not in _SCHEMA_TOKENS and t != _TEXT_SPAN_CLOSE:
+            cur_has_tok = True
+    if cur_has_tok:
+        measure_staves.append(cur_staves)
+    if not measure_staves:
+        return 0
+    counts: Dict[int, int] = {}
+    for s in measure_staves:
+        counts[s] = counts.get(s, 0) + 1
+    return max(counts.items(), key=lambda kv: (kv[1], kv[0]))[0]
+
+
+def has_phantom_all_rest_extra_staff(
+    pred_toks: Sequence[str],
+    ref_staves: int,
+    *,
+    min_rest_frac: float = 0.80,
+) -> bool:
+    """Detect phantom all-rest part hallucination when ``n_pred_staves > ref_staves``.
+
+    Returns ``True`` iff the prediction declares/emits strictly more staves than
+    ``ref_staves`` AND at least one staff has ``0`` pitched notes across the page
+    with ``>= min_rest_frac`` (default ``80%``) of its bars being rest-only bars.
+    Used inside ``staff_consist_ok`` (smooth ``G_struct`` gate, zero extra magic
+    penalty weights) to cure hallucinated empty/rest parts (e.g. ``4->5`` or ``1->3``).
+    """
+    if ref_staves <= 0 or not pred_toks:
+        return False
+    n_pred_staves = _count_declared_or_modal_staves(pred_toks)
+    if n_pred_staves <= ref_staves:
+        return False
+
+    music_toks = _strip_layer3_and_schema(pred_toks)
+    if not music_toks:
+        return False
+
+    # Per-staff counters: staff_idx -> [bars_seen, rest_only_bars, pitched_notes]
+    staff_stats: Dict[int, List[int]] = {}
+    cur_staff = 1
+    cur_has_pitched = False
+    cur_has_rest = False
+    cur_has_any = False
+
+    def _flush_staff_bar() -> None:
+        nonlocal cur_has_pitched, cur_has_rest, cur_has_any
+        if not cur_has_any:
+            return
+        st = staff_stats.get(cur_staff)
+        if st is None:
+            st = [0, 0, 0]
+            staff_stats[cur_staff] = st
+        st[0] += 1
+        if cur_has_rest and not cur_has_pitched:
+            st[1] += 1
+        cur_has_pitched = False
+        cur_has_rest = False
+        cur_has_any = False
+
+    n = len(music_toks)
+    i = 0
+    while i < n:
+        tok = music_toks[i]
+        if tok in _SYS_TOKENS or _is_barline(tok):
+            _flush_staff_bar()
+            cur_staff = 1
+            i += 1
+            continue
+        if tok == _STAFF_SEP:
+            _flush_staff_bar()
+            cur_staff += 1
+            i += 1
+            continue
+        if tok in _STEPS and (i + 1) < n and music_toks[i + 1] in _OCTAVES:
+            cur_has_pitched = True
+            cur_has_any = True
+            st = staff_stats.get(cur_staff)
+            if st is None:
+                st = [0, 0, 0]
+                staff_stats[cur_staff] = st
+            st[2] += 1
+            i += 2
+            continue
+        if tok in _REST_TOKENS or tok == "<multirest>" or tok.startswith("multirest-"):
+            cur_has_rest = True
+            cur_has_any = True
+            i += 1
+            continue
+        if tok not in ("<staff-def>", "<part>", "<group>", "</group>", "<transpose>") and not tok.startswith(("clef-", "key", "time-", "lines-", "voice-")):
+            cur_has_any = True
+        i += 1
+    _flush_staff_bar()
+
+    for _s_idx, (bars_seen, rest_bars, pitched_notes) in staff_stats.items():
+        if bars_seen > 0 and pitched_notes == 0 and (float(rest_bars) / float(bars_seen)) >= float(min_rest_frac):
+            return True
+    return False
 
 
 def _compute_r_meter(music_toks: Sequence[str]) -> Tuple[bool, float]:
@@ -566,6 +732,7 @@ class ParsedCleanRef:
     ref_meter_parse_ok: bool
     is_neg_control: bool
     layer_mask: int
+    ref_staves: int = 0
 
 
 def prepare_clean_ref(
@@ -588,10 +755,12 @@ def prepare_clean_ref(
             ref_meter_parse_ok=True,
             is_neg_control=True,
             layer_mask=int(layer_mask),
+            ref_staves=0,
         )
     ref_music = _strip_layer3_and_schema(ref_clean)
     ref_bars = parse_measure_notes(ref_music)
     ref_expr = _extract_expr_layer3_tokens(ref_clean) if (int(layer_mask) & 0b1111) == 15 else []
+    ref_staves = _count_declared_or_modal_staves(ref_clean)
     return ParsedCleanRef(
         ref_clean=ref_clean,
         ref_music=ref_music,
@@ -600,6 +769,7 @@ def prepare_clean_ref(
         ref_meter_parse_ok=True,
         is_neg_control=False,
         layer_mask=int(layer_mask),
+        ref_staves=int(ref_staves),
     )
 
 
@@ -693,7 +863,14 @@ def compute_clean_rlvr_reward(
         s_content = W_DP_NOTE_F1_BASE * dp_note_f1 + W_TOK_LCS_BASE * tok_lcs
 
     # 2. Structural gate: 4 orthogonal zero-hyperparameter invariants
-    strict_syntax_ok, staff_consist_ok = _check_strict_syntax_and_staves(pred_clean)
+    strict_syntax_ok, staff_consist_ok, n_pred_staves = _check_strict_syntax_and_staves_with_count(pred_clean)
+    if (
+        staff_consist_ok > 0.0
+        and pr.ref_staves > 0
+        and n_pred_staves > pr.ref_staves
+        and has_phantom_all_rest_extra_staff(pred_clean, pr.ref_staves)
+    ):
+        staff_consist_ok = 0.0
     has_loop = bool(rlvr_grpo.has_repetition_loop(pred_clean))
     eos_no_loop_ok = 1.0 if (term_eos and not has_loop) else 0.0
 
@@ -753,6 +930,7 @@ __all__ = [
     "non_schema_tokens",
     "parse_measure_notes",
     "compute_dp_note_f1",
+    "has_phantom_all_rest_extra_staff",
     "prepare_clean_ref",
     "compute_clean_rlvr_reward",
 ]

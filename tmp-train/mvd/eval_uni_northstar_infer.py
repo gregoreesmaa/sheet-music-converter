@@ -78,6 +78,7 @@ def export_page_musicxml(
     *,
     rust_avail: bool,
     exporter: Optional[Callable[[Sequence[str]], Optional[str]]] = None,
+    export_info: Optional[Dict[str, Any]] = None,
 ) -> str:
     """Export one page's decoded beKern tokens to MusicXML on disk.
 
@@ -90,7 +91,18 @@ def export_page_musicxml(
     strictly (``use_fallback=False``) first and only falls back to Python
     (returning ``"ok-py-fallback"``) if Rust fails — never mislabeling a
     Python fallback as ``"ok-rust"``.
+
+    When ``export_info`` is provided, populates ``decode_warnings`` and
+    ``rust_empty_after_lenient`` from ``assembly-serialize --lenient`` stderr.
     """
+    if export_info is not None:
+        export_info["decode_warnings"] = {
+            "malformed_headers": 0,
+            "unclosed_spans": 0,
+            "orphan_closers": 0,
+            "skipped_tokens": 0,
+        }
+        export_info["rust_empty_after_lenient"] = False
     if is_empty_abstention(hyp_toks):
         out_xml.write_text(EMPTY_VALID_MUSICXML, encoding="utf-8")
         return "ok-empty-abstain"
@@ -101,7 +113,11 @@ def export_page_musicxml(
             return "ok-rust" if rust_avail else "ok-py-fallback"
         return "fail"
     if rust_avail:
-        xml_text = bekern_to_musicxml(hyp_toks, use_fallback=False)
+        w_info: Dict[str, Any] = {}
+        xml_text = bekern_to_musicxml(hyp_toks, use_fallback=False, warnings_out=w_info)
+        if export_info is not None:
+            export_info["decode_warnings"] = dict(w_info.get("decode_warnings") or export_info["decode_warnings"])
+            export_info["rust_empty_after_lenient"] = bool(w_info.get("rust_empty_after_lenient", False))
         if xml_text and xml_text.strip():
             out_xml.write_text(xml_text, encoding="utf-8")
             return "ok-rust"
@@ -213,6 +229,25 @@ def build_ns_flags_summary(
     if mbr_swapped_count is None:
         mbr_swapped_count = sum(1 for f in page_flags.values() if f.get("mbr_swapped"))
     flat_legacy_header_count = sum(1 for f in page_flags.values() if f.get("flat_legacy_header"))
+    schema_v1_count = sum(1 for f in page_flags.values() if f.get("schema_v1"))
+    schema_v2a_count = sum(1 for f in page_flags.values() if f.get("schema_v2a"))
+    rust_empty_after_lenient_count = sum(
+        1 for f in page_flags.values() if f.get("rust_empty_after_lenient")
+    )
+    dw_keys = ("malformed_headers", "unclosed_spans", "orphan_closers", "skipped_tokens")
+    decode_warnings_totals = {k: 0 for k in dw_keys}
+    decode_warnings_pages_count = 0
+    for f in page_flags.values():
+        dw = f.get("decode_warnings")
+        if isinstance(dw, Mapping):
+            any_w = False
+            for k in dw_keys:
+                v = int(dw.get(k, 0) or 0)
+                decode_warnings_totals[k] += v
+                if v > 0:
+                    any_w = True
+            if any_w:
+                decode_warnings_pages_count += 1
     summ.update(
         {
             "n_pages": int(n_pages),
@@ -225,6 +260,11 @@ def build_ns_flags_summary(
             "max_mem_tokens": max_mem_tokens,
             "mode_gate_thresh": mode_gate_thresh,
             "flat_legacy_header_count": int(flat_legacy_header_count),
+            "schema_v1_count": int(schema_v1_count),
+            "schema_v2a_count": int(schema_v2a_count),
+            "rust_empty_after_lenient_count": int(rust_empty_after_lenient_count),
+            "decode_warnings_totals": decode_warnings_totals,
+            "decode_warnings_pages_count": int(decode_warnings_pages_count),
             "struct_mbr_enabled": bool(mbr_enabled),
             "mbr_triggered_count": int(mbr_triggered_count),
             "mbr_swapped_count": int(mbr_swapped_count),
@@ -529,6 +569,8 @@ def main() -> int:
             pf["flat_legacy_header"] = bool(
                 "<schema:full>" in toks_clean and "<staff-def>" not in toks_clean
             )
+            pf["schema_v1"] = bool("<schema:v1>" in toks_clean)
+            pf["schema_v2a"] = bool("<schema:v2a>" in toks_clean or "<schema:v2>" in toks_clean)
             if use_struct_mbr:
                 if struct_mbr.should_trigger_struct_mbr(
                     pass1_cand, rest_bar_excess_unreferenced=True
@@ -561,6 +603,10 @@ def main() -> int:
                     pf["flat_legacy_header"] = bool(
                         "<schema:full>" in toks_clean and "<staff-def>" not in toks_clean
                     )
+                    pf["schema_v1"] = bool("<schema:v1>" in toks_clean)
+                    pf["schema_v2a"] = bool(
+                        "<schema:v2a>" in toks_clean or "<schema:v2>" in toks_clean
+                    )
                     pf["mbr_triggered"] = True
                     pf["mbr_swapped"] = bool(winner["mbr_swapped"])
                     pf["mbr_selected_view"] = str(winner.get("view", "orig"))
@@ -569,10 +615,25 @@ def main() -> int:
                     pf["mbr_triggered"] = False
                     pf["mbr_swapped"] = False
                     pf["mbr_selected_view"] = "orig"
-            page_flags[pid] = pf
             # Pass pre-stitched toks_clean (with <sys> intact) so _prepare_bekern_and_breaks
             # accurately injects <print new-system="yes"/> and preserves bekern-full <sys> anchors.
-            tag = export_page_musicxml(toks_clean, out_xml, rust_avail=rust_avail)
+            exp_info: Dict[str, Any] = {}
+            tag = export_page_musicxml(
+                toks_clean, out_xml, rust_avail=rust_avail, export_info=exp_info
+            )
+            pf["decode_warnings"] = exp_info.get(
+                "decode_warnings",
+                {
+                    "malformed_headers": 0,
+                    "unclosed_spans": 0,
+                    "orphan_closers": 0,
+                    "skipped_tokens": 0,
+                },
+            )
+            pf["rust_empty_after_lenient"] = bool(
+                exp_info.get("rust_empty_after_lenient", False)
+            )
+            page_flags[pid] = pf
             if tag == "ok-rust":
                 n_ok_rust += 1
             elif tag == "ok-empty-abstain":

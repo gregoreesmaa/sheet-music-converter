@@ -20,7 +20,7 @@ import subprocess
 import sys
 import time
 import zipfile
-from typing import Any, Dict, List, Set, Tuple
+from typing import Any, Dict, List, Optional, Set, Tuple
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[2]
 MVD_DIR = REPO_ROOT / "tmp-train" / "mvd"
@@ -74,6 +74,47 @@ def _load_v03_blocklist() -> Set[str]:
     return out
 
 
+def classify_tail_bucket(
+    xml_text: str,
+    *,
+    row: Optional[Dict[str, Any]] = None,
+    remaining: Optional[Dict[str, int]] = None,
+) -> Optional[str]:
+    """Classify a MusicXML score into a notation-tail bucket.
+
+    Explicitly recognizes ``<multiple-rest`` (which encodes to ``<multirest> multirest-N``
+    in ``bekern-full``) separately from ``<measure-repeat`` (bar-repeat slashes). If a
+    caller provides ``remaining`` without a ``"multirest"`` key, ``<multiple-rest`` falls
+    back into ``"mrep"`` so both callers and dedicated multirest quotas emit genuine
+    ``<multirest>`` tokens.
+    """
+    if not xml_text or "<score-partwise" not in xml_text:
+        return None
+    rem = remaining if remaining is not None else {
+        "multirest": 1, "mrep": 1, "slash": 1, "percussion": 1, "T3_keyboard": 1,
+    }
+    has_multirest = "<multiple-rest" in xml_text
+    if has_multirest:
+        if rem.get("multirest", 0) > 0:
+            return "multirest"
+        if "multirest" not in rem and rem.get("mrep", 0) > 0:
+            return "mrep"
+    if rem.get("mrep", 0) > 0 and ("<measure-repeat" in xml_text or has_multirest):
+        return "mrep"
+    if rem.get("slash", 0) > 0 and ("<slash" in xml_text or "<beat-repeat" in xml_text):
+        return "slash"
+    if rem.get("percussion", 0) > 0 and (
+        "<unpitched" in xml_text or "<sign>percussion</sign>" in xml_text.lower()
+    ):
+        return "percussion"
+    if rem.get("T3_keyboard", 0) > 0 and (
+        (row is not None and row.get("tier") == "T3_keyboard")
+        or (xml_text.count("<score-part ") == 1 and "<staves>2</staves>" in xml_text)
+    ):
+        return "T3_keyboard"
+    return None
+
+
 def stage_tail_scores(
     src_manifest: pathlib.Path,
     stage_dir: pathlib.Path,
@@ -115,17 +156,8 @@ def stage_tail_scores(
         if not txt or "<score-partwise" not in txt:
             continue
 
-        chosen_bucket = None
-        if len(buckets["mrep"]) < quota_per_bucket["mrep"] and "<measure-repeat" in txt:
-            chosen_bucket = "mrep"
-        elif len(buckets["slash"]) < quota_per_bucket["slash"] and ("<slash" in txt or "<beat-repeat" in txt):
-            chosen_bucket = "slash"
-        elif len(buckets["percussion"]) < quota_per_bucket["percussion"] and ("<unpitched" in txt or "<sign>percussion</sign>" in txt.lower()):
-            chosen_bucket = "percussion"
-        elif len(buckets["T3_keyboard"]) < quota_per_bucket["T3_keyboard"] and (
-            r.get("tier") == "T3_keyboard" or (txt.count("<score-part ") == 1 and "<staves>2</staves>" in txt)
-        ):
-            chosen_bucket = "T3_keyboard"
+        remaining = {k: max(0, quota_per_bucket[k] - len(buckets[k])) for k in quota_per_bucket}
+        chosen_bucket = classify_tail_bucket(txt, row=r, remaining=remaining)
 
         if chosen_bucket is not None:
             r_copy = dict(r)
@@ -174,7 +206,7 @@ def main() -> int:
 
     t0 = time.time()
     stage_dir = args.out_dir / "_staged_scores"
-    quotas = {"mrep": 110, "slash": 110, "percussion": 110, "T3_keyboard": 100}
+    quotas = {"multirest": 80, "mrep": 60, "slash": 100, "percussion": 100, "T3_keyboard": 90}
     print(f"[STAGE] Scanning {args.source_manifest} for quotas={quotas}...", flush=True)
     n_staged, counts = stage_tail_scores(args.source_manifest, stage_dir, quota_per_bucket=quotas, seed=args.seed)
     print(f"[STAGE-DONE] Staged {n_staged} scores ({counts}) in {time.time()-t0:.1f}s", flush=True)
@@ -219,6 +251,15 @@ def main() -> int:
         manifest_p.write_text("\n".join(json.dumps(r, ensure_ascii=False) for r in kept) + "\n", encoding="utf-8")
     else:
         print(f"[TUV-VERIFY] PASSED 100% ({len(kept)} rows, 0 offending)!", flush=True)
+
+    multirest_tok_count = 0
+    for r in kept:
+        for bp in r.get("bekerns") or []:
+            try:
+                multirest_tok_count += pathlib.Path(bp).read_text(encoding="utf-8").split().count("<multirest>")
+            except OSError:
+                pass
+    print(f"[MULTIREST] Emitted {multirest_tok_count} <multirest> tokens across {len(kept)} rows", flush=True)
 
     # Final strict audit_hw_variance.py check
     aproc = subprocess.run(

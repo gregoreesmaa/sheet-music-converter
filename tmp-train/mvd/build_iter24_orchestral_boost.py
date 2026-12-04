@@ -118,6 +118,172 @@ def _sample_era_preset(rng: random.Random) -> Tuple[str, Optional[str]]:
     return "<=18c", None
 
 
+_STRUCT_HEADER_STOP_TOKENS = frozenset({
+    "<group>", "<part>", "<staff-def>", "<transpose>", "<sys>", "<staff>",
+})
+
+
+def _is_barline_tok(tok: str) -> bool:
+    return tok == "=" or tok == "bar" or (tok.startswith("bar-") and tok != "bar-rest")
+
+
+def count_header_staves(bekern_text: str) -> int:
+    """Count declared staves in a ``bekern-full`` (or legacy) system header."""
+    toks = bekern_text.split()
+    if not toks:
+        return 0
+    start = 1 if toks[0].startswith("<schema:") else 0
+    hdr_staff_defs = 0
+    hdr_clefs = 0
+    in_text = False
+    for t in toks[start:]:
+        if in_text:
+            if t == "</text_span>":
+                in_text = False
+            continue
+        if t in ("<part_name>", "<tempo>", "<dir>", "<reh>", "<harm>", "<fb>", "<lyric>", "<sys_lyr>"):
+            in_text = True
+            continue
+        if _is_barline_tok(t) or t.startswith("voice-") or t == "<sys>":
+            break
+        if t == "<staff-def>":
+            hdr_staff_defs += 1
+        elif t.startswith("clef-"):
+            hdr_clefs += 1
+    return hdr_staff_defs if hdr_staff_defs > 0 else hdr_clefs
+
+
+def measure_system_bar_stats(bekerns: List[str]) -> Tuple[int, int, float]:
+    """Return ``(n_systems, total_bars, median_bars_per_sys)`` for a page's system beKerns."""
+    per_sys_bars: List[int] = []
+    for txt in bekerns:
+        toks = txt.split()
+        if not toks:
+            continue
+        # Split into sub-systems if <sys> is embedded inside a single string.
+        sub_systems: List[List[str]] = [[]]
+        for t in toks:
+            if t == "<sys>":
+                sub_systems.append([])
+            else:
+                sub_systems[-1].append(t)
+        for sub in sub_systems:
+            if not sub:
+                continue
+            n_bars = 0
+            in_text = False
+            has_body_content = False
+            for t in sub:
+                if in_text:
+                    if t == "</text_span>":
+                        in_text = False
+                    continue
+                if t in ("<part_name>", "<tempo>", "<dir>", "<reh>", "<harm>", "<fb>", "<lyric>", "<sys_lyr>"):
+                    in_text = True
+                    continue
+                if _is_barline_tok(t):
+                    n_bars += 1
+                elif t.startswith("voice-") or t in ("rest", "bar-rest", "mrest", "<multirest>") or t in ("C", "D", "E", "F", "G", "A", "B"):
+                    has_body_content = True
+            if n_bars == 0 and has_body_content:
+                n_bars = 1
+            per_sys_bars.append(n_bars)
+    if not per_sys_bars:
+        return 0, 0, 0.0
+    s_bars = sorted(per_sys_bars)
+    mid = len(s_bars) // 2
+    median = float(s_bars[mid]) if (len(s_bars) % 2 == 1) else 0.5 * (s_bars[mid - 1] + s_bars[mid])
+    return len(per_sys_bars), int(sum(per_sys_bars)), float(median)
+
+
+def passes_orchestral_page_filters(
+    bekerns: List[str],
+    *,
+    min_staves: int = 8,
+    min_bars_per_sys: int = 3,
+    min_total_bars: int = 4,
+) -> Tuple[bool, str]:
+    """Enforce Learn24-03 orchestral page quality gates.
+
+    - ``n_staves >= min_staves`` (default 8; eliminates <8-staff leakage into orchestral_8plus).
+    - ``median_bars_per_sys >= min_bars_per_sys`` OR ``total_bars >= min_total_bars``
+      (eliminates degenerate 1-bar single-system pages that induce early-EOS on cond-8plus).
+    """
+    if not bekerns:
+        return False, "empty_bekerns"
+    n_st = count_header_staves(bekerns[0])
+    if n_st < int(min_staves):
+        return False, f"staves_lt_{min_staves}"
+    _n_sys, total_bars, med_bars = measure_system_bar_stats(bekerns)
+    if med_bars < float(min_bars_per_sys) and total_bars < int(min_total_bars):
+        return False, f"bars_too_few(med={med_bars:.1f},tot={total_bars})"
+    return True, "ok"
+
+
+def xml_has_visible_part_names(xml_text: str) -> bool:
+    """Return True iff MusicXML ``<part-list>`` declares at least one visibly rendered
+    ``<part-name>`` or ``<part-abbreviation>`` (non-empty and not ``print-object="no"``).
+    """
+    if not xml_text:
+        return False
+    m_pl = re.search(r"<part-list\b[^>]*>(.*?)</part-list>", xml_text, flags=re.DOTALL | re.IGNORECASE)
+    region = m_pl.group(1) if m_pl else xml_text[:60_000]
+    for m in re.finditer(
+        r"<(part-name|part-abbreviation)\b([^>]*)>(.*?)</\1>",
+        region,
+        flags=re.DOTALL | re.IGNORECASE,
+    ):
+        attrs = m.group(2) or ""
+        body = re.sub(r"<[^>]+>", "", m.group(3) or "").strip()
+        if not body:
+            continue
+        if re.search(r'print-object\s*=\s*["\']no["\']', attrs, flags=re.IGNORECASE):
+            continue
+        return True
+    return False
+
+
+def _is_int_tok(tok: str) -> bool:
+    if not tok:
+        return False
+    s = tok[1:] if tok[0] in ("+", "-") else tok
+    return s.isdigit()
+
+
+def strip_unrendered_part_metadata(bekern_text: str, *, has_visible_part_names: bool) -> str:
+    """Strip ``<part_name> ... </text_span>`` and ``<transpose> dia chr`` tokens when
+    instrument labels are NOT visibly rendered on the page (prevents hallucinating
+    instrument names / octave transpositions onto unlabeled scores like chorales).
+    """
+    if has_visible_part_names or not bekern_text:
+        return bekern_text
+    toks = bekern_text.split()
+    out: List[str] = []
+    i = 0
+    n = len(toks)
+    while i < n:
+        t = toks[i]
+        if t == "<part_name>":
+            i += 1
+            while i < n:
+                pt = toks[i]
+                if pt == "</text_span>":
+                    i += 1
+                    break
+                if pt in _STRUCT_HEADER_STOP_TOKENS or pt.startswith("clef-") or _is_barline_tok(pt):
+                    break
+                i += 1
+            continue
+        if t == "<transpose>":
+            i += 1
+            if i + 1 < n and _is_int_tok(toks[i]) and _is_int_tok(toks[i + 1]):
+                i += 2
+            continue
+        out.append(t)
+        i += 1
+    return " ".join(out)
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description="Build iter24 orchestral (6-24 st) + 2-piano/3-staff HW boost.")
     ap.add_argument("--digital-manifest", type=pathlib.Path, default=DEFAULT_DIGITAL_MANIFEST)
@@ -133,10 +299,10 @@ def main() -> int:
     bl = _load_v03_blocklist()
     args.out_dir.mkdir(parents=True, exist_ok=True)
 
-    # Step 1: Scan MegaCorpus-Digital for Part A (6-24 staves) & Part B (6-8 st orch + 2-piano 4st + 3-st piano)
-    part_a_buckets: Dict[str, List[Dict[str, Any]]] = {"6_7": [], "8_12": [], "13_24": []}
+    # Step 1: Scan MegaCorpus-Digital for Part A (8-24 staves, strict >=8) & Part B (6-8 st orch + 2-piano 4st + 3-st piano)
+    part_a_buckets: Dict[str, List[Dict[str, Any]]] = {"8_12": [], "13_15": [], "16_24": []}
     part_b_buckets: Dict[str, List[Dict[str, Any]]] = {"orch_6_8": [], "two_piano_4st": [], "piano_organ_3st": []}
-    part_a_quotas = {"6_7": 120, "8_12": 200, "13_24": 220}
+    part_a_quotas = {"8_12": 220, "13_15": 150, "16_24": 180}
     part_b_quotas = {"orch_6_8": 160, "two_piano_4st": 160, "piano_organ_3st": 160}
 
     all_rows = [json.loads(l) for l in args.digital_manifest.open(encoding="utf-8") if l.strip()]
@@ -177,21 +343,25 @@ def main() -> int:
         r_copy = dict(r)
         r_copy["license"] = lic
 
-        # Part A buckets (6-24 staves)
-        if 6 <= ns <= 7 and len(part_a_buckets["6_7"]) < part_a_quotas["6_7"]:
-            part_a_buckets["6_7"].append(r_copy)
-            seen_wids.add(wid)
+        # Part B 6-7 staff HW orchestral (never enters Part A printed orchestral >=8)
+        if 6 <= ns <= 7:
             if len(part_b_buckets["orch_6_8"]) < part_b_quotas["orch_6_8"]:
                 part_b_buckets["orch_6_8"].append(r_copy)
+                seen_wids.add(wid)
             continue
+        # Part A buckets (strictly 8-24 staves, incl. 16-24)
         if 8 <= ns <= 12 and len(part_a_buckets["8_12"]) < part_a_quotas["8_12"]:
             part_a_buckets["8_12"].append(r_copy)
             seen_wids.add(wid)
             if ns == 8 and len(part_b_buckets["orch_6_8"]) < part_b_quotas["orch_6_8"]:
                 part_b_buckets["orch_6_8"].append(r_copy)
             continue
-        if 13 <= ns <= 24 and len(part_a_buckets["13_24"]) < part_a_quotas["13_24"]:
-            part_a_buckets["13_24"].append(r_copy)
+        if 13 <= ns <= 15 and len(part_a_buckets["13_15"]) < part_a_quotas["13_15"]:
+            part_a_buckets["13_15"].append(r_copy)
+            seen_wids.add(wid)
+            continue
+        if 16 <= ns <= 24 and len(part_a_buckets["16_24"]) < part_a_quotas["16_24"]:
+            part_a_buckets["16_24"].append(r_copy)
             seen_wids.add(wid)
             continue
 
@@ -314,6 +484,9 @@ def main() -> int:
                 "license": rec["license"],
                 "source": f"i24_orch_{b_name}_{rec.get('source', 'pdmx')}",
                 "n_staves_est": rec.get("n_staves_est", 8),
+                "has_visible_part_names": xml_has_visible_part_names(
+                    _read_xml_head(src_p, str(rec.get("format") or "").lower())
+                ),
             })
             idx_a += 1
     (stage_dir / "manifest.jsonl").write_text(
@@ -344,10 +517,15 @@ def main() -> int:
 
     part_a_manifest = part_a_dir / "manifest.jsonl"
     part_a_rows = [json.loads(l) for l in part_a_manifest.open(encoding="utf-8") if l.strip()] if part_a_manifest.is_file() else []
+    vis_name_by_wid: Dict[str, bool] = {
+        str(m.get("work_id") or ""): bool(m.get("has_visible_part_names", True))
+        for m in staged_meta
+    }
     merged_raw = part_a_rows + part_b_rows
     kept: List[Dict[str, Any]] = []
     reh_count = 0
     staff_buckets: collections.Counter = collections.Counter()
+    filter_drops: collections.Counter = collections.Counter()
 
     for r in merged_raw:
         bks = r.get("bekerns") or []
@@ -355,24 +533,39 @@ def main() -> int:
             continue
         try:
             txts = [pathlib.Path(bp).read_text(encoding="utf-8") for bp in bks]
+            # Strip <part_name>/<transpose> when instrument labels are not visibly rendered
+            wid_r = str(r.get("work_id") or "")
+            is_part_a = not bool(r.get("orch_bucket"))
+            has_vis_names = vis_name_by_wid.get(wid_r, True) if is_part_a else False
+            if not has_vis_names:
+                cleaned_txts = [
+                    strip_unrendered_part_metadata(t, has_visible_part_names=False) for t in txts
+                ]
+                if cleaned_txts != txts:
+                    for bp, ct in zip(bks, cleaned_txts):
+                        pathlib.Path(bp).write_text(ct, encoding="utf-8")
+                    txts = cleaned_txts
             if len(" <sys> ".join(txts).split()) > 3800:
+                filter_drops["tok_gt_3800"] += 1
                 continue
+            if is_part_a:
+                ok_orch, reason_orch = passes_orchestral_page_filters(
+                    txts, min_staves=8, min_bars_per_sys=3, min_total_bars=4
+                )
+                if not ok_orch:
+                    filter_drops[reason_orch] += 1
+                    continue
             tuv.validate_bekern_full_gt_rows([(r["image"], bks)])
         except Exception:
+            filter_drops["tuv_validate_fail"] += 1
             continue
-        # Count header <staff-def>
-        hdr = []
-        for t in txts[0].split()[1:]:
-            if t.startswith("=") or t.startswith("voice-") or t == "<sys>":
-                break
-            hdr.append(t)
-        n_st = hdr.count("<staff-def>")
+        n_st = count_header_staves(txts[0])
         if "<reh>" in " ".join(txts):
             reh_count += 1
         if r.get("orch_bucket"):
             staff_buckets[f"hw:{r['orch_bucket']}"] += 1
         else:
-            bk_l = "13-24" if n_st >= 13 else ("8-12" if n_st >= 8 else ("6-7" if n_st >= 6 else f"other_{n_st}"))
+            bk_l = "16-24" if n_st >= 16 else ("13-15" if n_st >= 13 else ("8-12" if n_st >= 8 else f"other_{n_st}"))
             staff_buckets[f"printed:{bk_l}"] += 1
         kept.append(r)
 
@@ -395,6 +588,7 @@ def main() -> int:
         "part_a_printed_kept": sum(1 for r in kept if r["domain"] == "printed"),
         "part_b_hw_kept": sum(1 for r in kept if r["domain"] == "hw_sim"),
         "by_staff_bucket": dict(sorted(staff_buckets.items())),
+        "filter_drops": dict(sorted(filter_drops.items())),
         "by_capture": dict(collections.Counter(r["capture"] for r in kept)),
         "by_license": dict(collections.Counter(r["license"] for r in kept)),
         "reh_pages": reh_count,

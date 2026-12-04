@@ -593,6 +593,29 @@ def bekern_to_musicxml_fallback(bekern: Union[str, Sequence[str]]) -> Optional[s
     )
 
 
+DECODE_WARNING_KEYS: Tuple[str, ...] = (
+    "malformed_headers",
+    "unclosed_spans",
+    "orphan_closers",
+    "skipped_tokens",
+)
+
+
+def parse_decode_warnings_stderr(stderr: str) -> Dict[str, int]:
+    """Parse ``assembly-serialize --lenient`` ``DecodeWarnings`` counts from stderr.
+
+    Expected Rust format:
+    ``warning: <path>: lenient decode recovered N issue(s) (malformed_headers=A, unclosed_spans=B, orphan_closers=C, skipped_tokens=D)``
+    """
+    out = {k: 0 for k in DECODE_WARNING_KEYS}
+    if not stderr:
+        return out
+    for k in DECODE_WARNING_KEYS:
+        for m in re.finditer(rf"\b{k}=(\d+)\b", stderr):
+            out[k] += int(m.group(1))
+    return out
+
+
 def bekern_to_musicxml(
     bekern: Union[str, Sequence[str]],
     *,
@@ -600,8 +623,17 @@ def bekern_to_musicxml(
     use_fallback: bool = True,
     timeout_s: float = 15.0,
     lenient: bool = True,
+    warnings_out: Optional[Dict[str, Any]] = None,
 ) -> Optional[str]:
-    """Convert ``bekern`` -> MusicXML via Rust ``assembly-serialize`` with Python fallback."""
+    """Convert ``bekern`` -> MusicXML via Rust ``assembly-serialize`` with Python fallback.
+
+    When ``warnings_out`` is provided, populates ``decode_warnings`` (dict of
+    ``malformed_headers``, ``unclosed_spans``, ``orphan_closers``, ``skipped_tokens``)
+    and ``rust_empty_after_lenient`` (bool).
+    """
+    if warnings_out is not None:
+        warnings_out["decode_warnings"] = {k: 0 for k in DECODE_WARNING_KEYS}
+        warnings_out["rust_empty_after_lenient"] = False
     stitched, new_sys_measures = _prepare_bekern_and_breaks(bekern)
     if not stitched:
         return None
@@ -634,15 +666,23 @@ def bekern_to_musicxml(
                     errors="replace",
                     timeout=timeout_s,
                 )
+                dw = parse_decode_warnings_stderr(proc.stderr or "")
+                if warnings_out is not None:
+                    warnings_out["decode_warnings"] = dw
                 xml_path = out_dir / "pred.musicxml"
                 if proc.returncode == 0 and xml_path.exists():
                     xml_text = xml_path.read_text(encoding="utf-8", errors="replace")
                     if xml_text.strip():
+                        if warnings_out is not None and lenient and "<measure" not in xml_text:
+                            warnings_out["rust_empty_after_lenient"] = True
                         if new_sys_measures:
                             xml_text = _inject_system_breaks(xml_text, new_sys_measures)
                         return xml_text
+                if warnings_out is not None and lenient:
+                    warnings_out["rust_empty_after_lenient"] = True
             except (subprocess.TimeoutExpired, OSError):
-                pass
+                if warnings_out is not None and lenient:
+                    warnings_out["rust_empty_after_lenient"] = True
 
     if use_fallback:
         return bekern_to_musicxml_fallback(bekern)

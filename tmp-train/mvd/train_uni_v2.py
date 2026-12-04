@@ -4070,6 +4070,8 @@ STRATIFIED_FULLPAGE_WEIGHTS_V9_ITER23: Dict[str, float] = {
 }
 
 # Iter 24 (Learn23-4k6k-06 + 02): 8-bucket staff/orchestral/printed-tail mix (sum == 1.000, zero dead buckets on Colab).
+# Learn24-03 note: keep V10_ITER24 unchanged for iter24 parity; target orchestral_8plus in [0.04, 0.05] for iter25
+# once n_staves >= 8 and bars_per_sys >= 3 filtering is applied in build_iter24_orchestral_boost.py.
 STRATIFIED_FULLPAGE_WEIGHTS_V10_ITER24: Dict[str, float] = {
     "real_hw_archival": 0.045,
     "real_hw_pseudo": 0.065,
