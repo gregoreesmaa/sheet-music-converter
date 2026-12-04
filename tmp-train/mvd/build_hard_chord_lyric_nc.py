@@ -111,7 +111,113 @@ def _load_font(path: str, size: int) -> ImageFont.FreeTypeFont | ImageFont.Image
         return ImageFont.load_default()
 
 
-def render_chord_lyric_page(out_png: pathlib.Path, rng: random.Random, landscape: bool) -> Tuple[int, int]:
+# Varied 6-string guitar & 4-string ukulele fretboard voicings: (name, frets tuple: -1=X, 0=O, >0=fret, base_fret)
+GUITAR_VOICINGS: List[Tuple[str, Tuple[int, ...], int]] = [
+    ("C", (-1, 3, 2, 0, 1, 0), 1),
+    ("G", (3, 2, 0, 0, 0, 3), 1),
+    ("D", (-1, -1, 0, 2, 3, 2), 1),
+    ("Am", (-1, 0, 2, 2, 1, 0), 1),
+    ("Em", (0, 2, 2, 0, 0, 0), 1),
+    ("F", (1, 3, 3, 2, 1, 1), 1),
+    ("Dm", (-1, -1, 0, 2, 3, 1), 1),
+    ("E7", (0, 2, 0, 1, 0, 0), 1),
+    ("A7", (-1, 0, 2, 0, 2, 0), 1),
+    ("G7", (3, 2, 0, 0, 0, 1), 1),
+    ("Cadd9", (-1, 3, 2, 0, 3, 3), 1),
+    ("Bm7", (-1, 2, 4, 2, 3, 2), 1),
+    ("D7", (-1, -1, 0, 2, 1, 2), 1),
+    ("Fmaj7", (-1, -1, 3, 2, 1, 0), 1),
+    ("Asus4", (-1, 0, 2, 2, 3, 0), 1),
+    ("Bb", (-1, 1, 3, 3, 3, 1), 1),
+    ("Cm7", (-1, 1, 3, 1, 2, 1), 3),
+    ("Gm7", (1, 3, 1, 1, 1, 1), 3),
+    ("Dmaj7", (-1, -1, 0, 2, 2, 2), 1),
+    ("Esus4", (0, 2, 2, 2, 0, 0), 1),
+]
+
+UKULELE_VOICINGS: List[Tuple[str, Tuple[int, ...], int]] = [
+    ("C", (0, 0, 0, 3), 1),
+    ("G", (0, 2, 3, 2), 1),
+    ("Am", (2, 0, 0, 0), 1),
+    ("F", (2, 0, 1, 0), 1),
+    ("Dm", (2, 2, 1, 0), 1),
+    ("Em", (0, 4, 3, 2), 1),
+    ("G7", (0, 2, 1, 2), 1),
+    ("C7", (0, 0, 0, 1), 1),
+]
+
+
+def _draw_fretboard_row(
+    draw: ImageDraw.ImageDraw,
+    x0: int,
+    y0: int,
+    avail_w: int,
+    scale: float,
+    ink: Tuple[int, int, int],
+    chord_ink: Tuple[int, int, int],
+    label_font: ImageFont.FreeTypeFont | ImageFont.ImageFont,
+    small_font: ImageFont.FreeTypeFont | ImageFont.ImageFont,
+    rng: random.Random,
+) -> int:
+    """Draw a row of 4-7 graphical guitar/ukulele fretboard chord-diagram boxes.
+
+    Returns the vertical height consumed.
+    """
+    use_uke = rng.random() < 0.20
+    pool = UKULELE_VOICINGS if use_uke else GUITAR_VOICINGS
+    n_boxes = rng.randint(4, 7)
+    chosen = rng.sample(pool, k=min(n_boxes, len(pool)))
+    n_frets = rng.choice([4, 5])
+    box_w = max(68, int(92 * scale))
+    box_h = max(72, int(98 * scale))
+    gap_x = max(20, (avail_w - n_boxes * box_w) // max(1, n_boxes))
+    step_x = min(box_w + gap_x, avail_w // max(1, n_boxes))
+    name_h = int(28 * scale)
+    ox_h = int(18 * scale)
+    grid_top = y0 + name_h + ox_h
+
+    for idx, (cname, frets, base_fret) in enumerate(chosen):
+        bx = x0 + idx * step_x
+        if bx + box_w > x0 + avail_w + 10:
+            break
+        n_str = len(frets)
+        str_dx = box_w / float(max(1, n_str - 1))
+        fret_dy = box_h / float(n_frets)
+
+        # Chord name centered above box
+        draw.text((bx + box_w // 4, y0), cname, fill=chord_ink, font=label_font)
+
+        # Thick nut (if base_fret == 1) or fret indicator (e.g. '3fr')
+        if base_fret == 1:
+            draw.line([(bx, grid_top), (bx + box_w, grid_top)], fill=ink, width=max(3, int(5 * scale)))
+        else:
+            draw.line([(bx, grid_top), (bx + box_w, grid_top)], fill=ink, width=max(1, int(2 * scale)))
+            draw.text((bx + box_w + int(5 * scale), grid_top + int(4 * scale)), f"{base_fret}fr", fill=ink, font=small_font)
+
+        # Horizontal fret lines
+        for f_i in range(1, n_frets + 1):
+            fy = int(round(grid_top + f_i * fret_dy))
+            draw.line([(bx, fy), (bx + box_w, fy)], fill=ink, width=max(1, int(2 * scale)))
+
+        # Vertical string lines + O/X markers + filled black fret dots
+        dot_r = max(4, int(6.5 * scale))
+        for s_i, fret_v in enumerate(frets):
+            sx = int(round(bx + s_i * str_dx))
+            draw.line([(sx, grid_top), (sx, int(round(grid_top + box_h)))], fill=ink, width=max(1, int(2 * scale)))
+            if fret_v < 0:
+                draw.text((sx - int(5 * scale), y0 + name_h - int(2 * scale)), "x", fill=ink, font=small_font)
+            elif fret_v == 0:
+                r_o = max(3, int(4.5 * scale))
+                oy = y0 + name_h + ox_h // 2 - int(2 * scale)
+                draw.ellipse((sx - r_o, oy - r_o, sx + r_o, oy + r_o), outline=ink, width=max(1, int(2 * scale)))
+            elif 1 <= fret_v <= n_frets:
+                dy = int(round(grid_top + (fret_v - 0.5) * fret_dy))
+                draw.ellipse((sx - dot_r, dy - dot_r, sx + dot_r, dy + dot_r), fill=ink)
+
+    return name_h + ox_h + box_h + int(28 * scale)
+
+
+def render_chord_lyric_page(out_png: pathlib.Path, rng: random.Random, landscape: bool) -> Tuple[int, int, bool]:
     if landscape:
         w, h = rng.choice([(1920, 1360), (2048, 1448), (1754, 1240)])
     else:
@@ -132,6 +238,7 @@ def render_chord_lyric_page(out_png: pathlib.Path, rng: random.Random, landscape
     sec_font = _load_font(chord_fp, max(18, int(26 * scale)))
     chord_font = _load_font(chord_fp, max(17, int(24 * scale)))
     lyric_font = _load_font(body_fp, max(17, int(24 * scale)))
+    small_font = _load_font(body_fp, max(12, int(16 * scale)))
 
     ink = (rng.randint(15, 45),) * 3
     chord_ink = (rng.randint(10, 40), rng.randint(20, 60), rng.randint(70, 130)) if rng.random() < 0.45 else ink
@@ -148,10 +255,16 @@ def render_chord_lyric_page(out_png: pathlib.Path, rng: random.Random, landscape
     draw.text((margin_x, y), f"Key: {key_str}   |   {capo}   |   Tempo: {bpm} BPM   |   Time: {rng.choice(['4/4', '3/4', '6/8'])}", fill=ink, font=meta_font)
     y += int(42 * scale)
     draw.line([(margin_x, y), (w - margin_x, y)], fill=(170, 170, 170), width=max(1, int(2 * scale)))
-    y += int(28 * scale)
+    y += int(24 * scale)
 
-    # Optional chord-box / fretboard ASCII or strum-pattern legend (hard confounder!)
-    if rng.random() < 0.45:
+    # Graphical 4-7 guitar/ukulele fretboard chord-diagram boxes on >= 70% of rows (Learn23-06!)
+    has_fretboard = rng.random() < 0.72
+    if has_fretboard:
+        y += _draw_fretboard_row(
+            draw, margin_x, y, w - 2 * margin_x, scale, ink, chord_ink, sec_font, small_font, rng
+        )
+        draw.line([(margin_x, y - int(10 * scale)), (w - margin_x, y - int(10 * scale))], fill=(195, 195, 195), width=max(1, int(scale)))
+    elif rng.random() < 0.50:
         strum = rng.choice(["Strumming: D - DU - UDU", "Pattern: D D U U D U", "Chords used: G (320003)  C (x32010)  D (xx0232)  Em (022000)"])
         draw.text((margin_x, y), strum, fill=ink, font=meta_font)
         y += int(36 * scale)
@@ -175,7 +288,6 @@ def render_chord_lyric_page(out_png: pathlib.Path, rng: random.Random, landscape
                 lyric = rng.choice(LYRIC_LINES)
                 if two_col and len(lyric) > 42:
                     lyric = lyric[:42].rsplit(" ", 1)[0]
-                # Build spaced chord line directly above lyric
                 n_ch = rng.randint(2, 4)
                 positions = sorted(rng.sample(range(0, max(6, len(lyric) - 4), 4), k=min(n_ch, max(1, (len(lyric) - 4) // 4))))
                 chord_chars = [" "] * (len(lyric) + 8)
@@ -193,7 +305,7 @@ def render_chord_lyric_page(out_png: pathlib.Path, rng: random.Random, landscape
 
     out_png.parent.mkdir(parents=True, exist_ok=True)
     im.save(out_png, format="JPEG", quality=rng.randint(82, 92), subsampling=2)
-    return w, h
+    return w, h, has_fretboard
 
 
 def main() -> int:
@@ -222,12 +334,12 @@ def main() -> int:
         stem = f"nc_chord_lyric_{i:04d}"
         if is_photo:
             tmp_jpg = pd_in / f"{stem}.jpg"
-            w, h = render_chord_lyric_page(tmp_jpg, rng, landscape=is_land)
-            meta.append({"stem": stem, "is_photo": True, "w": w, "h": h})
+            w, h, has_fb = render_chord_lyric_page(tmp_jpg, rng, landscape=is_land)
+            meta.append({"stem": stem, "is_photo": True, "w": w, "h": h, "has_fretboard": has_fb})
         else:
             dst_jpg = pages_dir / f"{stem}.jpg"
-            w, h = render_chord_lyric_page(dst_jpg, rng, landscape=is_land)
-            meta.append({"stem": stem, "is_photo": False, "path": dst_jpg, "w": w, "h": h})
+            w, h, has_fb = render_chord_lyric_page(dst_jpg, rng, landscape=is_land)
+            meta.append({"stem": stem, "is_photo": False, "path": dst_jpg, "w": w, "h": h, "has_fretboard": has_fb})
 
     # Run photo-degrade.exe --cpu on the 50% photo half (NEVER GPU!)
     subprocess.run(
@@ -271,6 +383,7 @@ def main() -> int:
                 "domain": "neg_control",
                 "license": "CC0-1.0",
                 "source_id": "neg_control_chord_lyric_hard",
+                "has_fretboard_diagrams": bool(m["has_fretboard"]),
                 "xml_ref": None,
                 "generator": "chord-lyric-nc@1.0",
                 "capture": cap,

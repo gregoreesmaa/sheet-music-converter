@@ -233,3 +233,48 @@ def test_nc_stratified_zero_program_notes_eviction(tmp_path: pathlib.Path) -> No
     # 100% of priority program_notes_hard rows preserved (ZERO eviction!)
     assert len(pn_kept) == 12
     assert 30 <= len(nc_kept) <= 38
+
+
+def test_nc_graphical_chord_lyric_sheet_zero_eviction(tmp_path: pathlib.Path) -> None:
+    """Learn23-06 regression test: graphical fretboard chord_lyric_sheet rows must NEVER be evicted."""
+    bl = bim.load_blocklists(None, None)
+    nfc_dir = tmp_path / "nfc"
+    clamp_dir = tmp_path / "clamp"
+    stats: collections.Counter = collections.Counter()
+
+    bk1 = _write_bk(tmp_path / "m_s00.txt", "<schema:full> <part> <staff-def> clef-G-2 voice-1 4c =\n")
+    rows = []
+    for i in range(1000):
+        img = _make_img(tmp_path / f"mus_{i:04d}_photo.jpg") if i < 630 else _make_img(tmp_path / f"mus_{i:04d}.jpg")
+        r = _make_valid_row(img, [bk1], domain="printed", generator="musescore@4.6")
+        rows.append(bim.canonicalize_row(r, "printed_test", bl, nfc_dir, clamp_dir, stats))
+
+    # 8 graphical chord_lyric_sheet rows + 20 chord_lyric_hard rows + 15 blank_staves + 15 confounders
+    for i in range(8):
+        img = _make_img(tmp_path / f"cls_gfx_{i}{'_photo' if i % 2 == 0 else ''}.jpg")
+        r = _make_valid_row(img, [], domain="neg_control", generator="neg_controls_v3@3.0")
+        r["neg_category"] = "hard_confounder"
+        r["neg_subtype"] = "chord_lyric_sheet"
+        rows.append(bim.canonicalize_row(r, "neg_controls_v3", bl, nfc_dir, clamp_dir, stats))
+    for i in range(20):
+        img = _make_img(tmp_path / f"cl_hard_{i}{'_photo' if i % 2 == 0 else ''}.jpg")
+        r = _make_valid_row(img, [], domain="neg_control", generator="chord_lyric_hard@1.0")
+        r["source_id"] = "neg_control_chord_lyric_hard"
+        rows.append(bim.canonicalize_row(r, "neg_control_chord_lyric_hard", bl, nfc_dir, clamp_dir, stats))
+    for cat, sub, pref in (("blank_staves", "blank_staves_printed", "bl"), ("hard_confounder", "notebook_grid", "cf")):
+        for i in range(15):
+            img = _make_img(tmp_path / f"{pref}_{i}{'_photo' if i % 2 == 0 else ''}.jpg")
+            r = _make_valid_row(img, [], domain="neg_control", generator="neg_controls_v3@3.0")
+            r["neg_category"] = cat
+            r["neg_subtype"] = sub
+            rows.append(bim.canonicalize_row(r, "neg_controls_v3", bl, nfc_dir, clamp_dir, stats))
+
+    final_rows, _ = bim.balance_and_assemble(
+        rows,
+        work_dir=tmp_path / "work_nc2",
+        target_nc_rate=0.034,
+        apply_photo_degrade=False,
+    )
+    nc_kept = [r for r in final_rows if r["domain"] == "neg_control"]
+    gfx_kept = [r for r in nc_kept if r.get("neg_subtype") == "chord_lyric_sheet"]
+    assert len(gfx_kept) == 8, f"Expected all 8 graphical chord_lyric_sheet rows preserved, got {len(gfx_kept)}"

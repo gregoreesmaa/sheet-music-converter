@@ -849,7 +849,12 @@ def canonicalize_row(
             nc_bucket = "blank_staves"
         elif "chord_lyric" in source_tag.lower() or "chord_lyric" in sid_l or neg_sub == "chord_lyric_sheet":
             nc_bucket = "chord_lyric"
-            nc_priority = "chord_lyric_hard" in source_tag.lower() or "chord_lyric_hard" in sid_l
+            # Learn23-06: Protect ALL graphical fretboard chord_lyric_sheet (90 rows) AND chord_lyric_hard!
+            nc_priority = (
+                neg_sub == "chord_lyric_sheet"
+                or "chord_lyric_hard" in source_tag.lower()
+                or "chord_lyric_hard" in sid_l
+            )
         else:
             nc_bucket = "confounders"
 
@@ -1085,10 +1090,14 @@ def balance_and_assemble(
         def _pick_5050(rows_in: List[Dict[str, Any]], quota: int) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
             if quota <= 0 or not rows_in:
                 return [], list(rows_in)
-            pri = [r for r in rows_in if r.get("_nc_priority")]
+            # Learn23-06: Within priority rows, put graphical `chord_lyric_sheet` FIRST so it is NEVER evicted!
+            pri_gfx = [r for r in rows_in if r.get("_nc_priority") and str(r.get("neg_subtype") or "").lower() == "chord_lyric_sheet"]
+            pri_other = [r for r in rows_in if r.get("_nc_priority") and str(r.get("neg_subtype") or "").lower() != "chord_lyric_sheet"]
             reg = [r for r in rows_in if not r.get("_nc_priority")]
-            rng.shuffle(pri)
+            rng.shuffle(pri_gfx)
+            rng.shuffle(pri_other)
             rng.shuffle(reg)
+            pri = pri_gfx + pri_other
             # Take priority rows first (0 eviction for program_notes_hard_200!)
             chosen = pri[:quota]
             rem_pri = pri[quota:]
