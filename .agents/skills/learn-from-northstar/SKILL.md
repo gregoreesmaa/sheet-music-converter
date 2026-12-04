@@ -23,6 +23,9 @@ description: >-
 3. **Visually eyeball actual PNGs and inspect raw `beKern` / MusicXML diffs (`read_file`).** Summary metrics hide catastrophic alignment bugs, silent `bekern2musicxml` drops, blank-page hallucinations, and archival scan failure modes.
 4. **Verify hypotheses with fast CPU ablations — never guess.** Run read-only CPU checks (`CUDA_VISIBLE_DEVICES=""`) to confirm whether a `CFR` spike comes from model decoding, XML serialization, or CER alignment.
 5. **Protect frozen evals & GPU.** Never modify frozen OMR-NorthStar ground-truth assets or manifests to flatter scores; verify `0` eval overlap on any training data; keep all 6 forensic scouts strictly read-only and CPU-only.
+6. **Sealed `NorthStar-Vault-60` blind governance (MANDATORY):** **NEVER** eyeball, inspect per-page outputs, or tune heuristics/hyperparams on `NorthStar-Vault-60` — it is strictly a promotion-only aggregate gate via `tmp-train/mvd/eval_vault60_blind.py` (`NS_vault`, `HWM_vault`, `CFR_HWM_vault`, `NC_pass_rate`, `ALS_vault`, `CDR_RWP_vault`). Any break-glass audit requires explicit `--break-glass-audit --break-glass-reason` and is logged append-only.
+7. **Ban eval-slug targeting & PIL-clone NC mirroring (MANDATORY):** Never curate training samples targeting specific NorthStar eval slugs/works or PIL-rendered synthetic clones of negative-control pages; improve general domain/era/substrate distributions instead.
+8. **Log `--raw-decode` heuristic debt (`Δ_heur`) on every promotion candidate:** Run both guarded and `--raw-decode` inference and report `Δ_heur = NS_guarded - NS_raw` on every promotion candidate so inference-time guards never silently mask model capability regressions.
 
 ---
 

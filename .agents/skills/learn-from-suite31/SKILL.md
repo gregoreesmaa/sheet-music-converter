@@ -25,6 +25,9 @@ description: >-
 3. **Verify hypotheses with 5-second CPU ablations — never guess.** Load the checkpoint on CPU (`CUDA_VISIBLE_DEVICES=""`) to measure exact `ink_recall`, border token theft, `max_keep_ratio` sweeps, and token-to-note waterfalls (`Tok F1 → PitchBag → Pitch+Dur → Strict Note F1`).
 4. **Keep the model learned, not heuristic.** Prefer fixing data, augmentation, router supervision, loss, and formal `bekern` FSA grammar over brittle inference-time pixel hacks.
 5. **Protect frozen evals & GPU.** Never touch `suite31_hw_manifest.json` or `gate20/test-8`; verify `0` eval overlap on any new training data; keep all forensic scouts strictly read-only and CPU-only.
+6. **Sealed `NorthStar-Vault-60` blind governance (MANDATORY):** **NEVER** eyeball, inspect per-page outputs, or tune heuristics/hyperparams on `NorthStar-Vault-60` — it is a promotion-only aggregate check (`eval_vault60_blind.py`). All per-page forensics stay strictly on `suite31_hw` and dev NorthStar packs (`v0.2`/`v0.3`).
+7. **Ban eval-slug targeting & PIL-clone NC mirroring (MANDATORY):** Never add training data targeting specific eval piece slugs/works or PIL-rendered clones of benchmark negative controls; fix general data distributions and real archival substrates instead.
+8. **Log `--raw-decode` heuristic debt on every promotion candidate:** Record `Δ_heur = NS_guarded - NS_raw` (alongside raw vs guarded `suite31_hw` Note F1) on every promotion candidate so inference heuristics never mask model regressions.
 
 ---
 

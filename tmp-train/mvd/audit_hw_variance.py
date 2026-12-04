@@ -551,6 +551,158 @@ def _compile_eval_blocklist_re(extra_tokens: Iterable[str] = ()) -> re.Pattern[s
 
 _DEFAULT_EVAL_BLOCKLIST_RE = _compile_eval_blocklist_re()
 
+DEFAULT_VAULT60_BLOCKLIST = Path(__file__).resolve().parent / "vault60_blocklist.json"
+
+
+def _hamming64_hex(a: str, b: str) -> int:
+    try:
+        return (int(a, 16) ^ int(b, 16)).bit_count()
+    except Exception:
+        return 64
+
+
+def load_vault60_blocklist(path: Optional[Path] = None) -> Dict[str, Any]:
+    """Load sealed NorthStar-Vault-60 blocklist (SHA-256 + pHash + IDs + composer+title)."""
+    p = path if path is not None else DEFAULT_VAULT60_BLOCKLIST
+    empty: Dict[str, Any] = {
+        "path": str(p),
+        "loaded": False,
+        "token_re": None,
+        "composer_titles": set(),
+        "sha256s": set(),
+        "phashes": [],
+    }
+    if not p or not p.is_file():
+        return empty
+    try:
+        data = json.loads(p.read_text(encoding="utf-8"))
+    except Exception:
+        return empty
+
+    norm_toks: Set[str] = set()
+    for field in ("page_ids", "work_ids", "manuscript_ids", "image_stems"):
+        for raw in data.get(field, []):
+            s = re.sub(r"[^a-z0-9]+", "-", str(raw or "").strip().lower()).strip("-")
+            if len(s) >= 4:
+                norm_toks.add(s)
+    composer_titles = {
+        re.sub(r"[^a-z0-9]+", "-", str(ct or "").strip().lower()).strip("-")
+        for ct in data.get("composer_titles", [])
+        if len(str(ct or "").strip()) >= 6
+    }
+    sha256s: Set[str] = set()
+    for field in ("image_sha256s", "source_sha256s", "gt_sha256s"):
+        for h in data.get(field, []):
+            hs = str(h or "").strip().lower()
+            if len(hs) == 64:
+                sha256s.add(hs)
+    phashes = [
+        str(h).strip().lower()
+        for h in data.get("image_phashes", [])
+        if len(str(h or "").strip()) == 16
+    ]
+    token_re = None
+    if norm_toks:
+        parts = [re.escape(t) for t in sorted(norm_toks, key=len, reverse=True)]
+        token_re = re.compile(r"-(?:" + "|".join(parts) + r")-")
+
+    return {
+        "path": str(p),
+        "loaded": True,
+        "token_re": token_re,
+        "composer_titles": composer_titles,
+        "sha256s": sha256s,
+        "phashes": phashes,
+    }
+
+
+_DEFAULT_VAULT60_BLOCKLIST = load_vault60_blocklist()
+
+
+def check_vault60_blocklist(
+    row: Dict[str, Any],
+    vault_bl: Optional[Dict[str, Any]] = None,
+    phash_max_hamming: int = 4,
+) -> Optional[str]:
+    """Return matched Vault-60 reason if row leaks any sealed NorthStar-Vault-60 work/image/hash."""
+    vbl = vault_bl if vault_bl is not None else _DEFAULT_VAULT60_BLOCKLIST
+    if not vbl or not vbl.get("loaded"):
+        return None
+
+    # 1. Exact SHA-256 checks
+    sha_set: Set[str] = vbl.get("sha256s", set())
+    if sha_set:
+        cand_shas = [
+            row.get("sha256"),
+            row.get("image_sha256"),
+            row.get("source_sha256"),
+        ]
+        xref = row.get("xml_ref")
+        if isinstance(xref, dict):
+            cand_shas.append(xref.get("sha256"))
+        for s in cand_shas:
+            hs = str(s or "").strip().lower()
+            if len(hs) == 64 and hs in sha_set:
+                return f"vault60_sha256:{hs[:12]}"
+
+    # 2. Perceptual hash (64-bit dHash/pHash) check
+    v_phashes: List[str] = vbl.get("phashes", [])
+    if v_phashes:
+        for pk in ("phash", "dhash", "image_phash"):
+            pv = str(row.get(pk) or "").strip().lower()
+            if len(pv) == 16:
+                for vh in v_phashes:
+                    if _hamming64_hex(pv, vh) <= phash_max_hamming:
+                        return f"vault60_phash:{vh}"
+
+    # 3. Normalized composer+title check
+    ct_set: Set[str] = vbl.get("composer_titles", set())
+    if ct_set:
+        c = re.sub(r"[^a-z0-9]+", "-", str(row.get("composer") or "").strip().lower()).strip("-")
+        t = re.sub(r"[^a-z0-9]+", "-", str(row.get("title") or "").strip().lower()).strip("-")
+        ct_key = f"{c}--{t}" if (c and t) else (t or c)
+        ct_norm = re.sub(r"[^a-z0-9]+", "-", ct_key).strip("-")
+        if len(ct_norm) >= 6 and ct_norm in ct_set:
+            return f"vault60_composer_title:{ct_norm[:40]}"
+
+    # 4. ID / path / stem token regex
+    token_re: Optional[re.Pattern[str]] = vbl.get("token_re")
+    if token_re is not None:
+        fields = [
+            row.get(k)
+            for k in (
+                "image",
+                "image_path",
+                "source_image",
+                "source_image_orig",
+                "orig_image_path",
+                "source_id",
+                "work_id",
+                "manuscript_id",
+                "rism_id",
+                "archive_work_id",
+                "slug",
+                "page_id",
+                "matched_digital_score_path",
+                "work_source_path",
+                "source_score",
+            )
+        ]
+        strips = row.get("constituent_strips")
+        if isinstance(strips, list):
+            for st in strips:
+                if isinstance(st, dict):
+                    fields.append(st.get("source_page"))
+                    fields.append(st.get("strip_id"))
+        blob = " ".join(str(f) for f in fields if f)
+        if blob:
+            norm = "-" + re.sub(r"[^a-z0-9]+", "-", blob.lower()).strip("-") + "-"
+            m = token_re.search(norm)
+            if m:
+                return f"vault60_id:{m.group(0).strip('-')}"
+
+    return None
+
 
 def load_eval_blocklist_tokens(
     suite31_path: Optional[Path] = None,
@@ -1701,12 +1853,14 @@ def audit_rows(
     pixel_sample_n: int = 200,
     canon_sample_n: int = 500,
     eval_blocklist_re: Optional[re.Pattern[str]] = None,
+    vault60_blocklist: Optional[Dict[str, Any]] = None,
     variance_stats: Optional[Dict[str, float]] = None,
 ) -> Dict[str, Any]:
     """Audit an iterable of manifest row dicts against VARIANCE.md v3 (Axes 1-6)."""
     row_list = list(rows)
     total = len(row_list)
     bl_re = eval_blocklist_re or _DEFAULT_EVAL_BLOCKLIST_RE
+    v60_bl = vault60_blocklist if vault60_blocklist is not None else _DEFAULT_VAULT60_BLOCKLIST
     bekern_cache: Dict[str, Optional[str]] = {}
 
     composer_counts: Counter = Counter()
@@ -1861,8 +2015,13 @@ def audit_rows(
                 if len(legal_chain_samples) < 10:
                     legal_chain_samples.append(f"row {idx}:{','.join(lc_errs[:4])}")
 
-        # Axis 6: EvalBlocklist leakage
-        if domain != "neg_control":
+        # Axis 6: EvalBlocklist leakage (including sealed NorthStar-Vault-60 for ALL domains incl. neg_control)
+        vault_hit = check_vault60_blocklist(row, v60_bl)
+        if vault_hit:
+            eval_leak_count += 1
+            if len(eval_leak_samples) < 10:
+                eval_leak_samples.append(f"row {idx}:{vault_hit}")
+        elif domain != "neg_control":
             eval_hit = check_eval_blocklist(row, bl_re)
             if eval_hit:
                 eval_leak_count += 1
@@ -2880,6 +3039,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     ap.add_argument("--suite31-manifest", type=str, default="", help="Optional suite31_hw_manifest.json path for EvalBlocklist.")
     ap.add_argument("--northstar-manifest", type=str, default="", help="Optional NorthStar manifest JSON path for EvalBlocklist.")
     ap.add_argument("--gate20-manifest", type=str, default="", help="Optional gate20 exclusion JSON path for EvalBlocklist.")
+    ap.add_argument("--vault60-blocklist", type=str, default="", help="Optional NorthStar-Vault-60 blocklist JSON path (defaults to tmp-train/mvd/vault60_blocklist.json).")
     args = ap.parse_args(argv)
 
     extra_eval_tokens = load_eval_blocklist_tokens(
@@ -2888,6 +3048,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         gate20_path=Path(args.gate20_manifest) if args.gate20_manifest else None,
     )
     bl_re = _compile_eval_blocklist_re(extra_eval_tokens) if extra_eval_tokens else _DEFAULT_EVAL_BLOCKLIST_RE
+    v60_bl = load_vault60_blocklist(Path(args.vault60_blocklist)) if args.vault60_blocklist else _DEFAULT_VAULT60_BLOCKLIST
 
     var_stats: Optional[Dict[str, float]] = None
     if args.variance_stats:
@@ -2910,6 +3071,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         pixel_sample_n=args.pixel_sample_n,
         canon_sample_n=args.canon_sample_n,
         eval_blocklist_re=bl_re,
+        vault60_blocklist=v60_bl,
         variance_stats=var_stats,
     )
 
