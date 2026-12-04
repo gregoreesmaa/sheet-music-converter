@@ -5528,6 +5528,8 @@ class UniFullPageDataset(Dataset):
         neg_control_aug_prob: float = 0.50,
         aug_curriculum_ramp: bool = False,
         require_bekern_full_gt: bool = False,
+        real_substrate_dir: Optional[Union[str, Path]] = None,
+        real_substrate_prob: float = 0.0,
     ) -> None:
         self.require_bekern_full_gt = bool(require_bekern_full_gt)
         self.dropped_non_bekern_full_counts: Dict[str, int] = {}
@@ -5571,6 +5573,15 @@ class UniFullPageDataset(Dataset):
             else None
         )
         self.neg_control_aug_prob = float(max(0.0, min(1.0, neg_control_aug_prob)))
+        self.real_substrate_prob = float(max(0.0, min(1.0, real_substrate_prob)))
+        self._real_substrate_paths: List[Path] = []
+        if self.real_substrate_prob > 0.0 and real_substrate_dir:
+            sdir = Path(real_substrate_dir)
+            if sdir.is_dir():
+                self._real_substrate_paths = sorted(
+                    p for p in sdir.iterdir()
+                    if p.is_file() and p.suffix.lower() in (".jpg", ".jpeg", ".png", ".webp")
+                )
         self._batch_target_dim: Optional[int] = None
         self._seq_cache: Dict[int, np.ndarray] = {}
         self._bf_extra_cache: Dict[int, Tuple[int, np.ndarray, np.ndarray]] = {}
@@ -5635,6 +5646,24 @@ class UniFullPageDataset(Dataset):
         )
 
         arr = _load_and_resize_fullpage_array(img_path, target_dim)
+        # EXP-U02: opt-in online real-archival Beer-Lambert substrate transplanting on clean synth_hw
+        if (
+            self.real_substrate_prob > 0.0
+            and self._real_substrate_paths
+            and domain in ("hw_sim", "synth_hw", "synth_hw_3plus", "synth_hw_1_2", "hw")
+            and not _is_pre_degraded_path(img_path)
+            and random.random() < self.real_substrate_prob
+        ):
+            try:
+                from build_real_substrate_bank import blend_ink_on_real_substrate  # type: ignore
+
+                sub_path = self._real_substrate_paths[random.randrange(len(self._real_substrate_paths))]
+                with Image.open(sub_path) as sub_im:
+                    sub_rgb = np.asarray(sub_im.convert("RGB"), dtype=np.uint8)
+                blended, _ = blend_ink_on_real_substrate(arr, sub_rgb)
+                arr = blended
+            except Exception:
+                pass
         if self.aug_curriculum_ramp and self._aug_step_frac_shared is not None:
             cur_st = compute_aug_curriculum_state(
                 float(self._aug_step_frac_shared[0].item()),

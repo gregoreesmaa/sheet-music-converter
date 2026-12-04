@@ -5306,6 +5306,19 @@ class UniOMRv2Net(nn.Module):
                     ):
                         del out_bytes[-loop_p:]
                     break
+            # Learn23-4k6k-05: UTF-8 syllable/token repetition breaker (1-tok x 3 or 2-tok x 3)
+            # Eliminates runaway lyric loops (e.g. 'Son' 'nen' x 3) while keeping max_len=640 intact.
+            if nxt == 32 or body_len >= 12:
+                body_str = bytes(b for b in out_bytes[1:] if 0 <= b < 256).decode("utf-8", errors="ignore")
+                words = body_str.split()
+                trimmed_words: Optional[List[str]] = None
+                if len(words) >= 3 and words[-1] == words[-2] == words[-3]:
+                    trimmed_words = words[:-2]
+                elif len(words) >= 6 and words[-2:] == words[-4:-2] == words[-6:-4]:
+                    trimmed_words = words[:-4]
+                if trimmed_words is not None:
+                    out_bytes = [bekern_full.TEXT_BOS_ID] + list(" ".join(trimmed_words).encode("utf-8"))
+                    break
             cur = torch.tensor([[nxt]], dtype=torch.long, device=device)
         if out_bytes[-1] != bekern_full.TEXT_EOS_ID:
             out_bytes.append(bekern_full.TEXT_EOS_ID)

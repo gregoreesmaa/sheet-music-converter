@@ -3845,6 +3845,18 @@ STRATIFIED_FULLPAGE_WEIGHTS_V9_ITER23: Dict[str, float] = {
     "neg_control": 0.060,
 }
 
+# Iter 24 (Learn23-4k6k-06 + 02): 8-bucket staff/orchestral/printed-tail mix (sum == 1.000, zero dead buckets on Colab).
+STRATIFIED_FULLPAGE_WEIGHTS_V10_ITER24: Dict[str, float] = {
+    "real_hw_archival": 0.045,
+    "real_hw_pseudo": 0.065,
+    "synth_hw_3plus": 0.290,
+    "synth_hw_1_2": 0.180,
+    "orchestral_8plus": 0.080,
+    "printed_tails": 0.030,
+    "legacy_printed": 0.240,
+    "neg_control": 0.070,
+}
+
 _STITCHED_HW_MARKERS: Tuple[str, ...] = (
     "1s2s",
     "stitched",
@@ -3929,8 +3941,9 @@ def classify_fullpage_bucket_v2(
     fold_printed_to_legacy: bool = False,
     fold_stitched_to_archival: bool = False,
     beks: Any = None,
+    split_iter24_buckets: bool = False,
 ) -> str:
-    """Classify a full-page sample, optionally splitting archival/stitched/pseudo HW, synth_hw staff tiers & neg_control."""
+    """Classify a full-page sample, optionally splitting archival/stitched/pseudo HW, synth_hw staff tiers, orchestral/printed_tails & neg_control."""
     dom = str(domain or "").strip().lower()
     p_str = str(img_path).replace("\\", "/").lower()
     if support_v3_buckets:
@@ -3938,12 +3951,26 @@ def classify_fullpage_bucket_v2(
             return "neg_control"
         if _is_pseudo_hw_row(img_path, domain):
             return "real_hw_pseudo"
+    base = classify_fullpage_bucket(img_path, domain)
+    if split_iter24_buckets and base != "real_hw":
+        if (
+            dom == "orchestral_8plus"
+            or "iter24_orchestral_boost" in p_str
+            or "orchestral_8plus" in p_str
+            or _bekern_header_staff_count(beks) >= 8
+        ):
+            return "orchestral_8plus"
+        if (
+            dom == "printed_tails"
+            or "iter24_printed_tails" in p_str
+            or "printed_tails" in p_str
+        ):
+            return "printed_tails"
     if split_synth_hw_staves:
         if dom == "synth_hw_3plus" or "synth_hw_3plus" in p_str:
             return "synth_hw_3plus"
         if dom == "synth_hw_1_2" or "synth_hw_1_2" in p_str:
             return "synth_hw_1_2"
-    base = classify_fullpage_bucket(img_path, domain)
     if split_archival_hw and base == "real_hw":
         if not fold_stitched_to_archival and any(tok in p_str or tok in dom for tok in _STITCHED_HW_MARKERS):
             return "real_hw_stitched"
@@ -3958,7 +3985,7 @@ def classify_fullpage_bucket_v2(
 
 
 class ArchivalStratifiedFullPageSampler(StratifiedFullPageSampler):
-    """Stratified full-page sampler supporting v2 (6-bucket), v3 (8-bucket), and v9_iter23 (6-bucket staff-tiered)."""
+    """Stratified full-page sampler supporting v2 (6-bucket), v3 (8-bucket), v9_iter23 (6-bucket), and v10_iter24 (8-bucket)."""
 
     def __init__(
         self,
@@ -3974,6 +4001,8 @@ class ArchivalStratifiedFullPageSampler(StratifiedFullPageSampler):
         preset_norm = str(preset or "v2").strip().lower()
         if weights is not None:
             raw_weights = dict(weights)
+        elif preset_norm == "v10_iter24":
+            raw_weights = dict(STRATIFIED_FULLPAGE_WEIGHTS_V10_ITER24)
         elif preset_norm == "v9_iter23":
             raw_weights = dict(STRATIFIED_FULLPAGE_WEIGHTS_V9_ITER23)
         elif preset_norm == "v8_iter20_pure":
@@ -3995,15 +4024,20 @@ class ArchivalStratifiedFullPageSampler(StratifiedFullPageSampler):
         support_v3 = (
             preset_norm in (
                 "v3", "v4_hw70", "v5_iter16_24k", "v5_iter16b_24k",
-                "v6_hw85", "v7_hw85_full", "v8_iter20_pure", "v9_iter23",
+                "v6_hw85", "v7_hw85_full", "v8_iter20_pure", "v9_iter23", "v10_iter24",
             )
             or "real_hw_pseudo" in raw_weights
             or "neg_control" in raw_weights
         )
         split_synth_staves = (
-            preset_norm == "v9_iter23"
+            preset_norm in ("v9_iter23", "v10_iter24")
             or "synth_hw_3plus" in raw_weights
             or "synth_hw_1_2" in raw_weights
+        )
+        split_iter24 = (
+            preset_norm == "v10_iter24"
+            or "orchestral_8plus" in raw_weights
+            or "printed_tails" in raw_weights
         )
         fold_printed = split_synth_staves and (
             "multi_renderer_printed" not in raw_weights and "rare_printed" not in raw_weights
@@ -4024,6 +4058,7 @@ class ArchivalStratifiedFullPageSampler(StratifiedFullPageSampler):
                 fold_printed_to_legacy=fold_printed,
                 fold_stitched_to_archival=fold_stitched,
                 beks=beks,
+                split_iter24_buckets=split_iter24,
             )
             self.buckets.setdefault(bname, []).append(idx)
         active = {
@@ -4663,7 +4698,7 @@ def _build_datasets_and_iters(
             if strat_preset is None:
                 strat_preset = "v2" if bool(getattr(args, "split_archival_hw", False)) else "v1"
             strat_preset = str(strat_preset).strip().lower()
-            if strat_preset in ("v2", "v3", "v4_hw70", "v5_iter16_24k", "v5_iter16b_24k", "v6_hw85", "v7_hw85_full", "v8_iter20_pure", "v9_iter23"):
+            if strat_preset in ("v2", "v3", "v4_hw70", "v5_iter16_24k", "v5_iter16b_24k", "v6_hw85", "v7_hw85_full", "v8_iter20_pure", "v9_iter23", "v10_iter24"):
                 fp_strat_sampler: Optional[StratifiedFullPageSampler] = ArchivalStratifiedFullPageSampler(
                     fp_tr, preset=strat_preset, max_image_repeats=max_image_repeats
                 )
@@ -4734,6 +4769,8 @@ def _build_datasets_and_iters(
             aug_curriculum_ramp=aug_curriculum_ramp,
             # fp_pairs was already strictly filtered above; skip duplicate 16.8k disk re-scan
             require_bekern_full_gt=False,
+            real_substrate_dir=str(getattr(args, "real_substrate_dir", "") or "") or None,
+            real_substrate_prob=float(getattr(args, "real_substrate_prob", 0.0) or 0.0),
         )
         if aug_curriculum_ramp:
             init_aug_st = fp_train_ds.set_aug_curriculum_step(float(init_step_frac))
@@ -6778,9 +6815,21 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--stratified-fullpage", action="store_true", default=True)
     p.add_argument(
         "--stratified-preset",
-        choices=["v1", "v2", "v3", "v4_hw70", "v5_iter16_24k", "v5_iter16b_24k", "v6_hw85", "v7_hw85_full", "v8_iter20_pure", "v9_iter23"],
+        choices=["v1", "v2", "v3", "v4_hw70", "v5_iter16_24k", "v5_iter16b_24k", "v6_hw85", "v7_hw85_full", "v8_iter20_pure", "v9_iter23", "v10_iter24"],
         default=None,
-        help="Stratified full-page weight preset: v1 (5-bucket), v2 (6-bucket archival), v3 (8-bucket w/ real_hw_pseudo & neg_control), v4_hw70 (30/70 HW-heavy promoted in i15-09), v5_iter16_24k (60/39.5/0.5 HW/Printed/Neg), v5_iter16b_24k (65/34.5/0.5 HW/Printed/Neg for Iter 16b), v6_hw85 (85/14.5/0.5 HW-dominant for Iter 18), v7_hw85_full (83.5/14.5/2.0 HW/Printed/Neg w/ 6% real_hw_pseudo & 2% neg_control for Iter 19 bekern-full), v8_iter20_pure (100% pure bekern-full tar shards), v9_iter23 (6-bucket staff-tiered Iter 23 mix: 4.5% archival, 10.5% pseudo, 37% synth_hw_3plus, 16% synth_hw_1_2, 26% legacy_printed, 6% neg_control)",
+        help="Stratified full-page weight preset: v1..v9_iter23, v10_iter24 (8-bucket Iter 24 mix: 4.5% archival, 6.5% pseudo, 29% synth_hw_3plus, 18% synth_hw_1_2, 8% orchestral_8plus, 3% printed_tails, 24% legacy_printed, 7% neg_control)",
+    )
+    p.add_argument(
+        "--real-substrate-dir",
+        type=str,
+        default="",
+        help="EXP-U02: optional directory of real-archival blank substrate JPEGs for online Beer-Lambert transplanting on clean hw_sim",
+    )
+    p.add_argument(
+        "--real-substrate-prob",
+        type=float,
+        default=0.0,
+        help="EXP-U02: probability of online Beer-Lambert real-substrate transplanting on clean hw_sim rows (default 0.0 = disabled)",
     )
     p.add_argument(
         "--split-archival-hw",

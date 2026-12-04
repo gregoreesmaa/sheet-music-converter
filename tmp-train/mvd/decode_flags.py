@@ -247,11 +247,16 @@ class DecodeGuardState:
         return self.emitted_systems >= (int(round(self.expected_sys_count)) + 1)
 
     def should_break_consec_rest_bar_loop(self) -> bool:
-        """Learn23-02/04: break consecutive pure-rest measure runs (`>= max_consec_rest_bars`) at barlines."""
+        """Learn23-02/04 + Learn23-4k6k-03: break consecutive whole-measure pure-rest runs (`>= max_consec_rest_bars`) at barlines.
+
+        Counts ONLY barline-level `consecutive_pure_rest_bars` (where the ENTIRE measure across
+        all staves has zero pitched notes), never per-staff `REST_BAR` tokens, so 8+ staff
+        orchestral scores with 8 resting staves in Measure 1 never false-trigger at bar 1.
+        """
         max_consec = int(self.cfg.max_consec_rest_bars)
         if max_consec <= 0 or not self.last_tok_is_barline:
             return False
-        return max(self.consecutive_rest_bars, self.consecutive_pure_rest_bars) >= max_consec
+        return self.consecutive_pure_rest_bars >= max_consec
 
     def effective_max_staves_per_measure(self) -> Optional[int]:
         if self.cfg.max_staves_per_measure is None or int(self.cfg.max_staves_per_measure) <= 0:
