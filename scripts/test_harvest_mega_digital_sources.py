@@ -22,6 +22,10 @@ def test_eval_blocklist_and_quarantine():
     assert bl.is_blocked("Mazurka Op. 6 No. 2", "Frederic Chopin", "chopin.mxl")
     assert bl.is_blocked("Some Song", "Composer", "D:/tmp/cvc-muscima/foo.xml")
     assert bl.is_blocked("Some Song", "Composer", "https://gallica.bnf.fr/ark:/123")
+    # LegalAudit-02 EU life+70 poet exclusions
+    assert bl.is_blocked("Song", "Composer", "openscore-lieder/lc6245973.mxl")
+    assert bl.is_blocked("Song", "Composer", "openscore-lieder/lc6198815.mxl")
+    assert bl.is_blocked("Song", "Composer", "openscore-lieder/lc6990723.mxl")
     assert not bl.is_blocked("Nocturne Op. 9 No. 2", "Frederic Chopin", "chopin_op9_2.mxl")
 
 

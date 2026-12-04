@@ -470,11 +470,15 @@ ALLOWED_LICENSES = frozenset({
     "MIT", "Apache-2.0", "BSD-3-Clause", "BSD-2-Clause",
 })
 
-# Quarantined / blocked substrings
+# Quarantined / blocked substrings (incl. LegalAudit-02 OpenScore Lieder EU life+70 poets)
 QUARANTINE_SUBSTRINGS = (
     "cvc-muscima", "corpus10x-nc", "debussy-omr", "gallica", "bnf.fr",
     "openewld", "doremi", "rism-pdm-hw-intl", "cc-by-nc", "by-nc", "noncommercial",
     "non-commercial", "all rights reserved",
+    # LegalAudit-02 EU life+70 poet/lyricist exclusions (death > 1950):
+    "lc6245973", "erich jansen",
+    "lc6198815", "bruce blunt",
+    "lc6990723", "jean cocteau",
 )
 
 # Copyrighted modern franchises / living or post-1950 commercial composers that
