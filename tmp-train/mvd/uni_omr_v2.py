@@ -554,6 +554,14 @@ class UniOMRv2Config:
     vprofile_hidden: int = 128
     eos_gate_hidden: int = 256
 
+    # EXP-Z0 Arm C (Option C2): opt-in SigLIP2-SO400M-NaFlex dynamic-aspect ViT encoder
+    # (zero InkTokenRouter, zero custom conv stem; default "aniso_hybrid" = 100% legacy parity)
+    vision_backbone: str = "aniso_hybrid"
+    siglip2_model_id: str = "google/siglip2-so400m-patch16-naflex"
+    siglip2_max_patches: int = 1536
+    siglip2_pretrained: bool = True
+    siglip2_vision_config: Optional[Dict[str, Any]] = None
+
     # Model iteration number: bump on EVERY model change. Stamped into every
     # checkpoint; --resume refuses cross-iteration continuation (warm-start
     # across iterations via --init-from instead). Legacy presets leave 0.
@@ -618,6 +626,13 @@ class UniOMRv2Config:
                     f"music_vocab_end ({_mve}) must be in [1, vocab_size={self.vocab_size}]"
                 )
             self.music_vocab_end = _mve
+        self.vision_backbone = str(self.vision_backbone).strip().lower()
+        if self.vision_backbone not in ("aniso_hybrid", "siglip2_naflex"):
+            raise ValueError(
+                f"vision_backbone ({self.vision_backbone!r}) must be 'aniso_hybrid' or 'siglip2_naflex'"
+            )
+        if int(self.siglip2_max_patches) < 1:
+            raise ValueError(f"siglip2_max_patches ({self.siglip2_max_patches}) must be >= 1")
         self.mode_gate_conf_thresh = float(max(0.0, min(1.0, self.mode_gate_conf_thresh)))
         self.aniso_patch_merger = bool(self.aniso_patch_merger)
 
@@ -4196,20 +4211,38 @@ class UniOMRv2Net(nn.Module):
         d_ff = int(round(c.d_model * dec_ffn_mult))
         head_dim = c.d_model // c.n_heads
 
-        # 1. Anisotropic ConvNeXt/InceptionNeXt backbone with P2 (/4) FPN lateral skip
-        self.backbone = AnisotropicMusicBackbone(
-            d_model=c.d_model,
-            channels=c.backbone_channels,
-            blocks=c.backbone_blocks,
-            expand_ratio=c.backbone_expand,
-            mixstyle_prob=c.mixstyle_prob,
-            enable_staff_rectifier=bool(c.enable_staff_rectifier),
-            rectifier_hidden=int(c.rectifier_hidden),
-            rectifier_max_disp=float(c.rectifier_max_disp),
-        )
+        if c.vision_backbone == "siglip2_naflex":
+            # EXP-Z0 Arm C (Option C2): SigLIP2-NaFlex dynamic-aspect ViT (zero InkTokenRouter, zero conv stem)
+            from siglip2_naflex_omr import Siglip2NaFlexOmrEncoder
 
-        # 2. DeepSeek-OCR / Qwen2.5-VL Hybrid Encoder (Axial -> 2x2 Merger + Router -> Global 2D-RoPE)
-        self.encoder = HybridAxialMergerEncoder(c)
+            self.backbone: Optional[AnisotropicMusicBackbone] = None
+            self.encoder: nn.Module = Siglip2NaFlexOmrEncoder(
+                d_model=c.d_model,
+                model_id=c.siglip2_model_id,
+                max_num_patches=int(c.siglip2_max_patches),
+                pretrained=bool(c.siglip2_pretrained),
+                vision_config=c.siglip2_vision_config,
+                grad_checkpoint=bool(c.grad_checkpoint),
+            )
+            # Cache resolved Siglip2VisionConfig into cfg and flip pretrained=False so saved
+            # checkpoints reload 100% offline with zero Hugging Face Hub calls.
+            c.siglip2_vision_config = self.encoder.vision_config_dict()
+            c.siglip2_pretrained = False
+        else:
+            # 1. Anisotropic ConvNeXt/InceptionNeXt backbone with P2 (/4) FPN lateral skip
+            self.backbone = AnisotropicMusicBackbone(
+                d_model=c.d_model,
+                channels=c.backbone_channels,
+                blocks=c.backbone_blocks,
+                expand_ratio=c.backbone_expand,
+                mixstyle_prob=c.mixstyle_prob,
+                enable_staff_rectifier=bool(c.enable_staff_rectifier),
+                rectifier_hidden=int(c.rectifier_hidden),
+                rectifier_max_disp=float(c.rectifier_max_disp),
+            )
+
+            # 2. DeepSeek-OCR / Qwen2.5-VL Hybrid Encoder (Axial -> 2x2 Merger + Router -> Global 2D-RoPE)
+            self.encoder = HybridAxialMergerEncoder(c)
 
         # 2b. Optional shared 2D Fourier CoordMLP for CoordKey-CA (None by default)
         self.coord_mlp: Optional[FourierCoordMLP] = (
@@ -4226,20 +4259,24 @@ class UniOMRv2Net(nn.Module):
         self.sys_y_head: Optional[SysYHead] = SysYHead(c.d_model) if c.use_sys_y_aux else None
         self.sys_count_head: Optional[SysCountHead] = SysCountHead(c.d_model) if c.use_sys_count_aux else None
         self.staff_seg_head: Optional[StaffSegHead] = (
-            StaffSegHead(self.backbone.p2_ch, self.backbone.p3_ch) if c.use_staff_seg_aux else None
+            StaffSegHead(self.backbone.p2_ch, self.backbone.p3_ch)
+            if (self.backbone is not None and c.use_staff_seg_aux)
+            else None
         )
         self.stroke_hog_head: Optional[StrokeHogHead] = (
-            StrokeHogHead(self.backbone.p2_ch, n_bins=8) if c.use_stroke_hog_head else None
+            StrokeHogHead(self.backbone.p2_ch, n_bins=8)
+            if (self.backbone is not None and c.use_stroke_hog_head)
+            else None
         )
         # Wave-A EXP-A12: opt-in Vertical-Profile StructureVerifyHead + zero-init EosProgressGate
         self.vprofile_struct_head: Optional[StructureVerifyHead] = (
             StructureVerifyHead(self.backbone.p3_ch, hidden_ch=int(c.vprofile_hidden))
-            if c.enable_vprofile_struct_head
+            if (self.backbone is not None and c.enable_vprofile_struct_head)
             else None
         )
         self.eos_progress_gate: Optional[EosProgressGate] = (
             EosProgressGate(c.d_model, hidden_dim=int(c.eos_gate_hidden))
-            if c.enable_vprofile_struct_head
+            if (self.backbone is not None and c.enable_vprofile_struct_head)
             else None
         )
 
@@ -4396,6 +4433,32 @@ class UniOMRv2Net(nn.Module):
     ) -> Tuple[Tuple[torch.Tensor, torch.Tensor, torch.Tensor], Dict[str, Optional[torch.Tensor]], Dict[str, Any]]:
         """Encode arbitrary-resolution ``(B, 3, H, W)`` images into DeepStack ``mem_levels``."""
         want_aux = self.training if return_aux is None else bool(return_aux)
+        if self.backbone is None:
+            # SigLIP2-NaFlex path: direct full-grid dynamic-aspect ViT encoding (zero InkTokenRouter)
+            mem_levels, router_info = self.encoder(
+                images, keep_ratio_override=keep_ratio_override
+            )
+            mem_final = mem_levels[-1]
+            if self.coord_mlp is not None:
+                coord_feat = self.coord_mlp(
+                    router_info["kept_idx"],
+                    grid_hw=router_info["grid_hw"],
+                    n_bg_summary=int(router_info["n_bg_summary"]),
+                    dtype=mem_final.dtype,
+                    is_full_grid=bool(router_info.get("is_full_grid", True)),
+                    kept_idx_ext=router_info.get("kept_idx_ext"),
+                )
+                router_info["coord_feat"] = coord_feat
+            aux_enc: Dict[str, Optional[torch.Tensor]] = {
+                "sys_count_pred": self.sys_count_head(mem_final) if (want_aux and self.sys_count_head is not None) else None,
+                "staff_seg_logits": None,
+                "stroke_hog_pred": None,
+                "rect_dy": None,
+                "vprofile_sys_pred": None,
+                "vprofile_staves_pred": None,
+            }
+            return mem_levels, aux_enc, router_info
+
         need_vprofile = self.vprofile_struct_head is not None
         need_pyramid = need_vprofile or (
             want_aux and ((self.staff_seg_head is not None) or (self.stroke_hog_head is not None))

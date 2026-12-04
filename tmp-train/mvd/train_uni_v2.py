@@ -279,6 +279,20 @@ def _build_cfg_from_args(
     if bool(getattr(args, "enable_vprofile_struct_head", False)):
         cfg_overrides["enable_vprofile_struct_head"] = True
         cfg_overrides["vprofile_struct_loss_weight"] = float(getattr(args, "vprofile_struct_loss_weight", 0.20))
+    vision_backbone = str(getattr(args, "vision_backbone", "aniso_hybrid") or "aniso_hybrid").strip().lower()
+    if vision_backbone != "aniso_hybrid":
+        cfg_overrides["vision_backbone"] = vision_backbone
+        cfg_overrides["siglip2_model_id"] = str(
+            getattr(args, "siglip2_model_id", "google/siglip2-so400m-patch16-naflex")
+        )
+        cfg_overrides["siglip2_max_patches"] = int(getattr(args, "siglip2_max_patches", 1536))
+        cfg_overrides["siglip2_pretrained"] = bool(getattr(args, "siglip2_pretrained", True))
+        # When resuming from a saved SigLIP2 checkpoint, reload offline from its cached vision_config
+        if isinstance(resume_ckpt, Mapping):
+            _rcfg = resume_ckpt.get("cfg") or resume_ckpt.get("config")
+            if isinstance(_rcfg, Mapping) and _rcfg.get("siglip2_vision_config") is not None:
+                cfg_overrides["siglip2_vision_config"] = dict(_rcfg["siglip2_vision_config"])
+                cfg_overrides["siglip2_pretrained"] = False
     resume_vsz = _infer_ckpt_vocab_size(
         resume_ckpt if resume_ckpt is not None else getattr(args, "resume", None)
     )
@@ -542,7 +556,26 @@ def load_v2_checkpoint(
     if shape_skipped:
         print(f"  [UniOMRv2 {tag}] shape_skipped: {shape_skipped[:6]}", flush=True)
 
-    return {
+    siglip2_summary: Optional[Dict[str, Any]] = None
+    if getattr(model.cfg, "vision_backbone", "aniso_hybrid") == "siglip2_naflex":
+        from siglip2_naflex_omr import summarize_siglip2_warm_start
+
+        siglip2_summary = summarize_siglip2_warm_start(
+            model_keys=list(model_sd.keys()),
+            loaded_keys=list(filtered_sd.keys()),
+            missing_keys=list(inc.missing_keys),
+            unexpected_keys=list(inc.unexpected_keys),
+        )
+        print(
+            f"  [UniOMRv2 {tag} siglip2_naflex] decoder_loaded={siglip2_summary['decoder_loaded_count']} | "
+            f"siglip2_preserved={siglip2_summary['siglip2_preserved_count']} | "
+            f"fresh_proj={siglip2_summary['fresh_proj_keys']} | "
+            f"skipped_legacy_enc={siglip2_summary['skipped_legacy_encoder_count']} | "
+            f"other_missing={siglip2_summary['other_missing_keys']}",
+            flush=True,
+        )
+
+    out_meta: Dict[str, Any] = {
         "loaded_count": len(filtered_sd),
         "vocab_expanded": vocab_expanded,
         "patch_merger_projected": patch_merger_projected,
@@ -551,6 +584,9 @@ def load_v2_checkpoint(
         "shape_skipped": shape_skipped,
         "src_iteration": _ckpt_iteration(ck),
     }
+    if siglip2_summary is not None:
+        out_meta["siglip2_warm_start"] = siglip2_summary
+    return out_meta
 
 
 def _is_v2_teacher_checkpoint(raw_cfg: Any, sd: Dict[str, torch.Tensor]) -> bool:
@@ -5137,11 +5173,14 @@ def _maybe_compile_v2_model(
                 int(torch._dynamo.config.accumulated_recompile_limit), 512
             )
     compiled = 0
-    model.backbone.compile(dynamic=True, mode=str(mode))
-    compiled += 1
+    if model.backbone is not None:
+        model.backbone.compile(dynamic=True, mode=str(mode))
+        compiled += 1
     targets: List[nn.Module] = []
-    targets.extend(list(model.encoder.axial_layers))
-    targets.extend(list(model.encoder.global_layers))
+    if getattr(model.encoder, "axial_layers", None) is not None:
+        targets.extend(list(model.encoder.axial_layers))
+    if getattr(model.encoder, "global_layers", None) is not None:
+        targets.extend(list(model.encoder.global_layers))
     targets.extend(list(model.dec_layers))
     if getattr(model.encoder, "patch_merger", None) is not None:
         targets.append(model.encoder.patch_merger)
@@ -5360,7 +5399,8 @@ def run_train_v2(args: argparse.Namespace) -> Dict[str, Any]:
             flush=True,
         )
     if args.channels_last:
-        model.backbone.to(memory_format=torch.channels_last)
+        if model.backbone is not None:
+            model.backbone.to(memory_format=torch.channels_last)
         if device.type == "cuda":
             if getattr(model, "staff_seg_head", None) is not None:
                 model.staff_seg_head.to(memory_format=torch.channels_last)
@@ -6667,6 +6707,31 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="True resume from uni_omr_v2_latest.pt (restores model, EMA, optimizer states, global step, best SER, and RNG)",
     )
     p.add_argument("--init-encoder-from", type=str, default=None, help="Load I-JEPA v2 encoder weights (strict=False)")
+    p.add_argument(
+        "--vision-backbone",
+        choices=["aniso_hybrid", "siglip2_naflex"],
+        default="aniso_hybrid",
+        help="Vision encoder backbone: 'aniso_hybrid' (default UniOMR v2) or 'siglip2_naflex' (EXP-Z0 Option C2 SigLIP2-SO400M-NaFlex ViT, zero InkTokenRouter)",
+    )
+    p.add_argument(
+        "--siglip2-model-id",
+        type=str,
+        default="google/siglip2-so400m-patch16-naflex",
+        help="Hugging Face model id for --vision-backbone siglip2_naflex",
+    )
+    p.add_argument(
+        "--siglip2-max-patches",
+        type=int,
+        default=1536,
+        help="Maximum NaFlex 16px patches per page for --vision-backbone siglip2_naflex (default: 1536)",
+    )
+    p.add_argument(
+        "--no-siglip2-pretrained",
+        dest="siglip2_pretrained",
+        action="store_false",
+        default=True,
+        help="Initialize SigLIP2 vision model from config instead of downloading pretrained weights",
+    )
     p.add_argument("--grad-checkpoint", action="store_true", help="Enable axial-only selective checkpointing")
     p.add_argument("--channels-last", action="store_true", help="Use channels_last on backbone")
     p.add_argument("--no-cudnn", action="store_true", help="Disable cuDNN (avoids cuDNN 9.10 33x conv plan recompilation stall on variable HxW shapes on Windows)")
