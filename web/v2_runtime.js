@@ -207,6 +207,66 @@ function disposeNonKvOutputs(out) {
   }
 }
 
+/**
+ * Compute aspect-preserving area-budget target dimensions (multiples of 16).
+ *
+ * Keeps total pixel area `targetW * targetH <= maxDim * maxDim` while capping
+ * the longest edge at `maxEdge` (default 2048). On landscape/portrait pages
+ * (e.g. 2480x1754 at maxDim=1536), this avoids crushing the short axis
+ * (~1824x1280 instead of 1536x1088) at identical encoder memory.
+ *
+ * Tiny low-res images (`max(W, H) < minLongEdge`) are upscaled up to
+ * `minLongEdge` (default 1280, matching Python `min_max_dim=1280`), capped by
+ * the area budget and `maxEdge`. For vector PDFs (`upscaleToBudget: true`),
+ * renders directly up to the area/edge ceiling.
+ */
+export function computeAreaBudgetDims(
+  origW,
+  origH,
+  { maxDim = 1536, maxEdge = 2048, minLongEdge = 1280, upscaleToBudget = false } = {},
+) {
+  const w = Math.max(1, Number(origW) || 1);
+  const h = Math.max(1, Number(origH) || 1);
+  const effMaxDim = Math.max(16, Number(maxDim) || 1536);
+  const effMaxEdge = Math.max(effMaxDim, Number(maxEdge) || 2048);
+  const effMinLongEdge = Math.max(0, Number(minLongEdge) || 0);
+  const maxPixels = effMaxDim * effMaxDim;
+
+  const longEdge = Math.max(w, h);
+  const areaScale = Math.sqrt(maxPixels / (w * h));
+  const edgeScale = effMaxEdge / longEdge;
+  const upperScale = Math.min(areaScale, edgeScale);
+
+  let scale;
+  if (upscaleToBudget) {
+    scale = upperScale;
+  } else if (effMinLongEdge > 0 && longEdge < effMinLongEdge) {
+    scale = Math.min(effMinLongEdge / longEdge, upperScale);
+  } else {
+    scale = Math.min(1.0, upperScale);
+  }
+
+  const rawW = w * scale;
+  const rawH = h * scale;
+  let targetW = Math.max(16, Math.min(effMaxEdge, Math.round(rawW / 16) * 16));
+  let targetH = Math.max(16, Math.min(effMaxEdge, Math.round(rawH / 16) * 16));
+
+  // Ensure strict pixel budget compliance after mult-16 rounding
+  while (targetW * targetH > maxPixels && (targetW > 16 || targetH > 16)) {
+    const errW = targetW - rawW;
+    const errH = targetH - rawH;
+    if (targetW > 16 && (targetH <= 16 || errW > errH || (errW === errH && targetW >= targetH))) {
+      targetW -= 16;
+    } else if (targetH > 16) {
+      targetH -= 16;
+    } else {
+      break;
+    }
+  }
+
+  return { targetW, targetH, scale };
+}
+
 export function detectRepetitionLoop(tokenIds, idToToken = null) {
   const n = tokenIds.length;
   if (n >= 24) {
@@ -215,15 +275,33 @@ export function detectRepetitionLoop(tokenIds, idToToken = null) {
     while (run < 24 && tokenIds[n - 1 - run] === last) run++;
     if (run >= 24) return { detected: true, period: 1, cutAt: n - run };
   }
+  // Count declared staves (<staff-def>) so multi-staff orchestral/big-band
+  // scores (e.g. 15 staves repeating identical sax/brass/tacet patterns in
+  // header or Measure 1) never falsely trip the periodic loop detector.
+  let staffDefCount = 0;
+  if (idToToken) {
+    for (let i = 0; i < n; i++) {
+      if (idToToken[tokenIds[i]] === '<staff-def>') staffDefCount++;
+    }
+  }
+  const isMultiStaff = staffDefCount >= 6;
+  if (isMultiStaff && n < 384) {
+    return { detected: false };
+  }
+
   // Never falsely kill legitimate multi-bar rests (bar-rest bar x N) or normal
-  // musical ostinatos (e.g. 4-8 repeated chords/measures):
-  //   - For short periods p=2..5 (like "bar-rest bar" or "quarter C 4"),
+  // musical ostinatos / multi-staff tacet blocks:
+  //   - For short periods p=2..5 (like "bar-rest bar" or "<staff> bar-rest"),
   //     require >= 32 consecutive repeats (>= 64 tokens for bar-rest bar!).
   //   - For medium/long periods p=6..32, require >= 6 consecutive repeats
-  //     (and >= 48 tokens total in the loop).
+  //     (and >= 48 tokens total in the loop), raised proportionally when a
+  //     score declares >= 6 <staff-def>s.
   const maxP = Math.min(32, Math.floor(n / 6));
   for (let p = 2; p <= maxP; p++) {
-    const minReps = p <= 5 ? Math.max(16, Math.ceil(64 / p)) : Math.max(6, Math.ceil(48 / p));
+    let minReps = p <= 5 ? Math.max(16, Math.ceil(64 / p)) : Math.max(6, Math.ceil(48 / p));
+    if (isMultiStaff) {
+      minReps = Math.max(minReps, staffDefCount + 8);
+    }
     if (n < p * (minReps + 1)) continue;
     let match = true;
     const span = p * minReps;
@@ -235,12 +313,32 @@ export function detectRepetitionLoop(tokenIds, idToToken = null) {
     }
     if (match) {
       // Allow up to 64 consecutive bar-rest measures (e.g. orchestral parts)
+      // and repeated `bar-rest <staff>` / `<staff> bar-rest` across multi-staff
+      // resting measures (e.g. 15-staff big-band/orchestral scores).
       if (p === 2 && idToToken) {
         const t0 = idToToken[tokenIds[n - 1]];
         const t1 = idToToken[tokenIds[n - 2]];
-        if ((t0 === 'bar' && t1 === 'bar-rest') || (t1 === 'bar' && t0 === 'bar-rest')) {
-          if (n < 130) continue;
+        if (
+          (t0 === 'bar' && t1 === 'bar-rest') ||
+          (t1 === 'bar' && t0 === 'bar-rest') ||
+          (t0 === '<staff>' && t1 === 'bar-rest') ||
+          (t1 === '<staff>' && t0 === 'bar-rest')
+        ) {
+          if (n < 130 || isMultiStaff) continue;
         }
+      }
+      // For multi-staff structural cycles (<staff> / <staff-def>), never abort
+      // below 384 tokens even if <staff-def> wasn't used (e.g. legacy v265).
+      if (idToToken && n < 384) {
+        let hasStaffTok = false;
+        for (let k = 0; k < p; k++) {
+          const tok = idToToken[tokenIds[n - 1 - k]];
+          if (tok === '<staff>' || tok === '<staff-def>') {
+            hasStaffTok = true;
+            break;
+          }
+        }
+        if (hasStaffTok) continue;
       }
       return { detected: true, period: p, cutAt: n - span };
     }

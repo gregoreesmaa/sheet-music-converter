@@ -61,7 +61,7 @@ if (typeof self !== 'undefined' && typeof self.addEventListener === 'function') 
   });
 }
 
-const DEFAULT_MAX_TOKENS = 3072;
+const DEFAULT_MAX_TOKENS = 4096;
 
 // ---------------------------------------------------------------------------
 // Bekern+ FSA grammar mask (mirrors tmp-train/mvd/grammar.py & mscz-rs)
@@ -924,6 +924,9 @@ const BF_NEED_DUR_NOTE = 2; // after unpitched
 const BF_NEED_DUR_REST = 3; // after rest
 const BF_NEED_STEP = 4; // after pitched duration
 const BF_NEED_OCT = 5; // after pitch step A..G
+const BF_NEED_TUP_A = 6; // after tup-open: actual count digit 1..9
+const BF_NEED_TUP_SEP_OR_N = 7; // after tup-open A: ':' or digit 0..9
+const BF_NEED_TUP_N = 8; // after tup-open A ':': normal count digit 1..9
 
 const BF_TEXT_OPEN_SET = new Set([
   '<sys_lyr>', '<harm>', '<tempo>', '<dir>', '<reh>', '<fb>', '<part_name>',
@@ -943,6 +946,10 @@ const BF_FLAG_REST = 1 << 7; // rest
 const BF_FLAG_DUR = 1 << 8; // whole..128th, breve
 const BF_FLAG_STEP = 1 << 9; // A..G
 const BF_FLAG_OCT = 1 << 10; // -1..9
+const BF_FLAG_TUP_OPEN = 1 << 11; // tup-open
+const BF_FLAG_TUP_DIGIT = 1 << 12; // '1'..'9' for tup-open A / N
+const BF_FLAG_TUP_COLON = 1 << 13; // ':' separator in bekern-full tup-open A : N
+const BF_FLAG_DIGIT = 1 << 14; // '0'..'9'
 
 function isBekernFullTextBodyToken(tok) {
   if (BF_LYR_MARKER_SET.has(tok)) return true;
@@ -959,6 +966,8 @@ export class BekernFullSyntaxFsa {
     const durOrUnpitchedIds = [];
     const stepIds = [];
     const octIds = [];
+    const tupDigitIds = [];
+    const tupSepOrDigitIds = [];
     const textSpanIds = [];
     const boundaryAllowed = new Uint8Array(this.vocabSize);
 
@@ -976,6 +985,10 @@ export class BekernFullSyntaxFsa {
       if (DUR_SET.has(tok)) f |= BF_FLAG_DUR;
       if (STEP_SET.has(tok)) f |= BF_FLAG_STEP;
       if (OCT_SET.has(tok)) f |= BF_FLAG_OCT;
+      if (tok === 'tup-open') f |= BF_FLAG_TUP_OPEN;
+      if (/^[1-9]$/.test(tok)) f |= BF_FLAG_TUP_DIGIT;
+      if (tok === ':') f |= BF_FLAG_TUP_COLON;
+      if (/^[0-9]$/.test(tok)) f |= BF_FLAG_DIGIT;
       this.flags[i] = f;
 
       if ((f & BF_FLAG_DUR) !== 0) {
@@ -986,6 +999,8 @@ export class BekernFullSyntaxFsa {
       }
       if ((f & BF_FLAG_STEP) !== 0) stepIds.push(i);
       if ((f & BF_FLAG_OCT) !== 0) octIds.push(i);
+      if ((f & BF_FLAG_TUP_DIGIT) !== 0) tupDigitIds.push(i);
+      if ((f & (BF_FLAG_TUP_COLON | BF_FLAG_DIGIT)) !== 0) tupSepOrDigitIds.push(i);
       if ((f & (BF_FLAG_TEXT_BODY | BF_FLAG_TEXT_CLOSE)) !== 0) textSpanIds.push(i);
 
       // Boundary allows every bekern-full token (Layers 0-3) EXCEPT <pad>/<bos>,
@@ -999,6 +1014,8 @@ export class BekernFullSyntaxFsa {
     this.lutDurOrUnpitched = Uint16Array.from(durOrUnpitchedIds);
     this.lutStep = Uint16Array.from(stepIds);
     this.lutOct = Uint16Array.from(octIds);
+    this.lutTupDigit = Uint16Array.from(tupDigitIds);
+    this.lutTupSepOrDigit = Uint16Array.from(tupSepOrDigitIds);
     this.lutTextSpan = Uint16Array.from(textSpanIds);
     this.boundaryAllowed = boundaryAllowed;
     this.reset();
@@ -1017,6 +1034,8 @@ export class BekernFullSyntaxFsa {
     copy.lutDurOrUnpitched = this.lutDurOrUnpitched;
     copy.lutStep = this.lutStep;
     copy.lutOct = this.lutOct;
+    copy.lutTupDigit = this.lutTupDigit;
+    copy.lutTupSepOrDigit = this.lutTupSepOrDigit;
     copy.lutTextSpan = this.lutTextSpan;
     copy.boundaryAllowed = this.boundaryAllowed;
     copy.mode = this.mode;
@@ -1054,6 +1073,10 @@ export class BekernFullSyntaxFsa {
       lut = this.lutStep;
     } else if (this.mode === BF_NEED_OCT) {
       lut = this.lutOct;
+    } else if (this.mode === BF_NEED_TUP_A || this.mode === BF_NEED_TUP_N) {
+      lut = this.lutTupDigit;
+    } else if (this.mode === BF_NEED_TUP_SEP_OR_N) {
+      lut = this.lutTupSepOrDigit;
     }
 
     if (lut !== null && lut.length > 0) {
@@ -1116,6 +1139,8 @@ export class BekernFullSyntaxFsa {
           this.mode = BF_NEED_DUR_REST;
         } else if ((f & BF_FLAG_DUR) !== 0) {
           this.mode = BF_NEED_STEP;
+        } else if ((f & BF_FLAG_TUP_OPEN) !== 0) {
+          this.mode = BF_NEED_TUP_A;
         }
         break;
       case BF_NEED_DUR_OR_UNPITCHED:
@@ -1137,6 +1162,15 @@ export class BekernFullSyntaxFsa {
         this.mode = (f & BF_FLAG_STEP) !== 0 ? BF_NEED_OCT : BF_BOUNDARY;
         break;
       case BF_NEED_OCT:
+        this.mode = BF_BOUNDARY;
+        break;
+      case BF_NEED_TUP_A:
+        this.mode = (f & BF_FLAG_TUP_DIGIT) !== 0 ? BF_NEED_TUP_SEP_OR_N : BF_BOUNDARY;
+        break;
+      case BF_NEED_TUP_SEP_OR_N:
+        this.mode = (f & BF_FLAG_TUP_COLON) !== 0 ? BF_NEED_TUP_N : BF_BOUNDARY;
+        break;
+      case BF_NEED_TUP_N:
         this.mode = BF_BOUNDARY;
         break;
       default:
@@ -1448,7 +1482,7 @@ function sanitizeSingleSystem(tokens) {
 }
 
 const BF_DANGLING_PREFIX_SET = new Set([
-  'chord', '<chord>', 'grace', 'grace-slash', 'unpitched', 'rest',
+  'chord', '<chord>', 'grace', 'grace-slash', 'unpitched', 'rest', 'tup-open',
 ]);
 const BF_BOUNDARY_STOP_SET = new Set([
   '<staff>', '<sys>', 'bar', 'bar-light-heavy', 'bar-repeat-right', 'bar-double',
@@ -1458,21 +1492,140 @@ const BF_FULL_HEADER_SET = new Set([
   '<group>', '<part>', '<staff-def>', '<transpose>',
 ]);
 
+function isValidTupRatioInt(tok) {
+  if (typeof tok !== 'string' || !/^[1-9]\d*$/.test(tok)) return false;
+  const v = Number(tok);
+  return Number.isInteger(v) && v >= 1 && v <= 128;
+}
+
 function sanitizeBekernFullTokens(raw) {
   const toks = raw.split(/\s+/).filter(
     (t) => t && t !== '<bos>' && t !== '<pad>' && t !== '<eos>',
   );
   const out = [];
-  for (let i = 0; i < toks.length; i++) {
+  let openTuplets = 0;
+  let inOpenSpan = false;
+  const n = toks.length;
+
+  for (let i = 0; i < n; i++) {
     const t = toks[i];
+
+    // Auto-close any open Layer-3 text span before <sys> (mirrors bekern_full.py:959-961)
+    if (t === '<sys>' && inOpenSpan) {
+      out.push(BF_TEXT_CLOSE);
+      inOpenSpan = false;
+    }
+
+    if (BF_TEXT_OPEN_SET.has(t)) {
+      if (inOpenSpan) {
+        out.push(BF_TEXT_CLOSE);
+      }
+      out.push(t);
+      inOpenSpan = true;
+      continue;
+    }
+    if (t === BF_TEXT_CLOSE) {
+      if (inOpenSpan) {
+        out.push(t);
+        inOpenSpan = false;
+      }
+      continue;
+    }
+    if (inOpenSpan) {
+      out.push(t);
+      continue;
+    }
+
     if (BF_BOUNDARY_STOP_SET.has(t)) {
       // Strip dangling note/rest prefixes right before <staff>/<sys>/bar* so
       // mscz-rs never hits `unexpected token "<staff>" in measure 0`.
       while (out.length > 0 && BF_DANGLING_PREFIX_SET.has(out[out.length - 1])) {
         out.pop();
       }
+      if (t !== '<staff>') {
+        openTuplets = 0;
+      }
+      out.push(t);
+      continue;
+    }
+
+    // Recompose `tup-open <a> : <n>` -> `tup-open-{a}:{n}` (mirrors bekern_full.py:962-977)
+    // and also handle `tup-open A / N` or `tup-open A N`; strip malformed `tup-open`.
+    if (t === 'tup-open') {
+      let j = i + 1;
+      const aParts = [];
+      while (j < n && DIGIT_SET.has(toks[j]) && aParts.length < 3) {
+        aParts.push(toks[j]);
+        j += 1;
+      }
+      if (aParts.length > 0 && j < n && (toks[j] === ':' || toks[j] === '/')) {
+        let k = j + 1;
+        const nParts = [];
+        while (k < n && DIGIT_SET.has(toks[k]) && nParts.length < 3) {
+          nParts.push(toks[k]);
+          k += 1;
+        }
+        const aStr = aParts.join('');
+        const nStr = nParts.join('');
+        if (isValidTupRatioInt(aStr) && isValidTupRatioInt(nStr)) {
+          out.push(`tup-open-${aStr}:${nStr}`);
+          openTuplets += 1;
+          i = k - 1;
+          continue;
+        }
+        // Malformed colon/slash tuplet: strip opener + stray partial args
+        i = k - 1;
+        continue;
+      }
+      // Space-separated `tup-open A N` (two valid positive ints 1..128)
+      const a = toks[i + 1];
+      const b = toks[i + 2];
+      if (isValidTupRatioInt(a) && isValidTupRatioInt(b)) {
+        out.push('tup-open', a, b);
+        openTuplets += 1;
+        i += 2;
+        continue;
+      }
+      // Malformed / truncated `tup-open` (e.g. `tup-open quarter C 4` or `tup-open 3 bar`):
+      // drop `tup-open` and any lone stray digit arg so mscz-rs WASM never fails.
+      if (a !== undefined && /^\d+$/.test(a)) {
+        i += 1;
+      }
+      continue;
+    }
+
+    // Recompose `<multirest> <digits...>` -> `<multirest> multirest-{n}` (mirrors bekern_full.py:978-990)
+    if (t === '<multirest>') {
+      let j = i + 1;
+      const dParts = [];
+      while (j < n && DIGIT_SET.has(toks[j]) && dParts.length < 4) {
+        dParts.push(toks[j]);
+        j += 1;
+      }
+      out.push('<multirest>');
+      if (dParts.length > 0) {
+        out.push(`multirest-${dParts.join('')}`);
+        i = j - 1;
+      }
+      continue;
+    }
+
+    if (t.startsWith('tup-open-') || t.startsWith('tuplet-start')) {
+      openTuplets += 1;
+      out.push(t);
+      continue;
+    }
+    if (t === 'tup-close' || t === 'tuplet-stop') {
+      if (openTuplets > 0) {
+        openTuplets -= 1;
+        out.push(t);
+      }
+      continue;
     }
     out.push(t);
+  }
+  if (inOpenSpan) {
+    out.push(BF_TEXT_CLOSE);
   }
   while (out.length > 0 && BF_DANGLING_PREFIX_SET.has(out[out.length - 1])) {
     out.pop();
@@ -2302,10 +2455,17 @@ async function createOrtSessionTimed(ort, url, provider, extraOpts = {}, tag = '
 
 function postTargetSelection(selected, caps) {
   if (!selected) {
-    sendStageLog('selectV2Target', { ok: false, shaderF16: Boolean(caps && caps.shaderF16) });
+    sendStageLog('selectV2Target', {
+      ok: false,
+      modelDir: state.modelRoot,
+      modelKey: state.modelKey,
+      shaderF16: Boolean(caps && caps.shaderF16),
+    });
     return;
   }
   sendStageLog('selectV2Target', {
+    modelDir: state.modelRoot,
+    modelKey: state.modelKey,
     target: selected.target,
     quantFormat: selected.quantFormat,
     precision: selected.precision,
@@ -2412,6 +2572,7 @@ async function handleInit(msg = {}) {
   // Model root is selectable per init (default preserves the shipped student):
   // e.g. { modelDir: './models/iter14' } loads iter14's manifest + vocab + ONNX.
   state.modelRoot = String(msg?.modelDir || './models').replace(/\/+$/, '');
+  state.modelKey = String(msg?.modelKey || state.modelRoot.split('/').filter(Boolean).pop() || 'models');
   // 1. Initialize mscz-rs WASM
   try {
     await initMsczWasm();
@@ -3095,7 +3256,7 @@ async function handleRecognizePage(msg) {
 
     const rawFinalTokens = stoppedByLoop ? trimToCleanBoundary(generatedTokens) : generatedTokens;
     const sanitizedRaw = sanitizeBekernForMscz(rawFinalTokens.join(' '), { bekernFull: isBekernFull });
-    const sanitizedBekern = prevTailState
+    const sanitizedBekern = (prevTailState && !isBekernFull)
       ? applyCrossPageHeaderCarryover(sanitizedRaw, prevTailState)
       : sanitizedRaw;
     const tailState = extractPageTailState(sanitizedBekern);

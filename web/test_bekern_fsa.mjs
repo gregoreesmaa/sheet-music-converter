@@ -1187,4 +1187,78 @@ WebAssembly.instantiateStreaming = origInstantiateStreaming;
   console.log('[PASS] (telemetry-reg) bekern-full dangling-prefix sanitizer + multi-staff fallback header preservation');
 }
 
+// ---------------------------------------------------------------------------
+// 10. Regression: bekern-full tup-open FSA + sanitizer recomposition + text_span
+//     auto-close + <multirest> recomposition (Partituur_rotated.pdf telemetry)
+// ---------------------------------------------------------------------------
+{
+  const bfVocab = [
+    '<pad>', '<bos>', '<eos>', '<sys>', '<schema:full>', '<part>', '<staff-def>',
+    'clef-G-2', 'key+0', 'time-4-4', '<staff>', 'bar', 'bar-light-heavy',
+    'voice-1', 'quarter', 'eighth', 'C', 'D', 'E', '4', '3', '2', '1', '6', ':',
+    'tup-open', 'tup-close', '<multirest>', '<tempo>', '@65', '@108', '</text_span>',
+  ];
+  const bfId = Object.fromEntries(bfVocab.map((t, i) => [t, i]));
+  const mkBfLogits = (overrides) => {
+    const arr = new Float32Array(bfVocab.length).fill(-10.0);
+    for (const [tok, val] of Object.entries(overrides)) {
+      arr[bfId[tok]] = val;
+    }
+    return arr;
+  };
+
+  // (a) BekernFullSyntaxFsa enforces tup-open -> digit (1..9) -> ':' or digit -> digit (1..9)
+  const fsa = new BekernFullSyntaxFsa(bfVocab);
+  fsa.step(bfId['tup-open']);
+  const aId = fsa.selectNextToken(mkBfLogits({ quarter: 100, '<staff>': 90, '3': 1 }), bfVocab.length);
+  assert.equal(bfVocab[aId], '3', 'after tup-open, FSA must force positive digit, not quarter/<staff>');
+  fsa.step(aId);
+  const sepId = fsa.selectNextToken(mkBfLogits({ quarter: 100, ':': 5, '2': 1 }), bfVocab.length);
+  assert.equal(bfVocab[sepId], ':', 'after tup-open A, FSA must allow ":" separator');
+  fsa.step(sepId);
+  const nId = fsa.selectNextToken(mkBfLogits({ quarter: 100, '2': 1 }), bfVocab.length);
+  assert.equal(bfVocab[nId], '2', 'after tup-open A ":", FSA must force positive digit N');
+  fsa.step(nId);
+  const nextId = fsa.selectNextToken(mkBfLogits({ eighth: 50, '2': 1 }), bfVocab.length);
+  assert.equal(bfVocab[nextId], 'eighth', 'after tup-open A : N, FSA returns to boundary');
+
+  // (b) Sanitizer recomposes `tup-open 3 : 2` -> `tup-open-3:2`, recomposes
+  //     `<multirest> 1 6` -> `<multirest> multirest-16`, and auto-closes unclosed text spans
+  const rawCompose =
+    '<schema:full> <part> <staff-def> clef-G-2 key+0 time-4-4 ' +
+    '<tempo> @65 @108 <sys> ' +
+    'voice-1 tup-open 3 : 2 eighth C 4 eighth D 4 eighth E 4 tup-close quarter C 4 quarter D 4 bar ' +
+    '<multirest> 1 6 bar-light-heavy <tempo> @65';
+  const sanCompose = sanitizeBekernForMscz(rawCompose, { bekernFull: true });
+  assert.ok(sanCompose.includes('tup-open-3:2'), `expected tup-open-3:2 in: ${sanCompose}`);
+  assert.ok(sanCompose.includes('<multirest> multirest-16'), `expected <multirest> multirest-16 in: ${sanCompose}`);
+  assert.ok(sanCompose.includes('@108 </text_span> <sys>'), `expected auto-closed text_span before <sys> in: ${sanCompose}`);
+  assert.ok(sanCompose.endsWith('</text_span>'), `expected auto-closed text_span at EOS in: ${sanCompose}`);
+
+  // (c) Malformed `tup-open` (missing A N) previously threw `bad tup-open in measure 0: expected A N`
+  //     and dropped measures in WASM; sanitizer MUST strip it so mscz-rs compiles with 0 dropped measures.
+  const badTup =
+    '<schema:full> <part> <staff-def> clef-G-2 key+0 time-4-4 ' +
+    'voice-1 tup-open quarter C 4 quarter D 4 half E 4 tup-close bar-light-heavy';
+  assert.throws(
+    () => bekernToMscz(badTup, 'Bad Tup'),
+    /bad tup-open in measure 0/,
+    'Raw mscz-rs must reject malformed tup-open without A N',
+  );
+  const resTup = compileBekernWithFallback(badTup, 'Bad Tup', { bekernFull: true });
+  assertValidZip(resTup.msczBytes, 'bekern-full malformed tup-open sanitized');
+  assert.equal(resTup.usedFallback, false, 'Sanitizer must fix malformed tup-open before fallback');
+  assert.equal(resTup.droppedMeasures, 0, 'Zero measures should be dropped after tup-open sanitization');
+
+  // (d) Valid recomposed `tup-open 3 : 2` compiles cleanly through WASM
+  const goodTup =
+    '<schema:full> <part> <staff-def> clef-G-2 key+0 time-4-4 ' +
+    'voice-1 tup-open 3 : 2 eighth C 4 eighth D 4 eighth E 4 tup-close half G 4 quarter C 4 bar-light-heavy';
+  const resGoodTup = compileBekernWithFallback(goodTup, 'Good Tup', { bekernFull: true });
+  assertValidZip(resGoodTup.msczBytes, 'bekern-full recomposed tup-open-3:2');
+  assert.equal(resGoodTup.usedFallback, false, 'Recomposed tup-open-3:2 must compile without fallback');
+
+  console.log('[PASS] (tup-open-reg) bekern-full tup-open FSA + sanitizer recomposition + text_span auto-close + WASM compile');
+}
+
 console.log('ALL TESTS PASSED');

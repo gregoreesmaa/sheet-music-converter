@@ -2530,7 +2530,7 @@ def build_vocab_json_v2(
         "bekern_full": is_full_vocab,
         "music_vocab_end": int(cfg.resolved_music_vocab_end()),
         "mode_gate_conf_thresh": float(getattr(cfg, "mode_gate_conf_thresh", 0.75)),
-        "max_dim": 1280,
+        "max_dim": 1536,
         "d_model": int(cfg.d_model),
         "n_axial_layers": int(cfg.n_axial_layers),
         "n_global_layers": int(cfg.n_global_layers),

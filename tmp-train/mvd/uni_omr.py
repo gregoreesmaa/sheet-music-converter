@@ -5035,12 +5035,79 @@ def _resize_strip_pil(img: Image.Image, strip_height: int = 192, max_strip_width
     return img if img.mode == "RGB" else img.convert("RGB")
 
 
+def compute_area_budget_dims(
+    orig_w: int,
+    orig_h: int,
+    max_dim: int = 1536,
+    *,
+    max_edge: int = 2048,
+    min_max_dim: int = 0,
+) -> tuple[int, int]:
+    """Compute aspect-preserving area-budget target dimensions (multiples of 16).
+
+    Keeps `target_w * target_h <= max_dim * max_dim` while capping the longest
+    edge at `max(max_dim, max_edge)`. Mirrors `web/v2_runtime.js:computeAreaBudgetDims`
+    so landscape/portrait dense pages avoid short-axis resolution crush at
+    identical encoder pixel budget.
+    """
+    w = max(1, int(orig_w))
+    h = max(1, int(orig_h))
+    eff_max_dim = max(16, int(max_dim))
+    eff_max_edge = max(eff_max_dim, int(max_edge))
+    eff_min_long = max(0, int(min_max_dim))
+    max_pixels = eff_max_dim * eff_max_dim
+
+    long_edge = max(w, h)
+    area_scale = math.sqrt(float(max_pixels) / float(w * h))
+    edge_scale = float(eff_max_edge) / float(long_edge)
+    upper_scale = min(area_scale, edge_scale)
+
+    if eff_min_long > 0 and long_edge < eff_min_long:
+        scale = min(float(eff_min_long) / float(long_edge), upper_scale)
+    else:
+        scale = min(1.0, upper_scale)
+
+    raw_w = w * scale
+    raw_h = h * scale
+    target_w = _round_mult16(raw_w, min_val=16, max_val=eff_max_edge)
+    target_h = _round_mult16(raw_h, min_val=16, max_val=eff_max_edge)
+
+    while target_w * target_h > max_pixels and (target_w > 16 or target_h > 16):
+        err_w = target_w - raw_w
+        err_h = target_h - raw_h
+        if target_w > 16 and (target_h <= 16 or err_w > err_h or (err_w == err_h and target_w >= target_h)):
+            target_w -= 16
+        elif target_h > 16:
+            target_h -= 16
+        else:
+            break
+
+    return target_w, target_h
+
+
 def _resize_fullpage_pil(
     img: Image.Image,
     fullpage_max_dim: int = 768,
     min_max_dim: int = 0,
+    *,
+    area_budget: bool = False,
+    max_edge: int = 2048,
 ) -> Image.Image:
     orig_w, orig_h = img.size
+    if area_budget:
+        target_w, target_h = compute_area_budget_dims(
+            orig_w,
+            orig_h,
+            max_dim=int(fullpage_max_dim),
+            max_edge=int(max_edge),
+            min_max_dim=int(min_max_dim),
+        )
+        if (orig_w, orig_h) == (target_w, target_h):
+            return img if img.mode == "RGB" else img.convert("RGB")
+        if target_w > orig_w or target_h > orig_h:
+            rgb = img if img.mode == "RGB" else img.convert("RGB")
+            return rgb.resize((target_w, target_h), Image.Resampling.LANCZOS)
+        return _fast_resize_rgb(img, (target_w, target_h))
     max_side = max(orig_w, orig_h, 1)
     if int(min_max_dim) > 0 and max_side < int(min_max_dim):
         target_max = min(int(min_max_dim), int(fullpage_max_dim))

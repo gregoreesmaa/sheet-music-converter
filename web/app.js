@@ -8,6 +8,7 @@
  */
 
 import { shouldForwardClientLog } from './log_filter.js';
+import { computeAreaBudgetDims } from './v2_runtime.js';
 
 const PDFJS_CDN_BASE = 'https://cdn.jsdelivr.net/npm/pdfjs-dist@4.10.38/build/';
 const SAMPLE_BEKERN =
@@ -131,7 +132,7 @@ const state = {
   numThreads: 1,
   useMtp: false,
   maxDim: 1280,
-  maxTokens: 3072,
+  maxTokens: 4096,
   inputKind: null, // 'image' | 'pdf'
   loadedImage: null,
   pdfDoc: null,
@@ -264,7 +265,7 @@ function initWorker() {
         state.numThreads = msg.numThreads;
         state.useMtp = Boolean(msg.useMtp);
         state.maxDim = msg.maxDim || 1280;
-        state.maxTokens = msg.maxTokens || 3072;
+        state.maxTokens = msg.maxTokens || 4096;
         state.modelsReady = true;
         setBadge(
           els.badgeBackend,
@@ -340,7 +341,7 @@ function initWorker() {
       location.search = params.toString();
     });
   }
-  worker.postMessage({ type: 'init', forceBackend, modelDir });
+  worker.postMessage({ type: 'init', forceBackend, modelDir, modelKey });
 }
 
 function workerRecognizePage(
@@ -409,10 +410,15 @@ function canvasToNchw(canvas) {
 function preprocessImageToNchw(img, maxDim) {
   const origW = img.naturalWidth || img.width;
   const origH = img.naturalHeight || img.height;
-  const maxSide = Math.max(origW, origH, 1);
-  const scale = Math.min(1.0, maxDim / maxSide);
-  const targetW = roundMult16(origW * scale, 16, maxDim);
-  const targetH = roundMult16(origH * scale, 16, maxDim);
+  // Floor at 1536 so existing web/models/*/vocab.json exports (which wrote
+  // legacy max_dim=1280) still receive full 1536^2 area-budget resolution.
+  const effMaxDim = Math.max(Number(maxDim) || 1536, 1536);
+  const { targetW, targetH } = computeAreaBudgetDims(origW, origH, {
+    maxDim: effMaxDim,
+    maxEdge: 2048,
+    minLongEdge: 1280,
+    upscaleToBudget: false,
+  });
 
   const canvas = els.workCanvas;
   canvas.width = targetW;
@@ -462,9 +468,13 @@ async function loadPdfJs() {
 async function renderPdfPageToNchw(pdfDoc, pageNumber, maxDim) {
   const page = await pdfDoc.getPage(pageNumber);
   const baseVp = page.getViewport({ scale: 1.0 });
-  const rawScale = maxDim / Math.max(baseVp.width, baseVp.height, 1);
-  const targetW = roundMult16(baseVp.width * rawScale, 16, maxDim);
-  const targetH = roundMult16(baseVp.height * rawScale, 16, maxDim);
+  const effMaxDim = Math.max(Number(maxDim) || 1536, 1536);
+  const { targetW, targetH } = computeAreaBudgetDims(baseVp.width, baseVp.height, {
+    maxDim: effMaxDim,
+    maxEdge: 2048,
+    minLongEdge: 1280,
+    upscaleToBudget: true,
+  });
 
   const canvas = els.workCanvas;
   canvas.width = targetW;

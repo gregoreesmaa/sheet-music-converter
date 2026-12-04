@@ -3,6 +3,8 @@ import {
   selectV2Target,
   runV2DynamicDecodeLoop,
   runV2NpuStaticDecodeLoop,
+  computeAreaBudgetDims,
+  detectRepetitionLoop,
 } from './v2_runtime.js';
 import {
   WORKER_STAGES,
@@ -776,6 +778,85 @@ async function testDisposalAndCrossVGeometryAndLoopStop() {
   );
 }
 
+function testAreaBudgetScaling() {
+  // 1. Dense landscape 15-staff page (2480x1754) at maxDim=1536:
+  //    Previously crushed to 1536x1088 (1.67M px); area-budget yields 1824x1280
+  //    (2.33M px <= 2.36M px, <= 2048 max edge, mult-16, +18% vertical boost).
+  const land = computeAreaBudgetDims(2480, 1754, { maxDim: 1536, maxEdge: 2048, minLongEdge: 1280 });
+  assert.equal(land.targetW, 1824);
+  assert.equal(land.targetH, 1280);
+  assert.ok(land.targetW * land.targetH <= 1536 * 1536, 'must respect pixel area budget');
+  assert.ok(Math.max(land.targetW, land.targetH) <= 2048, 'must respect maxEdge ceiling');
+  assert.equal(land.targetW % 16, 0);
+  assert.equal(land.targetH % 16, 0);
+
+  // 2. Small portrait page (640x900) upscaled to minLongEdge=1280
+  const small = computeAreaBudgetDims(640, 900, { maxDim: 1536, maxEdge: 2048, minLongEdge: 1280 });
+  assert.equal(small.targetW, 912);
+  assert.equal(small.targetH, 1280);
+  assert.ok(small.targetW * small.targetH <= 1536 * 1536);
+
+  // 3. Vector PDF A4 landscape (842x595 pt) with upscaleToBudget=true
+  const pdfLand = computeAreaBudgetDims(842, 595, { maxDim: 1536, maxEdge: 2048, upscaleToBudget: true });
+  assert.equal(pdfLand.targetW, 1824);
+  assert.equal(pdfLand.targetH, 1280);
+
+  // 4. Extreme panorama (4000x800) capped at maxEdge=2048
+  const pano = computeAreaBudgetDims(4000, 800, { maxDim: 1536, maxEdge: 2048 });
+  assert.equal(pano.targetW, 2048);
+  assert.ok(pano.targetW * pano.targetH <= 1536 * 1536);
+
+  // 5. Square (3000x3000) stays exact 1536x1536
+  const sq = computeAreaBudgetDims(3000, 3000, { maxDim: 1536, maxEdge: 2048 });
+  assert.equal(sq.targetW, 1536);
+  assert.equal(sq.targetH, 1536);
+
+  console.log('[PASS] Test 8: computeAreaBudgetDims (2480x1754->1824x1280, 640x900->912x1280, PDF, panorama, square)');
+}
+
+function testMultiStaffRepetitionLoop() {
+  const vocab = [
+    '<pad>', '<bos>', '<eos>', '<schema:full>', '<part>', '<staff-def>',
+    'clef-G-2', 'key-2', 'time-4-4', '<staff>', 'bar-rest', 'bar',
+    'voice-1', 'quarter', 'C', '4', 'rest',
+  ];
+  const id = Object.fromEntries(vocab.map((t, i) => [t, i]));
+
+  // 15-staff Big Band header + 3 resting bars (~187 tokens total) with
+  // repeated `<staff> bar-rest` and `bar-rest <staff>` cycles MUST NOT trip.
+  const toks15 = [id['<schema:full>']];
+  for (let s = 0; s < 15; s++) {
+    toks15.push(id['<part>'], id['<staff-def>'], id['clef-G-2'], id['key-2'], id['time-4-4']);
+  }
+  for (let m = 0; m < 3; m++) {
+    toks15.push(id['bar-rest']);
+    for (let s = 1; s < 15; s++) {
+      toks15.push(id['<staff>'], id['bar-rest']);
+    }
+    toks15.push(id['bar']);
+  }
+  // Check at token ~187 (and full length)
+  assert.equal(detectRepetitionLoop(toks15.slice(0, 187), vocab).detected, false, '15-staff Measure 1 at token 187 must not false-positive');
+  assert.equal(detectRepetitionLoop(toks15, vocab).detected, false, '15-staff 3 resting bars must not false-positive');
+
+  // Even without <staff-def> (e.g. 40 repeated `bar-rest <staff>` pairs), must not abort below 384 tokens
+  const rawRestStaff = [];
+  for (let i = 0; i < 40; i++) rawRestStaff.push(id['bar-rest'], id['<staff>']);
+  assert.equal(detectRepetitionLoop(rawRestStaff, vocab).detected, false, 'repeated bar-rest <staff> below 384 tokens must not abort');
+
+  // Genuine period-1 collapse (24 identical tokens) MUST still be caught immediately
+  const p1 = Array(24).fill(id['quarter']);
+  assert.equal(detectRepetitionLoop(p1, vocab).detected, true, 'period-1 collapse must still abort at 24 tokens');
+
+  // Genuine non-structural loop above 384 tokens on a 15-staff score MUST still be caught
+  const genuineLoop = [...toks15];
+  while (genuineLoop.length < 400) genuineLoop.push(id['quarter'], id['C'], id['4']);
+  for (let i = 0; i < 40; i++) genuineLoop.push(id['quarter'], id['C'], id['4']);
+  assert.equal(detectRepetitionLoop(genuineLoop, vocab).detected, true, 'genuine long note loop above 384 tokens must still abort');
+
+  console.log('[PASS] Test 9: multi-staff detectRepetitionLoop (15-staff bar-rest <staff> safe; genuine loops still caught)');
+}
+
 async function main() {
   testSelectV2Target();
   await testDynamicDecodeLoop();
@@ -784,7 +865,9 @@ async function main() {
   testStagePayloads();
   testInt4Disposition();
   await testDisposalAndCrossVGeometryAndLoopStop();
-  console.log('ALL v2_runtime TESTS PASSED (7/7)');
+  testAreaBudgetScaling();
+  testMultiStaffRepetitionLoop();
+  console.log('ALL v2_runtime TESTS PASSED (9/9)');
 }
 
 main().catch((err) => {

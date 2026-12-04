@@ -3739,6 +3739,8 @@ def evaluate_suite31(args: argparse.Namespace) -> Dict[str, Any]:
                         work_rgb,
                         target_dim,
                         min_max_dim=int(getattr(args, "min_max_dim", 0) or 0),
+                        area_budget=bool(getattr(args, "area_budget", False)),
+                        max_edge=int(getattr(args, "area_budget_max_edge", 2048) or 2048),
                     )
                     img_t = uni_omr._pil_to_chw_tensor(pil_im).unsqueeze(0).to(device)
                     ttt_page_stats: Optional[Dict[str, Any]] = None
@@ -4175,6 +4177,18 @@ def build_arg_parser() -> argparse.ArgumentParser:
         type=int,
         default=1280,
         help="Upscale floor for low-res pages (max(W, H) < min_max_dim upscaled via LANCZOS, capped at --max-dim; default: 1280; pass 0 to disable).",
+    )
+    ap.add_argument(
+        "--area-budget",
+        action="store_true",
+        default=False,
+        help="Opt-in aspect-preserving pixel-area scaling (area <= max_dim^2, long edge <= --area-budget-max-edge). Default OFF for bit-identical legacy baselines.",
+    )
+    ap.add_argument(
+        "--area-budget-max-edge",
+        type=int,
+        default=2048,
+        help="Long-edge ceiling when --area-budget is enabled (default: 2048).",
     )
     ap.add_argument("--use-grammar", action="store_true", help="Enable FSA grammar-constrained decoding")
     ap.add_argument("--strict-grammar", action="store_true", help="Enable strict bar-duration grammar rules")
