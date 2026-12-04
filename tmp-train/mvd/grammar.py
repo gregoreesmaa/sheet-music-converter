@@ -708,17 +708,35 @@ class PrefixState:
             return False
         return True
 
+    def _declared_staff_count(self):
+        """Effective declared staff count K (>= 1) for dynamic per-bar/per-system token caps."""
+        return max(1, int(self.first_sys_staves or 0), int(self.header_clefs or 0))
+
+    def _effective_max_tokens_per_bar(self):
+        """Scale MAX_TOKENS_PER_BAR dynamically by declared staff count K: max(288, 48 * K).
+        Leaves 1-6 staff scores 100% identical to 288 while unblocking 12-24 staff scores.
+        """
+        return max(MAX_TOKENS_PER_BAR, 48 * self._declared_staff_count())
+
+    def _effective_max_tokens_per_system(self):
+        """Scale default MAX_TOKENS_PER_SYSTEM dynamically by declared staff count K: max(1440, 240 * K).
+        Leaves 1-6 staff scores 100% identical to 1440 and preserves explicit custom overrides.
+        """
+        if self.max_tokens_per_system is None:
+            return None
+        if self.max_tokens_per_system == MAX_TOKENS_PER_SYSTEM:
+            return max(MAX_TOKENS_PER_SYSTEM, 240 * self._declared_staff_count())
+        return self.max_tokens_per_system
+
     def _sys_is_capped(self):
-        """True if the current system hit MAX_BARS_PER_SYSTEM or MAX_TOKENS_PER_SYSTEM."""
+        """True if the current system hit MAX_BARS_PER_SYSTEM or effective MAX_TOKENS_PER_SYSTEM."""
         if (
             self.max_bars_per_system is not None
             and self.bars_in_system >= self.max_bars_per_system
         ):
             return True
-        if (
-            self.max_tokens_per_system is not None
-            and self.tokens_in_system >= self.max_tokens_per_system
-        ):
+        eff_sys_cap = self._effective_max_tokens_per_system()
+        if eff_sys_cap is not None and self.tokens_in_system >= eff_sys_cap:
             return True
         return False
 
@@ -1949,7 +1967,7 @@ class PrefixState:
             return _fail_open()
         vm = self.vocab_map
         allow = set()
-        bar_tok_capped = self.tokens_since_bar >= MAX_TOKENS_PER_BAR
+        bar_tok_capped = self.tokens_since_bar >= self._effective_max_tokens_per_bar()
         sys_capped = self._sys_is_capped()
         eos_ok = (len(self.recent) == 0) or self.can_emit_eos()
 
