@@ -680,6 +680,15 @@ def build_train_cmd(
     if resume:
         flags["--resume"] = str(resume)
         flags.pop("--init-from", None)
+        # Preserve original init_from as frozen EXP-U05 KL-Lock anchor across resumes
+        # unless user explicitly provided --pseudo-rkl-ref-ckpt or --pseudo-rkl-use-ema.
+        if (
+            init_from
+            and float(flags.get("--pseudo-struct-rkl-weight", 0.0) or 0.0) > 0.0
+            and not bool(flags.get("--pseudo-rkl-use-ema", False))
+            and not flags.get("--pseudo-rkl-ref-ckpt")
+        ):
+            flags["--pseudo-rkl-ref-ckpt"] = str(init_from)
     elif init_from:
         flags["--init-from"] = str(init_from)
     if teacher_ckpt:

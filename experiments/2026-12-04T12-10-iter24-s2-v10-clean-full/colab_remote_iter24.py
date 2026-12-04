@@ -167,6 +167,19 @@ def main() -> int:
     if resume is None and init_from is None and spec.get("init_hf_path"):
         init_from = _dl(token, repo_id, spec["init_hf_path"], Path("/content/init_iter24.pt"))
         log(f"warm-start --init-from {spec['init_hf_path']}")
+    elif resume is not None and init_from is None and spec.get("init_hf_path"):
+        # Keep the original warm-start checkpoint available on resume so iter_recipe can pin
+        # --pseudo-rkl-ref-ckpt to the un-drifted pre-training anchor when EXP-U05 KL-Lock is on.
+        _ov_map = {
+            kv.split("=", 1)[0].lstrip("-").strip().lower(): kv.split("=", 1)[1].strip().lower()
+            for kv in spec.get("overrides", [])
+            if "=" in kv
+        }
+        _rkl_on = float(_ov_map.get("pseudo-struct-rkl-weight", "0") or 0.0) > 0.0
+        _ema_on = _ov_map.get("pseudo-rkl-use-ema", "false") == "true"
+        if _rkl_on and not _ema_on and "pseudo-rkl-ref-ckpt" not in _ov_map:
+            init_from = _dl(token, repo_id, spec["init_hf_path"], Path("/content/init_iter24.pt"))
+            log(f"resume KL-Lock anchor --pseudo-rkl-ref-ckpt {spec['init_hf_path']}")
 
     manifest_dst = DATA_ROOT / "iter24" / "uni_fullpage_iter24_colab.jsonl"
     _dl(token, repo_id, spec["manifest_hf_path"], manifest_dst)

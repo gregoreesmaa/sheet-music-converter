@@ -660,6 +660,87 @@ def load_v1_teacher(
     return load_teacher(teacher_ckpt, device=device, use_bf16=use_bf16)
 
 
+def build_pseudo_ref_model(
+    *,
+    cfg: UniOMRv2Config,
+    model: UniOMRv2Net,
+    device: torch.device,
+    use_bf16: bool,
+    pseudo_rkl_w: float,
+    use_ema: bool = False,
+    gpu_ema: Optional[GPUEmaShadow] = None,
+    ref_ckpt: Optional[str] = None,
+    teacher_v1: Optional[nn.Module] = None,
+    rlvr_ref_model: Optional[nn.Module] = None,
+    init_from: Optional[str] = None,
+    is_resume: bool = False,
+) -> Tuple[Optional[nn.Module], Optional[GPUEmaShadow], str]:
+    """Build or select the frozen reference for EXP-U05 KL-Lock (``--pseudo-struct-rkl-weight > 0``).
+
+    Returns ``(pseudo_ref_model, pseudo_ref_ema, src_label)``.
+
+    Precedence:
+      1. ``use_ema=True`` -> zero-VRAM ``GPUEmaShadow`` self-distillation via ``torch.func.functional_call``
+         (raises ``RuntimeError`` if ``gpu_ema is None``).
+      2. ``ref_ckpt`` -> explicit frozen reference checkpoint (survives ``--resume``).
+      3. ``teacher_v1`` -> reuse already-loaded frozen KD teacher (0 extra VRAM).
+      4. ``rlvr_ref_model`` -> reuse already-loaded frozen RLVR policy (0 extra VRAM).
+      5. ``init_from`` -> load fresh frozen ``UniOMRv2Net`` on CPU, strip aux/MTP heads, move to device/BF16.
+      6. ``is_resume`` + ``gpu_ema`` -> anchor to restored EMA shadow (warns if ``ref_ckpt`` omitted).
+      7. Fallback -> clone ``model.state_dict()`` on CPU, strip aux/MTP heads, move to device/BF16.
+    """
+    if float(pseudo_rkl_w) <= 0.0:
+        return None, None, "disabled"
+
+    if use_ema:
+        if gpu_ema is None:
+            raise RuntimeError(
+                "--pseudo-rkl-use-ema requires --gpu-ema-decay > 0 (GPUEmaShadow is None)! "
+                "Refusing silent no-op."
+            )
+        return None, gpu_ema, "ema_shadow"
+
+    if ref_ckpt:
+        ref_m = load_teacher(ref_ckpt, device=device, use_bf16=use_bf16)
+        return ref_m, None, "pseudo_rkl_ref_ckpt"
+
+    if teacher_v1 is not None:
+        return teacher_v1, None, "teacher_v1"
+
+    if rlvr_ref_model is not None:
+        return rlvr_ref_model, None, "rlvr_ref_model"
+
+    # Build on CPU first to avoid transient FP32 GPU peak on 16GB/40GB cards, then strip unused
+    # aux/MTP heads and move directly to target device/dtype.
+    _pr = UniOMRv2Net(cfg)
+    if init_from:
+        load_v2_checkpoint(_pr, init_from, encoder_only=False)
+        src = "init_from"
+    elif is_resume and gpu_ema is not None:
+        ema_cpu_sd = {k: v.detach().cpu() for k, v in gpu_ema.shadow.items()}
+        _pr.load_state_dict(ema_cpu_sd, strict=True)
+        src = "resume_ema"
+        print(
+            "[WARN] [UniOMRv2 EXP-U05 KL-Lock] --resume without --pseudo-rkl-ref-ckpt or --init-from: "
+            "anchoring frozen pseudo_ref_model to resumed EMA shadow (pass --pseudo-rkl-ref-ckpt "
+            "<orig_init.pt> to pin the original pre-training anchor across resumes).",
+            flush=True,
+        )
+    else:
+        model_cpu_sd = {k: v.detach().cpu() for k, v in model.state_dict().items()}
+        _pr.load_state_dict(model_cpu_sd, strict=True)
+        src = "model_clone"
+    _pr.strip_aux_heads(strip_mtp=True)
+    if use_bf16 and device.type == "cuda":
+        _pr = _pr.to(device=device, dtype=torch.bfloat16)
+    else:
+        _pr = _pr.to(device=device)
+    _pr.eval()
+    for p_ref in _pr.parameters():
+        p_ref.requires_grad_(False)
+    return _pr, None, src
+
+
 # ---------------------------------------------------------------------------
 # 2. Hybrid v1 -> v2 Distillation: Generalized JSD + Offline Top-K Cache
 # ---------------------------------------------------------------------------
@@ -2643,6 +2724,8 @@ def forward_and_loss_v2(
     pseudo_struct_rkl_weight: float = 0.0,
     pseudo_struct_rkl_temp: float = 1.0,
     pseudo_ref_model: Optional[nn.Module] = None,
+    pseudo_ref_ema: Optional[GPUEmaShadow] = None,
+    pseudo_rkl_damp_struct_ce: bool = True,
     use_bf16: bool = False,
     device: Optional[torch.device] = None,
 ) -> Tuple[Dict[str, torch.Tensor], Dict[str, Any]]:
@@ -2784,10 +2867,26 @@ def forward_and_loss_v2(
         # and/or expressive tokens (dyn-*, hairpin-*, slur-*, tie-*, art-*, fermata, stacc, accent, tenuto, ottava-*).
         # Passed directly into model.compute_loss so F.cross_entropy runs ONCE instead of twice.
         # Default 1.0 leaves ce_token_weights=None (zero overhead & 100% bit-identical to unweighted CE).
+        rkl_w = float(pseudo_struct_rkl_weight)
+        bsz_rkl = int(tgt_out_raw.shape[0])
+        if domains is not None:
+            pseudo_idx_list = [i for i, d in enumerate(domains) if _is_pseudo_domain(d)]
+        else:
+            pseudo_idx_list = list(range(bsz_rkl)) if rkl_w > 0.0 else []
         st_w = float(state_token_loss_weight)
         ex_w = float(expr_token_loss_weight)
         ce_token_weights: Optional[torch.Tensor] = None
         sr_w = float(struct_token_loss_weight)
+        if (
+            rkl_w > 0.0
+            and bool(pseudo_rkl_damp_struct_ce)
+            and sr_w > 1.0
+            and pseudo_idx_list
+        ):
+            # Eliminate 12:1 gradient tug-of-war on real_hw_pseudo rows where
+            # struct_token_loss_weight (e.g. 3.0) pulls toward noisy pseudo structural
+            # tokens while EXP-U05 Reverse-KL (e.g. 0.25) locks them to the frozen ref.
+            sr_w = 1.0
         if st_w != 1.0 or ex_w != 1.0 or sr_w != 1.0:
             s_logits: torch.Tensor = out["logits"]
             ce_token_weights = build_ce_token_weights(
@@ -3146,22 +3245,18 @@ def forward_and_loss_v2(
         losses["kd_loss"] = kd_loss
         losses["kd_gate_frac"] = kd_gate_frac
 
-        # EXP-U05 KL-Lock: opt-in Reverse-KL (beta=0.0) against frozen ref on structural tokens
-        # of `real_hw_pseudo` rows so pseudo-label updates cannot drift syntax or inflate CFR_HWM.
-        rkl_w = float(pseudo_struct_rkl_weight)
+        # EXP-U05 KL-Lock: opt-in Reverse-KL (beta=0.0) against frozen ref (or zero-VRAM EMA shadow)
+        # on structural tokens of `real_hw_pseudo` rows so pseudo-label updates cannot drift syntax
+        # or inflate CFR_HWM.
         ref_m = pseudo_ref_model if pseudo_ref_model is not None else teacher_v1
-        if rkl_w > 0.0 and ref_m is None:
+        use_ema_ref = (pseudo_ref_model is None) and (pseudo_ref_ema is not None)
+        if rkl_w > 0.0 and ref_m is None and not use_ema_ref:
             raise RuntimeError(
                 "--pseudo-struct-rkl-weight > 0 requires a frozen reference model "
-                "(pseudo_ref_model or teacher_v1), got None! Refusing silent no-op."
+                "(pseudo_ref_model, pseudo_ref_ema, or teacher_v1), got None! Refusing silent no-op."
             )
-        if rkl_w > 0.0 and ref_m is not None:
-            bsz_rkl = int(tgt_out_raw.shape[0])
-            if domains is not None:
-                pseudo_idx_list = [i for i, d in enumerate(domains) if _is_pseudo_domain(d)]
-            else:
-                pseudo_idx_list = list(range(bsz_rkl))
-            rkl_loss = s_logits_raw.new_zeros(())
+        rkl_loss = s_logits_raw.new_zeros(())
+        if rkl_w > 0.0 and (ref_m is not None or use_ema_ref):
             if pseudo_idx_list:
                 p_idx = torch.tensor(pseudo_idx_list, device=dev, dtype=torch.long)
                 s_logits_p = s_logits_raw.index_select(0, p_idx)
@@ -3179,23 +3274,42 @@ def forward_and_loss_v2(
                     with torch.no_grad():
                         ref_imgs = images.index_select(0, p_idx)
                         ref_tgt_in = tgt_in.index_select(0, p_idx)
-                        ref_is_v2 = isinstance(ref_m, UniOMRv2Net)
-                        if ref_is_v2:
-                            ref_out = ref_m(
-                                ref_imgs,
-                                ref_tgt_in,
-                                return_aux=False,
-                                return_mtp=False,
-                            )
+                        if use_ema_ref:
+                            assert pseudo_ref_ema is not None
+                            was_training = model.training
+                            model.eval()
+                            try:
+                                ref_out = torch.func.functional_call(
+                                    model,
+                                    pseudo_ref_ema.shadow,
+                                    args=(ref_imgs, ref_tgt_in),
+                                    kwargs={"return_aux": False, "return_mtp": False},
+                                )
+                            finally:
+                                model.train(was_training)
                         else:
-                            ref_out = ref_m(
-                                ref_imgs,
-                                ref_tgt_in,
-                                keep_ratio_override=0.45,
-                                return_aux=False,
-                                return_mtp=False,
-                                compute_ink_recall=False,
-                            )
+                            assert ref_m is not None
+                            # Guard against FP32 input vs BF16 ref weights when autocast is off (e.g. CPU)
+                            _ref_param = next(ref_m.parameters(), None)
+                            if _ref_param is not None and ref_imgs.dtype != _ref_param.dtype and not use_bf16:
+                                ref_imgs = ref_imgs.to(dtype=_ref_param.dtype)
+                            ref_is_v2 = isinstance(ref_m, UniOMRv2Net)
+                            if ref_is_v2:
+                                ref_out = ref_m(
+                                    ref_imgs,
+                                    ref_tgt_in,
+                                    return_aux=False,
+                                    return_mtp=False,
+                                )
+                            else:
+                                ref_out = ref_m(
+                                    ref_imgs,
+                                    ref_tgt_in,
+                                    keep_ratio_override=0.45,
+                                    return_aux=False,
+                                    return_mtp=False,
+                                    compute_ink_recall=False,
+                                )
                         ref_logits = ref_out["logits"]
                         del ref_out
                     ref_v = int(ref_logits.shape[-1])
@@ -3214,11 +3328,12 @@ def forward_and_loss_v2(
                         rkl_targets,
                         beta=0.0,
                         temp=float(pseudo_struct_rkl_temp),
+                        ignore_index=pad_tok_rkl,
                         return_gate_frac=False,
                     )
                     del ref_logits
                     losses["loss"] = losses["loss"] + rkl_w * rkl_loss
-            losses["pseudo_struct_rkl_loss"] = rkl_loss
+        losses["pseudo_struct_rkl_loss"] = rkl_loss
 
     return losses, out
 
@@ -5303,33 +5418,6 @@ def run_train_v2(args: argparse.Namespace) -> Dict[str, Any]:
             flush=True,
         )
 
-    # Frozen reference model for EXP-U05 KL-Lock (--pseudo-struct-rkl-weight > 0)
-    pseudo_rkl_w = float(getattr(args, "pseudo_struct_rkl_weight", 0.0) or 0.0)
-    pseudo_ref_model: Optional[nn.Module] = None
-    if pseudo_rkl_w > 0.0:
-        if teacher_v1 is not None:
-            pseudo_ref_model = teacher_v1
-        elif rlvr_ref_model is not None:
-            pseudo_ref_model = rlvr_ref_model
-        else:
-            _pr = UniOMRv2Net(cfg).to(device)
-            if getattr(args, "init_from", None):
-                load_v2_checkpoint(_pr, args.init_from, encoder_only=False)
-            else:
-                _pr.load_state_dict(model.state_dict(), strict=True)
-            if use_bf16 and device.type == "cuda":
-                _pr = _pr.to(dtype=torch.bfloat16)
-            _pr.eval()
-            for p_ref in _pr.parameters():
-                p_ref.requires_grad_(False)
-            pseudo_ref_model = _pr
-        print(
-            f"[UniOMRv2 EXP-U05 KL-Lock] loaded frozen pseudo_ref_model "
-            f"(weight={pseudo_rkl_w:.3f}, temp={float(getattr(args, 'pseudo_struct_rkl_temp', 1.0)):.2f}, "
-            f"src={'teacher_v1' if pseudo_ref_model is teacher_v1 else ('init_from' if getattr(args, 'init_from', None) else 'model_clone')})",
-            flush=True,
-        )
-
     opt = build_optimizer_v2(
         model,
         optimizer_name=args.optimizer,
@@ -5452,6 +5540,38 @@ def run_train_v2(args: argparse.Namespace) -> Dict[str, Any]:
         print(
             f"[UniOMRv2 resume] resuming from global step {start_step}/{steps} "
             f"(best_val_ser={resumed_best_val_ser:.4f}, best_ema_ser={resumed_best_ema_ser:.4f})",
+            flush=True,
+        )
+
+    # Frozen reference model (or zero-VRAM GPUEmaShadow) for EXP-U05 KL-Lock (--pseudo-struct-rkl-weight > 0).
+    # Initialized AFTER gpu_ema creation & --resume EMA restore so --pseudo-rkl-use-ema and
+    # --resume EMA fallback have the restored shadow, and AFTER build_optimizer_v2(model) so
+    # pseudo_ref_model has 0 optimizer params.
+    pseudo_rkl_w = float(getattr(args, "pseudo_struct_rkl_weight", 0.0) or 0.0)
+    pseudo_rkl_damp_struct_ce = not bool(getattr(args, "no_pseudo_rkl_damp_struct_ce", False))
+    pseudo_ref_model, pseudo_ref_ema, _pseudo_rkl_src = build_pseudo_ref_model(
+        cfg=cfg,
+        model=model,
+        device=device,
+        use_bf16=use_bf16,
+        pseudo_rkl_w=pseudo_rkl_w,
+        use_ema=bool(getattr(args, "pseudo_rkl_use_ema", False)),
+        gpu_ema=gpu_ema,
+        ref_ckpt=getattr(args, "pseudo_rkl_ref_ckpt", None),
+        teacher_v1=teacher_v1,
+        rlvr_ref_model=rlvr_ref_model,
+        init_from=getattr(args, "init_from", None),
+        is_resume=(resume_ckpt is not None),
+    )
+    if pseudo_rkl_w > 0.0:
+        _ref_p0 = next(pseudo_ref_model.parameters(), None) if pseudo_ref_model is not None else None
+        _ref_dtype = str(_ref_p0.dtype) if _ref_p0 is not None else "ema_shadow(0_extra_vram)"
+        _ref_n = sum(p.numel() for p in pseudo_ref_model.parameters()) if pseudo_ref_model is not None else 0
+        print(
+            f"[UniOMRv2 EXP-U05 KL-Lock] active (weight={pseudo_rkl_w:.3f}, "
+            f"temp={float(getattr(args, 'pseudo_struct_rkl_temp', 1.0)):.2f}, "
+            f"src={_pseudo_rkl_src}, ref_params={_ref_n:,}, ref_dtype={_ref_dtype}, "
+            f"damp_struct_ce={pseudo_rkl_damp_struct_ce})",
             flush=True,
         )
 
@@ -6071,6 +6191,8 @@ def run_train_v2(args: argparse.Namespace) -> Dict[str, Any]:
                         pseudo_struct_rkl_weight=float(getattr(args, "pseudo_struct_rkl_weight", 0.0)),
                         pseudo_struct_rkl_temp=float(getattr(args, "pseudo_struct_rkl_temp", 1.0)),
                         pseudo_ref_model=pseudo_ref_model,
+                        pseudo_ref_ema=pseudo_ref_ema,
+                        pseudo_rkl_damp_struct_ce=pseudo_rkl_damp_struct_ce,
                         use_bf16=use_bf16,
                         device=device,
                     )
@@ -6665,6 +6787,24 @@ def build_arg_parser() -> argparse.ArgumentParser:
         type=float,
         default=1.0,
         help="EXP-U05 KL-Lock: softmax temperature for structural Reverse-KL (default 1.0)",
+    )
+    p.add_argument(
+        "--pseudo-rkl-ref-ckpt",
+        type=str,
+        default=None,
+        help="EXP-U05 KL-Lock: explicit frozen reference checkpoint path (survives --resume; overrides init-from/model clone)",
+    )
+    p.add_argument(
+        "--pseudo-rkl-use-ema",
+        action="store_true",
+        default=False,
+        help="EXP-U05 KL-Lock: use device-resident GPUEmaShadow via functional_call as reference (0 extra model VRAM; requires --gpu-ema-decay > 0)",
+    )
+    p.add_argument(
+        "--no-pseudo-rkl-damp-struct-ce",
+        action="store_true",
+        default=False,
+        help="EXP-U05 KL-Lock: disable automatic damping of --struct-token-loss-weight to 1.0 on batches containing real_hw_pseudo rows",
     )
     # Wave-A EXP-A01 & EXP-A12 opt-in zero-init architectural modules (ALL default False)
     p.add_argument(
