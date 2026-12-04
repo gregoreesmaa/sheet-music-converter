@@ -3215,10 +3215,25 @@ def build_eyeball_montage(
     nrows = max(1, math.ceil(len(chosen) / cols))
     canvas = Image.new("RGB", (cols * cell_w, nrows * (cell_h + header_h)), (240, 240, 245))
     draw = ImageDraw.Draw(canvas)
+    font = ImageFont.load_default()
+    _font_cands: List[str] = []
     try:
-        font = ImageFont.truetype(r"C:\Windows\Fonts\arial.ttf", 15)
+        import matplotlib  # type: ignore
+        _mpl_f = pathlib.Path(matplotlib.get_data_path()) / "fonts" / "ttf" / "DejaVuSans.ttf"
+        if _mpl_f.is_file():
+            _font_cands.append(str(_mpl_f))
     except Exception:
-        font = ImageFont.load_default()
+        pass
+    for _of_dir in (pathlib.Path(r"D:\tmp\open_fonts"), pathlib.Path(r"C:\Program Files\MuseScore 4\fonts")):
+        if _of_dir.is_dir():
+            _font_cands.extend(str(p) for p in sorted(_of_dir.rglob("*.ttf"))[:4])
+    _font_cands.append(r"C:\Windows\Fonts\arial.ttf")
+    for _fc in _font_cands:
+        try:
+            font = ImageFont.truetype(_fc, 15)
+            break
+        except Exception:
+            continue
 
     for idx, r in enumerate(chosen):
         col = idx % cols

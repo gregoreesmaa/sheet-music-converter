@@ -261,6 +261,7 @@ def main() -> int:
                     err_counts["strict_bekern_full_fail"] += 1
                     continue
                 row["source_id"] = f"iter24_p1_boost_{row.get('source_id', 'hwsim')}"
+                row["license"] = b5k.infer_upstream_license(row["source_id"], row.get("group", ""))
                 mf.write(json.dumps(row, ensure_ascii=False) + "\n")
                 mf.flush()
                 kept += 1

@@ -68,7 +68,32 @@ TITLES = [
     "Evening Tide", "Wooden Floor", "Final Curtain", "Golden Rain",
 ]
 
-FONT_CANDIDATES = [
+def _discover_open_fonts() -> List[str]:
+    """Prefer SIL OFL / Apache-2.0 / DejaVu open fonts before Windows system font fallback."""
+    out: List[str] = []
+    for root in (
+        pathlib.Path(r"D:\tmp\open_fonts"),
+        pathlib.Path(r"C:\Program Files\MuseScore 4\fonts"),
+        pathlib.Path(r"C:\Program Files\MuseScore 4\share\fonts"),
+    ):
+        if root.is_dir():
+            for ext in ("*.ttf", "*.otf"):
+                for p in sorted(root.rglob(ext)):
+                    out.append(str(p))
+    try:
+        import matplotlib  # type: ignore
+        mpl_ttf = pathlib.Path(matplotlib.get_data_path()) / "fonts" / "ttf"
+        for name in ("DejaVuSansMono.ttf", "DejaVuSans.ttf", "DejaVuSans-Bold.ttf", "DejaVuSerif.ttf"):
+            fp = mpl_ttf / name
+            if fp.is_file():
+                out.append(str(fp))
+    except Exception:
+        pass
+    return out
+
+
+OPEN_FONT_CANDIDATES = _discover_open_fonts()
+FONT_CANDIDATES = OPEN_FONT_CANDIDATES or [
     r"C:\Windows\Fonts\consola.ttf",
     r"C:\Windows\Fonts\cour.ttf",
     r"C:\Windows\Fonts\arial.ttf",

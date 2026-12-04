@@ -136,6 +136,41 @@ def _pin_decorative_off(style_obj: Any) -> Any:
     return style_obj
 
 
+def infer_upstream_license(pool_tag: str, score_ref: Any) -> str:
+    """Propagate accurate SPDX license from upstream corpus (LegalAudit-03/04).
+
+    - CC-BY-4.0: Bach_chorale_FB (`bach_t4_fb` / `t4_bach_fb`), NIFC (`nifc-chopin`,
+      `nifc-polish`), OpenScore (`openscore`, `lieder`, `stringquartets`, `orchestra`),
+      and `intl_pd` (`digital_scores_intl` mixes CC-BY-4.0 & PDM).
+    - PDM-1.0: Public-domain engraving corpora (`pd_general`, `pd_landscape`).
+    - CC0-1.0: Synthetic / CC0 pools (`nonlatin`, `jazz_slash`, `multiling_l3`,
+      `instruments`, `perc_tab_rare`).
+    """
+    low = f"{pool_tag} {score_ref}".lower()
+    if any(
+        tok in low
+        for tok in (
+            "bach_t4_fb",
+            "t4_bach_fb",
+            "bach-chorales-fb",
+            "bach_chorale_fb",
+            "nifc",
+            "chopin",
+            "polish",
+            "openscore",
+            "lieder",
+            "stringquartets",
+            "kernscores",
+            "intl_pd",
+            "digital_scores_intl",
+        )
+    ):
+        return "CC-BY-4.0"
+    if any(tok in low for tok in ("pd_general", "pd_landscape", "digital_scores_pd", "pdmx")):
+        return "PDM-1.0"
+    return "CC0-1.0"
+
+
 def _sample_dpi_bucket(rng: random.Random, n_parts: int) -> Tuple[str, int, Tuple[int, int], Tuple[int, int]]:
     eligible = [b for b in DPI_BUCKETS if n_parts <= b[5]]
     if not eligible:
@@ -364,7 +399,7 @@ def _render_one(job: Dict[str, Any]) -> Dict[str, Any]:
             "bekerns": final_bekerns,
             "layer_mask": 15,
             "domain": "hw_sim",
-            "license": "CC0-1.0",
+            "license": infer_upstream_license(pool_tag, score_p),
             "source_id": f"hwsim_v01019_{pool_tag}",
             "xml_ref": None,
             "generator": "hw-score-sim@0.10.19",

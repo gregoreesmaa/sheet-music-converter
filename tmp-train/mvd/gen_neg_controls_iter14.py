@@ -47,7 +47,7 @@ DEFAULT_PHOTO_DEGRADE_BIN = REPO_ROOT / "data-gen" / "photo-degrade" / "target" 
 DEFAULT_TEMP_ROOT = Path(r"D:\tmp\rerender_full\tmp")
 MAX_IMAGE_WIDTH = 2480
 GENERATOR_ID = "neg_controls_v3@3.0"
-DEFAULT_LICENSE = "CC0 1.0"
+DEFAULT_LICENSE = "CC0-1.0"
 DEFAULT_SOURCE_ID = "neg_controls_v3"
 
 # Canonical 14 fields required by VARIANCE.md v3 §6.2
@@ -93,7 +93,43 @@ LANDSCAPE_BUCKETS: Tuple[Tuple[int, int], ...] = (
 
 ALL_HW_BUCKETS: Tuple[Tuple[int, int], ...] = PORTRAIT_BUCKETS + LANDSCAPE_BUCKETS
 
-WINDOWS_FONT_CANDIDATES = [
+def _discover_open_fonts() -> List[str]:
+    """Prefer SIL OFL / Apache-2.0 / Bitstream Vera (DejaVu) open fonts before Windows system fonts."""
+    out: List[str] = []
+    # 1. Dedicated open_fonts dir & MuseScore bundled open fonts (Edwin, Libertinus, Carlito, Leland)
+    for root in (
+        Path(r"D:\tmp\open_fonts"),
+        Path(r"C:\Program Files\MuseScore 4\fonts"),
+        Path(r"C:\Program Files\MuseScore 4\share\fonts"),
+    ):
+        if root.is_dir():
+            for ext in ("*.ttf", "*.otf"):
+                for p in sorted(root.rglob(ext)):
+                    out.append(str(p))
+    # 2. Bundled matplotlib DejaVu / STIX open fonts (always present in .venv)
+    try:
+        import matplotlib  # type: ignore
+        mpl_ttf = Path(matplotlib.get_data_path()) / "fonts" / "ttf"
+        for name in (
+            "DejaVuSerif.ttf",
+            "DejaVuSerif-Bold.ttf",
+            "DejaVuSerif-Italic.ttf",
+            "DejaVuSans.ttf",
+            "DejaVuSans-Bold.ttf",
+            "DejaVuSansMono.ttf",
+            "STIXGeneral.ttf",
+        ):
+            fp = mpl_ttf / name
+            if fp.is_file():
+                out.append(str(fp))
+    except Exception:
+        pass
+    return out
+
+
+OPEN_FONT_CANDIDATES: List[str] = _discover_open_fonts()
+
+WINDOWS_FONT_CANDIDATES = OPEN_FONT_CANDIDATES + [
     r"C:\Windows\Fonts\times.ttf",
     r"C:\Windows\Fonts\timesi.ttf",
     r"C:\Windows\Fonts\timesbd.ttf",
@@ -110,8 +146,8 @@ WINDOWS_FONT_CANDIDATES = [
     r"C:\Windows\Fonts\cour.ttf",
 ]
 
-# Subset with broad Latin-Extended / Nordic / Baltic / Slavic glyph coverage
-UNICODE_FONT_CANDIDATES = [
+# Subset with broad Latin-Extended / Nordic / Baltic / Slavic glyph coverage (open fonts preferred)
+UNICODE_FONT_CANDIDATES = OPEN_FONT_CANDIDATES + [
     r"C:\Windows\Fonts\arial.ttf",
     r"C:\Windows\Fonts\times.ttf",
     r"C:\Windows\Fonts\georgia.ttf",
@@ -680,11 +716,11 @@ def _render_text_page(
         title = rng.choice(TITLES)
         opus = f"Op. {rng.randint(1, 135)}, No. {rng.randint(1, 6)}"
         pub = rng.choice([
-            "LEIPZIG: BREITKOPF & HÄRTEL",
-            "PARIS: DURAND & FILS, ÉDITEURS",
-            "WIEN: UNIVERSAL EDITION",
-            "LONDON: NOVELLO & CO., LTD.",
-            "BERLIN: N. SIMROCK",
+            "LEIPZIG: ARCHIV-VERLAG",
+            "PARIS: ÉDITIONS DU NORD",
+            "WIEN: DONAU-EDITION",
+            "LONDON: THAMES MUSIC PRESS",
+            "BERLIN: SPREE-VERLAG",
         ])
 
         def _draw_centered(y_pos: int, txt: str, fnt: ImageFont.ImageFont) -> None:

@@ -65,7 +65,32 @@ PARAGRAPHS = [
     "Performance Time: approximately 28 minutes. Intermission will follow the conclusion of the quartet. Please silence all electronic devices before the concert begins.",
 ]
 
-FONT_CANDIDATES = [
+def _discover_open_fonts() -> List[str]:
+    """Prefer SIL OFL / Apache-2.0 / DejaVu open fonts before Windows system font fallback."""
+    out: List[str] = []
+    for root in (
+        pathlib.Path(r"D:\tmp\open_fonts"),
+        pathlib.Path(r"C:\Program Files\MuseScore 4\fonts"),
+        pathlib.Path(r"C:\Program Files\MuseScore 4\share\fonts"),
+    ):
+        if root.is_dir():
+            for ext in ("*.ttf", "*.otf"):
+                for p in sorted(root.rglob(ext)):
+                    out.append(str(p))
+    try:
+        import matplotlib  # type: ignore
+        mpl_ttf = pathlib.Path(matplotlib.get_data_path()) / "fonts" / "ttf"
+        for name in ("DejaVuSerif.ttf", "DejaVuSerif-Bold.ttf", "DejaVuSans.ttf", "STIXGeneral.ttf"):
+            fp = mpl_ttf / name
+            if fp.is_file():
+                out.append(str(fp))
+    except Exception:
+        pass
+    return out
+
+
+OPEN_FONT_CANDIDATES = _discover_open_fonts()
+FONT_CANDIDATES = OPEN_FONT_CANDIDATES or [
     r"C:\Windows\Fonts\times.ttf",
     r"C:\Windows\Fonts\georgia.ttf",
     r"C:\Windows\Fonts\palai.ttf",
