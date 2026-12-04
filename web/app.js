@@ -65,8 +65,9 @@ sendClientLog('info', 'client_boot', {
 });
 
 // DOM refs
-const DEFAULT_MODEL_KEY = 'iter23_s2_2k';
+const DEFAULT_MODEL_KEY = 'exp_l3_200';
 const MODEL_DIRS = {
+  exp_l3_200: './models/exp_l3_200',
   iter23_s2_2k: './models/iter23_s2_2k',
   exp_l1_400: './models/exp_l1_400',
   iter18_s2_4k: './models/iter18_s2_4k',
