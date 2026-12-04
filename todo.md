@@ -314,6 +314,28 @@ Formalized from the 10-scout unlabeled HW ideation sprint (`ad24f75`); scheduled
 | **`EXP-U11`** | T4 (Safe SSL) | [`exp-u11-ink-sinkhorn-uda-and-cut-refiner`](experiments/2026-12-04T03-45-exp-u11-ink-sinkhorn-uda-and-cut-refiner/PLAN.md) | Local RTX 4080S / Colab A100 | `iter23_s2 2k` EMA | `QUEUED` | P1: `HW11 >= +2.0 pp`; P2: `<=0.75 px` & `<=2%` edit-dist drift | Ink-routed Sinkhorn OT + locked refiner (`+4–8 pp` HW F1) |
 | **`EXP-U12`** | T4 (Struct Aux) | [`exp-u12-dp-radon-struct-aux-hard-neg`](experiments/2026-12-04T03-45-exp-u12-dp-radon-struct-aux-hard-neg/PLAN.md) | Local CPU (`1.5h` extract) + `<3%` train | Phase 0: `READY`; Phase 1: `iter23_s2 2k` | `READY` (CPU extract) | `>=95%` staff-band recall, `4→3` drops `-40–60%`, `24/24` NC | Cuts `4→3` drops `40–60%`, locks `NMHR = 0.0%` |
 
+## Architectural HW-Boost Experiment DAG Queue (EXP-A01 .. EXP-A12)
+
+Formalized architectural upgrades targeting `UniOMR` handwritten & dense-score bottlenecks (`iter23_s2 6k` -> `iter24` -> `UniOMR v3` / `iter25`); ranked into Waves A/B/C by proxy speed, zero-risk warm-start safety, and expected HW lift.
+
+| ID | Priority Tier | Architecture Upgrade & Plan | +Params | Provider & Proxy Cost | Dependencies | Status | Go/No-Go Gate (NS v0.3 + Suite31) | Projected HW Lift |
+|---|---|---|---|---|---|---|---|---|
+| **`EXP-A08`** | Wave A (Fastest / Zero-Risk) | [`BD3-MeasureRepair` + `HeaderVerifyHead`](experiments/2026-12-04T09-15-exp-a08-bd3-measure-repair-header-verify/PLAN.md) | `+2.1M` | Colab A100 **25 min** (frozen-backbone proxy) | `iter23_s2 6k` EMA | `READY` (after `iter23_s2 6k`) | `HW11 >= +2.5 pp & CFR_HWM -5%` | `+8–14 pp HW11` |
+| **`EXP-A12`** | Wave A (Fastest / Zero-Risk) | [`Vertical-Profile StructureVerifyHead` + `EosProgressGate`](experiments/2026-12-04T09-15-exp-a12-vertical-profile-struct-verify-eos-gate/PLAN.md) | `+0.55M` | Colab A100 `35 min` | `iter23_s2 6k` EMA | `READY` (after `iter23_s2 6k`) | `k421/d810 sys MAE < 0.30 & HW11 >= +2.0 pp` | `+4–6 pp HW11` |
+| **`EXP-A06`** | Wave A (Fastest / Zero-Risk) | [`StaffRel-CoordKey` + `StateQuery-FiLM`](experiments/2026-12-04T09-15-exp-a06-staffrel-coordkey-statequery-film/PLAN.md) | `+0.51M` | Colab A100 `45 min` | `iter23_s2 6k` EMA | `READY` (after `iter23_s2 6k`) | `HW11 >= +2.5 pp & HWM >= +3.0` | `+8–13 pp HW11` |
+| **`EXP-A01`** | Wave A (Fastest / Zero-Risk) | [`ColumnarStaffRectifier`](experiments/2026-12-04T09-15-exp-a01-columnar-staff-rectifier/PLAN.md) | `+0.08M` | Colab A100 `40 min` | `iter23_s2 6k` EMA | `READY` (after `iter23_s2 6k`) | `HW11 >= +1.5 pp & <0.5 ms` | `+3.5–5.5 pp HW11` |
+| **`EXP-A10`** | Wave B (Domain / Bleed / OCR) | [`DomainRoutedFFN` Parallel HW-LoRA SwiGLU Experts](experiments/2026-12-04T09-15-exp-a10-domain-routed-hw-ffn-experts/PLAN.md) | `+6.0M` | Colab A100 `45 min` | `iter23_s2 6k` / Wave A | `QUEUED` | `HW11 >= +2.0 pp & PR >= 0.978` | `+4–7 pp HW11` |
+| **`EXP-A02`** | Wave B (Domain / Bleed / OCR) | [`InkBleedFrontend` + Bleed-Aware Router Gate](experiments/2026-12-04T09-15-exp-a02-ink-bleed-frontend-router-gate/PLAN.md) | `+0.18M` | Colab A100 `40 min` | `iter23_s2 6k` / Wave A | `QUEUED` | `HW11_photo >= +2.0 pp` | `+5–8 pp photo HW` |
+| **`EXP-A11`** | Wave B (Domain / Bleed / OCR) | [`TextBandROIBridge` Stride-4/8 OCR Head](experiments/2026-12-04T09-15-exp-a11-textband-roi-ocr-bridge/PLAN.md) | `+2.8M` | Colab A100 `45 min` | `iter23_s2 6k` / Wave A | `QUEUED` | `NS v0.3 s_expr_text_nonempty >= 0.35` | `0.02 -> 0.50–0.70+ text` |
+| **`EXP-A03`** | Wave B (Domain / Bleed / OCR) | [`/4+/8+/16` Multi-Scale Context Pyramid + `PatchMerger1x2`](experiments/2026-12-04T09-15-exp-a03-multiscale-pyramid-patchmerger1x2/PLAN.md) | `+0.52M` | Colab A100 `45 min` | `iter23_s2 6k` / Wave A | `QUEUED` | `HW11 >= +1.5 pp` | `+3–5 pp HW11` |
+| **`EXP-A04`** | Wave C (`UniOMR v3` / `iter25`) | [`SystemLayoutDetector` + `SysSlotEmbedder` + Vertical Band Bias](experiments/2026-12-04T09-15-exp-a04-system-layout-detector-cursor-band/PLAN.md) | `+2.1M` | Colab A100 `50 min` | `iter23_s2 6k` / `iter24` | `QUEUED` (`UniOMR v3` / `iter25`) | `HW11 >= +2.5 pp & orch CFs -30%` | `+5–8 pp HW11` |
+| **`EXP-A05`** | Wave C (`UniOMR v3` / `iter25`) | [`SysZoomROI` Differentiable `P2/P3` High-Res System-Zoom](experiments/2026-12-04T09-15-exp-a05-syszoom-roi-align/PLAN.md) | `+4.2M` | Colab A100 `1h` | `EXP-A04` | `QUEUED` (`UniOMR v3` / `iter25`) | `HW11_photo >= +3.0 pp & HWM >= +4.0` | `+8–12 pp HW11` |
+| **`EXP-A07`** | Wave C (`UniOMR v3` / `iter25`) | [`Scribe-VICM` Zero-Grad Scribe In-Context Memory](experiments/2026-12-04T09-15-exp-a07-scribe-vicm-incontext-memory/PLAN.md) | `+1.21M` | Colab A100 `45 min` | `iter23_s2 6k` / `iter24` | `QUEUED` (`UniOMR v3` / `iter25`) | `>= +2.0 pp HW11 w/ sibling ref` | `+4–7 pp multi-page HW` |
+| **`EXP-A09`** | Wave C (`UniOMR v3` / `iter25`) | [`Skel2Measure` Skeleton-First Parallel System Decode](experiments/2026-12-04T09-15-exp-a09-skel2measure-parallel-system-decode/PLAN.md) | `+0.02M` | Colab A100 `45 min` | `iter23_s2 6k` / `iter24` | `QUEUED` (`UniOMR v3` / `iter25`) | `HW11 >= +1.5 pp & >=1.5× speed` | `+3–6 pp HW11` |
+
+> **Standing Rule (Architecture Proxies):** All architectural proxies evaluate on **NorthStar v0.3 (`261p`) + `suite31_hw` (`90p`) ONLY** (NorthStar v0.2 is retired).
+> Every upgrade MUST preserve **zero-init warm-start parity** from `iter23_s2` / `iter24` (identical step-0 logits & loss before fine-tuning) so each proxy isolates its architectural delta cleanly.
+
 ### Finished-experiment conclusions 2026-11-30 / 2026-12-02
 | experiment | verdict | note |
 |---|---|---|
