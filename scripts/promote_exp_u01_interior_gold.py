@@ -59,6 +59,7 @@ PHOTO_BIN = REPO_ROOT / "data-gen" / "photo-degrade" / "target" / "release" / "p
 DEFAULT_IN = pathlib.Path(r"D:\tmp\exp_u01_interior_gold_pilot\verified_interior_gold.jsonl")
 DEFAULT_OUT = pathlib.Path(r"D:\tmp\exp_u01_interior_gold_promoted")
 V03_BLOCKLIST = pathlib.Path(r"D:\tmp\northstar-eval-pack-v0.3\v03_eval_blocklist.json")
+VAULT60_BLOCKLIST = MVD_DIR / "vault60_blocklist.json"
 
 BANNED_POETS = ("lc6245973", "lc6198815", "lc6990723")
 QUARANTINE_SUBS = (
@@ -140,31 +141,177 @@ def _slice_xml_measures(xml_bytes: bytes, m_start: int, m_end: int) -> Optional[
     return ET.tostring(root, encoding="unicode")
 
 
+def _compute_adaptive_ink(hw_gray: np.ndarray) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Sauvola-like local adaptive ink extraction for clean AND aged/dark sepia archival scans.
+
+    Returns:
+        ink_bin: uint8 (0/1) binary ink mask
+        ink_float: float32 [0, 1] normalized continuous ink intensity
+        paper_mask: bool mask of valid paper region (excludes dark archival desk borders)
+    """
+    h, w = hw_gray.shape[:2]
+    f = hw_gray.astype(np.float32)
+    ksize = min(81, max(31, (min(h, w) // 24) | 1))
+    mu = cv2.boxFilter(f, -1, (ksize, ksize), borderType=cv2.BORDER_REPLICATE)
+    mu2 = cv2.boxFilter(f * f, -1, (ksize, ksize), borderType=cv2.BORDER_REPLICATE)
+    sigma = np.sqrt(np.maximum(0.0, mu2 - mu * mu))
+
+    p80 = float(np.percentile(f, 80)) if f.size > 0 else 255.0
+    paper_floor = 60.0 if p80 >= 95.0 else 25.0
+    paper_mask = mu >= paper_floor
+
+    diff = mu - f
+    thr_map = np.maximum(7.0, 0.25 * sigma + 0.045 * mu)
+    ink_bin = ((diff > thr_map) & paper_mask).astype(np.uint8)
+    ink_float = np.clip(diff / np.maximum(25.0, 0.45 * mu), 0.0, 1.0) * paper_mask.astype(np.float32)
+    return ink_bin, ink_float, paper_mask
+
+
+def _run_fraction_u8(mask: np.ndarray, min_run: int, axis: int) -> float:
+    """Fraction of pixels in contiguous nonzero runs of length >= min_run."""
+    total = int(mask.size)
+    if total == 0:
+        return 0.0
+    if min_run <= 1:
+        return float(np.count_nonzero(mask)) / float(total)
+    mat = (mask > 0) if axis == 1 else (mask > 0).T
+    padded = np.pad(mat, ((0, 0), (1, 1)), mode="constant", constant_values=False)
+    flat = padded.ravel()
+    diff = np.diff(flat.view(np.int8))
+    starts = np.flatnonzero(diff == 1) + 1
+    ends = np.flatnonzero(diff == -1) + 1
+    if starts.size == 0:
+        return 0.0
+    lengths = ends - starts
+    kept = int(lengths[lengths >= min_run].sum())
+    return float(kept) / float(total)
+
+
+def _is_populated_music_page(ink_bin: np.ndarray, paper_mask: np.ndarray) -> bool:
+    """Reject title pages, text-only pages, and blank ruled staff paper before Stage-3."""
+    h, w = ink_bin.shape[:2]
+    my, mx = max(4, h // 25), max(4, w // 25)
+    sub_ink = ink_bin[my : h - my, mx : w - mx]
+    sub_paper = paper_mask[my : h - my, mx : w - mx]
+    if sub_ink.size == 0 or float(np.mean(sub_paper)) < 0.15:
+        return False
+
+    # Restrict to tight paper bounding box if dark desk/border occupies >15% of frame
+    ys_p = np.where(sub_paper.mean(axis=1) > 0.25)[0]
+    xs_p = np.where(sub_paper.mean(axis=0) > 0.25)[0]
+    if ys_p.size < 24 or xs_p.size < 24:
+        return False
+    roi = sub_ink[ys_p[0] : ys_p[-1] + 1, xs_p[0] : xs_p[-1] + 1]
+    rh, rw = roi.shape[:2]
+
+    v_min = max(3, int(0.004 * rh))
+    h_min = max(14, int(0.035 * rw))
+    v_frac = _run_fraction_u8(roi, v_min, axis=0)
+    if v_frac < 0.00055:
+        return False
+
+    h_frac = _run_fraction_u8(roi, h_min, axis=1)
+    if h_frac < 0.0012:
+        # Check small rotations for skewed archival scans
+        center = (rw * 0.5, rh * 0.5)
+        for angle in (-6.0, -3.0, 3.0, 6.0):
+            M = cv2.getRotationMatrix2D(center, angle, 1.0)
+            rot = cv2.warpAffine(roi, M, (rw, rh), flags=cv2.INTER_NEAREST, borderValue=0)
+            cand = _run_fraction_u8(rot, h_min, axis=1)
+            if cand > h_frac:
+                h_frac = cand
+                if h_frac >= 0.0012:
+                    break
+    return h_frac >= 0.0012
+
+
+def _split_tall_band_by_valley(
+    y0: int,
+    y1: int,
+    prof: np.ndarray,
+    med_h: float,
+    min_h: int,
+    depth: int = 0,
+) -> List[Tuple[int, int]]:
+    """Recursively split an over-merged staff band at its deepest interior valley."""
+    bh = y1 - y0
+    if depth >= 4 or bh <= max(int(med_h * 1.95), min_h * 2 + 4):
+        return [(y0, y1)]
+    seg = prof[y0:y1]
+    lo = max(min_h, int(bh * 0.22))
+    hi = min(bh - min_h, int(bh * 0.78))
+    if hi <= lo:
+        return [(y0, y1)]
+    v_rel = lo + int(np.argmin(seg[lo:hi]))
+    left_peak = float(np.max(seg[:v_rel])) if v_rel > 0 else 0.0
+    right_peak = float(np.max(seg[v_rel:])) if v_rel < bh else 0.0
+    v_val = float(seg[v_rel])
+    if min(left_peak, right_peak) > 1e-6 and v_val < 0.72 * min(left_peak, right_peak):
+        split_y = y0 + v_rel
+        return (
+            _split_tall_band_by_valley(y0, split_y, prof, med_h, min_h, depth + 1)
+            + _split_tall_band_by_valley(split_y, y1, prof, med_h, min_h, depth + 1)
+        )
+    return [(y0, y1)]
+
+
 def detect_physical_systems(
     hw_gray: np.ndarray,
     expected_n_staves: int,
 ) -> List[Tuple[int, int]]:
-    """Model-free physical system detector using high-pass horizontal ink projection.
+    """Model-free physical system detector with Sauvola-like adaptive ink normalization,
+    populated-note-ink / title-blank filtering, horizontal-line valley-splitting, and
+    left-margin brace/barline continuity verification.
 
     Returns list of (y0, y1) system row bands on the manuscript page.
     """
     h, w = hw_gray.shape[:2]
-    # High-pass ink map
-    bg = cv2.GaussianBlur(hw_gray.astype(np.float32), (31, 31), 0)
-    ink = ((bg - hw_gray.astype(np.float32)) > 15.0).astype(np.uint8)
-    # Ignore outer 4% border (binding/desk shadows)
-    mx, my = max(4, w // 25), max(4, h // 25)
-    interior = ink[my : h - my, mx : w - mx]
-    row_dens = np.mean(interior, axis=1)
+    if h < 48 or w < 48:
+        return []
 
-    # Smooth horizontal projection slightly to bridge within-staff gaps
-    win = max(5, int(h * 0.008) | 1)
-    smooth = np.convolve(row_dens, np.ones(win) / win, mode="same")
-    thr = max(0.018, float(np.percentile(smooth, 40)) * 1.6)
+    ink_bin, _ink_float, paper_mask = _compute_adaptive_ink(hw_gray)
+    if not _is_populated_music_page(ink_bin, paper_mask):
+        return []
+
+    # Locate main paper sheet via largest connected component of paper_mask (excludes dark desk & color checkers)
+    mx, my = max(4, w // 25), max(4, h // 25)
+    sub_paper = paper_mask[my : h - my, mx : w - mx].astype(np.uint8)
+    n_cc, cc_labels, cc_stats, _ = cv2.connectedComponentsWithStats(sub_paper, connectivity=8)
+    if n_cc <= 1:
+        return []
+    best_cc = 1 + int(np.argmax(cc_stats[1:, cv2.CC_STAT_AREA]))
+    cc_x, cc_y, cc_w, cc_h, cc_area = [int(v) for v in cc_stats[best_cc]]
+    if cc_h < 24 or cc_w < 24 or cc_area < int(sub_paper.size * 0.12):
+        return []
+    py0, py1 = my + cc_y, my + cc_y + cc_h
+    px0, px1 = mx + cc_x, mx + cc_x + cc_w
+    ph, pw = py1 - py0, px1 - px0
+
+    # Zero out any pixels outside the main paper sheet component (and erode 1% to drop dark sheet-edge shadow)
+    sheet_mask = (cc_labels[cc_y : cc_y + cc_h, cc_x : cc_x + cc_w] == best_cc).astype(np.uint8)
+    erode_r = max(3, int(min(ph, pw) * 0.010))
+    if cc_area < int(sub_paper.size * 0.92):
+        sheet_mask = cv2.erode(sheet_mask, np.ones((erode_r * 2 + 1, erode_r * 2 + 1), dtype=np.uint8), iterations=1)
+    roi_ink = (ink_bin[py0:py1, px0:px1] & sheet_mask).astype(np.uint8)
+
+    # Extract horizontal staff lines (1px vertical dilation tolerates slight slant/wobble)
+    v_tol = cv2.dilate(roi_ink, np.ones((3, 1), dtype=np.uint8), iterations=1)
+    h_kw = max(12, int(pw * 0.022))
+    h_lines = cv2.morphologyEx(v_tol, cv2.MORPH_OPEN, np.ones((1, h_kw), dtype=np.uint8))
+
+    h_prof = np.mean(h_lines, axis=1).astype(np.float32)
+    win = max(5, int(ph * 0.006) | 1)
+    smooth = np.convolve(h_prof, np.ones(win, dtype=np.float32) / float(win), mode="same")
+
+    floor = float(np.percentile(smooth, 10))
+    peak = float(np.percentile(smooth, 95))
+    if peak < 0.015:
+        return []
+    thr = max(0.012, floor + 0.16 * (peak - floor))
     active = smooth > thr
 
-    # Extract contiguous vertical ink bands (candidate staves or tightly coupled systems)
-    bands: List[Tuple[int, int]] = []
+    min_staff_h = max(8, int(ph * 0.009))
+    raw_bands: List[Tuple[int, int]] = []
     in_b = False
     b0 = 0
     for y, val in enumerate(active):
@@ -173,37 +320,197 @@ def detect_physical_systems(
             b0 = y
         elif not val and in_b:
             in_b = False
-            if y - b0 >= max(10, int(h * 0.012)):
-                bands.append((b0 + my, y + my))
-    if in_b and (len(active) - b0) >= max(10, int(h * 0.012)):
-        bands.append((b0 + my, len(active) + my))
+            if y - b0 >= min_staff_h:
+                raw_bands.append((b0, y))
+    if in_b and (len(active) - b0) >= min_staff_h:
+        raw_bands.append((b0, len(active)))
 
-    if not bands:
+    if not raw_bands:
         return []
 
-    # If expected_n_staves >= 2 and we detected individual staves, merge nearby staves into systems
-    if expected_n_staves >= 2 and len(bands) >= expected_n_staves:
-        gaps = [bands[i + 1][0] - bands[i][1] for i in range(len(bands) - 1)]
-        if gaps:
-            med_h = float(np.median([b[1] - b[0] for b in bands]))
-            # Group bands if gap < 1.35 * median_band_height, up to expected_n_staves per group
-            merged: List[Tuple[int, int]] = []
-            cur_y0, cur_y1, cur_cnt = bands[0][0], bands[0][1], 1
-            for b0, b1 in bands[1:]:
-                gap = b0 - cur_y1
-                if gap < med_h * 1.35 and cur_cnt < expected_n_staves:
-                    cur_y1 = b1
-                    cur_cnt += 1
-                else:
-                    merged.append((cur_y0, cur_y1))
-                    cur_y0, cur_y1, cur_cnt = b0, b1, 1
-            merged.append((cur_y0, cur_y1))
-            bands = merged
+    # Valley-split any over-merged staff bands
+    med_raw_h = float(np.median([b[1] - b[0] for b in raw_bands]))
+    split_bands: List[Tuple[int, int]] = []
+    for y0, y1 in raw_bands:
+        split_bands.extend(_split_tall_band_by_valley(y0, y1, smooth, med_raw_h, min_staff_h))
 
-    # Filter out tiny header/footer title strips (< 3.5% of page height)
-    min_sys_h = max(24, int(h * 0.035))
-    systems = [(max(0, y0 - 8), min(h, y1 + 8)) for (y0, y1) in bands if (y1 - y0) >= min_sys_h]
-    return systems
+    # Filter out blank unused ruled staves, hairpins, and non-staff text strips
+    v_kh = max(3, int(ph * 0.0045))
+    v_stems = cv2.morphologyEx(roi_ink, cv2.MORPH_OPEN, np.ones((v_kh, 1), dtype=np.uint8))
+    cand_staves: List[Tuple[int, int, int, int, float, float]] = []
+    med_split_h = float(np.median([b[1] - b[0] for b in split_bands]))
+    for y0, y1 in split_bands:
+        bh = y1 - y0
+        if bh < max(min_staff_h, int(med_split_h * 0.45)):
+            continue
+        # Horizontal staff-line span check (reject short text/header rules & hairpins)
+        hl_cols = np.where(h_lines[y0:y1, :].max(axis=0) > 0)[0]
+        if hl_cols.size < max(16, int(pw * 0.28)):
+            continue
+        x_l, x_r = int(hl_cols[0]), int(hl_cols[-1])
+        if (x_r - x_l) < int(pw * 0.32):
+            continue
+        # Populated note-ink metrics (vertical stems + non-horizontal noteheads inside padded band)
+        pad = max(4, int(bh * 0.30))
+        ey0, ey1 = max(0, y0 - pad), min(ph, y1 + pad)
+        v_dens = float(np.mean(v_stems[ey0:ey1, x_l : x_r + 1]))
+        resid = np.clip(
+            roi_ink[ey0:ey1, x_l : x_r + 1].astype(np.int8)
+            - h_lines[ey0:ey1, x_l : x_r + 1].astype(np.int8),
+            0,
+            1,
+        )
+        note_dens = float(np.mean(resid))
+        cand_staves.append((y0, y1, x_l, x_r, v_dens, note_dens))
+
+    if not cand_staves:
+        return []
+
+    # Relative + absolute blank-staff filter (eliminates unused pre-printed staves on manuscript paper)
+    p75_v = float(np.percentile([c[4] for c in cand_staves], 75))
+    p75_n = float(np.percentile([c[5] for c in cand_staves], 75))
+    v_min_thr = max(0.0035, 0.22 * p75_v)
+    n_min_thr = max(0.012, 0.25 * p75_n)
+
+    pop_staves: List[Tuple[int, int]] = []
+    staff_x_spans: List[Tuple[int, int]] = []
+    for y0, y1, x_l, x_r, v_dens, note_dens in cand_staves:
+        if v_dens >= v_min_thr and note_dens >= n_min_thr:
+            pop_staves.append((y0, y1))
+            staff_x_spans.append((x_l, x_r))
+
+    if not pop_staves:
+        return []
+
+    med_sh = float(np.median([b[1] - b[0] for b in pop_staves]))
+    x_left = int(np.percentile([xs[0] for xs in staff_x_spans], 15))
+    x_right = int(np.percentile([xs[1] for xs in staff_x_spans], 85))
+    staff_w = max(32, x_right - x_left)
+
+    # Horizontally dilate ink slightly so slanted barlines and curved braces bridge inter-staff gaps
+    dil_kw = max(3, int(pw * 0.005) | 1)
+    ink_dil = cv2.dilate(roi_ink, np.ones((1, dil_kw), dtype=np.uint8), iterations=1)
+
+    def _pair_connector(idx: int) -> Tuple[bool, float]:
+        """Return (has_vertical_connector, left_margin_fill) between pop_staves[idx] and [idx+1]."""
+        g0 = pop_staves[idx][1]
+        g1 = pop_staves[idx + 1][0]
+        gap = g1 - g0
+        if gap <= 2:
+            return True, 1.0
+        gy0, gy1 = max(0, g0 - 2), min(ph, g1 + 2)
+        if gy1 <= gy0:
+            return True, 1.0
+        # 1. Left-margin brace / bracket / initial barline
+        lx0 = max(0, x_left - max(12, int(staff_w * 0.055)))
+        lx1 = min(pw, x_left + max(16, int(staff_w * 0.095)))
+        left_fill = float(np.max(np.mean(ink_dil[gy0:gy1, lx0:lx1], axis=0))) if lx1 > lx0 else 0.0
+        if left_fill >= 0.55 and gap <= med_sh * 3.0:
+            return True, left_fill
+        # 2. Shared interior / right-margin vertical barlines across the gap
+        ix0 = min(pw - 1, x_left + int(staff_w * 0.12))
+        ix1 = min(pw, x_right + max(8, int(staff_w * 0.035)))
+        if ix1 > ix0 and gap <= med_sh * 2.4:
+            col_fills = np.mean(ink_dil[gy0:gy1, ix0:ix1], axis=0)
+            if float(np.max(col_fills)) >= 0.72:
+                return True, left_fill
+        return False, left_fill
+
+    n_pop = len(pop_staves)
+    gaps = [pop_staves[i + 1][0] - pop_staves[i][1] for i in range(n_pop - 1)]
+    conns = [_pair_connector(i) for i in range(n_pop - 1)]
+    has_conn = [c[0] for c in conns]
+    left_fills = [c[1] for c in conns]
+
+    if expected_n_staves <= 1:
+        # Reject genuine multi-staff scores: must have strong left-margin braces on intra-system pairs
+        # AND distinct unconnected inter-system breaks (or bimodal gaps) so uniform 1-staff partbooks pass
+        strong_left = [lf >= 0.72 for lf in left_fills]
+        has_unconnected_break = any(lf < 0.45 for lf in left_fills)
+        has_bimodal_gaps = (
+            len(gaps) >= 2 and float(max(gaps)) > max(float(min(gaps)) * 1.45, float(min(gaps)) + med_sh * 0.45)
+        )
+        if (
+            n_pop >= 2
+            and sum(strong_left) >= max(1, (n_pop - 1) // 4)
+            and (has_unconnected_break or has_bimodal_gaps or n_pop == 2)
+        ):
+            return []
+        min_sys_h = max(14, int(ph * 0.020))
+        return [
+            (max(0, py0 + y0 - 8), min(h, py0 + y1 + 8))
+            for (y0, y1) in pop_staves
+            if (y1 - y0) >= min_sys_h
+        ]
+
+    # expected_n_staves >= 2
+    if n_pop < expected_n_staves:
+        return []
+    # Hard 1-staff partbook veto: multi-staff scores MUST have physical vertical connectors
+    if not any(has_conn):
+        return []
+
+    # Determine intra-system vs inter-system gap threshold from bimodal gap structure
+    if len(gaps) >= 2:
+        sorted_g = sorted(gaps)
+        g_min, g_max = float(sorted_g[0]), float(sorted_g[-1])
+        # Find largest jump in sorted gaps (bimodal split between intra-system and inter-system gaps)
+        if g_max > max(g_min * 1.45, g_min + med_sh * 0.5):
+            diffs = [sorted_g[i + 1] - sorted_g[i] for i in range(len(sorted_g) - 1)]
+            best_j = int(np.argmax(diffs))
+            gap_split_thr = 0.5 * (sorted_g[best_j] + sorted_g[best_j + 1])
+        else:
+            gap_split_thr = med_sh * 1.60
+    else:
+        gap_split_thr = med_sh * 2.0
+
+    # Group populated staves into systems, respecting both vertical connectors and bimodal gaps
+    groups: List[List[int]] = [[0]]
+    for i in range(n_pop - 1):
+        cur = groups[-1]
+        gap = gaps[i]
+        can_merge = len(cur) < expected_n_staves and (
+            (has_conn[i] and gap <= max(gap_split_thr * 1.15, med_sh * 2.2))
+            or (gap < gap_split_thr and gap <= med_sh * 1.85)
+        )
+        if can_merge:
+            cur.append(i + 1)
+        else:
+            groups.append([i + 1])
+
+    # Keep only complete systems with exact expected_n_staves AND >= 1 physical connector inside
+    complete_groups: List[List[int]] = []
+    for grp in groups:
+        if len(grp) != expected_n_staves:
+            continue
+        if not any(has_conn[idx] for idx in grp[:-1]):
+            continue
+        complete_groups.append(grp)
+
+    if not complete_groups:
+        return []
+
+    # Multi-system inter-system separation check: reject uniform 1-staff partbooks where every gap
+    # looks identical (no unconnected inter-system breaks AND no wider inter-system gaps)
+    if len(complete_groups) >= 2:
+        inter_idxs = [complete_groups[k][-1] for k in range(len(complete_groups) - 1) if complete_groups[k][-1] < len(gaps)]
+        intra_idxs = [idx for grp in complete_groups for idx in grp[:-1]]
+        if inter_idxs and intra_idxs:
+            mean_inter = float(np.mean([gaps[i] for i in inter_idxs]))
+            mean_intra = float(np.mean([gaps[i] for i in intra_idxs]))
+            inter_unconnected = any(left_fills[i] < 0.55 for i in inter_idxs)
+            if (not inter_unconnected) and mean_inter < mean_intra * 1.25:
+                return []
+
+    valid_systems: List[Tuple[int, int]] = []
+    min_sys_h = max(24, int(ph * 0.035))
+    for grp in complete_groups:
+        y0 = pop_staves[grp[0]][0]
+        y1 = pop_staves[grp[-1]][1]
+        if (y1 - y0) >= min_sys_h:
+            valid_systems.append((max(0, py0 + y0 - 8), min(h, py0 + y1 + 8)))
+
+    return valid_systems
 
 
 def _render_verovio_ink_strip(xml_str: str) -> Optional[np.ndarray]:
@@ -292,18 +599,26 @@ def _align_single_page_worker(job: Dict[str, Any]) -> Dict[str, Any]:
         if not systems or len(systems) > 12:
             return {"ok": False, "reason": f"bad_system_count:{len(systems)}"}
 
-        # Prepare high-pass ink map for scoring
-        bg = cv2.GaussianBlur(hw_gray.astype(np.float32), (31, 31), 0)
-        hw_ink = np.clip((bg - hw_gray.astype(np.float32)) / 80.0, 0.0, 1.0)
+        # Prepare adaptive normalized ink map for scoring
+        _ink_bin, hw_ink, _paper_mask = _compute_adaptive_ink(hw_gray)
         xml_bytes = xml_p.read_bytes()
 
-        # Estimate bars per system from manuscript aspect ratio (typically 2..6 bars/system)
+        # Estimate bars per system from manuscript aspect ratio (1..12 bars/system)
         def _crop_sys(y0: int, y1: int) -> Optional[np.ndarray]:
             strip = hw_ink[y0:y1, :]
             xs = np.where(strip.max(axis=0) > 0.25)[0]
             if xs.size < 32:
                 return None
             return strip[:, xs[0] : xs[-1] + 1]
+
+        vrv_cache: Dict[Tuple[int, int], Optional[np.ndarray]] = {}
+
+        def _get_vrv(ms: int, me: int) -> Optional[np.ndarray]:
+            key = (ms, me)
+            if key not in vrv_cache:
+                sl = _slice_xml_measures(xml_bytes, ms, me)
+                vrv_cache[key] = _render_verovio_ink_strip(sl) if sl else None
+            return vrv_cache[key]
 
         # Stage 3: Greedy system-by-system Verovio render-compare with margin abstention
         # For anchor folio, allow m_start in [m_anchor-1 .. m_anchor+1]; for book-prop, exact m_anchor
@@ -327,16 +642,13 @@ def _align_single_page_worker(job: Dict[str, Any]) -> Dict[str, Any]:
                 if crop is None:
                     aborted = True
                     break
-                # Test candidate bar counts 2..7 (or 1..7 if near end of work)
+                # Test candidate bar counts 1..12 (supports dense orchestral & sparse fast-tempo pages)
                 cand_scores: List[Tuple[float, int]] = []
-                min_bars = 1 if (n_meas_dig - m_cur) < 2 else 2
-                max_bars = min(7, n_meas_dig - m_cur + 1)
+                min_bars = 1
+                max_bars = min(12, n_meas_dig - m_cur + 1)
                 for nb in range(min_bars, max_bars + 1):
                     k = m_cur + nb - 1
-                    sl = _slice_xml_measures(xml_bytes, m_cur, k)
-                    if not sl:
-                        continue
-                    vrv = _render_verovio_ink_strip(sl)
+                    vrv = _get_vrv(m_cur, k)
                     if vrv is None:
                         continue
                     sc = _score_system_match(crop, vrv)
@@ -584,14 +896,18 @@ def main() -> int:
     args.out_dir.mkdir(parents=True, exist_ok=True)
     xml_cache = args.out_dir / "_xml_cache"
 
-    # Load eval blocklist
+    # Load eval blocklists (v0.3 + sealed NorthStar-Vault-60)
     bl_set: Set[str] = set()
-    if V03_BLOCKLIST.is_file():
-        d = json.loads(V03_BLOCKLIST.read_text(encoding="utf-8"))
-        for k in ("work_ids", "normalized_titles", "source_sha256s", "image_sha256s"):
-            for x in d.get(k) or []:
-                if len(str(x)) >= 6:
-                    bl_set.add(str(x).strip().lower())
+    for bl_path in (V03_BLOCKLIST, VAULT60_BLOCKLIST):
+        if bl_path.is_file():
+            d = json.loads(bl_path.read_text(encoding="utf-8"))
+            for k in (
+                "work_ids", "normalized_titles", "source_sha256s", "image_sha256s",
+                "manuscript_ids", "source_urls", "page_ids",
+            ):
+                for x in d.get(k) or []:
+                    if len(str(x)) >= 6:
+                        bl_set.add(str(x).strip().lower())
 
     raw_rows = [json.loads(l) for l in args.in_jsonl.open(encoding="utf-8") if l.strip()]
     hi_rows = [

@@ -10,7 +10,11 @@ SCRIPTS_DIR = pathlib.Path(__file__).resolve().parent
 if str(SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPTS_DIR))
 
+import cv2
+import numpy as np
+
 import build_interior_shingle_index as bisi  # type: ignore
+import promote_exp_u01_interior_gold as p01  # type: ignore
 import run_exp_u01_interior_gold_pilot as u01  # type: ignore
 
 
@@ -79,3 +83,105 @@ def test_query_page_hough_recovers_exact_interior_measure_offset(tmp_path: pathl
     assert cands[0]["m_start"] == 15
     assert cands[0]["votes"] == len(target_shingles)
     assert cands[0]["z_score"] >= 10.0
+
+
+def _draw_staff(
+    img: np.ndarray,
+    y_top: int,
+    x0: int,
+    x1: int,
+    ink_val: int,
+    *,
+    line_step: int = 7,
+    populated: bool = True,
+) -> tuple[int, int]:
+    """Draw a 5-line staff, optionally populated with noteheads, stems, and barlines."""
+    for li in range(5):
+        y = y_top + li * line_step
+        cv2.line(img, (x0, y), (x1, y), ink_val, 1)
+    y_bot = y_top + 4 * line_step
+    if populated:
+        for bx in range(x0 + 40, x1 - 20, 110):
+            cv2.line(img, (bx, y_top), (bx, y_bot), ink_val, 2)
+        for nx in range(x0 + 25, x1 - 15, 32):
+            ny = y_top + ((nx * 7) % (4 * line_step))
+            cv2.circle(img, (nx, ny), 4, ink_val, -1)
+            cv2.line(img, (nx + 3, ny), (nx + 3, max(0, ny - 22)), ink_val, 2)
+    return y_top, y_bot
+
+
+def test_detect_physical_systems_aged_dark_sepia_and_blank_title_rejection() -> None:
+    # 1. Dark/aged low-contrast sepia scan (paper ~125, ink ~98, dark desk border ~28)
+    h, w = 1000, 800
+    aged = np.full((h, w), 28, dtype=np.uint8)
+    aged[50 : h - 50, 60 : w - 60] = 125
+    rng = np.random.default_rng(7)
+    aged[50 : h - 50, 60 : w - 60] = np.clip(
+        aged[50 : h - 50, 60 : w - 60].astype(np.int16) + rng.integers(-4, 5, size=(h - 100, w - 120)),
+        0,
+        255,
+    ).astype(np.uint8)
+    for sys_i in range(3):
+        base_y = 110 + sys_i * 270
+        y0, _ = _draw_staff(aged, base_y, 120, 680, 96, populated=True)
+        _, y1 = _draw_staff(aged, base_y + 70, 120, 680, 96, populated=True)
+        # Left-margin brace/barline connecting the 2 staves
+        cv2.line(aged, (118, y0), (118, y1), 94, 3)
+        cv2.line(aged, (680, y0), (680, y1), 94, 2)
+
+    sys_aged = p01.detect_physical_systems(aged, expected_n_staves=2)
+    assert len(sys_aged) == 3
+
+    # 2. Blank ruled staff paper (no notes/stems) -> must reject
+    blank = np.full((h, w), 245, dtype=np.uint8)
+    for i in range(8):
+        _draw_staff(blank, 90 + i * 100, 100, 700, 40, populated=False)
+    assert p01.detect_physical_systems(blank, expected_n_staves=2) == []
+    assert p01.detect_physical_systems(blank, expected_n_staves=1) == []
+
+    # 3. Title / text-only page (short glyphs, no long horizontal staff lines) -> must reject
+    title = np.full((h, w), 245, dtype=np.uint8)
+    for row_i in range(6):
+        cv2.putText(
+            title,
+            "SONATE POUR PIANO OPUS 12",
+            (140, 200 + row_i * 90),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            1.1,
+            25,
+            2,
+        )
+    assert p01.detect_physical_systems(title, expected_n_staves=2) == []
+
+
+def test_detect_physical_systems_cornelius_3st_and_partbook_veto() -> None:
+    # 1. Cornelius Op. 5 layout: 4 systems of 3 staves separated by unused blank ruled staves
+    h, w = 1400, 900
+    page = np.full((h, w), 235, dtype=np.uint8)
+    y_cursor = 90
+    for sys_i in range(4):
+        s0_y0, _ = _draw_staff(page, y_cursor, 110, 790, 45, populated=True)
+        s1_y0, _ = _draw_staff(page, y_cursor + 68, 110, 790, 45, populated=True)
+        _, s2_y1 = _draw_staff(page, y_cursor + 136, 110, 790, 45, populated=True)
+        # Piano brace on staves 2-3 + shared right barline
+        cv2.line(page, (104, s1_y0), (104, s2_y1), 35, 3)
+        cv2.line(page, (790, s0_y0), (790, s2_y1), 40, 2)
+        # Unused blank pre-printed staff between systems
+        _draw_staff(page, y_cursor + 218, 110, 790, 95, populated=False)
+        y_cursor += 300
+
+    sys_3 = p01.detect_physical_systems(page, expected_n_staves=3)
+    assert len(sys_3) == 4
+    # Must NOT accept a 3-staff score as a 1-staff partbook
+    assert p01.detect_physical_systems(page, expected_n_staves=1) == []
+
+    # 2. Genuine 1-staff partbook (6 evenly spaced staves, zero inter-staff connectors)
+    partbook = np.full((1200, 900), 240, dtype=np.uint8)
+    for i in range(6):
+        _draw_staff(partbook, 100 + i * 165, 110, 790, 35, populated=True)
+
+    # Hard veto when matched against a 3-staff or 2-staff score
+    assert p01.detect_physical_systems(partbook, expected_n_staves=3) == []
+    assert p01.detect_physical_systems(partbook, expected_n_staves=2) == []
+    # Exact 6 systems when matched against a 1-staff score
+    assert len(p01.detect_physical_systems(partbook, expected_n_staves=1)) == 6
