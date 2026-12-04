@@ -41,6 +41,7 @@ import json
 import pathlib
 import random
 import re
+import sys
 import tarfile
 import unicodedata
 import xml.etree.ElementTree as ET
@@ -49,6 +50,10 @@ from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
 
 SCRIPT_DIR = pathlib.Path(__file__).resolve().parent
 REPO_ROOT = SCRIPT_DIR.parents[1]
+if str(SCRIPT_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPT_DIR))
+
+import font_zoo as fz  # noqa: E402
 
 DEFAULT_PDMX_CSV = pathlib.Path(r"D:\tmp\rism-20k-gold-v25\PDMX.csv")
 DEFAULT_PDMX_MXL_TAR = pathlib.Path(r"D:\tmp\corpus10x\pdmx\mxl.tar.gz")
@@ -647,9 +652,13 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     ap.add_argument("--max-staves", type=int, default=24)
     ap.add_argument("--limit", type=int, default=0, help="Max works to extract/stylize (0 = all)")
     ap.add_argument("--seed", type=int, default=20261204)
+    ap.add_argument("--font-zoo-dir", type=pathlib.Path, default=fz.DEFAULT_FONT_ZOO_DIR, help="Unified 10x font zoo root directory (default D:\\tmp\\fonts_10x)")
+    ap.add_argument("--distinctive-font-prob", type=float, default=fz.DEFAULT_DISTINCTIVE_PROB, help="Probability of sampling distinctive/morphed fonts vs standard (default 0.60)")
     ap.add_argument("--include-all-ensembles", action="store_true", help="Include non-band 8-24 staff original CC0 works")
     ap.add_argument("--dry-run", action="store_true", help="Verify counts + stylizer XML round-trip without tar extraction or MuseScore")
     args = ap.parse_args(argv)
+
+    active_font_zoo = fz.FontZoo(root_dir=args.font_zoo_dir, use_builtin_fallback=True)
 
     if not args.pdmx_csv.is_file():
         print(f"[ERROR] PDMX.csv not found: {args.pdmx_csv}")
@@ -689,7 +698,17 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         assert sstats["harmonies_before"] == sstats["harmonies_after"] == 9
         assert sstats["rehearsal_marks_added"] >= 2
         assert sstats["measure_repeats_added"] >= 1 or sstats["slash_spans_added"] >= 1
-        print(f"[DRY-RUN] Stylizer XML round-trip PASS: {json.dumps(sstats)}", flush=True)
+        sample_fp = active_font_zoo.sample_font_pair(
+            seed=args.seed,
+            genre="jazz",
+            script="latin",
+            distinctive_prob=args.distinctive_font_prob,
+        )
+        print(
+            f"[DRY-RUN] Stylizer XML round-trip PASS: {json.dumps(sstats)} "
+            f"font_sample={json.dumps({'font': sample_fp['music_font'], 'music_font_tier': sample_fp['music_tier'], 'text_font': sample_fp['text_font'], 'text_font_tier': sample_fp['text_tier']})}",
+            flush=True,
+        )
         return 0
 
     rng = random.Random(args.seed)
@@ -727,6 +746,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             tmp.write_bytes(sty_bytes)
             os.replace(tmp, dst_xml)
 
+            fp = active_font_zoo.sample_font_pair(
+                seed=item_seed,
+                genre="jazz" if cand.get("ensemble") == "big_band_jazz" else "general",
+                script="latin",
+                distinctive_prob=args.distinctive_font_prob,
+            )
             rec = {
                 **cand,
                 "source_id": "pdmx_cc0_original_bigband",
@@ -734,6 +759,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 "stylized_xml_path": str(dst_xml),
                 "source_sha256": sha,
                 "stylize_stats": sty_stats,
+                "font": fp["music_font"],
+                "music_font_tier": fp["music_tier"],
+                "text_font": fp["text_font"],
+                "text_font_tier": fp["text_tier"],
             }
             mf.write(json.dumps(rec, ensure_ascii=False) + "\n")
             written += 1

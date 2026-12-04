@@ -1322,5 +1322,112 @@ def test_v4_joint_coverage_strict_cli_exit_2_on_blind_spot_and_exit_0_when_popul
     assert rep_off["joint_coverage_v4"]["p0_pass"] is True
 
 
+def test_v4_font_diversity_catches_monopoly_and_passes_10x_diverse():
+    # 1. Single-font monopoly (90% Leland, 2 music fonts, 2 text fonts) on 1,000 printed rows
+    monopoly_rows: List[Dict[str, Any]] = []
+    for i in range(1000):
+        is_leland = i < 900
+        monopoly_rows.append(
+            _make_v3_row(
+                i,
+                domain="printed",
+                music_font="Leland" if is_leland else "Bravura",
+                music_font_tier="standard",
+                text_font="Edwin" if is_leland else "FreeSerif",
+                text_font_tier="standard",
+            )
+        )
+    rep_mono = ahv.audit_rows(monopoly_rows, joint_coverage_mode="off")
+    fd_mono = rep_mono["font_diversity_v4"]
+    assert fd_mono["printed_rows"] == 1000
+    assert fd_mono["gate_active"] is True
+    assert fd_mono["unique_music_fonts"] == 2
+    assert fd_mono["unique_text_fonts"] == 2
+    assert fd_mono["max_single_music_font_share"] == pytest.approx(0.90)
+    assert fd_mono["max_single_text_font_share"] == pytest.approx(0.90)
+    assert fd_mono["distinctive_music_font_share"] == pytest.approx(0.0)
+    assert fd_mono["distinctive_text_font_share"] == pytest.approx(0.0)
+    assert fd_mono["top_10_music_fonts"][0]["font"] == "Leland"
+
+    mono_p1_codes = {w["code"] for w in rep_mono["p1_warnings"]}
+    assert "font_diversity_v4:unique_music_fonts" in mono_p1_codes
+    assert "font_diversity_v4:unique_text_fonts" in mono_p1_codes
+    assert "font_diversity_v4:music_font_monopoly" in mono_p1_codes
+    assert "font_diversity_v4:distinctive_music_font_share" in mono_p1_codes
+    # Must be P1 WARN only, never a P0 blocker
+    assert not any(b["code"].startswith("font_diversity_v4:") for b in rep_mono["p0_blockers"])
+
+    # 2. Diverse 10x corpus: 25 music fonts (48% distinctive/morphed), 40 text fonts (50% distinctive)
+    music_fonts = [
+        ("Leland", "standard"),
+        ("Bravura", "standard"),
+        ("Gonville", "standard"),
+        ("Gootville", "standard"),
+        ("MScore", "standard"),
+        ("Finale Maestro", "standard"),
+        ("Campania", "standard"),
+        ("AcademicoMusic", "standard"),
+        ("ClassicEngraverA", "standard"),
+        ("ClassicEngraverB", "standard"),
+        ("ClassicEngraverC", "standard"),
+        ("ClassicEngraverD", "standard"),
+        ("ClassicEngraverE", "standard"),
+        # 12 distinctive / morphed (12/25 = 48% >= 40%)
+        ("MuseJazz", ""),  # detected via known distinctive name regex
+        ("Petaluma", ""),  # detected via known distinctive name regex
+        ("Finale Broadway", "distinctive"),
+        ("LilyJazz", "distinctive"),
+        ("Sebastian", "distinctive"),
+        ("Gutenberg1939", "distinctive"),
+        ("Improviso", "distinctive"),
+        ("Leland-Condensed", "morphed"),
+        ("Bravura-Expanded", "morphed"),
+        ("Leland-Oblique", "morphed"),
+        ("Bravura-Heavy", "morphed"),
+        ("Leland-Jitter", "morphed"),
+    ]
+    assert len(music_fonts) == 25
+    text_fonts = [
+        (f"TextFont_{k:02d}", "distinctive" if k < 20 else "standard")
+        for k in range(40)
+    ]
+
+    diverse_rows: List[Dict[str, Any]] = []
+    for i in range(1000):
+        mf, mt = music_fonts[i % len(music_fonts)]
+        tf, tt = text_fonts[i % len(text_fonts)]
+        row = _make_v3_row(
+            i,
+            domain="printed",
+            font=mf,
+            text_font=tf,
+            text_font_tier=tt,
+        )
+        if mt:
+            row["music_font_tier"] = mt
+        diverse_rows.append(row)
+
+    rep_div = ahv.audit_rows(diverse_rows, joint_coverage_mode="off")
+    fd_div = rep_div["font_diversity_v4"]
+    assert fd_div["gate_active"] is True
+    assert fd_div["unique_music_fonts"] == 25
+    assert fd_div["unique_text_fonts"] == 40
+    assert fd_div["max_single_music_font_share"] == pytest.approx(0.04)
+    assert fd_div["max_single_text_font_share"] == pytest.approx(0.025)
+    assert fd_div["distinctive_music_font_share"] == pytest.approx(0.48)
+    assert fd_div["distinctive_text_font_share"] == pytest.approx(0.50)
+    assert len(fd_div["top_10_music_fonts"]) == 10
+    assert len(fd_div["top_10_text_fonts"]) == 10
+
+    div_p1_codes = {w["code"] for w in rep_div["p1_warnings"]}
+    assert not any(c.startswith("font_diversity_v4:") for c in div_p1_codes)
+
+    # 3. Small printed manifest (< 1000 rows): gate_active=False -> no font_diversity_v4 warnings
+    rep_small = ahv.audit_rows(monopoly_rows[:50], joint_coverage_mode="off")
+    assert rep_small["font_diversity_v4"]["gate_active"] is False
+    assert not any(w["code"].startswith("font_diversity_v4:") for w in rep_small["p1_warnings"])
+
+
+
 
 

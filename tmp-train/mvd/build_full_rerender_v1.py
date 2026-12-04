@@ -162,6 +162,7 @@ if str(MVD_DIR) not in sys.path:
     sys.path.insert(0, str(MVD_DIR))
 
 import bekern_full as bf  # noqa: E402
+import font_zoo as fz  # noqa: E402
 import gen_neg_controls_iter14 as neg_gen  # noqa: E402
 
 # ---------------------------------------------------------------------------
@@ -2299,6 +2300,8 @@ def render_score_verovio(
     max_pages_to_sample: int = 2,
     save_svg: bool = False,
     landscape_rate: float = 0.34,
+    font_zoo: Optional[fz.FontZoo] = None,
+    distinctive_font_prob: float = fz.DEFAULT_DISTINCTIVE_PROB,
 ) -> Tuple[List[Dict[str, Any]], Optional[str]]:
     """Render up to `max_pages_to_sample` pages with Verovio 6.4.1 + resvg_py."""
     import resvg_py
@@ -2310,7 +2313,23 @@ def render_score_verovio(
         pass
 
     rng = random.Random(seed)
-    font = rng.choice(VEROVIO_FONTS)
+    if font_zoo is not None:
+        fp = font_zoo.sample_font_pair(
+            seed=seed,
+            genre="general",
+            script="latin",
+            distinctive_prob=distinctive_font_prob,
+            renderer="verovio",
+        )
+        font = fp["music_font"]
+        music_font_tier = fp["music_tier"]
+        text_font = fp["text_font"]
+        text_font_tier = fp["text_tier"]
+    else:
+        font = rng.choice(VEROVIO_FONTS)
+        music_font_tier = "music_distinctive" if font == "Petaluma" else "music_standard"
+        text_font = "Times"
+        text_font_tier = "text_standard"
     geom = sample_layout_geometry(rng, n_staves, landscape_rate=landscape_rate)
     page_size = geom["page_size"]
     margin_frac = geom["margin_frac"]
@@ -2456,7 +2475,9 @@ def render_score_verovio(
                 "engraver": "verovio",
                 "engraver_version": vrv_ver,
                 "music_font": font,
-                "text_font": "Times",
+                "music_font_tier": music_font_tier,
+                "text_font": text_font,
+                "text_font_tier": text_font_tier,
                 "page_size": page_size,
                 "margin_frac": margin_frac,
                 "spacing_profile": stress,
@@ -2865,7 +2886,9 @@ def render_batch_musescore(
                         "engraver": "musescore4",
                         "engraver_version": ms_version,
                         "music_font": m_font,
+                        "music_font_tier": j.get("music_font_tier", "music_standard"),
                         "text_font": t_font,
+                        "text_font_tier": j.get("text_font_tier", "text_standard"),
                         "page_size": pg_size,
                         "margin_frac": mf_q,
                         "layout_profile": lp,
@@ -2891,6 +2914,8 @@ def render_batch_osmd(
     work_dir: pathlib.Path,
     out_dir: pathlib.Path,
     save_svg: bool = False,
+    font_zoo: Optional[fz.FontZoo] = None,
+    distinctive_font_prob: float = fz.DEFAULT_DISTINCTIVE_PROB,
 ) -> Tuple[List[Dict[str, Any]], List[str]]:
     r"""Render single-page (`<= 32` bars) scores via `D:\tmp\osmd-runner\render_osmd_batch.mjs`."""
     work_dir.mkdir(parents=True, exist_ok=True)
@@ -2904,7 +2929,23 @@ def render_batch_osmd(
     by_id: Dict[str, Dict[str, Any]] = {}
     for j in jobs:
         rng = random.Random(j["render_seed"])
-        font = rng.choice(OSMD_FONTS)
+        if font_zoo is not None:
+            fp = font_zoo.sample_font_pair(
+                seed=j["render_seed"],
+                genre="general",
+                script="latin",
+                distinctive_prob=distinctive_font_prob,
+                renderer="osmd",
+            )
+            font = fp["music_font"]
+            music_font_tier = fp["music_tier"]
+            text_font = fp["text_font"]
+            text_font_tier = fp["text_tier"]
+        else:
+            font = rng.choice(OSMD_FONTS)
+            music_font_tier = "music_distinctive" if font == "Petaluma" else "music_standard"
+            text_font = "Times New Roman"
+            text_font_tier = "text_standard"
         scale_fac = round(rng.choice((1.25, 1.5, 1.75, 2.0)), 2)
         viewport_w = rng.randint(920, 1280)
         zoom = round(rng.uniform(0.85, 1.15), 2)
@@ -2934,7 +2975,14 @@ def render_batch_osmd(
             "deviceScaleFactor": scale_fac,
         }
         node_jobs.append(nj)
-        by_id[j["score_stem"]] = {**j, "_nj": nj, "_rng": rng}
+        by_id[j["score_stem"]] = {
+            **j,
+            "_nj": nj,
+            "_rng": rng,
+            "_music_font_tier": music_font_tier,
+            "_text_font": text_font,
+            "_text_font_tier": text_font_tier,
+        }
 
     jobs_json = work_dir / "osmd_jobs.json"
     results_jsonl = work_dir / "osmd_results.jsonl"
@@ -3008,7 +3056,9 @@ def render_batch_osmd(
                 "engraver": "osmd",
                 "engraver_version": "1.8.x",
                 "music_font": rec.get("font", "Bravura"),
-                "text_font": "Times New Roman",
+                "music_font_tier": j.get("_music_font_tier", "music_standard"),
+                "text_font": j.get("_text_font", "Times New Roman"),
+                "text_font_tier": j.get("_text_font_tier", "text_standard"),
                 "page_size": "osmd_endless",
                 "dpi": int(round(96.0 * float(rec.get("deviceScaleFactor", 1.5)))),
                 "min_staff_space_px": ss_px,
@@ -3714,6 +3764,10 @@ def finalize_rendered_page(
         "orientation": orientation,
         "source": f"rerender_full_v1_{rp['engraver']}",
         "group": f"{cand['source_id']}__{clean_slug}",
+        "font": rp["music_font"],
+        "music_font_tier": rp.get("music_font_tier", "music_standard"),
+        "text_font": rp["text_font"],
+        "text_font_tier": rp.get("text_font_tier", "text_standard"),
         "width": w_out,
         "height": h_out,
         "provenance": {
@@ -3734,7 +3788,9 @@ def finalize_rendered_page(
             "engraver": rp["engraver"],
             "engraver_version": rp["engraver_version"],
             "music_font": rp["music_font"],
+            "music_font_tier": rp.get("music_font_tier", "music_standard"),
             "text_font": rp["text_font"],
+            "text_font_tier": rp.get("text_font_tier", "text_standard"),
             "page_size": rp["page_size"],
             "margin_frac": rp.get("margin_frac"),
             "layout_profile": rp.get("layout_profile", "standard"),
@@ -3999,6 +4055,17 @@ def run_pipeline(args: argparse.Namespace) -> Dict[str, Any]:
     svg_audits_by_eng: Dict[str, List[Dict[str, Any]]] = collections.defaultdict(list)
     rej_counts: collections.Counter[str] = collections.Counter()
 
+    # Load unified 10x commercial-clean FontZoo (graceful built-in fallback if dir missing/empty)
+    font_zoo_dir = getattr(args, "font_zoo_dir", str(fz.DEFAULT_FONT_ZOO_DIR))
+    distinctive_font_prob = float(getattr(args, "distinctive_font_prob", fz.DEFAULT_DISTINCTIVE_PROB))
+    active_font_zoo = fz.FontZoo(root_dir=font_zoo_dir, use_builtin_fallback=True)
+    print(
+        f"[FONT-ZOO] Loaded {len(active_font_zoo.all_fonts)} fonts "
+        f"(fallback={active_font_zoo.used_builtin_fallback}, "
+        f"distinctive_prob={distinctive_font_prob:.2f})",
+        flush=True,
+    )
+
     # Split ready_scores across OSMD (<= 32 bars), MuseScore 4, and Verovio
     osmd_pool = [s for s in ready_scores if s["n_measures"] <= 32]
     used_stems: Set[str] = set()
@@ -4017,7 +4084,12 @@ def run_pipeline(args: argparse.Namespace) -> Dict[str, Any]:
     if osmd_selected:
         print(f"[OSMD] Rendering {len(osmd_selected)} single-page scores (<=32 bars)...", flush=True)
         osmd_pages, osmd_errs = render_batch_osmd(
-            osmd_selected, work_dir / "osmd", pages_dir, save_svg=save_svg
+            osmd_selected,
+            work_dir / "osmd",
+            pages_dir,
+            save_svg=save_svg,
+            font_zoo=active_font_zoo,
+            distinctive_font_prob=distinctive_font_prob,
         )
         for e in osmd_errs:
             rej_counts[f"osmd:{e.split(':')[0]}"] += 1
@@ -4048,8 +4120,19 @@ def run_pipeline(args: argparse.Namespace) -> Dict[str, Any]:
     _MS_DPI_BUCKETS = (130, 175, 225, 280)
     if n_ms_target > 0:
         for s in ms_candidates[: max(n_ms_target, 14)]:
-            m_font = MUSESCORE_ENGRAVING_FONTS[len(ms_jobs) % len(MUSESCORE_ENGRAVING_FONTS)]
-            t_font = choose_musescore_text_font(m_font, ms_rng)
+            r_seed_ms = stream_seed(args.seed, "musescore4", s["score_stem"]) & 0x7FFFFFFF
+            cand_meta = s.get("cand") or {}
+            cand_genre = str(cand_meta.get("style_bucket") or cand_meta.get("genre") or "general")
+            cand_script = str(cand_meta.get("script") or "latin")
+            fp = active_font_zoo.sample_font_pair(
+                seed=r_seed_ms,
+                genre=cand_genre,
+                script=cand_script,
+                distinctive_prob=distinctive_font_prob,
+                renderer="musescore4",
+            )
+            m_font = fp["music_font"]
+            t_font = fp["text_font"]
             geom = sample_layout_geometry(ms_rng, s["n_staves"], landscape_rate=args.landscape_rate)
             pg_size = geom["page_size"]
             raw_dpi = sample_dpi_bucket(ms_rng, s["n_staves"], pg_size)
@@ -4058,14 +4141,16 @@ def run_pipeline(args: argparse.Namespace) -> Dict[str, Any]:
                 {
                     **s,
                     "music_font": m_font,
+                    "music_font_tier": fp["music_tier"],
                     "text_font": t_font,
+                    "text_font_tier": fp["text_tier"],
                     "page_size": pg_size,
                     "margin_frac": geom["margin_frac"],
                     "layout_profile": geom["layout_profile"],
                     "spacing_profile": geom["spacing_profile"],
                     "dpi": dpi,
                     "max_pages": int(args.max_pages_per_score),
-                    "render_seed": stream_seed(args.seed, "musescore4", s["score_stem"]) & 0x7FFFFFFF,
+                    "render_seed": r_seed_ms,
                 }
             )
             used_stems.add(s["score_stem"])
@@ -4117,6 +4202,8 @@ def run_pipeline(args: argparse.Namespace) -> Dict[str, Any]:
             max_pages_to_sample=int(args.max_pages_per_score),
             save_svg=save_svg,
             landscape_rate=args.landscape_rate,
+            font_zoo=active_font_zoo,
+            distinctive_font_prob=distinctive_font_prob,
         )
         if verr:
             rej_counts[f"vrv:{verr.split(':')[0]}"] += 1
@@ -4287,6 +4374,8 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     ap.add_argument("--jazz-harm-rate", type=float, default=0.20, help="Jazz chord shorthand rate on <harm> scores (VARIANCE.md §1.4: >=15%%)")
     ap.add_argument("--continental-harm-rate", type=float, default=0.10, help="Continental H/B visual rate on <harm> scores (VARIANCE.md §1.4: >=8%%)")
     ap.add_argument("--max-pages-per-score", type=int, default=2)
+    ap.add_argument("--font-zoo-dir", type=str, default=str(fz.DEFAULT_FONT_ZOO_DIR), help="Unified 10x font zoo root directory (default D:\\tmp\\fonts_10x)")
+    ap.add_argument("--distinctive-font-prob", type=float, default=fz.DEFAULT_DISTINCTIVE_PROB, help="Probability of sampling distinctive/morphed fonts vs standard (default 0.60)")
     ap.add_argument("--seed", type=int, default=20261202)
     ap.add_argument("--resume", action="store_true")
     ap.add_argument("--pack-shards", action="store_true")

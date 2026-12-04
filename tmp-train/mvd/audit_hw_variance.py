@@ -112,6 +112,26 @@ LANDSCAPE_TARGET_MAX = 0.38
 LIVE_PRINTED_TARGET_MIN = 0.58
 LIVE_PRINTED_TARGET_MAX = 0.72
 
+# Axis 2 10x Rough-Shape Font Diversity targets (§2.1, font_diversity_v4)
+FONT_DIV_MIN_PRINTED_ROWS = 1000
+FONT_DIV_MIN_UNIQUE_MUSIC = 25
+FONT_DIV_TARGET_UNIQUE_MUSIC = 40
+FONT_DIV_MIN_UNIQUE_TEXT = 40
+FONT_DIV_TARGET_UNIQUE_TEXT = 75
+FONT_DIV_MAX_SINGLE_MUSIC_WARN = 0.25
+FONT_DIV_MAX_SINGLE_MUSIC_TARGET = 0.20
+FONT_DIV_MAX_SINGLE_TEXT_TARGET = 0.15
+FONT_DIV_MIN_DISTINCTIVE_MUSIC_WARN = 0.35
+FONT_DIV_MIN_DISTINCTIVE_MUSIC_TARGET = 0.40
+FONT_DIV_MIN_DISTINCTIVE_TEXT_TARGET = 0.45
+
+_DISTINCTIVE_MUSIC_FONT_RE = re.compile(
+    r"(?:musejazz|petaluma|broadway|lilyjazz|jazz|copyist|baroque|sebastian|gutenberg|"
+    r"beethoven|haydn|paganini|improviso|goldenage|ash\b|leipzig|emmentaler|cadence|"
+    r"morph|condensed|expanded|oblique|heavy|hairline|jitter|vintage|hand|ink|sketch|rough|slanted)",
+    re.IGNORECASE,
+)
+
 # Axis 3 era floors & caps (§3.1)
 REAL_HW_ERA_18C_CAP = 0.45
 REAL_HW_ERA_19C_FLOOR = 0.20
@@ -2189,6 +2209,12 @@ def audit_rows(
         "real_hw": {"sys_lyr_pages": 0, "nonlatin_pages": 0, "tags": Counter()},
     }
 
+    # VARIANCE.md §2.1 10x Font Diversity trackers (font_diversity_v4, printed rows)
+    printed_music_font_counts: Counter = Counter()
+    printed_text_font_counts: Counter = Counter()
+    printed_distinctive_music_rows = 0
+    printed_distinctive_text_rows = 0
+
     # Per-row P0 violation trackers
     license_ok = 0
     license_bad = 0
@@ -2305,6 +2331,27 @@ def audit_rows(
 
         arch = str(row.get("archive") or row.get("archive_source") or row.get("source") or "unknown")
         archive_counts[arch] += 1
+
+        # Axis 2: §2.1 10x Font Diversity tracking (printed rows)
+        if domain == "printed":
+            raw_mfont = _get_field(row, "music_font", "font", "engraving_font", "smufl_font")
+            if raw_mfont is not None:
+                mfont = str(raw_mfont).strip()
+                if mfont and mfont.lower() not in ("unknown", "none", "null"):
+                    printed_music_font_counts[mfont] += 1
+                    m_tier = str(_get_field(row, "music_font_tier", "font_tier") or "").strip().lower()
+                    if m_tier in ("distinctive", "morphed") or (
+                        not m_tier and bool(_DISTINCTIVE_MUSIC_FONT_RE.search(mfont))
+                    ):
+                        printed_distinctive_music_rows += 1
+            raw_tfont = _get_field(row, "text_font", "lyric_font", "title_font")
+            if raw_tfont is not None:
+                tfont = str(raw_tfont).strip()
+                if tfont and tfont.lower() not in ("unknown", "none", "null"):
+                    printed_text_font_counts[tfont] += 1
+                    t_tier = str(_get_field(row, "text_font_tier") or "").strip().lower()
+                    if t_tier == "distinctive":
+                        printed_distinctive_text_rows += 1
 
         # Axis 6: License & quarantine & 20c-PD
         ok, reason = check_license_compliance(row)
@@ -3252,6 +3299,76 @@ def audit_rows(
             add_p1(5, "stitched_strip_reuse_cap", f"{len(strip_overused)} unique strips used in > {MAX_STITCHED_PAGES_PER_STRIP} stitched pages.")
 
     # -----------------------------------------------------------------------
+    # VARIANCE.md §2.1 10x Rough-Shape Font Diversity (`font_diversity_v4`)
+    # -----------------------------------------------------------------------
+    n_printed_rows = domain_counts.get("printed", 0)
+    n_music_labeled = sum(printed_music_font_counts.values())
+    n_text_labeled = sum(printed_text_font_counts.values())
+    unique_music_fonts = len(printed_music_font_counts)
+    unique_text_fonts = len(printed_text_font_counts)
+    distinctive_music_font_share = _pct(printed_distinctive_music_rows, n_music_labeled)
+    distinctive_text_font_share = _pct(printed_distinctive_text_rows, n_text_labeled)
+    top_music_common = printed_music_font_counts.most_common(10)
+    top_text_common = printed_text_font_counts.most_common(10)
+    max_single_music_font_share = _pct(top_music_common[0][1], n_music_labeled) if top_music_common else 0.0
+    max_single_text_font_share = _pct(top_text_common[0][1], n_text_labeled) if top_text_common else 0.0
+    top_10_music_fonts = [
+        {"font": k, "count": v, "share": _pct(v, n_music_labeled)}
+        for k, v in top_music_common
+    ]
+    top_10_text_fonts = [
+        {"font": k, "count": v, "share": _pct(v, n_text_labeled)}
+        for k, v in top_text_common
+    ]
+    font_div_gate_active = n_printed_rows >= FONT_DIV_MIN_PRINTED_ROWS
+    if font_div_gate_active:
+        if unique_music_fonts < FONT_DIV_MIN_UNIQUE_MUSIC:
+            add_p1(
+                2,
+                "font_diversity_v4:unique_music_fonts",
+                f"Printed unique music fonts = {unique_music_fonts} "
+                f"(< {FONT_DIV_MIN_UNIQUE_MUSIC} floor; target >= {FONT_DIV_TARGET_UNIQUE_MUSIC}).",
+            )
+        if unique_text_fonts < FONT_DIV_MIN_UNIQUE_TEXT:
+            add_p1(
+                2,
+                "font_diversity_v4:unique_text_fonts",
+                f"Printed unique text fonts = {unique_text_fonts} "
+                f"(< {FONT_DIV_MIN_UNIQUE_TEXT} floor; target >= {FONT_DIV_TARGET_UNIQUE_TEXT}).",
+            )
+        if max_single_music_font_share > FONT_DIV_MAX_SINGLE_MUSIC_WARN:
+            top_mf_name = top_music_common[0][0] if top_music_common else "unknown"
+            add_p1(
+                2,
+                "font_diversity_v4:music_font_monopoly",
+                f"Top music font `{top_mf_name}` holds {max_single_music_font_share*100:.1f}% "
+                f"(> {FONT_DIV_MAX_SINGLE_MUSIC_WARN*100:.0f}% warn cap; target <= {FONT_DIV_MAX_SINGLE_MUSIC_TARGET*100:.0f}%).",
+            )
+        if distinctive_music_font_share < FONT_DIV_MIN_DISTINCTIVE_MUSIC_WARN:
+            add_p1(
+                2,
+                "font_diversity_v4:distinctive_music_font_share",
+                f"Distinctive/morphed music font share is {distinctive_music_font_share*100:.1f}% "
+                f"(< {FONT_DIV_MIN_DISTINCTIVE_MUSIC_WARN*100:.0f}% warn floor; target >= {FONT_DIV_MIN_DISTINCTIVE_MUSIC_TARGET*100:.0f}%).",
+            )
+
+    font_diversity_v4: Dict[str, Any] = {
+        "printed_rows": n_printed_rows,
+        "gate_active": font_div_gate_active,
+        "min_printed_rows": FONT_DIV_MIN_PRINTED_ROWS,
+        "music_font_labeled_rows": n_music_labeled,
+        "text_font_labeled_rows": n_text_labeled,
+        "unique_music_fonts": unique_music_fonts,
+        "unique_text_fonts": unique_text_fonts,
+        "distinctive_music_font_share": distinctive_music_font_share,
+        "distinctive_text_font_share": distinctive_text_font_share,
+        "max_single_music_font_share": max_single_music_font_share,
+        "max_single_text_font_share": max_single_text_font_share,
+        "top_10_music_fonts": top_10_music_fonts,
+        "top_10_text_fonts": top_10_text_fonts,
+    }
+
+    # -----------------------------------------------------------------------
     # VARIANCE.md v4 Joint-Coverage & Zero-Blind-Spot Evaluation
     # -----------------------------------------------------------------------
     if jc_mode == "off":
@@ -3515,6 +3632,7 @@ def audit_rows(
         "explicit_provenance_coverage": {
             pf: _pct(provenance_present.get(pf, 0), total) for pf in prov_fields
         },
+        "font_diversity_v4": font_diversity_v4,
         "joint_coverage_v4": joint_coverage_v4,
     }
     summary["gap_report"] = build_gap_report(summary)
@@ -3580,6 +3698,17 @@ def render_markdown(report: Dict[str, Any]) -> str:
                 f"tab_empty_fret={tab_g.get('tab_empty_fret_pages', 0)}/{tab_g.get('tab_clef_pages', 0)} "
                 f"({tab_g.get('tab_empty_fret_rate', 0.0)*100:.1f}%) | "
                 f"tier_nst_mismatch={jc.get('tier_nst_mismatch', {}).get('count', 0)}"
+            )
+        fd = sec.get("font_diversity_v4")
+        if isinstance(fd, dict) and (fd.get("music_font_labeled_rows", 0) > 0 or fd.get("gate_active")):
+            lines.append(
+                f"- **Font Diversity v4 (printed={fd.get('printed_rows', 0):,}):** "
+                f"music={fd.get('unique_music_fonts', 0)} unique "
+                f"(distinctive={fd.get('distinctive_music_font_share', 0.0)*100:.1f}%, "
+                f"max_single={fd.get('max_single_music_font_share', 0.0)*100:.1f}%) | "
+                f"text={fd.get('unique_text_fonts', 0)} unique "
+                f"(distinctive={fd.get('distinctive_text_font_share', 0.0)*100:.1f}%, "
+                f"max_single={fd.get('max_single_text_font_share', 0.0)*100:.1f}%)"
             )
         if sec.get("p0_blockers"):
             lines.append("- **[P0] Hard Blockers (Exit 2):**")
