@@ -24,7 +24,7 @@ import {
 import { shouldForwardClientLog } from './log_filter.js';
 import { buildStagePayload } from './stage_log.js';
 
-const ORT_CDN_BASE = 'https://cdn.jsdelivr.net/npm/onnxruntime-web@1.21.0/dist/';
+const ORT_CDN_BASE = 'https://cdn.jsdelivr.net/npm/onnxruntime-web@1.23.2/dist/';
 const ORT_ESM_URL = `${ORT_CDN_BASE}ort.webgpu.min.mjs`;
 
 // --- Crude Rollbar-like worker error & console forwarder (POST /__log) ---
@@ -1447,12 +1447,46 @@ function sanitizeSingleSystem(tokens) {
   return out;
 }
 
+const BF_DANGLING_PREFIX_SET = new Set([
+  'chord', '<chord>', 'grace', 'grace-slash', 'unpitched', 'rest',
+]);
+const BF_BOUNDARY_STOP_SET = new Set([
+  '<staff>', '<sys>', 'bar', 'bar-light-heavy', 'bar-repeat-right', 'bar-double',
+]);
+const BF_FULL_HEADER_SET = new Set([
+  '<schema:full>', '<schema:v1>', '<schema:v2a>',
+  '<group>', '<part>', '<staff-def>', '<transpose>',
+]);
+
+function sanitizeBekernFullTokens(raw) {
+  const toks = raw.split(/\s+/).filter(
+    (t) => t && t !== '<bos>' && t !== '<pad>' && t !== '<eos>',
+  );
+  const out = [];
+  for (let i = 0; i < toks.length; i++) {
+    const t = toks[i];
+    if (BF_BOUNDARY_STOP_SET.has(t)) {
+      // Strip dangling note/rest prefixes right before <staff>/<sys>/bar* so
+      // mscz-rs never hits `unexpected token "<staff>" in measure 0`.
+      while (out.length > 0 && BF_DANGLING_PREFIX_SET.has(out[out.length - 1])) {
+        out.pop();
+      }
+    }
+    out.push(t);
+  }
+  while (out.length > 0 && BF_DANGLING_PREFIX_SET.has(out[out.length - 1])) {
+    out.pop();
+  }
+  return out.join(' ');
+}
+
 export function sanitizeBekernForMscz(rawText, { bekernFull = false } = {}) {
   const raw = String(rawText ?? '').trim();
   if (!raw) return '';
   if (bekernFull) {
-    // Bypass 265-only token stripper so bekern-full tokens (265..746) are preserved.
-    return raw.split(/\s+/).filter(Boolean).join(' ');
+    // Preserve all bekern-full tokens (265..746) while dropping special tokens
+    // and dangling note/rest prefixes before <staff>/<sys>/bar* boundaries.
+    return sanitizeBekernFullTokens(raw);
   }
   const allTokens = raw.split(/\s+/);
   const systems = [];
@@ -1891,14 +1925,34 @@ export async function prefillPrevStateKv({
   return { pastK: curPastK, pastV: curPastV, prefilledLen: L };
 }
 
-function splitSystemIntoHeaderAndMeasures(sysText) {
+function splitSystemIntoHeaderAndMeasures(sysText, { bekernFull = false } = {}) {
   const toks = sysText.split(/\s+/).filter(Boolean);
   const header = [];
   let i = 0;
   while (i < toks.length) {
-    const cls = classifyBekernToken(toks[i]);
+    const tok = toks[i];
+    const cls = classifyBekernToken(tok);
     if ((cls & CLS_HEADER) !== 0) {
-      header.push(toks[i]);
+      header.push(tok);
+      i += 1;
+    } else if (bekernFull && tok === '<part_name>') {
+      // Preserve full <part_name> ... </text_span> header block for measure probes.
+      header.push(tok);
+      i += 1;
+      while (i < toks.length) {
+        header.push(toks[i]);
+        const done = toks[i] === '</text_span>';
+        i += 1;
+        if (done) break;
+      }
+    } else if (
+      bekernFull &&
+      (BF_FULL_HEADER_SET.has(tok) ||
+        tok.startsWith('trans-') ||
+        tok.startsWith('diat-') ||
+        tok.startsWith('chrom-'))
+    ) {
+      header.push(tok);
       i += 1;
     } else if ((cls & CLS_TIME_KW) !== 0) {
       // Compositional time signature in header: time <num> / <den>
@@ -1916,7 +1970,7 @@ function splitSystemIntoHeaderAndMeasures(sysText) {
           j += 1;
         }
         if (denToks.length > 0) {
-          header.push(toks[i], ...numToks, '/', ...denToks);
+          header.push(tok, ...numToks, '/', ...denToks);
           i = j;
           continue;
         }
@@ -1985,7 +2039,7 @@ export function compileBekernWithFallback(
     const keptSystems = [];
     let droppedMeasures = 0;
     for (const sysText of rawSystems) {
-      const { header, measures } = splitSystemIntoHeaderAndMeasures(sysText);
+      const { header, measures } = splitSystemIntoHeaderAndMeasures(sysText, { bekernFull });
       const keptMeasures = [];
       for (const mToks of measures) {
         const probe = [...header, ...mToks].join(' ');
@@ -2103,6 +2157,7 @@ const state = {
   v2Target: null,
   backend: 'wasm',
   capabilities: { webgpu: false, shaderF16: false, webnn: false, wasm: true },
+  firstEncodeLogged: false,
   firstDecodeLogged: false,
   numThreads: 1,
   useMtp: false,
@@ -2179,20 +2234,34 @@ async function fetchJsonOptional(url) {
 // One `requestAdapter()` call only — never re-probed per stage.
 async function detectWebGpu() {
   if (typeof navigator === 'undefined' || !('gpu' in navigator)) {
-    return { hasWebGpu: false, shaderF16: false };
+    return { hasWebGpu: false, shaderF16: false, adapter: null };
   }
   try {
     const adapter = await navigator.gpu.requestAdapter();
-    if (!adapter) return { hasWebGpu: false, shaderF16: false };
+    if (!adapter) return { hasWebGpu: false, shaderF16: false, adapter: null };
     let shaderF16 = false;
     try {
       shaderF16 = adapter.features.has('shader-f16');
     } catch {
       shaderF16 = false;
     }
-    return { hasWebGpu: true, shaderF16 };
+    let adapterInfo = null;
+    try {
+      const info = adapter.info || (typeof adapter.requestAdapterInfo === 'function' ? await adapter.requestAdapterInfo() : null);
+      if (info) {
+        adapterInfo = {
+          vendor: info.vendor || '',
+          architecture: info.architecture || '',
+          device: info.device || '',
+          description: info.description || '',
+        };
+      }
+    } catch {
+      adapterInfo = null;
+    }
+    return { hasWebGpu: true, shaderF16, adapter: adapterInfo };
   } catch {
-    return { hasWebGpu: false, shaderF16: false };
+    return { hasWebGpu: false, shaderF16: false, adapter: null };
   }
 }
 
@@ -2218,12 +2287,14 @@ async function createOrtSessionTimed(ort, url, provider, extraOpts = {}, tag = '
     sendStageLog('session-create', { ok: true, tag, provider, ms: Math.round(performance.now() - t0) });
     return session;
   } catch (err) {
+    const formatted = formatOrtError(err, { stage: 'session-create', backend: provider });
     sendStageLog('session-create', {
       ok: false,
       tag,
       provider,
       ms: Math.round(performance.now() - t0),
-      error: (err && err.message) || String(err),
+      error: formatted,
+      rawError: (err && err.message) || String(err),
     });
     throw err;
   }
@@ -2352,6 +2423,7 @@ async function handleInit(msg = {}) {
 
   // 2. Load onnxruntime-web ESM inside worker
   let ort;
+  state.firstEncodeLogged = false;
   state.firstDecodeLogged = false;
   const tOrt0 = performance.now();
   try {
@@ -2373,10 +2445,16 @@ async function handleInit(msg = {}) {
     state.numThreads = threads;
 
     const gpu = msg?.forceBackend === 'wasm'
-      ? { hasWebGpu: false, shaderF16: false }
+      ? { hasWebGpu: false, shaderF16: false, adapter: null }
       : await detectWebGpu();
     const hasWebNn = detectWebNn();
-    state.capabilities = { webgpu: gpu.hasWebGpu, shaderF16: gpu.shaderF16, webnn: hasWebNn, wasm: true };
+    state.capabilities = {
+      webgpu: gpu.hasWebGpu,
+      shaderF16: gpu.shaderF16,
+      adapter: gpu.adapter || null,
+      webnn: hasWebNn,
+      wasm: true,
+    };
     state.backend = gpu.hasWebGpu ? 'webgpu' : 'wasm';
     self.postMessage({
       type: 'ort-ready',
@@ -2666,11 +2744,11 @@ async function handleRecognizePage(msg) {
     if (ck0 && Array.isArray(ck0.dims) && ck0.dims.length >= 3) {
       nMem = ck0.dims[2];
     }
-    // P0-2: first real encoder session.run proves end-to-end ORT execution.
+    // P0-2: first real encoder session.run proves end-to-end ORT encoder execution.
     // Posted once per init; headless stalls before this line stay distinguishable.
-    if (!state.firstDecodeLogged) {
-      state.firstDecodeLogged = true;
-      sendStageLog('first-decode', { ok: true, provider: state.backend, ms: encMs, tokens: 0, nMem });
+    if (!state.firstEncodeLogged) {
+      state.firstEncodeLogged = true;
+      sendStageLog('first-encode', { ok: true, provider: state.backend, ms: encMs, nMem });
     }
 
     const encodeMs = performance.now() - t0;
@@ -2694,6 +2772,7 @@ async function handleRecognizePage(msg) {
     let curId = bosId;
     let systemCount = 1;
     let stoppedByLoop = false;
+    let decodeSteps = 0;
     const decodeStart = performance.now();
 
     self.postMessage({
@@ -2790,6 +2869,7 @@ async function handleRecognizePage(msg) {
         return;
       }
 
+      decodeSteps = Number(v2Res.steps || 0);
       for (const tokId of v2Res.tokenIds) {
         emitToken(tokId);
       }
@@ -3022,6 +3102,22 @@ async function handleRecognizePage(msg) {
     const finalTokenCount = sanitizedBekern ? sanitizedBekern.split(/\s+/).length : 0;
     const decodeMs = performance.now() - decodeStart;
     const tokPerSec = finalTokenCount / Math.max(0.001, decodeMs / 1000);
+
+    // Log first-decode AFTER decoding finishes with real token count & throughput.
+    if (!state.firstDecodeLogged) {
+      state.firstDecodeLogged = true;
+      sendStageLog('first-decode', {
+        ok: true,
+        provider: state.backend,
+        ms: Math.round(decodeMs),
+        encodeMs: Math.round(encMs),
+        tokens: finalTokenCount,
+        steps: decodeSteps || currentStep + 1,
+        tokPerSec: Number(tokPerSec.toFixed(1)),
+        stoppedByLoop,
+        nMem,
+      });
+    }
 
     self.postMessage({
       type: 'page-done',

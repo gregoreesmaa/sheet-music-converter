@@ -599,8 +599,14 @@ class UniOMRv2EncoderONNX(nn.Module):
         luma_ds = F.avg_pool2d(luma, kernel_size=4, stride=4)
         luma_flat = luma_ds.flatten(1)
         luma_sorted, _ = torch.sort(luma_flat, dim=1)
-        n_ds = torch.ones_like(luma_flat, dtype=torch.float32).sum(dim=1)
-        k90_idx = torch.round((n_ds - 1.0).clamp(min=0.0) * 0.90).to(torch.long).view(-1, 1)
+        # Pure int64 quantile index: avoids FP16 overflow when H/4 * W/4 > 65504
+        # and eliminates ConstantOfShape/ReduceSum/Round FP16 ops on WebGPU.
+        n_ds_i64 = torch._shape_as_tensor(luma_flat)[1:2].to(torch.int64)
+        k90_idx = (
+            torch.div((n_ds_i64 - 1).clamp(min=0) * 9 + 5, 10, rounding_mode="floor")
+            .expand(luma_flat.shape[0])
+            .view(-1, 1)
+        )
         p90_luma = torch.gather(luma_sorted, 1, k90_idx).view(-1, 1, 1, 1)
         bright_thr = (0.85 * p90_luma).clamp(min=0.05, max=0.35)
         dark_thr = (0.65 * p90_luma).clamp(min=0.05, max=0.22)
@@ -1823,9 +1829,13 @@ def _convert_fp16_mixed(fp32_path: Path, out_path: Path) -> bool:
                 "Sqrt",
                 "Rsqrt",
                 "GroupNormalization",
+                "InstanceNormalization",
                 "LayerNormalization",
                 "TopK",
                 "ScatterElements",
+                "Round",
+                "Floor",
+                "Ceil",
                 "AveragePool",
                 "MaxPool",
             ],
@@ -1856,8 +1866,8 @@ def _convert_fp16_mixed(fp32_path: Path, out_path: Path) -> bool:
 
 _FP16_KEEP_FP32_OPS = frozenset({
     "Softmax", "ReduceMean", "Pow", "Sqrt", "Rsqrt",
-    "GroupNormalization", "LayerNormalization", "TopK",
-    "ScatterElements", "AveragePool", "MaxPool",
+    "GroupNormalization", "InstanceNormalization", "LayerNormalization", "TopK",
+    "ScatterElements", "Round", "Floor", "Ceil", "AveragePool", "MaxPool",
 })
 # Elementwise/comparison/matmul ops whose inputs must share one compute
 # dtype (None = node compute dtype; "bool" = must stay BOOL for Where cond).

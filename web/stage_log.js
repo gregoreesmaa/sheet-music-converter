@@ -16,6 +16,7 @@ export const WORKER_STAGES = [
   'selectV2Target',
   'session-create',
   'warmup',
+  'first-encode',
   'first-decode',
 ];
 

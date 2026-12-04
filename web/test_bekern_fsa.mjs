@@ -1137,4 +1137,54 @@ WebAssembly.instantiateStreaming = origInstantiateStreaming;
   console.log(`[PASS] (B5 bekern-full-fsa) BekernFullSyntaxFsa pure-syntax parity & speed (${bfMsPerStep.toFixed(4)} ms/step)`);
 }
 
+// ---------------------------------------------------------------------------
+// 9. Regression: bekern-full dangling prefix before <staff> & fallback header
+// ---------------------------------------------------------------------------
+{
+  // (a) Dangling `chord` / `<chord>` / `grace` before `<staff>` would otherwise
+  // trigger `unexpected token "<staff>" in measure 0` in mscz-rs WASM.
+  const badStaff =
+    '<schema:full> <part> <staff-def> clef-G-2 key+0 time-4-4 ' +
+    '<staff-def> clef-F-4 key+0 time-4-4 ' +
+    'voice-1 quarter C 4 chord <staff> voice-1 quarter C 3 bar';
+  assert.throws(
+    () => bekernToMscz(badStaff, 'Bad Staff'),
+    /unexpected token "<staff>" in measure 0/,
+    'Raw mscz-rs must reject dangling chord before <staff>',
+  );
+  const sanStaff = sanitizeBekernForMscz(badStaff, { bekernFull: true });
+  assert.ok(!sanStaff.includes('chord <staff>'), 'Sanitizer must strip dangling chord before <staff>');
+  const resStaff = compileBekernWithFallback(badStaff, 'Bad Staff', { bekernFull: true });
+  assertValidZip(resStaff.msczBytes, 'bekern-full dangling chord before <staff>');
+  assert.equal(resStaff.usedFallback, false, 'Sanitizer should fix dangling chord before fallback');
+
+  // (b) Measure-by-measure fallback on a multi-staff bekern-full score MUST
+  // preserve `<schema:full> <part> <staff-def> ...` on every measure probe
+  // (previously splitSystemIntoHeaderAndMeasures returned header=[] and dropped
+  // all subsequent measures!).
+  const bfScore =
+    '<schema:full> <part> <staff-def> clef-G-2 key+0 time-4-4 ' +
+    '<staff-def> clef-F-4 key+0 time-4-4 ' +
+    'voice-1 quarter C 4 quarter D 4 half E 4 <staff> voice-1 whole C 3 bar ' +
+    'voice-1 quarter F 4 quarter G 4 half A 4 <staff> voice-1 whole F 3 bar ' +
+    'voice-1 whole G 4 <staff> voice-1 whole G 3 bar-light-heavy';
+  const bfWarnings = [];
+  const resBf = compileBekernWithFallback(bfScore, 'BF Fallback', {
+    bekernFull: true,
+    toMscz: (txt, title) => {
+      if (txt.includes('quarter F 4 quarter G 4')) {
+        throw new Error('simulated malformed measure 2');
+      }
+      return bekernToMscz(txt, title);
+    },
+    toMusicXml: bekernToMusicXml,
+    onWarn: (m) => bfWarnings.push(m),
+  });
+  assertValidZip(resBf.msczBytes, 'bekern-full measure-by-measure fallback');
+  assert.equal(resBf.usedFallback, true);
+  assert.equal(resBf.droppedMeasures, 1, 'Should drop ONLY the 1 bad measure, not all subsequent measures');
+  assert.ok(resBf.bekern.includes('whole G 4'), 'Valid measure 3 must survive bekern-full fallback');
+  console.log('[PASS] (telemetry-reg) bekern-full dangling-prefix sanitizer + multi-staff fallback header preservation');
+}
+
 console.log('ALL TESTS PASSED');

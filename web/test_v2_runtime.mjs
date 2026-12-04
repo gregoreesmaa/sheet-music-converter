@@ -531,7 +531,7 @@ function testShaderF16Selection() {
 // ---------------------------------------------------------------------------
 
 function testStagePayloads() {
-  assert.deepEqual(WORKER_STAGES, ['ort-import', 'selectV2Target', 'session-create', 'warmup', 'first-decode']);
+  assert.deepEqual(WORKER_STAGES, ['ort-import', 'selectV2Target', 'session-create', 'warmup', 'first-encode', 'first-decode']);
 
   const ort = buildStagePayload('ort-import', { ok: true, ms: 12 });
   assert.equal(ort.level, 'info');
@@ -561,9 +561,13 @@ function testStagePayloads() {
   const wu = buildStagePayload('warmup', { ok: false, provider: 'webgpu', ms: 7, error: 'boom' });
   assert.ok(wu.msg.includes('ok=false') && wu.msg.includes('error=boom'));
 
-  const fd = buildStagePayload('first-decode', { ok: true, provider: 'webgpu', ms: 900, tokens: 0, nMem: 128 });
-  assert.ok(fd.msg.includes('stage=first-decode') && fd.msg.includes('tokens=0'));
-  assert.equal(fd.extra.tokens, 0);
+  const fe = buildStagePayload('first-encode', { ok: true, provider: 'webgpu', ms: 420, nMem: 5146 });
+  assert.ok(fe.msg.includes('stage=first-encode') && fe.msg.includes('nMem=5146'));
+  assert.equal(fe.extra.nMem, 5146);
+
+  const fd = buildStagePayload('first-decode', { ok: true, provider: 'webgpu', ms: 900, tokens: 128, tokPerSec: 142.2, nMem: 5146 });
+  assert.ok(fd.msg.includes('stage=first-decode') && fd.msg.includes('tokens=128'));
+  assert.equal(fd.extra.tokens, 128);
 
   // Nested objects (caps) stay out of the flat msg line but ride along in extra.
   assert.equal(sel.msg, 'stage=selectV2Target target=webgpu quantFormat=fp16_mixed precision=fp16 encoderFile=webgpu_fp16/enc.onnx shaderF16=true');
@@ -571,7 +575,7 @@ function testStagePayloads() {
 
   assert.equal(formatStageMessage('warmup', { ok: true }), 'stage=warmup ok=true');
 
-  console.log('[PASS] Test 5: stage-telemetry payload shapes (5 stages + select fields)');
+  console.log('[PASS] Test 5: stage-telemetry payload shapes (6 stages + select fields)');
 }
 
 // ---------------------------------------------------------------------------
