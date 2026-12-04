@@ -199,7 +199,18 @@ GATE20_EXCLUSION = REPO_ROOT / "data-gen" / "score-corpus" / "gate20" / "exclusi
 MAX_DUAL_HEAD_TOKENS = 3950
 MIN_STAFF_SPACE_PX = 6.5
 MIN_STAFF_SPACE_1024_PX = 4.5
+MIN_STAFF_SPACE_1024_LARGE_LANDSCAPE_PX = 3.0
 MAX_IMAGE_WIDTH = 2480
+
+
+def effective_min_staff_space_1024_px(
+    n_staves: Optional[int] = None,
+    is_landscape: bool = False,
+) -> float:
+    """Return effective sp@1024 floor (3.0 for >=12-staff landscape pages, else 4.5)."""
+    if is_landscape and n_staves is not None and int(n_staves) >= 12:
+        return MIN_STAFF_SPACE_1024_LARGE_LANDSCAPE_PX
+    return MIN_STAFF_SPACE_1024_PX
 
 
 def compute_sp_at_1024(min_staff_space_px: float, width: int, height: int) -> float:
@@ -242,8 +253,39 @@ MUSESCORE_TEXT_FONTS: Tuple[str, ...] = (
     "Libertinus Serif",
     "Carlito",
     "MuseJazz Text",
+    "Petaluma Script",
+    "Finale Broadway Text",
     "Bravura Text",
 )
+MUSESCORE_CLASSICAL_TEXT_FONTS: Tuple[str, ...] = (
+    "Edwin",
+    "FreeSerif",
+    "Libertinus Serif",
+    "Carlito",
+    "Bravura Text",
+)
+MUSESCORE_IDIOMATIC_JAZZ_TEXT_FONTS: Dict[str, str] = {
+    "MuseJazz": "MuseJazz Text",
+    "Petaluma": "Petaluma Script",
+    "Finale Broadway": "Finale Broadway Text",
+}
+
+
+def choose_musescore_text_font(
+    music_font: str,
+    rng: Optional[random.Random] = None,
+) -> str:
+    """Pair Jazz engraving fonts idiomatically with their bundled SIL OFL text fonts;
+    sample classical text fonts independently (breaks the `% 6` lockstep bug).
+    """
+    mf = (music_font or "Leland").strip()
+    if mf in MUSESCORE_IDIOMATIC_JAZZ_TEXT_FONTS:
+        return MUSESCORE_IDIOMATIC_JAZZ_TEXT_FONTS[mf]
+    if rng is not None:
+        return rng.choice(MUSESCORE_CLASSICAL_TEXT_FONTS)
+    return MUSESCORE_CLASSICAL_TEXT_FONTS[0]
+
+
 OSMD_FONTS: Tuple[str, ...] = ("Bravura", "Gonville", "Petaluma")
 
 PAGE_SIZE_MM: Dict[str, Tuple[float, float, Optional[float]]] = {
@@ -256,9 +298,18 @@ PAGE_SIZE_MM: Dict[str, Tuple[float, float, Optional[float]]] = {
     "folio": (240.0, 355.0, 1.55),
     "216x279": (216.0, 279.0, None),
     "279x216": (279.0, 216.0, None),
+    "a3_land": (420.0, 297.0, None),
+    "tabloid_land": (431.8, 279.4, None),
 }
 PORTRAIT_PAGE_SIZES: Tuple[str, ...] = ("a4", "a5", "b4", "folio", "216x279")
 LANDSCAPE_PAGE_SIZES: Tuple[str, ...] = ("a4_land", "a5_land", "b4_land", "279x216")
+LARGE_ENSEMBLE_LANDSCAPE_PAGE_SIZES: Tuple[str, ...] = (
+    "a4_land",
+    "b4_land",
+    "279x216",
+    "a3_land",
+    "tabloid_land",
+)
 
 # MuseScore *FontFace keys (from score-render/src/main.rs).
 # [P0] `figuredBassFontFace` is intentionally EXCLUDED so MuseScore preserves `MScoreBC` for figured bass!
@@ -1642,8 +1693,13 @@ def validate_canonical_row_schema(row: Dict[str, Any]) -> Optional[str]:
         h_val = row.get("height")
         if isinstance(w_val, (int, float)) and isinstance(h_val, (int, float)) and max(w_val, h_val) > 0:
             sp_1024 = compute_sp_at_1024(float(sp_raw), int(w_val), int(h_val))
-            if sp_1024 < MIN_STAFF_SPACE_1024_PX:
-                return f"staff_space_1024_floor:{sp_1024:.2f}<{MIN_STAFF_SPACE_1024_PX}"
+            n_staves_row = row.get("n_staves")
+            if n_staves_row is None and isinstance(row.get("provenance"), dict):
+                n_staves_row = row["provenance"].get("n_staves")
+            is_land_row = (int(w_val) > int(h_val)) or (row.get("orientation") == "landscape")
+            eff_sp_floor = effective_min_staff_space_1024_px(n_staves_row, is_landscape=is_land_row)
+            if sp_1024 < eff_sp_floor:
+                return f"staff_space_1024_floor:{sp_1024:.2f}<{eff_sp_floor}"
     return None
 
 
@@ -2054,9 +2110,27 @@ def sample_dpi_bucket(rng: random.Random, n_staves: int, page_size: str) -> int:
     return rng.randint(250, 300)
 
 
-def sample_page_size(rng: random.Random, landscape_rate: float = 0.34) -> str:
-    """Sample page size with VARIANCE.md §2.2 target `30-38%` landscape rate."""
-    if rng.random() < max(0.0, min(1.0, float(landscape_rate))):
+def sample_page_size(
+    rng: random.Random,
+    landscape_rate: float = 0.34,
+    n_staves: Optional[int] = None,
+) -> str:
+    """Sample page size with VARIANCE.md §2.2 target `30-38%` landscape rate.
+
+    Score-adaptive rules:
+    - Exclude `a5` / `a5_land` when `n_staves >= 8`.
+    - Add `a3_land` and `tabloid_land` to landscape sizes when `n_staves >= 10`.
+    """
+    is_land = rng.random() < max(0.0, min(1.0, float(landscape_rate)))
+    if n_staves is not None and int(n_staves) >= 10:
+        if is_land:
+            return rng.choice(LARGE_ENSEMBLE_LANDSCAPE_PAGE_SIZES)
+        return rng.choice(tuple(s for s in PORTRAIT_PAGE_SIZES if s != "a5"))
+    if n_staves is not None and int(n_staves) >= 8:
+        if is_land:
+            return rng.choice(tuple(s for s in LANDSCAPE_PAGE_SIZES if s != "a5_land"))
+        return rng.choice(tuple(s for s in PORTRAIT_PAGE_SIZES if s != "a5"))
+    if is_land:
         return rng.choice(LANDSCAPE_PAGE_SIZES)
     return rng.choice(PORTRAIT_PAGE_SIZES)
 
@@ -2067,7 +2141,7 @@ def sample_layout_geometry(
     landscape_rate: float = 0.34,
 ) -> Dict[str, Any]:
     """Sample VARIANCE.md v3 §2.2 layout geometry knobs (margins 3-18%, 30-38% landscape, pocket/large-print/cutaway)."""
-    page_size = sample_page_size(rng, landscape_rate=landscape_rate)
+    page_size = sample_page_size(rng, landscape_rate=landscape_rate, n_staves=n_staves)
     margin_frac = round(rng.uniform(0.03, 0.18), 4)
     spacing_profile = rng.choice(("tight", "normal", "normal", "loose"))
 
@@ -2356,9 +2430,10 @@ def render_score_verovio(
         out_jpg = out_dir / f"{p_stem}.jpg"
         w_out, h_out, jpeg_q, sc_fac = save_clean_jpeg(rgb, out_jpg, rng)
         ss_px_final = round(ss_px * sc_fac, 2)
+        eff_sp_floor = effective_min_staff_space_1024_px(n_staves, is_landscape=(w_out > h_out))
         if (
             ss_px_final < MIN_STAFF_SPACE_PX
-            or compute_sp_at_1024(ss_px_final, w_out, h_out) < MIN_STAFF_SPACE_1024_PX
+            or compute_sp_at_1024(ss_px_final, w_out, h_out) < eff_sp_floor
         ):
             out_jpg.unlink(missing_ok=True)
             continue
@@ -2464,24 +2539,36 @@ def write_musescore_style_mss(
     margin_frac: float = 0.07,
     layout_profile: str = "standard",
     spacing_profile: str = "normal",
+    n_staves: Optional[int] = None,
 ) -> float:
     """Write a MuseScore 4 `.mss` style file and return `spatium_mm`.
 
     [P0] Preserves `<musicalTextFont>{music_font} Text</musicalTextFont>` and omits
     `figuredBassFontFace` so MuseScore retains `MScoreBC` for figured bass!
-    Clamps `spatium_mm` so `sp@1024 = (spatium_mm / max(w_mm, h_mm)) * 1024` stays safely >= 4.5.
+    For standard scores, clamps `spatium_mm` so `sp@1024 = (spatium_mm / max(w_mm, h_mm)) * 1024`
+    stays safely >= 4.5.
+    For large-ensemble landscape scores (`n_staves >= 10` and `w_mm > h_mm`), computes
+    score-adaptive `spatium_mm = min(1.35, max(0.95, 0.86 * h_mm / (n_staves * 9.5)))`
+    and emits tight Big Band vertical spacing so full 10-24 staff systems fit cleanly on a page.
     """
     w_mm, h_mm, sp_opt = PAGE_SIZE_MM[page_size]
-    spatium_mm = sp_opt if sp_opt is not None else 1.74978
-    if layout_profile == "pocket":
-        spatium_mm = round(spatium_mm * 0.80, 4)
-    elif layout_profile == "large_print":
-        spatium_mm = round(spatium_mm * 1.22, 4)
+    is_large_landscape = (n_staves is not None) and (int(n_staves) >= 10) and (w_mm > h_mm)
+    if is_large_landscape:
+        spatium_mm = round(
+            min(1.35, max(0.95, 0.86 * h_mm / (float(n_staves) * 9.5))),
+            4,
+        )
+    else:
+        spatium_mm = sp_opt if sp_opt is not None else 1.74978
+        if layout_profile == "pocket":
+            spatium_mm = round(spatium_mm * 0.80, 4)
+        elif layout_profile == "large_print":
+            spatium_mm = round(spatium_mm * 1.22, 4)
 
-    # Guarantee sp@1024 >= 4.5 (with 8% headroom for photo-degrade framing/rotation expansion)
-    min_spatium_mm = round((MIN_STAFF_SPACE_1024_PX / 1024.0) * max(w_mm, h_mm) * 1.08, 4)
-    if spatium_mm < min_spatium_mm:
-        spatium_mm = min_spatium_mm
+        # Guarantee sp@1024 >= 4.5 (with 8% headroom for photo-degrade framing/rotation expansion)
+        min_spatium_mm = round((MIN_STAFF_SPACE_1024_PX / 1024.0) * max(w_mm, h_mm) * 1.08, 4)
+        if spatium_mm < min_spatium_mm:
+            spatium_mm = min_spatium_mm
 
     mf = max(0.03, min(0.18, float(margin_frac)))
     w_in = w_mm / 25.4
@@ -2508,6 +2595,13 @@ def write_musescore_style_mss(
         f'    <musicalSymbolFont>{music_font}</musicalSymbolFont>',
         f'    <musicalTextFont>{music_text_font}</musicalTextFont>',
     ]
+    if is_large_landscape:
+        lines.extend([
+            '    <staffDistance>5.0</staffDistance>',
+            '    <akkoladeDistance>4.8</akkoladeDistance>',
+            '    <staffUpperBorder>4.5</staffUpperBorder>',
+            '    <staffLowerBorder>4.5</staffLowerBorder>',
+        ])
     if layout_profile == "cutaway":
         lines.append('    <hideEmptyStaves>1</hideEmptyStaves>')
     if spacing_profile == "tight":
@@ -2586,20 +2680,22 @@ def render_batch_musescore(
     errors: List[str] = []
     rendered_pages: List[Dict[str, Any]] = []
 
-    # Group by (music_font, text_font, page_size, dpi, margin_bucket, layout_profile, spacing_profile)
-    groups: Dict[Tuple[str, str, str, int, float, str, str], List[Dict[str, Any]]] = collections.defaultdict(list)
+    # Group by (music_font, text_font, page_size, dpi, margin_bucket, layout_profile, spacing_profile, large_n_staves)
+    groups: Dict[Tuple[str, str, str, int, float, str, str, int], List[Dict[str, Any]]] = collections.defaultdict(list)
     for j in jobs:
         # Quantize margin_frac to 3 buckets (0.05, 0.10, 0.16) so MS4 -j batching stays fast
         raw_mf = float(j.get("margin_frac", 0.08))
         mf_q = min((0.05, 0.10, 0.16), key=lambda x: abs(x - raw_mf))
         lp = str(j.get("layout_profile", "standard"))
         sp = str(j.get("spacing_profile", "normal"))
-        key = (j["music_font"], j["text_font"], j["page_size"], int(j["dpi"]), mf_q, lp, sp)
+        ns_raw = int(j.get("n_staves") or 0)
+        ns_key = ns_raw if ns_raw >= 10 else 0
+        key = (j["music_font"], j["text_font"], j["page_size"], int(j["dpi"]), mf_q, lp, sp, ns_key)
         groups[key].append(j)
 
     assert_no_lingering_musescore()
 
-    for g_idx, ((m_font, t_font, pg_size, dpi, mf_q, lp, sp), g_jobs) in enumerate(groups.items()):
+    for g_idx, ((m_font, t_font, pg_size, dpi, mf_q, lp, sp, ns_key), g_jobs) in enumerate(groups.items()):
         style_path = work_dir / f"style_{g_idx:03d}.mss"
         spatium_mm = write_musescore_style_mss(
             style_path,
@@ -2609,6 +2705,7 @@ def render_batch_musescore(
             margin_frac=mf_q,
             layout_profile=lp,
             spacing_profile=sp,
+            n_staves=(ns_key if ns_key >= 10 else None),
         )
 
         batch_out = work_dir / f"batch_{g_idx:03d}"
@@ -2736,9 +2833,10 @@ def render_batch_musescore(
                 w_out, h_out, jpeg_q, sc_fac = save_clean_jpeg(im, out_jpg, rng)
                 ss_px = round((actual_spatium_mm / 25.4) * dpi * sc_fac, 2)
                 sp_1024 = compute_sp_at_1024(ss_px, w_out, h_out)
-                if ss_px < MIN_STAFF_SPACE_PX or sp_1024 < MIN_STAFF_SPACE_1024_PX:
+                eff_sp_floor = effective_min_staff_space_1024_px(j.get("n_staves"), is_landscape=(w_out > h_out))
+                if ss_px < MIN_STAFF_SPACE_PX or sp_1024 < eff_sp_floor:
                     out_jpg.unlink(missing_ok=True)
-                    errors.append(f"ms_staff_space:{p_stem}:{ss_px}:sp1024={sp_1024:.2f}")
+                    errors.append(f"ms_staff_space:{p_stem}:{ss_px}:sp1024={sp_1024:.2f}<{eff_sp_floor}")
                     continue
 
                 svg_dst: Optional[pathlib.Path] = None
@@ -2890,9 +2988,10 @@ def render_batch_osmd(
         # VexFlow default staff space is 10 CSS px * zoom * deviceScaleFactor
         ss_px = round(10.0 * float(rec.get("zoom", 1.0)) * float(rec.get("deviceScaleFactor", 1.5)) * sc_fac, 2)
         sp_1024 = compute_sp_at_1024(ss_px, w_out, h_out)
-        if ss_px < MIN_STAFF_SPACE_PX or sp_1024 < MIN_STAFF_SPACE_1024_PX:
+        eff_sp_floor = effective_min_staff_space_1024_px(j.get("n_staves"), is_landscape=(w_out > h_out))
+        if ss_px < MIN_STAFF_SPACE_PX or sp_1024 < eff_sp_floor:
             out_jpg.unlink(missing_ok=True)
-            errors.append(f"osmd_staff_space:{p_stem}:{ss_px}:sp1024={sp_1024:.2f}")
+            errors.append(f"osmd_staff_space:{p_stem}:{ss_px}:sp1024={sp_1024:.2f}<{eff_sp_floor}")
             continue
 
         rendered_pages.append(
@@ -3557,7 +3656,9 @@ def finalize_rendered_page(
         if isinstance(ss_px_eff, (int, float)):
             ss_px_eff = round(float(ss_px_eff) * clamp_sf, 2)
 
-    # [P0] Enforce staff_space_raw >= 6.5 AND sp@1024 >= 4.5 AFTER photo-degrade / clamp
+    n_staves_eff = int(xml_stats.get("n_staves") or cand.get("n_staves_est") or 2)
+
+    # [P0] Enforce staff_space_raw >= 6.5 AND sp@1024 >= 4.5 (or 3.0 for >=12-staff landscape) AFTER photo-degrade / clamp
     if isinstance(ss_px_eff, (int, float)):
         if float(ss_px_eff) < MIN_STAFF_SPACE_PX:
             final_img.unlink(missing_ok=True)
@@ -3565,17 +3666,17 @@ def finalize_rendered_page(
                 bp.unlink(missing_ok=True)
             return None, None, f"staff_space_raw_floor:{ss_px_eff}<{MIN_STAFF_SPACE_PX}"
         sp_1024 = compute_sp_at_1024(float(ss_px_eff), w_out, h_out)
-        if sp_1024 < MIN_STAFF_SPACE_1024_PX:
+        eff_sp_floor = effective_min_staff_space_1024_px(n_staves_eff, is_landscape=(w_out > h_out))
+        if sp_1024 < eff_sp_floor:
             final_img.unlink(missing_ok=True)
             for bp in bk_paths:
                 bp.unlink(missing_ok=True)
-            return None, None, f"staff_space_1024_floor:{sp_1024:.2f}<{MIN_STAFF_SPACE_1024_PX}"
+            return None, None, f"staff_space_1024_floor:{sp_1024:.2f}<{eff_sp_floor}"
 
     is_rare = bool(xml_stats.get("is_rare") or meta53["layer3_counts"].get("fb", 0) > 0)
     sub_domain = "rare_printed" if is_rare else "multi_renderer_printed"
     has_l3 = any(v > 0 for v in meta53["layer3_counts"].values())
 
-    n_staves_eff = int(xml_stats.get("n_staves") or cand.get("n_staves_est") or 2)
     era = normalize_era(cand.get("era_bucket", ""), cand.get("composer", ""), cand["source_id"])
     tier = normalize_tier(n_staves_eff, cand.get("instrumentation_tier", ""))
     style = normalize_style(cand.get("style_bucket", ""), cand["source_id"], era)
@@ -3948,7 +4049,7 @@ def run_pipeline(args: argparse.Namespace) -> Dict[str, Any]:
     if n_ms_target > 0:
         for s in ms_candidates[: max(n_ms_target, 14)]:
             m_font = MUSESCORE_ENGRAVING_FONTS[len(ms_jobs) % len(MUSESCORE_ENGRAVING_FONTS)]
-            t_font = MUSESCORE_TEXT_FONTS[len(ms_jobs) % len(MUSESCORE_TEXT_FONTS)]
+            t_font = choose_musescore_text_font(m_font, ms_rng)
             geom = sample_layout_geometry(ms_rng, s["n_staves"], landscape_rate=args.landscape_rate)
             pg_size = geom["page_size"]
             raw_dpi = sample_dpi_bucket(ms_rng, s["n_staves"], pg_size)
