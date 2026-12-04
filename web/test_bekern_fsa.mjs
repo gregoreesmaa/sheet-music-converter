@@ -30,6 +30,7 @@ import {
 } from './wasm/mscz_wasm.js';
 import {
   BekernFsa,
+  BekernFullSyntaxFsa,
   draftMtpTokens,
   verifyMtpBatch,
   sanitizeBekernForMscz,
@@ -1013,6 +1014,127 @@ WebAssembly.instantiateStreaming = origInstantiateStreaming;
   assertValidZip(fullCompRes.msczBytes, 'bekern-full compileBekernWithFallback');
   assert.ok(fullCompRes.musicXml.includes('<score-partwise'));
   console.log('[PASS] (v2-comp + bekern-full) compositional sanitizer handlers + bekern_full bypass + compileBekernWithFallback');
+}
+
+// ---------------------------------------------------------------------------
+// BekernFullSyntaxFsa pure-syntax parity tests (B5)
+// ---------------------------------------------------------------------------
+{
+  const bfVocab = [
+    ...idToToken,
+    '<schema:full>', '<part>', '<staff-def>', 'stem-up', 'beam-start',
+    '<chord>', 'grace-slash', 'unpitched', 'marcato', 'slur-1-open', 'slur-1-close',
+    '<sys_lyr>', '<harm>', '<tempo>', '<dir>', '<reh>', '<fb>', '<part_name>',
+    '</text_span>', 'lyr-beg', 'lyr-mid', 'lyr-end', 'lyr-ext', '@0', '@1', 'v=1',
+  ];
+  const bfTokToId = Object.fromEntries(bfVocab.map((t, i) => [t, i]));
+  const bfSize = bfVocab.length;
+  const makeBfLogits = (overrides) => {
+    const arr = new Float32Array(bfSize).fill(-10.0);
+    for (const [tok, val] of Object.entries(overrides)) {
+      const id = bfTokToId[tok];
+      assert.notEqual(id, undefined, `Unknown bfVocab token: ${tok}`);
+      arr[id] = val;
+    }
+    return arr;
+  };
+
+  const bf = new BekernFullSyntaxFsa(bfVocab);
+
+  // 1. At boundary: Layer 0/1/2 tokens (>=265) are allowed; <pad>, <bos>, </text_span>, @0, lyr-beg, bare 'F' are forbidden
+  const pick0 = bf.selectNextToken(
+    makeBfLogits({ '<pad>': 100, '<bos>': 99, '</text_span>': 98, '@0': 97, 'lyr-beg': 96, F: 95, '<schema:full>': 5 }),
+    bfSize,
+  );
+  assert.equal(bfVocab[pick0], '<schema:full>');
+  bf.step(pick0);
+
+  // Layer 0/1/2 tokens like stem-up, marcato, slur-1-open are allowed at boundary
+  const pickExt = bf.selectNextToken(makeBfLogits({ 'stem-up': 8, bar: 1 }), bfSize);
+  assert.equal(bfVocab[pickExt], 'stem-up');
+  bf.step(pickExt);
+
+  // 2. Balanced text-span open/close: inside <sys_lyr>, <eos>, <sys>, nested <harm>, and music tokens are forbidden;
+  //    only Layer-3 body tokens (@0, v=1, lyr-beg) and </text_span> are allowed.
+  bf.step(bfTokToId['<sys_lyr>']);
+  assert.equal(bf.inTextSpan, true);
+  const inSpan1 = bf.selectNextToken(
+    makeBfLogits({ '<eos>': 100, '<sys>': 99, '<harm>': 98, quarter: 97, bar: 96, '@0': 4 }),
+    bfSize,
+  );
+  assert.equal(bfVocab[inSpan1], '@0');
+  bf.step(inSpan1);
+
+  const inSpanClose = bf.selectNextToken(
+    makeBfLogits({ '<eos>': 100, '<sys>': 99, '<part_name>': 98, '</text_span>': 2 }),
+    bfSize,
+  );
+  assert.equal(bfVocab[inSpanClose], '</text_span>');
+  bf.step(inSpanClose);
+  assert.equal(bf.inTextSpan, false);
+
+  // After </text_span>, </text_span> is forbidden again and <eos> is allowed
+  const afterClose = bf.selectNextToken(
+    makeBfLogits({ '</text_span>': 100, '@1': 99, '<eos>': 3 }),
+    bfSize,
+  );
+  assert.equal(bfVocab[afterClose], '<eos>');
+
+  // 3. No illegal trailing partial tokens: quarter -> step -> oct; rest -> dur; <chord>/grace-slash -> dur|unpitched
+  bf.step(bfTokToId['quarter']);
+  assert.equal(
+    bfVocab[bf.selectNextToken(makeBfLogits({ '<eos>': 100, bar: 99, '4': 98, '<sys_lyr>': 97, C: 2 }), bfSize)],
+    'C',
+  );
+  bf.step(bfTokToId['C']);
+  assert.equal(
+    bfVocab[bf.selectNextToken(makeBfLogits({ '<eos>': 100, bar: 99, C: 98, '4': 2 }), bfSize)],
+    '4',
+  );
+  bf.step(bfTokToId['4']);
+
+  // rest -> only duration allowed
+  bf.step(bfTokToId['rest']);
+  assert.equal(
+    bfVocab[bf.selectNextToken(makeBfLogits({ '<eos>': 100, bar: 99, C: 98, eighth: 2 }), bfSize)],
+    'eighth',
+  );
+  bf.step(bfTokToId['eighth']);
+
+  // <chord> -> dur or unpitched; unpitched -> dur -> step -> oct
+  bf.step(bfTokToId['<chord>']);
+  assert.equal(
+    bfVocab[bf.selectNextToken(makeBfLogits({ '<eos>': 100, bar: 99, unpitched: 4 }), bfSize)],
+    'unpitched',
+  );
+  bf.step(bfTokToId['unpitched']);
+  assert.equal(
+    bfVocab[bf.selectNextToken(makeBfLogits({ '<eos>': 100, unpitched: 99, quarter: 3 }), bfSize)],
+    'quarter',
+  );
+  bf.step(bfTokToId['quarter']);
+  bf.step(bfTokToId['G']);
+  bf.step(bfTokToId['4']);
+
+  // 4. clone() preserves independent state (MTP drafting parity)
+  bf.step(bfTokToId['<harm>']);
+  const bfClone = bf.clone();
+  bfClone.step(bfTokToId['</text_span>']);
+  assert.equal(bf.inTextSpan, true, 'clone() must not mutate original FSA');
+  assert.equal(bfClone.inTextSpan, false);
+
+  // 5. Speed check (< 0.1 ms/step)
+  bf.reset();
+  const bfBench = new Float32Array(bfSize);
+  for (let i = 0; i < bfSize; i++) bfBench[i] = Math.sin(i * 1.1);
+  const tBf0 = performance.now();
+  for (let s = 0; s < 3072; s++) {
+    const id = bf.selectNextToken(bfBench, bfSize);
+    bf.step(id);
+  }
+  const bfMsPerStep = (performance.now() - tBf0) / 3072;
+  assert.ok(bfMsPerStep < 0.1, `BekernFullSyntaxFsa too slow: ${bfMsPerStep.toFixed(4)} ms/step`);
+  console.log(`[PASS] (B5 bekern-full-fsa) BekernFullSyntaxFsa pure-syntax parity & speed (${bfMsPerStep.toFixed(4)} ms/step)`);
 }
 
 console.log('ALL TESTS PASSED');

@@ -480,6 +480,7 @@ class UniOMRv2Config:
     min_keep_ratio: float = 0.15
     max_keep_ratio: float = 0.75
     saliency_thr: float = 0.05
+    router_eval_thr: Optional[float] = None
     max_mem_tokens: int = 10240
     n_bg_summary: int = 4
     use_ink_prior: bool = True
@@ -1592,6 +1593,7 @@ class InkTokenRouterV2(nn.Module):
         min_keep_ratio: float = 0.15,
         max_keep_ratio: float = 0.75,
         saliency_thr: float = 0.05,
+        eval_saliency_thr: Optional[float] = None,
         max_mem_tokens: int = 10240,
         router_hidden: int = 64,
         vrfm_band_alpha: float = 0.30,
@@ -1607,6 +1609,13 @@ class InkTokenRouterV2(nn.Module):
         self.min_keep_ratio = float(min_keep_ratio)
         self.max_keep_ratio = float(max_keep_ratio)
         self.saliency_thr = float(saliency_thr)
+        self.eval_saliency_thr: Optional[float] = (
+            float(eval_saliency_thr) if eval_saliency_thr is not None else None
+        )
+        self.last_active_eval_saliency_thr: float = self.active_eval_saliency_thr
+        self.last_train_keep_ratio: float = float(self.max_keep_ratio if self.dynamic_routing else self.keep_ratio)
+        self.last_eval_keep_ratio: Optional[float] = None
+        self._logged_eval_thr: bool = False
         self.n_bg_summary = int(n_bg_summary)
         self.use_ink_prior = bool(use_ink_prior)
         self.max_mem_tokens = int(max_mem_tokens)
@@ -1630,6 +1639,13 @@ class InkTokenRouterV2(nn.Module):
         self._inv_sqrt_d: float = 1.0 / math.sqrt(d_model)
         self._grid_cache: "OrderedDict[Tuple[int, int, torch.device], torch.Tensor]" = OrderedDict()
         self._grid_cache_max: int = 64
+
+    @property
+    def active_eval_saliency_thr(self) -> float:
+        """Exact saliency threshold used at eval (no silent 0.15 override)."""
+        if self.eval_saliency_thr is not None:
+            return float(self.eval_saliency_thr)
+        return float(self.saliency_thr)
 
     @staticmethod
     @torch.no_grad()
@@ -1863,14 +1879,31 @@ class InkTokenRouterV2(nn.Module):
                             p10 = q10_masked.to(score_flat.dtype)
                     else:
                         p10 = torch.quantile(score_flat.float(), 0.10, dim=1, keepdim=True).to(score_flat.dtype)
-                    thr = max(self.saliency_thr, 0.15)
+                    thr = self.active_eval_saliency_thr
                     above = (score_flat > (p10 + thr)).sum(dim=1)
                     k_dyn = int(above.max().item())
                     k_min = max(1, int(math.ceil(N * self.min_keep_ratio)))
                     k_max = max(k_min, min(N, int(math.ceil(N * self.max_keep_ratio))))
                     k = max(k_min, min(k_max, k_dyn))
+                    train_kr = float(self.max_keep_ratio)
+                    eval_kr = float(k) / float(max(1, N))
+                    self.last_active_eval_saliency_thr = float(thr)
+                    self.last_train_keep_ratio = train_kr
+                    self.last_eval_keep_ratio = eval_kr
+                    if (not self._logged_eval_thr) and (not torch.onnx.is_in_onnx_export()):
+                        self._logged_eval_thr = True
+                        print(
+                            f"[InkTokenRouterV2] eval dynamic_routing: active_eval_saliency_thr={thr:.4f} "
+                            f"(configured saliency_thr={self.saliency_thr:.4f}, override={self.eval_saliency_thr}) | "
+                            f"train_keep_ratio={train_kr:.3f} vs eval_keep_ratio={eval_kr:.3f} (k={k}/{N})",
+                            flush=True,
+                        )
         else:
             k = max(1, min(N, int(math.ceil(N * ratio))))
+
+        active_thr = self.active_eval_saliency_thr
+        train_keep_ratio = float(self.max_keep_ratio if self.dynamic_routing else self.keep_ratio)
+        eval_keep_ratio = float(k) / float(max(1, N))
 
         # Hard memory cap: guarantees n_out <= max_mem_tokens (<= 3,072) on arbitrary resolutions!
         if k >= N and N <= self.max_mem_tokens:
@@ -1890,6 +1923,11 @@ class InkTokenRouterV2(nn.Module):
                 "ink_recall": 1.0,
                 "grid_hw": (H_p, W_p),
                 "is_full_grid": True,
+                "active_eval_saliency_thr": float(active_thr),
+                "configured_saliency_thr": float(self.saliency_thr),
+                "eval_saliency_thr_override": self.eval_saliency_thr,
+                "train_keep_ratio": train_keep_ratio,
+                "eval_keep_ratio": 1.0,
             }
             return out_tokens, grid_coords, info
 
@@ -1967,6 +2005,11 @@ class InkTokenRouterV2(nn.Module):
             "ink_recall": ink_recall,
             "grid_hw": (H_p, W_p),
             "is_full_grid": False,
+            "active_eval_saliency_thr": float(active_thr),
+            "configured_saliency_thr": float(self.saliency_thr),
+            "eval_saliency_thr_override": self.eval_saliency_thr,
+            "train_keep_ratio": train_keep_ratio,
+            "eval_keep_ratio": float(k) / float(max(1, N)),
         }
         return out_tokens, out_coords, info
 
@@ -2025,6 +2068,7 @@ class HybridAxialMergerEncoder(nn.Module):
             min_keep_ratio=cfg.min_keep_ratio,
             max_keep_ratio=cfg.max_keep_ratio,
             saliency_thr=cfg.saliency_thr,
+            eval_saliency_thr=getattr(cfg, "router_eval_thr", None),
             max_mem_tokens=cfg.max_mem_tokens,
             router_hidden=cfg.router_hidden,
             vrfm_band_alpha=cfg.vrfm_band_alpha,
@@ -5233,10 +5277,14 @@ class UniOMRv2Net(nn.Module):
         max_len: Optional[int] = None,
         past_kvs_b: Optional[Any] = None,
         open_tok_id: Optional[int] = None,
+        disable_cycle_guard: bool = False,
     ) -> List[int]:
         """Decode one Layer 3 UTF-8 byte span conditioned on the live music-stream ``past_kvs``."""
         if self.tok_emb_text is None or self.lm_head_text is None:
             return [bekern_full.TEXT_BOS_ID, bekern_full.TEXT_EOS_ID]
+        eff_disable_cycle_guard = bool(
+            disable_cycle_guard or getattr(self, "_raw_decode_bypass_text_cycle_guard", False)
+        )
         eff_max_len = (
             int(max_len)
             if max_len is not None
@@ -5284,41 +5332,42 @@ class UniOMRv2Net(nn.Module):
             out_bytes.append(nxt)
             if nxt == bekern_full.TEXT_EOS_ID:
                 break
-            # Cyclic repetition guard: break early if the UTF-8 byte head enters a
-            # degenerate loop (e.g. " @" repeated 6+ times in under-trained Layer-3).
-            body_len = len(out_bytes) - 1
-            if body_len >= 6:
-                loop_p = 0
-                for p in range(1, 9):
-                    reps = 6 if p <= 2 else 4
-                    if p * reps <= body_len:
-                        pat = out_bytes[-p:]
-                        if all(
-                            out_bytes[-(r + 1) * p : -r * p] == pat
-                            for r in range(1, reps)
+            if not eff_disable_cycle_guard:
+                # Cyclic repetition guard: break early if the UTF-8 byte head enters a
+                # degenerate loop (e.g. " @" repeated 6+ times in under-trained Layer-3).
+                body_len = len(out_bytes) - 1
+                if body_len >= 6:
+                    loop_p = 0
+                    for p in range(1, 9):
+                        reps = 6 if p <= 2 else 4
+                        if p * reps <= body_len:
+                            pat = out_bytes[-p:]
+                            if all(
+                                out_bytes[-(r + 1) * p : -r * p] == pat
+                                for r in range(1, reps)
+                            ):
+                                loop_p = p
+                                break
+                    if loop_p > 0:
+                        while (
+                            len(out_bytes) - 1 >= 2 * loop_p
+                            and out_bytes[-loop_p:] == out_bytes[-2 * loop_p : -loop_p]
                         ):
-                            loop_p = p
-                            break
-                if loop_p > 0:
-                    while (
-                        len(out_bytes) - 1 >= 2 * loop_p
-                        and out_bytes[-loop_p:] == out_bytes[-2 * loop_p : -loop_p]
-                    ):
-                        del out_bytes[-loop_p:]
-                    break
-            # Learn23-4k6k-05: UTF-8 syllable/token repetition breaker (1-tok x 3 or 2-tok x 3)
-            # Eliminates runaway lyric loops (e.g. 'Son' 'nen' x 3) while keeping max_len=640 intact.
-            if nxt == 32 or body_len >= 12:
-                body_str = bytes(b for b in out_bytes[1:] if 0 <= b < 256).decode("utf-8", errors="ignore")
-                words = body_str.split()
-                trimmed_words: Optional[List[str]] = None
-                if len(words) >= 3 and words[-1] == words[-2] == words[-3]:
-                    trimmed_words = words[:-2]
-                elif len(words) >= 6 and words[-2:] == words[-4:-2] == words[-6:-4]:
-                    trimmed_words = words[:-4]
-                if trimmed_words is not None:
-                    out_bytes = [bekern_full.TEXT_BOS_ID] + list(" ".join(trimmed_words).encode("utf-8"))
-                    break
+                            del out_bytes[-loop_p:]
+                        break
+                # Learn23-4k6k-05: UTF-8 syllable/token repetition breaker (1-tok x 3 or 2-tok x 3)
+                # Eliminates runaway lyric loops (e.g. 'Son' 'nen' x 3) while keeping max_len=640 intact.
+                if nxt == 32 or body_len >= 12:
+                    body_str = bytes(b for b in out_bytes[1:] if 0 <= b < 256).decode("utf-8", errors="ignore")
+                    words = body_str.split()
+                    trimmed_words: Optional[List[str]] = None
+                    if len(words) >= 3 and words[-1] == words[-2] == words[-3]:
+                        trimmed_words = words[:-2]
+                    elif len(words) >= 6 and words[-2:] == words[-4:-2] == words[-6:-4]:
+                        trimmed_words = words[:-4]
+                    if trimmed_words is not None:
+                        out_bytes = [bekern_full.TEXT_BOS_ID] + list(" ".join(trimmed_words).encode("utf-8"))
+                        break
             cur = torch.tensor([[nxt]], dtype=torch.long, device=device)
         if out_bytes[-1] != bekern_full.TEXT_EOS_ID:
             out_bytes.append(bekern_full.TEXT_EOS_ID)
@@ -5334,6 +5383,7 @@ class UniOMRv2Net(nn.Module):
         return_text_spans: bool = False,
         max_text_span_len: Optional[int] = None,
         use_mtp_draft: bool = False,
+        disable_cycle_guard: bool = False,
     ) -> Any:
         """Fast KV-cached GQA greedy decoding (with optional bekern-full UTF-8 text span decoding)."""
         mem, _, router_info = self.encode_image(
@@ -5415,6 +5465,7 @@ class UniOMRv2Net(nn.Module):
                             max_len=max_text_span_len,
                             past_kvs_b=past_kvs_b,
                             open_tok_id=int(next_tok[b].item()),
+                            disable_cycle_guard=disable_cycle_guard,
                         )
                         text_spans_per_batch[b].append(span_bytes)
                         pending_close[b] = True

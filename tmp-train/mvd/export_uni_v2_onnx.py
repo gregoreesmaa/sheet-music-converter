@@ -740,7 +740,7 @@ class UniOMRv2EncoderONNX(nn.Module):
                 p10_fallback = v_lo + frac * (v_hi - v_lo)
 
                 p10 = has_valid_f * p10_masked + (1.0 - has_valid_f) * p10_fallback
-                thr = max(float(r.saliency_thr), 0.15)
+                thr = float(getattr(r, "active_eval_saliency_thr", r.saliency_thr))
                 above = (score_flat > (p10 + thr)).to(torch.long).sum(dim=1)
                 k_min = torch.clamp(torch.ceil(n_t.to(torch.float32) * r.min_keep_ratio).to(torch.long), min=1)
                 k_max = torch.minimum(

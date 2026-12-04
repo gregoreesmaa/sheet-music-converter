@@ -313,13 +313,22 @@ def build_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
         help="Comma-separated extra MBR view names (default: hires; also supports bg_flat, clahe).",
     )
     ap.add_argument(
+        "--router-eval-thr",
+        type=float,
+        default=None,
+        help=(
+            "Explicit eval saliency threshold override for InkTokenRouterV2 "
+            "(default: None = respect checkpoint cfg.saliency_thr with no silent 0.15 clamp)."
+        ),
+    )
+    ap.add_argument(
         "--raw-decode",
         action="store_true",
         default=False,
         help=(
             "Zero-heuristic eval mode: disables ALL DecodeGuardConfig logit overrides, "
-            "truncate_duplicate_trailing_systems, oemer dewarp, min_max_dim upscaling, and "
-            "mode_gate_thresh (sets 0.0), leaving pure model + syntactic FSA only."
+            "truncate_duplicate_trailing_systems, oemer dewarp, min_max_dim upscaling, "
+            "struct_mbr, mode_gate_thresh (sets 0.0), and UTF-8 text cycle breakers, leaving pure model + syntactic FSA only."
         ),
     )
     return ap.parse_args(argv)
@@ -402,11 +411,10 @@ def _decode_view_candidate(
 def main() -> int:
     args = build_args()
     E.apply_raw_decode_overrides(args)
-    if bool(getattr(args, "raw_decode", False)):
-        args.struct_mbr = False
     torch.backends.cudnn.enabled = False
     device = torch.device("cuda")
     model, cfg, meta = E.load_uni_checkpoint(args.ckpt, device)
+    E.apply_raw_decode_overrides(args, model=model)
     is_bekern_full = bool(getattr(cfg, "bekern_full", False)) or bekern_full.is_bekern_full_vocab_size(int(cfg.vocab_size))
     max_sys_overrun = resolve_max_sys_overrun(args.max_sys_overrun)
     max_mem_tokens_override = (
@@ -419,6 +427,21 @@ def main() -> int:
         if args.mode_gate_thresh is not None
         else None
     )
+    router_eval_thr_override = (
+        float(args.router_eval_thr)
+        if getattr(args, "router_eval_thr", None) is not None
+        else None
+    )
+    _router_obj = E._get_model_router(model)
+    _active_rthr = (
+        router_eval_thr_override
+        if router_eval_thr_override is not None
+        else (
+            float(getattr(_router_obj, "active_eval_saliency_thr", getattr(_router_obj, "saliency_thr", 0.05)))
+            if _router_obj is not None
+            else None
+        )
+    )
     mbr_view_names: Tuple[str, ...] = (
         tuple(v.strip() for v in str(args.mbr_views).split(",") if v.strip())
         if args.mbr_views
@@ -429,7 +452,8 @@ def main() -> int:
         f"vocab_size={int(cfg.vocab_size)} bekern_full={is_bekern_full} "
         f"missing={len(meta['missing_keys'])} max_sys_overrun={max_sys_overrun} "
         f"max_mem_tokens={max_mem_tokens_override if max_mem_tokens_override is not None else getattr(cfg, 'max_mem_tokens', None)} "
-        f"mode_gate_thresh={mode_gate_thresh_override if mode_gate_thresh_override is not None else getattr(cfg, 'mode_gate_conf_thresh', None)}",
+        f"mode_gate_thresh={mode_gate_thresh_override if mode_gate_thresh_override is not None else getattr(cfg, 'mode_gate_conf_thresh', None)} "
+        f"router_eval_thr={_active_rthr} raw_decode={bool(getattr(args, 'raw_decode', False))}",
         flush=True,
     )
     dec_args = SimpleNamespace(
@@ -471,6 +495,7 @@ def main() -> int:
     with (
         override_eval_max_mem_tokens(model, cfg, max_mem_tokens_override),
         override_eval_mode_gate_thresh(model, cfg, mode_gate_thresh_override),
+        E.override_router_eval_thr(model, router_eval_thr_override),
     ):
         for i, rec in enumerate(pages, 1):
             pid = rec["page_id"]
@@ -479,7 +504,8 @@ def main() -> int:
                 continue
             with Image.open(rec["image_path"]) as raw_im:
                 work_rgb = raw_im.convert("RGB")
-            work_rgb, _ = preprocess_dewarp.oemer_staffline_vertical_dewarp(work_rgb)
+            if not bool(getattr(args, "raw_decode", False)):
+                work_rgb, _ = preprocess_dewarp.oemer_staffline_vertical_dewarp(work_rgb)
             pil_im = uni_omr._resize_fullpage_pil(
                 work_rgb,
                 int(args.max_dim),

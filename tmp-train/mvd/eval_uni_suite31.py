@@ -780,6 +780,41 @@ def override_max_keep_ratio(
 
 
 @contextlib.contextmanager
+def override_router_eval_thr(
+    model: Any,
+    router_eval_thr: Optional[float],
+) -> Iterator[None]:
+    """Temporarily override router eval saliency threshold (v1 ``saliency_thr`` / v2 ``eval_saliency_thr``)."""
+    if router_eval_thr is None:
+        yield
+        return
+    val = float(router_eval_thr)
+    router = _get_model_router(model)
+    if router is None:
+        raise AttributeError(f"Model {type(model).__name__} has no router for --router-eval-thr")
+    if hasattr(router, "eval_saliency_thr"):
+        orig_override = router.eval_saliency_thr
+        orig_logged = bool(getattr(router, "_logged_eval_thr", False))
+        router.eval_saliency_thr = val
+        router._logged_eval_thr = False
+        try:
+            yield
+        finally:
+            router.eval_saliency_thr = orig_override
+            router._logged_eval_thr = orig_logged
+        return
+    if hasattr(router, "saliency_thr"):
+        orig_thr = float(router.saliency_thr)
+        router.saliency_thr = val
+        try:
+            yield
+        finally:
+            router.saliency_thr = orig_thr
+        return
+    raise AttributeError(f"Router {type(router).__name__} has no saliency_thr / eval_saliency_thr")
+
+
+@contextlib.contextmanager
 def override_max_mem_tokens(
     model: Any,
     max_mem_tokens: Optional[int],
@@ -966,7 +1001,7 @@ def _apply_decode_guard_logits(
     return adj
 
 
-def apply_raw_decode_overrides(args: Any) -> bool:
+def apply_raw_decode_overrides(args: Any, model: Optional[Any] = None) -> bool:
     """When ``--raw-decode`` is enabled, disable ALL heuristic decode/preprocess overrides in-place.
 
     Leaves pure model + syntactic FSA only so true heuristic debt (`NS_guarded - NS_raw`) can be measured:
@@ -974,11 +1009,16 @@ def apply_raw_decode_overrides(args: Any) -> bool:
          `max_consec_rest_bars=0`, `max_sys_overrun=None`, `soft_sys_overrun_penalty=0.0`,
          `max_staves_per_measure=None`, `max_in_sys_measure_repeat=0`).
       2. Disables `truncate_duplicate_trailing_systems` (`skip_dup_sys_trunc=True`).
-      3. Disables `oemer_dewarp`.
+      3. Disables `oemer_dewarp`, `unitsize_norm`, `archival_autocrop`, `sepia_contrast_boost`,
+         `two_pass_crop`, `struct_mbr`, and `measure_beam_size` (sets 1).
       4. Disables `min_max_dim` upscaling (`min_max_dim=0`).
       5. Forces `mode_gate_thresh = 0.0` (never suppresses Layer-3 text tokens).
+      6. Disables `uni_omr_v2._decode_utf8_text_span` cyclic byte & `'Son nen'x3` word repetition
+         breakers (`disable_text_cycle_guard=True` and `model._raw_decode_bypass_text_cycle_guard=True`).
     """
     if not bool(getattr(args, "raw_decode", False)):
+        if model is not None and hasattr(model, "_raw_decode_bypass_text_cycle_guard"):
+            model._raw_decode_bypass_text_cycle_guard = False
         return False
     args.suppress_early_eos = False
     args.all_rest_gate = False
@@ -988,9 +1028,22 @@ def apply_raw_decode_overrides(args: Any) -> bool:
     args.max_staves_per_measure = None
     args.max_in_sys_measure_repeat = 0
     args.oemer_dewarp = False
+    args.unitsize_norm = False
+    args.archival_autocrop = False
+    args.sepia_contrast_boost = False
+    args.two_pass_crop = False
+    if hasattr(args, "struct_mbr"):
+        args.struct_mbr = False
+    if hasattr(args, "measure_beam_size"):
+        args.measure_beam_size = 1
     args.min_max_dim = 0
     args.mode_gate_thresh = 0.0
     args.skip_dup_sys_trunc = True
+    args.disable_text_cycle_guard = True
+    if model is not None:
+        if hasattr(model, "cfg") and hasattr(model.cfg, "mode_gate_conf_thresh"):
+            model.cfg.mode_gate_conf_thresh = 0.0
+        model._raw_decode_bypass_text_cycle_guard = True
     return True
 
 
@@ -3439,6 +3492,7 @@ def evaluate_suite31(args: argparse.Namespace) -> Dict[str, Any]:
     if args.limit_pieces is not None:
         pieces = pieces[: int(args.limit_pieces)]
 
+    apply_raw_decode_overrides(args, model=model)
     use_bf16 = bool(getattr(args, "bf16", False) and device.type == "cuda")
     beam_size = int(getattr(args, "beam_size", 1))
     if beam_size < 1:
@@ -3450,9 +3504,6 @@ def evaluate_suite31(args: argparse.Namespace) -> Dict[str, Any]:
     measure_beam_cap = int(getattr(args, "measure_beam_cap", 4))
     measure_beam_lp = float(getattr(args, "measure_beam_lp", 2.0))
     measure_beam_max_window = int(getattr(args, "measure_beam_max_window", 64))
-    if apply_raw_decode_overrides(args):
-        if hasattr(model, "cfg") and hasattr(model.cfg, "mode_gate_conf_thresh"):
-            model.cfg.mode_gate_conf_thresh = 0.0
     use_oemer_dewarp = bool(getattr(args, "oemer_dewarp", False))
     use_unitsize_norm = bool(getattr(args, "unitsize_norm", False))
     use_archival_autocrop = bool(getattr(args, "archival_autocrop", False))
@@ -3475,6 +3526,10 @@ def evaluate_suite31(args: argparse.Namespace) -> Dict[str, Any]:
         float(ttt_conf_skip_thr_raw) if ttt_conf_skip_thr_raw is not None else None
     )
     max_keep_ratio_override = getattr(args, "max_keep_ratio_override", None)
+    router_eval_thr_raw = getattr(args, "router_eval_thr", None)
+    router_eval_thr_override: Optional[float] = (
+        float(router_eval_thr_raw) if router_eval_thr_raw is not None else None
+    )
     max_mem_tokens_raw = getattr(args, "max_mem_tokens", 0)
     max_mem_tokens_override: Optional[int] = (
         int(max_mem_tokens_raw)
@@ -3536,10 +3591,22 @@ def evaluate_suite31(args: argparse.Namespace) -> Dict[str, Any]:
         if tta_scales
         else f"max_dim={args.max_dim}"
     )
+    _router_obj = _get_model_router(model)
+    _active_rthr = (
+        router_eval_thr_override
+        if router_eval_thr_override is not None
+        else (
+            float(getattr(_router_obj, "active_eval_saliency_thr", getattr(_router_obj, "saliency_thr", 0.05)))
+            if _router_obj is not None
+            else None
+        )
+    )
+    rthr_str = f" | router_eval_thr={_active_rthr:g}" if _active_rthr is not None else ""
+    raw_str = " | RAW_DECODE=ON" if bool(getattr(args, "raw_decode", False)) else ""
     print(
         f"[UniOMR suite31_hw] ckpt={args.ckpt} (arch={ckpt_meta['arch']}, step={ckpt_meta['step']}) | "
         f"device={device} | mode={mode_tag} | {dim_str} | "
-        f"max_len={args.max_len} | pieces={len(pieces)}{mkr_str}{mmt_str}",
+        f"max_len={args.max_len} | pieces={len(pieces)}{mkr_str}{mmt_str}{rthr_str}{raw_str}",
         flush=True,
     )
 
@@ -3576,7 +3643,7 @@ def evaluate_suite31(args: argparse.Namespace) -> Dict[str, Any]:
 
     with override_max_keep_ratio(model, max_keep_ratio_override), override_max_mem_tokens(
         model, max_mem_tokens_override
-    ):
+    ), override_router_eval_thr(model, router_eval_thr_override):
         for idx, piece in enumerate(pieces, start=1):
             slug = piece["slug"]
             is_hw = piece["handwritten"]
@@ -4320,13 +4387,22 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="In-system 1-bar/2-bar identical measure-loop breaker threshold (default: 3; 0 = disabled).",
     )
     ap.add_argument(
+        "--router-eval-thr",
+        type=float,
+        default=None,
+        help=(
+            "Explicit eval saliency threshold override for InkTokenRouterV2 "
+            "(default: None = respect checkpoint cfg.saliency_thr with no silent 0.15 clamp)."
+        ),
+    )
+    ap.add_argument(
         "--raw-decode",
         action="store_true",
         default=False,
         help=(
             "Zero-heuristic eval mode: disables ALL DecodeGuardConfig logit overrides, "
-            "truncate_duplicate_trailing_systems, oemer dewarp, min_max_dim upscaling, and "
-            "mode_gate_conf_thresh (sets 0.0), leaving pure model + syntactic FSA only."
+            "truncate_duplicate_trailing_systems, oemer dewarp, min_max_dim upscaling, "
+            "mode_gate_conf_thresh (sets 0.0), and UTF-8 text cycle breakers, leaving pure model + syntactic FSA only."
         ),
     )
     ap.add_argument(

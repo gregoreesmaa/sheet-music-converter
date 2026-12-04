@@ -911,6 +911,242 @@ export class BekernFsa {
 }
 
 // ---------------------------------------------------------------------------
+// BekernFullSyntaxFsa — Pure syntactic guard for bekern-full (746/747-vocab)
+// ---------------------------------------------------------------------------
+// ZERO anti-loop heuristics: ONLY enforces valid syntax so tokens 265..746 are
+// never masked out while preventing malformed measures (unbalanced text spans,
+// dangling partial note/rest/chord/grace/unpitched tails, bare pitch steps, or
+// <pad>/<bos> emission).
+
+const BF_BOUNDARY = 0;
+const BF_NEED_DUR_OR_UNPITCHED = 1; // after chord, <chord>, grace, grace-slash
+const BF_NEED_DUR_NOTE = 2; // after unpitched
+const BF_NEED_DUR_REST = 3; // after rest
+const BF_NEED_STEP = 4; // after pitched duration
+const BF_NEED_OCT = 5; // after pitch step A..G
+
+const BF_TEXT_OPEN_SET = new Set([
+  '<sys_lyr>', '<harm>', '<tempo>', '<dir>', '<reh>', '<fb>', '<part_name>',
+]);
+const BF_TEXT_CLOSE = '</text_span>';
+const BF_LYR_MARKER_SET = new Set(['lyr-beg', 'lyr-mid', 'lyr-end', 'lyr-ext']);
+const BF_NOTE_PREFIX_SET = new Set(['chord', '<chord>', 'grace', 'grace-slash']);
+
+const BF_FLAG_SPECIAL = 1 << 0; // <pad>, <bos>
+const BF_FLAG_SYS = 1 << 1; // <sys>
+const BF_FLAG_TEXT_OPEN = 1 << 2; // <sys_lyr>, <harm>, ...
+const BF_FLAG_TEXT_CLOSE = 1 << 3; // </text_span>
+const BF_FLAG_TEXT_BODY = 1 << 4; // lyr-*, @0..@255, v=1..8
+const BF_FLAG_NOTE_PREFIX = 1 << 5; // chord, <chord>, grace, grace-slash
+const BF_FLAG_UNPITCHED = 1 << 6; // unpitched
+const BF_FLAG_REST = 1 << 7; // rest
+const BF_FLAG_DUR = 1 << 8; // whole..128th, breve
+const BF_FLAG_STEP = 1 << 9; // A..G
+const BF_FLAG_OCT = 1 << 10; // -1..9
+
+function isBekernFullTextBodyToken(tok) {
+  if (BF_LYR_MARKER_SET.has(tok)) return true;
+  if (/^@\d+$/.test(tok)) return true;
+  if (/^v=[1-8]$/.test(tok)) return true;
+  return false;
+}
+
+export class BekernFullSyntaxFsa {
+  constructor(idToToken) {
+    this.vocabSize = idToToken.length;
+    this.flags = new Uint16Array(this.vocabSize);
+    const durIds = [];
+    const durOrUnpitchedIds = [];
+    const stepIds = [];
+    const octIds = [];
+    const textSpanIds = [];
+    const boundaryAllowed = new Uint8Array(this.vocabSize);
+
+    for (let i = 0; i < this.vocabSize; i++) {
+      const tok = idToToken[i] ?? '';
+      let f = 0;
+      if (tok === '<pad>' || tok === '<bos>') f |= BF_FLAG_SPECIAL;
+      if (tok === '<sys>') f |= BF_FLAG_SYS;
+      if (BF_TEXT_OPEN_SET.has(tok)) f |= BF_FLAG_TEXT_OPEN;
+      if (tok === BF_TEXT_CLOSE) f |= BF_FLAG_TEXT_CLOSE;
+      if (isBekernFullTextBodyToken(tok)) f |= BF_FLAG_TEXT_BODY;
+      if (BF_NOTE_PREFIX_SET.has(tok)) f |= BF_FLAG_NOTE_PREFIX;
+      if (tok === 'unpitched') f |= BF_FLAG_UNPITCHED;
+      if (tok === 'rest') f |= BF_FLAG_REST;
+      if (DUR_SET.has(tok)) f |= BF_FLAG_DUR;
+      if (STEP_SET.has(tok)) f |= BF_FLAG_STEP;
+      if (OCT_SET.has(tok)) f |= BF_FLAG_OCT;
+      this.flags[i] = f;
+
+      if ((f & BF_FLAG_DUR) !== 0) {
+        durIds.push(i);
+        durOrUnpitchedIds.push(i);
+      } else if ((f & BF_FLAG_UNPITCHED) !== 0) {
+        durOrUnpitchedIds.push(i);
+      }
+      if ((f & BF_FLAG_STEP) !== 0) stepIds.push(i);
+      if ((f & BF_FLAG_OCT) !== 0) octIds.push(i);
+      if ((f & (BF_FLAG_TEXT_BODY | BF_FLAG_TEXT_CLOSE)) !== 0) textSpanIds.push(i);
+
+      // Boundary allows every bekern-full token (Layers 0-3) EXCEPT <pad>/<bos>,
+      // orphan </text_span>, out-of-span Layer-3 body tokens, and bare pitch steps A..G.
+      const forbiddenAtBoundary =
+        BF_FLAG_SPECIAL | BF_FLAG_TEXT_CLOSE | BF_FLAG_TEXT_BODY | BF_FLAG_STEP;
+      boundaryAllowed[i] = (f & forbiddenAtBoundary) === 0 ? 1 : 0;
+    }
+
+    this.lutDur = Uint16Array.from(durIds);
+    this.lutDurOrUnpitched = Uint16Array.from(durOrUnpitchedIds);
+    this.lutStep = Uint16Array.from(stepIds);
+    this.lutOct = Uint16Array.from(octIds);
+    this.lutTextSpan = Uint16Array.from(textSpanIds);
+    this.boundaryAllowed = boundaryAllowed;
+    this.reset();
+  }
+
+  reset() {
+    this.mode = BF_BOUNDARY;
+    this.inTextSpan = false;
+  }
+
+  clone() {
+    const copy = Object.create(BekernFullSyntaxFsa.prototype);
+    copy.vocabSize = this.vocabSize;
+    copy.flags = this.flags;
+    copy.lutDur = this.lutDur;
+    copy.lutDurOrUnpitched = this.lutDurOrUnpitched;
+    copy.lutStep = this.lutStep;
+    copy.lutOct = this.lutOct;
+    copy.lutTextSpan = this.lutTextSpan;
+    copy.boundaryAllowed = this.boundaryAllowed;
+    copy.mode = this.mode;
+    copy.inTextSpan = this.inTextSpan;
+    return copy;
+  }
+
+  _selectFromLut(lut, logitsData, n, base) {
+    let bestIdx = -1;
+    let bestVal = -Infinity;
+    for (let k = 0, len = lut.length; k < len; k++) {
+      const i = lut[k];
+      if (i >= n) break;
+      const v = logitsData[base + i];
+      if (v > bestVal) {
+        bestVal = v;
+        bestIdx = i;
+      }
+    }
+    return bestIdx;
+  }
+
+  selectNextToken(logitsData, vocabSize, offset = null) {
+    const n = Math.min(vocabSize, this.vocabSize);
+    const base = offset !== null ? offset : Math.max(0, logitsData.length - vocabSize);
+
+    let lut = null;
+    if (this.inTextSpan) {
+      lut = this.lutTextSpan;
+    } else if (this.mode === BF_NEED_DUR_OR_UNPITCHED) {
+      lut = this.lutDurOrUnpitched;
+    } else if (this.mode === BF_NEED_DUR_NOTE || this.mode === BF_NEED_DUR_REST) {
+      lut = this.lutDur;
+    } else if (this.mode === BF_NEED_STEP) {
+      lut = this.lutStep;
+    } else if (this.mode === BF_NEED_OCT) {
+      lut = this.lutOct;
+    }
+
+    if (lut !== null && lut.length > 0) {
+      const idx = this._selectFromLut(lut, logitsData, n, base);
+      if (idx >= 0) return idx;
+    }
+
+    const allowed = this.boundaryAllowed;
+    let bestIdx = -1;
+    let bestVal = -Infinity;
+    for (let i = 0; i < n; i++) {
+      if (allowed[i] === 0) continue;
+      const v = logitsData[base + i];
+      if (v > bestVal) {
+        bestVal = v;
+        bestIdx = i;
+      }
+    }
+    if (bestIdx >= 0) return bestIdx;
+
+    let fbIdx = 0;
+    let fbVal = -Infinity;
+    for (let i = 0; i < vocabSize; i++) {
+      const v = logitsData[base + i];
+      if (v > fbVal) {
+        fbVal = v;
+        fbIdx = i;
+      }
+    }
+    return fbIdx;
+  }
+
+  step(id) {
+    if (id < 0 || id >= this.vocabSize) return;
+    const f = this.flags[id];
+    if ((f & BF_FLAG_SPECIAL) !== 0) return;
+
+    if (this.inTextSpan) {
+      if ((f & BF_FLAG_TEXT_CLOSE) !== 0) {
+        this.inTextSpan = false;
+        this.mode = BF_BOUNDARY;
+      }
+      return;
+    }
+
+    if ((f & BF_FLAG_SYS) !== 0) {
+      this.reset();
+      return;
+    }
+
+    switch (this.mode) {
+      case BF_BOUNDARY:
+        if ((f & BF_FLAG_TEXT_OPEN) !== 0) {
+          this.inTextSpan = true;
+        } else if ((f & BF_FLAG_NOTE_PREFIX) !== 0) {
+          this.mode = BF_NEED_DUR_OR_UNPITCHED;
+        } else if ((f & BF_FLAG_UNPITCHED) !== 0) {
+          this.mode = BF_NEED_DUR_NOTE;
+        } else if ((f & BF_FLAG_REST) !== 0) {
+          this.mode = BF_NEED_DUR_REST;
+        } else if ((f & BF_FLAG_DUR) !== 0) {
+          this.mode = BF_NEED_STEP;
+        }
+        break;
+      case BF_NEED_DUR_OR_UNPITCHED:
+        if ((f & BF_FLAG_UNPITCHED) !== 0) {
+          this.mode = BF_NEED_DUR_NOTE;
+        } else if ((f & BF_FLAG_DUR) !== 0) {
+          this.mode = BF_NEED_STEP;
+        } else {
+          this.mode = BF_BOUNDARY;
+        }
+        break;
+      case BF_NEED_DUR_NOTE:
+        this.mode = (f & BF_FLAG_DUR) !== 0 ? BF_NEED_STEP : BF_BOUNDARY;
+        break;
+      case BF_NEED_DUR_REST:
+        this.mode = BF_BOUNDARY;
+        break;
+      case BF_NEED_STEP:
+        this.mode = (f & BF_FLAG_STEP) !== 0 ? BF_NEED_OCT : BF_BOUNDARY;
+        break;
+      case BF_NEED_OCT:
+        this.mode = BF_BOUNDARY;
+        break;
+      default:
+        this.mode = BF_BOUNDARY;
+        break;
+    }
+  }
+}
+
+// ---------------------------------------------------------------------------
 // Defense-in-depth sanitizer + measure-by-measure fallback for mscz-rs WASM
 // ---------------------------------------------------------------------------
 
@@ -2172,9 +2408,11 @@ async function handleInit(msg = {}) {
       state.isV2 = true;
       state.v2Manifest = v2Manifest;
       state.vocab = normalizeVocab({ ...(v2Manifest.model || {}), ...vocabRaw });
-      // Bypass the 265-only BekernFsa when bekern_full === true so tokens 265..746
-      // are never permanently masked out.
-      state.fsa = state.vocab.bekernFull ? null : new BekernFsa(state.vocab.idToToken);
+      // Use pure-syntactic BekernFullSyntaxFsa when bekern_full === true so tokens 265..746
+      // are never masked out while still enforcing balanced text spans & complete note syntax.
+      state.fsa = state.vocab.bekernFull
+        ? new BekernFullSyntaxFsa(state.vocab.idToToken)
+        : new BekernFsa(state.vocab.idToToken);
       state.modelIo = { ...(v2Manifest.model || {}), ...vocabRaw };
 
       const preferred = msg?.forceBackend || 'auto';
@@ -2451,7 +2689,7 @@ async function handleRecognizePage(msg) {
     const generatedIds = [];
     const generatedTokens = [];
     const isBekernFull = Boolean(state.vocab.bekernFull);
-    const fsa = isBekernFull ? null : (state.fsa || new BekernFsa(idToToken));
+    const fsa = state.fsa || (isBekernFull ? new BekernFullSyntaxFsa(idToToken) : new BekernFsa(idToToken));
     if (fsa) fsa.reset();
     let curId = bosId;
     let systemCount = 1;
