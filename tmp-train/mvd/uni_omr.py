@@ -4593,22 +4593,45 @@ def _apply_tiled_u8_noise_cv2(
     *,
     in_place: bool = False,
 ) -> np.ndarray:
-    """Apply 256x256 tiled Gaussian sensor noise via tile-in-place cv2.add/subtract (bit-exact)."""
+    """Apply non-periodic Gaussian sensor noise via randomized-crop/flip cv2.add/subtract."""
     dst = arr_u8 if (in_place and arr_u8.flags.writeable) else arr_u8.copy()
     h, w = dst.shape[:2]
     th, tw = min(256, h), min(256, w)
-    tile = np_rng.standard_normal((th, tw), dtype=np.float32) * np.float32(sigma)
-    pos_rgb = _cv2.cvtColor(np.clip(tile, 0.0, 255.0).astype(np.uint8), _cv2.COLOR_GRAY2RGB)
-    neg_rgb = _cv2.cvtColor(np.clip(-tile, 0.0, 255.0).astype(np.uint8), _cv2.COLOR_GRAY2RGB)
+    # Oversized noise pool (up to 384x384) + per-tile random offset & flip eliminates 256px periodic grid artifacts
+    pool_h = min(max(th + 128, th), max(h, th))
+    pool_w = min(max(tw + 128, tw), max(w, tw))
+    if pool_h > 384:
+        pool_h = 384
+    if pool_w > 384:
+        pool_w = 384
+    pool = np_rng.standard_normal((pool_h, pool_w), dtype=np.float32) * np.float32(sigma)
+    pos_pool = _cv2.cvtColor(np.clip(pool, 0.0, 255.0).astype(np.uint8), _cv2.COLOR_GRAY2RGB)
+    neg_pool = _cv2.cvtColor(np.clip(-pool, 0.0, 255.0).astype(np.uint8), _cv2.COLOR_GRAY2RGB)
+    max_oy = max(0, pool_h - th)
+    max_ox = max(0, pool_w - tw)
     for y0 in range(0, h, th):
         y1 = min(h, y0 + th)
         ph = y1 - y0
         for x0 in range(0, w, tw):
             x1 = min(w, x0 + tw)
             pw = x1 - x0
+            oy = int(np_rng.integers(0, max_oy + 1)) if max_oy > 0 else 0
+            ox = int(np_rng.integers(0, max_ox + 1)) if max_ox > 0 else 0
+            p_crop = pos_pool[oy : oy + ph, ox : ox + pw]
+            n_crop = neg_pool[oy : oy + ph, ox : ox + pw]
+            flip_code = int(np_rng.integers(0, 4))
+            if flip_code == 1:
+                p_crop = p_crop[:, ::-1]
+                n_crop = n_crop[:, ::-1]
+            elif flip_code == 2:
+                p_crop = p_crop[::-1, :]
+                n_crop = n_crop[::-1, :]
+            elif flip_code == 3:
+                p_crop = p_crop[::-1, ::-1]
+                n_crop = n_crop[::-1, ::-1]
             roi = dst[y0:y1, x0:x1]
-            _cv2.add(roi, pos_rgb[:ph, :pw], dst=roi)
-            _cv2.subtract(roi, neg_rgb[:ph, :pw], dst=roi)
+            _cv2.add(roi, np.ascontiguousarray(p_crop), dst=roi)
+            _cv2.subtract(roi, np.ascontiguousarray(n_crop), dst=roi)
     return dst
 
 
@@ -5660,7 +5683,13 @@ class UniFullPageDataset(Dataset):
                 sub_path = self._real_substrate_paths[random.randrange(len(self._real_substrate_paths))]
                 with Image.open(sub_path) as sub_im:
                     sub_rgb = np.asarray(sub_im.convert("RGB"), dtype=np.uint8)
-                blended, _ = blend_ink_on_real_substrate(arr, sub_rgb)
+                blended, _ = blend_ink_on_real_substrate(
+                    arr,
+                    sub_rgb,
+                    alpha=random.uniform(0.75, 1.0),
+                    gamma=random.uniform(0.85, 1.25),
+                    rng=random,
+                )
                 arr = blended
             except Exception:
                 pass

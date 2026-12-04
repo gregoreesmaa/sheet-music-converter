@@ -1590,6 +1590,27 @@ class HybridOptimizerV2:
             for pg in opt.param_groups:
                 pg["lr"] = base_lr * s
 
+    def clip_grad_norm_(self, max_norm: float) -> Dict[str, float]:
+        """Decoupled gradient clipping: clip each sub-optimizer (Muon vs AdamW) independently.
+
+        Because Muon is Frobenius-scale-invariant, joint clipping lets 2D Transformer spikes
+        shrink AdamW's effective step on backbone/embeddings/lm_head while leaving Muon untouched.
+        """
+        norms: Dict[str, float] = {}
+        if float(max_norm) <= 0.0:
+            return norms
+        for idx, (opt, _) in enumerate(self._opts):
+            params = [
+                p
+                for pg in opt.param_groups
+                for p in pg["params"]
+                if p.requires_grad and p.grad is not None
+            ]
+            if params:
+                gn = torch.nn.utils.clip_grad_norm_(params, float(max_norm))
+                norms[f"{type(opt).__name__}_{idx}"] = float(gn.item())
+        return norms
+
     @property
     def optimizers(self) -> List[torch.optim.Optimizer]:
         """Return underlying torch optimizers for checkpoint save/resume."""
@@ -3082,6 +3103,11 @@ def forward_and_loss_v2(
         # of `real_hw_pseudo` rows so pseudo-label updates cannot drift syntax or inflate CFR_HWM.
         rkl_w = float(pseudo_struct_rkl_weight)
         ref_m = pseudo_ref_model if pseudo_ref_model is not None else teacher_v1
+        if rkl_w > 0.0 and ref_m is None:
+            raise RuntimeError(
+                "--pseudo-struct-rkl-weight > 0 requires a frozen reference model "
+                "(pseudo_ref_model or teacher_v1), got None! Refusing silent no-op."
+            )
         if rkl_w > 0.0 and ref_m is not None:
             bsz_rkl = int(tgt_out_raw.shape[0])
             if domains is not None:
@@ -5230,6 +5256,33 @@ def run_train_v2(args: argparse.Namespace) -> Dict[str, Any]:
             flush=True,
         )
 
+    # Frozen reference model for EXP-U05 KL-Lock (--pseudo-struct-rkl-weight > 0)
+    pseudo_rkl_w = float(getattr(args, "pseudo_struct_rkl_weight", 0.0) or 0.0)
+    pseudo_ref_model: Optional[nn.Module] = None
+    if pseudo_rkl_w > 0.0:
+        if teacher_v1 is not None:
+            pseudo_ref_model = teacher_v1
+        elif rlvr_ref_model is not None:
+            pseudo_ref_model = rlvr_ref_model
+        else:
+            _pr = UniOMRv2Net(cfg).to(device)
+            if getattr(args, "init_from", None):
+                load_v2_checkpoint(_pr, args.init_from, encoder_only=False)
+            else:
+                _pr.load_state_dict(model.state_dict(), strict=True)
+            if use_bf16 and device.type == "cuda":
+                _pr = _pr.to(dtype=torch.bfloat16)
+            _pr.eval()
+            for p_ref in _pr.parameters():
+                p_ref.requires_grad_(False)
+            pseudo_ref_model = _pr
+        print(
+            f"[UniOMRv2 EXP-U05 KL-Lock] loaded frozen pseudo_ref_model "
+            f"(weight={pseudo_rkl_w:.3f}, temp={float(getattr(args, 'pseudo_struct_rkl_temp', 1.0)):.2f}, "
+            f"src={'teacher_v1' if pseudo_ref_model is teacher_v1 else ('init_from' if getattr(args, 'init_from', None) else 'model_clone')})",
+            flush=True,
+        )
+
     opt = build_optimizer_v2(
         model,
         optimizer_name=args.optimizer,
@@ -5963,6 +6016,7 @@ def run_train_v2(args: argparse.Namespace) -> Dict[str, Any]:
                         schema_mask_v1=schema_mask_v1,
                         pseudo_struct_rkl_weight=float(getattr(args, "pseudo_struct_rkl_weight", 0.0)),
                         pseudo_struct_rkl_temp=float(getattr(args, "pseudo_struct_rkl_temp", 1.0)),
+                        pseudo_ref_model=pseudo_ref_model,
                         use_bf16=use_bf16,
                         device=device,
                     )
@@ -5990,7 +6044,7 @@ def run_train_v2(args: argparse.Namespace) -> Dict[str, Any]:
                 continue
 
             if grad_clip > 0.0:
-                torch.nn.utils.clip_grad_norm_(trainable_params, grad_clip)
+                opt.clip_grad_norm_(grad_clip)
             opt.step()
             opt.zero_grad(set_to_none=True)
             if bekern_stage == 1:

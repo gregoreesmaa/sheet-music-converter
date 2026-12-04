@@ -312,6 +312,16 @@ def build_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
         default=None,
         help="Comma-separated extra MBR view names (default: hires; also supports bg_flat, clahe).",
     )
+    ap.add_argument(
+        "--raw-decode",
+        action="store_true",
+        default=False,
+        help=(
+            "Zero-heuristic eval mode: disables ALL DecodeGuardConfig logit overrides, "
+            "truncate_duplicate_trailing_systems, oemer dewarp, min_max_dim upscaling, and "
+            "mode_gate_thresh (sets 0.0), leaving pure model + syntactic FSA only."
+        ),
+    )
     return ap.parse_args(argv)
 
 
@@ -362,8 +372,9 @@ def _decode_view_candidate(
         toks = E.trim_truncated_tokens(toks, vocab_size=int(cfg.vocab_size))
     if all_rest_gate:
         toks, _ = decode_flags.filter_all_rest_systems(toks)
-    toks_clean = E.truncate_duplicate_trailing_systems(toks)
-    hyp_toks, _ = E.stitch_uni_tokens(toks_clean)
+    skip_dup_trunc = bool(getattr(dec_args, "raw_decode", False))
+    toks_clean = list(toks) if skip_dup_trunc else E.truncate_duplicate_trailing_systems(toks)
+    hyp_toks, _ = E.stitch_uni_tokens(toks_clean, skip_dup_sys_trunc=skip_dup_trunc)
     # No reference bekern on NorthStar: only no_eos/rest-bar are measurable.
     pf = decode_flags.decode_flags(hit_eos=hit_eos, hyp_toks=hyp_toks)
     pf["rest_bar_hyp_unreferenced"] = int(pf.get("rest_bar_hyp", 0) or 0)
@@ -390,6 +401,9 @@ def _decode_view_candidate(
 
 def main() -> int:
     args = build_args()
+    E.apply_raw_decode_overrides(args)
+    if bool(getattr(args, "raw_decode", False)):
+        args.struct_mbr = False
     torch.backends.cudnn.enabled = False
     device = torch.device("cuda")
     model, cfg, meta = E.load_uni_checkpoint(args.ckpt, device)
@@ -435,6 +449,7 @@ def main() -> int:
         soft_sys_overrun_penalty=float(args.soft_sys_overrun_penalty),
         max_staves_per_measure=args.max_staves_per_measure,
         max_in_sys_measure_repeat=int(args.max_in_sys_measure_repeat),
+        raw_decode=bool(getattr(args, "raw_decode", False)),
     )
     _, _, eos_id, _, _, _ = E._vocab_spec(int(cfg.vocab_size))
     manifest = json.loads(Path(args.manifest).read_text(encoding="utf-8"))

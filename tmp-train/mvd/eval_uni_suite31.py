@@ -966,8 +966,38 @@ def _apply_decode_guard_logits(
     return adj
 
 
+def apply_raw_decode_overrides(args: Any) -> bool:
+    """When ``--raw-decode`` is enabled, disable ALL heuristic decode/preprocess overrides in-place.
+
+    Leaves pure model + syntactic FSA only so true heuristic debt (`NS_guarded - NS_raw`) can be measured:
+      1. Disables all DecodeGuardConfig logit overrides (`suppress_early_eos`, `all_rest_gate`,
+         `max_consec_rest_bars=0`, `max_sys_overrun=None`, `soft_sys_overrun_penalty=0.0`,
+         `max_staves_per_measure=None`, `max_in_sys_measure_repeat=0`).
+      2. Disables `truncate_duplicate_trailing_systems` (`skip_dup_sys_trunc=True`).
+      3. Disables `oemer_dewarp`.
+      4. Disables `min_max_dim` upscaling (`min_max_dim=0`).
+      5. Forces `mode_gate_thresh = 0.0` (never suppresses Layer-3 text tokens).
+    """
+    if not bool(getattr(args, "raw_decode", False)):
+        return False
+    args.suppress_early_eos = False
+    args.all_rest_gate = False
+    args.max_consec_rest_bars = 0
+    args.max_sys_overrun = None
+    args.soft_sys_overrun_penalty = 0.0
+    args.max_staves_per_measure = None
+    args.max_in_sys_measure_repeat = 0
+    args.oemer_dewarp = False
+    args.min_max_dim = 0
+    args.mode_gate_thresh = 0.0
+    args.skip_dup_sys_trunc = True
+    return True
+
+
 def _build_decode_guard_cfg(args: Any) -> Optional[_dflags.DecodeGuardConfig]:
     """Construct ``DecodeGuardConfig`` from CLI args; returns ``None`` when all guards are OFF."""
+    if bool(getattr(args, "raw_decode", False)):
+        return None
     suppress_eos = bool(getattr(args, "suppress_early_eos", False))
     all_rest = bool(getattr(args, "all_rest_gate", False))
     raw_sys_overrun = getattr(args, "max_sys_overrun", None)
@@ -2611,15 +2641,19 @@ def truncate_duplicate_trailing_systems(
     return out
 
 
-def stitch_uni_tokens(pred_toks: Sequence[str]) -> Tuple[List[str], int]:
+def stitch_uni_tokens(
+    pred_toks: Sequence[str],
+    *,
+    skip_dup_sys_trunc: bool = False,
+) -> Tuple[List[str], int]:
     """Split UniOMR full-page tokens on ``<sys>`` and stitch into page bekern.
 
     First strips any verbatim/near-verbatim (``>= 0.90``) trailing ``<sys>``
-    repetitions after a barline, then uses ``eval_sys_gate.stitch_page_toks``
-    so header deduplication and canonical tail ordering match the 2-stage
-    ``suite31_hw`` evaluator. Returns ``(stitched_tokens, n_systems)``.
+    repetitions after a barline (unless ``skip_dup_sys_trunc=True`` under ``--raw-decode``),
+    then uses ``eval_sys_gate.stitch_page_toks`` so header deduplication and canonical
+    tail ordering match the 2-stage ``suite31_hw`` evaluator. Returns ``(stitched_tokens, n_systems)``.
     """
-    cleaned_toks = truncate_duplicate_trailing_systems(pred_toks)
+    cleaned_toks = list(pred_toks) if skip_dup_sys_trunc else truncate_duplicate_trailing_systems(pred_toks)
     chunks: List[List[str]] = []
     cur: List[str] = []
     for t in cleaned_toks:
@@ -3416,6 +3450,9 @@ def evaluate_suite31(args: argparse.Namespace) -> Dict[str, Any]:
     measure_beam_cap = int(getattr(args, "measure_beam_cap", 4))
     measure_beam_lp = float(getattr(args, "measure_beam_lp", 2.0))
     measure_beam_max_window = int(getattr(args, "measure_beam_max_window", 64))
+    if apply_raw_decode_overrides(args):
+        if hasattr(model, "cfg") and hasattr(model.cfg, "mode_gate_conf_thresh"):
+            model.cfg.mode_gate_conf_thresh = 0.0
     use_oemer_dewarp = bool(getattr(args, "oemer_dewarp", False))
     use_unitsize_norm = bool(getattr(args, "unitsize_norm", False))
     use_archival_autocrop = bool(getattr(args, "archival_autocrop", False))
@@ -3607,7 +3644,10 @@ def evaluate_suite31(args: argparse.Namespace) -> Dict[str, Any]:
                         "n_boxes": len(tp_res["boxes"]),
                         "boxes": [list(b) for b in tp_res["boxes"]],
                     }
-                    hyp_page_toks, n_sys = stitch_uni_tokens(pred_raw_toks)
+                    hyp_page_toks, n_sys = stitch_uni_tokens(
+                        pred_raw_toks,
+                        skip_dup_sys_trunc=bool(getattr(args, "skip_dup_sys_trunc", False)),
+                    )
 
                     hyp_txt = workdir / f"uni-{slug}-{domain}-hyp-bekern.txt"
                     hyp_txt.write_text(" ".join(hyp_page_toks) + "\n", encoding="utf-8")
@@ -3699,7 +3739,10 @@ def evaluate_suite31(args: argparse.Namespace) -> Dict[str, Any]:
                         )
                     if bool(getattr(args, "all_rest_gate", False)):
                         pred_raw_toks, _ = _dflags.filter_all_rest_systems(pred_raw_toks)
-                    hyp_page_toks, n_sys = stitch_uni_tokens(pred_raw_toks)
+                    hyp_page_toks, n_sys = stitch_uni_tokens(
+                        pred_raw_toks,
+                        skip_dup_sys_trunc=bool(getattr(args, "skip_dup_sys_trunc", False)),
+                    )
 
                     hyp_txt = workdir / f"uni-{slug}-{domain}-hyp-bekern.txt"
                     hyp_txt.write_text(" ".join(hyp_page_toks) + "\n", encoding="utf-8")
@@ -3753,7 +3796,10 @@ def evaluate_suite31(args: argparse.Namespace) -> Dict[str, Any]:
                             )
                         if bool(getattr(args, "all_rest_gate", False)):
                             v_pred_raw, _ = _dflags.filter_all_rest_systems(v_pred_raw)
-                        v_hyp_page_toks, v_n_sys = stitch_uni_tokens(v_pred_raw)
+                        v_hyp_page_toks, v_n_sys = stitch_uni_tokens(
+                            v_pred_raw,
+                            skip_dup_sys_trunc=bool(getattr(args, "skip_dup_sys_trunc", False)),
+                        )
 
                         v_hyp_txt = workdir / f"uni-{slug}-{domain}-s{scale_dim}-hyp-bekern.txt"
                         v_hyp_txt.write_text(" ".join(v_hyp_page_toks) + "\n", encoding="utf-8")
@@ -4272,6 +4318,16 @@ def build_arg_parser() -> argparse.ArgumentParser:
         type=int,
         default=3,
         help="In-system 1-bar/2-bar identical measure-loop breaker threshold (default: 3; 0 = disabled).",
+    )
+    ap.add_argument(
+        "--raw-decode",
+        action="store_true",
+        default=False,
+        help=(
+            "Zero-heuristic eval mode: disables ALL DecodeGuardConfig logit overrides, "
+            "truncate_duplicate_trailing_systems, oemer dewarp, min_max_dim upscaling, and "
+            "mode_gate_conf_thresh (sets 0.0), leaving pure model + syntactic FSA only."
+        ),
     )
     ap.add_argument(
         "--two-pass-crop",

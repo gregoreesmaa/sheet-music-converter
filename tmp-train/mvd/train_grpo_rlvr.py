@@ -728,7 +728,6 @@ def compute_omr_sequence_reward(
         - W_DROPPED_SYS * dropped_system_penalty
         - W_NO_EOS * no_eos_penalty
         - W_LOOP * loop_penalty
-        - W_NC_FP * nc_fp_penalty
         - float(v23_pen["total_v23_penalty"])
     )
 
@@ -1433,7 +1432,8 @@ def compute_grpo_loss(
         loss_denom = tok_denom
 
     pg_loss = (pg_per_tok * eff_mask).sum() / loss_denom
-    kl_loss = (kl_per_tok * eff_mask).sum() / loss_denom
+    # KL regularization is always token-averaged (tok_denom) so short pages do not get 10x weaker KL under Dr. GRPO
+    kl_loss = (kl_per_tok * eff_mask).sum() / tok_denom
     total_loss = pg_loss + float(kl_beta) * kl_loss
 
     with torch.no_grad():

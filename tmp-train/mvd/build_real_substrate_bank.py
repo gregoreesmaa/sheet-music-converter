@@ -214,18 +214,31 @@ def blend_ink_on_real_substrate(
     alpha: float = 1.0,
     gamma: float = 1.0,
     min_ink_snr: float = 3.5,
+    rng: Any = None,
 ) -> Tuple[np.ndarray, Dict[str, float]]:
     """Beer-Lambert multiplicative blending of clean foreground ink onto a real substrate.
 
     I_syn = clip(B_real * ((1 - alpha) + alpha * T_ink ** gamma), 0, 255)
     where T_ink = clip(I_clean / W_clean, 0.02, 1.0).
 
-    Automatically enforces `ink_snr >= min_ink_snr` (ratio of foreground ink contrast to
-    substrate local luminance std) by gently boosting gamma / lifting substrate floor if needed.
+    Uses aspect-preserving cover-resize + crop (never distorting stretch!) and automatically
+    enforces `ink_snr >= min_ink_snr` (ratio of foreground ink contrast to substrate local
+    luminance std) by gently boosting gamma / lifting substrate floor if needed.
     """
     h, w = clean_ink_rgb.shape[:2]
-    if real_substrate_rgb.shape[:2] != (h, w):
-        sub = cv2.resize(real_substrate_rgb, (w, h), interpolation=cv2.INTER_LINEAR)
+    sh, sw = real_substrate_rgb.shape[:2]
+    if (sh, sw) != (h, w):
+        scale = max(float(w) / max(1.0, float(sw)), float(h) / max(1.0, float(sh)))
+        rw = max(w, int(round(sw * scale)))
+        rh = max(h, int(round(sh * scale)))
+        resized = cv2.resize(real_substrate_rgb, (rw, rh), interpolation=cv2.INTER_LINEAR)
+        if rng is not None:
+            y0 = int(rng.randrange(rh - h + 1)) if rh > h else 0
+            x0 = int(rng.randrange(rw - w + 1)) if rw > w else 0
+        else:
+            y0 = (rh - h) // 2
+            x0 = (rw - w) // 2
+        sub = resized[y0 : y0 + h, x0 : x0 + w]
     else:
         sub = real_substrate_rgb
 
