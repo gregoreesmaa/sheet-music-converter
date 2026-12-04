@@ -24,6 +24,7 @@ import re
 import sys
 import unicodedata
 from collections import Counter, defaultdict
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Set, Tuple
 
@@ -157,8 +158,13 @@ QUARANTINED_SUBSTRINGS: Tuple[str, ...] = (
     "cvc-muscima",
     "corpus10x-nc",
     "debussy-omr",
+    "real-hw-train-debussy",
+    "hw-debussy-",
     "gallica",
     "bnf.fr",
+    "btv1b",
+    "12148_btv1b",
+    "_quarantine",
     "openewld",
     "doremi",
     "rism-pdm-hw-intl",
@@ -168,8 +174,13 @@ _QUARANTINE_HARD_SUBSTRINGS: Tuple[str, ...] = (
     "cvc-muscima",
     "corpus10x-nc",
     "debussy-omr",
+    "real-hw-train-debussy",
+    "hw-debussy-",
     "gallica",
     "bnf.fr",
+    "btv1b",
+    "12148_btv1b",
+    "_quarantine",
     "doremi",
     "rism-pdm-hw-intl",
     "hw-sim-train-v03-clean/stage2_strips",
@@ -177,6 +188,24 @@ _QUARANTINE_HARD_SUBSTRINGS: Tuple[str, ...] = (
 _QUARANTINE_HARD_RE = re.compile(
     "|".join(re.escape(s) for s in _QUARANTINE_HARD_SUBSTRINGS),
     re.IGNORECASE,
+)
+# Purged EU life+70 copyrighted OpenScore Lieder poets (death > 1950):
+# lc6245973 (Erich Jansen, d.1968), lc6198815 (Bruce Blunt, d.1957), lc6990723 (Jean Cocteau, d.1963)
+EU_BANNED_POET_IDS: Tuple[str, ...] = (
+    "lc6245973",
+    "lc6198815",
+    "lc6990723",
+)
+_EU_BANNED_POET_RE = re.compile(
+    "|".join(re.escape(s) for s in EU_BANNED_POET_IDS),
+    re.IGNORECASE,
+)
+LEGAL_CHAIN_REQUIRED_STR_FIELDS: Tuple[str, ...] = (
+    "license_spdx",
+    "source_url",
+    "rights_statement_raw",
+    "fetched_at_utc",
+    "sha256",
 )
 _DEB_PREFIX_RE = re.compile(r"(?:^|[/\\\s])deb_[a-z0-9]", re.IGNORECASE)
 _OPENEWLD_RE = re.compile(r"openewld", re.IGNORECASE)
@@ -296,6 +325,7 @@ EXPLICIT_EVAL_SUBSTRINGS: Tuple[str, ...] = (
     "morgengruss", "herbstlied", "das_blumchen_wunderhold", "blumchen_wunderhold",
     "botschaft", "im_herbste", "vetement_du_blesse", "berceuse_heroique",
     "la_plus_que_lente", "lindaraja",
+    "065-1-bh-004-violoncello",
 )
 
 YEAR_RANGE_RE = re.compile(r"\b(1[5-9]\d{2}|20[0-2]\d)c?\s*[-–—]\s*(1[5-9]\d{2}|20[0-2]\d)c?\b")
@@ -1138,6 +1168,22 @@ def check_license_compliance(row: Dict[str, Any]) -> Tuple[bool, str]:
     if m_hard:
         return False, f"quarantined_source:{m_hard.group(0).lower()}"
 
+    poet_blob = " ".join(
+        str(row.get(k, "") or "").replace("\\", "/")
+        for k in (
+            *quarantine_fields,
+            "work_id",
+            "archive_work_id",
+            "title",
+            "matched_digital_score_path",
+            "work_source_path",
+            "source_score",
+        )
+    )
+    m_poet = _EU_BANNED_POET_RE.search(poet_blob)
+    if m_poet:
+        return False, f"eu_life70_banned_poet:{m_poet.group(0).lower()}"
+
     # Check `deb_*` prefix on path / stem / source_id / slug
     for k in ("image", "image_path", "manuscript_page_path", "path", "source_id", "slug"):
         val = str(row.get(k, "") or "").replace("\\", "/")
@@ -1172,6 +1218,9 @@ def check_license_compliance(row: Dict[str, Any]) -> Tuple[bool, str]:
                 mh = _QUARANTINE_HARD_RE.search(st_blob)
                 if mh:
                     return False, f"quarantined_strip:{mh.group(0).lower()}"
+                mp = _EU_BANNED_POET_RE.search(st_blob)
+                if mp:
+                    return False, f"eu_life70_banned_poet_strip:{mp.group(0).lower()}"
                 if _DEB_PREFIX_RE.search(st_blob):
                     return False, "quarantined_strip:deb_prefix"
                 if _OPENEWLD_RE.search(st_blob):
@@ -1216,6 +1265,18 @@ def check_license_compliance(row: Dict[str, Any]) -> Tuple[bool, str]:
                 return False, f"pd_20c_death_after_1950:{death_yr}"
 
     return True, norm_licenses[0]
+
+
+def validate_legal_chain(row: Dict[str, Any]) -> List[str]:
+    """Validate mandatory legal chain-of-custody fields for `--require-legal-chain`."""
+    errs: List[str] = []
+    for k in LEGAL_CHAIN_REQUIRED_STR_FIELDS:
+        v = row.get(k)
+        if not isinstance(v, str) or not v.strip():
+            errs.append(f"missing:{k}")
+    if row.get("commercial_use_allowed") is not True:
+        errs.append("invalid:commercial_use_allowed_must_be_true")
+    return errs
 
 
 def check_eval_blocklist(
@@ -1635,6 +1696,7 @@ def audit_rows(
     min_distribution_rows: int = 20,
     require_v3_schema: bool = False,
     require_bekern_full: bool = False,
+    require_legal_chain: bool = False,
     check_pixels: bool = True,
     pixel_sample_n: int = 200,
     canon_sample_n: int = 500,
@@ -1667,7 +1729,10 @@ def audit_rows(
     # Per-row P0 violation trackers
     license_ok = 0
     license_bad = 0
+    license_counts: Counter = Counter()
     violation_reasons: Counter = Counter()
+    legal_chain_fail_count = 0
+    legal_chain_samples: List[str] = []
     eval_leak_count = 0
     eval_leak_samples: List[str] = []
     pre_engraved_mislabel_count = 0
@@ -1782,9 +1847,19 @@ def audit_rows(
         ok, reason = check_license_compliance(row)
         if ok:
             license_ok += 1
+            license_counts[reason] += 1
         else:
             license_bad += 1
             violation_reasons[reason] += 1
+            license_counts[f"NON_COMPLIANT:{reason}"] += 1
+
+        # Axis 6: Opt-in Legal Chain-of-Custody gate
+        if require_legal_chain:
+            lc_errs = validate_legal_chain(row)
+            if lc_errs:
+                legal_chain_fail_count += 1
+                if len(legal_chain_samples) < 10:
+                    legal_chain_samples.append(f"row {idx}:{','.join(lc_errs[:4])}")
 
         # Axis 6: EvalBlocklist leakage
         if domain != "neg_control":
@@ -2417,6 +2492,13 @@ def audit_rows(
             f"{v3_schema_fail_count} rows failed the 14-field Canonical Row Schema (§6.2).",
             v3_schema_samples,
         )
+    if require_legal_chain and legal_chain_fail_count > 0:
+        add_p0(
+            6,
+            "legal_chain_violation",
+            f"{legal_chain_fail_count} rows failed --require-legal-chain custody requirements.",
+            legal_chain_samples,
+        )
 
     # -----------------------------------------------------------------------
     # Assemble [P1] WARN Trackers (never Exit 2)
@@ -2598,6 +2680,12 @@ def audit_rows(
             "non_compliant_share": _pct(license_bad, total),
             "pass": license_bad == 0,
             "violation_reasons": dict(violation_reasons.most_common(20)),
+            "license_distribution": _dist_dict(license_counts, total),
+        },
+        "legal_chain_audit": {
+            "enforced": require_legal_chain,
+            "violation_count": legal_chain_fail_count,
+            "samples": legal_chain_samples,
         },
         "explicit_provenance_coverage": {
             pf: _pct(provenance_present.get(pf, 0), total) for pf in prov_fields
@@ -2667,6 +2755,98 @@ def render_markdown(report: Dict[str, Any]) -> str:
     return "\n".join(lines)
 
 
+_CC_BY_RE = re.compile(r"\bcc[\s\-]*by\b", re.IGNORECASE)
+
+
+def emit_legal_ledger(
+    out_dir: Path,
+    rows: Sequence[Dict[str, Any]],
+    report: Dict[str, Any],
+) -> Tuple[Path, Path]:
+    """Write EU AI Act Art. 53(1)(d) summary JSON and CC-BY attribution markdown."""
+    out_dir.mkdir(parents=True, exist_ok=True)
+    generated_at = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+    primary = report.get("combined")
+    if primary is None:
+        m_vals = list(report.get("manifests", {}).values())
+        primary = m_vals[0] if m_vals else {}
+
+    source_counts: Counter = Counter()
+    cc_by_sources: Counter = Counter()
+    cc_by_attributions: Dict[str, Set[str]] = defaultdict(set)
+    for r in rows:
+        src = str(
+            r.get("archive_institution")
+            or r.get("archive")
+            or r.get("archive_source")
+            or r.get("source")
+            or "unknown"
+        )
+        source_counts[src] += 1
+        lic_str = " ".join(
+            str(r.get(k) or "")
+            for k in ("license_spdx", "license", "manuscript_license", "digital_license")
+        )
+        if _CC_BY_RE.search(lic_str):
+            cc_by_sources[src] += 1
+            attr = r.get("attribution_text")
+            if isinstance(attr, str) and attr.strip():
+                cc_by_attributions[src].add(attr.strip())
+
+    summary_payload = {
+        "schema_version": "eu_ai_act_art53_v1",
+        "generated_at_utc": generated_at,
+        "total_rows": len(rows),
+        "manifests": list(report.get("manifests", {}).keys()),
+        "p0_pass": bool(primary.get("p0_pass", True)),
+        "corpus_source_counts": dict(source_counts.most_common()),
+        "license_breakdown": primary.get("license_compliance", {}).get("license_distribution", {}),
+        "license_compliance": {
+            "compliant_count": primary.get("license_compliance", {}).get("compliant_count", 0),
+            "non_compliant_count": primary.get("license_compliance", {}).get("non_compliant_count", 0),
+            "pass": bool(primary.get("license_compliance", {}).get("pass", True)),
+        },
+        "era_breakdown": primary.get("era_distribution", {}),
+        "domain_breakdown": primary.get("domain_distribution", {}),
+    }
+
+    summary_path = out_dir / "eu_ai_act_art53_summary.json"
+    summary_path.write_text(
+        json.dumps(summary_payload, indent=2, ensure_ascii=False) + "\n",
+        encoding="utf-8",
+    )
+
+    md_lines = [
+        "# CC-BY Attribution Ledger",
+        "",
+        f"- **Generated (UTC):** `{generated_at}`",
+        f"- **Total Audited Rows:** `{len(rows):,}`",
+        f"- **Total CC-BY Rows Detected:** `{sum(cc_by_sources.values()):,}`",
+        "",
+    ]
+    if cc_by_sources:
+        md_lines.append("## Detected CC-BY Sources")
+        md_lines.append("")
+        md_lines.append("| Source / Corpus | Row Count | Attribution Notes |")
+        md_lines.append("|---|---:|---|")
+        for src, cnt in cc_by_sources.most_common():
+            notes = "; ".join(sorted(cc_by_attributions.get(src, set()))) or "See `THIRD_PARTY_NOTICES.md`"
+            md_lines.append(f"| `{src}` | {cnt:,} | {notes} |")
+        md_lines.append("")
+    else:
+        md_lines.append("No `CC-BY` rows were detected in the audited manifest(s).")
+        md_lines.append("")
+
+    md_lines.append(
+        "For full project-wide attributions (NIFC, BCFB v1.0/v2.0, PDMX, `digital_scores_intl` CC-BY-4.0 subset), "
+        "see `THIRD_PARTY_NOTICES.md`."
+    )
+    cc_by_path = out_dir / "cc_by_attributions.md"
+    cc_by_path.write_text("\n".join(md_lines) + "\n", encoding="utf-8")
+    return summary_path, cc_by_path
+
+
 def main(argv: Optional[List[str]] = None) -> int:
     ap = argparse.ArgumentParser(description="VARIANCE.md v3 6-Axis CI Auditor for OMR manifests.")
     ap.add_argument("manifests", nargs="+", help="One or more .jsonl manifest paths.")
@@ -2679,6 +2859,17 @@ def main(argv: Optional[List[str]] = None) -> int:
         "--require-bekern-full",
         action="store_true",
         help="Opt-in [P0] blocker: reject ANY non-neg_control music row missing `<schema:full>` on `bekerns[0]`, `bekern_version != 'full'`, or `layer_mask != 15`.",
+    )
+    ap.add_argument(
+        "--require-legal-chain",
+        action="store_true",
+        help="Opt-in [P0] blocker: require legal chain-of-custody fields (license_spdx, source_url, rights_statement_raw, fetched_at_utc, sha256, commercial_use_allowed==True).",
+    )
+    ap.add_argument(
+        "--emit-legal-ledger",
+        type=str,
+        default="",
+        help="Write EU AI Act Art. 53(1)(d) `eu_ai_act_art53_summary.json` and `cc_by_attributions.md` into this directory.",
     )
     ap.add_argument("--p-on", type=float, default=0.0, help="Online phone-photo augmentation probability (default 0.0).")
     ap.add_argument("--min-distribution-rows", type=int, default=20, help="Minimum rows required to evaluate corpus-ratio P0 gates (default 20).")
@@ -2714,6 +2905,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         min_distribution_rows=args.min_distribution_rows,
         require_v3_schema=args.require_v3_schema,
         require_bekern_full=args.require_bekern_full,
+        require_legal_chain=args.require_legal_chain,
         check_pixels=not args.no_check_pixels,
         pixel_sample_n=args.pixel_sample_n,
         canon_sample_n=args.canon_sample_n,
@@ -2768,6 +2960,9 @@ def main(argv: Optional[List[str]] = None) -> int:
         md_p = Path(args.md_out)
         md_p.parent.mkdir(parents=True, exist_ok=True)
         md_p.write_text(md, encoding="utf-8")
+
+    if args.emit_legal_ledger:
+        emit_legal_ledger(Path(args.emit_legal_ledger), all_rows, full_report)
 
     if args.strict and any_p0_fail:
         return 2

@@ -832,3 +832,112 @@ def test_axis1_unicode_nfc_p0_and_nonlatin_script_p1(tmp_path: Path):
     assert rep_lo["nonlatin_script_coverage"]["nonlatin_sys_lyr_pages"] == 0
 
 
+def test_legal_audit_wave1_quarantine_banned_poets_and_v03_eval_sibling(tmp_path: Path):
+    # 1. All 5 newly hardened quarantine substrings MUST fail check_license_compliance
+    for sub, field, val in [
+        ("real-hw-train-debussy", "image", r"D:\tmp\real-hw-train-debussy\p01.jpg"),
+        ("hw-debussy-", "slug", "hw-debussy-lindaraja-p1"),
+        ("btv1b", "iiif_manifest", "https://gallica.example/iiif/ark:/12148/btv1b55001234/manifest.json"),
+        ("12148_btv1b", "image", r"D:\tmp\archival\12148_btv1b55009999_p1.jpg"),
+        ("_quarantine", "image", r"D:\tmp\exports\_quarantine\page_01.png"),
+    ]:
+        ok, reason = ahv.check_license_compliance({"license": "PDM 1.0", field: val})
+        assert ok is False, f"Expected quarantine failure for {sub}"
+        assert "quarantined_source:" in reason
+
+    # 2. All 3 purged EU life+70 banned OpenScore Lieder poet IDs MUST fail check_license_compliance
+    for poet_id in ("lc6245973", "lc6198815", "lc6990723"):
+        ok, reason = ahv.check_license_compliance({
+            "license": "CC0-1.0",
+            "work_id": f"openscore_lieder_{poet_id}_p1",
+        })
+        assert ok is False
+        assert reason == f"eu_life70_banned_poet:{poet_id}"
+
+        # Also caught inside constituent_strips
+        ok_st, reason_st = ahv.check_license_compliance({
+            "license": "CC0-1.0",
+            "constituent_strips": [{"source_page": f"lieder/{poet_id}_s0.png", "license": "CC0-1.0"}],
+        })
+        assert ok_st is False
+        assert reason_st == f"eu_life70_banned_poet_strip:{poet_id}"
+
+    # 3. NorthStar v0.3 eval sibling `065-1-BH-004-violoncello` MUST trigger EvalBlocklist P0
+    r_v03 = _make_v3_row(1, work_id="065-1-BH-004-violoncello_p1", slug="065-1-BH-004-violoncello")
+    assert ahv.check_eval_blocklist(r_v03) == "065-1-bh-004-violoncello"
+    mf_v03 = tmp_path / "v03_leak.jsonl"
+    mf_v03.write_text(json.dumps(r_v03) + "\n", encoding="utf-8")
+    assert ahv.main([str(mf_v03), "--strict"]) == 2
+
+
+def test_require_legal_chain_and_emit_legal_ledger(tmp_path: Path):
+    def _with_chain(row: Dict[str, Any], **overrides: Any) -> Dict[str, Any]:
+        out = dict(row)
+        out.update({
+            "license_spdx": "CC-BY-4.0",
+            "source_url": "https://polishscores.org/scores/example.krn",
+            "rights_statement_raw": "Creative Commons Attribution 4.0 International (CC-BY-4.0)",
+            "fetched_at_utc": "2026-12-04T00:00:00Z",
+            "sha256": "a" * 64,
+            "commercial_use_allowed": True,
+            "archive_institution": "NIFC (polishscores.org)",
+            "attribution_text": "Fryderyk Chopin Institute (NIFC), CC-BY-4.0",
+        })
+        out.update(overrides)
+        return out
+
+    # 1. Valid legal chain passes --strict --require-legal-chain and emits EU AI Act ledger + CC-BY md
+    r_ok_ccby = _with_chain(_make_v3_row(1, license="CC-BY 4.0", archive="nifc"))
+    r_ok_cc0 = _with_chain(
+        _make_v3_row(2, license="CC0 1.0", archive="openscore"),
+        license_spdx="CC0-1.0",
+        source_url="https://github.com/OpenScore/Lieder",
+        rights_statement_raw="CC0 1.0 Universal",
+        archive_institution="OpenScore",
+        attribution_text=None,
+    )
+    mf_ok = tmp_path / "legal_ok.jsonl"
+    mf_ok.write_text(json.dumps(r_ok_ccby) + "\n" + json.dumps(r_ok_cc0) + "\n", encoding="utf-8")
+
+    ledger_dir = tmp_path / "ledger"
+    rc = ahv.main([
+        str(mf_ok),
+        "--strict",
+        "--require-legal-chain",
+        "--emit-legal-ledger",
+        str(ledger_dir),
+    ])
+    assert rc == 0
+
+    summary_p = ledger_dir / "eu_ai_act_art53_summary.json"
+    ccby_p = ledger_dir / "cc_by_attributions.md"
+    assert summary_p.is_file()
+    assert ccby_p.is_file()
+
+    ledger = json.loads(summary_p.read_text(encoding="utf-8"))
+    assert ledger["schema_version"] == "eu_ai_act_art53_v1"
+    assert ledger["total_rows"] == 2
+    assert ledger["p0_pass"] is True
+    assert ledger["generated_at_utc"].endswith("Z")
+    assert ledger["corpus_source_counts"]["NIFC (polishscores.org)"] == 1
+    assert ledger["corpus_source_counts"]["OpenScore"] == 1
+    assert "license_breakdown" in ledger and len(ledger["license_breakdown"]) >= 1
+    assert "era_breakdown" in ledger and "19c" in ledger["era_breakdown"]
+
+    ccby_md = ccby_p.read_text(encoding="utf-8")
+    assert "NIFC (polishscores.org)" in ccby_md
+    assert "Fryderyk Chopin Institute (NIFC), CC-BY-4.0" in ccby_md
+
+    # 2. Missing sha256 or commercial_use_allowed=False MUST fail --require-legal-chain with exit 2
+    r_missing = _with_chain(_make_v3_row(3, license="CC0 1.0"), sha256="")
+    r_false = _with_chain(_make_v3_row(4, license="CC0 1.0"), commercial_use_allowed=False)
+    rep_bad = ahv.audit_rows([r_missing, r_false], require_legal_chain=True)
+    assert "legal_chain_violation" in {b["code"] for b in rep_bad["p0_blockers"]}
+    assert rep_bad["legal_chain_audit"]["violation_count"] == 2
+
+    mf_bad = tmp_path / "legal_bad.jsonl"
+    mf_bad.write_text(json.dumps(r_missing) + "\n", encoding="utf-8")
+    assert ahv.main([str(mf_bad), "--strict", "--require-legal-chain"]) == 2
+
+
+

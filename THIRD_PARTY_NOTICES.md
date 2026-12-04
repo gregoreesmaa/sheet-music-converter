@@ -44,21 +44,31 @@ The following external tools are used **strictly offline** during synthetic trai
 
 ## Training & Benchmark Data Attributions
 
+For our full commercial-clean provenance policy, institutional allowlist, quarantine register, and EU AI Act Art. 53(1)(d) ledger format, see [`docs/DATA_PROVENANCE_AND_LEGALITY.md`](docs/DATA_PROVENANCE_AND_LEGALITY.md).
+
 ### CC-BY-4.0 (Attribution Required)
 - **Fryderyk Chopin Institute (Narodowy Instytut Fryderyka Chopina / NIFC):**
-  - `pl-wnifc/humdrum-polish-scores` — Humdrum Polish Scores corpus, licensed under Creative Commons Attribution 4.0 International (CC-BY-4.0).
-  - `nifc-chopin-repo` — NIFC Chopin digital score repository, licensed under Creative Commons Attribution 4.0 International (CC-BY-4.0).
+  - `chopinscores.org` (`nifc-chopin-repo`) — NIFC Chopin digital score repository, licensed under Creative Commons Attribution 4.0 International (CC-BY-4.0).
+  - `polishscores.org` (`pl-wnifc/humdrum-polish-scores`) — Humdrum Polish Scores corpus, licensed under Creative Commons Attribution 4.0 International (CC-BY-4.0).
+- **Bach Chorales Figured Bass (`BCFB v1.0 / v2.0`):**
+  - Yaolong Ju et al., *Bach Chorales Figured Bass* dataset (`BCFB v1.0/v2.0`), licensed under Creative Commons Attribution 4.0 International (CC-BY-4.0).
+- **PDMX (Public Domain MusicXML):**
+  - Phillip Long, Zachary Novack, Taylor Berg-Kirkpatrick, and Julian McAuley, *PDMX: A Large-Scale Public Domain MusicXML Dataset for Symbolic Music Processing* (arXiv:2409.10831; Zenodo record `14984509`), licensed under Creative Commons Attribution 4.0 International (CC-BY-4.0) / public-domain symbolic scores.
+- **`digital_scores_intl` CC-BY-4.0 Subset:**
+  - **CSMD** (Zenodo record `20450425`) — licensed under Creative Commons Attribution 4.0 International (CC-BY-4.0).
+  - **`Coimbra_Mass`**, **`Haydn_Op20`**, and **`Leone_Allemandes`** — symbolic score collections licensed under Creative Commons Attribution 4.0 International (CC-BY-4.0).
 
 ### CC0-1.0 (Public Domain Dedication — Courtesy Credits)
-- **OpenScore** (OpenScore Lieder, OpenScore String Quartets, and related collections) — dedicated to the public domain under CC0-1.0.
-- **Digital and Cognitive Musicology Lab (DCML, EPFL)** — annotated symbolic score corpora dedicated to the public domain under CC0-1.0.
+- **OpenScore** (OpenScore Lieder, OpenScore String Quartets, and **OSSQ-OMR**) — dedicated to the public domain under CC0-1.0.
+- **Digital and Cognitive Musicology Lab (DCML, EPFL)** (including **DCML Bach Chorales** and annotated symbolic score corpora) — dedicated to the public domain under CC0-1.0.
 
-### Public Domain Mark 1.0 (PDM 1.0) / CC0 — Archival Manuscript Digitizations
-Historical handwritten music manuscript digitizations used for evaluation and archival research are sourced from public-domain institutional collections (PDM 1.0 / CC0):
+### Public Domain Mark 1.0 (PDM 1.0) / CC0 — Archival Manuscript Digitizations & Metadata
+Historical handwritten music manuscript digitizations and catalog metadata used for training, evaluation, and archival research are sourced from public-domain institutional collections (PDM 1.0 / CC0):
+- **SBB Berlin** (Staatsbibliothek zu Berlin – Preußischer Kulturbesitz)
 - **SLUB Dresden** (Sächsische Landesbibliothek – Staats- und Universitätsbibliothek Dresden)
 - **BSB Munich** (Bayerische Staatsbibliothek)
-- **SBB Berlin** (Staatsbibliothek zu Berlin – Preußischer Kulturbesitz)
 - **ÖNB Vienna** (Österreichische Nationalbibliothek)
 - **Polona** (National Library of Poland / Biblioteka Narodowa)
 - **e-manuscripta.ch** (Swiss archival manuscript platform)
 - **Library of Congress** (Music Division digital collections)
+- **RISM** (Répertoire International des Sources Musicales — CC0-1.0 / PDM catalog metadata and allowlisted IIIF endpoints)
