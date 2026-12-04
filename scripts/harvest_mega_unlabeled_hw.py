@@ -1027,11 +1027,11 @@ class MegaHarvestSink:
             if era == "<=18c":
                 if known < 25:
                     return self.by_era["<=18c"] < 8
-                return (self.by_era["<=18c"] + 1) / float(known + 1) <= 0.38
+                return (self.by_era["<=18c"] + 1) / float(known + 1) <= 0.370
             if era == "19c":
                 if known < 25:
                     return self.by_era["19c"] < 8
-                return (self.by_era["19c"] + 1) / float(known + 1) <= 0.30
+                return (self.by_era["19c"] + 1) / float(known + 1) <= 0.265
             return False
 
     def composer_capped(self, composer: str) -> bool:
@@ -1042,12 +1042,18 @@ class MegaHarvestSink:
             cap = max(80, int(max(self.saved_pages, 400) * 0.12))
             return self.by_composer[ck] >= cap
 
-    def archive_capped(self, source: str) -> bool:
-        """Enforce <= 35% per-archive concentration cap (live throttle at 34% once >= 300 pages)."""
+    def archive_capped(self, source: str, era: Optional[str] = None) -> bool:
+        """Enforce <= 35% per-archive concentration cap (live throttle at 34% once >= 300 pages).
+        When era=='20c_21c' and 20c_21c < 35%, allow up to 34.8% to prevent circular deadlock."""
         with self.lock:
             if self.saved_pages < 300:
                 return False
-            return (self.by_source[source] / float(self.saved_pages)) >= 0.34
+            cap = 0.34
+            if era == "20c_21c":
+                known = max(1, self.by_era["<=18c"] + self.by_era["19c"] + self.by_era["20c_21c"])
+                if (self.by_era["20c_21c"] / float(known)) < 0.35:
+                    cap = 0.348
+            return (self.by_source[source] / float(self.saved_pages)) >= cap
 
     def work_capped(self, source: str, work_id: str) -> bool:
         """Enforce <= 5% per-work concentration cap (live cap at max(60, 4% of saved_pages))."""
@@ -1089,7 +1095,7 @@ class MegaHarvestSink:
                 self.rejects[f"era_cap:{era}"] += 1
             return False, f"era_cap:{era}"
 
-        if self.archive_capped(source):
+        if self.archive_capped(source, era=era):
             with self.lock:
                 self.rejects[f"archive_cap:{source}"] += 1
             return False, f"archive_cap:{source}"
@@ -1749,7 +1755,7 @@ def download_work_pages_parallel(
 
     with concurrent.futures.ThreadPoolExecutor(max_workers=batch_size) as pool:
         for i in range(0, len(work_pages), batch_size):
-            if sink.done.is_set() or not sink.can_accept_era(era) or sink.archive_capped(source) or sink.work_capped(source, work_id):
+            if sink.done.is_set() or not sink.can_accept_era(era) or sink.archive_capped(source, era=era) or sink.work_capped(source, work_id):
                 break
             chunk = work_pages[i : i + batch_size]
             results = list(pool.map(_fetch_one, chunk))
@@ -1922,15 +1928,27 @@ RISM_20C_QUERIES: List[str] = [
     "A-Wn Pfitzner", "A-Wn Weingartner", "A-Wn Goldmark", "A-Wn Wolf", "A-Wn Bruckner",
 ]
 
-RISM_20C_YEAR_QUERIES: List[str] = (
-    [f"A-Wn {y}" for y in range(1900, 1951)]
-    + [f"D-Mbs {y}" for y in range(1900, 1951)]
-    + [f"D-Dl {y}" for y in range(1900, 1951)]
+RISM_20C_NON_BSB_ONB_QUERIES: List[str] = (
+    [f"D-Dl {y}" for y in range(1900, 1951)]
     + [f"CH-Zz {y}" for y in range(1900, 1951)]
     + [f"CH-Bu {y}" for y in range(1900, 1951)]
     + [f"CH-E {y}" for y in range(1900, 1951)]
     + [f"D-B {y}" for y in range(1900, 1951)]
     + [f"D-KA {y}" for y in range(1900, 1951)]
+    + [
+        "D-Dl Partitur 19", "D-Dl Orchester 19", "D-Dl Chor 19", "D-Dl Klavier 19",
+        "D-Dl Symphonie 19", "D-Dl Sonate 19", "D-Dl Quartett 19", "D-Dl Lied 19",
+        "D-B Partitur 19", "D-B Symphonie 19", "D-B Quartett 19", "D-B Klavier 19",
+        "D-B Chor 19", "D-B Orchester 19", "D-B Lied 19", "D-B Sonate 19",
+        "CH-Zz Partitur 19", "CH-Zz Chor 19", "CH-Zz Klavier 19", "CH-Zz Orchester 19",
+        "CH-Zz Lied 19", "CH-Zz Sonate 19", "CH-Bu Klavier 19", "CH-Bu Chor 19",
+        "CH-E Messe 19", "CH-E Chor 19", "D-KA Partitur 19", "D-KA Orchester 19",
+    ]
+)
+
+RISM_20C_YEAR_QUERIES: List[str] = (
+    [f"A-Wn {y}" for y in range(1900, 1951)]
+    + [f"D-Mbs {y}" for y in range(1900, 1951)]
     + [
         "Orchester 19", "Symphonie 19", "Quartett 19", "Streichquartett 19",
         "Klavier 19", "Sonate 19", "Chor 19", "Messe 19", "Kantate 19",
@@ -1939,9 +1957,6 @@ RISM_20C_YEAR_QUERIES: List[str] = (
         "A-Wn Partitur", "A-Wn Symphonie", "A-Wn Operette", "A-Wn Quartett",
         "A-Wn Klavierauszug", "A-Wn Messe", "A-Wn Chor", "A-Wn Lied",
         "D-Mbs Partitur 19", "D-Mbs Chor 19", "D-Mbs Orchester 19", "D-Mbs Klavier 19",
-        "D-Dl Partitur 19", "D-Dl Orchester 19", "D-Dl Chor 19", "D-Dl Klavier 19",
-        "D-B Partitur 19", "D-B Symphonie 19", "D-B Quartett 19", "D-B Klavier 19",
-        "CH-Zz Partitur 19", "CH-Zz Chor 19", "CH-Zz Klavier 19", "CH-Zz Orchester 19",
     ]
     + [str(y) for y in range(1900, 1951)]
 )
@@ -2892,6 +2907,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             target=run_rism_era_worker,
             args=(sink, rism_20c, "20c_21c", seen_iiif, seen_lock, args.max_pages_per_work, inner_w),
             name="rism_20c_composers",
+            daemon=True,
+        ),
+        threading.Thread(
+            target=run_rism_era_worker,
+            args=(sink, list(RISM_20C_NON_BSB_ONB_QUERIES), "20c_21c", seen_iiif, seen_lock, args.max_pages_per_work, inner_w),
+            name="rism_20c_non_bsb_onb",
             daemon=True,
         ),
         threading.Thread(
