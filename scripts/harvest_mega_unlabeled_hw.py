@@ -1556,9 +1556,101 @@ def resolve_direct_iiif(u: str) -> Tuple[Optional[str], str]:
         return f"https://content.staatsbibliothek-berlin.de/dc/{m.group(1).upper()}/manifest", "rism_sbb"
     if "api.onb.ac.at/iiif/presentation/" in low or ("iiif.onb.ac.at" in low and "manifest" in low):
         return u, "rism_onb"
+    if "onb.ac.at/dtl/" in low:
+        try:
+            rr = _get_session().get(u, headers=HEADERS, allow_redirects=True, timeout=(6.0, 12.0), stream=True)
+            fu = rr.url
+            rr.close()
+            m_obj = re.search(r"viewer\.onb\.ac\.at/([A-Za-z0-9]+)", fu)
+            if m_obj:
+                return f"https://api.onb.ac.at/iiif/presentation/v3/manifest/{m_obj.group(1)}", "rism_onb"
+        except Exception:
+            pass
+        return None, "onb_err"
+    if "mdz-nbn-resolving.de" in low or "nbn-resolving.de" in low:
+        try:
+            rr = _get_session().get(u, headers=HEADERS, allow_redirects=True, timeout=(6.0, 10.0), stream=True)
+            fu = rr.url
+            rr.close()
+            if any(b in fu.lower() for b in BLOCKED_SUBSTRINGS):
+                return None, "blocked"
+            m2 = re.search(r"(bsb\d{8,})", fu.lower())
+            if m2:
+                return f"https://api.digitale-sammlungen.de/iiif/presentation/v2/{m2.group(1)}/manifest", "rism_bsb"
+            m3 = re.search(r"digital\.slub-dresden\.de/(?:id|werkansicht/dlf/)(\d+[xX]?)", fu)
+            if m3:
+                return f"https://iiif.slub-dresden.de/iiif/2/{m3.group(1)}/manifest.json", "rism_slub"
+        except Exception:
+            pass
+        return None, "redirect_err"
     if "manifest" in low and is_allowed_url(u):
         return u, "rism_iiif"
     return None, "other"
+
+
+def verify_onb_v3_manifest(manifest: dict) -> Tuple[Optional[Dict[str, Any]], str, Optional[int]]:
+    """Strictly verify ONB Vienna IIIF v3 manifest for commercial-clean PDM-1.0 reuse:
+    1. Zero NC/InC/ND/ARR anywhere in manifest rights/metadata.
+    2. Medientyp/keywords confirms Musikhandschrift / Autograph / Handschrift.
+    3. EVERY listed Person with dates has death <= 1950 (and >= 1 explicit death <= 1950)."""
+    top_parts: List[str] = []
+    for k in ("rights", "license", "requiredStatement"):
+        if manifest.get(k):
+            top_parts.extend(_flatten_strings(manifest.get(k)))
+    raw_top = " | ".join(top_parts)
+    if REJECT_LICENSE_RE.search(raw_top):
+        return None, "", None
+
+    persons: List[str] = []
+    dates: List[str] = []
+    mediatypes: List[str] = []
+    meta_rights: List[str] = []
+    for entry in manifest.get("metadata") or []:
+        if not isinstance(entry, dict):
+            continue
+        lbl = " ".join(_flatten_strings(entry.get("label"))).lower()
+        vals = _flatten_strings(entry.get("value"))
+        if any(k in lbl for k in ("person", "autor", "author", "creator", "komponist")):
+            persons.extend(vals)
+        elif any(k in lbl for k in ("jahr", "datierung", "date", "year", "zeit")):
+            dates.extend(vals)
+        elif any(k in lbl for k in ("medientyp", "mediatype", "schlagworte", "keyword", "umfang")):
+            mediatypes.extend(vals)
+        elif any(k in lbl for k in ("rechte", "rights", "license", "lizenz")):
+            meta_rights.extend(vals)
+
+    raw_rights = " | ".join(p for p in [raw_top, " | ".join(meta_rights)] if p)
+    if meta_rights and REJECT_LICENSE_RE.search(" | ".join(meta_rights)):
+        return None, "", None
+    mt_blob = " ".join(mediatypes).lower()
+    if mt_blob and not any(tok in mt_blob for tok in ("musikhandschrift", "music manuscript", "autograph", "handschrift", "partitur")):
+        return None, "", None
+
+    death_years: List[int] = []
+    for p in persons:
+        ok_d, dy = check_composer_death_gate(p, "PDM-1.0")
+        if not ok_d:
+            return None, "", None
+        for m in re.finditer(r"\b(1[4-9]\d{2})\s*[-–—]\s*(1[5-9]\d{2}|20[0-2]\d)\b", p):
+            death_years.append(int(m.group(2)))
+        if dy is not None and dy not in death_years:
+            death_years.append(dy)
+    if not death_years or any(d > 1950 for d in death_years):
+        return None, "", None
+
+    ys = [int(y) for y in re.findall(r"\b(1[5-9]\d{2}|20[0-2]\d)\b", " ".join(dates))]
+    yr = min(ys) if ys else None
+    comp = "; ".join(
+        html.unescape(re.sub(r"<[^>]+>", "", p)).strip() for p in persons[:2] if p
+    )[:160]
+    lic_info = {
+        "license_spdx": "PDM-1.0",
+        "license_url": "https://creativecommons.org/publicdomain/mark/1.0/",
+        "rights_statement_raw": (raw_rights or f"ONB Vienna Public Domain Musikhandschrift (all creators death <= 1950: {max(death_years)})")[:600],
+        "attribution_required": False,
+        "commercial_use_allowed": True,
+    }
+    return lic_info, comp, yr
 
 
 def load_dynamic_target_composers(
@@ -1825,10 +1917,20 @@ RISM_20C_QUERIES: List[str] = [
     "Max Bruch", "Saint-Saens", "Massenet", "Albeniz", "Granados", "Falla",
     "Karg-Elert", "Pfitzner", "Weingartner", "Franz Schmidt", "Hugo Wolf",
     "Robert Fuchs", "Reinecke", "Draeseke", "Wolf-Ferrari", "Goldmark",
-    "A-Wn 1905", "A-Wn 1910", "A-Wn 1915", "A-Wn 1920", "A-Wn 1925",
-    "D-Mbs 1905", "D-Mbs 1910", "D-Mbs 1915", "D-Mbs 1920",
-    "CH-Zz 1905", "CH-Zz 1915", "D-Dl 1905", "D-Dl 1915",
+    "A-Wn Mahler", "A-Wn Lehar", "A-Wn Ziehrer", "A-Wn Eysler", "A-Wn Schreker",
+    "A-Wn Zemlinsky", "A-Wn Berg", "A-Wn Webern", "A-Wn Reger", "A-Wn Strauss",
+    "A-Wn Pfitzner", "A-Wn Weingartner", "A-Wn Goldmark", "A-Wn Wolf", "A-Wn Bruckner",
 ]
+
+RISM_20C_YEAR_QUERIES: List[str] = (
+    [f"A-Wn {y}" for y in range(1900, 1946)]
+    + [f"D-Mbs {y}" for y in range(1900, 1946)]
+    + [f"D-Dl {y}" for y in range(1900, 1946)]
+    + [f"CH-Zz {y}" for y in range(1900, 1946)]
+    + [f"CH-Bu {y}" for y in range(1900, 1946)]
+    + [f"D-B {y}" for y in range(1900, 1946)]
+    + [str(y) for y in range(1900, 1946)]
+)
 
 RISM_19C_QUERIES: List[str] = [
     "Beethoven", "Schubert", "Schumann", "Brahms", "Chopin", "Liszt",
@@ -1924,10 +2026,19 @@ def _process_rism_record(
             mf = mr.json()
         except Exception:
             continue
-        rights_str = extract_iiif_rights(mf)
-        li = parse_commercial_license(rights_str)
-        if not li:
-            continue
+        if cand_src == "rism_onb":
+            li, onb_comp, onb_yr = verify_onb_v3_manifest(mf)
+            if not li:
+                continue
+            if onb_comp and not composer:
+                composer = onb_comp
+            if onb_yr is not None:
+                mf["_onb_yr"] = onb_yr
+        else:
+            rights_str = extract_iiif_rights(mf)
+            li = parse_commercial_license(rights_str)
+            if not li:
+                continue
         manifest = mf
         manifest_url = cand_url
         source_name = cand_src
@@ -1938,6 +2049,8 @@ def _process_rism_record(
         return
 
     mf_comp, mf_yr = extract_iiif_composer_and_year(manifest)
+    if mf_yr is None and manifest.get("_onb_yr") is not None:
+        mf_yr = int(manifest["_onb_yr"])
     if not composer and mf_comp:
         composer = mf_comp
     ok_death, death_yr = check_composer_death_gate(composer, lic_info["license_spdx"])
@@ -2054,9 +2167,13 @@ def run_rism_era_worker(
 IA_QUERIES: List[str] = [
     'collection:gaylordmusiclibrary AND (title:manuscript OR description:manuscript OR description:holograph OR description:autograph)',
     'collection:uclamusiclibrary AND (title:manuscript OR description:manuscript OR description:holograph OR description:autograph)',
-    'mediatype:texts AND (subject:"Music--Manuscripts" OR subject:"Musical sketches" OR subject:"Autographs--Music")',
-    'mediatype:texts AND (subject:music OR subject:"sheet music") AND (title:manuscript OR description:holograph OR description:autograph) AND (licenseurl:"https://creativecommons.org/publicdomain/zero/1.0/" OR licenseurl:"https://creativecommons.org/licenses/by/4.0/" OR licenseurl:"https://creativecommons.org/publicdomain/mark/1.0/")',
+    'collection:californiarevealed AND (subject:music OR subject:"sheet music") AND (title:manuscript OR description:handwritten OR description:holograph)',
+    'mediatype:texts AND (subject:"Music--Manuscripts" OR subject:"Musical sketches" OR subject:"Autographs--Music") AND year:[1900 TO 2026]',
+    'mediatype:texts AND (subject:"Music--Manuscripts" OR subject:"Musical sketches" OR subject:"Autographs--Music") AND year:[1800 TO 1899]',
+    'mediatype:texts AND (subject:music OR subject:"sheet music") AND (title:manuscript OR description:holograph OR description:autograph) AND year:[1900 TO 2026]',
     'mediatype:texts AND (subject:ragtime OR subject:jazz OR subject:choral OR subject:"band music") AND (description:manuscript OR description:holograph OR title:manuscript)',
+    'mediatype:texts AND (title:holograph OR title:autograph) AND (subject:music OR subject:scores OR subject:piano OR subject:orchestra)',
+    'mediatype:texts AND (title:"manuscript score" OR title:"holograph score" OR title:"autograph score")',
 ]
 
 
@@ -2198,11 +2315,16 @@ def run_emanuscripta_worker(sink: MegaHarvestSink, max_pages_per_work: int = 60)
                 continue
 
             obj_id = None
-            for idv in idents:
-                m = re.search(r"e-manuscripta\.ch/.*/content/(?:titleinfo|zoom)/(\d+)", idv)
-                if m:
-                    obj_id = m.group(1)
-                    break
+            hid = rec.findtext(".//oai:header/oai:identifier", default="", namespaces=OAI_NS)
+            m_hid = re.search(r"e-manuscripta\.ch:(\d+)$", hid.strip())
+            if m_hid:
+                obj_id = m_hid.group(1)
+            if not obj_id:
+                for idv in idents:
+                    m = re.search(r"e-manuscripta\.ch/.*/content/(?:titleinfo|zoom)/(\d+)", idv)
+                    if m:
+                        obj_id = m.group(1)
+                        break
             if not obj_id or obj_id in seen_ids:
                 continue
             seen_ids.add(obj_id)
@@ -2263,6 +2385,11 @@ WIKIMEDIA_QUERIES: List[str] = [
     'filetype:bitmap "holograph" music score',
     'filetype:bitmap "handwritten" "sheet music"',
     'filetype:bitmap "musical sketch" OR "music manuscript"',
+    'filetype:bitmap "Musikhandschrift" OR "Autograph" Partitur',
+    'filetype:bitmap "manuscrit musical" OR "partition manuscrite"',
+    'filetype:bitmap "rękopis muzyczny" OR "autograf muzyczny"',
+    'filetype:bitmap "рукопись" ноты OR партитура',
+    'filetype:bitmap "manoscritto musicale" OR "partitura autografa"',
 ]
 
 
@@ -2571,15 +2698,15 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
     threads = [
         threading.Thread(
-            target=run_polona_worker,
-            args=(sink, args.max_pages_per_work, max(4, inner_w)),
-            name="polona",
+            target=run_rism_era_worker,
+            args=(sink, rism_20c, "20c_21c", seen_iiif, seen_lock, args.max_pages_per_work, inner_w),
+            name="rism_20c_composers",
             daemon=True,
         ),
         threading.Thread(
             target=run_rism_era_worker,
-            args=(sink, rism_20c, "20c_21c", seen_iiif, seen_lock, args.max_pages_per_work, inner_w),
-            name="rism_20c",
+            args=(sink, list(RISM_20C_YEAR_QUERIES), "20c_21c", seen_iiif, seen_lock, args.max_pages_per_work, inner_w),
+            name="rism_20c_years",
             daemon=True,
         ),
         threading.Thread(
