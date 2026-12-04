@@ -1923,13 +1923,27 @@ RISM_20C_QUERIES: List[str] = [
 ]
 
 RISM_20C_YEAR_QUERIES: List[str] = (
-    [f"A-Wn {y}" for y in range(1900, 1946)]
-    + [f"D-Mbs {y}" for y in range(1900, 1946)]
-    + [f"D-Dl {y}" for y in range(1900, 1946)]
-    + [f"CH-Zz {y}" for y in range(1900, 1946)]
-    + [f"CH-Bu {y}" for y in range(1900, 1946)]
-    + [f"D-B {y}" for y in range(1900, 1946)]
-    + [str(y) for y in range(1900, 1946)]
+    [f"A-Wn {y}" for y in range(1900, 1951)]
+    + [f"D-Mbs {y}" for y in range(1900, 1951)]
+    + [f"D-Dl {y}" for y in range(1900, 1951)]
+    + [f"CH-Zz {y}" for y in range(1900, 1951)]
+    + [f"CH-Bu {y}" for y in range(1900, 1951)]
+    + [f"CH-E {y}" for y in range(1900, 1951)]
+    + [f"D-B {y}" for y in range(1900, 1951)]
+    + [f"D-KA {y}" for y in range(1900, 1951)]
+    + [
+        "Orchester 19", "Symphonie 19", "Quartett 19", "Streichquartett 19",
+        "Klavier 19", "Sonate 19", "Chor 19", "Messe 19", "Kantate 19",
+        "Operette 19", "Lied 19", "Walzer 19", "Marsch 19", "Konzert 19",
+        "Partitur 19", "Klavierauszug 19", "Skizze 19", "Orgel 19", "Violine 19",
+        "A-Wn Partitur", "A-Wn Symphonie", "A-Wn Operette", "A-Wn Quartett",
+        "A-Wn Klavierauszug", "A-Wn Messe", "A-Wn Chor", "A-Wn Lied",
+        "D-Mbs Partitur 19", "D-Mbs Chor 19", "D-Mbs Orchester 19", "D-Mbs Klavier 19",
+        "D-Dl Partitur 19", "D-Dl Orchester 19", "D-Dl Chor 19", "D-Dl Klavier 19",
+        "D-B Partitur 19", "D-B Symphonie 19", "D-B Quartett 19", "D-B Klavier 19",
+        "CH-Zz Partitur 19", "CH-Zz Chor 19", "CH-Zz Klavier 19", "CH-Zz Orchester 19",
+    ]
+    + [str(y) for y in range(1900, 1951)]
 )
 
 RISM_19C_QUERIES: List[str] = [
@@ -2111,7 +2125,11 @@ def run_rism_era_worker(
         if sink.done.is_set():
             return
 
-        for pg in range(1, 11):
+        for pg in range(1, 61):
+            if sink.done.is_set():
+                return
+            while target_era and not sink.done.is_set() and not sink.can_accept_era(target_era):
+                time.sleep(2.5)
             if sink.done.is_set():
                 return
             r = http_get(
@@ -2168,21 +2186,27 @@ IA_QUERIES: List[str] = [
     'collection:gaylordmusiclibrary AND (title:manuscript OR description:manuscript OR description:holograph OR description:autograph)',
     'collection:uclamusiclibrary AND (title:manuscript OR description:manuscript OR description:holograph OR description:autograph)',
     'collection:californiarevealed AND (subject:music OR subject:"sheet music") AND (title:manuscript OR description:handwritten OR description:holograph)',
+    'collection:sibleymusiclibrary AND (title:manuscript OR description:manuscript OR description:holograph OR description:autograph)',
+    'collection:imslp AND (title:manuscript OR description:manuscript OR description:holograph OR description:autograph)',
     'mediatype:texts AND (subject:"Music--Manuscripts" OR subject:"Musical sketches" OR subject:"Autographs--Music") AND year:[1900 TO 2026]',
     'mediatype:texts AND (subject:"Music--Manuscripts" OR subject:"Musical sketches" OR subject:"Autographs--Music") AND year:[1800 TO 1899]',
-    'mediatype:texts AND (subject:music OR subject:"sheet music") AND (title:manuscript OR description:holograph OR description:autograph) AND year:[1900 TO 2026]',
+    'mediatype:texts AND (subject:music OR subject:"sheet music") AND (title:manuscript OR description:holograph OR description:autograph) AND year:[1900 TO 1950]',
+    'mediatype:texts AND (subject:music OR subject:"sheet music") AND (title:manuscript OR description:holograph OR description:autograph) AND year:[1951 TO 2026]',
     'mediatype:texts AND (subject:ragtime OR subject:jazz OR subject:choral OR subject:"band music") AND (description:manuscript OR description:holograph OR title:manuscript)',
     'mediatype:texts AND (title:holograph OR title:autograph) AND (subject:music OR subject:scores OR subject:piano OR subject:orchestra)',
     'mediatype:texts AND (title:"manuscript score" OR title:"holograph score" OR title:"autograph score")',
+    'mediatype:texts AND (subject:"Piano music" OR subject:"Orchestral music" OR subject:"Chamber music") AND (description:manuscript OR description:holograph) AND year:[1900 TO 1950]',
+    'mediatype:texts AND (subject:"Songs" OR subject:"Vocal music" OR subject:"Choruses") AND (description:manuscript OR description:holograph) AND year:[1900 TO 1950]',
+    'mediatype:texts AND (description:"handwritten music" OR description:"music manuscript" OR description:"manuscript music") AND year:[1900 TO 2026]',
 ]
 
 
-def run_ia_worker(sink: MegaHarvestSink, max_pages_per_work: int = 60) -> None:
+def run_ia_worker(sink: MegaHarvestSink, max_pages_per_work: int = 140) -> None:
     seen_ia: Set[str] = set()
     for q in IA_QUERIES:
         if sink.done.is_set():
             return
-        for page in range(1, 15):
+        for page in range(1, 201):
             if sink.done.is_set():
                 return
             r = http_get(
@@ -2393,13 +2417,156 @@ WIKIMEDIA_QUERIES: List[str] = [
 ]
 
 
+WIKIMEDIA_SEED_CATEGORIES: Tuple[str, ...] = (
+    "Category:Musical manuscripts",
+    "Category:Autograph scores",
+    "Category:Handwritten sheet music",
+    "Category:20th-century music manuscripts",
+    "Category:19th-century music manuscripts",
+    "Category:Music manuscripts by composer",
+)
+
+
+def _process_wikimedia_titles_batch(sink: MegaHarvestSink, chunk: List[str]) -> None:
+    if not chunk or sink.done.is_set():
+        return
+    ir = http_get(
+        "https://commons.wikimedia.org/w/api.php",
+        params={
+            "action": "query",
+            "titles": "|".join(chunk),
+            "prop": "imageinfo",
+            "iiprop": "url|extmetadata|size|mime",
+            "iiurlwidth": sink.max_dim,
+            "format": "json",
+        },
+    )
+    if ir is None:
+        return
+    try:
+        pages = ir.json().get("query", {}).get("pages", {}) or {}
+    except Exception:
+        return
+    for pid, pinfo in pages.items():
+        if sink.done.is_set():
+            return
+        infos = pinfo.get("imageinfo") or []
+        if not infos:
+            continue
+        ii = infos[0]
+        mime = str(ii.get("mime") or "")
+        if not mime.startswith("image/"):
+            continue
+        ext = ii.get("extmetadata") or {}
+        lic_short = str((ext.get("LicenseShortName") or {}).get("value") or "")
+        lic_url = str((ext.get("LicenseUrl") or {}).get("value") or "")
+        lic_info = parse_commercial_license(f"{lic_short} | {lic_url}".strip(" |"))
+        if not lic_info:
+            continue
+        title = str(pinfo.get("title") or "")
+        artist = html.unescape(re.sub(r"<[^>]+>", " ", str((ext.get("Artist") or {}).get("value") or ""))).strip()
+        credit = html.unescape(re.sub(r"<[^>]+>", " ", str((ext.get("Credit") or {}).get("value") or ""))).strip()
+        desc = html.unescape(re.sub(r"<[^>]+>", " ", str((ext.get("ImageDescription") or {}).get("value") or ""))).strip()
+        date_str = str((ext.get("DateTimeOriginal") or {}).get("value") or "")
+
+        if PRINTED_REJECT_RE.search(f"{title} {desc}"):
+            continue
+        ok_death, death_yr = check_composer_death_gate(artist, lic_info["license_spdx"])
+        if not ok_death:
+            continue
+        wid = f"wc_{pid}"
+        ex, _ = is_eval_excluded(f"{title} {desc}", artist, wid, sink.eval_slugs)
+        if ex or sink.composer_capped(artist):
+            continue
+
+        ys = [int(y) for y in re.findall(r"\b(1[5-9]\d{2}|20[0-2]\d)\b", f"{date_str} {title} {desc}")]
+        yr = min(ys) if ys else None
+        era = classify_era(yr, death_yr, artist)
+        if not sink.can_accept_era(era):
+            continue
+
+        dl_url = str(ii.get("thumburl") or ii.get("url") or "")
+        desc_url = str(ii.get("descriptionurl") or f"https://commons.wikimedia.org/wiki/{title.replace(' ', '_')}")
+        if not is_allowed_url(dl_url) or sink.has_page("wikimedia_commons", wid, 1):
+            continue
+        img_r = http_get(dl_url, timeout=(8.0, 25.0))
+        if img_r is None:
+            continue
+        attr_txt = f"{artist} ({credit}) via Wikimedia Commons".strip() if (artist or credit) else "Wikimedia Commons"
+        sink.try_save_page(
+            raw_bytes=img_r.content,
+            source="wikimedia_commons",
+            work_id=wid,
+            page_idx=1,
+            composer=artist,
+            death_year=death_yr,
+            era=era,
+            lic_info=lic_info,
+            source_url=desc_url,
+            download_url=dl_url,
+            attribution_text=attr_txt,
+            title=title,
+            year=yr,
+        )
+
+
 def run_wikimedia_worker(sink: MegaHarvestSink) -> None:
     seen_titles: Set[str] = set()
+    # Phase A: Recursive Category BFS over Musical Manuscripts / Autograph Scores
+    cat_queue: List[Tuple[str, int]] = [(c, 0) for c in WIKIMEDIA_SEED_CATEGORIES]
+    seen_cats: Set[str] = set(WIKIMEDIA_SEED_CATEGORIES)
+    while cat_queue and not sink.done.is_set():
+        cat, depth = cat_queue.pop(0)
+        cmcontinue: Optional[str] = None
+        for _ in range(40):
+            if sink.done.is_set():
+                return
+            params: Dict[str, Any] = {
+                "action": "query",
+                "list": "categorymembers",
+                "cmtitle": cat,
+                "cmtype": "file|subcat",
+                "cmlimit": 100,
+                "format": "json",
+            }
+            if cmcontinue:
+                params["cmcontinue"] = cmcontinue
+            r = http_get("https://commons.wikimedia.org/w/api.php", params=params)
+            if r is None:
+                break
+            try:
+                data = r.json()
+                members = data.get("query", {}).get("categorymembers", []) or []
+            except Exception:
+                break
+            if not members:
+                break
+            file_batch: List[str] = []
+            for m in members:
+                ns = int(m.get("ns") or 0)
+                t = str(m.get("title") or "")
+                if ns == 14 and depth < 3 and t and t not in seen_cats:
+                    low_t = t.lower()
+                    if not any(b in low_t for b in ("medieval", "gregorian", "illuminated", "neume", "antiphon", "gradual", "chant")):
+                        seen_cats.add(t)
+                        cat_queue.append((t, depth + 1))
+                elif ns == 6 and t and t not in seen_titles:
+                    seen_titles.add(t)
+                    file_batch.append(t)
+            for i in range(0, len(file_batch), 20):
+                if sink.done.is_set():
+                    return
+                _process_wikimedia_titles_batch(sink, file_batch[i : i + 20])
+            cmcontinue = (data.get("continue") or {}).get("cmcontinue")
+            if not cmcontinue:
+                break
+
+    # Phase B: Deep CirrusSearch across multilingual manuscript queries
     for q in WIKIMEDIA_QUERIES:
         if sink.done.is_set():
             return
         sroffset = 0
-        for _ in range(25):
+        for _ in range(100):
             if sink.done.is_set():
                 return
             r = http_get(
@@ -2423,95 +2590,13 @@ def run_wikimedia_worker(sink: MegaHarvestSink) -> None:
             if not sr:
                 break
             sroffset += len(sr)
-
             titles_batch = [item["title"] for item in sr if item.get("title") and item["title"] not in seen_titles]
             for t in titles_batch:
                 seen_titles.add(t)
-
             for i in range(0, len(titles_batch), 20):
                 if sink.done.is_set():
                     return
-                chunk = titles_batch[i : i + 20]
-                ir = http_get(
-                    "https://commons.wikimedia.org/w/api.php",
-                    params={
-                        "action": "query",
-                        "titles": "|".join(chunk),
-                        "prop": "imageinfo",
-                        "iiprop": "url|extmetadata|size|mime",
-                        "iiurlwidth": sink.max_dim,
-                        "format": "json",
-                    },
-                )
-                if ir is None:
-                    continue
-                try:
-                    pages = ir.json().get("query", {}).get("pages", {}) or {}
-                except Exception:
-                    continue
-                for pid, pinfo in pages.items():
-                    if sink.done.is_set():
-                        return
-                    infos = pinfo.get("imageinfo") or []
-                    if not infos:
-                        continue
-                    ii = infos[0]
-                    mime = str(ii.get("mime") or "")
-                    if not mime.startswith("image/"):
-                        continue
-                    ext = ii.get("extmetadata") or {}
-                    lic_short = str((ext.get("LicenseShortName") or {}).get("value") or "")
-                    lic_url = str((ext.get("LicenseUrl") or {}).get("value") or "")
-                    lic_info = parse_commercial_license(f"{lic_short} | {lic_url}".strip(" |"))
-                    if not lic_info:
-                        continue
-                    title = str(pinfo.get("title") or "")
-                    artist = html.unescape(re.sub(r"<[^>]+>", " ", str((ext.get("Artist") or {}).get("value") or ""))).strip()
-                    credit = html.unescape(re.sub(r"<[^>]+>", " ", str((ext.get("Credit") or {}).get("value") or ""))).strip()
-                    desc = html.unescape(re.sub(r"<[^>]+>", " ", str((ext.get("ImageDescription") or {}).get("value") or ""))).strip()
-                    date_str = str((ext.get("DateTimeOriginal") or {}).get("value") or "")
-
-                    if PRINTED_REJECT_RE.search(f"{title} {desc}"):
-                        continue
-                    if not MS_EVIDENCE_RE.search(f"{title} {desc}"):
-                        continue
-                    ok_death, death_yr = check_composer_death_gate(artist, lic_info["license_spdx"])
-                    if not ok_death:
-                        continue
-                    wid = f"wc_{pid}"
-                    ex, _ = is_eval_excluded(f"{title} {desc}", artist, wid, sink.eval_slugs)
-                    if ex or sink.composer_capped(artist):
-                        continue
-
-                    ys = [int(y) for y in re.findall(r"\b(1[5-9]\d{2}|20[0-2]\d)\b", f"{date_str} {title} {desc}")]
-                    yr = min(ys) if ys else None
-                    era = classify_era(yr, death_yr, artist)
-                    if not sink.can_accept_era(era):
-                        continue
-
-                    dl_url = str(ii.get("thumburl") or ii.get("url") or "")
-                    desc_url = str(ii.get("descriptionurl") or f"https://commons.wikimedia.org/wiki/{title.replace(' ', '_')}")
-                    if not is_allowed_url(dl_url) or sink.has_page("wikimedia_commons", wid, 1):
-                        continue
-                    img_r = http_get(dl_url, timeout=(8.0, 25.0))
-                    if img_r is None:
-                        continue
-                    attr_txt = f"{artist} ({credit}) via Wikimedia Commons".strip() if (artist or credit) else "Wikimedia Commons"
-                    sink.try_save_page(
-                        raw_bytes=img_r.content,
-                        source="wikimedia_commons",
-                        work_id=wid,
-                        page_idx=1,
-                        composer=artist,
-                        death_year=death_yr,
-                        era=era,
-                        lic_info=lic_info,
-                        source_url=desc_url,
-                        download_url=dl_url,
-                        attribution_text=attr_txt,
-                        title=title,
-                        year=yr,
-                    )
+                _process_wikimedia_titles_batch(sink, titles_batch[i : i + 20])
 
 
 # ---------------------------------------------------------------------------
@@ -2626,6 +2711,112 @@ def run_slub_oai_worker(sink: MegaHarvestSink, max_pages_per_work: int = 60) -> 
 
 
 # ---------------------------------------------------------------------------
+# Source 7: SBB Berlin OAI-PMH (`set=musiknoten`, strictly manuscript + PDM-1.0)
+# ---------------------------------------------------------------------------
+
+def run_sbb_oai_worker(sink: MegaHarvestSink, max_pages_per_work: int = 140) -> None:
+    token: Optional[str] = None
+    seen_ppns: Set[str] = set()
+    while not sink.done.is_set():
+        while not sink.done.is_set() and sink.archive_capped("rism_sbb"):
+            time.sleep(3.0)
+        if sink.done.is_set():
+            return
+        params: Dict[str, str] = {"verb": "ListRecords"}
+        if token:
+            params["resumptionToken"] = token
+        else:
+            params["metadataPrefix"] = "oai_dc"
+            params["set"] = "musiknoten"
+        r = http_get("https://oai.sbb.berlin/", params=params, timeout=(10.0, 30.0))
+        if r is None:
+            break
+        try:
+            root = ET.fromstring(r.text)
+        except Exception:
+            break
+        records = root.findall(".//oai:record", OAI_NS)
+        if not records:
+            break
+        for rec in records:
+            if sink.done.is_set():
+                return
+            dc = rec.find(".//oai_dc:dc", OAI_NS)
+            if dc is None:
+                continue
+            types = " ".join(el.text.strip().lower() for el in dc.findall("dc:type", OAI_NS) if el.text)
+            if "manuscript" not in types and "handschrift" not in types:
+                continue
+            rights = [el.text.strip() for el in dc.findall("dc:rights", OAI_NS) if el.text]
+            lic_info = parse_commercial_license(" | ".join(rights))
+            if not lic_info:
+                continue
+            titles = [el.text.strip() for el in dc.findall("dc:title", OAI_NS) if el.text]
+            creators = [el.text.strip() for el in dc.findall("dc:creator", OAI_NS) if el.text]
+            dates = [el.text.strip() for el in dc.findall("dc:date", OAI_NS) if el.text]
+            idents = [el.text.strip() for el in dc.findall("dc:identifier", OAI_NS) if el.text]
+            hid = rec.findtext(".//oai:header/oai:identifier", default="", namespaces=OAI_NS)
+
+            ppn = None
+            for cand in [hid] + idents:
+                m = re.search(r"(PPN\d{8,})", cand, re.IGNORECASE)
+                if m:
+                    ppn = m.group(1).upper()
+                    break
+            if not ppn or ppn in seen_ppns:
+                continue
+            seen_ppns.add(ppn)
+
+            title = titles[0] if titles else ""
+            creator = creators[0] if creators else ""
+            ok_death, death_yr = check_composer_death_gate(creator, lic_info["license_spdx"])
+            if not ok_death:
+                continue
+            ex, _ = is_eval_excluded(title, creator, f"sbb:{ppn}", sink.eval_slugs)
+            if ex or sink.composer_capped(creator):
+                continue
+
+            ys = [int(y) for y in re.findall(r"\b(1[5-9]\d{2}|20[0-2]\d)\b", " ".join(dates))]
+            yr = min(ys) if ys else None
+            era = classify_era(yr, death_yr, creator)
+            if not sink.can_accept_era(era):
+                continue
+
+            mf_url = f"https://content.staatsbibliothek-berlin.de/dc/{ppn}/manifest"
+            mr = http_get(mf_url)
+            if mr is None:
+                continue
+            try:
+                manifest = mr.json()
+            except Exception:
+                continue
+            canvases = extract_iiif_canvases(manifest, target_w=sink.max_dim)
+            if not canvases:
+                continue
+            download_work_pages_parallel(
+                sink,
+                canvases,
+                source="rism_sbb",
+                work_id=ppn,
+                composer=creator,
+                death_year=death_yr,
+                era=era,
+                lic_info=lic_info,
+                source_url=mf_url,
+                attribution_text=extract_iiif_attribution(manifest),
+                title=title,
+                year=yr,
+                max_pages_per_work=max_pages_per_work,
+                batch_size=3,
+            )
+        rt_el = root.find(".//oai:resumptionToken", OAI_NS)
+        if rt_el is not None and rt_el.text and rt_el.text.strip():
+            token = rt_el.text.strip()
+        else:
+            break
+
+
+# ---------------------------------------------------------------------------
 # Main Orchestrator
 # ---------------------------------------------------------------------------
 
@@ -2637,7 +2828,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     ap.add_argument("--max-pages", type=int, default=0, help="Optional page cap (0 = unlimited until GB/free cap)")
     ap.add_argument("--max-dim", type=int, default=2000)
     ap.add_argument("--jpeg-quality", type=int, default=90)
-    ap.add_argument("--max-pages-per-work", type=int, default=60)
+    ap.add_argument("--max-pages-per-work", type=int, default=140)
     ap.add_argument("--workers", type=int, default=24)
     ap.add_argument("--resume", action="store_true", default=True)
     args = ap.parse_args(argv)
@@ -2722,6 +2913,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             daemon=True,
         ),
         threading.Thread(target=run_slub_oai_worker, args=(sink, args.max_pages_per_work), name="slub_oai", daemon=True),
+        threading.Thread(target=run_sbb_oai_worker, args=(sink, args.max_pages_per_work), name="sbb_oai", daemon=True),
         threading.Thread(target=run_ia_worker, args=(sink, args.max_pages_per_work), name="ia", daemon=True),
         threading.Thread(target=run_emanuscripta_worker, args=(sink, args.max_pages_per_work), name="emanuscripta", daemon=True),
         threading.Thread(target=run_wikimedia_worker, args=(sink,), name="wikimedia", daemon=True),
