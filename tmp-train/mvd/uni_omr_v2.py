@@ -759,7 +759,7 @@ class UniOMRv2Config:
             mode_gate_rank=32,
             use_chained_mtp=True,
             text_aux_vocab_size=129,
-            text_aux_loss_weight=0.02,
+            text_aux_loss_weight=0.25,
             use_quantvla_head_temp=True,
             use_bd3_repair_head=True,
             bd3_d_rep=256,
@@ -825,7 +825,7 @@ class UniOMRv2Config:
             use_text_aux_head=True,
             text_vocab_size=bekern_full.TEXT_VOCAB_SIZE,
             text_aux_vocab_size=bekern_full.TEXT_VOCAB_SIZE,
-            text_aux_loss_weight=0.02,
+            text_aux_loss_weight=0.25,
             mode_gate_conf_thresh=0.75,
         )
         params.update(overrides)
@@ -885,7 +885,7 @@ class UniOMRv2Config:
             use_text_aux_head=True,
             text_vocab_size=bekern_full.TEXT_VOCAB_SIZE,
             text_aux_vocab_size=bekern_full.TEXT_VOCAB_SIZE,
-            text_aux_loss_weight=0.02,
+            text_aux_loss_weight=0.25,
             mode_gate_conf_thresh=0.75,
         )
         params.update(overrides)
@@ -2222,13 +2222,124 @@ def compute_sys_y_loss(
 def compute_sys_count_loss(
     sys_count_pred: torch.Tensor,
     sys_count_target: torch.Tensor,
+    neg_control_weight: float = 4.0,
 ) -> torch.Tensor:
-    """Branchless Smooth-L1 loss on per-page system count ``N_sys`` (ignores ``target < 0``)."""
-    valid_f = (sys_count_target >= 0.0).float()
+    """Branchless Smooth-L1 loss on per-page system count ``N_sys`` (ignores ``target < 0``).
+
+    Negative-control pages (``target == 0.0``) have their per-sample loss multiplied by
+    ``neg_control_weight`` (default ``4.0``) while positive pages stay at ``1.0``.
+    """
+    valid = sys_count_target >= 0.0
+    valid_f = valid.float()
+    is_neg = valid & (sys_count_target == 0.0)
+    sample_w = torch.where(is_neg, valid_f * float(neg_control_weight), valid_f)
     tgt = sys_count_target.float().clamp(min=0.0)
     per_elem = F.smooth_l1_loss(sys_count_pred.float(), tgt, beta=0.5, reduction="none")
-    loss = (per_elem * valid_f).sum() / valid_f.sum().clamp(min=1.0)
+    loss = (per_elem * sample_w).sum() / valid_f.sum().clamp(min=1.0)
     return loss.to(sys_count_pred.dtype)
+
+
+_TEXT_BYTE_BASE_LUT_CACHE: Dict[Tuple[torch.device, float], torch.Tensor] = {}
+_TEXT_SCAFFOLD_MARKERS: Tuple[Tuple[bytes, bool], ...] = (
+    # (ascii_bytes, require_right_delim)
+    (b"v=", False),
+    (b"lyr-beg", True),
+    (b"lyr-mid", True),
+    (b"lyr-end", True),
+    (b"lyr-ext", True),
+    (b"dir", True),
+    (b"dyn", True),
+    (b"tmp", True),
+    (b"txt", True),
+)
+_TEXT_SCAFFOLD_PAT_CACHE: Dict[Tuple[torch.device, bytes], torch.Tensor] = {}
+
+
+def _get_text_byte_base_lut(device: torch.device, payload_weight: float) -> torch.Tensor:
+    key = (device, float(payload_weight))
+    lut = _TEXT_BYTE_BASE_LUT_CACHE.get(key)
+    if lut is None:
+        w = torch.ones(bekern_full.TEXT_VOCAB_SIZE, dtype=torch.float32)
+        pw = float(payload_weight)
+        # ASCII letters A-Z (65..90), a-z (97..122), and UTF-8 non-ASCII bytes (128..255)
+        w[65:91] = pw
+        w[97:123] = pw
+        w[128:256] = pw
+        # TEXT_BOS_ID (256) and TEXT_EOS_ID (257) stay at 1.0; TEXT_PAD_ID (258) -> 0.0
+        if bekern_full.TEXT_PAD_ID < bekern_full.TEXT_VOCAB_SIZE:
+            w[bekern_full.TEXT_PAD_ID] = 0.0
+        lut = w.to(device=device)
+        _TEXT_BYTE_BASE_LUT_CACHE[key] = lut
+    return lut
+
+
+def compute_text_byte_payload_weights(
+    targets: torch.Tensor,
+    payload_weight: float = 3.0,
+) -> torch.Tensor:
+    """Vectorized per-byte weights for Layer-3 UTF-8 text CE loss (zero CPU-GPU sync).
+
+    - ``TEXT_PAD_ID`` -> ``0.0``
+    - ASCII scaffolding bytes (``@``, digits ``0-9``, spaces, ``=``, ``:``, ``-``, control IDs,
+      and scaffolding markers ``v=``, ``lyr-beg``, ``lyr-mid``, ``lyr-end``, ``lyr-ext``,
+      ``dir``, ``dyn``, ``tmp``, ``txt``) -> ``1.0``
+    - Text payload bytes (ASCII letters and UTF-8 non-ASCII bytes ``>= 0x80``) -> ``payload_weight`` (3.0)
+    """
+    orig_shape = targets.shape
+    tgt = targets.reshape(1, -1) if targets.ndim == 1 else targets.reshape(-1, targets.shape[-1])
+    dev = tgt.device
+    safe_tgt = tgt.clamp(0, bekern_full.TEXT_VOCAB_SIZE - 1)
+    weights = _get_text_byte_base_lut(dev, float(payload_weight))[safe_tgt]
+
+    L = int(tgt.shape[1])
+    if L >= 2 and float(payload_weight) != 1.0:
+        is_delim = (
+            (tgt == ord(" "))
+            | (tgt == ord("\t"))
+            | (tgt == ord("\n"))
+            | (tgt == ord("="))
+            | (tgt == ord(":"))
+            | (tgt == bekern_full.TEXT_BOS_ID)
+            | (tgt == bekern_full.TEXT_EOS_ID)
+            | (tgt == bekern_full.TEXT_PAD_ID)
+        )
+        scaff = torch.zeros_like(tgt, dtype=torch.bool)
+        for pat_bytes, req_right in _TEXT_SCAFFOLD_MARKERS:
+            m = len(pat_bytes)
+            if L < m:
+                continue
+            pkey = (dev, pat_bytes)
+            pat_t = _TEXT_SCAFFOLD_PAT_CACHE.get(pkey)
+            if pat_t is None:
+                pat_t = torch.tensor(list(pat_bytes), device=dev, dtype=tgt.dtype)
+                _TEXT_SCAFFOLD_PAT_CACHE[pkey] = pat_t
+            windows = tgt.unfold(1, m, 1)  # (B, L - m + 1, m)
+            match = (windows == pat_t).all(dim=-1)  # (B, L - m + 1)
+            n_win = int(match.shape[1])
+            # Left boundary: pos == 0 or preceded by delimiter/control byte
+            if n_win > 1:
+                left_ok = torch.cat(
+                    (torch.ones((tgt.shape[0], 1), device=dev, dtype=torch.bool), is_delim[:, : n_win - 1]),
+                    dim=1,
+                )
+            else:
+                left_ok = torch.ones((tgt.shape[0], 1), device=dev, dtype=torch.bool)
+            match = match & left_ok
+            # Right boundary (for word-bounded markers): pos + m == L or followed by delimiter/control byte
+            if req_right:
+                if n_win > 1:
+                    right_ok = torch.cat(
+                        (is_delim[:, m:], torch.ones((tgt.shape[0], 1), device=dev, dtype=torch.bool)),
+                        dim=1,
+                    )
+                else:
+                    right_ok = torch.ones((tgt.shape[0], 1), device=dev, dtype=torch.bool)
+                match = match & right_ok
+            for off in range(m):
+                scaff[:, off : off + n_win] |= match
+        weights = torch.where(scaff & (tgt != bekern_full.TEXT_PAD_ID), torch.ones_like(weights), weights)
+
+    return weights.reshape(orig_shape)
 
 
 def compute_staff_seg_loss(
@@ -3948,11 +4059,16 @@ class UniOMRv2Net(nn.Module):
         )
         # Iter 16 bekern-full Layer 3 UTF-8 byte embedding + text mode gate (None when bekern_full=False -> 0 legacy params)
         if c.bekern_full and eff_text_vocab > 0:
+            _text_pad_idx = bekern_full.TEXT_PAD_ID if bekern_full.TEXT_PAD_ID < eff_text_vocab else None
             self.tok_emb_text: Optional[nn.Embedding] = nn.Embedding(
                 eff_text_vocab,
                 c.d_model,
-                padding_idx=bekern_full.TEXT_PAD_ID if bekern_full.TEXT_PAD_ID < eff_text_vocab else None,
+                padding_idx=_text_pad_idx,
             )
+            nn.init.normal_(self.tok_emb_text.weight, mean=0.0, std=0.02)
+            if _text_pad_idx is not None:
+                with torch.no_grad():
+                    self.tok_emb_text.weight[_text_pad_idx].zero_()
         else:
             self.tok_emb_text = None
         if c.bekern_full:
@@ -4374,8 +4490,9 @@ class UniOMRv2Net(nn.Module):
                         (kv[0].detach(), kv[1].detach()) if kv is not None else None
                         for kv in new_self_banks
                     ],
+                    # Keep cross_banks attached so Layer-3 text gradients flow to vision encoder & router.
                     "cross_banks": [
-                        (kv[0].detach(), kv[1].detach()) if kv is not None else None
+                        (kv[0], kv[1]) if kv is not None else None
                         for kv in new_cross_banks
                     ],
                 }
@@ -4427,7 +4544,7 @@ class UniOMRv2Net(nn.Module):
                 out_extra["music_past_kvs"] = [
                     (
                         (entry[0][0].detach(), entry[0][1].detach()) if entry[0] is not None else None,
-                        (entry[1][0].detach(), entry[1][1].detach()) if entry[1] is not None else None,
+                        (entry[1][0], entry[1][1]) if entry[1] is not None else None,
                     )
                     if entry is not None
                     else None
@@ -5458,17 +5575,18 @@ class UniOMRv2Net(nn.Module):
                             self_attn_mask=packed_mask,
                         )
                         assert span_logits is not None
-                        ce_sum = F.cross_entropy(
+                        per_tb = F.cross_entropy(
                             span_logits.reshape(-1, span_logits.shape[-1]),
                             packed_tgt.reshape(-1),
                             ignore_index=bekern_full.TEXT_PAD_ID,
-                            reduction="sum",
+                            reduction="none",
                         ).float()
-                        n_valid_tb = (packed_tgt != bekern_full.TEXT_PAD_ID).sum().to(torch.float32)
+                        tb_w = compute_text_byte_payload_weights(packed_tgt, payload_weight=3.0).reshape(-1)
+                        w_sum = tb_w.sum()
                         text_aux_loss = torch.where(
-                            n_valid_tb > 0.0,
-                            ce_sum / n_valid_tb.clamp(min=1.0),
-                            ce_sum * 0.0,
+                            w_sum > 0.0,
+                            (per_tb * tb_w).sum() / w_sum.clamp(min=1.0),
+                            per_tb.sum() * 0.0,
                         ).to(logits.dtype)
                     else:
                         text_aux_loss = logits.new_zeros(())
@@ -5488,25 +5606,25 @@ class UniOMRv2Net(nn.Module):
                         use_text_emb=True,
                     )
                     assert byte_logits is not None
-                    tbt_dev = tbt.to(device=byte_logits.device)
+                    tbt_2d = text_byte_targets.to(device=byte_logits.device, dtype=torch.long)
                     per_tb = F.cross_entropy(
                         byte_logits.reshape(-1, byte_logits.shape[-1]),
-                        tbt_dev,
+                        tbt_2d.reshape(-1),
                         ignore_index=bekern_full.TEXT_PAD_ID,
                         reduction="none",
                     ).float()
-                    v_tb_f = (tbt_dev != bekern_full.TEXT_PAD_ID).to(torch.float32)
-                    text_aux_loss = ((per_tb * v_tb_f).sum() / v_tb_f.sum().clamp(min=1.0)).to(logits.dtype)
+                    tb_w = compute_text_byte_payload_weights(tbt_2d, payload_weight=3.0).reshape(-1)
+                    text_aux_loss = ((per_tb * tb_w).sum() / tb_w.sum().clamp(min=1.0)).to(logits.dtype)
                 elif text_logits is not None and text_logits.shape[:2] == text_byte_targets.shape[:2]:
-                    tbt_dev = tbt.to(device=text_logits.device)
+                    tbt_2d = text_byte_targets.to(device=text_logits.device, dtype=torch.long)
                     per_tb = F.cross_entropy(
                         text_logits.reshape(-1, text_logits.shape[-1]),
-                        tbt_dev,
+                        tbt_2d.reshape(-1),
                         ignore_index=bekern_full.TEXT_PAD_ID,
                         reduction="none",
                     ).float()
-                    v_tb_f = (tbt_dev != bekern_full.TEXT_PAD_ID).to(torch.float32)
-                    text_aux_loss = ((per_tb * v_tb_f).sum() / v_tb_f.sum().clamp(min=1.0)).to(logits.dtype)
+                    tb_w = compute_text_byte_payload_weights(tbt_2d, payload_weight=3.0).reshape(-1)
+                    text_aux_loss = ((per_tb * tb_w).sum() / tb_w.sum().clamp(min=1.0)).to(logits.dtype)
                 else:
                     text_aux_loss = logits.new_zeros(())
             else:

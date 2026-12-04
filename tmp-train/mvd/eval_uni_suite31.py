@@ -974,6 +974,7 @@ def _build_decode_guard_cfg(args: Any) -> Optional[_dflags.DecodeGuardConfig]:
     max_sys_overrun = int(raw_sys_overrun) if raw_sys_overrun is not None else None
     raw_max_staves = getattr(args, "max_staves_per_measure", None)
     max_staves_per_measure = int(raw_max_staves) if raw_max_staves is not None else None
+    max_in_sys_repeat = int(getattr(args, "max_in_sys_measure_repeat", 0) or 0)
     cfg = _dflags.DecodeGuardConfig(
         suppress_early_eos=suppress_eos,
         eos_penalty=float(getattr(args, "eos_penalty", 8.0)),
@@ -985,6 +986,7 @@ def _build_decode_guard_cfg(args: Any) -> Optional[_dflags.DecodeGuardConfig]:
         all_rest_penalty=float(getattr(args, "all_rest_penalty", 10.0)),
         max_sys_overrun=max_sys_overrun,
         max_staves_per_measure=max_staves_per_measure,
+        max_in_sys_measure_repeat=max_in_sys_repeat,
     )
     return cfg if cfg.active else None
 
@@ -3625,7 +3627,11 @@ def evaluate_suite31(args: argparse.Namespace) -> Dict[str, Any]:
                         pre_meta.update(us_meta)
                     else:
                         target_dim = int(args.max_dim)
-                    pil_im = uni_omr._resize_fullpage_pil(work_rgb, target_dim)
+                    pil_im = uni_omr._resize_fullpage_pil(
+                        work_rgb,
+                        target_dim,
+                        min_max_dim=int(getattr(args, "min_max_dim", 0) or 0),
+                    )
                     img_t = uni_omr._pil_to_chw_tensor(pil_im).unsqueeze(0).to(device)
                     ttt_page_stats: Optional[Dict[str, Any]] = None
                     if ttt_session is not None:
@@ -4047,8 +4053,14 @@ def build_arg_parser() -> argparse.ArgumentParser:
     ap.add_argument(
         "--max-len",
         type=int,
-        default=3584,
-        help="Max autoregressive decode tokens (ov-35b universal default: 3584)",
+        default=4096,
+        help="Max autoregressive decode tokens (default: 4096)",
+    )
+    ap.add_argument(
+        "--min-max-dim",
+        type=int,
+        default=1280,
+        help="Upscale floor for low-res pages (max(W, H) < min_max_dim upscaled via LANCZOS, capped at --max-dim; default: 1280; pass 0 to disable).",
     )
     ap.add_argument("--use-grammar", action="store_true", help="Enable FSA grammar-constrained decoding")
     ap.add_argument("--strict-grammar", action="store_true", help="Enable strict bar-duration grammar rules")
@@ -4244,6 +4256,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
             "Opt-in runaway <staff> loop breaker: suppress <staff> once current measure "
             "reaches max(header_staves + 2, N) (default: None = off)."
         ),
+    )
+    ap.add_argument(
+        "--max-in-sys-measure-repeat",
+        type=int,
+        default=3,
+        help="In-system 1-bar/2-bar identical measure-loop breaker threshold (default: 3; 0 = disabled).",
     )
     ap.add_argument(
         "--two-pass-crop",

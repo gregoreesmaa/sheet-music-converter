@@ -5012,9 +5012,21 @@ def _resize_strip_pil(img: Image.Image, strip_height: int = 192, max_strip_width
     return img if img.mode == "RGB" else img.convert("RGB")
 
 
-def _resize_fullpage_pil(img: Image.Image, fullpage_max_dim: int = 768) -> Image.Image:
+def _resize_fullpage_pil(
+    img: Image.Image,
+    fullpage_max_dim: int = 768,
+    min_max_dim: int = 0,
+) -> Image.Image:
     orig_w, orig_h = img.size
     max_side = max(orig_w, orig_h, 1)
+    if int(min_max_dim) > 0 and max_side < int(min_max_dim):
+        target_max = min(int(min_max_dim), int(fullpage_max_dim))
+        if target_max > max_side:
+            scale = float(target_max) / float(max_side)
+            target_w = max(16, min(int(fullpage_max_dim), int(round(orig_w * scale))))
+            target_h = max(16, min(int(fullpage_max_dim), int(round(orig_h * scale))))
+            rgb = img if img.mode == "RGB" else img.convert("RGB")
+            return rgb.resize((target_w, target_h), Image.Resampling.LANCZOS)
     scale = min(1.0, float(fullpage_max_dim) / float(max_side))
     target_w = _round_mult16(orig_w * scale, min_val=16, max_val=fullpage_max_dim)
     target_h = _round_mult16(orig_h * scale, min_val=16, max_val=fullpage_max_dim)

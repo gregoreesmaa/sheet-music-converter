@@ -33,7 +33,7 @@ def _make_bekern(path: pathlib.Path, text: str) -> pathlib.Path:
 
 def test_rejects_pre_bekern_full_and_quarantine(tmp_path: pathlib.Path) -> None:
     img = _make_img(tmp_path / "p1.jpg")
-    bk_ok = _make_bekern(tmp_path / "s00.txt", "<schema:full> clef-G-2 4c\n")
+    bk_ok = _make_bekern(tmp_path / "s00.txt", "<schema:full> <part> <staff-def> clef-G-2 4c\n")
     bk_bad = _make_bekern(tmp_path / "s00_bad.txt", "clef-G-2 4c\n")
     bk_leak = _make_bekern(tmp_path / "s01_leak.txt", "<schema:full> clef-G-2 4d\n")
 
@@ -59,7 +59,7 @@ def test_rejects_pre_bekern_full_and_quarantine(tmp_path: pathlib.Path) -> None:
     r_leak = {"image": str(img), "bekerns": [str(bk_ok), str(bk_mid_leak)], "domain": "printed", "layer_mask": 15, "bekern_version": "full"}
     assert b20.canonicalize_row(r_leak, "t", bl, tmp_path / "nfc", tmp_path / "cl", stats) is None
 
-    # Regression test: verified bekern-full pseudo-label with stray <schema:v2a> must NOT produce double-schema
+    # Regression test (FixWave-D): legacy <schema:v2a> pseudo-label MUST be REJECTED (never blind-prepended!)
     bk_v2a = _make_bekern(tmp_path / "s00_v2a.txt", "<schema:v2a> clef-G-2 4c\n")
     r_pseudo = {
         "image": str(img),
@@ -69,11 +69,7 @@ def test_rejects_pre_bekern_full_and_quarantine(tmp_path: pathlib.Path) -> None:
         "bekern_version": "full",
     }
     c_pseudo = b20.canonicalize_row(r_pseudo, "wave6", bl, tmp_path / "nfc", tmp_path / "cl", stats)
-    assert c_pseudo is not None
-    out_s0 = pathlib.Path(c_pseudo["bekerns"][0]).read_text(encoding="utf-8")
-    assert out_s0.startswith("<schema:full> ")
-    assert "<schema:v2a>" not in out_s0
-    assert "<schema:v1>" not in out_s0
+    assert c_pseudo is None
 
     # Quarantined licenses / sources rejected
     for bad_row in (
@@ -94,7 +90,7 @@ def test_nfc_normalization_and_2480_clamp_and_v3_schema(tmp_path: pathlib.Path) 
     # Oversized RGBA image (width=2550 > 2480)
     img = _make_img(tmp_path / "wide_page.png", size=(2550, 3300), mode="RGBA")
     # NFD decomposed e + combining acute accent
-    nfd_text = "<schema:full> clef-G-2 <sys_lyr> " + unicodedata.normalize("NFD", "café naïve") + " </sys_lyr> 4c\n"
+    nfd_text = "<schema:full> <part> <staff-def> clef-G-2 <sys_lyr> " + unicodedata.normalize("NFD", "café naïve") + " </sys_lyr> 4c\n"
     assert nfd_text != unicodedata.normalize("NFC", nfd_text)
     bk = _make_bekern(tmp_path / "s00_nfd.txt", nfd_text)
 
@@ -135,7 +131,7 @@ def test_balance_and_assemble_hits_quotas(tmp_path: pathlib.Path) -> None:
         name = f"pr_{i:03d}_photo.jpg" if is_photo else f"pr_{i:03d}.jpg"
         img = _make_img(tmp_path / "pr" / name, size=(1600, 2200))
         harm = " <harm> C7 </harm>" if i < 5 else ""
-        bk = _make_bekern(tmp_path / "bk" / f"pr_{i:03d}_s00.txt", f"<schema:full> clef-G-2{harm} 4c\n")
+        bk = _make_bekern(tmp_path / "bk" / f"pr_{i:03d}_s00.txt", f"<schema:full> <part> <staff-def> clef-G-2{harm} 4c\n")
         raw = {
             "image": str(img),
             "bekerns": [str(bk)],

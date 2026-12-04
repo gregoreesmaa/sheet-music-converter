@@ -728,7 +728,7 @@ def test_pre_bekern_full_l3_poison_always_on_and_require_bekern_full_gate(tmp_pa
 
     # 3. Pure bekern-full music row + neg_control (bekerns=[], layer_mask=15) PASSES --require-bekern-full!
     full_file = tmp_path / "full_s00.txt"
-    full_file.write_text("<schema:full> clef-G-2 key+0 time-4-4 quarter C 4 bar\n", encoding="utf-8")
+    full_file.write_text("<schema:full> <part> <staff-def> clef-G-2 key+0 time-4-4 quarter C 4 bar\n", encoding="utf-8")
     r_pure_full = _make_v3_row(
         4,
         bekerns=[str(full_file)],

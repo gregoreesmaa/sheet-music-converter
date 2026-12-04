@@ -384,12 +384,12 @@ def test_l3_batched_span_packing_exact_parity(use_yoco_cla: bool) -> None:
     )
     loss_batched = losses["text_aux_loss"]
     model.zero_grad()
-    loss_batched.backward()
+    loss_batched.backward(retain_graph=True)
     grad_batched = model.lm_head_text.weight.grad.clone()
 
     # 2. Serial reference loop (exact old code using _slice_music_prefix_kvs + use_cache=True)
     ce_sum_ref = torch.zeros(())
-    n_val_ref = 0
+    w_sum_ref = 0.0
     for b in range(B):
         spans_b = model._split_text_byte_spans(tbi[b], tbt[b])
         open_positions = [
@@ -410,11 +410,13 @@ def test_l3_batched_span_packing_exact_parity(use_yoco_cla: bool) -> None:
                 coord_feat=coord_b,
                 use_text_emb=True,
             )
-            ce_sum_ref = ce_sum_ref + F.cross_entropy(
-                span_logits[0], span_tgt, ignore_index=TPAD, reduction="sum"
-            )
-            n_val_ref += int((span_tgt != TPAD).sum().item())
-    loss_serial = ce_sum_ref / float(n_val_ref)
+            per_tb = F.cross_entropy(
+                span_logits[0], span_tgt, ignore_index=TPAD, reduction="none"
+            ).float()
+            span_w = v2.compute_text_byte_payload_weights(span_tgt, payload_weight=3.0)
+            ce_sum_ref = ce_sum_ref + (per_tb * span_w).sum()
+            w_sum_ref += float(span_w.sum().item())
+    loss_serial = ce_sum_ref / float(w_sum_ref)
     model.zero_grad()
     loss_serial.backward()
     grad_serial = model.lm_head_text.weight.grad.clone()
@@ -668,7 +670,7 @@ def test_l3_cross_batch_mixed_rows_parity(use_yoco_cla: bool) -> None:
     assert decode_calls == [(2, 16)]  # B_l3=2 (rows 0 & 2), L_pad=16 (aligned multiple of 8)
     loss_batched = losses["text_aux_loss"]
     model.zero_grad()
-    loss_batched.backward()
+    loss_batched.backward(retain_graph=True)
     grads_batched = {
         name: p.grad.clone()
         for name, p in model.named_parameters()
@@ -681,7 +683,7 @@ def test_l3_cross_batch_mixed_rows_parity(use_yoco_cla: bool) -> None:
 
     # 2. Serial per-row, per-span reference
     ce_sum_ref = torch.zeros(())
-    n_val_ref = 0
+    w_sum_ref = 0.0
     for b in (0, 2):
         spans_b = model._split_text_byte_spans(tbi[b], tbt[b])
         open_positions = [
@@ -702,11 +704,13 @@ def test_l3_cross_batch_mixed_rows_parity(use_yoco_cla: bool) -> None:
                 coord_feat=coord_b,
                 use_text_emb=True,
             )
-            ce_sum_ref = ce_sum_ref + F.cross_entropy(
-                span_logits[0], span_tgt, ignore_index=TPAD, reduction="sum"
-            )
-            n_val_ref += int((span_tgt != TPAD).sum().item())
-    loss_serial = ce_sum_ref / float(n_val_ref)
+            per_tb = F.cross_entropy(
+                span_logits[0], span_tgt, ignore_index=TPAD, reduction="none"
+            ).float()
+            span_w = v2.compute_text_byte_payload_weights(span_tgt, payload_weight=3.0)
+            ce_sum_ref = ce_sum_ref + (per_tb * span_w).sum()
+            w_sum_ref += float(span_w.sum().item())
+    loss_serial = ce_sum_ref / float(w_sum_ref)
     model.zero_grad()
     loss_serial.backward()
 

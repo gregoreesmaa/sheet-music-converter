@@ -212,6 +212,7 @@ def build_ns_flags_summary(
         mbr_triggered_count = sum(1 for f in page_flags.values() if f.get("mbr_triggered"))
     if mbr_swapped_count is None:
         mbr_swapped_count = sum(1 for f in page_flags.values() if f.get("mbr_swapped"))
+    flat_legacy_header_count = sum(1 for f in page_flags.values() if f.get("flat_legacy_header"))
     summ.update(
         {
             "n_pages": int(n_pages),
@@ -223,6 +224,7 @@ def build_ns_flags_summary(
             "max_sys_overrun": max_sys_overrun,
             "max_mem_tokens": max_mem_tokens,
             "mode_gate_thresh": mode_gate_thresh,
+            "flat_legacy_header_count": int(flat_legacy_header_count),
             "struct_mbr_enabled": bool(mbr_enabled),
             "mbr_triggered_count": int(mbr_triggered_count),
             "mbr_swapped_count": int(mbr_swapped_count),
@@ -242,6 +244,12 @@ def build_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     ap.add_argument("--manifest", required=True)
     ap.add_argument("--pred-dir", required=True)
     ap.add_argument("--max-dim", type=int, default=1536)
+    ap.add_argument(
+        "--min-max-dim",
+        type=int,
+        default=1280,
+        help="Upscale floor for low-res pages (max(W, H) < min_max_dim upscaled via LANCZOS, capped at --max-dim; default: 1280; pass 0 to disable).",
+    )
     ap.add_argument("--max-len", type=int, default=4096)
     ap.add_argument(
         "--max-mem-tokens",
@@ -275,6 +283,12 @@ def build_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
         help="Opt-in cap on emitted systems at round(sys_pred) + N (default: None = disabled; pass >=0 to enable or -1 to disable).",
     )
     ap.add_argument("--max-staves-per-measure", type=int, default=None)
+    ap.add_argument(
+        "--max-in-sys-measure-repeat",
+        type=int,
+        default=3,
+        help="In-system 1-bar/2-bar identical measure-loop breaker threshold (default: 3; 0 = disabled).",
+    )
     ap.add_argument(
         "--struct-mbr",
         action="store_true",
@@ -408,6 +422,7 @@ def main() -> int:
         all_rest_penalty=float(args.all_rest_penalty),
         max_sys_overrun=max_sys_overrun,
         max_staves_per_measure=args.max_staves_per_measure,
+        max_in_sys_measure_repeat=int(args.max_in_sys_measure_repeat),
     )
     _, _, eos_id, _, _, _ = E._vocab_spec(int(cfg.vocab_size))
     manifest = json.loads(Path(args.manifest).read_text(encoding="utf-8"))
@@ -438,7 +453,11 @@ def main() -> int:
             with Image.open(rec["image_path"]) as raw_im:
                 work_rgb = raw_im.convert("RGB")
             work_rgb, _ = preprocess_dewarp.oemer_staffline_vertical_dewarp(work_rgb)
-            pil_im = uni_omr._resize_fullpage_pil(work_rgb, int(args.max_dim))
+            pil_im = uni_omr._resize_fullpage_pil(
+                work_rgb,
+                int(args.max_dim),
+                min_max_dim=int(args.min_max_dim),
+            )
             pass1_cand = _decode_view_candidate(
                 view_name="orig",
                 pil_im=pil_im,
@@ -452,6 +471,11 @@ def main() -> int:
             )
             toks_clean = pass1_cand["toks"]
             pf = dict(pass1_cand["pf"])
+            if pass1_cand.get("sys_count_pred") is not None:
+                pf["sys_count_pred"] = round(float(pass1_cand["sys_count_pred"]), 4)
+            pf["flat_legacy_header"] = bool(
+                "<schema:full>" in toks_clean and "<staff-def>" not in toks_clean
+            )
             if use_struct_mbr:
                 if struct_mbr.should_trigger_struct_mbr(
                     pass1_cand, rest_bar_excess_unreferenced=True
@@ -479,6 +503,11 @@ def main() -> int:
                     winner = struct_mbr.select_best_mbr_candidate(candidates)
                     toks_clean = winner["toks"]
                     pf = dict(winner["pf"])
+                    if pass1_cand.get("sys_count_pred") is not None:
+                        pf["sys_count_pred"] = round(float(pass1_cand["sys_count_pred"]), 4)
+                    pf["flat_legacy_header"] = bool(
+                        "<schema:full>" in toks_clean and "<staff-def>" not in toks_clean
+                    )
                     pf["mbr_triggered"] = True
                     pf["mbr_swapped"] = bool(winner["mbr_swapped"])
                     pf["mbr_selected_view"] = str(winner.get("view", "orig"))

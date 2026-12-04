@@ -398,15 +398,25 @@ def infer_style_purpose(row: Dict[str, Any], domain: str, era: str, tier: str) -
     return style, purpose
 
 
+LEGACY_SCHEMA_TOKENS = frozenset({"<schema:v1>", "<schema:v2>", "<schema:v2a>"})
+NFC_CACHE_SALT = "v2_strict_full"
+
+
 def check_and_nfc_bekerns(
     bekern_paths: List[str],
     nfc_dir: pathlib.Path,
     *,
     strip_s01_schema_full: bool = True,
-    prepend_s00_schema_full: bool = False,
 ) -> Tuple[Optional[List[str]], bool, str, Optional[str]]:
-    """Verify `<schema:full>` on s00, strip any redundant `<schema:full>` on s01+,
-    enforce `bekern_canon` idempotency, Unicode NFC, and `<= 3950` token budget.
+    """Strict `bekern-full` validator + `bekern_canon` idempotency + Unicode NFC + `<= 3950` token budget.
+
+    NEVER blindly prepends `<schema:full>` onto flat-header v1/v2a files!
+    Hard-rejects:
+      - missing `<schema:full>` as `toks[0]` on `s00`
+      - ANY legacy `<schema:v1>`/`<schema:v2>`/`<schema:v2a>` token
+      - ANY duplicate `<schema:full>` token (except leading `<schema:full>` on `s01+` when `strip_s01_schema_full=True`)
+      - missing `<staff-def>` in `s00` header (before first `=` / `voice-` / `<sys>`)
+      - `>= 2` `clef-*` tokens in `s00` header with zero `<staff>` delimiters in body
 
     Returns (final_paths_or_None, has_harm, s0_head, error_reason).
     """
@@ -416,6 +426,7 @@ def check_and_nfc_bekerns(
     has_harm = False
     s0_head = ""
     total_tokens = 0
+    sys_texts: List[str] = []
 
     for idx, bp in enumerate(bekern_paths):
         p = pathlib.Path(bp)
@@ -424,16 +435,16 @@ def check_and_nfc_bekerns(
         orig_txt = p.read_text(encoding="utf-8")
         txt = orig_txt
 
-        # Strip any legacy `<schema:v1>` / `<schema:v2>` / `<schema:v2a>` tokens from all systems
-        # before enforcing `<schema:full>` on s00 only (prevents `<schema:full> <schema:v2a>` double-schema!).
-        txt = re.sub(r"<schema:(?:v1|v2|v2a)>\s*", "", txt)
+        # Reject ANY legacy schema token outright (never silently mask v1/v2a as full!)
+        raw_toks = txt.split()
+        if any(t in LEGACY_SCHEMA_TOKENS for t in raw_toks):
+            return None, False, "", "legacy_schema_token"
 
         if idx == 0:
-            if not txt.lstrip().startswith("<schema:full>"):
-                if prepend_s00_schema_full and txt.strip():
-                    txt = "<schema:full> " + txt.lstrip()
-                else:
-                    return None, False, "", "missing_schema_full_on_s00"
+            if not raw_toks or raw_toks[0] != "<schema:full>":
+                return None, False, "", "missing_schema_full_on_s00"
+            if "<schema:full>" in raw_toks[1:]:
+                return None, False, "", "duplicate_schema_full_on_s00"
         else:
             if "<schema:full>" in txt:
                 if strip_s01_schema_full:
@@ -450,28 +461,53 @@ def check_and_nfc_bekerns(
                 return None, False, "", "bekern_canon_error"
 
         txt = unicodedata.normalize("NFC", txt)
+        toks = txt.split()
 
         if idx == 0:
-            if not txt.lstrip().startswith("<schema:full>"):
+            if not toks or toks[0] != "<schema:full>":
                 return None, False, "", "missing_schema_full_after_canon"
-            s0_head = txt[:400]
+            # Strict header check: `<staff-def>` MUST be present before first `=` / `voice-` / `<sys>`
+            hdr: List[str] = []
+            for tok in toks[1:]:
+                if tok.startswith("=") or tok.startswith("voice-") or tok == "<sys>":
+                    break
+                hdr.append(tok)
+            if "<staff-def>" not in hdr:
+                return None, False, "", "missing_staff_def_in_header"
+            s0_head = txt[:800]
 
-        total_tokens += len(txt.split())
+        total_tokens += len(toks)
         if total_tokens > MAX_TOKENS_PER_HEAD:
             return None, False, "", "token_budget_exceeded"
 
         if "<harm>" in txt:
             has_harm = True
+        sys_texts.append(txt)
 
         if txt != orig_txt:
-            h = hashlib.sha256((norm_path(bp) + "\0" + txt[:64]).encode("utf-8")).hexdigest()[:12]
-            dst = nfc_dir / h[:2] / f"{p.stem}_{h}.txt"
+            # Salted with NFC_CACHE_SALT so stale pre-FixWave-D cached files are never reused!
+            h = hashlib.sha256((NFC_CACHE_SALT + "\0" + norm_path(bp) + "\0" + txt[:64]).encode("utf-8")).hexdigest()[:12]
+            dst = nfc_dir / h[:2] / f"{p.stem}_v2h{h}.txt"
             dst.parent.mkdir(parents=True, exist_ok=True)
             if not dst.is_file():
                 dst.write_text(txt, encoding="utf-8")
             out_paths.append(norm_path(str(dst)))
         else:
             out_paths.append(norm_path(str(p)))
+
+    # Cross-system multi-clef `<staff>` body check on system 0 header
+    toks0 = sys_texts[0].split()
+    hdr0: List[str] = []
+    for tok in toks0[1:]:
+        if tok.startswith("=") or tok.startswith("voice-") or tok == "<sys>":
+            break
+        hdr0.append(tok)
+    clefs0 = [t for t in hdr0 if t.startswith("clef-")]
+    if len(clefs0) >= 2:
+        all_body_toks = " ".join(sys_texts).split()
+        if "<staff>" not in all_body_toks:
+            return None, False, "", "multi_clef_missing_staff_delim"
+
     return out_paths, has_harm, s0_head, None
 
 
@@ -652,6 +688,8 @@ def canonicalize_row(
     nfc_dir: pathlib.Path,
     clamp_dir: pathlib.Path,
     stats: collections.Counter,
+    *,
+    require_v01019_hwsim: bool = False,
 ) -> Optional[Dict[str, Any]]:
     rej = is_blocked_or_quarantined(raw, bl)
     if rej:
@@ -704,12 +742,8 @@ def canonicalize_row(
         if bv != "full" and schema != "bekern-full":
             stats[f"rej:bekern_version_{bv or schema or 'unset'}"] += 1
             return None
-        verified_redecode = bool(
-            (schema == "bekern-full" and raw.get("teacher_ckpt") and raw.get("rust_export_verified"))
-            or (domain == "real_hw_pseudo" and bv == "full" and lm == 15)
-        )
         final_bekerns_opt, has_harm, s0_head, bk_err = check_and_nfc_bekerns(
-            list(raw.get("bekerns") or []), nfc_dir, prepend_s00_schema_full=verified_redecode
+            list(raw.get("bekerns") or []), nfc_dir
         )
         if bk_err or not final_bekerns_opt:
             stats[f"rej:bekern_{bk_err}"] += 1
@@ -782,9 +816,42 @@ def canonicalize_row(
     source_id = str(raw.get("source_id") or prov.get("source_id") or raw.get("source") or source_tag).strip() or source_tag
     era = infer_era(raw, domain)
     gen = infer_generator(raw, domain)
+    if require_v01019_hwsim and domain == "hw_sim" and gen != "hw-score-sim@0.10.19":
+        stats[f"rej:pre_v01019_hwsim:{gen}"] += 1
+        return None
     tier = infer_tier(raw, domain, s0_head)
     style, purpose = infer_style_purpose(raw, domain, era, tier)
     orientation = "landscape" if w > h else "portrait"
+
+    # Count header <staff-def> tokens for staff-count balancing
+    n_staves_hdr = 0
+    if s0_head:
+        hdr_toks: List[str] = []
+        for tok in s0_head.split()[1:]:
+            if tok.startswith("=") or tok.startswith("voice-") or tok == "<sys>":
+                break
+            hdr_toks.append(tok)
+        n_staves_hdr = hdr_toks.count("<staff-def>")
+
+    # Categorize neg_control rows for category-stratified sampling (0 eviction of program_notes_hard_200)
+    nc_bucket = ""
+    nc_priority = False
+    if domain == "neg_control":
+        neg_cat = str(raw.get("neg_category") or "").strip().lower()
+        neg_sub = str(raw.get("neg_subtype") or "").strip().lower()
+        sid_l = source_id.lower()
+        if "program_notes" in source_tag.lower() or "program_notes" in sid_l:
+            nc_bucket = "prose_program"
+            nc_priority = True
+        elif neg_cat == "prose_text" or neg_sub in ("program_notes", "title_page", "multilingual_text"):
+            nc_bucket = "prose_program"
+        elif neg_cat == "blank_staves" or "blank_staves" in neg_sub:
+            nc_bucket = "blank_staves"
+        elif "chord_lyric" in source_tag.lower() or "chord_lyric" in sid_l or neg_sub == "chord_lyric_sheet":
+            nc_bucket = "chord_lyric"
+            nc_priority = "chord_lyric_hard" in source_tag.lower() or "chord_lyric_hard" in sid_l
+        else:
+            nc_bucket = "confounders"
 
     # xml_ref canonicalization
     xr = raw.get("xml_ref")
@@ -834,7 +901,14 @@ def canonicalize_row(
         "_has_harm": has_harm,
         "_needs_clamp": needs_clamp,
         "_needs_photo_rename": needs_photo_rename,
+        "_n_staves": n_staves_hdr,
+        "_nc_bucket": nc_bucket,
+        "_nc_priority": nc_priority,
     }
+    if raw.get("neg_category"):
+        out_row["neg_category"] = str(raw["neg_category"])
+    if raw.get("neg_subtype"):
+        out_row["neg_subtype"] = str(raw["neg_subtype"])
     if prov:
         out_row["provenance"] = prov
     if raw.get("min_staff_space_px") is not None:
@@ -904,6 +978,7 @@ def balance_and_assemble(
     target_nc_rate: float = 0.028,
     target_harm_rate: float = 0.080,
     max_iter19_legacy_nonharm: int = 3500,
+    cap_hwsim_12_staff: int = 0,
     apply_photo_degrade: bool = True,
 ) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
     rng = random.Random(seed)
@@ -935,6 +1010,16 @@ def balance_and_assemble(
 
     kept_printed = pr_priority + pr_legacy_nonharm[:need_legacy]
     by_dom["printed"] = kept_printed
+
+    # 1b-0. Optional staff-count balancing on hw_sim: keep 100% of 3/4/5+ staves, cap 1-staff & 2-staff each
+    if cap_hwsim_12_staff > 0 and by_dom.get("hw_sim"):
+        hs_all = by_dom["hw_sim"]
+        hs_1 = [r for r in hs_all if int(r.get("_n_staves") or 0) == 1]
+        hs_2 = [r for r in hs_all if int(r.get("_n_staves") or 0) == 2]
+        hs_3p = [r for r in hs_all if int(r.get("_n_staves") or 0) >= 3 or int(r.get("_n_staves") or 0) == 0]
+        rng.shuffle(hs_1)
+        rng.shuffle(hs_2)
+        by_dom["hw_sim"] = hs_1[:cap_hwsim_12_staff] + hs_2[:cap_hwsim_12_staff] + hs_3p
 
     # 1b. Enforce VARIANCE.md §3.1 [P0] synth_hw era band: 20c_21c in [50%, 65%] (target ~57%), unknown <= 5%
     hw_sim_rows = by_dom.get("hw_sim", [])
@@ -989,20 +1074,74 @@ def balance_and_assemble(
         rng.shuffle(by_dom["real_hw_pseudo"])
         by_dom["real_hw_pseudo"] = by_dom["real_hw_pseudo"][:max_pseudo]
 
-    # 3. Balance neg_control to target_nc_rate (~2.8%, strictly inside [2.0%, 3.5%]) with 50/50 clean/photo
+    # 3. Balance neg_control to target_nc_rate (strictly inside [2.0%, 3.5%]) with category stratification
+    #    (42% prose/program-notes with ZERO eviction of program_notes_hard_200, 30% blank staves,
+    #     15% chord-lyric, 13% confounders; 50/50 clean/photo within each bucket).
     n_music = sum(len(v) for k, v in by_dom.items() if k != "neg_control")
     nc_pool = by_dom.get("neg_control", [])
     if n_music > 0 and nc_pool:
-        desired_nc = int(round(n_music * target_nc_rate / (1.0 - target_nc_rate)))
-        nc_clean = [r for r in nc_pool if r["capture"] == "clean"]
-        nc_photo = [r for r in nc_pool if r["capture"] == "photo"]
-        rng.shuffle(nc_clean)
-        rng.shuffle(nc_photo)
-        half = desired_nc // 2
-        kept_nc = nc_clean[:half] + nc_photo[: desired_nc - len(nc_clean[:half])]
-        if len(kept_nc) < desired_nc:
-            rem = nc_clean[half:] + nc_photo[desired_nc - len(nc_clean[:half]) :]
-            kept_nc.extend(rem[: desired_nc - len(kept_nc)])
+        desired_nc = min(len(nc_pool), int(round(n_music * target_nc_rate / (1.0 - target_nc_rate))))
+
+        def _pick_5050(rows_in: List[Dict[str, Any]], quota: int) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
+            if quota <= 0 or not rows_in:
+                return [], list(rows_in)
+            pri = [r for r in rows_in if r.get("_nc_priority")]
+            reg = [r for r in rows_in if not r.get("_nc_priority")]
+            rng.shuffle(pri)
+            rng.shuffle(reg)
+            # Take priority rows first (0 eviction for program_notes_hard_200!)
+            chosen = pri[:quota]
+            rem_pri = pri[quota:]
+            need = quota - len(chosen)
+            if need <= 0:
+                return chosen, rem_pri + reg
+            cur_clean = sum(1 for r in chosen if r["capture"] == "clean")
+            cur_photo = sum(1 for r in chosen if r["capture"] == "photo")
+            target_clean = quota // 2
+            target_photo = quota - target_clean
+            reg_clean = [r for r in reg if r["capture"] == "clean"]
+            reg_photo = [r for r in reg if r["capture"] == "photo"]
+            take_c = min(len(reg_clean), max(0, target_clean - cur_clean))
+            take_p = min(len(reg_photo), max(0, target_photo - cur_photo))
+            chosen.extend(reg_clean[:take_c])
+            chosen.extend(reg_photo[:take_p])
+            leftover = rem_pri + reg_clean[take_c:] + reg_photo[take_p:]
+            if len(chosen) < quota and leftover:
+                still = quota - len(chosen)
+                chosen.extend(leftover[:still])
+                leftover = leftover[still:]
+            return chosen, leftover
+
+        nc_weights = [
+            ("prose_program", 0.42),
+            ("blank_staves", 0.30),
+            ("chord_lyric", 0.15),
+            ("confounders", 0.13),
+        ]
+        by_nc_cat: Dict[str, List[Dict[str, Any]]] = collections.defaultdict(list)
+        for r in nc_pool:
+            by_nc_cat[r.get("_nc_bucket") or "confounders"].append(r)
+
+        kept_nc: List[Dict[str, Any]] = []
+        leftovers: List[Dict[str, Any]] = []
+        for cat, wt in nc_weights:
+            q = int(round(desired_nc * wt))
+            # Never evict priority program_notes rows even if quota rounds slightly below count
+            if cat == "prose_program":
+                n_pri = sum(1 for r in by_nc_cat.get(cat, []) if r.get("_nc_priority"))
+                q = max(q, min(desired_nc, n_pri))
+            picked, rem = _pick_5050(by_nc_cat.get(cat, []), q)
+            kept_nc.extend(picked)
+            leftovers.extend(rem)
+        if len(kept_nc) < desired_nc and leftovers:
+            picked_extra, _ = _pick_5050(leftovers, desired_nc - len(kept_nc))
+            kept_nc.extend(picked_extra)
+        elif len(kept_nc) > desired_nc:
+            # Trim non-priority rows only
+            pri_k = [r for r in kept_nc if r.get("_nc_priority")]
+            reg_k = [r for r in kept_nc if not r.get("_nc_priority")]
+            rng.shuffle(reg_k)
+            kept_nc = (pri_k + reg_k)[:desired_nc]
         by_dom["neg_control"] = kept_nc
 
     # 4. Per-domain photo/clean parity: bring every CLEAN_SOURCE_DOMAIN with >= 20 rows into [0.58, 0.65]
@@ -1133,6 +1272,8 @@ def main() -> int:
     ap.add_argument("--target-nc-rate", type=float, default=0.028)
     ap.add_argument("--target-harm-rate", type=float, default=0.080)
     ap.add_argument("--max-iter19-legacy-nonharm", type=int, default=3500)
+    ap.add_argument("--require-v01019-hwsim", action="store_true", help="Reject any hw_sim row whose generator != hw-score-sim@0.10.19")
+    ap.add_argument("--cap-hwsim-12-staff", type=int, default=0, help="If >0, keep 100%% of 3/4/5+ staff hw_sim and cap 1-staff & 2-staff at <=N each")
     ap.add_argument("--no-photo-degrade", action="store_true")
     ap.add_argument("--seed", type=int, default=20261203)
     ap.add_argument("--pack-shards", action="store_true")
@@ -1176,7 +1317,10 @@ def main() -> int:
                     continue
                 total_here += 1
                 raw = json.loads(line)
-                crow = canonicalize_row(raw, tag, bl, nfc_dir, clamp_dir, stats)
+                crow = canonicalize_row(
+                    raw, tag, bl, nfc_dir, clamp_dir, stats,
+                    require_v01019_hwsim=args.require_v01019_hwsim,
+                )
                 if crow is not None:
                     canonical_rows.append(crow)
                     kept_here += 1
@@ -1190,6 +1334,7 @@ def main() -> int:
         target_nc_rate=args.target_nc_rate,
         target_harm_rate=args.target_harm_rate,
         max_iter19_legacy_nonharm=args.max_iter19_legacy_nonharm,
+        cap_hwsim_12_staff=args.cap_hwsim_12_staff,
         apply_photo_degrade=not args.no_photo_degrade,
     )
     summary["filter_stats"] = dict(stats.most_common())

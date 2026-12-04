@@ -1467,6 +1467,56 @@ def _spot_check_pixels(
     return result
 
 
+_LEGACY_SCHEMA_TOKENS = frozenset({"<schema:v1>", "<schema:v2>", "<schema:v2a>"})
+
+
+def validate_strict_bekern_full_system(s0_txt: str, all_sys_texts: Sequence[str]) -> List[str]:
+    """Strict bekern-full structural validator (rejects fake `<schema:full>` and double-schema rows).
+
+    Checks:
+      1. `toks[0] == "<schema:full>"` on system 0.
+      2. Zero legacy `<schema:v1>`/`<schema:v2>`/`<schema:v2a>` tokens and zero extra `<schema:full>` tokens.
+      3. `<staff-def>` present in system 0 header (before first `=` or `voice-` or `<sys>`).
+      4. If system 0 header has >= 2 `clef-*` tokens, body MUST contain `<staff>` delimiters.
+    """
+    errs: List[str] = []
+    toks0 = (s0_txt or "").split()
+    if not toks0 or toks0[0] != "<schema:full>":
+        errs.append("missing_schema_full_on_s0")
+        return errs
+
+    # Check for legacy/duplicate schema tokens across all systems
+    for s_i, st in enumerate(all_sys_texts):
+        st_toks = (st or "").split()
+        for t_i, tok in enumerate(st_toks):
+            if tok in _LEGACY_SCHEMA_TOKENS:
+                errs.append(f"legacy_schema_token:{tok}")
+                break
+            if tok == "<schema:full>" and not (s_i == 0 and t_i == 0):
+                errs.append("duplicate_schema_full")
+                break
+        if errs:
+            return errs
+
+    # Header = tokens before first barline `=`, `voice-`, or `<sys>`
+    hdr: List[str] = []
+    for tok in toks0[1:]:
+        if tok.startswith("=") or tok.startswith("voice-") or tok == "<sys>":
+            break
+        hdr.append(tok)
+
+    if "<staff-def>" not in hdr:
+        errs.append("missing_staff_def_in_header")
+
+    clefs_in_hdr = [t for t in hdr if t.startswith("clef-")]
+    if len(clefs_in_hdr) >= 2:
+        joined_all = " ".join(all_sys_texts)
+        if "<staff>" not in joined_all.split():
+            errs.append("multi_clef_missing_staff_delim")
+
+    return errs
+
+
 def _spot_check_bekern_canon(
     rows: Sequence[Dict[str, Any]],
     sample_n: int = 500,
@@ -1904,15 +1954,20 @@ def audit_rows(
                         f"row {idx}:layer_mask={lmask},bv={bv_norm or 'unset'},s0={head_snip!r}"
                     )
 
-            # Opt-in [P0] (--require-bekern-full): reject ANY pre-bekern-full music row.
+            # Opt-in [P0] (--require-bekern-full): reject ANY pre-bekern-full or fake-<schema:full> music row.
             if require_bekern_full:
                 nf_reasons: List[str] = []
                 if not has_beks:
                     nf_reasons.append("empty_bekerns")
                 elif s0_txt is None:
                     nf_reasons.append("unresolved_bekern_s0")
-                elif not s0_has_schema_full:
-                    nf_reasons.append("missing_schema_full_on_s0")
+                else:
+                    all_sys_resolved: List[str] = []
+                    for _se in bekerns:
+                        _st = resolve_bekern_entry(_se, cache=bekern_cache)
+                        if isinstance(_st, str):
+                            all_sys_resolved.append(_st)
+                    nf_reasons.extend(validate_strict_bekern_full_system(s0_txt, all_sys_resolved))
                 if bv_norm not in ("full", "bekern-full"):
                     nf_reasons.append(f"bekern_version={bv_norm or 'unset'}")
                 if lmask != 15:

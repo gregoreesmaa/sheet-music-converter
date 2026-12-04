@@ -17,10 +17,10 @@ SHORT_FRAC_DEFAULT = 0.5
 
 
 def is_barline_token(tok_str: Optional[str]) -> bool:
-    """Return True if ``tok_str`` is a barline token (``bar`` or ``bar-*`` excluding ``bar-rest``)."""
+    """Return True if ``tok_str`` is a barline token (``bar``, ``=``, or ``bar-*`` excluding ``bar-rest``)."""
     if not tok_str:
         return False
-    return tok_str == "bar" or (tok_str.startswith("bar-") and tok_str != REST_BAR)
+    return tok_str == "bar" or tok_str == "=" or (tok_str.startswith("bar-") and tok_str != REST_BAR)
 
 
 @dataclass(frozen=True)
@@ -60,6 +60,9 @@ class DecodeGuardConfig:
     sys_overrun_eos_boost: float = 4.0
     max_staves_per_measure: Optional[int] = None
     staff_overrun_penalty: float = 20.0
+    max_in_sys_measure_repeat: int = 0
+    in_sys_loop_min_measure_tokens: int = 4
+    in_sys_loop_break_boost: float = 30.0
 
     @property
     def needs_expected_sys_count(self) -> bool:
@@ -75,6 +78,7 @@ class DecodeGuardConfig:
             or self.all_rest_gate
             or (self.max_sys_overrun is not None and int(self.max_sys_overrun) >= 0)
             or (self.max_staves_per_measure is not None and int(self.max_staves_per_measure) > 0)
+            or int(self.max_in_sys_measure_repeat) > 0
         )
 
 
@@ -108,6 +112,9 @@ class DecodeGuardState:
         self.all_rest_suppressions: int = 0
         self.sys_overrun_suppressions: int = 0
         self.staff_overrun_suppressions: int = 0
+        self.in_sys_measure_loop_breaks: int = 0
+        self.sys_measures: List[Tuple[str, ...]] = []
+        self.cur_measure_toks: List[str] = []
 
     def copy(self) -> "DecodeGuardState":
         clone = DecodeGuardState(
@@ -129,6 +136,9 @@ class DecodeGuardState:
         clone.all_rest_suppressions = self.all_rest_suppressions
         clone.sys_overrun_suppressions = self.sys_overrun_suppressions
         clone.staff_overrun_suppressions = self.staff_overrun_suppressions
+        clone.in_sys_measure_loop_breaks = self.in_sys_measure_loop_breaks
+        clone.sys_measures = list(self.sys_measures)
+        clone.cur_measure_toks = list(self.cur_measure_toks)
         return clone
 
     @property
@@ -152,6 +162,8 @@ class DecodeGuardState:
         return None
 
     def should_suppress_eos(self) -> bool:
+        if self.n_tokens == 0:
+            return False
         if not self.cfg.suppress_early_eos:
             return False
         if self.expected_sys_count is None or self.expected_sys_count <= 1.0:
@@ -206,6 +218,27 @@ class DecodeGuardState:
             return False
         return self.cur_measure_staves >= cap
 
+    def should_break_in_sys_measure_loop(self) -> bool:
+        """Return True iff the last 1-bar or 2-bar cycle repeated identically >= max_in_sys_measure_repeat times."""
+        max_rep = int(self.cfg.max_in_sys_measure_repeat)
+        if max_rep <= 0 or not self.last_tok_is_barline:
+            return False
+        min_toks = max(1, int(self.cfg.in_sys_loop_min_measure_tokens))
+        n = len(self.sys_measures)
+        for k in (1, 2, 4):
+            need = k * max_rep
+            if n < need:
+                continue
+            cycle = self.sys_measures[n - k :]
+            if any(len(m) < min_toks for m in cycle):
+                continue
+            if all(
+                self.sys_measures[n - (rep + 1) * k : n - rep * k] == cycle
+                for rep in range(1, max_rep)
+            ):
+                return True
+        return False
+
     def logit_penalties(
         self,
         *,
@@ -252,6 +285,23 @@ class DecodeGuardState:
             if staff_id is not None and self.cfg.staff_overrun_penalty > 0.0:
                 penalties[int(staff_id)] = float(self.cfg.staff_overrun_penalty)
                 self.staff_overrun_suppressions += 1
+        if self.should_break_in_sys_measure_loop() and self.cfg.in_sys_loop_break_boost > 0.0:
+            boost = float(self.cfg.in_sys_loop_break_boost)
+            want_sys = (
+                sys_id is not None
+                and not self.should_suppress_sys()
+                and (
+                    self.expected_sys_count is None
+                    or self.expected_sys_count <= 0.0
+                    or self.emitted_systems < int(round(self.expected_sys_count))
+                )
+            )
+            if want_sys and sys_id is not None:
+                penalties[int(sys_id)] = penalties.get(int(sys_id), 0.0) - boost
+            else:
+                # Break out to <eos>; override any early-EOS suppression on this loop-break step
+                penalties[int(eos_id)] = -boost
+            self.in_sys_measure_loop_breaks += 1
         return penalties
 
     def update(self, tok_str: Optional[str]) -> None:
@@ -269,30 +319,40 @@ class DecodeGuardState:
                 self.header_staves = self.cur_measure_staves
                 self.header_staves_locked = True
             self.cur_measure_staves = 1
+            self.sys_measures.clear()
+            self.cur_measure_toks.clear()
             self.last_tok_is_barline = False
         elif tok_str == "<staff>":
             self.cur_measure_staves += 1
+            self.cur_measure_toks.append(tok_str)
             self.last_tok_is_barline = False
         elif is_barline_token(tok_str):
             if not self.header_staves_locked and self.cur_measure_staves > 0:
                 self.header_staves = self.cur_measure_staves
                 self.header_staves_locked = True
             self.cur_measure_staves = 1
+            if self.cur_measure_toks:
+                self.sys_measures.append(tuple(self.cur_measure_toks))
+                self.cur_measure_toks.clear()
             self.last_tok_is_barline = True
         elif tok_str in PITCH_STEPS:
             self.sys_has_note = True
             self.consecutive_rest_bars = 0
+            self.cur_measure_toks.append(tok_str)
             self.last_tok_is_barline = False
         elif tok_str == REST_BAR:
             self.consecutive_rest_bars += 1
             if not self.sys_has_note:
                 self.sys_rest_bars += 1
+            self.cur_measure_toks.append(tok_str)
             self.last_tok_is_barline = False
         elif tok_str in REST_TOKENS:
             if not self.sys_has_note:
                 self.sys_rest_bars += 1
+            self.cur_measure_toks.append(tok_str)
             self.last_tok_is_barline = False
         else:
+            self.cur_measure_toks.append(tok_str)
             self.last_tok_is_barline = False
 
 

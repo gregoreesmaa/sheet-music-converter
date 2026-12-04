@@ -3695,6 +3695,18 @@ STRATIFIED_FULLPAGE_WEIGHTS_V8_ITER20_PURE: Dict[str, float] = {
     "neg_control": 0.030,
 }
 
+# Iter 23: 6-bucket staff-stratified mix (sum == 1.000, zero dead buckets on Colab tar shards).
+# Splits synth_hw into 3+-staff ensembles (37%) vs 1-2-staff solo/piano (16%), folds all printed
+# into legacy_printed (26%) and stitched HW into real_hw_archival (4.5%), and boosts neg_control (6%).
+STRATIFIED_FULLPAGE_WEIGHTS_V9_ITER23: Dict[str, float] = {
+    "real_hw_archival": 0.045,
+    "real_hw_pseudo": 0.105,
+    "synth_hw_3plus": 0.370,
+    "synth_hw_1_2": 0.160,
+    "legacy_printed": 0.260,
+    "neg_control": 0.060,
+}
+
 _STITCHED_HW_MARKERS: Tuple[str, ...] = (
     "1s2s",
     "stitched",
@@ -3730,30 +3742,85 @@ def _is_pseudo_hw_row(img_path: Any, domain: str = "") -> bool:
     return dom in _PSEUDO_HW_MARKERS or any(tok in p_str or tok in dom for tok in _PSEUDO_HW_MARKERS)
 
 
+def _bekern_header_staff_count(beks: Any) -> int:
+    """Fast header-only staff count from ``beks[0]`` (counts ``<staff-def>`` or ``clef-*`` before first bar/sys)."""
+    if not beks:
+        return 0
+    first = beks[0] if isinstance(beks, (list, tuple)) else beks
+    head = ""
+    if isinstance(first, Path):
+        try:
+            with first.open("rb") as fh:
+                head = fh.read(1024).decode("utf-8", errors="replace")
+        except Exception:
+            return 0
+    elif isinstance(first, str):
+        s = first.strip()
+        if not s:
+            return 0
+        if os.path.isfile(s):
+            try:
+                with open(s, "rb") as fh:
+                    head = fh.read(1024).decode("utf-8", errors="replace")
+            except Exception:
+                return 0
+        else:
+            head = s[:1024]
+    else:
+        return 0
+
+    toks = head.split()
+    n_sd = 0
+    n_clef = 0
+    for tok in toks:
+        if tok == "<sys>" or tok == "<staff>" or tok.startswith("=") or tok in ("bar", "barline") or tok.startswith("bar-"):
+            break
+        if tok == "<staff-def>":
+            n_sd += 1
+        elif tok.startswith("clef-"):
+            n_clef += 1
+    return n_sd if n_sd > 0 else n_clef
+
+
 def classify_fullpage_bucket_v2(
     img_path: Any,
     domain: str = "",
     split_archival_hw: bool = False,
     support_v3_buckets: bool = False,
+    split_synth_hw_staves: bool = False,
+    fold_printed_to_legacy: bool = False,
+    fold_stitched_to_archival: bool = False,
+    beks: Any = None,
 ) -> str:
-    """Classify a full-page sample, optionally splitting archival/stitched/pseudo HW & neg_control."""
+    """Classify a full-page sample, optionally splitting archival/stitched/pseudo HW, synth_hw staff tiers & neg_control."""
+    dom = str(domain or "").strip().lower()
+    p_str = str(img_path).replace("\\", "/").lower()
     if support_v3_buckets:
         if _is_neg_control_row(img_path, domain):
             return "neg_control"
         if _is_pseudo_hw_row(img_path, domain):
             return "real_hw_pseudo"
+    if split_synth_hw_staves:
+        if dom == "synth_hw_3plus" or "synth_hw_3plus" in p_str:
+            return "synth_hw_3plus"
+        if dom == "synth_hw_1_2" or "synth_hw_1_2" in p_str:
+            return "synth_hw_1_2"
     base = classify_fullpage_bucket(img_path, domain)
     if split_archival_hw and base == "real_hw":
-        p_str = str(img_path).replace("\\", "/").lower()
-        dom = str(domain or "").strip().lower()
-        if any(tok in p_str or tok in dom for tok in _STITCHED_HW_MARKERS):
+        if not fold_stitched_to_archival and any(tok in p_str or tok in dom for tok in _STITCHED_HW_MARKERS):
             return "real_hw_stitched"
         return "real_hw_archival"
+    if split_synth_hw_staves and base == "synth_hw":
+        if "3plus" in p_str or "3plus" in dom or _bekern_header_staff_count(beks) >= 3:
+            return "synth_hw_3plus"
+        return "synth_hw_1_2"
+    if fold_printed_to_legacy and base in ("multi_renderer_printed", "rare_printed"):
+        return "legacy_printed"
     return base
 
 
 class ArchivalStratifiedFullPageSampler(StratifiedFullPageSampler):
-    """Stratified full-page sampler supporting v2 (6-bucket) and v3 (8-bucket w/ pseudo HW & neg_control)."""
+    """Stratified full-page sampler supporting v2 (6-bucket), v3 (8-bucket), and v9_iter23 (6-bucket staff-tiered)."""
 
     def __init__(
         self,
@@ -3769,6 +3836,8 @@ class ArchivalStratifiedFullPageSampler(StratifiedFullPageSampler):
         preset_norm = str(preset or "v2").strip().lower()
         if weights is not None:
             raw_weights = dict(weights)
+        elif preset_norm == "v9_iter23":
+            raw_weights = dict(STRATIFIED_FULLPAGE_WEIGHTS_V9_ITER23)
         elif preset_norm == "v8_iter20_pure":
             raw_weights = dict(STRATIFIED_FULLPAGE_WEIGHTS_V8_ITER20_PURE)
         elif preset_norm == "v7_hw85_full":
@@ -3786,17 +3855,37 @@ class ArchivalStratifiedFullPageSampler(StratifiedFullPageSampler):
         else:
             raw_weights = dict(STRATIFIED_FULLPAGE_WEIGHTS_V2)
         support_v3 = (
-            preset_norm in ("v3", "v4_hw70", "v5_iter16_24k", "v5_iter16b_24k", "v6_hw85", "v7_hw85_full", "v8_iter20_pure")
+            preset_norm in (
+                "v3", "v4_hw70", "v5_iter16_24k", "v5_iter16b_24k",
+                "v6_hw85", "v7_hw85_full", "v8_iter20_pure", "v9_iter23",
+            )
             or "real_hw_pseudo" in raw_weights
             or "neg_control" in raw_weights
         )
+        split_synth_staves = (
+            preset_norm == "v9_iter23"
+            or "synth_hw_3plus" in raw_weights
+            or "synth_hw_1_2" in raw_weights
+        )
+        fold_printed = split_synth_staves and (
+            "multi_renderer_printed" not in raw_weights and "rare_printed" not in raw_weights
+        )
+        fold_stitched = split_synth_staves and ("real_hw_stitched" not in raw_weights)
         self.preset = preset_norm
         self.raw_weights: Dict[str, float] = dict(raw_weights)
         self.buckets: Dict[str, List[int]] = {k: [] for k in raw_weights}
         for idx, entry in enumerate(pairs):
             dom = str(entry[2]) if len(entry) > 2 else ""
+            beks = entry[1] if len(entry) > 1 else None
             bname = classify_fullpage_bucket_v2(
-                entry[0], dom, split_archival_hw=True, support_v3_buckets=support_v3
+                entry[0],
+                dom,
+                split_archival_hw=True,
+                support_v3_buckets=support_v3,
+                split_synth_hw_staves=split_synth_staves,
+                fold_printed_to_legacy=fold_printed,
+                fold_stitched_to_archival=fold_stitched,
+                beks=beks,
             )
             self.buckets.setdefault(bname, []).append(idx)
         active = {
@@ -3973,16 +4062,135 @@ def _check_startup_eval_leakage(fp_pairs: Sequence[Tuple[Any, ...]]) -> None:
     )
 
 
+def _is_bekern_barline_or_sys(tok: str) -> bool:
+    return (
+        tok == "<sys>"
+        or tok.startswith("=")
+        or tok in ("bar", "barline")
+        or tok.startswith("bar-")
+    )
+
+
+def validate_bekern_full_tokens(toks: Sequence[str]) -> Optional[str]:
+    """Strictly validate a bekern-full notation token sequence.
+
+    Returns ``None`` if valid (including empty sequences for ``neg_control``), or a short
+    machine-readable violation reason string:
+      - ``missing_schema_full_prefix``: ``toks[0] != "<schema:full>"``
+      - ``secondary_schema_token``: any secondary ``<schema:*>`` token anywhere after index 0
+      - ``missing_staff_def_in_header``: ``<staff-def>`` absent before first ``<sys>`` or barline
+      - ``multi_clef_missing_staff_delimiter``: header has >= 2 ``clef-*`` tokens but body has zero ``<staff>``
+    """
+    if not toks:
+        return None
+    if toks[0] != "<schema:full>":
+        return "missing_schema_full_prefix"
+    for t in toks[1:]:
+        if t.startswith("<schema:"):
+            return "secondary_schema_token"
+    header_end = len(toks)
+    for i, t in enumerate(toks):
+        if _is_bekern_barline_or_sys(t):
+            header_end = i
+            break
+    header_toks = toks[:header_end]
+    if "<staff-def>" not in header_toks:
+        return "missing_staff_def_in_header"
+    n_header_clefs = sum(1 for t in header_toks if t.startswith("clef-"))
+    if n_header_clefs >= 2 and "<staff>" not in toks[1:]:
+        return "multi_clef_missing_staff_delimiter"
+    return None
+
+
+def _read_bekern_entries_tokens(beks: Any) -> List[str]:
+    """Read one or more bekern file paths / inline strings into a single token list (joining systems with ``<sys>``)."""
+    if not beks:
+        return []
+    items = beks if isinstance(beks, (list, tuple)) else [beks]
+    all_toks: List[str] = []
+    for idx, entry in enumerate(items):
+        if isinstance(entry, Path):
+            text = entry.read_text(encoding="utf-8", errors="replace")
+        elif isinstance(entry, str):
+            s = entry.strip()
+            if os.path.isfile(s):
+                text = Path(s).read_text(encoding="utf-8", errors="replace")
+            else:
+                text = s
+        else:
+            continue
+        sys_toks = text.split()
+        if not sys_toks:
+            continue
+        if idx > 0 and all_toks:
+            # Per-system files may each start with <schema:full>; strip only the repeated file-level prefix on sys >= 1
+            if sys_toks[0] == "<schema:full>":
+                sys_toks = sys_toks[1:]
+            all_toks.append("<sys>")
+        all_toks.extend(sys_toks)
+    return all_toks
+
+
+def validate_bekern_full_gt_rows(
+    fp_pairs: Sequence[Tuple[Any, ...]],
+    *,
+    context: str = "--require-bekern-full-gt",
+    max_examples: int = 5,
+) -> None:
+    """Fail-fast validator enforcing genuine ``bekern-full`` GT across all non-empty notation rows.
+
+    Allows empty / ``neg_control`` rows with empty GT. Raises ``ValueError`` with a clear summary
+    of offending counts per violation reason and example paths if any row fails.
+    """
+    counts_by_reason: Dict[str, int] = {}
+    examples_by_reason: Dict[str, List[str]] = {}
+    total_bad = 0
+
+    for entry in fp_pairs:
+        img_p = entry[0]
+        beks = entry[1] if len(entry) > 1 else []
+        dom = str(entry[2]).strip().lower() if len(entry) > 2 else ""
+        bek_ver = str(entry[3]).strip().lower() if len(entry) > 3 else ""
+        if (not beks) and _is_neg_control_row(img_p, dom):
+            continue
+        toks = _read_bekern_entries_tokens(beks)
+        if not toks:
+            continue
+        if bek_ver and bek_ver not in ("full", "bekern-full"):
+            reason: Optional[str] = f"invalid_bekern_version:{bek_ver}"
+        else:
+            reason = validate_bekern_full_tokens(toks)
+        if reason is not None:
+            total_bad += 1
+            counts_by_reason[reason] = counts_by_reason.get(reason, 0) + 1
+            ex_list = examples_by_reason.setdefault(reason, [])
+            if len(ex_list) < max_examples:
+                ex_list.append(str(img_p))
+
+    if total_bad > 0:
+        detail_parts = [
+            f"{r}={c} (examples: {', '.join(examples_by_reason[r])})"
+            for r, c in sorted(counts_by_reason.items())
+        ]
+        raise ValueError(
+            f"[v2-data] {context} FAILED: {total_bad} offending non-bekern-full row(s) detected: "
+            + "; ".join(detail_parts)
+        )
+
+
 def load_fullpage_manifest_rows(
     manifest_path: Path,
     *,
     require_bekern_full_gt: bool = False,
+    fail_fast: bool = False,
 ) -> List[Tuple[Any, ...]]:
     """Load full-page manifest JSONL rows, resolving relative paths against ``manifest_path.parent``.
 
-    When ``require_bekern_full_gt=True``, strictly drops any non-``neg_control`` row whose
-    ``bekerns[0]`` does not begin with ``<schema:full>`` or ``bekern_version != 'full'``,
-    logging exact dropped counts by source.
+    When ``require_bekern_full_gt=True`` and ``fail_fast=True``, strictly validates every
+    non-empty notation row (``<schema:full>`` prefix, zero secondary ``<schema:*>`` tokens,
+    ``<staff-def>`` in header, and ``<staff>`` in body when header has >= 2 ``clef-*`` tokens)
+    and raises ``ValueError`` with offending counts and example paths if any row fails.
+    When ``fail_fast=False`` (legacy drop mode), drops pre-bekern-full rows and logs by source.
     """
     mp = Path(manifest_path)
     if not mp.is_file():
@@ -4009,7 +4217,7 @@ def load_fullpage_manifest_rows(
         has_valid_beks = bool(beks) and all(b.is_file() for b in beks)
         is_neg = (not beks) and _is_neg_control_row(img_p, domain)
         if img_p.is_file() and (has_valid_beks or is_neg):
-            if require_bekern_full_gt and not is_neg:
+            if require_bekern_full_gt and (not fail_fast) and (not is_neg):
                 is_full_ver = bekern_version in ("full", "bekern-full")
                 has_s0_full = bool(beks) and _bekern_entry_starts_with_schema_full(beks[0])
                 if not (is_full_ver and has_s0_full):
@@ -4020,6 +4228,8 @@ def load_fullpage_manifest_rows(
                 rows.append((img_p, beks, domain, bekern_version, int(rec["layer_mask"])))
             else:
                 rows.append((img_p, beks, domain, bekern_version))
+    if require_bekern_full_gt and fail_fast:
+        validate_bekern_full_gt_rows(rows, context=f"--require-bekern-full-gt ({mp.name})")
     if dropped_by_source:
         print(
             f"[WARN] [v2-data] --require-bekern-full-gt dropped {sum(dropped_by_source.values())} "
@@ -4073,15 +4283,14 @@ def _build_datasets_and_iters(
         if args.fullpage_dirs:
             dir_pairs = discover_fullpage_pairs(args.fullpage_dirs)
             if require_bekern_full_gt and dir_pairs:
-                dir_pairs, _, _ = filter_require_bekern_full_pairs(
-                    dir_pairs, log_prefix="[v2-data:fullpage_dirs]"
-                )
+                validate_bekern_full_gt_rows(dir_pairs, context="--require-bekern-full-gt (fullpage_dirs)")
             fp_pairs.extend(dir_pairs)
         if args.fullpage_manifest:
             fp_pairs.extend(
                 load_fullpage_manifest_rows(
                     Path(args.fullpage_manifest),
                     require_bekern_full_gt=require_bekern_full_gt,
+                    fail_fast=require_bekern_full_gt,
                 )
             )
         max_sys_cap = int(getattr(args, "max_systems_per_page", 16))
@@ -4316,7 +4525,7 @@ def _build_datasets_and_iters(
             if strat_preset is None:
                 strat_preset = "v2" if bool(getattr(args, "split_archival_hw", False)) else "v1"
             strat_preset = str(strat_preset).strip().lower()
-            if strat_preset in ("v2", "v3", "v4_hw70", "v5_iter16_24k", "v5_iter16b_24k", "v6_hw85", "v7_hw85_full", "v8_iter20_pure"):
+            if strat_preset in ("v2", "v3", "v4_hw70", "v5_iter16_24k", "v5_iter16b_24k", "v6_hw85", "v7_hw85_full", "v8_iter20_pure", "v9_iter23"):
                 fp_strat_sampler: Optional[StratifiedFullPageSampler] = ArchivalStratifiedFullPageSampler(
                     fp_tr, preset=strat_preset, max_image_repeats=max_image_repeats
                 )
@@ -6381,9 +6590,9 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--stratified-fullpage", action="store_true", default=True)
     p.add_argument(
         "--stratified-preset",
-        choices=["v1", "v2", "v3", "v4_hw70", "v5_iter16_24k", "v5_iter16b_24k", "v6_hw85", "v7_hw85_full", "v8_iter20_pure"],
+        choices=["v1", "v2", "v3", "v4_hw70", "v5_iter16_24k", "v5_iter16b_24k", "v6_hw85", "v7_hw85_full", "v8_iter20_pure", "v9_iter23"],
         default=None,
-        help="Stratified full-page weight preset: v1 (5-bucket), v2 (6-bucket archival), v3 (8-bucket w/ real_hw_pseudo & neg_control), v4_hw70 (30/70 HW-heavy promoted in i15-09), v5_iter16_24k (60/39.5/0.5 HW/Printed/Neg), v5_iter16b_24k (65/34.5/0.5 HW/Printed/Neg for Iter 16b), v6_hw85 (85/14.5/0.5 HW-dominant for Iter 18), v7_hw85_full (83.5/14.5/2.0 HW/Printed/Neg w/ 6% real_hw_pseudo & 2% neg_control for Iter 19 bekern-full, legacy_printed folded into multi_renderer_printed)",
+        help="Stratified full-page weight preset: v1 (5-bucket), v2 (6-bucket archival), v3 (8-bucket w/ real_hw_pseudo & neg_control), v4_hw70 (30/70 HW-heavy promoted in i15-09), v5_iter16_24k (60/39.5/0.5 HW/Printed/Neg), v5_iter16b_24k (65/34.5/0.5 HW/Printed/Neg for Iter 16b), v6_hw85 (85/14.5/0.5 HW-dominant for Iter 18), v7_hw85_full (83.5/14.5/2.0 HW/Printed/Neg w/ 6% real_hw_pseudo & 2% neg_control for Iter 19 bekern-full), v8_iter20_pure (100% pure bekern-full tar shards), v9_iter23 (6-bucket staff-tiered Iter 23 mix: 4.5% archival, 10.5% pseudo, 37% synth_hw_3plus, 16% synth_hw_1_2, 26% legacy_printed, 6% neg_control)",
     )
     p.add_argument(
         "--split-archival-hw",
