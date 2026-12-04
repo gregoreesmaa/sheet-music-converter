@@ -1120,11 +1120,16 @@ class UniOMRv2DecoderDynamicONNX(nn.Module):
                     q = q * sa_ht.to(q.dtype)
                 prod_k: torch.Tensor = bank_past_k[bi][:, :, :pos0, :]
                 prod_v: torch.Tensor = bank_past_v[bi][:, :, :pos0, :]
-                if bank_cons_k[bi] is not None and bank_cons_v[bi] is not None:
-                    prod_k = torch.where(keep_prod, prod_k, bank_cons_k[bi][:, :, :pos0, :])
-                    prod_v = torch.where(keep_prod, prod_v, bank_cons_v[bi][:, :, :pos0, :])
                 k_cat = torch.cat([prod_k, k], dim=2)
                 v_cat = torch.cat([prod_v, v], dim=2)
+                if bank_cons_k[bi] is not None and bank_cons_v[bi] is not None:
+                    # Run Where AFTER cat with non-empty `k`/`v` (t_len >= 1) so
+                    # step 0 (pos0 == 0) never dispatches a 0-element Where shader
+                    # on WebGPU (NormalizeDispatchGroupSize (0, 1, 1)).
+                    k_cat_cons = torch.cat([bank_cons_k[bi][:, :, :pos0, :], k], dim=2)
+                    v_cat_cons = torch.cat([bank_cons_v[bi][:, :, :pos0, :], v], dim=2)
+                    k_cat = torch.where(keep_prod, k_cat, k_cat_cons)
+                    v_cat = torch.where(keep_prod, v_cat, v_cat_cons)
                 bank_cur_k[bi] = k_cat
                 bank_cur_v[bi] = v_cat
                 if idx == 0:
