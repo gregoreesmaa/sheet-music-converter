@@ -423,6 +423,10 @@ def check_and_nfc_bekerns(
         orig_txt = p.read_text(encoding="utf-8")
         txt = orig_txt
 
+        # Strip any legacy `<schema:v1>` / `<schema:v2>` / `<schema:v2a>` tokens from all systems
+        # before enforcing `<schema:full>` on s00 only (prevents `<schema:full> <schema:v2a>` double-schema!).
+        txt = re.sub(r"<schema:(?:v1|v2|v2a)>\s*", "", txt)
+
         if idx == 0:
             if not txt.lstrip().startswith("<schema:full>"):
                 if prepend_s00_schema_full and txt.strip():

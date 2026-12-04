@@ -59,6 +59,22 @@ def test_rejects_pre_bekern_full_and_quarantine(tmp_path: pathlib.Path) -> None:
     r_leak = {"image": str(img), "bekerns": [str(bk_ok), str(bk_mid_leak)], "domain": "printed", "layer_mask": 15, "bekern_version": "full"}
     assert b20.canonicalize_row(r_leak, "t", bl, tmp_path / "nfc", tmp_path / "cl", stats) is None
 
+    # Regression test: verified bekern-full pseudo-label with stray <schema:v2a> must NOT produce double-schema
+    bk_v2a = _make_bekern(tmp_path / "s00_v2a.txt", "<schema:v2a> clef-G-2 4c\n")
+    r_pseudo = {
+        "image": str(img),
+        "bekerns": [str(bk_v2a)],
+        "domain": "real_hw_pseudo",
+        "layer_mask": 15,
+        "bekern_version": "full",
+    }
+    c_pseudo = b20.canonicalize_row(r_pseudo, "wave6", bl, tmp_path / "nfc", tmp_path / "cl", stats)
+    assert c_pseudo is not None
+    out_s0 = pathlib.Path(c_pseudo["bekerns"][0]).read_text(encoding="utf-8")
+    assert out_s0.startswith("<schema:full> ")
+    assert "<schema:v2a>" not in out_s0
+    assert "<schema:v1>" not in out_s0
+
     # Quarantined licenses / sources rejected
     for bad_row in (
         {"image": str(img), "bekerns": [str(bk_ok)], "domain": "printed", "layer_mask": 15, "bekern_version": "full", "source_id": "DoReMi_v1"},
