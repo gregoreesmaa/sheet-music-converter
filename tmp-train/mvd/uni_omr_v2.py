@@ -541,6 +541,18 @@ class UniOMRv2Config:
     # Iter 17 EXP-ARCH-02: opt-in anisotropic 1x2 patch merger (/8 vertical x /16 horizontal)
     aniso_patch_merger: bool = False
 
+    # Wave-A EXP-A01: opt-in zero-init ColumnarStaffRectifier (+0.08M, default False)
+    enable_staff_rectifier: bool = False
+    rectifier_hidden: int = 64
+    rectifier_max_disp: float = 0.06
+    rectifier_smooth_weight: float = 0.05
+
+    # Wave-A EXP-A12: opt-in Vertical-Profile StructureVerifyHead + zero-init EosProgressGate (+0.55M, default False)
+    enable_vprofile_struct_head: bool = False
+    vprofile_struct_loss_weight: float = 0.20
+    vprofile_hidden: int = 128
+    eos_gate_hidden: int = 256
+
     # Model iteration number: bump on EVERY model change. Stamped into every
     # checkpoint; --resume refuses cross-iteration continuation (warm-start
     # across iterations via --init-from instead). Legacy presets leave 0.
@@ -973,6 +985,185 @@ class _P2LateralFuse(nn.Module):
         return out
 
 
+class ColumnarStaffRectifier(nn.Module):
+    """EXP-A01: Zero-init smooth columnar `/8` staff-curvature unwarping module (+0.08M params).
+
+    Downsamples `/8` features `4x` -> 2-layer DW-separable conv (`c3 -> hidden -> 1`) ->
+    bilinear upsample back to `/8` -> `dy = max_disp * tanh(...)` with zero-init final `1x1` conv
+    so `dy == 0` at step 0 (bit-exact warm-start identity).
+    """
+
+    def __init__(
+        self,
+        in_ch: int,
+        hidden_ch: int = 64,
+        max_disp: float = 0.06,
+    ) -> None:
+        super().__init__()
+        self.max_disp = float(max_disp)
+        self.dw1 = nn.Conv2d(in_ch, in_ch, kernel_size=3, padding=1, groups=in_ch, bias=False)
+        self.pw1 = nn.Conv2d(in_ch, hidden_ch, kernel_size=1, bias=False)
+        self.gn1 = GroupNorm(_group_count(hidden_ch, 8), hidden_ch)
+        self.dw2 = nn.Conv2d(hidden_ch, hidden_ch, kernel_size=3, padding=1, groups=hidden_ch, bias=False)
+        self.pw2 = nn.Conv2d(hidden_ch, hidden_ch, kernel_size=1, bias=False)
+        self.gn2 = GroupNorm(_group_count(hidden_ch, 8), hidden_ch)
+        self.out_conv = nn.Conv2d(hidden_ch, 1, kernel_size=1, bias=True)
+        # Exact step-0 identity warm-start guarantee: dy === 0
+        nn.init.zeros_(self.out_conv.weight)
+        nn.init.zeros_(self.out_conv.bias)
+
+    @staticmethod
+    def _build_base_grid(h: int, w: int, device: torch.device, dtype: torch.dtype) -> torch.Tensor:
+        ys = torch.linspace(-1.0 + 1.0 / max(1, h), 1.0 - 1.0 / max(1, h), h, device=device, dtype=dtype)
+        xs = torch.linspace(-1.0 + 1.0 / max(1, w), 1.0 - 1.0 / max(1, w), w, device=device, dtype=dtype)
+        gy, gx = torch.meshgrid(ys, xs, indexing="ij")
+        return torch.stack((gx, gy), dim=-1)  # (H, W, 2)
+
+    def _warp_y(self, feat: torch.Tensor, dy: torch.Tensor) -> torch.Tensor:
+        b, _, h, w = feat.shape
+        dy_hw = dy if (dy.shape[2] == h and dy.shape[3] == w) else F.interpolate(
+            dy, size=(h, w), mode="bilinear", align_corners=False
+        )
+        grid_dtype = feat.dtype if feat.dtype in (torch.float32, torch.float16, torch.bfloat16) else torch.float32
+        base_grid = self._build_base_grid(h, w, feat.device, grid_dtype).unsqueeze(0).expand(b, -1, -1, -1)
+        delta = torch.zeros_like(base_grid)
+        delta[..., 1] = dy_hw.squeeze(1).to(grid_dtype)
+        warped = F.grid_sample(
+            feat, base_grid + delta, mode="bilinear", padding_mode="border", align_corners=False
+        )
+        ident = F.grid_sample(
+            feat, base_grid, mode="bilinear", padding_mode="border", align_corners=False
+        )
+        # Residual identity ensures bit-exact 0.0 diff when dy === 0 at step 0 while keeping exact ∂warped/∂dy
+        return feat + (warped - ident)
+
+    @staticmethod
+    def smoothness_loss(dy: torch.Tensor) -> torch.Tensor:
+        """Anisotropic geometric smoothness: ||d2(dy)/dx2||_1 + ||d(dy)/dy||_1."""
+        loss = dy.new_zeros(())
+        if dy.shape[3] >= 3:
+            d2x = dy[:, :, :, 2:] - 2.0 * dy[:, :, :, 1:-1] + dy[:, :, :, :-2]
+            loss = loss + d2x.abs().mean()
+        if dy.shape[2] >= 2:
+            d1y = dy[:, :, 1:, :] - dy[:, :, :-1, :]
+            loss = loss + d1y.abs().mean()
+        return loss
+
+    def forward(
+        self,
+        p3: torch.Tensor,
+        p2_unshuffled: torch.Tensor,
+    ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        h3, w3 = int(p3.shape[2]), int(p3.shape[3])
+        coarse = F.avg_pool2d(p3, kernel_size=4, stride=4, ceil_mode=True) if (h3 >= 4 and w3 >= 4) else p3
+        x = F.silu(self.gn1(self.pw1(self.dw1(coarse))), inplace=True)
+        x = F.silu(self.gn2(self.pw2(self.dw2(x))), inplace=True)
+        dy_coarse = self.out_conv(x)
+        dy_up = F.interpolate(dy_coarse, size=(h3, w3), mode="bilinear", align_corners=False)
+        dy = self.max_disp * torch.tanh(dy_up)
+        p3_w = self._warp_y(p3, dy)
+        p2u_w = self._warp_y(p2_unshuffled, dy)
+        return p3_w, p2u_w, dy
+
+
+class StructureVerifyHead(nn.Module):
+    """EXP-A12: Vertical-Profile 1D-Conv head (+0.35M) predicting (sys_count, staves_per_sys).
+
+    Horizontally pools `p3 (/8, c3)` (mean + max) and `StaffSegHead` logits (mean + max + std)
+    along `W/8`, then runs 3 dilated 1D-Conv residual blocks (`k=7, dilation=1,2,4`) across `H/8`.
+    """
+
+    def __init__(self, p3_ch: int = 240, hidden_ch: int = 128) -> None:
+        super().__init__()
+        in_ch = 2 * int(p3_ch) + 3
+        self.in_proj = nn.Sequential(
+            nn.Conv1d(in_ch, hidden_ch, kernel_size=1, bias=False),
+            GroupNorm(_group_count(hidden_ch, 8), hidden_ch),
+            nn.SiLU(inplace=True),
+        )
+        blocks: List[nn.Module] = []
+        for dil in (1, 2, 4):
+            blocks.append(
+                nn.Sequential(
+                    nn.Conv1d(hidden_ch, hidden_ch, kernel_size=7, padding=3 * dil, dilation=dil, bias=False),
+                    GroupNorm(_group_count(hidden_ch, 8), hidden_ch),
+                    nn.SiLU(inplace=True),
+                )
+            )
+        self.blocks = nn.ModuleList(blocks)
+        self.sys_head = nn.Linear(2 * hidden_ch, 1)
+        self.staves_head = nn.Linear(2 * hidden_ch, 1)
+
+    def forward(
+        self,
+        p3: torch.Tensor,
+        staff_seg_logits: Optional[torch.Tensor] = None,
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        b, _, h3, w3 = p3.shape
+        p3_mean = p3.mean(dim=-1)
+        p3_max = p3.amax(dim=-1)
+        if staff_seg_logits is not None:
+            seg = staff_seg_logits
+            if seg.shape[2] != h3 or seg.shape[3] != w3:
+                seg = F.interpolate(seg, size=(h3, w3), mode="bilinear", align_corners=False)
+            seg = seg.to(dtype=p3.dtype)
+            seg_mean = seg.mean(dim=-1)
+            seg_max = seg.amax(dim=-1)
+            seg_std = seg.std(dim=-1, unbiased=False)
+        else:
+            zeros = p3.new_zeros((b, 1, h3))
+            seg_mean = seg_max = seg_std = zeros
+        prof = torch.cat((p3_mean, p3_max, seg_mean, seg_max, seg_std), dim=1)  # (B, 2*c3+3, H/8)
+        x = self.in_proj(prof)
+        for blk in self.blocks:
+            x = x + blk(x)
+        pooled = torch.cat((x.mean(dim=-1), x.amax(dim=-1)), dim=1)  # (B, 2*hidden_ch)
+        sys_hat = F.softplus(self.sys_head(pooled)).squeeze(-1)
+        staves_hat = F.softplus(self.staves_head(pooled)).squeeze(-1)
+        return sys_hat, staves_hat
+
+
+class EosProgressGate(nn.Module):
+    """EXP-A12: Zero-init closed-loop progress gate (+0.20M) feeding `(sys_emitted - sys_hat)` into `<eos>` logit."""
+
+    def __init__(self, d_model: int, hidden_dim: int = 256) -> None:
+        super().__init__()
+        self.fc1 = nn.Linear(int(d_model) + 3, int(hidden_dim))
+        self.fc2 = nn.Linear(int(hidden_dim), 1)
+        # Exact step-0 identity guarantee: delta_eos === 0.0
+        nn.init.zeros_(self.fc2.weight)
+        nn.init.zeros_(self.fc2.bias)
+
+    def forward(
+        self,
+        h: torch.Tensor,
+        tgt_ids: torch.Tensor,
+        sys_hat: torch.Tensor,
+        staves_hat: torch.Tensor,
+        *,
+        sys_id: int,
+        staff_id: Optional[int] = None,
+        sys_emitted_offset: Optional[torch.Tensor] = None,
+    ) -> torch.Tensor:
+        """Return scalar bias `delta_eos` of shape `(B, T)` to add onto `logits[..., eos_id]`."""
+        b, t, _ = h.shape
+        sys_emitted = (tgt_ids == int(sys_id)).cumsum(dim=1).to(dtype=h.dtype)
+        if sys_emitted_offset is not None:
+            sys_emitted = sys_emitted + sys_emitted_offset.to(device=h.device, dtype=h.dtype).view(b, 1)
+        if staff_id is not None:
+            staves_emitted = (tgt_ids == int(staff_id)).cumsum(dim=1).to(dtype=h.dtype)
+        else:
+            staves_emitted = torch.zeros((b, t), device=h.device, dtype=h.dtype)
+        sh = sys_hat.to(device=h.device, dtype=h.dtype).view(b, 1)
+        sth = staves_hat.to(device=h.device, dtype=h.dtype).view(b, 1)
+        f0 = (sys_emitted - sh).clamp(-10.0, 10.0)
+        f1 = (sys_emitted / (sh + 1e-4)).clamp(0.0, 10.0)
+        f2 = (staves_emitted - sth).clamp(-10.0, 10.0)
+        prog = torch.stack((f0, f1, f2), dim=-1)  # (B, T, 3)
+        inp = torch.cat((h, prog), dim=-1)
+        return self.fc2(F.silu(self.fc1(inp))).squeeze(-1)
+
+
 class AnisotropicMusicBackbone(nn.Module):
     """Anisotropic music feature extractor outputting ``/8`` features + high-res ``P2/P3``.
 
@@ -992,6 +1183,9 @@ class AnisotropicMusicBackbone(nn.Module):
         blocks: Tuple[int, int, int, int] = (1, 2, 3, 3),
         expand_ratio: float = 2.0,
         mixstyle_prob: float = 0.0,
+        enable_staff_rectifier: bool = False,
+        rectifier_hidden: int = 64,
+        rectifier_max_disp: float = 0.06,
     ) -> None:
         super().__init__()
         c1, c2, c3, c4 = channels
@@ -1007,6 +1201,12 @@ class AnisotropicMusicBackbone(nn.Module):
         self.p2_unshuffle = nn.PixelUnshuffle(2)
         self.p2_to_p3 = _P2LateralFuse(c2, c3)
         self.p2_to_p4 = _P2LateralFuse(c2, c4)
+        self.staff_rectifier: Optional[ColumnarStaffRectifier] = (
+            ColumnarStaffRectifier(c3, hidden_ch=rectifier_hidden, max_disp=rectifier_max_disp)
+            if enable_staff_rectifier
+            else None
+        )
+        self._last_rect_dy: Optional[torch.Tensor] = None
 
         self.mixstyle = MixStyle2d(p=mixstyle_prob, alpha=0.1)
         self.proj = nn.Conv2d(c4, d_model, kernel_size=1, bias=False)
@@ -1025,6 +1225,11 @@ class AnisotropicMusicBackbone(nn.Module):
         p2_padded = F.pad(p2, (0, pad_w, 0, pad_h), mode="replicate") if (pad_h or pad_w) else p2
         p2_unshuffled = self.p2_unshuffle(p2_padded)
         p3 = self.stage3(p2)                 # /8
+        if self.staff_rectifier is not None:
+            p3, p2_unshuffled, rect_dy = self.staff_rectifier(p3, p2_unshuffled)
+            self._last_rect_dy = rect_dy
+        else:
+            self._last_rect_dy = None
         p3 = p3 + self.p2_to_p3(p2_unshuffled, (p3.shape[2], p3.shape[3]))
         p4 = self.stage4(p3)                 # /8
         p4 = p4 + self.p2_to_p4(p2_unshuffled, (p4.shape[2], p4.shape[3]))
@@ -3954,6 +4159,9 @@ class UniOMRv2Net(nn.Module):
             blocks=c.backbone_blocks,
             expand_ratio=c.backbone_expand,
             mixstyle_prob=c.mixstyle_prob,
+            enable_staff_rectifier=bool(c.enable_staff_rectifier),
+            rectifier_hidden=int(c.rectifier_hidden),
+            rectifier_max_disp=float(c.rectifier_max_disp),
         )
 
         # 2. DeepSeek-OCR / Qwen2.5-VL Hybrid Encoder (Axial -> 2x2 Merger + Router -> Global 2D-RoPE)
@@ -3978,6 +4186,17 @@ class UniOMRv2Net(nn.Module):
         )
         self.stroke_hog_head: Optional[StrokeHogHead] = (
             StrokeHogHead(self.backbone.p2_ch, n_bins=8) if c.use_stroke_hog_head else None
+        )
+        # Wave-A EXP-A12: opt-in Vertical-Profile StructureVerifyHead + zero-init EosProgressGate
+        self.vprofile_struct_head: Optional[StructureVerifyHead] = (
+            StructureVerifyHead(self.backbone.p3_ch, hidden_ch=int(c.vprofile_hidden))
+            if c.enable_vprofile_struct_head
+            else None
+        )
+        self.eos_progress_gate: Optional[EosProgressGate] = (
+            EosProgressGate(c.d_model, hidden_dim=int(c.eos_gate_hidden))
+            if c.enable_vprofile_struct_head
+            else None
         )
 
         # 4. GQA Causal Decoder (Llama 4 iRoPE / YOCO-3Bank + CLA-2:1 + ResFormer + Diff/CoordKey/ModeGate)
@@ -4133,8 +4352,9 @@ class UniOMRv2Net(nn.Module):
     ) -> Tuple[Tuple[torch.Tensor, torch.Tensor, torch.Tensor], Dict[str, Optional[torch.Tensor]], Dict[str, Any]]:
         """Encode arbitrary-resolution ``(B, 3, H, W)`` images into DeepStack ``mem_levels``."""
         want_aux = self.training if return_aux is None else bool(return_aux)
-        need_pyramid = want_aux and (
-            (self.staff_seg_head is not None) or (self.stroke_hog_head is not None)
+        need_vprofile = self.vprofile_struct_head is not None
+        need_pyramid = need_vprofile or (
+            want_aux and ((self.staff_seg_head is not None) or (self.stroke_hog_head is not None))
         )
 
         if need_pyramid:
@@ -4163,12 +4383,24 @@ class UniOMRv2Net(nn.Module):
             "sys_count_pred": None,
             "staff_seg_logits": None,
             "stroke_hog_pred": None,
+            "rect_dy": self.backbone._last_rect_dy,
+            "vprofile_sys_pred": None,
+            "vprofile_staves_pred": None,
         }
+        seg_logits_for_vp: Optional[torch.Tensor] = None
+        if (want_aux or need_vprofile) and self.staff_seg_head is not None and p2 is not None and p3 is not None:
+            seg_logits_for_vp = self.staff_seg_head(p2, p3)
+            if want_aux:
+                aux_enc["staff_seg_logits"] = seg_logits_for_vp
+        if need_vprofile and p3 is not None:
+            vp_sys, vp_staves = self.vprofile_struct_head(p3, seg_logits_for_vp)
+            aux_enc["vprofile_sys_pred"] = vp_sys
+            aux_enc["vprofile_staves_pred"] = vp_staves
+            router_info["vprofile_sys_pred"] = vp_sys
+            router_info["vprofile_staves_pred"] = vp_staves
         if want_aux:
             if self.sys_count_head is not None:
                 aux_enc["sys_count_pred"] = self.sys_count_head(mem_final)
-            if self.staff_seg_head is not None and p2 is not None and p3 is not None:
-                aux_enc["staff_seg_logits"] = self.staff_seg_head(p2, p3)
             if self.stroke_hog_head is not None and p2 is not None:
                 aux_enc["stroke_hog_pred"] = self.stroke_hog_head(p2)
 
@@ -4654,6 +4886,33 @@ class UniOMRv2Net(nn.Module):
                 sys_y_pred = self.sys_y_head(h)
             if self.lm_head_text is not None and not self.cfg.bekern_full:
                 text_logits = self.lm_head_text(h)
+
+        if (
+            self.eos_progress_gate is not None
+            and not use_text_emb
+            and out_extra is not None
+            and out_extra.get("vprofile_struct") is not None
+        ):
+            vp_sys_hat, vp_staves_hat = out_extra["vprofile_struct"]
+            eos_id = self.cfg.resolved_eos_id()
+            sys_id = self.cfg.resolved_sys_id()
+            staff_tok_id = (
+                bekern_full.FULL_TOKEN_TO_ID.get("<staff>")
+                if self.cfg.bekern_full
+                else data.TOKEN_TO_ID.get("<staff>")
+            )
+            delta_eos = self.eos_progress_gate(
+                h,
+                tgt_ids,
+                vp_sys_hat,
+                vp_staves_hat,
+                sys_id=sys_id,
+                staff_id=staff_tok_id,
+                sys_emitted_offset=out_extra.get("sys_emitted_offset"),
+            )
+            eos_col = logits.new_zeros((1, 1, logits.shape[-1]))
+            eos_col[0, 0, eos_id] = 1.0
+            logits = logits + delta_eos.unsqueeze(-1).to(logits.dtype) * eos_col
 
         return logits, mtp_logits, sys_y_pred, text_logits, new_past_kvs_out
 
@@ -5176,6 +5435,8 @@ class UniOMRv2Net(nn.Module):
         )
         eff_coord_feat = coord_feat if coord_feat is not None else router_info.get("coord_feat")
         extra: Dict[str, Any] = {}
+        if aux_enc.get("vprofile_sys_pred") is not None and aux_enc.get("vprofile_staves_pred") is not None:
+            extra["vprofile_struct"] = (aux_enc["vprofile_sys_pred"], aux_enc["vprofile_staves_pred"])
         logits, mtp_logits, sys_y_pred, text_logits, _ = self._decode_tokens_impl(
             tgt_ids,
             mem,
@@ -5194,6 +5455,11 @@ class UniOMRv2Net(nn.Module):
             "stroke_hog_pred": aux_enc["stroke_hog_pred"],
             "router_info": router_info,
         }
+        if aux_enc.get("rect_dy") is not None:
+            out["rect_dy"] = aux_enc["rect_dy"]
+        if aux_enc.get("vprofile_sys_pred") is not None:
+            out["vprofile_sys_pred"] = aux_enc["vprofile_sys_pred"]
+            out["vprofile_staves_pred"] = aux_enc["vprofile_staves_pred"]
         if "mtp_logits_stacked" in extra:
             out["mtp_logits_stacked"] = extra["mtp_logits_stacked"]
         if text_logits is not None:
@@ -5715,6 +5981,44 @@ class UniOMRv2Net(nn.Module):
         else:
             bd3_repair_loss = logits.new_zeros(())
 
+        # Wave-A EXP-A01: smooth columnar staff-rectifier regularization
+        rect_dy_t: Optional[torch.Tensor] = out.get("rect_dy")
+        eff_rect_w = float(self.cfg.rectifier_smooth_weight) if self.cfg.enable_staff_rectifier else 0.0
+        if rect_dy_t is not None and eff_rect_w > 0.0:
+            rect_smooth_loss = ColumnarStaffRectifier.smoothness_loss(rect_dy_t).to(logits.dtype)
+        else:
+            rect_smooth_loss = logits.new_zeros(())
+
+        # Wave-A EXP-A12: Vertical-Profile StructureVerifyHead supervision
+        vp_sys_pred: Optional[torch.Tensor] = out.get("vprofile_sys_pred")
+        vp_staves_pred: Optional[torch.Tensor] = out.get("vprofile_staves_pred")
+        eff_vp_w = float(self.cfg.vprofile_struct_loss_weight) if self.cfg.enable_vprofile_struct_head else 0.0
+        if vp_sys_pred is not None and eff_vp_w > 0.0:
+            if sys_count_target is not None:
+                vp_sys_tgt = sys_count_target.to(device=vp_sys_pred.device, dtype=vp_sys_pred.dtype)
+            else:
+                has_c = ((targets != pad_id) & (targets != self.cfg.resolved_eos_id())).any(dim=1).to(vp_sys_pred.dtype)
+                vp_sys_tgt = has_c * ((targets == self.cfg.resolved_sys_id()).sum(dim=1).to(vp_sys_pred.dtype) + 1.0)
+            vp_sys_loss = compute_sys_count_loss(vp_sys_pred, vp_sys_tgt).to(logits.dtype)
+            if vp_staves_pred is not None:
+                staff_def_id = (
+                    bekern_full.FULL_TOKEN_TO_ID.get("<staff-def>")
+                    if self.cfg.bekern_full
+                    else None
+                )
+                has_c = ((targets != pad_id) & (targets != self.cfg.resolved_eos_id())).any(dim=1).to(vp_staves_pred.dtype)
+                if staff_def_id is not None:
+                    sd_cnt = (targets == int(staff_def_id)).sum(dim=1).to(vp_staves_pred.dtype)
+                    staves_tgt = has_c * sd_cnt.clamp(min=1.0)
+                else:
+                    staves_tgt = has_c
+                vp_staves_loss = F.smooth_l1_loss(vp_staves_pred, staves_tgt).to(logits.dtype)
+            else:
+                vp_staves_loss = logits.new_zeros(())
+            vprofile_struct_loss = vp_sys_loss + 0.5 * vp_staves_loss
+        else:
+            vprofile_struct_loss = logits.new_zeros(())
+
         total_loss = (
             ce_loss
             + mtp_loss_weight * mtp_loss
@@ -5726,6 +6030,8 @@ class UniOMRv2Net(nn.Module):
             + eff_text_aux_w * text_aux_loss
             + eff_text_gate_w * text_gate_loss
             + eff_bd3_w * bd3_repair_loss
+            + eff_rect_w * rect_smooth_loss
+            + eff_vp_w * vprofile_struct_loss
         )
         return {
             "loss": total_loss,
@@ -5739,6 +6045,8 @@ class UniOMRv2Net(nn.Module):
             "text_aux_loss": text_aux_loss,
             "text_gate_loss": text_gate_loss,
             "bd3_repair_loss": bd3_repair_loss,
+            "rect_smooth_loss": rect_smooth_loss,
+            "vprofile_struct_loss": vprofile_struct_loss,
         }
 
     def param_summary(self, int4_block_size: int = 32) -> Dict[str, Any]:

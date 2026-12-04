@@ -272,6 +272,13 @@ def _build_cfg_from_args(
         cfg_overrides["aniso_patch_merger"] = True
         if args.max_mem_tokens is None:
             cfg_overrides["max_mem_tokens"] = 6144
+    if bool(getattr(args, "enable_staff_rectifier", False)):
+        cfg_overrides["enable_staff_rectifier"] = True
+        cfg_overrides["rectifier_max_disp"] = float(getattr(args, "rectifier_max_disp", 0.06))
+        cfg_overrides["rectifier_smooth_weight"] = float(getattr(args, "rectifier_smooth_weight", 0.05))
+    if bool(getattr(args, "enable_vprofile_struct_head", False)):
+        cfg_overrides["enable_vprofile_struct_head"] = True
+        cfg_overrides["vprofile_struct_loss_weight"] = float(getattr(args, "vprofile_struct_loss_weight", 0.20))
     resume_vsz = _infer_ckpt_vocab_size(
         resume_ckpt if resume_ckpt is not None else getattr(args, "resume", None)
     )
@@ -6499,6 +6506,37 @@ def build_arg_parser() -> argparse.ArgumentParser:
         type=float,
         default=1.0,
         help="EXP-U05 KL-Lock: softmax temperature for structural Reverse-KL (default 1.0)",
+    )
+    # Wave-A EXP-A01 & EXP-A12 opt-in zero-init architectural modules (ALL default False)
+    p.add_argument(
+        "--enable-staff-rectifier",
+        action="store_true",
+        default=False,
+        help="EXP-A01: enable zero-init ColumnarStaffRectifier (+0.08M) at /8 inside AnisotropicMusicBackbone (default False)",
+    )
+    p.add_argument(
+        "--rectifier-max-disp",
+        type=float,
+        default=0.06,
+        help="EXP-A01: max vertical normalized grid displacement for ColumnarStaffRectifier (default 0.06)",
+    )
+    p.add_argument(
+        "--rectifier-smooth-weight",
+        type=float,
+        default=0.05,
+        help="EXP-A01: smoothness regularization weight for ColumnarStaffRectifier (default 0.05)",
+    )
+    p.add_argument(
+        "--enable-vprofile-struct-head",
+        action="store_true",
+        default=False,
+        help="EXP-A12: enable Vertical-Profile StructureVerifyHead + zero-init EosProgressGate (+0.55M, default False)",
+    )
+    p.add_argument(
+        "--vprofile-struct-loss-weight",
+        type=float,
+        default=0.20,
+        help="EXP-A12: auxiliary loss weight for StructureVerifyHead (default 0.20)",
     )
 
     # Optimizer & WSD schedule
