@@ -72,12 +72,14 @@ class DecodeGuardConfig:
     eos_safety_max_tokens: Optional[int] = None
     all_rest_gate: bool = False
     all_rest_max_bars: int = 3
-    max_consec_rest_bars: int = 4
+    max_consec_rest_bars: int = 8
     all_rest_penalty: float = 10.0
     all_rest_filter_min_bars: int = 2
+    consec_rest_loop_break_boost: float = 30.0
     max_sys_overrun: Optional[int] = None
     sys_overrun_penalty: float = 20.0
     sys_overrun_eos_boost: float = 4.0
+    soft_sys_overrun_penalty: float = 0.0
     max_staves_per_measure: Optional[int] = None
     staff_overrun_penalty: float = 20.0
     max_in_sys_measure_repeat: int = 0
@@ -89,6 +91,7 @@ class DecodeGuardConfig:
         return bool(
             self.suppress_early_eos
             or (self.max_sys_overrun is not None and int(self.max_sys_overrun) >= 0)
+            or float(self.soft_sys_overrun_penalty) > 0.0
         )
 
     @property
@@ -96,7 +99,9 @@ class DecodeGuardConfig:
         return bool(
             self.suppress_early_eos
             or self.all_rest_gate
+            or int(self.max_consec_rest_bars) > 0
             or (self.max_sys_overrun is not None and int(self.max_sys_overrun) >= 0)
+            or float(self.soft_sys_overrun_penalty) > 0.0
             or (self.max_staves_per_measure is not None and int(self.max_staves_per_measure) > 0)
             or int(self.max_in_sys_measure_repeat) > 0
         )
@@ -124,13 +129,16 @@ class DecodeGuardState:
         self.sys_has_note: bool = False
         self.sys_rest_bars: int = 0
         self.consecutive_rest_bars: int = 0
+        self.consecutive_pure_rest_bars: int = 0
         self.last_tok_is_barline: bool = False
         self.cur_measure_staves: int = 1
         self.header_staves: int = 0
         self.header_staves_locked: bool = False
         self.early_eos_suppressions: int = 0
         self.all_rest_suppressions: int = 0
+        self.consec_rest_bar_loop_breaks: int = 0
         self.sys_overrun_suppressions: int = 0
+        self.soft_sys_overrun_penalties: int = 0
         self.staff_overrun_suppressions: int = 0
         self.in_sys_measure_loop_breaks: int = 0
         self.sys_measures: List[Tuple[str, ...]] = []
@@ -148,13 +156,16 @@ class DecodeGuardState:
         clone.sys_has_note = self.sys_has_note
         clone.sys_rest_bars = self.sys_rest_bars
         clone.consecutive_rest_bars = self.consecutive_rest_bars
+        clone.consecutive_pure_rest_bars = self.consecutive_pure_rest_bars
         clone.last_tok_is_barline = self.last_tok_is_barline
         clone.cur_measure_staves = self.cur_measure_staves
         clone.header_staves = self.header_staves
         clone.header_staves_locked = self.header_staves_locked
         clone.early_eos_suppressions = self.early_eos_suppressions
         clone.all_rest_suppressions = self.all_rest_suppressions
+        clone.consec_rest_bar_loop_breaks = self.consec_rest_bar_loop_breaks
         clone.sys_overrun_suppressions = self.sys_overrun_suppressions
+        clone.soft_sys_overrun_penalties = self.soft_sys_overrun_penalties
         clone.staff_overrun_suppressions = self.staff_overrun_suppressions
         clone.in_sys_measure_loop_breaks = self.in_sys_measure_loop_breaks
         clone.sys_measures = list(self.sys_measures)
@@ -226,6 +237,21 @@ class DecodeGuardState:
             return False
         cap_sys = max(1, int(round(self.expected_sys_count))) + int(self.cfg.max_sys_overrun)
         return self.emitted_systems >= cap_sys
+
+    def should_soft_penalize_sys(self) -> bool:
+        """Learn23-01: opt-in soft penalty on `<sys>` once `emitted_systems >= round(sys_count_pred) + 1` (when `sys_count_pred >= 1.5`)."""
+        if float(self.cfg.soft_sys_overrun_penalty) <= 0.0:
+            return False
+        if self.expected_sys_count is None or self.expected_sys_count < 1.5:
+            return False
+        return self.emitted_systems >= (int(round(self.expected_sys_count)) + 1)
+
+    def should_break_consec_rest_bar_loop(self) -> bool:
+        """Learn23-02/04: break consecutive pure-rest measure runs (`>= max_consec_rest_bars`) at barlines."""
+        max_consec = int(self.cfg.max_consec_rest_bars)
+        if max_consec <= 0 or not self.last_tok_is_barline:
+            return False
+        return max(self.consecutive_rest_bars, self.consecutive_pure_rest_bars) >= max_consec
 
     def effective_max_staves_per_measure(self) -> Optional[int]:
         if self.cfg.max_staves_per_measure is None or int(self.cfg.max_staves_per_measure) <= 0:
@@ -307,10 +333,41 @@ class DecodeGuardState:
                 penalties[int(eos_id)] = penalties.get(int(eos_id), 0.0) - float(
                     self.cfg.sys_overrun_eos_boost
                 )
+        elif self.should_soft_penalize_sys():
+            if sys_id is not None:
+                penalties[int(sys_id)] = penalties.get(int(sys_id), 0.0) + float(
+                    self.cfg.soft_sys_overrun_penalty
+                )
+                self.soft_sys_overrun_penalties += 1
         if self.should_suppress_staff():
             if staff_id is not None and self.cfg.staff_overrun_penalty > 0.0:
                 penalties[int(staff_id)] = float(self.cfg.staff_overrun_penalty)
                 self.staff_overrun_suppressions += 1
+        if self.should_break_consec_rest_bar_loop() and self.cfg.consec_rest_loop_break_boost > 0.0:
+            boost = float(self.cfg.consec_rest_loop_break_boost)
+            want_sys = (
+                sys_id is not None
+                and not self.should_suppress_sys()
+                and not self.should_soft_penalize_sys()
+                and (
+                    self.expected_sys_count is None
+                    or self.expected_sys_count <= 0.0
+                    or self.emitted_systems < int(round(self.expected_sys_count))
+                )
+            )
+            if want_sys and sys_id is not None:
+                penalties[int(sys_id)] = penalties.get(int(sys_id), 0.0) - boost
+            else:
+                # Break out to <eos>; override any early-EOS suppression on this loop-break step
+                penalties[int(eos_id)] = -boost
+            if self.cfg.all_rest_penalty > 0.0:
+                for rid in rest_ids:
+                    penalties[int(rid)] = max(penalties.get(int(rid), 0.0), float(self.cfg.all_rest_penalty))
+                if bar_rest_id is not None:
+                    penalties[int(bar_rest_id)] = max(
+                        penalties.get(int(bar_rest_id), 0.0), float(self.cfg.all_rest_penalty)
+                    )
+            self.consec_rest_bar_loop_breaks += 1
         if self.should_break_in_sys_measure_loop() and self.cfg.in_sys_loop_break_boost > 0.0:
             boost = float(self.cfg.in_sys_loop_break_boost)
             want_sys = (
@@ -341,6 +398,7 @@ class DecodeGuardState:
             self.sys_has_note = False
             self.sys_rest_bars = 0
             self.consecutive_rest_bars = 0
+            self.consecutive_pure_rest_bars = 0
             if not self.header_staves_locked and self.cur_measure_staves > 0:
                 self.header_staves = self.cur_measure_staves
                 self.header_staves_locked = True
@@ -358,12 +416,19 @@ class DecodeGuardState:
                 self.header_staves_locked = True
             self.cur_measure_staves = 1
             if self.cur_measure_toks:
+                has_pitch = any(t in PITCH_STEPS for t in self.cur_measure_toks)
+                has_rest = any(t in REST_TOKENS for t in self.cur_measure_toks)
+                if has_rest and not has_pitch:
+                    self.consecutive_pure_rest_bars += 1
+                else:
+                    self.consecutive_pure_rest_bars = 0
                 self.sys_measures.append(tuple(self.cur_measure_toks))
                 self.cur_measure_toks.clear()
             self.last_tok_is_barline = True
         elif tok_str in PITCH_STEPS:
             self.sys_has_note = True
             self.consecutive_rest_bars = 0
+            self.consecutive_pure_rest_bars = 0
             self.cur_measure_toks.append(tok_str)
             self.last_tok_is_barline = False
         elif tok_str == REST_BAR:

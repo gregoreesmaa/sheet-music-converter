@@ -274,13 +274,24 @@ def build_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     ap.add_argument("--eos-min-tokens-per-sys", type=int, default=180)
     ap.add_argument("--all-rest-gate", action="store_true", default=False)
     ap.add_argument("--all-rest-max-bars", type=int, default=3)
-    ap.add_argument("--max-consec-rest-bars", type=int, default=4)
+    ap.add_argument(
+        "--max-consec-rest-bars",
+        type=int,
+        default=8,
+        help="Max consecutive pure-rest / bar-rest measures before breaking into <sys>/<eos> (default: 8; 0 = disabled).",
+    )
     ap.add_argument("--all-rest-penalty", type=float, default=10.0)
     ap.add_argument(
         "--max-sys-overrun",
         type=int,
         default=None,
         help="Opt-in cap on emitted systems at round(sys_pred) + N (default: None = disabled; pass >=0 to enable or -1 to disable).",
+    )
+    ap.add_argument(
+        "--soft-sys-overrun-penalty",
+        type=float,
+        default=0.0,
+        help="Opt-in Learn23-01 soft <sys> penalty once emitted_systems >= round(sys_count_pred) + 1 when sys_count_pred >= 1.5 (default: 0.0 = off).",
     )
     ap.add_argument("--max-staves-per-measure", type=int, default=None)
     ap.add_argument(
@@ -421,6 +432,7 @@ def main() -> int:
         max_consec_rest_bars=int(args.max_consec_rest_bars),
         all_rest_penalty=float(args.all_rest_penalty),
         max_sys_overrun=max_sys_overrun,
+        soft_sys_overrun_penalty=float(args.soft_sys_overrun_penalty),
         max_staves_per_measure=args.max_staves_per_measure,
         max_in_sys_measure_repeat=int(args.max_in_sys_measure_repeat),
     )

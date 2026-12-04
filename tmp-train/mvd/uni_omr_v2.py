@@ -4952,18 +4952,37 @@ class UniOMRv2Net(nn.Module):
             spans.append((tbi_row[cur_start:n], tbt_row[cur_start:n]))
         return spans
 
+    @staticmethod
+    def resolve_text_span_max_len(
+        open_tok_id: Optional[int],
+        *,
+        default_max_len: int = 512,
+        sys_lyr_max_len: int = 640,
+    ) -> int:
+        """Learn23-05: 62.4% of `<sys_lyr>` spans exceed 128 bytes; use 640 for `<sys_lyr>`, 512 otherwise."""
+        if open_tok_id is not None:
+            sys_lyr_id = bekern_full.FULL_TOKEN_TO_ID.get("<sys_lyr>")
+            if sys_lyr_id is not None and int(open_tok_id) == int(sys_lyr_id):
+                return int(sys_lyr_max_len)
+        return int(default_max_len)
+
     @torch.no_grad()
     def _decode_utf8_text_span(
         self,
         mem_b: Any,
         coord_b: Optional[torch.Tensor],
-        max_len: int = 128,
+        max_len: Optional[int] = None,
         past_kvs_b: Optional[Any] = None,
         open_tok_id: Optional[int] = None,
     ) -> List[int]:
         """Decode one Layer 3 UTF-8 byte span conditioned on the live music-stream ``past_kvs``."""
         if self.tok_emb_text is None or self.lm_head_text is None:
             return [bekern_full.TEXT_BOS_ID, bekern_full.TEXT_EOS_ID]
+        eff_max_len = (
+            int(max_len)
+            if max_len is not None
+            else self.resolve_text_span_max_len(open_tok_id)
+        )
         ref_t = mem_b[-1] if isinstance(mem_b, (tuple, list)) else mem_b
         device = ref_t.device
         if past_kvs_b is not None:
@@ -4984,7 +5003,7 @@ class UniOMRv2Net(nn.Module):
             text_kvs = self.precompute_cross_kv(mem_b, coord_feat=coord_b)
         cur = torch.full((1, 1), bekern_full.TEXT_BOS_ID, dtype=torch.long, device=device)
         out_bytes: List[int] = [bekern_full.TEXT_BOS_ID]
-        for _ in range(max(1, int(max_len))):
+        for _ in range(max(1, eff_max_len)):
             _, _, _, txt_logits, text_kvs = self._decode_tokens_impl(
                 cur,
                 memory=None,
@@ -5041,7 +5060,7 @@ class UniOMRv2Net(nn.Module):
         keep_ratio_override: Optional[float] = None,
         return_info: bool = False,
         return_text_spans: bool = False,
-        max_text_span_len: int = 128,
+        max_text_span_len: Optional[int] = None,
         use_mtp_draft: bool = False,
     ) -> Any:
         """Fast KV-cached GQA greedy decoding (with optional bekern-full UTF-8 text span decoding)."""

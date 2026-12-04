@@ -982,9 +982,10 @@ def _build_decode_guard_cfg(args: Any) -> Optional[_dflags.DecodeGuardConfig]:
         eos_min_tokens_per_sys=int(getattr(args, "eos_min_tokens_per_sys", 180)),
         all_rest_gate=all_rest,
         all_rest_max_bars=int(getattr(args, "all_rest_max_bars", 3)),
-        max_consec_rest_bars=int(getattr(args, "max_consec_rest_bars", 4)),
+        max_consec_rest_bars=int(getattr(args, "max_consec_rest_bars", 8)),
         all_rest_penalty=float(getattr(args, "all_rest_penalty", 10.0)),
         max_sys_overrun=max_sys_overrun,
+        soft_sys_overrun_penalty=float(getattr(args, "soft_sys_overrun_penalty", 0.0) or 0.0),
         max_staves_per_measure=max_staves_per_measure,
         max_in_sys_measure_repeat=max_in_sys_repeat,
     )
@@ -1156,7 +1157,7 @@ def generate_constrained(
                     span_bytes = model._decode_utf8_text_span(
                         mem_b,
                         coord_b,
-                        max_len=128,
+                        max_len=None,
                         past_kvs_b=past_kvs_b,
                         open_tok_id=int(tok_id),
                     )
@@ -1455,7 +1456,7 @@ def generate_conf_gated_ilms(
             span_bytes = model._decode_utf8_text_span(
                 mem_b,
                 coord_b,
-                max_len=128,
+                max_len=None,
                 past_kvs_b=past_kvs_b,
                 open_tok_id=int(tok_id),
             )
@@ -1822,7 +1823,7 @@ def generate_mtp_spec(
                 span_bytes = model._decode_utf8_text_span(
                     mem_b,
                     coord_b,
-                    max_len=128,
+                    max_len=None,
                     past_kvs_b=past_kvs_b,
                     open_tok_id=tid,
                 )
@@ -2413,7 +2414,7 @@ def generate_beam(
                         span_bytes = model._decode_utf8_text_span(
                             mem_b,
                             coord_feat_b,
-                            max_len=128,
+                            max_len=None,
                             past_kvs_b=past_kvs_p,
                             open_tok_id=int(tok_id),
                         )
@@ -2446,7 +2447,7 @@ def generate_beam(
                             span_bytes = model._decode_utf8_text_span(
                                 mem_b,
                                 coord_feat_b,
-                                max_len=128,
+                                max_len=None,
                                 past_kvs_b=past_kvs_p,
                                 open_tok_id=int(tok_id),
                             )
@@ -4230,14 +4231,14 @@ def build_arg_parser() -> argparse.ArgumentParser:
     ap.add_argument(
         "--max-consec-rest-bars",
         type=int,
-        default=4,
-        help="Max consecutive bar-rest tokens (even after pitched notes) before --all-rest-gate penalizes bar-rest (default: 4)",
+        default=8,
+        help="Max consecutive pure-rest / bar-rest measures before breaking into <sys>/<eos> (default: 8; 0 = disabled).",
     )
     ap.add_argument(
         "--all-rest-penalty",
         type=float,
         default=10.0,
-        help="Logit penalty subtracted from bar-rest/rest when --all-rest-gate triggers (default: 10.0)",
+        help="Logit penalty subtracted from bar-rest/rest when --all-rest-gate or --max-consec-rest-bars triggers (default: 10.0)",
     )
     ap.add_argument(
         "--max-sys-overrun",
@@ -4246,6 +4247,15 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help=(
             "Opt-in runaway <sys> loop breaker: suppress <sys> once emitted systems >= "
             "round(expected_sys_count) + N and favor <eos> at the next barline (default: None = off)."
+        ),
+    )
+    ap.add_argument(
+        "--soft-sys-overrun-penalty",
+        type=float,
+        default=0.0,
+        help=(
+            "Opt-in Learn23-01 soft <sys> penalty: subtract this value from <sys> logit once "
+            "emitted_systems >= round(sys_count_pred) + 1 (when sys_count_pred >= 1.5; default: 0.0 = off)."
         ),
     )
     ap.add_argument(
