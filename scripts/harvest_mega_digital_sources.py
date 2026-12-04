@@ -1116,10 +1116,11 @@ def extract_pdmx_curated(
     out_dir = DIGITAL_ROOT / "pdmx_curated"
     cache_manifest = out_dir / "_pdmx_rows.jsonl"
 
-    if cache_manifest.exists():
+    if cache_manifest.exists() and cache_manifest.stat().st_size > 0:
         rows = [json.loads(line) for line in open(cache_manifest, encoding="utf-8") if line.strip()]
-        print(f"[SKIP] pdmx_curated already extracted ({len(rows)} rows).", flush=True)
-        return rows
+        if rows:
+            print(f"[SKIP] pdmx_curated already extracted ({len(rows)} rows).", flush=True)
+            return rows
 
     if not pdmx_meta_path.exists() or not pdmx_tar_path.exists():
         print("[WARN] PDMX local archive or metadata missing; skipping pdmx_curated.", flush=True)
@@ -1128,22 +1129,22 @@ def extract_pdmx_curated(
     print("[PDMX] Scanning pdmx_meta.jsonl for commercial-clean 19c-21c + Non-Latin candidates...", flush=True)
     # Score candidates so we prioritize:
     #   1. Non-Latin UTF-8 works (100% of verified clean ones!)
-    #   2. 20c-21c CC0 / verified PD works
+    #   2. 20c-21c CC0 / verified PD works (pushing overall corpus 20c_21c >= 35%!)
     #   3. 19c works (especially T3/T4/T5)
     #   4. <=18c works (capped so <=18c stays <= 40% overall)
     selected: Dict[str, Dict[str, Any]] = {}
     era_counts: collections.Counter = collections.Counter()
     era_caps = {
-        "20c_21c": int(max_extract * 0.55),
-        "19c": int(max_extract * 0.32),
-        "<=18c": int(max_extract * 0.13),
+        "20c_21c": int(max_extract * 0.80),
+        "19c": int(max_extract * 0.14),
+        "<=18c": int(max_extract * 0.06),
     }
     rejected: collections.Counter = collections.Counter()
 
     with open(pdmx_meta_path, encoding="utf-8") as f:
         for line in f:
             r = json.loads(line)
-            rel_path = r.get("mxl_path") or r.get("path") or ""
+            rel_path = r.get("tar_member") or r.get("mxl_path") or r.get("path") or ""
             if not rel_path:
                 continue
             title = (r.get("title") or "").strip()
@@ -1425,6 +1426,7 @@ def run_harvest(
     skip_remote: bool = False,
     skip_pdmx: bool = False,
     pdmx_max: int = 35000,
+    pdmx_merge_only: bool = False,
 ) -> Dict[str, Any]:
     t0 = time.time()
     dir_b, free_b = check_disk_safety()
@@ -1438,6 +1440,16 @@ def run_harvest(
     )
 
     all_rows: List[Dict[str, Any]] = []
+    manifest_path = DIGITAL_ROOT / "manifest.jsonl"
+
+    if pdmx_merge_only and manifest_path.exists():
+        print(f"[MERGE] Loading existing rows from {manifest_path}...", flush=True)
+        with open(manifest_path, encoding="utf-8") as f:
+            for line in f:
+                if line.strip():
+                    all_rows.append(json.loads(line))
+        print(f"[MERGE] Loaded {len(all_rows)} existing verified rows.", flush=True)
+        skip_remote = True
 
     # 1. Remote commercial-clean downloads (parallel up to 3 threads)
     if not skip_remote:
@@ -1465,27 +1477,28 @@ def run_harvest(
                     print(f"[ERR] remote/{src['id']}: {e}", flush=True)
 
     # 2. Local verified commercial-clean corpora
-    print("[STAGE 2] Indexing verified local commercial-clean corpora...", flush=True)
-    m21_dir = copy_music21_corpus()
-    local_specs = [
-        (Path(r"D:\tmp\openscore-lieder\scores"), "openscore_lieder", "CC0-1.0", {".mxl"}, "19c", None, None, "T5_vocal_ensemble"),
-        (Path(r"D:\tmp\openscore-sq-repo\scores"), "openscore_sq", "CC0-1.0", {".mxl"}, "19c", None, None, "T4_quartet_satb"),
-        (Path(r"D:\tmp\nifc-chopin-repo"), "nifc_chopin", "CC0-1.0", {".krn"}, "19c", "Frederic Chopin", 1849, "T3_keyboard"),
-        (Path(r"D:\tmp\nifc-polish-scores-repo"), "nifc_polish", "CC0-1.0", {".krn"}, "19c", None, None, None),
-        (Path(r"D:\tmp\bach-chorales-fb"), "bach_chorales_fb", "CC-BY-4.0", {".musicxml", ".mei"}, "<=18c", "Johann Sebastian Bach", 1750, "T4_quartet_satb"),
-        (Path(r"D:\tmp\corpus100k\raw\dcml-bach-chorales"), "dcml_bach_chorales", "CC0-1.0", {".mscx"}, "<=18c", "Johann Sebastian Bach", 1750, "T4_quartet_satb"),
-        (Path(r"D:\tmp\corpus100k\raw\ossq-omr"), "ossq_omr", "CC0-1.0", {".musicxml"}, "19c", None, None, "T4_quartet_satb"),
-        (m21_dir, "music21_corpus", "BSD-3-Clause", {".mxl", ".krn", ".xml", ".musicxml", ".abc"}, "19c", None, None, None),
-    ]
-    for root, sid, lic, exts, dera, dcomp, ddy, dtier in local_specs:
-        if root.exists():
-            all_rows.extend(
-                scan_directory_corpus(
-                    root, sid, lic, blocklist, exts,
-                    default_era=dera, default_composer=dcomp,
-                    default_death_year=ddy, default_tier=dtier,
+    if not pdmx_merge_only:
+        print("[STAGE 2] Indexing verified local commercial-clean corpora...", flush=True)
+        m21_dir = copy_music21_corpus()
+        local_specs = [
+            (Path(r"D:\tmp\openscore-lieder\scores"), "openscore_lieder", "CC0-1.0", {".mxl"}, "19c", None, None, "T5_vocal_ensemble"),
+            (Path(r"D:\tmp\openscore-sq-repo\scores"), "openscore_sq", "CC0-1.0", {".mxl"}, "19c", None, None, "T4_quartet_satb"),
+            (Path(r"D:\tmp\nifc-chopin-repo"), "nifc_chopin", "CC0-1.0", {".krn"}, "19c", "Frederic Chopin", 1849, "T3_keyboard"),
+            (Path(r"D:\tmp\nifc-polish-scores-repo"), "nifc_polish", "CC0-1.0", {".krn"}, "19c", None, None, None),
+            (Path(r"D:\tmp\bach-chorales-fb"), "bach_chorales_fb", "CC-BY-4.0", {".musicxml", ".mei"}, "<=18c", "Johann Sebastian Bach", 1750, "T4_quartet_satb"),
+            (Path(r"D:\tmp\corpus100k\raw\dcml-bach-chorales"), "dcml_bach_chorales", "CC0-1.0", {".mscx"}, "<=18c", "Johann Sebastian Bach", 1750, "T4_quartet_satb"),
+            (Path(r"D:\tmp\corpus100k\raw\ossq-omr"), "ossq_omr", "CC0-1.0", {".musicxml"}, "19c", None, None, "T4_quartet_satb"),
+            (m21_dir, "music21_corpus", "BSD-3-Clause", {".mxl", ".krn", ".xml", ".musicxml", ".abc"}, "19c", None, None, None),
+        ]
+        for root, sid, lic, exts, dera, dcomp, ddy, dtier in local_specs:
+            if root.exists():
+                all_rows.extend(
+                    scan_directory_corpus(
+                        root, sid, lic, blocklist, exts,
+                        default_era=dera, default_composer=dcomp,
+                        default_death_year=ddy, default_tier=dtier,
+                    )
                 )
-            )
 
     # 3. Curated PDMX extraction (commercial-clean, era-balanced)
     if not skip_pdmx:
@@ -1552,8 +1565,14 @@ def main() -> int:
     ap.add_argument("--skip-remote", action="store_true", help="Skip remote Zenodo/GitHub downloads")
     ap.add_argument("--skip-pdmx", action="store_true", help="Skip PDMX tar extraction")
     ap.add_argument("--pdmx-max", type=int, default=35000, help="Max PDMX works to extract (default: 35000)")
+    ap.add_argument("--pdmx-merge-only", action="store_true", help="Keep existing manifest rows and merge PDMX extraction")
     args = ap.parse_args()
-    run_harvest(skip_remote=args.skip_remote, skip_pdmx=args.skip_pdmx, pdmx_max=args.pdmx_max)
+    run_harvest(
+        skip_remote=args.skip_remote,
+        skip_pdmx=args.skip_pdmx,
+        pdmx_max=args.pdmx_max,
+        pdmx_merge_only=args.pdmx_merge_only,
+    )
     return 0
 
 
