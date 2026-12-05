@@ -3,6 +3,7 @@ param(
     [string]$InitHfPath = "checkpoints/iter25_s2/milestones/step_004000_ema.pt",
     [string]$Tag = "iter26_s2",
     [switch]$PureCE,
+    [switch]$PureCEKeepSysStruct,
     [switch]$ReuseExistingSession,
     [switch]$DryRun
 )
@@ -23,8 +24,11 @@ $specDir = "D:\tmp\colab-iter26"
 New-Item -ItemType Directory -Force -Path $specDir | Out-Null
 
 $gitCommit = (git rev-parse HEAD).Trim()
-$pureFlag = if ($PureCE) { "1" } else { "0" }
-Write-Output "[$sess] Staging Iter 26 (43,722 strict v4 rows: iter25 + iter26_delta shards + Learn25 fixes, PureCE=$PureCE, 6k steps, H100/A100 ONLY, HEAD=$gitCommit) -> $specDir"
+if ($PureCEKeepSysStruct -and $Tag -eq "iter26_s2") {
+    $Tag = "iter26b_s2"
+}
+$modeFlag = if ($PureCEKeepSysStruct) { "pure_ce_keep_sys_struct" } elseif ($PureCE) { "pure_ce" } else { "default" }
+Write-Output "[$sess] Staging Iter 26 (tag=$Tag, mode=$modeFlag, 43,722 strict v4 rows, 6k steps, H100/A100 ONLY, HEAD=$gitCommit) -> $specDir"
 
 $specGenPy = @'
 import json
@@ -36,7 +40,7 @@ from huggingface_hub import HfApi
 spec_dir = Path(sys.argv[1])
 init_hf_path = sys.argv[2]
 tag = sys.argv[3]
-pure_ce = sys.argv[4] == "1"
+mode_flag = sys.argv[4]
 git_commit = sys.argv[5]
 
 repo_id = "gregoreesmaa/sheet-music-converter-omr"
@@ -64,7 +68,44 @@ missing = [p for p in [init_hf_path, manifest_hf_path, *[s[0] for s in data_shar
 if missing:
     raise RuntimeError(f"Missing required HF files: {missing}")
 
-if pure_ce:
+if mode_flag == "pure_ce_keep_sys_struct":
+    # iter26b_s2: EXP-Z1 Pure-CE + KEEP InkTokenRouterV2 + KEEP SysYHead/sys_count_head (0.25)
+    # + KEEP struct-token-loss-weight 3.0 + KEEP EXP-U05 KL-Lock 0.25 (fixes iter26_s2 sys_count_pred=None!)
+    overrides = [
+        "stratified-preset=v11_iter26",
+        "max-image-repeats=7",
+        "real-substrate-prob=0.40",
+        "muon-lr=1.5e-4",
+        "lr=1.0e-4",
+        "warmup-steps=300",
+        "wsd-decay-frac=0.30",
+        "min-lr-ratio=0.05",
+        "tok-dropout=0.12",
+        "dynamic-routing=true",
+        "saliency-loss-weight=0.10",
+        "pseudo-struct-rkl-weight=0.25",
+        "pseudo-struct-rkl-temp=1.0",
+        "text-aux-loss-weight=0.75",
+        "state-token-loss-weight=1.0",
+        "expr-token-loss-weight=1.5",
+        "struct-token-loss-weight=3.0",
+        "mtp-loss-weight=0.0",
+        "bd3-repair-weight=0.0",
+        "stroke-hog-weight=0.0",
+        "sys-y-loss-weight=0.25",
+        "sys-count-loss-weight=0.25",
+        "staff-seg-loss-weight=0.0",
+        "use-sys-y-aux=true",
+        "use-sys-count-aux=true",
+        "use-staff-seg-aux=false",
+        "no-use-staff-seg-aux=true",
+        "label-smoothing=0.0",
+        "cass-prob=0.0",
+        "cass-batch-prob=0.0",
+        "mixstyle-prob=0.0",
+        "torch-compile=false",
+    ]
+elif mode_flag == "pure_ce":
     # EXP-Z1 recipe: Pure-CE + KEEP InkTokenRouterV2 dynamic_routing & saliency_loss + KEEP EXP-U05 KL-Lock 0.25
     overrides = [
         "stratified-preset=v11_iter26",
@@ -145,12 +186,12 @@ spec = {
 
 out_json = spec_dir / "run_spec_iter26.json"
 out_json.write_text(json.dumps(spec, indent=2) + "\n", encoding="utf-8")
-print(f"[iter26-stager] Wrote {out_json} ({len(iter25_tars)} iter25 shards + {len(iter26_delta_tars)} iter26_delta shards + EXP-U02 + RISM, pure_ce={pure_ce}, init={init_hf_path})")
+print(f"[iter26-stager] Wrote {out_json} ({len(iter25_tars)} iter25 shards + {len(iter26_delta_tars)} iter26_delta shards + EXP-U02 + RISM, tag={tag}, mode={mode_flag}, init={init_hf_path})")
 '@
 
 $specGenPath = "$specDir\_gen_iter26_spec.py"
 [System.IO.File]::WriteAllText($specGenPath, $specGenPy, (New-Object System.Text.UTF8Encoding($false)))
-& .\.venv\Scripts\python.exe $specGenPath $specDir $InitHfPath $Tag $pureFlag $gitCommit
+& .\.venv\Scripts\python.exe $specGenPath $specDir $InitHfPath $Tag $modeFlag $gitCommit
 if ($LASTEXITCODE -ne 0) { throw "Iter 26 spec generation failed (rc=$LASTEXITCODE)" }
 
 if ($DryRun) {
