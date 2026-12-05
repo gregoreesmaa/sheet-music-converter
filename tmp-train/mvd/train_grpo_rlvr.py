@@ -30,6 +30,7 @@ from dataclasses import asdict, dataclass
 import inspect
 import json
 import math
+import os
 from pathlib import Path
 import random
 import sys
@@ -1134,6 +1135,7 @@ def sample_v2_rollouts(
     strict_grammar: bool = False,
     keep_ratio_override: Optional[float] = None,
     amp_dtype: Optional[torch.dtype] = None,
+    view_images: Optional[torch.Tensor] = None,
 ) -> rlvr_grpo.RolloutBatch:
     """Sample ``G`` rollouts per page under ``BekernFullGrammarState`` (746) or ``PrefixState`` (265).
 
@@ -1162,19 +1164,32 @@ def sample_v2_rollouts(
         has_coord_feat = _supports_kwarg(model.decode_tokens, "coord_feat")
 
         with torch.amp.autocast("cuda", dtype=amp_dtype, enabled=use_amp):
-            mem, coord_feat = _encode_v2_with_coord(
-                model, images, keep_ratio_override=keep_ratio_override
-            )
-            if hasattr(model, "precompute_cross_kv"):
-                past_kvs: Optional[Any] = _repeat_past_kvs(
-                    model.precompute_cross_kv(mem, coord_feat=coord_feat), G
+            if view_images is not None:
+                mem_v, coord_v = _encode_v2_with_coord(
+                    model, view_images, keep_ratio_override=keep_ratio_override
                 )
-                mem_exp: Optional[Any] = None
-                coord_exp: Optional[torch.Tensor] = None
+                if hasattr(model, "precompute_cross_kv"):
+                    past_kvs: Optional[Any] = model.precompute_cross_kv(mem_v, coord_feat=coord_v)
+                    mem_exp: Optional[Any] = None
+                    coord_exp: Optional[torch.Tensor] = None
+                else:
+                    mem_exp = mem_v
+                    coord_exp = coord_v
+                    past_kvs = None
             else:
-                mem_exp = rlvr_grpo._repeat_memory(mem, G)
-                coord_exp = _repeat_optional_tensor(coord_feat, G)
-                past_kvs = None
+                mem, coord_feat = _encode_v2_with_coord(
+                    model, images, keep_ratio_override=keep_ratio_override
+                )
+                if hasattr(model, "precompute_cross_kv"):
+                    past_kvs = _repeat_past_kvs(
+                        model.precompute_cross_kv(mem, coord_feat=coord_feat), G
+                    )
+                    mem_exp = None
+                    coord_exp = None
+                else:
+                    mem_exp = rlvr_grpo._repeat_memory(mem, G)
+                    coord_exp = _repeat_optional_tensor(coord_feat, G)
+                    past_kvs = None
 
         N = B * G
         cur_ids = torch.full((N, 1), bos_id, dtype=torch.long, device=device)
@@ -1321,6 +1336,7 @@ def compute_v2_sequence_logprobs(
     *,
     keep_ratio_override: Optional[float] = None,
     amp_dtype: Optional[torch.dtype] = None,
+    view_images: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
     """Compute per-token policy log-probs ``(B, G, L-1)`` for ``seq_ids`` ``(B, G, L)``."""
     if seq_ids.ndim != 3:
@@ -1331,10 +1347,11 @@ def compute_v2_sequence_logprobs(
 
     use_amp = (amp_dtype is not None) and (images.device.type == "cuda")
     first_param = next(model.parameters(), None)
+    src_imgs = view_images if view_images is not None else images
     img_in = (
-        images.to(dtype=first_param.dtype)
-        if (first_param is not None and first_param.dtype != images.dtype and not use_amp)
-        else images
+        src_imgs.to(dtype=first_param.dtype)
+        if (first_param is not None and first_param.dtype != src_imgs.dtype and not use_amp)
+        else src_imgs
     )
     # Run deterministic eval-mode forward (autograd remains active when grad is enabled)
     # so dropout, RoPE jitter, and MixStyle never create train/eval log-prob mismatch
@@ -1346,8 +1363,12 @@ def compute_v2_sequence_logprobs(
             mem, coord_feat = _encode_v2_with_coord(
                 model, img_in, keep_ratio_override=keep_ratio_override
             )
-            mem_exp = rlvr_grpo._repeat_memory(mem, G)
-            coord_exp = _repeat_optional_tensor(coord_feat, G)
+            if view_images is not None:
+                mem_exp = mem
+                coord_exp = coord_feat
+            else:
+                mem_exp = rlvr_grpo._repeat_memory(mem, G)
+                coord_exp = _repeat_optional_tensor(coord_feat, G)
 
             flat_seq = seq_ids.reshape(B * G, L)
             inp_ids = flat_seq[:, :-1]
@@ -1364,6 +1385,273 @@ def compute_v2_sequence_logprobs(
         reduction="none",
     )
     return tok_lp.view(B, G, L - 1)
+
+
+# ---------------------------------------------------------------------------
+# EXP-L6-MVSC: Multi-View Symbolic Self-Consistency + Rust Compile Gate
+# ---------------------------------------------------------------------------
+
+def _rotate_chw_tensor(img: torch.Tensor, angle_deg: float) -> torch.Tensor:
+    """Fast small-angle affine rotation (±1.5 deg) on a (C, H, W) tensor in [0, 1] with white fill."""
+    if abs(float(angle_deg)) < 1e-4:
+        return img
+    rad = math.radians(float(angle_deg))
+    c, s = math.cos(rad), math.sin(rad)
+    theta = torch.tensor([[[c, -s, 0.0], [s, c, 0.0]]], dtype=torch.float32, device=img.device)
+    x = img.float().unsqueeze(0)
+    # Invert so 0-padding corresponds to white paper (1.0)
+    inv_x = 1.0 - x
+    grid = F.affine_grid(theta, inv_x.size(), align_corners=False)
+    rot_inv = F.grid_sample(inv_x, grid, mode="bilinear", padding_mode="zeros", align_corners=False)
+    return (1.0 - rot_inv.squeeze(0)).clamp(0.0, 1.0).to(dtype=img.dtype)
+
+
+def make_multiview_image_batch(
+    images: torch.Tensor,
+    group_size: int,
+    unlabeled_flags: Sequence[bool],
+    *,
+    strong_rot_deg: float = 1.5,
+    rng: Optional[random.Random] = None,
+) -> Tuple[torch.Tensor, List[int]]:
+    """Build exact view-matched ``(B*G, C, H, W)`` batch for EXP-L6-MVSC.
+
+    - For unlabeled rows: ``G // 2`` weak views (tier 0, mild ±3% photometric jitter)
+      + ``G - G // 2`` strong views (tier 1, online photo aug + ``±strong_rot_deg`` rotation).
+    - For labeled rows in a mixed batch: repeats the clean image ``G`` times identically.
+    """
+    r = rng if rng is not None else random.Random()
+    B = int(images.shape[0])
+    G = int(group_size)
+    n_weak = max(1, G // 2) if G >= 2 else G
+    view_tiers = [0 if g < n_weak else 1 for g in range(G)]
+    views: List[torch.Tensor] = []
+    for b in range(B):
+        base = images[b]
+        if not unlabeled_flags[b]:
+            for _ in range(G):
+                views.append(base)
+            continue
+        for g in range(G):
+            if view_tiers[g] == 0:
+                # Weak view: tiny brightness/contrast jitter (±3%)
+                gain = 1.0 + r.uniform(-0.03, 0.03)
+                bias = r.uniform(-0.02, 0.02)
+                v = (base.float() * gain + bias).clamp(0.0, 1.0).to(dtype=base.dtype)
+                views.append(v)
+            else:
+                # Strong photo view: photo aug + ±strong_rot_deg rotation
+                v_cpu = apply_online_photo_aug(base.detach().cpu(), r).to(device=base.device, dtype=base.dtype)
+                ang = r.uniform(-abs(float(strong_rot_deg)), abs(float(strong_rot_deg)))
+                if abs(ang) < 0.25 * abs(float(strong_rot_deg)):
+                    ang = abs(float(strong_rot_deg)) * (1.0 if r.random() >= 0.5 else -1.0)
+                views.append(_rotate_chw_tensor(v_cpu, ang))
+    return torch.stack(views, dim=0), view_tiers
+
+
+_RUST_ASSEM_BIN_CACHE: Optional[Optional[Path]] = None
+
+
+def _find_assembly_serialize_bin() -> Optional[Path]:
+    global _RUST_ASSEM_BIN_CACHE
+    if _RUST_ASSEM_BIN_CACHE is not None:
+        return _RUST_ASSEM_BIN_CACHE
+    repo_root = Path(__file__).resolve().parents[2]
+    cands = [
+        repo_root / "converter" / "assembly-serialize" / "target" / "release" / "assembly-serialize.exe",
+        repo_root / "converter" / "assembly-serialize" / "target" / "release" / "assembly-serialize",
+        repo_root / "target" / "release" / "assembly-serialize.exe",
+        repo_root / "target" / "release" / "assembly-serialize",
+    ]
+    for p in cands:
+        if p.is_file():
+            _RUST_ASSEM_BIN_CACHE = p
+            return p
+    return None
+
+
+def check_bekern_rust_compile(
+    tokens: Sequence[str],
+    *,
+    bin_path: Optional[Path] = None,
+    timeout_s: float = 3.0,
+) -> bool:
+    """Validate a bekern rollout through Rust ``assembly-serialize bekern2musicxml``.
+
+    Falls back to ``PrefixState`` parse validation if the Rust binary is unavailable.
+    """
+    if not tokens:
+        return False
+    exe = bin_path if bin_path is not None else _find_assembly_serialize_bin()
+    if exe is None or not exe.is_file():
+        music = _strip_layer3_and_schema(tokens)
+        ok, n_notes, _, _ = rlvr_grpo._walk_parse_and_meter(music)
+        return bool(ok and n_notes >= 1)
+    import subprocess
+    import tempfile
+
+    text = " ".join(tokens)
+    tmp_dir = Path(os.environ.get("TMP") or os.environ.get("TEMP") or tempfile.gettempdir())
+    tmp_dir.mkdir(parents=True, exist_ok=True)
+    in_p = None
+    out_p = None
+    try:
+        with tempfile.NamedTemporaryFile(mode="w", suffix=".bekern", dir=str(tmp_dir), delete=False, encoding="utf-8") as f_in:
+            f_in.write(text)
+            in_p = Path(f_in.name)
+        out_p = in_p.with_suffix(".musicxml")
+        res = subprocess.run(
+            [str(exe), "bekern2musicxml", "--input", str(in_p), "--out", str(out_p)],
+            capture_output=True,
+            text=True,
+            timeout=float(timeout_s),
+        )
+        if res.returncode != 0 or not out_p.is_file():
+            return False
+        xml_head = out_p.read_text(encoding="utf-8", errors="ignore")[:512]
+        return "<score-partwise" in xml_head
+    except Exception:
+        return False
+    finally:
+        for p in (in_p, out_p):
+            if p is not None and p.is_file():
+                try:
+                    p.unlink()
+                except OSError:
+                    pass
+
+
+def compute_mvsc_group_rewards(
+    group_tokens: Sequence[Sequence[str]],
+    view_tiers: Sequence[int],
+    *,
+    terminated_eos_flags: Optional[Sequence[bool]] = None,
+    use_compile_gate: bool = True,
+    compile_fn: Optional[Callable[[Sequence[str]], bool]] = None,
+    cross_tier_weight: float = 1.5,
+    compile_edge_mult: float = 4.0,
+    min_notes_per_sys: int = 12,
+    max_rest_ratio: float = 0.35,
+    min_unique_tuples: int = 6,
+) -> Dict[str, Any]:
+    """Compute EXP-L6-MVSC 4-view symbolic self-consistency rewards for an unlabeled group.
+
+    - Pairwise symbolic similarity: ``S(i, j) = 0.60 * DP_Note_F1(i, j) + 0.40 * LCS(i, j)``
+    - Cross-tier (weak vs strong_photo) edge weight: ``1.5x``
+    - Rust ``assembly-serialize`` compile gate: ``4.0x`` edge weight when both compile
+      (uncompilable rollouts penalized ``0.25x``)
+    - Anti-collapse floor: ``>= 12`` notes/sys, ``rest_ratio <= 0.35``, ``>= 6`` unique
+      note tuples, plus group collapse guard (zeroes group if ``< 2`` rollouts pass floor).
+    """
+    G = len(group_tokens)
+    if G == 0:
+        return {"rewards": [], "compile_ok_rate": 0.0, "floor_pass_rate": 0.0, "group_collapsed": True}
+
+    c_fn = compile_fn if compile_fn is not None else check_bekern_rust_compile
+    music_list: List[List[str]] = []
+    bars_list: List[List[Counter]] = []
+    floor_ok: List[bool] = []
+    compile_ok: List[bool] = []
+
+    for g in range(G):
+        toks = list(group_tokens[g])
+        music = _strip_layer3_and_schema(toks)
+        music_list.append(music)
+        bars = rlvr_clean_verifier.parse_measure_notes(music)
+        bars_list.append(bars)
+
+        n_sys = 1 + sum(1 for t in music if t == rlvr_grpo.uni_omr.SYS_TOKEN)
+        note_counts = Counter()
+        for bc in bars:
+            note_counts.update(bc)
+        n_notes = sum(note_counts.values())
+        n_rests = sum(1 for t in music if t in ("rest", "bar-rest") or t.startswith("rest-"))
+        rest_ratio = float(n_rests) / float(max(1, n_notes + n_rests))
+        notes_per_sys = float(n_notes) / float(max(1, n_sys))
+        n_unique = len(note_counts)
+
+        ok_f = (
+            notes_per_sys >= float(min_notes_per_sys)
+            and rest_ratio <= float(max_rest_ratio)
+            and n_unique >= int(min_unique_tuples)
+        )
+        floor_ok.append(bool(ok_f))
+        compile_ok.append(bool(c_fn(toks)) if use_compile_gate else True)
+
+    floor_pass_rate = float(sum(floor_ok)) / float(G)
+    compile_ok_rate = float(sum(compile_ok)) / float(G)
+
+    # Group collapse guard: require >= 2 rollouts passing anti-collapse floor
+    if sum(floor_ok) < 2:
+        return {
+            "rewards": [0.0] * G,
+            "compile_ok_rate": compile_ok_rate,
+            "floor_pass_rate": floor_pass_rate,
+            "group_collapsed": True,
+        }
+
+    # Pairwise symbolic consensus matrix
+    sim_mat = [[0.0] * G for _ in range(G)]
+    for i in range(G):
+        for j in range(i + 1, G):
+            dp_f1 = rlvr_clean_verifier.compute_dp_note_f1(bars_list[i], bars_list[j])
+            lcs_s = rlvr_verifier.token_lcs_f1(music_list[i], music_list[j]) if hasattr(rlvr_verifier, "token_lcs_f1") else _sequence_lcs_f1(music_list[i], music_list[j])
+            s_ij = 0.60 * float(dp_f1) + 0.40 * float(lcs_s)
+            sim_mat[i][j] = s_ij
+            sim_mat[j][i] = s_ij
+
+    rewards: List[float] = []
+    for i in range(G):
+        if not floor_ok[i]:
+            rewards.append(0.0)
+            continue
+        num = 0.0
+        den = 0.0
+        for j in range(G):
+            if i == j:
+                continue
+            w = float(cross_tier_weight) if (view_tiers[i] != view_tiers[j]) else 1.0
+            if use_compile_gate and compile_ok[i] and compile_ok[j]:
+                w *= float(compile_edge_mult)
+            num += w * sim_mat[i][j]
+            den += w
+        score = num / max(1e-6, den)
+        if use_compile_gate and not compile_ok[i]:
+            score *= 0.25
+        if terminated_eos_flags is not None and not terminated_eos_flags[i]:
+            score *= UNLABELED_NO_EOS_MULT
+        rewards.append(float(max(0.0, min(1.0, score))))
+
+    return {
+        "rewards": rewards,
+        "compile_ok_rate": compile_ok_rate,
+        "floor_pass_rate": floor_pass_rate,
+        "group_collapsed": False,
+    }
+
+
+def _sequence_lcs_f1(a: Sequence[str], b: Sequence[str]) -> float:
+    """Fast banded LCS F1 fallback for MVSC pairwise symbolic consensus."""
+    na, nb = len(a), len(b)
+    if na == 0 and nb == 0:
+        return 1.0
+    if na == 0 or nb == 0:
+        return 0.0
+    # Cap length for O(1) ms speed on CPU
+    a_c, b_c = a[:512], b[:512]
+    m, n = len(a_c), len(b_c)
+    prev = [0] * (n + 1)
+    for i in range(m):
+        ai = a_c[i]
+        curr = [0] * (n + 1)
+        for j in range(n):
+            if ai == b_c[j]:
+                curr[j + 1] = prev[j] + 1
+            else:
+                v1, v2 = prev[j + 1], curr[j]
+                curr[j + 1] = v1 if v1 >= v2 else v2
+        prev = curr
+    return (2.0 * float(prev[n])) / float(m + n)
 
 
 # ---------------------------------------------------------------------------
@@ -1749,6 +2037,14 @@ class GRPOTrainerConfig:
     verifier_version: str = "v23"
     dense_prm: bool = False
     dense_prm_alpha: float = 0.35
+    unlabeled_multiview: bool = False
+    unlabeled_compile_gate: bool = False
+    mvsc_strong_rot_deg: float = 1.5
+    mvsc_cross_tier_weight: float = 1.5
+    mvsc_compile_edge_mult: float = 4.0
+    mvsc_min_notes_per_sys: int = 12
+    mvsc_max_rest_ratio: float = 0.35
+    mvsc_min_unique_tuples: int = 6
 
 
 def make_frozen_reference(model: nn.Module) -> nn.Module:
@@ -2044,7 +2340,18 @@ def grpo_rlvr_step(
         "voice_overflow_collapse_penalty",
     )
 
-    def _sample_and_score_once(temp_offset: float = 0.0) -> Tuple[Any, Dict[str, float], int, int, int, float, int, float, int, torch.Tensor, torch.Tensor, torch.Tensor]:
+    use_mvsc = bool(c.unlabeled_multiview) and any(unlabeled_flags)
+    mvsc_view_images: Optional[torch.Tensor] = None
+    mvsc_view_tiers: List[int] = [0] * G
+    if use_mvsc:
+        mvsc_view_images, mvsc_view_tiers = make_multiview_image_batch(
+            images,
+            G,
+            unlabeled_flags,
+            strong_rot_deg=float(c.mvsc_strong_rot_deg),
+        )
+
+    def _sample_and_score_once(temp_offset: float = 0.0) -> Tuple[Any, Dict[str, float], int, int, int, float, int, float, int, torch.Tensor, torch.Tensor, torch.Tensor, float, int]:
         temps = resolve_rollout_temperatures(
             c.temperature,
             G,
@@ -2064,6 +2371,7 @@ def grpo_rlvr_step(
             strict_grammar=c.strict_grammar,
             keep_ratio_override=c.keep_ratio_override,
             amp_dtype=amp_dtype,
+            view_images=mvsc_view_images,
         )
         loc_sums: Dict[str, float] = {k: 0.0 for k in metric_keys}
         loc_nc = 0
@@ -2073,6 +2381,9 @@ def grpo_rlvr_step(
         loc_unlab_cnt = 0
         loc_lab_sum = 0.0
         loc_lab_cnt = 0
+        loc_mvsc_comp_sum = 0.0
+        loc_mvsc_comp_cnt = 0
+        loc_mvsc_collapsed = 0
         rew_rows: List[List[float]] = []
 
         for b in range(B):
@@ -2082,7 +2393,37 @@ def grpo_rlvr_step(
                 loc_unlab += 1
             elif pr_b is not None and pr_b.is_neg_control:
                 loc_nc += 1
-            row_rewards: List[float] = []
+
+            if is_unlab and bool(c.unlabeled_multiview):
+                eos_flags_b = [
+                    bool(r_batch.terminated_eos[b, g].item())
+                    if r_batch.terminated_eos is not None
+                    else True
+                    for g in range(G)
+                ]
+                loc_eos += sum(1 for ef in eos_flags_b if ef)
+                mvsc_out = compute_mvsc_group_rewards(
+                    r_batch.decoded_tokens[b],
+                    mvsc_view_tiers,
+                    terminated_eos_flags=eos_flags_b,
+                    use_compile_gate=bool(c.unlabeled_compile_gate),
+                    cross_tier_weight=float(c.mvsc_cross_tier_weight),
+                    compile_edge_mult=float(c.mvsc_compile_edge_mult),
+                    min_notes_per_sys=int(c.mvsc_min_notes_per_sys),
+                    max_rest_ratio=float(c.mvsc_max_rest_ratio),
+                    min_unique_tuples=int(c.mvsc_min_unique_tuples),
+                )
+                row_rewards = [float(x) for x in mvsc_out["rewards"]]
+                loc_unlab_sum += sum(row_rewards)
+                loc_unlab_cnt += len(row_rewards)
+                loc_mvsc_comp_sum += float(mvsc_out["compile_ok_rate"])
+                loc_mvsc_comp_cnt += 1
+                if mvsc_out["group_collapsed"]:
+                    loc_mvsc_collapsed += 1
+                rew_rows.append(row_rewards)
+                continue
+
+            row_rewards = []
             for g in range(G):
                 eos_flag = (
                     bool(r_batch.terminated_eos[b, g].item())
@@ -2139,16 +2480,17 @@ def grpo_rlvr_step(
         adv_t = compute_advantages(rew_t, dr_grpo=c.dr_grpo, eps=c.adv_eps)
         g_std = rew_t.std(dim=-1, unbiased=False)
         act_mask = g_std >= 1e-4
+        loc_comp_rate = loc_mvsc_comp_sum / float(loc_mvsc_comp_cnt) if loc_mvsc_comp_cnt > 0 else 0.0
         return (
             r_batch, loc_sums, loc_nc, loc_unlab, loc_eos,
             loc_unlab_sum, loc_unlab_cnt, loc_lab_sum, loc_lab_cnt,
-            rew_t, adv_t, act_mask,
+            rew_t, adv_t, act_mask, loc_comp_rate, loc_mvsc_collapsed,
         )
 
     (
         rollouts, sums, n_neg_ctrl, n_unlabeled, n_eos,
         unlabeled_rew_sum, unlabeled_rew_cnt, labeled_rew_sum, labeled_rew_cnt,
-        rewards, advantages, active_group_mask,
+        rewards, advantages, active_group_mask, mvsc_compile_ok_rate, mvsc_collapsed_groups,
     ) = _sample_and_score_once(temp_offset=0.0)
 
     # Non-NC zero-variance retry at higher temperature (NC pages strictly bypass retry!)
@@ -2160,7 +2502,7 @@ def grpo_rlvr_step(
             (
                 rollouts, sums, n_neg_ctrl, n_unlabeled, n_eos,
                 unlabeled_rew_sum, unlabeled_rew_cnt, labeled_rew_sum, labeled_rew_cnt,
-                rewards, advantages, active_group_mask,
+                rewards, advantages, active_group_mask, mvsc_compile_ok_rate, mvsc_collapsed_groups,
             ) = _sample_and_score_once(temp_offset=float(r_idx) * float(c.zero_var_temp_step))
             if bool(active_group_mask.any().item()):
                 break
@@ -2229,6 +2571,7 @@ def grpo_rlvr_step(
             rollouts.seq_ids,
             keep_ratio_override=c.keep_ratio_override,
             amp_dtype=amp_dtype,
+            view_images=mvsc_view_images,
         )
     ref_log_probs = ref_log_probs.clone()
 
@@ -2238,6 +2581,7 @@ def grpo_rlvr_step(
         rollouts.seq_ids,
         keep_ratio_override=c.keep_ratio_override,
         amp_dtype=amp_dtype,
+        view_images=mvsc_view_images,
     )
 
     # EXP-L6-DensePRM: blend global outcome advantage with group-centered span advantage
@@ -2332,6 +2676,8 @@ def grpo_rlvr_step(
         "n_neg_ctrl": int(n_neg_ctrl),
         "n_unlabeled": int(n_unlabeled),
         "dense_prm_active_rows": int(dense_prm_active_rows),
+        "mvsc_compile_ok_rate": float(mvsc_compile_ok_rate),
+        "mvsc_collapsed_groups": int(mvsc_collapsed_groups),
         "seq_len": int(rollouts.seq_ids.shape[-1]),
         "rewards": rewards.detach(),
         "advantages": advantages.detach(),
@@ -2340,6 +2686,7 @@ def grpo_rlvr_step(
     if return_cache:
         stats["_ppo_cache"] = {
             "images": images.detach(),
+            "view_images": mvsc_view_images.detach() if mvsc_view_images is not None else None,
             "seq_ids": rollouts.seq_ids.detach(),
             "old_log_probs": rollouts.old_log_probs.detach(),
             "ref_log_probs": ref_log_probs.detach(),
@@ -2365,6 +2712,7 @@ def compute_ppo_epoch_loss(
         cache["seq_ids"],
         keep_ratio_override=cfg.keep_ratio_override,
         amp_dtype=amp_dtype,
+        view_images=cache.get("view_images"),
     )
     eff_clip_low = float(cfg.clip_eps) if cfg.clip_low is None else float(cfg.clip_low)
     eff_clip_high = float(cfg.clip_eps) if cfg.clip_high is None else float(cfg.clip_high)
@@ -3195,10 +3543,24 @@ def run_cpu_smoke(args: argparse.Namespace) -> Dict[str, Any]:
         verifier_version=str(getattr(args, "verifier_version", "v23")),
         dense_prm=bool(getattr(args, "dense_prm", False)),
         dense_prm_alpha=float(getattr(args, "dense_prm_alpha", 0.35)),
+        unlabeled_multiview=bool(getattr(args, "unlabeled_multiview", False)),
+        unlabeled_compile_gate=bool(getattr(args, "unlabeled_compile_gate", False)),
+        mvsc_strong_rot_deg=float(getattr(args, "mvsc_strong_rot_deg", 1.5)),
+        mvsc_cross_tier_weight=float(getattr(args, "mvsc_cross_tier_weight", 1.5)),
+        mvsc_compile_edge_mult=float(getattr(args, "mvsc_compile_edge_mult", 4.0)),
+        mvsc_min_notes_per_sys=int(getattr(args, "mvsc_min_notes_per_sys", 12)),
+        mvsc_max_rest_ratio=float(getattr(args, "mvsc_max_rest_ratio", 0.35)),
+        mvsc_min_unique_tuples=int(getattr(args, "mvsc_min_unique_tuples", 6)),
     )
     if grpo_cfg.dense_prm:
         print(
             f"[dense-prm] enabled (alpha={grpo_cfg.dense_prm_alpha:.2f}, nc_bypass_alpha=0.00, 0 extra fwd passes)"
+        )
+    if grpo_cfg.unlabeled_multiview:
+        print(
+            f"[mvsc] enabled (compile_gate={grpo_cfg.unlabeled_compile_gate}, "
+            f"rot=+/-{grpo_cfg.mvsc_strong_rot_deg:.1f}deg, cross_w={grpo_cfg.mvsc_cross_tier_weight:.2f}, "
+            f"comp_mult={grpo_cfg.mvsc_compile_edge_mult:.1f}x, floor: >={grpo_cfg.mvsc_min_notes_per_sys} notes/sys)"
         )
 
     sample_music = (
@@ -3420,10 +3782,24 @@ def train_grpo_rlvr(args: argparse.Namespace) -> None:
         verifier_version=str(getattr(args, "verifier_version", "v23")),
         dense_prm=bool(getattr(args, "dense_prm", False)),
         dense_prm_alpha=float(getattr(args, "dense_prm_alpha", 0.35)),
+        unlabeled_multiview=bool(getattr(args, "unlabeled_multiview", False)),
+        unlabeled_compile_gate=bool(getattr(args, "unlabeled_compile_gate", False)),
+        mvsc_strong_rot_deg=float(getattr(args, "mvsc_strong_rot_deg", 1.5)),
+        mvsc_cross_tier_weight=float(getattr(args, "mvsc_cross_tier_weight", 1.5)),
+        mvsc_compile_edge_mult=float(getattr(args, "mvsc_compile_edge_mult", 4.0)),
+        mvsc_min_notes_per_sys=int(getattr(args, "mvsc_min_notes_per_sys", 12)),
+        mvsc_max_rest_ratio=float(getattr(args, "mvsc_max_rest_ratio", 0.35)),
+        mvsc_min_unique_tuples=int(getattr(args, "mvsc_min_unique_tuples", 6)),
     )
     if grpo_cfg.dense_prm:
         print(
             f"[dense-prm] enabled (alpha={grpo_cfg.dense_prm_alpha:.2f}, nc_bypass_alpha=0.00, 0 extra fwd passes)"
+        )
+    if grpo_cfg.unlabeled_multiview:
+        print(
+            f"[mvsc] enabled (compile_gate={grpo_cfg.unlabeled_compile_gate}, "
+            f"rot=+/-{grpo_cfg.mvsc_strong_rot_deg:.1f}deg, cross_w={grpo_cfg.mvsc_cross_tier_weight:.2f}, "
+            f"comp_mult={grpo_cfg.mvsc_compile_edge_mult:.1f}x, floor: >={grpo_cfg.mvsc_min_notes_per_sys} notes/sys)"
         )
     if grpo_cfg.ppo_epochs <= 1 and grpo_cfg.clip_eps > 0.0:
         print(
@@ -3701,6 +4077,22 @@ def build_arg_parser() -> argparse.ArgumentParser:
         default=0.0,
         help="Fraction of GRPO prompts sampled from --unlabeled-hw-manifest (default: 0.0; recommended: 0.30).",
     )
+    ap.add_argument(
+        "--unlabeled-multiview",
+        action="store_true",
+        help="Enable EXP-L6-MVSC 4-view (2 weak + 2 strong photo/rot) symbolic self-consistency on unlabeled pages.",
+    )
+    ap.add_argument(
+        "--unlabeled-compile-gate",
+        action="store_true",
+        help="Enable Rust assembly-serialize compile_ok 4x edge weighting inside EXP-L6-MVSC.",
+    )
+    ap.add_argument("--mvsc-strong-rot-deg", type=float, default=1.5, help="Strong photo view ±rotation deg (default: 1.5).")
+    ap.add_argument("--mvsc-cross-tier-weight", type=float, default=1.5, help="Cross-tier (weak<->strong) consensus edge weight (default: 1.5).")
+    ap.add_argument("--mvsc-compile-edge-mult", type=float, default=4.0, help="Compile-verified edge multiplier (default: 4.0).")
+    ap.add_argument("--mvsc-min-notes-per-sys", type=int, default=12, help="MVSC anti-collapse min notes/system (default: 12).")
+    ap.add_argument("--mvsc-max-rest-ratio", type=float, default=0.35, help="MVSC anti-collapse max rest ratio (default: 0.35).")
+    ap.add_argument("--mvsc-min-unique-tuples", type=int, default=6, help="MVSC anti-collapse min unique pitch/dur tuples (default: 6).")
     ap.add_argument("--out-dir", type=str, default="out/grpo_rlvr", help="Output directory for checkpoints.")
     ap.add_argument(
         "--preset",
