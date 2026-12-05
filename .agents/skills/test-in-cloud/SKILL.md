@@ -73,10 +73,13 @@ All flagship Iter training runs (e.g. `Iter 15`, `Iter 16`, `Iter 17+`) **MUST**
 4. **Respect the 2-session Colab cap:**
    - Check `colab ls` before racing. If the overnight DAG queue holds 1 slot, the flagship Iter race uses the 2nd slot (stopping any losing session immediately). If 2 Colab slots are already full, stay on Local RTX 4080 SUPER and retry on backoff until a slot frees.
 5. **Mandatory Colab & HF hygiene:**
-   - **NO Modal** for flagship Iter training.
+   - **Strict `H100 -> A100` ONLY** for flagship Iter training & RLVR (**NO Modal**).
    - **NEVER use `colab upload` for large `.pt` checkpoints** — always restore from HF `checkpoints/<run_tag>/latest/` (or `--init-hf-path`).
-   - **ALWAYS strip `--channels-last`** on Colab `A100`/`H100` (causes fused-Adam resume crash on Colab; enforced by `iter_recipe.py`).
+   - **ALWAYS disable `--torch-compile` (`--torch-compile=false`) and strip `--channels-last`** on Colab `A100`/`H100` (causes fused-Adam resume crash and `>13m` step-1 Inductor stalls; enforced by `iter_recipe.py`).
+   - **Warm-A100 hot-swap (`-ReuseExistingSession`):** Reuse an active A100 session via `-ReuseExistingSession` for sequential runs to eliminate 503 provisioning waits (proven on `EXP-L5 -> EXP-Z1`).
+   - **RLVR step cap:** Default RLVR runs to **`400` steps** max (4/4 runs `EXP-L1/L2/L2b/L3` empirically peaked at `400` steps).
    - **ALWAYS run `hf_prune.py --apply --loop`** (`--prune-loop` in `run_colab_iter.py`) so overwritten rolling `latest/` LFS versions never push the private HF repo toward its 100 GB storage cap.
+   - **Kaggle `QUEUED` dataset-wedge escape:** If attaching a newly-created Kaggle dataset wedges a GPU kernel in `QUEUED` indefinitely, wait for dataset replication (`ready`) and launch under a **fresh kernel slug** (e.g. `Wave 11b` jumped to `RUNNING` in `~3 s`).
 
 ---
 

@@ -51,7 +51,7 @@ $S = [bigint]::Parse('09E3779B97F4A7C15', 'AllowHexSpecifier')
 $shardSeed = ([bigint]$MASTER_SEED + [bigint]$start_k * $S) % $M
 ```
 
-Keep `--suffix` identical on all shards (default `_degraded`) and use a
+Keep `--suffix` identical on all shards (default `_degraded`; for UniOMR training shards governed by [`VARIANCE.md`](../VARIANCE.md) §4.2, pass `--profile-mix variance_v4 --suffix _photo` so outputs end in `*_photo.jpg` with zero double-degradation) and use a
 distinct `--out-dir` per shard. Params files already carry the run suffix
 (`<stem>{suffix}_params.json`) so parallel passes never share them.
 

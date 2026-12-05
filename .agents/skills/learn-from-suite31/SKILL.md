@@ -25,9 +25,10 @@ description: >-
 3. **Verify hypotheses with 5-second CPU ablations — never guess.** Load the checkpoint on CPU (`CUDA_VISIBLE_DEVICES=""`) to measure exact `ink_recall`, border token theft, `max_keep_ratio` sweeps, and token-to-note waterfalls (`Tok F1 → PitchBag → Pitch+Dur → Strict Note F1`).
 4. **Keep the model learned, not heuristic.** Prefer fixing data, augmentation, router supervision, loss, and formal `bekern` FSA grammar over brittle inference-time pixel hacks.
 5. **Protect frozen evals & GPU.** Never touch `suite31_hw_manifest.json` or `gate20/test-8`; verify `0` eval overlap on any new training data; keep all forensic scouts strictly read-only and CPU-only.
-6. **Sealed `NorthStar-Vault-60` blind governance (MANDATORY):** **NEVER** eyeball, inspect per-page outputs, or tune heuristics/hyperparams on `NorthStar-Vault-60` — it is a promotion-only aggregate check (`eval_vault60_blind.py`). All per-page forensics stay strictly on `suite31_hw` and dev NorthStar packs (`v0.2`/`v0.3`).
+6. **Sealed `NorthStar-Vault-60` blind governance (MANDATORY):** **NEVER** eyeball, inspect per-page outputs, or tune heuristics/hyperparams on `NorthStar-Vault-60` — it is strictly a promotion-only aggregate check (`eval_vault60_blind.py`). All per-page forensics stay strictly on `suite31_hw` and active dev NorthStar v0.3 (`v0.2` retired).
 7. **Ban eval-slug targeting & PIL-clone NC mirroring (MANDATORY):** Never add training data targeting specific eval piece slugs/works or PIL-rendered clones of benchmark negative controls; fix general data distributions and real archival substrates instead.
 8. **Log `--raw-decode` heuristic debt on every promotion candidate:** Record `Δ_heur = NS_guarded - NS_raw` (alongside raw vs guarded `suite31_hw` Note F1) on every promotion candidate so inference heuristics never mask model regressions.
+9. **Verify `assembly-serialize.exe` freshness before EVERY eval (MANDATORY):** Check `converter/assembly-serialize/target/release/assembly-serialize.exe` build timestamp against `mscz-rs` `HEAD` and rebuild (`cargo build --release`) if stale before running `suite31_hw` or attributing `DecOK` / `bekern-decode` failures to the model.
 
 ---
 
@@ -77,7 +78,7 @@ Always split **Non-HW Printed** (`pieces 1..31`) and **Real Historical HW** (`pi
 ### Real Historical HW (3 Scouts)
 4. **HW Scout 1 — Worst vs Best Historical HW Eyeball & Loop Anatomy:**
    - Rank all 14 HW pieces (`pieces 32–45`); visually inspect 3 best vs 4 worst PNGs.
-   - Inspect exact decoded `bekern` tokens on looping/failing pieces (`sys=1`, `max_len`, `rc=1`) to expose grammar loopholes or OOD collapse.
+   - Inspect exact decoded `bekern` tokens on looping/failing pieces (`sys=1`, `max_len`, `rc=1`) to expose grammar loopholes or OOD collapse; check `DecodeGuardConfig.safe_sys_ceil_overrun` (`ceil(sys_count_pred) + 2`, `bdac136`) when diagnosing/fixing tail-loop & `DecOK` failures.
 5. **HW Scout 2 — Router & Visual Domain Autopsy on Real HW (CPU):**
    - Run checkpoint `InkTokenRouter` on CPU across 6 `suite31_hw` pages (`clean` + `photo`) vs synthetic HW vs composed real HW.
    - Measure `local_ink`, `saliency_logits`, `PgRec`, border/colorbar/sticky-note theft %, and test higher `max_keep_ratio` / contrast ablations.

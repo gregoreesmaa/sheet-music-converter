@@ -63,7 +63,7 @@ The following sources are **strictly quarantined** and hard-blocked as `[P0]` CI
 
 ### 3.3 Evaluation-Set Isolation Blocklist
 
-Training manifests are checked against the Global EvalBlocklist (`suite31_hw` 45 pieces, `OMR-NorthStar v0.2/v0.3` including v0.3 sibling `065-1-BH-004-violoncello`, `gate20`, and `mozart-k458`). Any match triggers an immediate `[P0]` `eval_leakage` failure (`exit 2`).
+Training manifests are checked against the Global EvalBlocklist (`suite31_hw` 45 pieces, `OMR-NorthStar v0.2/v0.3` including v0.3 sibling `065-1-BH-004-violoncello`, `Vault-60`, `gate20`, and `mozart-k458`). Any match triggers an immediate `[P0]` `eval_leakage` failure (`exit 2`).
 
 ---
 
@@ -100,7 +100,7 @@ To support EU AI Act Article 53(1)(d) general-purpose AI training-data transpare
    - `total_rows` and audited `manifests` list
    - `corpus_source_counts`: row counts per upstream archive/corpus
    - `license_breakdown`: row counts and shares per normalized license class + compliance pass/fail counts
-   - `era_breakdown`: row counts and shares across `<=18c`, `19c`, `20c_21c`, `unknown`
+   - `era_breakdown`: row counts and shares across `<=18c`, `19c`, `20c_21c` (including v4 sub-buckets `early_20c_1900_1959` & `contemporary_1960_2026`), `unknown`
    - `domain_breakdown`: row counts and shares across `printed`, `pre_engraved`, `hw_sim`, `real_hw_gold`, `real_hw_stitched`, `neg_control`
    - `p0_pass`: boolean gate verdict
 2. **`<out_dir>/cc_by_attributions.md`** — human-readable Markdown attribution notice enumerating all detected `CC-BY` corpora/sources in the audited manifests for direct inclusion in release bundles and `THIRD_PARTY_NOTICES.md`.

@@ -1,4 +1,4 @@
-# VARIANCE.md — Mandatory Training-Data Variance Standard (v4 — Zero-Surprise Joint-Coverage Production Standard, 2026-12-04)
+# VARIANCE.md — Mandatory Training-Data Variance Standard (v4 — Zero-Surprise Joint-Coverage Production Standard, 2026-12-04; impl synced 2026-12-05)
 
 > **Single source of truth** for training-data variance across **all** pipelines in `sheet-music-converter`: live printed re-renders (`score-render`, Verovio, OSMD), external pre-engraved scores, synthetic handwriting (`hw-score-sim`), real handwritten manuscripts (GOLD, IIIF, Noisy-Student, `real_hw_stitched`), and `neg_control`.
 >
@@ -103,9 +103,9 @@ Every primitive below MUST have `>= 15` pages & `>= 5` unique works in any full 
 - **Single-part edge headers, divisi & doubling:** Include 1-part sheets with page-1 top/edge instrument headers + `<transpose>` GT, `a2`/`div.`/`unis.` ensemble cues, and `>=2–3%` mid-piece pitched doubling (`"To Flute"`, `"Take Clarinet in Bb"`, `"Mut. in Cor Anglais"`) paired with `<inst-change>` + updated `<transpose>`. *(Native in `747`-vocab: `<transpose>` `-24..24`, `<inst-change>`, `<part_name>`, and mid-bar `<transpose>` emit — landed in `mscz-rs@c980f2a` & `bekern_full.py@c9cbe4d`.)*
 
 ### 1.4 Layer-3 Text Tags, Multilingual UTF-8 & Negative Controls
-- **`[P0]` Printed `<harm>` hygiene & PVG anti-shortcut:** `harmony_page_rate ∈ [0.08, 0.16]` (`HARM_RATE_MAX = 0.16`, raised from `0.10` to accommodate PVG/worship/lead-sheet/Big Band coverage) across all 3 live renderers + 1-staff & PVG; `0%` `<harm>` regex leaks (`^[A-G][#b]?...`).
+- **`[P0]` Printed `<harm>` hygiene & PVG anti-shortcut:** `harmony_page_rate ∈ [0.08, 0.16]` (`HARM_RATE_MIN = 0.08`, `HARM_RATE_MAX = 0.16` enforced in `audit_hw_variance.py`, raised from `0.10` to accommodate PVG/worship/lead-sheet/Big Band coverage) across all 3 live renderers + 1-staff & PVG; `0%` `<harm>` regex leaks (`^[A-G][#b]?...`).
 - **`[P0]` Positive `<frame>` chord-box anti-shortcut:** Render positive `<frame>` guitar chord-diagram boxes on **`>= 2.0%` of non-NC guitar/PVG/lead-sheet pages** (paired with `<harm>` text GT, `0` hallucinated notes) so chord diagrams stop acting as a `neg_control`-only visual shortcut.
-- **`[P0]` Unicode NFC normalization:** `100%` of UTF-8 text spans across all `<schema:full>` Layer-3 tags (`<sys_lyr>`, `<harm>`, `<tempo>`, `<dir>`, `<reh>`, `<fb>`, `<part_name>`) MUST be Unicode NFC-normalized (`unicodedata.normalize("NFC", s)`) — prevents precomposed `é` (`U+00E9`) vs. decomposed `e + U+0301` from splitting byte-level token probability.
+- **`[P0]` Unicode NFC normalization & corrupt-glyph strip:** `100%` of UTF-8 text spans across all `<schema:full>` Layer-3 tags (`<sys_lyr>`, `<harm>`, `<tempo>`, `<dir>`, `<reh>`, `<fb>`, `<part_name>`) MUST be Unicode NFC-normalized (`unicodedata.normalize("NFC", s)`) with corrupt `U+26A0` (`⚠`) / `U+FFFD` replacement characters stripped (`bekern_full.py@bdac136`) — prevents precomposed `é` (`U+00E9`) vs. decomposed `e + U+0301` from splitting byte-level token probability and blocks warning/replacement glyph leaks.
 - **`[P1]` All 6 Layer-3 tags (`<sys_lyr>`, `<harm>`, `<tempo>`, `<dir>`, `<reh>`, `<fb>`):**
   - `<harm>`: slash-bass (`G7/B`), altered tensions (`#9`/`b13`/`sus4`), `N.C.`, `>=15%` jazz shorthand (`Δ`/`ø`/`-7`), `>=8%` Continental `H`/`B` visual renders mapped to canonical targets.
   - `<fb>` (`>=4%` Baroque/continuo): multi-row stacks (`6/4`, `7/#5/3`), chromatic slashes/accidentals, extenders (`6___`).
@@ -137,6 +137,7 @@ Every primitive below MUST have `>= 15` pages & `>= 5` unique works in any full 
   - **Music Engraving Fonts (`printed`):** **`>= 25`** unique commercial-clean SMuFL/morphed/engraving music fonts (**`[P1]` target `>= 40`**), with **`>= 40%`** distinctive/morphed/non-standard designs (vintage, jazz/copyist, baroque, condensed/expanded/oblique/heavy/hairline/jittered; warn `< 35%`) and **`max_single_music_font_share <= 20%`** (warn `> 25%` — no `Leland`/`Bravura` monopoly!).
   - **Text / Lyric / Chord / Title Fonts (`printed`):** **`>= 40`** unique commercial-clean text fonts (**`[P1]` target `>= 75`**), with **`>= 45%`** distinctive/varied designs (vintage/gothic/handwritten/marker/display/condensed/slab/monospace + multilingual non-Latin) and **`max_single_text_font_share <= 15%`**.
   - **Rationale:** Forces the encoder to learn **topological/rough shapes** rather than memorizing exact `Leland`/`Bravura`/`Edwin` templates.
+  - **Implementation Status (2026-12-05):** `Font10x` zoo + `FontWave-Overnight-7k` verified across **`60` SMuFL music × `102` text fonts** (and `iter25` `62` × `115` combined); `font_diversity_v4` is wired into `audit_hw_variance.py`.
 
 ### 2.2 Layout Geometry, Page Positions & Structural Edge Cases (`[P1]`)
 
@@ -168,8 +169,9 @@ Every primitive below MUST have `>= 15` pages & `>= 5` unique works in any full 
 | **Substrates & Rastrum** | Built (binders/bleed: see §4.3) | Multi-mode `L*a*b*` paper + decoupled ink warmth; `>=35%` bright/off-white modern paper; `>=15%` spiral/3-hole & 20c–21c pads (green/cyan/faint-gray, lined/grid/freehand); `>=8%` digital tablet/stylus/e-ink; unused inter-system/trailing pre-ruled staves (non-GT, never whole-rests); rastrum 5-nib wobble vs. single-line drift; inter-staff collisions & right-margin extensions; iron-gall corrosion/pinholes (`<=10%`). |
 | **Allographs & Shorthand** | Built / small tweak | Right-margin *custodes*, H-shaped C-clefs, reversed-hook/Z quarter rests, single-digit meters (`3`, `2`), octave-doubled keys, omitted continuation clefs/keys; handwritten `%`/`//` ditto & *colla parte* (`c.B.`, `come sopra`, `unis.`). |
 | **Morphology & L3 Scripts** | Small tweak | Fast slash/tick heads, crescent hollow heads, curved beams, wrong-side stems, floating beams/flags, stacked seconds, displaced accidentals; 18c–19c cursive/Kurrent vs. 20c–21c ALL-CAPS copyist hand-lettering & everyday casual handwriting; zero-tofu OFL coverage (`>=2` Cyrillic, `>=1` Greek/CJK/Hebrew/Arabic). |
-| **Ductus, Multi-Scribe & Edits** | `<=6%` scratch; `<=5%` edits | Bidirectional slant (`>=15%` `|12°–28°|`, left-hand palm smear), draft vs. fair-copy, multi-scribe copyist + red/blue crayon & `Vi-de` marginalia, white-out/paste-overs/erased ghosts (excluded from GT). |
+| **Ductus, Multi-Scribe & Edits** | `<=6%` scratch (`hw-score-sim@461f8b5`); `<=5%` edits | Bidirectional slant (`>=15%` `|12°–28°|`, left-hand palm smear), draft vs. fair-copy, multi-scribe copyist + red/blue crayon & `Vi-de` marginalia, white-out/paste-overs/erased ghosts (excluded from GT); `scratch_out_prob <= 0.06` & `in_bar_crossout_prob <= 0.06` enforced in `hw-score-sim@461f8b5`. |
 
+- **`hw-score-sim@461f8b5` v4 Compliance Status (2026-12-05):** Strict `VARIANCE.md v4` compliance landed (`dc2b776` + 5-reviewer audit `461f8b5`): `scratch_out_prob <= 0.06`, `max_parts=24` (`T1_solo..T6_large_band_orch`), 6-line TAB (`clef-T-4/5/6`, `fret-*`, `hopo`, `bend`) & positive `<frame>` chord-box diagrams, true `clef-p-2` / `lines-1..4` percussion guard, `allow_non_gt_text=False`, `non_periodic_tile=True` default, 12-key `hw_meta` export, and bundled zero-tofu SIL-OFL-1.1 multilingual fonts (`e0d1210`).
 - **`[P2]` Stretch (`<=3%` combined):** Dark-mode tablet (`#121212`), whiteboard/chalkboard photos, beginner lettered/color-coded noteheads.
 
 ---
@@ -183,8 +185,8 @@ Every primitive below MUST have `>= 15` pages & `>= 5` unique works in any full 
 
 ### 4.2 Unified 65/35 Photo/Clean Parity, Profile Mix & Zero-Double-Deg Guard (`[P0]`)
 - **Effective phone-photo rate (enforced globally AND per clean-source domain):** `p_eff = p_off + (1 - p_off) * p_on ∈ [0.55, 0.68]` (`<=0.70` cap; target `65/35`; `p_on ∈ [0.60, 0.65]` when `p_off = 0`).
-- **`[P1]` Photo Profile Mix (`doc-photo-degrade`, sums to `100%` of photo rows):** **`65% SheetMusic`** + **`15% PhonePhoto`** + **`10% PhotocopyXerox`** + **`10% BookGutterBend`**.
-- **Zero-double-degradation:** `100%` offline `photo-degrade.exe --cpu` outputs end in `*_photo.jpg` (`0` double-deg rows; `0` false `_PRE_DEGRADED_RE` skips); **never** apply `do_archival` on real archival manuscripts or aged `hw-score-sim` pages.
+- **`[P1]` Photo Profile Mix (`doc-photo-degrade@435b102`, `--profile-mix variance_v4`, sums to `100%` of photo rows):** **`65% SheetMusic`** + **`15% PhonePhoto`** + **`10% PhotocopyXerox`** (flat-geometry: `0` 3D perspective/glare/vignette, `|rotation_deg| <= 1.5°`) + **`10% BookGutterBend`** (forced spine bend with `bend_spine_cx` biased to left/right edge gutter), with `capture_profile` and `binding_mode` recorded in `DegradeParams`.
+- **Zero-double-degradation:** `100%` offline `photo-degrade.exe --cpu` outputs (and repaired `hw-score-sim` batches via `repair_hwsim_batch.py`) MUST end in `*_photo.jpg` (`0` double-deg rows; `0` false `_PRE_DEGRADED_RE` skips); **never** apply `do_archival` on real archival manuscripts or aged `hw-score-sim` pages.
 
 ### 4.3 Real-World Capture Artifacts & Upper-Bound Caps (`[P1]`, `doc-photo-degrade`)
 
@@ -229,7 +231,7 @@ Every primitive below MUST have `>= 15` pages & `>= 5` unique works in any full 
 - **Canonicalization & Conflict Precedence:** Pin one `bekern_canon` version with `100%` idempotency (`canon(y) == y`); resolve identical/near-identical image GT collisions by `real_hw_gold > real_hw_stitched > real_hw_pseudo`; `0%` train/val/eval constituent strip overlap in `real_hw_stitched`.
 - **Pixel-Decode Hygiene:** `0` corrupt/truncated images, `0` unbaked EXIF orientation `≠ 1`, `0` uncomposited RGBA PNGs.
 - **Pseudo-Label Drift Guard:** `real_hw_pseudo <= 15%` (see §1.1), `0` recursive pseudo-on-pseudo, strict `min_mtp_acc >= 0.93` & `min_logprob >= -0.09`; `[P1]` rare-token retention audit (accidentals/tuplets/grace) vs. human HW.
-- **Layer-3 Non-Poisoning:** `layer_mask=15` iff all 6 L3 tags rendered (else `14`); `<schema:full>` on `bekerns[0]` only; `0` OOV; `100%` FSA; `<=3,950` tok/head; decorative text overlays `0.0`; XML sanitizer active.
+- **Layer-3 Non-Poisoning:** `layer_mask=15` iff all 6 L3 tags rendered (else `14`); `<schema:full>` on `bekerns[0]` only; `0` OOV; `100%` FSA; `<=3,950` tok/head; decorative text overlays `0.0`; XML sanitizer active; `U+26A0`/`U+FFFD` stripped (`bekern_full.py@bdac136`).
 
 ---
 
@@ -246,6 +248,7 @@ Every primitive below MUST have `>= 15` pages & `>= 5` unique works in any full 
 - **14-Field Canonical Row Schema (`[P0]` on new rows; legacy aliases supported):** `image`, `bekerns`, `layer_mask` (`15|14|0`), `domain` (`printed|pre_engraved|hw_sim|real_hw_gold|real_hw_pseudo|real_hw_stitched|neg_control`), `license`, `source_id`, `xml_ref` (`{sha256, xml_entry, page:[i,n], measures:[[s,e],...]} | null`), `generator` (`<family>@<ver>`), `capture` (`clean|photo`), `era` (`<=18c|19c|early_20c_1900_1959|contemporary_1960_2026|20c_21c|unknown`), `style`, `purpose`, `tier` (`T1_solo|T3_keyboard|T4_quartet_satb|T5_ensemble|T6_large_band_orch`), `orientation` (`portrait|landscape`). *(One deduplicated `.musicxml.gz` sidecar per `xml_ref.sha256`.)*
 - **`hw_meta` Provenance Sub-Schema (`[P1]` on `hw_sim` & `real_hw_*` rows):**
   `hw_meta: {era_bucket, substrate, paper_tone, binding, implement, nib_width_px, slant_deg, scribe_id, has_harm, is_tablet_stylus, font_family, photo_profile}` — enables deterministic zero-guesswork auditing of §0.2 Triple #8, §3.1 contemporary split (`early_20c_1900_1959` vs. `contemporary_1960_2026`), §3.2 substrates/implements, and §4.2 photo profile mix.
+- **2026-12-05 Implementation Status Snapshot:** `hw-score-sim@461f8b5` (strict v4 compliance, `scratch_out_prob <= 0.06`, `max_parts=24`, 6-line TAB & chord frames, 12-key `hw_meta`, zero-tofu OFL fonts) · `doc-photo-degrade@435b102` (`--profile-mix variance_v4`, flat `PhotocopyXerox`, edge-gutter `BookGutterBend`) · `audit_hw_variance.py` (`HARM_RATE_MIN=0.08`..`HARM_RATE_MAX=0.16`, v4 `T1_solo..T6_large_band_orch` tiers, `early_20c_1900_1959`/`contemporary_1960_2026` eras, `font_diversity_v4`) · `FontWave-Overnight-7k` (`60` SMuFL × `102` text) · `repair_hwsim_batch.py` (`*_photo.jpg` suffix rule) · `bekern_full.py@bdac136` (`U+26A0`/`U+FFFD` strip).
 
 ### 6.3 Pre-Training Gate Index (`audit_hw_variance.py --strict`, `< 50s` CPU / 60k rows)
 *(Single source of truth for numbers lives in §0 and Axes 1–6.2 above; this index maps every rule to its CI exit behavior.)*

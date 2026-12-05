@@ -18,7 +18,7 @@ description: >-
 
 ## Auth & CLI Setup
 
-- **Credentials file:** `~/.cache/huggingface/token` (or `HF_TOKEN` environment variable). **NEVER** commit tokens or print them to logs.
+- **Credentials file:** `~/.cache/huggingface/token` (or `HF_TOKEN` environment variable). **NEVER** commit tokens or print them to logs. **Do NOT override `HF_HOME`** to a custom directory without explicitly passing `HF_TOKEN` (a custom `HF_HOME` hides `%USERPROFILE%\.cache\huggingface\token` and triggers `401` on authenticated calls like `update_repo_settings`).
 - **CLI binaries (Windows `.venv`):** `.\.venv\Scripts\hf.exe` / `.\.venv\Scripts\huggingface-cli.exe`
 - **Quick auth check:**
   ```powershell
@@ -151,3 +151,6 @@ api.upload_folder(
   - **Symptom:** `huggingface_hub.errors.BadRequestError: Bad request for commit endpoint: Private storage limit reached for user gregoreesmaa, please upgrade your plan to increase your private storage limit` when uploading `exp_d3_hwsim_v0104_shard_03.tar` (344.5 MB), even though HEAD repo size was only `79.44 GB` (the remaining ~20+ GB is retained in Git-LFS commit history from overwritten rolling checkpoints/shards!).
   - **Behavior:** Large LFS uploads (`>10 MB`) fail with `BadRequestError`, while tiny non-LFS Git files (e.g., `1.2 MB` `.jsonl` manifests / `.json` summaries) still commit cleanly.
   - **Mitigation:** (1) Always embed `manifest_shard_XX.jsonl` inside every `.tar` shard AND catch HF upload errors cleanly (preserving fallback `.tar` shards in Kaggle `/kaggle/working/` up to 20 GB rather than double-crashing in `finally:`); (2) Periodically prune superseded datasets/checkpoints + call `HfApi().super_squash_history(...)` (only when no other active worker is pushing to the repo) to reclaim LFS history space below the 100 GB free private storage ceiling.
+- **2026-12-05 (`HF_HOME` auth-hiding `401` + public HF Dataset publishing standards):**
+  - **`HF_HOME` override hides saved token (`401`):** Overriding `HF_HOME` to a custom directory hides `%USERPROFILE%\.cache\huggingface\token` and causes HTTP `401` on authenticated API calls such as `update_repo_settings`. Keep the default `HF_HOME` for auth, or pass `HF_TOKEN` explicitly.
+  - **Public HF Datasets (Dataset Viewer + compliance):** Publish public datasets as sharded Parquet using native `datasets.Image()` columns so the live HF Dataset Viewer works out of the box, validate `README.md` YAML frontmatter against `/api/validate-yaml`, and direct rights/takedown requests to the HF Community tab / HF DMCA process (never include a personal email address).

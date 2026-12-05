@@ -63,9 +63,11 @@ For flagship Iter training runs (`Iter 15`, `Iter 16`, `Iter 17+`), **NEVER** bl
 4. **Respect the 2-session Colab cap:**
    - If the overnight queue holds 1 Colab slot, the flagship Iter race uses the 2nd slot (immediately releasing any unused loser session). If 2 slots are occupied, remain on Local RTX 4080 SUPER until a slot frees.
 5. **Mandatory Colab hygiene:**
-   - **NO Modal.**
+   - **Strict `H100 -> A100` ONLY** for flagship training & RLVR runs (**NO Modal**; do not silently downgrade flagship/RLVR runs to L4/T4).
    - **NEVER `colab upload` large `.pt` files** — always restore from HF `checkpoints/<run_tag>/latest/` (or `--init-hf-path`).
-   - **ALWAYS strip `--channels-last`** on Colab `A100`/`H100` (fused-Adam resume crash; enforced by `iter_recipe.py`).
+   - **ALWAYS disable `--torch-compile` (`--torch-compile=false`) and strip `--channels-last`** on Colab `A100`/`H100` (`--channels-last` causes fused-Adam resume crash; `--torch-compile` causes `>13m` step-1 Inductor stalls on variable-shape batches; enforced by `iter_recipe.py`).
+   - **Warm-A100 hot-swap (`-ReuseExistingSession`):** When transitioning sequentially between Colab runs on an already-provisioned A100, reuse the warm session via `-ReuseExistingSession` instead of tearing down and re-provisioning to eliminate 503 provisioning waits (proven on `EXP-L5 -> EXP-Z1`).
+   - **RLVR step cap:** Empirically cap RLVR runs at **`400` steps** by default (4/4 runs `EXP-L1/L2/L2b/L3` peaked at `400` steps).
    - **ALWAYS run `hf_prune.py` daemon** (`--prune-loop`) so overwritten `latest/` LFS versions never trip the 100 GB HF private storage cap.
 
 ---
@@ -128,3 +130,7 @@ For flagship Iter training runs (`Iter 15`, `Iter 16`, `Iter 17+`), **NEVER** bl
   - **Silent multi-hour `suite31_hw` evals inside `run_colab.py` (`i14-05`):** Running 3×90-page `model.generate(max_len=2048)` passes per arm (`RAW`, `EMA`, `INT4-dequant` = `270` pages/arm) on an `L4` takes `~2 hours/arm` (`~28 s/page` for `small_45m`) with zero stdout if no per-page progress is printed. Do NOT assume a session is hung just because stdout pauses after `step=1200/1200` — check whether a quick `colab exec --timeout 20` queues behind a busy kernel before touching it, and always print flushed progress every 10–15 pages in future eval loops.
 
 - **[2026-11-30] Silent checkpoint fallback + stale queue states:** `i15-05` requested `iter14_v2a_best`/`iter13_v2_best` (404 on Hub) and silently fell back to `iter12_v2_best` (step 20000), making all absolute numbers incomparable — run scripts must fail-closed on a 404 for the requested ckpt. `ColabRequestError: Failed to issue request POST/GET` and `RuntimeError: Connection was lost` leave queue items stuck at `RUNNING`/`FAILED` with no eval JSON; reconcile against HF `evals/` (a landed eval JSON with `status: completed` means the run finished even if queue says RUNNING).
+- **[2026-12-05] Strict `H100 -> A100`, warm-A100 hot-swap, and 400-step RLVR cap:**
+  - Flagship Colab runs MUST stay strictly `H100 -> A100` ONLY with `--torch-compile=false` and `--channels-last` OFF.
+  - Passing `-ReuseExistingSession` hot-swaps a follow-up run onto an already-warm A100 session, completely eliminating 503 provisioning wait (proven on `EXP-L5 -> EXP-Z1`).
+  - RLVR runs empirically peak at **`400` steps** across 4/4 runs (`EXP-L1/L2/L2b/L3`) — cap RLVR runs at `400` steps by default to avoid wasting CU past the peak.

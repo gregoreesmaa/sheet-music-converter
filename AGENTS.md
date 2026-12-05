@@ -112,13 +112,14 @@ resolves to the WSL stub and fails. Each crate also runs standalone —
 
 ## Split-off companion repos
 
-- The three sibling repos split off from this project are **OK to edit
+- The four sibling repos split off from this project are **OK to edit
   directly from within tasks in this repo** whenever engine fixes, new
   features, or optimizations belong upstream (never duplicate their engine
   code back into `sheet-music-converter`):
-  - `C:\Users\grego\projects\mscz-rs` (Rust MusicXML/MSCX/MSCZ + `bekern` crate)
-  - `C:\Users\grego\projects\hw-score-sim` (Python handwritten score simulator)
-  - `C:\Users\grego\projects\doc-photo-degrade` (Rust phone-photo degradation engine)
+  - `C:\Users\grego\projects\mscz-rs` (`mscz-rs@9f307b8` — Rust MusicXML/MSCX/MSCZ + `bekern` crate)
+  - `C:\Users\grego\projects\hw-score-sim` (`hw-score-sim@461f8b5` — Python handwritten score simulator)
+  - `C:\Users\grego\projects\doc-photo-degrade` (`doc-photo-degrade@435b102` — Rust phone-photo degradation engine)
+  - `C:\Users\grego\projects\omr-northstar` (`omr-northstar@07b61f5` — OMR-NorthStar v0.3 benchmark & evaluation harness)
 - Run the companion repo's test suite before committing/pushing, and use
   git attribution `Gregor Eesmaa <6941817+gregoreesmaa@users.noreply.github.com>`.
 
@@ -241,11 +242,21 @@ resolves to the WSL stub and fails. Each crate also runs standalone —
     (unbuffered stdout), keep VRAM `< 14 GB` (Windows WDDM silently swaps to
     system RAM instead of throwing OOM), and use PowerShell `;` (never `&&`).
 - **Active external `D:\tmp` data & checkpoint map (outside git — never delete):**
-  - Current WebUI / NorthStar champion (`EXP-L1 400`, promoted `50b2276`, `experiments/2026-12-02T23-05-exp-l1-grpo-rlvr-hw/OUTCOME.md`): NorthStar v0.2 `NS = NS_nc = 54.86`, `HWM 37.24`, `CFR_HWM 25.00%`, `4/4` NC PASS (`NMHR 0.0%`), `suite31_hw` `PR 0.9537/0.9538`, `HW14 0.3903/0.3392`, `HW11_valid 0.4724/0.4087` (`EXP-L1 800` `suite31_hw` HW champion: `HW11_valid 0.5019/0.4235`, `NS_nc 51.36`).
-  - Active Flagship Stage 2 (`iter19_s2`, Colab Slot 1 `iter19-slot1`, `experiments/2026-12-02T14-00-iter19-bekern-full-s1-s2/`): first unfrozen `bekern-full` + Layer-3 text run; `step_002000_ema.pt` verified at `PR 0.9795/0.9526`, `HW11_valid 0.4653/0.3999`, `NS = NS_nc = 51.98`, `CDR 91.29`, `RWP 90.88`, `S_expr_text 0.2566`, `median_wFPP 25.00`, `4/4` NC PASS.
-  - Active RLVR run (`EXP-L2`, Colab Slot 2, `10ffdf4`): `bekern-full` GRPO/RLVR warm-started from `iter19_s2 2k` EMA.
-  - `suite31_hw` OOD reports: `D:\tmp\uni-omr-suite31-ood\`; NorthStar v0.2 reports: `D:\tmp\northstar-eval-runs-v0.2\`.
-  - Active `iter19` unified full-page manifest (`49,647` rows, `9ccb69b`, `0` OOV, `0` eval overlap; archived `D:\tmp\uni_fullpage_iter16.jsonl`).
+  - **Live WebUI Default:** `EXP-L3 step_000400.pt` (`NS v0.3 = 55.77`, `HWM = 42.27 / 15.0% CFR`, `WebGPU 1.28 s` encode / `75.6 tok/s`).
+  - **New `24/24`-NC-Passing Champion:** `EXP-L5b step_000200.pt` (`v23` Dr. GRPO on `iter25_s2 6k`: `NS v0.3 = 55.06`, `M_geom = 69.91`, `Tier-W = 65.10`, `24/24 NC PASS`, `CDR 79.95`, `RWP 79.26`, `20c_21c 64.74`, `HW11v 0.5252/0.4658 100% DecOK`).
+  - **Best SFT (`iter25_s2 4k/6k` EMA):** `4k` EMA (`NS 54.18`, `ALS 89.53 / 0.00% CFR`, `HW11v 0.5425/0.4570`); `6k` EMA (`Tier-W 65.51`).
+  - **RLVR-Next (`train_grpo_rlvr.py`):** 400-step cap empirically confirmed (4/4 runs); `EXP-L6-DAPO` (`0f8519f`), `DensePRM` (`5370d45`), `MVSC` (`aa5a7d1`), and `Rev-SMC-2` hardening (`70c63ce`) all live (`75/75` pytest PASS).
+  - **Benchmark standard:** NorthStar **v0.3 (`261p`, `24/24` NC, `--no-strict-validate` on dev-v1)** + `suite31_hw` (`90p`) ONLY (v0.2 retired); reports in `D:\tmp\northstar-eval-runs-v0.3\` & `D:\tmp\uni-omr-suite31-ood\`.
+  - **Active Data Map (`D:\tmp\`):**
+    - `iter25` base (`25,453` rows, strict v4 EXIT 0)
+    - `FontWave-Overnight-7k` (`7,000p`, `60` SMuFL × `102` text)
+    - Repaired `EXP-D14..D16` (`27,000` `v0.10.19+` `synth_hw` pages)
+    - `Near-GOLD` (`+78` `real_hw_gold` + `+31` `pre_engraved` verified at `D:\tmp\near_gold_eyeball_audit\`)
+    - `Wave 12` (`+26` `pre_engraved` GOLD)
+    - `Wave 10` (`317`) + `Wave 11b` (`71` 100% multi-staff `real_hw_pseudo`)
+    - `rlvr_megacorp_unlabeled_10k.tar` (`10,000` music-only pure-HW pages, `12/12` eyeball QA, staged on HF)
+    - 3 public HF datasets (`Open Sheet Music Archive`)
+  - **Companion Repos Latest:** `mscz-rs@9f307b8`, `hw-score-sim@461f8b5`, `doc-photo-degrade@435b102`, `omr-northstar@07b61f5`.
   - Clean HW strips: `D:\tmp\real-hw-strips-iter7\` (`6,213` strips,
     `35.3%` real HW, `0` barline corruption, `0` `mozart-k458`).
   - Real HW sources: `D:\tmp\real-hw-train` (`36` Mozart SQ strips; exclude `hw-mozart-k458`),

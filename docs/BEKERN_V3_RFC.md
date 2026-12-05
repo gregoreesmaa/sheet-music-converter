@@ -1,7 +1,7 @@
 # RFC: `bekern-v3` Grammar & Vocabulary Migration (DEFERRED)
 
-- **Status:** `DEFERRED` — scheduled strictly for the post-`EXP-Z0` fresh backbone reset (`EXP-Z0` Arm C / `EXP-SSL-02`).
-- **Pre-Reset Freeze Rule:** Do **NOT** modify `bekern_full.py` vocabulary IDs `0..746` or break backward compatibility with `iter19..24` checkpoints before the backbone reset. Zero-retrain backward-compatible wins (`<print new-system="yes"/>` on `<sys>` breaks and parser-side `<empty>` decoding) have already shipped in `mscz-rs` (`2f07c32`).
+- **Status:** `DEFERRED` — scheduled strictly for a future fresh backbone/decoder reset (note: `EXP-Z0` closed with Arm A winning and Arm C `SigLIP2-SO400M-NaFlex` permanently discarded).
+- **Pre-Reset Freeze Rule:** Do **NOT** modify `bekern_full.py` vocabulary IDs `0..746` or break backward compatibility with `iter19..25+` checkpoints before a fresh backbone/decoder reset. Zero-retrain backward-compatible wins (`<print new-system="yes"/>` on `<sys>` breaks and parser-side `<empty>` decoding) have already shipped in `mscz-rs` (`2f07c32`).
 
 ---
 
@@ -38,8 +38,8 @@ While `bekern-full` (747-token vocab, Layers 0–3) unlocked full-page multi-sta
 
 ---
 
-## 3. Migration & Verification Gate (Paired with `EXP-Z0` Arm C / `EXP-SSL-02`)
+## 3. Migration & Verification Gate (Paired with Future Fresh Backbone/Decoder Reset)
 
 1. **Dual-Schema Support in `mscz-rs`:** Retain 100% backward compatibility for `<schema:v1>`, `<schema:v2a>`, and `<schema:full>` alongside the new `<schema:v3>` encoder/decoder; verify 100% round-trip parity (`Note F1 == 1.0`, `S_struct == 1.0`, `S_expr == 1.0`) on the full `mscz-rs` parity suite + `ds0001`/`ds0037`/`ds0409`.
 2. **Corpus Re-Tokenization:** Re-encode all verified commercial-clean manifests with `<schema:v3>` and pass `audit_hw_variance.py --strict` (0 OOV, 0 Vault-60 leakage).
-3. **Training Trigger:** Launch `bekern-v3` **only** when initializing the fresh post-`EXP-Z0` decoder/backbone (`EXP-Z0` Arm C / `EXP-SSL-02`). Promote only if `NorthStar-Vault-60` (`eval_vault60_blind.py`, both guarded and `--raw-decode`) strictly beats the `bekern-full` champion.
+3. **Training Trigger:** Launch `bekern-v3` **only** when initializing a fresh decoder/backbone reset. Promote only if `NorthStar-Vault-60` (`eval_vault60_blind.py`, both guarded and `--raw-decode`) strictly beats the `bekern-full` champion.

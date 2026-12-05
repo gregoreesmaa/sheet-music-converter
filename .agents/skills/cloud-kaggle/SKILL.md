@@ -123,3 +123,7 @@ Place this alongside your entrypoint script (e.g. `train_kaggle.py`) inside `<ke
 - **2026-12-03 (`omr-ns-v4-wave6-20c21c-full-t4` re-pushing a `QUEUED` GPU kernel consumes the 2nd batch GPU slot):**
   - **Root cause:** Re-pushing a `QUEUED` Kaggle GPU kernel creates a second queued batch GPU session (`v2`) without cancelling `v1`, immediately filling both free-tier batch GPU slots (`Maximum batch GPU session count of 2 reached`).
   - **Invariant:** Always wait for `kaggle datasets status <user>/<slug>` == `ready` BEFORE pushing a kernel that attaches a newly created Kaggle Dataset, and NEVER re-push a `QUEUED` GPU kernel while it is still waiting in Kaggle's queue.
+- **2026-12-05 (Dataset-replication `QUEUED` wedge, `pre_engraved` GOLD flags, and `hw-score-sim` runner invariants):**
+  - **Fresh-slug escape for wedged `QUEUED` GPU kernels:** Attaching a newly-created Kaggle dataset can wedge a GPU kernel in `QUEUED` indefinitely even after dataset replication finishes. Once `kaggle datasets status` is `ready`, launch under a **fresh kernel slug** (e.g. `Wave 11b`) — it jumps straight to `RUNNING` in `~3 s` instead of remaining wedged.
+  - **`pre_engraved` vintage print GOLD seeking:** MUST pass `--no-exclude-printed-suspects --no-printed-visual-gate --max-pure-white-frac 0.99` so vintage printed editions are not filtered out by the handwritten-only visual gates.
+  - **`hw-score-sim` Kaggle runners:** MUST preserve the `*_photo.jpg` filename suffix, pass `--profile-mix variance_v4`, and pass `style_dict=style_arg` to `build_hw_meta()`.

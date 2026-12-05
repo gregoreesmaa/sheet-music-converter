@@ -1,6 +1,6 @@
 # `bekern-full` Specification & Rollout Architecture
 
-**Status:** Hardened v1.0 Specification (incorporating all 10 red-team mitigations)  
+**Status:** Hardened v1.0 Specification — **LIVE in production (`iter19–iter25+`, `747`-token vocab in `tmp-train/mvd/bekern_full.py@bdac136` + `mscz-rs`, incl. `U+26A0`/`U+FFFD` Layer-3 strip)**  
 **Target Models:** `UniOMR v2` (`edge85m` `< 55 MB` WebGPU & `pro200m` server/desktop)  
 **Downstream Serializer:** `mscz-rs` (`bekern` → MusicXML 3.1 / MuseScore 4 `.mscz`)  
 **Vocab-Safety Foundation:** [`tmp-train/mvd/uni_omr_v2.py`](../tmp-train/mvd/uni_omr_v2.py)
@@ -130,7 +130,10 @@ Decoder final RMSNorm h (B, T, d_model)
 
 ---
 
-## 4. Rollout Roadmap (Iter 15 → Iter 16)
+## 4. Rollout Roadmap (Historical: Iter 15 → Iter 16; Shipped in Iter 19–25+)
+
+> [!NOTE]
+> The 2-stage rollout below is **complete**: `bekern-full` (`747`-token vocab) is active in production across `iter19–iter25+` and `EXP-L3..L5b` (exceeding the legacy `HWM >= 24.83` floor at `HWM 41.01–42.27` on NorthStar v0.3). Future grammar changes (`bekern-v3`) are deferred per [`BEKERN_V3_RFC.md`](BEKERN_V3_RFC.md).
 
 | Iteration | Architecture & Vocab | Active Scope | Promotion Gate |
 | :--- | :--- | :--- | :--- |

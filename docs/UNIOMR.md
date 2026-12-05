@@ -1,8 +1,8 @@
 # UniOMR — Unified Full-Page Optical Music Recognition
 
-**Code:** [`tmp-train/mvd/uni_omr.py`](../tmp-train/mvd/uni_omr.py) · **Evaluator:** [`tmp-train/mvd/eval_uni_suite31.py`](../tmp-train/mvd/eval_uni_suite31.py) · **FSA Grammar:** [`tmp-train/mvd/grammar.py`](../tmp-train/mvd/grammar.py)
+**Code:** [`tmp-train/mvd/uni_omr.py`](../tmp-train/mvd/uni_omr.py) · **RLVR-Next:** [`tmp-train/mvd/train_grpo_rlvr.py`](../tmp-train/mvd/train_grpo_rlvr.py) · **Evaluator:** [`tmp-train/mvd/eval_uni_suite31.py`](../tmp-train/mvd/eval_uni_suite31.py) · **FSA Grammar:** [`tmp-train/mvd/grammar.py`](../tmp-train/mvd/grammar.py)
 
-`UniOMR` is a single-stage, dynamic-resolution encoder–decoder OMR model that reads single-system strips and full pages natively — **with zero Stage-1 staff detector or system cropper** — and outputs `bekern` tokens separated by `<sys>` (`vocab_size = 182`). Its **`43.5M`-parameter core** quantizes to **`21.7 MB` INT4 / `43.5 MB` INT8**, fitting well inside our `< 55 MB` client-side browser WASM/WebGPU target.
+`UniOMR` is a single-stage, dynamic-resolution encoder–decoder OMR model that reads single-system strips and full pages natively — **with zero Stage-1 staff detector or system cropper** — and outputs `bekern` tokens separated by `<sys>`. Its compact core runs directly in the browser via **WebGPU** (current WebUI default `EXP-L3 step_000400.pt`: **`1.28 s` encode / `75.6 tok/s` decode**, `0` OOM).
 
 ---
 
@@ -41,49 +41,58 @@ bekern + <sys> sequence  ──▶  assembly-serialize  ──▶  MusicXML 3.1 
 
 ## 2. Training & Decoding Stack
 
+### 2.1 SFT & Decoding Core
 - **CASS (Curriculum/Confidence-Aware Scheduled Sampling) + Token Dropout (`tok_dropout=0.15`):** Combats teacher-forcing exposure bias on long multi-system sequences while forcing visual grounding over language-model hallucination.
-- **SWAD / Checkpoint Souping (`k=5`):** Averages checkpoints (`step 4000..12000`) for flatter minima and OOD stability.
-- **Formal `PrefixState` FSA Grammar (`--use-grammar`):** Constrains decoding to structurally valid `bekern` sequences with clean state resets on `<sys>` (non-strict FSA lifts `DecOK` to `100%` on printed pages without over-rejecting valid rhythms).
-- **MTP-4 Self-Speculative Decoding (`--use-mtp-spec`):** Drafts up to 4 tokens per forward pass using `mtp_heads` with exact greedy/FSA parity, yielding a **`~2.3–2.9×` speedup** (`~155 tok/s` standard greedy → **`447 tok/s`** with `88.6–89.3%` MTP acceptance on Iter 6 printed pages).
+- **SWAD / Checkpoint Souping & Policy EMA:** Averages checkpoints / maintains exponential moving averages for flatter minima and OOD stability.
+- **Formal `PrefixState` FSA Grammar (`--use-grammar`):** Constrains decoding to structurally valid `bekern` sequences with clean state resets on `<sys>`.
+- **MTP-4 Self-Speculative Decoding (`--use-mtp-spec`):** Drafts up to 4 tokens per forward pass using `mtp_heads` with exact greedy/FSA parity.
 - **SDPA Kernel Selection (`CUTLASS EFFICIENT_ATTENTION` vs cuDNN trap):** Under dynamic routing + multi-scale full pages + variable sequence lengths, cuDNN 9.10 SDPA recompiles a new CPU execution plan (`~640 ms/shape`) on every `(mem, T)` shape change — causing a **`49×` slowdown**. Explicitly prioritizing `SDPBackend.EFFICIENT_ATTENTION` (CUTLASS) with `MATH` fallback eliminates the stall completely.
+- **In-Browser WebGPU Deployment:** `EXP-L3 step_000400.pt` (current WebUI default) runs end-to-end in WebGPU at **`1.28 s` encode / `75.6 tok/s` decode (`0` OOM)**.
+
+### 2.2 RLVR-Next Post-Training Stack (`train_grpo_rlvr.py`)
+- **Dr. GRPO (`v23`) + DAPO Asymmetric Clipping (`0.20/0.28`):** Unbiased group-relative policy optimization with decoupled lower/upper clip bounds, multi-epoch updates (`--ppo-epochs`), token-level loss normalization (`--loss-norm token`), and **Policy EMA**.
+- **DensePRM:** Per-bar and per-system process rewards providing dense structural and musical credit assignment across full pages.
+- **MVSC (Multi-View Symbolic Self-Consistency):** 4-view symbolic self-consistency reward over unlabeled archival manuscripts (`rlvr_megacorp_unlabeled_10k.tar`), enabling post-training gains without paired ground truth.
 
 ---
 
 ## 3. Measured Benchmarks
 
-### 3.1 In-Distribution Validation Progression (Iter 1 → Iter 6)
+### 3.1 Current Champions & SFT Baselines (OMR-NorthStar v0.3 & `suite31_hw`)
 
-Measured on held-out in-distribution validation sets (`eval_summary.json`, `n=100` each):
+| Checkpoint | Role / Recipe | NorthStar `NS` | `M_geom` | `Tier-W` | `CDR` | `RWP` | `ALS` | `HWM` (`CFR`) | `NC` Pass (`NMHR`) | `suite31_hw` Printed (`C/P`) | `suite31_hw` `HW11_valid` (`C/P`) |
+| :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| **`EXP-L5b step_000200.pt`** | **All-Time `24/24`-NC Champion** (`v23` Dr. GRPO on `iter25_s2 6k`) | `55.06` | **`69.91`** | `65.10` | **`79.95`** | **`79.26`** | **`89.75`** | `41.99` (`25.0%`) | **`24/24` (`0.0%`)** | — | `0.5252` / **`0.4658`** (`100%/100%` DecOK) |
+| **`EXP-L3 step_000400.pt`** | **Current WebUI Default** (WebGPU `1.28 s` enc / `75.6 tok/s` dec, `0` OOM) | **`55.77`** | — | — | — | — | — | **`42.27` (`15.0%`)** | — | **`0.9739` / `0.9477`** | `0.5212` / `0.4368` |
+| **`iter25_s2 4k` EMA** | **Best SFT Baseline** (`0.00%` CFR on 43 ALS pages) | `54.18` | — | — | — | — | `89.53` | — | — | — | **`0.5425`** / `0.4570` |
+| **`iter25_s2 6k` EMA** | SFT Base for `EXP-L5b` | — | — | **`65.51`** | — | — | — | — | — | — | — |
 
-| Iter | Run | Key Change | Best Step | Printed Strip Tok F1 (SER) | HW Strip Tok F1 | Full-Page Tok F1 (SER) | Mean Val SER |
-| :---: | :--- | :--- | :---: | :---: | :---: | :---: | :---: |
-| **1** | `uni-omr-iter1-strip` | Baseline strip model (`stride=16`) | 6,000 | 0.4023 (`0.9485`) | 0.3200 | — | 1.1510 |
-| **2** | `uni-omr-iter2-s8` | Higher-res `stride=8` backbone | 1,000 | 0.4317 (`0.9217`) | 0.3552 | — | 1.0349 |
-| **3** | `uni-omr-iter3-pos2d` | Explicit 2D sinusoidal `pos2d` into memory | 10,000 | 0.5870 (`0.6998`) | 0.3586 | — | 0.9871 |
-| **4** | `uni-omr-iter4-mixed` | Mixed strips + full pages (`<sys>`) | 12,000 | 0.8230 (`0.3514`) | 0.5234 | 0.4837 (`0.7607`) | 0.7717 |
-| **5** | `uni-omr-iter5-fp1024` | `1024px` full pages + `tok_dropout=0.15` | 12,000 | 0.9235 (`0.1495`) | 0.6685 | 0.8275 (`0.3899`) | 0.5011 |
-| **6** | `uni-omr-iter6-clean` | `4×8` stride, high-pass BCE router, `MixStyle`, normalized `pos2d`, `1280px` | 12,000 | **0.9595** (`0.0766`) | **0.7772** | **0.8375** (`0.3625`) | **0.3872** |
+**`EXP-L5b step_000200.pt` detailed OMR-NorthStar v0.3 axes:**
+- `S_note = 0.8550` · `S_struct = 0.9021` · `S_expr_music = 0.8044` · `20c_21c = 64.74` · `median_wFPP = 16.50` · `M_geom = 69.91` (all-time record) · `24/24` NC PASS (`0.0% NMHR`).
 
-### 3.2 Unseen OOD `suite31_hw` Scoreboard (45 Pieces × Clean/Photo = 90 Pages)
+### 3.2 Public Hugging Face Datasets (`Open Sheet Music Archive` — `20,000` Pages)
 
-| Model / Decode Mode | Printed Clean Note F1 | Printed Photo Note F1 | HW Clean Note F1 | HW Photo Note F1 | Printed DecOK | Speed (Photo) | MTP Acc |
-| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| **Best 2-Stage (`Arm C` + `exp2B`)** | **0.7482** | 0.6949 | **0.0568** | **0.0387** | 100% | ~0.16 s/p | — |
-| `UniOMR` Iter 5 (greedy, `1024px`) | 0.2200 | 0.0335 | 0.0143 | 0.0056 | 77.4% | 153 tok/s | — |
-| `UniOMR` Iter 5 (`FSA + MTP-4`, `1024px`) | 0.2863 | 0.0407 | 0.0255 | 0.0077 | 100% / 90.3% | 363 tok/s | 78.1% |
-| `UniOMR` Iter 6 (`strict FSA + MTP-4`, `1280px`) | 0.6794 | 0.6719 | 0.0081 | 0.0055 | **100%** | 420 tok/s | 82.8% |
-| **`UniOMR` Iter 6 (`FSA + MTP-4`, `1280px`)** | **0.7014** | **0.7213** | 0.0101 | 0.0023 | **100%** | **447 tok/s** | **88.6%** |
+Published in Parquet + native `Image()` format alongside companion repos `mscz-rs`, `hw-score-sim`, `doc-photo-degrade`, and `omr-northstar`:
 
-### 3.3 Iter 6 Standout Printed Pieces (`suite31_hw`, Strict Note F1)
+| Dataset | Pages | Contents |
+| :--- | :---: | :--- |
+| **[`gregoreesmaa/archival-handwritten-music-10k`](https://huggingface.co/datasets/gregoreesmaa/archival-handwritten-music-10k)** | `10,000` | Real 18c–21c archival handwritten music manuscripts |
+| **[`gregoreesmaa/vintage-engraved-music-5k`](https://huggingface.co/datasets/gregoreesmaa/vintage-engraved-music-5k)** | `5,000` | Vintage engraved music plates |
+| **[`gregoreesmaa/synthetic-handwritten-music-5k`](https://huggingface.co/datasets/gregoreesmaa/synthetic-handwritten-music-5k)** | `5,000` | Paired `image` + `bekern` synthetic handwritten scores |
 
-| Tier | Pieces (Strict Note F1) |
-| :--- | :--- |
-| **Perfect (`1.000`)** | `repeats-melody`, `mozart-k458-1`, `airds-air`, `foster-leadsheet` |
-| **Near-Perfect (`0.92 – 0.97`)** | `bach-bwv66.6`, `schumann` (Lieder/piano), `haydn`, `joplin`, `chopin` |
+### 3.3 Historical Progression Archive (Early Iter 1–6)
+
+Early single-stage bootstrap milestones (`eval_summary.json` / `suite31_hw` legacy 182-vocab core):
+
+| Iter | Key Change | Printed Clean Note F1 | Printed Photo Note F1 | HW Clean Note F1 | HW Photo Note F1 |
+| :---: | :--- | :---: | :---: | :---: | :---: |
+| **2-Stage** | Best 2-Stage (`Arm C` + `exp2B`) | 0.7482 | 0.6949 | 0.0568 | 0.0387 |
+| **Iter 5** | `1024px` full pages + `tok_dropout=0.15` (`FSA + MTP-4`) | 0.2863 | 0.0407 | 0.0255 | 0.0077 |
+| **Iter 6** | `4×8` stride, high-pass BCE router, `MixStyle`, normalized `pos2d`, `1280px` | 0.7014 | 0.7213 | 0.0101 | 0.0023 |
 
 ---
 
-## 4. Key Forensic Lessons (Iter 5 & Iter 6)
+## 4. Historical Forensic Lessons (Early Iter 5 & Iter 6)
 
 Following the [`learn-from-suite31`](../.agents/skills/learn-from-suite31/SKILL.md) eyeball + CPU-ablation protocol uncovered five concrete root causes:
 
@@ -101,22 +110,15 @@ Following the [`learn-from-suite31`](../.agents/skills/learn-from-suite31/SKILL.
 
 ---
 
-## 5. Roadmap: Iter 7 & Future `~20M` Distilled Browser Student
+## 5. Future `~20M` Distilled Browser Student
 
-### Iter 7 (Next Immediate Run)
-1. **Fix `grammar.py` `CHORD` loop bug** + unit tests in `test_uni_decode.py` so OOD HW never loops to `max_len`.
-2. **Raise router capacity (`max_keep_ratio` `0.25 → 0.50+`)** and remove `128×` `pos2d` aliasing so dense 4–7 staff pages and crowded manuscripts retain `>= 98%` interior ink recall.
-3. **Clean-margin + dark-border parity augmentation** to close the clean-vs-photo inversion and lift Printed Clean past `0.85+` alongside Printed Photo.
-4. **Replace corrupted `hw-sim-v03` barlines** with clean barline-verified `hw-score-sim` renders + higher real historical HW sampling weight (strictly `0` overlap with `suite31_hw` and `gate20/test-8`).
-
-### Future `~20M` Distilled Browser Student
-Once `UniOMR` (`43.5M` teacher) clears `>= 0.90` Strict Note F1 across both printed and handwritten `suite31_hw`:
+Once `UniOMR` clears `>= 0.90` Strict Note F1 across both printed and handwritten `suite31_hw`:
 - **Knowledge distillation** (sequence-level + logit KD + MTP-4 heads) into a **`~20M`-parameter student** (`d_model=256`, `4` enc / `4` dec layers).
 - **Target browser footprint:** **`~10 MB` INT4 / `~20 MB` INT8** in ONNX / WebGPU / WASM — instant cold-start download and real-time full-page OMR on older laptops and mobile browsers.
 
 ---
 
-## 6. Iter 16 plan (2026-11-30): conservative `iter16a`, bekern-full deferred
+## 6. Historical Archive: Iter 16 Plan (2026-11-30)
 
 **Scope decision.** Iter 16 = *Iter 15 recipe + fixes* on the legacy 265-vocab `iter15_pro200m` preset
 (`tmp-train/mvd/iter_recipe.py`, recipe `iter16a`). bekern-full (746 vocab, 4 layers) is **not** trained now (-> Iter 17):

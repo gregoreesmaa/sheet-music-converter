@@ -5,6 +5,11 @@
 > **`mscz-rs`** (`C:\Users\grego\projects\mscz-rs`). Engine fixes, new notation
 > features, and optimizations belong upstream there rather than being
 > duplicated here.
+>
+> **Release binary freshness:** Whenever `mscz-rs` `HEAD` advances, rebuild
+> `target/release/assembly-serialize.exe` (`cargo build --release`) before
+> running `eval_northstar_runner.py` or `eval_uni_suite31.py` so evals never
+> silently execute against a stale binary.
 
 Rust lib + CLI that turns a flat note list into **MusicXML 3.1-first**
 notation plus a **loss table**, stage **validators**, and a **`.mscz`**

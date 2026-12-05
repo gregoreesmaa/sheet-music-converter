@@ -18,20 +18,29 @@ description: >-
 
 ## Core Principles (Standing Rules)
 
-1. **Full-spectrum NorthStar scoreboard — never cherry-pick `S_note`.** Always report the full headline composite (`NS Score`, `95% CI`, `Tier-Weighted NS`, `M_geom`, `Worst Stratum Q`, `CFR_max`), all 4 domain strata (`CDR`, `ALS`, `RWP`, `HWM`), `Δ_photo`, all 4 fidelity axes (`S_note`, `S_struct`, `S_expr`, `S_play`), human utility (`median_wFPP`, `mean_NTSR`, `NUPR`), and `Negative Controls (NMHR)`.
-2. **Never conflate a scorer or exporter bug with a model bug.** Every failure must be traced across the full chain: `raw PNG → UniOMR beKern → bekern2musicxml → MusicXML → cer.py / omr-northstar scorer`. Fix the exact layer that broke.
-3. **Visually eyeball actual PNGs and inspect raw `beKern` / MusicXML diffs (`read_file`).** Summary metrics hide catastrophic alignment bugs, silent `bekern2musicxml` drops, blank-page hallucinations, and archival scan failure modes.
-4. **Verify hypotheses with fast CPU ablations — never guess.** Run read-only CPU checks (`CUDA_VISIBLE_DEVICES=""`) to confirm whether a `CFR` spike comes from model decoding, XML serialization, or CER alignment.
-5. **Protect frozen evals & GPU.** Never modify frozen OMR-NorthStar ground-truth assets or manifests to flatter scores; verify `0` eval overlap on any training data; keep all 6 forensic scouts strictly read-only and CPU-only.
-6. **Sealed `NorthStar-Vault-60` blind governance (MANDATORY):** **NEVER** eyeball, inspect per-page outputs, or tune heuristics/hyperparams on `NorthStar-Vault-60` — it is strictly a promotion-only aggregate gate via `tmp-train/mvd/eval_vault60_blind.py` (`NS_vault`, `HWM_vault`, `CFR_HWM_vault`, `NC_pass_rate`, `ALS_vault`, `CDR_RWP_vault`). Any break-glass audit requires explicit `--break-glass-audit --break-glass-reason` and is logged append-only.
-7. **Ban eval-slug targeting & PIL-clone NC mirroring (MANDATORY):** Never curate training samples targeting specific NorthStar eval slugs/works or PIL-rendered synthetic clones of negative-control pages; improve general domain/era/substrate distributions instead.
-8. **Log `--raw-decode` heuristic debt (`Δ_heur`) on every promotion candidate:** Run both guarded and `--raw-decode` inference and report `Δ_heur = NS_guarded - NS_raw` on every promotion candidate so inference-time guards never silently mask model capability regressions.
+1. **NorthStar v0.3 (`261p`, `24/24` NC) is the sole active benchmark (`v0.2` retired).** Always pass `--no-strict-validate` on v0.3 `dev-v1` runs (required due to `omr-northstar@07b61f5`'s 15% normalized MuseScore-4 governance cap).
+2. **Verify `assembly-serialize.exe` freshness before EVERY eval (MANDATORY):** Always check `converter/assembly-serialize/target/release/assembly-serialize.exe`'s build timestamp against `mscz-rs` `HEAD` and rebuild (`cargo build --release`) if stale. A stale binary silently hid `mscz-rs@323dbf5` during `iter25` and corrupts Bucket B vs Bucket A attribution.
+3. **Full-spectrum NorthStar scoreboard — never cherry-pick `S_note`.** Always report the full headline composite (`NS Score`, `95% CI`, `Tier-Weighted NS`, `M_geom`, `Worst Stratum Q`, `CFR_max`), all 4 domain strata (`CDR`, `ALS`, `RWP`, `HWM`), `Δ_photo`, all 4 fidelity axes (`S_note`, `S_struct`, `S_expr`, `S_play`), human utility (`median_wFPP`, `mean_NTSR`, `NUPR`), and `Negative Controls (NMHR)`.
+4. **Never conflate a scorer or exporter bug with a model bug.** Every failure must be traced across the full chain: `raw PNG → UniOMR beKern → bekern2musicxml → MusicXML → cer.py / omr-northstar scorer`. Fix the exact layer that broke.
+5. **Visually eyeball actual PNGs and inspect raw `beKern` / MusicXML diffs (`read_file`).** Summary metrics hide catastrophic alignment bugs, silent `bekern2musicxml` drops, blank-page hallucinations, and archival scan failure modes.
+6. **Verify hypotheses with fast CPU ablations — never guess.** Run read-only CPU checks (`CUDA_VISIBLE_DEVICES=""`) to confirm whether a `CFR` spike comes from model decoding, XML serialization, or CER alignment.
+7. **Protect frozen evals & GPU.** Never modify frozen OMR-NorthStar ground-truth assets or manifests to flatter scores; verify `0` eval overlap on any training data; keep all 6 forensic scouts strictly read-only and CPU-only.
+8. **Sealed `NorthStar-Vault-60` blind governance (MANDATORY):** **NEVER** eyeball, inspect per-page outputs, or tune heuristics/hyperparams on `NorthStar-Vault-60` — it is strictly a promotion-only aggregate gate via `tmp-train/mvd/eval_vault60_blind.py` (`NS_vault`, `HWM_vault`, `CFR_HWM_vault`, `NC_pass_rate`, `ALS_vault`, `CDR_RWP_vault`). Any break-glass audit requires explicit `--break-glass-audit --break-glass-reason` and is logged append-only.
+9. **Ban eval-slug targeting & PIL-clone NC mirroring (MANDATORY):** Never curate training samples targeting specific NorthStar eval slugs/works or PIL-rendered synthetic clones of negative-control pages; improve general domain/era/substrate distributions instead.
+10. **Log `--raw-decode` heuristic debt (`Δ_heur`) on every promotion candidate:** Run both guarded and `--raw-decode` inference and report `Δ_heur = NS_guarded - NS_raw` on every promotion candidate so inference-time guards never silently mask model capability regressions.
 
 ---
 
-## Step 1 — Apples-to-Apples NorthStar Ledger
+## Step 1 — Apples-to-Apples NorthStar v0.3 Ledger
 
-Present a compact comparison table benchmarking **Previous UniOMR Iter(s) → Current UniOMR Iter → Competitors (`homr`, `Audiveris`, `oemer`) → `Oracle GT`** across every mandatory NorthStar metric:
+Present a compact comparison table benchmarking **Previous UniOMR Iter(s) → Current UniOMR Iter → Competitors (`homr`, `Audiveris`, `oemer`) → `Oracle GT`** on **NorthStar v0.3 (`261p`, `24/24` NC, `--no-strict-validate` on `dev-v1`)** across every mandatory NorthStar metric:
+
+### Active v0.3 Reference Anchors
+
+| Checkpoint | Benchmark | `NS Score` | `M_geom` | `NC Pass` | Notes |
+|---|---|---:|---:|---:|---|
+| **`EXP-L3 400`** | v0.3 (`261p`) | **55.77** | — | — | Current v0.3 `NS` headline champion |
+| **`EXP-L5b 200`** | v0.3 (`261p`) | **55.06** | **69.91** | **24/24** | High `M_geom` / clean `24/24` NC anchor |
 
 - **Headline Composite:** `NS Score`, `95% CI`, `Tier-Weighted NS`, `M_geom`, `Worst Stratum Q`, `CFR_max`.
 - **Per-Domain Breakdown (`Q / CFR`):** `CDR` (Clean Digital Renders), `ALS` (Archival Library Scans), `RWP` (Real-World Photos), `HWM` (Handwritten Manuscripts), plus `Δ_photo` (`CDR → RWP` / photo drop).
@@ -84,7 +93,7 @@ For each item, record: **Root Cause → Affected Metric(s) → Exact Bucket `(A/
 
 ## Step 4 — Verify, Commit & Feed Into Next Iteration
 
-1. **Zero-Drop Disposition Rule (act on ALL ready findings immediately):** Every finding across all 6 scouts MUST receive an explicit disposition — **`ACT-NOW`** (dispatched immediately in parallel CPU subagents across Buckets A/B/C/D without waiting for user prompting), **`DEFER-BLOCKED`** (genuine hard dependency such as frozen `v0.2` scorer or future GPU stage, logged in `todo.md`), or **`DROP`** (disputing/rejecting unnecessary or low-ROI recommendations is explicitly allowed — just state your evidence-backed rationale and log it in `todo.md`). **Never silently drop or park a ready finding.**
+1. **Zero-Drop Disposition Rule (act on ALL ready findings immediately):** Every finding across all 6 scouts MUST receive an explicit disposition — **`ACT-NOW`** (dispatched immediately in parallel CPU subagents across Buckets A/B/C/D without waiting for user prompting), **`DEFER-BLOCKED`** (genuine hard dependency such as frozen `v0.3` scorer or future GPU stage, logged in `todo.md`), or **`DROP`** (disputing/rejecting unnecessary or low-ROI recommendations is explicitly allowed — just state your evidence-backed rationale and log it in `todo.md`). **Never silently drop or park a ready finding.**
 2. **Unit-test every fix on CPU** before touching the GPU:
    - Run relevant unit suites (`test_uni_omr.py`, `test_uni_decode.py`, `bekern2musicxml` round-trip tests, `omr-northstar` / `cer.py` tests).
    - Re-score affected NorthStar pieces on CPU (or verify `Oracle GT == 1.0` for Bucket D harness fixes) to prove the fix works without regressions.

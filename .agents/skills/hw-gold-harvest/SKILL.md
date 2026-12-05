@@ -15,9 +15,10 @@ Real historical handwritten manuscripts are our highest-leverage training data f
 
 1. **Corpus Index (`D:\tmp\hw-align\digital_opening_100k_index.pkl.gz`):**
    - Index all properly labeled digital works (`bekern-v2a-cache`, `corpus100k`, `corpus10x`, `openscore-*`, `nifc-*`).
-   - **Mandatory Exclusions:** `hwsim_*`, `hw_sim_*`, `synth_*`, quarantined `corpus10x-NC` (`CC-BY-NC`), BnF Gallica (`debussy-omr`), unverified `openewld`, and every normalized slug in `suite31_hw_manifest.json` + `OMR-NorthStar v0.1` + `OMR-NorthStar v0.2` (plus `hw-mozart-k458`).
-   - **Commercial Allowlist Only:** Both the manuscript and matched digital score MUST satisfy the positive allowlist (`CC0 1.0`, `PDM 1.0`, `CC-BY 4.0`, `MIT`, `Apache-2.0`).
+   - **Mandatory Exclusions:** `hwsim_*`, `hw_sim_*`, `synth_*`, quarantined `corpus10x-NC` (`CC-BY-NC`), BnF Gallica (`debussy-omr`), unverified `openewld`, and every normalized slug in `suite31_hw_manifest.json` + `OMR-NorthStar v0.1` / `v0.2` / `v0.3` (plus `hw-mozart-k458`).
+   - **Commercial Allowlist Only:** Both the manuscript and matched digital score MUST satisfy the positive allowlist (`CC0 1.0`, `PDM 1.0`, `CC-BY 4.0`, `MIT`, `Apache-2.0`). For pre-vetted Public Domain vintage print archives in `tmp-train/mvd/align_gold_via_bekern.py`, pass `--allow-vetted-pd-archives` (`7090337`).
 2. **GOLD Match Gate (Zero-Noise PAE Incipit or Attractor-Guarded Fingerprint):**
+   - **Pre-filter pure-HW GOLD queues (`Wave 11b` finding):** Before running expensive alignment/eyeball passes, pre-filter candidate pairs by `digital_n_staves == ms_n_staves` and skip multi-movement operas/oratorios (which suffer massive false-positive / movement-drift waste).
    - **Anti-ostinato / entropy filter:** Reject incipits/queries with `unique_pitches < 4` or `nonzero_interval_frac < 0.45` (eliminates repeated-note bassline/ostinato collisions).
    - **Exact notation parity:** Require `work_key == query_key`, `norm_time(work_time) == norm_time(query_time)` (allowing `2/2` (`c/`) ↔ `4/4` (`c`) equivalence), and `delta_midi == 0` (exact non-transposed pitch).
    - **Alignment & rarity thresholds:** `n_notes >= 8`, `interval_f1 >= 0.85`, `rhythm_f1 >= 0.75`, and IDF-weighted `vote_score >= 3.0`.
@@ -57,9 +58,15 @@ Every genuine opening manuscript page typically fits **fewer measures and differ
 
 ---
 
-## Stage 4 — Spot Eyeball QA, Variance Audit Gate & Manifest Promotion
+## Stage 4 — 3-Way Visual Eyeball QA, Variance Audit Gate & Manifest Promotion
 
-1. **Visual Eyeball Spot-Check:** Open a sample of promoted pages (`read_file` on `.jpg` + sliced per-system `.txt`) to verify exact measure count, system count, key/clef/time, and check for manuscript-specific shorthands (e.g., beat-repeat slashes `//` vs written-out arpeggios, `8va` vs ledger lines).
+1. **3-Way Visual Eyeball Protocol (proven to rescue `+109` spotless GOLD pages from 598 near-GOLD candidates):**
+   Open manuscript `.jpg` + sliced per-system `.txt` / Verovio side-by-side render (`read_file`) to verify exact measure count, system count, key/clef/time, and check for manuscript-specific shorthands (e.g., beat-repeat slashes `//` vs written-out arpeggios, `8va` vs ledger lines), classifying every candidate into one of three dispositions:
+   - **`PROMOTE-AS-IS`:** Exact 1-to-1 visual and notation parity across all systems and bars.
+   - **`SURGICAL-FIX`:** Rescuable near-GOLD page fixed via targeted deterministic edits (`clef_swap`, `shift_bars`, `realign_window`, `fix_sys_breaks`, `slice_part`, `transpose_key`), which **MUST** pass both post-edit gates before promotion:
+     - **Gate 1 (Strict Rust Compile):** Pass strict `assembly-serialize.exe bekern2musicxml` compile (`0` errors, clean MusicXML round-trip).
+     - **Gate 2 (Post-Edit Verovio 1-to-1 Eyeball QA):** Re-render the edited label via Verovio and visually verify 1-to-1 side-by-side against the manuscript image.
+   - **`REJECT`:** Structural/edition mismatch, missing/damaged systems, or unrecoverable misalignment.
 2. **Mandatory Pre-Merge Variance Audit Gate (`audit_hw_variance.py`):**
    - Run `.\.venv\Scripts\python.exe tmp-train/mvd/audit_hw_variance.py <gold_manifest.jsonl> --out <audit.json>` before merging into any training manifest.
    - Verify: `0` commercial-allowlist license violations (`VARIANCE.md` §6.1), per-composer `<= 15%`, per-work `<= 5%`, and all 14 `VARIANCE.md` §6.2 canonical fields (incl. `capture`, `era`, `tier`, `orientation`) logged, and review the **Actionable Gap Report** (missing 19c–21c eras, `T4`/`T5`/`T3` tiers, styles/purposes) to steer the next GOLD & real-HW harvest wave.

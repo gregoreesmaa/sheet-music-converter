@@ -58,9 +58,10 @@ Before launching any 24k–64k flagship run (or after changing data loading, aug
 
 ### Axis 3 — Hardware-Tier Tuning (`iter_recipe.py` `PlatformProfile`)
 - **Windows RTX 4080 SUPER (16 GB, Ada SM 8.9):**
-  - **MANDATORY:** `--no-cudnn`, NCHW (NEVER `--channels-last` — Windows cuDNN 9.10 spends `~5.12 s` per unseen `(H, W)` shape recompiling `convolution_backward`, a **33.3×** slowdown).
+  - **MANDATORY:** `--no-cudnn`, NCHW (NEVER `--channels-last` — Windows cuDNN 9.10 spends `~5.12 s` per unseen `(H, W)` shape recompiling `convolution_backward`, a **33.3×** slowdown; `train_uni_v2.py` now enforces this guard on Windows).
   - Keep CUTLASS `EFFICIENT_ATTENTION` (NEVER force `CUDNN_ATTENTION`, **49×** slowdown).
   - Keep `fullpage_max_dim <= 1280`, `batch_size=1`, peak VRAM **`<= 13.8 GB`** (WDDM swap cliff).
+  - Keep `TMP`/`TEMP` on `D:\tmp` (`C:\Users\grego\projects` is on `D:` while `C:` holds dynamic `pagefile.sys`).
   - Launch with `.\.venv\Scripts\python.exe -u` (unbuffered stdout).
 - **Linux Colab A100 (40 GB, Ampere SM 8.0):**
   - Keep `--channels-last` **OFF** (causes fused-Adam resume crash on Colab; enforced by `iter_recipe.py`).
@@ -106,4 +107,5 @@ Before launching any 24k–64k flagship run (or after changing data loading, aug
 - **[2026-11-30] `iter_recipe.py` `local` `num_workers=2` bypassed `AsyncThreadPrefetcher`:** `train_uni_v2.py` only enables `AsyncThreadPrefetcher` when `prefetch_threads > 0 and args.num_workers == 0`. Setting `num_workers=2` on Windows forced `spawn` DataLoader without `persistent_workers` AND turned on `pin_memory=True` on Windows WDDM, while `prefetch_threads=4` still clamped `torch.set_num_threads(1)`.
 - **[2026-11-30] `mixed` curriculum 3× worker multiplication on Colab:** `strip`, `hw_strip`, and `fullpage` loaders each receive `num_workers` with `persistent_workers=True, prefetch_factor=4`, spawning `18` persistent workers on A100 (`num_workers=6`) and `24` on H100 (`num_workers=8`).
 - **[2026-12-03] Colab A100 Rounds 1–4 Speed Stack (`b1a0fac` + `37d3ff9`) measured `3.15×` end-to-end speedup (`0.100 -> 0.315 steps/s`, `3.17 s/step` on `iter22_s2`, `bs=2, ga=8`, `aniso-patch-merger`, `6144` mem tok, `4096` seq, `747`-vocab `bekern-full`):** Disabling `--torch-compile` (`overrides: ["torch-compile=false"]`) eliminated a reproducible `>13m` step-1 Inductor stall across 31 submodules on variable-shape multi-scale A100 batches while retaining 100% of Triton CE, cross-batch L3 packing, FlashAttention-2 Diff+CoordKey pad, BF16 GroupNorm (`-1 GB/sample`), `-1.6 GB` Muon VRAM, and zero-OOM stability.
+- **[2026-12-05] Windows disk layout & `train_uni_v2.py` cuDNN guard:** `C:\Users\grego\projects` is on `D:` while `C:` holds Windows' dynamic `pagefile.sys` — keep `TMP`/`TEMP` on `D:\tmp` so temp files never starve `C:`. `train_uni_v2.py` now enforces the `--no-cudnn` + NCHW guard on Windows automatically; still verify both flags in 20-step perf gates.
 - *(Amend this section immediately whenever any agent discovers a new perf bottleneck, profiler trap, or throughput win!)*

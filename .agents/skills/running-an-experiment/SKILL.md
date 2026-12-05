@@ -5,12 +5,12 @@ description: Mandatory lifecycle playbook for creating, tracking, checkpointing,
 
 # Running an Experiment (`experiments/`)
 
-Every experiment in `sheet-music-converter` — whether local (`RTX 4080 SUPER`) or cloud (`Modal`, `Kaggle`) — MUST live in its own timestamped folder under `experiments/` and follow this exact lifecycle.
+Every experiment in `sheet-music-converter` — whether local (`RTX 4080 SUPER`) or cloud (`Colab`, `Kaggle`, `Modal`) — MUST live in its own timestamped folder under `experiments/` and follow this exact lifecycle.
 
 Cross-references:
 - **Mandatory pre-launch perf gate (flagship `iter` runs):** `.agents/skills/optimize-training-perf/SKILL.md`
 - Cloud round-robin routing & platform rules: `.agents/skills/test-in-cloud/SKILL.md`
-- Provider playbooks: `cloud-modal`, `cloud-kaggle`, `cloud-huggingface`
+- Provider playbooks: `cloud-colab`, `cloud-kaggle`, `cloud-huggingface`, `cloud-modal`
 - Mandatory post-eval forensic loop: `.agents/skills/learn-from-suite31/SKILL.md`
 
 ---
@@ -109,3 +109,4 @@ Must record:
 - **Short-proxy EMA lag trap (`2026-11-26`, Exp 4 `ablation-muon-vs-adamw`):** Using `--gpu-ema-decay 0.997 --gpu-ema-every 5` on short from-scratch proxy runs (`<= 1,500` steps) yields only `<= 300` EMA updates, leaving `0.997^240 = 48.6%` of the EMA checkpoint at random step-0 initialization (which collapsed `AdamW` EMA `token_f1` from `0.3609` RAW to `0.0865` EMA). For short proxy runs (`<= 2,000` steps), use `--gpu-ema-decay 0.99 --gpu-ema-every 1` (at `1,200` steps `0.99^1200 = 5.8e-6`) and ALWAYS compare both RAW and EMA checkpoints in `## Scrutiny & Anomaly Check`.
 
 - **[2026-11-30] Eval harness honesty gotchas:** (1) `assembly-serialize bekern2musicxml --out` takes a DIRECTORY plus `--stem`; passing a file path makes it create a dir, `is_file()` is False and the pipeline silently uses the Python fallback converter (Iter15 64k NorthStar 9.65 vs true 31.35; old-watcher 1k-8k NS values are artifacts). Always report/assert `rust_pages == n_pages` in the NS report. (2) NC (negative-control) gate counts missing prediction files as PASS — treat as INCONCLUSIVE. (3) Compare NorthStar only on the same benchmark pack version (1.0.0 dev-v1 vs 0.2.0-local-pack differ by ~3 points) and the same resolution. (4) Proxy PROMOTEs (800-4k steps, 1 seed) must be re-checked at full scale before being treated as flagship evidence; HW sampling ratios need a rep-cap given tiny real-HW pools. (5) A/B claims must change one factor: cold-vs-warm start and a bug fix cannot be separated by comparing two different runs.
+- **[2026-12-05] Windows disk layout & cuDNN guard:** `C:\Users\grego\projects` is mounted on `D:` while `C:` holds Windows' dynamic `pagefile.sys` — keep `TMP`/`TEMP` (and all scratch/shard staging) on `D:\tmp` so temp spills never starve `C:` or `pagefile.sys`. Always verify `--no-cudnn` + NCHW on Windows local runs (`train_uni_v2.py` now enforces this guard automatically).

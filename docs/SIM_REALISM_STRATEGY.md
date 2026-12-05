@@ -1,9 +1,9 @@
 # Co-Evolutionary Simulator ↔ Classifier Realism Strategy
 
-**Status:** Active Grand Strategy (Iter 16+)  
-**Simulator:** `hw-score-sim` + `photo-degrade` (`doc-photo-degrade`)  
+**Status:** Active Grand Strategy (Iter 16+; `VARIANCE.md v4` impl synced 2026-12-05)  
+**Simulator:** `hw-score-sim@461f8b5` + `photo-degrade` (`doc-photo-degrade@435b102`)  
 **Benchmark Harness:** `hw_score_sim.realism_bench` (`python -m hw_score_sim.realism_bench`)  
-**Reference Real Corpus:** `D:\tmp\unlabeled-10k-real\rism_hw` (5,707 historical manuscripts) + archival Debussy/NIFC/PDM pages
+**Reference Real Corpus:** `D:\tmp\unlabeled-10k-real\rism_hw` (5,707 historical manuscripts) + internal eval-only archival Debussy/NIFC/PDM pages
 
 ---
 
@@ -81,4 +81,6 @@ Every classifier tier MUST pass the **5-repeat Real-vs-Real Null Control** (`|me
 
 *Root-cause note on `sp_px_p50 = 13.0` & `michelson = 0.159` after `photo-degrade`:* Replacing default `alternating_worn_rastrum` (`(1.14, 0.82, 1.22, 0.88, 1.18)` built-in `2×sp` modulation) with `uniform` staff line weights + `compact_12..18` layouts + bold `scan_ink` eliminated all clean-render harmonics (`clean sp_p50 = 7.0px`, `p10 = 6.0`, `p90 = 7.1`, `michelson = 0.250`, `prom = 0.523`). The residual `13.0px` (`2×sp`) & `0.159` contrast after `photo-degrade` are caused by `photo-degrade`'s default phone-photo preset (`scale ≈ 0.63×`, `blur_sigma ≈ 1.1`, `tilt_sigma ≈ 1.4`, `curl_px ≈ 21`, `rot = ±5°`, glare/shadow) attenuating the `7px` fundamental below the `0.70×` harmonic guard vs flatbed `rism_hw` scans. Tier-2/3 harness (`realism_bench_t2.py`) is also shipped in `5064b99` (with leak-free disjoint-group positive control, permuted null KID, and fixed `null_auc` reporting).
 
-Next priorities (v0.10): flatbed/archival-scan degradation preset (matching `rism_hw` scanner MTF instead of phone-photo tilt-blur/desk-pad), full-page framing/margin diversity (`fullpage=0.999`), and running full 200-page Tier-2 (`dinov2`) + Tier-3 (`512×128` strip) baseline once GPU training lock clears.
+Next priorities (v0.10+): flatbed/archival-scan degradation preset (matching `rism_hw` scanner MTF instead of phone-photo tilt-blur/desk-pad), full-page framing/margin diversity (`fullpage=0.999`), and running full 200-page Tier-2 (`dinov2`) + Tier-3 (`512×128` strip) baseline once GPU training lock clears.
+
+> **2026-12-05 Implementation Update:** `hw-score-sim@461f8b5` landed strict [`VARIANCE.md`](../VARIANCE.md) v4 compliance (`non_periodic_tile=True` default eliminating 256 px periodic tiling, `scratch_out_prob <= 0.06`, `max_parts=24`, 6-line TAB & positive `<frame>` chord-box diagrams, true `clef-p-2`/1–4-line percussion, 12-key `hw_meta`, and bundled zero-tofu SIL-OFL-1.1 multilingual fonts), and `doc-photo-degrade@435b102` landed `--profile-mix variance_v4` (`65% SheetMusic` / `15% PhonePhoto` / `10%` flat-geometry `PhotocopyXerox` / `10%` edge-gutter `BookGutterBend`).

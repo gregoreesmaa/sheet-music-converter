@@ -5,35 +5,49 @@
 A permissive-licensed (`MIT / BSD / Apache / CC0 / CC-BY / PD` — zero AGPL/GPL in training or inference) optical music recognition (OMR) system and synthetic training-data factory built in **Rust** and **PyTorch**.
 
 - **Accuracy target:** `>= 0.90` Strict Note F1 (`0` median fixes/page) across clean prints, phone photos, and handwritten manuscripts.
-- **Deployment target:** Autonomous, zero-human-in-the-loop transcription compact enough for **old-device in-browser WASM/WebGPU** execution (`< 55 MB` budget; current `UniOMR` core is **`43.5M` params ≈ `21.7 MB` INT4 / `43.5 MB` INT8**).
+- **Deployment target:** Autonomous, zero-human-in-the-loop transcription compact enough for **in-browser WASM/WebGPU** execution (`< 55 MB` core budget; current WebUI default `EXP-L3 step_000400.pt` runs in WebGPU at **`1.28 s` encode / `75.6 tok/s` decode**, `0` OOM).
 
 ---
 
-## Measured `suite31_hw` Scoreboard (45 Unseen Pieces × Clean/Photo = 90 Pages)
+## Measured Scoreboard (OMR-NorthStar v0.3 & `suite31_hw`)
 
-Apples-to-apples **Strict Musical Note F1** (exact pitch, duration, onset, and voice via `assembly-serialize` + `eval-harness`) on `data-gen/score-corpus/suite31/suite31_hw_manifest.json` (31 unseen printed pieces + 14 unseen historical handwritten pieces):
+Apples-to-apples **OMR-NorthStar v0.3** (via companion [`omr-northstar`](https://github.com/gregoreesmaa/omr-northstar)) and **`suite31_hw`** Strict Musical Note F1 (`data-gen/score-corpus/suite31/suite31_hw_manifest.json`):
 
-| Model / Pipeline | Params / Size (INT4) | Printed Clean | Printed Photo | HW Clean | HW Photo | Printed DecOK | Speed |
+| Checkpoint | Role / Recipe | NorthStar `NS` | `M_geom` / `Tier-W` | `HWM` (`CFR`) | `NC` Pass (`NMHR`) | `suite31_hw` Printed (`Clean/Photo`) | `suite31_hw` `HW11_valid` (`Clean/Photo`) |
 | :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: |
-| **Best 2-Stage (`Arm C` + `exp2B`)** (`StaffUNet2D` → `MvdNet`) | 2-stage pipeline | **0.7482** | 0.6949 | **0.0568** | **0.0387** | 100% | ~0.16 s/page |
-| **`UniOMR` Iter 5** (`stride=8`, `FSA + MTP-4`, `1024px`) | `43.5M` (`21.7 MB`) | 0.2863 | 0.0407 | 0.0255 | 0.0077 | 100% / 90.3% | ~355 tok/s |
-| **`UniOMR` Iter 6** (`4×8`, `FSA + MTP-4`, `1280px`, zero Stage-1) | `43.5M` (`21.7 MB`) | 0.7014 | **0.7213** | 0.0101 | 0.0023 | **100%** | **447 tok/s** |
+| **`EXP-L5b step_000200.pt`** | **All-Time `24/24`-NC Champion** (`v23` Dr. GRPO on `iter25_s2 6k`) | `55.06` | **`69.91`** / `65.10` | `41.99` (`25.0%`) | **`24/24` (`0.0%`)** | — | `0.5252` / **`0.4658`** (`100%/100%` DecOK) |
+| **`EXP-L3 step_000400.pt`** | **Current WebUI Default** (WebGPU `1.28 s` enc / `75.6 tok/s` dec) | **`55.77`** | — | **`42.27` (`15.0%`)** | — | **`0.9739` / `0.9477`** | `0.5212` / `0.4368` |
+| **`iter25_s2 4k` EMA** | **Best SFT Baseline** (`ALS 89.53`, `0.00%` CFR on 43 ALS pages) | `54.18` | — | — | — | — | **`0.5425`** / `0.4570` |
+| **`iter25_s2 6k` EMA** | SFT Base for `EXP-L5b` | — | — / **`65.51`** | — | — | — | — |
 
-> **Highlight:** In a single iteration (Iter 5 → Iter 6), **`UniOMR`** — a single-stage, zero-cropper full-page model — jumped **`+0.6806` on Printed Photo (`0.0407 → 0.7213`)**, **beating our best 2-stage pipeline (`0.6949`)** with `100%` printed `DecOK` and `1.000` Strict Note F1 on `repeats-melody`, `mozart-k458-1`, `airds-air`, and `foster-leadsheet`. See [`docs/UNIOMR.md`](docs/UNIOMR.md) for the full architecture, forensic lessons, and Iter 7 plan.
+> **Highlights:** `EXP-L5b step_000200.pt` sets all-time records on `M_geom = 69.91`, `ALS = 89.75`, and `HW11_valid` photo (`0.4658`) with `24/24` negative-control pass (`0.0% NMHR`), `CDR = 79.95`, `RWP = 79.26`, `S_note = 0.8550`, `S_struct = 0.9021`, `S_expr_music = 0.8044`, `20c_21c = 64.74`, and `median_wFPP = 16.50`. See [`docs/UNIOMR.md`](docs/UNIOMR.md) for the full architecture, RLVR-Next stack (`train_grpo_rlvr.py`), and benchmark breakdown.
+
+---
+
+## Public Datasets (`Open Sheet Music Archive` — `20,000` Pages)
+
+Published on Hugging Face in Parquet + native `Image()` format:
+
+| Dataset | Size | Description |
+| :--- | :---: | :--- |
+| **[`gregoreesmaa/archival-handwritten-music-10k`](https://huggingface.co/datasets/gregoreesmaa/archival-handwritten-music-10k)** | `10,000` pages | Real 18c–21c archival handwritten music manuscripts |
+| **[`gregoreesmaa/vintage-engraved-music-5k`](https://huggingface.co/datasets/gregoreesmaa/vintage-engraved-music-5k)** | `5,000` pages | Vintage engraved music plates |
+| **[`gregoreesmaa/synthetic-handwritten-music-5k`](https://huggingface.co/datasets/gregoreesmaa/synthetic-handwritten-music-5k)** | `5,000` pages | Paired `image` + `bekern` synthetic handwritten scores |
 
 ---
 
 ## Ecosystem & Repository Layout
 
-Three standalone engines split out into dedicated companion repositories, paired with the Rust data-gen/converter crates and neural OMR trainer in this repo:
+Four standalone companion repositories pair with the Rust data-gen/converter crates and neural OMR trainers in this repo:
 
-### Extracted Companion Repos
+### Companion Repos
 
 | Repository | Language | Role |
 | :--- | :---: | :--- |
 | **[`mscz-rs`](https://github.com/gregoreesmaa/mscz-rs)** | Rust | MusicXML 3.1/4.0 ↔ MuseScore 4 (`.mscx` / `.mscz`) serializer, validator, and `bekern` notation compiler |
 | **[`hw-score-sim`](https://github.com/gregoreesmaa/hw-score-sim)** | Python | Multi-style vector-stroke handwritten sheet-music simulator (polyphony, slurs, tuplets, lyrics, `bekern` export) |
 | **[`doc-photo-degrade`](https://github.com/gregoreesmaa/doc-photo-degrade)** | Rust | Deterministic CPU/WGPU phone-photo degradation engine (paper aging, bend, perspective, optics, noise, UV masks) |
+| **[`omr-northstar`](https://github.com/gregoreesmaa/omr-northstar)** | Python | Multi-tier OMR-NorthStar v0.3 benchmark suite (`CDR`, `RWP`, `ALS`, `HWM`, negative controls, weighted fixes/page) |
 
 ### In-Repo Rust Crates & Neural Trainer
 
@@ -51,7 +65,7 @@ Three standalone engines split out into dedicated companion repositories, paired
 | `converter/assembly-serialize` | Note list / `bekern` → MusicXML 3.1 (4.0 opt-in) + validators → `.mscx` / `.mscz` |
 | `converter/eval-harness` | Clean-room `strict-f1`, `strict-xml`, and `notation-f1` musical evaluators |
 | `converter/pipeline-orchestrator` | Std-only, zero-dep converter orchestrator (`ingest → layout → symbols → serialize`) |
-| `tmp-train/mvd/` | Neural OMR trainers & evaluators: **`uni_omr.py`** (`UniOMR`), `eval_uni_suite31.py`, `grammar.py`, `model.py`, `train.py` |
+| `tmp-train/mvd/` | Neural OMR trainers & evaluators: **`uni_omr.py`** (`UniOMR`), **`train_grpo_rlvr.py`** (RLVR-Next Dr. GRPO / DAPO / DensePRM / MVSC), `eval_uni_suite31.py`, `grammar.py` |
 
 ---
 
@@ -84,7 +98,7 @@ bash scripts/run-converter.sh converter/pipeline-orchestrator/test-musicxml.toml
 
 # 3. Evaluate UniOMR on the 45-piece (90-page) suite31_hw benchmark with FSA grammar + MTP-4
 .\.venv\Scripts\python.exe tmp-train/mvd/eval_uni_suite31.py \
-    --ckpt D:/tmp/mvd-runs/uni-omr-iter6-clean/uni_omr_best.pt \
+    --ckpt <path/to/checkpoint.pt> \
     --max-dim 1280 --max-len 3072 --use-grammar --use-mtp-spec --device cuda \
     --out D:/tmp/uni-omr-suite31-ood/eval_out.json
 
@@ -99,7 +113,7 @@ cargo test --manifest-path converter/eval-harness/Cargo.toml
 
 ## Key Documentation
 
-- **[`docs/UNIOMR.md`](docs/UNIOMR.md)** — Complete `UniOMR` technical architecture, Iter 1–6 benchmarks, forensic lessons, and Iter 7 + `~20M` browser-student roadmap.
+- **[`docs/UNIOMR.md`](docs/UNIOMR.md)** — Complete `UniOMR` architecture, SFT + RLVR-Next (`train_grpo_rlvr.py`) stack, OMR-NorthStar v0.3 / `suite31_hw` benchmarks, and public datasets.
 - **[`AGENTS.md`](AGENTS.md)** — Repository architecture, determinism/resume contracts, companion repo rules, and engineering conventions.
 - **[`goal.md`](goal.md)** — Active session goals, accuracy gates, and standing rules.
 - **[`todo.md`](todo.md)** — Master task checklist and ordered workstreams.
