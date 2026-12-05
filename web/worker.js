@@ -2687,6 +2687,27 @@ async function handleInit(msg = {}) {
       let loaded = false;
 
       if (selected && selected.target === 'webgpu') {
+        const preRequestedMaxDim = Math.max(Number(state.vocab.maxDim || state.modelIo.max_dim || 1536), 1536);
+        const preSafeDim = computeSafeWebGpuMaxDim({
+          backend: 'webgpu',
+          requestedMaxDim: preRequestedMaxDim,
+          maxStorageBufferBindingSize: state.capabilities.limits?.maxStorageBufferBindingSize ?? null,
+          maxBufferSize: state.capabilities.limits?.maxBufferSize ?? null,
+          nHeads: state.vocab.nHeads || state.modelIo.n_heads || 12,
+          anisoPatchMerger: Boolean(v2Manifest.model?.aniso_patch_merger),
+          chunkedSdpaQ: selected.entry?.chunked_sdpa_q ?? null,
+        });
+        if (preSafeDim.shouldFallbackToWasm) {
+          sendWorkerLog(
+            'warn',
+            `WebGPU maxStorageBufferBindingSize=${state.capabilities.limits?.maxStorageBufferBindingSize || 0} too small (rawSafeDim=${preSafeDim.maxDim}, safeMaxNMem=${preSafeDim.safeMaxNMem}); falling back to WASM SIMD.`,
+          );
+          selected = selectV2Target(v2Manifest, { ...state.capabilities, webgpu: false }, 'cpu');
+          postTargetSelection(selected, state.capabilities);
+        }
+      }
+
+      if (selected && selected.target === 'webgpu') {
         let wgEnc = null;
         let wgDec = null;
         try {
@@ -2697,7 +2718,9 @@ async function handleInit(msg = {}) {
           );
           const decOutLoc = { logits: 'cpu' };
           if (hasTextModeGate) {
-            decOutLoc.text_gate_prob = 'cpu';
+            // Keep unused text_gate_prob on GPU so ORT never forces a per-step
+            // GPU->CPU readback; disposeNonKvOutputs() releases the buffer each step.
+            decOutLoc.text_gate_prob = 'gpu-buffer';
           }
           for (let m = 0; m < nMtpHeads; m++) {
             decOutLoc[`mtp_logits_${m}`] = 'cpu';
@@ -3409,7 +3432,7 @@ function handleCompile(msg) {
     return;
   }
   try {
-    const { msczBytes, musicXml } = compileBekernWithFallback(bekern, title, {
+    const { msczBytes, musicXml, usedFallback, droppedMeasures } = compileBekernWithFallback(bekern, title, {
       onWarn: (warnMsg) => sendWorkerLog('warn', warnMsg),
       bekernFull: Boolean(msg.bekernFull ?? state.vocab?.bekernFull),
     });
@@ -3424,6 +3447,8 @@ function handleCompile(msg) {
         requestId,
         msczBuffer,
         musicXml,
+        usedFallback: Boolean(usedFallback),
+        droppedMeasures: Number(droppedMeasures || 0),
       },
       [msczBuffer],
     );
@@ -3437,24 +3462,35 @@ function handleCompile(msg) {
 }
 
 if (typeof self !== 'undefined') {
-  self.onmessage = async (event) => {
+  // Serialize async worker messages via a promise chain so concurrent
+  // session.run() / release() calls can never race; keep 'cancel' immediate.
+  let messageChain = Promise.resolve();
+  self.onmessage = (event) => {
     const msg = event.data;
     if (!msg || typeof msg.type !== 'string') return;
-    switch (msg.type) {
-      case 'init':
-        await handleInit(msg);
-        break;
-      case 'recognize-page':
-        await handleRecognizePage(msg);
-        break;
-      case 'compile':
-        handleCompile(msg);
-        break;
-      case 'cancel':
-        state.cancelRequested = true;
-        break;
-      default:
-        break;
+    if (msg.type === 'cancel') {
+      state.cancelRequested = true;
+      return;
     }
+    messageChain = messageChain
+      .then(async () => {
+        switch (msg.type) {
+          case 'init':
+            await handleInit(msg);
+            break;
+          case 'recognize-page':
+            await handleRecognizePage(msg);
+            break;
+          case 'compile':
+            handleCompile(msg);
+            break;
+          default:
+            break;
+        }
+      })
+      .catch((err) => {
+        console.error('Worker message handler error:', err);
+        sendWorkerLog('error', err?.message || String(err), { msgType: msg.type, stack: err?.stack });
+      });
   };
 }

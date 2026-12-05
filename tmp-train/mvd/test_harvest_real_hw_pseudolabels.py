@@ -160,7 +160,7 @@ def test_parse_both_index_schemas_and_dedup(tmp_path: Path) -> None:
     assert cands[0].n_staves == 10
     assert cands[0].n_bars == 18
     assert cands[0].width == 1800
-    assert cands[0].license == "PDM 1.0"
+    assert cands[0].license == "UNKNOWN"
     assert cands[1].archive == "polona_pl"
     assert cands[1].license == "CC-BY-4.0"
     assert cands[1].n_staves is None

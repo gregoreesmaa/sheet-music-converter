@@ -909,7 +909,8 @@ function testSafeWebGpuMaxDim() {
   assert.ok(r1Gib.safeMaxNMem <= 4096);
   assert.ok(r1Gib.maxDim < r4080.maxDim);
 
-  // 4. Spec-min 128 MiB storage limit flags exceedsHardwareLimit and holds floor (896)
+  // 4. Spec-min 128 MiB storage limit flags exceedsHardwareLimit/shouldFallbackToWasm
+  //    and NEVER clamps above rawSafeDim (avoiding 4.6x over-allocation on 128 MiB GPUs).
   const r128Mib = computeSafeWebGpuMaxDim({
     backend: 'webgpu',
     requestedMaxDim: 1536,
@@ -919,7 +920,9 @@ function testSafeWebGpuMaxDim() {
     anisoPatchMerger: true,
   });
   assert.equal(r128Mib.exceedsHardwareLimit, true);
-  assert.equal(r128Mib.maxDim, 896);
+  assert.equal(r128Mib.shouldFallbackToWasm, true);
+  assert.ok(r128Mib.maxDim < 896, `128 MiB GPU must not clamp above hardware limit (got ${r128Mib.maxDim})`);
+  assert.equal(r128Mib.maxDim % 16, 0);
 
   // 5. WASM/CPU backend (chunked SDPA) caps at 1280; WebGPU with chunkedSdpaQ keeps 1536
   const rWasm = computeSafeWebGpuMaxDim({ backend: 'wasm', requestedMaxDim: 1536, anisoPatchMerger: true });

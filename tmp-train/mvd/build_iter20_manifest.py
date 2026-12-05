@@ -43,6 +43,7 @@ import subprocess
 import sys
 import tarfile
 import time
+import zlib
 import unicodedata
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Set, Tuple
 
@@ -87,6 +88,12 @@ QUARANTINE_SUBSTRINGS = (
     "hw-sim-train-v03-clean/stage2_strips",
     "mozart-k458",
     "hw-mozart-k458",
+    "suite31_hw",
+    "suite31",
+    "northstar",
+    "gate20",
+    "btv1b",
+    "deb_",
 )
 
 QUARANTINE_LICENSES = (
@@ -276,7 +283,7 @@ def infer_license(row: Dict[str, Any]) -> str:
         return "CC0-1.0"
     if any(k in src for k in ("rism", "gold", "slub", "bsb", "onb", "loc", "hwsim", "exp_d", "redecode")):
         return "PDM-1.0"
-    return "CC0-1.0"
+    return "UNKNOWN"
 
 
 def infer_era(row: Dict[str, Any], domain: str) -> str:
@@ -1197,7 +1204,7 @@ def balance_and_assemble(
                 if pick:
                     batch = [drows[i] for i in pick]
                     res = run_photo_degrade_cpu_batch(
-                        batch, work_dir / f"pd_{dom}", seed=seed + abs(hash(dom)) % 10000
+                        batch, work_dir / f"pd_{dom}", seed=seed + zlib.crc32(dom.encode("utf-8")) % 10000
                     )
                     for b_i, row_i in enumerate(pick):
                         if b_i in res:

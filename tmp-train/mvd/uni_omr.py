@@ -669,7 +669,8 @@ class InkTokenRouter(nn.Module):
                 device=feat_2d.device,
                 dtype=torch.float32,
             )  # (1, 1, 2)
-            self._grid_cache[gkey] = (base_coords, base_center)
+            if not torch.is_inference_mode_enabled():
+                self._grid_cache[gkey] = (base_coords, base_center)
         else:
             base_coords, base_center = cached_grid
         grid_coords = base_coords.expand(B, -1, -1)  # (B, N, 2)

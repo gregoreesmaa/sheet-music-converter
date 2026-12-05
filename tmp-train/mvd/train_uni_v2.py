@@ -3583,21 +3583,28 @@ def rlvr_grpo_step(
     valid_mask = (tgt_out != pad_id).to(dtype=torch.float32)  # (B*G, T_gen)
 
     # --- 3. Parallel teacher-forced log-prob pass: policy (with grad) & ref (no grad) ---
-    with amp_ctx:
-        mem_theta, _, router_info = model.encode_image(images, return_aux=False)
-        coord_theta = router_info.get("coord_feat")
-        mem_theta_rep = _repeat_mem_levels(mem_theta, G)
-        coord_theta_rep = (
-            coord_theta.repeat_interleave(G, dim=0) if coord_theta is not None else None
-        )
-        logits_theta, _, _ = model.decode_tokens(
-            tgt_in,
-            mem_theta_rep,
-            return_mtp=False,
-            return_aux=False,
-            apply_tok_dropout=False,
-            coord_feat=coord_theta_rep,
-        )
+    # Compute logits_theta under model.eval() so dropout / MixStyle state matches
+    # the rollout pass and ref_model, then restore model.train() afterward.
+    model.eval()
+    try:
+        with amp_ctx:
+            mem_theta, _, router_info = model.encode_image(images, return_aux=False)
+            coord_theta = router_info.get("coord_feat")
+            mem_theta_rep = _repeat_mem_levels(mem_theta, G)
+            coord_theta_rep = (
+                coord_theta.repeat_interleave(G, dim=0) if coord_theta is not None else None
+            )
+            logits_theta, _, _ = model.decode_tokens(
+                tgt_in,
+                mem_theta_rep,
+                return_mtp=False,
+                return_aux=False,
+                apply_tok_dropout=False,
+                coord_feat=coord_theta_rep,
+            )
+    finally:
+        if was_training:
+            model.train()
 
     logp_theta = (
         F.log_softmax(logits_theta.float(), dim=-1)
@@ -5263,6 +5270,18 @@ def run_train_v2(args: argparse.Namespace) -> Dict[str, Any]:
         torch.backends.cudnn.allow_tf32 = True
         if hasattr(torch, "set_float32_matmul_precision"):
             torch.set_float32_matmul_precision("high")
+        if (
+            sys.platform == "win32"
+            and bool(getattr(args, "channels_last", False))
+            and not bool(getattr(args, "no_cudnn", False))
+        ):
+            print(
+                "[WARN Windows cuDNN 9.10 trap] --channels-last with cuDNN enabled on Windows "
+                "causes ~33.3x plan-recompilation stalls on variable (H, W) batches; "
+                "forcing torch.backends.cudnn.enabled = False (--no-cudnn).",
+                flush=True,
+            )
+            args.no_cudnn = True
         if bool(getattr(args, "no_cudnn", False)):
             torch.backends.cudnn.enabled = False
         elif sys.platform != "win32" and bool(getattr(args, "fixed_hw_buckets", False)):
@@ -5904,7 +5923,7 @@ def run_train_v2(args: argparse.Namespace) -> Dict[str, Any]:
         if device.type == "cuda":
             torch.backends.cudnn.benchmark = False
         try:
-            with torch.inference_mode():
+            with torch.no_grad():
                 for tag, val_ds, bs in (
                     ("strip_val", strip_val_ds, eval_batch_size),
                     ("hw_strip_val", hw_strip_val_ds, eval_batch_size),
@@ -6041,6 +6060,7 @@ def run_train_v2(args: argparse.Namespace) -> Dict[str, Any]:
             pending_ckpt_future = None
             fut.result()
 
+    nonfinite_grad_skips = 0
     try:
         for step in range(start_step + 1, steps + 1):
             step_frac = float(step) / float(max(1, steps))
@@ -6269,8 +6289,24 @@ def run_train_v2(args: argparse.Namespace) -> Dict[str, Any]:
                         gn_tensors.get("grad_norm_adamw", zero_gn_scalar_t).float(),
                     ]
                 )
+                grad_norm = float(gn_step_t.sum().item())
             else:
                 gn_step_t = zero_gn_pair_t
+                _grads = [p for p in model.parameters() if p.grad is not None]
+                grad_norm = (
+                    float(torch.nn.utils.clip_grad_norm_(_grads, float("inf")).item())
+                    if _grads
+                    else 0.0
+                )
+            if not math.isfinite(grad_norm):
+                nonfinite_grad_skips += 1
+                print(
+                    f"  [WARN non-finite grad skip #{nonfinite_grad_skips}] "
+                    f"step {step} kind={last_kind} grad_norm={grad_norm}; skipping opt.step()",
+                    flush=True,
+                )
+                opt.zero_grad(set_to_none=True)
+                continue
             opt.step()
             opt.zero_grad(set_to_none=True)
             if bekern_stage == 1:

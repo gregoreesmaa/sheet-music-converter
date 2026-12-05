@@ -35,7 +35,22 @@ const INK_SIGMA: f32 = 40.0;
 /// Channels darker than this get the raw gain; lighter ones get max(gain, 1).
 const INK_THRESHOLD: f32 = 100.0;
 /// Per-file seed stride (matches photo-degrade's batch convention).
-const SEED_STRIDE: u64 = 0x9E37_79B9_7F4A_7C15;
+/// Deterministic `(seed, stage, key)` SplitMix64 stream seed (matches pipeline-orchestrator).
+fn stream_seed(master: u64, stage: &str, key: &str) -> u64 {
+    let mut h: u64 = 0xcbf29ce484222325;
+    let mix_bytes = |h: &mut u64, bytes: &[u8]| {
+        for &b in bytes {
+            *h ^= b as u64;
+            *h = h.wrapping_mul(0x100000001b3);
+        }
+        *h ^= 0xff;
+        *h = h.wrapping_mul(0x100000001b3);
+    };
+    mix_bytes(&mut h, &master.to_le_bytes());
+    mix_bytes(&mut h, stage.as_bytes());
+    mix_bytes(&mut h, key.as_bytes());
+    StreamRng::new(h).next_u64()
+}
 
 /// Hand-ink strength level (v3_levels.py LEVELS table).
 #[derive(Copy, Clone, Debug, Default, ValueEnum, PartialEq, Eq)]
@@ -357,7 +372,9 @@ fn write_artifact_bytes(path: &Path, bytes: &[u8]) -> Result<(), String> {
     }
     // Write-then-rename so a killed run never leaves a half-written file
     // that a later --resume would mistake for complete.
-    let tmp = path.with_extension("tmp");
+    let mut tmp_os = path.as_os_str().to_os_string();
+    tmp_os.push(".tmp");
+    let tmp = PathBuf::from(tmp_os);
     std::fs::write(&tmp, bytes).map_err(|e| format!("cannot write {}: {e}", tmp.display()))?;
     std::fs::rename(&tmp, path).map_err(|e| format!("cannot rename to {}: {e}", path.display()))?;
     Ok(())
@@ -460,11 +477,11 @@ fn run(args: &Args) -> Result<i32, String> {
             pre_skipped += 1;
             continue;
         }
-        let file_seed = args.seed.wrapping_add((i as u64).wrapping_mul(SEED_STRIDE));
         let stem = path
             .file_stem()
             .and_then(|s| s.to_str())
             .ok_or_else(|| format!("bad file name: {}", path.display()))?;
+        let file_seed = stream_seed(args.seed, "hand-ink", stem);
         let out_path = args.out_dir.join(format!("{stem}{}.png", args.suffix));
         let params_path = args.out_dir.join(format!("{stem}{}_params.json", args.suffix));
         work.push((i, path, file_seed, out_path, params_path));

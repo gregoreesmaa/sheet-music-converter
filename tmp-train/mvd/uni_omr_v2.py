@@ -1297,7 +1297,8 @@ class AspectNormalizedRoPE1D(nn.Module):
                 pos_norm = torch.zeros(seq_len, device=device, dtype=torch.float32)
             else:
                 pos_norm = torch.linspace(0.0, 1.0, steps=seq_len, device=device, dtype=torch.float32)
-            _lru_put(self._pos_cache, (seq_len, device), pos_norm, self._max_cache_size)
+            if not torch.is_inference_mode_enabled():
+                _lru_put(self._pos_cache, (seq_len, device), pos_norm, self._max_cache_size)
 
         if use_jitter:
             j = self.rope_jitter
@@ -1311,7 +1312,7 @@ class AspectNormalizedRoPE1D(nn.Module):
         sin_h = freqs.sin().to(dtype)
         cos = torch.cat([cos_h, cos_h], dim=-1)[None, None, :, :]
         sin = torch.cat([sin_h, sin_h], dim=-1)[None, None, :, :]
-        if not use_jitter:
+        if not use_jitter and not torch.is_inference_mode_enabled():
             _lru_put(self._cos_sin_cache, (seq_len, device, dtype), (cos, sin), self._max_cache_size)
         return cos, sin
 
@@ -1387,7 +1388,8 @@ class AspectNormalizedRoPE2D(nn.Module):
             cos_ext = torch.cat([cos_grid, cos_center], dim=0)
             sin_ext = torch.cat([sin_grid, sin_center], dim=0)
             val = (cos_ext, sin_ext)
-            _lru_put(self._grid_cache, key, val, self._max_cache_size)
+            if not torch.is_inference_mode_enabled():
+                _lru_put(self._grid_cache, key, val, self._max_cache_size)
             return val
 
     def forward_indexed(

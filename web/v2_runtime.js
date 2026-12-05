@@ -313,6 +313,7 @@ export function computeSafeWebGpuMaxDim({
       attnBudgetBytes: null,
       patchArea,
       exceedsHardwareLimit: false,
+      shouldFallbackToWasm: false,
     };
   }
 
@@ -323,6 +324,7 @@ export function computeSafeWebGpuMaxDim({
       attnBudgetBytes: null,
       patchArea,
       exceedsHardwareLimit: false,
+      shouldFallbackToWasm: false,
     };
   }
 
@@ -351,7 +353,9 @@ export function computeSafeWebGpuMaxDim({
   const rawSafeDim = Math.floor(Math.sqrt(safeMaxPixels) / 16) * 16;
   const floorDim = Math.max(16, Math.round((Number(minSafeMaxDim) || 896) / 16) * 16);
   const exceedsHardwareLimit = rawSafeDim < floorDim;
-  const clampedDim = Math.min(req, Math.max(floorDim, rawSafeDim));
+  // Never clamp *above* rawSafeDim (hardware maxStorageBufferBindingSize limit);
+  // when rawSafeDim < floorDim, signal fallback to WASM instead of over-allocating.
+  const clampedDim = Math.min(req, Math.max(16, rawSafeDim));
 
   return {
     maxDim: clampedDim,
@@ -359,6 +363,7 @@ export function computeSafeWebGpuMaxDim({
     attnBudgetBytes,
     patchArea,
     exceedsHardwareLimit,
+    shouldFallbackToWasm: exceedsHardwareLimit,
   };
 }
 

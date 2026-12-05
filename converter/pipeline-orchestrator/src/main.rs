@@ -567,12 +567,16 @@ fn load_state(path: &Path, expected_seed: u64) -> Result<HashSet<(String, String
             }
             continue;
         }
-        let mut parts = trimmed.split_whitespace();
-        match (parts.next(), parts.next(), parts.next()) {
-            (Some(v), Some(stage), Some(unit)) if v == STATE_VERSION => {
-                set.insert((stage.to_string(), unit.to_string()));
+        if let Some(rest) = trimmed.strip_prefix(STATE_VERSION) {
+            if let Some(rest) = rest.strip_prefix(|c: char| c.is_whitespace()) {
+                let rest = rest.trim_start();
+                if let Some((stage, unit)) = rest.split_once(char::is_whitespace) {
+                    let unit = unit.trim_start();
+                    if !stage.is_empty() && !unit.is_empty() {
+                        set.insert((stage.to_string(), unit.to_string()));
+                    }
+                }
             }
-            _ => {}
         }
     }
     Ok(set)
@@ -845,13 +849,28 @@ fn serialize_json(page: &Page, seed: u64, systems: &[SystemBox], symbols: &[Symb
     doc
 }
 
+fn xml_esc(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&apos;"),
+            _ => out.push(c),
+        }
+    }
+    out
+}
+
 fn serialize_musicxml(page: &Page, systems: &[SystemBox], symbols: &[Symbol]) -> String {
     let mut doc = format!(
         "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
          <score-partwise version=\"3.1\">\n  <movement-title>{}</movement-title>\n  \
          <part-list><score-part id=\"P1\"><part-name>Piano</part-name></score-part></part-list>\n  \
          <part id=\"P1\">\n",
-        esc(&page.name)
+        xml_esc(&page.name)
     );
     let mut num = 1u32;
     for sys in systems {

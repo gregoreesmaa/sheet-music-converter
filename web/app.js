@@ -126,6 +126,7 @@ const state = {
   worker: null,
   nextRequestId: 1,
   pendingRequests: new Map(),
+  activeElapsedTimer: null,
   wasmReady: false,
   modelsReady: false,
   backend: 'wasm',
@@ -215,7 +216,22 @@ function initWorker() {
 
   worker.onerror = (err) => {
     console.error('Worker error:', err);
-    showAlert(`Worker error: ${err.message || 'unexpected failure'}`, 'error');
+    const errMsg = err.message || 'unexpected failure';
+    const workerErr = new Error(`Worker error: ${errMsg}`);
+    for (const [, req] of state.pendingRequests) {
+      try {
+        req.reject(workerErr);
+      } catch (_) {}
+    }
+    state.pendingRequests.clear();
+    if (state.activeElapsedTimer !== null) {
+      clearInterval(state.activeElapsedTimer);
+      state.activeElapsedTimer = null;
+    }
+    state.running = false;
+    if (els.btnCancel) els.btnCancel.classList.add('hidden');
+    updateConvertButtonState();
+    showAlert(`Worker error: ${errMsg}`, 'error');
   };
 
   worker.onmessage = (event) => {
@@ -584,8 +600,16 @@ async function compileAndEnableDownloads(bekernString) {
 
     els.btnDownloadMscz.disabled = false;
     els.btnDownloadXml.disabled = false;
-    els.msczSize.textContent = `Native MuseScore 4 archive · ${formatBytes(msczBytes.length)}`;
-    els.xmlSize.textContent = `MusicXML 3.1 partwise · ${formatBytes(new TextEncoder().encode(xmlStr).length)}`;
+    const dropped = Number(res.droppedMeasures || 0);
+    const dropSuffix = dropped > 0 ? ` · ${dropped} malformed measure(s) dropped` : '';
+    els.msczSize.textContent = `Native MuseScore 4 archive · ${formatBytes(msczBytes.length)}${dropSuffix}`;
+    els.xmlSize.textContent = `MusicXML 3.1 partwise · ${formatBytes(new TextEncoder().encode(xmlStr).length)}${dropSuffix}`;
+    if (dropped > 0) {
+      showAlert(
+        `Compiled with measure-by-measure fallback: dropped ${dropped} malformed measure(s).`,
+        'warn',
+      );
+    }
     return true;
   } catch (err) {
     console.error('mscz-rs WASM compile failed:', err);
@@ -624,6 +648,7 @@ async function runConversion() {
     const s = (performance.now() - t0) / 1000;
     els.statElapsed.textContent = `${s.toFixed(1)} s`;
   }, 100);
+  state.activeElapsedTimer = elapsedTimer;
 
   try {
     const pageBekerns = [];
@@ -756,6 +781,9 @@ async function runConversion() {
     setProgress(0, 'Error during conversion.', 'Error');
   } finally {
     clearInterval(elapsedTimer);
+    if (state.activeElapsedTimer === elapsedTimer) {
+      state.activeElapsedTimer = null;
+    }
     state.running = false;
     els.btnCancel.classList.add('hidden');
     updateConvertButtonState();

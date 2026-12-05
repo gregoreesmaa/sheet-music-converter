@@ -549,6 +549,12 @@ fn stage_dir(cfg: &Config, stage: &str) -> PathBuf {
     cfg.out_dir.join(stage)
 }
 
+fn tmp_path_for(path: &Path) -> PathBuf {
+    let mut os = path.as_os_str().to_os_string();
+    os.push(".tmp");
+    PathBuf::from(os)
+}
+
 fn write_artifact(path: &Path, body: &str) -> Result<(), String> {
     if let Some(parent) = path.parent() {
         if !parent.as_os_str().is_empty() {
@@ -558,7 +564,7 @@ fn write_artifact(path: &Path, body: &str) -> Result<(), String> {
     }
     // Write-then-rename so a killed run never leaves a half-written file
     // that a later --resume would mistake for complete.
-    let tmp = path.with_extension("tmp");
+    let tmp = tmp_path_for(path);
     fs::write(&tmp, body).map_err(|e| format!("cannot write {}: {e}", tmp.display()))?;
     fs::rename(&tmp, path).map_err(|e| format!("cannot rename to {}: {e}", path.display()))?;
     Ok(())
@@ -649,7 +655,7 @@ fn write_bytes_artifact(path: &Path, bytes: &[u8]) -> Result<(), String> {
                 .map_err(|e| format!("cannot create {}: {e}", parent.display()))?;
         }
     }
-    let tmp = path.with_extension("tmp");
+    let tmp = tmp_path_for(path);
     fs::write(&tmp, bytes).map_err(|e| format!("cannot write {}: {e}", tmp.display()))?;
     fs::rename(&tmp, path).map_err(|e| format!("cannot rename to {}: {e}", path.display()))?;
     Ok(())

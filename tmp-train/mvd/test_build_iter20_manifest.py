@@ -50,7 +50,7 @@ def test_rejects_pre_bekern_full_and_quarantine(tmp_path: pathlib.Path) -> None:
     assert b20.canonicalize_row(r_pre, "t", bl, tmp_path / "nfc", tmp_path / "cl", stats) is None
 
     # Leading <schema:full> on s01 is cleanly stripped to a sanitized copy; mid-text leak is rejected
-    r_strip = {"image": str(img), "bekerns": [str(bk_ok), str(bk_leak)], "domain": "printed", "layer_mask": 15, "bekern_version": "full"}
+    r_strip = {"image": str(img), "bekerns": [str(bk_ok), str(bk_leak)], "domain": "printed", "layer_mask": 15, "bekern_version": "full", "license": "CC0-1.0"}
     c_strip = b20.canonicalize_row(r_strip, "t", bl, tmp_path / "nfc", tmp_path / "cl", stats)
     assert c_strip is not None
     assert "<schema:full>" not in pathlib.Path(c_strip["bekerns"][1]).read_text(encoding="utf-8")

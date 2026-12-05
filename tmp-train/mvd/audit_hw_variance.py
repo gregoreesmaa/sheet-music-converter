@@ -53,7 +53,7 @@ PSEUDO_SHARE_CAP = 0.15
 NEG_CONTROL_MIN = 0.02
 NEG_CONTROL_MAX = 0.035
 NEG_CONTROL_HARD_CAP = 0.04
-HARM_RATE_MIN = 0.06
+HARM_RATE_MIN = 0.08
 HARM_RATE_MAX = 0.16
 NONLATIN_LYR_QUOTA_MIN = 0.06
 NONLATIN_SCRIPTS: Tuple[str, ...] = ("cyrillic", "greek", "cjk", "rtl")
@@ -188,7 +188,14 @@ CLEAN_SOURCE_DOMAINS = frozenset({
     "real_hw_stitched",
 })
 
-CANONICAL_ERAS = frozenset({"<=18c", "19c", "20c_21c", "unknown"})
+CANONICAL_ERAS = frozenset({
+    "<=18c",
+    "19c",
+    "20c_21c",
+    "early_20c_1900_1959",
+    "contemporary_1960_2026",
+    "unknown",
+})
 CANONICAL_CAPTURES = frozenset({"clean", "photo"})
 CANONICAL_ORIENTATIONS = frozenset({"portrait", "landscape"})
 CANONICAL_LAYER_MASKS = frozenset({0, 14, 15})
@@ -197,6 +204,8 @@ CANONICAL_TIERS = frozenset({
     "T3_keyboard",
     "T4_quartet_satb",
     "T5_vocal_ensemble",
+    "T5_ensemble",
+    "T6_large_band_orch",
     "T1",
     "T3",
     "T4",

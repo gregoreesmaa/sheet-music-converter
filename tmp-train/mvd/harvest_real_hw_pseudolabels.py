@@ -90,6 +90,9 @@ _FORBIDDEN_SUBSTRINGS: Tuple[str, ...] = (
     "cvc_muscima",
     "muscima",
     "openewld",
+    "doremi",
+    "btv1b",
+    "cc-by-3.0",
     "non-commercial",
     "noncommercial",
     "all rights reserved",
@@ -277,9 +280,9 @@ def parse_index_row(raw: Dict[str, Any], index_file: str = "") -> Optional[Index
         return None
     archive = str(raw.get("archive") or raw.get("source") or "unknown").strip() or "unknown"
     raw_lic = str(raw.get("license") or "").strip()
-    # verified_hw_index.jsonl omits per-row license because every archive in it
-    # was pre-verified as PD/PDM; preserve explicit license whenever present.
-    lic = raw_lic if raw_lic else "PDM 1.0"
+    # Never silently fabricate a public-domain license when omitted; return "UNKNOWN"
+    # so commercial allowlists reject unverified rows by default.
+    lic = raw_lic if raw_lic else "UNKNOWN"
     return IndexCandidate(
         image_path=img,
         archive=archive,
