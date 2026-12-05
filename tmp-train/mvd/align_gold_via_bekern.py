@@ -571,6 +571,7 @@ def is_commercial_clean(
     digital_license: str = "",
     image_path: str = "",
     score_path: str = "",
+    allow_vetted_pd_archives: bool = False,
 ) -> bool:
     arch = (archive or "").strip().lower()
     # Normalize prefixed archive_source like "hw_gold_v2:slub-dresden"
@@ -578,7 +579,10 @@ def is_commercial_clean(
         arch = arch.split(":", 1)[1].strip()
     img_low = (image_path or "").lower()
     score_low = (score_path or "").lower()
+    _vetted_relaxed = {"wikimedia", "archive.org"} if allow_vetted_pd_archives else set()
     for blk in STRICT_BLOCKED_ARCHIVE_SUBSTRINGS:
+        if blk in _vetted_relaxed:
+            continue
         if blk in arch or blk in img_low or blk in score_low:
             return False
     # Normalize full institutional Polona/SLUB/BSB/SBB/ONB labels or polona_pl directory paths
@@ -592,7 +596,16 @@ def is_commercial_clean(
         arch = "sbb"
     elif "austrian national library" in arch or "önb" in arch:
         arch = "onb"
-    if arch not in STRICT_ALLOWED_ARCHIVES:
+    elif allow_vetted_pd_archives and "wikimedia" in arch:
+        arch = "wikimedia"
+    elif allow_vetted_pd_archives and ("internet archive" in arch or "archive.org" in arch):
+        arch = "internet_archive"
+    allowed_set = (
+        STRICT_ALLOWED_ARCHIVES | {"wikimedia", "internet_archive", "unlabeled_10k_real", "hw_scale_100x"}
+        if allow_vetted_pd_archives
+        else STRICT_ALLOWED_ARCHIVES
+    )
+    if arch not in allowed_set:
         return False
     lic = (license_str or "").strip()
     if not lic:
@@ -2476,6 +2489,7 @@ def run_ranked_pipeline(
     max_composer_frac: float = 0.15,
     min_pool_for_frac_cap: int = 20,
     generate_photo_variants: bool = True,
+    allow_vetted_pd_archives: bool = False,
 ) -> Dict[str, Any]:
     """Run monotonic DP GOLD alignment on `gold_candidates_ranked.jsonl` against pooled pseudolabels.
 
@@ -2535,6 +2549,7 @@ def run_ranked_pipeline(
                 str(c.get("digital_license", "")),
                 image_path=str(c.get("image_path", "")),
                 score_path=str(c.get("score_path", "")),
+                allow_vetted_pd_archives=allow_vetted_pd_archives,
             ):
                 saw_lic_reject = True
                 continue
@@ -2687,7 +2702,13 @@ def run_ranked_pipeline(
             "reject_reason": None,
         }
 
-        if not is_commercial_clean(archive, license_str, digital_lic, str(img_path)):
+        if not is_commercial_clean(
+            archive,
+            license_str,
+            digital_lic,
+            str(img_path),
+            allow_vetted_pd_archives=allow_vetted_pd_archives,
+        ):
             diag["reject_reason"] = f"non_commercial_or_blocked_archive:{archive}"
             reject_hist["non_commercial_or_blocked_archive"] += 1
             diagnostics.append(diag)
@@ -3070,6 +3091,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     ap.add_argument("--generate-photo-variants", dest="generate_photo_variants", action="store_true", default=True)
     ap.add_argument("--no-generate-photo-variants", dest="generate_photo_variants", action="store_false")
     ap.add_argument("--no-eval-fingerprints", action="store_true")
+    ap.add_argument(
+        "--allow-vetted-pd-archives",
+        action="store_true",
+        default=False,
+        help="Opt-in: allow pre-vetted Public Domain archives (Wikimedia/IA/unlabeled_10k_real) while keeping Gallica/NC/openewld hard-blocked.",
+    )
     args = ap.parse_args(argv)
 
     if args.ranked_candidates is not None:
@@ -3086,6 +3113,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             max_composer_frac=args.max_composer_frac,
             min_pool_for_frac_cap=args.min_pool_for_frac_cap,
             generate_photo_variants=args.generate_photo_variants,
+            allow_vetted_pd_archives=args.allow_vetted_pd_archives,
         )
     else:
         run_pipeline(

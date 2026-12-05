@@ -284,3 +284,55 @@ def test_r3_collect_permissive_eval_4char_split_and_mutopia_ly_cleanup(tmp_path:
     assert not bad_cc3_ly.exists()
     assert not orphan_ly.exists()
     assert not bad_deb_zip.exists()
+
+
+def test_commercial_clean_pdm_hyphen_and_vetted_pd_archives() -> None:
+    import align_gold_via_bekern as ag
+
+    # Default strict mode accepts hyphenated PDM-1.0 & normalized institutional Polona
+    assert ag.is_commercial_clean(
+        "Polona / National Library of Poland (PL-Wn)",
+        "PDM-1.0",
+    )
+    # Default strict mode rejects Wikimedia/IA
+    assert not ag.is_commercial_clean(
+        "Wikimedia Commons (commons.wikimedia.org)",
+        "PDM-1.0",
+    )
+    assert not ag.is_commercial_clean(
+        "unlabeled_10k_real",
+        "Public Domain (IMSLP / Internet Archive)",
+    )
+    # Opt-in allow_vetted_pd_archives accepts pre-vetted Wikimedia/IA PD
+    assert ag.is_commercial_clean(
+        "Wikimedia Commons (commons.wikimedia.org)",
+        "PDM-1.0",
+        allow_vetted_pd_archives=True,
+    )
+    assert ag.is_commercial_clean(
+        "unlabeled_10k_real",
+        "Public Domain (IMSLP / Internet Archive)",
+        allow_vetted_pd_archives=True,
+    )
+    # Even with allow_vetted_pd_archives=True, Gallica/NC/openewld/muscima stay HARD BLOCKED
+    assert not ag.is_commercial_clean(
+        "gallica",
+        "PDM-1.0",
+        allow_vetted_pd_archives=True,
+    )
+    assert not ag.is_commercial_clean(
+        "Wikimedia Commons (commons.wikimedia.org)",
+        "CC-BY-NC 4.0",
+        allow_vetted_pd_archives=True,
+    )
+    assert not ag.is_commercial_clean(
+        "internet_archive",
+        "PDM-1.0",
+        image_path="D:/tmp/corpus10x-NC/cvc-muscima/p01.jpg",
+        allow_vetted_pd_archives=True,
+    )
+    assert not ag.is_commercial_clean(
+        "openewld",
+        "PDM-1.0",
+        allow_vetted_pd_archives=True,
+    )
