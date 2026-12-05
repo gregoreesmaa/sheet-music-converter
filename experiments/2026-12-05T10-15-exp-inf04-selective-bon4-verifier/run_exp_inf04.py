@@ -89,15 +89,136 @@ def load_config(path: Path) -> Dict[str, Any]:
     return json.loads(path.read_text(encoding="utf-8"))
 
 
+_BEKERN_BAR_TOKENS = frozenset(
+    {
+        "=", "==", "=|", "=||",
+        "bar", "bar-double", "bar-final", "bar-end",
+        "bar-repeat-start", "bar-repeat-end", "bar-repeat-both",
+        "<sys>",
+    }
+)
+_BEKERN_TEXT_OPEN_TOKENS = frozenset(
+    {"<sys_lyr>", "<harm>", "<tempo>", "<dir>", "<reh>", "<fb>", "<part_name>", "<text_span>"}
+)
+_BEKERN_TEXT_CLOSE_TOKENS = frozenset({"</text_span>", "<text_end>"})
+_BEKERN_PITCH_STEPS = frozenset({"C", "D", "E", "F", "G", "A", "B"})
+
+
+def is_bekern_full_sequence(tokens: Sequence[str]) -> bool:
+    """Return True if ``tokens`` uses bekern-full schema tokens."""
+    head = tokens[:24]
+    return any(
+        t in {"<schema:full>", "<part>", "<part_name>", "<staff-def>", "<group>", "<bracket>"}
+        for t in head
+    )
+
+
+def walk_parse_and_meter_compat(
+    tokens: Sequence[str],
+    tol: float = 1e-3,
+) -> Tuple[bool, int, int, int]:
+    """Parse & measure-meter walker supporting BOTH bekern-full and legacy v1/v2a."""
+    import rlvr_grpo
+
+    if not tokens:
+        return False, 0, 0, 0
+    if not is_bekern_full_sequence(tokens):
+        return rlvr_grpo._walk_parse_and_meter(tokens, tol=tol)
+
+    import bekern_full as bf
+    import grammar
+    import rlvr_clean_verifier as rcv
+
+    open_toks = {bf.FULL_ID_TO_TOKEN[i] for i in bf.TEXT_SPAN_OPEN_TOKEN_IDS}
+    close_tok = bf.FULL_ID_TO_TOKEN[bf.TEXT_SPAN_CLOSE_TOKEN_ID]
+
+    st = bf.BekernFullGrammarState(strict=False, vocab_size=bf.FULL_VOCAB_SIZE)
+    in_txt = False
+    parse_ok = True
+    system_bars: List[List[Optional[bool]]] = [[]]
+    last_tsig: Optional[float] = None
+
+    for tok in tokens:
+        if in_txt:
+            if tok == close_tok or tok == "<text_end>":
+                try:
+                    st.step(close_tok)
+                except ValueError:
+                    parse_ok = False
+                    break
+                in_txt = False
+            continue
+
+        if tok in {"<bos>", "<eos>", "<pad>"}:
+            continue
+
+        if tok == "<sys>":
+            tail_valid = rlvr_grpo._check_measure_valid(st, tol=tol)
+            if tail_valid is not None:
+                system_bars[-1].append(tail_valid)
+            if st.tsig is not None:
+                last_tsig = st.tsig
+            st.reset_system()
+            if last_tsig is not None and hasattr(st, "_inner"):
+                st._inner.tsig = last_tsig
+            system_bars.append([])
+            continue
+
+        if tok in grammar.BAR_LIKES:
+            bar_valid = rlvr_grpo._check_measure_valid(st, tol=tol)
+            if bar_valid is not None:
+                system_bars[-1].append(bar_valid)
+
+        try:
+            st.step(tok)
+        except ValueError:
+            parse_ok = False
+            break
+
+        if tok in open_toks:
+            in_txt = True
+        if st.tsig is not None:
+            last_tsig = st.tsig
+
+    if parse_ok and in_txt:
+        parse_ok = False
+
+    if parse_ok:
+        tail_valid = rlvr_grpo._check_measure_valid(st, tol=tol)
+        if tail_valid is not None:
+            system_bars[-1].append(tail_valid)
+
+    measures = rcv.parse_measure_notes(tokens)
+    n_notes = int(sum(sum(c.values()) for c in measures))
+
+    if not parse_ok:
+        return False, n_notes, 0, 0
+
+    all_bars: List[bool] = [b for sb in system_bars for b in sb if b is not None]
+    checked = all_bars[1:-1] if len(all_bars) >= 3 else all_bars
+    n_interior = len(checked)
+    n_valid = sum(1 for ok in checked if ok)
+    return True, n_notes, n_valid, n_interior
+
+
 def compute_repeat_and_rest_stats(tokens: Sequence[str]) -> Tuple[float, int, float]:
-    """Compute (max_measure_repeat_ratio, max_consec_rest_bars, rest_bar_frac)."""
+    """Compute (max_measure_repeat_ratio, max_consec_rest_bars, rest_bar_frac) for bekern-full & legacy."""
+    is_full = is_bekern_full_sequence(tokens)
     measures: List[Tuple[str, ...]] = []
     cur: List[str] = []
+    in_txt = False
     for tok in tokens:
         t = str(tok).strip()
         if not t or t in {"<bos>", "<eos>", "<pad>", "<schema:v1>", "<schema:v2a>", "<schema:full>"}:
             continue
-        if t in {"=", "==", "=|", "=||", "<sys>"}:
+        if in_txt:
+            if t in _BEKERN_TEXT_CLOSE_TOKENS:
+                in_txt = False
+            continue
+        if t in _BEKERN_TEXT_OPEN_TOKENS:
+            in_txt = True
+            continue
+        if t in _BEKERN_BAR_TOKENS:
             if cur:
                 measures.append(tuple(cur))
                 cur = []
@@ -120,10 +241,16 @@ def compute_repeat_and_rest_stats(tokens: Sequence[str]) -> Tuple[float, int, fl
     def _is_pure_rest_bar(m: Tuple[str, ...]) -> bool:
         saw_rest = False
         for tk in m:
-            if tk in {"<bar-rest>", "r", "1r", "2r", "4r", "8r", "16r"} or tk.endswith("r"):
-                saw_rest = True
-            elif any(ch in tk for ch in "abcdefgABCDEFG"):
-                return False
+            if is_full:
+                if tk in {"rest", "bar-rest", "<bar-rest>"} or tk.startswith("mmr-"):
+                    saw_rest = True
+                elif tk in _BEKERN_PITCH_STEPS:
+                    return False
+            else:
+                if tk in {"<bar-rest>", "r", "1r", "2r", "4r", "8r", "16r"} or tk.endswith("r"):
+                    saw_rest = True
+                elif any(ch in tk for ch in "abcdefgABCDEFG"):
+                    return False
         return saw_rest
 
     max_consec = 0
@@ -272,6 +399,50 @@ def select_winner(
 # ---------------------------------------------------------------------------
 
 
+def _sample_constrained_token(
+    step_logits_1d: Any,
+    allowed_ids: Optional[Sequence[int]],
+    *,
+    temperature: float,
+    top_p: float,
+    generator: Any,
+) -> int:
+    """Sample one token strictly from ``allowed_ids`` with temperature + top_p nucleus sampling."""
+    import torch
+    import torch.nn.functional as F
+
+    logits_f = step_logits_1d.float()
+    if allowed_ids:
+        idx_t = torch.tensor(list(allowed_ids), dtype=torch.long, device=logits_f.device)
+        sub_logits = logits_f.index_select(0, idx_t)
+        if not bool(torch.isfinite(sub_logits).any()):
+            return int(allowed_ids[0])
+    else:
+        idx_t = None
+        sub_logits = logits_f
+
+    temp = max(1e-4, float(temperature))
+    scaled = sub_logits / temp
+    if 0.0 < float(top_p) < 1.0 and scaled.numel() > 1:
+        sorted_logits, sorted_idx = torch.sort(scaled, descending=True, dim=-1)
+        sorted_probs = F.softmax(sorted_logits, dim=-1)
+        cum_probs = torch.cumsum(sorted_probs, dim=-1)
+        remove_mask = cum_probs > float(top_p)
+        remove_mask[..., 1:] = remove_mask[..., :-1].clone()
+        remove_mask[..., 0] = False
+        sorted_logits = sorted_logits.masked_fill(remove_mask, float("-inf"))
+        probs = F.softmax(sorted_logits, dim=-1)
+        sampled_rel = torch.multinomial(probs, num_samples=1, generator=generator)
+        chosen_pos = int(sorted_idx.gather(-1, sampled_rel).item())
+    else:
+        probs = F.softmax(scaled, dim=-1)
+        chosen_pos = int(torch.multinomial(probs, num_samples=1, generator=generator).item())
+
+    if idx_t is not None:
+        return int(idx_t[chosen_pos].item())
+    return chosen_pos
+
+
 def _sample_from_memory(
     model: Any,
     mem: Any,
@@ -283,20 +454,73 @@ def _sample_from_memory(
     bos_id: int,
     eos_id: int,
     pad_id: int,
+    vocab_size: int,
     use_bf16: bool,
     coord_feat: Any = None,
-) -> Tuple[List[int], float]:
-    """Run one KV-cached stochastic decoder rollout on precomputed encoder memory."""
+    use_grammar: bool = True,
+    strict_grammar: bool = False,
+    dec_args: Any = None,
+    sys_count_pred: Optional[float] = None,
+) -> Tuple[List[int], float, List[List[int]]]:
+    """Run one KV-cached, grammar + text-span + decode-guard constrained stochastic rollout."""
     import torch
     import torch.nn.functional as F
+
+    import bekern_full
+    import eval_uni_suite31 as E
 
     device = mem[0].device if isinstance(mem, (tuple, list)) else mem.device
     gen = torch.Generator(device=device)
     gen.manual_seed(int(seed))
 
+    is_full = E._is_bekern_full_vocab(int(vocab_size))
+    can_decode_text = (
+        is_full
+        and bool(getattr(model.cfg, "bekern_full", False))
+        and hasattr(model, "_decode_utf8_text_span")
+    )
+    has_text_gate = (
+        can_decode_text
+        and getattr(model, "text_mode_gate", None) is not None
+    )
+    text_open_ids_list: List[int] = (
+        [tid for tid in sorted(bekern_full.TEXT_SPAN_OPEN_TOKEN_IDS) if tid < int(vocab_size)]
+        if has_text_gate
+        else []
+    )
+    mode_gate_conf_thresh = float(getattr(model.cfg, "mode_gate_conf_thresh", 0.70))
+
+    state = (
+        E._make_grammar_state(strict=bool(strict_grammar), vocab_size=int(vocab_size))
+        if use_grammar
+        else None
+    )
+    _, _, _, _, sys_id, id_to_tok = E._vocab_spec(int(vocab_size))
+    tok_to_id = {v: k for k, v in id_to_tok.items()}
+    rest_ids = [tok_to_id[t] for t in ("rest", "bar-rest") if t in tok_to_id]
+    bar_rest_id = tok_to_id.get("bar-rest")
+    staff_id = tok_to_id.get("<staff>")
+
+    guard = None
+    if dec_args is not None and hasattr(E, "DecodeGuardState"):
+        try:
+            guard = E.DecodeGuardState(
+                sys_count_pred=sys_count_pred,
+                suppress_early_eos=bool(getattr(dec_args, "suppress_early_eos", False)),
+                eos_penalty=float(getattr(dec_args, "eos_penalty", 0.0)),
+                eos_min_sys_gap=int(getattr(dec_args, "eos_min_sys_gap", 1)),
+                eos_min_tokens_per_sys=int(getattr(dec_args, "eos_min_tokens_per_sys", 48)),
+                max_consec_rest_bars=int(getattr(dec_args, "max_consec_rest_bars", 0)),
+                max_in_sys_measure_repeat=int(getattr(dec_args, "max_in_sys_measure_repeat", 0)),
+            )
+        except Exception:
+            guard = None
+
     cur_ids = torch.full((1, 1), int(bos_id), dtype=torch.long, device=device)
     past_kvs: Optional[List[Any]] = None
     out_ids: List[int] = [int(bos_id)]
+    text_spans: List[List[int]] = []
+    pending_close = False
     lp_sum = 0.0
     tok_cnt = 0
 
@@ -312,35 +536,71 @@ def _sample_from_memory(
             if coord_feat is not None and past_kvs is None:
                 dec_kwargs["coord_feat"] = coord_feat
             logits, _, past_kvs = model.decode_tokens(cur_ids, **dec_kwargs)
-            step_logits = logits[:, -1, :].float()
+            step_logits = logits[0, -1, :].float()
             raw_log_probs = F.log_softmax(step_logits, dim=-1)
-            scaled = step_logits / max(1e-4, float(temperature))
 
-            if 0.0 < float(top_p) < 1.0:
-                sorted_logits, sorted_idx = torch.sort(scaled, descending=True, dim=-1)
-                sorted_probs = F.softmax(sorted_logits, dim=-1)
-                cum_probs = torch.cumsum(sorted_probs, dim=-1)
-                remove_mask = cum_probs > float(top_p)
-                remove_mask[..., 1:] = remove_mask[..., :-1].clone()
-                remove_mask[..., 0] = False
-                sorted_logits = sorted_logits.masked_fill(remove_mask, float("-inf"))
-                probs = F.softmax(sorted_logits, dim=-1)
-                sampled_rel = torch.multinomial(probs, num_samples=1, generator=gen)
-                next_tok = sorted_idx.gather(-1, sampled_rel)
+            if can_decode_text and pending_close:
+                tok_int = int(bekern_full.TEXT_SPAN_CLOSE_TOKEN_ID)
+                pending_close = False
             else:
-                probs = F.softmax(scaled, dim=-1)
-                next_tok = torch.multinomial(probs, num_samples=1, generator=gen)
+                row_l = (
+                    E._apply_decode_guard_logits(
+                        step_logits,
+                        guard,
+                        eos_id=eos_id,
+                        rest_ids=rest_ids,
+                        bar_rest_id=bar_rest_id,
+                        sys_id=sys_id,
+                        staff_id=staff_id,
+                    )
+                    if guard is not None
+                    else step_logits
+                )
+                gate_probs = getattr(model, "_last_text_gate_prob", None) if text_open_ids_list else None
+                if text_open_ids_list and gate_probs is not None and int(gate_probs.numel()) > 0:
+                    row_l = E._apply_text_mode_gate_logits(
+                        row_l,
+                        text_open_ids_list,
+                        float(gate_probs[0].item()),
+                        mode_gate_conf_thresh,
+                    )
+                allowed = E._allowed_ids_for_state(state, int(vocab_size)) if state is not None else None
+                tok_int = _sample_constrained_token(
+                    row_l,
+                    allowed,
+                    temperature=temperature,
+                    top_p=top_p,
+                    generator=gen,
+                )
 
-            tok_int = int(next_tok.item())
-            lp_sum += float(raw_log_probs[0, tok_int].item())
+            lp_sum += float(raw_log_probs[tok_int].item())
             tok_cnt += 1
             out_ids.append(tok_int)
             if tok_int == int(eos_id) or tok_int == int(pad_id):
                 break
-            cur_ids = next_tok
+            if state is not None:
+                state = E._advance_grammar_state(
+                    state, tok_int, strict=bool(strict_grammar), vocab_size=int(vocab_size)
+                )
+            if guard is not None:
+                guard.update(id_to_tok.get(tok_int))
+            if can_decode_text and tok_int in bekern_full.TEXT_SPAN_OPEN_TOKEN_IDS:
+                mem_b = model._slice_mem_batch(mem, 0)
+                coord_b = coord_feat[0:1] if coord_feat is not None else None
+                past_kvs_b = model._slice_past_kvs_batch(past_kvs, 0)
+                span_bytes = model._decode_utf8_text_span(
+                    mem_b,
+                    coord_b,
+                    max_len=None,
+                    past_kvs_b=past_kvs_b,
+                    open_tok_id=int(tok_int),
+                )
+                text_spans.append(span_bytes)
+                pending_close = True
+            cur_ids = torch.full((1, 1), tok_int, dtype=torch.long, device=device)
 
     mean_lp = lp_sum / float(max(1, tok_cnt))
-    return out_ids, mean_lp
+    return out_ids, mean_lp, text_spans
 
 
 def _evaluate_candidate_tokens(
@@ -377,7 +637,7 @@ def _evaluate_candidate_tokens(
         xml_text = None
         warn_total = 0
     else:
-        parse_ok, n_notes, n_valid_bars, n_int_bars = rlvr_grpo._walk_parse_and_meter(hyp_toks)
+        parse_ok, n_notes, n_valid_bars, n_int_bars = walk_parse_and_meter_compat(hyp_toks)
         r_meter = (float(n_valid_bars) / float(n_int_bars)) if n_int_bars > 0 else 1.0
         w_info: Dict[str, Any] = {}
         xml_text = bekern_to_musicxml(hyp_toks, use_fallback=False, warnings_out=w_info) if rust_avail else None
@@ -667,22 +927,37 @@ def run_gpu_eval(
 
             n_bon = int(bon_cfg.get("n_samples", 4))
             seeds = list(bon_cfg.get("seeds", [101, 202, 303, 404]))[:n_bon]
+            bon_max_len = int(dec_cfg["max_len"])
+            if p1_eval.sys_count_pred is not None and float(p1_eval.sys_count_pred) >= 1.0:
+                bon_max_len = min(bon_max_len, max(1024, int(round(float(p1_eval.sys_count_pred) * 480.0))))
+            else:
+                bon_max_len = min(bon_max_len, 2048)
             for b_i, seed in enumerate(seeds, 1):
-                seq_ids, mean_lp = _sample_from_memory(
+                seq_ids, mean_lp, text_spans_b = _sample_from_memory(
                     model,
                     mem,
-                    max_len=int(dec_cfg["max_len"]),
+                    max_len=bon_max_len,
                     temperature=float(bon_cfg.get("temperature", 0.70)),
                     top_p=float(bon_cfg.get("top_p", 0.92)),
                     seed=int(seed),
                     bos_id=bos_id,
                     eos_id=eos_id,
                     pad_id=pad_id,
+                    vocab_size=int(m_cfg.vocab_size),
                     use_bf16=use_bf16,
                     coord_feat=coord_feat,
+                    use_grammar=bool(dec_cfg.get("use_grammar", True)),
+                    strict_grammar=bool(dec_cfg.get("strict_grammar", False)),
+                    dec_args=dec_args,
+                    sys_count_pred=p1_eval.sys_count_pred,
                 )
                 hit_eos_b = eos_id in seq_ids[1:]
-                toks_b = E.decode_uni_compat(seq_ids, vocab_size=int(m_cfg.vocab_size), skip_special=True)
+                toks_b = E.decode_uni_compat(
+                    seq_ids,
+                    vocab_size=int(m_cfg.vocab_size),
+                    skip_special=True,
+                    text_spans=text_spans_b,
+                )
                 if not hit_eos_b:
                     toks_b = E.trim_truncated_tokens(toks_b, vocab_size=int(m_cfg.vocab_size))
                 toks_b = E.truncate_duplicate_trailing_systems(toks_b)
