@@ -1,0 +1,121 @@
+{
+  "experiment_id": "EXP-L6-MVSC",
+  "slug": "exp-l6-mvsc-megacorp-rlvr",
+  "folder": "experiments/2026-12-05T10-30-exp-l6-mvsc-megacorp-rlvr",
+  "created_at": "2026-12-05T10:30:00+02:00",
+  "status": "PLANNED",
+  "baseline": {
+    "experiment_id": "EXP-L5b",
+    "folder": "experiments/2026-12-05T07-00-exp-l5b-grpo-v23-iter25-6k",
+    "git_sha": "24561e2",
+    "init_hf_path": "checkpoints/iter25_s2/milestones/step_006000_ema.pt"
+  },
+  "platform": {
+    "provider": "colab",
+    "session_name": "exp-l6-mvsc",
+    "gpu_priority": ["H100", "A100"],
+    "allow_l4_fallback": false,
+    "phase0_budget_cu": 0,
+    "train_budget_cu_min": 48,
+    "train_budget_cu_max": 56,
+    "max_steps": 400
+  },
+  "huggingface": {
+    "repo_id": "gregoreesmaa/sheet-music-converter-omr",
+    "init_hf_path": "checkpoints/iter25_s2/milestones/step_006000_ema.pt",
+    "hf_ckpt_prefix": "checkpoints/exp_l6_mvsc_megacorp_rlvr",
+    "run_ledger_path": "runs/2026-12-05T10-30-exp-l6-mvsc-megacorp-rlvr.json",
+    "data_shards": [
+      ["datasets/exp_l2b/exp_l2b_labeled_curriculum.tar", "exp_l2b_labeled"],
+      ["datasets/iter20/exp_d8_hwsim_v01014_full/exp_d8_hwsim_v01014_full_shard_04.tar", "exp_d8_shard04"],
+      ["datasets/exp_l6/rlvr_megacorp_unlabeled_10k.tar", "exp_l2b_unlabeled"]
+    ],
+    "exp_d8_manifest_hf": "datasets/iter20/exp_d8_hwsim_v01014_full/manifest_shard_04.jsonl",
+    "eval_paths": {
+      "step200_northstar_v03": "evals/exp_l6_mvsc_megacorp_rlvr_step200_ns_v03.json",
+      "step400_northstar_v03": "evals/exp_l6_mvsc_megacorp_rlvr_step400_ns_v03.json",
+      "step400_suite31_hw": "evals/exp_l6_mvsc_megacorp_rlvr_step400_suite31_hw.json"
+    }
+  },
+  "hyperparameters": {
+    "preset": "iter15_pro200m",
+    "bekern_full": true,
+    "aniso_patch_merger": true,
+    "max_mem_tokens": 6144,
+    "max_len": 1536,
+    "verifier_version": "v23",
+    "enable_v23_struct_rewards": true,
+    "grad_accum": 2,
+    "dr_grpo": true,
+    "zero_var_skip": true,
+    "hw_curriculum": true,
+    "photo_aug_prob": 0.50,
+    "unlabeled_frac": 0.30,
+    "unlabeled_multiview": true,
+    "unlabeled_compile_gate": true,
+    "group_size": 4,
+    "temperature": 0.85,
+    "top_p": 0.95,
+    "clip_eps": 0.2,
+    "kl_beta": 0.05,
+    "lr": 4e-6,
+    "max_steps": 400,
+    "save_every": 200,
+    "save_every_minutes": 5.0,
+    "log_every": 5,
+    "grad_checkpoint": true,
+    "bf16": true,
+    "seed": 42
+  },
+  "mvsc_verifier": {
+    "num_views": 4,
+    "weak_views": 2,
+    "strong_photo_views": 2,
+    "strong_rotation_deg_abs": 1.5,
+    "view_matched_logprobs": true,
+    "pixel_dtw_enabled": false,
+    "consensus_weights": {
+      "dp_note_f1": 0.60,
+      "lcs": 0.40
+    },
+    "cross_tier_pair_weight": 1.5,
+    "compile_gate": {
+      "backend": "assembly-serialize",
+      "edge_multiplier": 4.0
+    },
+    "anti_collapse_floor": {
+      "min_notes_per_system": 12,
+      "max_rest_ratio": 0.35,
+      "min_unique_note_tuples": 6,
+      "group_collapse_guard": true
+    }
+  },
+  "kill_gates": {
+    "phase_0_cpu_pre_gate": {
+      "budget_cu": 0,
+      "max_wall_minutes": 5,
+      "eval_slice": "northstar_v03_hwm_20p",
+      "checkpoint": "checkpoints/iter25_s2/milestones/step_006000_ema.pt",
+      "min_spearman_rho": 0.45,
+      "compile_ok_rate_min": 0.35,
+      "compile_ok_rate_max": 0.90,
+      "gate_json_path": "D:\\tmp\\colab-exp-l6-mvsc\\phase0_mvsc_gate.json"
+    },
+    "step_200_abort_gate": {
+      "reference": "EXP-L5b@200",
+      "min_ns_v03_delta": -0.50,
+      "required_nc_pass": "24/24",
+      "max_cfr_hwm_delta_pp": 5.0,
+      "max_unlabeled_collapse_frac": 0.40
+    },
+    "step_400_promote_gate": {
+      "reference": "EXP-L5b@400",
+      "min_hwm_q_delta": 1.50,
+      "max_cfr_hwm_delta_pp": -3.0,
+      "min_hw11_valid_photo_delta_pp": 1.5,
+      "min_ns_v03_delta": 1.00,
+      "required_nc_pass": "24/24",
+      "require_rust_pages_exact": 261
+    }
+  }
+}

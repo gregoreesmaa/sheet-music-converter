@@ -1,0 +1,98 @@
+{
+  "experiment_id": "2026-12-05T10-50-exp-ssl03-jsft-w2s-ema-250k",
+  "short_id": "EXP-SSL-03",
+  "status": "DEFERRED",
+  "trigger_condition": "DEFERRED until Wave 11 XML-twin GOLD + EXP-D14..D16 + iter26 SFT -> EXP-L5b RLVR hit a measured plateau.",
+  "baseline_commit_sha": "24561e2",
+  "depends_on": [
+    "2026-12-05T06-00-ns-v4-wave11-pure-hw-19c21c-t4",
+    "2026-12-05T04-00-exp-d16-hwsim-v01020-v4-full",
+    "2026-12-05T07-00-exp-l5b-grpo-v23-iter25-6k"
+  ],
+  "platform": {
+    "provider": "colab",
+    "session": "exp-ssl03-jsft-w2s-ema-250k",
+    "gpu_preference": [
+      "H100",
+      "A100"
+    ],
+    "allow_l4_fallback": false,
+    "precision": "bf16",
+    "canary_budget_cu": 4.0,
+    "full_budget_cu_max": 22.0
+  },
+  "huggingface": {
+    "repo_id": "gregoreesmaa/sheet-music-converter-omr",
+    "repo_type": "dataset",
+    "hf_ckpt_prefix": "checkpoints/exp_ssl03_jsft_w2s_ema_250k",
+    "init_hf_path": "checkpoints/iter26_s2/milestones/step_006000_ema.pt",
+    "run_ledger_path": "runs/2026-12-05T10-50-exp-ssl03-jsft-w2s-ema-250k.json",
+    "labeled_sft_manifest_hf": "datasets/iter26/uni_fullpage_iter26_colab.jsonl",
+    "unlabeled_tail_prefix_hf": "datasets/exp_ssl03/tail_wave0/",
+    "max_active_wave_gb": 20.0,
+    "max_total_hf_repo_gb": 75.0
+  },
+  "data_hygiene": {
+    "unlabeled_pool_source": "D:\\tmp\\mega_corpus_200gb\\unlabeled_hw\\manifest.jsonl",
+    "unlabeled_pool_subset": "pseudo_label_rejected_real_hw_tail_250k",
+    "license_allowlist": [
+      "PDM-1.0",
+      "CC0-1.0",
+      "CC-BY-4.0"
+    ],
+    "zero_cc_by_nc": true,
+    "zero_hv_flip_policy": true,
+    "aspect_locked_crop_range": [
+      0.85,
+      1.15
+    ],
+    "eval_blocklist_dhash_hamming": 6,
+    "variance_era_quotas": {
+      "le_18c_max": 0.45,
+      "19c_min": 0.2,
+      "20c_21c_min": 0.35,
+      "unknown_max": 0.05
+    }
+  },
+  "recipe": {
+    "seed": 42,
+    "preset": "iter15_pro200m",
+    "bekern_full": true,
+    "aniso_patch_merger": true,
+    "dynamic_routing": true,
+    "max_mem_tokens": 6144,
+    "sft_batch_fraction": 0.8,
+    "unlabeled_ssl_fraction": 0.2,
+    "ssl_losses": {
+      "w2s_ema_cosine_weight": 1.0,
+      "ema_decay": 0.996,
+      "disable_gram_only_anchor": true,
+      "router_w2s_saliency_kl_weight": 0.2,
+      "visible_token_l2_anchor_weight": 0.1
+    },
+    "asymmetric_photo_view": true,
+    "canary_steps": 500,
+    "full_steps": 3000,
+    "save_every_minutes": 5.0,
+    "grad_checkpoint": true,
+    "bf16": true
+  },
+  "gates": {
+    "stage1_canary_step500": {
+      "mem_erank_min": 16.0,
+      "tok_std_min": 0.2,
+      "within_cos_max": 0.65,
+      "ns_v03_max_drop": 0.5,
+      "nc_pass_required": "24/24"
+    },
+    "stage2_full_promote": {
+      "hwm_delta_vs_sft_control_min": 1.5,
+      "hw11_valid_delta_vs_sft_control_min_pp": 1.5,
+      "s_expr_text_max_drop": 0.01,
+      "nc_pass_required": "24/24"
+    },
+    "stage2_hard_kill": {
+      "hw11_valid_gain_below_pp": 0.5
+    }
+  }
+}

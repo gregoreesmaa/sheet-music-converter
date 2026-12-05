@@ -1,0 +1,133 @@
+{
+  "experiment_id": "EXP-L6-DAPO",
+  "slug": "2026-12-05T10-20-exp-l6-dapo-adaptive-rlvr",
+  "tag": "exp_l6_dapo_adaptive_rlvr",
+  "status": "PLANNED",
+  "absorbs": ["EXP-L6a (Cosine LR + Policy EMA)"],
+  "baseline": {
+    "experiment_id": "EXP-L5b",
+    "slug": "2026-12-05T07-00-exp-l5b-grpo-v23-iter25-6k",
+    "planning_head_sha": "24561e2"
+  },
+  "prerequisites": {
+    "code_file": "tmp-train/mvd/train_grpo_rlvr.py",
+    "estimated_loc": 185,
+    "bugs_fixed": [
+      "Fix half-wired --ppo-epochs=2 stub so 2 full PPO updates run per rollout group using cached old_log_probs",
+      "Fix silent ~5x KL dilution in compute_grpo_loss (pg_loss divided by n_active*1536 vs kl_loss divided by tok_denom)"
+    ],
+    "required_cli_flags": [
+      "--ppo-epochs",
+      "--clip-low",
+      "--clip-high",
+      "--loss-norm",
+      "--temp-spread",
+      "--zero-var-retries",
+      "--zero-var-temp-step",
+      "--warmup-steps",
+      "--min-lr-ratio",
+      "--ema-decay"
+    ]
+  },
+  "platform": {
+    "provider": "google_colab",
+    "gpu_priority": ["H100", "A100"],
+    "allow_l4_fallback": false,
+    "default_session": "exp-l6-dapo-slot1",
+    "precision": "bf16",
+    "estimated_cu_400_steps": [53, 62],
+    "estimated_cu_200_steps_gate": [26, 31],
+    "expected_step_time_overhead_vs_l5b": 1.12
+  },
+  "huggingface": {
+    "repo_id": "gregoreesmaa/sheet-music-converter-omr",
+    "init_hf_path": "checkpoints/iter25_s2/milestones/step_006000_ema.pt",
+    "hf_ckpt_prefix": "checkpoints/exp_l6_dapo_adaptive_rlvr",
+    "run_ledger_path": "runs/exp_l6_dapo_adaptive_rlvr.json",
+    "eval_northstar_path": "evals/exp_l6_dapo_adaptive_rlvr_northstar_v03.json",
+    "eval_suite31_path": "evals/exp_l6_dapo_adaptive_rlvr_suite31_hw.json",
+    "data_shards": [
+      ["datasets/exp_l2b/exp_l2b_labeled_curriculum.tar", "exp_l2b_labeled"],
+      ["datasets/iter20/exp_d8_hwsim_v01014_full/exp_d8_hwsim_v01014_full_shard_04.tar", "exp_d8_shard04"],
+      ["datasets/exp_l2b/exp_l2b_unlabeled_real_hw_1500.tar", "exp_l2b_unlabeled"]
+    ],
+    "exp_d8_manifest_hf": "datasets/iter20/exp_d8_hwsim_v01014_full/manifest_shard_04.jsonl"
+  },
+  "hyperparameters": {
+    "seed": 42,
+    "preset": "iter15_pro200m",
+    "bekern_full": true,
+    "aniso_patch_merger": true,
+    "max_mem_tokens": 6144,
+    "max_len": 1536,
+    "verifier_version": "v23",
+    "enable_v23_struct_rewards": true,
+    "grad_accum": 2,
+    "dr_grpo": true,
+    "zero_var_skip": true,
+    "hw_curriculum": true,
+    "photo_aug_prob": 0.50,
+    "unlabeled_frac": 0.30,
+    "group_size": 4,
+    "top_p": 0.95,
+    "kl_beta": 0.05,
+    "lr": 4e-6,
+    "ppo_epochs": 2,
+    "clip_low": 0.20,
+    "clip_high": 0.28,
+    "loss_norm": "token",
+    "temperature": 0.85,
+    "temp_spread": 0.30,
+    "temp_range": [0.70, 1.00],
+    "zero_var_retries": 1,
+    "zero_var_temp_step": 0.30,
+    "zero_var_retry_bypass_nc": true,
+    "warmup_steps": 20,
+    "min_lr_ratio": 0.10,
+    "lr_schedule": "cosine",
+    "ema_decay": 0.995,
+    "max_steps": 400,
+    "save_every": 200,
+    "save_every_minutes": 5.0,
+    "log_every": 5,
+    "grad_checkpoint": true,
+    "bf16": true
+  },
+  "flags_delta_vs_exp_l5b": {
+    "added_or_changed": {
+      "--ppo-epochs": 2,
+      "--clip-low": 0.20,
+      "--clip-high": 0.28,
+      "--loss-norm": "token",
+      "--temperature": 0.85,
+      "--temp-spread": 0.30,
+      "--zero-var-retries": 1,
+      "--zero-var-temp-step": 0.30,
+      "--warmup-steps": 20,
+      "--min-lr-ratio": 0.10,
+      "--ema-decay": 0.995,
+      "--max-steps": 400
+    },
+    "removed": ["--clip-eps"]
+  },
+  "kill_gates": {
+    "reference_baseline": "EXP-L5b",
+    "step_200_abort": {
+      "abort_if_any": true,
+      "ns_max_drop_vs_l5b_200": -1.0,
+      "nc_pass_required": 24,
+      "nc_total": 24,
+      "max_sec_per_step_ratio_vs_l5b": 1.35
+    },
+    "step_400_promote": {
+      "promote_if_all": true,
+      "ns_gain_primary_min": 1.0,
+      "ns_gain_alt_min": 0.5,
+      "cfr_hwm_pp_delta_alt_max": -5.0,
+      "nc_pass_required": 24,
+      "nc_total": 24,
+      "hw11_valid_pp_gain_min": 0.5,
+      "non_nc_zero_var_frac_relative_reduction_min": 0.40
+    }
+  }
+}

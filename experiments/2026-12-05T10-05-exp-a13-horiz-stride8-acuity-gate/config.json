@@ -1,0 +1,71 @@
+{
+  "experiment_id": "2026-12-05T10-05-exp-a13-horiz-stride8-acuity-gate",
+  "phase": "phase0_zero_train_acuity_gate",
+  "baseline_commit": "24561e2",
+  "platform": "local_rtx_4080_super",
+  "estimated_cu": 0.0,
+  "estimated_wall_clock_min": 10,
+  "paths": {
+    "checkpoint": "D:\\tmp\\iter25-milestones\\step_004000_ema.pt",
+    "northstar_manifest": "D:\\tmp\\northstar-eval-pack-v0.3\\manifest.json",
+    "northstar_root": "C:\\Users\\grego\\projects\\omr-northstar",
+    "infer_script": "tmp-train\\mvd\\eval_uni_northstar_infer.py",
+    "runner_script": "tmp-train\\mvd\\eval_northstar_runner.py",
+    "baseline_1x_preds_optional": "D:\\tmp\\northstar-eval-runs-v0.3\\iter25_s2_4k\\preds",
+    "out_dir": "D:\\tmp\\exp-a13-phase0-acuity-gate"
+  },
+  "slice": {
+    "include_all_hwm": true,
+    "text_gt_tags": [
+      "<lyric",
+      "<words",
+      "<harmony",
+      "<rehearsal",
+      "<metronome"
+    ],
+    "non_hwm_text_quotas": {
+      "CDR": 15,
+      "RWP": 15,
+      "ALS": 10
+    },
+    "sample_seed": 42,
+    "expected_hwm_pages": 20,
+    "expected_total_pages": 60
+  },
+  "arms": {
+    "scale_1.0x": {
+      "scale_factor": 1.0,
+      "max_dim": 1536,
+      "min_max_dim": 1280,
+      "max_mem_tokens": 3072,
+      "max_len": 4096
+    },
+    "scale_1.5x": {
+      "scale_factor": 1.5,
+      "max_dim": 2304,
+      "min_max_dim": 1920,
+      "max_mem_tokens": 6912,
+      "max_len": 4096
+    }
+  },
+  "scorer": {
+    "n_boot": 200,
+    "bootstrap_seed": 42,
+    "strict_validate": false
+  },
+  "kill_gate": {
+    "min_delta_s_expr_text": 0.05,
+    "min_delta_hwm_q": 3.0,
+    "max_cfr_hwm_regression": 0.05,
+    "require_zero_py_fallback": true,
+    "rule": "KILL (TRUE DEAD END) if delta_s_expr_text < 0.05 AND delta_hwm_q < 3.0; PASS to Phase-1 otherwise."
+  },
+  "baseline_reference_full_v03": {
+    "checkpoint": "iter25_s2 step_004000_ema.pt",
+    "ns_score": 54.1806,
+    "hwm_q": 41.0088,
+    "cfr_hwm": 0.25,
+    "s_expr_text": 0.3176,
+    "s_expr_text_nonempty": 0.0565
+  }
+}

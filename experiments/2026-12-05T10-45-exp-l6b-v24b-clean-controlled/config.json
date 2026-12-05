@@ -1,0 +1,110 @@
+{
+  "experiment_id": "2026-12-05T10-45-exp-l6b-v24b-clean-controlled",
+  "short_id": "EXP-L6b",
+  "status": "CONDITIONAL",
+  "trigger_condition": "Run ONLY after EXP-L5b finishes AND v23 plateaus or shows late-step CFR_HWM drift, AND 20-page CPU anti-hack pytest passes (< 3 ms/sample).",
+  "baseline_commit_sha": "24561e2",
+  "control_experiment": "2026-12-05T03-45-exp-l5-grpo-v23-iter24-6k",
+  "depends_on": [
+    "2026-12-05T07-00-exp-l5b-grpo-v23-iter25-6k"
+  ],
+  "platform": {
+    "provider": "colab",
+    "session": "exp-l6b-v24b-clean-controlled",
+    "gpu_preference": [
+      "H100",
+      "A100"
+    ],
+    "allow_l4_fallback": false,
+    "precision": "bf16",
+    "estimated_cu": 18.0
+  },
+  "huggingface": {
+    "repo_id": "gregoreesmaa/sheet-music-converter-omr",
+    "repo_type": "dataset",
+    "hf_ckpt_prefix": "checkpoints/exp_l6b_v24b_clean_controlled",
+    "init_hf_path": "checkpoints/iter25_s2/milestones/step_006000_ema.pt",
+    "run_ledger_path": "runs/2026-12-05T10-45-exp-l6b-v24b-clean-controlled.json",
+    "data_shards": [
+      [
+        "datasets/exp_l2b/exp_l2b_labeled_curriculum.tar",
+        "exp_l2b_labeled"
+      ],
+      [
+        "datasets/iter20/exp_d8_hwsim_v01014_full/exp_d8_hwsim_v01014_full_shard_04.tar",
+        "exp_d8_shard04"
+      ],
+      [
+        "datasets/exp_l2b/exp_l2b_unlabeled_real_hw_1500.tar",
+        "exp_l2b_unlabeled"
+      ]
+    ],
+    "exp_d8_manifest_hf": "datasets/iter20/exp_d8_hwsim_v01014_full/manifest_shard_04.jsonl"
+  },
+  "pre_gate": {
+    "mandatory": true,
+    "cost_cu": 0.0,
+    "pytest_target": "tmp-train/mvd/test_exp_l6b_v24b_antihack.py",
+    "n_pages": 20,
+    "domains": [
+      "HWM",
+      "ALS"
+    ],
+    "max_verifier_ms_per_sample": 3.0,
+    "required_invariants": [
+      "keep_rest_only_bars_in_compute_dp_note_f1",
+      "full_page_sys_ratio_times_bar_ratio_and_ref_anchored_r_meter",
+      "enforce_n_pred_staves_eq_ref_staves",
+      "hard_veto_on_compile_ok_eos_ok_no_loop"
+    ]
+  },
+  "verifier_fixes_vs_v24_clean": {
+    "fix_1": "Stop dropping rest-only bars in compute_dp_note_f1 (blocks 380-bar phantom rest explosions)",
+    "fix_2": "Multiply content score by full-page sys_ratio * bar_ratio and anchor r_meter to max(B_checked, B_ref)",
+    "fix_3": "Enforce n_pred_staves == ref_staves (blocks self-consistent 4->1 staff collapse)",
+    "fix_4": "Hard veto (R = 0.0 or -0.5) on compile_ok * eos_ok * no_loop instead of 0.8125 floor"
+  },
+  "train_config_zero_drift_vs_exp_l5": {
+    "seed": 42,
+    "preset": "iter15_pro200m",
+    "bekern_full": true,
+    "aniso_patch_merger": true,
+    "max_mem_tokens": 6144,
+    "max_len": 1536,
+    "verifier_version": "v24b_clean",
+    "grad_accum": 2,
+    "dr_grpo": true,
+    "zero_var_skip": true,
+    "hw_curriculum": true,
+    "photo_aug_prob": 0.5,
+    "unlabeled_frac": 0.3,
+    "group_size": 4,
+    "temperature": 0.85,
+    "top_p": 0.95,
+    "clip_eps": 0.2,
+    "kl_beta": 0.05,
+    "lr": 4e-6,
+    "max_steps": 400,
+    "save_every": 200,
+    "log_every": 5,
+    "grad_checkpoint": true,
+    "bf16": true
+  },
+  "eval_gates": {
+    "benchmarks": [
+      "northstar_v03_261p",
+      "suite31_hw_90p"
+    ],
+    "promote": {
+      "ns_v03_delta_vs_exp_l5b_400_min": 0.5,
+      "cfr_hwm_max_vs_exp_l5b_400": 0.0,
+      "hw11_valid_delta_min_pp": -0.2,
+      "nc_pass_required": "24/24"
+    },
+    "hard_kill": {
+      "ns_v03_regression_max": -1.0,
+      "cfr_hwm_regression_max_pp": 2.0,
+      "mean_ntsr_drop_max": 0.05
+    }
+  }
+}

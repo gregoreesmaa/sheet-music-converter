@@ -1,0 +1,99 @@
+{
+  "experiment_id": "EXP-L6-DensePRM",
+  "slug": "2026-12-05T10-25-exp-l6-dense-prm-rlvr",
+  "title": "Bar/System-Level Dense Process-Reward RLVR (alpha=0.35, 0 Extra Forward Passes)",
+  "status": "PLANNED",
+  "baseline_experiment": "2026-12-05T07-00-exp-l5b-grpo-v23-iter25-6k",
+  "baseline_git_sha_pre_impl": "24561e2",
+  "seed": 42,
+  "platform": {
+    "provider": "google_colab",
+    "allowed_gpus": ["H100", "A100"],
+    "forbid_l4": true,
+    "default_session": "exp-l6-dense-prm",
+    "estimated_cu_range": [44, 52],
+    "extra_forward_passes": 0
+  },
+  "huggingface": {
+    "repo_id": "gregoreesmaa/sheet-music-converter-omr",
+    "init_hf_path": "checkpoints/iter25_s2/milestones/step_006000_ema.pt",
+    "hf_ckpt_prefix": "checkpoints/exp_l6_dense_prm_rlvr",
+    "run_ledger_path": "runs/2026-12-05T10-25-exp-l6-dense-prm-rlvr.json",
+    "eval_paths": {
+      "step200_northstar_v03": "evals/exp_l6_dense_prm_rlvr_step200_northstar_v03.json",
+      "step400_northstar_v03": "evals/exp_l6_dense_prm_rlvr_step400_northstar_v03.json",
+      "step400_suite31_hw": "evals/exp_l6_dense_prm_rlvr_step400_suite31_hw.json"
+    }
+  },
+  "data": {
+    "data_shards": [
+      ["datasets/exp_l2b/exp_l2b_labeled_curriculum.tar", "exp_l2b_labeled"],
+      ["datasets/iter20/exp_d8_hwsim_v01014_full/exp_d8_hwsim_v01014_full_shard_04.tar", "exp_d8_shard04"],
+      ["datasets/exp_l2b/exp_l2b_unlabeled_real_hw_1500.tar", "exp_l2b_unlabeled"]
+    ],
+    "exp_d8_manifest_hf": "datasets/iter20/exp_d8_hwsim_v01014_full/manifest_shard_04.jsonl",
+    "commercial_clean": true
+  },
+  "hyperparameters": {
+    "preset": "iter15_pro200m",
+    "bekern_full": true,
+    "aniso_patch_merger": true,
+    "max_mem_tokens": 6144,
+    "max_len": 1536,
+    "verifier_version": "v23",
+    "enable_v23_struct_rewards": true,
+    "dense_prm": true,
+    "dense_prm_alpha": 0.35,
+    "dense_prm_nc_bypass_alpha": 0.0,
+    "grad_accum": 2,
+    "dr_grpo": true,
+    "zero_var_skip": true,
+    "hw_curriculum": true,
+    "photo_aug_prob": 0.50,
+    "unlabeled_frac": 0.30,
+    "group_size": 4,
+    "temperature": 0.85,
+    "top_p": 0.95,
+    "clip_eps": 0.2,
+    "kl_beta": 0.05,
+    "lr": 4e-6,
+    "max_steps": 400,
+    "save_every": 200,
+    "log_every": 5,
+    "grad_checkpoint": true,
+    "bf16": true
+  },
+  "dense_prm_mechanism": {
+    "advantage_blend": "(1 - alpha) * A_global + alpha * A_local(t)",
+    "alpha": 0.35,
+    "nc_alpha": 0.0,
+    "extra_forward_passes": 0,
+    "span_target": "seq_ids[b, g, 1:] [t_start, t_end)",
+    "components": [
+      "r_hdr (header token span)",
+      "per-bar DP_Note_F1 via 2-bit NW DP backpointer in compute_dp_note_f1_per_bar",
+      "per-bar r_meter via _walk_parse_and_meter_per_bar",
+      "per-bar r_staff via _walk_parse_and_meter_per_bar",
+      "per-system sys_match(s)",
+      "eos completeness / premature-eos penalty"
+    ]
+  },
+  "kill_gates": {
+    "baseline": "EXP-L5b",
+    "step_200_abort_if_any": {
+      "northstar_v03_delta_lt": -0.50,
+      "nc_pass_lt": 24,
+      "nc_total": 24,
+      "cfr_hwm_delta_pp_gt": 5.0
+    },
+    "step_400_promote_if_all": {
+      "northstar_v03_delta_gte": 0.75,
+      "hwm_delta_gte": 0.0,
+      "cfr_hwm_delta_pp_lte": 0.0,
+      "hw11_valid_delta_pp_gte": 0.50,
+      "nc_pass_eq": 24,
+      "nc_total": 24,
+      "nmhr_eq": 0.0
+    }
+  }
+}

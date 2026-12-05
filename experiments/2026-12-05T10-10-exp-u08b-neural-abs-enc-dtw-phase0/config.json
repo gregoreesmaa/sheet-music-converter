@@ -1,0 +1,51 @@
+{
+  "experiment_id": "EXP-U08b",
+  "slug": "2026-12-05T10-10-exp-u08b-neural-abs-enc-dtw-phase0",
+  "title": "Frozen UniOMR Encoder Column-Wise Banded 1D-DTW Cosine Phase-0 Gate",
+  "baseline_commit": "24561e2",
+  "parent_experiment": "2026-12-04T03-45-exp-u08-sa-abs-rasterizer-dtw-rlvr",
+  "budget_cu": 0,
+  "device": "cpu",
+  "inputs": {
+    "baseline_phase0_spearman_json": "D:\\tmp\\exp-u08-sa-abs-gate\\phase0_spearman.json",
+    "northstar_v02_hwm_manifest": "D:\\tmp\\northstar-eval-pack-v0.2\\manifest_hwm.json",
+    "northstar_v02_images_dir": "D:\\tmp\\northstar-eval-pack-v0.2\\images",
+    "northstar_v02_eval_runs_dir": "D:\\tmp\\northstar-eval-runs-v0.2",
+    "encoder_checkpoint": "D:\\tmp\\iter25-milestones\\step_004000_ema.pt",
+    "cached_models": [
+      "iter22_s2_2k",
+      "iter21_s2_2k",
+      "exp_l2b_200",
+      "exp_l2b_400",
+      "exp_l2b_600",
+      "exp_l2b_800",
+      "exp_l2_800_no_overrun",
+      "iter19_s2_4k",
+      "exp_ssl01_step2000",
+      "exp_l2b_600_mbr_hires"
+    ],
+    "expected_n_pages": 20,
+    "expected_n_models": 10,
+    "expected_n_pairs": 200
+  },
+  "hyperparameters": {
+    "max_dim": 1024,
+    "keep_ratio_override": 1.0,
+    "n_vertical_bands": 4,
+    "dtw_band_frac": 0.15,
+    "verovio_page_width": 2100,
+    "verovio_page_height": 2970,
+    "verovio_scale": 40,
+    "render_png_width": 1024
+  },
+  "out_dir": "D:\\tmp\\exp-u08b-neural-abs-phase0",
+  "kill_gates": {
+    "within_page_spearman_rho_min": 0.60,
+    "enc_dtw_sim_spearman_min": 0.45,
+    "top1_rerank_delta_pp_min": 1.0,
+    "greedy_baseline_model": "exp_l2b_600",
+    "greedy_baseline_s_note": 0.3679,
+    "iter22_greedy_s_note": 0.3225,
+    "oracle_top1_s_note": 0.4162
+  }
+}

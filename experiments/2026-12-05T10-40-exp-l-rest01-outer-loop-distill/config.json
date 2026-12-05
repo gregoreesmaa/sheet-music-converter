@@ -1,0 +1,171 @@
+{
+  "experiment_id": "EXP-L-REST01",
+  "slug": "2026-12-05T10-40-exp-l-rest01-outer-loop-distill",
+  "status": "PLANNED",
+  "baseline_sha": "24561e2",
+  "depends_on": [
+    "2026-12-05T07-00-exp-l5b-grpo-v23-iter25-6k"
+  ],
+  "hf_repo": "gregoreesmaa/sheet-music-converter-omr",
+  "base_to_beat": {
+    "name": "EXP-L5b_step_000400",
+    "hf_ckpt": "checkpoints/exp_l5b_grpo_v23_iter25_6k/step_000400.pt",
+    "direct_baseline_for_gate2": "iter26_s2_plus_400step_rlvr"
+  },
+  "kl_lock": {
+    "enabled": true,
+    "ref_ckpt_hf": "checkpoints/exp_l5b_grpo_v23_iter25_6k/step_000400.pt",
+    "pseudo_struct_rkl_weight": 0.25,
+    "pseudo_struct_rkl_temp": 1.0,
+    "preserve_ref_across_resume": true
+  },
+  "stream_a": {
+    "description": "Hard labeled pages harvested by EXP-L5b 400 on local RTX 4080 SUPER",
+    "platform": "local_rtx_4080_super",
+    "precision": "bf16",
+    "no_cudnn": true,
+    "cost_cu": 0,
+    "input_pages_target": 2000,
+    "source_difficulty_band": {
+      "greedy_dp_note_f1_min": 0.25,
+      "greedy_dp_note_f1_max": 0.85
+    },
+    "sampling": {
+      "num_rollouts": 4,
+      "temperature": 0.85,
+      "top_p": 0.95,
+      "max_len": 1536
+    },
+    "thresholds": {
+      "require_compile_ok": true,
+      "r_meter_min": 0.95,
+      "require_sys_exact": true,
+      "dp_note_f1_min": 0.85,
+      "min_gain_over_greedy": 0.03
+    },
+    "hf_output_jsonl": "datasets/exp_l_rest01/stream_a_verified.jsonl",
+    "local_out_dir": "D:\\tmp\\exp-l-rest01\\stream_a"
+  },
+  "stream_b": {
+    "description": "Unlabeled real historical HW pages harvested via >=3/4 symbolic consensus on free Kaggle 2x T4",
+    "platform": "kaggle_2x_t4",
+    "precision": "fp16_only",
+    "kaggle_kernel_slug": "gregoreesmaa/exp-l-rest01-stream-b-harvest",
+    "cost_cu": 0,
+    "input_tar_hf": "datasets/exp_l6/rlvr_megacorp_unlabeled_10k.tar",
+    "input_pages_target": 10000,
+    "hf_sync_every_pages": 250,
+    "sampling": {
+      "num_rollouts": 4,
+      "temperature": 0.85,
+      "top_p": 0.95,
+      "max_len": 1536
+    },
+    "thresholds": {
+      "consensus_min_votes": 3,
+      "consensus_out_of": 4,
+      "consensus_pair_metric": "0.60*DP_Note_F1 + 0.40*LCS",
+      "consensus_pair_min": 0.82,
+      "require_compile_ok": true,
+      "r_meter_min": 0.95,
+      "require_sys_exact": true,
+      "anti_collapse": {
+        "min_notes_per_sys": 12,
+        "max_rest_ratio": 0.35,
+        "min_unique_note_tuples": 6
+      }
+    },
+    "hf_output_jsonl": "datasets/exp_l_rest01/stream_b_verified.jsonl",
+    "hf_progress_prefix": "datasets/exp_l_rest01/stream_b_progress"
+  },
+  "sft_proxy_2k": {
+    "tag": "exp_l_rest01_sft_2k",
+    "platform": "colab_h100_or_a100_only",
+    "allow_l4_fallback": false,
+    "precision": "bf16",
+    "est_cost_cu": 14,
+    "recipe": "iter20",
+    "stage": "stage2",
+    "steps": 2000,
+    "init_hf_path": "checkpoints/exp_l5b_grpo_v23_iter25_6k/step_000400.pt",
+    "hf_ckpt_prefix": "checkpoints/exp_l_rest01_sft_2k",
+    "save_every_minutes": 5.0,
+    "milestones": [
+      1000,
+      2000
+    ],
+    "hyperparams": {
+      "muon_lr": 1.0e-4,
+      "lr": 6.0e-5,
+      "warmup_steps": 150,
+      "wsd_decay_frac": 0.30,
+      "min_lr_ratio": 0.05,
+      "tok_dropout": 0.12,
+      "max_image_repeats": 7,
+      "rest_em_mix_cap": 0.15,
+      "gpu_ema_decay": 0.99,
+      "gpu_ema_every": 1,
+      "text_aux_loss_weight": 0.25,
+      "struct_token_loss_weight": 3.0,
+      "torch_compile": false
+    }
+  },
+  "rlvr_burst_400": {
+    "tag": "exp_l_rest01_rlvr_400",
+    "platform": "colab_h100_or_a100_only",
+    "precision": "bf16",
+    "hf_ckpt_prefix": "checkpoints/exp_l_rest01_rlvr_400",
+    "verifier_version": "v23",
+    "enable_v23_struct_rewards": true,
+    "dr_grpo": true,
+    "zero_var_skip": true,
+    "hw_curriculum": true,
+    "photo_aug_prob": 0.50,
+    "unlabeled_frac": 0.30,
+    "group_size": 4,
+    "temperature": 0.85,
+    "top_p": 0.95,
+    "grad_accum": 2,
+    "clip_eps": 0.2,
+    "kl_beta": 0.05,
+    "lr": 4.0e-6,
+    "max_steps": 400,
+    "save_every": 200
+  },
+  "gates": {
+    "gate_0_harvest": {
+      "cost_cu": 0,
+      "min_stream_a_verified": 300,
+      "min_stream_b_verified": 500,
+      "blind_eyeball_qa_sample_size": 40,
+      "blind_eyeball_qa_min_pass_rate": 0.90
+    },
+    "gate_1_sft_proxy_2k": {
+      "est_cost_cu": 14,
+      "require_nc_pass": "24/24",
+      "require_rust_pages_eq_n_pages": true,
+      "pass_any_of": {
+        "ns_delta_vs_exp_l5b_400_min": 1.0,
+        "hwm_delta_vs_exp_l5b_400_min": 1.5,
+        "cfr_hwm_delta_pp_max": -5.0
+      },
+      "abort_if": {
+        "nc_pass_lt": 24,
+        "ns_delta_vs_exp_l5b_400_lt": -0.5,
+        "cfr_hwm_delta_pp_gt": 3.0
+      }
+    },
+    "gate_2_full_rest_em_rlvr": {
+      "baseline": "direct_iter26_s2_plus_400step_rlvr",
+      "require_nc_pass": "24/24",
+      "require_rust_pages_eq_n_pages": true,
+      "require_all": {
+        "ns_delta_min": 1.5
+      },
+      "require_any_of": {
+        "hwm_delta_min": 2.0,
+        "hw11_valid_delta_pp_min": 1.5
+      }
+    }
+  }
+}

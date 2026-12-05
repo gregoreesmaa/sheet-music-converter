@@ -1,0 +1,106 @@
+{
+  "experiment_id": "EXP-L6-ADC",
+  "slug": "2026-12-05T10-35-exp-l6-adc-frontier-curriculum",
+  "baseline_experiment": "EXP-L5b",
+  "baseline_commit_sha": "24561e2",
+  "warm_start_hf_path": "checkpoints/iter25_s2/milestones/step_006000_ema.pt",
+  "budget": {
+    "platform": "colab",
+    "allowed_gpus": ["H100", "A100"],
+    "max_steps": 400,
+    "estimated_cu": 48,
+    "save_every_steps": 200,
+    "save_every_minutes": 5.0
+  },
+  "bandit": {
+    "enabled": true,
+    "algorithm": "softmax_learnable_frontier",
+    "tau": 2.0,
+    "alpha": 0.05,
+    "frontier_reward_min": 0.25,
+    "frontier_reward_max": 0.85,
+    "frontier_reward_peak": 0.55,
+    "weight_by_active_group_yield": true,
+    "min_samples_before_adapt": 8,
+    "log_bucket_stats_every_steps": 10
+  },
+  "neg_control_guard": {
+    "bucket": "neg_control",
+    "pinned_outside_bandit": true,
+    "default_weight": 0.08,
+    "alarm_weight": 0.15,
+    "alarm_nc_fp_ema_threshold": 0.02,
+    "release_nc_fp_ema_threshold": 0.01,
+    "nc_fp_ema_alpha": 0.05
+  },
+  "buckets": {
+    "real_hw_gold": {
+      "pinned_outside_bandit": false,
+      "prior": 0.16,
+      "floor": 0.08,
+      "cap": 0.28,
+      "source": "exp_l2b_labeled_curriculum.tar"
+    },
+    "unlabeled_megacorp_10k": {
+      "pinned_outside_bandit": false,
+      "prior": 0.28,
+      "floor": 0.15,
+      "cap": 0.38,
+      "source": "rlvr_megacorp_unlabeled_10k.tar"
+    },
+    "modern_20c_21c": {
+      "pinned_outside_bandit": false,
+      "prior": 0.14,
+      "floor": 0.08,
+      "cap": 0.26,
+      "source": "exp_d8_hwsim_v01014_full_shard_04.tar"
+    },
+    "expr_text_vocal": {
+      "pinned_outside_bandit": false,
+      "prior": 0.12,
+      "floor": 0.06,
+      "cap": 0.24,
+      "source": "exp_l2b_labeled_curriculum.tar"
+    },
+    "hw_sim": {
+      "pinned_outside_bandit": false,
+      "prior": 0.12,
+      "floor": 0.06,
+      "cap": 0.22,
+      "source": "exp_l2b_labeled_curriculum.tar"
+    },
+    "printed_hard": {
+      "pinned_outside_bandit": false,
+      "prior": 0.10,
+      "floor": 0.05,
+      "cap": 0.20,
+      "source": "exp_l2b_labeled_curriculum.tar"
+    },
+    "neg_control": {
+      "pinned_outside_bandit": true,
+      "prior": 0.08,
+      "floor": 0.08,
+      "cap": 0.15,
+      "alarm_weight": 0.15,
+      "source": "exp_l2b_labeled_curriculum.tar"
+    }
+  },
+  "kill_gates": {
+    "step_200_abort": {
+      "require_nc_pass": "24/24",
+      "min_zero_var_frac_reduction_pp_vs_exp_l5b": 5.0
+    },
+    "step_400_promote": {
+      "min_ns_v03_delta_vs_exp_l5b": 1.0,
+      "require_nc_pass": "24/24",
+      "require_nmhr": 0.0,
+      "min_bottlenecks_strictly_improved": 2,
+      "bottleneck_targets": {
+        "cfr_hwm_strictly_lower_than_exp_l5b": true,
+        "modern_20c_21c_min_delta": 1.5,
+        "s_expr_text_min_delta": 0.015,
+        "cdr_cfr_max_pct": 13.0
+      }
+    }
+  }
+}

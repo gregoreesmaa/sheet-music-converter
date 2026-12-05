@@ -1,0 +1,94 @@
+{
+  "exp_id": "2026-12-05T10-15-exp-inf04-selective-bon4-verifier",
+  "short_name": "EXP-INF-04",
+  "title": "Hard-Failure-Only Selective Same-Image BoN-4 (T=0.70) + Rust Verifier Reranking",
+  "baseline_sha": "24561e2",
+  "baseline_ckpt": "D:\\tmp\\iter25-milestones\\step_004000_ema.pt",
+  "manifest": "D:\\tmp\\northstar-eval-pack-v0.3\\manifest.json",
+  "out_dir": "D:\\tmp\\northstar-eval-runs-v0.3\\exp_inf04_selective_bon4",
+  "platform": {
+    "device": "local_rtx_4080_super",
+    "cloud_cu_budget": 0,
+    "bf16": true,
+    "no_cudnn": true,
+    "max_vram_gb": 13.8
+  },
+  "decode": {
+    "max_dim": 1536,
+    "min_max_dim": 1280,
+    "max_len": 4096,
+    "use_grammar": true,
+    "strict_grammar": false,
+    "use_mtp_spec": true,
+    "suppress_early_eos": true,
+    "eos_penalty": 8.0,
+    "eos_min_sys_gap": 2,
+    "eos_min_tokens_per_sys": 180,
+    "max_consec_rest_bars": 8,
+    "max_in_sys_measure_repeat": 3,
+    "pass1_oemer_dewarp": true
+  },
+  "bon": {
+    "n_samples": 4,
+    "temperature": 0.70,
+    "top_p": 0.92,
+    "seeds": [101, 202, 303, 404],
+    "reuse_encoder_memory": true,
+    "include_gated_dewarp_alt": true
+  },
+  "triggers": {
+    "description": "Fire BoN-4 ONLY on hard Pass-1 structural failures; never on clean high-confidence pages.",
+    "trigger_on_no_eos": true,
+    "trigger_on_parse_or_compile_fail": true,
+    "trigger_on_loop": true,
+    "repeat_ratio_thr": 0.35,
+    "consec_rest_bars_min": 4,
+    "r_meter_min": 0.80,
+    "r_meter_min_bars": 2,
+    "sys_diff_min": 1.0,
+    "sys_pred_min": 1.5
+  },
+  "nc_abstention_guard": {
+    "enabled": true,
+    "never_override_clean_abstention": true,
+    "abstain_min_logprob": -0.05,
+    "abstain_max_sys_pred": 0.50
+  },
+  "anti_simplification_floor": {
+    "enabled": true,
+    "min_notes_for_floor": 8,
+    "min_note_ratio_vs_pass1": 0.65,
+    "min_sys_ratio_vs_pred": 0.70,
+    "simplification_penalty": -1.50
+  },
+  "reranker": {
+    "hysteresis_margin": 0.05,
+    "weights": {
+      "rust_compile_ok": 1.00,
+      "eos_ok": 0.45,
+      "no_loop": 0.60,
+      "r_meter": 0.55,
+      "staff_sys_match": 0.40,
+      "mean_logprob": 0.35,
+      "gated_dewarp_bonus": 0.05,
+      "decode_warnings_penalty": -0.10,
+      "rest_bar_excess_penalty": -0.25
+    },
+    "rest_bar_frac_free_cap": 0.35,
+    "decode_warnings_cap": 5
+  },
+  "checkpointing": {
+    "flush_every_minutes": 5.0,
+    "flush_every_pages": 10,
+    "atomic_write": true
+  },
+  "kill_gates": {
+    "cfr_hwm_delta_pp_max": -5.0,
+    "ns_delta_min": 1.5,
+    "clean_trigger_rate_max": 0.10,
+    "median_latency_overhead_max": 0.05,
+    "nc_pass_required": "24/24",
+    "nmhr_max": 0.0,
+    "require_rust_pages_eq_n_pages": true
+  }
+}
