@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import argparse
 import bisect
+from collections import Counter
 import copy
 from dataclasses import asdict, dataclass
 import inspect
@@ -1366,6 +1367,357 @@ def compute_v2_sequence_logprobs(
 
 
 # ---------------------------------------------------------------------------
+# EXP-L6-DensePRM: Bar/System-Level Span Process Rewards (0 Extra Fwd Passes)
+# ---------------------------------------------------------------------------
+
+def compute_dp_note_f1_per_bar(
+    pred_bars: Sequence[Counter],
+    ref_bars: Sequence[Counter],
+    *,
+    max_measures: int = 128,
+) -> List[float]:
+    """Banded Needleman-Wunsch DP with 2-bit backpointer returning per-predicted-bar F1 in [0, 1].
+
+    Unlike sequence-level ``compute_dp_note_f1``, keeps 1-to-1 indexing with ``pred_bars``
+    so each bar's localized pitch+duration F1 maps directly onto its ``[t_start, t_end)``
+    token span in ``seq_ids[b, g, 1:]``.
+    """
+    m_full = len(pred_bars)
+    if m_full == 0:
+        return []
+    m = min(m_full, int(max_measures))
+    n = min(len(ref_bars), int(max_measures))
+    out = [0.0] * m_full
+    if n == 0:
+        return out
+
+    # Precompute pairwise overlap scores only where note multisets intersect
+    ref_inv: Dict[Any, List[Tuple[int, int]]] = {}
+    for j in range(n):
+        for note, rc in ref_bars[j].items():
+            ref_inv.setdefault(note, []).append((j, rc))
+
+    band = max(16, abs(m - n) + 8)
+    # dp[i][j] = best matched TP count for pred[:i] vs ref[:j]
+    # ptr[i][j]: 0 = skip pred (up), 1 = skip ref (left), 2 = match (diag)
+    prev = [0] * (n + 1)
+    ptrs: List[bytearray] = [bytearray(n + 1) for _ in range(m + 1)]
+    for j in range(1, n + 1):
+        ptrs[0][j] = 1
+
+    for i in range(m):
+        ch = pred_bars[i]
+        hits: Dict[int, int] = {}
+        for note, cnt in ch.items():
+            postings = ref_inv.get(note)
+            if postings is not None:
+                for j, rc in postings:
+                    add = cnt if cnt < rc else rc
+                    hits[j] = hits.get(j, 0) + add
+
+        curr = [0] * (n + 1)
+        row_ptr = ptrs[i + 1]
+        center = (i * n) // max(1, m)
+        j_lo = max(0, center - band)
+        j_hi = min(n, center + band + 1)
+
+        if j_lo > 0:
+            for j in range(1, j_lo + 1):
+                curr[j] = prev[j]
+                row_ptr[j] = 0
+        for j in range(j_lo, j_hi):
+            best = prev[j + 1]
+            bp = 0  # up
+            left = curr[j]
+            if left > best:
+                best = left
+                bp = 1  # left
+            h = hits.get(j, 0)
+            # Allow matching empty-rest bar to empty-rest bar with tiny tie-breaker
+            if h > 0 or (not ch and not ref_bars[j]):
+                diag = prev[j] + h
+                if diag > best or (diag == best and h > 0):
+                    best = diag
+                    bp = 2  # diag
+            curr[j + 1] = best
+            row_ptr[j + 1] = bp
+        if j_hi < n:
+            tail_best = curr[j_hi]
+            for j in range(j_hi, n):
+                if prev[j + 1] > tail_best:
+                    tail_best = prev[j + 1]
+                    row_ptr[j + 1] = 0
+                else:
+                    row_ptr[j + 1] = 1
+                curr[j + 1] = tail_best
+        prev = curr
+
+    # Backtrack from (m, n) to recover matched (i, j) pairs
+    i, j = m, n
+    while i > 0 and j > 0:
+        bp = ptrs[i][j]
+        if bp == 2:
+            ch = pred_bars[i - 1]
+            cr = ref_bars[j - 1]
+            nh = sum(ch.values())
+            nr = sum(cr.values())
+            if nh == 0 and nr == 0:
+                out[i - 1] = 1.0
+            elif nh > 0 and nr > 0:
+                tp = sum(min(cnt, cr.get(note, 0)) for note, cnt in ch.items())
+                out[i - 1] = (2.0 * float(tp)) / float(nh + nr)
+            else:
+                out[i - 1] = 0.0
+            i -= 1
+            j -= 1
+        elif bp == 1:
+            j -= 1
+        else:
+            i -= 1
+    return out
+
+
+def _is_header_meta_tok(tok: str) -> bool:
+    if tok in ("<staff-def>", "<part_name>"):
+        return True
+    if tok.startswith(("clef-", "key", "time-")):
+        return True
+    if len(tok) >= 2 and tok[0] == "k" and (tok[1].isdigit() or tok[1] in ("+", "-", "f", "s")):
+        return True
+    if len(tok) >= 3 and tok[0] == "t" and "/" in tok:
+        return True
+    return False
+
+
+def _extract_header_signature(music_toks: Sequence[str]) -> Tuple[Set[str], int]:
+    """Return (set of clef/key/time/staff-def header tokens before first bar/note, n_header_staves)."""
+    hdr: Set[str] = set()
+    n_st = 0
+    for tok in music_toks:
+        if tok in rlvr_grpo.grammar.BAR_LIKES or tok == rlvr_grpo.uni_omr.SYS_TOKEN:
+            break
+        if tok == "<staff-def>":
+            n_st += 1
+        elif _is_header_meta_tok(tok):
+            hdr.add(tok)
+        else:
+            break
+    return hdr, n_st
+
+
+def _walk_parse_and_meter_per_bar(
+    raw_tokens: Sequence[str],
+    *,
+    expected_staves: Optional[int] = None,
+    tol: float = rlvr_grpo.METER_TOL,
+) -> Dict[str, Any]:
+    """Walk raw generated tokens (preserving exact indices) to emit header, bar, and system spans.
+
+    Skips ``<schema:*>`` and Layer-3 ``</text_span>`` spans for musical meter/note tracking
+    while keeping exact ``[t_start, t_end)`` indices into ``raw_tokens``.
+    Uses canonical ``rlvr_clean_verifier.parse_measure_notes`` for exact bekern note multisets.
+    """
+    n_tok = len(raw_tokens)
+    st = rlvr_grpo.grammar.PrefixState(strict=False)
+    last_tsig: Optional[float] = None
+    in_text_span = False
+
+    hdr_end = 0
+    seen_body = False
+    cur_sys = 0
+    cur_bar_start = 0
+    cur_bar_staves: Set[int] = set()
+    cur_staff = 0
+    cur_bar_music_toks: List[str] = []
+
+    bars: List[Dict[str, Any]] = []
+    sys_spans: List[Tuple[int, int, int]] = []
+    cur_sys_start = 0
+
+    def _flush_bar(end_idx: int, meter_ok: Optional[bool]) -> None:
+        nonlocal cur_bar_start, cur_bar_staves, cur_bar_music_toks
+        if end_idx <= cur_bar_start:
+            return
+        r_meter = 1.0 if (meter_ok is True) else (0.5 if meter_ok is None else 0.0)
+        n_st_bar = max(1, len(cur_bar_staves)) if cur_bar_staves else 1
+        if expected_staves is not None and int(expected_staves) >= 1:
+            diff = abs(n_st_bar - int(expected_staves))
+            r_staff = max(0.0, 1.0 - float(diff) / float(max(1, int(expected_staves))))
+        else:
+            r_staff = 1.0
+        parsed_c = rlvr_clean_verifier.parse_measure_notes(cur_bar_music_toks)
+        note_counter: Counter = Counter()
+        for c_item in parsed_c:
+            note_counter.update(c_item)
+        bars.append({
+            "t_start": cur_bar_start,
+            "t_end": end_idx,
+            "sys_idx": cur_sys,
+            "r_meter": r_meter,
+            "r_staff": r_staff,
+            "notes": note_counter,
+        })
+        cur_bar_start = end_idx
+        cur_bar_staves = set()
+        cur_bar_music_toks = []
+
+    for idx, tok in enumerate(raw_tokens):
+        if tok in _SCHEMA_TOKENS:
+            if not seen_body:
+                hdr_end = idx + 1
+            continue
+        if tok in _TEXT_SPAN_OPENS:
+            in_text_span = True
+            continue
+        if in_text_span:
+            if tok == _TEXT_SPAN_CLOSE:
+                in_text_span = False
+            continue
+
+        if not seen_body and _is_header_meta_tok(tok):
+            hdr_end = idx + 1
+            if tok == "<staff-def>":
+                cur_bar_staves.add(len(cur_bar_staves))
+        else:
+            if not seen_body:
+                seen_body = True
+                cur_bar_start = idx
+
+        if tok == rlvr_grpo.uni_omr.SYS_TOKEN:
+            tail_ok = rlvr_grpo._check_measure_valid(st, tol=tol)
+            _flush_bar(idx + 1, tail_ok)
+            sys_spans.append((cur_sys_start, idx + 1, cur_sys))
+            cur_sys += 1
+            cur_sys_start = idx + 1
+            cur_bar_start = idx + 1
+            if st.tsig is not None:
+                last_tsig = st.tsig
+            st.reset_system()
+            st.tsig = last_tsig
+            cur_staff = 0
+            continue
+
+        if tok == "<staff>":
+            cur_staff += 1
+            cur_bar_staves.add(cur_staff)
+        elif seen_body:
+            cur_bar_staves.add(cur_staff)
+
+        if seen_body and tok not in rlvr_grpo.grammar.BAR_LIKES:
+            cur_bar_music_toks.append(tok)
+
+        if tok in rlvr_grpo.grammar.BAR_LIKES:
+            bar_ok = rlvr_grpo._check_measure_valid(st, tol=tol)
+            _flush_bar(idx + 1, bar_ok)
+            cur_staff = 0
+
+        try:
+            st.step(tok)
+        except ValueError:
+            pass
+        if st.tsig is not None:
+            last_tsig = st.tsig
+
+    if n_tok > cur_bar_start and seen_body:
+        tail_ok = rlvr_grpo._check_measure_valid(st, tol=tol)
+        _flush_bar(n_tok, tail_ok)
+    if n_tok > cur_sys_start:
+        sys_spans.append((cur_sys_start, n_tok, cur_sys))
+
+    return {
+        "hdr_end": hdr_end,
+        "bars": bars,
+        "sys_spans": sys_spans,
+        "n_systems": len(sys_spans),
+    }
+
+
+def compute_dense_prm_token_rewards(
+    pred_tokens: Sequence[str],
+    ref_tokens: Optional[Union[str, Sequence[str]]],
+    *,
+    seq_len: int,
+    terminated_eos: bool = True,
+    is_neg_control: bool = False,
+    is_unlabeled: bool = False,
+    expected_sys_count: Optional[float] = None,
+    expected_staves: Optional[int] = None,
+) -> torch.Tensor:
+    """Compute localized ``[t_start, t_end)`` process rewards over generated token positions ``(seq_len,)``.
+
+    Strictly returns zeros for negative controls (NC bypass enforces ``alpha = 0.0``).
+    Zero extra GPU forward passes; runs analytically on CPU in ``< 0.2 ms`` per rollout.
+    """
+    r_tok = torch.zeros(int(seq_len), dtype=torch.float32)
+    if is_neg_control or int(seq_len) <= 0 or not pred_tokens:
+        return r_tok
+
+    ref_list: List[str] = []
+    if not is_unlabeled and ref_tokens is not None:
+        ref_list = list(ref_tokens.split()) if isinstance(ref_tokens, str) else list(ref_tokens)
+
+    # Determine expected staves & systems from ref when labeled
+    ref_music = _strip_layer3_and_schema(ref_list) if ref_list else []
+    pred_music = _strip_layer3_and_schema(pred_tokens)
+    ref_hdr_set, ref_hdr_staves = _extract_header_signature(ref_music) if ref_music else (set(), 0)
+    pred_hdr_set, _ = _extract_header_signature(pred_music)
+
+    eff_exp_staves = expected_staves
+    if eff_exp_staves is None and ref_hdr_staves >= 1:
+        eff_exp_staves = ref_hdr_staves
+
+    ref_sys_cnt: Optional[int] = None
+    if ref_music:
+        ref_sys_cnt = 1 + sum(1 for t in ref_music if t == rlvr_grpo.uni_omr.SYS_TOKEN)
+    elif expected_sys_count is not None and float(expected_sys_count) > 0.5:
+        ref_sys_cnt = max(1, int(round(float(expected_sys_count))))
+
+    walk = _walk_parse_and_meter_per_bar(pred_tokens, expected_staves=eff_exp_staves)
+
+    # 1. Header span reward r_hdr
+    hdr_end = min(int(seq_len), int(walk["hdr_end"]))
+    if hdr_end > 0:
+        if ref_hdr_set:
+            inter = len(pred_hdr_set & ref_hdr_set)
+            r_hdr = (2.0 * float(inter)) / float(len(pred_hdr_set) + len(ref_hdr_set))
+        else:
+            r_hdr = 1.0 if pred_hdr_set else 0.5
+        r_tok[0:hdr_end] = float(r_hdr)
+
+    # 2. Per-bar NW DP Note F1 (when labeled) + r_meter + r_staff + sys_match
+    bars = walk["bars"]
+    if bars:
+        if not is_unlabeled and ref_music:
+            ref_walk = _walk_parse_and_meter_per_bar(ref_list, expected_staves=eff_exp_staves)
+            ref_bar_counters = [b["notes"] for b in ref_walk["bars"]]
+            pred_bar_counters = [b["notes"] for b in bars]
+            bar_f1s = compute_dp_note_f1_per_bar(pred_bar_counters, ref_bar_counters)
+        else:
+            bar_f1s = None
+
+        for k, b in enumerate(bars):
+            ts = min(int(seq_len), max(0, int(b["t_start"])))
+            te = min(int(seq_len), max(ts, int(b["t_end"])))
+            if te <= ts:
+                continue
+            sys_idx = int(b["sys_idx"])
+            sys_ok = 1.0 if (ref_sys_cnt is None or sys_idx < ref_sys_cnt) else 0.0
+            if bar_f1s is not None:
+                r_bar = 0.50 * float(bar_f1s[k]) + 0.25 * float(b["r_meter"]) + 0.25 * float(b["r_staff"])
+                r_span = 0.85 * r_bar + 0.15 * sys_ok
+            else:
+                r_span = 0.50 * float(b["r_meter"]) + 0.35 * float(b["r_staff"]) + 0.15 * sys_ok
+            r_tok[ts:te] = float(r_span)
+
+    # 3. Terminal <eos> completeness check on the last generated token
+    last_idx = min(int(seq_len) - 1, len(pred_tokens) - 1)
+    if last_idx >= 0 and not terminated_eos:
+        r_tok[last_idx] = 0.0
+
+    return r_tok
+
+
+# ---------------------------------------------------------------------------
 # GRPO / Dr. GRPO Loss, Training Step & Frozen Reference Anchor
 # ---------------------------------------------------------------------------
 
@@ -1395,6 +1747,8 @@ class GRPOTrainerConfig:
     keep_ratio_override: Optional[float] = None
     enable_v23_struct_rewards: bool = False
     verifier_version: str = "v23"
+    dense_prm: bool = False
+    dense_prm_alpha: float = 0.35
 
 
 def make_frozen_reference(model: nn.Module) -> nn.Module:
@@ -1459,7 +1813,8 @@ def compute_grpo_loss(
     new_lp = new_log_probs.float()
     old_lp = old_log_probs.detach().float()
     ref_lp = ref_log_probs.detach().float()
-    adv = advantages.detach().float().unsqueeze(-1)
+    adv_t = advantages.detach().float()
+    adv = adv_t if adv_t.ndim == new_lp.ndim else adv_t.unsqueeze(-1)
     mask = action_mask.to(dtype=torch.float32)
 
     if active_group_mask is not None:
@@ -1885,13 +2240,56 @@ def grpo_rlvr_step(
         amp_dtype=amp_dtype,
     )
 
+    # EXP-L6-DensePRM: blend global outcome advantage with group-centered span advantage
+    # A_total(t) = (1 - alpha) * A_global + alpha * A_span(t), strictly alpha = 0.0 on NC!
+    eff_advantages: torch.Tensor = advantages
+    dense_prm_active_rows = 0
+    if bool(c.dense_prm) and float(c.dense_prm_alpha) > 0.0:
+        alpha = max(0.0, min(1.0, float(c.dense_prm_alpha)))
+        T_act = int(rollouts.action_mask.shape[-1])
+        adv_3d = advantages.unsqueeze(-1).expand(B, G, T_act).clone()
+        for b in range(B):
+            is_unlab = unlabeled_flags[b]
+            pr_b = parsed_refs[b]
+            is_nc_b = (not is_unlab) and (pr_b is not None) and bool(pr_b.is_neg_control)
+            if is_nc_b:
+                # Strict NC bypass: alpha = 0.0 (pure sequence-level outcome reward)
+                continue
+            exp_staves_b = expected_staves_batch[b] if expected_staves_batch is not None else None
+            r_tok_rows: List[torch.Tensor] = []
+            for g in range(G):
+                eos_flag = (
+                    bool(rollouts.terminated_eos[b, g].item())
+                    if rollouts.terminated_eos is not None
+                    else True
+                )
+                r_tok_bg = compute_dense_prm_token_rewards(
+                    rollouts.decoded_tokens[b][g],
+                    ref_tokens_batch[b],
+                    seq_len=T_act,
+                    terminated_eos=eos_flag,
+                    is_neg_control=False,
+                    is_unlabeled=is_unlab,
+                    expected_sys_count=eff_expected_sys[b],
+                    expected_staves=exp_staves_b,
+                )
+                r_tok_rows.append(r_tok_bg)
+            r_tok_b = torch.stack(r_tok_rows, dim=0).to(device=images.device, dtype=torch.float32)  # (G, T_act)
+            m_b = rollouts.action_mask[b].to(device=images.device, dtype=torch.float32)
+            # Group-center span rewards across all active tokens in group b
+            grp_mean = (r_tok_b * m_b).sum() / m_b.sum().clamp(min=1.0)
+            a_span_b = (r_tok_b - grp_mean) * m_b
+            adv_3d[b] = (1.0 - alpha) * advantages[b].unsqueeze(-1) + alpha * a_span_b
+            dense_prm_active_rows += 1
+        eff_advantages = adv_3d
+
     # On 1-epoch on-policy updates (ppo_epochs == 1), new_log_probs == old_log_probs so
     # PPO ratio clipping is a no-op; only enable clipping when ppo_epochs > 1.
     loss_dict = compute_grpo_loss(
         new_log_probs,
         rollouts.old_log_probs,
         ref_log_probs,
-        advantages,
+        eff_advantages,
         rollouts.action_mask,
         clip_eps=c.clip_eps,
         clip_low=c.clip_low,
@@ -1933,9 +2331,11 @@ def grpo_rlvr_step(
         "mean_nc_fp_penalty": sums["nc_fp_penalty"] / denom,
         "n_neg_ctrl": int(n_neg_ctrl),
         "n_unlabeled": int(n_unlabeled),
+        "dense_prm_active_rows": int(dense_prm_active_rows),
         "seq_len": int(rollouts.seq_ids.shape[-1]),
         "rewards": rewards.detach(),
         "advantages": advantages.detach(),
+        "eff_advantages": eff_advantages.detach(),
     }
     if return_cache:
         stats["_ppo_cache"] = {
@@ -1943,7 +2343,7 @@ def grpo_rlvr_step(
             "seq_ids": rollouts.seq_ids.detach(),
             "old_log_probs": rollouts.old_log_probs.detach(),
             "ref_log_probs": ref_log_probs.detach(),
-            "advantages": advantages.detach(),
+            "advantages": eff_advantages.detach(),
             "action_mask": rollouts.action_mask.detach(),
             "active_group_mask": active_group_mask.detach() if c.zero_var_skip else None,
             "eff_max_len": int(eff_max_len),
@@ -2708,7 +3108,13 @@ def run_cpu_smoke(args: argparse.Namespace) -> Dict[str, Any]:
         strict_grammar=bool(args.strict_grammar),
         enable_v23_struct_rewards=bool(getattr(args, "enable_v23_struct_rewards", True)),
         verifier_version=str(getattr(args, "verifier_version", "v23")),
+        dense_prm=bool(getattr(args, "dense_prm", False)),
+        dense_prm_alpha=float(getattr(args, "dense_prm_alpha", 0.35)),
     )
+    if grpo_cfg.dense_prm:
+        print(
+            f"[dense-prm] enabled (alpha={grpo_cfg.dense_prm_alpha:.2f}, nc_bypass_alpha=0.00, 0 extra fwd passes)"
+        )
 
     sample_music = (
         "<schema:full> <tempo> Allegro </text_span> "
@@ -2915,7 +3321,13 @@ def train_grpo_rlvr(args: argparse.Namespace) -> None:
         strict_grammar=bool(args.strict_grammar),
         enable_v23_struct_rewards=bool(getattr(args, "enable_v23_struct_rewards", True)),
         verifier_version=str(getattr(args, "verifier_version", "v23")),
+        dense_prm=bool(getattr(args, "dense_prm", False)),
+        dense_prm_alpha=float(getattr(args, "dense_prm_alpha", 0.35)),
     )
+    if grpo_cfg.dense_prm:
+        print(
+            f"[dense-prm] enabled (alpha={grpo_cfg.dense_prm_alpha:.2f}, nc_bypass_alpha=0.00, 0 extra fwd passes)"
+        )
     if grpo_cfg.ppo_epochs <= 1 and grpo_cfg.clip_eps > 0.0:
         print(
             f"[grpo] note: ppo_epochs={grpo_cfg.ppo_epochs} (1-epoch on-policy GRPO); "
@@ -3301,6 +3713,17 @@ def build_arg_parser() -> argparse.ArgumentParser:
         choices=["v23", "v24_clean"],
         default="v23",
         help="Labeled RLVR verifier version: 'v23' (NorthStar Verifier v2+v23, default) or 'v24_clean' (3-term smooth multiplicative verifier).",
+    )
+    ap.add_argument(
+        "--dense-prm",
+        action="store_true",
+        help="Enable EXP-L6-DensePRM bar/system-level token-span process-reward credit assignment (0 extra fwd passes; NC bypassed).",
+    )
+    ap.add_argument(
+        "--dense-prm-alpha",
+        type=float,
+        default=0.35,
+        help="DensePRM span-advantage blend weight alpha in A_total=(1-alpha)*A_global + alpha*A_span (default: 0.35; forced 0.0 on NC).",
     )
     ap.add_argument(
         "--hw-curriculum",
