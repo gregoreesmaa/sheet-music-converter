@@ -3759,7 +3759,7 @@ def train_grpo_rlvr(args: argparse.Namespace) -> None:
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     if device.type == "cuda" and hasattr(train_uni_v2, "_configure_cuda_sdp_backends"):
-        train_uni_v2._configure_cuda_sdp_backends()
+        train_uni_v2._configure_cuda_sdp_backends(device, no_cudnn=bool(args.no_cudnn))
     amp_dtype = torch.bfloat16 if (bool(args.bf16) and device.type == "cuda") else None
 
     validate_resume_kl_anchor(
