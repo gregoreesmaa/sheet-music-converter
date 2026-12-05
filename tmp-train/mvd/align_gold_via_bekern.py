@@ -2766,6 +2766,7 @@ def run_ranked_pipeline(
                 digital_license=c_dig_lic,
                 image_path=str(img_path),
                 score_path=c_score_path,
+                allow_vetted_pd_archives=allow_vetted_pd_archives,
             ):
                 continue
             mxl_info = _get_mxl(c_score_path)
