@@ -1861,6 +1861,8 @@ def run_harvest(args: argparse.Namespace) -> Dict[str, Any]:
         min_notes=int(args.min_notes),
         max_rest_bar_frac=float(args.max_rest_bar_frac),
         exclude_printed_suspects=bool(getattr(args, "exclude_printed_suspects", True)),
+        enable_printed_visual_gate=bool(getattr(args, "printed_visual_gate", True)),
+        max_pure_white_frac=float(getattr(args, "max_pure_white_frac", 0.65)),
         include_noisy_archives=include_noisy_archives,
     )
 
@@ -2305,6 +2307,18 @@ def build_arg_parser() -> argparse.ArgumentParser:
         action=argparse.BooleanOptionalAction,
         default=True,
         help="Skip folk_choral_jazz subdirs and printed-edition metadata titles (default: True).",
+    )
+    p.add_argument(
+        "--printed-visual-gate",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Enable printed-vs-HW visual heuristic rejector (default: True; disable for pre_engraved harvests).",
+    )
+    p.add_argument(
+        "--max-pure-white-frac",
+        type=float,
+        default=0.65,
+        help="Max pure-white fraction before digital_typeset_pure_white reject (default: 0.65; raise to 0.99 for pre_engraved harvests).",
     )
     p.add_argument(
         "--include-noisy-archives",
