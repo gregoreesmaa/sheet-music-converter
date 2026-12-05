@@ -547,6 +547,259 @@ def _check_strict_syntax_and_staves(toks: Sequence[str]) -> Tuple[float, float]:
     return s_ok, st_ok
 
 
+_CHORD_TOKENS = frozenset({"chord", "<chord>"})
+
+
+def check_structural_invariants(
+    toks: Sequence[str],
+    n_header_staves: int = 0,
+) -> Dict[str, Any]:
+    """3 deterministic, 100% style/era-invariant structural guards (Ideator 4):
+
+    1. **Within-system per-bar staff-count invariance:** Every bar within the
+       same ``<sys>`` must have identical ``<staff>`` count and
+       ``<= n_header_staves`` (allows orchestral ossia/hidden staves *across*
+       different systems, catches single-bar/mid-system staff drops &
+       ``parts=8/4`` or ``parts=2/4`` drift).
+    2. **Tie-pitch identity + closure:** ``tie-start`` on ``(staff, voice, pitch)``
+       must resolve to ``tie-stop`` on the same pitch in the same ``(staff, voice)``.
+    3. **No duplicate identical pitch inside a single-voice chord:** Catches
+       autoregressive chord-stutter hallucinations without penalizing dense
+       20c clusters (distinct pitches/accidentals) or cross-voice unisons.
+    """
+    if not toks:
+        return {
+            "within_sys_staff_ok": 1.0,
+            "tie_consistency_ok": 1.0,
+            "chord_no_dup_pitch_ok": 1.0,
+            "within_sys_bad_bars": 0,
+            "total_bars": 0,
+            "tie_violations": 0,
+            "tie_events": 0,
+            "dup_pitch_chords": 0,
+            "total_chords": 0,
+            "extra_struct_penalty": 0.0,
+        }
+
+    # Skip header tokens (same logic as _check_strict_syntax_and_staves_with_count)
+    n = len(toks)
+    body_start = n
+    in_header = True
+    in_text = False
+    hdr_staff_defs = 0
+    hdr_clefs = 0
+    for i, t in enumerate(toks):
+        if in_text:
+            if t == _TEXT_SPAN_CLOSE:
+                in_text = False
+            continue
+        if t in _TEXT_SPAN_OPENS:
+            in_text = True
+            continue
+        if in_header:
+            if t == "<staff-def>":
+                hdr_staff_defs += 1
+                continue
+            if t.startswith("clef-"):
+                hdr_clefs += 1
+                continue
+            if (
+                t in _SCHEMA_TOKENS
+                or t in ("<part>", "<group>", "</group>")
+                or t.startswith("key")
+                or t.startswith("time-")
+                or t.startswith("bar-repeat")
+            ):
+                continue
+            body_start = i
+            in_header = False
+            break
+
+    eff_hdr_staves = int(n_header_staves) if int(n_header_staves) > 0 else (
+        hdr_staff_defs if hdr_staff_defs > 0 else hdr_clefs
+    )
+
+    # ── Guard 1: Within-system per-bar staff-count invariance ──
+    sys_bar_staves: List[List[int]] = []
+    cur_sys_bars: List[int] = []
+    cur_bar_staves = 1
+    cur_bar_has_tok = False
+    in_text = False
+    for t in toks[body_start:]:
+        if in_text:
+            if t == _TEXT_SPAN_CLOSE:
+                in_text = False
+            continue
+        if t in _TEXT_SPAN_OPENS:
+            in_text = True
+            continue
+        if t in _SYS_TOKENS:
+            if cur_bar_has_tok:
+                cur_sys_bars.append(cur_bar_staves)
+                cur_bar_staves = 1
+                cur_bar_has_tok = False
+            if cur_sys_bars:
+                sys_bar_staves.append(cur_sys_bars)
+                cur_sys_bars = []
+            continue
+        if _is_barline(t):
+            if cur_bar_has_tok:
+                cur_sys_bars.append(cur_bar_staves)
+            cur_bar_staves = 1
+            cur_bar_has_tok = False
+            continue
+        if t == _STAFF_SEP:
+            cur_bar_staves += 1
+            cur_bar_has_tok = True
+            continue
+        if t not in _SCHEMA_TOKENS and t != _TEXT_SPAN_CLOSE:
+            cur_bar_has_tok = True
+    if cur_bar_has_tok:
+        cur_sys_bars.append(cur_bar_staves)
+    if cur_sys_bars:
+        sys_bar_staves.append(cur_sys_bars)
+
+    total_bars = 0
+    bad_bars = 0
+    for s_bars in sys_bar_staves:
+        if not s_bars:
+            continue
+        counts = Counter(s_bars)
+        modal_s = max(counts.items(), key=lambda kv: (kv[1], kv[0]))[0]
+        for bs in s_bars:
+            total_bars += 1
+            if bs != modal_s or (eff_hdr_staves > 0 and bs > eff_hdr_staves):
+                bad_bars += 1
+    within_sys_staff_ok = 1.0 if total_bars == 0 else max(0.0, 1.0 - float(bad_bars) / float(total_bars))
+
+    # ── Guards 2 & 3: Tie-pitch identity+closure AND no duplicate pitch inside single-voice chord ──
+    music_toks = _strip_layer3_and_schema(toks[body_start:])
+    m_len = len(music_toks)
+    cur_staff = 1
+    cur_voice = 1
+    last_pitch_by_sv: Dict[Tuple[int, int], Tuple[str, str, str]] = {}
+    open_ties: Dict[Tuple[int, int], List[Tuple[str, str, str]]] = {}
+    tie_events = 0
+    tie_violations = 0
+
+    # Chord tracking: notes linked by `chord` / `<chord>` in the same (staff, voice)
+    in_chord_next = False
+    cur_chord_sv: Optional[Tuple[int, int]] = None
+    cur_chord_pitches: List[Tuple[str, str, str]] = []
+    total_chords = 0
+    dup_pitch_chords = 0
+
+    def _flush_chord() -> None:
+        nonlocal cur_chord_sv, cur_chord_pitches, total_chords, dup_pitch_chords
+        if len(cur_chord_pitches) >= 2:
+            total_chords += 1
+            if len(set(cur_chord_pitches)) < len(cur_chord_pitches):
+                dup_pitch_chords += 1
+        cur_chord_sv = None
+        cur_chord_pitches = []
+
+    i = 0
+    while i < m_len:
+        tok = music_toks[i]
+        if _is_barline(tok) or tok in _SYS_TOKENS:
+            _flush_chord()
+            in_chord_next = False
+            cur_staff = 1
+            cur_voice = 1
+            i += 1
+            continue
+        if tok == _STAFF_SEP:
+            _flush_chord()
+            in_chord_next = False
+            cur_staff += 1
+            cur_voice = 1
+            i += 1
+            continue
+        if tok.startswith("voice-"):
+            _flush_chord()
+            in_chord_next = False
+            suf = tok[6:]
+            if suf.isdigit():
+                cur_voice = int(suf)
+            i += 1
+            continue
+        if tok in _CHORD_TOKENS:
+            in_chord_next = True
+            i += 1
+            continue
+        if tok in _REST_TOKENS:
+            _flush_chord()
+            in_chord_next = False
+            i += 1
+            continue
+        if tok in _STEPS and (i + 1) < m_len and music_toks[i + 1] in _OCTAVES:
+            step = tok
+            octave = music_toks[i + 1]
+            alter = ""
+            j = i + 2
+            if j < m_len and music_toks[j] in _ALTERS:
+                alter = music_toks[j]
+                j += 1
+            pitch = (step, octave, alter)
+            sv = (cur_staff, cur_voice)
+            last_pitch_by_sv[sv] = pitch
+            if in_chord_next and cur_chord_sv == sv:
+                cur_chord_pitches.append(pitch)
+            else:
+                _flush_chord()
+                cur_chord_sv = sv
+                cur_chord_pitches = [pitch]
+            in_chord_next = False
+            i = j
+            continue
+        if tok == "tie-start":
+            tie_events += 1
+            sv = (cur_staff, cur_voice)
+            p = last_pitch_by_sv.get(sv)
+            if p is None:
+                tie_violations += 1
+            else:
+                open_ties.setdefault(sv, []).append(p)
+            i += 1
+            continue
+        if tok == "tie-stop":
+            tie_events += 1
+            sv = (cur_staff, cur_voice)
+            p = last_pitch_by_sv.get(sv)
+            pending = open_ties.get(sv)
+            if p is not None and pending and p in pending:
+                pending.remove(p)
+            else:
+                tie_violations += 1
+            i += 1
+            continue
+        i += 1
+
+    _flush_chord()
+    # Any unclosed tie-start at end of page counts as a closure violation
+    for pending in open_ties.values():
+        tie_violations += len(pending)
+
+    tie_consistency_ok = 1.0 if tie_events == 0 else max(0.0, 1.0 - float(tie_violations) / float(tie_events))
+    chord_no_dup_pitch_ok = (
+        1.0 if total_chords == 0 else max(0.0, 1.0 - float(dup_pitch_chords) / float(total_chords))
+    )
+    extra_struct_penalty = 1.0 - (within_sys_staff_ok + tie_consistency_ok + chord_no_dup_pitch_ok) / 3.0
+
+    return {
+        "within_sys_staff_ok": float(within_sys_staff_ok),
+        "tie_consistency_ok": float(tie_consistency_ok),
+        "chord_no_dup_pitch_ok": float(chord_no_dup_pitch_ok),
+        "within_sys_bad_bars": int(bad_bars),
+        "total_bars": int(total_bars),
+        "tie_violations": int(tie_violations),
+        "tie_events": int(tie_events),
+        "dup_pitch_chords": int(dup_pitch_chords),
+        "total_chords": int(total_chords),
+        "extra_struct_penalty": float(extra_struct_penalty),
+    }
+
+
 def _count_declared_or_modal_staves(toks: Sequence[str]) -> int:
     """Return header staff count (``<staff-def>`` or header ``clef-*``), falling back to modal body staves."""
     if not toks:
@@ -786,6 +1039,7 @@ def compute_clean_rlvr_reward(
     *,
     id2tok: Optional[Id2Tok] = None,
     _parsed_ref: Optional[ParsedCleanRef] = None,
+    extra_struct_weight: float = 0.0,
 ) -> Dict[str, Any]:
     """Compute clean 3-term smooth multiplicative RLVR reward (``v24_clean``).
 
@@ -838,6 +1092,10 @@ def compute_clean_rlvr_reward(
             "schema_staff_def_penalty": 0.0,
             "header_body_staff_penalty": 0.0,
             "voice_overflow_collapse_penalty": 0.0,
+            "within_sys_staff_ok": 1.0,
+            "tie_consistency_ok": 1.0,
+            "chord_no_dup_pitch_ok": 1.0,
+            "extra_struct_penalty": 0.0,
             "use_expr_weight": False,
             "is_neg_control": True,
             "terminated_eos": term_eos,
@@ -880,9 +1138,22 @@ def compute_clean_rlvr_reward(
         if not ref_ok:
             r_meter = 1.0 if pred_music == pr.ref_music else 0.0
 
+    if extra_struct_weight > 0.0:
+        extra_inv = check_structural_invariants(pred_clean, n_header_staves=n_pred_staves)
+        extra_pen = float(extra_inv["extra_struct_penalty"])
+    else:
+        extra_inv = {
+            "within_sys_staff_ok": 1.0,
+            "tie_consistency_ok": 1.0,
+            "chord_no_dup_pitch_ok": 1.0,
+        }
+        extra_pen = 0.0
+
     g_struct = G_STRUCT_FLOOR + G_STRUCT_SPAN * (
         strict_syntax_ok + staff_consist_ok + eos_no_loop_ok + r_meter
     ) / 4.0
+    if extra_struct_weight > 0.0 and extra_pen > 0.0:
+        g_struct = max(G_STRUCT_FLOOR, g_struct - float(extra_struct_weight) * extra_pen)
 
     reward = float(s_content * g_struct)
 
@@ -908,6 +1179,10 @@ def compute_clean_rlvr_reward(
         "schema_staff_def_penalty": 0.0 if strict_syntax_ok >= 0.5 else 1.0,
         "header_body_staff_penalty": 0.0 if staff_consist_ok >= 0.5 else 1.0,
         "voice_overflow_collapse_penalty": 0.0,
+        "within_sys_staff_ok": float(extra_inv["within_sys_staff_ok"]),
+        "tie_consistency_ok": float(extra_inv["tie_consistency_ok"]),
+        "chord_no_dup_pitch_ok": float(extra_inv["chord_no_dup_pitch_ok"]),
+        "extra_struct_penalty": extra_pen,
         "use_expr_weight": bool(use_expr),
         "is_neg_control": False,
         "terminated_eos": term_eos,
@@ -930,6 +1205,7 @@ __all__ = [
     "non_schema_tokens",
     "parse_measure_notes",
     "compute_dp_note_f1",
+    "check_structural_invariants",
     "has_phantom_all_rest_extra_staff",
     "prepare_clean_ref",
     "compute_clean_rlvr_reward",
