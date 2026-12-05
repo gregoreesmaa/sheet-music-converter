@@ -338,9 +338,35 @@ Formalized from the 10-scout unlabeled HW ideation sprint (`ad24f75`); scheduled
 > **Standing Rule (Architecture Proxies):** All architectural proxies evaluate on **NorthStar v0.3 (`261p`) + `suite31_hw` (`90p`) ONLY** (NorthStar v0.2 is retired).
 > Every upgrade MUST preserve **zero-init warm-start parity** from `iter23_s2` / `iter24` (identical step-0 logits & loss before fine-tuning) so each proxy isolates its architectural delta cleanly.
 
+---
+
+## 21-Agent 7-Experiment Post-Mortem Roadmap (2026-12-05)
+
+### Permanently Retired `TRUE DEAD ENDS` (Spend `0 CU` — Do Not Reopen)
+
+| Failed Exp | Verdict | Proven Root Cause |
+|---|---|---|
+| **`EXP-Z0` Arm C** (`SigLIP2-SO400M-NaFlex`) | **TRUE DEAD END** | Hard Nyquist ceiling: `1536` `16×16` patches caps pages at `736×512` (`0.225×` area of `pro200m` `8×16`) → `-52.4 pp` PR. |
+| **`EXP-A01+A12`** (Wave-A micro-heads) | **TRUE DEAD END** | `ColumnarStaffRectifier` blurred `p2_unshuffled` phase; `EosProgressGate` dead at inference; `+20–30%` permanent slowdown. |
+| **`EXP-U08`** (Sauvola/Pixel 1D-DTW `SA-AbS`) | **TRUE DEAD END** | Fundamental archival-HW SNR flaw (`dtw_sim ρ = -0.0061`, `bar_cons = -0.1497`, 10-cand rerank `-6.14 pp`). |
+| **`EXP-SSL-01`** (Post-SFT Gram-only SSL) | **TRUE DEAD END** | Gram anchoring is invariant to $O(d)$ orthogonal rotations, rotating encoder features out of frozen decoder `K/V` subspace (`NS 51.98 -> 2.19`). |
+| **`EXP-INF03`** (Eval-only multi-contrast MBR) | **TRUE DEAD END** | Every OOD pixel-jitter view regressed (`-0.97` to `-2.03 pp`), 5-view oracle capped at `+1.41 pp`, majority-collapse bias. |
+| **`EXP-L2b`** (Flat-LR `800->1400` RLVR) | **TRUE DEAD END (as-is)** | 4/4 RLVR runs (`L1`, `L2`, `L2b`, `L3`) peaked at **`step 400`** and regressed by `step 800`. **Standing Rule: Lock default RLVR cap at `400` steps.** |
+
+### Deduplicated, Ranked Follow-Up Experiments (21 Proposals → 5 Tracks)
+
+| Rank | ID / Slug | Provider & Cost | Trigger / Dependency | Exact Mechanism & Hard Kill-Gate |
+|---|---|---|---|---|
+| **#1** | **`EXP-Z1`** (`exp-z1-purece-keep-router`) | Colab A100 (`~12 CU`, `2k` delta `2k->4k`) + `0 CU` `--raw-decode` | Next idle Colab slot | Strip aux stack (`bd3/stroke_hog/sys_y/sys_count/staff_seg/mtp/cass/ls=0`) while **keeping `InkTokenRouterV2` (`dynamic_routing=True`, `max_keep_ratio=0.75`, default `saliency_loss`) AND `EXP-U05` KL-Lock (`0.25`)**. **PROMOTE** if `NS >= 53.7`, `HWM >= 40.5`, `HW11v >= 0.540`, `24/24 NC`, `>=10%` faster; **KILL** if `HWM < 39.5` or `CFR_HWM > 30%`. |
+| **#2** | **`EXP-L6a / EXP-L6b`** (`exp-l6a-v23-cos-emaref-grpo` / `exp-l6b-v24b-clean-controlled`) | Colab A100 (`~45 CU` 800st / `~18 CU` 400st) | ONLY after `EXP-L5b` verdict | **L6a:** Proven `v23` on `iter25_s2 6k` + Cosine LR (`4e-6->4e-7`) + Policy EMA (`0.995`) + `ref_model` sync @ `400` + unlabeled anneal (`0.30->0.05`) + `ga=4`. **L6b** (conditional if `v23` plateaus): fix 4 exact `EXP-L4` verifier bugs (keep rest-only bars, full-page `sys_ratio*bar_ratio` + ref-anchored `r_meter`, `n_pred_staves == ref_staves`, hard veto `R<=0` on compile/EOS/loop) with mandatory `0 CU` 20-page anti-hack pytest pre-gate. |
+| **#3** | **`EXP-A13`** (`exp-a13-horiz-stride8-acuity-gate`) | Local 4080S (`0 CU`, 10 min) | Next idle local GPU slot | Frozen `iter25_s2 4k` on NorthStar `S_expr_text` + `HWM` at `1.0×` vs `1.5×` scale. **KILL `(8,8)` stride forever** if `ΔS_expr_text < +0.05` AND `ΔHWM < +3.0`. |
+| **#4** | **`EXP-U08b` & `EXP-INF-04`** | Local CPU (`0 CU`, 15m) & 4080S (`0 CU`, 15m) | Optional / low-priority | **`U08b`:** Frozen UniOMR encoder column-wise DTW cosine on 200 cached HWM pairs (Kill if `ρ < +0.60` or rerank `< +1.0 pp`). **`INF-04`:** Selective same-image BoN-4 (`T=0.7`) + Rust compile/meter/staff rerank ONLY on hard failures (`CFR_HWM >= -5 pp`, `NS >= +1.5`, clean trigger `<= 10%`). |
+| **#5** | **`EXP-SSL-03`** (`exp-ssl03-jsft-w2s-ema-250k`) | Colab A100 (`~4 CU` canary / `<=22 CU` full) | **DEFERRED** until `Wave 11` GOLD / `iter26` plateau | `80%` labeled SFT + `20%` unlabeled HW tail with direct cosine EMA feature matching (breaks $O(d)$ rotation) + `InkTokenRouter` W2S saliency KL + `0.10` L2 anchor. |
+
 ### Finished-experiment conclusions 2026-11-30 / 2026-12-05
 | experiment | verdict | note |
 |---|---|---|
+| iter25-s2-v4-font10x | PROMOTE (`4k` SFT peak + `6k` RLVR base -> `EXP-L5b`) | Strict `VARIANCE.md v4` + `62` music × `115` text font corpus (`25,453` rows, `+51` GOLD, `BugFix-B1..B5`) held **`24/24 NC PASS`** across `2k/4k/6k`. **`4k` SFT peak:** **`NS 54.18`**, `Tier-W 64.88`, `M_geom 68.89`, **`ALS 0.00% CFR`**, `RWP 10.13% CFR`, `HWM 41.01 (25% CFR)`, **`NUPR 8.86%`**, **ALL-TIME `HW11_valid_clean 0.5425`** (`photo 0.4570`, `HW14 0.4463/0.3790`). **`6k` post-WSD peak:** **ALL-TIME `Tier-W 65.51`**, **`CDR 79.64`**, **`RWP 79.20`**, **`S_note 0.8529`**, **`S_struct 0.9022`**, **`S_expr_music 0.8032`**, **`med_wFPP 16.50`**, **`mean_NTSR 0.7511`**, **`19c 85.30`**, **`20c_21c 64.45`**, `NS 50.82` (`HWM 39.74/35% CFR`), `HW11v 0.5219/0.4572`. **`EXP-L5b`** (`v23` RLVR on `6k`) live on Colab Slot 2. |
 | exp-z0-zero-heuristic-ablation | ARM A WINS (`Arm B & C DISCARD`) | Arm A (`pro200m` + `8×16` + `InkTokenRouter` + aux heads, `NS 50.78`, `HW11v 0.5091/0.4412`, `24/24 NC`) decisively beat Arm B Pure-CE (`NS 44.68`, `-6.10`, `CFR_HWM 45%`, `HW11v 0.4560/0.3664`) & Arm C `SigLIP2-SO400M-NaFlex` `1536` (`PR 0.4085/0.4083`, `-52.4/-53.3 pp`, triage-stopped at 17/31p). Validated immediately by **`iter25_s2 2k`** all-time records: **`Tier-W 62.88`**, **`M_geom 68.72`**, **`CDR 77.93`**, **`RWP 78.70`**, **`ALS 89.94`**, **`S_struct 0.9011`**, **`19c 83.92`**, **`20c_21c 62.70`**, **`24/24 NC PASS`**. |
 | exp-l4-clean-rlvr-v24 | DISCARD (pivot -> `EXP-L5`) | `step 50` on `iter24_s2 6k` regressed `NS v0.3 51.26 -> 45.35 (-5.91)`, `CFR_HWM 30%->45%`, `ALS CFR 2.33%->11.63%`, `structural_collapse 12.2%->17.3%`, `mean_NTSR 0.722->0.601`, `HW11_valid 0.5116/0.4380 -> 0.4858/0.4270` (`24/24 NC` preserved) — stripping `v23` anti-collapse/syntax guards caused structural-collapse reward hacking. Pivoted Slot 1 to `EXP-L5` (proven `v23` verifier on `iter24_s2 6k`). |
 | exp-d14-hwsim-v01019-4500 | PROMOTE (`4e8cd3f`) | `4,500/4,500` pure `hw-score-sim@v0.10.19+` pages (`9/9` eyeball PASS); `EXP-D15` (`6b6a4cd+`) running on Kaggle CPU; `Wave 10` hit `29.03%` record accept rate; `iter25_s2` launched (`2k` pulled). |
