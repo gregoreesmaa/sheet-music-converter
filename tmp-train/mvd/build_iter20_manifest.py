@@ -143,6 +143,8 @@ DOMAIN_MAP = {
     "rare_printed": "printed",
     "legacy_printed": "printed",
     "pre_engraved": "pre_engraved",
+    "pre_engraved_pseudo": "pre_engraved",
+    "archival_print": "pre_engraved",
     "hw_sim": "hw_sim",
     "synth_hw": "hw_sim",
     "real_hw_gold": "real_hw_gold",
