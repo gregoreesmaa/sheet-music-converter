@@ -2045,6 +2045,63 @@ class GRPOTrainerConfig:
     mvsc_min_notes_per_sys: int = 12
     mvsc_max_rest_ratio: float = 0.35
     mvsc_min_unique_tuples: int = 6
+    expr_preserve_weight: float = 0.0  # Learn25 anti-erasure penalty for dropping L3 expr/text below ref density (0.0 on NC)
+
+
+_EXPR_PRESERVE_EXACT: frozenset[str] = frozenset(
+    {
+        "<text_span>",
+        "<dir>",
+        "<lyric>",
+        "<tempo>",
+        "<part_name>",
+        "fermata",
+        "trill",
+    }
+)
+_EXPR_PRESERVE_PREFIXES: Tuple[str, ...] = (
+    "dyn-",
+    "hairpin-",
+    "pedal-",
+    "slur-",
+    "art-",
+    "orn-",
+    "tempo-",
+    "grace-",
+)
+
+
+def count_expr_text_tokens(tokens: Optional[Sequence[str]]) -> int:
+    """Count Layer-3 expressive and text/directive tokens in a bekern sequence."""
+    if not tokens:
+        return 0
+    cnt = 0
+    for tok in tokens:
+        if tok in _EXPR_PRESERVE_EXACT or tok.startswith(_EXPR_PRESERVE_PREFIXES):
+            cnt += 1
+    return cnt
+
+
+def compute_expr_preservation_penalty(
+    hyp_tokens: Sequence[str],
+    ref_tokens: Optional[Sequence[str]],
+    *,
+    is_neg_control: bool = False,
+) -> float:
+    """Learn25 anti-erasure reward adjustment in ``[-1.0, 0.0]``.
+
+    Penalizes dropping expressive/text token density below the reference when the
+    reference actually emits expressive/text tokens, without ever rewarding
+    over-emission or hallucination on ``neg_control`` pages.
+    """
+    if is_neg_control or not ref_tokens:
+        return 0.0
+    ref_cnt = count_expr_text_tokens(ref_tokens)
+    if ref_cnt <= 0:
+        return 0.0
+    hyp_cnt = count_expr_text_tokens(hyp_tokens)
+    deficit = max(0.0, float(ref_cnt - hyp_cnt) / float(ref_cnt))
+    return -min(1.0, deficit)
 
 
 def make_frozen_reference(model: nn.Module) -> nn.Module:
@@ -2469,6 +2526,15 @@ def grpo_rlvr_step(
                             enable_v23_struct_rewards=bool(c.enable_v23_struct_rewards),
                             expected_staves=exp_staves_b,
                         )
+                    if float(c.expr_preserve_weight) > 0.0:
+                        is_nc_ep = bool(pr_b.is_neg_control) if pr_b is not None else False
+                        ep_pen = compute_expr_preservation_penalty(
+                            r_batch.decoded_tokens[b][g],
+                            ref_tokens_batch[b],
+                            is_neg_control=is_nc_ep,
+                        )
+                        res = dict(res)
+                        res["reward"] = float(res["reward"]) + float(c.expr_preserve_weight) * float(ep_pen)
                     loc_lab_sum += float(res["reward"])
                     loc_lab_cnt += 1
                 row_rewards.append(float(res["reward"]))
@@ -3551,6 +3617,7 @@ def run_cpu_smoke(args: argparse.Namespace) -> Dict[str, Any]:
         mvsc_min_notes_per_sys=int(getattr(args, "mvsc_min_notes_per_sys", 12)),
         mvsc_max_rest_ratio=float(getattr(args, "mvsc_max_rest_ratio", 0.35)),
         mvsc_min_unique_tuples=int(getattr(args, "mvsc_min_unique_tuples", 6)),
+        expr_preserve_weight=float(getattr(args, "expr_preserve_weight", 0.0)),
     )
     if grpo_cfg.dense_prm:
         print(
@@ -3790,6 +3857,7 @@ def train_grpo_rlvr(args: argparse.Namespace) -> None:
         mvsc_min_notes_per_sys=int(getattr(args, "mvsc_min_notes_per_sys", 12)),
         mvsc_max_rest_ratio=float(getattr(args, "mvsc_max_rest_ratio", 0.35)),
         mvsc_min_unique_tuples=int(getattr(args, "mvsc_min_unique_tuples", 6)),
+        expr_preserve_weight=float(getattr(args, "expr_preserve_weight", 0.0)),
     )
     if grpo_cfg.dense_prm:
         print(
@@ -4240,6 +4308,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
         type=float,
         default=0.35,
         help="DensePRM span-advantage blend weight alpha in A_total=(1-alpha)*A_global + alpha*A_span (default: 0.35; forced 0.0 on NC).",
+    )
+    ap.add_argument(
+        "--expr-preserve-weight",
+        type=float,
+        default=0.0,
+        help="Learn25 anti-erasure weight penalizing dropping Layer-3 expressive/text density below ref (default: 0.0; strictly 0.0 on NC).",
     )
     ap.add_argument(
         "--hw-curriculum",

@@ -4090,6 +4090,20 @@ STRATIFIED_FULLPAGE_WEIGHTS_V10_ITER24: Dict[str, float] = {
     "neg_control": 0.070,
 }
 
+# Iter 26 preset (Learn25 + expanded real_hw_gold/pseudo + pre_engraved + FontWave-7k + EXP-D14..D16):
+# +2pp real_hw_archival (6.5%), +3pp real_hw_pseudo (9.5%), orchestral_8plus tightened to 5.0% (Learn24-03 target),
+# keeping 29% synth_hw_3plus, 24% legacy_printed (62x115 fonts), and 7% neg_control (24/24 NC lock).
+STRATIFIED_FULLPAGE_WEIGHTS_V11_ITER26: Dict[str, float] = {
+    "real_hw_archival": 0.065,
+    "real_hw_pseudo": 0.095,
+    "synth_hw_3plus": 0.290,
+    "synth_hw_1_2": 0.160,
+    "orchestral_8plus": 0.050,
+    "printed_tails": 0.030,
+    "legacy_printed": 0.240,
+    "neg_control": 0.070,
+}
+
 _STITCHED_HW_MARKERS: Tuple[str, ...] = (
     "1s2s",
     "stitched",
@@ -4234,6 +4248,8 @@ class ArchivalStratifiedFullPageSampler(StratifiedFullPageSampler):
         preset_norm = str(preset or "v2").strip().lower()
         if weights is not None:
             raw_weights = dict(weights)
+        elif preset_norm == "v11_iter26":
+            raw_weights = dict(STRATIFIED_FULLPAGE_WEIGHTS_V11_ITER26)
         elif preset_norm == "v10_iter24":
             raw_weights = dict(STRATIFIED_FULLPAGE_WEIGHTS_V10_ITER24)
         elif preset_norm == "v9_iter23":
@@ -4257,18 +4273,18 @@ class ArchivalStratifiedFullPageSampler(StratifiedFullPageSampler):
         support_v3 = (
             preset_norm in (
                 "v3", "v4_hw70", "v5_iter16_24k", "v5_iter16b_24k",
-                "v6_hw85", "v7_hw85_full", "v8_iter20_pure", "v9_iter23", "v10_iter24",
+                "v6_hw85", "v7_hw85_full", "v8_iter20_pure", "v9_iter23", "v10_iter24", "v11_iter26",
             )
             or "real_hw_pseudo" in raw_weights
             or "neg_control" in raw_weights
         )
         split_synth_staves = (
-            preset_norm in ("v9_iter23", "v10_iter24")
+            preset_norm in ("v9_iter23", "v10_iter24", "v11_iter26")
             or "synth_hw_3plus" in raw_weights
             or "synth_hw_1_2" in raw_weights
         )
         split_iter24 = (
-            preset_norm == "v10_iter24"
+            preset_norm in ("v10_iter24", "v11_iter26")
             or "orchestral_8plus" in raw_weights
             or "printed_tails" in raw_weights
         )
@@ -4931,7 +4947,7 @@ def _build_datasets_and_iters(
             if strat_preset is None:
                 strat_preset = "v2" if bool(getattr(args, "split_archival_hw", False)) else "v1"
             strat_preset = str(strat_preset).strip().lower()
-            if strat_preset in ("v2", "v3", "v4_hw70", "v5_iter16_24k", "v5_iter16b_24k", "v6_hw85", "v7_hw85_full", "v8_iter20_pure", "v9_iter23", "v10_iter24"):
+            if strat_preset in ("v2", "v3", "v4_hw70", "v5_iter16_24k", "v5_iter16b_24k", "v6_hw85", "v7_hw85_full", "v8_iter20_pure", "v9_iter23", "v10_iter24", "v11_iter26"):
                 fp_strat_sampler: Optional[StratifiedFullPageSampler] = ArchivalStratifiedFullPageSampler(
                     fp_tr, preset=strat_preset, max_image_repeats=max_image_repeats
                 )
@@ -7180,9 +7196,9 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--stratified-fullpage", action="store_true", default=True)
     p.add_argument(
         "--stratified-preset",
-        choices=["v1", "v2", "v3", "v4_hw70", "v5_iter16_24k", "v5_iter16b_24k", "v6_hw85", "v7_hw85_full", "v8_iter20_pure", "v9_iter23", "v10_iter24"],
+        choices=["v1", "v2", "v3", "v4_hw70", "v5_iter16_24k", "v5_iter16b_24k", "v6_hw85", "v7_hw85_full", "v8_iter20_pure", "v9_iter23", "v10_iter24", "v11_iter26"],
         default=None,
-        help="Stratified full-page weight preset: v1..v9_iter23, v10_iter24 (8-bucket Iter 24 mix: 4.5% archival, 6.5% pseudo, 29% synth_hw_3plus, 18% synth_hw_1_2, 8% orchestral_8plus, 3% printed_tails, 24% legacy_printed, 7% neg_control)",
+        help="Stratified full-page weight preset: v1..v10_iter24, v11_iter26 (8-bucket Iter 26 mix: 6.5% archival, 9.5% pseudo, 29% synth_hw_3plus, 16% synth_hw_1_2, 5% orchestral_8plus, 3% printed_tails, 24% legacy_printed, 7% neg_control)",
     )
     p.add_argument(
         "--real-substrate-dir",
