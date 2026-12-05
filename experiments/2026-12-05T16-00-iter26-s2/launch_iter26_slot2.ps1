@@ -3,6 +3,7 @@ param(
     [string]$InitHfPath = "checkpoints/iter25_s2/milestones/step_004000_ema.pt",
     [string]$Tag = "iter26_s2",
     [switch]$PureCE,
+    [switch]$ReuseExistingSession,
     [switch]$DryRun
 )
 
@@ -64,6 +65,7 @@ if missing:
     raise RuntimeError(f"Missing required HF files: {missing}")
 
 if pure_ce:
+    # EXP-Z1 recipe: Pure-CE + KEEP InkTokenRouterV2 dynamic_routing & saliency_loss + KEEP EXP-U05 KL-Lock 0.25
     overrides = [
         "stratified-preset=v11_iter26",
         "max-image-repeats=7",
@@ -74,6 +76,10 @@ if pure_ce:
         "wsd-decay-frac=0.30",
         "min-lr-ratio=0.05",
         "tok-dropout=0.12",
+        "dynamic-routing=true",
+        "saliency-loss-weight=0.10",
+        "pseudo-struct-rkl-weight=0.25",
+        "pseudo-struct-rkl-temp=1.0",
         "text-aux-loss-weight=0.75",
         "state-token-loss-weight=1.0",
         "expr-token-loss-weight=1.5",
@@ -81,18 +87,19 @@ if pure_ce:
         "mtp-loss-weight=0.0",
         "bd3-repair-weight=0.0",
         "stroke-hog-weight=0.0",
-        "saliency-loss-weight=0.0",
         "sys-y-loss-weight=0.0",
         "sys-count-loss-weight=0.0",
         "staff-seg-loss-weight=0.0",
-        "pseudo-struct-rkl-weight=0.0",
+        "use-sys-y-aux=false",
+        "no-use-sys-y-aux=true",
+        "use-sys-count-aux=false",
+        "no-use-sys-count-aux=true",
+        "use-staff-seg-aux=false",
+        "no-use-staff-seg-aux=true",
         "label-smoothing=0.0",
         "cass-prob=0.0",
         "cass-batch-prob=0.0",
         "mixstyle-prob=0.0",
-        "use-sys-y-aux=false",
-        "use-sys-count-aux=false",
-        "no-dynamic-routing=true",
         "torch-compile=false",
     ]
 else:
@@ -151,28 +158,36 @@ if ($DryRun) {
     exit 0
 }
 
-# Strictly H100 -> A100 ONLY (ZERO L4 fallback!)
-$env:COLAB_CLI_ASSIGN_RETRIES = "0"
 $ErrorActionPreference = "Continue"
-$created = $false
-for ($round = 1; $round -le 30; $round++) {
-    foreach ($gpu in @("H100", "A100")) {
-        Write-Output "[$sess] Round $round/30: Attempting Colab GPU=$gpu for $sess..."
-        & .\.venv\Scripts\colab.exe new -s $sess --gpu $gpu
-        if ($LASTEXITCODE -eq 0) {
-            Write-Output "[$sess] Provisioned $gpu for $sess!"
-            $created = $true
-            break
+if ($ReuseExistingSession) {
+    Write-Output "[$sess] Hot-swapping live Colab VM '$sess' via restart-kernel (zero 503 wait!)..."
+    & .\.venv\Scripts\colab.exe restart-kernel -s $sess
+    if ($LASTEXITCODE -ne 0) { throw "colab restart-kernel -s $sess failed (rc=$LASTEXITCODE)" }
+    Start-Sleep -Seconds 5
+    & .\.venv\Scripts\colab.exe exec -s $sess --timeout 120 -c "import shutil; [shutil.rmtree(p, ignore_errors=True) for p in ['/content/runs', '/content/data/exp_l2b_labeled', '/content/data/exp_d8_shard04', '/content/data/exp_l2b_unlabeled']]; print('Cleaned old GRPO scratch; disk:', shutil.disk_usage('/content'))"
+} else {
+    # Strictly H100 -> A100 ONLY (ZERO L4 fallback!)
+    $env:COLAB_CLI_ASSIGN_RETRIES = "0"
+    $created = $false
+    for ($round = 1; $round -le 30; $round++) {
+        foreach ($gpu in @("H100", "A100")) {
+            Write-Output "[$sess] Round $round/30: Attempting Colab GPU=$gpu for $sess..."
+            & .\.venv\Scripts\colab.exe new -s $sess --gpu $gpu
+            if ($LASTEXITCODE -eq 0) {
+                Write-Output "[$sess] Provisioned $gpu for $sess!"
+                $created = $true
+                break
+            }
+            Start-Sleep -Seconds 5
         }
-        Start-Sleep -Seconds 5
+        if ($created) { break }
+        Write-Output "[$sess] Transient 503 on H100/A100; waiting 60s before retry..."
+        Start-Sleep -Seconds 60
     }
-    if ($created) { break }
-    Write-Output "[$sess] Transient 503 on H100/A100; waiting 60s before retry..."
-    Start-Sleep -Seconds 60
-}
-if (-not $created) {
-    Write-Error "Failed to provision H100/A100 for $sess after 30 rounds"
-    exit 1
+    if (-not $created) {
+        Write-Error "Failed to provision H100/A100 for $sess after 30 rounds"
+        exit 1
+    }
 }
 
 $remoteScript = "experiments\2026-12-05T16-00-iter26-s2\colab_remote_iter26.py"
