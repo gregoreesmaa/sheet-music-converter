@@ -10,7 +10,7 @@
   "enable_internet": true,
   "dataset_sources": [
     "gregoreesmaa/omr-hf-auth",
-    "gregoreesmaa/omr-ns-v4-wave11-input"
+    "gregoreesmaa/omr-ns-v4-wave11-gold-input"
   ],
   "competition_sources": [],
   "kernel_sources": [],

@@ -3,7 +3,7 @@
 
 Runs our best `bekern-full` (746-vocab) HW teacher (`checkpoints/exp_l2_grpo_iter19_full/step_000400.pt`,
 NS 53.36, HWM 34.92, CFR_HWM 25.0%, 4/4 NC PASS) over private Kaggle dataset
-`gregoreesmaa/omr-ns-v4-wave11-input` (2,162 brand-new 20c-21c PDM 1.0 real-HW pages;
+`gregoreesmaa/omr-ns-v4-wave11-gold-input` (2,162 brand-new 20c-21c PDM 1.0 real-HW pages;
 0 eval overlap, 0 duplicates).
 
 Strict Kaggle T4 guardrails:
@@ -31,7 +31,7 @@ os.environ.setdefault("HF_XET_HIGH_PERFORMANCE", "1")
 
 EXP_ID = "2026-12-05T06-00-ns-v4-wave11-pure-hw-19c21c-t4"
 HF_REPO_ID = "gregoreesmaa/sheet-music-converter-omr"
-HF_CKPT_PATH = "checkpoints/exp_l3_grpo_v23_iter23/step_000400.pt"
+HF_CKPT_PATH = "checkpoints/iter25_s2/milestones/step_004000_ema.pt"
 HF_OUT_PREFIX = "datasets/iter20/real_hw_pseudo_v4_wave11_pure_hw_19c21c_t4"
 HF_RUN_LEDGER = f"runs/{EXP_ID}.json"
 
@@ -39,9 +39,9 @@ REPO_GIT_URL = "https://github.com/gregoreesmaa/sheet-music-converter.git"
 MSCZ_GIT_URL = "https://github.com/gregoreesmaa/mscz-rs.git"
 
 WORK_ROOT = Path("/tmp/work_ns_v4_wave11")
-CHUNK_SIZE = 430  # 2,162 pages -> 6 balanced chunks across 2x T4 (~1.5-2.0h wall clock)
+CHUNK_SIZE = 245  # 2,162 pages -> 6 balanced chunks across 2x T4 (~1.5-2.0h wall clock)
 SOFT_BUDGET_MINUTES = 600
-SOURCE_TAG = "noisy_student_exp_l3_400_bekern_full_v4_wave11_pure_hw_t4"
+SOURCE_TAG = "noisy_student_iter25_s2_4k_bekern_full_v4_wave11_gold_t4"
 
 # Strict pure-HW harvest filters
 MIN_MTP_ACC = 0.93
@@ -190,7 +190,7 @@ def _download_inputs(work_root: Path, hf_token: str) -> Tuple[Path, Path]:
     assert ckpt_path.is_file(), f"Checkpoint missing: {ckpt_path}"
     _log(f"Checkpoint ready: {ckpt_path} ({ckpt_path.stat().st_size / 1e6:.1f} MB)")
 
-    idx_hits = sorted(glob.glob("/kaggle/input/**/wave11_index.jsonl", recursive=True))
+    idx_hits = sorted(glob.glob("/kaggle/input/**/wave11_gold_index.jsonl", recursive=True))
     if idx_hits:
         kaggle_ds_dir = Path(idx_hits[0]).parent.resolve()
         _log(f"Using pre-extracted Kaggle dataset directly: {kaggle_ds_dir}")
@@ -210,9 +210,9 @@ def _download_inputs(work_root: Path, hf_token: str) -> Tuple[Path, Path]:
 
 
 def _build_wave11_index(data_dir: Path) -> Tuple[List[Dict[str, Any]], Dict[str, Dict[str, Any]]]:
-    """Load wave11_index.jsonl and return (rows, rel->canonical metadata map)."""
-    idx_file = data_dir / "wave11_index.jsonl"
-    assert idx_file.is_file(), f"Missing wave11_index.jsonl in {data_dir}"
+    """Load wave11_gold_index.jsonl and return (rows, rel->canonical metadata map)."""
+    idx_file = data_dir / "wave11_gold_index.jsonl"
+    assert idx_file.is_file(), f"Missing wave11_gold_index.jsonl in {data_dir}"
     rows: List[Dict[str, Any]] = []
     meta_by_rel: Dict[str, Dict[str, Any]] = {}
 
@@ -333,7 +333,7 @@ def _update_run_ledger(
         "status": status,
         "teacher_ckpt": HF_CKPT_PATH,
         "bekern_version": "full",
-        "dataset": "kaggle:gregoreesmaa/omr-ns-v4-wave11-input",
+        "dataset": "kaggle:gregoreesmaa/omr-ns-v4-wave11-gold-input",
         "out_prefix": HF_OUT_PREFIX,
         "completed_chunks": sorted(completed_chunks),
         "total_chunks": total_chunks,
@@ -666,7 +666,7 @@ def main() -> int:
         "status": final_status,
         "teacher_ckpt": HF_CKPT_PATH,
         "bekern_version": "full",
-        "dataset": "kaggle:gregoreesmaa/omr-ns-v4-wave11-input",
+        "dataset": "kaggle:gregoreesmaa/omr-ns-v4-wave11-gold-input",
         "total_images": len(all_rows),
         "completed_chunks": sorted(completed_chunks),
         "total_chunks": len(chunk_specs),
