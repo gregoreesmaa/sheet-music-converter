@@ -7,6 +7,7 @@ from __future__ import annotations
 
 from collections import Counter
 from dataclasses import dataclass
+import math
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 REST_BAR = "bar-rest"
@@ -77,6 +78,7 @@ class DecodeGuardConfig:
     all_rest_filter_min_bars: int = 2
     consec_rest_loop_break_boost: float = 30.0
     max_sys_overrun: Optional[int] = None
+    safe_sys_ceil_overrun: Optional[int] = None
     sys_overrun_penalty: float = 20.0
     sys_overrun_eos_boost: float = 4.0
     soft_sys_overrun_penalty: float = 0.0
@@ -91,6 +93,7 @@ class DecodeGuardConfig:
         return bool(
             self.suppress_early_eos
             or (self.max_sys_overrun is not None and int(self.max_sys_overrun) >= 0)
+            or (self.safe_sys_ceil_overrun is not None and int(self.safe_sys_ceil_overrun) >= 0)
             or float(self.soft_sys_overrun_penalty) > 0.0
         )
 
@@ -101,6 +104,7 @@ class DecodeGuardConfig:
             or self.all_rest_gate
             or int(self.max_consec_rest_bars) > 0
             or (self.max_sys_overrun is not None and int(self.max_sys_overrun) >= 0)
+            or (self.safe_sys_ceil_overrun is not None and int(self.safe_sys_ceil_overrun) >= 0)
             or float(self.soft_sys_overrun_penalty) > 0.0
             or (self.max_staves_per_measure is not None and int(self.max_staves_per_measure) > 0)
             or int(self.max_in_sys_measure_repeat) > 0
@@ -231,9 +235,17 @@ class DecodeGuardState:
         return self.should_suppress_all_rest_sys() or self.should_suppress_consec_rest_bar()
 
     def should_suppress_sys(self) -> bool:
-        if self.cfg.max_sys_overrun is None or int(self.cfg.max_sys_overrun) < 0:
-            return False
         if self.expected_sys_count is None or self.expected_sys_count <= 0.0:
+            return False
+        if (
+            self.expected_from_sys_count_pred
+            and self.cfg.safe_sys_ceil_overrun is not None
+            and int(self.cfg.safe_sys_ceil_overrun) >= 0
+        ):
+            cap_ceil = max(1, int(math.ceil(self.expected_sys_count))) + int(self.cfg.safe_sys_ceil_overrun)
+            if self.emitted_systems >= cap_ceil:
+                return True
+        if self.cfg.max_sys_overrun is None or int(self.cfg.max_sys_overrun) < 0:
             return False
         cap_sys = max(1, int(round(self.expected_sys_count))) + int(self.cfg.max_sys_overrun)
         return self.emitted_systems >= cap_sys

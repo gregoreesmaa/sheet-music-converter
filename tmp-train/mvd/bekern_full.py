@@ -725,17 +725,18 @@ _CONTROL_TOKENS_IN_TEXT_RE = re.compile(
 )
 
 
+_BLOCKED_TEXT_CHARS_TABLE = str.maketrans("", "", "\u26a0\ufffd")
+
+
 def normalize_text_span(text: str) -> str:
-    """Apply NFC Unicode normalization and canonical punctuation normalization."""
-    return unicodedata.normalize(
-        "NFC",
-        unicodedata.normalize("NFC", text).translate(_TEXT_SPAN_PUNCT_TABLE),
-    )
+    """Apply NFC Unicode normalization, canonical punctuation normalization, and strip U+26A0/U+FFFD."""
+    cleaned = unicodedata.normalize("NFC", text).translate(_TEXT_SPAN_PUNCT_TABLE).translate(_BLOCKED_TEXT_CHARS_TABLE)
+    return unicodedata.normalize("NFC", cleaned)
 
 
 def sanitize_decoded_text_span(text: str) -> str:
-    """Strip hallucinated structural control tokens and enforce NFC on a decoded UTF-8 text span."""
-    cleaned = _CONTROL_TOKENS_IN_TEXT_RE.sub(" ", text)
+    """Strip hallucinated structural control tokens, U+26A0/U+FFFD, and enforce NFC on a decoded UTF-8 text span."""
+    cleaned = _CONTROL_TOKENS_IN_TEXT_RE.sub(" ", text).translate(_BLOCKED_TEXT_CHARS_TABLE)
     return unicodedata.normalize("NFC", " ".join(cleaned.split()))
 
 
@@ -759,7 +760,8 @@ def decode_text_span_utf8(ids: Sequence[int], errors: str = "replace") -> str:
             continue
         if 0 <= i <= 255:
             buf.append(i)
-    return unicodedata.normalize("NFC", bytes(buf).decode("utf-8", errors=errors))
+    decoded = unicodedata.normalize("NFC", bytes(buf).decode("utf-8", errors=errors))
+    return decoded.translate(_BLOCKED_TEXT_CHARS_TABLE)
 
 
 # ---------------------------------------------------------------------------
