@@ -130,7 +130,9 @@ if ($ReuseExistingSession) {
     & .\.venv\Scripts\colab.exe restart-kernel -s $SessionName
     if ($LASTEXITCODE -ne 0) { throw "colab restart-kernel -s $SessionName failed (rc=$LASTEXITCODE)" }
     Start-Sleep -Seconds 5
-    & .\.venv\Scripts\colab.exe exec -s $SessionName --timeout 120 -c "import shutil; [shutil.rmtree(p, ignore_errors=True) for p in ['/content/runs', '/content/data/iter25', '/content/data/iter26_delta']]; print('Cleaned old scratch; disk:', shutil.disk_usage('/content'))"
+    $cleanPy = "$specDir\_clean_scratch.py"
+    [System.IO.File]::WriteAllText($cleanPy, "import shutil`nfor p in ['/content/runs', '/content/data/iter25', '/content/data/iter26_delta']: shutil.rmtree(p, ignore_errors=True)`nprint('Cleaned old scratch; disk:', shutil.disk_usage('/content'))`n", (New-Object System.Text.UTF8Encoding($false)))
+    & .\.venv\Scripts\colab.exe exec -s $SessionName --timeout 120 -f $cleanPy
 } else {
     $env:COLAB_CLI_ASSIGN_RETRIES = "0"
     $created = $false

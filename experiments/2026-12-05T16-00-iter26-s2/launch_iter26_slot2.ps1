@@ -164,7 +164,6 @@ if ($ReuseExistingSession) {
     & .\.venv\Scripts\colab.exe restart-kernel -s $sess
     if ($LASTEXITCODE -ne 0) { throw "colab restart-kernel -s $sess failed (rc=$LASTEXITCODE)" }
     Start-Sleep -Seconds 5
-    & .\.venv\Scripts\colab.exe exec -s $sess --timeout 120 -c "import shutil; [shutil.rmtree(p, ignore_errors=True) for p in ['/content/runs', '/content/data/exp_l2b_labeled', '/content/data/exp_d8_shard04', '/content/data/exp_l2b_unlabeled']]; print('Cleaned old GRPO scratch; disk:', shutil.disk_usage('/content'))"
 } else {
     # Strictly H100 -> A100 ONLY (ZERO L4 fallback!)
     $env:COLAB_CLI_ASSIGN_RETRIES = "0"
