@@ -248,7 +248,7 @@ DEFAULT_PSEUDO_MANIFESTS_ALL7: Tuple[pathlib.Path, ...] = (
 STRICT_ACCEPT_LICENSES: Tuple[re.Pattern[str], ...] = (
     re.compile(r"creativecommons\.org/publicdomain/mark/1\.0", re.I),
     re.compile(r"public domain mark\s*1\.0", re.I),
-    re.compile(r"\bpdm\s*1\.0\b", re.I),
+    re.compile(r"\bpdm[- ]?1\.0\b", re.I),
     re.compile(r"domena\s+publiczna", re.I),
     re.compile(r"eu-popc2-pd-art14", re.I),
     re.compile(r"rightsstatements\.org/vocab/pdm/", re.I),
@@ -581,6 +581,17 @@ def is_commercial_clean(
     for blk in STRICT_BLOCKED_ARCHIVE_SUBSTRINGS:
         if blk in arch or blk in img_low or blk in score_low:
             return False
+    # Normalize full institutional Polona/SLUB/BSB/SBB/ONB labels or polona_pl directory paths
+    if "polona" in arch or "\\polona_pl\\" in img_low or "/polona_pl/" in img_low:
+        arch = "polona_pl"
+    elif "slub" in arch or "dresden" in arch:
+        arch = "slub-dresden"
+    elif "bavarian state library" in arch or "bsb munich" in arch:
+        arch = "bsb"
+    elif "berlin state library" in arch or "staatsbibliothek zu berlin" in arch:
+        arch = "sbb"
+    elif "austrian national library" in arch or "önb" in arch:
+        arch = "onb"
     if arch not in STRICT_ALLOWED_ARCHIVES:
         return False
     lic = (license_str or "").strip()
