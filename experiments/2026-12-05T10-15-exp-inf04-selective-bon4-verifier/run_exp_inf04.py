@@ -284,12 +284,13 @@ def _sample_from_memory(
     eos_id: int,
     pad_id: int,
     use_bf16: bool,
+    coord_feat: Any = None,
 ) -> Tuple[List[int], float]:
     """Run one KV-cached stochastic decoder rollout on precomputed encoder memory."""
     import torch
     import torch.nn.functional as F
 
-    device = mem.device
+    device = mem[0].device if isinstance(mem, (tuple, list)) else mem.device
     gen = torch.Generator(device=device)
     gen.manual_seed(int(seed))
 
@@ -302,13 +303,15 @@ def _sample_from_memory(
     amp_ctx = torch.amp.autocast("cuda", dtype=torch.bfloat16) if use_bf16 else torch.no_grad()
     with torch.no_grad(), amp_ctx:
         for _ in range(int(max_len)):
-            logits, _, past_kvs = model.decode_tokens(
-                cur_ids,
-                memory=mem if past_kvs is None else None,
-                return_mtp=False,
-                past_kvs=past_kvs,
-                use_cache=True,
-            )
+            dec_kwargs: Dict[str, Any] = {
+                "memory": mem if past_kvs is None else None,
+                "return_mtp": False,
+                "past_kvs": past_kvs,
+                "use_cache": True,
+            }
+            if coord_feat is not None and past_kvs is None:
+                dec_kwargs["coord_feat"] = coord_feat
+            logits, _, past_kvs = model.decode_tokens(cur_ids, **dec_kwargs)
             step_logits = logits[:, -1, :].float()
             raw_log_probs = F.log_softmax(step_logits, dim=-1)
             scaled = step_logits / max(1e-4, float(temperature))
@@ -658,7 +661,8 @@ def run_gpu_eval(
             extra_cands: List[CandidateEval] = []
             img_t = uni_omr._pil_to_chw_tensor(p1_pil).unsqueeze(0).to(device)
             with torch.no_grad(), torch.amp.autocast("cuda", dtype=torch.bfloat16) if use_bf16 else torch.no_grad():
-                mem, _, _ = model.encode_image(img_t, return_aux=False)
+                mem, _, router_info = model.encode_image(img_t, return_aux=False)
+            coord_feat = router_info.get("coord_feat") if isinstance(router_info, dict) else None
             del img_t
 
             n_bon = int(bon_cfg.get("n_samples", 4))
@@ -675,6 +679,7 @@ def run_gpu_eval(
                     eos_id=eos_id,
                     pad_id=pad_id,
                     use_bf16=use_bf16,
+                    coord_feat=coord_feat,
                 )
                 hit_eos_b = eos_id in seq_ids[1:]
                 toks_b = E.decode_uni_compat(seq_ids, vocab_size=int(m_cfg.vocab_size), skip_special=True)
