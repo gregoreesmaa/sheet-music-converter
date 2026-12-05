@@ -1,14 +1,12 @@
 # Experiment: `iter26_s2` — Full-Page UniOMR v2 SFT on `iter26` (`43,722` Strict v4 Rows + `Learn25` Fixes)
 
 - **Slug:** `2026-12-05T16-00-iter26-s2`
-- **Status:** `STAGED / READY TO LAUNCH` (awaiting `EXP-Z1` verdict; `EXP-A13` locked `DISCARD`)
+- **Status:** `LAUNCHING (Colab Slot 2 A100, -PureCE LOCKED per EXP-Z1 PROMOTE)`
 - **Target Compute:** Colab **H100 / A100 ONLY** (zero L4 fallback), `6,000` steps, milestones `[2000, 4000, 6000]`
-- **Warm-Start Init:** `checkpoints/iter25_s2/milestones/step_004000_ema.pt` (SFT NS `54.18`, `ALS 0.00% CFR`, `HW11v 0.5425/0.4570`) or `step_006000_ema.pt` (`Tier-W 65.51`, `24/24` NC) — confirm final init before launch.
+- **Warm-Start Init:** `checkpoints/iter25_s2/milestones/step_004000_ema.pt` (SFT NS `54.18`, `ALS 0.00% CFR`, `HW11v 0.5425/0.4570`).
 
-## Architecture & Recipe Slots
-- **`EXP-Z1` (Pure-CE vs Aux-Head SFT) Recipe Slot:** **`[PENDING VERDICT]`** (ETA `~16:45`)
-  - If `EXP-Z1` Pure-CE wins on `NS v0.3` & `suite31_hw`: launch with **`-PureCE`** switch (`launch_iter26_slot2.ps1 -PureCE`).
-  - If Aux-Head SFT wins: launch default full recipe (`launch_iter26_slot2.ps1`).
+## Architecture & Recipe Slots (ALL LOCKED)
+- **`EXP-Z1` (De-Confounded Pure-CE Keeping `InkTokenRouterV2` + `EXP-U05` KL-Lock):** **`PROMOTE`** (`experiments/2026-12-05T10-00-exp-z1-purece-keep-router/OUTCOME.md`) — beat `iter25_s2 2k` on EVERY `suite31_hw` slice (`PR 0.9428/0.9350 [+0.73/+0.28 pp]`, **`HW11_valid 0.5184/0.4711 [+0.61/+4.41 pp]`**, `All42_valid 0.8317/0.8135`, **`90/90 = 100.0% DecOK`**). **LOCKED: launch with `-PureCE`** (keeping `InkTokenRouterV2` `dynamic_routing=True` + `saliency_loss` + `EXP-U05 KL-Lock 0.25`, stripping `bd3/stroke_hog/sys_y/sys_count/staff_seg/mtp/cass/ls=0`).
 - **`EXP-A13` (`1.5×` Horizontal Acuity):** **`DISCARD` (`KILL_TRUE_DEAD_END`, `b0aecbe`)** — `dS_expr_text = +0.0123`, `dHWM = +1.66`, `CFR_HWM +5.0 pp`. **LOCKED: standard `(16, 8)` anisotropic patch merger** for `iter26_s2`.
 
 ## Dataset (`D:\tmp\uni_fullpage_iter26.jsonl` — `43,722` Rows, `VARIANCE.md v4` Strict `EXIT 0`)
