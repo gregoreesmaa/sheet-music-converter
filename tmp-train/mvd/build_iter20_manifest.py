@@ -716,7 +716,7 @@ def canonicalize_row(
     # may carry legacy layer_mask=14 from align_gold_via_bekern.py; promote to 15 when verified full.
     if (
         lm == 14
-        and domain == "real_hw_gold"
+        and domain in ("real_hw_gold", "pre_engraved")
         and str(raw.get("bekern_version") or "").lower() == "full"
         and int(raw.get("n_text_bytes") or 0) > 0
     ):
