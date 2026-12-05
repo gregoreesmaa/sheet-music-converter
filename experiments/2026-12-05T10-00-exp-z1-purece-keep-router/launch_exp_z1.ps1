@@ -3,6 +3,7 @@ param(
     [string]$InitHfPath = "checkpoints/iter25_s2/milestones/step_002000_ema.pt",
     [string]$Tag = "exp_z1_purece_keep_router",
     [int]$Steps = 2000,
+    [switch]$ReuseExistingSession,
     [switch]$DryRun
 )
 
@@ -143,28 +144,36 @@ if ($DryRun) {
     exit 0
 }
 
-# Strictly H100 -> A100 ONLY (ZERO L4 fallback!)
-$env:COLAB_CLI_ASSIGN_RETRIES = "0"
 $ErrorActionPreference = "Continue"
-$created = $false
-for ($round = 1; $round -le 30; $round++) {
-    foreach ($gpu in @("H100", "A100")) {
-        Write-Output "[$sess] Round $round/30: Attempting Colab GPU=$gpu for $sess..."
-        & .\.venv\Scripts\colab.exe new -s $sess --gpu $gpu
-        if ($LASTEXITCODE -eq 0) {
-            Write-Output "[$sess] Provisioned $gpu for $sess!"
-            $created = $true
-            break
+if ($ReuseExistingSession) {
+    Write-Output "[$sess] Hot-swapping live Colab VM '$sess' via restart-kernel (zero 503 wait!)..."
+    & .\.venv\Scripts\colab.exe restart-kernel -s $sess
+    if ($LASTEXITCODE -ne 0) { throw "colab restart-kernel -s $sess failed (rc=$LASTEXITCODE)" }
+    Start-Sleep -Seconds 5
+    & .\.venv\Scripts\colab.exe exec -s $sess --timeout 120 -c "import shutil; [shutil.rmtree(p, ignore_errors=True) for p in ['/content/runs', '/content/data/exp_l2b_labeled', '/content/data/exp_d8_shard04', '/content/data/exp_l2b_unlabeled']]; print('Cleaned old GRPO scratch; disk:', shutil.disk_usage('/content'))"
+} else {
+    # Strictly H100 -> A100 ONLY (ZERO L4 fallback!)
+    $env:COLAB_CLI_ASSIGN_RETRIES = "0"
+    $created = $false
+    for ($round = 1; $round -le 30; $round++) {
+        foreach ($gpu in @("H100", "A100")) {
+            Write-Output "[$sess] Round $round/30: Attempting Colab GPU=$gpu for $sess..."
+            & .\.venv\Scripts\colab.exe new -s $sess --gpu $gpu
+            if ($LASTEXITCODE -eq 0) {
+                Write-Output "[$sess] Provisioned $gpu for $sess!"
+                $created = $true
+                break
+            }
+            Start-Sleep -Seconds 5
         }
-        Start-Sleep -Seconds 5
+        if ($created) { break }
+        Write-Output "[$sess] Transient 503 on H100/A100; waiting 60s before retry..."
+        Start-Sleep -Seconds 60
     }
-    if ($created) { break }
-    Write-Output "[$sess] Transient 503 on H100/A100; waiting 60s before retry..."
-    Start-Sleep -Seconds 60
-}
-if (-not $created) {
-    Write-Error "Failed to provision H100/A100 for $sess after 30 rounds"
-    exit 1
+    if (-not $created) {
+        Write-Error "Failed to provision H100/A100 for $sess after 30 rounds"
+        exit 1
+    }
 }
 
 # Reuse spec-driven Colab runner (includes mandatory 20-step perf gate + HF 5-min sync/auto-resume)
