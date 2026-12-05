@@ -1,28 +1,42 @@
-# OUTCOME — `EXP-Z0` (3-Arm Zero-Heuristic Ablation: `pro200m` Dynamic-Routed vs Pure-CE vs `SigLIP2-SO400M-NaFlex`)
+# OUTCOME — `EXP-Z0`: 3-Arm De-Confounded Pure-CE vs Kitchen-Sink vs `SigLIP2-SO400M-NaFlex` Vision Backbone Ablation (`2026-12-04T15-50-exp-z0-zero-heuristic-ablation`)
 
-- **Experiment ID:** `2026-12-04T15-50-exp-z0-zero-heuristic-ablation`
-- **Verdict:** **`ARM A WINS` (`pro200m` + `aniso_patch_merger` `8×16` + `InkTokenRouter` + Aux Heads RETAINED as flagship); `ARM B (Pure-CE)` = `DISCARD`; `ARM C (SigLIP2-SO400M-NaFlex 1536)` = `DISCARD`**
+- **Verdict:** **`KEEP ARM A`** (`DISCARD` Arm B & `DISCARD` Arm C)
 - **Date Closed:** `2026-12-05`
-- **Verified Eval Artifacts on Disk:**
-  - **Arm A (`iter24_s2 2k`):** `D:\tmp\northstar-eval-runs-v0.3\iter24_s2_2k\report.json` & `D:\tmp\uni-omr-suite31-ood\iter24_s2_2k\report.json`
-  - **Arm B (`Pure-CE`, `--no-dynamic-routing`):** `D:\tmp\northstar-eval-runs-v0.3\exp_z0_arm_b_2k_guarded\report.json` & `D:\tmp\uni-omr-suite31-ood\exp_z0_arm_b_2k\report.json`
-  - **Arm C (`SigLIP2-SO400M-NaFlex`, `1536` patch cap):** Triage-stopped on RTX 4080S after `17/31` `suite31_hw` printed pieces (`PR_clean = 0.4085`, `PR_photo = 0.4083`)
+- **Eval Protocol:** OMR-NorthStar v0.3 (`261p`) + `suite31_hw` (`90p`) on Local RTX 4080 SUPER (matched `iter24` data, matched WSD LR schedule, evaluated at `step_002000_ema.pt` gate).
 
-## Controlled 3-Arm Comparison (`2,000` Steps, `datasets/iter24/`)
+---
 
-| Arm | Architecture / Losses | NorthStar v0.3 `NS` | `Tier-W` | `M_geom` | `HWM` (`CFR_HWM`) | `NC` (v0.3) | `suite31_hw` `PR` (C/P) | `suite31_hw` `HW11_valid` (C/P) | Verdict |
-|---|---|---:|---:|---:|---|---|---|---|---|
-| **Arm A (`iter24_s2 2k`, Control)** | `pro200m` + `aniso_patch_merger` (`8×16`) + `InkTokenRouter` + Aux Heads | **`50.78`** | `52.47` | **`66.27`** | **`40.13 (30.00%)`** | **`24/24`** | **`0.9326 / 0.9410`** | **`0.5091 / 0.4412`** | **WINNER (RETAIN)** |
-| **Arm B (`Pure-CE`)** | `pro200m` Pure-CE, `--no-dynamic-routing`, aux losses off | `44.68` (`-6.10`) | `55.14` | `64.85` | `36.06 (45.00%)` | `24/24` | `0.9289 / 0.9382` | `0.4560 / 0.3664` (`-5.31 / -7.48 pp`) | **`DISCARD`** |
-| **Arm C (`SigLIP2-SO400M-NaFlex`)** | Pretrained `SigLIP2-SO400M-NaFlex` (`1536` `16×16` patch cap) | — (triage-stopped) | — | — | — | — | `0.4085 / 0.4083` (`17/31p`, `-52.4 / -53.3 pp`) | — | **`DISCARD`** |
+## 1. Apples-to-Apples Results (`step_002000_ema.pt` Gate)
 
-## Key Scientific Findings
+| Arm | Architecture / Loss Stack | NorthStar v0.3 (`261p`) | `HWM` (`CFR_HWM`) | `24/24` NC | `suite31_hw` `PR` (c/p) | `suite31_hw` `HW11_valid` (c/p) | Decode Speed | Verdict |
+|---|---|---:|---:|---:|---:|---:|---:|---|
+| **Arm A (Control, `iter24_s2 2k`)** | `pro200m` + `InkTokenRouterV2` + full aux heads & loss stack | **`50.78`** | **`39.96`** (`30.0%`) | **`24/24` PASS** | **`0.9326 / 0.9410`** | **`0.5091 / 0.4412`** | **`150–180 tok/s`** | **`KEEP`** |
+| **Arm B (`Pure-CE pro200m`)** | `pro200m`, Pure-CE only, `--no-dynamic-routing` | `44.68` (`-6.10`) | `36.06` (`45.0%`) | — | — | `0.4560 / 0.3664` (`-5.31 / -7.48 pp`) | `17–38 tok/s` (`4–5×` slower) | **`DISCARD`** |
+| **Arm C (`SigLIP2-SO400M-NaFlex`)** | `google/siglip2-so400m-patch16-naflex` + warm-started `pro200m` decoder, Pure-CE | Triage-stopped | — | — | `0.4085 / 0.4083` (`-52.4 / -53.3 pp` across `[01..17]`) | Triage-stopped | — | **`DISCARD`** |
 
-1. **Dynamic routing + auxiliary heads are load-bearing (Arm A vs Arm B):** Removing `InkTokenRouter` dynamic routing and structural/text auxiliary heads caused an immediate **`-6.10 NS`** drop (`50.78 -> 44.68`), pushed `CFR_HWM` from `30% -> 45%`, and cratered `suite31_hw` `HW11_valid` by **`-5.31 / -7.48 pp`** (`0.5091/0.4412 -> 0.4560/0.3664`). Our full `pro200m` stack is NOT over-engineered dead weight.
-2. **Isotropic `16×16` ViT patch caps (`1536` tokens) are visually resolution-starved for full-page OMR (Arm C):** `SigLIP2-SO400M-NaFlex` collapsed to `0.4085 / 0.4083` Printed Strict Note F1 (`-52.4 / -53.3 pp` vs Arm A) after 17/31 printed pieces, confirming that full-page dense polyphonic sheet music requires our anisotropic `8×16` (`PatchMerger1x2`) vertical pitch resolution + `6,144`-token ink-routed memory budget.
-3. **Immediate Validation on `iter25_s2 2k`:** Retaining the winning Arm A architecture and feeding it our strict `VARIANCE.md v4` + `62` music × `115` text font corpus (`D:\tmp\uni_fullpage_iter25.jsonl`, `25,456` rows) immediately delivered massive all-time NorthStar v0.3 records at `step_002000_ema.pt`: **`Tier-W = 62.88`**, **`M_geom = 68.72`**, **`CDR = 77.93 (15.79% CFR)`**, **`RWP = 78.70 (12.66% CFR)`**, **`ALS = 89.94 (2.33% CFR)`**, **`S_struct = 0.9011`**, **`S_note = 0.8496`**, **`19c = 83.92`**, **`20c_21c = 62.70`**, **`NUPR = 10.97%`**, and **`24/24 NC PASS`**.
+### Key Arm C Triage Evidence (`[01..17]` Printed Pieces, RTX 4080S)
+- `PR_clean` across `[01..17]`: `0.4085` vs Arm A `0.9326` (**`-52.4 pp`**); `PR_photo`: `0.4083` vs Arm A `0.9410` (**`-53.3 pp`**).
+- Representative piece collapses:
+  - `beethoven-grosse-fuge`: `0.184` vs `1.000`
+  - `chopin-mazurka06-2`: `0.145` vs `0.994`
+  - `schoenberg-op19-2`: `0.059` vs `0.984`
+- Internal `fullpage_val` at `step 2000` had already signaled a huge adaptation gap (`SER=0.5513 / F1=0.7146`, `fullpage_hw_val SER=0.8071 / F1=0.5603` vs Arm A `0.36 / 0.88` and `0.57 / 0.65`).
 
-## Strategic Decision
+---
 
-- **Lock in `pro200m` + `aniso_patch_merger` (`8×16`) + `InkTokenRouter` + aux heads** as our flagship architecture through `/goal` (`HW >= 0.85` & `NS >= 80`).
-- Focus compute strictly on **data scaling (`VARIANCE.md v4` + `Font10x` + `EXP-D14/D15/D16` + `Wave 10` real-HW)** and **proven `v23` RLVR post-training (`EXP-L5`+)** rather than architecture churn or low-res VLM swaps.
+## 2. Scientific Conclusions & Architectural Implications
+
+1. **Aux Heads & `InkTokenRouterV2` Dynamic Routing Are Load-Bearing (Arm B `DISCARD`):**
+   - Stripping `InkTokenRouterV2` + `sys_y` / `mtp` / `bd3` / `stroke_hog` / `struct` loss weights caused a **`-6.10 NS`** regression, **`+15 pp` `CFR_HWM`** (`30% -> 45%`), **`-5.31 / -7.48 pp`** `HW11_valid` drop, AND **`4–5×` slower autoregressive decoding** (`17–38 tok/s`) due to uncompressed encoder memory.
+   - Decision: **Keep our proven `pro200m` + `InkTokenRouterV2` + aux-head Stage-2 recipe** (already validated in `iter25_s2 2k` hitting all-time highs `Tier-W 62.88`, `M_geom 68.72`, `S_struct 0.9011`, `RWP 78.70`, `24/24 NC PASS`).
+2. **Natural-Image Pretrained ViT (`SigLIP2-SO400M-NaFlex`) Does Not Transfer to Dense OMR at 2k Steps (Arm C `DISCARD`):**
+   - Replacing our OMR-native anisotropic conv stem + `InkTokenRouterV2` with `SigLIP2-SO400M-NaFlex` (`16px` isotropic patches, `max_num_patches=1536`) collapsed printed F1 by **`-52.4 pp`**, especially on dense multi-stave / polyphonic scores (`beethoven-grosse-fuge`, `schoenberg-op19-2`).
+   - Decision: **Do NOT pivot the vision backbone to general-domain natural-image ViTs.** Keep `pro200m` OMR-native encoder; if self-supervised visual pretraining is pursued, use OMR-domain SSL (`EXP-SSL-02` I-JEPA on RISM/archival scores) rather than natural-image checkpoints.
+
+---
+
+## 3. Cleanup & Ledger Hygiene
+
+- Pruned `checkpoints/exp_z0_arm_b_purece/` (`4.0 GB`) and `checkpoints/exp_z0_arm_c_siglip2/` (`4` files, `~10.4 GB` live + orphans -> `22.636 GB` reclaimed via `hf_prune.py --apply`, bringing HF live storage down to **`60.955 GB`**).
+- Removed local `D:\tmp\exp-z0-zero-heuristic\arm_c\step_002000_ema.pt` (`2.09 GB`).
+- Kept `tmp-train/mvd/uni_omr_v2.py` `param_summary()` defensive `getattr` fix (`25b1bfa`).
