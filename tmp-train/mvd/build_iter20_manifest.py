@@ -820,6 +820,9 @@ def canonicalize_row(
         gen == "hw-score-sim@0.10.19"
         or "+dc3d9d3" in gen
         or "+1874f2c" in gen
+        or "+5e9be3a" in gen
+        or "+6b6a4cd" in gen
+        or "+e0d1210" in gen
         or "0.10.19" in gen
         or "0.10.2" in gen
     ):
