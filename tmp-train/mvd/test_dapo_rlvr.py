@@ -230,3 +230,72 @@ def test_exp_l6_dapo_cli_args_parse_cleanly():
     assert args.min_lr_ratio == 0.10
     assert args.ema_decay == 0.995
     assert args.save_every_minutes == 5.0
+
+
+def test_safe_optimizer_step_skips_nonfinite_grads():
+    p = torch.nn.Parameter(torch.tensor([1.0, 2.0]))
+    mod = torch.nn.Module()
+    mod.p = p
+    opt = torch.optim.AdamW([p], lr=0.1)
+
+    # Inject NaN grad -> must skip step, zero grad, keep weights untouched
+    p.grad = torch.tensor([float("nan"), 1.0])
+    ok, gnorm = tgr.safe_optimizer_step(mod, opt, grad_clip=1.0)
+    assert ok is False
+    assert not math.isfinite(gnorm)
+    assert p.grad is None
+    assert torch.equal(p.detach(), torch.tensor([1.0, 2.0]))
+
+    # Inject finite grad -> must step
+    p.grad = torch.tensor([0.5, -0.5])
+    ok2, gnorm2 = tgr.safe_optimizer_step(mod, opt, grad_clip=1.0)
+    assert ok2 is True
+    assert math.isfinite(gnorm2)
+    assert not torch.equal(p.detach(), torch.tensor([1.0, 2.0]))
+
+
+def test_policy_ema_restores_from_resume_sibling(tmp_path: Path):
+    cfg = train_uni_v2.build_v2_config("tiny", vocab_size=265, max_mem_tokens=64)
+    model = train_uni_v2.UniOMRv2Net(cfg)
+    opt = torch.optim.AdamW(model.parameters(), lr=1e-3)
+    ema = tgr.PolicyEMA(model, decay=0.9)
+    with torch.no_grad():
+        for p in model.parameters():
+            p.add_(2.0)
+    ema.update(model)
+    expected_first = ema.shadow[next(iter(ema.shadow))].clone()
+
+    args = tgr.build_arg_parser().parse_args([])
+    ckpt_p = tgr.save_grpo_checkpoint(tmp_path, model, opt, 200, args, ema=ema, write_milestone=True)
+
+    # Fresh PolicyEMA initialized from mutated model, then restored from sibling *_ema.pt
+    ema_resumed = tgr.PolicyEMA(model, decay=0.9)
+    assert not torch.allclose(ema_resumed.shadow[next(iter(ema_resumed.shadow))], expected_first)
+    loaded_p = ema_resumed.try_load_from_resume(ckpt_p)
+    assert loaded_p == tmp_path / "step_000200_ema.pt"
+    assert ema_resumed.num_updates == 1
+    assert torch.allclose(ema_resumed.shadow[next(iter(ema_resumed.shadow))], expected_first, atol=1e-5)
+
+
+def test_validate_resume_kl_anchor_guard():
+    with pytest.raises(ValueError, match="re-anchor"):
+        tgr.validate_resume_kl_anchor("latest.pt", None, None, allow_resume_as_ref=False)
+    # All safe variants pass cleanly
+    tgr.validate_resume_kl_anchor("latest.pt", "sft_base.pt", None)
+    tgr.validate_resume_kl_anchor("latest.pt", None, "ref.pt")
+    tgr.validate_resume_kl_anchor("latest.pt", None, None, allow_resume_as_ref=True)
+    tgr.validate_resume_kl_anchor(None, "sft_base.pt", None)
+
+
+def test_build_adamw_param_groups_splits_no_decay():
+    cfg = train_uni_v2.build_v2_config("tiny", vocab_size=265, max_mem_tokens=64)
+    model = train_uni_v2.UniOMRv2Net(cfg)
+    groups = tgr.build_adamw_param_groups(model, weight_decay=0.01)
+    assert len(groups) == 2
+    assert groups[0]["weight_decay"] == 0.01
+    assert groups[1]["weight_decay"] == 0.0
+    assert len(groups[0]["params"]) > 0 and len(groups[1]["params"]) > 0
+    total_grouped = sum(len(g["params"]) for g in groups)
+    total_trainable = sum(1 for p in model.parameters() if p.requires_grad)
+    assert total_grouped == total_trainable
+

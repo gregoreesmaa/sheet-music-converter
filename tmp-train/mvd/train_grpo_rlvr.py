@@ -2878,6 +2878,91 @@ class PolicyEMA:
                 out[name] = t.detach().cpu().clone()
         return out
 
+    def try_load_from_resume(self, resume_path: Union[str, Path]) -> Optional[Path]:
+        """Restore EMA shadow weights from sibling ``<stem>_ema.pt`` or ``latest_ema.pt`` if present."""
+        rp = Path(resume_path)
+        cands = [rp.with_name(f"{rp.stem}_ema{rp.suffix}")]
+        latest_ema = rp.parent / "latest_ema.pt"
+        if latest_ema not in cands:
+            cands.append(latest_ema)
+        for cand in cands:
+            if not cand.is_file():
+                continue
+            ckpt = torch.load(str(cand), map_location="cpu", weights_only=False)
+            if not isinstance(ckpt, dict):
+                continue
+            sd = ckpt.get("model", ckpt.get("state_dict", ckpt))
+            if not isinstance(sd, dict):
+                continue
+            loaded = 0
+            with torch.no_grad():
+                for name in list(self.shadow.keys()):
+                    if name in sd and isinstance(sd[name], torch.Tensor) and sd[name].shape == self.shadow[name].shape:
+                        self.shadow[name].copy_(sd[name].detach().float().cpu())
+                        loaded += 1
+            if loaded > 0:
+                self.num_updates = int(ckpt.get("ema_updates", self.num_updates))
+                return cand
+        return None
+
+
+def safe_optimizer_step(
+    model: nn.Module,
+    optimizer: torch.optim.Optimizer,
+    grad_clip: float,
+) -> Tuple[bool, float]:
+    """Clip gradients and step optimizer ONLY if ``grad_norm`` is finite; else zero_grad and skip."""
+    grad_norm = float(torch.nn.utils.clip_grad_norm_(model.parameters(), float(grad_clip)))
+    if not math.isfinite(grad_norm):
+        optimizer.zero_grad(set_to_none=True)
+        return False, grad_norm
+    optimizer.step()
+    return True, grad_norm
+
+
+def validate_resume_kl_anchor(
+    resume_from: Optional[str],
+    init_from: Optional[str],
+    ref_ckpt: Optional[str],
+    *,
+    allow_resume_as_ref: bool = False,
+) -> None:
+    """Prevent silent KL-anchor drift when resuming without an explicit ``--ref-ckpt`` or ``--init-from``."""
+    if resume_from and not ref_ckpt and not init_from and not allow_resume_as_ref:
+        raise ValueError(
+            "Refusing --resume-from without --ref-ckpt or --init-from (would silently re-anchor "
+            "frozen KL ref_model to the resumed policy). Pass --init-from <base_sft_ckpt>, "
+            "--ref-ckpt <ref_ckpt>, or explicitly --allow-resume-as-ref."
+        )
+
+
+def build_adamw_param_groups(
+    model: nn.Module,
+    weight_decay: float,
+) -> List[Dict[str, Any]]:
+    """Split trainable parameters into decay vs no-decay (bias/norm/embedding) groups."""
+    is_no_decay = getattr(train_uni_v2, "_is_no_decay_param", None)
+    decay_params: List[nn.Parameter] = []
+    no_decay_params: List[nn.Parameter] = []
+    for name, p in model.named_parameters():
+        if not p.requires_grad:
+            continue
+        nd = (
+            bool(is_no_decay(name, p))
+            if callable(is_no_decay)
+            else (p.ndim < 2 or any(k in name.lower() for k in ("bias", "norm", "emb", "layer_scale")))
+        )
+        if nd:
+            no_decay_params.append(p)
+        else:
+            decay_params.append(p)
+    groups: List[Dict[str, Any]] = []
+    if decay_params:
+        groups.append({"params": decay_params, "weight_decay": float(weight_decay)})
+    if no_decay_params:
+        groups.append({"params": no_decay_params, "weight_decay": 0.0})
+    return groups
+
 
 def save_grpo_checkpoint(
     out_dir: Path,
@@ -3200,7 +3285,16 @@ def train_grpo_rlvr(args: argparse.Namespace) -> None:
     np.random.seed(int(args.seed))
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    if device.type == "cuda" and hasattr(train_uni_v2, "_configure_cuda_sdp_backends"):
+        train_uni_v2._configure_cuda_sdp_backends()
     amp_dtype = torch.bfloat16 if (bool(args.bf16) and device.type == "cuda") else None
+
+    validate_resume_kl_anchor(
+        getattr(args, "resume_from", None),
+        getattr(args, "init_from", None),
+        getattr(args, "ref_ckpt", None),
+        allow_resume_as_ref=bool(getattr(args, "allow_resume_as_ref", False)),
+    )
 
     cfg = build_config_from_args(args)
     model = UniOMRv2Net(cfg).to(device)
@@ -3283,14 +3377,17 @@ def train_grpo_rlvr(args: argparse.Namespace) -> None:
 
     adamw_kwargs: Dict[str, Any] = dict(
         lr=float(args.lr),
-        weight_decay=float(args.weight_decay),
     )
     if device.type == "cuda":
         adamw_kwargs["fused"] = True
-    optimizer = torch.optim.AdamW(model.parameters(), **adamw_kwargs)
+    param_groups = build_adamw_param_groups(model, float(args.weight_decay))
+    optimizer = torch.optim.AdamW(param_groups, **adamw_kwargs)
     if resume_opt_state is not None:
-        optimizer.load_state_dict(resume_opt_state)
-        print(f"[resume] restored AdamW optimizer state from step {start_step}")
+        try:
+            optimizer.load_state_dict(resume_opt_state)
+            print(f"[resume] restored AdamW optimizer state from step {start_step}")
+        except ValueError as exc:
+            print(f"[resume][warn] could not restore legacy optimizer state ({exc}); starting fresh AdamW moments")
 
     raw_strat = getattr(args, "stratified_temps", None)
     parsed_strat: Optional[Tuple[float, ...]] = None
@@ -3346,6 +3443,12 @@ def train_grpo_rlvr(args: argparse.Namespace) -> None:
     ema_decay = float(getattr(args, "ema_decay", 0.0))
     policy_ema: Optional[PolicyEMA] = PolicyEMA(model, decay=ema_decay) if ema_decay > 0.0 else None
     if policy_ema is not None:
+        if getattr(args, "resume_from", None):
+            restored_ema = policy_ema.try_load_from_resume(args.resume_from)
+            if restored_ema is not None:
+                print(f"[ema] restored PolicyEMA shadow weights from {restored_ema} (updates={policy_ema.num_updates})")
+            else:
+                print(f"[ema][warn] no sibling *_ema.pt found next to {args.resume_from}; initializing fresh PolicyEMA")
         print(f"[ema] PolicyEMA enabled (decay={ema_decay:.4f})")
 
     warmup_steps = max(0, int(getattr(args, "warmup_steps", 0)))
@@ -3363,6 +3466,7 @@ def train_grpo_rlvr(args: argparse.Namespace) -> None:
     model.train()
     t0 = time.perf_counter()
     last_time_save = t0
+    nonfinite_grad_skips = 0
     for step in range(start_step + 1, int(args.max_steps) + 1):
         cur_lr = compute_cosine_lr(
             step,
@@ -3478,8 +3582,16 @@ def train_grpo_rlvr(args: argparse.Namespace) -> None:
             # never dilute pg_loss or kl_loss gradient magnitude.
             if n_active_micro < grad_accum:
                 rescale_accumulated_grads(model, float(grad_accum) / float(n_active_micro))
-            grad_norm = float(torch.nn.utils.clip_grad_norm_(model.parameters(), float(args.grad_clip)))
-            optimizer.step()
+            stepped_any = False
+            ok_step, grad_norm = safe_optimizer_step(model, optimizer, float(args.grad_clip))
+            if ok_step:
+                stepped_any = True
+            else:
+                nonfinite_grad_skips += 1
+                print(
+                    f"[grpo][warn] step={step} ppo_epoch=0 non-finite grad_norm={grad_norm}; "
+                    f"skipped optimizer.step() (total_skips={nonfinite_grad_skips})"
+                )
             mean_loss = accum_loss_unscaled / float(n_active_micro)
             mean_pg = accum_pg / float(n_active_micro)
             mean_kl = accum_kl / float(n_active_micro)
@@ -3504,11 +3616,18 @@ def train_grpo_rlvr(args: argparse.Namespace) -> None:
                 if ep_valid > 0:
                     if ep_valid < len(ppo_caches):
                         rescale_accumulated_grads(model, float(len(ppo_caches)) / float(ep_valid))
-                    grad_norm = float(torch.nn.utils.clip_grad_norm_(model.parameters(), float(args.grad_clip)))
-                    optimizer.step()
-                    mean_clip = ep_clip / float(ep_valid)
+                    ok_ep, grad_norm = safe_optimizer_step(model, optimizer, float(args.grad_clip))
+                    if ok_ep:
+                        stepped_any = True
+                        mean_clip = ep_clip / float(ep_valid)
+                    else:
+                        nonfinite_grad_skips += 1
+                        print(
+                            f"[grpo][warn] step={step} ppo_epoch={_ppo_ep} non-finite grad_norm={grad_norm}; "
+                            f"skipped optimizer.step() (total_skips={nonfinite_grad_skips})"
+                        )
 
-            if policy_ema is not None:
+            if policy_ema is not None and stepped_any:
                 policy_ema.update(model)
         else:
             grad_norm = 0.0
@@ -3561,7 +3680,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--resume-from",
         type=str,
         default=None,
-        help="Resume GRPO training from a saved checkpoint (restores model, optimizer, and step counter).",
+        help="Resume GRPO training from a saved checkpoint (restores model, optimizer, EMA, and step counter).",
+    )
+    ap.add_argument(
+        "--allow-resume-as-ref",
+        action="store_true",
+        help="Explicitly allow --resume-from without --init-from/--ref-ckpt (re-anchors KL ref_model to resumed policy).",
     )
     ap.add_argument("--ref-ckpt", type=str, default=None, help="Optional separate frozen EMA reference checkpoint.")
     ap.add_argument("--manifest", type=str, default=None, help="Full-page JSONL manifest path.")
