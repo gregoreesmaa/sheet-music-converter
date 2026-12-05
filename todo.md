@@ -355,6 +355,12 @@ Formalized from the 10-scout unlabeled HW ideation sprint (`ad24f75`); scheduled
 
 ### Deduplicated, Ranked Follow-Up Experiments (21 Proposals → 11 Formalized Experiment Folders)
 
+> [!TIP]
+> **New `iter26` RLVR & Archival Data Assets Ready on Disk (2026-12-05):**
+> - **Full 250k Mega-Corpus Music-Only Prune (`D:\tmp\mega_corpus_200gb\unlabeled_hw\manifest_all_fleets_music_only.jsonl`):** Scanned all `250,314` pages -> **`210,222` (`83.98%`) verified music pages** kept (`40,092` pruned: `13,970` blank, `9,927` non-commercial/NC license, `8,619` blank staves, `4,682` no-staff covers/title/prose, `1,562` dark marbled covers, `1,332` unsplit double spreads; `0` raw files deleted, `0` Vault-60/eval overlap).
+> - **Next-Iter RLVR Unlabeled Pack (`D:\tmp\mega_corpus_200gb\rlvr_megacorp_unlabeled_10k.tar` + `.jsonl`, `2.702 GB`, replaces old `1,500`-page RISM tar for `iter26` RLVR & `EXP-L6-MVSC`!):** **`10,000`** single-page pure-HW music pages (`3,381` unique works, `<=1536` JPEG q=80) filtered through hardened morphological horizontal-staff + ColorChecker + `ar < 1.48` gate: **`47.0%` `20c_21c` (`4,700`)**, **`33.0%` `19c` (`3,300`)**, **`20.0%` `<=18c` (`2,000`)**, **`88.61%` (`8,861`) `3+` staves**, `0` Vault-60/eval overlap. Blind Eyeball QA (`D:\tmp\mega_corpus_200gb\rlvr_megacorp_10k_eyeball.jpg`): **`12/12` (`100%`) genuine single-page music** (`0` covers/blanks/prose/ColorChecker/spreads; `11/12` genuine HW, `1/12` MDC vintage print).
+> - **Archival Vintage Prints Manifest (`D:\tmp\mega_corpus_200gb\unlabeled_hw\megacorp_archival_prints_music_only.jsonl`):** **`44,496` verified `domain="pre_engraved"` music pages** (`28,527` `20c_21c`, `12,643` `19c`, `3,031` `<=18c`, `295` `unknown`) preserved for `pre_engraved` / archival training harvest (`iter25` only had `28` `pre_engraved` rows!).
+
 | Rank | ID / Plan Path | Status | Provider & Cost | Trigger / Dependency | Exact Mechanism & Hard Kill-Gate |
 |---|---|---|---|---|---|
 | **#1** | **`EXP-Z1`** ([`experiments/2026-12-05T10-00-exp-z1-purece-keep-router/`](experiments/2026-12-05T10-00-exp-z1-purece-keep-router/PLAN.md)) | `QUEUED` | Colab A100 (`~12 CU`, `2k` delta `2k->4k`) + `0 CU` `--raw-decode` | Next idle Colab slot | Strip aux stack (`bd3/stroke_hog/sys_y/sys_count/staff_seg/mtp/cass/ls=0`) while **keeping `InkTokenRouterV2` (`dynamic_routing=True`, `max_keep_ratio=0.75`, default `saliency_loss`) AND `EXP-U05` KL-Lock (`0.25`)**. **PROMOTE** if `NS >= 53.7`, `HWM >= 40.5`, `HW11v >= 0.540`, `24/24 NC`, `>=10%` faster; **KILL** if `HWM < 39.5` or `CFR_HWM > 30%`. |
