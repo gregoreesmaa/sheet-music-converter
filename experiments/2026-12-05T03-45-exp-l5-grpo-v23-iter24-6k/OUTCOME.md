@@ -1,36 +1,52 @@
-# OUTCOME — `EXP-L5`: Proven Verifier-`v23` Dr. GRPO/RLVR on `iter24_s2 step_006000_ema.pt` (`2026-12-05T03-45-exp-l5-grpo-v23-iter24-6k`)
+# OUTCOME — `EXP-L5` (`v23` Dr. GRPO RLVR on `iter24_s2 6k` EMA, `400`-Step Cap)
 
-- **Verdict:** **`ITERATE` (Validated `+2.53 NS` / `-5.0 pp CFR_HWM` / `24/24 NC PASS` over `iter24_s2 6k` & `+8.44 NS` over `EXP-L4`; superseded by stronger `EXP-L5b` [`NS 55.06`] on `iter25_s2 6k` and active `EXP-L6-Unified` on 10k pure-HW)**
-- **Date Closed:** `2026-12-05`
-- **Training Platform:** Google Colab Slot 1 (`NVIDIA A100` 40 GB, stopped cleanly at `400`-step cap per 4/4 RLVR post-mortem, saving ~`20 CU`)
-- **Warm-Start:** `checkpoints/iter24_s2/milestones/step_006000_ema.pt` (`NS 51.26`, `Tier-W 55.48`, `24/24 NC`, `HWM 38.96 / 30.0% CFR`)
-- **Recipe:** Proven `EXP-L3` Verifier-`v23` Dr. GRPO (`--verifier-version v23 --enable-v23-struct-rewards --grad-accum 2 --dr-grpo --zero-var-skip --hw-curriculum --photo-aug-prob 0.50 --unlabeled-frac 0.30 --kl-beta 0.05 --lr 4e-6`)
-- **Eval Protocol:** OMR-NorthStar v0.3 (`261p`) + `suite31_hw` (`90p`) on Local RTX 4080 SUPER
+- **Date:** 2026-12-05
+- **Base Checkpoint:** `iter24_s2 step_006000_ema.pt` (NorthStar v0.3 `NS = 51.26`, `Tier-W = 55.48`, `M_geom = 67.42`, `HWM = 38.96 / 30.0% CFR`, `24/24` NC PASS; `suite31_hw` `PR 0.9347/0.9296`, `HW11_valid 0.5116/0.4380`)
+- **Algorithm:** Proven `v23` Dr. GRPO sequence-level RLVR (`400`-step cap, replacing discarded `EXP-L4` `v24_clean`) on Colab Slot 1 A100
+- **Verdict:** **`PROMOTE step_000400` over `iter24_s2 6k` base** (`NS v0.3 = 53.79 [+2.53 vs base, +2.51 vs step 200]`, `Tier-W = 61.72 [+6.24]`, `24/24 NC PASS`, `ALS 0.00% CFR`, `HWM 40.65 / 25.0% CFR [-5.0 pp]`, `20c_21c = 63.43 / 25.0% CFR` all-time low; **superseded as overall champion by `EXP-L5b step_000200` `NS 55.06` & WebUI default `EXP-L3 step_000400` `NS 55.77`**).
 
 ---
 
-## 1. Apples-to-Apples Milestone Progression (`iter24_s2 6k` Base vs `EXP-L4` vs `EXP-L5` `200 / 400`)
+## 1. Apples-to-Apples NorthStar v0.3 (`261p`, `24/24` NC Gate)
 
-| Checkpoint | `NS v0.3` (`261p`) | `Tier-W` | `M_geom` | `24/24` NC | `CDR` (`CFR`) | `ALS` (`CFR`) | `RWP` (`CFR`) | `HWM` (`CFR_HWM`) | `20c_21c` (`CFR`) | `suite31_hw` `HW11_valid` (c/p) | `PR` (c/p) |
-|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| `iter24_s2 6k` (Base) | `51.26` | `55.48` | — | `24/24` | `77.40` | `89.73` (`2.33%`) | `76.39` (`15.19%`) | `38.96` (`30.0%`) | `61.47` | `0.5116 / 0.4380` | — |
-| `EXP-L4 step_000050` (`v24_clean`, `DISCARD`) | `45.35` (`-5.91`) | — | — | — | — | (`11.63%`) | — | (`45.0%`) | — | `0.4858 / 0.4270` | — |
-| `EXP-L5 step_000200.pt` | `51.28` (`+0.02`) | `60.26` (`+4.78`) | — | **`24/24`** | `78.85` (`16.84%`) | **`0.00%`** | `77.56` (`12.66%`) | `38.35` (`30.0%`) | **`64.09`** (`27.5%`) | `0.4892 / 0.4147` | `0.9399 / 0.9304` |
-| **`EXP-L5 step_000400.pt` (400-Cap Peak)** | **`53.79`** (`+2.53`) | **`61.72`** (`+6.24`) | `68.41` | **`24/24`** | **`78.99`** (`14.74%`) | `88.63` (**`0.00%`**) | `76.96` (`12.66%`) | **`40.65`** (**`25.0%`**) | `63.43` (**`25.0%`**) | **`0.5170 / 0.4330`** | `0.9385 / 0.9363` |
+Artifacts:
+- `D:\tmp\northstar-eval-runs-v0.3\exp_l5_200\report.json`
+- `D:\tmp\northstar-eval-runs-v0.3\exp_l5_400\report.json`
+
+| Metric | `iter24_s2 6k` Base | `EXP-L4` (`v24_clean`, `50`) | `EXP-L5 step 200` | `EXP-L5 step 400` (`PROMOTE`) |
+|---|---:|---:|---:|---:|
+| **NorthStar `NS`** | `51.26` | `45.35 (-5.91)` | `51.28 (+0.02)` | **`53.79 (+2.53)`** |
+| **NC Gate (`24/24`)** | `24/24 PASS (0.0%)` | `24/24 PASS` | **`24/24 PASS (0.0%)`** | **`24/24 PASS (0.0%)`** |
+| **`M_geom`** | `67.42` | — | `67.66` | **`68.41 (+0.99)`** |
+| **`Tier-W`** | `55.48` | — | `60.26 (+4.78)` | **`61.72 (+6.24)`** |
+| **`CDR` (CFR)** | `77.40 (18.95%)` | — | `78.85 (16.84%)` | **`78.99 (14.74%)`** |
+| **`ALS` (CFR)** | `89.73 (2.33%)` | `(11.63%)` | **`89.34 (0.00%)`** | **`88.63 (0.00%)`** |
+| **`RWP` (CFR)** | `76.39 (15.19%)` | — | **`77.56 (12.66%)`** | `76.96 (12.66%)` |
+| **`HWM` (CFR)** | `38.96 (30.0%)` | `(45.0%)` | `38.35 (30.0%)` | **`40.65 (25.0%, -5.0 pp)`** |
+| **`S_note` / `S_struct`** | `0.8391 / 0.8879` | — | `0.8491 / 0.8988` | **`0.8489 / 0.8973`** |
+| **`S_expr_music` / `text_ne`** | `0.78 / 0.05` | — | `0.7780 / 0.0295` | `0.7805 / 0.0298` |
+| **`median_wFPP` / `NUPR`** | `— / 11.8%` | — | `18.0 / 11.39%` | **`18.0 / 10.13%`** |
+| **`20c_21c` (CFR)** | `61.47` | — | — | **`63.43 (25.0% CFR — REC LOW)`** |
 
 ---
 
-## 2. Key Takeaways & Next Action
+## 2. Apples-to-Apples `suite31_hw` (`90p`: 31 Printed + 14 Real HW, Clean & Photo)
 
-1. **Decisive Causal Confirmation of `v23` Anti-Collapse Verifier Over `v24_clean`:**
-   - Starting from the exact same `iter24_s2 6k` checkpoint where `EXP-L4` (`v24_clean`) collapsed **`-5.91 NS`** (`45.35`), `EXP-L5` (`v23` Dr. GRPO) gained **`+2.53 NS`** (`53.79`, **`+8.44 NS`** over `EXP-L4`), boosted `Tier-W` by **`+6.24`** (`61.72`), achieved **`0.00% CFR` on ALS**, cut `CFR_HWM` `30% -> 25%`, achieved an all-time low **`25.0% CFR` on `20c_21c`**, and kept **`24/24 NC PASS (0.0% NMHR)`** with `0` truncations and `0%` hallucination loops.
-2. **Superseded by Stronger Base + `RLVR-Next` Stack:**
-   - `EXP-L5b` (same `v23` recipe on `iter25_s2 6k`) already beat `EXP-L5` cleanly (`NS 55.06`, `M_geom 69.91`, `Tier-W 66.31`, `HW11v 0.5252/0.4658`).
-   - Active **`EXP-L6-Unified`** (`DAPO + DensePRM + MVSC + PolicyEMA + expr-preserve 0.25` on `10,000` pure-HW pages from `iter25_s2 4k` EMA) is running live on Colab Slot 1 A100 to break past the `1,500`-page `v23` ceiling.
+Artifacts:
+- `D:\tmp\uni-omr-suite31-ood\exp_l5_200\report.json`
+- `D:\tmp\uni-omr-suite31-ood\exp_l5_400\report.json`
+
+| Slice (Clean / Photo) | `iter24_s2 6k` Base | `EXP-L5 step 200` | `EXP-L5 step 400` (`PROMOTE`) |
+|---|---:|---:|---:|
+| **`printed_31` Note F1** | `0.9347 / 0.9296` | `0.9399 / 0.9304` (`100%/100%` DecOK) | **`0.9385 / 0.9363` (`100%/100%` DecOK)** |
+| **`hw11_valid` Note F1** | `0.5116 / 0.4380` | `0.4892 / 0.4147` | **`0.5170 / 0.4330`** |
+| **`hw14` Note F1** | `0.4229 / 0.3628` | `0.4034 / 0.3444` | **`0.4261 / 0.3604`** |
+| **`all42_valid` Note F1** | `0.8239 / 0.8009` | `0.8219 / 0.7953` | **`0.8281 / 0.8045`** |
+| **`all45` Note F1** | `0.7755 / 0.7533` | `0.7730 / 0.7481` | **`0.7791 / 0.7572`** |
 
 ---
 
-## 3. Artifacts & Storage Hygiene
+## 3. Key Takeaways
 
-- Permanently archived on HF: `checkpoints/exp_l5_grpo_v23_iter24_6k/step_{000200,000400}.pt` (also pulled locally to `D:\tmp\exp-l5-milestones\`).
-- Pruned duplicate `checkpoints/exp_l5_grpo_v23_iter24_6k/latest.pt` (`2.32 GB` reclaimed).
+1. **Decisive Recovery vs `EXP-L4` (`+8.44 NS`):** Switching back from `v24_clean` (`NS 45.35`) to proven `v23` anti-collapse guards lifted `iter24_s2 6k` cleanly to **`NS 53.79` (`+2.53`)** and **`Tier-W 61.72` (`+6.24`)** at step `400` with **`0.0%` NMHR (`24/24 NC PASS`)** and **`0.00%` ALS CFR**.
+2. **Reinforces the `400`-Step RLVR Cap & `EXP-L6-Unified` Direction:** `EXP-L5` peaked at step `400` (`51.28 -> 53.79`) and freed Slot 1 cleanly for `EXP-Z1` (`PROMOTE`) and now `EXP-L6-Unified` (`DAPO + DensePRM + MVSC + --expr-preserve-weight 0.25`).
