@@ -827,6 +827,7 @@ def canonicalize_row(
     gen = infer_generator(raw, domain)
     if require_v01019_hwsim and domain == "hw_sim" and not (
         gen == "hw-score-sim@0.10.19"
+        or "@v4+" in gen
         or "+dc3d9d3" in gen
         or "+1874f2c" in gen
         or "+5e9be3a" in gen
