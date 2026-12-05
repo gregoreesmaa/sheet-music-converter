@@ -2046,6 +2046,10 @@ class GRPOTrainerConfig:
     mvsc_max_rest_ratio: float = 0.35
     mvsc_min_unique_tuples: int = 6
     expr_preserve_weight: float = 0.0  # Learn25 anti-erasure penalty for dropping L3 expr/text below ref density (0.0 on NC)
+    music_lm_ckpt: Optional[str] = None
+    music_lm_weight: float = 0.0
+    music_lm_prm_weight: float = 0.0
+    music_lm_tau_floor: float = 4.5
 
 
 _EXPR_PRESERVE_EXACT: frozenset[str] = frozenset(
@@ -2102,6 +2106,42 @@ def compute_expr_preservation_penalty(
     hyp_cnt = count_expr_text_tokens(hyp_tokens)
     deficit = max(0.0, float(ref_cnt - hyp_cnt) / float(ref_cnt))
     return -min(1.0, deficit)
+
+
+def apply_music_lm_reward_adjustment(
+    res: Mapping[str, Any],
+    hyp_tokens: Sequence[str],
+    *,
+    music_lm_model: Any,
+    weight: float,
+    tau_floor: float = 4.5,
+    anchor_nll: Optional[float] = None,
+    is_neg_control: bool = False,
+) -> Dict[str, Any]:
+    """EXP-RM-01 opt-in one-sided musical plausibility penalty for RLVR rollouts."""
+    out = dict(res)
+    if music_lm_model is None or float(weight) <= 0.0 or is_neg_control:
+        out["music_lm_penalty"] = 0.0
+        return out
+    import music_lm as mlm
+
+    ids = mlm.filter_pure_musical_ids(hyp_tokens)
+    if len(ids) < 4:
+        out["music_lm_penalty"] = 0.0
+        return out
+    struct_ok = float(out.get("r_meter", 1.0)) >= 0.50
+    sc = mlm.score_bidirectional_nll(music_lm_model, [ids])[0]
+    pen = mlm.compute_music_lm_penalty(
+        float(sc["s_p95"]),
+        anchor_nll=anchor_nll,
+        tau_floor=float(tau_floor),
+        is_neg_control=is_neg_control,
+        struct_gate_ok=struct_ok,
+    )
+    out["music_lm_s_p95"] = float(sc["s_p95"])
+    out["music_lm_penalty"] = float(pen)
+    out["reward"] = float(out["reward"]) + float(weight) * float(pen)
+    return out
 
 
 def make_frozen_reference(model: nn.Module) -> nn.Module:
@@ -3618,6 +3658,10 @@ def run_cpu_smoke(args: argparse.Namespace) -> Dict[str, Any]:
         mvsc_max_rest_ratio=float(getattr(args, "mvsc_max_rest_ratio", 0.35)),
         mvsc_min_unique_tuples=int(getattr(args, "mvsc_min_unique_tuples", 6)),
         expr_preserve_weight=float(getattr(args, "expr_preserve_weight", 0.0)),
+        music_lm_ckpt=getattr(args, "music_lm_ckpt", None),
+        music_lm_weight=float(getattr(args, "music_lm_weight", 0.0)),
+        music_lm_prm_weight=float(getattr(args, "music_lm_prm_weight", 0.0)),
+        music_lm_tau_floor=float(getattr(args, "music_lm_tau_floor", 4.5)),
     )
     if grpo_cfg.dense_prm:
         print(
@@ -3858,6 +3902,10 @@ def train_grpo_rlvr(args: argparse.Namespace) -> None:
         mvsc_max_rest_ratio=float(getattr(args, "mvsc_max_rest_ratio", 0.35)),
         mvsc_min_unique_tuples=int(getattr(args, "mvsc_min_unique_tuples", 6)),
         expr_preserve_weight=float(getattr(args, "expr_preserve_weight", 0.0)),
+        music_lm_ckpt=getattr(args, "music_lm_ckpt", None),
+        music_lm_weight=float(getattr(args, "music_lm_weight", 0.0)),
+        music_lm_prm_weight=float(getattr(args, "music_lm_prm_weight", 0.0)),
+        music_lm_tau_floor=float(getattr(args, "music_lm_tau_floor", 4.5)),
     )
     if grpo_cfg.dense_prm:
         print(
@@ -4314,6 +4362,30 @@ def build_arg_parser() -> argparse.ArgumentParser:
         type=float,
         default=0.0,
         help="Learn25 anti-erasure weight penalizing dropping Layer-3 expressive/text density below ref (default: 0.0; strictly 0.0 on NC).",
+    )
+    ap.add_argument(
+        "--music-lm-ckpt",
+        type=str,
+        default=None,
+        help="EXP-RM-01 opt-in SymbolicMusicLM checkpoint path (default: None = disabled).",
+    )
+    ap.add_argument(
+        "--music-lm-weight",
+        type=float,
+        default=0.0,
+        help="EXP-RM-01 one-sided sequence plausibility penalty weight (default: 0.0; strictly 0.0 on NC).",
+    )
+    ap.add_argument(
+        "--music-lm-prm-weight",
+        type=float,
+        default=0.0,
+        help="EXP-RM-01 per-measure DensePRM plausibility penalty weight (default: 0.0; strictly 0.0 on NC).",
+    )
+    ap.add_argument(
+        "--music-lm-tau-floor",
+        type=float,
+        default=4.5,
+        help="EXP-RM-01 calibrated 20c_21c s_p95 floor tau_floor (default: 4.5).",
     )
     ap.add_argument(
         "--hw-curriculum",

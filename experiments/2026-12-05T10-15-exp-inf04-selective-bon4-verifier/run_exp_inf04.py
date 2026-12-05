@@ -70,6 +70,8 @@ class CandidateEval:
     used_dewarp: bool
     score: float = 0.0
     anti_simplification_penalized: bool = False
+    music_lm_s_p95: Optional[float] = None
+    music_lm_penalty: float = 0.0
     xml_text: Optional[str] = None
     reasons: List[str] = field(default_factory=list)
 
@@ -371,6 +373,21 @@ def score_candidate(
         if note_drop or sys_drop:
             score += pen
             cand.anti_simplification_penalized = True
+
+    # EXP-RM-01 opt-in one-sided musical plausibility penalty (default 0.0 = OFF; strict NC & compile gate)
+    lm_w = float(cfg.get("music_lm", {}).get("weight", 0.0))
+    if lm_w > 0.0 and cand.music_lm_s_p95 is not None:
+        import music_lm as mlm
+
+        tau_floor = float(cfg.get("music_lm", {}).get("tau_floor", 4.5))
+        cand.music_lm_penalty = mlm.compute_music_lm_penalty(
+            cand.music_lm_s_p95,
+            anchor_nll=pass1.music_lm_s_p95,
+            tau_floor=tau_floor,
+            is_neg_control=cand.is_empty_abstention,
+            struct_gate_ok=bool(cand.rust_compile_ok and cand.parse_ok),
+        )
+        score += lm_w * cand.music_lm_penalty
 
     cand.score = round(score, 6)
     return cand.score
@@ -1078,6 +1095,9 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     ap.add_argument("--limit-pages", type=int, default=0)
     ap.add_argument("--resume", action="store_true", default=False)
     ap.add_argument("--dry-run", action="store_true", default=False)
+    ap.add_argument("--music-lm-ckpt", type=Path, default=None)
+    ap.add_argument("--music-lm-weight", type=float, default=0.0)
+    ap.add_argument("--music-lm-tau-floor", type=float, default=4.5)
     return ap.parse_args(argv)
 
 
