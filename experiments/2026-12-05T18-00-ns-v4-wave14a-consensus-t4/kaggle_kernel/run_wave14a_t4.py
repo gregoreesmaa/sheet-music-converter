@@ -100,9 +100,9 @@ def main() -> int:
     repo_dir = WORK_ROOT / "repo"
     if repo_dir.exists():
         shutil.rmtree(repo_dir)
-    _log("Cloning sheet-music-converter main...")
+    _log("Cloning sheet-music-converter master...")
     subprocess.run(
-        ["git", "clone", "--depth", "1", "https://github.com/gregoreesmaa/sheet-music-converter.git", str(repo_dir)],
+        ["git", "clone", "--depth", "1", "-b", "master", "https://github.com/gregoreesmaa/sheet-music-converter.git", str(repo_dir)],
         check=True,
     )
 
