@@ -174,11 +174,17 @@ def classify_source(relpath: str, headers: dict) -> str:
     return "unclassified"
 
 
-def scan_fullscore_candidates(blocked: set[str], max_staves: int = 8, mode: str = "mss") -> list[dict]:
+def scan_fullscore_candidates(
+    blocked: set[str],
+    max_staves: int = 8,
+    mode: str = "mss",
+    include_single_page: bool = False,
+    include_le18c: bool = False,
+) -> list[dict]:
     """Scan NIFC repo for strict CC-BY-4.0, !!LO:PB full-score manuscripts or historical prints.
 
     mode:
-      - 'mss' (default): 19c/20c (1800 < death <= 1950) manuscripts (excl. PL-KOZMZK)
+      - 'mss' (default): 19c/20c (1800 < death <= 1950, or <=18c if include_le18c) manuscripts (excl. PL-KOZMZK)
       - 'anon_19c': anonymous/no-CDY manuscripts with explicit !!!cenid: 18xx (tagged era='19c', excl. PL-KOZMZK)
       - 'engraved': historical metal-plate prints (print / likely_print_pdt) with death <= 1950 (20c -> 19c -> <=18c)
     """
@@ -189,6 +195,7 @@ def scan_fullscore_candidates(blocked: set[str], max_staves: int = 8, mode: str 
         g_pb = 0
         g_lb = 0
         l_pb = 0
+        l_lb = 0
         kern_spines = 0
         max_staff = 0
         with open(p, encoding="utf-8", errors="replace") as f:
@@ -204,12 +211,14 @@ def scan_fullscore_candidates(blocked: set[str], max_staves: int = 8, mode: str 
                 elif ln.startswith("*staff"):
                     for m in re.finditer(r"\*staff(\d+)", ln):
                         max_staff = max(max_staff, int(m.group(1)))
-                elif ln.startswith("!!LO:PB"):
+                elif ln.startswith("!!LO:PB") or ln.startswith("!!pagebreak"):
                     g_pb += 1
-                elif ln.startswith("!!LO:LB"):
+                elif ln.startswith("!!LO:LB") or ln.startswith("!!linebreak"):
                     g_lb += 1
                 elif "!LO:PB" in ln:
                     l_pb += 1
+                elif "!LO:LB" in ln:
+                    l_lb += 1
 
         yem = headers.get("YEM", "")
         if "CC-BY-4.0" not in yem and "creativecommons.org/licenses/by/4.0" not in yem:
@@ -222,11 +231,16 @@ def scan_fullscore_candidates(blocked: set[str], max_staves: int = 8, mode: str 
         if mode == "mss":
             if src_kind != "manuscript":
                 continue
-            if dy is None or dy <= 1800 or dy > 1950:
+            if dy is None or dy > 1950:
                 continue
-            era = "20c_21c" if dy > 1900 else "19c"
-            era_fine = "early_20c_1900_1959" if dy > 1900 else "19c"
-            era_short = "20c" if dy > 1900 else "19c"
+            if dy <= 1800 and not include_le18c:
+                continue
+            if dy <= 1800:
+                era, era_fine, era_short = "<=18c", "<=18c", "18c"
+            elif dy > 1900:
+                era, era_fine, era_short = "20c_21c", "early_20c_1900_1959", "20c"
+            else:
+                era, era_fine, era_short = "19c", "19c", "19c"
             if headers.get("SMS-siglum", "").upper() == "PL-KOZMZK":
                 continue
         elif mode == "anon_19c":
@@ -254,7 +268,9 @@ def scan_fullscore_candidates(blocked: set[str], max_staves: int = 8, mode: str 
         else:
             raise ValueError(f"Unknown mode: {mode}")
 
-        if g_pb == 0 or l_pb > 0 or g_lb == 0:
+        if l_pb > 0 or g_lb == 0:
+            continue
+        if g_pb == 0 and (not include_single_page or l_lb > 0):
             continue
         u_iiif = extract_url(headers.get("IIIF", ""))
         u_pdf = extract_url(headers.get("URL-pdf-islandora", ""))
@@ -596,14 +612,14 @@ def parse_krn_diplomatic_layout(krn_path: str) -> list[list[tuple[int, int]]]:
             continue
         if not in_music:
             continue
-        if ln.startswith("!!LO:PB"):
+        if ln.startswith("!!LO:PB") or ln.startswith("!!pagebreak"):
             if cur_sys_bars:
                 cur_page.append((cur_sys_bars[0], cur_sys_bars[-1]))
                 cur_sys_bars = []
             if cur_page:
                 pages.append(cur_page)
                 cur_page = []
-        elif ln.startswith("!!LO:LB"):
+        elif ln.startswith("!!LO:LB") or ln.startswith("!!linebreak"):
             if cur_sys_bars:
                 cur_page.append((cur_sys_bars[0], cur_sys_bars[-1]))
                 cur_sys_bars = []
@@ -923,6 +939,9 @@ def main():
     ap.add_argument("--target-pages", type=int, default=600, help="Stop once this many verified pages are harvested")
     ap.add_argument("--min-staves", type=int, default=1, help="Min staves per system")
     ap.add_argument("--max-staves", type=int, default=4, help="Max staves per system")
+    ap.add_argument("--include-single-page", action="store_true", help="Also include 1-page full-score works (g_pb=0, g_lb>=1)")
+    ap.add_argument("--include-le18c", action="store_true", help="Also include <=18c full-score works (capped by --max-le18c-pages)")
+    ap.add_argument("--max-le18c-pages", type=int, default=200, help="Hard cap on <=18c pages harvested")
     ap.add_argument("--max-pdf-mb", type=float, default=90.0, help="Skip PDFs larger than this")
     ap.add_argument("--single-work-only", action="store_true", help="Only process 1-work-per-PDF manuscripts")
     ap.add_argument("--pilot-qa", action="store_true", help="Generate pilot_qa_sheet.png")
@@ -973,7 +992,13 @@ def main():
     blocked = load_eval_blocklist()
     print(f"Loaded eval-leak blocklist: {len(blocked)} entries.")
 
-    cands = scan_fullscore_candidates(blocked, max_staves=args.max_staves, mode=args.mode)
+    cands = scan_fullscore_candidates(
+        blocked,
+        max_staves=args.max_staves,
+        mode=args.mode,
+        include_single_page=args.include_single_page,
+        include_le18c=args.include_le18c,
+    )
     cands = [c for c in cands if c["n_staves"] >= args.min_staves]
     if args.single_work_only:
         cands = [c for c in cands if c["pdf_works"] == 1]
@@ -1025,6 +1050,7 @@ def main():
     stats = Counter()
     harvested_pages = existing_rows
     works_attempted = 0
+    pdfs_done = 0
 
     import threading
     from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -1035,7 +1061,7 @@ def main():
     jf = open(jsonl_path, mode, encoding="utf-8")
 
     def process_pdf_group(pdf_url: str, group_works: list[dict]):
-        nonlocal harvested_pages, works_attempted
+        nonlocal harvested_pages, works_attempted, pdfs_done
         if stop_event.is_set():
             return
         # Check if all works in group are already capped by composer
@@ -1045,6 +1071,14 @@ def main():
                 return
 
         pdf_path = download_pdf_cached(pdf_url, pdf_cache, max_mb=args.max_pdf_mb)
+        with lock:
+            pdfs_done += 1
+            if pdfs_done % 5 == 0:
+                print(
+                    f"  [prog] pdfs={pdfs_done}/{len(pdf_groups_order)} works={works_attempted} "
+                    f"pages={harvested_pages} stats={dict(stats.most_common(6))}",
+                    flush=True,
+                )
         if pdf_path is None:
             with lock:
                 stats["skip_pdf_dl_or_size"] += len(active_works)
@@ -1087,6 +1121,9 @@ def main():
                     break
                 if composer_pages[c["com"]] >= args.max_per_composer:
                     stats["skip_composer_cap"] += 1
+                    continue
+                if c["era_short"] == "18c" and stats["era_18c"] >= args.max_le18c_pages:
+                    stats["skip_le18c_cap"] += 1
                     continue
                 works_attempted += 1
                 w_num = works_attempted
