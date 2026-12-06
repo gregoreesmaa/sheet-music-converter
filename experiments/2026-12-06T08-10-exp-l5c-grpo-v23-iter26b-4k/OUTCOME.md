@@ -3,7 +3,7 @@
 - **Closed:** `2026-12-06 19:04` local
 - **Verdict:** **`PROMOTE` — NEW ALL-TIME CHAMPION (`NS v0.3 = 58.29`, `24/24` NC PASS, `0` TRUNC, `CFR_max = 16.46%` ALL-TIME LOW)!**
   - **`EXP-L5c step_000400.pt`** (`checkpoints/exp_l5c_grpo_v23_iter26b_4k/step_000400.pt`, local `D:\tmp\exp-l5c-milestones\step_000400.pt`): **`NS v0.3 = 58.29`** (`+4.12` over `iter26b_s2 4k` base `54.17`, `+1.18` over `step 200` `57.11`, `+2.52` over previous `EXP-L3 400` `55.77`!).
-  - **Slashed `CFR_HWM` by `-15 pp` (`30.00% -> 20.00% -> 15.00%`)** and achieved **all-time-low `CFR_max = 16.46%`** with `24/24 NC PASS (0.0% NMHR)`, `0` truncations, and `0` Python fallbacks — auto-promoted to live WebUI default!
+  - **Slashed `CFR_HWM` by `-15 pp` (`30.00% -> 20.00% -> 15.00%`)** and achieved **all-time-low `CFR_max = 16.46%`** with `24/24 NC PASS (0.0% NMHR)`, `0` NorthStar truncations (`100%` `suite31_hw` photo DecOK, `All42_valid = 0.8331 / 0.8185`, `mean_NTSR = 0.7526`, `NUPR = 9.28%`), and `0` Python fallbacks — auto-promoted to live WebUI default (`add0d2e`)!
 
 ## Measured Trajectory (`NorthStar v0.3 261p` + `suite31_hw 90p`)
 
