@@ -97,22 +97,41 @@ def test_auto_bg_flat_triggers_on_shadowed_and_faded_parchment():
     trig, meta = struct_mbr.should_auto_bg_flat(img_shadow)
     assert trig is True
     assert meta["bgR"] > 0.25
-    flat_im, meta2 = struct_mbr.auto_bg_flat_rgb(img_shadow)
-    assert flat_im is not img_shadow
+    # Case A: Shadowed AND low-contrast parchment (bgR > 0.26 AND dyn_range < 0.55, like hwm-photo-beethoven-op135) -> TRIGGERS!
+    grad = np.linspace(0.55, 0.88, 640, dtype=np.float32)[None, :, None]
+    parch = np.full((480, 640, 3), 235.0, dtype=np.float32) * grad
+    for y in range(80, 420, 12):
+        parch[y : y + 2, 40:600, :] = np.clip(parch[y : y + 2, 40:600, :] * 0.55, 65, 255)
+    img_shadow_low = Image.fromarray(np.clip(parch, 0, 255).astype(np.uint8), mode="RGB")
+    trig_sl, meta_sl = struct_mbr.should_auto_bg_flat(img_shadow_low)
+    assert trig_sl is True, f"Expected shadowed low-contrast parchment to trigger: {meta_sl}"
+    assert meta_sl["bgR"] > 0.26 and meta_sl["dyn_range"] < 0.55
+    flat_im, meta2 = struct_mbr.auto_bg_flat_rgb(img_shadow_low)
+    assert flat_im is not img_shadow_low
     assert meta2["bg_flat_triggered"] is True
-    # Background variance across columns should drop sharply after flattening
-    raw_bg_std = float(np.std(np.percentile(np.asarray(img_shadow.convert("L")), 85, axis=0)))
+    raw_bg_std = float(np.std(np.percentile(np.asarray(img_shadow_low.convert("L")), 85, axis=0)))
     flat_bg_std = float(np.std(np.percentile(np.asarray(flat_im.convert("L")), 85, axis=0)))
     assert flat_bg_std < raw_bg_std * 0.4
 
-    # Case B: Uniformly dim/faded low-contrast parchment ((p95 - p5) < 0.55)
-    faded = np.full((480, 640, 3), 155, dtype=np.uint8)
-    for y in range(80, 420, 12):
-        faded[y : y + 3, 40:600, :] = 80
-    img_faded = Image.fromarray(faded, mode="RGB")
-    trig_f, meta_f = struct_mbr.should_auto_bg_flat(img_faded)
-    assert trig_f is True
-    assert meta_f["dyn_range"] < 0.55
+    # Case B: Flat-lit thin-line / sparse page (bgR == 0.00, dyn_range < 0.55, like cdr-enigma-variations & hwm-clean-debussy-lindaraja) -> NO-OP!
+    faded_flat = np.full((480, 640, 3), 226, dtype=np.uint8)
+    for y in range(80, 420, 14):
+        faded_flat[y : y + 2, 40:600, :] = 140
+    img_faded_flat = Image.fromarray(faded_flat, mode="RGB")
+    trig_f, meta_f = struct_mbr.should_auto_bg_flat(img_faded_flat)
+    assert trig_f is False, f"Flat-lit page (bgR=0) must NOT trigger auto_bg_flat: {meta_f}"
+    assert meta_f["bgR"] < 0.05 and meta_f["dyn_range"] < 0.55
+
+    # Case C: High-contrast shaded photo (bgR > 0.26, dyn_range >= 0.55, like hwm-photo-debussy-berceuse-heroique) -> NO-OP!
+    hc_grad = np.linspace(240.0, 155.0, 640, dtype=np.float32)[None, :]
+    hc_arr = np.repeat(hc_grad, 480, axis=0)
+    # Add dense crisp black ink (~8% pixels -> p5 <= 0.10, p95 >= 0.90 -> dyn_range >= 0.80)
+    for y in range(40, 440, 10):
+        hc_arr[y : y + 2, 20:620] = 15.0
+    img_hc = Image.fromarray(np.repeat(hc_arr[:, :, None].astype(np.uint8), 3, axis=2), mode="RGB")
+    trig_hc, meta_hc = struct_mbr.should_auto_bg_flat(img_hc)
+    assert trig_hc is False, f"High-contrast photo (dyn_range>=0.55) must NOT trigger auto_bg_flat: {meta_hc}"
+    assert meta_hc["bgR"] > 0.26 and meta_hc["dyn_range"] >= 0.55
 
 
 def test_crop_dark_borders_percentile_preserves_dim_parchment_crops_black_desk():

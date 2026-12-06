@@ -329,7 +329,7 @@ def apply_bg_flat_rgb(
     return Image.fromarray(out_rgb, mode="RGB")
 
 
-DEFAULT_AUTO_BG_FLAT_BGR_THR = 0.25
+DEFAULT_AUTO_BG_FLAT_BGR_THR = 0.26
 DEFAULT_AUTO_BG_FLAT_DYN_THR = 0.55
 DEFAULT_AUTO_BG_FLAT_SPARSE_WHITE_P5 = 0.85
 
@@ -342,7 +342,7 @@ def should_auto_bg_flat(
     proxy_max_dim: int = 512,
     grid_n: int = 8,
 ) -> Tuple[bool, Dict[str, Any]]:
-    """Decide whether a page needs illumination flattening (``EXP-V3-10 Phase A``).
+    """Decide whether a page needs illumination flattening (``EXP-V3-10 Phase A2``).
 
     Measures two normalized ``[0, 1]`` luma statistics on a fast ``<= 512px``
     grayscale proxy:
@@ -351,9 +351,10 @@ def should_auto_bg_flat(
         paper background is its 85th-percentile luma (ignoring notation ink).
       - ``dyn_range``: global ``(p95 - p5)`` luma spread.
 
-    Triggers iff ``bgR > bg_range_thr`` (default ``0.25``) OR
-    (``dyn_range < dyn_range_thr`` (default ``0.55``) AND ``p5 < 0.85`` so
-    sparse clean white pages / blank controls remain strictly NO-OP).
+    Triggers iff BOTH ``bgR > bg_range_thr`` (default ``0.26``) AND
+    ``dyn_range < dyn_range_thr`` (default ``0.55``) (and not a clean white
+    sparse page), preventing false triggers on flat thin-line digital renders
+    (``bgR=0``) and high-contrast photos (``dyn_range >= 0.55``).
     """
     luma_im = img_pil if img_pil.mode == "L" else img_pil.convert("L")
     w, h = luma_im.size
@@ -413,13 +414,13 @@ def should_auto_bg_flat(
     is_clean_white_sparse = (p95_f >= 0.90) and (p5_f >= DEFAULT_AUTO_BG_FLAT_SPARSE_WHITE_P5 or p1_f <= 0.25)
     trig_bgr = bg_r > float(bg_range_thr)
     trig_dyn = (dyn_range < float(dyn_range_thr)) and (not is_clean_white_sparse)
-    triggered = bool(trig_bgr or trig_dyn)
-    if trig_bgr and trig_dyn:
+    triggered = bool(trig_bgr and trig_dyn)
+    if triggered:
         reason = "bgR+dyn_range"
     elif trig_bgr:
-        reason = "bgR"
+        reason = "skip_high_contrast"
     elif trig_dyn:
-        reason = "dyn_range"
+        reason = "skip_flat_bg"
     else:
         reason = "clean_skip"
     return triggered, {
