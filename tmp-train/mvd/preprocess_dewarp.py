@@ -514,8 +514,8 @@ def oemer_staffline_vertical_dewarp(
     }
 
 
-DEFAULT_DEWARP_2D_MAX_DY_GUARD_PX = 80.0
-DEFAULT_DEWARP_2D_MAX_DY_GUARD_FRAC = 0.08
+DEFAULT_DEWARP_2D_MAX_DY_GUARD_PX = 24.0
+DEFAULT_DEWARP_2D_MAX_DY_GUARD_FRAC = 0.03
 
 
 def oemer_staffline_2d_bilinear_dewarp(

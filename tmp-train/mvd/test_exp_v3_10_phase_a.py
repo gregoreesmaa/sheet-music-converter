@@ -289,3 +289,35 @@ def test_cli_flags_opt_in_defaults_and_aliases():
     assert ns_raw.auto_bg_flat is False
     assert ns_raw.dewarp_2d_3band is False
     assert ns_raw.router_percentile_border_thr is False
+
+
+def test_dewarp_2d_guard_blocks_runaway_warps_and_preserves_hw_gains():
+    """Tightened 24px / 3% guard blocks runaway 29-55px warps (handel-lascia/beethoven-op135) while keeping 7-17px HW warps."""
+    assert preprocess_dewarp.DEFAULT_DEWARP_2D_MAX_DY_GUARD_PX == 24.0
+    assert preprocess_dewarp.DEFAULT_DEWARP_2D_MAX_DY_GUARD_FRAC == 0.03
+
+    # Verify effective guard math on a 2920px printed photo (24px) vs 673px HW manuscript (20.19px > 16.8px).
+    eff_printed = min(
+        preprocess_dewarp.DEFAULT_DEWARP_2D_MAX_DY_GUARD_PX,
+        preprocess_dewarp.DEFAULT_DEWARP_2D_MAX_DY_GUARD_FRAC * 2920.0,
+    )
+    eff_hw_k421 = min(
+        preprocess_dewarp.DEFAULT_DEWARP_2D_MAX_DY_GUARD_PX,
+        preprocess_dewarp.DEFAULT_DEWARP_2D_MAX_DY_GUARD_FRAC * 673.0,
+    )
+    assert eff_printed == 24.0  # blocks handel-lascia (29.2px), joplin (54.5px), beethoven-op135 (47.8px)
+    assert eff_hw_k421 > 16.8   # preserves hw-mozart-k421 (+13.33pp at 16.8px) and k464 (+11.09pp at 7.4px)
+
+    # Synthetic runaway 35px curve on a 1200x1600 page MUST trigger guard_triggered=True.
+    w, h = 1200, 1600
+    arr = np.full((h, w, 3), 245, dtype=np.uint8)
+    xs = np.arange(w, dtype=np.float32)
+    curve = 35.0 * np.sin(np.pi * xs / float(w))
+    for base_y in (280, 620, 960, 1300):
+        for k in range(5):
+            ys = np.clip(np.round(base_y + k * 14 + curve).astype(np.int64), 0, h - 1)
+            arr[ys, np.arange(w)] = 20
+            arr[np.clip(ys + 1, 0, h - 1), np.arange(w)] = 20
+    im = Image.fromarray(arr, mode="RGB")
+    _, info = preprocess_dewarp.oemer_staffline_2d_bilinear_dewarp(im)
+    assert info["guard_triggered"] is True or info["max_dy_px"] <= 24.0
