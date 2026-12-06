@@ -10,6 +10,7 @@
 import { shouldForwardClientLog } from './log_filter.js';
 import { computeAreaBudgetDims } from './v2_runtime.js';
 import { combineMusicXmlParts, cleanPartNameFromFilename } from './score_combiner.js';
+import { detectCanvasSideways, stitchBekernFullPages } from './orientation.js';
 
 const PDFJS_CDN_BASE = 'https://cdn.jsdelivr.net/npm/pdfjs-dist@4.10.38/build/';
 const SAMPLE_BEKERN =
@@ -104,6 +105,10 @@ const els = {
   singleCameraLabel: document.getElementById('single-camera-label'),
   partsAddLabel: document.getElementById('parts-add-label'),
   partsFileInput: document.getElementById('parts-file-input'),
+  btnRotateCcw: document.getElementById('btn-rotate-ccw'),
+  btnRotateCw: document.getElementById('btn-rotate-cw'),
+  chkAutoRotate: document.getElementById('chk-auto-rotate'),
+  rotationPill: document.getElementById('rotation-pill'),
   dropZone: document.getElementById('drop-zone'),
   dropPlaceholder: document.getElementById('drop-placeholder'),
   previewImg: document.getElementById('preview-img'),
@@ -153,6 +158,8 @@ const state = {
   conversionMode: 'single', // 'single' | 'combine'
   parts: [], // [{ id, file, kind, name, pdfDoc, image, pageCount, status }]
   nextPartId: 1,
+  rotationDeg: 0, // Manual user rotation CW: 0 | 90 | 180 | 270
+  autoRotate: true,
   inputKind: null, // 'image' | 'pdf'
   loadedImage: null,
   pdfDoc: null,
@@ -551,21 +558,19 @@ function canvasToNchw(canvas) {
   return { nchw, targetW, targetH };
 }
 
-function preprocessImageToNchw(img, maxDim) {
-  const origW = img.naturalWidth || img.width;
-  const origH = img.naturalHeight || img.height;
-  // Respect the worker's hardware-safe maxDim (computed from WebGPU storage
-  // buffer limits & patch stride so encoder self-attention never hits the
-  // CPU-fallback / WDDM-paging cliff).
-  const effMaxDim = Math.max(512, Number(maxDim) || 1072);
-  const { targetW, targetH } = computeAreaBudgetDims(origW, origH, {
-    maxDim: effMaxDim,
-    maxEdge: 2048,
-    minLongEdge: Math.min(1280, effMaxDim),
-    upscaleToBudget: false,
-  });
+function updateRotationUi(autoAppliedDeg = null) {
+  const deg = ((state.rotationDeg % 360) + 360) % 360;
+  if (els.rotationPill) {
+    els.rotationPill.textContent =
+      autoAppliedDeg ? `${autoAppliedDeg}° CW (auto)` : `${deg}°`;
+  }
+  if (els.previewImg) {
+    els.previewImg.style.transform = deg ? `rotate(${deg}deg)` : '';
+  }
+}
 
-  const canvas = els.workCanvas;
+function drawImageRotatedToCanvas(img, canvas, targetW, targetH, rotationDeg) {
+  const deg = ((rotationDeg % 360) + 360) % 360;
   canvas.width = targetW;
   canvas.height = targetH;
   const ctx = canvas.getContext('2d', { willReadFrequently: true });
@@ -573,12 +578,73 @@ function preprocessImageToNchw(img, maxDim) {
   ctx.fillRect(0, 0, targetW, targetH);
   ctx.imageSmoothingEnabled = true;
   ctx.imageSmoothingQuality = 'high';
-  ctx.drawImage(img, 0, 0, targetW, targetH);
+  ctx.save();
+  if (deg === 90) {
+    ctx.translate(targetW, 0);
+    ctx.rotate(Math.PI / 2);
+    ctx.drawImage(img, 0, 0, targetH, targetW);
+  } else if (deg === 180) {
+    ctx.translate(targetW, targetH);
+    ctx.rotate(Math.PI);
+    ctx.drawImage(img, 0, 0, targetW, targetH);
+  } else if (deg === 270) {
+    ctx.translate(0, targetH);
+    ctx.rotate(-Math.PI / 2);
+    ctx.drawImage(img, 0, 0, targetH, targetW);
+  } else {
+    ctx.drawImage(img, 0, 0, targetW, targetH);
+  }
+  ctx.restore();
+}
 
+function preprocessImageToNchw(img, maxDim) {
+  const rawW = img.naturalWidth || img.width;
+  const rawH = img.naturalHeight || img.height;
+  const effMaxDim = Math.max(512, Number(maxDim) || 1072);
+  let rotDeg = ((state.rotationDeg % 360) + 360) % 360;
+  let autoRotated = false;
+
+  const canvas = els.workCanvas;
+
+  // Auto-detect sideways (vertical-staff) scans when user has not manually rotated
+  if (state.autoRotate && rotDeg === 0) {
+    const probeScale = Math.min(1.0, 420 / Math.max(rawW, rawH));
+    drawImageRotatedToCanvas(
+      img,
+      canvas,
+      Math.max(32, Math.round(rawW * probeScale)),
+      Math.max(32, Math.round(rawH * probeScale)),
+      0,
+    );
+    const orient = detectCanvasSideways(canvas);
+    if (orient.isSideways) {
+      rotDeg = orient.suggestedRotationCw;
+      autoRotated = true;
+      updateRotationUi(rotDeg);
+      showAlert(
+        `Auto-rotated sideways scan ${rotDeg}° CW for upright staves (ratio=${orient.ratio.toFixed(1)}×). Use Rotate buttons to override.`,
+        'ok',
+      );
+    }
+  }
+
+  const swapped = rotDeg === 90 || rotDeg === 270;
+  const origW = swapped ? rawH : rawW;
+  const origH = swapped ? rawW : rawH;
+  const { targetW, targetH } = computeAreaBudgetDims(origW, origH, {
+    maxDim: effMaxDim,
+    maxEdge: 2048,
+    minLongEdge: Math.min(1280, effMaxDim),
+    upscaleToBudget: false,
+  });
+
+  drawImageRotatedToCanvas(img, canvas, targetW, targetH, rotDeg);
+
+  const previewDataUrl = autoRotated || rotDeg !== 0 ? canvas.toDataURL('image/jpeg', 0.85) : null;
   const { nchw } = canvasToNchw(canvas);
   canvas.width = 0;
   canvas.height = 0;
-  return { nchw, origW, origH, targetW, targetH };
+  return { nchw, origW, origH, targetW, targetH, rotationDeg: rotDeg, autoRotated, previewDataUrl };
 }
 
 // ---------------------------------------------------------------------------
@@ -615,38 +681,58 @@ async function loadPdfJs() {
 async function renderPdfPageToNchw(pdfDoc, pageNumber, maxDim) {
   const page = await pdfDoc.getPage(pageNumber);
   try {
-    const baseVp = page.getViewport({ scale: 1.0 });
     const effMaxDim = Math.max(512, Number(maxDim) || 1072);
-    const { targetW, targetH } = computeAreaBudgetDims(baseVp.width, baseVp.height, {
-      maxDim: effMaxDim,
-      maxEdge: 2048,
-      minLongEdge: Math.min(1280, effMaxDim),
-      upscaleToBudget: true,
-    });
-
     const canvas = els.workCanvas;
-    canvas.width = targetW;
-    canvas.height = targetH;
-    const ctx = canvas.getContext('2d', { willReadFrequently: true });
-    // Fill white first so transparent PDFs never render black
-    ctx.fillStyle = '#ffffff';
-    ctx.fillRect(0, 0, targetW, targetH);
+    let rotDeg = ((state.rotationDeg % 360) + 360) % 360;
+    let autoRotated = false;
 
-    const fitScale = Math.min(targetW / baseVp.width, targetH / baseVp.height);
-    const vp = page.getViewport({ scale: fitScale });
-    const offsetX = Math.floor((targetW - vp.width) / 2);
-    const offsetY = Math.floor((targetH - vp.height) / 2);
+    const renderAtRotation = async (extraRotDeg, maxDimOverride = null) => {
+      const totalRot = ((Number(page.rotate || 0) + extraRotDeg) % 360 + 360) % 360;
+      const baseVp = page.getViewport({ scale: 1.0, rotation: totalRot });
+      const dim = maxDimOverride || effMaxDim;
+      const { targetW, targetH } = computeAreaBudgetDims(baseVp.width, baseVp.height, {
+        maxDim: dim,
+        maxEdge: 2048,
+        minLongEdge: Math.min(1280, dim),
+        upscaleToBudget: true,
+      });
+      canvas.width = targetW;
+      canvas.height = targetH;
+      const ctx = canvas.getContext('2d', { willReadFrequently: true });
+      ctx.fillStyle = '#ffffff';
+      ctx.fillRect(0, 0, targetW, targetH);
+      const fitScale = Math.min(targetW / baseVp.width, targetH / baseVp.height);
+      const vp = page.getViewport({ scale: fitScale, rotation: totalRot });
+      const offsetX = Math.floor((targetW - vp.width) / 2);
+      const offsetY = Math.floor((targetH - vp.height) / 2);
+      ctx.save();
+      ctx.translate(offsetX, offsetY);
+      await page.render({ canvasContext: ctx, viewport: vp }).promise;
+      ctx.restore();
+      return { targetW, targetH };
+    };
 
-    ctx.save();
-    ctx.translate(offsetX, offsetY);
-    await page.render({ canvasContext: ctx, viewport: vp }).promise;
-    ctx.restore();
+    // Fast orientation probe on sideways PDFs (e.g. landscape full scores scanned as portrait)
+    if (state.autoRotate && rotDeg === 0) {
+      await renderAtRotation(0, 420);
+      const orient = detectCanvasSideways(canvas);
+      if (orient.isSideways) {
+        rotDeg = orient.suggestedRotationCw;
+        autoRotated = true;
+        updateRotationUi(rotDeg);
+        showAlert(
+          `Auto-rotated sideways PDF page ${pageNumber} by ${rotDeg}° CW for upright staves (ratio=${orient.ratio.toFixed(1)}×). Use Rotate buttons to override.`,
+          'ok',
+        );
+      }
+    }
 
+    const { targetW, targetH } = await renderAtRotation(rotDeg);
     const previewDataUrl = canvas.toDataURL('image/jpeg', 0.82);
     const { nchw } = canvasToNchw(canvas);
     canvas.width = 0;
     canvas.height = 0;
-    return { nchw, targetW, targetH, previewDataUrl };
+    return { nchw, targetW, targetH, previewDataUrl, rotationDeg: rotDeg, autoRotated };
   } finally {
     try { if (typeof page.cleanup === 'function') page.cleanup(); } catch (_) {}
   }
@@ -877,8 +963,9 @@ async function runConversion() {
       return;
     }
 
-    // Stitch multi-page bekern+ outputs cleanly with <sys> between pages
-    const fullBekern = pageBekerns.join(' <sys> ');
+    // Stitch multi-page bekern+ / bekern-full outputs cleanly (stripping duplicate
+    // <schema:full> / <score_meta> headers on pages 2..N to match PyTorch parity).
+    const fullBekern = stitchBekernFullPages(pageBekerns);
     els.bekernText.value = fullBekern;
     els.statTokens.textContent = String(totalTokens);
     els.statSystems.textContent = String(totalSystems);
@@ -1243,7 +1330,7 @@ async function runCombinePartsConversion() {
 
       if (state.cancelRequested) break;
 
-      const partBekern = pageBekerns.join(' <sys> ');
+      const partBekern = stitchBekernFullPages(pageBekerns);
       bekernSections.push(`% === PART ${partIdx + 1}: ${partName} ===\n${partBekern}`);
 
       setProgress(
@@ -1505,6 +1592,36 @@ if (els.partsDropZone && els.partsFileInput) {
       addPartFiles(e.target.files);
       e.target.value = '';
     }
+  });
+}
+
+if (els.btnRotateCcw) {
+  els.btnRotateCcw.addEventListener('click', () => {
+    if (state.running) return;
+    state.rotationDeg = (state.rotationDeg + 270) % 360;
+    updateRotationUi();
+  });
+}
+if (els.btnRotateCw) {
+  els.btnRotateCw.addEventListener('click', () => {
+    if (state.running) return;
+    state.rotationDeg = (state.rotationDeg + 90) % 360;
+    updateRotationUi();
+  });
+}
+if (els.chkAutoRotate) {
+  try {
+    const saved = localStorage.getItem('omr_auto_rotate');
+    if (saved !== null) {
+      state.autoRotate = saved !== '0';
+      els.chkAutoRotate.checked = state.autoRotate;
+    }
+  } catch (_) {}
+  els.chkAutoRotate.addEventListener('change', () => {
+    state.autoRotate = Boolean(els.chkAutoRotate.checked);
+    try {
+      localStorage.setItem('omr_auto_rotate', state.autoRotate ? '1' : '0');
+    } catch (_) {}
   });
 }
 

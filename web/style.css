@@ -497,6 +497,28 @@ html, body {
   cursor: not-allowed;
 }
 
+.orientation-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.auto-rotate-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 0.8rem;
+  color: var(--muted);
+  cursor: pointer;
+  user-select: none;
+  margin-left: auto;
+}
+
+.auto-rotate-label input {
+  accent-color: var(--accent);
+}
+
 .score-title-row {
   display: flex;
   flex-direction: column;

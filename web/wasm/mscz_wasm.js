@@ -184,6 +184,34 @@ export function bekernToMsczAndMusicXml(bekernText, title = '') {
 }
 
 /**
+ * Lenient counterpart to `bekernToMsczAndMusicXml` (mirrors `assembly-serialize --lenient`).
+ * Tries strict decode first, then falls back to lenient token recovery inside Rust WASM.
+ * @param {string} bekernText
+ * @param {string} [title]
+ * @returns {{ msczBytes: Uint8Array, musicXml: string }}
+ */
+export function bekernToMsczAndMusicXmlLenient(bekernText, title = '') {
+  if (!wasmExports) {
+    throw new Error('mscz-rs WASM not initialized; call await initMsczWasm() first');
+  }
+  if (typeof wasmExports.bekern_to_mscz_and_musicxml_lenient !== 'function') {
+    return bekernToMsczAndMusicXml(bekernText, title);
+  }
+  const framed = callCompiler('bekern_to_mscz_and_musicxml_lenient', bekernText, title);
+  if (framed.byteLength < 4) {
+    throw new Error('bekern_to_mscz_and_musicxml_lenient returned truncated frame');
+  }
+  const view = new DataView(framed.buffer, framed.byteOffset, framed.byteLength);
+  const msczLen = view.getUint32(0, true);
+  if (4 + msczLen > framed.byteLength) {
+    throw new Error(`bekern_to_mscz_and_musicxml_lenient invalid frame length (${msczLen} > ${framed.byteLength - 4})`);
+  }
+  const msczBytes = framed.slice(4, 4 + msczLen);
+  const musicXml = textDecoder.decode(framed.subarray(4 + msczLen));
+  return { msczBytes, musicXml };
+}
+
+/**
  * Fast parse-only syntax validator for `bekern+` streams (skips `.mscx`/MusicXML/ZIP).
  * Automatically falls back to `bekernToMscz` if the loaded WASM binary does not
  * export `validate_bekern_syntax`.

@@ -13,6 +13,7 @@ import {
   bekernToMscz,
   bekernToMusicXml,
   bekernToMsczAndMusicXml,
+  bekernToMsczAndMusicXmlLenient,
   musicXmlToMscz,
   validateBekernSyntax,
 } from './wasm/mscz_wasm.js';
@@ -2187,6 +2188,20 @@ export function compileBekernWithFallback(
     const { msczBytes, musicXml } = compileBoth(sanitized, title);
     return { msczBytes, musicXml, bekern: sanitized, usedFallback: false, droppedMeasures: 0 };
   } catch (firstErr) {
+    // Parity with `assembly-serialize bekern2musicxml --lenient`: before dropping
+    // entire measures, try Rust WASM's lenient token recovery (skips stray
+    // accidentals/modifiers while preserving every measure & note).
+    if (!hasCustomSplit && typeof toMsczAndMusicXml !== 'function') {
+      try {
+        const { msczBytes, musicXml } = bekernToMsczAndMusicXmlLenient(sanitized, title);
+        if (typeof onWarn === 'function') {
+          onWarn(`mscz-rs strict compile failed (${firstErr?.message || firstErr}); recovered cleanly with --lenient mode`);
+        }
+        return { msczBytes, musicXml, bekern: sanitized, usedFallback: false, droppedMeasures: 0, usedLenient: true };
+      } catch (_) {
+        // Fall through to measure-by-measure recovery below.
+      }
+    }
     if (typeof onWarn === 'function') {
       onWarn(`mscz-rs compile failed after sanitize (${firstErr?.message || firstErr}); retrying with measure-by-measure fallback`);
     }

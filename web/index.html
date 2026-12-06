@@ -112,6 +112,20 @@
           </button>
         </div>
 
+        <div class="orientation-bar" aria-label="Page orientation controls">
+          <button id="btn-rotate-ccw" class="btn btn-small btn-secondary" type="button" title="Rotate input 90° counter-clockwise">
+            &#8634; Rotate 90&deg; CCW
+          </button>
+          <button id="btn-rotate-cw" class="btn btn-small btn-secondary" type="button" title="Rotate input 90° clockwise">
+            &#8635; Rotate 90&deg; CW
+          </button>
+          <label class="auto-rotate-label" title="Automatically detect and rotate sideways (vertical-staff) scans 90° CW">
+            <input id="chk-auto-rotate" type="checkbox" checked />
+            <span>Auto-rotate sideways scans</span>
+          </label>
+          <span id="rotation-pill" class="meta-pill">0&deg;</span>
+        </div>
+
         <div class="score-title-row">
           <label for="score-title">Score title (embedded in <code>.mscz</code> / <code>.musicxml</code>)</label>
           <input id="score-title" type="text" placeholder="Untitled Score" maxlength="120" />
