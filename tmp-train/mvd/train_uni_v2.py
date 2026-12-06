@@ -2794,6 +2794,71 @@ def _skip_dead_aux_heads(
                 mods[attr] = orig
 
 
+def compute_cass_prob(
+    step_frac: float,
+    cass_prob: float,
+    cass_prob_end: float = 0.0,
+    cass_start_frac: float = 0.0,
+) -> float:
+    """Compute effective CASS probability at ``step_frac in [0, 1]``.
+
+    - Returns ``0.0`` while ``step_frac < cass_start_frac``.
+    - When ``cass_prob_end <= 0.0``, returns constant ``cass_prob`` (backward compat).
+    - When ``cass_prob_end > 0.0``, linearly ramps from ``cass_prob`` to
+      ``cass_prob_end`` across ``[cass_start_frac, 1.0]``.
+    """
+    sf = float(step_frac)
+    start_f = max(0.0, min(1.0, float(cass_start_frac)))
+    if sf < start_f:
+        return 0.0
+    p0 = max(0.0, float(cass_prob))
+    p1 = float(cass_prob_end)
+    if p1 <= 0.0:
+        return p0
+    denom = max(1e-6, 1.0 - start_f)
+    t = max(0.0, min(1.0, (sf - start_f) / denom))
+    return float(p0 + t * (p1 - p0))
+
+
+def compute_cross_style_logit_kl(
+    logits_a: torch.Tensor,
+    logits_b: torch.Tensor,
+    mask: Optional[torch.Tensor] = None,
+    *,
+    temp: float = 1.0,
+    stop_grad: bool = True,
+) -> torch.Tensor:
+    """Symmetric temperature-scaled KL divergence between paired-style view logits (EXP-V3-08).
+
+    Computed in FP32 for BF16 autocast numerical stability and masked over valid
+    non-pad music tokens. Returns exact ``0.0`` on identical logits or empty mask.
+    """
+    t_val = max(1e-4, float(temp))
+    la = logits_a.float() / t_val
+    lb = logits_b.float() / t_val
+    log_pa = F.log_softmax(la, dim=-1)
+    log_pb = F.log_softmax(lb, dim=-1)
+    pa = log_pa.exp()
+    pb = log_pb.exp()
+
+    if stop_grad:
+        kl_ab = (pb.detach() * (log_pb.detach() - log_pa)).sum(dim=-1)
+        kl_ba = (pa.detach() * (log_pa.detach() - log_pb)).sum(dim=-1)
+    else:
+        kl_ab = (pb * (log_pb - log_pa)).sum(dim=-1)
+        kl_ba = (pa * (log_pa - log_pb)).sum(dim=-1)
+    sym_kl = 0.5 * (kl_ab + kl_ba) * (t_val * t_val)
+    sym_kl = sym_kl.clamp_min(0.0)
+
+    if mask is not None:
+        m = mask.to(dtype=sym_kl.dtype, device=sym_kl.device)
+        denom = m.sum()
+        if float(denom.detach().item()) <= 0.0:
+            return sym_kl.sum() * 0.0
+        return (sym_kl * m).sum() / denom
+    return sym_kl.mean()
+
+
 def forward_and_loss_v2(
     model: UniOMRv2Net,
     images: torch.Tensor,
@@ -2812,6 +2877,9 @@ def forward_and_loss_v2(
     teacher_max_dim: int = 0,
     cass_prob: float = 0.0,
     cass_batch_prob: float = 1.0,
+    cross_style_kl_weight: float = 0.0,
+    cross_style_kl_temp: float = 1.0,
+    paired_images: Optional[torch.Tensor] = None,
     kind: str = "fullpage",
     mtp_loss_weight: float = 0.30,
     saliency_loss_weight: float = 0.10,
@@ -3471,6 +3539,26 @@ def forward_and_loss_v2(
                     del ref_logits
                     losses["loss"] = losses["loss"] + rkl_w * rkl_loss
         losses["pseudo_struct_rkl_loss"] = rkl_loss
+
+    # EXP-V3-08: Optional Cross-Style Logit KL Consistency (0 overhead when weight <= 0 or no paired_images).
+    if float(cross_style_kl_weight) > 0.0 and paired_images is not None:
+        with amp_ctx:
+            out_b = model(
+                paired_images,
+                tgt_in,
+                return_aux=False,
+                return_mtp=False,
+            )
+        kl_mask = (tgt_out != PAD_ID)
+        cs_kl = compute_cross_style_logit_kl(
+            out["logits"],
+            out_b["logits"],
+            mask=kl_mask,
+            temp=float(cross_style_kl_temp),
+            stop_grad=True,
+        )
+        losses["cross_style_kl_loss"] = cs_kl
+        losses["loss"] = losses["loss"] + float(cross_style_kl_weight) * cs_kl
 
     return losses, out
 
@@ -6214,7 +6302,12 @@ def run_train_v2(args: argparse.Namespace) -> Dict[str, Any]:
                         f"[UniOMRv2 prog-res] step {step}/{steps}: fullpage_max_dim {prev_dim} -> {target_fp_dim}",
                         flush=True,
                     )
-            cur_cass_prob = float(args.cass_prob) if step_frac >= cass_start_frac else 0.0
+            cur_cass_prob = compute_cass_prob(
+                step_frac,
+                float(args.cass_prob),
+                float(getattr(args, "cass_prob_end", 0.0)),
+                cass_start_frac,
+            )
 
             if qat_ctrl is not None and (not qat_ctrl.enabled) and step >= qat_start_step:
                 qat_ctrl.enable()
@@ -7186,7 +7279,25 @@ def build_arg_parser() -> argparse.ArgumentParser:
         default=1.0,
         help="Per-token CE loss weight for expressive tokens (dyn-*, hairpin-*, slur-*, tie-*, art-*, fermata, stacc, accent, tenuto, ottava-*); 1.0 = unweighted",
     )
-    p.add_argument("--cass-prob", type=float, default=0.0)
+    p.add_argument("--cass-prob", "--cass-prob-start", dest="cass_prob", type=float, default=0.0)
+    p.add_argument(
+        "--cass-prob-end",
+        type=float,
+        default=0.0,
+        help="EXP-V3-08: linear ramp end value for cass_prob over [cass_start_frac, 1.0] (default: 0.0 = constant --cass-prob)",
+    )
+    p.add_argument(
+        "--cross-style-kl-weight",
+        type=float,
+        default=0.0,
+        help="EXP-V3-08: symmetric cross-style logit KL consistency weight when paired views are present (default: 0.0 = off)",
+    )
+    p.add_argument(
+        "--cross-style-kl-temp",
+        type=float,
+        default=1.0,
+        help="EXP-V3-08: softmax temperature for cross-style logit KL consistency (default: 1.0)",
+    )
     p.add_argument(
         "--cass-batch-prob",
         type=float,
