@@ -184,3 +184,38 @@ def test_audit_rows_v5_10d_and_emit_deficits(tmp_path: Path):
     assert rep["hygiene"]["harm_leaked_into_dir_pages"] == 0
     assert rep["hygiene"]["nh_slash_pitched_leak_pages"] == 0
     assert "p0_t2_zero_cells" in rep["deficit_plan"]
+
+
+def test_rw15_nh_slash_unpitched_exempt_and_sanitizer_and_nav_volta():
+    import sanitize_nh_slash_manifest as san
+
+    # Canonical unpitched B 4 nh-slash MUST be exempt from nh_slash_pitched_leak
+    canon = "<schema:full> clef-G-2 time-4-4 unpitched quarter B 4 nh-slash unpitched quarter dot B 4 nh-slash bar"
+    assert V5.has_pitched_nh_slash_leak(canon) is False
+    out_canon, n_rw0 = san.sanitize_nh_slash_bekern(canon)
+    assert out_canon == canon and n_rw0 == 0
+
+    # Pure pitched nh-slash (without unpitched) MUST be flagged & sanitized to canonical unpitched B 4 nh-slash
+    leaked = "<schema:full> clef-G-2 time-4-4 quarter G 4 nh-slash eighth dot F 4 a1 nh-slash bar"
+    assert V5.has_pitched_nh_slash_leak(leaked) is True
+    fixed, n_rw = san.sanitize_nh_slash_bekern(leaked)
+    assert n_rw == 2
+    assert V5.has_pitched_nh_slash_leak(fixed) is False
+    assert "unpitched quarter B 4 nh-slash" in fixed
+    assert "unpitched eighth dot B 4 nh-slash" in fixed
+
+    # Layer-0 Segno/Coda/D.S./D.C./Fine matched by _RE_NAV_VOLTA
+    for tok in ("<nav> Segno </text_span>", "<nav> D.S. al Coda </text_span>", "D.C. al Fine"):
+        feats = V5.extract_v5_notation_features(
+            f"<schema:full> clef-G-2 {tok} whole C 4 bar",
+            max_staves=1,
+            has_pedaling=False,
+            has_cue=False,
+            dual_std_tab=False,
+            has_hopo=False,
+            has_bend=False,
+            tab_empty_fret=False,
+            is_cutaway=False,
+            has_multirest_ge2=False,
+        )
+        assert feats["has_nav_volta"] is True, f"failed to match {tok!r}"

@@ -226,7 +226,7 @@ _RE_CLEF_P2 = re.compile(r"\bclef-p-2\b")
 _RE_NH_X = re.compile(r"\b(?:nh-x|nh-circle-x|circle-x)\b")
 _RE_NH_SLASH = re.compile(r"\bnh-slash\b")
 _RE_NH_SLASH_PITCHED = re.compile(
-    r"\bnh-slash\s+(?:[A-G]\s+-?\d|dot\s+[A-G]\s+-?\d)|\b[A-G]\s+-?\d\s+(?:a-?\d\s+)?nh-slash\b"
+    r"(?<!\bunpitched\s)(?:\bnh-slash\s+(?:[A-G]\s+-?\d|dot\s+[A-G]\s+-?\d)|\b[A-G]\s+-?\d\s+(?:a-?\d\s+)?nh-slash\b)"
 )
 _RE_MREP = re.compile(r"\bmrep-[124]\b")
 _RE_VOICE2 = re.compile(r"\bvoice-[2-9]\b")
@@ -235,7 +235,8 @@ _RE_GRACE_CLUSTER = re.compile(r"\bgrace\b(?:\s+\S+){1,6}\s+\bgrace\b")
 _RE_ORNAMENTS = re.compile(r"\b(?:mordent-up|mordent-lo|art-mordent|turn|art-turn)\b")
 _RE_NAV_VOLTA = re.compile(
     r"\b(?:volta-[12]|nav-segno|nav-coda|nav-ds|nav-dc|nav-fine)\b|"
-    r"<dir>[^<]{0,60}\b(?:D\.S\.|D\.C\.|Segno|Coda|Fine|To Coda)\b"
+    r"<(?:dir|nav)>[^<]{0,60}\b(?:D\.S\.|D\.C\.|Segno|Coda|Fine|To Coda)\b|"
+    r"\b(?:D\.S\.|D\.C\.|Segno|Coda|Fine)\b"
 )
 _RE_MELISMA = re.compile(r"<sys_lyr[^>]*>[^<]*(?:___|‿)")
 _RE_LYR_V3PLUS = re.compile(r"<sys_lyr:[3-9]>")
@@ -256,6 +257,53 @@ _RE_PIANO_PART = re.compile(r"<part_name>[^<]*\b(?:piano|klavier|pno|pf)\b", re.
 
 _JAZZ_FONT_TOKENS = ("jazz", "petaluma", "broadway", "copyist", "realbook", "inkpen", "swing")
 _VINTAGE_FONT_TOKENS = ("baroque", "sebastian", "gould", "engraver", "beethoven", "haydn", "gonville", "edwin")
+
+
+_NOTE_DUR_SET = frozenset({"breve", "whole", "half", "quarter", "eighth", "16th", "32nd", "64th", "128th"})
+_PITCH_STEP_SET = frozenset({"A", "B", "C", "D", "E", "F", "G"})
+
+
+def has_pitched_nh_slash_leak(joined_bk: str) -> bool:
+    """Return True iff `joined_bk` contains a pitched `nh-slash` WITHOUT `unpitched`.
+
+    Canonical `unpitched <dur> [dot] B 4 nh-slash` (per RW-15/RW-20) is EXEMPT;
+    bare `<dur> [dot] <step> <oct> nh-slash` (no `unpitched`) is flagged as a P0 leak.
+    """
+    if "nh-slash" not in joined_bk:
+        return False
+    toks = joined_bk.split()
+    n = len(toks)
+    for i, tok in enumerate(toks):
+        if tok != "nh-slash":
+            continue
+        # Look back up to 8 tokens within the same note for `unpitched` vs pitched step
+        start = max(0, i - 8)
+        saw_unpitched = False
+        saw_pitch_before = False
+        for j in range(i - 1, start - 1, -1):
+            t = toks[j]
+            if t == "unpitched":
+                saw_unpitched = True
+                break
+            if t in ("bar", "<staff>", "<sys>", "bar-double", "bar-light-heavy", "bar-repeat-right", "bar-repeat-left"):
+                break
+            if t in _PITCH_STEP_SET and (j + 1 < i) and (toks[j + 1].lstrip("-").isdigit()):
+                saw_pitch_before = True
+            if t in _NOTE_DUR_SET:
+                # Check if `unpitched` sits immediately before duration (e.g. `unpitched quarter B 4 nh-slash`)
+                if j > 0 and toks[j - 1] == "unpitched":
+                    saw_unpitched = True
+                break
+        if saw_unpitched:
+            continue
+        if saw_pitch_before:
+            return True
+        # Also check post-nh-slash pitch (`nh-slash [dot] A-G <oct>`) without preceding `unpitched`
+        if i + 2 < n and toks[i + 1] in _PITCH_STEP_SET and toks[i + 2].lstrip("-").isdigit():
+            return True
+        if i + 3 < n and toks[i + 1] == "dot" and toks[i + 2] in _PITCH_STEP_SET and toks[i + 3].lstrip("-").isdigit():
+            return True
+    return False
 
 
 def extract_v5_notation_features(
@@ -283,14 +331,22 @@ def extract_v5_notation_features(
     drumkit_2voice = has_clef_p2 and has_nh_x and has_voice2
 
     has_nh_slash = "nh-slash" in joined_bk
-    nh_slash_pitched_leak = has_nh_slash and bool(_RE_NH_SLASH_PITCHED.search(joined_bk))
+    nh_slash_pitched_leak = has_nh_slash and has_pitched_nh_slash_leak(joined_bk)
     has_mrep = ("mrep-" in joined_bk) and bool(_RE_MREP.search(joined_bk))
 
     has_arp = ("arp-" in joined_bk) or ("art-arpeggiate" in joined_bk)
     has_grace_cluster = ("grace" in joined_bk) and bool(_RE_GRACE_CLUSTER.search(joined_bk))
     has_ornaments = (("mordent" in joined_bk) or ("turn" in joined_bk)) and bool(_RE_ORNAMENTS.search(joined_bk))
     has_nav_volta = (
-        ("volta-" in joined_bk) or ("nav-" in joined_bk) or ("<dir>" in joined_bk)
+        ("volta-" in joined_bk)
+        or ("nav-" in joined_bk)
+        or ("<dir>" in joined_bk)
+        or ("<nav>" in joined_bk)
+        or ("Segno" in joined_bk)
+        or ("Coda" in joined_bk)
+        or ("D.S." in joined_bk)
+        or ("D.C." in joined_bk)
+        or ("Fine" in joined_bk)
     ) and bool(_RE_NAV_VOLTA.search(joined_bk))
     has_sys_lyr = "<sys_lyr" in joined_bk
     has_melisma = has_sys_lyr and (("___" in joined_bk) or ("‿" in joined_bk)) and bool(_RE_MELISMA.search(joined_bk))

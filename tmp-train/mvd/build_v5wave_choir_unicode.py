@@ -473,6 +473,35 @@ def _is_choral_or_vocal(row: Dict[str, Any], joined_bk: str, lyr_info: Dict[str,
     return bool(RE_CHORAL_VOCAL_HINT.search(meta_blob) or RE_CHORAL_VOCAL_HINT.search(joined_bk))
 
 
+_BEKERN_FILE_CACHE: Dict[str, str] = {}
+
+
+def _resolve_bekern_contents(raw_bekerns: Sequence[str]) -> Tuple[List[str], bool]:
+    """Resolve `bekerns` entries that may be either inline token strings OR on-disk `.bekern`/`.txt` paths."""
+    contents: List[str] = []
+    any_path = False
+    for item in raw_bekerns:
+        s = item.strip()
+        if (
+            "\n" not in s
+            and len(s) < 512
+            and (s.lower().endswith(".bekern") or s.lower().endswith(".txt"))
+            and ("<schema:" not in s and "clef-" not in s)
+        ):
+            cached = _BEKERN_FILE_CACHE.get(s)
+            if cached is None:
+                p = pathlib.Path(s)
+                cached = p.read_text(encoding="utf-8", errors="replace") if p.is_file() else ""
+                if len(_BEKERN_FILE_CACHE) > 200_000:
+                    _BEKERN_FILE_CACHE.clear()
+                _BEKERN_FILE_CACHE[s] = cached
+            contents.append(unicodedata.normalize("NFC", cached))
+            any_path = True
+        else:
+            contents.append(unicodedata.normalize("NFC", item))
+    return contents, any_path
+
+
 def filter_and_normalize_row(
     row: Dict[str, Any],
     *,
@@ -505,8 +534,10 @@ def filter_and_normalize_row(
     if not isinstance(raw_bekerns, list) or not raw_bekerns or not all(isinstance(x, str) for x in raw_bekerns):
         return None, "missing_or_empty_bekerns"
 
-    # 5. NFC normalize all bekern strings & check for corrupt Unicode (U+FFFD / U+26A0)
-    bekerns = [unicodedata.normalize("NFC", bk) for bk in raw_bekerns]
+    # 5. Resolve on-disk .bekern paths if needed, NFC normalize & check corrupt Unicode (U+FFFD / U+26A0)
+    bekerns, were_paths = _resolve_bekern_contents(raw_bekerns)
+    if not any(bk.strip() for bk in bekerns):
+        return None, "missing_or_empty_bekerns"
     joined_bk = "\n".join(bekerns)
 
     lyr_info = analyze_bekern_lyrics(bekerns)
@@ -567,7 +598,7 @@ def filter_and_normalize_row(
 
     out_row: Dict[str, Any] = {
         "image": image.strip(),
-        "bekerns": bekerns,
+        "bekerns": list(raw_bekerns) if were_paths else bekerns,
         "layer_mask": 15,
         "domain": domain,
         "license": canon_lic,
