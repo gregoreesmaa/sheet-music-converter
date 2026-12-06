@@ -75,8 +75,16 @@ class JointSftRlvrConfig:
     rlvr_expr_preserve_weight: float = 0.25
     rlvr_extra_struct_weight: float = 0.15
     use_dapo: bool = True
+    rlvr_ppo_epochs: int = 2
+    rlvr_clip_low: float = 0.20
+    rlvr_clip_high: float = 0.28
     use_dense_prm: bool = True
+    rlvr_dense_prm_alpha: float = 0.35
     use_mvsc: bool = True
+    rlvr_mvsc_compile_gate: bool = True
+    mvsc_zoomed_anchor: bool = False
+    mvsc_zoom_scale: float = 2.0
+    mvsc_anchor_weight: float = 2.5
 
     # Checkpointing & logging
     milestones: Tuple[int, ...] = (2000, 4000, 6000)
@@ -179,10 +187,20 @@ def build_rlvr_next_grpo_cfg(cfg: JointSftRlvrConfig) -> tgr.GRPOTrainerConfig:
         "group_size": cfg.rlvr_group_size,
         "max_len": cfg.rlvr_max_gen_len,
         "kl_beta": cfg.rlvr_kl_beta,
-        "dense_prm": cfg.use_dense_prm,
-        "expr_preserve_weight": cfg.rlvr_expr_preserve_weight,
-        "use_dapo": cfg.use_dapo,
-        "use_mvsc": cfg.use_mvsc,
+        "enable_v23_struct_rewards": True,
+        "ppo_epochs": cfg.rlvr_ppo_epochs if cfg.use_dapo else 1,
+        "clip_low": cfg.rlvr_clip_low if cfg.use_dapo else 0.0,
+        "clip_high": cfg.rlvr_clip_high if cfg.use_dapo else 0.0,
+        "loss_norm": "token" if cfg.use_dapo else "auto",
+        "kl_token_mean": bool(cfg.use_dapo),
+        "dense_prm": bool(cfg.use_dense_prm),
+        "dense_prm_alpha": float(cfg.rlvr_dense_prm_alpha),
+        "unlabeled_multiview": bool(cfg.use_mvsc),
+        "unlabeled_compile_gate": bool(cfg.use_mvsc and cfg.rlvr_mvsc_compile_gate),
+        "mvsc_zoomed_anchor": bool(cfg.mvsc_zoomed_anchor),
+        "mvsc_zoom_scale": float(cfg.mvsc_zoom_scale),
+        "mvsc_anchor_weight": float(cfg.mvsc_anchor_weight),
+        "expr_preserve_weight": float(cfg.rlvr_expr_preserve_weight),
     }
     kwargs = {k: v for k, v in candidate_map.items() if k in valid_fields}
     return tgr.GRPOTrainerConfig(**kwargs)
@@ -350,13 +368,26 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     ap.add_argument("--rlvr-nc-frac", type=float, default=0.10)
     ap.add_argument("--rlvr-unlabeled-frac", type=float, default=0.50)
     ap.add_argument("--rlvr-ref-sync-every", type=int, default=500)
-    ap.add_argument("--rlvr-expr-preserve-weight", type=float, default=0.25)
+    ap.add_argument("--rlvr-expr-preserve-weight", "--expr-preserve-weight", dest="rlvr_expr_preserve_weight", type=float, default=0.25)
     ap.add_argument("--rlvr-extra-struct-weight", type=float, default=0.15)
+    ap.add_argument("--struct-token-loss-weight", type=float, default=3.0)
+    ap.add_argument("--state-token-loss-weight", type=float, default=2.5)
+    ap.add_argument("--sys-y-loss-weight", type=float, default=0.25)
+    ap.add_argument("--ppo-epochs", type=int, default=2)
+    ap.add_argument("--clip-low", type=float, default=0.20)
+    ap.add_argument("--clip-high", type=float, default=0.28)
+    ap.add_argument("--dense-prm-alpha", type=float, default=0.35)
+    ap.add_argument("--mvsc-zoomed-anchor", "--mvsc-zoom-anchor", dest="mvsc_zoomed_anchor", action="store_true")
+    ap.add_argument("--mvsc-zoom-scale", type=float, default=2.0)
+    ap.add_argument("--mvsc-anchor-weight", type=float, default=2.5)
     ap.add_argument("--dry-run", action="store_true", help="Validate Joint SFT+RLVR config & RLVR-Next wiring only")
     args = ap.parse_args(argv)
 
     cfg = JointSftRlvrConfig(
         max_steps=args.max_steps,
+        struct_token_loss_weight=args.struct_token_loss_weight,
+        state_token_loss_weight=args.state_token_loss_weight,
+        sys_y_loss_weight=args.sys_y_loss_weight,
         rlvr_every=args.rlvr_every,
         rlvr_warmup_steps=args.rlvr_warmup_steps,
         rlvr_loss_scale=args.rlvr_loss_scale,
@@ -365,6 +396,13 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         rlvr_ref_sync_every=args.rlvr_ref_sync_every,
         rlvr_expr_preserve_weight=args.rlvr_expr_preserve_weight,
         rlvr_extra_struct_weight=args.rlvr_extra_struct_weight,
+        rlvr_ppo_epochs=args.ppo_epochs,
+        rlvr_clip_low=args.clip_low,
+        rlvr_clip_high=args.clip_high,
+        rlvr_dense_prm_alpha=args.dense_prm_alpha,
+        mvsc_zoomed_anchor=bool(args.mvsc_zoomed_anchor),
+        mvsc_zoom_scale=args.mvsc_zoom_scale,
+        mvsc_anchor_weight=args.mvsc_anchor_weight,
     )
     cfg.validate()
     grpo_cfg = build_rlvr_next_grpo_cfg(cfg)
@@ -379,10 +417,18 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         "grpo_cfg_summary": {
             "group_size": grpo_cfg.group_size,
             "kl_beta": grpo_cfg.kl_beta,
-            "use_dapo": getattr(grpo_cfg, "use_dapo", None),
-            "use_dense_prm": getattr(grpo_cfg, "use_dense_prm", None),
-            "use_mvsc": getattr(grpo_cfg, "use_mvsc", None),
-            "expr_preserve_weight": getattr(grpo_cfg, "expr_preserve_weight", None),
+            "ppo_epochs": grpo_cfg.ppo_epochs,
+            "clip_low": grpo_cfg.clip_low,
+            "clip_high": grpo_cfg.clip_high,
+            "loss_norm": grpo_cfg.loss_norm,
+            "dense_prm": grpo_cfg.dense_prm,
+            "dense_prm_alpha": grpo_cfg.dense_prm_alpha,
+            "unlabeled_multiview": grpo_cfg.unlabeled_multiview,
+            "unlabeled_compile_gate": grpo_cfg.unlabeled_compile_gate,
+            "mvsc_zoomed_anchor": grpo_cfg.mvsc_zoomed_anchor,
+            "mvsc_zoom_scale": grpo_cfg.mvsc_zoom_scale,
+            "mvsc_anchor_weight": grpo_cfg.mvsc_anchor_weight,
+            "expr_preserve_weight": grpo_cfg.expr_preserve_weight,
         },
     }
     print(json.dumps(summary, indent=2))

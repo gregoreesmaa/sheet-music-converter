@@ -140,5 +140,42 @@ def test_joint_sft_rlvr_cpu_smoke_2_sft_1_rlvr_step(tmp_path: Path):
 
 
 def test_joint_cli_dry_run():
-    rc = jsr.main(["--dry-run", "--max-steps", "6000", "--rlvr-every", "10"])
+    rc = jsr.main([
+        "--dry-run",
+        "--max-steps", "6000",
+        "--rlvr-every", "10",
+        "--ppo-epochs", "2",
+        "--clip-low", "0.20",
+        "--clip-high", "0.28",
+        "--mvsc-zoomed-anchor",
+        "--mvsc-zoom-scale", "2.0",
+        "--mvsc-anchor-weight", "2.5",
+        "--expr-preserve-weight", "0.25",
+    ])
     assert rc == 0
+
+
+def test_rlvr_next_and_zoomed_anchor_wiring():
+    """Verify build_rlvr_next_grpo_cfg populates exact GRPOTrainerConfig fields with zero silent drops."""
+    cfg = jsr.JointSftRlvrConfig(
+        mvsc_zoomed_anchor=True,
+        mvsc_zoom_scale=2.25,
+        mvsc_anchor_weight=3.0,
+    )
+    grpo_cfg = jsr.build_rlvr_next_grpo_cfg(cfg)
+    assert grpo_cfg.ppo_epochs == 2
+    assert grpo_cfg.clip_low == pytest.approx(0.20)
+    assert grpo_cfg.clip_high == pytest.approx(0.28)
+    assert grpo_cfg.loss_norm == "token"
+    assert grpo_cfg.enable_v23_struct_rewards is True
+    assert grpo_cfg.dense_prm is True
+    assert grpo_cfg.dense_prm_alpha == pytest.approx(0.35)
+    assert grpo_cfg.unlabeled_multiview is True
+    assert grpo_cfg.unlabeled_compile_gate is True
+    assert grpo_cfg.mvsc_zoomed_anchor is True
+    assert grpo_cfg.mvsc_zoom_scale == pytest.approx(2.25)
+    assert grpo_cfg.mvsc_anchor_weight == pytest.approx(3.0)
+    assert grpo_cfg.expr_preserve_weight == pytest.approx(0.25)
+    assert cfg.state_token_loss_weight == pytest.approx(2.5)
+    assert cfg.sys_y_loss_weight == pytest.approx(0.25)
+    assert cfg.struct_token_loss_weight == pytest.approx(3.0)
