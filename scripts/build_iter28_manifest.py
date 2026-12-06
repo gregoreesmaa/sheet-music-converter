@@ -1,0 +1,465 @@
+#!/usr/bin/env python3
+"""Build the iter28 unified full-page training manifest (VARIANCE.md v5 compliant).
+
+Merges iter27 base + all verified commercial-clean GOLD, engraved, and synth_hw waves:
+  - Base: D:\\tmp\\uni_fullpage_iter27.jsonl
+  - Real-HW GOLD: NIFC Wave 1+2 (65/35), NIFC Anon 19c, IMSLP/SBB/BSB GOLD-1, ONB GOLD-1
+  - Optional (--include-if-exists): NIFC Wave 3, NIFC Engraved Wave 1 & 2, Mutopia Wave 1,
+    EXP-D21, EXP-D22b, Wave 15b (landscape pure-HW, layer_mask=14 enforced)
+
+Enforces:
+  1. Strict deduplication by normalized image path & source_id / sha256
+  2. Zero EvalBlocklist / suite31_hw / NorthStar v0.3 / Vault-60 leaks
+  3. Zero quarantine / commercial-license violations (excl. Gallica/BnF/NC/DCML/openewld/muscima)
+  4. Zero pure-pitched nh-slash leaks & zero validate_bekern_full_gt_rows errors
+  5. VARIANCE.md v5 era / photo-parity / synth-HW cap audit + optional audit_hw_variance.py gate
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import random
+import shutil
+import subprocess
+import sys
+from collections import Counter
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Sequence, Tuple
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+MVD_DIR = REPO_ROOT / "tmp-train" / "mvd"
+if str(MVD_DIR) not in sys.path:
+    sys.path.insert(0, str(MVD_DIR))
+
+import audit_hw_variance as awv  # noqa: E402
+import build_iter27_manifest as b27  # noqa: E402
+import train_uni_v2 as tuv  # noqa: E402
+
+DEFAULT_BASE = Path(r"D:\tmp\uni_fullpage_iter27.jsonl")
+DEFAULT_OUT = Path(r"D:\tmp\uni_fullpage_iter28.jsonl")
+PHOTO_DEGRADE_BIN = REPO_ROOT / "data-gen" / "photo-degrade" / "target" / "release" / "photo-degrade.exe"
+
+# (tag, default_path, forced_domain, forced_layer_mask, is_synth_capped)
+DEFAULT_WAVES: List[Tuple[str, Path, Optional[str], Optional[int], bool]] = [
+    ("nifc_wave1_2", Path(r"D:\tmp\nifc_wave2\nifc_wave1_2_combined_65_35.jsonl"), "real_hw_gold", None, False),
+    ("nifc_anon_19c", Path(r"D:\tmp\nifc_anon_19c\nifc_anon_19c_gold.jsonl"), "real_hw_gold", None, False),
+    ("imslp_sbb_gold1", Path(r"D:\tmp\imslp_sbb_wien_gold1\gold_pages.jsonl"), "real_hw_gold", None, False),
+    ("onb_gold1", Path(r"D:\tmp\onb_gold1\onb_wave1_gold.jsonl"), "real_hw_gold", None, False),
+    ("nifc_wave3", Path(r"D:\tmp\nifc_wave3\nifc_wave3_gold.jsonl"), "real_hw_gold", None, False),
+    ("nifc_engraved_w1", Path(r"D:\tmp\nifc_engraved_wave1\nifc_engraved_wave1_65_35.jsonl"), "pre_engraved", None, False),
+    ("nifc_engraved_w2", Path(r"D:\tmp\nifc_engraved_wave2\nifc_engraved_wave2_65_35.jsonl"), "pre_engraved", None, False),
+    ("mutopia_w1", Path(r"D:\tmp\mutopia_wave1\mutopia_wave1_engraved.jsonl"), "printed", None, False),
+    ("wave15b", Path(r"D:\tmp\real-hw-pseudolabels-v4-wave15b\manifest_wave15b_pruned.jsonl"), "real_hw_pseudo", 14, False),
+    ("exp_d21", Path(r"D:\tmp\exp_d21_unpacked\manifest_exp_d21_local.jsonl"), "hw_sim", None, True),
+    ("exp_d22b", Path(r"D:\tmp\exp_d22b_unpacked\manifest_exp_d22b_local.jsonl"), "hw_sim", None, True),
+]
+
+QUARANTINE_SUBSTRINGS = (
+    "gallica",
+    "bnf.fr",
+    "cc-by-nc",
+    "by-nc",
+    "non-commercial",
+    "openewld",
+    "cvc-muscima",
+    "muscima",
+    "dcml_",
+    "dcml-",
+    "debussy-omr",
+    "real-hw-train-debussy",
+)
+
+
+def _has_quarantine_leak(row: Dict[str, Any]) -> Optional[str]:
+    blob = " ".join(
+        str(row.get(k, "") or "")
+        for k in ("image", "source", "source_id", "source_url", "scan_url", "license", "digital_license", "group")
+    ).lower()
+    xml_ref = row.get("xml_ref")
+    if isinstance(xml_ref, dict):
+        blob += " " + " ".join(str(v or "") for v in xml_ref.values()).lower()
+    for tok in QUARANTINE_SUBSTRINGS:
+        if tok in blob:
+            return f"quarantine:{tok}"
+    return None
+
+
+def _norm_era(val: Any) -> str:
+    return b27._normalize_era(val)
+
+
+def _apply_photo_parity_to_clean_rows(
+    rows: List[Dict[str, Any]],
+    *,
+    out_photo_dir: Path,
+    target_photo_frac: float = 0.65,
+    seed: int = 2828,
+) -> int:
+    """Run photo-degrade.exe --cpu --profile-mix variance_v4 --variance-v3 on 65% of clean-only GOLD rows."""
+    if not rows or not PHOTO_DEGRADE_BIN.is_file():
+        return 0
+    clean_idxs = [i for i, r in enumerate(rows) if str(r.get("capture", "clean")).lower() == "clean"]
+    if len(clean_idxs) != len(rows) or len(clean_idxs) < 3:
+        return 0  # Already mixed or too tiny
+    rng = random.Random(seed)
+    rng.shuffle(clean_idxs)
+    n_photo = round(len(clean_idxs) * target_photo_frac)
+    photo_set = set(clean_idxs[:n_photo])
+
+    stage_in = out_photo_dir / "_stage_in"
+    stage_out = out_photo_dir / "_stage_out"
+    shutil.rmtree(stage_in, ignore_errors=True)
+    shutil.rmtree(stage_out, ignore_errors=True)
+    stage_in.mkdir(parents=True, exist_ok=True)
+    stage_out.mkdir(parents=True, exist_ok=True)
+    out_photo_dir.mkdir(parents=True, exist_ok=True)
+
+    for i in sorted(photo_set):
+        src = Path(rows[i]["image"])
+        if src.is_file():
+            shutil.copy2(src, stage_in / f"r{i:06d}_{src.name}")
+
+    proc = subprocess.run(
+        [
+            str(PHOTO_DEGRADE_BIN),
+            "--cpu",
+            "--input", str(stage_in),
+            "--out-dir", str(stage_out),
+            "--format", "jpeg",
+            "--profile-mix", "variance_v4",
+            "--variance-v3",
+            "--suffix", "_photo",
+            "--seed", str(seed),
+        ],
+        capture_output=True,
+        text=True,
+    )
+    if proc.returncode != 0:
+        shutil.rmtree(stage_in, ignore_errors=True)
+        shutil.rmtree(stage_out, ignore_errors=True)
+        raise RuntimeError(f"photo-degrade failed ({proc.returncode}): {proc.stderr[:300]}")
+
+    from PIL import Image
+    degraded = 0
+    for i in sorted(photo_set):
+        stem = f"r{i:06d}_{Path(rows[i]['image']).stem}"
+        cands = list(stage_out.glob(f"{stem}*.jpg")) + list(stage_out.glob(f"{stem}*.jpeg"))
+        if not cands:
+            continue
+        dst = out_photo_dir / f"{stem}_photo.jpg"
+        shutil.move(str(cands[0]), str(dst))
+        with Image.open(dst) as im:
+            w, h = im.size
+        rows[i]["image"] = str(dst)
+        rows[i]["capture"] = "photo"
+        rows[i]["capture_mode"] = "photo_variance_v4"
+        rows[i]["width"] = w
+        rows[i]["height"] = h
+        rows[i]["orientation"] = "landscape" if w > h else "portrait"
+        degraded += 1
+
+    shutil.rmtree(stage_in, ignore_errors=True)
+    shutil.rmtree(stage_out, ignore_errors=True)
+    return degraded
+
+
+def build_iter28_manifest(
+    *,
+    base_manifest: Optional[Path] = DEFAULT_BASE,
+    wave_specs: Sequence[Tuple[str, Path, Optional[str], Optional[int], bool]] = DEFAULT_WAVES,
+    include_if_exists: bool = True,
+    max_synth_20c_cap_pct: float = 64.5,
+    seed: int = 20261207,
+    validate_gt: bool = True,
+    check_files_exist: bool = True,
+    photo_degrade_clean_gold_dir: Optional[Path] = None,
+    vault60_blocklist_path: Optional[Path] = None,
+) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
+    """Merge iter27 base + all verified commercial-clean waves with strict VARIANCE.md v5 gates."""
+    vault_bl = (
+        awv.load_vault60_blocklist(vault60_blocklist_path)
+        if vault60_blocklist_path is not None
+        else awv.load_vault60_blocklist()
+    )
+
+    seen_images: set[str] = set()
+    seen_source_ids: set[str] = set()
+    seen_sha256: set[str] = set()
+    kept: List[Dict[str, Any]] = []
+
+    stats: Dict[str, Any] = {
+        "sources": {},
+        "missing_optional_waves": [],
+        "dedup_image": 0,
+        "dedup_source_id": 0,
+        "dedup_sha256": 0,
+        "missing_file": 0,
+        "quarantine_blocked": 0,
+        "license_blocked": 0,
+        "eval_blocklist_blocked": 0,
+        "vault60_blocked": 0,
+        "nh_slash_pitched_blocked": 0,
+        "empty_bekern_blocked": 0,
+        "synth_20c_cap_trimmed": 0,
+        "real_hw_19c_pseudo_trimmed": 0,
+        "gt_validation_dropped": 0,
+        "gt_validation_offending": 0,
+        "clean_gold_photo_degraded": 0,
+    }
+
+    def _ingest_wave(
+        tag: str,
+        raw_rows: List[Dict[str, Any]],
+        forced_domain: Optional[str],
+        forced_lm: Optional[int],
+        is_base: bool = False,
+    ) -> int:
+        added = 0
+        for r in raw_rows:
+            rec = dict(r)
+            if forced_domain is not None:
+                rec["domain"] = forced_domain
+            if forced_lm is not None:
+                rec["layer_mask"] = int(forced_lm)
+            rec["era"] = _norm_era(rec.get("era") or rec.get("era_bucket"))
+
+            img_str = str(rec.get("image") or "").strip()
+            if not img_str:
+                stats["missing_file"] += 1
+                continue
+            img_key = b27._norm_path(img_str)
+            if img_key in seen_images:
+                stats["dedup_image"] += 1
+                continue
+
+            src_id = str(rec.get("source_id") or "").strip()
+            if not is_base and src_id and src_id in seen_source_ids:
+                stats["dedup_source_id"] += 1
+                continue
+
+            sha = str(rec.get("sha256") or "").strip().lower()
+            if sha and sha in seen_sha256:
+                stats["dedup_sha256"] += 1
+                continue
+
+            beks = b27._extract_bekern_list(rec)
+            dom = str(rec.get("domain") or "unknown")
+            if dom != "neg_control" and not beks:
+                stats["empty_bekern_blocked"] += 1
+                continue
+
+            if check_files_exist:
+                if not Path(img_str).is_file() or any(not Path(b).is_file() for b in beks):
+                    stats["missing_file"] += 1
+                    continue
+
+            # Quarantine & license compliance
+            q_hit = _has_quarantine_leak(rec)
+            if q_hit is not None:
+                stats["quarantine_blocked"] += 1
+                continue
+            lic_ok, _lic_reason = awv.check_license_compliance(rec)
+            if not lic_ok:
+                stats["license_blocked"] += 1
+                continue
+
+            # EvalBlocklist & Vault-60
+            if b27._check_eval_blocklist(rec) is not None or awv.check_eval_blocklist(rec) is not None:
+                stats["eval_blocklist_blocked"] += 1
+                continue
+            if awv.check_vault60_blocklist(rec, vault_bl) is not None:
+                stats["vault60_blocked"] += 1
+                continue
+
+            # Zero pure-pitched nh-slash leaks (skip re-scanning already-verified iter27 base for speed)
+            if not is_base and dom != "neg_control" and b27._has_nh_slash_pitched_leak(beks):
+                stats["nh_slash_pitched_blocked"] += 1
+                continue
+
+            # Per-row strict bekern-full GT validation on new waves (drop offending rows cleanly)
+            if not is_base and validate_gt and dom != "neg_control":
+                try:
+                    tuv.validate_bekern_full_gt_rows([(img_str, beks, dom)])
+                except Exception:
+                    stats["gt_validation_dropped"] += 1
+                    continue
+
+            seen_images.add(img_key)
+            if src_id:
+                seen_source_ids.add(src_id)
+            if sha:
+                seen_sha256.add(sha)
+            kept.append(rec)
+            added += 1
+
+        stats["sources"][tag] = {"raw": len(raw_rows), "added": added}
+        return added
+
+    # 1. Base iter27 manifest
+    if base_manifest is not None:
+        if not Path(base_manifest).is_file():
+            raise FileNotFoundError(f"Base manifest not found: {base_manifest}")
+        base_rows = b27._load_jsonl(Path(base_manifest))
+        _ingest_wave("base_iter27", base_rows, None, None, is_base=True)
+
+    # 2. Additional waves (non-synth first, then synth_hw capped to VARIANCE.md <= 64.5% 20c_21c)
+    synth_waves: List[Tuple[str, Path, Optional[str], Optional[int]]] = []
+    for tag, path, fdom, flm, is_synth in wave_specs:
+        p = Path(path)
+        if not p.is_file():
+            if include_if_exists:
+                stats["missing_optional_waves"].append(f"{tag}:{p}")
+                continue
+            raise FileNotFoundError(f"Required wave manifest not found: {p}")
+        if is_synth:
+            synth_waves.append((tag, p, fdom, flm))
+            continue
+        raw = b27._load_jsonl(p)
+        if photo_degrade_clean_gold_dir is not None and fdom == "real_hw_gold":
+            n_deg = _apply_photo_parity_to_clean_rows(
+                raw,
+                out_photo_dir=photo_degrade_clean_gold_dir / tag,
+                seed=seed + len(tag),
+            )
+            stats["clean_gold_photo_degraded"] += n_deg
+        _ingest_wave(tag, raw, fdom, flm, is_base=False)
+
+    # 3. Optional synth_hw waves (EXP-D21 / EXP-D22b) capped so synth_hw 20c_21c stays <= max_synth_20c_cap_pct
+    if synth_waves:
+        rng = random.Random(seed)
+        cur_shw_20c = sum(1 for r in kept if r.get("domain") == "hw_sim" and _norm_era(r.get("era")) == "20c_21c")
+        cur_shw_non20c = sum(1 for r in kept if r.get("domain") == "hw_sim" and _norm_era(r.get("era")) != "20c_21c")
+        for tag, p, fdom, flm in synth_waves:
+            raw = b27._load_jsonl(p)
+            non20c_raw = [r for r in raw if _norm_era(r.get("era") or r.get("era_bucket")) != "20c_21c"]
+            c20_raw = [r for r in raw if _norm_era(r.get("era") or r.get("era_bucket")) == "20c_21c"]
+            # Always keep all non-20c first, then cap 20c_21c to stay <= max_synth_20c_cap_pct
+            total_non20c = cur_shw_non20c + len(non20c_raw)
+            cap_frac = max_synth_20c_cap_pct / 100.0
+            max_total_20c = int(total_non20c * (cap_frac / max(1e-6, 1.0 - cap_frac)))
+            room_20c = max(0, max_total_20c - cur_shw_20c)
+            if len(c20_raw) > room_20c:
+                rng.shuffle(c20_raw)
+                stats["synth_20c_cap_trimmed"] += len(c20_raw) - room_20c
+                c20_raw = c20_raw[:room_20c]
+            sel = non20c_raw + c20_raw
+            _ingest_wave(tag, sel, fdom, flm, is_base=False)
+            cur_shw_20c = sum(1 for r in kept if r.get("domain") == "hw_sim" and _norm_era(r.get("era")) == "20c_21c")
+            cur_shw_non20c = sum(1 for r in kept if r.get("domain") == "hw_sim" and _norm_era(r.get("era")) != "20c_21c")
+
+    # 3b. Enforce real_hw 20c_21c >= 35.5% floor (keep 100% of real_hw_gold & 100% of 20c_21c;
+    #     trim only excess 19c real_hw_pseudo rows if needed so VARIANCE.md v5 real_hw_era_gates_pass=True)
+    rhw_all = [r for r in kept if r.get("domain") in ("real_hw_gold", "real_hw_pseudo")]
+    rhw_20c = sum(1 for r in rhw_all if _norm_era(r.get("era")) == "20c_21c")
+    if rhw_all and (rhw_20c / len(rhw_all)) < 0.355:
+        max_tot_rhw = int(rhw_20c / 0.355)
+        need_trim = len(rhw_all) - max_tot_rhw
+        pseudo_19c_idxs = [
+            i for i, r in enumerate(kept)
+            if r.get("domain") == "real_hw_pseudo" and _norm_era(r.get("era")) == "19c"
+        ]
+        if need_trim > 0 and pseudo_19c_idxs:
+            rng_bal = random.Random(seed + 99)
+            rng_bal.shuffle(pseudo_19c_idxs)
+            drop_set = set(pseudo_19c_idxs[:need_trim])
+            kept = [r for i, r in enumerate(kept) if i not in drop_set]
+            stats["real_hw_19c_pseudo_trimmed"] = len(drop_set)
+
+    # 4. Validate new rows with train_uni_v2.validate_bekern_full_gt_rows
+    if validate_gt and kept:
+        # Validate non-base rows (base_iter27 already validated at build time; validate all if no base)
+        n_base = stats["sources"].get("base_iter27", {}).get("added", 0)
+        to_check = kept[n_base:] if n_base > 0 else kept
+        if to_check:
+            gt_tuples = [
+                (str(r["image"]), b27._extract_bekern_list(r), str(r.get("domain", "unknown")))
+                for r in to_check
+            ]
+            try:
+                tuv.validate_bekern_full_gt_rows(gt_tuples)
+            except Exception as e:
+                stats["gt_validation_offending"] = 1
+                raise RuntimeError(f"validate_bekern_full_gt_rows failed on new iter28 rows: {e}") from e
+
+    # 5. Compute VARIANCE.md v5 summary & gates
+    v5 = b27._summarize_variance_v5(kept)
+    rhw_rows = [r for r in kept if r.get("domain") in ("real_hw_gold", "real_hw_pseudo")]
+    rhw_photo_pct = round(
+        100.0 * sum(1 for r in rhw_rows if str(r.get("capture", "")).lower() == "photo") / max(1, len(rhw_rows)),
+        2,
+    )
+    shw_rows = [r for r in kept if r.get("domain") == "hw_sim"]
+    shw_20c_pct = round(
+        100.0 * sum(1 for r in shw_rows if _norm_era(r.get("era")) == "20c_21c") / max(1, len(shw_rows)),
+        2,
+    )
+    gates = {
+        "real_hw_era_gates_pass": bool(v5["real_hw_era_gates_pass"]),
+        "real_hw_photo_parity_pass": (len(rhw_rows) == 0) or (55.0 <= rhw_photo_pct <= 68.0),
+        "synth_hw_20c_cap_pass": (len(shw_rows) == 0) or (50.0 <= shw_20c_pct <= 65.0),
+        "zero_gt_offending": stats["gt_validation_offending"] == 0,
+    }
+    gates["all_gates_pass"] = all(gates.values())
+
+    summary = {
+        "stats": stats,
+        "variance_v5": v5,
+        "real_hw_photo_pct": rhw_photo_pct,
+        "synth_hw_20c_21c_pct": shw_20c_pct,
+        "gates": gates,
+    }
+    return kept, summary
+
+
+def main(argv: Optional[Sequence[str]] = None) -> int:
+    ap = argparse.ArgumentParser(description="Build VARIANCE.md v5 compliant iter28 unified manifest")
+    ap.add_argument("--base", type=Path, default=DEFAULT_BASE)
+    ap.add_argument("--out", type=Path, default=DEFAULT_OUT)
+    ap.add_argument("--extra-wave", action="append", default=[], help="Repeatable TAG=PATH extra manifest")
+    ap.add_argument("--max-synth-20c-pct", type=float, default=64.5)
+    ap.add_argument("--photo-degrade-clean-gold-dir", type=Path, default=None)
+    ap.add_argument("--run-audit-hw-variance", action="store_true", help="Run audit_hw_variance.py on written manifest")
+    ap.add_argument("--skip-gt-validate", action="store_true")
+    ap.add_argument("--dry-run", action="store_true", help="Validate & print summary JSON without writing --out")
+    ap.add_argument("--seed", type=int, default=20261207)
+    args = ap.parse_args(argv)
+
+    waves = list(DEFAULT_WAVES)
+    for spec in args.extra_wave:
+        if "=" not in spec:
+            raise ValueError(f"--extra-wave must be TAG=PATH, got {spec!r}")
+        t, p = spec.split("=", 1)
+        waves.append((t.strip(), Path(p.strip()), None, None, False))
+
+    rows, summary = build_iter28_manifest(
+        base_manifest=args.base,
+        wave_specs=waves,
+        include_if_exists=True,
+        max_synth_20c_cap_pct=args.max_synth_20c_pct,
+        seed=args.seed,
+        validate_gt=not args.skip_gt_validate,
+        photo_degrade_clean_gold_dir=None if args.dry_run else args.photo_degrade_clean_gold_dir,
+    )
+    print(json.dumps(summary, indent=2, ensure_ascii=False))
+    if not summary["gates"]["all_gates_pass"]:
+        print("[iter28] WARNING: One or more VARIANCE.md v5 gates failed!", file=sys.stderr)
+        return 2
+
+    if not args.dry_run:
+        args.out.parent.mkdir(parents=True, exist_ok=True)
+        tmp = args.out.with_suffix(".jsonl.tmp")
+        tmp.write_text("\n".join(json.dumps(r, ensure_ascii=False) for r in rows) + "\n", encoding="utf-8")
+        tmp.replace(args.out)
+        print(f"[iter28] Wrote {len(rows)} rows -> {args.out}", flush=True)
+        if args.run_audit_hw_variance:
+            audit_out = args.out.with_name(args.out.stem + "_audit.json")
+            proc = subprocess.run(
+                [sys.executable, str(MVD_DIR / "audit_hw_variance.py"), str(args.out), "--out", str(audit_out)],
+                check=False,
+            )
+            return int(proc.returncode)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
