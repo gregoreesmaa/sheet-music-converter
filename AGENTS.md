@@ -242,7 +242,7 @@ resolves to the WSL stub and fails. Each crate also runs standalone —
     (unbuffered stdout), keep VRAM `< 14 GB` (Windows WDDM silently swaps to
     system RAM instead of throwing OOM), and use PowerShell `;` (never `&&`).
 - **Active external `D:\tmp` data & checkpoint map (outside git — never delete):**
-  - **Live WebUI Default:** `EXP-L3 step_000400.pt` (`NS v0.3 = 55.77`, `HWM = 42.27 / 15.0% CFR`, `WebGPU 1.28 s` encode / `75.6 tok/s`).
+  - **Live WebUI Default:** `iter26b_s2 step_006000_ema.pt` (`NS v0.3 = 55.17`, ALL-TIME `24/24`-NC-Passing Champ, `HWM = 43.13 / 25.0% CFR`, `delta_hwm_photo = +1.14`, `0/0` trunc; `EXP-L3 step_000400.pt` `NS 55.77` remains selectable in dropdown; `web/wasm/mscz_wasm.wasm` synced to `mscz-rs@6ed929e`).
   - **New `24/24`-NC-Passing Champion:** `EXP-L5b step_000200.pt` (`v23` Dr. GRPO on `iter25_s2 6k`: `NS v0.3 = 55.06`, `M_geom = 69.91`, `Tier-W = 65.10`, `24/24 NC PASS`, `CDR 79.95`, `RWP 79.26`, `20c_21c 64.74`, `HW11v 0.5252/0.4658 100% DecOK`).
   - **Best SFT (`iter25_s2 4k/6k` EMA):** `4k` EMA (`NS 54.18`, `ALS 89.53 / 0.00% CFR`, `HW11v 0.5425/0.4570`); `6k` EMA (`Tier-W 65.51`).
   - **RLVR-Next (`train_grpo_rlvr.py`):** 400-step cap empirically confirmed (4/4 runs); `EXP-L6-DAPO` (`0f8519f`), `DensePRM` (`5370d45`), `MVSC` (`aa5a7d1`), and `Rev-SMC-2` hardening (`70c63ce`) all live (`75/75` pytest PASS).
