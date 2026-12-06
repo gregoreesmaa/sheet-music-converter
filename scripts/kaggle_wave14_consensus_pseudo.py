@@ -101,6 +101,7 @@ def run_single_teacher(
     import torch
     from PIL import Image, ImageEnhance
     import eval_uni_suite31 as ev
+    import harvest_real_hw_pseudolabels as hrv
 
     torch.backends.cudnn.enabled = False
     dev = torch.device(device if (device == "cpu" or torch.cuda.is_available()) else "cpu")
@@ -110,7 +111,7 @@ def run_single_teacher(
         flush=True,
     )
 
-    model, vocab, id2tok, ckpt_meta = ev.load_uni_checkpoint(str(ckpt_path), dev)
+    model, model_cfg, ckpt_meta = ev.load_uni_checkpoint(str(ckpt_path), dev)
     model.eval()
 
     rows: List[Dict[str, Any]] = []
@@ -146,27 +147,29 @@ def run_single_teacher(
                         im = ImageEnhance.Contrast(im).enhance(1.06)
                         im = ImageEnhance.Brightness(im).enhance(0.97)
                     w, h = im.size
-                    res = ev.decode_single_page_full(
+                    res = hrv.decode_page_model(
                         model,
+                        model_cfg,
                         im,
-                        vocab=vocab,
-                        id2tok=id2tok,
                         device=dev,
-                        amp_dtype=amp_dtype,
+                        max_dim=max_edge,
                         max_len=max_len,
-                        max_edge=max_edge,
                         use_grammar=True,
+                        use_mtp_spec=True,
+                        use_bf16=(amp_dtype == torch.bfloat16),
+                        use_fp16=(amp_dtype == torch.float16),
                     )
-                toks = res.get("tokens") or []
-                bekern_text = res.get("bekern") or " ".join(toks)
+                toks = list(res.raw_tokens or [])
+                bekern_text = " ".join(toks)
                 out_rec = {
                     "page_id": pid,
                     "teacher_id": teacher_id,
                     "bekern_text": bekern_text,
-                    "hit_eos": bool(res.get("hit_eos", False)),
-                    "truncated": bool(res.get("truncated", len(toks) >= max_len)),
+                    "hit_eos": bool(res.hit_eos),
+                    "truncated": bool(not res.hit_eos or len(toks) >= max_len),
                     "token_count": int(len(toks)),
-                    "mean_logprob": res.get("mean_logprob"),
+                    "mean_logprob": res.mean_token_logprob,
+                    "mtp_acc": res.mtp_acc,
                     "meta": {**rec, "width": w, "height": h, "image": str(img_path)},
                 }
                 fout.write(json.dumps(out_rec, ensure_ascii=False) + "\n")
