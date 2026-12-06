@@ -3103,6 +3103,20 @@ async function handleRecognizePage(msg) {
         }
       };
 
+      let expectedSysCount = null;
+      if (encOutputs && encOutputs.sys_count_pred) {
+        try {
+          const scpData = typeof encOutputs.sys_count_pred.getData === 'function'
+            ? await encOutputs.sys_count_pred.getData()
+            : encOutputs.sys_count_pred.data;
+          if (scpData && scpData.length > 0 && Number.isFinite(Number(scpData[0]))) {
+            expectedSysCount = Number(scpData[0]);
+          }
+        } catch {
+          expectedSysCount = null;
+        }
+      }
+
       const v2Res = state.v2Target?.kvMode === 'static_ring_buffer'
         ? await runV2NpuStaticDecodeLoop({
           decoderSession: state.decoderSession,
@@ -3113,6 +3127,10 @@ async function handleRecognizePage(msg) {
           nDecLayers: nLayers,
           bosId,
           eosId,
+          sysId,
+          expectedSysCount,
+          maxInSysMeasureRepeat: 3,
+          modeGateConfThresh: 0.75,
           maxTokens,
           fsa,
           ort,
@@ -3126,6 +3144,10 @@ async function handleRecognizePage(msg) {
           crossKv: encOutputs,
           bosId,
           eosId,
+          sysId,
+          expectedSysCount,
+          maxInSysMeasureRepeat: 3,
+          modeGateConfThresh: 0.75,
           maxTokens,
           mtpK: state.mtpK,
           fsa,

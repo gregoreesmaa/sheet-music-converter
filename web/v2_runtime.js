@@ -15,6 +15,15 @@
  *      0, 1, 2, ...` with 100% constant tensor shapes (zero graph recompiles).
  */
 
+import {
+  isBarlineToken,
+  shouldBreakInSysMeasureLoop,
+  shouldEnterTextMode,
+  shouldSuppressEarlyEos,
+} from './decode_guards.js';
+
+export { shouldEnterTextMode };
+
 // ---------------------------------------------------------------------------
 // 1. Multi-Target Auto-Selector
 // ---------------------------------------------------------------------------
@@ -536,6 +545,21 @@ function selectTokenAt(fsa, logitsData, vocabSize, posIndex) {
   return argmaxSlice(logitsData, vocabSize, offset);
 }
 
+function selectTokenAtWithEosGuard(fsa, logitsData, vocabSize, posIndex, eosId, suppressEos) {
+  const tok = selectTokenAt(fsa, logitsData, vocabSize, posIndex);
+  if (!suppressEos || tok !== eosId || eosId == null || eosId < 0 || eosId >= vocabSize) {
+    return tok;
+  }
+  const offset = posIndex * vocabSize;
+  const saved = logitsData[offset + eosId];
+  logitsData[offset + eosId] = -Infinity;
+  try {
+    return selectTokenAt(fsa, logitsData, vocabSize, posIndex);
+  } finally {
+    logitsData[offset + eosId] = saved;
+  }
+}
+
 function stepFsa(fsa, tokenId) {
   if (fsa && typeof fsa.step === 'function') {
     fsa.step(tokenId);
@@ -616,6 +640,10 @@ export async function runV2DynamicDecodeLoop({
   crossKv,
   bosId,
   eosId,
+  sysId = null,
+  expectedSysCount = null,
+  maxInSysMeasureRepeat = 3,
+  modeGateConfThresh = 0.75,
   maxTokens,
   mtpK = 1,
   fsa = null,
@@ -646,12 +674,15 @@ export async function runV2DynamicDecodeLoop({
   }
 
   const tokenIds = [];
+  const emittedTokens = [];
+  let emittedSystems = 1;
   let acceptedLen = 0; // Exact committed KV length passed as `step_pos`
   let curToken = bosId;
   let pendingDrafts = null; // null only on initial BOS prefill (or when nMtpHeads === 0)
   let hitEos = false;
   let cancelled = false;
   let stoppedByLoop = false;
+  let stoppedByMeasureLoop = false;
   let loopPeriod = null;
   let loopCutAt = null;
   let rawTokens = 0;
@@ -659,6 +690,7 @@ export async function runV2DynamicDecodeLoop({
   let t1FallbackSteps = 0;
   let totalDrafted = 0;
   let totalDraftAccepted = 0;
+  let lastTextGateEnter = false;
 
   try {
     while (tokenIds.length < maxTokens) {
@@ -749,7 +781,11 @@ export async function runV2DynamicDecodeLoop({
         totalDrafted += pendingDrafts.length;
         for (let j = 0; j < T; j++) {
           if (acceptedCount >= maxRemaining) break;
-          const vTok = selectTokenAt(fsa, logitsData, vocabSize, j);
+          const suppressEos = shouldSuppressEarlyEos(emittedSystems, expectedSysCount, {
+            nTokens: tokenIds.length,
+            safetyMaxTokens: maxTokens,
+          });
+          const vTok = selectTokenAtWithEosGuard(fsa, logitsData, vocabSize, j, eosId, suppressEos);
           stepFsa(fsa, vTok);
           acceptedCount += 1;
           lastAccepted = vTok;
@@ -758,6 +794,11 @@ export async function runV2DynamicDecodeLoop({
             break;
           }
           tokenIds.push(vTok);
+          const tokStr = idToToken ? (idToToken[vTok] ?? '') : '';
+          if (idToToken) emittedTokens.push(tokStr);
+          if ((sysId != null && vTok === sysId) || tokStr === '<sys>') {
+            emittedSystems += 1;
+          }
           if (j < pendingDrafts.length) {
             if (vTok === pendingDrafts[j]) {
               totalDraftAccepted += 1;
@@ -769,7 +810,11 @@ export async function runV2DynamicDecodeLoop({
           }
         }
       } else {
-        const vTok = selectTokenAt(fsa, logitsData, vocabSize, 0);
+        const suppressEos = shouldSuppressEarlyEos(emittedSystems, expectedSysCount, {
+          nTokens: tokenIds.length,
+          safetyMaxTokens: maxTokens,
+        });
+        const vTok = selectTokenAtWithEosGuard(fsa, logitsData, vocabSize, 0, eosId, suppressEos);
         stepFsa(fsa, vTok);
         acceptedCount = 1;
         lastAccepted = vTok;
@@ -777,6 +822,11 @@ export async function runV2DynamicDecodeLoop({
           hitEos = true;
         } else {
           tokenIds.push(vTok);
+          const tokStr = idToToken ? (idToToken[vTok] ?? '') : '';
+          if (idToToken) emittedTokens.push(tokStr);
+          if ((sysId != null && vTok === sysId) || tokStr === '<sys>') {
+            emittedSystems += 1;
+          }
         }
       }
 
@@ -787,12 +837,24 @@ export async function runV2DynamicDecodeLoop({
       rawTokens = tokenIds.length;
 
       if (!hitEos && detectLoop) {
-        const loopCheck = detectRepetitionLoop(tokenIds, idToToken);
-        if (loopCheck.detected) {
-          stoppedByLoop = true;
-          loopPeriod = loopCheck.period ?? null;
-          loopCutAt = Math.max(0, loopCheck.cutAt);
-          tokenIds.length = loopCutAt;
+        if (
+          idToToken &&
+          maxInSysMeasureRepeat > 0 &&
+          emittedTokens.length > 0 &&
+          isBarlineToken(emittedTokens[emittedTokens.length - 1]) &&
+          shouldBreakInSysMeasureLoop(emittedTokens, maxInSysMeasureRepeat)
+        ) {
+          hitEos = true;
+          stoppedByMeasureLoop = true;
+        } else {
+          const loopCheck = detectRepetitionLoop(tokenIds, idToToken);
+          if (loopCheck.detected) {
+            stoppedByLoop = true;
+            loopPeriod = loopCheck.period ?? null;
+            loopCutAt = Math.max(0, loopCheck.cutAt);
+            tokenIds.length = loopCutAt;
+            if (idToToken) emittedTokens.length = loopCutAt;
+          }
         }
       }
 
@@ -835,6 +897,7 @@ export async function runV2DynamicDecodeLoop({
     hitEos,
     cancelled,
     stoppedByLoop,
+    stoppedByMeasureLoop,
     loopPeriod,
     loopCutAt,
     steps,
@@ -882,6 +945,10 @@ export async function runV2NpuStaticDecodeLoop({
   nDecLayers,
   bosId,
   eosId,
+  sysId = null,
+  expectedSysCount = null,
+  maxInSysMeasureRepeat = 3,
+  modeGateConfThresh = 0.75,
   maxTokens,
   fsa = null,
   ort,
@@ -911,12 +978,15 @@ export async function runV2NpuStaticDecodeLoop({
   }
 
   const tokenIds = [];
+  const emittedTokens = [];
+  let emittedSystems = 1;
   const limit = Math.min(maxTokens, kvMaxLen);
   let curToken = bosId;
   let stepPos = 0;
   let hitEos = false;
   let cancelled = false;
   let stoppedByLoop = false;
+  let stoppedByMeasureLoop = false;
   let loopPeriod = null;
   let loopCutAt = null;
   let rawTokens = 0;
@@ -984,7 +1054,11 @@ export async function runV2NpuStaticDecodeLoop({
         disposeNonKvOutputs(out);
       }
 
-      const nextTok = selectTokenAt(fsa, logitsData, vocabSize, 0);
+      const suppressEos = shouldSuppressEarlyEos(emittedSystems, expectedSysCount, {
+        nTokens: tokenIds.length,
+        safetyMaxTokens: limit,
+      });
+      const nextTok = selectTokenAtWithEosGuard(fsa, logitsData, vocabSize, 0, eosId, suppressEos);
       stepFsa(fsa, nextTok);
       stepPos += 1;
 
@@ -992,17 +1066,34 @@ export async function runV2NpuStaticDecodeLoop({
         hitEos = true;
       } else {
         tokenIds.push(nextTok);
+        const tokStr = idToToken ? (idToToken[nextTok] ?? '') : '';
+        if (idToToken) emittedTokens.push(tokStr);
+        if ((sysId != null && nextTok === sysId) || tokStr === '<sys>') {
+          emittedSystems += 1;
+        }
         curToken = nextTok;
       }
       rawTokens = tokenIds.length;
 
       if (!hitEos && detectLoop) {
-        const loopCheck = detectRepetitionLoop(tokenIds, idToToken);
-        if (loopCheck.detected) {
-          stoppedByLoop = true;
-          loopPeriod = loopCheck.period ?? null;
-          loopCutAt = Math.max(0, loopCheck.cutAt);
-          tokenIds.length = loopCutAt;
+        if (
+          idToToken &&
+          maxInSysMeasureRepeat > 0 &&
+          emittedTokens.length > 0 &&
+          isBarlineToken(emittedTokens[emittedTokens.length - 1]) &&
+          shouldBreakInSysMeasureLoop(emittedTokens, maxInSysMeasureRepeat)
+        ) {
+          hitEos = true;
+          stoppedByMeasureLoop = true;
+        } else {
+          const loopCheck = detectRepetitionLoop(tokenIds, idToToken);
+          if (loopCheck.detected) {
+            stoppedByLoop = true;
+            loopPeriod = loopCheck.period ?? null;
+            loopCutAt = Math.max(0, loopCheck.cutAt);
+            tokenIds.length = loopCutAt;
+            if (idToToken) emittedTokens.length = loopCutAt;
+          }
         }
       }
 
@@ -1033,6 +1124,7 @@ export async function runV2NpuStaticDecodeLoop({
     hitEos,
     cancelled,
     stoppedByLoop,
+    stoppedByMeasureLoop,
     loopPeriod,
     loopCutAt,
     steps,
