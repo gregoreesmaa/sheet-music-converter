@@ -431,3 +431,14 @@ Full summary: `experiments/*/OUTCOME.md`, `D:\tmp\muse-review\experiments_conclu
 - **`D1-06` / `D1-07` (WebGPU fp16 real-GPU proof & WASM release):** **DEFERRED** — `text_mode_gate` ONNX lowering + `bekern_full` + `aniso_patch_merger` WebGPU/NPU/CPU parity landed (`TestBekernFullAnisoExport`, 2026-12-02); WebGPU fp16 real-GPU proof & WASM release unlock post-goal when promoting distilled `edge85m` (`< 55 MB`) for browser/NPU release (or on explicit user browser-demo request).
 - **`D2-05` (`realism_bench_t2.py` Tier-2/3 bench + frozen UniOMR encoder):** **DEFERRED** — unlock after `hw-score-sim` v0.9 scale/SNR fix brings Tier-1 `patch_binary AUC < 0.85`.
 - **`D2-08` / `D2-12` / `D2-13` (`converter/pipeline-orchestrator` native ONNX wiring, `score-render` LilyPond `musicxml2ly` hook, `data-gen/dataset-pack` release template):** **DEFERRED** — unlock post-goal for desktop/CLI shipping, multi-engraver `CDR/ALS >= 90` bottleneck, or public dataset release.
+
+---
+
+## WebUI 1:1 PyTorch Parity & Hardware Follow-Ups (Deferred until post-`85 HW / 80 NS` or priority slot)
+
+Already shipped in `bd0cbc4` + `5c34971` + `mscz-rs@82643c0`: Combine Parts → Full Score (`.mscz`), FP16 Full Precision/Backend selector (`auto`, `webgpu_fp16`, `cpu_fp16`, `cpu`), Auto-Orientation sideways scan detection + manual `Rotate 90° CW/CCW`, `mscz-rs` WASM `--lenient` fallback, and `stitchBekernFullPages()`. Remaining items for full 1:1 PyTorch parity & NPU acceleration:
+
+- [ ] **WebUI-P1 — Export & wire `model.text_decoder` (`text_decoder.onnx`) in `web/worker.js`:** Export the byte-level Layer-3 `text_decoder` alongside the main ONNX decoder and invoke it inside `<part_name>`, `<harm>`, `<dir>`, `<tempo>`, `<reh>`, and `<sys_lyr>` spans in `web/worker.js` so full UTF-8 part names, chord symbols, directions, and lyrics emit in-browser (closing the remaining `~0.80 -> 1.00` token parity gap vs PyTorch).
+- [ ] **WebUI-P2 — Port PyTorch decode guards & optional lightweight staff dewarp into `web/worker.js`:** Port `max_in_sys_measure_repeat = 3`, `text_mode_gate_thresh = 0.75` gating (reading `text_gate_prob` when active), and optional lightweight in-browser vertical staff-line dewarp (`oemer_staffline_vertical_dewarp` parity) for cleaner EOS termination on dense multi-staff full scores.
+- [ ] **WebUI-P3 — Enable `chunked_sdpa_q` in WebGPU ONNX export (`maxDim = 1536`):** Export WebGPU encoder with chunked SDPA (`chunked_sdpa_q > 0`) so `computeSafeWebGpuMaxDim` runs at full `maxDim = 1536` (`1824×1280` on landscape scores) instead of clamping at `1072` (`1280×896`) under the 1.15 GiB unchunked softmax buffer ceiling.
+- [ ] **WebUI-P4 (Post-Goal) — WebNN NPU static-shape export target (`webnn` in `manifest.json`):** Add static-shape letterbox + ring-buffer KV-cache WebNN NPU export target (`targets.npu` / `executionProvider: 'webnn'`) gated by an INT8/FP16 accuracy calibration check on `suite31_hw` & `NorthStar v0.3`.
