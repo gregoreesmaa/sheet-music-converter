@@ -1051,6 +1051,75 @@ async function testZeroLeakMultiPageAndLoopTelemetry() {
   console.log(`[PASS] Test 11: zero-leak 4-page tensor disposal (${allTensors.length}/${allTensors.length} disposed) + prompt non-structural loop stop (rawTokens=${loopRes.rawTokens} -> cut=${loopRes.tokenIds.length}, period=${loopRes.loopPeriod})`);
 }
 
+function testPrecisionSelectorModes() {
+  // Mirrors real web/models/iter26b_s2_6k/manifest.json layout
+  const manifest = {
+    schema_version: 2,
+    arch: 'uni_omr_v2',
+    targets: {
+      webgpu: {
+        target: 'webgpu',
+        encoder_file: 'webgpu/encoder.onnx',
+        decoder_file: 'webgpu/decoder.onnx',
+        quant_format: 'fp16_mixed',
+        kv_mode: 'dynamic_slice',
+        mtp_k: 4,
+      },
+      cpu: {
+        target: 'cpu',
+        encoder_file: 'cpu/encoder.onnx',
+        decoder_file: 'cpu/decoder.onnx',
+        quant_format: 'int8_dynamic_quint8',
+        kv_mode: 'dynamic_slice',
+        mtp_k: 4,
+      },
+    },
+  };
+
+  // 1. Auto with WebGPU + shader-f16 -> WebGPU FP16
+  const autoGpu = selectV2Target(manifest, { webgpu: true, shaderF16: true }, 'auto');
+  assert.equal(autoGpu.target, 'webgpu');
+  assert.equal(autoGpu.executionProvider, 'webgpu');
+  assert.equal(autoGpu.precision, 'fp16');
+  assert.equal(autoGpu.useFp16, true);
+  assert.equal(autoGpu.encoderFile, 'webgpu/encoder.onnx');
+
+  // 2. Auto without WebGPU -> CPU INT8
+  const autoCpu = selectV2Target(manifest, { webgpu: false, shaderF16: false }, 'auto');
+  assert.equal(autoCpu.target, 'cpu');
+  assert.equal(autoCpu.executionProvider, 'wasm');
+  assert.equal(autoCpu.precision, 'int8');
+  assert.equal(autoCpu.useFp16, false);
+  assert.equal(autoCpu.encoderFile, 'cpu/encoder.onnx');
+
+  // 3. FP16 Full (WebGPU) -> WebGPU FP16
+  const wgFp16 = selectV2Target(manifest, { webgpu: true, shaderF16: true }, 'webgpu_fp16');
+  assert.equal(wgFp16.target, 'webgpu');
+  assert.equal(wgFp16.executionProvider, 'webgpu');
+  assert.equal(wgFp16.precision, 'fp16');
+  assert.equal(wgFp16.encoderFile, 'webgpu/encoder.onnx');
+
+  // 4. FP16 Full (CPU / WASM — No INT8) -> runs webgpu/*.onnx fp16_mixed on WASM CPU!
+  for (const alias of ['cpu_fp16', 'wasm_fp16']) {
+    const cpuFp16 = selectV2Target(manifest, { webgpu: false, shaderF16: false }, alias);
+    assert.equal(cpuFp16.target, 'cpu_fp16');
+    assert.equal(cpuFp16.executionProvider, 'wasm');
+    assert.equal(cpuFp16.precision, 'fp16');
+    assert.equal(cpuFp16.useFp16, true);
+    assert.equal(cpuFp16.encoderFile, 'webgpu/encoder.onnx');
+    assert.equal(cpuFp16.decoderFile, 'webgpu/decoder.onnx');
+  }
+
+  // 5. INT8 Fast (CPU / WASM) -> forces cpu/encoder.onnx even when WebGPU is available
+  const forceCpu = selectV2Target(manifest, { webgpu: true, shaderF16: true }, 'cpu');
+  assert.equal(forceCpu.target, 'cpu');
+  assert.equal(forceCpu.executionProvider, 'wasm');
+  assert.equal(forceCpu.precision, 'int8');
+  assert.equal(forceCpu.encoderFile, 'cpu/encoder.onnx');
+
+  console.log('[PASS] Test 12: Precision selector modes (auto, webgpu_fp16, cpu_fp16/wasm_fp16, cpu)');
+}
+
 async function main() {
   testSelectV2Target();
   await testDynamicDecodeLoop();
@@ -1063,7 +1132,8 @@ async function main() {
   testMultiStaffRepetitionLoop();
   testSafeWebGpuMaxDim();
   await testZeroLeakMultiPageAndLoopTelemetry();
-  console.log('ALL v2_runtime TESTS PASSED (11/11)');
+  testPrecisionSelectorModes();
+  console.log('ALL v2_runtime TESTS PASSED (12/12)');
 }
 
 main().catch((err) => {

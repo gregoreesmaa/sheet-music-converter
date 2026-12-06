@@ -48,7 +48,8 @@ function isWebGpuBarred(entry) {
 
 function buildTargetSelection(targetName, entry, overrides = {}) {
   const executionProvider =
-    targetName === 'webgpu' ? 'webgpu' : targetName === 'npu' ? 'webnn' : 'wasm';
+    overrides.executionProvider ??
+    (targetName === 'webgpu' ? 'webgpu' : targetName === 'npu' ? 'webnn' : 'wasm');
   const quantFormat = overrides.quantFormat ?? entry.quant_format ?? 'fp32';
   const precision = overrides.precision ?? inferPrecision(quantFormat);
   const useFp16 = overrides.useFp16 ?? precision === 'fp16';
@@ -68,6 +69,51 @@ function buildTargetSelection(targetName, entry, overrides = {}) {
     kvMaxLen: entry.kv_max_len ?? null,
     entry,
   };
+}
+
+function resolveCpuFp16Target(targets) {
+  const explicitCpuFp16 = targets.cpu_fp16 || targets.wasm_fp16 || null;
+  if (explicitCpuFp16) {
+    return buildTargetSelection('cpu_fp16', explicitCpuFp16, {
+      executionProvider: 'wasm',
+      quantFormat: explicitCpuFp16.quant_format || 'fp16_mixed',
+      precision: 'fp16',
+      useFp16: true,
+    });
+  }
+  const fp16Entry = targets.webgpu_fp16 || null;
+  if (fp16Entry && fp16Entry.encoder_file && fp16Entry.decoder_file) {
+    return buildTargetSelection('cpu_fp16', fp16Entry, {
+      executionProvider: 'wasm',
+      encoderFile: fp16Entry.encoder_file,
+      decoderFile: fp16Entry.decoder_file,
+      quantFormat: fp16Entry.quant_format || 'fp16_mixed',
+      precision: 'fp16',
+      useFp16: true,
+    });
+  }
+  const baseEntry = targets.webgpu || null;
+  if (baseEntry && baseEntry.fp16_encoder_file && baseEntry.fp16_decoder_file) {
+    return buildTargetSelection('cpu_fp16', baseEntry, {
+      executionProvider: 'wasm',
+      encoderFile: baseEntry.fp16_encoder_file,
+      decoderFile: baseEntry.fp16_decoder_file,
+      quantFormat: 'fp16_mixed',
+      precision: 'fp16',
+      useFp16: true,
+    });
+  }
+  if (baseEntry && inferPrecision(baseEntry.quant_format) === 'fp16' && baseEntry.encoder_file && baseEntry.decoder_file) {
+    return buildTargetSelection('cpu_fp16', baseEntry, {
+      executionProvider: 'wasm',
+      encoderFile: baseEntry.encoder_file,
+      decoderFile: baseEntry.decoder_file,
+      quantFormat: baseEntry.quant_format || 'fp16_mixed',
+      precision: 'fp16',
+      useFp16: true,
+    });
+  }
+  return null;
 }
 
 function resolveWebGpuTarget(targets, shaderF16) {
@@ -126,7 +172,7 @@ function resolveWebGpuTarget(targets, shaderF16) {
  *
  * @param {object} manifest - Parsed `manifest.json` from `export_uni_v2_onnx.py`.
  * @param {{ webgpu?: boolean, shaderF16?: boolean, webnn?: boolean, wasm?: boolean }} capabilities
- * @param {'auto'|'webgpu'|'webgpu_fp16'|'npu'|'webnn'|'cpu'|'wasm'} [preferredTarget='auto']
+ * @param {'auto'|'webgpu'|'webgpu_fp16'|'cpu_fp16'|'wasm_fp16'|'npu'|'webnn'|'cpu'|'wasm'} [preferredTarget='auto']
  */
 export function selectV2Target(manifest, capabilities = {}, preferredTarget = 'auto') {
   const targets = manifest && typeof manifest === 'object' ? manifest.targets || {} : {};
@@ -143,6 +189,9 @@ export function selectV2Target(manifest, capabilities = {}, preferredTarget = 'a
   if (pref !== '' && pref !== 'auto') {
     if (pref === 'webgpu_fp16') {
       const sel = resolveWebGpuTarget(targets, true);
+      if (sel) return sel;
+    } else if (pref === 'cpu_fp16' || pref === 'wasm_fp16') {
+      const sel = resolveCpuFp16Target(targets);
       if (sel) return sel;
     } else if (pref === 'webgpu') {
       // Explicit force path: bypasses the P1-5 auto-select bar so the

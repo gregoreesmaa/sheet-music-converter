@@ -36,6 +36,14 @@
             <option value="student">Student (shipped)</option>
           </select>
         </label>
+        <label class="meta-pill" for="precision-picker">Precision
+          <select id="precision-picker" aria-label="Model precision and execution backend">
+            <option value="auto" selected>Auto (WebGPU FP16 / CPU INT8)</option>
+            <option value="webgpu_fp16">FP16 Full (WebGPU)</option>
+            <option value="cpu_fp16">FP16 Full (CPU / WASM — No INT8)</option>
+            <option value="cpu">INT8 Fast (CPU / WASM)</option>
+          </select>
+        </label>
       </div>
     </header>
 
@@ -49,25 +57,52 @@
           <span id="img-meta" class="meta-pill hidden"></span>
         </div>
 
-        <div id="drop-zone" class="drop-zone" tabindex="0" role="button" aria-label="Upload sheet music image or PDF">
-          <div id="drop-placeholder" class="drop-placeholder">
-            <div class="drop-icon" aria-hidden="true">&#128196;</div>
-            <p class="drop-title">Drop a sheet music photo, scan, or PDF here</p>
-            <p class="drop-hint">PNG, JPEG, WebP, or PDF — stays 100% on your device</p>
-          </div>
-          <img id="preview-img" class="preview-img hidden" alt="Uploaded sheet music preview" />
+        <div class="mode-toggle" role="tablist" aria-label="Conversion mode">
+          <button id="mode-single-btn" class="mode-btn active" type="button" role="tab" aria-selected="true">
+            Full Score / Single Part
+          </button>
+          <button id="mode-combine-btn" class="mode-btn" type="button" role="tab" aria-selected="false">
+            Combine Parts &rarr; Full Score
+          </button>
         </div>
 
-        <div id="pdf-thumbs" class="pdf-thumbs hidden" aria-label="PDF pages"></div>
+        <div id="single-mode-panel">
+          <div id="drop-zone" class="drop-zone" tabindex="0" role="button" aria-label="Upload sheet music image or PDF">
+            <div id="drop-placeholder" class="drop-placeholder">
+              <div class="drop-icon" aria-hidden="true">&#128196;</div>
+              <p class="drop-title">Drop a sheet music photo, scan, or PDF here</p>
+              <p class="drop-hint">PNG, JPEG, WebP, or PDF — stays 100% on your device</p>
+            </div>
+            <img id="preview-img" class="preview-img hidden" alt="Uploaded sheet music preview" />
+          </div>
+
+          <div id="pdf-thumbs" class="pdf-thumbs hidden" aria-label="PDF pages"></div>
+        </div>
+
+        <div id="combine-mode-panel" class="combine-panel hidden">
+          <div id="parts-drop-zone" class="drop-zone parts-drop-zone" tabindex="0" role="button" aria-label="Add part PDFs or images">
+            <div class="drop-placeholder">
+              <div class="drop-icon" aria-hidden="true">&#127932;</div>
+              <p class="drop-title">Drop 1 PDF or image per instrument part</p>
+              <p class="drop-hint">e.g. Violin.pdf, Piano.pdf (multi-staff supported!), Cello.pdf — each part is recognized and merged into one MuseScore file</p>
+            </div>
+          </div>
+
+          <div id="parts-list" class="parts-list" aria-label="Parts to combine"></div>
+        </div>
 
         <div class="upload-actions">
-          <label class="btn btn-secondary">
+          <label id="single-file-label" class="btn btn-secondary">
             <span>Choose Image / PDF</span>
             <input id="file-input" type="file" accept="image/*,application/pdf,.pdf" hidden />
           </label>
-          <label class="btn btn-secondary">
+          <label id="single-camera-label" class="btn btn-secondary">
             <span>Take Photo</span>
             <input id="camera-input" type="file" accept="image/*" capture="environment" hidden />
+          </label>
+          <label id="parts-add-label" class="btn btn-secondary hidden">
+            <span>+ Add Part PDF(s) / Images</span>
+            <input id="parts-file-input" type="file" accept="image/*,application/pdf,.pdf" multiple hidden />
           </label>
           <button id="btn-convert" class="btn btn-primary" disabled>
             Convert to MuseScore

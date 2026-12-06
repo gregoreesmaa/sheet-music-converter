@@ -359,6 +359,144 @@ html, body {
   font-size: 0.8rem;
 }
 
+.mode-toggle {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 6px;
+  padding: 4px;
+  border-radius: 10px;
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+}
+
+.mode-btn {
+  border: 1px solid transparent;
+  border-radius: 8px;
+  padding: 8px 10px;
+  font-size: 0.82rem;
+  font-weight: 600;
+  color: var(--muted);
+  background: transparent;
+  cursor: pointer;
+  transition: background 0.15s ease, color 0.15s ease, border-color 0.15s ease;
+}
+
+.mode-btn:hover {
+  color: var(--text);
+}
+
+.mode-btn.active {
+  background: rgba(59, 130, 246, 0.22);
+  border-color: rgba(96, 165, 250, 0.55);
+  color: #ffffff;
+}
+
+.combine-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.parts-drop-zone {
+  min-height: 120px;
+  padding: 16px;
+}
+
+.parts-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  max-height: 260px;
+  overflow-y: auto;
+}
+
+.part-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 10px;
+  border-radius: 10px;
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+}
+
+.part-row.active {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 1px rgba(79, 140, 255, 0.35);
+}
+
+.part-row.done {
+  border-color: var(--ok);
+}
+
+.part-idx {
+  flex: 0 0 auto;
+  font-size: 0.74rem;
+  font-weight: 700;
+  color: var(--accent);
+  background: rgba(59, 130, 246, 0.15);
+  border-radius: 6px;
+  padding: 3px 7px;
+}
+
+.part-name-input {
+  flex: 1 1 120px;
+  min-width: 0;
+  padding: 5px 8px;
+  border-radius: 7px;
+  border: 1px solid var(--border);
+  background: var(--bg);
+  color: var(--text);
+  font-size: 0.85rem;
+}
+
+.part-name-input:focus {
+  outline: none;
+  border-color: var(--accent);
+}
+
+.part-meta {
+  flex: 0 0 auto;
+  font-size: 0.74rem;
+  color: var(--muted);
+  white-space: nowrap;
+}
+
+.part-actions {
+  flex: 0 0 auto;
+  display: flex;
+  gap: 4px;
+}
+
+.part-icon-btn {
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: transparent;
+  color: var(--muted);
+  width: 26px;
+  height: 26px;
+  font-size: 0.8rem;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.part-icon-btn:hover:not(:disabled) {
+  border-color: var(--accent);
+  color: var(--text);
+}
+
+.part-icon-btn.remove:hover:not(:disabled) {
+  border-color: rgba(239, 68, 68, 0.7);
+  color: #fecaca;
+}
+
+.part-icon-btn:disabled {
+  opacity: 0.35;
+  cursor: not-allowed;
+}
+
 .score-title-row {
   display: flex;
   flex-direction: column;

@@ -26,21 +26,25 @@ export async function initMsczWasm(wasmUrl) {
 
   const url = wasmUrl ?? new URL('./mscz_wasm.wasm', import.meta.url);
   initPromise = (async () => {
-    const resp = await fetch(url);
-    if (!resp.ok) {
-      throw new Error(`Failed to fetch ${url}: HTTP ${resp.status}`);
-    }
     let result;
-    if (typeof WebAssembly.instantiateStreaming === 'function') {
-      try {
-        result = await WebAssembly.instantiateStreaming(resp.clone(), {});
-      } catch {
+    if (url instanceof Uint8Array || url instanceof ArrayBuffer) {
+      result = await WebAssembly.instantiate(url, {});
+    } else {
+      const resp = await fetch(url);
+      if (!resp.ok) {
+        throw new Error(`Failed to fetch ${url}: HTTP ${resp.status}`);
+      }
+      if (typeof WebAssembly.instantiateStreaming === 'function') {
+        try {
+          result = await WebAssembly.instantiateStreaming(resp.clone(), {});
+        } catch {
+          const bytes = await resp.arrayBuffer();
+          result = await WebAssembly.instantiate(bytes, {});
+        }
+      } else {
         const bytes = await resp.arrayBuffer();
         result = await WebAssembly.instantiate(bytes, {});
       }
-    } else {
-      const bytes = await resp.arrayBuffer();
-      result = await WebAssembly.instantiate(bytes, {});
     }
     wasmExports = result.instance.exports;
   })();
@@ -116,6 +120,23 @@ function callCompiler(fnName, bekernText, title = '') {
  */
 export function bekernToMscz(bekernText, title = '') {
   return callCompiler('bekern_to_mscz', bekernText, title);
+}
+
+/**
+ * Compile a MusicXML 3.1 `<score-partwise>` UTF-8 string into native
+ * MuseScore 4 `.mscz` archive bytes (used by the multi-part score combiner).
+ * @param {string} musicXml
+ * @param {string} [title]
+ * @returns {Uint8Array}
+ */
+export function musicXmlToMscz(musicXml, title = '') {
+  if (!wasmExports) {
+    throw new Error('mscz-rs WASM not initialized; call await initMsczWasm() first');
+  }
+  if (typeof wasmExports.musicxml_to_mscz !== 'function') {
+    throw new Error('Loaded mscz_wasm.wasm does not export musicxml_to_mscz; rebuild WASM from latest mscz-rs');
+  }
+  return callCompiler('musicxml_to_mscz', musicXml, title);
 }
 
 /**

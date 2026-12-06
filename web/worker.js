@@ -13,6 +13,7 @@ import {
   bekernToMscz,
   bekernToMusicXml,
   bekernToMsczAndMusicXml,
+  musicXmlToMscz,
   validateBekernSyntax,
 } from './wasm/mscz_wasm.js';
 import {
@@ -2682,6 +2683,15 @@ async function handleInit(msg = {}) {
       state.modelIo = { ...(v2Manifest.model || {}), ...vocabRaw };
 
       const preferred = msg?.forceBackend || 'auto';
+      const strictWebGpuFp16 = String(preferred).trim().toLowerCase() === 'webgpu_fp16';
+      if (strictWebGpuFp16 && !state.capabilities.webgpu) {
+        self.postMessage({
+          type: 'models-error',
+          message:
+            'FP16 Full (WebGPU) was selected, but WebGPU is unavailable in this browser. Switch Precision to "FP16 Full (CPU / WASM)" or "Auto".',
+        });
+        return;
+      }
       let selected = selectV2Target(v2Manifest, state.capabilities, preferred);
       postTargetSelection(selected, state.capabilities);
       let loaded = false;
@@ -2754,6 +2764,13 @@ async function handleInit(msg = {}) {
           console.warn('UniOMR v2 WebGPU session/warmup failed, falling back to WASM SIMD:', wgErr);
           try { if (wgEnc?.release) await wgEnc.release(); } catch (_) {}
           try { if (wgDec?.release) await wgDec.release(); } catch (_) {}
+          if (strictWebGpuFp16) {
+            self.postMessage({
+              type: 'models-error',
+              message: `FP16 Full (WebGPU) failed to initialize (${wgErr?.message || wgErr}). Switch Precision to "FP16 Full (CPU / WASM)" or "Auto".`,
+            });
+            return;
+          }
           selected = selectV2Target(v2Manifest, { ...state.capabilities, webgpu: false }, 'cpu');
           postTargetSelection(selected, state.capabilities);
         }
@@ -2788,6 +2805,9 @@ async function handleInit(msg = {}) {
         arch: 'uni_omr_v2',
         modelRoot: state.modelRoot,
         backend: state.backend,
+        target: state.v2Target?.target || state.backend,
+        precision: state.v2Target?.precision || 'fp32',
+        quantFormat: state.v2Target?.quantFormat || '',
         capabilities: state.capabilities,
         numThreads: state.numThreads,
         useMtp: state.useMtp,
@@ -3461,6 +3481,42 @@ function handleCompile(msg) {
   }
 }
 
+function handleCompileMusicXml(msg) {
+  const { requestId, musicXml, title } = msg;
+  if (!state.wasmReady) {
+    self.postMessage({
+      type: 'compile-error',
+      requestId,
+      message: 'mscz-rs WASM is not ready yet.',
+    });
+    return;
+  }
+  try {
+    const msczBytes = musicXmlToMscz(musicXml, title || '');
+    const msczBuffer = msczBytes.buffer.slice(
+      msczBytes.byteOffset,
+      msczBytes.byteOffset + msczBytes.byteLength,
+    );
+    self.postMessage(
+      {
+        type: 'compile-done',
+        requestId,
+        msczBuffer,
+        musicXml,
+        usedFallback: false,
+        droppedMeasures: 0,
+      },
+      [msczBuffer],
+    );
+  } catch (err) {
+    self.postMessage({
+      type: 'compile-error',
+      requestId,
+      message: err?.message || String(err),
+    });
+  }
+}
+
 if (typeof self !== 'undefined') {
   // Serialize async worker messages via a promise chain so concurrent
   // session.run() / release() calls can never race; keep 'cancel' immediate.
@@ -3483,6 +3539,9 @@ if (typeof self !== 'undefined') {
             break;
           case 'compile':
             handleCompile(msg);
+            break;
+          case 'compile-musicxml':
+            handleCompileMusicXml(msg);
             break;
           default:
             break;

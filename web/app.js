@@ -9,6 +9,7 @@
 
 import { shouldForwardClientLog } from './log_filter.js';
 import { computeAreaBudgetDims } from './v2_runtime.js';
+import { combineMusicXmlParts, cleanPartNameFromFilename } from './score_combiner.js';
 
 const PDFJS_CDN_BASE = 'https://cdn.jsdelivr.net/npm/pdfjs-dist@4.10.38/build/';
 const SAMPLE_BEKERN =
@@ -91,7 +92,18 @@ const els = {
   badgeWasm: document.getElementById('badge-wasm'),
   badgeModels: document.getElementById('badge-models'),
   modelPicker: document.getElementById('model-picker'),
+  precisionPicker: document.getElementById('precision-picker'),
   alertBanner: document.getElementById('alert-banner'),
+  modeSingleBtn: document.getElementById('mode-single-btn'),
+  modeCombineBtn: document.getElementById('mode-combine-btn'),
+  singleModePanel: document.getElementById('single-mode-panel'),
+  combineModePanel: document.getElementById('combine-mode-panel'),
+  partsDropZone: document.getElementById('parts-drop-zone'),
+  partsList: document.getElementById('parts-list'),
+  singleFileLabel: document.getElementById('single-file-label'),
+  singleCameraLabel: document.getElementById('single-camera-label'),
+  partsAddLabel: document.getElementById('parts-add-label'),
+  partsFileInput: document.getElementById('parts-file-input'),
   dropZone: document.getElementById('drop-zone'),
   dropPlaceholder: document.getElementById('drop-placeholder'),
   previewImg: document.getElementById('preview-img'),
@@ -131,10 +143,16 @@ const state = {
   wasmReady: false,
   modelsReady: false,
   backend: 'wasm',
+  precision: 'int8',
+  target: 'cpu',
+  precisionMode: 'auto',
   numThreads: 1,
   useMtp: false,
   maxDim: 1280,
   maxTokens: 4096,
+  conversionMode: 'single', // 'single' | 'combine'
+  parts: [], // [{ id, file, kind, name, pdfDoc, image, pageCount, status }]
+  nextPartId: 1,
   inputKind: null, // 'image' | 'pdf'
   loadedImage: null,
   pdfDoc: null,
@@ -201,17 +219,71 @@ function roundMult16(val, minVal, maxVal) {
 }
 
 function updateConvertButtonState() {
+  if (state.conversionMode === 'combine') {
+    const n = state.parts.length;
+    els.btnConvert.textContent =
+      n > 0
+        ? `Convert & Combine ${n} Part${n === 1 ? '' : 's'} (.mscz)`
+        : 'Convert & Combine Parts (.mscz)';
+    els.btnConvert.disabled = !(state.modelsReady && n >= 1 && !state.running);
+    return;
+  }
+  els.btnConvert.textContent = 'Convert to MuseScore';
   const hasInput =
     (state.inputKind === 'image' && Boolean(state.loadedImage)) ||
     (state.inputKind === 'pdf' && Boolean(state.pdfDoc) && state.pdfPageCount > 0);
   els.btnConvert.disabled = !(state.modelsReady && hasInput && !state.running);
 }
 
+const PRECISION_STORAGE_KEY = 'omr_precision_mode';
+const VALID_PRECISION_MODES = new Set(['auto', 'webgpu_fp16', 'cpu_fp16', 'cpu']);
+
+function normalizePrecisionMode(raw) {
+  const s = String(raw || '').trim().toLowerCase();
+  if (s === 'wasm_fp16' || s === 'fp16_cpu' || s === 'cpu_fp16') return 'cpu_fp16';
+  if (s === 'webgpu_fp16' || s === 'fp16_webgpu') return 'webgpu_fp16';
+  if (s === 'cpu' || s === 'wasm' || s === 'int8') return 'cpu';
+  return VALID_PRECISION_MODES.has(s) ? s : 'auto';
+}
+
+function resolveInitialPrecisionMode(params) {
+  const fromUrl = params.get('precision') || params.get('backend');
+  if (fromUrl) return normalizePrecisionMode(fromUrl);
+  try {
+    const saved = localStorage.getItem(PRECISION_STORAGE_KEY);
+    if (saved) return normalizePrecisionMode(saved);
+  } catch (_) {}
+  return 'auto';
+}
+
+function formatBackendBadge(backend, precision, useMtp, mtpK, numThreads) {
+  const precTag = precision === 'fp16' ? 'FP16 Full' : precision === 'int8' ? 'INT8' : '';
+  if (backend === 'webgpu') {
+    const p = precision === 'fp16' ? ' FP16' : '';
+    return useMtp ? `ORT: WebGPU${p} (MTP-${mtpK || 4})` : `ORT: WebGPU${p} (Worker)`;
+  }
+  return `ORT: WASM${precTag ? ` ${precTag}` : ' SIMD'} (${numThreads}T)`;
+}
+
+let pickersBound = false;
+
 // ---------------------------------------------------------------------------
 // Web Worker lifecycle & messaging
 // ---------------------------------------------------------------------------
 
 function initWorker() {
+  if (state.worker) {
+    try {
+      state.worker.terminate();
+    } catch (_) {}
+    state.worker = null;
+  }
+  state.modelsReady = false;
+  state.wasmReady = false;
+  updateConvertButtonState();
+  setBadge(els.badgeBackend, 'ORT: Loading…', 'muted');
+  setBadge(els.badgeModels, 'Models: Loading…', 'muted');
+
   const worker = new Worker('./worker.js', { type: 'module' });
   state.worker = worker;
 
@@ -279,6 +351,8 @@ function initWorker() {
 
       case 'models-ready':
         state.backend = msg.backend;
+        state.precision = msg.precision || (msg.backend === 'webgpu' ? 'fp16' : 'int8');
+        state.target = msg.target || msg.backend;
         state.numThreads = msg.numThreads;
         state.useMtp = Boolean(msg.useMtp);
         state.maxDim = msg.maxDim || 1280;
@@ -286,13 +360,17 @@ function initWorker() {
         state.modelsReady = true;
         setBadge(
           els.badgeBackend,
-          state.backend === 'webgpu'
-            ? (state.useMtp ? `ORT: WebGPU (MTP-${msg.mtpK || 4})` : 'ORT: WebGPU (Worker)')
-            : `ORT: WASM SIMD (${state.numThreads}T)`,
+          formatBackendBadge(state.backend, state.precision, state.useMtp, msg.mtpK, state.numThreads),
           'ok',
         );
         setBadge(els.badgeModels, `Models: Ready (${modelLabelForDir(msg.modelRoot)})`, 'ok');
-        setProgress(0, 'Ready. Drop a sheet music image or PDF.', 'Ready');
+        setProgress(
+          0,
+          state.conversionMode === 'combine'
+            ? 'Ready. Add 1 PDF or image per instrument part.'
+            : 'Ready. Drop a sheet music image or PDF.',
+          'Ready',
+        );
         updateConvertButtonState();
         break;
 
@@ -348,16 +426,52 @@ function initWorker() {
   };
 
   const params = new URLSearchParams(location.search);
-  const forceBackend = params.get('backend') || undefined;
   const modelKey = params.get('model') || DEFAULT_MODEL_KEY;
   const modelDir = MODEL_DIRS[modelKey] || MODEL_DIRS[DEFAULT_MODEL_KEY];
-  if (els.modelPicker) {
-    els.modelPicker.value = MODEL_DIRS[modelKey] ? modelKey : DEFAULT_MODEL_KEY;
-    els.modelPicker.addEventListener('change', () => {
-      params.set('model', els.modelPicker.value);
-      location.search = params.toString();
-    });
+
+  if (!pickersBound) {
+    state.precisionMode = resolveInitialPrecisionMode(params);
+    if (els.modelPicker) {
+      els.modelPicker.value = MODEL_DIRS[modelKey] ? modelKey : DEFAULT_MODEL_KEY;
+      els.modelPicker.addEventListener('change', () => {
+        const nextParams = new URLSearchParams(location.search);
+        nextParams.set('model', els.modelPicker.value);
+        location.search = nextParams.toString();
+      });
+    }
+    if (els.precisionPicker) {
+      els.precisionPicker.value = state.precisionMode;
+      els.precisionPicker.addEventListener('change', () => {
+        if (state.running) {
+          els.precisionPicker.value = state.precisionMode;
+          showAlert('Cancel or wait for the active conversion to finish before changing precision.', 'warn');
+          return;
+        }
+        const nextMode = normalizePrecisionMode(els.precisionPicker.value);
+        state.precisionMode = nextMode;
+        try {
+          localStorage.setItem(PRECISION_STORAGE_KEY, nextMode);
+        } catch (_) {}
+        const nextParams = new URLSearchParams(location.search);
+        if (nextParams.has('backend') || nextParams.has('precision')) {
+          nextParams.delete('backend');
+          if (nextMode === 'auto') nextParams.delete('precision');
+          else nextParams.set('precision', nextMode);
+          const qs = nextParams.toString();
+          history.replaceState(null, '', qs ? `${location.pathname}?${qs}` : location.pathname);
+        }
+        showAlert('');
+        initWorker();
+      });
+    }
+    pickersBound = true;
   }
+
+  const rawBackendParam = params.get('backend');
+  const forceBackend =
+    state.precisionMode !== 'auto'
+      ? state.precisionMode
+      : (rawBackendParam && !VALID_PRECISION_MODES.has(rawBackendParam.toLowerCase()) ? rawBackendParam : undefined);
   worker.postMessage({ type: 'init', forceBackend, modelDir, modelKey });
 }
 
@@ -397,6 +511,19 @@ function workerCompileBekern(bekern, title) {
       type: 'compile',
       requestId,
       bekern,
+      title,
+    });
+  });
+}
+
+function workerCompileMusicXml(musicXml, title) {
+  const requestId = state.nextRequestId++;
+  return new Promise((resolve, reject) => {
+    state.pendingRequests.set(requestId, { resolve, reject });
+    state.worker.postMessage({
+      type: 'compile-musicxml',
+      requestId,
+      musicXml,
       title,
     });
   });
@@ -792,6 +919,407 @@ async function runConversion() {
 }
 
 // ---------------------------------------------------------------------------
+// Combine Parts -> Full Score mode (Multi-PDF / Multi-Image -> 1 .mscz)
+// ---------------------------------------------------------------------------
+
+function setConversionMode(mode) {
+  const next = mode === 'combine' ? 'combine' : 'single';
+  state.conversionMode = next;
+  const isCombine = next === 'combine';
+
+  if (els.modeSingleBtn) {
+    els.modeSingleBtn.classList.toggle('active', !isCombine);
+    els.modeSingleBtn.setAttribute('aria-selected', String(!isCombine));
+  }
+  if (els.modeCombineBtn) {
+    els.modeCombineBtn.classList.toggle('active', isCombine);
+    els.modeCombineBtn.setAttribute('aria-selected', String(isCombine));
+  }
+  if (els.singleModePanel) els.singleModePanel.classList.toggle('hidden', isCombine);
+  if (els.combineModePanel) els.combineModePanel.classList.toggle('hidden', !isCombine);
+  if (els.singleFileLabel) els.singleFileLabel.classList.toggle('hidden', isCombine);
+  if (els.singleCameraLabel) els.singleCameraLabel.classList.toggle('hidden', isCombine);
+  if (els.partsAddLabel) els.partsAddLabel.classList.toggle('hidden', !isCombine);
+
+  if (isCombine) {
+    renderPartsList();
+    const totalPages = state.parts.reduce((acc, p) => acc + (p.pageCount || 1), 0);
+    if (state.parts.length > 0) {
+      els.imgMeta.textContent = `${state.parts.length} part${state.parts.length === 1 ? '' : 's'} · ${totalPages} page${totalPages === 1 ? '' : 's'}`;
+      els.imgMeta.classList.remove('hidden');
+    } else {
+      els.imgMeta.classList.add('hidden');
+    }
+  } else if (!state.inputKind) {
+    els.imgMeta.classList.add('hidden');
+  }
+  updateConvertButtonState();
+}
+
+function loadImageElementFromFile(file) {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onerror = () => reject(new Error(`Failed to read ${file.name}`));
+    reader.onload = () => {
+      const img = new Image();
+      img.onerror = () => reject(new Error(`Failed to decode image ${file.name}`));
+      img.onload = () => resolve(img);
+      img.src = reader.result;
+    };
+    reader.readAsDataURL(file);
+  });
+}
+
+async function addPartFiles(fileList) {
+  if (!fileList || !fileList.length) return;
+  showAlert('');
+  let added = 0;
+
+  for (const file of Array.from(fileList)) {
+    const idx = state.parts.length;
+    const defaultName = cleanPartNameFromFilename(file.name, idx);
+    try {
+      if (isPdfFile(file)) {
+        setProgress(0, `Loading part PDF "${file.name}"…`, 'Loading PDF');
+        const pdfjsLib = await loadPdfJs();
+        const arrayBuffer = await file.arrayBuffer();
+        const pdfDoc = await pdfjsLib.getDocument({ data: new Uint8Array(arrayBuffer) }).promise;
+        state.parts.push({
+          id: state.nextPartId++,
+          file,
+          kind: 'pdf',
+          name: defaultName,
+          pdfDoc,
+          image: null,
+          pageCount: pdfDoc.numPages,
+          status: 'idle',
+        });
+        added++;
+      } else if (file.type.startsWith('image/')) {
+        const img = await loadImageElementFromFile(file);
+        state.parts.push({
+          id: state.nextPartId++,
+          file,
+          kind: 'image',
+          name: defaultName,
+          pdfDoc: null,
+          image: img,
+          pageCount: 1,
+          status: 'idle',
+        });
+        added++;
+      } else {
+        showAlert(`Skipped "${file.name}" — only PDF or image files are supported.`, 'warn');
+      }
+    } catch (err) {
+      console.error('Failed to load part file:', file.name, err);
+      showAlert(`Could not load "${file.name}": ${err.message}`, 'error');
+    }
+  }
+
+  if (added > 0) {
+    if (!els.scoreTitle.value.trim()) {
+      els.scoreTitle.value = 'Combined Full Score';
+    }
+    state.loadedFileStem = (els.scoreTitle.value.trim() || 'combined-full-score')
+      .toLowerCase()
+      .replace(/[^a-z0-9]+/g, '-')
+      .replace(/^-+|-+$/g, '') || 'combined-full-score';
+    renderPartsList();
+    const totalPages = state.parts.reduce((acc, p) => acc + (p.pageCount || 1), 0);
+    els.imgMeta.textContent = `${state.parts.length} part${state.parts.length === 1 ? '' : 's'} · ${totalPages} page${totalPages === 1 ? '' : 's'}`;
+    els.imgMeta.classList.remove('hidden');
+    if (state.modelsReady) {
+      setProgress(
+        0,
+        `${state.parts.length} part(s) queued (${totalPages} page(s)). Click "Convert & Combine" to build one .mscz.`,
+        'Ready',
+      );
+    }
+  }
+  updateConvertButtonState();
+}
+
+function renderPartsList() {
+  if (!els.partsList) return;
+  els.partsList.innerHTML = '';
+
+  state.parts.forEach((part, idx) => {
+    const row = document.createElement('div');
+    row.className = `part-row${part.status === 'active' ? ' active' : part.status === 'done' ? ' done' : ''}`;
+
+    const badge = document.createElement('span');
+    badge.className = 'part-idx';
+    badge.textContent = `P${idx + 1}`;
+
+    const input = document.createElement('input');
+    input.type = 'text';
+    input.className = 'part-name-input';
+    input.value = part.name;
+    input.maxLength = 64;
+    input.disabled = state.running;
+    input.setAttribute('aria-label', `Part ${idx + 1} name`);
+    input.addEventListener('input', () => {
+      part.name = input.value;
+    });
+
+    const meta = document.createElement('span');
+    meta.className = 'part-meta';
+    meta.textContent = part.kind === 'pdf' ? `PDF · ${part.pageCount}p` : 'IMG · 1p';
+
+    const actions = document.createElement('div');
+    actions.className = 'part-actions';
+
+    const btnUp = document.createElement('button');
+    btnUp.type = 'button';
+    btnUp.className = 'part-icon-btn';
+    btnUp.title = 'Move part up';
+    btnUp.textContent = '↑';
+    btnUp.disabled = state.running || idx === 0;
+    btnUp.addEventListener('click', () => {
+      if (idx === 0 || state.running) return;
+      [state.parts[idx - 1], state.parts[idx]] = [state.parts[idx], state.parts[idx - 1]];
+      renderPartsList();
+    });
+
+    const btnDown = document.createElement('button');
+    btnDown.type = 'button';
+    btnDown.className = 'part-icon-btn';
+    btnDown.title = 'Move part down';
+    btnDown.textContent = '↓';
+    btnDown.disabled = state.running || idx === state.parts.length - 1;
+    btnDown.addEventListener('click', () => {
+      if (idx >= state.parts.length - 1 || state.running) return;
+      [state.parts[idx], state.parts[idx + 1]] = [state.parts[idx + 1], state.parts[idx]];
+      renderPartsList();
+    });
+
+    const btnRemove = document.createElement('button');
+    btnRemove.type = 'button';
+    btnRemove.className = 'part-icon-btn remove';
+    btnRemove.title = 'Remove part';
+    btnRemove.textContent = '✕';
+    btnRemove.disabled = state.running;
+    btnRemove.addEventListener('click', () => {
+      if (state.running) return;
+      state.parts.splice(idx, 1);
+      renderPartsList();
+      const totalPages = state.parts.reduce((acc, p) => acc + (p.pageCount || 1), 0);
+      if (state.parts.length > 0) {
+        els.imgMeta.textContent = `${state.parts.length} part${state.parts.length === 1 ? '' : 's'} · ${totalPages} page${totalPages === 1 ? '' : 's'}`;
+      } else {
+        els.imgMeta.classList.add('hidden');
+      }
+      updateConvertButtonState();
+    });
+
+    actions.appendChild(btnUp);
+    actions.appendChild(btnDown);
+    actions.appendChild(btnRemove);
+
+    row.appendChild(badge);
+    row.appendChild(input);
+    row.appendChild(meta);
+    row.appendChild(actions);
+    els.partsList.appendChild(row);
+  });
+}
+
+async function runCombinePartsConversion() {
+  if (!state.modelsReady || state.running || state.parts.length === 0) return;
+
+  state.running = true;
+  state.cancelRequested = false;
+  showAlert('');
+  els.btnConvert.disabled = true;
+  els.btnCancel.classList.remove('hidden');
+  els.btnDownloadMscz.disabled = true;
+  els.btnDownloadXml.disabled = true;
+  for (const p of state.parts) p.status = 'idle';
+  renderPartsList();
+
+  const t0 = performance.now();
+  const maxDim = state.maxDim || 1280;
+  const totalPagesAll = state.parts.reduce((acc, p) => acc + (p.pageCount || 1), 0);
+  let completedPages = 0;
+
+  const elapsedTimer = setInterval(() => {
+    const s = (performance.now() - t0) / 1000;
+    els.statElapsed.textContent = `${s.toFixed(1)} s`;
+  }, 100);
+  state.activeElapsedTimer = elapsedTimer;
+
+  try {
+    const compiledParts = [];
+    const bekernSections = [];
+    let totalTokens = 0;
+    let totalSystems = 0;
+    let totalDecodeMs = 0;
+    let totalDroppedMeasures = 0;
+
+    for (let partIdx = 0; partIdx < state.parts.length; partIdx++) {
+      if (state.cancelRequested) break;
+      const part = state.parts[partIdx];
+      const partName = (part.name || '').trim() || `Part ${partIdx + 1}`;
+      part.status = 'active';
+      renderPartsList();
+
+      const pageBekerns = [];
+      let prevTailState = null;
+
+      for (let pageIdx = 1; pageIdx <= part.pageCount; pageIdx++) {
+        if (state.cancelRequested) break;
+
+        const basePct = (completedPages / Math.max(1, totalPagesAll)) * 90;
+        const spanPct = 90 / Math.max(1, totalPagesAll);
+        const prefix = `Part ${partIdx + 1}/${state.parts.length} (${partName}) · Page ${pageIdx}/${part.pageCount} — `;
+
+        let nchw;
+        let targetW;
+        let targetH;
+
+        if (part.kind === 'pdf') {
+          setProgress(
+            basePct + spanPct * 0.05,
+            `${prefix}Rendering PDF page (max_dim=${maxDim})…`,
+            `Part ${partIdx + 1}/${state.parts.length}`,
+          );
+          const rendered = await renderPdfPageToNchw(part.pdfDoc, pageIdx, maxDim);
+          nchw = rendered.nchw;
+          targetW = rendered.targetW;
+          targetH = rendered.targetH;
+        } else {
+          setProgress(
+            basePct + spanPct * 0.05,
+            `${prefix}Preprocessing image (max_dim=${maxDim})…`,
+            `Part ${partIdx + 1}/${state.parts.length}`,
+          );
+          const prep = preprocessImageToNchw(part.image, maxDim);
+          nchw = prep.nchw;
+          targetW = prep.targetW;
+          targetH = prep.targetH;
+        }
+
+        if (state.cancelRequested) break;
+
+        const pageRes = await workerRecognizePage(
+          nchw,
+          targetW,
+          targetH,
+          pageIdx,
+          part.pageCount,
+          (prog) => {
+            const overallPct = basePct + (prog.pct / 100) * spanPct;
+            els.statTokens.textContent = String(totalTokens + (prog.tokens || 0));
+            els.statSystems.textContent = String(totalSystems + (prog.systems || 0));
+            if (prog.tokPerSec > 0) {
+              els.statSpeed.textContent = `${prog.tokPerSec.toFixed(1)} tok/s`;
+            }
+            setProgress(
+              overallPct,
+              prog.stage === 'encoding'
+                ? `${prefix}Encoding (${state.backend.toUpperCase()})…`
+                : `${prefix}Decoding system ${prog.systems} (${prog.tokens} tokens)…`,
+              `Part ${partIdx + 1}/${state.parts.length}`,
+            );
+          },
+          prevTailState,
+        );
+
+        if (pageRes.cancelled || state.cancelRequested) {
+          setProgress(0, 'Cancelled by user.', 'Cancelled');
+          return;
+        }
+
+        if (pageRes.bekern && pageRes.bekern.trim()) {
+          pageBekerns.push(pageRes.bekern.trim());
+        }
+        prevTailState = pageRes.tailState || prevTailState;
+        totalTokens += pageRes.tokens || 0;
+        totalSystems += pageRes.systems || 0;
+        totalDecodeMs += pageRes.decodeMs || 0;
+        completedPages++;
+      }
+
+      if (state.cancelRequested) break;
+
+      const partBekern = pageBekerns.join(' <sys> ');
+      bekernSections.push(`% === PART ${partIdx + 1}: ${partName} ===\n${partBekern}`);
+
+      setProgress(
+        90 + ((partIdx + 1) / state.parts.length) * 4,
+        `Compiling Part ${partIdx + 1}/${state.parts.length} (${partName}) to MusicXML…`,
+        'Compiling Parts',
+      );
+      const compiled = await workerCompileBekern(partBekern, partName);
+      totalDroppedMeasures += Number(compiled.droppedMeasures || 0);
+      compiledParts.push({
+        name: partName,
+        musicXml: compiled.musicXml,
+      });
+
+      part.status = 'done';
+      renderPartsList();
+    }
+
+    if (state.cancelRequested) {
+      setProgress(0, 'Cancelled by user.', 'Cancelled');
+      return;
+    }
+
+    const title = (els.scoreTitle.value || 'Combined Full Score').trim();
+    state.loadedFileStem =
+      title.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '') || 'combined-full-score';
+
+    els.bekernText.value = bekernSections.join('\n\n');
+    els.bekernSummaryMeta.textContent = `${totalTokens} tokens (${compiledParts.length} parts)`;
+    els.statTokens.textContent = String(totalTokens);
+    els.statSystems.textContent = String(totalSystems);
+
+    setProgress(95, `Merging ${compiledParts.length} part(s) into a single full score…`, 'Combining');
+    const combined = combineMusicXmlParts(compiledParts, { title });
+
+    setProgress(97, 'Packing combined full score to .mscz via mscz-rs WASM…', 'Packing .mscz');
+    const packed = await workerCompileMusicXml(combined.musicXml, title);
+    const msczBytes = new Uint8Array(packed.msczBuffer);
+
+    state.lastMsczBytes = msczBytes;
+    state.lastMusicXml = combined.musicXml;
+
+    els.btnDownloadMscz.disabled = false;
+    els.btnDownloadXml.disabled = false;
+    const dropSuffix =
+      totalDroppedMeasures > 0 ? ` · ${totalDroppedMeasures} malformed measure(s) dropped` : '';
+    els.msczSize.textContent = `Full score (${combined.partCount} parts, ${combined.totalStaves} staves) · ${formatBytes(msczBytes.length)}${dropSuffix}`;
+    els.xmlSize.textContent = `MusicXML 3.1 partwise · ${formatBytes(new TextEncoder().encode(combined.musicXml).length)}${dropSuffix}`;
+
+    const totalS = (performance.now() - t0) / 1000;
+    const decS = Math.max(0.001, totalDecodeMs / 1000);
+    els.statElapsed.textContent = `${totalS.toFixed(1)} s`;
+    els.statSpeed.textContent = `${(totalTokens / decS).toFixed(1)} tok/s`;
+
+    setProgress(
+      100,
+      `Done in ${totalS.toFixed(1)} s — combined ${combined.partCount} part(s) (${combined.totalStaves} staves, ${combined.maxMeasures} measures) into one .mscz.`,
+      'Done',
+    );
+  } catch (err) {
+    console.error('Combine parts failed:', err);
+    showAlert(`Combine parts failed: ${err.message}`, 'error');
+    setProgress(0, 'Error while combining parts.', 'Error');
+  } finally {
+    clearInterval(elapsedTimer);
+    if (state.activeElapsedTimer === elapsedTimer) {
+      state.activeElapsedTimer = null;
+    }
+    state.running = false;
+    els.btnCancel.classList.add('hidden');
+    renderPartsList();
+    updateConvertButtonState();
+  }
+}
+
+// ---------------------------------------------------------------------------
 // File input handling (Images + PDFs)
 // ---------------------------------------------------------------------------
 
@@ -940,7 +1468,53 @@ els.cameraInput.addEventListener('change', (e) => {
   if (e.target.files?.length) handleSelectedFile(e.target.files[0]);
 });
 
-els.btnConvert.addEventListener('click', runConversion);
+if (els.modeSingleBtn) {
+  els.modeSingleBtn.addEventListener('click', () => {
+    if (!state.running) setConversionMode('single');
+  });
+}
+if (els.modeCombineBtn) {
+  els.modeCombineBtn.addEventListener('click', () => {
+    if (!state.running) setConversionMode('combine');
+  });
+}
+if (els.partsDropZone && els.partsFileInput) {
+  els.partsDropZone.addEventListener('click', () => els.partsFileInput.click());
+  els.partsDropZone.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter' || e.key === ' ') {
+      e.preventDefault();
+      els.partsFileInput.click();
+    }
+  });
+  els.partsDropZone.addEventListener('dragover', (e) => {
+    e.preventDefault();
+    els.partsDropZone.classList.add('drag-over');
+  });
+  els.partsDropZone.addEventListener('dragleave', () => {
+    els.partsDropZone.classList.remove('drag-over');
+  });
+  els.partsDropZone.addEventListener('drop', (e) => {
+    e.preventDefault();
+    els.partsDropZone.classList.remove('drag-over');
+    if (e.dataTransfer.files?.length) {
+      addPartFiles(e.dataTransfer.files);
+    }
+  });
+  els.partsFileInput.addEventListener('change', (e) => {
+    if (e.target.files?.length) {
+      addPartFiles(e.target.files);
+      e.target.value = '';
+    }
+  });
+}
+
+els.btnConvert.addEventListener('click', () => {
+  if (state.conversionMode === 'combine') {
+    runCombinePartsConversion();
+  } else {
+    runConversion();
+  }
+});
 els.btnCancel.addEventListener('click', () => {
   state.cancelRequested = true;
   if (state.worker) {

@@ -1,0 +1,158 @@
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import { fileURLToPath } from 'node:url';
+import path from 'node:path';
+import {
+  combineMusicXmlParts,
+  cleanPartNameFromFilename,
+  escapeXml,
+} from './score_combiner.js';
+import { initMsczWasm, musicXmlToMscz } from './wasm/mscz_wasm.js';
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+
+function makeSingleStaffXml(partName, measureCount, beats = 4, beatType = 4) {
+  const measures = [];
+  for (let m = 1; m <= measureCount; m++) {
+    const attrs =
+      m === 1
+        ? `
+      <attributes>
+        <divisions>4</divisions>
+        <key><fifths>0</fifths></key>
+        <time><beats>${beats}</beats><beat-type>${beatType}</beat-type></time>
+        <clef><sign>G</sign><line>2</line></clef>
+      </attributes>`
+        : '';
+    measures.push(`    <measure number="${m}">${attrs}
+      <note><pitch><step>C</step><octave>5</octave></pitch><duration>${beats * 4}</duration><type>whole</type></note>
+    </measure>`);
+  }
+  return `<?xml version="1.0" encoding="UTF-8"?>
+<score-partwise version="3.1">
+  <part-list>
+    <score-part id="P1"><part-name>${escapeXml(partName)}</part-name></score-part>
+  </part-list>
+  <part id="P1">
+${measures.join('\n')}
+  </part>
+</score-partwise>`;
+}
+
+function makePianoTwoStaffXml(partName, measureCount) {
+  const measures = [];
+  for (let m = 1; m <= measureCount; m++) {
+    const attrs =
+      m === 1
+        ? `
+      <attributes>
+        <divisions>4</divisions>
+        <key><fifths>0</fifths></key>
+        <time><beats>4</beats><beat-type>4</beat-type></time>
+        <staves>2</staves>
+        <clef number="1"><sign>G</sign><line>2</line></clef>
+        <clef number="2"><sign>F</sign><line>4</line></clef>
+      </attributes>`
+        : '';
+    measures.push(`    <measure number="${m}">${attrs}
+      <note><pitch><step>E</step><octave>4</octave></pitch><duration>16</duration><voice>1</voice><type>whole</type><staff>1</staff></note>
+      <backup><duration>16</duration></backup>
+      <note><pitch><step>C</step><octave>3</octave></pitch><duration>16</duration><voice>2</voice><type>whole</type><staff>2</staff></note>
+    </measure>`);
+  }
+  return `<?xml version="1.0" encoding="UTF-8"?>
+<score-partwise version="3.1">
+  <part-list>
+    <score-part id="P1"><part-name>${escapeXml(partName)}</part-name></score-part>
+  </part-list>
+  <part id="P1">
+${measures.join('\n')}
+  </part>
+</score-partwise>`;
+}
+
+async function main() {
+  // 1. Filename cleaning
+  assert.equal(cleanPartNameFromFilename('01_piano_grand_staff.pdf', 0), 'Piano Grand Staff');
+  assert.equal(cleanPartNameFromFilename('violin-1.png', 1), 'Violin 1');
+  assert.equal(cleanPartNameFromFilename('', 2), 'Part 3');
+  console.log('[PASS] Test 1: cleanPartNameFromFilename');
+
+  // 2. Combine 1-staff Melody + 2-staff Piano + 1-staff Cello with unequal measure counts
+  const melodyXml = makeSingleStaffXml('Violin', 2);
+  const pianoXml = makePianoTwoStaffXml('Piano', 4);
+  const celloXml = makeSingleStaffXml('Cello', 1);
+
+  const combined = combineMusicXmlParts(
+    [
+      { name: 'Violin & Voice', musicXml: melodyXml },
+      { name: 'Piano', musicXml: pianoXml },
+      { name: 'Cello', musicXml: celloXml },
+    ],
+    { title: 'Trio in C <Op. 1>' },
+  );
+
+  assert.equal(combined.partCount, 3);
+  assert.equal(combined.totalStaves, 4, 'Violin(1) + Piano(2) + Cello(1) = 4 staves');
+  assert.equal(combined.maxMeasures, 4);
+  assert.equal(combined.partSummaries[0].paddedMeasures, 2);
+  assert.equal(combined.partSummaries[1].staves, 2);
+  assert.equal(combined.partSummaries[1].paddedMeasures, 0);
+  assert.equal(combined.partSummaries[2].paddedMeasures, 3);
+
+  assert.ok(combined.musicXml.includes('<work-title>Trio in C &lt;Op. 1&gt;</work-title>'));
+  assert.ok(combined.musicXml.includes('<score-part id="P1"><part-name>Violin &amp; Voice</part-name></score-part>'));
+  assert.ok(combined.musicXml.includes('<score-part id="P2"><part-name>Piano</part-name></score-part>'));
+  assert.ok(combined.musicXml.includes('<score-part id="P3"><part-name>Cello</part-name></score-part>'));
+  assert.ok(combined.musicXml.includes('<staves>2</staves>'));
+  assert.ok(combined.musicXml.includes('<clef number="2"><sign>F</sign><line>4</line></clef>'));
+  console.log('[PASS] Test 2: combineMusicXmlParts (1-staff + 2-staff Piano + Cello, unequal measures)');
+
+  // 3. Padding a shorter 2-staff Piano part inserts rests on BOTH staves with <backup>
+  const shortPiano = makePianoTwoStaffXml('Piano', 1);
+  const longFlute = makeSingleStaffXml('Flute', 3);
+  const combined2 = combineMusicXmlParts(
+    [
+      { name: 'Flute', musicXml: longFlute },
+      { name: 'Piano', musicXml: shortPiano },
+    ],
+    { title: 'Duo' },
+  );
+  assert.equal(combined2.maxMeasures, 3);
+  assert.equal(combined2.partSummaries[1].paddedMeasures, 2);
+  const p2Block = combined2.musicXml.split('<part id="P2">')[1];
+  assert.ok(p2Block.includes('<staff>1</staff>'), 'padded piano measure has staff 1 rest');
+  assert.ok(p2Block.includes('<staff>2</staff>'), 'padded piano measure has staff 2 rest');
+  assert.ok(p2Block.includes('<backup><duration>16</duration></backup>'), 'padded piano measure has backup between staves');
+  console.log('[PASS] Test 3: multi-staff Piano padding preserves both staves + <backup>');
+
+  // 4. Empty / invalid inputs throw clearly
+  assert.throws(() => combineMusicXmlParts([]), /No parts provided/);
+  assert.throws(() => combineMusicXmlParts([{ name: 'Bad', musicXml: '<empty/>' }]), /valid MusicXML/);
+  console.log('[PASS] Test 4: error handling on empty/invalid inputs');
+
+  // 5. Real mscz-rs WASM musicXmlToMscz end-to-end compilation of combined 3-part (4-staff) score!
+  const wasmPath = path.join(__dirname, 'wasm', 'mscz_wasm.wasm');
+  const wasmBytes = fs.readFileSync(wasmPath);
+  await initMsczWasm(wasmBytes);
+  const msczBytes = musicXmlToMscz(combined.musicXml, 'Trio in C');
+  assert.ok(msczBytes instanceof Uint8Array);
+  assert.ok(msczBytes.length > 200, `Expected valid .mscz ZIP > 200 bytes, got ${msczBytes.length}`);
+  assert.equal(msczBytes[0], 0x50, 'ZIP magic P');
+  assert.equal(msczBytes[1], 0x4b, 'ZIP magic K');
+  assert.equal(msczBytes[2], 0x03, 'ZIP magic 0x03');
+  assert.equal(msczBytes[3], 0x04, 'ZIP magic 0x04');
+
+  const msczBytes2 = musicXmlToMscz(combined2.musicXml, 'Duo');
+  assert.ok(msczBytes2.length > 200);
+  assert.equal(msczBytes2[0], 0x50);
+  assert.equal(msczBytes2[1], 0x4b);
+  console.log(`[PASS] Test 5: real mscz_wasm.wasm musicXmlToMscz compiled 3-part 4-staff score (${msczBytes.length} B) & 2-part padded-piano score (${msczBytes2.length} B)`);
+
+  console.log('ALL score_combiner TESTS PASSED (5/5)');
+}
+
+main().catch((err) => {
+  console.error(err);
+  process.exit(1);
+});
