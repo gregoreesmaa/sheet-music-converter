@@ -2454,7 +2454,7 @@ _STATE_TOKEN_WEIGHT_CACHE: Dict[Tuple[int, float, torch.device, torch.dtype], to
 _CE_TOKEN_WEIGHT_CACHE: Dict[Tuple[int, float, float, float, torch.device, torch.dtype], torch.Tensor] = {}
 
 # Structural anchor tokens (Iter 16 ordering supervision): system/staff separators + all barlines.
-_STRUCT_TOKEN_EXACT: Tuple[str, ...] = ("<sys>", "<staff>", "bar")
+_STRUCT_TOKEN_EXACT: Tuple[str, ...] = ("<sys>", "<staff>", "bar", "<pickup>")
 _STRUCT_TOKEN_PREFIXES: Tuple[str, ...] = ("bar-", "voice-")
 _STRUCT_TOKEN_EXCLUDE: Tuple[str, ...] = ("bar-rest",)
 _PSEUDO_DOMAIN_VALUES = frozenset({"real_hw_pseudo", "rism_pseudo", "pseudo_hw"})
