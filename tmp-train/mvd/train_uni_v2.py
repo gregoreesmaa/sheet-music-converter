@@ -288,6 +288,10 @@ def _build_cfg_from_args(
         cfg_overrides["soft_band_cross_attn"] = True
     if bool(getattr(args, "visual_gated_xattn", False)):
         cfg_overrides["visual_gated_xattn"] = True
+    if getattr(args, "rope_coord_scale_y", None) is not None:
+        cfg_overrides["rope_coord_scale_y"] = float(args.rope_coord_scale_y)
+    if bool(getattr(args, "staff_geometry_field", False)):
+        cfg_overrides["staff_geometry_field"] = True
     vision_backbone = str(getattr(args, "vision_backbone", "aniso_hybrid") or "aniso_hybrid").strip().lower()
     if vision_backbone != "aniso_hybrid":
         cfg_overrides["vision_backbone"] = vision_backbone
@@ -7119,6 +7123,21 @@ def build_arg_parser() -> argparse.ArgumentParser:
         action="store_true",
         default=False,
         help="Opt-in EXP-V3-05 zero-init SDPA-safe Visual-Evidence-Gated Cross-Attention residual (6 params/layer)",
+    )
+    p.add_argument(
+        "--rope-coord-scale-y",
+        dest="rope_coord_scale_y",
+        type=float,
+        default=None,
+        help="Opt-in EXP-V3-03 anisotropic Y-axis RoPE coord_scale (e.g. 256.0 while X stays 128.0; 0 extra params)",
+    )
+    p.add_argument(
+        "--staff-geometry-field",
+        "--use-staff-geom-field",
+        dest="staff_geometry_field",
+        action="store_true",
+        default=False,
+        help="Opt-in EXP-V3-03 inference-active ~0.33M StaffGeometryField + zero-init FiLM into encoder tokens",
     )
     p.add_argument("--sys-count-loss-weight", type=float, default=0.15)
     p.add_argument("--staff-seg-loss-weight", type=float, default=0.20)

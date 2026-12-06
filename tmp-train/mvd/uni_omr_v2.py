@@ -550,6 +550,9 @@ class UniOMRv2Config:
     soft_band_cross_attn: bool = False
     # EXP-V3-05: Opt-in zero-init Visual-Evidence-Gated Cross-Attention Residual.
     visual_gated_xattn: bool = False
+    # EXP-V3-03: Opt-in anisotropic Y-RoPE scale & inference-active StaffGeometryField + zero-init FiLM.
+    rope_coord_scale_y: Optional[float] = None
+    staff_geometry_field: bool = False
 
     # Wave-A EXP-A01: opt-in zero-init ColumnarStaffRectifier (+0.08M, default False)
     enable_staff_rectifier: bool = False
@@ -649,6 +652,10 @@ class UniOMRv2Config:
         self.vertical_conv_sys_count = bool(self.vertical_conv_sys_count)
         self.soft_band_cross_attn = bool(self.soft_band_cross_attn)
         self.visual_gated_xattn = bool(self.visual_gated_xattn)
+        self.rope_coord_scale_y = (
+            float(self.rope_coord_scale_y) if self.rope_coord_scale_y is not None else None
+        )
+        self.staff_geometry_field = bool(self.staff_geometry_field)
 
     def resolved_pad_id(self) -> int:
         """Return explicit ``pad_id`` if set, else bekern-full/legacy fallback."""
@@ -1412,11 +1419,13 @@ class AspectNormalizedRoPE2D(nn.Module):
         base: float = 10000.0,
         coord_scale: float = 128.0,
         rope_jitter: float = 0.0,
+        coord_scale_y: Optional[float] = None,
     ) -> None:
         super().__init__()
         if head_dim % 4 != 0:
             raise ValueError(f"AspectNormalizedRoPE2D requires head_dim % 4 == 0, got {head_dim}")
         self.coord_scale = float(coord_scale)
+        self.coord_scale_y = float(coord_scale_y) if coord_scale_y is not None else float(coord_scale)
         self.rope_jitter = float(max(0.0, rope_jitter))
         half_dim = head_dim // 2
         inv_freq = 1.0 / (base ** (torch.arange(0, half_dim, 2, dtype=torch.float32) / half_dim))
@@ -1445,7 +1454,7 @@ class AspectNormalizedRoPE2D(nn.Module):
             xs = torch.arange(w_p, device=device, dtype=torch.float32)
             y_norm = ys / float(max(1, h_p - 1))
             x_norm = xs / float(max(1, w_p - 1))
-            fy = (y_norm * self.coord_scale).unsqueeze(-1) * inv_f
+            fy = (y_norm * self.coord_scale_y).unsqueeze(-1) * inv_f
             fx = (x_norm * self.coord_scale).unsqueeze(-1) * inv_f
             fy_2d = fy[:, None, :].expand(h_p, w_p, -1)
             fx_2d = fx[None, :, :].expand(h_p, w_p, -1)
@@ -1457,7 +1466,7 @@ class AspectNormalizedRoPE2D(nn.Module):
 
             cy = torch.tensor([(h_p - 1) * 0.5], device=device, dtype=torch.float32) / float(max(1, h_p - 1))
             cx = torch.tensor([(w_p - 1) * 0.5], device=device, dtype=torch.float32) / float(max(1, w_p - 1))
-            fyc = (cy * self.coord_scale).unsqueeze(-1) * inv_f
+            fyc = (cy * self.coord_scale_y).unsqueeze(-1) * inv_f
             fxc = (cx * self.coord_scale).unsqueeze(-1) * inv_f
             emb_c_half = torch.stack([fyc, fxc], dim=-1).flatten(-2)
             cos_ch = emb_c_half.cos().to(dtype)
@@ -1534,7 +1543,7 @@ class AspectNormalizedRoPE2D(nn.Module):
             shift_x = (torch.rand(bcast_shape, device=coords.device, dtype=torch.float32) * 2.0 - 1.0) * (0.5 * j)
             y_norm = y_norm * scale_y + shift_y
             x_norm = x_norm * scale_x + shift_x
-        fy = (y_norm * self.coord_scale).unsqueeze(-1) * inv_f
+        fy = (y_norm * self.coord_scale_y).unsqueeze(-1) * inv_f
         fx = (x_norm * self.coord_scale).unsqueeze(-1) * inv_f
         # Interleaved [y0, x0, y1, x1, ...] across rotary frequencies
         emb_half = torch.stack([fy, fx], dim=-1).flatten(-2)
@@ -2245,7 +2254,15 @@ class HybridAxialMergerEncoder(nn.Module):
             base=cfg.rope_base,
             coord_scale=cfg.rope_coord_scale,
             rope_jitter=cfg.rope_jitter,
+            coord_scale_y=getattr(cfg, "rope_coord_scale_y", None),
         )
+        # EXP-V3-03: Zero-init FiLM modulation from StaffGeometryField (4ch -> gamma, beta)
+        if bool(getattr(cfg, "staff_geometry_field", False)):
+            self.geom_film: Optional[nn.Linear] = nn.Linear(4, 2 * d_model, bias=True)
+            nn.init.zeros_(self.geom_film.weight)
+            nn.init.zeros_(self.geom_film.bias)
+        else:
+            self.geom_film = None
         self.register_tokens: Optional[nn.Parameter] = (
             nn.Parameter(torch.randn(1, cfg.n_register_tokens, d_model) * 0.02)
             if cfg.n_register_tokens > 0
@@ -2358,6 +2375,7 @@ class HybridAxialMergerEncoder(nn.Module):
         images: Optional[torch.Tensor] = None,
         keep_ratio_override: Optional[float] = None,
         p2: Optional[torch.Tensor] = None,
+        geom_4ch: Optional[torch.Tensor] = None,
     ) -> Tuple[Tuple[torch.Tensor, torch.Tensor, torch.Tensor], Dict[str, Any]]:
         """Encode ``(B, D, H', W')`` into DeepStack multi-level memory
         ``mem_levels = (mem_post_merger, mem_global_mid, mem_final)``, each
@@ -2395,6 +2413,19 @@ class HybridAxialMergerEncoder(nn.Module):
         router_info["axial_grid_hw"] = (H_p, W_p)
 
         # DeepStack Level 0: post-merger fine-grained visual tokens (same routed indices K <= 3,072)
+        if self.geom_film is not None and geom_4ch is not None:
+            gh, gw = int(router_info["grid_hw"][0]), int(router_info["grid_hw"][1])
+            g_pool = F.adaptive_avg_pool2d(geom_4ch.to(routed_tokens.dtype), (gh, gw))  # (B, 4, gh, gw)
+            g_flat = g_pool.flatten(2).transpose(1, 2)  # (B, gh*gw, 4)
+            k_idx = router_info["kept_idx"]
+            g_routed = g_flat.gather(1, k_idx.unsqueeze(-1).expand(-1, -1, 4))
+            n_bg_g = int(router_info["n_bg_summary"])
+            if n_bg_g > 0:
+                g_routed = torch.cat(
+                    (g_routed, g_routed.new_zeros((g_routed.shape[0], n_bg_g, 4))), dim=1
+                )
+            gamma_g, beta_g = self.geom_film(g_routed.to(self.geom_film.weight.dtype)).chunk(2, dim=-1)
+            routed_tokens = routed_tokens * (1.0 + gamma_g.to(routed_tokens.dtype)) + beta_g.to(routed_tokens.dtype)
         mem_post_merger = routed_tokens
 
         # Aspect-Normalized Interleaved 2D-RoPE Global Attention
@@ -2597,6 +2628,44 @@ class StaffSegHead(nn.Module):
         p3_up = F.interpolate(self.p3_proj(p3), size=p2.shape[-2:], mode="bilinear", align_corners=False)
         fused = torch.cat([self.p2_proj(p2), p3_up], dim=1)
         return self.head(fused)
+
+
+class StaffGeometryField(nn.Module):
+    """EXP-V3-03: Inference-active ``~0.33M`` 4-channel staff geometry field on ``P2 (/4) + P3 (/8)``.
+
+    Predicts ``(staff_logit, sin_phase, cos_phase, log_sp)`` at ``H/4 x W/4``.
+    Preserved across ``strip_aux_heads()`` when ``cfg.staff_geometry_field=True``.
+    """
+
+    def __init__(self, p2_ch: int, p3_ch: int, mid_ch: int = 128) -> None:
+        super().__init__()
+        g = _group_count(mid_ch, 8)
+        self.p2_proj = nn.Conv2d(p2_ch, mid_ch // 2, kernel_size=1, bias=False)
+        self.p3_proj = nn.Conv2d(p3_ch, mid_ch // 2, kernel_size=1, bias=False)
+        self.block1 = nn.Sequential(
+            nn.Conv2d(mid_ch, mid_ch, kernel_size=3, padding=1, bias=False),
+            GroupNorm(g, mid_ch),
+            nn.SiLU(inplace=True),
+        )
+        self.block2 = nn.Sequential(
+            nn.Conv2d(mid_ch, mid_ch, kernel_size=3, padding=1, bias=False),
+            GroupNorm(g, mid_ch),
+            nn.SiLU(inplace=True),
+        )
+        self.out_conv = nn.Conv2d(mid_ch, 4, kernel_size=1, bias=True)
+
+    def forward(self, p2: torch.Tensor, p3: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
+        """Returns ``(staff_seg_logits (B, 1, H/4, W/4), geom_4ch (B, 4, H/4, W/4))``."""
+        p3_up = F.interpolate(self.p3_proj(p3), size=p2.shape[-2:], mode="bilinear", align_corners=False)
+        h = torch.cat([self.p2_proj(p2), p3_up], dim=1)
+        h = h + self.block1(h)
+        h = h + self.block2(h)
+        raw = self.out_conv(h)
+        staff_logits = raw[:, 0:1]
+        sin_cos = F.normalize(raw[:, 1:3], dim=1, eps=1e-4)
+        log_sp = raw[:, 3:4]
+        geom_4ch = torch.cat([torch.sigmoid(staff_logits), sin_cos, log_sp], dim=1)
+        return staff_logits, geom_4ch
 
 
 class StrokeHogHead(nn.Module):
@@ -4539,11 +4608,14 @@ class UniOMRv2Net(nn.Module):
             if c.soft_band_cross_attn
             else None
         )
-        self.staff_seg_head: Optional[StaffSegHead] = (
-            StaffSegHead(self.backbone.p2_ch, self.backbone.p3_ch)
-            if (self.backbone is not None and c.use_staff_seg_aux)
-            else None
-        )
+        if self.backbone is not None and c.staff_geometry_field:
+            self.staff_seg_head: Optional[nn.Module] = StaffGeometryField(
+                self.backbone.p2_ch, self.backbone.p3_ch
+            )
+        elif self.backbone is not None and c.use_staff_seg_aux:
+            self.staff_seg_head = StaffSegHead(self.backbone.p2_ch, self.backbone.p3_ch)
+        else:
+            self.staff_seg_head = None
         self.stroke_hog_head: Optional[StrokeHogHead] = (
             StrokeHogHead(self.backbone.p2_ch, n_bins=8)
             if (self.backbone is not None and c.use_stroke_hog_head)
@@ -4695,7 +4767,8 @@ class UniOMRv2Net(nn.Module):
         self.sys_y_head = None
         self.sys_count_head = None
         self.sys_staff_bar_head = None
-        self.staff_seg_head = None
+        if not bool(getattr(self.cfg, "staff_geometry_field", False)):
+            self.staff_seg_head = None
         self.stroke_hog_head = None
         do_strip_text = (not bool(self.cfg.bekern_full)) if strip_text_head is None else bool(strip_text_head)
         if do_strip_text:
@@ -4744,7 +4817,10 @@ class UniOMRv2Net(nn.Module):
 
         need_vprofile = self.vprofile_struct_head is not None
         need_p2_pack = bool(getattr(self.cfg, "p2_subpatch_pack", False))
-        need_pyramid = need_vprofile or need_p2_pack or (
+        need_geom_field = bool(getattr(self.cfg, "staff_geometry_field", False)) and isinstance(
+            self.staff_seg_head, StaffGeometryField
+        )
+        need_pyramid = need_vprofile or need_p2_pack or need_geom_field or (
             want_aux and ((self.staff_seg_head is not None) or (self.stroke_hog_head is not None))
         )
 
@@ -4754,11 +4830,17 @@ class UniOMRv2Net(nn.Module):
             feat_2d = self.backbone(images, return_pyramid=False)
             p2 = p3 = None
 
+        seg_logits_for_vp: Optional[torch.Tensor] = None
+        geom_4ch: Optional[torch.Tensor] = None
+        if need_geom_field and p2 is not None and p3 is not None and isinstance(self.staff_seg_head, StaffGeometryField):
+            seg_logits_for_vp, geom_4ch = self.staff_seg_head(p2, p3)
+
         mem_levels, router_info = self.encoder(
             feat_2d,
             images=images,
             keep_ratio_override=keep_ratio_override,
             p2=p2 if need_p2_pack else None,
+            geom_4ch=geom_4ch,
         )
         mem_final = mem_levels[-1]
 
@@ -4781,8 +4863,10 @@ class UniOMRv2Net(nn.Module):
             "vprofile_sys_pred": None,
             "vprofile_staves_pred": None,
         }
-        seg_logits_for_vp: Optional[torch.Tensor] = None
-        if (want_aux or need_vprofile) and self.staff_seg_head is not None and p2 is not None and p3 is not None:
+        if seg_logits_for_vp is not None:
+            if want_aux:
+                aux_enc["staff_seg_logits"] = seg_logits_for_vp
+        elif (want_aux or need_vprofile) and self.staff_seg_head is not None and p2 is not None and p3 is not None:
             seg_logits_for_vp = self.staff_seg_head(p2, p3)
             if want_aux:
                 aux_enc["staff_seg_logits"] = seg_logits_for_vp
