@@ -2209,11 +2209,12 @@ def run_photo_degrade_cpu(
     out_dir: pathlib.Path,
     seed: int,
     photo_degrade_bin: pathlib.Path = PHOTO_DEGRADE_BIN,
+    profile_mix: Optional[str] = "variance_v4",
 ) -> Tuple[Optional[pathlib.Path], Optional[str]]:
-    """Run `photo-degrade.exe --cpu --format jpeg --max-width 2480 --suffix _photo` (NEVER GPU!).
+    """Run `photo-degrade.exe --cpu --format jpeg --max-width 2480 --suffix _photo --profile-mix variance_v4` (NEVER GPU!).
 
     Enforces a post-degrade hard clamp `width <= MAX_IMAGE_WIDTH` so rotation/framing expansion can
-    never exceed 2480px.
+    never exceed 2480px. Pass `profile_mix=None` or `"none"` to opt out of `--profile-mix`.
     """
     out_dir.mkdir(parents=True, exist_ok=True)
     env = build_isolated_env()
@@ -2233,6 +2234,8 @@ def run_photo_degrade_cpu(
         "--seed",
         str(seed & 0x7FFFFFFF),
     ]
+    if profile_mix and str(profile_mix).strip().lower() not in ("none", "off", ""):
+        cmd.extend(["--profile-mix", str(profile_mix).strip()])
     r = subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=120)
     if r.returncode != 0:
         err = (r.stderr or r.stdout or f"rc={r.returncode}").strip()
@@ -3706,6 +3709,7 @@ def finalize_rendered_page(
     photo_rate: float,
     xml_stats: Dict[str, Any],
     run_svg_audit: bool = False,
+    photo_profile_mix: Optional[str] = "variance_v4",
 ) -> Tuple[Optional[Dict[str, Any]], Optional[Dict[str, Any]], Optional[str]]:
     """Export per-system `bekern --full`, run Gate 5.3, optionally photo-degrade, build 14-field canonical row."""
     cand = rp["cand"]
@@ -3750,7 +3754,9 @@ def finalize_rendered_page(
 
     if degraded:
         deg_seed = stream_seed(master_seed, "photo_degrade", p_stem) & 0x7FFFFFFF
-        photo_jpg, perr = run_photo_degrade_cpu(final_img, final_img.parent, deg_seed)
+        photo_jpg, perr = run_photo_degrade_cpu(
+            final_img, final_img.parent, deg_seed, profile_mix=photo_profile_mix
+        )
         if photo_jpg and not perr:
             final_img.unlink(missing_ok=True)
             final_img = photo_jpg
@@ -4160,7 +4166,15 @@ def run_pipeline(args: argparse.Namespace) -> Dict[str, Any]:
                 break
             xstats = next((x["xml_stats"] for x in osmd_selected if x["score_stem"] == rp["page_stem"].rsplit("_p", 1)[0]), {})
             row, sa, ferr = finalize_rendered_page(
-                rp, out_dir, sidecar_dir, args.seed, mscz_rs_commit, args.photo_rate, xstats, run_svg_audit=save_svg
+                rp,
+                out_dir,
+                sidecar_dir,
+                args.seed,
+                mscz_rs_commit,
+                args.photo_rate,
+                xstats,
+                run_svg_audit=save_svg,
+                photo_profile_mix=getattr(args, "photo_profile_mix", "variance_v4"),
             )
             if row:
                 all_rows.append(row)
@@ -4234,7 +4248,15 @@ def run_pipeline(args: argparse.Namespace) -> Dict[str, Any]:
             st_key = rp["page_stem"].rsplit("_p", 1)[0]
             xstats = next((x["xml_stats"] for x in ms_jobs if x["score_stem"] == st_key), {})
             row, sa, ferr = finalize_rendered_page(
-                rp, out_dir, sidecar_dir, args.seed, mscz_rs_commit, args.photo_rate, xstats, run_svg_audit=save_svg
+                rp,
+                out_dir,
+                sidecar_dir,
+                args.seed,
+                mscz_rs_commit,
+                args.photo_rate,
+                xstats,
+                run_svg_audit=save_svg,
+                photo_profile_mix=getattr(args, "photo_profile_mix", "variance_v4"),
             )
             if row:
                 all_rows.append(row)
@@ -4276,7 +4298,15 @@ def run_pipeline(args: argparse.Namespace) -> Dict[str, Any]:
                 break
             rp["cand"] = s["cand"]
             row, sa, ferr = finalize_rendered_page(
-                rp, out_dir, sidecar_dir, args.seed, mscz_rs_commit, args.photo_rate, s["xml_stats"], run_svg_audit=save_svg
+                rp,
+                out_dir,
+                sidecar_dir,
+                args.seed,
+                mscz_rs_commit,
+                args.photo_rate,
+                s["xml_stats"],
+                run_svg_audit=save_svg,
+                photo_profile_mix=getattr(args, "photo_profile_mix", "variance_v4"),
             )
             if row:
                 all_rows.append(row)
@@ -4431,6 +4461,12 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     ap.add_argument("--musescore-weight", type=float, default=0.30, help="Live renderer weight for MuseScore 4 (default 0.30)")
     ap.add_argument("--osmd-weight", type=float, default=0.10, help="Live renderer weight for OSMD (default 0.10)")
     ap.add_argument("--photo-rate", type=float, default=0.65)
+    ap.add_argument(
+        "--photo-profile-mix",
+        type=str,
+        default="variance_v4",
+        help="photo-degrade --profile-mix preset (default: variance_v4; pass 'none' to opt out)",
+    )
     ap.add_argument("--landscape-rate", type=float, default=0.34, help="Target landscape page fraction (VARIANCE.md §2.2: 0.30-0.38)")
     ap.add_argument("--concert-pitch-rate", type=float, default=0.30, help="Concert-pitch share vs transposed (VARIANCE.md §1.3: 30/70)")
     ap.add_argument("--doubling-rate", type=float, default=0.03, help="Mid-piece doubling injection rate (VARIANCE.md §1.3: >=2-3%%)")

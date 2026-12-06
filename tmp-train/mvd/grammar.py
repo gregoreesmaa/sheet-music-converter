@@ -31,6 +31,29 @@ OCTAVES = frozenset(
     [str(n) for n in range(9)] + (['-1'] if '-1' in data.TOKEN_TO_ID else [])
 )
 ALTERS = frozenset(['a-2', 'a-1', 'a1', 'a2'])
+_STEP_SEMITONE = {'C': 0, 'D': 2, 'E': 4, 'F': 5, 'G': 7, 'A': 9, 'B': 11}
+_ALTER_SEMITONE = {'a-2': -2, 'a-1': -1, 'a1': 1, 'a2': 2}
+
+
+def _pitch_to_midi(step, oct_int, alter_int=0):
+    """Convert (step, octave_int, alter_int) to MIDI pitch number (C4 = 60)."""
+    return (int(oct_int) + 1) * 12 + _STEP_SEMITONE[step] + int(alter_int)
+
+
+def _normalize_pitch_tuple(pitch):
+    """Normalize a (step, oct, alter) tuple into (str, int, int)."""
+    if len(pitch) == 2:
+        step, oct_v = pitch
+        alt_v = 0
+    else:
+        step, oct_v, alt_v = pitch
+    if alt_v is None:
+        alt_i = 0
+    elif isinstance(alt_v, str):
+        alt_i = _ALTER_SEMITONE[alt_v] if alt_v in _ALTER_SEMITONE else int(alt_v)
+    else:
+        alt_i = int(alt_v)
+    return (str(step), int(oct_v), alt_i)
 DOT = 'dot'
 TIE_START = 'tie-start'
 TIE_STOP = 'tie-stop'
@@ -321,6 +344,10 @@ class PrefixState:
                  'in_text_span', 'txt_toks', 'bar_txt_spans',
                  'staff_spanners', 'onset_spanner_starts',
                  'in_hairpin', 'forbid_orphan_hairpin_stop',
+                 'enforce_chord_order', 'enforce_declared_staff_cap',
+                 'ev_step', 'ev_oct', 'ev_alter', 'ev_tie_start', 'ev_tie_stop',
+                 'onset_pitches', 'onset_last_midi',
+                 'open_ties', 'tie_stop_mismatches',
                  'allow_percussion_tab', 'vocab_map')
 
     def __init__(
@@ -332,6 +359,8 @@ class PrefixState:
         max_tokens_per_system=MAX_TOKENS_PER_SYSTEM,
         max_tuplet_depth=1,
         forbid_orphan_hairpin_stop=True,
+        enforce_chord_order=False,
+        enforce_declared_staff_cap=False,
     ):
         self.mode = 'bound'
         self.header_open = True
@@ -428,6 +457,21 @@ class PrefixState:
         # Legacy unnumbered hairpin open state (prevents orphan hairpin-stop tokens)
         self.in_hairpin = False
         self.forbid_orphan_hairpin_stop = bool(forbid_orphan_hairpin_stop)
+        # Opt-in FSA structural guards (RW-07, RW-09, RW-12):
+        # - enforce_chord_order: dedup (step, oct, alter) & enforce non-decreasing MIDI in chords.
+        # - enforce_declared_staff_cap: cap <staff> separators to declared K - 1.
+        # - open_ties / tie_stop_mismatches: track cross-bar (step, oct, alter) tie consistency.
+        self.enforce_chord_order = bool(enforce_chord_order)
+        self.enforce_declared_staff_cap = bool(enforce_declared_staff_cap)
+        self.ev_step = None
+        self.ev_oct = None
+        self.ev_alter = 0
+        self.ev_tie_start = False
+        self.ev_tie_stop = False
+        self.onset_pitches = set()
+        self.onset_last_midi = None
+        self.open_ties = {}
+        self.tie_stop_mismatches = []
         # Gate-D opt-in: percussion/tab grammar transitions (OFF by default).
         self.allow_percussion_tab = bool(allow_percussion_tab)
         if vocab_map is not None:
@@ -520,6 +564,17 @@ class PrefixState:
         c.onset_spanner_starts = self.onset_spanner_starts
         c.in_hairpin = self.in_hairpin
         c.forbid_orphan_hairpin_stop = self.forbid_orphan_hairpin_stop
+        c.enforce_chord_order = self.enforce_chord_order
+        c.enforce_declared_staff_cap = self.enforce_declared_staff_cap
+        c.ev_step = self.ev_step
+        c.ev_oct = self.ev_oct
+        c.ev_alter = self.ev_alter
+        c.ev_tie_start = self.ev_tie_start
+        c.ev_tie_stop = self.ev_tie_stop
+        c.onset_pitches = set(self.onset_pitches)
+        c.onset_last_midi = self.onset_last_midi
+        c.open_ties = {k: set(v) for k, v in self.open_ties.items()}
+        c.tie_stop_mismatches = list(self.tie_stop_mismatches)
         c.allow_percussion_tab = self.allow_percussion_tab
         c.vocab_map = self.vocab_map
         return c
@@ -712,6 +767,92 @@ class PrefixState:
         """Effective declared staff count K (>= 1) for dynamic per-bar/per-system token caps."""
         return max(1, int(self.first_sys_staves or 0), int(self.header_clefs or 0))
 
+    def _max_staff_seps_per_bar(self):
+        """Max `<staff>` separators allowed per bar (RW-09 opt-in declared-K cap)."""
+        if not self.enforce_declared_staff_cap:
+            return MAX_STAVES_PER_BAR
+        declared_k = self._declared_staff_count()
+        return min(MAX_STAVES_PER_BAR, max(0, declared_k - 1))
+
+    def _chord_pitch_ok(self, step, oct_int, alter_int, onset_pitches=None, last_midi=None):
+        """Return True iff (step, oct_int, alter_int) is non-duplicate and >= last_midi."""
+        lm = self.onset_last_midi if last_midi is None else last_midi
+        if lm is None:
+            return True
+        pitches = self.onset_pitches if onset_pitches is None else onset_pitches
+        if (step, oct_int, alter_int) in pitches:
+            return False
+        return _pitch_to_midi(step, oct_int, alter_int) >= lm
+
+    def _chord_oct_ok(self, step, oct_int, onset_pitches=None, last_midi=None):
+        """Return True iff (step, oct_int) can produce at least one valid chord pitch (with or without alter)."""
+        if self._chord_pitch_ok(step, oct_int, 0, onset_pitches, last_midi):
+            return True
+        vm = self.vocab_map
+        for alt_tok, alt_val in _ALTER_SEMITONE.items():
+            if alt_tok in vm and self._chord_pitch_ok(step, oct_int, alt_val, onset_pitches, last_midi):
+                return True
+        return False
+
+    def _chord_step_ok(self, step, onset_pitches=None, last_midi=None):
+        """Return True iff `step` can produce at least one valid chord pitch in `vocab_map`."""
+        vm = self.vocab_map
+        for oct_tok in OCTAVES:
+            if oct_tok in vm and self._chord_oct_ok(step, int(oct_tok), onset_pitches, last_midi):
+                return True
+        return False
+
+    def _can_extend_chord(self):
+        """Return True iff at least one valid next chord pitch exists above the current onset."""
+        if not self.enforce_chord_order:
+            return True
+        if (
+            self.mode in ('pitch-tail', 'tiestart')
+            and self.ev_step is not None
+            and self.ev_oct is not None
+        ):
+            cur_pitch = (self.ev_step, self.ev_oct, self.ev_alter)
+            eff_midi = _pitch_to_midi(*cur_pitch)
+            eff_pitches = (self.onset_pitches | {cur_pitch}) if self.ev_chord else {cur_pitch}
+        else:
+            eff_midi = self.onset_last_midi
+            eff_pitches = self.onset_pitches
+        if eff_midi is None:
+            return True
+        # Fast path: below B8 (MIDI 119), standard octaves always have higher pitches.
+        if eff_midi < 115:
+            return True
+        vm = self.vocab_map
+        for step in STEPS:
+            if step in vm and self._chord_step_ok(step, eff_pitches, eff_midi):
+                return True
+        return False
+
+    def open_ties_for_staff(self, staff_idx=None):
+        """Return frozenset of currently open `(step, oct_int, alter_int)` ties on `staff_idx`."""
+        idx = self.staves_in_bar if staff_idx is None else int(staff_idx)
+        return frozenset(self.open_ties.get(idx, ()))
+
+    def check_tie_stop_consistency(self, pitch=None, staff_idx=None):
+        """Cross-bar `tie-stop` `(step, oct, alter)` consistency helper (RW-12).
+
+        - If ``pitch`` is given (as ``(step, oct, alter)`` or ``(step, oct)``),
+          returns ``True`` iff that exact pitch currently has an open tie on
+          ``staff_idx`` (defaults to ``self.staves_in_bar``).
+        - If ``pitch`` is ``None`` and a pitched note is currently open
+          (``ev_step`` and ``ev_oct`` set), checks whether the current note's
+          exact ``(ev_step, ev_oct, ev_alter)`` matches an open tie on ``staff_idx``.
+        - If ``pitch`` is ``None`` at a boundary, returns ``True`` iff zero
+          ``tie-stop`` pitch mismatches have been observed so far.
+        """
+        idx = self.staves_in_bar if staff_idx is None else int(staff_idx)
+        if pitch is not None:
+            norm = _normalize_pitch_tuple(pitch)
+            return norm in self.open_ties.get(idx, ())
+        if self.ev_step is not None and self.ev_oct is not None:
+            return (self.ev_step, self.ev_oct, self.ev_alter) in self.open_ties.get(idx, ())
+        return len(self.tie_stop_mismatches) == 0
+
     def _effective_max_tokens_per_bar(self):
         """Scale MAX_TOKENS_PER_BAR dynamically by declared staff count K: max(288, 48 * K).
         Leaves 1-6 staff scores 100% identical to 288 while unblocking 12-24 staff scores.
@@ -808,6 +949,14 @@ class PrefixState:
         self.ev_grace = False
         self.ev_mods = 0
         self.ev_alters = 0
+        self.ev_step = None
+        self.ev_oct = None
+        self.ev_alter = 0
+        self.ev_tie_start = False
+        self.ev_tie_stop = False
+        self.onset_pitches = set()
+        self.onset_last_midi = None
+        # NOTE: self.open_ties & self.tie_stop_mismatches deliberately persist across <sys>!
         self.chords_on_onset = 0
         self.grace_run = 0
         self.bar_has_pitched = False
@@ -1198,14 +1347,22 @@ class PrefixState:
             self.ev_grace = False
             self.ev_mods = 0
             self.ev_alters = 0
+            self.ev_step = None
+            self.ev_oct = None
+            self.ev_alter = 0
+            self.ev_tie_start = False
+            self.ev_tie_stop = False
+            self.onset_pitches.clear()
+            self.onset_last_midi = None
             self.chords_on_onset = 0
             self.grace_run = 0
             return 'bound'
         if t == STAFF_SEP:
             if self.has_open_tuplet():
                 raise ValueError('unclosed tuplet before staff separator %r' % t)
-            if self.staves_in_bar >= MAX_STAVES_PER_BAR:
-                raise ValueError('staves per bar cap exceeded (%d)' % MAX_STAVES_PER_BAR)
+            max_seps = self._max_staff_seps_per_bar()
+            if self.staves_in_bar >= max_seps:
+                raise ValueError('staves per bar cap exceeded (%d)' % max_seps)
             self._commit_staff_bar_notes()
             self.staves_in_bar += 1
             self._ensure_staff_spanner()
@@ -1226,6 +1383,13 @@ class PrefixState:
             self.ev_grace = False
             self.ev_mods = 0
             self.ev_alters = 0
+            self.ev_step = None
+            self.ev_oct = None
+            self.ev_alter = 0
+            self.ev_tie_start = False
+            self.ev_tie_stop = False
+            self.onset_pitches.clear()
+            self.onset_last_midi = None
             self.chords_on_onset = 0
             self.grace_run = 0
             return 'bound'
@@ -1248,6 +1412,8 @@ class PrefixState:
             self.opened.add(n)
             self.chords_on_onset = 0
             self.grace_run = 0
+            self.onset_pitches.clear()
+            self.onset_last_midi = None
             self.seg_has_bar_rest = False
             self.onset_spanner_starts = 0
             self.voice_switch_run += 1
@@ -1306,6 +1472,8 @@ class PrefixState:
                 raise ValueError('grace run cap exceeded (%d)' % MAX_CONSECUTIVE_GRACE)
             self.grace_run += 1
             self.chords_on_onset = 0
+            self.onset_pitches.clear()
+            self.onset_last_midi = None
             self._reset_event_guards()
             return 'grace'
         if t in TEXT_TAG_OPENS:
@@ -1346,6 +1514,8 @@ class PrefixState:
                 raise ValueError('dangling chord marker')
             if self.chords_on_onset >= MAX_CHORDS_PER_ONSET:
                 raise ValueError('chord cap exceeded (%d)' % MAX_CHORDS_PER_ONSET)
+            if self.enforce_chord_order and not self._can_extend_chord():
+                raise ValueError('no valid higher chord pitch available')
             self.chords_on_onset += 1
             self.ev_chord = True
             self._reset_event_guards()
@@ -1354,6 +1524,8 @@ class PrefixState:
             self.sys_has_event = True
             self._reset_event_guards()
             self._drain()
+            self.onset_pitches.clear()
+            self.onset_last_midi = None
             if t in DURATIONS:
                 if self._blocks_duration(_WRITTEN_RAT[t]):
                     raise ValueError(
@@ -1368,6 +1540,11 @@ class PrefixState:
                 self.ev_grace = False
                 self.ev_mods = 0
                 self.ev_alters = 0
+                self.ev_step = None
+                self.ev_oct = None
+                self.ev_alter = 0
+                self.ev_tie_start = False
+                self.ev_tie_stop = False
                 self.chords_on_onset = 0
                 self.grace_run = 0
                 self.onset_spanner_starts = 0
@@ -1446,6 +1623,11 @@ class PrefixState:
             self.ev_dots = 0
             self.ev_mods = 0
             self.ev_alters = 0
+            self.ev_step = None
+            self.ev_oct = None
+            self.ev_alter = 0
+            self.ev_tie_start = False
+            self.ev_tie_stop = False
             self.cur_staff_bar_notes.append(t)
             self.mode = 'dur'
         elif self.mode == 'grace':
@@ -1463,6 +1645,11 @@ class PrefixState:
             self.ev_dots = 0
             self.ev_mods = 0
             self.ev_alters = 0
+            self.ev_step = None
+            self.ev_oct = None
+            self.ev_alter = 0
+            self.ev_tie_start = False
+            self.ev_tie_stop = False
             self.ev_grace = True
             self.cur_staff_bar_notes.append(t)
             self.mode = 'dur'
@@ -1482,11 +1669,26 @@ class PrefixState:
             self.ev_dots = 0
             self.ev_mods = 0
             self.ev_alters = 0
+            self.ev_step = None
+            self.ev_oct = None
+            self.ev_alter = 0
+            self.ev_tie_start = False
+            self.ev_tie_stop = False
             self.cur_staff_bar_notes.append(t)
             self.mode = 'dur'
         elif self.mode == 'dur':
             if t not in STEPS:
                 raise ValueError('bad step token %r' % t)
+            if (
+                self.enforce_chord_order
+                and self.ev_chord
+                and self.onset_last_midi is not None
+                and not self._chord_step_ok(t)
+            ):
+                raise ValueError('chord step %r cannot satisfy ascending/dedup order' % t)
+            self.ev_step = t
+            self.ev_oct = None
+            self.ev_alter = 0
             self.bar_has_pitched = True
             self.consec_bar_rest_bars = 0
             self.cur_staff_bar_notes.append(t)
@@ -1494,6 +1696,19 @@ class PrefixState:
         elif self.mode == 'step':
             if t not in OCTAVES:
                 raise ValueError('bad octave token %r' % t)
+            oct_i = int(t)
+            if (
+                self.enforce_chord_order
+                and self.ev_chord
+                and self.onset_last_midi is not None
+                and self.ev_step is not None
+                and not self._chord_oct_ok(self.ev_step, oct_i)
+            ):
+                raise ValueError(
+                    'chord pitch (%s, %d) violates ascending/dedup order (last_midi=%d)'
+                    % (self.ev_step, oct_i, self.onset_last_midi)
+                )
+            self.ev_oct = oct_i
             self.cur_staff_bar_notes.append(t)
             self.mode = 'pitch-tail'
         elif self.mode == 'pitch-tail':
@@ -1501,13 +1716,29 @@ class PrefixState:
                 raise ValueError('second alter in one note')
             if self.strict and t in ALTERS and self.dot_seen:
                 raise ValueError('alter after dot')
+            chord_guard = (
+                self.enforce_chord_order
+                and self.ev_chord
+                and self.onset_last_midi is not None
+                and self.ev_step is not None
+                and self.ev_oct is not None
+            )
             if t in ALTERS or t == DOT:
                 if t in ALTERS:
                     if not self.strict and self.ev_alters >= MAX_ALTERS_LAX:
                         raise ValueError('alter cap exceeded (%d)' % MAX_ALTERS_LAX)
+                    alt_val = _ALTER_SEMITONE[t]
+                    if chord_guard and not self._chord_pitch_ok(self.ev_step, self.ev_oct, alt_val):
+                        raise ValueError(
+                            'chord pitch (%s, %d, %d) violates ascending/dedup order'
+                            % (self.ev_step, self.ev_oct, alt_val)
+                        )
                     self.alter_seen = True
                     self.ev_alters += 1
+                    self.ev_alter = alt_val
                 else:
+                    if chord_guard and not self._chord_pitch_ok(self.ev_step, self.ev_oct, self.ev_alter):
+                        raise ValueError('chord pitch duplicate or descending MIDI before dot')
                     if self.ev_dots >= MAX_DOTS_PER_EVENT:
                         raise ValueError('dot cap exceeded (%d)' % MAX_DOTS_PER_EVENT)
                     self.dot_seen = True
@@ -1518,6 +1749,11 @@ class PrefixState:
                             % (self.vcurs[self.seg]
                                + self._pending_value(), self._active_tsig()))
                 return
+            if chord_guard and not self._chord_pitch_ok(self.ev_step, self.ev_oct, self.ev_alter):
+                raise ValueError(
+                    'chord pitch (%s, %d, %d) violates ascending/dedup order before %r'
+                    % (self.ev_step, self.ev_oct, self.ev_alter, t)
+                )
             if t in MODS or t in SPANNER_MOD_TOKENS or (self.allow_percussion_tab and (
                     t in NOTEHEADS or t in TAB_STRINGS or t in TAB_FRETS)):
                 # Slur/articulation/ornament/cue/xstaff/fermata marks (plus
@@ -1530,9 +1766,11 @@ class PrefixState:
                 self.ev_mods += 1
                 return
             if t == TIE_START:
+                self.ev_tie_start = True
                 self.mode = 'tiestart'
                 return
             if t == TIE_STOP:
+                self.ev_tie_stop = True
                 self._close_event(True)
                 self.mode = 'bound'
                 return
@@ -1540,6 +1778,7 @@ class PrefixState:
             self.mode = self._bound(t)
         elif self.mode == 'tiestart':
             if t == TIE_STOP:
+                self.ev_tie_stop = True
                 self._close_event(True)
                 self.mode = 'bound'
                 return
@@ -1804,6 +2043,38 @@ class PrefixState:
 
     def _close_event(self, placed):
         self.seg_last[self.seg] = placed
+        if placed and self.ev_step is not None and self.ev_oct is not None:
+            pitch = (self.ev_step, self.ev_oct, self.ev_alter)
+            midi = _pitch_to_midi(self.ev_step, self.ev_oct, self.ev_alter)
+            if self.enforce_chord_order and self.ev_chord and self.onset_last_midi is not None:
+                if midi < self.onset_last_midi or pitch in self.onset_pitches:
+                    raise ValueError(
+                        'chord pitch %r (midi %d) violates ascending/dedup order (last=%d)'
+                        % (pitch, midi, self.onset_last_midi)
+                    )
+            if self.ev_chord:
+                self.onset_pitches.add(pitch)
+                self.onset_last_midi = midi
+            else:
+                self.onset_pitches = {pitch}
+                self.onset_last_midi = midi
+            # Cross-bar tie-stop (step, oct, alter) tracking (RW-12).
+            if self.ev_tie_stop:
+                s_ties = self.open_ties.get(self.staves_in_bar)
+                if s_ties and pitch in s_ties:
+                    s_ties.discard(pitch)
+                else:
+                    self.tie_stop_mismatches.append((
+                        self.staves_in_bar,
+                        pitch,
+                        frozenset(s_ties) if s_ties else frozenset(),
+                    ))
+            if self.ev_tie_start:
+                s_ties = self.open_ties.get(self.staves_in_bar)
+                if s_ties is None:
+                    s_ties = set()
+                    self.open_ties[self.staves_in_bar] = s_ties
+                s_ties.add(pitch)
         if self.ev_base_rat is not None:
             # Queued tuplet starts open on this event's segment
             # (mirrors decode.rs: spans drain into every event,
@@ -1830,6 +2101,11 @@ class PrefixState:
         self.ev_grace = False
         self.ev_mods = 0
         self.ev_alters = 0
+        self.ev_step = None
+        self.ev_oct = None
+        self.ev_alter = 0
+        self.ev_tie_start = False
+        self.ev_tie_stop = False
 
     def cycle_forbidden(
         self,
@@ -2008,7 +2284,7 @@ class PrefixState:
                     and self.recent[-1] in BAR_LIKES):
                 allow.add(vm[BAR])
                 allow.update(vm[t] for t in BAR_RIGHT if t in vm)
-            if not open_tup and STAFF_SEP in vm and self.staves_in_bar < MAX_STAVES_PER_BAR:
+            if not open_tup and STAFF_SEP in vm and self.staves_in_bar < self._max_staff_seps_per_bar():
                 allow.add(vm[STAFF_SEP])
             if not open_tup and self.voice_switch_run < MAX_CONSEC_VOICE_SWITCHES:
                 for _vt in VOICES:
@@ -2060,7 +2336,8 @@ class PrefixState:
                 if TUP_CLOSE in vm:
                     allow.add(vm[TUP_CLOSE])
             if (placed if placed is not None else self.seg_last[self.seg]) \
-                    and self.chords_on_onset < MAX_CHORDS_PER_ONSET:
+                    and self.chords_on_onset < MAX_CHORDS_PER_ONSET \
+                    and self._can_extend_chord():
                 allow.add(vm[CHORD])
             if self._header_clef_ok():
                 allow.update(vm[t] for t in CLEFS if t in vm)
@@ -2121,18 +2398,53 @@ class PrefixState:
             allow.update(vm[t] for t in DURATIONS if t in vm)
             return allow, False
         if self.mode == 'dur':
-            allow.update(vm[t] for t in STEPS if t in vm)
+            if self.enforce_chord_order and self.ev_chord and self.onset_last_midi is not None:
+                allow.update(vm[t] for t in STEPS if t in vm and self._chord_step_ok(t))
+            else:
+                allow.update(vm[t] for t in STEPS if t in vm)
             return allow, False
         if self.mode == 'step':
-            allow.update(vm[t] for t in OCTAVES if t in vm)
+            if (
+                self.enforce_chord_order
+                and self.ev_chord
+                and self.onset_last_midi is not None
+                and self.ev_step is not None
+            ):
+                allow.update(
+                    vm[t] for t in OCTAVES
+                    if t in vm and self._chord_oct_ok(self.ev_step, int(t))
+                )
+            else:
+                allow.update(vm[t] for t in OCTAVES if t in vm)
             return allow, False
         if self.mode == 'pitch-tail':
+            chord_guard = (
+                self.enforce_chord_order
+                and self.ev_chord
+                and self.onset_last_midi is not None
+                and self.ev_step is not None
+                and self.ev_oct is not None
+            )
+            if chord_guard and not self._chord_pitch_ok(self.ev_step, self.ev_oct, self.ev_alter):
+                # Current chord pitch is duplicate or below onset_last_midi;
+                # require an alter that makes (ev_step, ev_oct, alt) valid.
+                for t in ALTERS:
+                    if t in vm and self._chord_pitch_ok(self.ev_step, self.ev_oct, _ALTER_SEMITONE[t]):
+                        allow.add(vm[t])
+                return allow, False
             if not (bar_tok_capped or sys_capped):
                 # decode.rs consumes a single optional alter BEFORE the dot
                 # loop; a second alter, or an alter after dots, never parses.
                 if (not (self.strict and (self.alter_seen or self.dot_seen))
                         and (self.strict or self.ev_alters < MAX_ALTERS_LAX)):
-                    allow.update(vm[t] for t in ALTERS if t in vm)
+                    if chord_guard:
+                        for t in ALTERS:
+                            if t in vm and self._chord_pitch_ok(
+                                self.ev_step, self.ev_oct, _ALTER_SEMITONE[t]
+                            ):
+                                allow.add(vm[t])
+                    else:
+                        allow.update(vm[t] for t in ALTERS if t in vm)
                 if self._dot_ok():
                     allow.add(vm[DOT])
                 allow.add(vm[TIE_START])
@@ -2562,3 +2874,43 @@ def canonicalize_measure_voices(tokens):
     if cur_measure:
         out.extend(_canonicalize_single_measure(cur_measure))
     return out
+
+
+def check_tie_stop_consistency(tokens, strict=False):
+    """Audit cross-bar `tie-stop` `(step, oct, alter)` consistency over a token stream (RW-12).
+
+    Walks ``tokens`` with :class:`PrefixState` (handling ``<sys>`` via
+    :meth:`PrefixState.reset_system` and ignoring ``<bos>``/``<eos>``/``<pad>``),
+    tracking open ties by exact ``(step, oct, alter)`` per staff across barlines
+    and system breaks.
+
+    Returns a dict:
+        - ``consistent`` (bool): True iff zero ``tie-stop`` pitch mismatches occurred.
+        - ``mismatches`` (list[tuple[int, tuple[str, int, int], frozenset]]):
+          ``(staff_idx, pitch, open_pitches_on_staff)`` for every unmatched ``tie-stop``.
+        - ``unclosed_ties`` (dict[int, list[tuple[str, int, int]]]):
+          remaining open ties per staff at end of stream.
+        - ``broken`` (bool): True if the token stream raised a grammar error.
+    """
+    st = PrefixState(strict=strict)
+    broken = False
+    for tok in tokens:
+        if tok in ('<bos>', '<eos>', '<pad>'):
+            continue
+        if tok == '<sys>':
+            st.reset_system()
+            continue
+        try:
+            st.step(tok)
+        except ValueError:
+            broken = True
+            break
+    # Flush any final open note in pitch-tail / tiestart so its tie-start is recorded.
+    if not broken and st.mode in ('pitch-tail', 'tiestart'):
+        st._close_event(True)
+    return {
+        'consistent': len(st.tie_stop_mismatches) == 0,
+        'mismatches': list(st.tie_stop_mismatches),
+        'unclosed_ties': {k: sorted(v) for k, v in st.open_ties.items() if v},
+        'broken': broken,
+    }

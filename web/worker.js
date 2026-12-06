@@ -24,6 +24,11 @@ import {
   detectRepetitionLoop,
   computeSafeWebGpuMaxDim,
 } from './v2_runtime.js';
+import {
+  runTextSpanDecodeLoop,
+  isTextSpanOpenToken as isTextOpenToken,
+  TEXT_SPAN_CLOSE_TOKEN,
+} from './text_decoder_runtime.js';
 import { shouldForwardClientLog } from './log_filter.js';
 import { buildStagePayload } from './stage_log.js';
 
@@ -1823,13 +1828,33 @@ function extractSingleStaffTail(chunks) {
   return out;
 }
 
+const FULL_SCHEMA_STRUCTURAL_STARTS = new Set([
+  '<group>',
+  '<part>',
+  '<staff-def>',
+  '<staff>',
+  '<score_meta>',
+]);
+
+function extractLeadingScoreMetaBlock(rawTokens) {
+  if (!Array.isArray(rawTokens) || rawTokens.length === 0) return [];
+  let start = 0;
+  if (rawTokens[start] === '<schema:full>') start += 1;
+  if (rawTokens[start] !== '<score_meta>') return [];
+  const end = rawTokens.indexOf('</score_meta>', start + 1);
+  if (end < 0) return [];
+  return rawTokens.slice(start, end + 1);
+}
+
 export function extractPageTailState(bekernStr) {
   const raw = String(bekernStr ?? '').trim();
   if (!raw) return [];
 
   const rawTokens = raw.split(/\s+/);
+  const leadingScoreMeta = extractLeadingScoreMetaBlock(rawTokens);
   const tokens = [];
   let inPrevState = false;
+  let inScoreMeta = false;
   for (const tok of rawTokens) {
     if (tok === '<prev_state>') {
       inPrevState = true;
@@ -1839,10 +1864,18 @@ export function extractPageTailState(bekernStr) {
       inPrevState = false;
       continue;
     }
-    if (inPrevState || TAIL_SPECIALS.has(tok)) continue;
+    if (tok === '<score_meta>') {
+      inScoreMeta = true;
+      continue;
+    }
+    if (tok === '</score_meta>') {
+      inScoreMeta = false;
+      continue;
+    }
+    if (inPrevState || inScoreMeta || tok === '<schema:full>' || TAIL_SPECIALS.has(tok)) continue;
     tokens.push(tok);
   }
-  if (tokens.length === 0) return [];
+  if (tokens.length === 0) return leadingScoreMeta;
 
   const chunks = [];
   let cur = [];
@@ -1857,7 +1890,7 @@ export function extractPageTailState(bekernStr) {
     }
   }
   if (cur.length > 0) chunks.push(cur);
-  if (chunks.length === 0) return [];
+  if (chunks.length === 0) return leadingScoreMeta;
 
   const nStaves = inferStaffCount(chunks);
   const staffChunks = Array.from({ length: nStaves }, () => []);
@@ -1865,12 +1898,14 @@ export function extractPageTailState(bekernStr) {
     staffChunks[i % nStaves].push(chunks[i]);
   }
 
-  const result = [];
+  const result = leadingScoreMeta.length > 0 ? [...leadingScoreMeta] : [];
+  let hasStaffTail = false;
   for (const sChunks of staffChunks) {
     const sTail = extractSingleStaffTail(sChunks);
     if (sTail.length === 0) continue;
-    if (result.length > 0) result.push('<sys>');
+    if (hasStaffTail) result.push('<sys>');
     result.push(...sTail);
+    hasStaffTail = true;
   }
   return result;
 }
@@ -1883,6 +1918,7 @@ function parseTailStateHeaders(prevTailState) {
 
   const staves = [];
   let cur = { clef: null, key: null, time: null };
+  let inScoreMeta = false;
   const flush = () => {
     if (cur.clef || cur.key || cur.time) {
       staves.push(cur);
@@ -1890,6 +1926,15 @@ function parseTailStateHeaders(prevTailState) {
     cur = { clef: null, key: null, time: null };
   };
   for (const t of toks) {
+    if (t === '<score_meta>') {
+      inScoreMeta = true;
+      continue;
+    }
+    if (t === '</score_meta>') {
+      inScoreMeta = false;
+      continue;
+    }
+    if (inScoreMeta) continue;
     if (t === '<sys>') {
       flush();
     } else if (isValidClef(t)) {
@@ -1905,18 +1950,59 @@ function parseTailStateHeaders(prevTailState) {
 }
 
 /**
- * Carry over omitted Page 2+ headers (time-*, and missing key* / clef-*)
+ * Carry over omitted Page 2+ headers (time-*, missing key* / clef-*, and
+ * Page-1 `<score_meta>...</score_meta>` on `<schema:full>` multi-page uploads)
  * from the previous page's extracted tail state into each system/staff chunk.
  */
 export function applyCrossPageHeaderCarryover(pageBekern, prevTailState) {
   const raw = String(pageBekern ?? '').trim();
   if (!raw) return '';
-  const prevStaves = parseTailStateHeaders(prevTailState);
-  if (prevStaves.length === 0) return raw;
+  const prevToks = Array.isArray(prevTailState)
+    ? prevTailState.map((t) => String(t ?? '').trim()).filter(Boolean)
+    : String(prevTailState ?? '').trim().split(/\s+/).filter(Boolean);
+  const prevScoreMeta = extractLeadingScoreMetaBlock(prevToks);
+  const prevStaves = parseTailStateHeaders(prevToks);
+  if (prevStaves.length === 0 && prevScoreMeta.length === 0) return raw;
+
+  const rawTokens = raw.split(/\s+/).filter(Boolean);
+  const isFullSchema = rawTokens[0] === '<schema:full>';
+  let prefixToks = [];
+  let bodyTokens = rawTokens;
+  let hadLeadingSys = false;
+
+  if (isFullSchema) {
+    let idx = 1;
+    prefixToks.push('<schema:full>');
+    if (rawTokens[idx] === '<score_meta>') {
+      const endMeta = rawTokens.indexOf('</score_meta>', idx + 1);
+      if (endMeta >= 0) {
+        prefixToks.push(...rawTokens.slice(idx, endMeta + 1));
+        idx = endMeta + 1;
+      }
+    } else if (prevScoreMeta.length > 0) {
+      prefixToks.push(...prevScoreMeta);
+    }
+    if (rawTokens[idx] === '<sys>') {
+      hadLeadingSys = true;
+      idx += 1;
+    }
+    bodyTokens = rawTokens.slice(idx);
+  }
+
+  if (prevStaves.length === 0 || bodyTokens.length === 0) {
+    if (!isFullSchema) return raw;
+    const out = [...prefixToks];
+    if (hadLeadingSys) out.push('<sys>');
+    if (bodyTokens.length > 0) out.push(...bodyTokens);
+    return out.join(' ');
+  }
 
   const runningStaves = prevStaves.map((s) => ({ ...s }));
-  const rawSystems = raw.split(/\s*<sys>\s*/).filter(Boolean);
-  if (rawSystems.length === 0) return raw;
+  const rawSystems = bodyTokens.join(' ').split(/\s*<sys>\s*/).filter(Boolean);
+  if (rawSystems.length === 0) {
+    if (!isFullSchema) return raw;
+    return hadLeadingSys ? `${prefixToks.join(' ')} <sys>` : prefixToks.join(' ');
+  }
 
   const outSystems = [];
   for (let idx = 0; idx < rawSystems.length; idx++) {
@@ -1924,38 +2010,44 @@ export function applyCrossPageHeaderCarryover(pageBekern, prevTailState) {
     if (toks.length === 0) continue;
 
     const staff = runningStaves[idx % runningStaves.length];
-    let headerEnd = 0;
-    let leadClef = null;
-    let leadKey = null;
-    let leadTime = null;
-    while (headerEnd < toks.length) {
-      const t = toks[headerEnd];
-      if (isValidClef(t)) {
-        leadClef = t;
-        headerEnd += 1;
-      } else if (isValidKey(t)) {
-        leadKey = t;
-        headerEnd += 1;
-      } else if (isValidTime(t)) {
-        leadTime = t;
-        headerEnd += 1;
-      } else {
-        break;
-      }
-    }
-
     let finalToks;
-    if (leadClef && leadKey && leadTime) {
+    if (isFullSchema && FULL_SCHEMA_STRUCTURAL_STARTS.has(toks[0])) {
+      // Preserve `<schema:full>` structural declarations (`<group>`, `<part>`, `<staff-def>`, `<staff>`)
+      // without prepending raw clef/key/time tokens in front of them.
       finalToks = toks;
     } else {
-      const mergedHeader = [];
-      const effClef = leadClef || staff.clef;
-      const effKey = leadKey || staff.key;
-      const effTime = leadTime || staff.time;
-      if (effClef) mergedHeader.push(effClef);
-      if (effKey) mergedHeader.push(effKey);
-      if (effTime) mergedHeader.push(effTime);
-      finalToks = [...mergedHeader, ...toks.slice(headerEnd)];
+      let headerEnd = 0;
+      let leadClef = null;
+      let leadKey = null;
+      let leadTime = null;
+      while (headerEnd < toks.length) {
+        const t = toks[headerEnd];
+        if (isValidClef(t)) {
+          leadClef = t;
+          headerEnd += 1;
+        } else if (isValidKey(t)) {
+          leadKey = t;
+          headerEnd += 1;
+        } else if (isValidTime(t)) {
+          leadTime = t;
+          headerEnd += 1;
+        } else {
+          break;
+        }
+      }
+
+      if (leadClef && leadKey && leadTime) {
+        finalToks = toks;
+      } else {
+        const mergedHeader = [];
+        const effClef = leadClef || staff.clef;
+        const effKey = leadKey || staff.key;
+        const effTime = leadTime || staff.time;
+        if (effClef) mergedHeader.push(effClef);
+        if (effKey) mergedHeader.push(effKey);
+        if (effTime) mergedHeader.push(effTime);
+        finalToks = [...mergedHeader, ...toks.slice(headerEnd)];
+      }
     }
 
     // Update running staff state across the chunk so mid-page changes propagate.
@@ -1968,7 +2060,10 @@ export function applyCrossPageHeaderCarryover(pageBekern, prevTailState) {
     outSystems.push(finalToks.join(' '));
   }
 
-  return outSystems.join(' <sys> ');
+  const carriedBody = outSystems.join(' <sys> ');
+  if (!isFullSchema) return carriedBody;
+  const head = prefixToks.join(' ');
+  return hadLeadingSys ? `${head} <sys> ${carriedBody}` : `${head} ${carriedBody}`;
 }
 
 /**
@@ -2337,8 +2432,220 @@ const state = {
   modelIo: null,
   encoderSession: null,
   decoderSession: null,
+  textDecoderSession: null,
+  textDecoderFile: null,
+  textDecoderPromise: null,
   cancelRequested: false,
 };
+
+/**
+ * Resolve an optional Layer-3 `text_decoder` ONNX file path from a v2 `manifest.json`
+ * (target-level or top-level). Returns `null` when absent (100% zero-overhead no-op).
+ */
+export function resolveManifestTextDecoderFile(v2Manifest, v2Target = null) {
+  const entry = v2Target?.entry || null;
+  const candidate =
+    entry?.text_decoder_file ||
+    entry?.text_decoder ||
+    v2Manifest?.text_decoder_file ||
+    v2Manifest?.text_decoder ||
+    v2Manifest?.model?.text_decoder_file ||
+    v2Manifest?.model?.text_decoder ||
+    null;
+  if (typeof candidate !== 'string') return null;
+  const trimmed = candidate.trim();
+  return trimmed.length > 0 ? trimmed : null;
+}
+
+async function ensureTextDecoderSession() {
+  if (!state.textDecoderFile || !state.ort) return null;
+  if (state.textDecoderSession) return state.textDecoderSession;
+  if (state.textDecoderPromise) return state.textDecoderPromise;
+  const url = `${state.modelRoot}/${state.textDecoderFile}`;
+  const provider = state.backend === 'webgpu' ? 'webgpu' : 'wasm';
+  const extraOpts = {};
+  if (provider === 'webgpu') {
+    const nLayers = state.vocab?.nDecLayers || 12;
+    const outLoc = { text_logits: 'cpu' };
+    for (let i = 0; i < nLayers; i++) {
+      outLoc[`present_k_${i}`] = 'gpu-buffer';
+      outLoc[`present_v_${i}`] = 'gpu-buffer';
+    }
+    extraOpts.preferredOutputLocation = outLoc;
+  }
+  state.textDecoderPromise = createOrtSessionTimed(state.ort, url, provider, extraOpts, 'text_decoder')
+    .then((sess) => {
+      state.textDecoderSession = sess;
+      return sess;
+    })
+    .catch((err) => {
+      sendWorkerLog('warn', `text_decoder lazy load failed (${url}): ${err?.message || err}`);
+      state.textDecoderPromise = null;
+      return null;
+    });
+  return state.textDecoderPromise;
+}
+
+function disposeTensorSafeWorker(t) {
+  if (t && typeof t.dispose === 'function') {
+    try {
+      t.dispose();
+    } catch (_) {}
+  }
+}
+
+/**
+ * Lazily hydrate empty Layer-3 text spans (`<part_name>`, `<harm>`, `<dir>`,
+ * `<tempo>`, `<reh>`, `<fb>`, `<sys_lyr>`) using `runTextSpanDecodeLoop` when
+ * a model's `manifest.json` provides a `text_decoder` ONNX file.
+ *
+ * 100% zero-overhead no-op when `getTextDecoderSession` is absent or no empty
+ * Layer-3 open spans exist in `tokens`.
+ */
+export async function hydrateLayer3TextSpans({
+  tokens,
+  tokenIds = [],
+  bosId = 1,
+  ort,
+  decoderSession = null,
+  getTextDecoderSession,
+  encOutputs,
+  nLayers,
+  nKvHeads,
+  headDim,
+  kvMode = 'dynamic_slice',
+}) {
+  if (!Array.isArray(tokens) || tokens.length === 0 || typeof getTextDecoderSession !== 'function') {
+    return { tokens, hydratedSpans: 0 };
+  }
+
+  // Locate empty Layer-3 open spans (`<open_tok> </text_span>` or trailing `<open_tok>`).
+  const openIndices = [];
+  for (let i = 0; i < tokens.length; i++) {
+    if (!isTextOpenToken(tokens[i])) continue;
+    const nextTok = tokens[i + 1];
+    if (nextTok === undefined || nextTok === TEXT_SPAN_CLOSE_TOKEN) {
+      openIndices.push(i);
+    }
+  }
+  if (openIndices.length === 0) {
+    return { tokens, hydratedSpans: 0 };
+  }
+
+  const textDecoderSession = await getTextDecoderSession();
+  if (!textDecoderSession) {
+    return { tokens, hydratedSpans: 0 };
+  }
+
+  const crossK = new Array(nLayers);
+  const crossV = new Array(nLayers);
+  for (let i = 0; i < nLayers; i++) {
+    crossK[i] = encOutputs[`cross_k_${i}`];
+    crossV[i] = encOutputs[`cross_v_${i}`];
+  }
+
+  let prefillK = new Array(nLayers);
+  let prefillV = new Array(nLayers);
+  for (let i = 0; i < nLayers; i++) {
+    prefillK[i] = new ort.Tensor('float32', new Float32Array(0), [1, nKvHeads, 0, headDim]);
+    prefillV[i] = new ort.Tensor('float32', new Float32Array(0), [1, nKvHeads, 0, headDim]);
+  }
+
+  const canPrefillMusicKv =
+    Boolean(decoderSession) &&
+    kvMode !== 'static_ring_buffer' &&
+    Array.isArray(tokenIds) &&
+    tokenIds.length >= tokens.length;
+  const fullPrefixIds = canPrefillMusicKv ? [bosId, ...tokenIds] : null;
+  let prefixCursor = 0;
+  let prefillPos = 0;
+  const decodedByIdx = new Map();
+
+  try {
+    for (const openIdx of openIndices) {
+      if (fullPrefixIds) {
+        const targetLen = openIdx + 2; // bosId + tokens[0..openIdx]
+        if (targetLen > prefixCursor) {
+          const chunk = fullPrefixIds.slice(prefixCursor, targetLen);
+          const tokTensor = new ort.Tensor(
+            'int64',
+            BigInt64Array.from(chunk, (id) => BigInt(id)),
+            [1, chunk.length],
+          );
+          const posTensor = new ort.Tensor('int64', BigInt64Array.from([BigInt(prefillPos)]), [1]);
+          const feeds = { token_ids: tokTensor, step_pos: posTensor };
+          for (let i = 0; i < nLayers; i++) {
+            feeds[`past_k_${i}`] = prefillK[i];
+            feeds[`past_v_${i}`] = prefillV[i];
+            feeds[`cross_k_${i}`] = crossK[i];
+            feeds[`cross_v_${i}`] = crossV[i];
+          }
+          try {
+            const out = await decoderSession.run(feeds);
+            const nextK = new Array(nLayers);
+            const nextV = new Array(nLayers);
+            for (let i = 0; i < nLayers; i++) {
+              const pk = out[`present_k_${i}`];
+              const pv = out[`present_v_${i}`];
+              if (prefillK[i] !== pk) disposeTensorSafeWorker(prefillK[i]);
+              if (prefillV[i] !== pv) disposeTensorSafeWorker(prefillV[i]);
+              nextK[i] = pk;
+              nextV[i] = pv;
+            }
+            for (const [k, v] of Object.entries(out)) {
+              if (!k.startsWith('present_k_') && !k.startsWith('present_v_')) {
+                disposeTensorSafeWorker(v);
+              }
+            }
+            prefillK = nextK;
+            prefillV = nextV;
+            prefillPos += chunk.length;
+            prefixCursor = targetLen;
+          } finally {
+            disposeTensorSafeWorker(tokTensor);
+            disposeTensorSafeWorker(posTensor);
+          }
+        }
+      }
+
+      const spanRes = await runTextSpanDecodeLoop({
+        ort,
+        textDecoderSession,
+        openToken: tokens[openIdx],
+        pastK: prefillK,
+        pastV: prefillV,
+        crossK,
+        crossV,
+        stepPos: prefillPos,
+      });
+      if (spanRes && spanRes.text) {
+        decodedByIdx.set(openIdx, spanRes.text);
+      }
+    }
+  } finally {
+    for (let i = 0; i < nLayers; i++) {
+      disposeTensorSafeWorker(prefillK[i]);
+      disposeTensorSafeWorker(prefillV[i]);
+    }
+  }
+
+  if (decodedByIdx.size === 0) {
+    return { tokens, hydratedSpans: 0 };
+  }
+
+  const outTokens = [];
+  for (let i = 0; i < tokens.length; i++) {
+    outTokens.push(tokens[i]);
+    if (decodedByIdx.has(i)) {
+      const payload = decodedByIdx.get(i).split(/\s+/).filter(Boolean);
+      for (const w of payload) outTokens.push(w);
+      if (tokens[i + 1] !== TEXT_SPAN_CLOSE_TOKEN) {
+        outTokens.push(TEXT_SPAN_CLOSE_TOKEN);
+      }
+    }
+  }
+  return { tokens: outTokens, hydratedSpans: decodedByIdx.size };
+}
 
 function normalizeVocab(raw) {
   let idToToken = [];
@@ -2607,8 +2914,12 @@ async function handleInit(msg = {}) {
   // weights + GPU buffers are never leaked across session reloads.
   try { if (state.encoderSession?.release) await state.encoderSession.release(); } catch (_) {}
   try { if (state.decoderSession?.release) await state.decoderSession.release(); } catch (_) {}
+  try { if (state.textDecoderSession?.release) await state.textDecoderSession.release(); } catch (_) {}
   state.encoderSession = null;
   state.decoderSession = null;
+  state.textDecoderSession = null;
+  state.textDecoderFile = null;
+  state.textDecoderPromise = null;
   state.modelsReady = false;
 
   // Model root is selectable per init (default preserves the shipped student):
@@ -2801,6 +3112,7 @@ async function handleInit(msg = {}) {
         state.useMtp = state.mtpK >= 2 && selected.kvMode !== 'static_ring_buffer';
       }
 
+      state.textDecoderFile = resolveManifestTextDecoderFile(v2Manifest, state.v2Target);
       state.modelsReady = true;
       const requestedMaxDim = Math.max(Number(state.vocab.maxDim || state.modelIo.max_dim || 1536), 1536);
       const safeDimInfo = computeSafeWebGpuMaxDim({
@@ -3182,6 +3494,28 @@ async function handleRecognizePage(msg) {
           generatedTokens.length = Math.max(0, loopCheck.cutAt);
         }
       }
+
+      // WebUI-P1: Lazily invoke Layer-3 text_decoder on open text spans ONLY when
+      // manifest.json specifies a text_decoder ONNX file (100% zero-overhead no-op when absent).
+      if (state.textDecoderFile && generatedTokens.length > 0) {
+        const hydrated = await hydrateLayer3TextSpans({
+          tokens: generatedTokens,
+          tokenIds: generatedIds.slice(0, generatedTokens.length),
+          bosId,
+          ort,
+          decoderSession: state.decoderSession,
+          getTextDecoderSession: ensureTextDecoderSession,
+          encOutputs,
+          nLayers,
+          nKvHeads,
+          headDim,
+          kvMode: state.v2Target?.kvMode || 'dynamic_slice',
+        });
+        if (hydrated.hydratedSpans > 0) {
+          generatedTokens.length = 0;
+          for (const t of hydrated.tokens) generatedTokens.push(t);
+        }
+      }
     } else {
       // Optional 1-shot KV-cache prefill for <prev_state> ... </prev_state> (legacy v1)
       const prefillRes = await prefillPrevStateKv({
@@ -3395,7 +3729,7 @@ async function handleRecognizePage(msg) {
 
     const rawFinalTokens = stoppedByLoop ? trimToCleanBoundary(generatedTokens) : generatedTokens;
     const sanitizedRaw = sanitizeBekernForMscz(rawFinalTokens.join(' '), { bekernFull: isBekernFull });
-    const sanitizedBekern = (prevTailState && !isBekernFull)
+    const sanitizedBekern = prevTailState
       ? applyCrossPageHeaderCarryover(sanitizedRaw, prevTailState)
       : sanitizedRaw;
     const tailState = extractPageTailState(sanitizedBekern);

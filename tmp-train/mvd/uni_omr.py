@@ -2918,59 +2918,307 @@ def _apply_composer_scratchouts(
     return out_arr if out_arr is not None else (src_arr if (in_place and src_arr.flags.writeable) else src_arr.copy())
 
 
+def _detect_staff_bands_row_luma(
+    img_or_arr: Union[Image.Image, np.ndarray],
+) -> Tuple[List[Tuple[int, int]], Tuple[int, int]]:
+    """Detect horizontal staff bands ``[(y0, y1), ...]`` and horizontal ink span ``(x_lo, x_hi)`` via row-luma projection."""
+    arr = np.asarray(img_or_arr, dtype=np.uint8)
+    if arr.ndim == 2:
+        h, w = arr.shape
+        step_x = max(1, w // 256)
+        sub = arr[:, ::step_x].astype(np.float32)
+    else:
+        h, w = arr.shape[:2]
+        step_x = max(1, w // 256)
+        sub_rgb = arr[:, ::step_x]
+        sub = (
+            sub_rgb[:, :, 0].astype(np.float32) * 0.299
+            + sub_rgb[:, :, 1].astype(np.float32) * 0.587
+            + sub_rgb[:, :, 2].astype(np.float32) * 0.114
+        )
+    if h < 32 or w < 32:
+        return [], (0, max(0, w - 1))
+
+    row_luma = sub.mean(axis=1)
+    bg = float(np.percentile(row_luma, 85))
+    min_luma = float(row_luma.min())
+    dyn = bg - min_luma
+    if dyn < 4.0:
+        return [], (int(w * 0.08), int(w * 0.92))
+
+    # Row is considered ink-bearing when mean luma drops noticeably below paper background
+    thresh = max(3.5, 0.16 * dyn)
+    ink_rows = (bg - row_luma) >= thresh
+    idx = np.flatnonzero(ink_rows)
+    if idx.size == 0:
+        return [], (int(w * 0.08), int(w * 0.92))
+
+    # Merge adjacent ink rows across staff spaces (up to ~2.2% of page height)
+    max_gap = max(6, int(round(h * 0.022)))
+    bands: List[Tuple[int, int]] = []
+    start = int(idx[0])
+    prev = int(idx[0])
+    for y in idx[1:]:
+        yi = int(y)
+        if yi - prev <= max_gap:
+            prev = yi
+        else:
+            bands.append((start, prev))
+            start = yi
+            prev = yi
+    bands.append((start, prev))
+
+    min_bh = max(6, int(round(h * 0.012)))
+    max_bh = max(min_bh + 4, int(round(h * 0.35)))
+    filtered = [(y0, y1) for (y0, y1) in bands if min_bh <= (y1 - y0 + 1) <= max_bh]
+
+    # Estimate horizontal ink span across detected bands
+    x_lo, x_hi = int(w * 0.08), int(w * 0.92)
+    if filtered:
+        band_mask = np.zeros(h, dtype=bool)
+        for y0, y1 in filtered:
+            band_mask[y0 : y1 + 1] = True
+        col_luma = sub[band_mask].mean(axis=0)
+        col_bg = float(np.percentile(col_luma, 90))
+        col_dyn = col_bg - float(col_luma.min())
+        if col_dyn >= 4.0:
+            c_idx = np.flatnonzero((col_bg - col_luma) >= max(3.0, 0.15 * col_dyn))
+            if c_idx.size >= 4:
+                est_lo = int(c_idx[0]) * step_x
+                est_hi = min(w - 1, int(c_idx[-1]) * step_x)
+                if est_hi - est_lo >= max(32, int(w * 0.25)):
+                    x_lo, x_hi = est_lo, est_hi
+
+    return filtered, (x_lo, x_hi)
+
+
 def _apply_performer_pencil_markup(
     img: Image.Image,
     rng: Any,
     *,
     in_place: bool = False,
 ) -> Image.Image:
-    """Simulate realistic musicians' pencil & translucent highlighter markings on printed scores.
+    """Simulate realistic musicians' pencil (graphite/blue/red) & highlighter markings near staves.
 
-    Draws thin/translucent graphite ovals, underlines, brackets/cut arrows, bowing marks
-    (``V`` / ``Π``) / breath commas, and/or 1-2 translucent highlighter bands while keeping
-    underlying printed notation 100% legible.
+    Detects horizontal staff bands via row-luma projection and places realistic non-GT
+    performer annotations near staves while keeping underlying notation legible and GT unchanged:
+    handwritten fingering digits (``1``–``5``), circled dynamics (``f``/``p``), curved phrasing
+    arcs, cautionary accidentals (``#``/``b``), diagonal bar cross-out ``X``, bowing marks
+    (``V``/``Π``), breath commas, ovals, underlines/brackets/arrows, and translucent highlighter bands.
     """
     out = img if (in_place and img.mode == "RGB") else (img.copy() if img.mode == "RGB" else img.convert("RGB"))
     w, h = out.size
     if w < 48 or h < 48:
         return out
 
+    bands, (x_lo, x_hi) = _detect_staff_bands_row_luma(out)
+    if not bands:
+        # Graceful fallback for blank/uniform test canvases
+        fb_h = max(14, int(round(h * 0.06)))
+        bands = [
+            (max(8, int(round(h * f)) - fb_h // 2), min(h - 9, int(round(h * f)) + fb_h // 2))
+            for f in (0.22, 0.45, 0.68, 0.85)
+        ]
+    x_min = max(8, min(w - 24, x_lo))
+    x_max = max(x_min + 16, min(w - 8, x_hi))
+
     draw = ImageDraw.Draw(out, "RGBA")
     drew_any = False
 
-    def _sample_graphite(alpha_lo: int = 110, alpha_hi: int = 175) -> Tuple[int, int, int, int]:
-        g = rng.randint(75, 135)
-        gr = max(70, min(140, g + rng.randint(-5, 5)))
-        gg = max(70, min(140, g + rng.randint(-4, 4)))
-        gb = max(70, min(142, g + rng.randint(-5, 7)))
-        return (gr, gg, gb, rng.randint(alpha_lo, alpha_hi))
+    def _sample_pencil(alpha_lo: int = 115, alpha_hi: int = 185, allow_color: bool = True) -> Tuple[int, int, int, int]:
+        u = rng.random() if allow_color else 0.0
+        if u < 0.65:
+            # Graphite pencil
+            g = rng.randint(72, 134)
+            gr = max(68, min(140, g + rng.randint(-5, 5)))
+            gg = max(68, min(140, g + rng.randint(-4, 4)))
+            gb = max(68, min(142, g + rng.randint(-5, 7)))
+            return (gr, gg, gb, rng.randint(alpha_lo, alpha_hi))
+        if u < 0.83:
+            # Blue conductor/musician pencil
+            return (
+                rng.randint(32, 74),
+                rng.randint(72, 128),
+                rng.randint(168, 222),
+                rng.randint(alpha_lo, alpha_hi),
+            )
+        # Red conductor/musician pencil
+        return (
+            rng.randint(176, 224),
+            rng.randint(38, 78),
+            rng.randint(38, 76),
+            rng.randint(alpha_lo, alpha_hi),
+        )
 
-    def _draw_hand_oval() -> None:
-        rx = rng.randint(max(6, min(10, w // 16)), max(8, min(28, w // 8)))
-        ry = rng.randint(max(5, min(8, h // 16)), max(7, min(22, h // 8)))
-        cx = rng.randint(rx + 4, max(rx + 4, w - rx - 4))
-        cy = rng.randint(ry + 4, max(ry + 4, h - ry - 4))
+    def _pick_band() -> Tuple[int, int]:
+        return bands[rng.randint(0, len(bands) - 1)]
+
+    def _clamp_pt(px: float, py: float) -> Tuple[int, int]:
+        return (max(0, min(w - 1, int(round(px)))), max(0, min(h - 1, int(round(py)))))
+
+    def _draw_jitter_poly(pts: Sequence[Tuple[float, float]], col: Tuple[int, int, int, int], width: int) -> None:
+        jpts = [_clamp_pt(px + rng.uniform(-0.8, 0.8), py + rng.uniform(-0.8, 0.8)) for (px, py) in pts]
+        if len(jpts) >= 2:
+            draw.line(jpts, fill=col, width=width)
+
+    def _draw_hand_oval_at(cx: int, cy: int, rx: int, ry: int, col: Tuple[int, int, int, int], width: int) -> None:
         n_seg = rng.randint(12, 16)
         pts: List[Tuple[int, int]] = []
         phase = rng.uniform(0.0, 2.0 * math.pi)
         for k in range(n_seg + 2):
             ang = phase + (2.0 * math.pi * k) / n_seg
             jr = rng.uniform(0.88, 1.12)
-            px = int(round(cx + rx * jr * math.cos(ang)))
-            py = int(round(cy + ry * jr * math.sin(ang)))
-            pts.append((max(0, min(w - 1, px)), max(0, min(h - 1, py))))
-        draw.line(pts, fill=_sample_graphite(), width=rng.randint(1, 2))
+            pts.append(_clamp_pt(cx + rx * jr * math.cos(ang), cy + ry * jr * math.sin(ang)))
+        draw.line(pts, fill=col, width=width)
 
-    # 1. Translucent yellow/pink/green highlighter bands (1-2 bands, alpha 0.18-0.32)
-    if rng.random() < 0.45:
+    def _draw_hand_oval() -> None:
+        y0, y1 = _pick_band()
+        bh = max(10, y1 - y0 + 1)
+        rx = rng.randint(max(6, min(10, w // 16)), max(8, min(26, w // 8)))
+        ry = rng.randint(max(5, min(8, bh // 2)), max(7, min(20, max(8, bh))))
+        cx = rng.randint(max(rx + 4, x_min), max(rx + 4, min(w - rx - 4, x_max)))
+        cy = rng.randint(max(ry + 4, y0 - 4), max(ry + 4, min(h - ry - 4, y1 + 4)))
+        _draw_hand_oval_at(cx, cy, rx, ry, _sample_pencil(), rng.randint(1, 2))
+
+    def _draw_fingering_digit(cx: int, cy: int, sz: int, digit: str, col: Tuple[int, int, int, int]) -> None:
+        s = float(max(8, sz))
+        hw = s * 0.34
+        hh = s * 0.50
+        lw = 1 if sz < 14 else rng.randint(1, 2)
+        if digit == "1":
+            _draw_jitter_poly([(cx - hw * 0.55, cy - hh * 0.55), (cx + hw * 0.05, cy - hh), (cx + hw * 0.05, cy + hh)], col, lw)
+            if rng.random() < 0.45:
+                _draw_jitter_poly([(cx - hw * 0.65, cy + hh), (cx + hw * 0.70, cy + hh)], col, lw)
+        elif digit == "2":
+            _draw_jitter_poly(
+                [
+                    (cx - hw * 0.75, cy - hh * 0.55),
+                    (cx - hw * 0.20, cy - hh),
+                    (cx + hw * 0.55, cy - hh * 0.85),
+                    (cx + hw * 0.75, cy - hh * 0.30),
+                    (cx - hw * 0.75, cy + hh),
+                    (cx + hw * 0.80, cy + hh),
+                ],
+                col,
+                lw,
+            )
+        elif digit == "3":
+            _draw_jitter_poly(
+                [
+                    (cx - hw * 0.65, cy - hh * 0.80),
+                    (cx + hw * 0.45, cy - hh),
+                    (cx + hw * 0.70, cy - hh * 0.35),
+                    (cx - hw * 0.10, cy),
+                    (cx + hw * 0.75, cy + hh * 0.40),
+                    (cx + hw * 0.35, cy + hh),
+                    (cx - hw * 0.70, cy + hh * 0.80),
+                ],
+                col,
+                lw,
+            )
+        elif digit == "4":
+            _draw_jitter_poly(
+                [
+                    (cx + hw * 0.20, cy - hh),
+                    (cx - hw * 0.75, cy + hh * 0.20),
+                    (cx + hw * 0.85, cy + hh * 0.20),
+                ],
+                col,
+                lw,
+            )
+            _draw_jitter_poly([(cx + hw * 0.30, cy - hh * 0.90), (cx + hw * 0.30, cy + hh)], col, lw)
+        else:  # "5"
+            _draw_jitter_poly(
+                [
+                    (cx + hw * 0.70, cy - hh),
+                    (cx - hw * 0.65, cy - hh),
+                    (cx - hw * 0.65, cy - hh * 0.05),
+                    (cx + hw * 0.45, cy - hh * 0.05),
+                    (cx + hw * 0.75, cy + hh * 0.45),
+                    (cx + hw * 0.25, cy + hh),
+                    (cx - hw * 0.70, cy + hh * 0.85),
+                ],
+                col,
+                lw,
+            )
+
+    def _draw_circled_dynamic(cx: int, cy: int, sz: int, sym: str, col: Tuple[int, int, int, int]) -> None:
+        s = float(max(10, sz))
+        lw = rng.randint(1, 2)
+        if sym == "f":
+            # Slanted cursive-like f: top hook -> stem -> bottom hook + crossbar
+            _draw_jitter_poly(
+                [
+                    (cx + s * 0.32, cy - s * 0.48),
+                    (cx + s * 0.14, cy - s * 0.54),
+                    (cx + s * 0.02, cy - s * 0.15),
+                    (cx - s * 0.10, cy + s * 0.42),
+                    (cx - s * 0.28, cy + s * 0.50),
+                ],
+                col,
+                lw,
+            )
+            _draw_jitter_poly([(cx - s * 0.24, cy - s * 0.06), (cx + s * 0.26, cy - s * 0.08)], col, lw)
+        else:
+            # Slanted p: descender stem + rounded bowl
+            _draw_jitter_poly([(cx - s * 0.16, cy - s * 0.26), (cx - s * 0.28, cy + s * 0.50)], col, lw)
+            _draw_jitter_poly(
+                [
+                    (cx - s * 0.16, cy - s * 0.22),
+                    (cx + s * 0.18, cy - s * 0.28),
+                    (cx + s * 0.30, cy - s * 0.02),
+                    (cx + s * 0.10, cy + s * 0.18),
+                    (cx - s * 0.20, cy + s * 0.14),
+                ],
+                col,
+                lw,
+            )
+        _draw_hand_oval_at(cx, cy, int(round(s * 0.72)), int(round(s * 0.68)), col, lw)
+
+    def _draw_cautionary_accidental(cx: int, cy: int, sz: int, sym: str, col: Tuple[int, int, int, int]) -> None:
+        s = float(max(9, sz))
+        lw = 1 if sz < 15 else rng.randint(1, 2)
+        if sym == "#":
+            _draw_jitter_poly([(cx - s * 0.16, cy - s * 0.46), (cx - s * 0.22, cy + s * 0.46)], col, lw)
+            _draw_jitter_poly([(cx + s * 0.20, cy - s * 0.48), (cx + s * 0.14, cy + s * 0.44)], col, lw)
+            _draw_jitter_poly([(cx - s * 0.40, cy - s * 0.12), (cx + s * 0.40, cy - s * 0.22)], col, lw)
+            _draw_jitter_poly([(cx - s * 0.42, cy + s * 0.22), (cx + s * 0.38, cy + s * 0.12)], col, lw)
+        else:  # "b"
+            _draw_jitter_poly([(cx - s * 0.18, cy - s * 0.52), (cx - s * 0.20, cy + s * 0.44)], col, lw)
+            _draw_jitter_poly(
+                [
+                    (cx - s * 0.19, cy + s * 0.02),
+                    (cx + s * 0.18, cy - s * 0.06),
+                    (cx + s * 0.26, cy + s * 0.18),
+                    (cx - s * 0.20, cy + s * 0.42),
+                ],
+                col,
+                lw,
+            )
+        if rng.random() < 0.38:
+            # Optional cautionary parentheses (#) / (b)
+            _draw_jitter_poly(
+                [(cx - s * 0.50, cy - s * 0.38), (cx - s * 0.62, cy), (cx - s * 0.50, cy + s * 0.38)],
+                col,
+                1,
+            )
+            _draw_jitter_poly(
+                [(cx + s * 0.50, cy - s * 0.38), (cx + s * 0.62, cy), (cx + s * 0.50, cy + s * 0.38)],
+                col,
+                1,
+            )
+
+    # 1. Translucent yellow/pink/green highlighter bands aligned near staff bands (1-2 bands, alpha 0.18-0.30)
+    if rng.random() < 0.40:
         palette = ((255, 245, 70), (255, 135, 190), (120, 240, 130))
         for _ in range(rng.randint(1, 2)):
             hr, hg, hb = rng.choice(palette)
-            ha = int(round(rng.uniform(0.18, 0.32) * 255.0))
-            band_len = rng.randint(max(24, int(w * 0.08)), max(28, int(w * 0.28)))
+            ha = int(round(rng.uniform(0.18, 0.30) * 255.0))
+            y0_b, y1_b = _pick_band()
+            band_len = rng.randint(max(24, int(w * 0.08)), max(28, int(w * 0.26)))
             band_h = rng.randint(max(8, min(12, h // 24)), max(10, min(24, h // 12)))
-            x0 = rng.randint(max(4, int(w * 0.05)), max(5, w - band_len - max(4, int(w * 0.05))))
-            y0 = rng.randint(max(4, int(h * 0.08)), max(5, h - band_h - max(4, int(h * 0.08))))
+            x0 = rng.randint(x_min, max(x_min, min(w - band_len - 4, x_max - band_len)))
+            y0 = rng.randint(max(4, y0_b - band_h // 2), max(4, min(h - band_h - 4, y1_b - band_h // 2)))
             dy = rng.randint(-4, 4)
             poly = [
                 (x0, y0),
@@ -2981,73 +3229,144 @@ def _apply_performer_pencil_markup(
             draw.polygon(poly, fill=(hr, hg, hb, ha))
         drew_any = True
 
-    # 2. Graphite hand-drawn ovals/circles (1-3)
-    if rng.random() < 0.75:
+    # 2. Handwritten fingering digits (1-5) above/below detected staff bands (1-3)
+    if rng.random() < 0.72:
         for _ in range(rng.randint(1, 3)):
+            y0_b, y1_b = _pick_band()
+            bh = max(10, y1_b - y0_b + 1)
+            sz = max(9, min(18, int(round(bh * rng.uniform(0.32, 0.55)))))
+            above = rng.random() < 0.70
+            cy = (y0_b - max(5, sz // 2 + 2)) if above else (y1_b + max(5, sz // 2 + 2))
+            if cy < sz or cy > h - sz:
+                cy = max(sz, min(h - sz, (y0_b + y1_b) // 2))
+            cx = rng.randint(x_min + 8, max(x_min + 8, x_max - 8))
+            _draw_fingering_digit(cx, cy, sz, rng.choice(("1", "2", "3", "4", "5")), _sample_pencil())
+        drew_any = True
+
+    # 3. Circled dynamics (f / p) below a staff band (1-2)
+    if rng.random() < 0.55:
+        for _ in range(rng.randint(1, 2)):
+            y0_b, y1_b = _pick_band()
+            bh = max(10, y1_b - y0_b + 1)
+            sz = max(11, min(20, int(round(bh * rng.uniform(0.38, 0.62)))))
+            cy = y1_b + max(8, int(round(sz * 0.75)))
+            if cy > h - sz - 4:
+                cy = max(sz + 4, y0_b - max(8, int(round(sz * 0.75))))
+            cx = rng.randint(x_min + 14, max(x_min + 14, x_max - 14))
+            _draw_circled_dynamic(cx, cy, sz, rng.choice(("f", "p")), _sample_pencil())
+        drew_any = True
+
+    # 4. Curved phrasing arcs above/below a staff band (1-2)
+    if rng.random() < 0.58:
+        for _ in range(rng.randint(1, 2)):
+            y0_b, y1_b = _pick_band()
+            bh = max(10, y1_b - y0_b + 1)
+            span = rng.randint(max(32, min(48, w // 8)), max(40, min(150, w // 3)))
+            x0 = rng.randint(x_min, max(x_min, min(w - span - 6, x_max - span)))
+            above = rng.random() < 0.62
+            y_base = (y0_b - rng.randint(3, max(4, min(14, bh // 2)))) if above else (y1_b + rng.randint(3, max(4, min(14, bh // 2))))
+            y_base = max(10, min(h - 10, y_base))
+            arch = rng.uniform(7.0, min(22.0, max(9.0, bh * 0.55))) * (-1.0 if above else 1.0)
+            n_seg = 12
+            pts: List[Tuple[float, float]] = []
+            for k in range(n_seg + 1):
+                t = k / float(n_seg)
+                px = x0 + t * span
+                py = y_base + arch * (4.0 * t * (1.0 - t))
+                pts.append((px, py))
+            _draw_jitter_poly(pts, _sample_pencil(), rng.randint(1, 2))
+        drew_any = True
+
+    # 5. Cautionary accidentals (# / b) near staff bands (1-2)
+    if rng.random() < 0.52:
+        for _ in range(rng.randint(1, 2)):
+            y0_b, y1_b = _pick_band()
+            bh = max(10, y1_b - y0_b + 1)
+            sz = max(10, min(18, int(round(bh * rng.uniform(0.32, 0.52)))))
+            cy = rng.randint(max(sz + 2, y0_b - sz // 2), max(sz + 2, min(h - sz - 2, y1_b + sz // 2)))
+            cx = rng.randint(x_min + 10, max(x_min + 10, x_max - 10))
+            _draw_cautionary_accidental(cx, cy, sz, rng.choice(("#", "b")), _sample_pencil())
+        drew_any = True
+
+    # 6. Diagonal bar cross-out X across a narrow measure slice of a staff band (translucent so GT stays legible)
+    if rng.random() < 0.35:
+        y0_b, y1_b = _pick_band()
+        bh = max(12, y1_b - y0_b + 1)
+        bw = rng.randint(max(18, min(28, w // 12)), max(22, min(58, w // 6)))
+        bx0 = rng.randint(x_min + 4, max(x_min + 4, min(w - bw - 4, x_max - bw)))
+        by0 = max(4, y0_b - 2)
+        by1 = min(h - 5, y1_b + 2)
+        col = _sample_pencil(alpha_lo=95, alpha_hi=150)
+        lw = rng.randint(1, 2)
+        _draw_jitter_poly([(bx0, by0), (bx0 + bw, by1)], col, lw)
+        _draw_jitter_poly([(bx0 + bw, by0), (bx0, by1)], col, lw)
+        drew_any = True
+
+    # 7. Graphite/colored hand-drawn ovals/circles near staves (1-2)
+    if rng.random() < 0.55:
+        for _ in range(rng.randint(1, 2)):
             _draw_hand_oval()
         drew_any = True
 
-    # 3. Underlines, brackets, or cut arrows (1-2)
-    if rng.random() < 0.65:
+    # 8. Underlines, brackets, or cut arrows near staves (1-2)
+    if rng.random() < 0.45:
         for _ in range(rng.randint(1, 2)):
-            col = _sample_graphite()
+            y0_b, y1_b = _pick_band()
+            col = _sample_pencil()
             kind = rng.choice(("underline", "bracket", "arrow"))
             if kind == "underline":
-                ulen = rng.randint(max(20, min(35, w // 6)), max(25, min(140, w // 3)))
-                ux0 = rng.randint(4, max(4, w - ulen - 4))
-                uy0 = rng.randint(8, max(8, h - 8))
+                ulen = rng.randint(max(20, min(35, w // 6)), max(25, min(130, w // 3)))
+                ux0 = rng.randint(x_min, max(x_min, min(w - ulen - 4, x_max - ulen)))
+                uy0 = max(8, min(h - 8, y1_b + rng.randint(2, 8)))
                 n_u = rng.randint(5, 8)
-                pts = [
+                pts_u = [
                     (
                         ux0 + int(round(ulen * k / (n_u - 1))),
                         max(0, min(h - 1, uy0 + rng.randint(-2, 2))),
                     )
                     for k in range(n_u)
                 ]
-                draw.line(pts, fill=col, width=rng.randint(1, 2))
+                draw.line(pts_u, fill=col, width=rng.randint(1, 2))
             elif kind == "bracket":
-                bh = rng.randint(14, min(42, max(15, h // 6)))
-                bw = rng.randint(5, 10)
-                bx = rng.randint(12, max(12, w - 12))
-                by = rng.randint(8, max(8, h - bh - 8))
+                bh_br = max(14, min(42, y1_b - y0_b + 6))
+                bw_br = rng.randint(5, 10)
+                bx = rng.randint(x_min + 6, max(x_min + 6, x_max - 6))
+                by = max(6, min(h - bh_br - 6, y0_b - 2))
                 sgn = 1 if rng.random() < 0.5 else -1
                 draw.line(
-                    [(bx + sgn * bw, by), (bx, by), (bx, by + bh), (bx + sgn * bw, by + bh)],
+                    [(bx + sgn * bw_br, by), (bx, by), (bx, by + bh_br), (bx + sgn * bw_br, by + bh_br)],
                     fill=col,
                     width=rng.randint(1, 2),
                 )
             else:
-                ax0 = rng.randint(12, max(12, w - 24))
-                ay0 = rng.randint(12, max(12, h - 24))
-                adx = rng.choice((-1, 1)) * rng.randint(12, 28)
-                ady = rng.choice((-1, 1)) * rng.randint(10, 22)
+                ax0 = rng.randint(x_min + 8, max(x_min + 8, x_max - 16))
+                ay0 = max(12, min(h - 14, y0_b - rng.randint(2, 12)))
+                adx = rng.choice((-1, 1)) * rng.randint(12, 26)
+                ady = rng.choice((-1, 1)) * rng.randint(8, 18)
                 ax1 = max(2, min(w - 3, ax0 + adx))
                 ay1 = max(2, min(h - 3, ay0 + ady))
                 draw.line([(ax0, ay0), (ax1, ay1)], fill=col, width=rng.randint(1, 2))
-                # Arrowhead ticks at (ax1, ay1)
                 sx = -1 if ax1 >= ax0 else 1
                 sy = -1 if ay1 >= ay0 else 1
                 draw.line([(ax1, ay1), (max(0, min(w - 1, ax1 + sx * 6)), ay1)], fill=col, width=1)
                 draw.line([(ax1, ay1), (ax1, max(0, min(h - 1, ay1 + sy * 6)))], fill=col, width=1)
         drew_any = True
 
-    # 4. Bowing symbols (V, Π) and breath commas (1-3)
-    if rng.random() < 0.65:
-        for _ in range(rng.randint(1, 3)):
-            col = _sample_graphite()
+    # 9. Bowing symbols (V, Π) and breath commas near staves (1-2)
+    if rng.random() < 0.50:
+        for _ in range(rng.randint(1, 2)):
+            y0_b, y1_b = _pick_band()
+            col = _sample_pencil()
             sym = rng.choice(("upbow", "downbow", "comma"))
-            mx = rng.randint(10, max(10, w - 14))
-            my = rng.randint(10, max(10, h - 16))
+            mx = rng.randint(x_min + 8, max(x_min + 8, x_max - 10))
+            my = max(10, min(h - 14, y0_b - rng.randint(4, 12)))
             if sym == "upbow":
-                # V shape
                 draw.line([(mx - 5, my - 6), (mx, my + 6), (mx + 5, my - 6)], fill=col, width=rng.randint(1, 2))
             elif sym == "downbow":
-                # Π shape (thick top bar + 2 legs)
                 draw.line([(mx - 5, my - 5), (mx + 5, my - 5)], fill=col, width=3)
                 draw.line([(mx - 5, my - 5), (mx - 5, my + 5)], fill=col, width=1)
                 draw.line([(mx + 5, my - 5), (mx + 5, my + 5)], fill=col, width=1)
             else:
-                # Breath comma
                 draw.line([(mx + 1, my - 4), (mx + 2, my), (mx - 2, my + 5)], fill=col, width=rng.randint(1, 2))
         drew_any = True
 
@@ -3249,7 +3568,12 @@ def _apply_page_curl(
     return Image.fromarray(warped, mode="L" if is_gray else "RGB") if is_pil else warped
 
 
-def _apply_cast_shadow(img: Union[Image.Image, np.ndarray], rng: Any) -> Union[Image.Image, np.ndarray]:
+def _apply_cast_shadow(
+    img: Union[Image.Image, np.ndarray],
+    rng: Any,
+    *,
+    min_mult_range: Tuple[float, float] = (0.45, 0.78),
+) -> Union[Image.Image, np.ndarray]:
     """Fast soft-edged cast shadow (hand/phone/music-stand) via low-res 64x64 mask upsample."""
     is_pil = isinstance(img, Image.Image)
     if is_pil:
@@ -3285,7 +3609,9 @@ def _apply_cast_shadow(img: Union[Image.Image, np.ndarray], rng: Any) -> Union[I
         half_w = np.float32(rng.uniform(0.08, 0.24))
         mask = np.clip(0.5 - (np.abs(signed_d) - half_w) / penumbra, 0.0, 1.0)
 
-    dark_depth = np.float32(1.0 - rng.uniform(0.45, 0.78))
+    m_lo = max(0.25, min(0.95, float(min_mult_range[0])))
+    m_hi = max(m_lo, min(0.95, float(min_mult_range[1])))
+    dark_depth = np.float32(1.0 - rng.uniform(m_lo, m_hi))
     if is_gray:
         mult_small = np.clip((1.0 - dark_depth * mask) * 255.0, 0.0, 255.0).astype(np.uint8)
     else:
@@ -4703,6 +5029,194 @@ def _estimate_page_edge_fill(arr: np.ndarray) -> Tuple[int, int, int]:
     return (int(round(float(med[0]))), int(round(float(med[1]))), int(round(float(med[2]))))
 
 
+def _apply_verso_bleed_through(
+    img: Union[Image.Image, np.ndarray],
+    rng: Any,
+    *,
+    strength_range: Tuple[float, float] = (0.05, 0.13),
+    in_place: bool = False,
+) -> Union[Image.Image, np.ndarray]:
+    """Subtle horizontally-flipped faint verso bleed-through ghosting (bounded so recto stays legible)."""
+    is_pil = isinstance(img, Image.Image)
+    arr = np.asarray(img if (not is_pil or img.mode == "RGB") else img.convert("RGB"), dtype=np.uint8)
+    h, w = arr.shape[:2]
+    if h < 32 or w < 32:
+        return img
+
+    alpha = float(rng.uniform(max(0.02, strength_range[0]), min(0.18, strength_range[1])))
+    flip_v = rng.random() < 0.15
+    max_dx = max(2, int(round(w * 0.02)))
+    max_dy = max(2, int(round(h * 0.02)))
+    dx = rng.randint(-max_dx, max_dx)
+    dy = rng.randint(-max_dy, max_dy)
+    # Warm sepia-brown paper bleed weighting (blue channel attenuated slightly more than red)
+    tint = np.array([0.92, 1.00, 1.12], dtype=np.float32).reshape(1, 1, 3)
+
+    hw, hh = max(16, w // 2), max(16, h // 2)
+    if _cv2 is not None:
+        gray_small = _cv2.resize(_cv2.cvtColor(arr, _cv2.COLOR_RGB2GRAY), (hw, hh), interpolation=_cv2.INTER_AREA)
+        flipped = _cv2.flip(gray_small, -1 if flip_v else 1)
+        flipped = _cv2.GaussianBlur(flipped, (3, 3), 0.9)
+    else:
+        pil_g = (img if is_pil else Image.fromarray(arr, mode="RGB")).convert("L").resize((hw, hh), Image.Resampling.BILINEAR)
+        pil_g = pil_g.transpose(Image.Transpose.FLIP_LEFT_RIGHT)
+        if flip_v:
+            pil_g = pil_g.transpose(Image.Transpose.FLIP_TOP_BOTTOM)
+        pil_g = pil_g.filter(ImageFilter.GaussianBlur(radius=0.9))
+        flipped = np.asarray(pil_g, dtype=np.uint8)
+
+    paper_ref = float(np.percentile(flipped, 85))
+    ink_def = np.clip(paper_ref - flipped.astype(np.float32), 0.0, 255.0)
+    # Shift without wraparound (zero-pad vacated edge)
+    sdx = int(round(dx * 0.5))
+    sdy = int(round(dy * 0.5))
+    if sdx != 0 or sdy != 0:
+        shifted = np.zeros_like(ink_def)
+        sx0, sx1 = max(0, -sdx), min(hw, hw - sdx)
+        sy0, sy1 = max(0, -sdy), min(hh, hh - sdy)
+        tx0, tx1 = max(0, sdx), min(hw, hw + sdx)
+        ty0, ty1 = max(0, sdy), min(hh, hh + sdy)
+        if sx1 > sx0 and sy1 > sy0:
+            shifted[ty0:ty1, tx0:tx1] = ink_def[sy0:sy1, sx0:sx1]
+        ink_def = shifted
+
+    sub_small = np.clip(ink_def[:, :, None] * np.float32(alpha) * tint, 0.0, 48.0).astype(np.uint8)
+    if _cv2 is not None:
+        sub_full = _cv2.resize(sub_small, (w, h), interpolation=_cv2.INTER_LINEAR)
+        dst = arr if (in_place and arr.flags.writeable) else arr.copy()
+        _cv2.subtract(dst, sub_full, dst=dst)
+        return Image.fromarray(dst, mode="RGB") if is_pil else dst
+
+    sub_full = np.asarray(
+        Image.fromarray(sub_small, mode="RGB").resize((w, h), Image.Resampling.BILINEAR),
+        dtype=np.uint8,
+    )
+    dst = np.clip(arr.astype(np.int16) - sub_full.astype(np.int16), 0, 255).astype(np.uint8)
+    return Image.fromarray(dst, mode="RGB") if is_pil else dst
+
+
+def _apply_pencil_lift(
+    img: Union[Image.Image, np.ndarray],
+    rng: Any,
+    *,
+    floor_range: Tuple[float, float] = (24.0, 66.0),
+    ceil_range: Tuple[float, float] = (222.0, 250.0),
+    in_place: bool = False,
+) -> Union[Image.Image, np.ndarray]:
+    """Low-contrast graphite/pencil black-level lift via bounded 256-entry LUT."""
+    is_pil = isinstance(img, Image.Image)
+    arr = np.asarray(img if (not is_pil or img.mode == "RGB") else img.convert("RGB"), dtype=np.uint8)
+    floor_v = float(rng.uniform(max(10.0, floor_range[0]), min(80.0, floor_range[1])))
+    ceil_v = float(rng.uniform(max(floor_v + 145.0, ceil_range[0]), min(255.0, ceil_range[1])))
+    gamma = float(rng.uniform(0.84, 1.08))
+    x = np.linspace(0.0, 1.0, 256, dtype=np.float32)
+    lut = np.clip(np.round(floor_v + (ceil_v - floor_v) * np.power(x, gamma)), 0.0, 255.0).astype(np.uint8)
+
+    if _cv2 is not None:
+        dst = arr if (in_place and arr.flags.writeable) else arr.copy()
+        _cv2.LUT(dst, lut, dst=dst)
+        return Image.fromarray(dst, mode="RGB") if is_pil else dst
+    dst = lut[arr]
+    return Image.fromarray(dst, mode="RGB") if is_pil else dst
+
+
+def _apply_specular_glare(
+    img: Union[Image.Image, np.ndarray],
+    rng: Any,
+    *,
+    alpha_range: Tuple[float, float] = (0.20, 0.50),
+    in_place: bool = False,
+) -> Union[Image.Image, np.ndarray]:
+    """Randomized soft elliptical specular glare blobs (bounded alpha <= 0.52 so notation stays legible)."""
+    is_pil = isinstance(img, Image.Image)
+    arr = np.asarray(img if (not is_pil or img.mode == "RGB") else img.convert("RGB"), dtype=np.uint8)
+    h, w = arr.shape[:2]
+    if h < 32 or w < 32:
+        return img
+
+    mw, mh = 64, 64
+    xs = np.linspace(0.0, 1.0, mw, dtype=np.float32).reshape(1, mw)
+    ys = np.linspace(0.0, 1.0, mh, dtype=np.float32).reshape(mh, 1)
+    n_blobs = rng.randint(1, 2)
+    a_lo = max(0.10, min(0.50, float(alpha_range[0])))
+    a_hi = max(a_lo, min(0.52, float(alpha_range[1])))
+
+    mask = np.zeros((mh, mw), dtype=np.float32)
+    for _ in range(n_blobs):
+        cx = np.float32(rng.uniform(0.14, 0.86))
+        cy = np.float32(rng.uniform(0.14, 0.86))
+        rx = np.float32(rng.uniform(0.08, 0.26))
+        ry = np.float32(rng.uniform(0.07, 0.24))
+        theta = rng.uniform(0.0, math.pi)
+        ct = np.float32(math.cos(theta))
+        st = np.float32(math.sin(theta))
+        dx = xs - cx
+        dy = ys - cy
+        u = (dx * ct + dy * st) / rx
+        v = (-dx * st + dy * ct) / ry
+        peak = np.float32(rng.uniform(a_lo, a_hi))
+        blob = peak * np.exp(np.float32(-0.5) * (u * u + v * v))
+        mask = np.maximum(mask, blob)
+    np.clip(mask, 0.0, 0.52, out=mask)
+
+    glare_rgb = np.array(
+        [rng.randint(245, 255), rng.randint(244, 255), rng.randint(238, 255)],
+        dtype=np.float32,
+    ).reshape(1, 1, 3)
+
+    # Blend: out = arr * (1 - mask) + glare_rgb * mask via fast uint8 scale + add
+    keep_small = np.clip(np.round((1.0 - mask) * 255.0), 0.0, 255.0).astype(np.uint8)
+    add_small = np.clip(np.round(mask[:, :, None] * glare_rgb), 0.0, 255.0).astype(np.uint8)
+    if _cv2 is not None:
+        keep_full = _cv2.resize(keep_small, (w, h), interpolation=_cv2.INTER_LINEAR)
+        keep_rgb = _cv2.cvtColor(keep_full, _cv2.COLOR_GRAY2RGB)
+        add_full = _cv2.resize(add_small, (w, h), interpolation=_cv2.INTER_LINEAR)
+        dst = arr if (in_place and arr.flags.writeable) else arr.copy()
+        _cv2.multiply(dst, keep_rgb, dst=dst, scale=1.0 / 255.0)
+        _cv2.add(dst, add_full, dst=dst)
+        return Image.fromarray(dst, mode="RGB") if is_pil else dst
+
+    keep_full = np.asarray(
+        Image.fromarray(keep_small, mode="L").resize((w, h), Image.Resampling.BILINEAR),
+        dtype=np.float32,
+    )[:, :, None] * np.float32(1.0 / 255.0)
+    add_full = np.asarray(
+        Image.fromarray(add_small, mode="RGB").resize((w, h), Image.Resampling.BILINEAR),
+        dtype=np.float32,
+    )
+    dst = np.clip(arr.astype(np.float32) * keep_full + add_full, 0.0, 255.0).astype(np.uint8)
+    return Image.fromarray(dst, mode="RGB") if is_pil else dst
+
+
+def _apply_usm_hdr_halo(
+    img: Union[Image.Image, np.ndarray],
+    rng: Any,
+    *,
+    amount_range: Tuple[float, float] = (0.35, 0.80),
+    sigma_range: Tuple[float, float] = (1.0, 2.2),
+    in_place: bool = False,
+) -> Union[Image.Image, np.ndarray]:
+    """Subtle smartphone ISP unsharp-mask / local HDR haloing around high-contrast ink strokes."""
+    is_pil = isinstance(img, Image.Image)
+    arr = np.asarray(img if (not is_pil or img.mode == "RGB") else img.convert("RGB"), dtype=np.uint8)
+    h, w = arr.shape[:2]
+    if h < 16 or w < 16:
+        return img
+
+    amount = float(rng.uniform(max(0.15, amount_range[0]), min(0.95, amount_range[1])))
+    sigma = float(rng.uniform(max(0.6, sigma_range[0]), min(3.0, sigma_range[1])))
+    if _cv2 is not None:
+        blurred = _cv2.GaussianBlur(arr, (0, 0), sigmaX=sigma, sigmaY=sigma)
+        dst = arr if (in_place and arr.flags.writeable) else np.empty_like(arr)
+        _cv2.addWeighted(arr, 1.0 + amount, blurred, -amount, 0.0, dst=dst)
+        return Image.fromarray(dst, mode="RGB") if is_pil else dst
+
+    pil_src = img if (is_pil and img.mode == "RGB") else Image.fromarray(arr, mode="RGB")
+    blurred = np.asarray(pil_src.filter(ImageFilter.GaussianBlur(radius=sigma)), dtype=np.float32)
+    dst = np.clip(arr.astype(np.float32) * (1.0 + amount) - blurred * amount, 0.0, 255.0).astype(np.uint8)
+    return Image.fromarray(dst, mode="RGB") if is_pil else dst
+
+
 def _apply_clean_phone_photo_augment(
     img: Union[Image.Image, np.ndarray],
     rng: Optional[random.Random] = None,
@@ -4712,11 +5226,16 @@ def _apply_clean_phone_photo_augment(
     persp_max_jit: float = 0.045,
     rot_p: float = 0.70,
     rot_max_deg: float = 3.5,
+    verso_bleed_p: float = 0.0,
+    pencil_lift_p: float = 0.0,
     illum_p: float = 0.85,
     contrast_p: float = 0.75,
     cast_shadow_p: float = 0.30,
+    cast_shadow_min_mult_range: Tuple[float, float] = (0.45, 0.78),
+    specular_glare_p: float = 0.0,
     defocus_p: float = 0.60,
     tilt_shift_share: float = 0.50,
+    usm_halo_p: float = 0.0,
     jpeg_p: float = 0.80,
     jpeg_q_range: Tuple[int, int] = (55, 88),
     noise_p: float = 0.50,
@@ -4843,6 +5362,14 @@ def _apply_clean_phone_photo_augment(
         if do_rot:
             out = _fast_rotate(out, angle, rot_fill, expand=True)
 
+    # 2b. Subtle flipped verso bleed-through ghosting
+    if verso_bleed_p > 0.0 and r.random() < verso_bleed_p and orig_w >= 32 and orig_h >= 32:
+        out = _apply_verso_bleed_through(out, r, in_place=(out is not img))
+
+    # 2c. Low-contrast graphite/pencil black-level lift
+    if pencil_lift_p > 0.0 and r.random() < pencil_lift_p:
+        out = _apply_pencil_lift(out, r, in_place=(out is not img))
+
     # 3. Uneven illumination / vignette / white-balance tint + exposure & contrast shift
     do_illum = r.random() < illum_p
     do_bright = r.random() < 0.75
@@ -4930,7 +5457,11 @@ def _apply_clean_phone_photo_augment(
 
     # 4. Cast shadow (hand/phone/music-stand shadow)
     if r.random() < cast_shadow_p and orig_w >= 32 and orig_h >= 32:
-        out = _apply_cast_shadow(out, r)
+        out = _apply_cast_shadow(out, r, min_mult_range=cast_shadow_min_mult_range)
+
+    # 4b. Randomized specular glare blobs (glossy/overhead-lamp reflection)
+    if specular_glare_p > 0.0 and r.random() < specular_glare_p and orig_w >= 32 and orig_h >= 32:
+        out = _apply_specular_glare(out, r, in_place=(out is not img))
 
     # 5. Tilt-shift or gentle Gaussian defocus
     if r.random() < defocus_p and orig_w >= 32 and orig_h >= 32:
@@ -4938,6 +5469,10 @@ def _apply_clean_phone_photo_augment(
             out = _apply_tilt_shift_defocus(out, r)
         else:
             out = _fast_gaussian_blur(out, r.uniform(0.35, 1.15))
+
+    # 5b. Subtle phone ISP unsharp-mask / local HDR haloing
+    if usm_halo_p > 0.0 and r.random() < usm_halo_p and orig_w >= 32 and orig_h >= 32:
+        out = _apply_usm_hdr_halo(out, r, in_place=(out is not img))
 
     # 6. JPEG recompression (q in [55, 88] — preserves faint staff lines)
     if r.random() < jpeg_p:
@@ -4976,11 +5511,16 @@ def apply_real_hw_phone_photo_augment(
             persp_max_jit=0.045,
             rot_p=0.70,
             rot_max_deg=3.5,
+            verso_bleed_p=0.30,
+            pencil_lift_p=0.28,
             illum_p=0.85,
             contrast_p=0.75,
-            cast_shadow_p=0.30,
+            cast_shadow_p=0.38,
+            cast_shadow_min_mult_range=(0.35, 0.55),
+            specular_glare_p=0.35,
             defocus_p=0.60,
             tilt_shift_share=0.50,
+            usm_halo_p=0.35,
             jpeg_p=0.80,
             jpeg_q_range=(55, 88),
             noise_p=0.50,
@@ -4989,6 +5529,8 @@ def apply_real_hw_phone_photo_augment(
     sev = max(0.0, min(1.0, float(aug_severity)))
     scale = 0.25 + 0.75 * sev
     q_lo = int(round(72 - 17 * sev))
+    sh_lo = 0.55 - 0.20 * sev
+    sh_hi = 0.75 - 0.20 * sev
     return _apply_clean_phone_photo_augment(
         img,
         rng=rng,
@@ -4997,11 +5539,16 @@ def apply_real_hw_phone_photo_augment(
         persp_max_jit=0.015 + 0.030 * sev,
         rot_p=0.70,
         rot_max_deg=1.5 + 2.0 * sev,
+        verso_bleed_p=0.30 * scale,
+        pencil_lift_p=0.28 * scale,
         illum_p=0.85,
         contrast_p=0.75,
-        cast_shadow_p=0.30 * scale,
+        cast_shadow_p=0.38 * scale,
+        cast_shadow_min_mult_range=(sh_lo, sh_hi),
+        specular_glare_p=0.35 * scale,
         defocus_p=0.60 * scale,
         tilt_shift_share=0.50 * sev,
+        usm_halo_p=0.35 * scale,
         jpeg_p=0.80,
         jpeg_q_range=(q_lo, 88),
         noise_p=0.50,

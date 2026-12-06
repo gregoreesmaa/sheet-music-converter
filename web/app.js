@@ -10,7 +10,7 @@
 import { shouldForwardClientLog } from './log_filter.js';
 import { computeAreaBudgetDims } from './v2_runtime.js';
 import { combineMusicXmlParts, cleanPartNameFromFilename } from './score_combiner.js';
-import { detectCanvasSideways, stitchBekernFullPages } from './orientation.js';
+import { detectCanvasSideways, dewarpCanvasVerticalStaff, stitchBekernFullPages } from './orientation.js';
 
 const PDFJS_CDN_BASE = 'https://cdn.jsdelivr.net/npm/pdfjs-dist@4.10.38/build/';
 const SAMPLE_BEKERN =
@@ -109,6 +109,7 @@ const els = {
   btnRotateCcw: document.getElementById('btn-rotate-ccw'),
   btnRotateCw: document.getElementById('btn-rotate-cw'),
   chkAutoRotate: document.getElementById('chk-auto-rotate'),
+  chkDewarp: document.getElementById('chk-dewarp'),
   rotationPill: document.getElementById('rotation-pill'),
   dropZone: document.getElementById('drop-zone'),
   dropPlaceholder: document.getElementById('drop-placeholder'),
@@ -161,6 +162,7 @@ const state = {
   nextPartId: 1,
   rotationDeg: 0, // Manual user rotation CW: 0 | 90 | 180 | 270
   autoRotate: true,
+  dewarpEnabled: false, // Opt-in lightweight vertical staff-line dewarp (WebUI-P2)
   inputKind: null, // 'image' | 'pdf'
   loadedImage: null,
   pdfDoc: null,
@@ -641,11 +643,23 @@ function preprocessImageToNchw(img, maxDim) {
 
   drawImageRotatedToCanvas(img, canvas, targetW, targetH, rotDeg);
 
-  const previewDataUrl = autoRotated || rotDeg !== 0 ? canvas.toDataURL('image/jpeg', 0.85) : null;
+  let dewarped = false;
+  if (state.dewarpEnabled) {
+    const dw = dewarpCanvasVerticalStaff(canvas);
+    if (!dw.skipped) {
+      dewarped = true;
+      showAlert(
+        `Applied vertical staff dewarp (Δy=${dw.peakToPeakPx.toFixed(1)} px in ${dw.dewarpMs.toFixed(1)} ms).`,
+        'ok',
+      );
+    }
+  }
+
+  const previewDataUrl = autoRotated || dewarped || rotDeg !== 0 ? canvas.toDataURL('image/jpeg', 0.85) : null;
   const { nchw } = canvasToNchw(canvas);
   canvas.width = 0;
   canvas.height = 0;
-  return { nchw, origW, origH, targetW, targetH, rotationDeg: rotDeg, autoRotated, previewDataUrl };
+  return { nchw, origW, origH, targetW, targetH, rotationDeg: rotDeg, autoRotated, dewarped, previewDataUrl };
 }
 
 // ---------------------------------------------------------------------------
@@ -729,11 +743,16 @@ async function renderPdfPageToNchw(pdfDoc, pageNumber, maxDim) {
     }
 
     const { targetW, targetH } = await renderAtRotation(rotDeg);
+    let dewarped = false;
+    if (state.dewarpEnabled) {
+      const dw = dewarpCanvasVerticalStaff(canvas);
+      dewarped = !dw.skipped;
+    }
     const previewDataUrl = canvas.toDataURL('image/jpeg', 0.82);
     const { nchw } = canvasToNchw(canvas);
     canvas.width = 0;
     canvas.height = 0;
-    return { nchw, targetW, targetH, previewDataUrl, rotationDeg: rotDeg, autoRotated };
+    return { nchw, targetW, targetH, previewDataUrl, rotationDeg: rotDeg, autoRotated, dewarped };
   } finally {
     try { if (typeof page.cleanup === 'function') page.cleanup(); } catch (_) {}
   }
@@ -1625,6 +1644,44 @@ if (els.chkAutoRotate) {
     } catch (_) {}
   });
 }
+
+// Opt-in vertical staff-line dewarp toggle (WebUI-P2, default OFF)
+(() => {
+  try {
+    const params = new URLSearchParams(location.search);
+    const urlDewarp = params.get('dewarp');
+    if (urlDewarp !== null) {
+      state.dewarpEnabled = urlDewarp === '1' || urlDewarp.toLowerCase() === 'true';
+    } else {
+      const saved = localStorage.getItem('omr_dewarp');
+      if (saved !== null) state.dewarpEnabled = saved === '1';
+    }
+  } catch (_) {}
+
+  let chk = els.chkDewarp;
+  if (!chk && els.chkAutoRotate && els.chkAutoRotate.parentElement) {
+    const label = document.createElement('label');
+    label.className = 'auto-rotate-label';
+    label.title = 'Opt-in lightweight vertical staff-line dewarp for curved book/phone photos';
+    chk = document.createElement('input');
+    chk.id = 'chk-dewarp';
+    chk.type = 'checkbox';
+    const span = document.createElement('span');
+    span.textContent = 'Dewarp curved pages';
+    label.append(chk, span);
+    els.chkAutoRotate.parentElement.insertAdjacentElement('afterend', label);
+    els.chkDewarp = chk;
+  }
+  if (chk) {
+    chk.checked = state.dewarpEnabled;
+    chk.addEventListener('change', () => {
+      state.dewarpEnabled = Boolean(chk.checked);
+      try {
+        localStorage.setItem('omr_dewarp', state.dewarpEnabled ? '1' : '0');
+      } catch (_) {}
+    });
+  }
+})();
 
 els.btnConvert.addEventListener('click', () => {
   if (state.conversionMode === 'combine') {

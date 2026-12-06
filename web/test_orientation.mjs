@@ -2,7 +2,18 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { detectStaffOrientation, stitchBekernFullPages } from './orientation.js';
+import {
+  detectStaffOrientation,
+  stitchBekernFullPages,
+  applyVerticalDewarpToRgba,
+} from './orientation.js';
+import {
+  extractPageTailState,
+  applyCrossPageHeaderCarryover,
+  resolveManifestTextDecoderFile,
+  hydrateLayer3TextSpans,
+} from './worker.js';
+import { TEXT_EOS_ID, TEXT_VOCAB_SIZE } from './text_decoder_runtime.js';
 import {
   initMsczWasm,
   bekernToMsczAndMusicXml,
@@ -85,7 +96,165 @@ async function main() {
   assert.ok(lenRes.musicXml.includes('<step>C</step>'));
   console.log(`[PASS] Test 5: mscz_wasm.wasm bekernToMsczAndMusicXmlLenient recovered stray token (${lenRes.msczBytes.length} B)`);
 
-  console.log('ALL orientation TESTS PASSED (5/5)');
+  // 6. applyVerticalDewarpToRgba (flat page skipped with zero drift + curved page dewarped)
+  {
+    const w = 320;
+    const h = 320;
+    const flatGray = makeSyntheticStaffGray(w, h, { sideways: false });
+    const flatRgba = new Uint8ClampedArray(w * h * 4);
+    for (let i = 0; i < w * h; i++) {
+      flatRgba[i * 4] = flatGray[i];
+      flatRgba[i * 4 + 1] = flatGray[i];
+      flatRgba[i * 4 + 2] = flatGray[i];
+      flatRgba[i * 4 + 3] = 255;
+    }
+    const flatRes = applyVerticalDewarpToRgba(flatRgba, w, h);
+    assert.equal(flatRes.skipped, true, 'Flat RGBA page must be auto-skipped');
+    assert.strictEqual(flatRes.rgba, flatRgba, 'Skipped RGBA must return original buffer untouched');
+
+    // Curved synthetic staves: yShift(x) = 8 * sin(pi * x / w)
+    const curvedRgba = new Uint8ClampedArray(w * h * 4).fill(248);
+    for (let i = 0; i < w * h; i++) curvedRgba[i * 4 + 3] = 255;
+    for (let s = 0; s < 4; s++) {
+      const yBase = 48 + s * 64;
+      for (let line = 0; line < 5; line++) {
+        for (let x = 20; x < w - 20; x++) {
+          const dy = Math.round(7.0 * Math.sin((Math.PI * x) / w));
+          const y = yBase + line * 6 + dy;
+          if (y >= 0 && y < h) {
+            const p = (y * w + x) * 4;
+            curvedRgba[p] = 20;
+            curvedRgba[p + 1] = 20;
+            curvedRgba[p + 2] = 20;
+          }
+        }
+      }
+    }
+    const curvedRes = applyVerticalDewarpToRgba(curvedRgba, w, h);
+    assert.equal(curvedRes.skipped, false, `Curved RGBA page should be dewarped (p2p=${curvedRes.peakToPeakPx})`);
+    assert.equal(curvedRes.rgba.length, curvedRgba.length);
+    console.log(`[PASS] Test 6: applyVerticalDewarpToRgba (flat skipped, curved dewarped p2p=${curvedRes.peakToPeakPx}px)`);
+  }
+
+  // 7. <schema:full> Page-1 <score_meta> + clef/key/time header carryover
+  {
+    const page1 =
+      '<schema:full> <score_meta> <title> Sonata in G </text_span> </score_meta> ' +
+      '<sys> clef-G-2 key+1 time-4-4 quarter G 4 bar';
+    const tail1 = extractPageTailState(page1);
+    assert.equal(tail1[0], '<score_meta>', 'Page 1 tailState must capture leading <score_meta>');
+    assert.ok(tail1.includes('</score_meta>'), 'Page 1 tailState must include </score_meta>');
+    assert.ok(tail1.includes('time-4-4'), 'Page 1 tailState must capture active time-4-4');
+
+    const page2 = '<schema:full> <sys> clef-G-2 key+1 quarter A 4 bar';
+    const page2Carried = applyCrossPageHeaderCarryover(page2, tail1);
+    assert.ok(
+      page2Carried.startsWith('<schema:full> <score_meta> <title> Sonata in G </text_span> </score_meta> <sys>'),
+      `Page 2 must deterministically carry Page-1 <score_meta> after <schema:full>, got: ${page2Carried}`,
+    );
+    assert.ok(
+      page2Carried.includes('clef-G-2 key+1 time-4-4 quarter A 4 bar'),
+      `Page 2 must carry missing time-4-4, got: ${page2Carried}`,
+    );
+
+    const stitched2 = stitchBekernFullPages([page1, page2Carried]);
+    assert.equal((stitched2.match(/<schema:full>/g) || []).length, 1);
+    assert.equal((stitched2.match(/<score_meta>/g) || []).length, 1);
+    assert.ok(stitched2.includes('<sys> clef-G-2 key+1 time-4-4 quarter A 4 bar'));
+    console.log('[PASS] Test 7: <schema:full> Page-1 <score_meta> + clef/key/time carryover & stitch parity');
+  }
+
+  // 8. WebUI-P1 lazy text_decoder manifest resolution & zero-overhead no-op + hydration
+  {
+    const liveManifest = JSON.parse(
+      fs.readFileSync(path.join(__dirname, 'models', 'exp_l5c_200', 'manifest.json'), 'utf8'),
+    );
+    assert.equal(
+      resolveManifestTextDecoderFile(liveManifest, { entry: liveManifest.targets.webgpu }),
+      null,
+      'exp_l5c_200 manifest without text_decoder must resolve to null (zero-overhead no-op)',
+    );
+    assert.equal(
+      resolveManifestTextDecoderFile(
+        { targets: { webgpu: { text_decoder_file: 'webgpu/text_decoder_step.onnx' } } },
+        { entry: { text_decoder_file: 'webgpu/text_decoder_step.onnx' } },
+      ),
+      'webgpu/text_decoder_step.onnx',
+    );
+
+    // Zero-overhead no-op when no empty Layer-3 spans exist
+    let loaderCalls = 0;
+    const noopRes = await hydrateLayer3TextSpans({
+      tokens: ['<schema:full>', 'clef-G-2', 'quarter', 'C', '4', 'bar'],
+      getTextDecoderSession: async () => {
+        loaderCalls += 1;
+        return null;
+      },
+    });
+    assert.equal(noopRes.hydratedSpans, 0);
+    assert.equal(loaderCalls, 0, 'Must never lazily load text_decoder when no Layer-3 open spans exist');
+
+    // Hydrate an empty <tempo> </text_span> span with a mock text_decoder session & verify 0 KV leaks
+    let liveTensors = 0;
+    class MockTensor {
+      constructor(type, data, dims) {
+        this.type = type;
+        this.data = data;
+        this.dims = dims;
+        this.disposed = false;
+        liveTensors += 1;
+      }
+      async getData() {
+        return this.data;
+      }
+      dispose() {
+        if (!this.disposed) {
+          this.disposed = true;
+          liveTensors -= 1;
+        }
+      }
+    }
+    const mockOrt = { Tensor: MockTensor };
+    const crossK0 = new MockTensor('float32', new Float32Array(4), [1, 1, 2, 2]);
+    const crossV0 = new MockTensor('float32', new Float32Array(4), [1, 1, 2, 2]);
+    const targetBytes = [...Buffer.from('Allegro', 'utf8'), TEXT_EOS_ID];
+    let stepIdx = 0;
+    const mockTextSession = {
+      async run() {
+        const logits = new Float32Array(TEXT_VOCAB_SIZE).fill(-5);
+        const tok = targetBytes[Math.min(stepIdx++, targetBytes.length - 1)];
+        logits[tok] = 10;
+        return {
+          text_logits: new MockTensor('float32', logits, [1, 1, TEXT_VOCAB_SIZE]),
+          present_k_0: new MockTensor('float32', new Float32Array(2), [1, 1, 1, 2]),
+          present_v_0: new MockTensor('float32', new Float32Array(2), [1, 1, 1, 2]),
+        };
+      },
+    };
+    const hyd = await hydrateLayer3TextSpans({
+      tokens: ['<schema:full>', '<tempo>', '</text_span>', 'clef-G-2', 'quarter', 'C', '4', 'bar'],
+      ort: mockOrt,
+      getTextDecoderSession: async () => {
+        loaderCalls += 1;
+        return mockTextSession;
+      },
+      encOutputs: { cross_k_0: crossK0, cross_v_0: crossV0 },
+      nLayers: 1,
+      nKvHeads: 1,
+      headDim: 2,
+    });
+    assert.equal(loaderCalls, 1, 'text_decoder must be lazily loaded once');
+    assert.equal(hyd.hydratedSpans, 1);
+    assert.equal(hyd.tokens.join(' '), '<schema:full> <tempo> Allegro </text_span> clef-G-2 quarter C 4 bar');
+    assert.equal(crossK0.disposed, false, 'Must never dispose caller crossK');
+    assert.equal(crossV0.disposed, false, 'Must never dispose caller crossV');
+    assert.equal(liveTensors, 2, 'Zero KV/intermediate tensor leaks (only caller crossK0/crossV0 remain)');
+    crossK0.dispose();
+    crossV0.dispose();
+    console.log('[PASS] Test 8: WebUI-P1 lazy text_decoder resolution, zero-overhead no-op & zero-leak hydration');
+  }
+
+  console.log('ALL orientation TESTS PASSED (8/8)');
 }
 
 main().catch((err) => {

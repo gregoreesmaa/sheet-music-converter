@@ -15,6 +15,10 @@
  *     `pages.join(' <sys> ')` for non-`bekern-full` streams.
  */
 
+import { verticalStaffDewarpGrayscale } from './decode_guards.js';
+
+export { verticalStaffDewarpGrayscale };
+
 /**
  * Detect whether a grayscale sheet music page has vertical (sideways) staff lines.
  *
@@ -134,6 +138,112 @@ export function detectCanvasSideways(canvas) {
   tmp.width = 0;
   tmp.height = 0;
   return detectStaffOrientation(gray, w, h);
+}
+
+/**
+ * Pure RGBA wrapper around `verticalStaffDewarpGrayscale` (works identically in
+ * Browser and Node.js). Auto-skips flat pages with zero pixel modification.
+ *
+ * @param {Uint8ClampedArray|Uint8Array} rgba - Row-major RGBA pixels, length `width * height * 4`.
+ * @param {number} width
+ * @param {number} height
+ * @param {object} [opts]
+ * @returns {{ rgba: Uint8ClampedArray|Uint8Array, width: number, height: number, skipped: boolean, peakToPeakPx: number, maxDyPx: number, guardTriggered: boolean, dewarpMs: number, colDy: Float32Array }}
+ */
+export function applyVerticalDewarpToRgba(rgba, width, height, opts = {}) {
+  const w = width | 0;
+  const h = height | 0;
+  const hw = w * h;
+  if (!rgba || w < 128 || h < 128 || rgba.length < hw * 4) {
+    return {
+      rgba,
+      width: w,
+      height: h,
+      skipped: true,
+      peakToPeakPx: 0,
+      maxDyPx: 0,
+      guardTriggered: false,
+      dewarpMs: 0,
+      colDy: new Float32Array(Math.max(0, w)),
+    };
+  }
+
+  const gray = new Uint8Array(hw);
+  for (let i = 0; i < hw; i++) {
+    const p = i * 4;
+    gray[i] = (0.299 * rgba[p] + 0.587 * rgba[p + 1] + 0.114 * rgba[p + 2]) | 0;
+  }
+
+  const res = verticalStaffDewarpGrayscale(gray, w, h, opts);
+  if (res.skipped) {
+    return { ...res, rgba };
+  }
+
+  // Apply the exact same vertical column displacement `res.colDy` to all RGB channels.
+  const out = new Uint8ClampedArray(hw * 4);
+  const colDy = res.colDy;
+  const dyFloor = new Int32Array(w);
+  const dyW1 = new Uint16Array(w);
+  for (let x = 0; x < w; x++) {
+    const dy = colDy[x];
+    const fl = Math.floor(dy);
+    dyFloor[x] = fl;
+    dyW1[x] = Math.round((dy - fl) * 256);
+  }
+
+  const hMinus1 = h - 1;
+  const rowStride = w * 4;
+  for (let y = 0; y < h; y++) {
+    const dstRow = y * rowStride;
+    for (let x = 0; x < w; x++) {
+      const dstIdx = dstRow + x * 4;
+      const y0 = y + dyFloor[x];
+      if (y0 < 0) {
+        const srcIdx = x * 4;
+        out[dstIdx] = rgba[srcIdx];
+        out[dstIdx + 1] = rgba[srcIdx + 1];
+        out[dstIdx + 2] = rgba[srcIdx + 2];
+        out[dstIdx + 3] = 255;
+      } else if (y0 >= hMinus1) {
+        const srcIdx = hMinus1 * rowStride + x * 4;
+        out[dstIdx] = rgba[srcIdx];
+        out[dstIdx + 1] = rgba[srcIdx + 1];
+        out[dstIdx + 2] = rgba[srcIdx + 2];
+        out[dstIdx + 3] = 255;
+      } else {
+        const s0 = y0 * rowStride + x * 4;
+        const s1 = s0 + rowStride;
+        const w1 = dyW1[x];
+        out[dstIdx] = ((rgba[s0] << 8) + (rgba[s1] - rgba[s0]) * w1 + 128) >> 8;
+        out[dstIdx + 1] = ((rgba[s0 + 1] << 8) + (rgba[s1 + 1] - rgba[s0 + 1]) * w1 + 128) >> 8;
+        out[dstIdx + 2] = ((rgba[s0 + 2] << 8) + (rgba[s1 + 2] - rgba[s0 + 2]) * w1 + 128) >> 8;
+        out[dstIdx + 3] = 255;
+      }
+    }
+  }
+
+  return { ...res, rgba: out };
+}
+
+/**
+ * Opt-in browser canvas helper: runs `verticalStaffDewarpGrayscale` on the
+ * canvas in-place when curvature is detected; leaves flat canvases untouched.
+ * @param {HTMLCanvasElement} canvas
+ * @param {object} [opts]
+ */
+export function dewarpCanvasVerticalStaff(canvas, opts = {}) {
+  const w = canvas?.width || 0;
+  const h = canvas?.height || 0;
+  if (w < 128 || h < 128) {
+    return { skipped: true, peakToPeakPx: 0, maxDyPx: 0, guardTriggered: false, dewarpMs: 0 };
+  }
+  const ctx = canvas.getContext('2d', { willReadFrequently: true });
+  const imgData = ctx.getImageData(0, 0, w, h);
+  const res = applyVerticalDewarpToRgba(imgData.data, w, h, opts);
+  if (!res.skipped) {
+    ctx.putImageData(new ImageData(res.rgba, w, h), 0, 0);
+  }
+  return res;
 }
 
 /**
