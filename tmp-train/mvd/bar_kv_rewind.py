@@ -138,8 +138,8 @@ class BarAnchorMonitor:
                 strict=strict,
                 max_tuplet_depth=max_tuplet_depth,
             )
-            self.id_to_tok = grammar.ID_TO_TOKEN
-            self.tok_to_id = grammar.TOKEN_TO_ID
+            self.id_to_tok = getattr(grammar, "ID_TO_TOKEN", bekern_full.FULL_ID_TO_TOKEN)
+            self.tok_to_id = getattr(grammar, "TOKEN_TO_ID", bekern_full.FULL_TOKEN_TO_ID)
 
         self.bar_idx: int = 0
         self.total_bars: int = 0
@@ -384,7 +384,10 @@ class BarAnchorMonitor:
         if not in_txt and tok in _BAR_CLOSE_TOKENS:
             return "bar_close"
         if not in_txt and tok == "<sys>":
-            self.grammar_state.step(tok)
+            try:
+                self.grammar_state.step(tok)
+            except ValueError:
+                pass
             self.sys_idx += 1
             self.bar_idx = 0
             self.expected_sys_staves = None
@@ -392,7 +395,10 @@ class BarAnchorMonitor:
             return "sys"
 
         if tok:
-            self.grammar_state.step(tok)
+            try:
+                self.grammar_state.step(tok)
+            except ValueError:
+                pass
         return "normal"
 
     def commit_bar_close(self, bar_tok: str) -> None:
@@ -406,17 +412,29 @@ class BarAnchorMonitor:
                 self.prev_bar_median_midi_by_staff[st_idx] = float(sorted(plist)[len(plist) // 2])
         if len(self.cur_bar_all_pitches) >= 4:
             self.prev_bar_pitch_contour = tuple(self.cur_bar_all_pitches)
-        self.grammar_state.step(bar_tok)
+        try:
+            self.grammar_state.step(bar_tok)
+        except ValueError:
+            pass
         self.bar_idx += 1
         self.total_bars += 1
         self.reset_bar_buffers()
 
 
-def _allowed_id_set(gs: Any) -> Set[int]:
-    """Normalize ``gs.allowed()`` (which returns ``(id_set, ...)`` tuple on BekernFull/PrefixState)."""
+def _allowed_id_set(gs: Any, eos_id: Optional[int] = None) -> Set[int]:
+    """Normalize ``gs.allowed()`` (which returns ``(id_set, allow_eos)`` on BekernFull/PrefixState).
+
+    CRITICAL: ``BekernFullGrammarState.allowed()`` returns ``(allowed_ids, allow_eos)``
+    where ``EOS_ID`` is NOT included in ``allowed_ids``; when ``allow_eos`` is True
+    we MUST add ``eos_id`` so the model is allowed to terminate cleanly!
+    """
     res = gs.allowed()
     if isinstance(res, tuple):
-        return res[0] if len(res) > 0 and isinstance(res[0], (set, frozenset, list, tuple)) else set()
+        ids = set(res[0]) if len(res) > 0 and isinstance(res[0], (set, frozenset, list, tuple)) else set()
+        allow_eos = bool(res[1]) if len(res) > 1 else False
+        if allow_eos and eos_id is not None:
+            ids.add(int(eos_id))
+        return ids
     return set(res) if res is not None else set()
 
 
@@ -548,7 +566,7 @@ def _beam_redecode_bar(
 
     # Each beam state: (raw_lp, tok_ids, grammar_state, past_kvs, has_pickup, pitches_by_staff, clef_changed, pend_step, pend_acc)
     gs0 = anchor.grammar_state.copy()
-    allowed0 = _allowed_id_set(gs0)
+    allowed0 = _allowed_id_set(gs0, eos_id=eos_id)
     forb0 = _remaining_beat_forbidden_ids(gs0, monitor.tok_to_id)
     mask0 = torch.full((vocab_size,), float("-inf"), device=device, dtype=torch.float32)
     for tid in allowed0:
@@ -656,7 +674,7 @@ def _beam_redecode_bar(
             )
             step_lg = lg_b[0, -1, :].float()
             gs_cur = b["gs"]
-            allowed = _allowed_id_set(gs_cur)
+            allowed = _allowed_id_set(gs_cur, eos_id=eos_id)
             forb = _remaining_beat_forbidden_ids(gs_cur, monitor.tok_to_id)
             mask = torch.full((vocab_size,), float("-inf"), device=device, dtype=torch.float32)
             for tid in allowed:
@@ -767,7 +785,7 @@ def generate_with_bar_kv_rewind(
     bos_id = model.cfg.resolved_bos_id()
     eos_id = model.cfg.resolved_eos_id()
 
-    mem, _, router_info = model.encode_image(images, return_aux=False)
+    mem, aux_enc, router_info = model.encode_image(images, return_aux=True)
     coord_feat = router_info.get("coord_feat")
     past_kvs: Any = model.precompute_cross_kv(mem, coord_feat=coord_feat)
 
@@ -777,8 +795,16 @@ def generate_with_bar_kv_rewind(
         max_tuplet_depth=2,
         cfg=rw_cfg,
     )
+    _sys_cnt_pred: Optional[float] = None
+    if isinstance(aux_enc, dict) and aux_enc.get("sys_count_pred") is not None:
+        try:
+            _sys_cnt_pred = float(aux_enc["sys_count_pred"][0].item())
+        except Exception:
+            _sys_cnt_pred = None
     guard_state: Optional[decode_flags.DecodeGuardState] = (
-        decode_flags.DecodeGuardState(decode_guard_cfg) if decode_guard_cfg is not None else None
+        decode_flags.DecodeGuardState(decode_guard_cfg, expected_sys=_sys_cnt_pred)
+        if decode_guard_cfg is not None
+        else None
     )
     _tok_to_id = {monitor.tok_str(i): i for i in range(vocab_size)}
     _guard_rest_ids = tuple(
@@ -834,7 +860,7 @@ def generate_with_bar_kv_rewind(
 
     cur_id = int(bos_id)
     steps_taken = 0
-    while steps_taken < int(max_len):
+    while (len(out_ids) - 1) < int(max_len) and steps_taken < int(max_len) * 2:
         cur_t = torch.tensor([[cur_id]], dtype=torch.long, device=device)
         logits, _, _, _, past_kvs = model._decode_tokens_impl(
             cur_t,
@@ -862,7 +888,7 @@ def generate_with_bar_kv_rewind(
             tok_lp = 0.0
         else:
             if use_grammar:
-                allowed = _allowed_id_set(monitor.grammar_state)
+                allowed = _allowed_id_set(monitor.grammar_state, eos_id=eos_id)
                 if allowed:
                     mask = torch.full((vocab_size,), float("-inf"), device=device, dtype=torch.float32)
                     for tid in allowed:
@@ -990,6 +1016,11 @@ def generate_with_bar_kv_rewind(
                     if past_ref is not None and ref_synced_len > anchor.kv_len:
                         past_ref = model._slice_music_prefix_kvs(past_ref, 0, anchor.kv_len)
                         ref_synced_len = anchor.kv_len
+
+                    # Clamp winning bar to remaining max_len budget so len(out_ids)-1 never exceeds max_len
+                    rem_budget = max(1, int(max_len) - (len(out_ids) - 1))
+                    if len(win_ids) > rem_budget:
+                        win_ids = win_ids[:rem_budget]
 
                     # Feed [anchor.trigger_id, *win_ids[:-1]] in one chunk so kv_len advances cleanly
                     replay_in = [anchor.trigger_id] + win_ids[:-1]

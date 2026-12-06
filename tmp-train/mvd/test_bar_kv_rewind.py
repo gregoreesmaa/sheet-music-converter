@@ -346,3 +346,58 @@ def test_bar_kv_rewind_cli_flags_opt_in_defaults_and_aliases():
     )
     eval_uni_suite31.apply_raw_decode_overrides(ns_raw)
     assert ns_raw.bar_kv_rewind is False
+
+
+def test_grammar_eos_allowed_and_real_uniomrv2_generate_parity():
+    """Regression for 13/13 truncated-no-eos bug: _allowed_id_set MUST include EOS_ID when allow_eos=True,
+    and generate_with_bar_kv_rewind(enabled=False) MUST be bit-identical to UniOMRv2Net.generate()."""
+    # 1. After a complete valid bar, BekernFullGrammarState sets allow_eos=True -> EOS_ID must be allowed!
+    mon = bar_kv_rewind.BarAnchorMonitor(vocab_size=bekern_full.FULL_VOCAB_SIZE)
+    for tok in [
+        "<schema:full>", "<staff-def>", "clef-G-2", "key+0", "time-4-4",
+        "quarter", "C", "4", "quarter", "D", "4", "quarter", "E", "4", "quarter", "F", "4", "bar",
+    ]:
+        mon.grammar_state.step(tok)
+    allowed = bar_kv_rewind._allowed_id_set(mon.grammar_state, eos_id=bekern_full.EOS_ID)
+    assert bekern_full.EOS_ID in allowed, "EOS_ID was stripped from allowed set -> causes 100% truncated-no-eos!"
+
+    # 2. Scripted model must terminate with EOS_ID (never truncated-no-eos) and stay <= max_len
+    fake = _ScriptedFakeModel(mode="meter_overflow")
+    img_z = torch.zeros((1, 3, 32, 32), dtype=torch.float32)
+    seq_f, _ = bar_kv_rewind.generate_with_bar_kv_rewind(
+        fake,
+        img_z,
+        max_len=30,
+        cfg=bar_kv_rewind.BarRewindConfig(enabled=True, beam_k=4, max_rewinds_per_page=3),
+        use_grammar=True,
+    )
+    assert int(seq_f[0, -1].item()) == fake.cfg.resolved_eos_id()
+    assert seq_f.shape[1] - 1 <= 30
+
+    # 3. Bit-exact CPU parity against real UniOMRv2Net.generate() when enabled=False, use_grammar=False
+    from uni_omr_v2 import UniOMRv2Config, UniOMRv2Net
+
+    torch.manual_seed(7)
+    cfg = UniOMRv2Config(
+        backbone_channels=(16, 32, 48, 64),
+        d_model=64,
+        n_dec_layers=1,
+        n_heads=4,
+        n_kv_heads=2,
+        vocab_size=bekern_full.FULL_VOCAB_SIZE,
+        bekern_full=True,
+        max_mem_tokens=128,
+        mtp_k=0,
+    )
+    model = UniOMRv2Net(cfg).eval()
+    img = torch.rand(1, 3, 64, 64)
+    with torch.no_grad():
+        seq_ref = model.generate(img, max_len=16)
+        seq_rw, _ = bar_kv_rewind.generate_with_bar_kv_rewind(
+            model,
+            img,
+            max_len=16,
+            cfg=bar_kv_rewind.BarRewindConfig(enabled=False),
+            use_grammar=False,
+        )
+    assert torch.equal(seq_rw, seq_ref), f"Diverged from UniOMRv2Net.generate(): {seq_rw.tolist()} vs {seq_ref.tolist()}"
