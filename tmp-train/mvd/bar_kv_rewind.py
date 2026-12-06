@@ -780,6 +780,13 @@ def generate_with_bar_kv_rewind(
     guard_state: Optional[decode_flags.DecodeGuardState] = (
         decode_flags.DecodeGuardState(decode_guard_cfg) if decode_guard_cfg is not None else None
     )
+    _tok_to_id = {monitor.tok_str(i): i for i in range(vocab_size)}
+    _guard_rest_ids = tuple(
+        _tok_to_id[t] for t in ("bar-rest", "rest", "whole-rest", "half-rest", "quarter-rest") if t in _tok_to_id
+    )
+    _guard_bar_rest_id = _tok_to_id.get("bar-rest")
+    _guard_sys_id = _tok_to_id.get("<sys>")
+    _guard_staff_id = _tok_to_id.get("<staff>")
 
     can_decode_text = (
         bool(getattr(model.cfg, "bekern_full", False))
@@ -865,9 +872,18 @@ def generate_with_bar_kv_rewind(
                     if torch.isfinite(cand_logits).any():
                         step_logits = cand_logits
             if guard_state is not None:
-                step_logits = guard_state.apply_to_logits(
-                    step_logits.unsqueeze(0), monitor.grammar_state
-                )[0]
+                _pens = guard_state.logit_penalties(
+                    eos_id=eos_id,
+                    rest_ids=_guard_rest_ids,
+                    bar_rest_id=_guard_bar_rest_id,
+                    sys_id=_guard_sys_id,
+                    staff_id=_guard_staff_id,
+                )
+                if _pens:
+                    step_logits = step_logits.clone()
+                    for _pid, _pen in _pens.items():
+                        if 0 <= _pid < vocab_size:
+                            step_logits[_pid] = step_logits[_pid] - float(_pen)
             log_probs = F.log_softmax(step_logits, dim=-1)
             next_id = int(step_logits.argmax(dim=-1).item())
             tok_lp = float(log_probs[next_id].item())
@@ -901,7 +917,7 @@ def generate_with_bar_kv_rewind(
             step_logits=step_logits if rw_cfg.visual_kl_enabled else None,
         )
         if guard_state is not None:
-            guard_state.step(monitor.tok_str(next_id))
+            guard_state.update(monitor.tok_str(next_id))
 
         if ev == "sys":
             anchor = monitor.snapshot_anchor(
@@ -995,7 +1011,7 @@ def generate_with_bar_kv_rewind(
                     for wid in win_ids[:-1]:
                         monitor.observe_token(wid)
                         if guard_state is not None:
-                            guard_state.step(monitor.tok_str(wid))
+                            guard_state.update(monitor.tok_str(wid))
                     last_win_id = win_ids[-1]
                     last_win_tok = monitor.tok_str(last_win_id)
                     n_accepted += 1
@@ -1004,7 +1020,7 @@ def generate_with_bar_kv_rewind(
                         break
                     monitor.commit_bar_close(last_win_tok if last_win_tok in _BAR_CLOSE_TOKENS else "bar")
                     if guard_state is not None:
-                        guard_state.step(last_win_tok)
+                        guard_state.update(last_win_tok)
                     anchor = monitor.snapshot_anchor(
                         kv_len=kv_len,
                         out_len=len(out_ids),
