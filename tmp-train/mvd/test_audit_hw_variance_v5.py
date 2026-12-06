@@ -1,0 +1,186 @@
+"""Unit tests for VARIANCE.md v5 (10D Variance Hypercube) & audit_hw_variance --v5-10d."""
+
+from __future__ import annotations
+
+import json
+import sys
+from pathlib import Path
+
+MVD_DIR = Path(__file__).resolve().parent
+if str(MVD_DIR) not in sys.path:
+    sys.path.insert(0, str(MVD_DIR))
+
+import audit_hw_variance as A
+import variance_v5_10d as V5
+
+
+def _make_row(
+    idx: int,
+    *,
+    bekern: str,
+    domain: str = "printed",
+    era: str = "contemporary_1960_2026",
+    style: str = "jazz",
+    orientation: str = "landscape",
+    capture: str = "clean",
+    font: str = "MuseJazz",
+    hw_meta: dict | None = None,
+    var10: dict | None = None,
+) -> dict:
+    row = {
+        "image": f"D:/tmp/fake/p_{idx:04d}.png",
+        "bekerns": [bekern] if bekern else [],
+        "layer_mask": 15 if bekern else 0,
+        "domain": domain,
+        "license": "CC0 1.0",
+        "source_id": f"src_w{idx % 10}",
+        "work_id": f"work_{idx % 10}",
+        "capture": capture,
+        "era": era,
+        "style": style,
+        "orientation": orientation,
+        "font": font,
+        "width": 2000 if orientation == "landscape" else 1600,
+        "height": 1400 if orientation == "landscape" else 2200,
+    }
+    if hw_meta is not None:
+        row["hw_meta"] = hw_meta
+    if var10 is not None:
+        row["var10"] = var10
+    return row
+
+
+def test_10d_dimensions_and_incompatibility_mask():
+    assert len(V5.DIMENSIONS_10D) == 10
+    cells = V5.valid_t2_cells()
+    # 45 pairs, ~900 valid cells after mask
+    assert 600 <= len(cells) <= 1200, f"Unexpected valid t=2 cell count: {len(cells)}"
+    # Spot check incompatibility rules
+    assert V5.is_incompatible_pair("D2_era", "<=18c", "D1_genre", "jazz_bigband")
+    assert V5.is_incompatible_pair("D7_scale_dpi", "dpi_115_145", "D3_tier_staves", "T6_8_24st")
+    assert V5.is_incompatible_pair("D4_engraver_style", "hw_sim", "D6_font_script", "std_engraving")
+    assert V5.is_incompatible_pair("D10_l3_control", "neg_control", "D5_idiom", "tab_guitar")
+    assert not V5.is_incompatible_pair("D3_tier_staves", "T6_8_24st", "D9_capture_geom", "photo_landscape")
+
+
+def test_v5_jazz_and_nonjazz_primitives_extraction():
+    # 1. Jazz Big Band: 12-staff landscape + jazz curved triplet + tacet squiggle + clean slash
+    staves12 = " ".join(["<staff-def> clef-G-2 key-1 time-4-4"] * 12)
+    bk_jazz = (
+        f"<schema:full> {staves12} "
+        "<harm> Cmaj7 </text_span> tup-open-3:2 quarter nh-slash quarter nh-slash quarter nh-slash tup-close bar "
+        "<dir> TACET </text_span> bar-rest bar-light-heavy"
+    )
+    f_jazz = V5.extract_v5_notation_features(
+        bk_jazz, max_staves=12, has_pedaling=False, has_cue=False,
+        dual_std_tab=False, has_hopo=False, has_bend=False,
+        tab_empty_fret=False, is_cutaway=False, has_multirest_ge2=False,
+    )
+    assert f_jazz["has_jazz_curved_tup"] is True
+    assert f_jazz["tacet_squiggle"] is True
+    assert f_jazz["harm_leaked_into_dir"] is False
+    assert f_jazz["nh_slash_pitched_leak"] is False
+
+    # 2. Hygiene leaks detected: chord symbol in <dir> + pitched nh-slash + legacy xstaff-up
+    bk_bad = "<schema:full> <dir> F#m7b5 </text_span> quarter nh-slash C 4 xstaff-up bar"
+    f_bad = V5.extract_v5_notation_features(
+        bk_bad, max_staves=2, has_pedaling=False, has_cue=False,
+        dual_std_tab=False, has_hopo=False, has_bend=False,
+        tab_empty_fret=False, is_cutaway=False, has_multirest_ge2=False,
+    )
+    assert f_bad["harm_leaked_into_dir"] is True
+    assert f_bad["nh_slash_pitched_leak"] is True
+    assert f_bad["has_xstaff_legacy"] is True
+    assert f_bad["has_xstaff_num"] is False
+
+    # 3. Non-Jazz primitives: xstaff-2, mid_piece_pickup, drumkit_2voice, ornaments, nav_volta, melisma, v3+
+    bk_nonjazz = (
+        "<schema:full> <staff-def> clef-C-3 key+0 time-4-4 <staff-def> clef-C-4 key+0 time-4-4 "
+        "<staff-def> clef-p-2 key+0 time-4-4 "
+        "voice-1 quarter C 4 xstaff-2 mordent-up grace eighth D 4 grace eighth E 4 arp-up "
+        "<sys_lyr:3> hal-le-lu-jah___ </text_span> "
+        "voice-2 quarter nh-x bar "
+        "<pickup> eighth G 4 volta-1 <dir> D.S. al Coda </text_span> bar-light-heavy"
+    )
+    f_nj = V5.extract_v5_notation_features(
+        bk_nonjazz, max_staves=3, has_pedaling=True, has_cue=True,
+        dual_std_tab=True, has_hopo=True, has_bend=False,
+        tab_empty_fret=False, is_cutaway=False, has_multirest_ge2=True,
+    )
+    assert f_nj["has_xstaff_num"] is True
+    assert f_nj["mid_piece_pickup"] is True
+    assert f_nj["drumkit_2voice"] is True
+    assert f_nj["has_clef_c3"] is True
+    assert f_nj["has_clef_c4"] is True
+    assert f_nj["has_ornaments"] is True
+    assert f_nj["has_nav_volta"] is True
+    assert f_nj["has_melisma"] is True
+    assert f_nj["has_lyr_v3plus"] is True
+    assert f_nj["has_arp"] is True
+    assert f_nj["has_grace_cluster"] is True
+    assert f_nj["organ_3st_pedal_xstaff"] is True
+    assert f_nj["dual_std_tab_hopo_bend"] is True
+
+
+def test_audit_rows_v5_10d_and_emit_deficits(tmp_path: Path):
+    rows = []
+    # Mix of Jazz Big Band, Folk mid-piece pickup, 2-voice drumkit, 2-piano 4-staff, 25+st conductor, neg_control
+    st12 = " ".join(["<staff-def> clef-G-2 key-1 time-4-4"] * 12)
+    st26 = " ".join(["<staff-def> clef-G-2 key+0 time-4-4"] * 26)
+    for i in range(10):
+        rows.append(_make_row(
+            i,
+            bekern=f"<schema:full> {st12} <harm> Bb7 </text_span> tup-open-3:2 quarter nh-slash quarter nh-slash quarter nh-slash tup-close bar <dir> TACET </text_span> bar-rest bar",
+            font="MuseJazz",
+            hw_meta={"binding": "spiral_left", "era_bucket": "contemporary_1960_2026"},
+        ))
+        rows.append(_make_row(
+            100 + i,
+            bekern="<schema:full> <staff-def> clef-G-2 key+1 time-4-4 quarter G 4 bar <pickup> eighth A 4 mordent-up bar-light-heavy",
+            style="folk",
+            orientation="portrait",
+        ))
+        rows.append(_make_row(
+            200 + i,
+            bekern="<schema:full> <staff-def> clef-p-2 key+0 time-4-4 voice-1 quarter nh-x voice-2 quarter C 3 bar",
+            style="rock",
+            orientation="portrait",
+        ))
+        rows.append(_make_row(
+            300 + i,
+            bekern=f"<schema:full> {st26} quarter C 4 bar",
+            style="classical",
+            orientation="portrait",
+        ))
+        rows.append(_make_row(
+            400 + i,
+            bekern="",
+            domain="neg_control",
+            orientation="portrait",
+        ))
+
+    mpath = tmp_path / "mini_v5.jsonl"
+    mpath.write_text("\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8")
+    def_path = tmp_path / "deficits.json"
+
+    rc = A.main([
+        str(mpath),
+        "--no-check-pixels",
+        "--joint-coverage-mode", "off",
+        "--v5-10d",
+        "--emit-deficits", str(def_path),
+    ])
+    assert rc == 0
+    assert def_path.is_file()
+    rep = json.loads(def_path.read_text(encoding="utf-8"))
+    assert rep["schema_version"] == "v5_10d"
+    assert rep["total_rows"] == 50
+    assert rep["t2_covering_array"]["n_dim_pairs"] == 45
+    assert rep["t3_risk_slices"]["total"] == 12
+    assert rep["t3_risk_slices"]["slices"]["t6_landscape_jazz_band"]["pages"] == 10
+    assert rep["t3_risk_slices"]["slices"]["folk_mid_piece_pickup_orn"]["pages"] == 10
+    assert rep["t3_risk_slices"]["slices"]["drumkit_2voice_perc"]["pages"] == 10
+    assert rep["t3_risk_slices"]["slices"]["classical_25plus_conductor"]["pages"] == 10
+    assert rep["hygiene"]["harm_leaked_into_dir_pages"] == 0
+    assert rep["hygiene"]["nh_slash_pitched_leak_pages"] == 0
+    assert "p0_t2_zero_cells" in rep["deficit_plan"]

@@ -2157,6 +2157,7 @@ def audit_rows(
     require_legal_chain: bool = False,
     joint_coverage_mode: str = "warn",
     min_joint_rows: int = DEFAULT_MIN_JOINT_ROWS,
+    v5_10d: bool = False,
     check_pixels: bool = True,
     pixel_sample_n: int = 200,
     canon_sample_n: int = 500,
@@ -2173,6 +2174,18 @@ def audit_rows(
     jc_mode = str(joint_coverage_mode or "warn").strip().lower()
     if jc_mode not in ("off", "warn", "strict"):
         jc_mode = "warn"
+
+    v5_acc = None
+    if v5_10d:
+        try:
+            from variance_v5_10d import Variance10DAccumulator
+        except ImportError:
+            import sys as _sys
+            _here = str(Path(__file__).resolve().parent)
+            if _here not in _sys.path:
+                _sys.path.insert(0, _here)
+            from variance_v5_10d import Variance10DAccumulator
+        v5_acc = Variance10DAccumulator(min_joint_rows=min_joint_rows)
 
     composer_counts: Counter = Counter()
     work_counts: Counter = Counter()
@@ -2649,6 +2662,37 @@ def audit_rows(
                     notation_tail_counts["percussion"] += 1
                 if row_feat["has_nh_slash"]:
                     notation_tail_counts["slash"] += 1
+
+        # VARIANCE.md v5 10D Hypercube bookkeeping (opt-in via --v5-10d)
+        if v5_acc is not None:
+            _v5_rf = row_feat or {}
+            _v5_max_st = _v5_rf.get("max_staves")
+            if _v5_max_st is None and domain != "neg_control":
+                _raw_st = _get_field(row, "max_staves", "n_staves", "staves")
+                if _raw_st is not None:
+                    try:
+                        _v5_max_st = int(_raw_st)
+                    except Exception:
+                        _v5_max_st = None
+            v5_acc.add_row(
+                row,
+                work_id=work_id,
+                domain=domain,
+                era=era,
+                style=style,
+                orientation=orientation,
+                capture=p_or_c,
+                max_staves=_v5_max_st,
+                joined_bk=joined_bk if resolved_sys else "",
+                has_pedaling=bool(_v5_rf.get("has_pedaling", False)),
+                has_cue=bool(_v5_rf.get("has_cue", False)),
+                dual_std_tab=bool(_v5_rf.get("dual_std_tab", False)),
+                has_hopo=bool(_v5_rf.get("has_hopo", False)),
+                has_bend=bool(_v5_rf.get("has_bend", False)),
+                tab_empty_fret=bool(_v5_rf.get("tab_empty_fret", False)),
+                is_cutaway=bool(_v5_rf.get("is_cutaway", False)),
+                has_multirest_ge2=bool(_v5_rf.get("has_multirest_ge2", False)),
+            )
 
         # VARIANCE.md v4 Joint-Coverage bookkeeping (runs on all rows when jc_mode != 'off')
         if jc_mode != "off":
@@ -3643,6 +3687,7 @@ def audit_rows(
         },
         "font_diversity_v4": font_diversity_v4,
         "joint_coverage_v4": joint_coverage_v4,
+        "variance_v5_10d": v5_acc.finalize() if v5_acc is not None else None,
     }
     summary["gap_report"] = build_gap_report(summary)
     return summary
@@ -3861,6 +3906,17 @@ def main(argv: Optional[List[str]] = None) -> int:
         default=DEFAULT_MIN_JOINT_ROWS,
         help="Minimum rows required to trigger [P0] zero-cell blind spots in joint-coverage mode (default 10000; override lower for unit testing).",
     )
+    ap.add_argument(
+        "--v5-10d",
+        action="store_true",
+        help="Enable VARIANCE.md v5 10D Variance Hypercube audit (45 pairwise pairs + 12 t=3 risk slices + v5 Jazz/Non-Jazz primitives).",
+    )
+    ap.add_argument(
+        "--emit-deficits",
+        type=str,
+        default="",
+        help="Write prioritized VARIANCE.md v5 10D deficit auto-planner JSON to this path (implies --v5-10d).",
+    )
     ap.add_argument("--no-check-pixels", action="store_true", help="Disable PIL pixel-hygiene spot check on local files.")
     ap.add_argument("--pixel-sample-n", type=int, default=200, help="Max local images to spot-check for pixel hygiene.")
     ap.add_argument("--canon-sample-n", type=int, default=500, help="Max rows to spot-check for bekern_canon idempotency.")
@@ -3899,6 +3955,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         require_legal_chain=args.require_legal_chain,
         joint_coverage_mode=args.joint_coverage_mode,
         min_joint_rows=args.min_joint_rows,
+        v5_10d=bool(args.v5_10d or args.emit_deficits),
         check_pixels=not args.no_check_pixels,
         pixel_sample_n=args.pixel_sample_n,
         canon_sample_n=args.canon_sample_n,
@@ -3966,6 +4023,14 @@ def main(argv: Optional[List[str]] = None) -> int:
 
     if args.emit_legal_ledger:
         emit_legal_ledger(Path(args.emit_legal_ledger), all_rows, full_report)
+
+    if args.emit_deficits:
+        target_sec = combined if combined is not None else next(iter(manifest_reports.values()), None)
+        v5_sec = target_sec.get("variance_v5_10d") if isinstance(target_sec, dict) else None
+        if v5_sec is not None:
+            def_p = Path(args.emit_deficits)
+            def_p.parent.mkdir(parents=True, exist_ok=True)
+            def_p.write_text(json.dumps(v5_sec, indent=2, ensure_ascii=False), encoding="utf-8")
 
     if args.strict and any_p0_fail:
         return 2

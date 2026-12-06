@@ -1,12 +1,50 @@
-# VARIANCE.md — Mandatory Training-Data Variance Standard (v4 — Zero-Surprise Joint-Coverage Production Standard, 2026-12-04; impl synced 2026-12-05)
+# VARIANCE.md — Mandatory Training-Data Variance Standard (v5 — 10D Variance Hypercube Production Standard, 2026-12-06)
 
 > **Single source of truth** for training-data variance across **all** pipelines in `sheet-music-converter`: live printed re-renders (`score-render`, Verovio, OSMD), external pre-engraved scores, synthetic handwriting (`hw-score-sim`), real handwritten manuscripts (GOLD, IIIF, Noisy-Student, `real_hw_stitched`), and `neg_control`.
 >
-> **v4 Invariant — Zero-Surprise Joint Coverage:** **1D marginal quotas are NOT enough** — a corpus can pass every 1D check while having `0%` on a real-world intersection (e.g., 15-staff landscape Big Band + Jazz Font + `%` measure-repeats + spiral binding). Therefore v4 enforces **3 compact 2D Joint-Coverage Matrices**, **8 Surgical Production Triples**, and **14 Mandatory Zero-Blind-Spot Notation Primitives** (`[P0]` non-zero guard: `>= 15` pages & `>= 5` unique works in full `>= 10k` manifests → `audit_hw_variance.py --strict` Exit 2 `FAIL (0-CELL BLIND SPOT)`).
+> **v5 Invariant — 10D Variance Hypercube (`--v5-10d` + `--emit-deficits`):** Upgrades v4's 3 matrices / 8 triples into a **10-Dimensional Orthogonal Hypercube (`D1..D10`)** audited via a **2-Way Pairwise Covering Array (`t=2`, `C(10,2)=45` pairs, explicit Incompatibility Mask, `[P0]` `>= 15` pages & `>= 5` works per valid cell)** + **12 Critical `t=3` Risk Slices** + **Jazz/Big Band & 5 Non-Jazz Blind-Spot Families** (`audit_hw_variance.py --v5-10d --emit-deficits <path.json>`, `< 5s` on 44k rows). All v4 `--strict` gates remain 100% backwards-compatible.
 >
-> **Tiering:** **`[P0]`** Hard CI blocker (`audit_hw_variance.py --strict` Exit 2) · **`[P1]`** Active `iter20+` target quota (audited & logged) · **`[P2]`** Stretch / `iter21+` backlog (non-blocking). Upper-bound caps accompany floors so variance never erodes clean printed F1 (`0.98`), faint real-HW recall, or `4/4 NC PASS`.
+> **Tiering:** **`[P0]`** Hard CI blocker (`audit_hw_variance.py --strict` Exit 2) · **`[P1]`** Active `iter20+` target quota (audited & logged) · **`[P2]`** Stretch / `iter21+` backlog (non-blocking). Upper-bound caps accompany floors so variance never erodes clean printed F1 (`0.98`), faint real-HW recall, or `24/24 NC PASS`.
 
-**Quick Nav:** [Joint-Coverage Contract (v4)](#joint-coverage-contract-v4--3-matrices-8-triples-14-primitives) · [Axis 1: Musical & L3](#axis-1--musical-content-polyphony-instruments--layer-3) · [Axis 2: Layout & Engravers](#axis-2--page-layout-engraving--pre-engraved-coverage) · [Axis 3: Era & Handwriting](#axis-3--era-balance-handwriting--writing-implements) · [Axis 4: Resolution & Capture](#axis-4--resolution-capture--physical-degradation) · [Axis 5: Distribution & Hygiene](#axis-5--statistical-distribution-alignment--hygiene) · [Axis 6: Governance & Gate Index](#axis-6--governance-ownership-schema--gate-index)
+**Quick Nav:** [10D Variance Hypercube (v5)](#10d-variance-hypercube-v5--45-pairs-12-t3-slices--blind-spot-families) · [Joint-Coverage Contract (v4)](#joint-coverage-contract-v4--3-matrices-8-triples-14-primitives) · [Axis 1: Musical & L3](#axis-1--musical-content-polyphony-instruments--layer-3) · [Axis 2: Layout & Engravers](#axis-2--page-layout-engraving--pre-engraved-coverage) · [Axis 3: Era & Handwriting](#axis-3--era-balance-handwriting--writing-implements) · [Axis 4: Resolution & Capture](#axis-4--resolution-capture--physical-degradation) · [Axis 5: Distribution & Hygiene](#axis-5--statistical-distribution-alignment--hygiene) · [Axis 6: Governance & Gate Index](#axis-6--governance-ownership-schema--gate-index)
+
+---
+
+## 10D Variance Hypercube (v5 — 45 Pairs, 12 `t=3` Slices & Blind-Spot Families)
+
+### v5.1 Ten Orthogonal Dimensions (`D1..D10`) & Backwards-Compatible `"var10"` Sub-Object
+
+| Dim | Axis | Cardinality | Canonical Values |
+|---|---|---:|---|
+| **`D1`** | `genre` | 5 | `classical`, `romantic_art_song`, `jazz_bigband`, `pop_rock_folk_hymnal`, `contemporary_20c21c` |
+| **`D2`** | `era` | 5 | `<=18c`, `19c`, `early_20c_1900_1959`, `contemporary_1960_2026`, `unknown` *(excluded from required cells; `<= 5%` cap)* |
+| **`D3`** | `tier_staves` | 6 | `T1_1st`, `T3_2st`, `T4_4st`, `T5_3_5_7st`, `T6_8_24st` *(incl. `T6_16_24st`)*, `T7_25plus_st` |
+| **`D4`** | `engraver_style` | 6 | `musescore`, `verovio_osmd`, `lilypond`, `pre_engraved_plate`, `hw_sim`, `real_hw` |
+| **`D5`** | `idiom` *(multi-label)* | 7 | `standard_poly`, `jazz_slash_mrep`, `tab_guitar`, `percussion_drumkit`, `choral_vocal`, `keyboard_organ_harp`, `cutaway_part_multirest` |
+| **`D6`** | `font_script` | 6 | `std_engraving`, `jazz_copyist_font`, `vintage_baroque_font`, `latin_ext_diacritics`, `nonlatin_unicode`, `hw_script` |
+| **`D7`** | `scale_dpi` | 4 | `dpi_115_145`, `dpi_150_185`, `dpi_190_240`, `dpi_250_300` |
+| **`D8`** | `media_binding` | 5 | `flat_clean_sheet`, `aged_archival_paper`, `spiral_3ring`, `book_gutter_spread`, `tablet_stylus_eink` |
+| **`D9`** | `capture_geom` | 5 | `clean_portrait`, `clean_landscape`, `photo_portrait`, `photo_landscape`, `xerox_scan` |
+| **`D10`** | `l3_control` | 5 | `l3_instrumental_pure`, `l3_harm_chords`, `l3_lyrics_vocal`, `l3_dir_tempo_reh_fb`, `neg_control` |
+
+- **2-Way Pairwise Covering Array (`t=2`):** All `C(10,2) = 45` dimension pairs are audited after filtering physically/historically impossible cells via the explicit **Incompatibility Mask** (`variance_v5_10d.is_incompatible_pair`: e.g. `neg_control` × musical idioms, `dpi_115_145` × `>4` staves, `hw_sim/real_hw` × printed engraving fonts, `<=18c` × `jazz_bigband`/`spiral_3ring`/`tablet_stylus_eink`, `pre_engraved_plate` × `contemporary_1960_2026`). Every valid cell requires **`>= 15` pages & `>= 5` unique works** (`[P0]` on `>= 10k` manifests).
+- **Optional `"var10"` Sub-Object:** New rows may carry `"var10": {"genre", "era", "tier_staves", "engraver_style", "idiom", "font_script", "scale_dpi", "media_binding", "capture_geom", "l3_control"}` alongside the 14-field v4 schema; legacy v4 rows are deterministically backfilled in `< 5s` on 44k rows.
+- **`--emit-deficits <path.json>` Auto-Planner:** Outputs prioritized `p0_hygiene`, `p0_t3_deficits`, `p0_primitive_deficits`, `p0_t2_zero_cells`, and `p1_shortfalls` with exact `pages_needed` / `works_needed`.
+
+### v5.2 Jazz / Big Band Patch & 5 Non-Jazz Blind-Spot Families (12 Critical `t=3` Risk Slices)
+
+- **Jazz / Big Band Patch:**
+  - **`t6_landscape_jazz_band`** (`12–24`st × `landscape` × `jazz_font` / `nh-slash` / `mrep-1/2/4` / `<harm>`)
+  - **`jazz_curved_tup`** (`tup-open-3:2` curved/bracketless jazz triplets — **NEVER** `slur + fing-3`)
+  - **`tacet_squiggle`** (`bar-rest` + `<dir> TACET` with `0` pitched notes)
+  - **Hygiene `[P0]`:** `harm_leaked_into_dir <= 0.1%`, **`nh_slash_pitched_leak == 0`**
+  - **Quotas `[P1]`:** `t6_landscape_jazz_font_share >= 35%`, `spiral_left >= 15%`
+- **All 5 Non-Jazz Blind-Spot Families:**
+  1. **Classical:** `25+`st A3 conductor scores (`T7_25plus_st`), `clef-C-3` & `clef-C-4` (`>= 1.5%` each `[P1]`), **2-piano 4-staff** (`[P0]`), multi-span solo `<multirest>` (`>= 3` spans/page).
+  2. **Piano / Organ / Harp:** **`xstaff-1..16`** (`[P0]` — fixes v4 `xstaff-up/down` typo!), 3-staff × pedaling × `xstaff`, `arp-up/down/non`, grace clusters (`>= 2` consecutive `grace`).
+  3. **Choral / Vocal:** Melisma (`___`/`‿`), `v >= 3` stacked verses (`>= 0.8%` `[P1]`), vocal+piano brace + cue notes.
+  4. **Pop / Rock / Guitar / Drums:** **2-voice drum kits** (`clef-p-2` + `nh-x`/`nh-circle-x` + `voice-2`, `[P0]` `>= 1.5%`), dual standard+TAB (`>= 95%` non-empty `fret-*` + `hopo`/`bend`), `nav_volta` (`D.S.`/`D.C.`/`Segno`/`Coda`/`volta-1..2`).
+  5. **Folk / Traditional:** **`mid_piece_pickup`** (`<pickup>` at `bar_idx > 0`, `[P0]` `>= 15p / 5w`, `[P1]` `>= 1.5%`), `ornaments` (`mordent-up/lo`, `turn`).
 
 ---
 
@@ -86,7 +124,7 @@ Every primitive below MUST have `>= 15` pages & `>= 5` unique works in any full 
 
 | Category (`[P1]` Native Today) | Floor / Cap | Required Constructs |
 |---|---|---|
-| **Polyphony & Cross-Staff** | `>=15%` multi-voice; `>=4%` xstaff | `>=2` `<voice>`/staff (incl. 2-staff SATB short-scores), `xstaff-up/down`, 2nd/cluster opposite-stem voicings, exact per-voice duration parity. |
+| **Polyphony & Cross-Staff** | `>=15%` multi-voice; `>=4%` xstaff | `>=2` `<voice>`/staff (incl. 2-staff SATB short-scores), **`xstaff-1..16`** (canonical numeric staff target; v4 `xstaff-up/down` retired), 2nd/cluster opposite-stem voicings, exact per-voice duration parity. |
 | **Dynamics, Articulations & Spans** | Active across all styles | `dyn-*` (`pp..ff`, `sfz`, subito/stacked), `hairpin-cresc/dim`, `staccato`/`tenuto`/`accent`/`marcato`/`fermata`/`breath`/`caesura`, `ped`/`pedal-sost/uc` (text & brackets), `8va`/`8vb`/`15ma`/`15mb`. |
 | **Ornaments, Tuplets & Repeats** | `>=6%` grace; `>=2%` `cue` (decoupled); `>=6%` tup; `>=4%` trem; `>=8%` rep; `>=3%` mrep | `cue` (decoupled from `grace`/`grace-slash`), `>=30%` non-triplet/nested `tup-open-(5\|7\|9\|11)`, `art-tremolo`/`tremolo-2n`/`trill-line`/`mordent`/`turn`/`gliss`/`arp-up/down`/`harmonics`/`nh-diamond`, double-dotted (`..`), breve/64ths, `volta-1/2`/`D.C.`/`D.S.`/`Segno`/`Coda`/`Fine`, `mrep-1/2/4` (`%`/`//`), `<multirest> >= 2` (`2–3`, `4–7`, `8–15`, `16–31`, `32+`; `[P0]` ban `<multirest> 1`). |
 | **Key & Meter Anti-Collapse** | `<=45%` `{C,G,F}`; `>=15%` `>=4` `#/b`; `<=55%` `4/4`; `>=8%` asym/comp | Explicit natural key cancellations on modulations; `C`/`¢` common/cut-time; `5/4, 7/8, 6/8, 9/8, 12/8`; `>=5%` mid-bar/mid-system clef/key/meter switches. |
