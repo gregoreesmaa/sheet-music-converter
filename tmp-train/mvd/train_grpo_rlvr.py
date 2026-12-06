@@ -1413,6 +1413,80 @@ def _rotate_chw_tensor(img: torch.Tensor, angle_deg: float) -> torch.Tensor:
     return (1.0 - rot_inv.squeeze(0)).clamp(0.0, 1.0).to(dtype=img.dtype)
 
 
+def _make_zoomed_anchor_view(
+    img: torch.Tensor,
+    *,
+    zoom_scale: float = 2.0,
+    max_dim_zoom: int = 2048,
+) -> torch.Tensor:
+    """Build a deterministic high-acuity zoomed anchor view (EXP-V3-07) preserving ``(C, H, W)``.
+
+    Trims blank page margins / dark outer borders around the full music ink bbox
+    (retaining 100% of systems with a 2% safety margin so full-page DP_Note_F1/LCS
+    stays apples-to-apples), upscales by ``zoom_scale`` (capped at ``max_dim_zoom``)
+    with bicubic interpolation + mild unsharp enhancement, and resizes cleanly back
+    to ``(H, W)`` for zero-overhead ``torch.stack`` compatibility.
+    """
+    c, h, w = int(img.shape[0]), int(img.shape[1]), int(img.shape[2])
+    if h < 16 or w < 16:
+        return img.clone()
+
+    x = img.float()
+    gray = x.mean(dim=0)  # (H, W)
+    ink = (1.0 - gray) > 0.15
+
+    # Ignore extreme outer 2% border when finding the music ink bbox so dark desk
+    # frames do not defeat margin trimming.
+    by = max(1, int(round(0.02 * h))) if h >= 64 else 0
+    bx = max(1, int(round(0.02 * w))) if w >= 64 else 0
+    inner = ink[by : h - by, bx : w - bx] if (by > 0 and bx > 0) else ink
+
+    row_has = inner.float().mean(dim=1) > 0.005
+    col_has = inner.float().mean(dim=0) > 0.005
+    y0, y1, x0, x1 = 0, h, 0, w
+    if bool(row_has.any()) and bool(col_has.any()):
+        ry = torch.nonzero(row_has, as_tuple=False).view(-1)
+        rx = torch.nonzero(col_has, as_tuple=False).view(-1)
+        iy0 = int(ry[0].item()) + by
+        iy1 = int(ry[-1].item()) + 1 + by
+        ix0 = int(rx[0].item()) + bx
+        ix1 = int(rx[-1].item()) + 1 + bx
+        # Keep crop only when it spans a plausible music region (>=25% of H and W).
+        if (iy1 - iy0) >= max(8, int(0.25 * h)) and (ix1 - ix0) >= max(8, int(0.25 * w)):
+            pad_y = max(2, int(round(0.02 * h)))
+            pad_x = max(2, int(round(0.02 * w)))
+            y0 = max(0, iy0 - pad_y)
+            y1 = min(h, iy1 + pad_y)
+            x0 = max(0, ix0 - pad_x)
+            x1 = min(w, ix1 + pad_x)
+
+    crop = x[:, y0:y1, x0:x1].unsqueeze(0)  # (1, C, ch, cw)
+    ch, cw = int(crop.shape[2]), int(crop.shape[3])
+    eff_zoom = max(1.0, float(zoom_scale))
+    max_z = max(64, int(max_dim_zoom))
+    cap_scale = float(max_z) / float(max(1, max(ch, cw)))
+    s = max(1.0, min(eff_zoom, cap_scale))
+
+    zh = max(1, int(round(ch * s)))
+    zw = max(1, int(round(cw * s)))
+    if zh != ch or zw != cw:
+        up = F.interpolate(crop, size=(zh, zw), mode="bicubic", align_corners=False).clamp(0.0, 1.0)
+    else:
+        up = crop
+
+    # Mild unsharp mask scaled by zoom_scale so thin staff lines & accidentals pop.
+    alpha = min(0.30, 0.15 * max(0.0, eff_zoom - 1.0))
+    if alpha > 1e-4 and zh >= 4 and zw >= 4:
+        blur = F.avg_pool2d(up, kernel_size=3, stride=1, padding=1)
+        up = (up + alpha * (up - blur)).clamp(0.0, 1.0)
+
+    if zh != h or zw != w:
+        out = F.interpolate(up, size=(h, w), mode="bilinear", align_corners=False, antialias=True)
+    else:
+        out = up
+    return out.squeeze(0).clamp(0.0, 1.0).to(dtype=img.dtype)
+
+
 def make_multiview_image_batch(
     images: torch.Tensor,
     group_size: int,
@@ -1420,18 +1494,27 @@ def make_multiview_image_batch(
     *,
     strong_rot_deg: float = 1.5,
     rng: Optional[random.Random] = None,
+    mvsc_zoomed_anchor: bool = False,
+    mvsc_zoom_scale: float = 2.0,
+    max_dim_zoom: int = 2048,
 ) -> Tuple[torch.Tensor, List[int]]:
-    """Build exact view-matched ``(B*G, C, H, W)`` batch for EXP-L6-MVSC.
+    """Build exact view-matched ``(B*G, C, H, W)`` batch for EXP-L6-MVSC / EXP-V3-07.
 
-    - For unlabeled rows: ``G // 2`` weak views (tier 0, mild ±3% photometric jitter)
-      + ``G - G // 2`` strong views (tier 1, online photo aug + ``±strong_rot_deg`` rotation).
+    - Standard mode (``mvsc_zoomed_anchor=False``): ``G // 2`` weak views (tier 0)
+      + ``G - G // 2`` strong views (tier 1, photo aug + ``±strong_rot_deg`` rotation).
+    - Zoomed anchor mode (``mvsc_zoomed_anchor=True``): View 0 is a deterministic
+      high-resolution ink-cropped zoomed anchor view (tier 2), while Views ``1..G-1``
+      remain standard global weak/strong jittered views.
     - For labeled rows in a mixed batch: repeats the clean image ``G`` times identically.
     """
     r = rng if rng is not None else random.Random()
     B = int(images.shape[0])
     G = int(group_size)
     n_weak = max(1, G // 2) if G >= 2 else G
-    view_tiers = [0 if g < n_weak else 1 for g in range(G)]
+    if mvsc_zoomed_anchor and G >= 2:
+        view_tiers = [2] + [0 if g < n_weak else 1 for g in range(1, G)]
+    else:
+        view_tiers = [0 if g < n_weak else 1 for g in range(G)]
     views: List[torch.Tensor] = []
     for b in range(B):
         base = images[b]
@@ -1440,7 +1523,15 @@ def make_multiview_image_batch(
                 views.append(base)
             continue
         for g in range(G):
-            if view_tiers[g] == 0:
+            if view_tiers[g] == 2:
+                views.append(
+                    _make_zoomed_anchor_view(
+                        base,
+                        zoom_scale=float(mvsc_zoom_scale),
+                        max_dim_zoom=int(max_dim_zoom),
+                    )
+                )
+            elif view_tiers[g] == 0:
                 # Weak view: tiny brightness/contrast jitter (±3%)
                 gain = 1.0 + r.uniform(-0.03, 0.03)
                 bias = r.uniform(-0.02, 0.02)
@@ -1540,19 +1631,34 @@ def compute_mvsc_group_rewards(
     min_notes_per_sys: int = 12,
     max_rest_ratio: float = 0.35,
     min_unique_tuples: int = 6,
+    mvsc_zoomed_anchor: bool = False,
+    mvsc_anchor_weight: float = 2.5,
 ) -> Dict[str, Any]:
-    """Compute EXP-L6-MVSC 4-view symbolic self-consistency rewards for an unlabeled group.
+    """Compute EXP-L6-MVSC / EXP-V3-07 symbolic self-consistency rewards for an unlabeled group.
 
     - Pairwise symbolic similarity: ``S(i, j) = 0.60 * DP_Note_F1(i, j) + 0.40 * LCS(i, j)``
     - Cross-tier (weak vs strong_photo) edge weight: ``1.5x``
     - Rust ``assembly-serialize`` compile gate: ``4.0x`` edge weight when both compile
       (uncompilable rollouts penalized ``0.25x``)
+    - Asymmetric Zoomed Anchor (``mvsc_zoomed_anchor=True``): when the high-res
+      anchor view (tier 2, default View 0) passes the anti-collapse floor AND
+      compiles cleanly through Rust, edges from global views ``i != anchor`` to
+      ``anchor`` receive ``mvsc_anchor_weight`` (default ``2.5x``) so global
+      pitch/accidental errors disagreeing with the zoomed anchor get negative
+      advantage. If View 0 fails compile or floor, safely falls back to symmetric MVSC.
     - Anti-collapse floor: ``>= 12`` notes/sys, ``rest_ratio <= 0.35``, ``>= 6`` unique
       note tuples, plus group collapse guard (zeroes group if ``< 2`` rollouts pass floor).
     """
     G = len(group_tokens)
     if G == 0:
-        return {"rewards": [], "compile_ok_rate": 0.0, "floor_pass_rate": 0.0, "group_collapsed": True}
+        return {
+            "rewards": [],
+            "compile_ok_rate": 0.0,
+            "floor_pass_rate": 0.0,
+            "group_collapsed": True,
+            "anchor_active": False,
+            "anchor_vs_global_sim": 0.0,
+        }
 
     c_fn = compile_fn if compile_fn is not None else check_bekern_rust_compile
     music_list: List[List[str]] = []
@@ -1595,6 +1701,8 @@ def compute_mvsc_group_rewards(
             "compile_ok_rate": compile_ok_rate,
             "floor_pass_rate": floor_pass_rate,
             "group_collapsed": True,
+            "anchor_active": False,
+            "anchor_vs_global_sim": 0.0,
         }
 
     # Pairwise symbolic consensus matrix
@@ -1606,6 +1714,27 @@ def compute_mvsc_group_rewards(
             s_ij = 0.60 * float(dp_f1) + 0.40 * float(lcs_s)
             sim_mat[i][j] = s_ij
             sim_mat[j][i] = s_ij
+
+    # EXP-V3-07: Identify high-res zoomed anchor view (tier 2, else index 0).
+    # Only activate asymmetric anchor weighting when View 0 passes floor AND compiles
+    # cleanly; otherwise fall back cleanly to symmetric MVSC.
+    anchor_idx = 0
+    for idx_t, t_val in enumerate(view_tiers[:G]):
+        if t_val == 2:
+            anchor_idx = idx_t
+            break
+    anchor_active = bool(
+        mvsc_zoomed_anchor
+        and G >= 2
+        and float(mvsc_anchor_weight) > 0.0
+        and floor_ok[anchor_idx]
+        and (compile_ok[anchor_idx] if use_compile_gate else True)
+    )
+    anchor_vs_global_sim = 0.0
+    if anchor_active:
+        others = [sim_mat[anchor_idx][j] for j in range(G) if j != anchor_idx and floor_ok[j]]
+        if others:
+            anchor_vs_global_sim = float(sum(others) / float(len(others)))
 
     rewards: List[float] = []
     for i in range(G):
@@ -1620,6 +1749,10 @@ def compute_mvsc_group_rewards(
             w = float(cross_tier_weight) if (view_tiers[i] != view_tiers[j]) else 1.0
             if use_compile_gate and compile_ok[i] and compile_ok[j]:
                 w *= float(compile_edge_mult)
+            if anchor_active and i != anchor_idx and j == anchor_idx:
+                # Asymmetric anchor authority: pull global rollouts strongly toward
+                # the verified high-res zoomed anchor without pulling the anchor down.
+                w *= float(mvsc_anchor_weight)
             num += w * sim_mat[i][j]
             den += w
         score = num / max(1e-6, den)
@@ -1634,6 +1767,8 @@ def compute_mvsc_group_rewards(
         "compile_ok_rate": compile_ok_rate,
         "floor_pass_rate": floor_pass_rate,
         "group_collapsed": False,
+        "anchor_active": anchor_active,
+        "anchor_vs_global_sim": anchor_vs_global_sim,
     }
 
 
@@ -2082,6 +2217,9 @@ class GRPOTrainerConfig:
     mvsc_min_notes_per_sys: int = 12
     mvsc_max_rest_ratio: float = 0.35
     mvsc_min_unique_tuples: int = 6
+    mvsc_zoomed_anchor: bool = False
+    mvsc_zoom_scale: float = 2.0
+    mvsc_anchor_weight: float = 2.5
     expr_preserve_weight: float = 0.0  # Learn25 anti-erasure penalty for dropping L3 expr/text below ref density (0.0 on NC)
     music_lm_ckpt: Optional[str] = None
     music_lm_weight: float = 0.0
@@ -2496,6 +2634,8 @@ def grpo_rlvr_step(
             G,
             unlabeled_flags,
             strong_rot_deg=float(c.mvsc_strong_rot_deg),
+            mvsc_zoomed_anchor=bool(c.mvsc_zoomed_anchor),
+            mvsc_zoom_scale=float(c.mvsc_zoom_scale),
         )
 
     def _sample_and_score_once(temp_offset: float = 0.0) -> Tuple[Any, Dict[str, float], int, int, int, float, int, float, int, torch.Tensor, torch.Tensor, torch.Tensor, float, int]:
@@ -2559,6 +2699,8 @@ def grpo_rlvr_step(
                     min_notes_per_sys=int(c.mvsc_min_notes_per_sys),
                     max_rest_ratio=float(c.mvsc_max_rest_ratio),
                     min_unique_tuples=int(c.mvsc_min_unique_tuples),
+                    mvsc_zoomed_anchor=bool(c.mvsc_zoomed_anchor),
+                    mvsc_anchor_weight=float(c.mvsc_anchor_weight),
                 )
                 row_rewards = [float(x) for x in mvsc_out["rewards"]]
                 loc_unlab_sum += sum(row_rewards)
@@ -3707,6 +3849,9 @@ def run_cpu_smoke(args: argparse.Namespace) -> Dict[str, Any]:
         mvsc_min_notes_per_sys=int(getattr(args, "mvsc_min_notes_per_sys", 12)),
         mvsc_max_rest_ratio=float(getattr(args, "mvsc_max_rest_ratio", 0.35)),
         mvsc_min_unique_tuples=int(getattr(args, "mvsc_min_unique_tuples", 6)),
+        mvsc_zoomed_anchor=bool(getattr(args, "mvsc_zoomed_anchor", False)),
+        mvsc_zoom_scale=float(getattr(args, "mvsc_zoom_scale", 2.0)),
+        mvsc_anchor_weight=float(getattr(args, "mvsc_anchor_weight", 2.5)),
         expr_preserve_weight=float(getattr(args, "expr_preserve_weight", 0.0)),
         music_lm_ckpt=getattr(args, "music_lm_ckpt", None),
         music_lm_weight=float(getattr(args, "music_lm_weight", 0.0)),
@@ -3951,6 +4096,9 @@ def train_grpo_rlvr(args: argparse.Namespace) -> None:
         mvsc_min_notes_per_sys=int(getattr(args, "mvsc_min_notes_per_sys", 12)),
         mvsc_max_rest_ratio=float(getattr(args, "mvsc_max_rest_ratio", 0.35)),
         mvsc_min_unique_tuples=int(getattr(args, "mvsc_min_unique_tuples", 6)),
+        mvsc_zoomed_anchor=bool(getattr(args, "mvsc_zoomed_anchor", False)),
+        mvsc_zoom_scale=float(getattr(args, "mvsc_zoom_scale", 2.0)),
+        mvsc_anchor_weight=float(getattr(args, "mvsc_anchor_weight", 2.5)),
         expr_preserve_weight=float(getattr(args, "expr_preserve_weight", 0.0)),
         music_lm_ckpt=getattr(args, "music_lm_ckpt", None),
         music_lm_weight=float(getattr(args, "music_lm_weight", 0.0)),
@@ -4259,6 +4407,15 @@ def build_arg_parser() -> argparse.ArgumentParser:
     ap.add_argument("--mvsc-min-notes-per-sys", type=int, default=12, help="MVSC anti-collapse min notes/system (default: 12).")
     ap.add_argument("--mvsc-max-rest-ratio", type=float, default=0.35, help="MVSC anti-collapse max rest ratio (default: 0.35).")
     ap.add_argument("--mvsc-min-unique-tuples", type=int, default=6, help="MVSC anti-collapse min unique pitch/dur tuples (default: 6).")
+    ap.add_argument(
+        "--mvsc-zoomed-anchor",
+        "--mvsc-zoom-anchor",
+        dest="mvsc_zoomed_anchor",
+        action="store_true",
+        help="EXP-V3-07: make MVSC View 0 a high-res ink-cropped zoomed anchor with asymmetric edge weighting.",
+    )
+    ap.add_argument("--mvsc-zoom-scale", type=float, default=2.0, help="EXP-V3-07 zoomed anchor upscale factor (default: 2.0).")
+    ap.add_argument("--mvsc-anchor-weight", type=float, default=2.5, help="EXP-V3-07 asymmetric edge weight toward verified View 0 anchor (default: 2.5).")
     ap.add_argument("--out-dir", type=str, default="out/grpo_rlvr", help="Output directory for checkpoints.")
     ap.add_argument(
         "--preset",
