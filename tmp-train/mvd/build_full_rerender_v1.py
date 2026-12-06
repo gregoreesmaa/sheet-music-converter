@@ -2552,6 +2552,34 @@ def parse_spatium_mm_from_xml(root: ET.Element, fallback_mm: float) -> float:
     return fallback_mm
 
 
+# EXP-V3-08: 13 realistic publisher engraving geometry keys (Henle/Peters/Breitkopf/Durand/RealBook/Dorico/LilyPond)
+ENGRAVING_GEOMETRY_RANGES: Dict[str, Tuple[float, float, int]] = {
+    "staffLineWidth": (0.08, 0.15, 3),
+    "stemWidth": (0.08, 0.15, 3),
+    "barWidth": (0.14, 0.24, 3),
+    "ledgerLineWidth": (0.12, 0.22, 3),
+    "ledgerLineLength": (0.25, 0.42, 3),
+    "beamWidth": (0.45, 0.58, 3),
+    "beamDistance": (0.25, 0.40, 3),
+    "beamMaxSlope": (8.0, 18.0, 1),
+    "slurMidWidth": (0.18, 0.28, 3),
+    "slurEndWidth": (0.05, 0.11, 3),
+    "measureSpacing": (1.00, 1.55, 3),
+    "minMeasureWidth": (5.0, 9.5, 2),
+    "bracketWidth": (0.40, 0.60, 3),
+}
+
+
+def sample_engraving_geometry(seed: int, stem: str) -> Dict[str, float]:
+    """Deterministically sample 13 publisher engraving geometry keys for `(seed, stem)`."""
+    digest = hashlib.sha256(f"exp_v3_08_geom:{int(seed)}:{stem}".encode("utf-8")).digest()
+    rng = random.Random(int.from_bytes(digest[:8], "big"))
+    out: Dict[str, float] = {}
+    for key, (lo, hi, ndigits) in ENGRAVING_GEOMETRY_RANGES.items():
+        out[key] = round(rng.uniform(lo, hi), ndigits)
+    return out
+
+
 def write_musescore_style_mss(
     style_path: pathlib.Path,
     music_font: str,
@@ -2561,6 +2589,10 @@ def write_musescore_style_mss(
     layout_profile: str = "standard",
     spacing_profile: str = "normal",
     n_staves: Optional[int] = None,
+    randomize_geometry: bool = False,
+    geometry_seed: Optional[int] = None,
+    geometry_stem: str = "",
+    geometry_out: Optional[Dict[str, Any]] = None,
 ) -> float:
     """Write a MuseScore 4 `.mss` style file and return `spatium_mm`.
 
@@ -2625,10 +2657,26 @@ def write_musescore_style_mss(
         ])
     if layout_profile == "cutaway":
         lines.append('    <hideEmptyStaves>1</hideEmptyStaves>')
-    if spacing_profile == "tight":
-        lines.append('    <measureSpacing>1.05</measureSpacing>')
-    elif spacing_profile == "loose":
-        lines.append('    <measureSpacing>1.45</measureSpacing>')
+    sampled_geom: Optional[Dict[str, float]] = None
+    if randomize_geometry:
+        sampled_geom = sample_engraving_geometry(
+            int(geometry_seed) if geometry_seed is not None else 0,
+            str(geometry_stem or style_path.stem),
+        )
+        for g_key, g_val in sampled_geom.items():
+            nd = ENGRAVING_GEOMETRY_RANGES[g_key][2]
+            lines.append(f'    <{g_key}>{g_val:.{nd}f}</{g_key}>')
+        if geometry_out is not None:
+            geometry_out["geometry_perturbed"] = True
+            geometry_out["engraving_geometry"] = dict(sampled_geom)
+    else:
+        if spacing_profile == "tight":
+            lines.append('    <measureSpacing>1.05</measureSpacing>')
+        elif spacing_profile == "loose":
+            lines.append('    <measureSpacing>1.45</measureSpacing>')
+        if geometry_out is not None:
+            geometry_out["geometry_perturbed"] = False
+            geometry_out["engraving_geometry"] = None
     for key in MUSESCORE_TEXT_FONT_KEYS:
         lines.append(f'    <{key}>{text_font}</{key}>')
     lines.extend(['  </Style>', '</museScore>', ''])
@@ -2718,6 +2766,10 @@ def render_batch_musescore(
 
     for g_idx, ((m_font, t_font, pg_size, dpi, mf_q, lp, sp, ns_key), g_jobs) in enumerate(groups.items()):
         style_path = work_dir / f"style_{g_idx:03d}.mss"
+        geom_meta: Dict[str, Any] = {}
+        use_rand_geom = bool(g_jobs and any(j.get("randomize_engraving_geometry") for j in g_jobs))
+        geom_seed_val = int(g_jobs[0].get("geometry_seed", 20261202)) if g_jobs else 20261202
+        geom_stem_val = str(g_jobs[0].get("score_stem", f"g{g_idx:03d}")) if g_jobs else f"g{g_idx:03d}"
         spatium_mm = write_musescore_style_mss(
             style_path,
             m_font,
@@ -2727,7 +2779,14 @@ def render_batch_musescore(
             layout_profile=lp,
             spacing_profile=sp,
             n_staves=(ns_key if ns_key >= 10 else None),
+            randomize_geometry=use_rand_geom,
+            geometry_seed=geom_seed_val,
+            geometry_stem=geom_stem_val,
+            geometry_out=geom_meta,
         )
+        for j in g_jobs:
+            j["geometry_perturbed"] = bool(geom_meta.get("geometry_perturbed", False))
+            j["engraving_geometry"] = geom_meta.get("engraving_geometry")
 
         batch_out = work_dir / f"batch_{g_idx:03d}"
         if batch_out.exists():
@@ -2893,6 +2952,8 @@ def render_batch_musescore(
                         "margin_frac": mf_q,
                         "layout_profile": lp,
                         "spacing_profile": sp,
+                        "geometry_perturbed": bool(j.get("geometry_perturbed", False)),
+                        "engraving_geometry": j.get("engraving_geometry"),
                         "dpi": dpi,
                         "min_staff_space_px": ss_px,
                         "jpeg_quality": jpeg_q,
@@ -4148,6 +4209,8 @@ def run_pipeline(args: argparse.Namespace) -> Dict[str, Any]:
                     "margin_frac": geom["margin_frac"],
                     "layout_profile": geom["layout_profile"],
                     "spacing_profile": geom["spacing_profile"],
+                    "randomize_engraving_geometry": bool(getattr(args, "randomize_engraving_geometry", False)),
+                    "geometry_seed": int(args.seed),
                     "dpi": dpi,
                     "max_pages": int(args.max_pages_per_score),
                     "render_seed": r_seed_ms,
@@ -4377,6 +4440,12 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     ap.add_argument("--font-zoo-dir", type=str, default=str(fz.DEFAULT_FONT_ZOO_DIR), help="Unified 10x font zoo root directory (default D:\\tmp\\fonts_10x)")
     ap.add_argument("--distinctive-font-prob", type=float, default=fz.DEFAULT_DISTINCTIVE_PROB, help="Probability of sampling distinctive/morphed fonts vs standard (default 0.60)")
     ap.add_argument("--seed", type=int, default=20261202)
+    ap.add_argument(
+        "--randomize-engraving-geometry",
+        action="store_true",
+        default=False,
+        help="Opt-in EXP-V3-08 deterministic .mss engraving-geometry randomization (13 publisher keys; default False)",
+    )
     ap.add_argument("--resume", action="store_true")
     ap.add_argument("--pack-shards", action="store_true")
     ap.add_argument("--shard-size", type=int, default=1000)

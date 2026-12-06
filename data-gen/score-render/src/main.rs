@@ -89,6 +89,10 @@ struct Config {
     /// PNG export resolution in DPI (musescore backend `-r`; default 300 ≈
     /// final training size, ~16x fewer pixels than the 1200dpi default).
     musescore_dpi: u32,
+    /// Opt-in EXP-V3-08 deterministic .mss engraving-geometry randomization (13 publisher keys).
+    musescore_randomize_geometry: bool,
+    /// Deterministic RNG seed for --musescore-randomize-geometry (default 20261206).
+    seed: u64,
     width: u32,
     height: u32,
 }
@@ -105,8 +109,10 @@ impl Config {
             musescore_text_fonts: Vec::new(),
             musescore_page_sizes: Vec::new(),
             require_backend: false,
-        no_batch: false,
+            no_batch: false,
             musescore_dpi: 300,
+            musescore_randomize_geometry: false,
+            seed: 20261206,
             width: 1000,
             height: 700,
         }
@@ -184,6 +190,17 @@ fn parse_args() -> Result<Config, String> {
                     .ok_or("--musescore-dpi needs a value")?
                     .parse()
                     .map_err(|_| "--musescore-dpi needs an integer DPI value")?;
+            }
+            "--musescore-randomize-geometry" => {
+                cfg.musescore_randomize_geometry = true;
+            }
+            "--seed" => {
+                i += 1;
+                cfg.seed = raw
+                    .get(i)
+                    .ok_or("--seed needs a value")?
+                    .parse()
+                    .map_err(|_| "--seed must be an unsigned 64-bit integer")?;
             }
             "--width" => {
                 i += 1;
@@ -611,7 +628,124 @@ fn parse_page_size(spec: &str) -> Result<PageSizeSpec, String> {
     }
 }
 
-fn combo_style_mss_with_page(music: Option<&str>, text: Option<&str>, page: Option<&PageSizeSpec>) -> String {
+/// EXP-V3-08: 13 realistic publisher engraving geometry keys (Henle/Peters/Breitkopf/Durand/RealBook/Dorico/LilyPond).
+#[derive(Debug, Clone, PartialEq)]
+struct EngravingGeometry {
+    staff_line_width: f64,
+    stem_width: f64,
+    bar_width: f64,
+    ledger_line_width: f64,
+    ledger_line_length: f64,
+    beam_width: f64,
+    beam_distance: f64,
+    beam_max_slope: f64,
+    slur_mid_width: f64,
+    slur_end_width: f64,
+    measure_spacing: f64,
+    min_measure_width: f64,
+    bracket_width: f64,
+}
+
+fn splitmix64_next(state: &mut u64) -> u64 {
+    *state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+    let mut z = *state;
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    z ^ (z >> 31)
+}
+
+fn splitmix64_uniform(state: &mut u64, lo: f64, hi: f64) -> f64 {
+    let u = (splitmix64_next(state) >> 11) as f64 * (1.0 / ((1u64 << 53) as f64));
+    lo + u * (hi - lo)
+}
+
+fn hash_seed_stem(seed: u64, stem: &str) -> u64 {
+    let mut h: u64 = 0xCBF2_9CE4_8422_2325 ^ seed.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    for &b in stem.as_bytes() {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x1000_0000_01B3);
+    }
+    h
+}
+
+fn sample_engraving_geometry(seed: u64, stem: &str) -> EngravingGeometry {
+    let mut st = hash_seed_stem(seed, stem);
+    let r = |s: &mut u64, lo: f64, hi: f64| -> f64 { (splitmix64_uniform(s, lo, hi) * 1000.0).round() / 1000.0 };
+    EngravingGeometry {
+        staff_line_width: r(&mut st, 0.08, 0.15),
+        stem_width: r(&mut st, 0.08, 0.15),
+        bar_width: r(&mut st, 0.14, 0.24),
+        ledger_line_width: r(&mut st, 0.12, 0.22),
+        ledger_line_length: r(&mut st, 0.25, 0.42),
+        beam_width: r(&mut st, 0.45, 0.58),
+        beam_distance: r(&mut st, 0.25, 0.40),
+        beam_max_slope: (splitmix64_uniform(&mut st, 8.0, 18.0) * 10.0).round() / 10.0,
+        slur_mid_width: r(&mut st, 0.18, 0.28),
+        slur_end_width: r(&mut st, 0.05, 0.11),
+        measure_spacing: r(&mut st, 1.00, 1.55),
+        min_measure_width: (splitmix64_uniform(&mut st, 5.0, 9.5) * 100.0).round() / 100.0,
+        bracket_width: r(&mut st, 0.40, 0.60),
+    }
+}
+
+impl EngravingGeometry {
+    fn to_mss_xml(&self) -> String {
+        format!(
+            "    <staffLineWidth>{:.3}</staffLineWidth>\n\
+             \x20   <stemWidth>{:.3}</stemWidth>\n\
+             \x20   <barWidth>{:.3}</barWidth>\n\
+             \x20   <ledgerLineWidth>{:.3}</ledgerLineWidth>\n\
+             \x20   <ledgerLineLength>{:.3}</ledgerLineLength>\n\
+             \x20   <beamWidth>{:.3}</beamWidth>\n\
+             \x20   <beamDistance>{:.3}</beamDistance>\n\
+             \x20   <beamMaxSlope>{:.1}</beamMaxSlope>\n\
+             \x20   <slurMidWidth>{:.3}</slurMidWidth>\n\
+             \x20   <slurEndWidth>{:.3}</slurEndWidth>\n\
+             \x20   <measureSpacing>{:.3}</measureSpacing>\n\
+             \x20   <minMeasureWidth>{:.2}</minMeasureWidth>\n\
+             \x20   <bracketWidth>{:.3}</bracketWidth>\n",
+            self.staff_line_width,
+            self.stem_width,
+            self.bar_width,
+            self.ledger_line_width,
+            self.ledger_line_length,
+            self.beam_width,
+            self.beam_distance,
+            self.beam_max_slope,
+            self.slur_mid_width,
+            self.slur_end_width,
+            self.measure_spacing,
+            self.min_measure_width,
+            self.bracket_width,
+        )
+    }
+
+    fn to_json(&self) -> String {
+        format!(
+            "{{\"staffLineWidth\": {:.3}, \"stemWidth\": {:.3}, \"barWidth\": {:.3}, \"ledgerLineWidth\": {:.3}, \"ledgerLineLength\": {:.3}, \"beamWidth\": {:.3}, \"beamDistance\": {:.3}, \"beamMaxSlope\": {:.1}, \"slurMidWidth\": {:.3}, \"slurEndWidth\": {:.3}, \"measureSpacing\": {:.3}, \"minMeasureWidth\": {:.2}, \"bracketWidth\": {:.3}}}",
+            self.staff_line_width,
+            self.stem_width,
+            self.bar_width,
+            self.ledger_line_width,
+            self.ledger_line_length,
+            self.beam_width,
+            self.beam_distance,
+            self.beam_max_slope,
+            self.slur_mid_width,
+            self.slur_end_width,
+            self.measure_spacing,
+            self.min_measure_width,
+            self.bracket_width,
+        )
+    }
+}
+
+fn combo_style_mss_with_page_and_geom(
+    music: Option<&str>,
+    text: Option<&str>,
+    page: Option<&PageSizeSpec>,
+    geom: Option<&EngravingGeometry>,
+) -> String {
     let mut s = String::from("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<museScore version=\"4.00\">\n  <Style>\n");
     if let Some(p) = page {
         let width_in = p.width_mm / 25.4;
@@ -640,8 +774,15 @@ fn combo_style_mss_with_page(music: Option<&str>, text: Option<&str>, page: Opti
             s.push_str(&format!("    <{key}>{t}</{key}>\n"));
         }
     }
+    if let Some(g) = geom {
+        s.push_str(&g.to_mss_xml());
+    }
     s.push_str("  </Style>\n</museScore>\n");
     s
+}
+
+fn combo_style_mss_with_page(music: Option<&str>, text: Option<&str>, page: Option<&PageSizeSpec>) -> String {
+    combo_style_mss_with_page_and_geom(music, text, page, None)
 }
 
 fn combo_style_mss(music: Option<&str>, text: Option<&str>) -> String {
@@ -653,8 +794,15 @@ fn slug(s: &str) -> String {
     s.chars().filter(|c| c.is_alphanumeric()).collect()
 }
 
-/// Write `<out>/.styles/<combo>.mss` for a music/text font + optional metric page-size combo.
-fn write_combo_style_with_page(out_dir: &Path, music: Option<&str>, text: Option<&str>, page: Option<&PageSizeSpec>) -> Result<PathBuf, String> {
+/// Write `<out>/.styles/<combo>[_g<hash>].mss` for a music/text font + optional metric page-size + optional engraving geometry.
+fn write_combo_style_with_page_and_geom(
+    out_dir: &Path,
+    music: Option<&str>,
+    text: Option<&str>,
+    page: Option<&PageSizeSpec>,
+    geom: Option<&EngravingGeometry>,
+    geom_tag: Option<&str>,
+) -> Result<PathBuf, String> {
     let dir = out_dir.join(".styles");
     fs::create_dir_all(&dir).map_err(|e| format!("create {}: {e}", dir.display()))?;
     let mut name = match (music, text) {
@@ -667,10 +815,19 @@ fn write_combo_style_with_page(out_dir: &Path, music: Option<&str>, text: Option
         name.push('_');
         name.push_str(&slug(&p.name));
     }
+    if let Some(gt) = geom_tag {
+        name.push_str("_g");
+        name.push_str(gt);
+    }
     let path = dir.join(format!("{name}.mss"));
-    write_atomic(&path, combo_style_mss_with_page(music, text, page).as_bytes())
+    write_atomic(&path, combo_style_mss_with_page_and_geom(music, text, page, geom).as_bytes())
         .map_err(|e| format!("write {}: {e}", path.display()))?;
     Ok(path)
+}
+
+/// Write `<out>/.styles/<combo>.mss` for a music/text font + optional metric page-size combo.
+fn write_combo_style_with_page(out_dir: &Path, music: Option<&str>, text: Option<&str>, page: Option<&PageSizeSpec>) -> Result<PathBuf, String> {
+    write_combo_style_with_page_and_geom(out_dir, music, text, page, None, None)
 }
 
 /// Write bytes atomically via `<path>.tmp` + `rename` so a killed run never
@@ -1355,6 +1512,7 @@ fn write_ground_truth(
     score_path_display: &str,
     font: Option<&str>,
     text_font: Option<&str>,
+    geometry: Option<&EngravingGeometry>,
 ) -> std::io::Result<()> {
     let warnings: Vec<String> = outcome.warnings.iter().map(|w| format!("\"{}\"", json_escape(w))).collect();
     let pages: Vec<String> = if outcome.pages.is_empty() {
@@ -1376,13 +1534,20 @@ fn write_ground_truth(
         Some(f) => format!("\"{}\"", json_escape(f)),
         None => "null".to_string(),
     };
+    let geom_perturbed = geometry.is_some();
+    let geom_json = match geometry {
+        Some(g) => g.to_json(),
+        None => "null".to_string(),
+    };
     let body = format!(
-        "{{\n  \"source_file\": \"{}\",\n  \"format\": \"{}\",\n  \"renderer\": \"{}\",\n  \"font\": {},\n  \"text_font\": {},\n  \"image\": \"{}\",\n  \"pages\": [{}],\n  \"musicxml\": {},\n  \"image_width\": {},\n  \"image_height\": {},\n  \"note_count\": {},\n  \"symbols\": {},\n  \"warnings\": [{}]\n}}\n",
+        "{{\n  \"source_file\": \"{}\",\n  \"format\": \"{}\",\n  \"renderer\": \"{}\",\n  \"font\": {},\n  \"text_font\": {},\n  \"geometry_perturbed\": {},\n  \"engraving_geometry\": {},\n  \"image\": \"{}\",\n  \"pages\": [{}],\n  \"musicxml\": {},\n  \"image_width\": {},\n  \"image_height\": {},\n  \"note_count\": {},\n  \"symbols\": {},\n  \"warnings\": [{}]\n}}\n",
         json_escape(score_path_display),
         job.format.as_str(),
         json_escape(&outcome.backend_used),
         font_json,
         text_font_json,
+        geom_perturbed,
+        geom_json,
         json_escape(png_name),
         pages_json,
         musicxml_json,
@@ -1569,6 +1734,7 @@ fn main() {
         display: String,
         music: Option<String>,
         text: Option<String>,
+        geometry: Option<EngravingGeometry>,
     }
     let mut pending: Vec<PendingUnit> = Vec::new();
     let batch_mode = renderer.name() == "musescore" && !cfg.no_batch;
@@ -1601,9 +1767,12 @@ fn main() {
         // One render per requested music font (musescore backend only);
         // everything else renders once, as-is.
         // One render per music-font x text-font x page-size combo (musescore only).
-        let mut units: Vec<(Option<String>, Option<String>, Option<String>, Option<PathBuf>)> = Vec::new();
+        let mut units: Vec<(Option<String>, Option<String>, Option<String>, Option<PathBuf>, Option<EngravingGeometry>)> = Vec::new();
         if renderer.name() == "musescore"
-            && (!cfg.musescore_fonts.is_empty() || !cfg.musescore_text_fonts.is_empty() || !cfg.musescore_page_sizes.is_empty())
+            && (!cfg.musescore_fonts.is_empty()
+                || !cfg.musescore_text_fonts.is_empty()
+                || !cfg.musescore_page_sizes.is_empty()
+                || cfg.musescore_randomize_geometry)
         {
             let musics: Vec<Option<String>> = if cfg.musescore_fonts.is_empty() {
                 vec![None]
@@ -1633,8 +1802,26 @@ fn main() {
             for m in &musics {
                 for t in &texts {
                     for p in &pages {
-                        match write_combo_style_with_page(&cfg.out, m.as_deref(), t.as_deref(), p.as_ref()) {
-                            Ok(path) => units.push((m.clone(), t.clone(), p.as_ref().map(|x| x.name.clone()), Some(path))),
+                        let (geom_opt, geom_tag) = if cfg.musescore_randomize_geometry {
+                            let mut unit_key = stem.clone();
+                            if let Some(mv) = m { unit_key.push('_'); unit_key.push_str(&slug(mv)); }
+                            if let Some(tv) = t { unit_key.push('_'); unit_key.push_str(&slug(tv)); }
+                            if let Some(pv) = p { unit_key.push('_'); unit_key.push_str(&slug(&pv.name)); }
+                            let g = sample_engraving_geometry(cfg.seed, &unit_key);
+                            let tag = format!("{:08x}", (hash_seed_stem(cfg.seed, &unit_key) & 0xFFFF_FFFF) as u32);
+                            (Some(g), Some(tag))
+                        } else {
+                            (None, None)
+                        };
+                        match write_combo_style_with_page_and_geom(
+                            &cfg.out,
+                            m.as_deref(),
+                            t.as_deref(),
+                            p.as_ref(),
+                            geom_opt.as_ref(),
+                            geom_tag.as_deref(),
+                        ) {
+                            Ok(path) => units.push((m.clone(), t.clone(), p.as_ref().map(|x| x.name.clone()), Some(path), geom_opt)),
                             Err(e) => {
                                 eprintln!("  FAIL {stem}: style {m:?}/{t:?}/{p:?}: {e}");
                                 failed += 1;
@@ -1644,9 +1831,9 @@ fn main() {
                 }
             }
         } else {
-            units.push((None, None, None, None));
+            units.push((None, None, None, None, None));
         }
-        for (music, text, page_name, style) in &units {
+        for (music, text, page_name, style, geometry) in &units {
             let mut stem = stem.clone();
             if let Some(m) = music {
                 stem.push('_');
@@ -1676,12 +1863,13 @@ fn main() {
                     display,
                     music: music.clone(),
                     text: text.clone(),
+                    geometry: geometry.clone(),
                 });
                 continue;
             }
             match renderer.render(&job, &png_path, cfg.width, cfg.height) {
                 Ok(outcome) => {
-                    if let Err(e) = write_ground_truth(&json_path, &job, &png_name, cfg.width, cfg.height, &outcome, &display, music.as_deref(), text.as_deref()) {
+                    if let Err(e) = write_ground_truth(&json_path, &job, &png_name, cfg.width, cfg.height, &outcome, &display, music.as_deref(), text.as_deref(), geometry.as_ref()) {
                         eprintln!("  FAIL {}: json write: {e}", job.stem);
                         failed += 1;
                         continue;
@@ -1732,7 +1920,7 @@ fn main() {
             };
             if let Err(e) = write_ground_truth(
                 &u.json_path, &u.job, &u.png_name, cfg.width, cfg.height,
-                &outcome, &u.display, u.music.as_deref(), u.text.as_deref(),
+                &outcome, &u.display, u.music.as_deref(), u.text.as_deref(), u.geometry.as_ref(),
             ) {
                 eprintln!("  FAIL {}: json write: {e}", u.job.stem);
                 failed += 1;
@@ -2086,5 +2274,51 @@ mod tests {
         assert!(j.contains("\"in\": \"C:/x/a.mscx\""));
         assert!(j.contains("\"out\": [\"C:/o/b.png\", \"C:/o/b.musicxml\", \"C:/o/b.svg\"]"));
         assert_eq!(j.matches("\"in\":").count(), 2);
+    }
+
+    #[test]
+    fn exp_v3_08_engraving_geometry_deterministic_bounded_and_opt_in() {
+        let g1 = sample_engraving_geometry(42, "chopin_op28_no4");
+        let g1_again = sample_engraving_geometry(42, "chopin_op28_no4");
+        let g2 = sample_engraving_geometry(43, "chopin_op28_no4");
+        let g3 = sample_engraving_geometry(42, "debussy_clair");
+        assert_eq!(g1, g1_again, "same (seed, stem) must be bit-identical");
+        assert_ne!(g1, g2, "different seed must yield distinct geometry");
+        assert_ne!(g1, g3, "different stem must yield distinct geometry");
+
+        for g in [&g1, &g2, &g3] {
+            assert!((0.08..=0.15).contains(&g.staff_line_width));
+            assert!((0.08..=0.15).contains(&g.stem_width));
+            assert!((0.14..=0.24).contains(&g.bar_width));
+            assert!((0.12..=0.22).contains(&g.ledger_line_width));
+            assert!((0.25..=0.42).contains(&g.ledger_line_length));
+            assert!((0.45..=0.58).contains(&g.beam_width));
+            assert!((0.25..=0.40).contains(&g.beam_distance));
+            assert!((8.0..=18.0).contains(&g.beam_max_slope));
+            assert!((0.18..=0.28).contains(&g.slur_mid_width));
+            assert!((0.05..=0.11).contains(&g.slur_end_width));
+            assert!((1.00..=1.55).contains(&g.measure_spacing));
+            assert!((5.0..=9.5).contains(&g.min_measure_width));
+            assert!((0.40..=0.60).contains(&g.bracket_width));
+        }
+
+        // Opt-in None leaves combo_style_mss_with_page unchanged
+        let base_mss = combo_style_mss_with_page(Some("Bravura"), Some("Edwin"), None);
+        assert!(!base_mss.contains("<staffLineWidth>"));
+        assert!(!base_mss.contains("<bracketWidth>"));
+
+        // Some(geom) emits all 13 valid XML tags
+        let pert_mss = combo_style_mss_with_page_and_geom(Some("Bravura"), Some("Edwin"), None, Some(&g1));
+        for tag in [
+            "staffLineWidth", "stemWidth", "barWidth", "ledgerLineWidth",
+            "ledgerLineLength", "beamWidth", "beamDistance", "beamMaxSlope",
+            "slurMidWidth", "slurEndWidth", "measureSpacing", "minMeasureWidth",
+            "bracketWidth",
+        ] {
+            assert!(pert_mss.contains(&format!("<{tag}>")), "missing <{tag}>");
+            assert!(pert_mss.contains(&format!("</{tag}>")), "missing </{tag}>");
+        }
+        let gj = g1.to_json();
+        assert!(gj.contains("\"staffLineWidth\":") && gj.contains("\"bracketWidth\":"));
     }
 }
