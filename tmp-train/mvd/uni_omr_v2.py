@@ -542,6 +542,8 @@ class UniOMRv2Config:
 
     # Iter 17 EXP-ARCH-02: opt-in anisotropic 1x2 patch merger (/8 vertical x /16 horizontal)
     aniso_patch_merger: bool = False
+    # EXP-V3-01: Pack 2x1 vertical P2 (/4) sub-bands into PatchMerger1x2 (0 extra memory tokens).
+    p2_subpatch_pack: bool = False
 
     # Wave-A EXP-A01: opt-in zero-init ColumnarStaffRectifier (+0.08M, default False)
     enable_staff_rectifier: bool = False
@@ -636,6 +638,7 @@ class UniOMRv2Config:
             raise ValueError(f"siglip2_max_patches ({self.siglip2_max_patches}) must be >= 1")
         self.mode_gate_conf_thresh = float(max(0.0, min(1.0, self.mode_gate_conf_thresh)))
         self.aniso_patch_merger = bool(self.aniso_patch_merger)
+        self.p2_subpatch_pack = bool(self.p2_subpatch_pack)
 
     def resolved_pad_id(self) -> int:
         """Return explicit ``pad_id`` if set, else bekern-full/legacy fallback."""
@@ -844,6 +847,72 @@ class UniOMRv2Config:
             bd3_n_layers=2,
             bd3_block_size=32,
             # Iter 16 bekern-full 4-layer vocab + Layer 3 UTF-8 text head:
+            bekern_full=True,
+            vocab_size=bekern_full.FULL_VOCAB_SIZE,
+            pad_id=bekern_full.PAD_ID,
+            bos_id=bekern_full.BOS_ID,
+            eos_id=bekern_full.EOS_ID,
+            sys_id=bekern_full.SYS_ID,
+            music_vocab_end=bekern_full.MUSIC_VOCAB_END,
+            use_text_aux_head=True,
+            text_vocab_size=bekern_full.TEXT_VOCAB_SIZE,
+            text_aux_vocab_size=bekern_full.TEXT_VOCAB_SIZE,
+            text_aux_loss_weight=0.25,
+            mode_gate_conf_thresh=0.75,
+        )
+        params.update(overrides)
+        return cls(**params)
+
+    @classmethod
+    def v3_rebalanced_140m(cls, **overrides: Any) -> "UniOMRv2Config":
+        """EXP-V3-01 rebalanced vision-heavy UniOMR v3 preset (<= 145M infer params).
+
+        Reallocates ~57M from the over-provisioned 12L FFN-3.5x decoder into:
+          - Wider P2/P3 conv vision front-end: ``backbone_channels=(96, 192, 320, 512)``
+          - ``PatchMerger1x2`` + ``p2_subpatch_pack=True`` (2x1 vertical /4 packing, 0 extra tokens)
+          - Slimmed 8-layer FFN-2.0x decoder with 6 YOCO cross-attn banks ``(0, 1, 2, 4, 6, 7)``
+            and ``yoco_cross_kv_heads=6``.
+        """
+        params: Dict[str, Any] = dict(
+            iteration=27,
+            d_model=768,
+            n_heads=12,
+            n_kv_heads=6,
+            n_axial_layers=0,
+            n_global_layers=8,
+            n_dec_layers=8,
+            ffn_mult=3.5,
+            dec_ffn_mult=2.0,
+            axial_ffn_mult=2.0,
+            backbone_channels=(96, 192, 320, 512),
+            backbone_blocks=(1, 2, 3, 3),
+            backbone_expand=2.0,
+            router_hidden=64,
+            max_mem_tokens=6144,
+            aniso_patch_merger=True,
+            p2_subpatch_pack=True,
+            mtp_k=4,
+            n_register_tokens=8,
+            use_yoco_cla=True,
+            yoco_cross_banks=(0, 1, 2, 4, 6, 7),
+            yoco_cross_kv_heads=6,
+            yoco_self_kv_heads=6,
+            use_resformer_v_res=True,
+            use_diff_cross_attn=True,
+            use_coordkey_ca=True,
+            coord_dim=16,
+            coord_mlp_hidden=128,
+            coord_n_freqs=16,
+            mode_gate_layers=4,
+            mode_gate_rank=32,
+            use_chained_mtp=True,
+            use_quantvla_head_temp=True,
+            use_bd3_repair_head=True,
+            bd3_d_rep=256,
+            bd3_n_heads=4,
+            bd3_d_ff=512,
+            bd3_n_layers=2,
+            bd3_block_size=32,
             bekern_full=True,
             vocab_size=bekern_full.FULL_VOCAB_SIZE,
             pad_id=bekern_full.PAD_ID,
@@ -1561,16 +1630,33 @@ class PatchMerger2x2(nn.Module):
 
 
 class PatchMerger1x2(nn.Module):
-    """Anisotropic 1x2 MLP Patch Merger (2x horizontal compression, preserves ``/8`` vertical acuity)."""
+    """Anisotropic 1x2 MLP Patch Merger (2x horizontal compression, preserves ``/8`` vertical acuity).
 
-    def __init__(self, d_model: int) -> None:
+    When ``p2_channels > 0`` (``EXP-V3-01`` ``p2_subpatch_pack=True``), also packs
+    ``2x1`` vertical sub-bands from the ``/4`` ``P2`` feature map into channels and
+    fuses them into the merged ``/8 x /16`` tokens with **0 extra memory tokens**.
+    """
+
+    def __init__(self, d_model: int, p2_channels: int = 0) -> None:
         super().__init__()
         self.norm = RMSNorm(d_model)
         self.fc1 = nn.Linear(d_model * 2, d_model, bias=False)
         self.fc2 = nn.Linear(d_model, d_model, bias=False)
+        self.p2_channels = int(p2_channels)
+        if self.p2_channels > 0:
+            self.p2_norm: Optional[RMSNorm] = RMSNorm(self.p2_channels * 2)
+            self.p2_proj: Optional[nn.Linear] = nn.Linear(self.p2_channels * 2, d_model, bias=False)
+            nn.init.zeros_(self.p2_proj.weight)
+        else:
+            self.p2_norm = None
+            self.p2_proj = None
 
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
-        """Args: ``(B, H, W, D)`` -> returns ``(B, H, ceil(W/2), D)``."""
+    def forward(
+        self,
+        x: torch.Tensor,
+        p2: Optional[torch.Tensor] = None,
+    ) -> torch.Tensor:
+        """Args: ``x`` ``(B, H, W, D)`` at ``/8`` -> returns ``(B, H, ceil(W/2), D)``."""
         x = self.norm(x)
         B, H, W, D = x.shape
         pad_w = W % 2
@@ -1579,7 +1665,23 @@ class PatchMerger1x2(nn.Module):
             W += pad_w
         w_m = W // 2
         x = x.reshape(B, H, w_m, 2 * D)
-        return self.fc2(F.silu(self.fc1(x), inplace=True))
+        out = self.fc2(F.silu(self.fc1(x), inplace=True))
+        if self.p2_proj is not None and self.p2_norm is not None and p2 is not None:
+            # p2 is (B, C2, H_p2, W_p2) at /4; align to (2*H, w_m) then pack 2x1 vertical sub-bands into channels.
+            p2_f = p2.to(dtype=out.dtype)
+            target_h, target_w = 2 * H, w_m
+            if p2_f.shape[2] == target_h and p2_f.shape[3] == 4 * target_w:
+                p2_aligned = F.avg_pool2d(p2_f, kernel_size=(1, 4), stride=(1, 4))
+            else:
+                p2_aligned = F.adaptive_avg_pool2d(p2_f, (target_h, target_w))
+            # (B, C2, H, 2, w_m) -> (B, H, w_m, 2*C2)
+            p2_packed = (
+                p2_aligned.reshape(B, self.p2_channels, H, 2, w_m)
+                .permute(0, 2, 4, 3, 1)
+                .reshape(B, H, w_m, 2 * self.p2_channels)
+            )
+            out = out + self.p2_proj(self.p2_norm(p2_packed))
+        return out
 
 
 def warm_start_patch_merger_2x2_to_1x2(w_2x2: torch.Tensor) -> torch.Tensor:
@@ -2106,7 +2208,11 @@ class HybridAxialMergerEncoder(nn.Module):
         ])
 
         aniso_merger = bool(getattr(cfg, "aniso_patch_merger", False))
-        self.patch_merger: nn.Module = PatchMerger1x2(d_model) if aniso_merger else PatchMerger2x2(d_model)
+        p2_pack = bool(getattr(cfg, "p2_subpatch_pack", False))
+        p2_ch = int(cfg.backbone_channels[1]) if (aniso_merger and p2_pack) else 0
+        self.patch_merger: nn.Module = (
+            PatchMerger1x2(d_model, p2_channels=p2_ch) if aniso_merger else PatchMerger2x2(d_model)
+        )
         self.router = InkTokenRouterV2(
             d_model=d_model,
             keep_ratio=cfg.keep_ratio,
@@ -2241,6 +2347,7 @@ class HybridAxialMergerEncoder(nn.Module):
         feat_2d: torch.Tensor,
         images: Optional[torch.Tensor] = None,
         keep_ratio_override: Optional[float] = None,
+        p2: Optional[torch.Tensor] = None,
     ) -> Tuple[Tuple[torch.Tensor, torch.Tensor, torch.Tensor], Dict[str, Any]]:
         """Encode ``(B, D, H', W')`` into DeepStack multi-level memory
         ``mem_levels = (mem_post_merger, mem_global_mid, mem_final)``, each
@@ -2263,8 +2370,11 @@ class HybridAxialMergerEncoder(nn.Module):
                 else:
                     x = layer(x, row_cos, row_sin, col_cos, col_sin)
 
-        # 2x2 MLP Patch Merger (/8 -> /16)
-        merged = self.patch_merger(x)  # (B, H_m, W_m, D)
+        # 2x2 or 1x2 MLP Patch Merger (with optional 2x1 vertical P2 /4 sub-patch packing)
+        if isinstance(self.patch_merger, PatchMerger1x2) and self.patch_merger.p2_channels > 0:
+            merged = self.patch_merger(x, p2=p2)  # (B, H_m, W_m, D)
+        else:
+            merged = self.patch_merger(x)  # (B, H_m, W_m, D)
         merged_2d = merged.permute(0, 3, 1, 2)
 
         # InkTokenRouter with 2-patch eroded paper_gate + max_mem_tokens cap
@@ -4493,7 +4603,8 @@ class UniOMRv2Net(nn.Module):
             return mem_levels, aux_enc, router_info
 
         need_vprofile = self.vprofile_struct_head is not None
-        need_pyramid = need_vprofile or (
+        need_p2_pack = bool(getattr(self.cfg, "p2_subpatch_pack", False))
+        need_pyramid = need_vprofile or need_p2_pack or (
             want_aux and ((self.staff_seg_head is not None) or (self.stroke_hog_head is not None))
         )
 
@@ -4504,7 +4615,10 @@ class UniOMRv2Net(nn.Module):
             p2 = p3 = None
 
         mem_levels, router_info = self.encoder(
-            feat_2d, images=images, keep_ratio_override=keep_ratio_override
+            feat_2d,
+            images=images,
+            keep_ratio_override=keep_ratio_override,
+            p2=p2 if need_p2_pack else None,
         )
         mem_final = mem_levels[-1]
 

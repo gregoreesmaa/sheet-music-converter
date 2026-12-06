@@ -337,10 +337,12 @@ def build_v2_config(preset: str, **overrides: Any) -> UniOMRv2Config:
         return uni_omr_v2_iter16_pro200m(**overrides)
     if p == "iter16_edge85m":
         return uni_omr_v2_iter16_edge85m(**overrides)
+    if p == "v3_rebalanced_140m":
+        return UniOMRv2Config.v3_rebalanced_140m(**overrides)
     if p == "tiny":
         return uni_omr_v2_tiny(**overrides)
     raise ValueError(
-        f"Unknown preset={preset!r}; expected one of: small_45m, edge85m, pro200m, iter15_pro200m, iter16_pro200m, iter16_edge85m, tiny"
+        f"Unknown preset={preset!r}; expected one of: small_45m, edge85m, pro200m, iter15_pro200m, iter16_pro200m, iter16_edge85m, v3_rebalanced_140m, tiny"
     )
 
 
@@ -6742,6 +6744,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
             "iter15_pro200m",
             "iter16_pro200m",
             "iter16_edge85m",
+            "v3_rebalanced_140m",
             "tiny",
         ],
         default="small_45m",
