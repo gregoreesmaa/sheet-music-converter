@@ -548,6 +548,8 @@ class UniOMRv2Config:
     sys_staff_bar_head: bool = False
     vertical_conv_sys_count: bool = False
     soft_band_cross_attn: bool = False
+    # EXP-V3-05: Opt-in zero-init Visual-Evidence-Gated Cross-Attention Residual.
+    visual_gated_xattn: bool = False
 
     # Wave-A EXP-A01: opt-in zero-init ColumnarStaffRectifier (+0.08M, default False)
     enable_staff_rectifier: bool = False
@@ -646,6 +648,7 @@ class UniOMRv2Config:
         self.sys_staff_bar_head = bool(self.sys_staff_bar_head)
         self.vertical_conv_sys_count = bool(self.vertical_conv_sys_count)
         self.soft_band_cross_attn = bool(self.soft_band_cross_attn)
+        self.visual_gated_xattn = bool(self.visual_gated_xattn)
 
     def resolved_pad_id(self) -> int:
         """Return explicit ``pad_id`` if set, else bekern-full/legacy fallback."""
@@ -3953,6 +3956,7 @@ class GQADecoderLayer(nn.Module):
         use_mode_gate: bool = False,
         mode_gate_rank: int = 32,
         use_head_temp: bool = False,
+        visual_gated_xattn: bool = False,
     ) -> None:
         super().__init__()
         self.use_rope = bool(use_rope)
@@ -3989,6 +3993,36 @@ class GQADecoderLayer(nn.Module):
         self.norm3 = RMSNorm(d_model)
         self.ffn = SwiGLU(d_model, d_ff, dropout=dropout)
         self.drop = nn.Dropout(dropout)
+        # EXP-V3-05: Zero-init SDPA-safe Visual-Evidence-Gated residual (6 params/layer)
+        self.visual_gated_xattn = bool(visual_gated_xattn)
+        if self.visual_gated_xattn:
+            self.visual_gate: Optional[nn.Linear] = nn.Linear(2, 2, bias=True)
+            nn.init.zeros_(self.visual_gate.weight)
+            nn.init.zeros_(self.visual_gate.bias)
+        else:
+            self.visual_gate = None
+
+    def _apply_visual_gated_residual(
+        self,
+        x_in: torch.Tensor,
+        sa_drop: torch.Tensor,
+        ca_drop: torch.Tensor,
+    ) -> torch.Tensor:
+        if self.visual_gate is None:
+            return x_in + sa_drop + ca_drop
+        ca_f = ca_drop.float()
+        x_f = x_in.float()
+        ca_l2 = ca_f.norm(dim=-1, keepdim=True)
+        x_l2 = x_f.norm(dim=-1, keepdim=True)
+        f_rel_norm = ca_l2 / (x_l2 + 1e-5)
+        ca_inf = ca_f.abs().amax(dim=-1, keepdim=True)
+        ca_rms = ca_l2 * (1.0 / math.sqrt(float(ca_drop.shape[-1])))
+        f_peak = ca_inf / (ca_rms + 1e-5)
+        ev = torch.cat((f_rel_norm, f_peak), dim=-1).to(self.visual_gate.weight.dtype)
+        raw = self.visual_gate(ev)
+        sa_gate = (1.0 + 0.5 * torch.tanh(raw[..., 0:1])).to(x_in.dtype)
+        ca_gate = (1.0 + 0.5 * torch.tanh(raw[..., 1:2])).to(x_in.dtype)
+        return x_in + sa_gate * sa_drop + ca_gate * ca_drop
 
     def forward(
         self,
@@ -4030,9 +4064,10 @@ class GQADecoderLayer(nn.Module):
                 v0=self_v0,
                 return_v_cur=True,
             )
-            x = x + self.drop(sa_out)
+            sa_drop = self.drop(sa_out)
+            x_sa = x + sa_drop
             ca_out, cross_kv_out, cross_v_cur = self.cross_attn(
-                self.norm2(x),
+                self.norm2(x_sa),
                 memory if self.owns_cross_kv else None,
                 attn_mask=cross_attn_mask,
                 past_kv=cross_past if self.owns_cross_kv else None,
@@ -4043,7 +4078,8 @@ class GQADecoderLayer(nn.Module):
                 v0=cross_v0,
                 return_v_cur=True,
             )
-            x = x + self.drop(ca_out)
+            ca_drop = self.drop(ca_out)
+            x = self._apply_visual_gated_residual(x, sa_drop, ca_drop) if self.visual_gate is not None else (x_sa + ca_drop)
             if checkpoint_ffn and torch.is_grad_enabled():
                 x = x + self.drop(_ckpt_call(self.ffn, self.ffn, self.norm3(x)))
             else:
@@ -4063,22 +4099,24 @@ class GQADecoderLayer(nn.Module):
                 use_cache=True,
                 is_cross=False,
             )
-            x = x + self.drop(sa_out)
+            sa_drop = self.drop(sa_out)
+            x_sa = x + sa_drop
             ca_out, new_cross_kv = self.cross_attn(
-                self.norm2(x), memory,
+                self.norm2(x_sa), memory,
                 attn_mask=cross_attn_mask,
                 past_kv=cross_past,
                 use_cache=True,
                 is_cross=True,
                 coord_feat=coord_feat,
             )
-            x = x + self.drop(ca_out)
+            ca_drop = self.drop(ca_out)
+            x = self._apply_visual_gated_residual(x, sa_drop, ca_drop) if self.visual_gate is not None else (x_sa + ca_drop)
             x = x + self.drop(self.ffn(self.norm3(x)))
             return x, (new_self_kv, new_cross_kv)
 
         self_past = past_kv[0] if past_kv is not None else None
         cross_past = past_kv[1] if past_kv is not None else None
-        x = x + self.drop(
+        sa_drop = self.drop(
             self.self_attn(
                 h, h,
                 rope_cos=r_cos,
@@ -4089,15 +4127,17 @@ class GQADecoderLayer(nn.Module):
                 is_cross=False,
             )
         )
-        x = x + self.drop(
+        x_sa = x + sa_drop
+        ca_drop = self.drop(
             self.cross_attn(
-                self.norm2(x), memory,
+                self.norm2(x_sa), memory,
                 attn_mask=cross_attn_mask,
                 past_kv=cross_past,
                 is_cross=True,
                 coord_feat=coord_feat,
             )
         )
+        x = self._apply_visual_gated_residual(x, sa_drop, ca_drop) if self.visual_gate is not None else (x_sa + ca_drop)
         if checkpoint_ffn and torch.is_grad_enabled():
             x = x + self.drop(_ckpt_call(self.ffn, self.ffn, self.norm3(x)))
         else:
@@ -4583,6 +4623,7 @@ class UniOMRv2Net(nn.Module):
                     use_mode_gate=(i < c.mode_gate_layers),
                     mode_gate_rank=c.mode_gate_rank,
                     use_head_temp=c.use_quantvla_head_temp,
+                    visual_gated_xattn=c.visual_gated_xattn,
                 )
             )
         self.dec_layers = nn.ModuleList(dec_layers)

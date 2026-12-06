@@ -286,6 +286,8 @@ def _build_cfg_from_args(
         cfg_overrides["use_sys_count_aux"] = True
     if bool(getattr(args, "soft_band_cross_attn", False)):
         cfg_overrides["soft_band_cross_attn"] = True
+    if bool(getattr(args, "visual_gated_xattn", False)):
+        cfg_overrides["visual_gated_xattn"] = True
     vision_backbone = str(getattr(args, "vision_backbone", "aniso_hybrid") or "aniso_hybrid").strip().lower()
     if vision_backbone != "aniso_hybrid":
         cfg_overrides["vision_backbone"] = vision_backbone
@@ -7109,6 +7111,14 @@ def build_arg_parser() -> argparse.ArgumentParser:
         action="store_true",
         default=False,
         help="Opt-in EXP-V3-04 zero-init soft Gaussian vertical band bias in cross-attention (+n_dec_layers*n_heads params)",
+    )
+    p.add_argument(
+        "--visual-gated-xattn",
+        "--use-visual-evidence-gate",
+        dest="visual_gated_xattn",
+        action="store_true",
+        default=False,
+        help="Opt-in EXP-V3-05 zero-init SDPA-safe Visual-Evidence-Gated Cross-Attention residual (6 params/layer)",
     )
     p.add_argument("--sys-count-loss-weight", type=float, default=0.15)
     p.add_argument("--staff-seg-loss-weight", type=float, default=0.20)
