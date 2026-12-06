@@ -179,3 +179,135 @@ def test_rlvr_next_and_zoomed_anchor_wiring():
     assert cfg.state_token_loss_weight == pytest.approx(2.5)
     assert cfg.sys_y_loss_weight == pytest.approx(0.25)
     assert cfg.struct_token_loss_weight == pytest.approx(3.0)
+
+
+def test_real_tiny_uniomr_v2_end_to_end_smoke_and_resume(tmp_path: Path):
+    """Real end-to-end CPU smoke test on tiny UniOMRv2Net: 2 SFT + 1 RLVR + atomic save + resume to step 3."""
+    import json
+    from PIL import Image, ImageDraw
+
+    # 1. Create tiny real synthetic manifest (2 pages + valid <schema:full> bekern GT)
+    data_dir = tmp_path / "mini_data"
+    data_dir.mkdir(parents=True, exist_ok=True)
+    bekern_sample = (
+        "<schema:full> <sys> <staff> clef-G-2 key+0 time-4-4 "
+        "voice-1 quarter C 4 quarter D 4 quarter E 4 quarter F 4 bar"
+    )
+    rows = []
+    for i in range(2):
+        img_p = data_dir / f"page_{i:02d}.png"
+        im = Image.new("L", (128, 128), color=250)
+        dr = ImageDraw.Draw(im)
+        for y in range(24, 52, 6):
+            dr.line([(10, y), (118, y)], fill=20, width=1)
+        dr.ellipse([(30 + i * 10, 32), (38 + i * 10, 38)], fill=10)
+        im.save(img_p)
+
+        bk_p = data_dir / f"page_{i:02d}_s00.txt"
+        bk_p.write_text(bekern_sample, encoding="utf-8")
+        rows.append(
+            {
+                "image": str(img_p),
+                "bekerns": [str(bk_p)],
+                "domain": "printed",
+                "capture": "clean",
+                "era": "20c_21c",
+                "layer_mask": 15,
+            }
+        )
+    manifest_p = data_dir / "mini_manifest.jsonl"
+    manifest_p.write_text("\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8")
+
+    out_dir = tmp_path / "tiny_joint_run"
+
+    # 2. Run 2 steps (step 1: SFT, step 2: SFT + RLVR) via real execute_joint_training
+    cfg = jsr.JointSftRlvrConfig(
+        max_steps=2,
+        lr=1e-3,
+        warmup_steps=1,
+        rlvr_warmup_steps=2,
+        rlvr_every=1,
+        rlvr_group_size=2,
+        rlvr_max_gen_len=24,
+        rlvr_loss_scale=0.5,
+        rlvr_nc_frac=0.10,
+        rlvr_unlabeled_frac=0.0,
+        rlvr_ref_sync_every=2,
+        rlvr_ppo_epochs=1,
+        use_dapo=True,
+        use_dense_prm=True,
+        use_mvsc=False,
+        milestones=(2,),
+        log_every=1,
+        seed=123,
+    )
+    grpo_cfg = jsr.build_rlvr_next_grpo_cfg(cfg)
+    grpo_cfg.zero_var_skip = False  # ensure RLVR backward always runs even on random tiny init
+    grpo_cfg.use_grammar = False    # keep tiny random-init CPU rollout fast (<1s)
+
+    import argparse
+    args = argparse.Namespace(
+        init_from=None,
+        resume_from=None,
+        sft_manifest=manifest_p,
+        unlabeled_manifest=None,
+        out_dir=out_dir,
+        preset="tiny",
+        device="cpu",
+        bf16=False,
+        batch_size=1,
+        rlvr_batch_size=1,
+        max_width=128,
+        max_height=128,
+        num_workers=0,
+        no_augment=True,
+        save_every_minutes=0.0001,
+    )
+    res1 = jsr.execute_joint_training(args, cfg, grpo_cfg)
+    assert res1["n_sft_steps"] == 2
+    assert res1["n_rlvr_steps"] == 1
+    assert res1["n_ref_syncs"] == 1
+    assert res1["ema_updates"] == 3
+    assert res1["history"][0]["sft_gnorm"] > 0.0
+    assert res1["history"][1]["sft_gnorm"] > 0.0
+    assert res1["history"][1]["ran_rlvr"] is True
+    assert res1["history"][1]["rlvr_gnorm"] > 0.0
+
+    latest_ckpt = out_dir / "uni_omr_v2_joint_latest.pt"
+    mile_ckpt = out_dir / "step_000002_ema.pt"
+    assert latest_ckpt.is_file()
+    assert mile_ckpt.is_file()
+    saved = torch.load(str(latest_ckpt), map_location="cpu", weights_only=False)
+    assert saved["step"] == 2
+    assert "model_state_dict" in saved and "ema_state_dict" in saved and "optimizer_state_dict" in saved
+    assert "model_cfg" in saved
+
+    # 3. Resume from atomic latest checkpoint to step 3 via CLI main()
+    rc = jsr.main([
+        "--execute",
+        "--resume-from", str(latest_ckpt),
+        "--sft-manifest", str(manifest_p),
+        "--out-dir", str(out_dir),
+        "--preset", "tiny",
+        "--device", "cpu",
+        "--batch-size", "1",
+        "--rlvr-batch-size", "1",
+        "--max-width", "128",
+        "--max-height", "128",
+        "--no-augment",
+        "--max-steps", "3",
+        "--warmup-steps", "1",
+        "--rlvr-warmup-steps", "2",
+        "--rlvr-every", "2",
+        "--rlvr-group-size", "2",
+        "--rlvr-max-gen-len", "24",
+        "--rlvr-unlabeled-frac", "0.0",
+        "--milestones", "2,3",
+        "--save-every-minutes", "5.0",
+        "--log-every", "1",
+    ])
+    assert rc == 0
+    resumed = torch.load(str(latest_ckpt), map_location="cpu", weights_only=False)
+    assert resumed["step"] == 3
+    assert resumed["n_sft_steps"] == 3
+    assert (out_dir / "step_000003_ema.pt").is_file()
