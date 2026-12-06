@@ -67,8 +67,8 @@ os.environ.setdefault("MKL_NUM_THREADS", "1")
 os.environ.setdefault("NUMEXPR_NUM_THREADS", "1")
 os.environ.setdefault("VECLIB_MAXIMUM_THREADS", "1")
 
-EXP_ID = "2026-12-06T16-00-exp-d22-hwsim-v4-dc2b776-full"
-HWSIM_MIN_ANCESTOR = "6b6a4cd"
+EXP_ID = "2026-12-06T21-38-exp-d22-hwsim-v4-dc2b776-full"
+HWSIM_MIN_ANCESTOR = "ee34a46"
 MSCZ_MIN_ANCESTOR = "c404d1f"
 HF_REPO_ID = "gregoreesmaa/sheet-music-converter-omr"
 HF_POOL_TAR = "datasets/iter17a/exp_d2_source_scores_pool.tar.gz"
