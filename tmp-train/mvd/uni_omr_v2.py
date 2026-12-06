@@ -544,6 +544,10 @@ class UniOMRv2Config:
     aniso_patch_merger: bool = False
     # EXP-V3-01: Pack 2x1 vertical P2 (/4) sub-bands into PatchMerger1x2 (0 extra memory tokens).
     p2_subpatch_pack: bool = False
+    # EXP-V3-04: Opt-in SystemLayout / SysStaffBarHead / VerticalConvSysCount / Soft Gaussian Band Bias.
+    sys_staff_bar_head: bool = False
+    vertical_conv_sys_count: bool = False
+    soft_band_cross_attn: bool = False
 
     # Wave-A EXP-A01: opt-in zero-init ColumnarStaffRectifier (+0.08M, default False)
     enable_staff_rectifier: bool = False
@@ -639,6 +643,9 @@ class UniOMRv2Config:
         self.mode_gate_conf_thresh = float(max(0.0, min(1.0, self.mode_gate_conf_thresh)))
         self.aniso_patch_merger = bool(self.aniso_patch_merger)
         self.p2_subpatch_pack = bool(self.p2_subpatch_pack)
+        self.sys_staff_bar_head = bool(self.sys_staff_bar_head)
+        self.vertical_conv_sys_count = bool(self.vertical_conv_sys_count)
+        self.soft_band_cross_attn = bool(self.soft_band_cross_attn)
 
     def resolved_pad_id(self) -> int:
         """Return explicit ``pad_id`` if set, else bekern-full/legacy fallback."""
@@ -2381,6 +2388,7 @@ class HybridAxialMergerEncoder(nn.Module):
         routed_tokens, routed_coords, router_info = self.router(
             merged_2d, images=images, keep_ratio_override=keep_ratio_override, feat_nhwc=merged
         )
+        router_info["routed_coords"] = routed_coords
         router_info["axial_grid_hw"] = (H_p, W_p)
 
         # DeepStack Level 0: post-merger fine-grained visual tokens (same routed indices K <= 3,072)
@@ -2486,12 +2494,84 @@ class SysCountHead(nn.Module):
             nn.Linear(mid, 1, bias=True),
         )
 
-    def forward(self, memory: torch.Tensor) -> torch.Tensor:
+    def forward(
+        self,
+        memory: torch.Tensor,
+        routed_coords: Optional[torch.Tensor] = None,
+        grid_hw: Optional[Tuple[int, int]] = None,
+    ) -> torch.Tensor:
         """Args: ``(B, L, D)`` -> returns ``(B,)`` positive predicted system count."""
         mean_pool = memory.mean(dim=1)
         max_pool = memory.amax(dim=1)
         pooled = torch.cat([mean_pool, max_pool], dim=-1)
         return F.softplus(self.net(pooled).squeeze(-1))
+
+
+class VerticalConvSysCountHead(nn.Module):
+    """EXP-V3-04: 1D vertical Conv1d + attention system-count head over row-pooled encoder features."""
+
+    def __init__(self, d_model: int, n_bins: int = 32) -> None:
+        super().__init__()
+        self.d_model = int(d_model)
+        self.n_bins = int(n_bins)
+        mid = max(64, min(256, d_model // 2))
+        self.in_norm = RMSNorm(d_model)
+        self.conv = nn.Sequential(
+            nn.Conv1d(d_model, mid, kernel_size=5, padding=2, bias=False),
+            nn.SiLU(inplace=True),
+            nn.Conv1d(mid, mid, kernel_size=5, padding=4, dilation=2, bias=False),
+            nn.SiLU(inplace=True),
+        )
+        self.attn_score = nn.Linear(mid, 1, bias=True)
+        self.out_proj = nn.Linear(mid, 1, bias=True)
+
+    def forward(
+        self,
+        memory: torch.Tensor,
+        routed_coords: Optional[torch.Tensor] = None,
+        grid_hw: Optional[Tuple[int, int]] = None,
+    ) -> torch.Tensor:
+        """Row-pools ``memory (B, L, D)`` into a 1D vertical profile -> ``(B,)`` predicted ``N_sys``."""
+        B, L, D = memory.shape
+        x = self.in_norm(memory)
+        n_bins = self.n_bins
+        if routed_coords is not None and grid_hw is not None and int(grid_hw[0]) > 0:
+            h_g = max(1, int(grid_hw[0]))
+            y_norm = (routed_coords[:, :L, 0].to(torch.float32) / float(max(1, h_g - 1))).clamp(0.0, 1.0)
+            bin_idx = (y_norm * float(n_bins - 1)).round().to(torch.long).clamp(0, n_bins - 1)
+            row_sum = x.new_zeros((B, n_bins, D))
+            row_cnt = x.new_zeros((B, n_bins, 1))
+            row_sum.scatter_add_(1, bin_idx.unsqueeze(-1).expand(B, L, D), x)
+            row_cnt.scatter_add_(1, bin_idx.unsqueeze(-1), torch.ones((B, L, 1), device=x.device, dtype=x.dtype))
+            profile = row_sum / row_cnt.clamp(min=1.0)
+        else:
+            # Fallback: uniform 1D adaptive pool along token sequence
+            profile = F.adaptive_avg_pool1d(x.transpose(1, 2), n_bins).transpose(1, 2)
+        h = self.conv(profile.transpose(1, 2)).transpose(1, 2)  # (B, n_bins, mid)
+        w = torch.softmax(self.attn_score(h), dim=1)  # (B, n_bins, 1)
+        pooled = (h * w).sum(dim=1)  # (B, mid)
+        return F.softplus(self.out_proj(pooled).squeeze(-1))
+
+
+class SysStaffBarHead(nn.Module):
+    """EXP-V3-04: Training-only aux head on ``<sys>`` hidden states predicting ``(n_staves, n_bars)``.
+
+    Zero inference cost: skipped at eval/cache and stripped cleanly by ``strip_aux_heads()``.
+    """
+
+    def __init__(self, d_model: int) -> None:
+        super().__init__()
+        mid = max(64, d_model // 2)
+        self.net = nn.Sequential(
+            RMSNorm(d_model),
+            nn.Linear(d_model, mid, bias=False),
+            nn.SiLU(inplace=True),
+            nn.Linear(mid, 2, bias=True),
+        )
+
+    def forward(self, dec_hidden: torch.Tensor) -> torch.Tensor:
+        """Args: ``(B, T, D)`` -> returns ``(B, T, 2)`` positive ``(n_staves, n_bars)``."""
+        return F.softplus(self.net(dec_hidden))
 
 
 class StaffSegHead(nn.Module):
@@ -3926,6 +4006,7 @@ class GQADecoderLayer(nn.Module):
         cross_v0: Optional[torch.Tensor] = None,
         return_bank_state: bool = False,
         self_attn_mask: Optional[torch.Tensor] = None,
+        cross_attn_mask: Optional[torch.Tensor] = None,
     ) -> Any:
         h = self.norm1(x)
         r_cos = rope_cos if self.use_rope else None
@@ -3953,6 +4034,7 @@ class GQADecoderLayer(nn.Module):
             ca_out, cross_kv_out, cross_v_cur = self.cross_attn(
                 self.norm2(x),
                 memory if self.owns_cross_kv else None,
+                attn_mask=cross_attn_mask,
                 past_kv=cross_past if self.owns_cross_kv else None,
                 use_cache=use_cache,
                 is_cross=True,
@@ -3984,6 +4066,7 @@ class GQADecoderLayer(nn.Module):
             x = x + self.drop(sa_out)
             ca_out, new_cross_kv = self.cross_attn(
                 self.norm2(x), memory,
+                attn_mask=cross_attn_mask,
                 past_kv=cross_past,
                 use_cache=True,
                 is_cross=True,
@@ -4009,6 +4092,7 @@ class GQADecoderLayer(nn.Module):
         x = x + self.drop(
             self.cross_attn(
                 self.norm2(x), memory,
+                attn_mask=cross_attn_mask,
                 past_kv=cross_past,
                 is_cross=True,
                 coord_feat=coord_feat,
@@ -4400,7 +4484,21 @@ class UniOMRv2Net(nn.Module):
 
         # 3. Training-Only Zero-Inference-Cost Layout & Stroke-Gradient Aux Heads
         self.sys_y_head: Optional[SysYHead] = SysYHead(c.d_model) if c.use_sys_y_aux else None
-        self.sys_count_head: Optional[SysCountHead] = SysCountHead(c.d_model) if c.use_sys_count_aux else None
+        if c.vertical_conv_sys_count:
+            self.sys_count_head: Optional[nn.Module] = VerticalConvSysCountHead(c.d_model)
+        elif c.use_sys_count_aux:
+            self.sys_count_head = SysCountHead(c.d_model)
+        else:
+            self.sys_count_head = None
+        self.sys_staff_bar_head: Optional[SysStaffBarHead] = (
+            SysStaffBarHead(c.d_model) if c.sys_staff_bar_head else None
+        )
+        # EXP-V3-04: Zero-init soft Gaussian vertical band bias (+n_dec_layers * n_heads params)
+        self.band_bias_alpha: Optional[nn.Parameter] = (
+            nn.Parameter(torch.zeros(c.n_dec_layers, c.n_heads))
+            if c.soft_band_cross_attn
+            else None
+        )
         self.staff_seg_head: Optional[StaffSegHead] = (
             StaffSegHead(self.backbone.p2_ch, self.backbone.p3_ch)
             if (self.backbone is not None and c.use_staff_seg_aux)
@@ -4555,6 +4653,7 @@ class UniOMRv2Net(nn.Module):
         """Strip training-only layout, stroke-HOG, and text aux heads (and optionally MTP heads) for 0%-cost export."""
         self.sys_y_head = None
         self.sys_count_head = None
+        self.sys_staff_bar_head = None
         self.staff_seg_head = None
         self.stroke_hog_head = None
         do_strip_text = (not bool(self.cfg.bekern_full)) if strip_text_head is None else bool(strip_text_head)
@@ -4652,9 +4751,19 @@ class UniOMRv2Net(nn.Module):
             aux_enc["vprofile_staves_pred"] = vp_staves
             router_info["vprofile_sys_pred"] = vp_sys
             router_info["vprofile_staves_pred"] = vp_staves
+        if self.band_bias_alpha is not None and router_info.get("routed_coords") is not None:
+            rc = router_info["routed_coords"]
+            gh = max(1, int((router_info.get("grid_hw") or (1, 1))[0]))
+            router_info["mem_y_norm"] = (
+                rc[:, : mem_final.shape[1], 0].to(torch.float32) / float(max(1, gh - 1))
+            ).clamp(0.0, 1.0)
         if want_aux:
             if self.sys_count_head is not None:
-                aux_enc["sys_count_pred"] = self.sys_count_head(mem_final)
+                aux_enc["sys_count_pred"] = self.sys_count_head(
+                    mem_final,
+                    routed_coords=router_info.get("routed_coords"),
+                    grid_hw=router_info.get("grid_hw"),
+                )
             if self.stroke_hog_head is not None and p2 is not None:
                 aux_enc["stroke_hog_pred"] = self.stroke_hog_head(p2)
 
@@ -4812,6 +4921,22 @@ class UniOMRv2Net(nn.Module):
 
         new_past_kvs_out: Optional[Any] = None
 
+        # EXP-V3-04: Precompute normalized vertical distance^2 (B, 1, T, Lk) for zero-init soft band bias
+        band_d2: Optional[torch.Tensor] = None
+        if (
+            self.band_bias_alpha is not None
+            and not use_text_emb
+            and out_extra is not None
+            and out_extra.get("mem_y_norm") is not None
+        ):
+            mem_y = out_extra["mem_y_norm"].to(device=x.device, dtype=torch.float32)  # (B, Lk)
+            sys_id = self.cfg.resolved_sys_id()
+            sys_idx = (tgt_ids == sys_id).cumsum(dim=1).to(torch.float32)  # (B, T)
+            n_sys_est = (sys_idx[:, -1:] + 1.0).clamp(min=1.0)  # (B, 1)
+            y_q = ((sys_idx + 0.5) / n_sys_est).clamp(0.0, 1.0)  # (B, T)
+            sigma_y = (0.5 / n_sys_est).clamp(min=0.08, max=0.50).unsqueeze(-1)  # (B, 1, 1)
+            band_d2 = ((y_q.unsqueeze(-1) - mem_y.unsqueeze(1)) / sigma_y).pow(2).unsqueeze(1)  # (B, 1, T, Lk)
+
         if self.cfg.use_yoco_cla:
             n_cross_banks = len(self.yoco_cross_banks)
             bank_mems: Optional[List[torch.Tensor]] = None
@@ -4953,6 +5078,21 @@ class UniOMRv2Net(nn.Module):
                         cross_v0=cross_v0,
                         return_bank_state=True,
                         self_attn_mask=self_attn_mask,
+                        cross_attn_mask=(
+                            (
+                                -(
+                                    torch.where(
+                                        self.band_bias_alpha[idx] >= 0.0,
+                                        F.softplus(self.band_bias_alpha[idx])
+                                        - F.softplus(self.band_bias_alpha.new_zeros(())),
+                                        torch.zeros_like(self.band_bias_alpha[idx]),
+                                    )
+                                ).view(1, -1, 1, 1)
+                                * band_d2
+                            ).to(x.dtype)
+                            if (band_d2 is not None and self.band_bias_alpha is not None)
+                            else None
+                        ),
                     )
 
                 if layer.owns_self_kv:
@@ -5018,11 +5158,27 @@ class UniOMRv2Net(nn.Module):
                     else:
                         x = _ckpt_call(layer, layer, x, layer_mem, cos1d, sin1d)
                 else:
+                    layer_cross_mask = (
+                        (
+                            -(
+                                torch.where(
+                                    self.band_bias_alpha[idx] >= 0.0,
+                                    F.softplus(self.band_bias_alpha[idx])
+                                    - F.softplus(self.band_bias_alpha.new_zeros(())),
+                                    torch.zeros_like(self.band_bias_alpha[idx]),
+                                )
+                            ).view(1, -1, 1, 1)
+                            * band_d2
+                        ).to(x.dtype)
+                        if (band_d2 is not None and self.band_bias_alpha is not None)
+                        else None
+                    )
                     x = layer(
                         x, memory=layer_mem, rope_cos=cos1d, rope_sin=sin1d,
                         past_kv=layer_past,
                         checkpoint_ffn=use_dec_ffn_ckpt, coord_feat=coord_feat,
                         self_attn_mask=self_attn_mask,
+                        cross_attn_mask=layer_cross_mask,
                     )
             if use_cache:
                 new_past_kvs_out = new_past_kvs
@@ -5138,6 +5294,8 @@ class UniOMRv2Net(nn.Module):
         elif want_aux and not use_cache:
             if self.sys_y_head is not None:
                 sys_y_pred = self.sys_y_head(h)
+            if self.sys_staff_bar_head is not None and out_extra is not None:
+                out_extra["sys_staff_bar_pred"] = self.sys_staff_bar_head(h)
             if self.lm_head_text is not None and not self.cfg.bekern_full:
                 text_logits = self.lm_head_text(h)
 
@@ -5697,6 +5855,8 @@ class UniOMRv2Net(nn.Module):
         extra: Dict[str, Any] = {}
         if aux_enc.get("vprofile_sys_pred") is not None and aux_enc.get("vprofile_staves_pred") is not None:
             extra["vprofile_struct"] = (aux_enc["vprofile_sys_pred"], aux_enc["vprofile_staves_pred"])
+        if router_info.get("mem_y_norm") is not None:
+            extra["mem_y_norm"] = router_info["mem_y_norm"]
         logits, mtp_logits, sys_y_pred, text_logits, _ = self._decode_tokens_impl(
             tgt_ids,
             mem,
@@ -5710,6 +5870,7 @@ class UniOMRv2Net(nn.Module):
             "logits": logits,
             "mtp_logits": mtp_logits,
             "sys_y_pred": sys_y_pred,
+            "sys_staff_bar_pred": extra.get("sys_staff_bar_pred"),
             "sys_count_pred": aux_enc["sys_count_pred"],
             "staff_seg_logits": aux_enc["staff_seg_logits"],
             "stroke_hog_pred": aux_enc["stroke_hog_pred"],
@@ -6333,6 +6494,7 @@ class UniOMRv2Net(nn.Module):
         aux_params = (
             _count(self.sys_y_head)
             + _count(self.sys_count_head)
+            + _count(self.sys_staff_bar_head)
             + _count(self.staff_seg_head)
             + _count(self.stroke_hog_head)
             + (0 if self.cfg.bekern_full else _count(self.lm_head_text))

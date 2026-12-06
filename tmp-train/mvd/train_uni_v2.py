@@ -279,6 +279,13 @@ def _build_cfg_from_args(
     if bool(getattr(args, "enable_vprofile_struct_head", False)):
         cfg_overrides["enable_vprofile_struct_head"] = True
         cfg_overrides["vprofile_struct_loss_weight"] = float(getattr(args, "vprofile_struct_loss_weight", 0.20))
+    if bool(getattr(args, "sys_staff_bar_head", False)):
+        cfg_overrides["sys_staff_bar_head"] = True
+    if bool(getattr(args, "vertical_conv_sys_count", False)):
+        cfg_overrides["vertical_conv_sys_count"] = True
+        cfg_overrides["use_sys_count_aux"] = True
+    if bool(getattr(args, "soft_band_cross_attn", False)):
+        cfg_overrides["soft_band_cross_attn"] = True
     vision_backbone = str(getattr(args, "vision_backbone", "aniso_hybrid") or "aniso_hybrid").strip().lower()
     if vision_backbone != "aniso_hybrid":
         cfg_overrides["vision_backbone"] = vision_backbone
@@ -2691,6 +2698,66 @@ def build_sys_y_targets(
     return out.squeeze(0) if squeeze_1d else out
 
 
+def build_sys_staff_bar_targets(
+    seq_ids: torch.Tensor,
+    *,
+    sys_token_id: int = SYS_ID,
+    staff_token_id: int = -1,
+    bar_token_ids: Optional[Sequence[int]] = None,
+    pad_token_id: int = PAD_ID,
+    eos_token_id: int = EOS_ID,
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    """Extract exact per-system ``(n_staves, n_bars)`` targets from target token streams (EXP-V3-04).
+
+    Zero new manifest fields required! For each system ``s`` (anchored at decoder
+    input position ``0`` = ``<bos>`` for system 0, and at each ``<sys>`` input
+    position for subsequent systems), computes:
+      - ``n_staves`` = ``1 + max(<staff> transitions in any bar of system s)``
+      - ``n_bars`` = total barline tokens (``bar*``) inside system ``s``
+
+    Args:
+        seq_ids: ``(B, T_in)`` decoder input sequence ``seq[:, :-1]`` (or full ``seq``).
+    Returns:
+        ``(targets (B, T_in, 2) float32, mask (B, T_in) bool)``.
+    """
+    device = seq_ids.device
+    ids_cpu = seq_ids.detach().cpu().tolist()
+    B = len(ids_cpu)
+    T = len(ids_cpu[0]) if B > 0 else 0
+    bar_set = set(int(x) for x in (bar_token_ids or ()))
+    targets = torch.zeros((B, T, 2), dtype=torch.float32)
+    mask = torch.zeros((B, T), dtype=torch.bool)
+
+    for b in range(B):
+        row = ids_cpu[b]
+        # Strip trailing pad/eos for content detection
+        end_idx = T
+        while end_idx > 0 and row[end_idx - 1] in (pad_token_id, eos_token_id):
+            end_idx -= 1
+        if end_idx <= 1:
+            continue
+        # System start positions in seq[:, :-1]: position 0 (<bos>) + every <sys> position
+        sys_starts = [0] + [i for i in range(1, end_idx) if row[i] == sys_token_id]
+        for si, st_pos in enumerate(sys_starts):
+            seg_end = sys_starts[si + 1] if (si + 1 < len(sys_starts)) else end_idx
+            n_bars = 0
+            cur_staves = 1
+            max_staves = 1
+            for j in range(st_pos + 1, seg_end):
+                tid = row[j]
+                if tid == staff_token_id and staff_token_id >= 0:
+                    cur_staves += 1
+                    if cur_staves > max_staves:
+                        max_staves = cur_staves
+                elif tid in bar_set:
+                    n_bars += 1
+                    cur_staves = 1
+            targets[b, st_pos, 0] = float(max_staves)
+            targets[b, st_pos, 1] = float(n_bars)
+            mask[b, st_pos] = True
+    return targets.to(device=device), mask.to(device=device)
+
+
 @contextlib.contextmanager
 def _skip_dead_aux_heads(
     model: nn.Module,
@@ -2744,6 +2811,7 @@ def forward_and_loss_v2(
     saliency_loss_weight: float = 0.10,
     sys_y_loss_weight: float = 0.25,
     sys_count_loss_weight: float = 0.15,
+    sys_staff_bar_loss_weight: float = 0.15,
     staff_seg_loss_weight: float = 0.20,
     stroke_hog_weight: float = 0.15,
     label_smoothing: float = 0.05,
@@ -3051,6 +3119,25 @@ def forward_and_loss_v2(
             bd3_n_views=bd3_n_views,
             **extra_loss_kwargs,
         )
+        # EXP-V3-04: Optional SysStaffBarHead Smooth-L1 loss on <bos>/<sys> positions (0% infer cost)
+        ssb_pred = out.get("sys_staff_bar_pred")
+        if ssb_pred is not None and float(sys_staff_bar_loss_weight) > 0.0:
+            is_bf = bool(getattr(model.cfg, "bekern_full", False))
+            tok_map = bekern_full.FULL_TOKEN_TO_ID if is_bf else data.TOKEN_TO_ID
+            staff_tid = int(tok_map.get("<staff>", -1))
+            bar_tids = [int(tid) for tok, tid in tok_map.items() if tok == "bar" or tok.startswith("bar-")]
+            ssb_tgt, ssb_mask = build_sys_staff_bar_targets(
+                tgt_in,
+                sys_token_id=model.cfg.resolved_sys_id(),
+                staff_token_id=staff_tid,
+                bar_token_ids=bar_tids,
+                pad_token_id=model.cfg.resolved_pad_id(),
+                eos_token_id=model.cfg.resolved_eos_id(),
+            )
+            if bool(ssb_mask.any()):
+                ssb_loss = F.smooth_l1_loss(ssb_pred[ssb_mask].float(), ssb_tgt[ssb_mask].float())
+                losses["sys_staff_bar_loss"] = ssb_loss
+                losses["loss"] = losses["loss"] + float(sys_staff_bar_loss_weight) * ssb_loss
         # Subtract the exact constant label-smoothing offset introduced by -1e4 masked logits
         # so logged CE/MTP/total loss stays on the true scale (zero effect on gradients).
         ls_eff = float(max(0.0, min(0.5, label_smoothing)))
@@ -6258,6 +6345,7 @@ def run_train_v2(args: argparse.Namespace) -> Dict[str, Any]:
                         sys_y_loss_weight=float(args.sys_y_loss_weight),
                         use_sys_y_aux=bool(args.use_sys_y_aux),
                         sys_count_loss_weight=float(args.sys_count_loss_weight),
+                        sys_staff_bar_loss_weight=float(getattr(args, "sys_staff_bar_weight", 0.15)),
                         staff_seg_loss_weight=float(args.staff_seg_loss_weight),
                         stroke_hog_weight=float(args.stroke_hog_weight),
                         label_smoothing=float(args.label_smoothing),
@@ -6992,6 +7080,36 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--mtp-loss-weight", type=float, default=0.30)
     p.add_argument("--saliency-loss-weight", type=float, default=0.10)
     p.add_argument("--sys-y-loss-weight", type=float, default=0.25)
+    p.add_argument(
+        "--sys-staff-bar-head",
+        "--use-sys-staff-bar-head",
+        dest="sys_staff_bar_head",
+        action="store_true",
+        default=False,
+        help="Opt-in EXP-V3-04 training-only SysStaffBarHead predicting (n_staves, n_bars) per <sys> (0% infer cost)",
+    )
+    p.add_argument(
+        "--sys-staff-bar-weight",
+        dest="sys_staff_bar_weight",
+        type=float,
+        default=0.15,
+        help="Smooth-L1 loss weight for --sys-staff-bar-head (EXP-V3-04 default: 0.15)",
+    )
+    p.add_argument(
+        "--vertical-conv-sys-count",
+        dest="vertical_conv_sys_count",
+        action="store_true",
+        default=False,
+        help="Opt-in EXP-V3-04 1D vertical Conv1d + attention SysCountHead over row-pooled encoder features",
+    )
+    p.add_argument(
+        "--soft-band-cross-attn",
+        "--use-coordkey-2d-band-bias",
+        dest="soft_band_cross_attn",
+        action="store_true",
+        default=False,
+        help="Opt-in EXP-V3-04 zero-init soft Gaussian vertical band bias in cross-attention (+n_dec_layers*n_heads params)",
+    )
     p.add_argument("--sys-count-loss-weight", type=float, default=0.15)
     p.add_argument("--staff-seg-loss-weight", type=float, default=0.20)
     p.add_argument("--stroke-hog-weight", type=float, default=0.15)
