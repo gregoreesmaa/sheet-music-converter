@@ -199,11 +199,18 @@ def _extract_expr_layer3_tokens(toks: Sequence[str]) -> List[str]:
 
 def _compute_r_meter(music_toks: Sequence[str]) -> Tuple[bool, float, int, int]:
     """Compute beat-conservation score ``r_meter`` via ``rlvr_grpo._walk_parse_and_meter``."""
-    fsa_toks = [t for t in music_toks if t in _LEGACY_FSA_VOCAB]
+    needs_bf = not rlvr_grpo._BF_METER_TOKENS.isdisjoint(music_toks)
+    if needs_bf:
+        fsa_toks = [
+            t for t in music_toks
+            if t in bekern_full.FULL_TOKEN_TO_ID and t not in _SPECIAL_SKIP and t not in _SPECIAL_EOS
+        ]
+    else:
+        fsa_toks = [t for t in music_toks if t in _LEGACY_FSA_VOCAB]
     if not fsa_toks:
         return False, 0.0, 0, 0
     parse_ok, _n_notes, n_valid_bars, n_checked_bars = rlvr_grpo._walk_parse_and_meter(
-        fsa_toks, tol=rlvr_grpo.METER_TOL
+        fsa_toks, tol=rlvr_grpo.METER_TOL, use_bekern_full=needs_bf
     )
     if not parse_ok:
         return False, 0.0, 0, 0
@@ -1806,7 +1813,8 @@ def _walk_parse_and_meter_per_bar(
     Uses canonical ``rlvr_clean_verifier.parse_measure_notes`` for exact bekern note multisets.
     """
     n_tok = len(raw_tokens)
-    st = rlvr_grpo.grammar.PrefixState(strict=False)
+    st = bekern_full.BekernFullGrammarState(strict=False, allow_percussion_tab=True, max_tuplet_depth=2)
+    ms = st.music_state
     last_tsig: Optional[float] = None
     in_text_span = False
 
@@ -1888,17 +1896,17 @@ def _walk_parse_and_meter_per_bar(
             continue
 
         if tok == rlvr_grpo.uni_omr.SYS_TOKEN:
-            tail_strict = rlvr_grpo._check_measure_valid(st, tol=tol, is_pickup=False)
-            tail_pk = rlvr_grpo._check_measure_valid(st, tol=tol, is_pickup=True) if cur_bar_is_pickup else tail_strict
+            tail_strict = rlvr_grpo._check_measure_valid(ms, tol=tol, is_pickup=False)
+            tail_pk = rlvr_grpo._check_measure_valid(ms, tol=tol, is_pickup=True) if cur_bar_is_pickup else tail_strict
             _flush_bar(idx + 1, tail_strict, tail_pk, cur_bar_is_pickup)
             sys_spans.append((cur_sys_start, idx + 1, cur_sys))
             cur_sys += 1
             cur_sys_start = idx + 1
             cur_bar_start = idx + 1
-            if st.tsig is not None:
-                last_tsig = st.tsig
+            if ms.tsig is not None:
+                last_tsig = ms.tsig
             st.reset_system()
-            st.tsig = last_tsig
+            ms.tsig = last_tsig
             cur_staff = 0
             continue
 
@@ -1912,9 +1920,9 @@ def _walk_parse_and_meter_per_bar(
             cur_bar_music_toks.append(tok)
 
         if tok in rlvr_grpo.grammar.BAR_LIKES:
-            bar_strict = rlvr_grpo._check_measure_valid(st, tol=tol, is_pickup=False)
-            bar_pk = rlvr_grpo._check_measure_valid(st, tol=tol, is_pickup=True) if cur_bar_is_pickup else bar_strict
-            if cur_bar_is_pickup and bar_strict is None and st.tsig is not None:
+            bar_strict = rlvr_grpo._check_measure_valid(ms, tol=tol, is_pickup=False)
+            bar_pk = rlvr_grpo._check_measure_valid(ms, tol=tol, is_pickup=True) if cur_bar_is_pickup else bar_strict
+            if cur_bar_is_pickup and bar_strict is None and ms.tsig is not None:
                 bar_strict, bar_pk = False, False
             _flush_bar(idx + 1, bar_strict, bar_pk, cur_bar_is_pickup)
             cur_staff = 0
@@ -1923,12 +1931,12 @@ def _walk_parse_and_meter_per_bar(
             st.step(tok)
         except ValueError:
             pass
-        if st.tsig is not None:
-            last_tsig = st.tsig
+        if ms.tsig is not None:
+            last_tsig = ms.tsig
 
     if n_tok > cur_bar_start and seen_body:
-        tail_strict = rlvr_grpo._check_measure_valid(st, tol=tol, is_pickup=False)
-        tail_pk = rlvr_grpo._check_measure_valid(st, tol=tol, is_pickup=True) if cur_bar_is_pickup else tail_strict
+        tail_strict = rlvr_grpo._check_measure_valid(ms, tol=tol, is_pickup=False)
+        tail_pk = rlvr_grpo._check_measure_valid(ms, tol=tol, is_pickup=True) if cur_bar_is_pickup else tail_strict
         _flush_bar(n_tok, tail_strict, tail_pk, cur_bar_is_pickup)
     if n_tok > cur_sys_start:
         sys_spans.append((cur_sys_start, n_tok, cur_sys))
@@ -2105,12 +2113,25 @@ _EXPR_PRESERVE_PREFIXES: Tuple[str, ...] = (
 
 
 def count_expr_text_tokens(tokens: Optional[Sequence[str]]) -> int:
-    """Count Layer-3 expressive and text/directive tokens in a bekern sequence."""
+    """Count Layer-2/3 expressive and text/directive tokens in a bekern sequence.
+
+    Uses the canonical ``_EXPR_L23_TOKENS`` (``bekern_full.TOKEN_LAYER_ID in (2, 3)``)
+    plus legacy fallback prefixes/exact tokens so real ``bekern-full`` tags
+    (``<sys_lyr>``, ``<harm>``, ``<dir>``, ``<tempo>``, ``<reh>``, ``<fb>``,
+    ``<part_name>``, ``dyn-*``, ``hairpin-*``, ``slur-*``, ``art-*``, ``stacc``,
+    ``accent``, ``tenuto``, ``fermata``, ``mordent-*``, ``turn``, ``trill-line``,
+    ``grace-slash``, ``ped``, ``pedal-*``, etc.) are accurately preserved.
+    """
     if not tokens:
         return 0
     cnt = 0
     for tok in tokens:
-        if tok in _EXPR_PRESERVE_EXACT or tok.startswith(_EXPR_PRESERVE_PREFIXES):
+        if (
+            tok in _EXPR_L23_TOKENS
+            or tok in _TEXT_SPAN_OPENS
+            or tok in _EXPR_PRESERVE_EXACT
+            or tok.startswith(_EXPR_PRESERVE_PREFIXES)
+        ):
             cnt += 1
     return cnt
 

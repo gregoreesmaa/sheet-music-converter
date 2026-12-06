@@ -59,14 +59,15 @@ async function main() {
   console.log('[PASS] Test 3: blank page safely returns isSideways=false');
 
   // 4. stitchBekernFullPages strips duplicate <schema:full> & <score_meta> on pages 2..N
+  //    WITHOUT discarding System 0 of multi-system pages 2..N (RW-23 regression!).
   const p1 = '<schema:full> <group> bracket <part> <staff-def> clef-G-2 key-1 time-4-4 quarter C 4 bar';
-  const p2 = '<schema:full> <score_meta> <title> Foo </text_span> </score_meta> <group> bracket <part> <staff-def> clef-G-2 key-1 time-4-4 quarter D 4 bar';
+  const p2 = '<schema:full> <score_meta> <title> Foo </text_span> </score_meta> quarter D 4 bar <sys> quarter F 4 bar';
   const p3 = '<schema:full> <sys> quarter E 4 bar-light-heavy';
   const stitched = stitchBekernFullPages([p1, p2, p3]);
   assert.equal((stitched.match(/<schema:full>/g) || []).length, 1, 'Must keep only 1 <schema:full>');
   assert.ok(!stitched.includes('<score_meta>'), 'Must strip <score_meta> on page 2');
-  assert.ok(stitched.includes('<sys> <group>'), 'Page 2 without <sys> must be prefixed with <sys>');
-  assert.ok(stitched.includes('<sys> quarter E 4'), 'Page 3 with <sys> splices cleanly at <sys>');
+  assert.ok(stitched.includes('<sys> quarter D 4 bar <sys> quarter F 4 bar'), 'Must preserve System 0 of multi-system page 2!');
+  assert.ok(stitched.includes('<sys> quarter E 4'), 'Page 3 starting with <sys> splices cleanly');
 
   // Legacy v1/v2a still joins with <sys>
   const legacy = stitchBekernFullPages(['clef-G-2 quarter C 4 bar', 'clef-G-2 quarter D 4 bar']);

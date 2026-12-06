@@ -2432,6 +2432,12 @@ _STATE_TOKEN_PREFIXES: Tuple[str, ...] = (
     "key",
     "clef-",
     "tuplet-start-",
+    "tup-open",
+    "tup-close",
+    "grace",
+    "grace-slash",
+    "<transpose>",
+    "a0",
 )
 
 _EXPR_TOKEN_PREFIXES: Tuple[str, ...] = (

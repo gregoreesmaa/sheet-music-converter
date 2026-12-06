@@ -171,11 +171,12 @@ export function stitchBekernFullPages(pageBekerns) {
       const endMeta = toks.indexOf('</score_meta>', start + 1);
       if (endMeta >= 0) start = endMeta + 1;
     }
-    const sysIdx = toks.indexOf('<sys>', start);
-    if (sysIdx >= 0) {
-      combined.push(...toks.slice(sysIdx));
-    } else if (start < toks.length) {
-      combined.push('<sys>', ...toks.slice(start));
+    if (start < toks.length) {
+      if (toks[start] === '<sys>') {
+        combined.push(...toks.slice(start));
+      } else {
+        combined.push('<sys>', ...toks.slice(start));
+      }
     }
   }
   return combined.join(' ');

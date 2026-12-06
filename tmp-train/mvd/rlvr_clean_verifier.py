@@ -961,11 +961,15 @@ def has_phantom_all_rest_extra_staff(
 
 def _compute_r_meter(music_toks: Sequence[str]) -> Tuple[bool, float]:
     """Compute beat-conservation fraction ``r_meter`` via ``rlvr_grpo._walk_parse_and_meter``."""
-    fsa_toks = [t for t in music_toks if t in _LEGACY_FSA_VOCAB]
+    needs_bf = not rlvr_grpo._BF_METER_TOKENS.isdisjoint(music_toks)
+    if needs_bf:
+        fsa_toks = [t for t in music_toks if t in bekern_full.FULL_TOKEN_TO_ID and t not in _SPECIAL_SKIP and t not in _SPECIAL_EOS]
+    else:
+        fsa_toks = [t for t in music_toks if t in _LEGACY_FSA_VOCAB]
     if not fsa_toks:
         return False, 0.0
     parse_ok, _n_notes, n_valid_bars, n_checked_bars = rlvr_grpo._walk_parse_and_meter(
-        fsa_toks, tol=rlvr_grpo.METER_TOL
+        fsa_toks, tol=rlvr_grpo.METER_TOL, use_bekern_full=needs_bf
     )
     if not parse_ok:
         return False, 0.0

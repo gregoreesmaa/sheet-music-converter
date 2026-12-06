@@ -72,7 +72,7 @@ def test_happy_path_passes_all_5_gates_and_emits_v4_14_fields(tmp_path: Path):
     for field_name in ahv.V3_REQUIRED_FIELDS:
         assert field_name in res.row, f"Missing VARIANCE v4 field: {field_name}"
     assert res.row["domain"] == "real_hw_pseudo"
-    assert res.row["layer_mask"] == 15
+    assert res.row["layer_mask"] == 14
     assert res.row["bekern_version"] == "full"
     assert len(res.row["bekerns"]) == 2
     for bp in res.row["bekerns"]:

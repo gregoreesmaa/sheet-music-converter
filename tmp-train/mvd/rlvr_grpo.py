@@ -172,6 +172,15 @@ def compute_sequence_f1(ref_items: Sequence[Any], hyp_items: Sequence[Any]) -> f
 
 PICKUP_TOKEN = "<pickup>"
 MAX_PICKUP_BAR_FRAC = 0.25
+_BF_METER_EXACT = frozenset(("tup-open", "tup-close", "grace-slash", "<chord>", ":", "clef-p-2"))
+_BF_METER_PREFIXES = ("clef-T-", "fret-", "nh-", "mrep-", "lines-")
+try:
+    import bekern_full as _bf_mod
+    _BF_METER_TOKENS: frozenset[str] = _BF_METER_EXACT | frozenset(
+        t for t in _bf_mod.FULL_VOCAB if t.startswith(_BF_METER_PREFIXES)
+    )
+except Exception:
+    _BF_METER_TOKENS = _BF_METER_EXACT
 
 
 def _check_measure_valid(
@@ -227,19 +236,37 @@ def _check_measure_valid(
 def _walk_parse_and_meter(
     tokens: Sequence[str],
     tol: float = METER_TOL,
+    *,
+    use_bekern_full: Optional[bool] = None,
 ) -> Tuple[bool, int, int, int]:
-    """Walk ``tokens`` with ``PrefixState(strict=False)`` across ``<sys>`` boundaries.
+    """Walk ``tokens`` with ``PrefixState`` or ``BekernFullGrammarState`` across ``<sys>`` boundaries.
 
     Supports ``<pickup>`` on bar 0 OR mid-piece anacrusis/split-repeat bars
     (validates ``0 < bar_dur <= expected_bar_dur``) with a ``<= 25%`` pickup-spam
-    anti-hacking guard.
+    anti-hacking guard. When ``use_bekern_full`` is True (or auto-detected from
+    ``bekern-full`` tokens like ``tup-open``, ``grace-slash``, ``<chord>``,
+    ``<schema:full>``), uses ``BekernFullGrammarState(strict=False,
+    allow_percussion_tab=True, max_tuplet_depth=2)`` so tuplets, grace-slash,
+    and ``<chord>`` are tracked natively instead of stripped into false overflows.
 
     Returns ``(parse_ok, n_pitched_notes, n_valid_interior_bars, n_interior_bars)``.
     """
     if not tokens:
         return False, 0, 0, 0
 
-    st = grammar.PrefixState(strict=False)
+    if use_bekern_full is None:
+        tok_set = set(tokens)
+        use_bf = bool(tok_set & _BF_METER_EXACT) or any(t.startswith(_BF_METER_PREFIXES) for t in tok_set)
+    else:
+        use_bf = bool(use_bekern_full)
+
+    if use_bf:
+        import bekern_full as _bf
+        st: Any = _bf.BekernFullGrammarState(strict=False, allow_percussion_tab=True, max_tuplet_depth=2)
+        ms = st.music_state
+    else:
+        st = grammar.PrefixState(strict=False)
+        ms = st
     last_tsig: Optional[float] = None
     parse_ok = True
     n_notes = 0
@@ -254,55 +281,55 @@ def _walk_parse_and_meter(
 
         if tok == uni_omr.SYS_TOKEN:
             # Current system must have >=1 musical event, be under MAX_SYSTEMS, and end cleanly.
-            _, eos_ok = st.allowed()
-            after_bar = bool(st.recent) and (st.recent[-1] in grammar.BAR_LIKES)
-            if not st.can_emit_sys() or not (eos_ok or after_bar):
+            _, eos_ok = ms.allowed()
+            after_bar = bool(ms.recent) and (ms.recent[-1] in grammar.BAR_LIKES)
+            if not ms.can_emit_sys() or not (eos_ok or after_bar):
                 parse_ok = False
                 break
             # Record any unclosed trailing measure in this system.
-            tail_strict = _check_measure_valid(st, tol=tol, is_pickup=False)
-            tail_pickup = _check_measure_valid(st, tol=tol, is_pickup=True) if cur_bar_is_pickup else tail_strict
+            tail_strict = _check_measure_valid(ms, tol=tol, is_pickup=False)
+            tail_pickup = _check_measure_valid(ms, tol=tol, is_pickup=True) if cur_bar_is_pickup else tail_strict
             if tail_strict is not None:
                 system_bars[-1].append((tail_strict, tail_pickup, cur_bar_is_pickup))
             cur_bar_is_pickup = False
-            if st.tsig is not None:
-                last_tsig = st.tsig
+            if ms.tsig is not None:
+                last_tsig = ms.tsig
             st.reset_system()
-            st.tsig = last_tsig
+            ms.tsig = last_tsig
             system_bars.append([])
             continue
 
         # Before closing a barline, evaluate bar-duration conservation.
         if tok in grammar.BAR_LIKES:
-            bar_strict = _check_measure_valid(st, tol=tol, is_pickup=False)
-            bar_pickup = _check_measure_valid(st, tol=tol, is_pickup=True) if cur_bar_is_pickup else bar_strict
+            bar_strict = _check_measure_valid(ms, tol=tol, is_pickup=False)
+            bar_pickup = _check_measure_valid(ms, tol=tol, is_pickup=True) if cur_bar_is_pickup else bar_strict
             if bar_strict is not None:
                 system_bars[-1].append((bar_strict, bar_pickup, cur_bar_is_pickup))
-            elif cur_bar_is_pickup and st.tsig is not None:
+            elif cur_bar_is_pickup and ms.tsig is not None:
                 # 0-duration empty <pickup> bar is explicitly invalid!
                 system_bars[-1].append((False, False, True))
             cur_bar_is_pickup = False
 
-        prev_mode = st.mode
+        prev_mode = ms.mode
         try:
             st.step(tok)
         except ValueError:
             parse_ok = False
             break
 
-        if prev_mode == "step" and st.mode == "pitch-tail":
+        if prev_mode == "step" and ms.mode == "pitch-tail":
             n_notes += 1
-        if st.tsig is not None:
-            last_tsig = st.tsig
+        if ms.tsig is not None:
+            last_tsig = ms.tsig
 
     if parse_ok:
-        _, eos_ok = st.allowed()
-        after_bar = bool(st.recent) and (st.recent[-1] in grammar.BAR_LIKES)
-        if not st.recent or not (eos_ok or after_bar):
+        _, eos_ok = ms.allowed()
+        after_bar = bool(ms.recent) and (ms.recent[-1] in grammar.BAR_LIKES)
+        if not ms.recent or not (eos_ok or after_bar):
             parse_ok = False
         else:
-            tail_strict = _check_measure_valid(st, tol=tol, is_pickup=False)
-            tail_pickup = _check_measure_valid(st, tol=tol, is_pickup=True) if cur_bar_is_pickup else tail_strict
+            tail_strict = _check_measure_valid(ms, tol=tol, is_pickup=False)
+            tail_pickup = _check_measure_valid(ms, tol=tol, is_pickup=True) if cur_bar_is_pickup else tail_strict
             if tail_strict is not None:
                 system_bars[-1].append((tail_strict, tail_pickup, cur_bar_is_pickup))
 

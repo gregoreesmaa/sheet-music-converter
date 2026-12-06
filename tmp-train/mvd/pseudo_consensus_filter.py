@@ -450,7 +450,7 @@ def build_variance_v4_row(
         # Exact 14 V3_REQUIRED_FIELDS (VARIANCE.md v4):
         "image": img,
         "bekerns": list(bekern_paths),
-        "layer_mask": 15,
+        "layer_mask": 15 if bool(meta.get("layer3_verified")) else 14,
         "domain": "real_hw_pseudo",
         "license": lic,
         "source_id": cfg.source_id,

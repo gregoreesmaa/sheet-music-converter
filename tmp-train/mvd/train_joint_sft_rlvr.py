@@ -52,6 +52,7 @@ class JointSftRlvrConfig:
     ema_decay: float = 0.999
     stratified_preset: str = "v11_iter26"
     struct_token_loss_weight: float = 3.0
+    state_token_loss_weight: float = 2.5
     sys_y_loss_weight: float = 0.25
     sys_count_loss_weight: float = 0.25
     saliency_loss_weight: float = 0.10

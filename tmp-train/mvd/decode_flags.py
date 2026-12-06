@@ -201,17 +201,21 @@ class DecodeGuardState:
             return False
         if not self.cfg.suppress_early_eos:
             return False
-        if self.expected_sys_count is None or self.expected_sys_count <= 1.0:
+        # Preserve negative-control behavior (expected < 0.5 never suppresses <eos>)
+        if self.expected_sys_count is None or float(self.expected_sys_count) < 0.5:
             return False
-        if float(self.emitted_systems) >= self.expected_sys_count:
+        target_sys = int(round(float(self.expected_sys_count)))
+        if target_sys < 2:
             return False
-        sys_gap = self.expected_sys_count - float(self.emitted_systems)
+        if int(self.emitted_systems) >= target_sys:
+            return False
+        sys_gap = target_sys - int(self.emitted_systems)
         eff_min_gap = (
             min(int(self.cfg.eos_min_sys_gap), 1)
-            if self.expected_sys_count >= 3.0 and int(self.cfg.eos_min_sys_gap) > 0
+            if target_sys >= 2 and int(self.cfg.eos_min_sys_gap) > 0
             else int(self.cfg.eos_min_sys_gap)
         )
-        if sys_gap < float(eff_min_gap) or sys_gap <= 0.0:
+        if sys_gap < eff_min_gap or sys_gap <= 0:
             return False
         cap = self.safety_token_cap()
         if cap is not None and self.n_tokens >= cap:
