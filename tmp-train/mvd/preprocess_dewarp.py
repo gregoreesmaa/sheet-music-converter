@@ -85,6 +85,7 @@ def crop_dark_borders(
     min_border_frac: float = DEFAULT_BORDER_MIN_FRAC,
     margin_px: int = DEFAULT_BORDER_MARGIN_PX,
     proxy_max_dim: int = DEFAULT_BORDER_PROXY_MAX_DIM,
+    percentile_thr: bool = False,
 ) -> Tuple[Any, Dict[str, Any]]:
     """Fast ``<15ms`` CPU edge-connected dark-border cropper (``ov-21`` thresholds).
 
@@ -93,6 +94,11 @@ def crop_dark_borders(
     ``+margin_px`` (default ``6px`` so no edge ink is ever clipped), and crops.
     Auto-skips (returning ``img_pil`` untouched, bit-identical) when the dark
     border covers ``< min_border_frac`` (default ``1%``) of the frame.
+
+    When ``percentile_thr=True`` (``EXP-V3-10 Phase A``), computes
+    ``dark_thr = clamp(0.35 * p75_interior, 0.05, 0.30)`` and
+    ``luma_stop = clamp(0.45 * p75_interior, 0.08, 0.35)`` from the central
+    ``[20%:80%, 20%:80%]`` interior crop so dim aged parchment is never clipped.
     """
     import numpy as np
     from PIL import Image
@@ -122,8 +128,19 @@ def crop_dark_borders(
         pw, ph = w, h
         gray = np.asarray(img_pil.convert("L"), dtype=np.float32)
 
+    eff_dark_thr = float(dark_thr)
+    eff_luma_stop = float(luma_stop)
+    if percentile_thr:
+        iy0, iy1 = max(0, int(round(ph * 0.20))), max(1, int(round(ph * 0.80)))
+        ix0, ix1 = max(0, int(round(pw * 0.20))), max(1, int(round(pw * 0.80)))
+        interior = gray[iy0:iy1, ix0:ix1] * (1.0 / 255.0)
+        if interior.size > 0:
+            p75_int = float(np.percentile(interior, 75.0))
+            eff_dark_thr = float(np.clip(0.35 * p75_int, 0.05, 0.30))
+            eff_luma_stop = float(np.clip(0.45 * p75_int, 0.08, 0.35))
+
     border_mask = _edge_dark_border_mask(
-        gray, dark_thr=dark_thr, luma_stop=luma_stop, dilate_px=0
+        gray, dark_thr=eff_dark_thr, luma_stop=eff_luma_stop, dilate_px=0
     )
     border_frac = float(border_mask.mean())
     if border_frac < float(min_border_frac):
@@ -490,6 +507,295 @@ def oemer_staffline_vertical_dewarp(
         "max_dy_px": round(peak_to_peak, 2),
         "skipped": False,
         "vertical_dewarp_skipped": False,
+        "deskew_applied": deskew_applied,
+        "deskew_angle_deg": deskew_meta["deskew_angle_deg"],
+        "deskew_ms": deskew_meta["deskew_ms"],
+        "guard_triggered": False,
+    }
+
+
+DEFAULT_DEWARP_2D_MAX_DY_GUARD_PX = 80.0
+DEFAULT_DEWARP_2D_MAX_DY_GUARD_FRAC = 0.08
+
+
+def oemer_staffline_2d_bilinear_dewarp(
+    img_pil: Any,
+    auto_skip_px: float = DEFAULT_DEWARP_AUTO_SKIP_PX,
+    proxy_max_dim: int = DEFAULT_DEWARP_PROXY_MAX_DIM,
+    max_dy_guard_px: Optional[float] = DEFAULT_DEWARP_2D_MAX_DY_GUARD_PX,
+    rigid_deskew: bool = True,
+) -> Tuple[Any, Dict[str, Any]]:
+    """3-band 2D bilinear staff-grid dewarp (``EXP-V3-10 Phase A``).
+
+    Splits the 24-stripe horizontal-ridge cross-correlation tracker into 3
+    overlapping vertical bands (top / middle / bottom) to fit a lightweight
+    2D ``(x, y)`` bilinear shift field:
+      - Per-band vertical shift curve ``y_b(x)`` (rectifies 2D book-spine arcs
+        and opposite-slope top-vs-bottom perspective tilt without tripping the
+        1D global ``40 px`` guard).
+      - Symmetric trapezoidal horizontal keystone ``x_b(y)`` (estimated from
+        left/right staff-ridge margins across the 3 bands, gated to symmetric
+        taper so short final codas never stretch).
+      - Auto-skips clean flat pages bit-identically when
+        ``max(peak_to_peak_y, peak_to_peak_x) < auto_skip_px`` (default ``1.5 px``).
+      - Runs in ``< 100 ms`` CPU on ``<= 1280 px`` proxy.
+    """
+    import cv2
+    import numpy as np
+    from PIL import Image
+    from scipy.ndimage import gaussian_filter1d
+
+    t0 = time.perf_counter()
+    w, h = img_pil.size
+    if h < 128 or w < 128:
+        return img_pil, {
+            "dewarp_2d_ms": 0.0,
+            "max_dy_px": 0.0,
+            "max_dx_px": 0.0,
+            "skipped": True,
+            "dewarp_2d_skipped": True,
+            "deskew_applied": False,
+            "deskew_angle_deg": 0.0,
+            "deskew_ms": 0.0,
+            "guard_triggered": False,
+        }
+
+    if rigid_deskew:
+        work_pil, deskew_meta = rigid_deskew_page(img_pil)
+    else:
+        work_pil = img_pil
+        deskew_meta = {"deskew_applied": False, "deskew_angle_deg": 0.0, "deskew_ms": 0.0}
+    deskew_applied = bool(deskew_meta["deskew_applied"])
+
+    max_side = max(w, h)
+    if proxy_max_dim > 0 and max_side > proxy_max_dim:
+        scale = float(proxy_max_dim) / float(max_side)
+        pw = max(64, int(round(w * scale)))
+        ph = max(64, int(round(h * scale)))
+        gray = np.asarray(
+            work_pil.convert("L").resize((pw, ph), Image.Resampling.BILINEAR),
+            dtype=np.float32,
+        )
+        x_scale_back = float(w) / float(pw)
+        y_scale_back = float(h) / float(ph)
+    else:
+        pw, ph = w, h
+        gray = np.asarray(work_pil.convert("L"), dtype=np.float32)
+        x_scale_back = 1.0
+        y_scale_back = 1.0
+
+    border_mask = _edge_dark_border_mask(gray, dilate_px=6)
+    paper_mask = 1.0 - border_mask
+    inv = (255.0 - gray) * paper_mask
+    k_len = max(15, int(round(pw * 0.025)))
+    horiz_k = cv2.getStructuringElement(cv2.MORPH_RECT, (k_len, 1))
+    staff_ridge = cv2.morphologyEx(inv, cv2.MORPH_OPEN, horiz_k)
+
+    # 3 overlapping vertical bands: top [0, 42%], mid [29%, 71%], bot [58%, 100%]
+    band_specs = (
+        (0, max(32, int(round(ph * 0.42))), 0.21 * float(h)),
+        (int(round(ph * 0.29)), max(32, int(round(ph * 0.71))), 0.50 * float(h)),
+        (int(round(ph * 0.58)), ph, 0.79 * float(h)),
+    )
+    n_stripes = 24
+    xs = np.linspace(0, pw, n_stripes + 1, dtype=np.int32)
+    centers_p = 0.5 * (xs[:-1] + xs[1:])
+    centers_orig = centers_p * x_scale_back
+    col_x = np.arange(w, dtype=np.float32)
+    mid = n_stripes // 2
+
+    def _track_band_dy(ridge_band: np.ndarray) -> Tuple[np.ndarray, float]:
+        bh = int(ridge_band.shape[0])
+        if bh < 16:
+            return np.zeros(w, dtype=np.float32), 0.0
+        profiles = np.zeros((n_stripes, bh), dtype=np.float32)
+        valid_stripes = 0
+        for i in range(n_stripes):
+            strip = ridge_band[:, xs[i] : xs[i + 1]]
+            if strip.size == 0:
+                continue
+            prof = strip.mean(axis=1)
+            prof = prof - prof.mean()
+            norm = float(np.linalg.norm(prof))
+            if norm > 1e-4:
+                profiles[i] = prof / norm
+                valid_stripes += 1
+        if valid_stripes < 4:
+            return np.zeros(w, dtype=np.float32), 0.0
+        max_step = max(4, int(round(bh * 0.025)))
+        shifts = np.zeros(n_stripes, dtype=np.float32)
+
+        def _best_shift(ref: np.ndarray, cur: np.ndarray) -> float:
+            if np.linalg.norm(ref) < 1e-4 or np.linalg.norm(cur) < 1e-4:
+                return 0.0
+            best_s = 0
+            best_v = -1.0
+            for s in range(-max_step, max_step + 1):
+                if s >= 0:
+                    val = float(np.dot(ref[: bh - s], cur[s:]))
+                else:
+                    val = float(np.dot(ref[-s:], cur[: bh + s]))
+                if val > best_v:
+                    best_v = val
+                    best_s = s
+            return float(best_s) if best_v > 0.15 else 0.0
+
+        for i in range(mid + 1, n_stripes):
+            shifts[i] = shifts[i - 1] + _best_shift(profiles[i - 1], profiles[i])
+        for i in range(mid - 1, -1, -1):
+            shifts[i] = shifts[i + 1] + _best_shift(profiles[i + 1], profiles[i])
+
+        shifts = shifts - float(np.median(shifts))
+        shifts = gaussian_filter1d(shifts, sigma=1.8, mode="nearest")
+        shifts_orig = np.clip(shifts * y_scale_back, -float(h * 0.045), float(h * 0.045))
+        col_dy = np.interp(col_x, centers_orig, shifts_orig).astype(np.float32)
+        return col_dy, float(valid_stripes) / float(n_stripes)
+
+    band_dys: List[np.ndarray] = []
+    band_ys: List[float] = []
+    band_x_bounds: List[Optional[Tuple[float, float]]] = []
+    for y0_p, y1_p, yc_orig in band_specs:
+        rb = staff_ridge[y0_p:y1_p, :]
+        dy_b, _ = _track_band_dy(rb)
+        band_dys.append(dy_b)
+        band_ys.append(yc_orig)
+        # Estimate left/right staff-ridge bounds for symmetric trapezoidal keystone
+        col_energy = rb.mean(axis=0)
+        if col_energy.size > 0:
+            e_min = float(np.percentile(col_energy, 5.0))
+            col_above = np.maximum(0.0, col_energy - e_min)
+            e_peak = float(col_above.max())
+        else:
+            col_above = col_energy
+            e_peak = 0.0
+        if e_peak > 1.0:
+            active_cols = np.where(col_above >= 0.25 * e_peak)[0]
+            if active_cols.size >= max(16, int(pw * 0.25)):
+                xl = float(np.percentile(active_cols, 2.0)) * x_scale_back
+                xr = float(np.percentile(active_cols, 98.0)) * x_scale_back
+                if (xr - xl) >= 0.35 * float(w):
+                    band_x_bounds.append((xl, xr))
+                    continue
+        band_x_bounds.append(None)
+
+    # Symmetric trapezoidal keystone check (top vs bottom):
+    # Only engage if BOTH left and right edges taper symmetrically inward/outward
+    # (prevents stretching pages with a short flush-left final coda!).
+    band_dxs = [np.zeros(w, dtype=np.float32) for _ in range(3)]
+    keystone_applied = False
+    if band_x_bounds[0] is not None and band_x_bounds[2] is not None:
+        xl_top, xr_top = band_x_bounds[0]
+        xl_bot, xr_bot = band_x_bounds[2]
+        d_left = xl_bot - xl_top      # > 0 if bottom is narrower on left
+        d_right = xr_top - xr_bot     # > 0 if bottom is narrower on right
+        w_top = xr_top - xl_top
+        w_bot = xr_bot - xl_bot
+        w_diff_frac = abs(w_top - w_bot) / float(w)
+        # Both sides must taper in the same direction (same sign) and reasonably symmetrically
+        if (
+            d_left * d_right > 0.0
+            and 0.02 <= w_diff_frac <= 0.25
+            and min(abs(d_left), abs(d_right)) >= 0.35 * max(abs(d_left), abs(d_right))
+        ):
+            ref_xl = 0.5 * (xl_top + xl_bot)
+            ref_xr = 0.5 * (xr_top + xr_bot)
+            ref_w = max(1.0, ref_xr - ref_xl)
+            max_dx = 0.035 * float(w)
+            for bi in range(3):
+                if band_x_bounds[bi] is None:
+                    continue
+                bxl, bxr = band_x_bounds[bi]
+                bw = bxr - bxl
+                # For destination x, sample source x_src = bxl + (x - ref_xl) * (bw / ref_w)
+                x_src = bxl + (col_x - ref_xl) * (bw / ref_w)
+                band_dxs[bi] = np.clip(x_src - col_x, -max_dx, max_dx).astype(np.float32)
+            keystone_applied = True
+
+    # Bilinearly interpolate dy(y, x) and dx(y, x) vertically across the 3 band centers.
+    row_y = np.arange(h, dtype=np.float32)
+    y0_c, y1_c, y2_c = band_ys
+    w_top_y = np.clip((y1_c - row_y) / max(1.0, y1_c - y0_c), 0.0, 1.0)
+    w_bot_y = np.clip((row_y - y1_c) / max(1.0, y2_c - y1_c), 0.0, 1.0)
+    w_mid_y = np.clip(1.0 - w_top_y - w_bot_y, 0.0, 1.0)
+
+    dy_field = (
+        w_top_y[:, None] * band_dys[0][None, :]
+        + w_mid_y[:, None] * band_dys[1][None, :]
+        + w_bot_y[:, None] * band_dys[2][None, :]
+    ).astype(np.float32)
+    dx_field = (
+        w_top_y[:, None] * band_dxs[0][None, :]
+        + w_mid_y[:, None] * band_dxs[1][None, :]
+        + w_bot_y[:, None] * band_dxs[2][None, :]
+    ).astype(np.float32)
+
+    peak_to_peak_y = float(dy_field.max() - dy_field.min())
+    peak_to_peak_x = float(dx_field.max() - dx_field.min())
+    peak_to_peak = max(peak_to_peak_y, peak_to_peak_x)
+
+    eff_guard_px: Optional[float] = None
+    if max_dy_guard_px is not None and float(max_dy_guard_px) > 0.0:
+        if float(max_dy_guard_px) <= DEFAULT_DEWARP_2D_MAX_DY_GUARD_PX:
+            eff_guard_px = min(
+                float(max_dy_guard_px), DEFAULT_DEWARP_2D_MAX_DY_GUARD_FRAC * float(h)
+            )
+        else:
+            eff_guard_px = float(max_dy_guard_px)
+
+    if peak_to_peak < float(auto_skip_px):
+        ms = (time.perf_counter() - t0) * 1000.0
+        return work_pil, {
+            "dewarp_2d_ms": round(ms, 2),
+            "max_dy_px": round(peak_to_peak_y, 2),
+            "max_dx_px": round(peak_to_peak_x, 2),
+            "keystone_applied": False,
+            "skipped": not deskew_applied,
+            "dewarp_2d_skipped": True,
+            "deskew_applied": deskew_applied,
+            "deskew_angle_deg": deskew_meta["deskew_angle_deg"],
+            "deskew_ms": deskew_meta["deskew_ms"],
+            "guard_triggered": False,
+        }
+
+    if eff_guard_px is not None and peak_to_peak_y > eff_guard_px:
+        ms = (time.perf_counter() - t0) * 1000.0
+        logger.warning(
+            "oemer_staffline_2d_bilinear_dewarp: max_dy_px=%.2f exceeds guard %.2f px; skipping",
+            peak_to_peak_y,
+            eff_guard_px,
+        )
+        return work_pil, {
+            "dewarp_2d_ms": round(ms, 2),
+            "max_dy_px": round(peak_to_peak_y, 2),
+            "max_dx_px": round(peak_to_peak_x, 2),
+            "keystone_applied": False,
+            "skipped": not deskew_applied,
+            "dewarp_2d_skipped": True,
+            "deskew_applied": deskew_applied,
+            "deskew_angle_deg": deskew_meta["deskew_angle_deg"],
+            "deskew_ms": deskew_meta["deskew_ms"],
+            "guard_triggered": True,
+            "skip_reason": "max_dy_guard",
+        }
+
+    map_x = (col_x[None, :] + dx_field).astype(np.float32)
+    map_y = (row_y[:, None] + dy_field).astype(np.float32)
+    rgb = np.asarray(work_pil.convert("RGB"))
+    remapped = cv2.remap(
+        rgb,
+        map_x,
+        map_y,
+        interpolation=cv2.INTER_LINEAR,
+        borderMode=cv2.BORDER_REPLICATE,
+    )
+    ms = (time.perf_counter() - t0) * 1000.0
+    return Image.fromarray(remapped), {
+        "dewarp_2d_ms": round(ms, 2),
+        "max_dy_px": round(peak_to_peak_y, 2),
+        "max_dx_px": round(peak_to_peak_x, 2),
+        "keystone_applied": keystone_applied,
+        "skipped": False,
+        "dewarp_2d_skipped": False,
         "deskew_applied": deskew_applied,
         "deskew_angle_deg": deskew_meta["deskew_angle_deg"],
         "deskew_ms": deskew_meta["deskew_ms"],

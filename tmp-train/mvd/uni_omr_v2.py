@@ -1617,6 +1617,7 @@ class InkTokenRouterV2(nn.Module):
         vrfm_band_alpha: float = 0.30,
         adaptive_ink_target: bool = True,
         patch_stride_hw: Tuple[int, int] = (16, 16),
+        percentile_border_thr: bool = False,
     ) -> None:
         super().__init__()
         if not (0.0 < keep_ratio <= 1.0):
@@ -1640,6 +1641,7 @@ class InkTokenRouterV2(nn.Module):
         self.vrfm_band_alpha = float(max(0.0, vrfm_band_alpha))
         self.adaptive_ink_target = bool(adaptive_ink_target)
         self.patch_stride_hw: Tuple[int, int] = (int(patch_stride_hw[0]), int(patch_stride_hw[1]))
+        self.percentile_border_thr: bool = bool(percentile_border_thr)
 
         hidden = max(32, int(router_hidden))
         self.saliency_net = nn.Sequential(
@@ -1672,6 +1674,7 @@ class InkTokenRouterV2(nn.Module):
         h_p: int,
         w_p: int,
         patch_stride_hw: Tuple[int, int] = (16, 16),
+        percentile_border_thr: bool = False,
     ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """Compute edge-connected dark-border-masked high-pass ink map and soft paper_gate.
 
@@ -1682,6 +1685,12 @@ class InkTokenRouterV2(nn.Module):
         to eliminate the paper-to-desk transition halo without eroding tight
         left clefs, and pools to the feature grid. Interior shadows and dense
         dark ink on aged/shadowed real HW photos are NEVER masked out.
+
+        When ``percentile_border_thr=True`` (``EXP-V3-10 Phase A``), replaces
+        the fixed ``0.22/0.35`` caps with interior-relative thresholds derived
+        from the 75th-percentile luma of the central ``[20%:80%, 20%:80%]``
+        interior paper crop: ``dark_thr = clamp(0.35 * p75_interior, 0.05, 0.45)``
+        and ``bright_thr = clamp(0.45 * p75_interior, 0.08, 0.45)``.
         """
         if images.shape[1] == 3:
             luma = images[:, 0:1].to(torch.float32) * 0.299
@@ -1689,20 +1698,37 @@ class InkTokenRouterV2(nn.Module):
         else:
             luma = images.to(torch.float32).mean(dim=1, keepdim=True)
 
-        # Per-image adaptive dark-border thresholds from 90th-percentile luma (downsampled 4x for ~0 overhead).
-        # Handles underexposed/dim aged paper (luma < 0.35) while floor >= 0.05 keeps all-black images dark.
+        # Per-image adaptive dark-border thresholds (downsampled 4x for ~0 overhead).
+        # Handles underexposed/dim aged paper while floor >= 0.05 keeps all-black images dark.
         _, _, _lh, _lw = luma.shape
         luma_ds = F.avg_pool2d(luma, kernel_size=4, stride=4) if (_lh >= 4 and _lw >= 4) else luma
-        luma_flat = luma_ds.flatten(1)
-        n_ds = luma_flat.shape[1]
-        if torch.onnx.is_in_onnx_export():
-            k90_top = max(1, min(n_ds, n_ds - int(round(0.90 * max(0, n_ds - 1)))))
-            p90_luma = torch.topk(luma_flat, k=k90_top, dim=1, largest=True, sorted=True).values[:, -1:].view(-1, 1, 1, 1)
+        if percentile_border_thr:
+            _, _, _dh, _dw = luma_ds.shape
+            iy0 = int(_dh * 0.20)
+            iy1 = max(iy0 + 1, int(_dh * 0.80))
+            ix0 = int(_dw * 0.20)
+            ix1 = max(ix0 + 1, int(_dw * 0.80))
+            interior_flat = luma_ds[:, :, iy0:iy1, ix0:ix1].flatten(1)
+            n_int = interior_flat.shape[1]
+            if torch.onnx.is_in_onnx_export():
+                k75_top = max(1, min(n_int, n_int - int(round(0.75 * max(0, n_int - 1)))))
+                p75_int = torch.topk(interior_flat, k=k75_top, dim=1, largest=True, sorted=True).values[:, -1:].view(-1, 1, 1, 1)
+            else:
+                k75 = max(1, min(n_int, int(round(0.75 * max(0, n_int - 1))) + 1))
+                p75_int = torch.kthvalue(interior_flat, k=k75, dim=1).values.view(-1, 1, 1, 1)
+            dark_thr = torch.clamp(0.35 * p75_int, min=0.05, max=0.45)
+            bright_thr = torch.clamp(0.45 * p75_int, min=0.08, max=0.45)
         else:
-            k90 = max(1, min(n_ds, int(round(0.90 * max(0, n_ds - 1))) + 1))
-            p90_luma = torch.kthvalue(luma_flat, k=k90, dim=1).values.view(-1, 1, 1, 1)
-        bright_thr = torch.clamp(0.85 * p90_luma, min=0.05, max=0.35)
-        dark_thr = torch.clamp(0.65 * p90_luma, min=0.05, max=0.22)
+            luma_flat = luma_ds.flatten(1)
+            n_ds = luma_flat.shape[1]
+            if torch.onnx.is_in_onnx_export():
+                k90_top = max(1, min(n_ds, n_ds - int(round(0.90 * max(0, n_ds - 1)))))
+                p90_luma = torch.topk(luma_flat, k=k90_top, dim=1, largest=True, sorted=True).values[:, -1:].view(-1, 1, 1, 1)
+            else:
+                k90 = max(1, min(n_ds, int(round(0.90 * max(0, n_ds - 1))) + 1))
+                p90_luma = torch.kthvalue(luma_flat, k=k90, dim=1).values.view(-1, 1, 1, 1)
+            bright_thr = torch.clamp(0.85 * p90_luma, min=0.05, max=0.35)
+            dark_thr = torch.clamp(0.65 * p90_luma, min=0.05, max=0.22)
 
         # Edge-connected dark-border mask: 2 cumsums (0 flips) — bit-identical to 4-edge scan.
         # Since (luma < dark_thr) implies bright_i == 0 (dark_thr <= bright_thr),
@@ -1796,7 +1822,11 @@ class InkTokenRouterV2(nn.Module):
         paper_mask_grid: Optional[torch.Tensor] = None
         if images is not None:
             local_ink_grid_f32, paper_gate, paper_mask_grid = self._compute_ink_and_paper_gate(
-                images, H_p, W_p, patch_stride_hw=self.patch_stride_hw
+                images,
+                H_p,
+                W_p,
+                patch_stride_hw=self.patch_stride_hw,
+                percentile_border_thr=bool(getattr(self, "percentile_border_thr", False)),
             )
             local_ink_grid = local_ink_grid_f32.to(saliency_logits.dtype)
             paper_gate = paper_gate.to(saliency_logits.dtype)

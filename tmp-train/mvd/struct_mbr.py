@@ -329,6 +329,124 @@ def apply_bg_flat_rgb(
     return Image.fromarray(out_rgb, mode="RGB")
 
 
+DEFAULT_AUTO_BG_FLAT_BGR_THR = 0.25
+DEFAULT_AUTO_BG_FLAT_DYN_THR = 0.55
+DEFAULT_AUTO_BG_FLAT_SPARSE_WHITE_P5 = 0.85
+
+
+def should_auto_bg_flat(
+    img_pil: Image.Image,
+    *,
+    bg_range_thr: float = DEFAULT_AUTO_BG_FLAT_BGR_THR,
+    dyn_range_thr: float = DEFAULT_AUTO_BG_FLAT_DYN_THR,
+    proxy_max_dim: int = 512,
+    grid_n: int = 8,
+) -> Tuple[bool, Dict[str, Any]]:
+    """Decide whether a page needs illumination flattening (``EXP-V3-10 Phase A``).
+
+    Measures two normalized ``[0, 1]`` luma statistics on a fast ``<= 512px``
+    grayscale proxy:
+      - ``bgR``: 8x8 block background luma range
+        ``(p95_bg - p5_bg) / max(p95_bg, 1e-3)``, where each block's local
+        paper background is its 85th-percentile luma (ignoring notation ink).
+      - ``dyn_range``: global ``(p95 - p5)`` luma spread.
+
+    Triggers iff ``bgR > bg_range_thr`` (default ``0.25``) OR
+    (``dyn_range < dyn_range_thr`` (default ``0.55``) AND ``p5 < 0.85`` so
+    sparse clean white pages / blank controls remain strictly NO-OP).
+    """
+    luma_im = img_pil if img_pil.mode == "L" else img_pil.convert("L")
+    w, h = luma_im.size
+    if w < 16 or h < 16:
+        return False, {
+            "bg_flat_triggered": False,
+            "bgR": 0.0,
+            "dyn_range": 1.0,
+            "p5": 0.0,
+            "p95": 1.0,
+            "reason": "too_small",
+        }
+    max_side = max(w, h)
+    # Use strided subsampling (never bilinear blur!) for p5/p95 so thin 1-2px
+    # crisp black staff lines on clean printed pages are not blurred into gray.
+    full_luma = np.asarray(luma_im, dtype=np.float32) * (1.0 / 255.0)
+    stride = max(1, int(max_side // max(1, proxy_max_dim)))
+    luma_sharp = full_luma[::stride, ::stride]
+    p1, p5, p95 = np.percentile(luma_sharp, [1.0, 5.0, 95.0])
+    p1_f, p5_f, p95_f = float(p1), float(p5), float(p95)
+    dyn_range = p95_f - p5_f
+
+    if proxy_max_dim > 0 and max_side > proxy_max_dim:
+        scale = float(proxy_max_dim) / float(max_side)
+        pw = max(16, int(round(w * scale)))
+        ph = max(16, int(round(h * scale)))
+        luma = np.asarray(
+            luma_im.resize((pw, ph), Image.Resampling.BILINEAR), dtype=np.float32
+        ) * (1.0 / 255.0)
+    else:
+        pw, ph = w, h
+        luma = full_luma
+
+    gn = max(2, int(grid_n))
+    ys = np.linspace(0, ph, gn + 1, dtype=np.int32)
+    xs = np.linspace(0, pw, gn + 1, dtype=np.int32)
+    block_bgs: List[float] = []
+    for r in range(gn):
+        y0, y1 = int(ys[r]), int(ys[r + 1])
+        if y1 <= y0:
+            continue
+        for c in range(gn):
+            x0, x1 = int(xs[c]), int(xs[c + 1])
+            if x1 <= x0:
+                continue
+            blk = luma[y0:y1, x0:x1]
+            block_bgs.append(float(np.percentile(blk, 85.0)))
+
+    if block_bgs:
+        p5_bg, p95_bg = np.percentile(np.asarray(block_bgs, dtype=np.float32), [5.0, 95.0])
+        bg_r = float((p95_bg - p5_bg) / max(float(p95_bg), 1e-3))
+    else:
+        bg_r = 0.0
+
+    # Clean high-contrast sparse printed page guard: bright white paper (p95 >= 0.90)
+    # with either crisp black ink (p1 <= 0.25) or mostly white blank page (p5 >= 0.85).
+    is_clean_white_sparse = (p95_f >= 0.90) and (p5_f >= DEFAULT_AUTO_BG_FLAT_SPARSE_WHITE_P5 or p1_f <= 0.25)
+    trig_bgr = bg_r > float(bg_range_thr)
+    trig_dyn = (dyn_range < float(dyn_range_thr)) and (not is_clean_white_sparse)
+    triggered = bool(trig_bgr or trig_dyn)
+    if trig_bgr and trig_dyn:
+        reason = "bgR+dyn_range"
+    elif trig_bgr:
+        reason = "bgR"
+    elif trig_dyn:
+        reason = "dyn_range"
+    else:
+        reason = "clean_skip"
+    return triggered, {
+        "bg_flat_triggered": triggered,
+        "bgR": round(bg_r, 4),
+        "dyn_range": round(dyn_range, 4),
+        "p5": round(p5_f, 4),
+        "p95": round(p95_f, 4),
+        "reason": reason,
+    }
+
+
+def auto_bg_flat_rgb(
+    img_pil: Image.Image,
+    *,
+    bg_range_thr: float = DEFAULT_AUTO_BG_FLAT_BGR_THR,
+    dyn_range_thr: float = DEFAULT_AUTO_BG_FLAT_DYN_THR,
+) -> Tuple[Image.Image, Dict[str, Any]]:
+    """Auto-gated ``apply_bg_flat_rgb``: strictly NO-OP (bit-identical) on clean flat pages."""
+    triggered, meta = should_auto_bg_flat(
+        img_pil, bg_range_thr=bg_range_thr, dyn_range_thr=dyn_range_thr
+    )
+    if not triggered:
+        return img_pil, meta
+    return apply_bg_flat_rgb(img_pil), meta
+
+
 def generate_mbr_views(
     img_pil: Image.Image,
     base_max_dim: int = 1536,

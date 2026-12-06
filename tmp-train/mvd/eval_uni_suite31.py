@@ -50,6 +50,7 @@ import eval_sys_gate as esg  # noqa: E402
 import grammar  # noqa: E402
 import preprocess_archival  # noqa: E402
 import preprocess_dewarp  # noqa: E402
+import struct_mbr  # noqa: E402
 import twopass_system_crop  # noqa: E402
 import uni_omr  # noqa: E402
 import uni_omr_v2  # noqa: E402
@@ -815,6 +816,27 @@ def override_router_eval_thr(
 
 
 @contextlib.contextmanager
+def override_router_percentile_border_thr(
+    model: Any,
+    enabled: bool,
+) -> Iterator[None]:
+    """Temporarily enable ``percentile_border_thr`` on the model's router (EXP-V3-10 Phase A)."""
+    if not enabled:
+        yield
+        return
+    router = _get_model_router(model)
+    if router is None:
+        yield
+        return
+    orig = bool(getattr(router, "percentile_border_thr", False))
+    router.percentile_border_thr = True
+    try:
+        yield
+    finally:
+        router.percentile_border_thr = orig
+
+
+@contextlib.contextmanager
 def override_max_mem_tokens(
     model: Any,
     max_mem_tokens: Optional[int],
@@ -1032,6 +1054,14 @@ def apply_raw_decode_overrides(args: Any, model: Optional[Any] = None) -> bool:
     args.archival_autocrop = False
     args.sepia_contrast_boost = False
     args.two_pass_crop = False
+    if hasattr(args, "crop_dark_borders"):
+        args.crop_dark_borders = False
+    if hasattr(args, "auto_bg_flat"):
+        args.auto_bg_flat = False
+    if hasattr(args, "dewarp_2d_3band"):
+        args.dewarp_2d_3band = False
+    if hasattr(args, "router_percentile_border_thr"):
+        args.router_percentile_border_thr = False
     if hasattr(args, "struct_mbr"):
         args.struct_mbr = False
     if hasattr(args, "measure_beam_size"):
@@ -3505,6 +3535,10 @@ def evaluate_suite31(args: argparse.Namespace) -> Dict[str, Any]:
     measure_beam_lp = float(getattr(args, "measure_beam_lp", 2.0))
     measure_beam_max_window = int(getattr(args, "measure_beam_max_window", 64))
     use_oemer_dewarp = bool(getattr(args, "oemer_dewarp", False))
+    use_crop_dark_borders = bool(getattr(args, "crop_dark_borders", False))
+    use_auto_bg_flat = bool(getattr(args, "auto_bg_flat", False))
+    use_dewarp_2d_3band = bool(getattr(args, "dewarp_2d_3band", False))
+    use_router_pbt = bool(getattr(args, "router_percentile_border_thr", False))
     use_unitsize_norm = bool(getattr(args, "unitsize_norm", False))
     use_archival_autocrop = bool(getattr(args, "archival_autocrop", False))
     use_sepia_contrast_boost = bool(getattr(args, "sepia_contrast_boost", False))
@@ -3565,8 +3599,16 @@ def evaluate_suite31(args: argparse.Namespace) -> Dict[str, Any]:
         mode_tag += "+autocrop"
     if use_sepia_contrast_boost:
         mode_tag += "+sepia"
-    if use_oemer_dewarp:
+    if use_crop_dark_borders:
+        mode_tag += "+cropbg"
+    if use_auto_bg_flat:
+        mode_tag += "+autobgflat"
+    if use_dewarp_2d_3band:
+        mode_tag += "+dewarp2d"
+    elif use_oemer_dewarp:
         mode_tag += "+dewarp"
+    if use_router_pbt:
+        mode_tag += "+pbt"
     if use_unitsize_norm:
         mode_tag += "+unitsize"
     if use_two_pass_crop:
@@ -3643,7 +3685,9 @@ def evaluate_suite31(args: argparse.Namespace) -> Dict[str, Any]:
 
     with override_max_keep_ratio(model, max_keep_ratio_override), override_max_mem_tokens(
         model, max_mem_tokens_override
-    ), override_router_eval_thr(model, router_eval_thr_override):
+    ), override_router_eval_thr(model, router_eval_thr_override), override_router_percentile_border_thr(
+        model, use_router_pbt
+    ):
         for idx, piece in enumerate(pieces, start=1):
             slug = piece["slug"]
             is_hw = piece["handwritten"]
@@ -3677,10 +3721,21 @@ def evaluate_suite31(args: argparse.Namespace) -> Dict[str, Any]:
                 if use_archival_autocrop:
                     work_rgb, ac_meta = preprocess_archival.archival_autocrop(work_rgb)
                     pre_meta["archival_autocrop"] = ac_meta
+                if use_crop_dark_borders:
+                    work_rgb, cb_meta = preprocess_dewarp.crop_dark_borders(
+                        work_rgb, percentile_thr=use_router_pbt
+                    )
+                    pre_meta["crop_dark_borders"] = cb_meta
+                if use_auto_bg_flat:
+                    work_rgb, bgf_meta = struct_mbr.auto_bg_flat_rgb(work_rgb)
+                    pre_meta["auto_bg_flat"] = bgf_meta
                 if use_sepia_contrast_boost:
                     work_rgb, sc_meta = preprocess_archival.sepia_contrast_boost(work_rgb)
                     pre_meta["sepia_contrast_boost"] = sc_meta
-                if use_oemer_dewarp:
+                if use_dewarp_2d_3band:
+                    work_rgb, dw2_meta = preprocess_dewarp.oemer_staffline_2d_bilinear_dewarp(work_rgb)
+                    pre_meta["dewarp_2d_3band"] = dw2_meta
+                elif use_oemer_dewarp:
                     work_rgb, dw_meta = preprocess_dewarp.oemer_staffline_vertical_dewarp(work_rgb)
                     pre_meta.update(dw_meta)
 
@@ -4064,6 +4119,10 @@ def evaluate_suite31(args: argparse.Namespace) -> Dict[str, Any]:
             "measure_beam_lp": measure_beam_lp,
             "measure_beam_max_window": measure_beam_max_window,
             "oemer_dewarp": use_oemer_dewarp,
+            "crop_dark_borders": use_crop_dark_borders,
+            "auto_bg_flat": use_auto_bg_flat,
+            "dewarp_2d_3band": use_dewarp_2d_3band,
+            "router_percentile_border_thr": use_router_pbt,
             "unitsize_norm": use_unitsize_norm,
             "archival_autocrop": use_archival_autocrop,
             "sepia_contrast_boost": use_sepia_contrast_boost,
@@ -4233,6 +4292,37 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--oemer-dewarp",
         action="store_true",
         help="Opt-in OEMER staffline-aware vertical dewarping (i13-10; auto-skips flat pages < 1.5 px)",
+    )
+    ap.add_argument(
+        "--crop-dark-borders",
+        "--auto-crop-dark-borders",
+        dest="crop_dark_borders",
+        action="store_true",
+        default=False,
+        help="Opt-in EXP-V3-10 Phase A edge-connected dark-border cropper (auto-skips clean pages)",
+    )
+    ap.add_argument(
+        "--auto-bg-flat",
+        dest="auto_bg_flat",
+        action="store_true",
+        default=False,
+        help="Opt-in EXP-V3-10 Phase A auto-triggered illumination flattening (bgR > 0.25 or dyn < 0.55; NO-OP on clean pages)",
+    )
+    ap.add_argument(
+        "--dewarp-2d-3band",
+        "--dewarp-2d",
+        dest="dewarp_2d_3band",
+        action="store_true",
+        default=False,
+        help="Opt-in EXP-V3-10 Phase A 3-band 2D bilinear staff-grid dewarp (rectifies 2D arcs & keystone; auto-skips flat pages)",
+    )
+    ap.add_argument(
+        "--router-percentile-border-thr",
+        "--percentile-border-gate",
+        dest="router_percentile_border_thr",
+        action="store_true",
+        default=False,
+        help="Opt-in EXP-V3-10 Phase A percentile-relative InkTokenRouter border threshold (0.35 * p75_interior)",
     )
     ap.add_argument(
         "--unitsize-norm",

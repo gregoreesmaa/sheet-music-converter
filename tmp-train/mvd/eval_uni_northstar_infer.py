@@ -374,6 +374,37 @@ def build_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
         ),
     )
     ap.add_argument(
+        "--crop-dark-borders",
+        "--auto-crop-dark-borders",
+        dest="crop_dark_borders",
+        action="store_true",
+        default=False,
+        help="Opt-in EXP-V3-10 Phase A edge-connected dark-border cropper (auto-skips clean pages).",
+    )
+    ap.add_argument(
+        "--auto-bg-flat",
+        dest="auto_bg_flat",
+        action="store_true",
+        default=False,
+        help="Opt-in EXP-V3-10 Phase A auto-triggered illumination flattening (bgR > 0.25 or dyn < 0.55; NO-OP on clean pages).",
+    )
+    ap.add_argument(
+        "--dewarp-2d-3band",
+        "--dewarp-2d",
+        dest="dewarp_2d_3band",
+        action="store_true",
+        default=False,
+        help="Opt-in EXP-V3-10 Phase A 3-band 2D bilinear staff-grid dewarp (replaces 1D dewarp; auto-skips flat pages).",
+    )
+    ap.add_argument(
+        "--router-percentile-border-thr",
+        "--percentile-border-gate",
+        dest="router_percentile_border_thr",
+        action="store_true",
+        default=False,
+        help="Opt-in EXP-V3-10 Phase A percentile-relative InkTokenRouter border threshold (0.35 * p75_interior).",
+    )
+    ap.add_argument(
         "--raw-decode",
         action="store_true",
         default=False,
@@ -543,11 +574,16 @@ def main() -> int:
     rust_avail = rust_bin is not None and rust_bin.exists()
     print(f"[ns-infer] rust bin: {rust_bin if rust_avail else 'absent (python fallback)'}", flush=True)
     use_struct_mbr = bool(args.struct_mbr)
+    use_crop_dark_borders = bool(getattr(args, "crop_dark_borders", False))
+    use_auto_bg_flat = bool(getattr(args, "auto_bg_flat", False))
+    use_dewarp_2d_3band = bool(getattr(args, "dewarp_2d_3band", False))
+    use_router_pbt = bool(getattr(args, "router_percentile_border_thr", False))
     t0 = time.perf_counter()
     with (
         override_eval_max_mem_tokens(model, cfg, max_mem_tokens_override),
         override_eval_mode_gate_thresh(model, cfg, mode_gate_thresh_override),
         E.override_router_eval_thr(model, router_eval_thr_override),
+        E.override_router_percentile_border_thr(model, use_router_pbt),
     ):
         for i, rec in enumerate(pages, 1):
             pid = rec["page_id"]
@@ -556,8 +592,21 @@ def main() -> int:
                 continue
             with Image.open(rec["image_path"]) as raw_im:
                 work_rgb = raw_im.convert("RGB")
+            pre_meta: Dict[str, Any] = {}
             if not bool(getattr(args, "raw_decode", False)):
-                work_rgb, _ = preprocess_dewarp.oemer_staffline_vertical_dewarp(work_rgb)
+                if use_crop_dark_borders:
+                    work_rgb, cb_meta = preprocess_dewarp.crop_dark_borders(
+                        work_rgb, percentile_thr=use_router_pbt
+                    )
+                    pre_meta["crop_dark_borders"] = cb_meta
+                if use_auto_bg_flat:
+                    work_rgb, bgf_meta = struct_mbr.auto_bg_flat_rgb(work_rgb)
+                    pre_meta["auto_bg_flat"] = bgf_meta
+                if use_dewarp_2d_3band:
+                    work_rgb, dw2_meta = preprocess_dewarp.oemer_staffline_2d_bilinear_dewarp(work_rgb)
+                    pre_meta["dewarp_2d_3band"] = dw2_meta
+                else:
+                    work_rgb, _ = preprocess_dewarp.oemer_staffline_vertical_dewarp(work_rgb)
             pil_im = uni_omr._resize_fullpage_pil(
                 work_rgb,
                 int(args.max_dim),
@@ -578,6 +627,8 @@ def main() -> int:
             )
             toks_clean = pass1_cand["toks"]
             pf = dict(pass1_cand["pf"])
+            if pre_meta:
+                pf["pre_meta"] = pre_meta
             if pass1_cand.get("sys_count_pred") is not None:
                 pf["sys_count_pred"] = round(float(pass1_cand["sys_count_pred"]), 4)
             pf["flat_legacy_header"] = bool(

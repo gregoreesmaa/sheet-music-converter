@@ -489,6 +489,7 @@ class InkTokenRouter(nn.Module):
         max_keep_ratio: float = 0.75,
         saliency_thr: float = 0.05,
         max_kept_tokens: int = 10240,
+        percentile_border_thr: bool = False,
     ) -> None:
         super().__init__()
         if not (0.0 < keep_ratio <= 1.0):
@@ -502,6 +503,7 @@ class InkTokenRouter(nn.Module):
         self.max_kept_tokens = int(max_kept_tokens)
         self.n_bg_summary = int(n_bg_summary)
         self.use_ink_prior = bool(use_ink_prior)
+        self.percentile_border_thr = bool(percentile_border_thr)
 
         hidden = max(64, d_model // 4)
         self.saliency_net = nn.Sequential(
@@ -530,7 +532,10 @@ class InkTokenRouter(nn.Module):
 
     @staticmethod
     def _compute_ink_and_paper_gate(
-        images: torch.Tensor, h_p: int, w_p: int
+        images: torch.Tensor,
+        h_p: int,
+        w_p: int,
+        percentile_border_thr: bool = False,
     ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """Compute edge-connected dark-border-masked high-pass ink map and soft paper_gate.
 
@@ -540,6 +545,10 @@ class InkTokenRouter(nn.Module):
         outer border mask by 16px in pixel space (separable 1x33 + 33x1 max-pool)
         to eliminate the paper-to-desk transition halo, and pools to the feature
         grid. Interior shadows and dense dark ink are NEVER masked out.
+
+        When ``percentile_border_thr=True`` (``EXP-V3-10 Phase A``), replaces
+        the fixed ``0.30/0.45`` thresholds with ``0.35 * p75_interior`` and
+        ``0.45 * p75_interior`` (clamped to ``[0.05, 0.45]`` / ``[0.08, 0.45]``).
         """
         # Standard Rec.601 luma for RGB in [0, 1], computed in float32 for precision.
         img_f = images.float()
@@ -552,13 +561,31 @@ class InkTokenRouter(nn.Module):
         else:
             luma = img_f.mean(dim=1, keepdim=True)
 
-        # Edge-connected dark-border mask: 4-edge inward scan stopping at first bright pixel (luma >= 0.45)
-        bright_i = (luma >= 0.45).to(torch.int32)
+        if percentile_border_thr:
+            _, _, _lh, _lw = luma.shape
+            luma_ds = F.avg_pool2d(luma, kernel_size=4, stride=4) if (_lh >= 4 and _lw >= 4) else luma
+            _, _, _dh, _dw = luma_ds.shape
+            iy0 = int(_dh * 0.20)
+            iy1 = max(iy0 + 1, int(_dh * 0.80))
+            ix0 = int(_dw * 0.20)
+            ix1 = max(ix0 + 1, int(_dw * 0.80))
+            interior_flat = luma_ds[:, :, iy0:iy1, ix0:ix1].flatten(1)
+            n_int = interior_flat.shape[1]
+            k75 = max(1, min(n_int, int(round(0.75 * max(0, n_int - 1))) + 1))
+            p75_int = torch.kthvalue(interior_flat, k=k75, dim=1).values.view(-1, 1, 1, 1)
+            dark_thr: Any = torch.clamp(0.35 * p75_int, min=0.05, max=0.45)
+            bright_thr: Any = torch.clamp(0.45 * p75_int, min=0.08, max=0.45)
+        else:
+            dark_thr = 0.30
+            bright_thr = 0.45
+
+        # Edge-connected dark-border mask: 4-edge inward scan stopping at first bright pixel
+        bright_i = (luma >= bright_thr).to(torch.int32)
         top_dark = bright_i.cumsum(dim=2) == 0
         bot_dark = bright_i.flip(dims=(2,)).cumsum(dim=2).flip(dims=(2,)) == 0
         left_dark = bright_i.cumsum(dim=3) == 0
         right_dark = bright_i.flip(dims=(3,)).cumsum(dim=3).flip(dims=(3,)) == 0
-        border_px = ((top_dark | bot_dark | left_dark | right_dark) & (luma < 0.30)).to(luma.dtype)
+        border_px = ((top_dark | bot_dark | left_dark | right_dark) & (luma < dark_thr)).to(luma.dtype)
 
         # Dilate ONLY the outer border mask by 16px in pixel space (separable 1x33 + 33x1)
         border_dilated_px = F.max_pool2d(
@@ -631,7 +658,12 @@ class InkTokenRouter(nn.Module):
 
         ink_target: Optional[torch.Tensor] = None
         if images is not None:
-            local_ink_grid, paper_gate, paper_mask_grid = self._compute_ink_and_paper_gate(images, H_p, W_p)
+            local_ink_grid, paper_gate, paper_mask_grid = self._compute_ink_and_paper_gate(
+                images,
+                H_p,
+                W_p,
+                percentile_border_thr=bool(getattr(self, "percentile_border_thr", False)),
+            )
             local_ink_grid = local_ink_grid.to(saliency_logits.dtype)
             paper_gate = paper_gate.to(saliency_logits.dtype)
             saliency_prob = saliency_prob * paper_gate
