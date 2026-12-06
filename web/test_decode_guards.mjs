@@ -1,0 +1,253 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {
+  shouldSuppressEarlyEos,
+  shouldBreakInSysMeasureLoop,
+  shouldEnterTextMode,
+  verticalStaffDewarpGrayscale,
+  isBarlineToken,
+  measuresNearEqual,
+  filterAllRestSystems,
+} from './decode_guards.js';
+
+/**
+ * Generate a synthetic grayscale sheet-music page with 5-line staves.
+ * `curveAmpPx = 0` yields flat horizontal staves; `curveAmpPx > 0` bows the
+ * staves smoothly downward near the edges and upward in the center (book-spine curl).
+ */
+function makeSyntheticCurvedStaffGray(w, h, { curveAmpPx = 0, nStaves = 5, lineThick = 2 } = {}) {
+  const gray = new Uint8Array(w * h).fill(245);
+  const xStart = Math.floor(w * 0.06);
+  const xEnd = Math.ceil(w * 0.94);
+  const staffSpacing = Math.max(6, Math.round(h * 0.014));
+  const sysPitch = Math.floor((h * 0.78) / nStaves);
+  const yMargin = Math.floor(h * 0.11);
+
+  for (let s = 0; s < nStaves; s++) {
+    const yBase = yMargin + s * sysPitch;
+    for (let x = xStart; x < xEnd; x++) {
+      const u = (x - w * 0.5) / (w * 0.44); // [-1, +1]
+      const dy = curveAmpPx * (u * u - 0.35);
+      for (let line = 0; line < 5; line++) {
+        const yCenter = Math.round(yBase + line * staffSpacing + dy);
+        for (let t = 0; t < lineThick; t++) {
+          const y = yCenter + t;
+          if (y >= 0 && y < h) {
+            gray[y * w + x] = 28;
+          }
+        }
+      }
+    }
+  }
+  return gray;
+}
+
+/**
+ * Measure vertical peak-to-peak drift of the top staff's ink centroid across
+ * interior columns [0.15*w, 0.85*w].
+ */
+function measureTopStaffDriftPx(gray, w, h) {
+  const y0 = Math.floor(h * 0.04);
+  const y1 = Math.floor(h * 0.22);
+  const x0 = Math.floor(w * 0.15);
+  const x1 = Math.floor(w * 0.85);
+  const step = Math.max(1, Math.floor((x1 - x0) / 32));
+  let minY = Infinity;
+  let maxY = -Infinity;
+
+  for (let x = x0; x <= x1; x += step) {
+    let wSum = 0;
+    let ySum = 0;
+    for (let y = y0; y < y1; y++) {
+      const ink = 245 - gray[y * w + x];
+      if (ink > 40) {
+        wSum += ink;
+        ySum += y * ink;
+      }
+    }
+    if (wSum > 0) {
+      const cy = ySum / wSum;
+      if (cy < minY) minY = cy;
+      if (cy > maxY) maxY = cy;
+    }
+  }
+  return maxY - minY;
+}
+
+// ---------------------------------------------------------------------------
+// 1. shouldSuppressEarlyEos
+// ---------------------------------------------------------------------------
+
+test('shouldSuppressEarlyEos: scp=4.94 (5-sys) suppresses through 4 systems and stops at 5', () => {
+  for (const emitted of [1, 2, 3, 4]) {
+    assert.equal(
+      shouldSuppressEarlyEos(emitted, 4.94, { isNegativeControl: false }),
+      true,
+      `Expected suppress=true at emitted=${emitted} for scp=4.94`,
+    );
+  }
+  assert.equal(shouldSuppressEarlyEos(5, 4.94, { isNegativeControl: false }), false);
+  assert.equal(shouldSuppressEarlyEos(6, 4.94, { isNegativeControl: false }), false);
+});
+
+test('shouldSuppressEarlyEos: scp=1.89 (2-sys) uses eff_min_gap=1 for round(expected)>=2', () => {
+  assert.equal(shouldSuppressEarlyEos(1, 1.89, { isNegativeControl: false }), true);
+  assert.equal(shouldSuppressEarlyEos(2, 1.89, { isNegativeControl: false }), false);
+});
+
+test('shouldSuppressEarlyEos: negative control (scp=0.1 or isNegativeControl=true) never suppresses', () => {
+  assert.equal(shouldSuppressEarlyEos(1, 0.1, { isNegativeControl: false }), false);
+  assert.equal(shouldSuppressEarlyEos(1, 0.1, { isNegativeControl: true }), false);
+  assert.equal(shouldSuppressEarlyEos(1, 4.94, { isNegativeControl: true }), false);
+  assert.equal(shouldSuppressEarlyEos(1, 1.2, { isNegativeControl: false }), false);
+  assert.equal(shouldSuppressEarlyEos(0, 4.94, { isNegativeControl: false }), false);
+  assert.equal(
+    shouldSuppressEarlyEos(1, 4.94, { isNegativeControl: false, nTokens: 3968, safetyMaxTokens: 3968 }),
+    false,
+  );
+});
+
+// ---------------------------------------------------------------------------
+// 2. shouldBreakInSysMeasureLoop
+// ---------------------------------------------------------------------------
+
+test('shouldBreakInSysMeasureLoop: catches 3x 1-bar loop (exact & near-equal Dice>=0.85)', () => {
+  const mA = ['quarter', 'C', '4', 'quarter', 'D', '4', 'quarter', 'E', '4', 'quarter', 'F', '4'];
+  const mA_jitter = ['quarter', 'C', '4', 'quarter', 'D', '4', 'quarter', 'E', '4', 'quarter', 'G', '4']; // 11/12 = 0.917 Dice
+  const mDiff = ['half', 'A', '5', 'half', 'B', '5'];
+
+  // 2x repeat -> false
+  const rep2 = [...mA, 'bar', ...mA, 'bar'];
+  assert.equal(shouldBreakInSysMeasureLoop(rep2, 3), false);
+
+  // 3x exact repeat -> true
+  const rep3 = [...mA, 'bar', ...mA, 'bar', ...mA, 'bar'];
+  assert.equal(shouldBreakInSysMeasureLoop(rep3, 3), true);
+
+  // 3x near-equal repeat (1-token jitter, Dice >= 0.85) -> true
+  const rep3Jitter = [...mA, 'bar', ...mA_jitter, 'bar', ...mA, 'bar'];
+  assert.equal(shouldBreakInSysMeasureLoop(rep3Jitter, 3), true);
+
+  // Different measure breaks the loop -> false
+  const noLoop = [...mA, 'bar', ...mA, 'bar', ...mDiff, 'bar'];
+  assert.equal(shouldBreakInSysMeasureLoop(noLoop, 3), false);
+
+  // Mid-measure (not ending on barline) -> false
+  assert.equal(shouldBreakInSysMeasureLoop([...mA, 'bar', ...mA, 'bar', ...mA], 3), false);
+});
+
+test('shouldBreakInSysMeasureLoop: catches 2-bar and 4-bar cycles and resets across <sys>', () => {
+  const m1 = ['quarter', 'C', '4', 'quarter', 'E', '4'];
+  const m2 = ['quarter', 'D', '4', 'quarter', 'F', '4'];
+  const m3 = ['quarter', 'G', '4', 'quarter', 'B', '4'];
+  const m4 = ['quarter', 'A', '4', 'quarter', 'C', '5'];
+
+  // 2-bar cycle x 3
+  const cycle2 = [...m1, 'bar', ...m2, 'bar', ...m1, 'bar', ...m2, 'bar', ...m1, 'bar', ...m2, 'bar'];
+  assert.equal(shouldBreakInSysMeasureLoop(cycle2, 3), true);
+
+  // 4-bar cycle x 3
+  const block4 = [...m1, 'bar', ...m2, 'bar', ...m3, 'bar', ...m4, 'bar'];
+  assert.equal(shouldBreakInSysMeasureLoop([...block4, ...block4, ...block4], 3), true);
+
+  // Reset across <sys>
+  const afterSys = [...m1, 'bar', ...m1, 'bar', '<sys>', ...m1, 'bar'];
+  assert.equal(shouldBreakInSysMeasureLoop(afterSys, 3), false);
+
+  // Short measures (< 4 tokens) ignored
+  const shortRep = ['bar-rest', 'bar', 'bar-rest', 'bar', 'bar-rest', 'bar'];
+  assert.equal(shouldBreakInSysMeasureLoop(shortRep, 3), false);
+});
+
+// ---------------------------------------------------------------------------
+// 3. shouldEnterTextMode
+// ---------------------------------------------------------------------------
+
+test('shouldEnterTextMode: respects default 0.75 threshold and null/NaN safety', () => {
+  assert.equal(shouldEnterTextMode(0.75), true);
+  assert.equal(shouldEnterTextMode(0.95), true);
+  assert.equal(shouldEnterTextMode(0.749), false);
+  assert.equal(shouldEnterTextMode(0.0), false);
+  assert.equal(shouldEnterTextMode(null), false);
+  assert.equal(shouldEnterTextMode(undefined), false);
+  assert.equal(shouldEnterTextMode(Number.NaN), false);
+  assert.equal(shouldEnterTextMode(0.6, 0.5), true);
+});
+
+// ---------------------------------------------------------------------------
+// 4. Helpers (isBarlineToken, measuresNearEqual, filterAllRestSystems)
+// ---------------------------------------------------------------------------
+
+test('helpers: isBarlineToken, measuresNearEqual, and filterAllRestSystems parity', () => {
+  assert.equal(isBarlineToken('bar'), true);
+  assert.equal(isBarlineToken('='), true);
+  assert.equal(isBarlineToken('bar-light-heavy'), true);
+  assert.equal(isBarlineToken('bar-rest'), false);
+  assert.equal(measuresNearEqual(['C', '4', 'D', '4'], ['C', '4', 'D', '4']), true);
+
+  const toks = ['quarter', 'C', '4', 'bar', '<sys>', 'bar-rest', 'bar', 'bar-rest', 'bar'];
+  const filtered = filterAllRestSystems(toks);
+  assert.equal(filtered.droppedSystems, 1);
+  assert.deepEqual(filtered.tokens, ['quarter', 'C', '4', 'bar']);
+});
+
+// ---------------------------------------------------------------------------
+// 5. verticalStaffDewarpGrayscale
+// ---------------------------------------------------------------------------
+
+test('verticalStaffDewarpGrayscale: auto-skips flat page with bit-identical zero drift', () => {
+  const w = 512;
+  const h = 384;
+  const flat = makeSyntheticCurvedStaffGray(w, h, { curveAmpPx: 0 });
+  const res = verticalStaffDewarpGrayscale(flat, w, h);
+  assert.equal(res.skipped, true, `Expected flat page skipped=true, got peakToPeak=${res.peakToPeakPx}`);
+  assert.equal(res.data, flat, 'Flat page must return original buffer untouched');
+  assert.equal(res.guardTriggered, false);
+});
+
+test('verticalStaffDewarpGrayscale: straightens curved synthetic staff lines', () => {
+  const w = 768;
+  const h = 576;
+  const curved = makeSyntheticCurvedStaffGray(w, h, { curveAmpPx: 15 });
+  const driftBefore = measureTopStaffDriftPx(curved, w, h);
+  assert.ok(driftBefore > 8.0, `Expected curved input drift > 8 px, got ${driftBefore.toFixed(2)}`);
+
+  const res = verticalStaffDewarpGrayscale(curved, w, h, { maxShiftFrac: 0.03 });
+  assert.equal(res.skipped, false, `Expected curved page dewarped, got skipped (peakToPeak=${res.peakToPeakPx})`);
+  assert.equal(res.guardTriggered, false);
+  assert.equal(res.data.length, w * h);
+
+  const driftAfter = measureTopStaffDriftPx(res.data, w, h);
+  assert.ok(
+    driftAfter < driftBefore * 0.4,
+    `Expected dewarp to cut staff drift by >60% (before=${driftBefore.toFixed(2)}px, after=${driftAfter.toFixed(2)}px)`,
+  );
+});
+
+test('verticalStaffDewarpGrayscale: <15 ms on 1536px curved page in JS', () => {
+  const w = 1536;
+  const h = 1152;
+  const curved = makeSyntheticCurvedStaffGray(w, h, { curveAmpPx: 18, lineThick: 3 });
+  const driftBefore = measureTopStaffDriftPx(curved, w, h);
+
+  // Warm up V8 JIT once, then measure median of 3 runs.
+  verticalStaffDewarpGrayscale(curved, w, h, { maxShiftFrac: 0.03 });
+  const times = [];
+  let lastRes = null;
+  for (let i = 0; i < 3; i++) {
+    lastRes = verticalStaffDewarpGrayscale(curved, w, h, { maxShiftFrac: 0.03 });
+    times.push(lastRes.dewarpMs);
+  }
+  times.sort((a, b) => a - b);
+  const medianMs = times[1];
+  assert.equal(lastRes.skipped, false, 'Expected 1536px curved page to dewarp (not skip)');
+  const driftAfter = measureTopStaffDriftPx(lastRes.data, w, h);
+  assert.ok(
+    driftAfter < driftBefore * 0.4,
+    `Expected 1536px dewarp to cut staff drift by >60% (before=${driftBefore.toFixed(2)}px, after=${driftAfter.toFixed(2)}px)`,
+  );
+  assert.ok(
+    medianMs < 15.0,
+    `Expected 1536px verticalStaffDewarpGrayscale median < 15 ms, got ${medianMs.toFixed(2)} ms (all: ${times.join(', ')})`,
+  );
+});

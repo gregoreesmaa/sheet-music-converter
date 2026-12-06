@@ -86,6 +86,7 @@ if str(_THIS_DIR) not in sys.path:
 
 import bekern_full  # noqa: E402
 import data  # noqa: E402
+import text_decode_guards  # noqa: E402
 from uni_omr import (  # noqa: E402
     BOS_ID,
     EOS_ID,
@@ -5350,6 +5351,7 @@ class UniOMRv2Net(nn.Module):
         eff_disable_cycle_guard = bool(
             disable_cycle_guard or getattr(self, "_raw_decode_bypass_text_cycle_guard", False)
         )
+        eff_disable_utf8_mask = bool(getattr(self, "_raw_decode_bypass_utf8_mask", False))
         eff_max_len = (
             int(max_len)
             if max_len is not None
@@ -5388,53 +5390,38 @@ class UniOMRv2Net(nn.Module):
             )
             assert txt_logits is not None
             step_logits = txt_logits[0, -1, :].clone()
-            # Never emit TEXT_BOS or TEXT_PAD inside a decoded UTF-8 byte span
-            if bekern_full.TEXT_BOS_ID < step_logits.shape[0]:
-                step_logits[bekern_full.TEXT_BOS_ID] = float("-inf")
-            if bekern_full.TEXT_PAD_ID < step_logits.shape[0]:
-                step_logits[bekern_full.TEXT_PAD_ID] = float("-inf")
+            # Arch-V3-4: Byte-level UTF-8 automaton mask (also masks BOS/PAD and
+            # forbids EOS mid-character, preventing invalid-byte U+FFFD stripping).
+            if not eff_disable_utf8_mask:
+                utf8_mask = text_decode_guards.utf8_valid_next_byte_mask(
+                    out_bytes,
+                    vocab_size=int(step_logits.shape[0]),
+                    eos_id=bekern_full.TEXT_EOS_ID,
+                )
+                mask_t = torch.tensor(utf8_mask, dtype=torch.bool, device=step_logits.device)
+                step_logits.masked_fill_(~mask_t, float("-inf"))
+            else:
+                # Never emit TEXT_BOS or TEXT_PAD inside a decoded UTF-8 byte span
+                if bekern_full.TEXT_BOS_ID < step_logits.shape[0]:
+                    step_logits[bekern_full.TEXT_BOS_ID] = float("-inf")
+                if bekern_full.TEXT_PAD_ID < step_logits.shape[0]:
+                    step_logits[bekern_full.TEXT_PAD_ID] = float("-inf")
             nxt = int(step_logits.argmax(dim=-1).item())
             out_bytes.append(nxt)
             if nxt == bekern_full.TEXT_EOS_ID:
                 break
             if not eff_disable_cycle_guard:
-                # Cyclic repetition guard: break early if the UTF-8 byte head enters a
-                # degenerate loop (e.g. " @" repeated 6+ times in under-trained Layer-3).
-                body_len = len(out_bytes) - 1
-                if body_len >= 6:
-                    loop_p = 0
-                    for p in range(1, 9):
-                        reps = 6 if p <= 2 else 4
-                        if p * reps <= body_len:
-                            pat = out_bytes[-p:]
-                            if all(
-                                out_bytes[-(r + 1) * p : -r * p] == pat
-                                for r in range(1, reps)
-                            ):
-                                loop_p = p
-                                break
-                    if loop_p > 0:
-                        while (
-                            len(out_bytes) - 1 >= 2 * loop_p
-                            and out_bytes[-loop_p:] == out_bytes[-2 * loop_p : -loop_p]
-                        ):
-                            del out_bytes[-loop_p:]
-                        break
-                # Learn23-4k6k-05: UTF-8 syllable/token repetition breaker (1-tok x 3 or 2-tok x 3)
-                # Eliminates runaway lyric loops (e.g. 'Son' 'nen' x 3) while keeping max_len=640 intact.
-                if nxt == 32 or body_len >= 12:
-                    body_str = bytes(b for b in out_bytes[1:] if 0 <= b < 256).decode("utf-8", errors="ignore")
-                    words = body_str.split()
-                    trimmed_words: Optional[List[str]] = None
-                    if len(words) >= 3 and words[-1] == words[-2] == words[-3]:
-                        trimmed_words = words[:-2]
-                    elif len(words) >= 6 and words[-2:] == words[-4:-2] == words[-6:-4]:
-                        trimmed_words = words[:-4]
-                    if trimmed_words is not None:
-                        out_bytes = [bekern_full.TEXT_BOS_ID] + list(" ".join(trimmed_words).encode("utf-8"))
-                        break
+                # Arch-V3-4: Hard anti-loop guard (1..8-byte periods, @onset chord/lyric
+                # spam, and 1..8-word lyric phrase loops).
+                broke, trimmed_body = text_decode_guards.detect_and_trim_text_loop(out_bytes)
+                if broke:
+                    out_bytes = [bekern_full.TEXT_BOS_ID] + trimmed_body
+                    break
             cur = torch.tensor([[nxt]], dtype=torch.long, device=device)
         if out_bytes[-1] != bekern_full.TEXT_EOS_ID:
+            if not eff_disable_utf8_mask:
+                clean_body = text_decode_guards.strip_incomplete_utf8_tail(out_bytes[1:])
+                out_bytes = [bekern_full.TEXT_BOS_ID] + clean_body
             out_bytes.append(bekern_full.TEXT_EOS_ID)
         return out_bytes
 

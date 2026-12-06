@@ -12,9 +12,11 @@
  *   `<harmony>`, `<lyric>`, `<direction>`, and `<transpose>` 100% intact.
  * - Remaps all `<part id="...">` cleanly to sequential `P1..PN` with zero collisions.
  * - Aligns unequal measure counts across parts by padding shorter parts to
- *   `maxMeasures` with valid whole-measure rests matching each part's active
- *   `<divisions>`, `<time>`, AND `<staves>` count (emitting `<backup>` between
- *   staves for multi-staff parts like Piano).
+ *   `maxMeasures` (computed over `logicalMeasures` so `<multiple-rest>` blocks
+ *   contribute their full bar span rather than 1 raw XML `<measure>`) with
+ *   valid whole-measure rests matching each part's active `<divisions>`,
+ *   `<time>`, AND `<staves>` count (emitting `<backup>` between staves for
+ *   multi-staff parts like Piano).
  */
 
 export function escapeXml(str) {
@@ -200,7 +202,7 @@ function buildWholeMeasureRest(measureNumber, duration, staves) {
  *
  * @param {Array<{ name?: string, musicXml: string }>} inputParts
  * @param {{ title?: string }} [options]
- * @returns {{ musicXml: string, maxMeasures: number, partSummaries: Array<{ id: string, name: string, staves: number, origMeasures: number, paddedMeasures: number }> }}
+ * @returns {{ musicXml: string, maxMeasures: number, partCount: number, totalStaves: number, partSummaries: Array<{ id: string, name: string, staves: number, origMeasures: number, logicalMeasures: number, paddedMeasures: number }> }}
  */
 export function combineMusicXmlParts(inputParts, options = {}) {
   if (!Array.isArray(inputParts) || inputParts.length === 0) {
@@ -240,7 +242,7 @@ export function combineMusicXmlParts(inputParts, options = {}) {
     throw new Error('None of the provided parts contained valid MusicXML <part>/<measure> content.');
   }
 
-  const maxMeasures = Math.max(...flatParts.map((p) => p.measures.length));
+  const maxMeasures = Math.max(...flatParts.map((p) => p.tail.logicalMeasures));
   const partListLines = ['  <part-list>'];
   const partBlocks = [];
   const partSummaries = [];
@@ -251,18 +253,24 @@ export function combineMusicXmlParts(inputParts, options = {}) {
     );
 
     const mLines = [`  <part id="${p.id}">`];
+    let logicalNum = 0;
     for (let mi = 0; mi < p.measures.length; mi++) {
       const m = p.measures[mi];
-      // Preserve implicit pickup attribute if present; otherwise keep sequential numbering
+      // Preserve implicit pickup attribute if present; otherwise advance by logical measure span
       const hasImplicit = /\bimplicit=["']yes["']/i.test(m.attrs);
-      const numAttr = hasImplicit && mi === 0 ? 'number="0" implicit="yes"' : `number="${mi + 1}"`;
+      const mrM = m.inner.match(/<multiple-rest>\s*(\d+)\s*<\/multiple-rest>/i);
+      const span = mrM && parseInt(mrM[1], 10) > 1 ? parseInt(mrM[1], 10) : 1;
+      const numAttr = hasImplicit && mi === 0 ? 'number="0" implicit="yes"' : `number="${logicalNum + 1}"`;
       mLines.push(`    <measure ${numAttr}>${m.inner}</measure>`);
+      if (!(hasImplicit && mi === 0)) {
+        logicalNum += span;
+      }
     }
 
-    const padCount = Math.max(0, maxMeasures - p.measures.length);
+    const padCount = Math.max(0, maxMeasures - p.tail.logicalMeasures);
     for (let k = 0; k < padCount; k++) {
-      const mNum = p.measures.length + k + 1;
-      mLines.push(buildWholeMeasureRest(mNum, p.tail.measureDuration, p.tail.staves));
+      logicalNum += 1;
+      mLines.push(buildWholeMeasureRest(logicalNum, p.tail.measureDuration, p.tail.staves));
     }
 
     mLines.push(`  </part>`);
@@ -272,6 +280,7 @@ export function combineMusicXmlParts(inputParts, options = {}) {
       name: p.name,
       staves: p.tail.staves,
       origMeasures: p.measures.length,
+      logicalMeasures: p.tail.logicalMeasures,
       paddedMeasures: padCount,
     });
   }

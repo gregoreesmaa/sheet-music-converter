@@ -1,0 +1,769 @@
+/**
+ * Pure zero-dependency PyTorch-parity OMR Decode Guards & Lightweight
+ * Vertical Staff-Line Dewarp (`web/decode_guards.js`).
+ *
+ * Ports the active inference guards from `tmp-train/mvd/decode_flags.py` and
+ * the curved staff-line vertical dewarper from `tmp-train/mvd/preprocess_dewarp.py`
+ * into pure ESM that works identically in Browser Web Workers and Node.js:
+ *
+ *  1. `shouldSuppressEarlyEos(emittedSystems, expectedSysCount, opts)`
+ *  2. `shouldBreakInSysMeasureLoop(tokens, maxRepeats = 3, opts)`
+ *  3. `shouldEnterTextMode(textGateProb, thresh = 0.75)`
+ *  4. `verticalStaffDewarpGrayscale(grayUint8, width, height, opts)`
+ *  5. Helpers: `isBarlineToken`, `measuresNearEqual`, `filterAllRestSystems`
+ */
+
+const REST_BAR = 'bar-rest';
+const REST_TOKENS = new Set(['bar-rest', 'rest']);
+const PITCH_STEPS = new Set(['C', 'D', 'E', 'F', 'G', 'A', 'B']);
+
+/**
+ * Return true if `tokStr` is a barline token (`bar`, `=`, or `bar-*` excluding `bar-rest`).
+ * @param {string|null|undefined} tokStr
+ * @returns {boolean}
+ */
+export function isBarlineToken(tokStr) {
+  if (!tokStr || typeof tokStr !== 'string') return false;
+  return tokStr === 'bar' || tokStr === '=' || (tokStr.startsWith('bar-') && tokStr !== REST_BAR);
+}
+
+/**
+ * Fast O(|a| + |b|) near-duplicate measure check via multiset Dice coefficient.
+ * Catches multi-staff measure loops even with 1-2 token jitter (`minDice = 0.85`).
+ *
+ * @param {readonly string[]} a
+ * @param {readonly string[]} b
+ * @param {number} [minDice=0.85]
+ * @returns {boolean}
+ */
+export function measuresNearEqual(a, b, minDice = 0.85) {
+  const la = a.length;
+  const lb = b.length;
+  if (la === 0 || lb === 0) return false;
+  if (la === lb) {
+    let exact = true;
+    for (let i = 0; i < la; i++) {
+      if (a[i] !== b[i]) {
+        exact = false;
+        break;
+      }
+    }
+    if (exact) return true;
+  }
+  const maxLen = la > lb ? la : lb;
+  const maxDiff = Math.max(2, Math.floor((1.0 - minDice) * maxLen + 1));
+  if (Math.abs(la - lb) > maxDiff) return false;
+
+  const ca = new Map();
+  for (let i = 0; i < la; i++) {
+    const t = a[i];
+    ca.set(t, (ca.get(t) || 0) + 1);
+  }
+  let overlap = 0;
+  for (let i = 0; i < lb; i++) {
+    const t = b[i];
+    const cnt = ca.get(t);
+    if (cnt && cnt > 0) {
+      overlap++;
+      ca.set(t, cnt - 1);
+    }
+  }
+  return (2.0 * overlap) / (la + lb) >= minDice;
+}
+
+/**
+ * Decide whether to suppress `<eos>` to prevent premature multi-system truncation.
+ *
+ * Mirrors `DecodeGuardState.should_suppress_eos()` in `decode_flags.py`:
+ *  - Negative controls (`isNegativeControl` or `expectedSysCount < 0.5`) NEVER suppress `<eos>`.
+ *  - Uses `targetSys = Math.round(expectedSysCount)` with `effMinGap = 1` whenever
+ *    `targetSys >= 2` (so e.g. `scp = 4.94` -> 5 systems suppresses `<eos>` through 4 systems,
+ *    and `scp = 1.89` -> 2 systems suppresses `<eos>` at 1 emitted system).
+ *  - Optional `nTokens` / `safetyMaxTokens` prevents suppression past the token safety cap.
+ *
+ * @param {number} emittedSystems - Number of systems emitted so far (`>= 1` once decoding starts).
+ * @param {number|null|undefined} expectedSysCount - Model `sys_count_pred` scalar.
+ * @param {{ isNegativeControl?: boolean, eosMinSysGap?: number, nTokens?: number|null, safetyMaxTokens?: number|null }} [opts]
+ * @returns {boolean}
+ */
+export function shouldSuppressEarlyEos(
+  emittedSystems,
+  expectedSysCount,
+  { isNegativeControl = false, eosMinSysGap = 2, nTokens = null, safetyMaxTokens = null } = {},
+) {
+  if (isNegativeControl) return false;
+  if (typeof emittedSystems !== 'number' || !Number.isFinite(emittedSystems) || emittedSystems <= 0) {
+    return false;
+  }
+  if (typeof expectedSysCount !== 'number' || !Number.isFinite(expectedSysCount) || expectedSysCount < 0.5) {
+    return false;
+  }
+  const targetSys = Math.round(expectedSysCount);
+  if (targetSys < 2) return false;
+  const emitted = Math.trunc(emittedSystems);
+  if (emitted >= targetSys) return false;
+
+  const sysGap = targetSys - emitted;
+  const minGapCfg = Math.trunc(eosMinSysGap);
+  const effMinGap = targetSys >= 2 && minGapCfg > 0 ? Math.min(minGapCfg, 1) : minGapCfg;
+  if (sysGap < effMinGap || sysGap <= 0) return false;
+
+  if (
+    typeof nTokens === 'number' &&
+    typeof safetyMaxTokens === 'number' &&
+    Number.isFinite(nTokens) &&
+    Number.isFinite(safetyMaxTokens) &&
+    nTokens >= safetyMaxTokens
+  ) {
+    return false;
+  }
+  return true;
+}
+
+/**
+ * Return true iff the current system (tokens after the last `<sys>`) ends on a barline
+ * and its trailing 1-bar, 2-bar, or 4-bar cycle has repeated `>= maxRepeats` times
+ * with pairwise measure Dice `>= minDice` (default `0.85`).
+ *
+ * Mirrors `DecodeGuardState.should_break_in_sys_measure_loop()` in `decode_flags.py`.
+ *
+ * @param {readonly string[]} tokens - Decoded token strings emitted so far.
+ * @param {number} [maxRepeats=3]
+ * @param {{ minMeasureTokens?: number, minDice?: number }} [opts]
+ * @returns {boolean}
+ */
+export function shouldBreakInSysMeasureLoop(
+  tokens,
+  maxRepeats = 3,
+  { minMeasureTokens = 4, minDice = 0.85 } = {},
+) {
+  const maxRep = Math.trunc(maxRepeats);
+  if (maxRep <= 0 || !tokens || tokens.length === 0) return false;
+  if (!isBarlineToken(tokens[tokens.length - 1])) return false;
+
+  // Locate start of current system (after the last `<sys>` separator).
+  let sysStart = 0;
+  for (let i = tokens.length - 1; i >= 0; i--) {
+    if (tokens[i] === '<sys>') {
+      sysStart = i + 1;
+      break;
+    }
+  }
+
+  // Split current system into measures delimited by barline tokens.
+  const sysMeasures = [];
+  let cur = [];
+  for (let i = sysStart; i < tokens.length; i++) {
+    const tok = tokens[i];
+    if (isBarlineToken(tok)) {
+      if (cur.length > 0) {
+        sysMeasures.push(cur);
+        cur = [];
+      }
+    } else if (tok) {
+      cur.push(tok);
+    }
+  }
+
+  const minToks = Math.max(1, Math.trunc(minMeasureTokens));
+  const n = sysMeasures.length;
+  for (const k of [1, 2, 4]) {
+    const need = k * maxRep;
+    if (n < need) continue;
+    let shortFound = false;
+    for (let off = 0; off < k; off++) {
+      if (sysMeasures[n - k + off].length < minToks) {
+        shortFound = true;
+        break;
+      }
+    }
+    if (shortFound) continue;
+
+    let allMatch = true;
+    for (let rep = 1; rep < maxRep && allMatch; rep++) {
+      for (let off = 0; off < k; off++) {
+        if (!measuresNearEqual(sysMeasures[n - (rep + 1) * k + off], sysMeasures[n - k + off], minDice)) {
+          allMatch = false;
+          break;
+        }
+      }
+    }
+    if (allMatch) return true;
+  }
+  return false;
+}
+
+/**
+ * Decide whether the decoder should enter Layer-3 text mode based on the
+ * model's `text_mode_gate` probability.
+ *
+ * @param {number|null|undefined} textGateProb - Sigmoid probability in `[0, 1]`.
+ * @param {number} [thresh=0.75]
+ * @returns {boolean}
+ */
+export function shouldEnterTextMode(textGateProb, thresh = 0.75) {
+  if (typeof textGateProb !== 'number' || !Number.isFinite(textGateProb)) return false;
+  return textGateProb >= thresh;
+}
+
+/**
+ * Drop pure all-rest hallucinated systems while preserving all real music systems.
+ * Mirrors `filter_all_rest_systems()` in `decode_flags.py`.
+ *
+ * @param {readonly string[]} tokens
+ * @param {{ minRestBars?: number }} [opts]
+ * @returns {{ tokens: string[], droppedSystems: number }}
+ */
+export function filterAllRestSystems(tokens, { minRestBars = 2 } = {}) {
+  if (!tokens || tokens.length === 0) return { tokens: [], droppedSystems: 0 };
+  const systems = [];
+  let cur = [];
+  for (let i = 0; i < tokens.length; i++) {
+    if (tokens[i] === '<sys>') {
+      systems.push(cur);
+      cur = [];
+    } else {
+      cur.push(tokens[i]);
+    }
+  }
+  systems.push(cur);
+
+  const minRests = Math.trunc(minRestBars);
+  const kept = [];
+  let dropped = 0;
+  for (let s = 0; s < systems.length; s++) {
+    const sysToks = systems[s];
+    let hasNote = false;
+    let nRests = 0;
+    for (let i = 0; i < sysToks.length; i++) {
+      const t = sysToks[i];
+      if (PITCH_STEPS.has(t)) {
+        hasNote = true;
+        break;
+      }
+      if (REST_TOKENS.has(t)) nRests++;
+    }
+    if (sysToks.length > 0 && !hasNote && nRests >= minRests) {
+      dropped++;
+    } else {
+      kept.push(sysToks);
+    }
+  }
+
+  if (dropped === 0) return { tokens: Array.from(tokens), droppedSystems: 0 };
+  const out = [];
+  for (let i = 0; i < kept.length; i++) {
+    if (i > 0) out.push('<sys>');
+    const sysToks = kept[i];
+    for (let j = 0; j < sysToks.length; j++) out.push(sysToks[j]);
+  }
+  return { tokens: out, droppedSystems: dropped };
+}
+
+// ---------------------------------------------------------------------------
+// Lightweight Striped Vertical Staff-Line Dewarp (`oemer_staffline_vertical_dewarp` parity)
+// ---------------------------------------------------------------------------
+
+/**
+ * O(1)-per-pixel van Herk / Gil-Werman 1D sliding-window min or max along a row.
+ * @param {Float32Array} src
+ * @param {number} srcOff
+ * @param {number} len
+ * @param {number} kLen - Odd kernel width `>= 3`
+ * @param {boolean} isMax - `false` for erosion (min), `true` for dilation (max)
+ * @param {Float32Array} dst
+ * @param {number} dstOff
+ * @param {Float32Array} prefix - Scratch buffer of length >= `len`
+ * @param {Float32Array} suffix - Scratch buffer of length >= `len`
+ */
+function morph1DHorizontal(src, srcOff, len, kLen, isMax, dst, dstOff, prefix, suffix) {
+  const half = kLen >> 1;
+  if (isMax) {
+    for (let i = 0; i < len; i++) {
+      const v = src[srcOff + i];
+      if (i % kLen === 0) {
+        prefix[i] = v;
+      } else {
+        const prev = prefix[i - 1];
+        prefix[i] = v > prev ? v : prev;
+      }
+    }
+    for (let i = len - 1; i >= 0; i--) {
+      const v = src[srcOff + i];
+      if (i === len - 1 || (i + 1) % kLen === 0) {
+        suffix[i] = v;
+      } else {
+        const next = suffix[i + 1];
+        suffix[i] = v > next ? v : next;
+      }
+    }
+    for (let i = 0; i < len; i++) {
+      const l = i - half;
+      const r = i + half;
+      const a = l <= 0 ? suffix[0] : suffix[l];
+      const b = r >= len ? prefix[len - 1] : prefix[r];
+      dst[dstOff + i] = a > b ? a : b;
+    }
+  } else {
+    for (let i = 0; i < len; i++) {
+      const v = src[srcOff + i];
+      if (i % kLen === 0) {
+        prefix[i] = v;
+      } else {
+        const prev = prefix[i - 1];
+        prefix[i] = v < prev ? v : prev;
+      }
+    }
+    for (let i = len - 1; i >= 0; i--) {
+      const v = src[srcOff + i];
+      if (i === len - 1 || (i + 1) % kLen === 0) {
+        suffix[i] = v;
+      } else {
+        const next = suffix[i + 1];
+        suffix[i] = v < next ? v : next;
+      }
+    }
+    for (let i = 0; i < len; i++) {
+      const l = i - half;
+      const r = i + half;
+      const a = l <= 0 ? suffix[0] : suffix[l];
+      const b = r >= len ? prefix[len - 1] : prefix[r];
+      dst[dstOff + i] = a < b ? a : b;
+    }
+  }
+}
+
+/**
+ * 1D Gaussian filter with nearest-border replication (`scipy.ndimage.gaussian_filter1d(..., mode='nearest')`).
+ * @param {Float32Array} arr
+ * @param {number} sigma
+ * @returns {Float32Array}
+ */
+function gaussianFilter1DNearest(arr, sigma) {
+  const n = arr.length;
+  const radius = Math.max(1, Math.ceil(3.0 * sigma));
+  const kSize = radius * 2 + 1;
+  const kernel = new Float32Array(kSize);
+  const inv2s2 = 1.0 / (2.0 * sigma * sigma);
+  let kSum = 0;
+  for (let i = -radius; i <= radius; i++) {
+    const w = Math.exp(-(i * i) * inv2s2);
+    kernel[i + radius] = w;
+    kSum += w;
+  }
+  for (let i = 0; i < kSize; i++) kernel[i] /= kSum;
+
+  const out = new Float32Array(n);
+  for (let i = 0; i < n; i++) {
+    let acc = 0;
+    for (let j = -radius; j <= radius; j++) {
+      let idx = i + j;
+      if (idx < 0) idx = 0;
+      else if (idx >= n) idx = n - 1;
+      acc += arr[idx] * kernel[j + radius];
+    }
+    out[i] = acc;
+  }
+  return out;
+}
+
+/**
+ * Compute median of a Float32Array.
+ * @param {Float32Array} arr
+ * @returns {number}
+ */
+function medianOf(arr) {
+  const sorted = Float32Array.from(arr).sort();
+  const n = sorted.length;
+  const mid = n >> 1;
+  return n % 2 === 1 ? sorted[mid] : 0.5 * (sorted[mid - 1] + sorted[mid]);
+}
+
+/**
+ * Lightweight striped horizontal-projection cross-correlation vertical staff-line dewarp.
+ *
+ * Mirrors `oemer_staffline_vertical_dewarp` in `tmp-train/mvd/preprocess_dewarp.py`:
+ *  - Downsamples to a fast proxy (`<= proxyMaxDim`, default `384` px) so total runtime
+ *    stays `< 15 ms` even on 1536×1536 pages in pure JS.
+ *  - Masks exterior edge-connected dark desk/scanner borders before inverting.
+ *  - Extracts horizontal staff-line ridges via O(1)/px van Herk 1D morphological opening.
+ *  - Tracks sequential vertical shifts across `nStripes` (default 24) column bands outward
+ *    from the page center via 1D cross-correlation with parabolic subpixel refinement.
+ *  - Removes median offset, Gaussian-smooths (`sigma = 1.8`), clamps to `±maxShiftFrac * height`,
+ *    and auto-skips flat pages (`peakToPeakPx < autoSkipPx`) or extreme curvature (`> maxDyGuardPx`)
+ *    returning `grayUint8` untouched (bit-identical zero drift).
+ *
+ * @param {Uint8Array|Uint8ClampedArray} grayUint8 - Row-major grayscale pixels `[0..255]`, length `width * height`.
+ * @param {number} width
+ * @param {number} height
+ * @param {{ maxShiftFrac?: number, autoSkipPx?: number, proxyMaxDim?: number, maxDyGuardPx?: number|null, maxDyGuardFrac?: number, nStripes?: number }} [opts]
+ * @returns {{ data: Uint8Array|Uint8ClampedArray, width: number, height: number, skipped: boolean, peakToPeakPx: number, maxDyPx: number, guardTriggered: boolean, dewarpMs: number, colDy: Float32Array }}
+ */
+export function verticalStaffDewarpGrayscale(
+  grayUint8,
+  width,
+  height,
+  {
+    maxShiftFrac = 0.03,
+    autoSkipPx = 1.5,
+    proxyMaxDim = 384,
+    maxDyGuardPx = 40.0,
+    maxDyGuardFrac = 0.04,
+    nStripes = 24,
+  } = {},
+) {
+  const t0 = typeof performance !== 'undefined' ? performance.now() : Date.now();
+  const w = width | 0;
+  const h = height | 0;
+  const zeroCol = new Float32Array(Math.max(0, w));
+
+  if (!grayUint8 || w < 128 || h < 128 || grayUint8.length < w * h) {
+    const ms = (typeof performance !== 'undefined' ? performance.now() : Date.now()) - t0;
+    return {
+      data: grayUint8,
+      width: w,
+      height: h,
+      skipped: true,
+      peakToPeakPx: 0,
+      maxDyPx: 0,
+      guardTriggered: false,
+      dewarpMs: Math.round(ms * 100) / 100,
+      colDy: zeroCol,
+    };
+  }
+
+  // 1. Fast proxy downsample (bilinear/point-sampled onto <= proxyMaxDim).
+  const maxSide = w > h ? w : h;
+  let pw = w;
+  let ph = h;
+  let xScaleBack = 1.0;
+  let yScaleBack = 1.0;
+  const proxySize = (() => {
+    if (proxyMaxDim > 0 && maxSide > proxyMaxDim) {
+      const scale = proxyMaxDim / maxSide;
+      pw = Math.max(64, Math.round(w * scale));
+      ph = Math.max(64, Math.round(h * scale));
+      xScaleBack = w / pw;
+      yScaleBack = h / ph;
+    }
+    return pw * ph;
+  })();
+
+  const gray = new Float32Array(proxySize);
+  if (pw === w && ph === h) {
+    for (let i = 0; i < proxySize; i++) gray[i] = grayUint8[i];
+  } else {
+    // Fast 2-tap vertical/horizontal bilinear downsample.
+    const xSrc = new Int32Array(pw);
+    for (let x = 0; x < pw; x++) {
+      let sx = Math.floor((x + 0.5) * xScaleBack);
+      if (sx >= w) sx = w - 1;
+      xSrc[x] = sx;
+    }
+    for (let y = 0; y < ph; y++) {
+      let sy = Math.floor((y + 0.5) * yScaleBack);
+      if (sy >= h) sy = h - 1;
+      const srcRow = sy * w;
+      const dstRow = y * pw;
+      for (let x = 0; x < pw; x++) {
+        gray[dstRow + x] = grayUint8[srcRow + xSrc[x]];
+      }
+    }
+  }
+
+  // 2. Edge-connected dark-border mask (4-edge inward scan stopping at luma >= 0.35).
+  const darkThr = 0.30 * 255.0;
+  const lumaStop = 0.35 * 255.0;
+  const border = new Uint8Array(proxySize);
+  for (let y = 0; y < ph; y++) {
+    const row = y * pw;
+    for (let x = 0; x < pw; x++) {
+      const v = gray[row + x];
+      if (v >= lumaStop) break;
+      if (v < darkThr) border[row + x] = 1;
+    }
+    for (let x = pw - 1; x >= 0; x--) {
+      const v = gray[row + x];
+      if (v >= lumaStop) break;
+      if (v < darkThr) border[row + x] = 1;
+    }
+  }
+  for (let x = 0; x < pw; x++) {
+    for (let y = 0; y < ph; y++) {
+      const idx = y * pw + x;
+      const v = gray[idx];
+      if (v >= lumaStop) break;
+      if (v < darkThr) border[idx] = 1;
+    }
+    for (let y = ph - 1; y >= 0; y--) {
+      const idx = y * pw + x;
+      const v = gray[idx];
+      if (v >= lumaStop) break;
+      if (v < darkThr) border[idx] = 1;
+    }
+  }
+
+  // Invert paper interior in-place so dark ink is positive; exterior dark borders become 0.
+  const inv = gray;
+  for (let i = 0; i < proxySize; i++) {
+    inv[i] = border[i] ? 0.0 : 255.0 - gray[i];
+  }
+
+  // 3. Horizontal morphological opening (erosion -> dilation) to isolate staff-line ridges.
+  // Reuses `inv` buffer for final `ridge` output to minimize allocations.
+  let kLen = Math.max(9, Math.round(pw * 0.025));
+  if ((kLen & 1) === 0) kLen += 1;
+  const eroded = new Float32Array(pw);
+  const ridge = inv;
+  const prefix = new Float32Array(pw);
+  const suffix = new Float32Array(pw);
+  for (let y = 0; y < ph; y++) {
+    const off = y * pw;
+    morph1DHorizontal(inv, off, pw, kLen, false, eroded, 0, prefix, suffix);
+    morph1DHorizontal(eroded, 0, pw, kLen, true, ridge, off, prefix, suffix);
+  }
+
+  // 4. 24-stripe zero-mean unit-norm vertical profiles.
+  const nS = Math.max(4, nStripes | 0);
+  const xs = new Int32Array(nS + 1);
+  for (let i = 0; i <= nS; i++) xs[i] = Math.floor((i * pw) / nS);
+  const centersP = new Float32Array(nS);
+  const profiles = new Array(nS);
+  const profValid = new Uint8Array(nS);
+
+  for (let i = 0; i < nS; i++) {
+    const x0 = xs[i];
+    const x1 = xs[i + 1];
+    centersP[i] = 0.5 * (x0 + x1);
+    const prof = new Float32Array(ph);
+    const span = x1 - x0;
+    if (span > 0) {
+      const invSpan = 1.0 / span;
+      let mean = 0;
+      for (let y = 0; y < ph; y++) {
+        const row = y * pw;
+        let sum = 0;
+        for (let x = x0; x < x1; x++) sum += ridge[row + x];
+        const v = sum * invSpan;
+        prof[y] = v;
+        mean += v;
+      }
+      mean /= ph;
+      let norm2 = 0;
+      for (let y = 0; y < ph; y++) {
+        const d = prof[y] - mean;
+        prof[y] = d;
+        norm2 += d * d;
+      }
+      const norm = Math.sqrt(norm2);
+      if (norm > 1e-4) {
+        const invNorm = 1.0 / norm;
+        for (let y = 0; y < ph; y++) prof[y] *= invNorm;
+        profValid[i] = 1;
+      }
+    }
+    profiles[i] = prof;
+  }
+
+  // 5. Track sequential vertical shifts outward from center stripe via 1D cross-correlation.
+  const maxStep = Math.max(4, Math.round(ph * 0.008));
+  const corrBuf = new Float32Array(2 * maxStep + 1);
+
+  function bestShift(idxRef, idxCur) {
+    if (!profValid[idxRef] || !profValid[idxCur]) return 0.0;
+    const ref = profiles[idxRef];
+    const cur = profiles[idxCur];
+    let bestS = 0;
+    let bestV = -1.0;
+    for (let s = -maxStep; s <= maxStep; s++) {
+      let dot = 0.0;
+      if (s >= 0) {
+        const lim = ph - s;
+        for (let y = 0; y < lim; y++) dot += ref[y] * cur[y + s];
+      } else {
+        const off = -s;
+        const lim = ph - off;
+        for (let y = 0; y < lim; y++) dot += ref[y + off] * cur[y];
+      }
+      corrBuf[s + maxStep] = dot;
+      if (dot > bestV) {
+        bestV = dot;
+        bestS = s;
+      }
+    }
+    if (bestV <= 0.15) return 0.0;
+    // Parabolic subpixel refinement when peak is strictly interior.
+    if (bestS > -maxStep && bestS < maxStep) {
+      const vPrev = corrBuf[bestS - 1 + maxStep];
+      const vNext = corrBuf[bestS + 1 + maxStep];
+      const denom = 2.0 * (vPrev - 2.0 * bestV + vNext);
+      if (Math.abs(denom) > 1e-6) {
+        const sub = (vPrev - vNext) / denom;
+        if (sub > -0.5 && sub < 0.5) return bestS + sub;
+      }
+    }
+    return bestS;
+  }
+
+  const shifts = new Float32Array(nS);
+  const mid = nS >> 1;
+  for (let i = mid + 1; i < nS; i++) {
+    shifts[i] = shifts[i - 1] + bestShift(i - 1, i);
+  }
+  for (let i = mid - 1; i >= 0; i--) {
+    shifts[i] = shifts[i + 1] + bestShift(i + 1, i);
+  }
+
+  // 6. Remove median offset, smooth (sigma=1.8), scale to original px, clamp to ±maxShiftFrac*h.
+  const med = medianOf(shifts);
+  for (let i = 0; i < nS; i++) shifts[i] -= med;
+  const smooth = gaussianFilter1DNearest(shifts, 1.8);
+  const maxDyClamp = h * maxShiftFrac;
+  const shiftsOrig = new Float32Array(nS);
+  const centersOrig = new Float32Array(nS);
+  for (let i = 0; i < nS; i++) {
+    let v = smooth[i] * yScaleBack;
+    if (v > maxDyClamp) v = maxDyClamp;
+    else if (v < -maxDyClamp) v = -maxDyClamp;
+    shiftsOrig[i] = v;
+    centersOrig[i] = centersP[i] * xScaleBack;
+  }
+
+  // Linear interpolation onto full width x = 0..w-1.
+  const colDy = new Float32Array(w);
+  let seg = 0;
+  let minDy = Infinity;
+  let maxDy = -Infinity;
+  let maxAbsDy = 0;
+  for (let x = 0; x < w; x++) {
+    let dy;
+    if (x <= centersOrig[0]) {
+      dy = shiftsOrig[0];
+    } else if (x >= centersOrig[nS - 1]) {
+      dy = shiftsOrig[nS - 1];
+    } else {
+      while (seg < nS - 2 && centersOrig[seg + 1] < x) seg++;
+      const x0 = centersOrig[seg];
+      const x1 = centersOrig[seg + 1];
+      const t = x1 > x0 ? (x - x0) / (x1 - x0) : 0.0;
+      dy = shiftsOrig[seg] + t * (shiftsOrig[seg + 1] - shiftsOrig[seg]);
+    }
+    colDy[x] = dy;
+    if (dy < minDy) minDy = dy;
+    if (dy > maxDy) maxDy = dy;
+    const absDy = Math.abs(dy);
+    if (absDy > maxAbsDy) maxAbsDy = absDy;
+  }
+
+  const peakToPeakPx = maxDy - minDy;
+  let effGuardPx = null;
+  if (maxDyGuardPx !== null && maxDyGuardPx > 0) {
+    effGuardPx = maxDyGuardPx <= 40.0 ? Math.min(maxDyGuardPx, maxDyGuardFrac * h) : maxDyGuardPx;
+  }
+
+  if (peakToPeakPx < autoSkipPx) {
+    const ms = (typeof performance !== 'undefined' ? performance.now() : Date.now()) - t0;
+    return {
+      data: grayUint8,
+      width: w,
+      height: h,
+      skipped: true,
+      peakToPeakPx: Math.round(peakToPeakPx * 100) / 100,
+      maxDyPx: Math.round(maxAbsDy * 100) / 100,
+      guardTriggered: false,
+      dewarpMs: Math.round(ms * 100) / 100,
+      colDy,
+    };
+  }
+
+  if (effGuardPx !== null && peakToPeakPx > effGuardPx) {
+    const ms = (typeof performance !== 'undefined' ? performance.now() : Date.now()) - t0;
+    return {
+      data: grayUint8,
+      width: w,
+      height: h,
+      skipped: true,
+      peakToPeakPx: Math.round(peakToPeakPx * 100) / 100,
+      maxDyPx: Math.round(maxAbsDy * 100) / 100,
+      guardTriggered: true,
+      dewarpMs: Math.round(ms * 100) / 100,
+      colDy,
+    };
+  }
+
+  // 7. Fast vertical linear remap with replicate border fill (8-bit fixed-point weights).
+  const out = new Uint8Array(w * h);
+  const dyFloor = new Int32Array(w);
+  const dyColBase = new Int32Array(w);
+  const dyW1 = new Uint16Array(w);
+  let maxAbsFloor = 0;
+  for (let x = 0; x < w; x++) {
+    const dy = colDy[x];
+    const fl = Math.floor(dy);
+    const w1 = Math.round((dy - fl) * 256);
+    dyFloor[x] = fl;
+    dyColBase[x] = fl * w + x;
+    dyW1[x] = w1;
+    const af = fl < 0 ? -fl : fl;
+    if (af > maxAbsFloor) maxAbsFloor = af;
+  }
+
+  const hMinus1 = h - 1;
+  const safeY0 = Math.min(h, maxAbsFloor);
+  const safeY1 = Math.max(safeY0, hMinus1 - maxAbsFloor);
+
+  // Top border band (clamped)
+  for (let y = 0; y < safeY0; y++) {
+    const dstRow = y * w;
+    for (let x = 0; x < w; x++) {
+      const y0 = y + dyFloor[x];
+      if (y0 < 0) {
+        out[dstRow + x] = grayUint8[x];
+      } else if (y0 >= hMinus1) {
+        out[dstRow + x] = grayUint8[hMinus1 * w + x];
+      } else {
+        const idx = y0 * w + x;
+        const p0 = grayUint8[idx];
+        out[dstRow + x] = ((p0 << 8) + (grayUint8[idx + w] - p0) * dyW1[x] + 128) >> 8;
+      }
+    }
+  }
+  // Branch-free, multiply-free interior (~97% of rows)
+  for (let y = safeY0; y < safeY1; y++) {
+    const dstRow = y * w;
+    for (let x = 0; x < w; x++) {
+      const idx = dstRow + dyColBase[x];
+      const p0 = grayUint8[idx];
+      out[dstRow + x] = ((p0 << 8) + (grayUint8[idx + w] - p0) * dyW1[x] + 128) >> 8;
+    }
+  }
+  // Bottom border band (clamped)
+  for (let y = safeY1; y < h; y++) {
+    const dstRow = y * w;
+    for (let x = 0; x < w; x++) {
+      const y0 = y + dyFloor[x];
+      if (y0 < 0) {
+        out[dstRow + x] = grayUint8[x];
+      } else if (y0 >= hMinus1) {
+        out[dstRow + x] = grayUint8[hMinus1 * w + x];
+      } else {
+        const idx = y0 * w + x;
+        const p0 = grayUint8[idx];
+        out[dstRow + x] = ((p0 << 8) + (grayUint8[idx + w] - p0) * dyW1[x] + 128) >> 8;
+      }
+    }
+  }
+
+  const ms = (typeof performance !== 'undefined' ? performance.now() : Date.now()) - t0;
+  return {
+    data: out,
+    width: w,
+    height: h,
+    skipped: false,
+    peakToPeakPx: Math.round(peakToPeakPx * 100) / 100,
+    maxDyPx: Math.round(maxAbsDy * 100) / 100,
+    guardTriggered: false,
+    dewarpMs: Math.round(ms * 100) / 100,
+    colDy,
+  };
+}

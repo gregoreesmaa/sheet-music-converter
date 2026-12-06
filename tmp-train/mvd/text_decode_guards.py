@@ -1,0 +1,241 @@
+"""Arch-V3-4: Byte-level UTF-8 Automaton Mask & Hard Anti-Loop Guards for Layer 3 text decoding.
+
+Zero-parameter, deterministic inference guards for ``UniOMRv2Net._decode_utf8_text_span``:
+
+1. ``utf8_valid_next_byte_mask``:
+   Strict RFC 3629 byte-level UTF-8 finite-state automaton mask over the
+   ``TEXT_VOCAB_SIZE = 259`` byte vocabulary (``0..255`` + BOS/EOS/PAD).
+   - Inside a multi-byte character, ONLY valid continuation bytes (subset of
+     ``0x80..0xBF``, respecting overlong/surrogate/U+10FFFF bounds) are permitted,
+     and ``EOS`` is forbidden.
+   - At a character boundary, only valid ASCII (``0x00..0x7F``), valid UTF-8
+     lead bytes (``0xC2..0xF4``), and ``EOS`` are permitted; ``BOS``/``PAD``
+     and stray continuation/invalid bytes (``0x80..0xC1``, ``0xF5..0xFF``)
+     are always masked out.
+   This guarantees 0 invalid-byte ``U+FFFD`` replacements on Estonian, German,
+   French, Nordic, Polish, Cyrillic, Greek, and CJK text spans.
+
+2. ``should_break_text_loop`` / ``detect_and_trim_text_loop``:
+   Catches and trims:
+   - 1..8-byte periodic loops (``p <= 2`` x 6, ``3 <= p <= 8`` x 4)
+   - Repeated ``@onset`` chord/lyric spam (e.g. ``@10 Bb @10 Bb`` or cyclic
+     ``@10 Bb @12 C @10 Bb @12 C`` within a verse)
+   - 1..``max_ngram_words`` (default 8) word-level lyric phrase loops
+     (e.g. ``"in the beams..."`` repeated 3x)
+"""
+
+from __future__ import annotations
+
+import re
+from typing import List, Sequence, Tuple
+
+DEFAULT_TEXT_BOS_ID: int = 256
+DEFAULT_TEXT_EOS_ID: int = 257
+DEFAULT_TEXT_PAD_ID: int = 258
+DEFAULT_TEXT_VOCAB_SIZE: int = 259
+
+_ONSET_TOKEN_RE = re.compile(r"^@\d+(?:\.\d+)?$")
+_VERSE_MARKER_RE = re.compile(r"^v=\d+$")
+
+
+def _utf8_automaton_state(emitted_bytes: Sequence[int]) -> Tuple[int, int, int]:
+    """Return ``(remaining_cont_bytes, next_lo, next_hi)`` after scanning ``emitted_bytes``.
+
+    Special tokens outside ``0..255`` (e.g. ``TEXT_BOS_ID``, ``TEXT_PAD_ID``) are ignored.
+    ``remaining_cont_bytes == 0`` indicates a valid UTF-8 character boundary.
+    """
+    remaining = 0
+    next_lo = 0x80
+    next_hi = 0xBF
+
+    for raw_b in emitted_bytes:
+        b = int(raw_b)
+        if b < 0 or b >= 256:
+            continue
+        if remaining > 0:
+            if next_lo <= b <= next_hi:
+                remaining -= 1
+                next_lo = 0x80
+                next_hi = 0xBF
+                continue
+            # Unexpected byte in corrupted history: reset and interpret as fresh lead byte.
+            remaining = 0
+
+        if b <= 0x7F:
+            remaining = 0
+        elif 0xC2 <= b <= 0xDF:
+            remaining = 1
+            next_lo, next_hi = 0x80, 0xBF
+        elif b == 0xE0:
+            remaining = 2
+            next_lo, next_hi = 0xA0, 0xBF
+        elif (0xE1 <= b <= 0xEC) or (0xEE <= b <= 0xEF):
+            remaining = 2
+            next_lo, next_hi = 0x80, 0xBF
+        elif b == 0xED:
+            remaining = 2
+            next_lo, next_hi = 0x80, 0x9F
+        elif b == 0xF0:
+            remaining = 3
+            next_lo, next_hi = 0x90, 0xBF
+        elif 0xF1 <= b <= 0xF3:
+            remaining = 3
+            next_lo, next_hi = 0x80, 0xBF
+        elif b == 0xF4:
+            remaining = 3
+            next_lo, next_hi = 0x80, 0x8F
+        else:
+            # Invalid lead byte (0x80..0xC1, 0xF5..0xFF): stay at boundary.
+            remaining = 0
+
+    return remaining, next_lo, next_hi
+
+
+def utf8_valid_next_byte_mask(
+    emitted_bytes: Sequence[int],
+    vocab_size: int = DEFAULT_TEXT_VOCAB_SIZE,
+    eos_id: int = DEFAULT_TEXT_EOS_ID,
+) -> List[bool]:
+    """Return a boolean mask of length ``vocab_size`` permitting only RFC 3629-valid next bytes.
+
+    Inside a multi-byte UTF-8 sequence, only valid continuation bytes in ``[next_lo, next_hi]``
+    (a subset of ``0x80..0xBF``) are allowed and ``eos_id`` is strictly forbidden.
+    At a character boundary, ASCII (``0x00..0x7F``), valid UTF-8 lead bytes (``0xC2..0xF4``),
+    and ``eos_id`` are allowed; ``TEXT_BOS_ID``, ``TEXT_PAD_ID``, and invalid UTF-8 bytes
+    (``0x80..0xC1``, ``0xF5..0xFF``) are masked out.
+    """
+    v = max(0, int(vocab_size))
+    mask = [False] * v
+    remaining, next_lo, next_hi = _utf8_automaton_state(emitted_bytes)
+
+    if remaining > 0:
+        hi = min(next_hi + 1, v)
+        for b in range(next_lo, hi):
+            mask[b] = True
+        return mask
+
+    # Character boundary: ASCII 0x00..0x7F + valid multi-byte leads 0xC2..0xF4 + EOS.
+    for b in range(0x00, min(0x80, v)):
+        mask[b] = True
+    for b in range(0xC2, min(0xF5, v)):
+        mask[b] = True
+    if 0 <= int(eos_id) < v:
+        mask[int(eos_id)] = True
+    return mask
+
+
+def strip_incomplete_utf8_tail(raw_bytes: Sequence[int]) -> List[int]:
+    """Drop any dangling incomplete UTF-8 multi-byte sequence at the end of ``raw_bytes``."""
+    body = [int(b) for b in raw_bytes if 0 <= int(b) < 256]
+    if not body:
+        return body
+    remaining, _, _ = _utf8_automaton_state(body)
+    if remaining == 0:
+        return body
+    # Walk back at most 3 bytes to remove the incomplete lead + continuation prefix.
+    cut = len(body)
+    for back in range(1, min(4, len(body)) + 1):
+        cand = body[: len(body) - back]
+        rem, _, _ = _utf8_automaton_state(cand)
+        if rem == 0:
+            cut = len(body) - back
+            break
+    return body[:cut]
+
+
+def _detect_onset_spam(words: List[str]) -> Tuple[bool, List[str]]:
+    """Detect repeated ``@onset`` chord/lyric spam within the active verse (e.g. ``@10 Bb @10 Bb``)."""
+    # Group (onset_token, payload_words, word_start_idx) within the current verse only.
+    segments: List[Tuple[str, List[str], int]] = []
+    for idx, tok in enumerate(words):
+        if _VERSE_MARKER_RE.match(tok):
+            segments.clear()
+            continue
+        if _ONSET_TOKEN_RE.match(tok):
+            segments.append((tok, [], idx))
+        elif segments:
+            segments[-1][1].append(tok)
+
+    if len(segments) >= 2:
+        o1, p1, _ = segments[-2]
+        o2, p2, i2 = segments[-1]
+        # Exact duplicate consecutive @onset + payload (e.g. "@10 Bb @10 Bb")
+        if o1 == o2 and p1 == p2 and len(p1) > 0:
+            return True, words[:i2]
+
+    if len(segments) >= 3:
+        # Same @onset repeated 3+ times consecutively (e.g. "@10 Bb @10 C @10 D" or "@10 @10 @10")
+        if segments[-1][0] == segments[-2][0] == segments[-3][0]:
+            return True, words[: segments[-2][2]]
+
+    # Multi-onset cycle repeating verbatim (e.g. "@10 Bb @12 C @10 Bb @12 C")
+    for k in range(2, 5):
+        if len(segments) >= 2 * k:
+            tail_k = [(s[0], s[1]) for s in segments[-k:]]
+            prev_k = [(s[0], s[1]) for s in segments[-2 * k : -k]]
+            if tail_k == prev_k:
+                return True, words[: segments[-k][2]]
+
+    return False, words
+
+
+def detect_and_trim_text_loop(
+    emitted_bytes: Sequence[int],
+    max_ngram_words: int = 8,
+) -> Tuple[bool, List[int]]:
+    """Detect degenerate byte-period, ``@onset`` spam, or 1..``max_ngram_words`` lyric loops.
+
+    Returns ``(should_break, trimmed_raw_bytes)``, where ``trimmed_raw_bytes`` contains
+    only raw byte values ``0..255`` with trailing redundant loop copies stripped.
+    """
+    body = [int(b) for b in emitted_bytes if 0 <= int(b) < 256]
+    body_len = len(body)
+
+    # 1. Byte-level periodic loop (periods 1..8 bytes).
+    if body_len >= 6:
+        for p in range(1, 9):
+            reps = 6 if p <= 2 else 4
+            if p * reps <= body_len:
+                pat = body[-p:]
+                if all(body[-(r + 1) * p : -r * p] == pat for r in range(1, reps)):
+                    trimmed = list(body)
+                    while len(trimmed) >= 2 * p and trimmed[-p:] == trimmed[-2 * p : -p]:
+                        del trimmed[-p:]
+                    return True, strip_incomplete_utf8_tail(trimmed)
+
+    # Decode body for word-level and @onset loop checks.
+    body_str = bytes(body).decode("utf-8", errors="ignore")
+    words = body_str.split()
+    if not words:
+        return False, body
+
+    # 2. Repeated @onset chord/lyric spam (e.g. "@10 Bb @10 Bb").
+    onset_spam, onset_trimmed = _detect_onset_spam(words)
+    if onset_spam:
+        return True, list(" ".join(onset_trimmed).encode("utf-8"))
+
+    # 3. Word-level n-gram lyric phrase loops (1..max_ngram_words, 3 consecutive repeats).
+    max_n = max(1, int(max_ngram_words))
+    for n in range(1, max_n + 1):
+        reps = 3
+        if len(words) >= n * reps:
+            tail = words[-n:]
+            if all(words[-(r + 1) * n : -r * n] == tail for r in range(1, reps)):
+                trimmed_words = list(words)
+                while (
+                    len(trimmed_words) >= 2 * n
+                    and trimmed_words[-n:] == trimmed_words[-2 * n : -n]
+                ):
+                    del trimmed_words[-n:]
+                return True, list(" ".join(trimmed_words).encode("utf-8"))
+
+    return False, body
+
+
+def should_break_text_loop(
+    emitted_bytes: Sequence[int],
+    max_ngram_words: int = 8,
+) -> bool:
+    """Return True if ``emitted_bytes`` has entered a byte-period, ``@onset``, or word-phrase loop."""
+    broke, _ = detect_and_trim_text_loop(emitted_bytes, max_ngram_words=max_ngram_words)
+    return broke

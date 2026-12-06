@@ -214,11 +214,11 @@ class TestExportUniV2ONNX(unittest.TestCase):
         self.assertGreater(npu_q_enc_ops.get("DequantizeLinear", 0), 0)
         self.assertGreater(npu_q_dec_ops.get("DequantizeLinear", 0), 0)
 
-        # Verify webgpu has no SpaceToDepth and no Loop; cpu has Loop (tiled SDPA) and no SpaceToDepth
+        # Verify webgpu & cpu both have Loop (tiled SDPA for full maxDim=1536) and no SpaceToDepth
         wg_enc_ops = _collect_op_types(self.out_fp32 / self.manifest_fp32["targets"]["webgpu"]["encoder_file"])
         cpu_enc_ops = _collect_op_types(self.out_fp32 / self.manifest_fp32["targets"]["cpu"]["encoder_file"])
         self.assertNotIn("SpaceToDepth", wg_enc_ops)
-        self.assertNotIn("Loop", wg_enc_ops)
+        self.assertGreater(wg_enc_ops.get("Loop", 0), 0)
         self.assertNotIn("SpaceToDepth", cpu_enc_ops)
         self.assertGreater(cpu_enc_ops.get("Loop", 0), 0)
 

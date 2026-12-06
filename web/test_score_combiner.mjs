@@ -71,6 +71,35 @@ ${measures.join('\n')}
 </score-partwise>`;
 }
 
+function makeMultiRestPartXml(partName, restSpan, trailingMeasures = 1) {
+  const measures = [
+    `    <measure number="1">
+      <attributes>
+        <divisions>4</divisions>
+        <key><fifths>0</fifths></key>
+        <time><beats>4</beats><beat-type>4</beat-type></time>
+        <clef><sign>G</sign><line>2</line></clef>
+        <measure-style><multiple-rest>${restSpan}</multiple-rest></measure-style>
+      </attributes>
+      <note><rest measure="yes"/><duration>16</duration><voice>1</voice></note>
+    </measure>`,
+  ];
+  for (let i = 0; i < trailingMeasures; i++) {
+    measures.push(`    <measure number="${restSpan + i + 1}">
+      <note><pitch><step>G</step><octave>4</octave></pitch><duration>16</duration><type>whole</type></note>
+    </measure>`);
+  }
+  return `<?xml version="1.0" encoding="UTF-8"?>
+<score-partwise version="3.1">
+  <part-list>
+    <score-part id="P1"><part-name>${escapeXml(partName)}</part-name></score-part>
+  </part-list>
+  <part id="P1">
+${measures.join('\n')}
+  </part>
+</score-partwise>`;
+}
+
 async function main() {
   // 1. Filename cleaning
   assert.equal(cleanPartNameFromFilename('01_piano_grand_staff.pdf', 0), 'Piano Grand Staff');
@@ -149,7 +178,52 @@ async function main() {
   assert.equal(msczBytes2[1], 0x4b);
   console.log(`[PASS] Test 5: real mscz_wasm.wasm musicXmlToMscz compiled 3-part 4-staff score (${msczBytes.length} B) & 2-part padded-piano score (${msczBytes2.length} B)`);
 
-  console.log('ALL score_combiner TESTS PASSED (5/5)');
+  // 6. Parts with <multiple-rest> align on logicalMeasures (not raw p.measures.length)
+  const flute5 = makeSingleStaffXml('Flute', 5);
+  const trumpet4Plus1 = makeMultiRestPartXml('Trumpet', 4, 1); // 2 raw <measure>, 5 logical measures
+  const combinedEq = combineMusicXmlParts(
+    [
+      { name: 'Flute', musicXml: flute5 },
+      { name: 'Trumpet', musicXml: trumpet4Plus1 },
+    ],
+    { title: 'MultiRest Equal Alignment' },
+  );
+  assert.equal(combinedEq.maxMeasures, 5);
+  assert.equal(combinedEq.partSummaries[0].origMeasures, 5);
+  assert.equal(combinedEq.partSummaries[0].logicalMeasures, 5);
+  assert.equal(combinedEq.partSummaries[0].paddedMeasures, 0);
+  assert.equal(combinedEq.partSummaries[1].origMeasures, 2);
+  assert.equal(combinedEq.partSummaries[1].logicalMeasures, 5);
+  assert.equal(combinedEq.partSummaries[1].paddedMeasures, 0, 'Trumpet with 4-bar multiple-rest + 1 bar must NOT be over-padded');
+  const eqP2Block = combinedEq.musicXml.split('<part id="P2">')[1];
+  assert.ok(eqP2Block.includes('<measure number="1">'), 'multi-rest measure starts at logical bar 1');
+  assert.ok(eqP2Block.includes('<measure number="5">'), 'trailing measure after 4-bar multiple-rest is numbered 5');
+
+  const horn6Plus1 = makeMultiRestPartXml('Horn', 6, 1); // 2 raw <measure>, 7 logical measures
+  const combinedPad = combineMusicXmlParts(
+    [
+      { name: 'Flute', musicXml: flute5 },
+      { name: 'Horn', musicXml: horn6Plus1 },
+    ],
+    { title: 'MultiRest Longer Part Drives Max' },
+  );
+  assert.equal(combinedPad.maxMeasures, 7);
+  assert.equal(combinedPad.partSummaries[0].logicalMeasures, 5);
+  assert.equal(combinedPad.partSummaries[0].paddedMeasures, 2, 'Flute (5 logical bars) must pad 2 bars to match Horn (7 logical bars)');
+  assert.equal(combinedPad.partSummaries[1].origMeasures, 2);
+  assert.equal(combinedPad.partSummaries[1].logicalMeasures, 7);
+  assert.equal(combinedPad.partSummaries[1].paddedMeasures, 0);
+  const padP1Block = combinedPad.musicXml.split('<part id="P1">')[1].split('</part>')[0];
+  assert.ok(padP1Block.includes('<measure number="6">'), 'Flute padded bar 6');
+  assert.ok(padP1Block.includes('<measure number="7">'), 'Flute padded bar 7');
+
+  const msczMultiRest = musicXmlToMscz(combinedPad.musicXml, 'MultiRest Longer Part Drives Max');
+  assert.ok(msczMultiRest.length > 200);
+  assert.equal(msczMultiRest[0], 0x50);
+  assert.equal(msczMultiRest[1], 0x4b);
+  console.log(`[PASS] Test 6: <multiple-rest> logicalMeasures alignment & WASM pack (${msczMultiRest.length} B)`);
+
+  console.log('ALL score_combiner TESTS PASSED (6/6)');
 }
 
 main().catch((err) => {

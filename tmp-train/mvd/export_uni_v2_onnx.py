@@ -92,6 +92,22 @@ def _rms_norm_onnx(x: torch.Tensor, weight: torch.Tensor, eps: float) -> torch.T
     return x * norm * weight
 
 
+def _sys_count_head_onnx(head: nn.Module, memory: torch.Tensor) -> torch.Tensor:
+    """Opset-17 ONNX-safe mirror of ``uni_omr_v2.SysCountHead.forward``.
+
+    Args: ``(1, L, D)`` -> returns ``(1,)`` positive predicted system count.
+    """
+    mean_pool = memory.mean(dim=1)
+    max_pool = memory.amax(dim=1)
+    pooled = torch.cat([mean_pool, max_pool], dim=-1)
+    norm_layer = head.net[0]
+    lin1 = head.net[1]
+    lin2 = head.net[3]
+    h = _rms_norm_onnx(pooled, norm_layer.weight, norm_layer.eps)
+    h = F.silu(lin1(h))
+    return F.softplus(lin2(h).squeeze(-1))
+
+
 def _rotate_half(x: torch.Tensor) -> torch.Tensor:
     half = x.shape[-1] // 2
     return torch.cat((-x[..., half:], x[..., :half]), dim=-1)
@@ -387,6 +403,7 @@ class UniOMRv2EncoderONNX(nn.Module):
         attn_chunk_q: int = 256,
         static_hw: Optional[Tuple[int, int]] = None,
         static_k_mem: Optional[int] = None,
+        export_sys_count_head: Optional[bool] = None,
     ) -> None:
         super().__init__()
         _assert_no_unsupported_iter15_flags(model.cfg)
@@ -395,6 +412,11 @@ class UniOMRv2EncoderONNX(nn.Module):
         self.attn_chunk_q = int(attn_chunk_q)
         self.static_hw = static_hw
         self.static_k_mem = static_k_mem
+        raw_sys_count_head = getattr(model, "sys_count_head", None)
+        want_sys_count = (raw_sys_count_head is not None) if export_sys_count_head is None else (
+            bool(export_sys_count_head) and (raw_sys_count_head is not None)
+        )
+        self.sys_count_head: Optional[nn.Module] = raw_sys_count_head if want_sys_count else None
 
         # Backbone submodules
         bb = model.backbone
@@ -935,6 +957,11 @@ class UniOMRv2EncoderONNX(nn.Module):
         if n_reg > 0:
             mem = mem[:, n_reg:, :]
         mem_final = _rms_norm_onnx(mem, self.enc_norm.weight, self.enc_norm.eps) + pos2d
+        extra_outs: List[torch.Tensor] = (
+            [_sys_count_head_onnx(self.sys_count_head, mem_final)]
+            if self.sys_count_head is not None
+            else []
+        )
 
         # Encoder-side DeepStackFusion + pre-projected Cross-K/V (compact n_kv_heads).
         level_mems = (mem_post_merger, mem_global_mid)
@@ -970,7 +997,7 @@ class UniOMRv2EncoderONNX(nn.Module):
             else:
                 cross_ks = bank_ks
                 cross_vs = bank_vs
-            return tuple(cross_ks + cross_vs)
+            return tuple(cross_ks + cross_vs + extra_outs)
         for idx in range(self.n_dec_layers):
             if idx < len(self.deepstack_fusions):
                 ds = self.deepstack_fusions[idx]
@@ -987,7 +1014,7 @@ class UniOMRv2EncoderONNX(nn.Module):
             cross_ks.append(ck)
             cross_vs.append(cv)
 
-        return tuple(cross_ks + cross_vs)
+        return tuple(cross_ks + cross_vs + extra_outs)
 
 
 # ---------------------------------------------------------------------------
@@ -2435,6 +2462,7 @@ def load_v2_model(
     ckpt_path: Optional[Path] = None,
     preset: Optional[str] = None,
     tiny_test: bool = False,
+    keep_sys_count_head: bool = True,
 ) -> Tuple[uni_omr_v2.UniOMRv2Net, uni_omr_v2.UniOMRv2Config, Dict[str, Any]]:
     if tiny_test:
         model, cfg = build_tiny_test_model()
@@ -2471,7 +2499,15 @@ def load_v2_model(
                 f"Checkpoint {ckpt_path} is missing {len(non_aux_missing)} non-auxiliary weight(s): "
                 f"{non_aux_missing[:10]}"
             )
+        sys_count_missing = any(k.startswith("sys_count_head.") for k in inc.missing_keys)
+        saved_sys_count_head = (
+            model.sys_count_head
+            if (keep_sys_count_head and model.sys_count_head is not None and not sys_count_missing)
+            else None
+        )
         model.strip_aux_heads(strip_mtp=False)
+        if saved_sys_count_head is not None:
+            model.sys_count_head = saved_sys_count_head
         model.eval()
         return model, cfg, {
             "source": str(ckpt_path),
@@ -2487,7 +2523,10 @@ def load_v2_model(
     else:
         cfg = uni_omr_v2.UniOMRv2Config.small_45m()
     model = uni_omr_v2.UniOMRv2Net(cfg)
+    saved_sys_count_head = model.sys_count_head if keep_sys_count_head else None
     model.strip_aux_heads(strip_mtp=False)
+    if saved_sys_count_head is not None:
+        model.sys_count_head = saved_sys_count_head
     model.eval()
     return model, cfg, {"source": f"preset:{preset or 'small_45m'}", "vocab": None}
 
@@ -2562,6 +2601,8 @@ def _export_dynamic_target(
     block_size: int = 32,
     is_symmetric: bool = False,
     dummy_hw: Tuple[int, int] = (128, 128),
+    export_sys_count_head: bool = True,
+    exclude_encoder_conv_from_int8: bool = False,
 ) -> Dict[str, Any]:
     target_dir.mkdir(parents=True, exist_ok=True)
     n_dec = int(cfg.n_dec_layers)
@@ -2580,6 +2621,7 @@ def _export_dynamic_target(
         attn_chunk_q=attn_chunk_q,
         static_hw=None,
         static_k_mem=None,
+        export_sys_count_head=export_sys_count_head,
     ).eval()
     dec_wrapper = UniOMRv2DecoderDynamicONNX(model).eval()
 
@@ -2590,9 +2632,11 @@ def _export_dynamic_target(
 
     # 1. Export Encoder
     dummy_img = torch.rand(1, 3, dummy_hw[0], dummy_hw[1], dtype=torch.float32)
-    enc_out_names = [f"cross_k_{i}" for i in range(n_dec)] + [f"cross_v_{i}" for i in range(n_dec)]
+    has_sys_count_head = enc_wrapper.sys_count_head is not None
+    enc_kv_out_names = [f"cross_k_{i}" for i in range(n_dec)] + [f"cross_v_{i}" for i in range(n_dec)]
+    enc_out_names = enc_kv_out_names + (["sys_count_pred"] if has_sys_count_head else [])
     enc_dyn_axes: Dict[str, Dict[int, str]] = {"image": {2: "height", 3: "width"}}
-    for name in enc_out_names:
+    for name in enc_kv_out_names:
         enc_dyn_axes[name] = {2: "n_mem"}
 
     with torch.no_grad():
@@ -2672,7 +2716,7 @@ def _export_dynamic_target(
                 enc_final_path,
                 block_size=block_size,
                 is_symmetric=is_symmetric,
-                compress_conv_int8=True,
+                compress_conv_int8=not exclude_encoder_conv_from_int8,
             )
             _quantize_webgpu_int4(
                 dec_fp32_path,
@@ -2695,7 +2739,8 @@ def _export_dynamic_target(
                 enc_fp32_path.replace(enc_final_path)
                 dec_fp32_path.replace(dec_final_path)
         elif quant_mode == "int8_dynamic":
-            _quantize_cpu_dynamic_int8(enc_fp32_path, enc_final_path, op_types=("MatMul", "Gemm", "Conv"))
+            enc_int8_ops = ("MatMul", "Gemm") if exclude_encoder_conv_from_int8 else ("MatMul", "Gemm", "Conv")
+            _quantize_cpu_dynamic_int8(enc_fp32_path, enc_final_path, op_types=enc_int8_ops)
             _quantize_cpu_dynamic_int8(dec_fp32_path, dec_final_path, op_types=("MatMul", "Gemm"))
             quant_format = "int8_dynamic_quint8"
             enc_fp32_path.unlink(missing_ok=True)
@@ -2732,6 +2777,8 @@ def _export_dynamic_target(
         "quant_format": quant_format,
         "chunked_sdpa_q": attn_chunk_q if use_chunked_sdpa else None,
         "has_text_mode_gate": has_text_mode_gate,
+        "has_sys_count_head": has_sys_count_head,
+        "exclude_encoder_conv_from_int8": bool(exclude_encoder_conv_from_int8),
     }
 
 
@@ -2745,6 +2792,7 @@ def _export_npu_target(
     npu_kv_max_len: int = 2048,
     npu_dec_t: int = 1,
     quantize: bool = True,
+    export_sys_count_head: bool = True,
 ) -> Dict[str, Any]:
     target_dir.mkdir(parents=True, exist_ok=True)
     h_st, w_st = int(npu_hw[0]), int(npu_hw[1])
@@ -2773,6 +2821,7 @@ def _export_npu_target(
         use_chunked_sdpa=False,
         static_hw=(h_st, w_st),
         static_k_mem=eff_k_mem,
+        export_sys_count_head=export_sys_count_head,
     ).eval()
     dec_wrapper = UniOMRv2DecoderNPUONNX(
         model,
@@ -2787,7 +2836,12 @@ def _export_npu_target(
 
     # 1. Export 100% Static Encoder (NO dynamic_axes!)
     dummy_img = torch.rand(1, 3, h_st, w_st, dtype=torch.float32)
-    enc_out_names = [f"cross_k_{i}" for i in range(n_dec)] + [f"cross_v_{i}" for i in range(n_dec)]
+    has_sys_count_head = enc_wrapper.sys_count_head is not None
+    enc_out_names = (
+        [f"cross_k_{i}" for i in range(n_dec)]
+        + [f"cross_v_{i}" for i in range(n_dec)]
+        + (["sys_count_pred"] if has_sys_count_head else [])
+    )
     with torch.no_grad():
         torch.onnx.export(
             enc_wrapper,
@@ -2875,6 +2929,7 @@ def _export_npu_target(
         "kv_mode": "static_ring_buffer",
         "quant_format": quant_format,
         "has_text_mode_gate": has_text_mode_gate,
+        "has_sys_count_head": has_sys_count_head,
     }
 
 
@@ -2921,6 +2976,9 @@ def export_all_targets(
     npu_dec_t: int = 1,
     dummy_hw: Tuple[int, int] = (128, 128),
     ckpt_vocab: Optional[List[str]] = None,
+    webgpu_chunked_sdpa_q: int = 256,
+    export_sys_count_head: bool = True,
+    exclude_encoder_conv_from_int8: bool = False,
 ) -> Dict[str, Any]:
     _assert_no_unsupported_iter15_flags(cfg)
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -2930,19 +2988,23 @@ def export_all_targets(
     for target in targets:
         t0 = time.perf_counter()
         if target == "webgpu":
+            wg_chunk_q = int(webgpu_chunked_sdpa_q)
+            use_wg_chunked = wg_chunk_q > 0
             entry = _export_dynamic_target(
                 model,
                 cfg,
                 out_dir / "webgpu",
                 target_name="webgpu",
                 opset=opset,
-                use_chunked_sdpa=False,
-                attn_chunk_q=attn_chunk_q,
+                use_chunked_sdpa=use_wg_chunked,
+                attn_chunk_q=wg_chunk_q if use_wg_chunked else attn_chunk_q,
                 quantize=quantize,
                 quant_mode="fp16" if fp16 else "int4",
                 block_size=block_size,
                 is_symmetric=is_symmetric,
                 dummy_hw=dummy_hw,
+                export_sys_count_head=export_sys_count_head,
+                exclude_encoder_conv_from_int8=exclude_encoder_conv_from_int8,
             )
         elif target == "npu":
             entry = _export_npu_target(
@@ -2955,6 +3017,7 @@ def export_all_targets(
                 npu_kv_max_len=npu_kv_max_len,
                 npu_dec_t=npu_dec_t,
                 quantize=quantize,
+                export_sys_count_head=export_sys_count_head,
             )
         elif target == "cpu":
             entry = _export_dynamic_target(
@@ -2970,6 +3033,8 @@ def export_all_targets(
                 block_size=block_size,
                 is_symmetric=is_symmetric,
                 dummy_hw=dummy_hw,
+                export_sys_count_head=export_sys_count_head,
+                exclude_encoder_conv_from_int8=exclude_encoder_conv_from_int8,
             )
         else:
             raise ValueError(f"Unsupported target: {target}")
@@ -2986,6 +3051,7 @@ def export_all_targets(
     vocab_path = out_dir / "vocab.json"
     vocab_path.write_text(json.dumps(vocab_meta, indent=2) + "\n", encoding="utf-8")
 
+    has_sys_count_head = bool(export_sys_count_head) and (getattr(model, "sys_count_head", None) is not None)
     manifest: Dict[str, Any] = {
         "schema_version": 2,
         "arch": "uni_omr_v2",
@@ -3005,6 +3071,7 @@ def export_all_targets(
             "bekern_full": bool(getattr(cfg, "bekern_full", False)),
             "has_text_mode_gate": bool(getattr(cfg, "bekern_full", False))
             and (getattr(model, "text_mode_gate", None) is not None),
+            "has_sys_count_head": has_sys_count_head,
             "mode_gate_conf_thresh": float(getattr(cfg, "mode_gate_conf_thresh", 0.75)),
             "music_vocab_end": int(cfg.resolved_music_vocab_end()),
             "text_vocab_size": int(getattr(cfg, "text_vocab_size", 0))
@@ -3031,6 +3098,23 @@ def main() -> None:
     parser.add_argument("--opset", type=int, default=17)
     parser.add_argument("--no-quantize", action="store_true", help="Export pure FP32 models (for parity testing).")
     parser.add_argument("--attn-chunk-q", type=int, default=256, help="Q-chunk size for CPU/WASM tiled SDPA.")
+    parser.add_argument(
+        "--webgpu-chunked-sdpa-q",
+        type=int,
+        default=256,
+        help="Q-chunk size for WebGPU tiled SDPA (default 256 for full maxDim=1536; 0 disables chunked SDPA).",
+    )
+    parser.add_argument(
+        "--export-sys-count-head",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Emit scalar sys_count_pred from UniOMRv2EncoderONNX when model.sys_count_head exists (default: True).",
+    )
+    parser.add_argument(
+        "--exclude-encoder-conv-from-int8",
+        action="store_true",
+        help="Exclude encoder Conv ops from INT8 quantization (CPU QUInt8 / WebGPU Conv INT8) to preserve thin-glyph acuity.",
+    )
     parser.add_argument("--nbits-block-size", type=int, default=32, help="Block size for WebGPU INT4 MatMulNBits.")
     parser.add_argument("--nbits-symmetric", action="store_true")
     parser.add_argument("--fp16", action="store_true", help="Use FP16 mixed precision (with FP32 norms/softmax) for WebGPU.")
@@ -3043,7 +3127,12 @@ def main() -> None:
 
     targets = parse_targets(args.targets)
     npu_hw = parse_hw(args.npu_hw)
-    model, cfg, meta = load_v2_model(ckpt_path=args.ckpt, preset=args.preset, tiny_test=args.tiny_test)
+    model, cfg, meta = load_v2_model(
+        ckpt_path=args.ckpt,
+        preset=args.preset,
+        tiny_test=args.tiny_test,
+        keep_sys_count_head=args.export_sys_count_head,
+    )
     print(
         f"[export-v2] source={meta['source']} d_model={cfg.d_model} "
         f"heads={cfg.n_heads}Q/{cfg.n_kv_heads}KV dec={cfg.n_dec_layers} "
@@ -3067,6 +3156,9 @@ def main() -> None:
         npu_kv_max_len=args.npu_kv_max_len,
         npu_dec_t=args.npu_dec_t,
         ckpt_vocab=meta.get("vocab"),
+        webgpu_chunked_sdpa_q=args.webgpu_chunked_sdpa_q,
+        export_sys_count_head=args.export_sys_count_head,
+        exclude_encoder_conv_from_int8=args.exclude_encoder_conv_from_int8,
     )
 
 
