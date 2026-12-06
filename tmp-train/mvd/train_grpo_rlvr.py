@@ -102,7 +102,7 @@ _LEGACY_FSA_VOCAB = frozenset(
     tok
     for tok in bekern_full.FULL_VOCAB[: bekern_full.LEGACY_VOCAB_SIZE]
     if tok not in _SPECIAL_SKIP and tok not in _SPECIAL_EOS
-)
+) | {"<pickup>"}
 _EXPR_L23_TOKENS = frozenset(
     tok
     for tok, tid in bekern_full.FULL_TOKEN_TO_ID.items()
@@ -1817,16 +1817,25 @@ def _walk_parse_and_meter_per_bar(
     cur_bar_staves: Set[int] = set()
     cur_staff = 0
     cur_bar_music_toks: List[str] = []
+    cur_bar_is_pickup = False
 
     bars: List[Dict[str, Any]] = []
     sys_spans: List[Tuple[int, int, int]] = []
     cur_sys_start = 0
 
-    def _flush_bar(end_idx: int, meter_ok: Optional[bool]) -> None:
-        nonlocal cur_bar_start, cur_bar_staves, cur_bar_music_toks
+    def _flush_bar(
+        end_idx: int,
+        strict_ok: Optional[bool],
+        pickup_ok: Optional[bool] = None,
+        is_pickup: bool = False,
+    ) -> None:
+        nonlocal cur_bar_start, cur_bar_staves, cur_bar_music_toks, cur_bar_is_pickup
         if end_idx <= cur_bar_start:
+            cur_bar_is_pickup = False
             return
-        r_meter = 1.0 if (meter_ok is True) else (0.5 if meter_ok is None else 0.0)
+        eff_ok = pickup_ok if is_pickup else strict_ok
+        r_meter = 1.0 if (eff_ok is True) else (0.5 if eff_ok is None else 0.0)
+        r_meter_strict = 1.0 if (strict_ok is True) else (0.5 if strict_ok is None else 0.0)
         n_st_bar = max(1, len(cur_bar_staves)) if cur_bar_staves else 1
         if expected_staves is not None and int(expected_staves) >= 1:
             diff = abs(n_st_bar - int(expected_staves))
@@ -1842,12 +1851,15 @@ def _walk_parse_and_meter_per_bar(
             "t_end": end_idx,
             "sys_idx": cur_sys,
             "r_meter": r_meter,
+            "r_meter_strict": r_meter_strict,
+            "is_pickup": bool(is_pickup),
             "r_staff": r_staff,
             "notes": note_counter,
         })
         cur_bar_start = end_idx
         cur_bar_staves = set()
         cur_bar_music_toks = []
+        cur_bar_is_pickup = False
 
     for idx, tok in enumerate(raw_tokens):
         if tok in _SCHEMA_TOKENS:
@@ -1871,9 +1883,14 @@ def _walk_parse_and_meter_per_bar(
                 seen_body = True
                 cur_bar_start = idx
 
+        if tok == rlvr_grpo.PICKUP_TOKEN:
+            cur_bar_is_pickup = True
+            continue
+
         if tok == rlvr_grpo.uni_omr.SYS_TOKEN:
-            tail_ok = rlvr_grpo._check_measure_valid(st, tol=tol)
-            _flush_bar(idx + 1, tail_ok)
+            tail_strict = rlvr_grpo._check_measure_valid(st, tol=tol, is_pickup=False)
+            tail_pk = rlvr_grpo._check_measure_valid(st, tol=tol, is_pickup=True) if cur_bar_is_pickup else tail_strict
+            _flush_bar(idx + 1, tail_strict, tail_pk, cur_bar_is_pickup)
             sys_spans.append((cur_sys_start, idx + 1, cur_sys))
             cur_sys += 1
             cur_sys_start = idx + 1
@@ -1895,8 +1912,11 @@ def _walk_parse_and_meter_per_bar(
             cur_bar_music_toks.append(tok)
 
         if tok in rlvr_grpo.grammar.BAR_LIKES:
-            bar_ok = rlvr_grpo._check_measure_valid(st, tol=tol)
-            _flush_bar(idx + 1, bar_ok)
+            bar_strict = rlvr_grpo._check_measure_valid(st, tol=tol, is_pickup=False)
+            bar_pk = rlvr_grpo._check_measure_valid(st, tol=tol, is_pickup=True) if cur_bar_is_pickup else bar_strict
+            if cur_bar_is_pickup and bar_strict is None and st.tsig is not None:
+                bar_strict, bar_pk = False, False
+            _flush_bar(idx + 1, bar_strict, bar_pk, cur_bar_is_pickup)
             cur_staff = 0
 
         try:
@@ -1907,10 +1927,19 @@ def _walk_parse_and_meter_per_bar(
             last_tsig = st.tsig
 
     if n_tok > cur_bar_start and seen_body:
-        tail_ok = rlvr_grpo._check_measure_valid(st, tol=tol)
-        _flush_bar(n_tok, tail_ok)
+        tail_strict = rlvr_grpo._check_measure_valid(st, tol=tol, is_pickup=False)
+        tail_pk = rlvr_grpo._check_measure_valid(st, tol=tol, is_pickup=True) if cur_bar_is_pickup else tail_strict
+        _flush_bar(n_tok, tail_strict, tail_pk, cur_bar_is_pickup)
     if n_tok > cur_sys_start:
         sys_spans.append((cur_sys_start, n_tok, cur_sys))
+
+    # Anti-hacking spam guard: if > 25% of bars have <pickup> (when >= 4 bars), disable exemption!
+    if len(bars) >= 4:
+        n_pk = sum(1 for b in bars if b.get("is_pickup"))
+        if float(n_pk) / float(len(bars)) > rlvr_grpo.MAX_PICKUP_BAR_FRAC:
+            for b in bars:
+                if b.get("is_pickup"):
+                    b["r_meter"] = b["r_meter_strict"]
 
     return {
         "hdr_end": hdr_end,

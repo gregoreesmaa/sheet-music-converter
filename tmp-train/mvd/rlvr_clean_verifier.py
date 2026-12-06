@@ -84,7 +84,7 @@ _LEGACY_FSA_VOCAB = frozenset(
     tok
     for tok in bekern_full.FULL_VOCAB[: bekern_full.LEGACY_VOCAB_SIZE]
     if tok not in _SPECIAL_SKIP and tok not in _SPECIAL_EOS
-)
+) | {"<pickup>"}
 _EXPR_L23_TOKENS = frozenset(
     tok
     for tok, tid in bekern_full.FULL_TOKEN_TO_ID.items()

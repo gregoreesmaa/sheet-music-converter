@@ -170,13 +170,25 @@ def compute_sequence_f1(ref_items: Sequence[Any], hyp_items: Sequence[Any]) -> f
     return 2.0 * float(matches) / float(len(ref_items) + len(hyp_items))
 
 
-def _check_measure_valid(state: grammar.PrefixState, tol: float = METER_TOL) -> Optional[bool]:
+PICKUP_TOKEN = "<pickup>"
+MAX_PICKUP_BAR_FRAC = 0.25
+
+
+def _check_measure_valid(
+    state: grammar.PrefixState,
+    tol: float = METER_TOL,
+    *,
+    is_pickup: bool = False,
+) -> Optional[bool]:
     """Check whether the open measure in ``state`` obeys beat conservation.
 
     Enforces BOTH:
       1. Cross-voice agreement ``|vcurs[v] - vcurs[active[0]]| < tol`` whenever
          multiple voices are active (even on continuation systems with ``tsig is None``).
-      2. Time-signature conservation ``|vcurs[v] - tsig| < tol`` whenever ``tsig`` is set.
+      2. Time-signature conservation:
+         - Normal bar: ``|vcurs[v] - tsig| < tol`` whenever ``tsig`` is set.
+         - ``<pickup>`` bar: ``0 < vcurs[v] <= tsig + tol`` (exempt from underfill
+           penalty while still rejecting 0-duration empty bars and overflows).
 
     Returns ``None`` if the measure is empty or neither constraint applies.
     """
@@ -194,11 +206,16 @@ def _check_measure_valid(state: grammar.PrefixState, tol: float = METER_TOL) -> 
     has_multi_voice = len(active) > 1
     if not has_tsig and not has_multi_voice:
         return None
-    meter_ok = (
-        all(abs(eff_vcurs[v] - state.tsig) < tol for v in active)
-        if has_tsig
-        else True
-    )
+    if has_tsig:
+        if is_pickup:
+            meter_ok = all(
+                (eff_vcurs[v] > grammar._BAR_EPS) and (eff_vcurs[v] <= state.tsig + tol)
+                for v in active
+            )
+        else:
+            meter_ok = all(abs(eff_vcurs[v] - state.tsig) < tol for v in active)
+    else:
+        meter_ok = True
     voice_ok = (
         all(abs(eff_vcurs[v] - eff_vcurs[active[0]]) < tol for v in active[1:])
         if has_multi_voice
@@ -213,6 +230,10 @@ def _walk_parse_and_meter(
 ) -> Tuple[bool, int, int, int]:
     """Walk ``tokens`` with ``PrefixState(strict=False)`` across ``<sys>`` boundaries.
 
+    Supports ``<pickup>`` on bar 0 OR mid-piece anacrusis/split-repeat bars
+    (validates ``0 < bar_dur <= expected_bar_dur``) with a ``<= 25%`` pickup-spam
+    anti-hacking guard.
+
     Returns ``(parse_ok, n_pitched_notes, n_valid_interior_bars, n_interior_bars)``.
     """
     if not tokens:
@@ -222,10 +243,15 @@ def _walk_parse_and_meter(
     last_tsig: Optional[float] = None
     parse_ok = True
     n_notes = 0
-    # Each entry is (is_valid_meter: Optional[bool], closed_by_bar: bool)
-    system_bars: List[List[Optional[bool]]] = [[]]
+    cur_bar_is_pickup = False
+    # Each entry is (strict_valid, pickup_valid, is_pickup)
+    system_bars: List[List[Tuple[Optional[bool], Optional[bool], bool]]] = [[]]
 
     for tok in tokens:
+        if tok == PICKUP_TOKEN:
+            cur_bar_is_pickup = True
+            continue
+
         if tok == uni_omr.SYS_TOKEN:
             # Current system must have >=1 musical event, be under MAX_SYSTEMS, and end cleanly.
             _, eos_ok = st.allowed()
@@ -234,9 +260,11 @@ def _walk_parse_and_meter(
                 parse_ok = False
                 break
             # Record any unclosed trailing measure in this system.
-            tail_valid = _check_measure_valid(st, tol=tol)
-            if tail_valid is not None:
-                system_bars[-1].append(tail_valid)
+            tail_strict = _check_measure_valid(st, tol=tol, is_pickup=False)
+            tail_pickup = _check_measure_valid(st, tol=tol, is_pickup=True) if cur_bar_is_pickup else tail_strict
+            if tail_strict is not None:
+                system_bars[-1].append((tail_strict, tail_pickup, cur_bar_is_pickup))
+            cur_bar_is_pickup = False
             if st.tsig is not None:
                 last_tsig = st.tsig
             st.reset_system()
@@ -246,9 +274,14 @@ def _walk_parse_and_meter(
 
         # Before closing a barline, evaluate bar-duration conservation.
         if tok in grammar.BAR_LIKES:
-            bar_valid = _check_measure_valid(st, tol=tol)
-            if bar_valid is not None:
-                system_bars[-1].append(bar_valid)
+            bar_strict = _check_measure_valid(st, tol=tol, is_pickup=False)
+            bar_pickup = _check_measure_valid(st, tol=tol, is_pickup=True) if cur_bar_is_pickup else bar_strict
+            if bar_strict is not None:
+                system_bars[-1].append((bar_strict, bar_pickup, cur_bar_is_pickup))
+            elif cur_bar_is_pickup and st.tsig is not None:
+                # 0-duration empty <pickup> bar is explicitly invalid!
+                system_bars[-1].append((False, False, True))
+            cur_bar_is_pickup = False
 
         prev_mode = st.mode
         try:
@@ -268,18 +301,31 @@ def _walk_parse_and_meter(
         if not st.recent or not (eos_ok or after_bar):
             parse_ok = False
         else:
-            tail_valid = _check_measure_valid(st, tol=tol)
-            if tail_valid is not None:
-                system_bars[-1].append(tail_valid)
+            tail_strict = _check_measure_valid(st, tol=tol, is_pickup=False)
+            tail_pickup = _check_measure_valid(st, tol=tol, is_pickup=True) if cur_bar_is_pickup else tail_strict
+            if tail_strict is not None:
+                system_bars[-1].append((tail_strict, tail_pickup, cur_bar_is_pickup))
 
     if not parse_ok:
         return False, n_notes, 0, 0
 
-    # Flatten bars across the page and evaluate interior measures (excluding
-    # first pickup measure and final potentially incomplete measure when >= 3 bars).
-    all_bars: List[bool] = [
-        b for sys_b in system_bars for b in sys_b if b is not None
+    all_bar_recs: List[Tuple[bool, bool, bool]] = [
+        (bool(sv), bool(pv), pk)
+        for sys_b in system_bars
+        for (sv, pv, pk) in sys_b
+        if sv is not None
     ]
+    # Anti-hacking spam guard: if rollout spams <pickup> on > 25% of bars (when >= 4 bars),
+    # disable pickup exemption across the entire page!
+    n_pickup_bars = sum(1 for _, _, pk in all_bar_recs if pk)
+    pickup_spam = (len(all_bar_recs) >= 4) and (
+        float(n_pickup_bars) / float(len(all_bar_recs)) > MAX_PICKUP_BAR_FRAC
+    )
+    all_bars: List[bool] = [
+        (sv if (pickup_spam or not pk) else pv)
+        for (sv, pv, pk) in all_bar_recs
+    ]
+
     if len(all_bars) >= 3:
         checked = all_bars[1:-1]
     else:

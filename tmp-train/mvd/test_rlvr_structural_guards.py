@@ -153,3 +153,52 @@ def test_clean_rlvr_reward_integration_and_nc_zero_penalty():
     assert r_nc["within_sys_staff_ok"] == 1.0
     assert r_nc["tie_consistency_ok"] == 1.0
     assert r_nc["chord_no_dup_pitch_ok"] == 1.0
+
+
+def test_pickup_meter_validation_bar0_midpiece_overflow_and_spam_guard():
+    import rlvr_grpo as rg
+    import train_grpo_rlvr as tgr
+
+    # 1. Valid bar[0] <pickup> + valid mid-piece repeat <pickup> (2/8 = 25.0% <= 25%) -> r_meter = 1.0!
+    hdr = "<schema:full> <part> <staff-def> clef-G-2 key-0 time-4-4"
+    mid_pickup = (
+        f"{hdr} "
+        "<pickup> eighth E 5 bar "
+        "whole C 4 bar whole D 4 bar whole E 4 bar "
+        "<pickup> eighth B 4 bar-repeat-right "
+        "whole F 4 bar whole G 4 bar whole A 4 bar-light-heavy"
+    )
+    ok_clean, r_meter_clean = rcv._compute_r_meter(rcv._strip_layer3_and_schema(mid_pickup.split()))
+    assert ok_clean and r_meter_clean == 1.0, f"Mid-piece <pickup> falsely penalized: ok={ok_clean}, r_meter={r_meter_clean}"
+
+    # Verify DensePRM per-bar walker also gives r_meter=1.0 on bar[0] and mid-piece <pickup>
+    pb = tgr._walk_parse_and_meter_per_bar(mid_pickup.split())
+    assert pb["bars"][0]["is_pickup"] is True and pb["bars"][0]["r_meter"] == 1.0
+    assert pb["bars"][4]["is_pickup"] is True and pb["bars"][4]["r_meter"] == 1.0
+
+    # 2. <pickup> bar with OVERFLOW (5 beats in 4/4) MUST still be rejected!
+    overflow_pickup = (
+        f"{hdr} "
+        "whole C 4 bar whole D 4 bar "
+        "<pickup> whole E 4 quarter F 4 bar "
+        "whole G 4 bar whole A 4 bar-light-heavy"
+    )
+    ok_ov, r_meter_ov = rcv._compute_r_meter(rcv._strip_layer3_and_schema(overflow_pickup.split()))
+    assert ok_ov and r_meter_ov < 1.0, f"Overflow <pickup> should fail meter: r_meter={r_meter_ov}"
+    pb_ov = tgr._walk_parse_and_meter_per_bar(overflow_pickup.split())
+    assert pb_ov["bars"][2]["r_meter"] == 0.0
+
+    # 3. Anti-hacking spam guard: > 25% of bars tagged <pickup> (3/5 = 60%) disables exemption!
+    spam_pickup = (
+        f"{hdr} "
+        "<pickup> quarter C 4 bar "
+        "<pickup> quarter D 4 bar "
+        "<pickup> quarter E 4 bar "
+        "whole F 4 bar "
+        "whole G 4 bar-light-heavy"
+    )
+    ok_sp, r_meter_sp = rcv._compute_r_meter(rcv._strip_layer3_and_schema(spam_pickup.split()))
+    assert ok_sp and r_meter_sp < 0.5, f"Pickup spam should NOT be exempted: r_meter={r_meter_sp}"
+    pb_sp = tgr._walk_parse_and_meter_per_bar(spam_pickup.split())
+    assert pb_sp["bars"][1]["r_meter"] == 0.0 and pb_sp["bars"][2]["r_meter"] == 0.0
+
