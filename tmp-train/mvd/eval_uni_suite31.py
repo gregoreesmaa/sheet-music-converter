@@ -49,6 +49,7 @@ import data  # noqa: E402
 import eval_sys_gate as esg  # noqa: E402
 import grammar  # noqa: E402
 import preprocess_archival  # noqa: E402
+import bar_kv_rewind  # noqa: E402
 import preprocess_dewarp  # noqa: E402
 import struct_mbr  # noqa: E402
 import twopass_system_crop  # noqa: E402
@@ -1062,6 +1063,8 @@ def apply_raw_decode_overrides(args: Any, model: Optional[Any] = None) -> bool:
         args.dewarp_2d_3band = False
     if hasattr(args, "router_percentile_border_thr"):
         args.router_percentile_border_thr = False
+    if hasattr(args, "bar_kv_rewind"):
+        args.bar_kv_rewind = False
     if hasattr(args, "struct_mbr"):
         args.struct_mbr = False
     if hasattr(args, "measure_beam_size"):
@@ -3427,7 +3430,42 @@ def _decode_single_view(
             else _nullcontext()
         )
         with ctx:
-            if beam_size > 1:
+            if bool(getattr(args, "bar_kv_rewind", False)):
+                vkl_thr_arg = getattr(args, "rewind_visual_kl_thr", None)
+                vkl_flag = bool(getattr(args, "bar_kv_rewind_visual_kl", False))
+                if vkl_thr_arg is not None:
+                    vkl_enabled = float(vkl_thr_arg) > 0.0
+                    vkl_thr = float(vkl_thr_arg)
+                else:
+                    vkl_enabled = vkl_flag
+                    vkl_thr = 0.35
+                rw_cfg = bar_kv_rewind.BarRewindConfig(
+                    enabled=True,
+                    beam_k=int(getattr(args, "bar_kv_rewind_beam", 4) or 4),
+                    max_rewinds_per_page=int(getattr(args, "bar_kv_rewind_max_per_page", 3) or 3),
+                    max_bar_toks=int(getattr(args, "bar_kv_rewind_max_bar_toks", 64) or 64),
+                    visual_kl_enabled=vkl_enabled,
+                    visual_kl_thr=vkl_thr,
+                )
+                seq, _rw_st = bar_kv_rewind.generate_with_bar_kv_rewind(
+                    model,
+                    img_t,
+                    max_len=args.max_len,
+                    cfg=rw_cfg,
+                    use_grammar=args.use_grammar,
+                    strict_grammar=args.strict_grammar,
+                    decode_guard_cfg=decode_guard_cfg,
+                    disable_cycle_guard=bool(getattr(args, "disable_text_cycle_guard", False)),
+                    mem_blank=mem_blank,
+                )
+                if isinstance(_rw_st, dict):
+                    router_info_out = _rw_st.get("router_info")
+                    if aux_out is not None:
+                        if _rw_st.get("text_spans") is not None:
+                            aux_out["text_spans"] = _rw_st["text_spans"]
+                        if _rw_st.get("rewind_telemetry") is not None:
+                            aux_out["rewind_telemetry"] = _rw_st["rewind_telemetry"]
+            elif beam_size > 1:
                 seq, router_info_out = generate_beam(
                     model,
                     img_t,
@@ -4054,6 +4092,8 @@ def evaluate_suite31(args: argparse.Namespace) -> Dict[str, Any]:
                 prow[pfx + "n_sys"] = n_sys
                 if decode_aux_out.get("sys_count_pred") is not None:
                     prow[pfx + "sys_count_pred"] = round(float(decode_aux_out["sys_count_pred"]), 4)
+                if decode_aux_out.get("rewind_telemetry") is not None:
+                    prow[pfx + "rewind_telemetry"] = decode_aux_out["rewind_telemetry"]
                 prow[pfx + "n_pred_toks"] = len(hyp_page_toks)
                 prow[pfx + "elapsed_secs"] = round(elapsed, 4)
                 prow[pfx + "tok_per_sec"] = round(tok_per_sec, 2)
@@ -4123,6 +4163,11 @@ def evaluate_suite31(args: argparse.Namespace) -> Dict[str, Any]:
             "auto_bg_flat": use_auto_bg_flat,
             "dewarp_2d_3band": use_dewarp_2d_3band,
             "router_percentile_border_thr": use_router_pbt,
+            "bar_kv_rewind": bool(getattr(args, "bar_kv_rewind", False)),
+            "bar_kv_rewind_beam": int(getattr(args, "bar_kv_rewind_beam", 4) or 4),
+            "bar_kv_rewind_max_per_page": int(getattr(args, "bar_kv_rewind_max_per_page", 3) or 3),
+            "bar_kv_rewind_visual_kl": bool(getattr(args, "bar_kv_rewind_visual_kl", False)),
+            "rewind_visual_kl_thr": getattr(args, "rewind_visual_kl_thr", None),
             "unitsize_norm": use_unitsize_norm,
             "archival_autocrop": use_archival_autocrop,
             "sepia_contrast_boost": use_sepia_contrast_boost,
@@ -4323,6 +4368,51 @@ def build_arg_parser() -> argparse.ArgumentParser:
         action="store_true",
         default=False,
         help="Opt-in EXP-V3-10 Phase A percentile-relative InkTokenRouter border threshold (0.35 * p75_interior)",
+    )
+    ap.add_argument(
+        "--bar-kv-rewind",
+        dest="bar_kv_rewind",
+        action="store_true",
+        default=False,
+        help="Opt-in EXP-V3-06 bar-level verifier-triggered past_kvs rewind + local beam (default: False)",
+    )
+    ap.add_argument(
+        "--bar-kv-rewind-max-per-page",
+        "--rewind-max-per-page",
+        dest="bar_kv_rewind_max_per_page",
+        type=int,
+        default=3,
+        help="Max bar-level KV rewinds allowed per page (EXP-V3-06 default: 3)",
+    )
+    ap.add_argument(
+        "--bar-kv-rewind-beam",
+        "--rewind-beam-k",
+        dest="bar_kv_rewind_beam",
+        type=int,
+        default=4,
+        help="Local bar beam width for EXP-V3-06 KV rewind (default: 4)",
+    )
+    ap.add_argument(
+        "--bar-kv-rewind-max-bar-toks",
+        "--rewind-max-bar-toks",
+        dest="bar_kv_rewind_max_bar_toks",
+        type=int,
+        default=64,
+        help="Max tokens per rewound bar beam (EXP-V3-06 default: 64)",
+    )
+    ap.add_argument(
+        "--bar-kv-rewind-visual-kl",
+        dest="bar_kv_rewind_visual_kl",
+        action="store_true",
+        default=False,
+        help="Opt-in EXP-V3-06 Trigger B per-measure Visual-KL silent-hallucination rewind (default: False)",
+    )
+    ap.add_argument(
+        "--rewind-visual-kl-thr",
+        dest="rewind_visual_kl_thr",
+        type=float,
+        default=None,
+        help="Explicit Visual-KL threshold in nats for EXP-V3-06 (0.0 disables Trigger B; >0 enables Trigger B)",
     )
     ap.add_argument(
         "--unitsize-norm",

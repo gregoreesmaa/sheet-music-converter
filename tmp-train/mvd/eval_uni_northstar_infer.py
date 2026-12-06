@@ -405,6 +405,51 @@ def build_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
         help="Opt-in EXP-V3-10 Phase A percentile-relative InkTokenRouter border threshold (0.35 * p75_interior).",
     )
     ap.add_argument(
+        "--bar-kv-rewind",
+        dest="bar_kv_rewind",
+        action="store_true",
+        default=False,
+        help="Opt-in EXP-V3-06 bar-level verifier-triggered past_kvs rewind + local beam (default: False).",
+    )
+    ap.add_argument(
+        "--bar-kv-rewind-max-per-page",
+        "--rewind-max-per-page",
+        dest="bar_kv_rewind_max_per_page",
+        type=int,
+        default=3,
+        help="Max bar-level KV rewinds allowed per page (EXP-V3-06 default: 3).",
+    )
+    ap.add_argument(
+        "--bar-kv-rewind-beam",
+        "--rewind-beam-k",
+        dest="bar_kv_rewind_beam",
+        type=int,
+        default=4,
+        help="Local bar beam width for EXP-V3-06 KV rewind (default: 4).",
+    )
+    ap.add_argument(
+        "--bar-kv-rewind-max-bar-toks",
+        "--rewind-max-bar-toks",
+        dest="bar_kv_rewind_max_bar_toks",
+        type=int,
+        default=64,
+        help="Max tokens per rewound bar beam (EXP-V3-06 default: 64).",
+    )
+    ap.add_argument(
+        "--bar-kv-rewind-visual-kl",
+        dest="bar_kv_rewind_visual_kl",
+        action="store_true",
+        default=False,
+        help="Opt-in EXP-V3-06 Trigger B per-measure Visual-KL silent-hallucination rewind (default: False).",
+    )
+    ap.add_argument(
+        "--rewind-visual-kl-thr",
+        dest="rewind_visual_kl_thr",
+        type=float,
+        default=None,
+        help="Explicit Visual-KL threshold in nats for EXP-V3-06 (0.0 disables Trigger B; >0 enables Trigger B).",
+    )
+    ap.add_argument(
         "--raw-decode",
         action="store_true",
         default=False,
@@ -484,6 +529,7 @@ def _decode_view_candidate(
         "mean_logprob": mean_lp,
         "mtp_acc": mtp_acc,
         "sys_count_pred": aux_out.get("sys_count_pred"),
+        "rewind_telemetry": aux_out.get("rewind_telemetry"),
         "emitted_sys": struct_mbr.count_emitted_systems(toks_clean),
         "rest_bar_excess": int(pf.get("rest_bar_excess", 0) or 0),
         "rest_bar_excess_unreferenced": True,
@@ -557,6 +603,12 @@ def main() -> int:
         max_staves_per_measure=args.max_staves_per_measure,
         max_in_sys_measure_repeat=int(args.max_in_sys_measure_repeat),
         raw_decode=bool(getattr(args, "raw_decode", False)),
+        bar_kv_rewind=bool(getattr(args, "bar_kv_rewind", False)),
+        bar_kv_rewind_max_per_page=int(getattr(args, "bar_kv_rewind_max_per_page", 3) or 3),
+        bar_kv_rewind_beam=int(getattr(args, "bar_kv_rewind_beam", 4) or 4),
+        bar_kv_rewind_max_bar_toks=int(getattr(args, "bar_kv_rewind_max_bar_toks", 64) or 64),
+        bar_kv_rewind_visual_kl=bool(getattr(args, "bar_kv_rewind_visual_kl", False)),
+        rewind_visual_kl_thr=getattr(args, "rewind_visual_kl_thr", None),
     )
     _, _, eos_id, _, _, _ = E._vocab_spec(int(cfg.vocab_size))
     manifest = json.loads(Path(args.manifest).read_text(encoding="utf-8"))
@@ -629,6 +681,8 @@ def main() -> int:
             pf = dict(pass1_cand["pf"])
             if pre_meta:
                 pf["pre_meta"] = pre_meta
+            if pass1_cand.get("rewind_telemetry") is not None:
+                pf["rewind_telemetry"] = pass1_cand["rewind_telemetry"]
             if pass1_cand.get("sys_count_pred") is not None:
                 pf["sys_count_pred"] = round(float(pass1_cand["sys_count_pred"]), 4)
             pf["flat_legacy_header"] = bool(

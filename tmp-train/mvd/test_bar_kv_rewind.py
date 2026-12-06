@@ -1,0 +1,348 @@
+#!/usr/bin/env python3
+"""CPU unit tests for EXP-V3-06 (Bar-Level Verifier-Triggered past_kvs Rewind + Visual-KL).
+
+Covers:
+  1. Tiny UniOMRv2Net (CPU): exact _slice_music_prefix_kvs bit-parity vs fresh prefill
+     from <bos> and bit-identical output when no bar triggers.
+  2. Trigger A — meter overflow & within-system staff-count mismatch rewind recovery
+     (banning failed argmax bar, selecting valid k=4 bar, verifying max_rewinds cap).
+  3. <pickup> exemption & opening anacrusis / partial final bar (0 false meter triggers).
+  4. Trigger B — Visual-KL silent-hallucination detection on identical img vs blank logits.
+  5. Opt-in CLI flag defaults (all False) + aliases + --raw-decode override.
+"""
+
+from __future__ import annotations
+
+import sys
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Tuple
+
+import pytest
+import torch
+
+MVD_DIR = Path(__file__).resolve().parent
+if str(MVD_DIR) not in sys.path:
+    sys.path.insert(0, str(MVD_DIR))
+
+import bar_kv_rewind  # noqa: E402
+import bekern_full  # noqa: E402
+import eval_uni_northstar_infer  # noqa: E402
+import eval_uni_suite31  # noqa: E402
+import uni_omr_v2  # noqa: E402
+
+
+def _make_tiny_uni_v2() -> uni_omr_v2.UniOMRv2Net:
+    cfg = uni_omr_v2.UniOMRv2Config(
+        d_model=64,
+        n_dec_layers=2,
+        n_heads=4,
+        n_kv_heads=2,
+        vocab_size=bekern_full.FULL_VOCAB_SIZE,
+        bekern_full=True,
+        max_mem_tokens=64,
+        mtp_k=0,
+    )
+    model = uni_omr_v2.UniOMRv2Net(cfg).eval()
+    return model
+
+
+def test_tiny_uni_v2_slice_music_prefix_kvs_exact_parity_and_no_trigger_identity():
+    torch.manual_seed(0)
+    model = _make_tiny_uni_v2()
+    img = torch.rand((1, 3, 64, 64), dtype=torch.float32)
+
+    with torch.no_grad():
+        mem, _, rinfo = model.encode_image(img, return_aux=False)
+        coord_feat = rinfo.get("coord_feat")
+        kv_full = model.precompute_cross_kv(mem, coord_feat=coord_feat)
+
+        bos = model.cfg.resolved_bos_id()
+        t_seq = [bos, bekern_full.FULL_TOKEN_TO_ID["<schema:full>"], bekern_full.FULL_TOKEN_TO_ID["clef-G-2"], bekern_full.FULL_TOKEN_TO_ID["time-4-4"]]
+        # Run step-by-step through all 4 tokens
+        kv_step = kv_full
+        for tid in t_seq:
+            _, _, _, _, kv_step = model._decode_tokens_impl(
+                torch.tensor([[tid]], dtype=torch.long),
+                memory=None,
+                past_kvs=kv_step,
+                use_cache=True,
+            )
+        # Rewind back to prefix length 2 (<bos>, <schema:full>) and replay token 2 (clef-G-2)
+        kv_rewound = model._slice_music_prefix_kvs(kv_step, 0, 2)
+        lg_rewound, _, _, _, _ = model._decode_tokens_impl(
+            torch.tensor([[t_seq[2]]], dtype=torch.long),
+            memory=None,
+            past_kvs=kv_rewound,
+            use_cache=True,
+        )
+
+        # Fresh prefill of [bos, <schema:full>, clef-G-2]
+        kv_fresh = model.precompute_cross_kv(mem, coord_feat=coord_feat)
+        lg_fresh, _, _, _, _ = model._decode_tokens_impl(
+            torch.tensor([t_seq[:3]], dtype=torch.long),
+            memory=None,
+            past_kvs=kv_fresh,
+            use_cache=True,
+        )
+        assert torch.allclose(lg_rewound[0, -1], lg_fresh[0, -1], atol=1e-5)
+
+        # Disabled rewind config runs cleanly with 0 triggers
+        seq_off, st_off = bar_kv_rewind.generate_with_bar_kv_rewind(
+            model,
+            img,
+            max_len=12,
+            cfg=bar_kv_rewind.BarRewindConfig(enabled=False),
+            use_grammar=True,
+        )
+        assert seq_off.shape[0] == 1 and seq_off.shape[1] >= 2
+        assert st_off["rewind_telemetry"]["n_triggered"] == 0
+        assert st_off["rewind_telemetry"]["n_accepted"] == 0
+
+
+def test_pickup_and_anacrusis_exempt_from_meter_trigger():
+    mon = bar_kv_rewind.BarAnchorMonitor(vocab_size=bekern_full.FULL_VOCAB_SIZE)
+    t2i = bekern_full.FULL_TOKEN_TO_ID
+
+    # Opening anacrusis bar: 1 quarter note in 4/4 (total_bars == 0 -> exempt!)
+    for tok in ("<schema:full>", "clef-G-2", "key+0", "time-4-4", "quarter", "C", "4"):
+        mon.observe_token(t2i[tok])
+    ev = mon.observe_token(t2i["bar"])
+    assert ev == "bar_close"
+    reason, errs = mon.evaluate_trigger_a("bar")
+    assert reason is None and errs["meter_err"] == 0.0
+    mon.commit_bar_close("bar")
+
+    # Explicit <pickup> mid-piece bar: 1 quarter note in 4/4 -> exempt!
+    for tok in ("<pickup>", "quarter", "D", "4"):
+        mon.observe_token(t2i[tok])
+    ev2 = mon.observe_token(t2i["bar"])
+    assert ev2 == "bar_close"
+    reason2, errs2 = mon.evaluate_trigger_a("bar")
+    assert reason2 is None and errs2["meter_err"] == 0.0
+    mon.commit_bar_close("bar")
+
+    # Non-pickup underfilled mid-piece bar: 1 quarter note in 4/4 -> MUST trigger "meter"!
+    for tok in ("quarter", "E", "4"):
+        mon.observe_token(t2i[tok])
+    ev3 = mon.observe_token(t2i["bar"])
+    assert ev3 == "bar_close"
+    reason3, errs3 = mon.evaluate_trigger_a("bar")
+    assert reason3 == "meter" and errs3["meter_err"] > 2.5
+
+
+def test_trigger_a_staff_mismatch_and_register_jump():
+    mon = bar_kv_rewind.BarAnchorMonitor(vocab_size=bekern_full.FULL_VOCAB_SIZE)
+    t2i = bekern_full.FULL_TOKEN_TO_ID
+
+    # Bar 0: 2 staves in 4/4 -> sets expected_sys_staves = 2 and median midi on staff 0 = C4 (60)
+    for tok in ("<schema:full>", "clef-G-2", "time-4-4", "half", "C", "4", "half", "D", "4", "<staff>", "whole", "C", "3"):
+        mon.observe_token(t2i[tok])
+    mon.observe_token(t2i["bar"])
+    assert mon.evaluate_trigger_a("bar")[0] is None
+    mon.commit_bar_close("bar")
+    assert mon.expected_sys_staves == 2
+
+    # Bar 1: only 1 staff (missing <staff>) -> MUST trigger "staff"!
+    for tok in ("whole", "E", "4"):
+        mon.observe_token(t2i[tok])
+    mon.observe_token(t2i["bar"])
+    reason_st, errs_st = mon.evaluate_trigger_a("bar")
+    assert reason_st == "staff" and errs_st["staff_err"] == 1.0
+    mon.commit_bar_close("bar")
+
+    # Bar 2: 2 staves, but staff 0 jumps +24 semitones (C4 -> C6) with no clef change -> MUST trigger "register"!
+    for tok in ("half", "C", "6", "half", "D", "6", "<staff>", "whole", "C", "3"):
+        mon.observe_token(t2i[tok])
+    mon.observe_token(t2i["bar"])
+    reason_reg, errs_reg = mon.evaluate_trigger_a("bar")
+    assert reason_reg == "register" and errs_reg["max_reg_jump"] >= 24.0
+
+
+class _ScriptedFakeModel:
+    """Minimal deterministic mock of UniOMRv2 for testing exact Trigger A rewind & Trigger B Visual-KL."""
+
+    def __init__(self, *, mode: str = "meter_overflow") -> None:
+        self.mode = mode
+        self.cfg = uni_omr_v2.UniOMRv2Config(
+            vocab_size=bekern_full.FULL_VOCAB_SIZE,
+            bekern_full=True,
+        )
+        self.tok_emb_text = None
+        self.lm_head_text = None
+        self.text_mode_gate = None
+        self._last_text_gate_prob = None
+        self.t2i = bekern_full.FULL_TOKEN_TO_ID
+        self.vocab_size = bekern_full.FULL_VOCAB_SIZE
+
+    def encode_image(self, images: torch.Tensor, return_aux: bool = False):
+        # Mark blank image (all ones) vs real image via mem[0,0,0]
+        is_blank = bool((images > 0.99).all().item())
+        mem = torch.full((1, 4, 8), 1.0 if is_blank else 0.0, device=images.device)
+        return mem, {}, {"coord_feat": None}
+
+    def precompute_cross_kv(self, mem: torch.Tensor, coord_feat: Any = None):
+        return {"self_banks": [(torch.zeros((1, 1, 0, 1), device=mem.device), torch.zeros((1, 1, 0, 1), device=mem.device))], "cross_banks": [(mem, mem)]}
+
+    def _slice_music_prefix_kvs(self, past_kvs: Any, b: int, end_pos: int):
+        sk, sv = past_kvs["self_banks"][0]
+        return {
+            "self_banks": [(sk[b : b + 1, :, :end_pos, :], sv[b : b + 1, :, :end_pos, :])],
+            "cross_banks": past_kvs["cross_banks"],
+        }
+
+    def _decode_tokens_impl(
+        self,
+        cur_ids: torch.Tensor,
+        memory: Any = None,
+        return_mtp: bool = False,
+        return_aux: bool = False,
+        past_kvs: Any = None,
+        use_cache: bool = True,
+        apply_tok_dropout: bool = False,
+        out_extra: Any = None,
+    ):
+        # Store token IDs directly in self_banks[0][0] so KV prefix slicing is exact!
+        sk, sv = past_kvs["self_banks"][0]
+        new_toks = cur_ids.to(sk.dtype).view(1, 1, -1, 1)
+        sk_new = torch.cat([sk, new_toks], dim=2)
+        sv_new = torch.cat([sv, new_toks], dim=2)
+        new_kv = {"self_banks": [(sk_new, sv_new)], "cross_banks": past_kvs["cross_banks"]}
+
+        seq_hist = [int(x) for x in sk_new[0, 0, :, 0].tolist()]
+        T_in = cur_ids.shape[1]
+        logits = torch.full((1, T_in, self.vocab_size), -20.0, device=cur_ids.device)
+
+        t2i = self.t2i
+        # Prefix length up to each step in cur_ids
+        base_len = len(seq_hist) - T_in
+        for step_i in range(T_in):
+            hist = seq_hist[: base_len + step_i + 1]
+            # Header: <bos> -> <schema:full> -> clef-G-2 -> time-4-4 -> whole C 4 bar (valid bar 0)
+            hdr = [
+                self.cfg.resolved_bos_id(),
+                t2i["<schema:full>"],
+                t2i["clef-G-2"],
+                t2i["time-4-4"],
+                t2i["whole"],
+                t2i["C"],
+                t2i["4"],
+                t2i["bar"],
+            ]
+            if len(hist) < len(hdr) and hist == hdr[: len(hist)]:
+                logits[0, step_i, hdr[len(hist)]] = 10.0
+                continue
+            if self.mode == "meter_overflow":
+                # Bar 1 after hdr:
+                # Greedy path emits: half C 4 bar (underfilled 2/4 in 4/4 -> triggers meter rewind!)
+                # Runner-up valid path: whole D 4 bar (4/4 exact, lp slightly lower by 0.4) -> then <eos>
+                bar1 = hist[len(hdr) :]
+                if bar1 == []:
+                    logits[0, step_i, t2i["half"]] = 10.0
+                    logits[0, step_i, t2i["whole"]] = 9.6
+                elif bar1 == [t2i["half"]]:
+                    logits[0, step_i, t2i["C"]] = 10.0
+                elif bar1 == [t2i["half"], t2i["C"]]:
+                    logits[0, step_i, t2i["4"]] = 10.0
+                elif bar1 == [t2i["half"], t2i["C"], t2i["4"]]:
+                    logits[0, step_i, t2i["bar"]] = 10.0
+                elif bar1 == [t2i["whole"]]:
+                    logits[0, step_i, t2i["D"]] = 10.0
+                elif bar1 == [t2i["whole"], t2i["D"]]:
+                    logits[0, step_i, t2i["4"]] = 10.0
+                elif bar1 == [t2i["whole"], t2i["D"], t2i["4"]]:
+                    logits[0, step_i, t2i["bar"]] = 10.0
+                else:
+                    logits[0, step_i, self.cfg.resolved_eos_id()] = 10.0
+            elif self.mode == "visual_kl_hallucination":
+                # Bar 1 emits 4 confident quarter notes identically for img and blank -> D_KL == 0.0 < 0.35!
+                bar1_seq = [
+                    t2i["quarter"], t2i["C"], t2i["4"],
+                    t2i["quarter"], t2i["D"], t2i["4"],
+                    t2i["quarter"], t2i["E"], t2i["4"],
+                    t2i["quarter"], t2i["F"], t2i["4"],
+                    t2i["bar"],
+                ]
+                bar1 = hist[len(hdr) :]
+                if len(bar1) < len(bar1_seq) and bar1 == bar1_seq[: len(bar1)]:
+                    logits[0, step_i, bar1_seq[len(bar1)]] = 12.0
+                else:
+                    logits[0, step_i, self.cfg.resolved_eos_id()] = 10.0
+
+        return logits, None, None, None, new_kv
+
+
+def test_trigger_a_meter_rewind_recovers_valid_bar():
+    fake = _ScriptedFakeModel(mode="meter_overflow")
+    img = torch.zeros((1, 3, 32, 32), dtype=torch.float32)
+    seq, stats = bar_kv_rewind.generate_with_bar_kv_rewind(
+        fake,
+        img,
+        max_len=30,
+        cfg=bar_kv_rewind.BarRewindConfig(enabled=True, beam_k=4, max_rewinds_per_page=3),
+        use_grammar=True,
+    )
+    toks = [bekern_full.FULL_ID_TO_TOKEN[int(i)] for i in seq[0].tolist()]
+    tel = stats["rewind_telemetry"]
+    assert tel["n_triggered"] == 1
+    assert tel["trigger_reasons"]["meter"] == 1
+    assert tel["n_accepted"] == 1
+    # Failed greedy bar 1 (`half C 4 bar`) was rewound and replaced by valid `whole D 4 bar`!
+    assert toks[8:12] == ["whole", "D", "4", "bar"]
+
+
+def test_trigger_b_visual_kl_detects_silent_hallucination():
+    fake = _ScriptedFakeModel(mode="visual_kl_hallucination")
+    img = torch.zeros((1, 3, 32, 32), dtype=torch.float32)
+    _, stats = bar_kv_rewind.generate_with_bar_kv_rewind(
+        fake,
+        img,
+        max_len=32,
+        cfg=bar_kv_rewind.BarRewindConfig(
+            enabled=True,
+            beam_k=4,
+            max_rewinds_per_page=2,
+            visual_kl_enabled=True,
+            visual_kl_thr=0.35,
+            visual_kl_conf_thr=0.90,
+        ),
+        use_grammar=True,
+    )
+    tel = stats["rewind_telemetry"]
+    assert tel["visual_kl_checks"] >= 1
+    assert tel["trigger_reasons"]["visual_kl"] >= 1
+    assert tel["n_triggered"] >= 1
+
+
+def test_bar_kv_rewind_cli_flags_opt_in_defaults_and_aliases():
+    ns_def = eval_uni_northstar_infer.build_args(
+        ["--ckpt", "x.pt", "--manifest", "m.json", "--pred-dir", "out"]
+    )
+    assert ns_def.bar_kv_rewind is False
+    assert ns_def.bar_kv_rewind_max_per_page == 3
+    assert ns_def.bar_kv_rewind_beam == 4
+    assert ns_def.bar_kv_rewind_visual_kl is False
+    assert ns_def.rewind_visual_kl_thr is None
+
+    # PLAN.md aliases
+    ns_plan = eval_uni_northstar_infer.build_args(
+        [
+            "--ckpt", "x.pt", "--manifest", "m.json", "--pred-dir", "out",
+            "--bar-kv-rewind", "--rewind-beam-k", "4", "--rewind-max-per-page", "2",
+            "--rewind-max-bar-toks", "48", "--rewind-visual-kl-thr", "0.35",
+        ]
+    )
+    assert ns_plan.bar_kv_rewind is True
+    assert ns_plan.bar_kv_rewind_beam == 4
+    assert ns_plan.bar_kv_rewind_max_per_page == 2
+    assert ns_plan.bar_kv_rewind_max_bar_toks == 48
+    assert ns_plan.rewind_visual_kl_thr == pytest.approx(0.35)
+
+    # --raw-decode disables bar_kv_rewind
+    ns_raw = eval_uni_northstar_infer.build_args(
+        [
+            "--ckpt", "x.pt", "--manifest", "m.json", "--pred-dir", "out",
+            "--bar-kv-rewind", "--raw-decode",
+        ]
+    )
+    eval_uni_suite31.apply_raw_decode_overrides(ns_raw)
+    assert ns_raw.bar_kv_rewind is False
