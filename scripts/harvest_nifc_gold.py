@@ -174,8 +174,14 @@ def classify_source(relpath: str, headers: dict) -> str:
     return "unclassified"
 
 
-def scan_fullscore_candidates(blocked: set[str], max_staves: int = 8) -> list[dict]:
-    """Scan NIFC repo for strict CC-BY-4.0, 19c/20c (death<=1950), !!LO:PB full-score manuscripts."""
+def scan_fullscore_candidates(blocked: set[str], max_staves: int = 8, mode: str = "mss") -> list[dict]:
+    """Scan NIFC repo for strict CC-BY-4.0, !!LO:PB full-score manuscripts or historical prints.
+
+    mode:
+      - 'mss' (default): 19c/20c (1800 < death <= 1950) manuscripts (excl. PL-KOZMZK)
+      - 'anon_19c': anonymous/no-CDY manuscripts with explicit !!!cenid: 18xx (tagged era='19c', excl. PL-KOZMZK)
+      - 'engraved': historical metal-plate prints (print / likely_print_pdt) with death <= 1950 (20c -> 19c -> <=18c)
+    """
     cands = []
     for p in glob.glob(str(NIFC_REPO / "**" / "*.krn"), recursive=True):
         rel = os.path.relpath(p, str(NIFC_REPO))
@@ -208,28 +214,58 @@ def scan_fullscore_candidates(blocked: set[str], max_staves: int = 8) -> list[di
         yem = headers.get("YEM", "")
         if "CC-BY-4.0" not in yem and "creativecommons.org/licenses/by/4.0" not in yem:
             continue
-        if classify_source(rel, headers) != "manuscript":
-            continue
+        src_kind = classify_source(rel, headers)
         dy = parse_death_year(headers.get("CDT", ""))
-        if dy is None or dy <= 1800 or dy > 1950:
-            continue
-        era = "20c_21c" if dy > 1900 else "19c"
-        era_fine = "early_20c_1900_1959" if dy > 1900 else "19c"
+        com = headers.get("COM", "").strip()
+        cenid = headers.get("cenid", "").strip().lower()
+
+        if mode == "mss":
+            if src_kind != "manuscript":
+                continue
+            if dy is None or dy <= 1800 or dy > 1950:
+                continue
+            era = "20c_21c" if dy > 1900 else "19c"
+            era_fine = "early_20c_1900_1959" if dy > 1900 else "19c"
+            era_short = "20c" if dy > 1900 else "19c"
+            if headers.get("SMS-siglum", "").upper() == "PL-KOZMZK":
+                continue
+        elif mode == "anon_19c":
+            if src_kind in ("print", "likely_print_pdt"):
+                continue
+            is_anon = (not com) or ("anon" in com.lower()) or ("unknown" in com.lower()) or (dy is None)
+            if not is_anon or not cenid.startswith("18xx"):
+                continue
+            era = "19c"
+            era_fine = "19c"
+            era_short = "19c"
+            if headers.get("SMS-siglum", "").upper() == "PL-KOZMZK":
+                continue
+        elif mode == "engraved":
+            if src_kind not in ("print", "likely_print_pdt"):
+                continue
+            if dy is None or dy > 1950:
+                continue
+            if dy > 1900:
+                era, era_fine, era_short = "20c_21c", "early_20c_1900_1959", "20c"
+            elif dy > 1800:
+                era, era_fine, era_short = "19c", "19c", "19c"
+            else:
+                era, era_fine, era_short = "<=18c", "<=18c", "18c"
+        else:
+            raise ValueError(f"Unknown mode: {mode}")
+
         if g_pb == 0 or l_pb > 0 or g_lb == 0:
             continue
-        if headers.get("SMS-siglum", "").upper() == "PL-KOZMZK":
-            continue  # Contains 19c engraved prints with ms-like shelfmarks
         u_iiif = extract_url(headers.get("IIIF", ""))
         u_pdf = extract_url(headers.get("URL-pdf-islandora", ""))
         u_scan = extract_url(headers.get("URL-scan", ""))
-        if "gallica" in (u_iiif + u_pdf + u_scan).lower():
+        if "gallica" in (u_iiif + u_pdf + u_scan).lower() or "bnf.fr" in (u_iiif + u_pdf + u_scan).lower():
             continue
         if not u_pdf:
             continue
         nst = max_staff if max_staff > 0 else kern_spines
         if nst < 1 or nst > max_staves:
             continue
-        com = headers.get("COM", "").strip()
         otl = headers.get("OTL", "").strip()
         if is_eval_leaked(com, otl, blocked):
             continue
@@ -245,12 +281,12 @@ def scan_fullscore_candidates(blocked: set[str], max_staves: int = 8) -> list[di
             "krn_path": p,
             "era": era,
             "era_fine": era_fine,
-            "era_short": "20c" if dy > 1900 else "19c",
+            "era_short": era_short,
             "death_year": dy,
             "n_staves": nst,
             "g_pb": g_pb,
             "g_lb": g_lb,
-            "com": com,
+            "com": com or "Anonymous",
             "otl": otl,
             "agn": headers.get("AGN", ""),
             "ain": headers.get("AIN", ""),
@@ -444,7 +480,7 @@ def maybe_split_two_up(paper_bgr: np.ndarray) -> list[tuple[str, np.ndarray]]:
 def detect_populated_staves(page_bgr: np.ndarray) -> dict:
     """Detect physical 5-line staves and count how many are populated with musical notation."""
     h, w = page_bgr.shape[:2]
-    target_w = 1200
+    target_w = 1400
     scale = target_w / max(w, 1)
     sh = int(h * scale)
     small = cv2.resize(page_bgr, (target_w, sh), interpolation=cv2.INTER_AREA)
@@ -455,7 +491,7 @@ def detect_populated_staves(page_bgr: np.ndarray) -> dict:
     nz = bh_v[bh_v > 4]
     thr_v = max(10, min(18, int(np.percentile(nz, 70)))) if len(nz) > 500 else 14
     _, mask_dark = cv2.threshold(bh_v, thr_v, 255, cv2.THRESH_BINARY)
-    horiz = cv2.morphologyEx(mask_dark, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_RECT, (30, 1)))
+    horiz = cv2.morphologyEx(mask_dark, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_RECT, (32, 1)))
 
     row_proj = horiz.mean(axis=1) / 255.0  # fraction of page width covered by horizontal lines
     # A staff line spans at least 14% of page width
@@ -477,9 +513,9 @@ def detect_populated_staves(page_bgr: np.ndarray) -> dict:
     if len(line_centers) < 5:
         return {"n_staves_total": 0, "n_staves_pop": 0, "staves": []}
 
-    # Estimate staff-line spacing (median gap among small gaps 3..20 px)
+    # Estimate staff-line spacing (median gap among small gaps 2.2..20 px, supports dense 8-12st scores)
     gaps = np.diff(line_centers)
-    small_gaps = gaps[(gaps >= 3.0) & (gaps <= 20.0)]
+    small_gaps = gaps[(gaps >= 2.2) & (gaps <= 20.0)]
     if len(small_gaps) < 4:
         return {"n_staves_total": 0, "n_staves_pop": 0, "staves": []}
     sp = float(np.median(small_gaps))
@@ -878,8 +914,12 @@ def build_qa_contact_sheet(qa_items: list[dict], out_path: Path, max_pages: int 
 def main():
     ap = argparse.ArgumentParser(description="Wave-NIFC-1 Real-HW GOLD Harvester")
     ap.add_argument("--out-dir", default=r"D:\tmp\nifc_wave1")
+    ap.add_argument("--jsonl-name", default="nifc_wave1_gold.jsonl", help="Output JSONL filename inside out-dir")
+    ap.add_argument("--exclude-jsonl", default="", help="Optional prior wave JSONL whose works/source_ids to exclude")
+    ap.add_argument("--delete-pdf-after-extract", action="store_true", help="Delete cached PDF immediately after extracting its works (saves D: disk)")
     ap.add_argument("--max-works", type=int, default=15, help="Max works to attempt (pilot=15, scale=400)")
     ap.add_argument("--target-pages", type=int, default=600, help="Stop once this many verified pages are harvested")
+    ap.add_argument("--min-staves", type=int, default=1, help="Min staves per system")
     ap.add_argument("--max-staves", type=int, default=4, help="Max staves per system")
     ap.add_argument("--max-pdf-mb", type=float, default=90.0, help="Skip PDFs larger than this")
     ap.add_argument("--single-work-only", action="store_true", help="Only process 1-work-per-PDF manuscripts")
@@ -887,6 +927,9 @@ def main():
     ap.add_argument("--max-per-composer", type=int, default=90, help="Concentration cap per composer (pages)")
     ap.add_argument("--max-per-work", type=int, default=25, help="Concentration cap per work (pages)")
     ap.add_argument("--workers", type=int, default=2, help="Polite HTTP+CPU worker concurrency (<=2)")
+    ap.add_argument("--mode", choices=["mss", "anon_19c", "engraved"], default="mss", help="Candidate selection mode")
+    ap.add_argument("--qa-sheet-name", default="pilot_qa_sheet.png", help="QA contact sheet filename inside out-dir")
+    ap.add_argument("--qa-max-pages", type=int, default=12, help="Max pages in QA contact sheet")
     ap.add_argument("--resume", action="store_true", help="Skip works already recorded in jsonl")
     args = ap.parse_args()
 
@@ -898,16 +941,29 @@ def main():
     for d in (out_dir, img_dir, bek_dir, xml_dir, pdf_cache):
         d.mkdir(parents=True, exist_ok=True)
 
-    jsonl_path = out_dir / "nifc_wave1_gold.jsonl"
+    jsonl_path = out_dir / args.jsonl_name
     done_rels = set()
+    seen_source_ids = set()
     existing_rows = 0
     composer_pages = Counter()
+    if args.exclude_jsonl and Path(args.exclude_jsonl).exists():
+        with open(args.exclude_jsonl, encoding="utf-8") as f:
+            for ln in f:
+                if ln.strip():
+                    r = json.loads(ln)
+                    done_rels.add(r.get("source_rel", ""))
+                    if r.get("source_id"):
+                        seen_source_ids.add(r["source_id"])
+        print(f"Loaded exclude-jsonl: {len(done_rels)} prior works, {len(seen_source_ids)} prior source_ids.")
+
     if args.resume and jsonl_path.exists():
         with open(jsonl_path, encoding="utf-8") as f:
             for ln in f:
                 if ln.strip():
                     r = json.loads(ln)
                     done_rels.add(r.get("source_rel", ""))
+                    if r.get("source_id"):
+                        seen_source_ids.add(r["source_id"])
                     composer_pages[r.get("composer", "")] += 1
                     existing_rows += 1
         print(f"Resuming: {existing_rows} existing pages across {len(done_rels)} works.")
@@ -915,13 +971,14 @@ def main():
     blocked = load_eval_blocklist()
     print(f"Loaded eval-leak blocklist: {len(blocked)} entries.")
 
-    cands = scan_fullscore_candidates(blocked, max_staves=args.max_staves)
+    cands = scan_fullscore_candidates(blocked, max_staves=args.max_staves, mode=args.mode)
+    cands = [c for c in cands if c["n_staves"] >= args.min_staves]
     if args.single_work_only:
         cands = [c for c in cands if c["pdf_works"] == 1]
 
-    # Sort: 20c first, then 19c; within era, single-work PDFs first, then round-robin composers
+    # Sort: 20c first, then 19c, then 18c; within era, single-work PDFs first, then round-robin composers
     def sort_key(c):
-        era_prio = 0 if c["era_short"] == "20c" else 1
+        era_prio = 0 if c["era_short"] == "20c" else (1 if c["era_short"] == "19c" else 2)
         single_prio = 0 if c["pdf_works"] == 1 else 1
         return (era_prio, single_prio, c["n_staves"], c["g_pb"], c["rel"])
 
@@ -933,7 +990,7 @@ def main():
         buckets[(c["era_short"], c["pdf_works"] == 1)].append(c)
 
     ordered = []
-    for bk in [("20c", True), ("20c", False), ("19c", True), ("19c", False)]:
+    for bk in [("20c", True), ("20c", False), ("19c", True), ("19c", False), ("18c", True), ("18c", False)]:
         items = buckets.get(bk, [])
         by_com = defaultdict(list)
         for it in items:
@@ -944,7 +1001,12 @@ def main():
                 if by_com[cm]:
                     ordered.append(by_com[cm].pop(0))
 
-    print(f"Candidate pool after filters: {len(ordered)} works (20c={sum(1 for c in ordered if c['era_short']=='20c')}, 19c={sum(1 for c in ordered if c['era_short']=='19c')})")
+    print(
+        f"Candidate pool after filters (mode={args.mode}): {len(ordered)} works "
+        f"(20c={sum(1 for c in ordered if c['era_short']=='20c')}, "
+        f"19c={sum(1 for c in ordered if c['era_short']=='19c')}, "
+        f"18c={sum(1 for c in ordered if c['era_short']=='18c')})"
+    )
 
     # Group ordered works by pdf_url (preserving first-seen priority order) so each PDF is fetched & decoded ONCE
     pdf_groups_order: list[str] = []
@@ -987,6 +1049,11 @@ def main():
                 works_attempted += len(active_works)
             return
         raw_jpegs = extract_pdf_page_jpegs(pdf_path)
+        if args.delete_pdf_after_extract:
+            try:
+                pdf_path.unlink(missing_ok=True)
+            except Exception:
+                pass
         if not raw_jpegs:
             with lock:
                 stats["skip_pdf_no_jpegs"] += len(active_works)
@@ -1065,6 +1132,12 @@ def main():
                 sys_spans = krn_pages[k_idx]
                 sp_obj = single_pages[sp_idx]
                 page_id = f"nifc_{work_slug}_p{k_idx+1:02d}"
+                source_id = f"nifc:{c['islandora_id'] or work_slug}:p{sp_obj['pdf_page_1based']}{sp_obj['side']}"
+                with lock:
+                    if source_id in seen_source_ids:
+                        stats["skip_dup_source_id"] += 1
+                        continue
+                    seen_source_ids.add(source_id)
 
                 sys_files = []
                 all_sys_ok = True
@@ -1116,7 +1189,7 @@ def main():
                     "image": str(img_out),
                     "bekerns": sys_files,
                     "layer_mask": 15 if has_l3 else 14,
-                    "domain": "real_hw_gold",
+                    "domain": "pre_engraved" if args.mode == "engraved" else "real_hw_gold",
                     "license": "CC-BY-4.0",
                     "source_id": f"nifc:{c['islandora_id'] or work_slug}:p{sp_obj['pdf_page_1based']}{sp_obj['side']}",
                     "xml_ref": {
@@ -1217,7 +1290,7 @@ def main():
     print("Top composers:", composer_pages.most_common(12))
 
     if args.pilot_qa and qa_items:
-        build_qa_contact_sheet(qa_items, out_dir / "pilot_qa_sheet.png", max_pages=10)
+        build_qa_contact_sheet(qa_items, out_dir / args.qa_sheet_name, max_pages=args.qa_max_pages)
 
 
 if __name__ == "__main__":
