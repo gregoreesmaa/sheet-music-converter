@@ -442,3 +442,14 @@ Already shipped in `bd0cbc4` + `5c34971` + `mscz-rs@82643c0`: Combine Parts → 
 - [ ] **WebUI-P2 — Port PyTorch decode guards & optional lightweight staff dewarp into `web/worker.js`:** Port `max_in_sys_measure_repeat = 3`, `text_mode_gate_thresh = 0.75` gating (reading `text_gate_prob` when active), and optional lightweight in-browser vertical staff-line dewarp (`oemer_staffline_vertical_dewarp` parity) for cleaner EOS termination on dense multi-staff full scores.
 - [ ] **WebUI-P3 — Enable `chunked_sdpa_q` in WebGPU ONNX export (`maxDim = 1536`):** Export WebGPU encoder with chunked SDPA (`chunked_sdpa_q > 0`) so `computeSafeWebGpuMaxDim` runs at full `maxDim = 1536` (`1824×1280` on landscape scores) instead of clamping at `1072` (`1280×896`) under the 1.15 GiB unchunked softmax buffer ceiling.
 - [ ] **WebUI-P4 (Post-Goal) — WebNN NPU static-shape export target (`webnn` in `manifest.json`):** Add static-shape letterbox + ring-buffer KV-cache WebNN NPU export target (`targets.npu` / `executionProvider: 'webnn'`) gated by an INT8/FP16 accuracy calibration check on `suite31_hw` & `NorthStar v0.3`.
+
+---
+
+## Architecture & Inference Scale/Generalization Roadmap (`v3` / Post-`iter27`)
+
+High-leverage architectural upgrades for arbitrary-size scores (1–40 staves), multi-page conductor-score consistency, and clean open-vocabulary text/lyrics while staying browser/edge-friendly (`~100–200 MB` INT8):
+
+- [ ] **Arch-V3-1 — Staff-Space Normalization (`~14–16 px/space`):** Normalize input images by measured interline staff-spacing instead of a fixed page `maxDim = 1536`, eliminating the ~5× scale mismatch between 1-staff parts (`~30 px/space`) and dense 15–30-staff conductor scores (`~6 px/space`).
+- [ ] **Arch-V3-2 — Any-Size Zero-Downscale Global Thumbnail + Native-DPI Band/Tile Reading (`InternVL` / `DeepSeek-OCR` style):** Feed 1 low-res global thumbnail (for layout/part-list/grouping context) + overlapping full-DPI staff bands (4–6 staves/band) sequentially with `<prev_state>` carryover so 1–40-staff pages of any size decode without destructive downscaling or `4096`-token truncation.
+- [ ] **Arch-V3-3 — Multi-Page `<prev_state>` Consistency Training:** Train explicitly with `<prev_state>` part-list / clef / key / transpose headers so multi-page conductor scores (e.g. 9-page `Partituur.pdf`) lock part count and instrumentation across pages `2..N` instead of drifting (`15 -> 25` parts).
+- [ ] **Arch-V3-4 — `text_decoder` Hard Anti-Loop Guard + Optional Tiny Pretrained OCR/Text Head (`~15–30M`):** Enforce a byte-level n-gram repetition breaker + per-onset dedup in `text_decoder` inference (eliminating `"in the beams..."` & repeated `@10 Bb` chord/lyric spam), plus evaluate a tiny pretrained multilingual OCR/text head for arbitrary performance instructions & lyrics while staying `~100–200 MB` INT8.
