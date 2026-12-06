@@ -444,9 +444,9 @@ def crop_paper_sheet(img_bgr: np.ndarray) -> np.ndarray:
 
 
 def maybe_split_two_up(paper_bgr: np.ndarray) -> list[tuple[str, np.ndarray]]:
-    """Split a 2-up open spread into [left, right] iff W/H > 1.32 AND center seam lacks staff lines."""
+    """Split a 2-up open spread into [left, right] iff W/H > 1.25 AND center seam lacks staff lines or has dark gutter."""
     h, w = paper_bgr.shape[:2]
-    if w / max(h, 1) <= 1.32:
+    if w / max(h, 1) <= 1.25:
         return [("single", paper_bgr)]
 
     scale = min(1.0, 1200.0 / w)
@@ -772,17 +772,19 @@ def align_krn_pages_to_pdf(
         if total_err > max(2, int(round(0.14 * sum(exp_staves)))):
             continue
 
-        # Bonus / anchor for matching URL-scan page hint
+        # Bonus / strict anchor for matching URL-scan page hint
         hint_bonus = 0.0
         if scan_page_hint is not None:
             first_pdf_pnum = pdf_single_pages[sub[0]]["pdf_page_1based"]
             dist = abs(first_pdf_pnum - scan_page_hint)
+            if not is_single_work_pdf and dist > 0:
+                continue  # Multi-work PDF MUST match its exact URL-scan start page (0 movement drift!)
             if dist <= 1:
                 hint_bonus = 6.0 - 2.0 * dist
             elif dist <= 2:
                 hint_bonus = 1.5
-            elif not is_single_work_pdf and dist > 3:
-                continue  # Multi-work PDF must stay tightly anchored to its URL-scan page!
+        elif not is_single_work_pdf:
+            continue  # Refuse multi-work PDF without an explicit URL-scan page anchor
 
         score = exact * 10.0 + close * 4.0 - total_err * 3.0 + hint_bonus
         if score > best_score:
