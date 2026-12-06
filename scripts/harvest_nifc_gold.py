@@ -43,9 +43,11 @@ import numpy as np
 import requests
 from PIL import Image, ImageDraw, ImageFont
 
-# Ensure TMP/TEMP stay off C:\ if called standalone
-os.environ.setdefault("TMP", r"D:\tmp")
-os.environ.setdefault("TEMP", r"D:\tmp")
+# Force TMP/TEMP/TMPDIR strictly off C:\ (prevents music21 C:\Temp PermissionError)
+os.environ["TMP"] = r"D:\tmp\rerender_full\tmp"
+os.environ["TEMP"] = r"D:\tmp\rerender_full\tmp"
+os.environ["TMPDIR"] = r"D:\tmp\rerender_full\tmp"
+os.makedirs(r"D:\tmp\rerender_full\tmp", exist_ok=True)
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO_ROOT / "tmp-train" / "mvd"))
@@ -653,11 +655,12 @@ def parse_krn_diplomatic_layout(krn_path: str) -> list[list[tuple[int, int]]]:
 
 
 def krn_to_musicxml(krn_path: str, xml_out: Path) -> tuple[bool, int]:
-    """Convert .krn -> MusicXML via music21; return (ok, n_measures_in_part1)."""
+    """Convert .krn -> MusicXML via music21 (in-memory parseData to avoid C:\\Temp pickle cache)."""
     import music21
 
     try:
-        score = music21.converter.parse(krn_path)
+        krn_text = Path(krn_path).read_text(encoding="utf-8", errors="replace")
+        score = music21.converter.parseData(krn_text, format="humdrum")
         score.write("musicxml", fp=str(xml_out))
         # Count sequential <measure> elements in first <part>
         tree = ET.parse(str(xml_out))
