@@ -49,6 +49,7 @@ DEFAULT_WAVES: List[Tuple[str, Path, Optional[str], Optional[int], bool]] = [
     ("nifc_engraved_w1", Path(r"D:\tmp\nifc_engraved_wave1\nifc_engraved_wave1_65_35.jsonl"), "pre_engraved", None, False),
     ("nifc_engraved_w2", Path(r"D:\tmp\nifc_engraved_wave2\nifc_engraved_wave2_65_35.jsonl"), "pre_engraved", None, False),
     ("mutopia_w1", Path(r"D:\tmp\mutopia_wave1\mutopia_wave1_engraved.jsonl"), "printed", None, False),
+    ("verovio_w1", Path(r"D:\tmp\verovio_engraved_wave1\verovio_wave1_65_35.jsonl"), "printed", None, False),
     ("wave15b", Path(r"D:\tmp\real-hw-pseudolabels-v4-wave15b\manifest_wave15b_pruned.jsonl"), "real_hw_pseudo", 14, False),
     ("exp_d21", Path(r"D:\tmp\exp_d21_unpacked\manifest_exp_d21_local.jsonl"), "hw_sim", None, True),
     ("exp_d22b", Path(r"D:\tmp\exp_d22b_unpacked\manifest_exp_d22b_local.jsonl"), "hw_sim", None, True),
