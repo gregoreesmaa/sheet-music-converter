@@ -303,3 +303,55 @@ def test_cpu_latency_under_5ms():
     median_ms = float(np.median(times_ms))
     assert conf >= 0.40 and abs(sp - 10.0) <= 0.6
     assert median_ms < 5.0, f"Expected <5 ms CPU median, got {median_ms:.2f} ms"
+
+
+def test_normal_300dpi_a4_stays_single_pass_while_dense_conductor_bands():
+    """Bug 1 regression: normal 300-DPI A4 (sp=14 @ 2338px -> sp_at_1536=9.20) stays 1-pass."""
+    nw, nh, band = compute_staff_norm_dims(1654, 2338, 14.0, 0.85)
+    assert band is False, f"Normal 300-DPI A4 must not over-trigger band tiling, got {(nw, nh, band)}"
+    assert max(nw, nh) <= 1536 and nw % 16 == 0 and nh % 16 == 0
+
+    # Dense 12-staff conductor page (sp=8.0 @ 2200px -> sp_at_1536=5.59 < 8.5) MUST trigger banding.
+    nw2, nh2, band2 = compute_staff_norm_dims(1700, 2200, 8.0, 0.85)
+    assert band2 is True, f"Dense conductor page must trigger band tiling, got {(nw2, nh2, band2)}"
+    assert max(nw2, nh2) > 1536 and max(nw2, nh2) <= 3584
+
+
+def test_blank_staff_paper_rejected_as_negative_control():
+    """Bug 2 regression: blank staff paper (no noteheads/stems) yields conf < 0.25 and no banding."""
+    for sp_px, num_staves in [(16.0, 6), (8.0, 14)]:
+        blank_staff = _render_synthetic_score(
+            width=1654,
+            height=2338,
+            num_staves=num_staves,
+            sp_px=sp_px,
+            line_thickness=1,
+            add_notes=False,
+            add_gradient=True,
+        )
+        est_sp, conf = estimate_staff_space_px(blank_staff)
+        assert conf < 0.25, f"Blank staff (sp={sp_px}) falsely passed: est_sp={est_sp:.2f}, conf={conf:.3f}"
+        _, _, needs_band = compute_staff_norm_dims(blank_staff.width, blank_staff.height, est_sp, conf)
+        assert needs_band is False
+
+
+def test_tilted_dense_photo_with_dark_desk_border_recovers_conf():
+    """Bug 3 regression: dark desk border + tilt on dense photo still detects sp with conf >= 0.25."""
+    img = _render_synthetic_score(
+        width=1300,
+        height=1650,
+        num_staves=14,
+        sp_px=7.0,
+        line_thickness=1,
+        add_notes=True,
+        add_gradient=True,
+        tilt_deg=4.5,
+    )
+    arr = np.asarray(img).copy()
+    # Add dark desk border strips along left/top/bottom edges (like phone photos).
+    arr[:, :60] = 15
+    arr[:50, :] = 15
+    arr[-50:, :] = 15
+    est_sp, conf = estimate_staff_space_px(arr)
+    assert conf >= 0.25, f"Tilted dense border photo dropped conf: sp={est_sp:.2f}, conf={conf:.3f}"
+    assert abs(est_sp - 7.0) <= 0.8, f"Expected ~7.0 px/sp, got {est_sp:.2f}"
