@@ -41,18 +41,28 @@ def ensure_repo_master(repo_url: str, branch: str = "master") -> str:
     return sha
 
 
-def _dl(token: str, repo_id: str, hf_path: str, dst: Path, cache_dir: Optional[Path] = None) -> Path:
+def _dl(
+    token: str,
+    repo_id: str,
+    hf_path: str,
+    dst: Path,
+    cache_dir: Optional[Path] = None,
+    revision: Optional[str] = None,
+) -> Path:
     from huggingface_hub import hf_hub_download
 
     dst.parent.mkdir(parents=True, exist_ok=True)
     cache = cache_dir if cache_dir is not None else Path("/tmp/hf_dl_cache")
-    p = hf_hub_download(
-        repo_id=repo_id,
-        repo_type="dataset",
-        filename=hf_path,
-        token=token,
-        local_dir=str(cache),
-    )
+    kwargs: Dict[str, Any] = {
+        "repo_id": repo_id,
+        "repo_type": "dataset",
+        "filename": hf_path,
+        "token": token,
+        "local_dir": str(cache),
+    }
+    if revision:
+        kwargs["revision"] = revision
+    p = hf_hub_download(**kwargs)
     os.replace(p, dst)
     return dst
 
@@ -319,8 +329,30 @@ def main() -> int:
         *spec["train_args"],
     ]
 
-    # Mandatory 20-step perf gate on fresh start
+    # Auto-restore rolling latest.pt (+ latest_ema.pt) from HF if present (saves GPU hours on preemption/drop)
     latest_pt = out_dir / "latest.pt"
+    hf_prefix = spec["hf_ckpt_prefix"].strip("/")
+    resume_rev = spec.get("resume_hf_revision") or None
+    existing_milestones: Set[str] = set()
+    try:
+        from huggingface_hub import HfApi
+
+        api = HfApi(token=token)
+        hf_files = set(api.list_repo_files(repo_id=repo_id, repo_type="dataset", revision=resume_rev))
+        ms_prefix = f"{hf_prefix}/milestones/"
+        existing_milestones = {Path(f).name for f in hf_files if f.startswith(ms_prefix)}
+        hf_latest = f"{hf_prefix}/latest/latest.pt"
+        hf_latest_ema = f"{hf_prefix}/latest/latest_ema.pt"
+        if not latest_pt.is_file() and hf_latest in hf_files:
+            log(f"Restoring HF resume checkpoint {hf_latest} (rev={resume_rev or 'main'}) -> {latest_pt}")
+            _dl(token, repo_id, hf_latest, latest_pt, cache_dir=Path("/tmp/hf_resume_cache"), revision=resume_rev)
+            if hf_latest_ema in hf_files:
+                _dl(token, repo_id, hf_latest_ema, out_dir / "latest_ema.pt", cache_dir=Path("/tmp/hf_resume_cache"), revision=resume_rev)
+            log(f"HF resume restored: latest.pt ({latest_pt.stat().st_size / 1e6:.1f} MB), ema_exists={(out_dir / 'latest_ema.pt').is_file()}")
+    except Exception as e:
+        log(f"WARN HF resume check failed (proceeding with local state): {e}")
+
+    # Mandatory 20-step perf gate on fresh start
     if not latest_pt.is_file():
         perf_dir = Path("/tmp/perf_gate_exp_l6")
         shutil.rmtree(perf_dir, ignore_errors=True)
@@ -353,6 +385,7 @@ def main() -> int:
     log("CMD: " + " ".join(cmd))
 
     syncer = GrpoHfSyncer(out_dir=out_dir, repo_id=repo_id, hf_prefix=spec["hf_ckpt_prefix"], token=token)
+    syncer._uploaded.update(existing_milestones)
     syncer.start()
     rc = 1
     try:

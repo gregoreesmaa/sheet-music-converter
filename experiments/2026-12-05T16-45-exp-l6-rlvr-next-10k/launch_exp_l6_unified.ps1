@@ -2,6 +2,7 @@ param(
     [string]$SessionName = "exp-l6-slot1",
     [string]$BaseCkptHfPath = "checkpoints/iter25_s2/milestones/step_004000_ema.pt",
     [string]$Tag = "exp_l6_unified_10k_iter25_4k",
+    [string]$ResumeHfRevision = "",
     [switch]$ReuseExistingSession,
     [switch]$DryRun
 )
@@ -35,6 +36,7 @@ spec_dir = Path(sys.argv[1])
 init_hf_path = sys.argv[2]
 tag = sys.argv[3]
 git_commit = sys.argv[4]
+resume_hf_revision = sys.argv[5] if len(sys.argv) > 5 and sys.argv[5] else None
 
 repo_id = "gregoreesmaa/sheet-music-converter-omr"
 token = Path(os.environ["HF_TOKEN_PATH"]).read_text(encoding="utf-8").strip()
@@ -61,6 +63,7 @@ spec = {
     "git_branch": "master",
     "hf_ckpt_prefix": f"checkpoints/{tag}",
     "init_hf_path": init_hf_path,
+    "resume_hf_revision": resume_hf_revision,
     "data_shards": data_shards,
     "exp_d8_manifest_hf": exp_d8_manifest_hf,
     "unlabeled_manifest_hf": unlabeled_manifest_hf,
@@ -116,7 +119,7 @@ print(f"[exp-l6-stager] Wrote {out_json} (3 verified HF shards incl. 10k pure-HW
 
 $specGenPath = "$specDir\_gen_exp_l6_spec.py"
 [System.IO.File]::WriteAllText($specGenPath, $specGenPy, (New-Object System.Text.UTF8Encoding($false)))
-& .\.venv\Scripts\python.exe $specGenPath $specDir $BaseCkptHfPath $Tag $gitCommit
+& .\.venv\Scripts\python.exe $specGenPath $specDir $BaseCkptHfPath $Tag $gitCommit $ResumeHfRevision
 if ($LASTEXITCODE -ne 0) { throw "EXP-L6-Unified spec generation failed (rc=$LASTEXITCODE)" }
 
 if ($DryRun) {
