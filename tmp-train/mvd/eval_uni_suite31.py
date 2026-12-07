@@ -131,11 +131,20 @@ def _make_grammar_state(
     vocab_size: int,
     strict: bool = False,
     vocab_map: Optional[Dict[str, int]] = None,
+    enforce_declared_staff_cap: bool = False,
 ) -> Any:
     """Instantiate ``BekernFullGrammarState`` for bekern-full (746/747) models, else ``PrefixState``."""
     if _is_bekern_full_vocab(vocab_size):
-        return bekern_full.BekernFullGrammarState(strict=strict, vocab_size=int(vocab_size))
-    return grammar.PrefixState(strict=strict, vocab_map=vocab_map)
+        return bekern_full.BekernFullGrammarState(
+            strict=strict,
+            vocab_size=int(vocab_size),
+            enforce_declared_staff_cap=bool(enforce_declared_staff_cap),
+        )
+    return grammar.PrefixState(
+        strict=strict,
+        vocab_map=vocab_map,
+        enforce_declared_staff_cap=bool(enforce_declared_staff_cap),
+    )
 
 
 def decode_uni_compat(
@@ -2652,29 +2661,60 @@ def resolve_manifest_pieces(manifest_path: str | Path) -> Tuple[Path, List[Dict[
 
 
 def _system_canonical_body(sys_toks: Sequence[str]) -> List[str]:
-    """Strip leading header tokens (clef/key/time) and cosmetic dyn/slur tokens."""
-    i = 0
+    """Strip leading header tokens (including <schema:full> ... <staff-def> ... up to first voice-)
+    and cosmetic dyn/slur/Layer-3 text-span tokens so hallucinated headers (e.g. Cyrillic <part_name>)
+    never defeat duplicate-system detection.
+    """
     n = len(sys_toks)
-    while i < n and (
-        sys_toks[i] in grammar.CLEFS
-        or sys_toks[i] in grammar.KEYS
-        or sys_toks[i] in grammar.TIMES
-    ):
-        i += 1
-    return [t for t in sys_toks[i:] if t not in grammar._COSMETIC_SYS_TOKENS]
+    # 1. If any voice-* token is present, strip everything before the first voice-* (covers
+    #    <schema:full>, <part>, <part_name>...</text_span>, <staff-def>, clef/key/time headers).
+    start = 0
+    for idx, tok in enumerate(sys_toks):
+        if tok.startswith("voice-"):
+            start = idx
+            break
+    else:
+        while start < n and (
+            sys_toks[start] in grammar.CLEFS
+            or sys_toks[start] in grammar.KEYS
+            or sys_toks[start] in grammar.TIMES
+            or sys_toks[start] in ("<schema:full>", "<part>", "<staff-def>")
+        ):
+            start += 1
+
+    # 2. Drop cosmetic tokens and inline Layer-3 text spans (<part_name>/<sys_lyr>/... </text_span>)
+    body: List[str] = []
+    in_span = False
+    for t in sys_toks[start:]:
+        if t in bekern_full.TEXT_SPAN_OPEN_TOKENS:
+            in_span = True
+            continue
+        if in_span:
+            if t == bekern_full.TEXT_SPAN_CLOSE_TOKEN:
+                in_span = False
+            continue
+        if t not in grammar._COSMETIC_SYS_TOKENS:
+            body.append(t)
+    return body
 
 
 def truncate_duplicate_trailing_systems(
     pred_toks: Sequence[str],
     sim_threshold: float = 0.90,
+    prefix_sim_threshold: float = 0.80,
 ) -> List[str]:
-    """Truncate verbatim/near-verbatim (>=sim_threshold) trailing ``<sys>`` repetitions.
+    """Truncate verbatim/near-verbatim (>=sim_threshold) OR prefix/containment (>=prefix_sim_threshold)
+    trailing ``<sys>`` repetitions.
 
-    Triggers only when the previous system ended on a barline (``grammar.BAR_LIKES``)
-    and the trailing system contains >=8 non-cosmetic body tokens with at least one
-    pitched step, matching the previous system (or an earlier system) at
-    ``SequenceMatcher.ratio() >= sim_threshold``. Fixes trailing-system hallucinations
-    on short pieces such as ``essen-ballad``, ``essen-altdeu``, and ``ryans-jig``.
+    Handles three cases:
+      1. Near-exact trailing repeat (``SequenceMatcher.ratio() >= sim_threshold``) -> drop trailing.
+      2. Truncated trailing repeat (e.g. ``sim50_42`` S8 cut off mid-bar): ``last_body`` is shorter
+         than ``earlier_body`` and matches ``earlier_body[:len(last_body)]`` at ``>= prefix_sim_threshold``
+         -> drop trailing.
+      3. Longer/more-complete trailing repeat (e.g. ``sim50_36`` where S2 is a fuller repeat of S1):
+         ``last_body`` is longer than ``earlier_body`` and ``last_body[:len(earlier_body)]`` matches
+         ``earlier_body`` at ``>= prefix_sim_threshold`` -> keep the longer ``last`` and drop the
+         shorter ``earlier`` (preserving any leading ``<schema:full>`` token on chunk 0).
     """
     chunks: List[List[str]] = []
     cur: List[str] = []
@@ -2699,25 +2739,54 @@ def truncate_duplicate_trailing_systems(
         last_body = _system_canonical_body(last)
         if len(last_body) < 8 or not any(t in grammar.STEPS for t in last_body):
             break
-        is_dup = False
-        for earlier in reversed(chunks[:-1]):
+        action: Optional[Tuple[str, int]] = None
+        for idx in range(len(chunks) - 2, -1, -1):
+            earlier = chunks[idx]
             prev_body = _system_canonical_body(earlier)
             if len(prev_body) < 8:
                 continue
             hi = max(len(last_body), len(prev_body))
             lo = min(len(last_body), len(prev_body))
-            if (float(lo) / float(hi)) < float(sim_threshold):
-                continue
-            if (
-                difflib.SequenceMatcher(None, prev_body, last_body, autojunk=False).ratio()
-                >= float(sim_threshold)
-            ):
-                is_dup = True
-                break
-        if is_dup:
+            # Case 1: full-length near-verbatim match
+            if (float(lo) / float(hi)) >= float(sim_threshold):
+                if (
+                    difflib.SequenceMatcher(None, prev_body, last_body, autojunk=False).ratio()
+                    >= float(sim_threshold)
+                ):
+                    action = ("drop_last", idx)
+                    break
+            # Case 2: last is a truncated trailing repeat of earlier (prefix match >= prefix_sim_threshold)
+            if len(last_body) <= len(prev_body):
+                pref_ratio = difflib.SequenceMatcher(
+                    None, prev_body[: len(last_body)], last_body, autojunk=False
+                ).ratio()
+                if pref_ratio >= float(prefix_sim_threshold):
+                    action = ("drop_last", idx)
+                    break
+            # Case 3: last is a MORE-COMPLETE repeat of earlier -> drop the shorter earlier copy
+            else:
+                pref_ratio = difflib.SequenceMatcher(
+                    None, last_body[: len(prev_body)], prev_body, autojunk=False
+                ).ratio()
+                if pref_ratio >= float(prefix_sim_threshold):
+                    action = ("drop_earlier", idx)
+                    break
+        if action is None:
+            break
+        kind, match_idx = action
+        if kind == "drop_last":
             chunks.pop()
         else:
-            break
+            # Preserve leading <schema:full> if dropping chunk 0
+            had_schema = (
+                match_idx == 0
+                and bool(chunks[0])
+                and chunks[0][0] in bekern_full.SCHEMA_TOKENS
+            )
+            schema_tok = chunks[0][0] if had_schema else None
+            chunks.pop(match_idx)
+            if had_schema and chunks and (not chunks[0] or chunks[0][0] not in bekern_full.SCHEMA_TOKENS):
+                chunks[0] = [schema_tok] + list(chunks[0])  # type: ignore[list-item]
 
     out: List[str] = []
     for idx, ch in enumerate(chunks):
@@ -4572,6 +4641,16 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help=(
             "Opt-in runaway <staff> loop breaker: suppress <staff> once current measure "
             "reaches max(header_staves + 2, N) (default: None = off)."
+        ),
+    )
+    ap.add_argument(
+        "--enforce-declared-staff-cap",
+        action="store_true",
+        default=False,
+        help=(
+            "Opt-in RW-09 declared-K <staff> separator cap in grammar FSA (caps <staff> per bar at "
+            "max(header_clefs, first_sys_staves) - 1; opt-in so legacy bekern streams where secondary "
+            "clefs follow <staff> remain valid)."
         ),
     )
     ap.add_argument(

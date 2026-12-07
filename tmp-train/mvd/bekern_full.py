@@ -1095,6 +1095,7 @@ class BekernFullGrammarState:
         allow_percussion_tab: bool = False,
         max_tuplet_depth: int = 1,
         vocab_size: int = FULL_VOCAB_SIZE,
+        enforce_declared_staff_cap: bool = False,
     ) -> None:
         self.vocab_size: int = int(vocab_size)
         self.music_state = grammar.PrefixState(
@@ -1102,12 +1103,17 @@ class BekernFullGrammarState:
             allow_percussion_tab=allow_percussion_tab,
             vocab_map=FULL_TOKEN_TO_ID,
             max_tuplet_depth=max_tuplet_depth,
+            enforce_declared_staff_cap=enforce_declared_staff_cap,
         )
         self.pos: int = 0
         self.schema: Optional[str] = None
         self.in_text_span: bool = False
         self.active_text_tag: Optional[str] = None
         self.text_span_tokens: int = 0
+        self.sys_note_count: int = 0
+        self.sys_lyr_toks: List[str] = []
+        self.sys_lyr_onset_count: int = 0
+        self.sys_lyr_max_onset: int = -1
         self.open_slurs_by_staff: Dict[int, Set[int]] = {}
         self.open_hairpins_by_staff: Dict[int, Set[int]] = {}
         # Explicit mini-states for <transpose>, <multirest>, and tup-open (v2 + colon syntax).
@@ -1187,6 +1193,10 @@ class BekernFullGrammarState:
         self.in_text_span = False
         self.active_text_tag = None
         self.text_span_tokens = 0
+        self.sys_note_count = 0
+        self.sys_lyr_toks = []
+        self.sys_lyr_onset_count = 0
+        self.sys_lyr_max_onset = -1
         self.transpose_args_left = 0
         self.multirest_state = 0
         self.tup_mode = None
@@ -1203,6 +1213,10 @@ class BekernFullGrammarState:
         c.in_text_span = self.in_text_span
         c.active_text_tag = self.active_text_tag
         c.text_span_tokens = self.text_span_tokens
+        c.sys_note_count = self.sys_note_count
+        c.sys_lyr_toks = list(self.sys_lyr_toks)
+        c.sys_lyr_onset_count = self.sys_lyr_onset_count
+        c.sys_lyr_max_onset = self.sys_lyr_max_onset
         c.open_slurs_by_staff = {k: set(v) for k, v in self.open_slurs_by_staff.items()}
         c.open_hairpins_by_staff = {k: set(v) for k, v in self.open_hairpins_by_staff.items()}
         c.transpose_args_left = self.transpose_args_left
@@ -1313,10 +1327,27 @@ class BekernFullGrammarState:
 
         return allow, eos_ok
 
+    def _sys_lyr_should_force_close(self) -> bool:
+        """Force </text_span> inside <sys_lyr> if a 2-4 token syllable n-gram repeats >=3x
+        consecutively (ignoring incrementing @idx markers) OR if @idx exceeds max(40, 2*notes_in_sys).
+        """
+        if self.active_text_tag != "<sys_lyr>":
+            return False
+        onset_cap = max(40, 2 * int(self.sys_note_count))
+        if self.sys_lyr_max_onset >= onset_cap or self.sys_lyr_onset_count >= onset_cap:
+            return True
+        non_idx = [t for t in self.sys_lyr_toks if not t.startswith("@")]
+        for n in (2, 3, 4):
+            if len(non_idx) >= 3 * n:
+                tail = non_idx[-n:]
+                if tail == non_idx[-2 * n : -n] == non_idx[-3 * n : -2 * n]:
+                    return True
+        return False
+
     def allowed(self) -> Tuple[Set[int], bool]:
         """Return ``(allowed_token_ids, eos_ok)`` for the current FSA state."""
         if self.in_text_span:
-            if self.text_span_tokens >= MAX_LAYER3_SPAN_TOKENS:
+            if self.text_span_tokens >= MAX_LAYER3_SPAN_TOKENS or self._sys_lyr_should_force_close():
                 return {TEXT_SPAN_CLOSE_TOKEN_ID}, False
             allow: Set[int] = set(_LAYER3_BODY_IDS)
             allow.add(TEXT_SPAN_CLOSE_TOKEN_ID)
@@ -1517,6 +1548,9 @@ class BekernFullGrammarState:
                 self.in_text_span = False
                 self.active_text_tag = None
                 self.text_span_tokens = 0
+                self.sys_lyr_toks = []
+                self.sys_lyr_onset_count = 0
+                self.sys_lyr_max_onset = -1
                 self._record_ext_step(tok)
                 self.pos += 1
                 return
@@ -1526,6 +1560,15 @@ class BekernFullGrammarState:
                         f"Layer 3 text span exceeded MAX_LAYER3_SPAN_TOKENS={MAX_LAYER3_SPAN_TOKENS}"
                     )
                 self.text_span_tokens += 1
+                if self.active_text_tag == "<sys_lyr>":
+                    self.sys_lyr_toks.append(tok)
+                    if tok.startswith("@"):
+                        self.sys_lyr_onset_count += 1
+                        rest = tok[1:]
+                        if rest.isdigit():
+                            self.sys_lyr_max_onset = max(self.sys_lyr_max_onset, int(rest))
+                    elif tok in ("lyr-beg", "lyr-mid", "lyr-end", "lyr-single"):
+                        self.sys_lyr_onset_count += 1
                 self._record_ext_step(tok)
                 self.pos += 1
                 return
@@ -1545,6 +1588,9 @@ class BekernFullGrammarState:
             self.in_text_span = True
             self.active_text_tag = tok
             self.text_span_tokens = 0
+            self.sys_lyr_toks = []
+            self.sys_lyr_onset_count = 0
+            self.sys_lyr_max_onset = -1
             self._record_ext_step(tok)
             self.pos += 1
             return
@@ -1560,8 +1606,15 @@ class BekernFullGrammarState:
             if not self.can_emit_sys():
                 raise ValueError("<sys> not allowed in current state")
             self.music_state.reset_system()
+            self.sys_note_count = 0
+            self.sys_lyr_toks = []
+            self.sys_lyr_onset_count = 0
+            self.sys_lyr_max_onset = -1
             self.pos += 1
             return
+
+        if tok in grammar.STEPS:
+            self.sys_note_count += 1
 
         # 4b. Mini-state openers (<transpose>, <multirest>, tup-open).
         if tok == "<transpose>":
