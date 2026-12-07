@@ -1,7 +1,7 @@
 # EXP-V3-04 — Real-Pixel System Layout Detector, `SysStaffBarHead` & Soft 2D Cross-Attention Band Bias
 
 - **Experiment ID:** `2026-12-06T13-28-exp-v3-04-system-layout-cursor-band` (`EXP-V3-04`)
-- **Status:** `PLANNED (QUEUED)`
+- **Status:** `CLOSED — DISCARD (2026-12-07; see OUTCOME.md)`
 - **DAG Dependencies:** `depends_on: []` (warm-startable immediately on Colab A100)
 - **Baseline Commit:** `5607901` (`master`)
 - **Baseline Control Checkpoint:** `iter26b_s2` EMA (`checkpoints/iter26b_s2/milestones/step_004000_ema.pt` warm-start init; matched 3,000-step A100 control against `iter26b_s2` `4k -> 6k/7k` trajectory)
