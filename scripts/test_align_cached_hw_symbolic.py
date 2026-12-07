@@ -405,3 +405,102 @@ def test_whole_work_pass1_anchors_pass2_bracketed_rescue_and_nonoverlap():
         e_bar = e["aln"]["measure_ranges"][-1][1]
         assert s_bar > prev_end
         prev_end = e_bar
+
+
+def test_stage_b_tf_refine_selects_true_split_and_enforces_margin(tmp_path: Path):
+    """Verify Stage B --tf-refine encodes image ONCE, scores <=8 balanced splits in batches,
+    selects the highest log-likelihood split when delta_ll >= 0.08, and rejects ambiguous margins.
+    """
+    import torch
+    from PIL import Image
+
+    all_bars = _gen_distinct_part_bars(20, seed=808, base_oct=4)
+    xml_bytes = _make_multipart_score_xml([("P1", "Piano", all_bars)])
+    measures, _ = ahs.ag.extract_mxl_measures(xml_bytes)
+    cand = {"cand_id": "tf_song", "part_id": "P1", "title": "TF Song", "xml_bytes": xml_bytes, "measures": measures}
+
+    # Verify balanced split generator produces <= 8 valid splits inside [9, 16]
+    splits = ahs.generate_balanced_split_candidates(9, 16, n_systems_hint=2, total_work_measures=20, max_candidates=8)
+    assert 2 <= len(splits) <= 8
+    assert [[9, 12], [13, 16]] in splits
+
+    img_p = tmp_path / "gap_page.jpg"
+    Image.new("RGB", (300, 400), (242, 238, 228)).save(img_p)
+
+    # Mock UniOMRv2Net: counts encode_image calls (must be 1!), favors sequences with <sys> at the exact
+    # midpoint length of the true [[9,12],[13,16]] split (i.e. candidate index 0 in `splits`).
+    class _MockTFModel:
+        def __init__(self, favorite_sys_pos: int, bonus: float):
+            self.encode_calls = 0
+            self.favorite_sys_pos = favorite_sys_pos
+            self.bonus = bonus
+            self.vocab = ahs.bf.FULL_VOCAB_SIZE
+
+        def encode_image(self, images):
+            self.encode_calls += 1
+            B = images.shape[0]
+            return (torch.zeros(B, 4, 8), torch.zeros(B, 4, 2), torch.ones(B, 4, dtype=torch.bool)), {}, {}
+
+        def decode_tokens(self, tgt_ids, memory, apply_tok_dropout=False):
+            B, T = tgt_ids.shape
+            logits = torch.zeros(B, T, self.vocab)
+            sys_id = ahs.bf.FULL_TOKEN_TO_ID["<sys>"]
+            for bi in range(B):
+                sys_positions = (tgt_ids[bi] == sys_id).nonzero(as_tuple=False).view(-1).tolist()
+                boost = self.bonus if (len(sys_positions) == 1 and sys_positions[0] == self.favorite_sys_pos) else 0.0
+                if boost > 0.0:
+                    for t in range(T - 1):
+                        nxt = int(tgt_ids[bi, t + 1].item())
+                        if nxt != ahs.bf.PAD_ID:
+                            logits[bi, t, nxt] = boost
+            return logits
+
+    # First find exact <sys> position of candidate 0 ([[9,12],[13,16]])
+    xml_tmp = tmp_path / "probe.musicxml"
+    xml_tmp.write_bytes(xml_bytes)
+    bk_p, bk_s, _ = ahs.ag.export_page_bekerns_full(xml_tmp, [[9, 12], [13, 16]], tmp_path / "p0", "p0", aser_bin=ahs.ASER_BIN)
+    assert bk_s is not None
+    toks0 = []
+    for si, stxt in enumerate(bk_s):
+        if si > 0:
+            toks0.append("<sys>")
+        toks0.extend(stxt.split())
+    ids0 = [ahs.bf.BOS_ID] + [ahs.bf.FULL_TOKEN_TO_ID[t] for t in toks0 if t in ahs.bf.FULL_TOKEN_TO_ID]
+    fav_sys_pos = ids0.index(ahs.bf.FULL_TOKEN_TO_ID["<sys>"])
+
+    # 1. Strong margin -> MUST promote [[9, 12], [13, 16]] and call encode_image ONCE!
+    m_strong = _MockTFModel(favorite_sys_pos=fav_sys_pos, bonus=4.0)
+    res = ahs.tf_refine_bracketed_gap(
+        img_path=img_p,
+        cand=cand,
+        gap_start=9,
+        gap_end=16,
+        n_systems_hint=2,
+        model=m_strong,
+        device=torch.device("cpu"),
+        tmp_dir=tmp_path / "tf_tmp",
+        page_stem="gap_c002",
+        min_delta_ll=0.08,
+    )
+    assert m_strong.encode_calls == 1
+    assert res is not None
+    assert res["alignment_pass"] == "stageB_tf_refine"
+    assert res["measure_ranges"] == [[9, 12], [13, 16]]
+    assert res["tf_delta_ll"] >= 0.08
+
+    # 2. Zero margin (flat logits) -> MUST reject cleanly (None)!
+    m_flat = _MockTFModel(favorite_sys_pos=fav_sys_pos, bonus=0.0)
+    res_flat = ahs.tf_refine_bracketed_gap(
+        img_path=img_p,
+        cand=cand,
+        gap_start=9,
+        gap_end=16,
+        n_systems_hint=2,
+        model=m_flat,
+        device=torch.device("cpu"),
+        tmp_dir=tmp_path / "tf_tmp2",
+        page_stem="gap_c002_flat",
+        min_delta_ll=0.08,
+    )
+    assert m_flat.encode_calls == 1
+    assert res_flat is None

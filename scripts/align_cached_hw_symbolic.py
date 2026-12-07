@@ -496,6 +496,237 @@ def resolve_work_global_monotonic(
     return accepted, rej
 
 
+def generate_balanced_split_candidates(
+    gap_start: int,
+    gap_end: int,
+    *,
+    n_systems_hint: Optional[int] = None,
+    total_work_measures: Optional[int] = None,
+    max_candidates: int = 8,
+) -> List[List[List[int]]]:
+    """Generate up to `max_candidates` balanced (span, <sys>-split) measure_ranges inside [gap_start, gap_end]
+    that pass the bar-skew guard, prioritizing `n_systems_hint` (and +/-1) plus +/-1 boundary shifts.
+    """
+    gap_len = int(gap_end) - int(gap_start) + 1
+    if gap_len < 1:
+        return []
+
+    cand_sys_counts: List[int] = []
+    if n_systems_hint is not None and 1 <= int(n_systems_hint) <= min(6, gap_len):
+        cand_sys_counts.append(int(n_systems_hint))
+    for k in (2, 3, 4, 1, 5, 6):
+        if 1 <= k <= gap_len and k not in cand_sys_counts:
+            cand_sys_counts.append(k)
+
+    seen: set[Tuple[Tuple[int, int], ...]] = set()
+    out: List[List[List[int]]] = []
+
+    def _try_add(ranges: List[List[int]]) -> None:
+        if len(out) >= max_candidates:
+            return
+        if not ranges or ranges[0][0] < gap_start or ranges[-1][1] > gap_end:
+            return
+        if any(b < a for a, b in ranges):
+            return
+        skew_bad, _ = has_extreme_bar_skew(ranges, total_work_measures=total_work_measures)
+        if skew_bad:
+            return
+        key = tuple((a, b) for a, b in ranges)
+        if key not in seen:
+            seen.add(key)
+            out.append(ranges)
+
+    for k in cand_sys_counts:
+        if len(out) >= max_candidates:
+            break
+        base_sz = gap_len // k
+        rem = gap_len % k
+        # Balanced partition
+        ranges: List[List[int]] = []
+        cur = gap_start
+        for s in range(k):
+            sz = base_sz + (1 if s < rem else 0)
+            ranges.append([cur, cur + sz - 1])
+            cur += sz
+        _try_add(ranges)
+        # +/-1 bar boundary shifts on multi-system splits (plus 1-bar trimmed endpoints if gap > k)
+        if k >= 2:
+            for s in range(k - 1):
+                for delta in (-1, 1):
+                    shifted = [list(r) for r in ranges]
+                    shifted[s][1] += delta
+                    shifted[s + 1][0] += delta
+                    _try_add(shifted)
+        if gap_len > k + 1:
+            # Also try slightly narrower sub-span [gap_start, gap_end - 1]
+            sub_len = gap_len - 1
+            b2, r2 = sub_len // k, sub_len % k
+            sub_ranges: List[List[int]] = []
+            cur = gap_start
+            for s in range(k):
+                sz = b2 + (1 if s < r2 else 0)
+                sub_ranges.append([cur, cur + sz - 1])
+                cur += sz
+            _try_add(sub_ranges)
+
+    return out[:max_candidates]
+
+
+def score_candidate_token_seqs_tf(
+    img_t: Any,
+    token_seqs: Sequence[Sequence[int]],
+    model: Any,
+    device: Any,
+    *,
+    pad_id: int = bf.PAD_ID,
+    batch_chunk: int = 4,
+) -> List[float]:
+    """Encode `img_t` ONCE (`model.encode_image`), then score candidate token sequences via
+    batched teacher-forced `model.decode_tokens` log-likelihood (nats/tok, chunked for VRAM safety).
+    """
+    import torch
+    import torch.nn.functional as F
+
+    if not token_seqs:
+        return []
+    use_bf16 = (getattr(device, "type", str(device)) == "cuda")
+    scores: List[float] = []
+    with torch.inference_mode():
+        with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=use_bf16):
+            enc_out = model.encode_image(img_t)
+            mem = enc_out[0] if isinstance(enc_out, tuple) else enc_out
+
+            for start in range(0, len(token_seqs), max(1, int(batch_chunk))):
+                chunk = token_seqs[start : start + max(1, int(batch_chunk))]
+                B = len(chunk)
+                max_len = max(len(s) for s in chunk)
+                tgt = torch.full((B, max_len), int(pad_id), dtype=torch.long, device=device)
+                for bi, seq in enumerate(chunk):
+                    tgt[bi, : len(seq)] = torch.tensor(seq, dtype=torch.long, device=device)
+
+                if isinstance(mem, tuple):
+                    mem_b = tuple(
+                        t.expand(B, *([-1] * (t.ndim - 1))) if isinstance(t, torch.Tensor) else t
+                        for t in mem
+                    )
+                elif isinstance(mem, torch.Tensor):
+                    mem_b = mem.expand(B, *([-1] * (mem.ndim - 1)))
+                else:
+                    mem_b = mem
+
+                dec_out = model.decode_tokens(tgt[:, :-1], mem_b, apply_tok_dropout=False)
+                logits = dec_out[0] if isinstance(dec_out, tuple) else dec_out
+                # Mean per-token log-likelihood (nats/tok) = -CE over non-PAD targets
+                targets = tgt[:, 1:]
+                log_probs = F.log_softmax(logits.float(), dim=-1)
+                tok_ll = log_probs.gather(-1, targets.unsqueeze(-1)).squeeze(-1)
+                mask = targets != int(pad_id)
+                for bi in range(B):
+                    n_tok = int(mask[bi].sum().item())
+                    if n_tok <= 0:
+                        scores.append(-1e9)
+                    else:
+                        scores.append(float((tok_ll[bi][mask[bi]].sum() / n_tok).item()))
+    return scores
+
+
+def tf_refine_bracketed_gap(
+    *,
+    img_path: Path,
+    cand: Dict[str, Any],
+    gap_start: int,
+    gap_end: int,
+    n_systems_hint: Optional[int],
+    model: Any,
+    device: Any,
+    tmp_dir: Path,
+    page_stem: str,
+    min_delta_ll: float = 0.08,
+    max_candidates: int = 8,
+    batch_chunk: int = 4,
+) -> Optional[Dict[str, Any]]:
+    """Stage B teacher-forced log-likelihood refinement on an unaligned interior gap page."""
+    import torchvision.transforms.functional as TF
+
+    all_measures = cand.get("measures") or []
+    total_measures = len(all_measures)
+    splits = generate_balanced_split_candidates(
+        gap_start,
+        gap_end,
+        n_systems_hint=n_systems_hint,
+        total_work_measures=total_measures,
+        max_candidates=max_candidates,
+    )
+    if len(splits) < 2:
+        return None
+
+    tmp_dir.mkdir(parents=True, exist_ok=True)
+    xml_tmp = tmp_dir / f"{page_stem}_tf.musicxml"
+    xml_tmp.write_bytes(cand["xml_bytes"])
+
+    valid_splits: List[List[List[int]]] = []
+    valid_seqs: List[List[int]] = []
+    try:
+        for c_idx, mr in enumerate(splits):
+            bk_paths, bk_strs, err = ag.export_page_bekerns_full(
+                xml_tmp, mr, tmp_dir, f"{page_stem}_tfc{c_idx}", aser_bin=ASER_BIN
+            )
+            if bk_paths:
+                for bp in bk_paths:
+                    bp.unlink(missing_ok=True)
+            if err or not bk_strs:
+                continue
+            toks: List[str] = []
+            for s_i, s_txt in enumerate(bk_strs):
+                if s_i > 0:
+                    toks.append("<sys>")
+                toks.extend(s_txt.split())
+            if len(toks) < 8 or len(toks) > 3950:
+                continue
+            ids = [bf.BOS_ID] + [bf.FULL_TOKEN_TO_ID[t] for t in toks if t in bf.FULL_TOKEN_TO_ID] + [bf.EOS_ID]
+            if len(ids) < 10:
+                continue
+            valid_splits.append(mr)
+            valid_seqs.append(ids)
+    finally:
+        xml_tmp.unlink(missing_ok=True)
+
+    if len(valid_seqs) < 2:
+        return None
+
+    with Image.open(img_path) as im:
+        im_rgb = ImageOps.exif_transpose(im).convert("RGB")
+        if max(im_rgb.size) > 1536:
+            im_rgb.thumbnail((1536, 1536), Image.Resampling.LANCZOS)
+        img_t = TF.to_tensor(im_rgb).unsqueeze(0).to(device)
+
+    lls = score_candidate_token_seqs_tf(img_t, valid_seqs, model, device, batch_chunk=batch_chunk)
+    ranked = sorted(zip(lls, valid_splits), key=lambda x: x[0], reverse=True)
+    best_ll, best_ranges = ranked[0]
+    runner_ll, _ = ranked[1]
+    delta_ll = float(best_ll - runner_ll)
+    if delta_ll < float(min_delta_ll):
+        return None
+
+    return {
+        "accepted": True,
+        "reason": "ok",
+        "winning_cand_id": cand["cand_id"],
+        "winning_part_id": cand.get("part_id"),
+        "winning_title": cand.get("title", ""),
+        "measure_ranges": best_ranges,
+        "total_work_measures": total_measures,
+        "mean_sys_score": round(float(best_ll), 4),
+        "min_sys_score": round(float(best_ll), 4),
+        "min_pitch_score": 1.0,
+        "dp_margin": round(delta_ll, 4),
+        "cand_margin": round(delta_ll, 4),
+        "tf_delta_ll": round(delta_ll, 4),
+        "n_candidates_evaluated": len(ranked),
+        "alignment_pass": "stageB_tf_refine",
+    }
+
+
 def verify_bekern_rust_roundtrip(bekern_paths: Sequence[Path]) -> Tuple[bool, str]:
     """Verify 100% strict Rust assembly-serialize.exe bekern2musicxml round-trip on every system."""
     if not bekern_paths:
@@ -1153,6 +1384,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     ap.add_argument("--min-pitch-score", type=float, default=0.50)
     ap.add_argument("--min-dp-margin", type=float, default=0.03)
     ap.add_argument("--min-cand-margin", type=float, default=0.06)
+    ap.add_argument("--tf-refine", action="store_true", help="Enable Stage B batched teacher-forced log-likelihood refinement on bracketed interior gaps (requires --checkpoint)")
+    ap.add_argument("--tf-refine-min-margin", type=float, default=0.08, help="Minimum Stage B delta log-likelihood margin in nats/tok (default: 0.08)")
+    ap.add_argument("--tf-refine-max-gap", type=int, default=25, help="Max bracketed bar gap for Stage B --tf-refine (default: 25)")
+    ap.add_argument("--tf-refine-max-cands", type=int, default=8, help="Max balanced split candidates per gap page for Stage B --tf-refine (default: 8)")
     ap.add_argument("--list-jobs", action="store_true", help="Fast CPU dry-run listing exact live job counts per pool without GPU decode")
     ap.add_argument("--dry-run", action="store_true", help="Inventory target pools on disk without GPU decode")
     args = ap.parse_args(argv)
@@ -1274,6 +1509,58 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             min_cand_margin=args.min_cand_margin,
         )
         rej_reasons.update(w_rej)
+
+        # Optional Stage B (--tf-refine): batched teacher-forced log-likelihood rescue on remaining
+        # unaligned interior gap pages (1 <= gap_bars <= tf_refine_max_gap) strictly between anchors.
+        if args.tf_refine and model is not None and len(accepted_entries) >= 2:
+            acc_by_stem = {e["job"]["stem"]: e for e in accepted_entries}
+            ordered_wp = sorted(work_pages, key=lambda wp: _folio_sort_key(wp["job"]["stem"]))
+            # Group accepted anchors in folio order per winning_cand_id
+            for cid in sorted({e["aln"]["winning_cand_id"] for e in accepted_entries}):
+                anch_pos = [
+                    idx for idx, wp in enumerate(ordered_wp)
+                    if wp["job"]["stem"] in acc_by_stem
+                    and acc_by_stem[wp["job"]["stem"]]["aln"]["winning_cand_id"] == cid
+                ]
+                for k in range(len(anch_pos) - 1):
+                    i_prev, i_next = anch_pos[k], anch_pos[k + 1]
+                    if i_next - i_prev <= 1:
+                        continue
+                    a_prev = acc_by_stem[ordered_wp[i_prev]["job"]["stem"]]["aln"]
+                    a_next = acc_by_stem[ordered_wp[i_next]["job"]["stem"]]["aln"]
+                    g_start = int(a_prev["measure_ranges"][-1][1]) + 1
+                    g_end = int(a_next["measure_ranges"][0][0]) - 1
+                    g_len = g_end - g_start + 1
+                    if g_len < 1 or g_len > int(args.tf_refine_max_gap):
+                        continue
+                    for j in range(i_prev + 1, i_next):
+                        wp = ordered_wp[j]
+                        if wp["job"]["stem"] in acc_by_stem:
+                            continue
+                        cand = next((c for c in wp["resolved_cands"] if c["cand_id"] == cid), None)
+                        if cand is None:
+                            continue
+                        n_hint = len(split_decoded_systems(wp["decoded"])) or None
+                        tf_aln = tf_refine_bracketed_gap(
+                            img_path=wp["job"]["image"],
+                            cand=cand,
+                            gap_start=g_start,
+                            gap_end=g_end,
+                            n_systems_hint=n_hint,
+                            model=model,
+                            device=device,
+                            tmp_dir=out_dir / "_tf_tmp",
+                            page_stem=wp["job"]["stem"],
+                            min_delta_ll=float(args.tf_refine_min_margin),
+                            max_candidates=int(args.tf_refine_max_cands),
+                        )
+                        if tf_aln is not None:
+                            ent = {"job": wp["job"], "aln": tf_aln, "win_cand": cand}
+                            accepted_entries.append(ent)
+                            acc_by_stem[wp["job"]["stem"]] = ent
+                            g_start = int(tf_aln["measure_ranges"][-1][1]) + 1
+                            if g_start > g_end:
+                                break
 
         for ent in accepted_entries:
             job = ent["job"]
