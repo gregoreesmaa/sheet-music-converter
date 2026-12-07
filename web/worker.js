@@ -2850,13 +2850,40 @@ async function detectWebGpu() {
   }
 }
 
-function detectWebNn() {
-  return typeof navigator !== 'undefined' && 'ml' in navigator;
+export async function detectWebNnNpu(nav = typeof navigator !== 'undefined' ? navigator : null) {
+  try {
+    if (!nav || !nav.ml || typeof nav.ml.createContext !== 'function') {
+      return false;
+    }
+    const ctx = await nav.ml.createContext({
+      deviceType: 'npu',
+      powerPreference: 'default',
+    });
+    if (!ctx) return false;
+    try {
+      if (typeof ctx.destroy === 'function') ctx.destroy();
+    } catch (_) {}
+    return true;
+  } catch {
+    // Strictly require real NPU hardware; never silently fall back to WebNN CPU.
+    return false;
+  }
+}
+
+export function buildOrtExecutionProvider(provider) {
+  if (provider === 'webnn') {
+    return {
+      name: 'webnn',
+      deviceType: 'npu',
+      powerPreference: 'default',
+    };
+  }
+  return provider;
 }
 
 async function createOrtSession(ort, url, provider, extraOpts = {}) {
   return await ort.InferenceSession.create(url, {
-    executionProviders: [provider],
+    executionProviders: [buildOrtExecutionProvider(provider)],
     graphOptimizationLevel: 'all',
     logSeverityLevel: 3,
     ...extraOpts,
@@ -2866,17 +2893,18 @@ async function createOrtSession(ort, url, provider, extraOpts = {}) {
 // Timed wrapper: POSTs `stage=session-create ok=<bool> tag=<encoder|decoder>
 // provider=<ep> ms=<n>` per session (P0-2), then returns / rethrows.
 async function createOrtSessionTimed(ort, url, provider, extraOpts = {}, tag = 'session') {
+  const providerLabel = typeof provider === 'string' ? provider : (provider?.name || 'unknown');
   const t0 = performance.now();
   try {
     const session = await createOrtSession(ort, url, provider, extraOpts);
-    sendStageLog('session-create', { ok: true, tag, provider, ms: Math.round(performance.now() - t0) });
+    sendStageLog('session-create', { ok: true, tag, provider: providerLabel, ms: Math.round(performance.now() - t0) });
     return session;
   } catch (err) {
-    const formatted = formatOrtError(err, { stage: 'session-create', backend: provider });
+    const formatted = formatOrtError(err, { stage: 'session-create', backend: providerLabel });
     sendStageLog('session-create', {
       ok: false,
       tag,
-      provider,
+      provider: providerLabel,
       ms: Math.round(performance.now() - t0),
       error: formatted,
       rawError: (err && err.message) || String(err),
@@ -3057,7 +3085,7 @@ async function handleInit(msg = {}) {
     const gpu = msg?.forceBackend === 'wasm'
       ? { hasWebGpu: false, shaderF16: false, adapter: null, limits: null }
       : await detectWebGpu();
-    const hasWebNn = detectWebNn();
+    const hasWebNn = msg?.forceBackend === 'wasm' ? false : await detectWebNnNpu();
     state.capabilities = {
       webgpu: gpu.hasWebGpu,
       shaderF16: gpu.shaderF16,
@@ -3118,7 +3146,36 @@ async function handleInit(msg = {}) {
       postTargetSelection(selected, state.capabilities);
       let loaded = false;
 
-      if (selected && selected.target === 'webgpu') {
+      // WebNN NPU init with strict NPU deviceType & automatic fallback to WebGPU -> WASM
+      if (selected && selected.executionProvider === 'webnn') {
+        let npuEnc = null;
+        let npuDec = null;
+        try {
+          npuEnc = await createOrtSessionTimed(ort, `${state.modelRoot}/${selected.encoderFile}`, 'webnn', {}, 'encoder');
+          npuDec = await createOrtSessionTimed(ort, `${state.modelRoot}/${selected.decoderFile}`, 'webnn', {}, 'decoder');
+          state.encoderSession = npuEnc;
+          state.decoderSession = npuDec;
+          state.v2Target = selected;
+          state.backend = 'webnn';
+          state.mtpK = Number(selected.mtpK || 1);
+          state.useMtp = state.mtpK >= 2 && selected.kvMode !== 'static_ring_buffer';
+          loaded = true;
+        } catch (npuErr) {
+          console.warn('UniOMR WebNN NPU session failed, falling back to WebGPU -> WASM:', npuErr);
+          sendWorkerLog('warn', `WebNN NPU init failed (${npuErr?.message || npuErr}); falling back to WebGPU -> WASM.`);
+          try { if (npuEnc?.release) await npuEnc.release(); } catch (_) {}
+          try { if (npuDec?.release) await npuDec.release(); } catch (_) {}
+          selected = selectV2Target(v2Manifest, { ...state.capabilities, webnn: false }, 'auto');
+          postTargetSelection(selected, state.capabilities);
+        }
+      }
+
+      const modelC1 = Number(v2Manifest.model?.c1) > 0 ? Number(v2Manifest.model.c1) : 64;
+      const modelStage1Expand = Array.isArray(v2Manifest.model?.stage_expand) && Number(v2Manifest.model.stage_expand[0]) > 0
+        ? Number(v2Manifest.model.stage_expand[0])
+        : (Number(v2Manifest.schema_version) >= 3 ? 1.0 : 2.0);
+
+      if (!loaded && selected && selected.target === 'webgpu') {
         const preRequestedMaxDim = Math.max(Number(state.vocab.maxDim || state.modelIo.max_dim || 1536), 1536);
         const preSafeDim = computeSafeWebGpuMaxDim({
           backend: 'webgpu',
@@ -3128,18 +3185,21 @@ async function handleInit(msg = {}) {
           nHeads: state.vocab.nHeads || state.modelIo.n_heads || 12,
           anisoPatchMerger: Boolean(v2Manifest.model?.aniso_patch_merger),
           chunkedSdpaQ: selected.entry?.chunked_sdpa_q ?? null,
+          c1: modelC1,
+          stage1Expand: modelStage1Expand,
+          actBpe: selected.useFp16 ? 2 : 4,
         });
         if (preSafeDim.shouldFallbackToWasm) {
           sendWorkerLog(
             'warn',
-            `WebGPU maxStorageBufferBindingSize=${state.capabilities.limits?.maxStorageBufferBindingSize || 0} too small (rawSafeDim=${preSafeDim.maxDim}, safeMaxNMem=${preSafeDim.safeMaxNMem}); falling back to WASM SIMD.`,
+            `WebGPU maxStorageBufferBindingSize=${state.capabilities.limits?.maxStorageBufferBindingSize || 0} too small (rawSafeDim=${preSafeDim.maxDim}, safeMaxNMem=${preSafeDim.safeMaxNMem}, stage1Limited=${preSafeDim.stage1Limited}); falling back to WASM SIMD.`,
           );
-          selected = selectV2Target(v2Manifest, { ...state.capabilities, webgpu: false }, 'cpu');
+          selected = selectV2Target(v2Manifest, { ...state.capabilities, webgpu: false, webnn: false }, 'cpu');
           postTargetSelection(selected, state.capabilities);
         }
       }
 
-      if (selected && selected.target === 'webgpu') {
+      if (!loaded && selected && selected.target === 'webgpu') {
         let wgEnc = null;
         let wgDec = null;
         try {
@@ -3219,6 +3279,9 @@ async function handleInit(msg = {}) {
         nHeads: state.vocab.nHeads || state.modelIo.n_heads || 12,
         anisoPatchMerger: Boolean(v2Manifest.model?.aniso_patch_merger),
         chunkedSdpaQ: state.v2Target?.entry?.chunked_sdpa_q ?? null,
+        c1: modelC1,
+        stage1Expand: modelStage1Expand,
+        actBpe: state.v2Target?.useFp16 ? 2 : 4,
       });
       if (safeDimInfo.exceedsHardwareLimit) {
         sendWorkerLog('warn', `WebGPU maxStorageBufferBindingSize=${state.capabilities.limits?.maxStorageBufferBindingSize || 0} is below optimal attention buffer size; clamping maxDim=${safeDimInfo.maxDim} (safeMaxNMem=${safeDimInfo.safeMaxNMem})`);

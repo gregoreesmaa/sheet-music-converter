@@ -351,12 +351,18 @@ export function computeSafeWebGpuMaxDim({
   chunkedSdpaQ = null,
   assumedKeepRatio = 0.56,
   attnBytesPerElem = 4,
+  c1 = 64,
+  stage1Expand = 2.0,
+  actBpe = 4,
   hardAttnBudgetBytes = DEFAULT_HARD_ATTN_BUDGET_BYTES,
   minSafeMaxDim = 896,
 } = {}) {
   const req = Math.max(16, Math.round((Number(requestedMaxDim) || 1536) / 16) * 16);
   const heads = Math.max(1, Number(nHeads) || 12);
   const bpe = Math.max(2, Number(attnBytesPerElem) || 4);
+  const effC1 = Math.max(1, Number(c1) || 64);
+  const effStage1Expand = Number(stage1Expand) > 0 ? Number(stage1Expand) : 2.0;
+  const effActBpe = Math.max(2, Number(actBpe) || 4);
   const patchArea = anisoPatchMerger ? 8 * 16 : 16 * 16; // 128 vs 256 px^2/patch
   const keepRatio = Math.max(0.15, Math.min(1.0, Number(assumedKeepRatio) || 0.56));
   const chunkQ = Number(chunkedSdpaQ) > 0 ? Number(chunkedSdpaQ) : 0;
@@ -370,6 +376,8 @@ export function computeSafeWebGpuMaxDim({
       maxDim: wasmMaxDim,
       safeMaxNMem: null,
       attnBudgetBytes: null,
+      stage1BudgetBytes: null,
+      stage1Limited: false,
       patchArea,
       exceedsHardwareLimit: false,
       shouldFallbackToWasm: false,
@@ -400,7 +408,20 @@ export function computeSafeWebGpuMaxDim({
     ? Math.max(1, Math.floor(attnBudgetBytes / (heads * chunkQ * bpe)))
     : Math.max(1, Math.floor(Math.sqrt(attnBudgetBytes / (heads * bpe))));
   const safeMaxPatches = Math.floor(safeMaxNMem / keepRatio);
-  const safeMaxPixels = safeMaxPatches * patchArea;
+  const safeMaxPixelsAttn = safeMaxPatches * patchArea;
+
+  // Stage-1 CNN peak activation buffer guard:
+  //   c1 * stage1Expand * (H/2) * (W/2) * actBpe <= 0.90 * maxStorageBufferBindingSize
+  // Protects Safari/mobile 128 MiB GPUs where v2 (stage1Expand=2.0, FP32) allocates 288 MiB
+  // at 1536^2, while v3_web_140m (c1=64, stage1Expand=1.0, FP16) fits in 72 MiB!
+  const stage1BudgetBytes = Math.floor(storageLimit * 0.90);
+  const safeMaxPixelsStage1 = Math.max(
+    patchArea,
+    Math.floor((stage1BudgetBytes * 4) / (effC1 * effStage1Expand * effActBpe)),
+  );
+  const safeMaxPixels = Math.min(safeMaxPixelsAttn, safeMaxPixelsStage1);
+  const stage1Limited = safeMaxPixelsStage1 < safeMaxPixelsAttn;
+
   const rawSafeDim = Math.floor(Math.sqrt(safeMaxPixels) / 16) * 16;
   const floorDim = Math.max(16, Math.round((Number(minSafeMaxDim) || 896) / 16) * 16);
   const exceedsHardwareLimit = rawSafeDim < floorDim;
@@ -412,6 +433,8 @@ export function computeSafeWebGpuMaxDim({
     maxDim: clampedDim,
     safeMaxNMem,
     attnBudgetBytes,
+    stage1BudgetBytes,
+    stage1Limited,
     patchArea,
     exceedsHardwareLimit,
     shouldFallbackToWasm: exceedsHardwareLimit,

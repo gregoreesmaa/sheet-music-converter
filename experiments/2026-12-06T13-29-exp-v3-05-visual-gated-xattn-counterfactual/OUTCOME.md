@@ -1,7 +1,14 @@
 # OUTCOME — `2026-12-06T13-29-exp-v3-05-visual-gated-xattn-counterfactual` (`EXP-V3-05`)
 
-- **Verdict:** **`PROMOTE`** — Only **`+72` parameters** (`--visual-gated-xattn`, 12 decoder layers × visual cross-attention gate) delivered **`+2.07 NS`** over its `iter26b_s2 4k` warm-start base (`56.24` vs `54.17`) and **`+1.07 NS`** over `iter26b_s2 6k` (`55.17`), cutting **`HWM CFR` by `-5.00 pp`** (`25.00% -> 20.00%`) with **`100%/100%` DecOK** on `suite31_hw` `PR` & `HW11_valid` and **`24/24` NC PASS**!
-- **Completed:** `2026-12-07` (`11:31` local)
+- **Verdict:** **`DISCARD` (REVOKED from `PROMOTE` on 2026-12-07 after full metric forensic audit)** — The `+2.07 NS` headline (`56.24` vs `iter26b_s2 4k` `54.17`) was a **1-page HWM CFR step-function artifact** (`25% -> 20%` = 1/20 pages) that masked broad regressions across **every single real quality metric**:
+  - **`M_geom`:** `70.58 -> 69.23` (**`-1.35`**)
+  - **`CDR` Q:** `80.12 -> 78.61` (**`-1.51`**)
+  - **`RWP` Q:** `80.07 -> 77.32` (**`-2.75`**)
+  - **`HWM` Q:** `43.16 -> 42.25` (**`-0.91`**)
+  - **`suite31_hw HW11_valid_clean`:** `0.5504 -> 0.5045` (**`-4.59 pp`**)
+  - **`suite31_hw HW11_valid_photo`:** `0.4917 -> 0.4711` (**`-2.06 pp`**)
+  - **Methodological defects:** Norm-crest residual hack run **without** a matched 3k control and **without** counterfactual-ink/smudge data. Do **NOT** promote `--visual-gated-xattn` into `UniOMR-v3` (`v3_web_140m`).
+- **Completed:** `2026-12-07` (`11:31` local; verdict revoked `2026-12-07` Phase 0 blueprint hygiene)
 - **Platform:** Google Colab Slot 2 A100-40G (`exp-v3-04-slot2`, `2c95476`, `bs=2, ga=8`, 3,000 steps warm-started from `checkpoints/iter26b_s2/milestones/step_004000_ema.pt`, zero OOM, zero speed regression).
 - **Evaluation Hardware:** Local RTX 4080 SUPER (`Agent 2`), **OMR-NorthStar v0.3 (`261p`, `24/24 NC`, `1` trunc, `0` py-fallback)** + **`suite31_hw` (`90p`)**.
 
@@ -49,4 +56,4 @@
 
 ## 4. Verdict-Driven Next Action
 
-- **`PROMOTE`** `--visual-gated-xattn` into the **UniOMR-v3** architecture (joining promoted `EXP-V3-01` `v3_rebalanced_140m`; awaiting `EXP-V3-03` eval from Agent 2).
+- **`DISCARD`** (revoked from `PROMOTE`): Exclude `--visual-gated-xattn` from **`UniOMR-v3`** (`v3_web_140m`). Only `EXP-V3-01` (`v3_rebalanced_140m`, evolved into `v3_web_140m`) is promoted into the `UniOMR-v3` Web-First + WebNN blueprint.

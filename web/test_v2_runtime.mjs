@@ -12,6 +12,10 @@ import {
   formatStageMessage,
   buildStagePayload,
 } from './stage_log.js';
+import {
+  detectWebNnNpu,
+  buildOrtExecutionProvider,
+} from './worker.js';
 
 // ---------------------------------------------------------------------------
 // Minimal Mock ORT Tensor (tracks GPU-resident KV getData() calls!)
@@ -947,10 +951,30 @@ function testSafeWebGpuMaxDim() {
     maxBufferSize: 256 * MIB,
     chunkedSdpaQ: 256,
     anisoPatchMerger: true,
+    c1: 64,
+    stage1Expand: 2.0,
+    actBpe: 4,
   });
   assert.equal(rChunkedSafari128.safeMaxNMem, 8192);
-  assert.ok(rChunkedSafari128.maxDim < 1536, `128 MiB chunkedSdpaQ=256 must clamp below 1536 (got ${rChunkedSafari128.maxDim})`);
+  assert.equal(rChunkedSafari128.stage1Limited, true, 'v2 Stage-1 CNN (expand=2.0, FP32) must trip 128 MiB guard');
+  assert.equal(rChunkedSafari128.maxDim, 960, `v2 Stage-1 CNN on 128 MiB must clamp to 960 (got ${rChunkedSafari128.maxDim})`);
   assert.equal(rChunkedSafari128.maxDim % 16, 0);
+
+  // 6. v3_web_140m (c1=64, stage1Expand=1.0, FP16 -> 72 MiB Stage-1 at 1536^2) is Safari 128 MiB Stage-1 safe!
+  const rV3Safari128 = computeSafeWebGpuMaxDim({
+    backend: 'webgpu',
+    requestedMaxDim: 1536,
+    maxStorageBufferBindingSize: 128 * MIB,
+    maxBufferSize: 256 * MIB,
+    chunkedSdpaQ: 256,
+    anisoPatchMerger: true,
+    c1: 64,
+    stage1Expand: 1.0,
+    actBpe: 2,
+  });
+  assert.equal(rV3Safari128.stage1Limited, false, 'v3_web_140m (72 MiB Stage-1) must NOT be Stage-1 limited on 128 MiB');
+  assert.equal(rV3Safari128.maxDim, 1360, `v3_web_140m on 128 MiB chunkedSdpaQ=256 bounded by attn (1360), got ${rV3Safari128.maxDim}`);
+  assert.equal(rV3Safari128.exceedsHardwareLimit, false);
 
   const rChunkedSafari1024 = computeSafeWebGpuMaxDim({
     backend: 'webgpu',
@@ -1154,6 +1178,47 @@ function testPrecisionSelectorModes() {
   console.log('[PASS] Test 12: Precision selector modes (auto, webgpu_fp16, cpu_fp16/wasm_fp16, cpu)');
 }
 
+async function testWebNnNpuProbeAndProvider() {
+  // 1. Missing navigator.ml -> false
+  assert.equal(await detectWebNnNpu(null), false);
+  assert.equal(await detectWebNnNpu({}), false);
+
+  // 2. navigator.ml.createContext rejects NPU -> false (never falls back to WebNN CPU)
+  const rejectedNav = {
+    ml: {
+      async createContext(opts) {
+        assert.deepEqual(opts, { deviceType: 'npu', powerPreference: 'default' });
+        throw new Error('NPU not available');
+      },
+    },
+  };
+  assert.equal(await detectWebNnNpu(rejectedNav), false);
+
+  // 3. navigator.ml.createContext succeeds for NPU -> true and destroys probe context
+  let destroyed = false;
+  const okNav = {
+    ml: {
+      async createContext(opts) {
+        assert.deepEqual(opts, { deviceType: 'npu', powerPreference: 'default' });
+        return { destroy() { destroyed = true; } };
+      },
+    },
+  };
+  assert.equal(await detectWebNnNpu(okNav), true);
+  assert.equal(destroyed, true);
+
+  // 4. buildOrtExecutionProvider('webnn') returns NPU EP object, not bare 'webnn'
+  assert.deepEqual(buildOrtExecutionProvider('webnn'), {
+    name: 'webnn',
+    deviceType: 'npu',
+    powerPreference: 'default',
+  });
+  assert.equal(buildOrtExecutionProvider('webgpu'), 'webgpu');
+  assert.equal(buildOrtExecutionProvider('wasm'), 'wasm');
+
+  console.log('[PASS] Test 13: detectWebNnNpu strict NPU probe + buildOrtExecutionProvider');
+}
+
 async function main() {
   testSelectV2Target();
   await testDynamicDecodeLoop();
@@ -1167,7 +1232,8 @@ async function main() {
   testSafeWebGpuMaxDim();
   await testZeroLeakMultiPageAndLoopTelemetry();
   testPrecisionSelectorModes();
-  console.log('ALL v2_runtime TESTS PASSED (12/12)');
+  await testWebNnNpuProbeAndProvider();
+  console.log('ALL v2_runtime TESTS PASSED (13/13)');
 }
 
 main().catch((err) => {
