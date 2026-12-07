@@ -536,3 +536,48 @@ def test_generic_jobs_jsonl_cli_list_jobs(tmp_path: Path, capsys):
     assert rc == 0
     out = json.loads(capsys.readouterr().out)
     assert out["total_jobs"] == 1
+
+
+def test_load_pool_nifc_partbooks_20c_first_and_imslp_mss_w2(tmp_path: Path, monkeypatch):
+    """Verify --pool nifc_partbooks prioritizes 20c works first with per-part spines & --pool imslp_mss_w2 loads cleanly."""
+    import json
+    from PIL import Image
+
+    xml_p = tmp_path / "score.musicxml"
+    xml_p.write_bytes(_make_multipart_score_xml([("P1", "Piano", _gen_distinct_part_bars(8, seed=12))]))
+    im19 = tmp_path / "p19.jpg"
+    im20 = tmp_path / "p20.jpg"
+    im_w2 = tmp_path / "pw2.jpg"
+    for im in (im19, im20, im_w2):
+        Image.new("RGB", (100, 140), (240, 240, 240)).save(im)
+    pk0 = tmp_path / "part_00.krn"
+    pk1 = tmp_path / "part_01.krn"
+    pk0.write_text("**kern\n4c\n*-\n", encoding="utf-8")
+    pk1.write_text("**kern\n4e\n*-\n", encoding="utf-8")
+
+    pb_mf = tmp_path / "staged_partbooks_manifest.jsonl"
+    pb_mf.write_text(
+        "\n".join([
+            json.dumps({"work_id": "w_19c", "siglum": "PL-CZ", "era": "19c", "composer": "Chopin", "title": "19c Work", "images": [str(im19)], "part_krns": [str(pk0), str(pk1)], "license": "CC-BY-4.0"}),
+            json.dumps({"work_id": "w_20c", "siglum": "PL-KK", "era": "20c", "composer": "Szymanowski", "title": "20c Work", "images": [str(im20)], "part_krns": [str(pk0), str(pk1)], "license": "CC-BY-4.0"}),
+        ]) + "\n",
+        encoding="utf-8",
+    )
+    w2_mf = tmp_path / "paired_manifest.jsonl"
+    w2_mf.write_text(
+        json.dumps({"work_slug": "ONB_bruckner", "work_title": "Ave Maria", "composer": "Bruckner", "era": "19c", "library": "ONB", "commercial_clean_verified": True, "musicxml_path": str(xml_p), "canvas_paths": [str(im_w2)]}) + "\n",
+        encoding="utf-8",
+    )
+
+    monkeypatch.setattr(ahs, "NIFC_PARTBOOKS_STAGED_JSONL", pb_mf)
+    monkeypatch.setattr(ahs, "IMSLP_MSS_W2_JSONL", w2_mf)
+
+    pb_jobs = ahs._load_pool_jobs("nifc_partbooks", max_pages=10, lazy_xml=True)
+    assert len(pb_jobs) == 2
+    assert pb_jobs[0]["era"] == "20c_21c"  # 20c works prioritized first!
+    assert len(pb_jobs[0]["candidates"]) == 2
+    assert [c["part_id"] for c in pb_jobs[0]["candidates"]] == ["part_00", "part_01"]
+
+    w2_jobs = ahs._load_pool_jobs("imslp_mss_w2", max_pages=10, lazy_xml=True)
+    assert len(w2_jobs) == 1
+    assert w2_jobs[0]["source_archive"] == "imslp_onb_pdm"

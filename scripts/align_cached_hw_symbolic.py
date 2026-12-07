@@ -59,6 +59,8 @@ WIEN_WR_MXL_ROOT = Path(r"D:\tmp\openscore-lieder\scores\Schubert,_Franz\Winterr
 WIEN_W2_JOBS_JSONL = Path(r"D:\tmp\wien_gold_w2\jobs.jsonl")
 POLONA_JOBS_JSONL = Path(r"D:\tmp\polona_paired_gold\jobs.jsonl")
 RISM_BULK_JOBS_JSONL = Path(r"D:\tmp\rism_bulk_gold\jobs.jsonl")
+NIFC_PARTBOOKS_STAGED_JSONL = Path(r"D:\tmp\nifc_partbooks_staged\staged_partbooks_manifest.jsonl")
+IMSLP_MSS_W2_JSONL = Path(r"D:\tmp\imslp_mss_gold_w2\paired_manifest.jsonl")
 ONB_BERG_IMG_DIR = Path(r"D:\tmp\onb_gold1\canvases\10031AC9")
 ONB_BERG_XML = Path(r"D:\tmp\onb_gold1\xml_cache\berg_op3_4st.musicxml")
 ONB_GOLD1_DIR = Path(r"D:\tmp\onb_gold1")
@@ -1395,6 +1397,93 @@ def _load_pool_jobs(pool: str, max_pages: int, *, lazy_xml: bool = False) -> Lis
         _load_jobs_jsonl_file(POLONA_JOBS_JSONL, "polona_pl", "polona_gold")
         _load_jobs_jsonl_file(RISM_BULK_JOBS_JSONL, "rism_pdm", "rism_bulk")
 
+    elif pool == "nifc_partbooks":
+        if NIFC_PARTBOOKS_STAGED_JSONL.is_file():
+            raw_rows = [
+                json.loads(ln)
+                for ln in NIFC_PARTBOOKS_STAGED_JSONL.read_text(encoding="utf-8", errors="ignore").splitlines()
+                if ln.strip()
+            ]
+            # Prioritize 20c_21c works first!
+            raw_rows.sort(key=lambda r: (0 if _infer_era_from_composer_or_tag(r.get("era"), str(r.get("composer") or "")) == "20c_21c" else 1, str(r.get("work_id") or "")))
+            for r in raw_rows:
+                if len(jobs) >= max_pages:
+                    break
+                wid = str(r.get("work_id") or "")
+                title = str(r.get("title") or wid)
+                comp = str(r.get("composer") or "")
+                probe = {"image": wid, "group": wid, "title": title, "composer": comp}
+                if (
+                    _is_blocked_text(wid, title, comp, r.get("license"), r.get("pdf_url"))
+                    or awv.check_eval_blocklist(probe)
+                    or awv.check_vault60_blocklist(probe, vault_bl)
+                ):
+                    continue
+                cands = []
+                for pk in r.get("part_krns") or []:
+                    pk_p = Path(str(pk))
+                    mc = _make_cand(f"nifc_pb_{wid}_{pk_p.stem}", f"{title} ({pk_p.stem})", pk_p, part_id=pk_p.stem)
+                    if mc is not None:
+                        cands.append(mc)
+                if not cands:
+                    continue
+                era = _infer_era_from_composer_or_tag(r.get("era"), comp)
+                for im_str in r.get("images") or []:
+                    if len(jobs) >= max_pages:
+                        break
+                    im_p = Path(str(im_str))
+                    if not im_p.is_file():
+                        continue
+                    jobs.append({
+                        "stem": f"nifcpb_{wid}_{im_p.stem}",
+                        "image": im_p,
+                        "candidates": cands,
+                        "source_archive": f"nifc_partbooks_{str(r.get('siglum') or 'pl').lower()}",
+                        "era": era,
+                        "license": "CC-BY-4.0",
+                        "work_group": f"nifcpb_{wid}",
+                    })
+
+    elif pool == "imslp_mss_w2":
+        if IMSLP_MSS_W2_JSONL.is_file():
+            for ln in IMSLP_MSS_W2_JSONL.read_text(encoding="utf-8", errors="ignore").splitlines():
+                if not ln.strip() or len(jobs) >= max_pages:
+                    break
+                r = json.loads(ln)
+                if r.get("commercial_clean_verified") is False:
+                    continue
+                slug = str(r.get("work_slug") or "")
+                title = str(r.get("work_title") or slug)
+                comp = str(r.get("composer") or "")
+                probe = {"image": slug, "group": slug, "title": title, "composer": comp}
+                if (
+                    _is_blocked_text(slug, title, comp, r.get("rights_detected"), r.get("digital_license"), r.get("digital_source"))
+                    or awv.check_eval_blocklist(probe)
+                    or awv.check_vault60_blocklist(probe, vault_bl)
+                ):
+                    continue
+                xp = Path(str(r.get("musicxml_path") or ""))
+                c = _make_cand(f"imslpw2_{slug}", title, xp)
+                if c is None:
+                    continue
+                era = _infer_era_from_composer_or_tag(r.get("era"), comp)
+                lib = str(r.get("library") or "imslp").lower()
+                for im_str in r.get("canvas_paths") or []:
+                    if len(jobs) >= max_pages:
+                        break
+                    im_p = Path(str(im_str))
+                    if not im_p.is_file():
+                        continue
+                    jobs.append({
+                        "stem": f"imslpw2_{slug}_{im_p.stem}",
+                        "image": im_p,
+                        "candidates": [c],
+                        "source_archive": f"imslp_{lib}_pdm",
+                        "era": era,
+                        "license": "PDM-1.0",
+                        "work_group": f"imslpw2_{slug}",
+                    })
+
     elif pool.startswith("jsonl:"):
         jp = Path(pool[len("jsonl:") :])
         _load_jobs_jsonl_file(jp, jp.parent.name, jp.stem)
@@ -1475,7 +1564,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     ap.add_argument("--preds-dir", type=Path, default=None, help="Optional dir of cached <stem>.bekern.txt predictions (CPU-only!)")
     ap.add_argument(
         "--pool",
-        choices=["wien", "wien_w2", "polona_rism", "onb_berg", "sbb_cached", "onb_gold1", "pdm_cached", "nifc_cached", "nifc_partbooks", "all"],
+        choices=["wien", "wien_w2", "polona_rism", "imslp_mss_w2", "onb_berg", "sbb_cached", "onb_gold1", "pdm_cached", "nifc_cached", "nifc_partbooks", "all"],
         default="all",
     )
     ap.add_argument(
@@ -1498,7 +1587,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     ap.add_argument("--dry-run", action="store_true", help="Inventory target pools on disk without GPU decode")
     args = ap.parse_args(argv)
 
-    all_runnable_pools = ["wien", "wien_w2", "polona_rism", "onb_berg", "sbb_cached", "onb_gold1", "pdm_cached", "nifc_cached"]
+    all_runnable_pools = ["wien", "wien_w2", "polona_rism", "imslp_mss_w2", "onb_berg", "sbb_cached", "onb_gold1", "pdm_cached", "nifc_cached", "nifc_partbooks"]
     if args.jobs_jsonl:
         target_pools = [f"jsonl:{p}" for p in args.jobs_jsonl]
     else:
