@@ -5007,6 +5007,9 @@ _REAL_HW_PHOTO_AUG_DOMAINS = frozenset(
 )
 _SYNTH_HW_DOMAINS = frozenset(("synth_hw", "hw_sim", "hw"))
 _ALL_HW_DOMAINS = _REAL_HW_PHOTO_AUG_DOMAINS | _SYNTH_HW_DOMAINS
+# Historical metal-plate pre_engraved scans receive the same non-destructive phone-photo
+# online augmentations as real_hw_gold (rotation/skew/lighting/camera-photo without double-aging).
+_ARCHIVAL_PHOTO_AUG_DOMAINS = _REAL_HW_PHOTO_AUG_DOMAINS | frozenset(("pre_engraved",))
 
 
 def _estimate_page_edge_fill(arr: np.ndarray) -> Tuple[int, int, int]:
@@ -6357,7 +6360,7 @@ class UniFullPageDataset(Dataset):
 
         if self.augment and eff_aug_prob > 0.0:
             if not _is_pre_degraded_path(img_path):
-                if domain in _REAL_HW_PHOTO_AUG_DOMAINS:
+                if domain in _ARCHIVAL_PHOTO_AUG_DOMAINS:
                     hw_photo_p = (
                         self.real_hw_photo_aug_prob
                         if self.real_hw_photo_aug_prob is not None

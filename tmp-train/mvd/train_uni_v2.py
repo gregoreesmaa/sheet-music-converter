@@ -4293,6 +4293,28 @@ STRATIFIED_FULLPAGE_WEIGHTS_V11_ITER26: Dict[str, float] = {
     "neg_control": 0.070,
 }
 
+# Iter 28 preset (100% exact-GT SFT: zero real_hw_pseudo; dedicated pre_engraved with HW-like
+# ~7x augmented sampling + dedicated non_musescore_engraved bucket to crush delta_engraver=+33.06):
+STRATIFIED_FULLPAGE_WEIGHTS_V12_ITER28: Dict[str, float] = {
+    "real_hw_archival": 0.080,
+    "pre_engraved": 0.050,
+    "non_musescore_engraved": 0.130,
+    "legacy_printed": 0.170,
+    "orchestral_8plus": 0.050,
+    "synth_hw_3plus": 0.290,
+    "synth_hw_1_2": 0.160,
+    "neg_control": 0.070,
+}
+
+_NON_MUSESCORE_ENGRAVED_MARKERS: Tuple[str, ...] = (
+    "verovio",
+    "lilypond",
+    "mutopia",
+    "dorico",
+    "sibelius",
+    "finale",
+)
+
 _STITCHED_HW_MARKERS: Tuple[str, ...] = (
     "1s2s",
     "stitched",
@@ -4378,15 +4400,21 @@ def classify_fullpage_bucket_v2(
     fold_stitched_to_archival: bool = False,
     beks: Any = None,
     split_iter24_buckets: bool = False,
+    split_iter28_buckets: bool = False,
+    engraver: str = "",
 ) -> str:
-    """Classify a full-page sample, optionally splitting archival/stitched/pseudo HW, synth_hw staff tiers, orchestral/printed_tails & neg_control."""
+    """Classify a full-page sample, optionally splitting archival/stitched/pseudo HW, synth_hw staff tiers, pre_engraved, non_musescore_engraved, orchestral/printed_tails & neg_control."""
     dom = str(domain or "").strip().lower()
     p_str = str(img_path).replace("\\", "/").lower()
+    eng = str(engraver or "").strip().lower()
     if support_v3_buckets:
         if _is_neg_control_row(img_path, domain):
             return "neg_control"
         if _is_pseudo_hw_row(img_path, domain):
             return "real_hw_pseudo"
+    if split_iter28_buckets:
+        if dom == "pre_engraved" or "pre_engraved" in p_str or "nifc_engraved" in p_str:
+            return "pre_engraved"
     base = classify_fullpage_bucket(img_path, domain)
     if split_iter24_buckets and base != "real_hw":
         if (
@@ -4397,9 +4425,12 @@ def classify_fullpage_bucket_v2(
         ):
             return "orchestral_8plus"
         if (
-            dom == "printed_tails"
-            or "iter24_printed_tails" in p_str
-            or "printed_tails" in p_str
+            not split_iter28_buckets
+            and (
+                dom == "printed_tails"
+                or "iter24_printed_tails" in p_str
+                or "printed_tails" in p_str
+            )
         ):
             return "printed_tails"
     if split_synth_hw_staves:
@@ -4415,6 +4446,13 @@ def classify_fullpage_bucket_v2(
         if "3plus" in p_str or "3plus" in dom or _bekern_header_staff_count(beks) >= 3:
             return "synth_hw_3plus"
         return "synth_hw_1_2"
+    if split_iter28_buckets and base not in ("real_hw", "synth_hw"):
+        if (
+            dom == "non_musescore_engraved"
+            or (eng and eng not in ("musescore", "musescore4", "unknown"))
+            or any(tok in p_str for tok in _NON_MUSESCORE_ENGRAVED_MARKERS)
+        ):
+            return "non_musescore_engraved"
     if fold_printed_to_legacy and base in ("multi_renderer_printed", "rare_printed"):
         return "legacy_printed"
     return base
@@ -4437,6 +4475,8 @@ class ArchivalStratifiedFullPageSampler(StratifiedFullPageSampler):
         preset_norm = str(preset or "v2").strip().lower()
         if weights is not None:
             raw_weights = dict(weights)
+        elif preset_norm == "v12_iter28":
+            raw_weights = dict(STRATIFIED_FULLPAGE_WEIGHTS_V12_ITER28)
         elif preset_norm == "v11_iter26":
             raw_weights = dict(STRATIFIED_FULLPAGE_WEIGHTS_V11_ITER26)
         elif preset_norm == "v10_iter24":
@@ -4462,20 +4502,25 @@ class ArchivalStratifiedFullPageSampler(StratifiedFullPageSampler):
         support_v3 = (
             preset_norm in (
                 "v3", "v4_hw70", "v5_iter16_24k", "v5_iter16b_24k",
-                "v6_hw85", "v7_hw85_full", "v8_iter20_pure", "v9_iter23", "v10_iter24", "v11_iter26",
+                "v6_hw85", "v7_hw85_full", "v8_iter20_pure", "v9_iter23", "v10_iter24", "v11_iter26", "v12_iter28",
             )
             or "real_hw_pseudo" in raw_weights
             or "neg_control" in raw_weights
         )
         split_synth_staves = (
-            preset_norm in ("v9_iter23", "v10_iter24", "v11_iter26")
+            preset_norm in ("v9_iter23", "v10_iter24", "v11_iter26", "v12_iter28")
             or "synth_hw_3plus" in raw_weights
             or "synth_hw_1_2" in raw_weights
         )
         split_iter24 = (
-            preset_norm in ("v10_iter24", "v11_iter26")
+            preset_norm in ("v10_iter24", "v11_iter26", "v12_iter28")
             or "orchestral_8plus" in raw_weights
             or "printed_tails" in raw_weights
+        )
+        split_iter28 = (
+            preset_norm == "v12_iter28"
+            or "pre_engraved" in raw_weights
+            or "non_musescore_engraved" in raw_weights
         )
         fold_printed = split_synth_staves and (
             "multi_renderer_printed" not in raw_weights and "rare_printed" not in raw_weights
@@ -4485,10 +4530,18 @@ class ArchivalStratifiedFullPageSampler(StratifiedFullPageSampler):
         self.raw_weights: Dict[str, float] = dict(raw_weights)
         self.buckets: Dict[str, List[int]] = {k: [] for k in raw_weights}
         for idx, entry in enumerate(pairs):
-            dom = str(entry[2]) if len(entry) > 2 else ""
-            beks = entry[1] if len(entry) > 1 else None
+            if isinstance(entry, dict):
+                img_p = entry.get("image", "")
+                dom = str(entry.get("domain") or "")
+                beks = entry.get("bekerns")
+                eng = str(entry.get("engraver") or "")
+            else:
+                img_p = entry[0]
+                dom = str(entry[2]) if len(entry) > 2 else ""
+                beks = entry[1] if len(entry) > 1 else None
+                eng = ""
             bname = classify_fullpage_bucket_v2(
-                entry[0],
+                img_p,
                 dom,
                 split_archival_hw=True,
                 support_v3_buckets=support_v3,
@@ -4497,6 +4550,8 @@ class ArchivalStratifiedFullPageSampler(StratifiedFullPageSampler):
                 fold_stitched_to_archival=fold_stitched,
                 beks=beks,
                 split_iter24_buckets=split_iter24,
+                split_iter28_buckets=split_iter28,
+                engraver=eng,
             )
             self.buckets.setdefault(bname, []).append(idx)
         active = {
@@ -5136,7 +5191,7 @@ def _build_datasets_and_iters(
             if strat_preset is None:
                 strat_preset = "v2" if bool(getattr(args, "split_archival_hw", False)) else "v1"
             strat_preset = str(strat_preset).strip().lower()
-            if strat_preset in ("v2", "v3", "v4_hw70", "v5_iter16_24k", "v5_iter16b_24k", "v6_hw85", "v7_hw85_full", "v8_iter20_pure", "v9_iter23", "v10_iter24", "v11_iter26"):
+            if strat_preset in ("v2", "v3", "v4_hw70", "v5_iter16_24k", "v5_iter16b_24k", "v6_hw85", "v7_hw85_full", "v8_iter20_pure", "v9_iter23", "v10_iter24", "v11_iter26", "v12_iter28"):
                 fp_strat_sampler: Optional[StratifiedFullPageSampler] = ArchivalStratifiedFullPageSampler(
                     fp_tr, preset=strat_preset, max_image_repeats=max_image_repeats
                 )
@@ -7463,9 +7518,9 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--stratified-fullpage", action="store_true", default=True)
     p.add_argument(
         "--stratified-preset",
-        choices=["v1", "v2", "v3", "v4_hw70", "v5_iter16_24k", "v5_iter16b_24k", "v6_hw85", "v7_hw85_full", "v8_iter20_pure", "v9_iter23", "v10_iter24", "v11_iter26"],
+        choices=["v1", "v2", "v3", "v4_hw70", "v5_iter16_24k", "v5_iter16b_24k", "v6_hw85", "v7_hw85_full", "v8_iter20_pure", "v9_iter23", "v10_iter24", "v11_iter26", "v12_iter28"],
         default=None,
-        help="Stratified full-page weight preset: v1..v10_iter24, v11_iter26 (8-bucket Iter 26 mix: 6.5% archival, 9.5% pseudo, 29% synth_hw_3plus, 16% synth_hw_1_2, 5% orchestral_8plus, 3% printed_tails, 24% legacy_printed, 7% neg_control)",
+        help="Stratified full-page weight preset: v1..v11_iter26, v12_iter28 (100%% exact-GT 8-bucket Iter 28 mix: 8%% archival HW, 5%% pre_engraved, 13%% non_musescore_engraved, 17%% legacy_printed, 5%% orchestral_8plus, 29%% synth_hw_3plus, 16%% synth_hw_1_2, 7%% neg_control)",
     )
     p.add_argument(
         "--real-substrate-dir",
