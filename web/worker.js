@@ -35,6 +35,7 @@ import {
 } from './text_decoder_runtime.js';
 import { shouldForwardClientLog } from './log_filter.js';
 import { buildStagePayload } from './stage_log.js';
+import { fetchModelArtifact } from './model_store.js';
 
 const ORT_CDN_BASE = 'https://cdn.jsdelivr.net/npm/onnxruntime-web@1.23.2/dist/';
 const ORT_ESM_URL = `${ORT_CDN_BASE}ort.webgpu.min.mjs`;
@@ -2881,13 +2882,46 @@ export function buildOrtExecutionProvider(provider) {
   return provider;
 }
 
+function resolveModelStoreMeta(providerLabel) {
+  const modelKey = String(state.modelRoot || 'models').replace(/^\.\//, '');
+  const m = state.v2Manifest;
+  const t = m?.targets?.[providerLabel] || m?.targets?.webgpu || m?.targets?.cpu || null;
+  const versionTag = String(
+    m?.version ||
+    m?.checkpoint_sha ||
+    t?.total_bytes ||
+    m?.schema_version ||
+    'v1',
+  );
+  return { modelKey, versionTag };
+}
+
 async function createOrtSession(ort, url, provider, extraOpts = {}) {
-  return await ort.InferenceSession.create(url, {
+  const sessionOpts = {
     executionProviders: [buildOrtExecutionProvider(provider)],
     graphOptimizationLevel: 'all',
     logSeverityLevel: 3,
     ...extraOpts,
-  });
+  };
+  let modelInput = url;
+  let cacheSource = 'direct';
+  if (typeof url === 'string' && typeof fetch === 'function') {
+    try {
+      const providerLabel = typeof provider === 'string' ? provider : (provider?.name || 'unknown');
+      const { modelKey, versionTag } = resolveModelStoreMeta(providerLabel);
+      const art = await fetchModelArtifact(url, { modelKey, versionTag });
+      if (art?.bytes && art.bytes.byteLength > 0) {
+        modelInput = art.bytes;
+        cacheSource = art.source;
+      }
+    } catch (_) {
+      // Fall back cleanly to URL-based session creation if fetchModelArtifact fails.
+      modelInput = url;
+      cacheSource = 'direct';
+    }
+  }
+  const session = await ort.InferenceSession.create(modelInput, sessionOpts);
+  return { session, cacheSource };
 }
 
 // Timed wrapper: POSTs `stage=session-create ok=<bool> tag=<encoder|decoder>
@@ -2896,8 +2930,14 @@ async function createOrtSessionTimed(ort, url, provider, extraOpts = {}, tag = '
   const providerLabel = typeof provider === 'string' ? provider : (provider?.name || 'unknown');
   const t0 = performance.now();
   try {
-    const session = await createOrtSession(ort, url, provider, extraOpts);
-    sendStageLog('session-create', { ok: true, tag, provider: providerLabel, ms: Math.round(performance.now() - t0) });
+    const { session, cacheSource } = await createOrtSession(ort, url, provider, extraOpts);
+    sendStageLog('session-create', {
+      ok: true,
+      tag,
+      provider: providerLabel,
+      cacheSource,
+      ms: Math.round(performance.now() - t0),
+    });
     return session;
   } catch (err) {
     const formatted = formatOrtError(err, { stage: 'session-create', backend: providerLabel });

@@ -1219,6 +1219,101 @@ async function testWebNnNpuProbeAndProvider() {
   console.log('[PASS] Test 13: detectWebNnNpu strict NPU probe + buildOrtExecutionProvider');
 }
 
+function testSymmetricInt4WebGpuAllowed() {
+  // 1. Symmetric INT4 (`quant_format: "int4_sym_b64"`) IS allowed on WebGPU auto-select!
+  const manifestSym = {
+    schema_version: 2,
+    arch: 'uni_omr_v2',
+    targets: {
+      webgpu: {
+        encoder_file: 'webgpu/enc_q4sym.onnx',
+        decoder_file: 'webgpu/dec_q4sym.onnx',
+        quant_format: 'int4_sym_b64',
+        kv_mode: 'dynamic_slice',
+        mtp_k: 4,
+      },
+      cpu: {
+        encoder_file: 'cpu/enc_int8.onnx',
+        decoder_file: 'cpu/dec_int8.onnx',
+        quant_format: 'int8_dynamic',
+        kv_mode: 'dynamic_slice',
+        mtp_k: 4,
+      },
+    },
+  };
+  const selSym = selectV2Target(manifestSym, { webgpu: true, shaderF16: false }, 'auto');
+  assert.equal(selSym.target, 'webgpu');
+  assert.equal(selSym.executionProvider, 'webgpu');
+  assert.equal(selSym.quantFormat, 'int4_sym_b64');
+  assert.equal(selSym.precision, 'int4');
+
+  // 2. `is_symmetric: true` flag also allows WebGPU auto-select
+  const manifestSymFlag = {
+    schema_version: 3,
+    arch: 'uni_omr_v3',
+    targets: {
+      webgpu: {
+        encoder_file: 'webgpu/enc_q4.onnx',
+        decoder_file: 'webgpu/dec_q4.onnx',
+        quant_format: 'int4',
+        is_symmetric: true,
+        kv_mode: 'dynamic_slice',
+      },
+      cpu: {
+        encoder_file: 'cpu/enc_int8.onnx',
+        decoder_file: 'cpu/dec_int8.onnx',
+        quant_format: 'int8_dynamic',
+      },
+    },
+  };
+  const selSymFlag = selectV2Target(manifestSymFlag, { webgpu: true, shaderF16: false }, 'auto');
+  assert.equal(selSymFlag.target, 'webgpu');
+  assert.equal(selSymFlag.encoderFile, 'webgpu/enc_q4.onnx');
+
+  // 3. Legacy asymmetric INT4 (`quant_format: "int4"` without `is_symmetric`) remains BARRED!
+  const manifestAsym = {
+    schema_version: 2,
+    arch: 'uni_omr_v2',
+    targets: {
+      webgpu: {
+        encoder_file: 'webgpu/enc_asym.onnx',
+        decoder_file: 'webgpu/dec_asym.onnx',
+        quant_format: 'int4_asym',
+      },
+      cpu: {
+        encoder_file: 'cpu/enc_int8.onnx',
+        decoder_file: 'cpu/dec_int8.onnx',
+        quant_format: 'int8_dynamic',
+      },
+    },
+  };
+  const selAsym = selectV2Target(manifestAsym, { webgpu: true, shaderF16: true }, 'auto');
+  assert.equal(selAsym.target, 'cpu', 'Legacy asymmetric int4 must stay barred from WebGPU auto-select');
+
+  // 4. Explicit `unsupported: ["webgpu"]` still bars even `int4_sym_b64`
+  const manifestFlagBarred = {
+    schema_version: 2,
+    arch: 'uni_omr_v2',
+    targets: {
+      webgpu: {
+        encoder_file: 'webgpu/enc_q4sym.onnx',
+        decoder_file: 'webgpu/dec_q4sym.onnx',
+        quant_format: 'int4_sym_b64',
+        unsupported: ['webgpu'],
+      },
+      cpu: {
+        encoder_file: 'cpu/enc_int8.onnx',
+        decoder_file: 'cpu/dec_int8.onnx',
+        quant_format: 'int8_dynamic',
+      },
+    },
+  };
+  const selFlagBarred = selectV2Target(manifestFlagBarred, { webgpu: true, shaderF16: true }, 'auto');
+  assert.equal(selFlagBarred.target, 'cpu');
+
+  console.log('[PASS] Test 14: int4_sym_b64 & is_symmetric allowed on WebGPU while legacy asymmetric int4 stays barred');
+}
+
 async function main() {
   testSelectV2Target();
   await testDynamicDecodeLoop();
@@ -1233,7 +1328,8 @@ async function main() {
   await testZeroLeakMultiPageAndLoopTelemetry();
   testPrecisionSelectorModes();
   await testWebNnNpuProbeAndProvider();
-  console.log('ALL v2_runtime TESTS PASSED (13/13)');
+  testSymmetricInt4WebGpuAllowed();
+  console.log('ALL v2_runtime TESTS PASSED (14/14)');
 }
 
 main().catch((err) => {

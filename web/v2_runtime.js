@@ -42,17 +42,27 @@ function isWebGpuFlagBarred(entry) {
   return Array.isArray(e.unsupported) && e.unsupported.map(String).includes('webgpu');
 }
 
+function isSymmetricInt4(entry) {
+  const e = entry || {};
+  if (e.is_symmetric === true) return true;
+  const q = String(e.quant_format || '').toLowerCase();
+  return q.includes('int4_sym');
+}
+
 function isWebGpuBarred(entry) {
   // P1-5 disposition: an entry is barred from WebGPU *auto-select* when the
   // deployer flagged it (`unsupported: ["webgpu"]`, e.g. the relabeled
-  // `webgpu_legacy_broken` int4 entries) OR when serving it would load INT4
-  // MatMulNBits weights (JSEP throws `cannot convert shape` on zp-dim-6
-  // K=384 nodes on all real clients — see
-  // D:/tmp/iter15-browser/06-gpu-failure.md). Explicit `?backend=webgpu` /
-  // `?backend=webgpu_fp16` force paths bypass this bar (keeps the ORT-bump
-  // re-test reachable).
+  // `webgpu_legacy_broken` int4 entries) OR when serving it would load legacy
+  // asymmetric INT4 MatMulNBits weights (JSEP throws `cannot convert shape` on
+  // zp-dim-6 K=384 nodes on all real clients — see
+  // D:/tmp/iter15-browser/06-gpu-failure.md). Symmetric INT4 (`int4_sym_b64` /
+  // `is_symmetric: true`) omits zero-points and runs natively on WebGPU!
+  // Explicit `?backend=webgpu` / `?backend=webgpu_fp16` force paths bypass this bar.
   if (isWebGpuFlagBarred(entry)) return true;
-  return inferPrecision((entry || {}).quant_format) === 'int4';
+  if (inferPrecision((entry || {}).quant_format) === 'int4') {
+    return !isSymmetricInt4(entry);
+  }
+  return false;
 }
 
 function buildTargetSelection(targetName, entry, overrides = {}) {
