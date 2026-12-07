@@ -507,3 +507,32 @@ def test_stage_b_tf_refine_selects_true_split_and_enforces_margin(tmp_path: Path
     )
     assert m_flat.encode_calls == 1
     assert res_flat is None
+
+
+def test_generic_jobs_jsonl_cli_list_jobs(tmp_path: Path, capsys):
+    """Verify --jobs-jsonl <path> --list-jobs loads arbitrary jobs.jsonl files with guardrails."""
+    import json
+    from PIL import Image
+
+    xml_p = tmp_path / "score.musicxml"
+    xml_p.write_bytes(_make_multipart_score_xml([("P1", "Piano", _gen_distinct_part_bars(8, seed=9))]))
+    im_p = tmp_path / "p001.jpg"
+    Image.new("RGB", (100, 140), (240, 240, 240)).save(im_p)
+
+    jp = tmp_path / "custom_jobs.jsonl"
+    jp.write_text(
+        json.dumps({
+            "stem": "polona_szymanowski_p001",
+            "image": str(im_p),
+            "candidates": [{"cand_id": "c1", "title": "Szymanowski", "digital_path": str(xml_p)}],
+            "source_archive": "polona_pl",
+            "era": "20c_21c",
+            "license": "PDM-1.0",
+            "work_group": "polona_szym",
+        }) + "\n",
+        encoding="utf-8",
+    )
+    rc = ahs.main(["--jobs-jsonl", str(jp), "--list-jobs"])
+    assert rc == 0
+    out = json.loads(capsys.readouterr().out)
+    assert out["total_jobs"] == 1
