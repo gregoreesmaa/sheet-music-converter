@@ -42,23 +42,102 @@ PHOTO_DEGRADE_BIN = REPO_ROOT / "data-gen" / "photo-degrade" / "target" / "relea
 
 # (tag, default_path, forced_domain, forced_layer_mask, is_synth_capped)
 DEFAULT_WAVES: List[Tuple[str, Path, Optional[str], Optional[int], bool]] = [
-    ("nifc_wave1_2", Path(r"D:\tmp\nifc_wave2\nifc_wave1_2_combined_65_35.jsonl"), "real_hw_gold", None, False),
-    ("nifc_anon_19c", Path(r"D:\tmp\nifc_anon_19c\nifc_anon_19c_gold.jsonl"), "real_hw_gold", None, False),
+    # Clean-filtered NIFC full-score GOLD (w1+w2+w3+anon_19c, excl. w4 partbooks, HWSplit-QA-03/04/05 filtered, 65/35 photo-packed)
+    ("nifc_all_clean", Path(r"D:\tmp\nifc_all_clean_gold_65_35.jsonl"), "real_hw_gold", None, False),
     ("imslp_sbb_gold1", Path(r"D:\tmp\imslp_sbb_wien_gold1\gold_pages.jsonl"), "real_hw_gold", None, False),
     ("onb_gold1", Path(r"D:\tmp\onb_gold1\onb_wave1_gold.jsonl"), "real_hw_gold", None, False),
-    ("symbolic_hw_gold_w1", Path(r"D:\tmp\symbolic_hw_gold\symbolic_gold_w1_65_35.jsonl"), "real_hw_gold", 14, False),
-    ("nifc_wave3", Path(r"D:\tmp\nifc_wave3\nifc_wave3_gold.jsonl"), "real_hw_gold", None, False),
+    # HWSplit-QA-06/07 filtered GPU Symbolic GOLD W1 (65/35 photo-packed)
+    ("symbolic_hw_gold_w1_clean", Path(r"D:\tmp\symbolic_hw_gold\symbolic_gold_w1_clean_65_35.jsonl"), "real_hw_gold", 14, False),
+    # Near-GOLD fixed_b ONLY (2/2 = 100% eyeball PASS; fixed_a 0/4 PASS is hard-quarantined!)
+    ("near_gold_fixed_b", Path(r"D:\tmp\near_gold_eyeball_audit\fixed_b\promoted_fixed_b_real_hw_gold.jsonl"), "real_hw_gold", None, False),
+    ("megacorp_gold_v3", Path(r"D:\tmp\megacorp_gold_v3\manifest.jsonl"), None, None, False),
+    ("megacorp_gold_v4", Path(r"D:\tmp\megacorp_gold_v4\manifest.jsonl"), None, None, False),
+    ("ossq_omr_gold", Path(r"D:\tmp\ossq_omr\ossq_gold_65_35.jsonl"), "real_hw_gold", None, False),
     ("nifc_engraved_w1", Path(r"D:\tmp\nifc_engraved_wave1\nifc_engraved_wave1_65_35.jsonl"), "pre_engraved", None, False),
     ("nifc_engraved_w2", Path(r"D:\tmp\nifc_engraved_wave2\nifc_engraved_wave2_65_35.jsonl"), "pre_engraved", None, False),
     ("mutopia_w1", Path(r"D:\tmp\mutopia_wave1\mutopia_wave1_engraved.jsonl"), "printed", None, False),
     ("verovio_w1", Path(r"D:\tmp\verovio_engraved_wave1\verovio_wave1_65_35.jsonl"), "printed", None, False),
     ("lilypond_pdmx_w1", Path(r"D:\tmp\lilypond_pdmx_wave1\lilypond_pdmx_wave1_65_35.jsonl"), "printed", None, False),
     ("wave15b", Path(r"D:\tmp\real-hw-pseudolabels-v4-wave15b\manifest_wave15b_pruned_65_35.jsonl"), "real_hw_pseudo", 14, False),
-    ("exp_d21", Path(r"D:\tmp\exp_d21_unpacked\manifest_exp_d21_local.jsonl"), "hw_sim", None, True),
-    ("exp_d22b", Path(r"D:\tmp\exp_d22b_unpacked\manifest_exp_d22b_local.jsonl"), "hw_sim", None, True),
-    ("exp_d23", Path(r"D:\tmp\exp_d23_unpacked\manifest_exp_d23_local.jsonl"), "hw_sim", None, True),
-    ("exp_d24", Path(r"D:\tmp\exp_d24_unpacked\manifest_exp_d24_local.jsonl"), "hw_sim", None, True),
+    # EXP-D17..D24 are HARD-QUARANTINED (hw-score-sim Bug B, commit 461f8b55..Round 44: missing dots on non-accidental notes).
+    # Only post-Round-45 EXP-D25+ is eligible for iter28 synth_hw rotation.
+    ("exp_d25", Path(r"D:\tmp\exp_d25_unpacked\manifest_exp_d25_local.jsonl"), "hw_sim", None, True),
 ]
+
+SYMBOLIC_HW_GOLD_DIR = Path(r"D:\tmp\symbolic_hw_gold")
+
+HWSPLIT_QA_QUARANTINE_TOKENS = (
+    "exp_u01_interior_gold_promoted",
+    "exp_u01_interior_gold_wave2",
+    "gold_dp_bekern_ranked_v1",
+    "iter26_ng_hw",
+    "rism_gold_modelfree_v2",
+    "megacorpus_gold_harvest",
+    "nifc_wave4_partbooks",
+    "/nifc_wave4/",
+    "promoted_fixed_a",
+    "/fixed_a/",
+)
+
+
+def _is_hwsplit_qa_quarantined(row: Dict[str, Any]) -> bool:
+    """Hard quarantine for 0%-PASS legacy pixel-DP real_hw_gold waves (10-agent HWSplit-QA)."""
+    dom = str(row.get("domain") or "").lower()
+    if dom != "real_hw_gold":
+        return False
+    if str(row.get("neargold_merge_source") or "").strip().lower() == "fixed_a":
+        return True
+    blob = " ".join(
+        str(row.get(k) or "")
+        for k in ("image", "source", "source_id", "generator", "group", "_origin_stream")
+    ).lower().replace("\\", "/")
+    return any(tok in blob for tok in HWSPLIT_QA_QUARANTINE_TOKENS)
+
+
+BUG_B_QUARANTINED_HWSIM_TOKENS = (
+    "461f8b5",
+    "7f25422",
+    "9ccd127",
+    "286d532",
+    "ee34a46",
+    "fbe2926",
+    "73e90bb",
+    "/exp_d17",
+    "/exp_d18",
+    "/exp_d19",
+    "/exp_d20",
+    "/exp_d21",
+    "/exp_d22",
+    "/exp_d23",
+    "/exp_d24",
+)
+
+
+def _is_hwsim_bug_b_quarantined(row: Dict[str, Any]) -> bool:
+    dom = str(row.get("domain") or "").lower()
+    if dom not in ("hw_sim", "synth_hw"):
+        return False
+    gen = str(row.get("generator") or row.get("generator_version") or "").lower()
+    img = str(row.get("image") or "").lower().replace("\\", "/")
+    return any(tok in gen or tok in img for tok in BUG_B_QUARANTINED_HWSIM_TOKENS)
+
+
+def discover_extra_symbolic_gold_waves(
+    existing_paths: Sequence[Path],
+    symbolic_dir: Path = SYMBOLIC_HW_GOLD_DIR,
+) -> List[Tuple[str, Path, Optional[str], Optional[int], bool]]:
+    """Auto-discover any incoming symbolic_gold_w*_65_35.jsonl pools from Agent 2 (skip raw unfiltered w1)."""
+    if not symbolic_dir.is_dir():
+        return []
+    seen = {str(p).lower() for p in existing_paths}
+    extra: List[Tuple[str, Path, Optional[str], Optional[int], bool]] = []
+    for cand in sorted(symbolic_dir.glob("symbolic_gold_w*_65_35.jsonl")):
+        if cand.name.lower() == "symbolic_gold_w1_65_35.jsonl":
+            continue  # Superseded by HWSplit-QA-06/07 filtered symbolic_gold_w1_clean_65_35.jsonl
+        if str(cand).lower() not in seen:
+            extra.append((cand.stem, cand, "real_hw_gold", 14, False))
+            seen.add(str(cand).lower())
+    return extra
 
 QUARANTINE_SUBSTRINGS = (
     "gallica",
@@ -283,6 +362,8 @@ def build_iter28_manifest(
         "dedup_sha256": 0,
         "missing_file": 0,
         "quarantine_blocked": 0,
+        "hw_sim_bug_b_quarantined": 0,
+        "hwsplit_qa_quarantined": 0,
         "license_blocked": 0,
         "eval_blocklist_blocked": 0,
         "vault60_blocked": 0,
@@ -316,11 +397,19 @@ def build_iter28_manifest(
             if forced_lm is not None:
                 rec["layer_mask"] = int(forced_lm)
             rec["era"] = _norm_era(rec.get("era") or rec.get("era_bucket"))
+            if _is_hwsim_bug_b_quarantined(rec):
+                stats["hw_sim_bug_b_quarantined"] += 1
+                continue
+            if _is_hwsplit_qa_quarantined(rec):
+                stats["hwsplit_qa_quarantined"] += 1
+                continue
 
             img_str = str(rec.get("image") or "").strip()
             if not img_str:
                 stats["missing_file"] += 1
                 continue
+            if not str(rec.get("capture") or "").strip():
+                rec["capture"] = "photo" if Path(img_str).name.lower().endswith("_photo.jpg") else "clean"
             img_key = b27._norm_path(img_str)
             if img_key in seen_images:
                 stats["dedup_image"] += 1
@@ -555,6 +644,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     args = ap.parse_args(argv)
 
     waves = list(DEFAULT_WAVES)
+    waves.extend(discover_extra_symbolic_gold_waves([w[1] for w in waves]))
     for spec in args.extra_wave:
         if "=" not in spec:
             raise ValueError(f"--extra-wave must be TAG=PATH, got {spec!r}")

@@ -737,6 +737,32 @@ def canonicalize_row(
         stats["rej:missing_image"] += 1
         return None
 
+    # Hard quarantine for 0%-PASS legacy pixel-DP real_hw_gold waves (HWSplit-QA 10-agent audit):
+    # exp_u01_interior_gold_promoted/wave2, gold_dp_bekern_ranked_v1, iter26_ng_hw,
+    # rism_gold_modelfree_v2, megacorpus_gold_harvest, Near-GOLD fixed_a, nifc_wave4_partbooks.
+    if domain == "real_hw_gold":
+        _hwg_blob = " ".join(
+            str(raw.get(k) or "")
+            for k in ("image", "source", "source_id", "generator", "neargold_merge_source", "group")
+        ).lower().replace("\\", "/")
+        _HWSPLIT_QA_QUARANTINE_TOKENS = (
+            "exp_u01_interior_gold_promoted",
+            "exp_u01_interior_gold_wave2",
+            "gold_dp_bekern_ranked_v1",
+            "iter26_ng_hw",
+            "rism_gold_modelfree_v2",
+            "megacorpus_gold_harvest",
+            "nifc_wave4_partbooks",
+            "nifc_wave4/",
+            "promoted_fixed_a",
+            "/fixed_a/",
+        )
+        if str(raw.get("neargold_merge_source") or "").strip().lower() == "fixed_a" or any(
+            tok in _hwg_blob for tok in _HWSPLIT_QA_QUARANTINE_TOKENS
+        ):
+            stats["rej:hwsplit_qa_pixel_dp_quarantined"] += 1
+            return None
+
     # Check bekern-full purity
     has_harm = False
     s0_head = ""

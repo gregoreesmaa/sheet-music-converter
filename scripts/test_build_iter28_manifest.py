@@ -161,27 +161,27 @@ def test_rotate_oldest_25pct_hw_sim_eviction_and_replacement(tmp_path: Path):
     base_p = tmp_path / "base_rot.jsonl"
     base_p.write_text("\n".join(json.dumps(r) for r in base_rows) + "\n", encoding="utf-8")
 
-    # New EXP-D23 wave with 5 fresh VARIANCE v5 rows (3 20c_21c + 2 19c)
-    d23_dir = tmp_path / "exp_d23_unpacked"
-    d23_dir.mkdir(exist_ok=True)
-    d23_rows = []
+    # New post-Round-45 EXP-D25 wave with 5 fresh VARIANCE v5 rows (3 20c_21c + 2 19c)
+    d25_dir = tmp_path / "exp_d25_unpacked"
+    d25_dir.mkdir(exist_ok=True)
+    d25_rows = []
     for j in range(5):
-        im = _make_dummy_img(d23_dir / f"d23_{j}.png")
-        d23_rows.append({
+        im = _make_dummy_img(d25_dir / f"d25_{j}.png")
+        d25_rows.append({
             "image": str(im),
             "bekerns": [str(bk_ok)],
             "domain": "hw_sim",
             "era": "20c_21c" if j < 3 else "19c",
             "capture": "photo" if j < 3 else "clean",
             "license": "CC0-1.0",
-            "source_id": f"exp_d23_{j}",
+            "source_id": f"exp_d25_{j}",
         })
-    d23_p = tmp_path / "exp_d23.jsonl"
-    d23_p.write_text("\n".join(json.dumps(r) for r in d23_rows) + "\n", encoding="utf-8")
+    d25_p = tmp_path / "exp_d25.jsonl"
+    d25_p.write_text("\n".join(json.dumps(r) for r in d25_rows) + "\n", encoding="utf-8")
 
     rows, summary = b28.build_iter28_manifest(
         base_manifest=base_p,
-        wave_specs=[("exp_d23", d23_p, "hw_sim", None, True)],
+        wave_specs=[("exp_d25", d25_p, "hw_sim", None, True)],
         rotate_oldest_hw_sim_pct=0.25,
         validate_gt=True,
     )
@@ -190,7 +190,44 @@ def test_rotate_oldest_25pct_hw_sim_eviction_and_replacement(tmp_path: Path):
     # All 5 evicted rows MUST come from the oldest wave (iter20_prep)!
     assert st["hw_sim_rotated_out_by_wave"] == {"iter20": 5}
     assert all("iter20_prep" not in r["image"] for r in rows)
-    assert sum(1 for r in rows if "exp_d23_unpacked" in r["image"]) == 5
+    assert sum(1 for r in rows if "exp_d25_unpacked" in r["image"]) == 5
     assert len(rows) == 20  # Size stayed constant (5 evicted, 5 fresh added)
     assert 50.0 <= summary["synth_hw_20c_21c_pct"] <= 65.0
     assert summary["gates"]["all_gates_pass"] is True
+
+
+def test_build_iter28_bug_b_and_hwsplit_qa_quarantine(tmp_path: Path):
+    """Ensure Bug-B EXP-D17..D24 AND 0%-PASS HWSplit-QA pixel-DP waves are hard-blocked while fixed_b passes."""
+    bk_ok = _make_bekern(
+        tmp_path / "q_ok_s00.txt",
+        "<schema:full> <part> <staff-def> clef-G-2 key+0 time-4-4 voice-1 quarter C 4 bar",
+    )
+    bad_d18_dir = tmp_path / "exp_d18_unpacked"
+    bad_d18_dir.mkdir(exist_ok=True)
+    im_d18 = _make_dummy_img(bad_d18_dir / "tab_0.png")
+    im_u01 = _make_dummy_img(tmp_path / "u01.png")
+    im_fa = _make_dummy_img(tmp_path / "fa.png")
+    im_fb = _make_dummy_img(tmp_path / "fb_photo.jpg")
+    im_fb2 = _make_dummy_img(tmp_path / "fb2_photo.jpg")
+    im_fb3 = _make_dummy_img(tmp_path / "fb3.jpg")
+    im_w4 = _make_dummy_img(tmp_path / "w4.png")
+
+    base_rows = [
+        {"image": str(im_d18), "bekerns": [str(bk_ok)], "domain": "hw_sim", "generator": "hw-score-sim@v4+7f25422f", "era": "20c_21c", "capture": "photo", "license": "CC0-1.0", "source_id": "d18_0"},
+        {"image": str(im_u01), "bekerns": [str(bk_ok)], "domain": "real_hw_gold", "source": "exp_u01_interior_gold_promoted", "era": "19c", "capture": "photo", "license": "PDM-1.0", "source_id": "u01_0"},
+        {"image": str(im_fa), "bekerns": [str(bk_ok)], "domain": "real_hw_gold", "neargold_merge_source": "fixed_a", "era": "19c", "capture": "clean", "license": "PDM-1.0", "source_id": "fa_0"},
+        {"image": str(im_w4), "bekerns": [str(bk_ok)], "domain": "real_hw_gold", "source": "nifc_wave4_partbooks", "era": "19c", "capture": "clean", "license": "CC-BY-4.0", "source_id": "w4_0"},
+        # 3 clean fixed_b rows (66.7% photo, 2 20c_21c + 1 19c -> passes all gates)
+        {"image": str(im_fb), "bekerns": [str(bk_ok)], "domain": "real_hw_gold", "neargold_merge_source": "fixed_b", "era": "20c_21c", "capture": "photo", "license": "PDM-1.0", "source_id": "fb_0"},
+        {"image": str(im_fb2), "bekerns": [str(bk_ok)], "domain": "real_hw_gold", "neargold_merge_source": "fixed_b", "era": "20c_21c", "capture": "photo", "license": "PDM-1.0", "source_id": "fb_1"},
+        {"image": str(im_fb3), "bekerns": [str(bk_ok)], "domain": "real_hw_gold", "neargold_merge_source": "fixed_b", "era": "19c", "capture": "clean", "license": "PDM-1.0", "source_id": "fb_2"},
+    ]
+    base_p = tmp_path / "base_q.jsonl"
+    base_p.write_text("\n".join(json.dumps(r) for r in base_rows) + "\n", encoding="utf-8")
+
+    rows, summary = b28.build_iter28_manifest(base_manifest=base_p, wave_specs=[], validate_gt=True)
+    st = summary["stats"]
+    assert st["hw_sim_bug_b_quarantined"] == 1
+    assert st["hwsplit_qa_quarantined"] == 3
+    assert len(rows) == 3
+    assert all(r["neargold_merge_source"] == "fixed_b" for r in rows)
