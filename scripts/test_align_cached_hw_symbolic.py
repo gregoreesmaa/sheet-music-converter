@@ -430,9 +430,10 @@ def test_stage_b_tf_refine_selects_true_split_and_enforces_margin(tmp_path: Path
     # Mock UniOMRv2Net: counts encode_image calls (must be 1!), favors sequences with <sys> at the exact
     # midpoint length of the true [[9,12],[13,16]] split (i.e. candidate index 0 in `splits`).
     class _MockTFModel:
-        def __init__(self, favorite_sys_pos: int, bonus: float):
+        def __init__(self, favorite_sys_pos: int, favorite_len: int, bonus: float):
             self.encode_calls = 0
             self.favorite_sys_pos = favorite_sys_pos
+            self.favorite_len = favorite_len
             self.bonus = bonus
             self.vocab = ahs.bf.FULL_VOCAB_SIZE
 
@@ -447,7 +448,8 @@ def test_stage_b_tf_refine_selects_true_split_and_enforces_margin(tmp_path: Path
             sys_id = ahs.bf.FULL_TOKEN_TO_ID["<sys>"]
             for bi in range(B):
                 sys_positions = (tgt_ids[bi] == sys_id).nonzero(as_tuple=False).view(-1).tolist()
-                boost = self.bonus if (len(sys_positions) == 1 and sys_positions[0] == self.favorite_sys_pos) else 0.0
+                non_pad = int((tgt_ids[bi] != ahs.bf.PAD_ID).sum().item())
+                boost = self.bonus if (len(sys_positions) == 1 and sys_positions[0] == self.favorite_sys_pos and non_pad == self.favorite_len) else 0.0
                 if boost > 0.0:
                     for t in range(T - 1):
                         nxt = int(tgt_ids[bi, t + 1].item())
@@ -455,7 +457,7 @@ def test_stage_b_tf_refine_selects_true_split_and_enforces_margin(tmp_path: Path
                             logits[bi, t, nxt] = boost
             return logits
 
-    # First find exact <sys> position of candidate 0 ([[9,12],[13,16]])
+    # First find exact <sys> position & length of candidate 0 ([[9,12],[13,16]])
     xml_tmp = tmp_path / "probe.musicxml"
     xml_tmp.write_bytes(xml_bytes)
     bk_p, bk_s, _ = ahs.ag.export_page_bekerns_full(xml_tmp, [[9, 12], [13, 16]], tmp_path / "p0", "p0", aser_bin=ahs.ASER_BIN)
@@ -467,9 +469,10 @@ def test_stage_b_tf_refine_selects_true_split_and_enforces_margin(tmp_path: Path
         toks0.extend(stxt.split())
     ids0 = [ahs.bf.BOS_ID] + [ahs.bf.FULL_TOKEN_TO_ID[t] for t in toks0 if t in ahs.bf.FULL_TOKEN_TO_ID]
     fav_sys_pos = ids0.index(ahs.bf.FULL_TOKEN_TO_ID["<sys>"])
+    fav_len = len(ids0)
 
     # 1. Strong margin -> MUST promote [[9, 12], [13, 16]] and call encode_image ONCE!
-    m_strong = _MockTFModel(favorite_sys_pos=fav_sys_pos, bonus=4.0)
+    m_strong = _MockTFModel(favorite_sys_pos=fav_sys_pos, favorite_len=fav_len, bonus=4.0)
     res = ahs.tf_refine_bracketed_gap(
         img_path=img_p,
         cand=cand,
@@ -489,7 +492,7 @@ def test_stage_b_tf_refine_selects_true_split_and_enforces_margin(tmp_path: Path
     assert res["tf_delta_ll"] >= 0.08
 
     # 2. Zero margin (flat logits) -> MUST reject cleanly (None)!
-    m_flat = _MockTFModel(favorite_sys_pos=fav_sys_pos, bonus=0.0)
+    m_flat = _MockTFModel(favorite_sys_pos=fav_sys_pos, favorite_len=fav_len, bonus=0.0)
     res_flat = ahs.tf_refine_bracketed_gap(
         img_path=img_p,
         cand=cand,
