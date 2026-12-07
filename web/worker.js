@@ -36,6 +36,7 @@ import {
 import { shouldForwardClientLog } from './log_filter.js';
 import { buildStagePayload } from './stage_log.js';
 import { fetchModelArtifact } from './model_store.js';
+import { aggregateMeasureConfidence } from './confidence_overlay.js';
 
 const ORT_CDN_BASE = 'https://cdn.jsdelivr.net/npm/onnxruntime-web@1.23.2/dist/';
 const ORT_ESM_URL = `${ORT_CDN_BASE}ort.webgpu.min.mjs`;
@@ -3553,6 +3554,7 @@ async function handleRecognizePage(msg) {
 
     const generatedIds = [];
     const generatedTokens = [];
+    const generatedEntropies = [];
     const isBekernFull = Boolean(state.vocab.bekernFull);
     const fsa = state.fsa || (isBekernFull ? new BekernFullSyntaxFsa(idToToken) : new BekernFsa(idToToken));
     if (fsa) fsa.reset();
@@ -3611,7 +3613,19 @@ async function handleRecognizePage(msg) {
       let lastProgressAt = 0;
       const v2Progress = (info) => {
         currentStep = info.tokens;
-        if (info.tokens - lastProgressAt >= 4 || info.hitEos) {
+        if (info.sysBoundaryCompleted != null) {
+          self.postMessage({
+            type: 'sys-progress',
+            requestId,
+            completedSystem: info.sysBoundaryCompleted,
+            systems: info.systems || (info.sysBoundaryCompleted + 1),
+            tokens: info.tokens,
+            elapsedMs: performance.now() - t0,
+            pageIndex,
+            pageCount,
+          });
+        }
+        if (info.tokens - lastProgressAt >= 4 || info.hitEos || info.sysBoundaryCompleted != null) {
           lastProgressAt = info.tokens;
           postDecodeProgress(info.tokens);
         }
@@ -3682,8 +3696,14 @@ async function handleRecognizePage(msg) {
 
       decodeSteps = Number(v2Res.steps || 0);
       rawDecodeTokens = Number(v2Res.rawTokens || v2Res.tokenIds.length || 0);
-      for (const tokId of v2Res.tokenIds) {
+      const v2Entropies = Array.isArray(v2Res.tokenEntropies) ? v2Res.tokenEntropies : [];
+      for (let idx = 0; idx < v2Res.tokenIds.length; idx++) {
+        const tokId = v2Res.tokenIds[idx];
+        const prevLen = generatedTokens.length;
         emitToken(tokId);
+        if (generatedTokens.length > prevLen) {
+          generatedEntropies.push(idx < v2Entropies.length ? v2Entropies[idx] : 0);
+        }
       }
       if (v2Res.stoppedByLoop) {
         stoppedByLoop = true;
@@ -3694,6 +3714,7 @@ async function handleRecognizePage(msg) {
           stoppedByLoop = true;
           loopPeriod = loopCheck.period ?? null;
           generatedTokens.length = Math.max(0, loopCheck.cutAt);
+          generatedEntropies.length = Math.min(generatedEntropies.length, generatedTokens.length);
         }
       }
 
@@ -3933,6 +3954,10 @@ async function handleRecognizePage(msg) {
     const dedupRes = truncateDuplicateTrailingSystems(rawFinalTokens);
     const restFilterRes = filterAllRestSystems(dedupRes.tokens);
     const guardedFinalTokens = restFilterRes.tokens;
+    const alignedEntropies = generatedEntropies.slice(0, guardedFinalTokens.length);
+    const confidence = aggregateMeasureConfidence(guardedFinalTokens, alignedEntropies, {
+      pageIndex,
+    });
     const sanitizedRaw = sanitizeBekernForMscz(guardedFinalTokens.join(' '), { bekernFull: isBekernFull });
     const sanitizedBekern = prevTailState
       ? applyCrossPageHeaderCarryover(sanitizedRaw, prevTailState)
@@ -3972,6 +3997,7 @@ async function handleRecognizePage(msg) {
       tailState,
       tokens: finalTokenCount,
       systems: finalSystemCount,
+      confidence,
       stoppedByLoop,
       tokPerSec,
       encodeMs,

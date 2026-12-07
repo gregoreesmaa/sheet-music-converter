@@ -1,0 +1,86 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {
+  computeTokenEntropy,
+  aggregateMeasureConfidence,
+  formatConfidenceSummary,
+} from './confidence_overlay.js';
+
+test('computeTokenEntropy: peaked, uniform-2, uniform-4, masked -Infinity, and offset', () => {
+  // 1. Strongly peaked logit -> H ~ 0
+  const peaked = new Float32Array([25.0, -5.0, -5.0, -5.0]);
+  assert.ok(computeTokenEntropy(peaked, 4, 0) < 1e-6);
+
+  // 2. Uniform over 2 finite logits, 2 masked -Infinity -> H == ln(2)
+  const unif2 = new Float32Array([3.0, 3.0, -Infinity, -Infinity]);
+  assert.ok(Math.abs(computeTokenEntropy(unif2, 4, 0) - Math.LN2) < 1e-6);
+
+  // 3. Uniform over 4 logits at offset 4 -> H == ln(4)
+  const buf = new Float32Array([99, 99, 99, 99, 1.5, 1.5, 1.5, 1.5]);
+  assert.ok(Math.abs(computeTokenEntropy(buf, 4, 4) - Math.log(4)) < 1e-6);
+
+  // 4. Degenerate / empty -> 0
+  assert.equal(computeTokenEntropy(new Float32Array([]), 0, 0), 0);
+  assert.equal(computeTokenEntropy(new Float32Array([-Infinity, -Infinity]), 2, 0), 0);
+});
+
+test('aggregateMeasureConfidence: (sys, bar) grouping and clean/amber/red thresholds', () => {
+  const tokens = [
+    // Sys 1, Bar 1: clean (mean H = 0.05 < 0.15)
+    'quarter', 'C', '4', 'bar',
+    // Sys 1, Bar 2: amber (mean H = 0.25 in [0.15, 0.45))
+    'quarter', 'D', '4', 'bar',
+    '<sys>',
+    // Sys 2, Bar 1: red by entropy (mean H = 0.60 >= 0.45)
+    'half', 'E', '4', 'bar',
+    // Sys 2, Bar 2: red by guardTriggered despite low entropy
+    'half', 'F', '4', 'bar-light-heavy',
+  ];
+  const entropies = [
+    0.05, 0.05, 0.05, 0.05,
+    0.25, 0.25, 0.25, 0.25,
+    0.0,
+    0.60, 0.60, 0.60, 0.60,
+    0.02, 0.02, 0.02, 0.02,
+  ];
+  const res = aggregateMeasureConfidence(tokens, entropies, {
+    guardTriggeredBars: new Set(['2:2']),
+  });
+
+  assert.equal(res.measures.length, 4);
+  assert.deepEqual(
+    res.measures.map((m) => [m.sys, m.bar, m.level, m.guardTriggered]),
+    [
+      [1, 1, 'clean', false],
+      [1, 2, 'amber', false],
+      [2, 1, 'red', false],
+      [2, 2, 'red', true],
+    ],
+  );
+  assert.equal(res.flagged.length, 3);
+  assert.equal(res.summary.totalMeasures, 4);
+  assert.equal(res.summary.cleanCount, 1);
+  assert.equal(res.summary.amberCount, 1);
+  assert.equal(res.summary.redCount, 2);
+
+  const fmt = formatConfidenceSummary(res.summary);
+  assert.equal(fmt.level, 'red');
+  assert.equal(fmt.flaggedCount, 3);
+  assert.match(fmt.text, /Review 3 \/ 4 flagged/);
+});
+
+test('aggregateMeasureConfidence: 0-token NC empty-array safety', () => {
+  const res = aggregateMeasureConfidence([], []);
+  assert.deepEqual(res.measures, []);
+  assert.deepEqual(res.flagged, []);
+  assert.deepEqual(res.summary, {
+    totalMeasures: 0,
+    cleanCount: 0,
+    amberCount: 0,
+    redCount: 0,
+    meanEntropy: 0,
+  });
+  const fmt = formatConfidenceSummary(res.summary);
+  assert.equal(fmt.level, 'clean');
+  assert.equal(fmt.flaggedCount, 0);
+});

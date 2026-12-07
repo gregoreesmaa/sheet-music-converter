@@ -11,6 +11,7 @@ import { shouldForwardClientLog } from './log_filter.js';
 import { computeAreaBudgetDims } from './v2_runtime.js';
 import { combineMusicXmlParts, cleanPartNameFromFilename } from './score_combiner.js';
 import { detectCanvasSideways, dewarpCanvasVerticalStaff, stitchBekernFullPages } from './orientation.js';
+import { formatConfidenceSummary } from './confidence_overlay.js';
 
 const PDFJS_CDN_BASE = 'https://cdn.jsdelivr.net/npm/pdfjs-dist@4.10.38/build/';
 const SAMPLE_BEKERN =
@@ -138,6 +139,9 @@ const els = {
   bekernDetails: document.getElementById('bekern-details'),
   bekernSummaryMeta: document.getElementById('bekern-summary-meta'),
   bekernText: document.getElementById('bekern-text'),
+  confidenceDetails: document.getElementById('confidence-details'),
+  confidencePill: document.getElementById('confidence-pill'),
+  confidenceList: document.getElementById('confidence-list'),
   btnRecompile: document.getElementById('btn-recompile'),
   btnCopyBekern: document.getElementById('btn-copy-bekern'),
   btnSampleBekern: document.getElementById('btn-sample-bekern'),
@@ -176,6 +180,7 @@ const state = {
   cancelRequested: false,
   lastMsczBytes: null,
   lastMusicXml: null,
+  lastConfidence: null,
   pdfjsLib: null,
   pdfjsPromise: null,
 };
@@ -399,7 +404,8 @@ function initWorker() {
         setProgress(0, 'Waiting for ONNX models in web/models/.', 'No Models');
         break;
 
-      case 'progress': {
+      case 'progress':
+      case 'sys-progress': {
         const req = state.pendingRequests.get(msg.requestId);
         if (req && typeof req.onProgress === 'function') {
           req.onProgress(msg);
@@ -827,6 +833,37 @@ function setActivePdfThumb(pageNumber, markDoneUpTo = 0) {
 // Compilation & Downloads (via worker)
 // ---------------------------------------------------------------------------
 
+function renderConfidenceOverlay(confidence) {
+  state.lastConfidence = confidence || null;
+  if (!els.confidenceDetails || !els.confidencePill || !els.confidenceList) return;
+  if (!confidence || !confidence.summary || confidence.summary.totalMeasures === 0) {
+    els.confidenceDetails.classList.add('hidden');
+    els.confidenceList.innerHTML = '';
+    return;
+  }
+  const fmt = formatConfidenceSummary(confidence.summary);
+  els.confidencePill.textContent = fmt.text;
+  els.confidencePill.className = `conf-pill conf-${fmt.level}`;
+  els.confidenceList.innerHTML = '';
+  const flagged = Array.isArray(confidence.flagged) ? confidence.flagged : [];
+  if (flagged.length === 0) {
+    const cleanMsg = document.createElement('span');
+    cleanMsg.className = 'conf-bar-chip';
+    cleanMsg.textContent = `All ${confidence.summary.totalMeasures} measure(s) have high confidence (mean H=${confidence.summary.meanEntropy.toFixed(2)}).`;
+    els.confidenceList.appendChild(cleanMsg);
+  } else {
+    for (const m of flagged) {
+      const chip = document.createElement('span');
+      chip.className = `conf-bar-chip ${m.level}`;
+      const pagePrefix = m.page && m.page > 1 ? `P${m.page} · ` : '';
+      const guardTag = m.guardTriggered ? ' · guard' : '';
+      chip.textContent = `${pagePrefix}Sys ${m.sys} · Bar ${m.bar} (H=${Number(m.meanEntropy).toFixed(2)}${guardTag})`;
+      els.confidenceList.appendChild(chip);
+    }
+  }
+  els.confidenceDetails.classList.remove('hidden');
+}
+
 async function compileAndEnableDownloads(bekernString) {
   if (!state.wasmReady) {
     showAlert('mscz-rs WASM is not ready yet.', 'error');
@@ -910,11 +947,14 @@ async function runConversion() {
 
   try {
     const pageBekerns = [];
+    const allMeasures = [];
+    const allFlagged = [];
     let prevTailState = null;
     let totalTokens = 0;
     let totalSystems = 0;
     let totalDecodeMs = 0;
     let anyLoopStopped = false;
+    renderConfidenceOverlay(null);
 
     for (let pageIdx = 1; pageIdx <= pageCount; pageIdx++) {
       if (state.cancelRequested) break;
@@ -966,7 +1006,14 @@ async function runConversion() {
           if (prog.tokPerSec > 0) {
             els.statSpeed.textContent = `${prog.tokPerSec.toFixed(1)} tok/s`;
           }
-          if (prog.stage === 'encoding') {
+          if (prog.type === 'sys-progress') {
+            els.statSystems.textContent = String(totalSystems + (prog.systems || 0));
+            setProgress(
+              overallPct,
+              `${pagePrefix}System 1..${prog.completedSystem} decoded (${prog.tokens} tokens)…`,
+              pageCount > 1 ? `Page ${pageIdx}/${pageCount}` : `Sys ${prog.completedSystem} OK`,
+            );
+          } else if (prog.stage === 'encoding') {
             setProgress(
               overallPct,
               `${pagePrefix}Encoding (${state.backend.toUpperCase()} worker)…`,
@@ -991,6 +1038,10 @@ async function runConversion() {
       if (pageRes.bekern && pageRes.bekern.trim()) {
         pageBekerns.push(pageRes.bekern.trim());
       }
+      if (pageRes.confidence && Array.isArray(pageRes.confidence.measures)) {
+        for (const m of pageRes.confidence.measures) allMeasures.push(m);
+        for (const f of pageRes.confidence.flagged || []) allFlagged.push(f);
+      }
       prevTailState = pageRes.tailState || prevTailState;
       totalTokens += pageRes.tokens || 0;
       totalSystems += pageRes.systems || 0;
@@ -1013,6 +1064,23 @@ async function runConversion() {
     els.bekernText.value = fullBekern;
     els.statTokens.textContent = String(totalTokens);
     els.statSystems.textContent = String(totalSystems);
+    const mergedClean = allMeasures.filter((m) => m.level === 'clean').length;
+    const mergedAmber = allMeasures.filter((m) => m.level === 'amber').length;
+    const mergedRed = allMeasures.filter((m) => m.level === 'red').length;
+    const mergedMeanH = allMeasures.length > 0
+      ? Number((allMeasures.reduce((a, m) => a + (Number(m.meanEntropy) || 0), 0) / allMeasures.length).toFixed(4))
+      : 0;
+    renderConfidenceOverlay({
+      measures: allMeasures,
+      flagged: allFlagged,
+      summary: {
+        totalMeasures: allMeasures.length,
+        cleanCount: mergedClean,
+        amberCount: mergedAmber,
+        redCount: mergedRed,
+        meanEntropy: mergedMeanH,
+      },
+    });
 
     setProgress(95, 'Compiling bekern+ to .mscz & .musicxml via mscz-rs WASM…', 'Compiling');
     const ok = await compileAndEnableDownloads(fullBekern);

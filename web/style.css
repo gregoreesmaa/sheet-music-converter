@@ -468,6 +468,63 @@ html, body {
   gap: 4px;
 }
 
+/* Token-Entropy Measure Confidence Overlay */
+.confidence-panel {
+  margin-bottom: 10px;
+}
+
+.conf-pill {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 9px;
+  border-radius: 999px;
+  font-size: 0.74rem;
+  font-weight: 600;
+}
+
+.conf-pill.conf-clean {
+  background: rgba(34, 197, 94, 0.16);
+  color: #4ade80;
+}
+
+.conf-pill.conf-amber {
+  background: rgba(245, 158, 11, 0.18);
+  color: #fbbf24;
+}
+
+.conf-pill.conf-red {
+  background: rgba(239, 68, 68, 0.2);
+  color: #f87171;
+}
+
+.confidence-body {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  padding: 10px 12px 12px;
+}
+
+.conf-bar-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 9px;
+  border-radius: 8px;
+  font-size: 0.78rem;
+  border: 1px solid var(--border);
+  background: rgba(255, 255, 255, 0.03);
+}
+
+.conf-bar-chip.amber {
+  border-color: rgba(245, 158, 11, 0.45);
+  color: #fde68a;
+}
+
+.conf-bar-chip.red {
+  border-color: rgba(239, 68, 68, 0.55);
+  color: #fecaca;
+}
+
 .part-icon-btn {
   border: 1px solid var(--border);
   border-radius: 6px;

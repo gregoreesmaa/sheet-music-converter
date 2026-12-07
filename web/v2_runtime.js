@@ -21,6 +21,7 @@ import {
   shouldEnterTextMode,
   shouldSuppressEarlyEos,
 } from './decode_guards.js';
+import { computeTokenEntropy } from './confidence_overlay.js';
 
 export { shouldEnterTextMode };
 
@@ -701,6 +702,7 @@ export async function runV2DynamicDecodeLoop({
 
   const tokenIds = [];
   const emittedTokens = [];
+  const tokenEntropies = [];
   let emittedSystems = 1;
   let acceptedLen = 0; // Exact committed KV length passed as `step_pos`
   let curToken = bosId;
@@ -802,6 +804,7 @@ export async function runV2DynamicDecodeLoop({
       const maxRemaining = maxTokens - tokenIds.length;
       let acceptedCount = 0;
       let lastAccepted = curToken;
+      let completedSysInStep = null;
 
       if (useSpec) {
         totalDrafted += pendingDrafts.length;
@@ -820,9 +823,11 @@ export async function runV2DynamicDecodeLoop({
             break;
           }
           tokenIds.push(vTok);
+          tokenEntropies.push(computeTokenEntropy(logitsData, vocabSize, j * vocabSize));
           const tokStr = idToToken ? (idToToken[vTok] ?? '') : '';
           if (idToToken) emittedTokens.push(tokStr);
           if ((sysId != null && vTok === sysId) || tokStr === '<sys>') {
+            completedSysInStep = emittedSystems;
             emittedSystems += 1;
           }
           if (j < pendingDrafts.length) {
@@ -848,9 +853,11 @@ export async function runV2DynamicDecodeLoop({
           hitEos = true;
         } else {
           tokenIds.push(vTok);
+          tokenEntropies.push(computeTokenEntropy(logitsData, vocabSize, 0));
           const tokStr = idToToken ? (idToToken[vTok] ?? '') : '';
           if (idToToken) emittedTokens.push(tokStr);
           if ((sysId != null && vTok === sysId) || tokStr === '<sys>') {
+            completedSysInStep = emittedSystems;
             emittedSystems += 1;
           }
         }
@@ -879,6 +886,7 @@ export async function runV2DynamicDecodeLoop({
             loopPeriod = loopCheck.period ?? null;
             loopCutAt = Math.max(0, loopCheck.cutAt);
             tokenIds.length = loopCutAt;
+            tokenEntropies.length = loopCutAt;
             if (idToToken) emittedTokens.length = loopCutAt;
           }
         }
@@ -891,6 +899,8 @@ export async function runV2DynamicDecodeLoop({
           rawTokens,
           acceptedCount,
           acceptedLen,
+          systems: emittedSystems,
+          sysBoundaryCompleted: completedSysInStep,
           hitEos,
           stoppedByLoop,
           loopPeriod,
@@ -919,6 +929,7 @@ export async function runV2DynamicDecodeLoop({
 
   return {
     tokenIds,
+    tokenEntropies,
     rawTokens,
     hitEos,
     cancelled,
@@ -1005,6 +1016,7 @@ export async function runV2NpuStaticDecodeLoop({
 
   const tokenIds = [];
   const emittedTokens = [];
+  const tokenEntropies = [];
   let emittedSystems = 1;
   const limit = Math.min(maxTokens, kvMaxLen);
   let curToken = bosId;
@@ -1087,14 +1099,17 @@ export async function runV2NpuStaticDecodeLoop({
       const nextTok = selectTokenAtWithEosGuard(fsa, logitsData, vocabSize, 0, eosId, suppressEos);
       stepFsa(fsa, nextTok);
       stepPos += 1;
+      let completedSysInStep = null;
 
       if (nextTok === eosId) {
         hitEos = true;
       } else {
         tokenIds.push(nextTok);
+        tokenEntropies.push(computeTokenEntropy(logitsData, vocabSize, 0));
         const tokStr = idToToken ? (idToToken[nextTok] ?? '') : '';
         if (idToToken) emittedTokens.push(tokStr);
         if ((sysId != null && nextTok === sysId) || tokStr === '<sys>') {
+          completedSysInStep = emittedSystems;
           emittedSystems += 1;
         }
         curToken = nextTok;
@@ -1118,6 +1133,7 @@ export async function runV2NpuStaticDecodeLoop({
             loopPeriod = loopCheck.period ?? null;
             loopCutAt = Math.max(0, loopCheck.cutAt);
             tokenIds.length = loopCutAt;
+            tokenEntropies.length = loopCutAt;
             if (idToToken) emittedTokens.length = loopCutAt;
           }
         }
@@ -1129,6 +1145,8 @@ export async function runV2NpuStaticDecodeLoop({
           tokens: tokenIds.length,
           rawTokens,
           stepPos,
+          systems: emittedSystems,
+          sysBoundaryCompleted: completedSysInStep,
           hitEos,
           stoppedByLoop,
           loopPeriod,
@@ -1146,6 +1164,7 @@ export async function runV2NpuStaticDecodeLoop({
 
   return {
     tokenIds,
+    tokenEntropies,
     rawTokens,
     hitEos,
     cancelled,
