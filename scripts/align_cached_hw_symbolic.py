@@ -52,7 +52,7 @@ else:
 import audit_hw_variance as awv  # noqa: E402
 import bekern_full as bf  # noqa: E402
 
-ASER_BIN = REPO_ROOT / "converter" / "assembly-serialize" / "target" / "release" / "assembly-serialize.exe"
+ASER_BIN = REPO_ROOT / "converter" / "assembly-serialize" / "target" / "release" / ("assembly-serialize.exe" if os.name == "nt" else "assembly-serialize")
 
 WIEN_WR_IMG_DIR = Path(r"D:\tmp\imslp_sbb_wien_gold1\images\Wienbibliothek_MHc-5391_vlid435712")
 WIEN_WR_MXL_ROOT = Path(r"D:\tmp\openscore-lieder\scores\Schubert,_Franz\Winterreise,_D.911")
