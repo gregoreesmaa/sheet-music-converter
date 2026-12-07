@@ -194,3 +194,39 @@ def test_promote_aligned_page_with_rust_roundtrip(tmp_path: Path):
     qa_p = tmp_path / "out" / "qa_sheet.png"
     ahs.build_qa_contact_sheet([row], qa_p)
     assert qa_p.is_file() and qa_p.stat().st_size > 1000
+
+
+def test_load_pool_jobs_sbb_cached_handles_singular_upstream_id(tmp_path: Path, monkeypatch):
+    """Verify --pool sbb_cached & --pool all match singular upstream_id in imslp_19c20c_gold_candidates.jsonl."""
+    import json
+    from PIL import Image
+
+    img_root = tmp_path / "images"
+    work_dir = img_root / "SBB_PPN1012783693"
+    work_dir.mkdir(parents=True)
+    Image.new("RGB", (200, 300), (240, 240, 240)).save(work_dir / "p001.jpg")
+    Image.new("RGB", (200, 300), (240, 240, 240)).save(work_dir / "p002.jpg")
+
+    xml_path = tmp_path / "score.musicxml"
+    xml_path.write_bytes(_make_multipart_score_xml([("P1", "Piano", _gen_distinct_part_bars(8, seed=1))]))
+
+    cands_jsonl = tmp_path / "cands.jsonl"
+    cands_jsonl.write_text(
+        json.dumps({
+            "imslp_title": "Test_19c_Work",
+            "work_title": "Test 19c Work",
+            "era": "19c",
+            "library": "SBB",
+            "upstream_id": "PPN1012783693",
+            "digital_source": "pdmx_curated",
+            "digital_path": str(xml_path),
+        }) + "\n",
+        encoding="utf-8",
+    )
+
+    monkeypatch.setattr(ahs, "SBB_CACHED_IMG_DIR", img_root)
+    monkeypatch.setattr(ahs, "IMSLP_GOLD_CANDS", cands_jsonl)
+    jobs = ahs._load_pool_jobs("sbb_cached", max_pages=10)
+    assert len(jobs) == 2
+    assert all(j["source_archive"] == "imslp_sbb_pdm" for j in jobs)
+    assert all(len(j["candidates"]) == 1 for j in jobs)

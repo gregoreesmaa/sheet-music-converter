@@ -45,6 +45,7 @@ DEFAULT_WAVES: List[Tuple[str, Path, Optional[str], Optional[int], bool]] = [
     ("nifc_anon_19c", Path(r"D:\tmp\nifc_anon_19c\nifc_anon_19c_gold.jsonl"), "real_hw_gold", None, False),
     ("imslp_sbb_gold1", Path(r"D:\tmp\imslp_sbb_wien_gold1\gold_pages.jsonl"), "real_hw_gold", None, False),
     ("onb_gold1", Path(r"D:\tmp\onb_gold1\onb_wave1_gold.jsonl"), "real_hw_gold", None, False),
+    ("symbolic_hw_gold_w1", Path(r"D:\tmp\symbolic_hw_gold\symbolic_gold_w1_65_35.jsonl"), "real_hw_gold", 14, False),
     ("nifc_wave3", Path(r"D:\tmp\nifc_wave3\nifc_wave3_gold.jsonl"), "real_hw_gold", None, False),
     ("nifc_engraved_w1", Path(r"D:\tmp\nifc_engraved_wave1\nifc_engraved_wave1_65_35.jsonl"), "pre_engraved", None, False),
     ("nifc_engraved_w2", Path(r"D:\tmp\nifc_engraved_wave2\nifc_engraved_wave2_65_35.jsonl"), "pre_engraved", None, False),

@@ -460,15 +460,18 @@ def promote_aligned_page(
 
     row = {
         "image": str(img_path),
+        "bekerns": [str(p) for p in bk_paths],
         "bekern_paths": [str(p) for p in bk_paths],
         "n_systems": len(bk_paths),
-        "domain": "real_hw",
+        "domain": "real_hw_gold",
         "gt_tier": "real_hw_gold",
         "source_archive": source_archive,
         "era": era,
         "license": license_str,
         "group": work_group,
+        "capture": "clean",
         "photo_clean": "clean",
+        "orientation": "landscape" if int(w) > int(h) else "portrait",
         "layer_mask": 14,
         "width": int(w),
         "height": int(h),
@@ -526,7 +529,7 @@ def _load_pool_jobs(pool: str, max_pages: int) -> List[Dict[str, Any]]:
                 "candidates": cands,
                 "source_archive": "wienbibliothek_pdm",
                 "era": "19c",
-                "license": "PDM-1.0 + CC0",
+                "license": "PDM-1.0",
                 "work_group": "wien_schubert_winterreise_mhc5391",
             })
 
@@ -549,7 +552,7 @@ def _load_pool_jobs(pool: str, max_pages: int) -> List[Dict[str, Any]]:
                     "candidates": cands,
                     "source_archive": "onb_pdm",
                     "era": "20c_21c",
-                    "license": "PDM-1.0 + CC0",
+                    "license": "PDM-1.0",
                     "work_group": "onb_berg_op3_10031AC9",
                 })
 
@@ -570,8 +573,15 @@ def _load_pool_jobs(pool: str, max_pages: int) -> List[Dict[str, Any]]:
                 if not dp.is_file():
                     continue
                 lib = r.get("library", "")
-                for pid in r.get("upstream_ids", []):
+                pids = list(r.get("upstream_ids") or [])
+                if r.get("upstream_id"):
+                    pids.append(str(r["upstream_id"]))
+                for link in r.get("all_upstream_links") or []:
+                    if isinstance(link, dict) and link.get("id"):
+                        pids.append(str(link["id"]))
+                for pid in pids:
                     by_dir_key[f"{lib}_{pid}"] = r
+                    by_dir_key[str(pid)] = r
         work_dirs = [d for d in sorted(SBB_CACHED_IMG_DIR.iterdir()) if d.is_dir() and "Wienbibliothek_MHc-5391" not in d.name] if SBB_CACHED_IMG_DIR.is_dir() else []
         for wd in work_dirs:
             matched_r = None
@@ -604,7 +614,7 @@ def _load_pool_jobs(pool: str, max_pages: int) -> List[Dict[str, Any]]:
                     "candidates": cands,
                     "source_archive": f"imslp_{matched_r.get('library','sbb').lower()}_pdm",
                     "era": era,
-                    "license": "PDM-1.0 + CC0/CC-BY-4.0",
+                    "license": "PDM-1.0",
                     "work_group": f"imslp_{wd.name}",
                 })
             if len(jobs) >= max_pages:
@@ -674,7 +684,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         torch.backends.cudnn.enabled = False
         device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
         model, cfg, _ = eval_mod.load_uni_checkpoint(str(args.checkpoint), device=device)
-        decode_args = eval_mod.build_arg_parser().parse_args(["--ckpt", str(args.checkpoint), "--bf16", "--no-cudnn"])
+        decode_args = eval_mod.build_arg_parser().parse_args(
+            ["--ckpt", str(args.checkpoint), "--bf16", "--no-cudnn", "--use-mtp-spec"]
+        )
 
     promoted: List[Dict[str, Any]] = []
     rej_reasons: Counter[str] = Counter()
