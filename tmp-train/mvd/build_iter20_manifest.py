@@ -825,6 +825,32 @@ def canonicalize_row(
     source_id = str(raw.get("source_id") or prov.get("source_id") or raw.get("source") or source_tag).strip() or source_tag
     era = infer_era(raw, domain)
     gen = infer_generator(raw, domain)
+    # Hard quarantine for hw-score-sim Bug B (commit 461f8b55 through Round 44:
+    # `if ev.dots > 0:` indented inside `if pending_accs:` -> zero augmentation
+    # dots on non-accidental notes in EXP-D17..D24). Wait for post-Round-45 EXP-D25+.
+    if domain == "hw_sim":
+        _gen_l = gen.lower()
+        _img_l = str(img_path).lower().replace("\\", "/")
+        _BUG_B_QUARANTINED_TOKENS = (
+            "461f8b5",
+            "7f25422",
+            "9ccd127",
+            "286d532",
+            "ee34a46",
+            "fbe2926",
+            "73e90bb",
+            "/exp_d17",
+            "/exp_d18",
+            "/exp_d19",
+            "/exp_d20",
+            "/exp_d21",
+            "/exp_d22",
+            "/exp_d23",
+            "/exp_d24",
+        )
+        if any(tok in _gen_l or tok in _img_l for tok in _BUG_B_QUARANTINED_TOKENS):
+            stats[f"rej:hwsim_bug_b_quarantined:{gen}"] += 1
+            return None
     if require_v01019_hwsim and domain == "hw_sim" and not (
         gen == "hw-score-sim@0.10.19"
         or "@v4+" in gen

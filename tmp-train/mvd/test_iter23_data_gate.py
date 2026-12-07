@@ -278,3 +278,41 @@ def test_nc_graphical_chord_lyric_sheet_zero_eviction(tmp_path: pathlib.Path) ->
     nc_kept = [r for r in final_rows if r["domain"] == "neg_control"]
     gfx_kept = [r for r in nc_kept if r.get("neg_subtype") == "chord_lyric_sheet"]
     assert len(gfx_kept) == 8, f"Expected all 8 graphical chord_lyric_sheet rows preserved, got {len(gfx_kept)}"
+
+
+def test_hwsim_bug_b_quarantine_rejects_d17_to_d24(tmp_path: pathlib.Path) -> None:
+    """Bug-B quarantine: reject EXP-D17..D24 commits (461f8b55..73e90bb) while allowing clean pre-461f8b55 and post-R45."""
+    bl = bim.load_blocklists(None, None)
+    nfc_dir = tmp_path / "nfc"
+    clamp_dir = tmp_path / "clamp"
+    bk = _write_bk(tmp_path / "s00.txt", "<schema:full> <part> <staff-def> clef-G-2 voice-1 4c. =\n")
+
+    for bad_gen in (
+        "hw-score-sim@v4+461f8b55",
+        "hw-score-sim@v4+7f25422f",
+        "hw-score-sim@v4+9ccd127c",
+        "hw-score-sim@v4+286d5328",
+        "hw-score-sim@v4+fbe2926a",
+        "hw-score-sim@v4+73e90bba",
+    ):
+        stats: collections.Counter = collections.Counter()
+        img = _make_img(tmp_path / f"bad_{bad_gen.split('+')[-1]}.jpg")
+        r = _make_valid_row(img, [bk], domain="synth_hw", generator=bad_gen)
+        assert bim.canonicalize_row(r, "exp_bad", bl, nfc_dir, clamp_dir, stats, require_v01019_hwsim=True) is None
+        assert any(k.startswith("rej:hwsim_bug_b_quarantined:") for k in stats)
+
+    # Also reject by path even if generator tag is generic
+    stats_p: collections.Counter = collections.Counter()
+    d18_dir = tmp_path / "exp_d18_unpacked"
+    d18_dir.mkdir(parents=True, exist_ok=True)
+    img_d18 = _make_img(d18_dir / "page_001.jpg")
+    r_d18 = _make_valid_row(img_d18, [bk], domain="synth_hw", generator="hw-score-sim@v4+clean999")
+    assert bim.canonicalize_row(r_d18, "exp_d18", bl, nfc_dir, clamp_dir, stats_p, require_v01019_hwsim=True) is None
+
+    # Clean pre-461f8b55 (EXP-D15/D16) and future post-Round-45 (EXP-D25) MUST pass
+    for good_gen in ("hw-score-sim@v0.10.17+e0d1210a", "hw-score-sim@v4+deadbeef"):
+        stats_g: collections.Counter = collections.Counter()
+        img_g = _make_img(tmp_path / f"good_{good_gen.split('+')[-1]}.jpg")
+        r_g = _make_valid_row(img_g, [bk], domain="synth_hw", generator=good_gen)
+        out = bim.canonicalize_row(r_g, "exp_good", bl, nfc_dir, clamp_dir, stats_g, require_v01019_hwsim=True)
+        assert out is not None, f"Clean generator {good_gen} wrongly rejected: {dict(stats_g)}"
