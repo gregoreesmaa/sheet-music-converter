@@ -12,11 +12,11 @@
 //! grain 1.6) and `scribbly` (8 px / sigma 8 / ink 0.20 / grain 3.0) from the
 //! same reference script. Default level is `high` = `v3_high`.
 //!
-//! Determinism: every byte derives from `(seed, file index)`; file `i` of a
-//! sorted batch uses `seed + i * 0x9E3779B97F4A7C15` (same stride convention
-//! as photo-degrade), and all noise inside one file comes from a SplitMix64
-//! stream seeded with that per-file seed. Same seed + inputs => bit-identical
-//! outputs, regardless of thread count (output pixels are independent).
+//! Determinism: every byte derives from `(seed, "hand-ink", stem)` via
+//! `stream_seed` (FNV-1a + SplitMix64, order-independent per `AGENTS.md`),
+//! and all noise inside one file comes from a SplitMix64 stream seeded with
+//! that per-file seed. Same seed + inputs => bit-identical outputs,
+//! regardless of thread count or batch order (output pixels are independent).
 //!
 //! Usage:
 //!   hand-ink --input clean.png --out-dir out --seed 1234 --level high
@@ -34,7 +34,6 @@ const TINT: [f32; 3] = [1.0, 0.986, 0.945];
 const INK_SIGMA: f32 = 40.0;
 /// Channels darker than this get the raw gain; lighter ones get max(gain, 1).
 const INK_THRESHOLD: f32 = 100.0;
-/// Per-file seed stride (matches photo-degrade's batch convention).
 /// Deterministic `(seed, stage, key)` SplitMix64 stream seed (matches pipeline-orchestrator).
 fn stream_seed(master: u64, stage: &str, key: &str) -> u64 {
     let mut h: u64 = 0xcbf29ce484222325;
@@ -96,7 +95,7 @@ struct Args {
     out_dir: PathBuf,
 
     /// Master seed (matches the v3 reference SEED=1234 by default).
-    /// File `i` of a batch uses `seed + i * SEED_STRIDE`.
+    /// Each file derives its per-file seed via `stream_seed(seed, "hand-ink", stem)`.
     #[arg(long, default_value_t = 1234)]
     seed: u64,
 
@@ -251,6 +250,7 @@ impl HandInk {
         let mut rng = StreamRng::new(file_seed);
 
         // 1. Raw white-noise fields, then smooth to field_sigma.
+        // Drop each raw field immediately after blurring to keep peak RAM low.
         let mut nx = vec![0.0f32; n];
         let mut ny = vec![0.0f32; n];
         for i in 0..n {
@@ -258,7 +258,9 @@ impl HandInk {
             ny[i] = rng.next_gauss();
         }
         let mut dx = gauss_blur(&nx, w, h, self.field_sigma);
+        drop(nx);
         let mut dy = gauss_blur(&ny, w, h, self.field_sigma);
+        drop(ny);
         // 2. Normalize so the peak absolute displacement equals max_disp.
         let mut peak = 0.0f32;
         for i in 0..n {
@@ -285,26 +287,23 @@ impl HandInk {
                 warped[o + 2] = p[2];
             }
         }
+        drop(dx);
+        drop(dy);
 
-        // 4. Ink-density field (sigma 40) -> per-pixel gain.
+        // 4. Ink-density field (sigma 40) -> per-pixel gain (transformed in-place).
         let mut ns = vec![0.0f32; n];
         for v in &mut ns {
             *v = rng.next_gauss();
         }
-        let smooth = gauss_blur(&ns, w, h, INK_SIGMA);
+        let mut gain = gauss_blur(&ns, w, h, INK_SIGMA);
+        drop(ns);
         let ink_hi = 1.0 + self.ink_amp * 1.7;
-        let mut gain = vec![0.0f32; n];
-        for i in 0..n {
-            gain[i] = (1.0 + self.ink_amp * smooth[i]).clamp(self.ink_lo, ink_hi);
+        for v in &mut gain {
+            *v = (1.0 + self.ink_amp * *v).clamp(self.ink_lo, ink_hi);
         }
 
-        // 5. Grain field (shared across channels, like the reference).
-        let mut ng = vec![0.0f32; n];
-        for v in &mut ng {
-            *v = rng.next_gauss();
-        }
-
-        // 6. Ink + warm tint + grain.
+        // 5 & 6. Ink + warm tint + grain (streamed directly from rng in row-major
+        // order, bit-identical to pre-allocating a full grain field).
         let mut out = RgbImage::new(src.width(), src.height());
         let mut out_dark = 0u64;
         let mut in_dark = 0u64;
@@ -312,7 +311,7 @@ impl HandInk {
             for x in 0..w {
                 let i = y * w + x;
                 let g = gain[i];
-                let gr = ng[i] * self.grain_sigma;
+                let gr = rng.next_gauss() * self.grain_sigma;
                 let mut px = Rgb([0u8; 3]);
                 for c in 0..3 {
                     let chan = warped[i * 3 + c] as f32;
@@ -356,13 +355,40 @@ fn collect_inputs(input: &Path) -> Result<Vec<PathBuf>, String> {
         std::fs::read_dir(input).map_err(|e| format!("cannot list {}: {e}", input.display()))?;
     for e in entries {
         let e = e.map_err(|e| format!("cannot list {}: {e}", input.display()))?;
+        let ft = e
+            .file_type()
+            .map_err(|err| format!("cannot stat {}: {err}", e.path().display()))?;
         let p = e.path();
-        if p.is_file() && p.extension().and_then(|x| x.to_str()) == Some("png") {
+        if ft.is_file()
+            && p.extension()
+                .and_then(|x| x.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("png"))
+        {
             paths.push(p);
         }
     }
     paths.sort();
     Ok(paths)
+}
+
+fn validate_suffix(suffix: &str) -> Result<(), String> {
+    if suffix.contains('/') || suffix.contains('\\') || suffix.contains("..") {
+        return Err(format!(
+            "--suffix must not contain '/', '\\', or '..' (got `{suffix}`)"
+        ));
+    }
+    if !suffix.is_empty() {
+        let mut comps = Path::new(suffix).components();
+        match (comps.next(), comps.next()) {
+            (Some(std::path::Component::Normal(_)), None) => {}
+            _ => {
+                return Err(format!(
+                    "--suffix must be a single normal filename component (got `{suffix}`)"
+                ));
+            }
+        }
+    }
+    Ok(())
 }
 
 fn write_artifact_bytes(path: &Path, bytes: &[u8]) -> Result<(), String> {
@@ -375,8 +401,14 @@ fn write_artifact_bytes(path: &Path, bytes: &[u8]) -> Result<(), String> {
     let mut tmp_os = path.as_os_str().to_os_string();
     tmp_os.push(".tmp");
     let tmp = PathBuf::from(tmp_os);
-    std::fs::write(&tmp, bytes).map_err(|e| format!("cannot write {}: {e}", tmp.display()))?;
-    std::fs::rename(&tmp, path).map_err(|e| format!("cannot rename to {}: {e}", path.display()))?;
+    if let Err(e) = std::fs::write(&tmp, bytes) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(format!("cannot write {}: {e}", tmp.display()));
+    }
+    if let Err(e) = std::fs::rename(&tmp, path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(format!("cannot rename to {}: {e}", path.display()));
+    }
     Ok(())
 }
 
@@ -445,9 +477,9 @@ fn hand_file(
 }
 
 /// Deterministic stride selection for `--fraction`: with `f`, process every
-/// Nth file of the sorted batch (N = max(1, round(1/f))). Position-based,
-/// so a file's fate — and its positional `file_seed` — never depends on
-/// siblings, on resume state, or on the fraction used by other runs.
+/// Nth file of the sorted batch (N = max(1, round(1/f))). Per-file seeds
+/// come from `stream_seed(seed, "hand-ink", stem)`, so a file's output never
+/// depends on siblings, on resume state, or on the fraction used by other runs.
 fn selected(index: usize, fraction: f64) -> bool {
     if fraction >= 1.0 {
         return true;
@@ -463,6 +495,7 @@ fn run(args: &Args) -> Result<i32, String> {
             args.fraction
         ));
     }
+    validate_suffix(&args.suffix)?;
     let inputs = collect_inputs(&args.input)?;
     if inputs.is_empty() {
         return Err(format!("no PNG files found at {}", args.input.display()));
@@ -471,6 +504,8 @@ fn run(args: &Args) -> Result<i32, String> {
         .map_err(|e| format!("cannot create {}: {e}", args.out_dir.display()))?;
     let ink = HandInk::for_level(args.level);
     let mut work: Vec<(usize, &PathBuf, u64, PathBuf, PathBuf)> = Vec::new();
+    let mut seen_stems: std::collections::HashMap<&str, &PathBuf> =
+        std::collections::HashMap::with_capacity(inputs.len());
     let mut pre_skipped = 0usize;
     for (i, path) in inputs.iter().enumerate() {
         if !selected(i, args.fraction) {
@@ -481,6 +516,13 @@ fn run(args: &Args) -> Result<i32, String> {
             .file_stem()
             .and_then(|s| s.to_str())
             .ok_or_else(|| format!("bad file name: {}", path.display()))?;
+        if let Some(prev) = seen_stems.insert(stem, path) {
+            return Err(format!(
+                "duplicate input stem `{stem}`: {} and {}",
+                prev.display(),
+                path.display()
+            ));
+        }
         let file_seed = stream_seed(args.seed, "hand-ink", stem);
         let out_path = args.out_dir.join(format!("{stem}{}.png", args.suffix));
         let params_path = args.out_dir.join(format!("{stem}{}_params.json", args.suffix));
@@ -728,7 +770,7 @@ mod tests {
             assert!(!out_dir.join(format!("{name}_hand.png")).exists(), "{name} must stay clean");
         }
         let before = std::fs::read(out_dir.join("a_hand.png")).unwrap();
-        // Same fraction reruns bit-identical (positional seeds, not renumbered).
+        // Same fraction reruns bit-identical (stem-keyed stream_seed, order-independent).
         assert_eq!(run(&base).unwrap(), 0);
         assert_eq!(std::fs::read(out_dir.join("a_hand.png")).unwrap(), before);
         // Full fraction restores everything.
@@ -792,5 +834,14 @@ mod tests {
         assert_eq!(std::fs::read(out_dir.join("t_hand.png")).unwrap(), before);
         assert!(out_dir.join("t_hand_params.json").is_file());
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn validate_suffix_rejects_traversal_and_separators() {
+        assert!(validate_suffix("_hand").is_ok());
+        assert!(validate_suffix("").is_ok());
+        for bad in ["../evil", "a/b", "a\\b", "..", ".", "foo..bar"] {
+            assert!(validate_suffix(bad).is_err(), "suffix `{bad}` must be rejected");
+        }
     }
 }

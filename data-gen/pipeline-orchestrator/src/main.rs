@@ -214,9 +214,10 @@ fn parse_toml(text: &str) -> Result<HashMap<(String, String), Value>, String> {
         }
         let value = if raw_v.starts_with('"') {
             let inner = raw_v
-                .strip_suffix('"')
+                .strip_prefix('"')
+                .and_then(|s| s.strip_suffix('"'))
                 .ok_or_else(|| format!("line {}: unterminated string", lineno + 1))?;
-            Value::Str(inner[1..].to_string())
+            Value::Str(inner.to_string())
         } else if raw_v == "true" {
             Value::Bool(true)
         } else if raw_v == "false" {
@@ -319,6 +320,18 @@ fn load_config(path: &Path, seed_override: Option<u64>) -> Result<Config, String
         return Err("[degrade].degrades_per_variant must be in 1..=64".to_string());
     }
 
+    let parse_dim = |key: &str, default: i64| -> Result<u32, String> {
+        let raw = get_i64(&m, "render", key)?.unwrap_or(default);
+        let v = u32::try_from(raw)
+            .map_err(|_| format!("[render].{key} must be in 1..=16384, got {raw}"))?;
+        if !(1..=16384).contains(&v) {
+            return Err(format!("[render].{key} must be in 1..=16384, got {v}"));
+        }
+        Ok(v)
+    };
+    let width = parse_dim("width", 2480)?;
+    let height = parse_dim("height", 3508)?;
+
     Ok(Config {
         seed,
         count: count as usize,
@@ -327,8 +340,8 @@ fn load_config(path: &Path, seed_override: Option<u64>) -> Result<Config, String
         render: RenderCfg {
             enabled: be("render")?,
             backend: get_str(&m, "render", "backend")?.unwrap_or_else(|| "placeholder".to_string()),
-            width: get_i64(&m, "render", "width")?.unwrap_or(2480).max(1) as u32,
-            height: get_i64(&m, "render", "height")?.unwrap_or(3508).max(1) as u32,
+            width,
+            height,
         },
         vary: VaryCfg {
             enabled: be("vary")?,
@@ -403,28 +416,64 @@ fn stream_for(master: u64, stage: &str, key: &str) -> StreamRng {
 
 struct State {
     path: PathBuf,
+    seed: Option<u64>,
     done: HashSet<String>, // "stage\tkey"
 }
 
 impl State {
-    fn load(path: &Path) -> Self {
-        let mut done = HashSet::new();
-        if let Ok(text) = fs::read_to_string(path) {
-            for line in text.lines() {
-                let line = line.trim();
-                if line.is_empty() || line.starts_with('#') {
-                    continue;
-                }
-                if line == STATE_VERSION || line.starts_with("seed=") {
-                    continue;
-                }
-                done.insert(line.to_string());
+    fn load(path: &Path) -> Result<Self, String> {
+        let text = match fs::read_to_string(path) {
+            Ok(t) => t,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(Self {
+                    path: path.to_path_buf(),
+                    seed: None,
+                    done: HashSet::new(),
+                });
             }
+            Err(e) => return Err(format!("cannot read state file {}: {e}", path.display())),
+        };
+        let mut done = HashSet::new();
+        let mut seed: Option<u64> = None;
+        for line in text.lines() {
+            let line = line.trim();
+            if line.is_empty() || line.starts_with('#') {
+                continue;
+            }
+            if line == STATE_VERSION {
+                continue;
+            }
+            if let Some(raw_seed) = line.strip_prefix("seed=") {
+                let parsed = raw_seed.trim().parse::<u64>().map_err(|_| {
+                    format!(
+                        "state file {} has malformed seed header `{line}`",
+                        path.display()
+                    )
+                })?;
+                if let Some(prev) = seed {
+                    if prev != parsed {
+                        return Err(format!(
+                            "state file {} has conflicting seed headers ({prev} vs {parsed})",
+                            path.display()
+                        ));
+                    }
+                }
+                seed = Some(parsed);
+                continue;
+            }
+            done.insert(line.to_string());
         }
-        Self {
+        if seed.is_none() {
+            return Err(format!(
+                "state file {} is missing required `seed=` header",
+                path.display()
+            ));
+        }
+        Ok(Self {
             path: path.to_path_buf(),
+            seed,
             done,
-        }
+        })
     }
 
     fn fresh(path: &Path, seed: u64) -> Result<Self, String> {
@@ -438,10 +487,17 @@ impl State {
         let mut tmp_os = path.as_os_str().to_os_string();
         tmp_os.push(".tmp");
         let tmp = PathBuf::from(tmp_os);
-        fs::write(&tmp, header).map_err(|e| format!("cannot write {}: {e}", tmp.display()))?;
-        fs::rename(&tmp, path).map_err(|e| format!("cannot rename to {}: {e}", path.display()))?;
+        if let Err(e) = fs::write(&tmp, header) {
+            let _ = fs::remove_file(&tmp);
+            return Err(format!("cannot write {}: {e}", tmp.display()));
+        }
+        if let Err(e) = fs::rename(&tmp, path) {
+            let _ = fs::remove_file(&tmp);
+            return Err(format!("cannot rename to {}: {e}", path.display()));
+        }
         Ok(Self {
             path: path.to_path_buf(),
+            seed: Some(seed),
             done: HashSet::new(),
         })
     }
@@ -565,8 +621,14 @@ fn write_artifact(path: &Path, body: &str) -> Result<(), String> {
     // Write-then-rename so a killed run never leaves a half-written file
     // that a later --resume would mistake for complete.
     let tmp = tmp_path_for(path);
-    fs::write(&tmp, body).map_err(|e| format!("cannot write {}: {e}", tmp.display()))?;
-    fs::rename(&tmp, path).map_err(|e| format!("cannot rename to {}: {e}", path.display()))?;
+    if let Err(e) = fs::write(&tmp, body) {
+        let _ = fs::remove_file(&tmp);
+        return Err(format!("cannot write {}: {e}", tmp.display()));
+    }
+    if let Err(e) = fs::rename(&tmp, path) {
+        let _ = fs::remove_file(&tmp);
+        return Err(format!("cannot rename to {}: {e}", path.display()));
+    }
     Ok(())
 }
 
@@ -656,8 +718,14 @@ fn write_bytes_artifact(path: &Path, bytes: &[u8]) -> Result<(), String> {
         }
     }
     let tmp = tmp_path_for(path);
-    fs::write(&tmp, bytes).map_err(|e| format!("cannot write {}: {e}", tmp.display()))?;
-    fs::rename(&tmp, path).map_err(|e| format!("cannot rename to {}: {e}", path.display()))?;
+    if let Err(e) = fs::write(&tmp, bytes) {
+        let _ = fs::remove_file(&tmp);
+        return Err(format!("cannot write {}: {e}", tmp.display()));
+    }
+    if let Err(e) = fs::rename(&tmp, path) {
+        let _ = fs::remove_file(&tmp);
+        return Err(format!("cannot rename to {}: {e}", path.display()));
+    }
     Ok(())
 }
 
@@ -854,16 +922,19 @@ fn run_degrade(cfg: &Config, key: &str) -> Result<PathBuf, String> {
 
 fn collect_artifacts(dir: &Path, ext: &str, acc: &mut Vec<PathBuf>) -> Result<(), String> {
     let entries = fs::read_dir(dir).map_err(|e| format!("cannot list {}: {e}", dir.display()))?;
-    let mut names: Vec<PathBuf> = Vec::new();
+    let mut items: Vec<(PathBuf, fs::FileType)> = Vec::new();
     for e in entries {
         let e = e.map_err(|e| format!("cannot list {}: {e}", dir.display()))?;
-        names.push(e.path());
+        let ft = e
+            .file_type()
+            .map_err(|err| format!("cannot stat {}: {err}", e.path().display()))?;
+        items.push((e.path(), ft));
     }
-    names.sort();
-    for p in names {
-        if p.is_dir() {
+    items.sort_by(|a, b| a.0.cmp(&b.0));
+    for (p, ft) in items {
+        if ft.is_dir() {
             collect_artifacts(&p, ext, acc)?;
-        } else if p.extension().and_then(|e| e.to_str()) == Some(ext) {
+        } else if ft.is_file() && p.extension().and_then(|e| e.to_str()) == Some(ext) {
             acc.push(p);
         }
     }
@@ -941,26 +1012,18 @@ fn run() -> Result<i32, String> {
         .map_err(|e| format!("cannot create {}: {e}", cfg.out_dir.display()))?;
 
     let mut state = if args.resume {
-        if !cfg.state_file.exists() {
-            State::fresh(&cfg.state_file, cfg.seed)?
-        } else {
-            let st = State::load(&cfg.state_file);
-            // Guard against resuming a different dataset.
-            if let Ok(text) = fs::read_to_string(&cfg.state_file) {
-                for line in text.lines() {
-                    if let Some(seed) = line.strip_prefix("seed=") {
-                        if seed.trim() != cfg.seed.to_string() {
-                            return Err(format!(
-                                "state file {} belongs to seed={seed}, but this run uses seed={} \
-                                 (drop --resume or point [global].state_file elsewhere)",
-                                cfg.state_file.display(),
-                                cfg.seed
-                            ));
-                        }
-                    }
-                }
+        let st = State::load(&cfg.state_file)?;
+        match st.seed {
+            None => State::fresh(&cfg.state_file, cfg.seed)?,
+            Some(seed) if seed != cfg.seed => {
+                return Err(format!(
+                    "state file {} belongs to seed={seed}, but this run uses seed={} \
+                     (drop --resume or point [global].state_file elsewhere)",
+                    cfg.state_file.display(),
+                    cfg.seed
+                ));
             }
-            st
+            Some(_) => st,
         }
     } else {
         State::fresh(&cfg.state_file, cfg.seed)?
@@ -1226,7 +1289,7 @@ mod tests {
             assert_eq!(stats.skipped, 0);
             // Resume with the recorded state: everything skipped, nothing rerun.
             let plan2 = build_plan(&cfg, &test_args());
-            let mut state2 = State::load(&cfg.state_file);
+            let mut state2 = State::load(&cfg.state_file).unwrap();
             let stats2 = execute_plan(&cfg, &plan2, &mut state2, None).unwrap();
             assert_eq!(stats2.done, 0);
             assert_eq!(stats2.skipped, plan2.len());
@@ -1284,9 +1347,43 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let state_path = dir.join(".pipeline-state");
-        let mut st = State::load(&state_path);
+        let mut st = State::load(&state_path).unwrap();
+        assert!(st.seed.is_none());
         st.mark_done("render", "r0000").unwrap();
         assert!(st.contains("render", "r0000"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parse_toml_single_quote_errors_without_panic() {
+        let res = parse_toml("[global]\nout_dir = \"\n");
+        assert!(res.is_err());
+    }
+
+    #[test]
+    fn state_load_rejects_missing_or_malformed_seed() {
+        let dir = std::env::temp_dir().join(format!("dg-orch-badstate-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let p1 = dir.join("no-seed.state");
+        std::fs::write(&p1, "v1\nrender\tr0000\n").unwrap();
+        assert!(State::load(&p1).is_err());
+        let p2 = dir.join("bad-seed.state");
+        std::fs::write(&p2, "v1\nseed=notanumber\n").unwrap();
+        assert!(State::load(&p2).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn config_rejects_out_of_range_dimensions() {
+        let dir = std::env::temp_dir().join(format!("dg-orch-dims-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        for bad in ["width = 0", "width = -5", "width = 20000", "height = 16385"] {
+            let p = dir.join("bad.toml");
+            std::fs::write(&p, format!("[global]\nseed = 1\ncount = 1\n[render]\n{bad}\n")).unwrap();
+            assert!(load_config(&p, None).is_err(), "{bad} must be rejected");
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

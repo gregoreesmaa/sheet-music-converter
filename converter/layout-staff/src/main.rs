@@ -104,9 +104,10 @@ fn run(args: &Args) -> Result<(), String> {
         return Err("--system-gap-spaces must be > 0".to_string());
     }
     if args.model != "neural" && args.weights.is_some() {
-        return Err(
-            "--weights requires a neural --model backend, which is not compiled in".to_string(),
-        );
+        return Err(format!(
+            "--weights is only valid with --model neural (got --model {})",
+            args.model
+        ));
     }
     let model = select_model(&args.model, args.weights.as_deref())?;
     let params = DetectParams {
@@ -124,7 +125,7 @@ fn run(args: &Args) -> Result<(), String> {
         .map_err(|e| format!("cannot create {}: {e}", args.out_dir.display()))?;
     for path in &inputs {
         let gray = load_gray(path)?;
-        let layout = detect_with_model(&gray, model.as_ref(), &params);
+        let layout = detect_with_model(&gray, model.as_ref(), &params)?;
         let stem = path
             .file_stem()
             .and_then(|s| s.to_str())
@@ -160,8 +161,15 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
     let mut tmp_os = path.as_os_str().to_os_string();
     tmp_os.push(".tmp");
     let tmp = PathBuf::from(tmp_os);
-    std::fs::write(&tmp, bytes).map_err(|e| format!("cannot write {}: {e}", tmp.display()))?;
-    std::fs::rename(&tmp, path).map_err(|e| format!("cannot rename to {}: {e}", path.display()))
+    if let Err(e) = std::fs::write(&tmp, bytes) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(format!("cannot write {}: {e}", tmp.display()));
+    }
+    if let Err(e) = std::fs::rename(&tmp, path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(format!("cannot rename to {}: {e}", path.display()));
+    }
+    Ok(())
 }
 
 fn save_image_atomic(img: &GrayImage, path: &Path) -> Result<(), String> {
@@ -175,9 +183,15 @@ fn save_image_atomic(img: &GrayImage, path: &Path) -> Result<(), String> {
     let mut tmp_os = path.as_os_str().to_os_string();
     tmp_os.push(".tmp");
     let tmp = PathBuf::from(tmp_os);
-    img.save_with_format(&tmp, fmt)
-        .map_err(|e| format!("cannot write {}: {e}", tmp.display()))?;
-    std::fs::rename(&tmp, path).map_err(|e| format!("cannot rename to {}: {e}", path.display()))
+    if let Err(e) = img.save_with_format(&tmp, fmt) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(format!("cannot write {}: {e}", tmp.display()));
+    }
+    if let Err(e) = std::fs::rename(&tmp, path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(format!("cannot rename to {}: {e}", path.display()));
+    }
+    Ok(())
 }
 
 /// Pick the detector backend by name. New neural backends get an arm here.
@@ -213,14 +227,19 @@ fn collect_inputs(input: &Path) -> Result<Vec<PathBuf>, String> {
     if input.is_dir() {
         let mut files: Vec<PathBuf> = std::fs::read_dir(input)
             .map_err(|e| format!("cannot read {}: {e}", input.display()))?
-            .filter_map(|e| e.ok().map(|e| e.path()))
+            .filter_map(|e| {
+                let e = e.ok()?;
+                if !e.file_type().ok()?.is_file() {
+                    return None;
+                }
+                Some(e.path())
+            })
             .filter(|p| {
-                p.is_file()
-                    && p.extension().and_then(|e| e.to_str()).is_some_and(|e| {
-                        e.eq_ignore_ascii_case("png")
-                            || e.eq_ignore_ascii_case("jpg")
-                            || e.eq_ignore_ascii_case("jpeg")
-                    })
+                p.extension().and_then(|e| e.to_str()).is_some_and(|e| {
+                    e.eq_ignore_ascii_case("png")
+                        || e.eq_ignore_ascii_case("jpg")
+                        || e.eq_ignore_ascii_case("jpeg")
+                })
             })
             .collect();
         files.sort();
@@ -258,7 +277,7 @@ struct DetectParams {
 /// ink/background split (e.g. hybrid pre-processing).
 trait StaffLineModel {
     fn name(&self) -> &'static str;
-    fn predict_rows(&self, gray: &GrayImage, params: &DetectParams) -> Vec<f32>;
+    fn predict_rows(&self, gray: &GrayImage, params: &DetectParams) -> Result<Vec<f32>, String>;
     /// Peak-picking floor for this backend's score scale. Classical scores
     /// are ink-fill fractions (`min_fill`); neural scores are probabilities.
     fn line_threshold(&self, params: &DetectParams) -> f32 {
@@ -276,14 +295,17 @@ impl StaffLineModel for ClassicalModel {
         "classical"
     }
 
-    fn predict_rows(&self, gray: &GrayImage, params: &DetectParams) -> Vec<f32> {
-        row_fill_profile(gray, params.threshold)
+    fn predict_rows(&self, gray: &GrayImage, params: &DetectParams) -> Result<Vec<f32>, String> {
+        Ok(row_fill_profile(gray, params.threshold))
     }
 }
 
 /// Per-row ink-fill fraction in [0, 1].
 fn row_fill_profile(gray: &GrayImage, threshold: u8) -> Vec<f32> {
     let (w, h) = (gray.width() as usize, gray.height() as usize);
+    if w == 0 || h == 0 {
+        return vec![0.0f32; h];
+    }
     let raw = gray.as_raw();
     let mut fill = vec![0.0f32; h];
     for (y, row) in fill.iter_mut().enumerate() {
@@ -396,19 +418,20 @@ struct Layout {
 }
 
 /// Run a [`StaffLineModel`] backend, then group rows -> lines -> staves ->
-/// systems. Never fails: a blank page yields zero systems, not an error.
+/// systems. A blank page yields zero systems; backend inference errors propagate.
 fn detect_with_model(
     gray: &GrayImage,
     model: &dyn StaffLineModel,
     params: &DetectParams,
-) -> Layout {
+) -> Result<Layout, String> {
     let (w, h) = (gray.width(), gray.height());
-    let scores = model.predict_rows(gray, params);
-    assert_eq!(
-        scores.len(),
-        h as usize,
-        "model must return one score per row"
-    );
+    let scores = model.predict_rows(gray, params)?;
+    if scores.len() != h as usize {
+        return Err(format!(
+            "model returned {} row scores, expected {h}",
+            scores.len()
+        ));
+    }
     let lines = pick_lines(&scores, model.line_threshold(params), params.merge_px);
     let space = estimate_staff_space(&lines, h);
     let staves = group_into_staves(&lines, gray, params, space);
@@ -417,14 +440,14 @@ fn detect_with_model(
     for (sys, xs) in systems.iter_mut().zip(barlines) {
         sys.barlines = xs;
     }
-    Layout {
+    Ok(Layout {
         width: w,
         height: h,
         staff_space_px: (space * 100.0).round() / 100.0,
         row_scores: scores,
         line_count: lines.len(),
         systems,
-    }
+    })
 }
 
 /// Group consecutive lines into staves. A staff continues while the gap stays
@@ -538,6 +561,9 @@ const BARLINE_MERGE_PX: u32 = 8;
 /// grand-staff connector or a coinciding single-staff pair yields one x.
 fn detect_barlines(gray: &GrayImage, systems: &[System], threshold: u8) -> Vec<Vec<u32>> {
     let (w, h) = (gray.width() as usize, gray.height() as usize);
+    if w == 0 || h == 0 {
+        return vec![Vec::new(); systems.len()];
+    }
     let raw = gray.as_raw();
     systems
         .iter()
@@ -747,8 +773,12 @@ mod tests {
             "stub"
         }
 
-        fn predict_rows(&self, _gray: &GrayImage, _params: &DetectParams) -> Vec<f32> {
-            self.scores.clone()
+        fn predict_rows(
+            &self,
+            _gray: &GrayImage,
+            _params: &DetectParams,
+        ) -> Result<Vec<f32>, String> {
+            Ok(self.scores.clone())
         }
 
         fn line_threshold(&self, params: &DetectParams) -> f32 {
@@ -777,13 +807,13 @@ mod tests {
             scores: stub_scores(),
             override_threshold: None,
         };
-        assert_eq!(detect_with_model(&gray, &plain, &params).line_count, 2);
+        assert_eq!(detect_with_model(&gray, &plain, &params).unwrap().line_count, 2);
         // A backend override (neural probabilities) filters the bump.
         let neural_like = StubModel {
             scores: stub_scores(),
             override_threshold: Some(params.neural_threshold),
         };
-        let layout = detect_with_model(&gray, &neural_like, &params);
+        let layout = detect_with_model(&gray, &neural_like, &params).unwrap();
         assert_eq!(layout.line_count, 1);
     }
 
@@ -806,7 +836,7 @@ mod tests {
         let gray = synthetic_page();
         let params = test_params();
         let model = ClassicalModel;
-        let layout = detect_with_model(&gray, &model, &params);
+        let layout = detect_with_model(&gray, &model, &params).unwrap();
         assert_eq!(layout.line_count, 10);
         assert_eq!(layout.systems.len(), 1, "24px gap < 4*8px space");
         assert_eq!(layout.systems[0].staves.len(), 2);
@@ -829,7 +859,7 @@ mod tests {
         let params = test_params();
         let model: &dyn StaffLineModel = &ClassicalModel;
         assert_eq!(model.name(), "classical");
-        let via_trait = model.predict_rows(&gray, &params);
+        let via_trait = model.predict_rows(&gray, &params).unwrap();
         let direct = row_fill_profile(&gray, params.threshold);
         assert_eq!(via_trait, direct);
     }
@@ -859,7 +889,7 @@ mod tests {
             }
         }
         let params = test_params();
-        let layout = detect_with_model(&img, &ClassicalModel, &params);
+        let layout = detect_with_model(&img, &ClassicalModel, &params).unwrap();
         assert_eq!(layout.systems.len(), 1);
         let bars = &layout.systems[0].barlines;
         assert_eq!(bars.len(), 1, "barline only, got {bars:?}");
@@ -870,7 +900,7 @@ mod tests {
     fn blank_page_yields_no_systems() {
         let gray = GrayImage::from_pixel(100, 100, image::Luma([255u8]));
         let params = test_params();
-        let layout = detect_with_model(&gray, &ClassicalModel, &params);
+        let layout = detect_with_model(&gray, &ClassicalModel, &params).unwrap();
         assert_eq!(layout.line_count, 0);
         assert!(layout.systems.is_empty());
         let prob = layout.prob_image();
@@ -905,7 +935,7 @@ mod tests {
             }
         }
         let params = test_params();
-        let probs = model.predict_rows(&img, &params);
+        let probs = model.predict_rows(&img, &params).expect("predict_rows");
         assert_eq!(probs.len(), h as usize);
         assert!(probs.iter().all(|&p| (0.0..=1.0).contains(&p)));
         let median = {
@@ -933,5 +963,16 @@ mod tests {
         assert_eq!(args.min_fill, 0.10);
         assert_eq!(args.neural_threshold, 0.30);
         assert_eq!(args.merge_px, 3);
+    }
+
+    #[test]
+    fn zero_dim_image_does_not_panic_or_nan() {
+        let empty_w = GrayImage::new(0, 10);
+        let fill = row_fill_profile(&empty_w, 140);
+        assert_eq!(fill.len(), 10);
+        assert!(fill.iter().all(|&v| v == 0.0));
+        let empty_h = GrayImage::new(10, 0);
+        assert!(row_fill_profile(&empty_h, 140).is_empty());
+        assert!(detect_barlines(&empty_w, &[], 140).is_empty());
     }
 }

@@ -14,7 +14,7 @@ path = "src/main.rs"
 # Config parsing, RNG, hashing and the CLI are implemented on std only.
 
 [dependencies]
-image = { version = "0.25", features = ["jpeg"] }
+image = { version = "0.25", default-features = false, features = ["jpeg"] }
 
 [profile.release]
 opt-level = 3

@@ -101,10 +101,16 @@ fn run(args: &Args) -> Result<(), GateFailure> {
     if !(0.0..=1.0).contains(&args.glare_threshold) {
         return Err(fail(1, "--glare-threshold must be in [0, 1]".into()));
     }
-    if args.max_skew_deg < 0.0 || args.skew_step_deg <= 0.0 {
+    if !args.max_skew_deg.is_finite() || !(0.0..=90.0).contains(&args.max_skew_deg) {
         return Err(fail(
             1,
-            "--max-skew-deg must be >= 0 and --skew-step-deg > 0".into(),
+            "--max-skew-deg must be finite and in [0, 90]".into(),
+        ));
+    }
+    if !args.skew_step_deg.is_finite() || args.skew_step_deg < 0.01 {
+        return Err(fail(
+            1,
+            "--skew-step-deg must be finite and >= 0.01".into(),
         ));
     }
 
@@ -200,9 +206,15 @@ fn save_image_atomic(img: &GrayImage, path: &Path) -> Result<(), String> {
     let mut tmp_os = path.as_os_str().to_os_string();
     tmp_os.push(".tmp");
     let tmp = PathBuf::from(tmp_os);
-    img.save_with_format(&tmp, fmt)
-        .map_err(|e| format!("cannot write {}: {e}", tmp.display()))?;
-    std::fs::rename(&tmp, path).map_err(|e| format!("cannot rename to {}: {e}", path.display()))
+    if let Err(e) = img.save_with_format(&tmp, fmt) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(format!("cannot write {}: {e}", tmp.display()));
+    }
+    if let Err(e) = std::fs::rename(&tmp, path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(format!("cannot rename to {}: {e}", path.display()));
+    }
+    Ok(())
 }
 
 fn verdict(ok: bool) -> &'static str {
@@ -506,11 +518,15 @@ fn estimate_skew_angle(gray: &GrayImage, max_deg: f32, step_deg: f32) -> f32 {
         return 0.0;
     }
 
+    if !max_deg.is_finite() || max_deg <= 0.0 || !step_deg.is_finite() || step_deg < 0.01 {
+        return 0.0;
+    }
     let mut counts: Vec<u32> = Vec::new();
     let mut best_angle = 0.0f32;
     let mut best_score = f64::NEG_INFINITY;
-    let mut a = -max_deg;
-    while a <= max_deg + 1e-6 {
+    let steps = ((2.0 * max_deg) / step_deg + 1e-6).floor() as usize;
+    for i in 0..=steps {
+        let a = (-max_deg + (i as f32) * step_deg).min(max_deg);
         let (sin, cos) = a.to_radians().sin_cos();
         let nh = ((sw as f32 * sin.abs() + sh as f32 * cos.abs()).ceil() as usize).max(1);
         let ncy = nh as f32 * 0.5;
@@ -527,7 +543,6 @@ fn estimate_skew_angle(gray: &GrayImage, max_deg: f32, step_deg: f32) -> f32 {
             best_score = score;
             best_angle = a;
         }
-        a += step_deg;
     }
     // Snap negligible angles to zero to avoid a needless resample.
     if best_angle.abs() < step_deg / 2.0 {

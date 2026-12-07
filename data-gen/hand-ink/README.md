@@ -25,12 +25,12 @@ Sibling levels from the same reference script are supported via `--level`:
 
 ## Determinism
 
-Every byte derives from `(seed, file index)`: file `i` of a sorted batch uses
-`seed + i * 0x9E3779B97F4A7C15` (same stride convention as photo-degrade), and
-all noise inside one file comes from a SplitMix64 stream on that per-file
-seed. Same seed + inputs ⇒ bit-identical outputs. Artifacts are written to
-`*.tmp` then renamed, so a killed run never leaves a half-file that a later
-`--resume` would trust.
+Every byte derives from `(seed, "hand-ink", stem)` via `stream_seed`
+(FNV-1a + SplitMix64, order-independent), and all noise inside one file comes
+from a SplitMix64 stream on that per-file seed. Same seed + inputs ⇒
+bit-identical outputs regardless of thread count, batch order, or `--fraction`.
+Artifacts are written to `*.tmp` then renamed, so a killed run never leaves a
+half-file that a later `--resume` would trust.
 
 Pipeline placement: `render -> hand-ink -> vary -> degrade -> pack`.
 hand-ink consumes clean render PNGs and its outputs feed `vary`/`degrade`;

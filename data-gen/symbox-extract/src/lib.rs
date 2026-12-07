@@ -27,6 +27,15 @@ pub struct SvgElem {
     pub stroke: Option<f64>,
 }
 
+/// Parse a finite `f64`, rejecting `NaN`, `inf`, and `-inf`.
+pub fn parse_finite(s: &str, ctx: &str) -> Result<f64, String> {
+    let v: f64 = s.parse().map_err(|_| format!("bad {ctx} {s:?}"))?;
+    if !v.is_finite() {
+        return Err(format!("non-finite {ctx} {s:?}"));
+    }
+    Ok(v)
+}
+
 /// 2D affine map: x' = a*x + c*y + e, y' = b*x + d*y + f.
 pub fn parse_affine(transform: Option<&str>) -> Result<[f64; 6], String> {
     let Some(t) = transform else {
@@ -37,10 +46,7 @@ pub fn parse_affine(transform: Option<&str>) -> Result<[f64; 6], String> {
         let nums: Vec<f64> = inner
             .split([',', ' ', '\t'])
             .filter(|s| !s.is_empty())
-            .map(|s| {
-                s.parse::<f64>()
-                    .map_err(|_| format!("bad matrix number {s:?}"))
-            })
+            .map(|s| parse_finite(s, "matrix number"))
             .collect::<Result<_, _>>()?;
         if nums.len() != 6 {
             return Err("matrix needs 6 numbers".to_string());
@@ -54,10 +60,7 @@ pub fn parse_affine(transform: Option<&str>) -> Result<[f64; 6], String> {
         let nums: Vec<f64> = inner
             .split([',', ' ', '\t'])
             .filter(|s| !s.is_empty())
-            .map(|s| {
-                s.parse::<f64>()
-                    .map_err(|_| format!("bad translate number {s:?}"))
-            })
+            .map(|s| parse_finite(s, "translate number"))
             .collect::<Result<_, _>>()?;
         return match nums[..] {
             [x, y] => Ok([1.0, 0.0, 0.0, 1.0, x, y]),
@@ -127,10 +130,13 @@ pub fn parse_svg_elems(svg: &str) -> Result<Vec<SvgElem>, String> {
         if is_poly {
             let data = attr(tag, "points").ok_or("polyline without points")?;
             let stroke = match attr(tag, "stroke-width") {
-                Some(s) => Some(
-                    s.parse::<f64>()
-                        .map_err(|_| format!("bad stroke-width {s:?}"))?,
-                ),
+                Some(s) => {
+                    let v = parse_finite(&s, "stroke-width")?;
+                    if v < 0.0 {
+                        return Err(format!("negative stroke-width {s:?}"));
+                    }
+                    Some(v)
+                }
                 None => None,
             };
             out.push(SvgElem {
@@ -171,9 +177,18 @@ pub fn parse_svg_elems(svg: &str) -> Result<Vec<SvgElem>, String> {
 
 fn attr(tag: &str, name: &str) -> Option<String> {
     let pat = format!("{name}=\"");
-    let p = tag.find(&pat)? + pat.len();
-    let e = tag[p..].find('"')? + p;
-    Some(tag[p..e].to_string())
+    let bytes = tag.as_bytes();
+    let mut from = 0;
+    while let Some(rel) = tag[from..].find(&pat) {
+        let pos = from + rel;
+        if pos == 0 || bytes[pos - 1].is_ascii_whitespace() {
+            let val_start = pos + pat.len();
+            let val_end = tag[val_start..].find('"')? + val_start;
+            return Some(tag[val_start..val_end].to_string());
+        }
+        from = pos + 1;
+    }
+    None
 }
 
 /// Exact bbox `[x0, y0, x1, y1]` of absolute `M`/`L`/`C` path data.
@@ -266,10 +281,7 @@ pub fn polyline_bbox_affine(points: &str, stroke: f64, m: [f64; 6]) -> Result<[f
     let nums: Vec<f64> = points
         .split([',', ' ', '\t', '\n', '\r'])
         .filter(|s| !s.is_empty())
-        .map(|s| {
-            s.parse::<f64>()
-                .map_err(|_| format!("bad polyline point {s:?}"))
-        })
+        .map(|s| parse_finite(s, "polyline point"))
         .collect::<Result<_, _>>()?;
     if nums.len() < 4 || !nums.len().is_multiple_of(2) {
         return Err("polyline needs 2+ points".to_string());
@@ -307,7 +319,7 @@ pub fn staff_space(staves: &[StaffGeom]) -> Option<f64> {
     if gaps.is_empty() {
         return None;
     }
-    gaps.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    gaps.sort_by(f64::total_cmp);
     Some(gaps[gaps.len() / 2])
 }
 
@@ -373,6 +385,7 @@ fn segments(d: &str) -> Result<Vec<Vec<Seg>>, String> {
     let mut curp: Vec<Seg> = Vec::new();
     let mut i = 0;
     let mut cur = (0.0, 0.0);
+    let mut subpath_start = (0.0, 0.0);
     let mut have_point = false;
     while i < tokens.len() {
         let t = &tokens[i];
@@ -384,6 +397,7 @@ fn segments(d: &str) -> Result<Vec<Vec<Seg>>, String> {
                 }
                 let (x, y) = pair(&tokens, &mut i)?;
                 cur = (x, y);
+                subpath_start = cur;
                 curp.push(Seg::Dot(cur));
                 have_point = true;
                 while peek_num(&tokens, i) {
@@ -419,7 +433,9 @@ fn segments(d: &str) -> Result<Vec<Vec<Seg>>, String> {
                 }
             }
             Tok::Cmd('Z') => {
-                let _ = cur;
+                if have_point {
+                    cur = subpath_start;
+                }
             }
             Tok::Cmd(c) => return Err(format!("unsupported path command {c}")),
             Tok::Num(_) => return Err("number without command".to_string()),
@@ -453,8 +469,17 @@ fn tokenize(d: &str) -> Result<Vec<Tok>, String> {
             if bytes[i] as char == '-' || bytes[i] as char == '+' {
                 i += 1;
             }
-            while i < bytes.len() && (bytes[i].is_ascii_digit() || bytes[i] as char == '.') {
-                i += 1;
+            let mut seen_dot = false;
+            while i < bytes.len() {
+                let ch = bytes[i] as char;
+                if ch.is_ascii_digit() {
+                    i += 1;
+                } else if ch == '.' && !seen_dot {
+                    seen_dot = true;
+                    i += 1;
+                } else {
+                    break;
+                }
             }
             if i < bytes.len() && (bytes[i] as char == 'e' || bytes[i] as char == 'E') {
                 i += 1;
@@ -465,9 +490,7 @@ fn tokenize(d: &str) -> Result<Vec<Tok>, String> {
                     i += 1;
                 }
             }
-            let num: f64 = d[start..i]
-                .parse()
-                .map_err(|_| format!("bad number {:?}", &d[start..i]))?;
+            let num = parse_finite(&d[start..i], "number")?;
             out.push(Tok::Num(num));
         } else {
             return Err(format!("bad path character {c:?}"));
@@ -564,9 +587,16 @@ pub fn group_staves(rows: &[(f64, f64, f64)]) -> Vec<StaffGeom> {
         return Vec::new();
     }
     let mut sorted = rows.to_vec();
-    sorted.sort_by(|a, b| a.2.partial_cmp(&b.2).unwrap());
-    let mut gaps: Vec<f64> = sorted.windows(2).map(|w| w[1].2 - w[0].2).collect();
-    gaps.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    sorted.sort_by(|a, b| a.2.total_cmp(&b.2));
+    let mut gaps: Vec<f64> = sorted
+        .windows(2)
+        .map(|w| w[1].2 - w[0].2)
+        .filter(|g| *g > 0.0)
+        .collect();
+    if gaps.is_empty() {
+        return Vec::new();
+    }
+    gaps.sort_by(f64::total_cmp);
     let median = gaps[gaps.len() / 2].max(1e-9);
     let mut staves = Vec::new();
     let mut cur: Vec<(f64, f64, f64)> = vec![sorted[0]];
@@ -603,13 +633,16 @@ pub fn svg_viewbox(svg: &str) -> Result<[f64; 2], String> {
     let nums: Vec<f64> = svg[p..e]
         .split([',', ' ', '\t', '\n', '\r'])
         .filter(|s| !s.is_empty())
-        .map(|s| {
-            s.parse::<f64>()
-                .map_err(|_| "bad viewBox number".to_string())
-        })
+        .map(|s| parse_finite(s, "viewBox number"))
         .collect::<Result<_, _>>()?;
     if nums.len() != 4 {
         return Err("viewBox needs 4 numbers".to_string());
+    }
+    if nums[2] <= 0.0 || nums[3] <= 0.0 {
+        return Err(format!(
+            "viewBox width/height must be > 0, got {}x{}",
+            nums[2], nums[3]
+        ));
     }
     Ok([nums[2], nums[3]])
 }
@@ -834,5 +867,47 @@ mod tests {
             classify_note("M0,0 L2,0 L2,2 L0,2 Z M5,5 L7,5 L7,7 L5,7 Z").unwrap(),
             "NoteBlack"
         );
+    }
+
+    #[test]
+    fn attr_checks_word_boundary() {
+        let svg = r#"<svg><path id="not-a-path" data-class="Wrong" class="Note" d="M1,2 L3,4"/></svg>"#;
+        let elems = parse_svg_elems(svg).unwrap();
+        assert_eq!(elems.len(), 1);
+        assert_eq!(elems[0].cls, "Note");
+        assert_eq!(elems[0].data, "M1,2 L3,4");
+    }
+
+    #[test]
+    fn tokenize_splits_adjacent_decimals_and_z_resets_cur() {
+        // 1.5.5 -> 1.5, 0.5
+        let b = path_bbox("M1.5.5 L2.5.5").unwrap();
+        assert!((b[0] - 1.5).abs() < 1e-9 && (b[1] - 0.5).abs() < 1e-9);
+        assert!((b[2] - 2.5).abs() < 1e-9 && (b[3] - 0.5).abs() < 1e-9);
+
+        // After Z, cur resets to subpath start (0,0), so C starts at (0,0) not (10,10).
+        let b2 = path_bbox("M0,0 L10,10 Z C0,10 10,10 10,0").unwrap();
+        assert!((b2[0] - 0.0).abs() < 1e-9);
+        assert!((b2[1] - 0.0).abs() < 1e-9);
+        assert!((b2[2] - 10.0).abs() < 1e-9);
+        assert!((b2[3] - 10.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn group_staves_ignores_zero_gaps() {
+        // Duplicate y rows (e.g. side-by-side fragments) must not collapse median gap to 0.
+        let rows = vec![
+            (0.0, 50.0, 100.0),
+            (60.0, 100.0, 100.0),
+            (0.0, 50.0, 110.0),
+            (60.0, 100.0, 110.0),
+            (0.0, 50.0, 120.0),
+            (60.0, 100.0, 120.0),
+            (0.0, 50.0, 130.0),
+            (0.0, 50.0, 140.0),
+        ];
+        let staves = group_staves(&rows);
+        assert_eq!(staves.len(), 1);
+        assert_eq!(staves[0].lines.len(), 8);
     }
 }

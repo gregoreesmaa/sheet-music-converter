@@ -221,9 +221,10 @@ fn parse_toml(text: &str) -> Result<HashMap<(String, String), Value>, String> {
         }
         let value = if raw_v.starts_with('"') {
             let inner = raw_v
-                .strip_suffix('"')
+                .strip_prefix('"')
+                .and_then(|s| s.strip_suffix('"'))
                 .ok_or_else(|| format!("line {}: unterminated string", lineno + 1))?;
-            Value::Str(inner[1..].to_string())
+            Value::Str(inner.to_string())
         } else if raw_v == "true" {
             Value::Bool(true)
         } else if raw_v == "false" {
@@ -317,14 +318,16 @@ fn load_config(path: &Path, seed_override: Option<u64>) -> Result<Config, String
     if !(1..=32).contains(&systems) {
         return Err("[layout].systems_per_page must be in 1..=32".to_string());
     }
-    let page_width = get_i64(&m, "layout", "page_width")?.unwrap_or(2480);
-    if page_width < 32 {
-        return Err("[layout].page_width must be >= 32".to_string());
-    }
-    let page_height = get_i64(&m, "layout", "page_height")?.unwrap_or(3508);
-    if page_height <= 0 {
-        return Err("[layout].page_height must be > 0".to_string());
-    }
+    let page_width_raw = get_i64(&m, "layout", "page_width")?.unwrap_or(2480);
+    let page_width = u32::try_from(page_width_raw)
+        .ok()
+        .filter(|&w| (1..=16384).contains(&w))
+        .ok_or_else(|| "[layout].page_width must be in 1..=16384".to_string())?;
+    let page_height_raw = get_i64(&m, "layout", "page_height")?.unwrap_or(3508);
+    let page_height = u32::try_from(page_height_raw)
+        .ok()
+        .filter(|&h| (1..=16384).contains(&h))
+        .ok_or_else(|| "[layout].page_height must be in 1..=16384".to_string())?;
 
     let per_system = get_i64(&m, "symbols", "symbols_per_system")?.unwrap_or(24);
     if !(1..=512).contains(&per_system) {
@@ -364,8 +367,8 @@ fn load_config(path: &Path, seed_override: Option<u64>) -> Result<Config, String
         layout: LayoutCfg {
             enabled: en("layout")?,
             systems_per_page: systems as usize,
-            page_width: page_width as u32,
-            page_height: page_height as u32,
+            page_width,
+            page_height,
         },
         symbols: SymbolsCfg {
             enabled: en("symbols")?,
@@ -488,6 +491,12 @@ fn discover_pages(cfg: &Config) -> Result<Vec<Page>, String> {
     let mut names: Vec<String> = Vec::new();
     for entry in entries {
         let entry = entry.map_err(|e| format!("cannot read entry in {}: {e}", dir.display()))?;
+        let ft = entry
+            .file_type()
+            .map_err(|e| format!("cannot stat entry in {}: {e}", dir.display()))?;
+        if !ft.is_file() {
+            continue;
+        }
         let name = entry.file_name().to_string_lossy().into_owned();
         let lower = name.to_lowercase();
         if cfg
@@ -507,16 +516,22 @@ fn discover_pages(cfg: &Config) -> Result<Vec<Page>, String> {
             dir.display()
         ));
     }
-    Ok(names
-        .into_iter()
-        .map(|n| {
-            let stem = n.rsplit_once('.').map(|(s, _)| s).unwrap_or(&n).to_string();
-            Page {
-                name: stem,
-                source: dir.join(&n),
-            }
-        })
-        .collect())
+    let mut seen: HashSet<String> = HashSet::with_capacity(names.len());
+    let mut pages = Vec::with_capacity(names.len());
+    for n in names {
+        let stem = n.rsplit_once('.').map(|(s, _)| s).unwrap_or(&n).to_string();
+        if !seen.insert(stem.clone()) {
+            return Err(format!(
+                "duplicate page stem `{stem}` in {} (conflict on `{n}`)",
+                dir.display()
+            ));
+        }
+        pages.push(Page {
+            name: stem,
+            source: dir.join(&n),
+        });
+    }
+    Ok(pages)
 }
 
 /// Recover the page list from a previous ingest run's outputs, for
@@ -551,20 +566,25 @@ fn recover_pages(cfg: &Config) -> Result<Vec<Page>, String> {
 
 fn load_state(path: &Path, expected_seed: u64) -> Result<HashSet<(String, String)>, String> {
     let mut set = HashSet::new();
-    let Ok(text) = fs::read_to_string(path) else {
-        return Ok(set);
+    let text = match fs::read_to_string(path) {
+        Ok(t) => t,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(set),
+        Err(e) => return Err(format!("cannot read state file {}: {e}", path.display())),
     };
+    let mut saw_seed = false;
     for line in text.lines() {
         let trimmed = line.trim();
         if let Some(s) = trimmed.strip_prefix("seed=") {
-            if let Ok(found) = s.parse::<u64>() {
-                if found != expected_seed {
-                    return Err(format!(
-                        "state seed mismatch in {}: recorded seed={found}, current seed={expected_seed}",
-                        path.display()
-                    ));
-                }
+            let found = s.parse::<u64>().map_err(|_| {
+                format!("malformed seed header in {}: `{trimmed}`", path.display())
+            })?;
+            if found != expected_seed {
+                return Err(format!(
+                    "state seed mismatch in {}: recorded seed={found}, current seed={expected_seed}",
+                    path.display()
+                ));
             }
+            saw_seed = true;
             continue;
         }
         if let Some(rest) = trimmed.strip_prefix(STATE_VERSION) {
@@ -578,6 +598,12 @@ fn load_state(path: &Path, expected_seed: u64) -> Result<HashSet<(String, String
                 }
             }
         }
+    }
+    if !saw_seed {
+        return Err(format!(
+            "missing seed= header in existing state file {}",
+            path.display()
+        ));
     }
     Ok(set)
 }
@@ -663,8 +689,15 @@ fn write_file(path: &Path, bytes: &[u8]) -> Result<(), String> {
     let mut tmp_os = path.as_os_str().to_os_string();
     tmp_os.push(".tmp");
     let tmp = PathBuf::from(tmp_os);
-    fs::write(&tmp, bytes).map_err(|e| format!("cannot write {}: {e}", tmp.display()))?;
-    fs::rename(&tmp, path).map_err(|e| format!("cannot rename to {}: {e}", path.display()))
+    if let Err(e) = fs::write(&tmp, bytes) {
+        let _ = fs::remove_file(&tmp);
+        return Err(format!("cannot write {}: {e}", tmp.display()));
+    }
+    if let Err(e) = fs::rename(&tmp, path) {
+        let _ = fs::remove_file(&tmp);
+        return Err(format!("cannot rename to {}: {e}", path.display()));
+    }
+    Ok(())
 }
 
 // --- ingest: validate the page image, record its identity ------------------
@@ -1148,5 +1181,63 @@ mod tests {
         let sys = derive_systems(&cfg, &page);
         assert_eq!(sys.len(), 2);
         assert!(sys.iter().all(|s| s.w >= 1));
+    }
+
+    #[test]
+    fn parse_toml_single_quote_errors_without_panic() {
+        let err = parse_toml("[global]\nkey = \"\n").unwrap_err();
+        assert!(err.contains("unterminated string"), "{err}");
+    }
+
+    #[test]
+    fn load_state_rejects_missing_or_malformed_seed() {
+        let dir = std::env::temp_dir().join(format!("conv-orch-bad-state-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let p = dir.join(".pipeline-state");
+        fs::write(&p, "v1 ingest p1\n").unwrap();
+        assert!(load_state(&p, 1).is_err());
+        fs::write(&p, "seed=abc\nv1 ingest p1\n").unwrap();
+        assert!(load_state(&p, 1).is_err());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn discover_pages_skips_dirs_and_rejects_duplicate_stems() {
+        let dir = std::env::temp_dir().join(format!("conv-orch-dup-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("sub.png")).unwrap();
+        fs::write(dir.join("p1.png"), b"x").unwrap();
+        let cfg = Config {
+            seed: 1,
+            out_dir: dir.join("out"),
+            state_file: dir.join("out/.pipeline-state"),
+            ingest: IngestCfg {
+                enabled: true,
+                input_dir: dir.clone(),
+                extensions: vec!["png".to_string(), "jpg".to_string()],
+            },
+            layout: LayoutCfg {
+                enabled: true,
+                systems_per_page: 2,
+                page_width: 100,
+                page_height: 100,
+            },
+            symbols: SymbolsCfg {
+                enabled: true,
+                symbols_per_system: 4,
+                min_confidence: 0.5,
+            },
+            serialize: SerializeCfg {
+                enabled: true,
+                format: "json".to_string(),
+            },
+        };
+        let pages = discover_pages(&cfg).unwrap();
+        assert_eq!(pages.len(), 1);
+        assert_eq!(pages[0].name, "p1");
+        fs::write(dir.join("p1.jpg"), b"y").unwrap();
+        assert!(discover_pages(&cfg).is_err());
+        let _ = fs::remove_dir_all(&dir);
     }
 }

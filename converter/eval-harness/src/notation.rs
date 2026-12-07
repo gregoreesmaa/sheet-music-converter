@@ -421,7 +421,10 @@ pub fn score_notation_pair(gt: &[NotationEvent], omr: &[NotationEvent]) -> Notat
     .len();
     let n_rest = |it: &[NotationEvent]| it.iter().filter(|e| e.rest).count();
     let (_, _, rest_f1) = prf(rest_tp, n_rest(omr), n_rest(gt));
-    let tup_tp = lcs_pairs(gt, omr, &|a, b| timing_eq(a, b) && !a.rest && a.tuplet == b.tuplet).len();
+    let tup_tp = lcs_pairs(gt, omr, &|a, b| {
+        timing_eq(a, b) && !a.rest && !b.rest && a.tuplet == b.tuplet
+    })
+    .len();
     let (_, _, tuplet_f1) = prf(tup_tp, pitched_omr.len(), pitched_gt.len());
     let grace_tp = lcs_pairs(gt, omr, &|a, b| {
         timing_eq(a, b)
@@ -887,5 +890,17 @@ mod tests {
         assert_eq!(r.grace_f1, 0.0);
         assert_eq!(r.notation_f1, 0.0);
         assert_eq!(r.drift_f1, 0.0);
+    }
+
+    #[test]
+    fn tuplet_f1_ignores_omr_rests_and_never_exceeds_one() {
+        let n1 = note(1, 0.0, 'C', 0, 4, 1.0, 0, 1);
+        let n2 = note(1, 1.0, 'D', 0, 4, 1.0, 0, 1);
+        let mut r1 = note(1, 0.0, 'C', 0, 4, 1.0, 0, 1);
+        r1.rest = true;
+        // Before adding `&& !b.rest`, tup_tp was 2 with pitched_omr.len() == 1 (F1 = 1.333 > 1.0).
+        let r = scored(&[n1, n2.clone()], &[r1, n2]);
+        assert!(r.tuplet_f1 <= 1.0, "tuplet_f1={}", r.tuplet_f1);
+        assert!((r.tuplet_f1 - 0.667).abs() < 1e-3, "tuplet_f1={}", r.tuplet_f1);
     }
 }

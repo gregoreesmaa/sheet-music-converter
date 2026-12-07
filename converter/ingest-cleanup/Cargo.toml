@@ -10,6 +10,6 @@ name = "ingest-cleanup"
 path = "src/main.rs"
 
 [dependencies]
-image = { version = "0.25", features = ["png", "jpeg"] }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
 clap = { version = "4", features = ["derive"] }
 kamadak-exif = "0.6"

@@ -4,8 +4,7 @@
 //! [N] out, e.g. `tests/rownet_pilot.onnx`) and scores every image row.
 //! Preprocessing mirrors training: width 248 (Triangle), binarize at the
 //! detect threshold, edge rows replicate-padded. Inference runs in 512-row
-//! batches; a runtime failure prints to stderr and yields zeros (model
-//! problems surface at load time instead).
+//! batches; runtime failures propagate as `Err`.
 
 use std::sync::{Arc, Mutex};
 
@@ -52,14 +51,8 @@ impl StaffLineModel for OnnxRowModel {
         params.neural_threshold
     }
 
-    fn predict_rows(&self, gray: &GrayImage, params: &DetectParams) -> Vec<f32> {
-        match self.infer(gray, params) {
-            Ok(probs) => probs,
-            Err(e) => {
-                eprintln!("layout-staff: onnx inference failed ({e}); yielding zeros");
-                vec![0.0; gray.height() as usize]
-            }
-        }
+    fn predict_rows(&self, gray: &GrayImage, params: &DetectParams) -> Result<Vec<f32>, String> {
+        self.infer(gray, params)
     }
 }
 

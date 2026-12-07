@@ -18,10 +18,29 @@ use assembly_serialize::{
         split_measures, staff_headers, staff_headers_at_measure, system_breaks,
     },
     is_empty_score_input, pack_mscz, parse_score, score_pitched_count, score_stem,
-    score_symbols, ser_for_symbols, to_empty_mscx, to_empty_musicxml, to_mscx, to_musicxml,
-    validate_mscz, validate_musicxml, validate_notes, LossTable, Score, ScoreInput,
+    score_symbols, ser_for_symbols, to_empty_mscx, to_empty_musicxml, to_mscx,
+    to_musicxml_version, validate_mscz, validate_musicxml, validate_notes, LossTable,
+    MusicXmlVersion, Score, ScoreInput,
 };
-use clap::{Args, Parser, Subcommand};
+use clap::{Args, Parser, Subcommand, ValueEnum};
+
+#[derive(ValueEnum, Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum MusicXmlVerArg {
+    #[default]
+    #[value(name = "3.1")]
+    V31,
+    #[value(name = "4.0")]
+    V40,
+}
+
+impl From<MusicXmlVerArg> for MusicXmlVersion {
+    fn from(v: MusicXmlVerArg) -> Self {
+        match v {
+            MusicXmlVerArg::V31 => MusicXmlVersion::V31,
+            MusicXmlVerArg::V40 => MusicXmlVersion::V40,
+        }
+    }
+}
 
 #[derive(Parser, Debug)]
 #[command(
@@ -78,6 +97,9 @@ struct SerializeArgs {
     /// Output file stem (default: derived from the score title).
     #[arg(long)]
     stem: Option<String>,
+    /// Target MusicXML version (`3.1` default, `4.0` opt-in).
+    #[arg(long, value_enum, default_value_t = MusicXmlVerArg::V31)]
+    musicxml_version: MusicXmlVerArg,
 }
 
 #[derive(Args, Debug)]
@@ -121,6 +143,9 @@ struct PackArgs {
     /// `<out>/<stem>_lattice.json`, ranked for review.
     #[arg(long)]
     lattice_in: Option<PathBuf>,
+    /// Target MusicXML version (`3.1` default, `4.0` opt-in).
+    #[arg(long, value_enum, default_value_t = MusicXmlVerArg::V31)]
+    musicxml_version: MusicXmlVerArg,
 }
 
 #[derive(Args, Debug)]
@@ -229,6 +254,9 @@ struct Bekern2MusicxmlArgs {
     /// unmatched closers instead of failing the whole page with exit code 1.
     #[arg(long, default_value_t = false)]
     lenient: bool,
+    /// Target MusicXML version (`3.1` default, `4.0` opt-in).
+    #[arg(long, value_enum, default_value_t = MusicXmlVerArg::V31)]
+    musicxml_version: MusicXmlVerArg,
 }
 
 #[derive(Args, Debug)]
@@ -267,9 +295,14 @@ fn write_file(path: &Path, bytes: &[u8]) -> Result<(), Err> {
     let mut tmp_os = path.as_os_str().to_os_string();
     tmp_os.push(".tmp");
     let tmp = PathBuf::from(tmp_os);
-    fs::write(&tmp, bytes).map_err(|e| format!("write {}: {e}", tmp.display()))?;
-    fs::rename(&tmp, path)
-        .map_err(|e| format!("rename {} -> {}: {e}", tmp.display(), path.display()))?;
+    if let Err(e) = fs::write(&tmp, bytes) {
+        let _ = fs::remove_file(&tmp);
+        return Err(format!("write {}: {e}", tmp.display()).into());
+    }
+    if let Err(e) = fs::rename(&tmp, path) {
+        let _ = fs::remove_file(&tmp);
+        return Err(format!("rename {} -> {}: {e}", tmp.display(), path.display()).into());
+    }
     Ok(())
 }
 
@@ -281,12 +314,30 @@ fn summarize_losses(losses: &LossTable) -> String {
     )
 }
 
+fn validate_stem(stem: &str) -> Result<(), Err> {
+    if stem.is_empty() || stem.contains('/') || stem.contains('\\') {
+        return Err(format!(
+            "invalid --stem `{stem}`: must be a single path component without `/` or `\\`"
+        )
+        .into());
+    }
+    let mut comps = Path::new(stem).components();
+    match (comps.next(), comps.next()) {
+        (Some(std::path::Component::Normal(_)), None) => Ok(()),
+        _ => Err(format!(
+            "invalid --stem `{stem}`: must be a single normal path component"
+        )
+        .into()),
+    }
+}
+
 fn cmd_serialize(a: &SerializeArgs) -> Result<(), Err> {
     let input = read_input(&a.input)?;
     let (score, mut losses) =
         parse_score(&input).map_err(|e| format!("{}: {e}", a.input.display()))?;
-    let xml = to_musicxml(&score, &mut losses);
     let stem = a.stem.clone().unwrap_or_else(|| score_stem(&score.title));
+    validate_stem(&stem)?;
+    let xml = to_musicxml_version(&score, a.musicxml_version.into(), &mut losses);
     fs::create_dir_all(&a.out).map_err(|e| format!("mkdir {}: {e}", a.out.display()))?;
     write_file(&a.out.join(format!("{stem}.musicxml")), xml.as_bytes())?;
     write_file(
@@ -364,10 +415,11 @@ fn write_pack_outputs(
     input: &ScoreInput,
     stem: &str,
     out: &Path,
+    version: MusicXmlVersion,
 ) -> Result<(), Err> {
     fs::create_dir_all(out).map_err(|e| format!("mkdir {}: {e}", out.display()))?;
 
-    let xml = to_musicxml(score, losses);
+    let xml = to_musicxml_version(score, version, losses);
     let mscx = to_mscx(score, losses);
     let mscz = pack_mscz(score, &mscx)?;
 
@@ -405,7 +457,15 @@ fn cmd_pack(a: &PackArgs) -> Result<(), Err> {
     let (score, mut losses) =
         parse_score(&input).map_err(|e| format!("{}: {e}", a.input.display()))?;
     let stem = a.stem.clone().unwrap_or_else(|| score_stem(&score.title));
-    write_pack_outputs(&score, &mut losses, &input, &stem, &a.out)?;
+    validate_stem(&stem)?;
+    write_pack_outputs(
+        &score,
+        &mut losses,
+        &input,
+        &stem,
+        &a.out,
+        a.musicxml_version.into(),
+    )?;
     write_lattice_sidecar(a.lattice_in.as_deref(), &stem, &a.out)
 }
 
@@ -472,10 +532,17 @@ fn cmd_bekern2musicxml(a: &Bekern2MusicxmlArgs) -> Result<(), Err> {
         .stem
         .clone()
         .unwrap_or_else(|| bekern_default_stem(&a.input));
+    validate_stem(&stem)?;
+    let version: MusicXmlVersion = a.musicxml_version.into();
     if is_empty_score_input(&input) {
         fs::create_dir_all(&a.out).map_err(|e| format!("mkdir {}: {e}", a.out.display()))?;
         let title = input.title.as_deref().unwrap_or(&stem);
-        let xml = to_empty_musicxml(title);
+        let xml = match version {
+            MusicXmlVersion::V31 => to_empty_musicxml(title),
+            MusicXmlVersion::V40 => to_empty_musicxml(title)
+                .replace("MusicXML 3.1 Partwise", "MusicXML 4.0 Partwise")
+                .replace("<score-partwise version=\"3.1\">", "<score-partwise version=\"4.0\">"),
+        };
         let mscx = to_empty_mscx(title);
         let empty_score = Score {
             title: title.to_string(),
@@ -502,7 +569,7 @@ fn cmd_bekern2musicxml(a: &Bekern2MusicxmlArgs) -> Result<(), Err> {
     }
     let (score, mut losses) =
         parse_score(&input).map_err(|e| format!("{}: {e}", a.input.display()))?;
-    write_pack_outputs(&score, &mut losses, &input, &stem, &a.out)?;
+    write_pack_outputs(&score, &mut losses, &input, &stem, &a.out, version)?;
     write_lattice_sidecar(a.lattice_in.as_deref(), &stem, &a.out)
 }
 
@@ -646,6 +713,7 @@ fn parse_measures_span(s: &str) -> Result<(u32, u32), String> {
 }
 
 fn cmd_bekern(a: &BekernArgs) -> Result<(), Err> {
+    validate_stem(&a.stem)?;
     let xml =
         fs::read_to_string(&a.input).map_err(|e| format!("read {}: {e}", a.input.display()))?;
     let (start, end, scope) = match (&a.page, &a.measures) {
@@ -724,6 +792,7 @@ fn cmd_system_breaks(a: &SystemBreaksArgs) -> Result<(), Err> {
 }
 
 fn cmd_split(a: &SplitArgs) -> Result<(), Err> {
+    validate_stem(&a.stem)?;
     let xml =
         fs::read_to_string(&a.input).map_err(|e| format!("read {}: {e}", a.input.display()))?;
     let chunks =
@@ -840,6 +909,7 @@ mod cli_tests {
             stem,
             lattice_in: None,
             lenient: false,
+            musicxml_version: MusicXmlVerArg::V31,
         })
         .expect("bekern2musicxml succeeds");
         (dir, out)
@@ -951,6 +1021,7 @@ mod cli_tests {
             stem: Some("page".to_string()),
             lattice_in: None,
             lenient: false,
+            musicxml_version: MusicXmlVerArg::V31,
         })
         .expect("bekern2musicxml succeeds");
 
@@ -967,6 +1038,7 @@ mod cli_tests {
             out: ref_out.clone(),
             stem: Some("page".to_string()),
             lattice_in: None,
+            musicxml_version: MusicXmlVerArg::V31,
         })
         .expect("pack succeeds");
 
@@ -988,6 +1060,7 @@ mod cli_tests {
             stem: None,
             lattice_in: None,
             lenient: false,
+            musicxml_version: MusicXmlVerArg::V31,
         })
         .expect_err("truncated stream must fail");
         assert!(
@@ -1021,6 +1094,7 @@ mod cli_tests {
             stem: Some("page".to_string()),
             lattice_in: Some(lat),
             lenient: false,
+            musicxml_version: MusicXmlVerArg::V31,
         })
         .expect("bekern2musicxml with lattice succeeds");
         let text =
@@ -1055,6 +1129,7 @@ mod cli_tests {
             stem: Some("page".to_string()),
             lattice_in: Some(lat),
             lenient: false,
+            musicxml_version: MusicXmlVerArg::V31,
         })
         .expect_err("bad lattice must fail");
         assert!(err.to_string().contains("confidence"), "names the violation: {err}");
@@ -1089,6 +1164,7 @@ mod cli_tests {
             stem: Some("p1".to_string()),
             lattice_in: None,
             lenient: false,
+            musicxml_version: MusicXmlVerArg::V31,
         })
         .expect("bekern2musicxml auto-detects <schema:full>");
         let out_xml = fs::read_to_string(out_mxl.join("p1.musicxml")).expect("read xml");
@@ -1143,6 +1219,7 @@ mod cli_tests {
             stem: Some("noisy".to_string()),
             lattice_in: None,
             lenient: true,
+            musicxml_version: MusicXmlVerArg::V31,
         })
         .expect("lenient bekern2musicxml succeeds");
         assert!(mxl_out.join("noisy.musicxml").is_file());
@@ -1187,5 +1264,31 @@ mod cli_tests {
         assert!(toks.contains("key-2"), "expected active key-2 on page 2, got: {toks}");
         assert!(toks.contains("time-3-4"), "expected active time-3-4 on page 2, got: {toks}");
         assert!(!toks.contains("clef-G-2"), "stale m1 clef leaked to page 2: {toks}");
+    }
+
+    #[test]
+    fn musicxml_version_40_and_stem_validation() {
+        assert!(validate_stem("page-1").is_ok());
+        assert!(validate_stem("").is_err());
+        assert!(validate_stem("../escape").is_err());
+        assert!(validate_stem("a/b").is_err());
+        assert!(validate_stem("a\\b").is_err());
+        assert!(validate_stem("..").is_err());
+
+        let dir = scratch_dir("ver40");
+        let input = dir.join("page-bekern.txt");
+        fs::write(&input, FIXTURE).expect("fixture");
+        let out = dir.join("out");
+        cmd_bekern2musicxml(&Bekern2MusicxmlArgs {
+            input,
+            out: out.clone(),
+            stem: Some("v4page".to_string()),
+            lattice_in: None,
+            lenient: false,
+            musicxml_version: MusicXmlVerArg::V40,
+        })
+        .expect("bekern2musicxml 4.0 succeeds");
+        let xml = fs::read_to_string(out.join("v4page.musicxml")).expect("read v4 xml");
+        assert!(xml.contains("<score-partwise version=\"4.0\">"));
     }
 }

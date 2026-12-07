@@ -41,22 +41,14 @@ impl OnnxPatchModel {
         })
     }
 
-    /// Score a batch of glyph patches. A runtime failure yields empty rows
-    /// (the caller maps those to `unknown`); problems surface at load time
-    /// instead.
+    /// Score a batch of glyph patches. Runtime failures propagate as `Err`.
     pub fn classify_batch(
         &self,
         gray: &GrayImage,
         bboxes: &[crate::BBox],
         threshold: u8,
-    ) -> Vec<Vec<f32>> {
-        match self.infer(gray, bboxes, threshold) {
-            Ok(probs) => probs,
-            Err(e) => {
-                eprintln!("symbol-detect: onnx inference failed ({e}); yielding unknown");
-                vec![Vec::new(); bboxes.len()]
-            }
-        }
+    ) -> Result<Vec<Vec<f32>>, String> {
+        self.infer(gray, bboxes, threshold)
     }
 }
 

@@ -6,8 +6,8 @@ use std::process::ExitCode;
 
 use clap::Parser;
 use symbox_extract::{
-    classify_note, group_staves, parse_svg_elems, path_bbox_affine, polyline_bbox_affine,
-    relabel_flags, staff_space, svg_viewbox, GlyphBox, StaffGeom, IDENTITY,
+    classify_note, group_staves, parse_finite, parse_svg_elems, path_bbox_affine,
+    polyline_bbox_affine, relabel_flags, staff_space, svg_viewbox, GlyphBox, StaffGeom, IDENTITY,
 };
 
 #[derive(Parser, Debug)]
@@ -40,6 +40,15 @@ fn run(cli: &Cli) -> Result<(), Err> {
     let (pw, ph) = image::image_dimensions(&cli.png)
         .map_err(|e| format!("read {}: {e}", cli.png.display()))?;
     let [vw, vh] = svg_viewbox(&svg).map_err(|e| format!("{}: {e}", cli.svg.display()))?;
+    if !vw.is_finite() || !vh.is_finite() || vw <= 0.0 || vh <= 0.0 {
+        return Err(format!(
+            "{}: invalid viewBox dimensions {}x{}",
+            cli.svg.display(),
+            vw,
+            vh
+        )
+        .into());
+    }
     let (sx, sy) = (pw as f64 / vw, ph as f64 / vh);
     let mut rows: Vec<(f64, f64, f64)> = Vec::new();
     let mut glyphs: Vec<GlyphBox> = Vec::new();
@@ -67,17 +76,30 @@ fn run(cli: &Cli) -> Result<(), Err> {
                     .data
                     .split([',', ' ', '\t', '\n', '\r'])
                     .filter(|s| !s.is_empty())
-                    .map(|s| {
-                        s.parse::<f64>()
-                            .map_err(|_| format!("bad StaffLines point {s:?}"))
-                    })
+                    .map(|s| parse_finite(s, "StaffLines point"))
                     .collect::<Result<_, _>>()?;
-                if !pts.len().is_multiple_of(2) {
-                    return Err("odd StaffLines point count".to_string().into());
+                if !pts.len().is_multiple_of(4) {
+                    return Err(format!(
+                        "{}: StaffLines point count {} is not a multiple of 4",
+                        cli.svg.display(),
+                        pts.len()
+                    )
+                    .into());
                 }
+                let m = el.transform.unwrap_or(IDENTITY);
                 for w in pts.as_chunks::<4>().0 {
-                    // Horizontal staff line from (x0, y) to (x1, y).
-                    rows.push((w[0] * sx, w[2] * sx, w[1] * sy));
+                    // Horizontal staff line from (x0, y0) to (x1, y1), affine-mapped.
+                    let (x0, y0) = (
+                        m[0] * w[0] + m[2] * w[1] + m[4],
+                        m[1] * w[0] + m[3] * w[1] + m[5],
+                    );
+                    let (x1, y1) = (
+                        m[0] * w[2] + m[2] * w[3] + m[4],
+                        m[1] * w[2] + m[3] * w[3] + m[5],
+                    );
+                    let (min_x, max_x) = if x0 <= x1 { (x0, x1) } else { (x1, x0) };
+                    let y = 0.5 * (y0 + y1);
+                    rows.push((min_x * sx, max_x * sx, y * sy));
                 }
             }
             continue;
@@ -122,8 +144,17 @@ fn run(cli: &Cli) -> Result<(), Err> {
             fs::create_dir_all(dir).map_err(|e| format!("mkdir {}: {e}", dir.display()))?;
         }
     }
-    fs::write(&cli.out, serde_json::to_string_pretty(&doc)?)
-        .map_err(|e| format!("write {}: {e}", cli.out.display()))?;
+    let mut tmp_os = cli.out.as_os_str().to_os_string();
+    tmp_os.push(".tmp");
+    let tmp = PathBuf::from(tmp_os);
+    if let Err(e) = fs::write(&tmp, serde_json::to_string_pretty(&doc)?) {
+        let _ = fs::remove_file(&tmp);
+        return Err(format!("write {}: {e}", tmp.display()).into());
+    }
+    if let Err(e) = fs::rename(&tmp, &cli.out) {
+        let _ = fs::remove_file(&tmp);
+        return Err(format!("rename {} -> {}: {e}", tmp.display(), cli.out.display()).into());
+    }
     println!(
         "symbox-extract: page {} staves={} glyphs={} scale=({:.4},{:.4}) -> {}",
         doc.page,

@@ -187,10 +187,7 @@ fn run() -> Result<(), String> {
                     rep.invalid
                 ));
             }
-            let valid_ids: Vec<String> = valid_pairs(&a.input)?
-                .into_iter()
-                .map(|(id, _, _)| id)
-                .collect();
+            let valid_ids = valid_pair_ids(&a.input)?;
             let assignment = assign_splits(&valid_ids, a.seed, ratios);
             write_splits(&a.out, &assignment)?;
             let counts = count_splits(&assignment);
@@ -220,13 +217,12 @@ fn discover(root: &Path) -> Result<BTreeMap<String, Vec<PathBuf>>, String> {
         return Err(format!("input dir not found: {}", root.display()));
     }
     let mut groups: BTreeMap<String, Vec<PathBuf>> = BTreeMap::new();
-    for entry in WalkDir::new(root)
-        .follow_links(false)
-        .into_iter()
-        .filter_map(|e| e.ok())
-        .filter(|e| e.file_type().is_file() && !is_strict_sidecar(e.path()))
-    {
-        let p = entry.path().to_path_buf();
+    for entry in WalkDir::new(root).follow_links(false) {
+        let entry = entry.map_err(|e| format!("walk {}: {e}", root.display()))?;
+        if !entry.file_type().is_file() || is_strict_sidecar(entry.path()) {
+            continue;
+        }
+        let p = entry.into_path();
         let id = sample_id(root, &p);
         groups.entry(id).or_default().push(p);
     }
@@ -375,6 +371,38 @@ fn validate_dir(root: &Path) -> Result<ValidationReport, String> {
     })
 }
 
+/// Valid pair ids only (metadata-only non-empty check; avoids hashing file bytes).
+fn valid_pair_ids(root: &Path) -> Result<Vec<String>, String> {
+    let groups = discover(root)?;
+    let mut out = Vec::new();
+    for (id, files) in &groups {
+        let images: Vec<&PathBuf> = files
+            .iter()
+            .filter(|p| IMAGE_EXTS.contains(&ext_of(p).as_str()))
+            .collect();
+        let notations: Vec<&PathBuf> = files
+            .iter()
+            .filter(|p| NOTATION_EXTS.contains(&ext_of(p).as_str()))
+            .collect();
+        let unknown = files.iter().any(|p| {
+            !IMAGE_EXTS.contains(&ext_of(p).as_str())
+                && !NOTATION_EXTS.contains(&ext_of(p).as_str())
+        });
+        if images.len() == 1 && notations.len() == 1 && !unknown {
+            let imeta =
+                fs::metadata(images[0]).map_err(|e| format!("stat {}: {e}", images[0].display()))?;
+            let nmeta = fs::metadata(notations[0])
+                .map_err(|e| format!("stat {}: {e}", notations[0].display()))?;
+            if imeta.len() == 0 || nmeta.len() == 0 {
+                continue;
+            }
+            out.push(id.clone());
+        }
+    }
+    out.sort();
+    Ok(out)
+}
+
 /// Valid pairs only: (id, image_side, notation_side).
 fn valid_pairs(root: &Path) -> Result<Vec<(String, SideFile, SideFile)>, String> {
     let groups = discover(root)?;
@@ -446,7 +474,8 @@ fn bucket(id: &str, seed: u64) -> f64 {
 fn assign_splits(ids: &[String], seed: u64, ratios: (f64, f64, f64)) -> BTreeMap<String, String> {
     let mut map = BTreeMap::new();
     for id in ids {
-        let r = bucket(id, seed);
+        let piece = piece_of(id);
+        let r = bucket(&piece, seed);
         let split = if r < ratios.0 {
             "train"
         } else if r < ratios.0 + ratios.1 {
@@ -507,7 +536,7 @@ fn pack(a: &PackArgs) -> Result<(), String> {
     let assignment = assign_splits(&ids, a.seed, ratios);
     if a.strict {
         let expected = parse_classes(&a.strict_classes);
-        let problems = strict_problems(&a.input, &pairs, &assignment, &expected);
+        let problems = strict_problems(&a.input, &pairs, &assignment, &expected)?;
         if !problems.is_empty() {
             return Err(strict_report(&problems));
         }
@@ -625,23 +654,59 @@ fn dataset_card(meta: &DatasetMeta, rep: &ValidationReport, a: &PackArgs) -> Str
     )
 }
 
+fn yaml_quote(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('"');
+    for c in s.chars() {
+        match c {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+fn shell_quote(s: &str) -> String {
+    format!("'{}'", s.replace('\'', "'\\''"))
+}
+
 fn dvc_yaml(a: &PackArgs) -> String {
+    let input_raw = a.input.to_string_lossy().replace('\\', "/");
+    let input_sh = shell_quote(&input_raw);
+    let name_sh = shell_quote(&a.name);
+    let validate_cmd = format!("dataset-pack validate --input {input_sh} --report validation.json");
+    let mut pack_cmd = format!(
+        "dataset-pack pack --input {input_sh} --out . --name {name_sh} --seed {} --train {} --val {} --test {}",
+        a.seed, a.train, a.val, a.test
+    );
+    if a.allow_partial {
+        pack_cmd.push_str(" --allow-partial");
+    }
+    if a.strict {
+        pack_cmd.push_str(" --strict");
+        if a.strict_classes != STRICT_DEFAULT_CLASSES {
+            pack_cmd.push_str(" --strict-classes ");
+            pack_cmd.push_str(&shell_quote(&a.strict_classes));
+        }
+    }
     format!(
         concat!(
             "stages:\n",
             "  validate:\n",
-            "    cmd: dataset-pack validate --input {input} --report validation.json\n",
+            "    cmd: {validate_cmd}\n",
             "    deps:\n",
-            "    - {input}\n",
+            "    - {input_yaml}\n",
             "    outs:\n",
             "    - validation.json\n",
             "  pack:\n",
-            "    cmd: dataset-pack pack --input {input} --out . --name {name} ",
-            "--seed {seed} --train {train} --val {val} --test {test} --allow-partial\n",
+            "    cmd: {pack_cmd}\n",
             "    deps:\n",
-            "    - {input}\n",
-            "    params:\n",
-            "    - seed: {seed}\n",
+            "    - {input_yaml}\n",
             "    outs:\n",
             "    - manifest.jsonl\n",
             "    - dataset-meta.json\n",
@@ -650,12 +715,9 @@ fn dvc_yaml(a: &PackArgs) -> String {
             "    - splits/test.txt\n",
             "    - DATASET_CARD.md\n",
         ),
-        input = a.input.to_string_lossy(),
-        name = a.name,
-        seed = a.seed,
-        train = a.train,
-        val = a.val,
-        test = a.test,
+        validate_cmd = yaml_quote(&validate_cmd),
+        pack_cmd = yaml_quote(&pack_cmd),
+        input_yaml = yaml_quote(&input_raw),
     )
 }
 
@@ -701,15 +763,15 @@ fn strict_problems(
     pairs: &[(String, SideFile, SideFile)],
     assignment: &BTreeMap<String, String>,
     expected_classes: &[String],
-) -> Vec<PairProblem> {
+) -> Result<Vec<PairProblem>, String> {
     let mut out = Vec::new();
     out.extend(find_split_leaks(assignment));
-    let (histogram, mut box_problems) = strict_box_problems(root, pairs);
+    let (histogram, mut box_problems) = strict_box_problems(root, pairs)?;
     out.append(&mut box_problems);
     out.extend(strict_histogram_problems(&histogram, expected_classes));
     out.extend(strict_params_problems(root, pairs));
     out.sort_by(|a, b| (&a.kind, &a.id).cmp(&(&b.kind, &b.id)));
-    out
+    Ok(out)
 }
 
 fn strict_report(problems: &[PairProblem]) -> String {
@@ -744,12 +806,16 @@ fn parse_classes(s: &str) -> Vec<String> {
 
 // ----- piece-level split integrity -----
 
-/// Map a sample id to its piece key: all aug variants and all pages of one
-/// score share a key, so they must land in the same split.
-/// `ds0001/ds0001-1` -> `ds0001`; `ds0001-1.aug0` -> `ds0001`;
+/// Map a sample id to its piece key (preserving relative parent dir): all aug
+/// variants and all pages of one score share a key, so they land in the same
+/// split while identical stems in different subdirs stay distinct.
+/// `batch1/ds0001-1` -> `batch1/ds0001`; `ds0001-1.aug0` -> `ds0001`;
 /// `ds0001-1_d0` / `sample01-1_degraded` -> `ds0001` / `sample01`.
 fn piece_of(id: &str) -> String {
-    let stem = id.rsplit('/').next().unwrap_or(id);
+    let (parent, stem) = match id.rsplit_once('/') {
+        Some((p, s)) => (Some(p), s),
+        None => (None, id),
+    };
     let mut s = stem;
     if let Some(b) = s.strip_suffix("_degraded") {
         s = b;
@@ -762,7 +828,10 @@ fn piece_of(id: &str) -> String {
             s = &s[..pos];
         }
     }
-    s.to_string()
+    match parent {
+        Some(p) if !p.is_empty() => format!("{p}/{s}"),
+        _ => s.to_string(),
+    }
 }
 
 /// Strip a trailing `_d<N>` photo-degrade variant suffix (`ds0001-1_d0`).
@@ -839,29 +908,32 @@ fn find_split_leaks(assignment: &BTreeMap<String, String>) -> Vec<PairProblem> {
 // ----- box schema + bounds -----
 
 /// Box sidecars: `<stem>-boxes.json` anywhere under `root`, keyed by the
-/// stem minus the `-boxes` suffix (`ds0001-1-boxes.json` -> `ds0001-1`).
-fn discover_box_files(root: &Path) -> BTreeMap<String, PathBuf> {
-    let mut paths: Vec<PathBuf> = WalkDir::new(root)
-        .follow_links(false)
-        .into_iter()
-        .filter_map(|e| e.ok())
-        .filter(|e| e.file_type().is_file())
-        .map(|e| e.into_path())
-        .collect();
+/// relative POSIX path `<rel_parent>/<stem>` minus the `-boxes` suffix
+/// (`sub/ds0001-1-boxes.json` -> `sub/ds0001-1`).
+fn discover_box_files(root: &Path) -> Result<BTreeMap<String, PathBuf>, String> {
+    let mut paths: Vec<PathBuf> = Vec::new();
+    for entry in WalkDir::new(root).follow_links(false) {
+        let entry = entry.map_err(|e| format!("walk {}: {e}", root.display()))?;
+        if entry.file_type().is_file() {
+            paths.push(entry.into_path());
+        }
+    }
     paths.sort();
     let mut map = BTreeMap::new();
     for p in paths {
-        let is_json = p.extension().and_then(|e| e.to_str()) == Some("json");
+        let is_json = p
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("json"));
         if !is_json {
             continue;
         }
-        if let Some(stem) = p.file_stem().and_then(|s| s.to_str()) {
-            if let Some(base) = stem.strip_suffix("-boxes") {
-                map.insert(base.to_string(), p);
-            }
+        let id = sample_id(root, &p);
+        if let Some(base) = id.strip_suffix("-boxes") {
+            map.insert(base.to_string(), p);
         }
     }
-    map
+    Ok(map)
 }
 
 /// Validate every `*-boxes.json` sidecar; returns (class histogram, problems).
@@ -871,14 +943,17 @@ fn discover_box_files(root: &Path) -> BTreeMap<String, PathBuf> {
 fn strict_box_problems(
     root: &Path,
     pairs: &[(String, SideFile, SideFile)],
-) -> (BTreeMap<String, usize>, Vec<PairProblem>) {
+) -> Result<(BTreeMap<String, usize>, Vec<PairProblem>), String> {
     let mut counts: BTreeMap<String, usize> = BTreeMap::new();
     let mut problems = Vec::new();
-    let files = discover_box_files(root);
+    let files = discover_box_files(root)?;
     if !files.is_empty() {
         for (id, _, _) in pairs {
-            let stem = id.rsplit('/').next().unwrap_or(id);
-            if !files.contains_key(stem) && !files.contains_key(label_key(stem).as_str()) {
+            let label_id = match id.rsplit_once('/') {
+                Some((dir, stem)) => format!("{dir}/{}", label_key(stem)),
+                None => label_key(id),
+            };
+            if !files.contains_key(id) && !files.contains_key(label_id.as_str()) {
                 problems.push(PairProblem {
                     id: id.clone(),
                     kind: "box-missing".into(),
@@ -989,20 +1064,30 @@ fn strict_box_problems(
                     });
                     continue;
                 }
+            } else if x0 < 0.0 || y0 < 0.0 {
+                problems.push(PairProblem {
+                    id: key.clone(),
+                    kind: "box-out-of-bounds".into(),
+                    detail: format!(
+                        "{rel}: glyph #{i} (`{cls}`) [{x0:.1},{y0:.1},{x1:.1},{y1:.1}] has negative coordinates"
+                    ),
+                });
+                continue;
             }
             *counts.entry(cls.to_string()).or_insert(0) += 1;
         }
     }
-    (counts, problems)
+    Ok((counts, problems))
 }
 
-/// Bounds fallback: same-dir `<key>.png` IHDR dims when the sidecar has no
+/// Bounds fallback: same-dir `<stem>.png` IHDR dims when the sidecar has no
 /// `png_size` (symbox files always carry `png_size`; this covers hand-made
 /// sidecars without adding an image dependency).
 fn files_png_fallback(boxes_path: &Path, key: &str) -> Option<(f64, f64)> {
     let dir = boxes_path.parent()?;
+    let stem = key.rsplit('/').next().unwrap_or(key);
     for ext in ["png", "PNG"] {
-        let cand = dir.join(format!("{key}.{ext}"));
+        let cand = dir.join(format!("{stem}.{ext}"));
         if let Some((w, h)) = png_dims(&cand) {
             return Some((w as f64, h as f64));
         }
@@ -1010,10 +1095,13 @@ fn files_png_fallback(boxes_path: &Path, key: &str) -> Option<(f64, f64)> {
     None
 }
 
-/// PNG IHDR width/height without an image dependency.
+/// PNG IHDR width/height without an image dependency (reads only the 24-byte header).
 fn png_dims(path: &Path) -> Option<(u32, u32)> {
-    let bytes = fs::read(path).ok()?;
-    if bytes.len() < 24 || &bytes[..8] != b"\x89PNG\r\n\x1a\n" || &bytes[12..16] != b"IHDR" {
+    use std::io::Read as _;
+    let mut f = fs::File::open(path).ok()?;
+    let mut bytes = [0u8; 24];
+    f.read_exact(&mut bytes).ok()?;
+    if &bytes[..8] != b"\x89PNG\r\n\x1a\n" || &bytes[12..16] != b"IHDR" {
         return None;
     }
     let w = u32::from_be_bytes(bytes[16..20].try_into().ok()?);
@@ -1168,8 +1256,15 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
     let mut tmp_os = path.as_os_str().to_os_string();
     tmp_os.push(".tmp");
     let tmp = PathBuf::from(tmp_os);
-    fs::write(&tmp, bytes).map_err(|e| format!("write {}: {e}", tmp.display()))?;
-    fs::rename(&tmp, path).map_err(|e| format!("rename {}: {e}", path.display()))
+    if let Err(e) = fs::write(&tmp, bytes) {
+        let _ = fs::remove_file(&tmp);
+        return Err(format!("write {}: {e}", tmp.display()));
+    }
+    if let Err(e) = fs::rename(&tmp, path) {
+        let _ = fs::remove_file(&tmp);
+        return Err(format!("rename {}: {e}", path.display()));
+    }
+    Ok(())
 }
 
 fn write_json<T: Serialize>(path: &Path, value: &T) -> Result<(), String> {
@@ -1270,7 +1365,9 @@ mod tests {
 
     #[test]
     fn piece_groups_pages_and_aug_variants() {
-        assert_eq!(piece_of("ds0001/ds0001-1"), "ds0001");
+        assert_eq!(piece_of("ds0001/ds0001-1"), "ds0001/ds0001");
+        assert_eq!(piece_of("batch1/p1-1"), "batch1/p1");
+        assert_eq!(piece_of("batch2/p1-1"), "batch2/p1");
         assert_eq!(piece_of("ds0001-1"), "ds0001");
         assert_eq!(piece_of("ds0001-1.aug0"), "ds0001");
         assert_eq!(piece_of("ds0001-2_aug3"), "ds0001");
@@ -1279,6 +1376,22 @@ mod tests {
         assert_eq!(piece_of("plain"), "plain");
         // Non-numeric tails are not page suffixes.
         assert_eq!(piece_of("r0000v0d"), "r0000v0d");
+    }
+
+    #[test]
+    fn assign_splits_never_splits_same_piece() {
+        let ids: Vec<String> = (0..50)
+            .flat_map(|i| {
+                vec![
+                    format!("batch/p{i:03}-1"),
+                    format!("batch/p{i:03}-2"),
+                    format!("batch/p{i:03}-1.aug0"),
+                    format!("batch/p{i:03}-2_d0"),
+                ]
+            })
+            .collect();
+        let a = assign_splits(&ids, 42, (0.6, 0.2, 0.2));
+        assert!(find_split_leaks(&a).is_empty(), "piece leaked across splits");
     }
 
     // ----- split integrity -----
@@ -1332,7 +1445,7 @@ mod tests {
             )
             .as_bytes(),
         );
-        let (_, problems) = strict_box_problems(&dir, &[]);
+        let (_, problems) = strict_box_problems(&dir, &[]).unwrap();
         let schema: Vec<_> = problems.iter().filter(|p| p.kind == "box-schema").collect();
         // Missing bbox, missing cls, empty cls, 3-elem bbox, string coord.
         assert_eq!(schema.len(), 5, "problems: {problems:?}");
@@ -1352,7 +1465,7 @@ mod tests {
             )
             .as_bytes(),
         );
-        let (counts, problems) = strict_box_problems(&dir, &[]);
+        let (counts, problems) = strict_box_problems(&dir, &[]).unwrap();
         // Only the in-bounds box counts toward the histogram.
         assert_eq!(counts.get("NoteBlack"), Some(&1));
         assert_eq!(counts.get("Rest"), None);
@@ -1372,19 +1485,20 @@ mod tests {
     fn box_missing_fires_only_when_sidecars_exist() {
         // No sidecars anywhere: no box-missing (labels simply absent).
         let dir = scratch("box-none");
-        let (_, problems) = strict_box_problems(&dir, &[pair("a-1", "a-1.png")]);
+        let (_, problems) = strict_box_problems(&dir, &[pair("a-1", "a-1.png")]).unwrap();
         assert!(problems.is_empty());
         // One sidecar: pairs without (a share of) one are reported.
         write_file(&dir, "a-1-boxes.json", boxes_doc("").as_bytes());
         let (_, problems) =
-            strict_box_problems(&dir, &[pair("a-1", "a-1.png"), pair("b-2", "b-2.png")]);
+            strict_box_problems(&dir, &[pair("a-1", "a-1.png"), pair("b-2", "b-2.png")]).unwrap();
         assert_eq!(kinds(&problems), vec!["box-missing".to_string()]);
         assert_eq!(problems[0].id, "b-2");
         // Aug variants share their page's labels.
         let (_, problems) = strict_box_problems(
             &dir,
             &[pair("a-1", "a-1.png"), pair("a-1.aug0", "a-1.aug0.png")],
-        );
+        )
+        .unwrap();
         assert!(
             problems.iter().all(|p| p.kind != "box-missing"),
             "{problems:?}"
@@ -1476,5 +1590,49 @@ mod tests {
         assert!(norm_ratios(0.8, f64::INFINITY, 0.1).is_err());
         assert!(norm_ratios(0.8, 0.1, f64::NEG_INFINITY).is_err());
         assert!(norm_ratios(0.8, 0.1, 0.1).is_ok());
+    }
+
+    #[test]
+    fn dvc_yaml_mirrors_pack_flags() {
+        let base = PackArgs {
+            input: PathBuf::from("raw"),
+            out: PathBuf::from("out"),
+            name: "ds".into(),
+            train: 0.8,
+            val: 0.1,
+            test: 0.1,
+            seed: 42,
+            allow_partial: false,
+            strict: false,
+            strict_classes: STRICT_DEFAULT_CLASSES.into(),
+        };
+        let y0 = dvc_yaml(&base);
+        assert!(!y0.contains("--allow-partial"));
+        assert!(!y0.contains("--strict"));
+
+        let strict_partial = PackArgs {
+            allow_partial: true,
+            strict: true,
+            strict_classes: "NoteBlack,Rest".into(),
+            ..base
+        };
+        let y1 = dvc_yaml(&strict_partial);
+        assert!(y1.contains("--allow-partial"));
+        assert!(y1.contains("--strict"));
+        assert!(y1.contains("--strict-classes 'NoteBlack,Rest'"));
+    }
+
+    #[test]
+    fn negative_box_coords_flagged_without_bounds() {
+        let dir = scratch("neg-no-bounds");
+        write_file(
+            &dir,
+            "s-boxes.json",
+            br#"{"glyphs": [{"cls": "NoteBlack", "bbox": [-5.0, 10.0, 20.0, 30.0]}]}"#,
+        );
+        let pairs = vec![pair("s", "s.jpg")];
+        let (_, problems) = strict_box_problems(&dir, &pairs).unwrap();
+        assert_eq!(problems.len(), 1);
+        assert_eq!(problems[0].kind, "box-out-of-bounds");
     }
 }

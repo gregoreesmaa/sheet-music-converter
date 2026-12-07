@@ -10,7 +10,7 @@ name = "layout-staff"
 path = "src/main.rs"
 
 [dependencies]
-image = { version = "0.25", features = ["png", "jpeg"] }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
 clap = { version = "4", features = ["derive"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

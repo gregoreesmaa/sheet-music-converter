@@ -127,7 +127,9 @@ pub fn decode_tile(
                         if nx == xx && ny == yy {
                             continue;
                         }
-                        if ch[nrow + nx] > v {
+                        if ch[nrow + nx] > v
+                            || (ch[nrow + nx] == v && (ny < yy || (ny == yy && nx < xx)))
+                        {
                             is_peak = false;
                             break 'nbr;
                         }

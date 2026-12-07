@@ -6,7 +6,7 @@
 //! which emits a valid placeholder PNG (white page + staff lines) so the
 //! pipeline stays runnable without external tools.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -33,18 +33,23 @@ impl Format {
         }
     }
 
+    /// Detect format from file extension only (no file read).
+    fn from_extension(path: &Path) -> Option<Format> {
+        let ext = path.extension()?.to_str()?.to_ascii_lowercase();
+        match ext.as_str() {
+            "musicxml" | "xml" => Some(Format::MusicXml),
+            "mei" => Some(Format::Mei),
+            "abc" => Some(Format::Abc),
+            "mscx" => Some(Format::Mscx),
+            "mscz" => Some(Format::Mscz),
+            _ => None,
+        }
+    }
+
     /// Detect format from file extension, falling back to content sniffing.
     fn detect(path: &Path, content: &str) -> Option<Format> {
-        if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
-            let ext = ext.to_ascii_lowercase();
-            match ext.as_str() {
-                "musicxml" | "xml" => return Some(Format::MusicXml),
-                "mei" => return Some(Format::Mei),
-                "abc" => return Some(Format::Abc),
-                "mscx" => return Some(Format::Mscx),
-                "mscz" => return Some(Format::Mscz),
-                _ => {}
-            }
+        if let Some(fmt) = Self::from_extension(path) {
+            return Some(fmt);
         }
         let head: String = content.chars().take(2000).collect();
         if head.contains("<score-partwise") || head.contains("<score-timewise") {
@@ -228,6 +233,12 @@ fn parse_args() -> Result<Config, String> {
     if cfg.width > 4000 || cfg.height > 4000 {
         return Err("--width/--height capped at 4000px for the stub encoder".into());
     }
+    if cfg.musescore_dpi == 0 {
+        return Err("--musescore-dpi must be > 0".into());
+    }
+    for ps in &cfg.musescore_page_sizes {
+        parse_page_size(ps)?;
+    }
     match cfg.renderer.as_str() {
         "auto" | "stub" | "verovio" | "lilypond" | "musescore" => {}
         other => return Err(format!("unknown renderer: {other} (expected auto|stub|verovio|lilypond|musescore)")),
@@ -281,8 +292,12 @@ impl ScoreRenderer for StubRenderer {
     }
 
     fn render(&self, job: &RenderJob, png: &Path, width: u32, height: u32) -> Result<RenderOutcome, String> {
-        let content = fs::read_to_string(&job.source).map_err(|e| format!("read {}: {e}", job.source.display()))?;
-        let note_count = count_notes(&content, job.format);
+        let note_count = if job.format == Format::Mscz {
+            0
+        } else {
+            let content = fs::read_to_string(&job.source).map_err(|e| format!("read {}: {e}", job.source.display()))?;
+            count_notes(&content, job.format)
+        };
         write_stub_png(png, width, height)
             .map_err(|e| format!("write {}: {e}", png.display()))?;
         Ok(RenderOutcome {
@@ -318,10 +333,15 @@ impl ScoreRenderer for VerovioRenderer {
                     .status()
                     .map_err(|e| format!("spawn verovio: {e}"))?;
                 if status.success() && png.exists() {
-                    let content = fs::read_to_string(&job.source).unwrap_or_default();
+                    let note_count = if job.format == Format::Mscz {
+                        0
+                    } else {
+                        let content = fs::read_to_string(&job.source).unwrap_or_default();
+                        count_notes(&content, job.format)
+                    };
                     return Ok(RenderOutcome {
                         backend_used: "verovio".into(),
-                        note_count: count_notes(&content, job.format),
+                        note_count,
                         pages: vec![],
                         musicxml: None,
                         symbols: vec![],
@@ -367,29 +387,63 @@ fn job_file_json(entries: &[(String, String, String, String)]) -> String {
     s
 }
 
+/// RAII guard for per-process temporary directories (`score-render-ms-<pid>`).
+struct TempDirGuard(PathBuf);
+
+impl TempDirGuard {
+    fn new(path: PathBuf) -> Self {
+        let _ = fs::create_dir_all(&path);
+        Self(path)
+    }
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+/// True iff `name` is `<stem>.<ext>` or `<stem>-<digits>.<ext>`.
+fn matches_unit_file(name: &str, stem: &str, ext: &str) -> bool {
+    if let Some(rest) = name.strip_prefix(stem) {
+        if let Some(after_dot) = rest.strip_prefix('.') {
+            return after_dot == ext;
+        }
+        if let Some(after_dash) = rest.strip_prefix('-') {
+            if let Some(mid) = after_dash.strip_suffix(&format!(".{ext}")) {
+                return !mid.is_empty() && mid.bytes().all(|b| b.is_ascii_digit());
+            }
+        }
+    }
+    false
+}
+
 /// Files in `after` that were absent from `before` and belong to `stem` as
-/// `<stem>.<ext>` or `<stem>-*.<ext>`, sorted. `before` is a prebuilt set so
-/// the per-unit batch scan stays linear in the directory size (a Vec +
-/// `contains` per unit turned the Emmentaler group quadratic: units x
-/// after-dir x before-dir).
+/// `<stem>.<ext>` or `<stem>-<digits>.<ext>`, sorted by numeric page number.
+/// `before` is a prebuilt set so the per-unit batch scan stays linear in the
+/// directory size.
 fn new_unit_files(before: &HashSet<PathBuf>, after: &[PathBuf], stem: &str, ext: &str) -> Vec<String> {
     let mut v: Vec<String> = after
         .iter()
         .filter(|p| !before.contains(*p))
         .filter_map(|p| {
             let n = p.file_name()?.to_str()?;
-            let tagged = format!("{stem}-");
-            let wanted = n == format!("{stem}.{ext}")
-                || (n.starts_with(&tagged) && n.ends_with(&format!(".{ext}")));
-            if wanted { Some(n.to_string()) } else { None }
+            if matches_unit_file(n, stem, ext) {
+                Some(n.to_string())
+            } else {
+                None
+            }
         })
         .collect();
-    v.sort();
+    v.sort_by(|a, b| page_num(a).cmp(&page_num(b)).then_with(|| a.cmp(b)));
     v
 }
 
-/// Remove previous outputs for one stem (`<stem>.png`, `<stem>-*.png`,
-/// `<stem>.svg`, `<stem>-*.svg`, `<stem>.musicxml`, `<stem>.json`) so a
+/// Remove previous outputs for one stem (`<stem>.png`, `<stem>-<digits>.png`,
+/// `<stem>.svg`, `<stem>-<digits>.svg`, `<stem>.musicxml`, `<stem>.json`) so a
 /// re-render into a dirty directory is detected by the path-diff below.
 /// Without this, overwritten pages keep their path, look pre-existing, and
 /// the unit wrongly falls back to stub.
@@ -397,31 +451,30 @@ fn clear_stem_outputs(out_dir: &Path, stem: &str) {
     clear_stems_outputs(out_dir, &[stem]);
 }
 
+/// Resolve the owning stem in `stem_set` for `<stem>.<ext>` or `<stem>-<digits>.<ext>`.
+fn unit_owner_stem<'a>(name: &str, ext: &str, stem_set: &HashSet<&'a str>) -> Option<&'a str> {
+    let base = name.strip_suffix(ext)?.strip_suffix('.')?;
+    if let Some(&s) = stem_set.get(base) {
+        return Some(s);
+    }
+    if let Some((head, tail)) = base.rsplit_once('-') {
+        if !tail.is_empty() && tail.bytes().all(|b| b.is_ascii_digit()) {
+            if let Some(&s) = stem_set.get(head) {
+                return Some(s);
+            }
+        }
+    }
+    None
+}
+
 /// Remove previous outputs for a whole batch of stems with a SINGLE
-/// directory scan. The old per-stem loop re-read a 64k-file output
-/// directory once per stem (quadratic); this keeps the exact per-stem
-/// match rules (`{stem}-` dash prefix, so `ds0001` never matches
-/// `ds00010-1.png`) while scanning once.
+/// directory scan. Keeps strict numeric page-tail matching so `foo` never
+/// deletes `foo-bar-1.png` or `foo0-1.png`.
 fn clear_stems_outputs(out_dir: &Path, stems: &[&str]) {
     if stems.is_empty() {
         return;
     }
-    let dashes: Vec<String> = stems.iter().map(|s| format!("{s}-")).collect();
-    // Index of the stem owning a file name, if any.
-    let owner = |n: &str| -> Option<usize> {
-        for (i, stem) in stems.iter().enumerate() {
-            if n == &format!("{stem}.png")
-                || (n.starts_with(&dashes[i]) && n.ends_with(".png"))
-                || n == &format!("{stem}.svg")
-                || (n.starts_with(&dashes[i]) && n.ends_with(".svg"))
-                || n == &format!("{stem}.musicxml")
-                || n == &format!("{stem}.json")
-            {
-                return Some(i);
-            }
-        }
-        None
-    };
+    let stem_set: HashSet<&str> = stems.iter().copied().collect();
     let rd = match fs::read_dir(out_dir) {
         Ok(r) => r,
         Err(_) => return,
@@ -434,7 +487,11 @@ fn clear_stems_outputs(out_dir: &Path, stems: &[&str]) {
         let Some(n) = p.file_name().and_then(|s| s.to_str()) else {
             continue;
         };
-        if owner(n).is_some() {
+        let owned = unit_owner_stem(n, "png", &stem_set).is_some()
+            || unit_owner_stem(n, "svg", &stem_set).is_some()
+            || n.strip_suffix(".musicxml").is_some_and(|s| stem_set.contains(s))
+            || n.strip_suffix(".json").is_some_and(|s| stem_set.contains(s));
+        if owned {
             let _ = fs::remove_file(&p);
         }
     }
@@ -483,11 +540,12 @@ fn render_batch_musescore(
     // Isolated TEMP/TMP defeats the single-instance socket: parallel
     // score-render processes each get their own MuseScore server, and a
     // stale lock can no longer swallow this launch silently.
-    let shard = std::env::temp_dir().join(format!("score-render-ms-{}", std::process::id()));
-    let _ = fs::create_dir_all(&shard);
+    let shard = TempDirGuard::new(
+        std::env::temp_dir().join(format!("score-render-ms-batch-{}", std::process::id())),
+    );
     let mut cmd = Command::new(bin);
     cmd.env_remove("QT_QPA_PLATFORM");
-    cmd.env("TEMP", &shard).env("TMP", &shard);
+    cmd.env("TEMP", shard.path()).env("TMP", shard.path());
     if let Some(st) = style {
         cmd.arg("-S").arg(st);
     }
@@ -507,15 +565,33 @@ fn render_batch_musescore(
         return Vec::new();
     }
     let after = snapshot(&abs_out);
+    let stem_set: HashSet<&str> = units.iter().map(|(job, _)| job.stem.as_str()).collect();
+    let mut pngs_by_stem: HashMap<&str, Vec<String>> = HashMap::new();
+    let mut svgs_by_stem: HashMap<&str, Vec<String>> = HashMap::new();
+    for p in after {
+        if before.contains(&p) {
+            continue;
+        }
+        let Some(n) = p.file_name().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        if let Some(stem) = unit_owner_stem(n, "png", &stem_set) {
+            pngs_by_stem.entry(stem).or_default().push(n.to_string());
+        } else if let Some(stem) = unit_owner_stem(n, "svg", &stem_set) {
+            svgs_by_stem.entry(stem).or_default().push(n.to_string());
+        }
+    }
     let mut out = Vec::new();
     for (k, (job, _)) in units.iter().enumerate() {
-        let stem = &job.stem;
-        let pages = new_unit_files(&before, &after, stem, "png");
+        let stem = job.stem.as_str();
+        let mut pages = pngs_by_stem.remove(stem).unwrap_or_default();
+        pages.sort_by(|a, b| page_num(a).cmp(&page_num(b)).then_with(|| a.cmp(b)));
         let mxl = abs_out.join(format!("{stem}.musicxml"));
         if pages.is_empty() || !mxl.exists() {
             continue;
         }
-        let svg_files = new_unit_files(&before, &after, stem, "svg");
+        let mut svg_files = svgs_by_stem.remove(stem).unwrap_or_default();
+        svg_files.sort_by(|a, b| page_num(a).cmp(&page_num(b)).then_with(|| a.cmp(b)));
         let (symbols, warnings) = match symbox_bin {
             Some(bin) => {
                 let pairs = pair_page_files(&pages, &svg_files);
@@ -550,17 +626,29 @@ fn render_batch_musescore(
     out
 }
 
+fn xml_escape(s: &str) -> String {
+    let mut o = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            '&' => o.push_str("&amp;"),
+            '<' => o.push_str("&lt;"),
+            '>' => o.push_str("&gt;"),
+            '"' => o.push_str("&quot;"),
+            '\'' => o.push_str("&apos;"),
+            c => o.push(c),
+        }
+    }
+    o
+}
+
 /// Minimal MuseScore style selecting an engraving font plus its text font
 /// (SMuFL families ship as "<Name>" + "<Name> Text").
 fn font_style_mss(symbol_font: &str, text_font: &str) -> String {
+    let sym = xml_escape(symbol_font);
+    let txt = xml_escape(text_font);
     format!(
-        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<museScore version=\"4.00\">\n  <Style>\n    <musicalSymbolFont>{symbol_font}</musicalSymbolFont>\n    <musicalTextFont>{text_font}</musicalTextFont>\n  </Style>\n</museScore>\n"
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<museScore version=\"4.00\">\n  <Style>\n    <musicalSymbolFont>{sym}</musicalSymbolFont>\n    <musicalTextFont>{txt}</musicalTextFont>\n  </Style>\n</museScore>\n"
     )
-}
-
-/// Write `<out>/.styles/<font>.mss` selecting `font` (+ "<font> Text").
-fn write_font_style(out_dir: &Path, font: &str) -> Result<PathBuf, String> {
-    write_combo_style(out_dir, Some(font), None)
 }
 
 /// All score-text `*FontFace` style keys: setting them re-skins every lyric,
@@ -766,12 +854,14 @@ fn combo_style_mss_with_page_and_geom(
         }
     }
     if let Some(m) = music {
-        s.push_str(&format!("    <musicalSymbolFont>{m}</musicalSymbolFont>\n"));
-        s.push_str(&format!("    <musicalTextFont>{m} Text</musicalTextFont>\n"));
+        let m_esc = xml_escape(m);
+        s.push_str(&format!("    <musicalSymbolFont>{m_esc}</musicalSymbolFont>\n"));
+        s.push_str(&format!("    <musicalTextFont>{m_esc} Text</musicalTextFont>\n"));
     }
     if let Some(t) = text {
+        let t_esc = xml_escape(t);
         for key in TEXT_FONT_KEYS {
-            s.push_str(&format!("    <{key}>{t}</{key}>\n"));
+            s.push_str(&format!("    <{key}>{t_esc}</{key}>\n"));
         }
     }
     if let Some(g) = geom {
@@ -825,11 +915,6 @@ fn write_combo_style_with_page_and_geom(
     Ok(path)
 }
 
-/// Write `<out>/.styles/<combo>.mss` for a music/text font + optional metric page-size combo.
-fn write_combo_style_with_page(out_dir: &Path, music: Option<&str>, text: Option<&str>, page: Option<&PageSizeSpec>) -> Result<PathBuf, String> {
-    write_combo_style_with_page_and_geom(out_dir, music, text, page, None, None)
-}
-
 /// Write bytes atomically via `<path>.tmp` + `rename` so a killed run never
 /// leaves a half-written artifact.
 fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
@@ -841,13 +926,15 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     let mut tmp_os = path.as_os_str().to_os_string();
     tmp_os.push(".tmp");
     let tmp = PathBuf::from(tmp_os);
-    fs::write(&tmp, bytes)?;
-    fs::rename(&tmp, path)
-}
-
-/// Write `<out>/.styles/<combo>.mss` for a music/text font combo.
-fn write_combo_style(out_dir: &Path, music: Option<&str>, text: Option<&str>) -> Result<PathBuf, String> {
-    write_combo_style_with_page(out_dir, music, text, None)
+    if let Err(e) = fs::write(&tmp, bytes) {
+        let _ = fs::remove_file(&tmp);
+        return Err(e);
+    }
+    if let Err(e) = fs::rename(&tmp, path) {
+        let _ = fs::remove_file(&tmp);
+        return Err(e);
+    }
+    Ok(())
 }
 
 /// Locate a MuseScore binary: explicit flag, then PATH names, then the
@@ -859,13 +946,14 @@ fn find_musescore(explicit: Option<&Path>) -> Option<PathBuf> {
         }
         return None;
     }
-    let shard = std::env::temp_dir().join(format!("score-render-ms-{}", std::process::id()));
-    let _ = fs::create_dir_all(&shard);
+    let shard = TempDirGuard::new(
+        std::env::temp_dir().join(format!("score-render-ms-probe-{}", std::process::id())),
+    );
     for name in ["MuseScore4", "musescore", "mscore"] {
         if Command::new(name)
             .env_remove("QT_QPA_PLATFORM")
-            .env("TEMP", &shard)
-            .env("TMP", &shard)
+            .env("TEMP", shard.path())
+            .env("TMP", shard.path())
             .arg("--version")
             .output()
             .map(|o| o.status.success())
@@ -1077,7 +1165,7 @@ fn count_notes(content: &str, format: Format) -> u32 {
         }
         Format::Mscz => 0,
         Format::MusicXml | Format::Mei => {
-            // Count opening <note ...> elements, skipping <notations>/<notehead>.
+            // Count opening <note ...> elements (skipping <notations>/<notehead>/<notetype>).
             let mut n = 0u32;
             let mut rest = content;
             while let Some(pos) = rest.find("<note") {
@@ -1085,12 +1173,7 @@ fn count_notes(content: &str, format: Format) -> u32 {
                 match after.chars().next() {
                     // Must be whitespace, '>', or '/' to be a <note> element.
                     Some(c) if c == '>' || c == '/' || c.is_whitespace() => {
-                        // Exclude <notehead>, <notations>, <notetype>.
-                        if after.starts_with("head") || after.starts_with("ations") || after.starts_with("type") {
-                            // not a note element
-                        } else {
-                            n += 1;
-                        }
+                        n += 1;
                     }
                     _ => {}
                 }
@@ -1099,7 +1182,7 @@ fn count_notes(content: &str, format: Format) -> u32 {
             n
         }
         Format::Abc => {
-            // Count note letters in the body (after the header block).
+            // Count note letters in the body (after the header block), skipping lyrics/comments.
             let mut in_body = false;
             let mut n = 0u32;
             for line in content.lines() {
@@ -1110,8 +1193,10 @@ fn count_notes(content: &str, format: Format) -> u32 {
                     }
                     continue;
                 }
-                let trimmed = t.strip_prefix("w:").unwrap_or(t);
-                for c in trimmed.chars() {
+                if t.starts_with("w:") || t.starts_with("W:") || t.starts_with('%') {
+                    continue;
+                }
+                for c in t.chars() {
                     if matches!(c, 'A'..='G' | 'a'..='g') {
                         n += 1;
                     }
@@ -1129,10 +1214,13 @@ fn collect_scores(dir: &Path) -> Result<Vec<PathBuf>, String> {
         let entries = fs::read_dir(&d).map_err(|e| format!("read {}: {e}", d.display()))?;
         for e in entries {
             let e = e.map_err(|e| format!("list {}: {e}", d.display()))?;
+            let ft = e
+                .file_type()
+                .map_err(|err| format!("stat {}: {err}", e.path().display()))?;
             let p = e.path();
-            if p.is_dir() {
+            if ft.is_dir() {
                 stack.push(p);
-            } else if p.is_file() {
+            } else if ft.is_file() {
                 if let Some(ext) = p.extension().and_then(|x| x.to_str()) {
                     match ext.to_ascii_lowercase().as_str() {
                         "musicxml" | "xml" | "mei" | "abc" | "mscx" | "mscz" => out.push(p),
@@ -1143,13 +1231,28 @@ fn collect_scores(dir: &Path) -> Result<Vec<PathBuf>, String> {
         }
     }
     out.sort();
+    let mut seen: std::collections::HashMap<String, PathBuf> = std::collections::HashMap::new();
+    for p in &out {
+        let stem = p
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .ok_or_else(|| format!("non-UTF-8 score stem: {}", p.display()))?
+            .to_string();
+        if let Some(prev) = seen.insert(stem.clone(), p.clone()) {
+            return Err(format!(
+                "duplicate score stem `{stem}`: {} and {}",
+                prev.display(),
+                p.display()
+            ));
+        }
+    }
     Ok(out)
 }
 
 /// Page number from a page-file name: trailing `-N` before the
 /// extension, else 1 (bare `<stem>.png` / `<stem>.svg`).
 fn page_num(name: &str) -> usize {
-    let base = name.rsplit('.').nth(1).unwrap_or(name);
+    let base = name.rsplit_once('.').map(|(b, _)| b).unwrap_or(name);
     if let Some((_, tail)) = base.rsplit_once('-') {
         if let Ok(n) = tail.parse::<usize>() {
             if n > 0 {
@@ -1165,9 +1268,9 @@ fn page_num(name: &str) -> usize {
 fn pair_page_files(pngs: &[String], svgs: &[String]) -> Vec<(String, String, usize)> {
     let mut out = Vec::new();
     for png in pngs {
-        let key = png.rsplit('.').nth(1).unwrap_or(png);
+        let key = png.rsplit_once('.').map(|(b, _)| b).unwrap_or(png);
         for svg in svgs {
-            if svg.rsplit('.').nth(1).unwrap_or(svg) == key {
+            if svg.rsplit_once('.').map(|(b, _)| b).unwrap_or(svg) == key {
                 out.push((png.clone(), svg.clone(), page_num(png)));
                 break;
             }
@@ -1662,31 +1765,61 @@ fn write_stub_png(path: &Path, width: u32, height: u32) -> std::io::Result<()> {
     write_atomic(path, &png)
 }
 
+/// Read PNG IHDR width/height from the first 24 bytes (zero-dep).
+fn read_png_dims(path: &Path) -> Option<(u32, u32)> {
+    use std::io::Read as _;
+    let mut f = fs::File::open(path).ok()?;
+    let mut buf = [0u8; 24];
+    f.read_exact(&mut buf).ok()?;
+    if &buf[..8] != b"\x89PNG\r\n\x1a\n" || &buf[12..16] != b"IHDR" {
+        return None;
+    }
+    let w = u32::from_be_bytes([buf[16], buf[17], buf[18], buf[19]]);
+    let h = u32::from_be_bytes([buf[20], buf[21], buf[22], buf[23]]);
+    (w > 0 && h > 0).then_some((w, h))
+}
+
+fn outcome_png_dims(out_dir: &Path, fallback_png: &Path, outcome: &RenderOutcome, cfg_w: u32, cfg_h: u32) -> (u32, u32) {
+    let first = if let Some(p) = outcome.pages.first() {
+        out_dir.join(p)
+    } else {
+        fallback_png.to_path_buf()
+    };
+    read_png_dims(&first).unwrap_or((cfg_w, cfg_h))
+}
+
 fn main() {
+    let code = run();
+    if code != 0 {
+        std::process::exit(code);
+    }
+}
+
+fn run() -> i32 {
     let cfg = match parse_args() {
         Ok(c) => c,
         Err(e) => {
             eprintln!("score-render: {e}");
-            std::process::exit(2);
+            return 2;
         }
     };
 
     if !cfg.input.exists() {
         eprintln!("score-render: input dir {} not found", cfg.input.display());
-        std::process::exit(2);
+        return 2;
     }
 
     let scores = match collect_scores(&cfg.input) {
         Ok(s) => s,
         Err(e) => {
             eprintln!("score-render: {e}");
-            std::process::exit(1);
+            return 1;
         }
     };
 
     if let Err(e) = fs::create_dir_all(&cfg.out) {
         eprintln!("score-render: create {}: {e}", cfg.out.display());
-        std::process::exit(1);
+        return 1;
     }
 
     // Pick renderer.
@@ -1694,9 +1827,11 @@ fn main() {
     let verovio = VerovioRenderer { fallback: StubRenderer, require_backend: cfg.require_backend };
     let lilypond = LilyPondRenderer { fallback: StubRenderer, require_backend: cfg.require_backend };
     let musescore_bin = find_musescore(cfg.musescore_bin.as_deref());
-    let shard_tmp = std::env::temp_dir().join(format!("score-render-ms-{}", std::process::id()));
-    let _ = fs::create_dir_all(&shard_tmp);
-    let musescore = MuseScoreRenderer { fallback: StubRenderer, bin: musescore_bin.clone(), dpi: cfg.musescore_dpi, shard_tmp, symbox_bin: find_symbox_extract(cfg.symbox_bin.as_deref()), require_backend: cfg.require_backend };
+    let symbox_bin = find_symbox_extract(cfg.symbox_bin.as_deref());
+    let shard_guard = TempDirGuard::new(
+        std::env::temp_dir().join(format!("score-render-ms-{}", std::process::id())),
+    );
+    let musescore = MuseScoreRenderer { fallback: StubRenderer, bin: musescore_bin.clone(), dpi: cfg.musescore_dpi, shard_tmp: shard_guard.path().to_path_buf(), symbox_bin: symbox_bin.clone(), require_backend: cfg.require_backend };
     let renderer: &dyn ScoreRenderer = match cfg.renderer.as_str() {
         "stub" => &stub,
         "verovio" => &verovio,
@@ -1718,7 +1853,7 @@ fn main() {
     eprintln!("score-render: backend={} input={} out={}", renderer.name(), cfg.input.display(), cfg.out.display());
     if cfg.require_backend && renderer.name() == "stub" {
         eprintln!("score-render: refusing stub renderer: no real backend available and --require-backend is set");
-        std::process::exit(2);
+        return 2;
     }
 
     let mut ok = 0u32;
@@ -1739,14 +1874,9 @@ fn main() {
     let mut pending: Vec<PendingUnit> = Vec::new();
     let batch_mode = renderer.name() == "musescore" && !cfg.no_batch;
     for src in scores {
-        // .mscz is a zip: MuseScore reads it natively, no text sniffing.
-        let is_zip = src
-            .extension()
-            .and_then(|e| e.to_str())
-            .map(|e| e.eq_ignore_ascii_case("mscz"))
-            .unwrap_or(false);
-        let (content, format) = if is_zip {
-            (String::new(), Format::Mscz)
+        // Prefer extension detection without reading file bytes (especially for binary .mscz ZIPs).
+        let format = if let Some(fmt) = Format::from_extension(&src) {
+            fmt
         } else {
             let content = match fs::read_to_string(&src) {
                 Ok(c) => c,
@@ -1756,12 +1886,12 @@ fn main() {
                     continue;
                 }
             };
-            let Some(format) = Format::detect(&src, &content) else {
+            let Some(fmt) = Format::detect(&src, &content) else {
                 eprintln!("  SKIP {}: unknown format", src.display());
                 skipped += 1;
                 continue;
             };
-            (content, format)
+            fmt
         };
         let stem = src.file_stem().and_then(|s| s.to_str()).unwrap_or("score").to_string();
         // One render per requested music font (musescore backend only);
@@ -1869,7 +1999,8 @@ fn main() {
             }
             match renderer.render(&job, &png_path, cfg.width, cfg.height) {
                 Ok(outcome) => {
-                    if let Err(e) = write_ground_truth(&json_path, &job, &png_name, cfg.width, cfg.height, &outcome, &display, music.as_deref(), text.as_deref(), geometry.as_ref()) {
+                    let (img_w, img_h) = outcome_png_dims(&cfg.out, &png_path, &outcome, cfg.width, cfg.height);
+                    if let Err(e) = write_ground_truth(&json_path, &job, &png_name, img_w, img_h, &outcome, &display, music.as_deref(), text.as_deref(), geometry.as_ref()) {
                         eprintln!("  FAIL {}: json write: {e}", job.stem);
                         failed += 1;
                         continue;
@@ -1894,14 +2025,13 @@ fn main() {
             }
         }
         let mut results: Vec<Option<RenderOutcome>> = (0..pending.len()).map(|_| None).collect();
-        if let Some(bin) = find_musescore(cfg.musescore_bin.as_deref()) {
-            let symbox_bin = find_symbox_extract(cfg.symbox_bin.as_deref());
+        if let Some(ref bin) = musescore_bin {
             for (style, idxs) in &groups {
                 let units: Vec<(RenderJob, PathBuf)> = idxs
                     .iter()
                     .map(|&i| (pending[i].job.clone(), pending[i].png_path.clone()))
                     .collect();
-                for (k, outcome) in render_batch_musescore(&bin, style.as_deref(), &cfg.out, &units, cfg.musescore_dpi, symbox_bin.as_deref()) {
+                for (k, outcome) in render_batch_musescore(bin, style.as_deref(), &cfg.out, &units, cfg.musescore_dpi, symbox_bin.as_deref()) {
                     results[idxs[k]] = Some(outcome);
                 }
             }
@@ -1918,8 +2048,9 @@ fn main() {
                     }
                 },
             };
+            let (img_w, img_h) = outcome_png_dims(&cfg.out, &u.png_path, &outcome, cfg.width, cfg.height);
             if let Err(e) = write_ground_truth(
-                &u.json_path, &u.job, &u.png_name, cfg.width, cfg.height,
+                &u.json_path, &u.job, &u.png_name, img_w, img_h,
                 &outcome, &u.display, u.music.as_deref(), u.text.as_deref(), u.geometry.as_ref(),
             ) {
                 eprintln!("  FAIL {}: json write: {e}", u.job.stem);
@@ -1932,7 +2063,9 @@ fn main() {
     }
     println!("done: {ok} rendered, {skipped} skipped, {failed} failed -> {}", cfg.out.display());
     if failed > 0 {
-        std::process::exit(1);
+        1
+    } else {
+        0
     }
 }
 
@@ -2320,5 +2453,104 @@ mod tests {
         }
         let gj = g1.to_json();
         assert!(gj.contains("\"staffLineWidth\":") && gj.contains("\"bracketWidth\":"));
+    }
+
+    #[test]
+    fn numeric_page_tail_and_numeric_sort_order() {
+        let before: HashSet<PathBuf> = HashSet::new();
+        let after = vec![
+            PathBuf::from("foo-10.png"),
+            PathBuf::from("foo-2.png"),
+            PathBuf::from("foo-1.png"),
+            PathBuf::from("foo-bar-1.png"),
+            PathBuf::from("foo-extra.png"),
+        ];
+        assert_eq!(
+            new_unit_files(&before, &after, "foo", "png"),
+            vec!["foo-1.png", "foo-2.png", "foo-10.png"]
+        );
+    }
+
+    #[test]
+    fn dotted_stems_pair_and_extract_page_num() {
+        assert_eq!(page_num("op.28.no.4-12.png"), 12);
+        assert_eq!(page_num("op.28.no.4.png"), 1);
+        let pairs = pair_page_files(
+            &["op.28.no.4-2.png".into(), "op.28.no.4-10.png".into()],
+            &["op.28.no.4-10.svg".into(), "op.28.no.4-2.svg".into()],
+        );
+        assert_eq!(
+            pairs,
+            vec![
+                ("op.28.no.4-2.png".into(), "op.28.no.4-2.svg".into(), 2),
+                ("op.28.no.4-10.png".into(), "op.28.no.4-10.svg".into(), 10),
+            ]
+        );
+    }
+
+    #[test]
+    fn xml_escapes_font_names_in_styles() {
+        let s = font_style_mss("A&B", "C<D>");
+        assert!(s.contains("<musicalSymbolFont>A&amp;B</musicalSymbolFont>"));
+        assert!(s.contains("<musicalTextFont>C&lt;D&gt;</musicalTextFont>"));
+        let c = combo_style_mss(Some("A&B"), Some("E<F>"));
+        assert!(c.contains("<musicalSymbolFont>A&amp;B</musicalSymbolFont>"));
+        assert!(c.contains("<titleFontFace>E&lt;F&gt;</titleFontFace>"));
+    }
+
+    #[test]
+    fn temp_dir_guard_removes_dir_on_drop() {
+        let dir = std::env::temp_dir().join(format!("score-render-guard-{}", std::process::id()));
+        {
+            let guard = TempDirGuard::new(dir.clone());
+            assert!(guard.path().is_dir());
+        }
+        assert!(!dir.exists());
+    }
+
+    #[test]
+    fn collect_scores_errors_on_duplicate_stems() {
+        let dir = std::env::temp_dir().join(format!("score-render-dup-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("sub")).unwrap();
+        fs::write(dir.join("dup.musicxml"), "<score-partwise/>").unwrap();
+        fs::write(dir.join("sub/dup.xml"), "<score-partwise/>").unwrap();
+        let err = collect_scores(&dir).unwrap_err();
+        assert!(err.contains("duplicate score stem"), "unexpected err: {err}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn read_png_dims_reads_ihdr_width_and_height() {
+        let dir = std::env::temp_dir().join(format!("score-render-ihdr-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("tiny.png");
+        write_stub_png(&p, 123, 77).unwrap();
+        assert_eq!(read_png_dims(&p), Some((123, 77)));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn stub_renderer_handles_binary_mscz_without_utf8_read() {
+        let dir = std::env::temp_dir().join(format!("score-render-mscz-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let src = dir.join("song.mscz");
+        // Raw invalid UTF-8 ZIP header bytes
+        fs::write(&src, [0x50, 0x4B, 0x03, 0x04, 0xFF, 0xFE, 0x00, 0x80]).unwrap();
+        assert_eq!(Format::from_extension(&src), Some(Format::Mscz));
+        let job = RenderJob { source: src, format: Format::Mscz, stem: "song".into(), style: None };
+        let png = dir.join("song.png");
+        let outcome = StubRenderer.render(&job, &png, 100, 70).unwrap();
+        assert_eq!(outcome.note_count, 0);
+        assert!(png.is_file());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn abc_count_notes_skips_lyric_lines() {
+        let abc = "X:1\nT:Test\nK:C\nCDEF GABC|\nw: A bag of cabbages\nW: More lyrics abcdefg\n% comment abcdefg\n";
+        assert_eq!(count_notes(abc, Format::Abc), 8);
     }
 }

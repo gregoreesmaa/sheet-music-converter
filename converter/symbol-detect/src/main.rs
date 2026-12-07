@@ -746,7 +746,7 @@ impl GlyphDetector for OnnxDetectorHook {
         let boxes: Vec<BBox> = comps.iter().map(|(b, _)| b.clone()).collect();
         let probs = self
             .model
-            .classify_batch(&crop.gray, &boxes, self.threshold);
+            .classify_batch(&crop.gray, &boxes, self.threshold)?;
         let mut glyphs = Vec::with_capacity(comps.len());
         for ((bbox, area), p) in comps.into_iter().zip(probs) {
             let cls = p
@@ -801,6 +801,7 @@ impl GlyphDetector for OnnxDetectorHook {
 /// boxes go through the same central-third void rule as the patch backend.
 pub struct HeatmapDetector {
     pub model_path: PathBuf,
+    pub threshold: u8,
     pub heat_threshold: f32,
     pub heat_threshold_beam: f32,
     pub allowed: Vec<String>,
@@ -811,6 +812,7 @@ pub struct HeatmapDetector {
 impl HeatmapDetector {
     pub fn load(
         model_path: PathBuf,
+        threshold: u8,
         heat_threshold: f32,
         heat_threshold_beam: f32,
         allowed: Vec<String>,
@@ -823,6 +825,7 @@ impl HeatmapDetector {
             let model = onnx_heat::OnnxHeatModel::load(&model_path)?;
             Ok(Self {
                 model_path,
+                threshold,
                 heat_threshold,
                 heat_threshold_beam,
                 allowed,
@@ -832,8 +835,9 @@ impl HeatmapDetector {
         #[cfg(not(feature = "onnx"))]
         Err(format!(
             "heatmap backend requires rebuilding with `--features onnx` \
-             (model: {}, heat_threshold: {}, beam: {}, labels: {}); see README.md",
+             (model: {}, threshold: {}, heat_threshold: {}, beam: {}, labels: {}); see README.md",
             model_path.display(),
+            threshold,
             heat_threshold,
             heat_threshold_beam,
             allowed.join(",")
@@ -884,7 +888,7 @@ impl GlyphDetector for HeatmapDetector {
                 h: y1 - y0,
             };
             let mut label = heat_label(p.class);
-            if p.class == 0 && is_void_notehead(&crop.gray, &bbox, 128) {
+            if p.class == 0 && is_void_notehead(&crop.gray, &bbox, self.threshold) {
                 label = "notehead-void";
             }
             if !self.allowed.iter().any(|l| l == label) {
@@ -968,10 +972,10 @@ fn evidence_glyphs(
     min_area: usize,
     labels: &[String],
     ctx: &StaffContext,
-) -> Vec<Glyph> {
+) -> Result<Vec<Glyph>, String> {
     let comps = connected_components(gray, threshold, min_area);
     let boxes: Vec<BBox> = comps.iter().map(|(b, _)| b.clone()).collect();
-    let probs = model.classify_batch(gray, &boxes, threshold);
+    let probs = model.classify_batch(gray, &boxes, threshold)?;
     let mut out = Vec::new();
     for ((bbox, area), p) in comps.into_iter().zip(probs) {
         let cls = p
@@ -993,7 +997,7 @@ fn evidence_glyphs(
             }
         }
     }
-    out
+    Ok(out)
 }
 
 fn load_crops(dir: &Path) -> Result<Vec<CropFrame>, String> {
@@ -1003,7 +1007,11 @@ fn load_crops(dir: &Path) -> Result<Vec<CropFrame>, String> {
     for entry in entries {
         let entry = entry.map_err(|e| format!("cannot list {}: {e}", dir.display()))?;
         let path = entry.path();
-        if path.is_file() && is_crop_file(&path) {
+        let is_file = entry
+            .file_type()
+            .map_err(|e| format!("cannot stat {}: {e}", path.display()))?
+            .is_file();
+        if is_file && is_crop_file(&path) {
             let name = path
                 .file_name()
                 .and_then(|n| n.to_str())
@@ -1157,12 +1165,25 @@ fn run(args: &Args) -> Result<(), String> {
             )?)
         }
         "heatmap" => {
+            if !(args.heat_threshold > 0.0 && args.heat_threshold <= 1.0) {
+                return Err(format!(
+                    "--heat-threshold must be in (0.0, 1.0], got {}",
+                    args.heat_threshold
+                ));
+            }
+            if !(args.heat_threshold_beam > 0.0 && args.heat_threshold_beam <= 1.0) {
+                return Err(format!(
+                    "--heat-threshold-beam must be in (0.0, 1.0], got {}",
+                    args.heat_threshold_beam
+                ));
+            }
             let model = args
                 .model
                 .clone()
                 .ok_or_else(|| "--backend heatmap requires --model <heatnet.onnx>".to_string())?;
             Box::new(HeatmapDetector::load(
                 model,
+                args.threshold,
                 args.heat_threshold,
                 args.heat_threshold_beam,
                 allowed,
@@ -1221,7 +1242,7 @@ fn run(args: &Args) -> Result<(), String> {
                 args.min_area,
                 &ev.labels,
                 &ctx,
-            ));
+            )?);
             glyphs.sort_by_key(|g| (g.bbox.y, g.bbox.x));
         }
         total_glyphs += glyphs.len();
@@ -1262,8 +1283,15 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
     let mut tmp_os = path.as_os_str().to_os_string();
     tmp_os.push(".tmp");
     let tmp = PathBuf::from(tmp_os);
-    fs::write(&tmp, bytes).map_err(|e| format!("cannot write {}: {e}", tmp.display()))?;
-    fs::rename(&tmp, path).map_err(|e| format!("cannot rename to {}: {e}", path.display()))
+    if let Err(e) = fs::write(&tmp, bytes) {
+        let _ = fs::remove_file(&tmp);
+        return Err(format!("cannot write {}: {e}", tmp.display()));
+    }
+    if let Err(e) = fs::rename(&tmp, path) {
+        let _ = fs::remove_file(&tmp);
+        return Err(format!("cannot rename to {}: {e}", path.display()));
+    }
+    Ok(())
 }
 
 fn main() -> ExitCode {
@@ -1853,10 +1881,12 @@ mod tests {
         // Wide short bar: one blob for the evidence model to label.
         let gray = rect_image(40, 24, &[(4, 10, 36, 14)]);
         let c = ctx();
-        let flags = evidence_glyphs(&model, &gray, 128, 16, &["flag".to_string()], &c);
+        let flags = evidence_glyphs(&model, &gray, 128, 16, &["flag".to_string()], &c)
+            .expect("evidence_glyphs");
         assert_eq!(flags.len(), 1, "one bar blob, got {flags:?}");
         assert_eq!(flags[0].label, "flag");
-        let beams = evidence_glyphs(&model, &gray, 128, 16, &["beam".to_string()], &c);
+        let beams = evidence_glyphs(&model, &gray, 128, 16, &["beam".to_string()], &c)
+            .expect("evidence_glyphs");
         assert!(beams.is_empty(), "flag prediction is not beam evidence");
     }
 
@@ -2018,6 +2048,15 @@ mod tests {
         let boxes2 = decode_tile(&heat2, &wh2, w, h, 0, 0, 0.5, 0.5);
         assert_eq!(boxes2.len(), 1);
         assert!((boxes2[0].x0 + boxes2[0].x1) / 2.0 - 7.0 < 1e-4);
+        // Equal adjacent peaks keep only the first in scan order.
+        let mut heat_tie = heat.clone();
+        heat_tie[2 * w + 3] = 2.0;
+        let mut wh_tie = wh.clone();
+        wh_tie[2 * w + 3] = 0.05;
+        wh_tie[1 * w * h + 2 * w + 3] = 0.03;
+        let boxes_tie = decode_tile(&heat_tie, &wh_tie, w, h, 0, 0, 0.5, 0.5);
+        assert_eq!(boxes_tie.len(), 1, "tie must keep only first in scan order");
+        assert!((boxes_tie[0].x0 + boxes_tie[0].x1) / 2.0 - 5.0 < 1e-4);
     }
 
     #[test]
@@ -2086,7 +2125,13 @@ mod tests {
 
     #[test]
     fn heat_detector_rejects_missing_model_file() {
-        let res = HeatmapDetector::load(PathBuf::from("nope.onnx"), 0.9, 0.6, Vec::<String>::new());
+        let res = HeatmapDetector::load(
+            PathBuf::from("nope.onnx"),
+            128,
+            0.9,
+            0.6,
+            Vec::<String>::new(),
+        );
         match res {
             Ok(_) => panic!("missing model must error"),
             Err(err) => assert!(err.contains("not found"), "{err}"),
@@ -2105,5 +2150,29 @@ mod tests {
         .expect("defaults parse");
         assert_eq!(args.heat_threshold, 0.9);
         assert_eq!(args.heat_threshold_beam, 0.6);
+    }
+
+    #[test]
+    fn heat_thresholds_validated_before_model_load() {
+        for bad in [0.0_f32, -0.1, 1.01, f32::NAN, f32::INFINITY] {
+            let mut args = Args::try_parse_from([
+                "symbol-detect",
+                "--crops-dir",
+                "crops",
+                "--staff-map",
+                "map.json",
+                "--backend",
+                "heatmap",
+            ])
+            .expect("parse");
+            args.heat_threshold = bad;
+            let err = run(&args).expect_err("bad heat_threshold must fail");
+            assert!(err.contains("--heat-threshold"), "{err}");
+
+            args.heat_threshold = 0.9;
+            args.heat_threshold_beam = bad;
+            let err = run(&args).expect_err("bad heat_threshold_beam must fail");
+            assert!(err.contains("--heat-threshold-beam"), "{err}");
+        }
     }
 }
