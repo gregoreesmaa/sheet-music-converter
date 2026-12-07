@@ -8,6 +8,7 @@ import {
   isBarlineToken,
   measuresNearEqual,
   filterAllRestSystems,
+  truncateDuplicateTrailingSystems,
 } from './decode_guards.js';
 
 /**
@@ -250,4 +251,65 @@ test('verticalStaffDewarpGrayscale: <15 ms on 1536px curved page in JS', () => {
     medianMs < 15.0,
     `Expected 1536px verticalStaffDewarpGrayscale median < 15 ms, got ${medianMs.toFixed(2)} ms (all: ${times.join(', ')})`,
   );
+});
+
+test('truncateDuplicateTrailingSystems: 833cf55 parity (verbatim+header noise, truncated tail, longer S2)', () => {
+  const s1Body = [
+    'voice-1',
+    'quarter', 'C', '4', 'quarter', 'D', '4', 'quarter', 'E', '4', 'quarter', 'F', '4', 'bar',
+    'quarter', 'G', '4', 'quarter', 'A', '4', 'quarter', 'B', '4', 'quarter', 'C', '5', 'bar',
+  ];
+
+  // Case 1: near-verbatim repeat with <part_name> header noise -> drop trailing
+  const case1 = [
+    '<schema:full>', '<part>', '<part_name>', '@0', '</text_span>', '<staff-def>', 'clef-G-2', 'key+0', 'time-4-4',
+    ...s1Body,
+    '<sys>',
+    '<part>', '<staff-def>', 'clef-G-2', 'key+0', 'time-4-4',
+    ...s1Body,
+  ];
+  const r1 = truncateDuplicateTrailingSystems(case1);
+  assert.equal(r1.droppedSystems, 1);
+  assert.equal(r1.tokens.includes('<sys>'), false);
+  assert.equal(r1.tokens[0], '<schema:full>');
+
+  // Case 2: truncated trailing repeat (cut off mid-bar) -> drop trailing
+  const case2 = [
+    '<schema:full>', 'clef-G-2', 'key+0', 'time-4-4',
+    ...s1Body,
+    '<sys>',
+    'clef-G-2', 'key+0', 'time-4-4',
+    ...s1Body.slice(0, 14),
+  ];
+  const r2 = truncateDuplicateTrailingSystems(case2);
+  assert.equal(r2.droppedSystems, 1);
+  assert.equal(r2.tokens.includes('<sys>'), false);
+
+  // Case 3: longer S2 repeat of shorter S1 -> drop S1, keep longer S2, preserve <schema:full>
+  const s2Longer = [
+    ...s1Body,
+    'half', 'D', '5', 'half', 'C', '5', 'bar-light-heavy',
+  ];
+  const case3 = [
+    '<schema:full>', 'clef-G-2', 'key+0', 'time-4-4',
+    ...s1Body,
+    '<sys>',
+    'clef-G-2', 'key+0', 'time-4-4',
+    ...s2Longer,
+  ];
+  const r3 = truncateDuplicateTrailingSystems(case3);
+  assert.equal(r3.droppedSystems, 1);
+  assert.equal(r3.tokens.includes('<sys>'), false);
+  assert.equal(r3.tokens[0], '<schema:full>');
+  assert.equal(r3.tokens[r3.tokens.length - 1], 'bar-light-heavy');
+
+  // Distinct systems -> untouched
+  const distinct = [
+    '<schema:full>', 'clef-G-2', ...s1Body,
+    '<sys>',
+    'clef-G-2', 'voice-1', 'half', 'A', '3', 'half', 'B', '3', 'bar', 'whole', 'C', '4', 'bar',
+  ];
+  const r4 = truncateDuplicateTrailingSystems(distinct);
+  assert.equal(r4.droppedSystems, 0);
+  assert.deepEqual(r4.tokens, distinct);
 });

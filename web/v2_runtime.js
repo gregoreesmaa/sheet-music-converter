@@ -359,7 +359,8 @@ export function computeSafeWebGpuMaxDim({
   const bpe = Math.max(2, Number(attnBytesPerElem) || 4);
   const patchArea = anisoPatchMerger ? 8 * 16 : 16 * 16; // 128 vs 256 px^2/patch
   const keepRatio = Math.max(0.15, Math.min(1.0, Number(assumedKeepRatio) || 0.56));
-  const hasChunkedSdpa = Number(chunkedSdpaQ) > 0;
+  const chunkQ = Number(chunkedSdpaQ) > 0 ? Number(chunkedSdpaQ) : 0;
+  const hasChunkedSdpa = chunkQ > 0;
 
   if (backend !== 'webgpu') {
     // WASM/CPU uses chunked SDPA (O(chunk_q * nMem)), so no nMem^2 cliff;
@@ -367,17 +368,6 @@ export function computeSafeWebGpuMaxDim({
     const wasmMaxDim = Math.min(req, 1280);
     return {
       maxDim: wasmMaxDim,
-      safeMaxNMem: null,
-      attnBudgetBytes: null,
-      patchArea,
-      exceedsHardwareLimit: false,
-      shouldFallbackToWasm: false,
-    };
-  }
-
-  if (hasChunkedSdpa) {
-    return {
-      maxDim: req,
       safeMaxNMem: null,
       attnBudgetBytes: null,
       patchArea,
@@ -401,11 +391,14 @@ export function computeSafeWebGpuMaxDim({
     hardAttnBudgetBytes,
   );
 
-  // Peak FP32 Softmax buffer: heads * nMem^2 * bpe <= attnBudgetBytes
-  const safeMaxNMem = Math.max(
-    1,
-    Math.floor(Math.sqrt(attnBudgetBytes / (heads * bpe))),
-  );
+  // Peak FP32 Softmax buffer:
+  //   - Chunked SDPA:   heads * chunkQ * nMem * bpe <= attnBudgetBytes
+  //   - Unchunked SDPA: heads * nMem^2 * bpe        <= attnBudgetBytes
+  // Never short-circuit on chunkedSdpaQ > 0: tight storage limits (e.g. Safari/mobile
+  // 128 MiB maxStorageBufferBindingSize) still bound the maximum safe nMem.
+  const safeMaxNMem = hasChunkedSdpa
+    ? Math.max(1, Math.floor(attnBudgetBytes / (heads * chunkQ * bpe)))
+    : Math.max(1, Math.floor(Math.sqrt(attnBudgetBytes / (heads * bpe))));
   const safeMaxPatches = Math.floor(safeMaxNMem / keepRatio);
   const safeMaxPixels = safeMaxPatches * patchArea;
   const rawSafeDim = Math.floor(Math.sqrt(safeMaxPixels) / 16) * 16;

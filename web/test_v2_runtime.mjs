@@ -924,11 +924,45 @@ function testSafeWebGpuMaxDim() {
   assert.ok(r128Mib.maxDim < 896, `128 MiB GPU must not clamp above hardware limit (got ${r128Mib.maxDim})`);
   assert.equal(r128Mib.maxDim % 16, 0);
 
-  // 5. WASM/CPU backend (chunked SDPA) caps at 1280; WebGPU with chunkedSdpaQ keeps 1536
+  // 5. WASM/CPU backend caps at 1280; WebGPU with chunkedSdpaQ MUST still enforce
+  //    maxStorageBufferBindingSize / maxBufferSize (never short-circuit on 128 MiB Safari/mobile!)
   const rWasm = computeSafeWebGpuMaxDim({ backend: 'wasm', requestedMaxDim: 1536, anisoPatchMerger: true });
   assert.equal(rWasm.maxDim, 1280);
-  const rChunked = computeSafeWebGpuMaxDim({ backend: 'webgpu', requestedMaxDim: 1536, chunkedSdpaQ: 256, anisoPatchMerger: true });
-  assert.equal(rChunked.maxDim, 1536);
+  const rChunkedDesktop = computeSafeWebGpuMaxDim({
+    backend: 'webgpu',
+    requestedMaxDim: 1536,
+    maxStorageBufferBindingSize: 2 * GIB,
+    maxBufferSize: 4 * GIB,
+    chunkedSdpaQ: 256,
+    anisoPatchMerger: true,
+  });
+  assert.equal(rChunkedDesktop.maxDim, 1536);
+  assert.equal(rChunkedDesktop.exceedsHardwareLimit, false);
+  assert.ok(rChunkedDesktop.safeMaxNMem > 10000);
+
+  const rChunkedSafari128 = computeSafeWebGpuMaxDim({
+    backend: 'webgpu',
+    requestedMaxDim: 1536,
+    maxStorageBufferBindingSize: 128 * MIB,
+    maxBufferSize: 256 * MIB,
+    chunkedSdpaQ: 256,
+    anisoPatchMerger: true,
+  });
+  assert.equal(rChunkedSafari128.safeMaxNMem, 8192);
+  assert.ok(rChunkedSafari128.maxDim < 1536, `128 MiB chunkedSdpaQ=256 must clamp below 1536 (got ${rChunkedSafari128.maxDim})`);
+  assert.equal(rChunkedSafari128.maxDim % 16, 0);
+
+  const rChunkedSafari1024 = computeSafeWebGpuMaxDim({
+    backend: 'webgpu',
+    requestedMaxDim: 1536,
+    maxStorageBufferBindingSize: 128 * MIB,
+    maxBufferSize: 256 * MIB,
+    chunkedSdpaQ: 1024,
+    anisoPatchMerger: true,
+  });
+  assert.equal(rChunkedSafari1024.exceedsHardwareLimit, true);
+  assert.equal(rChunkedSafari1024.shouldFallbackToWasm, true);
+  assert.ok(rChunkedSafari1024.maxDim < 896);
 
   console.log(`[PASS] Test 10: computeSafeWebGpuMaxDim (4080S aniso->${r4080.maxDim}/${land4080.targetW}x${land4080.targetH}, 1GiB->${r1Gib.maxDim}, 128MiB->${r128Mib.maxDim}+warn, wasm->${rWasm.maxDim})`);
 }

@@ -16,6 +16,240 @@
 const REST_BAR = 'bar-rest';
 const REST_TOKENS = new Set(['bar-rest', 'rest']);
 const PITCH_STEPS = new Set(['C', 'D', 'E', 'F', 'G', 'A', 'B']);
+const TEXT_SPAN_OPEN_SET = new Set([
+  '<sys_lyr>', '<harm>', '<tempo>', '<dir>', '<reh>', '<fb>', '<part_name>',
+]);
+const TEXT_SPAN_CLOSE = '</text_span>';
+const COSMETIC_SYS_EXACT = new Set([
+  'accent', 'staccato', 'tenuto', 'fermata', 'trill', 'mordent', 'turn',
+  'arpeggio', 'breath', 'caesura', 'marcato', 'staccatissimo',
+  'slur-start', 'slur-end', 'tie-start', 'tie-end',
+]);
+
+function isCosmeticSysToken(tok) {
+  if (!tok) return false;
+  if (COSMETIC_SYS_EXACT.has(tok)) return true;
+  return (
+    tok.startsWith('dyn-') ||
+    tok.startsWith('slur-') ||
+    tok.startsWith('hairpin-') ||
+    tok.startsWith('ped-') ||
+    tok.startsWith('oct-') ||
+    tok.startsWith('orn-')
+  );
+}
+
+function isHeaderPrefixToken(tok) {
+  return (
+    tok === '<schema:full>' ||
+    tok.startsWith('<schema:') ||
+    tok === '<part>' ||
+    tok === '<staff-def>' ||
+    tok.startsWith('clef-') ||
+    tok.startsWith('key') ||
+    tok.startsWith('time-')
+  );
+}
+
+function systemCanonicalBody(sysToks) {
+  const n = sysToks.length;
+  let start = 0;
+  let foundVoice = false;
+  for (let i = 0; i < n; i++) {
+    if (sysToks[i].startsWith('voice-')) {
+      start = i;
+      foundVoice = true;
+      break;
+    }
+  }
+  if (!foundVoice) {
+    while (start < n && isHeaderPrefixToken(sysToks[start])) {
+      start++;
+    }
+  }
+
+  const body = [];
+  let inSpan = false;
+  for (let i = start; i < n; i++) {
+    const t = sysToks[i];
+    if (TEXT_SPAN_OPEN_SET.has(t)) {
+      inSpan = true;
+      continue;
+    }
+    if (inSpan) {
+      if (t === TEXT_SPAN_CLOSE) inSpan = false;
+      continue;
+    }
+    if (!isCosmeticSysToken(t)) {
+      body.push(t);
+    }
+  }
+  return body;
+}
+
+/**
+ * Sequence similarity ratio `2 * LCS(a, b) / (|a| + |b|)` in `[0, 1]`.
+ * Uses O(min(|a|, |b|)) scratch memory.
+ */
+function sequenceSimilarityRatio(a, b) {
+  const la = a.length;
+  const lb = b.length;
+  if (la === 0 && lb === 0) return 1.0;
+  if (la === 0 || lb === 0) return 0.0;
+  if (la === lb) {
+    let eq = true;
+    for (let i = 0; i < la; i++) {
+      if (a[i] !== b[i]) {
+        eq = false;
+        break;
+      }
+    }
+    if (eq) return 1.0;
+  }
+  // Ensure `short` is the shorter array for O(min(la, lb)) memory.
+  const shortArr = la <= lb ? a : b;
+  const longArr = la <= lb ? b : a;
+  const m = shortArr.length;
+  const n = longArr.length;
+  let prev = new Uint16Array(m + 1);
+  let curr = new Uint16Array(m + 1);
+  for (let i = 1; i <= n; i++) {
+    const li = longArr[i - 1];
+    for (let j = 1; j <= m; j++) {
+      if (li === shortArr[j - 1]) {
+        curr[j] = prev[j - 1] + 1;
+      } else {
+        const up = prev[j];
+        const left = curr[j - 1];
+        curr[j] = up >= left ? up : left;
+      }
+    }
+    const tmp = prev;
+    prev = curr;
+    curr = tmp;
+    curr.fill(0);
+  }
+  return (2.0 * prev[m]) / (la + lb);
+}
+
+/**
+ * Truncate verbatim/near-verbatim (`>= simThreshold`) OR prefix/containment
+ * (`>= prefixSimThreshold`) trailing `<sys>` repetitions.
+ *
+ * Parity port of `truncate_duplicate_trailing_systems()` from `eval_uni_suite31.py` (`833cf55`):
+ *  1. Near-exact trailing repeat -> drop trailing system.
+ *  2. Truncated trailing repeat (`lastBody.length <= prevBody.length`) -> drop trailing system.
+ *  3. Longer/more-complete trailing repeat (`lastBody.length > prevBody.length`) -> keep longer
+ *     trailing system and drop shorter earlier copy (preserving leading `<schema:*>` if chunk 0 dropped).
+ *
+ * @param {readonly string[]} tokens
+ * @param {{ simThreshold?: number, prefixSimThreshold?: number }} [opts]
+ * @returns {{ tokens: string[], droppedSystems: number }}
+ */
+export function truncateDuplicateTrailingSystems(
+  tokens,
+  { simThreshold = 0.90, prefixSimThreshold = 0.80 } = {},
+) {
+  if (!tokens || tokens.length === 0) return { tokens: [], droppedSystems: 0 };
+
+  const chunks = [];
+  let cur = [];
+  for (let i = 0; i < tokens.length; i++) {
+    const t = tokens[i];
+    if (t === '<sys>') {
+      if (cur.length > 0) {
+        chunks.push(cur);
+        cur = [];
+      }
+    } else {
+      cur.push(t);
+    }
+  }
+  if (cur.length > 0) chunks.push(cur);
+
+  if (chunks.length < 2) {
+    return { tokens: Array.from(tokens), droppedSystems: 0 };
+  }
+
+  let dropped = 0;
+  while (chunks.length >= 2) {
+    const prev = chunks[chunks.length - 2];
+    const last = chunks[chunks.length - 1];
+    if (!prev || prev.length === 0 || !isBarlineToken(prev[prev.length - 1])) {
+      break;
+    }
+    const lastBody = systemCanonicalBody(last);
+    if (lastBody.length < 8) break;
+    let hasPitch = false;
+    for (let i = 0; i < lastBody.length; i++) {
+      if (PITCH_STEPS.has(lastBody[i])) {
+        hasPitch = true;
+        break;
+      }
+    }
+    if (!hasPitch) break;
+
+    let action = null;
+    for (let idx = chunks.length - 2; idx >= 0; idx--) {
+      const earlier = chunks[idx];
+      const prevBody = systemCanonicalBody(earlier);
+      if (prevBody.length < 8) continue;
+
+      const hi = Math.max(lastBody.length, prevBody.length);
+      const lo = Math.min(lastBody.length, prevBody.length);
+
+      // Case 1: full-length near-verbatim match
+      if (lo / hi >= simThreshold) {
+        if (sequenceSimilarityRatio(prevBody, lastBody) >= simThreshold) {
+          action = { kind: 'drop_last', idx };
+          break;
+        }
+      }
+
+      // Case 2: last is a truncated trailing repeat of earlier
+      if (lastBody.length <= prevBody.length) {
+        const prefRatio = sequenceSimilarityRatio(prevBody.slice(0, lastBody.length), lastBody);
+        if (prefRatio >= prefixSimThreshold) {
+          action = { kind: 'drop_last', idx };
+          break;
+        }
+      } else {
+        // Case 3: last is a MORE-COMPLETE repeat of earlier -> drop shorter earlier copy
+        const prefRatio = sequenceSimilarityRatio(lastBody.slice(0, prevBody.length), prevBody);
+        if (prefRatio >= prefixSimThreshold) {
+          action = { kind: 'drop_earlier', idx };
+          break;
+        }
+      }
+    }
+
+    if (!action) break;
+    dropped += 1;
+    if (action.kind === 'drop_last') {
+      chunks.pop();
+    } else {
+      const matchIdx = action.idx;
+      const hadSchema =
+        matchIdx === 0 &&
+        chunks[0].length > 0 &&
+        chunks[0][0].startsWith('<schema:');
+      const schemaTok = hadSchema ? chunks[0][0] : null;
+      chunks.splice(matchIdx, 1);
+      if (hadSchema && chunks.length > 0 && (chunks[0].length === 0 || !chunks[0][0].startsWith('<schema:'))) {
+        chunks[0] = [schemaTok, ...chunks[0]];
+      }
+    }
+  }
+
+  if (dropped === 0) return { tokens: Array.from(tokens), droppedSystems: 0 };
+  const out = [];
+  for (let i = 0; i < chunks.length; i++) {
+    if (i > 0) out.push('<sys>');
+    const ch = chunks[i];
+    for (let j = 0; j < ch.length; j++) out.push(ch[j]);
+  }
+  return { tokens: out, droppedSystems: dropped };
+}
 
 /**
  * Return true if `tokStr` is a barline token (`bar`, `=`, or `bar-*` excluding `bar-rest`).

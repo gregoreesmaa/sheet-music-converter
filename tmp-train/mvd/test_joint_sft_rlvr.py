@@ -311,3 +311,60 @@ def test_real_tiny_uniomr_v2_end_to_end_smoke_and_resume(tmp_path: Path):
     assert resumed["step"] == 3
     assert resumed["n_sft_steps"] == 3
     assert (out_dir / "step_000003_ema.pt").is_file()
+
+
+def test_joint_cli_stratified_preset_default_and_override(capsys, monkeypatch):
+    """Verify --stratified-preset defaults to v12_iter28, accepts explicit overrides, and propagates to sampler."""
+    import json
+
+    assert jsr.JointSftRlvrConfig().stratified_preset == "v12_iter28"
+
+    # 1. Default CLI dry-run emits v12_iter28
+    rc = jsr.main(["--dry-run"])
+    assert rc == 0
+    payload_default = json.loads(capsys.readouterr().out)
+    assert payload_default["joint_cfg"]["stratified_preset"] == "v12_iter28"
+
+    # 2. Explicit CLI override emits v11_iter26
+    rc2 = jsr.main(["--dry-run", "--stratified-preset", "v11_iter26"])
+    assert rc2 == 0
+    payload_override = json.loads(capsys.readouterr().out)
+    assert payload_override["joint_cfg"]["stratified_preset"] == "v11_iter26"
+
+    # 3. Propagation into ArchivalStratifiedFullPageSampler inside make_sft_batch_iterator
+    captured = {}
+
+    class _DummyDataset:
+        def __init__(self, rows, **kwargs):
+            self.rows = rows
+
+        def __len__(self):
+            return len(self.rows)
+
+        def __getitem__(self, idx):
+            return self.rows[idx]
+
+    class _DummyStratSampler:
+        def __init__(self, rows, *, preset, max_image_repeats=7):
+            captured["preset"] = preset
+            captured["n_rows"] = len(rows)
+
+        def __iter__(self):
+            return iter(range(captured["n_rows"]))
+
+        def __len__(self):
+            return captured["n_rows"]
+
+    monkeypatch.setattr(tuv2, "UniFullPageDataset", _DummyDataset)
+    monkeypatch.setattr(tuv2, "ArchivalStratifiedFullPageSampler", _DummyStratSampler)
+    monkeypatch.setattr(tuv2, "_StratifiedEpochSampler", lambda s: s)
+
+    dummy_rows = [("img.png", ["bk.txt"], "printed", "clean", "20c_21c", 15)] * 16
+    it = jsr.make_sft_batch_iterator(dummy_rows, batch_size=2, stratified_preset="v12_iter28")
+    # Generator body executes when first iterated, or we can call next() up to DataLoader creation
+    # Use a dummy DataLoader to avoid collating dummy_rows
+    monkeypatch.setattr(torch.utils.data, "DataLoader", lambda ds, **kw: [ds.rows[0]])
+    first = next(iter(it))
+    assert first == dummy_rows[0]
+    assert captured["preset"] == "v12_iter28"
+    assert captured["n_rows"] == 16

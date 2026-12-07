@@ -53,7 +53,7 @@ class JointSftRlvrConfig:
     min_lr_ratio: float = 0.05
     sft_grad_clip: float = 1.0
     ema_decay: float = 0.999
-    stratified_preset: str = "v11_iter26"
+    stratified_preset: str = "v12_iter28"
     struct_token_loss_weight: float = 3.0
     state_token_loss_weight: float = 2.5
     sys_y_loss_weight: float = 0.25
@@ -509,7 +509,7 @@ def make_sft_batch_iterator(
     batch_size: int = 2,
     fullpage_max_dim: int = 1024,
     max_seq_len: int = 3584,
-    stratified_preset: str = "v11_iter26",
+    stratified_preset: str = "v12_iter28",
     num_workers: int = 0,
     augment: bool = True,
 ) -> Iterable[Dict[str, Any]]:
@@ -754,6 +754,17 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     ap.add_argument("--no-augment", action="store_true")
     ap.add_argument("--lr", type=float, default=1.0e-4)
     ap.add_argument("--ema-decay", type=float, default=0.999)
+    ap.add_argument(
+        "--stratified-preset",
+        type=str,
+        default="v12_iter28",
+        choices=[
+            "v1", "v2", "v3", "v4_hw70", "v5_iter16_24k", "v5_iter16b_24k",
+            "v6_hw85", "v7_hw85_full", "v8_iter20_pure", "v9_iter23",
+            "v10_iter24", "v11_iter26", "v12_iter28",
+        ],
+        help="Stratified full-page sampler preset passed to ArchivalStratifiedFullPageSampler (default: v12_iter28)",
+    )
     ap.add_argument("--max-steps", type=int, default=6000)
     ap.add_argument("--warmup-steps", type=int, default=300)
     ap.add_argument("--milestones", type=str, default="2000,4000,6000")
@@ -789,6 +800,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         lr=args.lr,
         warmup_steps=args.warmup_steps,
         ema_decay=args.ema_decay,
+        stratified_preset=args.stratified_preset,
         struct_token_loss_weight=args.struct_token_loss_weight,
         state_token_loss_weight=args.state_token_loss_weight,
         sys_y_loss_weight=args.sys_y_loss_weight,

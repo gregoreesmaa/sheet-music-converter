@@ -25,6 +25,10 @@ import {
   computeSafeWebGpuMaxDim,
 } from './v2_runtime.js';
 import {
+  filterAllRestSystems,
+  truncateDuplicateTrailingSystems,
+} from './decode_guards.js';
+import {
   runTextSpanDecodeLoop,
   isTextSpanOpenToken as isTextOpenToken,
   TEXT_SPAN_CLOSE_TOKEN,
@@ -940,7 +944,9 @@ const BF_TEXT_OPEN_SET = new Set([
   '<sys_lyr>', '<harm>', '<tempo>', '<dir>', '<reh>', '<fb>', '<part_name>',
 ]);
 const BF_TEXT_CLOSE = '</text_span>';
-const BF_LYR_MARKER_SET = new Set(['lyr-beg', 'lyr-mid', 'lyr-end', 'lyr-ext']);
+const BF_MAX_LAYER3_SPAN_TOKENS = 128;
+const BF_LYR_MARKER_SET = new Set(['lyr-beg', 'lyr-mid', 'lyr-end', 'lyr-ext', 'lyr-single']);
+const BF_LYR_ONSET_MARKER_SET = new Set(['lyr-beg', 'lyr-mid', 'lyr-end', 'lyr-single']);
 const BF_NOTE_PREFIX_SET = new Set(['chord', '<chord>', 'grace', 'grace-slash']);
 
 const BF_FLAG_SPECIAL = 1 << 0; // <pad>, <bos>
@@ -968,6 +974,7 @@ function isBekernFullTextBodyToken(tok) {
 
 export class BekernFullSyntaxFsa {
   constructor(idToToken) {
+    this.idToToken = idToToken;
     this.vocabSize = idToToken.length;
     this.flags = new Uint16Array(this.vocabSize);
     const durIds = [];
@@ -977,6 +984,7 @@ export class BekernFullSyntaxFsa {
     const tupDigitIds = [];
     const tupSepOrDigitIds = [];
     const textSpanIds = [];
+    const textCloseIds = [];
     const boundaryAllowed = new Uint8Array(this.vocabSize);
 
     for (let i = 0; i < this.vocabSize; i++) {
@@ -1010,6 +1018,7 @@ export class BekernFullSyntaxFsa {
       if ((f & BF_FLAG_TUP_DIGIT) !== 0) tupDigitIds.push(i);
       if ((f & (BF_FLAG_TUP_COLON | BF_FLAG_DIGIT)) !== 0) tupSepOrDigitIds.push(i);
       if ((f & (BF_FLAG_TEXT_BODY | BF_FLAG_TEXT_CLOSE)) !== 0) textSpanIds.push(i);
+      if ((f & BF_FLAG_TEXT_CLOSE) !== 0) textCloseIds.push(i);
 
       // Boundary allows every bekern-full token (Layers 0-3) EXCEPT <pad>/<bos>,
       // orphan </text_span>, out-of-span Layer-3 body tokens, and bare pitch steps A..G.
@@ -1025,6 +1034,7 @@ export class BekernFullSyntaxFsa {
     this.lutTupDigit = Uint16Array.from(tupDigitIds);
     this.lutTupSepOrDigit = Uint16Array.from(tupSepOrDigitIds);
     this.lutTextSpan = Uint16Array.from(textSpanIds);
+    this.lutTextClose = Uint16Array.from(textCloseIds);
     this.boundaryAllowed = boundaryAllowed;
     this.reset();
   }
@@ -1032,10 +1042,17 @@ export class BekernFullSyntaxFsa {
   reset() {
     this.mode = BF_BOUNDARY;
     this.inTextSpan = false;
+    this.activeTextTag = null;
+    this.textSpanTokens = 0;
+    this.sysNoteCount = 0;
+    this.sysLyrToks = [];
+    this.sysLyrOnsetCount = 0;
+    this.sysLyrMaxOnset = -1;
   }
 
   clone() {
     const copy = Object.create(BekernFullSyntaxFsa.prototype);
+    copy.idToToken = this.idToToken;
     copy.vocabSize = this.vocabSize;
     copy.flags = this.flags;
     copy.lutDur = this.lutDur;
@@ -1045,10 +1062,51 @@ export class BekernFullSyntaxFsa {
     copy.lutTupDigit = this.lutTupDigit;
     copy.lutTupSepOrDigit = this.lutTupSepOrDigit;
     copy.lutTextSpan = this.lutTextSpan;
+    copy.lutTextClose = this.lutTextClose;
     copy.boundaryAllowed = this.boundaryAllowed;
     copy.mode = this.mode;
     copy.inTextSpan = this.inTextSpan;
+    copy.activeTextTag = this.activeTextTag;
+    copy.textSpanTokens = this.textSpanTokens;
+    copy.sysNoteCount = this.sysNoteCount;
+    copy.sysLyrToks = this.sysLyrToks.slice();
+    copy.sysLyrOnsetCount = this.sysLyrOnsetCount;
+    copy.sysLyrMaxOnset = this.sysLyrMaxOnset;
     return copy;
+  }
+
+  /**
+   * Parity with `BekernFullGrammarState._sys_lyr_should_force_close()` (`833cf55`):
+   * force `</text_span>` inside `<sys_lyr>` if a 2-4 token syllable n-gram repeats >= 3x
+   * consecutively (ignoring incrementing `@idx` markers) OR if `@idx` / onset count
+   * exceeds `max(40, 2 * sysNoteCount)`.
+   */
+  _sysLyrShouldForceClose() {
+    if (this.activeTextTag !== '<sys_lyr>') return false;
+    const onsetCap = Math.max(40, 2 * this.sysNoteCount);
+    if (this.sysLyrMaxOnset >= onsetCap || this.sysLyrOnsetCount >= onsetCap) {
+      return true;
+    }
+    const nonIdx = [];
+    for (let i = 0; i < this.sysLyrToks.length; i++) {
+      const t = this.sysLyrToks[i];
+      if (!t.startsWith('@')) nonIdx.push(t);
+    }
+    const m = nonIdx.length;
+    for (const n of [2, 3, 4]) {
+      if (m >= 3 * n) {
+        let rep = true;
+        for (let k = 0; k < n; k++) {
+          const v = nonIdx[m - n + k];
+          if (nonIdx[m - 2 * n + k] !== v || nonIdx[m - 3 * n + k] !== v) {
+            rep = false;
+            break;
+          }
+        }
+        if (rep) return true;
+      }
+    }
+    return false;
   }
 
   _selectFromLut(lut, logitsData, n, base) {
@@ -1072,7 +1130,14 @@ export class BekernFullSyntaxFsa {
 
     let lut = null;
     if (this.inTextSpan) {
-      lut = this.lutTextSpan;
+      if (
+        (this.textSpanTokens >= BF_MAX_LAYER3_SPAN_TOKENS || this._sysLyrShouldForceClose()) &&
+        this.lutTextClose.length > 0
+      ) {
+        lut = this.lutTextClose;
+      } else {
+        lut = this.lutTextSpan;
+      }
     } else if (this.mode === BF_NEED_DUR_OR_UNPITCHED) {
       lut = this.lutDurOrUnpitched;
     } else if (this.mode === BF_NEED_DUR_NOTE || this.mode === BF_NEED_DUR_REST) {
@@ -1125,7 +1190,29 @@ export class BekernFullSyntaxFsa {
     if (this.inTextSpan) {
       if ((f & BF_FLAG_TEXT_CLOSE) !== 0) {
         this.inTextSpan = false;
+        this.activeTextTag = null;
+        this.textSpanTokens = 0;
+        this.sysLyrToks = [];
+        this.sysLyrOnsetCount = 0;
+        this.sysLyrMaxOnset = -1;
         this.mode = BF_BOUNDARY;
+      } else {
+        this.textSpanTokens += 1;
+        if (this.activeTextTag === '<sys_lyr>') {
+          const tok = this.idToToken[id] ?? '';
+          if (tok) {
+            this.sysLyrToks.push(tok);
+            if (tok.startsWith('@')) {
+              this.sysLyrOnsetCount += 1;
+              const num = Number(tok.slice(1));
+              if (Number.isInteger(num) && num > this.sysLyrMaxOnset) {
+                this.sysLyrMaxOnset = num;
+              }
+            } else if (BF_LYR_ONSET_MARKER_SET.has(tok)) {
+              this.sysLyrOnsetCount += 1;
+            }
+          }
+        }
       }
       return;
     }
@@ -1135,10 +1222,19 @@ export class BekernFullSyntaxFsa {
       return;
     }
 
+    if ((f & BF_FLAG_STEP) !== 0) {
+      this.sysNoteCount += 1;
+    }
+
     switch (this.mode) {
       case BF_BOUNDARY:
         if ((f & BF_FLAG_TEXT_OPEN) !== 0) {
           this.inTextSpan = true;
+          this.activeTextTag = this.idToToken[id] ?? null;
+          this.textSpanTokens = 0;
+          this.sysLyrToks = [];
+          this.sysLyrOnsetCount = 0;
+          this.sysLyrMaxOnset = -1;
         } else if ((f & BF_FLAG_NOTE_PREFIX) !== 0) {
           this.mode = BF_NEED_DUR_OR_UNPITCHED;
         } else if ((f & BF_FLAG_UNPITCHED) !== 0) {
@@ -3141,6 +3237,9 @@ async function handleInit(msg = {}) {
         mtpK: state.mtpK,
         maxDim: safeDimInfo.maxDim,
         safeMaxNMem: safeDimInfo.safeMaxNMem,
+        staticHw: Array.isArray(state.v2Target?.staticHw) && state.v2Target.staticHw.length === 2
+          ? state.v2Target.staticHw
+          : null,
         maxTokens: state.modelIo.max_tokens || DEFAULT_MAX_TOKENS,
       });
       return;
@@ -3728,12 +3827,16 @@ async function handleRecognizePage(msg) {
     }
 
     const rawFinalTokens = stoppedByLoop ? trimToCleanBoundary(generatedTokens) : generatedTokens;
-    const sanitizedRaw = sanitizeBekernForMscz(rawFinalTokens.join(' '), { bekernFull: isBekernFull });
+    const dedupRes = truncateDuplicateTrailingSystems(rawFinalTokens);
+    const restFilterRes = filterAllRestSystems(dedupRes.tokens);
+    const guardedFinalTokens = restFilterRes.tokens;
+    const sanitizedRaw = sanitizeBekernForMscz(guardedFinalTokens.join(' '), { bekernFull: isBekernFull });
     const sanitizedBekern = prevTailState
       ? applyCrossPageHeaderCarryover(sanitizedRaw, prevTailState)
       : sanitizedRaw;
     const tailState = extractPageTailState(sanitizedBekern);
     const finalTokenCount = sanitizedBekern ? sanitizedBekern.split(/\s+/).length : 0;
+    const finalSystemCount = finalTokenCount > 0 ? sanitizedBekern.split('<sys>').length : 0;
     const effectiveGenTokens = Math.max(rawDecodeTokens, finalTokenCount);
     const decodeMs = performance.now() - decodeStart;
     const tokPerSec = effectiveGenTokens / Math.max(0.001, decodeMs / 1000);
@@ -3765,7 +3868,7 @@ async function handleRecognizePage(msg) {
       bekern: sanitizedBekern,
       tailState,
       tokens: finalTokenCount,
-      systems: systemCount,
+      systems: finalSystemCount,
       stoppedByLoop,
       tokPerSec,
       encodeMs,

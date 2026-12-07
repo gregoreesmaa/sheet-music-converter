@@ -158,6 +158,7 @@ const state = {
   numThreads: 1,
   useMtp: false,
   maxDim: 1280,
+  staticHw: null,
   maxTokens: 4096,
   conversionMode: 'single', // 'single' | 'combine'
   parts: [], // [{ id, file, kind, name, pdfDoc, image, pageCount, status }]
@@ -368,6 +369,9 @@ function initWorker() {
         state.numThreads = msg.numThreads;
         state.useMtp = Boolean(msg.useMtp);
         state.maxDim = msg.maxDim || 1280;
+        state.staticHw = Array.isArray(msg.staticHw) && msg.staticHw.length === 2
+          ? [Number(msg.staticHw[0]), Number(msg.staticHw[1])]
+          : null;
         state.maxTokens = msg.maxTokens || 4096;
         state.modelsReady = true;
         setBadge(
@@ -636,12 +640,15 @@ function preprocessImageToNchw(img, maxDim) {
   const swapped = rotDeg === 90 || rotDeg === 270;
   const origW = swapped ? rawH : rawW;
   const origH = swapped ? rawW : rawH;
-  const { targetW, targetH } = computeAreaBudgetDims(origW, origH, {
-    maxDim: effMaxDim,
-    maxEdge: 2048,
-    minLongEdge: Math.min(1280, effMaxDim),
-    upscaleToBudget: false,
-  });
+  const useStaticHw = Array.isArray(state.staticHw) && state.staticHw[0] > 0 && state.staticHw[1] > 0;
+  const { targetW, targetH } = useStaticHw
+    ? { targetW: state.staticHw[1], targetH: state.staticHw[0] }
+    : computeAreaBudgetDims(origW, origH, {
+      maxDim: effMaxDim,
+      maxEdge: 2048,
+      minLongEdge: Math.min(1280, effMaxDim),
+      upscaleToBudget: false,
+    });
 
   drawImageRotatedToCanvas(img, canvas, targetW, targetH, rotDeg);
 
@@ -707,12 +714,15 @@ async function renderPdfPageToNchw(pdfDoc, pageNumber, maxDim) {
       const totalRot = ((Number(page.rotate || 0) + extraRotDeg) % 360 + 360) % 360;
       const baseVp = page.getViewport({ scale: 1.0, rotation: totalRot });
       const dim = maxDimOverride || effMaxDim;
-      const { targetW, targetH } = computeAreaBudgetDims(baseVp.width, baseVp.height, {
-        maxDim: dim,
-        maxEdge: 2048,
-        minLongEdge: Math.min(1280, dim),
-        upscaleToBudget: true,
-      });
+      const useStaticHw = !maxDimOverride && Array.isArray(state.staticHw) && state.staticHw[0] > 0 && state.staticHw[1] > 0;
+      const { targetW, targetH } = useStaticHw
+        ? { targetW: state.staticHw[1], targetH: state.staticHw[0] }
+        : computeAreaBudgetDims(baseVp.width, baseVp.height, {
+          maxDim: dim,
+          maxEdge: 2048,
+          minLongEdge: Math.min(1280, dim),
+          upscaleToBudget: true,
+        });
       canvas.width = targetW;
       canvas.height = targetH;
       const ctx = canvas.getContext('2d', { willReadFrequently: true });
@@ -823,8 +833,20 @@ async function compileAndEnableDownloads(bekernString) {
     return false;
   }
   const title = (els.scoreTitle.value || state.loadedFileStem || 'Untitled Score').trim();
-  const tokCount = bekernString.trim() ? bekernString.trim().split(/\s+/).length : 0;
-  els.bekernSummaryMeta.textContent = `${tokCount} tokens`;
+  const trimmed = String(bekernString || '').trim();
+  const tokCount = trimmed ? trimmed.split(/\s+/).length : 0;
+  els.bekernSummaryMeta.textContent = tokCount > 0 ? `${tokCount} tokens` : '0 tokens (no music detected)';
+
+  // Valid negative-control / non-music prediction (0 tokens): never trigger a red compile error.
+  if (tokCount === 0) {
+    state.lastMsczBytes = null;
+    state.lastMusicXml = null;
+    els.btnDownloadMscz.disabled = true;
+    els.btnDownloadXml.disabled = true;
+    els.msczSize.textContent = 'No musical notation detected';
+    els.xmlSize.textContent = 'No musical notation detected';
+    return 'empty';
+  }
 
   try {
     const res = await workerCompileBekern(bekernString, title);
@@ -1001,7 +1023,14 @@ async function runConversion() {
     els.statSpeed.textContent = `${(totalTokens / decS).toFixed(1)} tok/s`;
 
     const pageNote = pageCount > 1 ? ` across ${pageCount} PDF pages` : '';
-    if (ok) {
+    if (ok === 'empty') {
+      showAlert('No musical notation detected on this page (0 tokens).', 'ok');
+      setProgress(
+        100,
+        `Done in ${totalS.toFixed(1)} s${pageNote} — no musical notation detected (0 tokens).`,
+        'No Music',
+      );
+    } else if (ok) {
       setProgress(
         100,
         anyLoopStopped

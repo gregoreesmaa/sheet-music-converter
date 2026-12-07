@@ -1261,4 +1261,65 @@ WebAssembly.instantiateStreaming = origInstantiateStreaming;
   console.log('[PASS] (tup-open-reg) bekern-full tup-open FSA + sanitizer recomposition + text_span auto-close + WASM compile');
 }
 
+// ---------------------------------------------------------------------------
+// 833cf55 Parity: BekernFullSyntaxFsa <sys_lyr> 3x n-gram & @onset repeat cap
+// ---------------------------------------------------------------------------
+{
+  const miniVocab = [
+    '<pad>', '<bos>', '<eos>', '<schema:full>', '<sys>',
+    'clef-G-2', 'quarter', 'C', '4', 'bar',
+    '<sys_lyr>', '</text_span>', 'lyr-beg', 'lyr-mid', 'lyr-end', 'lyr-ext', 'v=1',
+    ...Array.from({ length: 50 }, (_, i) => `@${i}`),
+  ];
+  const idOf = (tok) => {
+    const idx = miniVocab.indexOf(tok);
+    assert.ok(idx >= 0, `missing ${tok}`);
+    return idx;
+  };
+  const fsa = new BekernFullSyntaxFsa(miniVocab);
+  const logitsFavorBody = new Float32Array(miniVocab.length).fill(-10);
+  logitsFavorBody[idOf('lyr-beg')] = 5.0;
+  logitsFavorBody[idOf('</text_span>')] = -2.0;
+
+  // 1. Consecutive 3x 2-gram loop (ignoring incrementing @idx) forces </text_span>
+  fsa.reset();
+  fsa.step(idOf('<sys_lyr>'));
+  const loopSeq = [
+    '@0', 'lyr-beg', 'lyr-end',
+    '@1', 'lyr-beg', 'lyr-end',
+    '@2', 'lyr-beg', 'lyr-end',
+  ];
+  for (const t of loopSeq) fsa.step(idOf(t));
+  assert.equal(
+    fsa.selectNextToken(logitsFavorBody, miniVocab.length, 0),
+    idOf('</text_span>'),
+    '<sys_lyr> 3x consecutive 2-gram must force </text_span>',
+  );
+
+  // Clone preserves state and stays isolated
+  const cloned = fsa.clone();
+  assert.equal(
+    cloned.selectNextToken(logitsFavorBody, miniVocab.length, 0),
+    idOf('</text_span>'),
+  );
+  cloned.step(idOf('</text_span>'));
+  assert.equal(cloned.inTextSpan, false);
+  assert.equal(fsa.inTextSpan, true);
+
+  // 2. @idx onset cap >= max(40, 2 * sysNoteCount) forces </text_span>
+  fsa.reset();
+  fsa.step(idOf('quarter'));
+  fsa.step(idOf('C'));
+  fsa.step(idOf('4'));
+  fsa.step(idOf('<sys_lyr>'));
+  fsa.step(idOf('@40'));
+  assert.equal(
+    fsa.selectNextToken(logitsFavorBody, miniVocab.length, 0),
+    idOf('</text_span>'),
+    '<sys_lyr> @40 >= max(40, 2*1) must force </text_span>',
+  );
+
+  console.log('[PASS] (833cf55-sys-lyr) BekernFullSyntaxFsa <sys_lyr> 3x n-gram & @onset repeat cap + clone isolation');
+}
+
 console.log('ALL TESTS PASSED');
