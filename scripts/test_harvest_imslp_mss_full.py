@@ -97,3 +97,24 @@ def test_programmatic_bsb_and_onb_rights_gates(tmp_path: Path) -> None:
     )
     urls, _, ok, reason = hm.verify_iiif_manifest_and_extract_canvases("http://unused", "ONB", manifest_cache_path=onb_ok)
     assert ok and reason == "ok" and len(urls) == 1
+
+
+def test_resolve_onb_manifest_url_uses_thread_session(monkeypatch: pytest.MonkeyPatch) -> None:
+    calls: list[str] = []
+
+    class _FakeResp:
+        def __init__(self, url: str, text: str) -> None:
+            self.url = url
+            self.text = text
+
+    class _FakeSession:
+        def get(self, url: str, timeout: int = 20, allow_redirects: bool = True) -> _FakeResp:
+            calls.append(url)
+            if "alma.exlibrisgroup.com" in url:
+                return _FakeResp(url, "<record>https://data.onb.ac.at/rep/10031AC9</record>")
+            return _FakeResp("https://search.onb.ac.at/primo?docid=AC12345678", "<html>no direct manifest</html>")
+
+    monkeypatch.setattr(hm, "_get_http_session", lambda: _FakeSession())
+    resolved = hm.resolve_onb_manifest_url("http://data.onb.ac.at/rec/AL00123456")
+    assert resolved == "https://api.onb.ac.at/iiif/presentation/v3/manifest/10031AC9"
+    assert len(calls) == 2

@@ -12,10 +12,12 @@ from __future__ import annotations
 
 import os
 import re
+import shutil
+import tempfile
 import threading
 import time
 from pathlib import Path
-from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Set, Tuple
+from typing import Any, Callable, Dict, Iterable, List, Optional, Set, Tuple
 
 ROLLING_FILENAMES: Tuple[str, ...] = (
     "uni_omr_v2_latest.pt",
@@ -57,12 +59,26 @@ def plan_restore(remote_files: Iterable[str], tag: str) -> Dict[str, Any]:
 
 
 def scan_new_milestones(local_names: Iterable[str], uploaded: Set[int]) -> List[Tuple[int, str]]:
-    out = []
-    for n in local_names:
+    by_step: Dict[int, str] = {}
+    for n in sorted(local_names):
         m = _EMA_STEP_RE.match(n)
-        if m and int(m.group(1)) not in uploaded:
-            out.append((int(m.group(1)), n))
-    return sorted(out)
+        if m:
+            step = int(m.group(1))
+            if step not in uploaded and step not in by_step:
+                by_step[step] = n
+    return sorted(by_step.items())
+
+
+def _stage_rolling_file(src: Path, dst: Path) -> Path:
+    """Snapshot a rolling file into a staging dir so live overwrites never cause SHA mismatch."""
+    if src.suffix.lower() != ".pt":
+        shutil.copy2(src, dst)
+        return dst
+    try:
+        os.link(src, dst)
+    except OSError:
+        shutil.copy2(src, dst)
+    return dst
 
 
 class Syncer(threading.Thread):
@@ -78,7 +94,8 @@ class Syncer(threading.Thread):
         self._upload_fn = upload_fn
         self._api: Optional[Any] = None
         self._halt = threading.Event()
-        self._sig: Dict[str, Tuple[int, int]] = {}
+        self._lock = threading.Lock()
+        self._sig: Dict[str, Tuple[int, int, int]] = {}
         self.log = log
 
     def _get_api(self) -> Any:
@@ -88,73 +105,91 @@ class Syncer(threading.Thread):
             self._api = HfApi(token=self.token)
         return self._api
 
-    def _hf_upload(self, path: Path, repo_path: str) -> None:
-        self._get_api().upload_file(path_or_fileobj=str(path), path_in_repo=repo_path,
-                                    repo_id=self.repo_id, repo_type="dataset")
-
     def sync_once(self, *, final: bool = False) -> int:
-        pending_milestones: List[Tuple[int, Path, str]] = []
-        for step, name in scan_new_milestones([p.name for p in self.out_dir.glob("*.pt")], self.uploaded):
-            p = self.out_dir / name
-            pending_milestones.append((step, p, milestone_repo_path(self.tag, step)))
+        with self._lock:
+            pending_milestones: List[Tuple[int, Path, str]] = []
+            for step, name in scan_new_milestones([p.name for p in self.out_dir.glob("*.pt")], self.uploaded):
+                p = self.out_dir / name
+                pending_milestones.append((step, p, milestone_repo_path(self.tag, step)))
 
-        pre = latest_prefix(self.tag)
-        pending_rolling: List[Tuple[str, Tuple[int, int], Path, str]] = []
-        now = time.time()
-        for fname in ROLLING_FILENAMES:
-            p = self.out_dir / fname
-            if not p.is_file():
-                continue
-            st = p.stat()
-            sig = (st.st_size, int(st.st_mtime))
-            if self._sig.get(fname) == sig:
-                continue
-            if not final and now - st.st_mtime < 5:  # still being written (trainer writes tmp+rename, belt & braces)
-                continue
-            pending_rolling.append((fname, sig, p, f"{pre}/{fname}"))
+            pre = latest_prefix(self.tag)
+            pending_rolling: List[Tuple[str, Tuple[int, int, int], Path, str]] = []
+            now = time.time()
+            for fname in ROLLING_FILENAMES:
+                p = self.out_dir / fname
+                if not p.is_file():
+                    continue
+                st = p.stat()
+                sig = (st.st_size, st.st_mtime_ns, st.st_ino)
+                if self._sig.get(fname) == sig:
+                    continue
+                if not final and now - st.st_mtime < 5:  # still being written (trainer writes tmp+rename, belt & braces)
+                    continue
+                pending_rolling.append((fname, sig, p, f"{pre}/{fname}"))
 
-        if not pending_milestones and not pending_rolling:
-            return 0
+            if not pending_milestones and not pending_rolling:
+                return 0
 
-        if self._upload_fn is not None:
-            n = 0
-            for step, p, repo_path in pending_milestones:
-                self._upload_fn(p, repo_path)
-                self.uploaded.add(step)
-                n += 1
-                self.log(f"[sync] milestone {step} uploaded")
-            for fname, sig, p, repo_path in pending_rolling:
-                self._upload_fn(p, repo_path)
-                self._sig[fname] = sig
-                n += 1
-            return n
+            with tempfile.TemporaryDirectory(prefix=".hf_sync_stage_", dir=str(self.out_dir)) as stage_dir:
+                stage_root = Path(stage_dir)
+                staged_milestones: List[Tuple[int, Path, str]] = []
+                for step, p, repo_path in pending_milestones:
+                    try:
+                        staged_p = _stage_rolling_file(p, stage_root / p.name)
+                    except FileNotFoundError:
+                        continue
+                    staged_milestones.append((step, staged_p, repo_path))
 
-        from huggingface_hub import CommitOperationAdd
+                staged_rolling: List[Tuple[str, Tuple[int, int, int], Path, str]] = []
+                for fname, sig, p, repo_path in pending_rolling:
+                    try:
+                        staged_p = _stage_rolling_file(p, stage_root / fname)
+                    except FileNotFoundError:
+                        continue
+                    staged_rolling.append((fname, sig, staged_p, repo_path))
 
-        ops = [
-            CommitOperationAdd(path_in_repo=repo_path, path_or_fileobj=str(p))
-            for _, p, repo_path in pending_milestones
-        ] + [
-            CommitOperationAdd(path_in_repo=repo_path, path_or_fileobj=str(p))
-            for _, _, p, repo_path in pending_rolling
-        ]
-        parts = []
-        if pending_milestones:
-            parts.append("milestones=" + ",".join(str(step) for step, _, _ in pending_milestones))
-        if pending_rolling:
-            parts.append("rolling=" + ",".join(fname for fname, _, _, _ in pending_rolling))
-        self._get_api().create_commit(
-            repo_id=self.repo_id,
-            repo_type="dataset",
-            operations=ops,
-            commit_message=f"sync {self.tag}: {'; '.join(parts)}",
-        )
-        for step, _, _ in pending_milestones:
-            self.uploaded.add(step)
-            self.log(f"[sync] milestone {step} uploaded")
-        for fname, sig, _, _ in pending_rolling:
-            self._sig[fname] = sig
-        return len(ops)
+                if not staged_milestones and not staged_rolling:
+                    return 0
+
+                if self._upload_fn is not None:
+                    n = 0
+                    for step, staged_p, repo_path in staged_milestones:
+                        self._upload_fn(staged_p, repo_path)
+                        self.uploaded.add(step)
+                        n += 1
+                        self.log(f"[sync] milestone {step} uploaded")
+                    for fname, sig, staged_p, repo_path in staged_rolling:
+                        self._upload_fn(staged_p, repo_path)
+                        self._sig[fname] = sig
+                        n += 1
+                    return n
+
+                from huggingface_hub import CommitOperationAdd
+
+                ops = [
+                    CommitOperationAdd(path_in_repo=repo_path, path_or_fileobj=str(staged_p))
+                    for _, staged_p, repo_path in staged_milestones
+                ] + [
+                    CommitOperationAdd(path_in_repo=repo_path, path_or_fileobj=str(staged_p))
+                    for _, _, staged_p, repo_path in staged_rolling
+                ]
+                parts = []
+                if staged_milestones:
+                    parts.append("milestones=" + ",".join(str(step) for step, _, _ in staged_milestones))
+                if staged_rolling:
+                    parts.append("rolling=" + ",".join(fname for fname, _, _, _ in staged_rolling))
+                self._get_api().create_commit(
+                    repo_id=self.repo_id,
+                    repo_type="dataset",
+                    operations=ops,
+                    commit_message=f"sync {self.tag}: {'; '.join(parts)}",
+                )
+                for step, _, _ in staged_milestones:
+                    self.uploaded.add(step)
+                    self.log(f"[sync] milestone {step} uploaded")
+                for fname, sig, _, _ in staged_rolling:
+                    self._sig[fname] = sig
+                return len(ops)
 
     def run(self) -> None:
         while not self._halt.wait(self.interval):

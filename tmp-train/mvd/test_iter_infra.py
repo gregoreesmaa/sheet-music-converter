@@ -472,7 +472,7 @@ def test_prune_once_dry_vs_apply():
             return SimpleNamespace(siblings=[SimpleNamespace(lfs=SimpleNamespace(sha256="a")), SimpleNamespace(lfs=None)])
 
         def list_lfs_files(self, repo, repo_type):
-            return [_F(file_oid="a", size=5), _F(file_oid="z", size=7)]
+            return [_F(file_oid="a", size=10), _F(file_oid="z", size=7)]
 
         def permanently_delete_lfs_files(self, repo, files, repo_type):
             calls.append([f.file_oid for f in files])

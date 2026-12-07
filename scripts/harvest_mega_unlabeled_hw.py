@@ -228,8 +228,6 @@ ALLOWED_HOSTS: Tuple[str, ...] = (
     "loc.gov",
     "kb.dk",
     "alvin-portal.org",
-    "bodleian.ox.ac.uk",
-    "digital.bodleian.ox.ac.uk",
 )
 
 REJECT_LICENSE_RE = re.compile(
@@ -277,6 +275,7 @@ POST_1950_COMPOSER_BLOCKLIST: Tuple[str, ...] = (
     "irving berlin", "cole porter", "richard rodgers", "duke ellington", "miles davis",
     "khachaturian", "kabalevsky", "walton", "tippett", "rodrigo", "ginastera",
     "piazzolla", "takemitsu", "berio", "nono", "xenakis", "carter, elliott",
+    "ira gershwin", "gershwin, ira",
 )
 
 CANONICAL_COMPOSER_DEATH_YEAR: Dict[str, int] = {
@@ -496,21 +495,30 @@ def extract_death_year(composer: str) -> Optional[int]:
     return None
 
 
-def check_composer_death_gate(composer: str, lic_spdx: str) -> Tuple[bool, Optional[int]]:
+def check_composer_death_gate(
+    composer: str,
+    lic_spdx: str,
+    year: Optional[int] = None,
+) -> Tuple[bool, Optional[int]]:
     death = extract_death_year(composer)
     if lic_spdx in ("CC0-1.0", "CC-BY-4.0"):
         return True, death
-    if not composer:
-        return True, None
+    if year is not None and 1951 <= year <= 2026:
+        return False, death
+    if not composer or not composer.strip():
+        return False, None
     norm = normalize_text(composer)
     for bad in POST_1950_COMPOSER_BLOCKLIST:
-        if bad in norm:
+        nbad = normalize_text(bad)
+        if nbad and nbad in norm:
             return False, None
-    if death is not None and death > 1950:
-        return False, death
-    if re.search(r"\b(19[1-9]\d|20[0-2]\d)\s*[-–—]\s*(\)|\s*$)", composer):
+    if re.search(r"\b(19\d\d|20[0-2]\d)\s*[-–—]\s*(\)|\s*$)", composer):
         return False, None
-    return True, death
+    if death is not None:
+        return (death <= 1950), death
+    if re.search(r"\b(?:anon|anonim|anonymous|anonym|anonymus)\b", norm):
+        return True, None
+    return False, None
 
 
 def classify_era(year: Optional[int], death_year: Optional[int], composer: str = "") -> str:
@@ -2258,7 +2266,10 @@ def run_ia_worker(sink: MegaHarvestSink, max_pages_per_work: int = 140) -> None:
                 lic_info = parse_commercial_license(lic_blob)
                 if not lic_info:
                     continue
-                ok_death, death_yr = check_composer_death_gate(creator, lic_info["license_spdx"])
+                yr_str = str(doc.get("year") or "")
+                m_yr = re.search(r"\b(1[5-9]\d{2}|20[0-2]\d)\b", yr_str)
+                yr = int(m_yr.group(1)) if m_yr else None
+                ok_death, death_yr = check_composer_death_gate(creator, lic_info["license_spdx"], year=yr)
                 if not ok_death:
                     continue
                 ex, _ = is_eval_excluded(title, creator, f"ia:{ident}", sink.eval_slugs)
@@ -2269,9 +2280,6 @@ def run_ia_worker(sink: MegaHarvestSink, max_pages_per_work: int = 140) -> None:
                 if not MS_EVIDENCE_RE.search(f"{title} {desc}"):
                     continue
 
-                yr_str = str(doc.get("year") or "")
-                m_yr = re.search(r"\b(1[5-9]\d{2}|20[0-2]\d)\b", yr_str)
-                yr = int(m_yr.group(1)) if m_yr else None
                 era = classify_era(yr, death_yr, creator)
                 if not sink.can_accept_era(era):
                     continue

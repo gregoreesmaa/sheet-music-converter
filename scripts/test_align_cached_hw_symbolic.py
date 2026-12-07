@@ -217,6 +217,7 @@ def test_load_pool_jobs_sbb_cached_handles_singular_upstream_id(tmp_path: Path, 
             "work_title": "Test 19c Work",
             "era": "19c",
             "library": "SBB",
+            "license": "PDM-1.0",
             "upstream_id": "PPN1012783693",
             "digital_source": "pdmx_curated",
             "digital_path": str(xml_path),
@@ -247,7 +248,11 @@ def test_load_pool_jobs_onb_pdm_nifc_guardrails_and_dedup(tmp_path: Path, monkey
         d.mkdir(parents=True)
         Image.new("RGB", (100, 140), (240, 240, 240)).save(d / "c001.jpg")
     (onb_dir / "manifest_summary.json").write_text(
-        json.dumps({"GOOD20C": {"has_noc_nc": False}, "BADNC": {"has_noc_nc": True}, "10031AC9": {"has_noc_nc": False}}),
+        json.dumps({
+            "GOOD20C": {"has_noc_nc": False, "rights": "PDM-1.0"},
+            "BADNC": {"has_noc_nc": True, "rights": "PDM-1.0"},
+            "10031AC9": {"has_noc_nc": False, "rights": "PDM-1.0"},
+        }),
         encoding="utf-8",
     )
     onb_cands = tmp_path / "onb_cands.jsonl"
@@ -471,8 +476,8 @@ def test_stage_b_tf_refine_selects_true_split_and_enforces_margin(tmp_path: Path
     fav_sys_pos = ids0.index(ahs.bf.FULL_TOKEN_TO_ID["<sys>"])
     fav_len = len(ids0)
 
-    # 1. Strong margin -> MUST promote [[9, 12], [13, 16]] and call encode_image ONCE!
-    m_strong = _MockTFModel(favorite_sys_pos=fav_sys_pos, favorite_len=fav_len, bonus=4.0)
+    # 1. Strong margin + strong absolute LL (>= -1.5) -> MUST promote [[9, 12], [13, 16]] and call encode_image ONCE!
+    m_strong = _MockTFModel(favorite_sys_pos=fav_sys_pos, favorite_len=fav_len, bonus=8.0)
     res = ahs.tf_refine_bracketed_gap(
         img_path=img_p,
         cand=cand,
@@ -484,14 +489,36 @@ def test_stage_b_tf_refine_selects_true_split_and_enforces_margin(tmp_path: Path
         tmp_dir=tmp_path / "tf_tmp",
         page_stem="gap_c002",
         min_delta_ll=0.08,
+        min_mean_ll=-1.5,
     )
     assert m_strong.encode_calls == 1
     assert res is not None
     assert res["alignment_pass"] == "stageB_tf_refine"
     assert res["measure_ranges"] == [[9, 12], [13, 16]]
     assert res["tf_delta_ll"] >= 0.08
+    assert res["tf_mean_ll"] >= -1.5
+    assert res["min_pitch_score"] is None
+    assert res["mean_sys_score"] is None
 
-    # 2. Zero margin (flat logits) -> MUST reject cleanly (None)!
+    # 2. Strong margin but absolute mean LL below floor (-2.69 < -1.5) -> MUST reject cleanly (None)!
+    m_low_ll = _MockTFModel(favorite_sys_pos=fav_sys_pos, favorite_len=fav_len, bonus=4.0)
+    res_low = ahs.tf_refine_bracketed_gap(
+        img_path=img_p,
+        cand=cand,
+        gap_start=9,
+        gap_end=16,
+        n_systems_hint=2,
+        model=m_low_ll,
+        device=torch.device("cpu"),
+        tmp_dir=tmp_path / "tf_tmp_low",
+        page_stem="gap_c002_low",
+        min_delta_ll=0.08,
+        min_mean_ll=-1.5,
+    )
+    assert m_low_ll.encode_calls == 1
+    assert res_low is None
+
+    # 3. Zero margin (flat logits) -> MUST reject cleanly (None)!
     m_flat = _MockTFModel(favorite_sys_pos=fav_sys_pos, favorite_len=fav_len, bonus=0.0)
     res_flat = ahs.tf_refine_bracketed_gap(
         img_path=img_p,
@@ -504,6 +531,7 @@ def test_stage_b_tf_refine_selects_true_split_and_enforces_margin(tmp_path: Path
         tmp_dir=tmp_path / "tf_tmp2",
         page_stem="gap_c002_flat",
         min_delta_ll=0.08,
+        min_mean_ll=-1.5,
     )
     assert m_flat.encode_calls == 1
     assert res_flat is None
@@ -565,7 +593,7 @@ def test_load_pool_nifc_partbooks_20c_first_and_imslp_mss_w2(tmp_path: Path, mon
     )
     w2_mf = tmp_path / "paired_manifest.jsonl"
     w2_mf.write_text(
-        json.dumps({"work_slug": "ONB_bruckner", "work_title": "Ave Maria", "composer": "Bruckner", "era": "19c", "library": "ONB", "commercial_clean_verified": True, "musicxml_path": str(xml_p), "canvas_paths": [str(im_w2)]}) + "\n",
+        json.dumps({"work_slug": "ONB_bruckner", "work_title": "Ave Maria", "composer": "Bruckner", "era": "19c", "library": "ONB", "commercial_clean_verified": True, "rights_detected": "PDM-1.0", "musicxml_path": str(xml_p), "canvas_paths": [str(im_w2)]}) + "\n",
         encoding="utf-8",
     )
 
@@ -652,3 +680,291 @@ def test_resolve_amp_dtype_turing_t4_fp16(monkeypatch):
     assert ahs._resolve_amp_dtype("auto", cuda_dev) == torch.float16
     monkeypatch.setattr(torch.cuda, "is_bf16_supported", lambda: True)
     assert ahs._resolve_amp_dtype("auto", cuda_dev) == torch.bfloat16
+
+
+def test_mxl_loader_parses_container_rootfile_and_musicxml_fallback(tmp_path: Path):
+    """Verify _load_xml_or_mxl_bytes parses META-INF/container.xml rootfile first and falls back to .musicxml."""
+    import zipfile
+
+    xml_payload = _make_multipart_score_xml([("P1", "Violin", _gen_distinct_part_bars(4, seed=21))])
+
+    # 1. Standard MusicXML 3.1/4.0 MXL with META-INF/container.xml pointing to nested score.musicxml
+    mxl1 = tmp_path / "with_container.mxl"
+    with zipfile.ZipFile(mxl1, "w") as zf:
+        zf.writestr("distractor.xml", "<not-a-score/>")
+        zf.writestr(
+            "META-INF/container.xml",
+            '<?xml version="1.0" encoding="UTF-8"?>'
+            '<container><rootfiles><rootfile full-path="scores/main.musicxml"/></rootfiles></container>',
+        )
+        zf.writestr("scores/main.musicxml", xml_payload)
+    assert ahs._load_xml_or_mxl_bytes(mxl1) == xml_payload
+
+    # 2. Fallback without container.xml: .musicxml extension must still be found
+    mxl2 = tmp_path / "no_container.mxl"
+    with zipfile.ZipFile(mxl2, "w") as zf:
+        zf.writestr("score.musicxml", xml_payload)
+    assert ahs._load_xml_or_mxl_bytes(mxl2) == xml_payload
+
+
+def test_era_inference_unknown_default_and_strauss_disambiguation():
+    """Verify unknown composers default to 'unknown' (not '19c') and Richard vs Johann Strauss disambiguates."""
+    assert ahs._infer_era_from_composer_or_tag("", "") == "unknown"
+    assert ahs._infer_era_from_composer_or_tag("", "Anonymous Copyist") == "unknown"
+    assert ahs._infer_era_from_composer_or_tag("", "Strauss") == "unknown"
+    assert ahs._infer_era_from_composer_or_tag("", "Strauss, Richard") == "20c_21c"
+    assert ahs._infer_era_from_composer_or_tag("", "Richard Strauss") == "20c_21c"
+    assert ahs._infer_era_from_composer_or_tag("", "Strauss, Johann") == "19c"
+    assert ahs._infer_era_from_composer_or_tag("", "Johann Strauss II") == "19c"
+    assert ahs._infer_era_from_composer_or_tag("", "Schubert, Franz") == "19c"
+    assert ahs._infer_era_from_composer_or_tag("", "Bach, Johann Sebastian") == "<=18c"
+
+
+def test_compliance_gate_fails_closed_and_sbb_delimited_id_matching(tmp_path: Path, monkeypatch):
+    """Verify fail-closed missing-license gates in promote_aligned_page / pools and delimited ID matching in sbb_cached."""
+    import json
+    from PIL import Image
+
+    xml_p = tmp_path / "score.musicxml"
+    xml_bytes = _make_multipart_score_xml([("P1", "Piano", _gen_distinct_part_bars(8, seed=31))])
+    xml_p.write_bytes(xml_bytes)
+
+    img_p = tmp_path / "p.jpg"
+    Image.new("RGB", (200, 300), (240, 240, 240)).save(img_p)
+
+    # 1. promote_aligned_page fails closed on missing license AND blocked substring
+    dummy_aln = {
+        "accepted": True,
+        "winning_cand_id": "c1",
+        "winning_title": "Test Piece",
+        "measure_ranges": [[1, 4]],
+        "mean_sys_score": 0.9,
+        "min_sys_score": 0.9,
+        "min_pitch_score": 0.9,
+        "dp_margin": 0.2,
+        "cand_margin": 1.0,
+    }
+    row_no_lic, msg_no_lic = ahs.promote_aligned_page(
+        img_path=img_p, xml_bytes=xml_bytes, aln=dummy_aln, out_dir=tmp_path / "out",
+        page_stem="p1", source_archive="test_pdm", era="19c", license_str="", work_group="wg1",
+    )
+    assert row_no_lic is None and "missing_or_unknown_license" in msg_no_lic
+
+    row_nc, msg_nc = ahs.promote_aligned_page(
+        img_path=img_p, xml_bytes=xml_bytes, aln=dummy_aln, out_dir=tmp_path / "out",
+        page_stem="p2", source_archive="test_pdm", era="19c", license_str="CC-BY-NC-4.0", work_group="wg2",
+    )
+    assert row_nc is None and "compliance_gate" in msg_nc
+
+    # 2. sbb_cached: short ID 'PPN1012' MUST NOT substring-match dir 'SBB_PPN1012783693'
+    img_root = tmp_path / "sbb_imgs"
+    wd = img_root / "SBB_PPN1012783693"
+    wd.mkdir(parents=True)
+    Image.new("RGB", (100, 140), (240, 240, 240)).save(wd / "p001.jpg")
+    cands_jsonl = tmp_path / "sbb_cands.jsonl"
+    cands_jsonl.write_text(
+        json.dumps({
+            "imslp_title": "Collision_Work", "work_title": "Collision Work", "era": "19c",
+            "library": "SBB", "upstream_id": "PPN1012", "digital_source": "pdmx_curated",
+            "digital_path": str(xml_p),
+        }) + "\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(ahs, "SBB_CACHED_IMG_DIR", img_root)
+    monkeypatch.setattr(ahs, "IMSLP_GOLD_CANDS", cands_jsonl)
+    assert ahs._load_pool_jobs("sbb_cached", max_pages=10, lazy_xml=True) == []
+
+    # 3. imslp_mss_w2: missing commercial_clean_verified fails closed
+    w2_mf = tmp_path / "w2_missing.jsonl"
+    w2_mf.write_text(
+        json.dumps({
+            "work_slug": "ONB_unverified", "work_title": "Unverified", "composer": "Bruckner",
+            "era": "19c", "library": "ONB", "musicxml_path": str(xml_p), "canvas_paths": [str(img_p)],
+        }) + "\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(ahs, "IMSLP_MSS_W2_JSONL", w2_mf)
+    assert ahs._load_pool_jobs("imslp_mss_w2", max_pages=10, lazy_xml=True) == []
+
+    # 4. jsonl: missing license fails closed (no silent PDM-1.0 default)
+    jp = tmp_path / "no_lic.jsonl"
+    jp.write_text(
+        json.dumps({
+            "stem": "nolic_p001", "image": str(img_p),
+            "candidates": [{"cand_id": "c1", "title": "NoLic", "digital_path": str(xml_p)}],
+            "source_archive": "polona_pl", "era": "19c", "work_group": "nolic_wg",
+        }) + "\n",
+        encoding="utf-8",
+    )
+    assert ahs._load_pool_jobs(f"jsonl:{jp}", max_pages=10, lazy_xml=True) == []
+
+
+def test_verify_bekern_rust_roundtrip_handles_timeout_and_cleans_up(tmp_path: Path, monkeypatch):
+    """Verify subprocess.TimeoutExpired returns (False, 'rust_rt_timeout_s0') and cleans up temp files."""
+    import subprocess
+
+    bp = tmp_path / "sys0.bekern.txt"
+    bp.write_text("<schema:full> <staff> clef-G-2 bar", encoding="utf-8")
+
+    def _boom(*args, **kwargs):
+        raise subprocess.TimeoutExpired(cmd=args[0], timeout=30)
+
+    monkeypatch.setattr(ahs.subprocess, "run", _boom)
+    ok, msg = ahs.verify_bekern_rust_roundtrip([bp])
+    assert ok is False and msg == "rust_rt_timeout_s0"
+    rt_dir = tmp_path / "_rt_check"
+    assert list(rt_dir.glob("sys0*")) == []
+
+
+def test_promote_aligned_page_applies_exif_transpose_for_dimensions(tmp_path: Path):
+    """Verify promote_aligned_page applies EXIF orientation (tag 274=6) before reading width/height."""
+    from PIL import Image
+
+    bars = _gen_distinct_part_bars(8, seed=41, base_oct=4)
+    xml_bytes = _make_multipart_score_xml([("P1", "Violin", bars)])
+    decoded = _render_noisy_bekern_systems(bars, [(1, 4), (5, 8)], noise_rate=0.05, seed=13)
+    aln = ahs.align_decoded_page_to_candidates(
+        decoded, [{"cand_id": "c1", "part_id": "P1", "title": "Violin", "xml_bytes": xml_bytes}]
+    )
+    assert aln["accepted"] is True
+
+    # Save raw 800x500 (landscape) JPEG with EXIF Orientation=6 (90 deg CW -> portrait 500x800!)
+    img_p = tmp_path / "exif_rot.jpg"
+    im = Image.new("RGB", (800, 500), (242, 238, 228))
+    exif = im.getexif()
+    exif[274] = 6
+    im.save(img_p, exif=exif)
+
+    row, msg = ahs.promote_aligned_page(
+        img_path=img_p, xml_bytes=xml_bytes, aln=aln, out_dir=tmp_path / "out",
+        page_stem="exif_p01", source_archive="test_pdm", era="19c",
+        license_str="PDM-1.0", work_group="exif_wg",
+    )
+    assert row is not None, f"promote failed: {msg}"
+    assert (row["width"], row["height"]) == (500, 800)
+    assert row["orientation"] == "portrait"
+
+
+def test_nifc_partbooks_dedup_normalized_url_and_overlapping_images(tmp_path: Path, monkeypatch):
+    """Verify nifc_partbooks deduplicates normalized pdf_url (trailing slash/case) AND overlapping image paths."""
+    import json
+    from PIL import Image
+
+    im_ok = tmp_path / "ok.jpg"
+    im_url = tmp_path / "url_dup.jpg"
+    im_shared = tmp_path / "shared_img.jpg"
+    for im in (im_ok, im_url, im_shared):
+        Image.new("RGB", (100, 140), (240, 240, 240)).save(im)
+    pk0 = tmp_path / "part_00.krn"
+    pk0.write_text("**kern\n4c\n*-\n", encoding="utf-8")
+
+    pb_mf = tmp_path / "pb_dedup.jsonl"
+    pb_mf.write_text(
+        "\n".join([
+            json.dumps({"work_id": "w_ok", "siglum": "PL-CZ", "era": "20c", "composer": "Szymanowski", "title": "OK", "pdf_url": "https://nifc/unique", "images": [str(im_ok)], "part_krns": [str(pk0)], "license": "CC-BY-4.0"}),
+            json.dumps({"work_id": "w_u1", "siglum": "PL-CZ", "era": "20c", "composer": "Szymanowski", "title": "U1", "pdf_url": "https://NIFC/Shared/", "images": [str(im_url)], "part_krns": [str(pk0)], "license": "CC-BY-4.0"}),
+            json.dumps({"work_id": "w_u2", "siglum": "PL-CZ", "era": "20c", "composer": "Szymanowski", "title": "U2", "pdf_url": "https://nifc/shared", "images": [str(im_url)], "part_krns": [str(pk0)], "license": "CC-BY-4.0"}),
+            json.dumps({"work_id": "w_i1", "siglum": "PL-CZ", "era": "20c", "composer": "Szymanowski", "title": "I1", "images": [str(im_shared)], "part_krns": [str(pk0)], "license": "CC-BY-4.0"}),
+            json.dumps({"work_id": "w_i2", "siglum": "PL-CZ", "era": "20c", "composer": "Szymanowski", "title": "I2", "images": [str(im_shared)], "part_krns": [str(pk0)], "license": "CC-BY-4.0"}),
+        ]) + "\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(ahs, "NIFC_PARTBOOKS_STAGED_JSONL", pb_mf)
+    jobs = ahs._load_pool_jobs("nifc_partbooks", max_pages=10, lazy_xml=True)
+    assert [j["work_group"] for j in jobs] == ["nifcpb_w_ok"]
+
+
+def test_pass2_rejection_tally_excludes_rescued_pages_and_reuses_range_cache():
+    """Verify Pass 2 rescued pages are NOT counted in rejections and range_cache is populated/reused cleanly."""
+    b1_8 = _gen_distinct_part_bars(8, seed=901, base_oct=4)
+    b9_16 = _gen_distinct_part_bars(8, seed=902, base_oct=4)
+    b17_24 = _gen_distinct_part_bars(8, seed=903, base_oct=4)
+    all_bars = b1_8 + b9_16 + b17_24 + list(b9_16)
+    xml_bytes = _make_multipart_score_xml([("P1", "Voice", all_bars)])
+    measures, _ = ahs.ag.extract_mxl_measures(xml_bytes)
+    rcache = {}
+    cand = {"cand_id": "s_rc", "part_id": "P1", "title": "Song", "xml_bytes": xml_bytes, "measures": measures, "range_cache": rcache}
+
+    dec_1 = _render_noisy_bekern_systems(all_bars, [(1, 4), (5, 8)], noise_rate=0.05, seed=1)
+    dec_2 = _render_noisy_bekern_systems(all_bars, [(9, 12), (13, 16)], noise_rate=0.05, seed=2)
+    dec_3 = _render_noisy_bekern_systems(all_bars, [(17, 20), (21, 24)], noise_rate=0.05, seed=3)
+
+    work_pages = [
+        {"job": {"stem": "w_c001"}, "decoded": dec_1, "resolved_cands": [cand]},
+        {"job": {"stem": "w_c002"}, "decoded": dec_2, "resolved_cands": [cand]},
+        {"job": {"stem": "w_c003"}, "decoded": dec_3, "resolved_cands": [cand]},
+    ]
+    accepted, rej = ahs.resolve_work_global_monotonic(work_pages)
+    assert len(accepted) == 3
+    assert sum(rej.values()) == 0  # Pass 2 rescued w_c002 MUST NOT remain in rejections!
+    assert len(rcache) > 0  # range_cache populated and reused cleanly!
+
+
+def test_r2_blank_lines_fail_closed_era_part_id_and_vault60(tmp_path: Path, monkeypatch):
+    """Verify Round-2 fixes: blank JSONL lines don't break, fail-closed licenses, Offenbach/contemporary era,
+    part_id extraction, candidate license/path validation, and work_group/sha256 Vault-60 checks.
+    """
+    import json
+    from PIL import Image
+
+    # 1. Offenbach must match 19c (NOT <=18c via 'bach') and contemporary_1960_2026 -> 20c_21c
+    assert ahs._infer_era_from_composer_or_tag("", "Offenbach, Jacques") == "19c"
+    assert ahs._infer_era_from_composer_or_tag("contemporary_1960_2026", "") == "20c_21c"
+
+    # 2. part_id isolates a single part in _load_cand_xml_and_measures
+    xml_p = tmp_path / "duet.musicxml"
+    xml_p.write_bytes(_make_multipart_score_xml([
+        ("P1", "Violin", _gen_distinct_part_bars(4, seed=101, base_oct=5)),
+        ("P2", "Cello", _gen_distinct_part_bars(4, seed=202, base_oct=3)),
+    ]))
+    xb_p2, ms_p2 = ahs._load_cand_xml_and_measures(xml_p, part_id="P2")
+    assert b'id="P2"' in xb_p2 and b'id="P1"' not in xb_p2
+    assert len(ms_p2) == 4
+
+    # 3. Blank lines in jobs JSONL do NOT terminate loading; candidate license/path is validated
+    im1 = tmp_path / "p1.jpg"
+    im2 = tmp_path / "p2.jpg"
+    Image.new("RGB", (60, 80), (240, 240, 240)).save(im1)
+    Image.new("RGB", (60, 80), (240, 240, 240)).save(im2)
+    bad_xml = tmp_path / "gallica_score.musicxml"
+    bad_xml.write_bytes(xml_p.read_bytes())
+
+    jf = tmp_path / "jobs_blank.jsonl"
+    jf.write_text(
+        "\n"
+        + json.dumps({
+            "stem": "row1", "image": str(im1), "license": "PDM-1.0", "era": "19c",
+            "candidates": [
+                {"cand_id": "bad_path", "digital_path": str(bad_xml), "license": "PDM-1.0"},
+                {"cand_id": "bad_lic", "digital_path": str(xml_p), "license": "CC-BY-NC-4.0"},
+                {"cand_id": "good_c", "digital_path": str(xml_p), "license": "CC0-1.0", "part_id": "P2"},
+            ],
+        })
+        + "\n\n"
+        + json.dumps({
+            "stem": "row2", "image": str(im2), "license": "PDM-1.0", "era": "20c_21c",
+            "candidates": [{"cand_id": "good_c2", "digital_path": str(xml_p), "license": "CC0-1.0"}],
+        })
+        + "\n",
+        encoding="utf-8",
+    )
+    jobs = ahs._load_pool_jobs(f"jsonl:{jf}", max_pages=10, lazy_xml=True)
+    assert len(jobs) == 2
+    assert [c["cand_id"] for c in jobs[0]["candidates"]] == ["good_c"]
+
+    # 4. Fail-closed on missing license in imslp_mss_w2 & nifc_cached
+    w2_mf = tmp_path / "w2_nolic.jsonl"
+    w2_mf.write_text(
+        "\n" + json.dumps({"work_slug": "SBB_nolic", "work_title": "NoLic", "composer": "Bruckner", "era": "19c", "library": "SBB", "commercial_clean_verified": True, "musicxml_path": str(xml_p), "canvas_paths": [str(im1)]}) + "\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(ahs, "IMSLP_MSS_W2_JSONL", w2_mf)
+    assert ahs._load_pool_jobs("imslp_mss_w2", max_pages=10, lazy_xml=True) == []
+
+    # 5. _check_commercial_and_eval_gate checks work_group & sha256 against Vault-60
+    fake_sha = "a" * 64
+    fake_vbl = {"loaded": True, "sha256s": {fake_sha}, "phashes": [], "composer_titles": set(), "token_re": None}
+    ok_sha, why_sha = ahs._check_commercial_and_eval_gate(
+        vault_bl=fake_vbl, license_str="PDM-1.0", image="clean.jpg", work_group="clean_wg", sha256=fake_sha
+    )
+    assert not ok_sha and why_sha == "vault60_blocklist"

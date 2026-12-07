@@ -122,6 +122,19 @@ class TestMegaHarvester(unittest.TestCase):
         ok, _ = hm.check_composer_death_gate("Contemporary Composer (1985- )", "CC-BY-4.0")
         self.assertTrue(ok)
 
+        # Round-2 fail-closed checks
+        self.assertFalse(hm.check_composer_death_gate("", "PDM-1.0")[0])
+        self.assertFalse(hm.check_composer_death_gate("Unknown Composer", "PDM-1.0")[0])
+        self.assertTrue(hm.check_composer_death_gate("Anonymous", "PDM-1.0")[0])
+        self.assertFalse(hm.check_composer_death_gate("Anonymous", "PDM-1.0", year=1965)[0])
+        self.assertTrue(hm.check_composer_death_gate("Anonymous", "CC-BY-4.0", year=1965)[0])
+        self.assertFalse(hm.check_composer_death_gate("Composer, Early20c (1905-)", "PDM-1.0")[0])
+        self.assertFalse(hm.check_composer_death_gate("Ira Gershwin", "PDM-1.0")[0])
+        self.assertFalse(hm.check_composer_death_gate("Gershwin, Ira", "PDM-1.0")[0])
+        ok_gg, dy_gg = hm.check_composer_death_gate("George Gershwin", "PDM-1.0")
+        self.assertTrue(ok_gg)
+        self.assertEqual(dy_gg, 1937)
+
     def test_era_classification(self) -> None:
         self.assertEqual(hm.classify_era(1785, 1791, "Mozart"), "<=18c")
         self.assertEqual(hm.classify_era(1842, 1849, "Chopin"), "19c")

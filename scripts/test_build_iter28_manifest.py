@@ -376,3 +376,260 @@ def test_build_iter28_exp_d26_registered_and_certified_bypass(tmp_path: Path):
     assert summary["stats"]["legacy_hwsim_poison_pruned"] == 0
     assert summary["stats"]["hw_sim_bug_b_quarantined"] == 0
     assert len(rows) == 5
+
+
+def test_v5_fine_canonical_eras_preserved_and_mapped_to_20c_21c(tmp_path: Path):
+    """VARIANCE.md v5 fine eras map to coarse 20c_21c for gates/caps without clobbering to unknown."""
+    bk_ok = _make_bekern(
+        tmp_path / "era_ok.txt",
+        "<schema:full> <part> <staff-def> clef-G-2 key+0 time-4-4 voice-1 quarter C 4 bar",
+    )
+    wave_rows = []
+    for i, (era, cap) in enumerate([
+        ("early_20c_1900_1959", "photo"),
+        ("contemporary_1960_2026", "photo"),
+        ("19c", "clean"),
+    ]):
+        im = _make_dummy_img(tmp_path / f"fine_{i}.jpg")
+        wave_rows.append({
+            "image": str(im),
+            "bekerns": [str(bk_ok)],
+            "domain": "real_hw_gold",
+            "era": era,
+            "capture": cap,
+            "license": "PDM-1.0",
+            "source_id": f"fine_{i}",
+        })
+    wave_p = tmp_path / "fine_wave.jsonl"
+    wave_p.write_text("\n".join(json.dumps(r) for r in wave_rows) + "\n", encoding="utf-8")
+
+    rows, summary = b28.build_iter28_manifest(
+        base_manifest=None,
+        wave_specs=[("fine_wave", wave_p, "real_hw_gold", None, False)],
+        validate_gt=True,
+    )
+    assert len(rows) == 3
+    eras_kept = [r["era"] for r in rows]
+    assert "early_20c_1900_1959" in eras_kept
+    assert "contemporary_1960_2026" in eras_kept
+    assert all(r["era_bucket"] == "20c_21c" for r in rows if r["era"] in ("early_20c_1900_1959", "contemporary_1960_2026"))
+    v5_pct = summary["variance_v5"]["real_hw_era_pct"]
+    assert v5_pct["unknown"] == 0.0
+    assert v5_pct["20c_21c"] == 66.67
+    assert summary["gates"]["real_hw_era_gates_pass"] is True
+
+
+def test_bekern_version_validation_4_keys_and_image_sha256(tmp_path: Path):
+    """Reject non-full bekern_version, normalize all 4 bekern keys, and keep/dedup image_sha256."""
+    bk_ok = _make_bekern(
+        tmp_path / "v_ok.txt",
+        "<schema:full> <part> <staff-def> clef-G-2 key+0 time-4-4 voice-1 quarter C 4 bar",
+    )
+    im1 = _make_dummy_img(tmp_path / "k1.jpg")
+    im2 = _make_dummy_img(tmp_path / "k2.jpg")
+    im3 = _make_dummy_img(tmp_path / "k3.jpg")
+    im4 = _make_dummy_img(tmp_path / "k4.jpg")
+    im5 = _make_dummy_img(tmp_path / "k5_v1.jpg")
+    im6 = _make_dummy_img(tmp_path / "k6_dup_sha.jpg")
+
+    wave_rows = [
+        {"image": str(im1), "bekern_canon": str(bk_ok), "domain": "printed", "era": "19c", "capture": "photo", "license": "CC0-1.0", "bekern_version": "bekern-full", "image_sha256": "abc123"},
+        {"image": str(im2), "bekern_paths": [str(bk_ok)], "domain": "printed", "era": "19c", "capture": "photo", "license": "CC0-1.0"},
+        {"image": str(im3), "bekern_files": [str(bk_ok)], "domain": "printed", "era": "19c", "capture": "clean", "license": "CC0-1.0"},
+        {"image": str(im4), "bekerns": str(bk_ok), "domain": "printed", "era": "19c", "capture": "clean", "license": "CC0-1.0"},
+        {"image": str(im5), "bekerns": [str(bk_ok)], "domain": "printed", "era": "19c", "capture": "photo", "license": "CC0-1.0", "bekern_version": "v1"},
+        {"image": str(im6), "bekerns": [str(bk_ok)], "domain": "printed", "era": "19c", "capture": "photo", "license": "CC0-1.0", "image_sha256": "abc123"},
+    ]
+    wave_p = tmp_path / "keys_wave.jsonl"
+    wave_p.write_text("\n".join(json.dumps(r) for r in wave_rows) + "\n", encoding="utf-8")
+
+    rows, summary = b28.build_iter28_manifest(
+        base_manifest=None,
+        wave_specs=[("keys_wave", wave_p, "printed", None, False)],
+        validate_gt=True,
+    )
+    assert len(rows) == 4
+    assert summary["stats"]["gt_validation_dropped"] == 1
+    assert summary["stats"]["dedup_sha256"] == 1
+    for r in rows:
+        assert r["bekerns"] == [str(bk_ok)]
+        assert r["bekern_version"] == "full"
+        assert "bekern_canon" not in r and "bekern_paths" not in r and "bekern_files" not in r
+    assert rows[0]["sha256"] == "abc123" and rows[0]["image_sha256"] == "abc123"
+
+
+def test_legacy_hwsim_poison_pruner_text_spans_tuplets_and_bar_rest(tmp_path: Path):
+    """Cat-4 pruner skips <tempo>/<reh>/<fb> text spans, scales tup-open/tup-close, and ignores bar-rest as barline."""
+    # Valid: <tempo>/<reh>/<fb> containing 'breve', plus 12 eighth triplets (tup-open-3:2) in 4/4 = 4 beats
+    bk_valid = _make_bekern(
+        tmp_path / "tup_valid.txt",
+        "<schema:full> <part> <staff-def> clef-G-2 key+0 time-4-4 "
+        "<tempo> breve </text_span> <reh> longa </text_span> <fb> 64th </text_span> "
+        "voice-1 tup-open-3:2 " + " ".join(["eighth C 4"] * 12) + " tup-close bar "
+        "voice-1 tup-open 3 : 2 " + " ".join(["quarter D 4"] * 6) + " tup-close bar",
+    )
+    # Invalid Cat-4: bar-rest MUST NOT reset voice_beats (8 quarters in 4/4 separated by bar-rest = 8 > 7 beats)
+    bk_bar_rest_over = _make_bekern(
+        tmp_path / "bar_rest_over.txt",
+        "<schema:full> <part> <staff-def> clef-G-2 key+0 time-4-4 voice-1 "
+        "quarter C 4 quarter D 4 quarter E 4 quarter F 4 bar-rest "
+        "quarter G 4 quarter A 4 quarter B 4 quarter C 5 bar",
+    )
+    row = {"domain": "hw_sim", "generator": "hw-score-sim@0.10.19", "image": "legacy/p0.jpg"}
+    assert b28._legacy_hwsim_poison_reason(row, [str(bk_valid)]) is None
+    assert b28._legacy_hwsim_poison_reason(row, [str(bk_bar_rest_over)]) == "cat4_overstuffed_bar"
+
+
+def test_bug_b_regex_and_rotation_preserves_extra_wave_and_photo_parity(tmp_path: Path):
+    """Bug-B regex catches exp-d17..24 across wave/source_id; rotation skips extra-wave and preserves photo parity."""
+    assert b28._is_hwsim_bug_b_quarantined({"domain": "hw_sim", "wave": "exp-d17"}) is True
+    assert b28._is_hwsim_bug_b_quarantined({"domain": "hw_sim", "source_id": "exp_d24_p0"}) is True
+    assert b28._is_hwsim_bug_b_quarantined({"domain": "hw_sim", "image": "D:/tmp/exp_d22b/p1.jpg"}) is True
+    assert b28._is_hwsim_bug_b_quarantined({"domain": "hw_sim", "wave": "exp_d25"}) is False
+    assert b28._is_hwsim_bug_b_quarantined({"domain": "hw_sim", "wave": "exp_d170"}) is False
+
+    # Test _rotate_oldest_hw_sim with max_base_index protecting extra-wave rows and matching capture parity
+    kept = []
+    # 8 base legacy hw_sim rows (4 photo, 4 clean; all 20c_21c)
+    for i in range(8):
+        kept.append({
+            "domain": "hw_sim",
+            "era": "20c_21c",
+            "capture": "photo" if i < 4 else "clean",
+            "image": f"iter20/base_{i}.jpg",
+        })
+    # 4 extra-wave hw_sim rows appended after base (indices 8..11)
+    for i in range(4):
+        kept.append({
+            "domain": "hw_sim",
+            "era": "20c_21c",
+            "capture": "photo",
+            "image": f"iter10/extra_{i}.jpg",  # even older name, must NOT be evicted!
+        })
+    new_kept, n_ev, _ = b28._rotate_oldest_hw_sim(
+        kept,
+        n_replacement_available=4,
+        rotate_pct=0.5,
+        replacement_20c_count=4,
+        replacement_photo_count=2,  # 50% photo -> should evict 2 photo + 2 clean from base
+        seed=42,
+        max_base_index=8,
+    )
+    assert n_ev == 4
+    # All 4 extra-wave rows MUST survive untouched
+    assert sum(1 for r in new_kept if "extra_" in r["image"]) == 4
+    base_rem = [r for r in new_kept if "base_" in r["image"]]
+    assert len(base_rem) == 4
+    assert sum(1 for r in base_rem if r["capture"] == "photo") == 2
+    assert sum(1 for r in base_rem if r["capture"] == "clean") == 2
+
+
+def test_photo_degrade_orig_path_quarantine_and_sha256_recompute(tmp_path: Path, monkeypatch):
+    """Photo-degraded rows keep pre-degrade path for quarantine/dedup checks, recompute sha256, and clean staging."""
+    from PIL import Image
+
+    bk_ok = _make_bekern(
+        tmp_path / "pd_ok.txt",
+        "<schema:full> <part> <staff-def> clef-G-2 key+0 time-4-4 voice-1 quarter C 4 bar",
+    )
+    imgs = []
+    for name in ("good_0.png", "good_1.png", "good_2.png", "gallica_leak.png"):
+        p = tmp_path / name
+        Image.new("RGB", (32, 32), color=(240, 240, 240)).save(p)
+        imgs.append(p)
+
+    fake_bin = tmp_path / ("photo-degrade.exe" if b28.os.name == "nt" else "photo-degrade")
+    fake_bin.write_bytes(b"fake")
+    monkeypatch.setattr(b28, "PHOTO_DEGRADE_BIN", fake_bin)
+
+    seen_timeout = []
+
+    def _fake_run(cmd, **kwargs):
+        seen_timeout.append(kwargs.get("timeout"))
+        in_dir = Path(cmd[cmd.index("--input") + 1])
+        out_dir = Path(cmd[cmd.index("--out-dir") + 1])
+        for idx, src in enumerate(sorted(in_dir.iterdir())):
+            dst = out_dir / f"{src.stem}_photo.jpg"
+            Image.new("RGB", (40, 24), color=(180 + idx * 10, 180, 180)).save(dst, format="JPEG")
+        class _R:
+            returncode = 0
+            stderr = ""
+        return _R()
+
+    monkeypatch.setattr(b28.subprocess, "run", _fake_run)
+
+    wave_rows = [
+        {"image": str(imgs[0]), "bekerns": [str(bk_ok)], "domain": "real_hw_gold", "era": "20c_21c", "capture": "clean", "license": "PDM-1.0", "sha256": "old_sha_0"},
+        {"image": str(imgs[1]), "bekerns": [str(bk_ok)], "domain": "real_hw_gold", "era": "20c_21c", "capture": "clean", "license": "PDM-1.0", "sha256": "old_sha_1"},
+        {"image": str(imgs[2]), "bekerns": [str(bk_ok)], "domain": "real_hw_gold", "era": "19c", "capture": "clean", "license": "PDM-1.0", "sha256": "old_sha_2"},
+        {"image": str(imgs[3]), "bekerns": [str(bk_ok)], "domain": "real_hw_gold", "era": "19c", "capture": "clean", "license": "PDM-1.0", "sha256": "old_sha_3"},
+    ]
+    wave_p = tmp_path / "pd_wave.jsonl"
+    wave_p.write_text("\n".join(json.dumps(r) for r in wave_rows) + "\n", encoding="utf-8")
+
+    photo_out = tmp_path / "pd_out"
+    rows, summary = b28.build_iter28_manifest(
+        base_manifest=None,
+        wave_specs=[("pd_wave", wave_p, "real_hw_gold", None, False)],
+        photo_degrade_clean_gold_dir=photo_out,
+        validate_gt=True,
+    )
+    assert seen_timeout and seen_timeout[0] is not None and seen_timeout[0] >= 300
+    assert not (photo_out / "pd_wave" / "_stage_in").exists()
+    assert not (photo_out / "pd_wave" / "_stage_out").exists()
+    # gallica_leak.png MUST be quarantined even if it was photo-degraded!
+    assert summary["stats"]["quarantine_blocked"] == 1
+    assert len(rows) == 3
+    for r in rows:
+        assert "_orig_image" not in r
+        if r["capture"] == "photo":
+            assert r["sha256"] != "old_sha_0" and r["sha256"] == r["image_sha256"]
+            assert len(r["sha256"]) == 64
+
+
+def test_r2_barline_voice_reset_synth_hw_domain_and_source_sha_dedup(tmp_path: Path):
+    """Verify Round-2 fixes: Cat-4 resets cur_voice on barlines, domain='synth_hw' matches rotation/cap/gates,
+    and source_sha256 prevents duplicate re-ingestion after photo-degrade.
+    """
+    # 1. Barline resets cur_voice -> voice-2 in bar 1 + implicit voice-1 in bar 2 does not misattribute
+    bk_v = _make_bekern(
+        tmp_path / "voice_bar.txt",
+        "<schema:full> <part> <staff-def> clef-G-2 key+0 time-4-4 voice-1 whole C 4 voice-2 whole E 4 bar half G 4 half A 4 bar",
+    )
+    assert b28._legacy_hwsim_poison_reason({"domain": "hw_sim"}, [str(bk_v)]) is None
+
+    # 2. domain='synth_hw' is handled identically to 'hw_sim' in 20c cap & synth_hw_20c_cap_pass
+    bk_ok = _make_bekern(
+        tmp_path / "ok_shw.txt",
+        "<schema:full> <part> <staff-def> clef-G-2 key+0 time-4-4 voice-1 quarter C 4 bar",
+    )
+    base_rows = []
+    for i, era in enumerate(["19c", "19c", "20c_21c", "20c_21c"]):
+        im = _make_dummy_img(tmp_path / f"shw_base_{i}.png")
+        base_rows.append({
+            "image": str(im), "bekerns": [str(bk_ok)], "domain": "synth_hw",
+            "era": era, "capture": "photo", "license": "CC0-1.0", "sha256": f"{i:064x}",
+        })
+    base_p = tmp_path / "base_shw.jsonl"
+    base_p.write_text("\n".join(json.dumps(r) for r in base_rows) + "\n", encoding="utf-8")
+
+    # Wave with 1 row whose source_sha256 collides with base row 0's sha256 -> must dedup!
+    im_dup = _make_dummy_img(tmp_path / "shw_dup_photo.jpg")
+    w_p = tmp_path / "w_shw.jsonl"
+    w_p.write_text(
+        json.dumps({
+            "image": str(im_dup), "bekerns": [str(bk_ok)], "domain": "synth_hw",
+            "era": "19c", "capture": "photo", "license": "CC0-1.0",
+            "sha256": "f" * 64, "source_sha256": f"{0:064x}",
+        }) + "\n",
+        encoding="utf-8",
+    )
+    rows, summary = b28.build_iter28_manifest(
+        base_manifest=base_p,
+        wave_specs=[("w_shw", w_p, None, None, True)],
+        rotate_oldest_hw_sim_pct=0.0,
+        validate_gt=True,
+    )
+    assert summary["stats"]["dedup_sha256"] == 1
+    assert summary["synth_hw_20c_21c_pct"] == 50.0
+    assert summary["gates"]["synth_hw_20c_cap_pass"] is True

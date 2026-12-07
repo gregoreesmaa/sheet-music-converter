@@ -94,12 +94,10 @@ SOURCE_RANK = {
     "mutopia_pd": 5,
     "pdmx_curated": 5,
     "bach_chorales_fb": 4,
-    "dcml_bach_chorales": 4,
     "zenodo_haydn_op20": 4,
     "zenodo_hauptstimme": 4,
     "ossq_omr": 4,
     "corpus10x_pdmx": 3,
-    "music21_corpus": 3,
 }
 
 # Canonical surname aliases (synchronized with build_digital_97k_index.py + Polish/19c-20c additions)
@@ -440,8 +438,10 @@ def is_commercial_clean_death_ok(death_year: Optional[int], date_hint: Optional[
         return False
     if death_year is not None:
         return death_year <= 1950
-    # If composer death unknown, only allow anonymous/pre-1925 verified PD dates
-    if date_hint is not None and date_hint <= 1925:
+    # Reject unknown death_year unless explicitly anonymous (and pre-1925 verified PD date)
+    comp_low = (comp_canon or "").strip().lower()
+    is_anon = comp_low in ("anon", "anonim", "anonymous", "anonym", "anonymus") or comp_low.startswith("anon")
+    if is_anon and date_hint is not None and date_hint <= 1925:
         return True
     return False
 
@@ -623,6 +623,35 @@ class DigitalIndex:
             })
         con.close()
 
+    @staticmethod
+    def _is_allowed_mutopia_license(lic: str) -> bool:
+        ll = (lic or "").strip().lower()
+        if not ll:
+            return False
+        if any(
+            bad in ll
+            for bad in (
+                "cc-by-sa", "by-sa", "share-alike", "sharealike",
+                "cc-by-nd", "by-nd", "no-derivatives", "noderivatives",
+                "cc-by-nc", "by-nc", "non-commercial", "noncommercial",
+                "copyright", "all rights reserved", "gpl", "lgpl", "agpl",
+            )
+        ):
+            return False
+        if re.search(r"\b(?:nc|sa|nd)\b", ll):
+            return False
+        if "pdm" in ll or "public domain" in ll or "publicdomain/mark" in ll or "publicdomain/zero" in ll:
+            return True
+        if "cc0" in ll or "cc-0" in ll:
+            return True
+        if (
+            re.search(r"cc[\s_-]*by[\s_-]*4\.0\b", ll)
+            or "licenses/by/4.0" in ll
+            or "attribution 4.0" in ll
+        ):
+            return True
+        return False
+
     def _load_mutopia(self, mutopia_dir: pathlib.Path) -> None:
         cat_p = mutopia_dir / "mutopia_catalog_1377.json"
         excl_p = mutopia_dir / "excluded_eval_leaks.json"
@@ -637,16 +666,16 @@ class DigitalIndex:
                         excl_dirs.add(item["rel_dir"].replace("\\", "/").lower())
             except Exception:
                 pass
-        # Index commercial-clean (PD / CC-BY 4.0) Mutopia .musicxml files
+        # Index commercial-clean (PDM / CC0 / CC-BY-4.0) Mutopia .musicxml files
         lic_by_slug: Dict[str, str] = {}
         if cat_p.is_file():
             try:
                 cd = json.loads(cat_p.read_text(encoding="utf-8"))
                 for item in cd.get("items", cd.get("entries", [])):
                     if isinstance(item, dict):
-                        slug = str(item.get("slug", item.get("rel_dir", ""))).lower()
-                        lic = str(item.get("license", ""))
-                        if slug:
+                        slug = str(item.get("slug", item.get("rel_dir", ""))).replace("\\", "/").strip().lower()
+                        lic = str(item.get("license", "")).strip()
+                        if slug and lic:
                             lic_by_slug[slug] = lic
             except Exception:
                 pass
@@ -655,20 +684,33 @@ class DigitalIndex:
             if any(ex in rel for ex in excl_dirs):
                 continue
             stem = mxml.stem
-            # Try companion json for metadata & license
-            lic = "PDM 1.0"
+            rel_parent = str(mxml.parent.relative_to(mutopia_dir)).replace("\\", "/").lower()
+            # Fail closed when license is missing: look up catalog lic_by_slug, then companion json
+            lic = (
+                lic_by_slug.get(rel_parent)
+                or lic_by_slug.get(mxml.parent.name.lower())
+                or lic_by_slug.get(stem.lower())
+                or lic_by_slug.get(rel)
+                or ""
+            )
+            if not lic and lic_by_slug:
+                for slug_k, slug_lic in lic_by_slug.items():
+                    if slug_k and (rel.startswith(slug_k + "/") or f"/{slug_k}/" in f"/{rel}"):
+                        lic = slug_lic
+                        break
             comp_raw = ""
             title = stem.replace("_", " ").replace("-", " ")
             meta_j = mxml.with_suffix(".json")
             if meta_j.is_file():
                 try:
                     md = json.loads(meta_j.read_text(encoding="utf-8", errors="ignore"))
-                    lic = str(md.get("license", lic))
+                    if md.get("license"):
+                        lic = str(md.get("license")).strip()
                     comp_raw = str(md.get("composer", ""))
                     title = str(md.get("title", title))
                 except Exception:
                     pass
-            if "cc-by-sa" in lic.lower() or "nc" in lic.lower() or "copyright" in lic.lower():
+            if not self._is_allowed_mutopia_license(lic):
                 continue
             comp_canon = normalize_composer(comp_raw, title)
             if not comp_canon:
@@ -989,6 +1031,8 @@ def is_usable_digital_url(siglum: str, url: str, x_label: str) -> bool:
     u = (url or "").strip().lower()
     if not u.startswith(("http://", "https://")):
         return False
+    if is_quarantined_text(u) or is_quarantined_text(x_label or ""):
+        return False
     if any(bad in u for bad in ("wasserzeichen", "fonoteca", "wikipedia", "dnb.de", "viaf.org", "katalogkarte")):
         return False
     if "katalogkarte" in (x_label or "").lower():
@@ -1048,11 +1092,11 @@ def parse_rism_record_bytes(rec_bytes: bytes) -> Optional[Dict[str, Any]]:
                 u = sf.text.strip()
             elif c in ("x", "z") and sf.text:
                 x += " " + sf.text.strip()
-        if not u or not is_usable_digital_url(siglum, u, x):
+        if not u or is_quarantined_text(u) or not is_usable_digital_url(siglum, u, x):
             continue
         digital_urls.append(u)
         mi = derive_iiif_manifest_url(siglum, u)
-        if mi:
+        if mi and not is_quarantined_text(mi):
             iiif_urls.append(mi)
     if not digital_urls:
         return None
@@ -1309,6 +1353,8 @@ def run_rism_bulk_index(
 
 import threading
 
+import requests
+
 _HOST_LOCKS: Dict[str, threading.Lock] = defaultdict(threading.Lock)
 _HOST_LAST_REQ: Dict[str, float] = {}
 _HOST_MIN_INTERVAL = {
@@ -1316,11 +1362,29 @@ _HOST_MIN_INTERVAL = {
     "digital.staatsbibliothek-berlin.de": 0.8,
     "resolver.staatsbibliothek-berlin.de": 0.6,
 }
+_THREAD_LOCAL = threading.local()
+
+_FORBIDDEN_RIGHTS_RE = re.compile(
+    r"(?:\b(?:by-nc|noc-nc|nc-nd|nc-sa|by-sa|by-nd)\b|"
+    r"non-?commercial|in copyright|inc/1\.0|all rights reserved|"
+    r"cc-by-3\.0|licenses/by/3\.0)",
+    re.IGNORECASE,
+)
+
+
+def _get_http_session() -> requests.Session:
+    sess = getattr(_THREAD_LOCAL, "http_session", None)
+    if sess is None:
+        sess = requests.Session()
+        sess.headers.update({"User-Agent": USER_AGENT, "Accept": "application/json,image/*,*/*"})
+        _THREAD_LOCAL.http_session = sess
+    return sess
 
 
 def _http_get_bytes(url: str, timeout: int = 25, retries: int = 3) -> bytes:
     host = urllib.parse.urlparse(url).netloc.lower()
     min_gap = _HOST_MIN_INTERVAL.get(host, 0.25)
+    sess = _get_http_session()
     last_err: Optional[Exception] = None
     for attempt in range(retries):
         with _HOST_LOCKS[host]:
@@ -1330,17 +1394,14 @@ def _http_get_bytes(url: str, timeout: int = 25, retries: int = 3) -> bytes:
                 time.sleep(wait)
             _HOST_LAST_REQ[host] = time.monotonic()
         try:
-            req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT, "Accept": "application/json,image/*,*/*"})
-            with urllib.request.urlopen(req, timeout=timeout) as resp:
-                return resp.read()
-        except urllib.error.HTTPError as e:
-            last_err = e
-            if e.code in (429, 502, 503, 504) and attempt + 1 < retries:
-                ra = e.headers.get("Retry-After")
+            resp = sess.get(url, timeout=timeout)
+            if resp.status_code in (429, 502, 503, 504) and attempt + 1 < retries:
+                ra = resp.headers.get("Retry-After")
                 delay = float(ra) if (ra and ra.isdigit()) else (2.5 * (2 ** attempt))
                 time.sleep(min(delay, 15.0))
                 continue
-            raise
+            resp.raise_for_status()
+            return resp.content
         except Exception as e:
             last_err = e
             if attempt + 1 < retries:
@@ -1352,7 +1413,7 @@ def _http_get_bytes(url: str, timeout: int = 25, retries: int = 3) -> bytes:
 
 
 def _manifest_is_pdm_clean(siglum: str, manifest_obj: Dict[str, Any]) -> Tuple[bool, str]:
-    """Check IIIF manifest license/rights metadata — mandatory strict PDM/CC0 check for D-Mbs."""
+    """Check IIIF manifest license/rights metadata — fail-closed explicit PDM/CC0/CC-BY-4.0 for ALL sigla."""
     lic_bits: List[str] = []
     for k in ("license", "rights", "attribution"):
         v = manifest_obj.get(k)
@@ -1367,13 +1428,26 @@ def _manifest_is_pdm_clean(siglum: str, manifest_obj: Dict[str, Any]) -> Tuple[b
                 lic_bits.append(str(m.get("value", "")))
     lic_str = " | ".join(lic_bits)
     low = lic_str.lower()
-    if any(bad in low for bad in ("nc", "non-commercial", "noncommercial", "in copyright", "inc/1.0", "all rights reserved")):
+    if _FORBIDDEN_RIGHTS_RE.search(low):
         return False, lic_str or "restricted"
-    if siglum == "D-Mbs":
-        # Strictly require explicit PDM / CC0 / Public Domain for BSB D-Mbs
-        ok = any(good in low for good in ("publicdomain/mark", "publicdomain/zero", "pdm", "cc0", "public domain", "no copyright", "noc-"))
-        return ok, lic_str or "missing_pdm"
-    return True, lic_str or "PDM 1.0"
+    ok = any(
+        good in low
+        for good in (
+            "publicdomain/mark",
+            "publicdomain/zero",
+            "public domain mark",
+            "pdm",
+            "cc0",
+            "public domain",
+            "no copyright",
+            "noc-us",
+            "noc-oklr",
+            "cc-by-4.0",
+            "cc by 4.0",
+            "creativecommons.org/licenses/by/4.0",
+        )
+    )
+    return ok, lic_str or "missing_pdm"
 
 
 def _extract_iiif_canvas_image_urls(manifest_obj: Dict[str, Any], max_width: int = 1600) -> List[str]:
@@ -1412,21 +1486,20 @@ def _resolve_manifest_url(row: Dict[str, Any]) -> Optional[str]:
     mu = row.get("iiif_manifest_url")
     if mu:
         return mu
+    sess = _get_http_session()
     for u in row.get("digital_urls", []) or []:
         low = (u or "").lower()
         if "resolver.staatsbibliothek-berlin.de" in low:
             try:
-                req = urllib.request.Request(u, method="HEAD", headers={"User-Agent": USER_AGENT})
-                with urllib.request.urlopen(req, timeout=15) as resp:
-                    final_u = resp.geturl()
+                resp = sess.head(u, timeout=15, allow_redirects=True)
+                final_u = resp.url
                 resolved = derive_iiif_manifest_url(row["siglum"], final_u)
                 if resolved:
                     return resolved
             except Exception:
                 try:
-                    req = urllib.request.Request(u, headers={"User-Agent": USER_AGENT})
-                    with urllib.request.urlopen(req, timeout=15) as resp:
-                        final_u = resp.geturl()
+                    resp = sess.get(u, timeout=15, allow_redirects=True)
+                    final_u = resp.url
                     resolved = derive_iiif_manifest_url(row["siglum"], final_u)
                     if resolved:
                         return resolved
@@ -1467,25 +1540,33 @@ def _download_one_rism_work(
     start_idx = 1 if len(canvas_urls) >= 4 else 0
     selected = list(enumerate(canvas_urls))[start_idx : start_idx + max_canvases]
     work_dir.mkdir(parents=True, exist_ok=True)
-    # Save manifest JSON for audit provenance
-    (work_dir / "manifest.json").write_bytes(m_bytes)
+    # Save manifest JSON atomically for audit provenance
+    manifest_path = work_dir / "manifest.json"
+    tmp_manifest = manifest_path.with_suffix(".json.tmp")
+    tmp_manifest.write_bytes(m_bytes)
+    os.replace(tmp_manifest, manifest_path)
 
     saved_pages: List[str] = []
     for cidx, img_url in selected:
         out_jpg = work_dir / f"{rism_slug}_c{cidx:04d}.jpg"
         if out_jpg.is_file() and out_jpg.stat().st_size > 15_000:
-            saved_pages.append(str(out_jpg))
-            continue
+            try:
+                with out_jpg.open("rb") as fh:
+                    if fh.read(2) == b"\xff\xd8":
+                        saved_pages.append(str(out_jpg))
+                        continue
+            except OSError:
+                pass
         try:
             data = _http_get_bytes(img_url, timeout=25)
             if len(data) < 15_000:
                 continue
             # Verify JPEG magic bytes
-            if not (data[:2] == b"\xff\xd8" or data[:4] == b"\x89PNG"):
+            if data[:2] != b"\xff\xd8":
                 continue
             tmp_jpg = out_jpg.with_suffix(".jpg.tmp")
             tmp_jpg.write_bytes(data)
-            tmp_jpg.replace(out_jpg)
+            os.replace(tmp_jpg, out_jpg)
             saved_pages.append(str(out_jpg))
         except Exception:
             continue
@@ -1621,7 +1702,10 @@ def run_rism_download(
         "by_composer": Counter(j["composer_canon"] for j in jobs).most_common(25),
         "jobs_jsonl": str(jobs_path),
     }
-    (gold_dir / "summary.json").write_text(json.dumps(summary, indent=2, ensure_ascii=False), encoding="utf-8")
+    summary_path = gold_dir / "summary.json"
+    tmp_summary = summary_path.with_suffix(".json.tmp")
+    tmp_summary.write_text(json.dumps(summary, indent=2, ensure_ascii=False), encoding="utf-8")
+    os.replace(tmp_summary, summary_path)
     return summary
 
 

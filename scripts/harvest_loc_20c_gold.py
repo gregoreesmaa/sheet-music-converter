@@ -16,14 +16,17 @@ CPU-only, TMP/TEMP forced to D:\\tmp\\, ZERO C:\\ writes.
 from __future__ import annotations
 
 import os
+from pathlib import Path
 
-os.environ.setdefault("TEMP", r"D:\tmp\loc_20c_gold\tmp")
-os.environ.setdefault("TMP", r"D:\tmp\loc_20c_gold\tmp")
-os.environ.setdefault("TMPDIR", r"D:\tmp\loc_20c_gold\tmp")
-try:
-    os.makedirs(r"D:\tmp\loc_20c_gold\tmp", exist_ok=True)
-except OSError:
-    pass
+if os.name == "nt" and Path("D:/").exists():
+    _TMP_DIR = r"D:\tmp\loc_20c_gold\tmp"
+    os.environ["TEMP"] = _TMP_DIR
+    os.environ["TMP"] = _TMP_DIR
+    os.environ["TMPDIR"] = _TMP_DIR
+    try:
+        os.makedirs(_TMP_DIR, exist_ok=True)
+    except OSError:
+        pass
 
 import argparse
 import collections
@@ -64,9 +67,7 @@ ALLOWED_DIGITAL_SOURCES: Set[str] = {
     "openscore_sq",
     "nifc_chopin",
     "nifc_polish",
-    "music21_corpus",
     "bach_chorales_fb",
-    "dcml_bach_chorales",
     "zenodo_hauptstimme",
     "zenodo_haydn_op20",
     "github_mutopia",
@@ -658,29 +659,57 @@ class DigitalScoreCatalog:
                 tables = [t[0] for t in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()]
                 if "works" in tables:
                     cols = [c[1] for c in conn.execute("PRAGMA table_info(works)").fetchall()]
-                    for row in conn.execute("SELECT * FROM works"):
-                        r = dict(zip(cols, row))
-                        fp = str(r.get("path", "")).strip()
-                        if check_file_exists and (not fp or not Path(fp).is_file()):
-                            continue
-                        sn = extract_composer_surname(str(r.get("composer", "")), str(r.get("title", "")))
-                        if not sn:
-                            continue
-                        cat.add_work(
-                            DigitalWork(
-                                work_id=str(r.get("work_id", Path(fp).stem)),
-                                composer_surname=sn,
-                                composer_raw=str(r.get("composer", "")),
-                                title=str(r.get("title", "")),
-                                source=str(r.get("source", "sqlite")),
-                                license_str=str(r.get("license", "CC0-1.0")),
-                                fmt=Path(fp).suffix.lstrip(".").lower(),
-                                path=fp,
-                                catalog_keys=extract_catalog_keys(str(r.get("title", ""))),
-                                title_tokens=extract_distinctive_title_tokens(str(r.get("title", ""))),
-                                norm_title=re.sub(r"\s+", " ", re.sub(r"[^a-z0-9]+", " ", strip_accents(str(r.get("title", ""))).lower())).strip(),
+                    col_set = set(cols)
+                    if {"commercial_clean", "eval_excluded"}.issubset(col_set):
+                        for row in conn.execute(
+                            "SELECT * FROM works WHERE commercial_clean = 1 AND eval_excluded = 0"
+                        ):
+                            r = dict(zip(cols, row))
+                            src = str(r.get("source") or "").strip().lower()
+                            if src not in ALLOWED_DIGITAL_SOURCES:
+                                continue
+                            lic = str(r.get("license_spdx") or r.get("license") or "").strip()
+                            lic_low = lic.lower()
+                            if not lic or any(q in lic_low for q in QUARANTINE_SUBS):
+                                continue
+                            if any(bad in lic_low for bad in ("by-nc", "noc-nc", "by-sa", "by-nd", "cc-by-3.0")):
+                                continue
+                            if not any(a in lic_low for a in ALLOWED_LIC_SUBS):
+                                continue
+                            fp = str(r.get("path") or "").strip()
+                            if not fp or any(q in fp.lower() for q in QUARANTINE_SUBS):
+                                continue
+                            fmt = str(r.get("format") or Path(fp).suffix.lstrip(".")).strip().lower()
+                            if fmt not in ALLOWED_DIGITAL_FORMATS:
+                                continue
+                            if check_file_exists and not Path(fp).is_file():
+                                continue
+                            comp_raw = str(
+                                r.get("xml_composer")
+                                or r.get("raw_composer")
+                                or r.get("composer")
+                                or r.get("composer_canon")
+                                or ""
                             )
-                        )
+                            title = str(r.get("xml_title") or r.get("raw_title") or r.get("title") or "")
+                            sn = extract_composer_surname(comp_raw, title)
+                            if not sn:
+                                continue
+                            cat.add_work(
+                                DigitalWork(
+                                    work_id=str(r.get("work_id") or Path(fp).stem),
+                                    composer_surname=sn,
+                                    composer_raw=comp_raw,
+                                    title=title,
+                                    source=src,
+                                    license_str=lic,
+                                    fmt=fmt,
+                                    path=fp,
+                                    catalog_keys=extract_catalog_keys(f"{title} {Path(fp).stem}"),
+                                    title_tokens=extract_distinctive_title_tokens(f"{title} {Path(fp).stem}"),
+                                    norm_title=re.sub(r"\s+", " ", re.sub(r"[^a-z0-9]+", " ", strip_accents(title).lower())).strip(),
+                                )
+                            )
             finally:
                 conn.close()
         return cat

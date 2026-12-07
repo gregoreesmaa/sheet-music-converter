@@ -17,7 +17,11 @@ Enforces:
 from __future__ import annotations
 
 import argparse
+import glob
+import hashlib
 import json
+import math
+import os
 import random
 import re
 import shutil
@@ -33,12 +37,20 @@ if str(MVD_DIR) not in sys.path:
     sys.path.insert(0, str(MVD_DIR))
 
 import audit_hw_variance as awv  # noqa: E402
+import bekern_full as bf  # noqa: E402
 import build_iter27_manifest as b27  # noqa: E402
 import train_uni_v2 as tuv  # noqa: E402
 
 DEFAULT_BASE = Path(r"D:\tmp\uni_fullpage_iter27.jsonl")
 DEFAULT_OUT = Path(r"D:\tmp\uni_fullpage_iter28.jsonl")
-PHOTO_DEGRADE_BIN = REPO_ROOT / "data-gen" / "photo-degrade" / "target" / "release" / "photo-degrade.exe"
+PHOTO_DEGRADE_BIN = (
+    REPO_ROOT
+    / "data-gen"
+    / "photo-degrade"
+    / "target"
+    / "release"
+    / ("photo-degrade.exe" if os.name == "nt" else "photo-degrade")
+)
 
 # (tag, default_path, forced_domain, forced_layer_mask, is_synth_capped)
 DEFAULT_WAVES: List[Tuple[str, Path, Optional[str], Optional[int], bool]] = [
@@ -95,7 +107,7 @@ def _is_hwsplit_qa_quarantined(row: Dict[str, Any]) -> bool:
     return any(tok in blob for tok in HWSPLIT_QA_QUARANTINE_TOKENS)
 
 
-BUG_B_QUARANTINED_HWSIM_TOKENS = (
+BUG_B_QUARANTINED_HWSIM_COMMITS = (
     "461f8b5",
     "7f25422",
     "9ccd127",
@@ -103,24 +115,21 @@ BUG_B_QUARANTINED_HWSIM_TOKENS = (
     "ee34a46",
     "fbe2926",
     "73e90bb",
-    "/exp_d17",
-    "/exp_d18",
-    "/exp_d19",
-    "/exp_d20",
-    "/exp_d21",
-    "/exp_d22",
-    "/exp_d23",
-    "/exp_d24",
 )
+_BUG_B_EXP_D_RE = re.compile(r"exp[_-]d(1[7-9]|2[0-4])(?:\b|(?=[_a-z]))", re.I)
 
 
 def _is_hwsim_bug_b_quarantined(row: Dict[str, Any]) -> bool:
     dom = str(row.get("domain") or "").lower()
     if dom not in ("hw_sim", "synth_hw"):
         return False
-    gen = str(row.get("generator") or row.get("generator_version") or "").lower()
-    img = str(row.get("image") or "").lower().replace("\\", "/")
-    return any(tok in gen or tok in img for tok in BUG_B_QUARANTINED_HWSIM_TOKENS)
+    blob = " ".join(
+        str(row.get(k) or "")
+        for k in ("generator", "generator_version", "image", "wave", "source", "source_id")
+    ).lower().replace("\\", "/")
+    if any(tok in blob for tok in BUG_B_QUARANTINED_HWSIM_COMMITS):
+        return True
+    return _BUG_B_EXP_D_RE.search(blob) is not None
 
 
 # Legacy pre-a66d471 hw_sim poison categories (HWSim-Poison-Auditor):
@@ -140,15 +149,15 @@ LEGACY_HWSIM_CAT3A_TOKENS = frozenset({
     "art-scoop", "art-doit", "art-falloff", "art-caesura", "art-breath-mark",
     "ped-change", "gliss-start", "gliss-stop",
 })
-_TEXT_SPAN_OPEN_TOKENS = frozenset({
-    "<part_name>", "<sys_lyr>", "<dir>", "<harm>", "<text>",
-    "<rehearsal>", "<tempo_text>", "<footnote>", "<credit>",
+_TEXT_SPAN_OPEN_TOKENS = frozenset(bf.TEXT_SPAN_OPEN_TOKENS) | frozenset({
+    "<text>", "<rehearsal>", "<tempo_text>", "<footnote>", "<credit>",
 })
 _DUR_BEATS = {
     "maxima": 32.0, "longa": 16.0, "breve": 8.0, "whole": 4.0, "half": 2.0,
     "quarter": 1.0, "eighth": 0.5, "16th": 0.25, "32nd": 0.125, "64th": 0.0625, "128th": 0.03125,
 }
 _TIME_SIG_RE = re.compile(r"^time-(\d+)-(\d+)$")
+_TUP_OPEN_PARAM_RE = re.compile(r"^tup-open-(\d+)[:\-](\d+)$")
 
 
 def _is_certified_post_a66d471_hwsim(row: Dict[str, Any]) -> bool:
@@ -209,7 +218,7 @@ def _legacy_hwsim_poison_reason(row: Dict[str, Any], beks: Sequence[str]) -> Opt
         voice_beats: Dict[str, float] = {}
         in_chord = False
         in_grace = False
-        tuplet_scale = 1.0
+        tuplet_stack: List[float] = []
         n = len(toks)
         for i, t in enumerate(toks):
             if t == "<part>":
@@ -221,7 +230,7 @@ def _legacy_hwsim_poison_reason(row: Dict[str, Any], beks: Sequence[str]) -> Opt
                 cur_voice = "voice-1"
                 in_chord = False
                 in_grace = False
-                tuplet_scale = 1.0
+                tuplet_stack.clear()
             elif t == "<staff>" or t == "<staff-def>":
                 if any(vb > 1.75 * cur_expected + 1e-6 for vb in voice_beats.values()):
                     return "cat4_overstuffed_bar"
@@ -232,7 +241,7 @@ def _legacy_hwsim_poison_reason(row: Dict[str, Any], beks: Sequence[str]) -> Opt
                 cur_voice = "voice-1"
                 in_chord = False
                 in_grace = False
-                tuplet_scale = 1.0
+                tuplet_stack.clear()
             elif t.startswith("voice-"):
                 cur_voice = t
                 in_chord = False
@@ -247,29 +256,64 @@ def _legacy_hwsim_poison_reason(row: Dict[str, Any], beks: Sequence[str]) -> Opt
                     if den > 0:
                         cur_expected = 4.0 * num / den
                         staff_expected[staff_idx] = cur_expected
-            elif t == "bar" or t.startswith("bar-"):
+            elif t == "bar" or t == "barline" or (t.startswith("bar-") and t != "bar-rest"):
                 if any(vb > 1.75 * cur_expected + 1e-6 for vb in voice_beats.values()):
                     return "cat4_overstuffed_bar"
                 voice_beats.clear()
                 staff_idx = 0
                 cur_expected = staff_expected.get(0, cur_expected)
+                cur_voice = "voice-1"
                 in_chord = False
                 in_grace = False
-                tuplet_scale = 1.0
+                tuplet_stack.clear()
             elif t == "<chord>":
                 in_chord = True
             elif t.startswith("grace") or t == "<grace>":
                 in_grace = True
+            elif t == "tup-close":
+                if tuplet_stack:
+                    tuplet_stack.pop()
+            elif t.startswith("tup-open"):
+                m_tup = _TUP_OPEN_PARAM_RE.match(t)
+                if m_tup:
+                    a_val, n_val = int(m_tup.group(1)), int(m_tup.group(2))
+                    tuplet_stack.append((n_val / a_val) if a_val > 0 else (2.0 / 3.0))
+                elif t == "tup-open":
+                    a_digits: List[str] = []
+                    n_digits: List[str] = []
+                    k = i + 1
+                    while k < n and toks[k].isdigit():
+                        a_digits.append(toks[k])
+                        k += 1
+                    if k < n and toks[k] == ":":
+                        k += 1
+                        while k < n and toks[k].isdigit():
+                            n_digits.append(toks[k])
+                            k += 1
+                        if a_digits and n_digits:
+                            a_val = int("".join(a_digits))
+                            n_val = int("".join(n_digits))
+                            tuplet_stack.append((n_val / a_val) if a_val > 0 else (2.0 / 3.0))
+                        else:
+                            tuplet_stack.append(2.0 / 3.0)
+                    elif len(a_digits) >= 2:
+                        a_val, n_val = int(a_digits[0]), int(a_digits[1])
+                        tuplet_stack.append((n_val / a_val) if a_val > 0 else (2.0 / 3.0))
+                    else:
+                        tuplet_stack.append(2.0 / 3.0)
+                else:
+                    tuplet_stack.append(2.0 / 3.0)
             elif t.startswith("tuplet-"):
                 parts = t.split("-")
                 if "stop" in t or "end" in t:
-                    tuplet_scale = 1.0
+                    if tuplet_stack:
+                        tuplet_stack.pop()
                 elif len(parts) >= 4 and parts[2].isdigit() and parts[3].isdigit() and int(parts[2]) > 0:
-                    tuplet_scale = int(parts[3]) / int(parts[2])
+                    tuplet_stack.append(int(parts[3]) / int(parts[2]))
                 elif len(parts) >= 3 and parts[1].isdigit() and parts[2].isdigit() and int(parts[1]) > 0:
-                    tuplet_scale = int(parts[2]) / int(parts[1])
+                    tuplet_stack.append(int(parts[2]) / int(parts[1]))
                 else:
-                    tuplet_scale = 2.0 / 3.0
+                    tuplet_stack.append(2.0 / 3.0)
             elif t in _DUR_BEATS:
                 if in_grace:
                     in_grace = False
@@ -289,13 +333,20 @@ def _legacy_hwsim_poison_reason(row: Dict[str, Any], beks: Sequence[str]) -> Opt
                             dots += 1
                         elif nt == "dot2":
                             dots += 2
-                        elif nt in _DUR_BEATS or nt == "bar" or nt.startswith(("bar-", "voice-", "<")):
+                        elif (
+                            nt in _DUR_BEATS
+                            or nt == "bar"
+                            or nt == "barline"
+                            or (nt.startswith("bar-") and nt != "bar-rest")
+                            or nt.startswith(("voice-", "<"))
+                        ):
                             break
                         j += 1
                     if dots == 1:
                         b *= 1.5
                     elif dots == 2:
                         b *= 1.75
+                    tuplet_scale = math.prod(tuplet_stack) if tuplet_stack else 1.0
                     voice_beats[cur_voice] = voice_beats.get(cur_voice, 0.0) + b * tuplet_scale
         if any(vb > 1.75 * cur_expected + 1e-6 for vb in voice_beats.values()):
             return "cat4_overstuffed_bar"
@@ -349,8 +400,27 @@ def _has_quarantine_leak(row: Dict[str, Any]) -> Optional[str]:
     return None
 
 
+_V5_FINE_20C_ERAS = frozenset({"early_20c_1900_1959", "contemporary_1960_2026"})
+
+
 def _norm_era(val: Any) -> str:
-    return b27._normalize_era(val)
+    s = str(val or "").strip().lower()
+    if s in _V5_FINE_20C_ERAS or s == "modern_20c_21c":
+        return "20c_21c"
+    return b27._normalize_era(s)
+
+
+def _extract_bekerns(row: Dict[str, Any]) -> List[str]:
+    """Extract bekern path list across all 4 legacy/canonical keys (plus string values)."""
+    for k in ("bekerns", "bekern_canon", "bekern_paths", "bekern_files"):
+        v = row.get(k)
+        if isinstance(v, list):
+            out = [str(x).strip() for x in v if str(x).strip()]
+            if out:
+                return out
+        elif isinstance(v, str) and v.strip():
+            return [v.strip()]
+    return []
 
 
 _EXP_D_RE = re.compile(r"exp[_-]d(\d+)", re.I)
@@ -378,6 +448,9 @@ def _hw_sim_wave_age_rank(row: Dict[str, Any]) -> Tuple[int, str]:
     return (999, "unknown_new")
 
 
+_SYNTH_HW_DOMAINS = ("hw_sim", "synth_hw")
+
+
 def _rotate_oldest_hw_sim(
     kept: List[Dict[str, Any]],
     *,
@@ -386,13 +459,20 @@ def _rotate_oldest_hw_sim(
     replacement_20c_count: int,
     replacement_photo_count: int,
     seed: int,
+    max_base_index: Optional[int] = None,
 ) -> Tuple[List[Dict[str, Any]], int, Dict[str, int]]:
-    """Evict up to `rotate_pct` of oldest base hw_sim rows (matched to replacement volume)
+    """Evict up to `rotate_pct` of oldest base legacy hw_sim rows (matched to replacement volume)
     while preserving VARIANCE.md v5 synth_hw 20c_21c in [50%, 65%] and ~65/35 photo parity.
+    Only considers indices < max_base_index (never evicts --extra-wave or certified post-a66d471 rows).
     """
     if rotate_pct <= 0.0 or n_replacement_available <= 0:
         return kept, 0, {}
-    base_shw_idxs = [i for i, r in enumerate(kept) if r.get("domain") == "hw_sim"]
+    limit = len(kept) if max_base_index is None else min(len(kept), max_base_index)
+    base_shw_idxs = [
+        i
+        for i in range(limit)
+        if kept[i].get("domain") in _SYNTH_HW_DOMAINS and not _is_certified_post_a66d471_hwsim(kept[i])
+    ]
     if not base_shw_idxs:
         return kept, 0, {}
 
@@ -405,19 +485,54 @@ def _rotate_oldest_hw_sim(
     tie = {i: rng.random() for i in base_shw_idxs}
     ranked = sorted(base_shw_idxs, key=lambda i: (_hw_sim_wave_age_rank(kept[i])[0], tie[i]))
 
-    # Target eviction era/capture counts to keep post-rotation 20c_21c <= 64.5% & photo ~65%
-    # Evict matching proportions of 20c_21c as replacement brings in, oldest-first within each bucket.
+    # Target eviction across (is_20c, is_photo) buckets to preserve both 20c_21c era balance and photo parity.
     rep_20c_frac = replacement_20c_count / max(1, n_replacement_available)
+    rep_photo_frac = replacement_photo_count / max(1, n_replacement_available)
     target_evict_20c = int(round(max_evict * rep_20c_frac))
     target_evict_non20c = max_evict - target_evict_20c
 
-    oldest_20c = [i for i in ranked if _norm_era(kept[i].get("era")) == "20c_21c"]
-    oldest_non20c = [i for i in ranked if _norm_era(kept[i].get("era")) != "20c_21c"]
+    target_20c_photo = int(round(target_evict_20c * rep_photo_frac))
+    target_20c_clean = target_evict_20c - target_20c_photo
+    target_non20c_photo = int(round(target_evict_non20c * rep_photo_frac))
+    target_non20c_clean = target_evict_non20c - target_non20c_photo
+
+    buckets: Dict[Tuple[bool, bool], List[int]] = {
+        (True, True): [],
+        (True, False): [],
+        (False, True): [],
+        (False, False): [],
+    }
+    for i in ranked:
+        is_20c = _norm_era(kept[i].get("era") or kept[i].get("era_bucket")) == "20c_21c"
+        is_photo = str(kept[i].get("capture", "")).lower() == "photo"
+        buckets[(is_20c, is_photo)].append(i)
 
     evict_set: set[int] = set()
-    evict_set.update(oldest_20c[:target_evict_20c])
-    evict_set.update(oldest_non20c[:target_evict_non20c])
-    # Fill any remainder strictly oldest-first if one bucket was smaller than target
+    evict_set.update(buckets[(True, True)][:target_20c_photo])
+    evict_set.update(buckets[(True, False)][:target_20c_clean])
+    # Same-era fallback if one capture bucket in 20c_21c was short
+    evicted_20c = sum(1 for i in evict_set if _norm_era(kept[i].get("era") or kept[i].get("era_bucket")) == "20c_21c")
+    if evicted_20c < target_evict_20c:
+        for i in ranked:
+            if i not in evict_set and _norm_era(kept[i].get("era") or kept[i].get("era_bucket")) == "20c_21c":
+                evict_set.add(i)
+                evicted_20c += 1
+                if evicted_20c >= target_evict_20c:
+                    break
+
+    evict_set.update(buckets[(False, True)][:target_non20c_photo])
+    evict_set.update(buckets[(False, False)][:target_non20c_clean])
+    # Same-era fallback if one capture bucket in non-20c was short
+    evicted_non20c = len(evict_set) - evicted_20c
+    if evicted_non20c < target_evict_non20c:
+        for i in ranked:
+            if i not in evict_set and _norm_era(kept[i].get("era") or kept[i].get("era_bucket")) != "20c_21c":
+                evict_set.add(i)
+                evicted_non20c += 1
+                if evicted_non20c >= target_evict_non20c:
+                    break
+
+    # Fill any remainder strictly oldest-first if one era bucket was smaller than target
     if len(evict_set) < max_evict:
         for i in ranked:
             if i not in evict_set:
@@ -440,10 +555,13 @@ def _apply_photo_parity_to_clean_rows(
     target_photo_frac: float = 0.65,
     seed: int = 2828,
 ) -> int:
-    """Run photo-degrade.exe --cpu --profile-mix variance_v4 --variance-v3 on 65% of clean-only GOLD rows."""
+    """Run photo-degrade --cpu --profile-mix variance_v4 --variance-v3 on 65% of clean-only GOLD rows."""
     if not rows or not PHOTO_DEGRADE_BIN.is_file():
         return 0
-    clean_idxs = [i for i, r in enumerate(rows) if str(r.get("capture", "clean")).lower() == "clean"]
+    clean_idxs = [
+        i for i, r in enumerate(rows)
+        if (str(r.get("capture") or "").strip().lower() or "clean") == "clean"
+    ]
     if len(clean_idxs) != len(rows) or len(clean_idxs) < 3:
         return 0  # Already mixed or too tiny
     rng = random.Random(seed)
@@ -455,57 +573,72 @@ def _apply_photo_parity_to_clean_rows(
     stage_out = out_photo_dir / "_stage_out"
     shutil.rmtree(stage_in, ignore_errors=True)
     shutil.rmtree(stage_out, ignore_errors=True)
+    out_photo_dir.mkdir(parents=True, exist_ok=True)
     stage_in.mkdir(parents=True, exist_ok=True)
     stage_out.mkdir(parents=True, exist_ok=True)
-    out_photo_dir.mkdir(parents=True, exist_ok=True)
 
-    for i in sorted(photo_set):
-        src = Path(rows[i]["image"])
-        if src.is_file():
-            shutil.copy2(src, stage_in / f"r{i:06d}_{src.name}")
+    try:
+        for i in sorted(photo_set):
+            src = Path(rows[i]["image"])
+            if src.is_file():
+                shutil.copy2(src, stage_in / f"r{i:06d}_{src.name}")
 
-    proc = subprocess.run(
-        [
-            str(PHOTO_DEGRADE_BIN),
-            "--cpu",
-            "--input", str(stage_in),
-            "--out-dir", str(stage_out),
-            "--format", "jpeg",
-            "--profile-mix", "variance_v4",
-            "--variance-v3",
-            "--suffix", "_photo",
-            "--seed", str(seed),
-        ],
-        capture_output=True,
-        text=True,
-    )
-    if proc.returncode != 0:
+        proc = subprocess.run(
+            [
+                str(PHOTO_DEGRADE_BIN),
+                "--cpu",
+                "--input", str(stage_in),
+                "--out-dir", str(stage_out),
+                "--format", "jpeg",
+                "--profile-mix", "variance_v4",
+                "--variance-v3",
+                "--suffix", "_photo",
+                "--seed", str(seed),
+            ],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=max(300, len(photo_set) * 15),
+        )
+        if proc.returncode != 0:
+            raise RuntimeError(f"photo-degrade failed ({proc.returncode}): {proc.stderr[:300]}")
+
+        from PIL import Image
+        degraded = 0
+        for i in sorted(photo_set):
+            orig_img = str(rows[i]["image"])
+            stem = f"r{i:06d}_{Path(orig_img).stem}"
+            esc_stem = glob.escape(stem)
+            cands = list(stage_out.glob(f"{esc_stem}*.jpg")) + list(stage_out.glob(f"{esc_stem}*.jpeg"))
+            if not cands:
+                continue
+            dst = out_photo_dir / f"{stem}_photo.jpg"
+            cands[0].replace(dst)
+            with Image.open(dst) as im:
+                w, h = im.size
+            orig_sha = str(
+                rows[i].get("source_sha256") or rows[i].get("sha256") or rows[i].get("image_sha256") or ""
+            ).strip().lower()
+            if not orig_sha and Path(orig_img).is_file():
+                orig_sha = hashlib.sha256(Path(orig_img).read_bytes()).hexdigest()
+            if orig_sha:
+                rows[i]["source_sha256"] = orig_sha
+            new_sha = hashlib.sha256(dst.read_bytes()).hexdigest()
+            rows[i]["_orig_image"] = orig_img
+            rows[i]["image"] = str(dst)
+            rows[i]["sha256"] = new_sha
+            rows[i]["image_sha256"] = new_sha
+            rows[i]["capture"] = "photo"
+            rows[i]["capture_mode"] = "photo_variance_v4"
+            rows[i]["width"] = w
+            rows[i]["height"] = h
+            rows[i]["orientation"] = "landscape" if w > h else "portrait"
+            degraded += 1
+        return degraded
+    finally:
         shutil.rmtree(stage_in, ignore_errors=True)
         shutil.rmtree(stage_out, ignore_errors=True)
-        raise RuntimeError(f"photo-degrade failed ({proc.returncode}): {proc.stderr[:300]}")
-
-    from PIL import Image
-    degraded = 0
-    for i in sorted(photo_set):
-        stem = f"r{i:06d}_{Path(rows[i]['image']).stem}"
-        cands = list(stage_out.glob(f"{stem}*.jpg")) + list(stage_out.glob(f"{stem}*.jpeg"))
-        if not cands:
-            continue
-        dst = out_photo_dir / f"{stem}_photo.jpg"
-        shutil.move(str(cands[0]), str(dst))
-        with Image.open(dst) as im:
-            w, h = im.size
-        rows[i]["image"] = str(dst)
-        rows[i]["capture"] = "photo"
-        rows[i]["capture_mode"] = "photo_variance_v4"
-        rows[i]["width"] = w
-        rows[i]["height"] = h
-        rows[i]["orientation"] = "landscape" if w > h else "portrait"
-        degraded += 1
-
-    shutil.rmtree(stage_in, ignore_errors=True)
-    shutil.rmtree(stage_out, ignore_errors=True)
-    return degraded
 
 
 def build_iter28_manifest(
@@ -532,6 +665,8 @@ def build_iter28_manifest(
     seen_images: set[str] = set()
     seen_source_ids: set[str] = set()
     seen_sha256: set[str] = set()
+    base_row_ids: set[int] = set()
+    gt_validated_ids: set[int] = set()
     kept: List[Dict[str, Any]] = []
 
     stats: Dict[str, Any] = {
@@ -571,6 +706,7 @@ def build_iter28_manifest(
         added = 0
         for r in raw_rows:
             rec = dict(r)
+            orig_img_str = str(rec.pop("_orig_image", "") or "").strip()
             if forced_domain is not None:
                 rec["domain"] = forced_domain
             if drop_real_hw_pseudo and str(rec.get("domain") or "") == "real_hw_pseudo":
@@ -578,13 +714,21 @@ def build_iter28_manifest(
                 continue
             if forced_lm is not None:
                 rec["layer_mask"] = int(forced_lm)
-            if not str(rec.get("bekern_version") or "").strip():
-                rec["bekern_version"] = "full"
-            rec["era"] = _norm_era(rec.get("era") or rec.get("era_bucket"))
-            if _is_hwsim_bug_b_quarantined(rec):
+
+            # Map VARIANCE.md v5 canonical fine eras to coarse "20c_21c" without clobbering to "unknown"
+            raw_era = rec.get("era") or rec.get("era_bucket")
+            raw_era_s = str(raw_era or "").strip().lower()
+            if raw_era_s in _V5_FINE_20C_ERAS:
+                rec["era"] = raw_era_s
+                rec["era_bucket"] = "20c_21c"
+            else:
+                rec["era"] = _norm_era(raw_era)
+
+            check_rec = {**rec, "image": orig_img_str} if orig_img_str else None
+            if _is_hwsim_bug_b_quarantined(rec) or (check_rec is not None and _is_hwsim_bug_b_quarantined(check_rec)):
                 stats["hw_sim_bug_b_quarantined"] += 1
                 continue
-            if _is_hwsplit_qa_quarantined(rec):
+            if _is_hwsplit_qa_quarantined(rec) or (check_rec is not None and _is_hwsplit_qa_quarantined(check_rec)):
                 stats["hwsplit_qa_quarantined"] += 1
                 continue
 
@@ -595,11 +739,16 @@ def build_iter28_manifest(
             if not str(rec.get("capture") or "").strip():
                 rec["capture"] = "photo" if Path(img_str).name.lower().endswith("_photo.jpg") else "clean"
             img_key = b27._norm_path(img_str)
-            if img_key in seen_images:
+            orig_img_key = b27._norm_path(orig_img_str) if orig_img_str else ""
+            if img_key in seen_images or (orig_img_key and orig_img_key in seen_images):
                 stats["dedup_image"] += 1
                 continue
 
-            beks = b27._extract_bekern_list(rec)
+            beks = _extract_bekerns(rec)
+            rec["bekerns"] = beks
+            rec.pop("bekern_canon", None)
+            rec.pop("bekern_paths", None)
+            rec.pop("bekern_files", None)
             dom = str(rec.get("domain") or "unknown")
             src_id = str(rec.get("source_id") or "").strip()
             # Only dedup by source_id on real-HW archival scans (per-page scan IDs).
@@ -609,10 +758,16 @@ def build_iter28_manifest(
                 stats["dedup_source_id"] += 1
                 continue
 
-            sha = str(rec.get("sha256") or "").strip().lower()
-            if sha and sha in seen_sha256:
+            sha = str(rec.get("sha256") or rec.get("image_sha256") or "").strip().lower()
+            src_sha = str(rec.get("source_sha256") or "").strip().lower()
+            if (sha and sha in seen_sha256) or (src_sha and src_sha in seen_sha256):
                 stats["dedup_sha256"] += 1
                 continue
+            if sha:
+                rec["sha256"] = sha
+                rec["image_sha256"] = sha
+            if src_sha:
+                rec["source_sha256"] = src_sha
 
             if dom != "neg_control" and not beks:
                 stats["empty_bekern_blocked"] += 1
@@ -623,21 +778,37 @@ def build_iter28_manifest(
                     stats["missing_file"] += 1
                     continue
 
-            # Quarantine & license compliance
+            # Quarantine & license compliance (inspect both current & pre-degrade paths)
             q_hit = _has_quarantine_leak(rec)
+            if q_hit is None and check_rec is not None:
+                q_hit = _has_quarantine_leak(check_rec)
             if q_hit is not None:
                 stats["quarantine_blocked"] += 1
                 continue
             lic_ok, _lic_reason = awv.check_license_compliance(rec)
+            if lic_ok and check_rec is not None:
+                lic_ok, _lic_reason = awv.check_license_compliance(check_rec)
             if not lic_ok:
                 stats["license_blocked"] += 1
                 continue
 
-            # EvalBlocklist & Vault-60
-            if b27._check_eval_blocklist(rec) is not None or awv.check_eval_blocklist(rec) is not None:
+            # EvalBlocklist & Vault-60 (inspect both current & pre-degrade paths)
+            if (
+                b27._check_eval_blocklist(rec) is not None
+                or awv.check_eval_blocklist(rec) is not None
+                or (
+                    check_rec is not None
+                    and (
+                        b27._check_eval_blocklist(check_rec) is not None
+                        or awv.check_eval_blocklist(check_rec) is not None
+                    )
+                )
+            ):
                 stats["eval_blocklist_blocked"] += 1
                 continue
-            if awv.check_vault60_blocklist(rec, vault_bl) is not None:
+            if awv.check_vault60_blocklist(rec, vault_bl) is not None or (
+                check_rec is not None and awv.check_vault60_blocklist(check_rec, vault_bl) is not None
+            ):
                 stats["vault60_blocked"] += 1
                 continue
 
@@ -655,19 +826,33 @@ def build_iter28_manifest(
                     by_cat[poison_cat] = by_cat.get(poison_cat, 0) + 1
                     continue
 
-            # Per-row strict bekern-full GT validation on new waves (drop offending rows cleanly)
+            # Strict bekern_version & bekern-full GT validation (reject non-full versions, stamp "full" only on verified rows)
+            raw_bv = str(rec.get("bekern_version") or "").strip().lower()
+            if dom != "neg_control" and raw_bv and raw_bv not in ("full", "bekern-full"):
+                stats["gt_validation_dropped"] += 1
+                continue
             if not is_base and validate_gt and dom != "neg_control":
                 try:
-                    tuv.validate_bekern_full_gt_rows([(img_str, beks, dom)])
+                    tuv.validate_bekern_full_gt_rows([(img_str, beks, dom, raw_bv)])
                 except Exception:
                     stats["gt_validation_dropped"] += 1
                     continue
+                rec["bekern_version"] = "full"
+                gt_validated_ids.add(id(rec))
+            elif raw_bv in ("full", "bekern-full") or (is_base and not raw_bv):
+                rec["bekern_version"] = "full"
 
             seen_images.add(img_key)
+            if orig_img_key:
+                seen_images.add(orig_img_key)
             if src_id and dom in ("real_hw_gold", "real_hw_pseudo"):
                 seen_source_ids.add(src_id)
             if sha:
                 seen_sha256.add(sha)
+            if src_sha:
+                seen_sha256.add(src_sha)
+            if is_base:
+                base_row_ids.add(id(rec))
             kept.append(rec)
             added += 1
 
@@ -680,6 +865,7 @@ def build_iter28_manifest(
             raise FileNotFoundError(f"Base manifest not found: {base_manifest}")
         base_rows = b27._load_jsonl(Path(base_manifest))
         _ingest_wave("base_iter27", base_rows, None, None, is_base=True)
+    n_base_ingested = len(kept)
 
     # 2. Additional waves (non-synth first, then synth_hw capped to VARIANCE.md <= 64.5% 20c_21c)
     synth_waves: List[Tuple[str, Path, Optional[str], Optional[int]]] = []
@@ -695,10 +881,12 @@ def build_iter28_manifest(
             continue
         raw = b27._load_jsonl(p)
         if photo_degrade_clean_gold_dir is not None and fdom == "real_hw_gold":
+            tag_hash = int.from_bytes(hashlib.sha256(tag.encode("utf-8")).digest()[:8], "big")
+            wave_seed = (seed ^ tag_hash) & 0x7FFFFFFF
             n_deg = _apply_photo_parity_to_clean_rows(
                 raw,
                 out_photo_dir=photo_degrade_clean_gold_dir / tag,
-                seed=seed + len(tag),
+                seed=wave_seed,
             )
             stats["clean_gold_photo_degraded"] += n_deg
         _ingest_wave(tag, raw, fdom, flm, is_base=False)
@@ -726,13 +914,14 @@ def build_iter28_manifest(
                 replacement_20c_count=tot_rep_20c,
                 replacement_photo_count=tot_rep_photo,
                 seed=seed,
+                max_base_index=n_base_ingested,
             )
             stats["hw_sim_oldest_rotated_out"] = n_rot
             stats["hw_sim_rotated_out_by_wave"] = by_wave
 
         rng = random.Random(seed)
-        cur_shw_20c = sum(1 for r in kept if r.get("domain") == "hw_sim" and _norm_era(r.get("era")) == "20c_21c")
-        cur_shw_non20c = sum(1 for r in kept if r.get("domain") == "hw_sim" and _norm_era(r.get("era")) != "20c_21c")
+        cur_shw_20c = sum(1 for r in kept if r.get("domain") in _SYNTH_HW_DOMAINS and _norm_era(r.get("era")) == "20c_21c")
+        cur_shw_non20c = sum(1 for r in kept if r.get("domain") in _SYNTH_HW_DOMAINS and _norm_era(r.get("era")) != "20c_21c")
         for tag, fdom, flm, raw in loaded_synth:
             non20c_raw = [r for r in raw if _norm_era(r.get("era") or r.get("era_bucket")) != "20c_21c"]
             c20_raw = [r for r in raw if _norm_era(r.get("era") or r.get("era_bucket")) == "20c_21c"]
@@ -747,8 +936,8 @@ def build_iter28_manifest(
                 c20_raw = c20_raw[:room_20c]
             sel = non20c_raw + c20_raw
             _ingest_wave(tag, sel, fdom, flm, is_base=False)
-            cur_shw_20c = sum(1 for r in kept if r.get("domain") == "hw_sim" and _norm_era(r.get("era")) == "20c_21c")
-            cur_shw_non20c = sum(1 for r in kept if r.get("domain") == "hw_sim" and _norm_era(r.get("era")) != "20c_21c")
+            cur_shw_20c = sum(1 for r in kept if r.get("domain") in _SYNTH_HW_DOMAINS and _norm_era(r.get("era")) == "20c_21c")
+            cur_shw_non20c = sum(1 for r in kept if r.get("domain") in _SYNTH_HW_DOMAINS and _norm_era(r.get("era")) != "20c_21c")
 
     # 3b. Enforce real_hw 20c_21c >= 35.5% floor (keep 100% of real_hw_gold & 100% of 20c_21c;
     #     trim only excess 19c real_hw_pseudo rows if needed so VARIANCE.md v5 real_hw_era_gates_pass=True)
@@ -768,14 +957,17 @@ def build_iter28_manifest(
             kept = [r for i, r in enumerate(kept) if i not in drop_set]
             stats["real_hw_19c_pseudo_trimmed"] = len(drop_set)
 
-    # 4. Validate new rows with train_uni_v2.validate_bekern_full_gt_rows
+    # 4. Validate any remaining unvalidated non-base rows (skip rows already validated in _ingest_wave or base_iter27)
     if validate_gt and kept:
-        # Validate non-base rows (base_iter27 already validated at build time; validate all if no base)
-        n_base = max(0, stats["sources"].get("base_iter27", {}).get("added", 0) - stats["hw_sim_oldest_rotated_out"])
-        to_check = kept[n_base:] if n_base > 0 else kept
+        to_check = [r for r in kept if id(r) not in gt_validated_ids and id(r) not in base_row_ids]
         if to_check:
             gt_tuples = [
-                (str(r["image"]), b27._extract_bekern_list(r), str(r.get("domain", "unknown")))
+                (
+                    str(r["image"]),
+                    _extract_bekerns(r),
+                    str(r.get("domain", "unknown")),
+                    str(r.get("bekern_version") or "").strip(),
+                )
                 for r in to_check
             ]
             try:
@@ -784,14 +976,20 @@ def build_iter28_manifest(
                 stats["gt_validation_offending"] = 1
                 raise RuntimeError(f"validate_bekern_full_gt_rows failed on new iter28 rows: {e}") from e
 
-    # 5. Compute VARIANCE.md v5 summary & gates
-    v5 = b27._summarize_variance_v5(kept)
+    # 5. Compute VARIANCE.md v5 summary & gates (map fine v5 eras to coarse 20c_21c for b27 summary)
+    v5_rows = [
+        {**r, "era": _norm_era(r.get("era") or r.get("era_bucket"))}
+        if str(r.get("era") or "").strip().lower() in _V5_FINE_20C_ERAS
+        else r
+        for r in kept
+    ]
+    v5 = b27._summarize_variance_v5(v5_rows)
     rhw_rows = [r for r in kept if r.get("domain") in ("real_hw_gold", "real_hw_pseudo")]
     rhw_photo_pct = round(
         100.0 * sum(1 for r in rhw_rows if str(r.get("capture", "")).lower() == "photo") / max(1, len(rhw_rows)),
         2,
     )
-    shw_rows = [r for r in kept if r.get("domain") == "hw_sim"]
+    shw_rows = [r for r in kept if r.get("domain") in _SYNTH_HW_DOMAINS]
     shw_20c_pct = round(
         100.0 * sum(1 for r in shw_rows if _norm_era(r.get("era")) == "20c_21c") / max(1, len(shw_rows)),
         2,
@@ -892,6 +1090,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             proc = subprocess.run(
                 [sys.executable, str(MVD_DIR / "audit_hw_variance.py"), str(args.out), "--out", str(audit_out)],
                 check=False,
+                timeout=600,
             )
             return int(proc.returncode)
     return 0

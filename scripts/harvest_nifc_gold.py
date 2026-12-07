@@ -248,8 +248,8 @@ def scan_fullscore_candidates(
         elif mode == "anon_19c":
             if src_kind in ("print", "likely_print_pdt"):
                 continue
-            is_anon = (not com) or ("anon" in com.lower()) or ("unknown" in com.lower()) or (dy is None)
-            if not is_anon or not cenid.startswith("18xx"):
+            is_anon = (not com) or ("anon" in com.lower()) or ("unknown" in com.lower())
+            if not is_anon or (dy is not None and dy > 1950) or not cenid.startswith("18xx"):
                 continue
             era = "19c"
             era_fine = "19c"
@@ -970,6 +970,7 @@ def main():
     seen_source_ids = set()
     existing_rows = 0
     composer_pages = Counter()
+    stats = Counter()
     if args.exclude_jsonl and Path(args.exclude_jsonl).exists():
         with open(args.exclude_jsonl, encoding="utf-8") as f:
             for ln in f:
@@ -989,8 +990,15 @@ def main():
                     if r.get("source_id"):
                         seen_source_ids.add(r["source_id"])
                     composer_pages[r.get("composer", "")] += 1
+                    r_era = str(r.get("era") or "").strip()
+                    if r_era in ("<=18c", "18c"):
+                        stats["era_18c"] += 1
+                    elif r_era == "19c":
+                        stats["era_19c"] += 1
+                    elif r_era in ("20c_21c", "20c"):
+                        stats["era_20c"] += 1
                     existing_rows += 1
-        print(f"Resuming: {existing_rows} existing pages across {len(done_rels)} works.")
+        print(f"Resuming: {existing_rows} existing pages across {len(done_rels)} works (era_18c={stats['era_18c']}).")
 
     blocked = load_eval_blocklist()
     print(f"Loaded eval-leak blocklist: {len(blocked)} entries.")
@@ -1050,7 +1058,6 @@ def main():
         pdf_groups[u].append(c)
 
     qa_items: list[dict] = []
-    stats = Counter()
     harvested_pages = existing_rows
     works_attempted = 0
     pdfs_done = 0
@@ -1131,7 +1138,8 @@ def main():
                 works_attempted += 1
                 w_num = works_attempted
 
-            work_slug = re.sub(r"[^a-zA-Z0-9_-]+", "_", Path(c["rel"]).stem)[:64]
+            rel_hash = hashlib.sha1(str(c["rel"]).encode("utf-8")).hexdigest()[:8]
+            work_slug = f"{re.sub(r'[^a-zA-Z0-9_-]+', '_', Path(c['rel']).stem)[:55]}_{rel_hash}"
 
             krn_pages = parse_krn_diplomatic_layout(c["krn_path"])
             if not krn_pages:
@@ -1169,7 +1177,12 @@ def main():
 
             for k_idx, sp_idx in mapping:
                 with lock:
-                    if work_pages_added >= args.max_per_work or composer_pages[c["com"]] >= args.max_per_composer or harvested_pages >= args.target_pages:
+                    if (
+                        work_pages_added >= args.max_per_work
+                        or composer_pages[c["com"]] >= args.max_per_composer
+                        or harvested_pages >= args.target_pages
+                        or (c["era_short"] == "18c" and stats["era_18c"] >= args.max_le18c_pages)
+                    ):
                         break
                 sys_spans = krn_pages[k_idx]
                 sp_obj = single_pages[sp_idx]
@@ -1203,7 +1216,9 @@ def main():
                     s_txt_path = bek_dir / f"{s_stem}-bekern.txt"
                     if s_idx > 0 and txt_b.startswith("<schema:full> "):
                         txt_b = txt_b[len("<schema:full> "):]
-                        s_txt_path.write_text(txt_b, encoding="utf-8")
+                        tmp_txt = s_txt_path.with_name(f"{s_txt_path.name}.{os.getpid()}.tmp")
+                        tmp_txt.write_text(txt_b, encoding="utf-8")
+                        os.replace(tmp_txt, s_txt_path)
                     total_page_tokens += len(txt_b.split())
                     if any(tag in txt_b for tag in ("<sys_lyr>", "<harm>", "<tempo>", "<dir>", "<reh>", "<fb>")):
                         has_l3 = True
@@ -1224,7 +1239,14 @@ def main():
                     bgr_out = bgr
                 nh, nw = bgr_out.shape[:2]
                 img_out = img_dir / f"{page_id}.jpg"
-                cv2.imwrite(str(img_out), bgr_out, [int(cv2.IMWRITE_JPEG_QUALITY), 95])
+                ok_enc, jpg_buf = cv2.imencode(".jpg", bgr_out, [int(cv2.IMWRITE_JPEG_QUALITY), 95])
+                if not ok_enc:
+                    with lock:
+                        stats["page_fail_jpg_encode"] += 1
+                    continue
+                tmp_jpg = img_out.with_name(f"{img_out.name}.{os.getpid()}.tmp")
+                tmp_jpg.write_bytes(jpg_buf.tobytes())
+                os.replace(tmp_jpg, img_out)
 
                 orientation = "landscape" if nw > nh else "portrait"
                 row = {

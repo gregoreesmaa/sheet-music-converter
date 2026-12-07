@@ -18,13 +18,20 @@ ZERO C:\\ bytes written (all caches/temp forced to D:\\tmp\\).
 from __future__ import annotations
 
 import os
-os.environ.setdefault("TEMP", r"D:\tmp\rerender_full\tmp")
-os.environ.setdefault("TMP", r"D:\tmp\rerender_full\tmp")
-os.environ.setdefault("TMPDIR", r"D:\tmp\rerender_full\tmp")
-os.makedirs(r"D:\tmp\rerender_full\tmp", exist_ok=True)
+import tempfile
+from pathlib import Path
+
+if os.name == "nt" and Path("D:/").exists():
+    _WIN_TMP = r"D:\tmp\rerender_full\tmp"
+    os.makedirs(_WIN_TMP, exist_ok=True)
+    for _env_k in ("TEMP", "TMP", "TMPDIR"):
+        _cur_v = os.environ.get(_env_k, "")
+        if not _cur_v or _cur_v.upper().startswith("C:"):
+            os.environ[_env_k] = _WIN_TMP
 
 import argparse
 import copy
+import hashlib
 import json
 import math
 import re
@@ -32,10 +39,9 @@ import subprocess
 import sys
 import xml.etree.ElementTree as ET
 from collections import Counter
-from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
-from PIL import Image, ImageDraw, ImageFilter, ImageOps
+from PIL import Image, ImageDraw, ImageFilter, ImageOps, UnidentifiedImageError
 import numpy as np
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -262,6 +268,24 @@ def _select_best_monotonic_nonoverlapping(
     return chosen
 
 
+class _OffsetRangeCache:
+    """View into a work-level `range_cache` translating 1-based local slice keys by `offset`."""
+
+    __slots__ = ("_base", "_offset")
+
+    def __init__(self, base: Dict[Tuple[int, int], Any], offset: int) -> None:
+        self._base = base
+        self._offset = int(offset)
+
+    def get(self, key: Tuple[int, int], default: Any = None) -> Any:
+        a, b = key
+        return self._base.get((a + self._offset, b + self._offset), default)
+
+    def __setitem__(self, key: Tuple[int, int], value: Any) -> None:
+        a, b = key
+        self._base[(a + self._offset, b + self._offset)] = value
+
+
 def align_decoded_page_to_candidates(
     decoded_bekern: str,
     candidates: Sequence[Dict[str, Any]],
@@ -290,23 +314,27 @@ def align_decoded_page_to_candidates(
     if not sys_sigs or all(len(s.melody_pitches) < 3 for s in sys_sigs):
         return {"accepted": False, "reason": "empty_decoded_pitch_stream"}
 
-    scored: List[Tuple[float, Dict[str, Any], ag.AlignmentResult, int]] = []
+    scored: List[Tuple[float, Dict[str, Any], ag.AlignmentResult, Sequence[Any]]] = []
     for cand in candidates:
         measures = cand.get("measures")
         if measures is None:
             measures, _meta = ag.extract_mxl_measures(cand["xml_bytes"])
         if not measures:
             continue
-        aln = ag.align_systems_to_measures(sys_sigs, measures)
+        rcache = cand.get("range_cache")
+        if rcache is None and cand.get("measures") is not None:
+            rcache = cand.setdefault("range_cache", {})
+        aln = ag.align_systems_to_measures(sys_sigs, measures, range_cache=rcache)
         if aln is None:
             continue
-        scored.append((float(aln.mean_sys_score), cand, aln, len(measures)))
+        scored.append((float(aln.mean_sys_score), cand, aln, measures))
 
     if not scored:
         return {"accepted": False, "reason": "no_valid_dp_alignment"}
 
     scored.sort(key=lambda x: x[0], reverse=True)
-    best_score, best_cand, best_aln, total_measures = scored[0]
+    best_score, best_cand, best_aln, best_measures = scored[0]
+    total_measures = len(best_measures)
     runner_up_score = scored[1][0] if len(scored) >= 2 else 0.0
     cand_margin = best_score - runner_up_score if len(scored) >= 2 else 1.0
 
@@ -349,7 +377,7 @@ def align_decoded_page_to_candidates(
         skew_bad, skew_ratio = has_extreme_bar_skew(
             mranges,
             total_work_measures=total_measures,
-            measures=best_cand.get("measures"),
+            measures=best_measures,
             allow_short_last_system=high_conf_section_end,
         )
         if skew_bad:
@@ -389,6 +417,7 @@ def resolve_work_global_monotonic(
     anchor_min_sys_score: float = 0.65,
     anchor_min_dp_margin: float = 0.05,
     max_gap_bars: int = 40,
+    out_unaligned_reasons: Optional[Dict[str, str]] = None,
 ) -> Tuple[List[Dict[str, Any]], Counter[str]]:
     """Whole-work 2-pass global monotonic DP + strict cross-page non-overlap enforcement.
 
@@ -403,6 +432,7 @@ def resolve_work_global_monotonic(
     ordered = sorted(work_pages, key=lambda wp: _folio_sort_key(wp["job"]["stem"]))
     n = len(ordered)
     pass1_alns: List[Optional[Dict[str, Any]]] = [None] * n
+    pass1_rej_reason: List[Optional[str]] = [None] * n
     cand_maps: List[Dict[str, Dict[str, Any]]] = [
         {c["cand_id"]: c for c in wp["resolved_cands"]} for wp in ordered
     ]
@@ -420,7 +450,7 @@ def resolve_work_global_monotonic(
         if aln.get("accepted"):
             pass1_alns[i] = aln
         else:
-            rej[str(aln.get("reason", "rejected")).split("(")[0]] += 1
+            pass1_rej_reason[i] = str(aln.get("reason", "rejected")).split("(")[0]
 
     # Select high-confidence strictly non-overlapping monotonic anchors per winning_cand_id
     anchors_by_cand: Dict[str, List[int]] = {}
@@ -476,17 +506,26 @@ def resolve_work_global_monotonic(
                 if not sys_sigs or all(len(s.melody_pitches) < 3 for s in sys_sigs):
                     continue
                 sliced_measures = all_measures[gap_start - 1 : gap_end]
-                aln_sub = ag.align_systems_to_measures(sys_sigs, sliced_measures)
+                offset = gap_start - 1
+                sub_cache = _OffsetRangeCache(cand.setdefault("range_cache", {}), offset)
+                aln_sub = ag.align_systems_to_measures(sys_sigs, sliced_measures, range_cache=sub_cache)
                 if aln_sub is None:
                     continue
-                if float(aln_sub.min_sys_score) < min_sys_score or float(aln_sub.min_pitch_score) < min_pitch_score:
+                if (
+                    float(aln_sub.min_sys_score) < min_sys_score
+                    or float(aln_sub.min_pitch_score) < min_pitch_score
+                    or float(aln_sub.dp_margin) < min_dp_margin
+                ):
                     continue
                 # Remap 1-based local slice ranges back to global 1-based XML measure numbers
-                offset = gap_start - 1
                 global_ranges = [[int(a) + offset, int(b) + offset] for a, b in aln_sub.measure_ranges]
                 if global_ranges[0][0] < gap_start or global_ranges[-1][1] > gap_end:
                     continue
-                skew_bad, _ = has_extreme_bar_skew(global_ranges, total_work_measures=len(all_measures))
+                skew_bad, _ = has_extreme_bar_skew(
+                    global_ranges,
+                    total_work_measures=len(all_measures),
+                    measures=all_measures,
+                )
                 if skew_bad:
                     continue
                 pass1_alns[j] = {
@@ -520,10 +559,19 @@ def resolve_work_global_monotonic(
                 bonus = 0.05 if a.get("alignment_pass") == "pass1_anchor" else 0.0
                 cand_items.append((i, s_bar, e_bar, float(a["mean_sys_score"]) + bonus))
         chosen = set(_select_best_monotonic_nonoverlapping(cand_items))
-        for i, _, _, _ in cand_items:
-            if i not in chosen:
-                rej["cross_page_overlap_dropped"] += 1
         kept_global.update(chosen)
+
+    # Tally rejections cleanly after Pass 2 + cross-page non-overlap resolution
+    for i in range(n):
+        if i in kept_global:
+            continue
+        if pass1_alns[i] is not None:
+            reason = "cross_page_overlap_dropped"
+        else:
+            reason = pass1_rej_reason[i] or "rejected"
+        rej[reason] += 1
+        if out_unaligned_reasons is not None:
+            out_unaligned_reasons[ordered[i]["job"]["stem"]] = reason
 
     for i in sorted(kept_global):
         a = pass1_alns[i]
@@ -542,6 +590,7 @@ def generate_balanced_split_candidates(
     *,
     n_systems_hint: Optional[int] = None,
     total_work_measures: Optional[int] = None,
+    measures: Optional[Sequence[Any]] = None,
     max_candidates: int = 8,
 ) -> List[List[List[int]]]:
     """Generate up to `max_candidates` balanced (span, <sys>-split) measure_ranges inside [gap_start, gap_end]
@@ -568,7 +617,7 @@ def generate_balanced_split_candidates(
             return
         if any(b < a for a, b in ranges):
             return
-        skew_bad, _ = has_extreme_bar_skew(ranges, total_work_measures=total_work_measures)
+        skew_bad, _ = has_extreme_bar_skew(ranges, total_work_measures=total_work_measures, measures=measures)
         if skew_bad:
             return
         key = tuple((a, b) for a, b in ranges)
@@ -635,6 +684,9 @@ def _resolve_amp_dtype(dtype_str: str, device: Any) -> Optional[Any]:
     return torch.float16
 
 
+_AUTO_DTYPE = object()
+
+
 def score_candidate_token_seqs_tf(
     img_t: Any,
     token_seqs: Sequence[Sequence[int]],
@@ -643,7 +695,7 @@ def score_candidate_token_seqs_tf(
     *,
     pad_id: int = bf.PAD_ID,
     batch_chunk: int = 4,
-    amp_dtype: Optional[Any] = None,
+    amp_dtype: Any = _AUTO_DTYPE,
 ) -> List[float]:
     """Encode `img_t` ONCE (`model.encode_image`), then score candidate token sequences via
     batched teacher-forced `model.decode_tokens` log-likelihood (nats/tok, chunked for VRAM safety).
@@ -654,7 +706,10 @@ def score_candidate_token_seqs_tf(
     if not token_seqs:
         return []
     is_cuda = (getattr(device, "type", str(device)) == "cuda")
-    eff_dtype = amp_dtype if amp_dtype is not None else (_resolve_amp_dtype("auto", device) if is_cuda else None)
+    if amp_dtype is _AUTO_DTYPE:
+        eff_dtype = _resolve_amp_dtype("auto", device) if is_cuda else None
+    else:
+        eff_dtype = amp_dtype
     use_amp = bool(is_cuda and eff_dtype is not None)
     scores: List[float] = []
     with torch.inference_mode():
@@ -708,9 +763,10 @@ def tf_refine_bracketed_gap(
     tmp_dir: Path,
     page_stem: str,
     min_delta_ll: float = 0.08,
+    min_mean_ll: float = -1.5,
     max_candidates: int = 8,
     batch_chunk: int = 4,
-    amp_dtype: Optional[Any] = None,
+    amp_dtype: Any = _AUTO_DTYPE,
 ) -> Optional[Dict[str, Any]]:
     """Stage B teacher-forced log-likelihood refinement on an unaligned interior gap page."""
     import torchvision.transforms.functional as TF
@@ -722,6 +778,7 @@ def tf_refine_bracketed_gap(
         gap_end,
         n_systems_hint=n_systems_hint,
         total_work_measures=total_measures,
+        measures=all_measures,
         max_candidates=max_candidates,
     )
     if len(splits) < 2:
@@ -750,8 +807,12 @@ def tf_refine_bracketed_gap(
                 toks.extend(s_txt.split())
             if len(toks) < 8 or len(toks) > 3950:
                 continue
-            ids = [bf.BOS_ID] + [bf.FULL_TOKEN_TO_ID[t] for t in toks if t in bf.FULL_TOKEN_TO_ID] + [bf.EOS_ID]
-            if len(ids) < 10:
+            try:
+                enc = bf.encode_bekern_full_sequence(" ".join(toks), add_bos_eos=True)
+            except ValueError:
+                continue
+            ids = enc["music_ids"]
+            if len(ids) < 10 or len(ids) > 3952:
                 continue
             valid_splits.append(mr)
             valid_seqs.append(ids)
@@ -761,18 +822,21 @@ def tf_refine_bracketed_gap(
     if len(valid_seqs) < 2:
         return None
 
-    with Image.open(img_path) as im:
-        im_rgb = ImageOps.exif_transpose(im).convert("RGB")
-        if max(im_rgb.size) > 1536:
-            im_rgb.thumbnail((1536, 1536), Image.Resampling.LANCZOS)
-        img_t = TF.to_tensor(im_rgb).unsqueeze(0).to(device)
+    try:
+        with Image.open(img_path) as im:
+            im_rgb = ImageOps.exif_transpose(im).convert("RGB")
+            if max(im_rgb.size) > 1536:
+                im_rgb.thumbnail((1536, 1536), Image.Resampling.LANCZOS)
+            img_t = TF.to_tensor(im_rgb).unsqueeze(0).to(device)
+    except (OSError, UnidentifiedImageError):
+        return None
 
     lls = score_candidate_token_seqs_tf(img_t, valid_seqs, model, device, batch_chunk=batch_chunk, amp_dtype=amp_dtype)
     ranked = sorted(zip(lls, valid_splits), key=lambda x: x[0], reverse=True)
     best_ll, best_ranges = ranked[0]
     runner_ll, _ = ranked[1]
     delta_ll = float(best_ll - runner_ll)
-    if delta_ll < float(min_delta_ll):
+    if float(best_ll) < float(min_mean_ll) or delta_ll < float(min_delta_ll):
         return None
 
     return {
@@ -783,11 +847,12 @@ def tf_refine_bracketed_gap(
         "winning_title": cand.get("title", ""),
         "measure_ranges": best_ranges,
         "total_work_measures": total_measures,
-        "mean_sys_score": round(float(best_ll), 4),
-        "min_sys_score": round(float(best_ll), 4),
-        "min_pitch_score": 1.0,
-        "dp_margin": round(delta_ll, 4),
-        "cand_margin": round(delta_ll, 4),
+        "mean_sys_score": None,
+        "min_sys_score": None,
+        "min_pitch_score": None,
+        "dp_margin": None,
+        "cand_margin": None,
+        "tf_mean_ll": round(float(best_ll), 4),
         "tf_delta_ll": round(delta_ll, 4),
         "n_candidates_evaluated": len(ranked),
         "alignment_pass": "stageB_tf_refine",
@@ -806,22 +871,28 @@ def verify_bekern_rust_roundtrip(bekern_paths: Sequence[Path]) -> Tuple[bool, st
             return False, f"empty_sys_{idx}"
         # Rust bekern2musicxml expects <schema:full> on standalone system files
         tmp_in = rt_dir / f"{bp.stem}_rt_in.txt"
-        tmp_in.write_text(txt if txt.startswith("<schema:full>") else f"<schema:full> {txt}", encoding="utf-8")
-        proc = subprocess.run(
-            [
-                str(ASER_BIN),
-                "bekern2musicxml",
-                "--input", str(tmp_in),
-                "--out", str(rt_dir),
-                "--stem", bp.stem,
-            ],
-            capture_output=True,
-            text=True,
-            timeout=30,
-        )
-        tmp_in.unlink(missing_ok=True)
-        for out_f in rt_dir.glob(f"{bp.stem}*"):
-            out_f.unlink(missing_ok=True)
+        try:
+            tmp_in.write_text(txt if txt.startswith("<schema:full>") else f"<schema:full> {txt}", encoding="utf-8")
+            proc = subprocess.run(
+                [
+                    str(ASER_BIN),
+                    "bekern2musicxml",
+                    "--input", str(tmp_in),
+                    "--out", str(rt_dir),
+                    "--stem", bp.stem,
+                ],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=30,
+            )
+        except subprocess.TimeoutExpired:
+            return False, f"rust_rt_timeout_s{idx}"
+        finally:
+            tmp_in.unlink(missing_ok=True)
+            for out_f in rt_dir.glob(f"{bp.stem}*"):
+                out_f.unlink(missing_ok=True)
         if proc.returncode != 0:
             return False, f"rust_rt_fail_s{idx}:{proc.stderr[:100]}"
     return True, "ok"
@@ -968,13 +1039,123 @@ def build_qa_contact_sheet(promoted: Sequence[Dict[str, Any]], out_path: Path, m
             pass
         l1 = f"#{idx+1} [{r.get('source_archive','')}] {r.get('era','')} | part={r.get('winning_part_id') or 'full'}"
         l2 = f"{str(r.get('winning_title',''))[:36]}"
-        l3 = f"bars={r.get('measure_ranges')} sc={r.get('mean_sys_score')} mrg={r.get('cand_margin')}"
+        sc_val = r.get("mean_sys_score") if r.get("mean_sys_score") is not None else r.get("tf_mean_ll")
+        mrg_val = r.get("cand_margin") if r.get("cand_margin") is not None else r.get("tf_delta_ll")
+        l3 = f"bars={r.get('measure_ranges')} sc={sc_val} mrg={mrg_val}"
         draw.rectangle([x0, y0, x0 + tw - 1, y0 + hdr_h], fill=(25, 35, 50))
         draw.text((x0 + 8, y0 + 6), l1, fill=(130, 235, 165))
         draw.text((x0 + 8, y0 + 24), l2, fill=(255, 255, 255))
         draw.text((x0 + 8, y0 + 42), l3, fill=(235, 220, 130))
     out_path.parent.mkdir(parents=True, exist_ok=True)
     canvas.save(out_path, quality=92)
+
+
+_VAULT60_BL_CACHE: Optional[Any] = None
+
+
+def _get_vault60_blocklist() -> Any:
+    global _VAULT60_BL_CACHE
+    if _VAULT60_BL_CACHE is None:
+        _VAULT60_BL_CACHE = awv.load_vault60_blocklist()
+    return _VAULT60_BL_CACHE
+
+
+def _normalize_single_license_token(lic: str) -> str:
+    s = str(lic or "").strip()
+    if re.fullmatch(r"pd[-_\s]us[-_\s]eu[-_\s]life70", s, re.IGNORECASE):
+        return "Public Domain"
+    return s
+
+
+def _check_commercial_and_eval_gate(
+    *,
+    vault_bl: Any,
+    license_str: Any,
+    image: Any = "",
+    stem: Any = "",
+    work_group: Any = "",
+    title: Any = "",
+    composer: Any = "",
+    source_archive: Any = "",
+    digital_license: Any = "",
+    rights: Any = "",
+    source_url: Any = "",
+    composer_death_year: Any = None,
+    sha256: Any = "",
+) -> Tuple[bool, str]:
+    """Single mandatory eval / Vault-60 / commercial-allowlist gate.
+
+    Fails closed on missing, empty, unknown, or non-allowlisted license metadata.
+    """
+    if _is_blocked_text(
+        stem, image, work_group, title, composer, source_archive, license_str, digital_license, rights, source_url
+    ):
+        return False, "blocked_substring"
+
+    probe: Dict[str, Any] = {
+        "image": str(image or stem or work_group),
+        "work_id": str(work_group or stem),
+        "source_id": str(stem or work_group),
+        "group": str(work_group or stem),
+        "title": str(title or ""),
+        "composer": str(composer or ""),
+    }
+    sha_s = str(sha256 or "").strip().lower()
+    if sha_s:
+        probe["sha256"] = sha_s
+        probe["image_sha256"] = sha_s
+    if awv.check_eval_blocklist(probe):
+        return False, "eval_blocklist"
+    if awv.check_vault60_blocklist(probe, vault_bl):
+        return False, "vault60_blocklist"
+
+    raw_lic = str(license_str or "").strip()
+    if not raw_lic:
+        return False, "missing_or_unknown_license"
+
+    lic_parts = [p.strip() for p in re.split(r"\s*\+\s*", raw_lic) if p.strip()]
+    if not lic_parts:
+        return False, "missing_or_unknown_license"
+
+    base_row: Dict[str, Any] = {
+        "image": str(image or stem),
+        "group": str(work_group),
+        "title": str(title),
+        "composer": str(composer),
+        "archive": str(source_archive),
+        "source": str(source_url or source_archive),
+        "rights": str(rights or ""),
+    }
+    if composer_death_year is not None:
+        base_row["composer_death_year"] = composer_death_year
+
+    if str(digital_license or "").strip():
+        d_parts = [p.strip() for p in re.split(r"\s*\+\s*", str(digital_license).strip()) if p.strip()]
+        for dp in d_parts:
+            d_row = dict(base_row)
+            d_row["license"] = _normalize_single_license_token(dp)
+            ok_d, why_d = awv.check_license_compliance(d_row)
+            if not ok_d:
+                return False, f"digital_license_fail:{why_d}"
+
+    for lp in lic_parts:
+        row = dict(base_row)
+        row["license"] = _normalize_single_license_token(lp)
+        ok_lic, why_lic = awv.check_license_compliance(row)
+        if not ok_lic:
+            return False, f"license_fail:{why_lic}"
+
+    return True, "ok"
+
+
+def _matches_delimited_id(dir_name: str, key: str) -> bool:
+    """Exact or delimiter-bounded ID match (prevents substring collisions like '123' in 'PPN12345')."""
+    k = str(key or "").strip()
+    if not k:
+        return False
+    if dir_name == k:
+        return True
+    return re.search(rf"(?:^|[_\-/\.]){re.escape(k)}(?:$|[_\-/\.])", dir_name) is not None
 
 
 def promote_aligned_page(
@@ -988,10 +1169,33 @@ def promote_aligned_page(
     era: str,
     license_str: str,
     work_group: str,
+    composer: str = "",
+    sha256: Optional[str] = None,
 ) -> Tuple[Optional[Dict[str, Any]], str]:
     """Slice exact ground-truth MusicXML bars via assembly-serialize.exe + verify Rust round-trip."""
     if not aln.get("accepted"):
         return None, str(aln.get("reason", "rejected"))
+
+    img_sha = str(sha256 or "").strip().lower()
+    if not img_sha and img_path.is_file():
+        try:
+            img_sha = hashlib.sha256(img_path.read_bytes()).hexdigest()
+        except OSError:
+            img_sha = ""
+
+    ok_gate, gate_why = _check_commercial_and_eval_gate(
+        vault_bl=_get_vault60_blocklist(),
+        license_str=license_str,
+        image=str(img_path),
+        stem=page_stem,
+        work_group=work_group,
+        title=str(aln.get("winning_title") or ""),
+        composer=composer,
+        source_archive=source_archive,
+        sha256=img_sha,
+    )
+    if not ok_gate:
+        return None, f"compliance_gate:{gate_why}"
 
     tmp_xml_dir = out_dir / "_xml_tmp"
     tmp_xml_dir.mkdir(parents=True, exist_ok=True)
@@ -1027,8 +1231,14 @@ def promote_aligned_page(
             bp.unlink(missing_ok=True)
         return None, f"tok_budget_exceeded({len(full_toks)}>3950)"
 
-    with Image.open(img_path) as im:
-        w, h = im.size
+    try:
+        with Image.open(img_path) as im:
+            im_t = ImageOps.exif_transpose(im)
+            w, h = im_t.size
+    except (OSError, UnidentifiedImageError) as exc:
+        for bp in bk_paths:
+            bp.unlink(missing_ok=True)
+        return None, f"corrupt_image:{type(exc).__name__}"
 
     row = {
         "image": str(img_path),
@@ -1051,13 +1261,17 @@ def promote_aligned_page(
         "winning_part_id": aln.get("winning_part_id"),
         "winning_title": aln.get("winning_title", ""),
         "measure_ranges": aln["measure_ranges"],
-        "mean_sys_score": aln["mean_sys_score"],
-        "min_sys_score": aln["min_sys_score"],
-        "min_pitch_score": aln["min_pitch_score"],
-        "dp_margin": aln["dp_margin"],
-        "cand_margin": aln["cand_margin"],
+        "mean_sys_score": aln.get("mean_sys_score"),
+        "min_sys_score": aln.get("min_sys_score"),
+        "min_pitch_score": aln.get("min_pitch_score"),
+        "dp_margin": aln.get("dp_margin"),
+        "cand_margin": aln.get("cand_margin"),
         "rust_roundtrip": True,
     }
+    if "tf_mean_ll" in aln:
+        row["tf_mean_ll"] = aln["tf_mean_ll"]
+    if "tf_delta_ll" in aln:
+        row["tf_delta_ll"] = aln["tf_delta_ll"]
     return row, "ok"
 
 
@@ -1067,37 +1281,84 @@ def _load_xml_or_mxl_bytes(path: Path) -> bytes:
     suf = path.suffix.lower()
     if suf == ".mxl":
         with zipfile.ZipFile(path, "r") as zf:
-            xml_names = [n for n in zf.namelist() if n.endswith(".xml") and "META-INF" not in n]
+            names = zf.namelist()
+            name_set = set(names)
+            container_name = next((n for n in names if n.lower() == "meta-inf/container.xml"), None)
+            if container_name is not None:
+                try:
+                    c_root = ET.fromstring(zf.read(container_name))
+                    for el in c_root.iter():
+                        if el.tag.endswith("rootfile"):
+                            fp = (el.attrib.get("full-path") or "").strip().lstrip("/")
+                            if fp and fp in name_set:
+                                return zf.read(fp)
+                except Exception:
+                    pass
+            xml_names = [
+                n for n in names
+                if n.lower().endswith((".musicxml", ".xml")) and "meta-inf" not in n.lower()
+            ]
             if not xml_names:
                 raise ValueError(f"No XML inside MXL: {path}")
             return zf.read(xml_names[0])
     if suf == ".krn":
-        cache_dir = Path(r"D:\tmp\rerender_full\tmp\krn_xml_cache")
+        cache_dir = Path(tempfile.gettempdir()) / "krn_xml_cache"
         cache_dir.mkdir(parents=True, exist_ok=True)
         h = hashlib.sha256(str(path).encode("utf-8")).hexdigest()[:16]
         out_xml = cache_dir / f"{path.stem}_{h}.musicxml"
         if not out_xml.is_file():
             import music21
             sc = music21.converter.parseData(path.read_text(encoding="utf-8", errors="ignore"), format="humdrum")
-            sc.write("musicxml", fp=str(out_xml))
+            tmp_xml = out_xml.with_name(f"{out_xml.name}.{os.getpid()}.tmp")
+            try:
+                sc.write("musicxml", fp=str(tmp_xml))
+                tmp_xml.replace(out_xml)
+            finally:
+                tmp_xml.unlink(missing_ok=True)
         return out_xml.read_bytes()
     return path.read_bytes()
 
 
+def _load_cand_xml_and_measures(xml_path: Path, part_id: Optional[str] = None) -> Tuple[bytes, Any]:
+    """Load XML/MXL/KRN bytes and extract measures, isolating `part_id` for MusicXML/MXL when set."""
+    xb = _load_xml_or_mxl_bytes(xml_path)
+    pid = str(part_id or "").strip()
+    if pid and pid.lower() != "full" and xml_path.suffix.lower() in (".mxl", ".musicxml", ".xml"):
+        xb = extract_part_musicxml_bytes(xb, pid)
+    ms, _ = ag.extract_mxl_measures(xb)
+    return xb, ms
+
+
 def _infer_era_from_composer_or_tag(era_raw: Any, composer: str = "") -> str:
     s = str(era_raw or "").lower()
-    if "20c" in s or "21c" in s or "1900" in s:
+    if "20c" in s or "21c" in s or "1900" in s or "contemporary_1960_2026" in s or "contemporary" in s:
         return "20c_21c"
     if "19c" in s or "1800" in s:
         return "19c"
     if "18c" in s or "17c" in s or "1700" in s:
         return "<=18c"
     comp = str(composer or "").lower()
-    if any(k in comp for k in ("berg", "mahler", "schoenberg", "webern", "bartok", "bartók", "stravinsky", "debussy", "ravel", "scriabin", "rachmanin", "prokofiev", "shostakovich", "elgar", "puccini", "strauss", "szymanowski", "karlowicz", "karłowicz", "noskowski", "paderewski")):
+    if "strauss" in comp:
+        if any(k in comp for k in ("richard", "r. strauss", "strauss, r")):
+            return "20c_21c"
+        if any(k in comp for k in ("johann", "j. strauss", "strauss, j", "eduard", "josef")):
+            return "19c"
+        return "unknown"
+    if any(k in comp for k in ("berg", "mahler", "schoenberg", "webern", "bartok", "bartók", "stravinsky", "debussy", "ravel", "scriabin", "rachmanin", "prokofiev", "shostakovich", "elgar", "puccini", "szymanowski", "karlowicz", "karłowicz", "noskowski", "paderewski")):
         return "20c_21c"
+    if "offenbach" in comp:
+        return "19c"
     if any(k in comp for k in ("bach", "mozart", "haydn", "handel", "händel", "vivaldi", "telemann", "scarlatti", "couperin", "gluck", "pergolesi")):
         return "<=18c"
-    return "19c"
+    if any(k in comp for k in (
+        "schubert", "chopin", "brahms", "schumann", "liszt", "mendelssohn", "beethoven",
+        "wagner", "verdi", "bruckner", "dvorak", "dvořák", "tchaikovsky", "berlioz",
+        "rossini", "bellini", "donizetti", "grieg", "saint-sa", "franck", "mussorgsky",
+        "rimsky", "wolf", "faure", "fauré", "moniuszko", "paganini", "weber", "meyerbeer",
+        "offenbach", "smetana", "borodin", "bizet", "massenet", "delibes", "gounod",
+    )):
+        return "19c"
+    return "unknown"
 
 
 def _is_blocked_text(*vals: Any) -> bool:
@@ -1140,8 +1401,7 @@ def _load_pool_jobs(pool: str, max_pages: int, *, lazy_xml: bool = False) -> Lis
         if lazy_xml:
             return {"cand_id": cand_id, "part_id": part_id, "title": title, "xml_path": xml_path}
         try:
-            xb = _load_xml_or_mxl_bytes(xml_path)
-            ms, _ = ag.extract_mxl_measures(xb)
+            xb, ms = _load_cand_xml_and_measures(xml_path, part_id)
         except Exception:
             return None
         return {"cand_id": cand_id, "part_id": part_id, "title": title, "xml_path": xml_path, "xml_bytes": xb, "measures": ms}
@@ -1150,8 +1410,10 @@ def _load_pool_jobs(pool: str, max_pages: int, *, lazy_xml: bool = False) -> Lis
         if not jpath.is_file():
             return
         for ln in jpath.read_text(encoding="utf-8", errors="ignore").splitlines():
-            if not ln.strip() or len(jobs) >= max_pages:
+            if len(jobs) >= max_pages:
                 break
+            if not ln.strip():
+                continue
             r = json.loads(ln)
             # Support BOTH page-level rows (`image` + `candidates`) and work-level rows (`pages` + `digital_path`/`digital_candidates`)
             raw_pages: List[str] = []
@@ -1166,43 +1428,84 @@ def _load_pool_jobs(pool: str, max_pages: int, *, lazy_xml: bool = False) -> Lis
             wid = str(r.get("work_group") or r.get("job_id") or r.get("work_id") or default_group)
             title = str(r.get("title") or r.get("digital_title") or wid)
             comp = str(r.get("composer") or "")
-            probe = {"image": r.get("stem", wid), "group": wid, "title": title, "composer": comp}
-            if (
-                _is_blocked_text(r.get("stem"), wid, title, comp, r.get("license"), r.get("digital_license"), r.get("source_url"))
-                or awv.check_eval_blocklist(probe)
-                or awv.check_vault60_blocklist(probe, vault_bl)
-            ):
+            raw_lic = str(r.get("license") or r.get("rights") or "").strip()
+            archive = str(r.get("source_archive") or r.get("source_pool") or default_archive)
+            ok_gate, _ = _check_commercial_and_eval_gate(
+                vault_bl=vault_bl,
+                license_str=raw_lic,
+                image=r.get("stem", wid),
+                stem=r.get("stem", wid),
+                work_group=wid,
+                title=title,
+                composer=comp,
+                source_archive=archive,
+                digital_license=r.get("digital_license"),
+                rights=r.get("rights"),
+                source_url=r.get("source_url"),
+                composer_death_year=r.get("composer_death_year"),
+            )
+            if not ok_gate:
                 continue
 
             cands = []
             raw_cands = list(r.get("candidates") or [])
             if not raw_cands:
                 if r.get("digital_path"):
-                    raw_cands.append({"cand_id": str(r.get("digital_work_id") or wid), "title": title, "digital_path": r["digital_path"]})
+                    raw_cands.append({
+                        "cand_id": str(r.get("digital_work_id") or wid),
+                        "title": title,
+                        "digital_path": r["digital_path"],
+                        "license": r.get("digital_license") or raw_lic,
+                        "digital_license": r.get("digital_license"),
+                        "part_id": r.get("part_id"),
+                    })
                 for dc in r.get("digital_candidates") or []:
                     if isinstance(dc, dict) and (dc.get("digital_path") or dc.get("path")):
                         raw_cands.append({
                             "cand_id": str(dc.get("digital_work_id") or dc.get("id") or Path(str(dc.get("digital_path") or dc.get("path"))).stem),
                             "title": str(dc.get("title") or title),
                             "digital_path": str(dc.get("digital_path") or dc.get("path")),
+                            "license": dc.get("license") or dc.get("digital_license") or r.get("digital_license") or raw_lic,
+                            "digital_license": dc.get("digital_license") or r.get("digital_license"),
+                            "rights": dc.get("rights") or r.get("rights"),
+                            "source_url": dc.get("source_url") or r.get("source_url"),
+                            "part_id": dc.get("part_id"),
                         })
-            seen_xp: set[str] = set()
+            seen_xp: set[Tuple[str, str]] = set()
             for c in raw_cands:
                 xp = Path(str(c.get("digital_path") or c.get("xml_path") or ""))
                 if not xp.is_file():
                     xp = Path(str(c.get("orig_digital_path") or ""))
-                if not xp.is_file() or str(xp).lower() in seen_xp:
+                part_id = c.get("part_id")
+                cand_key = (str(xp).lower(), str(part_id or ""))
+                if not xp.is_file() or cand_key in seen_xp:
                     continue
-                seen_xp.add(str(xp).lower())
-                mc = _make_cand(str(c.get("cand_id") or xp.stem), str(c.get("title") or xp.stem), xp, c.get("part_id"))
+                cand_lic = str(c.get("license") or c.get("digital_license") or r.get("digital_license") or raw_lic).strip()
+                ok_c, _ = _check_commercial_and_eval_gate(
+                    vault_bl=vault_bl,
+                    license_str=cand_lic,
+                    image=str(xp),
+                    stem=str(c.get("cand_id") or xp.stem),
+                    work_group=wid,
+                    title=str(c.get("title") or title),
+                    composer=comp,
+                    source_archive=str(c.get("source_archive") or archive),
+                    digital_license=c.get("digital_license") or r.get("digital_license"),
+                    rights=c.get("rights") or r.get("rights"),
+                    source_url=c.get("source_url") or r.get("source_url"),
+                    composer_death_year=r.get("composer_death_year"),
+                )
+                if not ok_c:
+                    continue
+                seen_xp.add(cand_key)
+                mc = _make_cand(str(c.get("cand_id") or xp.stem), str(c.get("title") or xp.stem), xp, part_id)
                 if mc is not None:
                     cands.append(mc)
             if not cands:
                 continue
 
             era = _infer_era_from_composer_or_tag(r.get("era"), comp or wid)
-            archive = str(r.get("source_archive") or r.get("source_pool") or default_archive)
-            lic = "PDM-1.0" if "pdm" in str(r.get("license") or "PDM-1.0").lower() else str(r.get("license") or "PDM-1.0")
+            lic = "PDM-1.0" if "pdm" in raw_lic.lower() else raw_lic
             for p_str in raw_pages:
                 if len(jobs) >= max_pages:
                     break
@@ -1218,43 +1521,80 @@ def _load_pool_jobs(pool: str, max_pages: int, *, lazy_xml: bool = False) -> Lis
                     "era": era,
                     "license": lic,
                     "work_group": wid,
+                    "composer": comp,
                 })
 
     if pool == "wien":
-        imgs = sorted(WIEN_WR_IMG_DIR.glob("c*.jpg")) if WIEN_WR_IMG_DIR.is_dir() else []
-        mxls = sorted(set(
-            list(WIEN_WR_MXL_ROOT.glob("0[1-9]_*/**/*.mxl"))
-            + list(WIEN_WR_MXL_ROOT.glob("1[0-2]_*/**/*.mxl"))
-        ))
-        cands = [c for mxl in mxls if (c := _make_cand(f"wien_{mxl.parent.name}", mxl.parent.name, mxl)) is not None]
-        for im_p in imgs[:max_pages]:
-            jobs.append({
-                "stem": f"wien_mhc5391_{im_p.stem}",
-                "image": im_p,
-                "candidates": cands,
-                "source_archive": "wienbibliothek_pdm",
-                "era": "19c",
-                "license": "PDM-1.0",
-                "work_group": "wien_schubert_winterreise_mhc5391",
-            })
+        ok_wien, _ = _check_commercial_and_eval_gate(
+            vault_bl=vault_bl,
+            license_str="PDM-1.0",
+            work_group="wien_schubert_winterreise_mhc5391",
+            title="Winterreise, D.911",
+            composer="Schubert, Franz",
+            source_archive="wienbibliothek_pdm",
+            composer_death_year=1828,
+        )
+        if ok_wien:
+            imgs = sorted(WIEN_WR_IMG_DIR.glob("c*.jpg")) if WIEN_WR_IMG_DIR.is_dir() else []
+            mxls = sorted(set(
+                list(WIEN_WR_MXL_ROOT.glob("0[1-9]_*/**/*.mxl"))
+                + list(WIEN_WR_MXL_ROOT.glob("1[0-2]_*/**/*.mxl"))
+            ))
+            cands = []
+            for mxl in mxls:
+                ok_c, _ = _check_commercial_and_eval_gate(
+                    vault_bl=vault_bl,
+                    license_str="CC0-1.0",
+                    work_group="wien_schubert_winterreise_mhc5391",
+                    title=mxl.parent.name,
+                    composer="Schubert, Franz",
+                    source_archive="wienbibliothek_pdm",
+                )
+                if not ok_c:
+                    continue
+                c = _make_cand(f"wien_{mxl.parent.name}", mxl.parent.name, mxl)
+                if c is not None:
+                    cands.append(c)
+            if cands:
+                for im_p in imgs[:max_pages]:
+                    jobs.append({
+                        "stem": f"wien_mhc5391_{im_p.stem}",
+                        "image": im_p,
+                        "candidates": cands,
+                        "source_archive": "wienbibliothek_pdm",
+                        "era": "19c",
+                        "license": "PDM-1.0",
+                        "work_group": "wien_schubert_winterreise_mhc5391",
+                    })
 
     elif pool == "onb_berg":
-        imgs = sorted(ONB_BERG_IMG_DIR.glob("*.*")) if ONB_BERG_IMG_DIR.is_dir() else []
-        c = _make_cand("onb_berg_op3_4st", "Berg String Quartet Op. 3", ONB_BERG_XML)
-        if c is not None:
-            for im_p in imgs[:max_pages]:
-                jobs.append({
-                    "stem": f"onb_berg_op3_{im_p.stem}",
-                    "image": im_p,
-                    "candidates": [c],
-                    "source_archive": "onb_pdm",
-                    "era": "20c_21c",
-                    "license": "PDM-1.0",
-                    "work_group": "onb_berg_op3_10031AC9",
-                })
+        ok_berg, _ = _check_commercial_and_eval_gate(
+            vault_bl=vault_bl,
+            license_str="PDM-1.0",
+            work_group="onb_berg_op3_10031AC9",
+            title="Berg String Quartet Op. 3",
+            composer="Berg, Alban",
+            source_archive="onb_pdm",
+            composer_death_year=1935,
+        )
+        if ok_berg:
+            imgs = sorted(ONB_BERG_IMG_DIR.glob("*.*")) if ONB_BERG_IMG_DIR.is_dir() else []
+            c = _make_cand("onb_berg_op3_4st", "Berg String Quartet Op. 3", ONB_BERG_XML)
+            if c is not None:
+                for im_p in imgs[:max_pages]:
+                    jobs.append({
+                        "stem": f"onb_berg_op3_{im_p.stem}",
+                        "image": im_p,
+                        "candidates": [c],
+                        "source_archive": "onb_pdm",
+                        "era": "20c_21c",
+                        "license": "PDM-1.0",
+                        "work_group": "onb_berg_op3_10031AC9",
+                    })
 
     elif pool == "sbb_cached":
-        by_dir_key: Dict[str, Dict[str, Any]] = {}
+        qualified_keys: List[Tuple[str, Dict[str, Any]]] = []
+        bare_keys: List[Tuple[str, Dict[str, Any]]] = []
         if IMSLP_GOLD_CANDS.is_file():
             for ln in IMSLP_GOLD_CANDS.read_text(encoding="utf-8").splitlines():
                 if not ln.strip():
@@ -1262,27 +1602,47 @@ def _load_pool_jobs(pool: str, max_pages: int, *, lazy_xml: bool = False) -> Lis
                 r = json.loads(ln)
                 if r.get("digital_source") not in ALLOW_DIGITAL_SOURCES:
                     continue
-                probe = {"image": r.get("imslp_title", ""), "group": r.get("imslp_title", ""), "title": r.get("work_title", "")}
-                if awv.check_eval_blocklist(probe) or awv.check_vault60_blocklist(probe, vault_bl):
+                lib = str(r.get("library") or "").strip()
+                lic_sbb = str(r.get("license") or r.get("rights") or "").strip()
+                ok_sbb, _ = _check_commercial_and_eval_gate(
+                    vault_bl=vault_bl,
+                    license_str=lic_sbb,
+                    image=r.get("imslp_title", ""),
+                    work_group=r.get("imslp_title", ""),
+                    title=r.get("work_title", ""),
+                    composer=r.get("composer", ""),
+                    source_archive=f"imslp_{lib.lower()}_pdm" if lib else "imslp",
+                    digital_license=r.get("digital_license"),
+                    rights=r.get("rights"),
+                    composer_death_year=r.get("composer_death_year"),
+                )
+                if not ok_sbb:
                     continue
                 dp = Path(r.get("digital_path", ""))
                 if not dp.is_file():
                     continue
-                lib = r.get("library", "")
-                pids = list(r.get("upstream_ids") or [])
+                pids: List[str] = []
+                for p_raw in r.get("upstream_ids") or []:
+                    if p_raw:
+                        pids.append(str(p_raw).strip())
                 if r.get("upstream_id"):
-                    pids.append(str(r["upstream_id"]))
+                    pids.append(str(r["upstream_id"]).strip())
                 for link in r.get("all_upstream_links") or []:
                     if isinstance(link, dict) and link.get("id"):
-                        pids.append(str(link["id"]))
+                        pids.append(str(link["id"]).strip())
                 for pid in pids:
-                    by_dir_key[f"{lib}_{pid}"] = r
-                    by_dir_key[str(pid)] = r
+                    if not pid:
+                        continue
+                    if lib:
+                        qualified_keys.append((f"{lib}_{pid}", r))
+                    bare_keys.append((pid, r))
+        # Prefer exact/delimited qualified "{lib}_{pid}" matches before bare "{pid}" matches
+        ordered_keys = qualified_keys + bare_keys
         work_dirs = [d for d in sorted(SBB_CACHED_IMG_DIR.iterdir()) if d.is_dir() and "Wienbibliothek_MHc-5391" not in d.name] if SBB_CACHED_IMG_DIR.is_dir() else []
         for wd in work_dirs:
             matched_r = None
-            for k, r in by_dir_key.items():
-                if k in wd.name:
+            for k, r in ordered_keys:
+                if _matches_delimited_id(wd.name, k):
                     matched_r = r
                     break
             if matched_r is None:
@@ -1292,6 +1652,8 @@ def _load_pool_jobs(pool: str, max_pages: int, *, lazy_xml: bool = False) -> Lis
             if c is None:
                 continue
             era = _infer_era_from_composer_or_tag(matched_r.get("era"), matched_r.get("composer", ""))
+            lib = str(matched_r.get("library") or "sbb").lower()
+            lic_out = str(matched_r.get("license") or matched_r.get("rights") or "").strip()
             for im_p in sorted(wd.glob("*.jpg")):
                 if len(jobs) >= max_pages:
                     break
@@ -1299,9 +1661,9 @@ def _load_pool_jobs(pool: str, max_pages: int, *, lazy_xml: bool = False) -> Lis
                     "stem": f"sbb_{wd.name}_{im_p.stem}",
                     "image": im_p,
                     "candidates": [c],
-                    "source_archive": f"imslp_{matched_r.get('library','sbb').lower()}_pdm",
+                    "source_archive": f"imslp_{lib}_pdm",
                     "era": era,
-                    "license": "PDM-1.0",
+                    "license": lic_out,
                     "work_group": f"imslp_{wd.name}",
                 })
             if len(jobs) >= max_pages:
@@ -1333,24 +1695,40 @@ def _load_pool_jobs(pool: str, max_pages: int, *, lazy_xml: bool = False) -> Lis
             mid = wd.name
             if mid == "10031AC9":
                 continue  # Already handled in onb_berg
-            ms = mf_sum.get(mid, {})
-            if ms.get("has_noc_nc") is True:
-                continue
+            ms = mf_sum.get(mid)
+            if not isinstance(ms, dict) or ms.get("has_noc_nc") is not False:
+                continue  # Fail closed when manifest summary or has_noc_nc verification is missing/True
             cr = cands_by_mid.get(mid, {})
             title = str(cr.get("main_title") or mid)
             comp = str(cr.get("persons") or cr.get("composer_key") or "")
-            if _is_blocked_text(mid, title, comp, ms.get("rights")):
-                continue
-            probe = {"image": f"onb_{mid}_{title}", "group": f"onb_{mid}", "title": title, "composer": comp}
-            if awv.check_eval_blocklist(probe) or awv.check_vault60_blocklist(probe, vault_bl):
+            onb_lic = str(ms.get("rights") or "").strip()
+            ok_onb, _ = _check_commercial_and_eval_gate(
+                vault_bl=vault_bl,
+                license_str=onb_lic,
+                image=f"onb_{mid}_{title}",
+                stem=f"onb_{mid}",
+                work_group=f"onb_{mid}",
+                title=title,
+                composer=comp,
+                source_archive="onb_pdm",
+                rights=ms.get("rights"),
+            )
+            if not ok_onb:
                 continue
 
             # Resolve all commercial-clean candidate digital XML/MXL files for this manifest_id
             xml_paths: List[Path] = []
             seen_xp: set[str] = set()
             for m in cr.get("matches") or []:
-                lic = str(m.get("license") or "").lower()
-                if "nc" in lic or "nd" in lic or "dcml" in str(m.get("corpus", "")).lower():
+                ok_m, _ = _check_commercial_and_eval_gate(
+                    vault_bl=vault_bl,
+                    license_str=m.get("license"),
+                    work_group=f"onb_{mid}",
+                    title=title,
+                    composer=comp,
+                    source_archive=str(m.get("corpus") or "onb_pdm"),
+                )
+                if not ok_m:
                     continue
                 for cand_p in (
                     mxl_dir / f"{Path(str(m.get('score_id', ''))).stem}.mxl",
@@ -1398,7 +1776,7 @@ def _load_pool_jobs(pool: str, max_pages: int, *, lazy_xml: bool = False) -> Lis
                     "candidates": work_cands,
                     "source_archive": "onb_pdm",
                     "era": era,
-                    "license": "PDM-1.0",
+                    "license": onb_lic,
                     "work_group": f"onb_{mid}",
                 })
             if len(jobs) >= max_pages:
@@ -1418,12 +1796,21 @@ def _load_pool_jobs(pool: str, max_pages: int, *, lazy_xml: bool = False) -> Lis
                 slug = str(r.get("slug") or "")
                 comp = str(r.get("composer") or "")
                 title = str(r.get("title") or r.get("work") or slug)
-                rights = str(r.get("rights") or r.get("license_raw") or "")
-                xml_lic = str(r.get("xml_license") or "")
-                if _is_blocked_text(slug, comp, title, rights, xml_lic):
-                    continue
-                probe = {"image": slug, "group": slug, "title": title, "composer": comp}
-                if awv.check_eval_blocklist(probe) or awv.check_vault60_blocklist(probe, vault_bl):
+                rights = str(r.get("rights") or r.get("license_raw") or r.get("license") or "").strip()
+                xml_lic = str(r.get("xml_license") or "").strip()
+                ok_pdm, _ = _check_commercial_and_eval_gate(
+                    vault_bl=vault_bl,
+                    license_str=rights,
+                    image=slug,
+                    stem=slug,
+                    work_group=f"{pdir.name}_{slug}",
+                    title=title,
+                    composer=comp,
+                    source_archive=pdir.name,
+                    digital_license=xml_lic,
+                    rights=rights,
+                )
+                if not ok_pdm:
                     continue
                 xp = Path(str(r.get("xml_path") or ""))
                 if not xp.is_file():
@@ -1444,7 +1831,7 @@ def _load_pool_jobs(pool: str, max_pages: int, *, lazy_xml: bool = False) -> Lis
                         "candidates": [c],
                         "source_archive": pdir.name,
                         "era": era,
-                        "license": "PDM-1.0",
+                        "license": rights,
                         "work_group": f"{pdir.name}_{slug}",
                     })
                 if len(jobs) >= max_pages:
@@ -1466,13 +1853,29 @@ def _load_pool_jobs(pool: str, max_pages: int, *, lazy_xml: bool = False) -> Lis
                 for ln in NIFC_PARTBOOKS_STAGED_JSONL.read_text(encoding="utf-8", errors="ignore").splitlines()
                 if ln.strip()
             ]
-            # Deduplicate anthology PDFs: in staged_partbooks_manifest.jsonl, 152 shared pdf_urls
-            # are bound multi-piece anthologies shared up to 51x (causing 5x-51x duplicate GPU
-            # decodes and short-piece mismatches). Keep standalone unique-pdf_url works cleanly!
-            pdf_url_counts = Counter(str(r.get("pdf_url") or "") for r in raw_rows if r.get("pdf_url"))
+            # Deduplicate anthology PDFs by BOTH normalized pdf_url AND overlapping image paths:
+            # in staged_partbooks_manifest.jsonl, shared bound anthologies repeat across multiple works.
+            def _norm_pdf_url(u: Any) -> str:
+                return str(u or "").strip().rstrip("/").lower()
+
+            def _norm_img_path(p: Any) -> str:
+                return os.path.normcase(os.path.normpath(str(p or "").strip()))
+
+            pdf_url_counts = Counter(_norm_pdf_url(r.get("pdf_url")) for r in raw_rows if _norm_pdf_url(r.get("pdf_url")))
+            img_path_counts: Counter[str] = Counter()
+            for r in raw_rows:
+                row_imgs = {_norm_img_path(p) for p in (r.get("images") or []) if str(p or "").strip()}
+                for np_str in row_imgs:
+                    img_path_counts[np_str] += 1
+
             standalone_rows = [
                 r for r in raw_rows
-                if not r.get("pdf_url") or pdf_url_counts[str(r.get("pdf_url"))] == 1
+                if (not _norm_pdf_url(r.get("pdf_url")) or pdf_url_counts[_norm_pdf_url(r.get("pdf_url"))] == 1)
+                and not any(
+                    img_path_counts[_norm_img_path(p)] > 1
+                    for p in (r.get("images") or [])
+                    if str(p or "").strip()
+                )
             ]
             # Prioritize 20c_21c works first!
             standalone_rows.sort(
@@ -1481,24 +1884,26 @@ def _load_pool_jobs(pool: str, max_pages: int, *, lazy_xml: bool = False) -> Lis
                     str(r.get("work_id") or ""),
                 )
             )
-            seen_pdf_urls: set[str] = set()
+            seen_img_paths: set[str] = set()
             for r in standalone_rows:
                 if len(jobs) >= max_pages:
                     break
-                pdf_u = str(r.get("pdf_url") or "")
-                if pdf_u:
-                    if pdf_u in seen_pdf_urls:
-                        continue
-                    seen_pdf_urls.add(pdf_u)
                 wid = str(r.get("work_id") or "")
                 title = str(r.get("title") or wid)
                 comp = str(r.get("composer") or "")
-                probe = {"image": wid, "group": wid, "title": title, "composer": comp}
-                if (
-                    _is_blocked_text(wid, title, comp, r.get("license"), r.get("pdf_url"))
-                    or awv.check_eval_blocklist(probe)
-                    or awv.check_vault60_blocklist(probe, vault_bl)
-                ):
+                pb_lic = str(r.get("license") or "").strip()
+                ok_pb, _ = _check_commercial_and_eval_gate(
+                    vault_bl=vault_bl,
+                    license_str=pb_lic,
+                    image=wid,
+                    stem=wid,
+                    work_group=f"nifcpb_{wid}",
+                    title=title,
+                    composer=comp,
+                    source_archive=f"nifc_partbooks_{str(r.get('siglum') or 'pl').lower()}",
+                    source_url=r.get("pdf_url"),
+                )
+                if not ok_pb:
                     continue
                 cands = []
                 for pk in r.get("part_krns") or []:
@@ -1518,43 +1923,59 @@ def _load_pool_jobs(pool: str, max_pages: int, *, lazy_xml: bool = False) -> Lis
                 for im_str in r.get("images") or []:
                     if len(jobs) >= max_pages:
                         break
+                    np_str = _norm_img_path(im_str)
+                    if not np_str or np_str in seen_img_paths:
+                        continue
                     im_p = Path(str(im_str))
                     if not im_p.is_file():
                         continue
+                    seen_img_paths.add(np_str)
                     jobs.append({
                         "stem": f"nifcpb_{wid}_{im_p.stem}",
                         "image": im_p,
                         "candidates": cands,
                         "source_archive": f"nifc_partbooks_{str(r.get('siglum') or 'pl').lower()}",
                         "era": era,
-                        "license": "CC-BY-4.0",
+                        "license": pb_lic,
                         "work_group": f"nifcpb_{wid}",
                     })
 
     elif pool == "imslp_mss_w2":
         if IMSLP_MSS_W2_JSONL.is_file():
             for ln in IMSLP_MSS_W2_JSONL.read_text(encoding="utf-8", errors="ignore").splitlines():
-                if not ln.strip() or len(jobs) >= max_pages:
+                if len(jobs) >= max_pages:
                     break
-                r = json.loads(ln)
-                if r.get("commercial_clean_verified") is False:
+                if not ln.strip():
                     continue
+                r = json.loads(ln)
+                if r.get("commercial_clean_verified") is not True:
+                    continue  # Fail closed unless explicitly verified commercial-clean
                 slug = str(r.get("work_slug") or "")
                 title = str(r.get("work_title") or slug)
                 comp = str(r.get("composer") or "")
-                probe = {"image": slug, "group": slug, "title": title, "composer": comp}
-                if (
-                    _is_blocked_text(slug, title, comp, r.get("rights_detected"), r.get("digital_license"), r.get("digital_source"))
-                    or awv.check_eval_blocklist(probe)
-                    or awv.check_vault60_blocklist(probe, vault_bl)
-                ):
+                lib = str(r.get("library") or "imslp").lower()
+                w2_lic = str(r.get("rights_detected") or "").strip()
+                ok_w2, _ = _check_commercial_and_eval_gate(
+                    vault_bl=vault_bl,
+                    license_str=w2_lic,
+                    image=slug,
+                    stem=slug,
+                    work_group=f"imslpw2_{slug}",
+                    title=title,
+                    composer=comp,
+                    source_archive=f"imslp_{lib}_pdm",
+                    digital_license=r.get("digital_license"),
+                    rights=r.get("rights_detected"),
+                    source_url=r.get("digital_source"),
+                    composer_death_year=r.get("composer_death_year"),
+                )
+                if not ok_w2:
                     continue
                 xp = Path(str(r.get("musicxml_path") or ""))
                 c = _make_cand(f"imslpw2_{slug}", title, xp)
                 if c is None:
                     continue
                 era = _infer_era_from_composer_or_tag(r.get("era"), comp)
-                lib = str(r.get("library") or "imslp").lower()
                 for im_str in r.get("canvas_paths") or []:
                     if len(jobs) >= max_pages:
                         break
@@ -1567,7 +1988,7 @@ def _load_pool_jobs(pool: str, max_pages: int, *, lazy_xml: bool = False) -> Lis
                         "candidates": [c],
                         "source_archive": f"imslp_{lib}_pdm",
                         "era": era,
-                        "license": "PDM-1.0",
+                        "license": w2_lic,
                         "work_group": f"imslpw2_{slug}",
                     })
 
@@ -1590,10 +2011,21 @@ def _load_pool_jobs(pool: str, max_pages: int, *, lazy_xml: bool = False) -> Lis
                     continue
                 comp = str(r.get("composer") or "")
                 title = str(r.get("title") or wid)
-                if _is_blocked_text(wid, comp, title, r.get("krn_license"), r.get("scan_license"), r.get("url_scan")):
-                    continue
-                probe = {"image": wid, "group": wid, "title": title, "composer": comp}
-                if awv.check_eval_blocklist(probe) or awv.check_vault60_blocklist(probe, vault_bl):
+                scan_lic = str(r.get("scan_license") or "").strip()
+                krn_lic = str(r.get("krn_license") or "").strip()
+                ok_nifc, _ = _check_commercial_and_eval_gate(
+                    vault_bl=vault_bl,
+                    license_str=scan_lic,
+                    image=wid,
+                    stem=wid,
+                    work_group=f"nifc_{wid}",
+                    title=title,
+                    composer=comp,
+                    source_archive="nifc_polish_hw",
+                    digital_license=krn_lic,
+                    source_url=r.get("url_scan"),
+                )
+                if not ok_nifc:
                     continue
                 xf_raw = str(r.get("xml_file") or "")
                 xp = Path(xf_raw) if Path(xf_raw).is_absolute() else (NIFC_POLISH_HW_DIR / xf_raw)
@@ -1616,7 +2048,7 @@ def _load_pool_jobs(pool: str, max_pages: int, *, lazy_xml: bool = False) -> Lis
                         "candidates": [c],
                         "source_archive": "nifc_polish_hw",
                         "era": era,
-                        "license": "CC-BY-4.0",
+                        "license": krn_lic or scan_lic,
                         "work_group": f"nifc_{wid}",
                     })
                 if len(jobs) >= max_pages:
@@ -1639,12 +2071,15 @@ def _decode_image_gpu(
     import contextlib
     import torch
     import torchvision.transforms.functional as TF
-    with Image.open(img_path) as im:
-        im_rgb = ImageOps.exif_transpose(im).convert("RGB")
-        max_dim = 1536
-        if max(im_rgb.size) > max_dim:
-            im_rgb.thumbnail((max_dim, max_dim), Image.Resampling.LANCZOS)
-        img_t = TF.to_tensor(im_rgb).unsqueeze(0).to(device)
+    try:
+        with Image.open(img_path) as im:
+            im_rgb = ImageOps.exif_transpose(im).convert("RGB")
+            max_dim = 1536
+            if max(im_rgb.size) > max_dim:
+                im_rgb.thumbnail((max_dim, max_dim), Image.Resampling.LANCZOS)
+            img_t = TF.to_tensor(im_rgb).unsqueeze(0).to(device)
+    except (OSError, UnidentifiedImageError):
+        return ""
     is_cuda = (getattr(device, "type", str(device)) == "cuda")
     use_bf16 = bool(is_cuda and amp_dtype == torch.bfloat16)
     use_fp16 = bool(is_cuda and amp_dtype == torch.float16)
@@ -1674,14 +2109,20 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         default=[],
         help="Optional repeatable path(s) to pre-built jobs.jsonl files (overrides --pool when given)",
     )
-    ap.add_argument("--out-jsonl", type=Path, default=Path(r"D:\tmp\symbolic_hw_gold\gold_pages.jsonl"))
+    default_out_jsonl = (
+        Path(r"D:\tmp\symbolic_hw_gold\gold_pages.jsonl")
+        if (os.name == "nt" and Path("D:/").exists())
+        else Path(tempfile.gettempdir()) / "symbolic_hw_gold" / "gold_pages.jsonl"
+    )
+    ap.add_argument("--out-jsonl", type=Path, default=default_out_jsonl)
     ap.add_argument("--max-pages", type=int, default=5000)
     ap.add_argument("--min-sys-score", type=float, default=0.60)
     ap.add_argument("--min-pitch-score", type=float, default=0.50)
     ap.add_argument("--min-dp-margin", type=float, default=0.03)
     ap.add_argument("--min-cand-margin", type=float, default=0.06)
-    ap.add_argument("--tf-refine", action="store_true", help="Enable Stage B batched teacher-forced log-likelihood refinement on bracketed interior gaps (requires --checkpoint)")
+    ap.add_argument("--tf-refine", action="store_true", help="Enable Stage B batched teacher-forced log-likelihood refinement on bracketed single-page interior gaps (requires --checkpoint)")
     ap.add_argument("--tf-refine-min-margin", type=float, default=0.08, help="Minimum Stage B delta log-likelihood margin in nats/tok (default: 0.08)")
+    ap.add_argument("--tf-refine-min-mean-ll", type=float, default=-1.5, help="Minimum Stage B absolute mean log-likelihood floor in nats/tok (default: -1.5)")
     ap.add_argument("--tf-refine-max-gap", type=int, default=25, help="Max bracketed bar gap for Stage B --tf-refine (default: 25)")
     ap.add_argument("--tf-refine-max-cands", type=int, default=8, help="Max balanced split candidates per gap page for Stage B --tf-refine (default: 8)")
     ap.add_argument("--dtype", choices=["auto", "bf16", "fp16", "fp32"], default="auto", help="CUDA autocast dtype (default: auto -> bf16 on Ampere+, fp16 on Turing T4)")
@@ -1745,7 +2186,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             dec_cli.append("--use-mtp-spec")
         decode_args = eval_mod.build_arg_parser().parse_args(dec_cli)
 
-    xml_cache: Dict[str, Tuple[bytes, Any]] = {}
+    xml_cache: Dict[Tuple[str, Optional[str]], Tuple[bytes, Any, Dict[Tuple[int, int], Any]]] = {}
     promoted: List[Dict[str, Any]] = []
     rej_reasons: Counter[str] = Counter()
 
@@ -1756,7 +2197,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
     for work_group, w_jobs in jobs_by_work.items():
         work_pages: List[Dict[str, Any]] = []
-        for job in sorted(w_jobs, key=lambda j: _folio_sort_key(j["stem"])):
+        for orig_folio_idx, job in enumerate(sorted(w_jobs, key=lambda j: _folio_sort_key(j["stem"]))):
             is_hole, _hole_frac = has_black_cutout_hole(job["image"])
             if is_hole:
                 rej_reasons["black_cutout_hole"] += 1
@@ -1767,56 +2208,69 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 decoded = pred_file.read_text(encoding="utf-8").strip()
             elif model is not None:
                 decoded = _decode_image_gpu(job["image"], model, cfg, device, eval_mod, decode_args, amp_dtype=amp_dtype)
-                pred_file.write_text(decoded, encoding="utf-8")
+                if not decoded:
+                    rej_reasons["corrupt_or_empty_decode"] += 1
+                    continue
+                tmp_pred = pred_file.with_name(f"{pred_file.name}.{os.getpid()}.tmp")
+                tmp_pred.write_text(decoded, encoding="utf-8")
+                tmp_pred.replace(pred_file)
             else:
                 rej_reasons["missing_cached_pred"] += 1
                 continue
 
-            # Lazily load & cache XML bytes + extracted measures per unique digital score path
+            # Lazily load & cache XML bytes + extracted measures + range_cache per unique (path, part_id)
             resolved_cands: List[Dict[str, Any]] = []
             for c in job["candidates"]:
                 if c.get("xml_bytes") is not None and c.get("measures") is not None:
+                    c.setdefault("range_cache", {})
                     resolved_cands.append(c)
                     continue
                 xp = c.get("xml_path")
                 if xp is None:
                     continue
-                xk = str(xp)
+                part_id = c.get("part_id")
+                xk = (str(xp), str(part_id) if part_id is not None else None)
                 if xk not in xml_cache:
                     try:
-                        xb = _load_xml_or_mxl_bytes(Path(xp))
-                        ms, _ = ag.extract_mxl_measures(xb)
-                        xml_cache[xk] = (xb, ms)
+                        xb, ms = _load_cand_xml_and_measures(Path(xp), part_id)
+                        xml_cache[xk] = (xb, ms, {})
                     except Exception:
-                        xml_cache[xk] = (b"", None)
-                xb, ms = xml_cache[xk]
+                        xml_cache[xk] = (b"", None, {})
+                xb, ms, rcache = xml_cache[xk]
                 if not xb or not ms:
                     continue
                 rc = dict(c)
                 rc["xml_bytes"] = xb
                 rc["measures"] = ms
+                rc["range_cache"] = rcache
                 resolved_cands.append(rc)
 
             if not resolved_cands:
                 rej_reasons["no_parseable_xml"] += 1
                 continue
 
-            work_pages.append({"job": job, "decoded": decoded, "resolved_cands": resolved_cands})
+            work_pages.append({
+                "job": job,
+                "decoded": decoded,
+                "resolved_cands": resolved_cands,
+                "orig_folio_idx": orig_folio_idx,
+            })
 
         if not work_pages:
             continue
 
+        unaligned_reasons: Dict[str, str] = {}
         accepted_entries, w_rej = resolve_work_global_monotonic(
             work_pages,
             min_sys_score=args.min_sys_score,
             min_pitch_score=args.min_pitch_score,
             min_dp_margin=args.min_dp_margin,
             min_cand_margin=args.min_cand_margin,
+            out_unaligned_reasons=unaligned_reasons,
         )
-        rej_reasons.update(w_rej)
 
         # Optional Stage B (--tf-refine): batched teacher-forced log-likelihood rescue on remaining
-        # unaligned interior gap pages (1 <= gap_bars <= tf_refine_max_gap) strictly between anchors.
+        # unaligned single-page interior gaps (orig_folio_idx gap == 2, 1 <= gap_bars <= tf_refine_max_gap).
         if args.tf_refine and model is not None and len(accepted_entries) >= 2:
             acc_by_stem = {e["job"]["stem"]: e for e in accepted_entries}
             ordered_wp = sorted(work_pages, key=lambda wp: _folio_sort_key(wp["job"]["stem"]))
@@ -1829,7 +2283,17 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 ]
                 for k in range(len(anch_pos) - 1):
                     i_prev, i_next = anch_pos[k], anch_pos[k + 1]
-                    if i_next - i_prev <= 1:
+                    if i_next - i_prev != 2:
+                        continue
+                    orig_prev = ordered_wp[i_prev].get("orig_folio_idx")
+                    orig_next = ordered_wp[i_next].get("orig_folio_idx")
+                    orig_mid = ordered_wp[i_prev + 1].get("orig_folio_idx")
+                    if (
+                        orig_prev is not None
+                        and orig_next is not None
+                        and orig_mid is not None
+                        and (orig_next - orig_prev != 2 or orig_mid != orig_prev + 1)
+                    ):
                         continue
                     a_prev = acc_by_stem[ordered_wp[i_prev]["job"]["stem"]]["aln"]
                     a_next = acc_by_stem[ordered_wp[i_next]["job"]["stem"]]["aln"]
@@ -1838,35 +2302,39 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                     g_len = g_end - g_start + 1
                     if g_len < 1 or g_len > int(args.tf_refine_max_gap):
                         continue
-                    for j in range(i_prev + 1, i_next):
-                        wp = ordered_wp[j]
-                        if wp["job"]["stem"] in acc_by_stem:
-                            continue
-                        cand = next((c for c in wp["resolved_cands"] if c["cand_id"] == cid), None)
-                        if cand is None:
-                            continue
-                        n_hint = len(split_decoded_systems(wp["decoded"])) or None
-                        tf_aln = tf_refine_bracketed_gap(
-                            img_path=wp["job"]["image"],
-                            cand=cand,
-                            gap_start=g_start,
-                            gap_end=g_end,
-                            n_systems_hint=n_hint,
-                            model=model,
-                            device=device,
-                            tmp_dir=out_dir / "_tf_tmp",
-                            page_stem=wp["job"]["stem"],
-                            min_delta_ll=float(args.tf_refine_min_margin),
-                            max_candidates=int(args.tf_refine_max_cands),
-                            amp_dtype=amp_dtype,
-                        )
-                        if tf_aln is not None:
-                            ent = {"job": wp["job"], "aln": tf_aln, "win_cand": cand}
-                            accepted_entries.append(ent)
-                            acc_by_stem[wp["job"]["stem"]] = ent
-                            g_start = int(tf_aln["measure_ranges"][-1][1]) + 1
-                            if g_start > g_end:
-                                break
+                    wp = ordered_wp[i_prev + 1]
+                    if wp["job"]["stem"] in acc_by_stem:
+                        continue
+                    cand = next((c for c in wp["resolved_cands"] if c["cand_id"] == cid), None)
+                    if cand is None:
+                        continue
+                    n_hint = len(split_decoded_systems(wp["decoded"])) or None
+                    tf_aln = tf_refine_bracketed_gap(
+                        img_path=wp["job"]["image"],
+                        cand=cand,
+                        gap_start=g_start,
+                        gap_end=g_end,
+                        n_systems_hint=n_hint,
+                        model=model,
+                        device=device,
+                        tmp_dir=out_dir / "_tf_tmp",
+                        page_stem=wp["job"]["stem"],
+                        min_delta_ll=float(args.tf_refine_min_margin),
+                        min_mean_ll=float(args.tf_refine_min_mean_ll),
+                        max_candidates=int(args.tf_refine_max_cands),
+                        amp_dtype=amp_dtype,
+                    )
+                    if tf_aln is not None:
+                        ent = {"job": wp["job"], "aln": tf_aln, "win_cand": cand}
+                        accepted_entries.append(ent)
+                        acc_by_stem[wp["job"]["stem"]] = ent
+                        prev_rej = unaligned_reasons.pop(wp["job"]["stem"], None)
+                        if prev_rej and w_rej[prev_rej] > 0:
+                            w_rej[prev_rej] -= 1
+                            if w_rej[prev_rej] == 0:
+                                del w_rej[prev_rej]
+
+        rej_reasons.update(w_rej)
 
         for ent in accepted_entries:
             job = ent["job"]
@@ -1882,6 +2350,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 era=job["era"],
                 license_str=job["license"],
                 work_group=job["work_group"],
+                composer=str(job.get("composer") or ""),
             )
             if row is not None:
                 row["alignment_pass"] = aln.get("alignment_pass", "pass1_global")
@@ -1889,7 +2358,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             else:
                 rej_reasons[msg.split(":")[0]] += 1
 
-    tmp_jsonl = args.out_jsonl.with_suffix(".jsonl.tmp")
+    tmp_jsonl = args.out_jsonl.with_name(f"{args.out_jsonl.name}.{os.getpid()}.tmp")
     with tmp_jsonl.open("w", encoding="utf-8") as fh:
         for r in promoted:
             fh.write(json.dumps(r, ensure_ascii=False) + "\n")

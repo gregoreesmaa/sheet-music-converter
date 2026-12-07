@@ -15,11 +15,17 @@ CPU-only. ZERO C:\\ writes (all temp/cache forced to D:\\tmp\\).
 from __future__ import annotations
 
 import os
+from pathlib import Path
 
-os.environ.setdefault("TEMP", r"D:\tmp\wien_gold_w2\tmp")
-os.environ.setdefault("TMP", r"D:\tmp\wien_gold_w2\tmp")
-os.environ.setdefault("TMPDIR", r"D:\tmp\wien_gold_w2\tmp")
-os.makedirs(r"D:\tmp\wien_gold_w2\tmp", exist_ok=True)
+if os.name == "nt" and Path("D:/").exists():
+    _TMP_DIR = r"D:\tmp\wien_gold_w2\tmp"
+    os.environ["TEMP"] = _TMP_DIR
+    os.environ["TMP"] = _TMP_DIR
+    os.environ["TMPDIR"] = _TMP_DIR
+    try:
+        os.makedirs(_TMP_DIR, exist_ok=True)
+    except OSError:
+        pass
 
 import argparse
 import concurrent.futures
@@ -71,6 +77,46 @@ SOURCE_PRIORITY = {
     "zenodo_hauptstimme": 3,
     "github_musetrainer": 4,
 }
+
+ALLOWED_LIC_SUBS: Tuple[str, ...] = (
+    "cc0",
+    "pdm",
+    "public domain",
+    "cc-by-4",
+    "cc-by 4",
+    "mit",
+    "apache",
+    "bsd",
+)
+
+QUARANTINE_SUBS: Tuple[str, ...] = (
+    "gallica",
+    "bnf.fr",
+    "btv1b",
+    "debussy-omr",
+    "cvc-muscima",
+    "corpus10x-nc",
+    "openewld",
+    "doremi",
+    "cc-by-nc",
+    "cc-by-sa",
+    "cc-by-nd",
+    "cc-by-3.0",
+    "by-nc",
+    "noc-nc",
+    "mozart-k458",
+)
+
+
+def _is_commercial_clean_license(lic: str) -> bool:
+    low = (lic or "").strip().lower()
+    if not low:
+        return False
+    if any(q in low for q in QUARANTINE_SUBS):
+        return False
+    if re.search(r"\b(?:by-nc|noc-nc|nc-nd|nc-sa|by-sa|by-nd)\b|non-?commercial|in copyright|inc/1\.0|3\.0", low):
+        return False
+    return any(a in low for a in ALLOWED_LIC_SUBS)
 
 # Already harvested Winterreise MHc-5391 (68 canvases, 63 GOLD rows)
 EXCLUDED_VLIDS = {"435712"}
@@ -238,7 +284,14 @@ def index_local_digital_scores(
     digital: Dict[str, List[Dict[str, Any]]] = {"schubert": [], "wolf": [], "brahms": []}
     seen_paths: Set[str] = set()
 
-    def _add(comp: str, src: str, title: str, path_str: str, lic: str = "CC0-1.0") -> None:
+    def _add(comp: str, src: str, title: str, path_str: str, lic: str) -> None:
+        src_norm = (src or "").strip().lower()
+        if src_norm not in ALLOW_DIGITAL_SOURCES:
+            return
+        if not _is_commercial_clean_license(lic):
+            return
+        if not path_str or any(q in path_str.lower() for q in QUARANTINE_SUBS):
+            return
         p = Path(path_str)
         if not p.is_file() or p.suffix.lower() not in (".mxl", ".musicxml", ".xml"):
             return
@@ -264,7 +317,7 @@ def index_local_digital_scores(
         song_folder_clean = norm_text(re.sub(r",?\s*d\.?\s*\d+[a-z]?.*$", "", re.sub(r"^\d+[_\s]+", "", p.parent.name), flags=re.I))
 
         digital[comp].append({
-            "source": src,
+            "source": src_norm,
             "license": lic,
             "title": title,
             "path": str(p),
@@ -306,15 +359,19 @@ def index_local_digital_scores(
                     r = json.loads(ln)
                 except Exception:
                     continue
-                src = r.get("source", "")
+                if r.get("commercial_use_allowed") is False:
+                    continue
+                src = str(r.get("source") or "").strip().lower()
                 if src not in ALLOW_DIGITAL_SOURCES:
                     continue
-                if r.get("format") not in ("mxl", "musicxml", "xml"):
+                if str(r.get("format") or "").strip().lower() not in ("mxl", "musicxml", "xml"):
                     continue
                 comp_s = (r.get("composer") or "").lower()
-                p_s = r.get("path", "")
-                t_s = r.get("title", "")
-                lic = r.get("license") or "CC0-1.0"
+                p_s = str(r.get("path") or "").strip()
+                t_s = str(r.get("title") or "")
+                lic = str(r.get("license_spdx") or r.get("license") or "").strip()
+                if not _is_commercial_clean_license(lic):
+                    continue
                 combo_low = f"{comp_s} {p_s}".lower()
                 if "schubert" in combo_low:
                     _add("schubert", src, t_s, p_s, lic)
@@ -323,31 +380,51 @@ def index_local_digital_scores(
                 elif "brahms" in combo_low:
                     _add("brahms", src, t_s, p_s, lic)
 
-    # 3. Optional SQLite index (if present and non-empty)
+    # 3. Optional SQLite index (if present and non-empty; strictly fail-closed)
     if digital_sqlite.is_file() and digital_sqlite.stat().st_size > 0:
+        conn = None
         try:
             conn = sqlite3.connect(str(digital_sqlite))
             cur = conn.cursor()
             tables = [row[0] for row in cur.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()]
             if tables:
-                tbl = tables[0]
+                tbl = "works" if "works" in tables else tables[0]
                 cols = [c[1] for c in cur.execute(f"PRAGMA table_info({tbl})").fetchall()]
-                if {"path", "composer", "title"}.issubset(set(cols)):
-                    src_col = "source" if "source" in cols else "'sqlite_index'"
-                    for path_s, comp_s, title_s, src_s in cur.execute(
-                        f"SELECT path, composer, title, {src_col} FROM {tbl} "
-                        "WHERE lower(composer) LIKE '%schubert%' OR lower(composer) LIKE '%brahms%' OR lower(composer) LIKE '%wolf%'"
+                col_set = set(cols)
+                if {"commercial_clean", "eval_excluded", "path", "source"}.issubset(col_set) and (
+                    "license_spdx" in col_set or "license" in col_set
+                ):
+                    for row in cur.execute(
+                        f"SELECT * FROM {tbl} WHERE commercial_clean = 1 AND eval_excluded = 0"
                     ):
-                        cl = (comp_s or "").lower()
+                        r = dict(zip(cols, row))
+                        src_s = str(r.get("source") or "").strip().lower()
+                        if src_s not in ALLOW_DIGITAL_SOURCES:
+                            continue
+                        lic_s = str(r.get("license_spdx") or r.get("license") or "").strip()
+                        if not _is_commercial_clean_license(lic_s):
+                            continue
+                        path_s = str(r.get("path") or "").strip()
+                        comp_s = str(
+                            r.get("xml_composer")
+                            or r.get("raw_composer")
+                            or r.get("composer")
+                            or r.get("composer_canon")
+                            or ""
+                        )
+                        title_s = str(r.get("xml_title") or r.get("raw_title") or r.get("title") or "")
+                        cl = f"{comp_s} {path_s}".lower()
                         if "schubert" in cl:
-                            _add("schubert", str(src_s), str(title_s or ""), str(path_s or ""))
-                        elif "wolf" in cl and "hugo" in cl:
-                            _add("wolf", str(src_s), str(title_s or ""), str(path_s or ""))
+                            _add("schubert", src_s, title_s, path_s, lic_s)
+                        elif "wolf, hugo" in cl or "hugo wolf" in cl or "wolf,_hugo" in cl or ("wolf" in comp_s.lower() and "hugo" in comp_s.lower()):
+                            _add("wolf", src_s, title_s, path_s, lic_s)
                         elif "brahms" in cl:
-                            _add("brahms", str(src_s), str(title_s or ""), str(path_s or ""))
-            conn.close()
+                            _add("brahms", src_s, title_s, path_s, lic_s)
         except Exception:
             pass
+        finally:
+            if conn is not None:
+                conn.close()
 
     for comp in digital:
         digital[comp].sort(key=lambda d: (SOURCE_PRIORITY.get(d["source"], 99), d["path"]))
@@ -744,7 +821,9 @@ def run_harvest(
         else:
             m_bytes = _http_get(w["iiif_manifest_url"], timeout=30, retries=3)
             manifest = json.loads(m_bytes.decode("utf-8"))
-            m_cache.write_text(json.dumps(manifest, ensure_ascii=False), encoding="utf-8")
+            tmp_m = m_cache.with_suffix(".json.tmp")
+            tmp_m.write_text(json.dumps(manifest, ensure_ascii=False), encoding="utf-8")
+            os.replace(tmp_m, m_cache)
 
         canvases = extract_iiif_canvases(manifest, target_width=target_width)[:max_canvases_per_work]
         work_img_dir = canvases_root / work_slug

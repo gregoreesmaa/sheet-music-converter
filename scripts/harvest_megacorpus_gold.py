@@ -7,12 +7,23 @@ Output: `D:\\tmp\\megacorpus_gold_harvest\\`
 """
 from __future__ import annotations
 
+import os
+import pathlib
+
+if os.name == "nt" and pathlib.Path("D:/").exists():
+    _TMP_DIR = r"D:\tmp\megacorpus_gold_harvest\tmp"
+    os.environ["TEMP"] = _TMP_DIR
+    os.environ["TMP"] = _TMP_DIR
+    os.environ["TMPDIR"] = _TMP_DIR
+    try:
+        os.makedirs(_TMP_DIR, exist_ok=True)
+    except OSError:
+        pass
+
 import argparse
 import collections
 from concurrent.futures import ProcessPoolExecutor, as_completed
 import json
-import os
-import pathlib
 import random
 import re
 import shutil
@@ -56,14 +67,94 @@ KNOWN_SURNAMES = (
     "mendelssohn", "hensel", "haydn", "handel", "haendel", "vivaldi", "liszt",
     "debussy", "ravel", "dvorak", "mahler", "paderewski", "moniuszko", "spohr",
     "vieuxtemps", "cornelius", "faure", "grieg", "tchaikovsky", "scriabin", "satie",
-    "bartok", "stravinsky", "sibelius", "scarlatti", "telemann", "purcell", "corelli",
-    "chopin", "rachmaninoff", "rachmaninov", "prokofiev", "elgar", "verdi", "puccini",
+    "bartok", "scarlatti", "telemann", "purcell", "corelli",
+    "rachmaninoff", "rachmaninov", "elgar", "verdi", "puccini",
     "rossini", "donizetti", "bellini", "wagner", "strauss", "bruckner", "franck",
     "berlioz", "bizet", "saint-saens", "massenet", "albeniz", "granados", "tarnowski",
     "szymanowski", "karlowicz", "noskowski", "wieniawski", "paganini", "czerny",
     "clementi", "hummel", "weber", "reger", "wolf", "smetana", "janacek", "nielsen",
     "buxtehude", "pachelbel", "couperin", "rameau", "gluck", "pergolesi", "boccherini",
 )
+
+# Strictly excluded post-1950 composers (EU life+70 commercial-clean gate: death_year <= 1950)
+POST_1950_COMPOSERS = frozenset({
+    "stravinsky", "sibelius", "prokofiev", "copland", "schoenberg", "schonberg",
+    "shostakovich", "britten", "messiaen", "poulenc", "hindemith", "honegger",
+    "milhaud", "barber", "bernstein", "kodaly", "enescu", "martinu", "orff",
+    "khachaturian", "kabalevsky", "ligeti", "boulez", "stockhausen", "cage",
+    "piazzolla", "villa-lobos", "vaughan williams", "ira gershwin",
+})
+
+_DEATH_SPAN_RE = re.compile(r"\b(\d{4})\s*[-–—]\s*(\d{4})\b")
+
+
+def _extract_death_year(rec: Dict[str, Any]) -> Optional[int]:
+    for key in ("composer_death_year", "death_year"):
+        val = rec.get(key)
+        if val is not None and str(val).strip().isdigit():
+            return int(str(val).strip())
+    comp_txt = f"{rec.get('composer') or ''} {rec.get('creator') or ''}"
+    m = _DEATH_SPAN_RE.search(comp_txt)
+    if m:
+        return int(m.group(2))
+    return None
+
+
+def _write_atomic_text(path: pathlib.Path, text: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f"{path.name}.{os.getpid()}.tmp")
+    tmp.write_text(text, encoding="utf-8")
+    os.replace(tmp, path)
+
+
+def is_commercial_clean_composer_ok(comp_sn: str, rec: Dict[str, Any]) -> bool:
+    sn = (comp_sn or "").strip().lower()
+    if sn in POST_1950_COMPOSERS:
+        return False
+    comp_low = _strip_accents(f"{rec.get('composer') or ''} {rec.get('creator') or ''}").lower()
+    if any(re.search(rf"\b{re.escape(bad)}\b", comp_low) for bad in POST_1950_COMPOSERS):
+        return False
+    dy = _extract_death_year(rec)
+    if dy is None:
+        is_anon = (
+            sn in ("anon", "anonim", "anonymous", "anonym", "anonymus")
+            or sn.startswith("anon")
+            or bool(re.search(r"\b(?:anon|anonim|anonymous|anonym|anonymus)\b", comp_low))
+        )
+        return is_anon
+    return dy <= 1950
+
+
+def is_hw_row_commercial_clean(
+    r: Dict[str, Any],
+    img_s: str,
+    existing_imgs: Set[str],
+    bl_set: Set[str],
+) -> bool:
+    if r.get("synthetic") is True:
+        return False
+    if r.get("commercial_use_allowed") is False:
+        return False
+    lic_s = str(r.get("license_spdx") or r.get("license") or "").strip().lower()
+    if not lic_s:
+        return False
+    if not any(ok in lic_s for ok in ALLOWED_LIC_SUBS):
+        return False
+    if any(bad in lic_s for bad in ("nc", "by-sa", "by-nd", "3.0", "copyright", "restricted")):
+        return False
+    low = img_s.lower()
+    if low in existing_imgs:
+        return False
+    meta_low = (
+        f"{img_s} {r.get('source_url') or ''} {r.get('title') or ''} {r.get('work_id') or ''}"
+    ).lower()
+    if (
+        any(b in meta_low for b in BANNED_POETS)
+        or any(q in meta_low for q in QUARANTINE_SUBS)
+        or any(b in meta_low for b in bl_set)
+    ):
+        return False
+    return True
 
 GENERIC_TITLE_WORDS = frozenset({
     "the", "and", "for", "with", "from", "von", "der", "die", "das", "und", "mit",
@@ -284,7 +375,7 @@ def main() -> int:
                 str(r.get("composer") or ""),
                 f"{r.get('title') or ''} {pathlib.Path(str(r.get('path') or '')).stem}",
             )
-            if not comp:
+            if not comp or not is_commercial_clean_composer_ok(comp, r):
                 continue
             n_dig += 1
             title = str(r.get("title") or "")
@@ -320,13 +411,10 @@ def main() -> int:
                 if not line.strip():
                     continue
                 r = json.loads(line)
-                if r.get("synthetic") is True:
-                    continue
                 img_s = str(r.get(img_key) or r.get("image") or r.get("image_path") or "").strip()
                 if not img_s:
                     continue
-                low = img_s.lower()
-                if low in existing_imgs or any(q in low for q in QUARANTINE_SUBS) or any(b in low for b in bl_set):
+                if not is_hw_row_commercial_clean(r, img_s, existing_imgs, bl_set):
                     continue
                 if not pathlib.Path(img_s).is_file():
                     continue
@@ -341,6 +429,8 @@ def main() -> int:
                         "manuscript_id": ms_id,
                         "hw_corpus": corpus_tag,
                         "composer_raw": str(r.get("composer") or r.get("creator") or ""),
+                        "composer": str(r.get("composer") or r.get("creator") or ""),
+                        "composer_death_year": r.get("composer_death_year") if r.get("composer_death_year") is not None else r.get("death_year"),
                         "title": str(r.get("title") or ""),
                         "era": str(r.get("era") or "unknown"),
                         "folios": [],
@@ -356,7 +446,7 @@ def main() -> int:
 
     for ms_key, mg in ms_groups.items():
         comp = extract_composer_surname(mg["composer_raw"], mg["title"])
-        if not comp:
+        if not comp or not is_commercial_clean_composer_ok(comp, mg):
             continue
         cats = extract_catalog_keys(mg["title"])
         best_dig = None
@@ -419,9 +509,9 @@ def main() -> int:
         ),
         reverse=True,
     )
-    (args.out_dir / "cross_corpus_matches.jsonl").write_text(
+    _write_atomic_text(
+        args.out_dir / "cross_corpus_matches.jsonl",
         "\n".join(json.dumps(j, ensure_ascii=False) for j in matched_jobs) + ("\n" if matched_jobs else ""),
-        encoding="utf-8",
     )
     print(f"[MATCH] Found {len(matched_jobs)} matched manuscripts ({sum(j['n_folios'] for j in matched_jobs):,} total folios) | stats={dict(match_stats)}", flush=True)
 
@@ -518,9 +608,9 @@ def main() -> int:
         shutil.rmtree(pd_in, ignore_errors=True)
 
     manifest_path = args.out_dir / "manifest.jsonl"
-    manifest_path.write_text(
+    _write_atomic_text(
+        manifest_path,
         "\n".join(json.dumps(r, ensure_ascii=False) for r in final_rows) + ("\n" if final_rows else ""),
-        encoding="utf-8",
     )
 
     qa_sheets = p01.build_eyeball_qa_sheets(final_rows, args.out_dir, seed=args.seed) if final_rows else []
@@ -542,7 +632,7 @@ def main() -> int:
         "qa_sheets": [str(s) for s in qa_sheets],
         "elapsed_s": round(time.time() - t0, 1),
     }
-    (args.out_dir / "summary.json").write_text(json.dumps(summary, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    _write_atomic_text(args.out_dir / "summary.json", json.dumps(summary, indent=2, ensure_ascii=False) + "\n")
     print("[SUMMARY]", json.dumps(summary, indent=2, ensure_ascii=False), flush=True)
     return 0
 

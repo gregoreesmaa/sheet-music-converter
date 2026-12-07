@@ -86,3 +86,54 @@ def test_parse_rism_record_filters_prints_and_parses_manuscript():
 
     print_xml = ms_xml.replace(b"Autograph manuscript", b"Print")
     assert hrp.parse_rism_record_bytes(print_xml.replace(b"</record>", b"")) is None
+
+    # Gallica / BnF 856$u IIIF URLs must NEVER bypass quarantine
+    assert hrp.is_usable_digital_url(
+        "D-B", "https://gallica.bnf.fr/iiif/ark:/12148/btv1b52500001x/manifest.json", "IIIF"
+    ) is False
+    gallica_xml = ms_xml.replace(
+        b"https://digital.staatsbibliothek-berlin.de/werkansicht/?PPN=PPN881234567",
+        b"https://gallica.bnf.fr/iiif/ark:/12148/btv1b52500001x/manifest.json",
+    )
+    assert hrp.parse_rism_record_bytes(gallica_xml.replace(b"</record>", b"")) is None
+
+
+def test_mutopia_license_gate_fails_closed(tmp_path):
+    idx = object.__new__(hrp.DigitalIndex)
+    idx.blocklist = type("_BL", (), {"is_blocked": staticmethod(lambda *a, **kw: False)})()
+    idx.works = []
+    idx.by_comp = hrp.defaultdict(list)
+    idx.by_comp_cat = hrp.defaultdict(list)
+    assert idx._is_allowed_mutopia_license("PDM 1.0") is True
+    assert idx._is_allowed_mutopia_license("Public Domain") is True
+    assert idx._is_allowed_mutopia_license("CC0 1.0") is True
+    assert idx._is_allowed_mutopia_license("CC-BY-4.0") is True
+    assert idx._is_allowed_mutopia_license("") is False
+    assert idx._is_allowed_mutopia_license("CC-BY-3.0") is False
+    assert idx._is_allowed_mutopia_license("CC-BY-ND-4.0") is False
+    assert idx._is_allowed_mutopia_license("CC-BY-SA-4.0") is False
+    assert idx._is_allowed_mutopia_license("CC-BY-NC-4.0") is False
+
+    # End-to-end _load_mutopia using lic_by_slug and failing closed when missing
+    import json
+    (tmp_path / "mutopia_catalog_1377.json").write_text(
+        json.dumps({
+            "items": [
+                {"slug": "chopin_ok", "license": "CC0 1.0"},
+                {"slug": "chopin_bad30", "license": "CC-BY-3.0"},
+            ]
+        }),
+        encoding="utf-8",
+    )
+    for sub in ("chopin_ok", "chopin_bad30", "chopin_missing"):
+        d = tmp_path / sub
+        d.mkdir()
+        (d / f"{sub}.musicxml").write_text("<score-partwise/>", encoding="utf-8")
+        (d / f"{sub}.json").write_text(
+            json.dumps({"composer": "Chopin, Fryderyk", "title": f"Mazurka Op. 7 No. 1 ({sub})"}),
+            encoding="utf-8",
+        )
+    idx._load_mutopia(tmp_path)
+    loaded_titles = [w["title"] for w in idx.works]
+    assert len(loaded_titles) == 1
+    assert "chopin_ok" in loaded_titles[0]

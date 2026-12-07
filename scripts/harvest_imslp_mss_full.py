@@ -47,11 +47,13 @@ import re
 import shutil
 import sqlite3
 import sys
+import threading
 import time
 import unicodedata
 import urllib.error
 import urllib.parse
 import urllib.request
+import zipfile
 from collections import Counter, defaultdict
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
@@ -219,14 +221,23 @@ def api_get(params: Dict[str, Any], retries: int = 4) -> Dict[str, Any]:
     return {}
 
 
-_HTTP_SESSION = requests.Session()
-_HTTP_SESSION.headers.update({"User-Agent": UA, "Accept": "application/json, image/*, */*"})
+_THREAD_LOCAL = threading.local()
+
+
+def _get_http_session() -> requests.Session:
+    sess = getattr(_THREAD_LOCAL, "http_session", None)
+    if sess is None:
+        sess = requests.Session()
+        sess.headers.update({"User-Agent": UA, "Accept": "application/json, image/*, */*"})
+        _THREAD_LOCAL.http_session = sess
+    return sess
 
 
 def http_get_bytes(url: str, timeout: int = 25, retries: int = 3) -> bytes:
+    sess = _get_http_session()
     for attempt in range(retries):
         try:
-            resp = _HTTP_SESSION.get(url, timeout=timeout)
+            resp = sess.get(url, timeout=timeout)
             resp.raise_for_status()
             return resp.content
         except Exception:
@@ -725,6 +736,78 @@ def is_eval_blocked(title: str, composer: str, eval_substrings: Set[str], vault_
     return None
 
 
+_FORBIDDEN_LICENSE_RE = re.compile(
+    r"(?:\b(?:by-nc|noc-nc|nc-nd|nc-sa|by-sa|by-nd|nc|sa|nd|inc)\b|"
+    r"non[- ]?commercial|share[- ]?alike|no[- ]?derivatives|"
+    r"in[- ]?copyright|inc/1\.0|rightsstatements\.org/vocab/inc|"
+    r"all\s+rights\s+reserved|3\.0)",
+    re.IGNORECASE,
+)
+
+_EXPLICIT_ALLOWED_LICENSE_RE = re.compile(
+    r"(?:publicdomain/mark/1\.0|public\s+domain\s+mark\s*1\.0|\bpdm[- ]?1\.0\b|"
+    r"publicdomain/zero/1\.0|\bcc0(?:[- ]?1\.0)?\b|"
+    r"creativecommons\.org/licenses/by/4\.0|\bcc[- ]?by[- ]?4\.0\b|"
+    r"\bmit\b|\bapache[- ]?2\.0\b|\bbsd\b)",
+    re.IGNORECASE,
+)
+
+_EXPLICIT_IIIF_ALLOWED_RE = re.compile(
+    r"(?:publicdomain/mark/1\.0|public\s+domain\s+mark\s*1\.0|\bpdm[- ]?1\.0\b|"
+    r"publicdomain/zero/1\.0|\bcc0(?:[- ]?1\.0)?\b|"
+    r"creativecommons\.org/licenses/by/4\.0|\bcc[- ]?by[- ]?4\.0\b)",
+    re.IGNORECASE,
+)
+
+
+def is_commercial_clean_license(license_str: str, *, iiif_only: bool = False) -> bool:
+    """Fail-closed license check: reject nc/sa/nd/3.0/inc and require explicit PDM 1.0 / CC0 / CC-BY-4.0."""
+    s = (license_str or "").strip()
+    if not s:
+        return False
+    if _FORBIDDEN_LICENSE_RE.search(s):
+        return False
+    pat = _EXPLICIT_IIIF_ALLOWED_RE if iiif_only else _EXPLICIT_ALLOWED_LICENSE_RE
+    return bool(pat.search(s))
+
+
+def _extract_mutopia_disk_license(fp: Path) -> str:
+    """Parse per-file license header from a Mutopia XML/MXL (or sibling .ly) without hardcoding CC0."""
+    texts: List[str] = []
+    try:
+        suf = fp.suffix.lower()
+        if suf == ".mxl":
+            with zipfile.ZipFile(fp, "r") as zf:
+                for name in zf.namelist():
+                    if name.lower().endswith((".xml", ".musicxml")) and "meta-inf" not in name.lower():
+                        texts.append(zf.read(name)[:16384].decode("utf-8", errors="ignore"))
+                        break
+        elif suf in (".xml", ".musicxml"):
+            with fp.open("rb") as fh:
+                texts.append(fh.read(16384).decode("utf-8", errors="ignore"))
+        sib_ly = fp.with_suffix(".ly")
+        if sib_ly.is_file():
+            with sib_ly.open("rb") as fh:
+                texts.append(fh.read(8192).decode("utf-8", errors="ignore"))
+    except Exception:
+        return ""
+    for txt in texts:
+        m = re.search(r"<rights[^>]*>([^<]+)</rights>", txt, re.I)
+        if m:
+            return m.group(1).strip()
+        m_ly = re.search(r'copyright\s*=\s*"([^"]+)"', txt, re.I)
+        if m_ly:
+            return m_ly.group(1).strip()
+    return ""
+
+
+def _write_atomic_text(path: Path, text: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(path.name + ".tmp")
+    tmp.write_text(text, encoding="utf-8")
+    os.replace(tmp, path)
+
+
 def build_local_digital_index() -> Tuple[
     Dict[Tuple[str, str], List[Dict[str, Any]]],
     Dict[str, List[Dict[str, Any]]],
@@ -752,8 +835,7 @@ def build_local_digital_index() -> Tuple[
             return
         if source not in ALLOW_DIGITAL_SOURCES:
             return
-        lic_low = (license_spdx or "").lower()
-        if "nc" in lic_low and "no-nc" not in lic_low:
+        if not is_commercial_clean_license(license_spdx, iiif_only=False):
             return
         sur = norm_surname(composer)
         if not sur or len(sur) < 3:
@@ -822,7 +904,7 @@ def build_local_digital_index() -> Tuple[
                 if not ln.strip():
                     continue
                 r = json.loads(ln)
-                if not r.get("commercial_use_allowed", True):
+                if not r.get("commercial_use_allowed", False):
                     continue
                 pstr = str(r.get("path", ""))
                 comp = str(r.get("composer") or "")
@@ -864,18 +946,21 @@ def build_local_digital_index() -> Tuple[
                     str(fp),
                 )
 
-    # 3. Supplement with Mutopia .mxl/.musicxml/.xml on disk if present
+    # 3. Supplement with Mutopia .mxl/.musicxml/.xml on disk if present (per-file license header required; never hardcode CC0!)
     for mdir in MUTOPIA_DIRS:
         if not mdir.is_dir():
             continue
         for ext in ("*.mxl", "*.musicxml", "*.xml"):
             for fp in mdir.rglob(ext):
+                parsed_lic = _extract_mutopia_disk_license(fp)
+                if not is_commercial_clean_license(parsed_lic, iiif_only=False):
+                    continue
                 comp = fp.parent.parent.name.replace("_", " ") if len(fp.parts) >= 3 else ""
                 _add_entry(
                     f"mutopia_{fp.stem}",
                     "mutopia_disk",
                     fp.suffix.lstrip("."),
-                    "CC0-1.0",
+                    parsed_lic,
                     comp,
                     fp.stem.replace("_", " "),
                     str(fp),
@@ -970,7 +1055,7 @@ def resolve_onb_manifest_url(url: str) -> str:
         return url
     try:
         eff = url.replace("http://", "https://")
-        resp = _HTTP_SESSION.get(eff, timeout=20, allow_redirects=True)
+        resp = _get_http_session().get(eff, timeout=20, allow_redirects=True)
         final_url = resp.url
         html = resp.text
 
@@ -990,7 +1075,7 @@ def resolve_onb_manifest_url(url: str) -> str:
                 "https://obv-at-oenb.alma.exlibrisgroup.com/view/sru/43ACC_ONB"
                 f"?version=1.2&operation=searchRetrieve&recordSchema=marcxml&query=alma.other_system_number={ac_num}"
             )
-            sru_xml = _HTTP_SESSION.get(sru_url, timeout=20).text
+            sru_xml = _get_http_session().get(sru_url, timeout=20).text
             m_rep2 = re.search(r"https?://data\.onb\.ac\.at/rep/([A-Za-z0-9_+.-]+)", sru_xml)
             if m_rep2:
                 return f"https://api.onb.ac.at/iiif/presentation/v3/manifest/{m_rep2.group(1)}"
@@ -1016,8 +1101,7 @@ def verify_iiif_manifest_and_extract_canvases(
         raw_bytes = http_get_bytes(eff_url, timeout=25)
         raw_txt = raw_bytes.decode("utf-8", errors="ignore")
         if manifest_cache_path:
-            manifest_cache_path.parent.mkdir(parents=True, exist_ok=True)
-            manifest_cache_path.write_text(raw_txt, encoding="utf-8")
+            _write_atomic_text(manifest_cache_path, raw_txt)
 
     try:
         mj = json.loads(raw_txt)
@@ -1038,23 +1122,29 @@ def verify_iiif_manifest_and_extract_canvases(
                 break
     low_r = rights.lower()
 
-    # Programmatic host-specific rights gates
+    # Programmatic host-specific + fail-closed universal rights gates:
+    # Reject nc/sa/nd/3.0/inc and require explicit PDM 1.0 / CC0 / CC-BY-4.0 across ALL libraries.
+    explicit_ok = is_commercial_clean_license(rights, iiif_only=True)
     if library == "BSB":
-        if not ("publicdomain/mark/1.0" in low_r or "zero/1.0" in low_r or "public domain mark 1.0" in low_r):
+        if not explicit_ok:
             return [], rights[:200], False, "bsb_not_pdm10"
         if has_noc_nc:
             return [], rights[:200], False, "bsb_noc_nc"
     elif library == "ONB":
         if has_noc_nc:
             return [], rights[:200], False, "onb_has_noc_nc"
+        if not explicit_ok:
+            return [], rights[:200], False, "onb_not_commercial_clean"
     elif library == "Wienbibliothek":
-        if not ("publicdomain/mark/1.0" in low_r or "public domain mark 1.0" in low_r or "pdm" in low_r or "publicdomain/mark/1.0" in raw_low):
-            return [], rights[:200], False, "wien_not_pdm10"
         if has_noc_nc:
             return [], rights[:200], False, "wien_noc_nc"
+        if not explicit_ok:
+            return [], rights[:200], False, "wien_not_pdm10"
     else:
-        if has_noc_nc or "in copyright" in low_r:
+        if has_noc_nc or _FORBIDDEN_LICENSE_RE.search(low_r):
             return [], rights[:200], False, "rights_nc_or_copyright"
+        if not explicit_ok:
+            return [], rights[:200], False, "rights_missing_explicit_pd"
 
     img_urls: List[str] = []
     # IIIF v2
@@ -1220,7 +1310,12 @@ def download_top_paired_works(
             idx, u = idx_url
             out_jpg = work_img_dir / f"c{idx:04d}.jpg"
             if out_jpg.is_file() and out_jpg.stat().st_size > 5000:
-                return str(out_jpg)
+                try:
+                    with out_jpg.open("rb") as fh:
+                        if fh.read(2) == b"\xff\xd8":
+                            return str(out_jpg)
+                except OSError:
+                    pass
             # Try requested URL (e.g. /full/1536,/0/default.jpg), then fall back to /full/full/0/default.jpg
             urls_to_try = [u]
             if "/full/1536,/0/default.jpg" in u:
@@ -1228,7 +1323,7 @@ def download_top_paired_works(
             for cand_u in urls_to_try:
                 try:
                     data = http_get_bytes(cand_u, timeout=25, retries=2)
-                    if len(data) < 5000:
+                    if len(data) < 5000 or data[:2] != b"\xff\xd8":
                         continue
                     tmp_jpg = out_jpg.with_suffix(".jpg.tmp")
                     tmp_jpg.write_bytes(data)
@@ -1283,9 +1378,9 @@ def download_top_paired_works(
             flush=True,
         )
 
-    OUT_PAIRED_MANIFEST.write_text(
+    _write_atomic_text(
+        OUT_PAIRED_MANIFEST,
         "\n".join(json.dumps(r, ensure_ascii=False) for r in paired_rows) + ("\n" if paired_rows else ""),
-        encoding="utf-8",
     )
     dl_summary = {
         "eligible_new_candidates": len(eligible),
@@ -1296,7 +1391,7 @@ def download_top_paired_works(
         "skip_reasons": dict(skip_reasons),
         "paired_manifest": str(OUT_PAIRED_MANIFEST),
     }
-    OUT_DOWNLOAD_SUMMARY.write_text(json.dumps(dl_summary, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    _write_atomic_text(OUT_DOWNLOAD_SUMMARY, json.dumps(dl_summary, indent=2, ensure_ascii=False) + "\n")
     return dl_summary
 
 
@@ -1487,13 +1582,13 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             })
 
     # 7. Write crosswalk & GOLD W2 candidates
-    OUT_FULL_ALLOWLISTED.write_text(
+    _write_atomic_text(
+        OUT_FULL_ALLOWLISTED,
         "\n".join(json.dumps(r, ensure_ascii=False) for r in all_allowlisted_mss) + ("\n" if all_allowlisted_mss else ""),
-        encoding="utf-8",
     )
-    OUT_CANDIDATES.write_text(
+    _write_atomic_text(
+        OUT_CANDIDATES,
         "\n".join(json.dumps(r, ensure_ascii=False) for r in gold_candidates) + ("\n" if gold_candidates else ""),
-        encoding="utf-8",
     )
 
     # 8. Download top verified 19c-20c paired (canvases + MusicXML)
@@ -1535,7 +1630,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         },
         "elapsed_s": round(time.perf_counter() - t0, 2),
     }
-    OUT_FULL_SUMMARY.write_text(json.dumps(summary, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    _write_atomic_text(OUT_FULL_SUMMARY, json.dumps(summary, indent=2, ensure_ascii=False) + "\n")
 
     print(f"\n[DONE] IMSLP Full Category:Manuscripts Crosswalk complete in {summary['elapsed_s']}s!", flush=True)
     print(f"  Total pages parsed:       {summary['total_pages_parsed']} (new={summary['new_category_manuscripts_wikitext_scanned']})", flush=True)
