@@ -27,12 +27,14 @@ import difflib
 import heapq
 import json
 import math
+import os
 import statistics
+import subprocess
 import sys
 import tempfile
 import time
 from pathlib import Path
-from typing import Any, Dict, Iterator, List, Optional, Sequence, Tuple
+from typing import Any, Dict, Iterator, List, Optional, Sequence, Tuple, Union
 
 from PIL import Image
 import torch
@@ -295,9 +297,8 @@ def _allowed_ids_for_state(state: Any, vocab_size: int) -> List[int]:
             allow_ids.discard(cyc_id)
 
     after_bar = bool(state.recent) and (state.recent[-1] in grammar.BAR_LIKES)
-    is_full_state = isinstance(state, bekern_full.BekernFullGrammarState)
     can_end_sys = (
-        bool(eos_ok or (after_bar and (not is_full_state or state.can_emit_eos())))
+        bool(eos_ok or (after_bar and state.can_emit_eos()))
         and (not state.has_open_tuplet())
         and (not state.in_text_span)
     )
@@ -356,8 +357,13 @@ def _topk_allowed_log_probs(
     if row_lp.device.type == "cpu":
         lp_vals = row_lp.tolist()
         top_ids = heapq.nlargest(k_take, allowed, key=lp_vals.__getitem__)
-        if top_ids and all(math.isfinite(lp_vals[tid]) for tid in top_ids):
-            return [(float(lp_vals[tid]), int(tid)) for tid in top_ids]
+        finite_pairs = [
+            (float(lp_vals[tid]), int(tid))
+            for tid in top_ids
+            if math.isfinite(lp_vals[tid])
+        ]
+        if finite_pairs:
+            return finite_pairs
 
     idx_t = torch.tensor(allowed, dtype=torch.long, device=row_logits.device)
     sub_logits = row_logits.index_select(0, idx_t)
@@ -365,10 +371,12 @@ def _topk_allowed_log_probs(
         return None
     sub_lp = row_lp.index_select(0, idx_t)
     top_vals, top_pos = torch.topk(sub_lp, k=k_take, dim=-1)
-    return [
+    pairs = [
         (float(val_t), int(allowed[int(pos_t)]))
         for val_t, pos_t in zip(top_vals.tolist(), top_pos.tolist())
+        if math.isfinite(float(val_t))
     ]
+    return pairs if pairs else None
 
 
 def _advance_grammar_state(
@@ -378,7 +386,11 @@ def _advance_grammar_state(
     vocab_size: Optional[int] = None,
 ) -> grammar.PrefixState:
     """Advance ``PrefixState`` by ``tok_id``; reset cleanly on ``sys_id``."""
-    vsz = int(vocab_size) if vocab_size is not None else (len(state.vocab_map) + 4)
+    if vocab_size is not None:
+        vsz = int(vocab_size)
+    else:
+        state_vsz = getattr(state, "vocab_size", None)
+        vsz = int(state_vsz) if state_vsz is not None else (len(state.vocab_map) + 4)
     pad_id, bos_id, eos_id, sys_id, tok_to_id, id_to_tok = _vocab_spec(vsz)
     if tok_id in (pad_id, bos_id, eos_id):
         return state
@@ -620,6 +632,11 @@ def _beam_repair_measure(
     If no beam closes a bar within ``max_bar_toks``, returns ``(None, None, kv0, -inf)``.
     """
     _, _, eos_id, sys_id, _, id_to_tok = _vocab_spec(vocab_size)
+    _forbidden_text_open_ids = (
+        frozenset(tid for tid in bekern_full.TEXT_SPAN_OPEN_TOKEN_IDS if 0 <= tid < vocab_size)
+        if _is_bekern_full_vocab(vocab_size)
+        else frozenset()
+    )
     trig_t = torch.tensor([[trigger_id]], dtype=torch.long, device=device)
     logits0, _, kv0 = model.decode_tokens(
         trig_t,
@@ -668,7 +685,7 @@ def _beam_repair_measure(
             if use_grammar:
                 allowed = [
                     tid for tid in _allowed_ids_for_state(beam_state, vocab_size)
-                    if tid != eos_id and tid != sys_id
+                    if tid != eos_id and tid != sys_id and tid not in _forbidden_text_open_ids
                 ]
                 if allowed:
                     top_pairs = _topk_allowed_log_probs(row_logits, row_lp, allowed, k_per_beam)
@@ -680,13 +697,15 @@ def _beam_repair_measure(
                 masked_lp = row_lp.clone()
                 masked_lp[eos_id] = float("-inf")
                 masked_lp[sys_id] = float("-inf")
-                k_take = min(k_per_beam, max(1, vocab_size - 2))
+                for _ftid in _forbidden_text_open_ids:
+                    masked_lp[_ftid] = float("-inf")
+                k_take = min(k_per_beam, max(1, vocab_size - 2 - len(_forbidden_text_open_ids)))
                 top_vals, top_ids = torch.topk(masked_lp, k=k_take, dim=-1)
                 for val_t, tid_t in zip(top_vals.tolist(), top_ids.tolist()):
                     if float(val_t) == float("-inf"):
                         continue
                     tid_int = int(tid_t)
-                    if tid_int == eos_id or tid_int == sys_id:
+                    if tid_int == eos_id or tid_int == sys_id or tid_int in _forbidden_text_open_ids:
                         continue
                     candidates.append((beam_lp + float(val_t), i, tid_int))
 
@@ -698,7 +717,7 @@ def _beam_repair_measure(
         next_parents: List[int] = []
 
         for rank, (raw_lp, parent_i, tok_id) in enumerate(candidates):
-            if tok_id == eos_id or tok_id == sys_id:
+            if tok_id == eos_id or tok_id == sys_id or tok_id in _forbidden_text_open_ids:
                 continue
             p_toks, _, p_state = active_beams[parent_i]
             new_toks = p_toks + [tok_id]
@@ -1078,6 +1097,16 @@ def apply_raw_decode_overrides(args: Any, model: Optional[Any] = None) -> bool:
         args.struct_mbr = False
     if hasattr(args, "measure_beam_size"):
         args.measure_beam_size = 1
+    if hasattr(args, "tta_scales"):
+        args.tta_scales = None
+    if hasattr(args, "ilms_alpha"):
+        args.ilms_alpha = 0.0
+    if hasattr(args, "beam_size"):
+        args.beam_size = 1
+    if hasattr(args, "ttt_mode"):
+        args.ttt_mode = "none"
+    if hasattr(args, "enforce_declared_staff_cap"):
+        args.enforce_declared_staff_cap = False
     args.min_max_dim = 0
     args.mode_gate_thresh = 0.0
     args.skip_dup_sys_trunc = True
@@ -1118,6 +1147,103 @@ def _build_decode_guard_cfg(args: Any) -> Optional[_dflags.DecodeGuardConfig]:
 
 
 @torch.no_grad()
+def _init_decode_out_extra(
+    model: Any,
+    router_info: Dict[str, Any],
+    batch_size: int,
+    device: torch.device,
+    *,
+    batch_idx: Optional[int] = None,
+) -> Optional[Dict[str, Any]]:
+    """Build ``out_extra`` dict for ``band_bias_alpha`` / ``eos_progress_gate`` models."""
+    if (
+        getattr(model, "band_bias_alpha", None) is None
+        and getattr(model, "eos_progress_gate", None) is None
+    ):
+        return None
+    extra: Dict[str, Any] = {
+        "sys_emitted_offset": torch.zeros(batch_size, dtype=torch.float32, device=device),
+        "staves_emitted_offset": torch.zeros(batch_size, dtype=torch.float32, device=device),
+    }
+
+    def _slice_b(t: torch.Tensor) -> torch.Tensor:
+        if batch_idx is not None and t.ndim >= 1 and int(t.shape[0]) > batch_idx:
+            return t[batch_idx : batch_idx + 1]
+        return t
+
+    if (
+        router_info.get("vprofile_sys_pred") is not None
+        and router_info.get("vprofile_staves_pred") is not None
+    ):
+        vp_sys = _slice_b(router_info["vprofile_sys_pred"])
+        vp_st = _slice_b(router_info["vprofile_staves_pred"])
+        extra["vprofile_struct"] = (vp_sys, vp_st)
+        extra["band_n_sys_est"] = vp_sys.detach()
+    elif router_info.get("sys_count_pred") is not None:
+        sc = router_info["sys_count_pred"]
+        if isinstance(sc, torch.Tensor):
+            extra["band_n_sys_est"] = _slice_b(sc).detach()
+        else:
+            vals = sc if isinstance(sc, (list, tuple)) else [sc]
+            if batch_idx is not None and len(vals) > batch_idx:
+                vals = [vals[batch_idx]]
+            extra["band_n_sys_est"] = torch.tensor(
+                [float(v) for v in vals], dtype=torch.float32, device=device
+            )
+    if router_info.get("mem_y_norm") is not None:
+        extra["mem_y_norm"] = _slice_b(router_info["mem_y_norm"])
+    return extra
+
+
+def _expand_decode_out_extra(
+    base_extra: Optional[Dict[str, Any]],
+    n_active: int,
+    sys_counts: Sequence[int],
+    staff_def_counts: Sequence[int],
+    device: torch.device,
+) -> Optional[Dict[str, Any]]:
+    """Expand a single-item ``out_extra`` to ``n_active`` beam hypotheses."""
+    if base_extra is None:
+        return None
+    out: Dict[str, Any] = {
+        "sys_emitted_offset": torch.tensor(sys_counts, dtype=torch.float32, device=device),
+        "staves_emitted_offset": torch.tensor(staff_def_counts, dtype=torch.float32, device=device),
+    }
+
+    def _exp(t: torch.Tensor) -> torch.Tensor:
+        if t.ndim >= 1 and int(t.shape[0]) == 1 and n_active != 1:
+            return t.expand(n_active, *t.shape[1:])
+        return t
+
+    if "vprofile_struct" in base_extra:
+        vp_s, vp_st = base_extra["vprofile_struct"]
+        out["vprofile_struct"] = (_exp(vp_s), _exp(vp_st))
+    if "band_n_sys_est" in base_extra:
+        out["band_n_sys_est"] = _exp(base_extra["band_n_sys_est"])
+    if "mem_y_norm" in base_extra:
+        out["mem_y_norm"] = _exp(base_extra["mem_y_norm"])
+    return out
+
+
+def _decode_tokens_step(
+    model: Any,
+    tgt_ids: torch.Tensor,
+    *,
+    out_extra: Optional[Dict[str, Any]] = None,
+    **dec_kwargs: Any,
+) -> Tuple[torch.Tensor, Any, Any]:
+    """Call ``model._decode_tokens_impl(..., out_extra=out_extra)`` when active, else ``model.decode_tokens``."""
+    if out_extra is not None and hasattr(model, "_decode_tokens_impl"):
+        logits, mtp_logits, _sys_y, _text_logits, new_past_kvs = model._decode_tokens_impl(
+            tgt_ids,
+            apply_tok_dropout=False,
+            out_extra=out_extra,
+            **dec_kwargs,
+        )
+        return logits, mtp_logits, new_past_kvs
+    return model.decode_tokens(tgt_ids, **dec_kwargs)
+
+
 def _apply_text_mode_gate_logits(
     row_l: torch.Tensor,
     text_open_ids: Sequence[int],
@@ -1143,6 +1269,7 @@ def generate_constrained(
     return_info: bool = False,
     decode_guard_cfg: Optional[_dflags.DecodeGuardConfig] = None,
     expected_sys_count: Optional[Union[float, Sequence[float]]] = None,
+    enforce_declared_staff_cap: bool = False,
 ) -> Any:
     """KV-cached greedy decoding with per-item ``grammar.PrefixState`` masking.
 
@@ -1201,7 +1328,15 @@ def generate_constrained(
         else None
     )
     finished = [False] * B
-    states = [_make_grammar_state(vocab_size, strict=strict, vocab_map=tok_to_id) for _ in range(B)]
+    states = [
+        _make_grammar_state(
+            vocab_size,
+            strict=strict,
+            vocab_map=tok_to_id,
+            enforce_declared_staff_cap=enforce_declared_staff_cap,
+        )
+        for _ in range(B)
+    ]
     out_tokens: List[torch.Tensor] = [cur_ids]
     can_decode_text = (
         _is_bekern_full_vocab(vocab_size)
@@ -1220,9 +1355,11 @@ def generate_constrained(
         if _has_text_mode_gate
         else []
     )
-    _mode_gate_conf_thresh = float(getattr(model.cfg, "mode_gate_conf_thresh", 0.70))
+    _mode_gate_conf_thresh = float(getattr(model.cfg, "mode_gate_conf_thresh", 0.75))
     text_spans_per_batch: List[List[List[int]]] = [[] for _ in range(B)]
     pending_close = [False] * B
+    staff_def_id: Optional[int] = tok_to_id.get("<staff-def>")
+    gen_extra = _init_decode_out_extra(model, router_info, B, device)
 
     for _ in range(max_len):
         dec_kwargs: Dict[str, Any] = dict(
@@ -1233,9 +1370,22 @@ def generate_constrained(
         )
         if past_kvs is None and coord_feat is not None:
             dec_kwargs["coord_feat"] = coord_feat
-        logits, _, past_kvs = model.decode_tokens(cur_ids, **dec_kwargs)
-        step_logits = logits[:, -1, :]  # (B, V)
+        logits, _, past_kvs = _decode_tokens_step(
+            model, cur_ids, out_extra=gen_extra, **dec_kwargs
+        )
+        if gen_extra is not None:
+            cur_1d = cur_ids.squeeze(1)
+            gen_extra["sys_emitted_offset"] = gen_extra["sys_emitted_offset"] + (
+                cur_1d == sys_id
+            ).to(torch.float32)
+            if staff_def_id is not None:
+                gen_extra["staves_emitted_offset"] = gen_extra["staves_emitted_offset"] + (
+                    cur_1d == int(staff_def_id)
+                ).to(torch.float32)
+        step_logits = logits[:, -1, :].float().cpu()  # (B, V)
         gate_probs = getattr(model, "_last_text_gate_prob", None) if _text_open_ids_list else None
+        if isinstance(gate_probs, torch.Tensor):
+            gate_probs = gate_probs.float().cpu()
         next_ids: List[int] = []
         for b in range(B):
             if finished[b]:
@@ -1368,6 +1518,7 @@ def generate_conf_gated_ilms(
     return_stats: bool = True,
     decode_guard_cfg: Optional[_dflags.DecodeGuardConfig] = None,
     expected_sys_count: Optional[Union[float, Sequence[float]]] = None,
+    enforce_declared_staff_cap: bool = False,
 ) -> Any:
     """KV-cached greedy/FSA decoding with promoted ``i13-18b`` confidence-gated lazy ILMS.
 
@@ -1408,7 +1559,12 @@ def generate_conf_gated_ilms(
     vocab_size = int(model.cfg.vocab_size)
     _, bos_id, eos_id, sys_id, tok_to_id, id_to_tok = _vocab_spec(vocab_size)
     state = (
-        _make_grammar_state(vocab_size, strict=strict_grammar, vocab_map=tok_to_id)
+        _make_grammar_state(
+            vocab_size,
+            strict=strict_grammar,
+            vocab_map=tok_to_id,
+            enforce_declared_staff_cap=enforce_declared_staff_cap,
+        )
         if use_grammar
         else None
     )
@@ -1471,7 +1627,7 @@ def generate_conf_gated_ilms(
         if _has_text_mode_gate
         else []
     )
-    _mode_gate_conf_thresh = float(getattr(model.cfg, "mode_gate_conf_thresh", 0.70))
+    _mode_gate_conf_thresh = float(getattr(model.cfg, "mode_gate_conf_thresh", 0.75))
     text_spans: List[List[int]] = []
     pending_close = False
 
@@ -1628,6 +1784,8 @@ def generate_mtp_spec(
     measure_beam_lp: Optional[float] = 2.0,
     decode_guard_cfg: Optional[_dflags.DecodeGuardConfig] = None,
     expected_sys_count: Optional[Union[float, Sequence[float]]] = None,
+    enforce_declared_staff_cap: bool = False,
+    use_mtp: bool = True,
 ) -> Any:
     """MTP-k self-speculative KV-cached decoding using ``model.mtp_heads``.
 
@@ -1662,6 +1820,10 @@ def generate_mtp_spec(
         tot_triggers = 0
         tot_repaired = 0
         last_router_info: Dict[str, Any] = {}
+        all_text_spans: List[List[List[int]]] = [[] for _ in range(B)]
+        any_text_spans = False
+        all_sys_preds: List[Any] = [None] * B
+        any_sys_preds = False
         for b in range(B):
             s_b, st_b = generate_mtp_spec(
                 model,
@@ -1681,6 +1843,8 @@ def generate_mtp_spec(
                     if isinstance(expected_sys_count, (list, tuple))
                     else expected_sys_count
                 ),
+                enforce_declared_staff_cap=enforce_declared_staff_cap,
+                use_mtp=use_mtp,
             )
             seqs_b.append(s_b[0])
             tot_prop += int(st_b["draft_proposed"])
@@ -1688,7 +1852,19 @@ def generate_mtp_spec(
             tot_passes += int(st_b["verify_passes"])
             tot_triggers += int(st_b.get("measure_beam_triggers", 0))
             tot_repaired += int(st_b.get("measure_beam_repaired", 0))
-            last_router_info = st_b.get("router_info", {})
+            ri_b = st_b.get("router_info", {}) or {}
+            last_router_info = ri_b
+            if "text_spans" in ri_b:
+                all_text_spans[b] = ri_b["text_spans"]
+                any_text_spans = True
+            if "sys_count_pred" in ri_b:
+                all_sys_preds[b] = ri_b["sys_count_pred"]
+                any_sys_preds = True
+        merged_router_info = dict(last_router_info)
+        if any_text_spans:
+            merged_router_info["text_spans"] = all_text_spans
+        if any_sys_preds:
+            merged_router_info["sys_count_pred"] = all_sys_preds
         max_out = max(int(s.shape[0]) for s in seqs_b)
         seq = torch.full((B, max_out), pad_id, dtype=torch.long, device=device)
         for b, s in enumerate(seqs_b):
@@ -1696,7 +1872,7 @@ def generate_mtp_spec(
         elapsed = max(1e-6, time.perf_counter() - t0)
         total_gen_toks = int((seq[:, 1:] != pad_id).sum().item())
         stats = {
-            "mtp_k": 1 + len(model.mtp_heads),
+            "mtp_k": 1 + (len(model.mtp_heads) if use_mtp else 0),
             "draft_proposed": tot_prop,
             "draft_accepted": tot_acc,
             "acceptance_rate": round(tot_acc / tot_prop, 6) if tot_prop > 0 else None,
@@ -1707,7 +1883,7 @@ def generate_mtp_spec(
             "tokens_per_sec": round(total_gen_toks / elapsed, 2),
             "measure_beam_triggers": tot_triggers,
             "measure_beam_repaired": tot_repaired,
-            "router_info": last_router_info,
+            "router_info": merged_router_info,
         }
         return (seq, stats) if return_stats else seq
 
@@ -1729,7 +1905,7 @@ def generate_mtp_spec(
     sys_preds = _extract_sys_count_pred(aux_enc, B)
     if sys_preds is not None:
         router_info["sys_count_pred"] = sys_preds[0] if B == 1 else sys_preds
-    n_mtp = len(model.mtp_heads)
+    n_mtp = len(model.mtp_heads) if use_mtp else 0
 
     guards: Optional[List[_dflags.DecodeGuardState]] = None
     rest_ids: Tuple[int, ...] = ()
@@ -1790,11 +1966,19 @@ def generate_mtp_spec(
         if _has_text_mode_gate
         else []
     )
-    _mode_gate_conf_thresh = float(getattr(model.cfg, "mode_gate_conf_thresh", 0.70))
+    _mode_gate_conf_thresh = float(getattr(model.cfg, "mode_gate_conf_thresh", 0.75))
     text_spans_per_batch: List[List[List[int]]] = [[] for _ in range(B)]
     pending_close = [False] * B
     states = (
-        [_make_grammar_state(vocab_size, strict=strict_grammar, vocab_map=tok_to_id) for _ in range(B)]
+        [
+            _make_grammar_state(
+                vocab_size,
+                strict=strict_grammar,
+                vocab_map=tok_to_id,
+                enforce_declared_staff_cap=enforce_declared_staff_cap,
+            )
+            for _ in range(B)
+        ]
         if (use_grammar or use_measure_beam)
         else None
     )
@@ -1806,6 +1990,10 @@ def generate_mtp_spec(
     bar_start_state: Optional[grammar.PrefixState] = (
         states[0].copy() if (use_measure_beam and states is not None) else None
     )
+    bar_start_guard: Optional[_dflags.DecodeGuardState] = (
+        guards[0].copy() if (use_measure_beam and guards is not None) else None
+    )
+    bar_start_n_spans: int = len(text_spans_per_batch[0]) if use_measure_beam else 0
     measure_beam_triggers = 0
     measure_beam_repaired = 0
     header_guard = (
@@ -1882,7 +2070,7 @@ def generate_mtp_spec(
 
     def _commit_token(tok: torch.Tensor) -> bool:
         """Append ``tok``, advance grammar state, and return True if measure-beam triggers."""
-        nonlocal bar_idx, bar_start_idx, bar_start_state
+        nonlocal bar_idx, bar_start_idx, bar_start_state, bar_start_guard, bar_start_n_spans
         out_tokens.append(tok.unsqueeze(1))
         trigger_repair = False
         for b in range(B):
@@ -1919,6 +2107,8 @@ def generate_mtp_spec(
                         bar_idx += 1
                         bar_start_idx = len(out_tokens)
                         bar_start_state = states[0].copy()
+                        bar_start_guard = guards[0].copy() if guards is not None else None
+                        bar_start_n_spans = len(text_spans_per_batch[0])
                 else:
                     states[0] = _advance_grammar_state(
                         states[0], tid, strict=strict_grammar, vocab_size=vocab_size
@@ -1926,6 +2116,8 @@ def generate_mtp_spec(
                     if tid == sys_id or states[0].header_open:
                         bar_start_idx = len(out_tokens)
                         bar_start_state = states[0].copy()
+                        bar_start_guard = guards[0].copy() if guards is not None else None
+                        bar_start_n_spans = len(text_spans_per_batch[0])
             elif use_grammar:
                 states[b] = _advance_grammar_state(
                     states[b], tid, strict=strict_grammar, vocab_size=vocab_size
@@ -1974,6 +2166,8 @@ def generate_mtp_spec(
         return drafts_out
 
     # Step 0 (prefill BOS): get first verified token + initial M drafts.
+    staff_def_id: Optional[int] = tok_to_id.get("<staff-def>")
+    gen_extra = _init_decode_out_extra(model, router_info, B, device)
     init_kvs: Optional[Any] = (
         model.precompute_cross_kv(mem, coord_feat=coord_feat)
         if hasattr(model, "precompute_cross_kv")
@@ -1987,7 +2181,9 @@ def generate_mtp_spec(
     )
     if init_kvs is None and coord_feat is not None:
         step0_kwargs["coord_feat"] = coord_feat
-    logits0, mtp0, past_kvs = model.decode_tokens(bos, **step0_kwargs)
+    logits0, mtp0, past_kvs = _decode_tokens_step(
+        model, bos, out_extra=gen_extra, **step0_kwargs
+    )
     base_cross_kvs: List[Tuple[torch.Tensor, torch.Tensor]] = (
         _extract_cross_kvs(past_kvs, expand_beam=measure_beam_size)
         if use_measure_beam
@@ -2011,7 +2207,7 @@ def generate_mtp_spec(
 
     def _apply_measure_repair(cur_kv: List[Any]) -> None:
         nonlocal gen_len, past_kvs, cur_tok, drafts
-        nonlocal bar_idx, bar_start_idx, bar_start_state
+        nonlocal bar_idx, bar_start_idx, bar_start_state, bar_start_guard, bar_start_n_spans
         nonlocal measure_beam_triggers, measure_beam_repaired
         assert states is not None and bar_start_state is not None
         measure_beam_triggers += 1
@@ -2042,6 +2238,14 @@ def generate_mtp_spec(
             ]
             gen_len = len(out_tokens) - 1
             states[0] = best_state
+            if guards is not None and bar_start_guard is not None:
+                guards[0] = bar_start_guard.copy()
+                for _bt in best_toks:
+                    if _bt != eos_id:
+                        guards[0].update(id_to_tok.get(_bt))
+            if can_decode_text:
+                del text_spans_per_batch[0][bar_start_n_spans:]
+                pending_close[0] = False
             if best_toks[-1] == eos_id:
                 finished[0] = True
                 past_kvs = kv0
@@ -2071,6 +2275,8 @@ def generate_mtp_spec(
         bar_idx += 1
         bar_start_idx = len(out_tokens)
         bar_start_state = states[0].copy()
+        bar_start_guard = guards[0].copy() if guards is not None else None
+        bar_start_n_spans = len(text_spans_per_batch[0])
 
     # Invariant at top of loop:
     #   - out_tokens has [BOS, tok_1, ..., tok_{gen_len}]
@@ -2087,8 +2293,23 @@ def generate_mtp_spec(
         else:
             verify_ids = cur_tok.unsqueeze(1)  # (B, 1)
 
-        v_logits, v_mtp, new_past_kvs = model.decode_tokens(
+        if gen_extra is not None:
+            # Compute exact emitted counts strictly before verify_ids (out_tokens[:-1])
+            # so partial draft rejections and measure-beam rewinds stay exact.
+            if len(out_tokens) > 1:
+                prefix_t = torch.cat(out_tokens[:-1], dim=1)  # (B, gen_len)
+                gen_extra["sys_emitted_offset"] = (prefix_t == sys_id).sum(dim=1).to(torch.float32)
+                if staff_def_id is not None:
+                    gen_extra["staves_emitted_offset"] = (
+                        (prefix_t == int(staff_def_id)).sum(dim=1).to(torch.float32)
+                    )
+            else:
+                gen_extra["sys_emitted_offset"] = torch.zeros(B, dtype=torch.float32, device=device)
+                gen_extra["staves_emitted_offset"] = torch.zeros(B, dtype=torch.float32, device=device)
+        v_logits, v_mtp, new_past_kvs = _decode_tokens_step(
+            model,
             verify_ids,
+            out_extra=gen_extra,
             memory=None,
             return_mtp=(n_mtp > 0),
             past_kvs=past_kvs,
@@ -2098,7 +2319,11 @@ def generate_mtp_spec(
         # _select_constrained_token hits its zero-allocation CPU fast path.
         v_logits_cpu = v_logits.float().cpu()
         v_gate_seq = getattr(model, "_last_text_gate_probs_seq", None) if _text_open_ids_list else None
+        if isinstance(v_gate_seq, torch.Tensor):
+            v_gate_seq = v_gate_seq.float().cpu()
         v_gate_last = getattr(model, "_last_text_gate_prob", None) if _text_open_ids_list else None
+        if isinstance(v_gate_last, torch.Tensor):
+            v_gate_last = v_gate_last.float().cpu()
         verify_passes += 1
         draft_proposed += m
 
@@ -2274,6 +2499,7 @@ def generate_beam(
     return_info: bool = False,
     decode_guard_cfg: Optional[_dflags.DecodeGuardConfig] = None,
     expected_sys_count: Optional[Union[float, Sequence[float]]] = None,
+    enforce_declared_staff_cap: bool = False,
 ) -> Any:
     """KV-cached, length-normalized, FSA-grammar-constrained beam search.
 
@@ -2344,7 +2570,7 @@ def generate_beam(
         if _has_text_mode_gate
         else []
     )
-    _mode_gate_conf_thresh = float(getattr(model.cfg, "mode_gate_conf_thresh", 0.70))
+    _mode_gate_conf_thresh = float(getattr(model.cfg, "mode_gate_conf_thresh", 0.75))
     text_spans_per_batch: List[List[List[int]]] = [[] for _ in range(B)]
 
     best_seqs: List[List[int]] = []
@@ -2364,6 +2590,8 @@ def generate_beam(
             if hasattr(model, "precompute_cross_kv")
             else None
         )
+        staff_def_id: Optional[int] = tok_to_id.get("<staff-def>")
+        base_extra_b = _init_decode_out_extra(model, router_info, 1, device, batch_idx=b)
         prefill_kwargs: Dict[str, Any] = dict(
             memory=mem_b if init_kvs0 is None else None,
             return_mtp=False,
@@ -2372,8 +2600,12 @@ def generate_beam(
         )
         if init_kvs0 is None and coord_feat_b is not None:
             prefill_kwargs["coord_feat"] = coord_feat_b
-        logits0, _, past_kvs0 = model.decode_tokens(bos_b, **prefill_kwargs)
+        logits0, _, past_kvs0 = _decode_tokens_step(
+            model, bos_b, out_extra=base_extra_b, **prefill_kwargs
+        )
         step_gate_probs = getattr(model, "_last_text_gate_prob", None) if _text_open_ids_list else None
+        if isinstance(step_gate_probs, torch.Tensor):
+            step_gate_probs = step_gate_probs.float().cpu()
 
         # Pre-expand cross-attn K/V once to (beam_size, H, L_mem, D_h) contiguous
         # so slicing [:n_active] is zero-copy and safe on all SDPA backends.
@@ -2381,7 +2613,12 @@ def generate_beam(
 
         # Active beam tuples: (tokens, raw_score, grammar_state, guard_state, pending_close, text_spans)
         init_state = (
-            _make_grammar_state(vocab_size, strict=strict_grammar, vocab_map=tok_to_id)
+            _make_grammar_state(
+                vocab_size,
+                strict=strict_grammar,
+                vocab_map=tok_to_id,
+                enforce_declared_staff_cap=enforce_declared_staff_cap,
+            )
             if use_grammar
             else None
         )
@@ -2408,7 +2645,7 @@ def generate_beam(
         # Completed beam tuples: (norm_score, raw_score, tokens, text_spans)
         finished_beams: List[Tuple[float, float, List[int], List[List[int]]]] = []
 
-        step_logits = logits0[:, -1, :]  # (1, V)
+        step_logits = logits0[:, -1, :].float().cpu()  # (1, V)
         past_kvs: List[Any] = past_kvs0
 
         for step_idx in range(max_len):
@@ -2418,17 +2655,35 @@ def generate_beam(
                     dtype=torch.long,
                     device=device,
                 )
-                logits, _, past_kvs = model.decode_tokens(
+                beam_extra = (
+                    _expand_decode_out_extra(
+                        base_extra_b,
+                        len(active_beams),
+                        [sum(1 for t in bt[:-1] if t == sys_id) for bt, _, _, _, _, _ in active_beams],
+                        [
+                            sum(1 for t in bt[:-1] if staff_def_id is not None and t == staff_def_id)
+                            for bt, _, _, _, _, _ in active_beams
+                        ],
+                        device,
+                    )
+                    if base_extra_b is not None
+                    else None
+                )
+                logits, _, past_kvs = _decode_tokens_step(
+                    model,
                     cur_ids,
+                    out_extra=beam_extra,
                     memory=None,
                     return_mtp=False,
                     past_kvs=past_kvs,
                     use_cache=True,
                 )
-                step_logits = logits[:, -1, :]  # (n_active, V)
+                step_logits = logits[:, -1, :].float().cpu()  # (n_active, V)
                 step_gate_probs = (
                     getattr(model, "_last_text_gate_prob", None) if _text_open_ids_list else None
                 )
+                if isinstance(step_gate_probs, torch.Tensor):
+                    step_gate_probs = step_gate_probs.float().cpu()
 
             has_guard = decode_guard_cfg is not None and decode_guard_cfg.active
             has_gate = bool(_text_open_ids_list and step_gate_probs is not None)
@@ -2484,18 +2739,26 @@ def generate_beam(
                     if allowed:
                         top_pairs = _topk_allowed_log_probs(row_logits, row_lp, allowed, k_per_beam)
                         if top_pairs is not None:
+                            added = 0
                             for val_f, tok_id in top_pairs:
+                                if not math.isfinite(val_f):
+                                    continue
                                 raw_s = beam_score + val_f
                                 norm_s = _beam_norm_score(raw_s, next_len, lp_exp)
                                 candidates.append((norm_s, raw_s, i, tok_id))
-                            used_mask = True
+                                added += 1
+                            if added > 0:
+                                used_mask = True
 
                 if not used_mask:
                     k_take = min(k_per_beam, vocab_size)
                     top_vals, top_ids = torch.topk(row_lp, k=k_take, dim=-1)
                     for val_t, tid_t in zip(top_vals.tolist(), top_ids.tolist()):
+                        val_f = float(val_t)
+                        if not math.isfinite(val_f):
+                            continue
                         tok_id = int(tid_t)
-                        raw_s = beam_score + float(val_t)
+                        raw_s = beam_score + val_f
                         norm_s = _beam_norm_score(raw_s, next_len, lp_exp)
                         candidates.append((norm_s, raw_s, i, tok_id))
 
@@ -2919,6 +3182,12 @@ def load_uni_checkpoint(
     else:
         raise ValueError(f"Unsupported checkpoint payload type: {type(ck)!r}")
 
+    if any(isinstance(k, str) and k.startswith("_orig_mod.") for k in sd):
+        sd = {
+            (k[len("_orig_mod."):] if isinstance(k, str) and k.startswith("_orig_mod.") else k): v
+            for k, v in sd.items()
+        }
+
     is_v2 = _is_v2_checkpoint(ck, sd, cfg_dict)
     if is_v2:
         valid_fields = {f.name for f in fields(uni_omr_v2.UniOMRv2Config)}
@@ -3005,11 +3274,9 @@ def load_uni_checkpoint(
         if not any(k.startswith(pfx) for pfx in aux_key_prefixes)
     ]
     if non_aux_missing:
-        print(
-            f"[load_uni_checkpoint] WARNING: {len(non_aux_missing)} non-aux missing keys "
-            f"when loading {ckpt_path} ({arch_name}): {non_aux_missing[:10]}",
-            file=sys.stderr,
-            flush=True,
+        raise RuntimeError(
+            f"[load_uni_checkpoint] {len(non_aux_missing)} non-aux missing keys "
+            f"when loading {ckpt_path} ({arch_name}): {non_aux_missing[:10]}"
         )
     model.to(device).eval()
     meta = {
@@ -3081,21 +3348,21 @@ def detect_token_loop(
             run = 1
 
     # 2. Consecutive n-gram repeat >= min_repeats times (e.g. A B C D repeated 4x).
+    # Exact O(N) contiguous-run scan per period k: a k-gram repeated min_repeats
+    # times consecutively is equivalent to k * (min_repeats - 1) consecutive
+    # positions t where tok_list[t] == tok_list[t + k].
     tok_list = list(toks)
     hi_k = min(max_ngram, n // min_repeats)
     for k in range(min_ngram, hi_k + 1):
-        limit = n - k * min_repeats + 1
-        i = 0
-        while i < limit:
-            pat = tok_list[i : i + k]
-            reps = 1
-            j = i + k
-            while j + k <= n and tok_list[j : j + k] == pat:
-                reps += 1
-                j += k
-                if reps >= min_repeats:
+        need_matches = k * (min_repeats - 1)
+        match_run = 0
+        for t in range(n - k):
+            if tok_list[t] == tok_list[t + k]:
+                match_run += 1
+                if match_run >= need_matches:
                     return True
-            i = j if reps > 1 else (i + 1)
+            else:
+                match_run = 0
 
     # 3. >= min_mv_bar_repeats (default 3) consecutive verbatim identical normalized
     #    multi-voice bars (catches long cross-bar quartet/piano loops > max_ngram).
@@ -3488,6 +3755,7 @@ def _decode_single_view(
     """Decode one ``(1, 3, H, W)`` image tensor using the configured decoder mode."""
     pad_id, _, _, _, _, _ = _vocab_spec(int(cfg.vocab_size))
     decode_guard_cfg = _build_decode_guard_cfg(args)
+    enforce_staff_cap = bool(getattr(args, "enforce_declared_staff_cap", False))
     t0 = time.perf_counter()
     mtp_stats: Optional[Dict[str, Any]] = None
     mean_lp: Optional[float] = None
@@ -3496,7 +3764,7 @@ def _decode_single_view(
         ctx = (
             torch.autocast(device_type="cuda", dtype=torch.bfloat16)
             if use_bf16
-            else _nullcontext()
+            else contextlib.nullcontext()
         )
         with ctx:
             if bool(getattr(args, "bar_kv_rewind", False)):
@@ -3545,6 +3813,7 @@ def _decode_single_view(
                     strict_grammar=args.strict_grammar,
                     return_info=True,
                     decode_guard_cfg=decode_guard_cfg,
+                    enforce_declared_staff_cap=enforce_staff_cap,
                 )
             elif float(ilms_alpha) > 0.0 and mem_blank is not None:
                 seq, _ilms_st = generate_conf_gated_ilms(
@@ -3558,6 +3827,7 @@ def _decode_single_view(
                     strict_grammar=args.strict_grammar,
                     return_stats=True,
                     decode_guard_cfg=decode_guard_cfg,
+                    enforce_declared_staff_cap=enforce_staff_cap,
                 )
                 if isinstance(_ilms_st, dict):
                     router_info_out = _ilms_st.get("router_info")
@@ -3574,6 +3844,7 @@ def _decode_single_view(
                     measure_beam_cap=measure_beam_cap,
                     measure_beam_lp=measure_beam_lp,
                     decode_guard_cfg=decode_guard_cfg,
+                    enforce_declared_staff_cap=enforce_staff_cap,
                 )
                 if isinstance(mtp_stats, dict):
                     router_info_out = mtp_stats.get("router_info")
@@ -3585,6 +3856,7 @@ def _decode_single_view(
                     strict=args.strict_grammar,
                     return_info=True,
                     decode_guard_cfg=decode_guard_cfg,
+                    enforce_declared_staff_cap=enforce_staff_cap,
                 )
             elif int(cfg.vocab_size) != uni_omr.VOCAB_SIZE or decode_guard_cfg is not None:
                 seq, _st = generate_mtp_spec(
@@ -3594,6 +3866,8 @@ def _decode_single_view(
                     use_grammar=False,
                     return_stats=True,
                     decode_guard_cfg=decode_guard_cfg,
+                    enforce_declared_staff_cap=enforce_staff_cap,
+                    use_mtp=False,
                 )
                 if isinstance(_st, dict):
                     router_info_out = _st.get("router_info")
@@ -3612,8 +3886,38 @@ def _decode_single_view(
     return seq, mtp_stats, elapsed, mean_lp
 
 
+def _run_bekern_decode_cli(
+    cmd: Sequence[str],
+    hyp_notes: Path,
+    *,
+    timeout: int = 30,
+) -> Tuple[bool, int]:
+    """Run ``assembly-serialize bekern-decode`` with bounded timeout and error handling."""
+    try:
+        p_dec = esg.run_cli(list(cmd), timeout=timeout)
+    except subprocess.TimeoutExpired:
+        return False, -124
+    except OSError:
+        return False, -127
+    return (p_dec.returncode == 0) and hyp_notes.exists(), int(p_dec.returncode)
+
+
 def evaluate_suite31(args: argparse.Namespace) -> Dict[str, Any]:
-    if bool(getattr(args, "no_cudnn", False)):
+    if not Path(esg.ASER).is_file():
+        raise FileNotFoundError(
+            f"assembly-serialize binary not found at {esg.ASER}; build converter/assembly-serialize first."
+        )
+    if not Path(esg.EHARNESS).is_file():
+        raise FileNotFoundError(
+            f"eval-harness binary not found at {esg.EHARNESS}; build eval harness first."
+        )
+    use_cudnn = bool(getattr(args, "use_cudnn", False))
+    no_cudnn_raw = getattr(args, "no_cudnn", None)
+    if no_cudnn_raw is None:
+        disable_cudnn = (sys.platform == "win32") and not use_cudnn
+    else:
+        disable_cudnn = bool(no_cudnn_raw) and not use_cudnn
+    if disable_cudnn:
         torch.backends.cudnn.enabled = False
     device = torch.device(args.device)
     model, cfg, ckpt_meta = load_uni_checkpoint(
@@ -3683,6 +3987,12 @@ def evaluate_suite31(args: argparse.Namespace) -> Dict[str, Any]:
         raise ValueError(
             f"--tta-rerank must be one of {TTA_RERANK_MODES}, got {tta_rerank!r}"
         )
+    if tta_scales and ttt_mode != "none":
+        raise ValueError("--tta-scales cannot be combined with --ttt-mode")
+    if tta_scales and use_two_pass_crop:
+        raise ValueError("--tta-scales cannot be combined with --two-pass-crop")
+    if use_two_pass_crop and ttt_mode != "none":
+        raise ValueError("--two-pass-crop cannot be combined with --ttt-mode")
 
     if beam_size > 1:
         mode_tag = (
@@ -3725,6 +4035,10 @@ def evaluate_suite31(args: argparse.Namespace) -> Dict[str, Any]:
         mode_tag += f"+ttt({ttt_mode}{skip_tag})"
     if tta_scales:
         mode_tag += f"+tta({','.join(str(s) for s in tta_scales)}:{tta_rerank})"
+    if bool(getattr(args, "bar_kv_rewind", False)):
+        _rw_max = int(getattr(args, "bar_kv_rewind_max_per_page", 3) or 3)
+        _rw_k = int(getattr(args, "bar_kv_rewind_beam", 4) or 4)
+        mode_tag += f"+barkv(k={_rw_k},max={_rw_max})"
     mkr_str = (
         f" | max_keep_ratio_override={float(max_keep_ratio_override):g}"
         if max_keep_ratio_override is not None
@@ -3759,23 +4073,16 @@ def evaluate_suite31(args: argparse.Namespace) -> Dict[str, Any]:
         flush=True,
     )
 
-    workdir = Path(tempfile.mkdtemp(prefix="uni_s31_"))
     piece_rows: List[Dict[str, Any]] = []
     _, _, eos_id, _, _, _ = _vocab_spec(int(cfg.vocab_size))
 
-    mem_blank_cached: Optional[Any] = None
-    if ilms_alpha > 0.0:
-        blank_pil = build_canonical_blank_pil(int(args.max_dim))
-        blank_t = uni_omr._pil_to_chw_tensor(blank_pil).unsqueeze(0).to(device)
-        with torch.no_grad():
-            b_ctx = (
-                torch.autocast(device_type="cuda", dtype=torch.bfloat16)
-                if use_bf16
-                else _nullcontext()
-            )
-            with b_ctx:
-                mem_blank_val, _, blank_rinfo = model.encode_image(blank_t, return_aux=False)
-                mem_blank_cached = (mem_blank_val, blank_rinfo.get("coord_feat"))
+    _rw_vkl_thr_arg = getattr(args, "rewind_visual_kl_thr", None)
+    _rw_vkl_active = bool(getattr(args, "bar_kv_rewind", False)) and (
+        float(_rw_vkl_thr_arg) > 0.0
+        if _rw_vkl_thr_arg is not None
+        else bool(getattr(args, "bar_kv_rewind_visual_kl", False))
+    )
+    need_mem_blank = (ilms_alpha > 0.0) or _rw_vkl_active
 
     ttt_session: Optional[Any] = None
     ttt_steps: int = 0
@@ -3790,11 +4097,32 @@ def evaluate_suite31(args: argparse.Namespace) -> Dict[str, Any]:
             conf_skip_thr=ttt_conf_skip_thr,
         )
 
-    with override_max_keep_ratio(model, max_keep_ratio_override), override_max_mem_tokens(
-        model, max_mem_tokens_override
-    ), override_router_eval_thr(model, router_eval_thr_override), override_router_percentile_border_thr(
-        model, use_router_pbt
+    _tmp_base = os.environ.get("UNIOMR_TMPDIR") or (
+        r"D:\tmp" if Path(r"D:\tmp").is_dir() else None
+    )
+    pages_decoded = 0
+    with (
+        tempfile.TemporaryDirectory(prefix="uni_s31_", dir=_tmp_base) as _wd,
+        override_max_keep_ratio(model, max_keep_ratio_override),
+        override_max_mem_tokens(model, max_mem_tokens_override),
+        override_router_eval_thr(model, router_eval_thr_override),
+        override_router_percentile_border_thr(model, use_router_pbt),
     ):
+        workdir = Path(_wd)
+        mem_blank_cached: Optional[Any] = None
+        if need_mem_blank:
+            blank_pil = build_canonical_blank_pil(int(args.max_dim))
+            blank_t = uni_omr._pil_to_chw_tensor(blank_pil).unsqueeze(0).to(device)
+            with torch.no_grad():
+                b_ctx = (
+                    torch.autocast(device_type="cuda", dtype=torch.bfloat16)
+                    if use_bf16
+                    else contextlib.nullcontext()
+                )
+                with b_ctx:
+                    mem_blank_val, _, blank_rinfo = model.encode_image(blank_t, return_aux=False)
+                    mem_blank_cached = (mem_blank_val, blank_rinfo.get("coord_feat"))
+            del blank_t
         for idx, piece in enumerate(pieces, start=1):
             slug = piece["slug"]
             is_hw = piece["handwritten"]
@@ -3886,9 +4214,9 @@ def evaluate_suite31(args: argparse.Namespace) -> Dict[str, Any]:
                     ]
                     if _is_bekern_full_vocab(int(cfg.vocab_size)) or bool(getattr(cfg, "bekern_full", False)):
                         _tp_dec_cmd.append("--lenient")
-                    p_dec = esg.run_cli(_tp_dec_cmd)
-                    bekern_decode_ok = (p_dec.returncode == 0) and hyp_notes.exists()
-                    dec_rc = int(p_dec.returncode)
+                    bekern_decode_ok, dec_rc = _run_bekern_decode_cli(
+                        _tp_dec_cmd, hyp_notes, timeout=30
+                    )
                 elif not tta_scales:
                     if use_unitsize_norm:
                         target_dim, us_meta = preprocess_dewarp.estimate_unitsize_max_dim(
@@ -3957,6 +4285,7 @@ def evaluate_suite31(args: argparse.Namespace) -> Dict[str, Any]:
                         pre_meta["ttt_mean_logprob"] = ttt_page_stats.get("mean_logprob")
                         pre_meta["ttt_elapsed_secs"] = ttt_page_stats["elapsed_secs"]
                     seq_ids = seq[0].detach().cpu().tolist()
+                    del img_t, seq
                     pred_raw_toks = decode_uni_compat(
                         seq_ids,
                         vocab_size=int(cfg.vocab_size),
@@ -3983,14 +4312,20 @@ def evaluate_suite31(args: argparse.Namespace) -> Dict[str, Any]:
                     ]
                     if _is_bekern_full_vocab(int(cfg.vocab_size)) or bool(getattr(cfg, "bekern_full", False)):
                         _dec_cmd.append("--lenient")
-                    p_dec = esg.run_cli(_dec_cmd)
-                    bekern_decode_ok = (p_dec.returncode == 0) and hyp_notes.exists()
-                    dec_rc = int(p_dec.returncode)
+                    bekern_decode_ok, dec_rc = _run_bekern_decode_cli(
+                        _dec_cmd, hyp_notes, timeout=30
+                    )
                 else:
                     view_candidates: List[Dict[str, Any]] = []
                     total_elapsed = 0.0
                     for scale_dim in tta_scales:
-                        pil_im = uni_omr._resize_fullpage_pil(work_rgb, scale_dim)
+                        pil_im = uni_omr._resize_fullpage_pil(
+                            work_rgb,
+                            scale_dim,
+                            min_max_dim=int(getattr(args, "min_max_dim", 0) or 0),
+                            area_budget=bool(getattr(args, "area_budget", False)),
+                            max_edge=int(getattr(args, "area_budget_max_edge", 2048) or 2048),
+                        )
                         img_t = uni_omr._pil_to_chw_tensor(pil_im).unsqueeze(0).to(device)
                         v_aux_out: Dict[str, Any] = {}
                         v_seq, v_mtp_stats, v_elapsed, v_mean_lp = _decode_single_view(
@@ -4014,6 +4349,7 @@ def evaluate_suite31(args: argparse.Namespace) -> Dict[str, Any]:
                         )
                         total_elapsed += v_elapsed
                         v_seq_ids = v_seq[0].detach().cpu().tolist()
+                        del img_t, v_seq
                         v_hit_eos = eos_id in v_seq_ids[1:]
                         v_pred_raw = decode_uni_compat(
                             v_seq_ids,
@@ -4040,8 +4376,9 @@ def evaluate_suite31(args: argparse.Namespace) -> Dict[str, Any]:
                         ]
                         if _is_bekern_full_vocab(int(cfg.vocab_size)) or bool(getattr(cfg, "bekern_full", False)):
                             _v_dec_cmd.append("--lenient")
-                        v_dec = esg.run_cli(_v_dec_cmd)
-                        v_bekern_ok = (v_dec.returncode == 0) and v_hyp_notes.exists()
+                        v_bekern_ok, v_dec_rc = _run_bekern_decode_cli(
+                            _v_dec_cmd, v_hyp_notes, timeout=30
+                        )
                         v_fsa = compute_fsa_beat_metrics(
                             v_hyp_page_toks, hit_eos=v_hit_eos, bekern_decode_ok=v_bekern_ok
                         )
@@ -4052,7 +4389,7 @@ def evaluate_suite31(args: argparse.Namespace) -> Dict[str, Any]:
                             "n_sys": v_n_sys,
                             "hyp_notes": v_hyp_notes,
                             "bekern_decode_ok": v_bekern_ok,
-                            "dec_rc": int(v_dec.returncode),
+                            "dec_rc": v_dec_rc,
                             "hit_eos": v_hit_eos,
                             "mtp_stats": v_mtp_stats,
                             "aux_out": v_aux_out,
@@ -4203,9 +4540,16 @@ def evaluate_suite31(args: argparse.Namespace) -> Dict[str, Any]:
                     f"sys={n_sys} tok={len(hyp_page_toks):4d} {tok_per_sec:5.1f}tok/s{mtp_str}{mb_str}{tta_str}",
                     flush=True,
                 )
+                pages_decoded += 1
+                if device.type == "cuda" and (
+                    tta_scales or ttt_session is not None or (pages_decoded % 5 == 0)
+                ):
+                    torch.cuda.empty_cache()
 
             piece_rows.append(prow)
 
+    if device.type == "cuda":
+        torch.cuda.empty_cache()
     summary = summarize_suite31_rows(piece_rows)
 
     _print_summary_table(summary, mode_tag=mode_tag)
@@ -4217,9 +4561,13 @@ def evaluate_suite31(args: argparse.Namespace) -> Dict[str, Any]:
         "eval_args": {
             "manifest": str(args.manifest),
             "max_dim": int(args.max_dim),
+            "min_max_dim": int(getattr(args, "min_max_dim", 0) or 0),
+            "area_budget": bool(getattr(args, "area_budget", False)),
+            "area_budget_max_edge": int(getattr(args, "area_budget_max_edge", 2048) or 2048),
             "max_len": int(args.max_len),
             "use_grammar": bool(args.use_grammar),
             "strict_grammar": bool(args.strict_grammar),
+            "enforce_declared_staff_cap": bool(getattr(args, "enforce_declared_staff_cap", False)),
             "use_mtp_spec": bool(args.use_mtp_spec),
             "beam_size": beam_size,
             "beam_length_penalty": beam_length_penalty,
@@ -4232,9 +4580,11 @@ def evaluate_suite31(args: argparse.Namespace) -> Dict[str, Any]:
             "auto_bg_flat": use_auto_bg_flat,
             "dewarp_2d_3band": use_dewarp_2d_3band,
             "router_percentile_border_thr": use_router_pbt,
+            "router_eval_thr": router_eval_thr_override,
             "bar_kv_rewind": bool(getattr(args, "bar_kv_rewind", False)),
             "bar_kv_rewind_beam": int(getattr(args, "bar_kv_rewind_beam", 4) or 4),
             "bar_kv_rewind_max_per_page": int(getattr(args, "bar_kv_rewind_max_per_page", 3) or 3),
+            "bar_kv_rewind_max_bar_toks": int(getattr(args, "bar_kv_rewind_max_bar_toks", 64) or 64),
             "bar_kv_rewind_visual_kl": bool(getattr(args, "bar_kv_rewind_visual_kl", False)),
             "rewind_visual_kl_thr": getattr(args, "rewind_visual_kl_thr", None),
             "unitsize_norm": use_unitsize_norm,
@@ -4255,11 +4605,27 @@ def evaluate_suite31(args: argparse.Namespace) -> Dict[str, Any]:
                 else None
             ),
             "max_mem_tokens": max_mem_tokens_override,
+            "aniso_patch_merger": bool(getattr(args, "aniso_patch_merger", False)),
             "tta_scales": tta_scales if tta_scales else None,
             "tta_rerank": tta_rerank if tta_scales else None,
             "tta_selector": tta_rerank if tta_scales else None,
+            "suppress_early_eos": bool(getattr(args, "suppress_early_eos", False)),
+            "eos_penalty": float(getattr(args, "eos_penalty", 8.0)),
+            "eos_min_sys_gap": int(getattr(args, "eos_min_sys_gap", 2)),
+            "eos_min_tokens_per_sys": int(getattr(args, "eos_min_tokens_per_sys", 180)),
+            "all_rest_gate": bool(getattr(args, "all_rest_gate", False)),
+            "all_rest_max_bars": int(getattr(args, "all_rest_max_bars", 3)),
+            "max_consec_rest_bars": int(getattr(args, "max_consec_rest_bars", 8)),
+            "all_rest_penalty": float(getattr(args, "all_rest_penalty", 10.0)),
+            "max_sys_overrun": getattr(args, "max_sys_overrun", None),
+            "soft_sys_overrun_penalty": float(getattr(args, "soft_sys_overrun_penalty", 0.0) or 0.0),
+            "max_staves_per_measure": getattr(args, "max_staves_per_measure", None),
+            "max_in_sys_measure_repeat": int(getattr(args, "max_in_sys_measure_repeat", 3) or 0),
+            "raw_decode": bool(getattr(args, "raw_decode", False)),
             "device": str(device),
-            "no_cudnn": bool(getattr(args, "no_cudnn", False)),
+            "bf16": use_bf16,
+            "no_cudnn": disable_cudnn,
+            "use_cudnn": use_cudnn,
         },
         "summary": summary,
         "pieces": piece_rows,
@@ -4267,17 +4633,11 @@ def evaluate_suite31(args: argparse.Namespace) -> Dict[str, Any]:
     if args.out:
         out_path = Path(args.out)
         out_path.parent.mkdir(parents=True, exist_ok=True)
-        out_path.write_text(json.dumps(report, indent=2), encoding="utf-8")
+        tmp_path = out_path.with_suffix(out_path.suffix + ".tmp")
+        tmp_path.write_text(json.dumps(report, indent=2), encoding="utf-8")
+        os.replace(tmp_path, out_path)
         print(f"Wrote JSON report -> {out_path}", flush=True)
     return report
-
-
-class _nullcontext:
-    def __enter__(self) -> None:
-        return None
-
-    def __exit__(self, *exc: Any) -> bool:
-        return False
 
 
 def _fmt_f(val: Optional[float], width: int = 6, prec: int = 4) -> str:
@@ -4703,7 +5063,14 @@ def build_arg_parser() -> argparse.ArgumentParser:
     ap.add_argument(
         "--no-cudnn",
         action="store_true",
-        help="Disable cuDNN (avoids Windows cuDNN 9.10 multi-scale variable-shape stalls)",
+        default=(sys.platform == "win32"),
+        help="Disable cuDNN (default ON on Windows to avoid cuDNN 9.10 multi-scale variable-shape stalls)",
+    )
+    ap.add_argument(
+        "--use-cudnn",
+        action="store_true",
+        default=False,
+        help="Opt-in override to keep cuDNN enabled on Windows (overrides default --no-cudnn)",
     )
     ap.add_argument("--out", default=None, help="Optional output JSON report path")
     ap.add_argument("--limit-pieces", type=int, default=None, help="Cap number of pieces (smoke test)")

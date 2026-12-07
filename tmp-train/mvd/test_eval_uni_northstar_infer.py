@@ -256,3 +256,40 @@ def test_build_ns_flags_summary_records_max_sys_overrun_and_max_mem_tokens():
     )
     assert summ["max_sys_overrun"] == 1
     assert summ["max_mem_tokens"] == 9216
+
+
+def test_export_page_musicxml_unlinks_stale_file_on_fail(tmp_path):
+    out_xml = tmp_path / "stale.musicxml"
+    out_xml.write_text("<score-partwise/>", encoding="utf-8")
+    tag = nsi.export_page_musicxml(
+        ["clef-G2", "C", "4", "quarter", "bar"],
+        out_xml,
+        rust_avail=True,
+        exporter=lambda _toks: None,
+    )
+    assert tag == "fail"
+    assert not out_xml.exists(), "Stale out_xml must be unlinked before returning 'fail'"
+
+    # Also test allow_py_fallback=False path when rust returns empty
+    out_xml.write_text("<score-partwise/>", encoding="utf-8")
+    orig = nsi.bekern_to_musicxml
+    try:
+        nsi.bekern_to_musicxml = lambda *a, **k: ""
+        tag2 = nsi.export_page_musicxml(
+            ["clef-G2", "C", "4", "quarter", "bar"],
+            out_xml,
+            rust_avail=True,
+            allow_py_fallback=False,
+        )
+    finally:
+        nsi.bekern_to_musicxml = orig
+    assert tag2 == "fail"
+    assert not out_xml.exists()
+
+
+def test_resume_valid_tags_allowlist():
+    for allow_py in (False, True):
+        valid = {"ok-rust", "ok-empty-abstain"} | ({"ok-py-fallback"} if allow_py else set())
+        assert "fail" not in valid
+        assert None not in valid
+        assert ("ok-py-fallback" in valid) is allow_py

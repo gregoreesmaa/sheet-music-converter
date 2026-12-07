@@ -1987,5 +1987,322 @@ class TestBekernFullAnisoExport(unittest.TestCase):
                 exp.load_v2_model(ckpt_path=ckpt_bad)
 
 
+class TestExportUniV2Round1Fixes(unittest.TestCase):
+    def test_fail_fast_unsupported_post_iter15_flags(self) -> None:
+        base_model, base_cfg = exp.build_tiny_test_model(seed=321)
+        # Baseline and matching rope_coord_scale_y == rope_coord_scale must pass
+        exp._assert_no_unsupported_iter15_flags(base_cfg, model=base_model)
+        cfg_same_scale = uni_omr_v2.UniOMRv2Config(
+            d_model=64, n_heads=4, n_kv_heads=2, n_axial_layers=1, n_global_layers=1, n_dec_layers=2,
+            rope_coord_scale=128.0, rope_coord_scale_y=128.0,
+        )
+        exp._assert_no_unsupported_iter15_flags(cfg_same_scale)
+
+        flag_cases = [
+            ("p2_subpatch_pack", True),
+            ("vertical_conv_sys_count", True),
+            ("soft_band_cross_attn", True),
+            ("visual_gated_xattn", True),
+            ("rope_coord_scale_y", 256.0),
+            ("staff_geometry_field", True),
+            ("enable_staff_rectifier", True),
+            ("enable_vprofile_struct_head", True),
+            ("vision_backbone", "siglip2"),
+        ]
+        for flag_name, flag_val in flag_cases:
+            with self.subTest(flag=flag_name):
+                cfg_bad = uni_omr_v2.UniOMRv2Config(
+                    d_model=64, n_heads=4, n_kv_heads=2, n_axial_layers=1, n_global_layers=1, n_dec_layers=2,
+                )
+                setattr(cfg_bad, flag_name, flag_val)
+                with self.assertRaisesRegex(NotImplementedError, flag_name):
+                    exp._assert_no_unsupported_iter15_flags(cfg_bad)
+
+        # 10th flag: encoder.router.percentile_border_thr=True
+        base_model.encoder.router.percentile_border_thr = True
+        try:
+            with self.assertRaisesRegex(NotImplementedError, "percentile_border_thr"):
+                exp._assert_no_unsupported_iter15_flags(base_cfg, model=base_model)
+            with self.assertRaisesRegex(NotImplementedError, "percentile_border_thr"):
+                exp.UniOMRv2EncoderONNX(base_model)
+        finally:
+            base_model.encoder.router.percentile_border_thr = False
+
+    def test_fp16_reciprocal_and_cumsum_parity(self) -> None:
+        from onnx import TensorProto, helper
+
+        # 1. Verify _fp16_node_out_dtype preserves FLOAT for unary dtype-preserving ops
+        for op in ("Reciprocal", "Sin", "Cos", "Exp", "Sigmoid", "Tanh", "Neg", "Abs", "Softplus"):
+            node = helper.make_node(op, ["x_f32"], ["y_out"])
+            self.assertEqual(
+                exp._fp16_node_out_dtype(node, {"x_f32": TensorProto.FLOAT}),
+                TensorProto.FLOAT,
+                f"{op} should preserve FLOAT dtype",
+            )
+            self.assertEqual(
+                exp._fp16_node_out_dtype(node, {"x_f32": TensorProto.FLOAT16}),
+                TensorProto.FLOAT16,
+                f"{op} should preserve FLOAT16 dtype",
+            )
+        self.assertIn("CumSum", exp._FP16_KEEP_FP32_OPS)
+
+        # 2. End-to-end _convert_fp16_mixed on CumSum(length=4096) + Reciprocal
+        class _CumSumRecipNet(torch.nn.Module):
+            def __init__(self) -> None:
+                super().__init__()
+                self.lin = torch.nn.Linear(4, 4, bias=False)
+
+            def forward(self, ones_4096: torch.Tensor, x: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
+                cs = torch.cumsum(ones_4096, dim=-1)
+                inv = torch.reciprocal(cs + 1.0)
+                y = torch.sigmoid(self.lin(x))
+                return cs, inv + y.sum() * 0.0
+
+        torch.manual_seed(0)
+        net = _CumSumRecipNet().eval()
+        ones_4096 = torch.ones(1, 4096, dtype=torch.float32)
+        x = torch.randn(1, 4, dtype=torch.float32)
+        with torch.no_grad():
+            ref_cs, ref_inv = net(ones_4096, x)
+
+        with tempfile.TemporaryDirectory(prefix="uni_v2_fp16_cumsum_") as td:
+            fp32_p = Path(td) / "m_fp32.onnx"
+            fp16_p = Path(td) / "m_fp16.onnx"
+            torch.onnx.export(
+                net,
+                (ones_4096, x),
+                str(fp32_p),
+                input_names=["ones_4096", "x"],
+                output_names=["cs", "inv"],
+                opset_version=17,
+                dynamo=False,
+            )
+            ok = exp._convert_fp16_mixed(fp32_p, fp16_p)
+            self.assertTrue(ok, "_convert_fp16_mixed failed on CumSum + Reciprocal graph")
+            fp16_model = onnx.load(str(fp16_p))
+            inferred = onnx.shape_inference.infer_shapes(fp16_model)
+            vt = {
+                vi.name: vi.type.tensor_type.elem_type
+                for vi in list(inferred.graph.input) + list(inferred.graph.value_info) + list(inferred.graph.output)
+                if vi.type.HasField("tensor_type")
+            }
+            cumsum_nodes = [n for n in inferred.graph.node if n.op_type == "CumSum"]
+            self.assertEqual(len(cumsum_nodes), 1)
+            self.assertEqual(vt.get(cumsum_nodes[0].input[0]), TensorProto.FLOAT)
+            self.assertEqual(vt.get(cumsum_nodes[0].output[0]), TensorProto.FLOAT)
+            sess = _make_ort_session(fp16_p)
+            got_cs, got_inv = sess.run(None, {"ones_4096": ones_4096.numpy(), "x": x.numpy()})
+            # FP16 CumSum stalls at 2048.0; FP32 CumSum must reach exact 4096.0!
+            self.assertAlmostEqual(float(got_cs[0, -1]), 4096.0, places=3)
+            self.assertLessEqual(float(np.max(np.abs(got_cs - ref_cs.numpy()))), 1.0)
+            self.assertLess(float(np.max(np.abs(got_inv - ref_inv.numpy()))), 1e-3)
+
+    def test_no_quantize_is_symmetric_false_and_manifest_and_load_autodetect(self) -> None:
+        model, cfg = exp.build_tiny_test_model(seed=99)
+        with tempfile.TemporaryDirectory(prefix="uni_v2_noquant_sym_") as td:
+            out_dir = Path(td)
+            manifest = exp.export_all_targets(
+                model=model,
+                cfg=cfg,
+                out_dir=out_dir,
+                targets=("webgpu",),
+                quantize=False,
+                is_symmetric=True,
+                dummy_hw=(96, 128),
+            )
+            wg = manifest["targets"]["webgpu"]
+            self.assertEqual(wg["quant_format"], "fp32")
+            self.assertFalse(wg["is_symmetric"])
+
+            vocab = json.loads((out_dir / "vocab.json").read_text(encoding="utf-8"))
+            for container_name, container in (
+                ("manifest.model", manifest["model"]),
+                ("target.webgpu", wg),
+                ("vocab.json", vocab),
+            ):
+                for key in (
+                    "cross_k_pack_heads",
+                    "cross_k_pack_width",
+                    "use_yoco_cla",
+                    "use_diff_cross_attn",
+                    "use_coordkey_ca",
+                    "use_chained_mtp",
+                ):
+                    self.assertIn(key, container, f"missing {key} in {container_name}")
+
+            # Verify load_v2_model auto-detects legacy adaptive_ink_target=False,
+            # aniso_patch_merger=True, and bekern_full=True when omitted from cfg dict.
+            import bekern_full
+
+            cfg_full = uni_omr_v2.UniOMRv2Config(
+                d_model=64,
+                n_heads=4,
+                n_kv_heads=2,
+                n_axial_layers=1,
+                n_global_layers=1,
+                n_dec_layers=2,
+                ffn_mult=2.0,
+                axial_ffn_mult=2.0,
+                dropout=0.0,
+                backbone_channels=(16, 24, 32, 48),
+                backbone_blocks=(1, 1, 1, 1),
+                backbone_expand=2.0,
+                router_hidden=32,
+                max_mem_tokens=64,
+                n_bg_summary=4,
+                mtp_k=2,
+                irope_nope_every=2,
+                n_register_tokens=2,
+                use_sys_y_aux=False,
+                use_sys_count_aux=False,
+                use_staff_seg_aux=False,
+                use_stroke_hog_head=False,
+                aniso_patch_merger=True,
+                bekern_full=True,
+                vocab_size=bekern_full.FULL_VOCAB_SIZE,
+            )
+            m_full = uni_omr_v2.UniOMRv2Net(cfg_full).eval()
+            legacy_raw_cfg = {
+                "d_model": 64,
+                "n_heads": 4,
+                "n_kv_heads": 2,
+                "n_axial_layers": 1,
+                "n_global_layers": 1,
+                "n_dec_layers": 2,
+                "ffn_mult": 2.0,
+                "axial_ffn_mult": 2.0,
+                "dropout": 0.0,
+                "backbone_channels": [16, 24, 32, 48],
+                "backbone_blocks": [1, 1, 1, 1],
+                "backbone_expand": 2.0,
+                "router_hidden": 32,
+                "max_mem_tokens": 64,
+                "n_bg_summary": 4,
+                "mtp_k": 2,
+                "irope_nope_every": 2,
+                "n_register_tokens": 2,
+                "use_sys_y_aux": False,
+                "use_sys_count_aux": False,
+                "use_staff_seg_aux": False,
+                "use_stroke_hog_head": False,
+                # Intentionally omit adaptive_ink_target, aniso_patch_merger, bekern_full, vocab_size!
+            }
+            ckpt_legacy = out_dir / "legacy_autodetect.pt"
+            torch.save({"config": legacy_raw_cfg, "model": m_full.state_dict()}, ckpt_legacy)
+            _, loaded_cfg, meta = exp.load_v2_model(ckpt_path=ckpt_legacy)
+            self.assertFalse(loaded_cfg.adaptive_ink_target)
+            self.assertTrue(loaded_cfg.aniso_patch_merger)
+            self.assertTrue(loaded_cfg.bekern_full)
+            self.assertEqual(loaded_cfg.vocab_size, bekern_full.FULL_VOCAB_SIZE)
+            self.assertEqual(meta["missing_keys"], [])
+
+    def test_round2_fp16_default_chunked_sdpa_resformer_gqa_and_manifest(self) -> None:
+        """Verify Round-2 fixes:
+        1. fp16=True with default webgpu_chunked_sdpa_q=256 succeeds as fp16_mixed (no FP32 fallback, no .tmp left).
+        2. manifest.json & vocab.json emit has_text_span_decoder=False.
+        3. use_resformer_v_res=True enables use_kv_route without YOCO/diff/coordkey.
+        4. _gqa_sdpa_qfold supports d_qk != d_v.
+        5. sys_staff_bar_head.* is recognized as an auxiliary key.
+        """
+        model, cfg = exp.build_tiny_test_model(seed=101)
+        with tempfile.TemporaryDirectory(prefix="uni_v2_r2_fp16_") as td:
+            out_dir = Path(td)
+            manifest = exp.export_all_targets(
+                model=model,
+                cfg=cfg,
+                out_dir=out_dir,
+                targets=("webgpu",),
+                quantize=True,
+                fp16=True,
+                webgpu_chunked_sdpa_q=256,
+                dummy_hw=(64, 64),
+            )
+            wg = manifest["targets"]["webgpu"]
+            self.assertEqual(
+                wg["quant_format"],
+                "fp16_mixed",
+                "WebGPU --fp16 with default webgpu_chunked_sdpa_q=256 must not fall back to FP32",
+            )
+            self.assertIsNone(wg["chunked_sdpa_q"])
+            enc_ops = _collect_op_types(out_dir / wg["encoder_file"])
+            self.assertNotIn("Loop", enc_ops)
+            self.assertEqual(list((out_dir / "webgpu").glob("*.tmp")), [])
+
+            vocab = json.loads((out_dir / "vocab.json").read_text(encoding="utf-8"))
+            self.assertIs(manifest["model"]["has_text_span_decoder"], False)
+            self.assertIs(wg["has_text_span_decoder"], False)
+            self.assertIs(vocab["has_text_span_decoder"], False)
+
+        # Standalone use_resformer_v_res=True must enable use_kv_route even when YOCO/diff/coordkey are False
+        m_res, cfg_res = exp.build_tiny_test_model(seed=102)
+        cfg_res.use_resformer_v_res = True
+        enc_res = exp.UniOMRv2EncoderONNX(m_res).eval()
+        self.assertTrue(enc_res.use_kv_route)
+
+        # _gqa_sdpa_qfold with d_qk != d_v
+        q = torch.randn(1, 4, 3, 24)
+        k = torch.randn(1, 2, 5, 24)
+        v = torch.randn(1, 2, 5, 16)
+        out = exp._gqa_sdpa_qfold(q, k, v, n_kv_heads=2, n_rep=2)
+        self.assertEqual(tuple(out.shape), (1, 4, 3, 16))
+
+        # sys_staff_bar_head.* auxiliary prefix
+        self.assertTrue(exp._is_auxiliary_key("sys_staff_bar_head.weight", cfg))
+
+    def test_round3_fp16_rope_and_integer_causal_mask_at_high_step_pos(self) -> None:
+        """Verify A1: integer causal mask (Greater) + FP32 RoPE pos/freqs/cos/sin survive step_pos >= 2048 under FP16."""
+        import onnx
+        import onnxruntime as ort
+
+        model, cfg = exp.build_tiny_test_model(seed=103)
+        with tempfile.TemporaryDirectory(prefix="uni_v2_r3_fp16_") as td:
+            out_dir = Path(td)
+            manifest = exp.export_all_targets(
+                model=model,
+                cfg=cfg,
+                out_dir=out_dir,
+                targets=("webgpu",),
+                quantize=True,
+                fp16=True,
+                webgpu_chunked_sdpa_q=0,
+                dummy_hw=(64, 64),
+            )
+            wg = manifest["targets"]["webgpu"]
+            self.assertEqual(wg["quant_format"], "fp16_mixed")
+            dec_path = out_dir / wg["decoder_file"]
+            dec_proto = onnx.load(str(dec_path))
+            dec_ops = {n.op_type for n in dec_proto.graph.node}
+            self.assertIn("Greater", dec_ops, "Causal mask must use integer Greater before float cast")
+
+            # Verify ORT runs cleanly at odd step_pos=2049 (> 2048, where FP16 ULP=2) with finite logits
+            # and non-degenerate attention over T=3 draft tokens.
+            sess = ort.InferenceSession(str(dec_path), providers=["CPUExecutionProvider"])
+            enc_sess = ort.InferenceSession(
+                str(out_dir / wg["encoder_file"]), providers=["CPUExecutionProvider"]
+            )
+            img = np.zeros((1, 3, 64, 64), dtype=np.float32)
+            enc_outs = enc_sess.run(None, {"image": img})
+            # Extract cross K/V from encoder outputs
+            L = cfg.n_dec_layers
+            n_kv = cfg.n_kv_heads
+            hd = cfg.d_model // cfg.n_heads
+            step_pos = np.array([2049], dtype=np.int64)
+            tok_ids = np.array([[1, 2, 3]], dtype=np.int64)
+            feed = {"token_ids": tok_ids, "step_pos": step_pos}
+            # Decoder inputs: past_k_0..L-1, past_v_0..L-1, cross_k_0..L-1, cross_v_0..L-1
+            past_len = 2049
+            for li in range(L):
+                feed[f"past_k_{li}"] = np.zeros((1, n_kv, past_len, hd), dtype=np.float32)
+                feed[f"past_v_{li}"] = np.zeros((1, n_kv, past_len, hd), dtype=np.float32)
+            enc_names = [o.name for o in enc_sess.get_outputs()]
+            enc_map = dict(zip(enc_names, enc_outs))
+            for li in range(L):
+                feed[f"cross_k_{li}"] = enc_map[f"cross_k_{li}"]
+                feed[f"cross_v_{li}"] = enc_map[f"cross_v_{li}"]
+            logits_fp16 = sess.run(["logits"], feed)[0]
+            self.assertEqual(logits_fp16.shape[:2], (1, 3))
+            self.assertTrue(np.isfinite(logits_fp16).all())
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

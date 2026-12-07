@@ -56,8 +56,11 @@ DEFAULT_OUT_DIR = REPO_ROOT / "web" / "models_v2"
 VALID_TARGETS = ("webgpu", "npu", "cpu")
 
 
-def _assert_no_unsupported_iter15_flags(cfg: uni_omr_v2.UniOMRv2Config) -> None:
-    """Fail fast if any Iter-15-only architecture flag is enabled (ONNX lowering not yet implemented)."""
+def _assert_no_unsupported_iter15_flags(
+    cfg: uni_omr_v2.UniOMRv2Config,
+    model: Optional[uni_omr_v2.UniOMRv2Net] = None,
+) -> None:
+    """Fail fast if any unlowered Iter-15+ inference-active flag is enabled."""
     unsupported: List[str] = []
     # YOCO-CLA bank routing is lowered (spike 1); heterogeneous head counts ride along.
     if not bool(getattr(cfg, "use_yoco_cla", False)):
@@ -71,14 +74,40 @@ def _assert_no_unsupported_iter15_flags(cfg: uni_omr_v2.UniOMRv2Config) -> None:
             unsupported.append(
                 f"yoco_cross_kv_heads={int(yoco_cross_kv)} (n_kv_heads={int(cfg.n_kv_heads)})"
             )
+    # Post-Iter-15 inference-active flags whose ONNX lowering is not yet implemented.
+    for flag in (
+        "p2_subpatch_pack",
+        "vertical_conv_sys_count",
+        "soft_band_cross_attn",
+        "visual_gated_xattn",
+        "staff_geometry_field",
+        "enable_staff_rectifier",
+        "enable_vprofile_struct_head",
+    ):
+        if bool(getattr(cfg, flag, False)):
+            unsupported.append(f"{flag}=True")
+    rope_scale_y = getattr(cfg, "rope_coord_scale_y", None)
+    rope_scale_x = float(getattr(cfg, "rope_coord_scale", 128.0))
+    if rope_scale_y is not None and float(rope_scale_y) != rope_scale_x:
+        unsupported.append(
+            f"rope_coord_scale_y={float(rope_scale_y)} (rope_coord_scale={rope_scale_x})"
+        )
+    vision_backbone = str(getattr(cfg, "vision_backbone", "aniso_hybrid"))
+    if vision_backbone != "aniso_hybrid":
+        unsupported.append(f"vision_backbone={vision_backbone!r}")
+    if model is not None:
+        enc = getattr(model, "encoder", None)
+        router = getattr(enc, "router", None) if enc is not None else None
+        if bool(getattr(router, "percentile_border_thr", False)):
+            unsupported.append("encoder.router.percentile_border_thr=True")
     # Chained MTP is lowered (spike 2: all-T greedy argmax-feedback chain).
     # Diff-cross-attn + CoordKey-CA are lowered (spike 3: fused 40-dim branch).
     # Mode-gate + per-head temperature are lowered (spike 4: Q-side linears).
     if unsupported:
         raise NotImplementedError(
-            "Iter-15 ONNX lowering is not yet implemented for config flags: "
+            "ONNX lowering is not yet implemented for config flags: "
             + ", ".join(unsupported)
-            + ". Wait for Iter-15 ONNX export support before exporting this model."
+            + ". Wait for ONNX export support before exporting this model."
         )
 
 
@@ -320,6 +349,7 @@ def _gqa_sdpa_qfold(
     so K/V are never copied or broadcast-expanded ``n_rep`` times.
     """
     hd = q.shape[-1]
+    v_hd = v.shape[-1]
     t_len = q.shape[2]
     scale = 1.0 / math.sqrt(hd)
     if n_rep == 1:
@@ -336,8 +366,8 @@ def _gqa_sdpa_qfold(
         bias_rep = torch.cat([causal_bias] * n_rep, dim=2)
         scores = scores + bias_rep
     attn = F.softmax(scores, dim=-1)
-    out_fold = torch.matmul(attn, v)  # (1, n_kv_heads, n_rep * T, hd)
-    return out_fold.reshape(1, n_kv_heads * n_rep, t_len, hd)
+    out_fold = torch.matmul(attn, v)  # (1, n_kv_heads, n_rep * T, v_hd)
+    return out_fold.reshape(1, n_kv_heads * n_rep, t_len, v_hd)
 
 
 @torch.jit.script
@@ -406,7 +436,7 @@ class UniOMRv2EncoderONNX(nn.Module):
         export_sys_count_head: Optional[bool] = None,
     ) -> None:
         super().__init__()
-        _assert_no_unsupported_iter15_flags(model.cfg)
+        _assert_no_unsupported_iter15_flags(model.cfg, model=model)
         self.cfg = model.cfg
         self.use_chunked_sdpa = bool(use_chunked_sdpa) and (static_hw is None)
         self.attn_chunk_q = int(attn_chunk_q)
@@ -453,10 +483,15 @@ class UniOMRv2EncoderONNX(nn.Module):
         self.use_diff_attn = bool(model.cfg.use_diff_cross_attn)
         self.use_coordkey = bool(model.cfg.use_coordkey_ca)
         self.coord_mlp = model.coord_mlp if self.use_coordkey else None
-        # YOCO/diff/coordkey models route cross-KV precompute through the
-        # layers' own compute_kv (bank producers for YOCO, every layer
+        # YOCO/diff/coordkey/resformer models route cross-KV precompute through
+        # the layers' own compute_kv (bank producers for YOCO, every layer
         # otherwise); stock models keep the inline projection path below.
-        self.use_kv_route = self.use_yoco or self.use_diff_attn or self.use_coordkey
+        self.use_kv_route = (
+            self.use_yoco
+            or self.use_diff_attn
+            or self.use_coordkey
+            or bool(getattr(model.cfg, "use_resformer_v_res", False))
+        )
         if self.use_yoco:
             # YOCO-CLA: consumer layers own no K/V (k_proj=None). Output IO keeps
             # per-layer cross_k_*/cross_v_* names (bank tensors duplicated).
@@ -468,15 +503,14 @@ class UniOMRv2EncoderONNX(nn.Module):
             self.yoco_cross_banks = ()
             unit_prods = list(range(int(model.cfg.n_dec_layers)))
         self.unit_cross_attns = nn.ModuleList([model.dec_layers[p].cross_attn for p in unit_prods])
-        if self.use_yoco:
-            owner_of = [self.yoco_cross_banks[b] for b in self.cross_bank_of_layer]
-            self.cross_k_projs = nn.ModuleList([model.dec_layers[o].cross_attn.k_proj for o in owner_of])
-            self.cross_k_norms = nn.ModuleList([model.dec_layers[o].cross_attn.k_norm for o in owner_of])
-            self.cross_v_projs = nn.ModuleList([model.dec_layers[o].cross_attn.v_proj for o in owner_of])
-        else:
+        if not self.use_kv_route:
             self.cross_k_projs = nn.ModuleList([l.cross_attn.k_proj for l in model.dec_layers])
             self.cross_k_norms = nn.ModuleList([l.cross_attn.k_norm for l in model.dec_layers])
             self.cross_v_projs = nn.ModuleList([l.cross_attn.v_proj for l in model.dec_layers])
+        else:
+            self.cross_k_projs = nn.ModuleList()
+            self.cross_k_norms = nn.ModuleList()
+            self.cross_v_projs = nn.ModuleList()
 
         self.d_model = int(model.cfg.d_model)
         self.n_heads = int(model.cfg.n_heads)
@@ -1037,7 +1071,7 @@ class UniOMRv2DecoderDynamicONNX(nn.Module):
 
     def __init__(self, model: uni_omr_v2.UniOMRv2Net) -> None:
         super().__init__()
-        _assert_no_unsupported_iter15_flags(model.cfg)
+        _assert_no_unsupported_iter15_flags(model.cfg, model=model)
         self.d_model = int(model.cfg.d_model)
         self.n_heads = int(model.cfg.n_heads)
         self.n_kv_heads = int(model.cfg.n_kv_heads)
@@ -1249,20 +1283,21 @@ class UniOMRv2DecoderDynamicONNX(nn.Module):
         pos0 = step_pos[0]  # scalar int64 tensor
 
         # 1D RoPE for positions [step_pos, ..., step_pos + T - 1].
-        t_arange = torch.arange(t_len, dtype=torch.float32)
-        pos = step_pos.to(torch.float32).view(1, 1) + t_arange.view(1, -1)  # (1, T)
+        # Compute integer positions first so step_pos >= 2048 stays exact under FP16 export.
+        t_arange_i = torch.arange(t_len, dtype=torch.long)
+        pos_i = step_pos.view(1, 1) + t_arange_i.view(1, -1)                # (1, T) int64
+        pos = pos_i.to(torch.float32)                                       # (1, T)
         freqs = pos.unsqueeze(-1) * self.rope1d_inv_freq.view(1, 1, -1)     # (1, T, hd // 2)
         emb = torch.cat([freqs, freqs], dim=-1)                             # (1, T, hd)
         cos1d = emb.cos().unsqueeze(1)                                      # (1, 1, T, hd)
         sin1d = emb.sin().unsqueeze(1)                                      # (1, 1, T, hd)
 
-        # Pure float32 additive causal bias over [0 .. step_pos + T - 1].
+        # Pure integer causal comparison before casting 0/1 mask to float (avoids FP16 ULP=2 at step_pos >= 2048).
         # Slice past_k/v on-device to :step_pos so partial-accept rewind is zero-copy!
-        pos0_f = pos0.to(torch.float32)
-        row_pos = (pos0_f + t_arange).view(1, 1, -1, 1)
+        row_pos_i = (pos0 + t_arange_i).view(1, 1, -1, 1)
         total_len = pos0 + t_len
-        col_pos = torch.arange(total_len, dtype=torch.float32).view(1, 1, 1, -1)
-        causal_bias = torch.clamp(col_pos - row_pos, min=0.0, max=1.0) * (-1e9)
+        col_pos_i = torch.arange(total_len, dtype=torch.long).view(1, 1, 1, -1)
+        causal_bias = (col_pos_i > row_pos_i).to(torch.float32) * (-1e9)
 
         if self.use_yoco:
             return self._forward_yoco(
@@ -1272,6 +1307,7 @@ class UniOMRv2DecoderDynamicONNX(nn.Module):
 
         present_ks: List[torch.Tensor] = []
         present_vs: List[torch.Tensor] = []
+        self_v0: Optional[torch.Tensor] = None
 
         for idx, layer in enumerate(self.dec_layers):
             # 1. Causal GQA self-attention with on-device KV slice + QK-Norm.
@@ -1288,6 +1324,15 @@ class UniOMRv2DecoderDynamicONNX(nn.Module):
                 sa.k_norm.eps,
             ).transpose(1, 2)
             v = sa.v_proj(h).reshape(1, t_len, self.n_kv_heads, self.head_dim).transpose(1, 2)
+            if (
+                bool(getattr(sa, "use_v_res", False))
+                and self_v0 is not None
+                and getattr(sa, "v_res_alpha", None) is not None
+            ):
+                g = torch.sigmoid(sa.v_res_alpha).to(v.dtype)
+                v = (1.0 - g) * v + g * self_v0
+            if idx == 0:
+                self_v0 = v
             use_rope = getattr(
                 layer,
                 "use_rope",
@@ -1385,7 +1430,7 @@ class UniOMRv2DecoderNPUONNX(nn.Module):
         static_t: int = 1,
     ) -> None:
         super().__init__()
-        _assert_no_unsupported_iter15_flags(model.cfg)
+        _assert_no_unsupported_iter15_flags(model.cfg, model=model)
         self.d_model = int(model.cfg.d_model)
         self.n_heads = int(model.cfg.n_heads)
         self.n_kv_heads = int(model.cfg.n_kv_heads)
@@ -1614,6 +1659,7 @@ class UniOMRv2DecoderNPUONNX(nn.Module):
 
         present_ks: List[torch.Tensor] = []
         present_vs: List[torch.Tensor] = []
+        self_v0: Optional[torch.Tensor] = None
 
         for idx, layer in enumerate(self.dec_layers):
             h = _rms_norm_onnx(x, layer.norm1.weight, layer.norm1.eps)
@@ -1629,6 +1675,15 @@ class UniOMRv2DecoderNPUONNX(nn.Module):
                 sa.k_norm.eps,
             ).transpose(1, 2)
             v = sa.v_proj(h).reshape(1, T, self.n_kv_heads, self.head_dim).transpose(1, 2)
+            if (
+                bool(getattr(sa, "use_v_res", False))
+                and self_v0 is not None
+                and getattr(sa, "v_res_alpha", None) is not None
+            ):
+                g = torch.sigmoid(sa.v_res_alpha).to(v.dtype)
+                v = (1.0 - g) * v + g * self_v0
+            if idx == 0:
+                self_v0 = v
             use_rope = getattr(
                 layer,
                 "use_rope",
@@ -1838,6 +1893,43 @@ def _assert_range_fits_fp16(proto) -> int:
     return checked
 
 
+def _collect_rope_fp32_nodes(proto) -> List[str]:
+    """Collect Cos/Sin RoPE nodes and their upstream float pos/freqs chain to keep in FLOAT32.
+
+    Prevents FP16 ULP=2 precision collapse on ``pos`` / ``freqs`` when ``step_pos >= 2048``.
+    Stops at ``Cast`` nodes so upstream INT64 index ops (``Range``/``Reshape``/``Add``) are
+    never included in the FP32 block list.
+    """
+    from onnx import TensorProto
+
+    producers = {}
+    for n in proto.graph.node:
+        for o in n.output:
+            producers[o] = n
+    walkable = {"Cos", "Sin", "Concat", "Mul", "Add", "Unsqueeze", "Reshape", "Cast", "Div", "Sub"}
+    keep: List[str] = []
+    seen = set()
+    queue = [(n, 0) for n in proto.graph.node if n.op_type in ("Cos", "Sin")]
+    while queue:
+        node, depth = queue.pop()
+        if id(node) in seen or depth > 8:
+            continue
+        seen.add(id(node))
+        if node.op_type == "Cast":
+            to_attr = next((a for a in node.attribute if a.name == "to"), None)
+            if to_attr is not None and to_attr.i == TensorProto.FLOAT and node.name:
+                keep.append(node.name)
+            # Do not walk past Cast into integer index producers.
+            continue
+        if node.name:
+            keep.append(node.name)
+        for inp in node.input:
+            parent = producers.get(inp)
+            if parent is not None and parent.op_type in walkable:
+                queue.append((parent, depth + 1))
+    return keep
+
+
 def _convert_fp16_mixed(fp32_path: Path, out_path: Path) -> bool:
     """Convert FP32 model to mixed FP16 while keeping norms/softmax/router in FP32.
 
@@ -1845,12 +1937,14 @@ def _convert_fp16_mixed(fp32_path: Path, out_path: Path) -> bool:
     returned (callers then fall back to the fp32 graph and record it in the
     manifest). On success the written file is ``onnx.checker`` + ORT-load validated.
     """
+    tmp_path = out_path.with_name(out_path.name + ".tmp")
     try:
         from onnxconverter_common import float16
         import onnx
 
         proto = onnx.load(str(fp32_path))
         _assert_range_fits_fp16(proto)
+        rope_fp32_nodes = _collect_rope_fp32_nodes(proto)
         fp16_proto = float16.convert_float_to_float16(
             proto,
             keep_io_types=True,
@@ -1870,18 +1964,21 @@ def _convert_fp16_mixed(fp32_path: Path, out_path: Path) -> bool:
                 "Ceil",
                 "AveragePool",
                 "MaxPool",
+                "CumSum",
             ],
+            node_block_list=rope_fp32_nodes,
         )
         _repair_fp16_range_inputs(fp16_proto, proto)
-        _repair_fp16_types(fp16_proto, proto)
+        _repair_fp16_types(fp16_proto, proto, keep_fp32_nodes=set(rope_fp32_nodes))
         _repair_fp16_int64_casts(fp16_proto)
-        onnx.save(fp16_proto, str(out_path))
-        onnx.checker.check_model(str(out_path))
+        onnx.save(fp16_proto, str(tmp_path))
+        onnx.checker.check_model(str(tmp_path))
         import onnxruntime as ort
 
         so = ort.SessionOptions()
         so.log_severity_level = 3
-        ort.InferenceSession(str(out_path), sess_options=so, providers=["CPUExecutionProvider"])
+        ort.InferenceSession(str(tmp_path), sess_options=so, providers=["CPUExecutionProvider"])
+        os.replace(tmp_path, out_path)
         return True
     except Exception as exc:  # noqa: BLE001 - logged, caller falls back to fp32
         import sys
@@ -1895,6 +1992,8 @@ def _convert_fp16_mixed(fp32_path: Path, out_path: Path) -> bool:
         )
         traceback.print_exc(file=sys.stderr)
         return False
+    finally:
+        tmp_path.unlink(missing_ok=True)
 
 
 def _repair_fp16_int64_casts(fp16_proto) -> int:
@@ -1977,6 +2076,7 @@ _FP16_KEEP_FP32_OPS = frozenset({
     "Softmax", "ReduceMean", "Pow", "Sqrt", "Rsqrt",
     "GroupNormalization", "InstanceNormalization", "LayerNormalization", "TopK",
     "ScatterElements", "Round", "Floor", "Ceil", "AveragePool", "MaxPool",
+    "CumSum",
 })
 # Elementwise/comparison/matmul ops whose inputs must share one compute
 # dtype (None = node compute dtype; "bool" = must stay BOOL for Where cond).
@@ -1991,9 +2091,11 @@ _FP16_OP_RULES = {
 _FP16_PASSTHROUGH_OPS = frozenset({
     "Transpose", "Reshape", "Slice", "Gather", "GatherElements", "Squeeze",
     "Unsqueeze", "Flatten", "Expand", "Tile", "Split", "Pad", "Dropout",
-    "Clip", "Concat", "Identity", "CumSum", "ArgMax", "ArgMin", "OneHot",
+    "Clip", "Concat", "Identity", "ArgMax", "ArgMin", "OneHot",
     "ScatterND", "EyeLike", "ReduceSum", "ReduceMin", "ReduceMax",
     "ReduceL1", "ReduceL2",
+    "Reciprocal", "Sin", "Cos", "Exp", "Sigmoid", "Tanh", "Neg", "Abs",
+    "Softplus",
 })
 
 
@@ -2004,18 +2106,20 @@ def _fp16_base(nm: str) -> str:
     return nm
 
 
-def _fp16_node_out_dtype(node, type_of):
+def _fp16_node_out_dtype(node, type_of, keep_fp32_nodes: Optional[set] = None):
     """Forward dtype inference for one node (FLOAT16 unless kept/a special)."""
     from onnx import TensorProto
 
     if node.op_type == "Range":
-        return TensorProto.FLOAT
+        return type_of.get(node.input[0], TensorProto.FLOAT) if node.input else TensorProto.FLOAT
     if node.op_type == "Cast":
         to_attr = next((a for a in node.attribute if a.name == "to"), None)
         if to_attr is not None:
             return to_attr.i
         return TensorProto.FLOAT16
     if node.op_type in _FP16_KEEP_FP32_OPS:
+        return TensorProto.FLOAT
+    if keep_fp32_nodes and node.name in keep_fp32_nodes:
         return TensorProto.FLOAT
     if node.op_type == "Constant":
         return None  # handled via the constant tensor dtype
@@ -2042,12 +2146,22 @@ def _repair_fp16_range_inputs(fp16_proto, ref_proto) -> int:
     fg, rg = fp16_proto.graph, ref_proto.graph
     graph_output_names = {o.name for o in fg.output}
     ref_const = {}
+    ref_const_dtype = {}
     for n in rg.node:
         if n.op_type == "Constant" and n.output:
             ref_const[n.output[0]] = n
+            for a in n.attribute:
+                if a.name == "value" and a.HasField("t"):
+                    ref_const_dtype[n.output[0]] = a.t.data_type
     fixed = 0
     for node in list(fg.node):
         if node.op_type != "Range" or len(node.input) != 3:
+            continue
+        # Only bridge FLOAT Range nodes; integer Range (e.g. int64 arange) must stay integer.
+        is_float_range = any(
+            ref_const_dtype.get(inp) == TensorProto.FLOAT for inp in node.input
+        )
+        if not is_float_range:
             continue
         # Range inputs must be fp32: undo any fp16 bridge on them.
         for idx, inp in enumerate(list(node.input)):
@@ -2100,7 +2214,12 @@ def _repair_fp16_range_inputs(fp16_proto, ref_proto) -> int:
     return fixed
 
 
-def _repair_fp16_types(fp16_proto, ref_proto, max_rounds: int = 20) -> int:
+def _repair_fp16_types(
+    fp16_proto,
+    ref_proto,
+    max_rounds: int = 20,
+    keep_fp32_nodes: Optional[set] = None,
+) -> int:
     """Fixpoint dtype repair for fp16-converted graphs. See module docstring.
 
     ``convert_float_to_float16`` rewrites every float32 tensor to float16,
@@ -2182,7 +2301,7 @@ def _repair_fp16_types(fp16_proto, ref_proto, max_rounds: int = 20) -> int:
                             for o in n.output:
                                 type_of[o] = a.t.data_type
                     continue
-                d = _fp16_node_out_dtype(n, type_of)
+                d = _fp16_node_out_dtype(n, type_of, keep_fp32_nodes)
                 if d is not None:
                     for o in n.output:
                         type_of[o] = d
@@ -2251,7 +2370,7 @@ def _repair_fp16_types(fp16_proto, ref_proto, max_rounds: int = 20) -> int:
                             for o in n.output:
                                 type_of[o] = a.t.data_type
                     continue
-                d = _fp16_node_out_dtype(n, type_of)
+                d = _fp16_node_out_dtype(n, type_of, keep_fp32_nodes)
                 if (d == TensorProto.FLOAT16
                         and n.op_type not in ("Cast", "Where", "Constant")
                         and n.op_type not in ("Less", "LessOrEqual", "Greater",
@@ -2273,6 +2392,28 @@ def _repair_fp16_types(fp16_proto, ref_proto, max_rounds: int = 20) -> int:
                 want_t = type_of.get(o)
                 if want_t is not None and o in stored:
                     stored[o].type.tensor_type.elem_type = want_t
+        existing_outputs = {o for n2 in graph.node for o in n2.output}
+
+        def _ensure_bridge(src_name: str, b_out: str, elem: int, b_name: str) -> bool:
+            nonlocal total_bridges
+            if b_out in existing_outputs:
+                return False
+            b = helper.make_node("Cast", [src_name], [b_out], to=elem, name=b_name)
+            if src_name in producers:
+                ins_idx = 0
+                for pos, n2 in enumerate(graph.node):
+                    if src_name in n2.output:
+                        ins_idx = pos + 1
+                        break
+            else:
+                ins_idx = 0
+            graph.node.insert(ins_idx, b)
+            graph.value_info.append(helper.make_tensor_value_info(b_out, elem, None))
+            existing_outputs.add(b_out)
+            producers[b_out] = b
+            total_bridges += 1
+            return True
+
         changed = False
         for node in list(graph.node):
             if node.op_type == "Range":
@@ -2288,16 +2429,12 @@ def _repair_fp16_types(fp16_proto, ref_proto, max_rounds: int = 20) -> int:
                         continue
                     src = _fp16_base(inp)
                     b_out = src + ".fp32bridge"
-                    if b_out not in {o for n2 in graph.node for o in n2.output}:
-                        b = helper.make_node(
-                            "Cast", [src], [b_out], to=TensorProto.FLOAT,
-                            name=(node.name or "n") + f"_in{idx}.fp32bridge",
-                        )
-                        nodes = list(graph.node)
-                        graph.node.insert(nodes.index(node), b)
-                        graph.value_info.append(helper.make_tensor_value_info(
-                            b_out, TensorProto.FLOAT, None))
-                        total_bridges += 1
+                    if _ensure_bridge(
+                        src,
+                        b_out,
+                        TensorProto.FLOAT,
+                        (node.name or "n") + f"_in{idx}.fp32bridge",
+                    ):
                         changed = True
                     node.input[idx] = b_out
                     type_of[b_out] = TensorProto.FLOAT
@@ -2314,7 +2451,7 @@ def _repair_fp16_types(fp16_proto, ref_proto, max_rounds: int = 20) -> int:
                     type_of.get(i) == TensorProto.FLOAT and _is_anchor(i)
                     for i in legs) else TensorProto.FLOAT16)
             else:
-                want = _fp16_node_out_dtype(node, type_of)
+                want = _fp16_node_out_dtype(node, type_of, keep_fp32_nodes)
                 legs = [i for i in node.input if i]
                 if want == TensorProto.FLOAT16 and any(
                         type_of.get(i) == TensorProto.FLOAT and _is_anchor(i)
@@ -2336,22 +2473,17 @@ def _repair_fp16_types(fp16_proto, ref_proto, max_rounds: int = 20) -> int:
                 if have is None or have == want or want is None:
                     continue
                 if want == TensorProto.FLOAT16 and have == TensorProto.FLOAT:
-                    b_out, elem, suffix = inp + "_fp16bridge", TensorProto.FLOAT16, "_fp16bridge"
-                    b_out = src + suffix
+                    b_out, elem, suffix = src + "_fp16bridge", TensorProto.FLOAT16, "_fp16bridge"
                 elif want == TensorProto.FLOAT and have == TensorProto.FLOAT16:
                     b_out, elem, suffix = src + ".fp32bridge", TensorProto.FLOAT, ".fp32bridge"
                 else:
                     continue
-                if b_out not in {o for n2 in graph.node for o in n2.output}:
-                    b = helper.make_node(
-                        "Cast", [src], [b_out], to=elem,
-                        name=(node.name or "n") + f"_in{idx}{suffix}",
-                    )
-                    nodes = list(graph.node)
-                    graph.node.insert(nodes.index(node), b)
-                    graph.value_info.append(helper.make_tensor_value_info(
-                        b_out, elem, None))
-                    total_bridges += 1
+                if _ensure_bridge(
+                    src,
+                    b_out,
+                    elem,
+                    (node.name or "n") + f"_in{idx}{suffix}",
+                ):
                     changed = True
                 node.input[idx] = b_out
                 type_of[b_out] = elem
@@ -2445,6 +2577,7 @@ def build_tiny_test_model(seed: int = 42) -> Tuple[uni_omr_v2.UniOMRv2Net, uni_o
 _AUX_HEAD_PREFIXES = (
     "sys_y_head.",
     "sys_count_head.",
+    "sys_staff_bar_head.",
     "staff_seg_head.",
     "stroke_hog_head.",
 )
@@ -2477,21 +2610,57 @@ def load_v2_model(
             cfg_dict = raw_cfg
         else:
             cfg_dict = dict(vars(raw_cfg)) if hasattr(raw_cfg, "__dict__") else {}
-        valid_fields = {f.name for f in fields(uni_omr_v2.UniOMRv2Config)}
-        filtered: Dict[str, Any] = {}
-        for k, v in cfg_dict.items():
-            if k in valid_fields:
-                if k in ("backbone_channels", "backbone_blocks", "yoco_cross_banks") and isinstance(v, list):
-                    v = tuple(v)
-                filtered[k] = v
-        cfg = uni_omr_v2.UniOMRv2Config(**filtered)
-        model = uni_omr_v2.UniOMRv2Net(cfg)
-        sd = ck["model"] if isinstance(ck, dict) and "model" in ck else ck
+        if isinstance(ck, dict) and "model" in ck and isinstance(ck["model"], dict):
+            sd = ck["model"]
+        elif isinstance(ck, dict) and "state_dict" in ck and isinstance(ck["state_dict"], dict):
+            sd = ck["state_dict"]
+        else:
+            sd = ck
         if isinstance(sd, dict):
             sd = {
                 (k[len("_orig_mod."):] if k.startswith("_orig_mod.") else k): v
                 for k, v in sd.items()
             }
+        valid_fields = {f.name for f in fields(uni_omr_v2.UniOMRv2Config)}
+        filtered: Dict[str, Any] = {}
+        for k, v in cfg_dict.items():
+            if k in valid_fields:
+                if k in ("backbone_channels", "backbone_blocks", "yoco_cross_banks") and isinstance(v, list):
+                    v = tuple(int(x) for x in v)
+                filtered[k] = v
+        # Legacy v2 checkpoints trained before adaptive_ink_target existed used fixed 0.04 threshold.
+        if "adaptive_ink_target" not in filtered:
+            filtered["adaptive_ink_target"] = False
+        if "aniso_patch_merger" not in filtered and isinstance(sd, dict):
+            pm_w = sd.get("encoder.patch_merger.fc1.weight")
+            if isinstance(pm_w, torch.Tensor) and pm_w.ndim == 2 and pm_w.shape[1] == 2 * pm_w.shape[0]:
+                filtered["aniso_patch_merger"] = True
+        # Auto-detect bekern-full (746/747-vocab + Layer 3 UTF-8 text head) from config or tok_emb shape.
+        _tok_w = sd.get("tok_emb.weight") if isinstance(sd, dict) else None
+        _sd_vocab = int(_tok_w.shape[0]) if isinstance(_tok_w, torch.Tensor) and _tok_w.ndim == 2 else 0
+        _cfg_vocab = int(filtered.get("vocab_size", 0) or 0)
+        if (
+            bool(filtered.get("bekern_full", False))
+            or bekern_full.is_bekern_full_vocab_size(_cfg_vocab)
+            or bekern_full.is_bekern_full_vocab_size(_sd_vocab)
+        ):
+            filtered["bekern_full"] = True
+            if bekern_full.is_bekern_full_vocab_size(_sd_vocab):
+                filtered["vocab_size"] = _sd_vocab
+            elif bekern_full.is_bekern_full_vocab_size(_cfg_vocab):
+                filtered["vocab_size"] = _cfg_vocab
+            else:
+                filtered["vocab_size"] = bekern_full.FULL_VOCAB_SIZE
+            filtered.setdefault("pad_id", bekern_full.PAD_ID)
+            filtered.setdefault("bos_id", bekern_full.BOS_ID)
+            filtered.setdefault("eos_id", bekern_full.EOS_ID)
+            filtered.setdefault("sys_id", bekern_full.SYS_ID)
+            filtered.setdefault("music_vocab_end", bekern_full.MUSIC_VOCAB_END)
+            if isinstance(sd, dict) and ("lm_head_text.weight" in sd or "tok_emb_text.weight" in sd):
+                filtered.setdefault("text_vocab_size", bekern_full.TEXT_VOCAB_SIZE)
+                filtered.setdefault("text_aux_vocab_size", bekern_full.TEXT_VOCAB_SIZE)
+        cfg = uni_omr_v2.UniOMRv2Config(**filtered)
+        model = uni_omr_v2.UniOMRv2Net(cfg)
         inc = model.load_state_dict(sd, strict=False)
         non_aux_missing = [k for k in inc.missing_keys if not _is_auxiliary_key(k, cfg)]
         if non_aux_missing:
@@ -2534,6 +2703,7 @@ def load_v2_model(
 def build_vocab_json_v2(
     cfg: uni_omr_v2.UniOMRv2Config,
     ckpt_vocab: Optional[List[str]] = None,
+    text_decoder_exported: bool = False,
 ) -> Dict[str, Any]:
     vocab_size = int(cfg.vocab_size)
     is_full_vocab = bool(getattr(cfg, "bekern_full", False)) or bekern_full.is_bekern_full_vocab_size(vocab_size)
@@ -2558,6 +2728,7 @@ def build_vocab_json_v2(
     assert len(full_vocab) == vocab_size
     self_kv_heads = _yoco_self_kv_heads(cfg)
     cross_kv_heads = _yoco_cross_kv_heads(cfg)
+    cross_k_pack_heads, cross_k_pack_width = _cross_k_pack_dims(cfg)
     return {
         "arch": "uni_omr_v2",
         "vocab": full_vocab,
@@ -2567,6 +2738,7 @@ def build_vocab_json_v2(
         "sys_id": sys_id,
         "vocab_size": vocab_size,
         "bekern_full": is_full_vocab,
+        "has_text_span_decoder": bool(text_decoder_exported),
         "music_vocab_end": int(cfg.resolved_music_vocab_end()),
         "mode_gate_conf_thresh": float(getattr(cfg, "mode_gate_conf_thresh", 0.75)),
         "max_dim": 1536,
@@ -2578,6 +2750,12 @@ def build_vocab_json_v2(
         "n_kv_heads": int(self_kv_heads),
         "self_kv_heads": int(self_kv_heads),
         "cross_kv_heads": int(cross_kv_heads),
+        "cross_k_pack_heads": int(cross_k_pack_heads),
+        "cross_k_pack_width": int(cross_k_pack_width),
+        "use_yoco_cla": bool(getattr(cfg, "use_yoco_cla", False)),
+        "use_diff_cross_attn": bool(getattr(cfg, "use_diff_cross_attn", False)),
+        "use_coordkey_ca": bool(getattr(cfg, "use_coordkey_ca", False)),
+        "use_chained_mtp": bool(getattr(cfg, "use_chained_mtp", False)),
         "head_dim": int(cfg.d_model) // int(cfg.n_heads),
         "mtp_k": int(cfg.mtp_k),
         "max_mem_tokens": int(cfg.max_mem_tokens),
@@ -2615,6 +2793,15 @@ def _export_dynamic_target(
     cross_kv_heads = _yoco_cross_kv_heads(cfg)
     cross_k_pack_heads, cross_k_pack_width = _cross_k_pack_dims(cfg)
 
+    if quantize and quant_mode == "fp16" and use_chunked_sdpa:
+        print(
+            f"[export-v2] Disabling chunked SDPA (attn_chunk_q={attn_chunk_q}) "
+            f"for {target_name} FP16 export: onnxconverter_common float16 Loop "
+            "subgraphs are unsupported and would fall back to FP32.",
+            flush=True,
+        )
+        use_chunked_sdpa = False
+
     enc_wrapper = UniOMRv2EncoderONNX(
         model,
         use_chunked_sdpa=use_chunked_sdpa,
@@ -2629,128 +2816,136 @@ def _export_dynamic_target(
     dec_fp32_path = target_dir / "uni_omr_v2_decoder_fp32.onnx"
     enc_final_path = target_dir / "uni_omr_v2_encoder.onnx"
     dec_final_path = target_dir / "uni_omr_v2_decoder.onnx"
+    enc_tmp_path = target_dir / "uni_omr_v2_encoder.onnx.tmp"
+    dec_tmp_path = target_dir / "uni_omr_v2_decoder.onnx.tmp"
 
-    # 1. Export Encoder
-    dummy_img = torch.rand(1, 3, dummy_hw[0], dummy_hw[1], dtype=torch.float32)
     has_sys_count_head = enc_wrapper.sys_count_head is not None
-    enc_kv_out_names = [f"cross_k_{i}" for i in range(n_dec)] + [f"cross_v_{i}" for i in range(n_dec)]
-    enc_out_names = enc_kv_out_names + (["sys_count_pred"] if has_sys_count_head else [])
-    enc_dyn_axes: Dict[str, Dict[int, str]] = {"image": {2: "height", 3: "width"}}
-    for name in enc_kv_out_names:
-        enc_dyn_axes[name] = {2: "n_mem"}
-
-    with torch.no_grad():
-        torch.onnx.export(
-            enc_wrapper,
-            (dummy_img,),
-            str(enc_fp32_path),
-            input_names=["image"],
-            output_names=enc_out_names,
-            dynamic_axes=enc_dyn_axes,
-            opset_version=opset,
-            do_constant_folding=True,
-            dynamo=False,
-        )
-
-    # 2. Export Dynamic-KV All-T MTP Decoder
-    # Trace with past_len=3, step_pos=2, T=4 so both dynamic seq_len and KV slicing stay dynamic!
-    bos_id = cfg.resolved_bos_id()
-    dummy_toks = torch.full((1, 4), bos_id, dtype=torch.long)
-    dummy_pos = torch.tensor([2], dtype=torch.long)
-    dummy_past_ks = [torch.zeros(1, self_kv_heads, 3, head_dim, dtype=torch.float32) for _ in range(n_dec)]
-    dummy_past_vs = [torch.zeros(1, self_kv_heads, 3, head_dim, dtype=torch.float32) for _ in range(n_dec)]
-    dummy_cross_ks = [torch.zeros(1, cross_k_pack_heads, 16, cross_k_pack_width, dtype=torch.float32) for _ in range(n_dec)]
-    dummy_cross_vs = [torch.zeros(1, cross_kv_heads, 16, head_dim, dtype=torch.float32) for _ in range(n_dec)]
-
-    dec_in_names = (
-        ["token_ids", "step_pos"]
-        + [f"past_k_{i}" for i in range(n_dec)]
-        + [f"past_v_{i}" for i in range(n_dec)]
-        + [f"cross_k_{i}" for i in range(n_dec)]
-        + [f"cross_v_{i}" for i in range(n_dec)]
-    )
-    mtp_out_names = [f"mtp_logits_{i}" for i in range(n_mtp_heads)]
     has_text_mode_gate = dec_wrapper.text_mode_gate is not None
-    dec_out_names = (
-        ["logits"]
-        + mtp_out_names
-        + [f"present_k_{i}" for i in range(n_dec)]
-        + [f"present_v_{i}" for i in range(n_dec)]
-        + (["text_gate_prob"] if has_text_mode_gate else [])
-    )
-    dec_dyn_axes: Dict[str, Dict[int, str]] = {
-        "token_ids": {1: "seq_len"},
-        "logits": {1: "seq_len"},
-    }
-    if has_text_mode_gate:
-        dec_dyn_axes["text_gate_prob"] = {1: "seq_len"}
-    for m_name in mtp_out_names:
-        dec_dyn_axes[m_name] = {1: "seq_len"}
-    for i in range(n_dec):
-        dec_dyn_axes[f"past_k_{i}"] = {2: "past_len"}
-        dec_dyn_axes[f"past_v_{i}"] = {2: "past_len"}
-        dec_dyn_axes[f"cross_k_{i}"] = {2: "n_mem"}
-        dec_dyn_axes[f"cross_v_{i}"] = {2: "n_mem"}
-        dec_dyn_axes[f"present_k_{i}"] = {2: "total_len"}
-        dec_dyn_axes[f"present_v_{i}"] = {2: "total_len"}
-
-    with torch.no_grad():
-        torch.onnx.export(
-            dec_wrapper,
-            (dummy_toks, dummy_pos, *dummy_past_ks, *dummy_past_vs, *dummy_cross_ks, *dummy_cross_vs),
-            str(dec_fp32_path),
-            input_names=dec_in_names,
-            output_names=dec_out_names,
-            dynamic_axes=dec_dyn_axes,
-            opset_version=opset,
-            do_constant_folding=True,
-            dynamo=False,
-        )
-
-    # 3. Quantization
     quant_format = "fp32"
-    if quantize:
-        if quant_mode == "int4":
-            _quantize_webgpu_int4(
-                enc_fp32_path,
-                enc_final_path,
-                block_size=block_size,
-                is_symmetric=is_symmetric,
-                compress_conv_int8=not exclude_encoder_conv_from_int8,
+    try:
+        # 1. Export Encoder
+        dummy_img = torch.rand(1, 3, dummy_hw[0], dummy_hw[1], dtype=torch.float32)
+        enc_kv_out_names = [f"cross_k_{i}" for i in range(n_dec)] + [f"cross_v_{i}" for i in range(n_dec)]
+        enc_out_names = enc_kv_out_names + (["sys_count_pred"] if has_sys_count_head else [])
+        enc_dyn_axes: Dict[str, Dict[int, str]] = {"image": {2: "height", 3: "width"}}
+        for name in enc_kv_out_names:
+            enc_dyn_axes[name] = {2: "n_mem"}
+
+        with torch.no_grad():
+            torch.onnx.export(
+                enc_wrapper,
+                (dummy_img,),
+                str(enc_fp32_path),
+                input_names=["image"],
+                output_names=enc_out_names,
+                dynamic_axes=enc_dyn_axes,
+                opset_version=opset,
+                do_constant_folding=True,
+                dynamo=False,
             )
-            _quantize_webgpu_int4(
-                dec_fp32_path,
-                dec_final_path,
-                block_size=block_size,
-                is_symmetric=is_symmetric,
-                compress_conv_int8=False,
+
+        # 2. Export Dynamic-KV All-T MTP Decoder
+        # Trace with past_len=3, step_pos=2, T=4 so both dynamic seq_len and KV slicing stay dynamic!
+        bos_id = cfg.resolved_bos_id()
+        dummy_toks = torch.full((1, 4), bos_id, dtype=torch.long)
+        dummy_pos = torch.tensor([2], dtype=torch.long)
+        dummy_past_ks = [torch.zeros(1, self_kv_heads, 3, head_dim, dtype=torch.float32) for _ in range(n_dec)]
+        dummy_past_vs = [torch.zeros(1, self_kv_heads, 3, head_dim, dtype=torch.float32) for _ in range(n_dec)]
+        dummy_cross_ks = [torch.zeros(1, cross_k_pack_heads, 16, cross_k_pack_width, dtype=torch.float32) for _ in range(n_dec)]
+        dummy_cross_vs = [torch.zeros(1, cross_kv_heads, 16, head_dim, dtype=torch.float32) for _ in range(n_dec)]
+
+        dec_in_names = (
+            ["token_ids", "step_pos"]
+            + [f"past_k_{i}" for i in range(n_dec)]
+            + [f"past_v_{i}" for i in range(n_dec)]
+            + [f"cross_k_{i}" for i in range(n_dec)]
+            + [f"cross_v_{i}" for i in range(n_dec)]
+        )
+        mtp_out_names = [f"mtp_logits_{i}" for i in range(n_mtp_heads)]
+        dec_out_names = (
+            ["logits"]
+            + mtp_out_names
+            + [f"present_k_{i}" for i in range(n_dec)]
+            + [f"present_v_{i}" for i in range(n_dec)]
+            + (["text_gate_prob"] if has_text_mode_gate else [])
+        )
+        dec_dyn_axes: Dict[str, Dict[int, str]] = {
+            "token_ids": {1: "seq_len"},
+            "logits": {1: "seq_len"},
+        }
+        if has_text_mode_gate:
+            dec_dyn_axes["text_gate_prob"] = {1: "seq_len"}
+        for m_name in mtp_out_names:
+            dec_dyn_axes[m_name] = {1: "seq_len"}
+        for i in range(n_dec):
+            dec_dyn_axes[f"past_k_{i}"] = {2: "past_len"}
+            dec_dyn_axes[f"past_v_{i}"] = {2: "past_len"}
+            dec_dyn_axes[f"cross_k_{i}"] = {2: "n_mem"}
+            dec_dyn_axes[f"cross_v_{i}"] = {2: "n_mem"}
+            dec_dyn_axes[f"present_k_{i}"] = {2: "total_len"}
+            dec_dyn_axes[f"present_v_{i}"] = {2: "total_len"}
+
+        with torch.no_grad():
+            torch.onnx.export(
+                dec_wrapper,
+                (dummy_toks, dummy_pos, *dummy_past_ks, *dummy_past_vs, *dummy_cross_ks, *dummy_cross_vs),
+                str(dec_fp32_path),
+                input_names=dec_in_names,
+                output_names=dec_out_names,
+                dynamic_axes=dec_dyn_axes,
+                opset_version=opset,
+                do_constant_folding=True,
+                dynamo=False,
             )
-            quant_format = f"int4_sym_b{block_size}" if is_symmetric else f"int4_matmul_nbits_b{block_size}"
-            enc_fp32_path.unlink(missing_ok=True)
-            dec_fp32_path.unlink(missing_ok=True)
-        elif quant_mode == "fp16":
-            ok_e = _convert_fp16_mixed(enc_fp32_path, enc_final_path)
-            ok_d = _convert_fp16_mixed(dec_fp32_path, dec_final_path)
-            if ok_e and ok_d:
-                quant_format = "fp16_mixed"
-                enc_fp32_path.unlink(missing_ok=True)
-                dec_fp32_path.unlink(missing_ok=True)
+
+        # 3. Quantization (write to .onnx.tmp siblings; atomically swap both on success)
+        if quantize:
+            if quant_mode == "int4":
+                _quantize_webgpu_int4(
+                    enc_fp32_path,
+                    enc_tmp_path,
+                    block_size=block_size,
+                    is_symmetric=is_symmetric,
+                    compress_conv_int8=not exclude_encoder_conv_from_int8,
+                )
+                _quantize_webgpu_int4(
+                    dec_fp32_path,
+                    dec_tmp_path,
+                    block_size=block_size,
+                    is_symmetric=is_symmetric,
+                    compress_conv_int8=False,
+                )
+                os.replace(enc_tmp_path, enc_final_path)
+                os.replace(dec_tmp_path, dec_final_path)
+                quant_format = f"int4_sym_b{block_size}" if is_symmetric else f"int4_matmul_nbits_b{block_size}"
+            elif quant_mode == "fp16":
+                ok_e = _convert_fp16_mixed(enc_fp32_path, enc_tmp_path)
+                ok_d = _convert_fp16_mixed(dec_fp32_path, dec_tmp_path)
+                if ok_e and ok_d:
+                    os.replace(enc_tmp_path, enc_final_path)
+                    os.replace(dec_tmp_path, dec_final_path)
+                    quant_format = "fp16_mixed"
+                else:
+                    os.replace(enc_fp32_path, enc_final_path)
+                    os.replace(dec_fp32_path, dec_final_path)
+            elif quant_mode == "int8_dynamic":
+                enc_int8_ops = ("MatMul", "Gemm") if exclude_encoder_conv_from_int8 else ("MatMul", "Gemm", "Conv")
+                _quantize_cpu_dynamic_int8(enc_fp32_path, enc_tmp_path, op_types=enc_int8_ops)
+                _quantize_cpu_dynamic_int8(dec_fp32_path, dec_tmp_path, op_types=("MatMul", "Gemm"))
+                os.replace(enc_tmp_path, enc_final_path)
+                os.replace(dec_tmp_path, dec_final_path)
+                quant_format = "int8_dynamic_quint8"
             else:
-                enc_fp32_path.replace(enc_final_path)
-                dec_fp32_path.replace(dec_final_path)
-        elif quant_mode == "int8_dynamic":
-            enc_int8_ops = ("MatMul", "Gemm") if exclude_encoder_conv_from_int8 else ("MatMul", "Gemm", "Conv")
-            _quantize_cpu_dynamic_int8(enc_fp32_path, enc_final_path, op_types=enc_int8_ops)
-            _quantize_cpu_dynamic_int8(dec_fp32_path, dec_final_path, op_types=("MatMul", "Gemm"))
-            quant_format = "int8_dynamic_quint8"
-            enc_fp32_path.unlink(missing_ok=True)
-            dec_fp32_path.unlink(missing_ok=True)
+                os.replace(enc_fp32_path, enc_final_path)
+                os.replace(dec_fp32_path, dec_final_path)
         else:
-            enc_fp32_path.replace(enc_final_path)
-            dec_fp32_path.replace(dec_final_path)
-    else:
-        enc_fp32_path.replace(enc_final_path)
-        dec_fp32_path.replace(dec_final_path)
+            os.replace(enc_fp32_path, enc_final_path)
+            os.replace(dec_fp32_path, dec_final_path)
+    finally:
+        enc_fp32_path.unlink(missing_ok=True)
+        dec_fp32_path.unlink(missing_ok=True)
+        enc_tmp_path.unlink(missing_ok=True)
+        dec_tmp_path.unlink(missing_ok=True)
 
     enc_bytes = enc_final_path.stat().st_size
     dec_bytes = dec_final_path.stat().st_size
@@ -2766,6 +2961,12 @@ def _export_dynamic_target(
         "n_kv_heads": int(self_kv_heads),
         "self_kv_heads": int(self_kv_heads),
         "cross_kv_heads": int(cross_kv_heads),
+        "cross_k_pack_heads": int(cross_k_pack_heads),
+        "cross_k_pack_width": int(cross_k_pack_width),
+        "use_yoco_cla": bool(getattr(cfg, "use_yoco_cla", False)),
+        "use_diff_cross_attn": bool(getattr(cfg, "use_diff_cross_attn", False)),
+        "use_coordkey_ca": bool(getattr(cfg, "use_coordkey_ca", False)),
+        "use_chained_mtp": bool(getattr(cfg, "use_chained_mtp", False)),
         "head_dim": head_dim,
         "n_dec_layers": n_dec,
         "mtp_k": mtp_k,
@@ -2775,9 +2976,10 @@ def _export_dynamic_target(
         "kv_max_len": None,
         "kv_mode": "dynamic_slice",
         "quant_format": quant_format,
-        "is_symmetric": bool(is_symmetric) if quant_mode == "int4" else False,
+        "is_symmetric": bool(quantize and quant_mode == "int4" and is_symmetric),
         "chunked_sdpa_q": attn_chunk_q if use_chunked_sdpa else None,
         "has_text_mode_gate": has_text_mode_gate,
+        "has_text_span_decoder": False,
         "has_sys_count_head": has_sys_count_head,
         "exclude_encoder_conv_from_int8": bool(exclude_encoder_conv_from_int8),
     }
@@ -2834,77 +3036,85 @@ def _export_npu_target(
     dec_fp32_path = target_dir / "uni_omr_v2_decoder_fp32.onnx"
     enc_final_path = target_dir / "uni_omr_v2_encoder.onnx"
     dec_final_path = target_dir / "uni_omr_v2_decoder.onnx"
+    enc_tmp_path = target_dir / "uni_omr_v2_encoder.onnx.tmp"
+    dec_tmp_path = target_dir / "uni_omr_v2_decoder.onnx.tmp"
 
-    # 1. Export 100% Static Encoder (NO dynamic_axes!)
-    dummy_img = torch.rand(1, 3, h_st, w_st, dtype=torch.float32)
     has_sys_count_head = enc_wrapper.sys_count_head is not None
-    enc_out_names = (
-        [f"cross_k_{i}" for i in range(n_dec)]
-        + [f"cross_v_{i}" for i in range(n_dec)]
-        + (["sys_count_pred"] if has_sys_count_head else [])
-    )
-    with torch.no_grad():
-        torch.onnx.export(
-            enc_wrapper,
-            (dummy_img,),
-            str(enc_fp32_path),
-            input_names=["image"],
-            output_names=enc_out_names,
-            dynamic_axes=None,
-            opset_version=opset,
-            do_constant_folding=True,
-            dynamo=False,
-        )
-
-    # 2. Export 100% Static Ring-Buffer KV Decoder (NO dynamic_axes!)
-    bos_id = cfg.resolved_bos_id()
-    dummy_toks = torch.full((1, npu_dec_t), bos_id, dtype=torch.long)
-    dummy_pos = torch.tensor([0], dtype=torch.long)
-    dummy_past_ks = [torch.zeros(1, self_kv_heads, npu_kv_max_len, head_dim, dtype=torch.float32) for _ in range(n_dec)]
-    dummy_past_vs = [torch.zeros(1, self_kv_heads, npu_kv_max_len, head_dim, dtype=torch.float32) for _ in range(n_dec)]
-    dummy_cross_ks = [torch.zeros(1, cross_k_pack_heads, eff_k_mem, cross_k_pack_width, dtype=torch.float32) for _ in range(n_dec)]
-    dummy_cross_vs = [torch.zeros(1, cross_kv_heads, eff_k_mem, head_dim, dtype=torch.float32) for _ in range(n_dec)]
-
-    dec_in_names = (
-        ["token_ids", "step_pos"]
-        + [f"past_k_{i}" for i in range(n_dec)]
-        + [f"past_v_{i}" for i in range(n_dec)]
-        + [f"cross_k_{i}" for i in range(n_dec)]
-        + [f"cross_v_{i}" for i in range(n_dec)]
-    )
-    mtp_out_names = [f"mtp_logits_{i}" for i in range(n_mtp_heads)]
     has_text_mode_gate = dec_wrapper.text_mode_gate is not None
-    dec_out_names = (
-        ["logits"]
-        + mtp_out_names
-        + [f"present_k_{i}" for i in range(n_dec)]
-        + [f"present_v_{i}" for i in range(n_dec)]
-        + (["text_gate_prob"] if has_text_mode_gate else [])
-    )
-    with torch.no_grad():
-        torch.onnx.export(
-            dec_wrapper,
-            (dummy_toks, dummy_pos, *dummy_past_ks, *dummy_past_vs, *dummy_cross_ks, *dummy_cross_vs),
-            str(dec_fp32_path),
-            input_names=dec_in_names,
-            output_names=dec_out_names,
-            dynamic_axes=None,
-            opset_version=opset,
-            do_constant_folding=True,
-            dynamo=False,
-        )
-
-    # 3. Quantize with standard opset-17 DequantizeLinear (zero MatMulNBits contrib ops!)
     quant_format = "fp32"
-    if quantize:
-        _quantize_npu_int8_dequant(enc_fp32_path, enc_final_path)
-        _quantize_npu_int8_dequant(dec_fp32_path, dec_final_path)
-        quant_format = "int8_dequantize_linear"
+    try:
+        # 1. Export 100% Static Encoder (NO dynamic_axes!)
+        dummy_img = torch.rand(1, 3, h_st, w_st, dtype=torch.float32)
+        enc_out_names = (
+            [f"cross_k_{i}" for i in range(n_dec)]
+            + [f"cross_v_{i}" for i in range(n_dec)]
+            + (["sys_count_pred"] if has_sys_count_head else [])
+        )
+        with torch.no_grad():
+            torch.onnx.export(
+                enc_wrapper,
+                (dummy_img,),
+                str(enc_fp32_path),
+                input_names=["image"],
+                output_names=enc_out_names,
+                dynamic_axes=None,
+                opset_version=opset,
+                do_constant_folding=True,
+                dynamo=False,
+            )
+
+        # 2. Export 100% Static Ring-Buffer KV Decoder (NO dynamic_axes!)
+        bos_id = cfg.resolved_bos_id()
+        dummy_toks = torch.full((1, npu_dec_t), bos_id, dtype=torch.long)
+        dummy_pos = torch.tensor([0], dtype=torch.long)
+        dummy_past_ks = [torch.zeros(1, self_kv_heads, npu_kv_max_len, head_dim, dtype=torch.float32) for _ in range(n_dec)]
+        dummy_past_vs = [torch.zeros(1, self_kv_heads, npu_kv_max_len, head_dim, dtype=torch.float32) for _ in range(n_dec)]
+        dummy_cross_ks = [torch.zeros(1, cross_k_pack_heads, eff_k_mem, cross_k_pack_width, dtype=torch.float32) for _ in range(n_dec)]
+        dummy_cross_vs = [torch.zeros(1, cross_kv_heads, eff_k_mem, head_dim, dtype=torch.float32) for _ in range(n_dec)]
+
+        dec_in_names = (
+            ["token_ids", "step_pos"]
+            + [f"past_k_{i}" for i in range(n_dec)]
+            + [f"past_v_{i}" for i in range(n_dec)]
+            + [f"cross_k_{i}" for i in range(n_dec)]
+            + [f"cross_v_{i}" for i in range(n_dec)]
+        )
+        mtp_out_names = [f"mtp_logits_{i}" for i in range(n_mtp_heads)]
+        dec_out_names = (
+            ["logits"]
+            + mtp_out_names
+            + [f"present_k_{i}" for i in range(n_dec)]
+            + [f"present_v_{i}" for i in range(n_dec)]
+            + (["text_gate_prob"] if has_text_mode_gate else [])
+        )
+        with torch.no_grad():
+            torch.onnx.export(
+                dec_wrapper,
+                (dummy_toks, dummy_pos, *dummy_past_ks, *dummy_past_vs, *dummy_cross_ks, *dummy_cross_vs),
+                str(dec_fp32_path),
+                input_names=dec_in_names,
+                output_names=dec_out_names,
+                dynamic_axes=None,
+                opset_version=opset,
+                do_constant_folding=True,
+                dynamo=False,
+            )
+
+        # 3. Quantize with standard opset-17 DequantizeLinear (zero MatMulNBits contrib ops!)
+        if quantize:
+            _quantize_npu_int8_dequant(enc_fp32_path, enc_tmp_path)
+            _quantize_npu_int8_dequant(dec_fp32_path, dec_tmp_path)
+            os.replace(enc_tmp_path, enc_final_path)
+            os.replace(dec_tmp_path, dec_final_path)
+            quant_format = "int8_dequantize_linear"
+        else:
+            os.replace(enc_fp32_path, enc_final_path)
+            os.replace(dec_fp32_path, dec_final_path)
+    finally:
         enc_fp32_path.unlink(missing_ok=True)
         dec_fp32_path.unlink(missing_ok=True)
-    else:
-        enc_fp32_path.replace(enc_final_path)
-        dec_fp32_path.replace(dec_final_path)
+        enc_tmp_path.unlink(missing_ok=True)
+        dec_tmp_path.unlink(missing_ok=True)
 
     enc_bytes = enc_final_path.stat().st_size
     dec_bytes = dec_final_path.stat().st_size
@@ -2920,6 +3130,12 @@ def _export_npu_target(
         "n_kv_heads": int(self_kv_heads),
         "self_kv_heads": int(self_kv_heads),
         "cross_kv_heads": int(cross_kv_heads),
+        "cross_k_pack_heads": int(cross_k_pack_heads),
+        "cross_k_pack_width": int(cross_k_pack_width),
+        "use_yoco_cla": bool(getattr(cfg, "use_yoco_cla", False)),
+        "use_diff_cross_attn": bool(getattr(cfg, "use_diff_cross_attn", False)),
+        "use_coordkey_ca": bool(getattr(cfg, "use_coordkey_ca", False)),
+        "use_chained_mtp": bool(getattr(cfg, "use_chained_mtp", False)),
         "head_dim": head_dim,
         "n_dec_layers": n_dec,
         "mtp_k": mtp_k,
@@ -2930,6 +3146,7 @@ def _export_npu_target(
         "kv_mode": "static_ring_buffer",
         "quant_format": quant_format,
         "has_text_mode_gate": has_text_mode_gate,
+        "has_text_span_decoder": False,
         "has_sys_count_head": has_sys_count_head,
     }
 
@@ -2959,6 +3176,12 @@ def parse_targets(spec: str) -> List[str]:
     return out
 
 
+def _write_json_atomic(path: Path, payload: Any) -> None:
+    tmp_path = path.with_suffix(path.suffix + ".tmp")
+    tmp_path.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+    os.replace(tmp_path, path)
+
+
 def export_all_targets(
     model: uni_omr_v2.UniOMRv2Net,
     cfg: uni_omr_v2.UniOMRv2Config,
@@ -2981,7 +3204,7 @@ def export_all_targets(
     export_sys_count_head: bool = True,
     exclude_encoder_conv_from_int8: bool = False,
 ) -> Dict[str, Any]:
-    _assert_no_unsupported_iter15_flags(cfg)
+    _assert_no_unsupported_iter15_flags(cfg, model=model)
     out_dir.mkdir(parents=True, exist_ok=True)
     model.eval()
 
@@ -3048,11 +3271,17 @@ def export_all_targets(
         )
         target_entries[target] = entry
 
-    vocab_meta = build_vocab_json_v2(cfg, ckpt_vocab=ckpt_vocab)
+    text_decoder_exported = False
+    vocab_meta = build_vocab_json_v2(
+        cfg,
+        ckpt_vocab=ckpt_vocab,
+        text_decoder_exported=text_decoder_exported,
+    )
     vocab_path = out_dir / "vocab.json"
-    vocab_path.write_text(json.dumps(vocab_meta, indent=2) + "\n", encoding="utf-8")
+    _write_json_atomic(vocab_path, vocab_meta)
 
     has_sys_count_head = bool(export_sys_count_head) and (getattr(model, "sys_count_head", None) is not None)
+    cross_k_pack_heads, cross_k_pack_width = _cross_k_pack_dims(cfg)
     manifest: Dict[str, Any] = {
         "schema_version": 2,
         "arch": "uni_omr_v2",
@@ -3064,6 +3293,12 @@ def export_all_targets(
             "n_kv_heads": int(_yoco_self_kv_heads(cfg)),
             "self_kv_heads": int(_yoco_self_kv_heads(cfg)),
             "cross_kv_heads": int(_yoco_cross_kv_heads(cfg)),
+            "cross_k_pack_heads": int(cross_k_pack_heads),
+            "cross_k_pack_width": int(cross_k_pack_width),
+            "use_yoco_cla": bool(getattr(cfg, "use_yoco_cla", False)),
+            "use_diff_cross_attn": bool(getattr(cfg, "use_diff_cross_attn", False)),
+            "use_coordkey_ca": bool(getattr(cfg, "use_coordkey_ca", False)),
+            "use_chained_mtp": bool(getattr(cfg, "use_chained_mtp", False)),
             "head_dim": int(cfg.d_model) // int(cfg.n_heads),
             "n_axial_layers": int(cfg.n_axial_layers),
             "n_global_layers": int(cfg.n_global_layers),
@@ -3072,6 +3307,7 @@ def export_all_targets(
             "bekern_full": bool(getattr(cfg, "bekern_full", False)),
             "has_text_mode_gate": bool(getattr(cfg, "bekern_full", False))
             and (getattr(model, "text_mode_gate", None) is not None),
+            "has_text_span_decoder": bool(text_decoder_exported),
             "has_sys_count_head": has_sys_count_head,
             "mode_gate_conf_thresh": float(getattr(cfg, "mode_gate_conf_thresh", 0.75)),
             "music_vocab_end": int(cfg.resolved_music_vocab_end()),
@@ -3085,7 +3321,7 @@ def export_all_targets(
         "targets": target_entries,
     }
     manifest_path = out_dir / "manifest.json"
-    manifest_path.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+    _write_json_atomic(manifest_path, manifest)
     return manifest
 
 

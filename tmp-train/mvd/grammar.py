@@ -7,12 +7,11 @@ The mask may be STRICTER than decode (it need not cover every exotic
 but-decodable stream); it must never block a ground-truth continuation
 (pinned by ``test_grammar.py`` walking real bekern files).
 
-Seam: if ``decode.rs`` event order changes, update ``_State`` together.
+Seam: if ``decode.rs`` event order changes, update ``PrefixState`` together.
 """
 
 from __future__ import annotations
 
-import difflib
 import hashlib
 import math
 import sys
@@ -334,7 +333,6 @@ class PrefixState:
                  'bars_in_system', 'tokens_in_system',
                  'max_bars_per_system', 'max_tokens_per_system',
                  'tokens_since_bar', 'cur_sys_tokens', 'completed_system_hashes',
-                 'completed_systems',
                  'cur_bar_tokens', 'sys_bar_hashes', 'bar_repeat_forbidden_tok',
                  'last_mv_bar_canon', 'mv_bar_consec',
                  'cur_staff_bar_notes', 'staff_bar_history',
@@ -428,7 +426,6 @@ class PrefixState:
         self.tokens_since_bar = 0
         self.cur_sys_tokens = []
         self.completed_system_hashes = {}
-        self.completed_systems = []
         self.cur_bar_tokens = []
         self.sys_bar_hashes = []
         self.bar_repeat_forbidden_tok = None
@@ -539,7 +536,6 @@ class PrefixState:
         c.tokens_since_bar = self.tokens_since_bar
         c.cur_sys_tokens = list(self.cur_sys_tokens)
         c.completed_system_hashes = dict(self.completed_system_hashes)
-        c.completed_systems = [list(s) for s in self.completed_systems]
         c.cur_bar_tokens = list(self.cur_bar_tokens)
         c.sys_bar_hashes = list(self.sys_bar_hashes)
         c.bar_repeat_forbidden_tok = self.bar_repeat_forbidden_tok
@@ -585,28 +581,6 @@ class PrefixState:
 
     def _canonical_system_tokens(self):
         return [t for t in self.cur_sys_tokens if t not in _COSMETIC_SYS_TOKENS]
-
-    def _canonical_system_hash(self):
-        canon = self._canonical_system_tokens()
-        if not canon:
-            return None
-        return self._hash_tokens(canon)
-
-    def _is_near_dup_system(self, cur_canon):
-        if len(cur_canon) < 8 or not any(t in STEPS for t in cur_canon):
-            return False
-        n_cur = len(cur_canon)
-        for prev_canon in self.completed_systems:
-            n_prev = len(prev_canon)
-            if n_prev < 8:
-                continue
-            hi = n_cur if n_cur >= n_prev else n_prev
-            lo = n_prev if n_cur >= n_prev else n_cur
-            if (float(lo) / float(hi)) < SYS_DUP_SIM_THRESHOLD:
-                continue
-            if difflib.SequenceMatcher(None, cur_canon, prev_canon, autojunk=False).ratio() >= SYS_DUP_SIM_THRESHOLD:
-                return True
-        return False
 
     def has_open_tuplet(self):
         """Return True iff any tuplet-start/tup-open is queued (pending), mid-ratio, or open (depth > 0)."""
@@ -734,7 +708,7 @@ class PrefixState:
         # Multi-voice bar consecutive repetition tracker (>=2 distinct voices, pitched).
         distinct_voices = {t for t in canon if t in VOICES}
         if len(distinct_voices) >= 2:
-            mv_canon = _canonicalize_single_measure(canon)
+            mv_canon = canonicalize_measure_voices(canon)
             if mv_canon == self.last_mv_bar_canon:
                 self.mv_bar_consec += 1
             else:
@@ -906,7 +880,6 @@ class PrefixState:
                 self.completed_system_hashes[cur_h] = (
                     self.completed_system_hashes.get(cur_h, 0) + 1
                 )
-                self.completed_systems.append(cur_canon)
         self.sys_count += 1
         self.sys_has_event = False
         self.bars_in_system = 0
@@ -971,7 +944,7 @@ class PrefixState:
         self.txt_toks = 0
         self.bar_txt_spans = 0
         self.onset_spanner_starts = 0
-        self.in_hairpin = False
+        # NOTE: self.in_hairpin deliberately persists across <sys> (matches staff_spanners & open_ties)!
         self.recent.append('<sys>')
         if len(self.recent) > RECENT_WINDOW_KEEP:
             del self.recent[:-RECENT_WINDOW_KEEP]
@@ -1521,17 +1494,29 @@ class PrefixState:
             self._reset_event_guards()
             return 'chord'
         if t in DURATIONS or t == REST or t == BAR_REST:
-            self.sys_has_event = True
-            self._reset_event_guards()
-            self._drain()
-            self.onset_pitches.clear()
-            self.onset_last_midi = None
+            # Validate BEFORE mutating sys_has_event / event guards / tuplet depth / onset pitches
+            # so rejected tokens leave PrefixState completely unchanged.
             if t in DURATIONS:
                 if self._blocks_duration(_WRITTEN_RAT[t]):
                     raise ValueError(
                         'duration overshoots bar: %.4f + %.4f > %.4f'
                         % (self.vcurs[self.seg],
                            _WRITTEN[t] * self._open_scale(), self._beat_limit()))
+            elif t == BAR_REST:
+                if self.seg_has_bar_rest:
+                    raise ValueError('duplicate bar-rest in same voice segment')
+                if not self.bar_has_pitched and self.consec_bar_rest_bars >= MAX_CONSECUTIVE_BAR_REST:
+                    raise ValueError(
+                        'consecutive bar-rest cap exceeded (%d)' % MAX_CONSECUTIVE_BAR_REST
+                    )
+                if self.strict and (self._bar_is_full() or self.vcurs_rat[self.seg][0] > 0):
+                    raise ValueError('bar-rest blocked in non-empty/full bar')
+            self.sys_has_event = True
+            self._reset_event_guards()
+            self._drain()
+            self.onset_pitches.clear()
+            self.onset_last_midi = None
+            if t in DURATIONS:
                 self.alter_seen = False
                 self.dot_seen = False
                 self.ev_base = _WRITTEN[t]
@@ -1564,14 +1549,6 @@ class PrefixState:
                 self.onset_spanner_starts = 0
                 self.seg_has_bar_rest = False
                 return 'rest'
-            if self.seg_has_bar_rest:
-                raise ValueError('duplicate bar-rest in same voice segment')
-            if not self.bar_has_pitched and self.consec_bar_rest_bars >= MAX_CONSECUTIVE_BAR_REST:
-                raise ValueError(
-                    'consecutive bar-rest cap exceeded (%d)' % MAX_CONSECUTIVE_BAR_REST
-                )
-            if self.strict and (self._bar_is_full() or self.vcurs_rat[self.seg][0] > 0):
-                raise ValueError('bar-rest blocked in non-empty/full bar')
             self._drained_scale_rat()
             ts_rat = self._active_tsig_rat()
             if ts_rat is not None and _rat_cmp(ts_rat, self.vcurs_rat[self.seg]) > 0:
@@ -1592,9 +1569,18 @@ class PrefixState:
         raise ValueError('unexpected token %r' % t)
 
     def step(self, t):
-        """Advance by one token (raises ValueError on invalid)."""
+        """Advance by one token (raises ValueError on invalid; atomic on error)."""
         if self.broken:
             raise ValueError('broken prefix')
+        # Snapshot pre-dispatch tracking fields so a rejected token leaves state clean.
+        _prev_run_tok = self.run_tok
+        _prev_run_len = self.run_len
+        _prev_recent_trimmed = len(self.recent) >= RECENT_WINDOW_CAP
+        _prev_recent_copy = list(self.recent) if _prev_recent_trimmed else None
+        _prev_sys_len = len(self.cur_sys_tokens)
+        _prev_toks_in_sys = self.tokens_in_system
+        _prev_bar_len = len(self.cur_bar_tokens)
+        _prev_toks_since_bar = self.tokens_since_bar
         # Unigram runs + recent window update for EVERY token (including
         # the early-return note-tail branches below).
         if t == self.run_tok:
@@ -1603,13 +1589,29 @@ class PrefixState:
             self.run_tok = t
             self.run_len = 1
         self.recent.append(t)
-        if len(self.recent) > RECENT_WINDOW_CAP:
+        if _prev_recent_trimmed:
             del self.recent[:-RECENT_WINDOW_KEEP]
         self.cur_sys_tokens.append(t)
         self.tokens_in_system += 1
         if t not in BAR_LIKES:
             self.cur_bar_tokens.append(t)
             self.tokens_since_bar += 1
+        try:
+            self._step_dispatch(t)
+        except ValueError:
+            self.run_tok = _prev_run_tok
+            self.run_len = _prev_run_len
+            if _prev_recent_copy is not None:
+                self.recent = _prev_recent_copy
+            else:
+                self.recent.pop()
+            del self.cur_sys_tokens[_prev_sys_len:]
+            self.tokens_in_system = _prev_toks_in_sys
+            del self.cur_bar_tokens[_prev_bar_len:]
+            self.tokens_since_bar = _prev_toks_since_bar
+            raise
+
+    def _step_dispatch(self, t):
         if self.mode == 'bound':
             self.mode = self._bound(t)
         elif self.mode == 'chord':
@@ -1656,12 +1658,12 @@ class PrefixState:
         elif self.mode == 'unpitched':
             if t not in DURATIONS:
                 raise ValueError('unpitched without duration %r' % t)
-            self._drain()
             if not self.ev_grace and self._blocks_duration(_WRITTEN_RAT[t]):
                 raise ValueError(
                     'duration overshoots bar: %.4f + %.4f > %.4f'
                     % (self.vcurs[self.seg],
                        _WRITTEN[t] * self._open_scale(), self._beat_limit()))
+            self._drain()
             self.alter_seen = False
             self.dot_seen = False
             self.ev_base = _WRITTEN[t]
@@ -1741,13 +1743,13 @@ class PrefixState:
                         raise ValueError('chord pitch duplicate or descending MIDI before dot')
                     if self.ev_dots >= MAX_DOTS_PER_EVENT:
                         raise ValueError('dot cap exceeded (%d)' % MAX_DOTS_PER_EVENT)
-                    self.dot_seen = True
-                    self.ev_dots += 1
-                    if self._dot_overshoots():
+                    if not self._dot_ok():
                         raise ValueError(
                             'dot overshoots bar: %.4f > %.4f'
                             % (self.vcurs[self.seg]
-                               + self._pending_value(), self._active_tsig()))
+                               + self._pending_value() * 1.5, self._beat_limit()))
+                    self.dot_seen = True
+                    self.ev_dots += 1
                 return
             if chord_guard and not self._chord_pitch_ok(self.ev_step, self.ev_oct, self.ev_alter):
                 raise ValueError(
@@ -1774,8 +1776,7 @@ class PrefixState:
                 self._close_event(True)
                 self.mode = 'bound'
                 return
-            self._close_event(True)
-            self.mode = self._bound(t)
+            self.mode = self._close_and_bound(True, t)
         elif self.mode == 'tiestart':
             if t == TIE_STOP:
                 self.ev_tie_stop = True
@@ -1789,8 +1790,7 @@ class PrefixState:
                     self._apply_spanner(t)
                 self.ev_mods += 1
                 return
-            self._close_event(True)
-            self.mode = self._bound(t)
+            self.mode = self._close_and_bound(True, t)
         elif self.mode == 'rest':
             if t not in DURATIONS:
                 raise ValueError('bad rest duration %r' % t)
@@ -1809,12 +1809,12 @@ class PrefixState:
             if t == DOT:
                 if self.ev_dots >= MAX_DOTS_PER_EVENT:
                     raise ValueError('dot cap exceeded (%d)' % MAX_DOTS_PER_EVENT)
-                self.ev_dots += 1
-                if self._dot_overshoots():
+                if not self._dot_ok():
                     raise ValueError(
                         'dot overshoots bar: %.4f > %.4f'
                         % (self.vcurs[self.seg]
-                           + self._pending_value(), self._active_tsig()))
+                           + self._pending_value() * 1.5, self._beat_limit()))
+                self.ev_dots += 1
                 return
             if t in MODS or t in SPANNER_MOD_TOKENS:
                 # Fermatas / cue / xstaff / articulations over rests ride the rest tail.
@@ -1824,8 +1824,7 @@ class PrefixState:
                     self._apply_spanner(t)
                 self.ev_mods += 1
                 return
-            self._close_event(False)
-            self.mode = self._bound(t)
+            self.mode = self._close_and_bound(False, t)
         elif self.mode == 'text':
             if t == TXT_CLOSE:
                 self.in_text_span = False
@@ -1901,12 +1900,19 @@ class PrefixState:
                         raise ValueError('tup-open normal missing before %r' % t)
                     if self.comp_val == self.comp_num:
                         raise ValueError('identity tuplet %d:%d forbidden' % (self.comp_num, self.comp_val))
+                    _p_num, _p_dig, _p_val = self.comp_num, self.comp_digits, self.comp_val
                     self.pending += 1
                     self.pend_spans.append((self.comp_num, self.comp_val))
                     self.comp_num = 0
                     self.comp_digits = 0
                     self.comp_val = 0
-                    self.mode = self._bound(t)
+                    try:
+                        self.mode = self._bound(t)
+                    except ValueError:
+                        self.pending -= 1
+                        self.pend_spans.pop()
+                        self.comp_num, self.comp_digits, self.comp_val = _p_num, _p_dig, _p_val
+                        raise
             else:
                 valid_digs = NONZERO_DIGITS if '9' in self.vocab_map else TUP_OPEN_DIGITS
                 if t not in valid_digs:
@@ -1969,15 +1975,21 @@ class PrefixState:
                     raise ValueError('time denominator too many digits')
             else:
                 if self.comp_digits == 1 and self.comp_val == 1:
-                    self._apply_tsig(
-                        self.comp_num * 4.0,
-                        _rat_reduce(self.comp_num * 4, 1),
-                    )
-                    self.comp_num = 0
-                    self.comp_digits = 0
-                    self.comp_val = 0
-                    self.last_was_time = True
-                    self.mode = self._bound(t)
+                    saved = self.copy()
+                    try:
+                        self._apply_tsig(
+                            self.comp_num * 4.0,
+                            _rat_reduce(self.comp_num * 4, 1),
+                        )
+                        self.comp_num = 0
+                        self.comp_digits = 0
+                        self.comp_val = 0
+                        self.last_was_time = True
+                        self.mode = self._bound(t)
+                    except ValueError:
+                        for _slot in PrefixState.__slots__:
+                            setattr(self, _slot, getattr(saved, _slot))
+                        raise
                 else:
                     raise ValueError('incomplete time denominator before %r' % t)
         elif self.mode == 'tuplet-a':
@@ -2015,12 +2027,19 @@ class PrefixState:
             else:
                 if self.comp_digits == 0:
                     raise ValueError('tuplet normal missing before %r' % t)
+                _p_num, _p_dig, _p_val = self.comp_num, self.comp_digits, self.comp_val
                 self.pending += 1
                 self.pend_spans.append((self.comp_num, self.comp_val))
                 self.comp_num = 0
                 self.comp_digits = 0
                 self.comp_val = 0
-                self.mode = self._bound(t)
+                try:
+                    self.mode = self._bound(t)
+                except ValueError:
+                    self.pending -= 1
+                    self.pend_spans.pop()
+                    self.comp_num, self.comp_digits, self.comp_val = _p_num, _p_dig, _p_val
+                    raise
         elif self.mode == 'multi-rest':
             if t in DIGITS:
                 if self.comp_digits == 0 and t == '0':
@@ -2032,14 +2051,87 @@ class PrefixState:
             elif t in BAR_LIKES:
                 if self.comp_digits == 0:
                     raise ValueError('multi-rest bar without count')
+                _p_num, _p_dig, _p_val = self.comp_num, self.comp_digits, self.comp_val
                 self.comp_num = 0
                 self.comp_digits = 0
                 self.comp_val = 0
-                self.mode = self._bound(t)
+                try:
+                    self.mode = self._bound(t)
+                except ValueError:
+                    self.comp_num, self.comp_digits, self.comp_val = _p_num, _p_dig, _p_val
+                    raise
             else:
                 raise ValueError('bad multi-rest token %r' % t)
         else:
             raise ValueError('bad mode')
+
+    def _close_and_bound(self, placed, t):
+        """Close the current event and dispatch boundary token ``t`` atomically on ValueError."""
+        seg = self.seg
+        prev_seg_last = self.seg_last[seg]
+        prev_vcur = self.vcurs[seg]
+        prev_vcur_rat = self.vcurs_rat[seg]
+        prev_vscale_len = len(self.vscales[seg])
+        prev_pend_spans = list(self.pend_spans) if self.pend_spans else None
+        prev_onset_pitches = set(self.onset_pitches) if placed else None
+        prev_onset_last_midi = self.onset_last_midi
+        prev_ties = None
+        if placed and (self.ev_tie_start or self.ev_tie_stop):
+            st_i = self.staves_in_bar
+            prev_ties = (
+                st_i,
+                set(self.open_ties[st_i]) if st_i in self.open_ties else None,
+                len(self.tie_stop_mismatches),
+            )
+        prev_ev = (
+            self.ev_base,
+            self.ev_base_rat,
+            self.ev_dots,
+            self.ev_chord,
+            self.ev_grace,
+            self.ev_mods,
+            self.ev_alters,
+            self.ev_step,
+            self.ev_oct,
+            self.ev_alter,
+            self.ev_tie_start,
+            self.ev_tie_stop,
+        )
+        try:
+            self._close_event(placed)
+            return self._bound(t)
+        except ValueError:
+            self.seg_last[seg] = prev_seg_last
+            self.vcurs[seg] = prev_vcur
+            self.vcurs_rat[seg] = prev_vcur_rat
+            del self.vscales[seg][prev_vscale_len:]
+            if prev_pend_spans is not None:
+                self.pend_spans = prev_pend_spans
+            if placed:
+                self.onset_pitches = prev_onset_pitches
+                self.onset_last_midi = prev_onset_last_midi
+                if prev_ties is not None:
+                    st_i, old_s, old_mm_len = prev_ties
+                    if old_s is None:
+                        self.open_ties.pop(st_i, None)
+                    else:
+                        self.open_ties[st_i] = old_s
+                    del self.tie_stop_mismatches[old_mm_len:]
+            (
+                self.ev_base,
+                self.ev_base_rat,
+                self.ev_dots,
+                self.ev_chord,
+                self.ev_grace,
+                self.ev_mods,
+                self.ev_alters,
+                self.ev_step,
+                self.ev_oct,
+                self.ev_alter,
+                self.ev_tie_start,
+                self.ev_tie_stop,
+            ) = prev_ev
+            raise
 
     def _close_event(self, placed):
         self.seg_last[self.seg] = placed
@@ -2191,7 +2283,7 @@ class PrefixState:
         for p in range(ngram_min, ngram_max + 1):
             if n < max_ngram_repeats * p:
                 continue
-            if r[n - p] != r[n - 2 * p]:
+            if r[n - 1] != r[n - 1 - p] or r[n - p] != r[n - 2 * p]:
                 continue
             base = r[n - p:]
             has_bar = any(tok in BAR_LIKES for tok in base)
@@ -2209,7 +2301,7 @@ class PrefixState:
         for p in range(ngram_max + 1, bar_ngram_max + 1):
             if n < max_ngram_repeats * p:
                 continue
-            if r[n - p] != r[n - 2 * p]:
+            if r[n - 1] != r[n - 1 - p] or r[n - p] != r[n - 2 * p]:
                 continue
             base = r[n - p:]
             if not any(tok in BAR_LIKES for tok in base):
@@ -2225,7 +2317,7 @@ class PrefixState:
         for p in range(1, 25):
             if n < max_repeats * p:
                 continue
-            if r[n - p] != r[n - 2 * p]:
+            if r[n - 1] != r[n - 1 - p] or r[n - p] != r[n - 2 * p]:
                 continue
             base = r[n - p:]
             ok = True
@@ -2259,6 +2351,16 @@ class PrefixState:
                     for t in DURATIONS:
                         if t in vm and not self._blocks_duration(_WRITTEN_RAT[t]):
                             allow.add(vm[t])
+                    if not allow:
+                        if self.grace_run < MAX_CONSECUTIVE_GRACE and GRACE in vm:
+                            allow.add(vm[GRACE])
+                        if (
+                            (placed if placed is not None else self.seg_last[self.seg])
+                            and self.chords_on_onset < MAX_CHORDS_PER_ONSET
+                            and self._can_extend_chord()
+                            and CHORD in vm
+                        ):
+                            allow.add(vm[CHORD])
                 return
             if bar_tok_capped:
                 if self.depth[self.seg] > 0:
@@ -2270,6 +2372,16 @@ class PrefixState:
                     for t in DURATIONS:
                         if t in vm and not self._blocks_duration(_WRITTEN_RAT[t]):
                             allow.add(vm[t])
+                    if not allow:
+                        if self.grace_run < MAX_CONSECUTIVE_GRACE and GRACE in vm:
+                            allow.add(vm[GRACE])
+                        if (
+                            (placed if placed is not None else self.seg_last[self.seg])
+                            and self.chords_on_onset < MAX_CHORDS_PER_ONSET
+                            and self._can_extend_chord()
+                            and CHORD in vm
+                        ):
+                            allow.add(vm[CHORD])
                 else:
                     allow.add(vm[BAR])
                     allow.update(vm[t] for t in BAR_RIGHT if t in vm)
@@ -2328,7 +2440,7 @@ class PrefixState:
                 self.strict and (self._bar_is_full() or cur_used_rat[0] > 0)
             ):
                 allow.add(vm[BAR_REST])
-                if MULTIREST_KW in vm:
+                if not open_tup and MULTIREST_KW in vm:
                     allow.add(vm[MULTIREST_KW])
             if self.depth[self.seg] > 0:
                 if TUPLET_STOP in vm:
@@ -2368,7 +2480,7 @@ class PrefixState:
                 if self._header_clef_ok():
                     allow.update(vm[t] for t in TAB_CLEFS if t in vm)
                 allow.update(vm[t] for t in SLASH_MARKS if t in vm)
-                if UNPITCHED in vm:
+                if UNPITCHED in vm and not self._bar_is_full():
                     allow.add(vm[UNPITCHED])
 
         if self.mode == 'bound':
@@ -2489,7 +2601,7 @@ class PrefixState:
                     for t in SPANNER_MOD_TOKENS:
                         if t in vm and self._spanner_ok(t):
                             allow.add(vm[t])
-            add_boundary()
+            add_boundary(placed=False)
             return allow, eos_ok
         if self.mode == 'tup-open-a':
             if SLASH in vm:
@@ -2565,7 +2677,12 @@ class PrefixState:
             # comp_val == 1: either '6' (for 16) or a boundary token (for N/1)
             if '6' in vm:
                 allow.add(vm['6'])
-            add_boundary()
+            prev_last_was_time = self.last_was_time
+            self.last_was_time = True
+            try:
+                add_boundary()
+            finally:
+                self.last_was_time = prev_last_was_time
             return allow, eos_ok
         if self.mode == 'tuplet-a':
             if self.comp_digits == 0:
@@ -2583,8 +2700,14 @@ class PrefixState:
                 allow.update(vm[t] for t in NONZERO_DIGITS if t in vm)
                 return allow, False
             allow.update(vm[t] for t in DIGITS if t in vm)
-            add_boundary()
-            return allow, eos_ok
+            self.pending += 1
+            self.pend_spans.append((self.comp_num, self.comp_val))
+            try:
+                add_boundary()
+            finally:
+                self.pending -= 1
+                self.pend_spans.pop()
+            return allow, False
         if self.mode == 'multi-rest':
             if self.comp_digits == 0:
                 allow.update(vm[t] for t in NONZERO_DIGITS if t in vm)
@@ -2596,147 +2719,6 @@ class PrefixState:
                 allow.update(vm[t] for t in BAR_RIGHT if t in vm)
             return allow, False
         return _fail_open()
-
-
-class _State:
-    """Boundary state mirroring decode.rs cursors (positions only).
-
-    Span depths are per segment (mirrors to_bekern's per-key stacks;
-    within a measure segment <-> (staff, voice) is bijective, and spans
-    never cross `bar` by encoder construction). Pending starts queue
-    and drain into the next event.
-    """
-
-    def __init__(self):
-        self.header_open = True
-        self.seg_last = [False]
-        self.seg = 0
-        self.depth = [0]
-        self.pending = 0
-
-    def _grow(self, n):
-        while len(self.seg_last) < n:
-            self.seg_last.append(False)
-            self.depth.append(0)
-
-    def _drain(self):
-        self.depth[self.seg] += self.pending
-        self.pending = 0
-
-    def bound(self, t):
-        """Process one boundary token; return the next intra-note mode.
-
-        Modes: 'bound' (event-boundary), 'chord', 'dur' (after pitched
-        duration, expects step), 'rest' (after `rest`, expects duration).
-        """
-        if t in CLEFS or t in KEYS or t in TIMES:
-            return 'bound'
-        self.header_open = False
-        if t == BAR or t in BAR_RIGHT or t == STAFF_SEP:
-            self.seg_last = [False]
-            self.seg = 0
-            self.depth = [0]
-            # Pending starts survive the bar (decode keeps them; the
-            # encoder emits them adjacent to their member event).
-            return 'bound'
-        if t in VOICES:
-            n = int(t.split('-')[1])
-            if n == 0:
-                raise ValueError('bad voice token %r' % t)
-            self._grow(n)
-            self.seg = n - 1
-            return 'bound'
-        if t in TUPLET_STARTS:
-            self.pending += 1
-            return 'bound'
-        if t == TUPLET_STOP or t == TUP_CLOSE:
-            if self.depth[self.seg] <= 0:
-                raise ValueError('unmatched %s' % t)
-            self.depth[self.seg] -= 1
-            return 'bound'
-        if t == GRACE:
-            return 'grace'
-        if t in DIR_TOKENS:
-            return 'bound'
-        if t == CHORD:
-            if not self.seg_last[self.seg]:
-                raise ValueError('dangling chord marker')
-            return 'chord'
-        if t in DURATIONS or t == REST or t == BAR_REST:
-            self.sys_has_event = True
-            self._drain()
-            if t in DURATIONS:
-                return 'dur'
-            if t == REST:
-                return 'rest'
-            self.seg_last[self.seg] = False
-            return 'bound'
-        raise ValueError('unexpected token %r' % t)
-
-    def close_event(self, placed):
-        """A complete note/rest event ends; placed=True for pitched."""
-        self.seg_last[self.seg] = placed
-
-
-def _walk(tokens):
-    """Run the prefix; return (mode, state). Raises ValueError if invalid."""
-    st = _State()
-    mode = 'bound'
-    for t in tokens:
-        if mode == 'bound':
-            mode = st.bound(t)
-        elif mode == 'chord':
-            if t not in DURATIONS:
-                raise ValueError('chord on non-duration %r' % t)
-            st._drain()
-            mode = 'dur'
-        elif mode == 'grace':
-            if t not in DURATIONS:
-                raise ValueError('grace without duration %r' % t)
-            st._drain()
-            mode = 'dur'
-        elif mode == 'dur':
-            if t not in STEPS:
-                raise ValueError('bad step token %r' % t)
-            mode = 'step'
-        elif mode == 'step':
-            if t not in OCTAVES:
-                raise ValueError('bad octave token %r' % t)
-            mode = 'pitch-tail'
-        elif mode == 'pitch-tail':
-            if t in ALTERS or t == DOT or t in MODS:
-                continue
-            if t == TIE_START:
-                mode = 'tiestart'
-                continue
-            if t == TIE_STOP:
-                st.close_event(True)
-                mode = 'bound'
-                continue
-            # Event-boundary token: close this note, dispatch it.
-            st.close_event(True)
-            mode = st.bound(t)
-        elif mode == 'tiestart':
-            if t == TIE_STOP:
-                st.close_event(True)
-                mode = 'bound'
-                continue
-            if t in MODS:
-                continue
-            st.close_event(True)
-            mode = st.bound(t)
-        elif mode == 'rest':
-            if t not in DURATIONS:
-                raise ValueError('bad rest duration %r' % t)
-            mode = 'rest-tail'
-        elif mode == 'rest-tail':
-            if t == DOT or t in MODS:
-                continue
-            st.close_event(False)
-            mode = st.bound(t)
-        else:
-            raise ValueError('bad mode')
-    return mode, st
 
 
 def _fail_open():
@@ -2858,12 +2840,7 @@ def canonicalize_measure_voices(tokens):
     out = []
     cur_measure = []
     for tok in tokens:
-        if tok == '<sys>':
-            if cur_measure:
-                out.extend(_canonicalize_single_measure(cur_measure))
-                cur_measure = []
-            out.append(tok)
-        elif tok in BAR_LIKES:
+        if tok == '<sys>' or tok == STAFF_SEP or tok in BAR_LIKES:
             if cur_measure:
                 out.extend(_canonicalize_single_measure(cur_measure))
                 cur_measure = []

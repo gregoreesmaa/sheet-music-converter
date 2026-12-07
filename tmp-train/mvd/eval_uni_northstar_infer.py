@@ -10,8 +10,11 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import inspect
 import json
+import os
 import sys
+import tempfile
 import time
 from pathlib import Path
 from types import SimpleNamespace
@@ -47,10 +50,43 @@ _ABSTENTION_SPECIAL_TOKENS = frozenset(
         "<pad>",
         "<sys>",
         "<schema:v1>",
+        "<schema:v2>",
         "<schema:v2a>",
         "<schema:full>",
     }
 )
+
+
+def _atomic_write_text(path: Path, text: str) -> None:
+    """Write ``text`` to ``path`` atomically via a sibling ``.tmp`` file + ``os.replace``."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(path.suffix + ".tmp")
+    tmp.write_text(text, encoding="utf-8")
+    os.replace(tmp, path)
+
+
+def _count_export_tags(
+    page_flags: Mapping[str, Mapping[str, Any]],
+    page_ids: Optional[Sequence[str]] = None,
+) -> Tuple[int, int, int, int]:
+    """Reconstruct ``(n_ok_rust, n_ok_empty, n_ok_py, n_fail)`` from ``page_flags``."""
+    n_rust = n_empty = n_py = n_fail = 0
+    items = (
+        (page_flags[pid] for pid in page_ids if pid in page_flags)
+        if page_ids is not None
+        else page_flags.values()
+    )
+    for pf in items:
+        et = pf.get("export_tag")
+        if et == "ok-rust":
+            n_rust += 1
+        elif et == "ok-empty-abstain":
+            n_empty += 1
+        elif et == "ok-py-fallback":
+            n_py += 1
+        elif et is not None:
+            n_fail += 1
+    return n_rust, n_empty, n_py, n_fail
 
 
 def is_empty_abstention(tokens: Sequence[str]) -> bool:
@@ -79,6 +115,8 @@ def export_page_musicxml(
     rust_avail: bool,
     exporter: Optional[Callable[[Sequence[str]], Optional[str]]] = None,
     export_info: Optional[Dict[str, Any]] = None,
+    skip_dup_sys_trunc: bool = False,
+    allow_py_fallback: bool = True,
 ) -> str:
     """Export one page's decoded beKern tokens to MusicXML on disk.
 
@@ -104,27 +142,37 @@ def export_page_musicxml(
         }
         export_info["rust_empty_after_lenient"] = False
     if is_empty_abstention(hyp_toks):
-        out_xml.write_text(EMPTY_VALID_MUSICXML, encoding="utf-8")
+        _atomic_write_text(out_xml, EMPTY_VALID_MUSICXML)
         return "ok-empty-abstain"
     if exporter is not None:
         xml_text = exporter(hyp_toks)
         if xml_text and xml_text.strip():
-            out_xml.write_text(xml_text, encoding="utf-8")
+            _atomic_write_text(out_xml, xml_text)
             return "ok-rust" if rust_avail else "ok-py-fallback"
+        out_xml.unlink(missing_ok=True)
         return "fail"
     if rust_avail:
         w_info: Dict[str, Any] = {}
-        xml_text = bekern_to_musicxml(hyp_toks, use_fallback=False, warnings_out=w_info)
+        xml_text = bekern_to_musicxml(
+            hyp_toks,
+            use_fallback=False,
+            warnings_out=w_info,
+            skip_dup_sys_trunc=skip_dup_sys_trunc,
+        )
         if export_info is not None:
             export_info["decode_warnings"] = dict(w_info.get("decode_warnings") or export_info["decode_warnings"])
             export_info["rust_empty_after_lenient"] = bool(w_info.get("rust_empty_after_lenient", False))
         if xml_text and xml_text.strip():
-            out_xml.write_text(xml_text, encoding="utf-8")
+            _atomic_write_text(out_xml, xml_text)
             return "ok-rust"
+    if not allow_py_fallback:
+        out_xml.unlink(missing_ok=True)
+        return "fail"
     xml_text = bekern_to_musicxml_fallback(hyp_toks)
     if xml_text and xml_text.strip():
-        out_xml.write_text(xml_text, encoding="utf-8")
+        _atomic_write_text(out_xml, xml_text)
         return "ok-py-fallback"
+    out_xml.unlink(missing_ok=True)
     return "fail"
 
 
@@ -459,6 +507,18 @@ def build_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
             "struct_mbr, mode_gate_thresh (sets 0.0), and UTF-8 text cycle breakers, leaving pure model + syntactic FSA only."
         ),
     )
+    ap.add_argument(
+        "--allow-py-fallback",
+        action="store_true",
+        default=False,
+        help="Allow Python MusicXML fallback exporter (default: False; fails fast if Rust binary is missing and exits 3 if py_fallback > 0).",
+    )
+    ap.add_argument(
+        "--device",
+        default="cuda" if torch.cuda.is_available() else "cpu",
+        choices=("cuda", "cpu"),
+        help="Inference device (cuda or cpu; default: cuda if available else cpu).",
+    )
     return ap.parse_args(argv)
 
 
@@ -473,6 +533,7 @@ def _decode_view_candidate(
     eos_id: int,
     all_rest_gate: bool,
     compute_logprob: bool,
+    mem_blank: Optional[Any] = None,
 ) -> Dict[str, Any]:
     """Decode one prepared PIL view and return a structured candidate record."""
     img_t = uni_omr._pil_to_chw_tensor(pil_im).unsqueeze(0).to(device)
@@ -483,7 +544,7 @@ def _decode_view_candidate(
         img_t=img_t,
         args=dec_args,
         device=device,
-        use_bf16=True,
+        use_bf16=(device.type == "cuda"),
         beam_size=1,
         beam_length_penalty=0.6,
         measure_beam_size=1,
@@ -493,7 +554,7 @@ def _decode_view_candidate(
         compute_logprob=bool(compute_logprob),
         ilms_alpha=0.0,
         ilms_conf_thr=0.85,
-        mem_blank=None,
+        mem_blank=mem_blank,
         aux_out=aux_out,
     )
     seq_ids = seq[0].detach().cpu().tolist()
@@ -538,10 +599,27 @@ def _decode_view_candidate(
 
 
 def main() -> int:
+    _tmp_base = os.environ.get("UNIOMR_TMPDIR") or (
+        r"D:\tmp" if Path(r"D:\tmp").is_dir() else None
+    )
+    if _tmp_base:
+        Path(_tmp_base).mkdir(parents=True, exist_ok=True)
+        os.environ["TMP"] = _tmp_base
+        os.environ["TEMP"] = _tmp_base
+        tempfile.tempdir = _tmp_base
     args = build_args()
     E.apply_raw_decode_overrides(args)
     torch.backends.cudnn.enabled = False
-    device = torch.device("cuda")
+    device = torch.device(args.device)
+    allow_py_fallback = bool(getattr(args, "allow_py_fallback", False))
+    rust_bin = find_assembly_serialize_bin()
+    rust_avail = rust_bin is not None and rust_bin.exists()
+    if not rust_avail and not allow_py_fallback:
+        print(
+            "[ns-infer] ERROR: Rust assembly-serialize binary not found and --allow-py-fallback is False.",
+            flush=True,
+        )
+        return 3
     model, cfg, meta = E.load_uni_checkpoint(args.ckpt, device)
     E.apply_raw_decode_overrides(args, model=model)
     is_bekern_full = bool(getattr(cfg, "bekern_full", False)) or bekern_full.is_bekern_full_vocab_size(int(cfg.vocab_size))
@@ -617,13 +695,12 @@ def main() -> int:
         pages = pages[: int(args.limit_pages)]
     pred_dir = Path(args.pred_dir)
     pred_dir.mkdir(parents=True, exist_ok=True)
-    n_ok_rust = n_ok_empty = n_ok_py = n_fail = 0
+    page_ids = [rec["page_id"] for rec in pages]
     page_flags: dict = {}
     _prev = pred_dir / "ns_infer_flags.json"
     if _prev.is_file():  # resumed run: keep flags of already-decoded pages
         page_flags.update(json.loads(_prev.read_text(encoding="utf-8")).get("pages", {}))
-    rust_bin = find_assembly_serialize_bin()
-    rust_avail = rust_bin is not None and rust_bin.exists()
+    n_ok_rust, n_ok_empty, n_ok_py, n_fail = _count_export_tags(page_flags, page_ids)
     print(f"[ns-infer] rust bin: {rust_bin if rust_avail else 'absent (python fallback)'}", flush=True)
     use_struct_mbr = bool(args.struct_mbr)
     use_crop_dark_borders = bool(getattr(args, "crop_dark_borders", False))
@@ -631,16 +708,44 @@ def main() -> int:
     use_dewarp_2d_3band = bool(getattr(args, "dewarp_2d_3band", False))
     use_router_pbt = bool(getattr(args, "router_percentile_border_thr", False))
     t0 = time.perf_counter()
+    newly_decoded = 0
+    _mbr_params = inspect.signature(struct_mbr.generate_mbr_views).parameters
+    _rw_vkl_thr_arg = getattr(args, "rewind_visual_kl_thr", None)
+    _rw_vkl_active = bool(getattr(args, "bar_kv_rewind", False)) and (
+        float(_rw_vkl_thr_arg) > 0.0
+        if _rw_vkl_thr_arg is not None
+        else bool(getattr(args, "bar_kv_rewind_visual_kl", False))
+    )
     with (
         override_eval_max_mem_tokens(model, cfg, max_mem_tokens_override),
         override_eval_mode_gate_thresh(model, cfg, mode_gate_thresh_override),
         E.override_router_eval_thr(model, router_eval_thr_override),
         E.override_router_percentile_border_thr(model, use_router_pbt),
     ):
+        mem_blank_cached: Optional[Any] = None
+        if _rw_vkl_active:
+            blank_pil = E.build_canonical_blank_pil(int(args.max_dim))
+            blank_t = uni_omr._pil_to_chw_tensor(blank_pil).unsqueeze(0).to(device)
+            with torch.no_grad():
+                b_ctx = (
+                    torch.autocast(device_type="cuda", dtype=torch.bfloat16)
+                    if device.type == "cuda"
+                    else contextlib.nullcontext()
+                )
+                with b_ctx:
+                    mem_blank_val, _, blank_rinfo = model.encode_image(blank_t, return_aux=False)
+                    mem_blank_cached = (mem_blank_val, blank_rinfo.get("coord_feat"))
+            del blank_t
+        _valid_tags = {"ok-rust", "ok-empty-abstain"} | ({"ok-py-fallback"} if allow_py_fallback else set())
         for i, rec in enumerate(pages, 1):
             pid = rec["page_id"]
             out_xml = pred_dir / f"{pid}.musicxml"
-            if out_xml.is_file():
+            _existing_pf = page_flags.get(pid)
+            if (
+                out_xml.is_file()
+                and _existing_pf is not None
+                and _existing_pf.get("export_tag") in _valid_tags
+            ):
                 continue
             with Image.open(rec["image_path"]) as raw_im:
                 work_rgb = raw_im.convert("RGB")
@@ -676,29 +781,28 @@ def main() -> int:
                 eos_id=eos_id,
                 all_rest_gate=bool(args.all_rest_gate),
                 compute_logprob=use_struct_mbr,
+                mem_blank=mem_blank_cached,
             )
+            selected_cand = pass1_cand
             toks_clean = pass1_cand["toks"]
             pf = dict(pass1_cand["pf"])
-            if pre_meta:
-                pf["pre_meta"] = pre_meta
-            if pass1_cand.get("rewind_telemetry") is not None:
-                pf["rewind_telemetry"] = pass1_cand["rewind_telemetry"]
-            if pass1_cand.get("sys_count_pred") is not None:
-                pf["sys_count_pred"] = round(float(pass1_cand["sys_count_pred"]), 4)
-            pf["flat_legacy_header"] = bool(
-                "<schema:full>" in toks_clean and "<staff-def>" not in toks_clean
-            )
-            pf["schema_v1"] = bool("<schema:v1>" in toks_clean)
-            pf["schema_v2a"] = bool("<schema:v2a>" in toks_clean or "<schema:v2>" in toks_clean)
             if use_struct_mbr:
                 if struct_mbr.should_trigger_struct_mbr(
                     pass1_cand, rest_bar_excess_unreferenced=True
                 ):
-                    extra_views = struct_mbr.generate_mbr_views(
-                        work_rgb,
-                        base_max_dim=int(args.max_dim),
-                        view_names=mbr_view_names,
-                    )
+                    _mbr_kwargs: Dict[str, Any] = {
+                        "base_max_dim": int(args.max_dim),
+                        "view_names": mbr_view_names,
+                    }
+                    if "min_max_dim" in _mbr_params:
+                        _mbr_kwargs["min_max_dim"] = int(args.min_max_dim)
+                    if "area_budget" in _mbr_params:
+                        _mbr_kwargs["area_budget"] = bool(getattr(args, "area_budget", False))
+                    if "area_budget_max_edge" in _mbr_params:
+                        _mbr_kwargs["area_budget_max_edge"] = int(
+                            getattr(args, "area_budget_max_edge", 2048) or 2048
+                        )
+                    extra_views = struct_mbr.generate_mbr_views(work_rgb, **_mbr_kwargs)
                     candidates = [pass1_cand]
                     for view in extra_views:
                         candidates.append(
@@ -712,20 +816,13 @@ def main() -> int:
                                 eos_id=eos_id,
                                 all_rest_gate=bool(args.all_rest_gate),
                                 compute_logprob=True,
+                                mem_blank=mem_blank_cached,
                             )
                         )
                     winner = struct_mbr.select_best_mbr_candidate(candidates)
+                    selected_cand = winner
                     toks_clean = winner["toks"]
                     pf = dict(winner["pf"])
-                    if pass1_cand.get("sys_count_pred") is not None:
-                        pf["sys_count_pred"] = round(float(pass1_cand["sys_count_pred"]), 4)
-                    pf["flat_legacy_header"] = bool(
-                        "<schema:full>" in toks_clean and "<staff-def>" not in toks_clean
-                    )
-                    pf["schema_v1"] = bool("<schema:v1>" in toks_clean)
-                    pf["schema_v2a"] = bool(
-                        "<schema:v2a>" in toks_clean or "<schema:v2>" in toks_clean
-                    )
                     pf["mbr_triggered"] = True
                     pf["mbr_swapped"] = bool(winner["mbr_swapped"])
                     pf["mbr_selected_view"] = str(winner.get("view", "orig"))
@@ -734,12 +831,29 @@ def main() -> int:
                     pf["mbr_triggered"] = False
                     pf["mbr_swapped"] = False
                     pf["mbr_selected_view"] = "orig"
+            if pre_meta:
+                pf["pre_meta"] = pre_meta
+            if selected_cand.get("rewind_telemetry") is not None:
+                pf["rewind_telemetry"] = selected_cand["rewind_telemetry"]
+            if pass1_cand.get("sys_count_pred") is not None:
+                pf["sys_count_pred"] = round(float(pass1_cand["sys_count_pred"]), 4)
+            pf["flat_legacy_header"] = bool(
+                "<schema:full>" in toks_clean and "<staff-def>" not in toks_clean
+            )
+            pf["schema_v1"] = bool("<schema:v1>" in toks_clean)
+            pf["schema_v2a"] = bool("<schema:v2a>" in toks_clean or "<schema:v2>" in toks_clean)
             # Pass pre-stitched toks_clean (with <sys> intact) so _prepare_bekern_and_breaks
             # accurately injects <print new-system="yes"/> and preserves bekern-full <sys> anchors.
             exp_info: Dict[str, Any] = {}
             tag = export_page_musicxml(
-                toks_clean, out_xml, rust_avail=rust_avail, export_info=exp_info
+                toks_clean,
+                out_xml,
+                rust_avail=rust_avail,
+                export_info=exp_info,
+                skip_dup_sys_trunc=bool(getattr(args, "raw_decode", False)),
+                allow_py_fallback=allow_py_fallback,
             )
+            pf["export_tag"] = tag
             pf["decode_warnings"] = exp_info.get(
                 "decode_warnings",
                 {
@@ -753,21 +867,34 @@ def main() -> int:
                 exp_info.get("rust_empty_after_lenient", False)
             )
             page_flags[pid] = pf
-            if tag == "ok-rust":
-                n_ok_rust += 1
-            elif tag == "ok-empty-abstain":
-                n_ok_empty += 1
-            elif tag == "ok-py-fallback":
-                n_ok_py += 1
-            else:
-                n_fail += 1
+            newly_decoded += 1
+            n_ok_rust, n_ok_empty, n_ok_py, n_fail = _count_export_tags(page_flags, page_ids)
+            _scoped_flags = {k: page_flags[k] for k in page_ids if k in page_flags}
+            _flush_summ = build_ns_flags_summary(
+                _scoped_flags,
+                n_pages=len(pages),
+                n_ok_rust=n_ok_rust,
+                n_ok_empty=n_ok_empty,
+                n_ok_py=n_ok_py,
+                n_fail=n_fail,
+                max_len=int(args.max_len),
+                mbr_enabled=use_struct_mbr,
+                max_sys_overrun=max_sys_overrun,
+                max_mem_tokens=max_mem_tokens_override,
+                mode_gate_thresh=mode_gate_thresh_override,
+            )
+            _atomic_write_text(pred_dir / "ns_infer_flags.json", json.dumps(_flush_summ, indent=2))
+            if device.type == "cuda" and (use_struct_mbr or newly_decoded % 5 == 0):
+                torch.cuda.empty_cache()
             if i % 20 == 0 or i == len(pages):
                 print(f"[ns-infer] {i}/{len(pages)} pages decoded ({pid}, {tag})", flush=True)
     if device.type == "cuda":
         torch.cuda.empty_cache()
     dt = time.perf_counter() - t0
+    n_ok_rust, n_ok_empty, n_ok_py, n_fail = _count_export_tags(page_flags, page_ids)
+    _scoped_flags = {k: page_flags[k] for k in page_ids if k in page_flags}
     summ = build_ns_flags_summary(
-        page_flags,
+        _scoped_flags,
         n_pages=len(pages),
         n_ok_rust=n_ok_rust,
         n_ok_empty=n_ok_empty,
@@ -779,7 +906,7 @@ def main() -> int:
         max_mem_tokens=max_mem_tokens_override,
         mode_gate_thresh=mode_gate_thresh_override,
     )
-    (pred_dir / "ns_infer_flags.json").write_text(json.dumps(summ, indent=2), encoding="utf-8")
+    _atomic_write_text(pred_dir / "ns_infer_flags.json", json.dumps(summ, indent=2))
     mbr_msg = (
         f" mbr_triggered={summ['mbr_triggered_count']} mbr_swapped={summ['mbr_swapped_count']}"
         if use_struct_mbr
@@ -797,7 +924,15 @@ def main() -> int:
         f"(rust={n_ok_rust}, empty-abstain={n_ok_empty}, py-fallback={n_ok_py}, fail={n_fail}) -> {pred_dir}",
         flush=True,
     )
-    return 0 if n_fail == 0 else 2
+    if n_fail > 0:
+        return 2
+    if n_ok_py > 0 and not allow_py_fallback:
+        print(
+            f"[ns-infer] ERROR: {n_ok_py} page(s) fell back to Python exporter with --allow-py-fallback=False.",
+            flush=True,
+        )
+        return 3
+    return 0
 
 
 if __name__ == "__main__":

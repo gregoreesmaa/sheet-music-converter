@@ -353,6 +353,47 @@ class TestRunSuite31StrataAndAuditMetadata(unittest.TestCase):
             self.assertEqual(summary['suite31_typeset_n_pieces'], 1)
             self.assertAlmostEqual(summary['suite31_hw_photo_f1_mean'], 1.6 / 3.0)
 
+    def test_round3_advance_grammar_state_prefers_state_vocab_size_and_out_extra_routing(self):
+        import torch
+        import bekern_full
+        import eval_uni_suite31 as E
+
+        class _DummyState:
+            vocab_size = bekern_full.FULL_VOCAB_SIZE
+            vocab_map = {"a": 4, "b": 5}
+            broken = False
+
+        st = _DummyState()
+        # bekern_full.PAD_ID (=261) returns state immediately only when state.vocab_size is used (not len+4=6)
+        out_st = E._advance_grammar_state(st, bekern_full.PAD_ID, strict=False)
+        self.assertIs(out_st, st)
+        self.assertFalse(st.broken)
+
+        # _decode_tokens_step routes through _decode_tokens_impl when out_extra is active
+        called = {}
+
+        class _DummyModel:
+            band_bias_alpha = torch.zeros(1)
+            eos_progress_gate = None
+
+            def _decode_tokens_impl(self, tgt_ids, **kwargs):
+                called["impl_kwargs"] = kwargs
+                return torch.zeros(1, 1, 8), None, None, None, "kv_impl"
+
+            def decode_tokens(self, tgt_ids, **kwargs):
+                called["pub_kwargs"] = kwargs
+                return torch.zeros(1, 1, 8), None, "kv_pub"
+
+        m = _DummyModel()
+        extra = E._init_decode_out_extra(m, {"sys_count_pred": [3.0]}, 1, torch.device("cpu"))
+        self.assertIsNotNone(extra)
+        lg, _, kv = E._decode_tokens_step(
+            m, torch.zeros(1, 1, dtype=torch.long), out_extra=extra, memory=None, use_cache=True
+        )
+        self.assertEqual(kv, "kv_impl")
+        self.assertIn("out_extra", called["impl_kwargs"])
+        self.assertNotIn("pub_kwargs", called)
+
 
 if __name__ == '__main__':
     unittest.main()

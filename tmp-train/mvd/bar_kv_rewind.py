@@ -5,7 +5,7 @@ Zero-training-cost inference decoding algorithm for ``UniOMRv2``:
   1. O(1) incremental ``BarAnchorMonitor`` wrapping ``BekernFullGrammarState``
      that snapshots ``(kv_len, out_len, grammar_state, guard_state, text_span_count)``
      at every ``bar`` / ``<sys>`` boundary.
-  2. Dual trigger evaluated at bar close (or ``max_bar_toks`` overflow):
+  2. Dual trigger evaluated at bar close:
      - **Trigger A (Structural Invariant):** meter overflow/underfill (exempting
        valid ``<pickup>`` bars, opening anacrusis, and partial final bars),
        within-system staff-count mismatch, or extreme clef-relative register jump
@@ -47,20 +47,15 @@ _STEP_TO_SEMITONE: Dict[str, int] = {
     "B": 11,
 }
 
-_BAR_CLOSE_TOKENS: Set[str] = {
-    "bar",
-    "bar-double",
-    "bar-light-heavy",
-    "bar-repeat-left",
-    "bar-repeat-right",
-    "bar-repeat-both",
-    "bar-dashed",
-    "bar-heavy",
-    "bar-dotted",
-    "bar-tick",
-    "bar-short",
-    "bar-none",
+_ALTER_TO_SEMITONE: Dict[str, int] = {
+    "a-2": -2,
+    "a-1": -1,
+    "a1": 1,
+    "a2": 2,
 }
+
+# Aligned strictly with grammar.BAR_LIKES (excludes opening "bar-repeat-left").
+_BAR_CLOSE_TOKENS: Set[str] = set(grammar.BAR_LIKES)
 
 _DUR_BASE_BEATS: Dict[str, float] = {
     "breve": 8.0,
@@ -112,6 +107,31 @@ class BarAnchor:
     prev_bar_pitch_contour: Optional[Tuple[int, ...]]
 
 
+def _extract_staff_vcurs_tsig(gs: Any) -> Tuple[List[float], Optional[float]]:
+    """Extract active voice durations and active time signature for the current staff in ``gs``."""
+    ms = getattr(gs, "music_state", gs)
+    tsig = ms._active_tsig() if hasattr(ms, "_active_tsig") else getattr(gs, "tsig", None)
+    vcurs = list(getattr(gs, "vcurs", []))
+    opened = set(getattr(gs, "opened", set()))
+    vcurs_eff = [float(v) for v in vcurs]
+    seg_idx = int(getattr(gs, "seg", 0))
+    pend_val = float(gs._pending_value()) if hasattr(gs, "_pending_value") else 0.0
+    eff_opened = {int(v) - 1 for v in opened if int(v) >= 1}
+    if pend_val > 1e-4:
+        while len(vcurs_eff) <= seg_idx:
+            vcurs_eff.append(0.0)
+        vcurs_eff[seg_idx] += pend_val
+        eff_opened.add(seg_idx)
+    if vcurs_eff and float(vcurs_eff[0]) > 1e-4:
+        eff_opened.add(0)
+    active_vcurs = [
+        float(vcurs_eff[v])
+        for v in sorted(eff_opened)
+        if 0 <= v < len(vcurs_eff) and float(vcurs_eff[v]) > 1e-4
+    ]
+    return active_vcurs, (None if tsig is None else float(tsig))
+
+
 class BarAnchorMonitor:
     """O(1) incremental bar/system monitor wrapping ``BekernFullGrammarState``."""
 
@@ -153,6 +173,7 @@ class BarAnchorMonitor:
         self.cur_bar_clef_changed: Set[int] = set()
         self.cur_bar_pitches_by_staff: Dict[int, List[int]] = {}
         self.cur_bar_all_pitches: List[int] = []
+        self.cur_bar_completed_staves: List[Tuple[List[float], Optional[float]]] = []
         self.cur_bar_ids: List[int] = []
         self.cur_bar_toks: List[str] = []
         self.cur_bar_probs: List[float] = []
@@ -161,6 +182,7 @@ class BarAnchorMonitor:
         self.cur_bar_step_logits: List[torch.Tensor] = []  # kept only when visual_kl_enabled
         self._pending_step: Optional[str] = None
         self._pending_acc: int = 0
+        self._last_pitch_staff: Optional[int] = None
 
     def tok_str(self, tok_id: int) -> str:
         return self.id_to_tok.get(int(tok_id), "")
@@ -180,6 +202,7 @@ class BarAnchorMonitor:
         self.cur_bar_clef_changed.clear()
         self.cur_bar_pitches_by_staff.clear()
         self.cur_bar_all_pitches.clear()
+        self.cur_bar_completed_staves.clear()
         self.cur_bar_ids.clear()
         self.cur_bar_toks.clear()
         self.cur_bar_probs.clear()
@@ -188,6 +211,7 @@ class BarAnchorMonitor:
         self.cur_bar_step_logits.clear()
         self._pending_step = None
         self._pending_acc = 0
+        self._last_pitch_staff = None
 
     def snapshot_anchor(
         self,
@@ -234,49 +258,46 @@ class BarAnchorMonitor:
         has_pickup_override: Optional[bool] = None,
         pitches_by_staff_override: Optional[Dict[int, List[int]]] = None,
         clef_changed_override: Optional[Set[int]] = None,
+        completed_staves_override: Optional[Sequence[Tuple[Sequence[float], Optional[float]]]] = None,
     ) -> Dict[str, float]:
         """Compute structural invariant errors at bar close BEFORE stepping ``bar_tok``."""
         gs = grammar_state_override if grammar_state_override is not None else self.grammar_state
         ms = getattr(gs, "music_state", gs)
-        tsig = getattr(gs, "tsig", None)
-        vcurs = list(getattr(gs, "vcurs", []))
-        opened = set(getattr(gs, "opened", set()))
         staves_in_bar = int(getattr(ms, "staves_in_bar", 0))
         has_pickup = self.cur_bar_has_pickup if has_pickup_override is None else bool(has_pickup_override)
 
-        # 1. Meter error & voice mismatch
+        # 1. Meter error & voice mismatch across ALL staves (completed staves 0..K-2 + current staff K-1).
         # Note: PrefixState holds the final note's duration in _pending_value() until
-        # `bar` is stepped, so include pending on `seg` when computing completed bar duration!
+        # `bar`/`<staff>` is stepped, and PrefixState.opened is 1-based while vcurs/seg are 0-based.
+        if completed_staves_override is not None:
+            prev_staves: List[Tuple[Sequence[float], Optional[float]]] = list(completed_staves_override)
+        elif grammar_state_override is not None:
+            prev_staves = []
+        else:
+            prev_staves = list(self.cur_bar_completed_staves)
+        all_staves = prev_staves + [_extract_staff_vcurs_tsig(gs)]
+
         meter_err = 0.0
         voice_err = 0.0
-        vcurs_eff = [float(v) for v in vcurs]
-        seg_idx = int(getattr(gs, "seg", 0))
-        pend_val = float(gs._pending_value()) if hasattr(gs, "_pending_value") else 0.0
-        eff_opened = set(opened)
-        if pend_val > 1e-4:
-            while len(vcurs_eff) <= seg_idx:
-                vcurs_eff.append(0.0)
-            vcurs_eff[seg_idx] += pend_val
-            eff_opened.add(seg_idx)
-        active_vcurs = [float(vcurs_eff[v]) for v in eff_opened if v < len(vcurs_eff) and float(vcurs_eff[v]) > 1e-4]
-        if active_vcurs and tsig is not None and float(tsig) > 0.0:
-            ts = float(tsig)
-            # Exempt legitimate underfilled pickup / opening anacrusis / partial final bar
-            is_exempt_underfill = (
-                has_pickup
-                or (self.total_bars == 0 and max(active_vcurs) < ts - 1e-3)
-                or (bar_tok == "bar-light-heavy" and max(active_vcurs) < ts - 1e-3)
-            )
-            for vc in active_vcurs:
-                diff = vc - ts
-                if diff > 0.05:
-                    meter_err += abs(diff)
-                elif diff < -0.05 and not is_exempt_underfill:
-                    meter_err += abs(diff)
-            if len(active_vcurs) > 1:
-                voice_err = float(max(active_vcurs) - min(active_vcurs))
-                if voice_err <= 0.05:
-                    voice_err = 0.0
+        for active_vcurs, tsig in all_staves:
+            if active_vcurs and tsig is not None and float(tsig) > 0.0:
+                ts = float(tsig)
+                # Exempt legitimate underfilled pickup / opening anacrusis / partial final bar
+                is_exempt_underfill = (
+                    has_pickup
+                    or (self.total_bars == 0 and max(active_vcurs) < ts - 1e-3)
+                    or (bar_tok == "bar-light-heavy" and max(active_vcurs) < ts - 1e-3)
+                )
+                for vc in active_vcurs:
+                    diff = float(vc) - ts
+                    if diff > 0.05:
+                        meter_err += abs(diff)
+                    elif diff < -0.05 and not is_exempt_underfill:
+                        meter_err += abs(diff)
+                if len(active_vcurs) > 1:
+                    st_voice_err = float(max(active_vcurs) - min(active_vcurs))
+                    if st_voice_err > 0.05:
+                        voice_err += st_voice_err
 
         # 2. Within-system staff-count mismatch (staves_in_bar is 0-indexed count of <staff> transitions -> n_staves = staves_in_bar + 1)
         n_staves = staves_in_bar + 1
@@ -356,15 +377,18 @@ class BarAnchorMonitor:
         if not in_txt:
             if tok == "<pickup>":
                 self.cur_bar_has_pickup = True
+                self._last_pitch_staff = None
             elif tok.startswith("clef-"):
                 self.cur_bar_clef_changed.add(self.current_staff_idx())
+                self._last_pitch_staff = None
             elif tok in _STEP_TO_SEMITONE:
                 self._pending_step = tok
                 self._pending_acc = 0
+                self._last_pitch_staff = None
             elif tok in ("#", "##", "b", "bb", "n") and self._pending_step is not None:
                 acc_map = {"#": 1, "##": 2, "b": -1, "bb": -2, "n": 0}
                 self._pending_acc = acc_map.get(tok, 0)
-            elif len(tok) == 1 and tok.isdigit() and self._pending_step is not None:
+            elif (len(tok) == 1 and tok.isdigit() or tok == "-1") and self._pending_step is not None:
                 octv = int(tok)
                 midi = 12 * (octv + 1) + _STEP_TO_SEMITONE[self._pending_step] + self._pending_acc
                 st_idx = self.current_staff_idx()
@@ -373,6 +397,17 @@ class BarAnchorMonitor:
                 self.cur_bar_note_positions.append(len(self.cur_bar_ids))
                 self._pending_step = None
                 self._pending_acc = 0
+                self._last_pitch_staff = st_idx
+            elif tok in _ALTER_TO_SEMITONE and self._last_pitch_staff is not None:
+                delta = _ALTER_TO_SEMITONE[tok]
+                st_pitches = self.cur_bar_pitches_by_staff.get(self._last_pitch_staff)
+                if st_pitches:
+                    st_pitches[-1] += delta
+                if self.cur_bar_all_pitches:
+                    self.cur_bar_all_pitches[-1] += delta
+                self._last_pitch_staff = None
+            else:
+                self._last_pitch_staff = None
 
         self.cur_bar_ids.append(int(tok_id))
         self.cur_bar_toks.append(tok)
@@ -384,15 +419,15 @@ class BarAnchorMonitor:
         if not in_txt and tok in _BAR_CLOSE_TOKENS:
             return "bar_close"
         if not in_txt and tok == "<sys>":
-            try:
-                self.grammar_state.step(tok)
-            except ValueError:
-                pass
+            self.grammar_state.reset_system()
             self.sys_idx += 1
             self.bar_idx = 0
             self.expected_sys_staves = None
             self.reset_bar_buffers()
             return "sys"
+
+        if not in_txt and tok == "<staff>":
+            self.cur_bar_completed_staves.append(_extract_staff_vcurs_tsig(self.grammar_state))
 
         if tok:
             try:
@@ -438,23 +473,44 @@ def _allowed_id_set(gs: Any, eos_id: Optional[int] = None) -> Set[int]:
     return set(res) if res is not None else set()
 
 
+def _build_allowed_mask(
+    allowed_ids: Set[int],
+    vocab_size: int,
+    device: torch.device,
+    forb_ids: Optional[Set[int]] = None,
+) -> torch.Tensor:
+    """Build a ``(vocab_size,)`` additive logit mask via single vectorized ``index_fill_``."""
+    mask = torch.full((vocab_size,), float("-inf"), device=device, dtype=torch.float32)
+    if forb_ids:
+        valid = [tid for tid in allowed_ids if 0 <= tid < vocab_size and tid not in forb_ids]
+    else:
+        valid = [tid for tid in allowed_ids if 0 <= tid < vocab_size]
+    if valid:
+        idx = torch.tensor(valid, dtype=torch.long, device=device)
+        mask.index_fill_(0, idx, 0.0)
+    return mask
+
+
 def _remaining_beat_forbidden_ids(
     gs: Any,
     tok_to_id: Dict[str, int],
 ) -> Set[int]:
     """Return duration token IDs that would overflow remaining beats in the active bar."""
-    tsig = getattr(gs, "tsig", None)
-    if tsig is None or float(tsig) <= 0.0:
-        return set()
     if getattr(gs, "in_text_span", False):
         return set()
-    if hasattr(gs, "has_open_tuplet") and gs.has_open_tuplet():
+    ms = getattr(gs, "music_state", gs)
+    if getattr(ms, "mode", None) in ("chord", "grace") or getattr(ms, "ev_grace", False):
         return set()
-    vcurs = getattr(gs, "vcurs", None)
-    seg = int(getattr(gs, "seg", 0))
+    tsig = ms._active_tsig() if hasattr(ms, "_active_tsig") else getattr(ms, "tsig", None)
+    if tsig is None or float(tsig) <= 0.0:
+        return set()
+    if hasattr(ms, "has_open_tuplet") and ms.has_open_tuplet():
+        return set()
+    vcurs = getattr(ms, "vcurs", None)
+    seg = int(getattr(ms, "seg", 0))
     if not vcurs or seg >= len(vcurs):
         return set()
-    pend = float(gs._pending_value()) if hasattr(gs, "_pending_value") else 0.0
+    pend = float(ms._pending_value()) if hasattr(ms, "_pending_value") else 0.0
     rem = float(tsig) - (float(vcurs[seg]) + pend)
     if rem <= 1e-4:
         return {tok_to_id[d] for d in _DUR_BASE_BEATS if d in tok_to_id}
@@ -516,6 +572,9 @@ def _compute_bar_visual_kl(
             continue
         lg_img = bar_step_logits[rel_pos].float()
         lg_blk = blank_logits[0, chunk_offset, :].float()
+        lg_blk = lg_blk.masked_fill(~torch.isfinite(lg_img), float("-inf"))
+        if not bool(torch.isfinite(lg_img).any()):
+            continue
         log_p_img = F.log_softmax(lg_img, dim=-1)
         log_p_blk = F.log_softmax(lg_blk, dim=-1)
         p_img = log_p_img.exp()
@@ -564,14 +623,26 @@ def _beam_redecode_bar(
     )
     step_lg0 = logits0[0, -1, :].float()
 
-    # Each beam state: (raw_lp, tok_ids, grammar_state, past_kvs, has_pickup, pitches_by_staff, clef_changed, pend_step, pend_acc)
+    # Never allow Layer-3 text-span open/close tokens, EOS, or <sys> inside beam
+    # re-decoding: beam rewind replays music tokens for a single bar and must never
+    # truncate a page (eos_id), wipe system state (<sys>), or corrupt text_spans.
+    beam_forb_ids: Set[int] = {int(eos_id)}
+    sys_tid = monitor.tok_to_id.get("<sys>")
+    if sys_tid is not None:
+        beam_forb_ids.add(int(sys_tid))
+    if monitor.is_full:
+        beam_forb_ids.update(int(t) for t in bekern_full.TEXT_SPAN_OPEN_TOKEN_IDS)
+        beam_forb_ids.add(int(bekern_full.TEXT_SPAN_CLOSE_TOKEN_ID))
+    bar_close_ids: Set[int] = {
+        int(monitor.tok_to_id[t]) for t in _BAR_CLOSE_TOKENS if t in monitor.tok_to_id
+    }
+
+    # Each beam state: (raw_lp, tok_ids, grammar_state, past_kvs, has_pickup, pitches_by_staff, clef_changed, pend_step, pend_acc, last_pitch_staff)
     gs0 = anchor.grammar_state.copy()
     allowed0 = _allowed_id_set(gs0, eos_id=eos_id)
-    forb0 = _remaining_beat_forbidden_ids(gs0, monitor.tok_to_id)
-    mask0 = torch.full((vocab_size,), float("-inf"), device=device, dtype=torch.float32)
-    for tid in allowed0:
-        if tid < vocab_size and tid not in forb0:
-            mask0[tid] = 0.0
+    # Also forbid immediate bar-close at step 0 so re-decode never emits an empty 1-token [bar].
+    forb0 = _remaining_beat_forbidden_ids(gs0, monitor.tok_to_id) | beam_forb_ids | bar_close_ids
+    mask0 = _build_allowed_mask(allowed0, vocab_size, device, forb_ids=forb0)
     # Ban exact 1-token failed bar immediately
     if len(failed_bar_ids) == 1 and failed_bar_ids[0] < vocab_size:
         mask0[failed_bar_ids[0]] = float("-inf")
@@ -592,48 +663,64 @@ def _beam_redecode_bar(
         clef_chg: Set[int],
         p_step: Optional[str],
         p_acc: int,
-    ) -> Tuple[bool, Dict[int, List[int]], Set[int], Optional[str], int]:
+        last_pitch_staff: Optional[int],
+        completed_staves: List[Tuple[List[float], Optional[float]]],
+    ) -> Tuple[
+        bool,
+        Dict[int, List[int]],
+        Set[int],
+        Optional[str],
+        int,
+        Optional[int],
+        List[Tuple[List[float], Optional[float]]],
+    ]:
         if getattr(gs_b, "in_text_span", False):
-            return has_pickup, pitches_map, clef_chg, p_step, p_acc
+            return has_pickup, pitches_map, clef_chg, p_step, p_acc, last_pitch_staff, completed_staves
         ms = getattr(gs_b, "music_state", gs_b)
         st_idx = int(getattr(ms, "staves_in_bar", 0))
-        if tok == "<pickup>":
+        if tok == "<staff>":
+            completed_staves = list(completed_staves)
+            completed_staves.append(_extract_staff_vcurs_tsig(gs_b))
+            last_pitch_staff = None
+        elif tok == "<pickup>":
             has_pickup = True
+            last_pitch_staff = None
         elif tok.startswith("clef-"):
             clef_chg = set(clef_chg)
             clef_chg.add(st_idx)
+            last_pitch_staff = None
         elif tok in _STEP_TO_SEMITONE:
             p_step = tok
             p_acc = 0
+            last_pitch_staff = None
         elif tok in ("#", "##", "b", "bb", "n") and p_step is not None:
             p_acc = {"#": 1, "##": 2, "b": -1, "bb": -2, "n": 0}.get(tok, 0)
-        elif len(tok) == 1 and tok.isdigit() and p_step is not None:
+        elif (len(tok) == 1 and tok.isdigit() or tok == "-1") and p_step is not None:
             midi = 12 * (int(tok) + 1) + _STEP_TO_SEMITONE[p_step] + p_acc
             pitches_map = {k: list(v) for k, v in pitches_map.items()}
             pitches_map.setdefault(st_idx, []).append(midi)
             p_step = None
             p_acc = 0
-        return has_pickup, pitches_map, clef_chg, p_step, p_acc
+            last_pitch_staff = st_idx
+        elif tok in _ALTER_TO_SEMITONE and last_pitch_staff is not None:
+            if pitches_map.get(last_pitch_staff):
+                pitches_map = {k: list(v) for k, v in pitches_map.items()}
+                pitches_map[last_pitch_staff][-1] += _ALTER_TO_SEMITONE[tok]
+            last_pitch_staff = None
+        else:
+            last_pitch_staff = None
+        return has_pickup, pitches_map, clef_chg, p_step, p_acc, last_pitch_staff, completed_staves
 
     for lp_val, tid_val in zip(top_lp.tolist(), top_id.tolist()):
         if not math.isfinite(lp_val):
             continue
         tok = monitor.tok_str(tid_val)
         gs_b = gs0.copy()
-        if not getattr(gs_b, "in_text_span", False) and (tok in _BAR_CLOSE_TOKENS or tid_val == eos_id):
-            if [tid_val] == failed_bar_ids:
-                continue
-            errs = monitor.compute_bar_errors(
-                bar_tok=tok if tok in _BAR_CLOSE_TOKENS else "bar",
-                grammar_state_override=gs_b,
-                has_pickup_override=False,
-                pitches_by_staff_override={},
-                clef_changed_override=set(),
-            )
-            score = lp_val - cfg.meter_w * errs["meter_err"] - cfg.voice_w * errs["voice_err"] - cfg.staff_w * errs["staff_err"]
-            finished.append((score, lp_val, [tid_val], errs))
+        if not getattr(gs_b, "in_text_span", False) and (
+            tok in _BAR_CLOSE_TOKENS or tid_val == eos_id or tok == "<sys>"
+        ):
             continue
-        hp, pm, cc, ps, pa = _advance_beam_meta(tok, gs_b, False, {}, set(), None, 0)
+        hp, pm, cc, ps, pa, lps, cs = _advance_beam_meta(tok, gs_b, False, {}, set(), None, 0, None, [])
         if tok:
             gs_b.step(tok)
         beams.append(
@@ -647,6 +734,8 @@ def _beam_redecode_bar(
                 "clef_chg": cc,
                 "p_step": ps,
                 "p_acc": pa,
+                "last_pitch_staff": lps,
+                "completed_staves": cs,
             }
         )
 
@@ -675,11 +764,8 @@ def _beam_redecode_bar(
             step_lg = lg_b[0, -1, :].float()
             gs_cur = b["gs"]
             allowed = _allowed_id_set(gs_cur, eos_id=eos_id)
-            forb = _remaining_beat_forbidden_ids(gs_cur, monitor.tok_to_id)
-            mask = torch.full((vocab_size,), float("-inf"), device=device, dtype=torch.float32)
-            for tid in allowed:
-                if tid < vocab_size and tid not in forb:
-                    mask[tid] = 0.0
+            forb = _remaining_beat_forbidden_ids(gs_cur, monitor.tok_to_id) | beam_forb_ids
+            mask = _build_allowed_mask(allowed, vocab_size, device, forb_ids=forb)
             # Ban completing the exact failed greedy bar sequence
             if (
                 len(b["ids"]) + 1 == len(failed_bar_ids)
@@ -701,15 +787,16 @@ def _beam_redecode_bar(
                 new_ids = b["ids"] + [int(tid_val)]
                 tok = monitor.tok_str(tid_val)
                 in_txt = bool(getattr(gs_cur, "in_text_span", False))
-                if not in_txt and (tok in _BAR_CLOSE_TOKENS or tid_val == eos_id):
+                if not in_txt and tok in _BAR_CLOSE_TOKENS:
                     if new_ids == failed_bar_ids:
                         continue
                     errs = monitor.compute_bar_errors(
-                        bar_tok=tok if tok in _BAR_CLOSE_TOKENS else "bar",
+                        bar_tok=tok,
                         grammar_state_override=gs_cur,
                         has_pickup_override=b["has_pickup"],
                         pitches_by_staff_override=b["pitches"],
                         clef_changed_override=b["clef_chg"],
+                        completed_staves_override=b["completed_staves"],
                     )
                     score = (
                         new_lp
@@ -720,8 +807,16 @@ def _beam_redecode_bar(
                     finished.append((score, new_lp, new_ids, errs))
                 else:
                     gs_nxt = gs_cur.copy()
-                    hp, pm, cc, ps, pa = _advance_beam_meta(
-                        tok, gs_nxt, b["has_pickup"], b["pitches"], b["clef_chg"], b["p_step"], b["p_acc"]
+                    hp, pm, cc, ps, pa, lps, cs = _advance_beam_meta(
+                        tok,
+                        gs_nxt,
+                        b["has_pickup"],
+                        b["pitches"],
+                        b["clef_chg"],
+                        b["p_step"],
+                        b["p_acc"],
+                        b["last_pitch_staff"],
+                        b["completed_staves"],
                     )
                     if tok:
                         gs_nxt.step(tok)
@@ -736,6 +831,8 @@ def _beam_redecode_bar(
                             "clef_chg": cc,
                             "p_step": ps,
                             "p_acc": pa,
+                            "last_pitch_staff": lps,
+                            "completed_staves": cs,
                         }
                     )
         next_candidates.sort(key=lambda x: x["lp"], reverse=True)
@@ -890,10 +987,7 @@ def generate_with_bar_kv_rewind(
             if use_grammar:
                 allowed = _allowed_id_set(monitor.grammar_state, eos_id=eos_id)
                 if allowed:
-                    mask = torch.full((vocab_size,), float("-inf"), device=device, dtype=torch.float32)
-                    for tid in allowed:
-                        if tid < vocab_size:
-                            mask[tid] = 0.0
+                    mask = _build_allowed_mask(allowed, vocab_size, device)
                     cand_logits = step_logits + mask
                     if torch.isfinite(cand_logits).any():
                         step_logits = cand_logits
@@ -1005,6 +1099,11 @@ def generate_with_bar_kv_rewind(
                 )
                 if win is not None:
                     win_ids, _win_lp, _win_errs = win
+                    rem_budget = int(max_len) - (anchor.out_len - 1)
+                    if len(win_ids) > rem_budget:
+                        win = None
+                if win is not None:
+                    win_ids, _win_lp, _win_errs = win
                     # Accept: restore anchor, replay winning bar in one chunk forward
                     guard_state = monitor.restore_anchor(anchor)
                     out_ids = out_ids[: anchor.out_len]
@@ -1016,11 +1115,6 @@ def generate_with_bar_kv_rewind(
                     if past_ref is not None and ref_synced_len > anchor.kv_len:
                         past_ref = model._slice_music_prefix_kvs(past_ref, 0, anchor.kv_len)
                         ref_synced_len = anchor.kv_len
-
-                    # Clamp winning bar to remaining max_len budget so len(out_ids)-1 never exceeds max_len
-                    rem_budget = max(1, int(max_len) - (len(out_ids) - 1))
-                    if len(win_ids) > rem_budget:
-                        win_ids = win_ids[:rem_budget]
 
                     # Feed [anchor.trigger_id, *win_ids[:-1]] in one chunk so kv_len advances cleanly
                     replay_in = [anchor.trigger_id] + win_ids[:-1]

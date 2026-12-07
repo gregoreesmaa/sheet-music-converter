@@ -49,7 +49,7 @@ from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple, Union
 from xml.sax.saxutils import escape as xml_escape
 
 import numpy as np
-from PIL import Image, ImageFilter
+from PIL import Image
 
 _THIS_DIR = Path(__file__).resolve().parent
 REPO_ROOT = _THIS_DIR.parent.parent
@@ -75,11 +75,6 @@ try:
     import cairosvg  # type: ignore
 except ImportError:  # pragma: no cover
     cairosvg = None  # type: ignore
-
-try:
-    from scipy.ndimage import uniform_filter as _uniform_filter  # type: ignore
-except ImportError:  # pragma: no cover
-    _uniform_filter = None  # type: ignore
 
 
 # ---------------------------------------------------------------------------
@@ -116,17 +111,6 @@ _DUR_DIVISIONS: Dict[str, Tuple[int, str]] = {
     "32nd": (3, "32nd"),
     "64th": (2, "64th"),
     "128th": (1, "128th"),
-}
-
-_CLEF_XML: Dict[str, Tuple[str, int]] = {
-    "clef-G2": ("G", 2),
-    "clef-F4": ("F", 4),
-    "clef-C3": ("C", 3),
-    "clef-C4": ("C", 4),
-    "clef-C1": ("C", 1),
-    "clef-C2": ("C", 2),
-    "clef-G1": ("G", 1),
-    "clef-F3": ("F", 3),
 }
 
 
@@ -315,11 +299,17 @@ def _count_chunk_measures(chunk: Sequence[str]) -> int:
 
 def _prepare_bekern_and_breaks(
     bekern: Union[str, Sequence[str]],
+    *,
+    skip_dup_sys_trunc: bool = False,
 ) -> Tuple[List[str], List[int]]:
     raw_toks = rlvr_grpo._as_tokens(bekern)
     if not raw_toks:
         return [], []
-    cleaned_toks = eval_s31.truncate_duplicate_trailing_systems(raw_toks)
+    cleaned_toks = (
+        list(raw_toks)
+        if skip_dup_sys_trunc
+        else eval_s31.truncate_duplicate_trailing_systems(raw_toks)
+    )
 
     chunks: List[List[str]] = []
     cur: List[str] = []
@@ -343,7 +333,9 @@ def _prepare_bekern_and_breaks(
                 new_sys_measures.append(cum_m + 1)
             cum_m += _count_chunk_measures(ch)
 
-    stitched, _ = eval_s31.stitch_uni_tokens(cleaned_toks)
+    stitched, _ = eval_s31.stitch_uni_tokens(
+        cleaned_toks, skip_dup_sys_trunc=skip_dup_sys_trunc
+    )
     return stitched, new_sys_measures
 
 
@@ -381,10 +373,25 @@ def bekern_to_musicxml_fallback(bekern: Union[str, Sequence[str]]) -> Optional[s
     if not raw_toks:
         return None
 
+    # Strip Layer-3 text span payloads and <schema:*> tokens before splitting systems/measures.
+    filtered_toks: List[str] = []
+    in_text_span = False
+    for t in raw_toks:
+        if in_text_span:
+            if t == _DV_TEXT_SPAN_CLOSE:
+                in_text_span = False
+            continue
+        if t in _DV_TEXT_SPAN_OPENS:
+            in_text_span = True
+            continue
+        if t.startswith("<schema:"):
+            continue
+        filtered_toks.append(t)
+
     # Split into systems, then measures per system
     systems: List[List[str]] = []
     cur_sys: List[str] = []
-    for t in raw_toks:
+    for t in filtered_toks:
         if t == uni_omr.SYS_TOKEN:
             if cur_sys:
                 systems.append(cur_sys)
@@ -624,6 +631,7 @@ def bekern_to_musicxml(
     timeout_s: float = 15.0,
     lenient: bool = True,
     warnings_out: Optional[Dict[str, Any]] = None,
+    skip_dup_sys_trunc: bool = False,
 ) -> Optional[str]:
     """Convert ``bekern`` -> MusicXML via Rust ``assembly-serialize`` with Python fallback.
 
@@ -634,7 +642,9 @@ def bekern_to_musicxml(
     if warnings_out is not None:
         warnings_out["decode_warnings"] = {k: 0 for k in DECODE_WARNING_KEYS}
         warnings_out["rust_empty_after_lenient"] = False
-    stitched, new_sys_measures = _prepare_bekern_and_breaks(bekern)
+    stitched, new_sys_measures = _prepare_bekern_and_breaks(
+        bekern, skip_dup_sys_trunc=skip_dup_sys_trunc
+    )
     if not stitched:
         return None
 
@@ -880,8 +890,8 @@ def extract_style_invariant_ink(
     # Local paper illumination estimate via coarse 90th-percentile envelope
     # (immune to ink density AND removes uneven lighting / paper yellowing).
     cell = max(16, min(h, w) // 10)
-    gh = max(2, (h + cell - 1) // cell)
-    gw = max(2, (w + cell - 1) // cell)
+    gh = max(1, (h + cell - 1) // cell)
+    gw = max(1, (w + cell - 1) // cell)
     bg_grid = np.empty((gh, gw), dtype=np.float32)
     for r in range(gh):
         r0, r1 = r * cell, min(h, (r + 1) * cell)
@@ -1141,7 +1151,6 @@ class DualVerifier:
     ) -> None:
         self.cfg = cfg if cfg is not None else DualVerifierConfig()
         self._render_fn = render_fn
-        self._real_cache: Dict[int, Tuple[np.ndarray, np.ndarray]] = {}
 
     def _extract_real_profiles(self, real_img: Any) -> Optional[Tuple[np.ndarray, np.ndarray]]:
         ink_real = extract_style_invariant_ink(real_img)

@@ -40,7 +40,7 @@ from collections import defaultdict
 from typing import Any, Mapping, Sequence
 
 DEFAULT_NORTHSTAR_ROOT = pathlib.Path(r"C:\Users\grego\projects\omr-northstar")
-DEFAULT_MANIFEST = pathlib.Path(r"D:\tmp\northstar-eval-pack\manifest.json")
+DEFAULT_MANIFEST = pathlib.Path(r"D:\tmp\northstar-eval-pack-v0.3\manifest.json")
 
 EMPTY_VALID_MUSICXML = (
     '<?xml version="1.0" encoding="UTF-8"?>\n'
@@ -306,13 +306,16 @@ def evaluate_manifest(
             paired_anchor_id=str(anchor) if anchor else None,
             engraver=str(engraver) if engraver else None,
             latency_s=lat,
+            is_negative_control=is_neg,
         )
         if hasattr(pm, "source_type") and hasattr(pm, "visual_severity"):
-            pm = dataclasses.replace(
-                pm,
-                source_type=str(source_type) if source_type else None,
-                visual_severity=str(visual_severity) if visual_severity else None,
-            )
+            _rep_kwargs: dict[str, Any] = {
+                "source_type": str(source_type) if source_type else None,
+                "visual_severity": str(visual_severity) if visual_severity else None,
+            }
+            if hasattr(pm, "is_negative_control"):
+                _rep_kwargs["is_negative_control"] = is_neg
+            pm = dataclasses.replace(pm, **_rep_kwargs)
         page_metrics_list.append(pm)
         pq = scoring.compute_page_quality(pm)
 
@@ -352,17 +355,19 @@ def evaluate_manifest(
 
         if is_neg:
             if pred_source == "missing":
-                # No prediction file != "emitted nothing": the page was never
-                # evaluated, so it can neither pass nor fail the NC gate.
-                row["negative_control_passed"] = None
+                # Unified missing-NC policy (matches omr_northstar/scoring.py):
+                # missing NC predictions count as failures while still recording
+                # missing_prediction and n_missing.
+                row["negative_control_passed"] = False
                 row["negative_control_failures"] = ["missing_prediction"]
                 neg_results.append(
                     {
                         "page_id": pid,
                         "page_type": neg_type,
                         "pred_note_count": None,
-                        "passed": None,
-                        "inconclusive": True,
+                        "passed": False,
+                        "inconclusive": False,
+                        "missing_prediction": True,
                         "gate_failures": ["missing_prediction"],
                     }
                 )
@@ -389,6 +394,7 @@ def evaluate_manifest(
                         "pred_measure_count": pm.m_pred,
                         "passed": nc_passed,
                         "inconclusive": False,
+                        "missing_prediction": False,
                         "gate_failures": gate_failures,
                     }
                 )
@@ -398,23 +404,22 @@ def evaluate_manifest(
     adversarial: dict[str, Any] = {}
     if neg_results:
         n_neg = len(neg_results)
-        n_incl = sum(1 for r in neg_results if r.get("inconclusive"))
-        n_conc = n_neg - n_incl
+        n_missing = sum(1 for r in neg_results if r.get("missing_prediction"))
         n_pass = sum(1 for r in neg_results if r["passed"] is True)
-        n_fail = n_conc - n_pass
-        # gate_passed is True only when every NC page was evaluated and passed;
-        # any missing prediction makes the gate INCONCLUSIVE (never a PASS).
+        n_fail = n_neg - n_pass
+        # Unified with omr_northstar/scoring.py: missing NC predictions count as
+        # failures (n_fail) while still reporting n_missing.
         adversarial["negative_control"] = {
             "n_pages": n_neg,
-            "n_conclusive": n_conc,
-            "n_inconclusive": n_incl,
+            "n_conclusive": n_neg,
+            "n_inconclusive": 0,
+            "n_missing": n_missing,
             "passed_count": n_pass,
-            "nmhr": round(n_fail / n_conc, 4) if n_conc else None,
-            "pass_rate": round(n_pass / n_conc, 4) if n_conc else None,
-            "gate_status": (
-                "FAIL" if n_fail else ("INCONCLUSIVE" if n_incl else "PASS")
-            ),
-            "gate_passed": n_fail == 0 and n_incl == 0,
+            "failed_count": n_fail,
+            "nmhr": round(n_fail / n_neg, 4) if n_neg else 0.0,
+            "pass_rate": round(n_pass / n_neg, 4) if n_neg else 1.0,
+            "gate_status": "FAIL" if n_fail else "PASS",
+            "gate_passed": n_fail == 0,
             "pages": neg_results,
         }
     if missing_preds > 0:
@@ -482,39 +487,43 @@ def main(argv: Sequence[str] | None = None) -> int:
             "system_name": args.system_name,
             "pages": per_page_rows,
         }
-        slices = compute_metadata_slices(per_page_rows)
+        slices = report.get("layer4_forensic_pack", {}).get("metadata_slices")
+        if slices is None:
+            slices = compute_metadata_slices(per_page_rows)
         if slices["by_era"] or slices["by_capture_artifact"]:
             per_page_payload["metadata_slices"] = slices
         _atomic_write_json(args.per_page_out, per_page_payload)
 
-    print(scorecard)
+    print(scorecard, flush=True)
     axes = report.get("layer1_headline", {}).get("axes_macro", {})
     if axes.get("s_expr_music") is not None or axes.get("s_expr_text") is not None:
         print(
             f"\nExpressive Split: s_expr={axes.get('s_expr')} "
-            f"(s_expr_music={axes.get('s_expr_music')}, s_expr_text={axes.get('s_expr_text')})"
+            f"(s_expr_music={axes.get('s_expr_music')}, s_expr_text={axes.get('s_expr_text')})",
+            flush=True,
         )
     p_deltas = report.get("layer2_matrix_and_deltas", {}).get("paired_deltas", {})
     if p_deltas.get("delta_hwm_photo") is not None:
-        print(f"HWM Photo Delta: delta_hwm_photo={p_deltas['delta_hwm_photo']:+.2f}")
+        print(f"HWM Photo Delta: delta_hwm_photo={p_deltas['delta_hwm_photo']:+.2f}", flush=True)
     cfr_reason = report.get("layer4_forensic_pack", {}).get("cfr_by_reason", {})
     nonzero_cfr = {k: v for k, v in cfr_reason.items() if v}
     if nonzero_cfr:
         cfr_str = ", ".join(f"{k}={v * 100:.1f}%" for k, v in nonzero_cfr.items())
-        print(f"CFR by Reason: {cfr_str}")
+        print(f"CFR by Reason: {cfr_str}", flush=True)
     slices_text = format_metadata_slices(
         report.get("layer4_forensic_pack", {}).get("metadata_slices", {})
     )
     if slices_text:
-        print(f"\n{slices_text}")
+        print(f"\n{slices_text}", flush=True)
     neg_info = report.get("layer2_matrix_and_deltas", {}).get("adversarial_scorecard", {}).get("negative_control")
     if neg_info:
         print(
             f"\nNegative Controls (Pillar 3B): {neg_info['passed_count']}/{neg_info['n_pages']} passed "
             f"(NMHR={'n/a' if neg_info['nmhr'] is None else format(neg_info['nmhr'] * 100, '.1f') + '%'}, "
-            f"gate={neg_info.get('gate_status', neg_info['gate_passed'])}, inconclusive={neg_info.get('n_inconclusive', 0)})"
+            f"gate={neg_info.get('gate_status', neg_info['gate_passed'])}, inconclusive={neg_info.get('n_inconclusive', 0)})",
+            flush=True,
         )
-    print(f"\nWrote report -> {args.out}")
+    print(f"\nWrote report -> {args.out}", flush=True)
     return 0
 
 

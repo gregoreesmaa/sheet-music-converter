@@ -43,15 +43,24 @@ def _utf8_automaton_state(emitted_bytes: Sequence[int]) -> Tuple[int, int, int]:
 
     Special tokens outside ``0..255`` (e.g. ``TEXT_BOS_ID``, ``TEXT_PAD_ID``) are ignored.
     ``remaining_cont_bytes == 0`` indicates a valid UTF-8 character boundary.
+    Scans only the trailing <= 4 raw bytes (O(1) per decode step) since RFC 3629
+    UTF-8 sequences are at most 4 bytes long and any non-continuation byte resets state.
     """
+    tail_rev: List[int] = []
+    for raw_b in reversed(emitted_bytes):
+        b = int(raw_b)
+        if b < 0 or b >= 256:
+            continue
+        tail_rev.append(b)
+        if not (0x80 <= b <= 0xBF) or len(tail_rev) >= 4:
+            break
+    tail_rev.reverse()
+
     remaining = 0
     next_lo = 0x80
     next_hi = 0xBF
 
-    for raw_b in emitted_bytes:
-        b = int(raw_b)
-        if b < 0 or b >= 256:
-            continue
+    for b in tail_rev:
         if remaining > 0:
             if next_lo <= b <= next_hi:
                 remaining -= 1
