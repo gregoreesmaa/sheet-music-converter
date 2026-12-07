@@ -523,7 +523,9 @@ def make_sft_batch_iterator(
     )
     use_strat = len(rows) >= 16 and bool(stratified_preset)
     sampler = (
-        tuv.ArchivalStratifiedFullPageSampler(rows, preset=stratified_preset)
+        tuv._StratifiedEpochSampler(
+            tuv.ArchivalStratifiedFullPageSampler(rows, preset=stratified_preset, max_image_repeats=7)
+        )
         if use_strat
         else None
     )
