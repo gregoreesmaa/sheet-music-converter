@@ -62,6 +62,7 @@ DEFAULT_WAVES: List[Tuple[str, Path, Optional[str], Optional[int], bool]] = [
     # EXP-D17..D24 are HARD-QUARANTINED (hw-score-sim Bug B, commit 461f8b55..Round 44: missing dots on non-accidental notes).
     # Only post-Round-45 EXP-D25+ is eligible for iter28 synth_hw rotation.
     ("exp_d25", Path(r"D:\tmp\exp_d25_unpacked\manifest_exp_d25_local.jsonl"), "hw_sim", None, True),
+    ("exp_d26", Path(r"D:\tmp\exp_d26_unpacked\manifest_exp_d26_local.jsonl"), "hw_sim", None, True),
 ]
 
 SYMBOLIC_HW_GOLD_DIR = Path(r"D:\tmp\symbolic_hw_gold")

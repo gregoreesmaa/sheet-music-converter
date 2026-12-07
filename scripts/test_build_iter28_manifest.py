@@ -338,3 +338,41 @@ def test_build_iter28_multipage_work_source_id_not_deduped_on_hwsim(tmp_path: Pa
     assert summary["stats"]["sources"]["exp_d25"]["added"] == 5
     assert summary["stats"]["dedup_source_id"] == 0
     assert len(rows) == 6
+
+
+def test_build_iter28_exp_d26_registered_and_certified_bypass(tmp_path: Path):
+    """EXP-D26 is registered in DEFAULT_WAVES and bypasses legacy pre-a66d471 poison pruning."""
+    tags = {w[0] for w in b28.DEFAULT_WAVES}
+    assert "exp_d25" in tags and "exp_d26" in tags
+
+    bk_8va = _make_bekern(
+        tmp_path / "d26_8va.txt",
+        "<schema:full> <part> <staff-def> clef-G-2-8va key+0 time-4-4 voice-1 quarter C 4 bar",
+    )
+    d26_dir = tmp_path / "exp_d26_unpacked"
+    d26_dir.mkdir(exist_ok=True)
+    d26_rows = []
+    for i, era in enumerate(["19c", "19c", "20c_21c", "20c_21c", "20c_21c"]):
+        im = _make_dummy_img(d26_dir / f"d26_{i}.jpg")
+        d26_rows.append({
+            "image": str(im),
+            "bekerns": [str(bk_8va)],
+            "domain": "hw_sim",
+            "generator": "hw-score-sim@v4+a66d471b",
+            "era": era,
+            "capture": "photo" if i < 3 else "clean",
+            "license": "CC0-1.0",
+            "source_id": "renders/QmD26Shared",
+        })
+    d26_p = tmp_path / "exp_d26.jsonl"
+    d26_p.write_text("\n".join(json.dumps(r) for r in d26_rows) + "\n", encoding="utf-8")
+
+    rows, summary = b28.build_iter28_manifest(
+        base_manifest=None,
+        wave_specs=[("exp_d26", d26_p, "hw_sim", None, True)],
+        validate_gt=True,
+    )
+    assert summary["stats"]["sources"]["exp_d26"]["added"] == 5
+    assert summary["stats"]["legacy_hwsim_poison_pruned"] == 0
+    assert summary["stats"]["hw_sim_bug_b_quarantined"] == 0
+    assert len(rows) == 5
