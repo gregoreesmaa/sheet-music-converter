@@ -122,6 +122,185 @@ def _is_hwsim_bug_b_quarantined(row: Dict[str, Any]) -> bool:
     return any(tok in gen or tok in img for tok in BUG_B_QUARANTINED_HWSIM_TOKENS)
 
 
+# Legacy pre-a66d471 hw_sim poison categories (HWSim-Poison-Auditor):
+#   Cat 1: clef-G-2-8va (rendered as 8vb pre-dc4dfb3)
+#   Cat 2: even staff-line counts / TAB (lines-2/4/6, clef-T-2/4/6)
+#   Cat 3a: unrendered/aliased tokens outside text spans (<inst-change>, breve, 64th, 128th, etc.; NOT <part_name>)
+#   Cat 4: over-stuffed bars (>1.75x expected beats in a single voice in a bar, per-staff polymetric-aware)
+LEGACY_HWSIM_CAT1_TOKENS = frozenset({"clef-G-2-8va"})
+LEGACY_HWSIM_CAT2_TOKENS = frozenset({"lines-2", "lines-4", "lines-6", "clef-T-2", "clef-T-4", "clef-T-6"})
+LEGACY_HWSIM_CAT3A_TOKENS = frozenset({
+    "<inst-change>", "breve", "64th", "128th", "256th", "longa", "maxima",
+    "clef-C-5", "clef-F-5", "clef-G-1", "clef-G-2-15ma", "clef-G-2-15mb",
+    "clef-F-4-15ma", "clef-F-4-15mb", "bar-dotted", "bar-dashed", "bar-tick",
+    "bar-short", "bar-none", "fermata-square", "fermata-angled", "trill-flat",
+    "trill-sharp", "trill-natural", "orn-schleifer", "orn-inverted-turn",
+    "orn-delayed-turn", "orn-delayed-inverted-turn", "art-spiccato", "art-plop",
+    "art-scoop", "art-doit", "art-falloff", "art-caesura", "art-breath-mark",
+    "ped-change", "gliss-start", "gliss-stop",
+})
+_TEXT_SPAN_OPEN_TOKENS = frozenset({
+    "<part_name>", "<sys_lyr>", "<dir>", "<harm>", "<text>",
+    "<rehearsal>", "<tempo_text>", "<footnote>", "<credit>",
+})
+_DUR_BEATS = {
+    "maxima": 32.0, "longa": 16.0, "breve": 8.0, "whole": 4.0, "half": 2.0,
+    "quarter": 1.0, "eighth": 0.5, "16th": 0.25, "32nd": 0.125, "64th": 0.0625, "128th": 0.03125,
+}
+_TIME_SIG_RE = re.compile(r"^time-(\d+)-(\d+)$")
+
+
+def _is_certified_post_a66d471_hwsim(row: Dict[str, Any]) -> bool:
+    """Return True for certified EXP-D25+ / post-a66d471 hw_sim rows (bypass legacy-only poison pruning)."""
+    blob = " ".join(
+        str(row.get(k) or "")
+        for k in ("generator", "generator_version", "image", "source", "source_id", "wave")
+    ).lower().replace("\\", "/")
+    m = _EXP_D_RE.search(blob)
+    if m and int(m.group(1)) >= 25:
+        return True
+    if "a66d471" in blob or "certified_d25" in blob:
+        return True
+    return False
+
+
+def _legacy_hwsim_poison_reason(row: Dict[str, Any], beks: Sequence[str]) -> Optional[str]:
+    """Return poison category ('cat1_clef_8va'|'cat2_even_lines_tab'|'cat3a_unrendered_tok'|'cat4_overstuffed_bar')
+    if a legacy pre-a66d471 hw_sim row is poisoned, else None. Certified EXP-D25+ rows always return None.
+    """
+    dom = str(row.get("domain") or "").lower()
+    if dom not in ("hw_sim", "synth_hw"):
+        return None
+    if _is_certified_post_a66d471_hwsim(row):
+        return None
+
+    for bp in beks:
+        try:
+            raw_toks = Path(bp).read_text(encoding="utf-8").split()
+        except Exception:
+            continue
+        # Strip text spans (<part_name>/<dir>/<sys_lyr>/<harm>/... until </text_span>)
+        toks: List[str] = []
+        in_txt = False
+        for t in raw_toks:
+            if t in _TEXT_SPAN_OPEN_TOKENS:
+                in_txt = True
+                continue
+            if in_txt:
+                if t == "</text_span>":
+                    in_txt = False
+                continue
+            toks.append(t)
+
+        tset = set(toks)
+        if tset & LEGACY_HWSIM_CAT1_TOKENS:
+            return "cat1_clef_8va"
+        if tset & LEGACY_HWSIM_CAT2_TOKENS:
+            return "cat2_even_lines_tab"
+        if tset & LEGACY_HWSIM_CAT3A_TOKENS:
+            return "cat3a_unrendered_tok"
+
+        # Cat 4: per-staff, per-voice beat sum per bar > 1.75x expected beats (polymetric-aware)
+        staff_idx = 0
+        staff_expected: Dict[int, float] = {}
+        cur_expected = 4.0
+        cur_voice = "voice-1"
+        voice_beats: Dict[str, float] = {}
+        in_chord = False
+        in_grace = False
+        tuplet_scale = 1.0
+        n = len(toks)
+        for i, t in enumerate(toks):
+            if t == "<part>":
+                if any(vb > 1.75 * cur_expected + 1e-6 for vb in voice_beats.values()):
+                    return "cat4_overstuffed_bar"
+                voice_beats.clear()
+                staff_idx = 0
+                cur_expected = staff_expected.get(0, 4.0)
+                cur_voice = "voice-1"
+                in_chord = False
+                in_grace = False
+                tuplet_scale = 1.0
+            elif t == "<staff>" or t == "<staff-def>":
+                if any(vb > 1.75 * cur_expected + 1e-6 for vb in voice_beats.values()):
+                    return "cat4_overstuffed_bar"
+                voice_beats.clear()
+                if t == "<staff>":
+                    staff_idx += 1
+                    cur_expected = staff_expected.get(staff_idx, staff_expected.get(0, 4.0))
+                cur_voice = "voice-1"
+                in_chord = False
+                in_grace = False
+                tuplet_scale = 1.0
+            elif t.startswith("voice-"):
+                cur_voice = t
+                in_chord = False
+                in_grace = False
+            elif t in ("time-C", "time-common", "time-C-cut", "time-cut"):
+                cur_expected = 4.0
+                staff_expected[staff_idx] = 4.0
+            elif t.startswith("time-"):
+                m = _TIME_SIG_RE.match(t)
+                if m:
+                    num, den = int(m.group(1)), int(m.group(2))
+                    if den > 0:
+                        cur_expected = 4.0 * num / den
+                        staff_expected[staff_idx] = cur_expected
+            elif t == "bar" or t.startswith("bar-"):
+                if any(vb > 1.75 * cur_expected + 1e-6 for vb in voice_beats.values()):
+                    return "cat4_overstuffed_bar"
+                voice_beats.clear()
+                staff_idx = 0
+                cur_expected = staff_expected.get(0, cur_expected)
+                in_chord = False
+                in_grace = False
+                tuplet_scale = 1.0
+            elif t == "<chord>":
+                in_chord = True
+            elif t.startswith("grace") or t == "<grace>":
+                in_grace = True
+            elif t.startswith("tuplet-"):
+                parts = t.split("-")
+                if "stop" in t or "end" in t:
+                    tuplet_scale = 1.0
+                elif len(parts) >= 4 and parts[2].isdigit() and parts[3].isdigit() and int(parts[2]) > 0:
+                    tuplet_scale = int(parts[3]) / int(parts[2])
+                elif len(parts) >= 3 and parts[1].isdigit() and parts[2].isdigit() and int(parts[1]) > 0:
+                    tuplet_scale = int(parts[2]) / int(parts[1])
+                else:
+                    tuplet_scale = 2.0 / 3.0
+            elif t in _DUR_BEATS:
+                if in_grace:
+                    in_grace = False
+                elif in_chord:
+                    in_chord = False
+                else:
+                    # Whole-measure rest (`rest whole`) occupies at most 1 bar in any meter
+                    if t == "whole" and i > 0 and toks[i - 1] == "rest":
+                        b = min(4.0, cur_expected)
+                    else:
+                        b = _DUR_BEATS[t]
+                    dots = 0
+                    j = i + 1
+                    while j < n and j <= i + 5:
+                        nt = toks[j]
+                        if nt == "dot":
+                            dots += 1
+                        elif nt == "dot2":
+                            dots += 2
+                        elif nt in _DUR_BEATS or nt == "bar" or nt.startswith(("bar-", "voice-", "<")):
+                            break
+                        j += 1
+                    if dots == 1:
+                        b *= 1.5
+                    elif dots == 2:
+                        b *= 1.75
+                    voice_beats[cur_voice] = voice_beats.get(cur_voice, 0.0) + b * tuplet_scale
+        if any(vb > 1.75 * cur_expected + 1e-6 for vb in voice_beats.values()):
+            return "cat4_overstuffed_bar"
+    return None
+
+
 def discover_extra_symbolic_gold_waves(
     existing_paths: Sequence[Path],
     symbolic_dir: Path = SYMBOLIC_HW_GOLD_DIR,
@@ -364,6 +543,8 @@ def build_iter28_manifest(
         "quarantine_blocked": 0,
         "hw_sim_bug_b_quarantined": 0,
         "hwsplit_qa_quarantined": 0,
+        "legacy_hwsim_poison_pruned": 0,
+        "legacy_hwsim_poison_by_cat": {},
         "license_blocked": 0,
         "eval_blocklist_blocked": 0,
         "vault60_blocked": 0,
@@ -458,6 +639,15 @@ def build_iter28_manifest(
             if not is_base and dom != "neg_control" and b27._has_nh_slash_pitched_leak(beks):
                 stats["nh_slash_pitched_blocked"] += 1
                 continue
+
+            # Surgical legacy pre-a66d471 hw_sim poison pruning (Cat 1/2/3a/4; EXP-D25+ certified bypasses)
+            if dom in ("hw_sim", "synth_hw") and beks:
+                poison_cat = _legacy_hwsim_poison_reason(rec, beks)
+                if poison_cat is not None:
+                    stats["legacy_hwsim_poison_pruned"] += 1
+                    by_cat = stats["legacy_hwsim_poison_by_cat"]
+                    by_cat[poison_cat] = by_cat.get(poison_cat, 0) + 1
+                    continue
 
             # Per-row strict bekern-full GT validation on new waves (drop offending rows cleanly)
             if not is_base and validate_gt and dom != "neg_control":

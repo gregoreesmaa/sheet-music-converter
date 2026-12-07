@@ -231,3 +231,71 @@ def test_build_iter28_bug_b_and_hwsplit_qa_quarantine(tmp_path: Path):
     assert st["hwsplit_qa_quarantined"] == 3
     assert len(rows) == 3
     assert all(r["neargold_merge_source"] == "fixed_b" for r in rows)
+
+
+def test_build_iter28_legacy_hwsim_poison_pruner(tmp_path: Path):
+    """Verify Cat 1/2/3a/4 legacy hw_sim pruning, Cat 5 tablet_dark pass, and EXP-D25 certified bypass."""
+    bk_cat1 = _make_bekern(
+        tmp_path / "cat1.txt",
+        "<schema:full> <part> <part_name> Tenor </text_span> <staff-def> clef-G-2-8va key+0 time-4-4 voice-1 quarter C 4 bar",
+    )
+    bk_cat2 = _make_bekern(
+        tmp_path / "cat2.txt",
+        "<schema:full> <part> <staff-def> lines-6 clef-T-6 key+0 time-4-4 voice-1 quarter C 4 bar",
+    )
+    bk_cat3a = _make_bekern(
+        tmp_path / "cat3a.txt",
+        "<schema:full> <part> <part_name> Piano </text_span> <staff-def> clef-G-2 key+0 time-4-4 voice-1 <inst-change> breve C 4 bar",
+    )
+    bk_cat4 = _make_bekern(
+        tmp_path / "cat4.txt",
+        "<schema:full> <part> <staff-def> clef-G-2 key+0 time-4-4 voice-1 half C 4 half D 4 half E 4 half F 4 bar",
+    )
+    # Clean legacy hw_sim with <part_name>, <chord> stacks, and 2/4 whole-measure rest -> MUST PASS!
+    bk_clean = _make_bekern(
+        tmp_path / "clean.txt",
+        "<schema:full> <part> <part_name> Piano </text_span> <staff-def> clef-G-2 key+0 time-2-4 voice-1 quarter C 4 <chord> quarter E 4 <chord> quarter G 4 quarter D 4 bar voice-1 rest whole bar",
+    )
+
+    def _row(name: str, bk: Path, gen: str = "hw-score-sim@0.10.19", era: str = "20c_21c", preset: str = "modern_clean", subdir: str = "legacy"):
+        d = tmp_path / subdir
+        d.mkdir(exist_ok=True)
+        im = _make_dummy_img(d / f"{name}.jpg")
+        return {
+            "image": str(im),
+            "bekerns": [str(bk)],
+            "domain": "hw_sim",
+            "generator": gen,
+            "era": era,
+            "capture": "photo",
+            "license": "CC0-1.0",
+            "source_id": name,
+            "hw_meta": {"preset": preset},
+        }
+
+    base_rows = [
+        _row("p_cat1", bk_cat1),
+        _row("p_cat2", bk_cat2),
+        _row("p_cat3a", bk_cat3a),
+        _row("p_cat4", bk_cat4),
+        # Clean legacy + tablet_dark / tablet_white (Cat 5: MUST PASS)
+        _row("ok_clean_1", bk_clean, era="19c"),
+        _row("ok_tablet_dark", bk_clean, era="20c_21c", preset="tablet_dark"),
+        _row("ok_tablet_white", bk_clean, era="20c_21c", preset="tablet_white"),
+        # Certified EXP-D25 row with clef-G-2-8va (post-a66d471 fix -> MUST BYPASS legacy-only pruning!)
+        _row("cert_d25_8va", bk_cat1, gen="hw-score-sim@v5+a66d471", era="19c", subdir="exp_d25_unpacked"),
+    ]
+    base_p = tmp_path / "base_poison.jsonl"
+    base_p.write_text("\n".join(json.dumps(r) for r in base_rows) + "\n", encoding="utf-8")
+
+    rows, summary = b28.build_iter28_manifest(base_manifest=base_p, wave_specs=[], validate_gt=True)
+    st = summary["stats"]
+    assert st["legacy_hwsim_poison_pruned"] == 4
+    assert st["legacy_hwsim_poison_by_cat"] == {
+        "cat1_clef_8va": 1,
+        "cat2_even_lines_tab": 1,
+        "cat3a_unrendered_tok": 1,
+        "cat4_overstuffed_bar": 1,
+    }
+    kept_ids = {r["source_id"] for r in rows}
+    assert kept_ids == {"ok_clean_1", "ok_tablet_dark", "ok_tablet_white", "cert_d25_8va"}
