@@ -129,4 +129,68 @@ def test_build_iter28_dedup_quarantine_eval_and_gates(tmp_path: Path):
     assert summary["synth_hw_20c_21c_pct"] <= 65.0
     assert summary["real_hw_photo_pct"] == 60.0  # 3 photo / 5 real_hw
     assert summary["gates"]["all_gates_pass"] is True
-    assert len(rows) == 8 + 1 + (10 - st["synth_20c_cap_trimmed"])
+    assert st["hw_sim_oldest_rotated_out"] == 1  # 25% of 4 base hw_sim rotated out
+    assert len(rows) == 8 - st["hw_sim_oldest_rotated_out"] + 1 + (10 - st["synth_20c_cap_trimmed"])
+
+
+def test_rotate_oldest_25pct_hw_sim_eviction_and_replacement(tmp_path: Path):
+    """Verify standing 25% oldest-first hw_sim rotation evicts oldest waves first and stays VARIANCE.md v5 compliant."""
+    bk_ok = _make_bekern(
+        tmp_path / "ok_rot.txt",
+        "<schema:full> <part> <staff-def> clef-G-2 key+0 time-4-4 voice-1 quarter C 4 quarter D 4 bar",
+    )
+    # 20 base hw_sim rows across 4 ages: 5 iter20 (oldest), 5 exp_d11, 5 exp_d14, 5 exp_d16 (newest)
+    # Era split per wave: 3 20c_21c + 2 19c (= 60% 20c_21c); capture: 65% photo
+    base_rows = []
+    for w_tag in ("iter20_prep", "exp_d11_unpacked", "exp_d14_unpacked", "exp_d16_unpacked"):
+        wdir = tmp_path / w_tag
+        wdir.mkdir(exist_ok=True)
+        for j in range(5):
+            era = "20c_21c" if j < 3 else "19c"
+            cap = "photo" if j < 3 else "clean"
+            im = _make_dummy_img(wdir / f"p_{j}.png")
+            base_rows.append({
+                "image": str(im),
+                "bekerns": [str(bk_ok)],
+                "domain": "hw_sim",
+                "era": era,
+                "capture": cap,
+                "license": "CC0-1.0",
+                "source_id": f"{w_tag}_{j}",
+            })
+    base_p = tmp_path / "base_rot.jsonl"
+    base_p.write_text("\n".join(json.dumps(r) for r in base_rows) + "\n", encoding="utf-8")
+
+    # New EXP-D23 wave with 5 fresh VARIANCE v5 rows (3 20c_21c + 2 19c)
+    d23_dir = tmp_path / "exp_d23_unpacked"
+    d23_dir.mkdir(exist_ok=True)
+    d23_rows = []
+    for j in range(5):
+        im = _make_dummy_img(d23_dir / f"d23_{j}.png")
+        d23_rows.append({
+            "image": str(im),
+            "bekerns": [str(bk_ok)],
+            "domain": "hw_sim",
+            "era": "20c_21c" if j < 3 else "19c",
+            "capture": "photo" if j < 3 else "clean",
+            "license": "CC0-1.0",
+            "source_id": f"exp_d23_{j}",
+        })
+    d23_p = tmp_path / "exp_d23.jsonl"
+    d23_p.write_text("\n".join(json.dumps(r) for r in d23_rows) + "\n", encoding="utf-8")
+
+    rows, summary = b28.build_iter28_manifest(
+        base_manifest=base_p,
+        wave_specs=[("exp_d23", d23_p, "hw_sim", None, True)],
+        rotate_oldest_hw_sim_pct=0.25,
+        validate_gt=True,
+    )
+    st = summary["stats"]
+    assert st["hw_sim_oldest_rotated_out"] == 5  # 25% of 20 = 5
+    # All 5 evicted rows MUST come from the oldest wave (iter20_prep)!
+    assert st["hw_sim_rotated_out_by_wave"] == {"iter20": 5}
+    assert all("iter20_prep" not in r["image"] for r in rows)
+    assert sum(1 for r in rows if "exp_d23_unpacked" in r["image"]) == 5
+    assert len(rows) == 20  # Size stayed constant (5 evicted, 5 fresh added)
+    assert 50.0 <= summary["synth_hw_20c_21c_pct"] <= 65.0
+    assert summary["gates"]["all_gates_pass"] is True

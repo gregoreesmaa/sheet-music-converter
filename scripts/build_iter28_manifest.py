@@ -19,6 +19,7 @@ from __future__ import annotations
 import argparse
 import json
 import random
+import re
 import shutil
 import subprocess
 import sys
@@ -55,6 +56,8 @@ DEFAULT_WAVES: List[Tuple[str, Path, Optional[str], Optional[int], bool]] = [
     ("wave15b", Path(r"D:\tmp\real-hw-pseudolabels-v4-wave15b\manifest_wave15b_pruned_65_35.jsonl"), "real_hw_pseudo", 14, False),
     ("exp_d21", Path(r"D:\tmp\exp_d21_unpacked\manifest_exp_d21_local.jsonl"), "hw_sim", None, True),
     ("exp_d22b", Path(r"D:\tmp\exp_d22b_unpacked\manifest_exp_d22b_local.jsonl"), "hw_sim", None, True),
+    ("exp_d23", Path(r"D:\tmp\exp_d23_unpacked\manifest_exp_d23_local.jsonl"), "hw_sim", None, True),
+    ("exp_d24", Path(r"D:\tmp\exp_d24_unpacked\manifest_exp_d24_local.jsonl"), "hw_sim", None, True),
 ]
 
 QUARANTINE_SUBSTRINGS = (
@@ -89,6 +92,86 @@ def _has_quarantine_leak(row: Dict[str, Any]) -> Optional[str]:
 
 def _norm_era(val: Any) -> str:
     return b27._normalize_era(val)
+
+
+_EXP_D_RE = re.compile(r"exp[_-]d(\d+)", re.I)
+_ITER_RE = re.compile(r"iter(\d+)", re.I)
+
+
+def _hw_sim_wave_age_rank(row: Dict[str, Any]) -> Tuple[int, str]:
+    """Return (age_rank, wave_label) for oldest-first hw_sim rotation (lower = older)."""
+    blob = " ".join(
+        str(row.get(k, "") or "")
+        for k in ("image", "source", "source_id", "wave", "generator_version")
+    ).lower()
+    m_exp = _EXP_D_RE.search(blob)
+    if m_exp:
+        num = int(m_exp.group(1))
+        return (100 + num, f"exp_d{num}")
+    if "hwsim_v01019" in blob or "v0.10.19" in blob:
+        return (113, "hwsim_v01019")
+    m_iter = _ITER_RE.search(blob)
+    if m_iter:
+        num = int(m_iter.group(1))
+        return (num, f"iter{num}")
+    if any(tok in blob for tok in ("v0.9", "v0.10.10", "v0.10.18", "hw-sim-train")):
+        return (10, "pre_v01019")
+    return (999, "unknown_new")
+
+
+def _rotate_oldest_hw_sim(
+    kept: List[Dict[str, Any]],
+    *,
+    n_replacement_available: int,
+    rotate_pct: float,
+    replacement_20c_count: int,
+    replacement_photo_count: int,
+    seed: int,
+) -> Tuple[List[Dict[str, Any]], int, Dict[str, int]]:
+    """Evict up to `rotate_pct` of oldest base hw_sim rows (matched to replacement volume)
+    while preserving VARIANCE.md v5 synth_hw 20c_21c in [50%, 65%] and ~65/35 photo parity.
+    """
+    if rotate_pct <= 0.0 or n_replacement_available <= 0:
+        return kept, 0, {}
+    base_shw_idxs = [i for i, r in enumerate(kept) if r.get("domain") == "hw_sim"]
+    if not base_shw_idxs:
+        return kept, 0, {}
+
+    max_evict = min(n_replacement_available, int(round(len(base_shw_idxs) * rotate_pct)))
+    if max_evict <= 0:
+        return kept, 0, {}
+
+    # Deterministically sort base hw_sim indices oldest-first (tie-break by seeded shuffle)
+    rng = random.Random(seed + 777)
+    tie = {i: rng.random() for i in base_shw_idxs}
+    ranked = sorted(base_shw_idxs, key=lambda i: (_hw_sim_wave_age_rank(kept[i])[0], tie[i]))
+
+    # Target eviction era/capture counts to keep post-rotation 20c_21c <= 64.5% & photo ~65%
+    # Evict matching proportions of 20c_21c as replacement brings in, oldest-first within each bucket.
+    rep_20c_frac = replacement_20c_count / max(1, n_replacement_available)
+    target_evict_20c = int(round(max_evict * rep_20c_frac))
+    target_evict_non20c = max_evict - target_evict_20c
+
+    oldest_20c = [i for i in ranked if _norm_era(kept[i].get("era")) == "20c_21c"]
+    oldest_non20c = [i for i in ranked if _norm_era(kept[i].get("era")) != "20c_21c"]
+
+    evict_set: set[int] = set()
+    evict_set.update(oldest_20c[:target_evict_20c])
+    evict_set.update(oldest_non20c[:target_evict_non20c])
+    # Fill any remainder strictly oldest-first if one bucket was smaller than target
+    if len(evict_set) < max_evict:
+        for i in ranked:
+            if i not in evict_set:
+                evict_set.add(i)
+                if len(evict_set) >= max_evict:
+                    break
+
+    by_wave: Counter[str] = Counter()
+    for i in evict_set:
+        by_wave[_hw_sim_wave_age_rank(kept[i])[1]] += 1
+
+    new_kept = [r for i, r in enumerate(kept) if i not in evict_set]
+    return new_kept, len(evict_set), dict(by_wave)
 
 
 def _apply_photo_parity_to_clean_rows(
@@ -172,6 +255,7 @@ def build_iter28_manifest(
     wave_specs: Sequence[Tuple[str, Path, Optional[str], Optional[int], bool]] = DEFAULT_WAVES,
     include_if_exists: bool = True,
     drop_real_hw_pseudo: bool = True,
+    rotate_oldest_hw_sim_pct: float = 0.25,
     max_synth_20c_cap_pct: float = 64.5,
     seed: int = 20261207,
     validate_gt: bool = True,
@@ -205,6 +289,8 @@ def build_iter28_manifest(
         "nh_slash_pitched_blocked": 0,
         "empty_bekern_blocked": 0,
         "real_hw_pseudo_dropped": 0,
+        "hw_sim_oldest_rotated_out": 0,
+        "hw_sim_rotated_out_by_wave": {},
         "synth_20c_cap_trimmed": 0,
         "real_hw_19c_pseudo_trimmed": 0,
         "gt_validation_dropped": 0,
@@ -332,13 +418,37 @@ def build_iter28_manifest(
             stats["clean_gold_photo_degraded"] += n_deg
         _ingest_wave(tag, raw, fdom, flm, is_base=False)
 
-    # 3. Optional synth_hw waves (EXP-D21 / EXP-D22b) capped so synth_hw 20c_21c stays <= max_synth_20c_cap_pct
+    # 3. Optional synth_hw waves (EXP-D21 / D22b / D23 / D24+):
+    #    First rotate out up to `rotate_oldest_hw_sim_pct` (default 25%) of oldest base hw_sim rows
+    #    matched to new replacement volume, then cap 20c_21c to stay <= max_synth_20c_cap_pct.
     if synth_waves:
+        loaded_synth: List[Tuple[str, Optional[str], Optional[int], List[Dict[str, Any]]]] = []
+        tot_rep_avail = 0
+        tot_rep_20c = 0
+        tot_rep_photo = 0
+        for tag, p, fdom, flm in synth_waves:
+            raw = b27._load_jsonl(p)
+            loaded_synth.append((tag, fdom, flm, raw))
+            tot_rep_avail += len(raw)
+            tot_rep_20c += sum(1 for r in raw if _norm_era(r.get("era") or r.get("era_bucket")) == "20c_21c")
+            tot_rep_photo += sum(1 for r in raw if str(r.get("capture", "")).lower() == "photo")
+
+        if rotate_oldest_hw_sim_pct > 0.0 and tot_rep_avail > 0:
+            kept, n_rot, by_wave = _rotate_oldest_hw_sim(
+                kept,
+                n_replacement_available=tot_rep_avail,
+                rotate_pct=rotate_oldest_hw_sim_pct,
+                replacement_20c_count=tot_rep_20c,
+                replacement_photo_count=tot_rep_photo,
+                seed=seed,
+            )
+            stats["hw_sim_oldest_rotated_out"] = n_rot
+            stats["hw_sim_rotated_out_by_wave"] = by_wave
+
         rng = random.Random(seed)
         cur_shw_20c = sum(1 for r in kept if r.get("domain") == "hw_sim" and _norm_era(r.get("era")) == "20c_21c")
         cur_shw_non20c = sum(1 for r in kept if r.get("domain") == "hw_sim" and _norm_era(r.get("era")) != "20c_21c")
-        for tag, p, fdom, flm in synth_waves:
-            raw = b27._load_jsonl(p)
+        for tag, fdom, flm, raw in loaded_synth:
             non20c_raw = [r for r in raw if _norm_era(r.get("era") or r.get("era_bucket")) != "20c_21c"]
             c20_raw = [r for r in raw if _norm_era(r.get("era") or r.get("era_bucket")) == "20c_21c"]
             # Always keep all non-20c first, then cap 20c_21c to stay <= max_synth_20c_cap_pct
@@ -376,7 +486,7 @@ def build_iter28_manifest(
     # 4. Validate new rows with train_uni_v2.validate_bekern_full_gt_rows
     if validate_gt and kept:
         # Validate non-base rows (base_iter27 already validated at build time; validate all if no base)
-        n_base = stats["sources"].get("base_iter27", {}).get("added", 0)
+        n_base = max(0, stats["sources"].get("base_iter27", {}).get("added", 0) - stats["hw_sim_oldest_rotated_out"])
         to_check = kept[n_base:] if n_base > 0 else kept
         if to_check:
             gt_tuples = [
@@ -430,6 +540,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         default=True,
         help="Drop all real_hw_pseudo rows from SFT (default: True — 100%% exact GT in SFT; unlabeled HW goes to RLVR)",
     )
+    ap.add_argument(
+        "--rotate-oldest-hw-sim-pct",
+        type=float,
+        default=0.25,
+        help="Standing policy: evict up to this fraction of oldest base hw_sim rows when new VARIANCE v5 synth waves arrive (default: 0.25)",
+    )
     ap.add_argument("--max-synth-20c-pct", type=float, default=64.5)
     ap.add_argument("--photo-degrade-clean-gold-dir", type=Path, default=None)
     ap.add_argument("--run-audit-hw-variance", action="store_true", help="Run audit_hw_variance.py on written manifest")
@@ -450,6 +566,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         wave_specs=waves,
         include_if_exists=True,
         drop_real_hw_pseudo=bool(args.drop_real_hw_pseudo),
+        rotate_oldest_hw_sim_pct=float(args.rotate_oldest_hw_sim_pct),
         max_synth_20c_cap_pct=args.max_synth_20c_pct,
         seed=args.seed,
         validate_gt=not args.skip_gt_validate,
