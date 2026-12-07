@@ -88,7 +88,7 @@ export class Utf8ByteFsm {
       return tokId >= this.minNext && tokId <= this.maxNext;
     }
     if (tokId === TEXT_EOS_ID) return true;
-    if (tokId >= 0x00 && tokId <= 0x7f) return true;
+    if ((tokId >= 0x20 && tokId <= 0x7e) || tokId === 0x09 || tokId === 0x0a) return true;
     if (tokId >= 0xc2 && tokId <= 0xf4) return true;
     return false;
   }
@@ -104,8 +104,10 @@ export class Utf8ByteFsm {
       for (let b = this.minNext; b <= hi; b++) mask[b] = 1;
       return mask;
     }
-    const asciiHi = Math.min(0x7f, vocabSize - 1);
-    for (let b = 0x00; b <= asciiHi; b++) mask[b] = 1;
+    if (0x09 < vocabSize) mask[0x09] = 1;
+    if (0x0a < vocabSize) mask[0x0a] = 1;
+    const asciiHi = Math.min(0x7e, vocabSize - 1);
+    for (let b = 0x20; b <= asciiHi; b++) mask[b] = 1;
     const leadHi = Math.min(0xf4, vocabSize - 1);
     for (let b = 0xc2; b <= leadHi; b++) mask[b] = 1;
     if (TEXT_EOS_ID < vocabSize) mask[TEXT_EOS_ID] = 1;
@@ -130,8 +132,17 @@ export class Utf8ByteFsm {
       }
       return bestId >= 0 ? bestId : this.minNext;
     }
-    const asciiHi = Math.min(0x7f, vocabSize - 1);
-    for (let b = 0x00; b <= asciiHi; b++) {
+    for (const b of [0x09, 0x0a]) {
+      if (b < vocabSize) {
+        const v = logits[offset + b];
+        if (v > bestScore) {
+          bestScore = v;
+          bestId = b;
+        }
+      }
+    }
+    const asciiHi = Math.min(0x7e, vocabSize - 1);
+    for (let b = 0x20; b <= asciiHi; b++) {
       const v = logits[offset + b];
       if (v > bestScore) {
         bestScore = v;
@@ -231,6 +242,7 @@ const _CONTROL_TOKENS_RE = new RegExp(
 );
 
 const _BLOCKED_CHARS_RE = /[\u26a0\ufffd]/g;
+const _XML_CTRL_CHARS_RE = /[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/g;
 
 /**
  * Decode Layer-3 byte IDs (`0..255`, stopping at `TEXT_EOS_ID`, skipping
@@ -255,6 +267,7 @@ export function decodeTextSpanBytes(byteIds) {
 export function sanitizeDecodedTextSpan(text) {
   const cleaned = String(text ?? '')
     .replace(_CONTROL_TOKENS_RE, ' ')
+    .replace(_XML_CTRL_CHARS_RE, '')
     .replace(_BLOCKED_CHARS_RE, '');
   return cleaned.trim().replace(/\s+/g, ' ').normalize('NFC');
 }
@@ -297,20 +310,29 @@ export function dedupOnsetSpanText(text) {
 
   const outWords = [];
   let curVerse = '';
+  let pendingVerse = null;
   const seenKeys = new Set();
 
   let i = 0;
   // Preserve any leading tokens before the first `@onset` or `v=N`.
   while (i < words.length && !_ONSET_TOKEN_RE.test(words[i])) {
-    if (_VERSE_TOKEN_RE.test(words[i])) curVerse = words[i];
-    outWords.push(words[i]);
+    if (_VERSE_TOKEN_RE.test(words[i])) {
+      curVerse = words[i];
+      pendingVerse = words[i];
+    } else {
+      if (pendingVerse !== null) {
+        outWords.push(pendingVerse);
+        pendingVerse = null;
+      }
+      outWords.push(words[i]);
+    }
     i++;
   }
 
   while (i < words.length) {
     if (_VERSE_TOKEN_RE.test(words[i])) {
       curVerse = words[i];
-      outWords.push(words[i]);
+      pendingVerse = words[i];
       i++;
       continue;
     }
@@ -325,9 +347,17 @@ export function dedupOnsetSpanText(text) {
       const key = `${curVerse}|${onsetTok}`;
       if (!seenKeys.has(key)) {
         seenKeys.add(key);
+        if (pendingVerse !== null) {
+          outWords.push(pendingVerse);
+          pendingVerse = null;
+        }
         for (let k = 0; k < seg.length; k++) outWords.push(seg[k]);
       }
     } else {
+      if (pendingVerse !== null) {
+        outWords.push(pendingVerse);
+        pendingVerse = null;
+      }
       outWords.push(words[i]);
       i++;
     }
@@ -387,7 +417,22 @@ export function detectTextSpanLoop(
     }
   }
 
-  // Decode body string once for word n-gram and @onset checks.
+  // Gate word n-gram and @onset dedup checks on a completed word boundary
+  // (ASCII whitespace or EOS) so partial tokens like '@1' -> '@10' or
+  // 'la la la' -> 'la la land' never trigger false mid-token aborts, and
+  // avoid O(L^2) UTF-8 decode on every non-whitespace byte.
+  const lastByte = outBytes[outBytes.length - 1];
+  const atWordBoundary =
+    lastByte === 0x20 ||
+    lastByte === 0x09 ||
+    lastByte === 0x0a ||
+    lastByte === 0x0d ||
+    lastByte === TEXT_EOS_ID;
+  if (!atWordBoundary) {
+    return { looped: false };
+  }
+
+  // Decode body string once at word boundary for word n-gram and @onset checks.
   const bodyStr = decodeTextSpanBytes(outBytes);
   const words = bodyStr.trim().split(/\s+/).filter(Boolean);
 
@@ -493,6 +538,7 @@ export async function runTextSpanDecodeLoop({
   enableLoopGuard = true,
   maxOnsetRepeats = 2,
   dedupOnsetsOnFinalize = true,
+  shouldCancel = null,
 }) {
   const nLayers = pastK.length;
   const effMaxLen = Math.max(
@@ -511,12 +557,17 @@ export async function runTextSpanDecodeLoop({
   let ownsKv = false;
 
   let hitEos = false;
+  let cancelled = false;
   let stoppedByLoopGuard = false;
   let loopReason = null;
   let steps = 0;
 
   try {
     for (let step = 0; step < effMaxLen; step++) {
+      if (typeof shouldCancel === 'function' && shouldCancel()) {
+        cancelled = true;
+        break;
+      }
       const tokTensor = new ort.Tensor('int64', BigInt64Array.from([BigInt(curTok)]), [1, 1]);
       const posTensor = new ort.Tensor('int64', BigInt64Array.from([BigInt(curPos)]), [1]);
       const feeds = {
@@ -538,28 +589,40 @@ export async function runTextSpanDecodeLoop({
         _disposeTensorSafe(posTensor);
       }
 
-      const logitsTensor = out.text_logits;
-      const logitsData = await logitsTensor.getData();
-      const vocabSize = logitsTensor.dims ? logitsTensor.dims[logitsTensor.dims.length - 1] : TEXT_VOCAB_SIZE;
-      _disposeTensorSafe(logitsTensor);
-      _disposeTensorSafe(out.next_text_emb);
+      let logitsData;
+      let vocabSize;
+      let kvSwapped = false;
+      try {
+        const logitsTensor = out.text_logits;
+        logitsData = await logitsTensor.getData();
+        vocabSize = logitsTensor.dims ? logitsTensor.dims[logitsTensor.dims.length - 1] : TEXT_VOCAB_SIZE;
 
-      const nextK = new Array(nLayers);
-      const nextV = new Array(nLayers);
-      for (let i = 0; i < nLayers; i++) {
-        nextK[i] = out[`present_k_${i}`];
-        nextV[i] = out[`present_v_${i}`];
-      }
-
-      if (ownsKv) {
+        const nextK = new Array(nLayers);
+        const nextV = new Array(nLayers);
         for (let i = 0; i < nLayers; i++) {
-          _disposeTensorSafe(curK[i]);
-          _disposeTensorSafe(curV[i]);
+          nextK[i] = out[`present_k_${i}`];
+          nextV[i] = out[`present_v_${i}`];
+        }
+
+        if (ownsKv) {
+          for (let i = 0; i < nLayers; i++) {
+            _disposeTensorSafe(curK[i]);
+            _disposeTensorSafe(curV[i]);
+          }
+        }
+        curK = nextK;
+        curV = nextV;
+        ownsKv = true;
+        kvSwapped = true;
+      } finally {
+        for (const [k, v] of Object.entries(out || {})) {
+          if (k.startsWith('present_k_') || k.startsWith('present_v_')) {
+            if (!kvSwapped) _disposeTensorSafe(v);
+          } else {
+            _disposeTensorSafe(v);
+          }
         }
       }
-      curK = nextK;
-      curV = nextV;
-      ownsKv = true;
 
       let nxt;
       if (enableUtf8Mask) {
@@ -613,6 +676,17 @@ export async function runTextSpanDecodeLoop({
   if (outBytes[outBytes.length - 1] !== TEXT_EOS_ID) {
     outBytes.push(TEXT_EOS_ID);
   }
+  if (enableLoopGuard && !stoppedByLoopGuard && !cancelled) {
+    const finalCheck = detectTextSpanLoop(outBytes, { maxOnsetRepeats });
+    if (finalCheck.looped) {
+      outBytes = finalCheck.trimmedBytes;
+      if (outBytes[outBytes.length - 1] !== TEXT_EOS_ID) {
+        outBytes.push(TEXT_EOS_ID);
+      }
+      stoppedByLoopGuard = true;
+      loopReason = finalCheck.reason;
+    }
+  }
 
   const rawText = decodeTextSpanBytes(outBytes);
   let cleanText = sanitizeDecodedTextSpan(rawText);
@@ -628,6 +702,7 @@ export async function runTextSpanDecodeLoop({
     formatted: formatTextSpanForBekern(openToken, cleanText),
     steps,
     hitEos,
+    cancelled,
     stoppedByLoopGuard,
     loopReason,
   };

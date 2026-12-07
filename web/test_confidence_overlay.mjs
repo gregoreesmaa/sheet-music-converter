@@ -84,3 +84,20 @@ test('aggregateMeasureConfidence: 0-token NC empty-array safety', () => {
   assert.equal(fmt.level, 'clean');
   assert.equal(fmt.flaggedCount, 0);
 });
+
+test('aggregateMeasureConfidence: bar-repeat-left does not split measure or increment bar', () => {
+  const tokens = [
+    'bar-repeat-left', 'quarter', 'C', '4', 'bar',
+    'quarter', 'D', '4', 'bar-repeat-right',
+  ];
+  const entropies = [0.05, 0.05, 0.05, 0.05, 0.05, 0.30, 0.30, 0.30, 0.30];
+  const res = aggregateMeasureConfidence(tokens, entropies);
+  assert.equal(res.measures.length, 2);
+  assert.deepEqual(
+    res.measures.map((m) => [m.sys, m.bar, m.tokenCount, m.level]),
+    [
+      [1, 1, 5, 'clean'],
+      [1, 2, 4, 'amber'],
+    ],
+  );
+});

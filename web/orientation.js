@@ -267,11 +267,6 @@ export function stitchBekernFullPages(pageBekerns) {
   if (nonEmpty.length === 1) return nonEmpty[0];
 
   const firstToks = nonEmpty[0].split(/\s+/);
-  const isFull = firstToks[0] === '<schema:full>';
-  if (!isFull) {
-    return nonEmpty.join(' <sys> ');
-  }
-
   const combined = [...firstToks];
   for (let i = 1; i < nonEmpty.length; i++) {
     const toks = nonEmpty[i].split(/\s+/);
@@ -279,7 +274,12 @@ export function stitchBekernFullPages(pageBekerns) {
     if (toks[start] === '<schema:full>') start++;
     if (toks[start] === '<score_meta>') {
       const endMeta = toks.indexOf('</score_meta>', start + 1);
-      if (endMeta >= 0) start = endMeta + 1;
+      if (endMeta >= 0) {
+        start = endMeta + 1;
+      } else {
+        const nextSys = toks.indexOf('<sys>', start + 1);
+        start = nextSys >= 0 ? nextSys : toks.length;
+      }
     }
     if (start < toks.length) {
       if (toks[start] === '<sys>') {

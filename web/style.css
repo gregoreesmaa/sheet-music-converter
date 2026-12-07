@@ -561,6 +561,14 @@ html, body {
   gap: 8px;
 }
 
+.orientation-toggles {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 12px;
+  margin-left: auto;
+}
+
 .auto-rotate-label {
   display: inline-flex;
   align-items: center;
@@ -569,7 +577,6 @@ html, body {
   color: var(--muted);
   cursor: pointer;
   user-select: none;
-  margin-left: auto;
 }
 
 .auto-rotate-label input {

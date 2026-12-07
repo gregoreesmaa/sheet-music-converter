@@ -39,6 +39,8 @@ import {
   extractPageTailState,
   applyCrossPageHeaderCarryover,
   prefillPrevStateKv,
+  trimToCleanBoundary,
+  hydrateLayer3TextSpans,
 } from './worker.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -1320,6 +1322,122 @@ WebAssembly.instantiateStreaming = origInstantiateStreaming;
   );
 
   console.log('[PASS] (833cf55-sys-lyr) BekernFullSyntaxFsa <sys_lyr> 3x n-gram & @onset repeat cap + clone isolation');
+}
+
+// ---------------------------------------------------------------------------
+// Round-1 worker.js fixes: pendingTuplets reset, trimToCleanBoundary,
+// compileBekernWithFallback <schema:full>+<score_meta>, hydrateLayer3TextSpans entropies
+// ---------------------------------------------------------------------------
+{
+  // 1. BekernFsa resets pendingTuplets on CLS_BAR_CLOSE
+  const fsaTup = new BekernFsa(idToToken);
+  const tupStartTok = idToToken.find((t) => t.startsWith('tuplet-start-'));
+  assert.ok(tupStartTok, 'expected a tuplet-start-* token in vocab');
+  fsaTup.step(tokenToId['clef-G-2']);
+  fsaTup.step(tokenToId[tupStartTok]);
+  assert.equal(fsaTup.pendingTuplets, 1);
+  fsaTup.step(tokenToId['bar']);
+  assert.equal(fsaTup.pendingTuplets, 0, 'BekernFsa must reset pendingTuplets to 0 on bar');
+
+  // sanitizeBekernForMscz resets pendingTuplets across barlines (stray tuplet-stop in next bar is dropped)
+  const sanTup = sanitizeBekernForMscz(`clef-G-2 ${tupStartTok} bar quarter C 4 tuplet-stop bar`);
+  assert.equal(sanTup.includes('tuplet-stop'), false, 'stray tuplet-stop after barline must be dropped');
+
+  // 2. trimToCleanBoundary excludes bar-rest and bar-repeat-left, and strips trailing <sys>
+  assert.deepEqual(
+    trimToCleanBoundary(['quarter', 'C', '4', 'bar', 'bar-repeat-left', 'quarter', 'D']),
+    ['quarter', 'C', '4', 'bar'],
+  );
+  assert.deepEqual(
+    trimToCleanBoundary(['quarter', 'C', '4', 'bar', 'bar-rest', 'quarter']),
+    ['quarter', 'C', '4', 'bar'],
+  );
+  assert.deepEqual(
+    trimToCleanBoundary(['quarter', 'C', '4', '<sys>', 'quarter', 'D']),
+    ['quarter', 'C', '4'],
+  );
+
+  // 3. compileBekernWithFallback preserves <schema:full> + <score_meta>...</score_meta> and prepends <schema:full> to probes
+  const fullWithMeta =
+    '<schema:full> <score_meta> Title </score_meta> <part> <staff-def> clef-G-2 key+0 time-4-4 quarter C 4 bar BAD_MEASURE bar <sys> <part> <staff-def> clef-G-2 key+0 time-4-4 quarter D 4 bar';
+  const seenProbes = [];
+  let finalCompiled = null;
+  let compileAttempts = 0;
+  const fbRes = compileBekernWithFallback(fullWithMeta, 'Meta Fallback Test', {
+    bekernFull: true,
+    toMsczAndMusicXml: (txt) => {
+      compileAttempts += 1;
+      if (compileAttempts === 1) throw new Error('simulated first compile failure');
+      finalCompiled = txt;
+      return { msczBytes: new Uint8Array([0x50, 0x4b, 0x03, 0x04]), musicXml: '<score-partwise/>' };
+    },
+    validateSyntax: (probe) => {
+      seenProbes.push(probe);
+      return !probe.includes('BAD_MEASURE');
+    },
+  });
+  assert.equal(fbRes.usedFallback, true);
+  assert.equal(fbRes.droppedMeasures, 1);
+  assert.ok(seenProbes.length >= 3, 'expected all 3 measures to be probed');
+  for (const p of seenProbes) {
+    assert.ok(p.startsWith('<schema:full> '), `probe must start with <schema:full>: ${p}`);
+  }
+  assert.ok(
+    finalCompiled.startsWith('<schema:full> <score_meta> Title </score_meta> '),
+    `recovered must preserve <schema:full> + <score_meta>: ${finalCompiled}`,
+  );
+  assert.ok(!finalCompiled.includes('BAD_MEASURE'));
+
+  // 4. hydrateLayer3TextSpans maintains 1:1 token-entropy alignment
+  const mockOrtHyd = {
+    Tensor: class {
+      constructor(type, data, dims) {
+        this.type = type;
+        this.data = data;
+        this.dims = dims;
+      }
+      dispose() {}
+    },
+  };
+  const textScript = [...new TextEncoder().encode('Violin I'), 257];
+  let stepIdx = 0;
+  const mockTextSess = {
+    async run() {
+      const b = stepIdx < textScript.length ? textScript[stepIdx++] : 257;
+      const logits = new Float32Array(259).fill(-10);
+      logits[b] = 10;
+      return {
+        text_logits: {
+          dims: [1, 1, 259],
+          async getData() { return logits; },
+          dispose() {},
+        },
+        next_text_emb: { dispose() {} },
+        present_k_0: { dispose() {} },
+        present_v_0: { dispose() {} },
+      };
+    },
+  };
+  const hydTokens = ['<part_name>', '</text_span>', 'quarter', 'C', '4', 'bar'];
+  const hydEnts = [0.11, 0.22, 0.33, 0.44, 0.55, 0.66];
+  const hydRes = await hydrateLayer3TextSpans({
+    tokens: hydTokens,
+    tokenIds: [10, 11, 12, 13, 14, 15],
+    entropies: hydEnts,
+    bosId: 1,
+    ort: mockOrtHyd,
+    decoderSession: null,
+    getTextDecoderSession: async () => mockTextSess,
+    encOutputs: { cross_k_0: {}, cross_v_0: {} },
+    nLayers: 1,
+    nKvHeads: 2,
+    headDim: 8,
+  });
+  assert.equal(hydRes.hydratedSpans, 1);
+  assert.deepEqual(hydRes.tokens, ['<part_name>', 'Violin', 'I', '</text_span>', 'quarter', 'C', '4', 'bar']);
+  assert.deepEqual(hydRes.entropies, [0.11, 0, 0, 0.22, 0.33, 0.44, 0.55, 0.66]);
+
+  console.log('[PASS] (round1-worker) pendingTuplets reset, trimToCleanBoundary, <schema:full>+<score_meta> fallback, hydrateLayer3TextSpans entropies');
 }
 
 console.log('ALL TESTS PASSED');

@@ -166,12 +166,16 @@ const state = {
   maxTokens: 4096,
   conversionMode: 'single', // 'single' | 'combine'
   parts: [], // [{ id, file, kind, name, pdfDoc, image, pageCount, status }]
+  loadingPartsCount: 0,
   nextPartId: 1,
   rotationDeg: 0, // Manual user rotation CW: 0 | 90 | 180 | 270
+  previewBakedDeg: 0, // Rotation already baked into els.previewImg.src
   autoRotate: true,
   dewarpEnabled: false, // Opt-in lightweight vertical staff-line dewarp (WebUI-P2)
   inputKind: null, // 'image' | 'pdf'
   loadedImage: null,
+  previewObjectUrl: null,
+  loadSeq: 0,
   pdfDoc: null,
   pdfPageCount: 0,
   pdfThumbUrls: [],
@@ -231,11 +235,6 @@ function formatBytes(n) {
   return `${(n / (1024 * 1024)).toFixed(2)} MB`;
 }
 
-function roundMult16(val, minVal, maxVal) {
-  const rounded = Math.round(val / 16) * 16;
-  return Math.max(minVal, Math.min(maxVal, rounded));
-}
-
 function updateConvertButtonState() {
   if (state.conversionMode === 'combine') {
     const n = state.parts.length;
@@ -243,7 +242,7 @@ function updateConvertButtonState() {
       n > 0
         ? `Convert & Combine ${n} Part${n === 1 ? '' : 's'} (.mscz)`
         : 'Convert & Combine Parts (.mscz)';
-    els.btnConvert.disabled = !(state.modelsReady && n >= 1 && !state.running);
+    els.btnConvert.disabled = !(state.modelsReady && n >= 1 && !state.running && state.loadingPartsCount === 0);
     return;
   }
   els.btnConvert.textContent = 'Convert to MuseScore';
@@ -290,6 +289,15 @@ let pickersBound = false;
 // ---------------------------------------------------------------------------
 
 function initWorker() {
+  if (state.pendingRequests.size > 0) {
+    const resetErr = new Error('Worker restarted');
+    for (const [, req] of state.pendingRequests) {
+      try {
+        req.reject(resetErr);
+      } catch (_) {}
+    }
+    state.pendingRequests.clear();
+  }
   if (state.worker) {
     try {
       state.worker.terminate();
@@ -319,6 +327,14 @@ function initWorker() {
       clearInterval(state.activeElapsedTimer);
       state.activeElapsedTimer = null;
     }
+    if (state.worker === worker) {
+      try {
+        worker.terminate();
+      } catch (_) {}
+      state.worker = null;
+    }
+    state.modelsReady = false;
+    state.wasmReady = false;
     state.running = false;
     if (els.btnCancel) els.btnCancel.classList.add('hidden');
     updateConvertButtonState();
@@ -580,7 +596,8 @@ function updateRotationUi(autoAppliedDeg = null) {
       autoAppliedDeg ? `${autoAppliedDeg}° CW (auto)` : `${deg}°`;
   }
   if (els.previewImg) {
-    els.previewImg.style.transform = deg ? `rotate(${deg}deg)` : '';
+    const relDeg = (((deg - (state.previewBakedDeg || 0)) % 360) + 360) % 360;
+    els.previewImg.style.transform = relDeg ? `rotate(${relDeg}deg)` : '';
   }
 }
 
@@ -612,7 +629,7 @@ function drawImageRotatedToCanvas(img, canvas, targetW, targetH, rotationDeg) {
   ctx.restore();
 }
 
-function preprocessImageToNchw(img, maxDim) {
+function preprocessImageToNchw(img, maxDim, { needPreview = true } = {}) {
   const rawW = img.naturalWidth || img.width;
   const rawH = img.naturalHeight || img.height;
   const effMaxDim = Math.max(512, Number(maxDim) || 1072);
@@ -670,7 +687,10 @@ function preprocessImageToNchw(img, maxDim) {
     }
   }
 
-  const previewDataUrl = autoRotated || dewarped || rotDeg !== 0 ? canvas.toDataURL('image/jpeg', 0.85) : null;
+  const previewDataUrl =
+    needPreview && (autoRotated || dewarped || rotDeg !== 0)
+      ? canvas.toDataURL('image/jpeg', 0.85)
+      : null;
   const { nchw } = canvasToNchw(canvas);
   canvas.width = 0;
   canvas.height = 0;
@@ -695,6 +715,14 @@ async function loadPdfJs() {
     );
     const workerUrl = URL.createObjectURL(workerBlob);
     const pdfWorker = new Worker(workerUrl, { type: 'module' });
+    setTimeout(() => {
+      try { URL.revokeObjectURL(workerUrl); } catch (_) {}
+    }, 30_000);
+    pdfWorker.onerror = (err) => {
+      console.error('PDF.js worker error:', err);
+      state.pdfjsLib = null;
+      state.pdfjsPromise = null;
+    };
     pdfjsLib.GlobalWorkerOptions.workerPort = pdfWorker;
     state.pdfjsLib = pdfjsLib;
     return pdfjsLib;
@@ -708,7 +736,7 @@ async function loadPdfJs() {
   }
 }
 
-async function renderPdfPageToNchw(pdfDoc, pageNumber, maxDim) {
+async function renderPdfPageToNchw(pdfDoc, pageNumber, maxDim, { needPreview = true } = {}) {
   const page = await pdfDoc.getPage(pageNumber);
   try {
     const effMaxDim = Math.max(512, Number(maxDim) || 1072);
@@ -766,7 +794,7 @@ async function renderPdfPageToNchw(pdfDoc, pageNumber, maxDim) {
       const dw = dewarpCanvasVerticalStaff(canvas);
       dewarped = !dw.skipped;
     }
-    const previewDataUrl = canvas.toDataURL('image/jpeg', 0.82);
+    const previewDataUrl = needPreview ? canvas.toDataURL('image/jpeg', 0.82) : null;
     const { nchw } = canvasToNchw(canvas);
     canvas.width = 0;
     canvas.height = 0;
@@ -776,45 +804,74 @@ async function renderPdfPageToNchw(pdfDoc, pageNumber, maxDim) {
   }
 }
 
-async function renderPdfThumbnails(pdfDoc) {
+const MAX_EAGER_PDF_THUMBS = 24;
+
+async function renderPdfThumbnails(pdfDoc, seq) {
   els.pdfThumbs.innerHTML = '';
   state.pdfThumbUrls = [];
   const numPages = pdfDoc.numPages;
+  const eagerCount = Math.min(numPages, MAX_EAGER_PDF_THUMBS);
 
   const thumbCanvas = document.createElement('canvas');
   const thumbCtx = thumbCanvas.getContext('2d');
 
-  for (let p = 1; p <= numPages; p++) {
-    const page = await pdfDoc.getPage(p);
-    const baseVp = page.getViewport({ scale: 1.0 });
-    const scale = Math.min(180 / Math.max(baseVp.width, 1), 240 / Math.max(baseVp.height, 1));
-    const vp = page.getViewport({ scale });
-    thumbCanvas.width = Math.max(1, Math.round(vp.width));
-    thumbCanvas.height = Math.max(1, Math.round(vp.height));
-    thumbCtx.fillStyle = '#ffffff';
-    thumbCtx.fillRect(0, 0, thumbCanvas.width, thumbCanvas.height);
-    await page.render({ canvasContext: thumbCtx, viewport: vp }).promise;
+  try {
+    for (let p = 1; p <= eagerCount; p++) {
+      if (seq !== state.loadSeq) return;
+      const page = await pdfDoc.getPage(p);
+      let url = '';
+      try {
+        if (seq !== state.loadSeq) return;
+        const baseVp = page.getViewport({ scale: 1.0 });
+        const scale = Math.min(180 / Math.max(baseVp.width, 1), 240 / Math.max(baseVp.height, 1));
+        const vp = page.getViewport({ scale });
+        thumbCanvas.width = Math.max(1, Math.round(vp.width));
+        thumbCanvas.height = Math.max(1, Math.round(vp.height));
+        thumbCtx.fillStyle = '#ffffff';
+        thumbCtx.fillRect(0, 0, thumbCanvas.width, thumbCanvas.height);
+        await page.render({ canvasContext: thumbCtx, viewport: vp }).promise;
+        if (seq !== state.loadSeq) return;
+        url = thumbCanvas.toDataURL('image/jpeg', 0.8);
+      } finally {
+        try {
+          if (typeof page.cleanup === 'function') page.cleanup();
+        } catch (_) {}
+      }
 
-    const url = thumbCanvas.toDataURL('image/jpeg', 0.8);
-    state.pdfThumbUrls.push(url);
+      if (seq !== state.loadSeq) return;
+      state.pdfThumbUrls.push(url);
 
-    const btn = document.createElement('button');
-    btn.type = 'button';
-    btn.className = `pdf-thumb${p === 1 ? ' active' : ''}`;
-    btn.dataset.page = String(p);
-    btn.innerHTML = `<img src="${url}" alt="PDF page ${p}" /><span class="pdf-thumb-label">Page ${p}</span>`;
-    btn.addEventListener('click', () => {
-      setActivePdfThumb(p);
-      els.previewImg.src = url;
-    });
-    els.pdfThumbs.appendChild(btn);
-  }
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = `pdf-thumb${p === 1 ? ' active' : ''}`;
+      btn.dataset.page = String(p);
+      btn.innerHTML = `<img src="${url}" alt="PDF page ${p}" /><span class="pdf-thumb-label">Page ${p}</span>`;
+      btn.addEventListener('click', () => {
+        setActivePdfThumb(p);
+        els.previewImg.src = url;
+        updateRotationUi();
+      });
+      els.pdfThumbs.appendChild(btn);
+    }
 
-  els.pdfThumbs.classList.remove('hidden');
-  if (state.pdfThumbUrls[0]) {
-    els.previewImg.src = state.pdfThumbUrls[0];
-    els.previewImg.classList.remove('hidden');
-    els.dropPlaceholder.classList.add('hidden');
+    if (seq !== state.loadSeq) return;
+    if (numPages > eagerCount) {
+      const note = document.createElement('span');
+      note.className = 'meta-pill';
+      note.textContent = `+${numPages - eagerCount} more page${numPages - eagerCount === 1 ? '' : 's'} (all ${numPages} will convert)`;
+      els.pdfThumbs.appendChild(note);
+    }
+
+    els.pdfThumbs.classList.remove('hidden');
+    if (state.pdfThumbUrls[0]) {
+      els.previewImg.src = state.pdfThumbUrls[0];
+      els.previewImg.classList.remove('hidden');
+      els.dropPlaceholder.classList.add('hidden');
+      updateRotationUi();
+    }
+  } finally {
+    thumbCanvas.width = 0;
+    thumbCanvas.height = 0;
   }
 }
 
@@ -974,19 +1031,28 @@ async function runConversion() {
           `${pagePrefix}Rendering PDF page (max_dim=${maxDim})…`,
           pageCount > 1 ? `Page ${pageIdx}/${pageCount}` : 'Rendering',
         );
-        const rendered = await renderPdfPageToNchw(state.pdfDoc, pageIdx, maxDim);
+        const rendered = await renderPdfPageToNchw(state.pdfDoc, pageIdx, maxDim, { needPreview: true });
         nchw = rendered.nchw;
         targetW = rendered.targetW;
         targetH = rendered.targetH;
-        els.previewImg.src = rendered.previewDataUrl;
+        if (rendered.previewDataUrl) {
+          state.previewBakedDeg = rendered.rotationDeg || 0;
+          els.previewImg.style.transform = '';
+          els.previewImg.src = rendered.previewDataUrl;
+        }
         els.imgMeta.textContent = `PDF · Page ${pageIdx}/${pageCount} (${targetW}×${targetH})`;
         els.imgMeta.classList.remove('hidden');
       } else {
         setProgress(6, `Resizing image (max_dim=${maxDim})…`, 'Preprocessing');
-        const prep = preprocessImageToNchw(state.loadedImage, maxDim);
+        const prep = preprocessImageToNchw(state.loadedImage, maxDim, { needPreview: true });
         nchw = prep.nchw;
         targetW = prep.targetW;
         targetH = prep.targetH;
+        if (prep.previewDataUrl) {
+          state.previewBakedDeg = prep.rotationDeg || 0;
+          els.previewImg.style.transform = '';
+          els.previewImg.src = prep.previewDataUrl;
+        }
         els.imgMeta.textContent = `${prep.origW}×${prep.origH} → ${targetW}×${targetH}`;
         els.imgMeta.classList.remove('hidden');
       }
@@ -1042,7 +1108,9 @@ async function runConversion() {
         for (const m of pageRes.confidence.measures) allMeasures.push(m);
         for (const f of pageRes.confidence.flagged || []) allFlagged.push(f);
       }
-      prevTailState = pageRes.tailState || prevTailState;
+      if (Array.isArray(pageRes.tailState) && pageRes.tailState.length > 0) {
+        prevTailState = pageRes.tailState;
+      }
       totalTokens += pageRes.tokens || 0;
       totalSystems += pageRes.systems || 0;
       totalDecodeMs += pageRes.decodeMs || 0;
@@ -1177,73 +1245,80 @@ function loadImageElementFromFile(file) {
 }
 
 async function addPartFiles(fileList) {
+  if (state.running) return;
   if (!fileList || !fileList.length) return;
   showAlert('');
+  state.loadingPartsCount += 1;
+  updateConvertButtonState();
   let added = 0;
 
-  for (const file of Array.from(fileList)) {
-    const idx = state.parts.length;
-    const defaultName = cleanPartNameFromFilename(file.name, idx);
-    try {
-      if (isPdfFile(file)) {
-        setProgress(0, `Loading part PDF "${file.name}"…`, 'Loading PDF');
-        const pdfjsLib = await loadPdfJs();
-        const arrayBuffer = await file.arrayBuffer();
-        const pdfDoc = await pdfjsLib.getDocument({ data: new Uint8Array(arrayBuffer) }).promise;
-        state.parts.push({
-          id: state.nextPartId++,
-          file,
-          kind: 'pdf',
-          name: defaultName,
-          pdfDoc,
-          image: null,
-          pageCount: pdfDoc.numPages,
-          status: 'idle',
-        });
-        added++;
-      } else if (file.type.startsWith('image/')) {
-        const img = await loadImageElementFromFile(file);
-        state.parts.push({
-          id: state.nextPartId++,
-          file,
-          kind: 'image',
-          name: defaultName,
-          pdfDoc: null,
-          image: img,
-          pageCount: 1,
-          status: 'idle',
-        });
-        added++;
-      } else {
-        showAlert(`Skipped "${file.name}" — only PDF or image files are supported.`, 'warn');
+  try {
+    for (const file of Array.from(fileList)) {
+      const idx = state.parts.length;
+      const defaultName = cleanPartNameFromFilename(file.name, idx);
+      try {
+        if (isPdfFile(file)) {
+          setProgress(0, `Loading part PDF "${file.name}"…`, 'Loading PDF');
+          const pdfjsLib = await loadPdfJs();
+          const arrayBuffer = await file.arrayBuffer();
+          const pdfDoc = await pdfjsLib.getDocument({ data: new Uint8Array(arrayBuffer) }).promise;
+          state.parts.push({
+            id: state.nextPartId++,
+            file,
+            kind: 'pdf',
+            name: defaultName,
+            pdfDoc,
+            image: null,
+            pageCount: pdfDoc.numPages,
+            status: 'idle',
+          });
+          added++;
+        } else if (isImageFile(file)) {
+          const img = await loadImageElementFromFile(file);
+          state.parts.push({
+            id: state.nextPartId++,
+            file,
+            kind: 'image',
+            name: defaultName,
+            pdfDoc: null,
+            image: img,
+            pageCount: 1,
+            status: 'idle',
+          });
+          added++;
+        } else {
+          showAlert(`Skipped "${file.name}" — only PDF or image files are supported.`, 'warn');
+        }
+      } catch (err) {
+        console.error('Failed to load part file:', file.name, err);
+        showAlert(`Could not load "${file.name}": ${err.message}`, 'error');
       }
-    } catch (err) {
-      console.error('Failed to load part file:', file.name, err);
-      showAlert(`Could not load "${file.name}": ${err.message}`, 'error');
     }
-  }
 
-  if (added > 0) {
-    if (!els.scoreTitle.value.trim()) {
-      els.scoreTitle.value = 'Combined Full Score';
+    if (added > 0) {
+      if (!els.scoreTitle.value.trim()) {
+        els.scoreTitle.value = 'Combined Full Score';
+      }
+      state.loadedFileStem = (els.scoreTitle.value.trim() || 'combined-full-score')
+        .toLowerCase()
+        .replace(/[^a-z0-9]+/g, '-')
+        .replace(/^-+|-+$/g, '') || 'combined-full-score';
+      renderPartsList();
+      const totalPages = state.parts.reduce((acc, p) => acc + (p.pageCount || 1), 0);
+      els.imgMeta.textContent = `${state.parts.length} part${state.parts.length === 1 ? '' : 's'} · ${totalPages} page${totalPages === 1 ? '' : 's'}`;
+      els.imgMeta.classList.remove('hidden');
+      if (state.modelsReady) {
+        setProgress(
+          0,
+          `${state.parts.length} part(s) queued (${totalPages} page(s)). Click "Convert & Combine" to build one .mscz.`,
+          'Ready',
+        );
+      }
     }
-    state.loadedFileStem = (els.scoreTitle.value.trim() || 'combined-full-score')
-      .toLowerCase()
-      .replace(/[^a-z0-9]+/g, '-')
-      .replace(/^-+|-+$/g, '') || 'combined-full-score';
-    renderPartsList();
-    const totalPages = state.parts.reduce((acc, p) => acc + (p.pageCount || 1), 0);
-    els.imgMeta.textContent = `${state.parts.length} part${state.parts.length === 1 ? '' : 's'} · ${totalPages} page${totalPages === 1 ? '' : 's'}`;
-    els.imgMeta.classList.remove('hidden');
-    if (state.modelsReady) {
-      setProgress(
-        0,
-        `${state.parts.length} part(s) queued (${totalPages} page(s)). Click "Convert & Combine" to build one .mscz.`,
-        'Ready',
-      );
-    }
+  } finally {
+    state.loadingPartsCount = Math.max(0, state.loadingPartsCount - 1);
+    updateConvertButtonState();
   }
-  updateConvertButtonState();
 }
 
 function renderPartsList() {
@@ -1308,7 +1383,10 @@ function renderPartsList() {
     btnRemove.disabled = state.running;
     btnRemove.addEventListener('click', () => {
       if (state.running) return;
-      state.parts.splice(idx, 1);
+      const [removed] = state.parts.splice(idx, 1);
+      try {
+        removed?.pdfDoc?.destroy?.();
+      } catch (_) {}
       renderPartsList();
       const totalPages = state.parts.reduce((acc, p) => acc + (p.pageCount || 1), 0);
       if (state.parts.length > 0) {
@@ -1332,11 +1410,12 @@ function renderPartsList() {
 }
 
 async function runCombinePartsConversion() {
-  if (!state.modelsReady || state.running || state.parts.length === 0) return;
+  if (!state.modelsReady || state.running || state.loadingPartsCount > 0 || state.parts.length === 0) return;
 
   state.running = true;
   state.cancelRequested = false;
   showAlert('');
+  renderConfidenceOverlay(null);
   els.btnConvert.disabled = true;
   els.btnCancel.classList.remove('hidden');
   els.btnDownloadMscz.disabled = true;
@@ -1390,7 +1469,7 @@ async function runCombinePartsConversion() {
             `${prefix}Rendering PDF page (max_dim=${maxDim})…`,
             `Part ${partIdx + 1}/${state.parts.length}`,
           );
-          const rendered = await renderPdfPageToNchw(part.pdfDoc, pageIdx, maxDim);
+          const rendered = await renderPdfPageToNchw(part.pdfDoc, pageIdx, maxDim, { needPreview: false });
           nchw = rendered.nchw;
           targetW = rendered.targetW;
           targetH = rendered.targetH;
@@ -1400,7 +1479,7 @@ async function runCombinePartsConversion() {
             `${prefix}Preprocessing image (max_dim=${maxDim})…`,
             `Part ${partIdx + 1}/${state.parts.length}`,
           );
-          const prep = preprocessImageToNchw(part.image, maxDim);
+          const prep = preprocessImageToNchw(part.image, maxDim, { needPreview: false });
           nchw = prep.nchw;
           targetW = prep.targetW;
           targetH = prep.targetH;
@@ -1451,6 +1530,14 @@ async function runCombinePartsConversion() {
 
       const partBekern = stitchBekernFullPages(pageBekerns);
       bekernSections.push(`% === PART ${partIdx + 1}: ${partName} ===\n${partBekern}`);
+      els.bekernText.value = bekernSections.join('\n\n');
+
+      if (!partBekern) {
+        showAlert(`Skipped Part ${partIdx + 1} (${partName}): no musical notation detected.`, 'warn');
+        part.status = 'done';
+        renderPartsList();
+        continue;
+      }
 
       setProgress(
         90 + ((partIdx + 1) / state.parts.length) * 4,
@@ -1481,6 +1568,20 @@ async function runCombinePartsConversion() {
     els.bekernSummaryMeta.textContent = `${totalTokens} tokens (${compiledParts.length} parts)`;
     els.statTokens.textContent = String(totalTokens);
     els.statSystems.textContent = String(totalSystems);
+
+    if (compiledParts.length === 0) {
+      state.lastMsczBytes = null;
+      state.lastMusicXml = null;
+      els.btnDownloadMscz.disabled = true;
+      els.btnDownloadXml.disabled = true;
+      els.msczSize.textContent = 'No musical notation detected';
+      els.xmlSize.textContent = 'No musical notation detected';
+      const totalS = (performance.now() - t0) / 1000;
+      els.statElapsed.textContent = `${totalS.toFixed(1)} s`;
+      showAlert('No musical notation detected in any part (0 tokens).', 'ok');
+      setProgress(100, `Done in ${totalS.toFixed(1)} s — no musical notation detected (0 tokens).`, 'No Music');
+      return;
+    }
 
     setProgress(95, `Merging ${compiledParts.length} part(s) into a single full score…`, 'Combining');
     const combined = combineMusicXmlParts(compiledParts, { title });
@@ -1536,7 +1637,29 @@ function isPdfFile(file) {
   );
 }
 
+function isImageFile(file) {
+  if (!file) return false;
+  if (file.type && file.type.startsWith('image/')) return true;
+  const name = String(file.name || '').toLowerCase();
+  return (
+    name.endsWith('.png') ||
+    name.endsWith('.jpg') ||
+    name.endsWith('.jpeg') ||
+    name.endsWith('.webp')
+  );
+}
+
+function revokePreviewObjectUrl() {
+  if (state.previewObjectUrl) {
+    try {
+      URL.revokeObjectURL(state.previewObjectUrl);
+    } catch (_) {}
+    state.previewObjectUrl = null;
+  }
+}
+
 async function handlePdfFile(file) {
+  const seq = ++state.loadSeq;
   showAlert('');
   const stem = file.name.replace(/\.[^.]+$/, '') || 'sheet-music';
   state.loadedFileStem = stem;
@@ -1544,18 +1667,35 @@ async function handlePdfFile(file) {
     els.scoreTitle.value = stem.replace(/[_-]+/g, ' ');
   }
 
+  const prevPdfDoc = state.pdfDoc;
+  state.pdfDoc = null;
+  try {
+    prevPdfDoc?.destroy?.();
+  } catch (_) {}
+  revokePreviewObjectUrl();
+  state.rotationDeg = 0;
+  state.previewBakedDeg = 0;
+  updateRotationUi();
+
   state.inputKind = 'pdf';
   state.loadedImage = null;
-  state.pdfDoc = null;
   state.pdfPageCount = 0;
   updateConvertButtonState();
 
   try {
     setProgress(0, 'Loading PDF renderer (pdf.js)…', 'Loading PDF');
     const pdfjsLib = await loadPdfJs();
+    if (seq !== state.loadSeq) return;
     const arrayBuffer = await file.arrayBuffer();
+    if (seq !== state.loadSeq) return;
     const loadingTask = pdfjsLib.getDocument({ data: new Uint8Array(arrayBuffer) });
     const pdfDoc = await loadingTask.promise;
+    if (seq !== state.loadSeq) {
+      try {
+        pdfDoc?.destroy?.();
+      } catch (_) {}
+      return;
+    }
 
     state.pdfDoc = pdfDoc;
     state.pdfPageCount = pdfDoc.numPages;
@@ -1563,7 +1703,8 @@ async function handlePdfFile(file) {
     els.imgMeta.textContent = `PDF · ${pdfDoc.numPages} page${pdfDoc.numPages === 1 ? '' : 's'}`;
     els.imgMeta.classList.remove('hidden');
 
-    await renderPdfThumbnails(pdfDoc);
+    await renderPdfThumbnails(pdfDoc, seq);
+    if (seq !== state.loadSeq) return;
     updateConvertButtonState();
     if (state.modelsReady) {
       setProgress(
@@ -1573,6 +1714,7 @@ async function handlePdfFile(file) {
       );
     }
   } catch (err) {
+    if (seq !== state.loadSeq) return;
     console.error('PDF load failed:', err);
     state.inputKind = null;
     state.pdfDoc = null;
@@ -1585,6 +1727,7 @@ async function handlePdfFile(file) {
 }
 
 function handleImageFile(file) {
+  const seq = ++state.loadSeq;
   showAlert('');
   const stem = file.name.replace(/\.[^.]+$/, '') || 'sheet-music';
   state.loadedFileStem = stem;
@@ -1592,37 +1735,59 @@ function handleImageFile(file) {
     els.scoreTitle.value = stem.replace(/[_-]+/g, ' ');
   }
 
+  const prevPdfDoc = state.pdfDoc;
   state.pdfDoc = null;
+  try {
+    prevPdfDoc?.destroy?.();
+  } catch (_) {}
   state.pdfPageCount = 0;
   els.pdfThumbs.classList.add('hidden');
   els.pdfThumbs.innerHTML = '';
 
-  const reader = new FileReader();
-  reader.onload = () => {
-    const img = new Image();
-    img.onload = () => {
-      state.inputKind = 'image';
-      state.loadedImage = img;
-      els.previewImg.src = reader.result;
-      els.previewImg.classList.remove('hidden');
-      els.dropPlaceholder.classList.add('hidden');
-      els.imgMeta.textContent = `${img.naturalWidth}×${img.naturalHeight}`;
-      els.imgMeta.classList.remove('hidden');
-      updateConvertButtonState();
-      if (state.modelsReady) {
-        setProgress(0, 'Image loaded. Click "Convert to MuseScore" to begin.', 'Ready');
-      }
-    };
-    img.src = reader.result;
+  state.rotationDeg = 0;
+  state.previewBakedDeg = 0;
+  updateRotationUi();
+  revokePreviewObjectUrl();
+
+  const objectUrl = URL.createObjectURL(file);
+  state.previewObjectUrl = objectUrl;
+  const img = new Image();
+  img.onload = () => {
+    if (seq !== state.loadSeq) return;
+    state.inputKind = 'image';
+    state.loadedImage = img;
+    els.previewImg.style.transform = '';
+    els.previewImg.src = objectUrl;
+    els.previewImg.classList.remove('hidden');
+    els.dropPlaceholder.classList.add('hidden');
+    els.imgMeta.textContent = `${img.naturalWidth}×${img.naturalHeight}`;
+    els.imgMeta.classList.remove('hidden');
+    updateConvertButtonState();
+    if (state.modelsReady) {
+      setProgress(0, 'Image loaded. Click "Convert to MuseScore" to begin.', 'Ready');
+    }
   };
-  reader.readAsDataURL(file);
+  img.onerror = () => {
+    if (seq !== state.loadSeq) return;
+    revokePreviewObjectUrl();
+    state.loadedImage = null;
+    state.inputKind = null;
+    els.previewImg.classList.add('hidden');
+    els.dropPlaceholder.classList.remove('hidden');
+    els.imgMeta.classList.add('hidden');
+    showAlert(`Failed to decode image "${file.name}". Please choose a valid PNG, JPEG, or WebP file.`, 'error');
+    setProgress(0, 'Could not open image file.', 'Error');
+    updateConvertButtonState();
+  };
+  img.src = objectUrl;
 }
 
 function handleSelectedFile(file) {
+  if (state.running) return;
   if (!file) return;
   if (isPdfFile(file)) {
     handlePdfFile(file);
-  } else if (file.type.startsWith('image/')) {
+  } else if (isImageFile(file)) {
     handleImageFile(file);
   } else {
     showAlert('Please select a valid image (PNG, JPEG, WebP) or PDF file.', 'warn');
@@ -1638,23 +1803,25 @@ function triggerDownload(data, filename, mimeType) {
   document.body.appendChild(a);
   a.click();
   a.remove();
-  setTimeout(() => URL.revokeObjectURL(url), 1000);
+  setTimeout(() => URL.revokeObjectURL(url), 60_000);
 }
 
 // ---------------------------------------------------------------------------
 // Event bindings
 // ---------------------------------------------------------------------------
 
-els.dropZone.addEventListener('click', () => els.fileInput.click());
+els.dropZone.addEventListener('click', () => {
+  if (!state.running) els.fileInput.click();
+});
 els.dropZone.addEventListener('keydown', (e) => {
   if (e.key === 'Enter' || e.key === ' ') {
     e.preventDefault();
-    els.fileInput.click();
+    if (!state.running) els.fileInput.click();
   }
 });
 els.dropZone.addEventListener('dragover', (e) => {
   e.preventDefault();
-  els.dropZone.classList.add('drag-over');
+  if (!state.running) els.dropZone.classList.add('drag-over');
 });
 els.dropZone.addEventListener('dragleave', () => {
   els.dropZone.classList.remove('drag-over');
@@ -1662,6 +1829,7 @@ els.dropZone.addEventListener('dragleave', () => {
 els.dropZone.addEventListener('drop', (e) => {
   e.preventDefault();
   els.dropZone.classList.remove('drag-over');
+  if (state.running) return;
   if (e.dataTransfer.files?.length) {
     handleSelectedFile(e.dataTransfer.files[0]);
   }
@@ -1669,9 +1837,11 @@ els.dropZone.addEventListener('drop', (e) => {
 
 els.fileInput.addEventListener('change', (e) => {
   if (e.target.files?.length) handleSelectedFile(e.target.files[0]);
+  e.target.value = '';
 });
 els.cameraInput.addEventListener('change', (e) => {
   if (e.target.files?.length) handleSelectedFile(e.target.files[0]);
+  e.target.value = '';
 });
 
 if (els.modeSingleBtn) {
@@ -1685,16 +1855,18 @@ if (els.modeCombineBtn) {
   });
 }
 if (els.partsDropZone && els.partsFileInput) {
-  els.partsDropZone.addEventListener('click', () => els.partsFileInput.click());
+  els.partsDropZone.addEventListener('click', () => {
+    if (!state.running) els.partsFileInput.click();
+  });
   els.partsDropZone.addEventListener('keydown', (e) => {
     if (e.key === 'Enter' || e.key === ' ') {
       e.preventDefault();
-      els.partsFileInput.click();
+      if (!state.running) els.partsFileInput.click();
     }
   });
   els.partsDropZone.addEventListener('dragover', (e) => {
     e.preventDefault();
-    els.partsDropZone.classList.add('drag-over');
+    if (!state.running) els.partsDropZone.classList.add('drag-over');
   });
   els.partsDropZone.addEventListener('dragleave', () => {
     els.partsDropZone.classList.remove('drag-over');
@@ -1702,6 +1874,7 @@ if (els.partsDropZone && els.partsFileInput) {
   els.partsDropZone.addEventListener('drop', (e) => {
     e.preventDefault();
     els.partsDropZone.classList.remove('drag-over');
+    if (state.running) return;
     if (e.dataTransfer.files?.length) {
       addPartFiles(e.dataTransfer.files);
     }
@@ -1757,20 +1930,7 @@ if (els.chkAutoRotate) {
     }
   } catch (_) {}
 
-  let chk = els.chkDewarp;
-  if (!chk && els.chkAutoRotate && els.chkAutoRotate.parentElement) {
-    const label = document.createElement('label');
-    label.className = 'auto-rotate-label';
-    label.title = 'Opt-in lightweight vertical staff-line dewarp for curved book/phone photos';
-    chk = document.createElement('input');
-    chk.id = 'chk-dewarp';
-    chk.type = 'checkbox';
-    const span = document.createElement('span');
-    span.textContent = 'Dewarp curved pages';
-    label.append(chk, span);
-    els.chkAutoRotate.parentElement.insertAdjacentElement('afterend', label);
-    els.chkDewarp = chk;
-  }
+  const chk = els.chkDewarp;
   if (chk) {
     chk.checked = state.dewarpEnabled;
     chk.addEventListener('change', () => {
@@ -1809,6 +1969,7 @@ els.btnDownloadXml.addEventListener('click', () => {
 });
 
 els.btnRecompile.addEventListener('click', async () => {
+  if (state.running) return;
   showAlert('');
   const txt = els.bekernText.value.trim();
   if (!txt) {
@@ -1833,6 +1994,7 @@ els.btnCopyBekern.addEventListener('click', async () => {
 });
 
 els.btnSampleBekern.addEventListener('click', async () => {
+  if (state.running) return;
   showAlert('');
   els.bekernDetails.open = true;
   els.bekernText.value = SAMPLE_BEKERN;

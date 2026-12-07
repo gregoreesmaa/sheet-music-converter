@@ -469,7 +469,7 @@ function testShaderF16Selection() {
         target: 'webgpu',
         encoder_file: 'webgpu_int4/enc_int4.onnx',
         decoder_file: 'webgpu_int4/dec_int4.onnx',
-        quant_format: 'int4_matmul_nbits_b32',
+        quant_format: 'int4_sym_b64',
         kv_mode: 'dynamic_slice',
         mtp_k: 4,
       },
@@ -500,6 +500,20 @@ function testShaderF16Selection() {
   assert.equal(rNoF16.precision, 'int4');
   assert.equal(rNoF16.encoderFile, 'webgpu_int4/enc_int4.onnx');
   assert.ok(!String(rNoF16.encoderFile).includes('fp16'), 'int4 pick must not reference an fp16 file');
+
+  // 4b-asym. Legacy asymmetric webgpu_int4 MUST be barred on auto-select -> cpu.
+  const asymFallbackManifest = {
+    targets: {
+      webgpu: fp16BaseManifest.targets.webgpu,
+      webgpu_int4: {
+        ...fp16BaseManifest.targets.webgpu_int4,
+        quant_format: 'int4_matmul_nbits_b32',
+      },
+      cpu: fp16BaseManifest.targets.cpu,
+    },
+  };
+  const rAsymBlocked = selectV2Target(asymFallbackManifest, { webgpu: true, shaderF16: false });
+  assert.equal(rAsymBlocked.target, 'cpu', 'Asymmetric webgpu_int4 must be barred on auto-select');
 
   // 4c. Inline fp16 files on an int4 base: flag off -> int4 files, flag on -> fp16 files.
   const inlineManifest = {
@@ -1314,6 +1328,135 @@ function testSymmetricInt4WebGpuAllowed() {
   console.log('[PASS] Test 14: int4_sym_b64 & is_symmetric allowed on WebGPU while legacy asymmetric int4 stays barred');
 }
 
+async function testRound1V2RuntimeFixes() {
+  // 1. selectV2Target never returns WebGPU/NPU when caps.webgpu/webnn are false
+  const webgpuOnlyFp16Manifest = {
+    targets: {
+      webgpu: {
+        encoder_file: 'webgpu/enc_fp16.onnx',
+        decoder_file: 'webgpu/dec_fp16.onnx',
+        quant_format: 'fp16_mixed',
+      },
+    },
+  };
+  const noGpuSel = selectV2Target(webgpuOnlyFp16Manifest, { webgpu: false, webnn: false, wasm: true }, 'auto');
+  assert.equal(noGpuSel.executionProvider, 'wasm', 'caps.webgpu=false must fall back to WASM cpu_fp16, never webgpu');
+  assert.equal(noGpuSel.target, 'cpu_fp16');
+
+  const webgpuOnlyInt4SymManifest = {
+    targets: {
+      webgpu: {
+        encoder_file: 'webgpu/enc_q4sym.onnx',
+        decoder_file: 'webgpu/dec_q4sym.onnx',
+        quant_format: 'int4_sym_b64',
+      },
+      npu: {
+        encoder_file: 'npu/enc.onnx',
+        decoder_file: 'npu/dec.onnx',
+        quant_format: 'int8',
+      },
+    },
+  };
+  assert.throws(
+    () => selectV2Target(webgpuOnlyInt4SymManifest, { webgpu: false, webnn: false, wasm: true }, 'auto'),
+    /no usable targets/i,
+    'must throw rather than returning WebGPU or NPU when both caps are false',
+  );
+
+  // 2. Strict webgpu_fp16 and cpu_fp16/wasm_fp16 MUST throw when manifest has no FP16 target
+  const int4CpuManifest = {
+    targets: {
+      webgpu: {
+        encoder_file: 'webgpu/enc_q4sym.onnx',
+        decoder_file: 'webgpu/dec_q4sym.onnx',
+        quant_format: 'int4_sym_b64',
+      },
+      cpu: {
+        encoder_file: 'cpu/enc_int8.onnx',
+        decoder_file: 'cpu/dec_int8.onnx',
+        quant_format: 'int8_dynamic',
+      },
+    },
+  };
+  assert.throws(
+    () => selectV2Target(int4CpuManifest, { webgpu: true, shaderF16: true }, 'webgpu_fp16'),
+    /FP16 Full \(WebGPU\)/,
+    'strict webgpu_fp16 must not silently run INT4/INT8',
+  );
+  for (const alias of ['cpu_fp16', 'wasm_fp16']) {
+    assert.throws(
+      () => selectV2Target(int4CpuManifest, { webgpu: false, wasm: true }, alias),
+      /FP16 Full \(CPU \/ WASM\)/,
+      `strict ${alias} must not silently run INT8`,
+    );
+  }
+
+  // 3. MTP-4 speculative decode catches 3x measure loop on mid-batch barline (j < acceptedCount - 1)
+  // Measure = ['quarter', 'C', '4', 'quarter', 'D', '4', 'bar'] (5 body tokens >= minMeasureTokens=4)
+  const idToToken = ['<pad>', '<bos>', '<eos>', 'quarter', 'C', '4', 'D', 'bar'];
+  const VOCAB = idToToken.length;
+  const Q = 3, C = 4, O4 = 5, D = 6, BAR = 7;
+  // Build target sequence: 3 identical measures + extra trailing tokens after 3rd barline
+  const barSeq = [Q, C, O4, Q, D, O4, BAR];
+  const targetStream = [...barSeq, ...barSeq, ...barSeq, Q, C, O4, Q, D, O4, BAR];
+  const crossKv = {
+    cross_k_0: new MockTensor('float32', new Float32Array(0), [1, 2, 4, 8], { gpuResident: true }),
+    cross_v_0: new MockTensor('float32', new Float32Array(0), [1, 2, 4, 8], { gpuResident: true }),
+  };
+  const specSession = {
+    async run(feeds) {
+      const T = feeds.token_ids.dims[1];
+      const stepPos = Number(feeds.step_pos.data[0]);
+      const logits = new Float32Array(T * VOCAB).fill(-10);
+      const mtp0 = new Float32Array(T * VOCAB).fill(-10);
+      const mtp1 = new Float32Array(T * VOCAB).fill(-10);
+      const mtp2 = new Float32Array(T * VOCAB).fill(-10);
+      for (let t = 0; t < T; t++) {
+        const idx = stepPos + t;
+        const tok = idx < targetStream.length ? targetStream[idx] : 2;
+        logits[t * VOCAB + tok] = 10;
+        const d0 = idx + 1 < targetStream.length ? targetStream[idx + 1] : 2;
+        const d1 = idx + 2 < targetStream.length ? targetStream[idx + 2] : 2;
+        const d2 = idx + 3 < targetStream.length ? targetStream[idx + 3] : 2;
+        mtp0[t * VOCAB + d0] = 10;
+        mtp1[t * VOCAB + d1] = 10;
+        mtp2[t * VOCAB + d2] = 10;
+      }
+      return {
+        logits: new MockTensor('float32', logits, [1, T, VOCAB]),
+        mtp_logits_0: new MockTensor('float32', mtp0, [1, T, VOCAB]),
+        mtp_logits_1: new MockTensor('float32', mtp1, [1, T, VOCAB]),
+        mtp_logits_2: new MockTensor('float32', mtp2, [1, T, VOCAB]),
+        present_k_0: new MockTensor('float32', new Float32Array(0), [1, 2, stepPos + T, 8], { gpuResident: true }),
+        present_v_0: new MockTensor('float32', new Float32Array(0), [1, 2, stepPos + T, 8], { gpuResident: true }),
+      };
+    },
+  };
+  const specRes = await runV2DynamicDecodeLoop({
+    decoderSession: specSession,
+    crossKv,
+    bosId: 1,
+    eosId: 2,
+    maxTokens: 64,
+    mtpK: 4,
+    ort: mockOrt,
+    idToToken,
+    maxInSysMeasureRepeat: 3,
+  });
+  assert.equal(specRes.stoppedByMeasureLoop, true, 'MTP-4 must catch 3x measure loop at mid-batch barline');
+  assert.equal(specRes.tokenIds.length, barSeq.length * 3, 'must break right at the 3rd barline without emitting extra tokens');
+
+  // 4. detectRepetitionLoop O(1) knownStaffDefCount parity
+  const vocabSd = ['<pad>', '<staff-def>', 'bar-rest', '<staff>'];
+  const toksSd = [1, 1, 1, 1, 1, 1, ...Array.from({ length: 40 }, (_, i) => (i % 2 === 0 ? 2 : 3))];
+  assert.deepEqual(
+    detectRepetitionLoop(toksSd, vocabSd, 6),
+    detectRepetitionLoop(toksSd, vocabSd),
+  );
+
+  console.log('[PASS] Test 15: Round-1 v2_runtime fixes (cap-gated fallback, strict FP16 errors, mid-batch MTP-4 measure loop, O(1) staffDefCount)');
+}
+
 async function main() {
   testSelectV2Target();
   await testDynamicDecodeLoop();
@@ -1329,7 +1472,8 @@ async function main() {
   testPrecisionSelectorModes();
   await testWebNnNpuProbeAndProvider();
   testSymmetricInt4WebGpuAllowed();
-  console.log('ALL v2_runtime TESTS PASSED (14/14)');
+  await testRound1V2RuntimeFixes();
+  console.log('ALL v2_runtime TESTS PASSED (15/15)');
 }
 
 main().catch((err) => {

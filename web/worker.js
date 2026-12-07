@@ -26,6 +26,7 @@ import {
 } from './v2_runtime.js';
 import {
   filterAllRestSystems,
+  isBarlineToken,
   truncateDuplicateTrailingSystems,
 } from './decode_guards.js';
 import {
@@ -35,11 +36,11 @@ import {
 } from './text_decoder_runtime.js';
 import { shouldForwardClientLog } from './log_filter.js';
 import { buildStagePayload } from './stage_log.js';
-import { fetchModelArtifact } from './model_store.js';
-import { aggregateMeasureConfidence } from './confidence_overlay.js';
+import { fetchModelArtifact, deleteModelArtifact } from './model_store.js';
+import { aggregateMeasureConfidence, computeTokenEntropy } from './confidence_overlay.js';
 
 const ORT_CDN_BASE = 'https://cdn.jsdelivr.net/npm/onnxruntime-web@1.23.2/dist/';
-const ORT_ESM_URL = `${ORT_CDN_BASE}ort.webgpu.min.mjs`;
+const ORT_ESM_URL = `${ORT_CDN_BASE}ort.all.min.mjs`;
 
 // --- Crude Rollbar-like worker error & console forwarder (POST /__log) ---
 function sendWorkerLog(level, msg, extra = null) {
@@ -627,6 +628,7 @@ export class BekernFsa {
       this.seg = 0;
       this.segLast = [false];
       this.tupletDepth = [0];
+      this.pendingTuplets = 0;
       this.chordCount = 0;
       this.graceCount = 0;
       this.mode = FSA_BODY;
@@ -1360,6 +1362,7 @@ function sanitizeSingleSystem(tokens) {
       seg = 0;
       segLast = [false];
       tupletDepth = [0];
+      pendingTuplets = 0;
       lastVoiceTok = null;
       i += 1;
       continue;
@@ -1595,7 +1598,7 @@ const BF_BOUNDARY_STOP_SET = new Set([
 ]);
 const BF_FULL_HEADER_SET = new Set([
   '<schema:full>', '<schema:v1>', '<schema:v2a>',
-  '<group>', '<part>', '<staff-def>', '<transpose>',
+  '<score_meta>', '<group>', '<part>', '<staff-def>', '<transpose>',
 ]);
 
 function isValidTupRatioInt(tok) {
@@ -2213,8 +2216,8 @@ export async function prefillPrevStateKv({
     try {
       out = await decoderSession.run(feeds);
     } finally {
-      if (typeof tokenIdsTensor.dispose === 'function') tokenIdsTensor.dispose();
-      if (typeof stepPosTensor.dispose === 'function') stepPosTensor.dispose();
+      disposeTensorSafeWorker(tokenIdsTensor);
+      disposeTensorSafeWorker(stepPosTensor);
     }
 
     const nextPastK = [];
@@ -2223,11 +2226,11 @@ export async function prefillPrevStateKv({
       nextPastK.push(out[`present_k_${i}`]);
       nextPastV.push(out[`present_v_${i}`]);
     }
-    for (const t of pastK) if (t && typeof t.dispose === 'function') t.dispose();
-    for (const t of pastV) if (t && typeof t.dispose === 'function') t.dispose();
-    if (out.logits?.dispose) out.logits.dispose();
+    for (const t of pastK) disposeTensorSafeWorker(t);
+    for (const t of pastV) disposeTensorSafeWorker(t);
+    disposeTensorSafeWorker(out.logits);
     for (const k of ['mtp_logits_0', 'mtp_logits_1', 'mtp_logits_2']) {
-      if (out[k]?.dispose) out[k].dispose();
+      disposeTensorSafeWorker(out[k]);
     }
     return { pastK: nextPastK, pastV: nextPastV, prefilledLen: L };
   }
@@ -2235,43 +2238,53 @@ export async function prefillPrevStateKv({
   // Standard single-step WASM decoder fallback: step through prefix tokens
   let curPastK = pastK;
   let curPastV = pastV;
-  for (let p = 0; p < L; p++) {
-    const tokenIdTensor = new ort.Tensor(
-      'int64',
-      BigInt64Array.from([BigInt(prevStateIds[p])]),
-      [1, 1],
-    );
-    const stepPosTensor = new ort.Tensor('int64', BigInt64Array.from([BigInt(p)]), [1]);
-    const feeds = {
-      token_id: tokenIdTensor,
-      step_pos: stepPosTensor,
-    };
-    for (let i = 0; i < nLayers; i++) {
-      feeds[`past_k_${i}`] = curPastK[i];
-      feeds[`past_v_${i}`] = curPastV[i];
-      feeds[`cross_k_${i}`] = encOutputs[`cross_k_${i}`];
-      feeds[`cross_v_${i}`] = encOutputs[`cross_v_${i}`];
+  try {
+    for (let p = 0; p < L; p++) {
+      const tokenIdTensor = new ort.Tensor(
+        'int64',
+        BigInt64Array.from([BigInt(prevStateIds[p])]),
+        [1, 1],
+      );
+      const stepPosTensor = new ort.Tensor('int64', BigInt64Array.from([BigInt(p)]), [1]);
+      const feeds = {
+        token_id: tokenIdTensor,
+        step_pos: stepPosTensor,
+      };
+      for (let i = 0; i < nLayers; i++) {
+        feeds[`past_k_${i}`] = curPastK[i];
+        feeds[`past_v_${i}`] = curPastV[i];
+        feeds[`cross_k_${i}`] = encOutputs[`cross_k_${i}`];
+        feeds[`cross_v_${i}`] = encOutputs[`cross_v_${i}`];
+      }
+      let out;
+      try {
+        out = await decoderSession.run(feeds);
+      } finally {
+        disposeTensorSafeWorker(tokenIdTensor);
+        disposeTensorSafeWorker(stepPosTensor);
+      }
+      const nextPastK = [];
+      const nextPastV = [];
+      for (let i = 0; i < nLayers; i++) {
+        nextPastK.push(out[`present_k_${i}`]);
+        nextPastV.push(out[`present_v_${i}`]);
+      }
+      for (const t of curPastK) disposeTensorSafeWorker(t);
+      for (const t of curPastV) disposeTensorSafeWorker(t);
+      disposeTensorSafeWorker(out.logits);
+      curPastK = nextPastK;
+      curPastV = nextPastV;
     }
-    let out;
-    try {
-      out = await decoderSession.run(feeds);
-    } finally {
-      if (typeof tokenIdTensor.dispose === 'function') tokenIdTensor.dispose();
-      if (typeof stepPosTensor.dispose === 'function') stepPosTensor.dispose();
+    return { pastK: curPastK, pastV: curPastV, prefilledLen: L };
+  } catch (err) {
+    if (curPastK !== pastK) {
+      for (const t of curPastK) disposeTensorSafeWorker(t);
     }
-    const nextPastK = [];
-    const nextPastV = [];
-    for (let i = 0; i < nLayers; i++) {
-      nextPastK.push(out[`present_k_${i}`]);
-      nextPastV.push(out[`present_v_${i}`]);
+    if (curPastV !== pastV) {
+      for (const t of curPastV) disposeTensorSafeWorker(t);
     }
-    for (const t of curPastK) if (t && typeof t.dispose === 'function') t.dispose();
-    for (const t of curPastV) if (t && typeof t.dispose === 'function') t.dispose();
-    if (out.logits?.dispose) out.logits.dispose();
-    curPastK = nextPastK;
-    curPastV = nextPastV;
+    throw err;
   }
-  return { pastK: curPastK, pastV: curPastV, prefilledLen: L };
 }
 
 function splitSystemIntoHeaderAndMeasures(sysText, { bekernFull = false } = {}) {
@@ -2284,6 +2297,16 @@ function splitSystemIntoHeaderAndMeasures(sysText, { bekernFull = false } = {}) 
     if ((cls & CLS_HEADER) !== 0) {
       header.push(tok);
       i += 1;
+    } else if (bekernFull && tok === '<score_meta>') {
+      // Preserve full <score_meta> ... </score_meta> header block for measure probes.
+      header.push(tok);
+      i += 1;
+      while (i < toks.length) {
+        header.push(toks[i]);
+        const done = toks[i] === '</score_meta>';
+        i += 1;
+        if (done) break;
+      }
     } else if (bekernFull && tok === '<part_name>') {
       // Preserve full <part_name> ... </text_span> header block for measure probes.
       header.push(tok);
@@ -2398,14 +2421,37 @@ export function compileBekernWithFallback(
     if (typeof onWarn === 'function') {
       onWarn(`mscz-rs compile failed after sanitize (${firstErr?.message || firstErr}); retrying with measure-by-measure fallback`);
     }
-    const rawSystems = sanitized.split(/\s*<sys>\s*/).filter(Boolean);
+    const effBekernFull = Boolean(bekernFull || sanitized.trimStart().startsWith('<schema:full>'));
+    let scorePrefix = '';
+    let bodyToSplit = sanitized;
+    if (effBekernFull) {
+      const toks = sanitized.split(/\s+/).filter(Boolean);
+      let pIdx = 0;
+      if (pIdx < toks.length && toks[pIdx].startsWith('<schema:')) {
+        pIdx += 1;
+      }
+      if (pIdx < toks.length && toks[pIdx] === '<score_meta>') {
+        const endMeta = toks.indexOf('</score_meta>', pIdx + 1);
+        if (endMeta >= 0) {
+          pIdx = endMeta + 1;
+        }
+      }
+      if (pIdx > 0) {
+        scorePrefix = toks.slice(0, pIdx).join(' ');
+        bodyToSplit = toks.slice(pIdx).join(' ');
+      }
+    }
+    const rawSystems = bodyToSplit.split(/\s*<sys>\s*/).filter(Boolean);
     const keptSystems = [];
     let droppedMeasures = 0;
     for (const sysText of rawSystems) {
-      const { header, measures } = splitSystemIntoHeaderAndMeasures(sysText, { bekernFull });
+      const { header, measures } = splitSystemIntoHeaderAndMeasures(sysText, { bekernFull: effBekernFull });
       const keptMeasures = [];
       for (const mToks of measures) {
-        const probe = [...header, ...mToks].join(' ');
+        const probeBody = [...header, ...mToks].join(' ');
+        const probe = effBekernFull && !probeBody.startsWith('<schema:full>')
+          ? `<schema:full> ${probeBody}`
+          : probeBody;
         let ok = false;
         try {
           ok = Boolean(probeValid(probe));
@@ -2424,8 +2470,9 @@ export function compileBekernWithFallback(
         keptSystems.push(header.join(' '));
       }
     }
-    const recovered = keptSystems.join(' <sys> ');
-    if (!recovered) throw firstErr;
+    const bodyRecovered = keptSystems.join(' <sys> ');
+    if (!bodyRecovered) throw firstErr;
+    const recovered = scorePrefix ? `${scorePrefix} ${bodyRecovered}` : bodyRecovered;
     const { msczBytes, musicXml } = compileBoth(recovered, title);
     if (typeof onWarn === 'function') {
       onWarn(`mscz-rs measure-by-measure fallback succeeded (dropped ${droppedMeasures} malformed measure(s))`);
@@ -2512,6 +2559,7 @@ async function sliceKvTensor(ort, tensor, nHeads, keepLen, headDim) {
 }
 
 const state = {
+  initEpoch: 0,
   ort: null,
   wasmReady: false,
   modelsReady: false,
@@ -2534,6 +2582,7 @@ const state = {
   textDecoderFile: null,
   textDecoderPromise: null,
   cancelRequested: false,
+  cancelEpoch: 0,
 };
 
 /**
@@ -2564,21 +2613,28 @@ async function ensureTextDecoderSession() {
   const extraOpts = {};
   if (provider === 'webgpu') {
     const nLayers = state.vocab?.nDecLayers || 12;
-    const outLoc = { text_logits: 'cpu' };
+    const outLoc = { text_logits: 'cpu', next_text_emb: 'gpu-buffer' };
     for (let i = 0; i < nLayers; i++) {
       outLoc[`present_k_${i}`] = 'gpu-buffer';
       outLoc[`present_v_${i}`] = 'gpu-buffer';
     }
     extraOpts.preferredOutputLocation = outLoc;
   }
+  const epoch = state.initEpoch;
   state.textDecoderPromise = createOrtSessionTimed(state.ort, url, provider, extraOpts, 'text_decoder')
-    .then((sess) => {
+    .then(async (sess) => {
+      if (state.initEpoch !== epoch) {
+        try { if (sess?.release) await sess.release(); } catch (_) {}
+        return null;
+      }
       state.textDecoderSession = sess;
       return sess;
     })
     .catch((err) => {
       sendWorkerLog('warn', `text_decoder lazy load failed (${url}): ${err?.message || err}`);
-      state.textDecoderPromise = null;
+      if (state.initEpoch === epoch) {
+        state.textDecoderPromise = null;
+      }
       return null;
     });
   return state.textDecoderPromise;
@@ -2603,6 +2659,7 @@ function disposeTensorSafeWorker(t) {
 export async function hydrateLayer3TextSpans({
   tokens,
   tokenIds = [],
+  entropies = null,
   bosId = 1,
   ort,
   decoderSession = null,
@@ -2612,9 +2669,12 @@ export async function hydrateLayer3TextSpans({
   nKvHeads,
   headDim,
   kvMode = 'dynamic_slice',
+  staticDecT = null,
+  shouldCancel = null,
 }) {
+  const trackEnts = Array.isArray(entropies);
   if (!Array.isArray(tokens) || tokens.length === 0 || typeof getTextDecoderSession !== 'function') {
-    return { tokens, hydratedSpans: 0 };
+    return trackEnts ? { tokens, hydratedSpans: 0, entropies } : { tokens, hydratedSpans: 0 };
   }
 
   // Locate empty Layer-3 open spans (`<open_tok> </text_span>` or trailing `<open_tok>`).
@@ -2627,12 +2687,12 @@ export async function hydrateLayer3TextSpans({
     }
   }
   if (openIndices.length === 0) {
-    return { tokens, hydratedSpans: 0 };
+    return trackEnts ? { tokens, hydratedSpans: 0, entropies } : { tokens, hydratedSpans: 0 };
   }
 
   const textDecoderSession = await getTextDecoderSession();
   if (!textDecoderSession) {
-    return { tokens, hydratedSpans: 0 };
+    return trackEnts ? { tokens, hydratedSpans: 0, entropies } : { tokens, hydratedSpans: 0 };
   }
 
   const crossK = new Array(nLayers);
@@ -2652,6 +2712,7 @@ export async function hydrateLayer3TextSpans({
   const canPrefillMusicKv =
     Boolean(decoderSession) &&
     kvMode !== 'static_ring_buffer' &&
+    !staticDecT &&
     Array.isArray(tokenIds) &&
     tokenIds.length >= tokens.length;
   const fullPrefixIds = canPrefillMusicKv ? [bosId, ...tokenIds] : null;
@@ -2661,6 +2722,7 @@ export async function hydrateLayer3TextSpans({
 
   try {
     for (const openIdx of openIndices) {
+      if (typeof shouldCancel === 'function' && shouldCancel()) break;
       if (fullPrefixIds) {
         const targetLen = openIdx + 2; // bosId + tokens[0..openIdx]
         if (targetLen > prefixCursor) {
@@ -2715,7 +2777,9 @@ export async function hydrateLayer3TextSpans({
         crossK,
         crossV,
         stepPos: prefillPos,
+        shouldCancel,
       });
+      if (spanRes?.cancelled) break;
       if (spanRes && spanRes.text) {
         decodedByIdx.set(openIdx, spanRes.text);
       }
@@ -2728,21 +2792,29 @@ export async function hydrateLayer3TextSpans({
   }
 
   if (decodedByIdx.size === 0) {
-    return { tokens, hydratedSpans: 0 };
+    return trackEnts ? { tokens, hydratedSpans: 0, entropies } : { tokens, hydratedSpans: 0 };
   }
 
   const outTokens = [];
+  const outEntropies = trackEnts ? [] : null;
   for (let i = 0; i < tokens.length; i++) {
     outTokens.push(tokens[i]);
+    if (outEntropies) outEntropies.push(i < entropies.length ? entropies[i] : 0);
     if (decodedByIdx.has(i)) {
       const payload = decodedByIdx.get(i).split(/\s+/).filter(Boolean);
-      for (const w of payload) outTokens.push(w);
+      for (const w of payload) {
+        outTokens.push(w);
+        if (outEntropies) outEntropies.push(0);
+      }
       if (tokens[i + 1] !== TEXT_SPAN_CLOSE_TOKEN) {
         outTokens.push(TEXT_SPAN_CLOSE_TOKEN);
+        if (outEntropies) outEntropies.push(0);
       }
     }
   }
-  return { tokens: outTokens, hydratedSpans: decodedByIdx.size };
+  return trackEnts
+    ? { tokens: outTokens, hydratedSpans: decodedByIdx.size, entropies: outEntropies }
+    : { tokens: outTokens, hydratedSpans: decodedByIdx.size };
 }
 
 function normalizeVocab(raw) {
@@ -2883,34 +2955,48 @@ export function buildOrtExecutionProvider(provider) {
   return provider;
 }
 
-function resolveModelStoreMeta(providerLabel) {
+function resolveModelStoreMeta(providerLabel, selectedTarget = null) {
   const modelKey = String(state.modelRoot || 'models').replace(/^\.\//, '');
   const m = state.v2Manifest;
-  const t = m?.targets?.[providerLabel] || m?.targets?.webgpu || m?.targets?.cpu || null;
-  const versionTag = String(
+  const mappedProvider =
+    providerLabel === 'wasm' ? 'cpu' : providerLabel === 'webnn' ? 'npu' : providerLabel;
+  const active = selectedTarget || state.v2Target || null;
+  const activeTargetKey = active?.target || mappedProvider || 'default';
+  const activeEntry =
+    active?.entry ||
+    m?.targets?.[activeTargetKey] ||
+    m?.targets?.[mappedProvider] ||
+    m?.targets?.webgpu ||
+    m?.targets?.cpu ||
+    null;
+  const quantTag = active?.quantFormat || activeEntry?.quant_format || '';
+  const baseVer = String(
     m?.version ||
     m?.checkpoint_sha ||
-    t?.total_bytes ||
+    activeEntry?.total_bytes ||
     m?.schema_version ||
     'v1',
   );
+  const versionTag = [baseVer, activeTargetKey, quantTag].filter(Boolean).join('_');
   return { modelKey, versionTag };
 }
 
 async function createOrtSession(ort, url, provider, extraOpts = {}) {
+  const { _targetMeta = null, ...ortExtraOpts } = extraOpts || {};
   const sessionOpts = {
     executionProviders: [buildOrtExecutionProvider(provider)],
     graphOptimizationLevel: 'all',
     logSeverityLevel: 3,
-    ...extraOpts,
+    ...ortExtraOpts,
   };
   let modelInput = url;
   let cacheSource = 'direct';
+  let cacheMeta = null;
   if (typeof url === 'string' && typeof fetch === 'function') {
     try {
       const providerLabel = typeof provider === 'string' ? provider : (provider?.name || 'unknown');
-      const { modelKey, versionTag } = resolveModelStoreMeta(providerLabel);
-      const art = await fetchModelArtifact(url, { modelKey, versionTag });
+      cacheMeta = resolveModelStoreMeta(providerLabel, _targetMeta);
+      const art = await fetchModelArtifact(url, cacheMeta);
       if (art?.bytes && art.bytes.byteLength > 0) {
         modelInput = art.bytes;
         cacheSource = art.source;
@@ -2921,8 +3007,19 @@ async function createOrtSession(ort, url, provider, extraOpts = {}) {
       cacheSource = 'direct';
     }
   }
-  const session = await ort.InferenceSession.create(modelInput, sessionOpts);
-  return { session, cacheSource };
+  try {
+    const session = await ort.InferenceSession.create(modelInput, sessionOpts);
+    return { session, cacheSource };
+  } catch (err) {
+    if (cacheMeta && cacheSource !== 'direct' && cacheSource !== 'network') {
+      try {
+        await deleteModelArtifact(url, cacheMeta);
+      } catch (_) {}
+      const session = await ort.InferenceSession.create(url, sessionOpts);
+      return { session, cacheSource: 'direct' };
+    }
+    throw err;
+  }
 }
 
 // Timed wrapper: POSTs `stage=session-create ok=<bool> tag=<encoder|decoder>
@@ -2981,11 +3078,16 @@ function postTargetSelection(selected, caps) {
   });
 }
 
-async function warmupWebGpuSessions(ort, encSession, decSession, vocab) {
+async function warmupWebGpuSessions(ort, encSession, decSession, vocab, target = null) {
   const nLayers = vocab.nDecLayers || 6;
   const nKvHeads = vocab.nKvHeads ?? vocab.nHeads ?? 6;
   const headDim = vocab.headDim || 64;
   const bosId = vocab.bosId;
+  const imgH = Array.isArray(target?.staticHw) && target.staticHw.length === 2 ? Number(target.staticHw[0]) : 64;
+  const imgW = Array.isArray(target?.staticHw) && target.staticHw.length === 2 ? Number(target.staticHw[1]) : 64;
+  const mtpK = Number(target?.mtpK ?? 1);
+  const staticDecT = target?.staticDecT ?? null;
+  const shouldWarmMtp4 = mtpK >= 2 && staticDecT !== 1;
 
   let imgT = null;
   let encOut = null;
@@ -2999,8 +3101,8 @@ async function warmupWebGpuSessions(ort, encSession, decSession, vocab) {
   const emptyV = [];
 
   try {
-    // 1. Minimal encoder run (64x64 — safe for both v1 4x8 and v2 8x16 strides)
-    imgT = new ort.Tensor('float32', new Float32Array(1 * 3 * 64 * 64), [1, 3, 64, 64]);
+    // 1. Minimal encoder run (respect staticHw when present, else 64x64)
+    imgT = new ort.Tensor('float32', new Float32Array(1 * 3 * imgH * imgW), [1, 3, imgH, imgW]);
     encOut = await encSession.run({ image: imgT });
 
     // 2. Minimal T=1 decoder run
@@ -3019,64 +3121,55 @@ async function warmupWebGpuSessions(ort, encSession, decSession, vocab) {
     }
     decOut1 = await decSession.run(feed1);
 
-    // 3. Minimal T=4 MTP-4 decoder run (verifies dynamic seq_len & causal mask on WebGPU)
-    tokT4 = new ort.Tensor(
-      'int64',
-      BigInt64Array.from([BigInt(bosId), BigInt(bosId), BigInt(bosId), BigInt(bosId)]),
-      [1, 4],
-    );
-    posT4 = new ort.Tensor('int64', BigInt64Array.from([1n]), [1]);
-    const feed4 = { token_ids: tokT4, step_pos: posT4 };
-    for (let i = 0; i < nLayers; i++) {
-      feed4[`past_k_${i}`] = decOut1[`present_k_${i}`];
-      feed4[`past_v_${i}`] = decOut1[`present_v_${i}`];
-      feed4[`cross_k_${i}`] = encOut[`cross_k_${i}`];
-      feed4[`cross_v_${i}`] = encOut[`cross_v_${i}`];
+    // 3. Minimal T=4 MTP-4 decoder run (only when mtpK >= 2 and staticDecT !== 1)
+    if (shouldWarmMtp4) {
+      const warmT = Math.max(2, mtpK);
+      const warmIds = new BigInt64Array(warmT);
+      warmIds.fill(BigInt(bosId));
+      tokT4 = new ort.Tensor('int64', warmIds, [1, warmT]);
+      posT4 = new ort.Tensor('int64', BigInt64Array.from([1n]), [1]);
+      const feed4 = { token_ids: tokT4, step_pos: posT4 };
+      for (let i = 0; i < nLayers; i++) {
+        feed4[`past_k_${i}`] = decOut1[`present_k_${i}`];
+        feed4[`past_v_${i}`] = decOut1[`present_v_${i}`];
+        feed4[`cross_k_${i}`] = encOut[`cross_k_${i}`];
+        feed4[`cross_v_${i}`] = encOut[`cross_v_${i}`];
+      }
+      decOut4 = await decSession.run(feed4);
     }
-    decOut4 = await decSession.run(feed4);
   } finally {
-    if (imgT?.dispose) imgT.dispose();
-    if (tokT1?.dispose) tokT1.dispose();
-    if (posT1?.dispose) posT1.dispose();
-    if (tokT4?.dispose) tokT4.dispose();
-    if (posT4?.dispose) posT4.dispose();
-    for (const t of emptyK) if (t?.dispose) t.dispose();
-    for (const t of emptyV) if (t?.dispose) t.dispose();
+    const toDispose = new Set();
+    for (const t of [imgT, tokT1, posT1, tokT4, posT4, ...emptyK, ...emptyV]) {
+      if (t) toDispose.add(t);
+    }
     for (const bag of [encOut, decOut1, decOut4]) {
       if (bag) {
-        for (const t of Object.values(bag)) if (t?.dispose) t.dispose();
+        for (const t of Object.values(bag)) {
+          if (t) toDispose.add(t);
+        }
       }
     }
+    for (const t of toDispose) disposeTensorSafeWorker(t);
   }
 }
 
-function trimToCleanBoundary(tokens) {
+export function trimToCleanBoundary(tokens) {
   for (let i = tokens.length - 1; i >= 0; i--) {
     const t = tokens[i];
-    if (t === 'bar' || t.startsWith('bar-') || t === '<sys>') {
+    if (t === '<sys>') {
+      return tokens.slice(0, i);
+    }
+    if (isBarlineToken(t)) {
       return tokens.slice(0, i + 1);
     }
   }
   return tokens;
 }
 
-function argmaxLastSlice(logitsData, vocabSize) {
-  const offset = Math.max(0, logitsData.length - vocabSize);
-  let bestIdx = 0;
-  let bestVal = -Infinity;
-  for (let i = 0; i < vocabSize; i++) {
-    const v = logitsData[offset + i];
-    if (v > bestVal) {
-      bestVal = v;
-      bestIdx = i;
-    }
-  }
-  return bestIdx;
-}
-
 async function handleInit(msg = {}) {
   // Release any prior ORT sessions on re-init / model switch so old 390 MB
   // weights + GPU buffers are never leaked across session reloads.
+  state.initEpoch += 1;
   try { if (state.encoderSession?.release) await state.encoderSession.release(); } catch (_) {}
   try { if (state.decoderSession?.release) await state.decoderSession.release(); } catch (_) {}
   try { if (state.textDecoderSession?.release) await state.textDecoderSession.release(); } catch (_) {}
@@ -3085,6 +3178,9 @@ async function handleInit(msg = {}) {
   state.textDecoderSession = null;
   state.textDecoderFile = null;
   state.textDecoderPromise = null;
+  state.isV2 = false;
+  state.v2Manifest = null;
+  state.v2Target = null;
   state.modelsReady = false;
 
   // Model root is selectable per init (default preserves the shipped student):
@@ -3123,10 +3219,12 @@ async function handleInit(msg = {}) {
     ort.env.wasm.numThreads = threads;
     state.numThreads = threads;
 
-    const gpu = msg?.forceBackend === 'wasm'
+    const forceBackendNorm = String(msg?.forceBackend || '').trim().toLowerCase();
+    const skipGpuNpuProbe = ['wasm', 'cpu', 'cpu_fp16', 'wasm_fp16'].includes(forceBackendNorm);
+    const gpu = skipGpuNpuProbe
       ? { hasWebGpu: false, shaderF16: false, adapter: null, limits: null }
       : await detectWebGpu();
-    const hasWebNn = msg?.forceBackend === 'wasm' ? false : await detectWebNnNpu();
+    const hasWebNn = skipGpuNpuProbe ? false : await detectWebNnNpu();
     state.capabilities = {
       webgpu: gpu.hasWebGpu,
       shaderF16: gpu.shaderF16,
@@ -3154,7 +3252,7 @@ async function handleInit(msg = {}) {
   // 3. Load UniOMR v2 (manifest.json) if present, else legacy v1 vocab.json
   try {
     const v2Manifest = await fetchJsonOptional(`${state.modelRoot}/manifest.json`);
-    const isV2 = Boolean(v2Manifest && v2Manifest.schema_version === 2 && v2Manifest.arch === 'uni_omr_v2');
+    const isV2 = Boolean(v2Manifest && Number(v2Manifest.schema_version) >= 2 && v2Manifest.arch === 'uni_omr_v2');
 
     if (isV2) {
       const vocabFile = v2Manifest.vocab_file || 'vocab.json';
@@ -3192,8 +3290,8 @@ async function handleInit(msg = {}) {
         let npuEnc = null;
         let npuDec = null;
         try {
-          npuEnc = await createOrtSessionTimed(ort, `${state.modelRoot}/${selected.encoderFile}`, 'webnn', {}, 'encoder');
-          npuDec = await createOrtSessionTimed(ort, `${state.modelRoot}/${selected.decoderFile}`, 'webnn', {}, 'decoder');
+          npuEnc = await createOrtSessionTimed(ort, `${state.modelRoot}/${selected.encoderFile}`, 'webnn', { _targetMeta: selected }, 'encoder');
+          npuDec = await createOrtSessionTimed(ort, `${state.modelRoot}/${selected.decoderFile}`, 'webnn', { _targetMeta: selected }, 'decoder');
           state.encoderSession = npuEnc;
           state.decoderSession = npuDec;
           state.v2Target = selected;
@@ -3231,6 +3329,13 @@ async function handleInit(msg = {}) {
           actBpe: selected.useFp16 ? 2 : 4,
         });
         if (preSafeDim.shouldFallbackToWasm) {
+          if (strictWebGpuFp16) {
+            self.postMessage({
+              type: 'models-error',
+              message: `FP16 Full (WebGPU) requires more GPU buffer headroom than this adapter provides (maxStorageBufferBindingSize=${state.capabilities.limits?.maxStorageBufferBindingSize || 0}, rawSafeDim=${preSafeDim.maxDim}). Switch Precision to "FP16 Full (CPU / WASM)" or "Auto".`,
+            });
+            return;
+          }
           sendWorkerLog(
             'warn',
             `WebGPU maxStorageBufferBindingSize=${state.capabilities.limits?.maxStorageBufferBindingSize || 0} too small (rawSafeDim=${preSafeDim.maxDim}, safeMaxNMem=${preSafeDim.safeMaxNMem}, stage1Limited=${preSafeDim.stage1Limited}); falling back to WASM SIMD.`,
@@ -3264,13 +3369,15 @@ async function handleInit(msg = {}) {
           }
           wgEnc = await createOrtSessionTimed(ort, `${state.modelRoot}/${selected.encoderFile}`, 'webgpu', {
             preferredOutputLocation: 'gpu-buffer',
+            _targetMeta: selected,
           }, 'encoder');
           wgDec = await createOrtSessionTimed(ort, `${state.modelRoot}/${selected.decoderFile}`, 'webgpu', {
             preferredOutputLocation: decOutLoc,
+            _targetMeta: selected,
           }, 'decoder');
           const tWu0 = performance.now();
           try {
-            await warmupWebGpuSessions(ort, wgEnc, wgDec, state.vocab);
+            await warmupWebGpuSessions(ort, wgEnc, wgDec, state.vocab, selected);
             sendStageLog('warmup', { ok: true, provider: 'webgpu', ms: Math.round(performance.now() - tWu0) });
           } catch (wuErr) {
             sendStageLog('warmup', { ok: false, provider: 'webgpu', ms: Math.round(performance.now() - tWu0), error: wuErr?.message || String(wuErr) });
@@ -3294,15 +3401,25 @@ async function handleInit(msg = {}) {
             });
             return;
           }
-          selected = selectV2Target(v2Manifest, { ...state.capabilities, webgpu: false }, 'cpu');
+          selected = selectV2Target(v2Manifest, { ...state.capabilities, webgpu: false, webnn: false }, 'cpu');
           postTargetSelection(selected, state.capabilities);
         }
       }
 
       if (!loaded) {
         const provider = selected.executionProvider || 'wasm';
-        state.encoderSession = await createOrtSessionTimed(ort, `${state.modelRoot}/${selected.encoderFile}`, provider, {}, 'encoder');
-        state.decoderSession = await createOrtSessionTimed(ort, `${state.modelRoot}/${selected.decoderFile}`, provider, {}, 'decoder');
+        let encSess = null;
+        let decSess = null;
+        try {
+          encSess = await createOrtSessionTimed(ort, `${state.modelRoot}/${selected.encoderFile}`, provider, { _targetMeta: selected }, 'encoder');
+          decSess = await createOrtSessionTimed(ort, `${state.modelRoot}/${selected.decoderFile}`, provider, { _targetMeta: selected }, 'decoder');
+        } catch (loadErr) {
+          try { if (encSess?.release) await encSess.release(); } catch (_) {}
+          try { if (decSess?.release) await decSess.release(); } catch (_) {}
+          throw loadErr;
+        }
+        state.encoderSession = encSess;
+        state.decoderSession = decSess;
         state.v2Target = selected;
         state.backend = provider;
         state.mtpK = Number(selected.mtpK || 1);
@@ -3392,7 +3509,7 @@ async function handleInit(msg = {}) {
         }, 'decoder');
         const tWu0 = performance.now();
         try {
-          await warmupWebGpuSessions(ort, wgEnc, wgDec, state.vocab);
+          await warmupWebGpuSessions(ort, wgEnc, wgDec, state.vocab, { mtpK: webgpuMtpK >= 4 ? webgpuMtpK : 1 });
           sendStageLog('warmup', { ok: true, provider: 'webgpu', ms: Math.round(performance.now() - tWu0) });
         } catch (wuErr) {
           sendStageLog('warmup', { ok: false, provider: 'webgpu', ms: Math.round(performance.now() - tWu0), error: wuErr?.message || String(wuErr) });
@@ -3418,8 +3535,18 @@ async function handleInit(msg = {}) {
       const decoderUrl = state.modelIo.decoder_file
         ? `${state.modelRoot}/${state.modelIo.decoder_file}`
         : `${state.modelRoot}/uni_omr_decoder_step.onnx`;
-      state.encoderSession = await createOrtSessionTimed(ort, encoderUrl, 'wasm', {}, 'encoder');
-      state.decoderSession = await createOrtSessionTimed(ort, decoderUrl, 'wasm', {}, 'decoder');
+      let encSess = null;
+      let decSess = null;
+      try {
+        encSess = await createOrtSessionTimed(ort, encoderUrl, 'wasm', {}, 'encoder');
+        decSess = await createOrtSessionTimed(ort, decoderUrl, 'wasm', {}, 'decoder');
+      } catch (loadErr) {
+        try { if (encSess?.release) await encSess.release(); } catch (_) {}
+        try { if (decSess?.release) await decSess.release(); } catch (_) {}
+        throw loadErr;
+      }
+      state.encoderSession = encSess;
+      state.decoderSession = decSess;
       state.backend = 'wasm';
       state.useMtp = false;
       state.mtpK = 1;
@@ -3459,7 +3586,7 @@ export function formatOrtError(err, ctx = {}) {
   return `${raw}${meta}`;
 }
 
-async function handleRecognizePage(msg) {
+async function handleRecognizePage(msg, queuedCancelEpoch = state.cancelEpoch) {
   const {
     requestId,
     nchwBuffer,
@@ -3474,8 +3601,13 @@ async function handleRecognizePage(msg) {
     self.postMessage({ type: 'error', requestId, message: 'UniOMR models are not loaded yet.' });
     return;
   }
+  if (state.cancelEpoch !== queuedCancelEpoch) {
+    self.postMessage({ type: 'cancelled', requestId });
+    return;
+  }
 
   state.cancelRequested = false;
+  const isCancelled = () => state.cancelRequested || state.cancelEpoch !== queuedCancelEpoch;
   const ort = state.ort;
   const maxTokens = state.modelIo.max_tokens || DEFAULT_MAX_TOKENS;
   const nLayers = state.vocab.nDecLayers || state.modelIo.n_dec_layers || 6;
@@ -3517,7 +3649,7 @@ async function handleRecognizePage(msg) {
     const tEnc0 = performance.now();
     encOutputs = await state.encoderSession.run({ image: imgTensor });
     const encMs = Math.round(performance.now() - tEnc0);
-    if (typeof imgTensor.dispose === 'function') imgTensor.dispose();
+    disposeTensorSafeWorker(imgTensor);
     imgTensor = null;
     const ck0 = encOutputs.cross_k_0;
     if (ck0 && Array.isArray(ck0.dims) && ck0.dims.length >= 3) {
@@ -3539,7 +3671,7 @@ async function handleRecognizePage(msg) {
 
     const encodeMs = performance.now() - t0;
 
-    if (state.cancelRequested) {
+    if (isCancelled()) {
       self.postMessage({ type: 'cancelled', requestId });
       return;
     }
@@ -3581,16 +3713,17 @@ async function handleRecognizePage(msg) {
 
     const emitToken = (tokId) => {
       if (tokId !== padId && tokId !== bosId && tokId !== eosId) {
-        generatedIds.push(tokId);
         const tok = idToToken[tokId] ?? '';
-        if (tok) generatedTokens.push(tok);
+        if (!tok) return;
+        generatedIds.push(tokId);
+        generatedTokens.push(tok);
         if (tokId === sysId || tok === '<sys>') {
           systemCount++;
         }
       }
     };
 
-    const postDecodeProgress = (stepCount) => {
+    const postDecodeProgress = (stepCount, liveTokens = null, liveSystems = null) => {
       const now = performance.now();
       const decS = Math.max(0.001, (now - decodeStart) / 1000);
       const tokPerSec = Math.max(1, stepCount) / decS;
@@ -3599,8 +3732,8 @@ async function handleRecognizePage(msg) {
         type: 'progress',
         requestId,
         stage: 'decoding',
-        tokens: generatedTokens.length,
-        systems: systemCount,
+        tokens: liveTokens != null ? liveTokens : generatedTokens.length,
+        systems: liveSystems != null ? liveSystems : systemCount,
         tokPerSec,
         elapsedMs: now - t0,
         pct,
@@ -3627,7 +3760,7 @@ async function handleRecognizePage(msg) {
         }
         if (info.tokens - lastProgressAt >= 4 || info.hitEos || info.sysBoundaryCompleted != null) {
           lastProgressAt = info.tokens;
-          postDecodeProgress(info.tokens);
+          postDecodeProgress(info.tokens, info.tokens, info.systems ?? 1);
         }
       };
 
@@ -3658,14 +3791,13 @@ async function handleRecognizePage(msg) {
           sysId,
           expectedSysCount,
           maxInSysMeasureRepeat: 3,
-          modeGateConfThresh: 0.75,
           maxTokens,
           fsa,
           ort,
           vocabSize,
           idToToken,
           onProgress: v2Progress,
-          shouldCancel: () => state.cancelRequested,
+          shouldCancel: isCancelled,
         })
         : await runV2DynamicDecodeLoop({
           decoderSession: state.decoderSession,
@@ -3675,7 +3807,6 @@ async function handleRecognizePage(msg) {
           sysId,
           expectedSysCount,
           maxInSysMeasureRepeat: 3,
-          modeGateConfThresh: 0.75,
           maxTokens,
           mtpK: state.mtpK,
           fsa,
@@ -3686,7 +3817,7 @@ async function handleRecognizePage(msg) {
           vocabSize,
           idToToken,
           onProgress: v2Progress,
-          shouldCancel: () => state.cancelRequested,
+          shouldCancel: isCancelled,
         });
 
       if (v2Res.cancelled) {
@@ -3721,22 +3852,37 @@ async function handleRecognizePage(msg) {
       // WebUI-P1: Lazily invoke Layer-3 text_decoder on open text spans ONLY when
       // manifest.json specifies a text_decoder ONNX file (100% zero-overhead no-op when absent).
       if (state.textDecoderFile && generatedTokens.length > 0) {
-        const hydrated = await hydrateLayer3TextSpans({
-          tokens: generatedTokens,
-          tokenIds: generatedIds.slice(0, generatedTokens.length),
-          bosId,
-          ort,
-          decoderSession: state.decoderSession,
-          getTextDecoderSession: ensureTextDecoderSession,
-          encOutputs,
-          nLayers,
-          nKvHeads,
-          headDim,
-          kvMode: state.v2Target?.kvMode || 'dynamic_slice',
-        });
-        if (hydrated.hydratedSpans > 0) {
-          generatedTokens.length = 0;
-          for (const t of hydrated.tokens) generatedTokens.push(t);
+        try {
+          const hydrated = await hydrateLayer3TextSpans({
+            tokens: generatedTokens,
+            tokenIds: generatedIds.slice(0, generatedTokens.length),
+            entropies: generatedEntropies,
+            bosId,
+            ort,
+            decoderSession: state.decoderSession,
+            getTextDecoderSession: ensureTextDecoderSession,
+            encOutputs,
+            nLayers,
+            nKvHeads,
+            headDim,
+            kvMode: state.v2Target?.kvMode || 'dynamic_slice',
+            staticDecT: state.v2Target?.staticDecT ?? null,
+            shouldCancel: isCancelled,
+          });
+          if (isCancelled()) {
+            self.postMessage({ type: 'cancelled', requestId });
+            return;
+          }
+          if (hydrated.hydratedSpans > 0) {
+            generatedTokens.length = 0;
+            for (const t of hydrated.tokens) generatedTokens.push(t);
+            if (Array.isArray(hydrated.entropies)) {
+              generatedEntropies.length = 0;
+              for (const h of hydrated.entropies) generatedEntropies.push(h);
+            }
+          }
+        } catch (textErr) {
+          sendWorkerLog('warn', `Layer-3 text span hydration failed (continuing with music stream): ${textErr?.message || textErr}`);
         }
       }
     } else {
@@ -3764,7 +3910,7 @@ async function handleRecognizePage(msg) {
 
       while (totalGenerated < maxTokens) {
         currentStep = totalGenerated;
-        if (state.cancelRequested) {
+        if (isCancelled()) {
           self.postMessage({ type: 'cancelled', requestId });
           return;
         }
@@ -3799,8 +3945,8 @@ async function handleRecognizePage(msg) {
         try {
           out = await state.decoderSession.run(feeds);
         } finally {
-          if (typeof tokenIdsTensor.dispose === 'function') tokenIdsTensor.dispose();
-          if (typeof stepPosTensor.dispose === 'function') stepPosTensor.dispose();
+          disposeTensorSafeWorker(tokenIdsTensor);
+          disposeTensorSafeWorker(stepPosTensor);
         }
 
         const logitsTensor = out.logits;
@@ -3809,65 +3955,90 @@ async function handleRecognizePage(msg) {
         let keepLen;
         let done = false;
         let nextDrafts = null;
+        const nextPastK = [];
+        const nextPastV = [];
+        let kvSwapped = false;
 
-        if (canSpeculate) {
-          const ver = verifyMtpBatch(
-            fsa,
-            logitsTensor.data,
-            vocabSize,
-            pendingDrafts,
-            eosId,
-            maxTokens - totalGenerated,
-          );
-          for (const tokId of ver.acceptedIds) {
-            totalGenerated++;
-            if (tokId === eosId) {
-              done = true;
-              break;
-            }
-            emitToken(tokId);
-            curId = tokId;
-          }
-          keepLen = pastLen + ver.acceptedCount;
-          if (!done && ver.allMatched && mtpTensors[0] && mtpTensors[1] && mtpTensors[2]) {
-            nextDrafts = draftMtpTokens(
+        try {
+          if (canSpeculate) {
+            const ver = verifyMtpBatch(
               fsa,
-              [mtpTensors[0].data, mtpTensors[1].data, mtpTensors[2].data],
+              logitsTensor.data,
               vocabSize,
+              pendingDrafts,
+              eosId,
+              maxTokens - totalGenerated,
             );
-          }
-        } else {
-          const nextId = fsa.selectNextToken(logitsTensor.data, vocabSize, 0);
-          fsa.step(nextId);
-          totalGenerated++;
-          keepLen = pastLen + 1;
-          if (nextId === eosId) {
-            done = true;
-          } else {
-            emitToken(nextId);
-            curId = nextId;
-            if (mtpTensors[0] && mtpTensors[1] && mtpTensors[2]) {
+            for (let j = 0; j < ver.acceptedIds.length; j++) {
+              const tokId = ver.acceptedIds[j];
+              totalGenerated++;
+              if (tokId === eosId) {
+                done = true;
+                break;
+              }
+              const prevLen = generatedTokens.length;
+              emitToken(tokId);
+              if (generatedTokens.length > prevLen) {
+                generatedEntropies.push(computeTokenEntropy(logitsTensor.data, vocabSize, j * vocabSize));
+              }
+              curId = tokId;
+            }
+            keepLen = pastLen + ver.acceptedCount;
+            if (!done && ver.allMatched && mtpTensors[0] && mtpTensors[1] && mtpTensors[2]) {
               nextDrafts = draftMtpTokens(
                 fsa,
                 [mtpTensors[0].data, mtpTensors[1].data, mtpTensors[2].data],
                 vocabSize,
               );
             }
+          } else {
+            const nextId = fsa.selectNextToken(logitsTensor.data, vocabSize, 0);
+            const nextEntropy = computeTokenEntropy(logitsTensor.data, vocabSize, 0);
+            fsa.step(nextId);
+            totalGenerated++;
+            keepLen = pastLen + 1;
+            if (nextId === eosId) {
+              done = true;
+            } else {
+              const prevLen = generatedTokens.length;
+              emitToken(nextId);
+              if (generatedTokens.length > prevLen) {
+                generatedEntropies.push(nextEntropy);
+              }
+              curId = nextId;
+              if (mtpTensors[0] && mtpTensors[1] && mtpTensors[2]) {
+                nextDrafts = draftMtpTokens(
+                  fsa,
+                  [mtpTensors[0].data, mtpTensors[1].data, mtpTensors[2].data],
+                  vocabSize,
+                );
+              }
+            }
+          }
+
+          for (let i = 0; i < nLayers; i++) {
+            nextPastK.push(await sliceKvTensor(ort, out[`present_k_${i}`], nKvHeads, keepLen, headDim));
+            nextPastV.push(await sliceKvTensor(ort, out[`present_v_${i}`], nKvHeads, keepLen, headDim));
+          }
+          for (const t of pastK) disposeTensorSafeWorker(t);
+          for (const t of pastV) disposeTensorSafeWorker(t);
+          pastK = nextPastK;
+          pastV = nextPastV;
+          kvSwapped = true;
+        } finally {
+          disposeTensorSafeWorker(logitsTensor);
+          for (const mt of mtpTensors) disposeTensorSafeWorker(mt);
+          if (!kvSwapped) {
+            const toDispose = new Set();
+            for (const t of nextPastK) if (t) toDispose.add(t);
+            for (const t of nextPastV) if (t) toDispose.add(t);
+            for (let i = 0; i < nLayers; i++) {
+              if (out[`present_k_${i}`]) toDispose.add(out[`present_k_${i}`]);
+              if (out[`present_v_${i}`]) toDispose.add(out[`present_v_${i}`]);
+            }
+            for (const t of toDispose) disposeTensorSafeWorker(t);
           }
         }
-
-        const nextPastK = [];
-        const nextPastV = [];
-        for (let i = 0; i < nLayers; i++) {
-          nextPastK.push(await sliceKvTensor(ort, out[`present_k_${i}`], nKvHeads, keepLen, headDim));
-          nextPastV.push(await sliceKvTensor(ort, out[`present_v_${i}`], nKvHeads, keepLen, headDim));
-        }
-        for (const t of pastK) if (t && typeof t.dispose === 'function') t.dispose();
-        for (const t of pastV) if (t && typeof t.dispose === 'function') t.dispose();
-        if (logitsTensor?.dispose) logitsTensor.dispose();
-        for (const mt of mtpTensors) if (mt?.dispose) mt.dispose();
-        pastK = nextPastK;
-        pastV = nextPastV;
         pendingDrafts = nextDrafts;
 
         if (done) break;
@@ -3876,6 +4047,7 @@ async function handleRecognizePage(msg) {
         if (loopCheck.detected) {
           stoppedByLoop = true;
           generatedTokens.length = Math.max(0, loopCheck.cutAt);
+          generatedEntropies.length = Math.min(generatedEntropies.length, generatedTokens.length);
           break;
         }
 
@@ -3888,7 +4060,7 @@ async function handleRecognizePage(msg) {
       // Standard single-step autoregressive decoding (WASM SIMD 8T fallback)
       for (let step = 0; step < maxTokens; step++) {
         currentStep = step;
-        if (state.cancelRequested) {
+        if (isCancelled()) {
           self.postMessage({ type: 'cancelled', requestId });
           return;
         }
@@ -3910,36 +4082,55 @@ async function handleRecognizePage(msg) {
         try {
           out = await state.decoderSession.run(feeds);
         } finally {
-          if (typeof tokenIdTensor.dispose === 'function') tokenIdTensor.dispose();
-          if (typeof stepPosTensor.dispose === 'function') stepPosTensor.dispose();
+          disposeTensorSafeWorker(tokenIdTensor);
+          disposeTensorSafeWorker(stepPosTensor);
         }
-        const logitsTensor = out.logits;
-        const nextId = fsa.selectNextToken(logitsTensor.data, vocabSize);
-        fsa.step(nextId);
-
+        let nextId;
+        let nextEntropy;
+        let kvSwapped = false;
         const nextPastK = [];
         const nextPastV = [];
-        for (let i = 0; i < nLayers; i++) {
-          nextPastK.push(out[`present_k_${i}`]);
-          nextPastV.push(out[`present_v_${i}`]);
+        try {
+          const logitsTensor = out.logits;
+          nextId = fsa.selectNextToken(logitsTensor.data, vocabSize);
+          nextEntropy = computeTokenEntropy(logitsTensor.data, vocabSize, 0);
+          fsa.step(nextId);
+
+          for (let i = 0; i < nLayers; i++) {
+            nextPastK.push(out[`present_k_${i}`]);
+            nextPastV.push(out[`present_v_${i}`]);
+          }
+          for (const t of pastK) disposeTensorSafeWorker(t);
+          for (const t of pastV) disposeTensorSafeWorker(t);
+          pastK = nextPastK;
+          pastV = nextPastV;
+          kvSwapped = true;
+        } finally {
+          disposeTensorSafeWorker(out.logits);
+          if (!kvSwapped) {
+            for (let i = 0; i < nLayers; i++) {
+              disposeTensorSafeWorker(out[`present_k_${i}`]);
+              disposeTensorSafeWorker(out[`present_v_${i}`]);
+            }
+          }
         }
-        for (const t of pastK) if (t && typeof t.dispose === 'function') t.dispose();
-        for (const t of pastV) if (t && typeof t.dispose === 'function') t.dispose();
-        if (typeof logitsTensor.dispose === 'function') logitsTensor.dispose();
-        pastK = nextPastK;
-        pastV = nextPastV;
 
         if (nextId === eosId) {
           break;
         }
 
         curId = nextId;
+        const prevLen = generatedTokens.length;
         emitToken(nextId);
+        if (generatedTokens.length > prevLen) {
+          generatedEntropies.push(nextEntropy);
+        }
 
         const loopCheck = detectRepetitionLoop(generatedIds, idToToken);
         if (loopCheck.detected) {
           stoppedByLoop = true;
           generatedTokens.length = Math.max(0, loopCheck.cutAt);
+          generatedEntropies.length = Math.min(generatedEntropies.length, generatedTokens.length);
           break;
         }
 
@@ -3951,13 +4142,14 @@ async function handleRecognizePage(msg) {
     }
 
     const rawFinalTokens = stoppedByLoop ? trimToCleanBoundary(generatedTokens) : generatedTokens;
-    const dedupRes = truncateDuplicateTrailingSystems(rawFinalTokens);
-    const restFilterRes = filterAllRestSystems(dedupRes.tokens);
+    const rawFinalEntropies = generatedEntropies.slice(0, rawFinalTokens.length);
+    const dedupRes = truncateDuplicateTrailingSystems(rawFinalTokens, { entropies: rawFinalEntropies });
+    const restFilterRes = filterAllRestSystems(dedupRes.tokens, { entropies: dedupRes.entropies });
     const guardedFinalTokens = restFilterRes.tokens;
-    const alignedEntropies = generatedEntropies.slice(0, guardedFinalTokens.length);
-    const confidence = aggregateMeasureConfidence(guardedFinalTokens, alignedEntropies, {
-      pageIndex,
-    });
+    const alignedEntropies = Array.isArray(restFilterRes.entropies) ? restFilterRes.entropies : [];
+    const confidence = alignedEntropies.length === guardedFinalTokens.length && alignedEntropies.length > 0
+      ? aggregateMeasureConfidence(guardedFinalTokens, alignedEntropies, { pageIndex })
+      : null;
     const sanitizedRaw = sanitizeBekernForMscz(guardedFinalTokens.join(' '), { bekernFull: isBekernFull });
     const sanitizedBekern = prevTailState
       ? applyCrossPageHeaderCarryover(sanitizedRaw, prevTailState)
@@ -4029,15 +4221,15 @@ async function handleRecognizePage(msg) {
       message: formatted,
     });
   } finally {
-    if (imgTensor && typeof imgTensor.dispose === 'function') imgTensor.dispose();
+    disposeTensorSafeWorker(imgTensor);
     imgTensor = null;
-    for (const t of pastK) if (t && typeof t.dispose === 'function') t.dispose();
-    for (const t of pastV) if (t && typeof t.dispose === 'function') t.dispose();
+    for (const t of pastK) disposeTensorSafeWorker(t);
+    for (const t of pastV) disposeTensorSafeWorker(t);
     pastK = [];
     pastV = [];
     if (encOutputs) {
       for (const t of Object.values(encOutputs)) {
-        if (t && typeof t.dispose === 'function') t.dispose();
+        disposeTensorSafeWorker(t);
       }
       encOutputs = null;
     }
@@ -4057,7 +4249,10 @@ function handleCompile(msg) {
   try {
     const { msczBytes, musicXml, usedFallback, droppedMeasures } = compileBekernWithFallback(bekern, title, {
       onWarn: (warnMsg) => sendWorkerLog('warn', warnMsg),
-      bekernFull: Boolean(msg.bekernFull ?? state.vocab?.bekernFull),
+      bekernFull: Boolean(
+        msg.bekernFull ??
+        (state.vocab?.bekernFull || String(bekern || '').trimStart().startsWith('<schema:full>')),
+      ),
     });
     // Transfer the underlying ArrayBuffer zero-copy to the main thread
     const msczBuffer = msczBytes.buffer.slice(
@@ -4128,9 +4323,11 @@ if (typeof self !== 'undefined') {
     const msg = event.data;
     if (!msg || typeof msg.type !== 'string') return;
     if (msg.type === 'cancel') {
+      state.cancelEpoch += 1;
       state.cancelRequested = true;
       return;
     }
+    const queuedCancelEpoch = state.cancelEpoch;
     messageChain = messageChain
       .then(async () => {
         switch (msg.type) {
@@ -4138,7 +4335,7 @@ if (typeof self !== 'undefined') {
             await handleInit(msg);
             break;
           case 'recognize-page':
-            await handleRecognizePage(msg);
+            await handleRecognizePage(msg, queuedCancelEpoch);
             break;
           case 'compile':
             handleCompile(msg);

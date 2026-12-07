@@ -1,6 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  deriveFileNameFromUrl,
+  deleteModelArtifact,
   fetchModelArtifact,
   fetchModelBytes,
   pruneModelStore,
@@ -260,4 +262,280 @@ test('model_store: LRU / stale-version quota pruner evicts old version when exce
   });
   assert.equal(oldMisses, 1, 'Evicted stale version must miss OPFS');
   assert.equal(oldCheck.source, 'network');
+});
+
+test('model_store: Safari/iOS OPFS-present-but-unwritable still hits Cache API on OPFS miss', async () => {
+  const mockCaches = makeMockCaches();
+  const payload = new Uint8Array([7, 8, 9, 10, 11]);
+  let fetchCount = 0;
+  const fetchImpl = async () => {
+    fetchCount += 1;
+    return {
+      ok: true,
+      status: 200,
+      async arrayBuffer() {
+        return payload.buffer.slice(0);
+      },
+    };
+  };
+
+  // OPFS getDirectory() succeeds (cacheRoot != null), reads miss, writes throw
+  const readOnlyOpfsRoot = {
+    async getDirectoryHandle() {
+      return readOnlyOpfsRoot;
+    },
+    async getFileHandle(_name, { create = false } = {}) {
+      if (!create) throw new Error('NotFoundError');
+      return {
+        async createWritable() {
+          throw new Error('NotAllowedError: Safari OPFS createWritable unavailable');
+        },
+      };
+    },
+  };
+  const readOnlyOpfs = { async getDirectory() { return readOnlyOpfsRoot; } };
+
+  const cold = await fetchModelArtifact('./models/ios/encoder.onnx', {
+    modelKey: 'ios_model',
+    versionTag: 'v1',
+    fetchImpl,
+    storageImpl: readOnlyOpfs,
+    cachesImpl: mockCaches,
+  });
+  assert.equal(cold.source, 'network');
+  assert.equal(cold.cachedIn, 'cache');
+  assert.equal(fetchCount, 1);
+
+  const warm = await fetchModelArtifact('./models/ios/encoder.onnx', {
+    modelKey: 'ios_model',
+    versionTag: 'v1',
+    fetchImpl,
+    storageImpl: readOnlyOpfs,
+    cachesImpl: mockCaches,
+  });
+  assert.equal(warm.source, 'cache', 'Must hit Cache API even when cacheRoot is non-null');
+  assert.equal(fetchCount, 1, 'Warm Cache-API hit must make 0 network calls');
+  assert.deepEqual(warm.bytes, payload);
+});
+
+test('model_store: supports createSyncAccessHandle() when createWritable is absent (Safari WebKit worker)', async () => {
+  const files = new Map();
+  class SyncFileHandle {
+    constructor(name) { this.name = name; }
+    async getFile() {
+      const data = files.get(this.name);
+      if (!data) throw new Error('NotFoundError');
+      return {
+        size: data.byteLength,
+        async arrayBuffer() { return data.buffer.slice(data.byteOffset, data.byteOffset + data.byteLength); },
+        async text() { return new TextDecoder().decode(data); },
+      };
+    }
+    async createSyncAccessHandle() {
+      const fileName = this.name;
+      let buf = new Uint8Array(0);
+      let closed = false;
+      return {
+        truncate(n) { buf = new Uint8Array(n); },
+        write(chunk) { buf = new Uint8Array(chunk); return buf.byteLength; },
+        flush() { files.set(fileName, buf); },
+        close() { closed = true; if (!files.has(fileName)) files.set(fileName, buf); },
+        get closed() { return closed; },
+      };
+    }
+  }
+  const dir = {
+    async getDirectoryHandle() { return dir; },
+    async getFileHandle(name, { create = false } = {}) {
+      if (!files.has(name) && !create) throw new Error('NotFoundError');
+      return new SyncFileHandle(name);
+    },
+    async removeEntry(name) { files.delete(name); },
+  };
+  const syncOpfs = { async getDirectory() { return dir; } };
+  const payload = new Uint8Array([42, 43, 44, 45]);
+  let fetches = 0;
+  const fetchImpl = async () => {
+    fetches += 1;
+    return { ok: true, status: 200, async arrayBuffer() { return payload.buffer.slice(0); } };
+  };
+
+  const cold = await fetchModelArtifact('./models/sync/decoder.onnx', {
+    modelKey: 'sync_m',
+    versionTag: 'v1',
+    fetchImpl,
+    storageImpl: syncOpfs,
+    cachesImpl: null,
+  });
+  assert.equal(cold.cachedIn, 'opfs');
+  assert.equal(fetches, 1);
+
+  const warm = await fetchModelArtifact('./models/sync/decoder.onnx', {
+    modelKey: 'sync_m',
+    versionTag: 'v1',
+    fetchImpl,
+    storageImpl: syncOpfs,
+    cachesImpl: null,
+  });
+  assert.equal(warm.source, 'opfs');
+  assert.equal(fetches, 1);
+  assert.deepEqual(warm.bytes, payload);
+});
+
+test('model_store: calls writable.abort() on write error & evicts stale Cache-API entries', async () => {
+  let aborted = false;
+  const failingRoot = {
+    async getDirectoryHandle() { return failingRoot; },
+    async getFileHandle(_name, { create = false } = {}) {
+      if (!create) throw new Error('NotFoundError');
+      return {
+        async createWritable() {
+          return {
+            async write() { throw new Error('QuotaExceededError'); },
+            async close() {},
+            async abort() { aborted = true; },
+          };
+        },
+      };
+    },
+  };
+
+  // Mock Cache API with keys() and delete() for eviction verification
+  const map = new Map();
+  const cachesWithEvict = {
+    async open() {
+      return {
+        async match(k) { return map.get(typeof k === 'string' ? k : k.url) || undefined; },
+        async put(k, resp) { map.set(typeof k === 'string' ? k : k.url, resp); },
+        async keys() { return Array.from(map.keys()).map((url) => ({ url })); },
+        async delete(k) { map.delete(typeof k === 'string' ? k : k.url); },
+      };
+    },
+  };
+
+  const makeFetch = (len, fill) => async () => {
+    const arr = new Uint8Array(len).fill(fill);
+    return { ok: true, status: 200, async arrayBuffer() { return arr.buffer.slice(0); } };
+  };
+
+  const r1 = await fetchModelArtifact('./models/old/a.onnx', {
+    modelKey: 'old',
+    versionTag: 'v1',
+    maxBytes: 1200,
+    fetchImpl: makeFetch(800, 1),
+    storageImpl: { async getDirectory() { return failingRoot; } },
+    cachesImpl: cachesWithEvict,
+  });
+  assert.equal(aborted, true, 'writable.abort() must be called when write() throws');
+  assert.equal(r1.cachedIn, 'cache');
+  assert.equal(map.size, 1);
+
+  const r2 = await fetchModelArtifact('./models/new/b.onnx', {
+    modelKey: 'new',
+    versionTag: 'v2',
+    maxBytes: 1200,
+    fetchImpl: makeFetch(800, 2),
+    storageImpl: null,
+    cachesImpl: cachesWithEvict,
+  });
+  assert.equal(r2.cachedIn, 'cache');
+  assert.equal(map.size, 1, 'Stale Cache-API entry must be evicted to stay within maxBytes');
+  const onlyKey = Array.from(map.keys())[0];
+  assert.ok(onlyKey.includes('/new/v2/new_b.onnx'), `Expected only new entry to remain, got ${onlyKey}`);
+});
+
+test('model_store: Round-2 fixes — subpath isolation, partial-write invalidation, deleteModelArtifact', async () => {
+  assert.equal(
+    deriveFileNameFromUrl('./models/iter27_s2_6k/webgpu/uni_omr_v2_encoder.onnx'),
+    'webgpu_uni_omr_v2_encoder.onnx',
+  );
+  assert.equal(
+    deriveFileNameFromUrl('./models/iter27_s2_6k/cpu/uni_omr_v2_encoder.onnx'),
+    'cpu_uni_omr_v2_encoder.onnx',
+  );
+  assert.notEqual(
+    deriveFileNameFromUrl('./models/m/webgpu/uni_omr_v2_encoder.onnx'),
+    deriveFileNameFromUrl('./models/m/cpu/uni_omr_v2_encoder.onnx'),
+  );
+
+  const opfs = makeMockOpfsStorage();
+  const wgBytes = new Uint8Array([1, 2, 3, 4]);
+  const cpuBytes = new Uint8Array([9, 8, 7, 6, 5]);
+  const makeFetch = (arr) => async () => ({
+    ok: true,
+    status: 200,
+    async arrayBuffer() { return arr.buffer.slice(0); },
+  });
+
+  await fetchModelArtifact('./models/m/webgpu/uni_omr_v2_encoder.onnx', {
+    modelKey: 'm',
+    versionTag: 'v1',
+    fetchImpl: makeFetch(wgBytes),
+    storageImpl: opfs,
+    cachesImpl: null,
+  });
+  await fetchModelArtifact('./models/m/cpu/uni_omr_v2_encoder.onnx', {
+    modelKey: 'm',
+    versionTag: 'v1',
+    fetchImpl: makeFetch(cpuBytes),
+    storageImpl: opfs,
+    cachesImpl: null,
+  });
+
+  const wgHit = await fetchModelArtifact('./models/m/webgpu/uni_omr_v2_encoder.onnx', {
+    modelKey: 'm',
+    versionTag: 'v1',
+    fetchImpl: () => { throw new Error('should not fetch'); },
+    storageImpl: opfs,
+    cachesImpl: null,
+  });
+  const cpuHit = await fetchModelArtifact('./models/m/cpu/uni_omr_v2_encoder.onnx', {
+    modelKey: 'm',
+    versionTag: 'v1',
+    fetchImpl: () => { throw new Error('should not fetch'); },
+    storageImpl: opfs,
+    cachesImpl: null,
+  });
+  assert.deepEqual(wgHit.bytes, wgBytes);
+  assert.deepEqual(cpuHit.bytes, cpuBytes);
+
+  // Corrupt cached OPFS file length (simulate partial write) -> treated as miss & refetched
+  const cacheDir = opfs.root.dirs.get('uniomr-cache');
+  const mDir = cacheDir.dirs.get('m');
+  const vDir = mDir.dirs.get('v1');
+  vDir.files.set('webgpu_uni_omr_v2_encoder.onnx', new Uint8Array([1, 2])); // truncated!
+  let refetched = 0;
+  const repaired = await fetchModelArtifact('./models/m/webgpu/uni_omr_v2_encoder.onnx', {
+    modelKey: 'm',
+    versionTag: 'v1',
+    fetchImpl: async () => {
+      refetched += 1;
+      return { ok: true, status: 200, async arrayBuffer() { return wgBytes.buffer.slice(0); } };
+    },
+    storageImpl: opfs,
+    cachesImpl: null,
+  });
+  assert.equal(refetched, 1, 'Truncated OPFS entry must be invalidated and refetched');
+  assert.equal(repaired.source, 'network');
+  assert.deepEqual(repaired.bytes, wgBytes);
+
+  // deleteModelArtifact removes entry cleanly
+  await deleteModelArtifact('./models/m/cpu/uni_omr_v2_encoder.onnx', {
+    modelKey: 'm',
+    versionTag: 'v1',
+    storageImpl: opfs,
+    cachesImpl: null,
+  });
+  let cpuRefetched = 0;
+  await fetchModelArtifact('./models/m/cpu/uni_omr_v2_encoder.onnx', {
+    modelKey: 'm',
+    versionTag: 'v1',
+    fetchImpl: async () => {
+      cpuRefetched += 1;
+      return { ok: true, status: 200, async arrayBuffer() { return cpuBytes.buffer.slice(0); } };
+    },
+    storageImpl: opfs,
+    cachesImpl: null,
+  });
+  assert.equal(cpuRefetched, 1, 'Deleted entry must miss OPFS');
 });

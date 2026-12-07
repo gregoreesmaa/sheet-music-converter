@@ -223,7 +223,55 @@ async function main() {
   assert.equal(msczMultiRest[1], 0x4b);
   console.log(`[PASS] Test 6: <multiple-rest> logicalMeasures alignment & WASM pack (${msczMultiRest.length} B)`);
 
-  console.log('ALL score_combiner TESTS PASSED (6/6)');
+  // 7. Implicit pickup measure (mi === 0 && implicit="yes") does not inflate logicalMeasures
+  const pickupFlute = `<?xml version="1.0" encoding="UTF-8"?>
+<score-partwise version="3.1">
+  <part-list>
+    <score-part id="P1"><part-name>Flute &amp; Piccolo</part-name></score-part>
+  </part-list>
+  <part id="P1">
+    <measure number="0" implicit="yes">
+      <attributes>
+        <divisions>4</divisions>
+        <key><fifths>0</fifths></key>
+        <time><beats>4</beats><beat-type>4</beat-type></time>
+        <clef><sign>G</sign><line>2</line></clef>
+      </attributes>
+      <note><pitch><step>G</step><octave>4</octave></pitch><duration>4</duration><type>quarter</type></note>
+    </measure>
+    <measure number="1">
+      <note><pitch><step>C</step><octave>5</octave></pitch><duration>16</duration><type>whole</type></note>
+    </measure>
+    <measure number="2">
+      <note><pitch><step>D</step><octave>5</octave></pitch><duration>16</duration><type>whole</type></note>
+    </measure>
+  </part>
+</score-partwise>`;
+  const violin2 = makeSingleStaffXml('Violin & Viola', 2);
+  const combinedPickup = combineMusicXmlParts(
+    [
+      { musicXml: pickupFlute },
+      { musicXml: violin2 },
+    ],
+    { title: 'Pickup & Entity Test' },
+  );
+  assert.equal(combinedPickup.maxMeasures, 2, 'Implicit pickup measure must NOT inflate maxMeasures to 3');
+  assert.equal(combinedPickup.partSummaries[0].logicalMeasures, 2);
+  assert.equal(combinedPickup.partSummaries[0].paddedMeasures, 0);
+  assert.equal(combinedPickup.partSummaries[1].logicalMeasures, 2);
+  assert.equal(combinedPickup.partSummaries[1].paddedMeasures, 0);
+  // 8. extractPartNames decodes XML entities so escapeXml never double-escapes &amp;
+  assert.ok(
+    combinedPickup.musicXml.includes('<part-name>Flute &amp; Piccolo</part-name>'),
+    'Must not double-escape &amp; to &amp;amp;',
+  );
+  assert.ok(
+    !combinedPickup.musicXml.includes('&amp;amp;'),
+    'Combined XML must contain zero &amp;amp; double-escapes',
+  );
+  console.log('[PASS] Test 7: implicit pickup measure logicalMeasures + XML entity non-double-escaping');
+
+  console.log('ALL score_combiner TESTS PASSED (7/7)');
 }
 
 main().catch((err) => {

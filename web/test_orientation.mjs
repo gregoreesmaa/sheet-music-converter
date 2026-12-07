@@ -254,7 +254,21 @@ async function main() {
     console.log('[PASS] Test 8: WebUI-P1 lazy text_decoder resolution, zero-overhead no-op & zero-leak hydration');
   }
 
-  console.log('ALL orientation TESTS PASSED (8/8)');
+  // 9. stitchBekernFullPages strips <schema:full> / <score_meta> on pages >= 1 regardless of Page 1
+  //    AND recovers cleanly from an unclosed <score_meta> (advancing to next <sys> or dropping truncated meta)
+  {
+    const legacyP1 = 'clef-G-2 key+0 time-4-4 quarter C 4 bar';
+    const fullP2 = '<schema:full> <score_meta> <title> Dup </text_span> </score_meta> <sys> quarter D 4 bar';
+    const unclosedP3 = '<schema:full> <score_meta> <title> Truncated <sys> quarter E 4 bar';
+    const pureTruncP4 = '<schema:full> <score_meta> <title> OnlyMetaNoSys';
+    const res = stitchBekernFullPages([legacyP1, fullP2, unclosedP3, pureTruncP4]);
+    assert.ok(!res.includes('<schema:full>'), 'Page >= 1 <schema:full> must be stripped even when Page 1 lacks it');
+    assert.ok(!res.includes('<score_meta>'), 'Both closed and unclosed <score_meta> on pages >= 1 must be stripped');
+    assert.equal(res, 'clef-G-2 key+0 time-4-4 quarter C 4 bar <sys> quarter D 4 bar <sys> quarter E 4 bar');
+    console.log('[PASS] Test 9: stitchBekernFullPages strips page >= 1 headers & handles unclosed <score_meta>');
+  }
+
+  console.log('ALL orientation TESTS PASSED (9/9)');
 }
 
 main().catch((err) => {

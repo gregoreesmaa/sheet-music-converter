@@ -242,46 +242,52 @@ describe('Anti-loop & @onset dedup guards', () => {
     assert.equal(decodeTextSpanBytes(res.trimmedBytes).trim(), 'Allegro @');
   });
 
-  it('detects 1-word x3 and 2-word x3 repetition loops', () => {
-    const r1 = detectTextSpanLoop(enc('dolce la la la'));
+  it('detects 1-word x3 and 2-word x3 repetition loops at word boundary without mid-token false aborts', () => {
+    // Mid-token prefix (no trailing whitespace) must NOT falsely trigger on 'la la land'
+    assert.equal(detectTextSpanLoop(enc('dolce la la la')).looped, false);
+
+    const r1 = detectTextSpanLoop(enc('dolce la la la '));
     assert.equal(r1.looped, true);
     assert.equal(r1.reason, 'word_ngram_1x3');
     assert.equal(decodeTextSpanBytes(r1.trimmedBytes), 'dolce la');
 
-    const r2 = detectTextSpanLoop(enc('Son nen Son nen Son nen'));
+    const r2 = detectTextSpanLoop(enc('Son nen Son nen Son nen '));
     assert.equal(r2.looped, true);
     assert.equal(r2.reason, 'word_ngram_2x3');
     assert.equal(decodeTextSpanBytes(r2.trimmedBytes), 'Son nen');
   });
 
   it('detects 3..8-word n-gram x2 repetition loops', () => {
-    const r3 = detectTextSpanLoop(enc('in the beams in the beams'));
+    const r3 = detectTextSpanLoop(enc('in the beams in the beams '));
     assert.equal(r3.looped, true);
     assert.equal(r3.reason, 'word_ngram_3x2');
     assert.equal(decodeTextSpanBytes(r3.trimmedBytes), 'in the beams');
 
     const r5 = detectTextSpanLoop(
-      enc('Allegro ma non troppo e Allegro ma non troppo e'),
+      enc('Allegro ma non troppo e Allegro ma non troppo e '),
     );
     assert.equal(r5.looped, true);
     assert.equal(r5.reason, 'word_ngram_5x2');
     assert.equal(decodeTextSpanBytes(r5.trimmedBytes), 'Allegro ma non troppo e');
 
     const phrase8 = 'one two three four five six seven eight';
-    const r8 = detectTextSpanLoop(enc(`${phrase8} ${phrase8}`));
+    const r8 = detectTextSpanLoop(enc(`${phrase8} ${phrase8} `));
     assert.equal(r8.looped, true);
     assert.equal(r8.reason, 'word_ngram_8x2');
     assert.equal(decodeTextSpanBytes(r8.trimmedBytes), phrase8);
   });
 
-  it('triggers @onset dedup loop guard on repeated @10 while preserving multi-verse v=1/v=2', () => {
-    const rSpam = detectTextSpanLoop(enc('@0 C @4 G @10 Bb @10 Bb'));
+  it('triggers @onset dedup loop guard on repeated @10 while preserving multi-verse v=1/v=2 and @1->@10', () => {
+    // Mid-token '@1' prefix of '@10' must NOT trigger @onset dedup!
+    assert.equal(detectTextSpanLoop(enc('@1 C @1')).looped, false);
+
+    const rSpam = detectTextSpanLoop(enc('@0 C @4 G @10 Bb @10 '));
     assert.equal(rSpam.looped, true);
     assert.equal(rSpam.reason, 'onset_dedup_@10');
     assert.equal(decodeTextSpanBytes(rSpam.trimmedBytes), '@0 C @4 G @10 Bb');
 
     // Different verses at the same @0/@4 onsets must NOT be flagged!
-    const rMultiVerse = detectTextSpanLoop(enc('v=1 @0 La @4 Mi v=2 @0 Do @4 Re'));
+    const rMultiVerse = detectTextSpanLoop(enc('v=1 @0 La @4 Mi v=2 @0 Do @4 Re '));
     assert.equal(rMultiVerse.looped, false);
 
     assert.equal(
@@ -291,6 +297,30 @@ describe('Anti-loop & @onset dedup guards', () => {
     assert.equal(
       dedupOnsetSpanText('v=1 @0 La @4 Mi v=2 @0 Do @4 Re'),
       'v=1 @0 La @4 Mi v=2 @0 Do @4 Re',
+    );
+  });
+
+  it('restricts Utf8ByteFsm to XML-1.0-valid ASCII and strips illegal control chars in sanitizeDecodedTextSpan', () => {
+    const fsm = new Utf8ByteFsm();
+    const mask = fsm.allowedMask();
+    for (const bad of [0x00, 0x01, 0x07, 0x08, 0x0b, 0x0c, 0x0e, 0x1f, 0x7f]) {
+      assert.equal(fsm.isAllowed(bad), false, `expected 0x${bad.toString(16)} to be blocked`);
+      assert.equal(mask[bad], 0, `expected mask[0x${bad.toString(16)}] === 0`);
+    }
+    for (const ok of [0x09, 0x0a, 0x20, 0x41, 0x7e]) {
+      assert.equal(fsm.isAllowed(ok), true, `expected 0x${ok.toString(16)} to be allowed`);
+      assert.equal(mask[ok], 1, `expected mask[0x${ok.toString(16)}] === 1`);
+    }
+    const logits = new Float32Array(TEXT_VOCAB_SIZE).fill(-5.0);
+    logits[0x00] = 100.0;
+    logits[0x1b] = 90.0;
+    logits[0x7f] = 80.0;
+    logits[0x41] = 2.0;
+    assert.equal(fsm.selectNextToken(logits), 0x41);
+
+    assert.equal(
+      sanitizeDecodedTextSpan('Allegro\x00\x07\x0b\x1f ma\x7f non'),
+      'Allegro ma non',
     );
   });
 
@@ -418,5 +448,26 @@ describe('runTextSpanDecodeLoop (browser runtime integration)', () => {
     assert.equal(res2.loopReason, 'onset_dedup_@10');
     assert.equal(res2.text, '@0 C @4 G @10 Bb');
     assert.equal(res2.formatted, '<harm> @0 C @4 G @10 Bb </text_span>');
+  });
+
+  it('decodes "@1 C @10 D" and "la la land" completely without mid-token false aborts', async () => {
+    for (const phrase of ['@1 C @10 D', 'la la land']) {
+      const script = [...new TextEncoder().encode(phrase), TEXT_EOS_ID];
+      const { ort } = makeMockOrt();
+      const { session } = makeScriptedTextSession(script, { nLayers: 2 });
+      const kvs = makeCallerKvs(2, 4);
+
+      const res = await runTextSpanDecodeLoop({
+        ort,
+        textDecoderSession: session,
+        openToken: '<harm>',
+        ...kvs,
+        stepPos: 4,
+      });
+
+      assert.equal(res.hitEos, true, `expected full decode for "${phrase}"`);
+      assert.equal(res.stoppedByLoopGuard, false, `must not false-abort "${phrase}"`);
+      assert.equal(res.text, phrase);
+    }
   });
 });

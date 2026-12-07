@@ -136,6 +136,33 @@ function resolveCpuFp16Target(targets) {
   return null;
 }
 
+function resolveStrictWebGpuFp16Target(targets) {
+  const fp16Entry = targets.webgpu_fp16 || null;
+  if (fp16Entry && !isWebGpuBarred(fp16Entry) && inferPrecision(fp16Entry.quant_format || 'fp16_mixed') === 'fp16') {
+    return buildTargetSelection('webgpu', fp16Entry, {
+      precision: 'fp16',
+      useFp16: true,
+    });
+  }
+  const baseEntry = targets.webgpu || null;
+  if (baseEntry && !isWebGpuFlagBarred(baseEntry) && baseEntry.fp16_encoder_file && baseEntry.fp16_decoder_file) {
+    return buildTargetSelection('webgpu', baseEntry, {
+      encoderFile: baseEntry.fp16_encoder_file,
+      decoderFile: baseEntry.fp16_decoder_file,
+      quantFormat: 'fp16_mixed',
+      precision: 'fp16',
+      useFp16: true,
+    });
+  }
+  if (baseEntry && !isWebGpuBarred(baseEntry) && inferPrecision(baseEntry.quant_format) === 'fp16') {
+    return buildTargetSelection('webgpu', baseEntry, {
+      precision: 'fp16',
+      useFp16: true,
+    });
+  }
+  return null;
+}
+
 function resolveWebGpuTarget(targets, shaderF16) {
   const fp16Entry = targets.webgpu_fp16 || null;
   const baseEntry = targets.webgpu || null;
@@ -169,18 +196,12 @@ function resolveWebGpuTarget(targets, shaderF16) {
     if (!isBaseFp16 || shaderF16) {
       return buildTargetSelection('webgpu', baseEntry);
     }
-    // Base webgpu entry requires FP16, but adapter lacks shader-f16.
-    if (targets.webgpu_int4) {
-      return buildTargetSelection('webgpu', targets.webgpu_int4);
-    }
-    return null;
   }
 
-  if (shaderF16 && fp16Entry && !isWebGpuBarred(fp16Entry)) {
-    return buildTargetSelection('webgpu', fp16Entry, {
-      precision: 'fp16',
-      useFp16: true,
-    });
+  // Fallback to symmetric INT4 WebGPU target when base webgpu entry is absent,
+  // barred, or requires shader-f16 that the adapter lacks.
+  if (targets.webgpu_int4 && !isWebGpuBarred(targets.webgpu_int4)) {
+    return buildTargetSelection('webgpu', targets.webgpu_int4);
   }
 
   return null;
@@ -208,11 +229,17 @@ export function selectV2Target(manifest, capabilities = {}, preferredTarget = 'a
   // Explicit target override
   if (pref !== '' && pref !== 'auto') {
     if (pref === 'webgpu_fp16') {
-      const sel = resolveWebGpuTarget(targets, true);
+      const sel = resolveStrictWebGpuFp16Target(targets);
       if (sel) return sel;
+      throw new Error(
+        'FP16 Full (WebGPU) was explicitly requested, but this model manifest has no FP16 WebGPU target. Switch Precision to "Auto" or pick an FP16-capable model.',
+      );
     } else if (pref === 'cpu_fp16' || pref === 'wasm_fp16') {
       const sel = resolveCpuFp16Target(targets);
       if (sel) return sel;
+      throw new Error(
+        'FP16 Full (CPU / WASM) was explicitly requested, but this model manifest has no FP16 target. Switch Precision to "Auto" or pick an FP16-capable model.',
+      );
     } else if (pref === 'webgpu') {
       // Explicit force path: bypasses the P1-5 auto-select bar so the
       // relabeled `webgpu_legacy_broken` int4 entry stays reachable for the
@@ -225,6 +252,11 @@ export function selectV2Target(manifest, capabilities = {}, preferredTarget = 'a
       if (targets.npu) return buildTargetSelection('npu', targets.npu);
     } else if (pref === 'cpu' || pref === 'wasm') {
       if (targets.cpu) return buildTargetSelection('cpu', targets.cpu);
+      const cpuFp16 = resolveCpuFp16Target(targets);
+      if (cpuFp16) return cpuFp16;
+      throw new Error(
+        'CPU / WASM backend was explicitly requested, but this model manifest has no CPU/WASM-compatible target.',
+      );
     }
   }
 
@@ -238,21 +270,25 @@ export function selectV2Target(manifest, capabilities = {}, preferredTarget = 'a
     return buildTargetSelection('npu', targets.npu);
   }
 
-  if (targets.cpu) {
+  if (caps.wasm && targets.cpu) {
     return buildTargetSelection('cpu', targets.cpu);
   }
 
-  // Fallback if manifest only exported a subset of targets
-  if (targets.npu && caps.webnn) {
+  // Fallback if manifest only exported a subset of targets (strictly gated on runtime caps)
+  if (caps.webnn && targets.npu) {
     return buildTargetSelection('npu', targets.npu);
   }
-  // Auto fallback: still never serves a barred (known-broken int4 / flagged)
-  // webgpu entry — a manifest with only a barred webgpu target falls to cpu.
-  if (targets.webgpu && !isWebGpuBarred(targets.webgpu)) {
+  if (
+    caps.webgpu &&
+    targets.webgpu &&
+    !isWebGpuBarred(targets.webgpu) &&
+    (inferPrecision(targets.webgpu.quant_format) !== 'fp16' || caps.shaderF16)
+  ) {
     return buildTargetSelection('webgpu', targets.webgpu);
   }
-  if (targets.npu) {
-    return buildTargetSelection('npu', targets.npu);
+  if (caps.wasm) {
+    const cpuFp16 = resolveCpuFp16Target(targets);
+    if (cpuFp16) return cpuFp16;
   }
 
   throw new Error('UniOMR v2 manifest contains no usable targets.');
@@ -452,7 +488,7 @@ export function computeSafeWebGpuMaxDim({
   };
 }
 
-export function detectRepetitionLoop(tokenIds, idToToken = null) {
+export function detectRepetitionLoop(tokenIds, idToToken = null, knownStaffDefCount = null) {
   const n = tokenIds.length;
   if (n >= 24) {
     const last = tokenIds[n - 1];
@@ -464,7 +500,9 @@ export function detectRepetitionLoop(tokenIds, idToToken = null) {
   // scores (e.g. 15 staves repeating identical sax/brass/tacet patterns in
   // header or Measure 1) never falsely trip the periodic loop detector.
   let staffDefCount = 0;
-  if (idToToken) {
+  if (typeof knownStaffDefCount === 'number' && knownStaffDefCount >= 0) {
+    staffDefCount = knownStaffDefCount;
+  } else if (idToToken) {
     for (let i = 0; i < n; i++) {
       if (idToToken[tokenIds[i]] === '<staff-def>') staffDefCount++;
     }
@@ -670,7 +708,6 @@ export async function runV2DynamicDecodeLoop({
   sysId = null,
   expectedSysCount = null,
   maxInSysMeasureRepeat = 3,
-  modeGateConfThresh = 0.75,
   maxTokens,
   mtpK = 1,
   fsa = null,
@@ -693,17 +730,30 @@ export async function runV2DynamicDecodeLoop({
   const nMtpHeads = Math.max(0, Number(mtpK || 1) - 1);
   if (fsa && typeof fsa.reset === 'function') fsa.reset();
 
-  let pastK = new Array(nDecLayers);
-  let pastV = new Array(nDecLayers);
+  const pastK = new Array(nDecLayers);
+  const pastV = new Array(nDecLayers);
+  const pastKKeys = new Array(nDecLayers);
+  const pastVKeys = new Array(nDecLayers);
+  const presentKKeys = new Array(nDecLayers);
+  const presentVKeys = new Array(nDecLayers);
+  const mtpKeys = Array.from({ length: nMtpHeads }, (_, m) => `mtp_logits_${m}`);
+  const feeds = { token_ids: null, step_pos: null };
   for (let i = 0; i < nDecLayers; i++) {
     pastK[i] = new ort.Tensor('float32', new Float32Array(0), [1, nKvHeads, 0, headDim]);
     pastV[i] = new ort.Tensor('float32', new Float32Array(0), [1, nKvHeads, 0, headDim]);
+    pastKKeys[i] = `past_k_${i}`;
+    pastVKeys[i] = `past_v_${i}`;
+    presentKKeys[i] = `present_k_${i}`;
+    presentVKeys[i] = `present_v_${i}`;
+    feeds[`cross_k_${i}`] = crossKv[`cross_k_${i}`];
+    feeds[`cross_v_${i}`] = crossKv[`cross_v_${i}`];
   }
 
   const tokenIds = [];
   const emittedTokens = [];
   const tokenEntropies = [];
   let emittedSystems = 1;
+  let staffDefCount = 0;
   let acceptedLen = 0; // Exact committed KV length passed as `step_pos`
   let curToken = bosId;
   let pendingDrafts = null; // null only on initial BOS prefill (or when nMtpHeads === 0)
@@ -718,7 +768,6 @@ export async function runV2DynamicDecodeLoop({
   let t1FallbackSteps = 0;
   let totalDrafted = 0;
   let totalDraftAccepted = 0;
-  let lastTextGateEnter = false;
 
   try {
     while (tokenIds.length < maxTokens) {
@@ -747,15 +796,11 @@ export async function runV2DynamicDecodeLoop({
         [1],
       );
 
-      const feeds = {
-        token_ids: tokenIdsTensor,
-        step_pos: stepPosTensor,
-      };
+      feeds.token_ids = tokenIdsTensor;
+      feeds.step_pos = stepPosTensor;
       for (let i = 0; i < nDecLayers; i++) {
-        feeds[`past_k_${i}`] = pastK[i];
-        feeds[`past_v_${i}`] = pastV[i];
-        feeds[`cross_k_${i}`] = crossKv[`cross_k_${i}`];
-        feeds[`cross_v_${i}`] = crossKv[`cross_v_${i}`];
+        feeds[pastKKeys[i]] = pastK[i];
+        feeds[pastVKeys[i]] = pastV[i];
       }
 
       let out;
@@ -767,35 +812,36 @@ export async function runV2DynamicDecodeLoop({
       }
       steps += 1;
 
-      // Zero-copy GPU KV handoff: dispose previous past_k/v and keep present_k/v
+      // Zero-copy GPU KV handoff: dispose previous past_k/v and update in place
       // directly on-device without ever calling getData() or slicing on CPU.
-      const nextPastK = new Array(nDecLayers);
-      const nextPastV = new Array(nDecLayers);
       for (let i = 0; i < nDecLayers; i++) {
-        const pk = out[`present_k_${i}`];
-        const pv = out[`present_v_${i}`];
+        const pk = out[presentKKeys[i]];
+        const pv = out[presentVKeys[i]];
         if (pastK[i] !== pk) disposeTensor(pastK[i]);
         if (pastV[i] !== pv) disposeTensor(pastV[i]);
-        nextPastK[i] = pk;
-        nextPastV[i] = pv;
+        pastK[i] = pk;
+        pastV[i] = pv;
       }
-      pastK = nextPastK;
-      pastV = nextPastV;
 
-      // Read CPU logits & All-T MTP logits, and guarantee disposal of ALL non-KV
-      // outputs (including `text_gate_prob`, `logits`, `mtp_logits_*`) per step.
+      // Read CPU logits & All-T MTP logits in parallel, and guarantee disposal of
+      // ALL non-KV outputs (including `text_gate_prob`, `logits`, `mtp_logits_*`) per step.
       let vocabSize;
       let logitsData;
       const mtpDataList = [];
       try {
         const logitsTensor = out.logits;
         vocabSize = optVocabSize ?? logitsTensor.dims[logitsTensor.dims.length - 1];
-        logitsData = await readLogitsData(logitsTensor);
+        const readPromises = [readLogitsData(logitsTensor)];
         for (let m = 0; m < nMtpHeads; m++) {
-          const mt = out[`mtp_logits_${m}`];
+          const mt = out[mtpKeys[m]];
           if (mt) {
-            mtpDataList.push(await readLogitsData(mt));
+            readPromises.push(readLogitsData(mt));
           }
+        }
+        const readResults = await Promise.all(readPromises);
+        logitsData = readResults[0];
+        for (let m = 1; m < readResults.length; m++) {
+          mtpDataList.push(readResults[m]);
         }
       } finally {
         disposeNonKvOutputs(out);
@@ -825,10 +871,24 @@ export async function runV2DynamicDecodeLoop({
           tokenIds.push(vTok);
           tokenEntropies.push(computeTokenEntropy(logitsData, vocabSize, j * vocabSize));
           const tokStr = idToToken ? (idToToken[vTok] ?? '') : '';
-          if (idToToken) emittedTokens.push(tokStr);
+          if (idToToken) {
+            emittedTokens.push(tokStr);
+            if (tokStr === '<staff-def>') staffDefCount += 1;
+          }
           if ((sysId != null && vTok === sysId) || tokStr === '<sys>') {
             completedSysInStep = emittedSystems;
             emittedSystems += 1;
+          }
+          if (
+            detectLoop &&
+            idToToken &&
+            maxInSysMeasureRepeat > 0 &&
+            isBarlineToken(tokStr) &&
+            shouldBreakInSysMeasureLoop(emittedTokens, maxInSysMeasureRepeat)
+          ) {
+            hitEos = true;
+            stoppedByMeasureLoop = true;
+            break;
           }
           if (j < pendingDrafts.length) {
             if (vTok === pendingDrafts[j]) {
@@ -855,7 +915,10 @@ export async function runV2DynamicDecodeLoop({
           tokenIds.push(vTok);
           tokenEntropies.push(computeTokenEntropy(logitsData, vocabSize, 0));
           const tokStr = idToToken ? (idToToken[vTok] ?? '') : '';
-          if (idToToken) emittedTokens.push(tokStr);
+          if (idToToken) {
+            emittedTokens.push(tokStr);
+            if (tokStr === '<staff-def>') staffDefCount += 1;
+          }
           if ((sysId != null && vTok === sysId) || tokStr === '<sys>') {
             completedSysInStep = emittedSystems;
             emittedSystems += 1;
@@ -880,7 +943,7 @@ export async function runV2DynamicDecodeLoop({
           hitEos = true;
           stoppedByMeasureLoop = true;
         } else {
-          const loopCheck = detectRepetitionLoop(tokenIds, idToToken);
+          const loopCheck = detectRepetitionLoop(tokenIds, idToToken, staffDefCount);
           if (loopCheck.detected) {
             stoppedByLoop = true;
             loopPeriod = loopCheck.period ?? null;
@@ -985,7 +1048,6 @@ export async function runV2NpuStaticDecodeLoop({
   sysId = null,
   expectedSysCount = null,
   maxInSysMeasureRepeat = 3,
-  modeGateConfThresh = 0.75,
   maxTokens,
   fsa = null,
   ort,
@@ -1005,19 +1067,31 @@ export async function runV2NpuStaticDecodeLoop({
 
   if (fsa && typeof fsa.reset === 'function') fsa.reset();
 
-  // Allocate fixed static ring-buffer KV tensors ONCE.
+  // Allocate fixed static ring-buffer KV tensors ONCE and pre-allocate static feeds.
   const kvBufSize = H * kvMaxLen * D;
-  let pastK = new Array(L);
-  let pastV = new Array(L);
+  const pastK = new Array(L);
+  const pastV = new Array(L);
+  const pastKKeys = new Array(L);
+  const pastVKeys = new Array(L);
+  const presentKKeys = new Array(L);
+  const presentVKeys = new Array(L);
+  const feeds = { token_ids: null, step_pos: null };
   for (let i = 0; i < L; i++) {
     pastK[i] = new ort.Tensor('float32', new Float32Array(kvBufSize), [1, H, kvMaxLen, D]);
     pastV[i] = new ort.Tensor('float32', new Float32Array(kvBufSize), [1, H, kvMaxLen, D]);
+    pastKKeys[i] = `past_k_${i}`;
+    pastVKeys[i] = `past_v_${i}`;
+    presentKKeys[i] = `present_k_${i}`;
+    presentVKeys[i] = `present_v_${i}`;
+    feeds[`cross_k_${i}`] = crossKv[`cross_k_${i}`];
+    feeds[`cross_v_${i}`] = crossKv[`cross_v_${i}`];
   }
 
   const tokenIds = [];
   const emittedTokens = [];
   const tokenEntropies = [];
   let emittedSystems = 1;
+  let staffDefCount = 0;
   const limit = Math.min(maxTokens, kvMaxLen);
   let curToken = bosId;
   let stepPos = 0;
@@ -1048,15 +1122,11 @@ export async function runV2NpuStaticDecodeLoop({
         [1],
       );
 
-      const feeds = {
-        token_ids: tokenIdsTensor,
-        step_pos: stepPosTensor,
-      };
+      feeds.token_ids = tokenIdsTensor;
+      feeds.step_pos = stepPosTensor;
       for (let i = 0; i < L; i++) {
-        feeds[`past_k_${i}`] = pastK[i];
-        feeds[`past_v_${i}`] = pastV[i];
-        feeds[`cross_k_${i}`] = crossKv[`cross_k_${i}`];
-        feeds[`cross_v_${i}`] = crossKv[`cross_v_${i}`];
+        feeds[pastKKeys[i]] = pastK[i];
+        feeds[pastVKeys[i]] = pastV[i];
       }
 
       let out;
@@ -1068,19 +1138,15 @@ export async function runV2NpuStaticDecodeLoop({
       }
       steps += 1;
 
-      // Pass static ring-buffer present_k/v directly back as past_k/v (zero-copy).
-      const nextPastK = new Array(L);
-      const nextPastV = new Array(L);
+      // Pass static ring-buffer present_k/v directly back as past_k/v in place (zero-copy).
       for (let i = 0; i < L; i++) {
-        const pk = out[`present_k_${i}`];
-        const pv = out[`present_v_${i}`];
+        const pk = out[presentKKeys[i]];
+        const pv = out[presentVKeys[i]];
         if (pastK[i] !== pk) disposeTensor(pastK[i]);
         if (pastV[i] !== pv) disposeTensor(pastV[i]);
-        nextPastK[i] = pk;
-        nextPastV[i] = pv;
+        pastK[i] = pk;
+        pastV[i] = pv;
       }
-      pastK = nextPastK;
-      pastV = nextPastV;
 
       let vocabSize;
       let logitsData;
@@ -1107,7 +1173,10 @@ export async function runV2NpuStaticDecodeLoop({
         tokenIds.push(nextTok);
         tokenEntropies.push(computeTokenEntropy(logitsData, vocabSize, 0));
         const tokStr = idToToken ? (idToToken[nextTok] ?? '') : '';
-        if (idToToken) emittedTokens.push(tokStr);
+        if (idToToken) {
+          emittedTokens.push(tokStr);
+          if (tokStr === '<staff-def>') staffDefCount += 1;
+        }
         if ((sysId != null && nextTok === sysId) || tokStr === '<sys>') {
           completedSysInStep = emittedSystems;
           emittedSystems += 1;
@@ -1127,7 +1196,7 @@ export async function runV2NpuStaticDecodeLoop({
           hitEos = true;
           stoppedByMeasureLoop = true;
         } else {
-          const loopCheck = detectRepetitionLoop(tokenIds, idToToken);
+          const loopCheck = detectRepetitionLoop(tokenIds, idToToken, staffDefCount);
           if (loopCheck.detected) {
             stoppedByLoop = true;
             loopPeriod = loopCheck.period ?? null;

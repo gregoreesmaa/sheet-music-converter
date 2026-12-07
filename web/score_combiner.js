@@ -28,6 +28,17 @@ export function escapeXml(str) {
     .replace(/'/g, '&apos;');
 }
 
+export function unescapeXml(str) {
+  return String(str ?? '')
+    .replace(/&#x([0-9a-fA-F]+);/g, (_, hex) => String.fromCodePoint(parseInt(hex, 16)))
+    .replace(/&#(\d+);/g, (_, dec) => String.fromCodePoint(parseInt(dec, 10)))
+    .replace(/&lt;/g, '<')
+    .replace(/&gt;/g, '>')
+    .replace(/&quot;/g, '"')
+    .replace(/&apos;/g, "'")
+    .replace(/&amp;/g, '&');
+}
+
 /**
  * Derive a clean human-readable part name from an uploaded filename.
  * E.g. `"02_Piano_Part.pdf"` -> `"Piano Part"`.
@@ -61,7 +72,7 @@ function extractPartNames(xml) {
     const body = m[2];
     const nm = body.match(/<part-name\b[^>]*>([\s\S]*?)<\/part-name>/i);
     if (nm && nm[1].trim()) {
-      map.set(id, nm[1].trim());
+      map.set(id, unescapeXml(nm[1].trim()));
     }
   }
   return map;
@@ -113,7 +124,8 @@ function inspectPartTailState(measures) {
   let maxStaffSeen = 1;
   let logicalMeasures = 0;
 
-  for (const m of measures) {
+  for (let mi = 0; mi < measures.length; mi++) {
+    const m = measures[mi];
     const inner = m.inner;
     const divM = inner.match(/<divisions>\s*(\d+)\s*<\/divisions>/i);
     if (divM) {
@@ -140,6 +152,9 @@ function inspectPartTailState(measures) {
     while ((sm = staffTagRe.exec(inner)) !== null) {
       const sn = parseInt(sm[1], 10);
       if (sn > maxStaffSeen) maxStaffSeen = sn;
+    }
+    if (mi === 0 && /\bimplicit=["']yes["']/i.test(m.attrs)) {
+      continue;
     }
     const mrM = inner.match(/<multiple-rest>\s*(\d+)\s*<\/multiple-rest>/i);
     if (mrM) {

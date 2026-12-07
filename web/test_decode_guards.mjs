@@ -9,6 +9,7 @@ import {
   measuresNearEqual,
   filterAllRestSystems,
   truncateDuplicateTrailingSystems,
+  morph1DHorizontal,
 } from './decode_guards.js';
 
 /**
@@ -312,4 +313,85 @@ test('truncateDuplicateTrailingSystems: 833cf55 parity (verbatim+header noise, t
   const r4 = truncateDuplicateTrailingSystems(distinct);
   assert.equal(r4.droppedSystems, 0);
   assert.deepEqual(r4.tokens, distinct);
+});
+
+test('Round-1 fixes: bar-repeat-left excluded, morph1DHorizontal border parity, trailing text_span dedup, score_meta + entropy preservation', () => {
+  // 1. bar-repeat-left is a measure-opening token, NOT a closing barline
+  assert.equal(isBarlineToken('bar-repeat-left'), false);
+  assert.equal(isBarlineToken('bar-rest'), false);
+  assert.equal(isBarlineToken('bar'), true);
+  assert.equal(isBarlineToken('bar-repeat-right'), true);
+  assert.equal(isBarlineToken('bar-light-heavy'), true);
+
+  // 2. morph1DHorizontal exact parity vs brute-force across left/right borders and block boundaries
+  for (const len of [5, 7, 13, 19, 32]) {
+    const src = new Float32Array(len);
+    for (let i = 0; i < len; i++) {
+      src[i] = Math.sin(i * 1.7 + len) * 10 + (i % 3 === 0 ? 5 : -2);
+    }
+    const prefix = new Float32Array(len);
+    const suffix = new Float32Array(len);
+    const dst = new Float32Array(len);
+    for (const kLen of [3, 5, 9, 15]) {
+      const half = kLen >> 1;
+      for (const isMax of [true, false]) {
+        morph1DHorizontal(src, 0, len, kLen, isMax, dst, 0, prefix, suffix);
+        for (let i = 0; i < len; i++) {
+          const lo = Math.max(0, i - half);
+          const hi = Math.min(len - 1, i + half);
+          let expected = src[lo];
+          for (let j = lo + 1; j <= hi; j++) {
+            expected = isMax ? Math.max(expected, src[j]) : Math.min(expected, src[j]);
+          }
+          assert.ok(
+            Math.abs(dst[i] - expected) < 1e-6,
+            `morph1DHorizontal mismatch (len=${len}, kLen=${kLen}, isMax=${isMax}, i=${i}): got ${dst[i]}, want ${expected}`,
+          );
+        }
+      }
+    }
+  }
+
+  // 3. Trailing <sys_lyr> ... </text_span> after bar in prev does NOT disable dedup
+  const sBody = [
+    'voice-1',
+    'quarter', 'C', '4', 'quarter', 'D', '4', 'quarter', 'E', '4', 'quarter', 'F', '4', 'bar',
+    'quarter', 'G', '4', 'quarter', 'A', '4', 'quarter', 'B', '4', 'quarter', 'C', '5', 'bar',
+  ];
+  const withTrailingLyr = [
+    '<schema:full>', 'clef-G-2', ...sBody, '<sys_lyr>', '@0', 'La', '</text_span>',
+    '<sys>',
+    'clef-G-2', ...sBody,
+  ];
+  const lyrRes = truncateDuplicateTrailingSystems(withTrailingLyr);
+  assert.equal(lyrRes.droppedSystems, 1);
+  assert.equal(lyrRes.tokens.includes('<sys>'), false);
+
+  // 4. Case 3 preserves <schema:full> + <score_meta>...</score_meta> AND 1:1 entropies
+  const s2Longer = [...sBody, 'half', 'D', '5', 'half', 'C', '5', 'bar-light-heavy'];
+  const case3Meta = [
+    '<schema:full>', '<score_meta>', 'Title', '</score_meta>', 'clef-G-2', ...sBody,
+    '<sys>',
+    'clef-G-2', ...s2Longer,
+  ];
+  const case3Ents = case3Meta.map((_, idx) => Number(((idx + 1) * 0.01).toFixed(4)));
+  const rMeta3 = truncateDuplicateTrailingSystems(case3Meta, { entropies: case3Ents });
+  assert.equal(rMeta3.droppedSystems, 1);
+  assert.deepEqual(rMeta3.tokens.slice(0, 4), ['<schema:full>', '<score_meta>', 'Title', '</score_meta>']);
+  assert.equal(rMeta3.entropies.length, rMeta3.tokens.length);
+  assert.deepEqual(rMeta3.entropies.slice(0, 4), case3Ents.slice(0, 4));
+
+  // 5. filterAllRestSystems preserves <schema:full> + <score_meta>...</score_meta> AND 1:1 entropies when system 0 dropped
+  const restSys0 = [
+    '<schema:full>', '<score_meta>', 'Op1', '</score_meta>', 'clef-G-2', 'bar-rest', 'bar', 'bar-rest', 'bar',
+    '<sys>',
+    'clef-G-2', 'quarter', 'C', '4', 'bar',
+  ];
+  const restEnts = restSys0.map((_, idx) => Number(((idx + 1) * 0.02).toFixed(4)));
+  const rRest = filterAllRestSystems(restSys0, { entropies: restEnts });
+  assert.equal(rRest.droppedSystems, 1);
+  assert.deepEqual(rRest.tokens, ['<schema:full>', '<score_meta>', 'Op1', '</score_meta>', 'clef-G-2', 'quarter', 'C', '4', 'bar']);
+  assert.equal(rRest.entropies.length, rRest.tokens.length);
+  assert.deepEqual(rRest.entropies.slice(0, 4), restEnts.slice(0, 4));
+  assert.deepEqual(rRest.entropies.slice(4), restEnts.slice(10));
 });

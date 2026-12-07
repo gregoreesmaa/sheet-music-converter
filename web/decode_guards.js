@@ -14,6 +14,7 @@
  */
 
 const REST_BAR = 'bar-rest';
+const NON_CLOSING_BAR_TOKENS = new Set(['bar-rest', 'bar-repeat-left']);
 const REST_TOKENS = new Set(['bar-rest', 'rest']);
 const PITCH_STEPS = new Set(['C', 'D', 'E', 'F', 'G', 'A', 'B']);
 const TEXT_SPAN_OPEN_SET = new Set([
@@ -132,6 +133,73 @@ function sequenceSimilarityRatio(a, b) {
   return (2.0 * prev[m]) / (la + lb);
 }
 
+function lastNonTextSpanToken(chunk) {
+  let lastTok = null;
+  let inSpan = false;
+  for (let i = 0; i < chunk.length; i++) {
+    const t = chunk[i];
+    if (TEXT_SPAN_OPEN_SET.has(t)) {
+      inSpan = true;
+      continue;
+    }
+    if (inSpan) {
+      if (t === TEXT_SPAN_CLOSE) inSpan = false;
+      continue;
+    }
+    lastTok = t;
+  }
+  return lastTok;
+}
+
+function extractLeadingScorePrefix(chunk) {
+  if (!chunk || chunk.length === 0) return { prefix: [], prefixLen: 0 };
+  let idx = 0;
+  if (idx < chunk.length && typeof chunk[idx] === 'string' && chunk[idx].startsWith('<schema:')) {
+    idx += 1;
+  }
+  if (idx < chunk.length && chunk[idx] === '<score_meta>') {
+    const endMeta = chunk.indexOf('</score_meta>', idx + 1);
+    if (endMeta >= 0) {
+      idx = endMeta + 1;
+    }
+  }
+  return { prefix: chunk.slice(0, idx), prefixLen: idx };
+}
+
+function prependScorePrefixIfMissing(targetChunk, prefix, targetEnts = null, prefixEnts = null) {
+  if (!prefix || prefix.length === 0) {
+    return { toks: targetChunk, ents: targetEnts };
+  }
+  const { prefix: targetPrefix } = extractLeadingScorePrefix(targetChunk);
+  const toPrepend = [];
+  const toPrependEnts = targetEnts ? [] : null;
+  let i = 0;
+  if (i < prefix.length && prefix[i].startsWith('<schema:')) {
+    const hasSchema = targetPrefix.length > 0 && targetPrefix[0].startsWith('<schema:');
+    if (!hasSchema) {
+      toPrepend.push(prefix[i]);
+      if (toPrependEnts) toPrependEnts.push(prefixEnts ? (prefixEnts[i] ?? 0) : 0);
+    }
+    i += 1;
+  }
+  if (i < prefix.length && prefix[i] === '<score_meta>') {
+    const hasMeta = targetPrefix.includes('<score_meta>');
+    if (!hasMeta) {
+      for (let j = i; j < prefix.length; j++) {
+        toPrepend.push(prefix[j]);
+        if (toPrependEnts) toPrependEnts.push(prefixEnts ? (prefixEnts[j] ?? 0) : 0);
+      }
+    }
+  }
+  if (toPrepend.length === 0) {
+    return { toks: targetChunk, ents: targetEnts };
+  }
+  return {
+    toks: [...toPrepend, ...targetChunk],
+    ents: targetEnts ? [...toPrependEnts, ...targetEnts] : null,
+  };
+}
+
 /**
  * Truncate verbatim/near-verbatim (`>= simThreshold`) OR prefix/containment
  * (`>= prefixSimThreshold`) trailing `<sys>` repetitions.
@@ -140,42 +208,56 @@ function sequenceSimilarityRatio(a, b) {
  *  1. Near-exact trailing repeat -> drop trailing system.
  *  2. Truncated trailing repeat (`lastBody.length <= prevBody.length`) -> drop trailing system.
  *  3. Longer/more-complete trailing repeat (`lastBody.length > prevBody.length`) -> keep longer
- *     trailing system and drop shorter earlier copy (preserving leading `<schema:*>` if chunk 0 dropped).
+ *     trailing system and drop shorter earlier copy (preserving leading `<schema:*>` and
+ *     `<score_meta>...</score_meta>` if chunk 0 is dropped).
  *
  * @param {readonly string[]} tokens
- * @param {{ simThreshold?: number, prefixSimThreshold?: number }} [opts]
- * @returns {{ tokens: string[], droppedSystems: number }}
+ * @param {{ simThreshold?: number, prefixSimThreshold?: number, entropies?: readonly number[]|null }} [opts]
+ * @returns {{ tokens: string[], droppedSystems: number, entropies?: number[] }}
  */
 export function truncateDuplicateTrailingSystems(
   tokens,
-  { simThreshold = 0.90, prefixSimThreshold = 0.80 } = {},
+  { simThreshold = 0.90, prefixSimThreshold = 0.80, entropies = null } = {},
 ) {
-  if (!tokens || tokens.length === 0) return { tokens: [], droppedSystems: 0 };
+  const trackEnts = Array.isArray(entropies);
+  if (!tokens || tokens.length === 0) {
+    return trackEnts ? { tokens: [], droppedSystems: 0, entropies: [] } : { tokens: [], droppedSystems: 0 };
+  }
 
   const chunks = [];
   let cur = [];
+  let curEnts = trackEnts ? [] : null;
+  let pendingSepEnt = 0;
   for (let i = 0; i < tokens.length; i++) {
     const t = tokens[i];
+    const h = trackEnts ? (i < entropies.length ? entropies[i] : 0) : 0;
     if (t === '<sys>') {
       if (cur.length > 0) {
-        chunks.push(cur);
+        chunks.push({ toks: cur, ents: curEnts, sepEnt: pendingSepEnt });
         cur = [];
+        curEnts = trackEnts ? [] : null;
       }
+      pendingSepEnt = h;
     } else {
       cur.push(t);
+      if (curEnts) curEnts.push(h);
     }
   }
-  if (cur.length > 0) chunks.push(cur);
+  if (cur.length > 0) chunks.push({ toks: cur, ents: curEnts, sepEnt: pendingSepEnt });
 
   if (chunks.length < 2) {
+    if (trackEnts) {
+      const outEnts = tokens.map((_, idx) => (idx < entropies.length ? entropies[idx] : 0));
+      return { tokens: Array.from(tokens), droppedSystems: 0, entropies: outEnts };
+    }
     return { tokens: Array.from(tokens), droppedSystems: 0 };
   }
 
   let dropped = 0;
   while (chunks.length >= 2) {
-    const prev = chunks[chunks.length - 2];
-    const last = chunks[chunks.length - 1];
-    if (!prev || prev.length === 0 || !isBarlineToken(prev[prev.length - 1])) {
+    const prev = chunks[chunks.length - 2].toks;
+    const last = chunks[chunks.length - 1].toks;
+    if (!prev || prev.length === 0 || !isBarlineToken(lastNonTextSpanToken(prev))) {
       break;
     }
     const lastBody = systemCanonicalBody(last);
@@ -191,7 +273,7 @@ export function truncateDuplicateTrailingSystems(
 
     let action = null;
     for (let idx = chunks.length - 2; idx >= 0; idx--) {
-      const earlier = chunks[idx];
+      const earlier = chunks[idx].toks;
       const prevBody = systemCanonicalBody(earlier);
       if (prevBody.length < 8) continue;
 
@@ -229,36 +311,59 @@ export function truncateDuplicateTrailingSystems(
       chunks.pop();
     } else {
       const matchIdx = action.idx;
-      const hadSchema =
-        matchIdx === 0 &&
-        chunks[0].length > 0 &&
-        chunks[0][0].startsWith('<schema:');
-      const schemaTok = hadSchema ? chunks[0][0] : null;
+      let prefix = [];
+      let prefixEnts = null;
+      if (matchIdx === 0 && chunks[0].toks.length > 0) {
+        const ext = extractLeadingScorePrefix(chunks[0].toks);
+        prefix = ext.prefix;
+        if (trackEnts && ext.prefixLen > 0) {
+          prefixEnts = chunks[0].ents.slice(0, ext.prefixLen);
+        }
+      }
       chunks.splice(matchIdx, 1);
-      if (hadSchema && chunks.length > 0 && (chunks[0].length === 0 || !chunks[0][0].startsWith('<schema:'))) {
-        chunks[0] = [schemaTok, ...chunks[0]];
+      if (prefix.length > 0 && chunks.length > 0) {
+        const merged = prependScorePrefixIfMissing(chunks[0].toks, prefix, chunks[0].ents, prefixEnts);
+        chunks[0].toks = merged.toks;
+        chunks[0].ents = merged.ents;
       }
     }
   }
 
-  if (dropped === 0) return { tokens: Array.from(tokens), droppedSystems: 0 };
-  const out = [];
-  for (let i = 0; i < chunks.length; i++) {
-    if (i > 0) out.push('<sys>');
-    const ch = chunks[i];
-    for (let j = 0; j < ch.length; j++) out.push(ch[j]);
+  if (dropped === 0) {
+    if (trackEnts) {
+      const outEnts = tokens.map((_, idx) => (idx < entropies.length ? entropies[idx] : 0));
+      return { tokens: Array.from(tokens), droppedSystems: 0, entropies: outEnts };
+    }
+    return { tokens: Array.from(tokens), droppedSystems: 0 };
   }
-  return { tokens: out, droppedSystems: dropped };
+  const out = [];
+  const outEnts = trackEnts ? [] : null;
+  for (let i = 0; i < chunks.length; i++) {
+    if (i > 0) {
+      out.push('<sys>');
+      if (outEnts) outEnts.push(chunks[i].sepEnt);
+    }
+    const ch = chunks[i].toks;
+    const chEnts = chunks[i].ents;
+    for (let j = 0; j < ch.length; j++) {
+      out.push(ch[j]);
+      if (outEnts) outEnts.push(chEnts[j]);
+    }
+  }
+  return trackEnts
+    ? { tokens: out, droppedSystems: dropped, entropies: outEnts }
+    : { tokens: out, droppedSystems: dropped };
 }
 
 /**
- * Return true if `tokStr` is a barline token (`bar`, `=`, or `bar-*` excluding `bar-rest`).
+ * Return true if `tokStr` is a closing barline token (`bar`, `=`, or `bar-*`
+ * excluding `bar-rest` and measure-opening `bar-repeat-left`).
  * @param {string|null|undefined} tokStr
  * @returns {boolean}
  */
 export function isBarlineToken(tokStr) {
   if (!tokStr || typeof tokStr !== 'string') return false;
-  return tokStr === 'bar' || tokStr === '=' || (tokStr.startsWith('bar-') && tokStr !== REST_BAR);
+  return tokStr === 'bar' || tokStr === '=' || (tokStr.startsWith('bar-') && !NON_CLOSING_BAR_TOKENS.has(tokStr));
 }
 
 /**
@@ -442,31 +547,44 @@ export function shouldEnterTextMode(textGateProb, thresh = 0.75) {
 
 /**
  * Drop pure all-rest hallucinated systems while preserving all real music systems.
+ * Preserves leading `<schema:*>` and `<score_meta>...</score_meta>` if system 0 is dropped.
  * Mirrors `filter_all_rest_systems()` in `decode_flags.py`.
  *
  * @param {readonly string[]} tokens
- * @param {{ minRestBars?: number }} [opts]
- * @returns {{ tokens: string[], droppedSystems: number }}
+ * @param {{ minRestBars?: number, entropies?: readonly number[]|null }} [opts]
+ * @returns {{ tokens: string[], droppedSystems: number, entropies?: number[] }}
  */
-export function filterAllRestSystems(tokens, { minRestBars = 2 } = {}) {
-  if (!tokens || tokens.length === 0) return { tokens: [], droppedSystems: 0 };
+export function filterAllRestSystems(tokens, { minRestBars = 2, entropies = null } = {}) {
+  const trackEnts = Array.isArray(entropies);
+  if (!tokens || tokens.length === 0) {
+    return trackEnts ? { tokens: [], droppedSystems: 0, entropies: [] } : { tokens: [], droppedSystems: 0 };
+  }
   const systems = [];
   let cur = [];
+  let curEnts = trackEnts ? [] : null;
+  let pendingSepEnt = 0;
   for (let i = 0; i < tokens.length; i++) {
+    const h = trackEnts ? (i < entropies.length ? entropies[i] : 0) : 0;
     if (tokens[i] === '<sys>') {
-      systems.push(cur);
+      systems.push({ toks: cur, ents: curEnts, sepEnt: pendingSepEnt });
       cur = [];
+      curEnts = trackEnts ? [] : null;
+      pendingSepEnt = h;
     } else {
       cur.push(tokens[i]);
+      if (curEnts) curEnts.push(h);
     }
   }
-  systems.push(cur);
+  systems.push({ toks: cur, ents: curEnts, sepEnt: pendingSepEnt });
 
   const minRests = Math.trunc(minRestBars);
   const kept = [];
   let dropped = 0;
+  let droppedSys0Prefix = [];
+  let droppedSys0PrefixEnts = null;
   for (let s = 0; s < systems.length; s++) {
-    const sysToks = systems[s];
+    const sysObj = systems[s];
+    const sysToks = sysObj.toks;
     let hasNote = false;
     let nRests = 0;
     for (let i = 0; i < sysToks.length; i++) {
@@ -478,20 +596,55 @@ export function filterAllRestSystems(tokens, { minRestBars = 2 } = {}) {
       if (REST_TOKENS.has(t)) nRests++;
     }
     if (sysToks.length > 0 && !hasNote && nRests >= minRests) {
+      if (s === 0) {
+        const ext = extractLeadingScorePrefix(sysToks);
+        droppedSys0Prefix = ext.prefix;
+        if (trackEnts && ext.prefixLen > 0) {
+          droppedSys0PrefixEnts = sysObj.ents.slice(0, ext.prefixLen);
+        }
+      }
       dropped++;
     } else {
-      kept.push(sysToks);
+      kept.push(sysObj);
     }
   }
 
-  if (dropped === 0) return { tokens: Array.from(tokens), droppedSystems: 0 };
-  const out = [];
-  for (let i = 0; i < kept.length; i++) {
-    if (i > 0) out.push('<sys>');
-    const sysToks = kept[i];
-    for (let j = 0; j < sysToks.length; j++) out.push(sysToks[j]);
+  if (dropped === 0) {
+    if (trackEnts) {
+      const outEnts = tokens.map((_, idx) => (idx < entropies.length ? entropies[idx] : 0));
+      return { tokens: Array.from(tokens), droppedSystems: 0, entropies: outEnts };
+    }
+    return { tokens: Array.from(tokens), droppedSystems: 0 };
   }
-  return { tokens: out, droppedSystems: dropped };
+
+  if (droppedSys0Prefix.length > 0 && kept.length > 0) {
+    const merged = prependScorePrefixIfMissing(
+      kept[0].toks,
+      droppedSys0Prefix,
+      kept[0].ents,
+      droppedSys0PrefixEnts,
+    );
+    kept[0].toks = merged.toks;
+    kept[0].ents = merged.ents;
+  }
+
+  const out = [];
+  const outEnts = trackEnts ? [] : null;
+  for (let i = 0; i < kept.length; i++) {
+    if (i > 0) {
+      out.push('<sys>');
+      if (outEnts) outEnts.push(kept[i].sepEnt);
+    }
+    const sysToks = kept[i].toks;
+    const sysEnts = kept[i].ents;
+    for (let j = 0; j < sysToks.length; j++) {
+      out.push(sysToks[j]);
+      if (outEnts) outEnts.push(sysEnts[j]);
+    }
+  }
+  return trackEnts
+    ? { tokens: out, droppedSystems: dropped, entropies: outEnts }
+    : { tokens: out, droppedSystems: dropped };
 }
 
 // ---------------------------------------------------------------------------
@@ -510,8 +663,9 @@ export function filterAllRestSystems(tokens, { minRestBars = 2 } = {}) {
  * @param {Float32Array} prefix - Scratch buffer of length >= `len`
  * @param {Float32Array} suffix - Scratch buffer of length >= `len`
  */
-function morph1DHorizontal(src, srcOff, len, kLen, isMax, dst, dstOff, prefix, suffix) {
+export function morph1DHorizontal(src, srcOff, len, kLen, isMax, dst, dstOff, prefix, suffix) {
   const half = kLen >> 1;
+  const lastBlock = ((len - 1) / kLen) | 0;
   if (isMax) {
     for (let i = 0; i < len; i++) {
       const v = src[srcOff + i];
@@ -534,9 +688,21 @@ function morph1DHorizontal(src, srcOff, len, kLen, isMax, dst, dstOff, prefix, s
     for (let i = 0; i < len; i++) {
       const l = i - half;
       const r = i + half;
-      const a = l <= 0 ? suffix[0] : suffix[l];
-      const b = r >= len ? prefix[len - 1] : prefix[r];
-      dst[dstOff + i] = a > b ? a : b;
+      if (l <= 0) {
+        dst[dstOff + i] = prefix[r < len ? r : len - 1];
+      } else if (r >= len) {
+        if (((l / kLen) | 0) === lastBlock) {
+          dst[dstOff + i] = suffix[l];
+        } else {
+          const a = suffix[l];
+          const b = prefix[len - 1];
+          dst[dstOff + i] = a > b ? a : b;
+        }
+      } else {
+        const a = suffix[l];
+        const b = prefix[r];
+        dst[dstOff + i] = a > b ? a : b;
+      }
     }
   } else {
     for (let i = 0; i < len; i++) {
@@ -560,9 +726,21 @@ function morph1DHorizontal(src, srcOff, len, kLen, isMax, dst, dstOff, prefix, s
     for (let i = 0; i < len; i++) {
       const l = i - half;
       const r = i + half;
-      const a = l <= 0 ? suffix[0] : suffix[l];
-      const b = r >= len ? prefix[len - 1] : prefix[r];
-      dst[dstOff + i] = a < b ? a : b;
+      if (l <= 0) {
+        dst[dstOff + i] = prefix[r < len ? r : len - 1];
+      } else if (r >= len) {
+        if (((l / kLen) | 0) === lastBlock) {
+          dst[dstOff + i] = suffix[l];
+        } else {
+          const a = suffix[l];
+          const b = prefix[len - 1];
+          dst[dstOff + i] = a < b ? a : b;
+        }
+      } else {
+        const a = suffix[l];
+        const b = prefix[r];
+        dst[dstOff + i] = a < b ? a : b;
+      }
     }
   }
 }
