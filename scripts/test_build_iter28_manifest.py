@@ -299,3 +299,42 @@ def test_build_iter28_legacy_hwsim_poison_pruner(tmp_path: Path):
     }
     kept_ids = {r["source_id"] for r in rows}
     assert kept_ids == {"ok_clean_1", "ok_tablet_dark", "ok_tablet_white", "cert_d25_8va"}
+
+
+def test_build_iter28_multipage_work_source_id_not_deduped_on_hwsim(tmp_path: Path):
+    """Multi-page EXP-D25 hw_sim rows sharing a work-level source_id with base printed rows must NOT be deduped."""
+    bk_ok = _make_bekern(
+        tmp_path / "mp_ok.txt",
+        "<schema:full> <part> <staff-def> clef-G-2 key+0 time-4-4 voice-1 quarter C 4 bar",
+    )
+    im_base_p = _make_dummy_img(tmp_path / "base_printed_p1.jpg")
+    base_p = tmp_path / "base_mp.jsonl"
+    base_p.write_text(
+        json.dumps({
+            "image": str(im_base_p), "bekerns": [str(bk_ok)], "domain": "printed",
+            "era": "19c", "capture": "photo", "license": "CC0-1.0", "source_id": "renders/QmSharedWork",
+        }) + "\n",
+        encoding="utf-8",
+    )
+    d25_dir = tmp_path / "exp_d25_unpacked"
+    d25_dir.mkdir(exist_ok=True)
+    d25_rows = []
+    for pno, era in enumerate(["19c", "19c", "20c_21c", "20c_21c", "20c_21c"]):
+        im = _make_dummy_img(d25_dir / f"shared_p{pno}.jpg")
+        d25_rows.append({
+            "image": str(im), "bekerns": [str(bk_ok)], "domain": "hw_sim",
+            "generator": "hw-score-sim@v4+a66d471b", "era": era,
+            "capture": "photo" if pno < 3 else "clean", "license": "CC0-1.0",
+            "source_id": "renders/QmSharedWork",
+        })
+    d25_p = tmp_path / "exp_d25_mp.jsonl"
+    d25_p.write_text("\n".join(json.dumps(r) for r in d25_rows) + "\n", encoding="utf-8")
+
+    rows, summary = b28.build_iter28_manifest(
+        base_manifest=base_p,
+        wave_specs=[("exp_d25", d25_p, "hw_sim", None, True)],
+        validate_gt=True,
+    )
+    assert summary["stats"]["sources"]["exp_d25"]["added"] == 5
+    assert summary["stats"]["dedup_source_id"] == 0
+    assert len(rows) == 6

@@ -596,8 +596,13 @@ def build_iter28_manifest(
                 stats["dedup_image"] += 1
                 continue
 
+            beks = b27._extract_bekern_list(rec)
+            dom = str(rec.get("domain") or "unknown")
             src_id = str(rec.get("source_id") or "").strip()
-            if not is_base and src_id and src_id in seen_source_ids:
+            # Only dedup by source_id on real-HW archival scans (per-page scan IDs).
+            # Multi-page hw_sim / printed / pre_engraved waves share work-level source_ids across pages
+            # and across printed vs hw_sim renders, so they must dedup by image path & sha256 only!
+            if not is_base and dom in ("real_hw_gold", "real_hw_pseudo") and src_id and src_id in seen_source_ids:
                 stats["dedup_source_id"] += 1
                 continue
 
@@ -606,8 +611,6 @@ def build_iter28_manifest(
                 stats["dedup_sha256"] += 1
                 continue
 
-            beks = b27._extract_bekern_list(rec)
-            dom = str(rec.get("domain") or "unknown")
             if dom != "neg_control" and not beks:
                 stats["empty_bekern_blocked"] += 1
                 continue
@@ -658,7 +661,7 @@ def build_iter28_manifest(
                     continue
 
             seen_images.add(img_key)
-            if src_id:
+            if src_id and dom in ("real_hw_gold", "real_hw_pseudo"):
                 seen_source_ids.add(src_id)
             if sha:
                 seen_sha256.add(sha)
