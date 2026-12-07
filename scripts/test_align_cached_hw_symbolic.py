@@ -581,3 +581,58 @@ def test_load_pool_nifc_partbooks_20c_first_and_imslp_mss_w2(tmp_path: Path, mon
     w2_jobs = ahs._load_pool_jobs("imslp_mss_w2", max_pages=10, lazy_xml=True)
     assert len(w2_jobs) == 1
     assert w2_jobs[0]["source_archive"] == "imslp_onb_pdm"
+
+
+def test_partbook_multirest_bar_skew_and_anthology_pdf_dedup(tmp_path: Path, monkeypatch):
+    """Verify partbook multi-bar rest collapsing + high-confidence section endings pass
+    has_extreme_bar_skew (while Berg c061 [6,7,3] still fails) and nifc_partbooks skips
+    duplicate anthology pdf_urls shared across multiple works.
+    """
+    import json
+    from types import SimpleNamespace
+    from PIL import Image
+
+    # 1. Czajkowski p0013-style partbook: [1..13], [14..35] (12-bar multirest inside!), [36..46], [47..48]
+    dummy_measures = []
+    for m_idx in range(1, 50):
+        # Bars 18..29 are a 12-bar consecutive rest -> collapses to 1 visual bar!
+        pitches = () if (18 <= m_idx <= 29) else ("C4", "D4")
+        dummy_measures.append(SimpleNamespace(melody_pitches=pitches))
+
+    ranges_cz = [[1, 13], [14, 35], [36, 46], [47, 48]]
+    # Without allow_short_last_system, short 2-bar last system on non-final page still flags skew
+    bad_raw, _ = ahs.has_extreme_bar_skew(ranges_cz, total_work_measures=144, measures=dummy_measures)
+    assert bad_raw is True
+    # With high-confidence section-end + multirest collapsing, [13, 11, 11] ratio=1.18 -> PASS!
+    bad_hc, ratio_hc = ahs.has_extreme_bar_skew(
+        ranges_cz, total_work_measures=144, measures=dummy_measures, allow_short_last_system=True
+    )
+    assert bad_hc is False
+    assert ratio_hc < 1.5
+
+    # Berg c061 [6, 7, 3] (non-final page, normal confidence) STILL rejects!
+    bad_c061, ratio_c061 = ahs.has_extreme_bar_skew([[1, 6], [7, 13], [14, 16]], total_work_measures=100)
+    assert bad_c061 is True
+    assert ratio_c061 >= 2.0
+
+    # 2. nifc_partbooks deduplicates shared anthology pdf_urls (keeps only standalone unique pdf_urls)
+    im1 = tmp_path / "standalone.jpg"
+    im2 = tmp_path / "anth.jpg"
+    Image.new("RGB", (100, 140), (240, 240, 240)).save(im1)
+    Image.new("RGB", (100, 140), (240, 240, 240)).save(im2)
+    pk0 = tmp_path / "part_00.krn"
+    pk0.write_text("**kern\n4c\n*-\n", encoding="utf-8")
+
+    pb_mf = tmp_path / "staged_partbooks_dedup.jsonl"
+    pb_mf.write_text(
+        "\n".join([
+            json.dumps({"work_id": "w_standalone", "siglum": "PL-CZ", "era": "20c", "composer": "Czajkowski", "title": "Pastorella", "pdf_url": "https://nifc/unique_1", "images": [str(im1)], "part_krns": [str(pk0)], "license": "CC-BY-4.0"}),
+            json.dumps({"work_id": "w_anth_1", "siglum": "PL-KK", "era": "20c", "composer": "Singenberger", "title": "Kyrie", "pdf_url": "https://nifc/shared_anth", "images": [str(im2)], "part_krns": [str(pk0)], "license": "CC-BY-4.0"}),
+            json.dumps({"work_id": "w_anth_2", "siglum": "PL-KK", "era": "20c", "composer": "Singenberger", "title": "Gloria", "pdf_url": "https://nifc/shared_anth", "images": [str(im2)], "part_krns": [str(pk0)], "license": "CC-BY-4.0"}),
+        ]) + "\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(ahs, "NIFC_PARTBOOKS_STAGED_JSONL", pb_mf)
+    jobs = ahs._load_pool_jobs("nifc_partbooks", max_pages=10, lazy_xml=True)
+    assert len(jobs) == 1
+    assert jobs[0]["work_group"] == "nifcpb_w_standalone"

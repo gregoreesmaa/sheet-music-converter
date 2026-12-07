@@ -176,15 +176,41 @@ def has_black_cutout_hole(
         return False, 0.0
 
 
+def _visual_bar_count(a: int, b: int, measures: Optional[Sequence[Any]] = None) -> int:
+    """Count visual bars in 1-based [a, b], collapsing consecutive all-rest runs (multi-bar rests) to 1."""
+    if measures is None or not measures:
+        return max(1, int(b) - int(a) + 1)
+    n_m = len(measures)
+    lo = max(0, int(a) - 1)
+    hi = min(n_m, int(b))
+    if hi <= lo:
+        return 1
+    vis = 0
+    in_rest_run = False
+    for idx in range(lo, hi):
+        m = measures[idx]
+        is_rest = len(getattr(m, "melody_pitches", ())) == 0
+        if is_rest:
+            if not in_rest_run:
+                vis += 1
+                in_rest_run = True
+        else:
+            vis += 1
+            in_rest_run = False
+    return max(1, vis)
+
+
 def has_extreme_bar_skew(
     measure_ranges: Sequence[Sequence[int]],
     *,
     total_work_measures: Optional[int] = None,
     max_ratio: float = 2.0,
+    measures: Optional[Sequence[Any]] = None,
+    allow_short_last_system: bool = False,
 ) -> Tuple[bool, float]:
     """Reject pages with extreme system bar-count skew (max_bars / min_bars >= 2.0) across
     non-final systems (and across ALL systems on non-final pages of a work, catching [6,7,3]
-    over-grabs like c061 while permitting short coda endings on the last page of a piece).
+    over-grabs like c061 while permitting short coda/section endings and partbook multi-bar rests).
     """
     if len(measure_ranges) < 2:
         return False, 1.0
@@ -193,10 +219,11 @@ def has_extreme_bar_skew(
         and total_work_measures > 0
         and int(measure_ranges[-1][1]) >= int(total_work_measures)
     )
-    check_ranges = measure_ranges[:-1] if (is_final_page or len(measure_ranges) == 2 and total_work_measures is None) else measure_ranges
+    drop_last = is_final_page or allow_short_last_system or (len(measure_ranges) == 2 and total_work_measures is None)
+    check_ranges = measure_ranges[:-1] if drop_last else measure_ranges
     if len(check_ranges) < 2:
         return False, 1.0
-    counts = [max(1, int(b) - int(a) + 1) for a, b in check_ranges]
+    counts = [_visual_bar_count(a, b, measures) for a, b in check_ranges]
     ratio = float(max(counts)) / float(min(counts))
     return ratio >= float(max_ratio), round(ratio, 3)
 
@@ -316,7 +343,15 @@ def align_decoded_page_to_candidates(
 
     mranges = [[int(a), int(b)] for a, b in best_aln.measure_ranges]
     if enforce_bar_skew:
-        skew_bad, skew_ratio = has_extreme_bar_skew(mranges, total_work_measures=total_measures)
+        high_conf_section_end = (
+            float(best_aln.min_sys_score) >= 0.80 and float(best_aln.min_pitch_score) >= 0.70
+        )
+        skew_bad, skew_ratio = has_extreme_bar_skew(
+            mranges,
+            total_work_measures=total_measures,
+            measures=best_cand.get("measures"),
+            allow_short_last_system=high_conf_section_end,
+        )
         if skew_bad:
             return {
                 "accepted": False,
@@ -1404,11 +1439,30 @@ def _load_pool_jobs(pool: str, max_pages: int, *, lazy_xml: bool = False) -> Lis
                 for ln in NIFC_PARTBOOKS_STAGED_JSONL.read_text(encoding="utf-8", errors="ignore").splitlines()
                 if ln.strip()
             ]
+            # Deduplicate anthology PDFs: in staged_partbooks_manifest.jsonl, 152 shared pdf_urls
+            # are bound multi-piece anthologies shared up to 51x (causing 5x-51x duplicate GPU
+            # decodes and short-piece mismatches). Keep standalone unique-pdf_url works cleanly!
+            pdf_url_counts = Counter(str(r.get("pdf_url") or "") for r in raw_rows if r.get("pdf_url"))
+            standalone_rows = [
+                r for r in raw_rows
+                if not r.get("pdf_url") or pdf_url_counts[str(r.get("pdf_url"))] == 1
+            ]
             # Prioritize 20c_21c works first!
-            raw_rows.sort(key=lambda r: (0 if _infer_era_from_composer_or_tag(r.get("era"), str(r.get("composer") or "")) == "20c_21c" else 1, str(r.get("work_id") or "")))
-            for r in raw_rows:
+            standalone_rows.sort(
+                key=lambda r: (
+                    0 if _infer_era_from_composer_or_tag(r.get("era"), str(r.get("composer") or "")) == "20c_21c" else 1,
+                    str(r.get("work_id") or ""),
+                )
+            )
+            seen_pdf_urls: set[str] = set()
+            for r in standalone_rows:
                 if len(jobs) >= max_pages:
                     break
+                pdf_u = str(r.get("pdf_url") or "")
+                if pdf_u:
+                    if pdf_u in seen_pdf_urls:
+                        continue
+                    seen_pdf_urls.add(pdf_u)
                 wid = str(r.get("work_id") or "")
                 title = str(r.get("title") or wid)
                 comp = str(r.get("composer") or "")
@@ -1425,6 +1479,12 @@ def _load_pool_jobs(pool: str, max_pages: int, *, lazy_xml: bool = False) -> Lis
                     mc = _make_cand(f"nifc_pb_{wid}_{pk_p.stem}", f"{title} ({pk_p.stem})", pk_p, part_id=pk_p.stem)
                     if mc is not None:
                         cands.append(mc)
+                # For full-score ('partytura') works, also include the full multi-staff krn_path.
+                if "partytura" in (title + " " + wid).lower() and r.get("krn_path"):
+                    kp = Path(str(r["krn_path"]))
+                    mc_full = _make_cand(f"nifc_pb_{wid}_full", f"{title} (full)", kp, part_id="full")
+                    if mc_full is not None:
+                        cands.append(mc_full)
                 if not cands:
                     continue
                 era = _infer_era_from_composer_or_tag(r.get("era"), comp)
