@@ -35,7 +35,8 @@ from collections import Counter
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
-from PIL import Image, ImageDraw, ImageOps
+from PIL import Image, ImageDraw, ImageFilter, ImageOps
+import numpy as np
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 MVD_DIR = REPO_ROOT / "tmp-train" / "mvd"
@@ -139,15 +140,106 @@ def split_decoded_systems(bekern_text: str) -> List[str]:
     return out
 
 
+def has_black_cutout_hole(
+    img_path: Path,
+    *,
+    luma_thr: int = 28,
+    min_area_frac: float = 0.05,
+) -> Tuple[bool, float]:
+    """Detect large solid black scissor cut-out / paste-over rectangles inside the staff band
+    (e.g. Berg c036). Uses a 7x7 morphological erosion (MinFilter) on a <=360px grayscale
+    thumbnail so normal dense ink strokes vanish while solid black holes >=5% of image area trigger.
+    """
+    try:
+        with Image.open(img_path) as im:
+            g = ImageOps.exif_transpose(im).convert("L")
+            g.thumbnail((360, 360), Image.Resampling.BILINEAR)
+            w, h = g.size
+            if w < 32 or h < 32:
+                return False, 0.0
+            # Binary mask: 255 where pixel is solid black (< luma_thr), else 0
+            dark_im = g.point(lambda v: 255 if v < luma_thr else 0)
+            # Erode by 7x7 so thin lines / noteheads / beams disappear; only solid black blocks survive
+            eroded = dark_im.filter(ImageFilter.MinFilter(7))
+            arr = np.asarray(eroded, dtype=np.uint8)
+            y0, y1 = int(h * 0.10), max(int(h * 0.90), int(h * 0.10) + 1)
+            x0, x1 = int(w * 0.10), max(int(w * 0.90), int(w * 0.10) + 1)
+            interior = arr[y0:y1, x0:x1] > 0
+            frac = float(interior.sum()) / float(w * h)
+            return frac >= float(min_area_frac), round(frac, 4)
+    except Exception:
+        return False, 0.0
+
+
+def has_extreme_bar_skew(
+    measure_ranges: Sequence[Sequence[int]],
+    *,
+    total_work_measures: Optional[int] = None,
+    max_ratio: float = 2.0,
+) -> Tuple[bool, float]:
+    """Reject pages with extreme system bar-count skew (max_bars / min_bars >= 2.0) across
+    non-final systems (and across ALL systems on non-final pages of a work, catching [6,7,3]
+    over-grabs like c061 while permitting short coda endings on the last page of a piece).
+    """
+    if len(measure_ranges) < 2:
+        return False, 1.0
+    is_final_page = (
+        total_work_measures is not None
+        and total_work_measures > 0
+        and int(measure_ranges[-1][1]) >= int(total_work_measures)
+    )
+    check_ranges = measure_ranges[:-1] if (is_final_page or len(measure_ranges) == 2 and total_work_measures is None) else measure_ranges
+    if len(check_ranges) < 2:
+        return False, 1.0
+    counts = [max(1, int(b) - int(a) + 1) for a, b in check_ranges]
+    ratio = float(max(counts)) / float(min(counts))
+    return ratio >= float(max_ratio), round(ratio, 3)
+
+
+def _folio_sort_key(stem: str) -> Tuple[Any, ...]:
+    """Natural numeric sort key so c001..c100 / page_1..page_20 sort in true folio order."""
+    parts = re.split(r"(\d+)", str(stem))
+    return tuple((0, int(p)) if p.isdigit() else (1, p.lower()) for p in parts)
+
+
+def _select_best_monotonic_nonoverlapping(
+    items: Sequence[Tuple[int, int, int, float]],
+) -> List[int]:
+    """Given (orig_idx, start_bar, end_bar, weight) sorted in folio order, return indices of the
+    maximum-weight strictly monotonic non-overlapping chain (prev.end_bar < next.start_bar).
+    """
+    n = len(items)
+    if n == 0:
+        return []
+    dp = [float(items[i][3]) for i in range(n)]
+    parent = [-1] * n
+    for i in range(n):
+        _, si, _ei, wi = items[i]
+        for j in range(i):
+            _, _sj, ej, _wj = items[j]
+            if ej < si and dp[j] + wi > dp[i]:
+                dp[i] = dp[j] + wi
+                parent[i] = j
+    best_end = max(range(n), key=lambda i: dp[i])
+    chosen: List[int] = []
+    cur = best_end
+    while cur != -1:
+        chosen.append(items[cur][0])
+        cur = parent[cur]
+    chosen.reverse()
+    return chosen
+
+
 def align_decoded_page_to_candidates(
     decoded_bekern: str,
     candidates: Sequence[Dict[str, Any]],
     *,
-    min_sys_score: float = 0.55,
+    min_sys_score: float = 0.60,
     min_pitch_score: float = 0.50,
     min_dp_margin: float = 0.03,
     min_cand_margin: float = 0.06,
     min_systems: int = 1,
+    enforce_bar_skew: bool = True,
 ) -> Dict[str, Any]:
     """Align a decoded bekern page against 1+ digital MusicXML candidates/parts via monotonic DP.
 
@@ -155,7 +247,8 @@ def align_decoded_page_to_candidates(
       - cand_id: str
       - xml_bytes: bytes (or pre-extracted 'measures': List[MeasureSignature])
       - optional part_id: str
-    Enforces strict score floor, within-candidate DP margin, AND runner-up candidate decoy margin.
+    Enforces strict score floor (>=0.60), within-candidate DP margin, runner-up decoy margin,
+    and non-final system bar-count skew guard (max/min < 2.0).
     """
     sys_strs = split_decoded_systems(decoded_bekern)
     if len(sys_strs) < min_systems:
@@ -165,7 +258,7 @@ def align_decoded_page_to_candidates(
     if not sys_sigs or all(len(s.melody_pitches) < 3 for s in sys_sigs):
         return {"accepted": False, "reason": "empty_decoded_pitch_stream"}
 
-    scored: List[Tuple[float, Dict[str, Any], ag.AlignmentResult]] = []
+    scored: List[Tuple[float, Dict[str, Any], ag.AlignmentResult, int]] = []
     for cand in candidates:
         measures = cand.get("measures")
         if measures is None:
@@ -175,13 +268,13 @@ def align_decoded_page_to_candidates(
         aln = ag.align_systems_to_measures(sys_sigs, measures)
         if aln is None:
             continue
-        scored.append((float(aln.mean_sys_score), cand, aln))
+        scored.append((float(aln.mean_sys_score), cand, aln, len(measures)))
 
     if not scored:
         return {"accepted": False, "reason": "no_valid_dp_alignment"}
 
     scored.sort(key=lambda x: x[0], reverse=True)
-    best_score, best_cand, best_aln = scored[0]
+    best_score, best_cand, best_aln, total_measures = scored[0]
     runner_up_score = scored[1][0] if len(scored) >= 2 else 0.0
     cand_margin = best_score - runner_up_score if len(scored) >= 2 else 1.0
 
@@ -216,20 +309,191 @@ def align_decoded_page_to_candidates(
             "mean_sys_score": round(best_score, 4),
         }
 
+    mranges = [[int(a), int(b)] for a, b in best_aln.measure_ranges]
+    if enforce_bar_skew:
+        skew_bad, skew_ratio = has_extreme_bar_skew(mranges, total_work_measures=total_measures)
+        if skew_bad:
+            return {
+                "accepted": False,
+                "reason": f"extreme_bar_skew({skew_ratio:.2f}>=2.0)",
+                "best_cand_id": best_cand["cand_id"],
+                "mean_sys_score": round(best_score, 4),
+                "measure_ranges": mranges,
+            }
+
     return {
         "accepted": True,
         "reason": "ok",
         "winning_cand_id": best_cand["cand_id"],
         "winning_part_id": best_cand.get("part_id"),
         "winning_title": best_cand.get("title", ""),
-        "measure_ranges": [[int(a), int(b)] for a, b in best_aln.measure_ranges],
+        "measure_ranges": mranges,
+        "total_work_measures": total_measures,
         "mean_sys_score": round(float(best_aln.mean_sys_score), 4),
         "min_sys_score": round(float(best_aln.min_sys_score), 4),
         "min_pitch_score": round(float(best_aln.min_pitch_score), 4),
         "dp_margin": round(float(best_aln.dp_margin), 4),
         "cand_margin": round(float(cand_margin), 4),
         "n_candidates_evaluated": len(scored),
+        "alignment_pass": "pass1_global",
     }
+
+
+def resolve_work_global_monotonic(
+    work_pages: Sequence[Dict[str, Any]],
+    *,
+    min_sys_score: float = 0.60,
+    min_pitch_score: float = 0.50,
+    min_dp_margin: float = 0.03,
+    min_cand_margin: float = 0.06,
+    anchor_min_sys_score: float = 0.65,
+    anchor_min_dp_margin: float = 0.05,
+    max_gap_bars: int = 40,
+) -> Tuple[List[Dict[str, Any]], Counter[str]]:
+    """Whole-work 2-pass global monotonic DP + strict cross-page non-overlap enforcement.
+
+    Each item in `work_pages` must have:
+      - job: Dict (with 'stem', 'image', ...)
+      - decoded: str
+      - resolved_cands: List[Dict] (with 'cand_id', 'xml_bytes', 'measures', 'title', 'part_id')
+    Returns `(accepted_entries, rej_reasons)` where each accepted entry has `'job'`, `'aln'`, `'win_cand'`.
+    """
+    rej: Counter[str] = Counter()
+    # Sort pages in true folio order (c001..cN)
+    ordered = sorted(work_pages, key=lambda wp: _folio_sort_key(wp["job"]["stem"]))
+    n = len(ordered)
+    pass1_alns: List[Optional[Dict[str, Any]]] = [None] * n
+    cand_maps: List[Dict[str, Dict[str, Any]]] = [
+        {c["cand_id"]: c for c in wp["resolved_cands"]} for wp in ordered
+    ]
+
+    # Pass 1: per-page global alignment
+    for i, wp in enumerate(ordered):
+        aln = align_decoded_page_to_candidates(
+            wp["decoded"],
+            wp["resolved_cands"],
+            min_sys_score=min_sys_score,
+            min_pitch_score=min_pitch_score,
+            min_dp_margin=min_dp_margin,
+            min_cand_margin=min_cand_margin,
+        )
+        if aln.get("accepted"):
+            pass1_alns[i] = aln
+        else:
+            rej[str(aln.get("reason", "rejected")).split("(")[0]] += 1
+
+    # Select high-confidence strictly non-overlapping monotonic anchors per winning_cand_id
+    anchors_by_cand: Dict[str, List[int]] = {}
+    cand_ids = sorted({a["winning_cand_id"] for a in pass1_alns if a is not None})
+    for cid in cand_ids:
+        raw_anch = []
+        for i, a in enumerate(pass1_alns):
+            if (
+                a is not None
+                and a["winning_cand_id"] == cid
+                and float(a["min_sys_score"]) >= anchor_min_sys_score
+                and float(a["dp_margin"]) >= anchor_min_dp_margin
+            ):
+                s_bar = int(a["measure_ranges"][0][0])
+                e_bar = int(a["measure_ranges"][-1][1])
+                raw_anch.append((i, s_bar, e_bar, float(a["mean_sys_score"])))
+        kept_idx = _select_best_monotonic_nonoverlapping(raw_anch)
+        anchors_by_cand[cid] = kept_idx
+        for i in kept_idx:
+            if pass1_alns[i] is not None:
+                pass1_alns[i]["alignment_pass"] = "pass1_anchor"
+
+    # Pass 2: Bracketed interpolation rescue for unaligned pages strictly between two consecutive anchors
+    for cid, anch_idxs in anchors_by_cand.items():
+        if len(anch_idxs) < 2:
+            continue
+        for k in range(len(anch_idxs) - 1):
+            i_prev, i_next = anch_idxs[k], anch_idxs[k + 1]
+            if i_next - i_prev <= 1:
+                continue
+            a_prev = pass1_alns[i_prev]
+            a_next = pass1_alns[i_next]
+            assert a_prev is not None and a_next is not None
+            gap_start = int(a_prev["measure_ranges"][-1][1]) + 1
+            gap_end = int(a_next["measure_ranges"][0][0]) - 1
+            gap_len = gap_end - gap_start + 1
+            if gap_len < 1 or gap_len > max_gap_bars:
+                continue
+
+            for j in range(i_prev + 1, i_next):
+                if pass1_alns[j] is not None:
+                    continue
+                cand = cand_maps[j].get(cid)
+                if cand is None or not cand.get("measures"):
+                    continue
+                all_measures = cand["measures"]
+                if gap_start < 1 or gap_end > len(all_measures):
+                    continue
+                sys_strs = split_decoded_systems(ordered[j]["decoded"])
+                if not sys_strs:
+                    continue
+                sys_sigs = [ag.parse_bekern_system_signature(s, sys_idx=si) for si, s in enumerate(sys_strs)]
+                if not sys_sigs or all(len(s.melody_pitches) < 3 for s in sys_sigs):
+                    continue
+                sliced_measures = all_measures[gap_start - 1 : gap_end]
+                aln_sub = ag.align_systems_to_measures(sys_sigs, sliced_measures)
+                if aln_sub is None:
+                    continue
+                if float(aln_sub.min_sys_score) < min_sys_score or float(aln_sub.min_pitch_score) < min_pitch_score:
+                    continue
+                # Remap 1-based local slice ranges back to global 1-based XML measure numbers
+                offset = gap_start - 1
+                global_ranges = [[int(a) + offset, int(b) + offset] for a, b in aln_sub.measure_ranges]
+                if global_ranges[0][0] < gap_start or global_ranges[-1][1] > gap_end:
+                    continue
+                skew_bad, _ = has_extreme_bar_skew(global_ranges, total_work_measures=len(all_measures))
+                if skew_bad:
+                    continue
+                pass1_alns[j] = {
+                    "accepted": True,
+                    "reason": "ok",
+                    "winning_cand_id": cid,
+                    "winning_part_id": cand.get("part_id"),
+                    "winning_title": cand.get("title", ""),
+                    "measure_ranges": global_ranges,
+                    "total_work_measures": len(all_measures),
+                    "mean_sys_score": round(float(aln_sub.mean_sys_score), 4),
+                    "min_sys_score": round(float(aln_sub.min_sys_score), 4),
+                    "min_pitch_score": round(float(aln_sub.min_pitch_score), 4),
+                    "dp_margin": round(float(aln_sub.dp_margin), 4),
+                    "cand_margin": 1.0,
+                    "n_candidates_evaluated": 1,
+                    "alignment_pass": "pass2_bracketed",
+                }
+
+    # Final strict cross-page non-overlapping monotonic enforcement per winning_cand_id
+    accepted: List[Dict[str, Any]] = []
+    all_cids = sorted({a["winning_cand_id"] for a in pass1_alns if a is not None})
+    kept_global: set[int] = set()
+    for cid in all_cids:
+        cand_items = []
+        for i, a in enumerate(pass1_alns):
+            if a is not None and a["winning_cand_id"] == cid:
+                s_bar = int(a["measure_ranges"][0][0])
+                e_bar = int(a["measure_ranges"][-1][1])
+                # Slight bonus for pass1_anchor so anchors win ties cleanly
+                bonus = 0.05 if a.get("alignment_pass") == "pass1_anchor" else 0.0
+                cand_items.append((i, s_bar, e_bar, float(a["mean_sys_score"]) + bonus))
+        chosen = set(_select_best_monotonic_nonoverlapping(cand_items))
+        for i, _, _, _ in cand_items:
+            if i not in chosen:
+                rej["cross_page_overlap_dropped"] += 1
+        kept_global.update(chosen)
+
+    for i in sorted(kept_global):
+        a = pass1_alns[i]
+        assert a is not None
+        accepted.append({
+            "job": ordered[i]["job"],
+            "aln": a,
+            "win_cand": cand_maps[i][a["winning_cand_id"]],
+        })
+    return accepted, rej
 
 
 def verify_bekern_rust_roundtrip(bekern_paths: Sequence[Path]) -> Tuple[bool, str]:
@@ -885,7 +1149,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     )
     ap.add_argument("--out-jsonl", type=Path, default=Path(r"D:\tmp\symbolic_hw_gold\gold_pages.jsonl"))
     ap.add_argument("--max-pages", type=int, default=5000)
-    ap.add_argument("--min-sys-score", type=float, default=0.55)
+    ap.add_argument("--min-sys-score", type=float, default=0.60)
     ap.add_argument("--min-pitch-score", type=float, default=0.50)
     ap.add_argument("--min-dp-margin", type=float, default=0.03)
     ap.add_argument("--min-cand-margin", type=float, default=0.06)
@@ -944,74 +1208,93 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     xml_cache: Dict[str, Tuple[bytes, Any]] = {}
     promoted: List[Dict[str, Any]] = []
     rej_reasons: Counter[str] = Counter()
+
+    # Group jobs by work_group so each work gets whole-work 2-pass global monotonic DP + non-overlap enforcement
+    jobs_by_work: Dict[str, List[Dict[str, Any]]] = {}
     for job in jobs:
-        pred_file = preds_cache_dir / f"{job['stem']}.bekern.txt"
-        if pred_file.is_file():
-            decoded = pred_file.read_text(encoding="utf-8").strip()
-        elif model is not None:
-            decoded = _decode_image_gpu(job["image"], model, cfg, device, eval_mod, decode_args)
-            pred_file.write_text(decoded, encoding="utf-8")
-        else:
-            rej_reasons["missing_cached_pred"] += 1
+        jobs_by_work.setdefault(job["work_group"], []).append(job)
+
+    for work_group, w_jobs in jobs_by_work.items():
+        work_pages: List[Dict[str, Any]] = []
+        for job in sorted(w_jobs, key=lambda j: _folio_sort_key(j["stem"])):
+            is_hole, _hole_frac = has_black_cutout_hole(job["image"])
+            if is_hole:
+                rej_reasons["black_cutout_hole"] += 1
+                continue
+
+            pred_file = preds_cache_dir / f"{job['stem']}.bekern.txt"
+            if pred_file.is_file():
+                decoded = pred_file.read_text(encoding="utf-8").strip()
+            elif model is not None:
+                decoded = _decode_image_gpu(job["image"], model, cfg, device, eval_mod, decode_args)
+                pred_file.write_text(decoded, encoding="utf-8")
+            else:
+                rej_reasons["missing_cached_pred"] += 1
+                continue
+
+            # Lazily load & cache XML bytes + extracted measures per unique digital score path
+            resolved_cands: List[Dict[str, Any]] = []
+            for c in job["candidates"]:
+                if c.get("xml_bytes") is not None and c.get("measures") is not None:
+                    resolved_cands.append(c)
+                    continue
+                xp = c.get("xml_path")
+                if xp is None:
+                    continue
+                xk = str(xp)
+                if xk not in xml_cache:
+                    try:
+                        xb = _load_xml_or_mxl_bytes(Path(xp))
+                        ms, _ = ag.extract_mxl_measures(xb)
+                        xml_cache[xk] = (xb, ms)
+                    except Exception:
+                        xml_cache[xk] = (b"", None)
+                xb, ms = xml_cache[xk]
+                if not xb or not ms:
+                    continue
+                rc = dict(c)
+                rc["xml_bytes"] = xb
+                rc["measures"] = ms
+                resolved_cands.append(rc)
+
+            if not resolved_cands:
+                rej_reasons["no_parseable_xml"] += 1
+                continue
+
+            work_pages.append({"job": job, "decoded": decoded, "resolved_cands": resolved_cands})
+
+        if not work_pages:
             continue
 
-        # Lazily load & cache XML bytes + extracted measures per unique digital score path
-        resolved_cands: List[Dict[str, Any]] = []
-        for c in job["candidates"]:
-            if c.get("xml_bytes") is not None and c.get("measures") is not None:
-                resolved_cands.append(c)
-                continue
-            xp = c.get("xml_path")
-            if xp is None:
-                continue
-            xk = str(xp)
-            if xk not in xml_cache:
-                try:
-                    xb = _load_xml_or_mxl_bytes(Path(xp))
-                    ms, _ = ag.extract_mxl_measures(xb)
-                    xml_cache[xk] = (xb, ms)
-                except Exception:
-                    xml_cache[xk] = (b"", None)
-            xb, ms = xml_cache[xk]
-            if not xb or not ms:
-                continue
-            rc = dict(c)
-            rc["xml_bytes"] = xb
-            rc["measures"] = ms
-            resolved_cands.append(rc)
-
-        if not resolved_cands:
-            rej_reasons["no_parseable_xml"] += 1
-            continue
-
-        aln = align_decoded_page_to_candidates(
-            decoded,
-            resolved_cands,
+        accepted_entries, w_rej = resolve_work_global_monotonic(
+            work_pages,
             min_sys_score=args.min_sys_score,
             min_pitch_score=args.min_pitch_score,
             min_dp_margin=args.min_dp_margin,
             min_cand_margin=args.min_cand_margin,
         )
-        if not aln.get("accepted"):
-            rej_reasons[str(aln.get("reason", "rejected")).split("(")[0]] += 1
-            continue
+        rej_reasons.update(w_rej)
 
-        win_cand = next(c for c in resolved_cands if c["cand_id"] == aln["winning_cand_id"])
-        row, msg = promote_aligned_page(
-            img_path=job["image"],
-            xml_bytes=win_cand["xml_bytes"],
-            aln=aln,
-            out_dir=out_dir,
-            page_stem=job["stem"],
-            source_archive=job["source_archive"],
-            era=job["era"],
-            license_str=job["license"],
-            work_group=job["work_group"],
-        )
-        if row is not None:
-            promoted.append(row)
-        else:
-            rej_reasons[msg.split(":")[0]] += 1
+        for ent in accepted_entries:
+            job = ent["job"]
+            aln = ent["aln"]
+            win_cand = ent["win_cand"]
+            row, msg = promote_aligned_page(
+                img_path=job["image"],
+                xml_bytes=win_cand["xml_bytes"],
+                aln=aln,
+                out_dir=out_dir,
+                page_stem=job["stem"],
+                source_archive=job["source_archive"],
+                era=job["era"],
+                license_str=job["license"],
+                work_group=job["work_group"],
+            )
+            if row is not None:
+                row["alignment_pass"] = aln.get("alignment_pass", "pass1_global")
+                promoted.append(row)
+            else:
+                rej_reasons[msg.split(":")[0]] += 1
 
     tmp_jsonl = args.out_jsonl.with_suffix(".jsonl.tmp")
     with tmp_jsonl.open("w", encoding="utf-8") as fh:

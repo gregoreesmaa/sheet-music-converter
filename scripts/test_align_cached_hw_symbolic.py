@@ -307,3 +307,101 @@ def test_load_pool_jobs_onb_pdm_nifc_guardrails_and_dedup(tmp_path: Path, monkey
     assert len(nifc_jobs) == 1
     assert nifc_jobs[0]["work_group"] == "nifc_new_work"
     assert nifc_jobs[0]["era"] == "20c_21c"
+
+
+def test_hwsplit_qa_guards_black_cutout_and_bar_skew(tmp_path: Path):
+    """Verify HWSplit-QA guards: black scissor cut-out hole (>5% interior) & extreme bar-count skew."""
+    from PIL import Image, ImageDraw
+
+    # 1. Clean manuscript page with thin dark staff lines -> MUST NOT trigger black cutout hole
+    clean_p = tmp_path / "clean_page.jpg"
+    im_clean = Image.new("RGB", (400, 500), (242, 236, 224))
+    dr = ImageDraw.Draw(im_clean)
+    for y in range(60, 440, 12):
+        dr.line([(30, y), (370, y)], fill=(25, 22, 20), width=1)
+    im_clean.save(clean_p)
+    is_hole, frac = ahs.has_black_cutout_hole(clean_p)
+    assert is_hole is False, f"False positive on clean staff lines: frac={frac}"
+
+    # 2. Berg c036-style large solid black rectangle (>5% interior area) -> MUST trigger
+    hole_p = tmp_path / "berg_c036_hole.jpg"
+    im_hole = im_clean.copy()
+    dr2 = ImageDraw.Draw(im_hole)
+    dr2.rectangle([120, 80, 320, 220], fill=(8, 8, 8))
+    im_hole.save(hole_p)
+    is_hole2, frac2 = ahs.has_black_cutout_hole(hole_p)
+    assert is_hole2 is True and frac2 >= 0.05
+
+    # 3. Extreme bar skew ([6, 7, 3] on non-final page -> 7/3 = 2.33 >= 2.0 -> reject!)
+    bad_skew, ratio = ahs.has_extreme_bar_skew([[1, 6], [7, 13], [14, 16]], total_work_measures=40)
+    assert bad_skew is True and ratio >= 2.0
+    # Balanced page ([4, 4, 4]) -> pass!
+    ok_skew, _ = ahs.has_extreme_bar_skew([[1, 4], [5, 8], [9, 12]], total_work_measures=40)
+    assert ok_skew is False
+    # Legitimate short final coda on last page of work ([4, 4, 2] ending at bar 10/10) -> pass!
+    coda_skew, _ = ahs.has_extreme_bar_skew([[1, 4], [5, 8], [9, 10]], total_work_measures=10)
+    assert coda_skew is False
+
+
+def test_whole_work_pass1_anchors_pass2_bracketed_rescue_and_nonoverlap():
+    """Verify Pass 1 monotonic anchors + Pass 2 bracketed rescue (strophic repeat ambiguity!) + strict non-overlap."""
+    # Build a 24-bar score with an EXACT strophic repeat: bars 9..16 == bars 17..24 (so global DP on bars 9..16 has dp_margin=0!)
+    b1_8 = _gen_distinct_part_bars(8, seed=701, base_oct=4)
+    b9_16 = _gen_distinct_part_bars(8, seed=702, base_oct=4)
+    b17_24 = list(b9_16)  # Exact strophic repeat!
+    b25_32 = _gen_distinct_part_bars(8, seed=703, base_oct=4)
+    all_bars = b1_8 + b9_16 + b17_24 + b25_32  # 32 bars total
+    xml_bytes = _make_multipart_score_xml([("P1", "Voice", all_bars)])
+    measures, _ = ahs.ag.extract_mxl_measures(xml_bytes)
+    cand = {"cand_id": "strophic_song", "part_id": "P1", "title": "Strophic Song", "xml_bytes": xml_bytes, "measures": measures}
+
+    # Folio c001 = bars [1..4], [5..8] (unique -> Pass 1 Anchor!)
+    # Folio c002 = bars [9..12], [13..16] (identical to 17..24 -> FAILS Pass 1 dp_margin=0, RESCUED by Pass 2 bracket!)
+    # Folio c003 = bars [17..20], [21..24] (overlap test: we also test c004 = [25..28], [29..32] Pass 1 Anchor!)
+    dec_c1 = _render_noisy_bekern_systems(all_bars, [(1, 4), (5, 8)], noise_rate=0.05, seed=1)
+    dec_c2 = _render_noisy_bekern_systems(all_bars, [(9, 12), (13, 16)], noise_rate=0.05, seed=2)
+    dec_c4 = _render_noisy_bekern_systems(all_bars, [(25, 28), (29, 32)], noise_rate=0.05, seed=4)
+
+    # Confirm c002 alone fails Pass 1 because of strophic repeat ambiguity (dp_margin == 0)
+    p1_c2 = ahs.align_decoded_page_to_candidates(dec_c2, [cand])
+    assert p1_c2["accepted"] is False and "low_dp_margin" in p1_c2["reason"]
+
+    # Now run whole-work 2-pass global monotonic DP on [c001, c002, c004] (gap between c001 end=8 and c004 start=25 is 16 bars <= 40)
+    # Wait: inside [9..24] there are STILL two identical copies, so let's bracket c002 between c001 (1..8) and c003 (17..24) with c003 distinct!
+    b17_24_distinct = _gen_distinct_part_bars(8, seed=704, base_oct=4)
+    # Put the strophic copy of b9_16 AFTER c003 at bars 25..32!
+    all_bars2 = b1_8 + b9_16 + b17_24_distinct + list(b9_16)
+    xml_bytes2 = _make_multipart_score_xml([("P1", "Voice", all_bars2)])
+    measures2, _ = ahs.ag.extract_mxl_measures(xml_bytes2)
+    cand2 = {"cand_id": "strophic_song2", "part_id": "P1", "title": "Strophic Song 2", "xml_bytes": xml_bytes2, "measures": measures2}
+
+    dec_a1 = _render_noisy_bekern_systems(all_bars2, [(1, 4), (5, 8)], noise_rate=0.05, seed=1)
+    dec_mid = _render_noisy_bekern_systems(all_bars2, [(9, 12), (13, 16)], noise_rate=0.05, seed=2)
+    dec_a2 = _render_noisy_bekern_systems(all_bars2, [(17, 20), (21, 24)], noise_rate=0.05, seed=3)
+    # Overlapping duplicate folio c003b claiming [19..22],[23..26] (overlaps c003 [17..24]!)
+    dec_ov = _render_noisy_bekern_systems(all_bars2, [(19, 22), (23, 26)], noise_rate=0.12, seed=5)
+
+    # Confirm dec_mid fails Pass 1 due to strophic copy at 25..32
+    assert ahs.align_decoded_page_to_candidates(dec_mid, [cand2])["accepted"] is False
+
+    work_pages = [
+        {"job": {"stem": "work_c001"}, "decoded": dec_a1, "resolved_cands": [cand2]},
+        {"job": {"stem": "work_c002"}, "decoded": dec_mid, "resolved_cands": [cand2]},
+        {"job": {"stem": "work_c003"}, "decoded": dec_a2, "resolved_cands": [cand2]},
+        {"job": {"stem": "work_c004"}, "decoded": dec_ov, "resolved_cands": [cand2]},
+    ]
+    accepted, rej = ahs.resolve_work_global_monotonic(work_pages)
+    stems = [e["job"]["stem"] for e in accepted]
+    assert "work_c001" in stems and "work_c002" in stems and "work_c003" in stems
+    # c002 was rescued by Pass 2 bracketed interpolation with exact bars [[9, 12], [13, 16]]!
+    ent_c2 = next(e for e in accepted if e["job"]["stem"] == "work_c002")
+    assert ent_c2["aln"]["alignment_pass"] == "pass2_bracketed"
+    assert ent_c2["aln"]["measure_ranges"] == [[9, 12], [13, 16]]
+    # Strict cross-page non-overlap guaranteed (overlapping c004 dropped!)
+    assert "work_c004" not in stems
+    prev_end = 0
+    for e in accepted:
+        s_bar = e["aln"]["measure_ranges"][0][0]
+        e_bar = e["aln"]["measure_ranges"][-1][1]
+        assert s_bar > prev_end
+        prev_end = e_bar
