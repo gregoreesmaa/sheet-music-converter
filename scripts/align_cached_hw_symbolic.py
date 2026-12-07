@@ -998,13 +998,25 @@ def promote_aligned_page(
 
 
 def _load_xml_or_mxl_bytes(path: Path) -> bytes:
+    import hashlib
     import zipfile
-    if path.suffix.lower() == ".mxl":
+    suf = path.suffix.lower()
+    if suf == ".mxl":
         with zipfile.ZipFile(path, "r") as zf:
             xml_names = [n for n in zf.namelist() if n.endswith(".xml") and "META-INF" not in n]
             if not xml_names:
                 raise ValueError(f"No XML inside MXL: {path}")
             return zf.read(xml_names[0])
+    if suf == ".krn":
+        cache_dir = Path(r"D:\tmp\rerender_full\tmp\krn_xml_cache")
+        cache_dir.mkdir(parents=True, exist_ok=True)
+        h = hashlib.sha256(str(path).encode("utf-8")).hexdigest()[:16]
+        out_xml = cache_dir / f"{path.stem}_{h}.musicxml"
+        if not out_xml.is_file():
+            import music21
+            sc = music21.converter.parseData(path.read_text(encoding="utf-8", errors="ignore"), format="humdrum")
+            sc.write("musicxml", fp=str(out_xml))
+        return out_xml.read_bytes()
     return path.read_bytes()
 
 
@@ -1077,31 +1089,72 @@ def _load_pool_jobs(pool: str, max_pages: int, *, lazy_xml: bool = False) -> Lis
             if not ln.strip() or len(jobs) >= max_pages:
                 break
             r = json.loads(ln)
-            im_p = Path(str(r.get("image") or ""))
-            if not im_p.is_file():
+            # Support BOTH page-level rows (`image` + `candidates`) and work-level rows (`pages` + `digital_path`/`digital_candidates`)
+            raw_pages: List[str] = []
+            if r.get("image"):
+                raw_pages = [str(r["image"])]
+            elif r.get("pages"):
+                for pg in r["pages"]:
+                    raw_pages.append(str(pg["file"] if isinstance(pg, dict) else pg))
+            if not raw_pages:
                 continue
-            probe = {"image": r.get("stem", ""), "group": r.get("work_group", ""), "title": r.get("stem", "")}
-            if _is_blocked_text(r.get("stem"), r.get("work_group"), r.get("license")) or awv.check_eval_blocklist(probe) or awv.check_vault60_blocklist(probe, vault_bl):
+
+            wid = str(r.get("work_group") or r.get("job_id") or r.get("work_id") or default_group)
+            title = str(r.get("title") or r.get("digital_title") or wid)
+            comp = str(r.get("composer") or "")
+            probe = {"image": r.get("stem", wid), "group": wid, "title": title, "composer": comp}
+            if (
+                _is_blocked_text(r.get("stem"), wid, title, comp, r.get("license"), r.get("digital_license"), r.get("source_url"))
+                or awv.check_eval_blocklist(probe)
+                or awv.check_vault60_blocklist(probe, vault_bl)
+            ):
                 continue
+
             cands = []
-            for c in r.get("candidates") or []:
+            raw_cands = list(r.get("candidates") or [])
+            if not raw_cands:
+                if r.get("digital_path"):
+                    raw_cands.append({"cand_id": str(r.get("digital_work_id") or wid), "title": title, "digital_path": r["digital_path"]})
+                for dc in r.get("digital_candidates") or []:
+                    if isinstance(dc, dict) and (dc.get("digital_path") or dc.get("path")):
+                        raw_cands.append({
+                            "cand_id": str(dc.get("digital_work_id") or dc.get("id") or Path(str(dc.get("digital_path") or dc.get("path"))).stem),
+                            "title": str(dc.get("title") or title),
+                            "digital_path": str(dc.get("digital_path") or dc.get("path")),
+                        })
+            seen_xp: set[str] = set()
+            for c in raw_cands:
                 xp = Path(str(c.get("digital_path") or c.get("xml_path") or ""))
                 if not xp.is_file():
                     xp = Path(str(c.get("orig_digital_path") or ""))
+                if not xp.is_file() or str(xp).lower() in seen_xp:
+                    continue
+                seen_xp.add(str(xp).lower())
                 mc = _make_cand(str(c.get("cand_id") or xp.stem), str(c.get("title") or xp.stem), xp, c.get("part_id"))
                 if mc is not None:
                     cands.append(mc)
             if not cands:
                 continue
-            jobs.append({
-                "stem": str(r.get("stem") or im_p.stem),
-                "image": im_p,
-                "candidates": cands,
-                "source_archive": str(r.get("source_archive") or default_archive),
-                "era": _infer_era_from_composer_or_tag(r.get("era"), str(r.get("work_group") or "")),
-                "license": str(r.get("license") or "PDM-1.0"),
-                "work_group": str(r.get("work_group") or default_group),
-            })
+
+            era = _infer_era_from_composer_or_tag(r.get("era"), comp or wid)
+            archive = str(r.get("source_archive") or r.get("source_pool") or default_archive)
+            lic = "PDM-1.0" if "pdm" in str(r.get("license") or "PDM-1.0").lower() else str(r.get("license") or "PDM-1.0")
+            for p_str in raw_pages:
+                if len(jobs) >= max_pages:
+                    break
+                im_p = Path(p_str)
+                if not im_p.is_file():
+                    continue
+                stem = str(r.get("stem")) if (len(raw_pages) == 1 and r.get("stem")) else f"{wid}_{im_p.stem}"
+                jobs.append({
+                    "stem": stem,
+                    "image": im_p,
+                    "candidates": cands,
+                    "source_archive": archive,
+                    "era": era,
+                    "license": lic,
+                    "work_group": wid,
+                })
 
     if pool == "wien":
         imgs = sorted(WIEN_WR_IMG_DIR.glob("c*.jpg")) if WIEN_WR_IMG_DIR.is_dir() else []
