@@ -230,3 +230,80 @@ def test_load_pool_jobs_sbb_cached_handles_singular_upstream_id(tmp_path: Path, 
     assert len(jobs) == 2
     assert all(j["source_archive"] == "imslp_sbb_pdm" for j in jobs)
     assert all(len(j["candidates"]) == 1 for j in jobs)
+
+
+def test_load_pool_jobs_onb_pdm_nifc_guardrails_and_dedup(tmp_path: Path, monkeypatch):
+    """Verify onb_gold1 (NoC-NC + Berg excl), pdm_cached (k458/eval_overlap excl), and nifc_cached (wave dedup)."""
+    import json
+    from PIL import Image
+
+    xml_p = tmp_path / "score.musicxml"
+    xml_p.write_bytes(_make_multipart_score_xml([("P1", "Violin", _gen_distinct_part_bars(8, seed=3))]))
+
+    # 1. onb_gold1: 1 clean 20c work + 1 NoC-NC work + 10031AC9 (Berg already done)
+    onb_dir = tmp_path / "onb_gold1"
+    for mid in ("GOOD20C", "BADNC", "10031AC9"):
+        d = onb_dir / "canvases" / mid
+        d.mkdir(parents=True)
+        Image.new("RGB", (100, 140), (240, 240, 240)).save(d / "c001.jpg")
+    (onb_dir / "manifest_summary.json").write_text(
+        json.dumps({"GOOD20C": {"has_noc_nc": False}, "BADNC": {"has_noc_nc": True}, "10031AC9": {"has_noc_nc": False}}),
+        encoding="utf-8",
+    )
+    onb_cands = tmp_path / "onb_cands.jsonl"
+    onb_cands.write_text(
+        "\n".join(json.dumps({
+            "manifest_id": mid, "era": "20c", "main_title": f"Work {mid}", "persons": "Webern, Anton",
+            "matches": [{"license": "CC0-1.0", "corpus": "pdmx_cc0_pd", "score_id": "s1", "local_path": str(xml_p)}],
+        }) for mid in ("GOOD20C", "BADNC", "10031AC9")) + "\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(ahs, "ONB_GOLD1_DIR", onb_dir)
+    monkeypatch.setattr(ahs, "ONB_CANDS_JSONL", onb_cands)
+    onb_jobs = ahs._load_pool_jobs("onb_gold1", max_pages=10, lazy_xml=True)
+    assert len(onb_jobs) == 1
+    assert onb_jobs[0]["work_group"] == "onb_GOOD20C"
+    assert onb_jobs[0]["era"] == "20c_21c"
+
+    # 2. pdm_cached: 1 clean Schubert work + 1 Mozart K.458 eval-blocked work
+    pdm_dir = tmp_path / "pdm-openscore-hw"
+    (pdm_dir / "pages").mkdir(parents=True)
+    im1 = pdm_dir / "pages" / "p1.jpg"
+    im2 = pdm_dir / "pages" / "p2.jpg"
+    Image.new("RGB", (100, 140), (240, 240, 240)).save(im1)
+    Image.new("RGB", (100, 140), (240, 240, 240)).save(im2)
+    (pdm_dir / "manifest.jsonl").write_text(
+        "\n".join([
+            json.dumps({"slug": "schubert-lieder-clean", "composer": "Schubert, Franz", "title": "Clean Song", "rights": "PDM-1.0", "eval_overlap": False, "xml_path": str(xml_p), "page_paths": [str(im1)]}),
+            json.dumps({"slug": "mozart-k458-quartet", "composer": "Mozart, Wolfgang Amadeus", "title": "K.458", "rights": "PDM-1.0", "eval_overlap": False, "xml_path": str(xml_p), "page_paths": [str(im2)]}),
+        ]) + "\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(ahs, "PDM_CACHED_DIRS", (pdm_dir,))
+    pdm_jobs = ahs._load_pool_jobs("pdm_cached", max_pages=10, lazy_xml=True)
+    assert len(pdm_jobs) == 1
+    assert "schubert-lieder-clean" in pdm_jobs[0]["stem"]
+
+    # 3. nifc_cached: 1 new work + 1 already-harvested work in nifc_wave1
+    nifc_dir = tmp_path / "nifc-polish-hw"
+    (nifc_dir / "pages").mkdir(parents=True)
+    im_new = nifc_dir / "pages" / "new_work_p001.jpg"
+    im_old = nifc_dir / "pages" / "done_work_p001.jpg"
+    Image.new("RGB", (100, 140), (240, 240, 240)).save(im_new)
+    Image.new("RGB", (100, 140), (240, 240, 240)).save(im_old)
+    (nifc_dir / "manifest.jsonl").write_text(
+        "\n".join([
+            json.dumps({"status": "ok", "work_id": "new_work", "composer": "Szymanowski", "title": "Piece A", "krn_license": "CC-BY-4.0", "scan_license": "CC0", "xml_file": str(xml_p), "pages": [{"file": str(im_new)}]}),
+            json.dumps({"status": "ok", "work_id": "done_work", "composer": "Chopin", "title": "Piece B", "krn_license": "CC-BY-4.0", "scan_license": "CC0", "xml_file": str(xml_p), "pages": [{"file": str(im_old)}]}),
+        ]) + "\n",
+        encoding="utf-8",
+    )
+    done_root = tmp_path / "done_root"
+    (done_root / "nifc_wave1").mkdir(parents=True)
+    (done_root / "nifc_wave1" / "w1.jsonl").write_text(json.dumps({"work_id": "done_work", "image": str(im_old)}) + "\n", encoding="utf-8")
+    monkeypatch.setattr(ahs, "NIFC_POLISH_HW_DIR", nifc_dir)
+    monkeypatch.setattr(ahs, "NIFC_DONE_ROOT", done_root)
+    nifc_jobs = ahs._load_pool_jobs("nifc_cached", max_pages=10, lazy_xml=True)
+    assert len(nifc_jobs) == 1
+    assert nifc_jobs[0]["work_group"] == "nifc_new_work"
+    assert nifc_jobs[0]["era"] == "20c_21c"

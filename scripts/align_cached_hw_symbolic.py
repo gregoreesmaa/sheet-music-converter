@@ -57,12 +57,22 @@ WIEN_WR_IMG_DIR = Path(r"D:\tmp\imslp_sbb_wien_gold1\images\Wienbibliothek_MHc-5
 WIEN_WR_MXL_ROOT = Path(r"D:\tmp\openscore-lieder\scores\Schubert,_Franz\Winterreise,_D.911")
 ONB_BERG_IMG_DIR = Path(r"D:\tmp\onb_gold1\canvases\10031AC9")
 ONB_BERG_XML = Path(r"D:\tmp\onb_gold1\xml_cache\berg_op3_4st.musicxml")
+ONB_GOLD1_DIR = Path(r"D:\tmp\onb_gold1")
+ONB_CANDS_JSONL = Path(r"D:\tmp\onb_musman\onb_gold_candidates.jsonl")
 SBB_CACHED_IMG_DIR = Path(r"D:\tmp\imslp_sbb_wien_gold1\images")
 IMSLP_GOLD_CANDS = Path(r"D:\tmp\imslp_ppn_crosswalk\imslp_19c20c_gold_candidates.jsonl")
+PDM_CACHED_DIRS: Tuple[Path, ...] = (
+    Path(r"D:\tmp\pdm-bach-chopin-hw"),
+    Path(r"D:\tmp\pdm-openscore-hw"),
+    Path(r"D:\tmp\pdm-openscore-sq-hw"),
+)
+NIFC_POLISH_HW_DIR = Path(r"D:\tmp\nifc-polish-hw")
+NIFC_DONE_ROOT = Path(r"D:\tmp")
 NIFC_REPO = Path(r"D:\tmp\nifc_polish_scores\repo")
 
 ALLOW_DIGITAL_SOURCES = {"pdmx_curated", "openscore_lieder", "openscore_sq", "bach_chorales_fb", "nifc_chopin"}
 PARTBOOK_SIGLA = {"PL-CZ", "PL-KK", "PL-STAB"}
+BLOCKED_SUBSTRINGS = ("gallica", "bnf.fr", "by-nc", "noc-nc", "non-commercial", "dcml", "openewld", "muscima", "mozart-k458", "k458", "k.458")
 
 
 # ---------------------------------------------------------------------------
@@ -500,10 +510,67 @@ def _load_xml_or_mxl_bytes(path: Path) -> bytes:
     return path.read_bytes()
 
 
-def _load_pool_jobs(pool: str, max_pages: int) -> List[Dict[str, Any]]:
+def _infer_era_from_composer_or_tag(era_raw: Any, composer: str = "") -> str:
+    s = str(era_raw or "").lower()
+    if "20c" in s or "21c" in s or "1900" in s:
+        return "20c_21c"
+    if "19c" in s or "1800" in s:
+        return "19c"
+    if "18c" in s or "17c" in s or "1700" in s:
+        return "<=18c"
+    comp = str(composer or "").lower()
+    if any(k in comp for k in ("berg", "mahler", "schoenberg", "webern", "bartok", "bartók", "stravinsky", "debussy", "ravel", "scriabin", "rachmanin", "prokofiev", "shostakovich", "elgar", "puccini", "strauss", "szymanowski", "karlowicz", "karłowicz", "noskowski", "paderewski")):
+        return "20c_21c"
+    if any(k in comp for k in ("bach", "mozart", "haydn", "handel", "händel", "vivaldi", "telemann", "scarlatti", "couperin", "gluck", "pergolesi")):
+        return "<=18c"
+    return "19c"
+
+
+def _is_blocked_text(*vals: Any) -> bool:
+    blob = " ".join(str(v or "") for v in vals).lower()
+    return any(tok in blob for tok in BLOCKED_SUBSTRINGS)
+
+
+def _load_nifc_done_work_ids() -> set[str]:
+    done: set[str] = set()
+    for pat in ("nifc_wave*/*.jsonl", "nifc_anon_19c/*.jsonl"):
+        for jf in NIFC_DONE_ROOT.glob(pat):
+            try:
+                for ln in jf.read_text(encoding="utf-8", errors="ignore").splitlines():
+                    if not ln.strip():
+                        continue
+                    r = json.loads(ln)
+                    for k in ("work_id", "source_id", "group"):
+                        v = str(r.get(k) or "").strip().lower()
+                        if v:
+                            done.add(v)
+                    im = str(r.get("image") or "")
+                    if im:
+                        stem = Path(im).stem.lower()
+                        done.add(stem)
+                        if "_p" in stem:
+                            done.add(stem.rsplit("_p", 1)[0])
+            except Exception:
+                continue
+    return done
+
+
+def _load_pool_jobs(pool: str, max_pages: int, *, lazy_xml: bool = False) -> List[Dict[str, Any]]:
     """Build per-page alignment jobs (image + candidate digital XMLs + provenance) for a pool."""
     vault_bl = awv.load_vault60_blocklist()
     jobs: List[Dict[str, Any]] = []
+
+    def _make_cand(cand_id: str, title: str, xml_path: Path, part_id: Optional[str] = None) -> Optional[Dict[str, Any]]:
+        if not xml_path.is_file():
+            return None
+        if lazy_xml:
+            return {"cand_id": cand_id, "part_id": part_id, "title": title, "xml_path": xml_path}
+        try:
+            xb = _load_xml_or_mxl_bytes(xml_path)
+            ms, _ = ag.extract_mxl_measures(xb)
+        except Exception:
+            return None
+        return {"cand_id": cand_id, "part_id": part_id, "title": title, "xml_path": xml_path, "xml_bytes": xb, "measures": ms}
 
     if pool == "wien":
         imgs = sorted(WIEN_WR_IMG_DIR.glob("c*.jpg")) if WIEN_WR_IMG_DIR.is_dir() else []
@@ -511,17 +578,7 @@ def _load_pool_jobs(pool: str, max_pages: int) -> List[Dict[str, Any]]:
             list(WIEN_WR_MXL_ROOT.glob("0[1-9]_*/**/*.mxl"))
             + list(WIEN_WR_MXL_ROOT.glob("1[0-2]_*/**/*.mxl"))
         ))
-        cands = []
-        for mxl in mxls:
-            xb = _load_xml_or_mxl_bytes(mxl)
-            ms, _ = ag.extract_mxl_measures(xb)
-            cands.append({
-                "cand_id": f"wien_{mxl.parent.name}",
-                "part_id": None,
-                "title": mxl.parent.name,
-                "xml_bytes": xb,
-                "measures": ms,
-            })
+        cands = [c for mxl in mxls if (c := _make_cand(f"wien_{mxl.parent.name}", mxl.parent.name, mxl)) is not None]
         for im_p in imgs[:max_pages]:
             jobs.append({
                 "stem": f"wien_mhc5391_{im_p.stem}",
@@ -535,21 +592,13 @@ def _load_pool_jobs(pool: str, max_pages: int) -> List[Dict[str, Any]]:
 
     elif pool == "onb_berg":
         imgs = sorted(ONB_BERG_IMG_DIR.glob("*.*")) if ONB_BERG_IMG_DIR.is_dir() else []
-        if ONB_BERG_XML.is_file():
-            xb = ONB_BERG_XML.read_bytes()
-            ms, _ = ag.extract_mxl_measures(xb)
-            cands = [{
-                "cand_id": "onb_berg_op3_4st",
-                "part_id": None,
-                "title": "Berg String Quartet Op. 3",
-                "xml_bytes": xb,
-                "measures": ms,
-            }]
+        c = _make_cand("onb_berg_op3_4st", "Berg String Quartet Op. 3", ONB_BERG_XML)
+        if c is not None:
             for im_p in imgs[:max_pages]:
                 jobs.append({
                     "stem": f"onb_berg_op3_{im_p.stem}",
                     "image": im_p,
-                    "candidates": cands,
+                    "candidates": [c],
                     "source_archive": "onb_pdm",
                     "era": "20c_21c",
                     "license": "PDM-1.0",
@@ -557,7 +606,6 @@ def _load_pool_jobs(pool: str, max_pages: int) -> List[Dict[str, Any]]:
                 })
 
     elif pool == "sbb_cached":
-        # Match each cached SBB/BSB/SLUB work dir against its verified digital score from imslp_19c20c_gold_candidates.jsonl
         by_dir_key: Dict[str, Dict[str, Any]] = {}
         if IMSLP_GOLD_CANDS.is_file():
             for ln in IMSLP_GOLD_CANDS.read_text(encoding="utf-8").splitlines():
@@ -592,26 +640,17 @@ def _load_pool_jobs(pool: str, max_pages: int) -> List[Dict[str, Any]]:
             if matched_r is None:
                 continue
             dp = Path(matched_r["digital_path"])
-            try:
-                xb = _load_xml_or_mxl_bytes(dp)
-                ms, _ = ag.extract_mxl_measures(xb)
-            except Exception:
+            c = _make_cand(f"{wd.name}_{dp.stem}", matched_r.get("work_title", wd.name), dp)
+            if c is None:
                 continue
-            cands = [{
-                "cand_id": f"{wd.name}_{dp.stem}",
-                "part_id": None,
-                "title": matched_r.get("work_title", wd.name),
-                "xml_bytes": xb,
-                "measures": ms,
-            }]
-            era = "20c_21c" if "1900" in str(matched_r.get("era", "")) or "20c" in str(matched_r.get("era", "")) else "19c"
+            era = _infer_era_from_composer_or_tag(matched_r.get("era"), matched_r.get("composer", ""))
             for im_p in sorted(wd.glob("*.jpg")):
                 if len(jobs) >= max_pages:
                     break
                 jobs.append({
                     "stem": f"sbb_{wd.name}_{im_p.stem}",
                     "image": im_p,
-                    "candidates": cands,
+                    "candidates": [c],
                     "source_archive": f"imslp_{matched_r.get('library','sbb').lower()}_pdm",
                     "era": era,
                     "license": "PDM-1.0",
@@ -619,6 +658,198 @@ def _load_pool_jobs(pool: str, max_pages: int) -> List[Dict[str, Any]]:
                 })
             if len(jobs) >= max_pages:
                 break
+
+    elif pool == "onb_gold1":
+        # All remaining ÖNB works in D:\tmp\onb_gold1\canvases\ (excluding 10031AC9 Berg Op. 3 already done)
+        ms_path = ONB_GOLD1_DIR / "manifest_summary.json"
+        mf_sum = json.loads(ms_path.read_text(encoding="utf-8")) if ms_path.is_file() else {}
+        cands_by_mid: Dict[str, Dict[str, Any]] = {}
+        if ONB_CANDS_JSONL.is_file():
+            for ln in ONB_CANDS_JSONL.read_text(encoding="utf-8").splitlines():
+                if ln.strip():
+                    r = json.loads(ln)
+                    cands_by_mid[str(r.get("manifest_id", ""))] = r
+        # Dedup already promoted onb_wave1_gold.jsonl stems
+        done_onb_stems: set[str] = set()
+        w1_p = ONB_GOLD1_DIR / "onb_wave1_gold.jsonl"
+        if w1_p.is_file():
+            for ln in w1_p.read_text(encoding="utf-8").splitlines():
+                if ln.strip():
+                    done_onb_stems.add(Path(json.loads(ln).get("image", "")).stem.lower())
+
+        canv_root = ONB_GOLD1_DIR / "canvases"
+        mxl_dir = ONB_GOLD1_DIR / "pdmx_mxl"
+        xml_cache_dir = ONB_GOLD1_DIR / "xml_cache"
+        work_dirs = sorted(d for d in canv_root.iterdir() if d.is_dir()) if canv_root.is_dir() else []
+        for wd in work_dirs:
+            mid = wd.name
+            if mid == "10031AC9":
+                continue  # Already handled in onb_berg
+            ms = mf_sum.get(mid, {})
+            if ms.get("has_noc_nc") is True:
+                continue
+            cr = cands_by_mid.get(mid, {})
+            title = str(cr.get("main_title") or mid)
+            comp = str(cr.get("persons") or cr.get("composer_key") or "")
+            if _is_blocked_text(mid, title, comp, ms.get("rights")):
+                continue
+            probe = {"image": f"onb_{mid}_{title}", "group": f"onb_{mid}", "title": title, "composer": comp}
+            if awv.check_eval_blocklist(probe) or awv.check_vault60_blocklist(probe, vault_bl):
+                continue
+
+            # Resolve all commercial-clean candidate digital XML/MXL files for this manifest_id
+            xml_paths: List[Path] = []
+            seen_xp: set[str] = set()
+            for m in cr.get("matches") or []:
+                lic = str(m.get("license") or "").lower()
+                if "nc" in lic or "nd" in lic or "dcml" in str(m.get("corpus", "")).lower():
+                    continue
+                for cand_p in (
+                    mxl_dir / f"{Path(str(m.get('score_id', ''))).stem}.mxl",
+                    mxl_dir / f"{Path(str(m.get('local_path', ''))).stem}.mxl",
+                    Path(str(m.get("local_path", ""))),
+                ):
+                    if cand_p.is_file() and cand_p.suffix.lower() in (".mxl", ".musicxml", ".xml"):
+                        k = str(cand_p).lower()
+                        if k not in seen_xp:
+                            seen_xp.add(k)
+                            xml_paths.append(cand_p)
+                # Also check xml_cache by score_id prefix
+                sid = str(m.get("score_id") or "")
+                if sid and xml_cache_dir.is_dir():
+                    for xf in xml_cache_dir.glob(f"*{sid}*.musicxml"):
+                        k = str(xf).lower()
+                        if k not in seen_xp:
+                            seen_xp.add(k)
+                            xml_paths.append(xf)
+            if cr.get("composer_key") == "berg" and ONB_BERG_XML.is_file():
+                k = str(ONB_BERG_XML).lower()
+                if k not in seen_xp:
+                    seen_xp.add(k)
+                    xml_paths.append(ONB_BERG_XML)
+            if not xml_paths:
+                continue
+
+            work_cands = [
+                c for xp in xml_paths[:6]
+                if (c := _make_cand(f"onb_{mid}_{xp.stem}", title, xp)) is not None
+            ]
+            if not work_cands:
+                continue
+            era = _infer_era_from_composer_or_tag(cr.get("era"), comp)
+            for im_p in sorted(wd.glob("*.*")):
+                if im_p.suffix.lower() not in (".jpg", ".jpeg", ".png"):
+                    continue
+                if f"onb_{mid}_{im_p.stem}".lower() in done_onb_stems:
+                    continue
+                if len(jobs) >= max_pages:
+                    break
+                jobs.append({
+                    "stem": f"onb_{mid}_{im_p.stem}",
+                    "image": im_p,
+                    "candidates": work_cands,
+                    "source_archive": "onb_pdm",
+                    "era": era,
+                    "license": "PDM-1.0",
+                    "work_group": f"onb_{mid}",
+                })
+            if len(jobs) >= max_pages:
+                break
+
+    elif pool == "pdm_cached":
+        for pdir in PDM_CACHED_DIRS:
+            mf = pdir / "manifest.jsonl"
+            if not mf.is_file():
+                continue
+            for ln in mf.read_text(encoding="utf-8", errors="ignore").splitlines():
+                if not ln.strip():
+                    continue
+                r = json.loads(ln)
+                if r.get("eval_overlap"):
+                    continue
+                slug = str(r.get("slug") or "")
+                comp = str(r.get("composer") or "")
+                title = str(r.get("title") or r.get("work") or slug)
+                rights = str(r.get("rights") or r.get("license_raw") or "")
+                xml_lic = str(r.get("xml_license") or "")
+                if _is_blocked_text(slug, comp, title, rights, xml_lic):
+                    continue
+                probe = {"image": slug, "group": slug, "title": title, "composer": comp}
+                if awv.check_eval_blocklist(probe) or awv.check_vault60_blocklist(probe, vault_bl):
+                    continue
+                xp = Path(str(r.get("xml_path") or ""))
+                if not xp.is_file():
+                    xp = Path(str(r.get("openscore_mxl") or ""))
+                c = _make_cand(f"pdm_{slug}", title, xp)
+                if c is None:
+                    continue
+                era = _infer_era_from_composer_or_tag(r.get("era"), comp)
+                for pp_str in r.get("page_paths") or []:
+                    im_p = Path(pp_str)
+                    if not im_p.is_file():
+                        continue
+                    if len(jobs) >= max_pages:
+                        break
+                    jobs.append({
+                        "stem": f"pdm_{slug}_{im_p.stem}",
+                        "image": im_p,
+                        "candidates": [c],
+                        "source_archive": pdir.name,
+                        "era": era,
+                        "license": "PDM-1.0",
+                        "work_group": f"{pdir.name}_{slug}",
+                    })
+                if len(jobs) >= max_pages:
+                    break
+            if len(jobs) >= max_pages:
+                break
+
+    elif pool == "nifc_cached":
+        mf = NIFC_POLISH_HW_DIR / "manifest.jsonl"
+        done_ids = _load_nifc_done_work_ids()
+        if mf.is_file():
+            for ln in mf.read_text(encoding="utf-8", errors="ignore").splitlines():
+                if not ln.strip():
+                    continue
+                r = json.loads(ln)
+                if r.get("status") != "ok":
+                    continue
+                wid = str(r.get("work_id") or "")
+                if not wid or wid.lower() in done_ids:
+                    continue
+                comp = str(r.get("composer") or "")
+                title = str(r.get("title") or wid)
+                if _is_blocked_text(wid, comp, title, r.get("krn_license"), r.get("scan_license"), r.get("url_scan")):
+                    continue
+                probe = {"image": wid, "group": wid, "title": title, "composer": comp}
+                if awv.check_eval_blocklist(probe) or awv.check_vault60_blocklist(probe, vault_bl):
+                    continue
+                xf_raw = str(r.get("xml_file") or "")
+                xp = Path(xf_raw) if Path(xf_raw).is_absolute() else (NIFC_POLISH_HW_DIR / xf_raw)
+                c = _make_cand(f"nifc_{wid}", title, xp)
+                if c is None:
+                    continue
+                era = _infer_era_from_composer_or_tag(r.get("era"), comp)
+                for pg in r.get("pages") or []:
+                    pf_raw = pg.get("file") if isinstance(pg, dict) else str(pg)
+                    if not pf_raw:
+                        continue
+                    im_p = Path(pf_raw) if Path(pf_raw).is_absolute() else (NIFC_POLISH_HW_DIR / pf_raw)
+                    if not im_p.is_file() or im_p.stem.lower() in done_ids:
+                        continue
+                    if len(jobs) >= max_pages:
+                        break
+                    jobs.append({
+                        "stem": f"nifc_{im_p.stem}",
+                        "image": im_p,
+                        "candidates": [c],
+                        "source_archive": "nifc_polish_hw",
+                        "era": era,
+                        "license": "CC-BY-4.0",
+                        "work_group": f"nifc_{wid}",
+                    })
+                if len(jobs) >= max_pages:
+                    break
 
     return jobs[:max_pages]
 
@@ -645,30 +876,52 @@ def _decode_image_gpu(img_path: Path, model: Any, cfg: Any, device: Any, eval_mo
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
     ap = argparse.ArgumentParser(description="Symbolic GPU-Query / CPU-DP Aligner for Cached Real-HW GOLD Pools")
-    ap.add_argument("--checkpoint", type=Path, default=None, help="UniOMR checkpoint (e.g. EXP-L5c 400) for GPU decode")
+    ap.add_argument("--checkpoint", type=Path, default=None, help="UniOMR checkpoint (e.g. EXP-L5c 400 / iter27_s2 6k) for GPU decode")
     ap.add_argument("--preds-dir", type=Path, default=None, help="Optional dir of cached <stem>.bekern.txt predictions (CPU-only!)")
-    ap.add_argument("--pool", choices=["wien", "onb_berg", "sbb_cached", "nifc_partbooks", "all"], default="all")
+    ap.add_argument(
+        "--pool",
+        choices=["wien", "onb_berg", "sbb_cached", "onb_gold1", "pdm_cached", "nifc_cached", "nifc_partbooks", "all"],
+        default="all",
+    )
     ap.add_argument("--out-jsonl", type=Path, default=Path(r"D:\tmp\symbolic_hw_gold\gold_pages.jsonl"))
-    ap.add_argument("--max-pages", type=int, default=200)
+    ap.add_argument("--max-pages", type=int, default=5000)
     ap.add_argument("--min-sys-score", type=float, default=0.55)
     ap.add_argument("--min-pitch-score", type=float, default=0.50)
     ap.add_argument("--min-dp-margin", type=float, default=0.03)
     ap.add_argument("--min-cand-margin", type=float, default=0.06)
-    ap.add_argument("--dry-run", action="store_true", help="Inventory all target pools on disk without GPU decode")
+    ap.add_argument("--list-jobs", action="store_true", help="Fast CPU dry-run listing exact live job counts per pool without GPU decode")
+    ap.add_argument("--dry-run", action="store_true", help="Inventory target pools on disk without GPU decode")
     args = ap.parse_args(argv)
 
-    inv = discover_pool_inventory(args.pool)
-    print(json.dumps({"dry_run": bool(args.dry_run), "pool": args.pool, "inventory": inv}, indent=2, ensure_ascii=False))
+    all_runnable_pools = ["wien", "onb_berg", "sbb_cached", "onb_gold1", "pdm_cached", "nifc_cached"]
+    if args.list_jobs:
+        target_pools = all_runnable_pools if args.pool == "all" else [args.pool]
+        summary: Dict[str, Any] = {}
+        total_jobs = 0
+        for tp in target_pools:
+            p_jobs = _load_pool_jobs(tp, max_pages=args.max_pages, lazy_xml=True)
+            total_jobs += len(p_jobs)
+            summary[tp] = {
+                "jobs": len(p_jobs),
+                "unique_works": len({j["work_group"] for j in p_jobs}),
+                "by_era": dict(Counter(j["era"] for j in p_jobs)),
+            }
+        print(json.dumps({"list_jobs": True, "pool": args.pool, "total_jobs": total_jobs, "pools": summary}, indent=2, ensure_ascii=False))
+        return 0
+
     if args.dry_run:
+        inv_pool = args.pool if args.pool in ("wien", "onb_berg", "sbb_cached", "nifc_partbooks", "all") else "all"
+        inv = discover_pool_inventory(inv_pool)
+        print(json.dumps({"dry_run": True, "pool": args.pool, "inventory": inv}, indent=2, ensure_ascii=False))
         return 0
     if args.checkpoint is None and args.preds_dir is None:
-        print("[align-symbolic] Pass --checkpoint <ckpt.pt> or --preds-dir <dir> to run alignment (or --dry-run).", file=sys.stderr)
+        print("[align-symbolic] Pass --checkpoint <ckpt.pt> or --preds-dir <dir> to run alignment (or --list-jobs / --dry-run).", file=sys.stderr)
         return 2
 
-    target_pools = ["wien", "onb_berg", "sbb_cached"] if args.pool == "all" else [args.pool]
+    target_pools = all_runnable_pools if args.pool == "all" else [args.pool]
     jobs: List[Dict[str, Any]] = []
     for tp in target_pools:
-        jobs.extend(_load_pool_jobs(tp, max_pages=args.max_pages))
+        jobs.extend(_load_pool_jobs(tp, max_pages=args.max_pages, lazy_xml=True))
     jobs = jobs[:args.max_pages]
 
     out_dir = args.out_jsonl.parent
@@ -688,6 +941,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             ["--ckpt", str(args.checkpoint), "--bf16", "--no-cudnn", "--use-mtp-spec"]
         )
 
+    xml_cache: Dict[str, Tuple[bytes, Any]] = {}
     promoted: List[Dict[str, Any]] = []
     rej_reasons: Counter[str] = Counter()
     for job in jobs:
@@ -701,9 +955,38 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             rej_reasons["missing_cached_pred"] += 1
             continue
 
+        # Lazily load & cache XML bytes + extracted measures per unique digital score path
+        resolved_cands: List[Dict[str, Any]] = []
+        for c in job["candidates"]:
+            if c.get("xml_bytes") is not None and c.get("measures") is not None:
+                resolved_cands.append(c)
+                continue
+            xp = c.get("xml_path")
+            if xp is None:
+                continue
+            xk = str(xp)
+            if xk not in xml_cache:
+                try:
+                    xb = _load_xml_or_mxl_bytes(Path(xp))
+                    ms, _ = ag.extract_mxl_measures(xb)
+                    xml_cache[xk] = (xb, ms)
+                except Exception:
+                    xml_cache[xk] = (b"", None)
+            xb, ms = xml_cache[xk]
+            if not xb or not ms:
+                continue
+            rc = dict(c)
+            rc["xml_bytes"] = xb
+            rc["measures"] = ms
+            resolved_cands.append(rc)
+
+        if not resolved_cands:
+            rej_reasons["no_parseable_xml"] += 1
+            continue
+
         aln = align_decoded_page_to_candidates(
             decoded,
-            job["candidates"],
+            resolved_cands,
             min_sys_score=args.min_sys_score,
             min_pitch_score=args.min_pitch_score,
             min_dp_margin=args.min_dp_margin,
@@ -713,7 +996,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             rej_reasons[str(aln.get("reason", "rejected")).split("(")[0]] += 1
             continue
 
-        win_cand = next(c for c in job["candidates"] if c["cand_id"] == aln["winning_cand_id"])
+        win_cand = next(c for c in resolved_cands if c["cand_id"] == aln["winning_cand_id"])
         row, msg = promote_aligned_page(
             img_path=job["image"],
             xml_bytes=win_cand["xml_bytes"],
