@@ -121,7 +121,7 @@ if ($ReuseExistingSession) {
     if ($LASTEXITCODE -ne 0) { throw "colab restart-kernel -s $sess failed (rc=$LASTEXITCODE)" }
     Start-Sleep -Seconds 5
     $cleanPy = "$specDir\_clean_runs.py"
-    [System.IO.File]::WriteAllText($cleanPy, "import shutil`nshutil.rmtree('/content/runs', ignore_errors=True)`nprint('Cleaned old /content/runs; kept /content/data intact; disk:', shutil.disk_usage('/content'))`n", (New-Object System.Text.UTF8Encoding($false)))
+    [System.IO.File]::WriteAllText($cleanPy, "import shutil, pathlib`nshutil.rmtree('/content/runs', ignore_errors=True)`npathlib.Path('/content/data/.extracted/datasets__exp_l2b__exp_l2b_unlabeled_real_hw_1500.tar.done').unlink(missing_ok=True)`nprint('Cleaned old /content/runs + stale rism_style marker; kept /content/data intact; disk:', shutil.disk_usage('/content'))`n", (New-Object System.Text.UTF8Encoding($false)))
     & .\.venv\Scripts\colab.exe exec -s $sess --timeout 120 -f $cleanPy
 } else {
     $env:COLAB_CLI_ASSIGN_RETRIES = "0"
