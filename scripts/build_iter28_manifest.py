@@ -578,6 +578,8 @@ def build_iter28_manifest(
                 continue
             if forced_lm is not None:
                 rec["layer_mask"] = int(forced_lm)
+            if not str(rec.get("bekern_version") or "").strip():
+                rec["bekern_version"] = "full"
             rec["era"] = _norm_era(rec.get("era") or rec.get("era_bucket"))
             if _is_hwsim_bug_b_quarantined(rec):
                 stats["hw_sim_bug_b_quarantined"] += 1
