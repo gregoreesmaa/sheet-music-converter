@@ -1,0 +1,17 @@
+{
+  "id": "gregoreesmaa/omr-exp-d27d-hwsim-v5-cert-full",
+  "title": "omr-exp-d27d-hwsim-v5-cert-full",
+  "code_file": "run_exp_d27d.py",
+  "language": "python",
+  "kernel_type": "script",
+  "is_private": true,
+  "enable_gpu": false,
+  "enable_tpu": false,
+  "enable_internet": true,
+  "dataset_sources": [
+    "gregoreesmaa/omr-hf-auth"
+  ],
+  "competition_sources": [],
+  "kernel_sources": [],
+  "model_sources": []
+}
