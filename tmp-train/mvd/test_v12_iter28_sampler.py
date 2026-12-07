@@ -69,3 +69,53 @@ def test_pre_engraved_online_photo_aug_parity():
     assert "real_hw_gold" in uni_omr._ARCHIVAL_PHOTO_AUG_DOMAINS
     # Must NOT pollute _ALL_HW_DOMAINS (keeps HW-only losses/metrics clean)
     assert "pre_engraved" not in uni_omr._ALL_HW_DOMAINS
+
+
+def test_colab_delta_rewritten_paths_route_to_non_musescore_engraved(tmp_path: Path):
+    """Colab delta-shard path rewriting (/content/data/iter28_delta/pages/s00/p_*.jpg) strips
+    engraver names from paths; metadata (iter28_source / engraver / source) must still route
+    verovio, lilypond, mutopia, dorico, finale, and sibelius rows to non_musescore_engraved!
+    """
+    import json
+
+    bk_3st = "<schema:full> <staff-def> clef-G-2 <staff-def> clef-G-2 <staff-def> clef-F-4 key+0 time-4-4 bar"
+
+    # 1. Dict-style rows passed directly to ArchivalStratifiedFullPageSampler
+    dict_rows = [
+        {"image": "/content/data/iter28_delta/pages/s00/p_000001.jpg", "bekerns": [bk_3st], "domain": "printed", "iter28_source": "verovio_w1"},
+        {"image": "/content/data/iter28_delta/pages/s00/p_000002.jpg", "bekerns": [bk_3st], "domain": "printed", "iter28_source": "lilypond_pdmx_w1"},
+        {"image": "/content/data/iter28_delta/pages/s00/p_000003.jpg", "bekerns": [bk_3st], "domain": "printed", "iter28_source": "mutopia_w1"},
+        {"image": "/content/data/iter28_delta/pages/s00/p_000004.jpg", "bekerns": [bk_3st], "domain": "printed", "source": "dorico_batch"},
+        {"image": "/content/data/iter28_delta/pages/s00/p_000005.jpg", "bekerns": [bk_3st], "domain": "printed", "iter28_source": "musescore_fontwave"},
+    ]
+    sampler = tv2.ArchivalStratifiedFullPageSampler(dict_rows, preset="v12_iter28", epoch_size=100)
+    counts = sampler.bucket_counts()
+    assert counts["non_musescore_engraved"] == 4
+    assert counts["legacy_printed"] == 1
+
+    # 2. Full manifest JSONL loaded via load_fullpage_manifest_rows (tuple path used in training!)
+    pages_dir = tmp_path / "iter28_delta" / "pages" / "s00"
+    pages_dir.mkdir(parents=True, exist_ok=True)
+    bk_p = pages_dir / "p_000001.txt"
+    bk_p.write_text(bk_3st, encoding="utf-8")
+    manifest_rows = []
+    for idx, src in enumerate(["verovio_w1", "lilypond_pdmx_w1", "mutopia_w1", "musescore_base"]):
+        im_p = pages_dir / f"p_{idx:06d}.jpg"
+        im_p.write_bytes(b"\xff\xd8\xff\xd9")
+        manifest_rows.append({
+            "image": str(im_p),
+            "bekerns": [str(bk_p)],
+            "domain": "printed",
+            "bekern_version": "full",
+            "layer_mask": 15,
+            "iter28_source": src,
+        })
+    mf_p = tmp_path / "colab_manifest.jsonl"
+    mf_p.write_text("\n".join(json.dumps(r) for r in manifest_rows) + "\n", encoding="utf-8")
+
+    loaded = tv2.load_fullpage_manifest_rows(mf_p)
+    assert len(loaded) == 4
+    sampler2 = tv2.ArchivalStratifiedFullPageSampler(loaded, preset="v12_iter28", epoch_size=100)
+    counts2 = sampler2.bucket_counts()
+    assert counts2["non_musescore_engraved"] == 3
+    assert counts2["legacy_printed"] == 1

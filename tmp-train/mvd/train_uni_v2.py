@@ -4452,6 +4452,20 @@ _NON_MUSESCORE_ENGRAVED_MARKERS: Tuple[str, ...] = (
     "finale",
 )
 
+
+def _has_non_musescore_engraver_meta(rec: Dict[str, Any]) -> bool:
+    """Return True if a manifest row's metadata indicates a non-MuseScore engraver
+    even after Colab delta-shard path rewriting (e.g. /content/data/iter28_delta/pages/s00/...).
+    """
+    eng = str(rec.get("engraver") or "").strip().lower()
+    if eng and eng not in ("musescore", "musescore4", "unknown"):
+        return True
+    meta_blob = " ".join(
+        str(rec.get(k) or "").strip().lower()
+        for k in ("iter28_source", "source", "source_id", "engraver")
+    )
+    return any(tok in meta_blob for tok in _NON_MUSESCORE_ENGRAVED_MARKERS)
+
 _STITCHED_HW_MARKERS: Tuple[str, ...] = (
     "1s2s",
     "stitched",
@@ -4672,6 +4686,8 @@ class ArchivalStratifiedFullPageSampler(StratifiedFullPageSampler):
                 dom = str(entry.get("domain") or "")
                 beks = entry.get("bekerns")
                 eng = str(entry.get("engraver") or "")
+                if not eng and _has_non_musescore_engraver_meta(entry):
+                    eng = str(entry.get("iter28_source") or entry.get("source") or "non_musescore")
             else:
                 img_p = entry[0]
                 dom = str(entry[2]) if len(entry) > 2 else ""
@@ -5016,6 +5032,8 @@ def load_fullpage_manifest_rows(
                 bp = base_dir / bp
             beks.append(bp)
         domain = str(rec.get("domain", "")).strip().lower()
+        if domain in ("", "printed") and _has_non_musescore_engraver_meta(rec):
+            domain = "non_musescore_engraved"
         bekern_version = str(rec.get("bekern_version", "v2a")).strip().lower()
         has_valid_beks = bool(beks) and all(b.is_file() for b in beks)
         is_neg = (not beks) and _is_neg_control_row(img_p, domain)
