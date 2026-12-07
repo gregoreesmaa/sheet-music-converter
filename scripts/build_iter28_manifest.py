@@ -833,6 +833,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     ap.add_argument("--photo-degrade-clean-gold-dir", type=Path, default=None)
     ap.add_argument("--run-audit-hw-variance", action="store_true", help="Run audit_hw_variance.py on written manifest")
     ap.add_argument("--skip-gt-validate", action="store_true")
+    ap.add_argument(
+        "--allow-real-hw-era-underflow",
+        action="store_true",
+        help="Allow writing --out if only real_hw_era_gates_pass is False (never discard spotless 19c GOLD rows; all other gates must pass)",
+    )
     ap.add_argument("--dry-run", action="store_true", help="Validate & print summary JSON without writing --out")
     ap.add_argument("--seed", type=int, default=20261207)
     args = ap.parse_args(argv)
@@ -857,9 +862,22 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         photo_degrade_clean_gold_dir=None if args.dry_run else args.photo_degrade_clean_gold_dir,
     )
     print(json.dumps(summary, indent=2, ensure_ascii=False))
-    if not summary["gates"]["all_gates_pass"]:
-        print("[iter28] WARNING: One or more VARIANCE.md v5 gates failed!", file=sys.stderr)
-        return 2
+    gates = summary["gates"]
+    non_era_pass = (
+        gates["real_hw_photo_parity_pass"]
+        and gates["synth_hw_20c_cap_pass"]
+        and gates["zero_gt_offending"]
+    )
+    if not gates["all_gates_pass"]:
+        if args.allow_real_hw_era_underflow and non_era_pass:
+            print(
+                "[iter28] NOTE: Proceeding with --allow-real-hw-era-underflow "
+                "(preserving all spotless 19c real_hw_gold rows; all other VARIANCE.md v5 gates PASS).",
+                file=sys.stderr,
+            )
+        else:
+            print("[iter28] WARNING: One or more VARIANCE.md v5 gates failed!", file=sys.stderr)
+            return 2
 
     if not args.dry_run:
         args.out.parent.mkdir(parents=True, exist_ok=True)
