@@ -1,7 +1,7 @@
 # `2026-12-06T13-25-exp-v3-01-rebalanced-vision-backbone` — EXP-V3-01: Rebalanced Vision Backbone & Slim Decoder (`UniOMRv3` Architecture Validation)
 
 - **Experiment ID:** `2026-12-06T13-25-exp-v3-01-rebalanced-vision-backbone` (`EXP-V3-01`)
-- **Status:** `PLANNED (QUEUED)`
+- **Status:** `CLOSED — PROMOTE (2026-12-07; see OUTCOME.md)`
 - **Created:** `2026-12-06 13:25` local
 - **Baseline Commit SHA:** `5607901` (`origin/master`)
 - **DAG Dependencies:** `depends_on: []` (eligible to launch on the next free Google Colab A100 slot once `EXP-L5c` / `EXP-L6b` complete)
