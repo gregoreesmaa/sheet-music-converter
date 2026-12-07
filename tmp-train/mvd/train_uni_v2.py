@@ -53,6 +53,7 @@ import math
 import os
 from pathlib import Path
 import random
+import re
 import sys
 import time
 from typing import Any, Dict, Iterator, List, Mapping, Optional, Sequence, Tuple, Union
@@ -419,7 +420,10 @@ def load_v2_checkpoint(
     (``PAD/BOS/EOS/SYS``) are remapped to ``new_base..new_v-1``, and newly appended token
     rows keep their fresh initialization.
     """
-    ck = torch.load(str(ckpt_path), map_location="cpu", weights_only=True)
+    try:
+        ck = torch.load(str(ckpt_path), map_location="cpu", weights_only=True)
+    except Exception:
+        ck = torch.load(str(ckpt_path), map_location="cpu", weights_only=False)
     raw_sd = _extract_state_dict(ck)
     model_sd = model.state_dict()
 
@@ -638,7 +642,10 @@ def load_teacher(
     on CUDA, casts frozen weights to ``torch.bfloat16`` to cut teacher weight memory
     bandwidth by 2x; always stays ``float32`` on CPU.
     """
-    ck = torch.load(str(teacher_ckpt), map_location="cpu", weights_only=True)
+    try:
+        ck = torch.load(str(teacher_ckpt), map_location="cpu", weights_only=True)
+    except Exception:
+        ck = torch.load(str(teacher_ckpt), map_location="cpu", weights_only=False)
     raw_cfg = ck.get("cfg") or ck.get("config") or {}
     sd = _extract_state_dict(ck)
     cast_bf16 = bool(use_bf16 and device.type == "cuda")
@@ -1231,18 +1238,22 @@ def _linux_dl_kwargs(
 ) -> Dict[str, Any]:
     """Return DataLoader worker/pinning kwargs (fast persistent workers on Linux, WDDM-safe on Windows)."""
     nw = max(0, int(num_workers))
+    pin_mem = (device.type == "cuda") and (sys.platform != "win32")
     if nw > 0 and sys.platform != "win32":
         return {
             "num_workers": nw,
             "persistent_workers": True,
             "prefetch_factor": 4,
-            "pin_memory": (device.type == "cuda"),
+            "pin_memory": pin_mem,
             "worker_init_fn": functools.partial(_dl_worker_init_fn, base_seed=int(base_seed)),
         }
-    return {
+    kw: Dict[str, Any] = {
         "num_workers": nw,
-        "pin_memory": (device.type == "cuda"),
+        "pin_memory": pin_mem,
     }
+    if nw > 0:
+        kw["worker_init_fn"] = functools.partial(_dl_worker_init_fn, base_seed=int(base_seed))
+    return kw
 
 
 def parse_prog_res_schedule(spec: str) -> List[Tuple[float, int]]:
@@ -1493,6 +1504,7 @@ def partition_muon_adamw_params(
             and clean_name.startswith(_MUON_TRANSFORMER_PREFIXES)
             and (".q_down." not in clean_name)
             and (".q_up." not in clean_name)
+            and (".visual_gate." not in clean_name)
         )
         if is_transformer_2d:
             muon_named.append((name, p))
@@ -1603,9 +1615,14 @@ class BatchedMuon(torch.optim.Optimizer):
         self._ns_fn: Any = _ns_ortho_bf16
         if compile_ns and (not sys.platform.startswith("win")) and torch.cuda.is_available():
             try:
-                self._ns_fn = torch.compile(_ns_ortho_bf16, dynamic=True)
+                self._ns_fn = torch.compile(_ns_ortho_bf16, dynamic=False)
             except Exception:
                 self._ns_fn = _ns_ortho_bf16
+        self._static_group_cache: Dict[int, Tuple[Tuple[int, ...], List[Tuple[List[torch.Tensor], List[torch.Tensor], List[Tuple[int, int, List[torch.Tensor], List[torch.Tensor]]]]]]] = {}
+
+    def load_state_dict(self, state_dict: Dict[str, Any]) -> None:
+        self._static_group_cache.clear()
+        super().load_state_dict(state_dict)
 
     @torch.no_grad()
     def step(self, closure: Any = None) -> Any:
@@ -1623,13 +1640,86 @@ class BatchedMuon(torch.optim.Optimizer):
             eps = float(group["eps"])
             ns_steps = int(group["ns_steps"])
             adjust_lr_fn = group["adjust_lr_fn"]
+            g_params = group["params"]
 
-            # Hoist foreach momentum & weight-decay across all shape buckets per (dtype, device)
+            # Fast path: reuse cached static (ps, bufs, shape_buckets) when every param has a grad.
+            gid = id(group)
+            all_have_grad = all(p.grad is not None for p in g_params)
+            cached = self._static_group_cache.get(gid) if all_have_grad else None
+            if all_have_grad:
+                sig = tuple(id(p) for p in g_params)
+                if cached is None or cached[0] != sig:
+                    dev_map: Dict[
+                        Tuple[torch.dtype, torch.device],
+                        Tuple[List[torch.Tensor], List[torch.Tensor], Dict[Tuple[int, int], Tuple[List[torch.Tensor], List[torch.Tensor]]]],
+                    ] = {}
+                    for p in g_params:
+                        grad = p.grad
+                        if grad is not None and grad.ndim != 2:
+                            raise ValueError(f"BatchedMuon gradient must be 2D, got {tuple(grad.shape)}")
+                        state = self.state[p]
+                        buf = state.get("momentum_buffer")
+                        if buf is None:
+                            buf = torch.zeros_like(p)
+                            state["momentum_buffer"] = buf
+                        dk = (p.dtype, p.device)
+                        shape_hw = (int(p.shape[0]), int(p.shape[1]))
+                        dm = dev_map.get(dk)
+                        if dm is None:
+                            dm = ([p], [buf], {shape_hw: ([p], [buf])})
+                            dev_map[dk] = dm
+                        else:
+                            dm[0].append(p)
+                            dm[1].append(buf)
+                            sb = dm[2].get(shape_hw)
+                            if sb is None:
+                                dm[2][shape_hw] = ([p], [buf])
+                            else:
+                                sb[0].append(p)
+                                sb[1].append(buf)
+                    dev_plan = [
+                        (
+                            all_ps,
+                            all_bufs,
+                            [(h, w, bps, bbufs) for (h, w), (bps, bbufs) in sbs.items()],
+                        )
+                        for all_ps, all_bufs, sbs in dev_map.values()
+                    ]
+                    self._static_group_cache[gid] = (sig, dev_plan)
+                else:
+                    dev_plan = cached[1]
+
+                for all_ps, all_bufs, shape_buckets_plan in dev_plan:
+                    all_gs = [p.grad for p in all_ps]
+                    torch._foreach_lerp_(all_bufs, all_gs, 1.0 - momentum)
+                    if wd != 0.0:
+                        torch._foreach_mul_(all_ps, 1.0 - lr * wd)
+                    for h, w, ps, bufs in shape_buckets_plan:
+                        if nesterov:
+                            gs = [p.grad for p in ps]
+                            torch._foreach_lerp_(gs, bufs, momentum)
+                            updates = gs
+                        else:
+                            updates = bufs
+                        x = torch.empty((len(updates), h, w), dtype=torch.bfloat16, device=ps[0].device)
+                        torch.stack(updates, dim=0, out=x)
+                        transposed = h > w
+                        if transposed:
+                            x = x.transpose(1, 2)
+                        x = self._ns_fn(x, a, b, c, eps, ns_steps)
+                        if transposed:
+                            x = x.transpose(1, 2)
+                        ortho_list = list(x.unbind(0))
+                        adj_lr = _muon_adjust_lr(lr, adjust_lr_fn, ps[0].shape)
+                        torch._foreach_add_(ps, ortho_list, alpha=-adj_lr)
+                continue
+
+            # Dynamic fallback when some parameters have grad=None
             dev_groups: Dict[
                 Tuple[torch.dtype, torch.device],
                 Tuple[List[torch.Tensor], List[torch.Tensor], List[torch.Tensor], List[Tuple[int, int]]],
             ] = {}
-            for p in group["params"]:
+            for p in g_params:
                 grad = p.grad
                 if grad is None:
                     continue
@@ -1671,12 +1761,12 @@ class BatchedMuon(torch.optim.Optimizer):
 
                 for (h, w), (ps, gs, bufs) in shape_buckets.items():
                     if nesterov:
-                        updates = torch._foreach_lerp(gs, bufs, momentum)
+                        torch._foreach_lerp_(gs, bufs, momentum)
+                        updates = gs
                     else:
                         updates = bufs
                     x = torch.empty((len(updates), h, w), dtype=torch.bfloat16, device=ps[0].device)
                     torch.stack(updates, dim=0, out=x)
-                    del updates
                     transposed = h > w
                     if transposed:
                         x = x.transpose(1, 2)
@@ -2076,23 +2166,12 @@ def parse_ema_milestone_steps(spec: str) -> set[int]:
 def _snapshot_to_cpu(obj: Any) -> Any:
     """Recursively snapshot tensors to independent CPU copies for safe async serialization.
 
-    On Linux CUDA, stages CUDA tensors into pinned CPU buffers via ``non_blocking=True``
-    and performs a single ``torch.cuda.current_stream().synchronize()`` at the end.
-    On Windows (WDDM) or CPU, uses standard blocking copy without ``pin_memory=True``.
+    Uses plain ``t.to(device="cpu", copy=True)`` (no per-tensor ``pin_memory=True``) to avoid
+    ephemeral ``cudaHostAlloc`` driver stalls and pinned-RAM spikes during background autosaves.
     """
-    use_pinned_async = sys.platform != "win32"
-    did_async_cuda_copy = False
-
     def _rec(x: Any) -> Any:
-        nonlocal did_async_cuda_copy
         if isinstance(x, torch.Tensor):
-            t = x.detach()
-            if use_pinned_async and t.is_cuda:
-                dst = torch.empty(t.shape, dtype=t.dtype, pin_memory=True)
-                dst.copy_(t, non_blocking=True)
-                did_async_cuda_copy = True
-                return dst
-            return t.to(device="cpu", copy=True)
+            return x.detach().to(device="cpu", copy=True)
         if isinstance(x, dict):
             return {k: _rec(v) for k, v in x.items()}
         if isinstance(x, list):
@@ -2101,10 +2180,7 @@ def _snapshot_to_cpu(obj: Any) -> Any:
             return tuple(_rec(v) for v in x)
         return x
 
-    out = _rec(obj)
-    if did_async_cuda_copy:
-        torch.cuda.current_stream().synchronize()
-    return out
+    return _rec(obj)
 
 
 def _snapshot_ema_state_dict(
@@ -2441,6 +2517,7 @@ _HW_DOMAIN_VALUES: Tuple[str, ...] = (
 )
 
 _COMPUTE_LOSS_SCHEMA_KWARGS_CACHE: Dict[type, Tuple[bool, bool, bool]] = {}
+_CASS_MS_IDS_CACHE: Dict[Tuple[torch.device, torch.dtype], torch.Tensor] = {}
 
 _STATE_TOKEN_PREFIXES: Tuple[str, ...] = (
     "time-",
@@ -2690,16 +2767,16 @@ def _estimate_visual_sys_y_centroids(
 
     with torch.no_grad():
         if images.ndim == 4:
-            gray = images.detach().float().mean(dim=1, keepdim=True)  # (B, 1, H, W)
+            src_img = images.detach()  # (B, C, H, W) native dtype
         elif images.ndim == 3:
-            gray = images.detach().float().unsqueeze(1)
+            src_img = images.detach().unsqueeze(1)  # (B, 1, H, W) native dtype
         else:
             return (
                 torch.full((B, K_max), 0.5, device=dev, dtype=torch.float32),
                 torch.zeros(B, device=dev, dtype=torch.bool),
             )
 
-        H, W = int(gray.shape[2]), int(gray.shape[3])
+        H, W = int(src_img.shape[2]), int(src_img.shape[3])
         if H < 8 or W < 8:
             return (
                 torch.full((B, K_max), 0.5, device=dev, dtype=torch.float32),
@@ -2707,13 +2784,15 @@ def _estimate_visual_sys_y_centroids(
             )
 
         # Crop inner 8%..92% horizontally to ignore left/right dark photo desk borders.
+        # Pool to (Hp, Wp) in native dtype BEFORE casting to float32 & averaging channels
+        # (saves ~40-80 MB transient FP32 VRAM per full-page batch with identical math).
         x0 = int(W * 0.08)
         x1 = max(x0 + 1, int(W * 0.92))
-        inner = gray[:, :, :, x0:x1]
+        inner = src_img[:, :, :, x0:x1]
 
         Hp = min(H, int(profile_h))
         Wp = min(x1 - x0, int(profile_w))
-        small = F.adaptive_avg_pool2d(inner, (Hp, Wp)).squeeze(1)  # (B, Hp, Wp)
+        small = F.adaptive_avg_pool2d(inner, (Hp, Wp)).float().mean(dim=1)  # (B, Hp, Wp)
 
         # Estimate per-page paper brightness & dynamic range (works for [0,1] or normalized).
         flat = small.reshape(B, -1)
@@ -2863,41 +2942,54 @@ def build_sys_staff_bar_targets(
         ``(targets (B, T_in, 2) float32, mask (B, T_in) bool)``.
     """
     device = seq_ids.device
-    ids_cpu = seq_ids.detach().cpu().tolist()
-    B = len(ids_cpu)
-    T = len(ids_cpu[0]) if B > 0 else 0
-    bar_set = set(int(x) for x in (bar_token_ids or ()))
-    targets = torch.zeros((B, T, 2), dtype=torch.float32)
-    mask = torch.zeros((B, T), dtype=torch.bool)
+    B, T = int(seq_ids.shape[0]), int(seq_ids.shape[1])
+    if B == 0 or T == 0:
+        return (
+            torch.zeros((B, T, 2), device=device, dtype=torch.float32),
+            torch.zeros((B, T), device=device, dtype=torch.bool),
+        )
 
-    for b in range(B):
-        row = ids_cpu[b]
-        # Strip trailing pad/eos for content detection
-        end_idx = T
-        while end_idx > 0 and row[end_idx - 1] in (pad_token_id, eos_token_id):
-            end_idx -= 1
-        if end_idx <= 1:
-            continue
-        # System start positions in seq[:, :-1]: position 0 (<bos>) + every <sys> position
-        sys_starts = [0] + [i for i in range(1, end_idx) if row[i] == sys_token_id]
-        for si, st_pos in enumerate(sys_starts):
-            seg_end = sys_starts[si + 1] if (si + 1 < len(sys_starts)) else end_idx
-            n_bars = 0
-            cur_staves = 1
-            max_staves = 1
-            for j in range(st_pos + 1, seg_end):
-                tid = row[j]
-                if tid == staff_token_id and staff_token_id >= 0:
-                    cur_staves += 1
-                    if cur_staves > max_staves:
-                        max_staves = cur_staves
-                elif tid in bar_set:
-                    n_bars += 1
-                    cur_staves = 1
-            targets[b, st_pos, 0] = float(max_staves)
-            targets[b, st_pos, 1] = float(n_bars)
-            mask[b, st_pos] = True
-    return targets.to(device=device), mask.to(device=device)
+    pos = torch.arange(T, device=device, dtype=torch.long).unsqueeze(0)  # (1, T)
+    is_non_trailing = (seq_ids != int(pad_token_id)) & (seq_ids != int(eos_token_id))
+    end_idx = torch.where(is_non_trailing, pos + 1, torch.zeros_like(pos)).amax(dim=1)  # (B,)
+    valid_row = end_idx > 1  # (B,)
+    in_content = pos < end_idx.unsqueeze(1)  # (B, T)
+
+    # System start positions: position 0 (<bos>) + every <sys> position inside content
+    is_sys_start = ((pos == 0) | ((seq_ids == int(sys_token_id)) & in_content)) & valid_row.unsqueeze(1)
+    mask = is_sys_start  # (B, T)
+
+    # Map every position j to its owning system start anchor st_pos (0 syncs)
+    st_pos_map = torch.where(is_sys_start, pos, torch.zeros_like(pos)).cummax(dim=1).values  # (B, T)
+
+    # Barline indicator inside content (excluding system anchor positions)
+    bar_ids_list = sorted(set(int(x) for x in (bar_token_ids or ())))
+    if bar_ids_list:
+        bar_ids_t = torch.tensor(bar_ids_list, device=device, dtype=seq_ids.dtype)
+        in_bar_set = torch.isin(seq_ids, bar_ids_t)
+    else:
+        in_bar_set = torch.zeros_like(is_sys_start)
+    is_bar = in_bar_set & in_content & (~is_sys_start)
+
+    # Count barlines per system at each system's anchor position
+    n_bars_at_st = torch.zeros((B, T), device=device, dtype=torch.float32)
+    n_bars_at_st.scatter_add_(1, st_pos_map, is_bar.to(torch.float32))
+
+    # Count <staff> transitions per bar segment, then take max across bars within each system
+    if int(staff_token_id) >= 0:
+        is_staff = (seq_ids == int(staff_token_id)) & in_content & (~is_sys_start)
+        is_bar_start = is_sys_start | is_bar
+        bar_anchor = torch.where(is_bar_start, pos, torch.zeros_like(pos)).cummax(dim=1).values
+        staff_per_bar = torch.zeros((B, T), device=device, dtype=torch.long)
+        staff_per_bar.scatter_add_(1, bar_anchor, is_staff.to(torch.long))
+        max_staff_trans = torch.zeros((B, T), device=device, dtype=torch.long)
+        max_staff_trans.scatter_reduce_(1, st_pos_map, staff_per_bar, reduce="amax", include_self=True)
+        max_staves_at_st = (1 + max_staff_trans).to(torch.float32)
+    else:
+        max_staves_at_st = torch.ones((B, T), device=device, dtype=torch.float32)
+
+    targets = torch.stack([max_staves_at_st, n_bars_at_st], dim=-1) * mask.unsqueeze(-1).to(torch.float32)
+    return targets, mask
 
 
 @contextlib.contextmanager
@@ -2910,6 +3002,17 @@ def _skip_dead_aux_heads(
     skip_stroke_hog: bool = False,
 ) -> Iterator[None]:
     """Temporarily bypass unused aux head submodules during forward without mutating state_dict."""
+    cfg = getattr(model, "cfg", None)
+    if skip_staff_seg and cfg is not None:
+        if bool(getattr(cfg, "staff_geometry_field", False)) or bool(
+            getattr(cfg, "enable_vprofile_struct_head", False)
+        ):
+            skip_staff_seg = False
+    if skip_sys_count and (
+        getattr(model, "band_bias_alpha", None) is not None
+        and getattr(model, "vprofile_struct_head", None) is None
+    ):
+        skip_sys_count = False
     saved: List[Tuple[str, Any]] = []
     mods = getattr(model, "_modules", None)
     if isinstance(mods, dict):
@@ -2988,9 +3091,7 @@ def compute_cross_style_logit_kl(
 
     if mask is not None:
         m = mask.to(dtype=sym_kl.dtype, device=sym_kl.device)
-        denom = m.sum()
-        if float(denom.detach().item()) <= 0.0:
-            return sym_kl.sum() * 0.0
+        denom = m.sum().clamp(min=1.0)
         return (sym_kl * m).sum() / denom
     return sym_kl.mean()
 
@@ -3063,6 +3164,7 @@ def forward_and_loss_v2(
         tm_cand = l3_packed.get("trust_masks")
         if isinstance(tm_cand, torch.Tensor):
             eff_trust_masks = tm_cand
+    tm_out: Optional[torch.Tensor] = None
     if eff_trust_masks is not None:
         pad_tok = bekern_full.PAD_ID if bool(getattr(model.cfg, "bekern_full", False)) else PAD_ID
         tm_out = eff_trust_masks[:, 1:].to(device=tgt_out_raw.device, dtype=torch.bool)
@@ -3078,16 +3180,22 @@ def forward_and_loss_v2(
     # EXP-ARCH-03: opt-in normalized vertical-progress targets for SysYHead on full-page batches.
     if sys_y_target is None and use_sys_y_aux and kind == "fullpage" and sys_y_loss_weight > 0.0:
         sys_y_target = build_sys_y_targets(
-            tgt_out,
+            tgt_out_raw,
             sys_token_id=SYS_ID,
             pad_token_id=PAD_ID,
             eos_token_id=EOS_ID,
             images=images,
         )
+        if tm_out is not None:
+            sys_y_target = torch.where(tm_out, sys_y_target, torch.full_like(sys_y_target, -1.0))
 
     # Determine which aux heads actually have active targets & weights so dead heads are skipped.
     need_sys_y = (sys_y_target is not None) and (sys_y_loss_weight > 0.0)
-    need_sys_count = sys_count_loss_weight > 0.0
+    need_band_sys_count = (
+        getattr(model, "band_bias_alpha", None) is not None
+        and getattr(model, "vprofile_struct_head", None) is None
+    )
+    need_sys_count = (sys_count_loss_weight > 0.0) or need_band_sys_count
     need_staff_seg = (staff_seg_target is not None) and (staff_seg_loss_weight > 0.0)
     need_stroke_hog = stroke_hog_weight > 0.0
     need_any_enc_aux = need_sys_count or need_staff_seg or need_stroke_hog
@@ -3103,7 +3211,11 @@ def forward_and_loss_v2(
             model,
             skip_sys_y=not need_sys_y,
             skip_sys_count=not need_sys_count,
-            skip_staff_seg=not need_staff_seg,
+            skip_staff_seg=(
+                (not need_staff_seg)
+                and (not bool(getattr(model.cfg, "staff_geometry_field", False)))
+                and (not bool(getattr(model.cfg, "enable_vprofile_struct_head", False)))
+            ),
             skip_stroke_hog=not need_stroke_hog,
         ):
             cass_bp = float(max(0.0, min(1.0, cass_batch_prob)))
@@ -3120,17 +3232,35 @@ def forward_and_loss_v2(
                 mem_det = tuple(m.detach() for m in mem_levels)
                 coord_feat = router_info.get("coord_feat")
                 coord_det = coord_feat.detach() if coord_feat is not None else None
+                draft_extra: Dict[str, Any] = {}
+                if (
+                    aux_enc.get("vprofile_sys_pred") is not None
+                    and aux_enc.get("vprofile_staves_pred") is not None
+                ):
+                    draft_extra["vprofile_struct"] = (
+                        aux_enc["vprofile_sys_pred"].detach(),
+                        aux_enc["vprofile_staves_pred"].detach(),
+                    )
+                if aux_enc.get("vprofile_sys_pred") is not None:
+                    draft_extra["band_n_sys_est"] = aux_enc["vprofile_sys_pred"].detach()
+                elif aux_enc.get("sys_count_pred") is not None:
+                    draft_extra["band_n_sys_est"] = aux_enc["sys_count_pred"].detach()
+                elif router_info.get("sys_count_pred") is not None:
+                    draft_extra["band_n_sys_est"] = router_info["sys_count_pred"].detach()
+                if router_info.get("mem_y_norm") is not None:
+                    draft_extra["mem_y_norm"] = router_info["mem_y_norm"].detach()
                 was_training = model.training
                 try:
                     model.eval()
                     with torch.no_grad():
-                        draft_logits, _, _ = model.decode_tokens(
+                        draft_logits, _, _, _, _ = model._decode_tokens_impl(
                             tgt_in,
                             mem_det,
                             return_mtp=False,
                             return_aux=False,
                             apply_tok_dropout=False,
                             coord_feat=coord_det,
+                            out_extra=draft_extra,
                         )
                         pred_ids = draft_logits.argmax(dim=-1)
                 finally:
@@ -3138,37 +3268,86 @@ def forward_and_loss_v2(
                 del draft_logits
                 with torch.no_grad():
                     tail_in = tgt_in[:, 1:]
+                    c_pad = model.cfg.resolved_pad_id()
+                    c_bos = model.cfg.resolved_bos_id()
+                    c_eos = model.cfg.resolved_eos_id()
+                    c_sys = model.cfg.resolved_sys_id()
                     cass_mask = (
                         (torch.rand_like(tail_in, dtype=torch.float32) < cass_prob)
-                        & (tail_in != PAD_ID)
-                        & (tail_in != BOS_ID)
-                        & (tail_in != EOS_ID)
-                        & (pred_ids[:, :-1] != EOS_ID)
+                        & (tail_in != c_pad)
+                        & (tail_in != c_bos)
+                        & (tail_in != c_eos)
+                        & (tail_in != c_sys)
+                        & (pred_ids[:, :-1] != c_eos)
+                        & (pred_ids[:, :-1] != c_sys)
                     )
+                    if bool(getattr(model.cfg, "bekern_full", False)):
+                        _ms_key = (tail_in.device, tail_in.dtype)
+                        ms_ids = _CASS_MS_IDS_CACHE.get(_ms_key)
+                        if ms_ids is None:
+                            ms_ids = torch.tensor(
+                                sorted(bekern_full.MODE_SWITCH_TOKEN_IDS),
+                                device=tail_in.device,
+                                dtype=tail_in.dtype,
+                            )
+                            _CASS_MS_IDS_CACHE[_ms_key] = ms_ids
+                        cass_mask = (
+                            cass_mask
+                            & (~torch.isin(tail_in, ms_ids))
+                            & (~torch.isin(pred_ids[:, :-1], ms_ids))
+                        )
                     dec_in = torch.cat(
                         [tgt_in[:, :1], torch.where(cass_mask, pred_ids[:, :-1], tail_in)],
                         dim=1,
                     )
                 cass_extra: Dict[str, Any] = {}
+                if (
+                    aux_enc.get("vprofile_sys_pred") is not None
+                    and aux_enc.get("vprofile_staves_pred") is not None
+                ):
+                    cass_extra["vprofile_struct"] = (
+                        aux_enc["vprofile_sys_pred"],
+                        aux_enc["vprofile_staves_pred"],
+                    )
+                if aux_enc.get("vprofile_sys_pred") is not None:
+                    cass_extra["band_n_sys_est"] = aux_enc["vprofile_sys_pred"].detach()
+                elif aux_enc.get("sys_count_pred") is not None:
+                    cass_extra["band_n_sys_est"] = aux_enc["sys_count_pred"].detach()
+                elif router_info.get("sys_count_pred") is not None:
+                    cass_extra["band_n_sys_est"] = router_info["sys_count_pred"].detach()
+                if router_info.get("mem_y_norm") is not None:
+                    cass_extra["mem_y_norm"] = router_info["mem_y_norm"]
                 logits, mtp_logits, sys_y_pred, text_logits, _ = model._decode_tokens_impl(
                     dec_in,
                     mem_levels,
                     return_mtp=(model.cfg.mtp_k > 1),
-                    return_aux=(need_sys_y or (model.lm_head_text is not None)),
+                    return_aux=(
+                        need_sys_y
+                        or (model.lm_head_text is not None)
+                        or (model.sys_staff_bar_head is not None)
+                    ),
                     apply_tok_dropout=False,
                     coord_feat=coord_feat,
                     targets=tgt_out,
-                    out_extra=cass_extra if model.cfg.bekern_full else None,
+                    out_extra=cass_extra,
                 )
                 out: Dict[str, Any] = {
                     "logits": logits,
                     "mtp_logits": mtp_logits,
                     "sys_y_pred": sys_y_pred,
+                    "sys_staff_bar_pred": cass_extra.get("sys_staff_bar_pred"),
                     "sys_count_pred": aux_enc["sys_count_pred"],
                     "staff_seg_logits": aux_enc["staff_seg_logits"],
                     "stroke_hog_pred": aux_enc["stroke_hog_pred"],
                     "router_info": router_info,
                 }
+                if aux_enc.get("rect_dy") is not None:
+                    out["rect_dy"] = aux_enc["rect_dy"]
+                if aux_enc.get("vprofile_sys_pred") is not None:
+                    out["vprofile_sys_pred"] = aux_enc["vprofile_sys_pred"]
+                    out["vprofile_staves_pred"] = aux_enc["vprofile_staves_pred"]
+                if "mtp_logits_stacked" in cass_extra:
+                    out["mtp_logits_stacked"] = cass_extra["mtp_logits_stacked"]
                 if text_logits is not None:
                     out["text_logits"] = text_logits
                 if "text_gate_logits" in cass_extra:
@@ -3177,11 +3356,19 @@ def forward_and_loss_v2(
                     out["mem_final"] = mem_levels[-1]
                 if model.cfg.bekern_full:
                     out["mem_levels"] = mem_levels
+                    out["tgt_ids"] = dec_in
+                    if "music_past_kvs" in cass_extra:
+                        out["music_past_kvs"] = cass_extra["music_past_kvs"]
             else:
                 out = model(
                     images,
                     tgt_in,
-                    return_aux=(need_any_enc_aux or need_sys_y or (model.lm_head_text is not None)),
+                    return_aux=(
+                        need_any_enc_aux
+                        or need_sys_y
+                        or (model.lm_head_text is not None)
+                        or (model.sys_staff_bar_head is not None)
+                    ),
                     return_mtp=(model.cfg.mtp_k > 1),
                     targets=tgt_out,
                 )
@@ -3204,11 +3391,13 @@ def forward_and_loss_v2(
             rkl_w > 0.0
             and bool(pseudo_rkl_damp_struct_ce)
             and sr_w > 1.0
-            and pseudo_idx_list
+            and len(pseudo_idx_list) == bsz_rkl
+            and bsz_rkl > 0
         ):
-            # Eliminate 12:1 gradient tug-of-war on real_hw_pseudo rows where
+            # Eliminate 12:1 gradient tug-of-war on pure real_hw_pseudo batches where
             # struct_token_loss_weight (e.g. 3.0) pulls toward noisy pseudo structural
             # tokens while EXP-U05 Reverse-KL (e.g. 0.25) locks them to the frozen ref.
+            # Keep sr_w intact on mixed batches so clean/GOLD rows are never silently damped!
             sr_w = 1.0
         if st_w != 1.0 or ex_w != 1.0 or sr_w != 1.0:
             s_logits: torch.Tensor = out["logits"]
@@ -3236,8 +3425,8 @@ def forward_and_loss_v2(
                     torch.full_like(eff_layer_masks, bekern_full.SCHEMA_LAYER_BITS["v1"]),
                     eff_layer_masks,
                 )
-            if tgt_out.shape[1] > 0:
-                first_toks = tgt_out[:, 0]
+            if tgt_out_raw.shape[1] > 0:
+                first_toks = tgt_out_raw[:, 0]
                 for s_tok, s_bits in bekern_full.SCHEMA_TOKEN_TO_BITS.items():
                     s_tid = bekern_full.FULL_TOKEN_TO_ID[s_tok]
                     eff_layer_masks = torch.where(
@@ -3336,7 +3525,11 @@ def forward_and_loss_v2(
             is_bf = bool(getattr(model.cfg, "bekern_full", False))
             tok_map = bekern_full.FULL_TOKEN_TO_ID if is_bf else data.TOKEN_TO_ID
             staff_tid = int(tok_map.get("<staff>", -1))
-            bar_tids = [int(tid) for tok, tid in tok_map.items() if tok == "bar" or tok.startswith("bar-")]
+            bar_tids = [
+                int(tid)
+                for tok, tid in tok_map.items()
+                if (tok in ("bar", "barline") or tok.startswith("bar-")) and tok != "bar-rest"
+            ]
             ssb_tgt, ssb_mask = build_sys_staff_bar_targets(
                 tgt_in,
                 sys_token_id=model.cfg.resolved_sys_id(),
@@ -3345,10 +3538,11 @@ def forward_and_loss_v2(
                 pad_token_id=model.cfg.resolved_pad_id(),
                 eos_token_id=model.cfg.resolved_eos_id(),
             )
-            if bool(ssb_mask.any()):
-                ssb_loss = F.smooth_l1_loss(ssb_pred[ssb_mask].float(), ssb_tgt[ssb_mask].float())
-                losses["sys_staff_bar_loss"] = ssb_loss
-                losses["loss"] = losses["loss"] + float(sys_staff_bar_loss_weight) * ssb_loss
+            ssb_per_elem = F.smooth_l1_loss(ssb_pred.float(), ssb_tgt.float(), reduction="none")
+            ssb_m_f = ssb_mask.unsqueeze(-1).to(dtype=torch.float32)
+            ssb_loss = (ssb_per_elem * ssb_m_f).sum() / (ssb_m_f.sum() * 2.0).clamp(min=1.0)
+            losses["sys_staff_bar_loss"] = ssb_loss
+            losses["loss"] = losses["loss"] + float(sys_staff_bar_loss_weight) * ssb_loss
         # Subtract the exact constant label-smoothing offset introduced by -1e4 masked logits
         # so logged CE/MTP/total loss stays on the true scale (zero effect on gradients).
         ls_eff = float(max(0.0, min(0.5, label_smoothing)))
@@ -3425,6 +3619,17 @@ def forward_and_loss_v2(
 
         kd_loss = out["logits"].new_zeros(())
         kd_gate_frac = out["logits"].new_ones((), dtype=torch.float32)
+        kd_t_logits_reuse: Optional[torch.Tensor] = None
+        ref_m = pseudo_ref_model if pseudo_ref_model is not None else teacher_v1
+        use_ema_ref = (pseudo_ref_model is None) and (pseudo_ref_ema is not None)
+        can_reuse_kd_for_rkl = (
+            rkl_w > 0.0
+            and (not use_ema_ref)
+            and (ref_m is not None)
+            and (ref_m is teacher_v1)
+            and int(teacher_max_dim) == 0
+            and bool(pseudo_idx_list)
+        )
         if eff_kd_alpha > 0.0:
             used_cache = False
             if teacher_cache is not None and sample_ids is not None:
@@ -3580,7 +3785,10 @@ def forward_and_loss_v2(
                         return_gate_frac=True,
                         sample_weights=sw_kd,
                     )
-                    del t_logits_inf
+                    if can_reuse_kd_for_rkl and (not slice_active) and (not t_vocab_smaller):
+                        kd_t_logits_reuse = t_logits_inf
+                    else:
+                        del t_logits_inf
 
             losses["loss"] = losses["loss"] + eff_kd_alpha * kd_loss
 
@@ -3590,8 +3798,6 @@ def forward_and_loss_v2(
         # EXP-U05 KL-Lock: opt-in Reverse-KL (beta=0.0) against frozen ref (or zero-VRAM EMA shadow)
         # on structural tokens of `real_hw_pseudo` rows so pseudo-label updates cannot drift syntax
         # or inflate CFR_HWM.
-        ref_m = pseudo_ref_model if pseudo_ref_model is not None else teacher_v1
-        use_ema_ref = (pseudo_ref_model is None) and (pseudo_ref_ema is not None)
         if rkl_w > 0.0 and ref_m is None and not use_ema_ref:
             raise RuntimeError(
                 "--pseudo-struct-rkl-weight > 0 requires a frozen reference model "
@@ -3607,13 +3813,17 @@ def forward_and_loss_v2(
                 pad_tok_rkl = bekern_full.PAD_ID if bool(getattr(model.cfg, "bekern_full", False)) else PAD_ID
                 struct_v_mask = _get_pseudo_struct_token_mask(s_v_rkl, dev)
                 is_struct_tok = struct_v_mask[tgt_raw_p.clamp(0, s_v_rkl - 1)] & (tgt_raw_p != pad_tok_rkl)
-                if bool(is_struct_tok.any()):
-                    rkl_targets = torch.where(
-                        is_struct_tok,
-                        tgt_raw_p,
-                        torch.full_like(tgt_raw_p, pad_tok_rkl),
-                    )
-                    with torch.no_grad():
+                rkl_targets = torch.where(
+                    is_struct_tok,
+                    tgt_raw_p,
+                    torch.full_like(tgt_raw_p, pad_tok_rkl),
+                )
+                if kd_t_logits_reuse is not None:
+                    ref_logits = kd_t_logits_reuse.index_select(0, p_idx)
+                    del kd_t_logits_reuse
+                else:
+                    ref_keep_ratio = float(getattr(model.cfg, "max_keep_ratio", 0.45))
+                    with torch.inference_mode():
                         ref_imgs = images.index_select(0, p_idx)
                         ref_tgt_in = tgt_in.index_select(0, p_idx)
                         if use_ema_ref:
@@ -3625,7 +3835,11 @@ def forward_and_loss_v2(
                                     model,
                                     pseudo_ref_ema.shadow,
                                     args=(ref_imgs, ref_tgt_in),
-                                    kwargs={"return_aux": False, "return_mtp": False},
+                                    kwargs={
+                                        "keep_ratio_override": ref_keep_ratio,
+                                        "return_aux": False,
+                                        "return_mtp": False,
+                                    },
                                 )
                             finally:
                                 model.train(was_training)
@@ -3635,11 +3849,24 @@ def forward_and_loss_v2(
                             _ref_param = next(ref_m.parameters(), None)
                             if _ref_param is not None and ref_imgs.dtype != _ref_param.dtype and not use_bf16:
                                 ref_imgs = ref_imgs.to(dtype=_ref_param.dtype)
+                            # Prevent CUDA OOB embedding assert when student vocab > ref vocab (e.g. bekern-full vs v2a)
+                            _ref_v_cfg = getattr(getattr(ref_m, "cfg", None), "vocab_size", None)
+                            if _ref_v_cfg is None:
+                                _tok_emb = getattr(ref_m, "tok_emb", None)
+                                _ref_v_cfg = getattr(_tok_emb, "num_embeddings", s_v_rkl)
+                            _ref_v_int = int(_ref_v_cfg)
+                            if _ref_v_int < s_v_rkl:
+                                ref_tgt_in = torch.where(
+                                    ref_tgt_in >= _ref_v_int,
+                                    torch.full_like(ref_tgt_in, pad_tok_rkl),
+                                    ref_tgt_in,
+                                )
                             ref_is_v2 = isinstance(ref_m, UniOMRv2Net)
                             if ref_is_v2:
                                 ref_out = ref_m(
                                     ref_imgs,
                                     ref_tgt_in,
+                                    keep_ratio_override=ref_keep_ratio,
                                     return_aux=False,
                                     return_mtp=False,
                                 )
@@ -3654,42 +3881,77 @@ def forward_and_loss_v2(
                                 )
                         ref_logits = ref_out["logits"]
                         del ref_out
-                    ref_v = int(ref_logits.shape[-1])
-                    if ref_v < s_v_rkl:
-                        s_logits_p = s_logits_p[..., :ref_v]
-                        rkl_targets = torch.where(
-                            rkl_targets >= ref_v,
-                            torch.full_like(rkl_targets, pad_tok_rkl),
-                            rkl_targets,
-                        )
-                    elif ref_v > s_v_rkl:
-                        ref_logits = ref_logits[..., :s_v_rkl]
-                    rkl_loss = compute_generalized_jsd_loss(
-                        s_logits_p,
-                        ref_logits,
+                ref_v = int(ref_logits.shape[-1])
+                if ref_v < s_v_rkl:
+                    s_logits_p = s_logits_p[..., :ref_v]
+                    rkl_targets = torch.where(
+                        rkl_targets >= ref_v,
+                        torch.full_like(rkl_targets, pad_tok_rkl),
                         rkl_targets,
-                        beta=0.0,
-                        temp=float(pseudo_struct_rkl_temp),
-                        ignore_index=pad_tok_rkl,
-                        return_gate_frac=False,
                     )
-                    del ref_logits
-                    losses["loss"] = losses["loss"] + rkl_w * rkl_loss
+                elif ref_v > s_v_rkl:
+                    ref_logits = ref_logits[..., :s_v_rkl]
+                rkl_loss = compute_generalized_jsd_loss(
+                    s_logits_p,
+                    ref_logits,
+                    rkl_targets,
+                    beta=0.0,
+                    temp=float(pseudo_struct_rkl_temp),
+                    ignore_index=pad_tok_rkl,
+                    return_gate_frac=False,
+                )
+                del ref_logits
+                losses["loss"] = losses["loss"] + rkl_w * rkl_loss
         losses["pseudo_struct_rkl_loss"] = rkl_loss
 
     # EXP-V3-08: Optional Cross-Style Logit KL Consistency (0 overhead when weight <= 0 or no paired_images).
     if float(cross_style_kl_weight) > 0.0 and paired_images is not None:
+        kl_dec_in = dec_in if run_cass else tgt_in
         with amp_ctx:
-            out_b = model(
-                paired_images,
-                tgt_in,
-                return_aux=False,
-                return_mtp=False,
-            )
+            with _skip_dead_aux_heads(
+                model,
+                skip_sys_y=True,
+                skip_sys_count=not need_band_sys_count,
+                skip_staff_seg=(
+                    (not bool(getattr(model.cfg, "staff_geometry_field", False)))
+                    and (not bool(getattr(model.cfg, "enable_vprofile_struct_head", False)))
+                ),
+                skip_stroke_hog=True,
+            ):
+                mem_b, aux_enc_b, router_info_b = model.encode_image(
+                    paired_images,
+                    return_aux=need_band_sys_count,
+                )
+                extra_b: Dict[str, Any] = {}
+                if (
+                    aux_enc_b.get("vprofile_sys_pred") is not None
+                    and aux_enc_b.get("vprofile_staves_pred") is not None
+                ):
+                    extra_b["vprofile_struct"] = (
+                        aux_enc_b["vprofile_sys_pred"],
+                        aux_enc_b["vprofile_staves_pred"],
+                    )
+                if aux_enc_b.get("vprofile_sys_pred") is not None:
+                    extra_b["band_n_sys_est"] = aux_enc_b["vprofile_sys_pred"].detach()
+                elif aux_enc_b.get("sys_count_pred") is not None:
+                    extra_b["band_n_sys_est"] = aux_enc_b["sys_count_pred"].detach()
+                elif router_info_b.get("sys_count_pred") is not None:
+                    extra_b["band_n_sys_est"] = router_info_b["sys_count_pred"].detach()
+                if router_info_b.get("mem_y_norm") is not None:
+                    extra_b["mem_y_norm"] = router_info_b["mem_y_norm"]
+                logits_b, _, _, _, _ = model._decode_tokens_impl(
+                    kl_dec_in,
+                    mem_b,
+                    return_mtp=False,
+                    return_aux=False,
+                    apply_tok_dropout=False,
+                    coord_feat=router_info_b.get("coord_feat"),
+                    out_extra=extra_b,
+                )
         kl_mask = (tgt_out != PAD_ID)
         cs_kl = compute_cross_style_logit_kl(
-            out["logits"],
-            out_b["logits"],
+            s_logits_raw,
+            logits_b,
             mask=kl_mask,
             temp=float(cross_style_kl_temp),
             stop_grad=True,
@@ -3833,12 +4095,47 @@ def rlvr_grpo_step(
             past_kvs = _repeat_past_kvs(base_past_kvs, G)
             del mem_sample, base_past_kvs
 
+            sys_id = int(model.cfg.resolved_sys_id())
+            staff_def_id = (
+                int(bekern_full.FULL_TOKEN_TO_ID["<staff-def>"])
+                if bool(getattr(model.cfg, "bekern_full", False))
+                and "<staff-def>" in bekern_full.FULL_TOKEN_TO_ID
+                else None
+            )
+            rollout_extra: Optional[Dict[str, Any]] = None
+            sys_emitted_offset: Optional[torch.Tensor] = None
+            staves_emitted_offset: Optional[torch.Tensor] = None
+            if (
+                getattr(model, "eos_progress_gate", None) is not None
+                or getattr(model, "band_bias_alpha", None) is not None
+            ):
+                sys_emitted_offset = torch.zeros(B * G, dtype=torch.float32, device=dev)
+                staves_emitted_offset = torch.zeros(B * G, dtype=torch.float32, device=dev)
+                rollout_extra = {
+                    "sys_emitted_offset": sys_emitted_offset,
+                    "staves_emitted_offset": staves_emitted_offset,
+                }
+                if (
+                    _rinfo_sample.get("vprofile_sys_pred") is not None
+                    and _rinfo_sample.get("vprofile_staves_pred") is not None
+                ):
+                    vp_sys = _rinfo_sample["vprofile_sys_pred"].repeat_interleave(G, dim=0)
+                    vp_stv = _rinfo_sample["vprofile_staves_pred"].repeat_interleave(G, dim=0)
+                    rollout_extra["vprofile_struct"] = (vp_sys, vp_stv)
+                    rollout_extra["band_n_sys_est"] = vp_sys.detach()
+                elif _rinfo_sample.get("sys_count_pred") is not None:
+                    rollout_extra["band_n_sys_est"] = (
+                        _rinfo_sample["sys_count_pred"].detach().repeat_interleave(G, dim=0)
+                    )
+                if _rinfo_sample.get("mem_y_norm") is not None:
+                    rollout_extra["mem_y_norm"] = _rinfo_sample["mem_y_norm"].repeat_interleave(G, dim=0)
+
             cur_ids = torch.full((B * G, 1), bos_id, dtype=torch.long, device=dev)
             finished = torch.zeros(B * G, dtype=torch.bool, device=dev)
             out_tokens: List[torch.Tensor] = [cur_ids]
             old_logp_steps: List[torch.Tensor] = []
 
-            for _ in range(max_steps):
+            for t_i in range(max_steps):
                 logits_step, _, _, _, past_kvs = model._decode_tokens_impl(
                     cur_ids,
                     memory=None,
@@ -3847,7 +4144,19 @@ def rlvr_grpo_step(
                     past_kvs=past_kvs,
                     use_cache=True,
                     apply_tok_dropout=False,
+                    out_extra=rollout_extra,
                 )
+                if (
+                    rollout_extra is not None
+                    and sys_emitted_offset is not None
+                    and staves_emitted_offset is not None
+                ):
+                    cur_1d = cur_ids.squeeze(1)
+                    sys_emitted_offset = sys_emitted_offset + (cur_1d == sys_id).to(torch.float32)
+                    rollout_extra["sys_emitted_offset"] = sys_emitted_offset
+                    if staff_def_id is not None:
+                        staves_emitted_offset = staves_emitted_offset + (cur_1d == staff_def_id).to(torch.float32)
+                        rollout_extra["staves_emitted_offset"] = staves_emitted_offset
                 step_logits = logits_step[:, -1, :].float()
                 step_logits[:, pad_id] = float("-inf")
                 step_logits[:, bos_id] = float("-inf")
@@ -3864,7 +4173,7 @@ def rlvr_grpo_step(
                 next_tok = torch.where(finished, torch.full_like(next_tok, pad_id), next_tok)
                 out_tokens.append(next_tok.unsqueeze(1))
                 finished = finished | (next_tok == eos_id)
-                if bool(finished.all()):
+                if (t_i & 15) == 15 and bool(finished.all()):
                     break
                 cur_ids = next_tok.unsqueeze(1)
 
@@ -3911,6 +4220,22 @@ def rlvr_grpo_step(
     # --- 3. Parallel teacher-forced log-prob pass: policy (with grad) & ref (no grad) ---
     # Compute logits_theta under model.eval() so dropout / MixStyle state matches
     # the rollout pass and ref_model, then restore model.train() afterward.
+    def _build_tf_extra(rinfo: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+        ex: Dict[str, Any] = {}
+        if (
+            rinfo.get("vprofile_sys_pred") is not None
+            and rinfo.get("vprofile_staves_pred") is not None
+        ):
+            vp_s = rinfo["vprofile_sys_pred"].repeat_interleave(G, dim=0)
+            vp_st = rinfo["vprofile_staves_pred"].repeat_interleave(G, dim=0)
+            ex["vprofile_struct"] = (vp_s, vp_st)
+            ex["band_n_sys_est"] = vp_s.detach()
+        elif rinfo.get("sys_count_pred") is not None:
+            ex["band_n_sys_est"] = rinfo["sys_count_pred"].detach().repeat_interleave(G, dim=0)
+        if rinfo.get("mem_y_norm") is not None:
+            ex["mem_y_norm"] = rinfo["mem_y_norm"].repeat_interleave(G, dim=0)
+        return ex if ex else None
+
     model.eval()
     try:
         with amp_ctx:
@@ -3920,23 +4245,30 @@ def rlvr_grpo_step(
             coord_theta_rep = (
                 coord_theta.repeat_interleave(G, dim=0) if coord_theta is not None else None
             )
-            logits_theta, _, _ = model.decode_tokens(
+            theta_extra = _build_tf_extra(router_info)
+            logits_theta, _, _, _, _ = model._decode_tokens_impl(
                 tgt_in,
                 mem_theta_rep,
                 return_mtp=False,
                 return_aux=False,
                 apply_tok_dropout=False,
                 coord_feat=coord_theta_rep,
+                out_extra=theta_extra,
             )
     finally:
         if was_training:
             model.train()
 
+    safe_tgt_out = torch.where(tgt_out == pad_id, torch.full_like(tgt_out, eos_id), tgt_out)
+    logits_theta_f = logits_theta.float()
+    logits_theta_f[..., pad_id] = float("-inf")
+    logits_theta_f[..., bos_id] = float("-inf")
     logp_theta = (
-        F.log_softmax(logits_theta.float(), dim=-1)
-        .gather(2, tgt_out.unsqueeze(-1))
+        F.log_softmax(logits_theta_f, dim=-1)
+        .gather(2, safe_tgt_out.unsqueeze(-1))
         .squeeze(-1)
     )
+    logp_theta = torch.where(tgt_out != pad_id, logp_theta, torch.zeros_like(logp_theta))
 
     with torch.no_grad(), amp_ctx:
         mem_ref, _, rinfo_ref = ref_model.encode_image(images, return_aux=False)
@@ -3945,20 +4277,26 @@ def rlvr_grpo_step(
         coord_ref_rep = (
             coord_ref.repeat_interleave(G, dim=0) if coord_ref is not None else None
         )
-        logits_ref, _, _ = ref_model.decode_tokens(
+        ref_extra = _build_tf_extra(rinfo_ref)
+        logits_ref, _, _, _, _ = ref_model._decode_tokens_impl(
             tgt_in,
             mem_ref_rep,
             return_mtp=False,
             return_aux=False,
             apply_tok_dropout=False,
             coord_feat=coord_ref_rep,
+            out_extra=ref_extra,
         )
+        logits_ref_f = logits_ref.float()
+        logits_ref_f[..., pad_id] = float("-inf")
+        logits_ref_f[..., bos_id] = float("-inf")
         logp_ref = (
-            F.log_softmax(logits_ref.float(), dim=-1)
-            .gather(2, tgt_out.unsqueeze(-1))
+            F.log_softmax(logits_ref_f, dim=-1)
+            .gather(2, safe_tgt_out.unsqueeze(-1))
             .squeeze(-1)
         )
-        del mem_ref, mem_ref_rep, coord_ref, coord_ref_rep, logits_ref
+        logp_ref = torch.where(tgt_out != pad_id, logp_ref, torch.zeros_like(logp_ref))
+        del mem_ref, mem_ref_rep, coord_ref, coord_ref_rep, logits_ref, logits_ref_f
 
     # --- 4. GRPO clipped surrogate + reverse KL penalty ---
     adv_bt = advantages.unsqueeze(1)
@@ -4018,7 +4356,14 @@ def generate_mtp_speculative_v2(
     """
     mtp_heads = getattr(model, "mtp_heads", None)
     n_extra = len(mtp_heads) if mtp_heads is not None else 0
-    if n_extra <= 0 or max_len <= 1 or not hasattr(model, "precompute_cross_kv"):
+    if (
+        n_extra <= 0
+        or max_len <= 1
+        or not hasattr(model, "precompute_cross_kv")
+        or bool(getattr(model.cfg, "bekern_full", False))
+        or getattr(model, "eos_progress_gate", None) is not None
+        or getattr(model, "band_bias_alpha", None) is not None
+    ):
         return model.generate(
             images,
             max_len=max_len,
@@ -4147,8 +4492,9 @@ def eval_dataset_v2(
         if batch_size > 1 and hasattr(val_samples, "pairs") and len(val_samples) > 1:  # type: ignore[arg-type]
             sort_keys: List[Tuple[int, int, int]] = []
             for idx, entry in enumerate(val_samples.pairs):  # type: ignore[attr-defined]
-                is_land = 1 if _fast_image_is_landscape(entry[0]) else 0
-                bek_part = entry[1]
+                img_p = entry["image"] if isinstance(entry, dict) else entry[0]
+                is_land = 1 if _fast_image_is_landscape(img_p) else 0
+                bek_part = entry.get("bekerns", ()) if isinstance(entry, dict) else entry[1]
                 try:
                     if isinstance(bek_part, (list, tuple)):
                         seq_len_est = sum(len(data.load_bekern(p)) for p in bek_part)
@@ -4165,7 +4511,7 @@ def eval_dataset_v2(
             shuffle=False,
             num_workers=0,
             collate_fn=collate_uni_batch,
-            pin_memory=(device.type == "cuda"),
+            pin_memory=(device.type == "cuda" and sys.platform != "win32"),
         )
     elif isinstance(val_samples, DataLoader):
         loader = val_samples
@@ -4228,8 +4574,6 @@ def eval_dataset_v2(
             pred_ids, rinfo = generate_mtp_speculative_v2(
                 model, images, max_len=max_len, return_info=True
             )
-        if device.type == "cuda":
-            torch.cuda.synchronize()
 
         n_in = int(rinfo["n_in"])
         n_out = int(rinfo["n_out"])
@@ -4501,13 +4845,21 @@ def _is_pseudo_hw_row(img_path: Any, domain: str = "") -> bool:
     return dom in _PSEUDO_HW_MARKERS or any(tok in p_str or tok in dom for tok in _PSEUDO_HW_MARKERS)
 
 
+_BEKERN_HEADER_STAFF_COUNT_CACHE: Dict[str, int] = {}
+
+
 def _bekern_header_staff_count(beks: Any) -> int:
     """Fast header-only staff count from ``beks[0]`` (counts ``<staff-def>`` or ``clef-*`` before first bar/sys)."""
     if not beks:
         return 0
     first = beks[0] if isinstance(beks, (list, tuple)) else beks
+    cache_key: Optional[str] = None
     head = ""
     if isinstance(first, Path):
+        cache_key = str(first)
+        cached = _BEKERN_HEADER_STAFF_COUNT_CACHE.get(cache_key)
+        if cached is not None:
+            return cached
         try:
             with first.open("rb") as fh:
                 head = fh.read(1024).decode("utf-8", errors="replace")
@@ -4517,7 +4869,11 @@ def _bekern_header_staff_count(beks: Any) -> int:
         s = first.strip()
         if not s:
             return 0
+        cached = _BEKERN_HEADER_STAFF_COUNT_CACHE.get(s)
+        if cached is not None:
+            return cached
         if os.path.isfile(s):
+            cache_key = s
             try:
                 with open(s, "rb") as fh:
                     head = fh.read(1024).decode("utf-8", errors="replace")
@@ -4538,7 +4894,12 @@ def _bekern_header_staff_count(beks: Any) -> int:
             n_sd += 1
         elif tok.startswith("clef-"):
             n_clef += 1
-    return n_sd if n_sd > 0 else n_clef
+    res = n_sd if n_sd > 0 else n_clef
+    if cache_key is not None:
+        if len(_BEKERN_HEADER_STAFF_COUNT_CACHE) >= 131072:
+            _BEKERN_HEADER_STAFF_COUNT_CACHE.clear()
+        _BEKERN_HEADER_STAFF_COUNT_CACHE[cache_key] = res
+    return res
 
 
 def classify_fullpage_bucket_v2(
@@ -4567,12 +4928,20 @@ def classify_fullpage_bucket_v2(
         if dom == "pre_engraved" or "pre_engraved" in p_str or "nifc_engraved" in p_str:
             return "pre_engraved"
     base = classify_fullpage_bucket(img_path, domain)
+    _hdr_staves_cache: Optional[int] = None
+
+    def _get_hdr_staves() -> int:
+        nonlocal _hdr_staves_cache
+        if _hdr_staves_cache is None:
+            _hdr_staves_cache = _bekern_header_staff_count(beks)
+        return _hdr_staves_cache
+
     if split_iter24_buckets and base != "real_hw":
         if (
             dom == "orchestral_8plus"
             or "iter24_orchestral_boost" in p_str
             or "orchestral_8plus" in p_str
-            or _bekern_header_staff_count(beks) >= 8
+            or _get_hdr_staves() >= 8
         ):
             return "orchestral_8plus"
         if (
@@ -4594,7 +4963,7 @@ def classify_fullpage_bucket_v2(
             return "real_hw_stitched"
         return "real_hw_archival"
     if split_synth_hw_staves and base == "synth_hw":
-        if "3plus" in p_str or "3plus" in dom or _bekern_header_staff_count(beks) >= 3:
+        if "3plus" in p_str or "3plus" in dom or _get_hdr_staves() >= 3:
             return "synth_hw_3plus"
         return "synth_hw_1_2"
     if split_iter28_buckets and base not in ("real_hw", "synth_hw"):
@@ -4794,11 +5163,39 @@ def _check_startup_eval_leakage(fp_pairs: Sequence[Tuple[Any, ...]]) -> None:
     repo_root = Path(__file__).resolve().parent.parent.parent
     suite31_manifest = repo_root / "data-gen" / "score-corpus" / "suite31" / "suite31_hw_manifest.json"
     northstar_candidates = [
+        Path(r"D:\tmp\northstar-eval-pack-v0.3\manifest.json"),
+        Path(r"D:\tmp\northstar-eval-pack-v0.2\manifest.json"),
+        Path(r"D:\tmp\northstar-vault-60\manifest.json"),
         Path(r"D:\tmp\northstar-eval-pack\manifest.json"),
+        repo_root.parent / "omr-northstar" / "manifest.json",
         repo_root / "omr-northstar" / "manifest.json",
     ]
+    env_eval_dirs = os.environ.get("OMR_EVAL_MANIFEST_DIRS", "").strip()
+    if env_eval_dirs:
+        raw_parts = env_eval_dirs.split(os.pathsep)
+        extra_dirs: List[str] = []
+        for part in raw_parts:
+            if os.name != "nt" and ";" in part:
+                extra_dirs.extend(part.split(";"))
+            else:
+                extra_dirs.append(part)
+        seen_cands = {os.path.normcase(os.path.normpath(str(c))) for c in northstar_candidates}
+        for d_str in extra_dirs:
+            d_clean = d_str.strip()
+            if not d_clean:
+                continue
+            cand_p = Path(d_clean)
+            if cand_p.suffix.lower() != ".json":
+                cand_p = cand_p / "manifest.json"
+            norm_c = os.path.normcase(os.path.normpath(str(cand_p)))
+            if norm_c not in seen_cands:
+                seen_cands.add(norm_c)
+                northstar_candidates.append(cand_p)
+
     eval_slugs: set[str] = set()
     eval_paths: set[str] = set()
+    eval_sha256s: set[str] = set()
+    eval_source_ids: set[str] = set()
     n_manifests = 0
 
     def _norm_slug(s: str) -> str:
@@ -4822,6 +5219,15 @@ def _check_startup_eval_leakage(fp_pairs: Sequence[Tuple[Any, ...]]) -> None:
                     eval_slugs.add(slug)
                     if slug.startswith("hw-"):
                         eval_slugs.add(slug[3:])
+                ms_id = _norm_slug(str(p.get("manuscript_id", "")))
+                if len(ms_id) >= 5:
+                    eval_slugs.add(ms_id)
+                sha = str(p.get("image_sha256", "")).strip().lower()
+                if sha:
+                    eval_sha256s.add(sha)
+                src_id = str(p.get("source_id", "")).strip().lower()
+                if src_id:
+                    eval_source_ids.add(src_id)
             eval_slugs.add("mozart-k458")
             n_manifests += 1
         except Exception:
@@ -4835,7 +5241,12 @@ def _check_startup_eval_leakage(fp_pairs: Sequence[Tuple[Any, ...]]) -> None:
                     ip = str(p.get("image_path", "")).strip()
                     if ip:
                         eval_paths.add(os.path.normcase(os.path.normpath(ip)))
-                    for fld in ("page_id", "work_id", "paired_anchor_id"):
+                        ip_stem = _norm_slug(Path(ip).stem)
+                        if len(ip_stem) >= 6:
+                            eval_slugs.add(ip_stem)
+                            if ip_stem.startswith("hw-") and len(ip_stem[3:]) >= 6:
+                                eval_slugs.add(ip_stem[3:])
+                    for fld in ("page_id", "work_id", "paired_anchor_id", "manuscript_id"):
                         val = _norm_slug(str(p.get(fld, "")))
                         for pfx in ("cdr-", "als-", "rwp-", "hwm-", "work-", "anchor-"):
                             if val.startswith(pfx):
@@ -4844,30 +5255,66 @@ def _check_startup_eval_leakage(fp_pairs: Sequence[Tuple[Any, ...]]) -> None:
                             eval_slugs.add(val)
                             if val.startswith("hw-"):
                                 eval_slugs.add(val[3:])
+                    prov = p.get("provenance") if isinstance(p.get("provenance"), dict) else {}
+                    sha = str(p.get("image_sha256") or prov.get("image_sha256") or "").strip().lower()
+                    if sha:
+                        eval_sha256s.add(sha)
+                    src_id = str(p.get("source_id") or prov.get("source_id") or "").strip().lower()
+                    if src_id:
+                        eval_source_ids.add(src_id)
                 n_manifests += 1
-                break
             except Exception:
                 pass
 
-    if n_manifests == 0 or (not eval_slugs and not eval_paths):
+    if n_manifests == 0 or (
+        not eval_slugs and not eval_paths and not eval_sha256s and not eval_source_ids
+    ):
         return
 
-    slug_list = sorted(eval_slugs)
+    slug_list = sorted(eval_slugs, key=len, reverse=True)
+    slug_re = (
+        re.compile(r"-(?:" + "|".join(re.escape(sl) for sl in slug_list) + r")-")
+        if slug_list
+        else None
+    )
     hits: List[str] = []
     for entry in fp_pairs:
-        img_str = str(entry[0])
+        is_dict = isinstance(entry, dict)
+        img_str = str(entry["image"] if is_dict else entry[0])
         if eval_paths and os.path.normcase(os.path.normpath(img_str)) in eval_paths:
             hits.append(f"path:{img_str}")
             if len(hits) >= 5:
                 break
             continue
-        padded = f"-{_norm_slug(img_str)}-"
-        for sl in slug_list:
-            if f"-{sl}-" in padded:
-                hits.append(f"slug:{sl} in {img_str}")
-                break
-        if len(hits) >= 5:
-            break
+        if is_dict:
+            row_sha = str(entry.get("image_sha256", "")).strip().lower()
+            if row_sha and eval_sha256s and row_sha in eval_sha256s:
+                hits.append(f"sha256:{row_sha[:12]} in {img_str}")
+                if len(hits) >= 5:
+                    break
+                continue
+            row_src = str(entry.get("source_id", "")).strip()
+            if row_src:
+                row_src_low = row_src.lower()
+                if eval_source_ids and row_src_low in eval_source_ids:
+                    hits.append(f"source_id:{row_src} in {img_str}")
+                    if len(hits) >= 5:
+                        break
+                    continue
+                if slug_re is not None:
+                    m_src = slug_re.search(f"-{_norm_slug(row_src)}-")
+                    if m_src is not None:
+                        hits.append(f"source_slug:{m_src.group(0)[1:-1]} in {row_src}")
+                        if len(hits) >= 5:
+                            break
+                        continue
+        if slug_re is not None:
+            padded = f"-{_norm_slug(img_str)}-"
+            m = slug_re.search(padded)
+            if m is not None:
+                hits.append(f"slug:{m.group(0)[1:-1]} in {img_str}")
+                if len(hits) >= 5:
+                    break
 
     if hits:
         raise RuntimeError(
@@ -4965,26 +5412,43 @@ def validate_bekern_full_gt_rows(
     examples_by_reason: Dict[str, List[str]] = {}
     total_bad = 0
 
-    for entry in fp_pairs:
+    def _check_row(entry: Tuple[Any, ...]) -> Optional[Tuple[str, str]]:
         img_p = entry[0]
         beks = entry[1] if len(entry) > 1 else []
         dom = str(entry[2]).strip().lower() if len(entry) > 2 else ""
         bek_ver = str(entry[3]).strip().lower() if len(entry) > 3 else ""
-        if (not beks) and _is_neg_control_row(img_p, dom):
-            continue
+        is_nc = _is_neg_control_row(img_p, dom)
+        if (not beks) and is_nc:
+            return None
         toks = _read_bekern_entries_tokens(beks)
         if not toks:
-            continue
-        if bek_ver and bek_ver not in ("full", "bekern-full"):
-            reason: Optional[str] = f"invalid_bekern_version:{bek_ver}"
+            if is_nc:
+                return None
+            reason: Optional[str] = "empty_bekern_non_nc"
+        elif bek_ver and bek_ver not in ("full", "bekern-full"):
+            reason = f"invalid_bekern_version:{bek_ver}"
         else:
             reason = validate_bekern_full_tokens(toks)
         if reason is not None:
+            return (reason, str(img_p))
+        return None
+
+    if len(fp_pairs) >= 64:
+        with ThreadPoolExecutor(
+            max_workers=min(16, max(1, os.cpu_count() or 4), len(fp_pairs))
+        ) as pool:
+            row_results = list(pool.map(_check_row, fp_pairs))
+    else:
+        row_results = [_check_row(entry) for entry in fp_pairs]
+
+    for res in row_results:
+        if res is not None:
+            reason, img_s = res
             total_bad += 1
             counts_by_reason[reason] = counts_by_reason.get(reason, 0) + 1
             ex_list = examples_by_reason.setdefault(reason, [])
             if len(ex_list) < max_examples:
-                ex_list.append(str(img_p))
+                ex_list.append(img_s)
 
     if total_bad > 0:
         detail_parts = [
@@ -5016,6 +5480,7 @@ def load_fullpage_manifest_rows(
         return []
     base_dir = mp.resolve().parent
     rows: List[Tuple[Any, ...]] = []
+    raw_recs: List[Dict[str, Any]] = []
     dropped_by_source: Dict[str, int] = {}
     for raw_line in mp.read_text(encoding="utf-8").splitlines():
         raw_line = raw_line.strip()
@@ -5032,7 +5497,10 @@ def load_fullpage_manifest_rows(
                 bp = base_dir / bp
             beks.append(bp)
         domain = str(rec.get("domain", "")).strip().lower()
-        if domain in ("", "printed") and _has_non_musescore_engraver_meta(rec):
+        if (
+            domain in ("", "printed", "legacy_printed", "multi_renderer_printed", "rare_printed", "printed_tails")
+            and _has_non_musescore_engraver_meta(rec)
+        ):
             domain = "non_musescore_engraved"
         bekern_version = str(rec.get("bekern_version", "v2a")).strip().lower()
         has_valid_beks = bool(beks) and all(b.is_file() for b in beks)
@@ -5045,10 +5513,28 @@ def load_fullpage_manifest_rows(
                     src_k = str(rec.get("source_id") or "").strip() or f"{domain or 'unknown'}:{img_p.parent.name}"
                     dropped_by_source[src_k] = dropped_by_source.get(src_k, 0) + 1
                     continue
-            if rec.get("layer_mask") is not None:
-                rows.append((img_p, beks, domain, bekern_version, int(rec["layer_mask"])))
+            row_lm = int(rec["layer_mask"]) if rec.get("layer_mask") is not None else None
+            has_trust = (rec.get("trust_mask") is not None) or (rec.get("trusted_measures") is not None)
+            if has_trust:
+                trust_meta: Dict[str, Any] = {}
+                if rec.get("trust_mask") is not None:
+                    trust_meta["trust_mask"] = rec["trust_mask"]
+                if rec.get("trusted_measures") is not None:
+                    trust_meta["trusted_measures"] = rec["trusted_measures"]
+                rows.append((img_p, beks, domain, bekern_version, row_lm, trust_meta))
+            elif row_lm is not None:
+                rows.append((img_p, beks, domain, bekern_version, row_lm))
             else:
                 rows.append((img_p, beks, domain, bekern_version))
+            raw_recs.append(
+                {
+                    "image": str(img_p),
+                    "image_sha256": rec.get("image_sha256", ""),
+                    "source_id": rec.get("source_id", ""),
+                }
+            )
+    if raw_recs:
+        _check_startup_eval_leakage(raw_recs)
     if require_bekern_full_gt and fail_fast:
         validate_bekern_full_gt_rows(rows, context=f"--require-bekern-full-gt ({mp.name})")
     if dropped_by_source:
@@ -5081,6 +5567,7 @@ def _build_datasets_and_iters(
     if args.strip_dirs:
         strip_pairs = discover_strip_pairs(args.strip_dirs)
         if strip_pairs:
+            _check_startup_eval_leakage(strip_pairs)
             st_tr, st_va = split_train_val(
                 strip_pairs,
                 key_fn=lambda p: _strip_group_key(p[0].stem),
@@ -5091,6 +5578,7 @@ def _build_datasets_and_iters(
     if args.hw_strip_dirs:
         hw_pairs = discover_strip_pairs(args.hw_strip_dirs)
         if hw_pairs:
+            _check_startup_eval_leakage(hw_pairs)
             hw_tr, hw_va = split_train_val(
                 hw_pairs,
                 key_fn=lambda p: _strip_group_key(p[0].stem),
@@ -5098,7 +5586,12 @@ def _build_datasets_and_iters(
                 seed=args.seed,
             )
 
-    require_bekern_full_gt = bool(getattr(args, "require_bekern_full_gt", False))
+    _req_bf_arg = getattr(args, "require_bekern_full_gt", None)
+    require_bekern_full_gt = (
+        bool(getattr(cfg, "bekern_full", False))
+        if _req_bf_arg is None
+        else bool(_req_bf_arg)
+    )
     if args.fullpage_dirs or args.fullpage_manifest:
         fp_pairs: List[Tuple[Any, ...]] = []
         if args.fullpage_dirs:
@@ -5597,8 +6090,9 @@ def _maybe_compile_v2_model(
                 int(torch._dynamo.config.accumulated_recompile_limit), 512
             )
     compiled = 0
+    backbone_dynamic = not bool(fixed_hw_buckets)
     if model.backbone is not None:
-        model.backbone.compile(dynamic=True, mode=str(mode))
+        model.backbone.compile(dynamic=backbone_dynamic, mode=str(mode))
         compiled += 1
     targets: List[nn.Module] = []
     if getattr(model.encoder, "axial_layers", None) is not None:
@@ -5624,7 +6118,7 @@ def _maybe_compile_v2_model(
         compiled += 1
     print(
         f"[UniOMRv2 compile] enabled in-place torch.compile("
-        f"backbone_dynamic=True, others_dynamic=True, mode={mode!r}) "
+        f"backbone_dynamic={backbone_dynamic}, others_dynamic=True, mode={mode!r}) "
         f"on {compiled} submodules",
         flush=True,
     )
@@ -5687,12 +6181,12 @@ def run_train_v2(args: argparse.Namespace) -> Dict[str, Any]:
             torch.set_float32_matmul_precision("high")
         if (
             sys.platform == "win32"
-            and bool(getattr(args, "channels_last", False))
+            and (bool(getattr(args, "channels_last", False)) or bool(getattr(args, "multi_scale", False)))
             and not bool(getattr(args, "no_cudnn", False))
         ):
             print(
-                "[WARN Windows cuDNN 9.10 trap] --channels-last with cuDNN enabled on Windows "
-                "causes ~33.3x plan-recompilation stalls on variable (H, W) batches; "
+                "[WARN Windows cuDNN 9.10 trap] variable (H, W) multi-scale or --channels-last with cuDNN "
+                "enabled on Windows causes ~33.3x plan-recompilation stalls; "
                 "forcing torch.backends.cudnn.enabled = False (--no-cudnn).",
                 flush=True,
             )
@@ -5877,11 +6371,26 @@ def run_train_v2(args: argparse.Namespace) -> Dict[str, Any]:
     rlvr_ref_model: Optional[UniOMRv2Net] = None
     rlvr_id2tok: Optional[Dict[int, str]] = None
     if rlvr_enabled:
-        rlvr_ref_model = UniOMRv2Net(cfg).to(device)
-        if getattr(args, "init_from", None):
-            load_v2_checkpoint(rlvr_ref_model, args.init_from, encoder_only=False)
+        rlvr_ref_ckpt = getattr(args, "rlvr_ref_ckpt", None) or getattr(args, "init_from", None)
+        if getattr(args, "resume", None) and not rlvr_ref_ckpt:
+            raise ValueError(
+                "[UniOMRv2 RLVR-GRPO] --rlvr-grpo with --resume requires --rlvr-ref-ckpt "
+                "(or --init-from) to anchor the frozen KL reference policy pi_ref; "
+                "otherwise pi_ref would silently drift to the resumed checkpoint."
+            )
+        rlvr_ref_model = UniOMRv2Net(cfg)
+        if rlvr_ref_ckpt:
+            load_v2_checkpoint(rlvr_ref_model, rlvr_ref_ckpt, encoder_only=False)
         else:
-            rlvr_ref_model.load_state_dict(model.state_dict(), strict=True)
+            rlvr_ref_model.load_state_dict(
+                {k: v.detach().cpu() for k, v in model.state_dict().items()},
+                strict=True,
+            )
+        rlvr_ref_model.strip_aux_heads(strip_mtp=True)
+        if use_bf16 and device.type == "cuda":
+            rlvr_ref_model = rlvr_ref_model.to(device=device, dtype=torch.bfloat16)
+        else:
+            rlvr_ref_model = rlvr_ref_model.to(device=device)
         rlvr_ref_model.eval()
         for p_ref in rlvr_ref_model.parameters():
             p_ref.requires_grad_(False)
@@ -5969,6 +6478,8 @@ def run_train_v2(args: argparse.Namespace) -> Dict[str, Any]:
     start_step = 0
     resumed_best_val_ser = float("inf")
     resumed_best_ema_ser = float("inf")
+    had_resume = resume_ckpt is not None
+    saved_rng_state: Any = None
     if resume_ckpt is not None and resume_path is not None:
         start_step = int(resume_ckpt.get("step", 0))
         resumed_best_val_ser = float(resume_ckpt.get("best_val_ser", float("inf")))
@@ -5981,15 +6492,25 @@ def run_train_v2(args: argparse.Namespace) -> Dict[str, Any]:
                     ema_ck = torch.load(str(sib_ema_path), map_location="cpu", weights_only=True)
                 except Exception:
                     ema_ck = torch.load(str(sib_ema_path), map_location="cpu", weights_only=False)
-                ema_sd = _extract_state_dict(ema_ck)
-                if math.isinf(resumed_best_ema_ser) and isinstance(ema_ck, dict) and "best_val_ser" in ema_ck:
-                    resumed_best_ema_ser = float(ema_ck["best_val_ser"])
-                print(f"[UniOMRv2 resume] restored GPUEmaShadow from {sib_ema_path}", flush=True)
-            elif isinstance(resume_ckpt.get("ema_model"), dict):
+                ema_step = int(ema_ck.get("step", -1)) if isinstance(ema_ck, dict) else -1
+                if ema_step == start_step:
+                    ema_sd = _extract_state_dict(ema_ck)
+                    if math.isinf(resumed_best_ema_ser) and isinstance(ema_ck, dict) and "best_val_ser" in ema_ck:
+                        resumed_best_ema_ser = float(ema_ck["best_val_ser"])
+                    print(f"[UniOMRv2 resume] restored GPUEmaShadow from {sib_ema_path} (step={ema_step})", flush=True)
+                else:
+                    print(
+                        f"[WARN] [UniOMRv2 resume] skipping sibling {sib_ema_path} "
+                        f"(step={ema_step} != resume start_step={start_step}); falling back to checkpoint ema_model",
+                        flush=True,
+                    )
+                del ema_ck
+            if ema_sd is None and isinstance(resume_ckpt.get("ema_model"), dict):
                 ema_sd = resume_ckpt["ema_model"]
                 print("[UniOMRv2 resume] restored GPUEmaShadow from checkpoint ema_model", flush=True)
             if ema_sd is not None:
                 gpu_ema.load_state_dict(ema_sd)
+                del ema_sd
         saved_opt_states = resume_ckpt.get("optimizer_states")
         if isinstance(saved_opt_states, list) and len(saved_opt_states) == len(opt.optimizers):
             try:
@@ -6012,12 +6533,15 @@ def run_train_v2(args: argparse.Namespace) -> Dict[str, Any]:
                 f"(saved={len(saved_opt_states)} vs current={len(opt.optimizers)}); skipping optimizer restore",
                 flush=True,
             )
-        _restore_rng_state(resume_ckpt.get("rng_state"))
+        saved_rng_state = resume_ckpt.get("rng_state")
         print(
             f"[UniOMRv2 resume] resuming from global step {start_step}/{steps} "
             f"(best_val_ser={resumed_best_val_ser:.4f}, best_ema_ser={resumed_best_ema_ser:.4f})",
             flush=True,
         )
+        # Release loaded CPU resume payload immediately after restoring model/EMA/optimizer states.
+        del resume_ckpt
+        resume_ckpt = None
 
     # Frozen reference model (or zero-VRAM GPUEmaShadow) for EXP-U05 KL-Lock (--pseudo-struct-rkl-weight > 0).
     # Initialized AFTER gpu_ema creation & --resume EMA restore so --pseudo-rkl-use-ema and
@@ -6037,7 +6561,7 @@ def run_train_v2(args: argparse.Namespace) -> Dict[str, Any]:
         teacher_v1=teacher_v1,
         rlvr_ref_model=rlvr_ref_model,
         init_from=getattr(args, "init_from", None),
-        is_resume=(resume_ckpt is not None),
+        is_resume=had_resume,
     )
     if pseudo_rkl_w > 0.0:
         _ref_p0 = next(pseudo_ref_model.parameters(), None) if pseudo_ref_model is not None else None
@@ -6076,6 +6600,9 @@ def run_train_v2(args: argparse.Namespace) -> Dict[str, Any]:
             start_step=start_step,
             init_step_frac=init_step_frac,
         )
+    if saved_rng_state is not None:
+        _restore_rng_state(saved_rng_state)
+        saved_rng_state = None
 
     strip_train_iter = ds_bundle["strip_train_iter"]
     hw_strip_train_iter = ds_bundle["hw_strip_train_iter"]
@@ -6144,6 +6671,7 @@ def run_train_v2(args: argparse.Namespace) -> Dict[str, Any]:
         Optional[torch.Tensor],
         Optional[torch.Tensor],
         Optional[Dict[str, Any]],
+        Optional[torch.Tensor],
     ]:
         if not use_real_data:
             bs_syn = args.batch_size if want_fp else strip_batch_size
@@ -6156,7 +6684,18 @@ def run_train_v2(args: argparse.Namespace) -> Dict[str, Any]:
                 with_uv=False,
             )
             sids = [f"syn_{step_idx}_{micro_idx}_{i}" for i in range(bs_syn)]
-            return imgs, sq, sids, ("fullpage" if want_fp else "strip"), [""] * bs_syn, None, False, None, None, None, None
+            return imgs, sq, sids, ("fullpage" if want_fp else "strip"), [""] * bs_syn, None, False, None, None, None, None, None
+
+        def _extract_paired_images(batch_dict: Dict[str, Any]) -> Optional[torch.Tensor]:
+            p_raw = batch_dict.get("paired_images")
+            if p_raw is None:
+                return None
+            p_imgs = _images_to_device_float(
+                p_raw, device, non_blocking=(device.type == "cuda"), dtype=img_dtype
+            )
+            if args.channels_last:
+                p_imgs = p_imgs.to(memory_format=torch.channels_last)
+            return p_imgs
 
         def _extract_bekern_extras(
             batch_dict: Dict[str, Any],
@@ -6218,6 +6757,7 @@ def run_train_v2(args: argparse.Namespace) -> Dict[str, Any]:
                 tbi,
                 tbt,
                 l3_packed,
+                _extract_paired_images(b),
             )
 
         if mix_strip_domains:
@@ -6266,6 +6806,7 @@ def run_train_v2(args: argparse.Namespace) -> Dict[str, Any]:
                 tbi,
                 tbt,
                 l3_packed,
+                _extract_paired_images(b),
             )
 
         if strip_train_iter is not None and hw_strip_train_iter is not None:
@@ -6298,6 +6839,7 @@ def run_train_v2(args: argparse.Namespace) -> Dict[str, Any]:
                 tbi,
                 tbt,
                 l3_packed,
+                _extract_paired_images(b),
             )
         it = hw_strip_train_iter if hw_strip_train_iter is not None else strip_train_iter
         kind = "hw_strip" if hw_strip_train_iter is not None else "strip"
@@ -6326,6 +6868,7 @@ def run_train_v2(args: argparse.Namespace) -> Dict[str, Any]:
             tbi,
             tbt,
             l3_packed,
+            _extract_paired_images(b),
         )
 
     def _run_eval_suite(step_label: Any) -> Dict[str, Any]:
@@ -6397,7 +6940,7 @@ def run_train_v2(args: argparse.Namespace) -> Dict[str, Any]:
         return eval_rec
 
     history: List[Dict[str, Any]] = []
-    if resume_ckpt is not None and out_dir is not None and (out_dir / "train_log.json").is_file():
+    if had_resume and out_dir is not None and (out_dir / "train_log.json").is_file():
         try:
             loaded_hist = json.loads((out_dir / "train_log.json").read_text(encoding="utf-8"))
             if isinstance(loaded_hist, list):
@@ -6431,6 +6974,9 @@ def run_train_v2(args: argparse.Namespace) -> Dict[str, Any]:
         "bd3_repair_loss",
         "kd_loss",
         "kd_gate_frac",
+        "pseudo_struct_rkl_loss",
+        "sys_staff_bar_loss",
+        "cross_style_kl_loss",
     )
     pending_history_meta: List[Tuple[int, str, float, float, int, int]] = []
     pending_history_vals: List[torch.Tensor] = []
@@ -6582,9 +7128,16 @@ def run_train_v2(args: argparse.Namespace) -> Dict[str, Any]:
                     batch_text_byte_inputs,
                     batch_text_byte_targets,
                     batch_l3_packed,
+                    batch_paired_images,
                 ) = _next_batch(
                     step, micro, want_fp=step_is_fp
                 )
+                cs_kl_w = float(getattr(args, "cross_style_kl_weight", 0.0) or 0.0)
+                if cs_kl_w > 0.0 and batch_paired_images is None:
+                    raise ValueError(
+                        "--cross-style-kl-weight > 0 requires paired-view batches "
+                        "('paired_images' key in batch), got None! Refusing silent no-op."
+                    )
                 try:
                     use_rlvr_step = (
                         rlvr_enabled
@@ -6648,6 +7201,9 @@ def run_train_v2(args: argparse.Namespace) -> Dict[str, Any]:
                         teacher_max_dim=int(getattr(args, "teacher_max_dim", 0)),
                         cass_prob=cur_cass_prob,
                         cass_batch_prob=float(getattr(args, "cass_batch_prob", 1.0)),
+                        cross_style_kl_weight=cs_kl_w,
+                        cross_style_kl_temp=float(getattr(args, "cross_style_kl_temp", 1.0)),
+                        paired_images=batch_paired_images,
                         kind=kind,
                         mtp_loss_weight=float(args.mtp_loss_weight),
                         saliency_loss_weight=float(args.saliency_loss_weight),
@@ -6660,7 +7216,7 @@ def run_train_v2(args: argparse.Namespace) -> Dict[str, Any]:
                         label_smoothing=float(args.label_smoothing),
                         state_token_loss_weight=state_token_loss_weight,
                         expr_token_loss_weight=expr_token_loss_weight,
-        struct_token_loss_weight=struct_token_loss_weight,
+                        struct_token_loss_weight=struct_token_loss_weight,
                         text_aux_loss_weight=text_aux_loss_weight,
                         bd3_repair_weight=float(getattr(args, "bd3_repair_weight", 0.0)),
                         bd3_n_views=int(getattr(args, "bd3_n_views", 2)),
@@ -6681,15 +7237,21 @@ def run_train_v2(args: argparse.Namespace) -> Dict[str, Any]:
                     )
                     (losses["loss"] * inv_ga).backward()
                     with torch.no_grad():
+                        zero_s = losses["loss"].new_zeros((), dtype=torch.float32)
                         acc_t.add_(
-                            torch.stack([losses[k_name].detach().float() for k_name in _acc_keys]),
+                            torch.stack(
+                                [
+                                    losses[k_name].detach().float() if k_name in losses else zero_s
+                                    for k_name in _acc_keys
+                                ]
+                            ),
                             alpha=inv_ga,
                         )
                     rinfo = out["router_info"]
                     last_n_in = int(rinfo["n_in"])
                     last_n_out = int(rinfo["n_out"])
                     last_kind = kind
-                    del losses, out, images, seq
+                    del losses, out, images, seq, batch_paired_images
                 except Exception as e:
                     if device.type == "cuda" and "out of memory" in str(e).lower():
                         print(f"  [WARN OOM skip] step {step} micro {micro} kind={kind}", flush=True)
@@ -6699,103 +7261,107 @@ def run_train_v2(args: argparse.Namespace) -> Dict[str, Any]:
                         break
                     raise
 
-            if oom_hit:
-                continue
+            skipped_step = oom_hit
+            gn_step_t = zero_gn_pair_t
+            if not skipped_step:
+                if grad_clip > 0.0:
+                    gn_tensors = opt.clip_grad_norm_tensors_(grad_clip)
+                    gn_step_t = torch.stack(
+                        [
+                            gn_tensors.get("grad_norm_muon", zero_gn_scalar_t).float(),
+                            gn_tensors.get("grad_norm_adamw", zero_gn_scalar_t).float(),
+                        ]
+                    )
+                else:
+                    _grads = [p for p in model.parameters() if p.grad is not None]
+                    if _grads:
+                        _tot_gn = torch.nn.utils.clip_grad_norm_(_grads, float("inf")).float()
+                        gn_step_t = torch.stack([zero_gn_scalar_t, _tot_gn])
+                    else:
+                        gn_step_t = zero_gn_pair_t
 
-            if grad_clip > 0.0:
-                gn_tensors = opt.clip_grad_norm_tensors_(grad_clip)
-                gn_step_t = torch.stack(
-                    [
-                        gn_tensors.get("grad_norm_muon", zero_gn_scalar_t).float(),
-                        gn_tensors.get("grad_norm_adamw", zero_gn_scalar_t).float(),
-                    ]
-                )
-                grad_norm = float(gn_step_t.sum().item())
-            else:
-                gn_step_t = zero_gn_pair_t
-                _grads = [p for p in model.parameters() if p.grad is not None]
-                grad_norm = (
-                    float(torch.nn.utils.clip_grad_norm_(_grads, float("inf")).item())
-                    if _grads
-                    else 0.0
-                )
-            if not math.isfinite(grad_norm):
-                nonfinite_grad_skips += 1
-                print(
-                    f"  [WARN non-finite grad skip #{nonfinite_grad_skips}] "
-                    f"step {step} kind={last_kind} grad_norm={grad_norm}; skipping opt.step()",
-                    flush=True,
-                )
+                # Check gradient finiteness every optimizer step (< 0.05 ms D2H bool sync)
+                # to prevent irreversible weight/optimizer/EMA NaN corruption in CUDA BF16.
+                if not bool(torch.isfinite(gn_step_t).all().item()):
+                    grad_norm = float(gn_step_t.sum().item())
+                    nonfinite_grad_skips += 1
+                    print(
+                        f"  [WARN non-finite grad skip #{nonfinite_grad_skips}] "
+                        f"step {step} kind={last_kind} grad_norm={grad_norm}; skipping opt.step()",
+                        flush=True,
+                    )
+                    opt.zero_grad(set_to_none=True)
+                    skipped_step = True
+
+            if not skipped_step:
+                opt.step()
                 opt.zero_grad(set_to_none=True)
-                continue
-            opt.step()
-            opt.zero_grad(set_to_none=True)
-            if bekern_stage == 1:
-                restore_bekern_full_stage1_frozen_slices(model)
-            if qat_ctrl is not None and qat_ctrl.enabled:
-                qat_ctrl.refresh_cache()
-            if (
-                device.type == "cuda"
-                and empty_cache_threshold_bytes > 0
-                and (step - last_empty_cache_step) >= 25
-                and torch.cuda.memory_reserved(device) > empty_cache_threshold_bytes
-            ):
-                torch.cuda.empty_cache()
-                last_empty_cache_step = step
+                if bekern_stage == 1:
+                    restore_bekern_full_stage1_frozen_slices(model)
+                if qat_ctrl is not None and qat_ctrl.enabled:
+                    qat_ctrl.refresh_cache()
+                if (
+                    device.type == "cuda"
+                    and empty_cache_threshold_bytes > 0
+                    and (step - last_empty_cache_step) >= 25
+                    and torch.cuda.memory_reserved(device) > empty_cache_threshold_bytes
+                ):
+                    torch.cuda.empty_cache()
+                    last_empty_cache_step = step
 
-            if gpu_ema is not None:
-                gpu_ema.update(model, step)
+                if gpu_ema is not None:
+                    gpu_ema.update(model, step)
 
-            pending_history_meta.append((step, last_kind, cur_lr, cur_kd_alpha, last_n_in, last_n_out))
-            pending_history_vals.append(acc_t)
-            pending_history_gn.append(gn_step_t)
-            if step == 1 or (step % log_every == 0) or step == steps:
-                _flush_pending_history()
-                recent_rows = history[last_logged_hist_idx:]
-                last_logged_hist_idx = len(history)
-                last_row = history[-1]
-                strip_rows = [
-                    r for r in recent_rows
-                    if r.get("kind") in ("strip", "hw_strip", "mixed_strip")
-                ]
-                strip_note = ""
-                if strip_rows:
-                    mean_strip_loss = sum(float(r["loss"]) for r in strip_rows) / len(strip_rows)
-                    strip_note = f" | strip_loss={mean_strip_loss:.4f} (n={len(strip_rows)})"
-                kd_gate_note = (
-                    f", kd_gate={last_row['kd_gate_frac']:.2f}"
-                    if kd_teacher_ce_cap > 0.0
-                    else ""
-                )
-                sys_y_note = (
-                    f", sys_y={last_row['sys_y_loss']:.4f}"
-                    if (bool(getattr(args, "use_sys_y_aux", False)) or last_row.get("sys_y_loss", 0.0) > 0.0)
-                    else ""
-                )
-                txt_note = (
-                    f", txt={last_row['text_aux_loss']:.4f}"
-                    if (last_row.get("text_aux_loss", 0.0) > 0.0 or (text_aux_loss_weight is not None and float(text_aux_loss_weight) > 0.0))
-                    else ""
-                )
-                bd3_note = (
-                    f", bd3={last_row['bd3_repair_loss']:.4f}"
-                    if (float(getattr(args, "bd3_repair_weight", 0.0)) > 0.0 or last_row.get("bd3_repair_loss", 0.0) > 0.0)
-                    else ""
-                )
-                gn_note = (
-                    f" | gn_m={last_row['grad_norm_muon']:.2f} gn_a={last_row['grad_norm_adamw']:.2f}"
-                    if opt.mode == "muon+adamw"
-                    else f" | gn_a={last_row['grad_norm_adamw']:.2f}"
-                )
-                print(
-                    f"[UniOMRv2 {'dry-run' if args.dry_run else 'train'} | {last_kind}] "
-                    f"step {step}/{steps} | lr={cur_lr:.2e} | loss={last_row['loss']:.4f} "
-                    f"(ce={last_row['ce_loss']:.4f}, mtp={last_row['mtp_loss']:.4f}, "
-                    f"hog={last_row['stroke_hog_loss']:.4f}{sys_y_note}{txt_note}{bd3_note}, "
-                    f"kd={last_row['kd_loss']:.4f}{kd_gate_note})"
-                    f"{gn_note}{strip_note} | tokens {last_n_in}->{last_n_out}",
-                    flush=True,
-                )
+                pending_history_meta.append((step, last_kind, cur_lr, cur_kd_alpha, last_n_in, last_n_out))
+                pending_history_vals.append(acc_t)
+                pending_history_gn.append(gn_step_t)
+                if step == 1 or (step % log_every == 0) or step == steps:
+                    _flush_pending_history()
+                    recent_rows = history[last_logged_hist_idx:]
+                    last_logged_hist_idx = len(history)
+                    last_row = history[-1]
+                    strip_rows = [
+                        r for r in recent_rows
+                        if r.get("kind") in ("strip", "hw_strip", "mixed_strip")
+                    ]
+                    strip_note = ""
+                    if strip_rows:
+                        mean_strip_loss = sum(float(r["loss"]) for r in strip_rows) / len(strip_rows)
+                        strip_note = f" | strip_loss={mean_strip_loss:.4f} (n={len(strip_rows)})"
+                    kd_gate_note = (
+                        f", kd_gate={last_row['kd_gate_frac']:.2f}"
+                        if kd_teacher_ce_cap > 0.0
+                        else ""
+                    )
+                    sys_y_note = (
+                        f", sys_y={last_row['sys_y_loss']:.4f}"
+                        if (bool(getattr(args, "use_sys_y_aux", False)) or last_row.get("sys_y_loss", 0.0) > 0.0)
+                        else ""
+                    )
+                    txt_note = (
+                        f", txt={last_row['text_aux_loss']:.4f}"
+                        if (last_row.get("text_aux_loss", 0.0) > 0.0 or (text_aux_loss_weight is not None and float(text_aux_loss_weight) > 0.0))
+                        else ""
+                    )
+                    bd3_note = (
+                        f", bd3={last_row['bd3_repair_loss']:.4f}"
+                        if (float(getattr(args, "bd3_repair_weight", 0.0)) > 0.0 or last_row.get("bd3_repair_loss", 0.0) > 0.0)
+                        else ""
+                    )
+                    gn_note = (
+                        f" | gn_m={last_row['grad_norm_muon']:.2f} gn_a={last_row['grad_norm_adamw']:.2f}"
+                        if opt.mode == "muon+adamw"
+                        else f" | gn_a={last_row['grad_norm_adamw']:.2f}"
+                    )
+                    print(
+                        f"[UniOMRv2 {'dry-run' if args.dry_run else 'train'} | {last_kind}] "
+                        f"step {step}/{steps} | lr={cur_lr:.2e} | loss={last_row['loss']:.4f} "
+                        f"(ce={last_row['ce_loss']:.4f}, mtp={last_row['mtp_loss']:.4f}, "
+                        f"hog={last_row['stroke_hog_loss']:.4f}{sys_y_note}{txt_note}{bd3_note}, "
+                        f"kd={last_row['kd_loss']:.4f}{kd_gate_note})"
+                        f"{gn_note}{strip_note} | tokens {last_n_in}->{last_n_out}",
+                        flush=True,
+                    )
 
             # Time-based atomic rolling checkpoint save (default every 5.0 min, async background write)
             if (
@@ -7603,8 +8169,14 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument(
         "--require-bekern-full-gt",
         action="store_true",
-        default=False,
-        help="Strictly drop any non-neg_control row whose bekerns[0] does not start with <schema:full> or bekern_version != 'full', logging dropped counts by source.",
+        default=None,
+        help="Strictly require <schema:full> bekern_version='full' GT on non-neg_control rows (default: True when --bekern-full is enabled, else False).",
+    )
+    p.add_argument(
+        "--no-require-bekern-full-gt",
+        dest="require_bekern_full_gt",
+        action="store_false",
+        help="Disable strict bekern-full GT validation even when --bekern-full is enabled.",
     )
     p.add_argument("--max-systems-per-page", type=int, default=16, help="Drop full-page rows with more than this many systems (default: 16; 0 disables)")
     p.add_argument("--strip-height", type=int, default=192)
@@ -7736,6 +8308,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--rlvr-kl-beta", type=float, default=0.04, help="GRPO reverse KL penalty weight vs frozen pi_ref (default 0.04)")
     p.add_argument("--rlvr-clip-eps", type=float, default=0.20, help="GRPO PPO-style clip epsilon (default 0.20)")
     p.add_argument("--rlvr-every", type=int, default=2, help="Run a GRPO step every N training steps (default 2)")
+    p.add_argument(
+        "--rlvr-ref-ckpt",
+        type=str,
+        default=None,
+        help="Frozen reference checkpoint path for RLVR-GRPO KL anchor (defaults to --init-from; required with --rlvr-grpo --resume)",
+    )
     return p
 
 

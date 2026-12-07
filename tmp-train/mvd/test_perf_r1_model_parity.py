@@ -209,9 +209,9 @@ def test_hopper_sdpa_backends_and_vram_thresholds() -> None:
         torch.cuda, "get_device_capability", return_value=(9, 0)
     ):
         b9 = v2._get_cuda_sdpa_backends(dev)
+        assert b9[0] == v2._SDPBackend.FLASH_ATTENTION
         if hasattr(v2._SDPBackend, "CUDNN_ATTENTION"):
-            assert b9[0] == v2._SDPBackend.CUDNN_ATTENTION
-        assert v2._SDPBackend.FLASH_ATTENTION in b9
+            assert b9[1] == v2._SDPBackend.CUDNN_ATTENTION
 
     v2._CUDA_SDPA_BACKENDS_CACHE.clear()
     with mock.patch.object(v2.sys, "platform", "linux"), mock.patch.object(

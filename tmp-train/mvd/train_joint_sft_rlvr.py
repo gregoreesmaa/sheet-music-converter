@@ -15,8 +15,7 @@ and RLVR never forgets `S_expr_text` or printed precision.
 from __future__ import annotations
 
 import argparse
-import copy
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass
 import json
 import math
 import os
@@ -47,7 +46,6 @@ class JointSftRlvrConfig:
     # Core SFT (`iter26b_s2 -PureCEKeepSysStruct`) recipe knobs
     max_steps: int = 6000
     lr: float = 1.0e-4
-    muon_lr: float = 1.5e-4
     warmup_steps: int = 300
     wsd_decay_frac: float = 0.30
     min_lr_ratio: float = 0.05
@@ -155,12 +153,12 @@ class JointSftRlvrScheduler:
 
 
 class UnifiedEMAShadow:
-    """Lightweight EMA shadow updated on BOTH SFT and interleaved RLVR steps."""
+    """Lightweight CPU-backed EMA shadow updated on BOTH SFT and interleaved RLVR steps."""
 
     def __init__(self, model: nn.Module, decay: float = 0.999):
         self.decay = float(decay)
         self.shadow: Dict[str, torch.Tensor] = {
-            k: v.detach().clone()
+            k: v.detach().float().cpu().clone()
             for k, v in model.state_dict().items()
             if v.is_floating_point()
         }
@@ -172,14 +170,14 @@ class UnifiedEMAShadow:
         d = min(self.decay, (1.0 + self.updates) / (10.0 + self.updates))
         for k, v in model.state_dict().items():
             if k in self.shadow:
-                self.shadow[k].mul_(d).add_(v.detach(), alpha=1.0 - d)
+                self.shadow[k].mul_(d).add_(v.detach().float().cpu(), alpha=1.0 - d)
 
     @torch.no_grad()
     def copy_to(self, target_model: nn.Module) -> None:
         sd = target_model.state_dict()
         for k, v in self.shadow.items():
             if k in sd:
-                sd[k].copy_(v)
+                sd[k].copy_(v.to(device=sd[k].device, dtype=sd[k].dtype))
         target_model.load_state_dict(sd, strict=False)
 
 
@@ -204,6 +202,7 @@ def build_rlvr_next_grpo_cfg(cfg: JointSftRlvrConfig) -> tgr.GRPOTrainerConfig:
         "mvsc_zoom_scale": float(cfg.mvsc_zoom_scale),
         "mvsc_anchor_weight": float(cfg.mvsc_anchor_weight),
         "expr_preserve_weight": float(cfg.rlvr_expr_preserve_weight),
+        "extra_struct_weight": float(cfg.rlvr_extra_struct_weight),
     }
     kwargs = {k: v for k, v in candidate_map.items() if k in valid_fields}
     return tgr.GRPOTrainerConfig(**kwargs)
@@ -227,11 +226,51 @@ def compute_extra_struct_guard_bonus(
     return penalties
 
 
+_HISTORY_STRIP_KEYS = frozenset(("rewards", "advantages", "eff_advantages", "_ppo_cache"))
+
+
+def _sanitize_metrics_for_history(metrics: Any) -> Dict[str, Any]:
+    """Strip multi-element tensors and caches; convert 1-element tensors to plain Python floats."""
+    if not isinstance(metrics, dict):
+        return {}
+    out: Dict[str, Any] = {}
+    for k, v in metrics.items():
+        if k in _HISTORY_STRIP_KEYS:
+            continue
+        if isinstance(v, torch.Tensor):
+            if v.numel() == 1:
+                out[k] = float(v.detach().item())
+            # Multi-element tensors are stripped to prevent live CUDA VRAM leaks in history
+            continue
+        out[k] = v
+    return out
+
+
 def _atomic_save_ckpt(path: Path, payload: Dict[str, Any]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_suffix(path.suffix + ".tmp")
     torch.save(payload, str(tmp))
     os.replace(tmp, path)
+
+
+def _resolve_vocab_list(
+    model: nn.Module,
+    model_cfg: Optional[UniOMRv2Config],
+    model_cfg_dict: Optional[Dict[str, Any]],
+) -> List[str]:
+    """Resolve serialized vocab list for eval-ready checkpoints."""
+    cfg_obj = model_cfg if model_cfg is not None else getattr(model, "cfg", None)
+    if cfg_obj is not None:
+        return tuv._model_vocab_list(cfg_obj)
+    if isinstance(model_cfg_dict, dict):
+        valid = set(UniOMRv2Config.__dataclass_fields__.keys())
+        filtered = {k: v for k, v in model_cfg_dict.items() if k in valid}
+        for tk in ("backbone_channels", "backbone_blocks"):
+            if tk in filtered and isinstance(filtered[tk], list):
+                filtered[tk] = tuple(filtered[tk])
+        if filtered:
+            return tuv._model_vocab_list(UniOMRv2Config(**filtered))
+    return list(bf.FULL_VOCAB)
 
 
 def run_joint_training_loop(
@@ -250,6 +289,10 @@ def run_joint_training_loop(
     initial_ema: Optional[UnifiedEMAShadow] = None,
     initial_counts: Optional[Dict[str, int]] = None,
     model_cfg_dict: Optional[Dict[str, Any]] = None,
+    model_cfg: Optional[UniOMRv2Config] = None,
+    base_lrs: Optional[Sequence[float]] = None,
+    grpo_cfg: Optional[tgr.GRPOTrainerConfig] = None,
+    amp_dtype: Optional[torch.dtype] = None,
 ) -> Dict[str, Any]:
     """Execute unified Joint SFT + RLVR loop sharing one optimizer, EMA, and checkpoint stream."""
     sched = JointSftRlvrScheduler(cfg)
@@ -258,7 +301,12 @@ def run_joint_training_loop(
     for p in ref_model.parameters():
         p.requires_grad_(False)
 
-    base_lrs = [float(pg["lr"]) for pg in optimizer.param_groups]
+    # Derive base_lrs strictly from explicit base_lrs or cfg.lr — NEVER from already-scaled
+    # post-resume optimizer.param_groups[i]["lr"] (which would double-scale WSD LR on resume!).
+    if base_lrs is not None:
+        resolved_base_lrs = [float(x) for x in base_lrs]
+    else:
+        resolved_base_lrs = [float(cfg.lr) for _ in optimizer.param_groups]
     sft_it = iter(sft_batch_iter)
     rlvr_it = iter(rlvr_batch_iter)
 
@@ -270,31 +318,62 @@ def run_joint_training_loop(
     t0 = time.time()
     last_save_t = t0
 
-    def _build_ckpt_payload(cur_step: int) -> Dict[str, Any]:
-        ema_state = copy.deepcopy(model.state_dict())
-        for k, v in ema.shadow.items():
-            if k in ema_state:
-                ema_state[k] = v.detach().cpu()
-        payload: Dict[str, Any] = {
-            "step": cur_step,
-            "model_state_dict": {k: v.detach().cpu() for k, v in model.state_dict().items()},
+    vocab_list = _resolve_vocab_list(model, model_cfg, model_cfg_dict)
+
+    def _build_ckpt_payloads(cur_step: int) -> Tuple[Dict[str, Any], Dict[str, Any]]:
+        model_sd = {k: v.detach().cpu() for k, v in model.state_dict().items()}
+        ema_state = {
+            k: (ema.shadow[k].to(dtype=v.dtype).clone() if k in ema.shadow else v.clone())
+            for k, v in model_sd.items()
+        }
+        # Lean eval-ready EMA checkpoint (NO optimizer bloat!)
+        ema_payload: Dict[str, Any] = {
+            "model": ema_state,
+            "cfg": model_cfg_dict,
+            "vocab": vocab_list,
+            "iteration": int(cur_step),
+            "step": int(cur_step),
+            "ema_updates": int(ema.updates),
+        }
+        # Full resumable checkpoint (+ eval-compatible model/cfg/vocab keys)
+        latest_payload: Dict[str, Any] = {
+            "step": int(cur_step),
+            "iteration": int(cur_step),
+            "model": model_sd,
+            "model_state_dict": model_sd,
             "ema_state_dict": ema_state,
-            "optimizer_state_dict": optimizer.state_dict(),
+            "optimizer_state_dict": tgr._to_cpu_obj(optimizer.state_dict()),
+            "rng_state": tgr._capture_rng_state(),
             "ema_updates": int(ema.updates),
             "joint_cfg": asdict(cfg),
+            "vocab": vocab_list,
             "n_sft_steps": n_sft_steps,
             "n_rlvr_steps": n_rlvr_steps,
             "n_ref_syncs": n_ref_syncs,
         }
         if model_cfg_dict is not None:
-            payload["model_cfg"] = model_cfg_dict
-            payload["config"] = model_cfg_dict
-        return payload
+            latest_payload["cfg"] = model_cfg_dict
+            latest_payload["model_cfg"] = model_cfg_dict
+            latest_payload["config"] = model_cfg_dict
+        if n_ref_syncs > 0:
+            latest_payload["ref_state_dict"] = {
+                k: v.detach().cpu() for k, v in ref_model.state_dict().items()
+            }
+        return latest_payload, ema_payload
+
+    _first_p = next(model.parameters(), None)
+    loop_device = _first_p.device if _first_p is not None else torch.device("cpu")
+    empty_cache_threshold_bytes = (
+        tuv._compute_empty_cache_threshold_bytes(loop_device)
+        if hasattr(tuv, "_compute_empty_cache_threshold_bytes")
+        else 0
+    )
+    last_empty_cache_step = int(start_step) - 15
 
     for step in range(int(start_step) + 1, cfg.max_steps + 1):
         # 1. Update WSD LR on unified optimizer
         mult = sched.lr_multiplier(step - 1)
-        for pg, blr in zip(optimizer.param_groups, base_lrs):
+        for pg, blr in zip(optimizer.param_groups, resolved_base_lrs):
             pg["lr"] = blr * mult
 
         # 2. SFT CE step
@@ -318,39 +397,85 @@ def run_joint_training_loop(
             "ran_rlvr": False,
         }
         if isinstance(sft_metrics, dict):
-            step_rec["sft_metrics"] = sft_metrics
+            step_rec["sft_metrics"] = _sanitize_metrics_for_history(sft_metrics)
 
         # 3. Interleaved RLVR-Next step (on exact same model, optimizer, and EMA!)
         if sched.should_run_rlvr(step):
             optimizer.zero_grad(set_to_none=True)
             rlvr_batch = next(rlvr_it)
             rlvr_loss, rlvr_metrics = rlvr_loss_fn(model, ref_model, rlvr_batch)
+            ppo_cache = (
+                rlvr_metrics.pop("_ppo_cache", None)
+                if isinstance(rlvr_metrics, dict)
+                else None
+            )
+            is_zero_var = isinstance(rlvr_metrics, dict) and bool(
+                rlvr_metrics.get("skipped_zero_var", False)
+            )
             scaled_rlvr_loss = rlvr_loss * float(cfg.rlvr_loss_scale)
-            if torch.isfinite(scaled_rlvr_loss) and scaled_rlvr_loss.requires_grad:
-                scaled_rlvr_loss.backward()
-                rlvr_gnorm = float(
-                    torch.nn.utils.clip_grad_norm_(model.parameters(), cfg.rlvr_grad_clip)
-                )
-                if math.isfinite(rlvr_gnorm):
-                    optimizer.step()
-                    ema.update(model)
-                    n_rlvr_steps += 1
-                    step_rec["ran_rlvr"] = True
-                    step_rec["rlvr_loss"] = round(float(rlvr_loss.detach().item()), 5)
-                    step_rec["rlvr_gnorm"] = round(rlvr_gnorm, 4)
+            try:
+                if is_zero_var:
+                    optimizer.zero_grad(set_to_none=True)
+                    step_rec["rlvr_skipped"] = "zero_var"
                     if isinstance(rlvr_metrics, dict):
-                        step_rec["rlvr_metrics"] = rlvr_metrics
+                        step_rec["rlvr_metrics"] = _sanitize_metrics_for_history(rlvr_metrics)
+                elif torch.isfinite(scaled_rlvr_loss) and scaled_rlvr_loss.requires_grad:
+                    scaled_rlvr_loss.backward()
+                    rlvr_gnorm = float(
+                        torch.nn.utils.clip_grad_norm_(model.parameters(), cfg.rlvr_grad_clip)
+                    )
+                    if math.isfinite(rlvr_gnorm):
+                        optimizer.step()
+                        # Additional DAPO / PPO epochs (1 .. ppo_epochs - 1) over cached rollouts
+                        if (
+                            ppo_cache is not None
+                            and grpo_cfg is not None
+                            and int(grpo_cfg.ppo_epochs) > 1
+                        ):
+                            for _ppo_ep in range(1, int(grpo_cfg.ppo_epochs)):
+                                optimizer.zero_grad(set_to_none=True)
+                                ep_loss, ep_stats = tgr.compute_ppo_epoch_loss(
+                                    model, ppo_cache, grpo_cfg, amp_dtype=amp_dtype
+                                )
+                                scaled_ep = ep_loss * float(cfg.rlvr_loss_scale)
+                                if torch.isfinite(scaled_ep) and scaled_ep.requires_grad:
+                                    scaled_ep.backward()
+                                    ep_gnorm = float(
+                                        torch.nn.utils.clip_grad_norm_(
+                                            model.parameters(), cfg.rlvr_grad_clip
+                                        )
+                                    )
+                                    if math.isfinite(ep_gnorm):
+                                        optimizer.step()
+                                        step_rec["rlvr_ppo_epochs_run"] = _ppo_ep + 1
+                                        step_rec["rlvr_clip_frac"] = round(
+                                            float(ep_stats.get("clip_frac", 0.0)), 4
+                                        )
+                                    else:
+                                        optimizer.zero_grad(set_to_none=True)
+                                        break
+                        ema.update(model)
+                        n_rlvr_steps += 1
+                        step_rec["ran_rlvr"] = True
+                        step_rec["rlvr_loss"] = round(float(rlvr_loss.detach().item()), 5)
+                        step_rec["rlvr_gnorm"] = round(rlvr_gnorm, 4)
+                        if isinstance(rlvr_metrics, dict):
+                            step_rec["rlvr_metrics"] = _sanitize_metrics_for_history(rlvr_metrics)
+                    else:
+                        optimizer.zero_grad(set_to_none=True)
+                        step_rec["rlvr_skipped"] = "nonfinite_grad"
+                elif torch.isfinite(scaled_rlvr_loss):
+                    optimizer.zero_grad(set_to_none=True)
+                    step_rec["rlvr_skipped"] = "zero_var_or_no_grad"
+                    if isinstance(rlvr_metrics, dict):
+                        step_rec["rlvr_metrics"] = _sanitize_metrics_for_history(rlvr_metrics)
                 else:
                     optimizer.zero_grad(set_to_none=True)
-                    step_rec["rlvr_skipped"] = "nonfinite_grad"
-            elif torch.isfinite(scaled_rlvr_loss):
-                optimizer.zero_grad(set_to_none=True)
-                step_rec["rlvr_skipped"] = "zero_var_or_no_grad"
-                if isinstance(rlvr_metrics, dict):
-                    step_rec["rlvr_metrics"] = rlvr_metrics
-            else:
-                optimizer.zero_grad(set_to_none=True)
-                step_rec["rlvr_skipped"] = "nonfinite_loss"
+                    step_rec["rlvr_skipped"] = "nonfinite_loss"
+            finally:
+                if isinstance(ppo_cache, dict):
+                    ppo_cache.clear()
+                del ppo_cache
 
         # 4. Periodic frozen-ref refresh from EMA so KL anchor tracks improving SFT policy
         if sched.should_sync_ref_from_ema(step):
@@ -377,11 +502,22 @@ def run_joint_training_loop(
         now_t = time.time()
         time_due = (save_every_minutes > 0.0) and ((now_t - last_save_t) >= (save_every_minutes * 60.0))
         if out_dir is not None and (step in cfg.milestones or step == cfg.max_steps or time_due):
-            payload = _build_ckpt_payload(step)
+            latest_payload, ema_payload = _build_ckpt_payloads(step)
+            latest_path = out_dir / "uni_omr_v2_joint_latest.pt"
             if step in cfg.milestones:
-                _atomic_save_ckpt(out_dir / f"step_{step:06d}_ema.pt", payload)
-            _atomic_save_ckpt(out_dir / "uni_omr_v2_joint_latest.pt", payload)
+                mile_path = out_dir / f"step_{step:06d}_ema.pt"
+                _atomic_save_ckpt(mile_path, ema_payload)
+            _atomic_save_ckpt(latest_path, latest_payload)
             last_save_t = now_t
+
+        if (
+            loop_device.type == "cuda"
+            and empty_cache_threshold_bytes > 0
+            and (step - last_empty_cache_step) >= 15
+            and torch.cuda.memory_reserved(loop_device) > empty_cache_threshold_bytes
+        ):
+            torch.cuda.empty_cache()
+            last_empty_cache_step = step
 
     return {
         "max_steps": cfg.max_steps,
@@ -403,10 +539,13 @@ def _reconstruct_v2_config(
     if ckpt_path is not None and ckpt_path.is_file():
         ckpt = torch.load(str(ckpt_path), map_location="cpu", weights_only=False)
         if isinstance(ckpt, dict):
-            raw_cfg = ckpt.get("model_cfg") or ckpt.get("config")
+            raw_cfg = ckpt.get("cfg") or ckpt.get("model_cfg") or ckpt.get("config")
             if isinstance(raw_cfg, dict):
                 valid = set(UniOMRv2Config.__dataclass_fields__.keys())
                 filtered = {k: v for k, v in raw_cfg.items() if k in valid}
+                for tk in ("backbone_channels", "backbone_blocks"):
+                    if tk in filtered and isinstance(filtered[tk], list):
+                        filtered[tk] = tuple(filtered[tk])
                 if filtered:
                     return UniOMRv2Config(**filtered)
     if preset == "tiny":
@@ -442,6 +581,15 @@ def build_joint_sft_loss_fn(
                 k: v.to(device, non_blocking=(device.type == "cuda")) if isinstance(v, torch.Tensor) else v
                 for k, v in l3_packed.items()
             }
+        sys_y_target = batch.get("sys_y_target")
+        if isinstance(sys_y_target, torch.Tensor):
+            sys_y_target = sys_y_target.to(device, non_blocking=(device.type == "cuda"))
+        sys_y_mask = batch.get("sys_y_mask")
+        if isinstance(sys_y_mask, torch.Tensor):
+            sys_y_mask = sys_y_mask.to(device, non_blocking=(device.type == "cuda"))
+        staff_seg_target = batch.get("staff_seg_target")
+        if isinstance(staff_seg_target, torch.Tensor):
+            staff_seg_target = staff_seg_target.to(device, non_blocking=(device.type == "cuda"))
 
         losses, _aux = tuv.forward_and_loss_v2(
             model,
@@ -460,6 +608,10 @@ def build_joint_sft_loss_fn(
             text_byte_inputs=text_byte_inputs,
             text_byte_targets=text_byte_targets,
             l3_packed=l3_packed,
+            sys_y_target=sys_y_target,
+            sys_y_mask=sys_y_mask,
+            use_sys_y_aux=bool(getattr(getattr(model, "cfg", None), "use_sys_y_aux", False)),
+            staff_seg_target=staff_seg_target,
             pseudo_struct_rkl_weight=float(cfg.pseudo_struct_rkl_weight),
             pseudo_ref_model=ref_model,
             use_bf16=bool(use_bf16),
@@ -483,10 +635,11 @@ def build_joint_rlvr_loss_fn(
     amp_dtype: Optional[torch.dtype] = None,
 ) -> Callable[[nn.Module, nn.Module, Any], Tuple[torch.Tensor, Dict[str, Any]]]:
     """Build real `train_grpo_rlvr.grpo_rlvr_step` callable for `UniOMRv2Net`."""
+    need_cache = int(grpo_cfg.ppo_epochs) > 1
 
     def _rlvr_loss_fn(model: nn.Module, ref_model: nn.Module, batch: Dict[str, Any]) -> Tuple[torch.Tensor, Dict[str, Any]]:
         images = batch["images"].to(device, non_blocking=(device.type == "cuda"))
-        loss, metrics = tgr.grpo_rlvr_step(
+        loss, raw_metrics = tgr.grpo_rlvr_step(
             model,
             ref_model,
             images,
@@ -497,8 +650,14 @@ def build_joint_rlvr_loss_fn(
             is_unlabeled_batch=batch.get("is_unlabeled"),
             expected_sys_counts=batch.get("expected_sys_counts"),
             expected_staves_batch=batch.get("expected_staves"),
+            return_cache=need_cache,
         )
-        return loss, metrics
+        # Strip multi-element tensors (`rewards`, `advantages`, `eff_advantages`) and convert
+        # 1-element tensors to plain Python floats to prevent live CUDA VRAM leaks in history.
+        clean_metrics = _sanitize_metrics_for_history(raw_metrics)
+        if need_cache and isinstance(raw_metrics, dict) and "_ppo_cache" in raw_metrics:
+            clean_metrics["_ppo_cache"] = raw_metrics["_ppo_cache"]
+        return loss, clean_metrics
 
     return _rlvr_loss_fn
 
@@ -512,6 +671,8 @@ def make_sft_batch_iterator(
     stratified_preset: str = "v12_iter28",
     num_workers: int = 0,
     augment: bool = True,
+    bekern_full: bool = True,
+    seed: int = 20261206,
 ) -> Iterable[Dict[str, Any]]:
     """Infinite SFT `DataLoader` iterator over `UniFullPageDataset`."""
     ds = tuv.UniFullPageDataset(
@@ -519,21 +680,25 @@ def make_sft_batch_iterator(
         fullpage_max_dim=int(fullpage_max_dim),
         max_seq_len=int(max_seq_len),
         augment=bool(augment),
-        bekern_full=True,
+        bekern_full=bool(bekern_full),
     )
     use_strat = len(rows) >= 16 and bool(stratified_preset)
     sampler = (
         tuv._StratifiedEpochSampler(
-            tuv.ArchivalStratifiedFullPageSampler(rows, preset=stratified_preset, max_image_repeats=7)
+            tuv.ArchivalStratifiedFullPageSampler(rows, preset=stratified_preset, max_image_repeats=7),
+            seed=int(seed),
         )
         if use_strat
         else None
     )
+    gen = torch.Generator()
+    gen.manual_seed(int(seed))
     loader = torch.utils.data.DataLoader(
         ds,
         batch_size=max(1, int(batch_size)),
         shuffle=(sampler is None),
         sampler=sampler,
+        generator=gen if sampler is None else None,
         num_workers=max(0, int(num_workers)),
         collate_fn=tuv.collate_uni_batch,
         drop_last=False,
@@ -549,6 +714,7 @@ def make_rlvr_batch_iterator(
     *,
     batch_size: int = 2,
     unlabeled_frac: float = 0.0,
+    nc_frac: float = 0.10,
     max_width: int = 1024,
     max_height: int = 1536,
     seed: int = 20261206,
@@ -557,17 +723,74 @@ def make_rlvr_batch_iterator(
     """Infinite RLVR-Next batch iterator mixing labeled + unlabeled pure-HW + neg_control."""
     rng = random.Random(int(seed) + 17)
     eff_unlab_frac = float(unlabeled_frac) if (unlabeled_rows and len(unlabeled_rows) > 0) else 0.0
-    sampler = tgr.CurriculumSampler(labeled_rows) if (use_curriculum and len(labeled_rows) >= 8) else None
+    nc_rows = [r for r in labeled_rows if tgr.classify_curriculum_row(r)[0] == "nc"]
+    non_nc_rows = [r for r in labeled_rows if tgr.classify_curriculum_row(r)[0] != "nc"]
+    if float(nc_frac) >= 0.05 and not nc_rows:
+        raise ValueError(
+            f"make_rlvr_batch_iterator: nc_frac={float(nc_frac):.3f} >= 0.05 requires >= 1 neg_control row "
+            f"in labeled_rows to protect 24/24 NC PASS (found 0 neg_control rows out of {len(labeled_rows)})."
+        )
+    eff_nc_frac = float(max(0.0, min(1.0, nc_frac))) if nc_rows else 0.0
+    sampler_pool = non_nc_rows if (eff_nc_frac > 0.0 and non_nc_rows) else labeled_rows
+    sampler = tgr.CurriculumSampler(sampler_pool) if (use_curriculum and len(sampler_pool) >= 8) else None
 
     while True:
-        items = tgr.sample_mixed_batch_items(
-            max(1, int(batch_size)),
-            labeled_rows,
-            rng,
-            sampler=sampler,
-            unlabeled_rows=unlabeled_rows if eff_unlab_frac > 0.0 else None,
-            unlabeled_frac=eff_unlab_frac,
-        )
+        if eff_nc_frac > 0.0 and nc_rows:
+            items: List[Dict[str, Any]] = []
+            for _ in range(max(1, int(batch_size))):
+                u = rng.random()
+                if u < eff_nc_frac:
+                    row = rng.choice(nc_rows)
+                    items.append(
+                        {
+                            "is_unlabeled": False,
+                            "image_path": row[0],
+                            "bucket": "neg_control",
+                            "bekern_paths": row[1],
+                            "layer_mask": tgr._row_layer_mask(row),
+                            "expected_sys_count": None,
+                            "expected_staves": None,
+                        }
+                    )
+                elif u < eff_nc_frac + eff_unlab_frac and unlabeled_rows:
+                    urow = rng.choice(unlabeled_rows)
+                    items.append(
+                        {
+                            "is_unlabeled": True,
+                            "image_path": urow.image_path,
+                            "bucket": "hw",
+                            "bekern_paths": None,
+                            "layer_mask": None,
+                            "expected_sys_count": urow.expected_sys_count,
+                            "expected_staves": urow.expected_staves,
+                        }
+                    )
+                else:
+                    if sampler is not None:
+                        row, bkt = sampler.sample(rng)
+                    else:
+                        row = rng.choice(sampler_pool)
+                        bkt = tgr.classify_curriculum_row(row)[0]
+                    items.append(
+                        {
+                            "is_unlabeled": False,
+                            "image_path": row[0],
+                            "bucket": bkt,
+                            "bekern_paths": row[1],
+                            "layer_mask": tgr._row_layer_mask(row),
+                            "expected_sys_count": None,
+                            "expected_staves": None,
+                        }
+                    )
+        else:
+            items = tgr.sample_mixed_batch_items(
+                max(1, int(batch_size)),
+                labeled_rows,
+                rng,
+                sampler=sampler,
+                unlabeled_rows=unlabeled_rows if eff_unlab_frac > 0.0 else None,
+                unlabeled_frac=eff_unlab_frac,
+            )
         imgs: List[torch.Tensor] = []
         ref_tokens: List[Optional[List[str]]] = []
         layer_masks: List[Optional[int]] = []
@@ -617,6 +840,10 @@ def execute_joint_training(
     if not Path(args.sft_manifest).is_file():
         raise FileNotFoundError(f"--sft-manifest not found: {args.sft_manifest}")
 
+    no_cudnn = bool(getattr(args, "no_cudnn", False)) or (sys.platform == "win32")
+    if no_cudnn:
+        torch.backends.cudnn.enabled = False
+
     torch.manual_seed(int(cfg.seed))
     random.seed(int(cfg.seed))
 
@@ -624,17 +851,22 @@ def execute_joint_training(
         device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     else:
         device = torch.device(args.device)
+    if device.type == "cuda" and hasattr(tuv, "_configure_cuda_sdp_backends"):
+        tuv._configure_cuda_sdp_backends(device, no_cudnn=no_cudnn)
     use_bf16 = bool(args.bf16) and (device.type == "cuda")
     amp_dtype = torch.bfloat16 if use_bf16 else None
 
     ckpt_src = args.resume_from if (args.resume_from and Path(args.resume_from).is_file()) else args.init_from
     model_cfg = _reconstruct_v2_config(ckpt_src, preset=str(args.preset))
+    model_cfg.tok_dropout = float(cfg.tok_dropout)
     model = UniOMRv2Net(model_cfg).to(device)
 
     start_step = 0
     initial_ema: Optional[UnifiedEMAShadow] = None
     initial_counts: Dict[str, int] = {}
     resume_opt_state: Optional[Dict[str, Any]] = None
+    resume_rng_state: Optional[Dict[str, Any]] = None
+    resume_ref_sd: Optional[Dict[str, torch.Tensor]] = None
 
     if args.resume_from is not None:
         rpath = Path(args.resume_from)
@@ -647,47 +879,112 @@ def execute_joint_training(
         model.load_state_dict(sd, strict=True)
         start_step = int(rckpt.get("step", 0))
         resume_opt_state = rckpt.get("optimizer_state_dict") or rckpt.get("optimizer")
+        resume_rng_state = rckpt.get("rng_state")
+        raw_ref_sd = rckpt.get("ref_state_dict")
+        if isinstance(raw_ref_sd, dict):
+            resume_ref_sd = raw_ref_sd
         initial_ema = UnifiedEMAShadow(model, decay=cfg.ema_decay)
         ema_sd = rckpt.get("ema_state_dict")
         if isinstance(ema_sd, dict):
             for k, v in ema_sd.items():
                 if k in initial_ema.shadow:
-                    initial_ema.shadow[k].copy_(v.to(device))
+                    initial_ema.shadow[k].copy_(v.detach().float().cpu())
         initial_ema.updates = int(rckpt.get("ema_updates", start_step))
         initial_counts = {
             "n_sft_steps": int(rckpt.get("n_sft_steps", 0)),
             "n_rlvr_steps": int(rckpt.get("n_rlvr_steps", 0)),
             "n_ref_syncs": int(rckpt.get("n_ref_syncs", 0)),
         }
+        del rckpt, sd, ema_sd
         print(f"[joint-resume] Loaded {rpath} (start_step={start_step}, ema_updates={initial_ema.updates})", flush=True)
     elif args.init_from is not None:
         load_info = tuv.load_v2_checkpoint(model, Path(args.init_from), encoder_only=False)
         print(f"[joint-init] Loaded {args.init_from}: {load_info}", flush=True)
 
-    # Frozen reference model for KL anchor + pseudo_struct_rkl
-    if args.resume_from is not None and args.init_from is not None and Path(args.init_from).is_file():
-        ref_model = UniOMRv2Net(model_cfg).to(device)
-        tuv.load_v2_checkpoint(ref_model, Path(args.init_from), encoder_only=False)
+    # Validate resume KL anchor before building frozen reference model
+    tgr.validate_resume_kl_anchor(
+        str(args.resume_from) if getattr(args, "resume_from", None) is not None else None,
+        str(args.init_from) if getattr(args, "init_from", None) is not None else None,
+        str(args.ref_ckpt) if getattr(args, "ref_ckpt", None) is not None else None,
+        allow_resume_as_ref=bool(getattr(args, "allow_resume_as_ref", False)),
+    )
+
+    # Frozen reference model for KL anchor + pseudo_struct_rkl (built & loaded on CPU,
+    # unused aux/MTP heads stripped, then moved directly to device/bf16).
+    ref_dtype = torch.bfloat16 if (use_bf16 and device.type == "cuda") else None
+    ref_ckpt_arg = getattr(args, "ref_ckpt", None)
+    explicit_ref_ckpt = ref_ckpt_arg is not None and Path(ref_ckpt_arg).is_file()
+    if explicit_ref_ckpt:
+        ref_model = tgr.load_frozen_reference_from_ckpt(
+            model_cfg, Path(ref_ckpt_arg), device=device, dtype=ref_dtype
+        )
+    elif resume_ref_sd is not None:
+        with torch.random.fork_rng(devices=[]):
+            ref_model = UniOMRv2Net(model_cfg)
+        tgr._strip_ref_unused_heads(ref_model, keep_sys_count_head=True)
+        expected_keys = set(ref_model.state_dict().keys())
+        filtered_ref_sd = {k: v for k, v in resume_ref_sd.items() if k in expected_keys}
+        ref_model.load_state_dict(filtered_ref_sd, strict=True)
         ref_model.eval()
         for p in ref_model.parameters():
             p.requires_grad_(False)
+        if ref_dtype is not None:
+            ref_model = ref_model.to(device=device, dtype=ref_dtype)
+        else:
+            ref_model = ref_model.to(device=device)
+        del resume_ref_sd, filtered_ref_sd
+    elif args.resume_from is not None and args.init_from is not None and Path(args.init_from).is_file():
+        ref_model = tgr.load_frozen_reference_from_ckpt(
+            model_cfg, Path(args.init_from), device=device, dtype=ref_dtype
+        )
+        # Fallback for legacy checkpoints that synced EMA->ref without persisting ref_state_dict
+        if initial_ema is not None and int(initial_counts.get("n_ref_syncs", 0)) > 0:
+            initial_ema.copy_to(ref_model)
+            ref_model.eval()
     else:
-        ref_model = tgr.make_frozen_reference(model)
+        ref_model = tgr.make_frozen_reference(model, dtype=ref_dtype)
+        # Fallback for legacy checkpoints that synced EMA->ref without persisting ref_state_dict
+        if initial_ema is not None and int(initial_counts.get("n_ref_syncs", 0)) > 0:
+            initial_ema.copy_to(ref_model)
+            ref_model.eval()
 
     param_groups = tgr.build_adamw_param_groups(model, weight_decay=0.01)
-    optimizer = torch.optim.AdamW(param_groups, lr=float(cfg.lr), betas=(0.9, 0.95))
+    optimizer = torch.optim.AdamW(
+        param_groups,
+        lr=float(cfg.lr),
+        betas=(0.9, 0.95),
+        fused=(device.type == "cuda"),
+    )
     if resume_opt_state is not None:
         optimizer.load_state_dict(resume_opt_state)
+        for pg in optimizer.param_groups:
+            pg["lr"] = float(cfg.lr)
+        del resume_opt_state
 
-    sft_rows = tuv.load_fullpage_manifest_rows(Path(args.sft_manifest))
+    sft_bekern_full = bool(model_cfg.bekern_full) or bf.is_bekern_full_vocab_size(
+        int(model_cfg.vocab_size)
+    )
+    sft_rows = tuv.load_fullpage_manifest_rows(
+        Path(args.sft_manifest),
+        require_bekern_full_gt=sft_bekern_full,
+        fail_fast=sft_bekern_full,
+    )
     if not sft_rows:
         raise RuntimeError(f"No valid SFT rows in {args.sft_manifest}")
+    if hasattr(tuv, "_check_startup_eval_leakage"):
+        tuv._check_startup_eval_leakage(sft_rows)
 
     unlabeled_rows: List[tgr.UnlabeledHWRow] = []
-    if args.unlabeled_manifest is not None and Path(args.unlabeled_manifest).is_file():
-        unlabeled_rows = tgr.load_unlabeled_hw_manifest_rows(Path(args.unlabeled_manifest))
+    if args.unlabeled_manifest is not None:
+        unlab_path = Path(args.unlabeled_manifest)
+        if not unlab_path.exists():
+            raise FileNotFoundError(f"--unlabeled-manifest not found: {unlab_path}")
+        unlabeled_rows = tgr.load_unlabeled_hw_manifest_rows(unlab_path)
+        if unlabeled_rows and hasattr(tuv, "_check_startup_eval_leakage"):
+            tuv._check_startup_eval_leakage([(r.image_path,) for r in unlabeled_rows])
         print(f"[joint-data] Loaded {len(unlabeled_rows)} unlabeled HW rows from {args.unlabeled_manifest}", flush=True)
 
+    iter_seed = int(cfg.seed) + int(start_step)
     sft_iter = make_sft_batch_iterator(
         sft_rows,
         batch_size=int(args.batch_size),
@@ -696,18 +993,25 @@ def execute_joint_training(
         stratified_preset=str(cfg.stratified_preset),
         num_workers=int(args.num_workers),
         augment=not bool(args.no_augment),
+        bekern_full=sft_bekern_full,
+        seed=iter_seed,
     )
     rlvr_iter = make_rlvr_batch_iterator(
         sft_rows,
         unlabeled_rows,
         batch_size=int(args.rlvr_batch_size),
         unlabeled_frac=float(cfg.rlvr_unlabeled_frac) if unlabeled_rows else 0.0,
+        nc_frac=float(cfg.rlvr_nc_frac),
         max_width=int(args.max_width),
         max_height=int(args.max_height),
-        seed=int(cfg.seed),
+        seed=iter_seed,
     )
     sft_loss_fn = build_joint_sft_loss_fn(cfg, device=device, use_bf16=use_bf16)
     rlvr_loss_fn = build_joint_rlvr_loss_fn(grpo_cfg, device=device, amp_dtype=amp_dtype)
+
+    if resume_rng_state is not None:
+        tgr._restore_rng_state(resume_rng_state)
+        del resume_rng_state
 
     return run_joint_training_loop(
         model,
@@ -724,6 +1028,10 @@ def execute_joint_training(
         initial_ema=initial_ema,
         initial_counts=initial_counts,
         model_cfg_dict=asdict(model_cfg),
+        model_cfg=model_cfg,
+        base_lrs=[float(cfg.lr)] * len(optimizer.param_groups),
+        grpo_cfg=grpo_cfg,
+        amp_dtype=amp_dtype,
     )
 
 
@@ -740,12 +1048,15 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     ap = argparse.ArgumentParser(description="iter27+ Unified Joint SFT + RLVR Trainer")
     ap.add_argument("--init-from", type=Path, default=None)
     ap.add_argument("--resume-from", type=Path, default=None)
+    ap.add_argument("--ref-ckpt", type=Path, default=None)
+    ap.add_argument("--allow-resume-as-ref", action="store_true")
     ap.add_argument("--sft-manifest", type=Path, default=None)
     ap.add_argument("--unlabeled-manifest", type=Path, default=None)
     ap.add_argument("--out-dir", type=Path, default=Path(r"D:\tmp\iter27_joint_sft_rlvr"))
     ap.add_argument("--preset", type=str, default="iter16_pro200m")
     ap.add_argument("--device", type=str, default="auto")
     ap.add_argument("--bf16", action="store_true")
+    ap.add_argument("--no-cudnn", action="store_true", help="Disable cuDNN (auto-enabled on Windows for variable-size batches)")
     ap.add_argument("--batch-size", type=int, default=2)
     ap.add_argument("--rlvr-batch-size", type=int, default=2)
     ap.add_argument("--max-width", type=int, default=1024)
@@ -851,6 +1162,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             "mvsc_zoom_scale": grpo_cfg.mvsc_zoom_scale,
             "mvsc_anchor_weight": grpo_cfg.mvsc_anchor_weight,
             "expr_preserve_weight": grpo_cfg.expr_preserve_weight,
+            "extra_struct_weight": grpo_cfg.extra_struct_weight,
         },
     }
     print(json.dumps(summary, indent=2))

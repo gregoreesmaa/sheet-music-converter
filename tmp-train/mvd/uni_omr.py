@@ -3631,58 +3631,6 @@ def _apply_cast_shadow(
     return Image.fromarray(out_arr, mode="L" if is_gray else "RGB") if is_pil else out_arr
 
 
-def _apply_specular_glare(img: Union[Image.Image, np.ndarray], rng: Any) -> Union[Image.Image, np.ndarray]:
-    """Fast elliptical/diagonal specular glare or flash hotspot via low-res 64x64 Gaussian."""
-    is_pil = isinstance(img, Image.Image)
-    if is_pil:
-        is_gray = img.mode == "L"
-        src_img = img if img.mode in ("L", "RGB") else img.convert("RGB")
-        w, h = src_img.size
-        if w < 32 or h < 32:
-            return src_img
-        arr = np.asarray(src_img, dtype=np.uint8)
-    else:
-        arr = np.asarray(img, dtype=np.uint8)
-        is_gray = arr.ndim == 2
-        h, w = arr.shape[:2]
-        if w < 32 or h < 32:
-            return arr
-
-    mw, mh = 64, 64
-    xs = np.linspace(0.0, 1.0, mw, dtype=np.float32).reshape(1, mw)
-    ys = np.linspace(0.0, 1.0, mh, dtype=np.float32).reshape(mh, 1)
-    cx = rng.uniform(0.15, 0.85)
-    cy = rng.uniform(0.15, 0.85)
-    theta = rng.uniform(0.0, math.pi)
-    ct = np.float32(math.cos(theta))
-    st = np.float32(math.sin(theta))
-    dx = xs - cx
-    dy = ys - cy
-    u = dx * ct + dy * st
-    v = -dx * st + dy * ct
-    rx = np.float32(rng.uniform(0.10, 0.36))
-    ry = np.float32(rng.uniform(0.06, 0.28))
-    strength = np.float32(rng.uniform(28.0, 78.0))
-    gauss = np.exp(-0.5 * ((u / rx) ** 2 + (v / ry) ** 2)) * strength
-
-    if is_gray:
-        glare_small = np.clip(gauss, 0.0, 255.0).astype(np.uint8)
-    else:
-        warm = np.array([1.00, 0.99, 0.95], dtype=np.float32).reshape(1, 1, 3)
-        glare_small = np.clip(gauss[..., None] * warm, 0.0, 255.0).astype(np.uint8)
-
-    if _cv2 is not None:
-        glare_full = _cv2.resize(glare_small, (w, h), interpolation=_cv2.INTER_LINEAR)
-        out_arr = _cv2.add(arr, glare_full)
-    else:
-        glare_pil = Image.fromarray(glare_small, mode="L" if is_gray else "RGB").resize(
-            (w, h), Image.Resampling.BILINEAR
-        )
-        glare_u16 = np.asarray(glare_pil, dtype=np.uint16)
-        out_arr = np.minimum(arr.astype(np.uint16) + glare_u16, 255).astype(np.uint8)
-    return Image.fromarray(out_arr, mode="L" if is_gray else "RGB") if is_pil else out_arr
-
-
 def _apply_diagonal_fold_crease(img: Union[Image.Image, np.ndarray], rng: Any) -> Union[Image.Image, np.ndarray]:
     """Fast diagonal paper-fold crease (shadow valley + specular ridge) via 96x96 mask upsample."""
     is_pil = isinstance(img, Image.Image)
@@ -5005,7 +4953,7 @@ _REAL_HW_PHOTO_AUG_DOMAINS = frozenset(
         "pseudo_hw",
     )
 )
-_SYNTH_HW_DOMAINS = frozenset(("synth_hw", "hw_sim", "hw"))
+_SYNTH_HW_DOMAINS = frozenset(("synth_hw", "synth_hw_3plus", "synth_hw_1_2", "hw_sim", "hw"))
 _ALL_HW_DOMAINS = _REAL_HW_PHOTO_AUG_DOMAINS | _SYNTH_HW_DOMAINS
 # Historical metal-plate pre_engraved scans receive the same non-destructive phone-photo
 # online augmentations as real_hw_gold (rotation/skew/lighting/camera-photo without double-aging).
@@ -6220,7 +6168,9 @@ class UniFullPageDataset(Dataset):
         else:
             self.pairs = raw_pairs
             self.domains = raw_domains
-        self.fullpage_max_dim = int(fullpage_max_dim)
+        self._fullpage_max_dim_shared: torch.Tensor = torch.tensor(
+            [int(fullpage_max_dim)], dtype=torch.int64
+        ).share_memory_()
         self.max_seq_len = int(max_seq_len)
         self.augment = bool(augment)
         self.aug_prob = float(max(0.0, min(1.0, aug_prob)))
@@ -6248,17 +6198,36 @@ class UniFullPageDataset(Dataset):
         self.neg_control_aug_prob = float(max(0.0, min(1.0, neg_control_aug_prob)))
         self.real_substrate_prob = float(max(0.0, min(1.0, real_substrate_prob)))
         self._real_substrate_paths: List[Path] = []
-        if self.real_substrate_prob > 0.0 and real_substrate_dir:
-            sdir = Path(real_substrate_dir)
-            if sdir.is_dir():
-                self._real_substrate_paths = sorted(
-                    p for p in sdir.iterdir()
-                    if p.is_file() and p.suffix.lower() in (".jpg", ".jpeg", ".png", ".webp")
-                )
+        self._blend_ink_on_real_substrate: Any = None
+        if self.real_substrate_prob > 0.0:
+            try:
+                from build_real_substrate_bank import blend_ink_on_real_substrate as _blend_sub_fn  # type: ignore
+
+                self._blend_ink_on_real_substrate = _blend_sub_fn
+            except Exception as exc:
+                raise ImportError(
+                    f"[UniFullPageDataset] real_substrate_prob={self.real_substrate_prob} > 0 "
+                    f"requires build_real_substrate_bank.blend_ink_on_real_substrate: {exc}"
+                ) from exc
+            if real_substrate_dir:
+                sdir = Path(real_substrate_dir)
+                if sdir.is_dir():
+                    self._real_substrate_paths = sorted(
+                        p for p in sdir.iterdir()
+                        if p.is_file() and p.suffix.lower() in (".jpg", ".jpeg", ".png", ".webp")
+                    )
         self._batch_target_dim: Optional[int] = None
         self._seq_cache: Dict[int, np.ndarray] = {}
         self._bf_extra_cache: Dict[int, Tuple[int, np.ndarray, np.ndarray]] = {}
         self._sample_id_cache: Dict[int, str] = {}
+
+    @property
+    def fullpage_max_dim(self) -> int:
+        return int(self._fullpage_max_dim_shared[0].item())
+
+    @fullpage_max_dim.setter
+    def fullpage_max_dim(self, value: int) -> None:
+        self._fullpage_max_dim_shared[0] = int(value)
 
     def set_aug_curriculum_step(self, step_frac: float) -> Dict[str, float]:
         """Update VARIANCE.md §4.4 Stage-2 full-page curriculum state (thread & worker safe)."""
@@ -6291,6 +6260,7 @@ class UniFullPageDataset(Dataset):
 
         entry = self.pairs[sample_idx]
         row_layer_mask: Optional[int] = None
+        row_trust_meta: Optional[Dict[str, Any]] = None
         if isinstance(entry, dict):
             img_path = entry["image"]
             bekern_paths = entry.get("bekerns", ())
@@ -6303,6 +6273,8 @@ class UniFullPageDataset(Dataset):
             bekern_version = str(entry.get("bekern_version", "v2a")).strip().lower()
             if entry.get("layer_mask") is not None:
                 row_layer_mask = int(entry["layer_mask"])
+            if entry.get("trust_mask") is not None or entry.get("trusted_measures") is not None:
+                row_trust_meta = entry
         else:
             img_path, bekern_paths = entry[0], entry[1]
             if len(entry) > 2:
@@ -6314,6 +6286,9 @@ class UniFullPageDataset(Dataset):
             bekern_version = str(entry[3]).strip().lower() if len(entry) > 3 else "v2a"
             if len(entry) > 4 and entry[4] is not None:
                 row_layer_mask = int(entry[4])
+            if len(entry) > 5 and isinstance(entry[5], dict):
+                if entry[5].get("trust_mask") is not None or entry[5].get("trusted_measures") is not None:
+                    row_trust_meta = entry[5]
         is_hw = (domain in _ALL_HW_DOMAINS) or (
             classify_fullpage_bucket(img_path, domain) in ("real_hw", "synth_hw")
         )
@@ -6323,27 +6298,23 @@ class UniFullPageDataset(Dataset):
         if (
             self.real_substrate_prob > 0.0
             and self._real_substrate_paths
-            and domain in ("hw_sim", "synth_hw", "synth_hw_3plus", "synth_hw_1_2", "hw")
+            and self._blend_ink_on_real_substrate is not None
+            and domain in _SYNTH_HW_DOMAINS
             and not _is_pre_degraded_path(img_path)
             and random.random() < self.real_substrate_prob
         ):
-            try:
-                from build_real_substrate_bank import blend_ink_on_real_substrate  # type: ignore
-
-                sub_path = self._real_substrate_paths[random.randrange(len(self._real_substrate_paths))]
-                with Image.open(sub_path) as sub_im:
-                    sub_rgb = np.asarray(sub_im.convert("RGB"), dtype=np.uint8)
-                blended, _ = blend_ink_on_real_substrate(
-                    arr,
-                    sub_rgb,
-                    alpha=random.uniform(0.75, 1.0),
-                    gamma=random.uniform(0.85, 1.25),
-                    rng=random,
-                    bg_flatten=True,
-                )
-                arr = blended
-            except Exception:
-                pass
+            sub_path = self._real_substrate_paths[random.randrange(len(self._real_substrate_paths))]
+            with Image.open(sub_path) as sub_im:
+                sub_rgb = np.asarray(sub_im.convert("RGB"), dtype=np.uint8)
+            blended, _ = self._blend_ink_on_real_substrate(
+                arr,
+                sub_rgb,
+                alpha=random.uniform(0.75, 1.0),
+                gamma=random.uniform(0.85, 1.25),
+                rng=random,
+                bg_flatten=True,
+            )
+            arr = blended
         if self.aug_curriculum_ramp and self._aug_step_frac_shared is not None:
             cur_st = compute_aug_curriculum_state(
                 float(self._aug_step_frac_shared[0].item()),
@@ -6376,7 +6347,7 @@ class UniFullPageDataset(Dataset):
                         )  # type: ignore[assignment]
                     elif random.random() < 0.25:
                         arr = apply_clean_scale_jitter(arr)  # type: ignore[assignment]
-                elif domain == "neg_control":
+                elif _is_neg_control_fullpage_entry(img_path, domain):
                     if random.random() < self.neg_control_aug_prob:
                         arr = (
                             apply_neg_control_photo_augment(arr, aug_severity=eff_aug_sev)
@@ -6386,17 +6357,12 @@ class UniFullPageDataset(Dataset):
                     elif random.random() < 0.25:
                         arr = apply_clean_scale_jitter(arr)  # type: ignore[assignment]
                 elif random.random() < eff_aug_prob:
-                    use_pool = (
-                        None
-                        if domain in _REAL_HW_PHOTO_AUG_DOMAINS
-                        else self.rism_style_pool
-                    )
                     arr = apply_online_augment(
                         arr,
                         is_hw=is_hw,
                         hw_archival_prob=(0.0 if is_hw else None),
                         is_strip=False,
-                        rism_style_pool=use_pool,
+                        rism_style_pool=self.rism_style_pool,
                         rism_fda_prob=self.rism_fda_prob,
                         rism_adain_prob=self.rism_adain_prob,
                         rism_fda_beta=self.rism_fda_beta,
@@ -6516,13 +6482,11 @@ class UniFullPageDataset(Dataset):
                 "text_byte_in": torch.from_numpy(cached_tbi).to(torch.long),
                 "text_byte_tgt": torch.from_numpy(cached_tbt).to(torch.long),
             }
-            if isinstance(entry, dict) and (
-                entry.get("trust_mask") is not None or entry.get("trusted_measures") is not None
-            ):
+            if row_trust_meta is not None:
                 tm = build_mplm_trust_mask(
                     out_sample["seq"],
-                    trust_mask=entry.get("trust_mask"),
-                    trusted_measures=entry.get("trusted_measures"),
+                    trust_mask=row_trust_meta.get("trust_mask"),
+                    trusted_measures=row_trust_meta.get("trusted_measures"),
                     bekern_full=True,
                 )
                 if tm is not None:
@@ -6548,13 +6512,11 @@ class UniFullPageDataset(Dataset):
             "domain": domain,
             "bekern_version": bekern_version,
         }
-        if isinstance(entry, dict) and (
-            entry.get("trust_mask") is not None or entry.get("trusted_measures") is not None
-        ):
+        if row_trust_meta is not None:
             tm = build_mplm_trust_mask(
                 out_sample["seq"],
-                trust_mask=entry.get("trust_mask"),
-                trusted_measures=entry.get("trusted_measures"),
+                trust_mask=row_trust_meta.get("trust_mask"),
+                trusted_measures=row_trust_meta.get("trusted_measures"),
                 bekern_full=False,
             )
             if tm is not None:
@@ -6582,7 +6544,7 @@ def classify_fullpage_bucket(img_path: Any, domain: str = "") -> str:
     ):
         return "real_hw"
     if (
-        dom in ("hw", "synth_hw", "hw_sim")
+        dom in ("hw", "synth_hw", "synth_hw_3plus", "synth_hw_1_2", "hw_sim")
         or "hw-sim-v04" in p_str
         or "hw-sim-v05" in p_str
         or "hw-sim" in p_str
@@ -6644,8 +6606,13 @@ class StratifiedFullPageSampler:
         raw_weights = dict(STRATIFIED_FULLPAGE_WEIGHTS if weights is None else weights)
         self.buckets: Dict[str, List[int]] = {k: [] for k in raw_weights}
         for idx, entry in enumerate(pairs):
-            dom = str(entry[2]) if len(entry) > 2 else ""
-            bname = classify_fullpage_bucket(entry[0], dom)
+            if isinstance(entry, dict):
+                img_p = entry["image"]
+                dom = str(entry.get("domain", "") or "")
+            else:
+                img_p = entry[0]
+                dom = str(entry[2]) if len(entry) > 2 else ""
+            bname = classify_fullpage_bucket(img_p, dom)
             self.buckets.setdefault(bname, []).append(idx)
         active = {k: raw_weights.get(k, 0.0) for k, idxs in self.buckets.items() if idxs and raw_weights.get(k, 0.0) > 0.0}
         w_sum = sum(active.values())
@@ -6792,8 +6759,14 @@ def build_aspect_len_buckets(
     if n_samples == 0:
         return [], [], 1
 
-    def _probe_one(entry: Tuple[Any, ...]) -> Tuple[int, int]:
-        sz = _fast_image_size(entry[0])
+    def _probe_one(entry: Any) -> Tuple[int, int]:
+        if isinstance(entry, dict):
+            img_p = entry["image"]
+            bek_p = entry.get("bekerns", ())
+        else:
+            img_p = entry[0]
+            bek_p = entry[1]
+        sz = _fast_image_size(img_p)
         if sz is not None and sz[1] > 0:
             w_i, h_i = sz
             aspect = float(w_i) / float(h_i)
@@ -6802,7 +6775,7 @@ def build_aspect_len_buckets(
             aspect = 0.75
             is_land = False
         raw_bin = _canonical_aspect_bin(aspect, is_land)
-        b_sz = _fast_bekern_bytes(entry[1])
+        b_sz = _fast_bekern_bytes(bek_p)
         return raw_bin, b_sz
 
     n_workers = min(16, max(1, os.cpu_count() or 4), n_samples)

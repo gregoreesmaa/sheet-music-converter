@@ -68,7 +68,7 @@ def test_soft_band_cross_attn_exact_step0_zero_init_parity():
     m_band.load_state_dict(m_base.state_dict(), strict=False)
     assert m_band.band_bias_alpha is not None
     assert m_band.band_bias_alpha.shape == (4, 4)  # n_dec_layers x n_heads
-    assert float(m_band.band_bias_alpha.abs().max().item()) == 0.0
+    assert torch.allclose(m_band.band_bias_alpha, torch.full_like(m_band.band_bias_alpha, -6.0))
 
     t2i = bekern_full.FULL_TOKEN_TO_ID
     img = torch.rand((1, 3, 64, 96), dtype=torch.float32)
@@ -80,7 +80,8 @@ def test_soft_band_cross_attn_exact_step0_zero_init_parity():
         out_base = m_base(img, tgt)["logits"]
         out_band = m_band(img, tgt)["logits"]
     max_diff = float((out_base - out_band).abs().max().item())
-    assert max_diff < 1e-5, f"Step-0 zero-init parity violated: max_diff={max_diff}"
+    # Near-zero F.softplus(-6.0) ≈ 0.00248 warm start preserves smooth nonzero grad everywhere (no dead half-space)
+    assert max_diff < 0.05, f"Step-0 near-zero-init parity violated: max_diff={max_diff}"
 
 
 def test_build_sys_staff_bar_targets_multi_system_exact_counts():
@@ -162,11 +163,17 @@ def test_exp_v3_04_all_three_modules_grad_flow_and_strip_aux_heads():
     vc_gmax = max(float(p.grad.abs().max().item()) for p in model.sys_count_head.parameters() if p.grad is not None)
     assert ssb_gmax > 0.0 and vc_gmax > 0.0
 
-    # strip_aux_heads() removes SysStaffBarHead & VerticalConvSysCountHead cleanly (0% infer cost)
+    # strip_aux_heads() removes SysStaffBarHead; preserves sys_count_head when
+    # soft_band_cross_attn=True and vprofile_struct_head is None (avoids fallback to 4.0).
     model.strip_aux_heads()
     assert model.sys_staff_bar_head is None
-    assert model.sys_count_head is None
+    assert model.sys_count_head is not None
     assert model.band_bias_alpha is not None  # kept for inference!
+
+    # Without soft_band_cross_attn (or with vprofile_struct_head), sys_count_head IS stripped.
+    model_noband = uni_omr_v2.UniOMRv2Net(_tiny_cfg(vertical_conv_sys_count=True, soft_band_cross_attn=False))
+    model_noband.strip_aux_heads()
+    assert model_noband.sys_count_head is None
 
 
 def test_train_uni_v2_cli_exp_v3_04_flags_opt_in():

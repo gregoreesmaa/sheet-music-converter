@@ -334,7 +334,7 @@ def test_b1_meta_audit_03_struct_ce_tug_of_war_damped_on_pseudo_batches():
     assert float(l_sw3_damped["ce_loss"].item()) == pytest.approx(float(l_sw1["ce_loss"].item()), rel=1e-5)
     assert abs(float(l_sw3_undamped["ce_loss"].item()) - float(l_sw1["ce_loss"].item())) > 1e-4
 
-    # Mixed [printed, real_hw_pseudo] batch: also damped when damp=True
+    # Mixed [printed, real_hw_pseudo] batch: keep sr_w intact so clean/GOLD rows are NOT damped!
     l_mix_sw1, _ = tv2.forward_and_loss_v2(
         model, images_2, seq_2, domains=["printed", "real_hw_pseudo"],
         struct_token_loss_weight=1.0, pseudo_struct_rkl_weight=0.25, pseudo_ref_model=ref,
@@ -344,7 +344,7 @@ def test_b1_meta_audit_03_struct_ce_tug_of_war_damped_on_pseudo_batches():
         struct_token_loss_weight=3.0, pseudo_struct_rkl_weight=0.25, pseudo_ref_model=ref,
         pseudo_rkl_damp_struct_ce=True,
     )
-    assert float(l_mix_sw3_damped["ce_loss"].item()) == pytest.approx(float(l_mix_sw1["ce_loss"].item()), rel=1e-5)
+    assert abs(float(l_mix_sw3_damped["ce_loss"].item()) - float(l_mix_sw1["ce_loss"].item())) > 1e-4
 
     # Pure printed batch: struct_token_loss_weight=3.0 is NOT damped!
     l_pr_sw1, _ = tv2.forward_and_loss_v2(

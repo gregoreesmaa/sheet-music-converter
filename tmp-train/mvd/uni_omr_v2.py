@@ -52,6 +52,7 @@ from __future__ import annotations
 
 import math
 import sys
+import warnings
 from collections import OrderedDict
 from dataclasses import dataclass
 from pathlib import Path
@@ -376,7 +377,12 @@ def _get_cuda_sdpa_backends(device: torch.device) -> List[Any]:
                     _SDPBackend.MATH,
                 ]
                 if major >= 9 and hasattr(_SDPBackend, "CUDNN_ATTENTION"):
-                    backends = [_SDPBackend.CUDNN_ATTENTION] + backends
+                    backends = [
+                        _SDPBackend.FLASH_ATTENTION,
+                        _SDPBackend.CUDNN_ATTENTION,
+                        _SDPBackend.EFFICIENT_ATTENTION,
+                        _SDPBackend.MATH,
+                    ]
         except Exception:
             pass
     _CUDA_SDPA_BACKENDS_CACHE[idx] = backends
@@ -1114,6 +1120,20 @@ class ColumnarStaffRectifier(nn.Module):
         # Exact step-0 identity warm-start guarantee: dy === 0
         nn.init.zeros_(self.out_conv.weight)
         nn.init.zeros_(self.out_conv.bias)
+        self._base_grid_cache: "OrderedDict[Tuple[int, int, torch.device, torch.dtype], torch.Tensor]" = OrderedDict()
+        self._base_grid_cache_max: int = 16
+
+    def _get_base_grid(self, h: int, w: int, device: torch.device, dtype: torch.dtype) -> torch.Tensor:
+        if torch.onnx.is_in_onnx_export() or torch.compiler.is_compiling():
+            return self._build_base_grid(h, w, device, dtype)
+        key = (int(h), int(w), device, dtype)
+        cached = _lru_get(self._base_grid_cache, key)
+        if cached is not None:
+            return cached
+        grid = self._build_base_grid(h, w, device, dtype)
+        if not torch.is_inference_mode_enabled():
+            _lru_put(self._base_grid_cache, key, grid, self._base_grid_cache_max)
+        return grid
 
     @staticmethod
     def _build_base_grid(h: int, w: int, device: torch.device, dtype: torch.dtype) -> torch.Tensor:
@@ -1128,17 +1148,18 @@ class ColumnarStaffRectifier(nn.Module):
             dy, size=(h, w), mode="bilinear", align_corners=False
         )
         grid_dtype = feat.dtype if feat.dtype in (torch.float32, torch.float16, torch.bfloat16) else torch.float32
-        base_grid = self._build_base_grid(h, w, feat.device, grid_dtype).unsqueeze(0).expand(b, -1, -1, -1)
+        base_grid = self._get_base_grid(h, w, feat.device, grid_dtype).unsqueeze(0).expand(b, -1, -1, -1)
         delta = torch.zeros_like(base_grid)
         delta[..., 1] = dy_hw.squeeze(1).to(grid_dtype)
         warped = F.grid_sample(
             feat, base_grid + delta, mode="bilinear", padding_mode="border", align_corners=False
         )
-        ident = F.grid_sample(
-            feat, base_grid, mode="bilinear", padding_mode="border", align_corners=False
-        )
-        # Residual identity ensures bit-exact 0.0 diff when dy === 0 at step 0 while keeping exact ∂warped/∂dy
-        return feat + (warped - ident)
+        with torch.no_grad():
+            ident = F.grid_sample(
+                feat.detach(), base_grid, mode="bilinear", padding_mode="border", align_corners=False
+            )
+        # Residual identity ensures bit-exact 0.0 diff when dy === 0 at step 0 with exact 1.0x d(warped)/d(feat) backward
+        return feat.detach() + (warped - ident)
 
     @staticmethod
     def smoothness_loss(dy: torch.Tensor) -> torch.Tensor:
@@ -1247,6 +1268,7 @@ class EosProgressGate(nn.Module):
         sys_id: int,
         staff_id: Optional[int] = None,
         sys_emitted_offset: Optional[torch.Tensor] = None,
+        staves_emitted_offset: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         """Return scalar bias `delta_eos` of shape `(B, T)` to add onto `logits[..., eos_id]`."""
         b, t, _ = h.shape
@@ -1255,6 +1277,8 @@ class EosProgressGate(nn.Module):
             sys_emitted = sys_emitted + sys_emitted_offset.to(device=h.device, dtype=h.dtype).view(b, 1)
         if staff_id is not None:
             staves_emitted = (tgt_ids == int(staff_id)).cumsum(dim=1).to(dtype=h.dtype)
+            if staves_emitted_offset is not None:
+                staves_emitted = staves_emitted + staves_emitted_offset.to(device=h.device, dtype=h.dtype).view(b, 1)
         else:
             staves_emitted = torch.zeros((b, t), device=h.device, dtype=h.dtype)
         sh = sys_hat.to(device=h.device, dtype=h.dtype).view(b, 1)
@@ -1289,12 +1313,14 @@ class AnisotropicMusicBackbone(nn.Module):
         enable_staff_rectifier: bool = False,
         rectifier_hidden: int = 64,
         rectifier_max_disp: float = 0.06,
+        grad_checkpoint: bool = False,
     ) -> None:
         super().__init__()
         c1, c2, c3, c4 = channels
         n1, n2, n3, n4 = blocks
         self.p2_ch = c2
         self.p3_ch = c3
+        self.grad_checkpoint = bool(grad_checkpoint)
 
         self.stage1 = _AnisoStage(3, c1, n_blocks=n1, stride=2, expand_ratio=expand_ratio)
         self.stage2 = _AnisoStage(c1, c2, n_blocks=n2, stride=2, expand_ratio=expand_ratio)
@@ -1320,21 +1346,22 @@ class AnisotropicMusicBackbone(nn.Module):
         x: torch.Tensor,
         return_pyramid: bool = False,
     ) -> Any:
+        use_ckpt = self.grad_checkpoint and torch.is_grad_enabled() and (not torch.onnx.is_in_onnx_export())
         h1 = self.mixstyle(self.stage1(x))
-        p2 = self.mixstyle(self.stage2(h1))  # /4
+        p2 = self.mixstyle(_ckpt_call(self.stage2, self.stage2, h1) if use_ckpt else self.stage2(h1))  # /4
         _, _, h2, w2 = p2.shape
         pad_h = h2 % 2
         pad_w = w2 % 2
         p2_padded = F.pad(p2, (0, pad_w, 0, pad_h), mode="replicate") if (pad_h or pad_w) else p2
         p2_unshuffled = self.p2_unshuffle(p2_padded)
-        p3 = self.stage3(p2)                 # /8
+        p3 = _ckpt_call(self.stage3, self.stage3, p2) if use_ckpt else self.stage3(p2)                 # /8
         if self.staff_rectifier is not None:
             p3, p2_unshuffled, rect_dy = self.staff_rectifier(p3, p2_unshuffled)
             self._last_rect_dy = rect_dy
         else:
             self._last_rect_dy = None
         p3 = p3 + self.p2_to_p3(p2_unshuffled, (p3.shape[2], p3.shape[3]))
-        p4 = self.stage4(p3)                 # /8
+        p4 = _ckpt_call(self.stage4, self.stage4, p3) if use_ckpt else self.stage4(p3)                 # /8
         p4 = p4 + self.p2_to_p4(p2_unshuffled, (p4.shape[2], p4.shape[3]))
         out = self.out_norm(self.proj(p4))
         if return_pyramid:
@@ -1865,7 +1892,7 @@ class InkTokenRouterV2(nn.Module):
             | (cs_x == 0)
             | (cs_x == cs_x[:, :, :, -1:])
         )
-        dil_dtype = torch.float16 if (not in_onnx) else luma.dtype
+        dil_dtype = torch.float16 if (luma.is_cuda and not in_onnx) else luma.dtype
         border_px = (edge_dark & (luma < dark_thr)).to(dil_dtype)
 
         # Dilate ONLY the outer border mask by 6px in pixel space (separable 1x13 + 13x1)
@@ -2015,7 +2042,8 @@ class InkTokenRouterV2(nn.Module):
                 dtype=torch.float32,
             )
             base_coords_ext = torch.cat([base_coords, base_center], dim=0)
-            _lru_put(self._grid_cache, gkey, base_coords_ext, self._grid_cache_max)
+            if not torch.is_inference_mode_enabled():
+                _lru_put(self._grid_cache, gkey, base_coords_ext, self._grid_cache_max)
         grid_coords = base_coords_ext[:N].unsqueeze(0).expand(B, -1, -1)
 
         if self.dynamic_routing and keep_ratio_override is None:
@@ -2320,7 +2348,8 @@ class HybridAxialMergerEncoder(nn.Module):
             pe_center = pe_c.to(dtype)
 
             pe_ext = torch.cat([pe_grid, pe_center], dim=0)
-            _lru_put(self._pos2d_grid_cache, key, pe_ext, self._pos2d_cache_max)
+            if not torch.is_inference_mode_enabled():
+                _lru_put(self._pos2d_grid_cache, key, pe_ext, self._pos2d_cache_max)
             return pe_ext
 
     def _sinusoidal_pos2d_indexed(
@@ -2468,7 +2497,8 @@ class HybridAxialMergerEncoder(nn.Module):
                 ones_c = torch.ones((1, 1, n_reg, cos2d.shape[-1]), device=cos2d.device, dtype=cos2d.dtype)
                 zeros_s = torch.zeros((1, 1, n_reg, sin2d.shape[-1]), device=sin2d.device, dtype=sin2d.dtype)
                 reg_cs = (ones_c, zeros_s)
-                _lru_put(self._reg_rope_cache, rkey, reg_cs, self._reg_rope_cache_max)
+                if not torch.is_inference_mode_enabled():
+                    _lru_put(self._reg_rope_cache, rkey, reg_cs, self._reg_rope_cache_max)
             else:
                 ones_c, zeros_s = reg_cs
             cos2d = torch.cat([ones_c.expand(B, -1, -1, -1), cos2d], dim=2)
@@ -2862,6 +2892,8 @@ def compute_text_byte_payload_weights(
             | (tgt == bekern_full.TEXT_EOS_ID)
             | (tgt == bekern_full.TEXT_PAD_ID)
         )
+        ones_col = torch.ones((tgt.shape[0], 1), device=dev, dtype=torch.bool)
+        is_delim_pad = torch.cat((ones_col, is_delim, ones_col), dim=1)  # (B, L + 2)
         scaff = torch.zeros_like(tgt, dtype=torch.bool)
         for pat_bytes, req_right in _TEXT_SCAFFOLD_MARKERS:
             m = len(pat_bytes)
@@ -2876,27 +2908,13 @@ def compute_text_byte_payload_weights(
             match = (windows == pat_t).all(dim=-1)  # (B, L - m + 1)
             n_win = int(match.shape[1])
             # Left boundary: pos == 0 or preceded by delimiter/control byte
-            if n_win > 1:
-                left_ok = torch.cat(
-                    (torch.ones((tgt.shape[0], 1), device=dev, dtype=torch.bool), is_delim[:, : n_win - 1]),
-                    dim=1,
-                )
-            else:
-                left_ok = torch.ones((tgt.shape[0], 1), device=dev, dtype=torch.bool)
-            match = match & left_ok
+            match = match & is_delim_pad[:, :n_win]
             # Right boundary (for word-bounded markers): pos + m == L or followed by delimiter/control byte
             if req_right:
-                if n_win > 1:
-                    right_ok = torch.cat(
-                        (is_delim[:, m:], torch.ones((tgt.shape[0], 1), device=dev, dtype=torch.bool)),
-                        dim=1,
-                    )
-                else:
-                    right_ok = torch.ones((tgt.shape[0], 1), device=dev, dtype=torch.bool)
-                match = match & right_ok
+                match = match & is_delim_pad[:, m + 1 : m + 1 + n_win]
             for off in range(m):
                 scaff[:, off : off + n_win] |= match
-        weights = torch.where(scaff & (tgt != bekern_full.TEXT_PAD_ID), torch.ones_like(weights), weights)
+        weights = weights.masked_fill(scaff & (tgt != bekern_full.TEXT_PAD_ID), 1.0)
 
     return weights.reshape(orig_shape)
 
@@ -2963,7 +2981,8 @@ class FourierCoordMLP(nn.Module):
                 [y_all.unsqueeze(-1), x_all.unsqueeze(-1), fy.sin(), fy.cos(), fx.sin(), fx.cos()],
                 dim=-1,
             ).to(dtype)
-            _lru_put(self._feat_grid_cache, key, feat_ext, self._feat_grid_cache_max)
+            if not torch.is_inference_mode_enabled():
+                _lru_put(self._feat_grid_cache, key, feat_ext, self._feat_grid_cache_max)
             return feat_ext
 
     def forward(
@@ -3565,29 +3584,81 @@ class GroupedQueryAttention(nn.Module):
         self,
         v: torch.Tensor,
         shared_v12: Optional[torch.Tensor] = None,
+        *,
+        gqa_unexpanded: bool = False,
     ) -> torch.Tensor:
-        """Return pre-expanded DiffAttn value tensor ``(B, 2*H, Lk, hd)``, caching on detached KV tensors."""
+        """Return pre-expanded DiffAttn value tensor ``(B, 2*H_kv_or_H, Lk, hd)``, caching on detached KV tensors."""
         if shared_v12 is not None:
             return shared_v12
+        exp_h = 2 * self.n_kv_heads if gqa_unexpanded else 2 * self.n_heads
+        cache_attr = "_uni_v12_gqa_cache" if gqa_unexpanded else "_uni_v12_cache"
         if (not torch.onnx.is_in_onnx_export()) and (not v.requires_grad) and (not torch.compiler.is_compiling()):
-            cached = getattr(v, "_uni_v12_cache", None)
+            cached = getattr(v, cache_attr, None)
             if (
                 isinstance(cached, torch.Tensor)
                 and cached.device == v.device
                 and cached.dtype == v.dtype
                 and cached.shape[0] == v.shape[0]
-                and cached.shape[1] == 2 * self.n_heads
+                and cached.shape[1] == exp_h
                 and cached.shape[2] == v.shape[2]
                 and cached.shape[3] == v.shape[3]
             ):
                 return cached
-            v12 = self._expand_kv(v).repeat(1, 2, 1, 1)
+            v12 = v.repeat(1, 2, 1, 1) if gqa_unexpanded else self._expand_kv(v).repeat(1, 2, 1, 1)
             try:
-                setattr(v, "_uni_v12_cache", v12)
+                setattr(v, cache_attr, v12)
             except Exception:
                 pass
             return v12
-        return self._expand_kv(v).repeat(1, 2, 1, 1)
+        return v.repeat(1, 2, 1, 1) if gqa_unexpanded else self._expand_kv(v).repeat(1, 2, 1, 1)
+
+    def _get_or_build_k12_pad(
+        self,
+        k_packed: torch.Tensor,
+        *,
+        pad_qk: int,
+        shared_k12_pad: Optional[torch.Tensor] = None,
+        gqa_unexpanded: bool = False,
+    ) -> torch.Tensor:
+        """Return padded DiffAttn key tensor ``(B, 2*H_kv_or_H, Lk, d_qk+pad_qk)``, caching on detached KV tensors."""
+        if shared_k12_pad is not None:
+            return shared_k12_pad
+        exp_h = k_packed.shape[1] if (self.n_rep == 1 or gqa_unexpanded) else k_packed.shape[1] * self.n_rep
+        exp_d = k_packed.shape[3] + pad_qk
+        cache_attr = "_uni_k12_pad_gqa_cache" if gqa_unexpanded else "_uni_k12_pad_cache"
+        can_cache = (
+            (not torch.onnx.is_in_onnx_export())
+            and (not k_packed.requires_grad)
+            and (not torch.compiler.is_compiling())
+        )
+        if can_cache:
+            cached = getattr(k_packed, cache_attr, None)
+            if (
+                isinstance(cached, torch.Tensor)
+                and cached.device == k_packed.device
+                and cached.dtype == k_packed.dtype
+                and cached.shape[0] == k_packed.shape[0]
+                and cached.shape[1] == exp_h
+                and cached.shape[2] == k_packed.shape[2]
+                and cached.shape[3] == exp_d
+            ):
+                return cached
+        if self.n_rep == 1 or gqa_unexpanded:
+            k12_exp = k_packed
+        else:
+            Bk, nk2, Lk_p, dk = k_packed.shape
+            k12_exp = (
+                k_packed.unsqueeze(2)
+                .expand(Bk, nk2, self.n_rep, Lk_p, dk)
+                .reshape(Bk, nk2 * self.n_rep, Lk_p, dk)
+            )
+        k12_pad = F.pad(k12_exp, (0, pad_qk))
+        if can_cache:
+            try:
+                setattr(k_packed, cache_attr, k12_pad)
+            except Exception:
+                pass
+        return k12_pad
 
     def _compute_lambda(self, dtype: torch.dtype) -> torch.Tensor:
         lam_1 = torch.exp(torch.sum(self.lambda_q1.float() * self.lambda_k1.float()).clamp(-20.0, 20.0))
@@ -3721,7 +3792,8 @@ class GroupedQueryAttention(nn.Module):
             if self.use_coordkey:
                 assert self.q_coord_proj is not None and self.q_s1_norm is not None and self.q_s2_norm is not None
                 can_fuse_qc = (
-                    (not in_onnx)
+                    (B * Lq > 1)
+                    and (not in_onnx)
                     and (self.q_proj.bias is None and self.q_coord_proj.bias is None)
                     and (not _is_qat_linear_active(self.q_proj))
                     and (not _is_qat_linear_active(self.q_coord_proj))
@@ -3785,7 +3857,8 @@ class GroupedQueryAttention(nn.Module):
                 v_raw_cur = v
 
             present_kv = (k_packed, v)
-            v12 = self._get_or_build_v12(v, shared_v12=shared_v12)
+            use_diff_gqa = self.use_native_gqa and (self.n_rep > 1) and (not in_onnx)
+            v12 = self._get_or_build_v12(v, shared_v12=shared_v12, gqa_unexpanded=use_diff_gqa)
             attn_mask_12 = (
                 attn_mask.repeat(1, 2, 1, 1)
                 if (attn_mask is not None and attn_mask.ndim == 4 and attn_mask.shape[1] == self.n_heads)
@@ -3798,19 +3871,12 @@ class GroupedQueryAttention(nn.Module):
             if d_qk < d_v and _should_pad_diff_qk(q12.device, in_onnx):
                 pad_qk = d_v - d_qk
                 q12_sdpa = F.pad(q12, (0, pad_qk))
-                if shared_k12_pad is not None:
-                    k12_sdpa = shared_k12_pad
-                else:
-                    if self.n_rep == 1:
-                        k12_exp = k_packed
-                    else:
-                        Bk, nk2, Lk_p, dk = k_packed.shape
-                        k12_exp = (
-                            k_packed.unsqueeze(2)
-                            .expand(Bk, nk2, self.n_rep, Lk_p, dk)
-                            .reshape(Bk, nk2 * self.n_rep, Lk_p, dk)
-                        )
-                    k12_sdpa = F.pad(k12_exp, (0, pad_qk))
+                k12_sdpa = self._get_or_build_k12_pad(
+                    k_packed,
+                    pad_qk=pad_qk,
+                    shared_k12_pad=shared_k12_pad,
+                    gqa_unexpanded=use_diff_gqa,
+                )
                 k12_pad_out = k12_sdpa
                 attn12 = _sdpa(
                     q12_sdpa,
@@ -3818,12 +3884,12 @@ class GroupedQueryAttention(nn.Module):
                     v12,
                     attn_mask=attn_mask_12,
                     is_causal=False,
-                    enable_gqa=False,
+                    enable_gqa=use_diff_gqa,
                     scale=1.0 / math.sqrt(d_qk),
                 )
             else:
                 # Batch (q1, q2) and (k1, k2) along head dim -> 1 SDPA call instead of 2
-                if self.n_rep == 1:
+                if self.n_rep == 1 or use_diff_gqa:
                     k12_exp = k_packed
                 else:
                     Bk, nk2, Lk_p, dk = k_packed.shape
@@ -3832,7 +3898,7 @@ class GroupedQueryAttention(nn.Module):
                         .expand(Bk, nk2, self.n_rep, Lk_p, dk)
                         .reshape(Bk, nk2 * self.n_rep, Lk_p, dk)
                     )
-                attn12 = _sdpa(q12, k12_exp, v12, attn_mask=attn_mask_12, is_causal=False, enable_gqa=False)
+                attn12 = _sdpa(q12, k12_exp, v12, attn_mask=attn_mask_12, is_causal=False, enable_gqa=use_diff_gqa)
 
             attn1, attn2 = attn12.chunk(2, dim=1)
             lam = self._compute_lambda(q12.dtype)
@@ -3849,7 +3915,8 @@ class GroupedQueryAttention(nn.Module):
 
         # --- Standard GQA path (supports legacy, CoordKey-only, YOCO/CLA, ResFormer, ModeGate, QuantVLA) ---
         can_fuse_qkv = (
-            self.owns_kv
+            (B * Lq > 1)
+            and self.owns_kv
             and (shared_kv is None)
             and (not is_cross)
             and (kv_in is q_mod)
@@ -3887,7 +3954,8 @@ class GroupedQueryAttention(nn.Module):
             if self.use_coordkey:
                 assert self.q_coord_proj is not None and self.q_coord_norm is not None
                 can_fuse_qc = (
-                    (not in_onnx)
+                    (B * Lq > 1)
+                    and (not in_onnx)
                     and (self.q_proj.bias is None and self.q_coord_proj.bias is None)
                     and (not _is_qat_linear_active(self.q_proj))
                     and (not _is_qat_linear_active(self.q_coord_proj))
@@ -4278,7 +4346,8 @@ class _CachedRoPE1D(RoPE1D):
             sin_h = freqs.sin().to(dtype)
             cos = torch.cat([cos_h, cos_h], dim=-1)[None, None, :, :]
             sin = torch.cat([sin_h, sin_h], dim=-1)[None, None, :, :]
-            self._cache[key] = (alloc_len, cos, sin)
+            if not torch.is_inference_mode_enabled():
+                self._cache[key] = (alloc_len, cos, sin)
             return cos[:, :, :seq_len, :], sin[:, :, :seq_len, :]
         _, cos, sin = entry
         return cos[:, :, :seq_len, :], sin[:, :, :seq_len, :]
@@ -4359,7 +4428,8 @@ if _HAS_TRITON:
             if NEED_GRAD:
                 p = tl.where(active, exp_z / tl.maximum(sum_exp, 1e-38), 0.0)
                 tgt_act = tl.sum(tl.where(is_tgt, active.to(tl.float32), 0.0), axis=0)
-                g = tl.where(active, p - (LS / n_act), 0.0)
+                p_scale = (1.0 - LS) * tgt_act + LS
+                g = tl.where(active, p * p_scale - (LS / n_act), 0.0)
                 g = g - tl.where(is_tgt, (1.0 - LS) * tgt_act, 0.0)
                 g = g * s_i
                 tl.store(grad_ptr + row * stride_g_row + cols, g, mask=in_v)
@@ -4480,11 +4550,13 @@ class _ActiveClassLabelSmoothedCE(torch.autograd.Function):
 
                 if need_grad:
                     # Analytic gradient wrt z_v:
-                    #   a_v * (p_v - ls / n_act) - (1 - ls) * a_{y_i} * 1_{v == y_i}
+                    #   a_v * (p_v * ((1 - ls) * a_{y_i} + ls) - ls / n_act) - (1 - ls) * a_{y_i} * 1_{v == y_i}
+                    tgt_active = active_small.expand(lp.shape).gather(-1, safe_t_idx).to(torch.float32)
+                    p_scale = tgt_active * (1.0 - ls) + ls
                     lp.exp_()
+                    lp.mul_(p_scale)
                     lp.sub_(ls / n_act)
                     lp.masked_fill_(masked_cols, 0.0)
-                    tgt_active = active_small.expand(lp.shape).gather(-1, safe_t_idx).to(torch.float32)
                     lp.scatter_add_(-1, safe_t_idx, tgt_active.mul_(-(1.0 - ls)))
                     lp.mul_(scale.unsqueeze(-1))
                     grad_logits = lp.to(logits.dtype)
@@ -4502,9 +4574,6 @@ class _ActiveClassLabelSmoothedCE(torch.autograd.Function):
     ) -> Tuple[Optional[torch.Tensor], None, None, None, None, None, None]:
         (grad_logits,) = ctx.saved_tensors
         g_scale = grad_output.to(grad_logits.dtype)
-        if not torch.is_grad_enabled():
-            grad_logits.mul_(g_scale)
-            return grad_logits, None, None, None, None, None, None
         return grad_logits * g_scale, None, None, None, None, None, None
 
 
@@ -4575,6 +4644,7 @@ class UniOMRv2Net(nn.Module):
                 enable_staff_rectifier=bool(c.enable_staff_rectifier),
                 rectifier_hidden=int(c.rectifier_hidden),
                 rectifier_max_disp=float(c.rectifier_max_disp),
+                grad_checkpoint=bool(c.grad_checkpoint),
             )
 
             # 2. DeepSeek-OCR / Qwen2.5-VL Hybrid Encoder (Axial -> 2x2 Merger + Router -> Global 2D-RoPE)
@@ -4602,9 +4672,10 @@ class UniOMRv2Net(nn.Module):
         self.sys_staff_bar_head: Optional[SysStaffBarHead] = (
             SysStaffBarHead(c.d_model) if c.sys_staff_bar_head else None
         )
-        # EXP-V3-04: Zero-init soft Gaussian vertical band bias (+n_dec_layers * n_heads params)
+        # EXP-V3-04: Near-zero-init soft Gaussian vertical band bias (+n_dec_layers * n_heads params)
+        # Initialized to -6.0 so F.softplus(-6.0) ≈ 0.00248 with smooth nonzero grad everywhere (no dead half-space).
         self.band_bias_alpha: Optional[nn.Parameter] = (
-            nn.Parameter(torch.zeros(c.n_dec_layers, c.n_heads))
+            nn.Parameter(torch.full((c.n_dec_layers, c.n_heads), -6.0))
             if c.soft_band_cross_attn
             else None
         )
@@ -4756,7 +4827,6 @@ class UniOMRv2Net(nn.Module):
             if c.use_bd3_repair_head
             else None
         )
-        self._struct_weight_cache: Dict[Tuple[int, float, torch.device, torch.dtype], torch.Tensor] = {}
 
     def strip_aux_heads(
         self,
@@ -4765,9 +4835,13 @@ class UniOMRv2Net(nn.Module):
     ) -> "UniOMRv2Net":
         """Strip training-only layout, stroke-HOG, and text aux heads (and optionally MTP heads) for 0%-cost export."""
         self.sys_y_head = None
-        self.sys_count_head = None
+        if not (self.band_bias_alpha is not None and self.vprofile_struct_head is None):
+            self.sys_count_head = None
         self.sys_staff_bar_head = None
-        if not bool(getattr(self.cfg, "staff_geometry_field", False)):
+        if not (
+            bool(getattr(self.cfg, "staff_geometry_field", False))
+            or bool(getattr(self.cfg, "enable_vprofile_struct_head", False))
+        ):
             self.staff_seg_head = None
         self.stroke_hog_head = None
         do_strip_text = (not bool(self.cfg.bekern_full)) if strip_text_head is None else bool(strip_text_head)
@@ -4882,13 +4956,17 @@ class UniOMRv2Net(nn.Module):
             router_info["mem_y_norm"] = (
                 rc[:, : mem_final.shape[1], 0].to(torch.float32) / float(max(1, gh - 1))
             ).clamp(0.0, 1.0)
-        if want_aux:
+        if want_aux or (self.band_bias_alpha is not None and router_info.get("vprofile_sys_pred") is None):
             if self.sys_count_head is not None:
-                aux_enc["sys_count_pred"] = self.sys_count_head(
+                sc_pred = self.sys_count_head(
                     mem_final,
                     routed_coords=router_info.get("routed_coords"),
                     grid_hw=router_info.get("grid_hw"),
                 )
+                router_info["sys_count_pred"] = sc_pred
+                if want_aux:
+                    aux_enc["sys_count_pred"] = sc_pred
+        if want_aux:
             if self.stroke_hog_head is not None and p2 is not None:
                 aux_enc["stroke_hog_pred"] = self.stroke_hog_head(p2)
 
@@ -4918,7 +4996,7 @@ class UniOMRv2Net(nn.Module):
                 ca = self.dec_layers[prod_idx].cross_attn
                 k, v = ca.compute_kv(bank_mem, coord_feat=coord_feat, v0=cross_v0)
                 if ca.use_diff_attn and (not torch.onnx.is_in_onnx_export()) and (not v.requires_grad):
-                    ca._get_or_build_v12(v)
+                    ca._get_or_build_v12(v, gqa_unexpanded=(ca.use_native_gqa and ca.n_rep > 1))
                 if bank_idx == 0:
                     cross_v0 = v
                 cross_banks.append((k, v))
@@ -4937,7 +5015,7 @@ class UniOMRv2Net(nn.Module):
             ca = layer.cross_attn
             k, v = ca.compute_kv(layer_mem, coord_feat=coord_feat, v0=cross_v0_std)
             if ca.use_diff_attn and (not torch.onnx.is_in_onnx_export()) and (not v.requires_grad):
-                ca._get_or_build_v12(v)
+                ca._get_or_build_v12(v, gqa_unexpanded=(ca.use_native_gqa and ca.n_rep > 1))
             if idx == 0:
                 cross_v0_std = v
             past_kvs.append((None, (k, v)))
@@ -5046,7 +5124,8 @@ class UniOMRv2Net(nn.Module):
 
         new_past_kvs_out: Optional[Any] = None
 
-        # EXP-V3-04: Precompute normalized vertical distance^2 (B, 1, T, Lk) for zero-init soft band bias
+        # EXP-V3-04: Precompute strictly causal normalized vertical distance^2 (B, 1, T, Lk) for soft band bias.
+        # Uses detached encoder system-count estimate (NEVER future target sys_idx[:, -1:]!).
         band_d2: Optional[torch.Tensor] = None
         if (
             self.band_bias_alpha is not None
@@ -5057,10 +5136,24 @@ class UniOMRv2Net(nn.Module):
             mem_y = out_extra["mem_y_norm"].to(device=x.device, dtype=torch.float32)  # (B, Lk)
             sys_id = self.cfg.resolved_sys_id()
             sys_idx = (tgt_ids == sys_id).cumsum(dim=1).to(torch.float32)  # (B, T)
-            n_sys_est = (sys_idx[:, -1:] + 1.0).clamp(min=1.0)  # (B, 1)
+            sys_off = out_extra.get("sys_emitted_offset")
+            if sys_off is not None:
+                sys_idx = sys_idx + sys_off.to(device=x.device, dtype=torch.float32).view(x.shape[0], 1)
+            n_sys_src = out_extra.get("band_n_sys_est")
+            if n_sys_src is None and out_extra.get("vprofile_struct") is not None:
+                n_sys_src = out_extra["vprofile_struct"][0]
+            if n_sys_src is not None:
+                n_sys_est = n_sys_src.detach().to(device=x.device, dtype=torch.float32).view(x.shape[0], 1).clamp(min=1.0)
+            else:
+                n_sys_est = torch.full((x.shape[0], 1), 4.0, device=x.device, dtype=torch.float32)
             y_q = ((sys_idx + 0.5) / n_sys_est).clamp(0.0, 1.0)  # (B, T)
             sigma_y = (0.5 / n_sys_est).clamp(min=0.08, max=0.50).unsqueeze(-1)  # (B, 1, 1)
             band_d2 = ((y_q.unsqueeze(-1) - mem_y.unsqueeze(1)) / sigma_y).pow(2).unsqueeze(1)  # (B, 1, T, Lk)
+
+        def _band_cross_mask(layer_idx: int) -> Optional[torch.Tensor]:
+            if band_d2 is None or self.band_bias_alpha is None:
+                return None
+            return (-(F.softplus(self.band_bias_alpha[layer_idx]).view(1, -1, 1, 1) * band_d2)).to(x.dtype)
 
         if self.cfg.use_yoco_cla:
             n_cross_banks = len(self.yoco_cross_banks)
@@ -5089,8 +5182,8 @@ class UniOMRv2Net(nn.Module):
                 layer_mem = None
                 if layer.owns_cross_kv and past_c is None and bank_mems is not None:
                     layer_mem = bank_mems[cross_bank_idx]
-
                 if use_cache:
+                    layer_cross_mask = _band_cross_mask(idx)
                     x, self_kv_out, cross_kv_out, self_v_cur, cross_v_cur = layer(
                         x,
                         memory=layer_mem,
@@ -5108,6 +5201,7 @@ class UniOMRv2Net(nn.Module):
                         cross_v0=cross_v0,
                         return_bank_state=True,
                         self_attn_mask=self_attn_mask,
+                        cross_attn_mask=layer_cross_mask,
                     )
                 elif use_dec_full_ckpt:
                     ss_k = None if (layer.owns_self_kv or cur_self_kv is None) else cur_self_kv[0]
@@ -5124,6 +5218,7 @@ class UniOMRv2Net(nn.Module):
                         if (layer.owns_cross_kv or cur_cross_kv is None or len(cur_cross_kv) < 4)
                         else cur_cross_kv[3]
                     )
+                    band_alpha_l = self.band_bias_alpha[idx] if (band_d2 is not None and self.band_bias_alpha is not None) else None
 
                     def _run_yoco_layer(
                         _x: torch.Tensor,
@@ -5139,6 +5234,8 @@ class UniOMRv2Net(nn.Module):
                         _sck12p: Optional[torch.Tensor],
                         _sv0: Optional[torch.Tensor],
                         _cv0: Optional[torch.Tensor],
+                        _bd2: Optional[torch.Tensor],
+                        _balpha: Optional[torch.Tensor],
                         _layer: GQADecoderLayer = layer,
                     ) -> Any:
                         _ss = (_ssk, _ssv) if (_ssk is not None and _ssv is not None) else None
@@ -5151,6 +5248,11 @@ class UniOMRv2Net(nn.Module):
                                 _sc = (_sck, _scv)
                         else:
                             _sc = None
+                        _cmask = (
+                            (-(F.softplus(_balpha).view(1, -1, 1, 1) * _bd2)).to(_x.dtype)
+                            if (_bd2 is not None and _balpha is not None)
+                            else None
+                        )
                         return _layer(
                             _x,
                             _mem,
@@ -5162,6 +5264,7 @@ class UniOMRv2Net(nn.Module):
                             self_v0=_sv0,
                             cross_v0=_cv0,
                             return_bank_state=True,
+                            cross_attn_mask=_cmask,
                         )
 
                     x, self_kv_out, cross_kv_out, self_v_cur, cross_v_cur = _ckpt_call(
@@ -5180,8 +5283,11 @@ class UniOMRv2Net(nn.Module):
                         sc_k12_pad,
                         self_v0,
                         cross_v0,
+                        band_d2,
+                        band_alpha_l,
                     )
                 else:
+                    layer_cross_mask = _band_cross_mask(idx)
                     x, self_kv_out, cross_kv_out, self_v_cur, cross_v_cur = layer(
                         x,
                         memory=layer_mem,
@@ -5203,21 +5309,7 @@ class UniOMRv2Net(nn.Module):
                         cross_v0=cross_v0,
                         return_bank_state=True,
                         self_attn_mask=self_attn_mask,
-                        cross_attn_mask=(
-                            (
-                                -(
-                                    torch.where(
-                                        self.band_bias_alpha[idx] >= 0.0,
-                                        F.softplus(self.band_bias_alpha[idx])
-                                        - F.softplus(self.band_bias_alpha.new_zeros(())),
-                                        torch.zeros_like(self.band_bias_alpha[idx]),
-                                    )
-                                ).view(1, -1, 1, 1)
-                                * band_d2
-                            ).to(x.dtype)
-                            if (band_d2 is not None and self.band_bias_alpha is not None)
-                            else None
-                        ),
+                        cross_attn_mask=layer_cross_mask,
                     )
 
                 if layer.owns_self_kv:
@@ -5254,7 +5346,6 @@ class UniOMRv2Net(nn.Module):
                 and (out_extra is not None)
                 and self.cfg.bekern_full
                 and (not use_text_emb)
-                and (not use_dec_full_ckpt)
             )
             for idx, layer in enumerate(self.dec_layers):
                 layer_past = past_kvs[idx] if past_kvs is not None else None
@@ -5265,39 +5356,96 @@ class UniOMRv2Net(nn.Module):
                     layer_mem = self.deepstack_fusions[idx](mem_final, level_mems[idx])
                 else:
                     layer_mem = mem_final
-
-                if use_cache or want_music_kv:
+                if use_cache:
+                    layer_cross_mask = _band_cross_mask(idx)
                     x, layer_kv = layer(
                         x, memory=layer_mem, rope_cos=cos1d, rope_sin=sin1d,
                         past_kv=layer_past, use_cache=True, coord_feat=coord_feat,
                         self_attn_mask=self_attn_mask,
+                        cross_attn_mask=layer_cross_mask,
                     )
                     new_past_kvs.append(layer_kv)
                 elif use_dec_full_ckpt:
-                    if coord_feat is not None:
+                    band_alpha_l = self.band_bias_alpha[idx] if (band_d2 is not None and self.band_bias_alpha is not None) else None
+                    if want_music_kv:
+                        def _run_std_layer_kv(
+                            _x: torch.Tensor,
+                            _m: Optional[torch.Tensor],
+                            _c: torch.Tensor,
+                            _s: torch.Tensor,
+                            _cf: Optional[torch.Tensor],
+                            _bd2: Optional[torch.Tensor],
+                            _balpha: Optional[torch.Tensor],
+                            _l: GQADecoderLayer = layer,
+                        ) -> Any:
+                            _cmask = (
+                                (-(F.softplus(_balpha).view(1, -1, 1, 1) * _bd2)).to(_x.dtype)
+                                if (_bd2 is not None and _balpha is not None)
+                                else None
+                            )
+                            _out, (_skv, _ckv) = _l(
+                                _x,
+                                memory=_m,
+                                rope_cos=_c,
+                                rope_sin=_s,
+                                use_cache=True,
+                                coord_feat=_cf,
+                                cross_attn_mask=_cmask,
+                            )
+                            return _out, _skv[0], _skv[1], _ckv[0], _ckv[1]
+
+                        x, _sk, _sv, _ck, _cv = _ckpt_call(
+                            layer,
+                            _run_std_layer_kv,
+                            x,
+                            layer_mem,
+                            cos1d,
+                            sin1d,
+                            coord_feat,
+                            band_d2,
+                            band_alpha_l,
+                        )
+                        new_past_kvs.append(((_sk.detach(), _sv.detach()), (_ck, _cv)))
+                    else:
+                        def _run_std_layer(
+                            _x: torch.Tensor,
+                            _m: Optional[torch.Tensor],
+                            _c: torch.Tensor,
+                            _s: torch.Tensor,
+                            _cf: Optional[torch.Tensor],
+                            _bd2: Optional[torch.Tensor],
+                            _balpha: Optional[torch.Tensor],
+                            _l: GQADecoderLayer = layer,
+                        ) -> Any:
+                            _cmask = (
+                                (-(F.softplus(_balpha).view(1, -1, 1, 1) * _bd2)).to(_x.dtype)
+                                if (_bd2 is not None and _balpha is not None)
+                                else None
+                            )
+                            return _l(_x, _m, _c, _s, coord_feat=_cf, cross_attn_mask=_cmask)
+
                         x = _ckpt_call(
                             layer,
-                            lambda _x, _m, _c, _s, _cf, _l=layer: _l(_x, _m, _c, _s, coord_feat=_cf),
-                            x, layer_mem, cos1d, sin1d, coord_feat,
+                            _run_std_layer,
+                            x,
+                            layer_mem,
+                            cos1d,
+                            sin1d,
+                            coord_feat,
+                            band_d2,
+                            band_alpha_l,
                         )
-                    else:
-                        x = _ckpt_call(layer, layer, x, layer_mem, cos1d, sin1d)
-                else:
-                    layer_cross_mask = (
-                        (
-                            -(
-                                torch.where(
-                                    self.band_bias_alpha[idx] >= 0.0,
-                                    F.softplus(self.band_bias_alpha[idx])
-                                    - F.softplus(self.band_bias_alpha.new_zeros(())),
-                                    torch.zeros_like(self.band_bias_alpha[idx]),
-                                )
-                            ).view(1, -1, 1, 1)
-                            * band_d2
-                        ).to(x.dtype)
-                        if (band_d2 is not None and self.band_bias_alpha is not None)
-                        else None
+                elif want_music_kv:
+                    layer_cross_mask = _band_cross_mask(idx)
+                    x, layer_kv = layer(
+                        x, memory=layer_mem, rope_cos=cos1d, rope_sin=sin1d,
+                        past_kv=layer_past, use_cache=True, coord_feat=coord_feat,
+                        self_attn_mask=self_attn_mask,
+                        cross_attn_mask=layer_cross_mask,
                     )
+                    new_past_kvs.append(layer_kv)
+                else:
+                    layer_cross_mask = _band_cross_mask(idx)
                     x = layer(
                         x, memory=layer_mem, rope_cos=cos1d, rope_sin=sin1d,
                         past_kv=layer_past,
@@ -5434,9 +5582,9 @@ class UniOMRv2Net(nn.Module):
             eos_id = self.cfg.resolved_eos_id()
             sys_id = self.cfg.resolved_sys_id()
             staff_tok_id = (
-                bekern_full.FULL_TOKEN_TO_ID.get("<staff>")
+                bekern_full.FULL_TOKEN_TO_ID.get("<staff-def>")
                 if self.cfg.bekern_full
-                else data.TOKEN_TO_ID.get("<staff>")
+                else None
             )
             delta_eos = self.eos_progress_gate(
                 h,
@@ -5446,10 +5594,10 @@ class UniOMRv2Net(nn.Module):
                 sys_id=sys_id,
                 staff_id=staff_tok_id,
                 sys_emitted_offset=out_extra.get("sys_emitted_offset"),
+                staves_emitted_offset=out_extra.get("staves_emitted_offset"),
             )
-            eos_col = logits.new_zeros((1, 1, logits.shape[-1]))
-            eos_col[0, 0, eos_id] = 1.0
-            logits = logits + delta_eos.unsqueeze(-1).to(logits.dtype) * eos_col
+            eos_idx = torch.tensor([int(eos_id)], device=logits.device, dtype=torch.long)
+            logits = logits.index_add(-1, eos_idx, delta_eos.unsqueeze(-1).to(logits.dtype))
 
         return logits, mtp_logits, sys_y_pred, text_logits, new_past_kvs_out
 
@@ -5865,6 +6013,13 @@ class UniOMRv2Net(nn.Module):
         disable_cycle_guard: bool = False,
     ) -> Any:
         """Fast KV-cached GQA greedy decoding (with optional bekern-full UTF-8 text span decoding)."""
+        if use_mtp_draft:
+            warnings.warn(
+                "use_mtp_draft=True is not yet wired to speculative drafting in UniOMRv2Net.generate(); "
+                "falling back to standard KV-cached greedy decoding.",
+                UserWarning,
+                stacklevel=2,
+            )
         mem, _, router_info = self.encode_image(
             images, keep_ratio_override=keep_ratio_override, return_aux=False
         )
@@ -5896,6 +6051,36 @@ class UniOMRv2Net(nn.Module):
             and (self.lm_head_text is not None)
         )
 
+        sys_id = self.cfg.resolved_sys_id()
+        staff_def_id = (
+            bekern_full.FULL_TOKEN_TO_ID.get("<staff-def>")
+            if self.cfg.bekern_full
+            else None
+        )
+        gen_extra: Optional[Dict[str, Any]] = None
+        sys_emitted_offset: Optional[torch.Tensor] = None
+        staves_emitted_offset: Optional[torch.Tensor] = None
+        if self.eos_progress_gate is not None or self.band_bias_alpha is not None:
+            sys_emitted_offset = torch.zeros(B, dtype=torch.float32, device=device)
+            staves_emitted_offset = torch.zeros(B, dtype=torch.float32, device=device)
+            gen_extra = {
+                "sys_emitted_offset": sys_emitted_offset,
+                "staves_emitted_offset": staves_emitted_offset,
+            }
+            if (
+                router_info.get("vprofile_sys_pred") is not None
+                and router_info.get("vprofile_staves_pred") is not None
+            ):
+                gen_extra["vprofile_struct"] = (
+                    router_info["vprofile_sys_pred"],
+                    router_info["vprofile_staves_pred"],
+                )
+                gen_extra["band_n_sys_est"] = router_info["vprofile_sys_pred"].detach()
+            elif router_info.get("sys_count_pred") is not None:
+                gen_extra["band_n_sys_est"] = router_info["sys_count_pred"].detach()
+            if router_info.get("mem_y_norm") is not None:
+                gen_extra["mem_y_norm"] = router_info["mem_y_norm"]
+
         step = 0
         while step < max_len:
             logits, _, _, _, past_kvs = self._decode_tokens_impl(
@@ -5906,8 +6091,15 @@ class UniOMRv2Net(nn.Module):
                 past_kvs=past_kvs,
                 use_cache=True,
                 apply_tok_dropout=False,
-                out_extra=None,
+                out_extra=gen_extra,
             )
+            if gen_extra is not None and sys_emitted_offset is not None and staves_emitted_offset is not None:
+                cur_1d = cur_ids.squeeze(1)
+                sys_emitted_offset = sys_emitted_offset + (cur_1d == sys_id).to(torch.float32)
+                gen_extra["sys_emitted_offset"] = sys_emitted_offset
+                if staff_def_id is not None:
+                    staves_emitted_offset = staves_emitted_offset + (cur_1d == int(staff_def_id)).to(torch.float32)
+                    gen_extra["staves_emitted_offset"] = staves_emitted_offset
             step_logits = logits[:, -1, :]
             # Mitigation #5: confidence-gated Layer 3 text span entry (p_text >= mode_gate_conf_thresh)
             if text_open_ids is not None and self._last_text_gate_prob is not None:
@@ -5935,18 +6127,19 @@ class UniOMRv2Net(nn.Module):
             if can_decode_text:
                 for b in range(B):
                     if not bool(finished[b].item()) and int(next_tok[b].item()) in bekern_full.TEXT_SPAN_OPEN_TOKEN_IDS:
-                        mem_b = self._slice_mem_batch(mem, b)
-                        coord_b = coord_feat[b : b + 1] if coord_feat is not None else None
-                        past_kvs_b = self._slice_past_kvs_batch(past_kvs, b)
-                        span_bytes = self._decode_utf8_text_span(
-                            mem_b,
-                            coord_b,
-                            max_len=max_text_span_len,
-                            past_kvs_b=past_kvs_b,
-                            open_tok_id=int(next_tok[b].item()),
-                            disable_cycle_guard=disable_cycle_guard,
-                        )
-                        text_spans_per_batch[b].append(span_bytes)
+                        if return_text_spans:
+                            mem_b = self._slice_mem_batch(mem, b)
+                            coord_b = coord_feat[b : b + 1] if coord_feat is not None else None
+                            past_kvs_b = self._slice_past_kvs_batch(past_kvs, b)
+                            span_bytes = self._decode_utf8_text_span(
+                                mem_b,
+                                coord_b,
+                                max_len=max_text_span_len,
+                                past_kvs_b=past_kvs_b,
+                                open_tok_id=int(next_tok[b].item()),
+                                disable_cycle_guard=disable_cycle_guard,
+                            )
+                            text_spans_per_batch[b].append(span_bytes)
                         pending_close[b] = True
 
             finished = finished | (next_tok == eos_id)
@@ -5980,6 +6173,12 @@ class UniOMRv2Net(nn.Module):
         extra: Dict[str, Any] = {}
         if aux_enc.get("vprofile_sys_pred") is not None and aux_enc.get("vprofile_staves_pred") is not None:
             extra["vprofile_struct"] = (aux_enc["vprofile_sys_pred"], aux_enc["vprofile_staves_pred"])
+        if aux_enc.get("vprofile_sys_pred") is not None:
+            extra["band_n_sys_est"] = aux_enc["vprofile_sys_pred"].detach()
+        elif aux_enc.get("sys_count_pred") is not None:
+            extra["band_n_sys_est"] = aux_enc["sys_count_pred"].detach()
+        elif router_info.get("sys_count_pred") is not None:
+            extra["band_n_sys_est"] = router_info["sys_count_pred"].detach()
         if router_info.get("mem_y_norm") is not None:
             extra["mem_y_norm"] = router_info["mem_y_norm"]
         logits, mtp_logits, sys_y_pred, text_logits, _ = self._decode_tokens_impl(
@@ -6224,7 +6423,6 @@ class UniOMRv2Net(nn.Module):
             # bekern-full: NEVER call legacy build_text_aux_targets; supervise lm_head_text strictly on UTF-8 byte targets.
             # Condition each text span on the exact same music-stream prefix KV + open_tok_id used by _decode_utf8_text_span().
             if text_byte_targets is not None and self.lm_head_text is not None and eff_text_aux_w > 0.0:
-                tbt = text_byte_targets.reshape(-1).to(device=logits.device, dtype=torch.long)
                 mem_for_text = out.get("mem_levels", out.get("mem_final"))
                 music_past_kvs = out.get("music_past_kvs")
                 tgt_ids_out: Optional[torch.Tensor] = out.get("tgt_ids")
@@ -6540,10 +6738,19 @@ class UniOMRv2Net(nn.Module):
         vp_staves_pred: Optional[torch.Tensor] = out.get("vprofile_staves_pred")
         eff_vp_w = float(self.cfg.vprofile_struct_loss_weight) if self.cfg.enable_vprofile_struct_head else 0.0
         if vp_sys_pred is not None and eff_vp_w > 0.0:
+            non_content = (
+                (targets == pad_id)
+                | (targets == self.cfg.resolved_eos_id())
+                | (targets == self.cfg.resolved_bos_id())
+            )
+            if self.cfg.bekern_full:
+                for sid in bekern_full.SCHEMA_TOKEN_IDS:
+                    non_content = non_content | (targets == int(sid))
+            has_content_bool = (~non_content).any(dim=1)
             if sys_count_target is not None:
                 vp_sys_tgt = sys_count_target.to(device=vp_sys_pred.device, dtype=vp_sys_pred.dtype)
             else:
-                has_c = ((targets != pad_id) & (targets != self.cfg.resolved_eos_id())).any(dim=1).to(vp_sys_pred.dtype)
+                has_c = has_content_bool.to(vp_sys_pred.dtype)
                 vp_sys_tgt = has_c * ((targets == self.cfg.resolved_sys_id()).sum(dim=1).to(vp_sys_pred.dtype) + 1.0)
             vp_sys_loss = compute_sys_count_loss(vp_sys_pred, vp_sys_tgt).to(logits.dtype)
             if vp_staves_pred is not None:
@@ -6552,13 +6759,28 @@ class UniOMRv2Net(nn.Module):
                     if self.cfg.bekern_full
                     else None
                 )
-                has_c = ((targets != pad_id) & (targets != self.cfg.resolved_eos_id())).any(dim=1).to(vp_staves_pred.dtype)
+                has_c_staves = has_content_bool
+                if sys_count_target is not None:
+                    has_c_staves = has_c_staves & (vp_sys_tgt.to(device=vp_staves_pred.device) != 0.0)
+                has_c = has_c_staves.to(vp_staves_pred.dtype)
                 if staff_def_id is not None:
                     sd_cnt = (targets == int(staff_def_id)).sum(dim=1).to(vp_staves_pred.dtype)
                     staves_tgt = has_c * sd_cnt.clamp(min=1.0)
                 else:
                     staves_tgt = has_c
-                vp_staves_loss = F.smooth_l1_loss(vp_staves_pred, staves_tgt).to(logits.dtype)
+                if layer_masks is not None:
+                    l0_active = (
+                        (layer_masks.to(device=vp_staves_pred.device) & bekern_full.LAYER_BIT_L0) != 0
+                    ).to(vp_staves_pred.dtype)
+                    per_s = F.smooth_l1_loss(vp_staves_pred, staves_tgt, reduction="none")
+                    l0_sum = l0_active.sum()
+                    vp_staves_loss = torch.where(
+                        l0_sum > 0.0,
+                        (per_s * l0_active).sum() / l0_sum.clamp(min=1.0),
+                        per_s.sum() * 0.0,
+                    ).to(logits.dtype)
+                else:
+                    vp_staves_loss = F.smooth_l1_loss(vp_staves_pred, staves_tgt).to(logits.dtype)
             else:
                 vp_staves_loss = logits.new_zeros(())
             vprofile_struct_loss = vp_sys_loss + 0.5 * vp_staves_loss
@@ -6616,11 +6838,16 @@ class UniOMRv2Net(nn.Module):
             + _count(self.lm_head)
         )
         mtp_params = _count(self.mtp_heads)
+        keep_sys_count = bool(self.band_bias_alpha is not None and self.vprofile_struct_head is None)
+        keep_staff_seg = bool(
+            getattr(self.cfg, "staff_geometry_field", False)
+            or getattr(self.cfg, "enable_vprofile_struct_head", False)
+        )
         aux_params = (
             _count(self.sys_y_head)
-            + _count(self.sys_count_head)
+            + (0 if keep_sys_count else _count(self.sys_count_head))
             + _count(self.sys_staff_bar_head)
-            + _count(self.staff_seg_head)
+            + (0 if keep_staff_seg else _count(self.staff_seg_head))
             + _count(self.stroke_hog_head)
             + (0 if self.cfg.bekern_full else _count(self.lm_head_text))
         )

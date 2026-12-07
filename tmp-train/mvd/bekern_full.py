@@ -391,6 +391,11 @@ def _classify_token_layer(tok: str) -> int:
     """Return layer index in ``{0, 1, 2, 3}`` or ``-1`` for universal specials."""
     if tok in _UNIVERSAL_TOKENS:
         return -1
+    if tok == ":" or (tok.isdigit() and 9 <= int(tok) <= 24):
+        # Shared between Layer 1 tuplet ratios (tup-open a : n) and Layer 0
+        # transposing-instrument specs; classify as Layer 1 so v1/v2a tuplet
+        # rows never mask out ':' or unsigned integers '9'..'24' in layer-masked CE.
+        return 1
     if tok in _LAYER0_SET:
         return 0
     if tok in _LAYER3_SET:
@@ -614,7 +619,6 @@ VALID_MUSIC_BODY_TOKEN_IDS: Tuple[int, ...] = tuple(
 )
 
 _IS_BODY_LUT_CACHE: Dict[Any, Any] = {}
-_OPEN_IDS_TENSOR_CACHE: Dict[Any, Any] = {}
 
 
 def _get_body_luts(device):
@@ -1061,9 +1065,11 @@ _EXT_MUSIC_PASSTHROUGH_SET: FrozenSet[str] = (
 _EXT_MUSIC_PASSTHROUGH_IDS: FrozenSet[int] = frozenset(
     FULL_TOKEN_TO_ID[t] for t in _EXT_MUSIC_PASSTHROUGH_SET
 )
+_EXT_MUSIC_PASSTHROUGH_NO_PERCTAB_SET: FrozenSet[str] = (
+    _EXT_MUSIC_PASSTHROUGH_SET - _PERC_TAB_DELEGATE_SET
+)
 _EXT_MUSIC_PASSTHROUGH_NO_PERCTAB_IDS: FrozenSet[int] = frozenset(
-    FULL_TOKEN_TO_ID[t]
-    for t in (_EXT_MUSIC_PASSTHROUGH_SET - _PERC_TAB_DELEGATE_SET)
+    FULL_TOKEN_TO_ID[t] for t in _EXT_MUSIC_PASSTHROUGH_NO_PERCTAB_SET
 )
 
 # PrefixState modes where a boundary/tail-level extension or Layer 3 text span
@@ -1318,10 +1324,7 @@ class BekernFullGrammarState:
         )
         if not_capped and self.music_state.mode in _SAFE_SPAN_MODES:
             allow.update(self._allowed_numbered_spanners())
-            if self.music_state.allow_percussion_tab:
-                allow.update(_EXT_MUSIC_PASSTHROUGH_NO_PERCTAB_IDS)
-            else:
-                allow.update(_EXT_MUSIC_PASSTHROUGH_IDS)
+            allow.update(_EXT_MUSIC_PASSTHROUGH_NO_PERCTAB_IDS)
             if not self.music_state.has_open_tuplet():
                 allow.update(tid for tid in TEXT_SPAN_OPEN_TOKEN_IDS if tid < self.vocab_size)
 
@@ -1513,8 +1516,12 @@ class BekernFullGrammarState:
 
         if self.tup_mode == "n_colon":
             if not self.tup_n_str:
-                if tok not in _UINT_POS_SET or int(tok) > grammar.MAX_TUPLET_VAL:
+                if tok not in _UINT_POS_SET:
                     raise ValueError(f"bad tup-open normal count token {tok!r}")
+                v = int(tok)
+                a_val = int(self.tup_a_str)
+                if v > grammar.MAX_TUPLET_VAL or not (v != a_val or v * 10 <= grammar.MAX_TUPLET_VAL):
+                    raise ValueError(f"bad tup-open normal count token {tok!r} (actual={a_val})")
                 self.tup_n_str = tok
                 self._record_ext_step(tok)
                 self.pos += 1
@@ -1567,7 +1574,7 @@ class BekernFullGrammarState:
                         rest = tok[1:]
                         if rest.isdigit():
                             self.sys_lyr_max_onset = max(self.sys_lyr_max_onset, int(rest))
-                    elif tok in ("lyr-beg", "lyr-mid", "lyr-end", "lyr-single"):
+                    elif tok in ("lyr-beg", "lyr-mid", "lyr-end"):
                         self.sys_lyr_onset_count += 1
                 self._record_ext_step(tok)
                 self.pos += 1
@@ -1705,14 +1712,18 @@ class BekernFullGrammarState:
             self.pos += 1
             return
 
-        # 7. Percussion / TAB tokens delegated to PrefixState when allow_percussion_tab=True.
-        if self.music_state.allow_percussion_tab and tok in _PERC_TAB_DELEGATE_SET:
+        # 7. Percussion / TAB tokens delegated to PrefixState ONLY when allow_percussion_tab=True.
+        if tok in _PERC_TAB_DELEGATE_SET:
+            if not self.music_state.allow_percussion_tab:
+                raise ValueError(
+                    f"percussion/TAB token {tok!r} forbidden when allow_percussion_tab=False"
+                )
             self.music_state.step(tok)
             self.pos += 1
             return
 
-        # 8. Extended Layer 0/1/2 music tokens (outside data.VOCAB).
-        if tok in _EXT_MUSIC_PASSTHROUGH_SET:
+        # 8. Extended Layer 0/1/2 music tokens (outside data.VOCAB, excluding perc/TAB).
+        if tok in _EXT_MUSIC_PASSTHROUGH_NO_PERCTAB_SET:
             if self.music_state.mode not in _SAFE_SPAN_MODES:
                 raise ValueError(
                     f"extended music token {tok!r} not allowed in mode {self.music_state.mode!r}"

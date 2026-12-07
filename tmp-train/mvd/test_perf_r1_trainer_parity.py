@@ -193,7 +193,7 @@ def test_batched_muon_compile_ns_uses_dynamic_true_and_outside_transpose(
     opt = tv2.BatchedMuon(p_opt, lr=1e-3, weight_decay=0.01, compile_ns=True)
     assert len(compile_calls) == 1
     assert compile_calls[0][0] is tv2._ns_ortho_bf16
-    assert compile_calls[0][1].get("dynamic") is True
+    assert compile_calls[0][1].get("dynamic") is False
 
     opt.step()
     assert sorted(seen_shapes) == [(1, 8, 16), (1, 12, 12), (2, 8, 16)]
@@ -433,7 +433,7 @@ def test_maybe_compile_v2_model_targets_and_guards(monkeypatch: pytest.MonkeyPat
     }
     assert n == 1 + len(expected_other_ids)
     by_id = {mid: dyn for mid, dyn, _ in compile_calls}
-    assert by_id[id(model.backbone)] is True
+    assert by_id[id(model.backbone)] is False
     for mid in expected_other_ids:
         assert by_id[mid] is True
     assert int(torch._dynamo.config.recompile_limit) >= 96

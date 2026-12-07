@@ -33,9 +33,10 @@ import math
 import os
 from pathlib import Path
 import random
+import shutil
 import sys
 import time
-from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple, Union
+from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Set, Tuple, Union
 
 import numpy as np
 from PIL import Image
@@ -843,7 +844,14 @@ def compute_unlabeled_omr_sequence_reward(
     """
     pred_clean = _normalize_tokens(pred_toks, id2tok=id2tok)
     pred_music = _strip_layer3_and_schema(pred_clean)
-    fsa_toks = [t for t in pred_music if t in _LEGACY_FSA_VOCAB]
+    needs_bf = not rlvr_grpo._BF_METER_TOKENS.isdisjoint(pred_music)
+    if needs_bf:
+        fsa_toks = [
+            t for t in pred_music
+            if t in bekern_full.FULL_TOKEN_TO_ID and t not in _SPECIAL_SKIP and t not in _SPECIAL_EOS
+        ]
+    else:
+        fsa_toks = [t for t in pred_music if t in _LEGACY_FSA_VOCAB]
 
     base = rlvr_grpo.compute_unlabeled_structural_reward(
         fsa_toks, terminated_eos=bool(terminated_eos)
@@ -1338,7 +1346,7 @@ def sample_v2_rollouts(
 
 def compute_v2_sequence_logprobs(
     model: nn.Module,
-    images: torch.Tensor,
+    images: Optional[torch.Tensor],
     seq_ids: torch.Tensor,
     *,
     keep_ratio_override: Optional[float] = None,
@@ -1352,9 +1360,11 @@ def compute_v2_sequence_logprobs(
     if L < 2:
         raise ValueError(f"seq_ids length must be >= 2 (BOS + >=1 token), got {L}")
 
-    use_amp = (amp_dtype is not None) and (images.device.type == "cuda")
-    first_param = next(model.parameters(), None)
     src_imgs = view_images if view_images is not None else images
+    if src_imgs is None:
+        raise ValueError("compute_v2_sequence_logprobs requires either images or view_images")
+    use_amp = (amp_dtype is not None) and (src_imgs.device.type == "cuda")
+    first_param = next(model.parameters(), None)
     img_in = (
         src_imgs.to(dtype=first_param.dtype)
         if (first_param is not None and first_param.dtype != src_imgs.dtype and not use_amp)
@@ -1547,12 +1557,13 @@ def make_multiview_image_batch(
     return torch.stack(views, dim=0), view_tiers
 
 
-_RUST_ASSEM_BIN_CACHE: Optional[Optional[Path]] = None
+_UNSET = object()
+_RUST_ASSEM_BIN_CACHE: Any = _UNSET
 
 
 def _find_assembly_serialize_bin() -> Optional[Path]:
     global _RUST_ASSEM_BIN_CACHE
-    if _RUST_ASSEM_BIN_CACHE is not None:
+    if _RUST_ASSEM_BIN_CACHE is not _UNSET:
         return _RUST_ASSEM_BIN_CACHE
     repo_root = Path(__file__).resolve().parents[2]
     cands = [
@@ -1565,6 +1576,7 @@ def _find_assembly_serialize_bin() -> Optional[Path]:
         if p.is_file():
             _RUST_ASSEM_BIN_CACHE = p
             return p
+    _RUST_ASSEM_BIN_CACHE = None
     return None
 
 
@@ -1583,7 +1595,8 @@ def check_bekern_rust_compile(
     exe = bin_path if bin_path is not None else _find_assembly_serialize_bin()
     if exe is None or not exe.is_file():
         music = _strip_layer3_and_schema(tokens)
-        ok, n_notes, _, _ = rlvr_grpo._walk_parse_and_meter(music)
+        needs_bf = not rlvr_grpo._BF_METER_TOKENS.isdisjoint(music)
+        ok, n_notes, _, _ = rlvr_grpo._walk_parse_and_meter(music, use_bekern_full=needs_bf)
         return bool(ok and n_notes >= 1)
     import subprocess
     import tempfile
@@ -1655,6 +1668,7 @@ def compute_mvsc_group_rewards(
             "rewards": [],
             "compile_ok_rate": 0.0,
             "floor_pass_rate": 0.0,
+            "floor_ok": [],
             "group_collapsed": True,
             "anchor_active": False,
             "anchor_vs_global_sim": 0.0,
@@ -1700,17 +1714,22 @@ def compute_mvsc_group_rewards(
             "rewards": [0.0] * G,
             "compile_ok_rate": compile_ok_rate,
             "floor_pass_rate": floor_pass_rate,
+            "floor_ok": list(floor_ok),
             "group_collapsed": True,
             "anchor_active": False,
             "anchor_vs_global_sim": 0.0,
         }
 
-    # Pairwise symbolic consensus matrix
+    # Pairwise symbolic consensus matrix (only among floor-passing rollouts; exact full-length bit-parallel LCS)
     sim_mat = [[0.0] * G for _ in range(G)]
     for i in range(G):
+        if not floor_ok[i]:
+            continue
         for j in range(i + 1, G):
+            if not floor_ok[j]:
+                continue
             dp_f1 = rlvr_clean_verifier.compute_dp_note_f1(bars_list[i], bars_list[j])
-            lcs_s = rlvr_verifier.token_lcs_f1(music_list[i], music_list[j]) if hasattr(rlvr_verifier, "token_lcs_f1") else _sequence_lcs_f1(music_list[i], music_list[j])
+            lcs_s = _fast_tok_lcs_f1(music_list[i], music_list[j])
             s_ij = 0.60 * float(dp_f1) + 0.40 * float(lcs_s)
             sim_mat[i][j] = s_ij
             sim_mat[j][i] = s_ij
@@ -1744,7 +1763,7 @@ def compute_mvsc_group_rewards(
         num = 0.0
         den = 0.0
         for j in range(G):
-            if i == j:
+            if i == j or not floor_ok[j]:
                 continue
             w = float(cross_tier_weight) if (view_tiers[i] != view_tiers[j]) else 1.0
             if use_compile_gate and compile_ok[i] and compile_ok[j]:
@@ -1766,34 +1785,11 @@ def compute_mvsc_group_rewards(
         "rewards": rewards,
         "compile_ok_rate": compile_ok_rate,
         "floor_pass_rate": floor_pass_rate,
+        "floor_ok": list(floor_ok),
         "group_collapsed": False,
         "anchor_active": anchor_active,
         "anchor_vs_global_sim": anchor_vs_global_sim,
     }
-
-
-def _sequence_lcs_f1(a: Sequence[str], b: Sequence[str]) -> float:
-    """Fast banded LCS F1 fallback for MVSC pairwise symbolic consensus."""
-    na, nb = len(a), len(b)
-    if na == 0 and nb == 0:
-        return 1.0
-    if na == 0 or nb == 0:
-        return 0.0
-    # Cap length for O(1) ms speed on CPU
-    a_c, b_c = a[:512], b[:512]
-    m, n = len(a_c), len(b_c)
-    prev = [0] * (n + 1)
-    for i in range(m):
-        ai = a_c[i]
-        curr = [0] * (n + 1)
-        for j in range(n):
-            if ai == b_c[j]:
-                curr[j + 1] = prev[j] + 1
-            else:
-                v1, v2 = prev[j + 1], curr[j]
-                curr[j + 1] = v1 if v1 >= v2 else v2
-        prev = curr
-    return (2.0 * float(prev[n])) / float(m + n)
 
 
 # ---------------------------------------------------------------------------
@@ -2019,12 +2015,11 @@ def _walk_parse_and_meter_per_bar(
 
         if not seen_body and _is_header_meta_tok(tok):
             hdr_end = idx + 1
-            if tok == "<staff-def>":
-                cur_bar_staves.add(len(cur_bar_staves))
         else:
             if not seen_body:
                 seen_body = True
                 cur_bar_start = idx
+                cur_bar_staves = set()
 
         if tok == rlvr_grpo.PICKUP_TOKEN:
             cur_bar_is_pickup = True
@@ -2102,6 +2097,7 @@ def compute_dense_prm_token_rewards(
     is_unlabeled: bool = False,
     expected_sys_count: Optional[float] = None,
     expected_staves: Optional[int] = None,
+    _precomputed_ref_bar_counters: Optional[Sequence[Counter]] = None,
 ) -> torch.Tensor:
     """Compute localized ``[t_start, t_end)`` process rewards over generated token positions ``(seq_len,)``.
 
@@ -2147,9 +2143,12 @@ def compute_dense_prm_token_rewards(
     # 2. Per-bar NW DP Note F1 (when labeled) + r_meter + r_staff + sys_match
     bars = walk["bars"]
     if bars:
-        if not is_unlabeled and ref_music:
-            ref_walk = _walk_parse_and_meter_per_bar(ref_list, expected_staves=eff_exp_staves)
-            ref_bar_counters = [b["notes"] for b in ref_walk["bars"]]
+        if not is_unlabeled and (_precomputed_ref_bar_counters is not None or ref_music):
+            if _precomputed_ref_bar_counters is not None:
+                ref_bar_counters = list(_precomputed_ref_bar_counters)
+            else:
+                ref_walk = _walk_parse_and_meter_per_bar(ref_list, expected_staves=eff_exp_staves)
+                ref_bar_counters = [b["notes"] for b in ref_walk["bars"]]
             pred_bar_counters = [b["notes"] for b in bars]
             bar_f1s = compute_dp_note_f1_per_bar(pred_bar_counters, ref_bar_counters)
         else:
@@ -2169,10 +2168,20 @@ def compute_dense_prm_token_rewards(
                 r_span = 0.50 * float(b["r_meter"]) + 0.35 * float(b["r_staff"]) + 0.15 * sys_ok
             r_tok[ts:te] = float(r_span)
 
-    # 3. Terminal <eos> completeness check on the last generated token
-    last_idx = min(int(seq_len) - 1, len(pred_tokens) - 1)
-    if last_idx >= 0 and not terminated_eos:
-        r_tok[last_idx] = 0.0
+    # 3. Terminal <eos> completeness check: reward clean <eos> with the rollout's mean span
+    # reward (or 1.0 if no spans were populated) so <eos> is never left at 0.0 (negative adv).
+    if terminated_eos:
+        eos_idx = len(pred_tokens)
+        if 0 <= eos_idx < int(seq_len):
+            valid_n = min(int(seq_len), len(pred_tokens))
+            if valid_n > 0 and (hdr_end > 0 or bars):
+                r_tok[eos_idx] = float(r_tok[:valid_n].mean().item())
+            else:
+                r_tok[eos_idx] = 1.0
+    else:
+        last_idx = min(int(seq_len) - 1, len(pred_tokens) - 1)
+        if last_idx >= 0:
+            r_tok[last_idx] = 0.0
 
     return r_tok
 
@@ -2221,6 +2230,7 @@ class GRPOTrainerConfig:
     mvsc_zoom_scale: float = 2.0
     mvsc_anchor_weight: float = 2.5
     expr_preserve_weight: float = 0.0  # Learn25 anti-erasure penalty for dropping L3 expr/text below ref density (0.0 on NC)
+    extra_struct_weight: float = 0.0  # c606d77 3 era-invariant structural guards penalty weight (0.0 on NC)
     music_lm_ckpt: Optional[str] = None
     music_lm_weight: float = 0.0
     music_lm_prm_weight: float = 0.0
@@ -2332,12 +2342,78 @@ def apply_music_lm_reward_adjustment(
     return out
 
 
-def make_frozen_reference(model: nn.Module) -> nn.Module:
-    """Create a frozen, eval-mode deep copy of ``model`` as the KL reference anchor."""
-    ref_model = copy.deepcopy(model)
+def _strip_ref_unused_heads(
+    ref_model: nn.Module,
+    *,
+    keep_sys_count_head: bool = True,
+) -> None:
+    """Strip training-only aux/MTP heads from a frozen reference ``UniOMRv2Net`` to save VRAM."""
+    if hasattr(ref_model, "mtp_heads"):
+        ref_model.mtp_heads = nn.ModuleList()
+    for attr in ("sys_y_head", "stroke_hog_head"):
+        if hasattr(ref_model, attr):
+            setattr(ref_model, attr, None)
+    if (
+        hasattr(ref_model, "staff_seg_head")
+        and not bool(getattr(getattr(ref_model, "cfg", None), "staff_geometry_field", False))
+        and getattr(ref_model, "vprofile_struct_head", None) is None
+    ):
+        ref_model.staff_seg_head = None
+    if not keep_sys_count_head and hasattr(ref_model, "sys_count_head"):
+        ref_model.sys_count_head = None
+
+
+def load_frozen_reference_from_ckpt(
+    cfg: UniOMRv2Config,
+    ckpt_path: Union[str, Path],
+    *,
+    device: torch.device,
+    dtype: Optional[torch.dtype] = None,
+    keep_sys_count_head: bool = True,
+) -> nn.Module:
+    """Build & load a frozen reference ``UniOMRv2Net`` on CPU, strip unused heads, then move to ``device``/``dtype``."""
+    with torch.random.fork_rng(devices=[]):
+        ref_model: nn.Module = UniOMRv2Net(cfg)
+    train_uni_v2.load_v2_checkpoint(ref_model, Path(ckpt_path), encoder_only=False)
+    _strip_ref_unused_heads(ref_model, keep_sys_count_head=keep_sys_count_head)
     ref_model.eval()
     for p in ref_model.parameters():
         p.requires_grad_(False)
+    if dtype is not None:
+        ref_model = ref_model.to(device=device, dtype=dtype)
+    else:
+        ref_model = ref_model.to(device=device)
+    return ref_model
+
+
+def make_frozen_reference(
+    model: nn.Module,
+    *,
+    dtype: Optional[torch.dtype] = None,
+    keep_sys_count_head: bool = True,
+) -> nn.Module:
+    """Create a frozen, eval-mode reference copy of ``model`` built on CPU with aux/MTP heads stripped."""
+    first_p = next(model.parameters(), None)
+    target_device = first_p.device if first_p is not None else torch.device("cpu")
+    target_dtype = dtype if dtype is not None else (first_p.dtype if first_p is not None else None)
+
+    if isinstance(model, UniOMRv2Net):
+        # Preserve global torch RNG state so constructing the reference copy is RNG-neutral.
+        with torch.random.fork_rng(devices=[]):
+            ref_model: nn.Module = UniOMRv2Net(model.cfg)
+        cpu_sd = {k: v.detach().cpu() for k, v in model.state_dict().items()}
+        ref_model.load_state_dict(cpu_sd, strict=True)
+        _strip_ref_unused_heads(ref_model, keep_sys_count_head=keep_sys_count_head)
+    else:
+        ref_model = copy.deepcopy(model).cpu()
+
+    ref_model.eval()
+    for p in ref_model.parameters():
+        p.requires_grad_(False)
+    if target_dtype is not None:
+        ref_model = ref_model.to(device=target_device, dtype=target_dtype)
+    else:
+        ref_model = ref_model.to(device=target_device)
     return ref_model
 
 
@@ -2534,6 +2610,10 @@ def grpo_rlvr_step(
     (``cfg.kl_beta``) provides trust-region regularization on 1-epoch updates.
     """
     c = cfg if cfg is not None else GRPOTrainerConfig()
+    if c.music_lm_ckpt or float(c.music_lm_weight) > 0.0 or float(c.music_lm_prm_weight) > 0.0:
+        raise NotImplementedError(
+            "EXP-RM-01 music_lm_ckpt / music_lm_weight / music_lm_prm_weight is not yet wired into grpo_rlvr_step()."
+        )
     B = int(images.shape[0])
     if len(ref_tokens_batch) != B:
         raise ValueError(
@@ -2638,7 +2718,7 @@ def grpo_rlvr_step(
             mvsc_zoom_scale=float(c.mvsc_zoom_scale),
         )
 
-    def _sample_and_score_once(temp_offset: float = 0.0) -> Tuple[Any, Dict[str, float], int, int, int, float, int, float, int, torch.Tensor, torch.Tensor, torch.Tensor, float, int]:
+    def _sample_and_score_once(temp_offset: float = 0.0) -> Tuple[Any, Dict[str, float], int, int, int, float, int, float, int, torch.Tensor, torch.Tensor, torch.Tensor, float, int, List[Optional[List[bool]]]]:
         temps = resolve_rollout_temperatures(
             c.temperature,
             G,
@@ -2672,6 +2752,7 @@ def grpo_rlvr_step(
         loc_mvsc_comp_cnt = 0
         loc_mvsc_collapsed = 0
         rew_rows: List[List[float]] = []
+        loc_mvsc_floor_ok: List[Optional[List[bool]]] = []
 
         for b in range(B):
             is_unlab = unlabeled_flags[b]
@@ -2703,6 +2784,15 @@ def grpo_rlvr_step(
                     mvsc_anchor_weight=float(c.mvsc_anchor_weight),
                 )
                 row_rewards = [float(x) for x in mvsc_out["rewards"]]
+                if float(c.extra_struct_weight) > 0.0 and not mvsc_out["group_collapsed"]:
+                    for g_idx in range(len(row_rewards)):
+                        inv_es = rlvr_clean_verifier.check_structural_invariants(
+                            r_batch.decoded_tokens[b][g_idx]
+                        )
+                        row_rewards[g_idx] = (
+                            float(row_rewards[g_idx])
+                            - float(c.extra_struct_weight) * float(inv_es["extra_struct_penalty"])
+                        )
                 loc_unlab_sum += sum(row_rewards)
                 loc_unlab_cnt += len(row_rewards)
                 loc_mvsc_comp_sum += float(mvsc_out["compile_ok_rate"])
@@ -2710,8 +2800,10 @@ def grpo_rlvr_step(
                 if mvsc_out["group_collapsed"]:
                     loc_mvsc_collapsed += 1
                 rew_rows.append(row_rewards)
+                loc_mvsc_floor_ok.append(list(mvsc_out.get("floor_ok", [True] * G)))
                 continue
 
+            loc_mvsc_floor_ok.append(None)
             row_rewards = []
             for g in range(G):
                 eos_flag = (
@@ -2732,6 +2824,15 @@ def grpo_rlvr_step(
                         enable_v23_struct_rewards=bool(c.enable_v23_struct_rewards),
                         expected_staves=exp_staves_b,
                     )
+                    if float(c.extra_struct_weight) > 0.0:
+                        inv_es = rlvr_clean_verifier.check_structural_invariants(
+                            r_batch.decoded_tokens[b][g]
+                        )
+                        res = dict(res)
+                        res["reward"] = (
+                            float(res["reward"])
+                            - float(c.extra_struct_weight) * float(inv_es["extra_struct_penalty"])
+                        )
                     loc_unlab_sum += float(res["reward"])
                     loc_unlab_cnt += 1
                 else:
@@ -2767,6 +2868,12 @@ def grpo_rlvr_step(
                         )
                         res = dict(res)
                         res["reward"] = float(res["reward"]) + float(c.expr_preserve_weight) * float(ep_pen)
+                    if float(c.extra_struct_weight) > 0.0:
+                        is_nc_es = bool(pr_b.is_neg_control) if pr_b is not None else False
+                        if not is_nc_es:
+                            inv_es = rlvr_clean_verifier.check_structural_invariants(r_batch.decoded_tokens[b][g])
+                            res = dict(res)
+                            res["reward"] = float(res["reward"]) - float(c.extra_struct_weight) * float(inv_es["extra_struct_penalty"])
                     loc_lab_sum += float(res["reward"])
                     loc_lab_cnt += 1
                 row_rewards.append(float(res["reward"]))
@@ -2783,12 +2890,14 @@ def grpo_rlvr_step(
             r_batch, loc_sums, loc_nc, loc_unlab, loc_eos,
             loc_unlab_sum, loc_unlab_cnt, loc_lab_sum, loc_lab_cnt,
             rew_t, adv_t, act_mask, loc_comp_rate, loc_mvsc_collapsed,
+            loc_mvsc_floor_ok,
         )
 
     (
         rollouts, sums, n_neg_ctrl, n_unlabeled, n_eos,
         unlabeled_rew_sum, unlabeled_rew_cnt, labeled_rew_sum, labeled_rew_cnt,
         rewards, advantages, active_group_mask, mvsc_compile_ok_rate, mvsc_collapsed_groups,
+        mvsc_floor_ok_batch,
     ) = _sample_and_score_once(temp_offset=0.0)
 
     # Non-NC zero-variance retry at higher temperature (NC pages strictly bypass retry!)
@@ -2801,6 +2910,7 @@ def grpo_rlvr_step(
                 rollouts, sums, n_neg_ctrl, n_unlabeled, n_eos,
                 unlabeled_rew_sum, unlabeled_rew_cnt, labeled_rew_sum, labeled_rew_cnt,
                 rewards, advantages, active_group_mask, mvsc_compile_ok_rate, mvsc_collapsed_groups,
+                mvsc_floor_ok_batch,
             ) = _sample_and_score_once(temp_offset=float(r_idx) * float(c.zero_var_temp_step))
             if bool(active_group_mask.any().item()):
                 break
@@ -2898,8 +3008,24 @@ def grpo_rlvr_step(
                 # Strict NC bypass: alpha = 0.0 (pure sequence-level outcome reward)
                 continue
             exp_staves_b = expected_staves_batch[b] if expected_staves_batch is not None else None
+            mvsc_floor_b = mvsc_floor_ok_batch[b] if mvsc_floor_ok_batch is not None else None
+            # Hoist reference bar walk once per page b (outside the G-rollout loop)
+            ref_bar_counters_b: Optional[List[Counter]] = None
+            if not is_unlab and ref_tokens_batch[b] is not None:
+                ref_list_b = (
+                    list(ref_tokens_batch[b].split())
+                    if isinstance(ref_tokens_batch[b], str)
+                    else list(ref_tokens_batch[b])
+                )
+                if ref_list_b:
+                    ref_walk_b = _walk_parse_and_meter_per_bar(ref_list_b, expected_staves=exp_staves_b)
+                    ref_bar_counters_b = [rb["notes"] for rb in ref_walk_b["bars"]]
             r_tok_rows: List[torch.Tensor] = []
             for g in range(G):
+                if mvsc_floor_b is not None and not mvsc_floor_b[g]:
+                    # MVSC collapsed rollout: zero DensePRM token rewards so it never gets positive span adv
+                    r_tok_rows.append(torch.zeros(T_act, dtype=torch.float32))
+                    continue
                 eos_flag = (
                     bool(rollouts.terminated_eos[b, g].item())
                     if rollouts.terminated_eos is not None
@@ -2914,6 +3040,7 @@ def grpo_rlvr_step(
                     is_unlabeled=is_unlab,
                     expected_sys_count=eff_expected_sys[b],
                     expected_staves=exp_staves_b,
+                    _precomputed_ref_bar_counters=ref_bar_counters_b,
                 )
                 r_tok_rows.append(r_tok_bg)
             r_tok_b = torch.stack(r_tok_rows, dim=0).to(device=images.device, dtype=torch.float32)  # (G, T_act)
@@ -2983,8 +3110,8 @@ def grpo_rlvr_step(
     }
     if return_cache:
         stats["_ppo_cache"] = {
-            "images": images.detach(),
-            "view_images": mvsc_view_images.detach() if mvsc_view_images is not None else None,
+            "images": None if mvsc_view_images is not None else images.detach().cpu(),
+            "view_images": mvsc_view_images.detach().cpu() if mvsc_view_images is not None else None,
             "seq_ids": rollouts.seq_ids.detach(),
             "old_log_probs": rollouts.old_log_probs.detach(),
             "ref_log_probs": ref_log_probs.detach(),
@@ -3004,13 +3131,21 @@ def compute_ppo_epoch_loss(
     amp_dtype: Optional[torch.dtype] = None,
 ) -> Tuple[torch.Tensor, Dict[str, float]]:
     """Recompute fresh ``new_log_probs`` on cached rollouts for PPO epochs >= 2."""
+    dev = cache["seq_ids"].device
+    raw_view = cache.get("view_images")
+    if raw_view is not None:
+        view_imgs = raw_view.to(dev, non_blocking=(dev.type == "cuda"))
+        imgs = None
+    else:
+        view_imgs = None
+        imgs = cache["images"].to(dev, non_blocking=(dev.type == "cuda"))
     new_log_probs = compute_v2_sequence_logprobs(
         model,
-        cache["images"],
+        imgs,
         cache["seq_ids"],
         keep_ratio_override=cfg.keep_ratio_override,
         amp_dtype=amp_dtype,
-        view_images=cache.get("view_images"),
+        view_images=view_imgs,
     )
     eff_clip_low = float(cfg.clip_eps) if cfg.clip_low is None else float(cfg.clip_low)
     eff_clip_high = float(cfg.clip_eps) if cfg.clip_high is None else float(cfg.clip_high)
@@ -3080,6 +3215,8 @@ def load_ref_tokens_from_files(bekern_paths: Sequence[Path]) -> List[str]:
     for idx, p in enumerate(parts):
         if idx > 0:
             out.append("<sys>")
+            if p and p[0] == "<schema:full>":
+                p = p[1:]
         out.extend(p)
     return out
 
@@ -3339,13 +3476,19 @@ def load_unlabeled_hw_manifest_rows(
     if not mp.exists():
         raise FileNotFoundError(f"Unlabeled HW manifest not found: {mp}")
     if mp.is_dir():
-        return [
+        dir_rows = [
             UnlabeledHWRow(image_path=p)
             for p in rlvr_grpo.collect_unlabeled_image_paths(mp)
         ]
+        if dir_rows and hasattr(train_uni_v2, "_check_startup_eval_leakage"):
+            train_uni_v2._check_startup_eval_leakage(
+                [{"image": str(r.image_path)} for r in dir_rows]
+            )
+        return dir_rows
 
     base_dir = mp.parent
     out: List[UnlabeledHWRow] = []
+    raw_recs: List[Dict[str, Any]] = []
     with mp.open("r", encoding="utf-8") as f:
         for raw_line in f:
             line = raw_line.strip()
@@ -3355,6 +3498,8 @@ def load_unlabeled_hw_manifest_rows(
             exp_sys: Optional[float] = None
             exp_staves: Optional[int] = None
             domain = "unlabeled_real_hw"
+            row_sha = ""
+            row_src = ""
             if line.startswith("{"):
                 try:
                     obj = json.loads(line)
@@ -3391,6 +3536,8 @@ def load_unlabeled_hw_manifest_rows(
                     domain = str(obj["domain"]).strip() or domain
                 elif obj.get("source"):
                     domain = str(obj["source"]).strip() or domain
+                row_sha = str(obj.get("image_sha256") or "").strip()
+                row_src = str(obj.get("source_id") or "").strip()
             else:
                 img_val = line
 
@@ -3411,6 +3558,15 @@ def load_unlabeled_hw_manifest_rows(
                     expected_staves=exp_staves,
                 )
             )
+            raw_recs.append(
+                {
+                    "image": str(p),
+                    "image_sha256": row_sha,
+                    "source_id": row_src,
+                }
+            )
+    if raw_recs and hasattr(train_uni_v2, "_check_startup_eval_leakage"):
+        train_uni_v2._check_startup_eval_leakage(raw_recs)
     return out
 
 
@@ -3524,7 +3680,12 @@ class PolicyEMA:
                 out[name] = t.detach().cpu().clone()
         return out
 
-    def try_load_from_resume(self, resume_path: Union[str, Path]) -> Optional[Path]:
+    def try_load_from_resume(
+        self,
+        resume_path: Union[str, Path],
+        *,
+        expected_step: Optional[int] = None,
+    ) -> Optional[Path]:
         """Restore EMA shadow weights from sibling ``<stem>_ema.pt`` or ``latest_ema.pt`` if present."""
         rp = Path(resume_path)
         cands = [rp.with_name(f"{rp.stem}_ema{rp.suffix}")]
@@ -3537,6 +3698,9 @@ class PolicyEMA:
             ckpt = torch.load(str(cand), map_location="cpu", weights_only=False)
             if not isinstance(ckpt, dict):
                 continue
+            if cand.name == "latest_ema.pt" and expected_step is not None:
+                if int(ckpt.get("step", -1)) != int(expected_step):
+                    continue
             sd = ckpt.get("model", ckpt.get("state_dict", ckpt))
             if not isinstance(sd, dict):
                 continue
@@ -3610,6 +3774,51 @@ def build_adamw_param_groups(
     return groups
 
 
+def _to_cpu_obj(obj: Any) -> Any:
+    """Recursively detach and move tensors to CPU so checkpoint snapshots never duplicate GPU VRAM."""
+    if isinstance(obj, torch.Tensor):
+        return obj.detach().cpu()
+    if isinstance(obj, dict):
+        return {k: _to_cpu_obj(v) for k, v in obj.items()}
+    if isinstance(obj, list):
+        return [_to_cpu_obj(v) for v in obj]
+    if isinstance(obj, tuple):
+        return tuple(_to_cpu_obj(v) for v in obj)
+    return obj
+
+
+def _capture_rng_state() -> Dict[str, Any]:
+    state: Dict[str, Any] = {
+        "python": random.getstate(),
+        "numpy": np.random.get_state(),
+        "torch_cpu": torch.get_rng_state(),
+    }
+    if torch.cuda.is_available():
+        state["torch_cuda"] = torch.cuda.get_rng_state_all()
+    return state
+
+
+def _restore_rng_state(state: Any) -> None:
+    if not isinstance(state, dict):
+        return
+    py_st = state.get("python")
+    if py_st is not None:
+        random.setstate(py_st)
+    np_st = state.get("numpy")
+    if np_st is not None:
+        np.random.set_state(np_st)
+    cpu_st = state.get("torch_cpu")
+    if isinstance(cpu_st, torch.Tensor):
+        torch.set_rng_state(cpu_st.to(dtype=torch.uint8, device="cpu"))
+    cuda_st = state.get("torch_cuda")
+    if cuda_st is not None and torch.cuda.is_available():
+        try:
+            if isinstance(cuda_st, (list, tuple)) and len(cuda_st) == torch.cuda.device_count():
+                torch.cuda.set_rng_state_all([t.to(dtype=torch.uint8, device="cpu") for t in cuda_st])
+        except Exception:
+            pass
+
+
 def save_grpo_checkpoint(
     out_dir: Path,
     model: UniOMRv2Net,
@@ -3622,28 +3831,33 @@ def save_grpo_checkpoint(
 ) -> Path:
     """Save a UniOMR v2-compatible checkpoint to ``out_dir/step_{step:06d}.pt`` and ``latest.pt``.
 
+    Snapshots tensors to CPU once and copies the serialized milestone to ``latest.pt`` (no
+    double serialization or GPU state duplication).
     When ``ema`` is provided, also atomically writes ``step_{step:06d}_ema.pt`` and ``latest_ema.pt``.
     When ``write_milestone=False`` (time-based rolling save), only updates ``latest.pt`` / ``latest_ema.pt``.
     """
     out_dir.mkdir(parents=True, exist_ok=True)
     payload: Dict[str, Any] = {
-        "model": model.state_dict(),
-        "optimizer": optimizer.state_dict(),
+        "model": {k: v.detach().cpu() for k, v in model.state_dict().items()},
+        "optimizer": _to_cpu_obj(optimizer.state_dict()),
         "step": int(step),
+        "rng_state": _capture_rng_state(),
         "cfg": asdict(model.cfg),
         "vocab": train_uni_v2._model_vocab_list(model.cfg),
         "args": vars(args),
     }
     step_path = out_dir / f"step_{int(step):06d}.pt"
+    latest_path = out_dir / "latest.pt"
+    latest_tmp = out_dir / "latest.pt.tmp"
     if write_milestone:
         tmp_path = out_dir / f"step_{int(step):06d}.pt.tmp"
         torch.save(payload, str(tmp_path))
         tmp_path.replace(step_path)
-
-    latest_path = out_dir / "latest.pt"
-    latest_tmp = out_dir / "latest.pt.tmp"
-    torch.save(payload, str(latest_tmp))
-    latest_tmp.replace(latest_path)
+        shutil.copy2(str(step_path), str(latest_tmp))
+        latest_tmp.replace(latest_path)
+    else:
+        torch.save(payload, str(latest_tmp))
+        latest_tmp.replace(latest_path)
 
     if ema is not None:
         ema_payload: Dict[str, Any] = {
@@ -3655,15 +3869,18 @@ def save_grpo_checkpoint(
             "vocab": train_uni_v2._model_vocab_list(model.cfg),
             "args": vars(args),
         }
+        ema_latest = out_dir / "latest_ema.pt"
+        ema_latest_tmp = out_dir / "latest_ema.pt.tmp"
         if write_milestone:
             ema_step = out_dir / f"step_{int(step):06d}_ema.pt"
             ema_tmp = out_dir / f"step_{int(step):06d}_ema.pt.tmp"
             torch.save(ema_payload, str(ema_tmp))
             ema_tmp.replace(ema_step)
-        ema_latest = out_dir / "latest_ema.pt"
-        ema_latest_tmp = out_dir / "latest_ema.pt.tmp"
-        torch.save(ema_payload, str(ema_latest_tmp))
-        ema_latest_tmp.replace(ema_latest)
+            shutil.copy2(str(ema_step), str(ema_latest_tmp))
+            ema_latest_tmp.replace(ema_latest)
+        else:
+            torch.save(ema_payload, str(ema_latest_tmp))
+            ema_latest_tmp.replace(ema_latest)
 
     return step_path if write_milestone else latest_path
 
@@ -3728,9 +3945,9 @@ def build_config_from_args(args: argparse.Namespace) -> UniOMRv2Config:
     is active and the checkpoint carries trained ``SysCountHead`` weights.
     """
     ckpt_ref_path = (
-        getattr(args, "ref_ckpt", None)
-        or getattr(args, "resume_from", None)
+        getattr(args, "resume_from", None)
         or getattr(args, "init_from", None)
+        or getattr(args, "ref_ckpt", None)
     )
     want_unlabeled = bool(getattr(args, "unlabeled_hw_manifest", None)) and (
         float(getattr(args, "unlabeled_frac", 0.0)) > 0.0
@@ -3853,6 +4070,7 @@ def run_cpu_smoke(args: argparse.Namespace) -> Dict[str, Any]:
         mvsc_zoom_scale=float(getattr(args, "mvsc_zoom_scale", 2.0)),
         mvsc_anchor_weight=float(getattr(args, "mvsc_anchor_weight", 2.5)),
         expr_preserve_weight=float(getattr(args, "expr_preserve_weight", 0.0)),
+        extra_struct_weight=float(getattr(args, "extra_struct_weight", 0.0)),
         music_lm_ckpt=getattr(args, "music_lm_ckpt", None),
         music_lm_weight=float(getattr(args, "music_lm_weight", 0.0)),
         music_lm_prm_weight=float(getattr(args, "music_lm_prm_weight", 0.0)),
@@ -3938,7 +4156,8 @@ def run_cpu_smoke(args: argparse.Namespace) -> Dict[str, Any]:
 
 def train_grpo_rlvr(args: argparse.Namespace) -> None:
     """Run full NorthStar Verifier v2 + Dr. GRPO post-training over ``--manifest``."""
-    if bool(args.no_cudnn):
+    no_cudnn = bool(getattr(args, "no_cudnn", False)) or (sys.platform == "win32")
+    if no_cudnn:
         torch.backends.cudnn.enabled = False
 
     if bool(args.cpu_smoke):
@@ -3947,6 +4166,14 @@ def train_grpo_rlvr(args: argparse.Namespace) -> None:
 
     if not args.manifest:
         raise ValueError("--manifest is required unless --cpu-smoke is set.")
+    if (
+        getattr(args, "music_lm_ckpt", None)
+        or float(getattr(args, "music_lm_weight", 0.0)) > 0.0
+        or float(getattr(args, "music_lm_prm_weight", 0.0)) > 0.0
+    ):
+        raise NotImplementedError(
+            "--music-lm-ckpt / --music-lm-weight / --music-lm-prm-weight (EXP-RM-01) is not yet wired into train_grpo_rlvr."
+        )
 
     torch.manual_seed(int(args.seed))
     random.seed(int(args.seed))
@@ -3954,7 +4181,7 @@ def train_grpo_rlvr(args: argparse.Namespace) -> None:
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     if device.type == "cuda" and hasattr(train_uni_v2, "_configure_cuda_sdp_backends"):
-        train_uni_v2._configure_cuda_sdp_backends(device, no_cudnn=bool(args.no_cudnn))
+        train_uni_v2._configure_cuda_sdp_backends(device, no_cudnn=no_cudnn)
     amp_dtype = torch.bfloat16 if (bool(args.bf16) and device.type == "cuda") else None
 
     validate_resume_kl_anchor(
@@ -3968,6 +4195,7 @@ def train_grpo_rlvr(args: argparse.Namespace) -> None:
     model = UniOMRv2Net(cfg).to(device)
     start_step = 0
     resume_opt_state: Optional[Dict[str, Any]] = None
+    resume_rng_state: Optional[Dict[str, Any]] = None
     if getattr(args, "resume_from", None):
         resume_path = Path(args.resume_from)
         if not resume_path.is_file():
@@ -3979,32 +4207,34 @@ def train_grpo_rlvr(args: argparse.Namespace) -> None:
         model.load_state_dict(sd, strict=True)
         start_step = int(resume_ckpt.get("step", 0))
         resume_opt_state = resume_ckpt.get("optimizer")
+        resume_rng_state = resume_ckpt.get("rng_state")
+        del resume_ckpt, sd
         print(f"[resume] loaded GRPO checkpoint {resume_path} (start_step={start_step})")
     elif args.init_from:
         load_info = train_uni_v2.load_v2_checkpoint(model, Path(args.init_from), encoder_only=False)
         print(f"[init] loaded policy checkpoint {args.init_from}: {load_info}")
 
+    ref_dtype = torch.bfloat16 if (amp_dtype == torch.bfloat16 and device.type == "cuda") else None
     if args.ref_ckpt:
-        ref_model = UniOMRv2Net(cfg).to(device)
-        train_uni_v2.load_v2_checkpoint(ref_model, Path(args.ref_ckpt), encoder_only=False)
-        ref_model.eval()
-        for p in ref_model.parameters():
-            p.requires_grad_(False)
+        ref_model = load_frozen_reference_from_ckpt(
+            cfg, Path(args.ref_ckpt), device=device, dtype=ref_dtype
+        )
     elif getattr(args, "resume_from", None) and args.init_from:
-        ref_model = UniOMRv2Net(cfg).to(device)
-        train_uni_v2.load_v2_checkpoint(ref_model, Path(args.init_from), encoder_only=False)
-        ref_model.eval()
-        for p in ref_model.parameters():
-            p.requires_grad_(False)
+        ref_model = load_frozen_reference_from_ckpt(
+            cfg, Path(args.init_from), device=device, dtype=ref_dtype
+        )
     else:
-        ref_model = make_frozen_reference(model)
+        ref_model = make_frozen_reference(model, dtype=ref_dtype)
 
-    if amp_dtype == torch.bfloat16 and device.type == "cuda":
-        ref_model = ref_model.to(dtype=torch.bfloat16)
-
-    rows = train_uni_v2.load_fullpage_manifest_rows(Path(args.manifest))
+    rows = train_uni_v2.load_fullpage_manifest_rows(
+        Path(args.manifest),
+        require_bekern_full_gt=bool(cfg.bekern_full),
+        fail_fast=bool(cfg.bekern_full),
+    )
     if not rows:
         raise RuntimeError(f"No valid rows found in manifest: {args.manifest}")
+    if hasattr(train_uni_v2, "_check_startup_eval_leakage"):
+        train_uni_v2._check_startup_eval_leakage(rows)
 
     unlabeled_frac = float(getattr(args, "unlabeled_frac", 0.0))
     if not (0.0 <= unlabeled_frac <= 1.0):
@@ -4019,6 +4249,8 @@ def train_grpo_rlvr(args: argparse.Namespace) -> None:
             raise RuntimeError(
                 f"No valid unlabeled real-HW rows found in --unlabeled-hw-manifest: {unlabeled_manifest_arg}"
             )
+        if hasattr(train_uni_v2, "_check_startup_eval_leakage"):
+            train_uni_v2._check_startup_eval_leakage([(r.image_path,) for r in unlabeled_rows])
     elif unlabeled_manifest_arg:
         print(
             f"[unlabeled] note: --unlabeled-hw-manifest={unlabeled_manifest_arg} provided with "
@@ -4056,6 +4288,7 @@ def train_grpo_rlvr(args: argparse.Namespace) -> None:
             print(f"[resume] restored AdamW optimizer state from step {start_step}")
         except ValueError as exc:
             print(f"[resume][warn] could not restore legacy optimizer state ({exc}); starting fresh AdamW moments")
+        del resume_opt_state
 
     raw_strat = getattr(args, "stratified_temps", None)
     parsed_strat: Optional[Tuple[float, ...]] = None
@@ -4100,6 +4333,7 @@ def train_grpo_rlvr(args: argparse.Namespace) -> None:
         mvsc_zoom_scale=float(getattr(args, "mvsc_zoom_scale", 2.0)),
         mvsc_anchor_weight=float(getattr(args, "mvsc_anchor_weight", 2.5)),
         expr_preserve_weight=float(getattr(args, "expr_preserve_weight", 0.0)),
+        extra_struct_weight=float(getattr(args, "extra_struct_weight", 0.0)),
         music_lm_ckpt=getattr(args, "music_lm_ckpt", None),
         music_lm_weight=float(getattr(args, "music_lm_weight", 0.0)),
         music_lm_prm_weight=float(getattr(args, "music_lm_prm_weight", 0.0)),
@@ -4134,7 +4368,7 @@ def train_grpo_rlvr(args: argparse.Namespace) -> None:
     policy_ema: Optional[PolicyEMA] = PolicyEMA(model, decay=ema_decay) if ema_decay > 0.0 else None
     if policy_ema is not None:
         if getattr(args, "resume_from", None):
-            restored_ema = policy_ema.try_load_from_resume(args.resume_from)
+            restored_ema = policy_ema.try_load_from_resume(args.resume_from, expected_step=start_step)
             if restored_ema is not None:
                 print(f"[ema] restored PolicyEMA shadow weights from {restored_ema} (updates={policy_ema.num_updates})")
             else:
@@ -4149,6 +4383,9 @@ def train_grpo_rlvr(args: argparse.Namespace) -> None:
     if start_step >= int(args.max_steps):
         print(f"[resume] start_step={start_step} >= max_steps={args.max_steps}; nothing to do.")
         return
+    if resume_rng_state is not None:
+        _restore_rng_state(resume_rng_state)
+        del resume_rng_state
     rng = random.Random(int(args.seed) + start_step)
     grad_accum = max(1, int(args.grad_accum))
     batch_size = max(1, int(args.batch_size))
@@ -4157,6 +4394,12 @@ def train_grpo_rlvr(args: argparse.Namespace) -> None:
     t0 = time.perf_counter()
     last_time_save = t0
     nonfinite_grad_skips = 0
+    empty_cache_threshold_bytes = (
+        train_uni_v2._compute_empty_cache_threshold_bytes(device)
+        if hasattr(train_uni_v2, "_compute_empty_cache_threshold_bytes")
+        else 0
+    )
+    last_empty_cache_step = start_step - 15
     for step in range(start_step + 1, int(args.max_steps) + 1):
         cur_lr = compute_cosine_lr(
             step,
@@ -4213,6 +4456,7 @@ def train_grpo_rlvr(args: argparse.Namespace) -> None:
                     use_curriculum
                     and item["bucket"] == "hw"
                     and photo_aug_prob > 0.0
+                    and not (grpo_cfg.unlabeled_multiview and item["is_unlabeled"])
                     and rng.random() < photo_aug_prob
                 ):
                     im_t = apply_online_photo_aug(im_t, rng)
@@ -4317,9 +4561,11 @@ def train_grpo_rlvr(args: argparse.Namespace) -> None:
                             f"skipped optimizer.step() (total_skips={nonfinite_grad_skips})"
                         )
 
+            ppo_caches.clear()
             if policy_ema is not None and stepped_any:
                 policy_ema.update(model)
         else:
+            ppo_caches.clear()
             grad_norm = 0.0
             mean_loss = 0.0
             mean_pg = 0.0
@@ -4359,6 +4605,15 @@ def train_grpo_rlvr(args: argparse.Namespace) -> None:
             ckpt_p = save_grpo_checkpoint(out_dir, model, optimizer, step, args, ema=policy_ema, write_milestone=False)
             last_time_save = now_t
             print(f"[ckpt-rolling] updated {ckpt_p} at step={step}" + (" (+ema)" if policy_ema is not None else ""))
+
+        if (
+            device.type == "cuda"
+            and empty_cache_threshold_bytes > 0
+            and (step - last_empty_cache_step) >= 15
+            and torch.cuda.memory_reserved(device) > empty_cache_threshold_bytes
+        ):
+            torch.cuda.empty_cache()
+            last_empty_cache_step = step
 
 
 def build_arg_parser() -> argparse.ArgumentParser:
@@ -4569,6 +4824,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
         type=float,
         default=0.0,
         help="Learn25 anti-erasure weight penalizing dropping Layer-3 expressive/text density below ref (default: 0.0; strictly 0.0 on NC).",
+    )
+    ap.add_argument(
+        "--extra-struct-weight",
+        type=float,
+        default=0.0,
+        help="Weight for the 3 era-invariant structural guards penalty on non-NC rollouts (default: 0.0; strictly 0.0 on NC).",
     )
     ap.add_argument(
         "--music-lm-ckpt",
