@@ -636,3 +636,19 @@ def test_partbook_multirest_bar_skew_and_anthology_pdf_dedup(tmp_path: Path, mon
     jobs = ahs._load_pool_jobs("nifc_partbooks", max_pages=10, lazy_xml=True)
     assert len(jobs) == 1
     assert jobs[0]["work_group"] == "nifcpb_w_standalone"
+
+
+def test_resolve_amp_dtype_turing_t4_fp16(monkeypatch):
+    """Verify --dtype fp16 / auto-T4 fallback resolves to torch.float16 (NEVER bfloat16 on Turing T4)."""
+    import torch
+
+    cuda_dev = torch.device("cuda")
+    cpu_dev = torch.device("cpu")
+    assert ahs._resolve_amp_dtype("fp16", cpu_dev) is None
+    assert ahs._resolve_amp_dtype("fp16", cuda_dev) == torch.float16
+    assert ahs._resolve_amp_dtype("bf16", cuda_dev) == torch.bfloat16
+    assert ahs._resolve_amp_dtype("fp32", cuda_dev) is None
+    monkeypatch.setattr(torch.cuda, "is_bf16_supported", lambda: False)
+    assert ahs._resolve_amp_dtype("auto", cuda_dev) == torch.float16
+    monkeypatch.setattr(torch.cuda, "is_bf16_supported", lambda: True)
+    assert ahs._resolve_amp_dtype("auto", cuda_dev) == torch.bfloat16

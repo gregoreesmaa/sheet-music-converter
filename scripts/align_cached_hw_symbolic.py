@@ -612,6 +612,29 @@ def generate_balanced_split_candidates(
     return out[:max_candidates]
 
 
+def _resolve_amp_dtype(dtype_str: str, device: Any) -> Optional[Any]:
+    """Resolve AMP autocast dtype cleanly for Turing T4 (fp16) vs Ampere+ (bf16) vs CPU (None)."""
+    import torch
+
+    is_cuda = (getattr(device, "type", str(device)) == "cuda")
+    if not is_cuda:
+        return None
+    d = (dtype_str or "auto").strip().lower()
+    if d == "fp32":
+        return None
+    if d == "fp16":
+        return torch.float16
+    if d == "bf16":
+        return torch.bfloat16
+    # auto: prefer bf16 on Ampere/Ada/Hopper, fall back to fp16 on Turing (T4 SM 7.5)
+    try:
+        if torch.cuda.is_bf16_supported():
+            return torch.bfloat16
+    except Exception:
+        pass
+    return torch.float16
+
+
 def score_candidate_token_seqs_tf(
     img_t: Any,
     token_seqs: Sequence[Sequence[int]],
@@ -620,6 +643,7 @@ def score_candidate_token_seqs_tf(
     *,
     pad_id: int = bf.PAD_ID,
     batch_chunk: int = 4,
+    amp_dtype: Optional[Any] = None,
 ) -> List[float]:
     """Encode `img_t` ONCE (`model.encode_image`), then score candidate token sequences via
     batched teacher-forced `model.decode_tokens` log-likelihood (nats/tok, chunked for VRAM safety).
@@ -629,10 +653,12 @@ def score_candidate_token_seqs_tf(
 
     if not token_seqs:
         return []
-    use_bf16 = (getattr(device, "type", str(device)) == "cuda")
+    is_cuda = (getattr(device, "type", str(device)) == "cuda")
+    eff_dtype = amp_dtype if amp_dtype is not None else (_resolve_amp_dtype("auto", device) if is_cuda else None)
+    use_amp = bool(is_cuda and eff_dtype is not None)
     scores: List[float] = []
     with torch.inference_mode():
-        with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=use_bf16):
+        with torch.amp.autocast("cuda", dtype=(eff_dtype or torch.float16), enabled=use_amp):
             enc_out = model.encode_image(img_t)
             mem = enc_out[0] if isinstance(enc_out, tuple) else enc_out
 
@@ -684,6 +710,7 @@ def tf_refine_bracketed_gap(
     min_delta_ll: float = 0.08,
     max_candidates: int = 8,
     batch_chunk: int = 4,
+    amp_dtype: Optional[Any] = None,
 ) -> Optional[Dict[str, Any]]:
     """Stage B teacher-forced log-likelihood refinement on an unaligned interior gap page."""
     import torchvision.transforms.functional as TF
@@ -740,7 +767,7 @@ def tf_refine_bracketed_gap(
             im_rgb.thumbnail((1536, 1536), Image.Resampling.LANCZOS)
         img_t = TF.to_tensor(im_rgb).unsqueeze(0).to(device)
 
-    lls = score_candidate_token_seqs_tf(img_t, valid_seqs, model, device, batch_chunk=batch_chunk)
+    lls = score_candidate_token_seqs_tf(img_t, valid_seqs, model, device, batch_chunk=batch_chunk, amp_dtype=amp_dtype)
     ranked = sorted(zip(lls, valid_splits), key=lambda x: x[0], reverse=True)
     best_ll, best_ranges = ranked[0]
     runner_ll, _ = ranked[1]
@@ -1598,8 +1625,18 @@ def _load_pool_jobs(pool: str, max_pages: int, *, lazy_xml: bool = False) -> Lis
     return jobs[:max_pages]
 
 
-def _decode_image_gpu(img_path: Path, model: Any, cfg: Any, device: Any, eval_mod: Any, decode_args: Any) -> str:
+def _decode_image_gpu(
+    img_path: Path,
+    model: Any,
+    cfg: Any,
+    device: Any,
+    eval_mod: Any,
+    decode_args: Any,
+    *,
+    amp_dtype: Optional[Any] = None,
+) -> str:
     """Lazy-GPU greedy decode of one page image via eval_uni_suite31._decode_single_view."""
+    import contextlib
     import torch
     import torchvision.transforms.functional as TF
     with Image.open(img_path) as im:
@@ -1608,10 +1645,14 @@ def _decode_image_gpu(img_path: Path, model: Any, cfg: Any, device: Any, eval_mo
         if max(im_rgb.size) > max_dim:
             im_rgb.thumbnail((max_dim, max_dim), Image.Resampling.LANCZOS)
         img_t = TF.to_tensor(im_rgb).unsqueeze(0).to(device)
-    with torch.inference_mode():
+    is_cuda = (getattr(device, "type", str(device)) == "cuda")
+    use_bf16 = bool(is_cuda and amp_dtype == torch.bfloat16)
+    use_fp16 = bool(is_cuda and amp_dtype == torch.float16)
+    ctx = torch.amp.autocast("cuda", dtype=torch.float16) if use_fp16 else contextlib.nullcontext()
+    with torch.inference_mode(), ctx:
         ids_t, _, _, _ = eval_mod._decode_single_view(
             model, cfg, img_t, decode_args, device,
-            use_bf16=(device.type == "cuda"),
+            use_bf16=use_bf16,
             beam_size=1, beam_length_penalty=0.6, measure_beam_size=1,
         )
     toks = eval_mod.decode_uni_compat(ids_t[0].tolist(), vocab_size=int(cfg.vocab_size), skip_special=True)
@@ -1643,6 +1684,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     ap.add_argument("--tf-refine-min-margin", type=float, default=0.08, help="Minimum Stage B delta log-likelihood margin in nats/tok (default: 0.08)")
     ap.add_argument("--tf-refine-max-gap", type=int, default=25, help="Max bracketed bar gap for Stage B --tf-refine (default: 25)")
     ap.add_argument("--tf-refine-max-cands", type=int, default=8, help="Max balanced split candidates per gap page for Stage B --tf-refine (default: 8)")
+    ap.add_argument("--dtype", choices=["auto", "bf16", "fp16", "fp32"], default="auto", help="CUDA autocast dtype (default: auto -> bf16 on Ampere+, fp16 on Turing T4)")
+    ap.add_argument("--use-mtp-spec", action=argparse.BooleanOptionalAction, default=True, help="Enable MTP speculative decoding during Stage A GPU decode (default: True)")
     ap.add_argument("--list-jobs", action="store_true", help="Fast CPU dry-run listing exact live job counts per pool without GPU decode")
     ap.add_argument("--dry-run", action="store_true", help="Inventory target pools on disk without GPU decode")
     args = ap.parse_args(argv)
@@ -1687,16 +1730,20 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     preds_cache_dir.mkdir(parents=True, exist_ok=True)
 
     # Lazy GPU init ONLY if --checkpoint is passed
-    model = cfg = device = eval_mod = decode_args = None
+    model = cfg = device = eval_mod = decode_args = amp_dtype = None
     if args.checkpoint is not None:
         import torch
         import eval_uni_suite31 as eval_mod  # noqa: E402
         torch.backends.cudnn.enabled = False
         device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+        amp_dtype = _resolve_amp_dtype(args.dtype, device)
         model, cfg, _ = eval_mod.load_uni_checkpoint(str(args.checkpoint), device=device)
-        decode_args = eval_mod.build_arg_parser().parse_args(
-            ["--ckpt", str(args.checkpoint), "--bf16", "--no-cudnn", "--use-mtp-spec"]
-        )
+        dec_cli = ["--ckpt", str(args.checkpoint), "--no-cudnn"]
+        if amp_dtype == torch.bfloat16:
+            dec_cli.append("--bf16")
+        if args.use_mtp_spec:
+            dec_cli.append("--use-mtp-spec")
+        decode_args = eval_mod.build_arg_parser().parse_args(dec_cli)
 
     xml_cache: Dict[str, Tuple[bytes, Any]] = {}
     promoted: List[Dict[str, Any]] = []
@@ -1719,7 +1766,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             if pred_file.is_file():
                 decoded = pred_file.read_text(encoding="utf-8").strip()
             elif model is not None:
-                decoded = _decode_image_gpu(job["image"], model, cfg, device, eval_mod, decode_args)
+                decoded = _decode_image_gpu(job["image"], model, cfg, device, eval_mod, decode_args, amp_dtype=amp_dtype)
                 pred_file.write_text(decoded, encoding="utf-8")
             else:
                 rej_reasons["missing_cached_pred"] += 1
@@ -1811,6 +1858,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                             page_stem=wp["job"]["stem"],
                             min_delta_ll=float(args.tf_refine_min_margin),
                             max_candidates=int(args.tf_refine_max_cands),
+                            amp_dtype=amp_dtype,
                         )
                         if tf_aln is not None:
                             ent = {"job": wp["job"], "aln": tf_aln, "win_cand": cand}
