@@ -2725,7 +2725,7 @@ def _export_dynamic_target(
                 is_symmetric=is_symmetric,
                 compress_conv_int8=False,
             )
-            quant_format = f"int4_matmul_nbits_b{block_size}"
+            quant_format = f"int4_sym_b{block_size}" if is_symmetric else f"int4_matmul_nbits_b{block_size}"
             enc_fp32_path.unlink(missing_ok=True)
             dec_fp32_path.unlink(missing_ok=True)
         elif quant_mode == "fp16":
@@ -2775,6 +2775,7 @@ def _export_dynamic_target(
         "kv_max_len": None,
         "kv_mode": "dynamic_slice",
         "quant_format": quant_format,
+        "is_symmetric": bool(is_symmetric) if quant_mode == "int4" else False,
         "chunked_sdpa_q": attn_chunk_q if use_chunked_sdpa else None,
         "has_text_mode_gate": has_text_mode_gate,
         "has_sys_count_head": has_sys_count_head,
