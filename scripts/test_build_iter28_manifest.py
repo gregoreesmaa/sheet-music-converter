@@ -59,6 +59,17 @@ def test_build_iter28_dedup_quarantine_eval_and_gates(tmp_path: Path):
             "source_id": f"base_shw_{i}",
             "layer_mask": 15,
         })
+    im_base_pseudo = _make_dummy_img(tmp_path / "base_pseudo.png")
+    base_rows.append({
+        "image": str(im_base_pseudo),
+        "bekerns": [str(bk_ok)],
+        "domain": "real_hw_pseudo",
+        "era": "19c",
+        "capture": "photo",
+        "license": "PDM-1.0",
+        "source_id": "base_pseudo_0",
+        "layer_mask": 14,
+    })
     base_p = tmp_path / "base.jsonl"
     base_p.write_text("\n".join(json.dumps(r) for r in base_rows) + "\n", encoding="utf-8")
 
@@ -69,6 +80,7 @@ def test_build_iter28_dedup_quarantine_eval_and_gates(tmp_path: Path):
     im_dcml = _make_dummy_img(tmp_path / "wave_dcml.png")
     im_ev = _make_dummy_img(tmp_path / "hw-mozart-k458-p1.png")
     im_sl = _make_dummy_img(tmp_path / "wave_slash.png")
+    im_w_pseudo = _make_dummy_img(tmp_path / "wave_pseudo.png")
     wave_rows = [
         {"image": str(im_good), "bekerns": [str(bk_ok)], "domain": "real_hw_gold", "era": "19c", "capture": "clean", "license": "CC-BY-4.0", "source_id": "w_good"},
         {"image": str(tmp_path / "base_rhw_0.png"), "bekerns": [str(bk_ok)], "domain": "real_hw_gold", "era": "19c", "capture": "clean", "license": "PDM-1.0", "source_id": "w_dup"},
@@ -79,6 +91,12 @@ def test_build_iter28_dedup_quarantine_eval_and_gates(tmp_path: Path):
     ]
     wave_p = tmp_path / "wave.jsonl"
     wave_p.write_text("\n".join(json.dumps(r) for r in wave_rows) + "\n", encoding="utf-8")
+
+    pseudo_wave_p = tmp_path / "wave15b.jsonl"
+    pseudo_wave_p.write_text(
+        json.dumps({"image": str(im_w_pseudo), "bekerns": [str(bk_ok)], "domain": "real_hw_pseudo", "era": "20c_21c", "capture": "photo", "license": "PDM-1.0", "source_id": "w_pseudo"}) + "\n",
+        encoding="utf-8",
+    )
 
     # Optional synth wave with 10 extra 20c_21c rows -> must be capped to <= 64.5% of hw_sim!
     synth_rows = []
@@ -92,6 +110,7 @@ def test_build_iter28_dedup_quarantine_eval_and_gates(tmp_path: Path):
         base_manifest=base_p,
         wave_specs=[
             ("test_wave", wave_p, "real_hw_gold", None, False),
+            ("wave15b", pseudo_wave_p, "real_hw_pseudo", 14, False),
             ("missing_opt", tmp_path / "does_not_exist.jsonl", "pre_engraved", None, False),
             ("test_synth", synth_p, "hw_sim", None, True),
         ],
@@ -99,6 +118,8 @@ def test_build_iter28_dedup_quarantine_eval_and_gates(tmp_path: Path):
         validate_gt=True,
     )
     st = summary["stats"]
+    assert st["real_hw_pseudo_dropped"] == 2
+    assert all(r["domain"] != "real_hw_pseudo" for r in rows)
     assert st["dedup_image"] == 1
     assert st["quarantine_blocked"] == 2
     assert st["eval_blocklist_blocked"] == 1

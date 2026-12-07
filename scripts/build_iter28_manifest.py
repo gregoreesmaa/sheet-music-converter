@@ -171,6 +171,7 @@ def build_iter28_manifest(
     base_manifest: Optional[Path] = DEFAULT_BASE,
     wave_specs: Sequence[Tuple[str, Path, Optional[str], Optional[int], bool]] = DEFAULT_WAVES,
     include_if_exists: bool = True,
+    drop_real_hw_pseudo: bool = True,
     max_synth_20c_cap_pct: float = 64.5,
     seed: int = 20261207,
     validate_gt: bool = True,
@@ -203,6 +204,7 @@ def build_iter28_manifest(
         "vault60_blocked": 0,
         "nh_slash_pitched_blocked": 0,
         "empty_bekern_blocked": 0,
+        "real_hw_pseudo_dropped": 0,
         "synth_20c_cap_trimmed": 0,
         "real_hw_19c_pseudo_trimmed": 0,
         "gt_validation_dropped": 0,
@@ -222,6 +224,9 @@ def build_iter28_manifest(
             rec = dict(r)
             if forced_domain is not None:
                 rec["domain"] = forced_domain
+            if drop_real_hw_pseudo and str(rec.get("domain") or "") == "real_hw_pseudo":
+                stats["real_hw_pseudo_dropped"] += 1
+                continue
             if forced_lm is not None:
                 rec["layer_mask"] = int(forced_lm)
             rec["era"] = _norm_era(rec.get("era") or rec.get("era_bucket"))
@@ -419,6 +424,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     ap.add_argument("--base", type=Path, default=DEFAULT_BASE)
     ap.add_argument("--out", type=Path, default=DEFAULT_OUT)
     ap.add_argument("--extra-wave", action="append", default=[], help="Repeatable TAG=PATH extra manifest")
+    ap.add_argument(
+        "--drop-real-hw-pseudo",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Drop all real_hw_pseudo rows from SFT (default: True — 100%% exact GT in SFT; unlabeled HW goes to RLVR)",
+    )
     ap.add_argument("--max-synth-20c-pct", type=float, default=64.5)
     ap.add_argument("--photo-degrade-clean-gold-dir", type=Path, default=None)
     ap.add_argument("--run-audit-hw-variance", action="store_true", help="Run audit_hw_variance.py on written manifest")
@@ -438,6 +449,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         base_manifest=args.base,
         wave_specs=waves,
         include_if_exists=True,
+        drop_real_hw_pseudo=bool(args.drop_real_hw_pseudo),
         max_synth_20c_cap_pct=args.max_synth_20c_pct,
         seed=args.seed,
         validate_gt=not args.skip_gt_validate,
