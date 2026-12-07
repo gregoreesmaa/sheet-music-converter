@@ -56,6 +56,7 @@ ASER_BIN = REPO_ROOT / "converter" / "assembly-serialize" / "target" / "release"
 
 WIEN_WR_IMG_DIR = Path(r"D:\tmp\imslp_sbb_wien_gold1\images\Wienbibliothek_MHc-5391_vlid435712")
 WIEN_WR_MXL_ROOT = Path(r"D:\tmp\openscore-lieder\scores\Schubert,_Franz\Winterreise,_D.911")
+WIEN_W2_JOBS_JSONL = Path(r"D:\tmp\wien_gold_w2\jobs.jsonl")
 ONB_BERG_IMG_DIR = Path(r"D:\tmp\onb_gold1\canvases\10031AC9")
 ONB_BERG_XML = Path(r"D:\tmp\onb_gold1\xml_cache\berg_op3_4st.musicxml")
 ONB_GOLD1_DIR = Path(r"D:\tmp\onb_gold1")
@@ -1299,6 +1300,38 @@ def _load_pool_jobs(pool: str, max_pages: int, *, lazy_xml: bool = False) -> Lis
             if len(jobs) >= max_pages:
                 break
 
+    elif pool == "wien_w2":
+        if WIEN_W2_JOBS_JSONL.is_file():
+            for ln in WIEN_W2_JOBS_JSONL.read_text(encoding="utf-8", errors="ignore").splitlines():
+                if not ln.strip() or len(jobs) >= max_pages:
+                    break
+                r = json.loads(ln)
+                im_p = Path(str(r.get("image") or ""))
+                if not im_p.is_file():
+                    continue
+                probe = {"image": r.get("stem", ""), "group": r.get("work_group", ""), "title": r.get("stem", "")}
+                if _is_blocked_text(r.get("stem"), r.get("work_group"), r.get("license")) or awv.check_eval_blocklist(probe) or awv.check_vault60_blocklist(probe, vault_bl):
+                    continue
+                cands = []
+                for c in r.get("candidates") or []:
+                    xp = Path(str(c.get("digital_path") or c.get("xml_path") or ""))
+                    if not xp.is_file():
+                        xp = Path(str(c.get("orig_digital_path") or ""))
+                    mc = _make_cand(str(c.get("cand_id") or xp.stem), str(c.get("title") or xp.stem), xp, c.get("part_id"))
+                    if mc is not None:
+                        cands.append(mc)
+                if not cands:
+                    continue
+                jobs.append({
+                    "stem": str(r.get("stem") or im_p.stem),
+                    "image": im_p,
+                    "candidates": cands,
+                    "source_archive": str(r.get("source_archive") or "wienbibliothek_pdm"),
+                    "era": _infer_era_from_composer_or_tag(r.get("era"), str(r.get("work_group") or "")),
+                    "license": "PDM-1.0",
+                    "work_group": str(r.get("work_group") or "wien_w2"),
+                })
+
     elif pool == "nifc_cached":
         mf = NIFC_POLISH_HW_DIR / "manifest.jsonl"
         done_ids = _load_nifc_done_work_ids()
@@ -1375,7 +1408,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     ap.add_argument("--preds-dir", type=Path, default=None, help="Optional dir of cached <stem>.bekern.txt predictions (CPU-only!)")
     ap.add_argument(
         "--pool",
-        choices=["wien", "onb_berg", "sbb_cached", "onb_gold1", "pdm_cached", "nifc_cached", "nifc_partbooks", "all"],
+        choices=["wien", "wien_w2", "onb_berg", "sbb_cached", "onb_gold1", "pdm_cached", "nifc_cached", "nifc_partbooks", "all"],
         default="all",
     )
     ap.add_argument("--out-jsonl", type=Path, default=Path(r"D:\tmp\symbolic_hw_gold\gold_pages.jsonl"))
@@ -1392,7 +1425,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     ap.add_argument("--dry-run", action="store_true", help="Inventory target pools on disk without GPU decode")
     args = ap.parse_args(argv)
 
-    all_runnable_pools = ["wien", "onb_berg", "sbb_cached", "onb_gold1", "pdm_cached", "nifc_cached"]
+    all_runnable_pools = ["wien", "wien_w2", "onb_berg", "sbb_cached", "onb_gold1", "pdm_cached", "nifc_cached"]
     if args.list_jobs:
         target_pools = all_runnable_pools if args.pool == "all" else [args.pool]
         summary: Dict[str, Any] = {}
