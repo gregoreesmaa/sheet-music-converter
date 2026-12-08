@@ -831,7 +831,15 @@ def score_candidate_token_seqs_tf(
     with torch.inference_mode():
         with torch.amp.autocast("cuda", dtype=(eff_dtype or torch.float16), enabled=use_amp):
             enc_out = model.encode_image(img_t)
-            mem = enc_out[0] if isinstance(enc_out, tuple) else enc_out
+            coord_feat = None
+            if isinstance(enc_out, tuple):
+                mem = enc_out[0]
+                for item in enc_out[1:]:
+                    if isinstance(item, dict) and item.get("coord_feat") is not None:
+                        coord_feat = item["coord_feat"]
+                        break
+            else:
+                mem = enc_out
 
             for start in range(0, len(token_seqs), max(1, int(batch_chunk))):
                 chunk = token_seqs[start : start + max(1, int(batch_chunk))]
@@ -851,7 +859,18 @@ def score_candidate_token_seqs_tf(
                 else:
                     mem_b = mem
 
-                dec_out = model.decode_tokens(tgt[:, :-1], mem_b, apply_tok_dropout=False)
+                coord_b = (
+                    coord_feat.expand(B, *([-1] * (coord_feat.ndim - 1)))
+                    if isinstance(coord_feat, torch.Tensor)
+                    else coord_feat
+                )
+
+                if coord_b is not None:
+                    dec_out = model.decode_tokens(
+                        tgt[:, :-1], mem_b, apply_tok_dropout=False, coord_feat=coord_b
+                    )
+                else:
+                    dec_out = model.decode_tokens(tgt[:, :-1], mem_b, apply_tok_dropout=False)
                 logits = dec_out[0] if isinstance(dec_out, tuple) else dec_out
                 # Mean per-token log-likelihood (nats/tok) = -CE over non-PAD targets
                 targets = tgt[:, 1:]
