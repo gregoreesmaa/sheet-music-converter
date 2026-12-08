@@ -150,6 +150,7 @@ class BarAnchorMonitor:
                 strict=strict,
                 max_tuplet_depth=max_tuplet_depth,
                 vocab_size=self.vocab_size,
+                allow_percussion_tab=True,
             )
             self.id_to_tok = bekern_full.FULL_ID_TO_TOKEN
             self.tok_to_id = bekern_full.FULL_TOKEN_TO_ID

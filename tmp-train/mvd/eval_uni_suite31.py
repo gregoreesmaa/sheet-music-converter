@@ -134,6 +134,7 @@ def _make_grammar_state(
     strict: bool = False,
     vocab_map: Optional[Dict[str, int]] = None,
     enforce_declared_staff_cap: bool = False,
+    allow_percussion_tab: bool = True,
 ) -> Any:
     """Instantiate ``BekernFullGrammarState`` for bekern-full (746/747) models, else ``PrefixState``."""
     if _is_bekern_full_vocab(vocab_size):
@@ -141,6 +142,7 @@ def _make_grammar_state(
             strict=strict,
             vocab_size=int(vocab_size),
             enforce_declared_staff_cap=bool(enforce_declared_staff_cap),
+            allow_percussion_tab=bool(allow_percussion_tab),
         )
     return grammar.PrefixState(
         strict=strict,
