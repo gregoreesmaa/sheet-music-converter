@@ -286,6 +286,82 @@ class _OffsetRangeCache:
         self._base[(a + self._offset, b + self._offset)] = value
 
 
+def is_truncated_prediction(decoded_bekern: str, *, max_pred_tokens: int = 4000) -> bool:
+    """Return True when a decoded prediction hit the decoder max-length ceiling without terminating.
+
+    Cached greedy predictions normally strip `<eos>` on normal termination, so sequences below
+    `max_pred_tokens` (default 4000 vs max_len=4096) are treated as complete. Sequences reaching
+    `>= max_pred_tokens` without an explicit `<eos>` token are rejected as truncated (preventing
+    partial 1–3 bar false-positive anchor matches on dense orchestral pages).
+    """
+    if max_pred_tokens <= 0:
+        return False
+    toks = decoded_bekern.split()
+    if len(toks) < max_pred_tokens:
+        return False
+    return "<eos>" not in toks
+
+
+def estimate_pred_staves(sys_strs: Sequence[str]) -> Optional[int]:
+    """Estimate predicted staves-per-system from decoded `<staff-def>` counts (median across systems)."""
+    counts = [s.count("<staff-def>") for s in sys_strs if s.count("<staff-def>") > 0]
+    if not counts:
+        return None
+    counts.sort()
+    mid = len(counts) // 2
+    if len(counts) % 2 == 1:
+        return int(counts[mid])
+    return int(round(0.5 * (counts[mid - 1] + counts[mid])))
+
+
+def count_musicxml_staves(xml_bytes: Optional[bytes]) -> Optional[int]:
+    """Count total staves across all `<part>` elements in a MusicXML payload.
+
+    Each `<part>` contributes `max(<staves>)` (default 1 when `<staves>` is absent).
+    Returns None if `xml_bytes` is empty, unparseable, or contains no `<part>` elements.
+    """
+    if not xml_bytes:
+        return None
+    try:
+        root = ET.fromstring(xml_bytes)
+    except ET.ParseError:
+        return None
+    total_staves = 0
+    n_parts = 0
+    for elem in root:
+        tag = elem.tag.split("}", 1)[-1]
+        if tag != "part":
+            continue
+        n_parts += 1
+        part_staves = 1
+        for child in elem.iter():
+            ctag = child.tag.split("}", 1)[-1]
+            if ctag == "staves" and child.text:
+                try:
+                    val = int(child.text.strip())
+                    if val > part_staves:
+                        part_staves = val
+                except ValueError:
+                    pass
+        total_staves += part_staves
+    return total_staves if n_parts > 0 else None
+
+
+def get_candidate_n_staves(cand: Dict[str, Any]) -> Optional[int]:
+    """Return cached or freshly parsed total staff count for a candidate dict."""
+    if cand.get("n_staves") is not None:
+        try:
+            v = int(cand["n_staves"])
+            return v if v > 0 else None
+        except (TypeError, ValueError):
+            pass
+    if "_n_staves" in cand:
+        return cand["_n_staves"]
+    n_st = count_musicxml_staves(cand.get("xml_bytes"))
+    cand["_n_staves"] = n_st
+    return n_st
+
+
 def align_decoded_page_to_candidates(
     decoded_bekern: str,
     candidates: Sequence[Dict[str, Any]],
@@ -296,6 +372,8 @@ def align_decoded_page_to_candidates(
     min_cand_margin: float = 0.06,
     min_systems: int = 1,
     enforce_bar_skew: bool = True,
+    max_pred_tokens: int = 4000,
+    max_staff_diff: Optional[int] = 1,
 ) -> Dict[str, Any]:
     """Align a decoded bekern page against 1+ digital MusicXML candidates/parts via monotonic DP.
 
@@ -304,8 +382,15 @@ def align_decoded_page_to_candidates(
       - xml_bytes: bytes (or pre-extracted 'measures': List[MeasureSignature])
       - optional part_id: str
     Enforces strict score floor (>=0.60), within-candidate DP margin, runner-up decoy margin,
-    and non-final system bar-count skew guard (max/min < 2.0).
+    non-final system bar-count skew guard (max/min < 2.0), truncated-prediction rejection
+    (>= 4000 tokens without <eos>), and arrangement staff-count compatibility (|gt - pred| <= 1).
     """
+    if is_truncated_prediction(decoded_bekern, max_pred_tokens=max_pred_tokens):
+        return {
+            "accepted": False,
+            "reason": f"truncated_prediction({len(decoded_bekern.split())}>={max_pred_tokens})",
+        }
+
     sys_strs = split_decoded_systems(decoded_bekern)
     if len(sys_strs) < min_systems:
         return {"accepted": False, "reason": f"too_few_decoded_systems({len(sys_strs)}<{min_systems})"}
@@ -314,8 +399,19 @@ def align_decoded_page_to_candidates(
     if not sys_sigs or all(len(s.melody_pitches) < 3 for s in sys_sigs):
         return {"accepted": False, "reason": "empty_decoded_pitch_stream"}
 
+    pred_staves = estimate_pred_staves(sys_strs)
+    n_staff_mismatch = 0
+    first_staff_mm: Optional[Tuple[int, int]] = None
+
     scored: List[Tuple[float, Dict[str, Any], ag.AlignmentResult, Sequence[Any]]] = []
     for cand in candidates:
+        if max_staff_diff is not None and pred_staves is not None:
+            gt_staves = get_candidate_n_staves(cand)
+            if gt_staves is not None and abs(gt_staves - pred_staves) > max_staff_diff:
+                n_staff_mismatch += 1
+                if first_staff_mm is None:
+                    first_staff_mm = (gt_staves, pred_staves)
+                continue
         measures = cand.get("measures")
         if measures is None:
             measures, _meta = ag.extract_mxl_measures(cand["xml_bytes"])
@@ -330,6 +426,11 @@ def align_decoded_page_to_candidates(
         scored.append((float(aln.mean_sys_score), cand, aln, measures))
 
     if not scored:
+        if n_staff_mismatch > 0 and first_staff_mm is not None:
+            return {
+                "accepted": False,
+                "reason": f"staff_count_mismatch(gt={first_staff_mm[0]},pred={first_staff_mm[1]})",
+            }
         return {"accepted": False, "reason": "no_valid_dp_alignment"}
 
     scored.sort(key=lambda x: x[0], reverse=True)
@@ -417,6 +518,8 @@ def resolve_work_global_monotonic(
     anchor_min_sys_score: float = 0.65,
     anchor_min_dp_margin: float = 0.05,
     max_gap_bars: int = 40,
+    max_pred_tokens: int = 4000,
+    max_staff_diff: Optional[int] = 1,
     out_unaligned_reasons: Optional[Dict[str, str]] = None,
 ) -> Tuple[List[Dict[str, Any]], Counter[str]]:
     """Whole-work 2-pass global monotonic DP + strict cross-page non-overlap enforcement.
@@ -446,6 +549,8 @@ def resolve_work_global_monotonic(
             min_pitch_score=min_pitch_score,
             min_dp_margin=min_dp_margin,
             min_cand_margin=min_cand_margin,
+            max_pred_tokens=max_pred_tokens,
+            max_staff_diff=max_staff_diff,
         )
         if aln.get("accepted"):
             pass1_alns[i] = aln
@@ -499,9 +604,20 @@ def resolve_work_global_monotonic(
                 all_measures = cand["measures"]
                 if gap_start < 1 or gap_end > len(all_measures):
                     continue
+                if is_truncated_prediction(ordered[j]["decoded"], max_pred_tokens=max_pred_tokens):
+                    continue
                 sys_strs = split_decoded_systems(ordered[j]["decoded"])
                 if not sys_strs:
                     continue
+                if max_staff_diff is not None:
+                    pred_staves = estimate_pred_staves(sys_strs)
+                    gt_staves = get_candidate_n_staves(cand)
+                    if (
+                        pred_staves is not None
+                        and gt_staves is not None
+                        and abs(gt_staves - pred_staves) > max_staff_diff
+                    ):
+                        continue
                 sys_sigs = [ag.parse_bekern_system_signature(s, sys_idx=si) for si, s in enumerate(sys_strs)]
                 if not sys_sigs or all(len(s.melody_pitches) < 3 for s in sys_sigs):
                     continue

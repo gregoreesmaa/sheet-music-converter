@@ -968,3 +968,87 @@ def test_r2_blank_lines_fail_closed_era_part_id_and_vault60(tmp_path: Path, monk
         vault_bl=fake_vbl, license_str="PDM-1.0", image="clean.jpg", work_group="clean_wg", sha256=fake_sha
     )
     assert not ok_sha and why_sha == "vault60_blocklist"
+
+
+def test_truncated_prediction_guard_blocks_pass1_anchor_and_pass2():
+    """Predictions reaching >= 4000 tokens without <eos> must be rejected before anchor/Pass-2 promotion."""
+    bars = _gen_distinct_part_bars(16, seed=77, base_oct=4)
+    xb = _make_multipart_score_xml([("P1", "Piano", bars)])
+    cand = {"cand_id": "c_trunc", "xml_bytes": xb, "title": "OrchestralWork"}
+
+    # Build a valid decoded system (< 4000 tokens, no <eos> as greedy cache strips <eos>) -> PASS
+    sys_ok = _render_noisy_bekern_systems(bars, [(1, 4)], noise_rate=0.0)
+    assert not ahs.is_truncated_prediction(sys_ok)
+    res_ok = ahs.align_decoded_page_to_candidates(sys_ok, [cand])
+    assert res_ok["accepted"] is True
+
+    # Pad the same system to >= 4000 tokens without <eos> -> REJECT as truncated_prediction
+    trunc_pred = sys_ok + (" quarter C 4 stem-up" * 1005)
+    assert len(trunc_pred.split()) >= 4000
+    assert ahs.is_truncated_prediction(trunc_pred)
+    res_trunc = ahs.align_decoded_page_to_candidates(trunc_pred, [cand])
+    assert res_trunc["accepted"] is False
+    assert res_trunc["reason"].startswith("truncated_prediction(")
+
+    # Same >= 4000-token sequence WITH explicit <eos> -> NOT truncated
+    assert not ahs.is_truncated_prediction(trunc_pred + " <eos>")
+
+    # Verify resolve_work_global_monotonic rejects truncated pages in Pass 1 & never promotes as pass1_anchor
+    work_pages = [
+        {"job": {"stem": "w_c001"}, "decoded": trunc_pred, "resolved_cands": [cand]},
+    ]
+    acc, rej = ahs.resolve_work_global_monotonic(work_pages)
+    assert acc == []
+    assert rej.get("truncated_prediction", 0) == 1
+
+
+def test_staff_count_mismatch_guard_rejects_wrong_arrangement():
+    """Arrangement staff-count mismatch (|gt_staves - pred_staves| > 1) must reject wrong-arrangement matches."""
+    bars = _gen_distinct_part_bars(12, seed=88, base_oct=4)
+    # 1-staff solo part XML vs 6-staff orchestral pred -> |1 - 6| = 5 > 1 -> REJECT
+    xb_1st = _make_multipart_score_xml([("P1", "Voice", bars)])
+    cand_1st = {"cand_id": "c_1st", "xml_bytes": xb_1st, "title": "VocalSolo"}
+
+    base_sys = _render_noisy_bekern_systems(bars, [(1, 4)], noise_rate=0.0)
+    # Inject 6 <staff-def> headers to mimic a 6-staff orchestral page prediction
+    six_staff_prefix = " ".join(["<part> <staff-def> clef-G-2 key+0 time-4-4"] * 6) + " "
+    pred_6st = six_staff_prefix + base_sys
+    assert ahs.estimate_pred_staves([pred_6st]) == 6
+
+    res_mm = ahs.align_decoded_page_to_candidates(pred_6st, [cand_1st])
+    assert res_mm["accepted"] is False
+    assert res_mm["reason"] == "staff_count_mismatch(gt=1,pred=6)"
+
+    # When both a 1-staff reduction AND a 6-staff full score exist, guard skips 1-staff and picks 6-staff!
+    cand_6st = {"cand_id": "c_6st", "xml_bytes": xb_1st, "n_staves": 6, "title": "FullScore6"}
+    res_pick = ahs.align_decoded_page_to_candidates(pred_6st, [cand_1st, cand_6st])
+    assert res_pick["accepted"] is True
+    assert res_pick["winning_cand_id"] == "c_6st"
+
+    # Tolerance |gt - pred| == 1 (e.g., 2-staff candidate vs 1-staff pred) still PASSES
+    cand_2st = {"cand_id": "c_2st", "xml_bytes": xb_1st, "n_staves": 2, "title": "Piano2"}
+    pred_1st = "<part> <staff-def> clef-G-2 key+0 time-4-4 " + base_sys
+    assert ahs.estimate_pred_staves([pred_1st]) == 1
+    res_tol = ahs.align_decoded_page_to_candidates(pred_1st, [cand_2st])
+    assert res_tol["accepted"] is True
+
+
+def test_count_musicxml_staves_handles_grand_staff_and_multipart():
+    """count_musicxml_staves must sum <staves> per <part> (e.g. Voice=1 + Piano=2 -> 3 staves)."""
+    xml_voice_piano = b"""<?xml version="1.0" encoding="UTF-8"?>
+<score-partwise version="3.1">
+  <part-list>
+    <score-part id="P1"><part-name>Voice</part-name></score-part>
+    <score-part id="P2"><part-name>Piano</part-name></score-part>
+  </part-list>
+  <part id="P1">
+    <measure number="1"><attributes><divisions>1</divisions></attributes></measure>
+  </part>
+  <part id="P2">
+    <measure number="1"><attributes><divisions>1</divisions><staves>2</staves></attributes></measure>
+  </part>
+</score-partwise>"""
+    assert ahs.count_musicxml_staves(xml_voice_piano) == 3
+    assert ahs.count_musicxml_staves(b"not-xml") is None
+    assert ahs.count_musicxml_staves(None) is None
+
