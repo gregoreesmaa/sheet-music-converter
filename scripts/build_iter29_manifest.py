@@ -573,6 +573,18 @@ def build_iter29_manifest(
             reverse=True,
         )
         sel_pseudo = pseudo_pool[:max_pseudo]
+        # Preserve 100% of real_hw_gold & 100% of 20c_21c real_hw_pseudo; trim excess 19c real_hw_pseudo
+        # if needed so raw real_hw_era_gates_pass (20c_21c >= 35.5%) passes strictly!
+        gold_rhw = [r for r in kept if r.get("domain") == "real_hw_gold"]
+        rhw_20c = sum(1 for r in gold_rhw + sel_pseudo if b28._norm_era(r.get("era")) == "20c_21c")
+        tot_rhw = len(gold_rhw) + len(sel_pseudo)
+        if tot_rhw > 0 and (rhw_20c / tot_rhw) < 0.355:
+            max_tot_rhw = int(rhw_20c / 0.355)
+            need_trim = tot_rhw - max_tot_rhw
+            p19 = [r for r in sel_pseudo if b28._norm_era(r.get("era")) == "19c"]
+            p_other = [r for r in sel_pseudo if b28._norm_era(r.get("era")) != "19c"]
+            if need_trim > 0 and p19:
+                sel_pseudo = p_other + p19[: max(0, len(p19) - need_trim)]
         stats["real_hw_pseudo_kept"] = len(sel_pseudo)
         stats["real_hw_pseudo_capped_out"] = max(0, len(pseudo_pool) - len(sel_pseudo))
         kept.extend(sel_pseudo)
