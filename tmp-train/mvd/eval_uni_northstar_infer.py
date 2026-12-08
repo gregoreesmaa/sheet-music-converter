@@ -364,8 +364,11 @@ def build_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     ap.add_argument(
         "--max-mem-tokens",
         type=int,
-        default=None,
-        help="Temporarily override model.cfg.max_mem_tokens and router.max_mem_tokens at eval time (default: None = keep checkpoint value).",
+        default=E.DEFAULT_EVAL_MAX_MEM_TOKENS,
+        help=(
+            "Temporarily override model.cfg.max_mem_tokens and router.max_mem_tokens at eval time "
+            f"(default: {E.DEFAULT_EVAL_MAX_MEM_TOKENS} for dense high-ink HWM headroom; pass 0 to keep checkpoint value)."
+        ),
     )
     ap.add_argument(
         "--mode-gate-thresh",

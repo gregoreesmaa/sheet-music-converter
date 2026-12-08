@@ -1532,6 +1532,11 @@ def _is_no_decay_param(name: str, p: nn.Parameter) -> bool:
     )
 
 
+def _is_pos2d_proj_param(name: str) -> bool:
+    """Return True for ``encoder.pos2d_proj.*`` (or wrapped ``*.pos2d_proj.*``) parameters."""
+    return ".pos2d_proj." in f".{name}."
+
+
 def _muon_adjust_lr(lr: float, adjust_lr_fn: Optional[str], param_shape: torch.Size) -> float:
     """Exact learning rate adjustment matching ``torch.optim.Muon``."""
     a_dim, b_dim = int(param_shape[0]), int(param_shape[1])
@@ -1806,11 +1811,11 @@ class HybridOptimizerV2:
             opt.step()
 
     def set_lr(self, lr_scale: float) -> None:
-        """Set each optimizer's LR to ``base_lr * lr_scale``."""
+        """Set each optimizer's LR to ``base_lr * lr_scale * pg.get('lr_scale', 1.0)``."""
         s = float(lr_scale)
         for opt, base_lr in self._opts:
             for pg in opt.param_groups:
-                pg["lr"] = base_lr * s
+                pg["lr"] = base_lr * s * float(pg.get("lr_scale", 1.0))
 
     def _opt_norm_key(self, idx: int, opt: torch.optim.Optimizer) -> str:
         if isinstance(opt, BatchedMuon) or type(opt).__name__ == "Muon":
@@ -1896,6 +1901,7 @@ def build_optimizer_v2(
     allow_cpu_muon: bool = False,
     no_decay_1d: bool = False,
     compile_muon_ns: bool = False,
+    pos2d_lr_scale: float = 1.0,
 ) -> HybridOptimizerV2:
     """Build native ``torch.optim.Muon`` (2D Transformer matrices) + ``AdamW`` (rest).
 
@@ -1905,7 +1911,15 @@ def build_optimizer_v2(
     ``allow_cpu_muon=True``) or when ``optimizer_name="adamw"``.
     When ``no_decay_1d=True``, routes all ``ndim < 2`` params (norms, biases, scalar
     gates) and embedding params into a ``weight_decay=0.0`` AdamW param group.
+    When ``pos2d_lr_scale != 1.0``, routes ``encoder.pos2d_proj.*`` parameters into
+    dedicated AdamW param group(s) with ``lr = lr * pos2d_lr_scale`` (preserved across
+    all ``HybridOptimizerV2.set_lr`` schedule steps).
     """
+    pos2d_scale = float(pos2d_lr_scale)
+    if pos2d_scale < 0.0:
+        raise ValueError(f"pos2d_lr_scale must be >= 0.0, got {pos2d_scale}")
+    scale_pos2d = pos2d_scale != 1.0
+
     muon_named, adamw_named = partition_muon_adamw_params(model)
     muon_params = [p for _, p in muon_named]
     muon_names = [n for n, _ in muon_named]
@@ -1913,28 +1927,65 @@ def build_optimizer_v2(
 
     def _build_adamw_groups(
         named_params: Sequence[Tuple[str, nn.Parameter]],
+        cur_lr: float,
     ) -> Tuple[Any, List[str]]:
         stage1_frozen = bool(getattr(model, "_stage1_frozen_slices", None))
-        if (not no_decay_1d) and (not stage1_frozen):
+        if (not no_decay_1d) and (not stage1_frozen) and (not scale_pos2d):
             return [p for _, p in named_params], []
         decay_p: List[nn.Parameter] = []
         nodecay_p: List[nn.Parameter] = []
+        pos2d_decay_p: List[nn.Parameter] = []
+        pos2d_nodecay_p: List[nn.Parameter] = []
         nodecay_names: List[str] = []
         for n, p in named_params:
             is_stage1_exempt = stage1_frozen and (
                 n in ("tok_emb.weight", "lm_head.weight", "lm_head.bias")
                 or n.endswith("register_tokens")
             )
-            if (no_decay_1d and _is_no_decay_param(n, p)) or is_stage1_exempt:
-                nodecay_p.append(p)
+            is_nd = (no_decay_1d and _is_no_decay_param(n, p)) or is_stage1_exempt
+            is_p2d = scale_pos2d and _is_pos2d_proj_param(n)
+            if is_nd:
                 nodecay_names.append(n)
+                if is_p2d:
+                    pos2d_nodecay_p.append(p)
+                else:
+                    nodecay_p.append(p)
             else:
-                decay_p.append(p)
+                if is_p2d:
+                    pos2d_decay_p.append(p)
+                else:
+                    decay_p.append(p)
         groups: List[Dict[str, Any]] = []
         if decay_p:
-            groups.append({"params": decay_p, "weight_decay": float(weight_decay)})
+            g: Dict[str, Any] = {"params": decay_p, "weight_decay": float(weight_decay)}
+            if scale_pos2d:
+                g["lr"] = float(cur_lr)
+                g["lr_scale"] = 1.0
+            groups.append(g)
         if nodecay_p:
-            groups.append({"params": nodecay_p, "weight_decay": 0.0})
+            g = {"params": nodecay_p, "weight_decay": 0.0}
+            if scale_pos2d:
+                g["lr"] = float(cur_lr)
+                g["lr_scale"] = 1.0
+            groups.append(g)
+        if pos2d_decay_p:
+            groups.append(
+                {
+                    "params": pos2d_decay_p,
+                    "lr": float(cur_lr) * pos2d_scale,
+                    "weight_decay": float(weight_decay),
+                    "lr_scale": pos2d_scale,
+                }
+            )
+        if pos2d_nodecay_p:
+            groups.append(
+                {
+                    "params": pos2d_nodecay_p,
+                    "lr": float(cur_lr) * pos2d_scale,
+                    "weight_decay": 0.0,
+                    "lr_scale": pos2d_scale,
+                }
+            )
         return groups, nodecay_names
 
     def _make_adamw(param_or_groups: Any, cur_lr: float) -> torch.optim.Optimizer:
@@ -1966,7 +2017,7 @@ def build_optimizer_v2(
             opts: List[Tuple[torch.optim.Optimizer, float]] = [(opt_muon, eff_muon_lr)]
             nodecay_names: List[str] = []
             if adamw_named:
-                adamw_groups, nodecay_names = _build_adamw_groups(adamw_named)
+                adamw_groups, nodecay_names = _build_adamw_groups(adamw_named, float(lr))
                 opts.append((_make_adamw(adamw_groups, float(lr)), float(lr)))
             return HybridOptimizerV2(
                 opts,
@@ -1979,7 +2030,7 @@ def build_optimizer_v2(
             pass
 
     all_named = list(muon_named) + list(adamw_named)
-    all_groups, all_nodecay = _build_adamw_groups(all_named)
+    all_groups, all_nodecay = _build_adamw_groups(all_named, float(lr))
     return HybridOptimizerV2(
         [(_make_adamw(all_groups, float(lr)), float(lr))],
         mode="adamw",
@@ -3106,6 +3157,24 @@ def compute_cross_style_logit_kl(
     return sym_kl.mean()
 
 
+def compute_logit_z_loss(
+    logits: torch.Tensor,
+    labels: torch.Tensor,
+    ignore_index: int = -100,
+) -> torch.Tensor:
+    """Compute PaLM/ST-MoE logit z-loss ``mean(logsumexp(logits, dim=-1) ** 2)`` over valid positions.
+
+    Computed in FP32 for BF16 autocast stability with zero GPU->CPU syncs.
+    Masks out positions where ``labels == ignore_index`` or ``labels == -100``.
+    """
+    lse = torch.logsumexp(logits.float(), dim=-1)
+    z_sq = lse * lse
+    valid = (labels != int(ignore_index)) & (labels != -100)
+    mask_f = valid.to(dtype=z_sq.dtype, device=z_sq.device)
+    denom = mask_f.sum().clamp(min=1.0)
+    return (z_sq * mask_f).sum() / denom
+
+
 def forward_and_loss_v2(
     model: UniOMRv2Net,
     images: torch.Tensor,
@@ -3139,6 +3208,7 @@ def forward_and_loss_v2(
     state_token_loss_weight: float = 1.0,
     expr_token_loss_weight: float = 1.0,
     struct_token_loss_weight: float = 1.0,
+    logit_z_loss_weight: float = 0.0,
     text_aux_loss_weight: Optional[float] = None,
     bd3_repair_weight: float = 0.0,
     bd3_n_views: int = 2,
@@ -3529,6 +3599,13 @@ def forward_and_loss_v2(
             bd3_n_views=bd3_n_views,
             **extra_loss_kwargs,
         )
+        # Logit z-loss (PaLM/ST-MoE): stabilizes lm_head norm & prevents overconfident BOS/token logit spikes.
+        lz_w = float(logit_z_loss_weight)
+        if lz_w > 0.0:
+            pad_id_z = model.cfg.resolved_pad_id()
+            z_loss = compute_logit_z_loss(out["logits"], tgt_out, ignore_index=pad_id_z)
+            losses["logit_z_loss"] = z_loss
+            losses["loss"] = losses["loss"] + lz_w * z_loss
         # EXP-V3-04: Optional SysStaffBarHead Smooth-L1 loss on <bos>/<sys> positions (0% infer cost)
         ssb_pred = out.get("sys_staff_bar_pred")
         if ssb_pred is not None and float(sys_staff_bar_loss_weight) > 0.0:
@@ -4838,7 +4915,7 @@ def _has_non_musescore_engraver_meta(rec: Dict[str, Any]) -> bool:
 
 
 def _has_printed_tails_meta(rec: Dict[str, Any]) -> bool:
-    """Return True if a manifest row's metadata indicates a printed_tails / perc / TAB row
+    """Return True if a manifest row's metadata indicates a printed_tails / perc / TAB / cutaway row
     even after Colab delta-shard path rewriting.
     """
     meta_blob = " ".join(
@@ -4849,6 +4926,7 @@ def _has_printed_tails_meta(rec: Dict[str, Any]) -> bool:
         "printed_tails" in meta_blob
         or "clef-perc" in meta_blob
         or "clef-tab" in meta_blob
+        or "cutaway" in meta_blob
     )
 
 _STITCHED_HW_MARKERS: Tuple[str, ...] = (
@@ -5007,6 +5085,7 @@ def classify_fullpage_bucket_v2(
                 dom in ("printed_tails", "printed_tails_perc_tab")
                 or "iter24_printed_tails" in p_str
                 or "printed_tails" in p_str
+                or "cutaway" in p_str
                 or _get_hdr_perc_tab()
             ):
                 return "printed_tails_perc_tab"
@@ -5131,7 +5210,7 @@ class ArchivalStratifiedFullPageSampler(StratifiedFullPageSampler):
                 eng = str(entry.get("engraver") or "")
                 if not eng and _has_non_musescore_engraver_meta(entry):
                     eng = str(entry.get("iter28_source") or entry.get("source") or "non_musescore")
-                if dom.strip().lower() in ("", "printed", "legacy_printed", "multi_renderer_printed", "rare_printed"):
+                if dom.strip().lower() in ("", "printed", "legacy_printed", "multi_renderer_printed", "rare_printed", "non_musescore_engraved"):
                     if _has_printed_tails_meta(entry):
                         dom = "printed_tails"
             else:
@@ -5576,15 +5655,15 @@ def load_fullpage_manifest_rows(
             beks.append(bp)
         domain = str(rec.get("domain", "")).strip().lower()
         if (
-            domain in ("", "printed", "legacy_printed", "multi_renderer_printed", "rare_printed", "printed_tails")
-            and _has_non_musescore_engraver_meta(rec)
-        ):
-            domain = "non_musescore_engraved"
-        elif (
-            domain in ("", "printed", "legacy_printed", "multi_renderer_printed", "rare_printed")
+            domain in ("", "printed", "legacy_printed", "multi_renderer_printed", "rare_printed", "non_musescore_engraved")
             and _has_printed_tails_meta(rec)
         ):
             domain = "printed_tails"
+        elif (
+            domain in ("", "printed", "legacy_printed", "multi_renderer_printed", "rare_printed")
+            and _has_non_musescore_engraver_meta(rec)
+        ):
+            domain = "non_musescore_engraved"
         bekern_version = str(rec.get("bekern_version", "v2a")).strip().lower()
         has_valid_beks = bool(beks) and all(b.is_file() for b in beks)
         is_neg = (not beks) and _is_neg_control_row(img_p, domain)
@@ -6499,6 +6578,7 @@ def run_train_v2(args: argparse.Namespace) -> Dict[str, Any]:
             and device.type == "cuda"
             and (not sys.platform.startswith("win"))
         ),
+        pos2d_lr_scale=float(getattr(args, "pos2d_lr_scale", 1.0)),
     )
 
     steps = min(args.steps, 2) if args.dry_run else int(args.steps)
@@ -7060,6 +7140,7 @@ def run_train_v2(args: argparse.Namespace) -> Dict[str, Any]:
         "pseudo_struct_rkl_loss",
         "sys_staff_bar_loss",
         "cross_style_kl_loss",
+        "logit_z_loss",
     )
     pending_history_meta: List[Tuple[int, str, float, float, int, int]] = []
     pending_history_vals: List[torch.Tensor] = []
@@ -7300,6 +7381,7 @@ def run_train_v2(args: argparse.Namespace) -> Dict[str, Any]:
                         state_token_loss_weight=state_token_loss_weight,
                         expr_token_loss_weight=expr_token_loss_weight,
                         struct_token_loss_weight=struct_token_loss_weight,
+                        logit_z_loss_weight=float(getattr(args, "logit_z_loss_weight", 0.0)),
                         text_aux_loss_weight=text_aux_loss_weight,
                         bd3_repair_weight=float(getattr(args, "bd3_repair_weight", 0.0)),
                         bd3_n_views=int(getattr(args, "bd3_n_views", 2)),
@@ -8016,6 +8098,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--optimizer", choices=["muon", "adamw"], default="muon")
     p.add_argument("--lr", type=float, default=3e-4)
     p.add_argument("--muon-lr", type=float, default=None, help="Optional separate LR for Muon 2D weights")
+    p.add_argument(
+        "--pos2d-lr-scale",
+        type=float,
+        default=1.0,
+        help="LR multiplier for encoder.pos2d_proj parameters (default 1.0 = unchanged; e.g. 0.25)",
+    )
     p.add_argument("--weight-decay", type=float, default=0.01)
     p.add_argument(
         "--no-decay-1d",
@@ -8137,6 +8225,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
         type=float,
         default=1.0,
         help="Per-token CE loss weight for expressive tokens (dyn-*, hairpin-*, slur-*, tie-*, art-*, fermata, stacc, accent, tenuto, ottava-*); 1.0 = unweighted",
+    )
+    p.add_argument(
+        "--logit-z-loss-weight",
+        type=float,
+        default=0.0,
+        help="PaLM/ST-MoE logit z-loss weight over valid LM target positions (default 0.0 = disabled; e.g. 1e-4)",
     )
     p.add_argument("--cass-prob", "--cass-prob-start", dest="cass_prob", type=float, default=0.0)
     p.add_argument(

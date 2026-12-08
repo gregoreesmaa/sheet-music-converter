@@ -203,7 +203,10 @@ def test_build_args_max_mem_tokens_and_override_context_manager():
 
     base = ["--ckpt", "m.pt", "--manifest", "man.json", "--pred-dir", "out"]
     args_def = nsi.build_args(base)
-    assert args_def.max_mem_tokens is None
+    assert args_def.max_mem_tokens == 8192
+
+    args_zero = nsi.build_args(base + ["--max-mem-tokens", "0"])
+    assert args_zero.max_mem_tokens == 0
 
     args_over = nsi.build_args(base + ["--max-mem-tokens", "9216", "--mbr-views", "bg_flat,hires"])
     assert args_over.max_mem_tokens == 9216
@@ -293,3 +296,111 @@ def test_resume_valid_tags_allowlist():
         assert "fail" not in valid
         assert None not in valid
         assert ("ok-py-fallback" in valid) is allow_py
+
+
+def test_max_mem_tokens_8192_rope2d_forward_and_suite31_default():
+    import torch
+    import eval_uni_suite31 as E
+    import uni_omr_v2
+
+    # Both eval CLIs default to 8192 for dense high-ink HWM headroom.
+    assert E.DEFAULT_EVAL_MAX_MEM_TOKENS == 8192
+    s31_args = E.build_arg_parser().parse_args(["--ckpt", "dummy.pt"])
+    assert s31_args.max_mem_tokens == 8192
+    s31_zero = E.build_arg_parser().parse_args(["--ckpt", "dummy.pt", "--max-mem-tokens", "0"])
+    assert s31_zero.max_mem_tokens == 0
+
+    # Verify a 6144-configured UniOMRv2Net handles 8192 override cleanly with RoPE2D (no fixed 6144 table).
+    cfg = uni_omr_v2.UniOMRv2Config(
+        d_model=64,
+        n_heads=4,
+        n_kv_heads=2,
+        n_axial_layers=1,
+        n_global_layers=1,
+        n_dec_layers=1,
+        ffn_mult=2.0,
+        axial_ffn_mult=2.0,
+        backbone_channels=(16, 32, 48, 64),
+        backbone_blocks=(1, 1, 1, 1),
+        max_mem_tokens=6144,
+        n_bg_summary=4,
+        mtp_k=2,
+    )
+    model = uni_omr_v2.UniOMRv2Net(cfg).eval()
+    img = torch.rand(1, 3, 256, 256)
+    with nsi.override_eval_max_mem_tokens(model, cfg, 8192), torch.no_grad():
+        assert model.encoder.router.max_mem_tokens == 8192
+        assert model.cfg.max_mem_tokens == 8192
+        assert cfg.max_mem_tokens == 8192
+        mem, _, rinfo = model.encode_image(img, return_aux=False)
+        assert torch.isfinite(mem[-1]).all()
+        assert int(rinfo["n_out"]) <= 8192
+    # Directly verify AspectNormalizedRoPE2D supports >6144 (8192) routed tokens with no fixed table
+    rope2d = uni_omr_v2.AspectNormalizedRoPE2D(head_dim=16)
+    kept_idx = torch.arange(8192, dtype=torch.long).unsqueeze(0)
+    cos, sin = rope2d.forward_indexed(kept_idx, grid_hw=(96, 96), n_bg_summary=4, dtype=torch.float32)
+    assert cos.shape == (1, 1, 8196, 16)
+    assert sin.shape == (1, 1, 8196, 16)
+    assert torch.isfinite(cos).all() and torch.isfinite(sin).all()
+    assert model.encoder.router.max_mem_tokens == 6144
+    assert cfg.max_mem_tokens == 6144
+
+
+def test_export_page_musicxml_rust_empty_after_lenient_nc_guard_vs_note_fallback(tmp_path, monkeypatch):
+    from unittest import mock
+    import dual_verifier as dv
+
+    empty_shell = (
+        '<?xml version="1.0" encoding="UTF-8"?>\n'
+        '<score-partwise version="3.1">\n'
+        '  <part-list><score-part id="P1"><part-name>Music</part-name></score-part></part-list>\n'
+        '  <part id="P1"></part>\n'
+        '</score-partwise>\n'
+    )
+    fake_exe = tmp_path / "assembly-serialize.exe"
+    fake_exe.write_text("", encoding="utf-8")
+
+    def _fake_run(cmd, **_kwargs):
+        out_dir = Path(cmd[cmd.index("--out") + 1])
+        out_dir.mkdir(parents=True, exist_ok=True)
+        (out_dir / "pred.musicxml").write_text(empty_shell, encoding="utf-8")
+        return mock.MagicMock(
+            returncode=0,
+            stderr="warning: pred.txt: lenient decode recovered 1 issue(s) (malformed_headers=1, unclosed_spans=0, orphan_closers=0, skipped_tokens=0)\n",
+        )
+
+    monkeypatch.setattr(dv, "find_assembly_serialize_bin", lambda: fake_exe)
+    monkeypatch.setattr(dv.subprocess, "run", _fake_run)
+
+    # 1) All-bar-rest NC page: MUST keep empty shell (0 notes/measures) and NOT fall back.
+    nc_xml = tmp_path / "nc_blank.musicxml"
+    nc_info: dict = {}
+    nc_tag = nsi.export_page_musicxml(
+        ["clef-G-2", "key+0", "time-4-4", "bar-rest", "bar", "bar-rest", "bar"],
+        nc_xml,
+        rust_avail=True,
+        export_info=nc_info,
+        allow_py_fallback=True,
+    )
+    assert nc_tag == "ok-rust"
+    assert nc_info["rust_empty_after_lenient"] is True
+    nc_text = nc_xml.read_text(encoding="utf-8")
+    assert "<measure" not in nc_text
+    assert "<note" not in nc_text
+
+    # 2) Note-bearing page: MUST fall through to Python fallback and preserve notes.
+    note_xml = tmp_path / "note_page.musicxml"
+    note_info: dict = {}
+    note_tag = nsi.export_page_musicxml(
+        ["clef-G-2", "key+0", "time-4-4", "quarter", "C", "4", "quarter", "D", "4", "bar"],
+        note_xml,
+        rust_avail=True,
+        export_info=note_info,
+        allow_py_fallback=True,
+    )
+    assert note_tag == "ok-py-fallback"
+    assert note_info["rust_empty_after_lenient"] is True
+    note_text = note_xml.read_text(encoding="utf-8")
+    assert "<measure" in note_text
+    assert "<step>C</step>" in note_text
+    assert "<step>D</step>" in note_text

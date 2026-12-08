@@ -865,6 +865,9 @@ def override_router_percentile_border_thr(
         router.percentile_border_thr = orig
 
 
+DEFAULT_EVAL_MAX_MEM_TOKENS: int = 8192
+
+
 @contextlib.contextmanager
 def override_max_mem_tokens(
     model: Any,
@@ -4901,8 +4904,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
     ap.add_argument(
         "--max-mem-tokens",
         type=int,
-        default=0,
-        help="Temporarily override model.router.max_mem_tokens at eval time when supported (default: 0 = keep checkpoint value)",
+        default=DEFAULT_EVAL_MAX_MEM_TOKENS,
+        help=(
+            "Temporarily override model.router.max_mem_tokens at eval time when supported "
+            f"(default: {DEFAULT_EVAL_MAX_MEM_TOKENS} for dense high-ink HWM headroom; pass 0 to keep checkpoint value)"
+        ),
     )
     ap.add_argument(
         "--aniso-patch-merger",

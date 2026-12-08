@@ -198,3 +198,114 @@ def test_v13_iter29_all_10_buckets_and_colab_rewritten_printed_tails(tmp_path: P
     assert counts2["legacy_printed"] == 1
     assert counts2["synth_hw_3plus"] == 1
     assert counts2["orchestral_8plus"] == 0
+
+
+def test_v13_iter29_cutaway_routes_to_printed_tails_perc_tab(tmp_path: Path):
+    """Cutaway scores (v4wave03_cutaway or 'cutaway' in source/source_id/path) must route
+    into printed_tails_perc_tab in v13_iter29 even when engraved by Verovio/LilyPond or
+    after Colab path rewriting, without leaking hw_sim cutaway rows into printed_tails_perc_tab.
+    """
+    bk_3st = "<schema:full> <staff-def> clef-G-2 <staff-def> clef-G-2 <staff-def> clef-F-4 key+0 time-4-4 bar"
+
+    # 1. Direct classify_fullpage_bucket_v2 path-based routing (even with non-MuseScore engraver)
+    assert (
+        tv2.classify_fullpage_bucket_v2(
+            "D:/tmp/v4wave03_cutaway/aloha_oe_p01.jpg",
+            "printed",
+            split_archival_hw=True,
+            support_v3_buckets=True,
+            split_synth_hw_staves=True,
+            split_iter24_buckets=True,
+            split_iter28_buckets=True,
+            split_iter29_buckets=True,
+            beks=[bk_3st],
+            engraver="lilypond",
+        )
+        == "printed_tails_perc_tab"
+    )
+    # hw_sim with 'cutaway' in path must remain synth_hw_3plus
+    assert (
+        tv2.classify_fullpage_bucket_v2(
+            "D:/tmp/hw_sim/cutaway_sim_001.jpg",
+            "hw_sim",
+            split_archival_hw=True,
+            support_v3_buckets=True,
+            split_synth_hw_staves=True,
+            split_iter24_buckets=True,
+            split_iter28_buckets=True,
+            split_iter29_buckets=True,
+            beks=[bk_3st],
+        )
+        == "synth_hw_3plus"
+    )
+
+    # 2. Dict-style rows with Colab-rewritten paths & non-MuseScore engraver metadata
+    dict_rows = [
+        {
+            "image": "/content/data/iter29_delta/pages/s00/p_001.jpg",
+            "bekerns": [bk_3st],
+            "domain": "printed",
+            "source": "v4wave03_cutaway",
+            "engraver": "lilypond",
+        },
+        {
+            "image": "/content/data/iter29_delta/pages/s00/p_002.jpg",
+            "bekerns": [bk_3st],
+            "domain": "non_musescore_engraved",
+            "source_id": "aloha_oe_cutaway_p01",
+            "engraver": "verovio",
+        },
+        {
+            "image": "/content/data/iter29_delta/pages/s00/p_003.jpg",
+            "bekerns": [bk_3st],
+            "domain": "printed",
+            "iter28_source": "lilypond_w2",
+            "engraver": "lilypond",
+        },
+    ]
+    sampler = tv2.ArchivalStratifiedFullPageSampler(dict_rows, preset="v13_iter29", epoch_size=100)
+    counts = sampler.bucket_counts()
+    assert counts["printed_tails_perc_tab"] == 2
+    assert counts["non_musescore_engraved"] == 1
+
+    # 3. Full manifest JSONL loaded via load_fullpage_manifest_rows (Colab tuple path)
+    # Use a neutral temp dir prefix so the test function's tmp_path name does not inject 'cutaway' into p_000003.jpg.
+    import tempfile
+
+    with tempfile.TemporaryDirectory(prefix="iter29_shards_") as td:
+        td_path = Path(td)
+        pages_dir = td_path / "pages" / "s00"
+        pages_dir.mkdir(parents=True, exist_ok=True)
+        bk_p = pages_dir / "score.txt"
+        bk_p.write_text(bk_3st, encoding="utf-8")
+
+        specs = [
+            ("p_000001.jpg", "printed", {"source": "v4wave03_cutaway", "engraver": "lilypond"}),
+            ("p_000002.jpg", "printed", {"source_id": "cutaway_verovio_002", "iter28_source": "verovio_w1"}),
+            ("p_000003.jpg", "printed", {"iter28_source": "lilypond_w2", "engraver": "lilypond"}),
+            ("p_000004.jpg", "hw_sim", {"source": "v4wave03_cutaway"}),
+        ]
+        manifest_rows = []
+        for fname, dom, extra in specs:
+            im_p = pages_dir / fname
+            im_p.write_bytes(b"\xff\xd8\xff\xd9")
+            row = {
+                "image": str(im_p),
+                "bekerns": [str(bk_p)],
+                "domain": dom,
+                "bekern_version": "full",
+                "layer_mask": 15,
+            }
+            row.update(extra)
+            manifest_rows.append(row)
+
+        mf_p = td_path / "manifest.jsonl"
+        mf_p.write_text("\n".join(json.dumps(r) for r in manifest_rows) + "\n", encoding="utf-8")
+
+        loaded = tv2.load_fullpage_manifest_rows(mf_p)
+        assert len(loaded) == 4
+        sampler2 = tv2.ArchivalStratifiedFullPageSampler(loaded, preset="v13_iter29", epoch_size=100)
+        counts2 = sampler2.bucket_counts()
+        assert counts2["printed_tails_perc_tab"] == 2
+        assert counts2["non_musescore_engraved"] == 1
+        assert counts2["synth_hw_3plus"] == 1

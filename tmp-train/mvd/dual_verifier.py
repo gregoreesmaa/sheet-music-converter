@@ -623,6 +623,49 @@ def parse_decode_warnings_stderr(stderr: str) -> Dict[str, int]:
     return out
 
 
+_DV_ALL_TEXT_SPAN_OPENS = _DV_TEXT_SPAN_OPENS | frozenset(("<txt>", "<lyr>"))
+_DV_ALL_TEXT_SPAN_CLOSES = frozenset((_DV_TEXT_SPAN_CLOSE, grammar.TXT_CLOSE))
+
+
+def _bekern_has_real_notes(bekern: Union[str, Sequence[str]]) -> bool:
+    """Return True iff raw ``bekern`` contains at least one real pitched or unpitched note token.
+
+    Ignores Layer-3 / legacy text span payloads, ``<schema:*>`` headers, clefs,
+    key/time signatures, barlines, ``rest``, and ``bar-rest`` so blank-staff /
+    all-bar-rest negative-control (NC) pages are NEVER misclassified as note-bearing.
+    """
+    raw_toks = rlvr_grpo._as_tokens(bekern)
+    if not raw_toks:
+        return False
+
+    music_toks: List[str] = []
+    in_span = False
+    for t in raw_toks:
+        if in_span:
+            if t in _DV_ALL_TEXT_SPAN_CLOSES:
+                in_span = False
+            continue
+        if t in _DV_ALL_TEXT_SPAN_OPENS:
+            in_span = True
+            continue
+        if t.startswith("<schema:"):
+            continue
+        music_toks.append(t)
+
+    n = len(music_toks)
+    for i, tok in enumerate(music_toks):
+        if tok == grammar.UNPITCHED:
+            return True
+        if (
+            tok in _DUR_DIVISIONS
+            and i + 2 < n
+            and music_toks[i + 1] in grammar.STEPS
+            and music_toks[i + 2] in grammar.OCTAVES
+        ):
+            return True
+    return False
+
+
 def bekern_to_musicxml(
     bekern: Union[str, Sequence[str]],
     *,
@@ -683,11 +726,16 @@ def bekern_to_musicxml(
                 if proc.returncode == 0 and xml_path.exists():
                     xml_text = xml_path.read_text(encoding="utf-8", errors="replace")
                     if xml_text.strip():
-                        if warnings_out is not None and lenient and "<measure" not in xml_text:
+                        is_empty_shell = bool(lenient and "<measure" not in xml_text)
+                        if warnings_out is not None and is_empty_shell:
                             warnings_out["rust_empty_after_lenient"] = True
-                        if new_sys_measures:
-                            xml_text = _inject_system_breaks(xml_text, new_sys_measures)
-                        return xml_text
+                        # Preserve intentional NC abstention on blank-staff / all-bar-rest
+                        # pages (0 real notes), but fall through to Python fallback when
+                        # Rust dropped real note tokens into an empty <part/> shell.
+                        if not (is_empty_shell and _bekern_has_real_notes(bekern)):
+                            if new_sys_measures:
+                                xml_text = _inject_system_breaks(xml_text, new_sys_measures)
+                            return xml_text
                 if warnings_out is not None and lenient:
                     warnings_out["rust_empty_after_lenient"] = True
             except (subprocess.TimeoutExpired, OSError):

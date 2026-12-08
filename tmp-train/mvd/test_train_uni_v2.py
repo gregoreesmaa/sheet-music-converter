@@ -41,6 +41,7 @@ from train_uni_v2 import (  # noqa: E402
     build_v2_config,
     classify_fullpage_bucket_v2,
     compute_generalized_jsd_loss,
+    compute_logit_z_loss,
     compute_sparse_topk_jsd_loss,
     ensure_v2_best_checkpoints,
     eval_dataset_v2,
@@ -1346,6 +1347,146 @@ class TestTrainUniV2(unittest.TestCase):
         res = run_train_v2(args_run)
         self.assertEqual(len(res["history"]), 2)
         self.assertGreater(res["history"][-1]["loss"], 0.0)
+
+    def test_logit_z_loss_finite_positive_masked_and_cli(self) -> None:
+        """Logit z-loss is finite, positive, BF16-safe, strictly masked over valid labels, and wired to CLI."""
+        parser = build_arg_parser()
+        args_def = parser.parse_args([])
+        self.assertEqual(float(args_def.logit_z_loss_weight), 0.0)
+        args_set = parser.parse_args(["--logit-z-loss-weight", "1e-4"])
+        self.assertAlmostEqual(float(args_set.logit_z_loss_weight), 1e-4, places=12)
+
+        # Direct unit test: masked positions (-100 and ignore_index) must contribute 0 value and 0 grad.
+        logits = torch.tensor(
+            [
+                [[1.0, 2.0, 3.0], [100.0, 100.0, 100.0], [-50.0, 50.0, 80.0]],
+            ],
+            dtype=torch.float32,
+            requires_grad=True,
+        )
+        labels = torch.tensor([[1, -100, PAD_ID]], dtype=torch.long)
+        z_val = compute_logit_z_loss(logits, labels, ignore_index=PAD_ID)
+        expected = float((torch.logsumexp(logits[0, 0].detach().float(), dim=-1) ** 2).item())
+        self.assertTrue(torch.isfinite(z_val).item())
+        self.assertGreater(float(z_val.item()), 0.0)
+        self.assertAlmostEqual(float(z_val.item()), expected, places=5)
+        z_val.backward()
+        assert logits.grad is not None
+        self.assertGreater(float(logits.grad[0, 0].abs().sum().item()), 0.0)
+        self.assertEqual(float(logits.grad[0, 1].abs().sum().item()), 0.0)
+        self.assertEqual(float(logits.grad[0, 2].abs().sum().item()), 0.0)
+
+        # BF16-safe on large logits and exact 0.0 when all labels are masked
+        bf_logits = torch.full((1, 2, 4), 20.0, dtype=torch.bfloat16)
+        z_bf = compute_logit_z_loss(bf_logits, torch.tensor([[0, -100]], dtype=torch.long))
+        self.assertTrue(torch.isfinite(z_bf).item())
+        self.assertGreater(float(z_bf.item()), 0.0)
+        z_empty = compute_logit_z_loss(bf_logits, torch.tensor([[-100, PAD_ID]], dtype=torch.long), ignore_index=PAD_ID)
+        self.assertEqual(float(z_empty.item()), 0.0)
+
+        # End-to-end forward_and_loss_v2 wiring (fixed seed per call for exact parity)
+        torch.manual_seed(42)
+        student = _make_tiny_v2(grad_checkpoint=False)
+        student.train()
+        images, seq = _make_dummy_batch(batch_size=2, h=64, w=96, seq_len=14)
+        torch.manual_seed(99)
+        l_base, _ = forward_and_loss_v2(
+            student, images, seq, logit_z_loss_weight=0.0, device=torch.device("cpu")
+        )
+        self.assertNotIn("logit_z_loss", l_base)
+
+        student.zero_grad(set_to_none=True)
+        w_z = 1e-4
+        torch.manual_seed(99)
+        l_z, _ = forward_and_loss_v2(
+            student, images, seq, logit_z_loss_weight=w_z, device=torch.device("cpu")
+        )
+        self.assertIn("logit_z_loss", l_z)
+        self.assertTrue(torch.isfinite(l_z["logit_z_loss"]).item())
+        self.assertGreater(float(l_z["logit_z_loss"].item()), 0.0)
+        self.assertAlmostEqual(
+            float(l_z["loss"].item()) - float(l_base["loss"].item()),
+            w_z * float(l_z["logit_z_loss"].item()),
+            places=5,
+        )
+        l_z["loss"].backward()
+        assert student.lm_head.weight.grad is not None
+        self.assertTrue(torch.isfinite(student.lm_head.weight.grad).all().item())
+
+    def test_pos2d_lr_scale_param_group_ratio_and_schedule(self) -> None:
+        """--pos2d-lr-scale scales encoder.pos2d_proj LR cleanly across init & set_lr without changing default 1.0."""
+        parser = build_arg_parser()
+        args_def = parser.parse_args([])
+        self.assertEqual(float(args_def.pos2d_lr_scale), 1.0)
+        args_set = parser.parse_args(["--pos2d-lr-scale", "0.25"])
+        self.assertAlmostEqual(float(args_set.pos2d_lr_scale), 0.25, places=12)
+
+        student = _make_tiny_v2(grad_checkpoint=False)
+        pos2d_param_ids = {
+            id(p) for n, p in student.named_parameters() if p.requires_grad and "pos2d_proj" in n
+        }
+        self.assertGreater(len(pos2d_param_ids), 0, "Expected encoder.pos2d_proj params in tiny v2 model")
+        all_trainable_ids = {id(p) for p in student.parameters() if p.requires_grad}
+
+        # Default pos2d_lr_scale=1.0 preserves single AdamW param group when no_decay_1d=False
+        opt_def = build_optimizer_v2(student, optimizer_name="adamw", lr=4e-4, device_type="cpu")
+        self.assertEqual(len(opt_def.optimizers[0].param_groups), 1)
+
+        # Scaled pos2d_lr_scale=0.25 in both adamw and muon+adamw (with no_decay_1d=True)
+        for opt_name, allow_muon, no_decay in (
+            ("adamw", False, False),
+            ("muon", True, True),
+        ):
+            base_lr = 4e-4
+            scale = 0.25
+            opt = build_optimizer_v2(
+                student,
+                optimizer_name=opt_name,
+                lr=base_lr,
+                muon_lr=8e-4,
+                device_type="cpu",
+                allow_cpu_muon=allow_muon,
+                no_decay_1d=no_decay,
+                pos2d_lr_scale=scale,
+            )
+            # Zero dropped, zero duplicated params across all optimizers/groups
+            seen_ids: list[int] = []
+            adamw_opt = opt.optimizers[-1]
+            pos2d_lrs: list[float] = []
+            reg_lrs: list[float] = []
+            for sub_opt in opt.optimizers:
+                for pg in sub_opt.param_groups:
+                    ids_in_pg = [id(p) for p in pg["params"]]
+                    seen_ids.extend(ids_in_pg)
+            for pg in adamw_opt.param_groups:
+                ids_in_pg = {id(p) for p in pg["params"]}
+                if ids_in_pg & pos2d_param_ids:
+                    self.assertTrue(
+                        ids_in_pg.issubset(pos2d_param_ids),
+                        "pos2d_proj param group must not mix with non-pos2d params",
+                    )
+                    pos2d_lrs.append(float(pg["lr"]))
+                else:
+                    reg_lrs.append(float(pg["lr"]))
+            self.assertEqual(len(seen_ids), len(all_trainable_ids))
+            self.assertEqual(set(seen_ids), all_trainable_ids)
+            self.assertGreater(len(pos2d_lrs), 0)
+            self.assertGreater(len(reg_lrs), 0)
+            for p_lr in pos2d_lrs:
+                self.assertAlmostEqual(p_lr / base_lr, scale, places=9)
+            for r_lr in reg_lrs:
+                self.assertAlmostEqual(r_lr / base_lr, 1.0, places=9)
+
+            # Ratio survives WSD/cosine schedule set_lr() updates
+            sched_mult = 0.4
+            opt.set_lr(sched_mult)
+            for pg in adamw_opt.param_groups:
+                ids_in_pg = {id(p) for p in pg["params"]}
+                expected_lr = base_lr * sched_mult * (scale if ids_in_pg.issubset(pos2d_param_ids) else 1.0)
+                self.assertAlmostEqual(float(pg["lr"]), expected_lr, places=12)
+
+        with self.assertRaises(ValueError):
+            build_optimizer_v2(student, optimizer_name="adamw", lr=4e-4, pos2d_lr_scale=-0.1)
 
 
 if __name__ == "__main__":

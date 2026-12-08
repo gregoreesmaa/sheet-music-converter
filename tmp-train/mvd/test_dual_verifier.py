@@ -227,5 +227,101 @@ class TestDualVerifierEndToEnd(unittest.TestCase):
         self.assertTrue(all(results), f"Expected all 8 concurrent renders to succeed, got {results}")
 
 
+class TestRustEmptyAfterLenientFallbackGuard(unittest.TestCase):
+    EMPTY_SHELL_XML = (
+        '<?xml version="1.0" encoding="UTF-8"?>\n'
+        '<score-partwise version="3.1">\n'
+        '  <part-list><score-part id="P1"><part-name>Music</part-name></score-part></part-list>\n'
+        '  <part id="P1"></part>\n'
+        '</score-partwise>\n'
+    )
+
+    def test_bekern_has_real_notes_classification(self) -> None:
+        # Negative controls / non-note streams -> False
+        self.assertFalse(dv._bekern_has_real_notes(""))
+        self.assertFalse(dv._bekern_has_real_notes("clef-G-2 key+0 time-4-4 bar-rest bar bar-rest bar"))
+        self.assertFalse(dv._bekern_has_real_notes("clef-G-2 key+0 time-4-4 rest quarter rest half bar"))
+        self.assertFalse(dv._bekern_has_real_notes("<schema:full> <part> <staff-def> clef-G-2 key+0 time-4-4 bar"))
+        # Text-span payloads containing note-like words must NOT count as real notes
+        self.assertFalse(
+            dv._bekern_has_real_notes(
+                "<schema:full> clef-G-2 <dir> quarter C 4 </text_span> bar-rest bar"
+            )
+        )
+        self.assertFalse(
+            dv._bekern_has_real_notes("clef-G-2 <txt> quarter C 4 </txt> bar-rest bar")
+        )
+        # Real pitched and unpitched notes -> True
+        self.assertTrue(dv._bekern_has_real_notes("clef-G-2 key+0 time-4-4 quarter C 4 bar"))
+        self.assertTrue(dv._bekern_has_real_notes("clef-G-2 quarter unpitched bar"))
+
+    def test_rust_empty_after_lenient_keeps_nc_abstention_and_recovers_notes(self) -> None:
+        import tempfile
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory(prefix="dv_empty_guard_") as td:
+            fake_exe = Path(td) / "assembly-serialize.exe"
+            fake_exe.write_text("", encoding="utf-8")
+
+            def _fake_run(cmd, **_kwargs):
+                out_dir = Path(cmd[cmd.index("--out") + 1])
+                out_dir.mkdir(parents=True, exist_ok=True)
+                (out_dir / "pred.musicxml").write_text(self.EMPTY_SHELL_XML, encoding="utf-8")
+                return mock.MagicMock(
+                    returncode=0,
+                    stderr=(
+                        "warning: pred.txt: lenient decode recovered 2 issue(s) "
+                        "(malformed_headers=1, unclosed_spans=0, orphan_closers=0, skipped_tokens=1)\n"
+                    ),
+                )
+
+            nc_bekern = "clef-G-2 key+0 time-4-4 bar-rest bar bar-rest bar"
+            note_bekern = "clef-G-2 key+0 time-4-4 quarter C 4 quarter E 4 half G 4 bar"
+
+            with mock.patch("dual_verifier.subprocess.run", side_effect=_fake_run):
+                # 1) All-bar-rest NC bekern with use_fallback=True MUST still return empty shell
+                w_nc: dict = {}
+                xml_nc = dv.bekern_to_musicxml(
+                    nc_bekern,
+                    aser_bin=fake_exe,
+                    use_fallback=True,
+                    lenient=True,
+                    warnings_out=w_nc,
+                )
+                self.assertIsNotNone(xml_nc)
+                assert xml_nc is not None
+                self.assertTrue(w_nc["rust_empty_after_lenient"])
+                self.assertNotIn("<measure", xml_nc)
+                self.assertNotIn("<note", xml_nc)
+
+                # 2) Note-bearing bekern with use_fallback=True MUST fall through to Python fallback
+                w_note: dict = {}
+                xml_note = dv.bekern_to_musicxml(
+                    note_bekern,
+                    aser_bin=fake_exe,
+                    use_fallback=True,
+                    lenient=True,
+                    warnings_out=w_note,
+                )
+                self.assertIsNotNone(xml_note)
+                assert xml_note is not None
+                self.assertTrue(w_note["rust_empty_after_lenient"])
+                self.assertIn("<measure", xml_note)
+                self.assertIn("<step>C</step>", xml_note)
+                self.assertIn("<step>G</step>", xml_note)
+
+                # 3) Note-bearing bekern with use_fallback=False returns None (not silent empty shell)
+                w_nofb: dict = {}
+                xml_nofb = dv.bekern_to_musicxml(
+                    note_bekern,
+                    aser_bin=fake_exe,
+                    use_fallback=False,
+                    lenient=True,
+                    warnings_out=w_nofb,
+                )
+                self.assertIsNone(xml_nofb)
+                self.assertTrue(w_nofb["rust_empty_after_lenient"])
+
+
 if __name__ == "__main__":
     unittest.main()

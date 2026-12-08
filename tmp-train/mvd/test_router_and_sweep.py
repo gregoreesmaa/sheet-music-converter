@@ -143,7 +143,7 @@ class TestRouterAdaptiveInkAndSweep(unittest.TestCase):
     def test_eval_defaults_and_legacy_adaptive_ink_target_false(self) -> None:
         parser = eus.build_arg_parser()
         args = parser.parse_args(["--ckpt", "dummy.pt"])
-        self.assertEqual(args.max_mem_tokens, 4608)
+        self.assertEqual(args.max_mem_tokens, 8192)
 
         # Save a legacy v2 checkpoint WITHOUT adaptive_ink_target in cfg
         base_cfg = uni_omr_v2.UniOMRv2Config(
