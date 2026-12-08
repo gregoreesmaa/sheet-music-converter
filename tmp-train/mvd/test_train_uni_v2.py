@@ -1488,6 +1488,151 @@ class TestTrainUniV2(unittest.TestCase):
         with self.assertRaises(ValueError):
             build_optimizer_v2(student, optimizer_name="adamw", lr=4e-4, pos2d_lr_scale=-0.1)
 
+    def test_mask_expressive_ce_exact_zero_grad_and_manifest_flow(self) -> None:
+        """Per-row mask_expressive_ce=True yields exact 0.0 lm_head grad on dyn/hairpin/slur & flows from JSONL."""
+        import json
+        import tempfile
+        from PIL import Image
+        import bekern_full
+        from uni_omr import VOCAB_SIZE, UniFullPageDataset, collate_uni_batch, unpack_collated_batch
+        from uni_omr_v2 import UniOMRv2Config, UniOMRv2Net
+        from train_uni_v2 import load_fullpage_manifest_rows, get_mask_expressive_ce_token_ids
+
+        # 1) End-to-end JSONL manifest -> UniFullPageDataset -> collate_uni_batch -> unpack_collated_batch
+        with tempfile.TemporaryDirectory() as td:
+            td_p = Path(td)
+            img1 = td_p / "nifc_masked.png"
+            img2 = td_p / "clean_normal.png"
+            Image.new("RGB", (64, 64), (255, 255, 255)).save(img1)
+            Image.new("RGB", (64, 64), (255, 255, 255)).save(img2)
+            bek1 = td_p / "nifc_masked.bekern"
+            bek2 = td_p / "clean_normal.bekern"
+            bek1.write_text("<schema:full> C 4 quarter bar\n", encoding="utf-8")
+            bek2.write_text("<schema:full> dyn-f C 4 quarter bar\n", encoding="utf-8")
+            mp = td_p / "manifest.jsonl"
+            mp.write_text(
+                "\n".join(
+                    [
+                        json.dumps(
+                            {
+                                "image": img1.name,
+                                "bekerns": [bek1.name],
+                                "domain": "real_hw_gold",
+                                "bekern_version": "full",
+                                "layer_mask": 14,
+                                "mask_expressive_ce": True,
+                            }
+                        ),
+                        json.dumps(
+                            {
+                                "image": img2.name,
+                                "bekerns": [bek2.name],
+                                "domain": "printed",
+                                "bekern_version": "full",
+                                "layer_mask": 15,
+                            }
+                        ),
+                    ]
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            rows = load_fullpage_manifest_rows(mp)
+            self.assertEqual(len(rows), 2)
+            ds = UniFullPageDataset(
+                rows,
+                fullpage_max_dim=64,
+                max_seq_len=32,
+                augment=False,
+                bekern_full=True,
+            )
+            s0 = ds[0]
+            s1 = ds[1]
+            self.assertTrue(bool(s0.get("mask_expressive_ce", False)))
+            self.assertFalse(bool(s1.get("mask_expressive_ce", False)))
+            batch = collate_uni_batch([s0, s1])
+            self.assertIn("mask_expressive_ce", batch)
+            self.assertEqual(batch["mask_expressive_ce"].dtype, torch.bool)
+            self.assertEqual(batch["mask_expressive_ce"].tolist(), [True, False])
+            unpacked = unpack_collated_batch(batch, "fullpage")
+            self.assertTrue(bool(unpacked[0].get("mask_expressive_ce", False)))
+            self.assertFalse(bool(unpacked[1].get("mask_expressive_ce", False)))
+            # Batch with no masked rows omits mask_expressive_ce key (zero overhead)
+            batch_unmasked = collate_uni_batch([s1, s1])
+            self.assertNotIn("mask_expressive_ce", batch_unmasked)
+
+        # 2) Exact 0.0 gradient verification on BOTH legacy and bekern_full models (CE + MTP + logit_z_loss + LS)
+        for use_bf in (False, True):
+            torch.manual_seed(777 + int(use_bf))
+            cfg = build_v2_config("tiny", grad_checkpoint=False, dropout=0.0)
+            if use_bf:
+                cfg.bekern_full = True
+                cfg.vocab_size = bekern_full.FULL_VOCAB_SIZE
+            student = UniOMRv2Net(cfg)
+            student.train()
+            expr_ids = get_mask_expressive_ce_token_ids(cfg.vocab_size)
+            self.assertGreaterEqual(len(expr_ids), 20)
+            expr_set = set(expr_ids)
+            non_expr_ids = [i for i in range(4, min(64, cfg.vocab_size)) if i not in expr_set]
+            self.assertGreater(len(non_expr_ids), 10)
+
+            images = torch.rand((1, 3, 64, 96), dtype=torch.float32)
+            # Non-expressive tokens in tgt_in + an expressive token at the final target position
+            # (guarantees no expressive token enters tgt_in embedding lookup while testing BOTH
+            # non-expressive target positions AND an expressive target position in tgt_out!)
+            bos_id = cfg.resolved_bos_id()
+            # Put expressive token at the very end of tgt_out (never in tgt_in) so tied weights aren't touched by emb
+            seq_list = [bos_id] + non_expr_ids[:9] + [expr_ids[0]]
+            seq = torch.tensor([seq_list], dtype=torch.long)
+
+            # (a) mask_expressive_ce=True -> EXACT 0.0 gradient on ALL dyn/hairpin/wedge/slur lm_head rows
+            student.zero_grad(set_to_none=True)
+            losses_m, _ = forward_and_loss_v2(
+                student,
+                images,
+                seq,
+                cass_prob=0.0,
+                label_smoothing=0.05,
+                mtp_loss_weight=0.30,
+                logit_z_loss_weight=1e-4,
+                mask_expressive_ce=torch.tensor([True], dtype=torch.bool),
+                device=torch.device("cpu"),
+            )
+            self.assertTrue(torch.isfinite(losses_m["loss"]).item())
+            losses_m["loss"].backward()
+            assert student.lm_head.weight.grad is not None
+            expr_grad_max = float(student.lm_head.weight.grad[expr_ids].abs().max().item())
+            non_expr_grad_max = float(student.lm_head.weight.grad[non_expr_ids].abs().max().item())
+            self.assertEqual(
+                expr_grad_max,
+                0.0,
+                f"Expected exact 0.0 grad on expr_ids (bekern_full={use_bf}), got {expr_grad_max}",
+            )
+            self.assertGreater(non_expr_grad_max, 0.0)
+
+            # (b) mask_expressive_ce=False -> normal non-zero gradient on expr_ids
+            student.zero_grad(set_to_none=True)
+            losses_u, _ = forward_and_loss_v2(
+                student,
+                images,
+                seq,
+                cass_prob=0.0,
+                label_smoothing=0.05,
+                mtp_loss_weight=0.30,
+                logit_z_loss_weight=1e-4,
+                mask_expressive_ce=torch.tensor([False], dtype=torch.bool),
+                device=torch.device("cpu"),
+            )
+            self.assertTrue(torch.isfinite(losses_u["loss"]).item())
+            losses_u["loss"].backward()
+            assert student.lm_head.weight.grad is not None
+            expr_grad_unmasked = float(student.lm_head.weight.grad[expr_ids].abs().max().item())
+            self.assertGreater(
+                expr_grad_unmasked,
+                0.0,
+                f"Expected non-zero grad on expr_ids when mask_expressive_ce=False (bekern_full={use_bf})",
+            )
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

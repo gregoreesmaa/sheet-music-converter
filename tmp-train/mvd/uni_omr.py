@@ -6261,6 +6261,7 @@ class UniFullPageDataset(Dataset):
         entry = self.pairs[sample_idx]
         row_layer_mask: Optional[int] = None
         row_trust_meta: Optional[Dict[str, Any]] = None
+        row_mask_expr: bool = False
         if isinstance(entry, dict):
             img_path = entry["image"]
             bekern_paths = entry.get("bekerns", ())
@@ -6275,6 +6276,7 @@ class UniFullPageDataset(Dataset):
                 row_layer_mask = int(entry["layer_mask"])
             if entry.get("trust_mask") is not None or entry.get("trusted_measures") is not None:
                 row_trust_meta = entry
+            row_mask_expr = bool(entry.get("mask_expressive_ce", False))
         else:
             img_path, bekern_paths = entry[0], entry[1]
             if len(entry) > 2:
@@ -6289,6 +6291,7 @@ class UniFullPageDataset(Dataset):
             if len(entry) > 5 and isinstance(entry[5], dict):
                 if entry[5].get("trust_mask") is not None or entry[5].get("trusted_measures") is not None:
                     row_trust_meta = entry[5]
+                row_mask_expr = bool(entry[5].get("mask_expressive_ce", False))
         is_hw = (domain in _ALL_HW_DOMAINS) or (
             classify_fullpage_bucket(img_path, domain) in ("real_hw", "synth_hw")
         )
@@ -6491,6 +6494,8 @@ class UniFullPageDataset(Dataset):
                 )
                 if tm is not None:
                     out_sample["trust_mask"] = tm
+            if row_mask_expr:
+                out_sample["mask_expressive_ce"] = True
             return out_sample
 
         cached_seq = self._seq_cache.get(sample_idx)
@@ -6521,6 +6526,8 @@ class UniFullPageDataset(Dataset):
             )
             if tm is not None:
                 out_sample["trust_mask"] = tm
+        if row_mask_expr:
+            out_sample["mask_expressive_ce"] = True
         return out_sample
 
 
@@ -7443,6 +7450,11 @@ def collate_uni_batch(
             if t_len < max_t:
                 trust_masks[i, t_len:] = False
         out_batch["trust_masks"] = trust_masks
+    if any("mask_expressive_ce" in s for s in samples):
+        out_batch["mask_expressive_ce"] = torch.tensor(
+            [bool(s.get("mask_expressive_ce", False)) for s in samples],
+            dtype=torch.bool,
+        )
     if has_bekern_full:
         lm_vals: List[int] = []
         for i, s in enumerate(samples):
@@ -7505,6 +7517,7 @@ def unpack_collated_batch(batch: Dict[str, Any], fallback_kind: str) -> List[Dic
     tb_inputs = batch.get("text_byte_inputs")
     tb_targets = batch.get("text_byte_targets")
     trust_masks = batch.get("trust_masks")
+    mask_expr_ce = batch.get("mask_expressive_ce")
     out: List[Dict[str, Any]] = []
     for i in range(B_loc):
         im = batch["images"][i]
@@ -7528,6 +7541,9 @@ def unpack_collated_batch(batch: Dict[str, Any], fallback_kind: str) -> List[Dic
         }
         if isinstance(trust_masks, torch.Tensor) and i < int(trust_masks.shape[0]):
             item["trust_mask"] = trust_masks[i, : int(sq.shape[0])]
+        if isinstance(mask_expr_ce, torch.Tensor) and i < int(mask_expr_ce.shape[0]):
+            if bool(mask_expr_ce[i].item()):
+                item["mask_expressive_ce"] = True
         if layer_masks is not None and i < int(layer_masks.shape[0]):
             import bekern_full as _bf
 

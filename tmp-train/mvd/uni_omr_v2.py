@@ -4435,6 +4435,36 @@ if _HAS_TRITON:
                 tl.store(grad_ptr + row * stride_g_row + cols, g, mask=in_v)
 
 
+_MASK_EXPR_CE_PREFIXES: Tuple[str, ...] = (
+    "dyn-",
+    "hairpin-",
+    "wedge-",
+    "slur-",
+)
+_EXPR_CE_COL_MASK_CACHE: Dict[Tuple[int, torch.device], torch.Tensor] = {}
+
+
+def _get_expr_ce_mask_col(vocab_size: int, device: torch.device) -> torch.Tensor:
+    """Return cached ``(vocab_size,)`` bool mask for wedge/hairpin/dyn/slur tokens (zero GPU sync)."""
+    v_int = int(vocab_size)
+    key = (v_int, device)
+    cached = _EXPR_CE_COL_MASK_CACHE.get(key)
+    if cached is not None:
+        return cached
+    id_to_tok = (
+        bekern_full.FULL_ID_TO_TOKEN
+        if v_int > bekern_full.LEGACY_VOCAB_SIZE
+        else data.ID_TO_TOKEN
+    )
+    col = torch.zeros((v_int,), dtype=torch.bool)
+    for tid, tok in id_to_tok.items():
+        if int(tid) < v_int and str(tok).startswith(_MASK_EXPR_CE_PREFIXES):
+            col[int(tid)] = True
+    col = col.to(device=device)
+    _EXPR_CE_COL_MASK_CACHE[key] = col
+    return col
+
+
 class _ActiveClassLabelSmoothedCE(torch.autograd.Function):
     """Fused analytic active-class-only label-smoothed CE (1 in-place FP32 buffer, saves only grad in logits.dtype).
 
@@ -6248,6 +6278,7 @@ class UniOMRv2Net(nn.Module):
         text_byte_inputs: Optional[torch.Tensor] = None,
         text_gate_loss_weight: float = 0.1,
         l3_packed: Optional[Dict[str, Any]] = None,
+        mask_expressive_ce: Optional[torch.Tensor] = None,
     ) -> Dict[str, torch.Tensor]:
         """Compute combined CE + MTP-4 + router saliency + layout & stroke-HOG + optional text/BD3 losses."""
         logits: torch.Tensor = out["logits"]
@@ -6288,22 +6319,63 @@ class UniOMRv2Net(nn.Module):
                     )
             layer_masks = eff_lm
 
+        expr_suppress_bv: Optional[torch.Tensor] = None
+        expr_tgt_drop: Optional[torch.Tensor] = None
+        if mask_expressive_ce is not None:
+            m_expr = (
+                mask_expressive_ce.to(device=targets.device, dtype=torch.bool)
+                if isinstance(mask_expressive_ce, torch.Tensor)
+                else torch.as_tensor(mask_expressive_ce, device=targets.device, dtype=torch.bool)
+            ).view(-1)
+            expr_col_v = _get_expr_ce_mask_col(V, targets.device)
+            expr_suppress_bv = m_expr.unsqueeze(1) & expr_col_v.unsqueeze(0)
+            safe_t_expr = targets.clamp(min=0, max=max(0, V - 1))
+            is_expr_tgt = (targets >= 0) & (targets < V) & expr_col_v[safe_t_expr]
+            expr_tgt_drop = m_expr.unsqueeze(1) & is_expr_tgt
+
         target_mask: Optional[torch.Tensor] = None
         layer_suppress_mask: Optional[torch.Tensor] = None
+        ce_suppress_btv: Optional[torch.Tensor] = None
         masked_targets: Optional[torch.Tensor] = None
         if layer_masks is not None:
             target_mask, layer_suppress_mask = bekern_full.build_layer_ce_masks(
                 targets, layer_masks, vocab_size=V
             )
+            if expr_suppress_bv is not None and expr_tgt_drop is not None:
+                target_mask = target_mask & (~expr_tgt_drop)
+                layer_suppress_mask = layer_suppress_mask | expr_suppress_bv
             masked_targets = torch.where(
                 target_mask,
                 targets.to(dtype=torch.long),
                 torch.full_like(targets, pad_id, dtype=torch.long),
             )
+            ce_suppress_btv = layer_suppress_mask.unsqueeze(1)
             ce_loss = _active_class_label_smoothed_ce(
                 logits,
                 masked_targets,
-                layer_suppress_mask.unsqueeze(1),
+                ce_suppress_btv,
+                label_smoothing=ls,
+                pad_id=pad_id,
+                weight=ce_w,
+            ).to(logits.dtype)
+        elif expr_suppress_bv is not None and expr_tgt_drop is not None:
+            target_mask = ~expr_tgt_drop
+            layer_suppress_mask = expr_suppress_bv
+            masked_targets = torch.where(
+                target_mask,
+                targets.to(dtype=torch.long),
+                torch.full_like(targets, pad_id, dtype=torch.long),
+            )
+            v1_m = out.get("v1_mask_btv")
+            ce_suppress_btv = (
+                (v1_m | expr_suppress_bv.unsqueeze(1))
+                if v1_m is not None
+                else expr_suppress_bv.unsqueeze(1)
+            )
+            ce_loss = _active_class_label_smoothed_ce(
+                logits,
+                masked_targets,
+                ce_suppress_btv,
                 label_smoothing=ls,
                 pad_id=pad_id,
                 weight=ce_w,
@@ -6342,11 +6414,11 @@ class UniOMRv2Net(nn.Module):
                 shift = idx + 1
                 if T > shift:
                     shifted_tgts[idx, :, :-shift] = base_mtp_tgts[:, shift:]
-            if layer_suppress_mask is not None:
+            if ce_suppress_btv is not None:
                 mtp_loss = _active_class_label_smoothed_ce(
                     mtp_stacked,
                     shifted_tgts,
-                    layer_suppress_mask.unsqueeze(0).unsqueeze(2),
+                    ce_suppress_btv.unsqueeze(0),
                     label_smoothing=ls,
                     pad_id=pad_id,
                     reduce_per_head=True,

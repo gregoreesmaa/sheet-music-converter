@@ -121,6 +121,7 @@ from uni_omr_v2 import (  # noqa: E402
     QATInt4ControllerV2,
     UniOMRv2Config,
     UniOMRv2Net,
+    _get_expr_ce_mask_col,
     compute_stroke_hog_loss,
     restore_bekern_full_stage1_frozen_slices,
     set_bekern_full_stage,
@@ -2737,6 +2738,12 @@ def _is_expr_token(tok: str) -> bool:
     return s.startswith(_EXPR_TOKEN_PREFIXES) or s in _EXPR_TOKEN_EXACT
 
 
+def get_mask_expressive_ce_token_ids(vocab_size: int) -> List[int]:
+    """Return sorted token IDs masked by per-row ``mask_expressive_ce=True`` (dyn/hairpin/wedge/slur)."""
+    col = _get_expr_ce_mask_col(int(vocab_size), torch.device("cpu"))
+    return [int(i) for i in col.nonzero(as_tuple=False).view(-1).tolist()]
+
+
 def build_ce_token_weights(
     vocab_size: int,
     state_weight: float = 1.0,
@@ -3224,6 +3231,7 @@ def forward_and_loss_v2(
     use_sys_y_aux: bool = False,
     staff_seg_target: Optional[torch.Tensor] = None,
     trust_masks: Optional[torch.Tensor] = None,
+    mask_expressive_ce: Optional[torch.Tensor] = None,
     pseudo_struct_rkl_weight: float = 0.0,
     pseudo_struct_rkl_temp: float = 1.0,
     pseudo_ref_model: Optional[nn.Module] = None,
@@ -3244,6 +3252,11 @@ def forward_and_loss_v2(
         tm_cand = l3_packed.get("trust_masks")
         if isinstance(tm_cand, torch.Tensor):
             eff_trust_masks = tm_cand
+    eff_mask_expr = mask_expressive_ce
+    if eff_mask_expr is None and isinstance(l3_packed, dict):
+        me_cand = l3_packed.get("mask_expressive_ce")
+        if isinstance(me_cand, torch.Tensor):
+            eff_mask_expr = me_cand
     tm_out: Optional[torch.Tensor] = None
     if eff_trust_masks is not None:
         pad_tok = bekern_full.PAD_ID if bool(getattr(model.cfg, "bekern_full", False)) else PAD_ID
@@ -3577,6 +3590,8 @@ def forward_and_loss_v2(
             extra_loss_kwargs["text_byte_inputs"] = text_byte_inputs
         if l3_packed is not None:
             extra_loss_kwargs["l3_packed"] = l3_packed
+        if eff_mask_expr is not None:
+            extra_loss_kwargs["mask_expressive_ce"] = eff_mask_expr
 
         losses = model.compute_loss(
             out,
@@ -3603,7 +3618,30 @@ def forward_and_loss_v2(
         lz_w = float(logit_z_loss_weight)
         if lz_w > 0.0:
             pad_id_z = model.cfg.resolved_pad_id()
-            z_loss = compute_logit_z_loss(out["logits"], tgt_out, ignore_index=pad_id_z)
+            z_logits = out["logits"]
+            z_labels = tgt_out
+            if eff_mask_expr is not None:
+                v_z = int(z_logits.shape[-1])
+                m_expr_z = (
+                    eff_mask_expr.to(device=z_logits.device, dtype=torch.bool)
+                    if isinstance(eff_mask_expr, torch.Tensor)
+                    else torch.as_tensor(eff_mask_expr, device=z_logits.device, dtype=torch.bool)
+                ).view(-1)
+                expr_col_z = _get_expr_ce_mask_col(v_z, z_logits.device)
+                expr_mask_btv = (m_expr_z.unsqueeze(1) & expr_col_z.unsqueeze(0)).unsqueeze(1)
+                z_logits = torch.where(
+                    expr_mask_btv,
+                    z_logits.new_full((), -1e30, dtype=torch.float32),
+                    z_logits.float(),
+                )
+                safe_t_z = z_labels.clamp(min=0, max=max(0, v_z - 1))
+                is_expr_z = (z_labels >= 0) & (z_labels < v_z) & expr_col_z[safe_t_z]
+                z_labels = torch.where(
+                    m_expr_z.unsqueeze(1) & is_expr_z,
+                    torch.full_like(z_labels, pad_id_z),
+                    z_labels,
+                )
+            z_loss = compute_logit_z_loss(z_logits, z_labels, ignore_index=pad_id_z)
             losses["logit_z_loss"] = z_loss
             losses["loss"] = losses["loss"] + lz_w * z_loss
         # EXP-V3-04: Optional SysStaffBarHead Smooth-L1 loss on <bos>/<sys> positions (0% infer cost)
@@ -5676,14 +5714,21 @@ def load_fullpage_manifest_rows(
                     dropped_by_source[src_k] = dropped_by_source.get(src_k, 0) + 1
                     continue
             row_lm = int(rec["layer_mask"]) if rec.get("layer_mask") is not None else None
-            has_trust = (rec.get("trust_mask") is not None) or (rec.get("trusted_measures") is not None)
-            if has_trust:
-                trust_meta: Dict[str, Any] = {}
+            row_mask_expr = bool(rec.get("mask_expressive_ce", False))
+            has_extra_meta = (
+                (rec.get("trust_mask") is not None)
+                or (rec.get("trusted_measures") is not None)
+                or row_mask_expr
+            )
+            if has_extra_meta:
+                row_meta: Dict[str, Any] = {}
                 if rec.get("trust_mask") is not None:
-                    trust_meta["trust_mask"] = rec["trust_mask"]
+                    row_meta["trust_mask"] = rec["trust_mask"]
                 if rec.get("trusted_measures") is not None:
-                    trust_meta["trusted_measures"] = rec["trusted_measures"]
-                rows.append((img_p, beks, domain, bekern_version, row_lm, trust_meta))
+                    row_meta["trusted_measures"] = rec["trusted_measures"]
+                if row_mask_expr:
+                    row_meta["mask_expressive_ce"] = True
+                rows.append((img_p, beks, domain, bekern_version, row_lm, row_meta))
             elif row_lm is not None:
                 rows.append((img_p, beks, domain, bekern_version, row_lm))
             else:
@@ -6887,6 +6932,11 @@ def run_train_v2(args: argparse.Namespace) -> Dict[str, Any]:
                 if l3_packed is None:
                     l3_packed = {}
                 l3_packed["trust_masks"] = tm.to(device, non_blocking=nb)
+            me = batch_dict.get("mask_expressive_ce")
+            if isinstance(me, torch.Tensor):
+                if l3_packed is None:
+                    l3_packed = {}
+                l3_packed["mask_expressive_ce"] = me.to(device, non_blocking=nb)
             return (
                 lm.to(device, non_blocking=nb) if isinstance(lm, torch.Tensor) else None,
                 tbi.to(device, non_blocking=nb) if isinstance(tbi, torch.Tensor) else None,
