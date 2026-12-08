@@ -239,7 +239,7 @@ def should_mask_expressive_ce(row: Dict[str, Any], beks: Sequence[str]) -> bool:
             txt = Path(bp).read_text(encoding="utf-8")
         except Exception:
             continue
-        if "wedge-" in txt or "slur-" in txt or "slur(" in txt:
+        if "wedge-" in txt or "hairpin-" in txt or "slur-" in txt or "slur(" in txt:
             return False
     return True
 
@@ -260,9 +260,15 @@ def compute_rare_notation_gates(rows: Sequence[Dict[str, Any]]) -> Dict[str, Any
         ic_count = 0
 
         # Check metadata for cutaway preset/flag
-        meta_blob = (
-            str(r.get("style") or "") + " " + json.dumps(r.get("hw_meta") or {})
-        ).lower()
+        meta_blob = " ".join(
+            [
+                str(r.get("style") or ""),
+                str(r.get("image") or ""),
+                str(r.get("source") or ""),
+                str(r.get("source_id") or ""),
+                json.dumps(r.get("hw_meta") or {}),
+            ]
+        ).lower().replace("\\", "/")
         if "cutaway" in meta_blob:
             has_cutaway = True
 

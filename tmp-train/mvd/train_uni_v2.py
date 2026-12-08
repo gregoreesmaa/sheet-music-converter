@@ -1892,6 +1892,23 @@ class HybridOptimizerV2:
         return [opt for opt, _ in self._opts]
 
 
+def _restore_optimizer_states_preserving_lr_scale(
+    optimizers: Sequence[torch.optim.Optimizer],
+    saved_opt_states: Sequence[Dict[str, Any]],
+) -> None:
+    """Restore optimizer state dicts while preserving current ``lr_scale`` on every param group.
+
+    ``torch.optim.Optimizer.load_state_dict()`` overwrites custom param-group keys like
+    ``lr_scale`` (used by ``--pos2d-lr-scale``) with whatever was stored in the checkpoint.
+    Snapshotting and restoring ``lr_scale`` keeps CLI-configured LR multipliers intact on ``--resume``.
+    """
+    for o_inst, o_sd in zip(optimizers, saved_opt_states):
+        saved_lr_scales = [pg.get("lr_scale", 1.0) for pg in o_inst.param_groups]
+        o_inst.load_state_dict(o_sd)
+        for pg, sc in zip(o_inst.param_groups, saved_lr_scales):
+            pg["lr_scale"] = sc
+
+
 def build_optimizer_v2(
     model: nn.Module,
     optimizer_name: str = "muon",
@@ -3480,18 +3497,23 @@ def forward_and_loss_v2(
         ex_w = float(expr_token_loss_weight)
         ce_token_weights: Optional[torch.Tensor] = None
         sr_w = float(struct_token_loss_weight)
+        _damp_pseudo_struct_mixed = False
         if (
             rkl_w > 0.0
             and bool(pseudo_rkl_damp_struct_ce)
             and sr_w > 1.0
-            and len(pseudo_idx_list) == bsz_rkl
+            and len(pseudo_idx_list) > 0
             and bsz_rkl > 0
         ):
-            # Eliminate 12:1 gradient tug-of-war on pure real_hw_pseudo batches where
+            # Eliminate gradient tug-of-war on real_hw_pseudo rows where
             # struct_token_loss_weight (e.g. 3.0) pulls toward noisy pseudo structural
             # tokens while EXP-U05 Reverse-KL (e.g. 0.25) locks them to the frozen ref.
-            # Keep sr_w intact on mixed batches so clean/GOLD rows are never silently damped!
-            sr_w = 1.0
+            if len(pseudo_idx_list) == bsz_rkl:
+                sr_w = 1.0
+            else:
+                # Mixed batch (e.g. B=2 with 1 clean + 1 pseudo): keep sr_w on clean/GOLD rows
+                # and damp structural-token CE per-row on pseudo_idx_list right after compute_loss.
+                _damp_pseudo_struct_mixed = True
         if st_w != 1.0 or ex_w != 1.0 or sr_w != 1.0:
             s_logits: torch.Tensor = out["logits"]
             ce_token_weights = build_ce_token_weights(
@@ -3614,32 +3636,120 @@ def forward_and_loss_v2(
             bd3_n_views=bd3_n_views,
             **extra_loss_kwargs,
         )
+        if _damp_pseudo_struct_mixed and ce_token_weights is not None and "ce_loss" in losses:
+            pad_id_ce = model.cfg.resolved_pad_id()
+            v_ce = int(out["logits"].shape[-1])
+            ce_w_pseudo = build_ce_token_weights(
+                v_ce,
+                state_weight=st_w,
+                expr_weight=ex_w,
+                device=out["logits"].device,
+                dtype=out["logits"].dtype,
+                struct_weight=1.0,
+            )
+            dw_v = (ce_token_weights.detach().float() - ce_w_pseudo.detach().float()).clamp(min=0.0)
+            eff_tgt_ce = tgt_out.to(dtype=torch.long)
+            safe_t_ce = eff_tgt_ce.clamp(min=0, max=max(0, v_ce - 1))
+            ce_suppress_btv: Optional[torch.Tensor] = None
+            if eff_layer_masks is not None:
+                valid_bt_ce, l_sup_ce = bekern_full.build_layer_ce_masks(
+                    eff_tgt_ce, eff_layer_masks, vocab_size=v_ce
+                )
+                ce_suppress_btv = l_sup_ce.unsqueeze(1)
+            else:
+                valid_bt_ce = (eff_tgt_ce != pad_id_ce) & (eff_tgt_ce >= 0) & (eff_tgt_ce < v_ce)
+                v1_m_ce = out.get("v1_mask_btv")
+                if v1_m_ce is not None and float(label_smoothing) > 0.0:
+                    ce_suppress_btv = v1_m_ce
+            if eff_mask_expr is not None:
+                m_expr_ce = (
+                    eff_mask_expr.to(device=out["logits"].device, dtype=torch.bool)
+                    if isinstance(eff_mask_expr, torch.Tensor)
+                    else torch.as_tensor(eff_mask_expr, device=out["logits"].device, dtype=torch.bool)
+                ).view(-1)
+                expr_col_ce = _get_expr_ce_mask_col(v_ce, out["logits"].device)
+                expr_sup_bv_ce = m_expr_ce.unsqueeze(1) & expr_col_ce.unsqueeze(0)
+                valid_bt_ce = valid_bt_ce & ~(m_expr_ce.unsqueeze(1) & expr_col_ce[safe_t_ce])
+                ce_suppress_btv = (
+                    (ce_suppress_btv | expr_sup_bv_ce.unsqueeze(1))
+                    if ce_suppress_btv is not None
+                    else expr_sup_bv_ce.unsqueeze(1)
+                )
+            w_old_bt = ce_token_weights.detach().float()[safe_t_ce] * valid_bt_ce.float()
+            W_old = w_old_bt.sum().clamp(min=1e-8)
+            p_idx_ce = torch.tensor(pseudo_idx_list, device=out["logits"].device, dtype=torch.long)
+            t_p_ce = safe_t_ce.index_select(0, p_idx_ce)
+            v_p_ce = valid_bt_ce.index_select(0, p_idx_ce).float()
+            dw_p_ce = dw_v[t_p_ce] * v_p_ce
+            dW = dw_p_ce.sum()
+            ls_ce = float(max(0.0, min(0.5, label_smoothing)))
+            logits_p_ce = out["logits"].index_select(0, p_idx_ce).float()
+            if ce_suppress_btv is not None:
+                sup_p_ce = (
+                    ce_suppress_btv.index_select(0, p_idx_ce)
+                    if ce_suppress_btv.shape[0] > 1
+                    else ce_suppress_btv
+                )
+                logits_p_ce = logits_p_ce.masked_fill(sup_p_ce, -1e30)
+                lp_p_ce = F.log_softmax(logits_p_ce, dim=-1)
+                lp_p_ce = lp_p_ce.masked_fill(sup_p_ce, 0.0)
+                n_act_p_ce = (~sup_p_ce).sum(dim=-1).clamp(min=1).float()
+                nll_p_ce = -lp_p_ce.gather(-1, t_p_ce.unsqueeze(-1)).squeeze(-1)
+                smooth_p_ce = -lp_p_ce.sum(dim=-1) / n_act_p_ce
+                per_tok_p_ce = (1.0 - ls_ce) * nll_p_ce + ls_ce * smooth_p_ce
+                dN = (per_tok_p_ce * dw_p_ce).sum()
+            else:
+                lp_p_ce = F.log_softmax(logits_p_ce, dim=-1)
+                nll_p_ce = -lp_p_ce.gather(-1, t_p_ce.unsqueeze(-1)).squeeze(-1)
+                if ls_ce > 0.0:
+                    smooth_dw_ce = -(lp_p_ce * dw_v).mean(dim=-1)
+                    dN = ((1.0 - ls_ce) * nll_p_ce * dw_p_ce + ls_ce * smooth_dw_ce * v_p_ce).sum()
+                else:
+                    dN = (nll_p_ce * dw_p_ce).sum()
+            W_new = (W_old - dW).clamp(min=1e-8)
+            ce_old = losses["ce_loss"]
+            ce_new = ((W_old * ce_old.float() - dN) / W_new).to(dtype=ce_old.dtype)
+            losses["loss"] = losses["loss"] + (ce_new - ce_old)
+            losses["ce_loss"] = ce_new
         # Logit z-loss (PaLM/ST-MoE): stabilizes lm_head norm & prevents overconfident BOS/token logit spikes.
         lz_w = float(logit_z_loss_weight)
         if lz_w > 0.0:
             pad_id_z = model.cfg.resolved_pad_id()
             z_logits = out["logits"]
             z_labels = tgt_out
+            v_z = int(z_logits.shape[-1])
+            z_suppress_bv: Optional[torch.Tensor] = None
+            if eff_layer_masks is not None:
+                z_tgt_mask, z_layer_sup = bekern_full.build_layer_ce_masks(
+                    z_labels, eff_layer_masks, vocab_size=v_z
+                )
+                z_suppress_bv = z_layer_sup
+                z_labels = torch.where(
+                    z_tgt_mask,
+                    z_labels,
+                    torch.full_like(z_labels, pad_id_z),
+                )
             if eff_mask_expr is not None:
-                v_z = int(z_logits.shape[-1])
                 m_expr_z = (
                     eff_mask_expr.to(device=z_logits.device, dtype=torch.bool)
                     if isinstance(eff_mask_expr, torch.Tensor)
                     else torch.as_tensor(eff_mask_expr, device=z_logits.device, dtype=torch.bool)
                 ).view(-1)
                 expr_col_z = _get_expr_ce_mask_col(v_z, z_logits.device)
-                expr_mask_btv = (m_expr_z.unsqueeze(1) & expr_col_z.unsqueeze(0)).unsqueeze(1)
-                z_logits = torch.where(
-                    expr_mask_btv,
-                    z_logits.new_full((), -1e30, dtype=torch.float32),
-                    z_logits.float(),
-                )
+                expr_sup_bv = m_expr_z.unsqueeze(1) & expr_col_z.unsqueeze(0)
+                z_suppress_bv = expr_sup_bv if z_suppress_bv is None else (z_suppress_bv | expr_sup_bv)
                 safe_t_z = z_labels.clamp(min=0, max=max(0, v_z - 1))
                 is_expr_z = (z_labels >= 0) & (z_labels < v_z) & expr_col_z[safe_t_z]
                 z_labels = torch.where(
                     m_expr_z.unsqueeze(1) & is_expr_z,
                     torch.full_like(z_labels, pad_id_z),
                     z_labels,
+                )
+            if z_suppress_bv is not None:
+                z_logits = torch.where(
+                    z_suppress_bv.unsqueeze(1),
+                    z_logits.new_full((), -1e30, dtype=torch.float32),
+                    z_logits.float(),
                 )
             z_loss = compute_logit_z_loss(z_logits, z_labels, ignore_index=pad_id_z)
             losses["logit_z_loss"] = z_loss
@@ -3754,6 +3864,7 @@ def forward_and_loss_v2(
             and (ref_m is teacher_v1)
             and int(teacher_max_dim) == 0
             and bool(pseudo_idx_list)
+            and (not run_cass)
         )
         if eff_kd_alpha > 0.0:
             used_cache = False
@@ -3950,7 +4061,8 @@ def forward_and_loss_v2(
                     ref_keep_ratio = float(getattr(model.cfg, "max_keep_ratio", 0.45))
                     with torch.inference_mode():
                         ref_imgs = images.index_select(0, p_idx)
-                        ref_tgt_in = tgt_in.index_select(0, p_idx)
+                        eff_tgt_in = dec_in if run_cass else tgt_in
+                        ref_tgt_in = eff_tgt_in.index_select(0, p_idx)
                         if use_ema_ref:
                             assert pseudo_ref_ema is not None
                             was_training = model.training
@@ -5046,16 +5158,38 @@ def _bekern_header_info(beks: Any) -> Tuple[int, bool]:
     n_sd = 0
     n_clef = 0
     has_perc_tab = False
+    in_header = True
     for tok in toks:
-        if tok == "<sys>" or tok == "<staff>" or tok.startswith("=") or tok in ("bar", "barline") or tok.startswith("bar-"):
-            break
-        if tok == "<staff-def>":
-            n_sd += 1
-        elif tok.startswith("clef-"):
-            n_clef += 1
-            tok_lo = tok.lower()
-            if tok_lo.startswith("clef-perc") or tok_lo.startswith("clef-tab"):
+        if in_header and (
+            tok == "<sys>"
+            or tok == "<staff>"
+            or tok.startswith("=")
+            or tok in ("bar", "barline")
+            or tok.startswith("bar-")
+        ):
+            if has_perc_tab:
+                break
+            in_header = False
+            continue
+        tok_lo = tok.lower()
+        if in_header:
+            if tok == "<staff-def>":
+                n_sd += 1
+            elif tok_lo.startswith("clef-"):
+                n_clef += 1
+                if (
+                    tok_lo.startswith("clef-p-")
+                    or tok_lo.startswith("clef-t-")
+                    or tok_lo.startswith("clef-perc")
+                    or tok_lo.startswith("clef-tab")
+                ):
+                    has_perc_tab = True
+            elif tok_lo.startswith("fret-"):
                 has_perc_tab = True
+        else:
+            if tok_lo.startswith("fret-"):
+                has_perc_tab = True
+                break
     res = (n_sd if n_sd > 0 else n_clef, has_perc_tab)
     if cache_key is not None:
         if len(_BEKERN_HEADER_INFO_CACHE) >= 131072:
@@ -5111,6 +5245,13 @@ def classify_fullpage_bucket_v2(
         return _get_hdr_info()[1]
 
     if split_iter24_buckets and base not in ("real_hw", "synth_hw"):
+        if split_iter29_buckets and (
+            dom in ("printed_tails", "printed_tails_perc_tab")
+            or "iter24_printed_tails" in p_str
+            or "printed_tails" in p_str
+            or "cutaway" in p_str
+        ):
+            return "printed_tails_perc_tab"
         if (
             dom == "orchestral_8plus"
             or "iter24_orchestral_boost" in p_str
@@ -5119,13 +5260,7 @@ def classify_fullpage_bucket_v2(
         ):
             return "orchestral_8plus"
         if split_iter29_buckets:
-            if (
-                dom in ("printed_tails", "printed_tails_perc_tab")
-                or "iter24_printed_tails" in p_str
-                or "printed_tails" in p_str
-                or "cutaway" in p_str
-                or _get_hdr_perc_tab()
-            ):
+            if _get_hdr_perc_tab():
                 return "printed_tails_perc_tab"
         elif (
             not split_iter28_buckets
@@ -6722,8 +6857,7 @@ def run_train_v2(args: argparse.Namespace) -> Dict[str, Any]:
         saved_opt_states = resume_ckpt.get("optimizer_states")
         if isinstance(saved_opt_states, list) and len(saved_opt_states) == len(opt.optimizers):
             try:
-                for o_inst, o_sd in zip(opt.optimizers, saved_opt_states):
-                    o_inst.load_state_dict(o_sd)
+                _restore_optimizer_states_preserving_lr_scale(opt.optimizers, saved_opt_states)
                 print(
                     f"[UniOMRv2 resume] restored {len(saved_opt_states)} optimizer state(s) "
                     f"(mode={resume_ckpt.get('optimizer_mode', opt.mode)})",

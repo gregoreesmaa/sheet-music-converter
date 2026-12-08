@@ -433,7 +433,10 @@ class MixStyle2d(nn.Module):
         x_normed = (x - mu_d) / sig_d
 
         lmda = self._sample_beta((B, 1, 1, 1), device=x.device, dtype=x.dtype)
-        perm = torch.randperm(B, device=x.device)
+        if B == 2:
+            perm = torch.tensor([1, 0], device=x.device, dtype=torch.long)
+        else:
+            perm = torch.randperm(B, device=x.device)
         mu_mix = mu_d * lmda + mu_d[perm] * (1.0 - lmda)
         sig_mix = sig_d * lmda + sig_d[perm] * (1.0 - lmda)
         return x_normed * sig_mix + mu_mix
@@ -5644,8 +5647,8 @@ def _resize_fullpage_pil(
         target_max = min(int(min_max_dim), int(fullpage_max_dim))
         if target_max > max_side:
             scale = float(target_max) / float(max_side)
-            target_w = max(16, min(int(fullpage_max_dim), int(round(orig_w * scale))))
-            target_h = max(16, min(int(fullpage_max_dim), int(round(orig_h * scale))))
+            target_w = _round_mult16(int(round(orig_w * scale)), min_val=16, max_val=int(fullpage_max_dim))
+            target_h = _round_mult16(int(round(orig_h * scale)), min_val=16, max_val=int(fullpage_max_dim))
             rgb = img if img.mode == "RGB" else img.convert("RGB")
             return rgb.resize((target_w, target_h), Image.Resampling.LANCZOS)
     scale = min(1.0, float(fullpage_max_dim) / float(max_side))

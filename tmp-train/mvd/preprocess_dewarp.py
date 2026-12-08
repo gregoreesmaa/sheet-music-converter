@@ -160,8 +160,12 @@ def crop_dark_borders(
             "crop_ms": round((time.perf_counter() - t0) * 1000.0, 2),
         }
 
-    ys = np.where(paper_mask.any(axis=1))[0]
-    xs = np.where(paper_mask.any(axis=0))[0]
+    ys = np.where(paper_mask.mean(axis=1) >= 0.02)[0]
+    if ys.size == 0:
+        ys = np.where(paper_mask.any(axis=1))[0]
+    xs = np.where(paper_mask.mean(axis=0) >= 0.02)[0]
+    if xs.size == 0:
+        xs = np.where(paper_mask.any(axis=0))[0]
     y0_p, y1_p = int(ys[0]), int(ys[-1]) + 1
     x0_p, x1_p = int(xs[0]), int(xs[-1]) + 1
 
@@ -541,7 +545,7 @@ def oemer_staffline_vertical_dewarp(
     }
 
 
-DEFAULT_DEWARP_2D_MAX_DY_GUARD_PX = 24.0
+DEFAULT_DEWARP_2D_MAX_DY_GUARD_PX = 40.0
 DEFAULT_DEWARP_2D_MAX_DY_GUARD_FRAC = 0.03
 
 

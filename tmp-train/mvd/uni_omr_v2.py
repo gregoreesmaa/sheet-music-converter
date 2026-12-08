@@ -580,6 +580,9 @@ class UniOMRv2Config:
     siglip2_pretrained: bool = True
     siglip2_vision_config: Optional[Dict[str, Any]] = None
 
+    # Opt-in interior-percentile dark-border thresholding in InkTokenRouterV2 (default False for parity)
+    percentile_border_thr: bool = False
+
     # Model iteration number: bump on EVERY model change. Stamped into every
     # checkpoint; --resume refuses cross-iteration continuation (warm-start
     # across iterations via --init-from instead). Legacy presets leave 0.
@@ -662,6 +665,7 @@ class UniOMRv2Config:
             float(self.rope_coord_scale_y) if self.rope_coord_scale_y is not None else None
         )
         self.staff_geometry_field = bool(self.staff_geometry_field)
+        self.percentile_border_thr = bool(self.percentile_border_thr)
 
     def resolved_pad_id(self) -> int:
         """Return explicit ``pad_id`` if set, else bekern-full/legacy fallback."""
@@ -1837,8 +1841,9 @@ class InkTokenRouterV2(nn.Module):
         When ``percentile_border_thr=True`` (``EXP-V3-10 Phase A``), replaces
         the fixed ``0.22/0.35`` caps with interior-relative thresholds derived
         from the 75th-percentile luma of the central ``[20%:80%, 20%:80%]``
-        interior paper crop: ``dark_thr = clamp(0.35 * p75_interior, 0.05, 0.45)``
-        and ``bright_thr = clamp(0.45 * p75_interior, 0.08, 0.45)``.
+        interior paper crop: ``dark_thr = clamp(0.35 * p75_interior, 0.05, 0.22)``
+        and ``bright_thr = clamp(0.45 * p75_interior, 0.08, 0.35)`` (capped at the
+        default ceiling so bright parchment notation is never crushed).
         """
         if images.shape[1] == 3:
             luma = images[:, 0:1].to(torch.float32) * 0.299
@@ -1864,8 +1869,8 @@ class InkTokenRouterV2(nn.Module):
             else:
                 k75 = max(1, min(n_int, int(round(0.75 * max(0, n_int - 1))) + 1))
                 p75_int = torch.kthvalue(interior_flat, k=k75, dim=1).values.view(-1, 1, 1, 1)
-            dark_thr = torch.clamp(0.35 * p75_int, min=0.05, max=0.45)
-            bright_thr = torch.clamp(0.45 * p75_int, min=0.08, max=0.45)
+            dark_thr = torch.clamp(0.35 * p75_int, min=0.05, max=0.22)
+            bright_thr = torch.clamp(0.45 * p75_int, min=0.08, max=0.35)
         else:
             luma_flat = luma_ds.flatten(1)
             n_ds = luma_flat.shape[1]
@@ -2275,6 +2280,7 @@ class HybridAxialMergerEncoder(nn.Module):
             vrfm_band_alpha=cfg.vrfm_band_alpha,
             adaptive_ink_target=bool(getattr(cfg, "adaptive_ink_target", False)),
             patch_stride_hw=(8, 16) if aniso_merger else (16, 16),
+            percentile_border_thr=bool(getattr(cfg, "percentile_border_thr", False)),
         )
 
         self.rope2d = AspectNormalizedRoPE2D(

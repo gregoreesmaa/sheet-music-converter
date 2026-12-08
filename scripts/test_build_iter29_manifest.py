@@ -118,3 +118,34 @@ def test_iter29_pinned_tail_restore_mask_expressive_ce_and_certified_replacement
     sym_r = [r for r in rows if r.get("source_id") == "sym:1"][0]
     assert nifc_r.get("mask_expressive_ce") is True
     assert not sym_r.get("mask_expressive_ce")
+
+
+def test_c35c_should_mask_expressive_ce_recognizes_hairpin(tmp_path: Path) -> None:
+    """C3.5(c): NIFC/Polona rows containing hairpin-* tokens must NOT be masked."""
+    bk_hairpin = _make_bk(
+        tmp_path / "nifc_hairpin.txt",
+        "<schema:full> <part> <staff-def> clef-G-2 key+0 time-4-4 hairpin-cresc-start voice-1 quarter C 4 bar\n",
+    )
+    bk_plain = _make_bk(
+        tmp_path / "nifc_plain.txt",
+        "<schema:full> <part> <staff-def> clef-G-2 key+0 time-4-4 voice-1 quarter C 4 bar\n",
+    )
+    row = {"domain": "real_hw_gold", "image": "D:/tmp/nifc/chopin_p01.jpg", "source_id": "nifc:42"}
+    assert b29.should_mask_expressive_ce(row, [str(bk_hairpin)]) is False
+    assert b29.should_mask_expressive_ce(row, [str(bk_plain)]) is True
+
+
+def test_c35c_compute_rare_notation_gates_counts_v4wave03_cutaway_from_image_source(tmp_path: Path) -> None:
+    """C3.5(c): compute_rare_notation_gates must detect cutaway from image/source/source_id."""
+    bk_plain = _make_bk(
+        tmp_path / "plain.txt",
+        "<schema:full> <part> <staff-def> clef-G-2 key+0 time-4-4 voice-1 quarter C 4 bar\n",
+    )
+    rows = [
+        {"image": "D:/tmp/v4wave03_cutaway/score_01.jpg", "bekerns": [str(bk_plain)], "domain": "printed"},
+        {"image": "D:/tmp/other/score_02.jpg", "source": "v4wave03_cutaway", "bekerns": [str(bk_plain)], "domain": "printed"},
+        {"image": "D:/tmp/other/score_03.jpg", "source_id": "cutaway_lily_03", "bekerns": [str(bk_plain)], "domain": "printed"},
+        {"image": "D:/tmp/other/score_04.jpg", "bekerns": [str(bk_plain)], "domain": "printed"},
+    ]
+    res = b29.compute_rare_notation_gates(rows)
+    assert res["counts"]["cutaway_pages"] == 3

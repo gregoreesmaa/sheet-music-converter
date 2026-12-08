@@ -118,7 +118,7 @@ _DUR_DIVISIONS: Dict[str, Tuple[int, str]] = {
 # 1. Exact Symbolic Process Verifier (R_sym)
 # ---------------------------------------------------------------------------
 
-def detect_sys_loop(tokens: Sequence[str], max_systems: int = 18) -> bool:
+def detect_sys_loop(tokens: Sequence[str], max_systems: int = grammar.MAX_SYSTEMS) -> bool:
     """Detect degenerate ``<sys>``-level repetition loops or excessive system counts.
 
     Triggers if:
@@ -268,19 +268,22 @@ def find_assembly_serialize_bin() -> Optional[Path]:
 
 _DV_TEXT_SPAN_OPENS = frozenset(("<sys_lyr>", "<harm>", "<tempo>", "<dir>", "<reh>", "<fb>", "<part_name>"))
 _DV_TEXT_SPAN_CLOSE = "</text_span>"
+_DV_ALL_TEXT_OPENS = _DV_TEXT_SPAN_OPENS | grammar.TEXT_TAG_OPENS
+_DV_ALL_TEXT_CLOSES = frozenset((_DV_TEXT_SPAN_CLOSE, grammar.TXT_CLOSE))
 
 
 def _count_chunk_measures(chunk: Sequence[str]) -> int:
-    # Filter out Layer-3 text span payloads and <schema:*> tokens so end-of-system
+    # Filter out Layer-3 text span payloads (</text_span>), legacy text tags
+    # (<txt>/<lyr>/... </txt>), and <schema:*> tokens so end-of-system
     # lyrics/text after the final barline never over-count measures.
     music_toks: List[str] = []
     in_span = False
     for t in chunk:
         if in_span:
-            if t == _DV_TEXT_SPAN_CLOSE:
+            if t in _DV_ALL_TEXT_CLOSES:
                 in_span = False
             continue
-        if t in _DV_TEXT_SPAN_OPENS:
+        if t in _DV_ALL_TEXT_OPENS:
             in_span = True
             continue
         if t.startswith("<schema:"):

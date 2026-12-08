@@ -1037,6 +1037,7 @@ def _apply_decode_guard_logits(
     bar_rest_id: Optional[int] = None,
     sys_id: Optional[int] = None,
     staff_id: Optional[int] = None,
+    allow_sys: bool = True,
 ) -> torch.Tensor:
     """Apply active decode-guard penalties to a 1D ``(V,)`` logit vector (no-op when inactive)."""
     if guard_state is None:
@@ -1047,6 +1048,7 @@ def _apply_decode_guard_logits(
         bar_rest_id=bar_rest_id,
         sys_id=sys_id,
         staff_id=staff_id,
+        allow_sys=allow_sys,
     )
     if not penalties:
         return logits_1d
@@ -1418,6 +1420,7 @@ def generate_constrained(
                         bar_rest_id=bar_rest_id,
                         sys_id=sys_id,
                         staff_id=staff_id,
+                        allow_sys=(states[b].can_emit_sys() if states[b] is not None else True),
                     )
                     if guards is not None
                     else step_logits[b]
@@ -1671,6 +1674,7 @@ def generate_conf_gated_ilms(
                     bar_rest_id=bar_rest_id,
                     sys_id=sys_id,
                     staff_id=staff_id,
+                    allow_sys=(state.can_emit_sys() if (use_grammar and state is not None) else True),
                 )
             if _text_open_ids_list and gate_probs is not None and int(gate_probs.numel()) > 0:
                 lo = _apply_text_mode_gate_logits(
@@ -2030,6 +2034,11 @@ def generate_mtp_spec(
                     bar_rest_id=bar_rest_id,
                     sys_id=sys_id,
                     staff_id=staff_id,
+                    allow_sys=(
+                        states[b].can_emit_sys()
+                        if (use_grammar and states is not None and states[b] is not None)
+                        else True
+                    ),
                 )
                 if guards is not None
                 else step_logits[b]
@@ -2703,7 +2712,7 @@ def generate_beam(
             has_gate = bool(_text_open_ids_list and step_gate_probs is not None)
             if has_guard or has_gate:
                 adj_rows = []
-                for i, (_, _, _, beam_guard, _, _) in enumerate(active_beams):
+                for i, (_, _, beam_state, beam_guard, _, _) in enumerate(active_beams):
                     row_l = (
                         _apply_decode_guard_logits(
                             step_logits[i],
@@ -2713,6 +2722,11 @@ def generate_beam(
                             bar_rest_id=bar_rest_id,
                             sys_id=sys_id,
                             staff_id=staff_id,
+                            allow_sys=(
+                                beam_state.can_emit_sys()
+                                if (use_grammar and beam_state is not None)
+                                else True
+                            ),
                         )
                         if has_guard
                         else step_logits[i]
@@ -2975,6 +2989,22 @@ def _system_canonical_body(sys_toks: Sequence[str]) -> List[str]:
     return body
 
 
+def _last_music_token(sys_toks: Sequence[str]) -> Optional[str]:
+    """Return the last token outside Layer-3 text spans (``<text_open>...</text_span>``)."""
+    last_tok: Optional[str] = None
+    in_span = False
+    for t in sys_toks:
+        if t in bekern_full.TEXT_SPAN_OPEN_TOKENS:
+            in_span = True
+            continue
+        if in_span:
+            if t == bekern_full.TEXT_SPAN_CLOSE_TOKEN:
+                in_span = False
+            continue
+        last_tok = t
+    return last_tok
+
+
 def truncate_duplicate_trailing_systems(
     pred_toks: Sequence[str],
     sim_threshold: float = 0.90,
@@ -2989,7 +3019,8 @@ def truncate_duplicate_trailing_systems(
          than ``earlier_body`` and matches ``earlier_body[:len(last_body)]`` at ``>= prefix_sim_threshold``
          -> drop trailing.
       3. Longer/more-complete trailing repeat (e.g. ``sim50_36`` where S2 is a fuller repeat of S1):
-         ``last_body`` is longer than ``earlier_body`` and ``last_body[:len(earlier_body)]`` matches
+         ``last_body`` is longer than ``earlier_body`` (adjacent ``idx == len(chunks) - 2`` and
+         ``len(prev_body) >= 16``) and ``last_body[:len(earlier_body)]`` matches
          ``earlier_body`` at ``>= prefix_sim_threshold`` -> keep the longer ``last`` and drop the
          shorter ``earlier`` (preserving any leading ``<schema:full>`` token on chunk 0).
     """
@@ -3011,7 +3042,8 @@ def truncate_duplicate_trailing_systems(
     while len(chunks) >= 2:
         prev = chunks[-2]
         last = chunks[-1]
-        if not prev or prev[-1] not in grammar.BAR_LIKES:
+        last_prev_tok = _last_music_token(prev)
+        if last_prev_tok is None or last_prev_tok not in grammar.BAR_LIKES:
             break
         last_body = _system_canonical_body(last)
         if len(last_body) < 8 or not any(t in grammar.STEPS for t in last_body):
@@ -3040,8 +3072,8 @@ def truncate_duplicate_trailing_systems(
                 if pref_ratio >= float(prefix_sim_threshold):
                     action = ("drop_last", idx)
                     break
-            # Case 3: last is a MORE-COMPLETE repeat of earlier -> drop the shorter earlier copy
-            else:
+            # Case 3: last is a MORE-COMPLETE repeat of adjacent earlier -> drop the shorter earlier copy
+            elif idx == len(chunks) - 2 and len(prev_body) >= 16:
                 pref_ratio = difflib.SequenceMatcher(
                     None, last_body[: len(prev_body)], prev_body, autojunk=False
                 ).ratio()

@@ -26,7 +26,9 @@ _NON_TEXT_STRUCT_TAGS = frozenset(
         "<part>",
         "<group>",
         "<transpose>",
+        "<pickup>",
         "<multirest>",
+        "<inst-change>",
         "<chord>",
         "<ossia>",
         "<cue>",
@@ -116,6 +118,7 @@ class DecodeGuardConfig:
             or (self.max_sys_overrun is not None and int(self.max_sys_overrun) >= 0)
             or (self.safe_sys_ceil_overrun is not None and int(self.safe_sys_ceil_overrun) >= 0)
             or float(self.soft_sys_overrun_penalty) > 0.0
+            or int(self.max_in_sys_measure_repeat) > 0
         )
 
     @property
@@ -319,7 +322,14 @@ class DecodeGuardState:
             self.cfg.header_staff_cap_margin is not None
             and int(self.cfg.header_staff_cap_margin) >= 0
         ):
-            base_staves = max(self.declared_header_staves, self.sys1_staves)
+            # During Measure 1 of System 1 (sys1_staves == 0), only trust
+            # declared_header_staves when explicit <staff-def> tokens were seen;
+            # inline-clef legacy bekern emits one clef per staff inline so
+            # clef-count heuristics would otherwise amputate Staff 3+ in Bar 1.
+            if self.cur_sys_staff_defs > 0 or self.sys1_staves > 0:
+                base_staves = max(self.declared_header_staves, self.sys1_staves)
+            else:
+                base_staves = 0
             if base_staves > 0:
                 caps.append(base_staves + int(self.cfg.header_staff_cap_margin))
         return min(caps) if caps else None
@@ -365,6 +375,7 @@ class DecodeGuardState:
         bar_rest_id: Optional[int] = None,
         sys_id: Optional[int] = None,
         staff_id: Optional[int] = None,
+        allow_sys: bool = True,
     ) -> Dict[int, float]:
         """Return ``{token_id: penalty}`` to subtract from step logits (negative boosts)."""
         penalties: Dict[int, float] = {}
@@ -412,7 +423,8 @@ class DecodeGuardState:
         if self.should_break_consec_rest_bar_loop() and self.cfg.consec_rest_loop_break_boost > 0.0:
             boost = float(self.cfg.consec_rest_loop_break_boost)
             want_sys = (
-                sys_id is not None
+                bool(allow_sys)
+                and sys_id is not None
                 and not self.should_suppress_sys()
                 and not self.should_soft_penalize_sys()
                 and (
@@ -437,7 +449,8 @@ class DecodeGuardState:
         if self.should_break_in_sys_measure_loop() and self.cfg.in_sys_loop_break_boost > 0.0:
             boost = float(self.cfg.in_sys_loop_break_boost)
             want_sys = (
-                sys_id is not None
+                bool(allow_sys)
+                and sys_id is not None
                 and not self.should_suppress_sys()
                 and (
                     self.expected_sys_count is None

@@ -900,7 +900,12 @@ def generate_with_bar_kv_rewind(
         except Exception:
             _sys_cnt_pred = None
     guard_state: Optional[decode_flags.DecodeGuardState] = (
-        decode_flags.DecodeGuardState(decode_guard_cfg, expected_sys=_sys_cnt_pred)
+        decode_flags.DecodeGuardState(
+            decode_guard_cfg,
+            expected_sys_count=_sys_cnt_pred,
+            expected_from_sys_count_pred=(_sys_cnt_pred is not None),
+            max_len=max_len,
+        )
         if decode_guard_cfg is not None
         else None
     )
@@ -993,12 +998,18 @@ def generate_with_bar_kv_rewind(
                     if torch.isfinite(cand_logits).any():
                         step_logits = cand_logits
             if guard_state is not None:
+                _allow_sys = (
+                    monitor.grammar_state.can_emit_sys()
+                    if (use_grammar and monitor.grammar_state is not None)
+                    else True
+                )
                 _pens = guard_state.logit_penalties(
                     eos_id=eos_id,
                     rest_ids=_guard_rest_ids,
                     bar_rest_id=_guard_bar_rest_id,
                     sys_id=_guard_sys_id,
                     staff_id=_guard_staff_id,
+                    allow_sys=_allow_sys,
                 )
                 if _pens:
                     step_logits = step_logits.clone()

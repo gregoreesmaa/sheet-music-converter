@@ -107,7 +107,10 @@ TIME_DEN_DIGITS = frozenset(['1', '2', '3', '4', '6', '8'])
 
 # Opt-in Gate-D percussion/tab token families (gated behind
 # ``PrefixState(allow_percussion_tab=True)``; never active in Gate A-C).
-TAB_CLEFS = frozenset(['clef-TAB-5', 'clef-TAB-4', 'clef-TAB-6'])
+TAB_CLEFS = frozenset([
+    'clef-TAB-5', 'clef-TAB-4', 'clef-TAB-6',
+    'clef-T-2', 'clef-T-4', 'clef-T-5', 'clef-T-6',
+])
 UNPITCHED = 'unpitched'
 SLASH_MARKS = frozenset(['slash-start', 'slash-stop'])
 NOTEHEADS = frozenset(['nh-x', 'nh-diamond', 'nh-slash', 'nh-triangle',

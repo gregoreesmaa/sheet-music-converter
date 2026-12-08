@@ -199,16 +199,21 @@ def test_header_staff_cap_preserves_cutaway_expanding_and_midbar_clef():
         st.update("<staff>")
     st.update("bar")
 
-    # Expanding score: System 1 = 2 staves (piano intro), System 2 = 3 staves (voice enters).
+    # Expanding score (legacy inline-clef, no <staff-def>): System 1 = 2 staves, System 2 = 3 staves.
+    # During Measure 1 of System 1 without <staff-def>, header_staff_cap_margin stays inactive
+    # (so inline-clef 3+-staff scores never have Staff 3+ amputated before Bar 1 ends); once Bar 1
+    # closes (sys1_staves=2), the cap engages cleanly.
     st_exp = DF.DecodeGuardState(cfg)
     for _ in range(2):
         st_exp.update("clef-G-2")
     assert st_exp.declared_header_staves == 2
-    assert st_exp.effective_max_staves_per_measure() == 3
+    assert st_exp.effective_max_staves_per_measure() is None
     st_exp.update("C")
     st_exp.update("<staff>")
     st_exp.update("C")
     st_exp.update("bar")
+    assert st_exp.sys1_staves == 2
+    assert st_exp.effective_max_staves_per_measure() == 3
     st_exp.update("<sys>")
     for _ in range(3):
         st_exp.update("clef-G-2")

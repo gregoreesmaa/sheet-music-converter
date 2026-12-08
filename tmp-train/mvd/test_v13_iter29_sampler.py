@@ -309,3 +309,106 @@ def test_v13_iter29_cutaway_routes_to_printed_tails_perc_tab(tmp_path: Path):
         assert counts2["printed_tails_perc_tab"] == 2
         assert counts2["non_musescore_engraved"] == 1
         assert counts2["synth_hw_3plus"] == 1
+
+
+def test_c31_bekern_header_info_full_vocab_perc_tab_and_fret():
+    """C3.1: _bekern_header_info detects FULL_VOCAB clef-p-*, clef-T-* (case-insensitive),
+    body fret-* tokens, and legacy clef-perc/clef-tab without false positives on pitched scores.
+    """
+    bk_pitched = "<schema:full> <staff-def> clef-G-2 <staff-def> clef-F-4 <sys> <staff> quarter C 4 bar"
+    assert tv2._bekern_header_info([bk_pitched]) == (2, False)
+
+    bk_perc_p1 = "<schema:full> <staff-def> clef-p-1 time-4-4 <sys> <staff> quarter C 4 bar"
+    assert tv2._bekern_header_info([bk_perc_p1]) == (1, True)
+
+    bk_perc_p5 = "<schema:full> <staff-def> clef-P-5 time-4-4 <sys> <staff> quarter C 4 bar"
+    assert tv2._bekern_header_info([bk_perc_p5]) == (1, True)
+
+    bk_tab_t6 = "<schema:full> <staff-def> clef-T-6 time-4-4 <sys> <staff> quarter C 4 bar"
+    assert tv2._bekern_header_info([bk_tab_t6]) == (1, True)
+
+    bk_tab_t4_lower = "<schema:full> <staff-def> clef-t-4 time-4-4 <sys> <staff> quarter C 4 bar"
+    assert tv2._bekern_header_info([bk_tab_t4_lower]) == (1, True)
+
+    bk_fret_body = "<schema:full> <staff-def> clef-G-2 time-4-4 <sys> <staff> voice-1 fret-3 quarter C 4 bar"
+    assert tv2._bekern_header_info([bk_fret_body]) == (1, True)
+
+    bk_legacy_perc = "<schema:full> <staff-def> clef-perc time-4-4 bar"
+    assert tv2._bekern_header_info([bk_legacy_perc]) == (1, True)
+
+    bk_legacy_tab = "<schema:full> <staff-def> clef-TAB time-4-4 bar"
+    assert tv2._bekern_header_info([bk_legacy_tab]) == (1, True)
+
+
+def test_c31_cutaway_before_orchestral_8plus_and_orch_perc_preserved():
+    """C3.1: Explicit cutaway/printed_tails rows route to printed_tails_perc_tab BEFORE
+    orchestral_8plus even with >=8 staves, while >=8-staff orchestral scores with perc/tab
+    staves stay in orchestral_8plus (not drained), and <8-staff perc/tab routes to
+    printed_tails_perc_tab.
+    """
+    bk_10st = "<schema:full> " + " ".join("<staff-def> clef-G-2" for _ in range(10)) + " bar"
+    bk_10st_perc = (
+        "<schema:full> "
+        + " ".join("<staff-def> clef-G-2" for _ in range(9))
+        + " <staff-def> clef-p-5 bar"
+    )
+    bk_2st_tab = "<schema:full> <staff-def> clef-G-2 <staff-def> clef-T-6 bar"
+    bk_2st_fret = "<schema:full> <staff-def> clef-G-2 <sys> <staff> fret-0 quarter E 2 bar"
+
+    kw = dict(
+        split_archival_hw=True,
+        support_v3_buckets=True,
+        split_synth_hw_staves=True,
+        split_iter24_buckets=True,
+        split_iter28_buckets=True,
+        split_iter29_buckets=True,
+    )
+    # 1) Explicit cutaway >=8 staves -> printed_tails_perc_tab (NOT orchestral_8plus)
+    assert (
+        tv2.classify_fullpage_bucket_v2(
+            "D:/tmp/v4wave03_cutaway/mahler_cutaway_10st.jpg",
+            "printed",
+            beks=[bk_10st],
+            **kw,
+        )
+        == "printed_tails_perc_tab"
+    )
+    # 2) Explicit printed_tails >=8 staves -> printed_tails_perc_tab
+    assert (
+        tv2.classify_fullpage_bucket_v2(
+            "D:/tmp/iter24_printed_tails/orch_tail_10st.jpg",
+            "printed",
+            beks=[bk_10st],
+            **kw,
+        )
+        == "printed_tails_perc_tab"
+    )
+    # 3) Regular orchestral >=8 staves with clef-p-5 -> stays orchestral_8plus (not drained!)
+    assert (
+        tv2.classify_fullpage_bucket_v2(
+            "D:/tmp/orch/beethoven_sym9_p01.jpg",
+            "printed",
+            beks=[bk_10st_perc],
+            **kw,
+        )
+        == "orchestral_8plus"
+    )
+    # 4) <8-staff tab (clef-T-6) and fret-* body -> printed_tails_perc_tab
+    assert (
+        tv2.classify_fullpage_bucket_v2(
+            "/content/data/s00/p_tab.jpg",
+            "printed",
+            beks=[bk_2st_tab],
+            **kw,
+        )
+        == "printed_tails_perc_tab"
+    )
+    assert (
+        tv2.classify_fullpage_bucket_v2(
+            "/content/data/s00/p_fret.jpg",
+            "printed",
+            beks=[bk_2st_fret],
+            **kw,
+        )
+        == "printed_tails_perc_tab"
+    )

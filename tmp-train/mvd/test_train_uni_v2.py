@@ -1633,6 +1633,278 @@ class TestTrainUniV2(unittest.TestCase):
                 f"Expected non-zero grad on expr_ids when mask_expressive_ce=False (bekern_full={use_bf})",
             )
 
+    def test_c32_mixed_batch_per_row_pseudo_rkl_damp_struct_ce(self):
+        """C3.2: On mixed B=2 batches (1 clean + 1 real_hw_pseudo), pseudo_rkl_damp_struct_ce
+        must damp structural-token CE to 1.0 on the pseudo row while keeping struct_weight=3.0
+        on the clean row (exact match to manual per-row weighted CE on both bekern_full and legacy).
+        """
+        import copy
+        import bekern_full
+        import torch.nn.functional as F
+        from data import ID_TO_TOKEN
+        from train_uni_v2 import _is_struct_token, build_ce_token_weights
+
+        for use_bf, ls in ((True, 0.05), (False, 0.0), (False, 0.05)):
+            torch.manual_seed(320 + int(use_bf) * 10 + int(ls * 100))
+            cfg = build_v2_config("tiny", grad_checkpoint=False, dropout=0.0)
+            if use_bf:
+                cfg.bekern_full = True
+                cfg.vocab_size = bekern_full.FULL_VOCAB_SIZE
+            student = UniOMRv2Net(cfg)
+            student.eval()
+            ref = copy.deepcopy(student)
+            ref.eval()
+
+            id_to_tok = bekern_full.FULL_ID_TO_TOKEN if use_bf else ID_TO_TOKEN
+            struct_id = next(
+                int(tid) for tid, tok in id_to_tok.items() if _is_struct_token(tok) and int(tid) < cfg.vocab_size
+            )
+            non_struct_id = next(
+                int(tid)
+                for tid, tok in id_to_tok.items()
+                if (not _is_struct_token(tok)) and 4 <= int(tid) < 100
+            )
+            bos_id = cfg.resolved_bos_id()
+            pad_id = cfg.resolved_pad_id()
+
+            images = torch.rand((2, 3, 64, 96), dtype=torch.float32)
+            # Identical sequences on row 0 (clean printed) and row 1 (real_hw_pseudo)
+            seq = torch.tensor(
+                [
+                    [bos_id, non_struct_id, struct_id, non_struct_id, struct_id, pad_id],
+                    [bos_id, non_struct_id, struct_id, non_struct_id, struct_id, pad_id],
+                ],
+                dtype=torch.long,
+            )
+            lm = (
+                torch.tensor([bekern_full.SCHEMA_LAYER_BITS["full"], bekern_full.SCHEMA_LAYER_BITS["full"]], dtype=torch.long)
+                if use_bf
+                else None
+            )
+
+            losses_damped, out_d = forward_and_loss_v2(
+                student,
+                images,
+                seq,
+                cass_prob=0.0,
+                label_smoothing=ls,
+                mtp_loss_weight=0.0,
+                struct_token_loss_weight=3.0,
+                pseudo_struct_rkl_weight=0.25,
+                pseudo_ref_model=ref,
+                pseudo_rkl_damp_struct_ce=True,
+                domains=["printed", "real_hw_pseudo"],
+                layer_masks=lm,
+                device=torch.device("cpu"),
+            )
+            losses_undamped, _ = forward_and_loss_v2(
+                student,
+                images,
+                seq,
+                cass_prob=0.0,
+                label_smoothing=ls,
+                mtp_loss_weight=0.0,
+                struct_token_loss_weight=3.0,
+                pseudo_struct_rkl_weight=0.25,
+                pseudo_ref_model=ref,
+                pseudo_rkl_damp_struct_ce=False,
+                domains=["printed", "real_hw_pseudo"],
+                layer_masks=lm,
+                device=torch.device("cpu"),
+            )
+
+            # Exact manual per-row CE reference
+            logits = out_d["logits"].detach().float()
+            tgt_out = seq[:, 1:]
+            w_clean = build_ce_token_weights(cfg.vocab_size, struct_weight=3.0, dtype=torch.float32)
+            w_pseudo = build_ce_token_weights(cfg.vocab_size, struct_weight=1.0, dtype=torch.float32)
+            lp = F.log_softmax(logits, dim=-1)
+            nll = -lp.gather(-1, tgt_out.clamp(min=0).unsqueeze(-1)).squeeze(-1)
+            valid = (tgt_out != pad_id).float()
+            if use_bf:
+                # bekern_full uses _active_class_label_smoothed_ce: per_tok = (1-ls)*nll + ls*(-lp.mean(-1))
+                per_tok = (1.0 - ls) * nll + ls * (-lp.mean(dim=-1))
+                w_row0 = w_clean[tgt_out[0]] * valid[0]
+                w_row1 = w_pseudo[tgt_out[1]] * valid[1]
+                expected_ce = ((per_tok[0] * w_row0).sum() + (per_tok[1] * w_row1).sum()) / (w_row0.sum() + w_row1.sum())
+            else:
+                # standard F.cross_entropy: ((1-ls)*nll*w[y] + ls*(-(lp*w).mean(-1)))*valid / sum(w[y]*valid)
+                w_row0 = w_clean[tgt_out[0]] * valid[0]
+                w_row1 = w_pseudo[tgt_out[1]] * valid[1]
+                num0 = ((1.0 - ls) * nll[0] * w_row0 + ls * (-(lp[0] * w_clean).mean(dim=-1)) * valid[0]).sum()
+                num1 = ((1.0 - ls) * nll[1] * w_row1 + ls * (-(lp[1] * w_pseudo).mean(dim=-1)) * valid[1]).sum()
+                expected_ce = (num0 + num1) / (w_row0.sum() + w_row1.sum())
+
+            self.assertAlmostEqual(
+                float(losses_damped["ce_loss"].item()),
+                float(expected_ce.item()),
+                places=5,
+                msg=f"Per-row damped CE mismatch (use_bf={use_bf}, ls={ls})",
+            )
+            self.assertNotAlmostEqual(
+                float(losses_damped["ce_loss"].item()),
+                float(losses_undamped["ce_loss"].item()),
+                places=4,
+                msg=f"Mixed-batch pseudo_rkl_damp_struct_ce had no effect (use_bf={use_bf}, ls={ls})",
+            )
+
+    def test_c32_cass_rkl_conditions_ref_on_dec_in(self):
+        """C3.2: When run_cass=True, KL-Lock must feed dec_in (not raw tgt_in) into the
+        reference model so student and ref condition on identical prefixes (yielding rkl_loss==0
+        when ref is an exact copy of student).
+        """
+        import copy
+        import bekern_full
+
+        torch.manual_seed(321)
+        cfg = build_v2_config("tiny", grad_checkpoint=False, dropout=0.0)
+        cfg.bekern_full = True
+        cfg.vocab_size = bekern_full.FULL_VOCAB_SIZE
+        student = UniOMRv2Net(cfg)
+        student.eval()
+        ref = copy.deepcopy(student)
+        ref.eval()
+
+        captured_ref_tgt_in = []
+        orig_ref_fwd = ref.forward
+
+        def _spy_ref_fwd(imgs, tgt_in, *args, **kwargs):
+            captured_ref_tgt_in.append(tgt_in.detach().clone())
+            return orig_ref_fwd(imgs, tgt_in, *args, **kwargs)
+
+        ref.forward = _spy_ref_fwd
+
+        bos_id = cfg.resolved_bos_id()
+        images = torch.rand((1, 3, 64, 96), dtype=torch.float32)
+        seq = torch.tensor([[bos_id, 10, 11, 12, 13, 14, 15, 16]], dtype=torch.long)
+
+        losses, out = forward_and_loss_v2(
+            student,
+            images,
+            seq,
+            cass_prob=1.0,
+            cass_batch_prob=1.0,
+            pseudo_struct_rkl_weight=0.25,
+            pseudo_ref_model=ref,
+            domains=["real_hw_pseudo"],
+            device=torch.device("cpu"),
+        )
+        self.assertEqual(len(captured_ref_tgt_in), 1)
+        dec_in = out["tgt_ids"]
+        # Sanity: CASS actually perturbed at least one token vs raw tgt_in
+        self.assertFalse(torch.equal(dec_in, seq[:, :-1]), "Expected CASS to corrupt at least 1 token")
+        # Ref MUST receive dec_in (identical prefix to student)
+        self.assertTrue(
+            torch.equal(captured_ref_tgt_in[0], dec_in),
+            "KL-Lock ref received raw tgt_in instead of CASS dec_in!",
+        )
+        # Since ref == student and prefixes match identically, RKL must be ~0
+        self.assertAlmostEqual(float(losses["pseudo_struct_rkl_loss"].item()), 0.0, places=6)
+
+    def test_c34_resume_preserves_pos2d_lr_scale(self):
+        """C3.4: Restoring optimizer state dicts on --resume must preserve current lr_scale
+        (e.g. --pos2d-lr-scale=0.1) instead of overwriting it with the checkpoint's lr_scale.
+        """
+        from train_uni_v2 import _restore_optimizer_states_preserving_lr_scale
+
+        torch.manual_seed(340)
+        cfg = build_v2_config("tiny", grad_checkpoint=False, dropout=0.0)
+        model = UniOMRv2Net(cfg)
+
+        # Checkpoint saved with pos2d_lr_scale=0.5 (same 2-group layout, different lr_scale)
+        opt_ckpt = build_optimizer_v2(
+            model, optimizer_name="adamw", lr=1e-4, device_type="cpu", pos2d_lr_scale=0.5
+        )
+        # Run 1 dummy step so optimizer state (exp_avg/exp_avg_sq) is populated
+        loss = sum(p.sum() for p in model.parameters())
+        loss.backward()
+        opt_ckpt.step()
+        opt_ckpt.zero_grad()
+        saved_states = [o.state_dict() for o in opt_ckpt.optimizers]
+
+        # Resume with a new CLI --pos2d-lr-scale=0.1
+        opt_resumed = build_optimizer_v2(
+            model, optimizer_name="adamw", lr=1e-4, device_type="cpu", pos2d_lr_scale=0.1
+        )
+        expected_scales = [
+            [pg.get("lr_scale", 1.0) for pg in o.param_groups] for o in opt_resumed.optimizers
+        ]
+        _restore_optimizer_states_preserving_lr_scale(opt_resumed.optimizers, saved_states)
+        restored_scales = [
+            [pg.get("lr_scale", 1.0) for pg in o.param_groups] for o in opt_resumed.optimizers
+        ]
+        self.assertEqual(restored_scales, expected_scales)
+        self.assertTrue(any(abs(sc - 0.1) < 1e-9 for grp in restored_scales for sc in grp))
+
+        # Direct 2-group AdamW test guaranteeing lr_scale preservation even if tiny cfg lacks pos2d_proj
+        p1 = torch.nn.Parameter(torch.randn(4, 4))
+        p2 = torch.nn.Parameter(torch.randn(4, 4))
+        o_old = torch.optim.AdamW([{"params": [p1], "lr": 1e-4, "lr_scale": 1.0}, {"params": [p2], "lr": 1e-4, "lr_scale": 1.0}])
+        (p1.sum() + p2.sum()).backward()
+        o_old.step()
+        sd_old = [o_old.state_dict()]
+
+        o_new = torch.optim.AdamW([{"params": [p1], "lr": 1e-4, "lr_scale": 1.0}, {"params": [p2], "lr": 1e-4, "lr_scale": 0.1}])
+        _restore_optimizer_states_preserving_lr_scale([o_new], sd_old)
+        self.assertEqual(o_new.param_groups[0]["lr_scale"], 1.0)
+        self.assertEqual(o_new.param_groups[1]["lr_scale"], 0.1)
+        # Verify optimizer state buffers (step) were genuinely restored
+        self.assertGreater(len(o_new.state), 0)
+
+    def test_c35b_logit_z_loss_masks_suppressed_layer3_columns(self):
+        """C3.5(b): On bekern_full rows with suppressed Layer-3 (e.g. v2a layer_mask),
+        compute_logit_z_loss must mask suppressed layer columns to -1e30 so z-loss leaks
+        EXACT 0.0 gradient into suppressed Layer-3 lm_head weights.
+        """
+        import bekern_full
+
+        torch.manual_seed(352)
+        cfg = build_v2_config("tiny", grad_checkpoint=False, dropout=0.0)
+        cfg.bekern_full = True
+        cfg.vocab_size = bekern_full.FULL_VOCAB_SIZE
+        student = UniOMRv2Net(cfg)
+        student.train()
+
+        v2a_bits = bekern_full.SCHEMA_LAYER_BITS["v2a"]
+        lm = torch.tensor([v2a_bits], dtype=torch.long)
+        _, suppress_mask = bekern_full.build_layer_ce_masks(
+            torch.zeros((1, 1), dtype=torch.long), lm, vocab_size=cfg.vocab_size
+        )
+        l3_suppressed_ids = suppress_mask[0].nonzero(as_tuple=False).squeeze(-1).tolist()
+        active_ids = (~suppress_mask[0]).nonzero(as_tuple=False).squeeze(-1).tolist()
+        self.assertGreater(len(l3_suppressed_ids), 20, "Expected Layer-3 suppressed token IDs")
+
+        bos_id = cfg.resolved_bos_id()
+        # Use only active tokens in tgt_in so tied tok_emb doesn't touch suppressed L3 rows
+        safe_active = [i for i in active_ids if i >= 4 and i < 100][:6]
+        seq = torch.tensor([[bos_id] + safe_active], dtype=torch.long)
+        images = torch.rand((1, 3, 64, 96), dtype=torch.float32)
+
+        student.zero_grad(set_to_none=True)
+        losses, _ = forward_and_loss_v2(
+            student,
+            images,
+            seq,
+            cass_prob=0.0,
+            label_smoothing=0.0,
+            mtp_loss_weight=0.0,
+            logit_z_loss_weight=1.0,
+            layer_masks=lm,
+            device=torch.device("cpu"),
+        )
+        self.assertIn("logit_z_loss", losses)
+        self.assertTrue(torch.isfinite(losses["logit_z_loss"]).item())
+        losses["logit_z_loss"].backward()
+        assert student.lm_head.weight.grad is not None
+        l3_grad_max = float(student.lm_head.weight.grad[l3_suppressed_ids].abs().max().item())
+        active_grad_max = float(student.lm_head.weight.grad[safe_active].abs().max().item())
+        self.assertEqual(
+            l3_grad_max,
+            0.0,
+            f"Expected exact 0.0 logit_z_loss grad on suppressed L3 columns, got {l3_grad_max}",
+        )
+        self.assertGreater(active_grad_max, 0.0)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
