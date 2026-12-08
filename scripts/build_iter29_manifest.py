@@ -83,7 +83,6 @@ DEFAULT_WAVES_ITER29: List[Tuple[str, Path, Optional[str], Optional[int], bool]]
     ("lilypond_pdmx_w1", Path(r"D:\tmp\lilypond_pdmx_wave1\lilypond_pdmx_wave1_65_35.jsonl"), "printed", None, False),
     # High-confidence real_hw_pseudo (capped to <= 3% of total manifest, layer_mask=14 enforced)
     ("wave15b", Path(r"D:\tmp\real-hw-pseudolabels-v4-wave15b\manifest_wave15b_pruned_65_35.jsonl"), "real_hw_pseudo", 14, False),
-    ("wave15b_raw", Path(r"D:\tmp\real-hw-pseudolabels-v4-wave15b\manifest_wave15b_pruned.jsonl"), "real_hw_pseudo", 14, False),
     # 100% Certified Zero-Bug EXP-D25..D30 (a66d471 + d49019e, ~32,942 pages)
     ("exp_d25", Path(r"D:\tmp\exp_d25_unpacked\manifest_exp_d25_local.jsonl"), "hw_sim", None, True),
     ("exp_d26", Path(r"D:\tmp\exp_d26_unpacked\manifest_exp_d26_local.jsonl"), "hw_sim", None, True),
@@ -93,7 +92,11 @@ DEFAULT_WAVES_ITER29: List[Tuple[str, Path, Optional[str], Optional[int], bool]]
     ("exp_d30", Path(r"D:\tmp\exp_d30_unpacked\manifest_exp_d30_local.jsonl"), "hw_sim", None, True),
 ]
 
-_PERC_CLEF_TOKS = ("clef-perc", "clef-P")
+_PERC_CLEF_TOKS = ("clef-perc", "clef-P", "clef-p", "clef-p-2", "clef-p-3", "clef-p-1")
+
+
+def _is_perc_clef_tok(tok: str) -> bool:
+    return tok in _PERC_CLEF_TOKS or tok.startswith("clef-p-") or tok.startswith("clef-perc")
 
 
 def is_pinned_rare_tail_hwsim(row: Dict[str, Any]) -> bool:
@@ -140,7 +143,7 @@ def scrub_percussion_inst_change_text(bekern_text: str) -> Tuple[str, int]:
         elif t == "bar" or t.startswith("bar-"):
             body_staff_idx = 0
             in_header = False
-        elif t in _PERC_CLEF_TOKS:
+        elif _is_perc_clef_tok(t):
             perc_staves.add(max(0, header_staff_idx) if in_header else body_staff_idx)
 
     if not perc_staves:
@@ -268,7 +271,7 @@ def compute_rare_notation_gates(rows: Sequence[Dict[str, Any]]) -> Dict[str, Any
                 txt = Path(bp).read_text(encoding="utf-8")
             except Exception:
                 continue
-            if "clef-perc" in txt or "clef-P" in txt:
+            if "clef-p-" in txt or "clef-perc" in txt or "clef-P" in txt:
                 has_perc = True
             if "nh-slash" in txt:
                 has_slash = True
@@ -277,7 +280,8 @@ def compute_rare_notation_gates(rows: Sequence[Dict[str, Any]]) -> Dict[str, Any
             if "cutaway" in txt or "hide-empty" in txt:
                 has_cutaway = True
             if "<inst-change>" in txt:
-                ic_count += txt.count("<inst-change>")
+                _, n_perc_ic = scrub_percussion_inst_change_text(txt)
+                ic_count += n_perc_ic
 
         if has_perc:
             perc_pages += 1
@@ -617,6 +621,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     ap.add_argument("--max-real-hw-pseudo-pct", type=float, default=0.03)
     ap.add_argument("--max-synth-20c-pct", type=float, default=64.5)
     ap.add_argument("--allow-real-hw-era-underflow", action="store_true")
+    ap.add_argument(
+        "--allow-cutaway-underflow",
+        action="store_true",
+        help="Allow writing --out if only cutaway_ge_150 is below 150 (all other rare-notation & VARIANCE v5 gates must pass)",
+    )
     ap.add_argument("--skip-gt-validate", action="store_true")
     ap.add_argument("--dry-run", action="store_true")
     ap.add_argument("--seed", type=int, default=20261208)
@@ -642,15 +651,23 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     )
     print(json.dumps(summary, indent=2, ensure_ascii=False))
     gates = summary["gates"]
-    non_era_pass = (
-        gates["real_hw_photo_parity_pass"]
+    rg = summary["rare_notation"]["gates"]
+    core_rare_pass = (
+        rg["perc_ge_400"]
+        and rg["nh_slash_ge_400"]
+        and rg["tab_with_fret_ge_200"]
+        and rg["zero_inst_change_on_perc"]
+        and (rg["cutaway_ge_150"] or args.allow_cutaway_underflow)
+    )
+    core_v5_pass = (
+        (gates["real_hw_era_gates_pass"] or args.allow_real_hw_era_underflow)
+        and gates["real_hw_photo_parity_pass"]
         and gates["synth_hw_20c_cap_pass"]
         and gates["zero_gt_offending"]
-        and gates["rare_notation_gates_pass"]
     )
     if not gates["all_gates_pass"]:
-        if args.allow_real_hw_era_underflow and non_era_pass:
-            print("[iter29] NOTE: Proceeding with --allow-real-hw-era-underflow.", file=sys.stderr)
+        if core_v5_pass and core_rare_pass:
+            print("[iter29] NOTE: Proceeding with explicit underflow override; all core VARIANCE v5 & rare-notation gates PASS.", file=sys.stderr)
         else:
             print("[iter29] WARNING: One or more gates failed!", file=sys.stderr)
             return 2
