@@ -27,7 +27,7 @@ def test_scrub_percussion_inst_change_only_on_perc_staff() -> None:
     # Multi-staff system: staff 0 is pitched treble (KEEP <inst-change>), staff 1 is clef-perc (SCRUB <inst-change>)
     txt = (
         "<schema:full> <part> <staff-def> clef-G-2 key+0 time-4-4 "
-        "<staff> clef-perc time-4-4 "
+        "<staff-def> clef-perc time-4-4 "
         "voice-1 <inst-change> quarter C 4 "
         "<staff> voice-1 <inst-change> quarter D 4 bar\n"
     )

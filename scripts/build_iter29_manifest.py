@@ -118,43 +118,64 @@ def scrub_percussion_inst_change_text(bekern_text: str) -> Tuple[str, int]:
         return bekern_text, 0
 
     toks = bekern_text.split()
-    # Identify which staff indices in this system have a percussion clef (`clef-perc` or `clef-P`)
+    # Pass 1: identify which staff indices (0-based within a measure) have a percussion clef (`clef-perc` or `clef-P`).
+    # Header uses `<staff-def>` per staff (0, 1, ...); measure body uses `<staff>` to advance from staff 0 -> 1 -> ...
     perc_staves: set[int] = set()
-    staff_idx = 0
-    in_header = False
+    header_staff_idx = -1
+    body_staff_idx = 0
+    in_header = True
     for t in toks:
         if t == "<part>":
-            staff_idx = 0
+            header_staff_idx = -1
+            body_staff_idx = 0
             in_header = True
         elif t == "<staff-def>":
+            header_staff_idx += 1
             in_header = True
+        elif t.startswith("voice-"):
+            in_header = False
         elif t == "<staff>":
-            staff_idx += 1
+            in_header = False
+            body_staff_idx += 1
+        elif t == "bar" or t.startswith("bar-"):
+            body_staff_idx = 0
             in_header = False
         elif t in _PERC_CLEF_TOKS:
-            perc_staves.add(staff_idx)
-            if in_header:
-                # Header clef applies to this staff index
-                pass
-        elif t == "bar" or t.startswith("bar-"):
-            staff_idx = 0
-            in_header = False
+            perc_staves.add(max(0, header_staff_idx) if in_header else body_staff_idx)
 
     if not perc_staves:
         return bekern_text, 0
 
-    # Second pass: strip `<inst-change>` ONLY when active staff is in perc_staves
+    # Pass 2: strip `<inst-change>` ONLY when active staff is in perc_staves
     out: List[str] = []
     removed = 0
     cur_staff = 0
+    in_hdr = True
+    hdr_idx = -1
     for t in toks:
-        if t == "<part>" or t == "bar" or t.startswith("bar-"):
+        if t == "<part>":
             cur_staff = 0
+            hdr_idx = -1
+            in_hdr = True
+            out.append(t)
+        elif t == "<staff-def>":
+            hdr_idx += 1
+            in_hdr = True
+            out.append(t)
+        elif t.startswith("voice-"):
+            if in_hdr:
+                cur_staff = 0
+                in_hdr = False
+            out.append(t)
+        elif t == "bar" or t.startswith("bar-"):
+            cur_staff = 0
+            in_hdr = False
             out.append(t)
         elif t == "<staff>":
-            cur_staff += 1
+            cur_staff = (cur_staff + 1) if not in_hdr else 1
+            in_hdr = False
             out.append(t)
-        elif t == "<inst-change>" and cur_staff in perc_staves:
+        elif t == "<inst-change>" and (max(0, hdr_idx) if in_hdr else cur_staff) in perc_staves:
             removed += 1
         else:
             out.append(t)
