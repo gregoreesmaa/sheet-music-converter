@@ -13,6 +13,26 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 REST_BAR = "bar-rest"
 REST_TOKENS = frozenset({"bar-rest", "rest"})
 PITCH_STEPS = frozenset({"C", "D", "E", "F", "G", "A", "B"})
+# Structural angle-bracket tokens that do NOT open a Layer-3 </text_span> block.
+_NON_TEXT_STRUCT_TAGS = frozenset(
+    {
+        "<bos>",
+        "<eos>",
+        "<pad>",
+        "<unk>",
+        "<sys>",
+        "<staff>",
+        "<staff-def>",
+        "<part>",
+        "<group>",
+        "<transpose>",
+        "<multirest>",
+        "<chord>",
+        "<ossia>",
+        "<cue>",
+        "</text_span>",
+    }
+)
 # Output with fewer than this fraction of the expected-structure token count
 # is treated as truncated even if an EOS was emitted (premature stop).
 SHORT_FRAC_DEFAULT = 0.5
@@ -83,6 +103,7 @@ class DecodeGuardConfig:
     sys_overrun_eos_boost: float = 4.0
     soft_sys_overrun_penalty: float = 0.0
     max_staves_per_measure: Optional[int] = None
+    header_staff_cap_margin: Optional[int] = None
     staff_overrun_penalty: float = 20.0
     max_in_sys_measure_repeat: int = 0
     in_sys_loop_min_measure_tokens: int = 4
@@ -107,6 +128,7 @@ class DecodeGuardConfig:
             or (self.safe_sys_ceil_overrun is not None and int(self.safe_sys_ceil_overrun) >= 0)
             or float(self.soft_sys_overrun_penalty) > 0.0
             or (self.max_staves_per_measure is not None and int(self.max_staves_per_measure) > 0)
+            or (self.header_staff_cap_margin is not None and int(self.header_staff_cap_margin) >= 0)
             or int(self.max_in_sys_measure_repeat) > 0
         )
 
@@ -138,6 +160,12 @@ class DecodeGuardState:
         self.cur_measure_staves: int = 1
         self.header_staves: int = 0
         self.header_staves_locked: bool = False
+        self.in_header: bool = True
+        self.in_text_span: bool = False
+        self.cur_sys_staff_defs: int = 0
+        self.cur_sys_header_clefs: int = 0
+        self.declared_header_staves: int = 0
+        self.sys1_staves: int = 0
         self.early_eos_suppressions: int = 0
         self.all_rest_suppressions: int = 0
         self.consec_rest_bar_loop_breaks: int = 0
@@ -165,6 +193,12 @@ class DecodeGuardState:
         clone.cur_measure_staves = self.cur_measure_staves
         clone.header_staves = self.header_staves
         clone.header_staves_locked = self.header_staves_locked
+        clone.in_header = self.in_header
+        clone.in_text_span = self.in_text_span
+        clone.cur_sys_staff_defs = self.cur_sys_staff_defs
+        clone.cur_sys_header_clefs = self.cur_sys_header_clefs
+        clone.declared_header_staves = self.declared_header_staves
+        clone.sys1_staves = self.sys1_staves
         clone.early_eos_suppressions = self.early_eos_suppressions
         clone.all_rest_suppressions = self.all_rest_suppressions
         clone.consec_rest_bar_loop_breaks = self.consec_rest_bar_loop_breaks
@@ -275,9 +309,20 @@ class DecodeGuardState:
         return self.consecutive_pure_rest_bars >= max_consec
 
     def effective_max_staves_per_measure(self) -> Optional[int]:
-        if self.cfg.max_staves_per_measure is None or int(self.cfg.max_staves_per_measure) <= 0:
-            return None
-        return max(self.header_staves + 2, int(self.cfg.max_staves_per_measure))
+        caps: List[int] = []
+        if (
+            self.cfg.max_staves_per_measure is not None
+            and int(self.cfg.max_staves_per_measure) > 0
+        ):
+            caps.append(max(self.header_staves + 2, int(self.cfg.max_staves_per_measure)))
+        if (
+            self.cfg.header_staff_cap_margin is not None
+            and int(self.cfg.header_staff_cap_margin) >= 0
+        ):
+            base_staves = max(self.declared_header_staves, self.sys1_staves)
+            if base_staves > 0:
+                caps.append(base_staves + int(self.cfg.header_staff_cap_margin))
+        return min(caps) if caps else None
 
     def should_suppress_staff(self) -> bool:
         cap = self.effective_max_staves_per_measure()
@@ -414,7 +459,24 @@ class DecodeGuardState:
         if not tok_str:
             self.last_tok_is_barline = False
             return
+        if self.in_text_span:
+            if tok_str == "</text_span>":
+                self.in_text_span = False
+            self.last_tok_is_barline = False
+            return
+        if (
+            tok_str.startswith("<")
+            and tok_str.endswith(">")
+            and tok_str not in _NON_TEXT_STRUCT_TAGS
+            and not tok_str.startswith("<schema:")
+        ):
+            self.in_text_span = True
+            self.last_tok_is_barline = False
+            return
         if tok_str == "<sys>":
+            if self.n_sys_sep == 0 and self.cur_measure_staves > 0:
+                if self.declared_header_staves == 0 or self.staff_overrun_suppressions == 0:
+                    self.sys1_staves = max(self.sys1_staves, self.cur_measure_staves)
             self.n_sys_sep += 1
             self.sys_has_note = False
             self.sys_rest_bars = 0
@@ -424,14 +486,41 @@ class DecodeGuardState:
                 self.header_staves = self.cur_measure_staves
                 self.header_staves_locked = True
             self.cur_measure_staves = 1
+            self.in_header = True
+            self.cur_sys_staff_defs = 0
+            self.cur_sys_header_clefs = 0
             self.sys_measures.clear()
             self.cur_measure_toks.clear()
             self.last_tok_is_barline = False
+        elif tok_str == "<staff-def>":
+            if self.in_header:
+                self.cur_sys_staff_defs += 1
+                self.declared_header_staves = max(
+                    self.declared_header_staves,
+                    self.cur_sys_staff_defs,
+                    self.cur_sys_header_clefs,
+                )
+            self.cur_measure_toks.append(tok_str)
+            self.last_tok_is_barline = False
+        elif tok_str.startswith("clef-") and self.in_header:
+            self.cur_sys_header_clefs += 1
+            self.declared_header_staves = max(
+                self.declared_header_staves,
+                self.cur_sys_staff_defs,
+                self.cur_sys_header_clefs,
+            )
+            self.cur_measure_toks.append(tok_str)
+            self.last_tok_is_barline = False
         elif tok_str == "<staff>":
+            self.in_header = False
             self.cur_measure_staves += 1
             self.cur_measure_toks.append(tok_str)
             self.last_tok_is_barline = False
         elif is_barline_token(tok_str):
+            self.in_header = False
+            if self.n_sys_sep == 0 and self.cur_measure_staves > 0:
+                if self.declared_header_staves == 0 or self.staff_overrun_suppressions == 0:
+                    self.sys1_staves = max(self.sys1_staves, self.cur_measure_staves)
             if not self.header_staves_locked and self.cur_measure_staves > 0:
                 self.header_staves = self.cur_measure_staves
                 self.header_staves_locked = True
@@ -447,23 +536,28 @@ class DecodeGuardState:
                 self.cur_measure_toks.clear()
             self.last_tok_is_barline = True
         elif tok_str in PITCH_STEPS:
+            self.in_header = False
             self.sys_has_note = True
             self.consecutive_rest_bars = 0
             self.consecutive_pure_rest_bars = 0
             self.cur_measure_toks.append(tok_str)
             self.last_tok_is_barline = False
         elif tok_str == REST_BAR:
+            self.in_header = False
             self.consecutive_rest_bars += 1
             if not self.sys_has_note:
                 self.sys_rest_bars += 1
             self.cur_measure_toks.append(tok_str)
             self.last_tok_is_barline = False
         elif tok_str in REST_TOKENS:
+            self.in_header = False
             if not self.sys_has_note:
                 self.sys_rest_bars += 1
             self.cur_measure_toks.append(tok_str)
             self.last_tok_is_barline = False
         else:
+            if tok_str.startswith("voice-") or tok_str == "<multirest>":
+                self.in_header = False
             self.cur_measure_toks.append(tok_str)
             self.last_tok_is_barline = False
 

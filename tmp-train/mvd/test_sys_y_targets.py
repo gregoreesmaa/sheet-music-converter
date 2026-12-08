@@ -139,3 +139,47 @@ def test_batched_mixed_system_counts_and_latency():
     assert abs(float(y[1, 2].item()) - 0.62) < 0.03
     assert abs(float(y[1, 4].item()) - 0.84) < 0.03
     assert ms_per_batch < 20.0, f"Too slow on CPU: {ms_per_batch:.2f} ms/batch"
+
+
+def test_min_gap_collapse_guard_falls_back_to_uniform():
+    """Collapsed k-means centroids (min_gap < 0.30 / n_systems) must trigger valid_visual=False
+    and cleanly fall back to uniform (sys_idx + 0.5) / n_systems, while single-system pages
+    and well-separated pages in the same batch remain visual.
+    """
+    from train_uni_v2 import _estimate_visual_sys_y_centroids
+
+    # 1. Collapsed page: ink only in a single narrow band around y=0.30, but target has 4 systems
+    # -> k-means splits the single band into 4 centroids with min_gap << 0.30 / 4 = 0.075.
+    im_collapsed = _make_page_with_staves(512, 384, [0.30], staff_half_h_frac=0.025)
+    # 2. Well-separated 2-system half-page (gap ~0.20 >= 0.30 / 2 = 0.15) -> stays visual
+    im_good = _make_page_with_staves(512, 384, [0.18, 0.38])
+    # 3. Single-system page (n_systems == 1 <= 1.5) -> never rejected by min_gap
+    im_single = _make_page_with_staves(512, 384, [0.28])
+
+    imgs = torch.stack([im_collapsed, im_good, im_single], dim=0)
+    n_sys = torch.tensor([4.0, 2.0, 1.0], dtype=torch.float32)
+    _, valid_vis = _estimate_visual_sys_y_centroids(imgs, n_sys)
+    assert valid_vis.tolist() == [False, True, True], f"Unexpected valid_visual: {valid_vis.tolist()}"
+
+    tgt = torch.tensor(
+        [
+            [10, SYS_ID, 20, SYS_ID, 30, SYS_ID, 40, EOS_ID],  # 4 systems -> uniform fallback
+            [10, 11, SYS_ID, 20, 21, EOS_ID, PAD_ID, PAD_ID],  # 2 systems -> visual [0.18, 0.38]
+            [10, 11, 12, EOS_ID, PAD_ID, PAD_ID, PAD_ID, PAD_ID],  # 1 system -> visual [0.28]
+        ],
+        dtype=torch.long,
+    )
+    y = build_sys_y_targets(tgt, sys_token_id=SYS_ID, pad_token_id=PAD_ID, eos_token_id=EOS_ID, images=imgs)
+
+    # Row 0: exact uniform fallback [0.125, 0.375, 0.625, 0.875]
+    assert abs(float(y[0, 0].item()) - 0.125) < 1e-5
+    assert abs(float(y[0, 2].item()) - 0.375) < 1e-5
+    assert abs(float(y[0, 4].item()) - 0.625) < 1e-5
+    assert abs(float(y[0, 6].item()) - 0.875) < 1e-5
+
+    # Row 1: visual centroids preserved
+    assert abs(float(y[1, 0].item()) - 0.18) < 0.03
+    assert abs(float(y[1, 3].item()) - 0.38) < 0.03
+
+    # Row 2: single-system visual centroid preserved
+    assert abs(float(y[2, 0].item()) - 0.28) < 0.03

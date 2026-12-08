@@ -2855,6 +2855,16 @@ def _estimate_visual_sys_y_centroids(
         # Enforce strict monotonic ordering across valid systems & clamp to (0.01, 0.99).
         centroids_masked = torch.where(k_valid, centroids.clamp(0.01, 0.99), torch.full_like(centroids, 2.0))
         centroids_sorted, _ = torch.sort(centroids_masked, dim=1)
+        # Collapse guard (zero CPU-GPU sync): if any two adjacent valid system centroids
+        # collapse closer than 0.30 / max(n_systems, 2) (e.g. perc_tab / non-MuseScore layouts),
+        # mark valid_visual=False so build_sys_y_targets cleanly falls back to y_uniform.
+        if K_max >= 2:
+            adj_gaps = centroids_sorted[:, 1:] - centroids_sorted[:, :-1]  # (B, K_max - 1)
+            pair_valid = k_valid[:, 1:]  # (B, K_max - 1): both k and k+1 are < n_systems
+            min_gap = torch.where(pair_valid, adj_gaps, torch.full_like(adj_gaps, 2.0)).amin(dim=1)
+            valid_visual = valid_visual & (
+                (n_sys_f <= 1.5) | (min_gap >= (0.30 / n_sys_f.clamp(min=2.0)))
+            )
         centroids_out = torch.where(k_valid, centroids_sorted, q)
         return centroids_out, valid_visual
 
@@ -4787,6 +4797,22 @@ STRATIFIED_FULLPAGE_WEIGHTS_V12_ITER28: Dict[str, float] = {
     "neg_control": 0.070,
 }
 
+# Iter 29 preset (10-bucket mix, sum == 1.000): revives printed_tails_perc_tab (3%) via metadata
+# & bekern clef-perc/clef-TAB header routing (immune to Colab path rewriting), keeps orchestral_8plus
+# strictly printed-only, restores 3% real_hw_pseudo, and balances 21% legacy_printed / 11% non_musescore_engraved.
+STRATIFIED_FULLPAGE_WEIGHTS_V13_ITER29: Dict[str, float] = {
+    "legacy_printed": 0.210,
+    "non_musescore_engraved": 0.110,
+    "orchestral_8plus": 0.050,
+    "printed_tails_perc_tab": 0.030,
+    "pre_engraved": 0.040,
+    "real_hw_archival": 0.070,
+    "real_hw_pseudo": 0.030,
+    "synth_hw_3plus": 0.260,
+    "synth_hw_1_2": 0.130,
+    "neg_control": 0.070,
+}
+
 _NON_MUSESCORE_ENGRAVED_MARKERS: Tuple[str, ...] = (
     "verovio",
     "lilypond",
@@ -4809,6 +4835,21 @@ def _has_non_musescore_engraver_meta(rec: Dict[str, Any]) -> bool:
         for k in ("iter28_source", "source", "source_id", "engraver")
     )
     return any(tok in meta_blob for tok in _NON_MUSESCORE_ENGRAVED_MARKERS)
+
+
+def _has_printed_tails_meta(rec: Dict[str, Any]) -> bool:
+    """Return True if a manifest row's metadata indicates a printed_tails / perc / TAB row
+    even after Colab delta-shard path rewriting.
+    """
+    meta_blob = " ".join(
+        str(rec.get(k) or "").strip().lower()
+        for k in ("iter27_source", "iter28_source", "iter29_source", "source", "source_id", "domain", "clefs", "clef")
+    )
+    return (
+        "printed_tails" in meta_blob
+        or "clef-perc" in meta_blob
+        or "clef-tab" in meta_blob
+    )
 
 _STITCHED_HW_MARKERS: Tuple[str, ...] = (
     "1s2s",
@@ -4846,47 +4887,49 @@ def _is_pseudo_hw_row(img_path: Any, domain: str = "") -> bool:
 
 
 _BEKERN_HEADER_STAFF_COUNT_CACHE: Dict[str, int] = {}
+_BEKERN_HEADER_INFO_CACHE: Dict[str, Tuple[int, bool]] = {}
 
 
-def _bekern_header_staff_count(beks: Any) -> int:
-    """Fast header-only staff count from ``beks[0]`` (counts ``<staff-def>`` or ``clef-*`` before first bar/sys)."""
+def _bekern_header_info(beks: Any) -> Tuple[int, bool]:
+    """Fast header-only inspection of ``beks[0]``: returns ``(staff_count, has_perc_or_tab)``."""
     if not beks:
-        return 0
+        return 0, False
     first = beks[0] if isinstance(beks, (list, tuple)) else beks
     cache_key: Optional[str] = None
     head = ""
     if isinstance(first, Path):
         cache_key = str(first)
-        cached = _BEKERN_HEADER_STAFF_COUNT_CACHE.get(cache_key)
+        cached = _BEKERN_HEADER_INFO_CACHE.get(cache_key)
         if cached is not None:
             return cached
         try:
             with first.open("rb") as fh:
-                head = fh.read(1024).decode("utf-8", errors="replace")
+                head = fh.read(2048).decode("utf-8", errors="replace")
         except Exception:
-            return 0
+            return 0, False
     elif isinstance(first, str):
         s = first.strip()
         if not s:
-            return 0
-        cached = _BEKERN_HEADER_STAFF_COUNT_CACHE.get(s)
+            return 0, False
+        cached = _BEKERN_HEADER_INFO_CACHE.get(s)
         if cached is not None:
             return cached
         if os.path.isfile(s):
             cache_key = s
             try:
                 with open(s, "rb") as fh:
-                    head = fh.read(1024).decode("utf-8", errors="replace")
+                    head = fh.read(2048).decode("utf-8", errors="replace")
             except Exception:
-                return 0
+                return 0, False
         else:
-            head = s[:1024]
+            head = s[:2048]
     else:
-        return 0
+        return 0, False
 
     toks = head.split()
     n_sd = 0
     n_clef = 0
+    has_perc_tab = False
     for tok in toks:
         if tok == "<sys>" or tok == "<staff>" or tok.startswith("=") or tok in ("bar", "barline") or tok.startswith("bar-"):
             break
@@ -4894,12 +4937,20 @@ def _bekern_header_staff_count(beks: Any) -> int:
             n_sd += 1
         elif tok.startswith("clef-"):
             n_clef += 1
-    res = n_sd if n_sd > 0 else n_clef
+            tok_lo = tok.lower()
+            if tok_lo.startswith("clef-perc") or tok_lo.startswith("clef-tab"):
+                has_perc_tab = True
+    res = (n_sd if n_sd > 0 else n_clef, has_perc_tab)
     if cache_key is not None:
-        if len(_BEKERN_HEADER_STAFF_COUNT_CACHE) >= 131072:
-            _BEKERN_HEADER_STAFF_COUNT_CACHE.clear()
-        _BEKERN_HEADER_STAFF_COUNT_CACHE[cache_key] = res
+        if len(_BEKERN_HEADER_INFO_CACHE) >= 131072:
+            _BEKERN_HEADER_INFO_CACHE.clear()
+        _BEKERN_HEADER_INFO_CACHE[cache_key] = res
     return res
+
+
+def _bekern_header_staff_count(beks: Any) -> int:
+    """Fast header-only staff count from ``beks[0]`` (counts ``<staff-def>`` or ``clef-*`` before first bar/sys)."""
+    return _bekern_header_info(beks)[0]
 
 
 def classify_fullpage_bucket_v2(
@@ -4913,6 +4964,7 @@ def classify_fullpage_bucket_v2(
     beks: Any = None,
     split_iter24_buckets: bool = False,
     split_iter28_buckets: bool = False,
+    split_iter29_buckets: bool = False,
     engraver: str = "",
 ) -> str:
     """Classify a full-page sample, optionally splitting archival/stitched/pseudo HW, synth_hw staff tiers, pre_engraved, non_musescore_engraved, orchestral/printed_tails & neg_control."""
@@ -4928,15 +4980,21 @@ def classify_fullpage_bucket_v2(
         if dom == "pre_engraved" or "pre_engraved" in p_str or "nifc_engraved" in p_str:
             return "pre_engraved"
     base = classify_fullpage_bucket(img_path, domain)
-    _hdr_staves_cache: Optional[int] = None
+    _hdr_info_cache: Optional[Tuple[int, bool]] = None
+
+    def _get_hdr_info() -> Tuple[int, bool]:
+        nonlocal _hdr_info_cache
+        if _hdr_info_cache is None:
+            _hdr_info_cache = _bekern_header_info(beks)
+        return _hdr_info_cache
 
     def _get_hdr_staves() -> int:
-        nonlocal _hdr_staves_cache
-        if _hdr_staves_cache is None:
-            _hdr_staves_cache = _bekern_header_staff_count(beks)
-        return _hdr_staves_cache
+        return _get_hdr_info()[0]
 
-    if split_iter24_buckets and base != "real_hw":
+    def _get_hdr_perc_tab() -> bool:
+        return _get_hdr_info()[1]
+
+    if split_iter24_buckets and base not in ("real_hw", "synth_hw"):
         if (
             dom == "orchestral_8plus"
             or "iter24_orchestral_boost" in p_str
@@ -4944,7 +5002,15 @@ def classify_fullpage_bucket_v2(
             or _get_hdr_staves() >= 8
         ):
             return "orchestral_8plus"
-        if (
+        if split_iter29_buckets:
+            if (
+                dom in ("printed_tails", "printed_tails_perc_tab")
+                or "iter24_printed_tails" in p_str
+                or "printed_tails" in p_str
+                or _get_hdr_perc_tab()
+            ):
+                return "printed_tails_perc_tab"
+        elif (
             not split_iter28_buckets
             and (
                 dom == "printed_tails"
@@ -4979,7 +5045,7 @@ def classify_fullpage_bucket_v2(
 
 
 class ArchivalStratifiedFullPageSampler(StratifiedFullPageSampler):
-    """Stratified full-page sampler supporting v2 (6-bucket), v3 (8-bucket), v9_iter23 (6-bucket), and v10_iter24 (8-bucket)."""
+    """Stratified full-page sampler supporting v2..v13_iter29 presets."""
 
     def __init__(
         self,
@@ -4995,6 +5061,8 @@ class ArchivalStratifiedFullPageSampler(StratifiedFullPageSampler):
         preset_norm = str(preset or "v2").strip().lower()
         if weights is not None:
             raw_weights = dict(weights)
+        elif preset_norm == "v13_iter29":
+            raw_weights = dict(STRATIFIED_FULLPAGE_WEIGHTS_V13_ITER29)
         elif preset_norm == "v12_iter28":
             raw_weights = dict(STRATIFIED_FULLPAGE_WEIGHTS_V12_ITER28)
         elif preset_norm == "v11_iter26":
@@ -5022,25 +5090,31 @@ class ArchivalStratifiedFullPageSampler(StratifiedFullPageSampler):
         support_v3 = (
             preset_norm in (
                 "v3", "v4_hw70", "v5_iter16_24k", "v5_iter16b_24k",
-                "v6_hw85", "v7_hw85_full", "v8_iter20_pure", "v9_iter23", "v10_iter24", "v11_iter26", "v12_iter28",
+                "v6_hw85", "v7_hw85_full", "v8_iter20_pure", "v9_iter23",
+                "v10_iter24", "v11_iter26", "v12_iter28", "v13_iter29",
             )
             or "real_hw_pseudo" in raw_weights
             or "neg_control" in raw_weights
         )
         split_synth_staves = (
-            preset_norm in ("v9_iter23", "v10_iter24", "v11_iter26", "v12_iter28")
+            preset_norm in ("v9_iter23", "v10_iter24", "v11_iter26", "v12_iter28", "v13_iter29")
             or "synth_hw_3plus" in raw_weights
             or "synth_hw_1_2" in raw_weights
         )
         split_iter24 = (
-            preset_norm in ("v10_iter24", "v11_iter26", "v12_iter28")
+            preset_norm in ("v10_iter24", "v11_iter26", "v12_iter28", "v13_iter29")
             or "orchestral_8plus" in raw_weights
             or "printed_tails" in raw_weights
+            or "printed_tails_perc_tab" in raw_weights
         )
         split_iter28 = (
-            preset_norm == "v12_iter28"
+            preset_norm in ("v12_iter28", "v13_iter29")
             or "pre_engraved" in raw_weights
             or "non_musescore_engraved" in raw_weights
+        )
+        split_iter29 = (
+            preset_norm == "v13_iter29"
+            or "printed_tails_perc_tab" in raw_weights
         )
         fold_printed = split_synth_staves and (
             "multi_renderer_printed" not in raw_weights and "rare_printed" not in raw_weights
@@ -5057,6 +5131,9 @@ class ArchivalStratifiedFullPageSampler(StratifiedFullPageSampler):
                 eng = str(entry.get("engraver") or "")
                 if not eng and _has_non_musescore_engraver_meta(entry):
                     eng = str(entry.get("iter28_source") or entry.get("source") or "non_musescore")
+                if dom.strip().lower() in ("", "printed", "legacy_printed", "multi_renderer_printed", "rare_printed"):
+                    if _has_printed_tails_meta(entry):
+                        dom = "printed_tails"
             else:
                 img_p = entry[0]
                 dom = str(entry[2]) if len(entry) > 2 else ""
@@ -5073,6 +5150,7 @@ class ArchivalStratifiedFullPageSampler(StratifiedFullPageSampler):
                 beks=beks,
                 split_iter24_buckets=split_iter24,
                 split_iter28_buckets=split_iter28,
+                split_iter29_buckets=split_iter29,
                 engraver=eng,
             )
             self.buckets.setdefault(bname, []).append(idx)
@@ -5502,6 +5580,11 @@ def load_fullpage_manifest_rows(
             and _has_non_musescore_engraver_meta(rec)
         ):
             domain = "non_musescore_engraved"
+        elif (
+            domain in ("", "printed", "legacy_printed", "multi_renderer_printed", "rare_printed")
+            and _has_printed_tails_meta(rec)
+        ):
+            domain = "printed_tails"
         bekern_version = str(rec.get("bekern_version", "v2a")).strip().lower()
         has_valid_beks = bool(beks) and all(b.is_file() for b in beks)
         is_neg = (not beks) and _is_neg_control_row(img_p, domain)
@@ -5839,7 +5922,7 @@ def _build_datasets_and_iters(
             if strat_preset is None:
                 strat_preset = "v2" if bool(getattr(args, "split_archival_hw", False)) else "v1"
             strat_preset = str(strat_preset).strip().lower()
-            if strat_preset in ("v2", "v3", "v4_hw70", "v5_iter16_24k", "v5_iter16b_24k", "v6_hw85", "v7_hw85_full", "v8_iter20_pure", "v9_iter23", "v10_iter24", "v11_iter26", "v12_iter28"):
+            if strat_preset in ("v2", "v3", "v4_hw70", "v5_iter16_24k", "v5_iter16b_24k", "v6_hw85", "v7_hw85_full", "v8_iter20_pure", "v9_iter23", "v10_iter24", "v11_iter26", "v12_iter28", "v13_iter29"):
                 fp_strat_sampler: Optional[StratifiedFullPageSampler] = ArchivalStratifiedFullPageSampler(
                     fp_tr, preset=strat_preset, max_image_repeats=max_image_repeats
                 )
@@ -8245,9 +8328,9 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--stratified-fullpage", action="store_true", default=True)
     p.add_argument(
         "--stratified-preset",
-        choices=["v1", "v2", "v3", "v4_hw70", "v5_iter16_24k", "v5_iter16b_24k", "v6_hw85", "v7_hw85_full", "v8_iter20_pure", "v9_iter23", "v10_iter24", "v11_iter26", "v12_iter28"],
+        choices=["v1", "v2", "v3", "v4_hw70", "v5_iter16_24k", "v5_iter16b_24k", "v6_hw85", "v7_hw85_full", "v8_iter20_pure", "v9_iter23", "v10_iter24", "v11_iter26", "v12_iter28", "v13_iter29"],
         default=None,
-        help="Stratified full-page weight preset: v1..v11_iter26, v12_iter28 (100%% exact-GT 8-bucket Iter 28 mix: 8%% archival HW, 5%% pre_engraved, 13%% non_musescore_engraved, 17%% legacy_printed, 5%% orchestral_8plus, 29%% synth_hw_3plus, 16%% synth_hw_1_2, 7%% neg_control)",
+        help="Stratified full-page weight preset: v1..v12_iter28, v13_iter29 (10-bucket Iter 29 mix: 21%% legacy_printed, 11%% non_musescore_engraved, 5%% orchestral_8plus, 3%% printed_tails_perc_tab, 4%% pre_engraved, 7%% real_hw_archival, 3%% real_hw_pseudo, 26%% synth_hw_3plus, 13%% synth_hw_1_2, 7%% neg_control)",
     )
     p.add_argument(
         "--real-substrate-dir",

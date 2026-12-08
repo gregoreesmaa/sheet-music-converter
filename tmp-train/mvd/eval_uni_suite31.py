@@ -1077,6 +1077,8 @@ def apply_raw_decode_overrides(args: Any, model: Optional[Any] = None) -> bool:
     args.max_sys_overrun = None
     args.soft_sys_overrun_penalty = 0.0
     args.max_staves_per_measure = None
+    if hasattr(args, "header_staff_cap_margin"):
+        args.header_staff_cap_margin = None
     args.max_in_sys_measure_repeat = 0
     args.oemer_dewarp = False
     args.unitsize_norm = False
@@ -1128,6 +1130,12 @@ def _build_decode_guard_cfg(args: Any) -> Optional[_dflags.DecodeGuardConfig]:
     max_sys_overrun = int(raw_sys_overrun) if raw_sys_overrun is not None else None
     raw_max_staves = getattr(args, "max_staves_per_measure", None)
     max_staves_per_measure = int(raw_max_staves) if raw_max_staves is not None else None
+    raw_hdr_staff_margin = getattr(args, "header_staff_cap_margin", None)
+    header_staff_cap_margin = (
+        int(raw_hdr_staff_margin)
+        if raw_hdr_staff_margin is not None and int(raw_hdr_staff_margin) >= 0
+        else None
+    )
     max_in_sys_repeat = int(getattr(args, "max_in_sys_measure_repeat", 0) or 0)
     cfg = _dflags.DecodeGuardConfig(
         suppress_early_eos=suppress_eos,
@@ -1141,6 +1149,7 @@ def _build_decode_guard_cfg(args: Any) -> Optional[_dflags.DecodeGuardConfig]:
         max_sys_overrun=max_sys_overrun,
         soft_sys_overrun_penalty=float(getattr(args, "soft_sys_overrun_penalty", 0.0) or 0.0),
         max_staves_per_measure=max_staves_per_measure,
+        header_staff_cap_margin=header_staff_cap_margin,
         max_in_sys_measure_repeat=max_in_sys_repeat,
     )
     return cfg if cfg.active else None

@@ -27,7 +27,7 @@ DEFAULT_DEWARP_AUTO_SKIP_PX = 1.5
 DEFAULT_DEWARP_MAX_DY_GUARD_PX = 40.0
 DEFAULT_DEWARP_MAX_DY_GUARD_FRAC = 0.04
 DEFAULT_DESKEW_MAX_ANGLE_DEG = 8.0
-DEFAULT_DESKEW_MIN_ANGLE_DEG = 0.35
+DEFAULT_DESKEW_MIN_ANGLE_DEG = 1.0
 DEFAULT_DESKEW_PROXY_MAX_DIM = 512
 DEFAULT_DESKEW_MIN_GAIN = 1.03
 
@@ -328,6 +328,7 @@ def oemer_staffline_vertical_dewarp(
     proxy_max_dim: int = DEFAULT_DEWARP_PROXY_MAX_DIM,
     max_dy_guard_px: Optional[float] = DEFAULT_DEWARP_MAX_DY_GUARD_PX,
     rigid_deskew: bool = True,
+    deskew_min_angle_deg: float = DEFAULT_DESKEW_MIN_ANGLE_DEG,
 ) -> Tuple[Any, Dict[str, Any]]:
     """Staffline-aware vertical ``y(x)`` dewarping with pre-dewarp rigid deskew.
 
@@ -362,7 +363,9 @@ def oemer_staffline_vertical_dewarp(
         }
 
     if rigid_deskew:
-        work_pil, deskew_meta = rigid_deskew_page(img_pil)
+        work_pil, deskew_meta = rigid_deskew_page(
+            img_pil, min_angle_deg=float(deskew_min_angle_deg)
+        )
     else:
         work_pil = img_pil
         deskew_meta = {"deskew_applied": False, "deskew_angle_deg": 0.0, "deskew_ms": 0.0}
@@ -459,6 +462,18 @@ def oemer_staffline_vertical_dewarp(
 
     if peak_to_peak < float(auto_skip_px):
         ms = (time.perf_counter() - t0) * 1000.0
+        # Never blur crisp pages with sub-1 deg bilinear deskew when vertical dewarp is skipped.
+        if deskew_applied and abs(float(deskew_meta["deskew_angle_deg"])) < 1.0:
+            return img_pil, {
+                "dewarp_ms": round(ms, 2),
+                "max_dy_px": round(peak_to_peak, 2),
+                "skipped": True,
+                "vertical_dewarp_skipped": True,
+                "deskew_applied": False,
+                "deskew_angle_deg": 0.0,
+                "deskew_ms": deskew_meta["deskew_ms"],
+                "guard_triggered": False,
+            }
         return work_pil, {
             "dewarp_ms": round(ms, 2),
             "max_dy_px": round(peak_to_peak, 2),
@@ -477,6 +492,18 @@ def oemer_staffline_vertical_dewarp(
             peak_to_peak,
             eff_guard_px,
         )
+        if deskew_applied and abs(float(deskew_meta["deskew_angle_deg"])) < 1.0:
+            return img_pil, {
+                "dewarp_ms": round(ms, 2),
+                "max_dy_px": round(peak_to_peak, 2),
+                "skipped": True,
+                "vertical_dewarp_skipped": True,
+                "deskew_applied": False,
+                "deskew_angle_deg": 0.0,
+                "deskew_ms": deskew_meta["deskew_ms"],
+                "guard_triggered": True,
+                "skip_reason": "max_dy_guard",
+            }
         return work_pil, {
             "dewarp_ms": round(ms, 2),
             "max_dy_px": round(peak_to_peak, 2),
@@ -524,6 +551,7 @@ def oemer_staffline_2d_bilinear_dewarp(
     proxy_max_dim: int = DEFAULT_DEWARP_PROXY_MAX_DIM,
     max_dy_guard_px: Optional[float] = DEFAULT_DEWARP_2D_MAX_DY_GUARD_PX,
     rigid_deskew: bool = True,
+    deskew_min_angle_deg: float = DEFAULT_DESKEW_MIN_ANGLE_DEG,
 ) -> Tuple[Any, Dict[str, Any]]:
     """3-band 2D bilinear staff-grid dewarp (``EXP-V3-10 Phase A``).
 
@@ -561,7 +589,9 @@ def oemer_staffline_2d_bilinear_dewarp(
         }
 
     if rigid_deskew:
-        work_pil, deskew_meta = rigid_deskew_page(img_pil)
+        work_pil, deskew_meta = rigid_deskew_page(
+            img_pil, min_angle_deg=float(deskew_min_angle_deg)
+        )
     else:
         work_pil = img_pil
         deskew_meta = {"deskew_applied": False, "deskew_angle_deg": 0.0, "deskew_ms": 0.0}

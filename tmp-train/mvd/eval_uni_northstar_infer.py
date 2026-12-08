@@ -184,6 +184,14 @@ def resolve_max_sys_overrun(raw: Optional[int]) -> Optional[int]:
     return None if val < 0 else val
 
 
+def resolve_header_staff_cap_margin(raw: Optional[int]) -> Optional[int]:
+    """Normalize ``--header-staff-cap-margin``: ``None`` or ``< 0`` disables the cap."""
+    if raw is None:
+        return None
+    val = int(raw)
+    return None if val < 0 else val
+
+
 @contextlib.contextmanager
 def override_eval_max_mem_tokens(
     model: Any,
@@ -264,6 +272,7 @@ def build_ns_flags_summary(
     mbr_triggered_count: Optional[int] = None,
     mbr_swapped_count: Optional[int] = None,
     max_sys_overrun: Optional[int] = None,
+    header_staff_cap_margin: Optional[int] = None,
     max_mem_tokens: Optional[int] = None,
     mode_gate_thresh: Optional[float] = None,
 ) -> Dict[str, Any]:
@@ -305,6 +314,7 @@ def build_ns_flags_summary(
             "fail": int(n_fail),
             "max_len": int(max_len),
             "max_sys_overrun": max_sys_overrun,
+            "header_staff_cap_margin": header_staff_cap_margin,
             "max_mem_tokens": max_mem_tokens,
             "mode_gate_thresh": mode_gate_thresh,
             "flat_legacy_header_count": int(flat_legacy_header_count),
@@ -394,6 +404,16 @@ def build_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
         help="Opt-in Learn23-01 soft <sys> penalty once emitted_systems >= round(sys_count_pred) + 1 when sys_count_pred >= 1.5 (default: 0.0 = off).",
     )
     ap.add_argument("--max-staves-per-measure", type=int, default=None)
+    ap.add_argument(
+        "--header-staff-cap-margin",
+        type=int,
+        default=1,
+        help=(
+            "Header-derived per-measure <staff> cap margin: suppress <staff> once "
+            "cur_measure_staves >= max(declared_header_staves, sys1_staves) + margin "
+            "(default: 1; pass -1 to disable; disabled automatically under --raw-decode)."
+        ),
+    )
     ap.add_argument(
         "--max-in-sys-measure-repeat",
         type=int,
@@ -624,6 +644,7 @@ def main() -> int:
     E.apply_raw_decode_overrides(args, model=model)
     is_bekern_full = bool(getattr(cfg, "bekern_full", False)) or bekern_full.is_bekern_full_vocab_size(int(cfg.vocab_size))
     max_sys_overrun = resolve_max_sys_overrun(args.max_sys_overrun)
+    header_staff_cap_margin = resolve_header_staff_cap_margin(args.header_staff_cap_margin)
     max_mem_tokens_override = (
         int(args.max_mem_tokens)
         if args.max_mem_tokens is not None and int(args.max_mem_tokens) > 0
@@ -658,6 +679,7 @@ def main() -> int:
         f"[ns-infer] arch={meta['arch']} step={meta.get('step')} "
         f"vocab_size={int(cfg.vocab_size)} bekern_full={is_bekern_full} "
         f"missing={len(meta['missing_keys'])} max_sys_overrun={max_sys_overrun} "
+        f"header_staff_cap_margin={header_staff_cap_margin} "
         f"max_mem_tokens={max_mem_tokens_override if max_mem_tokens_override is not None else getattr(cfg, 'max_mem_tokens', None)} "
         f"mode_gate_thresh={mode_gate_thresh_override if mode_gate_thresh_override is not None else getattr(cfg, 'mode_gate_conf_thresh', None)} "
         f"router_eval_thr={_active_rthr} raw_decode={bool(getattr(args, 'raw_decode', False))}",
@@ -679,6 +701,7 @@ def main() -> int:
         max_sys_overrun=max_sys_overrun,
         soft_sys_overrun_penalty=float(args.soft_sys_overrun_penalty),
         max_staves_per_measure=args.max_staves_per_measure,
+        header_staff_cap_margin=header_staff_cap_margin,
         max_in_sys_measure_repeat=int(args.max_in_sys_measure_repeat),
         raw_decode=bool(getattr(args, "raw_decode", False)),
         bar_kv_rewind=bool(getattr(args, "bar_kv_rewind", False)),
@@ -760,10 +783,14 @@ def main() -> int:
                     work_rgb, bgf_meta = struct_mbr.auto_bg_flat_rgb(work_rgb)
                     pre_meta["auto_bg_flat"] = bgf_meta
                 if use_dewarp_2d_3band:
-                    work_rgb, dw2_meta = preprocess_dewarp.oemer_staffline_2d_bilinear_dewarp(work_rgb)
+                    work_rgb, dw2_meta = preprocess_dewarp.oemer_staffline_2d_bilinear_dewarp(
+                        work_rgb, deskew_min_angle_deg=1.0
+                    )
                     pre_meta["dewarp_2d_3band"] = dw2_meta
                 else:
-                    work_rgb, _ = preprocess_dewarp.oemer_staffline_vertical_dewarp(work_rgb)
+                    work_rgb, _ = preprocess_dewarp.oemer_staffline_vertical_dewarp(
+                        work_rgb, deskew_min_angle_deg=1.0
+                    )
             pil_im = uni_omr._resize_fullpage_pil(
                 work_rgb,
                 int(args.max_dim),
@@ -880,6 +907,7 @@ def main() -> int:
                 max_len=int(args.max_len),
                 mbr_enabled=use_struct_mbr,
                 max_sys_overrun=max_sys_overrun,
+                header_staff_cap_margin=header_staff_cap_margin,
                 max_mem_tokens=max_mem_tokens_override,
                 mode_gate_thresh=mode_gate_thresh_override,
             )
@@ -903,6 +931,7 @@ def main() -> int:
         max_len=int(args.max_len),
         mbr_enabled=use_struct_mbr,
         max_sys_overrun=max_sys_overrun,
+        header_staff_cap_margin=header_staff_cap_margin,
         max_mem_tokens=max_mem_tokens_override,
         mode_gate_thresh=mode_gate_thresh_override,
     )
