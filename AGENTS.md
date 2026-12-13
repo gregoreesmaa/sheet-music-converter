@@ -75,18 +75,17 @@ resolves to the WSL stub and fails. Each crate also runs standalone —
   `.mscz` output. Fixes-per-page vs manual-entry time is the correction-UX
   gate; `fixes-per-page` beats raw SER for product decisions.
 - **Development loop (`train -> eval -> learn -> change -> repeat`):**
-  The core engineering loop of this repo is **train → evaluate on both
-  `suite31_hw` (our modified 45-piece Suite31 benchmark: 31 printed + 14 real
-  historical handwritten manuscript additions, `clean` + `photo` = 90 pages
-  via `suite31_hw_manifest.json` — reporting `HW11v` alongside frozen `HW14`,
-  never the legacy 31-piece printed-only manifest) AND `OMR-NorthStar v0.3`
-  (`261p`, `24/24` NC, `--no-strict-validate` on dev-v1) → forensic learn
-  (`.agents/skills/learn-from-suite31/SKILL.md` AND
-  `.agents/skills/learn-from-northstar/SKILL.md`: eyeball worst vs best
-  printed & HW + NorthStar categories, run CPU ablations, diagnose root
-  causes) → change (fix code/data/tests, commit & push) → repeat**. Never
-  launch a new training run without completing both forensic learn steps
-  first.
+  The core engineering loop of this repo is **train → evaluate on
+  `OMR-NorthStar v0.3` (`261p`, `24/24` NC, `--no-strict-validate` on dev-v1)
+  ONLY → forensic learn (`.agents/skills/learn-from-northstar/SKILL.md`:
+  eyeball worst vs best NorthStar categories `CDR`/`RWP`/`ALS`/`HWM`,
+  expressive/structural axes, negative controls, run CPU ablations, diagnose
+  root causes) → change (fix code/data/tests, commit & push) → repeat**.
+  Never launch a new training run without completing the `learn-from-northstar`
+  forensic loop first. *(`suite31_hw` was formally **DEPRECATED on 2026-12-13**
+  in favor of `OMR-NorthStar v0.3` ONLY; historical `suite31_hw` numbers are
+  kept strictly for provenance, and `tmp-train/mvd/eval_uni_suite31.py` is
+  retained only as a helper module imported by `eval_uni_northstar_infer.py`.)*
 - **Pre-launch training perf gate (MANDATORY):** Before committing to or
   launching ANY flagship `iter` training run (Local 4080 SUPER, Colab
   A100/H100/L4, or `>= 4k`-step GPU run), activate
@@ -180,10 +179,10 @@ resolves to the WSL stub and fails. Each crate also runs standalone —
   `.agents/skills/experiment-finished/SKILL.md` — mandatory experiment
   directory lifecycle (`experiments/YYYY-MM-DDTHH-MM-<slug>/`) and
   post-run `OUTCOME.md` + verdict actions.
-- `.agents/skills/learn-from-suite31/SKILL.md` &
-  `.agents/skills/learn-from-northstar/SKILL.md` — workspace skills for the
-  post-evaluation forensic learning loops on `suite31_hw` and
-  `OMR-NorthStar v0.3` runs.
+- `.agents/skills/learn-from-northstar/SKILL.md` — mandatory post-evaluation
+  forensic learning loop for `OMR-NorthStar v0.3` (sole canonical benchmark;
+  `.agents/skills/learn-from-suite31/SKILL.md` is **DEPRECATED as of
+  2026-12-13**).
 - `.agents/skills/hw-gold-harvest/SKILL.md` — mandatory real-HW GOLD matching &
   single-page promotion pipeline (visual canvas/staff-count gate → forced
   single-page `[m_start, m_end)` & `<sys>` alignment/slicing → eyeball QA;
@@ -268,9 +267,9 @@ resolves to the WSL stub and fails. Each crate also runs standalone —
 - Dev machine: Windows 11, Ryzen 7 7800X3D, 64 GB RAM, RTX 4080 SUPER 16 GB.
   Python is installed in `.venv\Scripts\python.exe` (Python 3.12 + PyTorch
   2.14.1 CUDA 12.6 on RTX 4080 SUPER) and used for neural OMR training/eval
-  (`tmp-train/mvd/uni_omr.py`, `eval_uni_suite31.py`; see `docs/UNIOMR.md` and
-  `.agents/skills/learn-from-suite31/SKILL.md`). CPU inference is the default,
-  GPU optional.
+  (`tmp-train/mvd/uni_omr.py`, `eval_uni_northstar_infer.py`; see
+  `docs/UNIOMR.md` and `.agents/skills/learn-from-northstar/SKILL.md`). CPU
+  inference is the default, GPU optional.
 - **Windows + RTX 4080 SUPER GPU gotchas (do not regress):**
   - Keep **CUTLASS `EFFICIENT_ATTENTION`** for SDPA on variable `(mem, T)`
     batches — NEVER force `CUDNN_ATTENTION` (cuDNN 9.10 recompiles a CPU
@@ -291,8 +290,8 @@ resolves to the WSL stub and fails. Each crate also runs standalone —
 - **Active external `D:\tmp` data & checkpoint map (outside git — never delete):**
   - **Live WebUI Default (`web/app.js:72`):** `iter27_s2_6k` (`NS v0.3 = 59.88`, `24/24` NC PASS, `117.82 MB` `int4_sym_b64` WebGPU + OPFS store, `suite31_hw PR = 0.9428/0.9410`, `HW11v = 0.5792/0.4937`; `web/wasm/mscz_wasm.wasm` synced to `mscz-rs@ac51588`; root `web/models/manifest.json` pointer cleanup queued in Task 3).
   - **Latest SFT & All-Time HW Champion on Disk:** `D:\tmp\iter29-milestones\step_004000_ema.pt` (trained on `56,665`-row `D:\tmp\uni_fullpage_iter29.jsonl`: **`HW11v = 0.6425 / 0.5780`**, `HWM Q = 48.72`; scored `NS v0.3 = 57.32` *before* `f40ffea` `allow_percussion_tab=True`, `mscz-rs@ac51588`, and `Resume-1`; queued for Phase-1 Task 2 unlock to `NS >= 62.5` and Phase-4 `UniOMR-144M` structured-neuron warm-start + Gear-1 BF16 KD).
-  - **Auxiliary / Unscored Checkpoints:** `exp-v3-03-milestones\step_003000_ema.pt` (unscored on `NS v0.3` / `suite31_hw`), `iter27_s2 6k` / `iter29_s2 4k` soup candidates.
-  - **Benchmark standard:** NorthStar **v0.3 (`261p`, `24/24` NC, `--no-strict-validate` on dev-v1)** + `suite31_hw` (`90p`, reporting `HW11v` alongside frozen `HW14`) ONLY (v0.2 retired); reports in `D:\tmp\northstar-eval-runs-v0.3\` & `D:\tmp\uni-omr-suite31-ood\`.
+  - **Auxiliary / Unscored Checkpoints:** `exp-v3-03-milestones\step_003000_ema.pt` (unscored on `NS v0.3`), `iter27_s2 6k` / `iter29_s2 4k` soup candidates.
+  - **Benchmark standard:** **`OMR-NorthStar v0.3` (`261p`, `24/24` NC, `--no-strict-validate` on dev-v1) ONLY**; reports in `D:\tmp\northstar-eval-runs-v0.3\`. *(Both `NorthStar v0.2` and `suite31_hw` are **DEPRECATED** as of 2026-12-13; historical `suite31_hw` numbers in `D:\tmp\uni-omr-suite31-ood\` are kept for provenance only.)*
   - **Active `D:\tmp\` Datasets:**
     - `uni_fullpage_iter29.jsonl` (`56,665` rows)
     - `exp_d{25..30}_unpacked\` (`32,942` certified `v0.10.19+` `hw_sim` pages)

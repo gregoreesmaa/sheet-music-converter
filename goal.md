@@ -37,7 +37,7 @@ Keep the main thread lean for orchestration, integration, and verification. Dele
   - Run `cargo test` in `mscz-rs` & `eval-harness`, then rebuild `converter/assembly-serialize/target/release/assembly-serialize.exe` and `web/wasm/mscz_wasm.wasm`.
 - **Track B (`Task 2` — Python/JS Decode Parity & `iter29_s2 4k` Baseline Unlock):**
   - Synchronize `grammar.py`, `data.py`, `bar_kv_rewind.py`, `decode_flags.py` + JS `web/bar_kv_rewind.js`, `web/score_combiner.js`, `web/decode_guards.js`, `web/confidence_overlay.js` (deferring `web/worker.js` / `bekern_full.py` wiring merges until serialized).
-  - Run the `iter29_s2 4k` (`D:\tmp\iter29-milestones\step_004000_ema.pt` + cross-iter soup & `exp-v3-03`) re-eval on `suite31_hw` (`90p`) and `OMR-NorthStar v0.3` (`261p`) on Local RTX 4080S once Track A's rebuilt `converter/assembly-serialize/target/release/assembly-serialize.exe` and `web/wasm/mscz_wasm.wasm` land (**Phase 1 target: `NS v0.3 >= 62.5`**).
+  - Run the `iter29_s2 4k` (`D:\tmp\iter29-milestones\step_004000_ema.pt` + cross-iter soup & `exp-v3-03`) re-eval on **`OMR-NorthStar v0.3` (`261p`) ONLY** on Local RTX 4080S once Track A's rebuilt `converter/assembly-serialize/target/release/assembly-serialize.exe` and `web/wasm/mscz_wasm.wasm` land (**Phase 1 target: `NS v0.3 >= 62.5`, `HWM Q >= 48.7`**).
 - **Track C (`Task 3` — Safari-Safe W4A16 WebGPU + Opset-17 Static INT8 NPU Export & Offline Web Runtime):**
   - Update `tmp-train/mvd/export_uni_v2_onnx.py` + `web/{v2_runtime.js, model_store.js, sw.js, app.js, index.html, serve_lan.py}` + root `web/models/manifest.json` hygiene (coordinating `web/worker.js` integration sequentially).
   - Run 11s GPU QuantVLA `head_temp` calibration and ship Safari-safe (`<= 72.0 MiB` single buffer) opset-19 W4A16 WebGPU + `TopK`/`Loop`-free opset-17 `FLOAT16`-internal static INT8 NPU/CoreML/QNN ONNX exports (`<= 0.5 pp` quant drift) and Service-Worker offline OPFS caching.
@@ -47,7 +47,7 @@ Keep the main thread lean for orchestration, integration, and verification. Dele
   - Launch Kaggle `2×T4` FP16 parallel harvests (`hw-gold` `3,776p` `--tf-refine` + `EXP-D21` `23,436p`), CPU interior GOLD slicing (`Wave 11b/12`), `V5Wave-Choir-Unicode` / `EXP-D23`, `soft_mplm_weights.py`, and `uni_omr.py` camera augmentations (`apply_real_hw_phone_photo_augment`, `apply_neg_control_photo_augment`, `apply_online_augment`) to pass `VARIANCE.md v5` strict 10D `audit_hw_variance.py <manifest> --strict --v5-10d` (`EXIT 0`).
 - **Track F (`Tasks 8–10` — Fast-Path to Unified Two-Gear `144M` Flagship Training on Local RTX 4080S):**
   - Prepare `bekern_full.py`, `uni_omr_v2.py` (`UniOMR-144M` `v3_rebalanced_140m`, `750+259=1009` vocab, `scale_id_emb` / `scale_id_coord_emb`, `ca_xy_stats`, `p2_subpatch_pack`, 4D GQA, `max_mem_tokens=4096`), `iter_recipe.py`, and surgical projector `project_iter29_to_v3_140m.py` (`cos_sim >= 0.81–0.99`).
-  - Pass the mandatory 20-step [`optimize-training-perf`](.agents/skills/optimize-training-perf/SKILL.md) gate (`<= 2.24 MP`, `VRAM <= 13.8 GB` [measured `~8.65 GiB`], `--no-cudnn` + CUTLASS SDPA + `--grad-checkpoint`, `GPU util >= 85%`) and commit+push git checkpoint, then **launch continuous flagship Two-Gear `144M` SFT+KD training on Local RTX 4080 SUPER** monitored via `schedule` timers and [`running-an-experiment`](.agents/skills/running-an-experiment/SKILL.md) / [`experiment-finished`](.agents/skills/experiment-finished/SKILL.md) / [`learn-from-suite31`](.agents/skills/learn-from-suite31/SKILL.md) / [`learn-from-northstar`](.agents/skills/learn-from-northstar/SKILL.md).
+  - Pass the mandatory 20-step [`optimize-training-perf`](.agents/skills/optimize-training-perf/SKILL.md) gate (`<= 2.24 MP`, `VRAM <= 13.8 GB` [measured `~8.65 GiB`], `--no-cudnn` + CUTLASS SDPA + `--grad-checkpoint`, `GPU util >= 85%`) and commit+push git checkpoint, then **launch continuous flagship Two-Gear `144M` SFT+KD training on Local RTX 4080 SUPER** monitored via `schedule` timers and [`running-an-experiment`](.agents/skills/running-an-experiment/SKILL.md) / [`experiment-finished`](.agents/skills/experiment-finished/SKILL.md) / [`learn-from-northstar`](.agents/skills/learn-from-northstar/SKILL.md).
 
 ---
 
@@ -70,7 +70,7 @@ This project builds the **core OMR and score-intelligence model + on-device infe
 
 ### 2.3 The 5 Customer Goals (`§2.2` of Spec)
 1. **Editable Errata Fixing:** Preserve literal printed rhythmic mistakes inside isolated numbered measures of exact `actual_beats` duration (never shifting downstream bar numbers or injecting visible rests into sibling staves) and flag `"printed_meter_mismatch"` in `flagged_measures[]` + WebUI overlay.
-2. **Old & Handwritten Score Digitization:** Transcribe aged/faded `18c–21c` publisher plates, photocopies, copyist manuscripts, and composer autographs (**`suite31_hw` `HW11v` Strict Note F1 `>= 0.85` clean & photo; Printed `>= 0.96`**).
+2. **Old & Handwritten Score Digitization:** Transcribe aged/faded `18c–21c` publisher plates, photocopies, copyist manuscripts, and composer autographs (**`OMR-NorthStar v0.3` `HWM Q >= 80` [clean & photo], `CDR/RWP >= 95`, `S_note >= 0.96`**).
 3. **Library Intelligence, Packet Splitting & Symbolic Reflow:** Auto-split multi-part PDFs into `ScoreConversionDocument[]`, extract musical metadata, flag 100% of prose/OCR regions across 11 semantic classes (`Prose/OCR Region Detection Recall >= 0.96`, `< 2%` page-number-as-composer confusion), reach **`OMR-NorthStar v0.3 NS >= 80`** and **`24/24` Negative Controls (`0.0% NMHR`)**.
 4. **Zero-Datacenter On-Device Execution:** Export ONNX bundles for both browser (`WebGPU`/`WebNN`/`WASM`) and native mobile/desktop apps (`CoreML`/`QNN`/`DirectML`); `10–65+ s/page` upload latency is acceptable (`2–8 s` laptop / `6–18 s` phone standard pages; `10–35 s` laptop / `25–65 s` phone dense 16–30 staff pages).
 5. **Rare to Have a Mistake (Even on Edge Cases):** Universal `VARIANCE.md v5` repertoire (1–30 staves, cutaway orchestral, `<multirest>`, transposing winds, percussion, guitar TAB, chord symbols, multi-verse choir lyrics), `0%` compile failure, `CFR_max <= 5%`, calibrated per-measure confidence.
@@ -89,7 +89,7 @@ This project builds the **core OMR and score-intelligence model + on-device infe
 - **Live WebUI Default (`web/app.js:72`, `web/models/iter27_s2_6k/`):** **`iter27_s2_6k`** — `NS v0.3 = 59.88`, `24/24` NC PASS, `117.82 MB` `int4_sym_b64` WebGPU + OPFS, `suite31_hw PR = 0.9428 / 0.9410`, `HW11v = 0.5792 / 0.4937` (`web/wasm/mscz_wasm.wasm` compiled from `mscz-rs@ac51588`; root `web/models/manifest.json` still carries legacy `d_model=384` metadata and must be cleaned up in Task 3).
 - **Latest SFT & All-Time HW Champion on Disk:** **`D:\tmp\iter29-milestones\step_004000_ema.pt`** (trained on `56,665`-row `D:\tmp\uni_fullpage_iter29.jsonl`) — **`HW11v = 0.6425 / 0.5780`**, `HWM Q = 48.72`. Scored `NS v0.3 = 57.32` *before* `f40ffea` (`allow_percussion_tab=True`), `mscz-rs@ac51588`, and `Resume-1`; projected **`NS >= 62.5–64+`** on Task 2 re-eval, and serves as the structured-neuron warm-start + Gear-1 BF16 KD teacher for Phase 4 `UniOMR-144M`.
 - **Unscored/Auxiliary Checkpoints & Active `D:\tmp` Datasets:**
-  - Auxiliary checkpoints: `exp-v3-03-milestones\step_003000_ema.pt` (unscored on `NS v0.3` / `suite31_hw`), `iter27_s2 6k` / `iter29_s2 4k` soup candidates.
+  - Auxiliary checkpoints: `exp-v3-03-milestones\step_003000_ema.pt` (unscored on `NS v0.3`), `iter27_s2 6k` / `iter29_s2 4k` soup candidates.
   - Certified `D:\tmp` datasets: `uni_fullpage_iter29.jsonl` (`56,665` rows), `exp_d{25..30}_unpacked\` (`32,942` certified `v0.10.19+` `hw_sim` pages), `exp_l8_pre_engraved_house_balanced.jsonl` (`23,436` vintage plates), `v5wave_choir_unicode\` (`16,405` Unicode rows), `hw-gold\` (`3,776` `onb_gold1` + `nifc_partbooks` pages unblocked by `134ab04`), `rlvr_megacorp_unlabeled_10k.tar` (`10,000` pure-HW pages), plus earlier verified clean real-HW GOLD/pseudo waves (`Near-GOLD +78/+31`, `Wave 10` `317`, `Wave 11b` `71`, `Wave 12` `+26`).
 - **Companion Repos Latest:** `mscz-rs@ac51588`, `hw-score-sim@a66d471`, `doc-photo-degrade@d49019e`, `omr-northstar@02a944c`.
 
@@ -98,12 +98,12 @@ This project builds the **core OMR and score-intelligence model + on-device infe
 ## 4. Ordered Release Gates & Acceptance Thresholds (Phases 1 → 4)
 
 > [!NOTE]
-> **`HW11v` vs `HW14` Convention:** Report both `HW11v` (11 clean-GT handwritten pieces) and frozen `HW14` (all 14 handwritten pieces, where 3 legacy GT-corrupt rows cap `HW14` ~6 pts lower). The `>= 0.85` handwriting gate targets `HW11v` clean & photo alongside `OMR-NorthStar v0.3 NS >= 80` (`261p`, `24/24` NC, `--no-strict-validate` on dev-v1).
+> **Canonical Benchmark Standard (`OMR-NorthStar v0.3` ONLY):** **`suite31_hw` is DEPRECATED (2026-12-13 — superseded by `OMR-NorthStar v0.3`)**. All release gates and ongoing evaluations use **`OMR-NorthStar v0.3` (`261p`, `24/24` NC, `--no-strict-validate` on dev-v1) ONLY** (`NS >= 80`, `HWM Q >= 80` [clean & photo], `CDR/RWP >= 95`, `S_note >= 0.96`, `24/24` NC `0.0% NMHR`, `CFR_max <= 5%`). Historical `suite31_hw` numbers in Section 3 are preserved strictly for provenance.
 
 1. **Phase 1 Gate — Unblock `iter29_s2`, Compiler/JS Parity & Safari/NPU Export (`Tasks 1–3`, Days 1–4):**
    - `mscz-rs`, `eval-harness`, Python, and Node JS tests `100%` green.
    - `0` overfull-bar measure shifts or sibling visible rest injections; numbered `actual_beats` errata isolated with `"printed_meter_mismatch"`.
-   - `iter29_s2 4k` post-fix **`NS v0.3 >= 62.5`** (`24/24` NC PASS, `HW11v >= 0.64 / 0.58`).
+   - `iter29_s2 4k` post-fix **`NS v0.3 >= 62.5`** (`24/24` NC PASS, **`HWM Q >= 48.7`**).
    - Opset-19 W4A16 WebGPU (`<= 72.0 MiB` Safari single buffer) & opset-17 `TopK`/`Loop`-free static NPU INT8 exports pass `<= 0.5 pp` drift gate; promote new best checkpoint to WebUI default.
 2. **Phase 2 Gate — 11-Class `ProseLayoutHead` & Multi-Part Packet Splitter (`Tasks 4–5`, Days 5–8):**
    - `< 0.5 MB` size overhead; **Prose/OCR Region Detection Recall `>= 0.96`** (`IoU >= 0.5`, including rotated `90°/270°` labels and short directives) and **`< 2%` page-number-as-composer confusion**.
@@ -114,7 +114,7 @@ This project builds the **core OMR and score-intelligence model + on-device infe
 4. **Phase 4 Gate — Unified Two-Gear `144M` Edge Flagship Ship (`Tasks 8–10`, Days 14–24 Dec on Local 4080S; Jan+ optional CU bursts):**
    - Single unified bundle: **`<= 90 MB` WebGPU INT4** (`~84.5 MB` + `1.2 MB` WASM) and **`<= 155 MB` static INT8 NPU** (deduplicated `.bin` weights).
    - Memory bounds: **`<= 72.0 MiB`** single WebGPU buffer; peak worker RAM **`<= 260 MB` WebGPU / `<= 280 MB` NPU INT8**.
-   - Accuracy & robustness: **`OMR-NorthStar v0.3 NS >= 75–80+`**, **`suite31_hw` Printed `>= 0.96`**, **`HW11v >= 0.85` (clean & photo)**, **`24/24` NC (`0.0% NMHR`)**, **`CFR_max <= 5%`**, **`0%` multi-page part-count drift**, and **`0%` `.mscz`/MusicXML compile failure**.
+   - Accuracy & robustness (`OMR-NorthStar v0.3` ONLY): **`NS >= 80`**, **`HWM Q >= 80` (clean & photo)**, **`CDR/RWP >= 95`**, **`S_note >= 0.96`**, **`24/24` NC (`0.0% NMHR`)**, **`CFR_max <= 5%`**, **`0%` multi-page part-count drift**, and **`0%` `.mscz`/MusicXML compile failure**.
 
 ---
 
@@ -136,7 +136,7 @@ This project builds the **core OMR and score-intelligence model + on-device infe
 ### 6.1 Autonomous PM Execution Rules
 - **PM Owns Local & Free-Kaggle GPU Execution:** The obsolete Nov 2026 `"DO NOT launch training processes"` rule is permanently lifted. The PM autonomously runs evals, ablations, Kaggle `2×T4` waves, and flagship RTX 4080 SUPER training (`0.00` Dec Colab CU).
 - **Mandatory Pre-Launch Gates:** Before ANY flagship training run, pass the 20-step [`optimize-training-perf`](.agents/skills/optimize-training-perf/SKILL.md) gate (`GPU util >= 85%`, `data-wait <= 15%`, Windows 4080S `VRAM <= 13.8 GB`, `--no-cudnn` + CUTLASS SDPA, `--mixstyle-prob 0.0`) AND commit+push named files cleanly to git (`Gregor Eesmaa <6941817+gregoreesmaa@users.noreply.github.com>`). Never run `git add -A` with unstaged scratch/cache files.
-- **Closed Learning & Experiment Loops:** Follow [`running-an-experiment`](.agents/skills/running-an-experiment/SKILL.md) before launch, [`experiment-finished`](.agents/skills/experiment-finished/SKILL.md) on completion, and both [`learn-from-suite31`](.agents/skills/learn-from-suite31/SKILL.md) and [`learn-from-northstar`](.agents/skills/learn-from-northstar/SKILL.md) before launching the next training run. Keep [`progress.md`](progress.md) and [`todo.md`](todo.md) current with measured numbers only.
+- **Closed Learning & Experiment Loops:** Follow [`running-an-experiment`](.agents/skills/running-an-experiment/SKILL.md) before launch, [`experiment-finished`](.agents/skills/experiment-finished/SKILL.md) on completion, and [`learn-from-northstar`](.agents/skills/learn-from-northstar/SKILL.md) (`OMR-NorthStar v0.3` ONLY; `suite31_hw` deprecated 2026-12-13) before launching the next training run. Keep [`progress.md`](progress.md) and [`todo.md`](todo.md) current with measured numbers only.
 - **Permissive Stack & Commercial Allowlist:** Keep all weights, code, and training corpora strictly permissive (`MIT`/`BSD`/`Apache-2.0`; `VARIANCE.md v5` commercial allowlist). Never use quarantined NC/copyrighted sources (`cvc-muscima`, `debussy-omr`/`real-hw-train-debussy`, `openewld`, `rism-pdm-hw-intl`, `stage2_strips/`, `EXP-D22..D24`).
 
 ### 6.2 Empirically Falsified Dead Ends (Never Repeat)

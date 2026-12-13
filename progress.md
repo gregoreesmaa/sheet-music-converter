@@ -1,7 +1,10 @@
-# Progress — UniOMR Climb to HW `>= 0.85` & NorthStar `>= 80` (updated 2026-12-13)
+# Progress — UniOMR Climb to NorthStar `>= 80` & `HWM Q >= 80` (updated 2026-12-13)
 
 Target: [goal.md](goal.md) | Plan: [todo.md](todo.md) | Design Spec: [2026-12-13-practical-edge-omr-library-design.md](docs/superpowers/specs/2026-12-13-practical-edge-omr-library-design.md) | Execution Plan: [2026-12-13-practical-edge-omr-library-plan.md](docs/superpowers/plans/2026-12-13-practical-edge-omr-library-plan.md).
 All numbers below are measured on disk, never projected.
+
+> [!IMPORTANT]
+> **Benchmark Decision (`2026-12-13`):** Per explicit user decision, **`suite31_hw` is completely DEPRECATED in favor of `OMR-NorthStar v0.3` (`261p`, `24/24` NC, `--no-strict-validate` on dev-v1) ONLY** as the sole canonical benchmark across the project. All historical `suite31_hw` numbers below are preserved intact strictly for provenance; do not run `suite31_hw` on new evaluations.
 
 > [!NOTE]
 > **Active Baseline & Handoff Status (2026-12-13 PM Takeover):**

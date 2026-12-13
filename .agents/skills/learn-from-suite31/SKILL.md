@@ -1,17 +1,19 @@
 ---
 name: learn-from-suite31
 description: >-
-  Mandatory post-training and post-evaluation learning loop for
-  sheet-music-converter (train -> learn -> change -> repeat). Trigger
-  IMMEDIATELY whenever ANY OMR training run finishes (to automatically run the
-  45-piece suite31_hw OOD benchmark first) OR whenever a suite31_hw benchmark
-  finishes: compare apples-to-apples Strict Note F1, spawn 6 parallel read-only
-  CPU eyeball scouts on worst vs best printed and handwritten pieces, run
-  controlled ablations, diagnose sim-to-real / router / grammar / data gaps,
-  implement & test fixes, commit & push, and only then launch the next GPU run.
+  DEPRECATED (2026-12-13) — DO NOT ACTIVATE OR RUN suite31_hw. Per explicit
+  user decision, suite31_hw is completely deprecated in favor of
+  OMR-NorthStar v0.3 ONLY. Immediately use
+  .agents/skills/learn-from-northstar/SKILL.md instead.
 ---
 
-# Learn From `suite31_hw` — Mandatory Post-Training Learning Loop
+> [!CAUTION]
+> **DEPRECATED (`2026-12-13`) — DO NOT RUN `suite31_hw`:**
+> Per explicit user decision on `2026-12-13`, **`suite31_hw` is completely deprecated in favor of `OMR-NorthStar v0.3` (`261p`, `24/24` NC, `--no-strict-validate` on dev-v1) ONLY** as the sole canonical benchmark across the project.
+> **Immediately redirect to [`.agents/skills/learn-from-northstar/SKILL.md`](../learn-from-northstar/SKILL.md)** for all post-training and post-evaluation forensic learning loops.
+> *(Note: do NOT delete `tmp-train/mvd/eval_uni_suite31.py`, as `eval_uni_northstar_infer.py` imports helper functions from it; simply never execute the `suite31_hw` benchmark.)*
+
+# [DEPRECATED] Learn From `suite31_hw` — Archived Post-Training Learning Loop
 
 **Trigger:** Activate this skill **automatically** the moment ANY OMR training run finishes (starting at Step 0) OR whenever a `suite31_hw` benchmark finishes (starting at Step 1). Never launch a new training run without completing this loop + committing & pushing first.
 
