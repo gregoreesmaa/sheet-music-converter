@@ -364,13 +364,15 @@ def apply_aspect_locked_crop(
 def apply_asymmetric_photo_view(
     images: torch.Tensor,
     rng: Optional[random.Random] = None,
+    verso_bleed: float = 0.0,
 ) -> torch.Tensor:
-    """Apply pixel-aligned asymmetric phone-photo / bleed-through perturbation to student view ONLY.
+    """Apply pixel-aligned asymmetric phone-photo perturbation to student view ONLY.
 
     Preserves exact 1-to-1 spatial alignment with the EMA teacher's ``kept_idx``
     (zero H/V flips, zero perspective shift) while injecting realistic capture
-    perturbations: directional illumination ramp, mild defocus blur, faint
-    verso bleed-through ghosting, and photometric/sensor noise jitter.
+    perturbations: directional illumination ramp, mild defocus blur, optional
+    verso bleed-through ghosting (disabled by default: ``verso_bleed=0.0``),
+    and photometric/sensor noise jitter.
     """
     r = rng if rng is not None else random
     out = apply_mild_photometric_aug(images, rng=r, do_archival=False).float()
@@ -396,8 +398,8 @@ def apply_asymmetric_photo_view(
             blurred = F.avg_pool2d(im.unsqueeze(0), kernel_size=3, stride=1, padding=1)[0]
             im = im * (1.0 - blur_alpha) + blurred * blur_alpha
 
-        # 3. Faint verso bleed-through ghost (spatially shifted low-opacity ink ghost; no flip)
-        if r.random() < 0.40 and H >= 16 and W >= 16:
+        # 3. Optional faint verso bleed-through ghost (disabled by default: verso_bleed=0.0)
+        if float(verso_bleed) > 0.0 and r.random() < float(verso_bleed) and H >= 16 and W >= 16:
             shift_y = r.randint(-max(2, H // 32), max(2, H // 32))
             shift_x = r.randint(-max(2, W // 32), max(2, W // 32))
             ghost_alpha = r.uniform(0.04, 0.12)
@@ -699,7 +701,7 @@ class EMAEncoderTeacherV2(nn.Module):
             if self.backbone.stage1.down[0].weight.is_contiguous(memory_format=torch.channels_last)
             else images
         )
-        feat_2d = self.backbone(backbone_in, return_pyramid=False)
+        feat_2d, p2, _ = self.backbone(backbone_in, return_pyramid=True)
         enc = self.encoder
         _, _, H_p, W_p = feat_2d.shape
         x = feat_2d.permute(0, 2, 3, 1).contiguous()
@@ -710,7 +712,11 @@ class EMAEncoderTeacherV2(nn.Module):
             for layer in enc.axial_layers:
                 x = layer(x, row_cos, row_sin, col_cos, col_sin)
 
-        merged = enc.patch_merger(x)
+        merged = (
+            enc.patch_merger(x, p2=p2)
+            if getattr(enc.patch_merger, "p2_proj", None) is not None
+            else enc.patch_merger(x)
+        )
         merged_2d = merged.permute(0, 3, 1, 2).contiguous()
         _, _, H_m, W_m = merged_2d.shape
         patch_stride_hw = getattr(enc.router, "patch_stride_hw", (16, 16))
@@ -881,7 +887,11 @@ def encode_student_aligned_v2(
             else:
                 x = layer(x, row_cos, row_sin, col_cos, col_sin)
 
-    merged = enc.patch_merger(x)
+    merged = (
+        enc.patch_merger(x, p2=p2)
+        if getattr(enc.patch_merger, "p2_proj", None) is not None
+        else enc.patch_merger(x)
+    )
     merged_2d = merged.permute(0, 3, 1, 2).contiguous()
 
     routed_tokens, sal_logits_s = _route_at_fixed_indices(
@@ -1379,6 +1389,7 @@ def vjepa21_forward_loss(
     router_loss_mode: str = "bce",
     compute_rank_stats: bool = False,
     asymmetric_photo_view: bool = False,
+    verso_bleed: float = 0.0,
     aspect_locked_crop: bool = False,
     mask_ratio_range: Tuple[float, float] = (0.45, 0.55),
 ) -> Dict[str, Any]:
@@ -1410,7 +1421,7 @@ def vjepa21_forward_loss(
 
         # 3. Student input: mild photometric aug or asymmetric photo/bleed-through view (ZERO H/V flips) + local ink corruption + HTR-VT span masking
         if asymmetric_photo_view:
-            aug_images = apply_asymmetric_photo_view(images, rng=rng)
+            aug_images = apply_asymmetric_photo_view(images, rng=rng, verso_bleed=verso_bleed)
         else:
             aug_images = apply_mild_photometric_aug(images, rng=rng, do_archival=False)
         student_images, grid_mask, _ = apply_ink_span_mask_and_corruption(
@@ -1503,10 +1514,14 @@ def _extract_ckpt_state_dict(ck: Dict[str, Any], init_from: str | Path) -> Dict[
 
 
 def _resolve_vocab_for_size(vocab_size: int, ckpt_vocab: Optional[Sequence[str]] = None) -> List[str]:
-    """Resolve vocabulary list for 746/747 bekern-full or 261 legacy checkpoints."""
+    """Resolve vocabulary list for 746/747/750 bekern-full or 261 legacy checkpoints."""
     if ckpt_vocab is not None and len(ckpt_vocab) == int(vocab_size):
         return list(ckpt_vocab)
-    if _bekern_full is not None and int(vocab_size) in (746, 747):
+    if _bekern_full is not None and (
+        _bekern_full.is_bekern_full_vocab_size(int(vocab_size))
+        if hasattr(_bekern_full, "is_bekern_full_vocab_size")
+        else int(vocab_size) in (746, 747, 750)
+    ):
         return list(_bekern_full.FULL_VOCAB[: int(vocab_size)])
     if int(vocab_size) == len(data.VOCAB):
         return list(data.VOCAB)
@@ -1535,9 +1550,11 @@ def load_supervised_warmstart(
     sd = _extract_ckpt_state_dict(ck, init_path)
 
     raw_cfg = dict(ck.get("cfg") or ck.get("config") or {})
-    for tuple_key in ("backbone_channels", "backbone_blocks", "yoco_cross_banks"):
-        if tuple_key in raw_cfg and isinstance(raw_cfg[tuple_key], list):
-            raw_cfg[tuple_key] = tuple(raw_cfg[tuple_key])
+    for tuple_key in ("backbone_channels", "backbone_blocks", "yoco_cross_banks", "deepstack_bank_map"):
+        if tuple_key in raw_cfg and isinstance(raw_cfg[tuple_key], (list, tuple)):
+            raw_cfg[tuple_key] = tuple(int(x) for x in raw_cfg[tuple_key])
+    if "stage_expand" in raw_cfg and isinstance(raw_cfg["stage_expand"], (list, tuple)):
+        raw_cfg["stage_expand"] = tuple(float(x) for x in raw_cfg["stage_expand"])
     if grad_checkpoint is not None:
         raw_cfg["grad_checkpoint"] = bool(grad_checkpoint)
 
@@ -1628,6 +1645,9 @@ def _load_or_build_model(args: argparse.Namespace) -> Tuple[UniOMRv2Net, UniOMRv
         model = uni_omr_v2_pro200m(**overrides)
     elif args.preset == "iter15_pro200m":
         model = uni_omr_v2_iter15_pro200m(**overrides)
+    elif args.preset == "v3_rebalanced_140m":
+        model = UniOMRv2Net(UniOMRv2Config.v3_rebalanced_140m(**overrides))
+        init_vocab = _resolve_vocab_for_size(int(model.cfg.vocab_size))
     else:
         model = uni_omr_v2_small_45m(**overrides)
     print(f"[V-JEPA2.1 init] initialized fresh UniOMRv2Net preset={args.preset}", flush=True)
@@ -1641,9 +1661,21 @@ def run_pretrain(args: argparse.Namespace) -> Dict[str, Any]:
     rng = random.Random(args.seed)
 
     device = torch.device(args.device)
+    multi_scale_enabled = not bool(getattr(args, "no_multi_scale", False))
+    auto_no_cudnn = (sys.platform == "win32") and multi_scale_enabled
+    use_no_cudnn = bool(getattr(args, "no_cudnn", False)) or auto_no_cudnn
     if device.type == "cuda":
         torch.backends.cuda.matmul.allow_tf32 = True
         torch.backends.cudnn.allow_tf32 = True
+        if use_no_cudnn:
+            torch.backends.cudnn.enabled = False
+            if getattr(args, "channels_last", False):
+                args.channels_last = False
+            if auto_no_cudnn and not getattr(args, "no_cudnn", False):
+                print(
+                    "[V-JEPA2.1 cfg] Windows + multi_scale=True: auto-enabling --no-cudnn (avoids cuDNN 9.10 33x shape-recompile stall)",
+                    flush=True,
+                )
         # Enforce CUTLASS EFFICIENT_ATTENTION — never cuDNN SDPA (49x slower on variable shapes)
         if hasattr(torch.backends.cuda, "enable_cudnn_sdp"):
             torch.backends.cuda.enable_cudnn_sdp(False)
@@ -1786,6 +1818,7 @@ def run_pretrain(args: argparse.Namespace) -> Dict[str, Any]:
                         router_loss_mode=router_loss_mode,
                         compute_rank_stats=((is_log_step or is_erank_step) and micro_idx == 0),
                         asymmetric_photo_view=bool(getattr(args, "asymmetric_photo_view", False)),
+                        verso_bleed=float(getattr(args, "verso_bleed", 0.0)),
                         aspect_locked_crop=bool(getattr(args, "aspect_locked_crop", False)),
                         mask_ratio_range=(
                             float(getattr(args, "mask_ratio_min", 0.45)),
@@ -1982,7 +2015,7 @@ def build_argparser() -> argparse.ArgumentParser:
         description="V-JEPA 2.1 + DINOv3 Gram Anchoring + MonkeyOCRv2 Stroke-HOG SSL pretraining for UniOMR v2."
     )
     p.add_argument("--init-from", type=str, default=None, help="Optional supervised warm-start UniOMRv2 checkpoint (.pt; supports 746/747 bekern-full & 261 legacy)")
-    p.add_argument("--preset", type=str, choices=("small_45m", "edge85m", "pro200m", "iter15_pro200m"), default="small_45m")
+    p.add_argument("--preset", type=str, choices=("small_45m", "edge85m", "pro200m", "iter15_pro200m", "v3_rebalanced_140m"), default="small_45m")
     p.add_argument("--image-dir", type=str, required=True, help="Directory (or comma-separated directories) of unlabeled real-HW pages (e.g. D:\\tmp\\unlabeled-10k-real\\rism_hw)")
     p.add_argument("--out-dir", type=str, required=True, help="Output directory for checkpoints and logs")
     p.add_argument("--steps", type=int, default=4000, help="Total optimizer steps (default: 4000)")
@@ -2007,11 +2040,13 @@ def build_argparser() -> argparse.ArgumentParser:
     p.add_argument("--vicreg-var-weight", type=float, default=0.0, help="VICReg variance anti-collapse weight on post-merger & final tokens (default: 0.0; recommended 1.0)")
     p.add_argument("--vicreg-cov-weight", type=float, default=0.0, help="VICReg off-diagonal covariance penalty weight (default: 0.0; recommended 0.04)")
     p.add_argument("--disable-random-gram", action="store_true", help="Automatically disable Gram anchoring when --init-from is None (prevents anchoring to random-init collapsed Gram)")
-    p.add_argument("--asymmetric-photo-view", action="store_true", help="Apply asymmetric phone-photo / bleed-through perturbation to student view only (EMA teacher sees clean page; ZERO H/V flips)")
+    p.add_argument("--asymmetric-photo-view", action="store_true", help="Apply asymmetric phone-photo perturbation to student view only (EMA teacher sees clean page; ZERO H/V flips)")
+    p.add_argument("--verso-bleed", type=float, default=0.0, help="Probability of synthetic verso bleed-through in asymmetric photo view (default: 0.0)")
     p.add_argument("--aspect-locked-crop", action="store_true", help="Apply aspect-locked random crop ([0.85, 1.15] relative aspect, ZERO H/V flips) before teacher/student encoding")
     p.add_argument("--mask-ratio-min", type=float, default=0.45, help="Min anisotropic span mask ratio (default: 0.45; use 0.40 for 40-50%% Phase-0 SSL)")
     p.add_argument("--mask-ratio-max", type=float, default=0.55, help="Max anisotropic span mask ratio (default: 0.55; use 0.50 for 40-50%% Phase-0 SSL)")
     p.add_argument("--bf16", action="store_true", help="Enable bfloat16 autocast")
+    p.add_argument("--no-cudnn", action="store_true", help="Disable cuDNN (auto-enabled on Windows when multi_scale=True)")
     p.add_argument("--channels-last", action="store_true", help="Use NHWC channels_last for ConvBackbone")
     p.add_argument("--grad-checkpoint", dest="grad_checkpoint", action="store_true", default=None)
     p.add_argument("--no-grad-checkpoint", dest="grad_checkpoint", action="store_false")
