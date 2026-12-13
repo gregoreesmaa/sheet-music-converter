@@ -1,5 +1,6 @@
-# Experiment Plan: `2026-12-13T12-58-uniomr-144m-v3-sft-kd-4080s`
+# Experiment Plan: `iter30_s2` (`2026-12-13T12-58-uniomr-144m-v3-sft-kd-4080s`)
 
+- **Iteration ID:** **`iter30_s2`** (first flagship `UniOMR-144M` / `v3_rebalanced_140m` Two-Gear SFT+KD iteration, succeeding `iter29_s2`)
 - **Date:** `2026-12-13`
 - **Hardware:** Local **RTX 4080 SUPER (`16 GB` WDDM, `$0.00 / 0.00` Dec Colab CU)**
 - **Architecture:** `UniOMR-144M` (`v3_rebalanced_140m`, `144.41M` total -> `141.47M` deployed after `strip_aux_heads(strip_bd3=True)`, `750+259=1009` fused vocab, `stage_expand=(1.0, 1.25, 2.0, 2.0)`, `max_mem_tokens=4096`, `yoco_cross_banks=(0,1,3,4,6,7)`, `deepstack_bank_map=(0,0,1,-1,-1,-1)`, 11-class + `orientation_deg` `ProseLayoutHead`)
