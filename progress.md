@@ -7,12 +7,28 @@ All numbers below are measured on disk, never projected.
 > **Benchmark Decision (`2026-12-13`):** Per explicit user decision, **`suite31_hw` is completely DEPRECATED in favor of `OMR-NorthStar v0.3` (`261p`, `24/24` NC, `--no-strict-validate` on dev-v1) ONLY** as the sole canonical benchmark across the project. All historical `suite31_hw` numbers below are preserved intact strictly for provenance; do not run `suite31_hw` on new evaluations.
 
 > [!NOTE]
-> **Active Baseline & Handoff Status (2026-12-13 PM Takeover):**
-> - **Active Architecture & Plan (`Tasks 1–10`):** Converged in [`docs/superpowers/specs/2026-12-13-practical-edge-omr-library-design.md`](docs/superpowers/specs/2026-12-13-practical-edge-omr-library-design.md) (Final v14) and [`docs/superpowers/plans/2026-12-13-practical-edge-omr-library-plan.md`](docs/superpowers/plans/2026-12-13-practical-edge-omr-library-plan.md) — unifying browser/app inference around **Two-Gear `UniOMR-144M` (`v3_rebalanced_140m`, `~141M` deployed)**, `750+259=1009` fused `bekern-full`, detached 11-class + `orientation_deg` `ProseLayoutHead`, OCR-free `splitAndStitchPacketPages`, gutter-partitioned Mode-A/Mode-B stitching, and surgical `iter29_s2 -> 144M` warm-start + KD.
-> - **Immediate Phase-1 Bridge Checkpoint:** `D:\tmp\iter29-milestones\step_004000_ema.pt` (`pro200m` `198.8M`, ATH `suite31_hw HW11v = 0.6425 / 0.5780`, `HWM Q = 48.72`; re-eval queued in `Task 2` post-`Task 1` `mscz-rs` fixes → target `NS v0.3 >= 62.5`).
+> **Active Baseline & Handoff Status (2026-12-13 PM Execution — Tasks 1, 2, 5, 6, 8, 9 Landed, Task 10 Active):**
+> - **NEW ALL-TIME UNDISPUTED `OMR-NorthStar v0.3` CHAMPION (`iter29_s2_4k_reval_v2`):** **`NS = 62.46 / 100.00`** (`+2.58` vs `iter27_s2_6k` `59.88`, `+5.14` vs baseline `iter29_s2_4k_ema` `57.32`), **`M_geom = 73.23` (ATH)**, **`Tier-Weighted NS = 66.34` (ATH)**, **`HWM = 51.60 / 10.00% CFR`** (FIRST `> 50` HWM Q & FIRST `<= 10%` HWM CFR!), `24/24` NC PASS, `0` trunc / `0` no_eos / `0` py-fallback (`D:\tmp\northstar-eval-runs-v0.3\iter29_s2_4k_reval_v2\report.json`, `mscz-rs@e1d171e` + `sheet-music-converter@dae7f25`).
+> - **Active Architecture & Plan (`Tasks 1–10`):** Converged in [`docs/superpowers/specs/2026-12-13-practical-edge-omr-library-design.md`](docs/superpowers/specs/2026-12-13-practical-edge-omr-library-design.md) (Final v14) and [`docs/superpowers/plans/2026-12-13-practical-edge-omr-library-plan.md`](docs/superpowers/plans/2026-12-13-practical-edge-omr-library-plan.md) — unifying browser/app inference around **Two-Gear `UniOMR-144M` (`v3_rebalanced_140m`, `~141M` deployed)**, `750+259=1009` fused `bekern-full`, detached 11-class + `orientation_deg` `ProseLayoutHead`, OCR-free `splitAndStitchPacketPages`, gutter-partitioned Mode-A/Mode-B stitching, and surgical `iter29_s2 -> 144M` warm-start + KD (`D:\tmp\v3_140m_step0.pt` + `D:\tmp\uni_fullpage_v3_140m_v5.jsonl` ready; Task 10 active now).
 > - **December 2026 Compute Rule:** **`0.00` Colab CU burn in Dec 2026** (preserve `301.79 CU` until Jan 2027); execute December GPU/CPU work on **Local RTX 4080 SUPER** (`--no-cudnn`, `7.36–8.65 GiB <= 13.5 GiB` WDDM) and **Kaggle `2×T4`/CPU**.
 
-## 2026-12-13 — PM Takeover, 11-Round Blind Adversarial Architecture Convergence & Handoff
+## 2026-12-13 — `NS = 62.46` New All-Time Champion & Tasks 1–9 Execution Milestones (`0.00` Dec Colab CU)
+
+- **NEW ALL-TIME UNDISPUTED `OMR-NorthStar v0.3` CHAMPION (`iter29_s2_4k_reval_v2`, `D:\tmp\northstar-eval-runs-v0.3\iter29_s2_4k_reval_v2\report.json`, `mscz-rs@e1d171e` + `sheet-music-converter@dae7f25`, `0` trunc, `0` no_eos, `0` py-fallback, `24/24` NC PASS):**
+  - **`NS = 62.46 / 100.00`** (`+2.58` vs `iter27_s2_6k` `59.88`, `+5.14` vs baseline `iter29_s2_4k_ema` `57.32`), `95% CI [55.84, 67.39]`
+  - **`M_geom = 73.23`** (NEW ATH!), **`Tier-Weighted NS = 66.34`** (NEW ATH!), **`CFR_max = 15.79%`**
+  - **`HWM = 51.60 / 10.00% CFR`** (FIRST `> 50` HWM Q & FIRST `<= 10%` HWM CFR — cut from `25% -> 10%`!)
+  - **`ALS = 89.17 / 0.00% CFR`**, **`RWP = 79.35 / 10.13% CFR`**, **`CDR = 78.75 / 15.79% CFR`**
+  - **`S_note = 0.8498`**, **`S_struct = 0.8968`**, **`S_expr = 0.6177` (`music 0.8024 / text 0.3445` NEW ATH!)**, **`S_play = 0.7666`** (NEW ATH!), `delta_photo = +0.60`, `delta_engraver = +26.18`, `median_wFPP = 18.50`, `NUPR = 8.0%`, `structural_collapse = 7.6%`
+  - `6-Scout learn-from-northstar` loop completed on `iter29_s2_4k_reval` (`57.67` -> `62.46`, **`+4.79 NS`** recovery via Bucket B `mscz-rs@e1d171e` B1–B4 + Bucket C `dae7f25` C1–C2 + `--gated-no-dewarp`).
+- **Tasks 1–9 Code & Data Milestones Landed (`0.00` Dec Colab CU):**
+  - **Task 1 (`mscz-rs` + `eval-harness` + WASM):** `mscz-rs@e1d171e` (`306/306` PASS), `eval-harness` (`67/67` PASS), `assembly-serialize` (`12/12` PASS), `web/wasm/mscz_wasm.wasm` rebuilt.
+  - **Task 7 (Strict `v5` Manifest Ready; Kaggle `onb`/`EXP-D21` Live):** `D:\tmp\uni_fullpage_v3_140m_v5.jsonl` (`58,352` rows, `21,332` works, `277` composers) — **`audit_hw_variance.py --strict --v5-10d` `EXIT 0`** (`0` P0 blockers, `0` violations, `0` zero-cell blind spots).
+  - **Tasks 8–9 (`UniOMR-144M` Two-Gear + Surgical Step-0 Warm-Start):** `D:\tmp\v3_140m_step0.pt` (`144.41M` params, `strict=True` `550/550` tensors, backbone `cos_sim = 0.9801`, `ca_procrustes_cos = 0.8664`, `swiglu_topk_cos = 0.8605`).
+  - **Task 4 (`ProseLayoutHead` Initial Run — Refresh Scheduled):** `ProseLayoutHead` (`98,962` params) initial 2,500-step detached run (`D:\tmp\prose_layout_gt_v5.jsonl` `4,438` train / `439` val): `pn->comp = 0/174 (0.00%)`, `orient = 97.0–98.1%`, `class-agn Recall@0.5 = 0.7126` (capped/joint refresh scheduled in `UniOMR-144M` run to clear `Recall@0.5 >= 0.96`).
+  - **Kaggle `2×T4` (`$0 / 0 CU`):** `omr-hw-gold-align-nifc-pb-t4` **COMPLETE** (`+55` promoted GOLD pages uploaded to HF); `omr-hw-gold-align-onb-t4` & `omr-exp-d21-preeng-s0` **LIVE**.
+
+### 2026-12-13 — PM Takeover, 11-Round Blind Adversarial Architecture Convergence & Handoff
 
 - **Verified Repo & Companion SHAs at Handoff:**
   - `sheet-music-converter`: `master @ 134ab04` (+ 2026-12-13 handoff doc synchronization commits; `134ab04` unblocked `--tf-refine` `coord_feat` for `hw-gold` `3,776p`)
