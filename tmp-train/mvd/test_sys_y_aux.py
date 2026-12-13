@@ -184,10 +184,10 @@ def test_sys_y_aux_cass_branch_and_strip_skip() -> None:
 
 
 def test_sys_y_aux_disabled_by_default_and_unchanged() -> None:
-    """Verify CLI defaults to False and forward/backward is 100% unchanged when disabled."""
+    """Verify CLI defaults to True (iter31) with --no-use-sys-y-aux opt-out and forward/backward unchanged when disabled."""
     parser = build_arg_parser()
     args_default = parser.parse_args([])
-    assert args_default.use_sys_y_aux is False
+    assert args_default.use_sys_y_aux is True
     assert abs(float(args_default.sys_y_loss_weight) - 0.25) < 1e-9
 
     args_on = parser.parse_args(["--use-sys-y-aux", "--sys-y-loss-weight", "0.35"])

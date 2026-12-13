@@ -935,11 +935,11 @@ class TestTrainUniV2(unittest.TestCase):
         self.assertNotIn("lm_head.weight", opt_m.no_decay_param_names)
         self.assertNotIn("backbone.stage1.down.0.weight", opt_m.no_decay_param_names)
 
-        # Verify Muon keeps only 2D Transformer weights with wd=0.01 and AdamW has 2 groups (0.01 & 0.0)
+        # Verify Muon keeps only 2D Transformer weights with decoupled wd=0.03 and AdamW has 2 groups (0.01 & 0.0)
         muon_opt, _ = opt_m._opts[0]
         adamw_opt, _ = opt_m._opts[1]
         self.assertEqual(len(muon_opt.param_groups), 1)
-        self.assertAlmostEqual(muon_opt.param_groups[0]["weight_decay"], 0.01)
+        self.assertAlmostEqual(muon_opt.param_groups[0]["weight_decay"], 0.03)
         for p in muon_opt.param_groups[0]["params"]:
             self.assertEqual(p.ndim, 2)
 
@@ -989,8 +989,11 @@ class TestTrainUniV2(unittest.TestCase):
         # 3) CLI defaults & end-to-end run with --no-decay-1d --grad-clip 0.5
         parser = build_arg_parser()
         default_args = parser.parse_args([])
-        self.assertFalse(default_args.no_decay_1d)
-        self.assertEqual(default_args.grad_clip, 1.0)
+        self.assertTrue(default_args.no_decay_1d)
+        self.assertEqual(default_args.grad_clip, 2.0)
+        self.assertEqual(default_args.muon_grad_clip, 1.0)
+        self.assertEqual(default_args.adamw_beta2, 0.98)
+        self.assertEqual(default_args.muon_weight_decay, 0.03)
         self.assertEqual(default_args.kd_teacher_ce_cap, 0.0)
         self.assertEqual(default_args.kd_hw_scale, 1.0)
         self.assertEqual(default_args.strip_grad_accum, 0)
@@ -1258,7 +1261,7 @@ class TestTrainUniV2(unittest.TestCase):
 
         parser = build_arg_parser()
         default_args = parser.parse_args([])
-        self.assertEqual(default_args.state_token_loss_weight, 1.0)
+        self.assertAlmostEqual(default_args.state_token_loss_weight, 2.5, places=6)
         parsed = parser.parse_args(["--state-token-loss-weight", "2.5"])
         self.assertAlmostEqual(parsed.state_token_loss_weight, 2.5, places=6)
 
@@ -1352,7 +1355,7 @@ class TestTrainUniV2(unittest.TestCase):
         """Logit z-loss is finite, positive, BF16-safe, strictly masked over valid labels, and wired to CLI."""
         parser = build_arg_parser()
         args_def = parser.parse_args([])
-        self.assertEqual(float(args_def.logit_z_loss_weight), 0.0)
+        self.assertAlmostEqual(float(args_def.logit_z_loss_weight), 1e-4, places=12)
         args_set = parser.parse_args(["--logit-z-loss-weight", "1e-4"])
         self.assertAlmostEqual(float(args_set.logit_z_loss_weight), 1e-4, places=12)
 
@@ -1429,7 +1432,7 @@ class TestTrainUniV2(unittest.TestCase):
         all_trainable_ids = {id(p) for p in student.parameters() if p.requires_grad}
 
         # Default pos2d_lr_scale=1.0 preserves single AdamW param group when no_decay_1d=False
-        opt_def = build_optimizer_v2(student, optimizer_name="adamw", lr=4e-4, device_type="cpu")
+        opt_def = build_optimizer_v2(student, optimizer_name="adamw", lr=4e-4, device_type="cpu", no_decay_1d=False)
         self.assertEqual(len(opt_def.optimizers[0].param_groups), 1)
 
         # Scaled pos2d_lr_scale=0.25 in both adamw and muon+adamw (with no_decay_1d=True)
@@ -1722,8 +1725,14 @@ class TestTrainUniV2(unittest.TestCase):
             nll = -lp.gather(-1, tgt_out.clamp(min=0).unsqueeze(-1)).squeeze(-1)
             valid = (tgt_out != pad_id).float()
             if use_bf:
-                # bekern_full uses _active_class_label_smoothed_ce: per_tok = (1-ls)*nll + ls*(-lp.mean(-1))
-                per_tok = (1.0 - ls) * nll + ls * (-lp.mean(dim=-1))
+                # bekern_full uses _active_class_label_smoothed_ce with build_layer_ce_masks
+                # (which suppresses prompt-only <prev_state> / </prev_state> tokens).
+                _, l_sup = bekern_full.build_layer_ce_masks(tgt_out, lm, vocab_size=cfg.vocab_size)
+                sup_btv = l_sup.unsqueeze(1)
+                lp_sup = F.log_softmax(logits.masked_fill(sup_btv, -1e30), dim=-1).masked_fill(sup_btv, 0.0)
+                nll_sup = -lp_sup.gather(-1, tgt_out.clamp(min=0).unsqueeze(-1)).squeeze(-1)
+                n_act = (~sup_btv).sum(dim=-1).clamp(min=1).float()
+                per_tok = (1.0 - ls) * nll_sup + ls * (-lp_sup.sum(dim=-1) / n_act)
                 w_row0 = w_clean[tgt_out[0]] * valid[0]
                 w_row1 = w_pseudo[tgt_out[1]] * valid[1]
                 expected_ce = ((per_tok[0] * w_row0).sum() + (per_tok[1] * w_row1).sum()) / (w_row0.sum() + w_row1.sum())

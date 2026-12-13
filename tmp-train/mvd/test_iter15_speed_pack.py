@@ -51,11 +51,15 @@ class TestIter15SpeedPack(unittest.TestCase):
     # ------------------------------------------------------------------
     def test_cli_parsing_prog_res_cass_start_eval_ema_only(self) -> None:
         parser = tv2.build_arg_parser()
-        # Defaults remain off / backward-compatible
+        # eval_ema_only defaults to True (Idea 08); --no-eval-ema-only opts out
         args_def = parser.parse_args([])
         self.assertEqual(args_def.prog_res_schedule, "")
         self.assertAlmostEqual(args_def.cass_start_frac, 0.0)
-        self.assertFalse(args_def.eval_ema_only)
+        self.assertTrue(args_def.eval_ema_only)
+        self.assertAlmostEqual(args_def.save_every_minutes, 20.0)
+
+        args_off = parser.parse_args(["--no-eval-ema-only"])
+        self.assertFalse(args_off.eval_ema_only)
 
         # Explicit flags parse cleanly
         args_on = parser.parse_args(

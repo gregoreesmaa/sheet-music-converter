@@ -82,7 +82,8 @@ def test_clean_real_hw_domains_trigger_phone_photo_aug_and_valid_tensors(tmp_pat
     _make_staff_page(256, 320, parchment=True).save(img_path)
     bek_path = _write_dummy_bekern(tmp_path / f"{domain}_s00.txt")
 
-    # Even if global aug_prob=0.50, clean real-HW domains must get p >= 0.55 (default max(0.60, aug_prob))
+    # Clean real-HW domains respect aug_prob directly (no hard 0.60 floor); explicit
+    # real_hw_photo_aug_prob still overrides when provided.
     ds_f32 = uni_omr.UniFullPageDataset(
         [(img_path, [bek_path], domain)],
         fullpage_max_dim=256,
@@ -118,8 +119,8 @@ def test_clean_real_hw_domains_trigger_phone_photo_aug_and_valid_tensors(tmp_pat
             assert torch.isfinite(img_t).all()
             assert item["domain"] == domain
 
-        # Should trigger phone-photo aug at >= 55% rate and NEVER call legacy archival apply_online_augment
-        assert m_hw.call_count >= int(0.45 * n_trials), f"Too few real-HW phone aug calls: {m_hw.call_count}/{n_trials}"
+        # With aug_prob=0.50 over 40 draws (expected ~20), trigger phone-photo aug and NEVER call legacy apply_online_augment
+        assert 10 <= m_hw.call_count <= 32, f"Unexpected real-HW phone aug calls: {m_hw.call_count}/{n_trials}"
         assert m_std.call_count == 0
 
     item_u8 = ds_u8[0]
@@ -327,9 +328,9 @@ def test_collate_uni_batch_single_fast_path():
         [{"image": img_small, "seq": seq, "sample_id": "s2"}],
         fixed_hw_buckets=True,
     )
-    assert batch_pad["images"].shape[2] >= 64 and batch_pad["images"].shape[3] >= 80
+    assert batch_pad["images"].shape[2] >= 64 and batch_pad["images"].shape[3] > 80
     assert batch_pad["images"].data_ptr() != img_small.data_ptr()
-    assert int(batch_pad["images"][0, :, 64:, :].min()) == 255
+    assert int(batch_pad["images"][0, :, :, 80:].min()) == 255
 
 
 def test_archival_border_and_colorbar_fast_path():
@@ -341,3 +342,48 @@ def test_archival_border_and_colorbar_fast_path():
         assert out.size == pil_img.size
         # Outer border corner should be dark fill
         assert max(out.getpixel((0, 0))) < 40
+
+
+def test_offline_photo_compensation_and_no_060_floor(tmp_path: Path):
+    clean_pr = tmp_path / "printed_clean.png"
+    photo_pr = tmp_path / "printed_01_photo.jpg"
+    clean_hw = tmp_path / "real_hw_gold_01.png"
+    _make_staff_page(128, 160, parchment=False).save(clean_pr)
+    _make_staff_page(128, 160, parchment=False).save(photo_pr)
+    _make_staff_page(128, 160, parchment=True).save(clean_hw)
+    bek = _write_dummy_bekern(tmp_path / "s00.txt")
+
+    # 64 offline *_photo.jpg + 36 clean printed (offline_photo_frac=0.64) + 10 clean real_hw_gold (0.0)
+    pairs = (
+        [(photo_pr, [bek], "printed")] * 64
+        + [(clean_pr, [bek], "printed")] * 36
+        + [(clean_hw, [bek], "real_hw_gold")] * 10
+    )
+    ds = uni_omr.UniFullPageDataset(
+        pairs,
+        fullpage_max_dim=128,
+        augment=True,
+        aug_prob=0.65,
+        auto_photo_balance=True,
+    )
+    assert ds.domain_offline_photo_frac["printed"] == pytest.approx(0.64)
+    assert ds.domain_offline_photo_frac["real_hw_gold"] == pytest.approx(0.0)
+
+    # Curriculum state with offline_photo_frac=0.638 hits exact 65/35 parity
+    st = uni_omr.compute_aug_curriculum_state(0.85, base_aug_prob=0.75, offline_photo_frac=0.638)
+    assert st["aug_prob"] == pytest.approx((0.65 - 0.638) / 0.362, abs=1e-6)
+    assert st["clean_frac"] == pytest.approx(0.35, abs=1e-6)
+
+    # Low aug_prob=0.10 on clean real_hw_archival respects 0.10 (no 0.60 floor)
+    ds_low = uni_omr.UniFullPageDataset(
+        [(clean_hw, [bek], "real_hw_archival")],
+        fullpage_max_dim=128,
+        augment=True,
+        aug_prob=0.10,
+        real_hw_photo_aug_prob=None,
+    )
+    with mock.patch.object(uni_omr, "apply_real_hw_phone_photo_augment", side_effect=lambda x, **kw: x) as m_hw:
+        random.seed(123)
+        for _ in range(200):
+            _ = ds_low[0]
+        assert m_hw.call_count < 40, f"Expected ~20/200 calls at aug_prob=0.10, got {m_hw.call_count}"

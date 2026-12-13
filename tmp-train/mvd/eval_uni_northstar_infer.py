@@ -28,6 +28,7 @@ if str(_THIS_DIR) not in sys.path:
 
 from PIL import Image
 
+import amp_utils
 import band_tiler
 import bekern_full
 import decode_flags
@@ -64,6 +65,35 @@ def _atomic_write_text(path: Path, text: str) -> None:
     tmp = path.with_suffix(path.suffix + ".tmp")
     tmp.write_text(text, encoding="utf-8")
     os.replace(tmp, path)
+
+
+def shard_pages(
+    pages: Sequence[Any],
+    shard_idx: int = 0,
+    num_shards: int = 1,
+) -> list[Any]:
+    """Deterministically partition ``pages`` across ``num_shards`` interleaved shards.
+
+    Interleaved (strided) partitioning balances domain/complexity mix across shards
+    (e.g. ``2x T4`` on Kaggle) while guaranteeing zero overlap and zero drops:
+    the disjoint union over ``shard_idx in range(num_shards)`` equals ``pages``.
+    """
+    n_shards = int(num_shards)
+    s_idx = int(shard_idx)
+    if n_shards < 1:
+        raise ValueError(f"--num-shards must be >= 1, got {num_shards}")
+    if s_idx < 0 or s_idx >= n_shards:
+        raise ValueError(f"--shard-idx must satisfy 0 <= shard_idx < num_shards ({n_shards}), got {shard_idx}")
+    if n_shards == 1:
+        return list(pages)
+    return [p for idx, p in enumerate(pages) if (idx % n_shards) == s_idx]
+
+
+def flags_json_path(pred_dir: Path, shard_idx: int = 0, num_shards: int = 1) -> Path:
+    """Return the per-run or per-shard ``ns_infer_flags`` JSON path inside ``pred_dir``."""
+    if int(num_shards) <= 1:
+        return pred_dir / "ns_infer_flags.json"
+    return pred_dir / f"ns_infer_flags.shard{int(shard_idx)}_of_{int(num_shards)}.json"
 
 
 def _count_export_tags(
@@ -379,6 +409,18 @@ def build_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     )
     ap.add_argument("--limit-pages", type=int, default=0)
     ap.add_argument(
+        "--shard-idx",
+        type=int,
+        default=0,
+        help="0-based shard index for multi-GPU / multi-worker NorthStar inference (default: 0).",
+    )
+    ap.add_argument(
+        "--num-shards",
+        type=int,
+        default=1,
+        help="Total number of interleaved shards to partition manifest pages across (default: 1 = no sharding).",
+    )
+    ap.add_argument(
         "--suppress-early-eos",
         action=argparse.BooleanOptionalAction,
         default=True,
@@ -588,29 +630,42 @@ def _decode_view_candidate(
     all_rest_gate: bool,
     compute_logprob: bool,
     mem_blank: Optional[Any] = None,
+    amp_dtype: Optional[torch.dtype] = None,
 ) -> Dict[str, Any]:
     """Decode one prepared PIL view and return a structured candidate record."""
     img_t = uni_omr._pil_to_chw_tensor(pil_im).unsqueeze(0).to(device)
     aux_out: Dict[str, Any] = {}
-    seq, mtp_stats, _, mean_lp = E._decode_single_view(
-        model=model,
-        cfg=cfg,
-        img_t=img_t,
-        args=dec_args,
-        device=device,
-        use_bf16=(device.type == "cuda"),
-        beam_size=1,
-        beam_length_penalty=0.6,
-        measure_beam_size=1,
-        measure_beam_cap=4,
-        measure_beam_lp=2.0,
-        measure_beam_max_window=64,
-        compute_logprob=bool(compute_logprob),
-        ilms_alpha=0.0,
-        ilms_conf_thr=0.85,
-        mem_blank=mem_blank,
-        aux_out=aux_out,
+    resolved_amp = (
+        amp_dtype
+        if amp_dtype is not None
+        else (amp_utils.resolve_cuda_amp_dtype(device) if device.type == "cuda" else None)
     )
+    use_bf16 = resolved_amp == torch.bfloat16
+    ext_amp_ctx = (
+        torch.autocast(device_type="cuda", dtype=resolved_amp)
+        if (device.type == "cuda" and resolved_amp is not None and not use_bf16)
+        else contextlib.nullcontext()
+    )
+    with ext_amp_ctx:
+        seq, mtp_stats, _, mean_lp = E._decode_single_view(
+            model=model,
+            cfg=cfg,
+            img_t=img_t,
+            args=dec_args,
+            device=device,
+            use_bf16=use_bf16,
+            beam_size=1,
+            beam_length_penalty=0.6,
+            measure_beam_size=1,
+            measure_beam_cap=4,
+            measure_beam_lp=2.0,
+            measure_beam_max_window=64,
+            compute_logprob=bool(compute_logprob),
+            ilms_alpha=0.0,
+            ilms_conf_thr=0.85,
+            mem_blank=mem_blank,
+            aux_out=aux_out,
+        )
     seq_ids = seq[0].detach().cpu().tolist()
     del img_t, seq
     toks = E.decode_uni_compat(
@@ -666,6 +721,11 @@ def main() -> int:
     if bool(getattr(args, "no_cudnn", sys.platform == "win32")) and not bool(getattr(args, "use_cudnn", False)):
         torch.backends.cudnn.enabled = False
     device = torch.device(args.device)
+    amp_dtype = amp_utils.resolve_cuda_amp_dtype(device)
+    shard_idx = int(getattr(args, "shard_idx", 0))
+    num_shards = int(getattr(args, "num_shards", 1))
+    # Fail fast on invalid shard arguments before loading model weights.
+    shard_pages((), shard_idx, num_shards)
     allow_py_fallback = bool(getattr(args, "allow_py_fallback", False))
     rust_bin = find_assembly_serialize_bin()
     rust_avail = rust_bin is not None and rust_bin.exists()
@@ -717,7 +777,8 @@ def main() -> int:
         f"header_staff_cap_margin={header_staff_cap_margin} "
         f"max_mem_tokens={max_mem_tokens_override if max_mem_tokens_override is not None else getattr(cfg, 'max_mem_tokens', None)} "
         f"mode_gate_thresh={mode_gate_thresh_override if mode_gate_thresh_override is not None else getattr(cfg, 'mode_gate_conf_thresh', None)} "
-        f"router_eval_thr={_active_rthr} raw_decode={bool(getattr(args, 'raw_decode', False))}",
+        f"router_eval_thr={_active_rthr} raw_decode={bool(getattr(args, 'raw_decode', False))} "
+        f"amp_dtype={amp_dtype} shard={shard_idx}/{num_shards}",
         flush=True,
     )
     dec_args = SimpleNamespace(
@@ -755,13 +816,14 @@ def main() -> int:
     pages = manifest["pages"]
     if int(args.limit_pages) > 0:
         pages = pages[: int(args.limit_pages)]
+    pages = shard_pages(pages, shard_idx, num_shards)
     pred_dir = Path(args.pred_dir)
     pred_dir.mkdir(parents=True, exist_ok=True)
     page_ids = [rec["page_id"] for rec in pages]
     page_flags: dict = {}
-    _prev = pred_dir / "ns_infer_flags.json"
-    if _prev.is_file():  # resumed run: keep flags of already-decoded pages
-        page_flags.update(json.loads(_prev.read_text(encoding="utf-8")).get("pages", {}))
+    _flags_path = flags_json_path(pred_dir, shard_idx, num_shards)
+    if _flags_path.is_file():  # resumed run: keep flags of already-decoded pages
+        page_flags.update(json.loads(_flags_path.read_text(encoding="utf-8")).get("pages", {}))
     n_ok_rust, n_ok_empty, n_ok_py, n_fail = _count_export_tags(page_flags, page_ids)
     print(f"[ns-infer] rust bin: {rust_bin if rust_avail else 'absent (python fallback)'}", flush=True)
     use_struct_mbr = bool(args.struct_mbr)
@@ -790,12 +852,7 @@ def main() -> int:
             blank_pil = E.build_canonical_blank_pil(int(args.max_dim))
             blank_t = uni_omr._pil_to_chw_tensor(blank_pil).unsqueeze(0).to(device)
             with torch.no_grad():
-                b_ctx = (
-                    torch.autocast(device_type="cuda", dtype=torch.bfloat16)
-                    if device.type == "cuda"
-                    else contextlib.nullcontext()
-                )
-                with b_ctx:
+                with amp_utils.cuda_autocast(device, amp_dtype):
                     mem_blank_val, _, blank_rinfo = model.encode_image(blank_t, return_aux=False)
                     mem_blank_cached = (mem_blank_val, blank_rinfo.get("coord_feat"))
             del blank_t
@@ -835,17 +892,24 @@ def main() -> int:
                         work_rgb, deskew_min_angle_deg=1.0
                     )
             if bool(getattr(args, "two_gear", False)):
-                tg_res = E.decode_two_gear_page(
-                    work_rgb=work_rgb,
-                    model=model,
-                    cfg=cfg,
-                    args=dec_args,
-                    device=device,
-                    use_bf16=(device.type == "cuda"),
-                    eos_id=eos_id,
-                    compute_logprob=use_struct_mbr,
-                    mem_blank=mem_blank_cached,
+                _tg_use_bf16 = amp_dtype == torch.bfloat16
+                _tg_amp_ctx = (
+                    torch.autocast(device_type="cuda", dtype=amp_dtype)
+                    if (device.type == "cuda" and amp_dtype is not None and not _tg_use_bf16)
+                    else contextlib.nullcontext()
                 )
+                with _tg_amp_ctx:
+                    tg_res = E.decode_two_gear_page(
+                        work_rgb=work_rgb,
+                        model=model,
+                        cfg=cfg,
+                        args=dec_args,
+                        device=device,
+                        use_bf16=_tg_use_bf16,
+                        eos_id=eos_id,
+                        compute_logprob=use_struct_mbr,
+                        mem_blank=mem_blank_cached,
+                    )
                 pre_meta["two_gear"] = tg_res.get("two_gear_meta")
                 tg_toks = list(tg_res["tokens"])
                 if bool(args.all_rest_gate):
@@ -895,6 +959,7 @@ def main() -> int:
                     all_rest_gate=bool(args.all_rest_gate),
                     compute_logprob=use_struct_mbr,
                     mem_blank=mem_blank_cached,
+                    amp_dtype=amp_dtype,
                 )
             selected_cand = pass1_cand
             toks_clean = pass1_cand["toks"]
@@ -923,6 +988,7 @@ def main() -> int:
                         all_rest_gate=bool(args.all_rest_gate),
                         compute_logprob=use_struct_mbr,
                         mem_blank=mem_blank_cached,
+                        amp_dtype=amp_dtype,
                     )
                     _r_sys = int(_retry_cand.get("emitted_sys", _retry_cand["pf"].get("n_sys", 0)) or 0)
                     pre_meta["gated_no_dewarp_retry"] = {
@@ -967,6 +1033,7 @@ def main() -> int:
                                 all_rest_gate=bool(args.all_rest_gate),
                                 compute_logprob=True,
                                 mem_blank=mem_blank_cached,
+                                amp_dtype=amp_dtype,
                             )
                         )
                     winner = struct_mbr.select_best_mbr_candidate(candidates)
@@ -1034,7 +1101,7 @@ def main() -> int:
                 max_mem_tokens=max_mem_tokens_override,
                 mode_gate_thresh=mode_gate_thresh_override,
             )
-            _atomic_write_text(pred_dir / "ns_infer_flags.json", json.dumps(_flush_summ, indent=2))
+            _atomic_write_text(_flags_path, json.dumps(_flush_summ, indent=2))
             if device.type == "cuda" and (use_struct_mbr or newly_decoded % 5 == 0):
                 torch.cuda.empty_cache()
             if i % 20 == 0 or i == len(pages):
@@ -1058,7 +1125,7 @@ def main() -> int:
         max_mem_tokens=max_mem_tokens_override,
         mode_gate_thresh=mode_gate_thresh_override,
     )
-    _atomic_write_text(pred_dir / "ns_infer_flags.json", json.dumps(summ, indent=2))
+    _atomic_write_text(_flags_path, json.dumps(summ, indent=2))
     mbr_msg = (
         f" mbr_triggered={summ['mbr_triggered_count']} mbr_swapped={summ['mbr_swapped_count']}"
         if use_struct_mbr

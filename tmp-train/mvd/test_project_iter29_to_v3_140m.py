@@ -193,3 +193,125 @@ def test_pretrain_ijepa_v2_supports_140m_vocab_and_p2_subpatch(tmp_path: Path) -
     assert args.disable_random_gram is True
     assert args.vicreg_var_weight == pytest.approx(1.0)
     assert args.vicreg_cov_weight == pytest.approx(0.04)
+
+
+def test_widened_backbone_channels_escape_zero_grad_saddle_point() -> None:
+    """Widened Stage-2/3/4 backbone channels must preserve Step-0 forward parity
+    while receiving non-zero Step-1 gradients (and activating all outgoing/DW slices
+    on Step 2 under AdamW) rather than sitting at a 0.0 zero-gradient saddle point.
+    """
+    from project_iter29_to_v3_140m import (
+        _complement_indices,
+        _group_indices,
+        _pixel_unshuffle_indices,
+        _project_backbone,
+    )
+
+    torch.manual_seed(77)
+    src_cfg = UniOMRv2Config.iter16_pro200m(
+        vocab_size=747,
+        n_register_tokens=4,
+        aniso_patch_merger=True,
+        p2_subpatch_pack=False,
+        use_staff_seg_aux=False,
+        use_stroke_hog_head=False,
+        use_prose_layout_head=False,
+        use_scale_id_emb=False,
+    )
+    src_model = UniOMRv2Net(src_cfg)
+    src_sd = src_model.state_dict()
+
+    dst_cfg = UniOMRv2Config.v3_rebalanced_140m()
+    dst_model = UniOMRv2Net(dst_cfg)
+    dst_sd = {k: v.clone() for k, v in dst_model.state_dict().items()}
+    _project_backbone(src_sd, dst_sd, dst_cfg)
+    dst_model.load_state_dict(dst_sd, strict=True)
+
+    c_old = [64, 128, 240, 448]
+    c_new = [int(c) for c in dst_cfg.backbone_channels]
+    old_idx = [_group_indices(co, cn, groups=16) for co, cn in zip(c_old, c_new)]
+    new_idx = [_complement_indices(cn, oi) for cn, oi in zip(c_new, old_idx)]
+    p2u_old = _pixel_unshuffle_indices(old_idx[1], r=2)
+    p2u_new = _complement_indices(c_new[1] * 4, p2u_old)
+
+    # 1. Step-0 forward parity vs pure-zero widened outgoing weights (must be bit-exact)
+    zero_sd = {k: v.clone() for k, v in dst_sd.items()}
+    zero_sd["backbone.stage3.down.0.weight"][:, new_idx[1]] = 0.0
+    zero_sd["backbone.stage4.down.0.weight"][:, new_idx[2]] = 0.0
+    for s_i, sname in ((1, "stage2"), (2, "stage3"), (3, "stage4")):
+        for b in range(int(dst_cfg.backbone_blocks[s_i])):
+            zero_sd[f"backbone.{sname}.blocks.{b}.pw1.weight"][:, new_idx[s_i]] = 0.0
+            h_old = int(src_sd[f"backbone.{sname}.blocks.{b}.pw1.weight"].shape[0])
+            if zero_sd[f"backbone.{sname}.blocks.{b}.pw2.weight"].shape[1] > h_old:
+                zero_sd[f"backbone.{sname}.blocks.{b}.pw2.weight"][:, h_old:] = 0.0
+    zero_sd["backbone.p2_to_p3.proj.weight"][:, p2u_new] = 0.0
+    zero_sd["backbone.p2_to_p4.proj.weight"][:, p2u_new] = 0.0
+    zero_sd["backbone.proj.weight"][:, new_idx[3]] = 0.0
+
+    zero_model = UniOMRv2Net(dst_cfg)
+    zero_model.load_state_dict(zero_sd, strict=True)
+    dst_model.eval()
+    zero_model.eval()
+    x = torch.randn(1, 3, 64, 64)
+    with torch.no_grad():
+        out_new, p2_new, p3_new = dst_model.backbone(x, return_pyramid=True)
+        out_zero, p2_zero, p3_zero = zero_model.backbone(x, return_pyramid=True)
+    assert torch.equal(out_new, out_zero)
+    assert torch.equal(p2_new, p2_zero)
+    assert torch.equal(p3_new, p3_zero)
+
+    # 2. Step-1 backward: every widened channel in Stage 2/3/4 gets non-zero incoming gradients
+    dst_model.train()
+    opt = torch.optim.AdamW(dst_model.backbone.parameters(), lr=1e-3, weight_decay=0.0)
+    opt.zero_grad()
+    out, _, _ = dst_model.backbone(x, return_pyramid=True)
+    out.pow(2).mean().backward()
+
+    for s_i, sname in ((1, "stage2"), (2, "stage3"), (3, "stage4")):
+        stage = getattr(dst_model.backbone, sname)
+        ni = new_idx[s_i]
+        assert stage.down[0].weight.grad[ni].abs().max().item() > 0.0
+        assert stage.down[1].weight.grad[ni].abs().max().item() > 0.0
+        assert stage.down[1].bias.grad[ni].abs().max().item() > 0.0
+        h_old = int(src_sd[f"backbone.{sname}.blocks.0.pw1.weight"].shape[0])
+        for b, blk in enumerate(stage.blocks):
+            assert blk.gn1.weight.grad[ni].abs().max().item() > 0.0, f"{sname}.blocks.{b}.gn1.weight"
+            assert blk.gn1.bias.grad[ni].abs().max().item() > 0.0, f"{sname}.blocks.{b}.gn1.bias"
+            assert blk.gn2.weight.grad[ni].abs().max().item() > 0.0, f"{sname}.blocks.{b}.gn2.weight"
+            assert blk.gn2.bias.grad[ni].abs().max().item() > 0.0, f"{sname}.blocks.{b}.gn2.bias"
+            assert blk.pw2.weight.grad[ni, :].abs().max().item() > 0.0, f"{sname}.blocks.{b}.pw2[new]"
+            if blk.pw1.weight.shape[0] > h_old:
+                assert blk.pw1.weight.grad[h_old:, :].abs().max().item() > 0.0, f"{sname}.blocks.{b}.pw1[new_h]"
+
+    for lat_name, s_i in (("p2_to_p3", 2), ("p2_to_p4", 3)):
+        lat = getattr(dst_model.backbone, lat_name)
+        ni = new_idx[s_i]
+        assert lat.proj.weight.grad[ni, :].abs().max().item() > 0.0
+        assert lat.norm.weight.grad[ni].abs().max().item() > 0.0
+        assert lat.norm.bias.grad[ni].abs().max().item() > 0.0
+
+    # 3. Step-2 backward (after 1 AdamW step): ALL widened outgoing & DW slices also have > 0 grad
+    opt.step()
+    opt.zero_grad()
+    out2, _, _ = dst_model.backbone(x, return_pyramid=True)
+    out2.pow(2).mean().backward()
+
+    for s_i, sname in ((1, "stage2"), (2, "stage3"), (3, "stage4")):
+        stage = getattr(dst_model.backbone, sname)
+        ni = new_idx[s_i]
+        if s_i >= 2:
+            assert stage.down[0].weight.grad[:, new_idx[s_i - 1]].abs().max().item() > 0.0
+        b_old = _group_indices(c_old[s_i] // 4, c_new[s_i] // 4, groups=4)
+        b_new = _complement_indices(c_new[s_i] // 4, b_old)
+        h_old = int(src_sd[f"backbone.{sname}.blocks.0.pw1.weight"].shape[0])
+        for b, blk in enumerate(stage.blocks):
+            assert blk.dw_horiz.weight.grad[b_new].abs().max().item() > 0.0
+            assert blk.dw_vert.weight.grad[b_new].abs().max().item() > 0.0
+            assert blk.dw_local.weight.grad[b_new].abs().max().item() > 0.0
+            assert blk.pw1.weight.grad[:, ni].abs().max().item() > 0.0
+            if blk.pw2.weight.shape[1] > h_old:
+                assert blk.pw2.weight.grad[:, h_old:].abs().max().item() > 0.0
+
+    assert dst_model.backbone.p2_to_p3.proj.weight.grad[:, p2u_new].abs().max().item() > 0.0
+    assert dst_model.backbone.p2_to_p4.proj.weight.grad[:, p2u_new].abs().max().item() > 0.0
+    assert dst_model.backbone.proj.weight.grad[:, new_idx[3]].abs().max().item() > 0.0

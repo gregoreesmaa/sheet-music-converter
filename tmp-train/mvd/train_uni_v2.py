@@ -29,13 +29,13 @@ DeepStack GQA MTP-4 Decoder) with:
      - ``--lr-schedule wsd|cosine`` (``--warmup-steps``, ``--wsd-decay-frac``,
        ``--min-lr-ratio``).
 
-  4. Full Loss Suite + QAT + EMA + 5-Min Atomic Autosave:
+  4. Full Loss Suite + QAT + EMA + Atomic Autosave:
      - Supervised CE + MTP-4 + Router saliency BCE + Layout Aux (``SysY``,
        ``SysCount``, ``StaffSeg``) + Sobel-HOG (``--stroke-hog-weight 0.15``) +
        optional KD JSD + CASS (``--cass-prob``).
      - ``QATInt4ControllerV2`` (``--qat-int4``, ``--qat-int4-last-frac 0.15``,
        ``--qat-int4-block-size 32``).
-     - ``GPUEmaShadow`` (``--gpu-ema-decay 0.997``) + ``--save-every-minutes 5.0``
+     - ``GPUEmaShadow`` (``--gpu-ema-decay 0.997``) + ``--save-every-minutes 20.0``
        atomic ``.tmp -> os.replace`` saving BOTH ``uni_omr_v2_latest.pt`` and
        ``uni_omr_v2_ema_latest.pt``.
 """
@@ -100,10 +100,13 @@ from uni_omr import (  # noqa: E402
     _infinite_loader,
     _lr_for_step,
     _make_synthetic_batch,
+    _sample_weighted_fullpage_dim,
     _strip_group_key,
     _bekern_entry_starts_with_schema_full,
+    build_aspect_len_buckets,
     classify_fullpage_bucket,
     collate_uni_batch,
+    wsd_decay_bounds,
     compute_aug_curriculum_state,
     compute_epoch_repeat_stats,
     compute_token_f1,
@@ -244,6 +247,16 @@ def _build_cfg_from_args(
     ``--aniso-patch-merger`` (``PatchMerger1x2``) is enabled and ``--max-mem-tokens``
     was not explicitly overridden by the user.
     """
+    _resume_has_bd3 = False
+    if isinstance(resume_ckpt, Mapping):
+        _rcfg_bd3 = resume_ckpt.get("cfg") or resume_ckpt.get("config")
+        if isinstance(_rcfg_bd3, Mapping) and bool(_rcfg_bd3.get("use_bd3_repair_head", False)):
+            _resume_has_bd3 = True
+        else:
+            _rsd_bd3 = resume_ckpt.get("model") or resume_ckpt.get("state_dict") or resume_ckpt
+            if isinstance(_rsd_bd3, Mapping) and any(str(k).startswith("bd3_repair_head.") for k in _rsd_bd3):
+                _resume_has_bd3 = True
+
     cfg_overrides: Dict[str, Any] = dict(
         grad_checkpoint=bool(args.grad_checkpoint),
         dropout=float(args.dropout),
@@ -257,6 +270,7 @@ def _build_cfg_from_args(
         use_sys_count_aux=bool(args.use_sys_count_aux and float(args.sys_count_loss_weight) > 0.0),
         use_staff_seg_aux=bool(args.use_staff_seg_aux and float(args.staff_seg_loss_weight) > 0.0),
         use_stroke_hog_head=bool(args.stroke_hog_weight > 0.0),
+        use_bd3_repair_head=bool(float(getattr(args, "bd3_repair_weight", 0.0)) > 0.0 or _resume_has_bd3),
     )
     if args.max_mem_tokens is not None:
         cfg_overrides["max_mem_tokens"] = int(args.max_mem_tokens)
@@ -275,9 +289,14 @@ def _build_cfg_from_args(
         cfg_overrides["aniso_patch_merger"] = True
         if args.max_mem_tokens is None:
             cfg_overrides["max_mem_tokens"] = 4096 if preset_norm == "v3_rebalanced_140m" else 6144
-    if preset_norm == "v3_rebalanced_140m":
-        if args.max_mem_tokens is None or int(args.max_mem_tokens) > 4096:
-            cfg_overrides["max_mem_tokens"] = 4096
+    if preset_norm == "v3_rebalanced_140m" and args.max_mem_tokens is None:
+        cfg_overrides["max_mem_tokens"] = 4096
+    if getattr(args, "adaptive_k_train", None) is not None:
+        cfg_overrides["adaptive_k_train"] = bool(args.adaptive_k_train)
+    if getattr(args, "router_ink_max_weight", None) is not None:
+        cfg_overrides["router_ink_max_weight"] = float(args.router_ink_max_weight)
+    if getattr(args, "router_bg_percentile", None) is not None:
+        cfg_overrides["router_bg_percentile"] = float(args.router_bg_percentile)
     if bool(getattr(args, "train_prose_head_only", False)):
         cfg_overrides["use_prose_layout_head"] = True
     if bool(getattr(args, "enable_staff_rectifier", False)):
@@ -817,16 +836,23 @@ def kd_alpha_for_step(
     total_steps: int,
     base_alpha: float,
     anneal_last_frac: float = 0.25,
+    teacher_drop_step: int = 0,
 ) -> float:
-    """Cosine-anneal ``kd_alpha`` from ``base_alpha`` to ``0.0`` over the last ``anneal_last_frac``."""
+    """Cosine-anneal ``kd_alpha`` from ``base_alpha`` to ``0.0`` over the last ``anneal_last_frac``
+    of the active KD horizon ``min(total_steps, teacher_drop_step)`` (when ``teacher_drop_step > 0``).
+    """
     alpha = float(max(0.0, base_alpha))
     if alpha <= 0.0:
         return 0.0
+    drop_step = int(teacher_drop_step)
+    if drop_step > 0 and step >= drop_step:
+        return 0.0
+    horizon = min(int(total_steps), drop_step) if drop_step > 0 else int(total_steps)
     frac = float(max(0.0, min(1.0, anneal_last_frac)))
-    if frac <= 0.0 or total_steps <= 1:
+    if frac <= 0.0 or horizon <= 1:
         return alpha
-    anneal_steps = max(1, int(round(total_steps * frac)))
-    anneal_start = max(1, total_steps - anneal_steps)
+    anneal_steps = max(1, int(round(horizon * frac)))
+    anneal_start = max(1, horizon - anneal_steps)
     if step <= anneal_start:
         return alpha
     prog = float(step - anneal_start) / float(max(1, anneal_steps))
@@ -855,27 +881,50 @@ class _GeneralizedJSDAutograd(torch.autograd.Function):
         ignore_index: int,
         teacher_ce_cap: float = 0.0,
         sample_weights: Optional[torch.Tensor] = None,
+        rel_adv_margin: Optional[float] = None,
     ) -> Tuple[torch.Tensor, torch.Tensor]:
         tau = float(max(1e-4, temp))
         inv_tau = 1.0 / tau
         b = float(max(0.0, min(1.0, beta)))
         ce_cap = float(max(0.0, teacher_ce_cap))
+        use_rel_adv = rel_adv_margin is not None
+        rel_margin = float(rel_adv_margin) if use_rel_adv else 0.0
         need_grad = bool(ctx.needs_input_grad[0])
 
         with torch.no_grad():
             t_buf = teacher_logits.detach().to(torch.float32, copy=True)
 
             base_valid = targets != ignore_index
-            if ce_cap > 0.0:
+            safe_tgt: Optional[torch.Tensor] = None
+            teacher_ce: Optional[torch.Tensor] = None
+            if ce_cap > 0.0 or use_rel_adv:
                 safe_tgt = torch.where(base_valid, targets, torch.zeros_like(targets))
                 t_lse = torch.logsumexp(t_buf, dim=-1)
                 t_tgt = t_buf.gather(dim=-1, index=safe_tgt.unsqueeze(-1)).squeeze(-1)
                 teacher_ce = t_lse - t_tgt
-                gate_mask = base_valid & (teacher_ce <= ce_cap)
+                del t_lse, t_tgt
+
+            if tau != 1.0:
+                t_buf.mul_(inv_tau)
+            log_p_t = F.log_softmax(t_buf, dim=-1)
+            del t_buf
+
+            s_buf = student_logits.detach().to(torch.float32, copy=True)
+            if ce_cap > 0.0 or use_rel_adv:
+                assert safe_tgt is not None and teacher_ce is not None
+                gate_mask = base_valid
+                if ce_cap > 0.0:
+                    gate_mask = gate_mask & (teacher_ce <= ce_cap)
+                if use_rel_adv:
+                    s_lse = torch.logsumexp(s_buf, dim=-1)
+                    s_tgt = s_buf.gather(dim=-1, index=safe_tgt.unsqueeze(-1)).squeeze(-1)
+                    student_ce = s_lse - s_tgt
+                    gate_mask = gate_mask & (teacher_ce <= (student_ce - rel_margin))
+                    del s_lse, s_tgt, student_ce
                 base_count = base_valid.to(torch.float32).sum().clamp(min=1.0)
                 gate_frac = gate_mask.to(torch.float32).sum() / base_count
                 valid = gate_mask.to(torch.float32)
-                del safe_tgt, t_lse, t_tgt, teacher_ce, gate_mask
+                del safe_tgt, teacher_ce, gate_mask
             else:
                 gate_frac = student_logits.new_ones((), dtype=torch.float32)
                 valid = base_valid.to(torch.float32)
@@ -886,12 +935,6 @@ class _GeneralizedJSDAutograd(torch.autograd.Function):
             else:
                 eff_valid = valid
 
-            if tau != 1.0:
-                t_buf.mul_(inv_tau)
-            log_p_t = F.log_softmax(t_buf, dim=-1)
-            del t_buf
-
-            s_buf = student_logits.detach().to(torch.float32, copy=True)
             if tau != 1.0:
                 s_buf.mul_(inv_tau)
             log_p_s = F.log_softmax(s_buf, dim=-1)
@@ -957,9 +1000,9 @@ class _GeneralizedJSDAutograd(torch.autograd.Function):
     @staticmethod
     def backward(
         ctx: Any, grad_output: torch.Tensor, _grad_gate: Optional[torch.Tensor]
-    ) -> Tuple[Optional[torch.Tensor], None, None, None, None, None, None, None]:
+    ) -> Tuple[Optional[torch.Tensor], None, None, None, None, None, None, None, None]:
         (grad_s,) = ctx.saved_tensors
-        return grad_s * grad_output.to(grad_s.dtype), None, None, None, None, None, None, None
+        return grad_s * grad_output.to(grad_s.dtype), None, None, None, None, None, None, None, None
 
 
 def compute_generalized_jsd_loss(
@@ -972,12 +1015,14 @@ def compute_generalized_jsd_loss(
     teacher_ce_cap: float = 0.0,
     return_gate_frac: bool = False,
     sample_weights: Optional[torch.Tensor] = None,
+    rel_adv_margin: Optional[float] = None,
 ) -> Any:
     """Generalized Jensen-Shannon Divergence ``G-JSD_beta(P_T || P_S) * temp^2``.
 
     Numerically stable in float32 using ``log_softmax`` + ``logaddexp`` with analytic
     backward (eliminates intermediate ``(B, T, V)`` autograd tensors).
-    Masked over ``targets != ignore_index`` (and optionally ``teacher_ce <= teacher_ce_cap``)
+    Masked over ``targets != ignore_index`` (and optionally ``teacher_ce <= teacher_ce_cap``
+    and/or relative advantage ``teacher_ce <= student_ce - rel_adv_margin``)
     with optional per-sample ``sample_weights`` ``(B,)`` and zero CUDA-CPU syncs.
     """
     loss, gate_frac = _GeneralizedJSDAutograd.apply(
@@ -989,6 +1034,7 @@ def compute_generalized_jsd_loss(
         int(ignore_index),
         float(teacher_ce_cap),
         sample_weights,
+        None if rel_adv_margin is None else float(rel_adv_margin),
     )
     if return_gate_frac:
         return loss, gate_frac
@@ -1007,6 +1053,7 @@ def compute_sparse_topk_jsd_loss(
     teacher_ce_cap: float = 0.0,
     return_gate_frac: bool = False,
     sample_weights: Optional[torch.Tensor] = None,
+    rel_adv_margin: Optional[float] = None,
 ) -> Any:
     """Sparse Top-K Generalized JSD over cached ``(B, T, K)`` teacher logits & indices.
 
@@ -1043,7 +1090,8 @@ def compute_sparse_topk_jsd_loss(
     if valid_mask is not None:
         mask = mask & valid_mask.to(device=student_logits.device, dtype=torch.bool, non_blocking=nb)
     ce_cap = float(max(0.0, teacher_ce_cap))
-    if ce_cap > 0.0:
+    use_rel_adv = rel_adv_margin is not None
+    if ce_cap > 0.0 or use_rel_adv:
         with torch.no_grad():
             tgt_match = idx_long == targets.unsqueeze(-1)
             in_topk = tgt_match.any(dim=-1)
@@ -1051,7 +1099,16 @@ def compute_sparse_topk_jsd_loss(
             t_tgt_k = (t_topk * tgt_match.to(torch.float32)).sum(dim=-1)
             t_ce_k = t_lse_k - t_tgt_k
             base_mask = mask
-            mask = base_mask & in_topk & (t_ce_k <= ce_cap)
+            gate_mask = base_mask & in_topk
+            if ce_cap > 0.0:
+                gate_mask = gate_mask & (t_ce_k <= ce_cap)
+            if use_rel_adv:
+                s_topk_d = s_topk.detach()
+                s_lse_k = torch.logsumexp(s_topk_d, dim=-1)
+                s_tgt_k = (s_topk_d * tgt_match.to(torch.float32)).sum(dim=-1)
+                s_ce_k = s_lse_k - s_tgt_k
+                gate_mask = gate_mask & (t_ce_k <= (s_ce_k - float(rel_adv_margin)))
+            mask = gate_mask
             gate_frac = mask.to(torch.float32).sum() / base_mask.to(torch.float32).sum().clamp(min=1.0)
     else:
         gate_frac = student_logits.new_ones((), dtype=torch.float32)
@@ -1923,20 +1980,24 @@ def build_optimizer_v2(
     lr: float = 3e-4,
     muon_lr: Optional[float] = None,
     weight_decay: float = 0.01,
+    muon_weight_decay: Optional[float] = 0.03,
+    adamw_beta2: float = 0.98,
     device_type: str = "cpu",
     allow_cpu_muon: bool = False,
-    no_decay_1d: bool = False,
+    no_decay_1d: bool = True,
     compile_muon_ns: bool = False,
     pos2d_lr_scale: float = 1.0,
 ) -> HybridOptimizerV2:
-    """Build native ``torch.optim.Muon`` (2D Transformer matrices) + ``AdamW`` (rest).
+    """Build ``BatchedMuon`` (2D Transformer matrices) + ``AdamW`` (rest).
 
-    On CUDA with ``optimizer_name="muon"``, uses ``torch.optim.Muon(
-    adjust_lr_fn="match_rms_adamw", momentum=0.95, nesterov=True, ns_steps=5)``
-    plus ``AdamW(fused=True)``. Cleanly falls back to ``AdamW`` on CPU (unless
+    On CUDA with ``optimizer_name="muon"``, uses ``BatchedMuon(
+    adjust_lr_fn="match_rms_adamw", momentum=0.95, nesterov=True, ns_steps=5,
+    weight_decay=muon_weight_decay)`` plus ``AdamW(betas=(0.9, adamw_beta2),
+    fused=True)``. Cleanly falls back to ``AdamW`` on CPU (unless
     ``allow_cpu_muon=True``) or when ``optimizer_name="adamw"``.
-    When ``no_decay_1d=True``, routes all ``ndim < 2`` params (norms, biases, scalar
-    gates) and embedding params into a ``weight_decay=0.0`` AdamW param group.
+    When ``no_decay_1d=True`` (default), routes all ``ndim < 2`` params (norms,
+    biases, scalar gates) and embedding params into a ``weight_decay=0.0`` AdamW
+    param group.
     When ``pos2d_lr_scale != 1.0``, routes ``encoder.pos2d_proj.*`` parameters into
     dedicated AdamW param group(s) with ``lr = lr * pos2d_lr_scale`` (preserved across
     all ``HybridOptimizerV2.set_lr`` schedule steps).
@@ -1944,6 +2005,12 @@ def build_optimizer_v2(
     pos2d_scale = float(pos2d_lr_scale)
     if pos2d_scale < 0.0:
         raise ValueError(f"pos2d_lr_scale must be >= 0.0, got {pos2d_scale}")
+    eff_adamw_beta2 = float(adamw_beta2)
+    if not (0.0 <= eff_adamw_beta2 < 1.0):
+        raise ValueError(f"adamw_beta2 must be in [0.0, 1.0), got {eff_adamw_beta2}")
+    eff_muon_wd = float(weight_decay) if muon_weight_decay is None else float(muon_weight_decay)
+    if eff_muon_wd < 0.0:
+        raise ValueError(f"muon_weight_decay must be >= 0.0, got {eff_muon_wd}")
     scale_pos2d = pos2d_scale != 1.0
 
     muon_named, adamw_named = partition_muon_adamw_params(model)
@@ -2015,12 +2082,24 @@ def build_optimizer_v2(
         return groups, nodecay_names
 
     def _make_adamw(param_or_groups: Any, cur_lr: float) -> torch.optim.Optimizer:
+        adamw_betas = (0.9, eff_adamw_beta2)
         if device_type == "cuda":
             try:
-                return torch.optim.AdamW(param_or_groups, lr=cur_lr, weight_decay=weight_decay, fused=True)
+                return torch.optim.AdamW(
+                    param_or_groups,
+                    lr=cur_lr,
+                    betas=adamw_betas,
+                    weight_decay=weight_decay,
+                    fused=True,
+                )
             except (RuntimeError, TypeError):
                 pass
-        return torch.optim.AdamW(param_or_groups, lr=cur_lr, weight_decay=weight_decay)
+        return torch.optim.AdamW(
+            param_or_groups,
+            lr=cur_lr,
+            betas=adamw_betas,
+            weight_decay=weight_decay,
+        )
 
     want_muon = (
         str(optimizer_name).strip().lower() == "muon"
@@ -2033,7 +2112,7 @@ def build_optimizer_v2(
             opt_muon = BatchedMuon(
                 muon_params,
                 lr=eff_muon_lr,
-                weight_decay=weight_decay,
+                weight_decay=eff_muon_wd,
                 momentum=0.95,
                 nesterov=True,
                 ns_steps=5,
@@ -2170,6 +2249,48 @@ def _atomic_write_json(path: Path, payload: Any) -> None:
     tmp_path = path.with_name(path.name + ".tmp")
     tmp_path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
     os.replace(tmp_path, path)
+
+
+def _append_jsonl_rows(path: Path, rows: Sequence[Dict[str, Any]]) -> None:
+    """Append compact JSONL rows (O(delta), avoids O(N^2) full-log rewrites during training)."""
+    if not rows:
+        return
+    path.parent.mkdir(parents=True, exist_ok=True)
+    buf = "".join(json.dumps(r, separators=(",", ":")) + "\n" for r in rows)
+    with path.open("a", encoding="utf-8") as fh:
+        fh.write(buf)
+
+
+def _load_train_log_history(out_dir: Path, max_step: int) -> List[Dict[str, Any]]:
+    """Load training history up to ``max_step`` from ``train_log.jsonl`` (preferred) or legacy ``train_log.json``."""
+    jsonl_path = out_dir / "train_log.jsonl"
+    if jsonl_path.is_file():
+        rows: List[Dict[str, Any]] = []
+        try:
+            with jsonl_path.open("r", encoding="utf-8") as fh:
+                for line in fh:
+                    s = line.strip()
+                    if not s:
+                        continue
+                    try:
+                        obj = json.loads(s)
+                    except json.JSONDecodeError:
+                        # Tolerate a partially-written trailing line after an abrupt crash.
+                        continue
+                    if isinstance(obj, dict) and int(obj.get("step", 0)) <= max_step:
+                        rows.append(obj)
+            return rows
+        except Exception:
+            pass
+    json_path = out_dir / "train_log.json"
+    if json_path.is_file():
+        try:
+            loaded_hist = json.loads(json_path.read_text(encoding="utf-8"))
+            if isinstance(loaded_hist, list):
+                return [r for r in loaded_hist if isinstance(r, dict) and int(r.get("step", 0)) <= max_step]
+        except Exception:
+            pass
+    return []
 
 
 def _capture_rng_state() -> Dict[str, Any]:
@@ -2396,6 +2517,97 @@ def atomic_save_v2_latest(
         preset=preset,
     )
     return _write_v2_latest_payloads(latest_path, latest_payload, ema_path, ema_payload)
+
+
+def compute_ema_decay_for_step(
+    step: int,
+    total_steps: int,
+    warmup_steps: int,
+    base_decay: float,
+    cooldown_decay: float = 0.990,
+    schedule: str = "wsd",
+    wsd_decay_frac: float = 0.25,
+) -> float:
+    """Return EMA decay at ``step``, linearly annealing ``base_decay -> cooldown_decay`` during WSD cooldown."""
+    base_d = float(max(0.0, min(0.99999, base_decay)))
+    cd_d = float(cooldown_decay)
+    if str(schedule).lower() != "wsd" or cd_d <= 0.0 or cd_d >= base_d:
+        return base_d
+    decay_start, decay_steps = wsd_decay_bounds(total_steps, warmup_steps, wsd_decay_frac)
+    if decay_steps <= 0 or step <= decay_start:
+        return base_d
+    d_prog = min(1.0, max(0.0, float(step - decay_start) / float(max(1, decay_steps))))
+    return base_d + d_prog * (cd_d - base_d)
+
+
+def prepare_v2_pre_cooldown_payload(
+    out_dir: Path,
+    model: UniOMRv2Net,
+    cfg: UniOMRv2Config,
+    step: int,
+    best_val_ser: float = float("inf"),
+    gpu_ema: Optional[GPUEmaShadow] = None,
+    best_ema_ser: float = float("inf"),
+    opt: Optional[HybridOptimizerV2] = None,
+    include_rng_state: bool = True,
+    copy_cpu_tensors: bool = False,
+    preset: str = "",
+) -> Tuple[Path, Dict[str, Any]]:
+    """Build a single self-contained full-state ``pre_cooldown_step{N}.pt`` snapshot.
+
+    Embeds student weights, optimizer states, RNG state, and ``ema_model`` (if ``gpu_ema`` is active)
+    so ``--resume .../pre_cooldown_step{N}.pt`` restores the exact plateau state even after
+    ``uni_omr_v2_ema_latest.pt`` advances into cooldown.
+    """
+    _, payload, _, ema_payload = prepare_v2_latest_payloads(
+        out_dir=out_dir,
+        model=model,
+        cfg=cfg,
+        step=step,
+        best_val_ser=best_val_ser,
+        gpu_ema=gpu_ema,
+        best_ema_ser=best_ema_ser,
+        opt=opt,
+        include_rng_state=include_rng_state,
+        copy_cpu_tensors=copy_cpu_tensors,
+        preset=preset,
+    )
+    if ema_payload is not None:
+        payload["ema_model"] = ema_payload["model"]
+        payload["ema_decay"] = float(ema_payload["ema_decay"])
+    payload["pre_cooldown_snapshot"] = True
+    snap_path = out_dir / f"pre_cooldown_step{int(step)}.pt"
+    return snap_path, payload
+
+
+def atomic_save_v2_pre_cooldown(
+    out_dir: Path,
+    model: UniOMRv2Net,
+    cfg: UniOMRv2Config,
+    step: int,
+    best_val_ser: float = float("inf"),
+    gpu_ema: Optional[GPUEmaShadow] = None,
+    best_ema_ser: float = float("inf"),
+    opt: Optional[HybridOptimizerV2] = None,
+    include_rng_state: bool = True,
+    preset: str = "",
+) -> Path:
+    """Atomically write ``pre_cooldown_step{N}.pt`` full-state snapshot."""
+    snap_path, payload = prepare_v2_pre_cooldown_payload(
+        out_dir=out_dir,
+        model=model,
+        cfg=cfg,
+        step=step,
+        best_val_ser=best_val_ser,
+        gpu_ema=gpu_ema,
+        best_ema_ser=best_ema_ser,
+        opt=opt,
+        include_rng_state=include_rng_state,
+        copy_cpu_tensors=False,
+        preset=preset,
+    )
+    atomic_save_checkpoint(snap_path, payload)
+    return snap_path
 
 
 def prepare_v2_ema_milestone_payload(
@@ -3263,6 +3475,7 @@ def forward_and_loss_v2(
     kd_beta: float = 0.5,
     kd_temp: float = 2.0,
     kd_teacher_ce_cap: float = 0.0,
+    kd_rel_adv_margin: Optional[float] = None,
     kd_hw_scale: float = 1.0,
     kd_prob: float = 1.0,
     teacher_max_dim: int = 0,
@@ -3321,8 +3534,11 @@ def forward_and_loss_v2(
         chw_cand = l3_packed.get("content_hw_px")
         if isinstance(chw_cand, torch.Tensor):
             eff_content_hw_px = chw_cand
-    if eff_content_hw_px is not None:
-        eff_content_hw_px = eff_content_hw_px.to(device=dev)
+    # Keep eff_content_hw_px on CPU (zero GPU->CPU syncs in _estimate_visual_sys_y_centroids,
+    # DynamicTokenRouter, _compute_ink_and_paper_gate, and build_centernet_targets; consumers
+    # that need a device tensor transfer the tiny (B, 2) tensor on demand).
+    if eff_content_hw_px is not None and eff_content_hw_px.device.type != "cpu":
+        eff_content_hw_px = eff_content_hw_px.detach().cpu()
 
     # Detached ProseLayoutHead-only training fast-path (--train-prose-head-only):
     # Backbone runs under torch.no_grad(), optimizing ONLY model.encoder.prose_layout_head.
@@ -3345,7 +3561,6 @@ def forward_and_loss_v2(
             if eff_content_hw_px is None:
                 eff_content_hw_px = torch.tensor(
                     [[float(images.shape[-2]), float(images.shape[-1])]],
-                    device=dev,
                     dtype=torch.float32,
                 ).expand(bsz_pl, 2)
             prose_out = prose_head(p3.detach(), content_hw_px=eff_content_hw_px)
@@ -3853,15 +4068,27 @@ def forward_and_loss_v2(
         if eff_mask_expr is not None:
             extra_loss_kwargs["mask_expressive_ce"] = eff_mask_expr
 
+        # When soft M-PLM weights (sw_out) are active, detach logits and omit MTP logits from
+        # model.compute_loss so CE/MTP are NOT computed twice in the autograd graph (prevents
+        # 2x CE/MTP backward VRAM and +old/-old cancellation noise), while keeping all aux losses
+        # (saliency, sys_y, sys_count, staff_seg, stroke_hog, text_aux, text_gate, BD3) intact.
+        if sw_out is not None:
+            out_for_compute_loss: Dict[str, Any] = dict(out)
+            out_for_compute_loss["logits"] = out["logits"].detach()
+            out_for_compute_loss["mtp_logits"] = []
+            out_for_compute_loss.pop("mtp_logits_stacked", None)
+        else:
+            out_for_compute_loss = out
+
         losses = model.compute_loss(
-            out,
+            out_for_compute_loss,
             tgt_out_for_loss,
             sys_y_target=sys_y_target,
             sys_y_mask=sys_y_mask,
             sys_count_target=sys_count_target,
             staff_seg_target=staff_seg_target,
             images=images,
-            mtp_loss_weight=mtp_loss_weight,
+            mtp_loss_weight=(0.0 if sw_out is not None else mtp_loss_weight),
             saliency_loss_weight=saliency_loss_weight,
             sys_y_loss_weight=sys_y_loss_weight,
             sys_count_loss_weight=sys_count_loss_weight,
@@ -3874,7 +4101,11 @@ def forward_and_loss_v2(
             bd3_n_views=bd3_n_views,
             **extra_loss_kwargs,
         )
+        if sw_out is not None:
+            out.pop("music_past_kvs", None)
+
         # Sub-Shift 3C: continuous [0, 1] soft M-PLM post-denominator unweighted-N_valid CE & MTP-4.
+        # Computed ONCE here with zero duplicate CE/MTP autograd nodes.
         if sw_out is not None and "ce_loss" in losses:
             from soft_mplm_weights import (  # type: ignore
                 active_class_soft_weighted_ce,
@@ -3886,6 +4117,7 @@ def forward_and_loss_v2(
             v_sw = int(out["logits"].shape[-1])
             ls_sw = float(max(0.0, min(0.5, label_smoothing)))
             sw_tgt = tgt_out_for_loss.to(dtype=torch.long)
+            safe_t_sw = sw_tgt.clamp(min=0, max=max(0, v_sw - 1))
             sw_suppress_btv: Optional[torch.Tensor] = None
             if eff_layer_masks is not None:
                 sw_valid_bt, sw_l_sup = bekern_full.build_layer_ce_masks(
@@ -3908,7 +4140,6 @@ def forward_and_loss_v2(
                     else torch.as_tensor(eff_mask_expr, device=out["logits"].device, dtype=torch.bool)
                 ).view(-1)
                 expr_col_sw = _get_expr_ce_mask_col(v_sw, out["logits"].device)
-                safe_t_sw = sw_tgt.clamp(min=0, max=max(0, v_sw - 1))
                 sw_valid_bt = sw_valid_bt & ~(m_expr_sw.unsqueeze(1) & expr_col_sw[safe_t_sw])
                 expr_sup_sw = (m_expr_sw.unsqueeze(1) & expr_col_sw.unsqueeze(0)).unsqueeze(1)
                 sw_suppress_btv = (
@@ -3917,7 +4148,47 @@ def forward_and_loss_v2(
             sw_masked_tgt = torch.where(
                 sw_valid_bt, sw_tgt, torch.full_like(sw_tgt, pad_id_sw)
             )
-            if sw_suppress_btv is not None:
+            if ce_token_weights is not None:
+                cls_w_bt = ce_token_weights.detach().float()[safe_t_sw] * sw_valid_bt.float()
+                if _damp_pseudo_struct_mixed and pseudo_idx_list:
+                    ce_w_pseudo_sw = build_ce_token_weights(
+                        v_sw,
+                        state_weight=st_w,
+                        expr_weight=ex_w,
+                        device=out["logits"].device,
+                        dtype=torch.float32,
+                        struct_weight=1.0,
+                    )
+                    p_idx_sw = torch.tensor(pseudo_idx_list, device=out["logits"].device, dtype=torch.long)
+                    cls_w_bt = cls_w_bt.clone()
+                    cls_w_bt[p_idx_sw] = (
+                        ce_w_pseudo_sw[safe_t_sw.index_select(0, p_idx_sw)]
+                        * sw_valid_bt.index_select(0, p_idx_sw).float()
+                    )
+                if sw_suppress_btv is not None:
+                    sup_exp = sw_suppress_btv.expand_as(out["logits"])
+                    m_logits = out["logits"].float().masked_fill(sup_exp, -1e30)
+                    lp_sw = F.log_softmax(m_logits, dim=-1).masked_fill(sup_exp, 0.0)
+                    nll_sw = -lp_sw.gather(-1, safe_t_sw.unsqueeze(-1)).squeeze(-1)
+                    if ls_sw > 0.0:
+                        n_act_sw = (~sup_exp).sum(dim=-1).clamp(min=1).float()
+                        per_tok_ce_sw = (1.0 - ls_sw) * nll_sw + ls_sw * (-lp_sw.sum(dim=-1) / n_act_sw)
+                    else:
+                        per_tok_ce_sw = nll_sw
+                else:
+                    per_tok_ce_sw = F.cross_entropy(
+                        out["logits"].float().reshape(-1, v_sw),
+                        sw_masked_tgt.reshape(-1),
+                        ignore_index=pad_id_sw,
+                        label_smoothing=ls_sw,
+                        reduction="none",
+                    ).reshape_as(sw_masked_tgt)
+                # Denominator uses class weights ONLY (never sw_out) -> exact proportional scaling!
+                denom_sw = cls_w_bt.sum().clamp(min=1e-8)
+                ce_soft = (
+                    (per_tok_ce_sw * cls_w_bt * sw_out.to(dtype=per_tok_ce_sw.dtype)).sum() / denom_sw
+                ).to(dtype=losses["ce_loss"].dtype)
+            elif sw_suppress_btv is not None:
                 ce_soft = active_class_soft_weighted_ce(
                     out["logits"],
                     sw_masked_tgt,
@@ -3937,8 +4208,9 @@ def forward_and_loss_v2(
                 ce_soft = weighted_ce_unweighted_denom(
                     per_tok_ce_sw, sw_out, sw_valid_bt
                 ).to(dtype=losses["ce_loss"].dtype)
-            old_ce_sw = losses["ce_loss"]
-            losses["loss"] = losses["loss"] + (ce_soft - old_ce_sw)
+            # losses["ce_loss"] was computed on detached logits (no grad), so subtracting it removes
+            # its scalar value cleanly without leaving any duplicate CE node in the autograd graph.
+            losses["loss"] = (losses["loss"] - losses["ce_loss"].detach()) + ce_soft
             losses["ce_loss"] = ce_soft
 
             mtp_l_sw = out.get("mtp_logits") or []
@@ -3979,10 +4251,9 @@ def forward_and_loss_v2(
                     mtp_soft = (sum(mtp_head_losses) / float(len(mtp_head_losses))).to(
                         dtype=losses["mtp_loss"].dtype
                     )
-                    old_mtp_sw = losses["mtp_loss"]
-                    losses["loss"] = losses["loss"] + float(mtp_loss_weight) * (mtp_soft - old_mtp_sw)
+                    losses["loss"] = losses["loss"] + float(mtp_loss_weight) * mtp_soft
                     losses["mtp_loss"] = mtp_soft
-        if _damp_pseudo_struct_mixed and ce_token_weights is not None and "ce_loss" in losses:
+        if (sw_out is None) and _damp_pseudo_struct_mixed and ce_token_weights is not None and "ce_loss" in losses:
             pad_id_ce = model.cfg.resolved_pad_id()
             v_ce = int(out["logits"].shape[-1])
             ce_w_pseudo = build_ce_token_weights(
@@ -4231,6 +4502,7 @@ def forward_and_loss_v2(
                         teacher_ce_cap=kd_teacher_ce_cap,
                         return_gate_frac=True,
                         sample_weights=sample_kd_weights,
+                        rel_adv_margin=kd_rel_adv_margin,
                     )
                     used_cache = True
                 del c_vals, c_idx, c_mask
@@ -4375,6 +4647,7 @@ def forward_and_loss_v2(
                         teacher_ce_cap=kd_teacher_ce_cap,
                         return_gate_frac=True,
                         sample_weights=sw_kd,
+                        rel_adv_margin=kd_rel_adv_margin,
                     )
                     if can_reuse_kd_for_rkl and (not slice_active) and (not t_vocab_smaller):
                         kd_t_logits_reuse = t_logits_inf
@@ -4406,6 +4679,8 @@ def forward_and_loss_v2(
                 is_struct_tok = struct_v_mask[tgt_raw_p.clamp(0, s_v_rkl - 1)] & (tgt_raw_p != pad_tok_rkl)
                 if post_ps_out is not None:
                     is_struct_tok = is_struct_tok & post_ps_out.index_select(0, p_idx)
+                if page_valid_sw is not None:
+                    is_struct_tok = is_struct_tok & page_valid_sw.index_select(0, p_idx).unsqueeze(1)
                 rkl_targets = torch.where(
                     is_struct_tok,
                     tgt_raw_p,
@@ -5397,6 +5672,25 @@ STRATIFIED_FULLPAGE_WEIGHTS_V13_ITER29: Dict[str, float] = {
     "neg_control": 0.070,
 }
 
+# Iter 30 preset (11-bucket micro-epoch cyclic deck, sum == 1.000): splits synth_hw_8plus (6%)
+# out of synth_hw_3plus, cuts easy/NC share from 42.3% -> 29.0% (neg_control 3% <= VARIANCE.md
+# §1.1 [P0] 4% cap, synth_hw_1_2 8%, legacy_printed 18%), boosts & unclips real_hw_archival (9%),
+# and defaults to a 4,096-draw micro-epoch cyclic deck (0 unseen rows, max-min <= 1 per bucket).
+DEFAULT_MICRO_EPOCH_SIZE_V14: int = 4096
+STRATIFIED_FULLPAGE_WEIGHTS_V14_ITER30: Dict[str, float] = {
+    "legacy_printed": 0.180,
+    "non_musescore_engraved": 0.130,
+    "orchestral_8plus": 0.060,
+    "printed_tails_perc_tab": 0.040,
+    "pre_engraved": 0.050,
+    "real_hw_archival": 0.090,
+    "real_hw_pseudo": 0.040,
+    "synth_hw_8plus": 0.060,
+    "synth_hw_3plus": 0.240,
+    "synth_hw_1_2": 0.080,
+    "neg_control": 0.030,
+}
+
 _NON_MUSESCORE_ENGRAVED_MARKERS: Tuple[str, ...] = (
     "verovio",
     "lilypond",
@@ -5572,12 +5866,15 @@ def classify_fullpage_bucket_v2(
     split_iter24_buckets: bool = False,
     split_iter28_buckets: bool = False,
     split_iter29_buckets: bool = False,
+    split_iter30_buckets: bool = False,
     engraver: str = "",
+    tier: str = "",
 ) -> str:
-    """Classify a full-page sample, optionally splitting archival/stitched/pseudo HW, synth_hw staff tiers, pre_engraved, non_musescore_engraved, orchestral/printed_tails & neg_control."""
+    """Classify a full-page sample, optionally splitting archival/stitched/pseudo HW, synth_hw staff tiers (incl. synth_hw_8plus), pre_engraved, non_musescore_engraved, orchestral/printed_tails & neg_control."""
     dom = str(domain or "").strip().lower()
     p_str = str(img_path).replace("\\", "/").lower()
     eng = str(engraver or "").strip().lower()
+    tier_lo = str(tier or "").strip().lower()
     if support_v3_buckets:
         if _is_neg_control_row(img_path, domain):
             return "neg_control"
@@ -5629,6 +5926,14 @@ def classify_fullpage_bucket_v2(
         ):
             return "printed_tails"
     if split_synth_hw_staves:
+        if split_iter30_buckets and base == "synth_hw" and (
+            dom == "synth_hw_8plus"
+            or "synth_hw_8plus" in p_str
+            or "t6_large_band_orch" in p_str
+            or tier_lo == "t6_large_band_orch"
+            or _get_hdr_staves() >= 8
+        ):
+            return "synth_hw_8plus"
         if dom == "synth_hw_3plus" or "synth_hw_3plus" in p_str:
             return "synth_hw_3plus"
         if dom == "synth_hw_1_2" or "synth_hw_1_2" in p_str:
@@ -5638,6 +5943,14 @@ def classify_fullpage_bucket_v2(
             return "real_hw_stitched"
         return "real_hw_archival"
     if split_synth_hw_staves and base == "synth_hw":
+        if split_iter30_buckets and (
+            "8plus" in p_str
+            or "8plus" in dom
+            or "t6_large_band_orch" in p_str
+            or tier_lo == "t6_large_band_orch"
+            or _get_hdr_staves() >= 8
+        ):
+            return "synth_hw_8plus"
         if "3plus" in p_str or "3plus" in dom or _get_hdr_staves() >= 3:
             return "synth_hw_3plus"
         return "synth_hw_1_2"
@@ -5654,7 +5967,7 @@ def classify_fullpage_bucket_v2(
 
 
 class ArchivalStratifiedFullPageSampler(StratifiedFullPageSampler):
-    """Stratified full-page sampler supporting v2..v13_iter29 presets."""
+    """Stratified full-page sampler supporting v2..v14_iter30 presets."""
 
     def __init__(
         self,
@@ -5663,13 +5976,29 @@ class ArchivalStratifiedFullPageSampler(StratifiedFullPageSampler):
         epoch_size: Optional[int] = None,
         preset: str = "v2",
         max_image_repeats: int = 0,
+        repeat_cap_exempt_buckets: Optional[Sequence[str]] = None,
     ) -> None:
         self.num_samples = len(pairs)
-        self.raw_epoch_size = int(epoch_size) if epoch_size is not None else self.num_samples
-        self.max_image_repeats = max(0, int(max_image_repeats))
         preset_norm = str(preset or "v2").strip().lower()
+        if epoch_size is not None:
+            self.raw_epoch_size = int(epoch_size)
+        elif preset_norm == "v14_iter30" and self.num_samples > DEFAULT_MICRO_EPOCH_SIZE_V14:
+            self.raw_epoch_size = DEFAULT_MICRO_EPOCH_SIZE_V14
+        else:
+            self.raw_epoch_size = self.num_samples
+        self.max_image_repeats = max(0, int(max_image_repeats))
+        if repeat_cap_exempt_buckets is not None:
+            self.repeat_cap_exempt_buckets = frozenset(repeat_cap_exempt_buckets)
+        elif preset_norm == "v14_iter30":
+            self.repeat_cap_exempt_buckets = frozenset(("real_hw_archival",))
+        else:
+            self.repeat_cap_exempt_buckets = frozenset()
+        self._bucket_decks: Dict[str, List[int]] = {}
+        self._bucket_cursors: Dict[str, int] = {}
         if weights is not None:
             raw_weights = dict(weights)
+        elif preset_norm == "v14_iter30":
+            raw_weights = dict(STRATIFIED_FULLPAGE_WEIGHTS_V14_ITER30)
         elif preset_norm == "v13_iter29":
             raw_weights = dict(STRATIFIED_FULLPAGE_WEIGHTS_V13_ITER29)
         elif preset_norm == "v12_iter28":
@@ -5700,30 +6029,35 @@ class ArchivalStratifiedFullPageSampler(StratifiedFullPageSampler):
             preset_norm in (
                 "v3", "v4_hw70", "v5_iter16_24k", "v5_iter16b_24k",
                 "v6_hw85", "v7_hw85_full", "v8_iter20_pure", "v9_iter23",
-                "v10_iter24", "v11_iter26", "v12_iter28", "v13_iter29",
+                "v10_iter24", "v11_iter26", "v12_iter28", "v13_iter29", "v14_iter30",
             )
             or "real_hw_pseudo" in raw_weights
             or "neg_control" in raw_weights
         )
         split_synth_staves = (
-            preset_norm in ("v9_iter23", "v10_iter24", "v11_iter26", "v12_iter28", "v13_iter29")
+            preset_norm in ("v9_iter23", "v10_iter24", "v11_iter26", "v12_iter28", "v13_iter29", "v14_iter30")
+            or "synth_hw_8plus" in raw_weights
             or "synth_hw_3plus" in raw_weights
             or "synth_hw_1_2" in raw_weights
         )
         split_iter24 = (
-            preset_norm in ("v10_iter24", "v11_iter26", "v12_iter28", "v13_iter29")
+            preset_norm in ("v10_iter24", "v11_iter26", "v12_iter28", "v13_iter29", "v14_iter30")
             or "orchestral_8plus" in raw_weights
             or "printed_tails" in raw_weights
             or "printed_tails_perc_tab" in raw_weights
         )
         split_iter28 = (
-            preset_norm in ("v12_iter28", "v13_iter29")
+            preset_norm in ("v12_iter28", "v13_iter29", "v14_iter30")
             or "pre_engraved" in raw_weights
             or "non_musescore_engraved" in raw_weights
         )
         split_iter29 = (
-            preset_norm == "v13_iter29"
+            preset_norm in ("v13_iter29", "v14_iter30")
             or "printed_tails_perc_tab" in raw_weights
+        )
+        split_iter30 = (
+            preset_norm == "v14_iter30"
+            or "synth_hw_8plus" in raw_weights
         )
         fold_printed = split_synth_staves and (
             "multi_renderer_printed" not in raw_weights and "rare_printed" not in raw_weights
@@ -5738,6 +6072,7 @@ class ArchivalStratifiedFullPageSampler(StratifiedFullPageSampler):
                 dom = str(entry.get("domain") or "")
                 beks = entry.get("bekerns")
                 eng = str(entry.get("engraver") or "")
+                tier = str(entry.get("tier") or "")
                 if not eng and _has_non_musescore_engraver_meta(entry):
                     eng = str(entry.get("iter28_source") or entry.get("source") or "non_musescore")
                 if dom.strip().lower() in ("", "printed", "legacy_printed", "multi_renderer_printed", "rare_printed", "non_musescore_engraved"):
@@ -5748,6 +6083,7 @@ class ArchivalStratifiedFullPageSampler(StratifiedFullPageSampler):
                 dom = str(entry[2]) if len(entry) > 2 else ""
                 beks = entry[1] if len(entry) > 1 else None
                 eng = ""
+                tier = ""
             bname = classify_fullpage_bucket_v2(
                 img_p,
                 dom,
@@ -5760,7 +6096,9 @@ class ArchivalStratifiedFullPageSampler(StratifiedFullPageSampler):
                 split_iter24_buckets=split_iter24,
                 split_iter28_buckets=split_iter28,
                 split_iter29_buckets=split_iter29,
+                split_iter30_buckets=split_iter30,
                 engraver=eng,
+                tier=tier,
             )
             self.buckets.setdefault(bname, []).append(idx)
         active = {
@@ -6208,9 +6546,19 @@ def load_fullpage_manifest_rows(
             row_lm = int(rec["layer_mask"]) if rec.get("layer_mask") is not None else None
             row_mask_expr = bool(rec.get("mask_expressive_ce", False))
             row_prose_boxes = rec.get("prose_gt_boxes")
+            row_soft_tw = rec.get("soft_token_weights")
+            if row_soft_tw is None:
+                row_soft_tw = rec.get("token_weights")
+            row_soft_mw = rec.get("soft_measure_weights")
+            if row_soft_mw is None:
+                row_soft_mw = rec.get("measure_scores")
+            row_tok_lp = rec.get("token_logprobs")
             has_extra_meta = (
                 (rec.get("trust_mask") is not None)
                 or (rec.get("trusted_measures") is not None)
+                or (row_soft_tw is not None)
+                or (row_soft_mw is not None)
+                or (row_tok_lp is not None)
                 or row_mask_expr
                 or (row_prose_boxes is not None)
             )
@@ -6220,6 +6568,14 @@ def load_fullpage_manifest_rows(
                     row_meta["trust_mask"] = rec["trust_mask"]
                 if rec.get("trusted_measures") is not None:
                     row_meta["trusted_measures"] = rec["trusted_measures"]
+                if row_soft_tw is not None:
+                    row_meta["soft_token_weights"] = row_soft_tw
+                if row_soft_mw is not None:
+                    row_meta["soft_measure_weights"] = row_soft_mw
+                if row_tok_lp is not None:
+                    row_meta["token_logprobs"] = row_tok_lp
+                if rec.get("prefix_ok") is not None:
+                    row_meta["prefix_ok"] = bool(rec["prefix_ok"])
                 if row_mask_expr:
                     row_meta["mask_expressive_ce"] = True
                 if row_prose_boxes is not None:
@@ -6247,6 +6603,200 @@ def load_fullpage_manifest_rows(
             flush=True,
         )
     return rows
+
+
+class Dynamic2DBatchPrefetcher(AsyncThreadPrefetcher):
+    """Dynamic-BS 2D (aspect, length) prefetcher (B in 1..max_batch_size) with exact eff_bs packing.
+
+    Activates 2D aspect+bekern_bytes bucketing even when ``--batch-size 1`` so short/medium
+    full-page rows pack to B=2..4 while dense/long pages stay at B=1..2 within 16 GB WDDM VRAM.
+    Micro-batches are bin-packed into exact ``target_eff_bs`` step-groups (with <= 1 neg_control
+    per micro-batch) so optimizer step effective batch size stays constant.
+    """
+
+    def __init__(
+        self,
+        dataset: Dataset,
+        *,
+        max_batch_size: int = 4,
+        target_eff_bs: int = 8,
+        max_batch_bytes: int = 14000,
+        shuffle: bool = True,
+        pin_memory: bool = False,
+        max_workers: int = 4,
+        prefetch_batches: int = 3,
+        collate_fn: Any = collate_uni_batch,
+        seed: Optional[int] = None,
+        stratified_sampler: Optional[StratifiedFullPageSampler] = None,
+        length_window: int = 64,
+        fixed_hw_buckets: bool = False,
+    ) -> None:
+        self.max_batch_size = max(1, min(int(max_batch_size), max(1, int(target_eff_bs))))
+        self.target_eff_bs = max(1, int(target_eff_bs))
+        self.max_batch_bytes = max(1, int(max_batch_bytes))
+        super().__init__(
+            dataset=dataset,
+            batch_size=max(2, self.max_batch_size),
+            shuffle=shuffle,
+            pin_memory=pin_memory,
+            max_workers=max_workers,
+            prefetch_batches=prefetch_batches,
+            collate_fn=collate_fn,
+            seed=seed,
+            stratified_sampler=stratified_sampler,
+            length_window=max(64, int(length_window)),
+            fixed_hw_buckets=fixed_hw_buckets,
+        )
+
+    def _pack_exact_eff_bs_groups(self, batches: List[List[int]]) -> List[List[int]]:
+        """Order micro-batches into consecutive groups summing to ``target_eff_bs``."""
+        eff = self.target_eff_bs
+        if eff <= 1 or not batches:
+            return batches
+        by_sz: Dict[int, List[List[int]]] = {}
+        for b in batches:
+            by_sz.setdefault(len(b), []).append(b)
+        if self.shuffle:
+            for lst in by_sz.values():
+                self._rng.shuffle(lst)
+        sizes_desc = sorted(by_sz.keys(), reverse=True)
+        out: List[List[int]] = []
+        while True:
+            rem = eff
+            group: List[List[int]] = []
+            while rem > 0:
+                picked: Optional[List[int]] = None
+                for sz in sizes_desc:
+                    if sz <= rem and by_sz.get(sz):
+                        picked = by_sz[sz].pop()
+                        break
+                if picked is None:
+                    # Split one larger batch if available to complete exact eff_bs group.
+                    for sz in reversed(sizes_desc):
+                        if sz > rem and by_sz.get(sz):
+                            big = by_sz[sz].pop()
+                            picked = big[:rem]
+                            leftover = big[rem:]
+                            if leftover:
+                                by_sz.setdefault(len(leftover), []).append(leftover)
+                                if len(leftover) not in sizes_desc:
+                                    sizes_desc = sorted(by_sz.keys(), reverse=True)
+                            break
+                if picked is None:
+                    break
+                group.append(picked)
+                rem -= len(picked)
+            if not group:
+                break
+            out.extend(group)
+        return out
+
+    def _build_2d_batches(self, epoch_indices: List[int]) -> List[List[int]]:
+        r = self._rng
+        nb = max(1, int(self._n_buckets))
+        cap_bs = self.max_batch_size
+        mega_w = max(cap_bs * 16, int(self._length_window))
+        max_b = self.max_batch_bytes
+
+        pos_per_bucket: List[List[int]] = [[] for _ in range(nb)]
+        neg_per_bucket: List[List[int]] = [[] for _ in range(nb)]
+        for idx in epoch_indices:
+            bid = int(self._sample_bucket_id[idx])
+            if bid < 0 or bid >= nb:
+                bid = 0
+            if int(self._sample_bytes[idx]) <= 0:
+                neg_per_bucket[bid].append(idx)
+            else:
+                pos_per_bucket[bid].append(idx)
+
+        batches: List[List[int]] = []
+        overflow_neg: List[int] = []
+        for b in range(nb):
+            pos_b = pos_per_bucket[b]
+            neg_b = neg_per_bucket[b]
+            if self.shuffle:
+                r.shuffle(pos_b)
+                r.shuffle(neg_b)
+            sorted_pos: List[int] = []
+            for start in range(0, len(pos_b), mega_w):
+                chunk = pos_b[start : start + mega_w]
+                chunk.sort(key=lambda i: self._sample_bytes[i])
+                sorted_pos.extend(chunk)
+
+            # Greedily pack length-sorted positive items under (cap_bs, max_batch_bytes).
+            b_batches: List[List[int]] = []
+            cur: List[int] = []
+            cur_max_bytes = 0
+            for idx in sorted_pos:
+                sb = max(1, int(self._sample_bytes[idx]))
+                cand_max = max(cur_max_bytes, sb)
+                if cur and (len(cur) >= cap_bs or (len(cur) + 1) * cand_max > max_b):
+                    b_batches.append(cur)
+                    cur = [idx]
+                    cur_max_bytes = sb
+                else:
+                    cur.append(idx)
+                    cur_max_bytes = cand_max
+            if cur:
+                b_batches.append(cur)
+
+            # Spread <= 1 neg_control row onto shortest micro-batches with spare slot.
+            if neg_b:
+                # Shortest batches are at the front of sorted_pos; prefer batches with len < cap_bs.
+                placed = 0
+                for bb in b_batches:
+                    if placed >= len(neg_b):
+                        break
+                    if len(bb) < cap_bs:
+                        bb.append(neg_b[placed])
+                        placed += 1
+                if placed < len(neg_b):
+                    overflow_neg.extend(neg_b[placed:])
+            batches.extend(b_batches)
+
+        # Attach any remaining neg_control rows to single-item or spare batches, else singletons.
+        if overflow_neg:
+            if self.shuffle:
+                r.shuffle(overflow_neg)
+            for n_idx in overflow_neg:
+                batches.append([n_idx])
+
+        return self._pack_exact_eff_bs_groups(batches)
+
+
+def _apply_selective_grad_checkpoint(
+    model: UniOMRv2Net,
+    images: torch.Tensor,
+    seq: torch.Tensor,
+    *,
+    px_thr: int,
+    full_px_thr: int,
+    bt_thr: int,
+) -> int:
+    """Dynamically toggle backbone/encoder/decoder grad_checkpoint per micro-batch.
+
+    Returns tier:
+      - 0: no checkpointing (fastest; B*H*W <= px_thr and B*T <= bt_thr)
+      - 1: backbone-only checkpointing (px_thr < B*H*W <= full_px_thr and B*T <= bt_thr)
+      - 2: full selective checkpointing (B*T > bt_thr or B*H*W > full_px_thr)
+    """
+    b_cur = int(images.shape[0])
+    px_cur = b_cur * int(images.shape[2]) * int(images.shape[3])
+    bt_cur = b_cur * int(seq.shape[1])
+    if bt_cur > int(bt_thr) or px_cur > int(full_px_thr):
+        model.cfg.grad_checkpoint = True
+        if hasattr(model, "backbone") and hasattr(model.backbone, "grad_checkpoint"):
+            model.backbone.grad_checkpoint = True
+        return 2
+    if px_cur > int(px_thr):
+        model.cfg.grad_checkpoint = False
+        if hasattr(model, "backbone") and hasattr(model.backbone, "grad_checkpoint"):
+            model.backbone.grad_checkpoint = True
+        return 1
+    model.cfg.grad_checkpoint = False
+    if hasattr(model, "backbone") and hasattr(model.backbone, "grad_checkpoint"):
+        model.backbone.grad_checkpoint = False
+    return 0
 
 
 def _build_datasets_and_iters(
@@ -6542,7 +7092,7 @@ def _build_datasets_and_iters(
             if strat_preset is None:
                 strat_preset = "v2" if bool(getattr(args, "split_archival_hw", False)) else "v1"
             strat_preset = str(strat_preset).strip().lower()
-            if strat_preset in ("v2", "v3", "v4_hw70", "v5_iter16_24k", "v5_iter16b_24k", "v6_hw85", "v7_hw85_full", "v8_iter20_pure", "v9_iter23", "v10_iter24", "v11_iter26", "v12_iter28", "v13_iter29"):
+            if strat_preset in ("v2", "v3", "v4_hw70", "v5_iter16_24k", "v5_iter16b_24k", "v6_hw85", "v7_hw85_full", "v8_iter20_pure", "v9_iter23", "v10_iter24", "v11_iter26", "v12_iter28", "v13_iter29", "v14_iter30"):
                 fp_strat_sampler: Optional[StratifiedFullPageSampler] = ArchivalStratifiedFullPageSampler(
                     fp_tr, preset=strat_preset, max_image_repeats=max_image_repeats
                 )
@@ -6610,11 +7160,19 @@ def _build_datasets_and_iters(
             rism_adain_prob=rism_adain_prob,
             rism_fda_beta=rism_fda_beta,
             bekern_full=use_bekern_full_ds,
+            real_hw_photo_aug_prob=getattr(args, "real_hw_photo_aug_prob", None),
             aug_curriculum_ramp=aug_curriculum_ramp,
             # fp_pairs was already strictly filtered above; skip duplicate 16.8k disk re-scan
             require_bekern_full_gt=False,
             real_substrate_dir=str(getattr(args, "real_substrate_dir", "") or "") or None,
             real_substrate_prob=float(getattr(args, "real_substrate_prob", 0.0) or 0.0),
+            auto_photo_balance=bool(getattr(args, "auto_photo_balance", True)),
+        )
+        print(
+            f"[UniOMRv2 photo-balance] auto={fp_train_ds.auto_photo_balance} "
+            f"target_aug_prob={args.aug_prob:.3f} offline_photo_frac={fp_train_ds.offline_photo_frac:.3f} "
+            f"per_domain={ {k: round(v, 3) for k, v in sorted(fp_train_ds.domain_offline_photo_frac.items())} }",
+            flush=True,
         )
         if aug_curriculum_ramp:
             init_aug_st = fp_train_ds.set_aug_curriculum_step(float(init_step_frac))
@@ -6653,19 +7211,42 @@ def _build_datasets_and_iters(
             bekern_full=use_bekern_full_ds,
         ) if fp_hw_va else None
         fp_collate_fn: Any = bucketed_collate_fn
+        dyn_bs_max = int(getattr(args, "dynamic_bs_max", 0) or 0)
         if prefetch_threads > 0 and args.num_workers == 0 and len(fp_tr) > 0:
-            pf = AsyncThreadPrefetcher(
-                fp_train_ds,
-                batch_size=args.batch_size,
-                shuffle=True,
-                pin_memory=False,
-                max_workers=prefetch_threads,
-                prefetch_batches=3,
-                collate_fn=collate_uni_batch,
-                seed=args.seed + 303 + int(start_step),
-                stratified_sampler=fp_strat_sampler,
-                fixed_hw_buckets=fixed_hw_buckets,
-            )
+            if dyn_bs_max > 1:
+                eff_fp_bs = max(1, int(args.batch_size)) * max(1, int(args.grad_accum))
+                pf: AsyncThreadPrefetcher = Dynamic2DBatchPrefetcher(
+                    fp_train_ds,
+                    max_batch_size=dyn_bs_max,
+                    target_eff_bs=eff_fp_bs,
+                    max_batch_bytes=int(getattr(args, "dynamic_bs_max_bytes", 14000) or 14000),
+                    shuffle=True,
+                    pin_memory=False,
+                    max_workers=prefetch_threads,
+                    prefetch_batches=3,
+                    collate_fn=collate_uni_batch,
+                    seed=args.seed + 303 + int(start_step),
+                    stratified_sampler=fp_strat_sampler,
+                    fixed_hw_buckets=fixed_hw_buckets,
+                )
+                print(
+                    f"[UniOMRv2 data] Dynamic2DBatchPrefetcher enabled: B in 1..{dyn_bs_max}, "
+                    f"target_eff_bs={eff_fp_bs}, max_batch_bytes={int(getattr(args, 'dynamic_bs_max_bytes', 14000) or 14000)}",
+                    flush=True,
+                )
+            else:
+                pf = AsyncThreadPrefetcher(
+                    fp_train_ds,
+                    batch_size=args.batch_size,
+                    shuffle=True,
+                    pin_memory=False,
+                    max_workers=prefetch_threads,
+                    prefetch_batches=3,
+                    collate_fn=collate_uni_batch,
+                    seed=args.seed + 303 + int(start_step),
+                    stratified_sampler=fp_strat_sampler,
+                    fixed_hw_buckets=fixed_hw_buckets,
+                )
             prefetchers.append(pf)
             fullpage_train_iter = pf
         elif args.multi_scale and len(fp_tr) > 0:
@@ -7124,14 +7705,18 @@ def run_train_v2(args: argparse.Namespace) -> Dict[str, Any]:
             flush=True,
         )
 
+    muon_weight_decay = getattr(args, "muon_weight_decay", 0.03)
+    adamw_beta2 = float(getattr(args, "adamw_beta2", 0.98))
     opt = build_optimizer_v2(
         model,
         optimizer_name=args.optimizer,
         lr=float(args.lr),
         muon_lr=args.muon_lr,
         weight_decay=float(args.weight_decay),
+        muon_weight_decay=muon_weight_decay,
+        adamw_beta2=adamw_beta2,
         device_type=device.type,
-        no_decay_1d=bool(getattr(args, "no_decay_1d", False)),
+        no_decay_1d=bool(getattr(args, "no_decay_1d", True)),
         compile_muon_ns=bool(
             getattr(args, "torch_compile", False)
             and device.type == "cuda"
@@ -7147,17 +7732,23 @@ def run_train_v2(args: argparse.Namespace) -> Dict[str, Any]:
         strip_grad_accum = req_strip_ga
     else:
         strip_grad_accum = max(1, (max(1, int(args.batch_size)) * grad_accum) // strip_batch_size)
-    grad_clip = float(getattr(args, "grad_clip", 1.0))
+    grad_clip = float(getattr(args, "grad_clip", 2.0))
+    muon_grad_clip = float(getattr(args, "muon_grad_clip", 1.0))
     kd_teacher_ce_cap = float(getattr(args, "kd_teacher_ce_cap", 0.0))
+    _req_rel_adv = getattr(args, "kd_rel_adv_margin", None)
+    kd_rel_adv_margin: Optional[float] = None if _req_rel_adv is None else float(_req_rel_adv)
     kd_hw_scale = float(getattr(args, "kd_hw_scale", 1.0))
     state_token_loss_weight = float(getattr(args, "state_token_loss_weight", 1.0))
     expr_token_loss_weight = float(getattr(args, "expr_token_loss_weight", 1.0))
     struct_token_loss_weight = float(getattr(args, "struct_token_loss_weight", 1.0))
     _muon_lr_note = f" | muon_lr={opt.muon_base_lr:.2e}" if opt.muon_base_lr is not None else ""
+    _eff_muon_wd = float(args.weight_decay) if muon_weight_decay is None else float(muon_weight_decay)
     print(
         f"[UniOMRv2 opt] mode={opt.mode} | muon_params={len(opt.muon_param_names)} | "
         f"adamw_params={len(opt.adamw_param_names)} | no_decay_params={len(opt.no_decay_param_names)} | "
-        f"lr={args.lr:.2e}{_muon_lr_note} | schedule={args.lr_schedule} | grad_clip={grad_clip:.2f} | "
+        f"lr={args.lr:.2e}{_muon_lr_note} | wd={float(args.weight_decay):g}/{_eff_muon_wd:g} | "
+        f"beta2={adamw_beta2:.3f} | schedule={args.lr_schedule} | "
+        f"grad_clip={grad_clip:.2f}/{muon_grad_clip:.2f} | "
         f"grad_accum={grad_accum} | strip_grad_accum={strip_grad_accum} (strip_bs={strip_batch_size})",
         flush=True,
     )
@@ -7191,8 +7782,15 @@ def run_train_v2(args: argparse.Namespace) -> Dict[str, Any]:
 
     # Device-resident EMA shadow
     gpu_ema_decay = float(max(0.0, min(0.99999, args.gpu_ema_decay)))
+    gpu_ema_cooldown_decay = float(getattr(args, "gpu_ema_cooldown_decay", 0.990))
+    gpu_ema_warmup = bool(getattr(args, "gpu_ema_warmup", True))
     gpu_ema: Optional[GPUEmaShadow] = (
-        GPUEmaShadow(model, decay=gpu_ema_decay, update_every=int(args.gpu_ema_every))
+        GPUEmaShadow(
+            model,
+            decay=gpu_ema_decay,
+            update_every=int(args.gpu_ema_every),
+            use_warmup=gpu_ema_warmup,
+        )
         if gpu_ema_decay > 0.0
         else None
     )
@@ -7231,7 +7829,7 @@ def run_train_v2(args: argparse.Namespace) -> Dict[str, Any]:
                 ema_sd = resume_ckpt["ema_model"]
                 print("[UniOMRv2 resume] restored GPUEmaShadow from checkpoint ema_model", flush=True)
             if ema_sd is not None:
-                gpu_ema.load_state_dict(ema_sd)
+                gpu_ema.load_state_dict(ema_sd, step=start_step)
                 del ema_sd
         saved_opt_states = resume_ckpt.get("optimizer_states")
         if isinstance(saved_opt_states, list) and len(saved_opt_states) == len(opt.optimizers):
@@ -7341,7 +7939,7 @@ def run_train_v2(args: argparse.Namespace) -> Dict[str, Any]:
     prefetchers: List[AsyncThreadPrefetcher] = ds_bundle["prefetchers"]
     prog_res_sched = parse_prog_res_schedule(getattr(args, "prog_res_schedule", ""))
     cass_start_frac = float(getattr(args, "cass_start_frac", 0.0))
-    eval_ema_only = bool(getattr(args, "eval_ema_only", False))
+    eval_ema_only = bool(getattr(args, "eval_ema_only", True))
     empty_cache_threshold_bytes = _compute_empty_cache_threshold_bytes(device)
 
     strip_mixer = StripDomainMixer(hw_frac=float(args.hw_frac))
@@ -7454,7 +8052,8 @@ def run_train_v2(args: argparse.Namespace) -> Dict[str, Any]:
             if isinstance(chw, torch.Tensor):
                 if l3_packed is None:
                     l3_packed = {}
-                l3_packed["content_hw_px"] = chw.to(device, non_blocking=nb)
+                # Keep tiny (B, 2) content_hw_px on CPU to avoid GPU->CPU .item() sync stalls.
+                l3_packed["content_hw_px"] = chw.detach().cpu() if chw.device.type != "cpu" else chw
             stw = batch_dict.get("soft_token_weights")
             if stw is None:
                 stw = batch_dict.get("token_weights")
@@ -7688,13 +8287,20 @@ def run_train_v2(args: argparse.Namespace) -> Dict[str, Any]:
         return eval_rec
 
     history: List[Dict[str, Any]] = []
-    if had_resume and out_dir is not None and (out_dir / "train_log.json").is_file():
-        try:
-            loaded_hist = json.loads((out_dir / "train_log.json").read_text(encoding="utf-8"))
-            if isinstance(loaded_hist, list):
-                history = [r for r in loaded_hist if int(r.get("step", 0)) <= start_step]
-        except Exception:
-            pass
+    train_log_jsonl_path: Optional[Path] = (
+        (out_dir / "train_log.jsonl") if (out_dir is not None and not args.dry_run) else None
+    )
+    if had_resume and out_dir is not None:
+        history = _load_train_log_history(out_dir, max_step=start_step)
+        if train_log_jsonl_path is not None and history:
+            # Rewrite truncated prefix once on resume so train_log.jsonl stays monotonic.
+            tmp_jsonl = train_log_jsonl_path.with_name(train_log_jsonl_path.name + ".tmp")
+            tmp_jsonl.parent.mkdir(parents=True, exist_ok=True)
+            tmp_jsonl.write_text(
+                "".join(json.dumps(r, separators=(",", ":")) + "\n" for r in history),
+                encoding="utf-8",
+            )
+            os.replace(tmp_jsonl, train_log_jsonl_path)
     eval_history: List[Dict[str, Any]] = []
     best_val_ser = resumed_best_val_ser
     best_ema_ser = resumed_best_ema_ser
@@ -7716,6 +8322,7 @@ def run_train_v2(args: argparse.Namespace) -> Dict[str, Any]:
         "ce_loss",
         "mtp_loss",
         "saliency_loss",
+        "train_ink_recall",
         "sys_y_loss",
         "stroke_hog_loss",
         "text_aux_loss",
@@ -7737,6 +8344,7 @@ def run_train_v2(args: argparse.Namespace) -> Dict[str, Any]:
         # Single batched D2H transfer for all steps accumulated since the last log.
         vals_cpu = torch.stack(pending_history_vals, dim=0).cpu().tolist()
         gn_cpu = torch.stack(pending_history_gn, dim=0).cpu().tolist()
+        new_rows: List[Dict[str, Any]] = []
         for meta, row_vals, gn_vals in zip(pending_history_meta, vals_cpu, gn_cpu):
             s_idx, s_kind, s_lr, s_kd, s_nin, s_nout = meta
             row: Dict[str, Any] = {
@@ -7752,6 +8360,9 @@ def run_train_v2(args: argparse.Namespace) -> Dict[str, Any]:
             for k_name, v in zip(_acc_keys, row_vals):
                 row[k_name] = float(v)
             history.append(row)
+            new_rows.append(row)
+        if train_log_jsonl_path is not None and new_rows:
+            _append_jsonl_rows(train_log_jsonl_path, new_rows)
         pending_history_meta.clear()
         pending_history_vals.clear()
         pending_history_gn.clear()
@@ -7784,6 +8395,38 @@ def run_train_v2(args: argparse.Namespace) -> Dict[str, Any]:
         if _req_drop_step is not None
         else (6000 if str(getattr(args, "preset", "") or "").strip().lower() == "v3_rebalanced_140m" else 0)
     )
+    wsd_decay_shape = str(getattr(args, "wsd_decay_shape", "1-sqrt"))
+    wsd_decay_start, wsd_decay_steps = (
+        wsd_decay_bounds(steps, int(args.warmup_steps), float(args.wsd_decay_frac))
+        if str(args.lr_schedule).lower() == "wsd"
+        else (steps, 0)
+    )
+    save_pre_cooldown = bool(getattr(args, "save_pre_cooldown", True))
+    pre_cooldown_saved = False
+    dyn_bs_max = int(getattr(args, "dynamic_bs_max", 0) or 0)
+    target_fp_eff_bs = max(1, int(args.batch_size)) * grad_accum
+    selective_ckpt_req = bool(getattr(args, "selective_grad_checkpoint", False)) and bool(args.grad_checkpoint)
+    selective_ckpt_px_thr = int(getattr(args, "selective_ckpt_px_thr", 2_800_000) or 2_800_000)
+    selective_ckpt_full_px_thr = int(getattr(args, "selective_ckpt_full_px_thr", 4_200_000) or 4_200_000)
+    selective_ckpt_bt_thr = int(getattr(args, "selective_ckpt_bt_thr", 2560) or 2560)
+    selective_ckpt_oom_tripped = False
+    orig_cfg_grad_ckpt = bool(model.cfg.grad_checkpoint)
+    orig_bb_grad_ckpt = bool(getattr(getattr(model, "backbone", None), "grad_checkpoint", orig_cfg_grad_ckpt))
+    if selective_ckpt_req:
+        print(
+            f"[UniOMRv2 perf] selective_grad_checkpoint enabled: "
+            f"px_thr={selective_ckpt_px_thr:,}, full_px_thr={selective_ckpt_full_px_thr:,}, "
+            f"bt_thr={selective_ckpt_bt_thr}",
+            flush=True,
+        )
+    _reg_cooldown_decay = bool(getattr(args, "reg_cooldown_decay", False))
+    _raw_m_reg = model._orig_mod if hasattr(model, "_orig_mod") else model
+    _reg_dropout_modules: List[Tuple[nn.Dropout, float]] = (
+        [(_m, float(_m.p)) for _m in _raw_m_reg.modules() if isinstance(_m, nn.Dropout) and _m.p > 0.0]
+        if _reg_cooldown_decay
+        else []
+    )
+    _reg_base_rope_jitter = float(getattr(cfg, "rope_jitter", 0.0))
     try:
         for step in range(start_step + 1, steps + 1):
             t_step_start = time.perf_counter()
@@ -7811,6 +8454,17 @@ def run_train_v2(args: argparse.Namespace) -> Dict[str, Any]:
                             f"clean_frac={aug_st['clean_frac']:.3f}",
                             flush=True,
                         )
+            if _reg_cooldown_decay and step_frac > 0.85:
+                _reg_scale = max(0.0, 1.0 - (step_frac - 0.85) / 0.15)
+                for _mod, _orig_p in _reg_dropout_modules:
+                    _mod.p = _orig_p * _reg_scale
+                if hasattr(_raw_m_reg, "cfg"):
+                    _raw_m_reg.cfg.tok_dropout = float(args.tok_dropout) * _reg_scale
+                if hasattr(_raw_m_reg, "encoder"):
+                    if hasattr(_raw_m_reg.encoder, "axial_rope"):
+                        _raw_m_reg.encoder.axial_rope.rope_jitter = _reg_base_rope_jitter * _reg_scale
+                    if hasattr(_raw_m_reg.encoder, "rope2d"):
+                        _raw_m_reg.encoder.rope2d.rope_jitter = _reg_base_rope_jitter * _reg_scale
             if prog_res_sched and fp_train_ds is not None:
                 target_fp_dim = resolve_prog_res_dim(prog_res_sched, step_frac)
                 if target_fp_dim is not None and int(fp_train_ds.fullpage_max_dim) != int(target_fp_dim):
@@ -7845,11 +8499,22 @@ def run_train_v2(args: argparse.Namespace) -> Dict[str, Any]:
                 min_lr_ratio=float(args.min_lr_ratio),
                 schedule=str(args.lr_schedule),
                 wsd_decay_frac=float(args.wsd_decay_frac),
+                wsd_decay_shape=wsd_decay_shape,
             )
             lr_scale = cur_lr / max(1e-12, float(args.lr))
             opt.set_lr(lr_scale)
 
             kd_stop_frac = float(getattr(args, "kd_stop_frac", 1.0))
+            stop_frac_step = (
+                max(1, int(math.ceil(kd_stop_frac * float(steps) - 1e-12)))
+                if kd_stop_frac < 1.0
+                else 0
+            )
+            eff_kd_drop_step = (
+                min(eff_teacher_drop_step, stop_frac_step)
+                if (eff_teacher_drop_step > 0 and stop_frac_step > 0)
+                else (eff_teacher_drop_step if eff_teacher_drop_step > 0 else stop_frac_step)
+            )
             hit_drop_step = eff_teacher_drop_step > 0 and step >= eff_teacher_drop_step
             hit_stop_frac = kd_stop_frac < 1.0 and (float(step) / float(max(1, steps))) >= kd_stop_frac
             if hit_drop_step or hit_stop_frac:
@@ -7866,10 +8531,15 @@ def run_train_v2(args: argparse.Namespace) -> Dict[str, Any]:
                 cur_kd_alpha = 0.0
             else:
                 cur_kd_alpha = kd_alpha_for_step(
-                    step, steps, float(args.kd_alpha), anneal_last_frac=0.25
+                    step,
+                    steps,
+                    float(args.kd_alpha),
+                    anneal_last_frac=0.25,
+                    teacher_drop_step=eff_kd_drop_step,
                 ) if (teacher_v1 is not None or teacher_cache is not None) else 0.0
 
             step_is_fp = _step_is_fullpage(step)
+            use_dyn_step = bool(step_is_fp and dyn_bs_max > 1 and use_real_data)
             step_ga = grad_accum if step_is_fp else strip_grad_accum
             inv_ga = 1.0 / float(step_ga)
 
@@ -7880,8 +8550,10 @@ def run_train_v2(args: argparse.Namespace) -> Dict[str, Any]:
             last_n_out = 0
             last_kind = args.curriculum
             oom_hit = False
+            accum_samples = 0
+            micro = 0
 
-            for micro in range(step_ga):
+            while (accum_samples < target_fp_eff_bs) if use_dyn_step else (micro < step_ga):
                 _t_d0 = time.perf_counter()
                 (
                     images,
@@ -7900,11 +8572,22 @@ def run_train_v2(args: argparse.Namespace) -> Dict[str, Any]:
                     step, micro, want_fp=step_is_fp
                 )
                 step_data_wait_s += time.perf_counter() - _t_d0
+                micro_bs = max(1, int(images.shape[0]))
+                micro_w = (float(micro_bs) / float(target_fp_eff_bs)) if use_dyn_step else inv_ga
                 cs_kl_w = float(getattr(args, "cross_style_kl_weight", 0.0) or 0.0)
                 if cs_kl_w > 0.0 and batch_paired_images is None:
                     raise ValueError(
                         "--cross-style-kl-weight > 0 requires paired-view batches "
                         "('paired_images' key in batch), got None! Refusing silent no-op."
+                    )
+                if selective_ckpt_req and (not selective_ckpt_oom_tripped):
+                    _apply_selective_grad_checkpoint(
+                        model,
+                        images,
+                        seq,
+                        px_thr=selective_ckpt_px_thr,
+                        full_px_thr=selective_ckpt_full_px_thr,
+                        bt_thr=selective_ckpt_bt_thr,
                     )
                 try:
                     use_rlvr_step = (
@@ -7932,7 +8615,7 @@ def run_train_v2(args: argparse.Namespace) -> Dict[str, Any]:
                             use_bf16=use_bf16,
                             device=device,
                         )
-                        (rlvr_losses["loss"] * inv_ga).backward()
+                        (rlvr_losses["loss"] * micro_w).backward()
                         with torch.no_grad():
                             zero_s = rlvr_losses["loss"].new_zeros((), dtype=torch.float32)
                             acc_t.add_(
@@ -7944,12 +8627,14 @@ def run_train_v2(args: argparse.Namespace) -> Dict[str, Any]:
                                         for k_name in _acc_keys
                                     ]
                                 ),
-                                alpha=inv_ga,
+                                alpha=micro_w,
                             )
                         rinfo = rlvr_stats["router_info"]
                         last_n_in = int(rinfo["n_in"])
                         last_n_out = int(rinfo["n_out"])
                         last_kind = f"{kind}+rlvr"
+                        accum_samples += micro_bs
+                        micro += 1
                         del rlvr_losses, rlvr_stats, images, seq
                         continue
                     losses, out = forward_and_loss_v2(
@@ -7964,6 +8649,7 @@ def run_train_v2(args: argparse.Namespace) -> Dict[str, Any]:
                         kd_beta=float(args.kd_beta),
                         kd_temp=float(args.kd_temp),
                         kd_teacher_ce_cap=kd_teacher_ce_cap,
+                        kd_rel_adv_margin=kd_rel_adv_margin,
                         kd_hw_scale=kd_hw_scale,
                         kd_prob=float(getattr(args, "kd_prob", 1.0)),
                         teacher_max_dim=int(getattr(args, "teacher_max_dim", 0)),
@@ -8006,7 +8692,7 @@ def run_train_v2(args: argparse.Namespace) -> Dict[str, Any]:
                         use_bf16=use_bf16,
                         device=device,
                     )
-                    (losses["loss"] * inv_ga).backward()
+                    (losses["loss"] * micro_w).backward()
                     with torch.no_grad():
                         zero_s = losses["loss"].new_zeros((), dtype=torch.float32)
                         acc_t.add_(
@@ -8016,27 +8702,49 @@ def run_train_v2(args: argparse.Namespace) -> Dict[str, Any]:
                                     for k_name in _acc_keys
                                 ]
                             ),
-                            alpha=inv_ga,
+                            alpha=micro_w,
                         )
                     rinfo = out["router_info"]
                     last_n_in = int(rinfo["n_in"])
                     last_n_out = int(rinfo["n_out"])
                     last_kind = kind
+                    accum_samples += micro_bs
+                    micro += 1
                     del losses, out, images, seq, batch_paired_images
                 except Exception as e:
                     if device.type == "cuda" and "out of memory" in str(e).lower():
                         print(f"  [WARN OOM skip] step {step} micro {micro} kind={kind}", flush=True)
+                        if selective_ckpt_req and not selective_ckpt_oom_tripped:
+                            selective_ckpt_oom_tripped = True
+                            print(
+                                "  [WARN selective_grad_checkpoint] OOM detected; permanently ratcheting "
+                                "back to full grad_checkpoint=True for remaining steps.",
+                                flush=True,
+                            )
                         oom_hit = True
                         opt.zero_grad(set_to_none=True)
                         torch.cuda.empty_cache()
                         break
                     raise
+                finally:
+                    if selective_ckpt_req:
+                        model.cfg.grad_checkpoint = orig_cfg_grad_ckpt
+                        if hasattr(model, "backbone") and hasattr(model.backbone, "grad_checkpoint"):
+                            model.backbone.grad_checkpoint = orig_bb_grad_ckpt
+
+            if (not oom_hit) and use_dyn_step and accum_samples > 0 and accum_samples != target_fp_eff_bs:
+                # Exact gradient & loss renormalization on rare epoch-tail remainder steps.
+                _renorm = float(target_fp_eff_bs) / float(accum_samples)
+                _g_list = [p.grad for p in model.parameters() if p.grad is not None]
+                if _g_list:
+                    torch._foreach_mul_(_g_list, _renorm)
+                acc_t.mul_(_renorm)
 
             skipped_step = oom_hit
             gn_step_t = zero_gn_pair_t
             if not skipped_step:
-                if grad_clip > 0.0:
-                    gn_tensors = opt.clip_grad_norm_tensors_(grad_clip)
+                if grad_clip > 0.0 or muon_grad_clip > 0.0:
+                    gn_tensors = opt.clip_grad_norm_tensors_(grad_clip, muon_max_norm=muon_grad_clip)
                     gn_step_t = torch.stack(
                         [
                             gn_tensors.get("grad_norm_muon", zero_gn_scalar_t).float(),
@@ -8044,12 +8752,13 @@ def run_train_v2(args: argparse.Namespace) -> Dict[str, Any]:
                         ]
                     )
                 else:
-                    _grads = [p for p in model.parameters() if p.grad is not None]
-                    if _grads:
-                        _tot_gn = torch.nn.utils.clip_grad_norm_(_grads, float("inf")).float()
-                        gn_step_t = torch.stack([zero_gn_scalar_t, _tot_gn])
-                    else:
-                        gn_step_t = zero_gn_pair_t
+                    gn_tensors = opt.clip_grad_norm_tensors_(float("inf"), muon_max_norm=float("inf"))
+                    gn_step_t = torch.stack(
+                        [
+                            gn_tensors.get("grad_norm_muon", zero_gn_scalar_t).float(),
+                            gn_tensors.get("grad_norm_adamw", zero_gn_scalar_t).float(),
+                        ]
+                    )
 
                 # Check gradient finiteness every optimizer step (< 0.05 ms D2H bool sync)
                 # to prevent irreversible weight/optimizer/EMA NaN corruption in CUDA BF16.
@@ -8081,7 +8790,16 @@ def run_train_v2(args: argparse.Namespace) -> Dict[str, Any]:
                     last_empty_cache_step = step
 
                 if gpu_ema is not None:
-                    gpu_ema.update(model, step)
+                    cur_ema_decay = compute_ema_decay_for_step(
+                        step=step,
+                        total_steps=steps,
+                        warmup_steps=int(args.warmup_steps),
+                        base_decay=gpu_ema_decay,
+                        cooldown_decay=gpu_ema_cooldown_decay,
+                        schedule=str(args.lr_schedule),
+                        wsd_decay_frac=float(args.wsd_decay_frac),
+                    )
+                    gpu_ema.update(model, step, decay=cur_ema_decay)
 
                 if perf_gate_enabled:
                     if device.type == "cuda":
@@ -8121,7 +8839,7 @@ def run_train_v2(args: argparse.Namespace) -> Dict[str, Any]:
                         strip_note = f" | strip_loss={mean_strip_loss:.4f} (n={len(strip_rows)})"
                     kd_gate_note = (
                         f", kd_gate={last_row['kd_gate_frac']:.2f}"
-                        if kd_teacher_ce_cap > 0.0
+                        if (kd_teacher_ce_cap > 0.0 or kd_rel_adv_margin is not None)
                         else ""
                     )
                     sys_y_note = (
@@ -8150,11 +8868,12 @@ def run_train_v2(args: argparse.Namespace) -> Dict[str, Any]:
                         f"(ce={last_row['ce_loss']:.4f}, mtp={last_row['mtp_loss']:.4f}, "
                         f"hog={last_row['stroke_hog_loss']:.4f}{sys_y_note}{txt_note}{bd3_note}, "
                         f"kd={last_row['kd_loss']:.4f}{kd_gate_note})"
-                        f"{gn_note}{strip_note} | tokens {last_n_in}->{last_n_out}",
+                        f"{gn_note}{strip_note} | tokens {last_n_in}->{last_n_out} "
+                        f"(ink_rec={last_row['train_ink_recall']:.3f})",
                         flush=True,
                     )
 
-            # Time-based atomic rolling checkpoint save (default every 5.0 min, async background write)
+            # Time-based atomic rolling checkpoint save (default every 20.0 min, async background write)
             if (
                 out_dir is not None
                 and save_every_sec > 0.0
@@ -8177,18 +8896,17 @@ def run_train_v2(args: argparse.Namespace) -> Dict[str, Any]:
                         copy_cpu_tensors=True,
                         preset=str(getattr(args, "preset", "") or ""),
                     )
-                    hist_snap = list(history)
                     pending_ckpt_future = ckpt_executor.submit(
                         _write_v2_latest_payloads,
                         lp,
                         lp_payload,
                         ep,
                         ep_payload,
-                        out_dir / "train_log.json",
-                        hist_snap,
+                        None,
+                        None,
                     )
                     ema_note = f" + {ep.name}" if ep is not None else ""
-                    print(f"  [autosave @ step {step}] queued async {lp.name}{ema_note} + train_log.json", flush=True)
+                    print(f"  [autosave @ step {step}] queued async {lp.name}{ema_note} (train_log.jsonl)", flush=True)
                 else:
                     lp, ep = atomic_save_v2_latest(
                         out_dir,
@@ -8201,9 +8919,53 @@ def run_train_v2(args: argparse.Namespace) -> Dict[str, Any]:
                         opt=opt,
                         preset=str(getattr(args, "preset", "") or ""),
                     )
-                    _atomic_write_json(out_dir / "train_log.json", history)
                     ema_note = f" + {ep.name}" if ep is not None else ""
-                    print(f"  [autosave @ step {step}] saved {lp.name}{ema_note} + train_log.json", flush=True)
+                    print(f"  [autosave @ step {step}] saved {lp.name}{ema_note} (train_log.jsonl)", flush=True)
+
+            # Auto-save self-contained full-state pre-cooldown snapshot at WSD decay boundary
+            if (
+                out_dir is not None
+                and (not args.dry_run)
+                and save_pre_cooldown
+                and (not pre_cooldown_saved)
+                and wsd_decay_steps > 0
+                and wsd_decay_start > 0
+                and step == wsd_decay_start
+            ):
+                pre_cooldown_saved = True
+                if ckpt_executor is not None:
+                    _wait_pending_ckpt()
+                    pc_path, pc_payload = prepare_v2_pre_cooldown_payload(
+                        out_dir,
+                        model,
+                        cfg,
+                        step=step,
+                        best_val_ser=best_val_ser,
+                        gpu_ema=gpu_ema,
+                        best_ema_ser=best_ema_ser,
+                        opt=opt,
+                        copy_cpu_tensors=True,
+                        preset=str(getattr(args, "preset", "") or ""),
+                    )
+                    pending_ckpt_future = ckpt_executor.submit(
+                        atomic_save_checkpoint,
+                        pc_path,
+                        pc_payload,
+                    )
+                    print(f"  [pre-cooldown @ step {step}] queued async {pc_path.name} (full state + EMA)", flush=True)
+                else:
+                    pc_path = atomic_save_v2_pre_cooldown(
+                        out_dir,
+                        model,
+                        cfg,
+                        step=step,
+                        best_val_ser=best_val_ser,
+                        gpu_ema=gpu_ema,
+                        best_ema_ser=best_ema_ser,
+                        opt=opt,
+                        preset=str(getattr(args, "preset", "") or ""),
+                    )
+                    print(f"  [pre-cooldown @ step {step}] saved {pc_path.name} (full state + EMA)", flush=True)
 
             # Exact global-step permanent EMA milestones (--ema-milestone-steps)
             if (
@@ -8578,11 +9340,41 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Initialize SigLIP2 vision model from config instead of downloading pretrained weights",
     )
     p.add_argument("--grad-checkpoint", action="store_true", help="Enable axial-only selective checkpointing")
+    p.add_argument(
+        "--selective-grad-checkpoint",
+        action="store_true",
+        default=False,
+        help="Idea 13: dynamically skip/restrict grad_checkpoint on small/medium micro-batches (requires --grad-checkpoint; ratchets to full on OOM)",
+    )
+    p.add_argument(
+        "--selective-ckpt-px-thr",
+        type=int,
+        default=2_800_000,
+        help="Idea 13: B*H*W pixel threshold below which backbone+encoder+decoder skip checkpointing (default: 2800000)",
+    )
+    p.add_argument(
+        "--selective-ckpt-full-px-thr",
+        type=int,
+        default=4_200_000,
+        help="Idea 13: B*H*W pixel threshold above which full selective checkpointing is forced (default: 4200000)",
+    )
+    p.add_argument(
+        "--selective-ckpt-bt-thr",
+        type=int,
+        default=2560,
+        help="Idea 13: B*T decoder token threshold above which full selective checkpointing is forced (default: 2560)",
+    )
     p.add_argument("--channels-last", action="store_true", help="Use channels_last on backbone")
     p.add_argument("--no-cudnn", action="store_true", help="Disable cuDNN (avoids cuDNN 9.10 33x conv plan recompilation stall on variable HxW shapes on Windows)")
     p.add_argument("--dropout", type=float, default=0.1)
     p.add_argument("--mixstyle-prob", type=float, default=0.3)
     p.add_argument("--tok-dropout", type=float, default=0.05)
+    p.add_argument(
+        "--reg-cooldown-decay",
+        action="store_true",
+        default=False,
+        help="Opt-in: linearly decay residual dropout, tok_dropout, and rope_jitter to 0.0 during final 15%% cooldown (step_frac > 0.85)",
+    )
     p.add_argument("--keep-ratio", type=float, default=0.40)
     p.add_argument("--dynamic-routing", action="store_true", default=True)
     p.add_argument("--no-dynamic-routing", dest="dynamic_routing", action="store_false")
@@ -8594,10 +9386,30 @@ def build_arg_parser() -> argparse.ArgumentParser:
     )
     p.add_argument("--no-adaptive-ink-target", dest="adaptive_ink_target", action="store_false")
     p.add_argument(
+        "--adaptive-k-train",
+        dest="adaptive_k_train",
+        action="store_true",
+        default=None,
+        help="EXP-U04: use content-adaptive jittered k_train matching eval dynamic routing",
+    )
+    p.add_argument("--no-adaptive-k-train", dest="adaptive_k_train", action="store_false")
+    p.add_argument(
+        "--router-ink-max-weight",
+        type=float,
+        default=None,
+        help="EXP-U04: ink_max weight in local_ink_grid = w*max + (1-w)*avg (default: None -> 0.5; Idea 15: 0.75)",
+    )
+    p.add_argument(
+        "--router-bg-percentile",
+        type=float,
+        default=None,
+        help="EXP-U04: background percentile for dynamic routing floor (default: None -> 0.10; Idea 15: 0.15)",
+    )
+    p.add_argument(
         "--max-mem-tokens",
         type=int,
         default=None,
-        help="Override preset max_mem_tokens (default: None = use preset value, e.g. 3072 for small_45m)",
+        help="Override preset max_mem_tokens (default: None = use preset value, e.g. 4096 for v3_rebalanced_140m)",
     )
     p.add_argument(
         "--n-axial-layers",
@@ -8639,8 +9451,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument(
         "--use-sys-y-aux",
         action="store_true",
-        default=False,
-        help="EXP-ARCH-03: enable SysYHead vertical-progress supervision on full-page batches (default: False)",
+        default=True,
+        help="EXP-ARCH-03: enable SysYHead vertical-progress supervision on full-page batches (default: True)",
     )
     p.add_argument("--no-use-sys-y-aux", dest="use_sys_y_aux", action="store_false")
     p.add_argument("--use-sys-count-aux", action="store_true", default=True)
@@ -8661,6 +9473,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
         type=float,
         default=0.0,
         help="Mask per-token KD to tokens where teacher CE <= cap (0.0 = disabled)",
+    )
+    p.add_argument(
+        "--kd-rel-adv-margin",
+        type=float,
+        default=None,
+        help="Optional relative-advantage KD gate: keep tokens where teacher_ce <= student_ce - margin (default None = disabled)",
     )
     p.add_argument(
         "--kd-hw-scale",
@@ -8760,24 +9578,54 @@ def build_arg_parser() -> argparse.ArgumentParser:
     )
     p.add_argument("--weight-decay", type=float, default=0.01)
     p.add_argument(
+        "--muon-weight-decay",
+        type=float,
+        default=0.03,
+        help="Decoupled weight decay for Muon 2D Transformer matrices (default 0.03)",
+    )
+    p.add_argument(
+        "--adamw-beta2",
+        type=float,
+        default=0.98,
+        help="AdamW beta2 second-moment decay (default 0.98)",
+    )
+    p.add_argument(
         "--no-decay-1d",
         action="store_true",
-        default=False,
-        help="Exclude 1D/0D params (norms, biases) and embeddings from AdamW weight decay",
+        default=True,
+        help="Exclude 1D/0D params (norms, biases, scalar gates) and embeddings from AdamW weight decay (default True)",
+    )
+    p.add_argument(
+        "--decay-1d",
+        dest="no_decay_1d",
+        action="store_false",
+        help="Opt out of --no-decay-1d and apply weight decay to 1D/0D params and embeddings",
     )
     p.add_argument(
         "--grad-clip",
         type=float,
+        default=2.0,
+        help="Max gradient norm for AdamW clip_grad_norm_ (default 2.0; <= 0 disables AdamW clipping)",
+    )
+    p.add_argument(
+        "--muon-grad-clip",
+        type=float,
         default=1.0,
-        help="Max gradient norm for clip_grad_norm_ (default 1.0; <= 0 disables clipping)",
+        help="Max gradient norm for Muon 2D clip_grad_norm_ (default 1.0; <= 0 disables Muon clipping)",
     )
     p.add_argument("--lr-schedule", choices=["wsd", "cosine"], default="wsd")
     p.add_argument("--warmup-steps", type=int, default=500)
     p.add_argument("--wsd-decay-frac", type=float, default=0.25)
+    p.add_argument(
+        "--wsd-decay-shape",
+        choices=["1-sqrt", "cosine", "linear"],
+        default="1-sqrt",
+        help="Cooldown decay shape for --lr-schedule wsd (default: '1-sqrt' per EPFL WSD scaling laws)",
+    )
     p.add_argument("--min-lr-ratio", type=float, default=0.05)
 
     # Losses, CASS, QAT, EMA, Autosave
-    p.add_argument("--mtp-loss-weight", type=float, default=0.30)
+    p.add_argument("--mtp-loss-weight", type=float, default=0.05)
     p.add_argument("--saliency-loss-weight", type=float, default=0.10)
     p.add_argument("--sys-y-loss-weight", type=float, default=0.25)
     p.add_argument(
@@ -8786,7 +9634,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
         dest="sys_staff_bar_head",
         action="store_true",
         default=False,
-        help="Opt-in EXP-V3-04 training-only SysStaffBarHead predicting (n_staves, n_bars) per <sys> (0% infer cost)",
+        help="Opt-in EXP-V3-04 training-only SysStaffBarHead predicting (n_staves, n_bars) per <sys> (0%% infer cost)",
     )
     p.add_argument(
         "--sys-staff-bar-weight",
@@ -8833,14 +9681,14 @@ def build_arg_parser() -> argparse.ArgumentParser:
         default=False,
         help="Opt-in EXP-V3-03 inference-active ~0.33M StaffGeometryField + zero-init FiLM into encoder tokens",
     )
-    p.add_argument("--sys-count-loss-weight", type=float, default=0.15)
+    p.add_argument("--sys-count-loss-weight", type=float, default=0.25)
     p.add_argument("--staff-seg-loss-weight", type=float, default=0.20)
-    p.add_argument("--stroke-hog-weight", type=float, default=0.15)
+    p.add_argument("--stroke-hog-weight", type=float, default=0.0)
     p.add_argument(
         "--text-aux-loss-weight",
         type=float,
-        default=None,
-        help="Optional override for text-aux head CE loss weight (default: None = use model cfg value)",
+        default=0.10,
+        help="Override for text-aux head CE loss weight (default: 0.10; 0.05..0.12 prevents L3 dominating music CE)",
     )
     p.add_argument(
         "--schema-mask-v1",
@@ -8861,30 +9709,30 @@ def build_arg_parser() -> argparse.ArgumentParser:
         default=2,
         help="Number of complementary masked views per step for BD3 repair loss (default: 2)",
     )
-    p.add_argument("--label-smoothing", type=float, default=0.05)
+    p.add_argument("--label-smoothing", type=float, default=0.0)
     p.add_argument(
         "--state-token-loss-weight",
         type=float,
-        default=1.0,
-        help="Per-token CE loss weight for musical state tokens (time-*, key*, clef-*, tuplet-start-*); 1.0 = unweighted",
+        default=2.5,
+        help="Per-token CE loss weight for musical state tokens (time-*, key*, clef-*, tuplet-start-*); default 2.5 (iter29)",
     )
     p.add_argument(
         "--struct-token-loss-weight",
         type=float,
-        default=1.0,
-        help="Per-token CE loss weight for structural anchors (<sys>, <staff>, bar*); 1.0 = unweighted (Iter 16 ordering supervision)",
+        default=3.0,
+        help="Per-token CE loss weight for structural anchors (<sys>, <staff>, bar*); default 3.0 (iter29 / goal.md §6.2 #3)",
     )
     p.add_argument(
         "--expr-token-loss-weight",
         type=float,
-        default=1.0,
-        help="Per-token CE loss weight for expressive tokens (dyn-*, hairpin-*, slur-*, tie-*, art-*, fermata, stacc, accent, tenuto, ottava-*); 1.0 = unweighted",
+        default=1.5,
+        help="Per-token CE loss weight for expressive tokens (dyn-*, hairpin-*, slur-*, tie-*, art-*, fermata, stacc, accent, tenuto, ottava-*); default 1.5 (iter29)",
     )
     p.add_argument(
         "--logit-z-loss-weight",
         type=float,
-        default=0.0,
-        help="PaLM/ST-MoE logit z-loss weight over valid LM target positions (default 0.0 = disabled; e.g. 1e-4)",
+        default=1e-4,
+        help="PaLM/ST-MoE logit z-loss weight over valid LM target positions (default 1e-4; 0.0 = disabled)",
     )
     p.add_argument("--cass-prob", "--cass-prob-start", dest="cass_prob", type=float, default=0.0)
     p.add_argument(
@@ -8928,8 +9776,38 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--qat-int4-last-frac", type=float, default=0.15)
     p.add_argument("--qat-int4-block-size", type=int, default=32)
     p.add_argument("--gpu-ema-decay", type=float, default=0.997)
+    p.add_argument(
+        "--gpu-ema-cooldown-decay",
+        type=float,
+        default=0.990,
+        help="Target EMA decay at end of WSD cooldown (linear anneal from --gpu-ema-decay; <= 0 disables)",
+    )
+    p.add_argument(
+        "--gpu-ema-warmup",
+        action="store_true",
+        default=True,
+        help="Enable d_step = min(decay, (1+step)/(10+step)) EMA warmup (default: True)",
+    )
+    p.add_argument(
+        "--no-gpu-ema-warmup",
+        dest="gpu_ema_warmup",
+        action="store_false",
+        help="Disable EMA decay warmup (use fixed decay from step 1)",
+    )
     p.add_argument("--gpu-ema-every", type=int, default=5)
-    p.add_argument("--save-every-minutes", type=float, default=5.0)
+    p.add_argument(
+        "--save-pre-cooldown",
+        action="store_true",
+        default=True,
+        help="Auto-save full-state pre_cooldown_step{N}.pt at the last WSD plateau step (default: True)",
+    )
+    p.add_argument(
+        "--no-save-pre-cooldown",
+        dest="save_pre_cooldown",
+        action="store_false",
+        help="Disable automatic pre-cooldown full-state snapshot",
+    )
+    p.add_argument("--save-every-minutes", type=float, default=20.0)
     p.add_argument(
         "--save-ema-milestones",
         type=int,
@@ -8975,6 +9853,18 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--batch-size", type=int, default=2)
     p.add_argument("--strip-batch-size", type=int, default=None)
     p.add_argument("--grad-accum", type=int, default=4)
+    p.add_argument(
+        "--dynamic-bs-max",
+        type=int,
+        default=0,
+        help="Idea 13: enable Dynamic2DBatchPrefetcher packing B in 1..N into exact (batch_size*grad_accum) step-groups (0 = disabled; 4 recommended on 4080S)",
+    )
+    p.add_argument(
+        "--dynamic-bs-max-bytes",
+        type=int,
+        default=14000,
+        help="Idea 13: per-micro-batch B*max_bekern_bytes budget for Dynamic2DBatchPrefetcher (default: 14000)",
+    )
     p.add_argument(
         "--strip-grad-accum",
         type=int,
@@ -9023,7 +9913,25 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--seq-len", type=int, default=64, help="Synthetic dry-run seq length")
     p.add_argument("--augment", action="store_true", default=True)
     p.add_argument("--no-augment", dest="augment", action="store_false")
-    p.add_argument("--aug-prob", type=float, default=0.75)
+    p.add_argument(
+        "--aug-prob",
+        type=float,
+        default=0.65,
+        help="Target total photo-augmented fraction (VARIANCE.md v5 65/35 parity; auto-balanced against offline *_photo.jpg share unless --no-auto-photo-balance)",
+    )
+    p.add_argument(
+        "--no-auto-photo-balance",
+        dest="auto_photo_balance",
+        action="store_false",
+        default=True,
+        help="Disable per-domain offline *_photo.jpg compensation (legacy raw conditional aug_prob)",
+    )
+    p.add_argument(
+        "--real-hw-photo-aug-prob",
+        type=float,
+        default=None,
+        help="Optional explicit phone-photo aug prob override for clean real-HW/archival domains (default: None = use effective aug_prob)",
+    )
     p.add_argument(
         "--aug-curriculum-ramp",
         action="store_true",
@@ -9076,9 +9984,9 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--stratified-fullpage", action="store_true", default=True)
     p.add_argument(
         "--stratified-preset",
-        choices=["v1", "v2", "v3", "v4_hw70", "v5_iter16_24k", "v5_iter16b_24k", "v6_hw85", "v7_hw85_full", "v8_iter20_pure", "v9_iter23", "v10_iter24", "v11_iter26", "v12_iter28", "v13_iter29"],
+        choices=["v1", "v2", "v3", "v4_hw70", "v5_iter16_24k", "v5_iter16b_24k", "v6_hw85", "v7_hw85_full", "v8_iter20_pure", "v9_iter23", "v10_iter24", "v11_iter26", "v12_iter28", "v13_iter29", "v14_iter30"],
         default=None,
-        help="Stratified full-page weight preset: v1..v12_iter28, v13_iter29 (10-bucket Iter 29 mix: 21%% legacy_printed, 11%% non_musescore_engraved, 5%% orchestral_8plus, 3%% printed_tails_perc_tab, 4%% pre_engraved, 7%% real_hw_archival, 3%% real_hw_pseudo, 26%% synth_hw_3plus, 13%% synth_hw_1_2, 7%% neg_control)",
+        help="Stratified full-page weight preset: v1..v13_iter29, v14_iter30 (11-bucket Iter 30 micro-epoch cyclic deck: 18%% legacy_printed, 13%% non_musescore_engraved, 6%% orchestral_8plus, 4%% printed_tails_perc_tab, 5%% pre_engraved, 9%% unclipped real_hw_archival, 4%% real_hw_pseudo, 6%% synth_hw_8plus, 24%% synth_hw_3plus, 8%% synth_hw_1_2, 3%% neg_control)",
     )
     p.add_argument(
         "--real-substrate-dir",
@@ -9109,8 +10017,14 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument(
         "--eval-ema-only",
         action="store_true",
-        default=False,
-        help="When gpu_ema is active, skip redundant raw-model eval decode during training",
+        default=True,
+        help="When gpu_ema is active, skip redundant raw-model eval decode during training (default: True)",
+    )
+    p.add_argument(
+        "--no-eval-ema-only",
+        dest="eval_ema_only",
+        action="store_false",
+        help="Run both raw-model and EMA eval decodes during training",
     )
     p.add_argument("--eval-max-len", type=int, default=256)
     p.add_argument("--eval-batch-size", type=int, default=None)
@@ -9148,7 +10062,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--perf-gate",
         action="store_true",
         default=False,
-        help="Log per-step timing, data-wait %, peak CUDA VRAM (MiB/GiB), and NaN/grad-norm checks",
+        help="Log per-step timing, data-wait %%, peak CUDA VRAM (MiB/GiB), and NaN/grad-norm checks",
     )
     # EXP-L1: Verifiable-Reward GRPO (100% opt-in, default False)
     p.add_argument(

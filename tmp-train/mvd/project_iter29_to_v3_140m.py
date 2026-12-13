@@ -113,6 +113,16 @@ def _pixel_unshuffle_indices(c_idx: torch.Tensor, r: int = 2) -> torch.Tensor:
     return torch.tensor(out, dtype=torch.long)
 
 
+def _complement_indices(total: int, kept: torch.Tensor) -> torch.Tensor:
+    """Return sorted indices in ``[0, total)`` not present in ``kept``."""
+    mask = torch.ones(int(total), dtype=torch.bool)
+    mask[kept] = False
+    return torch.nonzero(mask, as_tuple=False).squeeze(-1)
+
+
+WIDENED_OUTGOING_INIT_STD: float = 1e-4
+
+
 def _orthogonal_procrustes(w_target: torch.Tensor, w_source: torch.Tensor) -> torch.Tensor:
     """Return orthogonal ``R`` maximizing ``tr(w_target^T R w_source)`` (aligns ``R @ w_source`` to ``w_target``)."""
     m = w_target.float() @ w_source.float().T
@@ -267,14 +277,29 @@ def _project_backbone(
     idx_c4 = _group_indices(c4_old, c4_new, groups=16)
     idx_p2u = _pixel_unshuffle_indices(idx_c2, r=2)
 
+    new_c1 = _complement_indices(c1_new, idx_c1)
+    new_c2 = _complement_indices(c2_new, idx_c2)
+    new_c3 = _complement_indices(c3_new, idx_c3)
+    new_c4 = _complement_indices(c4_new, idx_c4)
+    new_p2u = _complement_indices(c2_new * 4, idx_p2u)
+
+    # Deterministic tiny N(0, 1e-4) init for outgoing weights reading newly widened channels
+    # (and newly widened pw2 hidden neurons). Because incoming weights/GroupNorm gammas on
+    # those channels are 0.0, Step-0 forward activations remain bit-exact while Step-1
+    # backward receives non-zero gradients instead of being trapped at a 0.0 saddle point.
+    out_gen = torch.Generator().manual_seed(140)
+
+    def _tiny_outgoing(shape: Tuple[int, ...], dtype: torch.dtype) -> torch.Tensor:
+        return (torch.randn(shape, generator=out_gen, dtype=torch.float32) * WIDENED_OUTGOING_INIT_STD).to(dtype)
+
     stage_specs = [
-        ("stage1", None, idx_c1, c1_old, c1_new, int(dst_cfg.backbone_blocks[0])),
-        ("stage2", idx_c1, idx_c2, c2_old, c2_new, int(dst_cfg.backbone_blocks[1])),
-        ("stage3", idx_c2, idx_c3, c3_old, c3_new, int(dst_cfg.backbone_blocks[2])),
-        ("stage4", idx_c3, idx_c4, c4_old, c4_new, int(dst_cfg.backbone_blocks[3])),
+        ("stage1", None, None, idx_c1, new_c1, c1_old, c1_new, int(dst_cfg.backbone_blocks[0])),
+        ("stage2", idx_c1, new_c1, idx_c2, new_c2, c2_old, c2_new, int(dst_cfg.backbone_blocks[1])),
+        ("stage3", idx_c2, new_c2, idx_c3, new_c3, c3_old, c3_new, int(dst_cfg.backbone_blocks[2])),
+        ("stage4", idx_c3, new_c3, idx_c4, new_c4, c4_old, c4_new, int(dst_cfg.backbone_blocks[3])),
     ]
 
-    for s_idx, (sname, in_idx, out_idx, c_old, c_new, n_blocks) in enumerate(stage_specs):
+    for s_idx, (sname, in_idx, in_new_idx, out_idx, out_new_idx, c_old, c_new, n_blocks) in enumerate(stage_specs):
         # Downsample conv + GroupNorm
         k_dw = f"backbone.{sname}.down.0.weight"
         sw = src_sd[k_dw]
@@ -283,6 +308,11 @@ def _project_backbone(
             dw[out_idx] = sw.to(dw.dtype)
         else:
             dw[out_idx[:, None], in_idx[None, :]] = sw.to(dw.dtype)
+            if in_new_idx is not None and in_new_idx.numel() > 0:
+                dw[out_idx[:, None], in_new_idx[None, :]] = _tiny_outgoing(
+                    (int(out_idx.numel()), int(in_new_idx.numel()), int(dw.shape[2]), int(dw.shape[3])),
+                    dw.dtype,
+                )
         dst_sd[k_dw] = dw
 
         k_gw = f"backbone.{sname}.down.1.weight"
@@ -323,6 +353,10 @@ def _project_backbone(
                 w1_dst = torch.zeros_like(dst_sd[k_pw1])
                 w2_dst = torch.zeros_like(dst_sd[k_pw2])
                 w1_dst[:, out_idx] = pw1_sel.to(w1_dst.dtype)
+                if out_new_idx.numel() > 0:
+                    w1_dst[:, out_new_idx] = _tiny_outgoing(
+                        (h_new, int(out_new_idx.numel()), 1, 1), w1_dst.dtype
+                    )
                 w2_dst[out_idx, :] = pw2_sel.to(w2_dst.dtype)
                 dst_sd[k_pw1] = w1_dst
                 dst_sd[k_pw2] = w2_dst
@@ -330,7 +364,15 @@ def _project_backbone(
                 w1_dst = torch.zeros_like(dst_sd[k_pw1])
                 w2_dst = torch.zeros_like(dst_sd[k_pw2])
                 w1_dst[:h_old, out_idx] = pw1_s.to(w1_dst.dtype)
+                if out_new_idx.numel() > 0:
+                    w1_dst[:h_old, out_new_idx] = _tiny_outgoing(
+                        (h_old, int(out_new_idx.numel()), 1, 1), w1_dst.dtype
+                    )
                 w2_dst[out_idx, :h_old] = pw2_s.to(w2_dst.dtype)
+                if h_new > h_old:
+                    w2_dst[out_idx, h_old:] = _tiny_outgoing(
+                        (int(out_idx.numel()), h_new - h_old, 1, 1), w2_dst.dtype
+                    )
                 dst_sd[k_pw1] = w1_dst
                 dst_sd[k_pw2] = w2_dst
                 pw_cos_list.append(1.0)
@@ -343,6 +385,10 @@ def _project_backbone(
         kp = f"backbone.{lat_name}.proj.weight"
         w_new = torch.zeros_like(dst_sd[kp])
         w_new[target_idx[:, None], idx_p2u[None, :]] = src_sd[kp].to(w_new.dtype)
+        if new_p2u.numel() > 0:
+            w_new[target_idx[:, None], new_p2u[None, :]] = _tiny_outgoing(
+                (int(target_idx.numel()), int(new_p2u.numel()), 1, 1), w_new.dtype
+            )
         dst_sd[kp] = w_new
 
         knw = f"backbone.{lat_name}.norm.weight"
@@ -352,6 +398,8 @@ def _project_backbone(
     # Final backbone projection (448 -> 512 placed at per-group indices g*32:g*32+28)
     w_proj = torch.zeros_like(dst_sd["backbone.proj.weight"])
     w_proj[:, idx_c4] = src_sd["backbone.proj.weight"].to(w_proj.dtype)
+    if new_c4.numel() > 0:
+        w_proj[:, new_c4] = _tiny_outgoing((int(w_proj.shape[0]), int(new_c4.numel()), 1, 1), w_proj.dtype)
     dst_sd["backbone.proj.weight"] = w_proj
 
     # out_norm (768 -> 768)

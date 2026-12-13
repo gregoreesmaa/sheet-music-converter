@@ -4228,6 +4228,7 @@ def compute_aug_curriculum_state(
     cooldown_start_frac: float = 0.85,
     cooldown_scale: float = 0.50,
     min_clean_frac: float = 0.35,
+    offline_photo_frac: float = 0.0,
 ) -> Dict[str, float]:
     """Compute VARIANCE.md §4.4 step-based augmentation curriculum state.
 
@@ -4269,12 +4270,25 @@ def compute_aug_curriculum_state(
         eff_prob = warmup_prob + (cap_prob - warmup_prob) * severity
 
     eff_prob = max(0.0, min(max_photo_prob, float(eff_prob)))
+    off_p = max(0.0, min(1.0, float(offline_photo_frac)))
+    if off_p > 0.0:
+        # Solve off_p + (1 - off_p) * online_p = eff_prob so total photo share <= max_photo_prob
+        rem_clean = max(1e-6, 1.0 - off_p)
+        online_prob = max(0.0, min(1.0, (eff_prob - off_p) / rem_clean))
+        online_max_photo = max(0.0, min(1.0, (max_photo_prob - off_p) / rem_clean))
+        total_clean = (1.0 - off_p) * (1.0 - online_prob)
+    else:
+        online_prob = eff_prob
+        online_max_photo = max_photo_prob
+        total_clean = 1.0 - eff_prob
     return {
         "step_frac": sf,
         "severity": float(severity),
-        "aug_prob": eff_prob,
-        "clean_frac": 1.0 - eff_prob,
-        "max_photo_prob": max_photo_prob,
+        "aug_prob": online_prob,
+        "target_total_photo_prob": eff_prob,
+        "clean_frac": total_clean,
+        "max_photo_prob": online_max_photo,
+        "offline_photo_frac": off_p,
     }
 
 
@@ -4986,7 +5000,7 @@ _REAL_HW_PHOTO_AUG_DOMAINS = frozenset(
         "pseudo_hw",
     )
 )
-_SYNTH_HW_DOMAINS = frozenset(("synth_hw", "synth_hw_3plus", "synth_hw_1_2", "hw_sim", "hw"))
+_SYNTH_HW_DOMAINS = frozenset(("synth_hw", "synth_hw_8plus", "synth_hw_3plus", "synth_hw_1_2", "hw_sim", "hw"))
 _ALL_HW_DOMAINS = _REAL_HW_PHOTO_AUG_DOMAINS | _SYNTH_HW_DOMAINS
 # Historical metal-plate pre_engraved scans receive the same non-destructive phone-photo
 # online augmentations as real_hw_gold (rotation/skew/lighting/camera-photo without double-aging).
@@ -5113,6 +5127,7 @@ def _apply_specular_glare(
 ) -> Union[Image.Image, np.ndarray]:
     """Randomized soft elliptical specular glare blobs (bounded alpha <= 0.52 so notation stays legible)."""
     is_pil = isinstance(img, Image.Image)
+    orig_mode = img.mode if is_pil else None
     arr = np.asarray(img if (not is_pil or img.mode == "RGB") else img.convert("RGB"), dtype=np.uint8)
     h, w = arr.shape[:2]
     if h < 32 or w < 32:
@@ -5158,7 +5173,10 @@ def _apply_specular_glare(
         dst = arr if (in_place and arr.flags.writeable) else arr.copy()
         _cv2.multiply(dst, keep_rgb, dst=dst, scale=1.0 / 255.0)
         _cv2.add(dst, add_full, dst=dst)
-        return Image.fromarray(dst, mode="RGB") if is_pil else dst
+        if is_pil:
+            out_im = Image.fromarray(dst, mode="RGB")
+            return out_im.convert(orig_mode) if (orig_mode is not None and orig_mode != "RGB") else out_im
+        return dst
 
     keep_full = np.asarray(
         Image.fromarray(keep_small, mode="L").resize((w, h), Image.Resampling.BILINEAR),
@@ -5169,7 +5187,10 @@ def _apply_specular_glare(
         dtype=np.float32,
     )
     dst = np.clip(arr.astype(np.float32) * keep_full + add_full, 0.0, 255.0).astype(np.uint8)
-    return Image.fromarray(dst, mode="RGB") if is_pil else dst
+    if is_pil:
+        out_im = Image.fromarray(dst, mode="RGB")
+        return out_im.convert(orig_mode) if (orig_mode is not None and orig_mode != "RGB") else out_im
+    return dst
 
 
 def _apply_usm_hdr_halo(
@@ -6191,6 +6212,7 @@ class UniFullPageDataset(Dataset):
         require_bekern_full_gt: bool = False,
         real_substrate_dir: Optional[Union[str, Path]] = None,
         real_substrate_prob: float = 0.0,
+        auto_photo_balance: bool = True,
     ) -> None:
         self.require_bekern_full_gt = bool(require_bekern_full_gt)
         self.dropped_non_bekern_full_counts: Dict[str, int] = {}
@@ -6237,6 +6259,28 @@ class UniFullPageDataset(Dataset):
         )
         self.neg_control_aug_prob = float(max(0.0, min(1.0, neg_control_aug_prob)))
         self.real_substrate_prob = float(max(0.0, min(1.0, real_substrate_prob)))
+        self.auto_photo_balance = bool(auto_photo_balance)
+        # Measure offline pre-degraded (*_photo.jpg) share globally and per domain so online
+        # augmentation preserves VARIANCE.md v5 65/35 parity instead of starving clean rows (91/9 bug).
+        _dom_tot: Dict[str, int] = {}
+        _dom_off: Dict[str, int] = {}
+        _all_off = 0
+        for _i, _e in enumerate(self.pairs):
+            if isinstance(_e, dict):
+                _p = _e["image"]
+                _d = str(_e.get("domain") or (self.domains[_i] if self.domains is not None else "")).strip().lower()
+            else:
+                _p = _e[0]
+                _d = str(_e[2] if len(_e) > 2 else (self.domains[_i] if self.domains is not None else "")).strip().lower()
+            _is_off = 1 if _is_pre_degraded_path(_p) else 0
+            _all_off += _is_off
+            _dom_tot[_d] = _dom_tot.get(_d, 0) + 1
+            _dom_off[_d] = _dom_off.get(_d, 0) + _is_off
+        self.offline_photo_frac: float = float(_all_off) / float(max(1, len(self.pairs)))
+        self.domain_offline_photo_frac: Dict[str, float] = {
+            _d: float(_dom_off.get(_d, 0)) / float(max(1, _n))
+            for _d, _n in _dom_tot.items()
+        }
         self._real_substrate_paths: List[Path] = []
         self._blend_ink_on_real_substrate: Any = None
         if self.real_substrate_prob > 0.0:
@@ -6301,8 +6345,10 @@ class UniFullPageDataset(Dataset):
         entry = self.pairs[sample_idx]
         row_layer_mask: Optional[int] = None
         row_trust_meta: Optional[Dict[str, Any]] = None
+        row_soft_meta: Optional[Dict[str, Any]] = None
         row_mask_expr: bool = False
         row_prose_gt_boxes: Optional[List[Dict[str, Any]]] = None
+        _soft_keys = ("soft_token_weights", "token_weights", "soft_measure_weights", "measure_scores", "token_logprobs")
         if isinstance(entry, dict):
             img_path = entry["image"]
             bekern_paths = entry.get("bekerns", ())
@@ -6317,6 +6363,8 @@ class UniFullPageDataset(Dataset):
                 row_layer_mask = int(entry["layer_mask"])
             if entry.get("trust_mask") is not None or entry.get("trusted_measures") is not None:
                 row_trust_meta = entry
+            if any(entry.get(k) is not None for k in _soft_keys):
+                row_soft_meta = entry
             row_mask_expr = bool(entry.get("mask_expressive_ce", False))
             if entry.get("prose_gt_boxes") is not None:
                 row_prose_gt_boxes = list(entry["prose_gt_boxes"])
@@ -6334,6 +6382,8 @@ class UniFullPageDataset(Dataset):
             if len(entry) > 5 and isinstance(entry[5], dict):
                 if entry[5].get("trust_mask") is not None or entry[5].get("trusted_measures") is not None:
                     row_trust_meta = entry[5]
+                if any(entry[5].get(k) is not None for k in _soft_keys):
+                    row_soft_meta = entry[5]
                 row_mask_expr = bool(entry[5].get("mask_expressive_ce", False))
                 if entry[5].get("prose_gt_boxes") is not None:
                     row_prose_gt_boxes = list(entry[5]["prose_gt_boxes"])
@@ -6363,27 +6413,38 @@ class UniFullPageDataset(Dataset):
                 bg_flatten=True,
             )
             arr = blended
+        dom_off_frac = (
+            float(self.domain_offline_photo_frac.get(domain, self.offline_photo_frac))
+            if self.auto_photo_balance
+            else 0.0
+        )
         if self.aug_curriculum_ramp and self._aug_step_frac_shared is not None:
             cur_st = compute_aug_curriculum_state(
                 float(self._aug_step_frac_shared[0].item()),
                 self._base_aug_prob,
                 stage="fullpage",
+                offline_photo_frac=dom_off_frac,
             )
             eff_aug_prob = float(cur_st["aug_prob"])
             eff_aug_sev: Optional[float] = float(cur_st["severity"])
             max_photo_p = float(cur_st["max_photo_prob"])
         else:
-            eff_aug_prob = self.aug_prob
+            if dom_off_frac > 0.0:
+                eff_aug_prob = max(0.0, min(1.0, (self.aug_prob - dom_off_frac) / max(1e-6, 1.0 - dom_off_frac)))
+            else:
+                eff_aug_prob = self.aug_prob
             eff_aug_sev = None
             max_photo_p = 1.0
 
         if self.augment and eff_aug_prob > 0.0:
             if not _is_pre_degraded_path(img_path):
                 if domain in _ARCHIVAL_PHOTO_AUG_DOMAINS:
+                    # Respect eff_aug_prob directly (no hard 0.60 floor that overrides low --aug-prob
+                    # or starves clean rows); explicit real_hw_photo_aug_prob still takes precedence.
                     hw_photo_p = (
                         self.real_hw_photo_aug_prob
                         if self.real_hw_photo_aug_prob is not None
-                        else max(0.60, eff_aug_prob)
+                        else eff_aug_prob
                     )
                     if self.aug_curriculum_ramp:
                         hw_photo_p = min(hw_photo_p, max_photo_p)
@@ -6538,6 +6599,17 @@ class UniFullPageDataset(Dataset):
                 )
                 if tm is not None:
                     out_sample["trust_mask"] = tm
+            if row_soft_meta is not None:
+                stw = build_soft_mplm_token_weights(
+                    out_sample["seq"],
+                    soft_token_weights=row_soft_meta.get("soft_token_weights", row_soft_meta.get("token_weights")),
+                    soft_measure_weights=row_soft_meta.get("soft_measure_weights", row_soft_meta.get("measure_scores")),
+                    token_logprobs=row_soft_meta.get("token_logprobs"),
+                    prefix_ok=bool(row_soft_meta.get("prefix_ok", True)),
+                    bekern_full=True,
+                )
+                if stw is not None:
+                    out_sample["soft_token_weights"] = stw
             if row_mask_expr:
                 out_sample["mask_expressive_ce"] = True
             if row_prose_gt_boxes is not None:
@@ -6572,6 +6644,17 @@ class UniFullPageDataset(Dataset):
             )
             if tm is not None:
                 out_sample["trust_mask"] = tm
+        if row_soft_meta is not None:
+            stw = build_soft_mplm_token_weights(
+                out_sample["seq"],
+                soft_token_weights=row_soft_meta.get("soft_token_weights", row_soft_meta.get("token_weights")),
+                soft_measure_weights=row_soft_meta.get("soft_measure_weights", row_soft_meta.get("measure_scores")),
+                token_logprobs=row_soft_meta.get("token_logprobs"),
+                prefix_ok=bool(row_soft_meta.get("prefix_ok", True)),
+                bekern_full=False,
+            )
+            if stw is not None:
+                out_sample["soft_token_weights"] = stw
         if row_mask_expr:
             out_sample["mask_expressive_ce"] = True
         if row_prose_gt_boxes is not None:
@@ -6599,7 +6682,7 @@ def classify_fullpage_bucket(img_path: Any, domain: str = "") -> str:
     ):
         return "real_hw"
     if (
-        dom in ("hw", "synth_hw", "synth_hw_3plus", "synth_hw_1_2", "hw_sim")
+        dom in ("hw", "synth_hw", "synth_hw_8plus", "synth_hw_3plus", "synth_hw_1_2", "hw_sim")
         or "hw-sim-v04" in p_str
         or "hw-sim-v05" in p_str
         or "hw-sim" in p_str
@@ -6654,10 +6737,14 @@ class StratifiedFullPageSampler:
         weights: Optional[Dict[str, float]] = None,
         epoch_size: Optional[int] = None,
         max_image_repeats: int = 0,
+        repeat_cap_exempt_buckets: Optional[Sequence[str]] = None,
     ) -> None:
         self.num_samples = len(pairs)
         self.raw_epoch_size = int(epoch_size) if epoch_size is not None else self.num_samples
         self.max_image_repeats = max(0, int(max_image_repeats))
+        self.repeat_cap_exempt_buckets: frozenset[str] = frozenset(repeat_cap_exempt_buckets or ())
+        self._bucket_decks: Dict[str, List[int]] = {}
+        self._bucket_cursors: Dict[str, int] = {}
         raw_weights = dict(STRATIFIED_FULLPAGE_WEIGHTS if weights is None else weights)
         self.buckets: Dict[str, List[int]] = {k: [] for k in raw_weights}
         for idx, entry in enumerate(pairs):
@@ -6707,8 +6794,11 @@ class StratifiedFullPageSampler:
                 if i > len(order) * (rem + 2):
                     break
         cap = int(getattr(self, "max_image_repeats", 0))
+        exempt = getattr(self, "repeat_cap_exempt_buckets", ()) or ()
         if apply_repeat_cap and cap > 0:
             for k in list(quotas.keys()):
+                if k in exempt:
+                    continue
                 n_pool = len(self.buckets.get(k, ()))
                 if n_pool > 0:
                     quotas[k] = min(quotas[k], n_pool * cap)
@@ -6758,6 +6848,49 @@ class StratifiedFullPageSampler:
             "capped_buckets": capped_buckets,
         }
 
+    def reset_decks(self) -> None:
+        """Reset persistent per-bucket cyclic decks and cursors."""
+        self._bucket_decks = {}
+        self._bucket_cursors = {}
+
+    def _draw_from_deck(self, bucket_name: str, q: int, rng: random.Random) -> List[int]:
+        """Draw ``q`` indices from ``bucket_name`` using a persistent shuffled cyclic deck.
+
+        Across any sequence of calls totaling ``N`` draws from a pool of size ``P``,
+        every item is drawn either ``floor(N / P)`` or ``ceil(N / P)`` times
+        (``max - min <= 1``), and once ``N >= P``, zero rows remain unseen.
+        """
+        pool = self.buckets.get(bucket_name, ())
+        n_pool = len(pool)
+        if q <= 0 or n_pool == 0:
+            return []
+        decks = getattr(self, "_bucket_decks", None)
+        if decks is None:
+            decks = {}
+            self._bucket_decks = decks
+        cursors = getattr(self, "_bucket_cursors", None)
+        if cursors is None:
+            cursors = {}
+            self._bucket_cursors = cursors
+
+        out: List[int] = []
+        need = int(q)
+        deck = decks.get(bucket_name)
+        pos = cursors.get(bucket_name, 0)
+        while need > 0:
+            if not deck or pos >= len(deck):
+                deck = list(pool)
+                rng.shuffle(deck)
+                decks[bucket_name] = deck
+                pos = 0
+            avail = len(deck) - pos
+            take = need if need <= avail else avail
+            out.extend(deck[pos : pos + take])
+            pos += take
+            need -= take
+        cursors[bucket_name] = pos
+        return out
+
     def sample_epoch(self, rng: random.Random) -> List[int]:
         quotas = self._compute_quotas(apply_repeat_cap=True)
         if not quotas:
@@ -6766,17 +6899,7 @@ class StratifiedFullPageSampler:
         for k, q in quotas.items():
             if q <= 0:
                 continue
-            pool = self.buckets[k]
-            n_pool = len(pool)
-            if n_pool == 0:
-                continue
-            full_cycles, rem_n = divmod(q, n_pool)
-            for _ in range(full_cycles):
-                cyc = list(pool)
-                rng.shuffle(cyc)
-                out.extend(cyc)
-            if rem_n > 0:
-                out.extend(rng.sample(pool, rem_n))
+            out.extend(self._draw_from_deck(k, q, rng))
         rng.shuffle(out)
         return out
 
@@ -7426,6 +7549,73 @@ def build_mplm_trust_mask(
     return out
 
 
+def build_soft_mplm_token_weights(
+    seq: torch.Tensor,
+    *,
+    soft_token_weights: Optional[Sequence[float]] = None,
+    soft_measure_weights: Optional[Sequence[float]] = None,
+    token_logprobs: Optional[Sequence[float]] = None,
+    prefix_ok: bool = True,
+    bekern_full: bool = True,
+) -> Optional[torch.Tensor]:
+    """Build a 1D float32 ``[T]`` soft M-PLM token weight tensor aligned to ``seq`` (incl. ``<bos>``)."""
+    t_len = int(seq.shape[0])
+    if t_len <= 0:
+        return None
+    if soft_token_weights is not None:
+        raw = (
+            soft_token_weights.to(dtype=torch.float32)
+            if isinstance(soft_token_weights, torch.Tensor)
+            else torch.tensor([float(v) for v in soft_token_weights], dtype=torch.float32)
+        ).clamp(0.0, 1.0)
+        out = torch.zeros(t_len, dtype=torch.float32)
+        out[0] = 1.0
+        if int(raw.shape[0]) == t_len:
+            out.copy_(raw)
+        elif int(raw.shape[0]) == t_len - 1:
+            out[1:] = raw
+        else:
+            n_copy = min(t_len, int(raw.shape[0]))
+            out[:n_copy] = raw[:n_copy]
+        return out
+    if soft_measure_weights is None and token_logprobs is None:
+        return None
+    import soft_mplm_weights as _mplm
+
+    id2tok: Optional[Dict[int, str]] = None
+    if bekern_full:
+        import bekern_full as _bf
+        id2tok = _bf.FULL_ID_TO_TOKEN
+    else:
+        id2tok = {int(v): str(k) for k, v in data.TOKEN_TO_ID.items()}
+    seq_list = seq.tolist()
+    if token_logprobs is not None:
+        lp_len = len(token_logprobs)
+        if lp_len == t_len:
+            w_list = _mplm.compute_soft_mplm_weights(
+                seq_list, token_logprobs=token_logprobs, prefix_ok=prefix_ok, id2tok=id2tok
+            )
+            return torch.tensor(w_list, dtype=torch.float32).clamp(0.0, 1.0)
+        elif lp_len == t_len - 1:
+            w_tail = _mplm.compute_soft_mplm_weights(
+                seq_list[1:], token_logprobs=token_logprobs, prefix_ok=prefix_ok, id2tok=id2tok
+            )
+            return torch.tensor([1.0] + list(w_tail), dtype=torch.float32).clamp(0.0, 1.0)
+        else:
+            n_m = min(t_len - 1, lp_len)
+            w_tail = _mplm.compute_soft_mplm_weights(
+                seq_list[1 : 1 + n_m], token_logprobs=list(token_logprobs)[:n_m], prefix_ok=prefix_ok, id2tok=id2tok
+            )
+            out = torch.zeros(t_len, dtype=torch.float32)
+            out[0] = 1.0
+            out[1 : 1 + len(w_tail)] = torch.tensor(w_tail, dtype=torch.float32).clamp(0.0, 1.0)
+            return out
+    w_tail = _mplm.compute_soft_mplm_weights(
+        seq_list[1:], measure_scores=soft_measure_weights, prefix_ok=prefix_ok, id2tok=id2tok
+    )
+    return torch.tensor([1.0] + list(w_tail), dtype=torch.float32).clamp(0.0, 1.0)
+
+
 def collate_uni_batch(
     samples: Sequence[Dict[str, Any]],
     fixed_hw_buckets: bool = False,
@@ -7526,6 +7716,23 @@ def collate_uni_batch(
             if t_len < max_t:
                 trust_masks[i, t_len:] = False
         out_batch["trust_masks"] = trust_masks
+    if any(s.get("soft_token_weights") is not None for s in samples):
+        soft_w = torch.ones((B, max_t), dtype=torch.float32)
+        for i, s in enumerate(samples):
+            t_len = orig_seq_len[i]
+            stw = s.get("soft_token_weights")
+            if stw is not None:
+                stw_t = (
+                    stw.to(dtype=torch.float32)
+                    if isinstance(stw, torch.Tensor)
+                    else torch.as_tensor(stw, dtype=torch.float32)
+                ).clamp(0.0, 1.0)
+                n_copy = min(t_len, int(stw_t.shape[0]))
+                soft_w[i, :t_len] = 0.0
+                soft_w[i, :n_copy] = stw_t[:n_copy]
+            if t_len < max_t:
+                soft_w[i, t_len:] = 0.0
+        out_batch["soft_token_weights"] = soft_w
     if any("mask_expressive_ce" in s for s in samples):
         out_batch["mask_expressive_ce"] = torch.tensor(
             [bool(s.get("mask_expressive_ce", False)) for s in samples],
@@ -7593,6 +7800,7 @@ def unpack_collated_batch(batch: Dict[str, Any], fallback_kind: str) -> List[Dic
     tb_inputs = batch.get("text_byte_inputs")
     tb_targets = batch.get("text_byte_targets")
     trust_masks = batch.get("trust_masks")
+    soft_token_weights = batch.get("soft_token_weights")
     mask_expr_ce = batch.get("mask_expressive_ce")
     prose_gt_boxes = batch.get("prose_gt_boxes")
     out: List[Dict[str, Any]] = []
@@ -7618,6 +7826,8 @@ def unpack_collated_batch(batch: Dict[str, Any], fallback_kind: str) -> List[Dic
         }
         if isinstance(trust_masks, torch.Tensor) and i < int(trust_masks.shape[0]):
             item["trust_mask"] = trust_masks[i, : int(sq.shape[0])]
+        if isinstance(soft_token_weights, torch.Tensor) and i < int(soft_token_weights.shape[0]):
+            item["soft_token_weights"] = soft_token_weights[i, : int(sq.shape[0])]
         if isinstance(mask_expr_ce, torch.Tensor) and i < int(mask_expr_ce.shape[0]):
             if bool(mask_expr_ce[i].item()):
                 item["mask_expressive_ce"] = True
@@ -8190,6 +8400,26 @@ def run_bench_browser(
 # Training Loop (Real Data + Cosine Schedule + Eval + --dry-run)
 # ---------------------------------------------------------------------------
 
+def wsd_decay_bounds(
+    total_steps: int,
+    warmup_steps: int,
+    wsd_decay_frac: float = 0.25,
+) -> Tuple[int, int]:
+    """Return ``(decay_start, decay_steps)`` for WSD cooldown.
+
+    Steps ``<= decay_start`` stay on the plateau; steps ``decay_start + 1 .. total_steps``
+    decay over ``decay_steps`` steps. Returns ``(total_steps, 0)`` if ``wsd_decay_frac <= 0``.
+    """
+    decay_frac = max(0.0, min(1.0, float(wsd_decay_frac)))
+    if decay_frac <= 0.0 or int(total_steps) <= 0:
+        return int(total_steps), 0
+    post_warmup = max(1, int(total_steps) - int(warmup_steps))
+    decay_steps = max(1, int(round(int(total_steps) * decay_frac)))
+    decay_steps = min(decay_steps, post_warmup)
+    decay_start = int(total_steps) - decay_steps
+    return decay_start, decay_steps
+
+
 def _lr_for_step(
     step: int,
     total_steps: int,
@@ -8198,20 +8428,25 @@ def _lr_for_step(
     min_lr_ratio: float = 0.05,
     schedule: str = "cosine",
     wsd_decay_frac: float = 0.25,
+    wsd_decay_shape: str = "cosine",
 ) -> float:
     if warmup_steps > 0 and step <= warmup_steps:
         return base_lr * (float(step) / float(max(1, warmup_steps)))
     if str(schedule).lower() == "wsd":
-        decay_frac = max(0.0, min(1.0, float(wsd_decay_frac)))
-        post_warmup = max(1, total_steps - warmup_steps)
-        decay_steps = max(1, int(round(total_steps * decay_frac)))
-        decay_steps = min(decay_steps, post_warmup)
-        decay_start = total_steps - decay_steps
-        if step <= decay_start:
+        decay_start, decay_steps = wsd_decay_bounds(total_steps, warmup_steps, wsd_decay_frac)
+        if decay_steps <= 0 or step <= decay_start:
             return base_lr
         d_prog = float(step - decay_start) / float(max(1, decay_steps))
         d_prog = min(1.0, max(0.0, d_prog))
-        decay_factor = 0.5 * (1.0 + math.cos(math.pi * d_prog))
+        shape = str(wsd_decay_shape).strip().lower()
+        if shape == "1-sqrt":
+            decay_factor = 1.0 - math.sqrt(d_prog)
+        elif shape == "cosine":
+            decay_factor = 0.5 * (1.0 + math.cos(math.pi * d_prog))
+        elif shape == "linear":
+            decay_factor = 1.0 - d_prog
+        else:
+            raise ValueError(f"Unsupported wsd_decay_shape={wsd_decay_shape!r} (expected '1-sqrt', 'cosine', or 'linear')")
         return base_lr * (min_lr_ratio + (1.0 - min_lr_ratio) * decay_factor)
     progress = float(step - warmup_steps) / float(max(1, total_steps - warmup_steps))
     progress = min(1.0, max(0.0, progress))
@@ -8289,10 +8524,20 @@ class CPUEmaTeacher:
 class GPUEmaShadow:
     """Lightweight device-resident EMA shadow state_dict updated every ``update_every`` steps."""
 
-    def __init__(self, model: nn.Module, decay: float = 0.997, update_every: int = 5) -> None:
+    def __init__(
+        self,
+        model: nn.Module,
+        decay: float = 0.997,
+        update_every: int = 5,
+        use_warmup: bool = False,
+    ) -> None:
         self.decay = float(decay)
         self.update_every = max(1, int(update_every))
+        self.use_warmup = bool(use_warmup)
         self.decay_eff = self.decay ** self.update_every
+        self._last_step: Optional[int] = None
+        self.last_decay: float = self.decay
+        self.last_decay_eff: float = self.decay_eff
         self.shadow: Dict[str, torch.Tensor] = {
             k: v.detach().clone()
             for k, v in model.state_dict().items()
@@ -8320,12 +8565,18 @@ class GPUEmaShadow:
                 self._nonfloat_pairs.append((tgt, src))
 
     @torch.no_grad()
-    def update(self, model: nn.Module, step: int) -> bool:
+    def update(self, model: nn.Module, step: int, decay: Optional[float] = None) -> bool:
         if step % self.update_every != 0:
             return False
         if id(model) != self._model_id:
             self._bind_model(model)
-        d = self.decay_eff
+        base_d = self.decay if decay is None else float(max(0.0, min(0.99999, decay)))
+        d_step = min(base_d, (1.0 + float(step)) / (10.0 + float(step))) if self.use_warmup else base_d
+        delta = self.update_every if self._last_step is None else max(1, int(step) - int(self._last_step))
+        d = d_step ** delta
+        self._last_step = int(step)
+        self.last_decay = float(d_step)
+        self.last_decay_eff = float(d)
         if self._float_shadow:
             torch._foreach_lerp_(self._float_shadow, self._float_model, 1.0 - d)
         for tgt, src in self._nonfloat_pairs:
@@ -8340,7 +8591,7 @@ class GPUEmaShadow:
         return {k: v.detach().cpu() for k, v in self.shadow.items()}
 
     @torch.no_grad()
-    def load_state_dict(self, sd: Dict[str, torch.Tensor]) -> None:
+    def load_state_dict(self, sd: Dict[str, torch.Tensor], step: Optional[int] = None) -> None:
         """Restore EMA shadow weights onto each shadow tensor's target device and dtype."""
         for k, tgt in self.shadow.items():
             if k in sd:
@@ -8348,6 +8599,7 @@ class GPUEmaShadow:
                 if src.shape == tgt.shape:
                     tgt.copy_(src)
         self._model_id = -1
+        self._last_step = int(step) if step is not None else None
 
     @contextlib.contextmanager
     def swap_into(self, model: nn.Module, qat_ctrl: Optional[QATInt4Controller] = None) -> Iterator[None]:
@@ -8664,6 +8916,10 @@ def run_train(args: argparse.Namespace, cfg: UniOMRConfig) -> Dict[str, Any]:
     strip_val_ds: Optional[UniStripDataset] = None
     hw_strip_val_ds: Optional[UniStripDataset] = None
     fullpage_val_ds: Optional[UniFullPageDataset] = None
+    strip_train_ds: Optional[UniStripDataset] = None
+    hw_train_ds: Optional[UniStripDataset] = None
+    fp_train_ds: Optional[UniFullPageDataset] = None
+    aug_curr_ramp = bool(getattr(args, "aug_curriculum_ramp", False))
     prefetchers: List[AsyncThreadPrefetcher] = []
 
     use_real_data = (not args.dry_run) and (

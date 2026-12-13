@@ -584,6 +584,11 @@ class UniOMRv2Config:
 
     # Opt-in interior-percentile dark-border thresholding in InkTokenRouterV2 (default False for parity)
     percentile_border_thr: bool = False
+    # EXP-U04 (Idea 15): opt-in thin-symbol saliency pooling, bg percentile, and jittered adaptive k_train
+    router_ink_max_weight: float = 0.5
+    router_bg_percentile: float = 0.10
+    adaptive_k_train: bool = False
+    adaptive_k_train_jitter: Tuple[float, float] = (0.85, 1.25)
     # Phase 4: opt-in 11-class ProseLayoutHead on encoder p3.detach() + Two-Gear scale embeddings (default False for parity)
     use_prose_layout_head: bool = False
     use_scale_id_emb: bool = False
@@ -678,6 +683,13 @@ class UniOMRv2Config:
         )
         self.staff_geometry_field = bool(self.staff_geometry_field)
         self.percentile_border_thr = bool(self.percentile_border_thr)
+        self.router_ink_max_weight = float(max(0.0, min(1.0, self.router_ink_max_weight)))
+        self.router_bg_percentile = float(max(0.0, min(0.5, self.router_bg_percentile)))
+        self.adaptive_k_train = bool(self.adaptive_k_train)
+        _j_lo, _j_hi = (float(self.adaptive_k_train_jitter[0]), float(self.adaptive_k_train_jitter[1]))
+        if _j_lo <= 0.0 or _j_hi < _j_lo:
+            raise ValueError(f"adaptive_k_train_jitter must satisfy 0 < lo <= hi, got {self.adaptive_k_train_jitter}")
+        self.adaptive_k_train_jitter = (_j_lo, _j_hi)
 
     def resolved_pad_id(self) -> int:
         """Return explicit ``pad_id`` if set, else bekern-full/legacy fallback."""
@@ -1660,7 +1672,8 @@ class AxialEncoderLayer(nn.Module):
         self.norm_col = RMSNorm(d_model)
         self.col_attn = _SelfAttention(d_model, n_heads)
         self.norm_ffn = RMSNorm(d_model)
-        self.ffn = SwiGLU(d_model, d_ff, dropout=dropout)
+        # Residual self.drop already wraps self.ffn(...); pass dropout=0.0 to avoid double-dropout.
+        self.ffn = SwiGLU(d_model, d_ff, dropout=0.0)
         self.drop = nn.Dropout(dropout)
 
     def forward(
@@ -1805,6 +1818,10 @@ class InkTokenRouterV2(nn.Module):
         adaptive_ink_target: bool = True,
         patch_stride_hw: Tuple[int, int] = (16, 16),
         percentile_border_thr: bool = False,
+        ink_max_weight: float = 0.5,
+        bg_percentile: float = 0.10,
+        adaptive_k_train: bool = False,
+        adaptive_k_train_jitter: Tuple[float, float] = (0.85, 1.25),
     ) -> None:
         super().__init__()
         if not (0.0 < keep_ratio <= 1.0):
@@ -1829,6 +1846,13 @@ class InkTokenRouterV2(nn.Module):
         self.adaptive_ink_target = bool(adaptive_ink_target)
         self.patch_stride_hw: Tuple[int, int] = (int(patch_stride_hw[0]), int(patch_stride_hw[1]))
         self.percentile_border_thr: bool = bool(percentile_border_thr)
+        self.ink_max_weight: float = float(max(0.0, min(1.0, ink_max_weight)))
+        self.bg_percentile: float = float(max(0.0, min(0.5, bg_percentile)))
+        self.adaptive_k_train: bool = bool(adaptive_k_train)
+        self.adaptive_k_train_jitter: Tuple[float, float] = (
+            float(adaptive_k_train_jitter[0]),
+            float(adaptive_k_train_jitter[1]),
+        )
 
         hidden = max(32, int(router_hidden))
         self.saliency_net = nn.Sequential(
@@ -1863,6 +1887,7 @@ class InkTokenRouterV2(nn.Module):
         patch_stride_hw: Tuple[int, int] = (16, 16),
         percentile_border_thr: bool = False,
         content_hw_px: Optional[torch.Tensor] = None,
+        ink_max_weight: float = 0.5,
     ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """Compute edge-connected dark-border-masked high-pass ink map and soft paper_gate.
 
@@ -1898,15 +1923,26 @@ class InkTokenRouterV2(nn.Module):
         valid_px: Optional[torch.Tensor] = None
         hc_t: Optional[torch.Tensor] = None
         wc_t: Optional[torch.Tensor] = None
+        hc_list: Optional[List[int]] = None
+        wc_list: Optional[List[int]] = None
         has_px_pad = False
         if content_hw_px is not None:
-            chw = content_hw_px.to(device=luma.device, dtype=torch.long)
-            if chw.ndim == 1:
-                chw = chw.unsqueeze(0).expand(B_img, -1)
-            hc_t = chw[:, 0].clamp(min=1, max=_lh)
-            wc_t = chw[:, 1].clamp(min=1, max=_lw)
-            has_px_pad = bool((hc_t < _lh).any().item() or (wc_t < _lw).any().item())
+            chw_cpu = (
+                content_hw_px.detach().to(device="cpu", dtype=torch.long)
+                if isinstance(content_hw_px, torch.Tensor)
+                else torch.as_tensor(content_hw_px, dtype=torch.long)
+            )
+            if chw_cpu.ndim == 1:
+                chw_cpu = chw_cpu.unsqueeze(0).expand(B_img, -1)
+            hc_cpu = chw_cpu[:, 0].clamp(min=1, max=_lh)
+            wc_cpu = chw_cpu[:, 1].clamp(min=1, max=_lw)
+            hc_list = [int(v) for v in hc_cpu.tolist()]
+            wc_list = [int(v) for v in wc_cpu.tolist()]
+            has_px_pad = any(h < _lh for h in hc_list) or any(w < _lw for w in wc_list)
             if has_px_pad:
+                nb_chw = luma.device.type == "cuda"
+                hc_t = hc_cpu.to(device=luma.device, non_blocking=nb_chw)
+                wc_t = wc_cpu.to(device=luma.device, non_blocking=nb_chw)
                 yy = torch.arange(_lh, device=luma.device, dtype=torch.long).view(1, 1, _lh, 1)
                 xx = torch.arange(_lw, device=luma.device, dtype=torch.long).view(1, 1, 1, _lw)
                 valid_px = (yy < hc_t.view(B_img, 1, 1, 1)) & (xx < wc_t.view(B_img, 1, 1, 1))
@@ -1939,11 +1975,11 @@ class InkTokenRouterV2(nn.Module):
                 p90 = torch.kthvalue(lflat, k=k90, dim=1).values.view(-1, 1, 1, 1)
             return torch.clamp(0.65 * p90, min=0.05, max=0.22), torch.clamp(0.85 * p90, min=0.05, max=0.35)
 
-        if has_px_pad and hc_t is not None and wc_t is not None:
+        if has_px_pad and hc_list is not None and wc_list is not None:
             d_list: List[torch.Tensor] = []
             b_list: List[torch.Tensor] = []
             for bi in range(B_img):
-                dt_b, bt_b = _compute_thresholds(luma[bi : bi + 1, :, : int(hc_t[bi].item()), : int(wc_t[bi].item())])
+                dt_b, bt_b = _compute_thresholds(luma[bi : bi + 1, :, : hc_list[bi], : wc_list[bi]])
                 d_list.append(dt_b)
                 b_list.append(bt_b)
             dark_thr = torch.cat(d_list, dim=0)
@@ -2022,7 +2058,8 @@ class InkTokenRouterV2(nn.Module):
             ink_max = F.adaptive_max_pool2d(local_ink, (h_p, w_p))
             ink_avg = F.adaptive_avg_pool2d(local_ink, (h_p, w_p))
             paper_grid_f = F.adaptive_avg_pool2d(paper_px, (h_p, w_p))
-        local_ink_grid = ink_max.mul_(0.5).add_(ink_avg, alpha=0.5)
+        w_max = float(max(0.0, min(1.0, ink_max_weight)))
+        local_ink_grid = ink_max.mul_(w_max).add_(ink_avg, alpha=(1.0 - w_max))
 
         effective_paper = (paper_grid_f > 0.5).detach()
         if has_px_pad and hc_t is not None and wc_t is not None:
@@ -2057,16 +2094,23 @@ class InkTokenRouterV2(nn.Module):
         wp_list: Optional[List[int]] = None
         has_grid_pad = False
         if content_hw_px is not None and not torch.onnx.is_in_onnx_export():
-            chw = content_hw_px.to(device=feat_2d.device, dtype=torch.long)
-            if chw.ndim == 1:
-                chw = chw.unsqueeze(0).expand(B, -1)
+            chw_cpu = (
+                content_hw_px.detach().to(device="cpu", dtype=torch.long)
+                if isinstance(content_hw_px, torch.Tensor)
+                else torch.as_tensor(content_hw_px, dtype=torch.long)
+            )
+            if chw_cpu.ndim == 1:
+                chw_cpu = chw_cpu.unsqueeze(0).expand(B, -1)
             sh, sw = self.patch_stride_hw
-            hp_t = ((chw[:, 0] + sh - 1) // sh).clamp(min=1, max=H_p)
-            wp_t = ((chw[:, 1] + sw - 1) // sw).clamp(min=1, max=W_p)
-            has_grid_pad = bool((hp_t < H_p).any().item() or (wp_t < W_p).any().item())
+            hp_cpu = ((chw_cpu[:, 0] + sh - 1) // sh).clamp(min=1, max=H_p)
+            wp_cpu = ((chw_cpu[:, 1] + sw - 1) // sw).clamp(min=1, max=W_p)
+            hp_list = [int(v) for v in hp_cpu.tolist()]
+            wp_list = [int(v) for v in wp_cpu.tolist()]
+            has_grid_pad = any(hp < H_p for hp in hp_list) or any(wp < W_p for wp in wp_list)
             if has_grid_pad:
-                hp_list = [int(hp_t[b].item()) for b in range(B)]
-                wp_list = [int(wp_t[b].item()) for b in range(B)]
+                nb_chw = feat_2d.device.type == "cuda"
+                hp_t = hp_cpu.to(device=feat_2d.device, non_blocking=nb_chw)
+                wp_t = wp_cpu.to(device=feat_2d.device, non_blocking=nb_chw)
                 gy = torch.arange(H_p, device=feat_2d.device, dtype=torch.long).view(1, 1, H_p, 1)
                 gx = torch.arange(W_p, device=feat_2d.device, dtype=torch.long).view(1, 1, 1, W_p)
                 valid_grid = (gy < hp_t.view(B, 1, 1, 1)) & (gx < wp_t.view(B, 1, 1, 1))
@@ -2121,6 +2165,7 @@ class InkTokenRouterV2(nn.Module):
                 patch_stride_hw=self.patch_stride_hw,
                 percentile_border_thr=bool(getattr(self, "percentile_border_thr", False)),
                 content_hw_px=content_hw_px,
+                ink_max_weight=float(getattr(self, "ink_max_weight", 0.5)),
             )
             local_ink_grid = local_ink_grid_f32.to(saliency_logits.dtype)
             paper_gate = paper_gate.to(saliency_logits.dtype)
@@ -2204,30 +2249,34 @@ class InkTokenRouterV2(nn.Module):
             v_flat = valid_grid.flatten(1)  # (B, N)
             score_sel = score_flat.masked_fill(~v_flat, float("-inf"))
             active_thr = self.active_eval_saliency_thr
+            q_bg = float(getattr(self, "bg_percentile", 0.10))
+            use_adaptive_k = self.dynamic_routing and keep_ratio_override is None and (
+                (not self.training) or bool(getattr(self, "adaptive_k_train", False))
+            )
             train_keep_ratio = float(self.max_keep_ratio if self.dynamic_routing else self.keep_ratio)
 
-            if self.dynamic_routing and keep_ratio_override is None and not self.training:
+            if use_adaptive_k:
                 with torch.no_grad():
                     if paper_mask_grid is not None:
                         sf = score_flat.float()
-                        flat_paper_p10 = paper_mask_grid.flatten(1)
-                        sorted_sc, _ = sf.masked_fill(~flat_paper_p10, float("inf")).sort(dim=1)
-                        n_valid_p10 = flat_paper_p10.sum(dim=1)
-                        pos10 = (n_valid_p10 - 1).clamp(min=0).to(torch.float32) * 0.10
-                        lo10 = pos10.floor().to(torch.long)
-                        hi10 = pos10.ceil().to(torch.long)
-                        frac10 = (pos10 - lo10.to(torch.float32)).unsqueeze(1)
-                        v_lo10 = sorted_sc.gather(1, lo10.unsqueeze(1))
-                        v_hi10 = sorted_sc.gather(1, hi10.unsqueeze(1))
-                        q10_masked = v_lo10 + frac10 * (v_hi10 - v_lo10)
-                        p10_all = q10_masked.to(score_flat.dtype)
+                        flat_paper_p = paper_mask_grid.flatten(1)
+                        sorted_sc, _ = sf.masked_fill(~flat_paper_p, float("inf")).sort(dim=1)
+                        n_valid_p = flat_paper_p.sum(dim=1)
+                        pos_p = (n_valid_p - 1).clamp(min=0).to(torch.float32) * q_bg
+                        lo_p = pos_p.floor().to(torch.long)
+                        hi_p = pos_p.ceil().to(torch.long)
+                        frac_p = (pos_p - lo_p.to(torch.float32)).unsqueeze(1)
+                        v_lo_p = sorted_sc.gather(1, lo_p.unsqueeze(1))
+                        v_hi_p = sorted_sc.gather(1, hi_p.unsqueeze(1))
+                        q_masked = v_lo_p + frac_p * (v_hi_p - v_lo_p)
+                        p_bg_all = q_masked.to(score_flat.dtype)
                     else:
-                        p10_list = [
-                            torch.quantile(score_flat[b][v_flat[b]].float(), 0.10).view(1, 1).to(score_flat.dtype)
+                        p_bg_list = [
+                            torch.quantile(score_flat[b][v_flat[b]].float(), q_bg).view(1, 1).to(score_flat.dtype)
                             for b in range(B)
                         ]
-                        p10_all = torch.cat(p10_list, dim=0)
-                    above_all = ((score_flat > (p10_all + active_thr)) & v_flat).sum(dim=1)
+                        p_bg_all = torch.cat(p_bg_list, dim=0)
+                    above_all = ((score_flat > (p_bg_all + active_thr)) & v_flat).sum(dim=1)
             else:
                 above_all = None
 
@@ -2237,6 +2286,7 @@ class InkTokenRouterV2(nn.Module):
             per_kidx_ext: List[torch.Tensor] = []
             valid_lens: List[int] = []
             k_kept_list: List[int] = []
+            ink_rec_tensors: List[torch.Tensor] = []
             bg_q_proj_1 = (
                 F.linear(self.bg_queries, self.bg_key_proj.weight.t()).to(tokens_flat.dtype) * self._inv_sqrt_d
             )
@@ -2246,13 +2296,20 @@ class InkTokenRouterV2(nn.Module):
                 hp_b, wp_b = hp_list[b], wp_list[b]
                 n_b = hp_b * wp_b
                 if self.dynamic_routing and keep_ratio_override is None:
-                    if self.training:
-                        k_b = min(max(int(math.ceil(n_b * self.max_keep_ratio)), 1), min(n_b, max_kept_cap))
-                    else:
+                    if use_adaptive_k:
                         assert above_all is not None
                         k_min_b = max(1, int(math.ceil(n_b * self.min_keep_ratio)))
                         k_max_b = max(k_min_b, min(n_b, int(math.ceil(n_b * self.max_keep_ratio))))
-                        k_b = max(k_min_b, min(k_max_b, int(above_all[b].item())))
+                        k_raw_b = int(above_all[b].item())
+                        if self.training:
+                            j_lo, j_hi = self.adaptive_k_train_jitter
+                            j_b = float(torch.empty((), device="cpu").uniform_(j_lo, j_hi).item())
+                            k_raw_b = int(round(k_raw_b * j_b))
+                            k_b = min(max(k_min_b, min(k_max_b, k_raw_b)), min(n_b, max_kept_cap))
+                        else:
+                            k_b = max(k_min_b, min(k_max_b, k_raw_b))
+                    else:
+                        k_b = min(max(int(math.ceil(n_b * self.max_keep_ratio)), 1), min(n_b, max_kept_cap))
                 else:
                     k_b = max(1, min(n_b, int(math.ceil(n_b * ratio))))
 
@@ -2271,6 +2328,7 @@ class InkTokenRouterV2(nn.Module):
                     per_kidx_ext.append(valid_pos_b)
                     valid_lens.append(n_b)
                     k_kept_list.append(n_b)
+                    ink_rec_tensors.append(feat_2d.new_ones((), dtype=torch.float32))
                 else:
                     kb_eff = max(1, min(k_b, n_b - 1 if n_b > 1 else 1, max_kept_cap))
                     _, topk_local = torch.topk(sc_b.detach(), k=kb_eff, dim=0, largest=True, sorted=False)
@@ -2281,9 +2339,24 @@ class InkTokenRouterV2(nn.Module):
                     kept_coords_b = coords_b.index_select(0, kept_local)
                     kept_global_b = valid_pos_b.index_select(0, kept_local)
 
+                    k_mask_b = torch.zeros(n_b, device=feat_2d.device, dtype=torch.bool)
+                    k_mask_b.scatter_(0, kept_local, True)
+                    if ink_target is not None:
+                        with torch.no_grad():
+                            tgt_b = ink_target[b].flatten().index_select(0, valid_pos_b) > 0.5
+                            n_ink_b = tgt_b.sum()
+                            kept_ink_b = (tgt_b & k_mask_b).sum()
+                            ink_rec_tensors.append(
+                                torch.where(
+                                    n_ink_b > 0,
+                                    kept_ink_b.float() / n_ink_b.clamp(min=1).float(),
+                                    feat_2d.new_ones((), dtype=torch.float32),
+                                )
+                            )
+                    else:
+                        ink_rec_tensors.append(feat_2d.new_ones((), dtype=torch.float32))
+
                     if self.n_bg_summary > 0:
-                        k_mask_b = torch.zeros(n_b, device=feat_2d.device, dtype=torch.bool)
-                        k_mask_b.scatter_(0, kept_local, True)
                         bg_logits_b = torch.bmm(bg_q_proj_1, toks_b.unsqueeze(0).transpose(1, 2))
                         bg_logits_b = bg_logits_b - sc_b.view(1, 1, n_b)
                         bg_logits_b = bg_logits_b.masked_fill(k_mask_b.view(1, 1, n_b), -1e4)
@@ -2327,6 +2400,8 @@ class InkTokenRouterV2(nn.Module):
                 kept_idx_ext_pad[b, :vl] = per_kidx_ext[b]
                 enc_valid_mask[b, :vl] = True
 
+            ink_recall_t = torch.stack(ink_rec_tensors).mean().detach()
+            ink_recall_val = float(ink_recall_t.item()) if (not self.training) else 1.0
             enc_valid_len = torch.tensor(valid_lens, device=feat_2d.device, dtype=torch.long)
             info = {
                 "n_in": N,
@@ -2337,11 +2412,13 @@ class InkTokenRouterV2(nn.Module):
                 "kept_idx_ext": kept_idx_ext_pad,
                 "enc_valid_len": enc_valid_len,
                 "enc_valid_mask": enc_valid_mask,
+                "valid_grid": valid_grid,
                 "content_grid_hw": list(zip(hp_list, wp_list)),
                 "saliency_map": score,
                 "saliency_logits": saliency_logits,
                 "ink_target": ink_target,
-                "ink_recall": 1.0,
+                "ink_recall": ink_recall_val,
+                "ink_recall_tensor": ink_recall_t,
                 "grid_hw": (H_p, W_p),
                 "is_full_grid": False,
                 "active_eval_saliency_thr": float(active_thr),
@@ -2353,54 +2430,61 @@ class InkTokenRouterV2(nn.Module):
             return out_tokens, out_coords, info
 
         if self.dynamic_routing and keep_ratio_override is None:
-            if self.training:
+            if self.training and not bool(getattr(self, "adaptive_k_train", False)):
                 max_k = min(N, max(1, self.max_mem_tokens - self.n_bg_summary))
                 k = min(max(int(math.ceil(N * self.max_keep_ratio)), 1), max_k)
             else:
+                q_bg = float(getattr(self, "bg_percentile", 0.10))
                 with torch.no_grad():
                     if torch.onnx.is_in_onnx_export():
-                        k10 = max(1, min(N, int(round(0.10 * max(0, N - 1))) + 1))
-                        p10 = torch.topk(score_flat, k=k10, dim=1, largest=False, sorted=True).values[:, -1:]
+                        k_q = max(1, min(N, int(round(q_bg * max(0, N - 1))) + 1))
+                        p_bg = torch.topk(score_flat, k=k_q, dim=1, largest=False, sorted=True).values[:, -1:]
                     elif paper_mask_grid is not None:
-                        # Sync-free exact 10th percentile over valid paper tokens only so dark
-                        # exterior borders cannot collapse p10 and bloat k_dyn.
+                        # Sync-free exact bg_percentile (p10/p15) over valid paper tokens only so dark
+                        # exterior borders cannot collapse p_bg and bloat k_dyn.
                         sf = score_flat.float()
-                        flat_paper_p10 = paper_mask_grid.flatten(1)
-                        sorted_sc, _ = sf.masked_fill(~flat_paper_p10, float("inf")).sort(dim=1)
-                        n_valid_p10 = flat_paper_p10.sum(dim=1)
-                        pos10 = (n_valid_p10 - 1).clamp(min=0).to(torch.float32) * 0.10
-                        lo10 = pos10.floor().to(torch.long)
-                        hi10 = pos10.ceil().to(torch.long)
-                        frac10 = (pos10 - lo10.to(torch.float32)).unsqueeze(1)
-                        v_lo10 = sorted_sc.gather(1, lo10.unsqueeze(1))
-                        v_hi10 = sorted_sc.gather(1, hi10.unsqueeze(1))
-                        q10_masked = v_lo10 + frac10 * (v_hi10 - v_lo10)
-                        if bool((n_valid_p10 == 0).any()):
-                            q10_fallback = torch.quantile(sf, 0.10, dim=1, keepdim=True)
-                            p10 = torch.where(n_valid_p10.unsqueeze(1) > 0, q10_masked, q10_fallback).to(score_flat.dtype)
+                        flat_paper_p = paper_mask_grid.flatten(1)
+                        sorted_sc, _ = sf.masked_fill(~flat_paper_p, float("inf")).sort(dim=1)
+                        n_valid_p = flat_paper_p.sum(dim=1)
+                        pos_p = (n_valid_p - 1).clamp(min=0).to(torch.float32) * q_bg
+                        lo_p = pos_p.floor().to(torch.long)
+                        hi_p = pos_p.ceil().to(torch.long)
+                        frac_p = (pos_p - lo_p.to(torch.float32)).unsqueeze(1)
+                        v_lo_p = sorted_sc.gather(1, lo_p.unsqueeze(1))
+                        v_hi_p = sorted_sc.gather(1, hi_p.unsqueeze(1))
+                        q_masked = v_lo_p + frac_p * (v_hi_p - v_lo_p)
+                        if bool((n_valid_p == 0).any()):
+                            q_fallback = torch.quantile(sf, q_bg, dim=1, keepdim=True)
+                            p_bg = torch.where(n_valid_p.unsqueeze(1) > 0, q_masked, q_fallback).to(score_flat.dtype)
                         else:
-                            p10 = q10_masked.to(score_flat.dtype)
+                            p_bg = q_masked.to(score_flat.dtype)
                     else:
-                        p10 = torch.quantile(score_flat.float(), 0.10, dim=1, keepdim=True).to(score_flat.dtype)
+                        p_bg = torch.quantile(score_flat.float(), q_bg, dim=1, keepdim=True).to(score_flat.dtype)
                     thr = self.active_eval_saliency_thr
-                    above = (score_flat > (p10 + thr)).sum(dim=1)
+                    above = (score_flat > (p_bg + thr)).sum(dim=1)
                     k_dyn = int(above.max().item())
                     k_min = max(1, int(math.ceil(N * self.min_keep_ratio)))
                     k_max = max(k_min, min(N, int(math.ceil(N * self.max_keep_ratio))))
-                    k = max(k_min, min(k_max, k_dyn))
-                    train_kr = float(self.max_keep_ratio)
-                    eval_kr = float(k) / float(max(1, N))
-                    self.last_active_eval_saliency_thr = float(thr)
-                    self.last_train_keep_ratio = train_kr
-                    self.last_eval_keep_ratio = eval_kr
-                    if (not self._logged_eval_thr) and (not torch.onnx.is_in_onnx_export()):
-                        self._logged_eval_thr = True
-                        print(
-                            f"[InkTokenRouterV2] eval dynamic_routing: active_eval_saliency_thr={thr:.4f} "
-                            f"(configured saliency_thr={self.saliency_thr:.4f}, override={self.eval_saliency_thr}) | "
-                            f"train_keep_ratio={train_kr:.3f} vs eval_keep_ratio={eval_kr:.3f} (k={k}/{N})",
-                            flush=True,
-                        )
+                    if self.training:
+                        j_lo, j_hi = self.adaptive_k_train_jitter
+                        j_val = float(torch.empty((), device="cpu").uniform_(j_lo, j_hi).item())
+                        max_k = min(N, max(1, self.max_mem_tokens - self.n_bg_summary))
+                        k = min(max(k_min, min(k_max, int(round(k_dyn * j_val)))), max_k)
+                    else:
+                        k = max(k_min, min(k_max, k_dyn))
+                        train_kr = float(self.max_keep_ratio)
+                        eval_kr = float(k) / float(max(1, N))
+                        self.last_active_eval_saliency_thr = float(thr)
+                        self.last_train_keep_ratio = train_kr
+                        self.last_eval_keep_ratio = eval_kr
+                        if (not self._logged_eval_thr) and (not torch.onnx.is_in_onnx_export()):
+                            self._logged_eval_thr = True
+                            print(
+                                f"[InkTokenRouterV2] eval dynamic_routing: active_eval_saliency_thr={thr:.4f} "
+                                f"(configured saliency_thr={self.saliency_thr:.4f}, override={self.eval_saliency_thr}, "
+                                f"bg_p={q_bg:.2f}) | train_keep_ratio={train_kr:.3f} vs eval_keep_ratio={eval_kr:.3f} (k={k}/{N})",
+                                flush=True,
+                            )
         else:
             k = max(1, min(N, int(math.ceil(N * ratio))))
 
@@ -2425,6 +2509,8 @@ class InkTokenRouterV2(nn.Module):
                 "saliency_logits": saliency_logits,
                 "ink_target": ink_target,
                 "ink_recall": 1.0,
+                "ink_recall_tensor": feat_2d.new_ones((), dtype=torch.float32),
+                "valid_grid": valid_grid,
                 "grid_hw": (H_p, W_p),
                 "is_full_grid": True,
                 "active_eval_saliency_thr": float(active_thr),
@@ -2469,7 +2555,7 @@ class InkTokenRouterV2(nn.Module):
         kept_mask = torch.zeros(B, N, device=feat_2d.device, dtype=torch.bool)
         kept_mask.scatter_(1, kept_idx, True)
 
-        if ink_target is not None and not self.training:
+        if ink_target is not None and not in_onnx:
             with torch.no_grad():
                 tgt_mask = ink_target.flatten(1) > 0.5
                 n_ink = tgt_mask.sum(dim=1)
@@ -2480,8 +2566,10 @@ class InkTokenRouterV2(nn.Module):
                     kept_ink.float() / n_ink.clamp(min=1).float(),
                     torch.ones_like(n_ink, dtype=torch.float32),
                 )
-                ink_recall = float(per_sample.mean().item())
+                ink_recall_t = per_sample.mean().detach()
+                ink_recall = float(ink_recall_t.item()) if (not self.training) else 1.0
         else:
+            ink_recall_t = feat_2d.new_ones((), dtype=torch.float32)
             ink_recall = 1.0
 
         bg_q_proj = (
@@ -2508,6 +2596,8 @@ class InkTokenRouterV2(nn.Module):
             "saliency_logits": saliency_logits,
             "ink_target": ink_target,
             "ink_recall": ink_recall,
+            "ink_recall_tensor": ink_recall_t,
+            "valid_grid": valid_grid,
             "grid_hw": (H_p, W_p),
             "is_full_grid": False,
             "active_eval_saliency_thr": float(active_thr),
@@ -2525,7 +2615,8 @@ class GlobalEncoderLayer(nn.Module):
         self.norm1 = RMSNorm(d_model)
         self.self_attn = _SelfAttention(d_model, n_heads)
         self.norm2 = RMSNorm(d_model)
-        self.ffn = SwiGLU(d_model, d_ff, dropout=dropout)
+        # Residual self.drop already wraps self.ffn(...); pass dropout=0.0 to avoid double-dropout.
+        self.ffn = SwiGLU(d_model, d_ff, dropout=0.0)
         self.drop = nn.Dropout(dropout, inplace=True)
 
     def forward(
@@ -2592,6 +2683,10 @@ class HybridAxialMergerEncoder(nn.Module):
             adaptive_ink_target=bool(getattr(cfg, "adaptive_ink_target", False)),
             patch_stride_hw=(8, 16) if aniso_merger else (16, 16),
             percentile_border_thr=bool(getattr(cfg, "percentile_border_thr", False)),
+            ink_max_weight=float(getattr(cfg, "router_ink_max_weight", 0.5)),
+            bg_percentile=float(getattr(cfg, "router_bg_percentile", 0.10)),
+            adaptive_k_train=bool(getattr(cfg, "adaptive_k_train", False)),
+            adaptive_k_train_jitter=tuple(getattr(cfg, "adaptive_k_train_jitter", (0.85, 1.25))),
         )
 
         self.rope2d = AspectNormalizedRoPE2D(
@@ -3525,7 +3620,8 @@ class _BD3RepairLayer(nn.Module):
         self.ca_k_norm = RMSNorm(self.head_dim)
 
         self.norm3 = RMSNorm(d_rep)
-        self.ffn = SwiGLU(d_rep, d_ff, dropout=dropout)
+        # Residual self.drop already wraps self.ffn(...); pass dropout=0.0 to avoid double-dropout.
+        self.ffn = SwiGLU(d_rep, d_ff, dropout=0.0)
         self.drop = nn.Dropout(dropout)
 
     def forward(
@@ -4548,7 +4644,8 @@ class GQADecoderLayer(nn.Module):
             use_head_temp=use_head_temp,
         )
         self.norm3 = RMSNorm(d_model)
-        self.ffn = SwiGLU(d_model, d_ff, dropout=dropout)
+        # Residual self.drop already wraps self.ffn(...); pass dropout=0.0 to avoid double-dropout.
+        self.ffn = SwiGLU(d_model, d_ff, dropout=0.0)
         self.drop = nn.Dropout(dropout)
         # EXP-V3-05: Zero-init SDPA-safe Visual-Evidence-Gated residual (6 params/layer)
         self.visual_gated_xattn = bool(visual_gated_xattn)
@@ -6955,16 +7052,30 @@ class UniOMRv2Net(nn.Module):
         else:
             mtp_loss = logits.new_zeros((), dtype=torch.float32)
 
-        # Router saliency BCE loss
+        # Router saliency BCE loss (valid-grid masked on padded canvases to avoid ln(2) dilution)
         rinfo = out.get("router_info") or {}
         sal_logits: Optional[torch.Tensor] = rinfo.get("saliency_logits")
         ink_target: Optional[torch.Tensor] = rinfo.get("ink_target")
+        sal_valid: Optional[torch.Tensor] = rinfo.get("valid_grid")
         if sal_logits is not None and ink_target is not None and saliency_loss_weight > 0.0:
-            saliency_loss = F.binary_cross_entropy_with_logits(
-                sal_logits.float(), ink_target.float()
-            ).to(logits.dtype)
+            if sal_valid is not None:
+                per_px = F.binary_cross_entropy_with_logits(
+                    sal_logits.float(), ink_target.float(), reduction="none"
+                )
+                vf = sal_valid.to(dtype=torch.float32, device=per_px.device)
+                saliency_loss = ((per_px * vf).sum() / vf.sum().clamp(min=1.0)).to(logits.dtype)
+            else:
+                saliency_loss = F.binary_cross_entropy_with_logits(
+                    sal_logits.float(), ink_target.float()
+                ).to(logits.dtype)
         else:
             saliency_loss = logits.new_zeros(())
+        _rec_t = rinfo.get("ink_recall_tensor")
+        train_ink_recall_t = (
+            _rec_t.detach().to(device=logits.device, dtype=torch.float32)
+            if isinstance(_rec_t, torch.Tensor)
+            else logits.new_ones((), dtype=torch.float32)
+        )
 
         # Training-only layout & stroke-HOG auxiliary losses
         sys_y_pred: Optional[torch.Tensor] = out.get("sys_y_pred")
@@ -7396,6 +7507,7 @@ class UniOMRv2Net(nn.Module):
             "bd3_repair_loss": bd3_repair_loss,
             "rect_smooth_loss": rect_smooth_loss,
             "vprofile_struct_loss": vprofile_struct_loss,
+            "train_ink_recall": train_ink_recall_t,
         }
 
     def param_summary(self, int4_block_size: int = 32) -> Dict[str, Any]:

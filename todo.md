@@ -34,6 +34,22 @@
 - **`DROP`:** Separate external `export_text_decoder_onnx.py` / `hydrateLayer3TextSpans` ONNX graph (replaced by fused `1006`/`1009` transient-KV decoder) & bundled multilingual prose OCR (deferred downstream per Customer Decision #4).
 - **`DROP`:** Bitmap/image-sliced reflow, 2D `AnyRes` grid tiling, generic natural-image ViTs, `MixStyle2d` (`ov-24`), `SoftBandCrossAttn` (`EXP-V3-04`), SVD across nonlinear `SwiGLU`/`GELU`, and post-WSD proxy RLVR (`EXP-L6c`/`EXP-L5d`).
 
+### 20-Agent Undertraining Audit → 18 Deduplicated Idea Dispositions (`2026-12-13`)
+
+- **`ACT-NOW` (Landed for `iter31`):**
+  - **Ideas 01–10** (core training/data/throughput/stabilization fixes for `iter31`), **Idea 11 Part A**, **Idea 13** (dynamic-BS + selective grad-checkpointing, gated by 20-step perf/VRAM check), and **Idea 17 Part A** (`EXP-U06a` `--prog-res-schedule`).
+- **`EXPERIMENTS` (Formalized in `experiments/2026-12-13T23-50-exp-*/PLAN.md`):**
+  - `EXP-U01` (**Idea 12**): Muon LR `6e-4` sweep.
+  - `EXP-U02` (**Idea 13**): Dynamic-BS + selective grad-checkpointing 20-step perf/VRAM gate.
+  - `EXP-U04` (**Idea 15**): Router `6144` + adaptive `k_train`.
+  - `EXP-U05` (**Idea 16**): Hard-example curriculum *(deferred to `iter32`)*.
+  - `EXP-U06b` (**Idea 17**): Gear-2 `B4p`/`B4l` band co-train *(deferred to `iter32` / Jan H100)*.
+  - `EXP-D31` (**Idea 11 Part B**): Dense / percussion / TAB / jazz data expansion.
+- **`DROP` / `DISCARD` (Verified Dead Ends):**
+  - **Idea 14:** Scoped 4-bucket cuDNN (`<3.4%` upside + autograd/grad-ckpt hazard) & `CUDAGraph` Muon NS-5 (`<0.08%` upside).
+  - **Idea 08 sub-item 5:** Split-linear `ChainedMTPHead` (`3.287` vs `3.257 ms` = `0` gain, breaks checkpoint compatibility).
+  - **Idea 18 (5 verified traps):** Multi-page sequence packing; naive `5–10×` Muon LR on `match_rms_adamw`; offline `TopKTeacherCache` for short KD; full `144M` Muon DDP on Kaggle `2×T4` FP16; raw LS-CE difficulty weighting.
+
 ---
 
 ## Historical Archive Ledger (2026-11 – 2026-12-08, Superseded — Kept for Audit Trail)

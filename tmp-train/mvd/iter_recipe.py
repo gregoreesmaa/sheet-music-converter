@@ -483,12 +483,110 @@ def recipe_iter20() -> Recipe:
     )
 
 
+def recipe_iter31() -> Recipe:
+    """Iter 31: Two-Gear UniOMR-144M (v3_rebalanced_140m) with restored proven iter29 loss weights."""
+    steps = 12000
+    s2 = StageSpec(
+        name="s2_full",
+        steps=steps,
+        milestones=(2000, 4000, 6000, 8000, 10000, 12000),
+        notes=(
+            "Iter 31 (12k Two-Gear UniOMR-144M SFT+KD): restores proven iter29 loss weights "
+            "(use_sys_y_aux=True [0.25], sys_count=0.25, struct=3.0, state=2.5, expr=1.5, "
+            "logit_z=1e-4, label_smoothing=0.0, mtp=0.05, text_aux=0.10, stroke_hog=0.0, "
+            "bd3_repair_weight=0.0, staff_seg=0.0, mixstyle=0.0) on v3_rebalanced_140m "
+            "(max_mem_tokens=4096, v13_iter29, VARIANCE.md v5 Exit-0 manifest)."
+        ),
+        flags={
+            "--preset": "v3_rebalanced_140m",
+            "--bekern-full": True,
+            "--bekern-full-stage": 2,
+            "--require-bekern-full-gt": True,
+            "--adaptive-ink-target": True,
+            "--max-mem-tokens": 4096,
+            "--curriculum": "fullpage",
+            "--fullpage-frac": 1.0,
+            "--max-systems-per-page": 16,
+            "--stratified-fullpage": True,
+            "--stratified-preset": "v13_iter29",
+            "--max-image-repeats": 4,
+            "--val-count": 16,
+            "--val-real-hw-count": 16,
+            "--fullpage-max-dim": 1280,
+            "--multi-scale": True,
+            "--fixed-hw-buckets": True,
+            "--max-seq-len": 4096,
+            # Optimizer & WSD schedule
+            **_common_opt(3.0e-4, steps, 300, 0.20),
+            "--pos2d-lr-scale": 0.25,
+            # Proven iter29 loss weights (goal.md §6.2 #3/#4)
+            "--schema-mask-v1": True,
+            "--use-sys-y-aux": True,
+            "--sys-y-loss-weight": 0.25,
+            "--use-sys-count-aux": True,
+            "--sys-count-loss-weight": 0.25,
+            "--no-use-staff-seg-aux": True,
+            "--staff-seg-loss-weight": 0.0,
+            "--struct-token-loss-weight": 3.0,
+            "--state-token-loss-weight": 2.5,
+            "--expr-token-loss-weight": 1.5,
+            "--logit-z-loss-weight": 1e-4,
+            "--label-smoothing": 0.0,
+            "--mtp-loss-weight": 0.05,
+            "--text-aux-loss-weight": 0.10,
+            "--saliency-loss-weight": 0.10,
+            "--stroke-hog-weight": 0.0,
+            "--bd3-repair-weight": 0.0,
+            "--mixstyle-prob": 0.0,
+            "--tok-dropout": 0.12,
+            "--cass-prob": 0.0,
+            # Online augmentation & EMA/eval
+            "--augment": True,
+            "--aug-prob": 0.75,
+            "--aug-curriculum-ramp": True,
+            "--gpu-ema-decay": 0.9985,
+            "--gpu-ema-every": 5,
+            "--save-every-minutes": 5.0,
+            "--save-ema-milestones": 0,
+            "--keep-ema-milestones": 0,
+            "--best-min-step": 2000,
+            "--eval-every": 2000,
+            "--eval-ema-only": True,
+            "--eval-max-len": 1024,
+            "--log-every": 10,
+            "--seed": 42,
+            "--bf16": True,
+            "--grad-checkpoint": True,
+            # KD flags (auto-dropped by build_train_cmd when teacher_ckpt is None)
+            "--kd-beta": 0.5,
+            "--kd-alpha": 0.30,
+            "--kd-temp": 1.5,
+            "--kd-teacher-ce-cap": 1.5,
+            "--kd-hw-scale": 0.5,
+            "--kd-prob": 0.35,
+            "--teacher-drop-step": 6000,
+        },
+    )
+    return Recipe(
+        tag="iter31",
+        preset="v3_rebalanced_140m",
+        description=(
+            "Iter 31 Two-Gear UniOMR-144M (v3_rebalanced_140m): restored proven iter29 loss weights "
+            "(SysY 0.25, SysCount 0.25, struct 3.0, state 2.5, expr 1.5, logit_z 1e-4, label_smoothing 0.0, "
+            "mtp 0.05, text_aux 0.10, stroke_hog 0.0, bd3 0.0, mixstyle 0.0), v13_iter29, 12k WSD SFT+KD."
+        ),
+        stages=[s2],
+        gates="iter16b",
+    )
+
+
 RECIPES = {
     "iter16a": recipe_iter16a,
     "iter16b": recipe_iter16b,
     "iter18": recipe_iter18,
     "iter19": recipe_iter19,
     "iter20": recipe_iter20,
+    "iter31": recipe_iter31,
 }
 
 

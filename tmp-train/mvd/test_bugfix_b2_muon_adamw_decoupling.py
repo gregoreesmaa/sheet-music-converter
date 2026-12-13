@@ -233,7 +233,7 @@ def test_b2_no_joint_clip_grad_norm_call_sites_remain_in_train_uni_v2():
         f"Expected exactly 1 torch.nn.utils.clip_grad_norm_ call (inside HybridOptimizerV2), found {len(matches)}"
     )
     # Verify the training loop calls opt.clip_grad_norm_tensors_ (zero-sync decoupled)
-    assert "opt.clip_grad_norm_tensors_(grad_clip)" in src_v2
+    assert "opt.clip_grad_norm_tensors_(grad_clip, muon_max_norm=muon_grad_clip)" in src_v2
 
     # Verify uni_omr.py (v1) has no Muon / HybridOptimizer (pure AdamW only)
     src_v1 = (Path(__file__).resolve().parent / "uni_omr.py").read_text(encoding="utf-8")

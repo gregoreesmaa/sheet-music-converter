@@ -181,7 +181,7 @@ class TestIter14TrainUpgrades(unittest.TestCase):
     def test_expr_token_loss_weight_values_and_single_pass_composition(self) -> None:
         parser = tv2.build_arg_parser()
         args_def = parser.parse_args([])
-        self.assertAlmostEqual(args_def.expr_token_loss_weight, 1.0)
+        self.assertAlmostEqual(args_def.expr_token_loss_weight, 1.5)
         args_25 = parser.parse_args(["--expr-token-loss-weight", "2.5"])
         self.assertAlmostEqual(args_25.expr_token_loss_weight, 2.5)
 

@@ -266,8 +266,12 @@ class V2Iter11ParityTest(unittest.TestCase):
         router = vir_router_v2.ViRTwoTierRouter(d_model=64)
         self.assertEqual(router.max_mem_tokens, 10240)
         args_v2 = train_uni_v2.build_arg_parser().parse_args([])
-        self.assertEqual(args_v2.max_mem_tokens, 10240)
-        self.assertAlmostEqual(args_v2.label_smoothing, 0.05, places=6)
+        self.assertIsNone(args_v2.max_mem_tokens)
+        args_v3_6k = train_uni_v2.build_arg_parser().parse_args(
+            ["--preset", "v3_rebalanced_140m", "--max-mem-tokens", "6144"]
+        )
+        self.assertEqual(train_uni_v2._build_cfg_from_args(args_v3_6k).max_mem_tokens, 6144)
+        self.assertAlmostEqual(args_v2.label_smoothing, 0.0, places=6)
 
 
 if __name__ == "__main__":

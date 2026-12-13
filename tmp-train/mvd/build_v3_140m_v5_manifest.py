@@ -385,6 +385,9 @@ def build_manifest(
         if dom == "neg_control":
             r["bekerns"] = []
             r["layer_mask"] = 15
+            if str(r.get("bekern_version") or "").strip().lower() not in ("full", "bekern-full"):
+                r["bekern_version"] = "full"
+                fix_counts["backfill_bekern_version_full_nc"] += 1
 
         stage1_rows.append((tag, r))
 
@@ -471,7 +474,7 @@ def build_manifest(
                 drop_counts["l3_token_budget_exceeded"] += 1
                 continue
 
-            # Check pre_bekern_full_l3_poison
+            # Check pre_bekern_full_l3_poison & backfill missing bekern_version="full" on valid <schema:full> rows
             if dom != "neg_control":
                 bv_norm = str(r.get("bekern_version") or "").strip().lower()
                 lmask = r.get("layer_mask")
@@ -479,6 +482,9 @@ def build_manifest(
                 if declares_full and not s0_schema_full:
                     drop_counts["pre_bekern_full_l3_poison"] += 1
                     continue
+                if s0_schema_full and bv_norm not in ("full", "bekern-full"):
+                    r["bekern_version"] = "full"
+                    fix_counts["backfill_bekern_version_full"] += 1
 
             r["bekerns"] = new_bks
 
