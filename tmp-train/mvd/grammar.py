@@ -133,9 +133,11 @@ _BAR_EPS = 1e-6
 MAX_TUPLET_VAL = 32
 MAX_TXT_TOKENS = 24
 MAX_TEXT_SPANS_PER_BAR = 4
+MAX_LYRICS_PER_NOTEHEAD = 4
 TXT_OPEN = '<txt>'
 TXT_CLOSE = '</txt>'
 TEXT_TAG_OPENS = frozenset(['<txt>', '<lyr>', '<harm>', '<dir>', '<tempo>'])
+LYRIC_TAG_OPENS = frozenset(['<lyr>', '<sys_lyr>'])
 _TEXT_FORBIDDEN = (
     BAR_LIKES
     | frozenset([STAFF_SEP, '<sys>', '<pad>', '<bos>', '<eos>', TXT_CLOSE])
@@ -336,13 +338,14 @@ class PrefixState:
                  'bars_in_system', 'tokens_in_system',
                  'max_bars_per_system', 'max_tokens_per_system',
                  'tokens_since_bar', 'cur_sys_tokens', 'completed_system_hashes',
+                 'last_completed_system_hash',
                  'cur_bar_tokens', 'sys_bar_hashes', 'bar_repeat_forbidden_tok',
                  'last_mv_bar_canon', 'mv_bar_consec',
                  'cur_staff_bar_notes', 'staff_bar_history',
                  'last_was_time', 'header_clefs', 'header_keys', 'header_times',
                  'first_sys_staves', 'cur_hdr_tuple', 'completed_hdr_tuples',
                  'comp_num', 'comp_digits', 'comp_val',
-                 'in_text_span', 'txt_toks', 'bar_txt_spans',
+                 'in_text_span', 'txt_toks', 'bar_txt_spans', 'notehead_lyr_spans',
                  'staff_spanners', 'onset_spanner_starts',
                  'in_hairpin', 'forbid_orphan_hairpin_stop',
                  'enforce_chord_order', 'enforce_declared_staff_cap',
@@ -433,6 +436,7 @@ class PrefixState:
         self.tokens_since_bar = 0
         self.cur_sys_tokens = []
         self.completed_system_hashes = {}
+        self.last_completed_system_hash = None
         self.cur_bar_tokens = []
         self.sys_bar_hashes = []
         self.bar_repeat_forbidden_tok = None
@@ -463,6 +467,7 @@ class PrefixState:
         self.in_text_span = False
         self.txt_toks = 0
         self.bar_txt_spans = 0
+        self.notehead_lyr_spans = 0
         # bekern-full per-staff u16 active-spanner bitmasks + per-onset start guard
         self.staff_spanners = [0]
         self.onset_spanner_starts = 0
@@ -551,6 +556,7 @@ class PrefixState:
         c.tokens_since_bar = self.tokens_since_bar
         c.cur_sys_tokens = list(self.cur_sys_tokens)
         c.completed_system_hashes = dict(self.completed_system_hashes)
+        c.last_completed_system_hash = self.last_completed_system_hash
         c.cur_bar_tokens = list(self.cur_bar_tokens)
         c.sys_bar_hashes = list(self.sys_bar_hashes)
         c.bar_repeat_forbidden_tok = self.bar_repeat_forbidden_tok
@@ -579,6 +585,7 @@ class PrefixState:
         c.in_text_span = self.in_text_span
         c.txt_toks = self.txt_toks
         c.bar_txt_spans = self.bar_txt_spans
+        c.notehead_lyr_spans = self.notehead_lyr_spans
         c.staff_spanners = list(self.staff_spanners)
         c.onset_spanner_starts = self.onset_spanner_starts
         c.in_hairpin = self.in_hairpin
@@ -621,6 +628,7 @@ class PrefixState:
         self.midbar_keys = 0
         self.midbar_times = 0
         self.voice_switch_run = 0
+        self.notehead_lyr_spans = 0
 
     def _dir_token_ok(self, tok):
         """Anti-loop guard for direction/span/bar-left tokens (Bug A).
@@ -756,7 +764,11 @@ class PrefixState:
         if not cur_canon:
             return False
         cur_h = self._hash_tokens(cur_canon)
-        if self.completed_system_hashes.get(cur_h, 0) >= 1:
+        # Reject immediate adjacent verbatim duplicates or >=3rd cyclic repeats,
+        # while allowing a legitimate non-adjacent A-B-A reprise.
+        if cur_h == self.last_completed_system_hash:
+            return False
+        if self.completed_system_hashes.get(cur_h, 0) >= 2:
             return False
         return True
 
@@ -903,6 +915,7 @@ class PrefixState:
                 self.completed_system_hashes[cur_h] = (
                     self.completed_system_hashes.get(cur_h, 0) + 1
                 )
+                self.last_completed_system_hash = cur_h
         self.sys_count += 1
         self.sys_has_event = False
         self.bars_in_system = 0
@@ -968,6 +981,7 @@ class PrefixState:
         self.in_text_span = False
         self.txt_toks = 0
         self.bar_txt_spans = 0
+        self.notehead_lyr_spans = 0
         self.onset_spanner_starts = 0
         # NOTE: self.in_hairpin deliberately persists across <sys> (matches staff_spanners & open_ties)!
         self.recent.append('<sys>')
@@ -1538,9 +1552,13 @@ class PrefixState:
                 raise ValueError('text span %r without </txt> in vocab' % t)
             if self.bar_txt_spans >= MAX_TEXT_SPANS_PER_BAR:
                 raise ValueError('text spans per bar cap exceeded (%d)' % MAX_TEXT_SPANS_PER_BAR)
+            if t in LYRIC_TAG_OPENS and self.notehead_lyr_spans >= MAX_LYRICS_PER_NOTEHEAD:
+                raise ValueError('lyrics per notehead cap exceeded (%d)' % MAX_LYRICS_PER_NOTEHEAD)
             self.in_text_span = True
             self.txt_toks = 0
             self.bar_txt_spans += 1
+            if t in LYRIC_TAG_OPENS:
+                self.notehead_lyr_spans += 1
             return 'text'
         if t in DIR_TOKENS or t in SPANNER_DIR_TOKENS or (
                 self.allow_percussion_tab and t in SLASH_MARKS):
@@ -2568,6 +2586,8 @@ class PrefixState:
             if TXT_CLOSE in vm and self.bar_txt_spans < MAX_TEXT_SPANS_PER_BAR:
                 for t in TEXT_TAG_OPENS:
                     if t in vm:
+                        if t in LYRIC_TAG_OPENS and self.notehead_lyr_spans >= MAX_LYRICS_PER_NOTEHEAD:
+                            continue
                         allow.add(vm[t])
             if self.allow_percussion_tab:
                 if self._header_clef_ok():

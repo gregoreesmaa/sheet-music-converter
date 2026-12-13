@@ -1040,6 +1040,8 @@ def _apply_decode_guard_logits(
     sys_id: Optional[int] = None,
     staff_id: Optional[int] = None,
     allow_sys: bool = True,
+    lyric_open_ids: Sequence[int] = (),
+    text_span_close_id: Optional[int] = None,
 ) -> torch.Tensor:
     """Apply active decode-guard penalties to a 1D ``(V,)`` logit vector (no-op when inactive)."""
     if guard_state is None:
@@ -1051,6 +1053,8 @@ def _apply_decode_guard_logits(
         sys_id=sys_id,
         staff_id=staff_id,
         allow_sys=allow_sys,
+        lyric_open_ids=lyric_open_ids,
+        text_span_close_id=text_span_close_id,
     )
     if not penalties:
         return logits_1d
@@ -1089,6 +1093,7 @@ def apply_raw_decode_overrides(args: Any, model: Optional[Any] = None) -> bool:
     if hasattr(args, "header_staff_cap_margin"):
         args.header_staff_cap_margin = None
     args.max_in_sys_measure_repeat = 0
+    args.max_lyrics_per_notehead = 0
     args.oemer_dewarp = False
     args.unitsize_norm = False
     args.archival_autocrop = False
@@ -1148,6 +1153,7 @@ def _build_decode_guard_cfg(args: Any) -> Optional[_dflags.DecodeGuardConfig]:
         else None
     )
     max_in_sys_repeat = int(getattr(args, "max_in_sys_measure_repeat", 0) or 0)
+    max_lyrics_per_notehead = int(getattr(args, "max_lyrics_per_notehead", 4) or 0)
     cfg = _dflags.DecodeGuardConfig(
         suppress_early_eos=suppress_eos,
         eos_penalty=float(getattr(args, "eos_penalty", 8.0)),
@@ -1162,6 +1168,7 @@ def _build_decode_guard_cfg(args: Any) -> Optional[_dflags.DecodeGuardConfig]:
         max_staves_per_measure=max_staves_per_measure,
         header_staff_cap_margin=header_staff_cap_margin,
         max_in_sys_measure_repeat=max_in_sys_repeat,
+        max_lyrics_per_notehead=max_lyrics_per_notehead,
     )
     return cfg if cfg.active else None
 
@@ -1323,6 +1330,10 @@ def generate_constrained(
     rest_ids: Tuple[int, ...] = ()
     bar_rest_id: Optional[int] = tok_to_id.get("bar-rest")
     staff_id: Optional[int] = tok_to_id.get("<staff>")
+    lyric_open_ids: Tuple[int, ...] = tuple(
+        tok_to_id[t] for t in ("<sys_lyr>", "<lyr>") if t in tok_to_id
+    )
+    text_span_close_id: Optional[int] = tok_to_id.get("</text_span>")
     if decode_guard_cfg is not None and decode_guard_cfg.active:
         if decode_guard_cfg.needs_expected_sys_count:
             exp_counts, from_sys_pred = _resolve_expected_sys_counts_with_source(
@@ -1425,6 +1436,8 @@ def generate_constrained(
                         sys_id=sys_id,
                         staff_id=staff_id,
                         allow_sys=(states[b].can_emit_sys() if states[b] is not None else True),
+                        lyric_open_ids=lyric_open_ids,
+                        text_span_close_id=text_span_close_id,
                     )
                     if guards is not None
                     else step_logits[b]
@@ -1593,6 +1606,10 @@ def generate_conf_gated_ilms(
     rest_ids: Tuple[int, ...] = ()
     bar_rest_id: Optional[int] = tok_to_id.get("bar-rest")
     staff_id: Optional[int] = tok_to_id.get("<staff>")
+    lyric_open_ids: Tuple[int, ...] = tuple(
+        tok_to_id[t] for t in ("<sys_lyr>", "<lyr>") if t in tok_to_id
+    )
+    text_span_close_id: Optional[int] = tok_to_id.get("</text_span>")
     if decode_guard_cfg is not None and decode_guard_cfg.active:
         if decode_guard_cfg.needs_expected_sys_count:
             exp_list, from_sys_pred = _resolve_expected_sys_counts_with_source(
@@ -1679,6 +1696,8 @@ def generate_conf_gated_ilms(
                     sys_id=sys_id,
                     staff_id=staff_id,
                     allow_sys=(state.can_emit_sys() if (use_grammar and state is not None) else True),
+                    lyric_open_ids=lyric_open_ids,
+                    text_span_close_id=text_span_close_id,
                 )
             if _text_open_ids_list and gate_probs is not None and int(gate_probs.numel()) > 0:
                 lo = _apply_text_mode_gate_logits(
@@ -1933,6 +1952,10 @@ def generate_mtp_spec(
     rest_ids: Tuple[int, ...] = ()
     bar_rest_id: Optional[int] = tok_to_id.get("bar-rest")
     staff_id: Optional[int] = tok_to_id.get("<staff>")
+    lyric_open_ids: Tuple[int, ...] = tuple(
+        tok_to_id[t] for t in ("<sys_lyr>", "<lyr>") if t in tok_to_id
+    )
+    text_span_close_id: Optional[int] = tok_to_id.get("</text_span>")
     if decode_guard_cfg is not None and decode_guard_cfg.active:
         if decode_guard_cfg.needs_expected_sys_count:
             exp_counts, from_sys_pred = _resolve_expected_sys_counts_with_source(
@@ -2043,6 +2066,8 @@ def generate_mtp_spec(
                         if (use_grammar and states is not None and states[b] is not None)
                         else True
                     ),
+                    lyric_open_ids=lyric_open_ids,
+                    text_span_close_id=text_span_close_id,
                 )
                 if guards is not None
                 else step_logits[b]
@@ -2575,6 +2600,10 @@ def generate_beam(
     )
     bar_rest_id: Optional[int] = tok_to_id.get("bar-rest")
     staff_id: Optional[int] = tok_to_id.get("<staff>")
+    lyric_open_ids: Tuple[int, ...] = tuple(
+        tok_to_id[t] for t in ("<sys_lyr>", "<lyr>") if t in tok_to_id
+    )
+    text_span_close_id: Optional[int] = tok_to_id.get("</text_span>")
 
     if max_len <= 0:
         seq = torch.full((B, 1), bos_id, dtype=torch.long, device=device)
@@ -2731,6 +2760,8 @@ def generate_beam(
                                 if (use_grammar and beam_state is not None)
                                 else True
                             ),
+                            lyric_open_ids=lyric_open_ids,
+                            text_span_close_id=text_span_close_id,
                         )
                         if has_guard
                         else step_logits[i]
@@ -3013,20 +3044,27 @@ def truncate_duplicate_trailing_systems(
     pred_toks: Sequence[str],
     sim_threshold: float = 0.90,
     prefix_sim_threshold: float = 0.80,
+    expected_sys_count: Optional[float] = None,
 ) -> List[str]:
-    """Truncate verbatim/near-verbatim (>=sim_threshold) OR prefix/containment (>=prefix_sim_threshold)
-    trailing ``<sys>`` repetitions.
+    """Truncate adjacent verbatim/near-verbatim (>=sim_threshold) OR prefix/containment
+    (>=prefix_sim_threshold) trailing ``<sys>`` repetitions.
 
-    Handles three cases:
+    Preserves legitimate A-B-A / da capo reprises:
+      * When ``expected_sys_count`` is provided (``>= 0.5``) and
+        ``emitted_systems <= max(1, round(expected_sys_count))``, never truncates.
+      * Only compares against the immediately adjacent earlier system
+        (``idx == len(chunks) - 2``), so non-adjacent reprises never drop trailing systems.
+
+    Handles three adjacent cases:
       1. Near-exact trailing repeat (``SequenceMatcher.ratio() >= sim_threshold``) -> drop trailing.
       2. Truncated trailing repeat (e.g. ``sim50_42`` S8 cut off mid-bar): ``last_body`` is shorter
          than ``earlier_body`` and matches ``earlier_body[:len(last_body)]`` at ``>= prefix_sim_threshold``
          -> drop trailing.
       3. Longer/more-complete trailing repeat (e.g. ``sim50_36`` where S2 is a fuller repeat of S1):
-         ``last_body`` is longer than ``earlier_body`` (adjacent ``idx == len(chunks) - 2`` and
-         ``len(prev_body) >= 16``) and ``last_body[:len(earlier_body)]`` matches
-         ``earlier_body`` at ``>= prefix_sim_threshold`` -> keep the longer ``last`` and drop the
-         shorter ``earlier`` (preserving any leading ``<schema:full>`` token on chunk 0).
+         ``last_body`` is longer than ``earlier_body`` (``len(prev_body) >= 16``) and
+         ``last_body[:len(earlier_body)]`` matches ``earlier_body`` at ``>= prefix_sim_threshold``
+         -> keep the longer ``last`` and drop the shorter ``earlier`` (preserving any leading
+         ``<schema:full>`` token on chunk 0).
     """
     chunks: List[List[str]] = []
     cur: List[str] = []
@@ -3044,6 +3082,9 @@ def truncate_duplicate_trailing_systems(
         return list(pred_toks)
 
     while len(chunks) >= 2:
+        if expected_sys_count is not None and float(expected_sys_count) >= 0.5:
+            if len(chunks) <= max(1, int(round(float(expected_sys_count)))):
+                break
         prev = chunks[-2]
         last = chunks[-1]
         last_prev_tok = _last_music_token(prev)
@@ -3052,38 +3093,34 @@ def truncate_duplicate_trailing_systems(
         last_body = _system_canonical_body(last)
         if len(last_body) < 8 or not any(t in grammar.STEPS for t in last_body):
             break
+        idx = len(chunks) - 2
+        earlier = chunks[idx]
+        prev_body = _system_canonical_body(earlier)
         action: Optional[Tuple[str, int]] = None
-        for idx in range(len(chunks) - 2, -1, -1):
-            earlier = chunks[idx]
-            prev_body = _system_canonical_body(earlier)
-            if len(prev_body) < 8:
-                continue
+        if len(prev_body) >= 8:
             hi = max(len(last_body), len(prev_body))
             lo = min(len(last_body), len(prev_body))
-            # Case 1: full-length near-verbatim match
+            # Case 1: full-length near-verbatim adjacent match
             if (float(lo) / float(hi)) >= float(sim_threshold):
                 if (
                     difflib.SequenceMatcher(None, prev_body, last_body, autojunk=False).ratio()
                     >= float(sim_threshold)
                 ):
                     action = ("drop_last", idx)
-                    break
-            # Case 2: last is a truncated trailing repeat of earlier (prefix match >= prefix_sim_threshold)
-            if len(last_body) <= len(prev_body):
+            # Case 2: last is a truncated trailing repeat of adjacent earlier
+            if action is None and len(last_body) <= len(prev_body):
                 pref_ratio = difflib.SequenceMatcher(
                     None, prev_body[: len(last_body)], last_body, autojunk=False
                 ).ratio()
                 if pref_ratio >= float(prefix_sim_threshold):
                     action = ("drop_last", idx)
-                    break
             # Case 3: last is a MORE-COMPLETE repeat of adjacent earlier -> drop the shorter earlier copy
-            elif idx == len(chunks) - 2 and len(prev_body) >= 16:
+            elif action is None and len(prev_body) >= 16:
                 pref_ratio = difflib.SequenceMatcher(
                     None, last_body[: len(prev_body)], prev_body, autojunk=False
                 ).ratio()
                 if pref_ratio >= float(prefix_sim_threshold):
                     action = ("drop_earlier", idx)
-                    break
         if action is None:
             break
         kind, match_idx = action
@@ -3113,15 +3150,23 @@ def stitch_uni_tokens(
     pred_toks: Sequence[str],
     *,
     skip_dup_sys_trunc: bool = False,
+    expected_sys_count: Optional[float] = None,
 ) -> Tuple[List[str], int]:
     """Split UniOMR full-page tokens on ``<sys>`` and stitch into page bekern.
 
-    First strips any verbatim/near-verbatim (``>= 0.90``) trailing ``<sys>``
-    repetitions after a barline (unless ``skip_dup_sys_trunc=True`` under ``--raw-decode``),
+    First strips any adjacent verbatim/near-verbatim (``>= 0.90``) trailing ``<sys>``
+    repetitions after a barline (unless ``skip_dup_sys_trunc=True`` under ``--raw-decode``
+    or ``emitted_systems <= round(expected_sys_count)``),
     then uses ``eval_sys_gate.stitch_page_toks`` so header deduplication and canonical
     tail ordering match the 2-stage ``suite31_hw`` evaluator. Returns ``(stitched_tokens, n_systems)``.
     """
-    cleaned_toks = list(pred_toks) if skip_dup_sys_trunc else truncate_duplicate_trailing_systems(pred_toks)
+    cleaned_toks = (
+        list(pred_toks)
+        if skip_dup_sys_trunc
+        else truncate_duplicate_trailing_systems(
+            pred_toks, expected_sys_count=expected_sys_count
+        )
+    )
     chunks: List[List[str]] = []
     cur: List[str] = []
     for t in cleaned_toks:
@@ -4508,6 +4553,7 @@ def evaluate_suite31(args: argparse.Namespace) -> Dict[str, Any]:
                     hyp_page_toks, n_sys = stitch_uni_tokens(
                         pred_raw_toks,
                         skip_dup_sys_trunc=bool(getattr(args, "skip_dup_sys_trunc", False)),
+                        expected_sys_count=decode_aux_out.get("sys_count_pred"),
                     )
                     # Layer-4 1-retry gated_no_dewarp: if dewarp was applied and emitted_sys < predicted_sys_count,
                     # retry once on the pre-dewarp image and keep retry iff it recovers more systems.
@@ -4562,6 +4608,7 @@ def evaluate_suite31(args: argparse.Namespace) -> Dict[str, Any]:
                         _r_hyp, _r_nsys = stitch_uni_tokens(
                             _r_toks,
                             skip_dup_sys_trunc=bool(getattr(args, "skip_dup_sys_trunc", False)),
+                            expected_sys_count=_retry_aux.get("sys_count_pred"),
                         )
                         pre_meta["gated_no_dewarp_retry"] = {
                             "triggered": True,
@@ -4620,6 +4667,7 @@ def evaluate_suite31(args: argparse.Namespace) -> Dict[str, Any]:
                     hyp_page_toks, n_sys = stitch_uni_tokens(
                         pred_raw_toks,
                         skip_dup_sys_trunc=bool(getattr(args, "skip_dup_sys_trunc", False)),
+                        expected_sys_count=decode_aux_out.get("sys_count_pred"),
                     )
                     hyp_txt = workdir / f"uni-{slug}-{domain}-hyp-bekern.txt"
                     hyp_txt.write_text(" ".join(hyp_page_toks) + "\n", encoding="utf-8")
@@ -4717,6 +4765,7 @@ def evaluate_suite31(args: argparse.Namespace) -> Dict[str, Any]:
                     hyp_page_toks, n_sys = stitch_uni_tokens(
                         pred_raw_toks,
                         skip_dup_sys_trunc=bool(getattr(args, "skip_dup_sys_trunc", False)),
+                        expected_sys_count=decode_aux_out.get("sys_count_pred"),
                     )
                     # Layer-4 1-retry gated_no_dewarp: if dewarp was applied and emitted_sys < predicted_sys_count,
                     # retry once on the pre-dewarp image and keep retry iff it recovers more systems.
@@ -4771,6 +4820,7 @@ def evaluate_suite31(args: argparse.Namespace) -> Dict[str, Any]:
                         _r_hyp, _r_nsys = stitch_uni_tokens(
                             _r_toks,
                             skip_dup_sys_trunc=bool(getattr(args, "skip_dup_sys_trunc", False)),
+                            expected_sys_count=_retry_aux.get("sys_count_pred"),
                         )
                         pre_meta["gated_no_dewarp_retry"] = {
                             "triggered": True,

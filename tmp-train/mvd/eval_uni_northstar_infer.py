@@ -900,8 +900,10 @@ def main() -> int:
             toks_clean = pass1_cand["toks"]
             pf = dict(pass1_cand["pf"])
             if pre_dewarp_rgb is not None:
-                _p_sys = pf.get("sys_count_pred")
-                _e_sys = int(pf.get("n_sys", 0) or 0)
+                _p_sys = pass1_cand.get("sys_count_pred")
+                if _p_sys is None:
+                    _p_sys = pf.get("sys_count_pred")
+                _e_sys = int(pass1_cand.get("emitted_sys", pf.get("n_sys", 0)) or 0)
                 if _p_sys is not None and float(_p_sys) >= 1.5 and _e_sys < int(round(float(_p_sys))):
                     _retry_pil = uni_omr._resize_fullpage_pil(
                         pre_dewarp_rgb,
@@ -922,7 +924,7 @@ def main() -> int:
                         compute_logprob=use_struct_mbr,
                         mem_blank=mem_blank_cached,
                     )
-                    _r_sys = int(_retry_cand["pf"].get("n_sys", 0) or 0)
+                    _r_sys = int(_retry_cand.get("emitted_sys", _retry_cand["pf"].get("n_sys", 0)) or 0)
                     pre_meta["gated_no_dewarp_retry"] = {
                         "triggered": True,
                         "orig_sys": _e_sys,

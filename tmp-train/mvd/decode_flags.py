@@ -27,14 +27,18 @@ _NON_TEXT_STRUCT_TAGS = frozenset(
         "<group>",
         "<transpose>",
         "<pickup>",
+        "<partial_bar>",
         "<multirest>",
         "<inst-change>",
         "<chord>",
         "<ossia>",
         "<cue>",
+        "<prev_state>",
+        "</prev_state>",
         "</text_span>",
     }
 )
+LYRIC_OPEN_TAGS = frozenset({"<sys_lyr>", "<lyr>"})
 # Output with fewer than this fraction of the expected-structure token count
 # is treated as truncated even if an EOS was emitted (premature stop).
 SHORT_FRAC_DEFAULT = 0.5
@@ -110,6 +114,8 @@ class DecodeGuardConfig:
     max_in_sys_measure_repeat: int = 0
     in_sys_loop_min_measure_tokens: int = 4
     in_sys_loop_break_boost: float = 30.0
+    max_lyrics_per_notehead: int = 0
+    lyric_overrun_penalty: float = 50.0
 
     @property
     def needs_expected_sys_count(self) -> bool:
@@ -133,6 +139,7 @@ class DecodeGuardConfig:
             or (self.max_staves_per_measure is not None and int(self.max_staves_per_measure) > 0)
             or (self.header_staff_cap_margin is not None and int(self.header_staff_cap_margin) >= 0)
             or int(self.max_in_sys_measure_repeat) > 0
+            or int(self.max_lyrics_per_notehead) > 0
         )
 
 
@@ -165,6 +172,7 @@ class DecodeGuardState:
         self.header_staves_locked: bool = False
         self.in_header: bool = True
         self.in_text_span: bool = False
+        self.cur_text_tag: Optional[str] = None
         self.cur_sys_staff_defs: int = 0
         self.cur_sys_header_clefs: int = 0
         self.declared_header_staves: int = 0
@@ -176,6 +184,10 @@ class DecodeGuardState:
         self.soft_sys_overrun_penalties: int = 0
         self.staff_overrun_suppressions: int = 0
         self.in_sys_measure_loop_breaks: int = 0
+        self.lyric_overrun_suppressions: int = 0
+        self.notehead_lyr_spans: int = 0
+        self.sys_lyr_spans: int = 0
+        self.sys_lyr_onset_counts: Dict[int, int] = {}
         self.sys_measures: List[Tuple[str, ...]] = []
         self.cur_measure_toks: List[str] = []
         self.cur_measure_is_multirest: bool = False
@@ -203,6 +215,7 @@ class DecodeGuardState:
         clone.header_staves_locked = self.header_staves_locked
         clone.in_header = self.in_header
         clone.in_text_span = self.in_text_span
+        clone.cur_text_tag = self.cur_text_tag
         clone.cur_sys_staff_defs = self.cur_sys_staff_defs
         clone.cur_sys_header_clefs = self.cur_sys_header_clefs
         clone.declared_header_staves = self.declared_header_staves
@@ -214,6 +227,10 @@ class DecodeGuardState:
         clone.soft_sys_overrun_penalties = self.soft_sys_overrun_penalties
         clone.staff_overrun_suppressions = self.staff_overrun_suppressions
         clone.in_sys_measure_loop_breaks = self.in_sys_measure_loop_breaks
+        clone.lyric_overrun_suppressions = self.lyric_overrun_suppressions
+        clone.notehead_lyr_spans = self.notehead_lyr_spans
+        clone.sys_lyr_spans = self.sys_lyr_spans
+        clone.sys_lyr_onset_counts = dict(self.sys_lyr_onset_counts)
         clone.sys_measures = list(self.sys_measures)
         clone.cur_measure_toks = list(self.cur_measure_toks)
         clone.cur_measure_is_multirest = self.cur_measure_is_multirest
@@ -377,6 +394,35 @@ class DecodeGuardState:
                 return True
         return False
 
+    def effective_staves_for_lyrics(self) -> int:
+        return max(
+            1,
+            int(self.declared_header_staves),
+            int(self.sys1_staves),
+            int(self.header_staves),
+            int(self.cur_measure_staves),
+        )
+
+    def should_suppress_lyric(self) -> bool:
+        """Bug C2: cap lyrics per notehead (and per-system <sys_lyr> spans scaled by staves) at <= max_lyrics_per_notehead."""
+        cap = int(self.cfg.max_lyrics_per_notehead)
+        if cap <= 0 or self.in_text_span:
+            return False
+        if self.notehead_lyr_spans >= cap:
+            return True
+        if self.sys_lyr_spans >= cap * self.effective_staves_for_lyrics():
+            return True
+        if self.sys_lyr_onset_counts and max(self.sys_lyr_onset_counts.values()) >= cap:
+            return True
+        return False
+
+    def should_force_close_lyric_span(self) -> bool:
+        """Force </text_span> if a single <sys_lyr> span repeats any @onset > max_lyrics_per_notehead."""
+        cap = int(self.cfg.max_lyrics_per_notehead)
+        if cap <= 0 or not self.in_text_span or self.cur_text_tag not in LYRIC_OPEN_TAGS:
+            return False
+        return bool(self.sys_lyr_onset_counts and max(self.sys_lyr_onset_counts.values()) > cap)
+
     def logit_penalties(
         self,
         *,
@@ -386,6 +432,8 @@ class DecodeGuardState:
         sys_id: Optional[int] = None,
         staff_id: Optional[int] = None,
         allow_sys: bool = True,
+        lyric_open_ids: Sequence[int] = (),
+        text_span_close_id: Optional[int] = None,
     ) -> Dict[int, float]:
         """Return ``{token_id: penalty}`` to subtract from step logits (negative boosts)."""
         penalties: Dict[int, float] = {}
@@ -474,6 +522,20 @@ class DecodeGuardState:
                 # Break out to <eos>; override any early-EOS suppression on this loop-break step
                 penalties[int(eos_id)] = -boost
             self.in_sys_measure_loop_breaks += 1
+        if self.should_suppress_lyric() and lyric_open_ids and float(self.cfg.lyric_overrun_penalty) > 0.0:
+            lpen = float(self.cfg.lyric_overrun_penalty)
+            for lid in lyric_open_ids:
+                penalties[int(lid)] = max(penalties.get(int(lid), 0.0), lpen)
+            self.lyric_overrun_suppressions += 1
+        elif (
+            self.should_force_close_lyric_span()
+            and text_span_close_id is not None
+            and float(self.cfg.lyric_overrun_penalty) > 0.0
+        ):
+            penalties[int(text_span_close_id)] = penalties.get(int(text_span_close_id), 0.0) - float(
+                self.cfg.lyric_overrun_penalty
+            )
+            self.lyric_overrun_suppressions += 1
         return penalties
 
     def update(self, tok_str: Optional[str]) -> None:
@@ -483,8 +545,18 @@ class DecodeGuardState:
             self.last_tok_is_barline = False
             return
         if self.in_text_span:
-            if tok_str == "</text_span>":
+            if tok_str in ("</text_span>", "</txt>"):
                 self.in_text_span = False
+                self.cur_text_tag = None
+            elif (
+                self.cur_text_tag in LYRIC_OPEN_TAGS
+                and tok_str.startswith("@")
+                and tok_str[1:].isdigit()
+            ):
+                onset_idx = int(tok_str[1:])
+                self.sys_lyr_onset_counts[onset_idx] = (
+                    self.sys_lyr_onset_counts.get(onset_idx, 0) + 1
+                )
             self.last_tok_is_barline = False
             return
         if (
@@ -494,6 +566,11 @@ class DecodeGuardState:
             and not tok_str.startswith("<schema:")
         ):
             self.in_text_span = True
+            self.cur_text_tag = tok_str
+            if tok_str in LYRIC_OPEN_TAGS:
+                self.notehead_lyr_spans += 1
+                if tok_str == "<sys_lyr>":
+                    self.sys_lyr_spans += 1
             self.last_tok_is_barline = False
             return
         if tok_str == "<sys>":
@@ -505,6 +582,9 @@ class DecodeGuardState:
             self.sys_rest_bars = 0
             self.consecutive_rest_bars = 0
             self.consecutive_pure_rest_bars = 0
+            self.notehead_lyr_spans = 0
+            self.sys_lyr_spans = 0
+            self.sys_lyr_onset_counts.clear()
             if not self.header_staves_locked and self.cur_measure_staves > 0:
                 self.header_staves = self.cur_measure_staves
                 self.header_staves_locked = True
@@ -541,6 +621,7 @@ class DecodeGuardState:
             self.last_tok_is_barline = False
         elif is_barline_token(tok_str):
             self.in_header = False
+            self.notehead_lyr_spans = 0
             if not self.cur_measure_is_multirest:
                 if self.n_sys_sep == 0 and self.cur_measure_staves > 0:
                     if self.declared_header_staves == 0 or self.staff_overrun_suppressions == 0:
@@ -572,15 +653,17 @@ class DecodeGuardState:
             self.cur_measure_is_pickup = False
             self.cur_measure_is_partial = False
             self.last_tok_is_barline = True
-        elif tok_str in PITCH_STEPS:
+        elif tok_str in PITCH_STEPS or tok_str == "unpitched":
             self.in_header = False
             self.sys_has_note = True
             self.consecutive_rest_bars = 0
             self.consecutive_pure_rest_bars = 0
+            self.notehead_lyr_spans = 0
             self.cur_measure_toks.append(tok_str)
             self.last_tok_is_barline = False
         elif tok_str == REST_BAR:
             self.in_header = False
+            self.notehead_lyr_spans = 0
             self.consecutive_rest_bars += 1
             if not self.sys_has_note:
                 self.sys_rest_bars += 1
@@ -588,6 +671,7 @@ class DecodeGuardState:
             self.last_tok_is_barline = False
         elif tok_str in REST_TOKENS:
             self.in_header = False
+            self.notehead_lyr_spans = 0
             if not self.sys_has_note:
                 self.sys_rest_bars += 1
             self.cur_measure_toks.append(tok_str)

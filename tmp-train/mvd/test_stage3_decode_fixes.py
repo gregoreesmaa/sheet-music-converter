@@ -281,3 +281,157 @@ def test_c2_5c_detect_sys_loop_default_matches_grammar_max_systems():
 
     assert dv.detect_sys_loop(_distinct_systems(24)) is False
     assert dv.detect_sys_loop(_distinct_systems(25)) is True
+
+
+# ---------------------------------------------------------------------------
+# Bucket C1: Clara Polonaise A-B-A reprise must NOT be truncated
+# ---------------------------------------------------------------------------
+
+
+def test_bucket_c1_clara_aba_reprise_not_truncated():
+    # Reproduce Clara Schumann Polonaise Op. 1 No. 1 A-B-A reprise:
+    # S1 = M1-M4, S2 = M5-M7, S3 = M8-M11, S4 = M12 + M1-M4 (+ trailing Layer-3 dir),
+    # S5 = M5-M7 (non-adjacent exact match to S2), S6 = M20-M23.
+    hdr = ["clef-G-2", "key+0", "time-3-4"]
+    s1 = hdr + _make_bar("G") + _make_bar("F") + _make_bar("E") + _make_bar("D")
+    s2 = hdr + _make_bar("D") + _make_bar("E") + _make_bar("B")
+    s3 = hdr + _make_bar("A") + _make_bar("C") + _make_bar("F") + _make_bar("G")
+    s4 = (
+        hdr
+        + _make_bar("B")
+        + _make_bar("G")
+        + _make_bar("F")
+        + _make_bar("E")
+        + _make_bar("D")
+        + ["<sys_dir>", "p", "</text_span>"]
+    )
+    s5_reprise = list(s2)  # Non-adjacent reprise of S2 (M17-M19 == M5-M7)
+
+    # 1. Even with expected_sys_count=None, non-adjacent S5 matching S2 must NOT be dropped.
+    toks_5 = s1 + ["<sys>"] + s2 + ["<sys>"] + s3 + ["<sys>"] + s4 + ["<sys>"] + s5_reprise
+    assert E.truncate_duplicate_trailing_systems(toks_5) == toks_5
+
+    # 2. When expected_sys_count=6.03, emitted_systems (6) <= round(6.03) NEVER truncates,
+    #    even if S6 were an adjacent duplicate of S5.
+    toks_6_adj = toks_5 + ["<sys>"] + list(s5_reprise)
+    assert E.truncate_duplicate_trailing_systems(toks_6_adj, expected_sys_count=6.03) == toks_6_adj
+
+    # 3. When expected_sys_count=5.0 and emitted_systems=6 > 5, adjacent duplicate S6 IS dropped,
+    #    stopping cleanly at 5 systems (keeping non-adjacent reprise S5).
+    assert E.truncate_duplicate_trailing_systems(toks_6_adj, expected_sys_count=5.0) == toks_5
+
+    # 4. PrefixState.can_emit_sys() allows non-adjacent A-B-A reprise [A, B, A],
+    #    while still blocking immediate adjacent duplicate [A, A] and 3rd cyclic repeat.
+    st = grammar.PrefixState(strict=False)
+    for tok in s1:
+        st.step(tok)
+    assert st.can_emit_sys() is True
+    st.reset_system()
+    for tok in s2:
+        st.step(tok)
+    assert st.can_emit_sys() is True
+    st.reset_system()
+    for tok in s1:  # Non-adjacent reprise of s1!
+        st.step(tok)
+    assert st.can_emit_sys() is True
+    st.reset_system()
+    for tok in s1:  # Immediate adjacent duplicate of s1 -> blocked!
+        st.step(tok)
+    assert st.can_emit_sys() is False
+
+
+# ---------------------------------------------------------------------------
+# Bucket C2: Per-notehead & percussion-01 sticking-lyric loop cap (<= 4)
+# ---------------------------------------------------------------------------
+
+
+def test_bucket_c2_per_notehead_and_percussion_lyric_cap():
+    sys_lyr_id = bekern_full.FULL_TOKEN_TO_ID["<sys_lyr>"]
+    close_id = bekern_full.TEXT_SPAN_CLOSE_TOKEN_ID
+    eos_id = bekern_full.FULL_TOKEN_TO_ID["<eos>"]
+    vocab_size = len(bekern_full.FULL_VOCAB)
+
+    # 1. Single notehead: 1..4 choral verses allowed; 5th suppressed.
+    cfg = DF.DecodeGuardConfig(max_lyrics_per_notehead=4, lyric_overrun_penalty=50.0)
+    st = DF.DecodeGuardState(cfg)
+    for tok in ("clef-G-2", "key+0", "time-4-4", "quarter", "C", "4"):
+        st.update(tok)
+    for verse in range(4):
+        assert st.should_suppress_lyric() is False, f"verse {verse + 1} should be allowed"
+        st.update("<sys_lyr>")
+        st.update("</text_span>")
+    assert st.should_suppress_lyric() is True
+    logits = torch.zeros(vocab_size)
+    adj = E._apply_decode_guard_logits(
+        logits,
+        st,
+        eos_id=eos_id,
+        rest_ids=(),
+        lyric_open_ids=(sys_lyr_id,),
+        text_span_close_id=close_id,
+    )
+    assert float(adj[sys_lyr_id].item()) == -50.0
+
+    # 2. 4-staff SATB choral score: 4 verses across 4 staves (16 <sys_lyr> spans) all allowed,
+    #    with notehead_lyr_spans resetting on each new notehead.
+    st_satb = DF.DecodeGuardState(cfg)
+    for _ in range(4):
+        st_satb.update("<staff-def>")
+        st_satb.update("clef-G-2")
+    assert st_satb.effective_staves_for_lyrics() == 4
+    for staff_i in range(4):
+        st_satb.update("quarter")
+        st_satb.update("C")
+        st_satb.update("4")
+        for _ in range(4):
+            assert st_satb.should_suppress_lyric() is False
+            st_satb.update("<sys_lyr>")
+            st_satb.update("</text_span>")
+        if staff_i < 3:
+            st_satb.update("<staff>")
+    assert st_satb.sys_lyr_spans == 16
+    assert st_satb.should_suppress_lyric() is True
+
+    # 3. percussion-01-snare: 1-staff unpitched score emitting <sys_lyr> across bars in 1 system
+    #    caps cleanly at 4 spans (blocking the 26-span sticking-lyric loop), while keeping
+    #    allow_percussion_tab=True grammar 100% intact.
+    st_perc = DF.DecodeGuardState(cfg)
+    st_perc.update("clef-G-2")
+    for bar_i in range(6):
+        st_perc.update("unpitched")
+        st_perc.update("quarter")
+        st_perc.update("bar")
+        if bar_i < 4:
+            assert st_perc.should_suppress_lyric() is False
+            st_perc.update("<sys_lyr>")
+            st_perc.update("</text_span>")
+        else:
+            assert st_perc.should_suppress_lyric() is True
+
+    # 4. grammar.PrefixState also enforces MAX_LYRICS_PER_NOTEHEAD = 4 on <lyr> spans
+    #    and resets on next notehead while keeping allow_percussion_tab=True intact.
+    vm = dict(grammar._T)
+    next_id = max(vm.values()) + 1
+    for tok in ("<lyr>", "</txt>", "unpitched", "nh-slash"):
+        if tok not in vm:
+            vm[tok] = next_id
+            next_id += 1
+    gst = grammar.PrefixState(strict=False, allow_percussion_tab=True, vocab_map=vm)
+    for tok in ("clef-G-2", "key+0", "time-4-4", "quarter", "C", "4"):
+        gst.step(tok)
+    for _ in range(4):
+        allow, _ = gst.allowed()
+        assert vm["<lyr>"] in allow
+        gst.step("<lyr>")
+        gst.step("</txt>")
+    allow_5th, _ = gst.allowed()
+    assert vm["<lyr>"] not in allow_5th
+    assert vm["unpitched"] in allow_5th
+    gst.step("unpitched")
+    gst.step("quarter")
+    gst.step("C")
+    gst.step("5")
+    assert gst.notehead_lyr_spans == 0
+    gst.step("bar")
+    allow_next_bar, _ = gst.allowed()
+    assert vm["<lyr>"] in allow_next_bar
