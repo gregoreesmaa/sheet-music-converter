@@ -1,28 +1,37 @@
-"""Deterministic, lossless canonicalizer for `bekern` (`v1` and `v2a`) token streams.
+"""Deterministic, lossless canonicalizer for `bekern` (`v1`, `v2a`, and `<schema:full>`).
 
-Closes Gap 1 (I1 Canonical `bekern` Label-Normalization): eliminates duplicate
-surface forms for identical musical notation while preserving exact decoded
-note multisets and MusicXML round-trip semantics (0 Strict Note F1 loss).
+Closes Gap 1 (I1 Canonical `bekern` Label-Normalization) and Spec §5.4.1
+(`@i`-safe `<schema:full>` canonicalization): eliminates duplicate surface forms
+for identical musical notation while preserving exact decoded note multisets,
+Layer-3 `@i` anchor bindings, alternating meters, `<transpose>` / `<multirest>`
+multi-token attributes, percussion `unpitched` notes, and MusicXML round-trip
+semantics (0 Strict Note F1 loss).
 
 Canonicalization passes (applied per `<sys>` system):
-  1. Whitespace / empty-token cleanup.
-  2. Leading staff-header canonicalization: enforces `(clef, key, time)` order
-     per staff block and removes redundant beat-0 `time-*` / duplicate `key*` /
-     duplicate `clef-*` echoes that `decode_bekern` ignores or overwrites with
-     an identical value.
+  1. Wrapper isolation: preserves leading `<prev_state>...</prev_state>`,
+     `<schema:*>`, and `<score_meta>...</score_meta>` headers intact, and
+     isolates end-of-system Layer-3 `<open_tok>...</text_span>` spans before
+     barline splitting (never pre-stripping `<part_name>...</text_span>`).
+  2. Leading staff-header canonicalization: partitions Layer-0 per-staff blocks
+     (`<group>`, `<part>`, `<part_name>...</text_span>`, `<staff-def> [lines-N]`,
+     `clef-*`, `key*`, `time-*`, `<transpose> dia chr`), preserving non-identical
+     2-token alternating meters (`time-3-4 time-2-4`) and never sorting or
+     deduplicating across `clef-*` staff boundaries.
   3. Per-measure, per-`<staff>` voice regrouping (I1): regroups interleaved
      `voice-k` segments into strictly ascending `voice-1`, `voice-2`, ... order,
-     preserving measure-scoped attributes attached to each voice run.
-  4. Mid-measure header-run ordering (`clef -> key -> time`) and deduplication
-     of consecutive identical direction/attribute tokens (`dyn-*`, `hairpin-*`,
-     `ottava-*`, `volta-*`, `bar-repeat-left`, `clef-*`, `key*`, `time-*`).
-  5. Note/rest modifier-tail canonicalization: enforces canonical order matching
-     `mscz-rs` (`alter -> dot* -> slur-start -> slur-stop -> stacc -> accent ->
-     tenuto -> fermata -> art-* (fixed order) -> cue -> xstaff-* -> tie-start ->
-     tie-stop`) and deduplicates repeated non-`dot` modifiers on the same event.
-  6. Chord pitch ordering: sorts same-onset chord runs strictly ascending by
-     `(midi_pitch, diatonic_pitch, alter, duration_rank, tail)`, keeping `grace`
-     on the root tone and `chord` before every non-root tone.
+     peeling single-token and atomic multi-token (`<transpose> dia chr`,
+     `<multirest> multirest-N`) measure attributes and tracking `@perm_voice`.
+  4. Mid-measure header-run ordering (`clef -> key -> time`, never across
+     `clef-*` boundaries) and deduplication of consecutive identical direction /
+     attribute tokens while preserving alternating meters and atomic multi-token
+     attributes.
+  5. Note/rest modifier-tail canonicalization (Layer 1 + Layer 2 tails),
+     empty-tail lone `[voice-N] rest whole` (`barlen < 4.0`) -> `bar-rest`,
+     and W3C `<multirest>` inline `bar-rest` collapsing.
+  6. Chord pitch ordering for pitched and `[grace] unpitched` / `<chord> unpitched`
+     runs, composing `@perm_voice` + `@perm_chord` with system-wide cumulative
+     notehead offsets to remap Layer-3 `@i` anchors (preserving `@k` when
+     `k >= total_sys_notes`).
 """
 
 from __future__ import annotations
@@ -83,6 +92,8 @@ ALTERS: dict[str, int] = {
     "a2": 2,
 }
 
+_MICROTONAL_ACC = frozenset({"q#", "qb", "3q#", "3qb", "acc-caut", "acc-paren"})
+
 CLOSING_BARLINES = frozenset(
     {
         "bar",
@@ -91,6 +102,19 @@ CLOSING_BARLINES = frozenset(
         "bar-repeat-right",
     }
 )
+
+_LAYER3_SPAN_OPENS = frozenset(
+    {
+        "<sys_lyr>",
+        "<harm>",
+        "<tempo>",
+        "<dir>",
+        "<reh>",
+        "<fb>",
+    }
+)
+_TEXT_SPAN_CLOSE = "</text_span>"
+_GROUP_ARGS = frozenset({"brace", "bracket", "barline"})
 
 # Canonical modifier order matching `mscz-rs/src/musicxml_import.rs` + `bekern.rs`.
 _CORE_ARTS_ORDER: dict[str, int] = {
@@ -112,6 +136,52 @@ _V2_ARTS_ORDER: dict[str, int] = {
     "art-arpeggiate": 8,
 }
 
+_FULL_EXTRA_ARTS = frozenset(
+    {
+        "marcato",
+        "mordent-up",
+        "mordent-lo",
+        "turn",
+        "turn-inv",
+        "tremolo-1",
+        "tremolo-2",
+        "tremolo-3",
+        "tremolo-2n",
+        "arp-up",
+        "arp-down",
+        "arp-non",
+        "trill-line-open",
+        "trill-line-close",
+        "gliss-open",
+        "gliss-close",
+        "breath",
+        "caesura",
+        "harmonics",
+    }
+)
+
+_LAYER1_NOTE_TAILS = frozenset(
+    {
+        "stem-up",
+        "stem-down",
+        "beam-start",
+        "beam-cont",
+        "beam-end",
+        "beam-hook-l",
+        "beam-hook-r",
+        "nh-x",
+        "nh-diamond",
+        "nh-slash",
+        "nh-triangle",
+        "nh-circle-x",
+        "nh-square",
+        "str",
+        "fret",
+        "bend",
+        "hopo",
+    }
+)
+
 _SLUR_MODS = frozenset(
     {
         "slur-start",
@@ -129,6 +199,24 @@ _SLUR_MODS = frozenset(
 
 _TIES = frozenset({"tie-start", "tie-stop"})
 
+_SINGLE_MEASURE_ATTR_EXACT = frozenset(
+    {
+        "bar-repeat-left",
+        "15ma-open",
+        "15ma-close",
+        "15mb-open",
+        "15mb-close",
+        "15-stop",
+        "<inst-change>",
+        "<pickup>",
+        "D.C.",
+        "D.S.",
+        "Segno",
+        "Coda",
+        "Fine",
+    }
+)
+
 
 def _is_octave(tok: str) -> bool:
     if not tok:
@@ -136,6 +224,18 @@ def _is_octave(tok: str) -> bool:
     if tok[0] == "-":
         return len(tok) > 1 and tok[1:].isdigit()
     return tok.isdigit()
+
+
+def _is_signed_int(tok: str) -> bool:
+    if not tok:
+        return False
+    if tok[0] in ("-", "+"):
+        return len(tok) > 1 and tok[1:].isdigit()
+    return tok.isdigit()
+
+
+def _is_schema_token(tok: str) -> bool:
+    return tok.startswith("<schema:") and tok.endswith(">")
 
 
 def _is_header_token(tok: str) -> bool:
@@ -154,7 +254,7 @@ def _is_voice_token(tok: str) -> Optional[int]:
 
 def _is_measure_attr_token(tok: str) -> bool:
     return (
-        tok == "bar-repeat-left"
+        tok in _SINGLE_MEASURE_ATTR_EXACT
         or tok.startswith("clef-")
         or tok.startswith("key")
         or tok.startswith("time-")
@@ -162,12 +262,14 @@ def _is_measure_attr_token(tok: str) -> bool:
         or tok.startswith("hairpin-")
         or tok.startswith("ottava-")
         or tok.startswith("volta-")
+        or tok.startswith("pedal-")
+        or tok.startswith("mrep-")
     )
 
 
 def _is_dedupable_consec_token(tok: str) -> bool:
     return (
-        tok == "bar-repeat-left"
+        tok in _SINGLE_MEASURE_ATTR_EXACT
         or tok.startswith("clef-")
         or tok.startswith("key")
         or tok.startswith("time-")
@@ -175,15 +277,26 @@ def _is_dedupable_consec_token(tok: str) -> bool:
         or tok.startswith("hairpin-")
         or tok.startswith("ottava-")
         or tok.startswith("volta-")
+        or tok.startswith("pedal-")
+        or tok.startswith("mrep-")
     )
 
 
 def _is_tail_token(tok: str, allow_ties: bool = True) -> bool:
-    if tok == "dot" or tok in ALTERS:
+    if tok == "dot" or tok in ALTERS or tok in _MICROTONAL_ACC:
         return True
     if tok in _SLUR_MODS or tok in _CORE_ARTS_ORDER or tok in _V2_ARTS_ORDER:
         return True
-    if tok.startswith("art-") or tok == "cue" or tok.startswith("xstaff-"):
+    if tok in _FULL_EXTRA_ARTS or tok in _LAYER1_NOTE_TAILS:
+        return True
+    if (
+        tok.startswith("art-")
+        or tok == "cue"
+        or tok.startswith("xstaff-")
+        or tok.startswith("fing-")
+        or tok.startswith("str-")
+        or tok.startswith("fret-")
+    ):
         return True
     if allow_ties and tok in _TIES:
         return True
@@ -193,6 +306,8 @@ def _is_tail_token(tok: str, allow_ties: bool = True) -> bool:
 def _tail_sort_key(tok: str) -> tuple[int, int, str]:
     if tok in ALTERS:
         return (0, 0, tok)
+    if tok in _MICROTONAL_ACC:
+        return (0, 1, tok)
     if tok == "dot":
         return (1, 0, tok)
     if tok == "slur-start":
@@ -208,8 +323,12 @@ def _tail_sort_key(tok: str) -> tuple[int, int, str]:
         return (4, _V2_ARTS_ORDER[tok], tok)
     if tok.startswith("art-"):
         return (4, 100, tok)
+    if tok in _FULL_EXTRA_ARTS or tok.startswith("fing-"):
+        return (4, 200, tok)
     if tok == "cue":
         return (5, 0, tok)
+    if tok in _LAYER1_NOTE_TAILS or tok.startswith("str-") or tok.startswith("fret-"):
+        return (5, 50, tok)
     if tok == "xstaff-up":
         return (6, 0, tok)
     if tok == "xstaff-down":
@@ -233,95 +352,370 @@ def _header_rank(tok: str) -> int:
     return 3
 
 
+def _parse_time_barlen(tok: str) -> Optional[float]:
+    """Return measure length in quarter-note beats for a `time-*` token, or None."""
+    if not tok.startswith("time-"):
+        return None
+    body = tok[5:]
+    if body == "C":
+        return 4.0
+    if body in ("C-cut", "cut"):
+        return 4.0
+    parts = body.replace("/", "-").split("-")
+    if len(parts) == 2 and parts[0].isdigit() and parts[1].isdigit():
+        num = int(parts[0])
+        den = int(parts[1])
+        if num > 0 and den > 0:
+            return float(num) * (4.0 / float(den))
+    return None
+
+
+def _split_leading_stream_wrappers(tokens: list[str]) -> tuple[list[str], list[str], bool]:
+    """Extract leading `<prev_state>...</prev_state>`, `<schema:*>`, `<score_meta>...</score_meta>`."""
+    n = len(tokens)
+    i = 0
+    prefix: list[str] = []
+    is_full = False
+
+    while i < n:
+        tok = tokens[i]
+        if tok == "<prev_state>":
+            try:
+                end_idx = tokens.index("</prev_state>", i + 1)
+                prefix.extend(tokens[i : end_idx + 1])
+                i = end_idx + 1
+                continue
+            except ValueError:
+                prefix.extend(tokens[i:])
+                i = n
+                break
+        if _is_schema_token(tok):
+            if tok == "<schema:full>":
+                is_full = True
+            prefix.append(tok)
+            i += 1
+            continue
+        if tok == "<score_meta>":
+            try:
+                end_idx = tokens.index("</score_meta>", i + 1)
+                prefix.extend(tokens[i : end_idx + 1])
+                i = end_idx + 1
+                continue
+            except ValueError:
+                prefix.extend(tokens[i:])
+                i = n
+                break
+        break
+
+    return prefix, tokens[i:], is_full
+
+
+def _extract_layer3_spans(sys_tokens: list[str]) -> tuple[list[str], list[list[str]]]:
+    """Isolate Layer-3 `<open_tok>...</text_span>` blocks before barline splitting.
+
+    Preserves `<part_name>...</text_span>` in place inside the music/header stream.
+    """
+    music: list[str] = []
+    spans: list[list[str]] = []
+    n = len(sys_tokens)
+    i = 0
+    while i < n:
+        tok = sys_tokens[i]
+        if tok in _LAYER3_SPAN_OPENS:
+            span = [tok]
+            i += 1
+            while i < n:
+                span.append(sys_tokens[i])
+                if sys_tokens[i] == _TEXT_SPAN_CLOSE:
+                    i += 1
+                    break
+                i += 1
+            spans.append(span)
+            continue
+        music.append(tok)
+        i += 1
+    return music, spans
+
+
+def _split_leading_headers(tokens: list[str]) -> tuple[list[str], list[str]]:
+    """Split leading Layer-0 per-staff headers from the system musical body."""
+    n = len(tokens)
+    i = 0
+    while i < n:
+        tok = tokens[i]
+        if tok == "<group>":
+            i += 1
+            if i < n and tokens[i] in _GROUP_ARGS:
+                i += 1
+            continue
+        if tok == "<part>":
+            i += 1
+            continue
+        if tok == "<part_name>":
+            i += 1
+            while i < n and tokens[i] != _TEXT_SPAN_CLOSE:
+                i += 1
+            if i < n and tokens[i] == _TEXT_SPAN_CLOSE:
+                i += 1
+            continue
+        if tok == "<staff-def>":
+            i += 1
+            if i < n and tokens[i].startswith("lines-"):
+                i += 1
+            continue
+        if _is_header_token(tok):
+            i += 1
+            continue
+        if tok == "<transpose>" and i + 2 < n and _is_signed_int(tokens[i + 1]) and _is_signed_int(tokens[i + 2]):
+            i += 3
+            continue
+        break
+    return tokens[:i], tokens[i:]
+
+
 def _canonicalize_leading_headers(header_tokens: list[str]) -> list[str]:
-    """Normalize leading staff headers into canonical `(clef, key, time)` blocks.
+    """Normalize leading staff headers into canonical per-staff blocks.
 
-    In `mscz-rs/src/decode.rs`, the leading header loop:
-      - creates one staff entry per `clef-*`
-      - sets `leading_keys.last_mut()` on each `key*`
-      - sets `time` on the FIRST `time-*` and ignores every subsequent `time-*`.
-
-    Therefore:
-      - Within each staff block (from one `clef-*` up to the next `clef-*`),
-        reorder `(clef, key, time)` canonically.
-      - Drop redundant duplicate `key*` tokens within the same staff block when
-        they repeat the active key (e.g., beat-0 `key-2` echo after staff 2's
-        `key-2`). If a second distinct `key*` appears (rare), keep only the
-        effective last value (which is what `decode.rs` keeps).
-      - Keep at most one `time-*` per staff block (the first one, matching
-        `decode.rs` / `to_bekern` staff-triple structure); drop redundant extra
-        beat-0 `time-*` echoes appended after the last staff's `time-*`.
+    Supports both legacy `(clef, key, time)` headers and `<schema:full>`
+    `<group>` / `<part>` / `<part_name>...</text_span>` / `<staff-def> [lines-N]` /
+    `<transpose> dia chr` headers. Preserves non-identical 2-token alternating
+    meters (`time-3-4 time-2-4`) and never sorts/deduplicates across `clef-*`
+    staff boundaries.
     """
     if not header_tokens:
         return []
 
-    # Partition into optional pre-clef tokens + one block per `clef-*`.
-    pre_clef: list[str] = []
-    blocks: list[list[str]] = []
-    for tok in header_tokens:
+    class _StaffHeaderBlock:
+        __slots__ = ("prefix", "clef", "keys", "times", "transposes")
+
+        def __init__(self) -> None:
+            self.prefix: list[str] = []
+            self.clef: Optional[str] = None
+            self.keys: list[str] = []
+            self.times: list[str] = []
+            self.transposes: list[list[str]] = []
+
+        def has_core(self) -> bool:
+            return (
+                self.clef is not None
+                or bool(self.keys)
+                or bool(self.times)
+                or bool(self.transposes)
+            )
+
+        def is_empty(self) -> bool:
+            return not self.prefix and not self.has_core()
+
+    blocks: list[_StaffHeaderBlock] = []
+    cur = _StaffHeaderBlock()
+    n = len(header_tokens)
+    i = 0
+
+    def start_new_if_needed() -> None:
+        nonlocal cur
+        if cur.has_core():
+            blocks.append(cur)
+            cur = _StaffHeaderBlock()
+
+    while i < n:
+        tok = header_tokens[i]
+        if tok == "<group>":
+            start_new_if_needed()
+            cur.prefix.append(tok)
+            i += 1
+            if i < n and header_tokens[i] in _GROUP_ARGS:
+                cur.prefix.append(header_tokens[i])
+                i += 1
+            continue
+        if tok == "<part>":
+            start_new_if_needed()
+            cur.prefix.append(tok)
+            i += 1
+            continue
+        if tok == "<part_name>":
+            start_new_if_needed()
+            cur.prefix.append(tok)
+            i += 1
+            while i < n:
+                cur.prefix.append(header_tokens[i])
+                if header_tokens[i] == _TEXT_SPAN_CLOSE:
+                    i += 1
+                    break
+                i += 1
+            continue
+        if tok == "<staff-def>":
+            start_new_if_needed()
+            cur.prefix.append(tok)
+            i += 1
+            if i < n and header_tokens[i].startswith("lines-"):
+                cur.prefix.append(header_tokens[i])
+                i += 1
+            continue
         if tok.startswith("clef-"):
-            blocks.append([tok])
-        elif blocks:
-            blocks[-1].append(tok)
-        else:
-            pre_clef.append(tok)
+            if cur.clef is not None:
+                blocks.append(cur)
+                cur = _StaffHeaderBlock()
+            cur.clef = tok
+            i += 1
+            continue
+        if tok.startswith("key"):
+            cur.keys.append(tok)
+            i += 1
+            continue
+        if tok.startswith("time-"):
+            cur.times.append(tok)
+            i += 1
+            continue
+        if tok == "<transpose>" and i + 2 < n and _is_signed_int(header_tokens[i + 1]) and _is_signed_int(header_tokens[i + 2]):
+            cur.transposes.append([tok, header_tokens[i + 1], header_tokens[i + 2]])
+            i += 3
+            continue
+        # Fallback: preserve unknown token in current prefix
+        cur.prefix.append(tok)
+        i += 1
+
+    if not cur.is_empty():
+        blocks.append(cur)
 
     out: list[str] = []
-    if pre_clef:
-        keys = [t for t in pre_clef if t.startswith("key")]
-        times = [t for t in pre_clef if t.startswith("time-")]
-        if keys:
-            out.append(keys[-1])
-        if times:
-            out.append(times[0])
-
     for blk in blocks:
-        clef_tok = blk[0]
-        keys = [t for t in blk[1:] if t.startswith("key")]
-        times = [t for t in blk[1:] if t.startswith("time-")]
-        out.append(clef_tok)
-        if keys:
-            # `decode.rs` overwrites `leading_keys.last_mut()`, so last wins.
-            out.append(keys[-1])
-        if times:
-            # `to_bekern` emits one `time-*` per staff; any second `time-*`
-            # in the same block is a beat-0 echo ignored by `decode.rs`.
-            out.append(times[0])
+        out.extend(blk.prefix)
+        if blk.clef is not None:
+            out.append(blk.clef)
+        if blk.keys:
+            out.append(blk.keys[-1])
+        if blk.times:
+            out.append(blk.times[0])
+            # Preserve non-identical 2-token alternating meter (e.g., `time-3-4 time-2-4`)
+            if len(blk.times) >= 2 and blk.times[1] != blk.times[0]:
+                out.append(blk.times[1])
+        if blk.transposes:
+            out.extend(blk.transposes[-1])
 
     return out
 
 
 def _canonicalize_mid_headers_and_dups(tokens: list[str]) -> list[str]:
-    """Order contiguous mid-measure `(clef, key, time)` runs and dedup consec dirs."""
+    """Order contiguous mid-measure `(clef, key, time)` runs and dedup consec dirs.
+
+    Never sorts or deduplicates across `clef-*` staff boundaries; steps atomic
+    multi-token `<transpose> dia chr` and `<multirest> multirest-N` units;
+    preserves non-identical 2-token alternating meters (`time-3-4 time-2-4`).
+    """
     n = len(tokens)
     out: list[str] = []
     i = 0
     while i < n:
-        if _is_header_token(tokens[i]):
+        tok = tokens[i]
+
+        # Atomic 3-token `<transpose> dia chr`
+        if tok == "<transpose>" and i + 2 < n and _is_signed_int(tokens[i + 1]) and _is_signed_int(tokens[i + 2]):
+            unit = [tok, tokens[i + 1], tokens[i + 2]]
+            if len(out) >= 3 and out[-3:] == unit:
+                i += 3
+                continue
+            out.extend(unit)
+            i += 3
+            continue
+
+        # Atomic 2-token `<multirest> multirest-N` or `<multirest> <digits>`
+        if tok == "<multirest>" and i + 1 < n and (tokens[i + 1].startswith("multirest-") or tokens[i + 1].isdigit()):
+            unit = [tok, tokens[i + 1]]
+            if len(out) >= 2 and out[-2:] == unit:
+                i += 2
+                continue
+            out.extend(unit)
+            i += 2
+            continue
+
+        if _is_header_token(tok):
             j = i
             while j < n and _is_header_token(tokens[j]):
                 j += 1
             run = tokens[i:j]
-            if len(run) > 1:
-                # Stable sort by (clef=0, key=1, time=2)
-                run = sorted(run, key=_header_rank)
+            # Split run at any subsequent `clef-*` so we never sort/dedup across staff boundaries
+            sub_runs: list[list[str]] = []
+            cur_sub: list[str] = []
+            seen_clef = False
             for t in run:
-                if out and out[-1] == t and _is_dedupable_consec_token(t):
-                    continue
-                out.append(t)
+                if t.startswith("clef-") and seen_clef:
+                    sub_runs.append(cur_sub)
+                    cur_sub = [t]
+                else:
+                    if t.startswith("clef-"):
+                        seen_clef = True
+                    cur_sub.append(t)
+            if cur_sub:
+                sub_runs.append(cur_sub)
+
+            for sub in sub_runs:
+                if len(sub) > 1:
+                    sub = sorted(sub, key=_header_rank)
+                for t in sub:
+                    if out and out[-1] == t and _is_dedupable_consec_token(t):
+                        continue
+                    out.append(t)
             i = j
         else:
-            t = tokens[i]
-            if out and out[-1] == t and _is_dedupable_consec_token(t):
+            if out and out[-1] == tok and _is_dedupable_consec_token(tok):
                 i += 1
                 continue
-            out.append(t)
+            out.append(tok)
             i += 1
     return out
 
 
-def _canonicalize_voice_order_segment(seg_tokens: list[str]) -> list[str]:
-    """Regroup interleaved `voice-k` runs in a single measure/staff segment (I1)."""
+def _count_noteheads_in_tokens(tokens: list[str]) -> int:
+    """Count notehead events (pitched, unpitched, grace, chord tones; excluding rests)."""
+    n = len(tokens)
+    i = 0
+    count = 0
+    while i < n:
+        tok = tokens[i]
+        # Skip multi-token attributes so their args are never misread
+        if tok == "<transpose>" and i + 2 < n:
+            i += 3
+            continue
+        if tok == "<multirest>" and i + 1 < n:
+            i += 2
+            continue
+        if tok == "<part_name>":
+            i += 1
+            while i < n and tokens[i] != _TEXT_SPAN_CLOSE:
+                i += 1
+            if i < n:
+                i += 1
+            continue
+        if tok == "rest" and i + 1 < n and tokens[i + 1] in DURATIONS:
+            i += 2
+            while i < n and _is_tail_token(tokens[i], allow_ties=False):
+                i += 1
+            continue
+        j = i
+        if j < n and tokens[j] in ("grace", "grace-slash"):
+            j += 1
+        if j < n and tokens[j] in ("chord", "<chord>"):
+            j += 1
+        if j < n and tokens[j] == "unpitched":
+            j += 1
+        if j + 2 < n and tokens[j] in DURATIONS and tokens[j + 1] in STEPS and _is_octave(tokens[j + 2]):
+            count += 1
+            i = j + 3
+            while i < n and _is_tail_token(tokens[i], allow_ties=True):
+                i += 1
+            continue
+        i += 1
+    return count
+
+
+def _canonicalize_voice_order_segment_with_perm(seg_tokens: list[str]) -> tuple[list[str], list[int]]:
+    """Regroup interleaved `voice-k` runs in a single measure/staff segment (I1).
+
+    Returns `(canonical_tokens, perm_voice)` where `perm_voice[old_local_idx] = new_local_idx`.
+    """
+    n_notes = _count_noteheads_in_tokens(seg_tokens)
+    identity = list(range(n_notes))
+
     prev_v = 0
     is_mono = True
     for tok in seg_tokens:
@@ -332,50 +726,96 @@ def _canonicalize_voice_order_segment(seg_tokens: list[str]) -> list[str]:
                 break
             prev_v = v
     if is_mono:
-        return seg_tokens
+        return seg_tokens, identity
 
-    leading_orphans: list[str] = []
+    # Each chunk stored as (tokens, list_of_old_note_indices)
+    leading_orphans: list[tuple[list[str], list[int]]] = []
     voice_first_attrs: dict[int, list[str]] = {}
-    voice_events: dict[int, list[str]] = {}
+    voice_events: dict[int, list[tuple[list[str], list[int]]]] = {}
 
     cur_voice: Optional[int] = None
     cur_buf: list[str] = []
+    note_cursor = 0
 
     def peel_trailing_attrs(buf: list[str]) -> tuple[list[str], list[str]]:
         cut = len(buf)
-        while cut > 0 and _is_measure_attr_token(buf[cut - 1]):
-            cut -= 1
+        while cut > 0:
+            # Atomic 3-token `<transpose> dia chr`
+            if cut >= 3 and buf[cut - 3] == "<transpose>" and _is_signed_int(buf[cut - 2]) and _is_signed_int(buf[cut - 1]):
+                cut -= 3
+                continue
+            # Atomic 2-token `<multirest> multirest-N` or `<multirest> <digits>`
+            if cut >= 2 and buf[cut - 2] == "<multirest>" and (buf[cut - 1].startswith("multirest-") or buf[cut - 1].isdigit()):
+                cut -= 2
+                continue
+            if _is_measure_attr_token(buf[cut - 1]):
+                cut -= 1
+                continue
+            break
         return buf[:cut], buf[cut:]
+
+    def alloc_indices(toks: list[str]) -> list[int]:
+        nonlocal note_cursor
+        cnt = _count_noteheads_in_tokens(toks)
+        idxs = list(range(note_cursor, note_cursor + cnt))
+        note_cursor += cnt
+        return idxs
 
     for tok in seg_tokens:
         v = _is_voice_token(tok)
         if v is not None:
             head, attrs = peel_trailing_attrs(cur_buf)
+            head_idxs = alloc_indices(head)
             if cur_voice is None:
-                leading_orphans.extend(head)
+                if head:
+                    leading_orphans.append((head, head_idxs))
             else:
-                voice_events[cur_voice].extend(head)
+                if head:
+                    voice_events[cur_voice].append((head, head_idxs))
 
             if v not in voice_events:
                 voice_first_attrs[v] = list(attrs)
                 voice_events[v] = []
             else:
-                voice_events[v].extend(attrs)
+                if attrs:
+                    voice_events[v].append((list(attrs), []))
             cur_voice = v
             cur_buf = []
         else:
             cur_buf.append(tok)
 
+    tail_idxs = alloc_indices(cur_buf)
     if cur_voice is None:
-        leading_orphans.extend(cur_buf)
+        if cur_buf:
+            leading_orphans.append((cur_buf, tail_idxs))
     else:
-        voice_events[cur_voice].extend(cur_buf)
+        if cur_buf:
+            voice_events[cur_voice].append((cur_buf, tail_idxs))
 
-    out: list[str] = list(leading_orphans)
+    out: list[str] = []
+    old_order_in_new: list[int] = []
+    for chunk_toks, chunk_idxs in leading_orphans:
+        out.extend(chunk_toks)
+        old_order_in_new.extend(chunk_idxs)
     for v in sorted(voice_events.keys()):
         out.extend(voice_first_attrs[v])
         out.append(f"voice-{v}")
-        out.extend(voice_events[v])
+        for chunk_toks, chunk_idxs in voice_events[v]:
+            out.extend(chunk_toks)
+            old_order_in_new.extend(chunk_idxs)
+
+    if len(old_order_in_new) != n_notes:
+        return out, identity
+
+    perm = [0] * n_notes
+    for new_idx, old_idx in enumerate(old_order_in_new):
+        perm[old_idx] = new_idx
+    return out, perm
+
+
+def _canonicalize_voice_order_segment(seg_tokens: list[str]) -> list[str]:
+    """Regroup interleaved `voice-k` runs in a single measure/staff segment (I1)."""
+    out, _ = _canonicalize_voice_order_segment_with_perm(seg_tokens)
     return out
 
 
@@ -395,14 +835,66 @@ def _canonicalize_tail(tail: list[str]) -> list[str]:
     return out
 
 
-def _canonicalize_notes_and_chords(seg_tokens: list[str]) -> list[str]:
-    """Canonicalize note/rest modifier tails and sort chord runs ascending by pitch."""
+def _match_note_head(seg_tokens: list[str], pos: int) -> Optional[tuple[bool, str, str, str, int]]:
+    """If `seg_tokens[pos:]` starts with `[unpitched] DUR STEP OCT`, return `(is_unpitched, dur, step, oct_s, next_pos)`."""
+    n = len(seg_tokens)
+    is_unpitched = False
+    j = pos
+    if j < n and seg_tokens[j] == "unpitched":
+        is_unpitched = True
+        j += 1
+    if j + 2 < n and seg_tokens[j] in DURATIONS and seg_tokens[j + 1] in STEPS and _is_octave(seg_tokens[j + 2]):
+        return (is_unpitched, seg_tokens[j], seg_tokens[j + 1], seg_tokens[j + 2], j + 3)
+    return None
+
+
+def _canonicalize_notes_and_chords_with_perm(
+    seg_tokens: list[str],
+    *,
+    barlen: Optional[float] = None,
+    is_full_schema: bool = False,
+) -> tuple[list[str], list[int]]:
+    """Canonicalize note/rest modifier tails and sort chord runs ascending by pitch.
+
+    Recognizes `[grace|grace-slash] [unpitched] DUR STEP OCT` and
+    `[chord|<chord>] [unpitched] DUR STEP OCT`. Returns `(out_tokens, perm_chord)`
+    where `perm_chord[old_local_idx] = new_local_idx`.
+    """
     n = len(seg_tokens)
     out: list[str] = []
+    old_order_in_new: list[int] = []
+    note_cursor = 0
     i = 0
+
+    # Collapse W3C `<multirest> multirest-N bar-rest` -> `<multirest> multirest-N`
+    # when `bar-rest` is the sole redundant rest in a `<schema:full>` multirest bar.
+    if is_full_schema and "<multirest>" in seg_tokens and "bar-rest" in seg_tokens:
+        if _count_noteheads_in_tokens(seg_tokens) == 0 and "rest" not in seg_tokens:
+            seg_tokens = [t for t in seg_tokens if t != "bar-rest"]
+            n = len(seg_tokens)
 
     while i < n:
         tok = seg_tokens[i]
+
+        # Atomic multi-token attrs passed through untouched
+        if tok == "<transpose>" and i + 2 < n:
+            out.extend(seg_tokens[i : i + 3])
+            i += 3
+            continue
+        if tok == "<multirest>" and i + 1 < n:
+            out.extend(seg_tokens[i : i + 2])
+            i += 2
+            continue
+        if tok == "<part_name>":
+            out.append(tok)
+            i += 1
+            while i < n:
+                out.append(seg_tokens[i])
+                if seg_tokens[i] == _TEXT_SPAN_CLOSE:
+                    i += 1
+                    break
+                i += 1
+            continue
 
         # Rest event: `rest <dur> [tail...]`
         if tok == "rest" and i + 1 < n and seg_tokens[i + 1] in DURATIONS:
@@ -417,36 +909,28 @@ def _canonicalize_notes_and_chords(seg_tokens: list[str]) -> list[str]:
             out.extend(_canonicalize_tail(tail))
             continue
 
-        # Potential pitched note or chord run (optionally preceded by `grace` / `grace-slash`)
+        # Potential pitched/unpitched note or chord run (optionally preceded by `grace` / `grace-slash`)
         grace_tok: Optional[str] = None
         start_i = i
-        if tok in ("grace", "grace-slash") and i + 3 < n and seg_tokens[i + 1] in DURATIONS and seg_tokens[i + 2] in STEPS and _is_octave(seg_tokens[i + 3]):
-            grace_tok = tok
-            i += 1
-            tok = seg_tokens[i]
+        if tok in ("grace", "grace-slash"):
+            if _match_note_head(seg_tokens, i + 1) is not None:
+                grace_tok = tok
+                i += 1
 
-        if (
-            tok in DURATIONS
-            and i + 2 < n
-            and seg_tokens[i + 1] in STEPS
-            and _is_octave(seg_tokens[i + 2])
-        ):
-            # Parse root tone + any immediately following `chord` / `<chord>` tones
-            chord_tones: list[tuple[tuple[int, int, int, int, tuple[str, ...]], list[str]]] = []
+        head_match = _match_note_head(seg_tokens, i)
+        if head_match is not None:
+            chord_tones: list[tuple[tuple[int, int, int, int, int, tuple[str, ...]], list[str], int]] = []
             chord_marker = "chord"
 
             while True:
-                dur = seg_tokens[i]
-                step = seg_tokens[i + 1]
-                oct_s = seg_tokens[i + 2]
-                i += 3
+                is_unpitched, dur, step, oct_s, next_i = head_match
+                i = next_i
                 tail_raw: list[str] = []
                 while i < n and _is_tail_token(seg_tokens[i], allow_ties=True):
                     tail_raw.append(seg_tokens[i])
                     i += 1
                 canon_tail = _canonicalize_tail(tail_raw)
 
-                # Extract alter (if any; placed first by `_canonicalize_tail`)
                 alt_val = 0
                 if canon_tail and canon_tail[0] in ALTERS:
                     alt_val = ALTERS[canon_tail[0]]
@@ -459,33 +943,36 @@ def _canonicalize_notes_and_chords(seg_tokens: list[str]) -> list[str]:
                     dia,
                     alt_val,
                     DURATION_ORDER.get(dur, 99),
+                    1 if is_unpitched else 0,
                     tuple(canon_tail),
                 )
-                tone_tokens = [dur, step, oct_s, *canon_tail]
-                chord_tones.append((sort_key, tone_tokens))
+                tone_tokens: list[str] = []
+                if is_unpitched:
+                    tone_tokens.append("unpitched")
+                tone_tokens.extend([dur, step, oct_s, *canon_tail])
+                chord_tones.append((sort_key, tone_tokens, note_cursor))
+                note_cursor += 1
 
                 # Check if next event is a chord continuation
-                if (
-                    i + 3 < n
-                    and seg_tokens[i] in ("chord", "<chord>")
-                    and seg_tokens[i + 1] in DURATIONS
-                    and seg_tokens[i + 2] in STEPS
-                    and _is_octave(seg_tokens[i + 3])
-                ):
-                    chord_marker = seg_tokens[i]
-                    i += 1
-                else:
-                    break
+                if i < n and seg_tokens[i] in ("chord", "<chord>"):
+                    next_head = _match_note_head(seg_tokens, i + 1)
+                    if next_head is not None:
+                        chord_marker = seg_tokens[i]
+                        i += 1
+                        head_match = next_head
+                        continue
+                break
 
             if len(chord_tones) > 1:
                 chord_tones.sort(key=lambda item: item[0])
 
             if grace_tok is not None:
                 out.append(grace_tok)
-            for idx_t, (_, tone_toks) in enumerate(chord_tones):
+            for idx_t, (_, tone_toks, old_nidx) in enumerate(chord_tones):
                 if idx_t > 0:
                     out.append(chord_marker)
                 out.extend(tone_toks)
+                old_order_in_new.append(old_nidx)
             continue
 
         # Any other token (revert if grace_tok wasn't consumed)
@@ -493,30 +980,93 @@ def _canonicalize_notes_and_chords(seg_tokens: list[str]) -> list[str]:
         out.append(seg_tokens[i])
         i += 1
 
+    # Lone `[voice-N] rest whole` (barlen < 4.0) -> `bar-rest` ONLY when zero modifier tail tokens
+    if barlen is not None and barlen < 4.0 and note_cursor == 0:
+        out = _collapse_lone_whole_rest_to_bar_rest(out)
+
+    perm = [0] * note_cursor
+    for new_idx, old_idx in enumerate(old_order_in_new):
+        perm[old_idx] = new_idx
+    return out, perm
+
+
+def _collapse_lone_whole_rest_to_bar_rest(seg_tokens: list[str]) -> list[str]:
+    """Rewrite lone `[voice-N] rest whole` (with zero tail tokens) to `bar-rest`."""
+    # Find indices of all `rest` tokens; only collapse if there is exactly 1 rest and no other duration/bar-rest
+    rest_positions = [idx for idx, t in enumerate(seg_tokens) if t == "rest"]
+    if len(rest_positions) != 1 or "bar-rest" in seg_tokens:
+        return seg_tokens
+    rp = rest_positions[0]
+    if rp + 1 >= len(seg_tokens) or seg_tokens[rp + 1] != "whole":
+        return seg_tokens
+    # Check that there are zero tail tokens after `rest whole`
+    if rp + 2 < len(seg_tokens) and _is_tail_token(seg_tokens[rp + 2], allow_ties=True):
+        return seg_tokens
+    # Ensure no other voice exists in this segment
+    voices = [t for t in seg_tokens if _is_voice_token(t) is not None]
+    if len(voices) > 1:
+        return seg_tokens
+    # Replace `rest whole` with `bar-rest`
+    return seg_tokens[:rp] + ["bar-rest"] + seg_tokens[rp + 2 :]
+
+
+def _canonicalize_notes_and_chords(seg_tokens: list[str]) -> list[str]:
+    """Canonicalize note/rest modifier tails and sort chord runs ascending by pitch."""
+    out, _ = _canonicalize_notes_and_chords_with_perm(seg_tokens)
     return out
 
 
-def _canonicalize_single_system(tokens: list[str]) -> list[str]:
-    """Canonicalize a single system (no `<sys>` separators)."""
+def _remap_layer3_span_anchors(span: list[str], sys_perm: list[int]) -> list[str]:
+    """Remap `@k` tokens inside a Layer-3 text span using `sys_perm` (preserving `k >= total`)."""
+    total = len(sys_perm)
+    out: list[str] = []
+    for tok in span:
+        if len(tok) >= 2 and tok[0] == "@" and tok[1:].isdigit():
+            k = int(tok[1:])
+            if 0 <= k < total:
+                out.append(f"@{sys_perm[k]}")
+            else:
+                out.append(tok)
+        else:
+            out.append(tok)
+    return out
+
+
+def _canonicalize_single_system(
+    tokens: list[str],
+    *,
+    is_full_schema: bool = False,
+    initial_barlen: Optional[float] = None,
+) -> tuple[list[str], Optional[float]]:
+    """Canonicalize a single system (no `<sys>` separators), returning `(canon_tokens, last_barlen)`."""
     cleaned = [t.strip() for t in tokens if t and t.strip()]
     if not cleaned:
-        return []
+        return [], initial_barlen
 
-    # 1. Split leading headers (`clef-*`, `key*`, `time-*`)
-    i = 0
-    n = len(cleaned)
-    while i < n and _is_header_token(cleaned[i]):
-        i += 1
-    headers = _canonicalize_leading_headers(cleaned[:i])
-    body = cleaned[i:]
+    # 1. Isolate Layer-3 `<open_tok>...</text_span>` blocks BEFORE barline splitting
+    #    (never pre-stripping `<part_name>...</text_span>`).
+    music_tokens, layer3_spans = _extract_layer3_spans(cleaned)
 
-    # 2. Split body into measures delimited by closing barlines
+    # 2. Split & canonicalize leading Layer-0 headers
+    hdr_raw, body = _split_leading_headers(music_tokens)
+    headers = _canonicalize_leading_headers(hdr_raw)
+
+    # Track active barlen from leading headers
+    active_barlen = initial_barlen
+    for t in headers:
+        bl = _parse_time_barlen(t)
+        if bl is not None:
+            active_barlen = bl
+            break
+
+    # 3. Split body into measures delimited by closing barlines
     out: list[str] = list(headers)
     cur_m: list[str] = []
+    sys_perm: list[int] = []
+    cum_offset = 0
 
     def flush_measure(m_toks: list[str], barline: Optional[str]) -> None:
-        # Split measure by `<staff>` so v2a multi-staff voice numbering is
-        # canonicalized independently per staff.
+        nonlocal cum_offset, active_barlen
         staff_segs: list[list[str]] = []
         sc: list[str] = []
         for t in m_toks:
@@ -530,10 +1080,31 @@ def _canonicalize_single_system(tokens: list[str]) -> list[str]:
         for s_idx, seg in enumerate(staff_segs):
             if s_idx > 0:
                 out.append("<staff>")
-            seg = _canonicalize_voice_order_segment(seg)
-            seg = _canonicalize_mid_headers_and_dups(seg)
-            seg = _canonicalize_notes_and_chords(seg)
-            out.extend(seg)
+            # Update active barlen if a mid-measure `time-*` appears
+            for t in seg:
+                bl = _parse_time_barlen(t)
+                if bl is not None:
+                    active_barlen = bl
+                    break
+            seg1, perm_voice = _canonicalize_voice_order_segment_with_perm(seg)
+            seg2 = _canonicalize_mid_headers_and_dups(seg1)
+            seg3, perm_chord = _canonicalize_notes_and_chords_with_perm(
+                seg2,
+                barlen=active_barlen,
+                is_full_schema=is_full_schema,
+            )
+            n_seg = len(perm_voice)
+            if len(perm_chord) == n_seg:
+                for old_local in range(n_seg):
+                    mid_local = perm_voice[old_local]
+                    new_local = perm_chord[mid_local]
+                    sys_perm.append(cum_offset + new_local)
+            else:
+                for old_local in range(n_seg):
+                    sys_perm.append(cum_offset + old_local)
+            cum_offset += n_seg
+            out.extend(seg3)
+
         if barline is not None:
             out.append(barline)
 
@@ -546,11 +1117,15 @@ def _canonicalize_single_system(tokens: list[str]) -> list[str]:
     if cur_m:
         flush_measure(cur_m, None)
 
-    return out
+    # 4. Remap Layer-3 `@i` anchors with composed system-wide cumulative permutation
+    for span in layer3_spans:
+        out.extend(_remap_layer3_span_anchors(span, sys_perm))
+
+    return out, active_barlen
 
 
 def canonicalize_bekern_tokens(tokens: list[str]) -> list[str]:
-    """Return the deterministic canonical form of a `bekern` (`v1`/`v2a`) token list.
+    """Return the deterministic canonical form of a `bekern` (`v1`/`v2a`/`<schema:full>`) token list.
 
     Supports both single-system streams and `<sys>`-joined full-page streams.
     Idempotent: `canonicalize_bekern_tokens(canonicalize_bekern_tokens(x)) == canonicalize_bekern_tokens(x)`.
@@ -558,28 +1133,36 @@ def canonicalize_bekern_tokens(tokens: list[str]) -> list[str]:
     if not tokens:
         return []
 
-    # Split on `<sys>` if present, canonicalize each system independently.
-    if "<sys>" not in tokens:
-        return _canonicalize_single_system(tokens)
+    cleaned = [t.strip() for t in tokens if t and t.strip()]
+    if not cleaned:
+        return []
 
+    prefix, rest, is_full = _split_leading_stream_wrappers(cleaned)
+    if not rest:
+        return prefix
+
+    # Split on `<sys>` if present, canonicalize each system independently while carrying active barlen.
     systems: list[list[str]] = []
     cur: list[str] = []
-    for tok in tokens:
-        t = tok.strip()
-        if not t:
-            continue
-        if t == "<sys>":
+    for tok in rest:
+        if tok == "<sys>":
             systems.append(cur)
             cur = []
         else:
-            cur.append(t)
+            cur.append(tok)
     systems.append(cur)
 
-    out: list[str] = []
+    out: list[str] = list(prefix)
+    barlen: Optional[float] = None
     for s_idx, sys_toks in enumerate(systems):
         if s_idx > 0:
             out.append("<sys>")
-        out.extend(_canonicalize_single_system(sys_toks))
+        canon_sys, barlen = _canonicalize_single_system(
+            sys_toks,
+            is_full_schema=is_full,
+            initial_barlen=barlen,
+        )
+        out.extend(canon_sys)
     return out
 
 
@@ -588,6 +1171,13 @@ def canonicalize_bekern_text(text: str) -> str:
     toks = text.split()
     canon = canonicalize_bekern_tokens(toks)
     return " ".join(canon)
+
+
+def canonicalize_bekern_full(stream: str | list[str]) -> str:
+    """Canonicalize a `<schema:full>` (or legacy) `bekern` stream and return a space-joined string."""
+    if isinstance(stream, str):
+        return canonicalize_bekern_text(stream)
+    return " ".join(canonicalize_bekern_tokens(list(stream)))
 
 
 def canonicalize_bekern(stream: str | list[str]) -> str | list[str]:
@@ -613,38 +1203,29 @@ def diff_canonicalization(tokens: list[str]) -> dict[str, int]:
     if not tokens:
         return counts
 
+    cleaned = [t.strip() for t in tokens if t and t.strip()]
+    _, rest, is_full = _split_leading_stream_wrappers(cleaned)
+
     systems: list[list[str]] = []
     cur: list[str] = []
-    for tok in tokens:
-        t = tok.strip()
-        if not t:
-            continue
-        if t == "<sys>":
+    for tok in rest:
+        if tok == "<sys>":
             systems.append(cur)
             cur = []
         else:
-            cur.append(t)
+            cur.append(tok)
     systems.append(cur)
 
-    total_after = 0
-    for s_idx, sys_toks in enumerate(systems):
-        if s_idx > 0:
-            total_after += 1
-        i = 0
-        n = len(sys_toks)
-        while i < n and _is_header_token(sys_toks[i]):
-            i += 1
-        hdr_orig = sys_toks[:i]
+    for sys_toks in systems:
+        music_toks, _ = _extract_layer3_spans(sys_toks)
+        hdr_orig, body = _split_leading_headers(music_toks)
         hdr_canon = _canonicalize_leading_headers(hdr_orig)
         if hdr_canon != hdr_orig:
             counts["leading_header"] += 1
-        total_after += len(hdr_canon)
 
-        body = sys_toks[i:]
         cur_m: list[str] = []
 
-        def check_measure(m_toks: list[str], barline: Optional[str]) -> None:
-            nonlocal total_after
+        def check_measure(m_toks: list[str]) -> None:
             staff_segs: list[list[str]] = []
             sc: list[str] = []
             for t in m_toks:
@@ -654,30 +1235,25 @@ def diff_canonicalization(tokens: list[str]) -> dict[str, int]:
                 else:
                     sc.append(t)
             staff_segs.append(sc)
-            for si, seg in enumerate(staff_segs):
-                if si > 0:
-                    total_after += 1
+            for seg in staff_segs:
                 s1 = _canonicalize_voice_order_segment(seg)
                 if s1 != seg:
                     counts["voice_order"] += 1
                 s2 = _canonicalize_mid_headers_and_dups(s1)
                 if s2 != s1:
                     counts["mid_header_or_dup"] += 1
-                s3 = _canonicalize_notes_and_chords(s2)
+                s3, _ = _canonicalize_notes_and_chords_with_perm(s2, is_full_schema=is_full)
                 if s3 != s2:
                     counts["note_or_chord"] += 1
-                total_after += len(s3)
-            if barline is not None:
-                total_after += 1
 
         for tok in body:
             if tok in CLOSING_BARLINES:
-                check_measure(cur_m, tok)
+                check_measure(cur_m)
                 cur_m = []
             else:
                 cur_m.append(tok)
         if cur_m:
-            check_measure(cur_m, None)
+            check_measure(cur_m)
 
     canon_full = canonicalize_bekern_tokens(tokens)
     if canon_full != tokens:

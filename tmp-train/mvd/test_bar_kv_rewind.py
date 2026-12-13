@@ -401,3 +401,110 @@ def test_grammar_eos_allowed_and_real_uniomrv2_generate_parity():
             use_grammar=False,
         )
     assert torch.equal(seq_rw, seq_ref), f"Diverged from UniOMRv2Net.generate(): {seq_rw.tolist()} vs {seq_ref.tolist()}"
+
+
+def test_bar_anchor_leading_header_and_conflicting_staff_only_bar_rest_ban():
+    t2i = bekern_full.FULL_TOKEN_TO_ID
+    mon = bar_kv_rewind.BarAnchorMonitor(vocab=bekern_full.FULL_VOCAB)
+    for j, tok in enumerate(["<bos>", "<schema:full>", "<part_name>", "Fl", "</text_span>", "clef-G-2", "time-4-4"]):
+        tid = t2i.get(tok, -1)
+        mon.update(tid, tok, kv_len=j + 1)
+    assert mon.in_leading_bar_header is True
+    assert mon.anchor is not None
+    assert mon.anchor.kv_len == 7
+    assert mon.anchor.trigger_id == t2i["time-4-4"]
+
+    # Non-header token clears in_leading_bar_header permanently until next <sys>
+    mon.update(t2i["whole"], "whole", kv_len=8)
+    assert mon.in_leading_bar_header is False
+    # Mid-bar clef must NOT overwrite bar-start anchor
+    mon.update(t2i["clef-F-4"], "clef-F-4", kv_len=9)
+    assert mon.in_leading_bar_header is False
+    assert mon.anchor.kv_len == 7
+
+    # _remaining_beat_forbidden_ids: when ms_mode="rest" or "unpitched", never forbid "rest"/"unpitched" or all durations
+    forb_rest = bar_kv_rewind._remaining_beat_forbidden_ids(
+        ms_mode="rest", rem=0.01, base_beats=bar_kv_rewind._DUR_BASE_BEATS, tok_to_id=t2i
+    )
+    assert t2i["rest"] not in forb_rest and t2i["unpitched"] not in forb_rest
+    assert len(forb_rest) == 0
+
+    # When ms_mode="bound" and rem < 0.03125 - 1e-4, forbid "rest" and "unpitched" alongside durations
+    forb_bound = bar_kv_rewind._remaining_beat_forbidden_ids(
+        ms_mode="bound", rem=0.01, base_beats=bar_kv_rewind._DUR_BASE_BEATS, tok_to_id=t2i
+    )
+    assert t2i["rest"] in forb_bound and t2i["unpitched"] in forb_bound
+
+    # Conflicting-staff-only bar-rest ban: Bar 0 valid, Bar 1 Staff 0 has valid bar-rest, Staff 1 underfills 3.5 beats
+    mon2 = bar_kv_rewind.BarAnchorMonitor(vocab=bekern_full.FULL_VOCAB)
+    for tok in ("<schema:full>", "clef-G-2", "time-4-4", "whole", "C", "4", "<staff>", "whole", "C", "3"):
+        mon2.observe_token(t2i[tok])
+    mon2.observe_token(t2i["bar"])
+    mon2.commit_bar_close("bar")
+    for tok in ("bar-rest", "<staff>", "half", "C", "3", "quarter", "D", "3", "eighth", "E", "3"):
+        mon2.observe_token(t2i[tok])
+    mon2.observe_token(t2i["bar"])
+    errs = mon2.compute_bar_errors("bar")
+    assert errs["meter_err"] > 0.4
+    assert mon2.conflicting_staves == {1}
+
+
+def test_alt_meter_and_prev_state_staff_delimiter():
+    import data
+    import decode_flags
+    import grammar
+
+    # 1. Alternating dual meter in grammar.PrefixState: time-3-4 time-2-4 alternates 3.0 -> 2.0 -> 3.0
+    st = grammar.PrefixState(strict=False, allow_percussion_tab=True)
+    for tok in ("clef-G-2", "key+0", "time-3-4", "time-2-4"):
+        st.step(tok)
+    assert st.first_sys_staves <= 1  # 2nd time-* must not inflate first_sys_staves
+    assert st._active_tsig() == pytest.approx(3.0)
+    for tok in ("half", "C", "4", "quarter", "D", "4", "bar"):
+        st.step(tok)
+    assert st._active_tsig() == pytest.approx(2.0)
+    for tok in ("half", "E", "4", "bar"):
+        st.step(tok)
+    assert st._active_tsig() == pytest.approx(3.0)
+
+    # 2. Lax cadenza ceiling on cue: max(32.0, 4.0 * tsig)
+    st_cue = grammar.PrefixState(strict=False, allow_percussion_tab=True)
+    for tok in ("clef-G-2", "time-4-4", "quarter", "C", "4", "cue"):
+        st_cue.step(tok)
+    assert st_cue._beat_limit() >= 32.0
+
+    # 3. data.py: post-barline L3 <dir> does NOT trigger has_bar_content
+    assert data.has_bar_content(["bar", "<dir>", "p", "</text_span>"]) is False
+
+    # 4. data.py: extract_page_tail_state preserves alt_meter_parity & uses <staff> delimiter
+    alt_page = "clef-G-2 key+0 time-3-4 time-2-4 half C 4 quarter D 4 bar"
+    tail_alt = data.extract_page_tail_state(alt_page)
+    # 1 measure completed -> parity=1 -> swapped time-2-4 time-3-4
+    assert tail_alt == ["clef-G-2", "key+0", "time-2-4", "time-3-4"]
+
+    # Measure-local <staff> split
+    ms_page = "<schema:full> clef-G-2 key+0 time-4-4 clef-F-4 key+0 time-4-4 whole C 4 <staff> whole C 3 bar"
+    ms_tail = data.extract_page_tail_state(ms_page)
+    assert "<staff>" in ms_tail and "<sys>" not in ms_tail
+
+    # 5. format_prev_state_prefix protects "<staff>" delimiter under corrupt_prob=1.0
+    prefix = data.format_prev_state_prefix(["clef-G-2", "<staff>", "clef-F-4"], empty_prob=0.0, corrupt_prob=1.0)
+    assert prefix[0] == "<prev_state>" and prefix[-1] == "</prev_state>"
+    inner = prefix[1:-1]
+    assert not (inner and inner[0] == "<staff>") and not (inner and inner[-1] == "<staff>")
+
+    # 6. decode_flags: exempt <multirest>, unpitched, <reh>, <tempo>, volta-*, bar-repeat-* from all-rest filter
+    mr_sys = ["clef-G-2", "<multirest>", "multirest-8", "bar", "bar-rest", "bar", "bar-rest", "bar"]
+    assert decode_flags.is_pure_all_rest_system(mr_sys) is False
+    unp_sys = ["clef-perc", "unpitched", "quarter", "bar-rest", "bar", "bar-rest", "bar"]
+    assert decode_flags.is_pure_all_rest_system(unp_sys) is False
+
+    # 7. eval CLI flags: --gated-no-dewarp present in both suite31 & northstar
+    ns_args = eval_uni_northstar_infer.build_args(
+        ["--ckpt", "x.pt", "--manifest", "m.json", "--pred-dir", "out", "--gated-no-dewarp"]
+    )
+    assert ns_args.gated_no_dewarp is True
+    s31_ap = eval_uni_suite31.build_arg_parser()
+    s31_args = s31_ap.parse_args(["--ckpt", "x.pt", "--gated-no-dewarp"])
+    assert s31_args.gated_no_dewarp is True
+

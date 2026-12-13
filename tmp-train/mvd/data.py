@@ -459,45 +459,98 @@ def _infer_staff_count(chunks: List[List[str]]) -> int:
     return m
 
 
+_TAIL_L3_OPEN_TAGS = frozenset({
+    "<sys_lyr>", "<harm>", "<tempo>", "<dir>", "<reh>", "<fb>", "<part_name>",
+})
+_TAIL_L3_CLOSE_TAG = "</text_span>"
+
+
+def has_bar_content(tokens: Sequence[str]) -> bool:
+    """Return True iff ``tokens`` has musical content after the last closing barline,
+    ignoring post-barline Layer-3 ``<open_tok>...</text_span>`` blocks."""
+    has_content = False
+    in_text_span = False
+    for tok in tokens:
+        if in_text_span:
+            if tok == _TAIL_L3_CLOSE_TAG:
+                in_text_span = False
+            continue
+        if tok in _TAIL_L3_OPEN_TAGS:
+            in_text_span = True
+            continue
+        if tok == _TAIL_L3_CLOSE_TAG or tok in _TAIL_SPECIALS or tok.startswith("<schema:"):
+            continue
+        if _is_clef_tok(tok) or _is_key_tok(tok) or _is_time_tok(tok):
+            continue
+        if tok in _TAIL_BAR_CLOSE:
+            has_content = False
+            continue
+        has_content = True
+    return has_content
+
+
 def _extract_single_staff_tail(chunks: Sequence[List[str]]) -> List[str]:
     """Walk one staff's chronological chunks and return its canonical tail state."""
     active_clef: Optional[str] = None
     active_key: Optional[str] = None
-    active_time: Optional[str] = None
+    active_time: List[str] = []
+    last_was_time = False
+    measures_since_time = 0
     open_ties: List[Tuple[str, str]] = []
     slur_depth = 0
     open_hairpin: Optional[str] = None
     open_repeat = False
-    has_bar_content = False
+    has_content = False
+    in_text_span = False
 
     last_step: Optional[str] = None
     last_pitch: Optional[Tuple[str, str]] = None
 
     for ch in chunks:
+        last_was_time = False
         for tok in ch:
-            if tok in _TAIL_SPECIALS:
+            if in_text_span:
+                if tok == _TAIL_L3_CLOSE_TAG:
+                    in_text_span = False
+                continue
+            if tok in _TAIL_L3_OPEN_TAGS:
+                in_text_span = True
+                last_was_time = False
+                continue
+            if tok == _TAIL_L3_CLOSE_TAG or tok in _TAIL_SPECIALS or tok.startswith("<schema:"):
+                last_was_time = False
                 continue
             if _is_clef_tok(tok):
                 active_clef = tok
                 last_step = None
+                last_was_time = False
                 continue
             if _is_key_tok(tok):
                 active_key = tok
                 last_step = None
+                last_was_time = False
                 continue
             if _is_time_tok(tok):
-                active_time = tok
+                if last_was_time and len(active_time) == 1 and active_time[0] != tok:
+                    active_time.append(tok)
+                else:
+                    active_time = [tok]
+                    measures_since_time = 0
+                last_was_time = True
                 last_step = None
                 continue
 
+            last_was_time = False
+
             if tok in _TAIL_BAR_CLOSE:
-                has_bar_content = False
+                has_content = False
+                measures_since_time += 1
                 if tok == "bar-repeat-right":
                     open_repeat = False
                 last_step = None
                 continue
 
-            has_bar_content = True
+            has_content = True
 
             if tok == "bar-repeat-left":
                 open_repeat = True
@@ -547,8 +600,10 @@ def _extract_single_staff_tail(chunks: Sequence[List[str]]) -> List[str]:
         out.append(active_clef)
     if active_key is not None:
         out.append(active_key)
-    if active_time is not None:
-        out.append(active_time)
+    if len(active_time) == 2 and (measures_since_time % 2) == 1:
+        out.extend([active_time[1], active_time[0]])
+    elif active_time:
+        out.extend(active_time)
     for step, octv in open_ties:
         out.extend(["tie-start", step, octv])
     if slur_depth > 0:
@@ -557,27 +612,130 @@ def _extract_single_staff_tail(chunks: Sequence[List[str]]) -> List[str]:
         out.append(open_hairpin)
     if open_repeat:
         out.append("bar-repeat-left")
-    if has_bar_content:
+    if has_content:
         out.append("<partial_bar>")
     return out
 
 
-def extract_page_tail_state(bekern_str: str) -> List[str]:
-    """Extract a compact canonical tail state from a page's ``bekern+`` string.
+def _split_system_by_measure_local_staff(sys_toks: List[str]) -> List[List[str]]:
+    """Split a single system that uses measure-local ``<staff>`` into per-staff token streams.
 
-    Walks all ``<sys>``-separated chunks, tracks active ``clef-*``, ``key*``,
-    and ``time-*`` per staff, plus open ``tie-start <step> <oct>``, open
-    ``slur-start``, open ``hairpin-cresc-start`` / ``hairpin-dim-start``,
-    open ``bar-repeat-left``, and ``<partial_bar>`` if the last measure did
-    not close with a barline. Multi-staff states are separated by ``<sys>``.
+    1. Partition the opening multi-staff header block into per-staff header tokens.
+    2. Strip end-of-system Layer-3 ``<open_tok>...</text_span>`` spans.
+    3. Split remaining body into measures by closing barlines and split by ``<staff>`` within each measure.
+    """
+    # Step 1: Isolate leading multi-staff header before first musical event / barline / <staff>
+    _HEADER_STRUCT = frozenset({"<group>", "<part>", "<staff-def>", "<transpose>"})
+    header_blocks: List[List[str]] = []
+    cur_hdr: List[str] = []
+    idx = 0
+    n = len(sys_toks)
+    in_span = False
+    while idx < n:
+        t = sys_toks[idx]
+        if in_span:
+            cur_hdr.append(t)
+            if t == _TAIL_L3_CLOSE_TAG:
+                in_span = False
+            idx += 1
+            continue
+        if t == "<part_name>":
+            if cur_hdr and any(_is_clef_tok(x) for x in cur_hdr):
+                header_blocks.append(cur_hdr)
+                cur_hdr = []
+            cur_hdr.append(t)
+            in_span = True
+            idx += 1
+            continue
+        if t in _HEADER_STRUCT or t.startswith("lines-") or t in ("brace", "bracket", "square", "line", "none"):
+            if t in ("<staff-def>", "<part>") and cur_hdr and any(_is_clef_tok(x) for x in cur_hdr):
+                header_blocks.append(cur_hdr)
+                cur_hdr = []
+            cur_hdr.append(t)
+            idx += 1
+            continue
+        if _is_clef_tok(t):
+            if cur_hdr and any(_is_clef_tok(x) for x in cur_hdr):
+                header_blocks.append(cur_hdr)
+                cur_hdr = []
+            cur_hdr.append(t)
+            idx += 1
+            continue
+        if _is_key_tok(t) or _is_time_tok(t):
+            cur_hdr.append(t)
+            idx += 1
+            continue
+        # <transpose> dia chr args
+        if cur_hdr and (cur_hdr[-1] == "<transpose>" or (len(cur_hdr) >= 2 and cur_hdr[-2] == "<transpose>")):
+            cur_hdr.append(t)
+            idx += 1
+            continue
+        break
+    if cur_hdr:
+        header_blocks.append(cur_hdr)
+
+    # Step 2: Strip Layer-3 spans from body while splitting into measures & measure-local <staff>
+    body = sys_toks[idx:]
+    measures: List[Tuple[List[List[str]], Optional[str]]] = []
+    cur_staves: List[List[str]] = [[]]
+    in_span = False
+    for t in body:
+        if in_span:
+            if t == _TAIL_L3_CLOSE_TAG:
+                in_span = False
+            continue
+        if t in _TAIL_L3_OPEN_TAGS:
+            in_span = True
+            continue
+        if t == _TAIL_L3_CLOSE_TAG:
+            continue
+        if t == "<staff>":
+            cur_staves.append([])
+        elif t in _TAIL_BAR_CLOSE:
+            measures.append((cur_staves, t))
+            cur_staves = [[]]
+        else:
+            cur_staves[-1].append(t)
+    if any(len(s) > 0 for s in cur_staves):
+        measures.append((cur_staves, None))
+
+    n_staves = max(
+        len(header_blocks),
+        max((len(m_staves) for m_staves, _ in measures), default=1),
+        1,
+    )
+    per_staff: List[List[str]] = [[] for _ in range(n_staves)]
+    for s_i, hb in enumerate(header_blocks):
+        if s_i < n_staves:
+            per_staff[s_i].extend(hb)
+    for m_staves, close_bar in measures:
+        for s_i in range(n_staves):
+            if s_i < len(m_staves):
+                per_staff[s_i].extend(m_staves[s_i])
+            if close_bar is not None:
+                per_staff[s_i].append(close_bar)
+    return per_staff
+
+
+def extract_page_tail_state(bekern_str: str) -> List[str]:
+    """Extract a compact canonical tail state from a page's ``bekern+`` / ``bekern-full`` string.
+
+    Walks all ``<sys>``-separated systems (handling measure-local ``<staff>`` inside
+    each system), tracks active ``clef-*``, ``key*``, and ``time-*`` (including
+    alternating dual-meter pairs with ``alt_meter_parity``) per staff, plus open
+    ``tie-start <step> <oct>``, open ``slur-start``, open ``hairpin-cresc-start`` /
+    ``hairpin-dim-start``, open ``bar-repeat-left``, and ``<partial_bar>`` if the last
+    measure did not close with a barline (ignoring post-barline Layer-3 text spans).
+    Multi-staff states are delimited strictly by ``<staff>``.
     """
     if not bekern_str or not str(bekern_str).strip():
         return []
 
     raw_tokens = str(bekern_str).split()
-    # Strip any leading <prev_state> ... </prev_state> prefix if present.
+    # Strip any leading <prev_state> ... </prev_state> prefix or <score_meta>...</score_meta> if present.
     tokens: List[str] = []
     in_prev_state = False
+    in_score_meta = False
     for tok in raw_tokens:
         if tok == "<prev_state>":
             in_prev_state = True
@@ -585,7 +743,13 @@ def extract_page_tail_state(bekern_str: str) -> List[str]:
         if tok == "</prev_state>":
             in_prev_state = False
             continue
-        if in_prev_state or tok in _TAIL_SPECIALS:
+        if tok == "<score_meta>":
+            in_score_meta = True
+            continue
+        if tok == "</score_meta>":
+            in_score_meta = False
+            continue
+        if in_prev_state or in_score_meta or tok in _TAIL_SPECIALS or tok.startswith("<schema:"):
             continue
         tokens.append(tok)
 
@@ -607,10 +771,20 @@ def extract_page_tail_state(bekern_str: str) -> List[str]:
     if not chunks:
         return []
 
-    n_staves = _infer_staff_count(chunks)
-    staff_chunks: List[List[List[str]]] = [[] for _ in range(n_staves)]
-    for idx, ch in enumerate(chunks):
-        staff_chunks[idx % n_staves].append(ch)
+    uses_measure_local_staff = any("<staff>" in ch for ch in chunks)
+    if uses_measure_local_staff:
+        per_sys_staves = [_split_system_by_measure_local_staff(ch) for ch in chunks]
+        n_staves = max((len(s) for s in per_sys_staves), default=1)
+        staff_chunks: List[List[List[str]]] = [[] for _ in range(n_staves)]
+        for s_list in per_sys_staves:
+            for s_i, s_toks in enumerate(s_list):
+                if s_toks:
+                    staff_chunks[s_i].append(s_toks)
+    else:
+        n_staves = _infer_staff_count(chunks)
+        staff_chunks = [[] for _ in range(n_staves)]
+        for idx, ch in enumerate(chunks):
+            staff_chunks[idx % n_staves].append(ch)
 
     result: List[str] = []
     for s_idx, s_chunks in enumerate(staff_chunks):
@@ -618,7 +792,7 @@ def extract_page_tail_state(bekern_str: str) -> List[str]:
         if not s_tail:
             continue
         if result:
-            result.append("<sys>")
+            result.append("<staff>")
         result.extend(s_tail)
     return result
 
@@ -680,13 +854,15 @@ def format_prev_state_prefix(
     if not toks:
         return ["<prev_state>", "</prev_state>"]
 
+    eff_empty = min(float(empty_prob), max(0.0, 1.0 - float(corrupt_prob)))
     u = rng.random()
-    if u < empty_prob:
+    if u < eff_empty:
         return ["<prev_state>", "</prev_state>"]
 
-    if u < empty_prob + corrupt_prob:
+    if u < eff_empty + corrupt_prob:
         fields = _split_state_fields(toks)
-        mutable_indices = [i for i, f in enumerate(fields) if f != ["<sys>"]]
+        _DELIM_FIELDS = (["<staff>"], ["<sys>"])
+        mutable_indices = [i for i, f in enumerate(fields) if f not in _DELIM_FIELDS]
         if mutable_indices:
             pick = mutable_indices[rng.randrange(len(mutable_indices))]
             perturbed = _perturb_field(fields[pick], rng)
@@ -694,15 +870,16 @@ def format_prev_state_prefix(
                 fields[pick] = perturbed
             else:
                 fields.pop(pick)
-            # Clean any leading/trailing/double <sys> left behind by a drop.
+            # Clean any leading/trailing/double <staff> or <sys> left behind by a drop.
             cleaned: List[str] = []
             for f in fields:
-                if f == ["<sys>"]:
-                    if cleaned and cleaned[-1] != "<sys>":
-                        cleaned.append("<sys>")
+                if f in _DELIM_FIELDS:
+                    delim = f[0]
+                    if cleaned and cleaned[-1] not in ("<staff>", "<sys>"):
+                        cleaned.append(delim)
                 else:
                     cleaned.extend(f)
-            if cleaned and cleaned[-1] == "<sys>":
+            while cleaned and cleaned[-1] in ("<staff>", "<sys>"):
                 cleaned.pop()
             return ["<prev_state>", *cleaned, "</prev_state>"]
 

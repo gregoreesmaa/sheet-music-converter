@@ -13,7 +13,9 @@ import { combineMusicXmlParts, cleanPartNameFromFilename } from './score_combine
 import { detectCanvasSideways, dewarpCanvasVerticalStaff, stitchBekernFullPages } from './orientation.js';
 import { formatConfidenceSummary } from './confidence_overlay.js';
 
-const PDFJS_CDN_BASE = 'https://cdn.jsdelivr.net/npm/pdfjs-dist@4.10.38/build/';
+const PDFJS_VENDOR_BASE = './vendor/pdfjs/';
+const PDFJS_CMAP_URL = './vendor/pdfjs/cmaps/';
+const PDFJS_STANDARD_FONT_DATA_URL = './vendor/pdfjs/standard_fonts/';
 const SAMPLE_BEKERN =
   'clef-G-2 key+1 time-4-4 quarter G 4 quarter A 4 eighth B 4 eighth C 5 quarter D 5 bar ' +
   'half E 5 quarter D 5 quarter C 5 bar quarter B 4 quarter A 4 half G 4 bar-light-heavy';
@@ -253,12 +255,13 @@ function updateConvertButtonState() {
 }
 
 const PRECISION_STORAGE_KEY = 'omr_precision_mode';
-const VALID_PRECISION_MODES = new Set(['auto', 'webgpu_fp16', 'cpu_fp16', 'cpu']);
+const VALID_PRECISION_MODES = new Set(['auto', 'webgpu_fp16', 'webnn', 'cpu_fp16', 'cpu']);
 
 function normalizePrecisionMode(raw) {
   const s = String(raw || '').trim().toLowerCase();
   if (s === 'wasm_fp16' || s === 'fp16_cpu' || s === 'cpu_fp16') return 'cpu_fp16';
   if (s === 'webgpu_fp16' || s === 'fp16_webgpu') return 'webgpu_fp16';
+  if (s === 'webnn' || s === 'npu') return 'webnn';
   if (s === 'cpu' || s === 'wasm' || s === 'int8') return 'cpu';
   return VALID_PRECISION_MODES.has(s) ? s : 'auto';
 }
@@ -274,10 +277,13 @@ function resolveInitialPrecisionMode(params) {
 }
 
 function formatBackendBadge(backend, precision, useMtp, mtpK, numThreads) {
-  const precTag = precision === 'fp16' ? 'FP16 Full' : precision === 'int8' ? 'INT8' : '';
+  const precTag = precision === 'fp16' ? 'FP16 Full' : precision === 'fp16_int4' ? 'W4A16' : precision === 'int8' ? 'INT8' : '';
   if (backend === 'webgpu') {
-    const p = precision === 'fp16' ? ' FP16' : '';
+    const p = precision === 'fp16' ? ' FP16' : precision === 'fp16_int4' ? ' W4A16' : '';
     return useMtp ? `ORT: WebGPU${p} (MTP-${mtpK || 4})` : `ORT: WebGPU${p} (Worker)`;
+  }
+  if (backend === 'webnn') {
+    return useMtp ? `ORT: WebNN NPU (MTP-${mtpK || 4})` : 'ORT: WebNN NPU (Static INT8)';
   }
   return `ORT: WASM${precTag ? ` ${precTag}` : ' SIMD'} (${numThreads}T)`;
 }
@@ -706,24 +712,8 @@ async function loadPdfJs() {
   if (state.pdfjsPromise) return state.pdfjsPromise;
 
   state.pdfjsPromise = (async () => {
-    const pdfjsLib = await import(`${PDFJS_CDN_BASE}pdf.min.mjs`);
-    // Use a same-origin Blob module worker that imports the CDN worker script
-    // so COEP: require-corp + same-origin Worker rules pass with zero console errors.
-    const workerBlob = new Blob(
-      [`import '${PDFJS_CDN_BASE}pdf.worker.min.mjs';`],
-      { type: 'application/javascript' },
-    );
-    const workerUrl = URL.createObjectURL(workerBlob);
-    const pdfWorker = new Worker(workerUrl, { type: 'module' });
-    setTimeout(() => {
-      try { URL.revokeObjectURL(workerUrl); } catch (_) {}
-    }, 30_000);
-    pdfWorker.onerror = (err) => {
-      console.error('PDF.js worker error:', err);
-      state.pdfjsLib = null;
-      state.pdfjsPromise = null;
-    };
-    pdfjsLib.GlobalWorkerOptions.workerPort = pdfWorker;
+    const pdfjsLib = await import(`${PDFJS_VENDOR_BASE}pdf.min.mjs`);
+    pdfjsLib.GlobalWorkerOptions.workerSrc = new URL('./vendor/pdfjs/pdf.worker.min.mjs', import.meta.url).href;
     state.pdfjsLib = pdfjsLib;
     return pdfjsLib;
   })();
@@ -1261,7 +1251,12 @@ async function addPartFiles(fileList) {
           setProgress(0, `Loading part PDF "${file.name}"…`, 'Loading PDF');
           const pdfjsLib = await loadPdfJs();
           const arrayBuffer = await file.arrayBuffer();
-          const pdfDoc = await pdfjsLib.getDocument({ data: new Uint8Array(arrayBuffer) }).promise;
+          const pdfDoc = await pdfjsLib.getDocument({
+            data: new Uint8Array(arrayBuffer),
+            cMapUrl: PDFJS_CMAP_URL,
+            cMapPacked: true,
+            standardFontDataUrl: PDFJS_STANDARD_FONT_DATA_URL,
+          }).promise;
           state.parts.push({
             id: state.nextPartId++,
             file,
@@ -1688,7 +1683,12 @@ async function handlePdfFile(file) {
     if (seq !== state.loadSeq) return;
     const arrayBuffer = await file.arrayBuffer();
     if (seq !== state.loadSeq) return;
-    const loadingTask = pdfjsLib.getDocument({ data: new Uint8Array(arrayBuffer) });
+    const loadingTask = pdfjsLib.getDocument({
+      data: new Uint8Array(arrayBuffer),
+      cMapUrl: PDFJS_CMAP_URL,
+      cMapPacked: true,
+      standardFontDataUrl: PDFJS_STANDARD_FONT_DATA_URL,
+    });
     const pdfDoc = await loadingTask.promise;
     if (seq !== state.loadSeq) {
       try {
@@ -2008,6 +2008,13 @@ els.btnSampleBekern.addEventListener('click', async () => {
     setProgress(100, 'Compiled sample score via mscz-rs WASM worker — ready to download .mscz / .musicxml.', 'WASM Ready');
   }
 });
+
+// Register offline Service Worker (preserves COOP/COEP/CORP, excludes /models/)
+if (typeof navigator !== 'undefined' && 'serviceWorker' in navigator && window.isSecureContext) {
+  navigator.serviceWorker.register('./sw.js', { scope: './' }).catch((err) => {
+    console.warn('[sw] registration skipped:', err?.message || err);
+  });
+}
 
 // Boot
 initWorker();

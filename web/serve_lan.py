@@ -84,6 +84,9 @@ class StaticIsolatedHandler(SimpleHTTPRequestHandler):
         ".wasm": "application/wasm",
         ".onnx": "application/octet-stream",
         ".data": "application/octet-stream",
+        ".bin": "application/octet-stream",
+        ".bcmap": "application/octet-stream",
+        ".pfb": "application/octet-stream",
         ".mjs": "application/javascript; charset=utf-8",
         ".js": "application/javascript; charset=utf-8",
         ".json": "application/json; charset=utf-8",
@@ -223,7 +226,7 @@ class StaticIsolatedHandler(SimpleHTTPRequestHandler):
         if (
             isinstance(status, int)
             and 200 <= status < 300
-            and path_lower.endswith((".onnx", ".wasm", ".data"))
+            and path_lower.endswith((".onnx", ".wasm", ".data", ".bin", ".bcmap", ".pfb"))
         ):
             self.send_header("Cache-Control", "public, max-age=3600")
         else:

@@ -219,3 +219,184 @@ def test_rw15_nh_slash_unpitched_exempt_and_sanitizer_and_nav_volta():
             has_multirest_ge2=False,
         )
         assert feats["has_nav_volta"] is True, f"failed to match {tok!r}"
+
+
+# ---------------------------------------------------------------------------
+# Task 7: VARIANCE.md v5 camera augmentation compliance (uni_omr.py)
+# ---------------------------------------------------------------------------
+import random  # noqa: E402
+from unittest import mock  # noqa: E402
+
+import numpy as np  # noqa: E402
+import pytest  # noqa: E402
+
+import uni_omr  # noqa: E402
+
+
+def _make_dummy_page(h: int = 128, w: int = 96) -> np.ndarray:
+    arr = np.full((h, w, 3), 245, dtype=np.uint8)
+    arr[20:22, 10:86] = 20
+    arr[28:30, 10:86] = 20
+    arr[36:38, 10:86] = 20
+    arr[44:46, 10:86] = 20
+    arr[52:54, 10:86] = 20
+    return arr
+
+
+def test_variance_v5_jpeg_distribution_and_zero_archival_bleed() -> None:
+    qs = [uni_omr.sample_jpeg_quality(aug_severity=0.7, rng=np.random.default_rng(i)) for i in range(2000)]
+    assert sum(q < 70 for q in qs) / len(qs) <= 0.06
+    assert sum(q < 65 for q in qs) / len(qs) <= 0.03
+    assert all(55 <= q <= 92 for q in qs)
+
+    qs_none = [uni_omr.sample_jpeg_quality(aug_severity=None, rng=random.Random(i)) for i in range(2000)]
+    assert sum(q < 70 for q in qs_none) / len(qs_none) <= 0.06
+    assert sum(q < 65 for q in qs_none) / len(qs_none) <= 0.03
+    assert all(55 <= q <= 92 for q in qs_none)
+
+    qs0 = [uni_omr.sample_jpeg_quality(aug_severity=0.0, rng=np.random.default_rng(i)) for i in range(200)]
+    assert all(72 <= q <= 92 for q in qs0)
+
+
+@pytest.mark.parametrize("aug_severity", [None, 0.7, 0.0])
+def test_apply_real_hw_phone_photo_augment_v5_compliance(aug_severity: float | None) -> None:
+    arr = _make_dummy_page()
+    captured_kwargs: list[dict] = []
+    orig_clean = uni_omr._apply_clean_phone_photo_augment
+
+    def _spy_clean(*args, **kwargs):
+        captured_kwargs.append(dict(kwargs))
+        return orig_clean(*args, **kwargs)
+
+    captured_qs: list[int] = []
+    captured_sevs: list[float | None] = []
+    orig_sample_q = uni_omr.sample_jpeg_quality
+
+    def _spy_sample_q(*, aug_severity=None, rng=None):
+        captured_sevs.append(aug_severity)
+        return orig_sample_q(aug_severity=aug_severity, rng=rng)
+
+    def _spy_jpeg(img, quality: int):
+        captured_qs.append(int(quality))
+        return img
+
+    n_trials = 100
+    with (
+        mock.patch.object(uni_omr, "_apply_clean_phone_photo_augment", side_effect=_spy_clean),
+        mock.patch.object(uni_omr, "sample_jpeg_quality", side_effect=_spy_sample_q),
+        mock.patch.object(uni_omr, "_fast_jpeg_roundtrip", side_effect=_spy_jpeg),
+    ):
+        for i in range(n_trials):
+            uni_omr.apply_real_hw_phone_photo_augment(
+                arr, rng=random.Random(1000 + i), aug_severity=aug_severity
+            )
+
+    assert len(captured_kwargs) == n_trials
+    assert all(float(kw.get("verso_bleed_p", 0.0)) == 0.0 for kw in captured_kwargs)
+    assert all(float(kw.get("pencil_lift_p", 0.0)) == 0.0 for kw in captured_kwargs)
+    assert len(captured_qs) >= int(n_trials * 0.60)
+    assert len(captured_sevs) == len(captured_qs)
+    assert all(s == aug_severity for s in captured_sevs)
+    if aug_severity == 0.0:
+        assert all(72 <= q <= 92 for q in captured_qs)
+    else:
+        assert all(55 <= q <= 92 for q in captured_qs)
+
+
+@pytest.mark.parametrize("aug_severity", [None, 0.7, 0.0])
+def test_apply_neg_control_photo_augment_v5_compliance(aug_severity: float | None) -> None:
+    arr = _make_dummy_page()
+    captured_qs: list[int] = []
+    captured_sevs: list[float | None] = []
+    orig_sample_q = uni_omr.sample_jpeg_quality
+
+    def _spy_sample_q(*, aug_severity=None, rng=None):
+        captured_sevs.append(aug_severity)
+        return orig_sample_q(aug_severity=aug_severity, rng=rng)
+
+    def _spy_jpeg(img, quality: int):
+        captured_qs.append(int(quality))
+        return img
+
+    n_trials = 100
+    with (
+        mock.patch.object(uni_omr, "sample_jpeg_quality", side_effect=_spy_sample_q),
+        mock.patch.object(uni_omr, "_fast_jpeg_roundtrip", side_effect=_spy_jpeg),
+    ):
+        for i in range(n_trials):
+            uni_omr.apply_neg_control_photo_augment(
+                arr, rng=random.Random(2000 + i), aug_severity=aug_severity
+            )
+
+    assert len(captured_qs) >= int(n_trials * 0.55)
+    assert len(captured_sevs) == len(captured_qs)
+    assert all(s == aug_severity for s in captured_sevs)
+    if aug_severity == 0.0:
+        assert all(72 <= q <= 92 for q in captured_qs)
+    else:
+        assert all(55 <= q <= 92 for q in captured_qs)
+
+
+@pytest.mark.parametrize("aug_severity", [None, 0.7, 0.0])
+def test_apply_online_augment_v5_jpeg_distribution(aug_severity: float | None) -> None:
+    arr = _make_dummy_page()
+    captured_qs: list[int] = []
+    captured_sevs: list[float | None] = []
+    orig_sample_q = uni_omr.sample_jpeg_quality
+
+    def _spy_sample_q(*, aug_severity=None, rng=None):
+        captured_sevs.append(aug_severity)
+        return orig_sample_q(aug_severity=aug_severity, rng=rng)
+
+    def _spy_jpeg(img, quality: int):
+        captured_qs.append(int(quality))
+        return img
+
+    n_trials = 120
+    with (
+        mock.patch.object(uni_omr, "sample_jpeg_quality", side_effect=_spy_sample_q),
+        mock.patch.object(uni_omr, "_fast_jpeg_roundtrip", side_effect=_spy_jpeg),
+    ):
+        for i in range(n_trials):
+            uni_omr.apply_online_augment(
+                arr,
+                rng=random.Random(3000 + i),
+                is_hw=True,
+                hw_archival_prob=0.0,
+                aug_severity=aug_severity,
+            )
+
+    assert len(captured_qs) >= int(n_trials * 0.20)
+    assert len(captured_sevs) == len(captured_qs)
+    assert all(s == aug_severity for s in captured_sevs)
+    if aug_severity == 0.0:
+        assert all(72 <= q <= 92 for q in captured_qs)
+    else:
+        assert all(55 <= q <= 92 for q in captured_qs)
+
+
+def test_uni_strip_dataset_forces_hw_archival_prob_zero(tmp_path: Path) -> None:
+    from PIL import Image
+
+    img_path = tmp_path / "strip_01.png"
+    bekern_path = tmp_path / "strip_01.bekern"
+    Image.fromarray(_make_dummy_page(64, 192), mode="RGB").save(img_path)
+    bekern_path.write_text("clef-G-2 quarter C 4 bar\n", encoding="utf-8")
+
+    ds = uni_omr.UniStripDataset(
+        [(str(img_path), str(bekern_path))],
+        augment=True,
+        aug_prob=1.0,
+        is_hw=False,
+    )
+
+    seen_archival_probs: list[object] = []
+
+    def _spy_online_aug(img, **kwargs):
+        seen_archival_probs.append(kwargs.get("hw_archival_prob"))
+        return img
+
+    with mock.patch.object(uni_omr, "apply_online_augment", side_effect=_spy_online_aug):
+        _ = ds[0]
+
+    assert seen_archival_probs == [0.0]

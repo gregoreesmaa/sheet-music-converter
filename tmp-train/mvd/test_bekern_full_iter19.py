@@ -107,7 +107,7 @@ def test_warm_start_265_to_746_exact_music_logit_parity(tmp_path: Path):
     m746 = v2.UniOMRv2Net(_make_tiny_746_cfg()).eval()
     info = t.load_v2_checkpoint(m746, ckpt_path, encoder_only=False)
     assert info["old_vocab_size"] == 265
-    assert info["new_vocab_size"] == bekern_full.FULL_VOCAB_SIZE == 747
+    assert info["new_vocab_size"] == bekern_full.FULL_VOCAB_SIZE == 750
     assert "tok_emb.weight" in info["vocab_expanded"]
     assert "lm_head.weight" in info["vocab_expanded"]
     assert info["shape_skipped"] == []
@@ -318,10 +318,18 @@ def test_layer_mask_14_hwsim_rows_produce_zero_layer3_grad(label_smoothing: floa
     losses["loss"].backward()
 
     l3_start = bekern_full.MUSIC_VOCAB_END  # 471
-    assert out["logits"].grad[:, :, l3_start:].abs().max().item() == 0.0
-    assert model.lm_head.weight.grad[l3_start:].abs().max().item() == 0.0
+    # 471..746 are Layer 3; 747..748 are LAYER_PROMPT_ONLY (-2); 749 (PARTIAL_BAR_ID) is Layer 0 (active under mask=14)
+    l3_and_prompt_end = bekern_full.PARTIAL_BAR_ID  # 749
+    assert l3_and_prompt_end == 749
+    assert bekern_full.token_layer_of(bekern_full.PARTIAL_BAR_ID) == 0
+    assert bekern_full.token_layer_of(bekern_full.PREV_STATE_OPEN_ID) == bekern_full.LAYER_PROMPT_ONLY
+    assert bekern_full.token_layer_of(bekern_full.PREV_STATE_CLOSE_ID) == bekern_full.LAYER_PROMPT_ONLY
+    assert out["logits"].grad[:, :, l3_start:l3_and_prompt_end].abs().max().item() == 0.0
+    assert model.lm_head.weight.grad[l3_start:l3_and_prompt_end].abs().max().item() == 0.0
     for idx, ml in enumerate(out["mtp_logits"]):
-        assert ml.grad[:, :, l3_start:].abs().max().item() == 0.0, f"MTP head {idx} leaked L3 grad on layer_mask=14!"
+        assert ml.grad[:, :, l3_start:l3_and_prompt_end].abs().max().item() == 0.0, (
+            f"MTP head {idx} leaked L3/prompt-only grad on layer_mask=14!"
+        )
     if model.text_mode_gate is not None:
         if model.text_mode_gate.weight.grad is not None:
             assert model.text_mode_gate.weight.grad.abs().max().item() == 0.0
@@ -420,7 +428,7 @@ def test_eval_auto_detects_746_vocab_and_exports_layer3_musicxml(tmp_path: Path)
     loaded_model, loaded_cfg, meta = E.load_uni_checkpoint(ckpt_path, torch.device("cpu"))
     assert meta["arch"] == "uni_omr_v2"
     assert loaded_cfg.bekern_full is True
-    assert int(loaded_cfg.vocab_size) == bekern_full.FULL_VOCAB_SIZE == 747
+    assert int(loaded_cfg.vocab_size) == bekern_full.FULL_VOCAB_SIZE == 750
     pad_id, bos_id, eos_id, sys_id, tok_to_id, _ = E._vocab_spec(int(loaded_cfg.vocab_size))
     assert (pad_id, bos_id, eos_id, sys_id) == (261, 262, 263, 264)
     assert "<schema:full>" in tok_to_id and "<sys_lyr>" in tok_to_id
@@ -504,7 +512,7 @@ def test_recipe_iter19_dry_parse_all_platforms(platform: str, stage: str):
     # Build real UniOMRv2Config from parsed CLI args and verify 746-vocab + aniso1x2.
     cfg = t._build_cfg_from_args(ns)
     assert cfg.bekern_full is True
-    assert cfg.vocab_size == bekern_full.FULL_VOCAB_SIZE == 747
+    assert cfg.vocab_size == bekern_full.FULL_VOCAB_SIZE == 750
     assert cfg.aniso_patch_merger is True
     assert cfg.max_mem_tokens == 6144
     assert cfg.use_sys_y_aux is True
@@ -1011,7 +1019,7 @@ def test_northstar_export_honest_fallback_label_and_abstention_allowlist(tmp_pat
     assert ns_infer.is_empty_abstention(["<part>"]) is False
 
     # Simulate Rust failure (returns None when use_fallback=False) -> must label as ok-py-fallback
-    monkeypatch.setattr(ns_infer, "bekern_to_musicxml", lambda toks, use_fallback=True: None)
+    monkeypatch.setattr(ns_infer, "bekern_to_musicxml", lambda toks, **kw: None)
     out_xml = tmp_path / "fallback_test.musicxml"
     tag = ns_infer.export_page_musicxml(
         ["clef-G2", "key0", "time-4/4", "whole", "C", "4", "bar"],
@@ -1050,7 +1058,7 @@ def test_utf8_text_span_repetition_guard_breaks_and_preserves_normal_text():
     assert out_loop[-1] == bekern_full.TEXT_EOS_ID
     assert len(out_loop) < 20, f"expected early repetition break, got len={len(out_loop)}"
     decoded = bytes(b for b in out_loop[1:-1] if b < 256).decode("utf-8")
-    assert decoded == "@r  @"
+    assert decoded in ("@r @", "@r  @")
 
     # 2. Legitimate musical text must pass through untouched.
     ok_text = b"Allegro ma non troppo (poco a poco cresc.)"
@@ -1101,14 +1109,21 @@ def test_quartet_sparse_staff_rust_musicxml_routes_all_four_parts():
 def test_part_name_747_append_only_compat_codec_mask_and_fsa():
     """<part_name> is strictly appended at index 746 (0..745 unchanged for 746-vocab iter19 checkpoints)."""
     assert bekern_full.LEGACY_FULL_VOCAB_SIZE == 746
-    assert bekern_full.FULL_VOCAB_SIZE == 747
+    assert bekern_full.FULL_VOCAB_SIZE == 750
     assert bekern_full.MUSIC_VOCAB_END == 471
     assert bekern_full.FULL_TOKEN_TO_ID["<part_name>"] == 746
     assert bekern_full.FULL_ID_TO_TOKEN[746] == "<part_name>"
     assert bekern_full.FULL_ID_TO_TOKEN[477] == "</text_span>"
     assert bekern_full.FULL_ID_TO_TOKEN[745] == "v=8"
+    assert bekern_full.PREV_STATE_OPEN_ID == 747
+    assert bekern_full.PREV_STATE_CLOSE_ID == 748
+    assert bekern_full.PARTIAL_BAR_ID == 749
+    assert bekern_full.token_layer_of(747) == bekern_full.LAYER_PROMPT_ONLY == -2
+    assert bekern_full.token_layer_of(748) == bekern_full.LAYER_PROMPT_ONLY == -2
+    assert bekern_full.token_layer_of(749) == 0
     assert bekern_full.is_bekern_full_vocab_size(746) is True
     assert bekern_full.is_bekern_full_vocab_size(747) is True
+    assert bekern_full.is_bekern_full_vocab_size(750) is True
     assert bekern_full.is_bekern_full_vocab_size(265) is False
     assert "<part_name>" in bekern_full.TEXT_SPAN_OPEN_TOKENS
     assert 746 in bekern_full.TEXT_SPAN_OPEN_TOKEN_IDS

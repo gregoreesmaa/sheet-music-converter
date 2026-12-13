@@ -552,8 +552,13 @@ def apply_platform(
     bs, ga = prof.batch_size, prof.grad_accum
     user_bs = is_linux_colab and "--batch-size" in ov_keys
     user_ga = is_linux_colab and "--grad-accum" in ov_keys
+    if out.get("--preset") == "v3_rebalanced_140m":
+        out.setdefault("--max-mem-tokens", 4096)
     if out.get("--aniso-patch-merger"):
-        out.setdefault("--max-mem-tokens", 6144)
+        out.setdefault(
+            "--max-mem-tokens",
+            4096 if out.get("--preset") == "v3_rebalanced_140m" else 6144,
+        )
         if not user_bs and bs > 1 and (vram_gb is None or vram_gb < 64.0):
             bs = max(1, bs // 2)
             ga = ga * (prof.batch_size // bs)

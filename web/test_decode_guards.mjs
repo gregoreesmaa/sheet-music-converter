@@ -395,3 +395,27 @@ test('Round-1 fixes: bar-repeat-left excluded, morph1DHorizontal border parity, 
   assert.deepEqual(rRest.entropies.slice(0, 4), restEnts.slice(0, 4));
   assert.deepEqual(rRest.entropies.slice(4), restEnts.slice(10));
 });
+
+test('Task 2: filterAllRestSystems exemptions & truncateDuplicateTrailingSystems caXyStats/expectedSysCount guard', () => {
+  // 1. Systems with <multirest>, mrep-*, unpitched, <reh>, <tempo>, volta-*, bar-repeat-* must NOT be dropped
+  for (const exemptTok of ['<multirest>', 'multirest-4', 'mrep-1', 'nh-slash', 'unpitched', '<reh>', '<tempo>', 'volta-1', 'bar-repeat-left']) {
+    const toks = ['clef-G-2', exemptTok, 'bar-rest', 'bar', 'bar-rest', 'bar'];
+    const res = filterAllRestSystems(toks);
+    assert.equal(res.droppedSystems, 0, `filterAllRestSystems must exempt system containing ${exemptTok}`);
+  }
+
+  // 2. truncateDuplicateTrailingSystems respects expectedSysCount & caXyStats vertical separation (no strophic deletion)
+  const body = [
+    'voice-1',
+    'quarter', 'C', '4', 'quarter', 'D', '4', 'quarter', 'E', '4', 'quarter', 'F', '4', 'bar',
+    'quarter', 'G', '4', 'quarter', 'A', '4', 'quarter', 'B', '4', 'quarter', 'C', '5', 'bar',
+  ];
+  const strophic = ['clef-G-2', ...body, '<sys>', 'clef-G-2', ...body];
+  const resExp = truncateDuplicateTrailingSystems(strophic, { expectedSysCount: 2 });
+  assert.equal(resExp.droppedSystems, 0, 'must not drop legitimate 2nd system when expectedSysCount=2');
+
+  const resCa = truncateDuplicateTrailingSystems(strophic, {
+    sysYCentroids: [0.25, 0.65],
+  });
+  assert.equal(resCa.droppedSystems, 0, 'must not drop vertically separated strophic system');
+});

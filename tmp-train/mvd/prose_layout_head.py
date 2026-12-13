@@ -1,0 +1,288 @@
+"""Detached 11-class oriented ProseLayoutHead (<0.4M params) for UniOMR-v2/v3.
+
+Consumes the `/8` backbone feature map `p3` (`p3.detach()`) and exact
+`content_hw_px: Tensor[B, 2]` `(h_content_px, w_content_px)`.
+Outputs CenterNet-style anchor-free heatmaps (`[B, 11, H3, W3]`, masked to
+`-1e4` outside `(ceil(h_content_px/8), ceil(w_content_px/8))`), content-normalized
+boxes (`[B, H3, W3, 4]` in `(x0, y0, x1, y1)` over `(w_content_px, h_content_px)`),
+and orientation logits (`[B, H3, W3, 3]` over `{0, 90, 270}`).
+
+All operations are strictly rank <= 4 for clean ONNX opset-17 / opset-19 export.
+"""
+
+from __future__ import annotations
+
+from typing import Dict, List, Optional, Tuple
+
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+
+PROSE_CLASSES: Tuple[str, ...] = (
+    "title",
+    "subtitle",
+    "composer",
+    "lyricist_arranger",
+    "part_label",
+    "section_header",
+    "tempo_prose",
+    "verbal_directive_comment",
+    "copyright_footer",
+    "lyric_block",
+    "page_number",
+)
+PROSE_CLASS_TO_IDX: Dict[str, int] = {c: i for i, c in enumerate(PROSE_CLASSES)}
+ORIENTATION_CLASSES: Tuple[int, ...] = (0, 90, 270)
+ORIENTATION_TO_IDX: Dict[int, int] = {deg: i for i, deg in enumerate(ORIENTATION_CLASSES)}
+BOILERPLATE_CLASSES = frozenset({"page_number"})
+
+
+class _ChannelLayerNorm2d(nn.Module):
+    """Per-pixel channel LayerNorm (rank-4 ONNX-safe, invariant to spatial padding)."""
+
+    def __init__(self, channels: int, eps: float = 1e-6) -> None:
+        super().__init__()
+        self.weight = nn.Parameter(torch.ones(1, channels, 1, 1))
+        self.bias = nn.Parameter(torch.zeros(1, channels, 1, 1))
+        self.eps = float(eps)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        mean = x.mean(dim=1, keepdim=True)
+        var = (x - mean).pow(2).mean(dim=1, keepdim=True)
+        return (x - mean) * torch.rsqrt(var + self.eps) * self.weight + self.bias
+
+
+class _DWResBlock(nn.Module):
+    """Lightweight depthwise-separable residual block (rank <= 4 ONNX-safe)."""
+
+    def __init__(self, channels: int, kernel_size: int = 3, dilation: int = 1) -> None:
+        super().__init__()
+        padding = ((kernel_size - 1) // 2) * dilation
+        self.dw = nn.Conv2d(
+            channels,
+            channels,
+            kernel_size=kernel_size,
+            padding=padding,
+            dilation=dilation,
+            groups=channels,
+            bias=False,
+        )
+        self.pw = nn.Conv2d(channels, channels, kernel_size=1, bias=False)
+        self.norm = _ChannelLayerNorm2d(channels)
+        self.act = nn.SiLU(inplace=True)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return x + self.act(self.norm(self.pw(self.dw(x))))
+
+
+class ProseLayoutHead(nn.Module):
+    """Detached 11-class oriented CenterNet-style layout head (<0.4M params).
+
+    Parameter budget (default `in_channels=320, hidden_channels=128`):
+      ~99k parameters (< 0.4M cap, < 0.4 MB FP32 / < 0.2 MB FP16 ONNX).
+    """
+
+    def __init__(
+        self,
+        in_channels: int = 320,
+        hidden_channels: int = 128,
+        num_classes: int = len(PROSE_CLASSES),
+        num_orientations: int = len(ORIENTATION_CLASSES),
+        detach_input: bool = True,
+    ) -> None:
+        super().__init__()
+        if num_classes != len(PROSE_CLASSES):
+            raise ValueError(f"Expected {len(PROSE_CLASSES)} prose classes, got {num_classes}")
+        if num_orientations != len(ORIENTATION_CLASSES):
+            raise ValueError(f"Expected {len(ORIENTATION_CLASSES)} orientation classes, got {num_orientations}")
+
+        self.in_channels = int(in_channels)
+        self.hidden_channels = int(hidden_channels)
+        self.num_classes = int(num_classes)
+        self.num_orientations = int(num_orientations)
+        self.detach_input = bool(detach_input)
+
+        self.stem = nn.Sequential(
+            nn.Conv2d(self.in_channels, self.hidden_channels, kernel_size=1, bias=False),
+            _ChannelLayerNorm2d(self.hidden_channels),
+            nn.SiLU(inplace=True),
+        )
+        self.block1 = _DWResBlock(self.hidden_channels, kernel_size=3, dilation=1)
+        self.block2 = _DWResBlock(self.hidden_channels, kernel_size=5, dilation=1)
+        self.block3 = _DWResBlock(self.hidden_channels, kernel_size=3, dilation=2)
+
+        self.heatmap_head = nn.Conv2d(self.hidden_channels, self.num_classes, kernel_size=1)
+        self.box_head = nn.Conv2d(self.hidden_channels, 4, kernel_size=1)
+        self.orient_head = nn.Conv2d(self.hidden_channels, self.num_orientations, kernel_size=1)
+
+        # Focal-loss prior bias (~0.1 foreground probability at init)
+        nn.init.constant_(self.heatmap_head.bias, -2.19)
+        nn.init.zeros_(self.box_head.bias)
+        nn.init.zeros_(self.orient_head.bias)
+
+    def _compute_outputs(
+        self,
+        p3: torch.Tensor,
+        content_hw_px: Optional[torch.Tensor] = None,
+    ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        x = p3.detach() if self.detach_input else p3
+        bsz, _, h3, w3 = x.shape
+        device = x.device
+        dtype = x.dtype
+
+        if content_hw_px is None:
+            content_hw = torch.tensor([[h3 * 8.0, w3 * 8.0]], device=device, dtype=torch.float32).expand(bsz, 2)
+        else:
+            content_hw = content_hw_px.to(device=device, dtype=torch.float32)
+            if content_hw.ndim == 1:
+                content_hw = content_hw.unsqueeze(0).expand(bsz, 2)
+
+        h_content_px = content_hw[:, 0].clamp(min=1.0)
+        w_content_px = content_hw[:, 1].clamp(min=1.0)
+
+        # Valid /8 grid bounds: (ceil(h_content_px / 8), ceil(w_content_px / 8))
+        h_valid = torch.ceil(h_content_px / 8.0).clamp(min=1.0, max=float(h3)).to(torch.int64).view(bsz, 1, 1, 1)
+        w_valid = torch.ceil(w_content_px / 8.0).clamp(min=1.0, max=float(w3)).to(torch.int64).view(bsz, 1, 1, 1)
+
+        y_idx = torch.arange(h3, device=device, dtype=torch.int64).view(1, 1, h3, 1)
+        x_idx = torch.arange(w3, device=device, dtype=torch.int64).view(1, 1, 1, w3)
+        valid_mask = (y_idx < h_valid) & (x_idx < w_valid)  # [B, 1, H3, W3]
+
+        feat = self.stem(x)
+        feat = self.block1(feat)
+        feat = self.block2(feat)
+        feat = self.block3(feat)
+
+        raw_heatmap = self.heatmap_head(feat)  # [B, 11, H3, W3]
+        neg_fill = torch.full_like(raw_heatmap, -1e4)
+        heatmap = torch.where(valid_mask, raw_heatmap, neg_fill)
+
+        # Decode anchor-free (dl, dt, dr, db) in /8 cells -> pixel coords -> normalize strictly by (w_content_px, h_content_px)
+        raw_ltrb = F.softplus(self.box_head(feat).float()) * 8.0  # [B, 4, H3, W3] in px
+        cx_px = (torch.arange(w3, device=device, dtype=torch.float32).view(1, 1, w3) + 0.5) * 8.0
+        cy_px = (torch.arange(h3, device=device, dtype=torch.float32).view(1, h3, 1) + 0.5) * 8.0
+
+        w_denom = w_content_px.view(bsz, 1, 1)
+        h_denom = h_content_px.view(bsz, 1, 1)
+
+        x0 = ((cx_px - raw_ltrb[:, 0, :, :]) / w_denom).clamp(0.0, 1.0)
+        y0 = ((cy_px - raw_ltrb[:, 1, :, :]) / h_denom).clamp(0.0, 1.0)
+        x1 = ((cx_px + raw_ltrb[:, 2, :, :]) / w_denom).clamp(0.0, 1.0)
+        y1 = ((cy_px + raw_ltrb[:, 3, :, :]) / h_denom).clamp(0.0, 1.0)
+
+        boxes_norm = torch.stack((x0, y0, x1, y1), dim=-1).to(dtype=dtype)  # [B, H3, W3, 4]
+        valid_hw1 = valid_mask.squeeze(1).unsqueeze(-1)  # [B, H3, W3, 1]
+        boxes_norm = torch.where(valid_hw1, boxes_norm, torch.zeros_like(boxes_norm))
+
+        orient_logits = self.orient_head(feat).permute(0, 2, 3, 1).contiguous()  # [B, H3, W3, 3]
+        return heatmap, boxes_norm, orient_logits, valid_mask
+
+    def forward(
+        self,
+        p3: torch.Tensor,
+        content_hw_px: Optional[torch.Tensor] = None,
+    ) -> Dict[str, torch.Tensor]:
+        heatmap, boxes_norm, orient_logits, valid_mask = self._compute_outputs(p3, content_hw_px)
+        return {
+            "heatmap": heatmap,
+            "boxes_norm": boxes_norm,
+            "orient_logits": orient_logits,
+            "valid_mask": valid_mask,
+        }
+
+    def forward_onnx_tuple(
+        self,
+        p3: torch.Tensor,
+        content_hw_px: Optional[torch.Tensor] = None,
+    ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Tuple-output forward for static/dynamic ONNX export (`prose_layout_out`)."""
+        heatmap, boxes_norm, orient_logits, _ = self._compute_outputs(p3, content_hw_px)
+        return heatmap, boxes_norm, orient_logits
+
+
+def decode_prose_boxes(
+    heatmap: torch.Tensor,
+    boxes_norm: torch.Tensor,
+    orient_logits: torch.Tensor,
+    score_thresh: float = 0.35,
+    topk: int = 64,
+) -> List[List[Dict[str, object]]]:
+    """Extract peak detections from `ProseLayoutHead` outputs via 3x3 max-pool peak picking."""
+    bsz, num_cls, h3, w3 = heatmap.shape
+    probs = torch.sigmoid(heatmap.float())
+    # Mask out padded -1e4 cells explicitly (sigmoid(-1e4) == 0.0, kept exact)
+    pooled = F.max_pool2d(probs, kernel_size=3, stride=1, padding=1)
+    peaks = torch.where(probs == pooled, probs, torch.zeros_like(probs))
+
+    results: List[List[Dict[str, object]]] = []
+    k = min(int(topk), num_cls * h3 * w3)
+    for b in range(bsz):
+        flat = peaks[b].reshape(-1)
+        scores, indices = torch.topk(flat, k=k)
+        dets: List[Dict[str, object]] = []
+        hw = h3 * w3
+        for sc, idx in zip(scores.tolist(), indices.tolist()):
+            if sc < score_thresh:
+                break
+            cls_idx = idx // hw
+            rem = idx % hw
+            cy = rem // w3
+            cx = rem % w3
+            cls_name = PROSE_CLASSES[cls_idx]
+            orient_idx = int(torch.argmax(orient_logits[b, cy, cx]).item())
+            box = boxes_norm[b, cy, cx].float().tolist()
+            dets.append(
+                {
+                    "cls": cls_name,
+                    "cls_idx": cls_idx,
+                    "orientation_deg": ORIENTATION_CLASSES[orient_idx],
+                    "bbox": [float(v) for v in box],
+                    "conf": float(sc),
+                    "is_boilerplate": cls_name in BOILERPLATE_CLASSES,
+                }
+            )
+        results.append(dets)
+    return results
+
+
+def compute_prose_layout_loss(
+    out: Dict[str, torch.Tensor],
+    targets: Dict[str, torch.Tensor],
+    box_weight: float = 2.0,
+    orient_weight: float = 0.5,
+) -> Dict[str, torch.Tensor]:
+    """CenterNet penalty-reduced focal loss + L1 box loss + orientation CE loss."""
+    heatmap = out["heatmap"].float()
+    boxes_norm = out["boxes_norm"].float()
+    orient_logits = out["orient_logits"].float()
+    valid_mask = out["valid_mask"].float()  # [B, 1, H3, W3]
+
+    gt_hm = targets["heatmap"].to(device=heatmap.device, dtype=torch.float32)
+    gt_boxes = targets["boxes_norm"].to(device=heatmap.device, dtype=torch.float32)
+    gt_orient = targets["orient_idx"].to(device=heatmap.device, dtype=torch.long)
+    pos_mask = targets["pos_mask"].to(device=heatmap.device, dtype=torch.bool)  # [B, H3, W3]
+
+    probs = torch.sigmoid(heatmap).clamp(1e-6, 1.0 - 1e-6)
+    pos_inds = gt_hm.eq(1.0).float() * valid_mask
+    neg_inds = gt_hm.lt(1.0).float() * valid_mask
+    neg_weights = torch.pow(1.0 - gt_hm, 4.0)
+
+    pos_loss = -torch.log(probs) * torch.pow(1.0 - probs, 2.0) * pos_inds
+    neg_loss = -torch.log(1.0 - probs) * torch.pow(probs, 2.0) * neg_weights * neg_inds
+    num_pos = pos_inds.sum().clamp(min=1.0)
+    hm_loss = (pos_loss.sum() + neg_loss.sum()) / num_pos
+
+    if pos_mask.any():
+        box_loss = F.l1_loss(boxes_norm[pos_mask], gt_boxes[pos_mask], reduction="mean")
+        orient_loss = F.cross_entropy(orient_logits[pos_mask], gt_orient[pos_mask], reduction="mean")
+    else:
+        box_loss = boxes_norm.sum() * 0.0
+        orient_loss = orient_logits.sum() * 0.0
+
+    total_loss = hm_loss + box_weight * box_loss + orient_weight * orient_loss
+    return {
+        "total_loss": total_loss,
+        "heatmap_loss": hm_loss,
+        "box_loss": box_loss,
+        "orient_loss": orient_loss,
+    }

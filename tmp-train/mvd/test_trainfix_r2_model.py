@@ -294,8 +294,8 @@ def test_bekern_full_tuplet_n_colon_step_matches_allowed():
 
 
 def test_r3_colon_classified_as_layer1_and_vocab_preserved():
-    """R3-1: ':' must be classified as Layer 1 so v1/v2a tuplet rows never mask it, preserving all 747 vocab IDs."""
-    assert bekern_full.FULL_VOCAB_SIZE == 747
+    """R3-1: ':' must be classified as Layer 1 so v1/v2a tuplet rows never mask it, preserving append-only 750 vocab IDs."""
+    assert bekern_full.FULL_VOCAB_SIZE == 750
     colon_id = bekern_full.FULL_TOKEN_TO_ID[":"]
     assert bekern_full.token_layer_of(":") == 1
     assert bekern_full.token_layer_of(colon_id) == 1
@@ -365,8 +365,8 @@ def test_r3_param_summary_matches_strip_aux_heads_retention():
 
 
 def test_r4_tuplet_digits_9_to_24_classified_as_layer1():
-    """R4-1: '9'..'24' must be classified as Layer 1 alongside ':', preserving all 747 vocab IDs."""
-    assert bekern_full.FULL_VOCAB_SIZE == 747
+    """R4-1: '9'..'24' must be classified as Layer 1 alongside ':', preserving append-only 750 vocab IDs."""
+    assert bekern_full.FULL_VOCAB_SIZE == 750
     for n in range(9, 25):
         tok = str(n)
         assert tok in bekern_full.FULL_TOKEN_TO_ID

@@ -52,6 +52,7 @@ struct Note {
 fn flatten(score: &Score) -> Vec<Note> {
     let divisions = score.divisions as f64;
     let bar = score.measure_ticks() as f64 / divisions;
+    let windows = score.measure_windows();
     let mut notes: Vec<(f64, Note)> = Vec::new();
     for part in &score.parts {
         for group in &part.groups {
@@ -60,11 +61,18 @@ fn flatten(score: &Score) -> Vec<Note> {
                     continue;
                 }
                 let onset = m.start_ticks as f64 / divisions;
+                let idx = windows.partition_point(|&(m0, _)| m0 <= m.start_ticks);
+                let onset_bar = if idx > 0 {
+                    let (m0, _) = windows[idx - 1];
+                    (m.start_ticks - m0) as f64 / divisions
+                } else {
+                    onset % bar
+                };
                 notes.push((
                     onset,
                     Note {
                         midi: m.midi,
-                        onset_bar: onset % bar,
+                        onset_bar,
                         dur: m.dur_ticks as f64 / divisions,
                     },
                 ));
@@ -356,5 +364,31 @@ mod tests {
             }
             StrictOutcome::Scored(_) => panic!("rest-only ref must not score"),
         }
+    }
+
+    #[test]
+    fn irregular_actual_beats_measure_does_not_shift_downstream_onset_bar() {
+        let s = score(serde_json::json!({
+            "divisions": 480,
+            "time": {"beats": 4, "beat_type": 4},
+            "measure_attrs": [
+                {
+                    "measure": 1,
+                    "full": {"actual_beats": 3.5}
+                }
+            ],
+            "parts": [{"name": "P", "notes": [
+                {"pitch": "C4", "onset": 0.0, "dur": 3.5},
+                {"pitch": "D4", "onset": 3.5, "dur": 4.0}
+            ]}]
+        }));
+        let flat = flatten(&s);
+        assert_eq!(flat.len(), 2);
+        assert!((flat[0].onset_bar - 0.0).abs() < 1e-6);
+        assert!(
+            (flat[1].onset_bar - 0.0).abs() < 1e-6,
+            "Bar 2 downbeat after 3.5-beat Bar 1 must have onset_bar == 0.0, got {}",
+            flat[1].onset_bar
+        );
     }
 }

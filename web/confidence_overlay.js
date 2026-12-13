@@ -98,9 +98,19 @@ export function aggregateMeasureConfidence(
     };
   }
 
+  const TEXT_SPAN_OPEN_SET = new Set([
+    '<sys_lyr>', '<harm>', '<tempo>', '<dir>', '<reh>', '<fb>', '<part_name>',
+  ]);
+
   const measures = [];
   let sys = 1;
   let bar = 1;
+  let docMeasure = 1;
+  let curHasPickup = false;
+  let curHasPartial = false;
+  let curMultirestSpan = 0;
+  let inScoreMeta = false;
+  let inTextSpan = false;
   let sumH = 0;
   let maxH = 0;
   let tokCnt = 0;
@@ -118,9 +128,11 @@ export function aggregateMeasureConfidence(
     } else if (meanEntropy >= amberThresh) {
       level = 'amber';
     }
+    const assignedMeasure = curHasPickup ? 0 : docMeasure;
     const rec = {
       sys,
       bar,
+      measure: assignedMeasure,
       tokenCount: tokCnt,
       meanEntropy: Number(meanEntropy.toFixed(4)),
       maxEntropy: Number(maxH.toFixed(4)),
@@ -129,6 +141,12 @@ export function aggregateMeasureConfidence(
     };
     if (pageIndex != null) rec.page = pageIndex;
     measures.push(rec);
+    if (!curHasPickup && !curHasPartial) {
+      docMeasure += curMultirestSpan > 1 ? curMultirestSpan : 1;
+    }
+    curHasPickup = false;
+    curHasPartial = false;
+    curMultirestSpan = 0;
     sumH = 0;
     maxH = 0;
     tokCnt = 0;
@@ -136,6 +154,29 @@ export function aggregateMeasureConfidence(
 
   for (let i = 0; i < tokens.length; i++) {
     const tok = tokens[i];
+    if (inScoreMeta) {
+      if (tok === '</score_meta>') inScoreMeta = false;
+      continue;
+    }
+    if (tok === '<score_meta>') {
+      inScoreMeta = true;
+      continue;
+    }
+    if (inTextSpan) {
+      if (tok === '</text_span>') inTextSpan = false;
+      continue;
+    }
+    if (TEXT_SPAN_OPEN_SET.has(tok)) {
+      inTextSpan = true;
+      continue;
+    }
+    if (
+      typeof tok === 'string' &&
+      (tok.startsWith('<schema:') || tok === '<prev_state>' || tok === '</prev_state>' || tok === '</text_span>')
+    ) {
+      continue;
+    }
+
     const hRaw = i < entropies.length ? Number(entropies[i]) : 0;
     const h = Number.isFinite(hRaw) && hRaw >= 0 ? hRaw : 0;
 
@@ -144,6 +185,13 @@ export function aggregateMeasureConfidence(
       sys += 1;
       bar = 1;
       continue;
+    }
+
+    if (tok === '<pickup>') curHasPickup = true;
+    else if (tok === '<partial_bar>') curHasPartial = true;
+    else if (typeof tok === 'string' && tok.startsWith('multirest-')) {
+      const n = parseInt(tok.slice('multirest-'.length), 10);
+      if (Number.isFinite(n) && n > 1) curMultirestSpan = n;
     }
 
     sumH += h;

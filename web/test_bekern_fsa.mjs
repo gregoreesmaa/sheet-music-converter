@@ -405,7 +405,7 @@ WebAssembly.instantiateStreaming = origInstantiateStreaming;
     'clef-G-2 key-1 whole A 4 bar <sys> ' +
     'clef-F-4 key-1 half F 2 half C 3 bar';
   const grandTail = extractPageTailState(grandPage1);
-  assert.deepEqual(grandTail, ['clef-G-2', 'key-1', 'time-4-4', '<sys>', 'clef-F-4', 'key-1', 'time-4-4']);
+  assert.deepEqual(grandTail, ['clef-G-2', 'key-1', 'time-4-4', '<staff>', 'clef-F-4', 'key-1', 'time-4-4']);
 
   // (c) Open tie, slur, hairpin, repeat, and split bar (<partial_bar>)
   const openTailPage =
@@ -1438,6 +1438,97 @@ WebAssembly.instantiateStreaming = origInstantiateStreaming;
   assert.deepEqual(hydRes.entropies, [0.11, 0, 0, 0.22, 0.33, 0.44, 0.55, 0.66]);
 
   console.log('[PASS] (round1-worker) pendingTuplets reset, trimToCleanBoundary, <schema:full>+<score_meta> fallback, hydrateLayer3TextSpans entropies');
+}
+
+// ---------------------------------------------------------------------------
+// Task 2: atomic 1..24 tuplet FSA, sanitizeBekernFullTokens <prev_state> &
+//         break-after-atomic, dual-meter <prev_state> + <staff> delimiter,
+//         and web/bar_kv_rewind.js parity
+// ---------------------------------------------------------------------------
+{
+  const {
+    BarAnchorMonitor,
+    remainingBeatForbiddenIds,
+  } = await import('./bar_kv_rewind.js');
+
+  const task2Vocab = [
+    '<pad>', '<bos>', '<eos>', '<sys>', '<schema:full>',
+    '<prev_state>', '</prev_state>', '<partial_bar>',
+    '<group>', '<part>', '<staff-def>', '<staff>', '<part_name>', '</text_span>',
+    '<dir>', '<multirest>', 'multirest-4',
+    'clef-G-2', 'clef-F-4', 'key+0', 'time-4-4', 'time-3-4', 'time-2-4',
+    'tup-open', 'tup-close', ':', '0', '1', '2', '3', '11', '12', '24',
+    'whole', 'half', 'quarter', 'eighth', '16th', 'rest', 'bar-rest', 'unpitched',
+    'C', 'D', 'E', 'F', '4', 'bar', 'bar-light-heavy', 'cue',
+  ];
+  const t2i = Object.fromEntries(task2Vocab.map((t, i) => [t, i]));
+
+  // 1. sanitizeBekernFullTokens strips <prev_state>...</prev_state> and breaks after atomic "10".."24"
+  const sanArr = sanitizeBekernForMscz(
+    '<prev_state> clef-G-2 </prev_state> tup-open 12 : 11 eighth C 4 tup-close bar',
+    { bekernFull: true },
+  );
+  assert.ok(!sanArr.includes('<prev_state>'), 'must strip <prev_state>');
+  assert.ok(sanArr.includes('tup-open-12:11'), `expected tup-open-12:11, got: ${sanArr}`);
+
+  // Break immediately after atomic "12" so adjacent octave "4" never concatenates into "124"
+  const sanNoConcat = sanitizeBekernForMscz(
+    'tup-open 12 4 eighth C 4 tup-close bar',
+    { bekernFull: true },
+  );
+  assert.ok(!sanNoConcat.includes('124'), `must not concatenate atomic 12 with 4: ${sanNoConcat}`);
+
+  // 2. BekernFullSyntaxFsa: reject leading "0" after tup-open; accept can_legacy_n `tup-open 3 2`
+  const fsaAccepts = (seq) => {
+    const f = new BekernFullSyntaxFsa(task2Vocab);
+    for (const tok of seq) {
+      const id = t2i[tok];
+      assert.notEqual(id, undefined, `missing tok ${tok}`);
+      const logits = new Float32Array(task2Vocab.length).fill(-100);
+      logits[id] = 10;
+      const picked = f.selectNextToken(logits, task2Vocab.length);
+      if (picked !== id) return false;
+      f.step(id);
+    }
+    return true;
+  };
+  assert.strictEqual(
+    fsaAccepts(['<schema:full>', 'clef-G-2', 'time-4-4', 'tup-open', '0', 'eighth', 'C', '4']),
+    false,
+    'FSA must reject leading 0 after tup-open',
+  );
+  assert.strictEqual(
+    fsaAccepts(['<schema:full>', 'clef-G-2', 'time-4-4', 'tup-open', '3', '2', 'eighth', 'C', '4', 'tup-close']),
+    true,
+    'FSA must accept legacy space-separated tup-open 3 2',
+  );
+  assert.strictEqual(
+    fsaAccepts(['<schema:full>', 'clef-G-2', 'time-4-4', 'tup-open', '12', ':', '11', 'eighth', 'C', '4', 'tup-close']),
+    true,
+    'FSA must accept atomic tup-open 12 : 11',
+  );
+
+  // 3. BarAnchorMonitor leading header + remainingBeatForbiddenIds rest/unpitched guard
+  const mon = new BarAnchorMonitor({ idToToken: task2Vocab });
+  const hdrSeq = ['<bos>', '<schema:full>', '<part_name>', '</text_span>', 'clef-G-2', 'time-4-4'];
+  for (let j = 0; j < hdrSeq.length; j++) {
+    mon.update(t2i[hdrSeq[j]], hdrSeq[j], j + 1);
+  }
+  assert.strictEqual(mon.inLeadingBarHeader, true);
+  assert.strictEqual(mon.anchor.kvLen, 6);
+  assert.strictEqual(mon.anchor.triggerId, t2i['time-4-4']);
+  mon.update(t2i['whole'], 'whole', 7);
+  assert.strictEqual(mon.inLeadingBarHeader, false);
+
+  const forbRest = remainingBeatForbiddenIds({ msMode: 'rest', rem: 0.01, tokenToId: t2i });
+  assert.strictEqual(forbRest.has(t2i['rest']), false);
+  assert.strictEqual(forbRest.has(t2i['unpitched']), false);
+
+  // 4. Dual-meter altMeterParity + post-barline L3 <dir> ignored for hasBarContent
+  const altTail = extractPageTailState('clef-G-2 key+0 time-3-4 time-2-4 half C 4 quarter D 4 bar <dir> p </text_span>');
+  assert.deepEqual(altTail, ['clef-G-2', 'key+0', 'time-2-4', 'time-3-4']);
+
+  console.log('[PASS] (task2-parity) atomic 1..24 tuplet FSA, <prev_state> strip, dual-meter parity & bar_kv_rewind.js');
 }
 
 console.log('ALL TESTS PASSED');

@@ -270,10 +270,16 @@ def _build_cfg_from_args(
         cfg_overrides["n_register_tokens"] = int(args.n_register_tokens)
     if getattr(args, "rope_jitter", None) is not None:
         cfg_overrides["rope_jitter"] = float(args.rope_jitter)
+    preset_norm = str(getattr(args, "preset", "") or "").strip().lower()
     if bool(getattr(args, "aniso_patch_merger", False)):
         cfg_overrides["aniso_patch_merger"] = True
         if args.max_mem_tokens is None:
-            cfg_overrides["max_mem_tokens"] = 6144
+            cfg_overrides["max_mem_tokens"] = 4096 if preset_norm == "v3_rebalanced_140m" else 6144
+    if preset_norm == "v3_rebalanced_140m":
+        if args.max_mem_tokens is None or int(args.max_mem_tokens) > 4096:
+            cfg_overrides["max_mem_tokens"] = 4096
+    if bool(getattr(args, "train_prose_head_only", False)):
+        cfg_overrides["use_prose_layout_head"] = True
     if bool(getattr(args, "enable_staff_rectifier", False)):
         cfg_overrides["enable_staff_rectifier"] = True
         cfg_overrides["rectifier_max_disp"] = float(getattr(args, "rectifier_max_disp", 0.06))
@@ -657,9 +663,11 @@ def load_teacher(
         else:
             valid_fields = set(UniOMRv2Config.__dataclass_fields__.keys())
             cfg_dict = {k: v for k, v in dict(raw_cfg).items() if k in valid_fields}
-            for tup_key in ("backbone_channels", "backbone_blocks"):
-                if tup_key in cfg_dict and isinstance(cfg_dict[tup_key], list):
+            for tup_key in ("backbone_channels", "backbone_blocks", "yoco_cross_banks", "deepstack_bank_map"):
+                if tup_key in cfg_dict and isinstance(cfg_dict[tup_key], (list, tuple)):
                     cfg_dict[tup_key] = tuple(int(x) for x in cfg_dict[tup_key])
+            if "stage_expand" in cfg_dict and isinstance(cfg_dict["stage_expand"], (list, tuple)):
+                cfg_dict["stage_expand"] = tuple(float(x) for x in cfg_dict["stage_expand"])
             if "vocab_size" not in cfg_dict and "tok_emb.weight" in sd and sd["tok_emb.weight"].ndim == 2:
                 cfg_dict["vocab_size"] = int(sd["tok_emb.weight"].shape[0])
             t_cfg_v2 = UniOMRv2Config(**cfg_dict)
@@ -2822,6 +2830,7 @@ def _estimate_visual_sys_y_centroids(
     profile_h: int = 128,
     profile_w: int = 64,
     kmeans_iters: int = 8,
+    content_hw_px: Optional[torch.Tensor] = None,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
     """Estimate normalized ``[0, 1]`` visual staff-system y-centroids per page (zero GPU syncs).
 
@@ -2859,15 +2868,33 @@ def _estimate_visual_sys_y_centroids(
             )
 
         # Crop inner 8%..92% horizontally to ignore left/right dark photo desk borders.
-        # Pool to (Hp, Wp) in native dtype BEFORE casting to float32 & averaging channels
-        # (saves ~40-80 MB transient FP32 VRAM per full-page batch with identical math).
-        x0 = int(W * 0.08)
-        x1 = max(x0 + 1, int(W * 0.92))
-        inner = src_img[:, :, :, x0:x1]
-
+        # When per-sample content_hw_px (B, 2) is provided, crop each sample to its unpadded
+        # content region BEFORE pooling so right/bottom canvas padding never skews centroids.
         Hp = min(H, int(profile_h))
-        Wp = min(x1 - x0, int(profile_w))
-        small = F.adaptive_avg_pool2d(inner, (Hp, Wp)).float().mean(dim=1)  # (B, Hp, Wp)
+        if content_hw_px is not None:
+            chw = (
+                content_hw_px.detach().cpu()
+                if isinstance(content_hw_px, torch.Tensor)
+                else torch.as_tensor(content_hw_px, dtype=torch.long)
+            )
+            Wp_eff = max(1, min(W, int(profile_w)))
+            pooled_rows: List[torch.Tensor] = []
+            for b_idx in range(B):
+                h_c = max(8, min(H, int(chw[b_idx, 0].item())))
+                w_c = max(8, min(W, int(chw[b_idx, 1].item())))
+                xb0 = int(w_c * 0.08)
+                xb1 = max(xb0 + 1, int(w_c * 0.92))
+                inner_b = src_img[b_idx : b_idx + 1, :, :h_c, xb0:xb1]
+                pooled_rows.append(
+                    F.adaptive_avg_pool2d(inner_b, (Hp, Wp_eff)).float().mean(dim=1)
+                )
+            small = torch.cat(pooled_rows, dim=0)  # (B, Hp, Wp_eff)
+        else:
+            x0 = int(W * 0.08)
+            x1 = max(x0 + 1, int(W * 0.92))
+            inner = src_img[:, :, :, x0:x1]
+            Wp = min(x1 - x0, int(profile_w))
+            small = F.adaptive_avg_pool2d(inner, (Hp, Wp)).float().mean(dim=1)  # (B, Hp, Wp)
 
         # Estimate per-page paper brightness & dynamic range (works for [0,1] or normalized).
         flat = small.reshape(B, -1)
@@ -2950,6 +2977,8 @@ def build_sys_y_targets(
     pad_token_id: int = PAD_ID,
     eos_token_id: Optional[int] = None,
     images: Optional[torch.Tensor] = None,
+    content_hw_px: Optional[torch.Tensor] = None,
+    close_prev_state_idx: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
     """Build normalized vertical system-centroid targets in ``(0, 1)``.
 
@@ -2974,6 +3003,15 @@ def build_sys_y_targets(
     squeeze_1d = target_ids.ndim == 1
     ids = target_ids.unsqueeze(0) if squeeze_1d else target_ids
     non_pad = ids != int(pad_token_id)
+    if close_prev_state_idx is not None and ids.shape[1] > 0:
+        cps = (
+            close_prev_state_idx.to(device=ids.device, dtype=torch.long)
+            if isinstance(close_prev_state_idx, torch.Tensor)
+            else torch.as_tensor(close_prev_state_idx, device=ids.device, dtype=torch.long)
+        ).view(-1)
+        pos_grid = torch.arange(ids.shape[1], device=ids.device, dtype=torch.long).unsqueeze(0)
+        post_ps = pos_grid > cps.unsqueeze(1)
+        non_pad = non_pad & post_ps
     if eos_token_id is not None:
         has_content = (non_pad & (ids != int(eos_token_id))).any(dim=1)
     else:
@@ -2991,7 +3029,7 @@ def build_sys_y_targets(
         img_batch = images.unsqueeze(0) if (squeeze_1d and images.ndim == 3) else images
         if img_batch.ndim in (3, 4) and int(img_batch.shape[0]) == int(ids.shape[0]):
             centroids, valid_visual = _estimate_visual_sys_y_centroids(
-                img_batch.to(device=ids.device), n_systems
+                img_batch.to(device=ids.device), n_systems, content_hw_px=content_hw_px
             )
             k_cap = int(centroids.shape[1])
             gather_idx = sys_idx.clamp(min=0, max=k_cap - 1)
@@ -3012,6 +3050,7 @@ def build_sys_staff_bar_targets(
     bar_token_ids: Optional[Sequence[int]] = None,
     pad_token_id: int = PAD_ID,
     eos_token_id: int = EOS_ID,
+    close_prev_state_idx: Optional[torch.Tensor] = None,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
     """Extract exact per-system ``(n_staves, n_bars)`` targets from target token streams (EXP-V3-04).
 
@@ -3037,15 +3076,27 @@ def build_sys_staff_bar_targets(
     pos = torch.arange(T, device=device, dtype=torch.long).unsqueeze(0)  # (1, T)
     is_non_trailing = (seq_ids != int(pad_token_id)) & (seq_ids != int(eos_token_id))
     end_idx = torch.where(is_non_trailing, pos + 1, torch.zeros_like(pos)).amax(dim=1)  # (B,)
-    valid_row = end_idx > 1  # (B,)
-    in_content = pos < end_idx.unsqueeze(1)  # (B, T)
+    if close_prev_state_idx is not None:
+        cps = (
+            close_prev_state_idx.to(device=device, dtype=torch.long)
+            if isinstance(close_prev_state_idx, torch.Tensor)
+            else torch.as_tensor(close_prev_state_idx, device=device, dtype=torch.long)
+        ).view(-1)
+        sys0_pos = torch.where(cps >= 0, (cps + 1).clamp(max=max(0, T - 1)), torch.zeros_like(cps))
+    else:
+        sys0_pos = torch.zeros(B, device=device, dtype=torch.long)
+    valid_row = end_idx > (sys0_pos + 1)  # (B,)
+    in_content = (pos >= sys0_pos.unsqueeze(1)) & (pos < end_idx.unsqueeze(1))  # (B, T)
 
-    # System start positions: position 0 (<bos>) + every <sys> position inside content
-    is_sys_start = ((pos == 0) | ((seq_ids == int(sys_token_id)) & in_content)) & valid_row.unsqueeze(1)
+    # System start positions: sys0_pos (<bos> or </prev_state>) + every <sys> position inside content
+    is_sys_start = (
+        ((pos == sys0_pos.unsqueeze(1)) | ((seq_ids == int(sys_token_id)) & in_content))
+        & valid_row.unsqueeze(1)
+    )
     mask = is_sys_start  # (B, T)
 
     # Map every position j to its owning system start anchor st_pos (0 syncs)
-    st_pos_map = torch.where(is_sys_start, pos, torch.zeros_like(pos)).cummax(dim=1).values  # (B, T)
+    st_pos_map = torch.where(is_sys_start, pos, sys0_pos.unsqueeze(1)).cummax(dim=1).values  # (B, T)
 
     # Barline indicator inside content (excluding system anchor positions)
     bar_ids_list = sorted(set(int(x) for x in (bar_token_ids or ())))
@@ -3254,13 +3305,127 @@ def forward_and_loss_v2(
     pseudo_ref_model: Optional[nn.Module] = None,
     pseudo_ref_ema: Optional[GPUEmaShadow] = None,
     pseudo_rkl_damp_struct_ce: bool = True,
+    content_hw_px: Optional[torch.Tensor] = None,
+    soft_token_weights: Optional[torch.Tensor] = None,
+    close_prev_state_idx: Optional[torch.Tensor] = None,
+    prose_gt_boxes: Optional[Sequence[Sequence[Dict[str, Any]]]] = None,
+    prose_layout_loss_weight: float = 1.0,
+    train_prose_head_only: bool = False,
     use_bf16: bool = False,
     device: Optional[torch.device] = None,
 ) -> Tuple[Dict[str, torch.Tensor], Dict[str, Any]]:
     """Run one forward + full loss computation (Supervised + Layout Aux + Sobel-HOG + KD + CASS + EXP-U05 M-PLM/RKL)."""
     dev = device if device is not None else images.device
+    eff_content_hw_px: Optional[torch.Tensor] = content_hw_px
+    if eff_content_hw_px is None and isinstance(l3_packed, dict):
+        chw_cand = l3_packed.get("content_hw_px")
+        if isinstance(chw_cand, torch.Tensor):
+            eff_content_hw_px = chw_cand
+    if eff_content_hw_px is not None:
+        eff_content_hw_px = eff_content_hw_px.to(device=dev)
+
+    # Detached ProseLayoutHead-only training fast-path (--train-prose-head-only):
+    # Backbone runs under torch.no_grad(), optimizing ONLY model.encoder.prose_layout_head.
+    if train_prose_head_only:
+        from prose_layout_head import compute_prose_layout_loss  # type: ignore
+        from prose_layout_gt import build_centernet_targets  # type: ignore
+
+        prose_head = getattr(getattr(model, "encoder", None), "prose_layout_head", None)
+        if prose_head is None:
+            raise RuntimeError("--train-prose-head-only requires model.encoder.prose_layout_head to be initialized")
+        amp_ctx_pl = (
+            torch.autocast(device_type=dev.type, dtype=torch.bfloat16)
+            if (use_bf16 and dev.type == "cuda")
+            else contextlib.nullcontext()
+        )
+        with amp_ctx_pl:
+            with torch.no_grad():
+                _, _, p3 = model.backbone(images, return_pyramid=True)
+            bsz_pl = int(images.shape[0])
+            if eff_content_hw_px is None:
+                eff_content_hw_px = torch.tensor(
+                    [[float(images.shape[-2]), float(images.shape[-1])]],
+                    device=dev,
+                    dtype=torch.float32,
+                ).expand(bsz_pl, 2)
+            prose_out = prose_head(p3.detach(), content_hw_px=eff_content_hw_px)
+            eff_gt_boxes = prose_gt_boxes
+            if eff_gt_boxes is None and isinstance(l3_packed, dict):
+                eff_gt_boxes = l3_packed.get("prose_gt_boxes")
+            if eff_gt_boxes is None:
+                eff_gt_boxes = [[] for _ in range(bsz_pl)]
+            pl_targets = build_centernet_targets(
+                eff_gt_boxes,
+                h3=int(p3.shape[2]),
+                w3=int(p3.shape[3]),
+                content_hw_px=eff_content_hw_px,
+            )
+            pl_losses = compute_prose_layout_loss(prose_out, pl_targets)
+        zero_s = pl_losses["total_loss"].new_zeros(())
+        losses_pl: Dict[str, torch.Tensor] = {
+            "loss": pl_losses["total_loss"] * float(prose_layout_loss_weight),
+            "prose_layout_loss": pl_losses["total_loss"],
+            "prose_heatmap_loss": pl_losses["heatmap_loss"],
+            "prose_box_loss": pl_losses["box_loss"],
+            "prose_orient_loss": pl_losses["orient_loss"],
+            "ce_loss": zero_s,
+            "mtp_loss": zero_s,
+            "stroke_hog_loss": zero_s,
+            "kd_loss": zero_s,
+        }
+        out_pl: Dict[str, Any] = {
+            "prose_layout_out": prose_out,
+            "router_info": {"n_in": 0, "n_out": 0},
+        }
+        return losses_pl, out_pl
+
     tgt_in = seq[:, :-1]
     tgt_out_raw = seq[:, 1:]
+
+    # Per-row <prev_state>...</prev_state> prefix index (index of </prev_state> in tgt_out_raw, or -1).
+    eff_close_ps_idx: Optional[torch.Tensor] = close_prev_state_idx
+    post_ps_out: Optional[torch.Tensor] = None
+    if bool(getattr(model.cfg, "bekern_full", False)) and tgt_out_raw.shape[1] > 0:
+        if eff_close_ps_idx is None and isinstance(l3_packed, dict):
+            cps_cand = l3_packed.get("close_prev_state_idx")
+            if isinstance(cps_cand, torch.Tensor):
+                eff_close_ps_idx = cps_cand
+        if eff_close_ps_idx is not None:
+            eff_close_ps_idx = (
+                eff_close_ps_idx.to(device=tgt_out_raw.device, dtype=torch.long)
+                if isinstance(eff_close_ps_idx, torch.Tensor)
+                else torch.as_tensor(eff_close_ps_idx, device=tgt_out_raw.device, dtype=torch.long)
+            ).view(-1)
+        else:
+            is_ps_close = tgt_out_raw == bekern_full.PREV_STATE_CLOSE_ID
+            has_ps_close = is_ps_close.any(dim=1)
+            eff_close_ps_idx = torch.where(
+                has_ps_close,
+                is_ps_close.to(torch.long).argmax(dim=1),
+                torch.full((int(tgt_out_raw.shape[0]),), -1, device=tgt_out_raw.device, dtype=torch.long),
+            )
+        _pos_out = torch.arange(int(tgt_out_raw.shape[1]), device=tgt_out_raw.device, dtype=torch.long).unsqueeze(0)
+        post_ps_out = _pos_out > eff_close_ps_idx.unsqueeze(1)
+
+    # Continuous [0, 1] soft M-PLM per-token weights (Sub-Shift 3C)
+    eff_soft_w: Optional[torch.Tensor] = soft_token_weights
+    if eff_soft_w is None and isinstance(l3_packed, dict):
+        sw_cand = l3_packed.get("soft_token_weights")
+        if isinstance(sw_cand, torch.Tensor):
+            eff_soft_w = sw_cand
+    sw_out: Optional[torch.Tensor] = None
+    page_valid_sw: Optional[torch.Tensor] = None
+    if eff_soft_w is not None:
+        from soft_mplm_weights import page_valid_mask_from_token_weights  # type: ignore
+
+        sw_t = eff_soft_w.to(device=tgt_out_raw.device, dtype=torch.float32)
+        if sw_t.shape[1] == seq.shape[1]:
+            sw_out = sw_t[:, 1:]
+        else:
+            sw_out = sw_t[:, : tgt_out_raw.shape[1]]
+        if post_ps_out is not None:
+            sw_out = sw_out * post_ps_out.to(dtype=torch.float32)
+        page_valid_sw = page_valid_mask_from_token_weights(sw_out)
 
     # EXP-U05 M-PLM: opt-in per-token/measure trust mask. Keeps tgt_in 100% intact for full
     # autoregressive context while masking untrusted tgt_out positions to PAD_ID (0 CE loss).
@@ -3274,18 +3439,40 @@ def forward_and_loss_v2(
         me_cand = l3_packed.get("mask_expressive_ce")
         if isinstance(me_cand, torch.Tensor):
             eff_mask_expr = me_cand
+    pad_tok_eff = bekern_full.PAD_ID if bool(getattr(model.cfg, "bekern_full", False)) else PAD_ID
     tm_out: Optional[torch.Tensor] = None
     if eff_trust_masks is not None:
-        pad_tok = bekern_full.PAD_ID if bool(getattr(model.cfg, "bekern_full", False)) else PAD_ID
         tm_out = eff_trust_masks[:, 1:].to(device=tgt_out_raw.device, dtype=torch.bool)
-        tgt_out = torch.where(tm_out, tgt_out_raw, torch.full_like(tgt_out_raw, pad_tok))
+        tgt_out = torch.where(tm_out, tgt_out_raw, torch.full_like(tgt_out_raw, pad_tok_eff))
     else:
         tgt_out = tgt_out_raw
 
-    # Derive exact system count target from <sys> separator occurrences (0 syncs).
-    # Empty targets (<bos> <eos> only, e.g. neg_control) get sys_count_target = 0.0.
-    has_content = ((tgt_out_raw != PAD_ID) & (tgt_out_raw != EOS_ID)).any(dim=1).to(torch.float32)
-    sys_count_target = has_content * ((seq == SYS_ID).sum(dim=1).to(torch.float32) + 1.0)
+    # Gate BD3 / ModeGate / aux targets on pages rejected by soft M-PLM prefix-integrity gate
+    tgt_out_for_loss = tgt_out
+    if page_valid_sw is not None and not bool(page_valid_sw.all()):
+        tgt_out_for_loss = torch.where(
+            page_valid_sw.unsqueeze(1),
+            tgt_out,
+            torch.full_like(tgt_out, pad_tok_eff),
+        )
+
+    # Derive exact system count target from <sys> separator occurrences after </prev_state> (0 syncs).
+    # Empty targets (<bos> [<schema:*>] <eos> only, e.g. neg_control) get sys_count_target = 0.0.
+    non_content_sc = (tgt_out_raw == PAD_ID) | (tgt_out_raw == EOS_ID)
+    if post_ps_out is not None:
+        non_content_sc = non_content_sc | (~post_ps_out)
+    if bool(getattr(model.cfg, "bekern_full", False)):
+        for _sid in bekern_full.SCHEMA_TOKEN_IDS:
+            non_content_sc = non_content_sc | (tgt_out_raw == int(_sid))
+    has_content = (~non_content_sc).any(dim=1).to(torch.float32)
+    is_sys_post = (tgt_out_raw == SYS_ID) & (post_ps_out if post_ps_out is not None else True)
+    sys_count_target = has_content * (is_sys_post.sum(dim=1).to(torch.float32) + 1.0)
+    if page_valid_sw is not None:
+        sys_count_target = torch.where(
+            page_valid_sw,
+            sys_count_target,
+            torch.full_like(sys_count_target, -1.0),
+        )
 
     # EXP-ARCH-03: opt-in normalized vertical-progress targets for SysYHead on full-page batches.
     if sys_y_target is None and use_sys_y_aux and kind == "fullpage" and sys_y_loss_weight > 0.0:
@@ -3295,9 +3482,17 @@ def forward_and_loss_v2(
             pad_token_id=PAD_ID,
             eos_token_id=EOS_ID,
             images=images,
+            content_hw_px=eff_content_hw_px,
+            close_prev_state_idx=eff_close_ps_idx,
         )
         if tm_out is not None:
             sys_y_target = torch.where(tm_out, sys_y_target, torch.full_like(sys_y_target, -1.0))
+    if sys_y_target is not None and page_valid_sw is not None:
+        sys_y_target = torch.where(
+            page_valid_sw.unsqueeze(1),
+            sys_y_target,
+            torch.full_like(sys_y_target, -1.0),
+        )
 
     # Determine which aux heads actually have active targets & weights so dead heads are skipped.
     need_sys_y = (sys_y_target is not None) and (sys_y_loss_weight > 0.0)
@@ -3337,7 +3532,7 @@ def forward_and_loss_v2(
             )
             if run_cass:
                 mem_levels, aux_enc, router_info = model.encode_image(
-                    images, return_aux=need_any_enc_aux
+                    images, return_aux=need_any_enc_aux, content_hw_px=eff_content_hw_px
                 )
                 mem_det = tuple(m.detach() for m in mem_levels)
                 coord_feat = router_info.get("coord_feat")
@@ -3395,8 +3590,13 @@ def forward_and_loss_v2(
                         _ms_key = (tail_in.device, tail_in.dtype)
                         ms_ids = _CASS_MS_IDS_CACHE.get(_ms_key)
                         if ms_ids is None:
+                            _prot_ids = (
+                                set(bekern_full.MODE_SWITCH_TOKEN_IDS)
+                                | set(bekern_full.SCHEMA_TOKEN_IDS)
+                                | {bekern_full.PREV_STATE_OPEN_ID, bekern_full.PREV_STATE_CLOSE_ID}
+                            )
                             ms_ids = torch.tensor(
-                                sorted(bekern_full.MODE_SWITCH_TOKEN_IDS),
+                                sorted(_prot_ids),
                                 device=tail_in.device,
                                 dtype=tail_in.dtype,
                             )
@@ -3406,6 +3606,11 @@ def forward_and_loss_v2(
                             & (~torch.isin(tail_in, ms_ids))
                             & (~torch.isin(pred_ids[:, :-1], ms_ids))
                         )
+                    if eff_close_ps_idx is not None and tail_in.shape[1] > 0:
+                        _tail_pos = torch.arange(
+                            int(tail_in.shape[1]), device=tail_in.device, dtype=torch.long
+                        ).unsqueeze(0)
+                        cass_mask = cass_mask & (_tail_pos > eff_close_ps_idx.unsqueeze(1))
                     dec_in = torch.cat(
                         [tgt_in[:, :1], torch.where(cass_mask, pred_ids[:, :-1], tail_in)],
                         dim=1,
@@ -3480,7 +3685,8 @@ def forward_and_loss_v2(
                         or (model.sys_staff_bar_head is not None)
                     ),
                     return_mtp=(model.cfg.mtp_k > 1),
-                    targets=tgt_out,
+                    targets=tgt_out_for_loss,
+                    content_hw_px=eff_content_hw_px,
                 )
 
         # Optional per-token CE upweighting on musical state tokens (time-*, key*, clef-*, tuplet-start-*)
@@ -3541,7 +3747,11 @@ def forward_and_loss_v2(
                     eff_layer_masks,
                 )
             if tgt_out_raw.shape[1] > 0:
-                first_toks = tgt_out_raw[:, 0]
+                if eff_close_ps_idx is not None:
+                    schema_pos = (eff_close_ps_idx + 1).clamp(min=0, max=tgt_out_raw.shape[1] - 1)
+                    first_toks = tgt_out_raw.gather(1, schema_pos.unsqueeze(1)).squeeze(1)
+                else:
+                    first_toks = tgt_out_raw[:, 0]
                 for s_tok, s_bits in bekern_full.SCHEMA_TOKEN_TO_BITS.items():
                     s_tid = bekern_full.FULL_TOKEN_TO_ID[s_tok]
                     eff_layer_masks = torch.where(
@@ -3606,18 +3816,46 @@ def forward_and_loss_v2(
 
         if eff_layer_masks is not None:
             extra_loss_kwargs["layer_masks"] = eff_layer_masks
-        if text_byte_targets is not None:
-            extra_loss_kwargs["text_byte_targets"] = text_byte_targets
-        if text_byte_inputs is not None:
-            extra_loss_kwargs["text_byte_inputs"] = text_byte_inputs
-        if l3_packed is not None:
-            extra_loss_kwargs["l3_packed"] = l3_packed
+        if eff_close_ps_idx is not None:
+            extra_loss_kwargs["close_prev_state_idx"] = eff_close_ps_idx
+        eff_l3_packed = l3_packed
+        eff_tbt = text_byte_targets
+        eff_tbi = text_byte_inputs
+        eff_text_aux_w_call = text_aux_loss_weight
+        eff_bd3_w_call = bd3_repair_weight
+        if page_valid_sw is not None and not bool(page_valid_sw.all()):
+            if not bool(page_valid_sw.any()):
+                eff_text_aux_w_call = 0.0
+                eff_bd3_w_call = 0.0
+                eff_l3_packed = None
+            elif isinstance(l3_packed, dict) and l3_packed.get("indices_list"):
+                pv_cpu = page_valid_sw.detach().cpu().tolist()
+                orig_idxs = list(l3_packed["indices_list"])
+                keep_pos = [ii for ii, b_orig in enumerate(orig_idxs) if b_orig < len(pv_cpu) and pv_cpu[b_orig]]
+                if not keep_pos:
+                    eff_l3_packed = {**l3_packed, "indices_list": [], "meta": None, "indices": None}
+                elif len(keep_pos) < len(orig_idxs):
+                    kp_t = torch.tensor(keep_pos, device=dev, dtype=torch.long)
+                    meta_old = l3_packed.get("meta")
+                    idx_old = l3_packed.get("indices")
+                    eff_l3_packed = {
+                        **l3_packed,
+                        "indices_list": [orig_idxs[ii] for ii in keep_pos],
+                        "meta": meta_old.index_select(1, kp_t) if isinstance(meta_old, torch.Tensor) else None,
+                        "indices": idx_old.index_select(0, kp_t) if isinstance(idx_old, torch.Tensor) else None,
+                    }
+        if eff_tbt is not None:
+            extra_loss_kwargs["text_byte_targets"] = eff_tbt
+        if eff_tbi is not None:
+            extra_loss_kwargs["text_byte_inputs"] = eff_tbi
+        if eff_l3_packed is not None:
+            extra_loss_kwargs["l3_packed"] = eff_l3_packed
         if eff_mask_expr is not None:
             extra_loss_kwargs["mask_expressive_ce"] = eff_mask_expr
 
         losses = model.compute_loss(
             out,
-            tgt_out,
+            tgt_out_for_loss,
             sys_y_target=sys_y_target,
             sys_y_mask=sys_y_mask,
             sys_count_target=sys_count_target,
@@ -3631,11 +3869,119 @@ def forward_and_loss_v2(
             stroke_hog_loss_weight=stroke_hog_weight,
             label_smoothing=label_smoothing,
             ce_token_weights=ce_token_weights,
-            text_aux_loss_weight=text_aux_loss_weight,
-            bd3_repair_weight=bd3_repair_weight,
+            text_aux_loss_weight=eff_text_aux_w_call,
+            bd3_repair_weight=eff_bd3_w_call,
             bd3_n_views=bd3_n_views,
             **extra_loss_kwargs,
         )
+        # Sub-Shift 3C: continuous [0, 1] soft M-PLM post-denominator unweighted-N_valid CE & MTP-4.
+        if sw_out is not None and "ce_loss" in losses:
+            from soft_mplm_weights import (  # type: ignore
+                active_class_soft_weighted_ce,
+                mtp_soft_weighted_ce,
+                weighted_ce_unweighted_denom,
+            )
+
+            pad_id_sw = model.cfg.resolved_pad_id()
+            v_sw = int(out["logits"].shape[-1])
+            ls_sw = float(max(0.0, min(0.5, label_smoothing)))
+            sw_tgt = tgt_out_for_loss.to(dtype=torch.long)
+            sw_suppress_btv: Optional[torch.Tensor] = None
+            if eff_layer_masks is not None:
+                sw_valid_bt, sw_l_sup = bekern_full.build_layer_ce_masks(
+                    sw_tgt, eff_layer_masks, vocab_size=v_sw
+                )
+                if post_ps_out is not None:
+                    sw_valid_bt = sw_valid_bt & post_ps_out
+                sw_suppress_btv = sw_l_sup.unsqueeze(1)
+            else:
+                sw_valid_bt = (sw_tgt != pad_id_sw) & (sw_tgt >= 0) & (sw_tgt < v_sw)
+                if post_ps_out is not None:
+                    sw_valid_bt = sw_valid_bt & post_ps_out
+                v1_m_sw = out.get("v1_mask_btv")
+                if v1_m_sw is not None and ls_sw > 0.0:
+                    sw_suppress_btv = v1_m_sw
+            if eff_mask_expr is not None:
+                m_expr_sw = (
+                    eff_mask_expr.to(device=out["logits"].device, dtype=torch.bool)
+                    if isinstance(eff_mask_expr, torch.Tensor)
+                    else torch.as_tensor(eff_mask_expr, device=out["logits"].device, dtype=torch.bool)
+                ).view(-1)
+                expr_col_sw = _get_expr_ce_mask_col(v_sw, out["logits"].device)
+                safe_t_sw = sw_tgt.clamp(min=0, max=max(0, v_sw - 1))
+                sw_valid_bt = sw_valid_bt & ~(m_expr_sw.unsqueeze(1) & expr_col_sw[safe_t_sw])
+                expr_sup_sw = (m_expr_sw.unsqueeze(1) & expr_col_sw.unsqueeze(0)).unsqueeze(1)
+                sw_suppress_btv = (
+                    (sw_suppress_btv | expr_sup_sw) if sw_suppress_btv is not None else expr_sup_sw
+                )
+            sw_masked_tgt = torch.where(
+                sw_valid_bt, sw_tgt, torch.full_like(sw_tgt, pad_id_sw)
+            )
+            if sw_suppress_btv is not None:
+                ce_soft = active_class_soft_weighted_ce(
+                    out["logits"],
+                    sw_masked_tgt,
+                    sw_suppress_btv.expand_as(out["logits"]),
+                    sw_out,
+                    label_smoothing=ls_sw,
+                    pad_id=pad_id_sw,
+                ).to(dtype=losses["ce_loss"].dtype)
+            else:
+                per_tok_ce_sw = F.cross_entropy(
+                    out["logits"].float().reshape(-1, v_sw),
+                    sw_masked_tgt.reshape(-1),
+                    ignore_index=pad_id_sw,
+                    label_smoothing=ls_sw,
+                    reduction="none",
+                ).reshape_as(sw_masked_tgt)
+                ce_soft = weighted_ce_unweighted_denom(
+                    per_tok_ce_sw, sw_out, sw_valid_bt
+                ).to(dtype=losses["ce_loss"].dtype)
+            old_ce_sw = losses["ce_loss"]
+            losses["loss"] = losses["loss"] + (ce_soft - old_ce_sw)
+            losses["ce_loss"] = ce_soft
+
+            mtp_l_sw = out.get("mtp_logits") or []
+            mtp_st_sw = out.get("mtp_logits_stacked")
+            if (mtp_st_sw is not None or mtp_l_sw) and float(mtp_loss_weight) > 0.0 and sw_tgt.shape[1] > 1:
+                mtp_stack = mtp_st_sw if mtp_st_sw is not None else torch.stack(mtp_l_sw, dim=0)
+                n_mtp_sw = int(mtp_stack.shape[0])
+                t_sw = int(sw_tgt.shape[1])
+                mtp_head_losses: List[torch.Tensor] = []
+                for h_idx in range(n_mtp_sw):
+                    sh = h_idx + 1
+                    if t_sw <= sh:
+                        continue
+                    h_logits = mtp_stack[h_idx, :, :-sh, :].float()
+                    h_tgt = sw_masked_tgt[:, sh:]
+                    h_valid = h_tgt != pad_id_sw
+                    h_w = sw_out[:, sh:]
+                    if sw_suppress_btv is not None:
+                        h_sup = sw_suppress_btv.expand(h_logits.shape[0], h_logits.shape[1], v_sw)
+                        h_logits = h_logits.masked_fill(h_sup, -1e30)
+                        h_lp = F.log_softmax(h_logits, dim=-1).masked_fill(h_sup, 0.0)
+                        h_nll = -h_lp.gather(-1, h_tgt.clamp(0, v_sw - 1).unsqueeze(-1)).squeeze(-1)
+                        if ls_sw > 0.0:
+                            h_nact = (~h_sup).sum(dim=-1).clamp(min=1).float()
+                            h_per_tok = (1.0 - ls_sw) * h_nll + ls_sw * (-h_lp.sum(dim=-1) / h_nact)
+                        else:
+                            h_per_tok = h_nll
+                    else:
+                        h_per_tok = F.cross_entropy(
+                            h_logits.reshape(-1, v_sw),
+                            h_tgt.reshape(-1),
+                            ignore_index=pad_id_sw,
+                            label_smoothing=ls_sw,
+                            reduction="none",
+                        ).reshape_as(h_tgt)
+                    mtp_head_losses.append(mtp_soft_weighted_ce(h_per_tok, h_w, h_valid))
+                if mtp_head_losses:
+                    mtp_soft = (sum(mtp_head_losses) / float(len(mtp_head_losses))).to(
+                        dtype=losses["mtp_loss"].dtype
+                    )
+                    old_mtp_sw = losses["mtp_loss"]
+                    losses["loss"] = losses["loss"] + float(mtp_loss_weight) * (mtp_soft - old_mtp_sw)
+                    losses["mtp_loss"] = mtp_soft
         if _damp_pseudo_struct_mixed and ce_token_weights is not None and "ce_loss" in losses:
             pad_id_ce = model.cfg.resolved_pad_id()
             v_ce = int(out["logits"].shape[-1])
@@ -3772,6 +4118,7 @@ def forward_and_loss_v2(
                 bar_token_ids=bar_tids,
                 pad_token_id=model.cfg.resolved_pad_id(),
                 eos_token_id=model.cfg.resolved_eos_id(),
+                close_prev_state_idx=eff_close_ps_idx,
             )
             ssb_per_elem = F.smooth_l1_loss(ssb_pred.float(), ssb_tgt.float(), reduction="none")
             ssb_m_f = ssb_mask.unsqueeze(-1).to(dtype=torch.float32)
@@ -3991,10 +4338,18 @@ def forward_and_loss_v2(
                         s_logits_kd = s_logits_for_kd.index_select(0, active_idx)
                         tgt_out_kd = tgt_out.index_select(0, active_idx)
                         sw_kd = sample_kd_weights.index_select(0, active_idx) if sample_kd_weights is not None else None
+                        post_ps_kd = post_ps_out.index_select(0, active_idx) if post_ps_out is not None else None
                     else:
                         s_logits_kd = s_logits_for_kd
                         tgt_out_kd = tgt_out
                         sw_kd = sample_kd_weights
+                        post_ps_kd = post_ps_out
+                    if post_ps_kd is not None:
+                        tgt_out_kd = torch.where(
+                            post_ps_kd,
+                            tgt_out_kd,
+                            torch.full_like(tgt_out_kd, pad_tok_eff),
+                        )
                     if bf_slice_kd:
                         tgt_out_kd = torch.where(
                             tgt_out_kd >= t_v,
@@ -4049,6 +4404,8 @@ def forward_and_loss_v2(
                 pad_tok_rkl = bekern_full.PAD_ID if bool(getattr(model.cfg, "bekern_full", False)) else PAD_ID
                 struct_v_mask = _get_pseudo_struct_token_mask(s_v_rkl, dev)
                 is_struct_tok = struct_v_mask[tgt_raw_p.clamp(0, s_v_rkl - 1)] & (tgt_raw_p != pad_tok_rkl)
+                if post_ps_out is not None:
+                    is_struct_tok = is_struct_tok & post_ps_out.index_select(0, p_idx)
                 rkl_targets = torch.where(
                     is_struct_tok,
                     tgt_raw_p,
@@ -6670,6 +7027,24 @@ def run_train_v2(args: argparse.Namespace) -> Dict[str, Any]:
             f"grad_hooks={stage_info['n_hooks']}",
             flush=True,
         )
+    train_prose_head_only = bool(getattr(args, "train_prose_head_only", False))
+    if train_prose_head_only:
+        prose_head = getattr(getattr(model, "encoder", None), "prose_layout_head", None)
+        if prose_head is None:
+            from prose_layout_head import ProseLayoutHead  # type: ignore
+            prose_head = ProseLayoutHead(int(cfg.backbone_channels[2])).to(device)
+            model.encoder.prose_layout_head = prose_head
+        for p in model.parameters():
+            p.requires_grad_(False)
+        for p in prose_head.parameters():
+            p.requires_grad_(True)
+        n_pl_train = sum(p.numel() for p in prose_head.parameters() if p.requires_grad)
+        n_pl_frozen = sum(p.numel() for p in model.parameters() if not p.requires_grad)
+        print(
+            f"[UniOMRv2 prose-head-only] frozen backbone/encoder/decoder ({n_pl_frozen:,} params); "
+            f"optimizing ONLY prose_layout_head ({n_pl_train:,} params)",
+            flush=True,
+        )
     if args.channels_last:
         if model.backbone is not None:
             model.backbone.to(memory_format=torch.channels_last)
@@ -7071,6 +7446,28 @@ def run_train_v2(args: argparse.Namespace) -> Dict[str, Any]:
                 if l3_packed is None:
                     l3_packed = {}
                 l3_packed["mask_expressive_ce"] = me.to(device, non_blocking=nb)
+            chw = batch_dict.get("content_hw_px")
+            if isinstance(chw, torch.Tensor):
+                if l3_packed is None:
+                    l3_packed = {}
+                l3_packed["content_hw_px"] = chw.to(device, non_blocking=nb)
+            stw = batch_dict.get("soft_token_weights")
+            if stw is None:
+                stw = batch_dict.get("token_weights")
+            if isinstance(stw, torch.Tensor):
+                if l3_packed is None:
+                    l3_packed = {}
+                l3_packed["soft_token_weights"] = stw.to(device, non_blocking=nb)
+            cps = batch_dict.get("close_prev_state_idx")
+            if isinstance(cps, torch.Tensor):
+                if l3_packed is None:
+                    l3_packed = {}
+                l3_packed["close_prev_state_idx"] = cps.to(device, non_blocking=nb)
+            pgb = batch_dict.get("prose_gt_boxes")
+            if pgb is not None:
+                if l3_packed is None:
+                    l3_packed = {}
+                l3_packed["prose_gt_boxes"] = pgb
             return (
                 lm.to(device, non_blocking=nb) if isinstance(lm, torch.Tensor) else None,
                 tbi.to(device, non_blocking=nb) if isinstance(tbi, torch.Tensor) else None,
@@ -7370,8 +7767,23 @@ def run_train_v2(args: argparse.Namespace) -> Dict[str, Any]:
             fut.result()
 
     nonfinite_grad_skips = 0
+    perf_gate_enabled = bool(getattr(args, "perf_gate", False))
+    perf_step_times: List[float] = []
+    perf_data_times: List[float] = []
+    perf_grad_norms: List[float] = []
+    perf_peak_vram_mib: float = 0.0
+    if perf_gate_enabled and device.type == "cuda":
+        torch.cuda.reset_peak_memory_stats(device)
+    _req_drop_step = getattr(args, "teacher_drop_step", None)
+    eff_teacher_drop_step = (
+        int(_req_drop_step)
+        if _req_drop_step is not None
+        else (6000 if str(getattr(args, "preset", "") or "").strip().lower() == "v3_rebalanced_140m" else 0)
+    )
     try:
         for step in range(start_step + 1, steps + 1):
+            t_step_start = time.perf_counter()
+            step_data_wait_s = 0.0
             step_frac = float(step) / float(max(1, steps))
             if aug_curriculum_ramp:
                 aug_st: Optional[Dict[str, float]] = None
@@ -7434,7 +7846,9 @@ def run_train_v2(args: argparse.Namespace) -> Dict[str, Any]:
             opt.set_lr(lr_scale)
 
             kd_stop_frac = float(getattr(args, "kd_stop_frac", 1.0))
-            if kd_stop_frac < 1.0 and (float(step) / float(max(1, steps))) >= kd_stop_frac:
+            hit_drop_step = eff_teacher_drop_step > 0 and step >= eff_teacher_drop_step
+            hit_stop_frac = kd_stop_frac < 1.0 and (float(step) / float(max(1, steps))) >= kd_stop_frac
+            if hit_drop_step or hit_stop_frac:
                 if teacher_v1 is not None:
                     del teacher_v1
                     teacher_v1 = None
@@ -7442,7 +7856,7 @@ def run_train_v2(args: argparse.Namespace) -> Dict[str, Any]:
                         torch.cuda.empty_cache()
                     print(
                         f"[UniOMRv2 KD] stopped and freed frozen v1 teacher at step {step}/{steps} "
-                        f"(kd_stop_frac={kd_stop_frac:.2f})",
+                        f"(teacher_drop_step={eff_teacher_drop_step}, kd_stop_frac={kd_stop_frac:.2f})",
                         flush=True,
                     )
                 cur_kd_alpha = 0.0
@@ -7464,6 +7878,7 @@ def run_train_v2(args: argparse.Namespace) -> Dict[str, Any]:
             oom_hit = False
 
             for micro in range(step_ga):
+                _t_d0 = time.perf_counter()
                 (
                     images,
                     seq,
@@ -7480,6 +7895,7 @@ def run_train_v2(args: argparse.Namespace) -> Dict[str, Any]:
                 ) = _next_batch(
                     step, micro, want_fp=step_is_fp
                 )
+                step_data_wait_s += time.perf_counter() - _t_d0
                 cs_kl_w = float(getattr(args, "cross_style_kl_weight", 0.0) or 0.0)
                 if cs_kl_w > 0.0 and batch_paired_images is None:
                     raise ValueError(
@@ -7581,6 +7997,8 @@ def run_train_v2(args: argparse.Namespace) -> Dict[str, Any]:
                         pseudo_ref_model=pseudo_ref_model,
                         pseudo_ref_ema=pseudo_ref_ema,
                         pseudo_rkl_damp_struct_ce=pseudo_rkl_damp_struct_ce,
+                        prose_layout_loss_weight=float(getattr(args, "prose_layout_loss_weight", 1.0)),
+                        train_prose_head_only=train_prose_head_only,
                         use_bf16=use_bf16,
                         device=device,
                     )
@@ -7660,6 +8078,26 @@ def run_train_v2(args: argparse.Namespace) -> Dict[str, Any]:
 
                 if gpu_ema is not None:
                     gpu_ema.update(model, step)
+
+                if perf_gate_enabled:
+                    if device.type == "cuda":
+                        torch.cuda.synchronize(device)
+                        cur_peak_mib = float(torch.cuda.max_memory_allocated(device)) / float(1024 ** 2)
+                    else:
+                        cur_peak_mib = 0.0
+                    perf_peak_vram_mib = max(perf_peak_vram_mib, cur_peak_mib)
+                    step_s = max(1e-9, time.perf_counter() - t_step_start)
+                    dw_pct = 100.0 * step_data_wait_s / step_s
+                    gn_val = float(gn_step_t.sum().item())
+                    perf_step_times.append(step_s)
+                    perf_data_times.append(step_data_wait_s)
+                    perf_grad_norms.append(gn_val)
+                    print(
+                        f"[UniOMRv2 perf-gate] step {step}/{steps} | step_s={step_s:.3f}s | "
+                        f"data_wait={dw_pct:.1f}% | peak_vram={cur_peak_mib:.1f} MiB ({cur_peak_mib / 1024.0:.2f} GiB) | "
+                        f"grad_norm={gn_val:.3f} | nonfinite_skips={nonfinite_grad_skips}",
+                        flush=True,
+                    )
 
                 pending_history_meta.append((step, last_kind, cur_lr, cur_kd_alpha, last_n_in, last_n_out))
                 pending_history_vals.append(acc_t)
@@ -8025,6 +8463,33 @@ def run_train_v2(args: argparse.Namespace) -> Dict[str, Any]:
     if qat_ctrl is not None:
         qat_ctrl.detach()
 
+    perf_gate_summary: Optional[Dict[str, Any]] = None
+    if perf_gate_enabled:
+        measured_steps = perf_step_times[1:] if len(perf_step_times) >= 2 else perf_step_times
+        measured_data = perf_data_times[1:] if len(perf_data_times) >= 2 else perf_data_times
+        mean_step_s = sum(measured_steps) / max(1, len(measured_steps))
+        mean_dw_pct = 100.0 * sum(measured_data) / max(1e-9, sum(measured_steps)) if measured_steps else 0.0
+        peak_gib = perf_peak_vram_mib / 1024.0
+        max_gn = max(perf_grad_norms) if perf_grad_norms else 0.0
+        gate_ok = (nonfinite_grad_skips == 0) and (peak_gib <= 13.8)
+        perf_gate_summary = {
+            "steps_measured": len(perf_step_times),
+            "mean_step_s": mean_step_s,
+            "data_wait_pct": mean_dw_pct,
+            "peak_vram_mib": perf_peak_vram_mib,
+            "peak_vram_gib": peak_gib,
+            "max_grad_norm": max_gn,
+            "nonfinite_grad_skips": nonfinite_grad_skips,
+            "passed": gate_ok,
+        }
+        print(
+            f"[UniOMRv2 perf-gate SUMMARY] status={'PASS' if gate_ok else 'FAIL'} | "
+            f"mean_step_s={mean_step_s:.3f}s | data_wait={mean_dw_pct:.1f}% | "
+            f"peak_vram={perf_peak_vram_mib:.1f} MiB ({peak_gib:.2f} GiB) | "
+            f"max_grad_norm={max_gn:.3f} | nonfinite_skips={nonfinite_grad_skips}",
+            flush=True,
+        )
+
     return {
         "steps": steps,
         "history": history,
@@ -8034,6 +8499,7 @@ def run_train_v2(args: argparse.Namespace) -> Dict[str, Any]:
         "optimizer_mode": opt.mode,
         "strip_grad_accum": strip_grad_accum,
         "params": model.param_summary(),
+        "perf_gate": perf_gate_summary,
     }
 
 
@@ -8656,6 +9122,30 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--out-dir", type=str, default=None)
     p.add_argument("--seed", type=int, default=42)
     p.add_argument("--dry-run", action="store_true")
+    p.add_argument(
+        "--train-prose-head-only",
+        action="store_true",
+        default=False,
+        help="Freeze backbone/encoder/decoder and optimize ONLY model.encoder.prose_layout_head",
+    )
+    p.add_argument(
+        "--prose-layout-loss-weight",
+        type=float,
+        default=1.0,
+        help="Loss weight for 11-class ProseLayoutHead (default: 1.0)",
+    )
+    p.add_argument(
+        "--teacher-drop-step",
+        type=int,
+        default=None,
+        help="Exact global step to free frozen teacher_v1 and stop KD (default: 6000 for v3_rebalanced_140m, else 0=disabled)",
+    )
+    p.add_argument(
+        "--perf-gate",
+        action="store_true",
+        default=False,
+        help="Log per-step timing, data-wait %, peak CUDA VRAM (MiB/GiB), and NaN/grad-norm checks",
+    )
     # EXP-L1: Verifiable-Reward GRPO (100% opt-in, default False)
     p.add_argument(
         "--rlvr-grpo",

@@ -178,6 +178,11 @@ class DecodeGuardState:
         self.in_sys_measure_loop_breaks: int = 0
         self.sys_measures: List[Tuple[str, ...]] = []
         self.cur_measure_toks: List[str] = []
+        self.cur_measure_is_multirest: bool = False
+        self.cur_measure_multirest_count: int = 1
+        self.cur_measure_is_pickup: bool = False
+        self.cur_measure_is_partial: bool = False
+        self.doc_measure: int = 0
 
     def copy(self) -> "DecodeGuardState":
         clone = DecodeGuardState(
@@ -211,6 +216,11 @@ class DecodeGuardState:
         clone.in_sys_measure_loop_breaks = self.in_sys_measure_loop_breaks
         clone.sys_measures = list(self.sys_measures)
         clone.cur_measure_toks = list(self.cur_measure_toks)
+        clone.cur_measure_is_multirest = self.cur_measure_is_multirest
+        clone.cur_measure_multirest_count = self.cur_measure_multirest_count
+        clone.cur_measure_is_pickup = self.cur_measure_is_pickup
+        clone.cur_measure_is_partial = self.cur_measure_is_partial
+        clone.doc_measure = self.doc_measure
         return clone
 
     @property
@@ -531,22 +541,36 @@ class DecodeGuardState:
             self.last_tok_is_barline = False
         elif is_barline_token(tok_str):
             self.in_header = False
-            if self.n_sys_sep == 0 and self.cur_measure_staves > 0:
-                if self.declared_header_staves == 0 or self.staff_overrun_suppressions == 0:
-                    self.sys1_staves = max(self.sys1_staves, self.cur_measure_staves)
-            if not self.header_staves_locked and self.cur_measure_staves > 0:
-                self.header_staves = self.cur_measure_staves
-                self.header_staves_locked = True
+            if not self.cur_measure_is_multirest:
+                if self.n_sys_sep == 0 and self.cur_measure_staves > 0:
+                    if self.declared_header_staves == 0 or self.staff_overrun_suppressions == 0:
+                        self.sys1_staves = max(self.sys1_staves, self.cur_measure_staves)
+                if not self.header_staves_locked and self.cur_measure_staves > 0:
+                    self.header_staves = self.cur_measure_staves
+                    self.header_staves_locked = True
             self.cur_measure_staves = 1
             if self.cur_measure_toks:
-                has_pitch = any(t in PITCH_STEPS for t in self.cur_measure_toks)
-                has_rest = any(t in REST_TOKENS for t in self.cur_measure_toks)
-                if has_rest and not has_pitch:
-                    self.consecutive_pure_rest_bars += 1
-                else:
+                if self.cur_measure_is_multirest:
                     self.consecutive_pure_rest_bars = 0
+                else:
+                    has_pitch = any(t in PITCH_STEPS for t in self.cur_measure_toks)
+                    has_rest = any(t in REST_TOKENS for t in self.cur_measure_toks)
+                    if has_rest and not has_pitch:
+                        self.consecutive_pure_rest_bars += 1
+                    else:
+                        self.consecutive_pure_rest_bars = 0
                 self.sys_measures.append(tuple(self.cur_measure_toks))
                 self.cur_measure_toks.clear()
+                if self.cur_measure_is_pickup or self.cur_measure_is_partial:
+                    pass  # 0 for <pickup>, +0 for <partial_bar>
+                elif self.cur_measure_is_multirest:
+                    self.doc_measure += max(1, int(self.cur_measure_multirest_count))
+                else:
+                    self.doc_measure += 1
+            self.cur_measure_is_multirest = False
+            self.cur_measure_multirest_count = 1
+            self.cur_measure_is_pickup = False
+            self.cur_measure_is_partial = False
             self.last_tok_is_barline = True
         elif tok_str in PITCH_STEPS:
             self.in_header = False
@@ -568,11 +592,44 @@ class DecodeGuardState:
                 self.sys_rest_bars += 1
             self.cur_measure_toks.append(tok_str)
             self.last_tok_is_barline = False
+        elif tok_str == "<multirest>" or tok_str.startswith("multirest-") or tok_str.startswith("mrep-"):
+            self.in_header = False
+            self.consecutive_rest_bars = 0
+            self.consecutive_pure_rest_bars = 0
+            self.sys_rest_bars = 0
+            if tok_str == "<multirest>" or tok_str.startswith("multirest-"):
+                self.cur_measure_is_multirest = True
+                if tok_str.startswith("multirest-"):
+                    try:
+                        n_mr = int(tok_str.split("-", 1)[1])
+                        if n_mr > 0:
+                            self.cur_measure_multirest_count = n_mr
+                    except ValueError:
+                        pass
+            self.cur_measure_toks.append(tok_str)
+            self.last_tok_is_barline = False
         else:
-            if tok_str.startswith("voice-") or tok_str == "<multirest>":
+            if tok_str == "<pickup>":
+                self.cur_measure_is_pickup = True
+            elif tok_str == "<partial_bar>":
+                self.cur_measure_is_partial = True
+            if tok_str.startswith("voice-"):
                 self.in_header = False
             self.cur_measure_toks.append(tok_str)
             self.last_tok_is_barline = False
+
+
+def _is_all_rest_exempt_token(tok: str) -> bool:
+    if not tok:
+        return False
+    if tok in ("<multirest>", "nh-slash", "unpitched", "<reh>", "<tempo>"):
+        return True
+    return (
+        tok.startswith("multirest-")
+        or tok.startswith("mrep-")
+        or tok.startswith("volta-")
+        or tok.startswith("bar-repeat-")
+    )
 
 
 def is_pure_all_rest_system(
@@ -580,13 +637,14 @@ def is_pure_all_rest_system(
     *,
     min_rest_bars: int = 2,
 ) -> bool:
-    """Return True iff a system has zero pitched notes and >= ``min_rest_bars`` rest events."""
+    """Return True iff a system has zero pitched notes, zero exempt structural/percussion/repeat tokens,
+    and >= ``min_rest_bars`` rest events."""
     if not sys_tokens:
         return False
     has_note = False
     n_rests = 0
     for tok in sys_tokens:
-        if tok in PITCH_STEPS:
+        if tok in PITCH_STEPS or _is_all_rest_exempt_token(tok):
             has_note = True
             break
         if tok in REST_TOKENS:

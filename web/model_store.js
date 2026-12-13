@@ -16,7 +16,7 @@ export const OPFS_ROOT_DIR = 'uniomr-cache';
 export const CACHE_API_NAME = 'uniomr-model-store-v1';
 export const INDEX_FILENAME = '_index.json';
 export const DEFAULT_MAX_STORE_BYTES = Math.floor(1.5 * 1024 * 1024 * 1024); // 1.5 GiB
-const DEFAULT_MAX_CACHE_API_ENTRIES = 16;
+export const DEFAULT_MAX_CACHE_API_ENTRIES = 64;
 
 let _inProcessLockTail = Promise.resolve();
 
@@ -516,45 +516,279 @@ export async function deleteModelArtifact(
     modelKey = 'default',
     versionTag = 'v1',
     fileName = null,
+    pairedExternalData = [],
+    storageImpl,
+    cachesImpl,
+  } = {},
+) {
+  const urlsToDelete = [url];
+  if (Array.isArray(pairedExternalData) && pairedExternalData.length > 0) {
+    const baseDir = String(url || '').replace(/[^/]+$/, '');
+    for (const ext of pairedExternalData) {
+      if (ext) urlsToDelete.push(String(ext).includes('/') ? String(ext) : `${baseDir}${ext}`);
+    }
+  }
+  for (let idx = 0; idx < urlsToDelete.length; idx++) {
+    const targetUrl = urlsToDelete[idx];
+    const safeModelKey = sanitizeSegment(modelKey, 'default');
+    const safeVersionTag = sanitizeSegment(versionTag, 'v1');
+    const safeFileName = sanitizeSegment(
+      (idx === 0 && fileName) ? fileName : deriveFileNameFromUrl(targetUrl),
+      'artifact.bin',
+    );
+    const cacheApiKey = makeCacheApiKey(safeModelKey, safeVersionTag, safeFileName);
+    const cacheStorage = cachesImpl !== undefined
+      ? cachesImpl
+      : (typeof caches !== 'undefined' ? caches : null);
+
+    await withModelStoreLock(async () => {
+      try {
+        const cacheRoot = await getOpfsCacheRoot(storageImpl);
+        if (cacheRoot) {
+          try {
+            const modelDir = await cacheRoot.getDirectoryHandle(safeModelKey, { create: false });
+            const verDir = await modelDir.getDirectoryHandle(safeVersionTag, { create: false });
+            await verDir.removeEntry(safeFileName);
+          } catch (_) {}
+          const index = await readOpfsIndex(cacheRoot);
+          const entryKey = `${safeModelKey}/${safeVersionTag}/${safeFileName}`;
+          if (index.entries[entryKey]) {
+            delete index.entries[entryKey];
+            await writeOpfsIndex(cacheRoot, index);
+          }
+        }
+      } catch (_) {}
+
+      if (cacheStorage && typeof cacheStorage.open === 'function') {
+        try {
+          const cache = await cacheStorage.open(CACHE_API_NAME);
+          if (typeof cache.delete === 'function') {
+            await cache.delete(cacheApiKey);
+          }
+        } catch (_) {}
+      }
+    });
+  }
+}
+
+async function streamResponseToFileHandle(fh, resp) {
+  let totalBytes = 0;
+  if (resp.body && typeof resp.body.getReader === 'function') {
+    const reader = resp.body.getReader();
+    if (typeof fh.createWritable === 'function') {
+      const writable = await fh.createWritable();
+      try {
+        while (true) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          if (value && value.byteLength > 0) {
+            await writable.write(value);
+            totalBytes += value.byteLength;
+          }
+        }
+        await writable.close();
+      } catch (err) {
+        try {
+          if (typeof writable.abort === 'function') await writable.abort();
+        } catch (_) {}
+        throw err;
+      } finally {
+        try { reader.releaseLock(); } catch (_) {}
+      }
+      return totalBytes;
+    }
+    if (typeof fh.createSyncAccessHandle === 'function') {
+      const handle = await fh.createSyncAccessHandle();
+      try {
+        handle.truncate(0);
+        while (true) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          if (value && value.byteLength > 0) {
+            const bytes = value instanceof Uint8Array ? value : new Uint8Array(value);
+            let off = 0;
+            while (off < bytes.byteLength) {
+              const n = handle.write(bytes.subarray(off), { at: totalBytes });
+              if (!Number.isFinite(n) || n <= 0) {
+                throw new Error(`OPFS sync stream stalled at ${totalBytes} bytes`);
+              }
+              off += n;
+              totalBytes += n;
+            }
+          }
+        }
+        if (typeof handle.flush === 'function') handle.flush();
+      } finally {
+        handle.close();
+        try { reader.releaseLock(); } catch (_) {}
+      }
+      return totalBytes;
+    }
+    throw new Error('OPFS FileSystemFileHandle supports neither createWritable nor createSyncAccessHandle');
+  }
+  const buf = await resp.arrayBuffer();
+  const bytes = new Uint8Array(buf);
+  await writeFileHandle(fh, bytes);
+  return bytes.byteLength;
+}
+
+/**
+ * Fetch an external weight shard (`.bin` / `.onnx.data`) as a zero-copy OPFS
+ * `File` (or Cache-API `Blob`) handle, streaming `resp.body.getReader()`
+ * chunk-by-chunk directly to OPFS on cold miss (`0 MB` ArrayBuffer spike).
+ */
+export async function fetchModelExternalDataHandle(
+  url,
+  {
+    modelKey = 'default',
+    versionTag = 'v1',
+    fileName = null,
+    maxBytes = DEFAULT_MAX_STORE_BYTES,
+    fetchImpl,
     storageImpl,
     cachesImpl,
   } = {},
 ) {
   const safeModelKey = sanitizeSegment(modelKey, 'default');
   const safeVersionTag = sanitizeSegment(versionTag, 'v1');
-  const safeFileName = sanitizeSegment(fileName || deriveFileNameFromUrl(url), 'artifact.bin');
-  const cacheApiKey = makeCacheApiKey(safeModelKey, safeVersionTag, safeFileName);
-  const cacheStorage = cachesImpl !== undefined
-    ? cachesImpl
-    : (typeof caches !== 'undefined' ? caches : null);
+  const safeFileName = sanitizeSegment(fileName || deriveFileNameFromUrl(url), 'weights.bin');
 
-  await withModelStoreLock(async () => {
+  // 1. Try OPFS zero-copy File handle hit
+  let cacheRoot = null;
+  const opfsFile = await withModelStoreLock(async () => {
     try {
-      const cacheRoot = await getOpfsCacheRoot(storageImpl);
+      cacheRoot = await getOpfsCacheRoot(storageImpl);
       if (cacheRoot) {
-        try {
-          const modelDir = await cacheRoot.getDirectoryHandle(safeModelKey, { create: false });
-          const verDir = await modelDir.getDirectoryHandle(safeVersionTag, { create: false });
-          await verDir.removeEntry(safeFileName);
-        } catch (_) {}
-        const index = await readOpfsIndex(cacheRoot);
-        const entryKey = `${safeModelKey}/${safeVersionTag}/${safeFileName}`;
-        if (index.entries[entryKey]) {
-          delete index.entries[entryKey];
-          await writeOpfsIndex(cacheRoot, index);
+        const modelDir = await cacheRoot.getDirectoryHandle(safeModelKey, { create: false });
+        const verDir = await modelDir.getDirectoryHandle(safeVersionTag, { create: false });
+        const fh = await verDir.getFileHandle(safeFileName, { create: false });
+        const file = await fh.getFile();
+        if (file && file.size > 0) {
+          const index = await readOpfsIndex(cacheRoot);
+          const entryKey = `${safeModelKey}/${safeVersionTag}/${safeFileName}`;
+          const expectedBytes = index.entries[entryKey]?.bytes;
+          if (expectedBytes === file.size) {
+            index.entries[entryKey].lastAccessMs = Date.now();
+            await writeOpfsIndex(cacheRoot, index);
+            return file;
+          }
+          try { await verDir.removeEntry(safeFileName); } catch (_) {}
+          if (index.entries[entryKey]) {
+            delete index.entries[entryKey];
+            await writeOpfsIndex(cacheRoot, index);
+          }
         }
       }
     } catch (_) {}
+    return null;
+  });
+  if (opfsFile) {
+    return { handle: opfsFile, source: 'opfs', cachedIn: 'opfs' };
+  }
 
-    if (cacheStorage && typeof cacheStorage.open === 'function') {
+  // 2. Try Cache API Blob hit
+  const cacheStorage = cachesImpl !== undefined
+    ? cachesImpl
+    : (typeof caches !== 'undefined' ? caches : null);
+  const cacheApiKey = makeCacheApiKey(safeModelKey, safeVersionTag, safeFileName);
+  let openedCache = null;
+  if (cacheStorage && typeof cacheStorage.open === 'function') {
+    const cacheBlob = await withModelStoreLock(async () => {
       try {
-        const cache = await cacheStorage.open(CACHE_API_NAME);
-        if (typeof cache.delete === 'function') {
-          await cache.delete(cacheApiKey);
+        openedCache = await cacheStorage.open(CACHE_API_NAME);
+        const cachedResp = await openedCache.match(cacheApiKey);
+        if (cachedResp) {
+          if (typeof cachedResp.blob === 'function') {
+            const b = await cachedResp.blob();
+            if (b && b.size > 0) return b;
+          }
+          const buf = await cachedResp.arrayBuffer();
+          if (buf && buf.byteLength > 0) return new Uint8Array(buf);
         }
+      } catch (_) {
+        openedCache = null;
+      }
+      return null;
+    });
+    if (cacheBlob) {
+      return { handle: cacheBlob, source: 'cache', cachedIn: 'cache' };
+    }
+  }
+
+  // 3. Cold network fetch: stream chunk-by-chunk directly into OPFS (0 MB ArrayBuffer spike)
+  const doFetch = fetchImpl || (typeof fetch === 'function' ? fetch : null);
+  if (!doFetch) {
+    throw new Error('fetch is unavailable in this environment');
+  }
+  const resp = await doFetch(url);
+  if (!resp || !resp.ok) {
+    throw new Error(`Failed to fetch external data ${url}: HTTP ${resp?.status ?? 'ERR'}`);
+  }
+
+  if (cacheRoot) {
+    try {
+      const streamedFile = await withModelStoreLock(async () => {
+        const clHeader = resp.headers?.get?.('content-length') || resp.headers?.get?.('Content-Length');
+        const estBytes = Math.max(0, Number(clHeader) || 0);
+        if (estBytes > 0) {
+          await _pruneOpfsUnlocked(cacheRoot, {
+            maxBytes: Math.max(0, maxBytes - estBytes),
+            keepModelKey: safeModelKey,
+            keepVersionTag: safeVersionTag,
+          });
+        }
+        const modelDir = await cacheRoot.getDirectoryHandle(safeModelKey, { create: true });
+        const verDir = await modelDir.getDirectoryHandle(safeVersionTag, { create: true });
+        const fh = await verDir.getFileHandle(safeFileName, { create: true });
+        let writtenBytes = 0;
+        try {
+          writtenBytes = await streamResponseToFileHandle(fh, resp);
+        } catch (err) {
+          try { await verDir.removeEntry(safeFileName); } catch (_) {}
+          throw err;
+        }
+        const index = await readOpfsIndex(cacheRoot);
+        const entryKey = `${safeModelKey}/${safeVersionTag}/${safeFileName}`;
+        index.entries[entryKey] = {
+          modelKey: safeModelKey,
+          versionTag: safeVersionTag,
+          fileName: safeFileName,
+          bytes: writtenBytes,
+          lastAccessMs: Date.now(),
+        };
+        await writeOpfsIndex(cacheRoot, index);
+        return await fh.getFile();
+      });
+      return { handle: streamedFile, source: 'network', cachedIn: 'opfs' };
+    } catch (err) {
+      console.warn('[model_store] OPFS stream failed:', err?.message || err);
+    }
+  }
+
+  // Fallback: Cache API Blob or direct Blob/Uint8Array
+  if (typeof resp.blob === 'function') {
+    const blob = await resp.blob();
+    let cachedIn = null;
+    if (openedCache && typeof Response === 'function') {
+      try {
+        await withModelStoreLock(async () => {
+          await openedCache.put(
+            cacheApiKey,
+            new Response(blob, {
+              headers: {
+                'Content-Type': 'application/octet-stream',
+                'X-UniOMR-Bytes': String(blob.size),
+              },
+            }),
+          );
+        });
+        cachedIn = 'cache';
       } catch (_) {}
     }
-  });
+    return { handle: blob, source: 'network', cachedIn };
+  }
+  const bytes = new Uint8Array(await resp.arrayBuffer());
+  return { handle: bytes, source: 'network', cachedIn: null };
 }
 
 /**

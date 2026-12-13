@@ -5,6 +5,9 @@ import {
   runV2NpuStaticDecodeLoop,
   computeAreaBudgetDims,
   computeSafeWebGpuMaxDim,
+  assertQuantSupported,
+  npuHostRouteAndPool,
+  copyFp16RawBits,
   detectRepetitionLoop,
 } from './v2_runtime.js';
 import {
@@ -1457,6 +1460,125 @@ async function testRound1V2RuntimeFixes() {
   console.log('[PASS] Test 15: Round-1 v2_runtime fixes (cap-gated fallback, strict FP16 errors, mid-batch MTP-4 measure loop, O(1) staffDefCount)');
 }
 
+async function testTask3SafariNpuRingTailAndRouting() {
+  const v3Manifest = {
+    schema_version: 3,
+    arch: 'uni_omr_v2',
+    model: {
+      backbone_channels: [64, 192, 320, 512],
+      stage_expand: [1.0, 1.25, 2.0, 2.0],
+      c1: 64,
+      n_heads: 12,
+      max_mem_tokens: 4096,
+      aniso_patch_merger: true,
+      yoco_cross_banks: [0, 1, 3, 4, 6, 7],
+      n_self_banks: 4,
+      n_cross_banks: 6,
+    },
+    targets: {
+      webgpu: {
+        target: 'webgpu',
+        encoder_file: 'webgpu/uni_omr_v2_encoder.onnx',
+        decoder_file: 'webgpu/uni_omr_v2_decoder.onnx',
+        quant_format: 'fp16_int4',
+        is_symmetric: true,
+        int_dtype: 'int64',
+        kv_dtype: 'float16',
+        chunked_sdpa_q: 256,
+        mtp_k: 4,
+      },
+      npu: {
+        target: 'npu',
+        stem_routers: { B1: 'npu/npu_stem_router_B1.onnx' },
+        global_encoders: { K3072: 'npu/npu_global_enc_K3072.onnx' },
+        decoder_file: 'npu/npu_decoder_K4096_T4.onnx',
+        external_data: ['stem_weights.bin', 'enc_weights.bin'],
+        quant_format: 'int8_dequantize_linear',
+        kv_mode: 'static_ring_buffer',
+        int_dtype: 'int32',
+        kv_dtype: 'float16',
+        static_dec_t: 4,
+        kv_max_len: 4224,
+        mtp_k: 4,
+      },
+    },
+  };
+
+  // 1. Safari 128 MiB buffer check + B4p peakConvBytes <= 72 MiB
+  const safe = computeSafeWebGpuMaxDim({
+    maxBufferSize: 128 * 1024 * 1024,
+    maxStorageBufferBindingSize: 128 * 1024 * 1024,
+    manifest: v3Manifest,
+  });
+  assert.ok(safe.allowsB4p, `Expected allowsB4p=true on 128 MiB Safari, got ${JSON.stringify(safe)}`);
+  assert.ok(safe.peakConvBytes <= 72 * 1024 * 1024, `Expected peakConvBytes <= 72 MiB, got ${safe.peakConvBytes}`);
+
+  // 2. shader-f16 + symmetric INT4 enforcement
+  assert.throws(
+    () => assertQuantSupported({ quant_format: 'fp16_int4', is_symmetric: true, hasShaderF16: false }),
+    /shader-f16/,
+  );
+  assert.doesNotThrow(() =>
+    assertQuantSupported({ quant_format: 'fp16_int4', is_symmetric: true, hasShaderF16: true }),
+  );
+  assert.throws(
+    () => assertQuantSupported({ quant_format: 'fp16_int4', is_symmetric: false, hasShaderF16: true }),
+    /symmetric/i,
+  );
+
+  // 3. selectV2Target wasm fallback onto targets.npu when no targets.cpu exists
+  const cpuFallback = selectV2Target(v3Manifest, { webgpu: false, webnn: false, wasm: true }, 'cpu');
+  assert.equal(cpuFallback.target, 'npu');
+  assert.equal(cpuFallback.executionProvider, 'wasm');
+  assert.equal(cpuFallback.intDtype, 'int32');
+  assert.equal(cpuFallback.kvDtype, 'float16');
+  assert.deepEqual(cpuFallback.externalData, ['stem_weights.bin', 'enc_weights.bin']);
+
+  const autoFallback = selectV2Target(v3Manifest, { webgpu: false, webnn: false, wasm: true }, 'auto');
+  assert.equal(autoFallback.target, 'npu');
+  assert.equal(autoFallback.executionProvider, 'wasm');
+
+  // 4. NPU static decode loop ring-tail guard + UTF-8 boundary cap + rewind
+  const npuTrace = await runV2NpuStaticDecodeLoop({
+    kvMaxLen: 4224,
+    staticDecT: 4,
+    startPos: 4214,
+    utf8SpanBytes: [0xC3, 0xA9, 0xC3, 0xA9, 0xC3, 0xA9],
+    ort: mockOrt,
+  });
+  assert.ok(npuTrace.maxScatterIdx < 4224, `maxScatterIdx=${npuTrace.maxScatterIdx} must be < 4224`);
+  assert.equal(npuTrace.rewoundTo, 4215, `expected rewoundTo=4215, got ${npuTrace.rewoundTo}`);
+  assert.equal(npuTrace.pendingDraftsAfterRewind, 0);
+  assert.strictEqual(npuTrace.rejectedAtTail4219, true);
+
+  // 5. NPU host routing & 4-row softmax pooling (including N_content == 1 fallback)
+  const routed1 = npuHostRouteAndPool({
+    tokensFlat: new Float32Array([1, 2, 3, 4]),
+    scoreFlat: new Float32Array([0.8]),
+    bgLogitsAll: new Float32Array([0.1, 0.2, 0.3, 0.4]),
+    effectivePaper: new Uint8Array([1]),
+    hM: 1,
+    wM: 1,
+    hContentP: 1,
+    wContentP: 1,
+    dModel: 4,
+    kBucket: 16,
+    nBg: 4,
+  });
+  assert.equal(routed1.kActual, 1);
+  assert.equal(routed1.encValidLen, 5);
+  assert.ok(routed1.pooled.every((v) => Number.isFinite(v)));
+
+  // 6. copyFp16RawBits preserves raw Uint16 bit patterns
+  const u16 = new Uint16Array([0x3c00, 0x4000, 0xbc00]);
+  const cp = copyFp16RawBits(u16);
+  assert.ok(cp instanceof Uint16Array);
+  assert.notEqual(cp, u16);
+  assert.deepEqual(Array.from(cp), [0x3c00, 0x4000, 0xbc00]);
+
+  console.log('[PASS] Test 16: Task 3 Safari 72MiB, shader-f16 guard, NPU wasm fallback, ring-tail UTF-8 rewind, host routing');
+}
+
 async function main() {
   testSelectV2Target();
   await testDynamicDecodeLoop();
@@ -1473,7 +1595,8 @@ async function main() {
   await testWebNnNpuProbeAndProvider();
   testSymmetricInt4WebGpuAllowed();
   await testRound1V2RuntimeFixes();
-  console.log('ALL v2_runtime TESTS PASSED (15/15)');
+  await testTask3SafariNpuRingTailAndRouting();
+  console.log('ALL v2_runtime TESTS PASSED (16/16)');
 }
 
 main().catch((err) => {

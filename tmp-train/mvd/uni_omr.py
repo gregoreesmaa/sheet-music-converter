@@ -4278,6 +4278,37 @@ def compute_aug_curriculum_state(
     }
 
 
+def sample_jpeg_quality(
+    *,
+    aug_severity: Optional[float] = None,
+    rng: Any = None,
+) -> int:
+    """Sample VARIANCE.md v5 compliant JPEG quality.
+
+    - ``aug_severity == 0.0`` (Stage-1 / severity=0): uniform integer in ``[72, 92]``.
+    - ``aug_severity is None or aug_severity > 0``: 95/3/2 piecewise distribution:
+        * 95% in ``[70, 92]``
+        *  3% in ``[65, 69]``
+        *  2% in ``[55, 64]``
+      Guarantees ``P(q < 70) = 5.0% <= 6%`` and ``P(q < 65) = 2.0% <= 3%``.
+    """
+    r = rng if rng is not None else random
+    u = float(r.random())
+
+    def _randint_inclusive(lo: int, hi: int) -> int:
+        if hasattr(r, "integers"):
+            return int(r.integers(lo, hi + 1))
+        return int(r.randint(lo, hi))
+
+    if aug_severity is not None and float(aug_severity) <= 0.0:
+        return _randint_inclusive(72, 92)
+    if u < 0.95:
+        return _randint_inclusive(70, 92)
+    if u < 0.98:
+        return _randint_inclusive(65, 69)
+    return _randint_inclusive(55, 64)
+
+
 def apply_online_augment(
     img: Union[Image.Image, np.ndarray],
     rng: Optional[random.Random] = None,
@@ -4875,10 +4906,9 @@ def apply_online_augment(
     if is_hw and r.random() < 0.18 * clutter_scale and orig_w >= 32 and orig_h >= 32:
         out = _apply_tilt_shift_defocus(out, r)
 
-    # F2. JPEG compression artifacts (VARIANCE.md §4.4: Stage 1 / sev=0 keeps q >= 72)
+    # F2. JPEG compression artifacts (VARIANCE.md v5: 95/3/2 when sev is None or >0; [72,92] when sev==0)
     if r.random() < 0.40:
-        jpeg_q_lo = 35 if sev is None else int(round(72 - 37 * sev))
-        out = _fast_jpeg_roundtrip(out, r.randint(jpeg_q_lo, 88))
+        out = _fast_jpeg_roundtrip(out, sample_jpeg_quality(aug_severity=sev, rng=r))
 
     # F3. Additive Gaussian sensor noise (tile-in-place uint8 cv2.add/subtract, bit-exact)
     if r.random() < 0.45:
@@ -5191,7 +5221,8 @@ def _apply_clean_phone_photo_augment(
     tilt_shift_share: float = 0.50,
     usm_halo_p: float = 0.0,
     jpeg_p: float = 0.80,
-    jpeg_q_range: Tuple[int, int] = (55, 88),
+    jpeg_q_range: Optional[Tuple[int, int]] = None,
+    aug_severity: Optional[float] = None,
     noise_p: float = 0.50,
     noise_sigma_range: Tuple[float, float] = (2.0, 6.5),
 ) -> Union[Image.Image, np.ndarray]:
@@ -5428,10 +5459,14 @@ def _apply_clean_phone_photo_augment(
     if usm_halo_p > 0.0 and r.random() < usm_halo_p and orig_w >= 32 and orig_h >= 32:
         out = _apply_usm_hdr_halo(out, r, in_place=(out is not img))
 
-    # 6. JPEG recompression (q in [55, 88] — preserves faint staff lines)
+    # 6. JPEG recompression (VARIANCE.md v5: 95/3/2 when aug_severity is None or >0; [72,92] when 0.0)
     if r.random() < jpeg_p:
-        q_lo, q_hi = int(jpeg_q_range[0]), int(jpeg_q_range[1])
-        out = _fast_jpeg_roundtrip(out, r.randint(q_lo, q_hi))
+        if jpeg_q_range is None:
+            q_val = sample_jpeg_quality(aug_severity=aug_severity, rng=r)
+        else:
+            q_lo, q_hi = int(jpeg_q_range[0]), int(jpeg_q_range[1])
+            q_val = r.randint(q_lo, q_hi)
+        out = _fast_jpeg_roundtrip(out, q_val)
 
     # 7. Mild Gaussian sensor noise
     if r.random() < noise_p:
@@ -5465,8 +5500,8 @@ def apply_real_hw_phone_photo_augment(
             persp_max_jit=0.045,
             rot_p=0.70,
             rot_max_deg=3.5,
-            verso_bleed_p=0.30,
-            pencil_lift_p=0.28,
+            verso_bleed_p=0.0,
+            pencil_lift_p=0.0,
             illum_p=0.85,
             contrast_p=0.75,
             cast_shadow_p=0.38,
@@ -5476,13 +5511,13 @@ def apply_real_hw_phone_photo_augment(
             tilt_shift_share=0.50,
             usm_halo_p=0.35,
             jpeg_p=0.80,
-            jpeg_q_range=(55, 88),
+            jpeg_q_range=None,
+            aug_severity=None,
             noise_p=0.50,
             noise_sigma_range=(2.0, 6.5),
         )
     sev = max(0.0, min(1.0, float(aug_severity)))
     scale = 0.25 + 0.75 * sev
-    q_lo = int(round(72 - 17 * sev))
     sh_lo = 0.55 - 0.20 * sev
     sh_hi = 0.75 - 0.20 * sev
     return _apply_clean_phone_photo_augment(
@@ -5493,8 +5528,8 @@ def apply_real_hw_phone_photo_augment(
         persp_max_jit=0.015 + 0.030 * sev,
         rot_p=0.70,
         rot_max_deg=1.5 + 2.0 * sev,
-        verso_bleed_p=0.30 * scale,
-        pencil_lift_p=0.28 * scale,
+        verso_bleed_p=0.0,
+        pencil_lift_p=0.0,
         illum_p=0.85,
         contrast_p=0.75,
         cast_shadow_p=0.38 * scale,
@@ -5504,7 +5539,8 @@ def apply_real_hw_phone_photo_augment(
         tilt_shift_share=0.50 * sev,
         usm_halo_p=0.35 * scale,
         jpeg_p=0.80,
-        jpeg_q_range=(q_lo, 88),
+        jpeg_q_range=None,
+        aug_severity=sev,
         noise_p=0.50,
         noise_sigma_range=(1.5, 3.0 + 3.5 * sev),
     )
@@ -5532,13 +5568,13 @@ def apply_neg_control_photo_augment(
             defocus_p=0.50,
             tilt_shift_share=0.40,
             jpeg_p=0.75,
-            jpeg_q_range=(55, 88),
+            jpeg_q_range=None,
+            aug_severity=None,
             noise_p=0.45,
             noise_sigma_range=(2.0, 6.5),
         )
     sev = max(0.0, min(1.0, float(aug_severity)))
     scale = 0.25 + 0.75 * sev
-    q_lo = int(round(72 - 17 * sev))
     return _apply_clean_phone_photo_augment(
         img,
         rng=rng,
@@ -5553,7 +5589,8 @@ def apply_neg_control_photo_augment(
         defocus_p=0.50 * scale,
         tilt_shift_share=0.40 * sev,
         jpeg_p=0.75,
-        jpeg_q_range=(q_lo, 88),
+        jpeg_q_range=None,
+        aug_severity=sev,
         noise_p=0.45,
         noise_sigma_range=(1.5, 3.0 + 3.5 * sev),
     )
@@ -6039,7 +6076,7 @@ class UniStripDataset(Dataset):
                 arr = apply_online_augment(
                     arr,
                     is_hw=self.is_hw,
-                    hw_archival_prob=(0.0 if self.is_hw else None),
+                    hw_archival_prob=0.0,
                     is_strip=True,
                     rism_style_pool=use_pool,
                     rism_fda_prob=self.rism_fda_prob,
@@ -6463,9 +6500,8 @@ class UniFullPageDataset(Dataset):
                     if len(span) >= 2:
                         tb_in_list.extend(span[:-1])
                         tb_tgt_list.extend(span[1:])
-                if len(tb_in_list) > self.max_seq_len:
-                    tb_in_list = tb_in_list[: self.max_seq_len]
-                    tb_tgt_list = tb_tgt_list[: self.max_seq_len]
+                # Span-granular L_text <= 1536 sampling is enforced in pack_l3_text_spans_cpu
+                # without raw byte-level pre-slicing so (open_positions[k], spans_b[k]) stay 1:1.
 
                 cached_seq = np.asarray(ids, dtype=_SEQ_CACHE_DTYPE)
                 cached_extra = (
@@ -7157,6 +7193,7 @@ def pack_l3_text_spans_cpu(
     lm_vals: Optional[Sequence[int]],
     samples_tbi: Sequence[Any],
     samples_tbt: Sequence[Any],
+    max_text_len: int = 1536,
 ) -> Tuple[Optional[torch.Tensor], Optional[torch.Tensor], List[int], int]:
     """Pre-pack Layer-3 UTF-8 text spans on CPU inside ``collate_uni_batch``.
 
@@ -7201,15 +7238,39 @@ def pack_l3_text_spans_cpu(
         n_pairs = min(len(open_positions), len(spans_b))
         if n_pairs <= 0:
             continue
+        # Span-granular L_text <= max_text_len (default 1536) sampling preserving exact
+        # (open_positions[k], spans_b[k]) pairing without mid-span byte truncation.
+        eff_max_text = int(max_text_len)
+        total_span_bytes = sum(len(spans_b[k][0]) for k in range(n_pairs))
+        if eff_max_text > 0 and total_span_bytes > eff_max_text:
+            order = list(range(n_pairs))
+            random.shuffle(order)
+            chosen_ks: List[int] = []
+            used_bytes = 0
+            for k in order:
+                lk = len(spans_b[k][0])
+                if used_bytes + lk <= eff_max_text:
+                    chosen_ks.append(k)
+                    used_bytes += lk
+            if not chosen_ks:
+                # Single span exceeds max_text_len; keep the shortest span truncated cleanly.
+                shortest_k = min(range(n_pairs), key=lambda kk: len(spans_b[kk][0]))
+                chosen_ks = [shortest_k]
+            chosen_ks.sort()
+        else:
+            chosen_ks = list(range(n_pairs))
         r_in: List[int] = []
         r_tgt: List[int] = []
         r_rope: List[int] = []
         r_open: List[int] = []
         r_span: List[int] = []
         r_off: List[int] = []
-        for k in range(n_pairs):
+        for out_span_idx, k in enumerate(chosen_ks):
             op = int(open_positions[k])
             s_in, s_tgt = spans_b[k]
+            if eff_max_text > 0 and len(chosen_ks) == 1 and len(s_in) > eff_max_text:
+                s_in = s_in[:eff_max_text]
+                s_tgt = s_tgt[:eff_max_text]
             lk = len(s_in)
             base = op + 1
             if base + lk > max_rope_pos:
@@ -7218,7 +7279,7 @@ def pack_l3_text_spans_cpu(
             r_tgt.extend(s_tgt)
             r_rope.extend(range(base, base + lk))
             r_open.extend([op] * lk)
-            r_span.extend([k] * lk)
+            r_span.extend([out_span_idx] * lk)
             r_off.extend(range(lk))
         if r_in:
             l3_indices.append(b)

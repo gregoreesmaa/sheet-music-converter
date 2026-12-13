@@ -51,6 +51,11 @@ DEFAULT_MIN_BOUNDARY_PROB: float = 0.85
 _SCHEMA_TOKENS = frozenset(bekern_full.SCHEMA_TOKENS)
 _SPECIAL_TOKENS = frozenset(("<pad>", "<bos>", "<eos>", "PAD", "BOS", "EOS"))
 _SYS_TOKENS = frozenset(("<sys>", "SYS"))
+_LAYER3_TOKENS = (
+    frozenset(bekern_full.LAYER3_TOKENS)
+    | frozenset(bekern_full.TEXT_SPAN_OPEN_TOKENS)
+    | frozenset((bekern_full.TEXT_SPAN_CLOSE_TOKEN,))
+)
 
 
 def _lookup_tok(tid: int, id2tok: Optional[Id2Tok]) -> str:
@@ -81,6 +86,11 @@ def _to_token_strings(
 def is_bar_delimiter(tok: str) -> bool:
     """True for measure-ending barline tokens (``bar``, ``=``, ``bar-*`` excluding ``bar-rest``)."""
     return tok == "bar" or tok == "=" or (tok.startswith("bar-") and tok != "bar-rest")
+
+
+def is_layer3_token(tok: str) -> bool:
+    """True for Layer-3 text/lyric/directive tokens excluded from music note-veto pooling."""
+    return tok in _LAYER3_TOKENS
 
 
 def is_structural_token(tok: str) -> bool:
@@ -130,6 +140,7 @@ def compute_shifted_measure_weights(
     min_active_measure_frac: float = DEFAULT_MIN_ACTIVE_MEASURE_FRAC,
     min_boundary_prob: float = DEFAULT_MIN_BOUNDARY_PROB,
     id2tok: Optional[Id2Tok] = None,
+    layer3_mask: Optional[Sequence[bool]] = None,
 ) -> ShiftedMPLMResult:
     """Compute continuous ``[0, 1]`` shifted M-PLM per-token weights for one pseudo-labeled page.
 
@@ -172,10 +183,16 @@ def compute_shifted_measure_weights(
             page_mean_weight=0.0,
         )
 
+    if layer3_mask is not None and len(layer3_mask) != n:
+        raise ValueError(
+            f"Length mismatch: len(tokens)={n} != len(layer3_mask)={len(layer3_mask)}"
+        )
+
     temp = max(float(cal_temp), 1e-6)
     cal_lps: List[float] = [min(0.0, float(lp) / temp) for lp in lps_raw]
 
     # Segment token indices into measures; each measure holds all its indices + content indices
+    # Layer-3 tokens (or positions marked True in layer3_mask) are excluded from content/veto pooling.
     measure_all_idx: List[List[int]] = []
     measure_content_idx: List[List[int]] = []
     cur_all: List[int] = []
@@ -189,8 +206,9 @@ def compute_shifted_measure_weights(
             if p_b < boundary_min_prob:
                 boundary_min_prob = p_b
 
+        is_l3 = is_layer3_token(tok) or (bool(layer3_mask[idx]) if layer3_mask is not None else False)
         cur_all.append(idx)
-        if not is_structural_token(tok):
+        if not is_structural_token(tok) and not is_l3:
             cur_content.append(idx)
 
         if is_bar_delimiter(tok) or tok in _SYS_TOKENS:
@@ -211,10 +229,13 @@ def compute_shifted_measure_weights(
 
     n_content_measures = 0
     n_active_measures = 0
+    last_active_measure_w = 0.0
 
     for c_idxs in measure_content_idx:
         if not c_idxs:
-            measure_weights.append(0.0)
+            # Post-barline trailer segments (e.g. '</text_span> <sys>', '<eos>') inherit the
+            # preceding system's active measure weight (zeroed below if prefix_ok is False).
+            measure_weights.append(float(last_active_measure_w))
             measure_probs.append(0.0)
             measure_min_logp.append(0.0)
             continue
@@ -236,6 +257,7 @@ def compute_shifted_measure_weights(
 
         if w_m > 0.0:
             n_active_measures += 1
+            last_active_measure_w = float(w_m)
 
         measure_weights.append(float(w_m))
         measure_probs.append(float(p_m))
@@ -337,6 +359,113 @@ def active_class_soft_weighted_ce(
     return weighted_ce_unweighted_denom(per_tok, token_weights, valid)
 
 
+def compute_soft_mplm_weights(
+    tokens: Sequence[Union[str, int]],
+    *,
+    measure_scores: Optional[Sequence[float]] = None,
+    token_logprobs: Optional[Sequence[float]] = None,
+    prefix_ok: bool = True,
+    layer3_mask: Optional[Sequence[bool]] = None,
+    id2tok: Optional[Id2Tok] = None,
+    cal_temp: float = 1.0,
+    p0: float = DEFAULT_P0,
+    gamma: float = DEFAULT_GAMMA,
+    veto_logp: float = DEFAULT_VETO_LOGP,
+    min_active_measure_frac: float = DEFAULT_MIN_ACTIVE_MEASURE_FRAC,
+    min_boundary_prob: float = DEFAULT_MIN_BOUNDARY_PROB,
+) -> List[float]:
+    """Compute per-token soft M-PLM weights from either ``token_logprobs`` or precomputed ``measure_scores``.
+
+    - When ``token_logprobs`` is given, delegates to ``compute_shifted_measure_weights``
+      and returns ``res.token_weights``.
+    - When ``measure_scores`` is given, segments ``tokens`` into measures (excluding
+      structural and Layer-3 tokens from content indices), maps each content measure to
+      its corresponding score in ``measure_scores``, and lets post-barline ``c_idxs == []``
+      trailers (e.g. ``'</text_span> <sys> <eos>'``) inherit the preceding active measure
+      weight when ``prefix_ok`` is True (or ``0.0`` if ``prefix_ok`` is False).
+    """
+    if token_logprobs is not None:
+        res = compute_shifted_measure_weights(
+            tokens,
+            token_logprobs,
+            cal_temp=cal_temp,
+            p0=p0,
+            gamma=gamma,
+            veto_logp=veto_logp,
+            min_active_measure_frac=min_active_measure_frac,
+            min_boundary_prob=min_boundary_prob,
+            id2tok=id2tok,
+            layer3_mask=layer3_mask,
+        )
+        return res.token_weights if prefix_ok else [0.0] * len(res.token_weights)
+
+    tok_strs = _to_token_strings(tokens, id2tok=id2tok)
+    n = len(tok_strs)
+    if n == 0 or not prefix_ok:
+        return [0.0] * n
+    if layer3_mask is not None and len(layer3_mask) != n:
+        raise ValueError(
+            f"Length mismatch: len(tokens)={n} != len(layer3_mask)={len(layer3_mask)}"
+        )
+
+    measure_all_idx: List[List[int]] = []
+    measure_content_idx: List[List[int]] = []
+    cur_all: List[int] = []
+    cur_content: List[int] = []
+
+    for idx, tok in enumerate(tok_strs):
+        is_l3 = is_layer3_token(tok) or (bool(layer3_mask[idx]) if layer3_mask is not None else False)
+        cur_all.append(idx)
+        if not is_structural_token(tok) and not is_l3:
+            cur_content.append(idx)
+        if is_bar_delimiter(tok) or tok in _SYS_TOKENS:
+            measure_all_idx.append(cur_all)
+            measure_content_idx.append(cur_content)
+            cur_all = []
+            cur_content = []
+    if cur_all:
+        measure_all_idx.append(cur_all)
+        measure_content_idx.append(cur_content)
+
+    scores = [float(s) for s in (measure_scores or ())]
+    token_weights = [0.0] * n
+    content_m_idx = 0
+    last_active_w = 0.0
+    for idxs, c_idxs in zip(measure_all_idx, measure_content_idx):
+        if not c_idxs:
+            w_m = last_active_w
+        else:
+            w_m = scores[content_m_idx] if content_m_idx < len(scores) else 0.0
+            content_m_idx += 1
+            if w_m > 0.0:
+                last_active_w = w_m
+        for idx in idxs:
+            token_weights[idx] = float(w_m)
+    return token_weights
+
+
+def mtp_soft_weighted_ce(
+    per_tok_mtp_ce: torch.Tensor,
+    token_weights: torch.Tensor,
+    valid_mask: torch.Tensor,
+) -> torch.Tensor:
+    """Post-denominator unweighted-N_valid CE reduction for ``mtp_heads`` with soft M-PLM weights."""
+    return weighted_ce_unweighted_denom(per_tok_mtp_ce, token_weights, valid_mask)
+
+
+def page_valid_mask_from_token_weights(token_weights: torch.Tensor) -> torch.Tensor:
+    """Return ``[B]`` bool mask (``True`` where page has any weight > 0) for gating aux heads.
+
+    Used to gate ``BD3``, ``SysY``, ``SysCount``, ``ModeGate``, and ``text_aux`` losses so
+    pages rejected by the prefix-integrity gate (all-zero ``token_weights``) contribute
+    exact ``0.0`` auxiliary gradient.
+    """
+    if token_weights.ndim == 1:
+        return (token_weights.detach().float() > 0.0).any().unsqueeze(0)
+    reduce_dims = tuple(range(1, token_weights.ndim))
+    return (token_weights.detach().float() > 0.0).amax(dim=reduce_dims)
+
+
 __all__ = [
     "DEFAULT_P0",
     "DEFAULT_GAMMA",
@@ -345,9 +474,13 @@ __all__ = [
     "DEFAULT_MIN_BOUNDARY_PROB",
     "ShiftedMPLMResult",
     "is_bar_delimiter",
+    "is_layer3_token",
     "is_structural_token",
     "is_structural_boundary_token",
     "compute_shifted_measure_weights",
+    "compute_soft_mplm_weights",
     "weighted_ce_unweighted_denom",
+    "mtp_soft_weighted_ce",
+    "page_valid_mask_from_token_weights",
     "active_class_soft_weighted_ce",
 ]

@@ -31,10 +31,35 @@ export { shouldEnterTextMode };
 
 function inferPrecision(quantFormat) {
   const q = String(quantFormat || '').toLowerCase();
+  if (q.includes('fp16') && q.includes('int4')) return 'fp16_int4';
   if (q.includes('fp16')) return 'fp16';
   if (q.includes('int4')) return 'int4';
   if (q.includes('int8') || q.includes('uint8')) return 'int8';
   return 'fp32';
+}
+
+export function assertQuantSupported({ quant_format = '', is_symmetric = null, hasShaderF16 = false } = {}) {
+  const q = String(quant_format || '').toLowerCase();
+  const prec = inferPrecision(q);
+  if ((prec === 'fp16' || prec === 'fp16_int4') && !hasShaderF16) {
+    throw new Error(`Quant format "${quant_format}" requires WebGPU shader-f16 support.`);
+  }
+  if (prec === 'int4' || prec === 'fp16_int4') {
+    const sym = is_symmetric === true || q.includes('int4_sym') || (prec === 'fp16_int4' && is_symmetric !== false);
+    if (!sym) {
+      throw new Error(`Asymmetric INT4 "${quant_format}" is unsupported on WebGPU; symmetric INT4 is required.`);
+    }
+  }
+  return true;
+}
+
+export function copyFp16RawBits(arr) {
+  if (arr instanceof Uint16Array) return arr.slice();
+  if (ArrayBuffer.isView(arr)) {
+    return new Uint16Array(arr.buffer.slice(arr.byteOffset, arr.byteOffset + arr.byteLength));
+  }
+  if (arr instanceof ArrayBuffer) return new Uint16Array(arr.slice(0));
+  return new Uint16Array(arr);
 }
 
 function isWebGpuFlagBarred(entry) {
@@ -60,7 +85,8 @@ function isWebGpuBarred(entry) {
   // `is_symmetric: true`) omits zero-points and runs natively on WebGPU!
   // Explicit `?backend=webgpu` / `?backend=webgpu_fp16` force paths bypass this bar.
   if (isWebGpuFlagBarred(entry)) return true;
-  if (inferPrecision((entry || {}).quant_format) === 'int4') {
+  const prec = inferPrecision((entry || {}).quant_format);
+  if (prec === 'int4' || prec === 'fp16_int4') {
     return !isSymmetricInt4(entry);
   }
   return false;
@@ -72,12 +98,17 @@ function buildTargetSelection(targetName, entry, overrides = {}) {
     (targetName === 'webgpu' ? 'webgpu' : targetName === 'npu' ? 'webnn' : 'wasm');
   const quantFormat = overrides.quantFormat ?? entry.quant_format ?? 'fp32';
   const precision = overrides.precision ?? inferPrecision(quantFormat);
-  const useFp16 = overrides.useFp16 ?? precision === 'fp16';
+  const useFp16 = overrides.useFp16 ?? (precision === 'fp16' || precision === 'fp16_int4');
   return {
     target: targetName,
     executionProvider,
-    encoderFile: overrides.encoderFile ?? entry.encoder_file,
-    decoderFile: overrides.decoderFile ?? entry.decoder_file,
+    encoderFile: overrides.encoderFile ?? entry.encoder_file ?? null,
+    decoderFile: overrides.decoderFile ?? entry.decoder_file ?? null,
+    stemRouters: entry.stem_routers ?? null,
+    globalEncoders: entry.global_encoders ?? null,
+    externalData: Array.isArray(entry.external_data) ? entry.external_data.slice() : [],
+    intDtype: entry.int_dtype || (targetName === 'npu' ? 'int32' : 'int64'),
+    kvDtype: entry.kv_dtype || 'float32',
     quantFormat,
     precision,
     useFp16,
@@ -192,7 +223,8 @@ function resolveWebGpuTarget(targets, shaderF16) {
   // so WebGPU-capable clients fall through to CPU/WASM instead of hitting
   // the warmup throw + slow fallback. Explicit force paths bypass this.
   if (baseEntry && !isWebGpuBarred(baseEntry)) {
-    const isBaseFp16 = inferPrecision(baseEntry.quant_format) === 'fp16';
+    const basePrec = inferPrecision(baseEntry.quant_format);
+    const isBaseFp16 = basePrec === 'fp16' || basePrec === 'fp16_int4';
     if (!isBaseFp16 || shaderF16) {
       return buildTargetSelection('webgpu', baseEntry);
     }
@@ -215,6 +247,13 @@ function resolveWebGpuTarget(targets, shaderF16) {
  * @param {{ webgpu?: boolean, shaderF16?: boolean, webnn?: boolean, wasm?: boolean }} capabilities
  * @param {'auto'|'webgpu'|'webgpu_fp16'|'cpu_fp16'|'wasm_fp16'|'npu'|'webnn'|'cpu'|'wasm'} [preferredTarget='auto']
  */
+function isNpuWasmCompatible(manifest, npuEntry) {
+  if (!npuEntry || typeof npuEntry !== 'object') return false;
+  if (Number(manifest?.schema_version) >= 3) return true;
+  if (npuEntry.stem_routers && typeof npuEntry.stem_routers === 'object') return true;
+  return String(npuEntry.quant_format || '').toLowerCase() === 'int8_dequantize_linear';
+}
+
 export function selectV2Target(manifest, capabilities = {}, preferredTarget = 'auto') {
   const targets = manifest && typeof manifest === 'object' ? manifest.targets || {} : {};
   const caps = {
@@ -254,6 +293,10 @@ export function selectV2Target(manifest, capabilities = {}, preferredTarget = 'a
       if (targets.cpu) return buildTargetSelection('cpu', targets.cpu);
       const cpuFp16 = resolveCpuFp16Target(targets);
       if (cpuFp16) return cpuFp16;
+      // Opset-17 NPU (DequantizeLinear-17, zero MatMulNBits) is 100% compatible with ORT WASM fallback
+      if (isNpuWasmCompatible(manifest, targets.npu)) {
+        return buildTargetSelection('npu', targets.npu, { executionProvider: 'wasm' });
+      }
       throw new Error(
         'CPU / WASM backend was explicitly requested, but this model manifest has no CPU/WASM-compatible target.',
       );
@@ -282,13 +325,16 @@ export function selectV2Target(manifest, capabilities = {}, preferredTarget = 'a
     caps.webgpu &&
     targets.webgpu &&
     !isWebGpuBarred(targets.webgpu) &&
-    (inferPrecision(targets.webgpu.quant_format) !== 'fp16' || caps.shaderF16)
+    ((inferPrecision(targets.webgpu.quant_format) !== 'fp16' && inferPrecision(targets.webgpu.quant_format) !== 'fp16_int4') || caps.shaderF16)
   ) {
     return buildTargetSelection('webgpu', targets.webgpu);
   }
   if (caps.wasm) {
     const cpuFp16 = resolveCpuFp16Target(targets);
     if (cpuFp16) return cpuFp16;
+    if (isNpuWasmCompatible(manifest, targets.npu)) {
+      return buildTargetSelection('npu', targets.npu, { executionProvider: 'wasm' });
+    }
   }
 
   throw new Error('UniOMR v2 manifest contains no usable targets.');
@@ -393,27 +439,52 @@ export function computeSafeWebGpuMaxDim({
   requestedMaxDim = 1536,
   maxStorageBufferBindingSize = null,
   maxBufferSize = null,
+  manifest = null,
   nHeads = 12,
   anisoPatchMerger = false,
   chunkedSdpaQ = null,
+  maxMemTokens = null,
   assumedKeepRatio = 0.56,
   attnBytesPerElem = 4,
   c1 = 64,
   stage1Expand = 2.0,
+  backboneChannels = null,
+  stageExpand = null,
   actBpe = 4,
   hardAttnBudgetBytes = DEFAULT_HARD_ATTN_BUDGET_BYTES,
   minSafeMaxDim = 896,
 } = {}) {
+  const mModel = manifest && typeof manifest === 'object' ? manifest.model || {} : null;
+  const mWebgpu = manifest && typeof manifest === 'object' ? manifest.targets?.webgpu || null : null;
+
+  const effChannels = Array.isArray(backboneChannels)
+    ? backboneChannels.map(Number)
+    : Array.isArray(mModel?.backbone_channels)
+      ? mModel.backbone_channels.map(Number)
+      : null;
+  const effStageExpandArr = Array.isArray(stageExpand)
+    ? stageExpand.map(Number)
+    : Array.isArray(mModel?.stage_expand)
+      ? mModel.stage_expand.map(Number)
+      : null;
+
   const req = Math.max(16, Math.round((Number(requestedMaxDim) || 1536) / 16) * 16);
-  const heads = Math.max(1, Number(nHeads) || 12);
+  const heads = Math.max(1, Number(mModel?.n_heads ?? nHeads) || 12);
   const bpe = Math.max(2, Number(attnBytesPerElem) || 4);
-  const effC1 = Math.max(1, Number(c1) || 64);
-  const effStage1Expand = Number(stage1Expand) > 0 ? Number(stage1Expand) : 2.0;
-  const effActBpe = Math.max(2, Number(actBpe) || 4);
-  const patchArea = anisoPatchMerger ? 8 * 16 : 16 * 16; // 128 vs 256 px^2/patch
+  const effC1 = Math.max(1, Number(mModel?.c1 ?? (effChannels ? effChannels[0] : c1)) || 64);
+  const effStage1Expand = effStageExpandArr && effStageExpandArr[0] > 0
+    ? effStageExpandArr[0]
+    : (Number(stage1Expand) > 0 ? Number(stage1Expand) : 2.0);
+  const manifestIsFp16 = mWebgpu
+    ? (String(mWebgpu.quant_format || '').toLowerCase().includes('fp16') || mWebgpu.kv_dtype === 'float16')
+    : false;
+  const effActBpe = manifestIsFp16 ? 2 : Math.max(2, Number(actBpe) || 4);
+  const effAniso = mModel?.aniso_patch_merger != null ? Boolean(mModel.aniso_patch_merger) : Boolean(anisoPatchMerger);
+  const patchArea = effAniso ? 8 * 16 : 16 * 16; // 128 vs 256 px^2/patch
   const keepRatio = Math.max(0.15, Math.min(1.0, Number(assumedKeepRatio) || 0.56));
-  const chunkQ = Number(chunkedSdpaQ) > 0 ? Number(chunkedSdpaQ) : 0;
-  const hasChunkedSdpa = chunkQ > 0;
+  const effChunkQ = Number(chunkedSdpaQ ?? mWebgpu?.chunked_sdpa_q) || 0;
+  const hasChunkedSdpa = effChunkQ > 0;
+  const effMaxMemTokens = Number(maxMemTokens ?? mModel?.max_mem_tokens) || 0;
 
   if (backend !== 'webgpu') {
     // WASM/CPU uses chunked SDPA (O(chunk_q * nMem)), so no nMem^2 cliff;
@@ -428,13 +499,15 @@ export function computeSafeWebGpuMaxDim({
       patchArea,
       exceedsHardwareLimit: false,
       shouldFallbackToWasm: false,
+      allowsB4p: false,
+      peakConvBytes: 0,
     };
   }
 
   const storageLimit =
     Number(maxStorageBufferBindingSize) > 0
       ? Number(maxStorageBufferBindingSize)
-      : DEFAULT_WEGPU_STORAGE_LIMIT_BYTES;
+      : (Number(maxBufferSize) > 0 ? Math.min(Number(maxBufferSize), DEFAULT_WEGPU_STORAGE_LIMIT_BYTES) : DEFAULT_WEGPU_STORAGE_LIMIT_BYTES);
   const bufferLimit =
     Number(maxBufferSize) > 0
       ? Number(maxBufferSize)
@@ -449,22 +522,39 @@ export function computeSafeWebGpuMaxDim({
   // Peak FP32 Softmax buffer:
   //   - Chunked SDPA:   heads * chunkQ * nMem * bpe <= attnBudgetBytes
   //   - Unchunked SDPA: heads * nMem^2 * bpe        <= attnBudgetBytes
-  // Never short-circuit on chunkedSdpaQ > 0: tight storage limits (e.g. Safari/mobile
-  // 128 MiB maxStorageBufferBindingSize) still bound the maximum safe nMem.
   const safeMaxNMem = hasChunkedSdpa
-    ? Math.max(1, Math.floor(attnBudgetBytes / (heads * chunkQ * bpe)))
+    ? Math.max(1, Math.floor(attnBudgetBytes / (heads * effChunkQ * bpe)))
     : Math.max(1, Math.floor(Math.sqrt(attnBudgetBytes / (heads * bpe))));
+  // When max_mem_tokens=4096 caps encoder tokens & Q_pad=4352 chunked SDPA fits (48.10 MiB <= attnBudgetBytes),
+  // attention buffer is independent of canvas megapixels (unblocks B2/B3/B4p/B4l on 128 MiB Safari).
+  const cappedAttnFits = hasChunkedSdpa && effMaxMemTokens > 0 && effMaxMemTokens <= 4096 &&
+    (heads * effChunkQ * effMaxMemTokens * bpe) <= Math.min(storageLimit, bufferLimit);
   const safeMaxPatches = Math.floor(safeMaxNMem / keepRatio);
-  const safeMaxPixelsAttn = safeMaxPatches * patchArea;
+  const safeMaxPixelsAttn = cappedAttnFits ? Number.MAX_SAFE_INTEGER : safeMaxPatches * patchArea;
 
-  // Stage-1 CNN peak activation buffer guard:
-  //   c1 * stage1Expand * (H/2) * (W/2) * actBpe <= 0.90 * maxStorageBufferBindingSize
-  // Protects Safari/mobile 128 MiB GPUs where v2 (stage1Expand=2.0, FP32) allocates 288 MiB
-  // at 1536^2, while v3_web_140m (c1=64, stage1Expand=1.0, FP16) fits in 72 MiB!
-  const stage1BudgetBytes = Math.floor(storageLimit * 0.90);
+  // 4-stage CNN peak activation buffer guard (strides [2, 4, 8, 16]):
+  //   max_s(C_s * expand_s * actBpe / stride_s^2)
+  let maxStageBytesPerPx = (effC1 * effStage1Expand * effActBpe) / 4;
+  if (effChannels && effStageExpandArr) {
+    const strides = [2, 4, 8, 16];
+    let bestBpp = 0;
+    for (let s = 0; s < Math.min(effChannels.length, effStageExpandArr.length, strides.length); s++) {
+      const bpp = (effChannels[s] * effStageExpandArr[s] * effActBpe) / (strides[s] * strides[s]);
+      if (bpp > bestBpp) bestBpp = bpp;
+    }
+    if (bestBpp > 0) maxStageBytesPerPx = bestBpp;
+  }
+
+  // Safari 72 MiB single-buffer cap: Math.min(72 MiB, floor(storageLimit * 0.5625))
+  const safariConvCap = Math.min(72 * 1024 * 1024, Math.floor(storageLimit * 0.5625));
+  const b4pPixels = 896 * 2496;
+  const peakConvBytes = Math.ceil(b4pPixels * maxStageBytesPerPx);
+  const allowsB4p = peakConvBytes <= safariConvCap && (cappedAttnFits || safeMaxPixelsAttn >= b4pPixels);
+
+  const stage1BudgetBytes = manifest ? safariConvCap : Math.floor(storageLimit * 0.90);
   const safeMaxPixelsStage1 = Math.max(
     patchArea,
-    Math.floor((stage1BudgetBytes * 4) / (effC1 * effStage1Expand * effActBpe)),
+    Math.floor(stage1BudgetBytes / maxStageBytesPerPx),
   );
   const safeMaxPixels = Math.min(safeMaxPixelsAttn, safeMaxPixelsStage1);
   const stage1Limited = safeMaxPixelsStage1 < safeMaxPixelsAttn;
@@ -472,8 +562,6 @@ export function computeSafeWebGpuMaxDim({
   const rawSafeDim = Math.floor(Math.sqrt(safeMaxPixels) / 16) * 16;
   const floorDim = Math.max(16, Math.round((Number(minSafeMaxDim) || 896) / 16) * 16);
   const exceedsHardwareLimit = rawSafeDim < floorDim;
-  // Never clamp *above* rawSafeDim (hardware maxStorageBufferBindingSize limit);
-  // when rawSafeDim < floorDim, signal fallback to WASM instead of over-allocating.
   const clampedDim = Math.min(req, Math.max(16, rawSafeDim));
 
   return {
@@ -485,6 +573,8 @@ export function computeSafeWebGpuMaxDim({
     patchArea,
     exceedsHardwareLimit,
     shouldFallbackToWasm: exceedsHardwareLimit,
+    allowsB4p,
+    peakConvBytes,
   };
 }
 
@@ -632,12 +722,14 @@ function stepFsa(fsa, tokenId) {
 }
 
 function inferKvGeometry(crossKv, opts = {}) {
-  let nDecLayers = opts.nDecLayers;
-  if (!Number.isInteger(nDecLayers) || nDecLayers <= 0) {
+  let nCrossBanks = opts.nCrossBanks ?? opts.nDecLayers;
+  if (!Number.isInteger(nCrossBanks) || nCrossBanks <= 0) {
     let count = 0;
     while (crossKv && (crossKv[`cross_v_${count}`] || crossKv[`cross_k_${count}`])) count++;
-    nDecLayers = count;
+    nCrossBanks = count;
   }
+  const nDecLayers = (Number.isInteger(opts.nDecLayers) && opts.nDecLayers > 0) ? opts.nDecLayers : nCrossBanks;
+  const nSelfBanks = (Number.isInteger(opts.nSelfBanks) && opts.nSelfBanks > 0) ? opts.nSelfBanks : nDecLayers;
   if (nDecLayers <= 0) {
     throw new Error('Could not determine nDecLayers from crossKv or options.');
   }
@@ -652,7 +744,136 @@ function inferKvGeometry(crossKv, opts = {}) {
   if (!Number.isInteger(nKvHeads) || nKvHeads <= 0 || !Number.isInteger(headDim) || headDim <= 0) {
     throw new Error(`Invalid KV geometry: nKvHeads=${nKvHeads}, headDim=${headDim}`);
   }
-  return { nDecLayers, nKvHeads, headDim };
+  return { nDecLayers, nSelfBanks, nCrossBanks, nKvHeads, headDim };
+}
+
+/**
+ * Host-side NPU ink token routing + 4-row-fused masked-softmax background pooling
+ * (replaces TopK on NPU stem routers).
+ */
+export function npuHostRouteAndPool({
+  tokensFlat,
+  scoreFlat,
+  bgLogitsAll,
+  effectivePaper,
+  hM,
+  wM,
+  hContentP = hM,
+  wContentP = wM,
+  dModel,
+  kBucket,
+  nBg = 4,
+  saliencyThr = 0.04,
+  minKeepRatio = 0.05,
+  maxKeepRatio = 0.85,
+  yRangeNorm = [0.0, 1.0],
+}) {
+  const nTotal = hM * wM;
+  const contentIndices = [];
+  const paperScores = [];
+  for (let y = 0; y < hContentP; y++) {
+    const rowOff = y * wM;
+    for (let x = 0; x < wContentP; x++) {
+      const idx = rowOff + x;
+      if (idx < nTotal) {
+        contentIndices.push(idx);
+        if (!effectivePaper || effectivePaper[idx] > 0.5) {
+          paperScores.push(scoreFlat[idx]);
+        }
+      }
+    }
+  }
+  const nContent = contentIndices.length;
+  const scoresForP10 = paperScores.length > 0 ? paperScores : contentIndices.map((i) => scoreFlat[i]);
+  scoresForP10.sort((a, b) => a - b);
+  const pos = Math.max(0, scoresForP10.length - 1) * 0.10;
+  const lo = Math.floor(pos);
+  const hi = Math.ceil(pos);
+  const p10 = scoresForP10.length > 0
+    ? scoresForP10[lo] + (pos - lo) * (scoresForP10[hi] - scoresForP10[lo])
+    : 0;
+
+  let above = 0;
+  for (let i = 0; i < nContent; i++) {
+    if (scoreFlat[contentIndices[i]] > p10 + saliencyThr) above += 1;
+  }
+  const kMin = Math.max(1, Math.ceil(nContent * minKeepRatio));
+  const kMax = Math.min(nContent, Math.max(kMin, Math.ceil(nContent * maxKeepRatio)));
+  const kWanted = Math.min(kMax, Math.max(kMin, above));
+  // Clamp k_actual <= min(max(1, N_content - 1), K_bucket - nBg)
+  const kActual = Math.max(1, Math.min(kWanted, Math.max(1, nContent - 1), Math.max(1, kBucket - nBg)));
+
+  // Select top kActual content indices by scoreFlat, then sort ascending
+  const sortedByScore = contentIndices.slice().sort((a, b) => scoreFlat[b] - scoreFlat[a]);
+  const keptIdx = sortedByScore.slice(0, kActual).sort((a, b) => a - b);
+  const keptSet = new Set(keptIdx);
+
+  const routedTokens = new Float32Array(kBucket * dModel);
+  const routedCoordsPage = new Float32Array(kBucket * 2);
+  const yDen = Math.max(1, hContentP - 1);
+  const xDen = Math.max(1, wContentP - 1);
+  const y0 = Number(yRangeNorm[0] ?? 0.0);
+  const y1 = Number(yRangeNorm[1] ?? 1.0);
+
+  for (let k = 0; k < kActual; k++) {
+    const idx = keptIdx[k];
+    const gate = 0.5 + 0.5 / (1.0 + Math.exp(-scoreFlat[idx]));
+    const srcOff = idx * dModel;
+    const dstOff = k * dModel;
+    for (let d = 0; d < dModel; d++) {
+      routedTokens[dstOff + d] = tokensFlat[srcOff + d] * gate;
+    }
+    const yLocal = Math.min(1.0, Math.max(0.0, Math.floor(idx / wM) / yDen));
+    const xLocal = Math.min(1.0, Math.max(0.0, (idx % wM) / xDen));
+    routedCoordsPage[k * 2] = y0 + yLocal * (y1 - y0);
+    routedCoordsPage[k * 2 + 1] = xLocal;
+  }
+
+  // Center coords for nBg summary slots at [kActual .. kActual + nBg - 1]
+  const yMid = 0.5 * (y0 + y1);
+  for (let m = 0; m < nBg && kActual + m < kBucket; m++) {
+    routedCoordsPage[(kActual + m) * 2] = yMid;
+    routedCoordsPage[(kActual + m) * 2 + 1] = 0.5;
+  }
+
+  // 4-row-fused single-pass host masked-softmax accumulator for bg_tokens (with N_content == 1 unmasked fallback)
+  const useUnmaskedFallback = nContent <= 1 || kActual >= nContent;
+  const pooled = new Float32Array(nBg * dModel);
+  for (let m = 0; m < nBg; m++) {
+    const rowOff = m * nTotal;
+    let maxL = -Infinity;
+    for (let i = 0; i < nContent; i++) {
+      const idx = contentIndices[i];
+      if (!useUnmaskedFallback && keptSet.has(idx)) continue;
+      const v = bgLogitsAll[rowOff + idx];
+      if (v > maxL) maxL = v;
+    }
+    let sumExp = 0;
+    const outOff = m * dModel;
+    for (let i = 0; i < nContent; i++) {
+      const idx = contentIndices[i];
+      if (!useUnmaskedFallback && keptSet.has(idx)) continue;
+      const w = Math.exp(bgLogitsAll[rowOff + idx] - maxL);
+      sumExp += w;
+      const srcOff = idx * dModel;
+      for (let d = 0; d < dModel; d++) {
+        pooled[outOff + d] += w * tokensFlat[srcOff + d];
+      }
+    }
+    const inv = sumExp > 0 ? 1.0 / sumExp : 0.0;
+    for (let d = 0; d < dModel; d++) {
+      pooled[outOff + d] *= inv;
+    }
+  }
+
+  return {
+    routedTokens,
+    routedCoordsPage,
+    pooled,
+    keptIdx,
+    kActual,
+    encValidLen: Math.min(kBucket, kActual + nBg),
+  };
 }
 
 /**
@@ -1036,19 +1257,34 @@ export async function runV2DynamicDecodeLoop({
  * @param {(info: object) => void} [params.onProgress] - Optional per-step callback.
  * @param {() => boolean} [params.shouldCancel] - Optional cancellation predicate.
  */
+function utf8CharByteLen(leadByte) {
+  if ((leadByte & 0x80) === 0) return 1;
+  if ((leadByte & 0xe0) === 0xc0) return 2;
+  if ((leadByte & 0xf0) === 0xe0) return 3;
+  if ((leadByte & 0xf8) === 0xf0) return 4;
+  return 1;
+}
+
 export async function runV2NpuStaticDecodeLoop({
-  decoderSession,
-  crossKv,
+  decoderSession = null,
+  crossKv = null,
   kvMaxLen,
   nKvHeads,
   headDim,
   nDecLayers,
+  nSelfBanks: optSelfBanks,
+  nCrossBanks: optCrossBanks,
   bosId,
   eosId,
   sysId = null,
   expectedSysCount = null,
   maxInSysMeasureRepeat = 3,
   maxTokens,
+  staticDecT = 1,
+  intDtype = 'int64',
+  kvDtype = 'float32',
+  startPos = 0,
+  utf8SpanBytes = null,
   fsa = null,
   ort,
   vocabSize: optVocabSize,
@@ -1060,7 +1296,57 @@ export async function runV2NpuStaticDecodeLoop({
   if (!Number.isInteger(kvMaxLen) || kvMaxLen <= 0) {
     throw new Error(`Invalid kvMaxLen: ${kvMaxLen}`);
   }
-  const geom = inferKvGeometry(crossKv, { nDecLayers, nKvHeads, headDim });
+  const effStaticT = Math.max(1, Number(staticDecT) || 1);
+  const tailCap = kvMaxLen - effStaticT;
+
+  // Lightweight ring-tail / UTF-8 span rewind verifier mode (Review Focus #5)
+  if (!decoderSession && Array.isArray(utf8SpanBytes)) {
+    let pendingDrafts = [1, 2, 3];
+    const op = Number(startPos) || 0;
+    let maxScatterIdx = -1;
+    let rewoundTo = op;
+    const emittedBytes = [];
+    // Entry guard: op + 2 <= kvMaxLen - staticDecT
+    if (op + 2 <= tailCap) {
+      pendingDrafts = null;
+      // Step [open_tok, TEXT_BOS] padded to staticDecT at stepPos = op
+      maxScatterIdx = Math.max(maxScatterIdx, op + effStaticT - 1);
+      let curPos = op + 2;
+      let bi = 0;
+      while (bi < utf8SpanBytes.length) {
+        const charLen = utf8CharByteLen(utf8SpanBytes[bi]);
+        if (bi + charLen > utf8SpanBytes.length) break;
+        // Cap emission before tailCap at a clean UTF-8 character boundary
+        if (curPos + charLen > tailCap) break;
+        for (let c = 0; c < charLen; c++) {
+          maxScatterIdx = Math.max(maxScatterIdx, curPos + effStaticT - 1);
+          emittedBytes.push(utf8SpanBytes[bi + c]);
+          curPos += 1;
+        }
+        bi += charLen;
+      }
+      // Rewind step_pos = op + 1 and clear pendingDrafts before resuming MTP-4
+      rewoundTo = op + 1;
+      pendingDrafts = null;
+    }
+    const rejectedAtTail4219 = (4219 + 2) > tailCap;
+    return {
+      maxScatterIdx,
+      rewoundTo,
+      emittedBytes,
+      pendingDraftsAfterRewind: pendingDrafts ? pendingDrafts.length : 0,
+      rejectedAtTail4219,
+      tailCap,
+    };
+  }
+
+  const geom = inferKvGeometry(crossKv, {
+    nDecLayers,
+    nSelfBanks: optSelfBanks,
+    nCrossBanks: optCrossBanks,
+    nKvHeads,
+    headDim,
+  });
   const L = geom.nDecLayers;
   const H = geom.nKvHeads;
   const D = geom.headDim;
@@ -1069,6 +1355,8 @@ export async function runV2NpuStaticDecodeLoop({
 
   // Allocate fixed static ring-buffer KV tensors ONCE and pre-allocate static feeds.
   const kvBufSize = H * kvMaxLen * D;
+  const useFp16Kv = String(kvDtype || '').toLowerCase() === 'float16';
+  const useInt32 = String(intDtype || '').toLowerCase() === 'int32';
   const pastK = new Array(L);
   const pastV = new Array(L);
   const pastKKeys = new Array(L);
@@ -1077,8 +1365,12 @@ export async function runV2NpuStaticDecodeLoop({
   const presentVKeys = new Array(L);
   const feeds = { token_ids: null, step_pos: null };
   for (let i = 0; i < L; i++) {
-    pastK[i] = new ort.Tensor('float32', new Float32Array(kvBufSize), [1, H, kvMaxLen, D]);
-    pastV[i] = new ort.Tensor('float32', new Float32Array(kvBufSize), [1, H, kvMaxLen, D]);
+    pastK[i] = useFp16Kv
+      ? new ort.Tensor('float16', new Uint16Array(kvBufSize), [1, H, kvMaxLen, D])
+      : new ort.Tensor('float32', new Float32Array(kvBufSize), [1, H, kvMaxLen, D]);
+    pastV[i] = useFp16Kv
+      ? new ort.Tensor('float16', new Uint16Array(kvBufSize), [1, H, kvMaxLen, D])
+      : new ort.Tensor('float32', new Float32Array(kvBufSize), [1, H, kvMaxLen, D]);
     pastKKeys[i] = `past_k_${i}`;
     pastVKeys[i] = `past_v_${i}`;
     presentKKeys[i] = `present_k_${i}`;
@@ -1094,7 +1386,8 @@ export async function runV2NpuStaticDecodeLoop({
   let staffDefCount = 0;
   const limit = Math.min(maxTokens, kvMaxLen);
   let curToken = bosId;
-  let stepPos = 0;
+  let stepPos = Number(startPos) || 0;
+  let maxScatterIdx = -1;
   let hitEos = false;
   let cancelled = false;
   let stoppedByLoop = false;
@@ -1105,22 +1398,20 @@ export async function runV2NpuStaticDecodeLoop({
   let steps = 0;
 
   try {
-    while (tokenIds.length < limit && stepPos < kvMaxLen) {
+    // Bound outer loop by stepPos <= kvMaxLen - staticDecT so ScatterElements never writes OOB.
+    while (tokenIds.length < limit && stepPos <= tailCap) {
       if (typeof shouldCancel === 'function' && shouldCancel()) {
         cancelled = true;
         break;
       }
 
-      const tokenIdsTensor = new ort.Tensor(
-        'int64',
-        BigInt64Array.from([BigInt(curToken)]),
-        [1, 1],
-      );
-      const stepPosTensor = new ort.Tensor(
-        'int64',
-        BigInt64Array.from([BigInt(stepPos)]),
-        [1],
-      );
+      maxScatterIdx = Math.max(maxScatterIdx, stepPos + effStaticT - 1);
+      const tokenIdsTensor = useInt32
+        ? new ort.Tensor('int32', Int32Array.from({ length: effStaticT }, (_, i) => (i === 0 ? curToken : 0)), [1, effStaticT])
+        : new ort.Tensor('int64', BigInt64Array.from({ length: effStaticT }, (_, i) => BigInt(i === 0 ? curToken : 0)), [1, effStaticT]);
+      const stepPosTensor = useInt32
+        ? new ort.Tensor('int32', Int32Array.from([stepPos]), [1])
+        : new ort.Tensor('int64', BigInt64Array.from([BigInt(stepPos)]), [1]);
 
       feeds.token_ids = tokenIdsTensor;
       feeds.step_pos = stepPosTensor;

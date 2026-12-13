@@ -261,6 +261,44 @@ class TestServeLanSecurity(unittest.TestCase):
         dummy.headers = {"Origin": "http://evil.example"}
         self.assertFalse(dummy._is_same_origin_log_request())
 
+    def test_task3_bin_bcmap_pfb_mime_and_cache_and_sw_exists(self) -> None:
+        self.assertEqual(StaticIsolatedHandler.extensions_map.get(".bin"), "application/octet-stream")
+        self.assertEqual(StaticIsolatedHandler.extensions_map.get(".bcmap"), "application/octet-stream")
+        self.assertEqual(StaticIsolatedHandler.extensions_map.get(".pfb"), "application/octet-stream")
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td)
+            for fname in ("enc_weights.bin", "Adobe-GB1-UCS2.bcmap", "NimbusRoman.pfb"):
+                (p / fname).write_bytes(b"ABCD")
+            handler_cls = functools.partial(QuietHandler, directory=str(p))
+            srv = ReusableThreadingHTTPServer(("127.0.0.1", 0), handler_cls)
+            port = srv.server_address[1]
+            t = threading.Thread(target=srv.serve_forever, daemon=True)
+            t.start()
+            try:
+                for fname in ("enc_weights.bin", "Adobe-GB1-UCS2.bcmap", "NimbusRoman.pfb"):
+                    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5.0)
+                    conn.request("GET", f"/{fname}")
+                    resp = conn.getresponse()
+                    resp.read()
+                    cc = resp.getheader("Cache-Control")
+                    ct = resp.getheader("Content-Type")
+                    conn.close()
+                    self.assertEqual(resp.status, 200)
+                    self.assertEqual(cc, "public, max-age=3600")
+                    self.assertEqual(ct, "application/octet-stream")
+            finally:
+                srv.shutdown()
+                srv.server_close()
+                t.join(timeout=2.0)
+
+        sw_path = WEB_DIR / "sw.js"
+        self.assertTrue(sw_path.exists(), "web/sw.js must exist for offline PWA support")
+        sw_text = sw_path.read_text(encoding="utf-8")
+        self.assertIn("/models/", sw_text)
+        self.assertIn("Cross-Origin-Opener-Policy", sw_text)
+        self.assertIn("Cross-Origin-Embedder-Policy", sw_text)
+        self.assertIn("Cross-Origin-Resource-Policy", sw_text)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

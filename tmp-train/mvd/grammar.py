@@ -349,6 +349,10 @@ class PrefixState:
                  'ev_step', 'ev_oct', 'ev_alter', 'ev_tie_start', 'ev_tie_stop',
                  'onset_pitches', 'onset_last_midi',
                  'open_ties', 'tie_stop_mismatches',
+                 'consec_time_count', 'alt_tsig_pair', 'alt_parity',
+                 'alt_tsig_pair_by_staff', 'alt_parity_by_staff',
+                 'pending_alt_tsig_pair', 'pending_alt_tsig_pair_by_staff',
+                 'bar_has_cue',
                  'allow_percussion_tab', 'vocab_map')
 
     def __init__(
@@ -437,6 +441,14 @@ class PrefixState:
         self.cur_staff_bar_notes = []
         self.staff_bar_history = {}
         self.last_was_time = False
+        self.consec_time_count = 0
+        self.alt_tsig_pair = None
+        self.alt_parity = 0
+        self.alt_tsig_pair_by_staff = {}
+        self.alt_parity_by_staff = {}
+        self.pending_alt_tsig_pair = None
+        self.pending_alt_tsig_pair_by_staff = {}
+        self.bar_has_cue = False
         self.header_clefs = 0
         self.header_keys = 0
         self.header_times = 0
@@ -547,6 +559,14 @@ class PrefixState:
         c.cur_staff_bar_notes = list(self.cur_staff_bar_notes)
         c.staff_bar_history = {k: list(v) for k, v in self.staff_bar_history.items()}
         c.last_was_time = self.last_was_time
+        c.consec_time_count = self.consec_time_count
+        c.alt_tsig_pair = self.alt_tsig_pair
+        c.alt_parity = self.alt_parity
+        c.alt_tsig_pair_by_staff = dict(self.alt_tsig_pair_by_staff)
+        c.alt_parity_by_staff = dict(self.alt_parity_by_staff)
+        c.pending_alt_tsig_pair = self.pending_alt_tsig_pair
+        c.pending_alt_tsig_pair_by_staff = dict(self.pending_alt_tsig_pair_by_staff)
+        c.bar_has_cue = self.bar_has_cue
         c.header_clefs = self.header_clefs
         c.header_keys = self.header_keys
         c.header_times = self.header_times
@@ -654,7 +674,7 @@ class PrefixState:
 
     def _header_time_ok(self):
         if self.last_was_time:
-            return False
+            return self.consec_time_count < 2
         if not self.header_open:
             return self.midbar_times < 1
         if self.header_times >= self._header_staff_cap():
@@ -897,6 +917,8 @@ class PrefixState:
         self.cur_staff_bar_notes = []
         # NOTE: self.staff_bar_history deliberately persists across <sys>!
         self.last_was_time = False
+        self.consec_time_count = 0
+        self.bar_has_cue = False
         self.header_clefs = 0
         self.header_keys = 0
         self.header_times = 0
@@ -1063,12 +1085,15 @@ class PrefixState:
         return None if r is None else (r[0] / r[1])
 
     def _beat_limit_rat(self):
-        """Active exact rational per-voice beat ceiling (strict=tsig, lax=max(8, 5/2*tsig))."""
+        """Active exact rational per-voice beat ceiling (strict=tsig, lax=max(8, 5/2*tsig) or max(32, 4*tsig) on cue)."""
         ts = self._active_tsig_rat()
         if ts is None:
             return None
         if self.strict:
             return ts
+        if self.bar_has_cue:
+            scaled = _rat_mul((4, 1), ts)
+            return scaled if _rat_cmp(scaled, (32, 1)) >= 0 else (32, 1)
         scaled = _rat_mul((5, 2), ts)
         return scaled if _rat_cmp(scaled, (8, 1)) >= 0 else (8, 1)
 
@@ -1169,26 +1194,49 @@ class PrefixState:
         self.depth[self.seg] += self.pending
         self.pending = 0
 
-    def _apply_tsig(self, beats, beats_rat=None):
+    def _apply_tsig(self, beats, beats_rat=None, *, is_alt_second=False):
         if beats_rat is None and beats is not None:
             beats_rat = _float_to_rat(beats)
         if beats is None and beats_rat is not None:
             beats = beats_rat[0] / beats_rat[1]
         staff_idx = max(0, self.header_times - 1) if self.header_open else self.staves_in_bar
+        if is_alt_second:
+            if all(v[0] == 0 for v in self.vcurs_rat):
+                first_rat = self.tsig_rat_by_staff.get(staff_idx, self.tsig_rat)
+                if first_rat is not None and beats_rat is not None and first_rat != beats_rat:
+                    self.alt_tsig_pair = (first_rat, beats_rat)
+                    self.alt_parity = 0
+                    self.alt_tsig_pair_by_staff[staff_idx] = (first_rat, beats_rat)
+                    self.alt_parity_by_staff[staff_idx] = 0
+            else:
+                pend_entry = self.pending_tsig_by_staff.get(staff_idx)
+                first_rat = pend_entry[1] if pend_entry is not None else self.pending_tsig_rat
+                if first_rat is not None and beats_rat is not None and first_rat != beats_rat:
+                    self.pending_alt_tsig_pair = (first_rat, beats_rat)
+                    self.pending_alt_tsig_pair_by_staff[staff_idx] = (first_rat, beats_rat)
+            return
         if all(v[0] == 0 for v in self.vcurs_rat):
             self.tsig = beats
             self.tsig_rat = beats_rat
             self.pending_tsig = None
             self.pending_tsig_rat = None
+            self.alt_tsig_pair = None
+            self.alt_parity = 0
+            self.pending_alt_tsig_pair = None
             if beats is not None and beats_rat is not None:
                 self.tsig_by_staff[staff_idx] = beats
                 self.tsig_rat_by_staff[staff_idx] = beats_rat
                 self.pending_tsig_by_staff.pop(staff_idx, None)
+                self.alt_tsig_pair_by_staff.pop(staff_idx, None)
+                self.alt_parity_by_staff.pop(staff_idx, None)
+                self.pending_alt_tsig_pair_by_staff.pop(staff_idx, None)
         else:
             self.pending_tsig = beats
             self.pending_tsig_rat = beats_rat
+            self.pending_alt_tsig_pair = None
             if beats is not None and beats_rat is not None:
                 self.pending_tsig_by_staff[staff_idx] = (beats, beats_rat)
+                self.pending_alt_tsig_pair_by_staff.pop(staff_idx, None)
 
     def _bound(self, t):
         if t == TIME_KW:
@@ -1205,6 +1253,7 @@ class PrefixState:
             else:
                 self.midbar_times += 1
             self.last_was_time = False
+            self.consec_time_count = 0
             self.comp_num = 0
             self.comp_digits = 0
             self.comp_val = 0
@@ -1229,6 +1278,7 @@ class PrefixState:
                 else:
                     self.midbar_clefs += 1
                 self.last_was_time = False
+                self.consec_time_count = 0
                 return 'bound'
             if t in KEYS:
                 if not self._header_key_ok():
@@ -1242,6 +1292,7 @@ class PrefixState:
                 else:
                     self.midbar_keys += 1
                 self.last_was_time = False
+                self.consec_time_count = 0
                 return 'bound'
             # t in TIMES
             if not self._header_time_ok():
@@ -1249,18 +1300,22 @@ class PrefixState:
             if t in SHORT_PICKUP_TIMES:
                 if not self._short_pickup_time_ok(recent_before=self.recent[:-1]):
                     raise ValueError('spurious mid-bar pickup time %r' % t)
-            if self.header_open:
-                if self.cur_hdr_tuple is None:
-                    self.cur_hdr_tuple = [None, None, t]
+            is_second_time = bool(self.last_was_time and self.consec_time_count == 1)
+            if not is_second_time:
+                if self.header_open:
+                    if self.cur_hdr_tuple is None:
+                        self.cur_hdr_tuple = [None, None, t]
+                    else:
+                        self.cur_hdr_tuple[2] = t
+                    self.header_times += 1
                 else:
-                    self.cur_hdr_tuple[2] = t
-                self.header_times += 1
-            else:
-                self.midbar_times += 1
-            self._apply_tsig(_beats_of(t), _beats_rat_of(t))
+                    self.midbar_times += 1
+            self._apply_tsig(_beats_of(t), _beats_rat_of(t), is_alt_second=is_second_time)
             self.last_was_time = True
+            self.consec_time_count = 2 if is_second_time else 1
             return 'bound'
         self.last_was_time = False
+        self.consec_time_count = 0
         if self.header_open:
             if self.cur_hdr_tuple is not None:
                 self.completed_hdr_tuples.append(tuple(self.cur_hdr_tuple))
@@ -1298,17 +1353,43 @@ class PrefixState:
             self.onset_spanner_starts = 0
             self._reset_event_guards()
             # A stashed courtesy time-sig takes effect for the new
-            # measure whose barline just arrived.
+            # measure whose barline just arrived; otherwise toggle any active alternating meter pair.
+            self.bar_has_cue = False
+            had_pending_tsig = bool(self.pending_tsig_by_staff or self.pending_tsig is not None)
             if self.pending_tsig_by_staff:
                 for _s_idx, (_pb, _pbr) in self.pending_tsig_by_staff.items():
                     self.tsig_by_staff[_s_idx] = _pb
                     self.tsig_rat_by_staff[_s_idx] = _pbr
+                    if _s_idx in self.pending_alt_tsig_pair_by_staff:
+                        self.alt_tsig_pair_by_staff[_s_idx] = self.pending_alt_tsig_pair_by_staff[_s_idx]
+                        self.alt_parity_by_staff[_s_idx] = 0
+                    else:
+                        self.alt_tsig_pair_by_staff.pop(_s_idx, None)
+                        self.alt_parity_by_staff.pop(_s_idx, None)
                 self.pending_tsig_by_staff.clear()
+                self.pending_alt_tsig_pair_by_staff.clear()
             if self.pending_tsig is not None:
                 self.tsig = self.pending_tsig
                 self.tsig_rat = self.pending_tsig_rat
                 self.pending_tsig = None
                 self.pending_tsig_rat = None
+                if self.pending_alt_tsig_pair is not None:
+                    self.alt_tsig_pair = self.pending_alt_tsig_pair
+                    self.alt_parity = 0
+                    self.pending_alt_tsig_pair = None
+                else:
+                    self.alt_tsig_pair = None
+                    self.alt_parity = 0
+            if not had_pending_tsig:
+                if self.alt_tsig_pair is not None:
+                    self.alt_parity ^= 1
+                    self.tsig_rat = self.alt_tsig_pair[self.alt_parity]
+                    self.tsig = self.tsig_rat[0] / self.tsig_rat[1]
+                for _s_idx, _pair in self.alt_tsig_pair_by_staff.items():
+                    _p = self.alt_parity_by_staff.get(_s_idx, 0) ^ 1
+                    self.alt_parity_by_staff[_s_idx] = _p
+                    self.tsig_rat_by_staff[_s_idx] = _pair[_p]
+                    self.tsig_by_staff[_s_idx] = _pair[_p][0] / _pair[_p][1]
             self.seg_last = [False]
             self.seg = 0
             self.depth = [0]
@@ -1768,6 +1849,8 @@ class PrefixState:
                     raise ValueError('modifier cap exceeded (%d)' % MAX_MODS_PER_EVENT)
                 if t in SPANNER_MOD_TOKENS:
                     self._apply_spanner(t)
+                if t == CUE:
+                    self.bar_has_cue = True
                 self.ev_mods += 1
                 return
             if t == TIE_START:
@@ -1791,6 +1874,8 @@ class PrefixState:
                     raise ValueError('modifier cap exceeded (%d)' % MAX_MODS_PER_EVENT)
                 if t in SPANNER_MOD_TOKENS:
                     self._apply_spanner(t)
+                if t == CUE:
+                    self.bar_has_cue = True
                 self.ev_mods += 1
                 return
             self.mode = self._close_and_bound(True, t)
@@ -1825,6 +1910,8 @@ class PrefixState:
                     raise ValueError('modifier cap exceeded (%d)' % MAX_MODS_PER_EVENT)
                 if t in SPANNER_MOD_TOKENS:
                     self._apply_spanner(t)
+                if t == CUE:
+                    self.bar_has_cue = True
                 self.ev_mods += 1
                 return
             self.mode = self._close_and_bound(False, t)
@@ -1960,6 +2047,7 @@ class PrefixState:
                         self.comp_digits = 0
                         self.comp_val = 0
                         self.last_was_time = True
+                        self.consec_time_count = 2
                         self.mode = 'bound'
                 elif self.comp_digits == 1:
                     den = self.comp_val * 10 + int(t)
@@ -1973,6 +2061,7 @@ class PrefixState:
                     self.comp_digits = 0
                     self.comp_val = 0
                     self.last_was_time = True
+                    self.consec_time_count = 2
                     self.mode = 'bound'
                 else:
                     raise ValueError('time denominator too many digits')
@@ -1988,6 +2077,7 @@ class PrefixState:
                         self.comp_digits = 0
                         self.comp_val = 0
                         self.last_was_time = True
+                        self.consec_time_count = 2
                         self.mode = self._bound(t)
                     except ValueError:
                         for _slot in PrefixState.__slots__:
@@ -2681,11 +2771,14 @@ class PrefixState:
             if '6' in vm:
                 allow.add(vm['6'])
             prev_last_was_time = self.last_was_time
+            prev_consec_time_count = self.consec_time_count
             self.last_was_time = True
+            self.consec_time_count = 2
             try:
                 add_boundary()
             finally:
                 self.last_was_time = prev_last_was_time
+                self.consec_time_count = prev_consec_time_count
             return allow, eos_ok
         if self.mode == 'tuplet-a':
             if self.comp_digits == 0:

@@ -1,10 +1,12 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  DEFAULT_MAX_CACHE_API_ENTRIES,
   deriveFileNameFromUrl,
   deleteModelArtifact,
   fetchModelArtifact,
   fetchModelBytes,
+  fetchModelExternalDataHandle,
   pruneModelStore,
 } from './model_store.js';
 
@@ -538,4 +540,96 @@ test('model_store: Round-2 fixes — subpath isolation, partial-write invalidati
     cachesImpl: null,
   });
   assert.equal(cpuRefetched, 1, 'Deleted entry must miss OPFS');
+});
+
+test('model_store: Task 3 fetchModelExternalDataHandle streams chunks into OPFS without arrayBuffer() spike & DEFAULT_MAX_CACHE_API_ENTRIES=64', async () => {
+  assert.equal(DEFAULT_MAX_CACHE_API_ENTRIES, 64);
+
+  const opfs = makeMockOpfsStorage();
+  // Upgrade MockOpfsFileHandle createWritable in this test to accumulate multiple chunks
+  const chunk1 = new Uint8Array([1, 2, 3, 4]);
+  const chunk2 = new Uint8Array([5, 6, 7, 8, 9]);
+  const expected = new Uint8Array([1, 2, 3, 4, 5, 6, 7, 8, 9]);
+
+  let arrayBufferCalled = 0;
+  let fetchCount = 0;
+  const fetchImpl = async () => {
+    fetchCount += 1;
+    let idx = 0;
+    const chunks = [chunk1, chunk2];
+    return {
+      ok: true,
+      status: 200,
+      headers: new Map([['content-length', String(expected.byteLength)]]),
+      body: {
+        getReader() {
+          return {
+            async read() {
+              if (idx < chunks.length) {
+                return { done: false, value: chunks[idx++] };
+              }
+              return { done: true, value: undefined };
+            },
+            releaseLock() {},
+          };
+        },
+      },
+      async arrayBuffer() {
+        arrayBufferCalled += 1;
+        return expected.buffer.slice(0);
+      },
+    };
+  };
+
+  // Override MockOpfsFileHandle.prototype.createWritable to append chunks
+  const origCW = MockOpfsFileHandle.prototype.createWritable;
+  MockOpfsFileHandle.prototype.createWritable = async function () {
+    const parts = [];
+    return {
+      write: async (chunk) => {
+        parts.push(chunk instanceof Uint8Array ? new Uint8Array(chunk) : new TextEncoder().encode(String(chunk)));
+      },
+      close: async () => {
+        const total = parts.reduce((s, p) => s + p.byteLength, 0);
+        const out = new Uint8Array(total);
+        let off = 0;
+        for (const p of parts) {
+          out.set(p, off);
+          off += p.byteLength;
+        }
+        this._store.set(this.name, out);
+      },
+      abort: async () => {},
+    };
+  };
+
+  try {
+    const cold = await fetchModelExternalDataHandle('./models/v3/npu/enc_weights.bin', {
+      modelKey: 'v3_140m',
+      versionTag: 'v3',
+      fetchImpl,
+      storageImpl: opfs,
+      cachesImpl: null,
+    });
+    assert.equal(cold.source, 'network');
+    assert.equal(cold.cachedIn, 'opfs');
+    assert.equal(arrayBufferCalled, 0, 'Cold OPFS stream must not call resp.arrayBuffer()');
+    const coldBytes = new Uint8Array(await cold.handle.arrayBuffer());
+    assert.deepEqual(coldBytes, expected);
+
+    // Warm OPFS hit returns File/Blob handle directly with 0 network calls
+    const warm = await fetchModelExternalDataHandle('./models/v3/npu/enc_weights.bin', {
+      modelKey: 'v3_140m',
+      versionTag: 'v3',
+      fetchImpl,
+      storageImpl: opfs,
+      cachesImpl: null,
+    });
+    assert.equal(warm.source, 'opfs');
+    assert.equal(fetchCount, 1);
+    const warmBytes = new Uint8Array(await warm.handle.arrayBuffer());
+    assert.deepEqual(warmBytes, expected);
+  } finally {
+    MockOpfsFileHandle.prototype.createWritable = origCW;
+  }
 });

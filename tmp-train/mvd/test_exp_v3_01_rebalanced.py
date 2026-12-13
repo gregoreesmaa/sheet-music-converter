@@ -31,14 +31,17 @@ import uni_omr_v2  # noqa: E402
 
 def test_v3_rebalanced_140m_preset_spec_and_infer_param_budget():
     cfg = uni_omr_v2.UniOMRv2Config.v3_rebalanced_140m()
-    assert cfg.backbone_channels == (96, 192, 320, 512)
+    assert cfg.backbone_channels == (64, 192, 320, 512)
+    assert cfg.stage_expand == (1.0, 1.25, 2.0, 2.0)
+    assert all(isinstance(x, float) for x in cfg.stage_expand)
     assert cfg.n_dec_layers == 8
     assert cfg.dec_ffn_mult == 2.0
-    assert cfg.yoco_cross_banks == (0, 1, 2, 4, 6, 7)
+    assert cfg.yoco_cross_banks == (0, 1, 3, 4, 6, 7)
+    assert cfg.deepstack_bank_map == (0, 0, 1, -1, -1, -1)
     assert cfg.yoco_cross_kv_heads == 6
     assert cfg.aniso_patch_merger is True
     assert cfg.p2_subpatch_pack is True
-    assert cfg.max_mem_tokens == 6144
+    assert cfg.max_mem_tokens == 4096
 
     # Backward compatibility: iter16_pro200m leaves p2_subpatch_pack=False
     ctrl_cfg = uni_omr_v2.UniOMRv2Config.iter16_pro200m()
@@ -50,9 +53,11 @@ def test_v3_rebalanced_140m_preset_spec_and_infer_param_budget():
     with torch.device("meta"):
         model = uni_omr_v2.UniOMRv2Net(cfg)
         total_params = sum(p.numel() for p in model.parameters())
-        model.strip_aux_heads()
+        model.strip_aux_heads(strip_bd3=True, strip_mtp=False)
         infer_params = sum(p.numel() for p in model.parameters())
 
+    assert not hasattr(model, "bd3_repair_head")
+    assert hasattr(model.encoder, "prose_layout_head")
     assert infer_params <= 145_000_000, (
         f"EXP-V3-01 infer_params={infer_params:,} exceeds 145M budget (total={total_params:,})"
     )
@@ -143,10 +148,114 @@ def test_train_uni_v2_cli_exposes_v3_rebalanced_140m_preset():
     assert args.preset == "v3_rebalanced_140m"
 
     cfg = train_uni_v2.build_v2_config("v3_rebalanced_140m")
-    assert cfg.backbone_channels == (96, 192, 320, 512)
+    assert cfg.backbone_channels == (64, 192, 320, 512)
+    assert cfg.stage_expand == (1.0, 1.25, 2.0, 2.0)
     assert cfg.n_dec_layers == 8
     assert cfg.dec_ffn_mult == 2.0
-    assert cfg.yoco_cross_banks == (0, 1, 2, 4, 6, 7)
+    assert cfg.yoco_cross_banks == (0, 1, 3, 4, 6, 7)
+    assert cfg.deepstack_bank_map == (0, 0, 1, -1, -1, -1)
     assert cfg.yoco_cross_kv_heads == 6
     assert cfg.aniso_patch_merger is True
     assert cfg.p2_subpatch_pack is True
+    assert cfg.max_mem_tokens == 4096
+
+
+def test_v3_rebalanced_140m_config_vocab_and_batched_router_parity():
+    import iter_recipe
+
+    # 1. Vocab 750 + LAYER_PROMPT_ONLY=-2 + PARTIAL_BAR_ID=749 + COMPAT_FULL_VOCAB_SIZES
+    assert bekern_full.VOCAB_SIZE == 750
+    assert bekern_full.FULL_VOCAB_SIZE == 750
+    assert bekern_full.PARTIAL_BAR_ID == 749
+    assert bekern_full.PREV_STATE_OPEN_ID == 747
+    assert bekern_full.PREV_STATE_CLOSE_ID == 748
+    assert bekern_full.COMPAT_FULL_VOCAB_SIZES == frozenset({746, 747, 750})
+    assert bekern_full.LAYER_PROMPT_ONLY == -2
+    assert bekern_full._classify_token_layer("<prev_state>") == bekern_full.LAYER_PROMPT_ONLY == -2
+    assert bekern_full._classify_token_layer("</prev_state>") == bekern_full.LAYER_PROMPT_ONLY == -2
+    assert bekern_full._classify_token_layer("<partial_bar>") == 0
+
+    # Prompt-only tokens 747..748 are suppressed across ALL output rows (even full=0b1111)
+    tgts = torch.tensor([[747, 748, 749, bekern_full.FULL_TOKEN_TO_ID["clef-G-2"]]], dtype=torch.long)
+    tmask, suppress = bekern_full.build_layer_ce_masks(
+        tgts, torch.tensor([bekern_full.SCHEMA_LAYER_BITS["full"]]), vocab_size=750
+    )
+    assert suppress[0, 747].item() is True
+    assert suppress[0, 748].item() is True
+    assert suppress[0, 749].item() is False
+    assert tmask[0, 0].item() is False
+    assert tmask[0, 1].item() is False
+    assert tmask[0, 2].item() is True
+
+    # Grammar FSA: PARTIAL_BAR_ID admitted & handled cleanly; 747..748 never admitted
+    fsa = bekern_full.BekernFullGrammarState(strict=False, vocab_size=750)
+    allow0, _ = fsa.allowed()
+    assert 747 not in allow0 and 748 not in allow0
+    fsa.step("<schema:full>")
+    fsa.step("clef-G-2")
+    fsa.step("time-4-4")
+    fsa.step("quarter")
+    fsa.step("C")
+    fsa.step("4")
+    allow_mid, _ = fsa.allowed()
+    assert 749 in allow_mid and 747 not in allow_mid and 748 not in allow_mid
+    fsa.step("<partial_bar>")
+    assert fsa.can_emit_eos() is True
+
+    # 2. Zero-init scale_id_emb & scale_id_coord_emb + strip_aux_heads(strip_bd3=True, strip_mtp=False)
+    tiny_cfg = uni_omr_v2.UniOMRv2Config.v3_rebalanced_140m(
+        d_model=64,
+        n_heads=4,
+        n_kv_heads=2,
+        n_global_layers=2,
+        backbone_channels=(32, 64, 96, 128),
+        backbone_blocks=(1, 1, 1, 1),
+        yoco_cross_kv_heads=2,
+        yoco_self_kv_heads=2,
+        coord_mlp_hidden=32,
+        bd3_d_rep=32,
+        bd3_n_heads=2,
+        bd3_d_ff=64,
+    )
+    net = uni_omr_v2.UniOMRv2Net(tiny_cfg).eval()
+    assert tuple(net.encoder.scale_id_emb.weight.shape) == (2, 64)
+    assert tuple(net.encoder.scale_id_coord_emb.weight.shape) == (2, 32)
+    assert (net.encoder.scale_id_emb.weight == 0).all()
+    assert (net.encoder.scale_id_coord_emb.weight == 0).all()
+
+    # 3. B=2 batched router (one half-padded canvas + one full canvas) matches unpadded single-sample output
+    torch.manual_seed(123)
+    img_b2 = torch.rand((2, 3, 1408, 1024), dtype=torch.float32)
+    img_b2[0, :, 704:, :] = 1.0
+    img_b2[0, :, :, 512:] = 1.0
+    # PatchMerger1x2 stride is (8, 16) -> (1408/8=176, 1024/16=64); content0 -> (88, 32)
+    feat_b2 = torch.randn((2, 64, 176, 64), dtype=torch.float32)
+    with torch.no_grad():
+        tok_b2, coords_b2, info_b2 = net.encoder.router(
+            feat_b2,
+            images=img_b2,
+            content_hw_px=torch.tensor([[704, 512], [1408, 1024]], dtype=torch.long),
+        )
+        tok_b1, coords_b1, info_b1 = net.encoder.router(
+            feat_b2[:1, :, :88, :32],
+            images=img_b2[:1, :, :704, :512],
+            content_hw_px=torch.tensor([[704, 512]], dtype=torch.long),
+        )
+    vlen0 = int(info_b2["enc_valid_len"][0].item())
+    assert vlen0 == tok_b1.shape[1], f"valid len mismatch: {vlen0} vs {tok_b1.shape[1]}"
+    assert torch.allclose(tok_b2[0, :vlen0], tok_b1[0], atol=1e-4)
+    assert torch.allclose(coords_b2[0, :vlen0], coords_b1[0], atol=1e-4)
+
+    # 4. strip_aux_heads(strip_bd3=True, strip_mtp=False)
+    net.strip_aux_heads(strip_bd3=True, strip_mtp=False)
+    assert not hasattr(net, "bd3_repair_head")
+    assert hasattr(net.encoder, "prose_layout_head")
+    assert net.sys_count_head is not None
+    assert len(net.mtp_heads) == 3
+
+    # 5. iter_recipe enforces --max-mem-tokens 4096 for v3_rebalanced_140m
+    flags_out, _ = iter_recipe.apply_platform(
+        {"--preset": "v3_rebalanced_140m", "--aniso-patch-merger": True},
+        "local",
+    )
+    assert flags_out["--max-mem-tokens"] == 4096

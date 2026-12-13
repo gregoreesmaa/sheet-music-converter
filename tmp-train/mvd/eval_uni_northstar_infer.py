@@ -28,6 +28,7 @@ if str(_THIS_DIR) not in sys.path:
 
 from PIL import Image
 
+import band_tiler
 import bekern_full
 import decode_flags
 import eval_northstar_runner as ns_runner
@@ -468,6 +469,27 @@ def build_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
         help="Opt-in EXP-V3-10 Phase A 3-band 2D bilinear staff-grid dewarp (replaces 1D dewarp; auto-skips flat pages).",
     )
     ap.add_argument(
+        "--gated-no-dewarp",
+        dest="gated_no_dewarp",
+        action="store_true",
+        default=False,
+        help="Layer-4 1-retry rescue without dewarp when emitted_sys < predicted_sys_count (default: False).",
+    )
+    ap.add_argument(
+        "--no-cudnn",
+        dest="no_cudnn",
+        action="store_true",
+        default=(sys.platform == "win32"),
+        help="Disable cuDNN (default: True on Windows to avoid cuDNN 9.10 shape recompilation stalls).",
+    )
+    ap.add_argument(
+        "--use-cudnn",
+        dest="use_cudnn",
+        action="store_true",
+        default=False,
+        help="Explicitly re-enable cuDNN even on Windows.",
+    )
+    ap.add_argument(
         "--router-percentile-border-thr",
         "--percentile-border-gate",
         dest="router_percentile_border_thr",
@@ -528,6 +550,15 @@ def build_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
             "Zero-heuristic eval mode: disables ALL DecodeGuardConfig logit overrides, "
             "truncate_duplicate_trailing_systems, oemer dewarp, min_max_dim upscaling, "
             "struct_mbr, mode_gate_thresh (sets 0.0), and UTF-8 text cycle breakers, leaving pure model + syntactic FSA only."
+        ),
+    )
+    ap.add_argument(
+        "--two-gear",
+        action="store_true",
+        default=False,
+        help=(
+            "Opt-in Two-Gear gutter-partitioned Mode-A/Mode-B band tiling & stitching "
+            "(default: False so Gear-1 single-pass eval is unchanged)."
         ),
     )
     ap.add_argument(
@@ -632,7 +663,8 @@ def main() -> int:
         tempfile.tempdir = _tmp_base
     args = build_args()
     E.apply_raw_decode_overrides(args)
-    torch.backends.cudnn.enabled = False
+    if bool(getattr(args, "no_cudnn", sys.platform == "win32")) and not bool(getattr(args, "use_cudnn", False)):
+        torch.backends.cudnn.enabled = False
     device = torch.device(args.device)
     allow_py_fallback = bool(getattr(args, "allow_py_fallback", False))
     rust_bin = find_assembly_serialize_bin()
@@ -689,6 +721,10 @@ def main() -> int:
         flush=True,
     )
     dec_args = SimpleNamespace(
+        max_dim=int(args.max_dim),
+        min_max_dim=int(args.min_max_dim),
+        area_budget=bool(getattr(args, "area_budget", False)),
+        area_budget_max_edge=int(getattr(args, "area_budget_max_edge", 2048) or 2048),
         max_len=int(args.max_len),
         use_grammar=True,
         strict_grammar=False,
@@ -732,6 +768,7 @@ def main() -> int:
     use_crop_dark_borders = bool(getattr(args, "crop_dark_borders", False))
     use_auto_bg_flat = bool(getattr(args, "auto_bg_flat", False))
     use_dewarp_2d_3band = bool(getattr(args, "dewarp_2d_3band", False))
+    use_gated_no_dewarp = bool(getattr(args, "gated_no_dewarp", False))
     use_router_pbt = bool(getattr(args, "router_percentile_border_thr", False))
     t0 = time.perf_counter()
     newly_decoded = 0
@@ -776,6 +813,7 @@ def main() -> int:
             with Image.open(rec["image_path"]) as raw_im:
                 work_rgb = raw_im.convert("RGB")
             pre_meta: Dict[str, Any] = {}
+            pre_dewarp_rgb = None
             if not bool(getattr(args, "raw_decode", False)):
                 if use_crop_dark_borders:
                     work_rgb, cb_meta = preprocess_dewarp.crop_dark_borders(
@@ -785,6 +823,8 @@ def main() -> int:
                 if use_auto_bg_flat:
                     work_rgb, bgf_meta = struct_mbr.auto_bg_flat_rgb(work_rgb)
                     pre_meta["auto_bg_flat"] = bgf_meta
+                if use_gated_no_dewarp:
+                    pre_dewarp_rgb = work_rgb.copy()
                 if use_dewarp_2d_3band:
                     work_rgb, dw2_meta = preprocess_dewarp.oemer_staffline_2d_bilinear_dewarp(
                         work_rgb, deskew_min_angle_deg=1.0
@@ -794,28 +834,106 @@ def main() -> int:
                     work_rgb, _ = preprocess_dewarp.oemer_staffline_vertical_dewarp(
                         work_rgb, deskew_min_angle_deg=1.0
                     )
-            pil_im = uni_omr._resize_fullpage_pil(
-                work_rgb,
-                int(args.max_dim),
-                min_max_dim=int(args.min_max_dim),
-                area_budget=bool(getattr(args, "area_budget", False)),
-                max_edge=int(getattr(args, "area_budget_max_edge", 2048) or 2048),
-            )
-            pass1_cand = _decode_view_candidate(
-                view_name="orig",
-                pil_im=pil_im,
-                model=model,
-                cfg=cfg,
-                dec_args=dec_args,
-                device=device,
-                eos_id=eos_id,
-                all_rest_gate=bool(args.all_rest_gate),
-                compute_logprob=use_struct_mbr,
-                mem_blank=mem_blank_cached,
-            )
+            if bool(getattr(args, "two_gear", False)):
+                tg_res = E.decode_two_gear_page(
+                    work_rgb=work_rgb,
+                    model=model,
+                    cfg=cfg,
+                    args=dec_args,
+                    device=device,
+                    use_bf16=(device.type == "cuda"),
+                    eos_id=eos_id,
+                    compute_logprob=use_struct_mbr,
+                    mem_blank=mem_blank_cached,
+                )
+                pre_meta["two_gear"] = tg_res.get("two_gear_meta")
+                tg_toks = list(tg_res["tokens"])
+                if bool(args.all_rest_gate):
+                    tg_toks, _ = decode_flags.filter_all_rest_systems(tg_toks)
+                skip_dup_trunc = bool(getattr(dec_args, "raw_decode", False))
+                tg_toks_clean = list(tg_toks) if skip_dup_trunc else E.truncate_duplicate_trailing_systems(tg_toks)
+                tg_hyp_toks, _ = E.stitch_uni_tokens(tg_toks_clean, skip_dup_sys_trunc=skip_dup_trunc)
+                tg_pf = decode_flags.decode_flags(hit_eos=bool(tg_res["hit_eos"]), hyp_toks=tg_hyp_toks)
+                tg_pf["rest_bar_hyp_unreferenced"] = int(tg_pf.get("rest_bar_hyp", 0) or 0)
+                tg_pf["rest_bar_excess_unreferenced"] = True
+                tg_mtp = tg_res.get("mtp_stats")
+                tg_aux = tg_res.get("aux_out") or {}
+                pass1_cand = {
+                    "view": "two_gear",
+                    "toks": tg_toks_clean,
+                    "hyp_toks": tg_hyp_toks,
+                    "hit_eos": bool(tg_res["hit_eos"]),
+                    "mean_logprob": tg_res.get("mean_logprob"),
+                    "mtp_acc": (
+                        float(tg_mtp["acceptance_rate"])
+                        if isinstance(tg_mtp, dict) and tg_mtp.get("acceptance_rate") is not None
+                        else None
+                    ),
+                    "sys_count_pred": tg_aux.get("sys_count_pred"),
+                    "rewind_telemetry": tg_aux.get("rewind_telemetry"),
+                    "emitted_sys": struct_mbr.count_emitted_systems(tg_toks_clean),
+                    "rest_bar_excess": int(tg_pf.get("rest_bar_excess", 0) or 0),
+                    "rest_bar_excess_unreferenced": True,
+                    "pf": tg_pf,
+                }
+            else:
+                pil_im = uni_omr._resize_fullpage_pil(
+                    work_rgb,
+                    int(args.max_dim),
+                    min_max_dim=int(args.min_max_dim),
+                    area_budget=bool(getattr(args, "area_budget", False)),
+                    max_edge=int(getattr(args, "area_budget_max_edge", 2048) or 2048),
+                )
+                pass1_cand = _decode_view_candidate(
+                    view_name="orig",
+                    pil_im=pil_im,
+                    model=model,
+                    cfg=cfg,
+                    dec_args=dec_args,
+                    device=device,
+                    eos_id=eos_id,
+                    all_rest_gate=bool(args.all_rest_gate),
+                    compute_logprob=use_struct_mbr,
+                    mem_blank=mem_blank_cached,
+                )
             selected_cand = pass1_cand
             toks_clean = pass1_cand["toks"]
             pf = dict(pass1_cand["pf"])
+            if pre_dewarp_rgb is not None:
+                _p_sys = pf.get("sys_count_pred")
+                _e_sys = int(pf.get("n_sys", 0) or 0)
+                if _p_sys is not None and float(_p_sys) >= 1.5 and _e_sys < int(round(float(_p_sys))):
+                    _retry_pil = uni_omr._resize_fullpage_pil(
+                        pre_dewarp_rgb,
+                        int(args.max_dim),
+                        min_max_dim=int(args.min_max_dim),
+                        area_budget=bool(getattr(args, "area_budget", False)),
+                        max_edge=int(getattr(args, "area_budget_max_edge", 2048) or 2048),
+                    )
+                    _retry_cand = _decode_view_candidate(
+                        view_name="no_dewarp_retry",
+                        pil_im=_retry_pil,
+                        model=model,
+                        cfg=cfg,
+                        dec_args=dec_args,
+                        device=device,
+                        eos_id=eos_id,
+                        all_rest_gate=bool(args.all_rest_gate),
+                        compute_logprob=use_struct_mbr,
+                        mem_blank=mem_blank_cached,
+                    )
+                    _r_sys = int(_retry_cand["pf"].get("n_sys", 0) or 0)
+                    pre_meta["gated_no_dewarp_retry"] = {
+                        "triggered": True,
+                        "orig_sys": _e_sys,
+                        "retry_sys": _r_sys,
+                        "pred_sys": round(float(_p_sys), 2),
+                        "adopted": bool(_r_sys > _e_sys),
+                    }
+                    if _r_sys > _e_sys:
+                        selected_cand = _retry_cand
+                        toks_clean = _retry_cand["toks"]
+                        pf = dict(_retry_cand["pf"])
             if use_struct_mbr:
                 if struct_mbr.should_trigger_struct_mbr(
                     pass1_cand, rest_bar_excess_unreferenced=True

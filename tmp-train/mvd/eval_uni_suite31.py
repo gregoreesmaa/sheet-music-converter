@@ -46,6 +46,7 @@ if str(_THIS_DIR) not in sys.path:
     sys.path.insert(0, str(_THIS_DIR))
 
 import bekern_full  # noqa: E402
+import band_tiler  # noqa: E402
 import decode_flags as _dflags  # noqa: E402
 import data  # noqa: E402
 import eval_sys_gate as esg  # noqa: E402
@@ -53,6 +54,7 @@ import grammar  # noqa: E402
 import preprocess_archival  # noqa: E402
 import bar_kv_rewind  # noqa: E402
 import preprocess_dewarp  # noqa: E402
+import staff_space_norm  # noqa: E402
 import struct_mbr  # noqa: E402
 import twopass_system_crop  # noqa: E402
 import uni_omr  # noqa: E402
@@ -1098,6 +1100,8 @@ def apply_raw_decode_overrides(args: Any, model: Optional[Any] = None) -> bool:
         args.auto_bg_flat = False
     if hasattr(args, "dewarp_2d_3band"):
         args.dewarp_2d_3band = False
+    if hasattr(args, "gated_no_dewarp"):
+        args.gated_no_dewarp = False
     if hasattr(args, "router_percentile_border_thr"):
         args.router_percentile_border_thr = False
     if hasattr(args, "bar_kv_rewind"):
@@ -3948,6 +3952,258 @@ def _run_bekern_decode_cli(
     return (p_dec.returncode == 0) and hyp_notes.exists(), int(p_dec.returncode)
 
 
+def _estimate_staff_centers_for_two_gear(work_rgb: Image.Image, sp_px: float) -> List[float]:
+    """Fast 5-line comb-filter staff center detector on horizontal darkness projection."""
+    import numpy as np
+
+    if sp_px <= 1.0:
+        return []
+    gray = np.asarray(work_rgb.convert("L"), dtype=np.float32)
+    h, w = gray.shape
+    if h < int(round(6.0 * sp_px)) or w < 16:
+        return []
+    # Crop outer 8% horizontal margins to suppress desk borders/spines
+    x0 = int(round(w * 0.08))
+    x1 = max(x0 + 1, int(round(w * 0.92)))
+    dark = np.clip(255.0 - gray[:, x0:x1], 0.0, 255.0)
+    proj = dark.mean(axis=1)
+    # 5-line comb response centered at y: lines at y - 2*sp, y - sp, y, y + sp, y + 2*sp
+    r2 = int(round(2.0 * sp_px))
+    r1 = int(round(1.0 * sp_px))
+    if r2 <= 0 or h <= 2 * r2 + 1:
+        return []
+    ys = np.arange(r2, h - r2)
+    comb = (
+        proj[ys - r2]
+        + proj[ys - r1]
+        + proj[ys]
+        + proj[ys + r1]
+        + proj[ys + r2]
+    ) / 5.0
+    thr = float(np.mean(comb) + 0.75 * np.std(comb))
+    min_sep = max(int(round(4.5 * sp_px)), 8)
+    peaks: List[float] = []
+    # Local maxima above threshold with greedy NMS by comb strength
+    order = np.argsort(comb)[::-1]
+    for idx in order:
+        val = float(comb[idx])
+        if val < thr:
+            break
+        y_pos = float(ys[idx])
+        if all(abs(y_pos - p) >= min_sep for p in peaks):
+            peaks.append(y_pos)
+    peaks.sort()
+    return peaks
+
+
+def decode_two_gear_page(
+    *,
+    work_rgb: Image.Image,
+    model: Any,
+    cfg: Any,
+    args: Any,
+    device: torch.device,
+    use_bf16: bool,
+    eos_id: int,
+    beam_size: int = 1,
+    beam_length_penalty: float = 0.6,
+    measure_beam_size: int = 1,
+    measure_beam_cap: int = 4,
+    measure_beam_lp: float = 2.0,
+    measure_beam_max_window: int = 64,
+    compute_logprob: bool = False,
+    ilms_alpha: float = 0.0,
+    ilms_conf_thr: float = 0.85,
+    mem_blank: Optional[Any] = None,
+    prev_state: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Two-Gear page decoder using gutter-partitioned Mode-A / Mode-B band planning & stitching."""
+    max_dim = int(getattr(args, "max_dim", 1536) or 1536)
+    sp_px, sp_conf = staff_space_norm.estimate_staff_space_px(work_rgb)
+    staff_centers = _estimate_staff_centers_for_two_gear(work_rgb, sp_px) if sp_conf >= 0.25 else []
+    plan = band_tiler.plan_two_mode_bands(
+        work_rgb,
+        staff_centers,
+        sp_px if sp_px > 0.0 else 12.0,
+        max_band_h=max_dim,
+    )
+
+    if len(plan.bands) <= 1:
+        pil_im = uni_omr._resize_fullpage_pil(
+            work_rgb,
+            max_dim,
+            min_max_dim=int(getattr(args, "min_max_dim", 0) or 0),
+            area_budget=bool(getattr(args, "area_budget", False)),
+            max_edge=int(getattr(args, "area_budget_max_edge", 2048) or 2048),
+        )
+        img_t = uni_omr._pil_to_chw_tensor(pil_im).unsqueeze(0).to(device)
+        aux_out: Dict[str, Any] = {}
+        seq, mtp_stats, elapsed, mean_lp = _decode_single_view(
+            model=model,
+            cfg=cfg,
+            img_t=img_t,
+            args=args,
+            device=device,
+            use_bf16=use_bf16,
+            beam_size=beam_size,
+            beam_length_penalty=beam_length_penalty,
+            measure_beam_size=measure_beam_size,
+            measure_beam_cap=measure_beam_cap,
+            measure_beam_lp=measure_beam_lp,
+            measure_beam_max_window=measure_beam_max_window,
+            compute_logprob=compute_logprob,
+            ilms_alpha=ilms_alpha,
+            ilms_conf_thr=ilms_conf_thr,
+            mem_blank=mem_blank,
+            aux_out=aux_out,
+        )
+        seq_ids = seq[0].detach().cpu().tolist()
+        del img_t, seq
+        raw_toks = decode_uni_compat(
+            seq_ids,
+            vocab_size=int(cfg.vocab_size),
+            skip_special=True,
+            text_spans=aux_out.get("text_spans"),
+        )
+        hit_eos = eos_id in seq_ids[1:]
+        if not hit_eos:
+            raw_toks = trim_truncated_tokens(raw_toks, vocab_size=int(cfg.vocab_size))
+        return {
+            "tokens": raw_toks,
+            "hit_eos": hit_eos,
+            "mtp_stats": mtp_stats,
+            "elapsed": elapsed,
+            "mean_logprob": mean_lp,
+            "aux_out": aux_out,
+            "two_gear_meta": {
+                "gear": 1,
+                "n_bands": len(plan.bands),
+                "sp_px": round(float(sp_px), 2),
+                "sp_conf": round(float(sp_conf), 3),
+                "n_staves": len(staff_centers),
+            },
+        }
+
+    band_records: List[Dict[str, Any]] = []
+    total_elapsed = 0.0
+    all_hit_eos = True
+    last_mtp_stats: Optional[Dict[str, Any]] = None
+    last_aux_out: Dict[str, Any] = {}
+    lps: List[float] = []
+
+    for b in plan.bands:
+        band_prev_state = (
+            band_tiler.slice_prev_state_for_band(prev_state, b.staff_start, b.staff_end)
+            if prev_state
+            else None
+        )
+        crop_im = band_tiler.crop_band_image(work_rgb, (b.y0, b.y1, b.band_idx, b.is_last))
+        band_pil = uni_omr._resize_fullpage_pil(
+            crop_im,
+            max_dim,
+            min_max_dim=int(getattr(args, "min_max_dim", 0) or 0),
+            area_budget=bool(getattr(args, "area_budget", False)),
+            max_edge=int(getattr(args, "area_budget_max_edge", 2048) or 2048),
+        )
+        img_t = uni_omr._pil_to_chw_tensor(band_pil).unsqueeze(0).to(device)
+        b_aux: Dict[str, Any] = {}
+        if band_prev_state:
+            b_aux["prev_state"] = band_prev_state
+        seq, mtp_stats, elapsed, mean_lp = _decode_single_view(
+            model=model,
+            cfg=cfg,
+            img_t=img_t,
+            args=args,
+            device=device,
+            use_bf16=use_bf16,
+            beam_size=beam_size,
+            beam_length_penalty=beam_length_penalty,
+            measure_beam_size=measure_beam_size,
+            measure_beam_cap=measure_beam_cap,
+            measure_beam_lp=measure_beam_lp,
+            measure_beam_max_window=measure_beam_max_window,
+            compute_logprob=compute_logprob,
+            ilms_alpha=ilms_alpha,
+            ilms_conf_thr=ilms_conf_thr,
+            mem_blank=mem_blank,
+            aux_out=b_aux,
+        )
+        seq_ids = seq[0].detach().cpu().tolist()
+        del img_t, seq
+        b_toks = decode_uni_compat(
+            seq_ids,
+            vocab_size=int(cfg.vocab_size),
+            skip_special=True,
+            text_spans=b_aux.get("text_spans"),
+        )
+        b_eos = eos_id in seq_ids[1:]
+        if not b_eos:
+            b_toks = trim_truncated_tokens(b_toks, vocab_size=int(cfg.vocab_size))
+        all_hit_eos = all_hit_eos and b_eos
+        total_elapsed += float(elapsed)
+        last_mtp_stats = mtp_stats
+        last_aux_out = b_aux
+        if mean_lp is not None:
+            lps.append(float(mean_lp))
+        band_records.append(
+            {
+                "tokens": b_toks,
+                "y0": b.y0,
+                "y1": b.y1,
+                "mode": b.mode,
+                "sys_indices": b.sys_indices,
+                "staff_start": b.staff_start,
+                "staff_end": b.staff_end,
+                "ca_xy_stats": b_aux.get("ca_xy_stats"),
+            }
+        )
+
+    # Collapse consecutive Mode-A bands belonging to the same tall system via stitch_mode_a_bands,
+    # then stitch all systems across the page via stitch_mode_b_bands.
+    mode_b_inputs: List[Dict[str, Any]] = []
+    idx = 0
+    while idx < len(band_records):
+        rec = band_records[idx]
+        if rec["mode"] == "mode_a":
+            sys_key = rec["sys_indices"]
+            grp = [rec]
+            idx += 1
+            while idx < len(band_records) and band_records[idx]["mode"] == "mode_a" and band_records[idx]["sys_indices"] == sys_key:
+                grp.append(band_records[idx])
+                idx += 1
+            stitched_a = band_tiler.stitch_mode_a_bands(grp)
+            mode_b_inputs.append(
+                {
+                    "tokens": stitched_a.split(),
+                    "y0": grp[0]["y0"],
+                    "y1": grp[-1]["y1"],
+                    "ca_xy_stats": None,
+                }
+            )
+        else:
+            mode_b_inputs.append(rec)
+            idx += 1
+
+    stitched_page = band_tiler.stitch_mode_b_bands(mode_b_inputs)
+    stitched_toks = stitched_page.split() if stitched_page else []
+    return {
+        "tokens": stitched_toks,
+        "hit_eos": all_hit_eos,
+        "mtp_stats": last_mtp_stats,
+        "elapsed": total_elapsed,
+        "mean_logprob": (sum(lps) / len(lps)) if lps else None,
+        "aux_out": last_aux_out,
+        "two_gear_meta": {
+            "gear": 2,
+            "n_bands": len(plan.bands),
+            "modes": [b.mode for b in plan.bands],
+            "sp_px": round(float(sp_px), 2),
+            "sp_conf": round(float(sp_conf), 3),
+            "n_staves": len(staff_centers),
+        },
+    }
+
+
 def evaluate_suite31(args: argparse.Namespace) -> Dict[str, Any]:
     if not Path(esg.ASER).is_file():
         raise FileNotFoundError(
@@ -3992,6 +4248,7 @@ def evaluate_suite31(args: argparse.Namespace) -> Dict[str, Any]:
     measure_beam_lp = float(getattr(args, "measure_beam_lp", 2.0))
     measure_beam_max_window = int(getattr(args, "measure_beam_max_window", 64))
     use_oemer_dewarp = bool(getattr(args, "oemer_dewarp", False))
+    use_gated_no_dewarp = bool(getattr(args, "gated_no_dewarp", False))
     use_crop_dark_borders = bool(getattr(args, "crop_dark_borders", False))
     use_auto_bg_flat = bool(getattr(args, "auto_bg_flat", False))
     use_dewarp_2d_3band = bool(getattr(args, "dewarp_2d_3band", False))
@@ -4213,6 +4470,7 @@ def evaluate_suite31(args: argparse.Namespace) -> Dict[str, Any]:
                 if use_sepia_contrast_boost:
                     work_rgb, sc_meta = preprocess_archival.sepia_contrast_boost(work_rgb)
                     pre_meta["sepia_contrast_boost"] = sc_meta
+                pre_dewarp_rgb = work_rgb.copy() if (use_gated_no_dewarp and (use_dewarp_2d_3band or use_oemer_dewarp)) else None
                 if use_dewarp_2d_3band:
                     work_rgb, dw2_meta = preprocess_dewarp.oemer_staffline_2d_bilinear_dewarp(work_rgb)
                     pre_meta["dewarp_2d_3band"] = dw2_meta
@@ -4251,6 +4509,74 @@ def evaluate_suite31(args: argparse.Namespace) -> Dict[str, Any]:
                         pred_raw_toks,
                         skip_dup_sys_trunc=bool(getattr(args, "skip_dup_sys_trunc", False)),
                     )
+                    # Layer-4 1-retry gated_no_dewarp: if dewarp was applied and emitted_sys < predicted_sys_count,
+                    # retry once on the pre-dewarp image and keep retry iff it recovers more systems.
+                    _pred_sys_cnt = decode_aux_out.get("sys_count_pred")
+                    if (
+                        pre_dewarp_rgb is not None
+                        and _pred_sys_cnt is not None
+                        and float(_pred_sys_cnt) >= 1.5
+                        and int(n_sys) < int(round(float(_pred_sys_cnt)))
+                    ):
+                        _retry_pil = uni_omr._resize_fullpage_pil(
+                            pre_dewarp_rgb,
+                            int(target_dim),
+                            min_max_dim=int(getattr(args, "min_max_dim", 0) or 0),
+                            area_budget=bool(getattr(args, "area_budget", False)),
+                            max_edge=int(getattr(args, "area_budget_max_edge", 2048) or 2048),
+                        )
+                        _retry_t = uni_omr._pil_to_chw_tensor(_retry_pil).unsqueeze(0).to(device)
+                        _retry_aux: Dict[str, Any] = {}
+                        _r_seq, _r_mtp, _r_el, _ = _decode_single_view(
+                            model=model,
+                            cfg=cfg,
+                            img_t=_retry_t,
+                            args=args,
+                            device=device,
+                            use_bf16=use_bf16,
+                            beam_size=beam_size,
+                            beam_length_penalty=beam_length_penalty,
+                            measure_beam_size=measure_beam_size,
+                            measure_beam_cap=measure_beam_cap,
+                            measure_beam_lp=measure_beam_lp,
+                            measure_beam_max_window=measure_beam_max_window,
+                            compute_logprob=False,
+                            ilms_alpha=ilms_alpha,
+                            ilms_conf_thr=ilms_conf_thr,
+                            mem_blank=mem_blank_cached,
+                            aux_out=_retry_aux,
+                        )
+                        _r_ids = _r_seq[0].detach().cpu().tolist()
+                        del _retry_t, _r_seq
+                        _r_toks = decode_uni_compat(
+                            _r_ids,
+                            vocab_size=int(cfg.vocab_size),
+                            skip_special=True,
+                            text_spans=_retry_aux.get("text_spans"),
+                        )
+                        _r_eos = eos_id in _r_ids[1:]
+                        if not _r_eos:
+                            _r_toks = trim_truncated_tokens(_r_toks, vocab_size=int(cfg.vocab_size))
+                        if bool(getattr(args, "all_rest_gate", False)):
+                            _r_toks, _ = _dflags.filter_all_rest_systems(_r_toks)
+                        _r_hyp, _r_nsys = stitch_uni_tokens(
+                            _r_toks,
+                            skip_dup_sys_trunc=bool(getattr(args, "skip_dup_sys_trunc", False)),
+                        )
+                        pre_meta["gated_no_dewarp_retry"] = {
+                            "triggered": True,
+                            "orig_sys": int(n_sys),
+                            "retry_sys": int(_r_nsys),
+                            "pred_sys": round(float(_pred_sys_cnt), 2),
+                            "adopted": bool(_r_nsys > n_sys),
+                        }
+                        if _r_nsys > n_sys:
+                            pred_raw_toks = _r_toks
+                            hyp_page_toks = _r_hyp
+                            n_sys = _r_nsys
+                            page_hit_eos = _r_eos
+                            mtp_stats = _r_mtp
+                            elapsed += _r_el
 
                     hyp_txt = workdir / f"uni-{slug}-{domain}-hyp-bekern.txt"
                     hyp_txt.write_text(" ".join(hyp_page_toks) + "\n", encoding="utf-8")
@@ -4262,6 +4588,49 @@ def evaluate_suite31(args: argparse.Namespace) -> Dict[str, Any]:
                         _tp_dec_cmd.append("--lenient")
                     bekern_decode_ok, dec_rc = _run_bekern_decode_cli(
                         _tp_dec_cmd, hyp_notes, timeout=30
+                    )
+                elif bool(getattr(args, "two_gear", False)):
+                    tg_res = decode_two_gear_page(
+                        work_rgb=work_rgb,
+                        model=model,
+                        cfg=cfg,
+                        args=args,
+                        device=device,
+                        use_bf16=use_bf16,
+                        eos_id=eos_id,
+                        beam_size=beam_size,
+                        beam_length_penalty=beam_length_penalty,
+                        measure_beam_size=measure_beam_size,
+                        measure_beam_cap=measure_beam_cap,
+                        measure_beam_lp=measure_beam_lp,
+                        measure_beam_max_window=measure_beam_max_window,
+                        compute_logprob=False,
+                        ilms_alpha=ilms_alpha,
+                        ilms_conf_thr=ilms_conf_thr,
+                        mem_blank=mem_blank_cached,
+                    )
+                    pred_raw_toks = list(tg_res["tokens"])
+                    page_hit_eos = bool(tg_res["hit_eos"])
+                    mtp_stats = tg_res["mtp_stats"]
+                    elapsed = float(tg_res["elapsed"])
+                    decode_aux_out.update(tg_res.get("aux_out") or {})
+                    pre_meta["two_gear"] = tg_res.get("two_gear_meta")
+                    if bool(getattr(args, "all_rest_gate", False)):
+                        pred_raw_toks, _ = _dflags.filter_all_rest_systems(pred_raw_toks)
+                    hyp_page_toks, n_sys = stitch_uni_tokens(
+                        pred_raw_toks,
+                        skip_dup_sys_trunc=bool(getattr(args, "skip_dup_sys_trunc", False)),
+                    )
+                    hyp_txt = workdir / f"uni-{slug}-{domain}-hyp-bekern.txt"
+                    hyp_txt.write_text(" ".join(hyp_page_toks) + "\n", encoding="utf-8")
+                    hyp_notes = workdir / f"uni-{slug}-{domain}-hyp-notes.json"
+                    _tg_dec_cmd = [
+                        esg.ASER, "bekern-decode", "--input", str(hyp_txt), "--out", str(hyp_notes),
+                    ]
+                    if _is_bekern_full_vocab(int(cfg.vocab_size)) or bool(getattr(cfg, "bekern_full", False)):
+                        _tg_dec_cmd.append("--lenient")
+                    bekern_decode_ok, dec_rc = _run_bekern_decode_cli(
+                        _tg_dec_cmd, hyp_notes, timeout=30
                     )
                 elif not tta_scales:
                     if use_unitsize_norm:
@@ -4349,6 +4718,74 @@ def evaluate_suite31(args: argparse.Namespace) -> Dict[str, Any]:
                         pred_raw_toks,
                         skip_dup_sys_trunc=bool(getattr(args, "skip_dup_sys_trunc", False)),
                     )
+                    # Layer-4 1-retry gated_no_dewarp: if dewarp was applied and emitted_sys < predicted_sys_count,
+                    # retry once on the pre-dewarp image and keep retry iff it recovers more systems.
+                    _pred_sys_cnt = decode_aux_out.get("sys_count_pred")
+                    if (
+                        pre_dewarp_rgb is not None
+                        and _pred_sys_cnt is not None
+                        and float(_pred_sys_cnt) >= 1.5
+                        and int(n_sys) < int(round(float(_pred_sys_cnt)))
+                    ):
+                        _retry_pil = uni_omr._resize_fullpage_pil(
+                            pre_dewarp_rgb,
+                            int(target_dim),
+                            min_max_dim=int(getattr(args, "min_max_dim", 0) or 0),
+                            area_budget=bool(getattr(args, "area_budget", False)),
+                            max_edge=int(getattr(args, "area_budget_max_edge", 2048) or 2048),
+                        )
+                        _retry_t = uni_omr._pil_to_chw_tensor(_retry_pil).unsqueeze(0).to(device)
+                        _retry_aux: Dict[str, Any] = {}
+                        _r_seq, _r_mtp, _r_el, _ = _decode_single_view(
+                            model=model,
+                            cfg=cfg,
+                            img_t=_retry_t,
+                            args=args,
+                            device=device,
+                            use_bf16=use_bf16,
+                            beam_size=beam_size,
+                            beam_length_penalty=beam_length_penalty,
+                            measure_beam_size=measure_beam_size,
+                            measure_beam_cap=measure_beam_cap,
+                            measure_beam_lp=measure_beam_lp,
+                            measure_beam_max_window=measure_beam_max_window,
+                            compute_logprob=False,
+                            ilms_alpha=ilms_alpha,
+                            ilms_conf_thr=ilms_conf_thr,
+                            mem_blank=mem_blank_cached,
+                            aux_out=_retry_aux,
+                        )
+                        _r_ids = _r_seq[0].detach().cpu().tolist()
+                        del _retry_t, _r_seq
+                        _r_toks = decode_uni_compat(
+                            _r_ids,
+                            vocab_size=int(cfg.vocab_size),
+                            skip_special=True,
+                            text_spans=_retry_aux.get("text_spans"),
+                        )
+                        _r_eos = eos_id in _r_ids[1:]
+                        if not _r_eos:
+                            _r_toks = trim_truncated_tokens(_r_toks, vocab_size=int(cfg.vocab_size))
+                        if bool(getattr(args, "all_rest_gate", False)):
+                            _r_toks, _ = _dflags.filter_all_rest_systems(_r_toks)
+                        _r_hyp, _r_nsys = stitch_uni_tokens(
+                            _r_toks,
+                            skip_dup_sys_trunc=bool(getattr(args, "skip_dup_sys_trunc", False)),
+                        )
+                        pre_meta["gated_no_dewarp_retry"] = {
+                            "triggered": True,
+                            "orig_sys": int(n_sys),
+                            "retry_sys": int(_r_nsys),
+                            "pred_sys": round(float(_pred_sys_cnt), 2),
+                            "adopted": bool(_r_nsys > n_sys),
+                        }
+                        if _r_nsys > n_sys:
+                            pred_raw_toks = _r_toks
+                            hyp_page_toks = _r_hyp
+                            n_sys = _r_nsys
+                            page_hit_eos = _r_eos
+                            mtp_stats = _r_mtp
+                            elapsed += _r_el
 
                     hyp_txt = workdir / f"uni-{slug}-{domain}-hyp-bekern.txt"
                     hyp_txt.write_text(" ".join(hyp_page_toks) + "\n", encoding="utf-8")
@@ -4837,6 +5274,13 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Opt-in EXP-V3-10 Phase A 3-band 2D bilinear staff-grid dewarp (rectifies 2D arcs & keystone; auto-skips flat pages)",
     )
     ap.add_argument(
+        "--gated-no-dewarp",
+        dest="gated_no_dewarp",
+        action="store_true",
+        default=False,
+        help="Layer-4 1-retry rescue without dewarp when emitted_sys < predicted_sys_count (default: False)",
+    )
+    ap.add_argument(
         "--router-percentile-border-thr",
         "--percentile-border-gate",
         dest="router_percentile_border_thr",
@@ -5085,6 +5529,15 @@ def build_arg_parser() -> argparse.ArgumentParser:
             "Zero-heuristic eval mode: disables ALL DecodeGuardConfig logit overrides, "
             "truncate_duplicate_trailing_systems, oemer dewarp, min_max_dim upscaling, "
             "mode_gate_conf_thresh (sets 0.0), and UTF-8 text cycle breakers, leaving pure model + syntactic FSA only."
+        ),
+    )
+    ap.add_argument(
+        "--two-gear",
+        action="store_true",
+        default=False,
+        help=(
+            "Opt-in Two-Gear gutter-partitioned Mode-A/Mode-B band tiling & stitching "
+            "(default: False so Gear-1 single-pass eval is unchanged)."
         ),
     )
     ap.add_argument(

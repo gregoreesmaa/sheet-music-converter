@@ -208,5 +208,34 @@ class TestFp16Repair(unittest.TestCase):
             feeds={"idx": np.array([1, 3], dtype=np.int64)}, atol=0)
 
 
+    def test_dequantize_linear_not_anchored_and_fp16_kv_io_preserved(self):
+        """Task 3: DequantizeLinear-17 stays FP32->Cast(FP16) (not anchor), ScatterElements is passthrough, FP16 KV IO preserved."""
+        from onnx import numpy_helper
+
+        self.assertNotIn("GroupNormalization", exp._FP16_KEEP_FP32_OPS)
+        self.assertNotIn("InstanceNormalization", exp._FP16_KEEP_FP32_OPS)
+        self.assertNotIn("ScatterElements", exp._FP16_KEEP_FP32_OPS)
+        self.assertIn("ScatterElements", exp._FP16_PASSTHROUGH_OPS)
+        self.assertIn("DequantizeLinear", exp._FP16_KEEP_FP32_OPS)
+
+        # Verify _compress_weights_int8_dequant accepts FLOAT16 Conv weights with scale >= 6.11e-5
+        w_f16 = np.zeros((8, 4, 3, 3), dtype=np.float16)
+        w_f16[0] = np.float16(1e-7)  # would underflow to 0.0 without 6.11e-5 clamp
+        w_f16[1] = np.float16(0.5)
+        graph = helper.make_graph(
+            [helper.make_node("Conv", ["x", "w"], ["y"], name="conv0")],
+            "conv_f16_test",
+            [helper.make_tensor_value_info("x", TensorProto.FLOAT16, [1, 4, 8, 8])],
+            [helper.make_tensor_value_info("y", TensorProto.FLOAT16, [1, 8, 6, 6])],
+            initializer=[numpy_helper.from_array(w_f16, name="w")],
+        )
+        m = helper.make_model(graph, opset_imports=[helper.make_opsetid("", 19)], ir_version=9)
+        n = exp._compress_weights_int8_dequant(m, op_types=("Conv",), min_elems=16)
+        self.assertEqual(n, 1)
+        scale_init = next(i for i in m.graph.initializer if i.name.endswith("_scale"))
+        self.assertEqual(scale_init.data_type, TensorProto.FLOAT16)
+        self.assertGreaterEqual(float(np.min(numpy_helper.to_array(scale_init))), 6.11e-5)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

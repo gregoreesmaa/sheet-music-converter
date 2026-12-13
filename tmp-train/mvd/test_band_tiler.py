@@ -337,3 +337,264 @@ def test_end_to_end_24_staff_tile_and_stitch():
     assert stitched[: len(header)] == header
     assert stitched.count("<schema:full>") == 1
     assert stitched.count("<sys>") == n_systems - 1
+
+
+# ---------------------------------------------------------------------------
+# 4. Task 6: Gutter-Partitioned Two-Mode Planner, GT Slicer, Mode-A & Mode-B
+# ---------------------------------------------------------------------------
+
+
+def _count_staves_in_system(stream: str) -> int:
+    toks = stream.split()
+    # Count clef-* in leading header before first bar/note
+    count = 0
+    for t in toks:
+        if t in ("bar", "bar-double", "bar-light-heavy", "bar-repeat-right", "<staff>"):
+            break
+        if t.startswith("clef-"):
+            count += 1
+    return count
+
+
+def _count_systems(stream: str) -> int:
+    toks = stream.split()
+    if not toks:
+        return 0
+    return toks.count("<sys>") + 1
+
+
+def test_gutter_partition_solo_piano_and_24_staff_conductor():
+    """Pre-band gutter partitioning: absent left-edge barline ink across gap > 2.5*sp_px splits systems."""
+    from band_tiler import plan_two_mode_bands
+
+    # 1) 1-staff solo part (4 systems of 1 staff each, uniform spacing, no left-edge barline ink)
+    solo_centers = [200.0, 420.0, 640.0, 860.0]
+    plan_solo = plan_two_mode_bands(
+        image_meta={"height": 2200, "width": 1600, "left_barline_ink": [False, False, False]},
+        staff_centers=solo_centers,
+        sp_px=12.0,
+        max_band_h=1280,
+    )
+    assert len(plan_solo.systems) == 4
+    assert all(b.mode == "mode_b" for b in plan_solo.bands)
+
+    # 2) 24-staff tall conductor system (continuous left-edge barline ink across all 23 gaps)
+    cond_centers = [140.0 + i * 110.0 for i in range(24)]
+    plan_24 = plan_two_mode_bands(
+        image_meta={"height": 2900, "width": 2000, "left_barline_ink": [True] * 23},
+        staff_centers=cond_centers,
+        sp_px=10.0,
+        max_band_h=1280,
+        staves_per_band=9,
+        overlap_staves=1,
+    )
+    assert len(plan_24.systems) == 1
+    assert plan_24.systems[0].mode == "mode_a"
+    assert len(plan_24.bands) >= 3
+    assert all(b.mode == "mode_a" for b in plan_24.bands)
+    # Adjacent Mode-A bands must overlap by >= 1 staff and cover [0, 24)
+    assert plan_24.bands[0].staff_start == 0
+    assert plan_24.bands[-1].staff_end == 24
+    for prev, curr in zip(plan_24.bands, plan_24.bands[1:]):
+        assert prev.staff_end > curr.staff_start
+
+
+def test_vertical_gt_slicer_and_prev_state_band_slice():
+    """Vertical GT slicer injects active time-* & <part> on bisected brace; prev_state slices per-band."""
+    from band_tiler import TwoModeBandSpec, slice_gt_for_band, slice_prev_state_for_band
+
+    full_score = (
+        "<schema:full> "
+        "<group> brace <part> <part_name> Piano </text_span> "
+        "<staff-def> lines-5 clef-G-2 key-1 time-3-4 "
+        "<staff-def> lines-5 clef-F-4 key-1 "
+        "<part> <part_name> Cello </text_span> "
+        "<staff-def> lines-5 clef-F-4 key-1 "
+        "quarter C 5 <staff> quarter C 3 <staff> quarter G 2 bar "
+        "<sys_lyr> v=1 top @0 bot @1 cel @2 </text_span>"
+    )
+    # Slice [1, 3) which bisects the Piano brace at staff 1
+    band = TwoModeBandSpec(
+        band_idx=1, y0=400, y1=1200, mode="mode_a",
+        sys_indices=(0,), staff_start=1, staff_end=3,
+        is_last=True, y0_norm=0.3, y1_norm=1.0,
+    )
+    sliced = slice_gt_for_band(full_score, band)
+    # Bisected staff 1 must start with <part> <staff-def> and receive injected time-3-4
+    assert "<part> <staff-def> lines-5 clef-F-4 key-1 time-3-4" in sliced
+    # Notes for staff 1 (C 3) and staff 2 (G 2) are remapped to @0 and @1; staff 0's 'top' dropped
+    assert "top" not in sliced
+    assert "bot @0" in sliced
+    assert "cel @1" in sliced
+
+    # Page-2+ <prev_state> band slice
+    prev_state = "<prev_state> clef-G-2 key-1 time-3-4 <staff> clef-F-4 key-1 <staff> clef-C-3 key-1 </prev_state>"
+    sliced_ps = slice_prev_state_for_band(prev_state, staff_start=1, staff_end=3, active_time="time-3-4")
+    assert sliced_ps.startswith("<prev_state>") and sliced_ps.endswith("</prev_state>")
+    assert "clef-G-2" not in sliced_ps
+    assert "clef-F-4" in sliced_ps and "clef-C-3" in sliced_ps
+    assert "time-3-4" in sliced_ps
+
+
+def test_mode_a_24_staff_tempo_beat0_layer3_prune_and_mode_b_strophic():
+    """Review Focus #3: 24-staff Mode-A (beat-0 tempo, overlap L3 prune) + 2x12-staff Mode-B strophic."""
+    from band_tiler import stitch_mode_a_bands, stitch_mode_b_bands
+
+    # Build a 24-staff system tiled into 3 Mode-A bands:
+    #   Band 0: staves 0..8   (9 staves)
+    #   Band 1: staves 8..16  (9 staves, overlaps staff 8)
+    #   Band 2: staves 16..23 (8 staves, overlaps staff 16)
+    def make_mode_a_band(
+        staff_start: int,
+        staff_end: int,
+        *,
+        extra_hallucinated_note_on_first_staff: bool = False,
+        include_largo_beat0: bool = False,
+        include_mid_m1_dir: bool = False,
+        include_bisected_brace: bool = False,
+    ) -> dict:
+        n_st = staff_end - staff_start
+        toks = ["<schema:full>"]
+        for s_local in range(n_st):
+            s_glob = staff_start + s_local
+            if s_glob == 7:
+                toks.extend(["<group>", "brace", "<part>", "<staff-def>", "lines-5", "clef-G-2", "key0", "time-4-4"])
+            elif s_glob == 8 and include_bisected_brace:
+                toks.extend(["<part>", "<staff-def>", "lines-5", "clef-F-4", "key0", "time-4-4"])
+            else:
+                toks.extend(["<part>", "<staff-def>", "lines-5", "clef-G-2", "key0", "time-4-4"])
+        # Measure 1 & Measure 2
+        ca_xy = [[0.05, 0.5, 0.01, 0.01]] * len(toks)
+        for m_idx in range(2):
+            m_x = 0.25 if m_idx == 0 else 0.65
+            for s_local in range(n_st):
+                if s_local > 0:
+                    toks.append("<staff>")
+                    ca_xy.append([m_x, 0.5, 0.01, 0.01])
+                s_glob = staff_start + s_local
+                if m_idx == 0 and s_local == 0 and extra_hallucinated_note_on_first_staff:
+                    # Hallucinated extra note on discarded overlap copy
+                    toks.extend(["quarter", "C", "4", "quarter", "D", "4"])
+                    ca_xy.extend([[m_x, 0.5, 0.01, 0.01]] * 3 + [[m_x + 0.08, 0.5, 0.01, 0.01]] * 3)
+                else:
+                    pitch = "C" if (s_glob % 2 == 0) else "E"
+                    toks.extend(["whole", pitch, "4"])
+                    ca_xy.extend([[m_x, 0.5, 0.01, 0.01]] * 3)
+            toks.append("bar")
+            ca_xy.append([m_x + 0.25, 0.5, 0.01, 0.01])
+
+        # Layer-3 spans
+        # On Band 1's discarded overlap staff 0 (global staff 8), attach a bogus lyric to @0 and @1
+        if extra_hallucinated_note_on_first_staff:
+            toks.extend(["<sys_lyr>", "v=1", "GHOST", "@0", "DUP", "@1", "</text_span>"])
+            ca_xy.extend([[0.25, 0.5, 0.01, 0.01]] * 7)
+        else:
+            # Legitimate v=1 lyric on first staff of Band 0 (Soprano, global staff 0) and Band 2 (Tenor, global staff 17)
+            if staff_start == 0:
+                toks.extend(["<sys_lyr>", "v=1", "Sop", "@0", "</text_span>"])
+                ca_xy.extend([[0.25, 0.5, 0.01, 0.01]] * 5)
+            elif staff_start == 16:
+                # Local staff 1 is global staff 17 -> notehead index 1 in M1
+                toks.extend(["<sys_lyr>", "v=1", "Ten", "@1", "</text_span>"])
+                ca_xy.extend([[0.25, 0.5, 0.01, 0.01]] * 5)
+
+        if include_largo_beat0:
+            # Measure-1 beat-0 <tempo> Largo </text_span> anchored to @0, x in beat-0 start x-zone
+            toks.extend(["<tempo>", "Largo", "@0", "</text_span>"])
+            ca_xy.extend([[0.20, 0.1, 0.01, 0.01]] * 4)
+
+        if include_mid_m1_dir:
+            # Mid-measure mark at x > beat-0 must NOT be pulled back to beat 0.0
+            toks.extend(["<tempo>", "poco", "@1", "</text_span>"])
+            ca_xy.extend([[0.36, 0.1, 0.01, 0.01]] * 4)
+
+        return {
+            "tokens": toks,
+            "ca_xy_stats": ca_xy,
+            "staff_start": staff_start,
+            "staff_end": staff_end,
+            "bisected_brace": include_bisected_brace,
+        }
+
+    bands_24_staves = [
+        make_mode_a_band(0, 9, include_largo_beat0=True),
+        make_mode_a_band(8, 17, extra_hallucinated_note_on_first_staff=True, include_largo_beat0=True, include_bisected_brace=True),
+        make_mode_a_band(16, 24, include_largo_beat0=True),
+    ]
+    stitched_a = stitch_mode_a_bands(bands_24_staves)
+    assert isinstance(stitched_a, str)
+    assert _count_staves_in_system(stitched_a) == 24
+    # Measure-1 beat-0 Largo deduplicated across all 3 bands and emitted as standalone unanchored block
+    assert stitched_a.count("Largo") == 1
+    assert "<tempo> Largo </text_span>" in stitched_a
+    # Discarded overlap staff's hallucinated GHOST/DUP lyric pruned BEFORE @i_global dedup
+    assert "GHOST" not in stitched_a and "DUP" not in stitched_a
+    # Distinct Soprano vs Tenor v=1 lines BOTH preserved (dedup by (verse, @i_global), not verse alone)
+    assert "Sop @0" in stitched_a
+    assert "Ten @17" in stitched_a
+
+    # 2x12-staff Mode-B with identical strophic ostinato bars in adjacent bands
+    ostinato_sys = (
+        "<part> <staff-def> lines-5 clef-G-2 key0 time-4-4 "
+        "quarter C 4 quarter D 4 quarter E 4 quarter F 4 bar "
+        "quarter G 4 quarter A 4 quarter B 4 quarter C 5 bar"
+    )
+    toks_s = ostinato_sys.split()
+    bands_strophic_2x12 = [
+        {
+            "tokens": ["<schema:full>"] + toks_s,
+            "y0": 0,
+            "y1": 1220,
+            "ca_xy_stats": [[0.5, 0.25, 0.01, 0.05]] * (1 + len(toks_s)),  # sys 0 at y_norm=0.25 (y=600)
+            "page_h": 2400,
+        },
+        {
+            "tokens": ["<schema:full>"] + toks_s,
+            "y0": 1150,
+            "y1": 2400,
+            "ca_xy_stats": [[0.5, 0.75, 0.01, 0.05]] * (1 + len(toks_s)),  # sys 1 at y_norm=0.75 (y=1800)
+            "page_h": 2400,
+        },
+    ]
+    stitched_b = stitch_mode_b_bands(bands_strophic_2x12)
+    assert _count_systems(stitched_b) == 2  # 0 strophic deletions
+
+
+def test_mode_a_dp_1_to_2_bar_split_with_tie_split_i_remap():
+    """Mode-A monotonic DP splits a merged 1->2 bar at beat cursor barlen(m_j) and updates @i."""
+    from band_tiler import stitch_mode_a_bands
+
+    # Band 0 (staves 0..1): 2 measures of 4/4 (bar 0: whole C4, bar 1: whole D4)
+    # Band 1 (staves 1..2): overlap staff 1 + staff 2 merged into 1 bar (half C4 + whole E4 + half G4)
+    # Splitting staff 2 at beat 4.0 splits `whole E 4` (beats 2..6) into `half E 4 tie-start` | `half E 4 tie-stop` + `half G 4`.
+    b0 = {
+        "tokens": (
+            "<schema:full> "
+            "<part> <staff-def> lines-5 clef-G-2 key0 time-4-4 "
+            "<part> <staff-def> lines-5 clef-F-4 key0 time-4-4 "
+            "whole C 4 <staff> whole A 3 bar "
+            "whole D 4 <staff> whole B 3 bar"
+        ).split(),
+        "staff_start": 0,
+        "staff_end": 2,
+    }
+    b1 = {
+        "tokens": (
+            "<schema:full> "
+            "<part> <staff-def> lines-5 clef-F-4 key0 time-4-4 "
+            "<part> <staff-def> lines-5 clef-F-4 key0 time-4-4 "
+            "whole A 3 whole B 3 <staff> half C 3 whole E 3 half G 3 bar "
+            "<sys_lyr> v=1 tail @4 </text_span>"
+        ).split(),
+        "staff_start": 1,
+        "staff_end": 3,
+    }
+    stitched = stitch_mode_a_bands([b0, b1])
+    assert stitched.count("bar") == 2
+    assert "tie-start" in stitched and "tie-stop" in stitched
+    # Global noteheads in stitched:
+    # M0: st0=C4(@0), st1=A3(@1), st2=C3(@2), E3_tie_start(@3)
+    # M1: st0=D4(@4), st1=B3(@5), st2=E3_tie_stop(@6), G3(@7)
+    # Original @4 in Band 1 was G3 (index 4: A3=0, B3=1, C3=2, E3=3, G3=4) -> must remap to @7!
+    assert "tail @7" in stitched
+

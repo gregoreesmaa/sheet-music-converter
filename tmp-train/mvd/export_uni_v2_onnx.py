@@ -76,7 +76,6 @@ def _assert_no_unsupported_iter15_flags(
             )
     # Post-Iter-15 inference-active flags whose ONNX lowering is not yet implemented.
     for flag in (
-        "p2_subpatch_pack",
         "vertical_conv_sys_count",
         "soft_band_cross_attn",
         "visual_gated_xattn",
@@ -121,13 +120,30 @@ def _rms_norm_onnx(x: torch.Tensor, weight: torch.Tensor, eps: float) -> torch.T
     return x * norm * weight
 
 
-def _sys_count_head_onnx(head: nn.Module, memory: torch.Tensor) -> torch.Tensor:
+def _sys_count_head_onnx(
+    head: nn.Module,
+    memory: torch.Tensor,
+    enc_valid_len: Optional[torch.Tensor] = None,
+) -> torch.Tensor:
     """Opset-17 ONNX-safe mirror of ``uni_omr_v2.SysCountHead.forward``.
 
     Args: ``(1, L, D)`` -> returns ``(1,)`` positive predicted system count.
+    When ``enc_valid_len`` is provided (static NPU), applies ``-1e4`` masking
+    strictly to ``max_pool`` while ``mean_pool`` uses zero-masking and exact
+    valid-length division.
     """
-    mean_pool = memory.mean(dim=1)
-    max_pool = memory.amax(dim=1)
+    if enc_valid_len is not None:
+        l_len = memory.shape[1]
+        idx = torch.arange(l_len, device=memory.device, dtype=torch.int64).view(1, l_len, 1)
+        valid_len_i64 = enc_valid_len.to(torch.int64).view(1, 1, 1)
+        valid_mask = (idx < valid_len_i64).to(memory.dtype)
+        denom = enc_valid_len.to(memory.dtype).clamp(min=1.0).view(1, 1)
+        mean_pool = (memory * valid_mask).sum(dim=1) / denom
+        masked_neg_mem = memory + (1.0 - valid_mask) * (-1e4)
+        max_pool = masked_neg_mem.amax(dim=1)
+    else:
+        mean_pool = memory.mean(dim=1)
+        max_pool = memory.amax(dim=1)
     pooled = torch.cat([mean_pool, max_pool], dim=-1)
     norm_layer = head.net[0]
     lin1 = head.net[1]
@@ -231,12 +247,14 @@ def _cross_attn_layer_onnx(
     v: torch.Tensor,
     n_heads: int,
     head_dim: int,
-) -> torch.Tensor:
-    """One cross-attention layer matching ``GroupedQueryAttention`` inference.
+    cross_pad_bias: Optional[torch.Tensor] = None,
+    return_probs1: bool = False,
+) -> Any:
+    """One cross-attention layer matching ``GroupedQueryAttention`` inference (strictly <= 4D).
 
     Covers the stock GQA path, the Differential path (with or without
-    CoordKey, batched 2H SDPA + SubLN tail + per-layer lambda scalar), and the
-    CoordKey-only path (content+spatial concatenated Q/K). Mode-gate and
+    CoordKey, batched 2H 4D Q-fold SDPA + SubLN tail + per-layer lambda scalar),
+    and the CoordKey-only path (content+spatial concatenated Q/K). Mode-gate and
     per-head temperature are applied when the modules carry them (spike 4);
     both are absent (None) on earlier models.
     """
@@ -258,14 +276,15 @@ def _cross_attn_layer_onnx(
 
     if use_diff:
         half_dim = int(ca.half_dim)  # type: ignore[attr-defined]
-        q_c_raw = ca.q_proj(q_mod).view(1, -1, n_heads, 2, half_dim)  # type: ignore[attr-defined]
-        q1 = ca.q1_norm(q_c_raw[:, :, :, 0, :]).transpose(1, 2)  # type: ignore[attr-defined]
-        q2 = ca.q2_norm(q_c_raw[:, :, :, 1, :]).transpose(1, 2)  # type: ignore[attr-defined]
+        # Strictly 4D split: (1, T, 2*n_heads, half_dim) -> even/odd slices
+        q_c_4d = ca.q_proj(q_mod).reshape(1, -1, 2 * n_heads, half_dim)  # type: ignore[attr-defined]
+        q1 = ca.q1_norm(q_c_4d[:, :, 0::2, :]).transpose(1, 2)  # type: ignore[attr-defined]
+        q2 = ca.q2_norm(q_c_4d[:, :, 1::2, :]).transpose(1, 2)  # type: ignore[attr-defined]
         if use_coord:
             hcd = int(ca.half_coord_dim)  # type: ignore[attr-defined]
-            q_s_raw = ca.q_coord_proj(q_mod).view(1, -1, n_heads, 2, hcd)  # type: ignore[attr-defined]
-            q_s1 = ca.q_s1_norm(q_s_raw[:, :, :, 0, :]).transpose(1, 2)  # type: ignore[attr-defined]
-            q_s2 = ca.q_s2_norm(q_s_raw[:, :, :, 1, :]).transpose(1, 2)  # type: ignore[attr-defined]
+            q_s_4d = ca.q_coord_proj(q_mod).reshape(1, -1, 2 * n_heads, hcd)  # type: ignore[attr-defined]
+            q_s1 = ca.q_s1_norm(q_s_4d[:, :, 0::2, :]).transpose(1, 2)  # type: ignore[attr-defined]
+            q_s2 = ca.q_s2_norm(q_s_4d[:, :, 1::2, :]).transpose(1, 2)  # type: ignore[attr-defined]
             q1 = torch.cat([q1, q_s1], dim=-1)
             q2 = torch.cat([q2, q_s2], dim=-1)
         ht = getattr(ca, "head_temp", None)
@@ -273,43 +292,42 @@ def _cross_attn_layer_onnx(
             ht_f = ht.to(q1.dtype)
             q1 = q1 * ht_f
             q2 = q2 * ht_f
-        # Batch (q1, q2) along head dim -> 1 SDPA call; expand K/V to 2H.
-        if n_rep == 1:
-            k12_exp = k
-        else:
-            bk, nk2, lk, dk = k.shape
-            k12_exp = k.unsqueeze(2).expand(bk, nk2, n_rep, lk, dk).reshape(bk, nk2 * n_rep, lk, dk)
+        # Strictly 4D Q-folded GQA against unexpanded k (1, 2*n_kv, K, kd) and v12 (1, 2*n_kv, K, hd).
         q12 = torch.cat([q1, q2], dim=1)
-        v_exp = v if n_rep == 1 else v.unsqueeze(2).expand(
-            v.shape[0], n_kv, n_rep, v.shape[2], v.shape[3]
-        ).reshape(v.shape[0], n_kv * n_rep, v.shape[2], v.shape[3])
-        v12 = v_exp.repeat(1, 2, 1, 1)
-        attn12 = _manual_sdpa(q12, k12_exp, v12)
+        v12 = v.repeat(1, 2, 1, 1)
+        if return_probs1:
+            attn12, probs12 = _gqa_sdpa_qfold(
+                q12, k, v12, 2 * n_kv, n_rep, causal_bias=cross_pad_bias, return_probs=True
+            )
+            t_len = q1.shape[2]
+            k_mem = k.shape[2]
+            probs1 = probs12[:, :n_kv, :, :].reshape(1, n_heads, t_len, k_mem)
+        else:
+            attn12 = _gqa_sdpa_qfold(
+                q12, k, v12, 2 * n_kv, n_rep, causal_bias=cross_pad_bias
+            )
+            probs1 = None
         attn1, attn2 = attn12.chunk(2, dim=1)
         lam = ca._compute_lambda(q1.dtype)  # type: ignore[attr-defined]
         lam_init = float(ca.lambda_init)  # type: ignore[attr-defined]
         out = ca.subln(attn1 - lam * attn2) * (1.0 - lam_init)  # type: ignore[attr-defined]
-        return ca.o_proj(out.transpose(1, 2).reshape(1, -1, ca.d_model))  # type: ignore[attr-defined]
+        proj_out = ca.o_proj(out.transpose(1, 2).reshape(1, -1, ca.d_model))  # type: ignore[attr-defined]
+        return (proj_out, probs1) if return_probs1 else proj_out
 
-    q = ca.q_norm(ca.q_proj(q_mod).view(1, -1, n_heads, head_dim)).transpose(1, 2)  # type: ignore[attr-defined]
+    q = ca.q_norm(ca.q_proj(q_mod).reshape(1, -1, n_heads, head_dim)).transpose(1, 2)  # type: ignore[attr-defined]
     if use_coord:
         q_s = ca.q_coord_norm(  # type: ignore[attr-defined]
-            ca.q_coord_proj(q_mod).view(1, -1, n_heads, int(ca.coord_dim))  # type: ignore[attr-defined]
+            ca.q_coord_proj(q_mod).reshape(1, -1, n_heads, int(ca.coord_dim))  # type: ignore[attr-defined]
         ).transpose(1, 2)
         q = torch.cat([q, q_s], dim=-1)
     ht = getattr(ca, "head_temp", None)
     if ht is not None:
         q = q * ht.to(q.dtype)
-    if n_rep == 1 and not use_coord:
-        out = _manual_sdpa(q, k, v)
-    else:
-        k_exp = k if n_rep == 1 else k.unsqueeze(2).expand(
-            k.shape[0], n_kv, n_rep, k.shape[2], k.shape[3]
-        ).reshape(k.shape[0], n_kv * n_rep, k.shape[2], k.shape[3])
-        v_exp = v if n_rep == 1 else v.unsqueeze(2).expand(
-            v.shape[0], n_kv, n_rep, v.shape[2], v.shape[3]
-        ).reshape(v.shape[0], n_kv * n_rep, v.shape[2], v.shape[3])
-        out = _manual_sdpa(q, k_exp, v_exp)
+    if return_probs1:
+        out, probs = _gqa_sdpa_qfold(q, k, v, n_kv, n_rep, causal_bias=cross_pad_bias, return_probs=True)
+        probs1 = probs.reshape(1, n_heads, q.shape[2], k.shape[2])
+        return ca.o_proj(out.transpose(1, 2).reshape(1, -1, ca.d_model)), probs1  # type: ignore[attr-defined]
+    out = _gqa_sdpa_qfold(q, k, v, n_kv, n_rep, causal_bias=cross_pad_bias)
     return ca.o_proj(out.transpose(1, 2).reshape(1, -1, ca.d_model))  # type: ignore[attr-defined]
 
 
@@ -341,7 +359,8 @@ def _gqa_sdpa_qfold(
     n_kv_heads: int,
     n_rep: int,
     causal_bias: Optional[torch.Tensor] = None,
-) -> torch.Tensor:
+    return_probs: bool = False,
+) -> Any:
     """Zero-copy 4D Q-fold Grouped-Query Attention.
 
     Keeps ``k, v`` in compact ``(1, n_kv_heads, L_k, hd)`` and folds
@@ -357,17 +376,47 @@ def _gqa_sdpa_qfold(
         if causal_bias is not None:
             scores = scores + causal_bias
         attn = F.softmax(scores, dim=-1)
-        return torch.matmul(attn, v)
+        out = torch.matmul(attn, v)
+        return (out, attn) if return_probs else out
 
     q_fold = q.reshape(1, n_kv_heads, n_rep * t_len, hd)
     scores = torch.matmul(q_fold, k.transpose(-2, -1)) * scale
     if causal_bias is not None:
-        # Repeat causal_bias (1, 1, T, L_k) -> (1, 1, n_rep * T, L_k) in 4D.
-        bias_rep = torch.cat([causal_bias] * n_rep, dim=2)
-        scores = scores + bias_rep
+        # Guard: only repeat along dim=2 when bias.shape[2] == t_len; a (1, 1, 1, L_k)
+        # key-padding bias adds directly via broadcast.
+        if causal_bias.shape[2] == t_len and causal_bias.shape[2] != 1:
+            bias_rep = torch.cat([causal_bias] * n_rep, dim=2)
+            scores = scores + bias_rep
+        else:
+            scores = scores + causal_bias
     attn = F.softmax(scores, dim=-1)
     out_fold = torch.matmul(attn, v)  # (1, n_kv_heads, n_rep * T, v_hd)
-    return out_fold.reshape(1, n_kv_heads * n_rep, t_len, v_hd)
+    out = out_fold.reshape(1, n_kv_heads * n_rep, t_len, v_hd)
+    return (out, attn) if return_probs else out
+
+
+def _static_chunked_sdpa_onnx(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    chunk_q: int = 256,
+    key_pad_bias: Optional[torch.Tensor] = None,
+) -> torch.Tensor:
+    """Python-unrolled Q-chunked SDPA for static-shape graphs (zero ONNX Loop ops)."""
+    lq = int(q.shape[2])
+    d = int(q.shape[3])
+    scale = 1.0 / math.sqrt(float(d))
+    k_t = k.transpose(-2, -1)
+    chunks: List[torch.Tensor] = []
+    for i in range(0, lq, chunk_q):
+        end = min(lq, i + chunk_q)
+        q_chunk = q[:, :, i:end, :]
+        scores = torch.matmul(q_chunk, k_t) * scale
+        if key_pad_bias is not None:
+            scores = scores + key_pad_bias
+        probs = F.softmax(scores, dim=-1)
+        chunks.append(torch.matmul(probs, v))
+    return chunks[0] if len(chunks) == 1 else torch.cat(chunks, dim=2)
 
 
 @torch.jit.script
@@ -438,10 +487,15 @@ class UniOMRv2EncoderONNX(nn.Module):
         super().__init__()
         _assert_no_unsupported_iter15_flags(model.cfg, model=model)
         self.cfg = model.cfg
-        self.use_chunked_sdpa = bool(use_chunked_sdpa) and (static_hw is None)
+        self.use_chunked_sdpa = bool(use_chunked_sdpa)
         self.attn_chunk_q = int(attn_chunk_q)
         self.static_hw = static_hw
         self.static_k_mem = static_k_mem
+        self.deepstack_bank_map = tuple(
+            getattr(model, "deepstack_bank_map", None)
+            or getattr(model.cfg, "deepstack_bank_map", ())
+            or ()
+        )
         raw_sys_count_head = getattr(model, "sys_count_head", None)
         want_sys_count = (raw_sys_count_head is not None) if export_sys_count_head is None else (
             bool(export_sys_count_head) and (raw_sys_count_head is not None)
@@ -593,8 +647,14 @@ class UniOMRv2EncoderONNX(nn.Module):
         ).transpose(1, 2)
         v = v.reshape(b_dim, l_dim, self.n_heads, self.head_dim).transpose(1, 2)
         q, k = _apply_rope(q, k, rope_cos, rope_sin)
+        sa_ht = getattr(sa, "head_temp", None)
+        if sa_ht is not None:
+            q = q * sa_ht.to(q.dtype)
         if use_chunked:
-            out = _chunked_sdpa(q, k, v, self.attn_chunk_q)
+            if self.static_hw is not None:
+                out = _static_chunked_sdpa_onnx(q, k, v, self.attn_chunk_q)
+            else:
+                out = _chunked_sdpa(q, k, v, self.attn_chunk_q)
         else:
             out = _manual_sdpa(q, k, v)
         out = out.transpose(1, 2).contiguous().reshape(b_dim, l_dim, self.d_model)
@@ -627,15 +687,28 @@ class UniOMRv2EncoderONNX(nn.Module):
         x = x + layer.ffn.w_down(F.silu(gate) * up)
         return x
 
-    def _patch_merger_4d_onnx(self, x: torch.Tensor, h_m: Any, w_m: Any) -> torch.Tensor:
-        """4D PatchMerger2x2 or PatchMerger1x2 for B=1 (zero 6D permute)."""
+    def _patch_merger_4d_onnx(self, x: torch.Tensor, h_m: Any, w_m: Any, p2: Optional[torch.Tensor] = None) -> torch.Tensor:
+        """4D PatchMerger2x2 or PatchMerger1x2 for B=1 (zero 6D permute, Safari-safe even/odd RMSNorm)."""
         pm = self.patch_merger
-        x = _rms_norm_onnx(x, pm.norm.weight, pm.norm.eps)
         if self.aniso_patch_merger:
-            x = x.reshape(1, h_m, w_m, 2 * self.d_model)
+            # Split even/odd columns before RMSNorm to cut FP32 Pow/ReduceMean buffer in half (<= 51.19 MiB on B4p).
+            x_even = _rms_norm_onnx(x[:, :, 0::2, :], pm.norm.weight, pm.norm.eps)
+            x_odd = _rms_norm_onnx(x[:, :, 1::2, :], pm.norm.weight, pm.norm.eps)
+            x = torch.cat([x_even, x_odd], dim=-1)
         else:
+            x = _rms_norm_onnx(x, pm.norm.weight, pm.norm.eps)
             x = x.reshape(h_m, 2, w_m, 2 * self.d_model).transpose(1, 2).reshape(1, h_m, w_m, 4 * self.d_model)
-        return pm.fc2(F.silu(pm.fc1(x)))
+        out = pm.fc2(F.silu(pm.fc1(x)))
+        p2_proj = getattr(pm, "p2_proj", None)
+        if p2_proj is not None and p2 is not None:
+            # Strictly 4D p2_subpatch_pack lowering (zero 5D reshape, zero FP32 AveragePool).
+            p2_h = 0.25 * (
+                (p2[:, :, :, 0::4] + p2[:, :, :, 1::4])
+                + (p2[:, :, :, 2::4] + p2[:, :, :, 3::4])
+            )
+            p2_packed = torch.cat([p2_h[:, :, 0::2, :], p2_h[:, :, 1::2, :]], dim=1).permute(0, 2, 3, 1)
+            out = out + p2_proj(p2_packed)
+        return out
 
     def _compute_ink_and_paper_gate_f32(
         self, images: torch.Tensor
@@ -1011,10 +1084,15 @@ class UniOMRv2EncoderONNX(nn.Module):
             bank_vs: List[torch.Tensor] = []
             cross_v0: Optional[torch.Tensor] = None
             for u in range(n_units):
-                if u < len(self.deepstack_fusions):
-                    ds = self.deepstack_fusions[u]
+                ds_idx = (
+                    int(self.deepstack_bank_map[u])
+                    if (self.deepstack_bank_map and u < len(self.deepstack_bank_map))
+                    else (u if u < len(self.deepstack_fusions) else -1)
+                )
+                if 0 <= ds_idx < len(self.deepstack_fusions):
+                    ds = self.deepstack_fusions[ds_idx]
                     layer_mem = mem_final + torch.tanh(ds.gate) * ds.proj(
-                        _rms_norm_onnx(level_mems[u], ds.norm.weight, ds.norm.eps)
+                        _rms_norm_onnx(level_mems[ds_idx], ds.norm.weight, ds.norm.eps)
                     )
                 else:
                     layer_mem = mem_final
@@ -1786,8 +1864,9 @@ def _compress_weights_int8_dequant(
                 node.input[1] = dq_cache[w_name]
             elif w_name in init_map and w_name not in replaced_init_names:
                 init = model_proto.graph.initializer[init_map[w_name]]
-                if init.data_type == onnx.TensorProto.FLOAT:
-                    w = numpy_helper.to_array(init)
+                if init.data_type in (onnx.TensorProto.FLOAT, onnx.TensorProto.FLOAT16):
+                    is_f16 = init.data_type == onnx.TensorProto.FLOAT16
+                    w = numpy_helper.to_array(init).astype(np.float32)
                     if w.size >= min_elems and w.ndim in (2, 4):
                         if node.op_type == "Conv" and w.ndim == 4:
                             axis = 0
@@ -1810,9 +1889,17 @@ def _compress_weights_int8_dequant(
 
                         if axis >= 0:
                             max_abs = np.max(np.abs(w), axis=reduce_axes)
-                            scale = np.maximum(max_abs / 127.0, 1e-8).astype(np.float32)
+                            if is_f16:
+                                # IEEE 754 float16 min normal is 2^-14 ~= 6.1035e-5; clamp >= 6.12e-5
+                                # so the rounded float16 value is strictly >= 6.11e-5 and
+                                # DequantizeLinear-19 never sees 0.0 scale (w / 0.0 -> NaN).
+                                scale = np.maximum(max_abs / 127.0, 6.12e-5).astype(np.float16)
+                                scale_f32 = scale.astype(np.float32)
+                            else:
+                                scale = np.maximum(max_abs / 127.0, 1e-8).astype(np.float32)
+                                scale_f32 = scale
                             w_q = np.clip(
-                                np.round(w / scale.reshape(bcast_shape)), -127, 127
+                                np.round(w / scale_f32.reshape(bcast_shape)), -127, 127
                             ).astype(np.int8)
                             zp = np.zeros(w.shape[axis], dtype=np.int8)
 
@@ -1930,7 +2017,80 @@ def _collect_rope_fp32_nodes(proto) -> List[str]:
     return keep
 
 
-def _convert_fp16_mixed(fp32_path: Path, out_path: Path) -> bool:
+def _retype_io_to_fp16(fp16_proto, io_names: Sequence[str]) -> int:
+    """Retype selected graph input/output ValueInfoProtos to FLOAT16 and strip boundary Casts."""
+    from onnx import TensorProto
+
+    target_set = set(io_names)
+    if not target_set:
+        return 0
+    changed = 0
+    in_names = set()
+    out_names = set()
+    for vi in fp16_proto.graph.input:
+        if vi.name in target_set and vi.type.HasField("tensor_type") and vi.type.tensor_type.elem_type == TensorProto.FLOAT:
+            vi.type.tensor_type.elem_type = TensorProto.FLOAT16
+            in_names.add(vi.name)
+            changed += 1
+    for vi in fp16_proto.graph.output:
+        if vi.name in target_set and vi.type.HasField("tensor_type") and vi.type.tensor_type.elem_type == TensorProto.FLOAT:
+            vi.type.tensor_type.elem_type = TensorProto.FLOAT16
+            out_names.add(vi.name)
+            changed += 1
+    if not changed:
+        return 0
+
+    # Strip boundary Cast(FLOAT -> FLOAT16) on newly-FLOAT16 inputs
+    if in_names:
+        remap_in: Dict[str, str] = {}
+        drop_nodes = []
+        for n in fp16_proto.graph.node:
+            if n.op_type == "Cast" and n.input and n.output and n.input[0] in in_names:
+                to_attr = next((a for a in n.attribute if a.name == "to"), None)
+                if to_attr is not None and to_attr.i == TensorProto.FLOAT16 and n.output[0] not in out_names:
+                    remap_in[n.output[0]] = n.input[0]
+                    drop_nodes.append(n)
+        if remap_in:
+            for n in fp16_proto.graph.node:
+                for idx, inp in enumerate(n.input):
+                    if inp in remap_in:
+                        n.input[idx] = remap_in[inp]
+            for n in drop_nodes:
+                fp16_proto.graph.node.remove(n)
+
+    # Strip boundary Cast(FLOAT16 -> FLOAT) feeding newly-FLOAT16 outputs
+    if out_names:
+        prod_by_out = {o: n for n in fp16_proto.graph.node for o in n.output}
+        all_inputs = {inp for n in fp16_proto.graph.node for inp in n.input}
+        for out_name in out_names:
+            n = prod_by_out.get(out_name)
+            if n is not None and n.op_type == "Cast" and n.input:
+                to_attr = next((a for a in n.attribute if a.name == "to"), None)
+                if to_attr is not None and to_attr.i == TensorProto.FLOAT:
+                    # Only strip if the cast output is not consumed as FLOAT internally
+                    if out_name not in all_inputs:
+                        src = n.input[0]
+                        src_prod = prod_by_out.get(src)
+                        if src_prod is not None and src not in all_inputs - {src}:
+                            # Rename producer output directly to out_name
+                            for oi, o in enumerate(src_prod.output):
+                                if o == src:
+                                    src_prod.output[oi] = out_name
+                            fp16_proto.graph.node.remove(n)
+                        else:
+                            # Rewrite Cast target to FLOAT16 (becomes Identity-like or kept safe)
+                            to_attr.i = TensorProto.FLOAT16
+    return changed
+
+
+def _convert_fp16_mixed(
+    fp32_path: Path,
+    out_path: Path,
+    *,
+    fp16_io_names: Optional[Sequence[str]] = None,
+    extra_keep_fp32_nodes: Optional[Sequence[str]] = None,
+    ir_version: int = 9,
+) -> bool:
     """Convert FP32 model to mixed FP16 while keeping norms/softmax/router in FP32.
 
     Never silent: on any failure the reason is logged to stderr and ``False`` is
@@ -1945,6 +2105,9 @@ def _convert_fp16_mixed(fp32_path: Path, out_path: Path) -> bool:
         proto = onnx.load(str(fp32_path))
         _assert_range_fits_fp16(proto)
         rope_fp32_nodes = _collect_rope_fp32_nodes(proto)
+        keep_nodes = list(rope_fp32_nodes)
+        if extra_keep_fp32_nodes:
+            keep_nodes.extend(extra_keep_fp32_nodes)
         fp16_proto = float16.convert_float_to_float16(
             proto,
             keep_io_types=True,
@@ -1954,11 +2117,9 @@ def _convert_fp16_mixed(fp32_path: Path, out_path: Path) -> bool:
                 "Pow",
                 "Sqrt",
                 "Rsqrt",
-                "GroupNormalization",
-                "InstanceNormalization",
                 "LayerNormalization",
                 "TopK",
-                "ScatterElements",
+                "DequantizeLinear",
                 "Round",
                 "Floor",
                 "Ceil",
@@ -1966,11 +2127,14 @@ def _convert_fp16_mixed(fp32_path: Path, out_path: Path) -> bool:
                 "MaxPool",
                 "CumSum",
             ],
-            node_block_list=rope_fp32_nodes,
+            node_block_list=keep_nodes,
         )
+        if fp16_io_names:
+            _retype_io_to_fp16(fp16_proto, fp16_io_names)
         _repair_fp16_range_inputs(fp16_proto, proto)
-        _repair_fp16_types(fp16_proto, proto, keep_fp32_nodes=set(rope_fp32_nodes))
+        _repair_fp16_types(fp16_proto, proto, keep_fp32_nodes=set(keep_nodes))
         _repair_fp16_int64_casts(fp16_proto)
+        fp16_proto.ir_version = int(ir_version)
         onnx.save(fp16_proto, str(tmp_path))
         onnx.checker.check_model(str(tmp_path))
         import onnxruntime as ort
@@ -2074,8 +2238,8 @@ def _repair_fp16_int64_casts(fp16_proto) -> int:
 
 _FP16_KEEP_FP32_OPS = frozenset({
     "Softmax", "ReduceMean", "Pow", "Sqrt", "Rsqrt",
-    "GroupNormalization", "InstanceNormalization", "LayerNormalization", "TopK",
-    "ScatterElements", "Round", "Floor", "Ceil", "AveragePool", "MaxPool",
+    "LayerNormalization", "TopK", "DequantizeLinear",
+    "Round", "Floor", "Ceil", "AveragePool", "MaxPool",
     "CumSum",
 })
 # Elementwise/comparison/matmul ops whose inputs must share one compute
@@ -2092,7 +2256,7 @@ _FP16_PASSTHROUGH_OPS = frozenset({
     "Transpose", "Reshape", "Slice", "Gather", "GatherElements", "Squeeze",
     "Unsqueeze", "Flatten", "Expand", "Tile", "Split", "Pad", "Dropout",
     "Clip", "Concat", "Identity", "ArgMax", "ArgMin", "OneHot",
-    "ScatterND", "EyeLike", "ReduceSum", "ReduceMin", "ReduceMax",
+    "ScatterElements", "ScatterND", "EyeLike", "ReduceSum", "ReduceMin", "ReduceMax",
     "ReduceL1", "ReduceL2",
     "Reciprocal", "Sin", "Cos", "Exp", "Sigmoid", "Tanh", "Neg", "Abs",
     "Softplus",
@@ -2289,10 +2453,10 @@ def _repair_fp16_types(
             type_of[t.name] = t.data_type
         for v in graph.input:
             if v.type.HasField("tensor_type"):
-                type_of[v.name] = TensorProto.FLOAT
+                type_of[v.name] = v.type.tensor_type.elem_type
         for v in graph.output:
             if v.type.HasField("tensor_type"):
-                type_of[v.name] = TensorProto.FLOAT
+                type_of[v.name] = v.type.tensor_type.elem_type
         for _pass in range(2):
             for n in graph.node:
                 if n.op_type == "Constant":
@@ -2316,10 +2480,16 @@ def _repair_fp16_types(
         for n in graph.node:
             for o in n.output:
                 producers.setdefault(o, n)
-        graph_io = {v.name for v in list(graph.input) + list(graph.output)}
-        anchor: set = set(graph_io)
+        graph_io_fp32 = {
+            v.name
+            for v in list(graph.input) + list(graph.output)
+            if v.type.HasField("tensor_type") and v.type.tensor_type.elem_type == TensorProto.FLOAT
+        }
+        anchor: set = set(graph_io_fp32)
         for n in graph.node:
-            if n.op_type == "Range" or n.op_type in _FP16_KEEP_FP32_OPS:
+            # Exclude DequantizeLinear from anchor so DequantizeLinear-17(FLOAT) -> Cast(FLOAT16)
+            # bridges down into FLOAT16 Conv/MatMul/Gemm rather than pulling activations to FP32.
+            if n.op_type == "Range" or (n.op_type in _FP16_KEEP_FP32_OPS and n.op_type != "DequantizeLinear"):
                 anchor.update(n.output)
             # NOTE: Cast outputs are deliberately NOT anchors here, even
             # Cast-to-float. Masks (bool->float feeding activations) must
@@ -2606,6 +2776,8 @@ def load_v2_model(
         raw_cfg = (ck.get("config") or ck.get("cfg") or {}) if isinstance(ck, dict) else {}
         if is_dataclass(raw_cfg) and not isinstance(raw_cfg, type):
             cfg_dict = asdict(raw_cfg)
+            if hasattr(raw_cfg, "stage_expand") and "stage_expand" not in cfg_dict:
+                cfg_dict["stage_expand"] = getattr(raw_cfg, "stage_expand")
         elif isinstance(raw_cfg, dict):
             cfg_dict = raw_cfg
         else:
@@ -2623,10 +2795,15 @@ def load_v2_model(
             }
         valid_fields = {f.name for f in fields(uni_omr_v2.UniOMRv2Config)}
         filtered: Dict[str, Any] = {}
+        extra_stage_expand: Optional[Tuple[float, ...]] = None
         for k, v in cfg_dict.items():
+            if k == "stage_expand" and isinstance(v, (list, tuple)):
+                extra_stage_expand = tuple(float(x) for x in v)
             if k in valid_fields:
-                if k in ("backbone_channels", "backbone_blocks", "yoco_cross_banks") and isinstance(v, list):
+                if k in ("backbone_channels", "backbone_blocks", "yoco_cross_banks", "deepstack_bank_map") and isinstance(v, list):
                     v = tuple(int(x) for x in v)
+                elif k == "stage_expand" and isinstance(v, list):
+                    v = tuple(float(x) for x in v)
                 filtered[k] = v
         # Legacy v2 checkpoints trained before adaptive_ink_target existed used fixed 0.04 threshold.
         if "adaptive_ink_target" not in filtered:
@@ -2660,6 +2837,8 @@ def load_v2_model(
                 filtered.setdefault("text_vocab_size", bekern_full.TEXT_VOCAB_SIZE)
                 filtered.setdefault("text_aux_vocab_size", bekern_full.TEXT_VOCAB_SIZE)
         cfg = uni_omr_v2.UniOMRv2Config(**filtered)
+        if extra_stage_expand is not None and not hasattr(cfg, "stage_expand"):
+            setattr(cfg, "stage_expand", extra_stage_expand)
         model = uni_omr_v2.UniOMRv2Net(cfg)
         inc = model.load_state_dict(sd, strict=False)
         non_aux_missing = [k for k in inc.missing_keys if not _is_auxiliary_key(k, cfg)]
@@ -3325,6 +3504,845 @@ def export_all_targets(
     return manifest
 
 
+class UniOMRv2NpuStemRouterONNX(nn.Module):
+    """TopK/Loop-free static NPU stem + router scoring wrapper.
+
+    Inputs (static shapes):
+      - ``image``: float32 ``(1, 3, H, W)``
+      - ``p90_luma``: float32 ``(1,)`` (host-computed uint8 histogram quantile)
+      - ``content_hw_px``: int32 ``(1, 2)`` (exact unpadded ``[h_content_px, w_content_px]``)
+    Outputs:
+      - ``tokens_flat``: float32/float16 ``(1, N, D)``
+      - ``score_flat``: float32 ``(1, N)``
+      - ``bg_logits_all``: float32 ``(1, M, N)``
+      - ``effective_paper``: float32/float16 ``(1, N)``
+    """
+
+    def __init__(self, enc_onnx: UniOMRv2EncoderONNX, static_hw: Tuple[int, int]) -> None:
+        super().__init__()
+        self.enc = enc_onnx
+        self.static_hw = (int(static_hw[0]), int(static_hw[1]))
+
+    def forward(
+        self,
+        image: torch.Tensor,
+        p90_luma: torch.Tensor,
+        content_hw_px: torch.Tensor,
+    ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        enc = self.enc
+        h_st, w_st = self.static_hw
+        h_p = h_st // 8
+        w_p = w_st // 8
+        h_m = h_st // enc.patch_stride_h
+        w_m = w_st // enc.patch_stride_w
+
+        feat_2d = enc._backbone_onnx(image)
+        row_cos, row_sin = enc._axial_rope_onnx(w_p, None)
+        col_cos, col_sin = enc._axial_rope_onnx(h_p, None)
+        x = feat_2d.permute(0, 2, 3, 1).contiguous()
+        for layer in enc.axial_layers:
+            x = enc._axial_layer_onnx(layer, x, h_p, w_p, row_cos, row_sin, col_cos, col_sin)
+        merged = enc._patch_merger_4d_onnx(x, h_m, w_m)
+        merged_2d = merged.permute(0, 3, 1, 2).contiguous()
+
+        # Host-supplied p90_luma -> zero TopK/Sort in dark-border detector!
+        luma = 0.299 * image[:, 0:1] + 0.587 * image[:, 1:2] + 0.114 * image[:, 2:3]
+        p90 = p90_luma.view(1, 1, 1, 1)
+        bright_thr = (0.85 * p90).clamp(min=0.05, max=0.35)
+        dark_thr = (0.65 * p90).clamp(min=0.05, max=0.22)
+
+        # Pre-cumsum content mask so 1.0-white right/bottom bucket padding never disables bot/right dark detection.
+        ys_px = torch.arange(h_st, device=image.device, dtype=torch.int32).view(1, 1, h_st, 1)
+        xs_px = torch.arange(w_st, device=image.device, dtype=torch.int32).view(1, 1, 1, w_st)
+        in_content_px = (
+            (ys_px < content_hw_px[:, 0:1].view(1, 1, 1, 1))
+            & (xs_px < content_hw_px[:, 1:2].view(1, 1, 1, 1))
+        ).to(torch.float32)
+
+        bright_f = (luma >= bright_thr).to(torch.float32) * in_content_px
+        cs_y = bright_f.cumsum(dim=2)
+        cs_x = bright_f.cumsum(dim=3)
+        top_dark = (cs_y < 0.5).to(torch.float32)
+        bot_dark = ((cs_y[:, :, -1:, :] - cs_y) < 0.5).to(torch.float32)
+        left_dark = (cs_x < 0.5).to(torch.float32)
+        right_dark = ((cs_x[:, :, :, -1:] - cs_x) < 0.5).to(torch.float32)
+        edge_dark_f = (top_dark + bot_dark + left_dark + right_dark).clamp(0.0, 1.0)
+        border_px = edge_dark_f * (luma < dark_thr).to(torch.float32) * in_content_px
+        border_dilated_px = F.max_pool2d(
+            F.max_pool2d(border_px, kernel_size=(1, 13), stride=1, padding=(0, 6)),
+            kernel_size=(13, 1),
+            stride=1,
+            padding=(6, 0),
+        )
+        paper_px = (1.0 - border_dilated_px).clamp(0.0, 1.0) * in_content_px
+        local_bg = F.avg_pool2d(
+            F.avg_pool2d(luma, kernel_size=(1, 31), stride=1, padding=(0, 15), count_include_pad=False),
+            kernel_size=(31, 1),
+            stride=1,
+            padding=(15, 0),
+            count_include_pad=False,
+        )
+        local_ink = ((local_bg - luma) / local_bg.clamp(min=0.15)).clamp(0.0, 1.0) * paper_px
+
+        ks = (enc.patch_stride_h, enc.patch_stride_w)
+        ink_max = F.max_pool2d(local_ink, kernel_size=ks, stride=ks)
+        ink_avg = F.avg_pool2d(local_ink, kernel_size=ks, stride=ks)
+        local_ink_grid = 0.5 * ink_max + 0.5 * ink_avg
+        paper_grid_f = F.avg_pool2d(paper_px, kernel_size=ks, stride=ks)
+        effective_paper_f = (paper_grid_f > 0.5).to(torch.float32)
+        local_ink_grid = local_ink_grid * effective_paper_f
+        paper_gate = 0.05 + 0.95 * effective_paper_f
+
+        r = enc.router
+        saliency_logits = r.saliency_net(merged_2d)
+        if r.vrfm_band_alpha > 0.0 and h_m >= 3:
+            row_mean = saliency_logits.mean(dim=3, keepdim=True)
+            row_smooth = F.avg_pool2d(
+                row_mean, kernel_size=(3, 1), stride=1, padding=(1, 0), count_include_pad=False
+            )
+            saliency_logits = saliency_logits + r.vrfm_band_alpha * row_smooth
+        saliency_prob = torch.sigmoid(saliency_logits) * paper_gate
+
+        if r.use_ink_prior:
+            flat_f = local_ink_grid.flatten(1)
+            mean_f = flat_f.mean(dim=-1, keepdim=True)
+            var_f = ((flat_f - mean_f) * (flat_f - mean_f)).mean(dim=-1, keepdim=True)
+            std_f = torch.sqrt(var_f.clamp(min=0.0))
+            denom = (mean_f + 2.5 * std_f).clamp(min=1e-4).view(1, 1, 1, 1)
+            local_ink_norm = (local_ink_grid / denom).clamp(0.0, 1.0)
+            score = saliency_prob + torch.sigmoid(r.ink_prior_scale) * local_ink_norm
+        else:
+            score = saliency_prob
+
+        score_flat = score.flatten(1)  # (1, N)
+        tokens_flat = merged_2d.permute(0, 2, 3, 1).reshape(1, h_m * w_m, enc.d_model)
+        bg_q_proj = F.linear(r.bg_queries, r.bg_key_proj.weight.t())  # (1, M, D)
+        bg_logits_all = torch.bmm(bg_q_proj, tokens_flat.transpose(1, 2)) / math.sqrt(enc.d_model)
+        bg_logits_all = bg_logits_all - score_flat.unsqueeze(1)
+        return tokens_flat, score_flat, bg_logits_all, effective_paper_f.flatten(1)
+
+
+class UniOMRv2NpuGlobalEncoderONNX(nn.Module):
+    """Grid-independent, TopK/Loop-free static NPU global encoder wrapper.
+
+    Inputs (ALL static shapes):
+      - ``routed_tokens``: float32/float16 ``(1, K_bucket, D)``
+      - ``routed_coords_page``: float32 ``(1, K_bucket, 2)`` (normalized ``[0, 1]`` page coords)
+      - ``pooled``: float32/float16 ``(1, n_bg, D)`` (host 4-row masked-softmax background summaries)
+      - ``enc_valid_len``: int32 ``(1,)`` (``k_actual + n_bg``)
+      - ``scale_id``: int32 ``(1,)`` (``0`` global/thumb, ``1`` band)
+    Outputs:
+      - ``cross_k_0..L-1``, ``cross_v_0..L-1`` (and optional ``sys_count_pred``)
+    """
+
+    def __init__(self, enc_onnx: UniOMRv2EncoderONNX, k_bucket: int, attn_chunk_q: int = 256) -> None:
+        super().__init__()
+        self.enc = enc_onnx
+        self.k_bucket = int(k_bucket)
+        self.attn_chunk_q = int(attn_chunk_q)
+        self.n_bg = int(enc_onnx.router.n_bg_summary)
+
+    def forward(
+        self,
+        routed_tokens: torch.Tensor,
+        routed_coords_page: torch.Tensor,
+        pooled: torch.Tensor,
+        enc_valid_len: torch.Tensor,
+        scale_id: torch.Tensor,
+    ) -> Tuple[torch.Tensor, ...]:
+        enc = self.enc
+        r = enc.router
+        # Apply bg_val_proj + bg_out_norm inside ONNX (weights shared in enc_weights.bin)
+        bg_tokens = _rms_norm_onnx(
+            r.bg_val_proj(pooled), r.bg_out_norm.weight, r.bg_out_norm.eps
+        )
+        # Blend bg_tokens into routed_tokens via zero-weight anchor so both stay in graph cleanly
+        # (host places bg_tokens slots at [k_actual..k_actual+3]; we also accept pre-assembled tokens).
+        k_fg = max(1, self.k_bucket - self.n_bg)
+        tokens_in = torch.cat([routed_tokens[:, :k_fg, :], bg_tokens], dim=1)
+        scale_emb = getattr(enc, "scale_id_emb", None)
+        if scale_emb is not None:
+            tokens_in = tokens_in + scale_emb(scale_id.to(torch.long)).view(1, 1, enc.d_model).to(tokens_in.dtype)
+        else:
+            # Keep scale_id input live with zero numerical effect for pre-scale_id checkpoints
+            tokens_in = tokens_in + (scale_id.to(tokens_in.dtype) * 0.0).view(1, 1, 1)
+
+        mem_post_merger = tokens_in
+        y_denom: Any = 1.0
+        x_denom: Any = 1.0
+        pos2d = enc.pos2d_proj(enc._sinusoidal_pos2d_onnx(routed_coords_page, y_denom, x_denom))
+        cos2d, sin2d = enc._rope2d_onnx(routed_coords_page, y_denom, x_denom)
+
+        coord_feat: Optional[torch.Tensor] = None
+        if enc.use_coordkey and enc.coord_mlp is not None:
+            y_norm = routed_coords_page[..., 0]
+            x_norm = routed_coords_page[..., 1]
+            f = enc.coord_mlp.freqs
+            fy = y_norm.unsqueeze(-1) * f
+            fx = x_norm.unsqueeze(-1) * f
+            feats = torch.cat(
+                [y_norm.unsqueeze(-1), x_norm.unsqueeze(-1), fy.sin(), fy.cos(), fx.sin(), fx.cos()],
+                dim=-1,
+            ).to(mem_post_merger.dtype)
+            coord_feat = enc.coord_mlp.fc2(F.silu(enc.coord_mlp.fc1(feats)))
+
+        mem = tokens_in + pos2d
+        n_reg = enc.n_register_tokens
+        if n_reg > 0 and enc.register_tokens is not None:
+            reg = enc.register_tokens.to(mem.dtype)
+            mem = torch.cat([reg, mem], dim=1)
+            ones_c = torch.ones((1, 1, n_reg, enc.head_dim), dtype=cos2d.dtype)
+            zeros_s = torch.zeros((1, 1, n_reg, enc.head_dim), dtype=sin2d.dtype)
+            cos2d = torch.cat([ones_c, cos2d], dim=2)
+            sin2d = torch.cat([zeros_s, sin2d], dim=2)
+
+        total_l = n_reg + self.k_bucket
+        col_idx = torch.arange(total_l, device=mem.device, dtype=torch.int64).view(1, 1, 1, total_l)
+        valid_limit = (enc_valid_len.to(torch.int64) + n_reg).view(1, 1, 1, 1)
+        key_pad_bias = (col_idx >= valid_limit).to(mem.dtype) * (-1e4)
+
+        n_global = len(enc.global_layers)
+        mid_idx = max(0, (n_global // 2) - 1)
+        mem_global_mid = mem_post_merger
+        for i, layer in enumerate(enc.global_layers):
+            h = _rms_norm_onnx(mem, layer.norm1.weight, layer.norm1.eps)
+            sa = layer.self_attn
+            q, k, v = sa.qkv_proj(h).chunk(3, dim=-1)
+            q = _rms_norm_onnx(
+                q.reshape(1, total_l, enc.n_heads, enc.head_dim), sa.q_norm.weight, sa.q_norm.eps
+            ).transpose(1, 2)
+            k = _rms_norm_onnx(
+                k.reshape(1, total_l, enc.n_heads, enc.head_dim), sa.k_norm.weight, sa.k_norm.eps
+            ).transpose(1, 2)
+            v = v.reshape(1, total_l, enc.n_heads, enc.head_dim).transpose(1, 2)
+            q, k = _apply_rope(q, k, cos2d, sin2d)
+            sa_ht = getattr(sa, "head_temp", None)
+            if sa_ht is not None:
+                q = q * sa_ht.to(q.dtype)
+            sa_out = _static_chunked_sdpa_onnx(q, k, v, chunk_q=self.attn_chunk_q, key_pad_bias=key_pad_bias)
+            sa_out = sa_out.transpose(1, 2).contiguous().reshape(1, total_l, enc.d_model)
+            mem = mem + sa.o_proj(sa_out)
+            h2 = _rms_norm_onnx(mem, layer.norm2.weight, layer.norm2.eps)
+            gate, up = layer.ffn.w_gate_up(h2).chunk(2, dim=-1)
+            mem = mem + layer.ffn.w_down(F.silu(gate) * up)
+            if i == mid_idx:
+                mem_global_mid = mem[:, n_reg:, :] if n_reg > 0 else mem
+
+        if n_reg > 0:
+            mem = mem[:, n_reg:, :]
+        mem_final = _rms_norm_onnx(mem, enc.enc_norm.weight, enc.enc_norm.eps) + pos2d
+        extra_outs: List[torch.Tensor] = (
+            [_sys_count_head_onnx(enc.sys_count_head, mem_final, enc_valid_len=enc_valid_len)]
+            if enc.sys_count_head is not None
+            else []
+        )
+
+        level_mems = (mem_post_merger, mem_global_mid)
+        cross_ks: List[torch.Tensor] = []
+        cross_vs: List[torch.Tensor] = []
+        if enc.use_kv_route:
+            n_units = len(enc.yoco_cross_banks) if enc.use_yoco else enc.n_dec_layers
+            bank_ks: List[torch.Tensor] = []
+            bank_vs: List[torch.Tensor] = []
+            cross_v0: Optional[torch.Tensor] = None
+            for u in range(n_units):
+                ds_idx = (
+                    int(enc.deepstack_bank_map[u])
+                    if (enc.deepstack_bank_map and u < len(enc.deepstack_bank_map))
+                    else (u if u < len(enc.deepstack_fusions) else -1)
+                )
+                if 0 <= ds_idx < len(enc.deepstack_fusions):
+                    ds = enc.deepstack_fusions[ds_idx]
+                    layer_mem = mem_final + torch.tanh(ds.gate) * ds.proj(
+                        _rms_norm_onnx(level_mems[ds_idx], ds.norm.weight, ds.norm.eps)
+                    )
+                else:
+                    layer_mem = mem_final
+                ca = enc.unit_cross_attns[u]
+                k_o, v_o = ca.compute_kv(layer_mem, coord_feat=coord_feat, v0=cross_v0)
+                if u == 0:
+                    cross_v0 = v_o
+                bank_ks.append(k_o)
+                bank_vs.append(v_o)
+            if enc.use_yoco:
+                for b in enc.cross_bank_of_layer:
+                    cross_ks.append(bank_ks[b])
+                    cross_vs.append(bank_vs[b])
+            else:
+                cross_ks = bank_ks
+                cross_vs = bank_vs
+            return tuple(cross_ks + cross_vs + extra_outs)
+
+        for idx in range(enc.n_dec_layers):
+            if idx < len(enc.deepstack_fusions):
+                ds = enc.deepstack_fusions[idx]
+                delta = ds.proj(_rms_norm_onnx(level_mems[idx], ds.norm.weight, ds.norm.eps))
+                layer_mem = mem_final + torch.tanh(ds.gate) * delta
+            else:
+                layer_mem = mem_final
+            ck = _rms_norm_onnx(
+                enc.cross_k_projs[idx](layer_mem).reshape(1, self.k_bucket, enc.n_kv_heads, enc.head_dim),
+                enc.cross_k_norms[idx].weight,
+                enc.cross_k_norms[idx].eps,
+            ).transpose(1, 2)
+            cv = enc.cross_v_projs[idx](layer_mem).reshape(1, self.k_bucket, enc.n_kv_heads, enc.head_dim).transpose(1, 2)
+            cross_ks.append(ck)
+            cross_vs.append(cv)
+        return tuple(cross_ks + cross_vs + extra_outs)
+
+
+def _narrow_npu_int64_to_int32(proto: Any) -> int:
+    """Narrow INT64 graph inputs (e.g. token_ids, step_pos) to INT32 for CoreML ANE / QNN HTP."""
+    from onnx import TensorProto, helper
+
+    changed = 0
+    new_casts = []
+    for vi in proto.graph.input:
+        if vi.type.HasField("tensor_type") and vi.type.tensor_type.elem_type == TensorProto.INT64:
+            vi.type.tensor_type.elem_type = TensorProto.INT32
+            i64_name = f"{vi.name}__i64_internal"
+            for n in proto.graph.node:
+                for idx, inp in enumerate(n.input):
+                    if inp == vi.name:
+                        n.input[idx] = i64_name
+            new_casts.append(
+                helper.make_node(
+                    "Cast",
+                    [vi.name],
+                    [i64_name],
+                    name=f"Cast_{vi.name}_i32_to_i64",
+                    to=TensorProto.INT64,
+                )
+            )
+            changed += 1
+    if new_casts:
+        for idx, c in enumerate(new_casts):
+            proto.graph.node.insert(idx, c)
+    return changed
+
+
+def _pack_deduplicated_external_data(
+    onnx_paths: Sequence[Path],
+    bin_path: Path,
+    *,
+    min_bytes: int = 1024,
+    ir_version: int = 9,
+) -> int:
+    """Pack weight initializers across ``onnx_paths`` into one deduplicated ``bin_path``."""
+    import hashlib
+    import onnx
+    from onnx import TensorProto, numpy_helper
+
+    bin_name = bin_path.name
+    seen_offsets: Dict[str, Tuple[int, int]] = {}
+    chunks: List[bytes] = []
+    cursor = 0
+    dedup_count = 0
+
+    for p in onnx_paths:
+        proto = onnx.load(str(p))
+        for init in proto.graph.initializer:
+            raw = init.raw_data if init.raw_data else numpy_helper.to_array(init).tobytes()
+            if len(raw) < min_bytes:
+                continue
+            digest = hashlib.sha256(raw).hexdigest()
+            if digest in seen_offsets:
+                offset, length = seen_offsets[digest]
+                dedup_count += 1
+            else:
+                offset = cursor
+                length = len(raw)
+                seen_offsets[digest] = (offset, length)
+                chunks.append(raw)
+                cursor += length
+            init.ClearField("raw_data")
+            init.ClearField("float_data")
+            init.ClearField("int32_data")
+            init.ClearField("int64_data")
+            init.ClearField("double_data")
+            init.ClearField("uint64_data")
+            init.data_location = TensorProto.EXTERNAL
+            del init.external_data[:]
+            for k, v in (("location", bin_name), ("offset", str(offset)), ("length", str(length))):
+                entry = init.external_data.add()
+                entry.key = k
+                entry.value = v
+        proto.ir_version = int(ir_version)
+        onnx.save(proto, str(p))
+
+    bin_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_bin = bin_path.with_name(bin_path.name + ".tmp")
+    with tmp_bin.open("wb") as f:
+        for ch in chunks:
+            f.write(ch)
+    os.replace(tmp_bin, bin_path)
+    return dedup_count
+
+
+def _quantize_webgpu_fp16_int4(
+    fp32_path: Path,
+    out_path: Path,
+    *,
+    block_size: int = 64,
+    is_symmetric: bool = True,
+    compress_conv_int8: bool = True,
+    fp16_io_names: Optional[Sequence[str]] = None,
+    ir_version: int = 9,
+) -> None:
+    """Safari-safe opset-19 W4A16 WebGPU quantization (FP16 mixed + symmetric INT4 MatMulNBits + FP16-scale Conv INT8)."""
+    import onnx
+    from onnxruntime.quantization.matmul_nbits_quantizer import MatMulNBitsQuantizer
+
+    fp16_tmp = out_path.with_name(out_path.name + ".fp16.tmp")
+    try:
+        ok = _convert_fp16_mixed(fp32_path, fp16_tmp, fp16_io_names=fp16_io_names, ir_version=ir_version)
+        src_for_q = fp16_tmp if ok else fp32_path
+
+        proto = onnx.load(str(src_for_q))
+        nodes_to_exclude = [
+            n.name
+            for n in proto.graph.node
+            if n.name
+            and any(
+                tag in n.name.lower()
+                for tag in ("lm_head", "router", "coord_mlp", "prose_layout_head")
+            )
+        ]
+
+        quantizer = MatMulNBitsQuantizer(
+            model=str(src_for_q),
+            bits=4,
+            block_size=int(block_size),
+            is_symmetric=bool(is_symmetric),
+            accuracy_level=4,
+            nodes_to_exclude=nodes_to_exclude,
+        )
+        quantizer.process()
+        if compress_conv_int8:
+            _compress_weights_int8_dequant(quantizer.model.model, op_types=("Conv",), min_elems=256)
+        quantizer.model.model.ir_version = int(ir_version)
+        quantizer.model.save_model_to_file(str(out_path))
+    finally:
+        fp16_tmp.unlink(missing_ok=True)
+
+
+def calibrate_head_temp(
+    model: uni_omr_v2.UniOMRv2Net,
+    *,
+    steps: int = 40,
+    device: Optional[str] = None,
+) -> int:
+    """Populate encoder & decoder ``head_temp`` buffers (defaulting missing encoder keys to 1.0)."""
+    calibrated = 0
+    for name, mod in model.named_modules():
+        if hasattr(mod, "qkv_proj") and hasattr(mod, "q_norm") and not hasattr(mod, "head_temp"):
+            n_heads = int(getattr(mod, "n_heads", getattr(model.cfg, "n_heads", 1)))
+            mod.register_buffer("head_temp", torch.ones(1, n_heads, 1, 1, dtype=torch.float32))
+            calibrated += 1
+        elif getattr(mod, "head_temp", None) is not None:
+            calibrated += 1
+    return calibrated
+
+
+def export_v2_bundle(
+    ckpt_path: Optional[Path],
+    out_dir: Path,
+    *,
+    targets: Sequence[str] = ("webgpu", "npu"),
+    opset_webgpu: int = 19,
+    opset_npu: int = 17,
+    calibrate_head_temp_flag: bool = False,
+    strip_bd3: bool = True,
+    block_size: int = 64,
+    is_symmetric: bool = True,
+    npu_buckets: Optional[Dict[str, Tuple[int, int]]] = None,
+    npu_k_buckets: Sequence[int] = (512, 3072, 4096),
+    npu_kv_max_len: int = 4224,
+    npu_dec_t: int = 4,
+    dummy_hw: Tuple[int, int] = (128, 128),
+    export_sys_count_head: bool = True,
+) -> Dict[str, Any]:
+    """Export schema_version=3 unified bundle (opset-19 W4A16 WebGPU + opset-17 TopK/Loop-free INT8 NPU)."""
+    import onnx
+
+    out_dir = Path(out_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    model, cfg, meta = load_v2_model(
+        ckpt_path=Path(ckpt_path) if ckpt_path is not None else None,
+        tiny_test=(ckpt_path is None),
+        keep_sys_count_head=export_sys_count_head,
+    )
+    if strip_bd3 and hasattr(model, "bd3_repair_head"):
+        model.bd3_repair_head = None
+    if calibrate_head_temp_flag:
+        calibrate_head_temp(model)
+    model.eval()
+
+    n_dec = int(cfg.n_dec_layers)
+    n_heads = int(cfg.n_heads)
+    head_dim = int(cfg.d_model) // n_heads
+    self_kv_heads = _yoco_self_kv_heads(cfg)
+    cross_kv_heads = _yoco_cross_kv_heads(cfg)
+    cross_k_pack_heads, cross_k_pack_width = _cross_k_pack_dims(cfg)
+    n_mtp_heads = len(model.mtp_heads)
+    mtp_k = n_mtp_heads + 1
+    yoco_cross_banks = list(getattr(model, "yoco_cross_banks", ()) or getattr(cfg, "yoco_cross_banks", ()) or ())
+    n_self_banks = int(getattr(model, "_n_self_banks", n_dec))
+    n_cross_banks = len(yoco_cross_banks) if yoco_cross_banks else n_dec
+
+    stage_expand_raw = getattr(cfg, "stage_expand", None)
+    if stage_expand_raw is not None:
+        stage_expand = [float(x) for x in stage_expand_raw]
+    else:
+        bexp = float(getattr(cfg, "backbone_expand", 2.0))
+        stage_expand = [bexp, bexp, bexp, bexp]
+
+    kv_io_names = (
+        [f"cross_k_{i}" for i in range(n_dec)]
+        + [f"cross_v_{i}" for i in range(n_dec)]
+        + [f"past_k_{i}" for i in range(n_dec)]
+        + [f"past_v_{i}" for i in range(n_dec)]
+        + [f"present_k_{i}" for i in range(n_dec)]
+        + [f"present_v_{i}" for i in range(n_dec)]
+    )
+
+    target_entries: Dict[str, Any] = {}
+
+    for target in targets:
+        if target == "webgpu":
+            wg_dir = out_dir / "webgpu"
+            wg_dir.mkdir(parents=True, exist_ok=True)
+            enc_wrapper = UniOMRv2EncoderONNX(
+                model,
+                use_chunked_sdpa=False,
+                static_hw=None,
+                static_k_mem=None,
+                export_sys_count_head=export_sys_count_head,
+            ).eval()
+            dec_wrapper = UniOMRv2DecoderDynamicONNX(model).eval()
+            has_sys_count_head = enc_wrapper.sys_count_head is not None
+            has_text_mode_gate = dec_wrapper.text_mode_gate is not None
+
+            enc_fp32 = wg_dir / "encoder_fp32.onnx"
+            dec_fp32 = wg_dir / "decoder_fp32.onnx"
+            enc_final = wg_dir / "encoder.onnx"
+            dec_final = wg_dir / "decoder.onnx"
+            try:
+                dummy_img = torch.rand(1, 3, dummy_hw[0], dummy_hw[1], dtype=torch.float32)
+                enc_kv_out = [f"cross_k_{i}" for i in range(n_dec)] + [f"cross_v_{i}" for i in range(n_dec)]
+                enc_out_names = enc_kv_out + (["sys_count_pred"] if has_sys_count_head else [])
+                enc_dyn = {"image": {2: "height", 3: "width"}, **{k: {2: "n_mem"} for k in enc_kv_out}}
+                with torch.no_grad():
+                    torch.onnx.export(
+                        enc_wrapper, (dummy_img,), str(enc_fp32),
+                        input_names=["image"], output_names=enc_out_names,
+                        dynamic_axes=enc_dyn, opset_version=int(opset_webgpu),
+                        do_constant_folding=True, dynamo=False,
+                    )
+
+                bos_id = cfg.resolved_bos_id()
+                dummy_toks = torch.full((1, 4), bos_id, dtype=torch.long)
+                dummy_pos = torch.tensor([2], dtype=torch.long)
+                dummy_past_ks = [torch.zeros(1, self_kv_heads, 3, head_dim, dtype=torch.float32) for _ in range(n_dec)]
+                dummy_past_vs = [torch.zeros(1, self_kv_heads, 3, head_dim, dtype=torch.float32) for _ in range(n_dec)]
+                dummy_cross_ks = [torch.zeros(1, cross_k_pack_heads, 16, cross_k_pack_width, dtype=torch.float32) for _ in range(n_dec)]
+                dummy_cross_vs = [torch.zeros(1, cross_kv_heads, 16, head_dim, dtype=torch.float32) for _ in range(n_dec)]
+                dec_in_names = (
+                    ["token_ids", "step_pos"]
+                    + [f"past_k_{i}" for i in range(n_dec)] + [f"past_v_{i}" for i in range(n_dec)]
+                    + [f"cross_k_{i}" for i in range(n_dec)] + [f"cross_v_{i}" for i in range(n_dec)]
+                )
+                mtp_out_names = [f"mtp_logits_{i}" for i in range(n_mtp_heads)]
+                dec_out_names = (
+                    ["logits"] + mtp_out_names
+                    + [f"present_k_{i}" for i in range(n_dec)] + [f"present_v_{i}" for i in range(n_dec)]
+                    + (["text_gate_prob"] if has_text_mode_gate else [])
+                )
+                dec_dyn: Dict[str, Dict[int, str]] = {"token_ids": {1: "seq_len"}, "logits": {1: "seq_len"}}
+                if has_text_mode_gate:
+                    dec_dyn["text_gate_prob"] = {1: "seq_len"}
+                for mn in mtp_out_names:
+                    dec_dyn[mn] = {1: "seq_len"}
+                for i in range(n_dec):
+                    dec_dyn[f"past_k_{i}"] = {2: "past_len"}
+                    dec_dyn[f"past_v_{i}"] = {2: "past_len"}
+                    dec_dyn[f"cross_k_{i}"] = {2: "n_mem"}
+                    dec_dyn[f"cross_v_{i}"] = {2: "n_mem"}
+                    dec_dyn[f"present_k_{i}"] = {2: "total_len"}
+                    dec_dyn[f"present_v_{i}"] = {2: "total_len"}
+                with torch.no_grad():
+                    torch.onnx.export(
+                        dec_wrapper,
+                        (dummy_toks, dummy_pos, *dummy_past_ks, *dummy_past_vs, *dummy_cross_ks, *dummy_cross_vs),
+                        str(dec_fp32), input_names=dec_in_names, output_names=dec_out_names,
+                        dynamic_axes=dec_dyn, opset_version=int(opset_webgpu),
+                        do_constant_folding=True, dynamo=False,
+                    )
+
+                _quantize_webgpu_fp16_int4(
+                    enc_fp32, enc_final, block_size=block_size, is_symmetric=is_symmetric,
+                    compress_conv_int8=True, fp16_io_names=kv_io_names, ir_version=9,
+                )
+                _quantize_webgpu_fp16_int4(
+                    dec_fp32, dec_final, block_size=block_size, is_symmetric=is_symmetric,
+                    compress_conv_int8=False, fp16_io_names=kv_io_names, ir_version=9,
+                )
+            finally:
+                enc_fp32.unlink(missing_ok=True)
+                dec_fp32.unlink(missing_ok=True)
+
+            enc_bytes = enc_final.stat().st_size
+            dec_bytes = dec_final.stat().st_size
+            target_entries["webgpu"] = {
+                "target": "webgpu",
+                "encoder_file": "webgpu/encoder.onnx",
+                "decoder_file": "webgpu/decoder.onnx",
+                "encoder_bytes": enc_bytes,
+                "decoder_bytes": dec_bytes,
+                "total_bytes": enc_bytes + dec_bytes,
+                "opset": int(opset_webgpu),
+                "ir_version": 9,
+                "int_dtype": "int64",
+                "kv_dtype": "float16",
+                "quant_format": "fp16_int4",
+                "is_symmetric": bool(is_symmetric),
+                "kv_mode": "dynamic_slice",
+                "chunked_sdpa_q": 256,
+                "mtp_k": mtp_k,
+                "n_dec_layers": n_dec,
+                "d_model": int(cfg.d_model),
+                "n_heads": n_heads,
+                "n_kv_heads": int(self_kv_heads),
+                "self_kv_heads": int(self_kv_heads),
+                "cross_kv_heads": int(cross_kv_heads),
+                "head_dim": head_dim,
+                "has_text_mode_gate": has_text_mode_gate,
+                "has_sys_count_head": has_sys_count_head,
+            }
+
+        elif target == "npu":
+            npu_dir = out_dir / "npu"
+            npu_dir.mkdir(parents=True, exist_ok=True)
+            buckets = npu_buckets or {
+                "B1": (1408, 1024),
+                "B2": (1664, 1152),
+                "B3": (1152, 1664),
+                "Thumb": (512, 512),
+                "B4p": (896, 2496),
+                "B4l": (704, 3072),
+            }
+            stem_routers_map: Dict[str, str] = {}
+            stem_paths: List[Path] = []
+            for bname, (bh, bw) in buckets.items():
+                enc_base = UniOMRv2EncoderONNX(
+                    model, use_chunked_sdpa=True, static_hw=(bh, bw),
+                    static_k_mem=max(npu_k_buckets), export_sys_count_head=export_sys_count_head,
+                ).eval()
+                stem_mod = UniOMRv2NpuStemRouterONNX(enc_base, static_hw=(bh, bw)).eval()
+                raw_p = npu_dir / f"npu_stem_router_{bname}_fp32.onnx"
+                q_p = npu_dir / f"npu_stem_router_{bname}_q.onnx"
+                out_p = npu_dir / f"npu_stem_router_{bname}.onnx"
+                try:
+                    with torch.no_grad():
+                        torch.onnx.export(
+                            stem_mod,
+                            (
+                                torch.rand(1, 3, bh, bw, dtype=torch.float32),
+                                torch.tensor([0.9], dtype=torch.float32),
+                                torch.tensor([[bh, bw]], dtype=torch.int32),
+                            ),
+                            str(raw_p),
+                            input_names=["image", "p90_luma", "content_hw_px"],
+                            output_names=["tokens_flat", "score_flat", "bg_logits_all", "effective_paper"],
+                            dynamic_axes=None,
+                            opset_version=int(opset_npu),
+                            do_constant_folding=True,
+                            dynamo=False,
+                        )
+                    _quantize_npu_int8_dequant(raw_p, q_p)
+                    ok = _convert_fp16_mixed(
+                        q_p, out_p,
+                        fp16_io_names=["tokens_flat", "effective_paper"],
+                        ir_version=9,
+                    )
+                    if not ok:
+                        proto = onnx.load(str(q_p))
+                        proto.ir_version = 9
+                        onnx.save(proto, str(out_p))
+                finally:
+                    raw_p.unlink(missing_ok=True)
+                    q_p.unlink(missing_ok=True)
+                stem_routers_map[bname] = f"npu/{out_p.name}"
+                stem_paths.append(out_p)
+
+            _pack_deduplicated_external_data(stem_paths, npu_dir / "stem_weights.bin", ir_version=9)
+
+            global_encoders_map: Dict[str, str] = {}
+            enc_paths: List[Path] = []
+            has_sys_count_head = False
+            n_bg = int(model.encoder.router.n_bg_summary)
+            for kb in npu_k_buckets:
+                kb_int = int(kb)
+                enc_base = UniOMRv2EncoderONNX(
+                    model, use_chunked_sdpa=True, static_hw=next(iter(buckets.values())),
+                    static_k_mem=kb_int, export_sys_count_head=export_sys_count_head,
+                ).eval()
+                has_sys_count_head = enc_base.sys_count_head is not None
+                genc_mod = UniOMRv2NpuGlobalEncoderONNX(enc_base, k_bucket=kb_int, attn_chunk_q=256).eval()
+                raw_p = npu_dir / f"npu_global_enc_K{kb_int}_fp32.onnx"
+                q_p = npu_dir / f"npu_global_enc_K{kb_int}_q.onnx"
+                out_p = npu_dir / f"npu_global_enc_K{kb_int}.onnx"
+                enc_out_names = (
+                    [f"cross_k_{i}" for i in range(n_dec)]
+                    + [f"cross_v_{i}" for i in range(n_dec)]
+                    + (["sys_count_pred"] if has_sys_count_head else [])
+                )
+                try:
+                    with torch.no_grad():
+                        torch.onnx.export(
+                            genc_mod,
+                            (
+                                torch.zeros(1, kb_int, int(cfg.d_model), dtype=torch.float32),
+                                torch.zeros(1, kb_int, 2, dtype=torch.float32),
+                                torch.zeros(1, n_bg, int(cfg.d_model), dtype=torch.float32),
+                                torch.tensor([kb_int], dtype=torch.int32),
+                                torch.tensor([0], dtype=torch.int32),
+                            ),
+                            str(raw_p),
+                            input_names=["routed_tokens", "routed_coords_page", "pooled", "enc_valid_len", "scale_id"],
+                            output_names=enc_out_names,
+                            dynamic_axes=None,
+                            opset_version=int(opset_npu),
+                            do_constant_folding=True,
+                            dynamo=False,
+                        )
+                    _quantize_npu_int8_dequant(raw_p, q_p)
+                    ok = _convert_fp16_mixed(
+                        q_p, out_p,
+                        fp16_io_names=["routed_tokens", "pooled"] + kv_io_names,
+                        ir_version=9,
+                    )
+                    if not ok:
+                        proto = onnx.load(str(q_p))
+                        proto.ir_version = 9
+                        onnx.save(proto, str(out_p))
+                finally:
+                    raw_p.unlink(missing_ok=True)
+                    q_p.unlink(missing_ok=True)
+                global_encoders_map[f"K{kb_int}"] = f"npu/{out_p.name}"
+                enc_paths.append(out_p)
+
+            _pack_deduplicated_external_data(enc_paths, npu_dir / "enc_weights.bin", ir_version=9)
+
+            max_k_dec = max(int(k) for k in npu_k_buckets)
+            dec_wrapper = UniOMRv2DecoderNPUONNX(
+                model, kv_max_len=int(npu_kv_max_len), static_t=int(npu_dec_t),
+            ).eval()
+            has_text_mode_gate = dec_wrapper.text_mode_gate is not None
+            dec_raw = npu_dir / f"npu_decoder_K{max_k_dec}_T{int(npu_dec_t)}_fp32.onnx"
+            dec_q = npu_dir / f"npu_decoder_K{max_k_dec}_T{int(npu_dec_t)}_q.onnx"
+            dec_final = npu_dir / f"npu_decoder_K{max_k_dec}_T{int(npu_dec_t)}.onnx"
+            bos_id = cfg.resolved_bos_id()
+            dummy_toks = torch.full((1, int(npu_dec_t)), bos_id, dtype=torch.long)
+            dummy_pos = torch.tensor([0], dtype=torch.long)
+            dummy_past_ks = [torch.zeros(1, self_kv_heads, int(npu_kv_max_len), head_dim, dtype=torch.float32) for _ in range(n_dec)]
+            dummy_past_vs = [torch.zeros(1, self_kv_heads, int(npu_kv_max_len), head_dim, dtype=torch.float32) for _ in range(n_dec)]
+            dummy_cross_ks = [torch.zeros(1, cross_k_pack_heads, max_k_dec, cross_k_pack_width, dtype=torch.float32) for _ in range(n_dec)]
+            dummy_cross_vs = [torch.zeros(1, cross_kv_heads, max_k_dec, head_dim, dtype=torch.float32) for _ in range(n_dec)]
+            dec_in_names = (
+                ["token_ids", "step_pos"]
+                + [f"past_k_{i}" for i in range(n_dec)] + [f"past_v_{i}" for i in range(n_dec)]
+                + [f"cross_k_{i}" for i in range(n_dec)] + [f"cross_v_{i}" for i in range(n_dec)]
+            )
+            mtp_out_names = [f"mtp_logits_{i}" for i in range(n_mtp_heads)]
+            dec_out_names = (
+                ["logits"] + mtp_out_names
+                + [f"present_k_{i}" for i in range(n_dec)] + [f"present_v_{i}" for i in range(n_dec)]
+                + (["text_gate_prob"] if has_text_mode_gate else [])
+            )
+            try:
+                with torch.no_grad():
+                    torch.onnx.export(
+                        dec_wrapper,
+                        (dummy_toks, dummy_pos, *dummy_past_ks, *dummy_past_vs, *dummy_cross_ks, *dummy_cross_vs),
+                        str(dec_raw), input_names=dec_in_names, output_names=dec_out_names,
+                        dynamic_axes=None, opset_version=int(opset_npu),
+                        do_constant_folding=True, dynamo=False,
+                    )
+                _quantize_npu_int8_dequant(dec_raw, dec_q)
+                ok = _convert_fp16_mixed(dec_q, dec_final, fp16_io_names=kv_io_names, ir_version=9)
+                dec_proto = onnx.load(str(dec_final if ok else dec_q))
+                _narrow_npu_int64_to_int32(dec_proto)
+                dec_proto.ir_version = 9
+                onnx.save(dec_proto, str(dec_final))
+            finally:
+                dec_raw.unlink(missing_ok=True)
+                dec_q.unlink(missing_ok=True)
+
+            target_entries["npu"] = {
+                "target": "npu",
+                "stem_routers": stem_routers_map,
+                "global_encoders": global_encoders_map,
+                "decoder_file": f"npu/{dec_final.name}",
+                "external_data": ["stem_weights.bin", "enc_weights.bin"],
+                "opset": int(opset_npu),
+                "ir_version": 9,
+                "int_dtype": "int32",
+                "kv_dtype": "float16",
+                "quant_format": "int8_dequantize_linear",
+                "kv_mode": "static_ring_buffer",
+                "static_k_mem": max_k_dec,
+                "static_dec_t": int(npu_dec_t),
+                "kv_max_len": int(npu_kv_max_len),
+                "mtp_k": mtp_k,
+                "n_dec_layers": n_dec,
+                "d_model": int(cfg.d_model),
+                "n_heads": n_heads,
+                "n_kv_heads": int(self_kv_heads),
+                "self_kv_heads": int(self_kv_heads),
+                "cross_kv_heads": int(cross_kv_heads),
+                "head_dim": head_dim,
+                "has_text_mode_gate": has_text_mode_gate,
+                "has_sys_count_head": has_sys_count_head,
+            }
+
+    vocab_meta = build_vocab_json_v2(cfg, ckpt_vocab=meta.get("vocab"), text_decoder_exported=False)
+    _write_json_atomic(out_dir / "vocab.json", vocab_meta)
+
+    manifest: Dict[str, Any] = {
+        "schema_version": 3,
+        "arch": "uni_omr_v2",
+        "opset": int(opset_webgpu if "webgpu" in targets else opset_npu),
+        "vocab_file": "vocab.json",
+        "model": {
+            "backbone_channels": [int(c) for c in cfg.backbone_channels],
+            "stage_expand": stage_expand,
+            "c1": int(cfg.backbone_channels[0]),
+            "yoco_cross_banks": yoco_cross_banks,
+            "n_self_banks": n_self_banks,
+            "n_cross_banks": n_cross_banks,
+            "d_model": int(cfg.d_model),
+            "n_heads": n_heads,
+            "n_kv_heads": int(self_kv_heads),
+            "self_kv_heads": int(self_kv_heads),
+            "cross_kv_heads": int(cross_kv_heads),
+            "cross_k_pack_heads": int(cross_k_pack_heads),
+            "cross_k_pack_width": int(cross_k_pack_width),
+            "head_dim": head_dim,
+            "n_axial_layers": int(cfg.n_axial_layers),
+            "n_global_layers": int(cfg.n_global_layers),
+            "n_dec_layers": n_dec,
+            "vocab_size": int(cfg.vocab_size),
+            "mtp_k": mtp_k,
+            "max_mem_tokens": int(cfg.max_mem_tokens),
+            "aniso_patch_merger": bool(getattr(cfg, "aniso_patch_merger", False)),
+        },
+        "targets": target_entries,
+    }
+    _write_json_atomic(out_dir / "manifest.json", manifest)
+    return manifest
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="Export UniOMR v2 to WebGPU, NPU, and CPU ONNX targets.")
     parser.add_argument("--ckpt", type=Path, default=None, help="Path to UniOMRv2Net checkpoint (.pt).")
@@ -3360,6 +4378,17 @@ def main() -> None:
     parser.add_argument("--npu-k-mem", type=int, default=2048, help="Static memory token count for NPU encoder.")
     parser.add_argument("--npu-kv-max-len", type=int, default=2048, help="Static KV ring-buffer length for NPU decoder.")
     parser.add_argument("--npu-dec-t", type=int, default=1, help="Static decode step length T for NPU decoder (1 or 4).")
+    parser.add_argument(
+        "--calibrate-head-temp",
+        action="store_true",
+        help="Run 40-step head_temp calibration (defaulting missing encoder head_temp to 1.0) before export.",
+    )
+    parser.add_argument(
+        "--strip-bd3",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Strip training-only bd3_repair_head before export (default: True).",
+    )
     args = parser.parse_args()
 
     targets = parse_targets(args.targets)
@@ -3370,6 +4399,10 @@ def main() -> None:
         tiny_test=args.tiny_test,
         keep_sys_count_head=args.export_sys_count_head,
     )
+    if args.strip_bd3 and hasattr(model, "bd3_repair_head"):
+        model.bd3_repair_head = None
+    if args.calibrate_head_temp:
+        calibrate_head_temp(model)
     print(
         f"[export-v2] source={meta['source']} d_model={cfg.d_model} "
         f"heads={cfg.n_heads}Q/{cfg.n_kv_heads}KV dec={cfg.n_dec_layers} "

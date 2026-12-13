@@ -63,10 +63,17 @@ __all__ = [
     "is_bekern_full_vocab_size",
     "MUSIC_VOCAB_END",
     "FULL_VOCAB_SIZE",
+    "VOCAB_SIZE",
     "FULL_VOCAB",
     "FULL_TOKEN_TO_ID",
     "FULL_ID_TO_TOKEN",
     "build_bekern_full_vocab",
+    "PREV_STATE_OPEN_TOKEN",
+    "PREV_STATE_CLOSE_TOKEN",
+    "PARTIAL_BAR_TOKEN",
+    "PREV_STATE_OPEN_ID",
+    "PREV_STATE_CLOSE_ID",
+    "PARTIAL_BAR_ID",
     # Token groups
     "SCHEMA_TOKENS",
     "SCHEMA_TOKEN_IDS",
@@ -87,6 +94,7 @@ __all__ = [
     "LAYER_BIT_L1",
     "LAYER_BIT_L2",
     "LAYER_BIT_L3",
+    "LAYER_PROMPT_ONLY",
     "SCHEMA_LAYER_BITS",
     "SCHEMA_TOKEN_TO_BITS",
     "TOKEN_LAYER_ID",
@@ -287,6 +295,16 @@ LAYER3_TOKENS: Tuple[str, ...] = (
 
 MODE_SWITCH_TOKENS: Tuple[str, ...] = TEXT_SPAN_OPEN_TOKENS + (TEXT_SPAN_CLOSE_TOKEN,)
 
+# Phase 4 strictly append-only tokens (747..749, preserving 0..746 bit-for-bit):
+PREV_STATE_OPEN_TOKEN: str = "<prev_state>"
+PREV_STATE_CLOSE_TOKEN: str = "</prev_state>"
+PARTIAL_BAR_TOKEN: str = "<partial_bar>"
+PHASE4_APPEND_TOKENS: Tuple[str, ...] = (
+    PREV_STATE_OPEN_TOKEN,
+    PREV_STATE_CLOSE_TOKEN,
+    PARTIAL_BAR_TOKEN,
+)
+
 
 def build_bekern_full_vocab() -> Tuple[List[str], Dict[str, int], Dict[int, str], int]:
     """Build the append-only ``bekern-full`` vocabulary preserving ``0..264``.
@@ -314,6 +332,7 @@ def build_bekern_full_vocab() -> Tuple[List[str], Dict[str, int], Dict[int, str]
     _append_unique(LAYER2_NEW_TOKENS)
     music_vocab_end = len(vocab)
     _append_unique(LAYER3_TOKENS)
+    _append_unique(PHASE4_APPEND_TOKENS)
 
     token_to_id: Dict[str, int] = {tok: i for i, tok in enumerate(vocab)}
     id_to_token: Dict[int, str] = {i: tok for i, tok in enumerate(vocab)}
@@ -323,12 +342,20 @@ def build_bekern_full_vocab() -> Tuple[List[str], Dict[str, int], Dict[int, str]
 
 FULL_VOCAB, FULL_TOKEN_TO_ID, FULL_ID_TO_TOKEN, MUSIC_VOCAB_END = build_bekern_full_vocab()
 FULL_VOCAB_SIZE: int = len(FULL_VOCAB)
+VOCAB_SIZE: int = FULL_VOCAB_SIZE
 LEGACY_FULL_VOCAB_SIZE: int = 746
-COMPAT_FULL_VOCAB_SIZES: FrozenSet[int] = frozenset((LEGACY_FULL_VOCAB_SIZE, FULL_VOCAB_SIZE))
+COMPAT_FULL_VOCAB_SIZES: FrozenSet[int] = frozenset((746, 747, FULL_VOCAB_SIZE))
+
+PREV_STATE_OPEN_ID: int = FULL_TOKEN_TO_ID[PREV_STATE_OPEN_TOKEN]
+PREV_STATE_CLOSE_ID: int = FULL_TOKEN_TO_ID[PREV_STATE_CLOSE_TOKEN]
+PARTIAL_BAR_ID: int = FULL_TOKEN_TO_ID[PARTIAL_BAR_TOKEN]
+assert PREV_STATE_OPEN_ID == 747 and PREV_STATE_CLOSE_ID == 748 and PARTIAL_BAR_ID == 749, (
+    f"Unexpected Phase 4 append IDs: {PREV_STATE_OPEN_ID}, {PREV_STATE_CLOSE_ID}, {PARTIAL_BAR_ID}"
+)
 
 
 def is_bekern_full_vocab_size(vocab_size: Optional[int]) -> bool:
-    """Return True for any append-only ``bekern-full`` vocab size (746 iter19 or 747 iter20+)."""
+    """Return True for any append-only ``bekern-full`` vocab size (746 iter19, 747 iter20..29, 750 Phase 4)."""
     return vocab_size is not None and int(vocab_size) in COMPAT_FULL_VOCAB_SIZES
 
 SCHEMA_TOKEN_IDS: FrozenSet[int] = frozenset(FULL_TOKEN_TO_ID[t] for t in SCHEMA_TOKENS)
@@ -363,6 +390,7 @@ LAYER_BIT_L0: int = 0b1000
 LAYER_BIT_L1: int = 0b0100
 LAYER_BIT_L2: int = 0b0010
 LAYER_BIT_L3: int = 0b0001
+LAYER_PROMPT_ONLY: int = -2
 
 SCHEMA_LAYER_BITS: Dict[str, int] = {
     "v1": 0b0100,    # L1 only (legacy bekern / real HW without expressive GT)
@@ -379,7 +407,10 @@ SCHEMA_TOKEN_TO_BITS: Dict[str, int] = {
 _UNIVERSAL_TOKENS: FrozenSet[str] = frozenset(
     ("<pad>", "<bos>", "<eos>", "<sys>") + SCHEMA_TOKENS
 )
-_LAYER0_SET: FrozenSet[str] = frozenset(LAYER0_TOKENS)
+_PROMPT_ONLY_TOKENS: FrozenSet[str] = frozenset(
+    (PREV_STATE_OPEN_TOKEN, PREV_STATE_CLOSE_TOKEN)
+)
+_LAYER0_SET: FrozenSet[str] = frozenset(LAYER0_TOKENS) | frozenset((PARTIAL_BAR_TOKEN,))
 _LAYER2_LEGACY_EXACT: FrozenSet[str] = frozenset(
     ("slur-start", "slur-stop", "stacc", "accent", "tenuto", "fermata")
 )
@@ -388,7 +419,9 @@ _LAYER3_SET: FrozenSet[str] = frozenset(LAYER3_TOKENS)
 
 
 def _classify_token_layer(tok: str) -> int:
-    """Return layer index in ``{0, 1, 2, 3}`` or ``-1`` for universal specials."""
+    """Return layer index in ``{0, 1, 2, 3}``, ``-1`` for universal specials, or ``-2`` for prompt-only."""
+    if tok in _PROMPT_ONLY_TOKENS:
+        return LAYER_PROMPT_ONLY
     if tok in _UNIVERSAL_TOKENS:
         return -1
     if tok == ":" or (tok.isdigit() and 9 <= int(tok) <= 24):
@@ -430,11 +463,11 @@ def token_layer_of(tok_or_id: Union[int, str]) -> int:
     return -1
 
 
-_VOCAB_LAYER_MASK_CACHE: Dict[Tuple[int, Any], Tuple[Any, Any]] = {}
+_VOCAB_LAYER_MASK_CACHE: Dict[Tuple[int, Any], Tuple[Any, Any, Any]] = {}
 
 
 def _get_vocab_layer_bits(vocab_size: int, device):
-    """Return device-cached ``(is_layered, vocab_bits)`` tensors of shape ``(vocab_size,)``."""
+    """Return device-cached ``(is_layered, vocab_bits, is_prompt_only)`` tensors of shape ``(vocab_size,)``."""
     import torch
 
     v = int(vocab_size)
@@ -449,14 +482,16 @@ def _get_vocab_layer_bits(vocab_size: int, device):
     vocab_layers = torch.tensor(layer_list, dtype=torch.long, device=device)  # (V,)
 
     # For each layer l in {0, 1, 2, 3}, bit value is 1 << (3 - l).
-    # For universal tokens (layer == -1), bit_for_vocab is 0 -> always active.
+    # For universal tokens (layer == -1), always active.
+    # For prompt-only tokens (layer == LAYER_PROMPT_ONLY == -2), always suppressed across all output rows.
     is_layered = vocab_layers >= 0  # (V,)
+    is_prompt_only = vocab_layers == LAYER_PROMPT_ONLY  # (V,)
     vocab_bits = torch.where(
         is_layered,
         torch.bitwise_left_shift(torch.ones_like(vocab_layers), 3 - vocab_layers.clamp(min=0)),
         torch.zeros_like(vocab_layers),
     )  # (V,)
-    val = (is_layered, vocab_bits)
+    val = (is_layered, vocab_bits, is_prompt_only)
     _VOCAB_LAYER_MASK_CACHE[key] = val
     return val
 
@@ -514,10 +549,12 @@ def build_layer_ce_masks(
         raise ValueError(f"layer_masks shape {tuple(lm.shape)} incompatible with batch size {bsz}")
 
     v = int(vocab_size)
-    is_layered, vocab_bits = _get_vocab_layer_bits(v, device)
+    is_layered, vocab_bits, is_prompt_only = _get_vocab_layer_bits(v, device)
 
-    # (B, V): True iff vocab token v is active (either universal or its layer bit is set).
-    active_vocab = (~is_layered).unsqueeze(0) | ((lm.unsqueeze(1) & vocab_bits.unsqueeze(0)) != 0)
+    # (B, V): True iff vocab token v is active (universal & not prompt-only, OR its layer bit is set).
+    active_vocab = ((~is_layered) & (~is_prompt_only)).unsqueeze(0) | (
+        (lm.unsqueeze(1) & vocab_bits.unsqueeze(0)) != 0
+    )
     logit_suppress_mask = ~active_vocab  # (B, V)
 
     # Target mask: non-PAD, valid index in [0, V), and active in its batch row.
@@ -681,8 +718,21 @@ def compute_is_music_body_mask(token_ids):
         span_depth = raw_depth
 
     in_or_edge_span = (span_depth > 0) | is_open | is_close
+
+    # Also mask out prompt-only <prev_state>...</prev_state> prefix tokens (never BD3 / tok_dropout targets).
+    is_ps_open = in_range & (safe_ids == PREV_STATE_OPEN_ID)
+    is_ps_close = in_range & (safe_ids == PREV_STATE_CLOSE_ID)
+    ps_delta = is_ps_open.to(torch.int64) - is_ps_close.to(torch.int64)
+    ps_raw = ps_delta.cumsum(dim=1)
+    if ps_raw.shape[1] > 0:
+        ps_min = torch.cummin(ps_raw, dim=1).values.clamp(max=0)
+        ps_depth = ps_raw - ps_min
+    else:
+        ps_depth = ps_raw
+    in_or_edge_ps = (ps_depth > 0) | is_ps_open | is_ps_close
+
     is_body_tok = in_range & body_lut[safe_ids]
-    mask = is_body_tok & (~in_or_edge_span)
+    mask = is_body_tok & (~in_or_edge_span) & (~in_or_edge_ps)
     return mask.squeeze(0) if squeezed else mask
 
 
@@ -1129,6 +1179,7 @@ class BekernFullGrammarState:
         self.tup_a_str: str = ""
         self.tup_second_tok: str = ""
         self.tup_n_str: str = ""
+        self.last_was_partial_bar: bool = False
 
     @property
     def open_slurs(self) -> Set[int]:
@@ -1209,6 +1260,7 @@ class BekernFullGrammarState:
         self.tup_a_str = ""
         self.tup_second_tok = ""
         self.tup_n_str = ""
+        self.last_was_partial_bar = False
 
     def copy(self) -> "BekernFullGrammarState":
         c = BekernFullGrammarState.__new__(BekernFullGrammarState)
@@ -1231,6 +1283,7 @@ class BekernFullGrammarState:
         c.tup_a_str = self.tup_a_str
         c.tup_second_tok = self.tup_second_tok
         c.tup_n_str = self.tup_n_str
+        c.last_was_partial_bar = self.last_was_partial_bar
         return c
 
     def _resolve_tok(self, tok_or_id: Union[int, str]) -> str:
@@ -1267,6 +1320,7 @@ class BekernFullGrammarState:
         self.tup_a_str = ""
         self.tup_second_tok = ""
         self.tup_n_str = ""
+        self.last_was_partial_bar = False
 
     def can_emit_sys(self) -> bool:
         if self.in_text_span or self.transpose_args_left > 0 or self.multirest_state == 1 or self.tup_mode is not None:
@@ -1278,6 +1332,8 @@ class BekernFullGrammarState:
     def can_emit_eos(self, cur_len: Optional[int] = None, max_len: Optional[int] = None) -> bool:
         if self.in_text_span or self.transpose_args_left > 0 or self.multirest_state == 1 or self.tup_mode is not None:
             return False
+        if self.last_was_partial_bar and not self.music_state.has_open_tuplet():
+            return True
         return self.music_state.can_emit_eos(cur_len=cur_len, max_len=max_len)
 
     def _allowed_numbered_spanners(self) -> Set[int]:
@@ -1328,6 +1384,21 @@ class BekernFullGrammarState:
             if not self.music_state.has_open_tuplet():
                 allow.update(tid for tid in TEXT_SPAN_OPEN_TOKEN_IDS if tid < self.vocab_size)
 
+        if (
+            PARTIAL_BAR_ID < self.vocab_size
+            and not self.music_state.has_open_tuplet()
+            and (
+                FULL_TOKEN_TO_ID[grammar.BAR] in allow
+                or (not_capped and self.music_state.mode in _SAFE_SPAN_MODES)
+            )
+        ):
+            allow.add(PARTIAL_BAR_ID)
+
+        allow = {
+            tid
+            for tid in allow
+            if tid < self.vocab_size and tid not in (PREV_STATE_OPEN_ID, PREV_STATE_CLOSE_ID)
+        }
         return allow, eos_ok
 
     def _sys_lyr_should_force_close(self) -> bool:
@@ -1439,6 +1510,10 @@ class BekernFullGrammarState:
     def step(self, tok_or_id: Union[int, str]) -> None:
         """Advance the FSA by one token string or ID (raises ``ValueError`` if illegal)."""
         tok = self._resolve_tok(tok_or_id)
+        if tok in _PROMPT_ONLY_TOKENS:
+            raise ValueError(f"prompt-only token {tok!r} is forbidden in decoder output")
+        if tok != PARTIAL_BAR_TOKEN:
+            self.last_was_partial_bar = False
 
         # 0. Active argument mini-states (<transpose>, <multirest>, tup-open).
         if self.transpose_args_left > 0:
@@ -1706,7 +1781,29 @@ class BekernFullGrammarState:
             self.pos += 1
             return
 
-        # 6. Delegated aliases (<chord> -> chord, grace-slash -> grace).
+        # 6. Delegated aliases (<chord> -> chord, grace-slash -> grace) and <partial_bar>.
+        if tok == PARTIAL_BAR_TOKEN:
+            if self.music_state.mode not in _SAFE_SPAN_MODES or self.music_state.has_open_tuplet():
+                raise ValueError(
+                    f"<partial_bar> not allowed in mode {self.music_state.mode!r}"
+                )
+            ms = self.music_state
+            if ms.mode in ("pitch-tail", "tiestart", "rest-tail"):
+                ms._close_event(placed=(ms.mode != "rest-tail"))
+                ms.mode = "bound"
+            if ms.cur_bar_tokens or ms.tokens_since_bar > 0 or any(v > 0.0 for v in ms.vcurs):
+                prev_strict = ms.strict
+                ms.strict = False
+                try:
+                    ms.step(grammar.BAR)
+                finally:
+                    ms.strict = prev_strict
+            else:
+                self._record_ext_step(tok)
+            self.last_was_partial_bar = True
+            self.pos += 1
+            return
+
         if tok in _DELEGATED_ALIAS_MAP:
             self.music_state.step(_DELEGATED_ALIAS_MAP[tok])
             self.pos += 1

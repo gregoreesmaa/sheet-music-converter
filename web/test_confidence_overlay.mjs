@@ -101,3 +101,21 @@ test('aggregateMeasureConfidence: bar-repeat-left does not split measure or incr
     ],
   );
 });
+
+test('Task 2: aggregateMeasureConfidence skips <schema:*>, <score_meta>...</score_meta>, <open_tok>...</text_span> & tracks doc-global measure', () => {
+  const tokens = [
+    '<schema:full>', '<score_meta>', 'Title', '</score_meta>',
+    '<pickup>', 'quarter', 'C', '4', 'bar',
+    'quarter', 'D', '4', 'bar',
+    '<multirest>', 'multirest-4', 'bar',
+    'quarter', 'E', '4', 'bar',
+    '<sys_lyr>', '@0', 'La', '</text_span>',
+  ];
+  const entropies = tokens.map((t) => (t === 'Title' || t === 'La' ? 0.99 : 0.05));
+  const res = aggregateMeasureConfidence(tokens, entropies);
+  // 4 measures: pickup (measure=0), bar 1 (measure=1), multirest-4 (measure=2, advances by 4), bar 6 (measure=6)
+  // High-entropy <score_meta> and <sys_lyr> tokens must NOT pollute measure entropy or create phantom measure!
+  assert.equal(res.measures.length, 4);
+  assert.deepEqual(res.measures.map((m) => m.measure), [0, 1, 2, 6]);
+  assert.ok(res.measures.every((m) => m.level === 'clean'), 'skipped metadata/text spans must not turn measures red');
+});

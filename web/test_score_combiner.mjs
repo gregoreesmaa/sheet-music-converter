@@ -271,7 +271,61 @@ async function main() {
   );
   console.log('[PASS] Test 7: implicit pickup measure logicalMeasures + XML entity non-double-escaping');
 
-  console.log('ALL score_combiner TESTS PASSED (7/7)');
+  // 9. Task 2: Unbacked <multiple-rest> pre-expansion (without swallowing already-backed multirests)
+  const unbackedXml = `<?xml version="1.0" encoding="UTF-8"?>
+<score-partwise version="3.1">
+  <part-list><score-part id="P1"><part-name>Tpt</part-name></score-part></part-list>
+  <part id="P1">
+    <measure number="1">
+      <attributes>
+        <divisions>4</divisions>
+        <time><beats>3</beats><beat-type>4</beat-type></time>
+        <clef><sign>G</sign><line>2</line></clef>
+        <measure-style><multiple-rest>3</multiple-rest></measure-style>
+      </attributes>
+      <note><rest measure="yes"/><duration>12</duration><voice>1</voice></note>
+    </measure>
+    <measure number="4">
+      <note><pitch><step>C</step><octave>5</octave></pitch><duration>12</duration><voice>1</voice><type>half</type><dot/></note>
+    </measure>
+  </part>
+</score-partwise>`;
+  const backedXml = `<?xml version="1.0" encoding="UTF-8"?>
+<score-partwise version="3.1">
+  <part-list><score-part id="P1"><part-name>Hn</part-name></score-part></part-list>
+  <part id="P1">
+    <measure number="1">
+      <attributes>
+        <divisions>4</divisions>
+        <time><beats>3</beats><beat-type>4</beat-type></time>
+        <clef><sign>G</sign><line>2</line></clef>
+        <measure-style><multiple-rest>3</multiple-rest></measure-style>
+      </attributes>
+      <note><rest measure="yes"/><duration>12</duration><voice>1</voice></note>
+    </measure>
+    <measure number="2"><note><rest measure="yes"/><duration>12</duration><voice>1</voice></note></measure>
+    <measure number="3"><note><rest measure="yes"/><duration>12</duration><voice>1</voice></note></measure>
+    <measure number="4">
+      <note><pitch><step>G</step><octave>4</octave></pitch><duration>12</duration><voice>1</voice><type>half</type><dot/></note>
+    </measure>
+  </part>
+</score-partwise>`;
+  const combinedMr = combineMusicXmlParts(
+    [{ musicXml: unbackedXml }, { musicXml: backedXml }],
+    { title: 'Multirest Backing Parity' },
+  );
+  assert.equal(combinedMr.maxMeasures, 4);
+  assert.equal(combinedMr.partSummaries[0].origMeasures, 2, 'origMeasures must snapshot pre-expansion count');
+  assert.equal(combinedMr.partSummaries[0].logicalMeasures, 4);
+  assert.equal(combinedMr.partSummaries[1].logicalMeasures, 4);
+  // Both parts must emit 4 concrete <measure> elements in combined XML
+  const p1Match = combinedMr.musicXml.match(/<part id="P1">([\s\S]*?)<\/part>/);
+  const p2Match = combinedMr.musicXml.match(/<part id="P2">([\s\S]*?)<\/part>/);
+  assert.equal((p1Match[1].match(/<measure\s/g) || []).length, 4, 'unbacked multirest must pre-expand to 4 concrete measures');
+  assert.equal((p2Match[1].match(/<measure\s/g) || []).length, 4, 'already-backed multirest must stay 4 measures');
+  console.log('[PASS] Test 8: unbacked vs already-backed <multiple-rest> pre-expansion & origMeasures snapshot');
+
+  console.log('ALL score_combiner TESTS PASSED (8/8)');
 }
 
 main().catch((err) => {

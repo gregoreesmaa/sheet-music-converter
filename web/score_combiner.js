@@ -116,13 +116,34 @@ function extractParts(xml) {
  * across a part's measures so trailing whole-measure rest padding is exact.
  * @param {Array<{ attrs: string, inner: string }>} measures
  */
-function inspectPartTailState(measures) {
+function isPureRestMeasureInner(inner) {
+  if (!inner) return false;
+  if (/<pitch\b/i.test(inner) || /<unpitched\b/i.test(inner)) return false;
+  return /<rest\b/i.test(inner);
+}
+
+function parseMeasureNumber(attrs) {
+  const m = String(attrs ?? '').match(/\bnumber=["'](\d+)["']/i);
+  return m ? parseInt(m[1], 10) : null;
+}
+
+/**
+ * Compute per-slot active `(divisions, beats, beatType, staves, measureDuration)` and
+ * pre-expand unbacked `<multiple-rest>N</multiple-rest>` blocks into explicit whole-measure
+ * rest `<measure>` slots strictly when unbacked (next `<measure>`'s `@number` jumps by >= N,
+ * OR 0 pure-rest `<measure>`s follow `<multiple-rest>N` at end-of-part / before a pitched bar).
+ * Already-backed multirests (e.g. from `to_musicxml`) are left untouched so standalone rest
+ * measures after them are never swallowed.
+ */
+function normalizeAndInspectPartMeasures(measures) {
+  const origMeasures = measures.length;
   let divisions = 480;
   let beats = 4;
   let beatType = 4;
   let staves = 1;
   let maxStaffSeen = 1;
   let logicalMeasures = 0;
+  const expanded = [];
 
   for (let mi = 0; mi < measures.length; mi++) {
     const m = measures[mi];
@@ -153,21 +174,78 @@ function inspectPartTailState(measures) {
       const sn = parseInt(sm[1], 10);
       if (sn > maxStaffSeen) maxStaffSeen = sn;
     }
+    const effStaves = Math.max(staves, maxStaffSeen);
+    const slotDuration = Math.max(1, Math.round(divisions * beats * (4 / beatType)));
+
+    expanded.push(m);
     if (mi === 0 && /\bimplicit=["']yes["']/i.test(m.attrs)) {
       continue;
     }
+
     const mrM = inner.match(/<multiple-rest>\s*(\d+)\s*<\/multiple-rest>/i);
     if (mrM) {
       const cnt = parseInt(mrM[1], 10);
-      logicalMeasures += cnt > 1 ? cnt : 1;
-    } else {
-      logicalMeasures += 1;
+      if (cnt > 1) {
+        const curNum = parseMeasureNumber(m.attrs);
+        const nextM = mi + 1 < measures.length ? measures[mi + 1] : null;
+        const nextNum = nextM ? parseMeasureNumber(nextM.attrs) : null;
+        const numberJumps = curNum !== null && nextNum !== null && (nextNum - curNum) >= cnt;
+        const noFollowingPureRest = !nextM || !isPureRestMeasureInner(nextM.inner);
+        if (numberJumps || noFollowingPureRest) {
+          // Unbacked multirest -> pre-expand missing `cnt - 1` backing whole-measure-rest slots
+          for (let k = 1; k < cnt; k++) {
+            const restBody = buildWholeMeasureRestInner(slotDuration, effStaves);
+            expanded.push({ attrs: '', inner: restBody });
+          }
+          logicalMeasures += cnt;
+          continue;
+        }
+      }
     }
+    logicalMeasures += 1;
   }
 
   staves = Math.max(staves, maxStaffSeen);
   const measureDuration = Math.max(1, Math.round(divisions * beats * (4 / beatType)));
-  return { divisions, beats, beatType, staves, measureDuration, logicalMeasures };
+  return {
+    origMeasures,
+    expandedMeasures: expanded,
+    divisions,
+    beats,
+    beatType,
+    staves,
+    measureDuration,
+    logicalMeasures,
+  };
+}
+
+function buildWholeMeasureRestInner(duration, staves) {
+  if (staves <= 1) {
+    return (
+      `\n      <note>\n` +
+      `        <rest measure="yes"/>\n` +
+      `        <duration>${duration}</duration>\n` +
+      `        <voice>1</voice>\n` +
+      `      </note>\n    `
+    );
+  }
+  const lines = [''];
+  for (let s = 1; s <= staves; s++) {
+    if (s > 1) {
+      lines.push(`      <backup><duration>${duration}</duration></backup>`);
+    }
+    const voice = (s - 1) * 4 + 1;
+    lines.push(
+      `      <note>`,
+      `        <rest measure="yes"/>`,
+      `        <duration>${duration}</duration>`,
+      `        <voice>${voice}</voice>`,
+      `        <staff>${s}</staff>`,
+      `      </note>`,
+    );
+  }
+  lines.push('    ');
+  return lines.join('\n');
 }
 
 /**
@@ -243,11 +321,12 @@ export function combineMusicXmlParts(inputParts, options = {}) {
           : (userLabel
               ? `${userLabel} (${ep.origName || `Staff ${j + 1}`})`
               : (ep.origName || `Part ${flatParts.length + 1}`));
-      const tail = inspectPartTailState(ep.measures);
+      const tail = normalizeAndInspectPartMeasures(ep.measures);
       flatParts.push({
         id: `P${flatParts.length + 1}`,
         name: partName,
-        measures: ep.measures,
+        origMeasures: tail.origMeasures,
+        measures: tail.expandedMeasures,
         tail,
       });
     }
@@ -271,14 +350,12 @@ export function combineMusicXmlParts(inputParts, options = {}) {
     let logicalNum = 0;
     for (let mi = 0; mi < p.measures.length; mi++) {
       const m = p.measures[mi];
-      // Preserve implicit pickup attribute if present; otherwise advance by logical measure span
+      // Preserve implicit pickup attribute if present; all multirests are now explicitly backed
       const hasImplicit = /\bimplicit=["']yes["']/i.test(m.attrs);
-      const mrM = m.inner.match(/<multiple-rest>\s*(\d+)\s*<\/multiple-rest>/i);
-      const span = mrM && parseInt(mrM[1], 10) > 1 ? parseInt(mrM[1], 10) : 1;
       const numAttr = hasImplicit && mi === 0 ? 'number="0" implicit="yes"' : `number="${logicalNum + 1}"`;
       mLines.push(`    <measure ${numAttr}>${m.inner}</measure>`);
       if (!(hasImplicit && mi === 0)) {
-        logicalNum += span;
+        logicalNum += 1;
       }
     }
 
@@ -294,7 +371,7 @@ export function combineMusicXmlParts(inputParts, options = {}) {
       id: p.id,
       name: p.name,
       staves: p.tail.staves,
-      origMeasures: p.measures.length,
+      origMeasures: p.origMeasures,
       logicalMeasures: p.tail.logicalMeasures,
       paddedMeasures: padCount,
     });

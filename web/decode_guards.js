@@ -217,7 +217,14 @@ function prependScorePrefixIfMissing(targetChunk, prefix, targetEnts = null, pre
  */
 export function truncateDuplicateTrailingSystems(
   tokens,
-  { simThreshold = 0.90, prefixSimThreshold = 0.80, entropies = null } = {},
+  {
+    simThreshold = 0.90,
+    prefixSimThreshold = 0.80,
+    entropies = null,
+    expectedSysCount = null,
+    sysYCentroids = null,
+    minSysYGap = 0.06,
+  } = {},
 ) {
   const trackEnts = Array.isArray(entropies);
   if (!tokens || tokens.length === 0) {
@@ -254,7 +261,17 @@ export function truncateDuplicateTrailingSystems(
   }
 
   let dropped = 0;
+  const yCentroids = Array.isArray(sysYCentroids) ? [...sysYCentroids] : null;
   while (chunks.length >= 2) {
+    // Guard on expectedSysCount: never drop below predicted system count (prevents strophic deletion)
+    if (
+      typeof expectedSysCount === 'number' &&
+      Number.isFinite(expectedSysCount) &&
+      expectedSysCount >= 1.5 &&
+      chunks.length <= Math.round(expectedSysCount)
+    ) {
+      break;
+    }
     const prev = chunks[chunks.length - 2].toks;
     const last = chunks[chunks.length - 1].toks;
     if (!prev || prev.length === 0 || !isBarlineToken(lastNonTextSpanToken(prev))) {
@@ -273,6 +290,17 @@ export function truncateDuplicateTrailingSystems(
 
     let action = null;
     for (let idx = chunks.length - 2; idx >= 0; idx--) {
+      // Guard on ca_xy_stats vertical separation: distinct systems on the page are NOT duplicate loops
+      if (
+        yCentroids &&
+        idx < yCentroids.length &&
+        chunks.length - 1 < yCentroids.length &&
+        Number.isFinite(yCentroids[idx]) &&
+        Number.isFinite(yCentroids[chunks.length - 1]) &&
+        Math.abs(yCentroids[chunks.length - 1] - yCentroids[idx]) >= minSysYGap
+      ) {
+        continue;
+      }
       const earlier = chunks[idx].toks;
       const prevBody = systemCanonicalBody(earlier);
       if (prevBody.length < 8) continue;
@@ -309,6 +337,7 @@ export function truncateDuplicateTrailingSystems(
     dropped += 1;
     if (action.kind === 'drop_last') {
       chunks.pop();
+      if (yCentroids && yCentroids.length > chunks.length) yCentroids.pop();
     } else {
       const matchIdx = action.idx;
       let prefix = [];
@@ -321,6 +350,7 @@ export function truncateDuplicateTrailingSystems(
         }
       }
       chunks.splice(matchIdx, 1);
+      if (yCentroids && matchIdx < yCentroids.length) yCentroids.splice(matchIdx, 1);
       if (prefix.length > 0 && chunks.length > 0) {
         const merged = prependScorePrefixIfMissing(chunks[0].toks, prefix, chunks[0].ents, prefixEnts);
         chunks[0].toks = merged.toks;
@@ -554,6 +584,25 @@ export function shouldEnterTextMode(textGateProb, thresh = 0.75) {
  * @param {{ minRestBars?: number, entropies?: readonly number[]|null }} [opts]
  * @returns {{ tokens: string[], droppedSystems: number, entropies?: number[] }}
  */
+function isAllRestExemptToken(t) {
+  if (!t || typeof t !== 'string') return false;
+  if (
+    t === '<multirest>' ||
+    t === 'nh-slash' ||
+    t === 'unpitched' ||
+    t === '<reh>' ||
+    t === '<tempo>'
+  ) {
+    return true;
+  }
+  return (
+    t.startsWith('multirest-') ||
+    t.startsWith('mrep-') ||
+    t.startsWith('volta-') ||
+    t.startsWith('bar-repeat-')
+  );
+}
+
 export function filterAllRestSystems(tokens, { minRestBars = 2, entropies = null } = {}) {
   const trackEnts = Array.isArray(entropies);
   if (!tokens || tokens.length === 0) {
@@ -589,7 +638,7 @@ export function filterAllRestSystems(tokens, { minRestBars = 2, entropies = null
     let nRests = 0;
     for (let i = 0; i < sysToks.length; i++) {
       const t = sysToks[i];
-      if (PITCH_STEPS.has(t)) {
+      if (PITCH_STEPS.has(t) || isAllRestExemptToken(t)) {
         hasNote = true;
         break;
       }

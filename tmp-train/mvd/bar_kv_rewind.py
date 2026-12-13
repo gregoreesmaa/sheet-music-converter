@@ -81,7 +81,8 @@ class BarRewindConfig:
     visual_kl_enabled: bool = False
     visual_kl_thr: float = 0.35
     visual_kl_conf_thr: float = 0.90
-    max_lp_drop: float = 2.5
+    max_lp_drop: float = 1.8
+    bar_rest_to_pitched_max_lp_drop: float = 1.0
     register_jump_semitones: int = 24
     meter_w: float = 6.0
     voice_w: float = 4.0
@@ -132,6 +133,9 @@ def _extract_staff_vcurs_tsig(gs: Any) -> Tuple[List[float], Optional[float]]:
     return active_vcurs, (None if tsig is None else float(tsig))
 
 
+_GROUP_SYMBOLS: Set[str] = {"brace", "bracket", "square", "line", "none"}
+
+
 class BarAnchorMonitor:
     """O(1) incremental bar/system monitor wrapping ``BekernFullGrammarState``."""
 
@@ -141,8 +145,14 @@ class BarAnchorMonitor:
         strict: bool = False,
         max_tuplet_depth: int = 2,
         cfg: Optional[BarRewindConfig] = None,
+        vocab: Optional[Sequence[str]] = None,
     ) -> None:
-        self.vocab_size = int(vocab_size)
+        if vocab is not None:
+            vocab_list = list(vocab)
+            self.vocab_size = len(vocab_list)
+        else:
+            vocab_list = None
+            self.vocab_size = int(vocab_size)
         self.cfg = cfg or BarRewindConfig()
         self.is_full = bekern_full.is_bekern_full_vocab_size(self.vocab_size)
         if self.is_full:
@@ -152,15 +162,24 @@ class BarAnchorMonitor:
                 vocab_size=self.vocab_size,
                 allow_percussion_tab=True,
             )
-            self.id_to_tok = bekern_full.FULL_ID_TO_TOKEN
-            self.tok_to_id = bekern_full.FULL_TOKEN_TO_ID
+            if vocab_list is not None:
+                self.id_to_tok = {i: t for i, t in enumerate(vocab_list)}
+                self.tok_to_id = {t: i for i, t in enumerate(vocab_list)}
+            else:
+                self.id_to_tok = bekern_full.FULL_ID_TO_TOKEN
+                self.tok_to_id = bekern_full.FULL_TOKEN_TO_ID
         else:
             self.grammar_state = grammar.PrefixState(
                 strict=strict,
                 max_tuplet_depth=max_tuplet_depth,
+                allow_percussion_tab=True,
             )
-            self.id_to_tok = getattr(grammar, "ID_TO_TOKEN", bekern_full.FULL_ID_TO_TOKEN)
-            self.tok_to_id = getattr(grammar, "TOKEN_TO_ID", bekern_full.FULL_TOKEN_TO_ID)
+            if vocab_list is not None:
+                self.id_to_tok = {i: t for i, t in enumerate(vocab_list)}
+                self.tok_to_id = {t: i for i, t in enumerate(vocab_list)}
+            else:
+                self.id_to_tok = getattr(grammar, "ID_TO_TOKEN", bekern_full.FULL_ID_TO_TOKEN)
+                self.tok_to_id = getattr(grammar, "TOKEN_TO_ID", bekern_full.FULL_TOKEN_TO_ID)
 
         self.bar_idx: int = 0
         self.total_bars: int = 0
@@ -169,8 +188,18 @@ class BarAnchorMonitor:
         self.prev_bar_median_midi_by_staff: Dict[int, float] = {}
         self.prev_bar_pitch_contour: Optional[Tuple[int, ...]] = None
 
+        # Leading Layer-0 bar header tracking (set True at <bos>/<sys>, cleared permanently on any non-header token)
+        self.in_leading_bar_header: bool = True
+        self.anchor: Optional[BarAnchor] = None
+        self._pending_transpose_args: int = 0
+        self._in_part_name_span: bool = False
+        self._after_staff_def: bool = False
+        self._after_group: bool = False
+
         # Current-bar scratch buffers (cleared on every bar close / rewind)
         self.cur_bar_has_pickup: bool = False
+        self.cur_bar_is_multirest: bool = False
+        self.conflicting_staves: Set[int] = set()
         self.cur_bar_clef_changed: Set[int] = set()
         self.cur_bar_pitches_by_staff: Dict[int, List[int]] = {}
         self.cur_bar_all_pitches: List[int] = []
@@ -200,6 +229,8 @@ class BarAnchorMonitor:
 
     def reset_bar_buffers(self) -> None:
         self.cur_bar_has_pickup = False
+        self.cur_bar_is_multirest = False
+        self.conflicting_staves.clear()
         self.cur_bar_clef_changed.clear()
         self.cur_bar_pitches_by_staff.clear()
         self.cur_bar_all_pitches.clear()
@@ -280,7 +311,8 @@ class BarAnchorMonitor:
 
         meter_err = 0.0
         voice_err = 0.0
-        for active_vcurs, tsig in all_staves:
+        conflicting_staves: Set[int] = set()
+        for st_idx, (active_vcurs, tsig) in enumerate(all_staves):
             if active_vcurs and tsig is not None and float(tsig) > 0.0:
                 ts = float(tsig)
                 # Exempt legitimate underfilled pickup / opening anacrusis / partial final bar
@@ -289,21 +321,32 @@ class BarAnchorMonitor:
                     or (self.total_bars == 0 and max(active_vcurs) < ts - 1e-3)
                     or (bar_tok == "bar-light-heavy" and max(active_vcurs) < ts - 1e-3)
                 )
+                st_meter_err = 0.0
                 for vc in active_vcurs:
                     diff = float(vc) - ts
                     if diff > 0.05:
-                        meter_err += abs(diff)
+                        st_meter_err += abs(diff)
                     elif diff < -0.05 and not is_exempt_underfill:
-                        meter_err += abs(diff)
+                        st_meter_err += abs(diff)
+                if st_meter_err > 1e-3:
+                    conflicting_staves.add(st_idx)
+                    meter_err += st_meter_err
                 if len(active_vcurs) > 1:
                     st_voice_err = float(max(active_vcurs) - min(active_vcurs))
                     if st_voice_err > 0.05:
                         voice_err += st_voice_err
 
-        # 2. Within-system staff-count mismatch (staves_in_bar is 0-indexed count of <staff> transitions -> n_staves = staves_in_bar + 1)
+        if grammar_state_override is None:
+            self.conflicting_staves = conflicting_staves
+
+        # 2. Within-system staff-count mismatch (exempt collapsed <multirest> bars!)
         n_staves = staves_in_bar + 1
         staff_err = 0.0
-        if self.expected_sys_staves is not None and n_staves != self.expected_sys_staves:
+        if (
+            not self.cur_bar_is_multirest
+            and self.expected_sys_staves is not None
+            and n_staves != self.expected_sys_staves
+        ):
             staff_err = float(abs(n_staves - self.expected_sys_staves))
 
         # 3. Clef-relative register jump (>= register_jump_semitones without intervening clef change)
@@ -379,6 +422,9 @@ class BarAnchorMonitor:
             if tok == "<pickup>":
                 self.cur_bar_has_pickup = True
                 self._last_pitch_staff = None
+            elif tok == "<multirest>" or tok.startswith("multirest-"):
+                self.cur_bar_is_multirest = True
+                self._last_pitch_staff = None
             elif tok.startswith("clef-"):
                 self.cur_bar_clef_changed.add(self.current_staff_idx())
                 self._last_pitch_staff = None
@@ -424,6 +470,11 @@ class BarAnchorMonitor:
             self.sys_idx += 1
             self.bar_idx = 0
             self.expected_sys_staves = None
+            self.in_leading_bar_header = True
+            self._pending_transpose_args = 0
+            self._in_part_name_span = False
+            self._after_staff_def = False
+            self._after_group = False
             self.reset_bar_buffers()
             return "sys"
 
@@ -437,11 +488,117 @@ class BarAnchorMonitor:
                 pass
         return "normal"
 
+    def update(
+        self,
+        tok_id: int,
+        tok_str: Optional[str] = None,
+        kv_len: Optional[int] = None,
+        *,
+        out_len: Optional[int] = None,
+        guard_state: Optional[Any] = None,
+        text_span_count: int = 0,
+        pending_close: bool = False,
+        prob: float = 1.0,
+        logprob: float = 0.0,
+        step_logits: Optional[torch.Tensor] = None,
+    ) -> str:
+        """Incremental Layer-0 header anchor update + token observation.
+
+        Updates ``self.anchor`` at each complete Layer-0 header unit boundary while
+        ``self.in_leading_bar_header`` is True (set True only at ``<bos>`` and ``<sys>``;
+        cleared False permanently on any non-Layer-0-header token until the next ``<sys>``).
+        """
+        tok = tok_str if tok_str is not None else self.tok_str(tok_id)
+        eff_kv = int(kv_len) if kv_len is not None else 0
+        eff_out = int(out_len) if out_len is not None else eff_kv
+
+        if tok == "<bos>":
+            self.in_leading_bar_header = True
+            self._pending_transpose_args = 0
+            self._in_part_name_span = False
+            self._after_staff_def = False
+            self._after_group = False
+            if kv_len is not None:
+                self.anchor = self.snapshot_anchor(
+                    kv_len=eff_kv,
+                    out_len=eff_out,
+                    trigger_id=int(tok_id),
+                    guard_state=guard_state,
+                    text_span_count=text_span_count,
+                    pending_close=pending_close,
+                )
+            return "normal"
+
+        should_snapshot_hdr = False
+        if self.in_leading_bar_header:
+            if self._in_part_name_span:
+                if tok == "</text_span>":
+                    self._in_part_name_span = False
+                    should_snapshot_hdr = True
+            elif self._pending_transpose_args > 0:
+                self._pending_transpose_args -= 1
+                if self._pending_transpose_args == 0:
+                    should_snapshot_hdr = True
+            elif tok == "<part_name>":
+                self._in_part_name_span = True
+                self._after_staff_def = False
+                self._after_group = False
+            elif tok == "<transpose>":
+                self._pending_transpose_args = 2
+                self._after_staff_def = False
+                self._after_group = False
+            elif tok.startswith("<schema:") or tok.startswith("clef-") or tok.startswith("key") or tok.startswith("time-") or tok == "<part>":
+                self._after_staff_def = False
+                self._after_group = False
+                should_snapshot_hdr = True
+            elif tok == "<staff-def>":
+                self._after_staff_def = True
+                self._after_group = False
+                should_snapshot_hdr = True
+            elif self._after_staff_def and tok.startswith("lines-"):
+                self._after_staff_def = False
+                should_snapshot_hdr = True
+            elif tok == "<group>":
+                self._after_group = True
+                self._after_staff_def = False
+                should_snapshot_hdr = True
+            elif self._after_group and tok in _GROUP_SYMBOLS:
+                self._after_group = False
+                should_snapshot_hdr = True
+            elif tok == "<sys>":
+                should_snapshot_hdr = True
+            else:
+                self.in_leading_bar_header = False
+                self._after_staff_def = False
+                self._after_group = False
+
+        ev = self.observe_token(
+            int(tok_id),
+            prob=prob,
+            logprob=logprob,
+            step_logits=step_logits,
+        )
+        if ev == "sys" or should_snapshot_hdr:
+            if kv_len is not None:
+                self.anchor = self.snapshot_anchor(
+                    kv_len=eff_kv,
+                    out_len=eff_out,
+                    trigger_id=int(tok_id),
+                    guard_state=guard_state,
+                    text_span_count=text_span_count,
+                    pending_close=pending_close,
+                )
+        return ev
+
     def commit_bar_close(self, bar_tok: str) -> None:
         """Finalize a closed bar after Trigger A/B check (accepted or kept)."""
         ms = getattr(self.grammar_state, "music_state", self.grammar_state)
         n_staves = int(getattr(ms, "staves_in_bar", 0)) + 1
-        if self.expected_sys_staves is None and len(self.cur_bar_ids) > 1:
+        if (
+            not self.cur_bar_is_multirest
+            and self.expected_sys_staves is None
+            and len(self.cur_bar_ids) > 1
+        ):
             self.expected_sys_staves = n_staves
         for st_idx, plist in self.cur_bar_pitches_by_staff.items():
             if len(plist) >= 2:
@@ -493,14 +650,47 @@ def _build_allowed_mask(
 
 
 def _remaining_beat_forbidden_ids(
-    gs: Any,
-    tok_to_id: Dict[str, int],
+    gs: Any = None,
+    tok_to_id: Optional[Dict[str, int]] = None,
+    *,
+    ms_mode: Optional[str] = None,
+    rem: Optional[float] = None,
+    base_beats: Optional[Dict[str, float]] = None,
 ) -> Set[int]:
-    """Return duration token IDs that would overflow remaining beats in the active bar."""
-    if getattr(gs, "in_text_span", False):
+    """Return duration/rest/unpitched token IDs that would overflow remaining beats in the active bar.
+
+    When ``ms_mode in ("chord", "grace", "rest", "unpitched")``, returns empty set so
+    ``allowed \\ forb`` never deadlocks on the duration token following ``rest`` / ``unpitched``.
+    When ``ms_mode not in ("chord", "grace", "rest", "unpitched")`` and ``rem < 0.03125 - 1e-4``,
+    forbids ``"rest"`` and ``"unpitched"`` alongside all base durations.
+    """
+    t2i = tok_to_id if tok_to_id is not None else bekern_full.FULL_TOKEN_TO_ID
+    beats_map = base_beats if base_beats is not None else _DUR_BASE_BEATS
+
+    if ms_mode is not None or rem is not None:
+        eff_mode = ms_mode
+        eff_rem = float(rem) if rem is not None else 0.0
+        if eff_mode in ("chord", "grace", "rest", "unpitched"):
+            return set()
+        forb: Set[int] = set()
+        if eff_rem < 0.03125 - 1e-4:
+            for d_tok in beats_map:
+                if d_tok in t2i:
+                    forb.add(t2i[d_tok])
+            for extra in ("rest", "unpitched"):
+                if extra in t2i:
+                    forb.add(t2i[extra])
+            return forb
+        for d_tok, beats in beats_map.items():
+            if beats > eff_rem + 1e-4 and d_tok in t2i:
+                forb.add(t2i[d_tok])
+        return forb
+
+    if gs is None or getattr(gs, "in_text_span", False):
         return set()
     ms = getattr(gs, "music_state", gs)
-    if getattr(ms, "mode", None) in ("chord", "grace") or getattr(ms, "ev_grace", False):
+    cur_mode = getattr(ms, "mode", None)
+    if cur_mode in ("chord", "grace", "rest", "unpitched") or getattr(ms, "ev_grace", False):
         return set()
     tsig = ms._active_tsig() if hasattr(ms, "_active_tsig") else getattr(ms, "tsig", None)
     if tsig is None or float(tsig) <= 0.0:
@@ -512,13 +702,19 @@ def _remaining_beat_forbidden_ids(
     if not vcurs or seg >= len(vcurs):
         return set()
     pend = float(ms._pending_value()) if hasattr(ms, "_pending_value") else 0.0
-    rem = float(tsig) - (float(vcurs[seg]) + pend)
-    if rem <= 1e-4:
-        return {tok_to_id[d] for d in _DUR_BASE_BEATS if d in tok_to_id}
-    forb: Set[int] = set()
-    for d_tok, beats in _DUR_BASE_BEATS.items():
-        if beats > rem + 1e-4 and d_tok in tok_to_id:
-            forb.add(tok_to_id[d_tok])
+    eff_rem = float(tsig) - (float(vcurs[seg]) + pend)
+    forb = set()
+    if eff_rem < 0.03125 - 1e-4:
+        for d_tok in beats_map:
+            if d_tok in t2i:
+                forb.add(t2i[d_tok])
+        for extra in ("rest", "unpitched"):
+            if extra in t2i:
+                forb.add(t2i[extra])
+        return forb
+    for d_tok, beats in beats_map.items():
+        if beats > eff_rem + 1e-4 and d_tok in t2i:
+            forb.add(t2i[d_tok])
     return forb
 
 
@@ -842,8 +1038,17 @@ def _beam_redecode_bar(
     if not finished:
         return None
     finished.sort(key=lambda x: x[0], reverse=True)
+    failed_has_bar_rest = any(monitor.tok_str(t) == "bar-rest" for t in failed_bar_ids)
+    conflicting_staves = set(getattr(monitor, "conflicting_staves", set()))
+    bar_rest_tid = monitor.tok_to_id.get("bar-rest")
     for _score, win_lp, win_ids, win_errs in finished:
-        if win_lp < failed_raw_lp - float(cfg.max_lp_drop):
+        win_has_pitched = any(monitor.tok_str(t) in _STEP_TO_SEMITONE for t in win_ids)
+        eff_max_drop = (
+            float(cfg.bar_rest_to_pitched_max_lp_drop)
+            if (failed_has_bar_rest and win_has_pitched and not conflicting_staves)
+            else float(cfg.max_lp_drop)
+        )
+        if win_lp < failed_raw_lp - eff_max_drop:
             continue
         # Candidate must resolve Trigger A cleanly
         if (
@@ -959,6 +1164,7 @@ def generate_with_bar_kv_rewind(
     bars_checked = 0
     visual_kl_checks = 0
     trigger_reasons: Dict[str, int] = {"meter": 0, "staff": 0, "register": 0, "visual_kl": 0}
+    flagged_measures: List[Dict[str, Any]] = []
     rewind_ms = 0.0
 
     cur_id = int(bos_id)
@@ -1067,8 +1273,9 @@ def generate_with_bar_kv_rewind(
             bar_tok = monitor.tok_str(next_id)
             bars_checked += 1
             trig_reason: Optional[str] = None
+            failed_errs: Dict[str, float] = {"meter_err": 0.0, "voice_err": 0.0, "staff_err": 0.0, "max_reg_jump": 0.0}
             if rw_cfg.enabled and n_triggered < int(rw_cfg.max_rewinds_per_page) and anchor is not None:
-                trig_reason, _errs = monitor.evaluate_trigger_a(bar_tok=bar_tok)
+                trig_reason, failed_errs = monitor.evaluate_trigger_a(bar_tok=bar_tok)
                 if trig_reason is None and monitor.should_check_visual_kl():
                     visual_kl_checks += 1
                     if cached_mem_blank is None:
@@ -1168,6 +1375,18 @@ def generate_with_bar_kv_rewind(
                     )
                     cur_id = last_win_id
                     continue
+                # Rejected rewind: preserve literal failed_bar_ids and flag "printed_meter_mismatch"
+                # iff failed_errs["meter_err"] > 1e-3.
+                if float(failed_errs.get("meter_err", 0.0)) > 1e-3:
+                    flagged_measures.append(
+                        {
+                            "system_index": int(monitor.sys_idx),
+                            "bar_in_system": int(monitor.bar_idx),
+                            "measure": int(monitor.total_bars + 1),
+                            "meter_err": round(float(failed_errs["meter_err"]), 4),
+                            "flags": ["printed_meter_mismatch"],
+                        }
+                    )
                 rewind_ms += (time.perf_counter() - t_rw) * 1000.0
 
             monitor.commit_bar_close(bar_tok)
@@ -1187,6 +1406,7 @@ def generate_with_bar_kv_rewind(
     stats: Dict[str, Any] = {
         "router_info": router_info,
         "text_spans": text_spans,
+        "flagged_measures": flagged_measures,
         "rewind_telemetry": {
             "n_triggered": int(n_triggered),
             "n_accepted": int(n_accepted),
@@ -1198,3 +1418,21 @@ def generate_with_bar_kv_rewind(
         },
     }
     return seq, stats
+
+
+def run_bar_kv_rewind(
+    model: Any,
+    images: torch.Tensor,
+    **kwargs: Any,
+) -> Tuple[List[str], List[Dict[str, Any]]]:
+    """Task-2 canonical wrapper returning ``(tokens, flagged_measures)`` with Visual-KL disabled by default."""
+    cfg = kwargs.pop("cfg", None) or BarRewindConfig(enabled=True, visual_kl_enabled=False)
+    seq, stats = generate_with_bar_kv_rewind(model, images, cfg=cfg, **kwargs)
+    vocab_size = int(model.cfg.vocab_size)
+    id_to_tok = (
+        bekern_full.FULL_ID_TO_TOKEN
+        if bekern_full.is_bekern_full_vocab_size(vocab_size)
+        else getattr(grammar, "ID_TO_TOKEN", bekern_full.FULL_ID_TO_TOKEN)
+    )
+    toks = [id_to_tok.get(int(i), "") for i in seq[0].tolist() if id_to_tok.get(int(i), "") not in ("<bos>", "<eos>", "<pad>", "")]
+    return toks, list(stats.get("flagged_measures", []))

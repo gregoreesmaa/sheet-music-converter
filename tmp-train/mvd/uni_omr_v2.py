@@ -479,6 +479,7 @@ class UniOMRv2Config:
     backbone_channels: Tuple[int, int, int, int] = (64, 128, 240, 448)
     backbone_blocks: Tuple[int, int, int, int] = (1, 2, 3, 3)
     backbone_expand: float = 2.0
+    stage_expand: Optional[Tuple[float, float, float, float]] = None
     mixstyle_prob: float = 0.0
 
     # Router & token budget
@@ -518,6 +519,7 @@ class UniOMRv2Config:
     dec_ffn_mult: Optional[float] = None
     use_yoco_cla: bool = False
     yoco_cross_banks: Tuple[int, ...] = (0, 3, 7)
+    deepstack_bank_map: Optional[Tuple[int, ...]] = None
     yoco_cross_kv_heads: Optional[int] = None
     yoco_self_kv_heads: Optional[int] = None
     use_resformer_v_res: bool = False
@@ -582,6 +584,9 @@ class UniOMRv2Config:
 
     # Opt-in interior-percentile dark-border thresholding in InkTokenRouterV2 (default False for parity)
     percentile_border_thr: bool = False
+    # Phase 4: opt-in 11-class ProseLayoutHead on encoder p3.detach() + Two-Gear scale embeddings (default False for parity)
+    use_prose_layout_head: bool = False
+    use_scale_id_emb: bool = False
 
     # Model iteration number: bump on EVERY model change. Stamped into every
     # checkpoint; --resume refuses cross-iteration continuation (warm-start
@@ -606,6 +611,13 @@ class UniOMRv2Config:
         self.rope_jitter = float(max(0.0, self.rope_jitter))
         self.mixstyle_prob = float(max(0.0, min(1.0, self.mixstyle_prob)))
         self.vrfm_band_alpha = float(max(0.0, self.vrfm_band_alpha))
+        if self.stage_expand is not None:
+            se = tuple(float(x) for x in self.stage_expand)
+            if len(se) != 4:
+                raise ValueError(f"stage_expand must have length 4, got {se}")
+            self.stage_expand = se
+        if self.deepstack_bank_map is not None:
+            self.deepstack_bank_map = tuple(int(x) for x in self.deepstack_bank_map)
         if self.yoco_cross_kv_heads is not None:
             if self.n_heads % int(self.yoco_cross_kv_heads) != 0:
                 raise ValueError(
@@ -911,19 +923,23 @@ class UniOMRv2Config:
             ffn_mult=3.5,
             dec_ffn_mult=2.0,
             axial_ffn_mult=2.0,
-            backbone_channels=(96, 192, 320, 512),
+            backbone_channels=(64, 192, 320, 512),
             backbone_blocks=(1, 2, 3, 3),
             backbone_expand=2.0,
+            stage_expand=(1.0, 1.25, 2.0, 2.0),
             router_hidden=64,
-            max_mem_tokens=6144,
+            max_mem_tokens=4096,
             aniso_patch_merger=True,
             p2_subpatch_pack=True,
             mtp_k=4,
             n_register_tokens=8,
             use_yoco_cla=True,
-            yoco_cross_banks=(0, 1, 2, 4, 6, 7),
+            yoco_cross_banks=(0, 1, 3, 4, 6, 7),
+            deepstack_bank_map=(0, 0, 1, -1, -1, -1),
             yoco_cross_kv_heads=6,
             yoco_self_kv_heads=6,
+            use_prose_layout_head=True,
+            use_scale_id_emb=True,
             use_resformer_v_res=True,
             use_diff_cross_attn=True,
             use_coordkey_ca=True,
@@ -1313,6 +1329,7 @@ class AnisotropicMusicBackbone(nn.Module):
         channels: Tuple[int, int, int, int] = (64, 128, 240, 448),
         blocks: Tuple[int, int, int, int] = (1, 2, 3, 3),
         expand_ratio: float = 2.0,
+        stage_expand: Optional[Tuple[float, float, float, float]] = None,
         mixstyle_prob: float = 0.0,
         enable_staff_rectifier: bool = False,
         rectifier_hidden: int = 64,
@@ -1322,14 +1339,19 @@ class AnisotropicMusicBackbone(nn.Module):
         super().__init__()
         c1, c2, c3, c4 = channels
         n1, n2, n3, n4 = blocks
+        se = (
+            tuple(float(x) for x in stage_expand)
+            if stage_expand is not None
+            else (float(expand_ratio),) * 4
+        )
         self.p2_ch = c2
         self.p3_ch = c3
         self.grad_checkpoint = bool(grad_checkpoint)
 
-        self.stage1 = _AnisoStage(3, c1, n_blocks=n1, stride=2, expand_ratio=expand_ratio)
-        self.stage2 = _AnisoStage(c1, c2, n_blocks=n2, stride=2, expand_ratio=expand_ratio)
-        self.stage3 = _AnisoStage(c2, c3, n_blocks=n3, stride=2, expand_ratio=expand_ratio)
-        self.stage4 = _AnisoStage(c3, c4, n_blocks=n4, stride=1, expand_ratio=expand_ratio)
+        self.stage1 = _AnisoStage(3, c1, n_blocks=n1, stride=2, expand_ratio=se[0])
+        self.stage2 = _AnisoStage(c1, c2, n_blocks=n2, stride=2, expand_ratio=se[1])
+        self.stage3 = _AnisoStage(c2, c3, n_blocks=n3, stride=2, expand_ratio=se[2])
+        self.stage4 = _AnisoStage(c3, c4, n_blocks=n4, stride=1, expand_ratio=se[3])
 
         self.p2_unshuffle = nn.PixelUnshuffle(2)
         self.p2_to_p3 = _P2LateralFuse(c2, c3)
@@ -1521,12 +1543,13 @@ class AspectNormalizedRoPE2D(nn.Module):
         coords: Optional[torch.Tensor] = None,
         is_full_grid: bool = False,
         kept_idx_ext: Optional[torch.Tensor] = None,
+        y_range_norm: Optional[torch.Tensor] = None,
     ) -> Tuple[torch.Tensor, torch.Tensor]:
         """Fast cached 2D-RoPE lookup for router-indexed grid tokens (exact parity with ``forward``)."""
-        if self.training and self.rope_jitter > 0.0:
+        if (self.training and self.rope_jitter > 0.0) or (y_range_norm is not None):
             if coords is None:
-                raise ValueError("coords must be provided when rope_jitter > 0 during training")
-            return self.forward(coords, grid_hw=grid_hw, dtype=dtype)
+                raise ValueError("coords must be provided when rope_jitter > 0 or y_range_norm is set")
+            return self.forward(coords, grid_hw=grid_hw, dtype=dtype, y_range_norm=y_range_norm)
         h_p, w_p = int(grid_hw[0]), int(grid_hw[1])
         cos_ext, sin_ext = self._get_grid_cos_sin(h_p, w_p, kept_idx.device, dtype)
         B = kept_idx.shape[0]
@@ -1552,6 +1575,7 @@ class AspectNormalizedRoPE2D(nn.Module):
         coords: torch.Tensor,
         grid_hw: Tuple[int, int],
         dtype: torch.dtype,
+        y_range_norm: Optional[torch.Tensor] = None,
     ) -> Tuple[torch.Tensor, torch.Tensor]:
         h_p, w_p = int(grid_hw[0]), int(grid_hw[1])
         inv_f = (
@@ -1562,6 +1586,15 @@ class AspectNormalizedRoPE2D(nn.Module):
         coords_f = coords if coords.dtype == torch.float32 else coords.to(torch.float32)
         y_norm = coords_f[..., 0] / float(max(1, h_p - 1))
         x_norm = coords_f[..., 1] / float(max(1, w_p - 1))
+        if y_range_norm is not None:
+            yr = y_range_norm.to(device=coords.device, dtype=torch.float32)
+            if yr.ndim == 1:
+                y0 = yr[0]
+                y1 = yr[1]
+            else:
+                y0 = yr[:, 0].view((-1,) + (1,) * (y_norm.ndim - 1))
+                y1 = yr[:, 1].view((-1,) + (1,) * (y_norm.ndim - 1))
+            y_norm = y0 + y_norm * (y1 - y0)
         if self.training and self.rope_jitter > 0.0:
             j = self.rope_jitter
             if y_norm.ndim >= 2:
@@ -1601,6 +1634,7 @@ class _SelfAttention(nn.Module):
         x: torch.Tensor,
         rope_cos: torch.Tensor,
         rope_sin: torch.Tensor,
+        attn_mask: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         B, L, _ = x.shape
         q, k, v = self.qkv_proj(x).chunk(3, dim=-1)
@@ -1611,7 +1645,7 @@ class _SelfAttention(nn.Module):
         q = q.transpose(1, 2)
         k = k.transpose(1, 2)
         v = v.view(B, L, self.n_heads, self.head_dim).transpose(1, 2)
-        out = _sdpa(q, k, v, attn_mask=None, is_causal=False)
+        out = _sdpa(q, k, v, attn_mask=attn_mask, is_causal=False)
         out = out.transpose(1, 2).reshape(B, L, self.d_model)
         return self.o_proj(out)
 
@@ -1717,19 +1751,20 @@ class PatchMerger1x2(nn.Module):
         x = x.reshape(B, H, w_m, 2 * D)
         out = self.fc2(F.silu(self.fc1(x), inplace=True))
         if self.p2_proj is not None and self.p2_norm is not None and p2 is not None:
-            # p2 is (B, C2, H_p2, W_p2) at /4; align to (2*H, w_m) then pack 2x1 vertical sub-bands into channels.
+            # p2 is (B, C2, H_p2, W_p2) at /4; align to (2*H, w_m) strictly in <= 4D (zero 5D reshapes).
             p2_f = p2.to(dtype=out.dtype)
             target_h, target_w = 2 * H, w_m
             if p2_f.shape[2] == target_h and p2_f.shape[3] == 4 * target_w:
-                p2_aligned = F.avg_pool2d(p2_f, kernel_size=(1, 4), stride=(1, 4))
+                p2_aligned = 0.25 * (
+                    (p2_f[:, :, :, 0::4] + p2_f[:, :, :, 1::4])
+                    + (p2_f[:, :, :, 2::4] + p2_f[:, :, :, 3::4])
+                )
             else:
                 p2_aligned = F.adaptive_avg_pool2d(p2_f, (target_h, target_w))
-            # (B, C2, H, 2, w_m) -> (B, H, w_m, 2*C2)
-            p2_packed = (
-                p2_aligned.reshape(B, self.p2_channels, H, 2, w_m)
-                .permute(0, 2, 4, 3, 1)
-                .reshape(B, H, w_m, 2 * self.p2_channels)
-            )
+            # 4D vertical 2x packing: (B, C2, 2*H, w_m) -> (B, H, w_m, 2*C2)
+            p2_packed = torch.cat(
+                [p2_aligned[:, :, 0::2, :], p2_aligned[:, :, 1::2, :]], dim=1
+            ).permute(0, 2, 3, 1)
             out = out + self.p2_proj(self.p2_norm(p2_packed))
         return out
 
@@ -1827,6 +1862,7 @@ class InkTokenRouterV2(nn.Module):
         w_p: int,
         patch_stride_hw: Tuple[int, int] = (16, 16),
         percentile_border_thr: bool = False,
+        content_hw_px: Optional[torch.Tensor] = None,
     ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """Compute edge-connected dark-border-masked high-pass ink map and soft paper_gate.
 
@@ -1844,6 +1880,11 @@ class InkTokenRouterV2(nn.Module):
         interior paper crop: ``dark_thr = clamp(0.35 * p75_interior, 0.05, 0.22)``
         and ``bright_thr = clamp(0.45 * p75_interior, 0.08, 0.35)`` (capped at the
         default ceiling so bright parchment notation is never crushed).
+
+        When ``content_hw_px`` ``(B, 2)`` is provided for right/bottom-padded batches,
+        zeroes ``bright_i`` outside ``[0:h_c, 0:w_c)`` *before* ``cumsum`` and scopes
+        border thresholds, box-filter ``local_bg``, and grid validity strictly to each
+        sample's unpadded content rectangle for exact ``B > 1`` vs ``B == 1`` parity.
         """
         if images.shape[1] == 3:
             luma = images[:, 0:1].to(torch.float32) * 0.299
@@ -1853,42 +1894,73 @@ class InkTokenRouterV2(nn.Module):
 
         # Per-image adaptive dark-border thresholds (downsampled 4x for ~0 overhead).
         # Handles underexposed/dim aged paper while floor >= 0.05 keeps all-black images dark.
-        _, _, _lh, _lw = luma.shape
-        luma_ds = F.avg_pool2d(luma, kernel_size=4, stride=4) if (_lh >= 4 and _lw >= 4) else luma
-        if percentile_border_thr:
-            _, _, _dh, _dw = luma_ds.shape
-            iy0 = int(_dh * 0.20)
-            iy1 = max(iy0 + 1, int(_dh * 0.80))
-            ix0 = int(_dw * 0.20)
-            ix1 = max(ix0 + 1, int(_dw * 0.80))
-            interior_flat = luma_ds[:, :, iy0:iy1, ix0:ix1].flatten(1)
-            n_int = interior_flat.shape[1]
-            if torch.onnx.is_in_onnx_export():
-                k75_top = max(1, min(n_int, n_int - int(round(0.75 * max(0, n_int - 1)))))
-                p75_int = torch.topk(interior_flat, k=k75_top, dim=1, largest=True, sorted=True).values[:, -1:].view(-1, 1, 1, 1)
-            else:
-                k75 = max(1, min(n_int, int(round(0.75 * max(0, n_int - 1))) + 1))
-                p75_int = torch.kthvalue(interior_flat, k=k75, dim=1).values.view(-1, 1, 1, 1)
-            dark_thr = torch.clamp(0.35 * p75_int, min=0.05, max=0.22)
-            bright_thr = torch.clamp(0.45 * p75_int, min=0.08, max=0.35)
-        else:
-            luma_flat = luma_ds.flatten(1)
-            n_ds = luma_flat.shape[1]
+        B_img, _, _lh, _lw = luma.shape
+        valid_px: Optional[torch.Tensor] = None
+        hc_t: Optional[torch.Tensor] = None
+        wc_t: Optional[torch.Tensor] = None
+        has_px_pad = False
+        if content_hw_px is not None:
+            chw = content_hw_px.to(device=luma.device, dtype=torch.long)
+            if chw.ndim == 1:
+                chw = chw.unsqueeze(0).expand(B_img, -1)
+            hc_t = chw[:, 0].clamp(min=1, max=_lh)
+            wc_t = chw[:, 1].clamp(min=1, max=_lw)
+            has_px_pad = bool((hc_t < _lh).any().item() or (wc_t < _lw).any().item())
+            if has_px_pad:
+                yy = torch.arange(_lh, device=luma.device, dtype=torch.long).view(1, 1, _lh, 1)
+                xx = torch.arange(_lw, device=luma.device, dtype=torch.long).view(1, 1, 1, _lw)
+                valid_px = (yy < hc_t.view(B_img, 1, 1, 1)) & (xx < wc_t.view(B_img, 1, 1, 1))
+
+        def _compute_thresholds(luma_crop: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
+            _, _, ch, cw = luma_crop.shape
+            lds = F.avg_pool2d(luma_crop, kernel_size=4, stride=4) if (ch >= 4 and cw >= 4) else luma_crop
+            if percentile_border_thr:
+                _, _, dh, dw = lds.shape
+                iy0 = int(dh * 0.20)
+                iy1 = max(iy0 + 1, int(dh * 0.80))
+                ix0 = int(dw * 0.20)
+                ix1 = max(ix0 + 1, int(dw * 0.80))
+                int_flat = lds[:, :, iy0:iy1, ix0:ix1].flatten(1)
+                n_int = int_flat.shape[1]
+                if torch.onnx.is_in_onnx_export():
+                    k75_top = max(1, min(n_int, n_int - int(round(0.75 * max(0, n_int - 1)))))
+                    p75 = torch.topk(int_flat, k=k75_top, dim=1, largest=True, sorted=True).values[:, -1:].view(-1, 1, 1, 1)
+                else:
+                    k75 = max(1, min(n_int, int(round(0.75 * max(0, n_int - 1))) + 1))
+                    p75 = torch.kthvalue(int_flat, k=k75, dim=1).values.view(-1, 1, 1, 1)
+                return torch.clamp(0.35 * p75, min=0.05, max=0.22), torch.clamp(0.45 * p75, min=0.08, max=0.35)
+            lflat = lds.flatten(1)
+            n_ds = lflat.shape[1]
             if torch.onnx.is_in_onnx_export():
                 k90_top = max(1, min(n_ds, n_ds - int(round(0.90 * max(0, n_ds - 1)))))
-                p90_luma = torch.topk(luma_flat, k=k90_top, dim=1, largest=True, sorted=True).values[:, -1:].view(-1, 1, 1, 1)
+                p90 = torch.topk(lflat, k=k90_top, dim=1, largest=True, sorted=True).values[:, -1:].view(-1, 1, 1, 1)
             else:
                 k90 = max(1, min(n_ds, int(round(0.90 * max(0, n_ds - 1))) + 1))
-                p90_luma = torch.kthvalue(luma_flat, k=k90, dim=1).values.view(-1, 1, 1, 1)
-            bright_thr = torch.clamp(0.85 * p90_luma, min=0.05, max=0.35)
-            dark_thr = torch.clamp(0.65 * p90_luma, min=0.05, max=0.22)
+                p90 = torch.kthvalue(lflat, k=k90, dim=1).values.view(-1, 1, 1, 1)
+            return torch.clamp(0.65 * p90, min=0.05, max=0.22), torch.clamp(0.85 * p90, min=0.05, max=0.35)
+
+        if has_px_pad and hc_t is not None and wc_t is not None:
+            d_list: List[torch.Tensor] = []
+            b_list: List[torch.Tensor] = []
+            for bi in range(B_img):
+                dt_b, bt_b = _compute_thresholds(luma[bi : bi + 1, :, : int(hc_t[bi].item()), : int(wc_t[bi].item())])
+                d_list.append(dt_b)
+                b_list.append(bt_b)
+            dark_thr = torch.cat(d_list, dim=0)
+            bright_thr = torch.cat(b_list, dim=0)
+        else:
+            dark_thr, bright_thr = _compute_thresholds(luma)
 
         # Edge-connected dark-border mask: 2 cumsums (0 flips) — bit-identical to 4-edge scan.
         # Since (luma < dark_thr) implies bright_i == 0 (dark_thr <= bright_thr),
         # cs_y == cs_y[:, :, -1:, :] iff no bright pixel at y..H-1.
+        # Pre-cumsum zeroing of bright_i outside valid_px ensures padded borders never corrupt bottom/right scans.
         in_onnx = torch.onnx.is_in_onnx_export()
         cs_dtype = torch.int16 if (max(_lh, _lw) < 32767 and not in_onnx) else torch.int32
-        bright_i = (luma >= bright_thr).to(cs_dtype)
+        bright_mask = luma >= bright_thr
+        if valid_px is not None:
+            bright_mask = bright_mask & valid_px
+        bright_i = bright_mask.to(cs_dtype)
         cs_y = bright_i.cumsum(dim=2, dtype=cs_dtype)
         cs_x = bright_i.cumsum(dim=3, dtype=cs_dtype)
         edge_dark = (
@@ -1898,7 +1970,10 @@ class InkTokenRouterV2(nn.Module):
             | (cs_x == cs_x[:, :, :, -1:])
         )
         dil_dtype = torch.float16 if (luma.is_cuda and not in_onnx) else luma.dtype
-        border_px = (edge_dark & (luma < dark_thr)).to(dil_dtype)
+        border_mask = edge_dark & (luma < dark_thr)
+        if valid_px is not None:
+            border_mask = border_mask & valid_px
+        border_px = border_mask.to(dil_dtype)
 
         # Dilate ONLY the outer border mask by 6px in pixel space (separable 1x13 + 13x1)
         border_dilated_px = F.max_pool2d(
@@ -1908,14 +1983,24 @@ class InkTokenRouterV2(nn.Module):
             padding=(6, 0),
         ).to(luma.dtype)
         paper_px = (1.0 - border_dilated_px).clamp_(0.0, 1.0)
-
-        local_bg = F.avg_pool2d(
-            F.avg_pool2d(luma, kernel_size=(1, 31), stride=1, padding=(0, 15), count_include_pad=False),
-            kernel_size=(31, 1),
-            stride=1,
-            padding=(15, 0),
-            count_include_pad=False,
-        )
+        if valid_px is not None:
+            vf_px = valid_px.to(luma.dtype)
+            paper_px = paper_px * vf_px
+            luma_m = luma * vf_px
+            bg_h = F.avg_pool2d(luma_m, kernel_size=(1, 31), stride=1, padding=(0, 15), count_include_pad=False) / (
+                F.avg_pool2d(vf_px, kernel_size=(1, 31), stride=1, padding=(0, 15), count_include_pad=False).clamp(min=1e-6)
+            )
+            local_bg = F.avg_pool2d(bg_h * vf_px, kernel_size=(31, 1), stride=1, padding=(15, 0), count_include_pad=False) / (
+                F.avg_pool2d(vf_px, kernel_size=(31, 1), stride=1, padding=(15, 0), count_include_pad=False).clamp(min=1e-6)
+            )
+        else:
+            local_bg = F.avg_pool2d(
+                F.avg_pool2d(luma, kernel_size=(1, 31), stride=1, padding=(0, 15), count_include_pad=False),
+                kernel_size=(31, 1),
+                stride=1,
+                padding=(15, 0),
+                count_include_pad=False,
+            )
         local_ink = local_bg.sub(luma).div_(local_bg.clamp(min=0.15)).clamp_(0.0, 1.0).mul_(paper_px)
         _, _, H, W = local_ink.shape
         stride_h, stride_w = int(patch_stride_hw[0]), int(patch_stride_hw[1])
@@ -1940,6 +2025,13 @@ class InkTokenRouterV2(nn.Module):
         local_ink_grid = ink_max.mul_(0.5).add_(ink_avg, alpha=0.5)
 
         effective_paper = (paper_grid_f > 0.5).detach()
+        if has_px_pad and hc_t is not None and wc_t is not None:
+            hp_t = ((hc_t + stride_h - 1) // stride_h).clamp(min=1, max=h_p)
+            wp_t = ((wc_t + stride_w - 1) // stride_w).clamp(min=1, max=w_p)
+            gy = torch.arange(h_p, device=luma.device, dtype=torch.long).view(1, 1, h_p, 1)
+            gx = torch.arange(w_p, device=luma.device, dtype=torch.long).view(1, 1, 1, w_p)
+            valid_g = (gy < hp_t.view(B_img, 1, 1, 1)) & (gx < wp_t.view(B_img, 1, 1, 1))
+            effective_paper = (effective_paper & valid_g).detach()
 
         local_ink_grid = local_ink_grid.mul_(effective_paper.to(local_ink_grid.dtype))
         paper_gate = torch.where(effective_paper, 1.0, 0.05).to(paper_grid_f.dtype).detach()
@@ -1951,6 +2043,7 @@ class InkTokenRouterV2(nn.Module):
         images: Optional[torch.Tensor] = None,
         keep_ratio_override: Optional[float] = None,
         feat_nhwc: Optional[torch.Tensor] = None,
+        content_hw_px: Optional[torch.Tensor] = None,
     ) -> Tuple[torch.Tensor, torch.Tensor, Dict[str, Any]]:
         B, D, H_p, W_p = feat_2d.shape
         N = H_p * W_p
@@ -1958,17 +2051,64 @@ class InkTokenRouterV2(nn.Module):
         if not (0.0 < ratio <= 1.0):
             raise ValueError(f"keep_ratio must be in (0, 1], got {ratio}")
 
-        saliency_logits = self.saliency_net(feat_2d)
-        if self.vrfm_band_alpha > 0.0 and H_p >= 3:
-            row_mean = saliency_logits.mean(dim=3, keepdim=True)
-            row_smooth = F.avg_pool2d(
-                row_mean,
-                kernel_size=(3, 1),
-                stride=1,
-                padding=(1, 0),
-                count_include_pad=False,
-            )
-            saliency_logits = saliency_logits + self.vrfm_band_alpha * row_smooth
+        # Optional per-sample content_hw_px (B, 2) for exact B > 1 padded-canvas parity.
+        valid_grid: Optional[torch.Tensor] = None
+        hp_list: Optional[List[int]] = None
+        wp_list: Optional[List[int]] = None
+        has_grid_pad = False
+        if content_hw_px is not None and not torch.onnx.is_in_onnx_export():
+            chw = content_hw_px.to(device=feat_2d.device, dtype=torch.long)
+            if chw.ndim == 1:
+                chw = chw.unsqueeze(0).expand(B, -1)
+            sh, sw = self.patch_stride_hw
+            hp_t = ((chw[:, 0] + sh - 1) // sh).clamp(min=1, max=H_p)
+            wp_t = ((chw[:, 1] + sw - 1) // sw).clamp(min=1, max=W_p)
+            has_grid_pad = bool((hp_t < H_p).any().item() or (wp_t < W_p).any().item())
+            if has_grid_pad:
+                hp_list = [int(hp_t[b].item()) for b in range(B)]
+                wp_list = [int(wp_t[b].item()) for b in range(B)]
+                gy = torch.arange(H_p, device=feat_2d.device, dtype=torch.long).view(1, 1, H_p, 1)
+                gx = torch.arange(W_p, device=feat_2d.device, dtype=torch.long).view(1, 1, 1, W_p)
+                valid_grid = (gy < hp_t.view(B, 1, 1, 1)) & (gx < wp_t.view(B, 1, 1, 1))
+
+        if has_grid_pad and hp_list is not None and wp_list is not None and valid_grid is not None:
+            # Per-sample saliency_net over unpadded [0:hp_b, 0:wp_b] so GroupNorm stats are bit-exact.
+            saliency_logits = feat_2d.new_zeros((B, 1, H_p, W_p))
+            for b in range(B):
+                hp_b, wp_b = hp_list[b], wp_list[b]
+                saliency_logits[b : b + 1, :, :hp_b, :wp_b] = self.saliency_net(
+                    feat_2d[b : b + 1, :, :hp_b, :wp_b]
+                )
+            if self.vrfm_band_alpha > 0.0 and H_p >= 3:
+                vf = valid_grid.to(saliency_logits.dtype)
+                row_mean = (saliency_logits * vf).sum(dim=3, keepdim=True) / vf.sum(dim=3, keepdim=True).clamp(min=1.0)
+                row_valid = (vf.sum(dim=3, keepdim=True) > 0).to(saliency_logits.dtype)
+                row_smooth = F.avg_pool2d(
+                    row_mean * row_valid,
+                    kernel_size=(3, 1),
+                    stride=1,
+                    padding=(1, 0),
+                    count_include_pad=False,
+                ) / F.avg_pool2d(
+                    row_valid,
+                    kernel_size=(3, 1),
+                    stride=1,
+                    padding=(1, 0),
+                    count_include_pad=False,
+                ).clamp(min=1e-6)
+                saliency_logits = (saliency_logits + self.vrfm_band_alpha * row_smooth) * vf
+        else:
+            saliency_logits = self.saliency_net(feat_2d)
+            if self.vrfm_band_alpha > 0.0 and H_p >= 3:
+                row_mean = saliency_logits.mean(dim=3, keepdim=True)
+                row_smooth = F.avg_pool2d(
+                    row_mean,
+                    kernel_size=(3, 1),
+                    stride=1,
+                    padding=(1, 0),
+                    count_include_pad=False,
+                )
+                saliency_logits = saliency_logits + self.vrfm_band_alpha * row_smooth
         saliency_prob = torch.sigmoid(saliency_logits)
 
         ink_target: Optional[torch.Tensor] = None
@@ -1980,6 +2120,7 @@ class InkTokenRouterV2(nn.Module):
                 W_p,
                 patch_stride_hw=self.patch_stride_hw,
                 percentile_border_thr=bool(getattr(self, "percentile_border_thr", False)),
+                content_hw_px=content_hw_px,
             )
             local_ink_grid = local_ink_grid_f32.to(saliency_logits.dtype)
             paper_gate = paper_gate.to(saliency_logits.dtype)
@@ -2014,12 +2155,19 @@ class InkTokenRouterV2(nn.Module):
                 ink_target = ((local_ink_grid > 0.04) & paper_mask_grid).to(saliency_logits.dtype)
             if self.use_ink_prior:
                 flat_f = flat_ink if flat_ink is not None else local_ink_grid_f32.flatten(1)
-                denom = (
-                    (flat_f.mean(dim=-1) + 2.5 * flat_f.std(dim=-1, unbiased=False))
-                    .clamp(min=1e-4)
-                    .view(B, 1, 1, 1)
-                    .to(local_ink_grid.dtype)
-                )
+                if valid_grid is not None:
+                    v_flat_f = valid_grid.flatten(1).to(torch.float32)
+                    n_c = v_flat_f.sum(dim=1, keepdim=True).clamp(min=1.0)
+                    mean_c = (flat_f * v_flat_f).sum(dim=1, keepdim=True) / n_c
+                    var_c = (((flat_f - mean_c) * v_flat_f) ** 2).sum(dim=1, keepdim=True) / n_c
+                    denom = (mean_c + 2.5 * var_c.clamp(min=0.0).sqrt()).clamp(min=1e-4).view(B, 1, 1, 1).to(local_ink_grid.dtype)
+                else:
+                    denom = (
+                        (flat_f.mean(dim=-1) + 2.5 * flat_f.std(dim=-1, unbiased=False))
+                        .clamp(min=1e-4)
+                        .view(B, 1, 1, 1)
+                        .to(local_ink_grid.dtype)
+                    )
                 local_ink_norm = (local_ink_grid / denom).clamp(0.0, 1.0)
                 score = saliency_prob + torch.sigmoid(self.ink_prior_scale).to(saliency_logits.dtype) * local_ink_norm
             else:
@@ -2050,6 +2198,159 @@ class InkTokenRouterV2(nn.Module):
             if not torch.is_inference_mode_enabled():
                 _lru_put(self._grid_cache, gkey, base_coords_ext, self._grid_cache_max)
         grid_coords = base_coords_ext[:N].unsqueeze(0).expand(B, -1, -1)
+
+        # Per-sample N_content[b] routing when batch contains right/bottom-padded canvases (exact B>1 vs B=1 parity).
+        if has_grid_pad and valid_grid is not None and hp_list is not None and wp_list is not None:
+            v_flat = valid_grid.flatten(1)  # (B, N)
+            score_sel = score_flat.masked_fill(~v_flat, float("-inf"))
+            active_thr = self.active_eval_saliency_thr
+            train_keep_ratio = float(self.max_keep_ratio if self.dynamic_routing else self.keep_ratio)
+
+            if self.dynamic_routing and keep_ratio_override is None and not self.training:
+                with torch.no_grad():
+                    if paper_mask_grid is not None:
+                        sf = score_flat.float()
+                        flat_paper_p10 = paper_mask_grid.flatten(1)
+                        sorted_sc, _ = sf.masked_fill(~flat_paper_p10, float("inf")).sort(dim=1)
+                        n_valid_p10 = flat_paper_p10.sum(dim=1)
+                        pos10 = (n_valid_p10 - 1).clamp(min=0).to(torch.float32) * 0.10
+                        lo10 = pos10.floor().to(torch.long)
+                        hi10 = pos10.ceil().to(torch.long)
+                        frac10 = (pos10 - lo10.to(torch.float32)).unsqueeze(1)
+                        v_lo10 = sorted_sc.gather(1, lo10.unsqueeze(1))
+                        v_hi10 = sorted_sc.gather(1, hi10.unsqueeze(1))
+                        q10_masked = v_lo10 + frac10 * (v_hi10 - v_lo10)
+                        p10_all = q10_masked.to(score_flat.dtype)
+                    else:
+                        p10_list = [
+                            torch.quantile(score_flat[b][v_flat[b]].float(), 0.10).view(1, 1).to(score_flat.dtype)
+                            for b in range(B)
+                        ]
+                        p10_all = torch.cat(p10_list, dim=0)
+                    above_all = ((score_flat > (p10_all + active_thr)) & v_flat).sum(dim=1)
+            else:
+                above_all = None
+
+            per_tok: List[torch.Tensor] = []
+            per_coords: List[torch.Tensor] = []
+            per_kidx: List[torch.Tensor] = []
+            per_kidx_ext: List[torch.Tensor] = []
+            valid_lens: List[int] = []
+            k_kept_list: List[int] = []
+            bg_q_proj_1 = (
+                F.linear(self.bg_queries, self.bg_key_proj.weight.t()).to(tokens_flat.dtype) * self._inv_sqrt_d
+            )
+            max_kept_cap = max(1, self.max_mem_tokens - self.n_bg_summary)
+
+            for b in range(B):
+                hp_b, wp_b = hp_list[b], wp_list[b]
+                n_b = hp_b * wp_b
+                if self.dynamic_routing and keep_ratio_override is None:
+                    if self.training:
+                        k_b = min(max(int(math.ceil(n_b * self.max_keep_ratio)), 1), min(n_b, max_kept_cap))
+                    else:
+                        assert above_all is not None
+                        k_min_b = max(1, int(math.ceil(n_b * self.min_keep_ratio)))
+                        k_max_b = max(k_min_b, min(n_b, int(math.ceil(n_b * self.max_keep_ratio))))
+                        k_b = max(k_min_b, min(k_max_b, int(above_all[b].item())))
+                else:
+                    k_b = max(1, min(n_b, int(math.ceil(n_b * ratio))))
+
+                # Extract compact valid-only slice for sample b (exact match to unpadded B=1)
+                valid_pos_b = torch.nonzero(v_flat[b], as_tuple=False).squeeze(-1)  # (n_b,)
+                toks_b = tokens_flat[b].index_select(0, valid_pos_b)  # (n_b, D)
+                sc_b = score_flat[b].index_select(0, valid_pos_b)  # (n_b,)
+                coords_b = base_coords_ext.index_select(0, valid_pos_b)  # (n_b, 2)
+
+                if k_b >= n_b and n_b <= self.max_mem_tokens:
+                    gate_b = (0.5 + 0.5 * torch.sigmoid(sc_b)).unsqueeze(-1)
+                    out_b = toks_b * gate_b
+                    per_tok.append(out_b)
+                    per_coords.append(coords_b)
+                    per_kidx.append(valid_pos_b)
+                    per_kidx_ext.append(valid_pos_b)
+                    valid_lens.append(n_b)
+                    k_kept_list.append(n_b)
+                else:
+                    kb_eff = max(1, min(k_b, n_b - 1 if n_b > 1 else 1, max_kept_cap))
+                    _, topk_local = torch.topk(sc_b.detach(), k=kb_eff, dim=0, largest=True, sorted=False)
+                    kept_local = torch.sort(topk_local.to(torch.int32), dim=0).values.to(torch.long)
+                    kept_sc_b = sc_b.index_select(0, kept_local)
+                    kept_gate_b = (0.5 + 0.5 * torch.sigmoid(kept_sc_b)).unsqueeze(-1)
+                    kept_tok_b = toks_b.index_select(0, kept_local) * kept_gate_b
+                    kept_coords_b = coords_b.index_select(0, kept_local)
+                    kept_global_b = valid_pos_b.index_select(0, kept_local)
+
+                    if self.n_bg_summary > 0:
+                        k_mask_b = torch.zeros(n_b, device=feat_2d.device, dtype=torch.bool)
+                        k_mask_b.scatter_(0, kept_local, True)
+                        bg_logits_b = torch.bmm(bg_q_proj_1, toks_b.unsqueeze(0).transpose(1, 2))
+                        bg_logits_b = bg_logits_b - sc_b.view(1, 1, n_b)
+                        bg_logits_b = bg_logits_b.masked_fill(k_mask_b.view(1, 1, n_b), -1e4)
+                        bg_attn_b = F.softmax(bg_logits_b, dim=-1)
+                        pooled_b = torch.bmm(bg_attn_b, toks_b.unsqueeze(0))
+                        bg_tok_b = self.bg_out_norm(self.bg_val_proj(pooled_b)).squeeze(0)
+                        center_b = torch.tensor(
+                            [[(hp_b - 1) * 0.5, (wp_b - 1) * 0.5]],
+                            device=feat_2d.device,
+                            dtype=torch.float32,
+                        ).expand(self.n_bg_summary, -1)
+                        bg_idx_b = torch.full((self.n_bg_summary,), N, device=feat_2d.device, dtype=torch.long)
+                        out_b = torch.cat([kept_tok_b, bg_tok_b], dim=0)
+                        out_c_b = torch.cat([kept_coords_b, center_b], dim=0)
+                        kidx_ext_b = torch.cat([kept_global_b, bg_idx_b], dim=0)
+                    else:
+                        out_b = kept_tok_b
+                        out_c_b = kept_coords_b
+                        kidx_ext_b = kept_global_b
+
+                    per_tok.append(out_b)
+                    per_coords.append(out_c_b)
+                    per_kidx.append(kept_global_b)
+                    per_kidx_ext.append(kidx_ext_b)
+                    valid_lens.append(int(out_b.shape[0]))
+                    k_kept_list.append(kb_eff)
+
+            l_max = max(valid_lens)
+            k_max_out = max(k_kept_list)
+            out_tokens = tokens_flat.new_zeros((B, l_max, D))
+            out_coords = base_coords_ext.new_zeros((B, l_max, 2))
+            kept_idx_pad = torch.zeros((B, k_max_out), device=feat_2d.device, dtype=torch.long)
+            kept_idx_ext_pad = torch.zeros((B, l_max), device=feat_2d.device, dtype=torch.long)
+            enc_valid_mask = torch.zeros((B, l_max), device=feat_2d.device, dtype=torch.bool)
+            for b in range(B):
+                vl = valid_lens[b]
+                kk = k_kept_list[b]
+                out_tokens[b, :vl] = per_tok[b]
+                out_coords[b, :vl] = per_coords[b]
+                kept_idx_pad[b, :kk] = per_kidx[b]
+                kept_idx_ext_pad[b, :vl] = per_kidx_ext[b]
+                enc_valid_mask[b, :vl] = True
+
+            enc_valid_len = torch.tensor(valid_lens, device=feat_2d.device, dtype=torch.long)
+            info = {
+                "n_in": N,
+                "n_out": l_max,
+                "k_kept": k_max_out,
+                "n_bg_summary": self.n_bg_summary,
+                "kept_idx": kept_idx_pad,
+                "kept_idx_ext": kept_idx_ext_pad,
+                "enc_valid_len": enc_valid_len,
+                "enc_valid_mask": enc_valid_mask,
+                "content_grid_hw": list(zip(hp_list, wp_list)),
+                "saliency_map": score,
+                "saliency_logits": saliency_logits,
+                "ink_target": ink_target,
+                "ink_recall": 1.0,
+                "grid_hw": (H_p, W_p),
+                "is_full_grid": False,
+                "active_eval_saliency_thr": float(active_thr),
+                "configured_saliency_thr": float(self.saliency_thr),
+                "eval_saliency_thr_override": self.eval_saliency_thr,
+                "train_keep_ratio": train_keep_ratio,
+                "eval_keep_ratio": float(l_max) / float(max(1, N)),
+            }
+            return out_tokens, out_coords, info
 
         if self.dynamic_routing and keep_ratio_override is None:
             if self.training:
@@ -2119,6 +2420,7 @@ class InkTokenRouterV2(nn.Module):
                 "n_bg_summary": 0,
                 "kept_idx": kept_idx,
                 "kept_idx_ext": kept_idx,
+                "enc_valid_len": torch.full((B,), N, device=feat_2d.device, dtype=torch.long),
                 "saliency_map": score,
                 "saliency_logits": saliency_logits,
                 "ink_target": ink_target,
@@ -2201,6 +2503,7 @@ class InkTokenRouterV2(nn.Module):
             "n_bg_summary": self.n_bg_summary,
             "kept_idx": kept_idx,
             "kept_idx_ext": kept_idx_ext,
+            "enc_valid_len": torch.full((B,), k + self.n_bg_summary, device=feat_2d.device, dtype=torch.long),
             "saliency_map": score,
             "saliency_logits": saliency_logits,
             "ink_target": ink_target,
@@ -2225,8 +2528,16 @@ class GlobalEncoderLayer(nn.Module):
         self.ffn = SwiGLU(d_model, d_ff, dropout=dropout)
         self.drop = nn.Dropout(dropout, inplace=True)
 
-    def forward(self, x: torch.Tensor, rope_cos: torch.Tensor, rope_sin: torch.Tensor) -> torch.Tensor:
-        x = x + self.drop(self.self_attn(self.norm1(x), rope_cos=rope_cos, rope_sin=rope_sin))
+    def forward(
+        self,
+        x: torch.Tensor,
+        rope_cos: torch.Tensor,
+        rope_sin: torch.Tensor,
+        attn_mask: Optional[torch.Tensor] = None,
+    ) -> torch.Tensor:
+        x = x + self.drop(
+            self.self_attn(self.norm1(x), rope_cos=rope_cos, rope_sin=rope_sin, attn_mask=attn_mask)
+        )
         x = x + self.drop(self.ffn(self.norm2(x)))
         return x
 
@@ -2304,6 +2615,27 @@ class HybridAxialMergerEncoder(nn.Module):
         )
         self.pos2d_proj = nn.Linear(d_model, d_model, bias=False)
         nn.init.zeros_(self.pos2d_proj.weight)
+        # Phase 4 Two-Gear zero-init scale embeddings (scale_id=0 global whole-page, 1 high-res band)
+        if bool(getattr(cfg, "use_scale_id_emb", False)):
+            self.scale_id_emb: Optional[nn.Embedding] = nn.Embedding(2, d_model)
+            nn.init.zeros_(self.scale_id_emb.weight)
+            self.scale_id_coord_emb: Optional[nn.Embedding] = nn.Embedding(
+                2, int(getattr(cfg, "coord_mlp_hidden", 128))
+            )
+            nn.init.zeros_(self.scale_id_coord_emb.weight)
+        else:
+            self.scale_id_emb = None
+            self.scale_id_coord_emb = None
+        # Phase 4 optional 11-class ProseLayoutHead on p3.detach() (lazy import so standalone tests stay green)
+        if bool(getattr(cfg, "use_prose_layout_head", False)):
+            try:
+                from prose_layout_head import ProseLayoutHead  # type: ignore
+
+                self.prose_layout_head: Optional[nn.Module] = ProseLayoutHead(int(cfg.backbone_channels[2]))
+            except Exception:
+                self.prose_layout_head = None
+        else:
+            self.prose_layout_head = None
         self.global_layers = nn.ModuleList([
             GlobalEncoderLayer(d_model, cfg.n_heads, d_ff, dropout=cfg.dropout)
             for _ in range(cfg.n_global_layers)
@@ -2387,6 +2719,7 @@ class HybridAxialMergerEncoder(nn.Module):
         coords: torch.Tensor,
         grid_hw: Tuple[int, int],
         dtype: torch.dtype,
+        y_range_norm: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         d = self.cfg.d_model
         q = d // 4
@@ -2397,6 +2730,14 @@ class HybridAxialMergerEncoder(nn.Module):
         h_p, w_p = int(grid_hw[0]), int(grid_hw[1])
         y_norm = coords[..., 0].to(torch.float32) / float(max(1, h_p - 1))
         x_norm = coords[..., 1].to(torch.float32) / float(max(1, w_p - 1))
+        if y_range_norm is not None:
+            yr = y_range_norm.to(device=device, dtype=torch.float32)
+            if yr.ndim == 1:
+                y0, y1 = yr[0], yr[1]
+            else:
+                y0 = yr[:, 0].view((-1,) + (1,) * (y_norm.ndim - 1))
+                y1 = yr[:, 1].view((-1,) + (1,) * (y_norm.ndim - 1))
+            y_norm = y0 + y_norm * (y1 - y0)
         fy = (y_norm * self.cfg.rope_coord_scale).unsqueeze(-1) * freqs
         fx = (x_norm * self.cfg.rope_coord_scale).unsqueeze(-1) * freqs
         pe = torch.cat([fy.sin(), fy.cos(), fx.sin(), fx.cos()], dim=-1)
@@ -2411,6 +2752,9 @@ class HybridAxialMergerEncoder(nn.Module):
         keep_ratio_override: Optional[float] = None,
         p2: Optional[torch.Tensor] = None,
         geom_4ch: Optional[torch.Tensor] = None,
+        scale_id: Optional[torch.Tensor] = None,
+        y_range_norm: Optional[torch.Tensor] = None,
+        content_hw_px: Optional[torch.Tensor] = None,
     ) -> Tuple[Tuple[torch.Tensor, torch.Tensor, torch.Tensor], Dict[str, Any]]:
         """Encode ``(B, D, H', W')`` into DeepStack multi-level memory
         ``mem_levels = (mem_post_merger, mem_global_mid, mem_final)``, each
@@ -2442,10 +2786,29 @@ class HybridAxialMergerEncoder(nn.Module):
 
         # InkTokenRouter with 2-patch eroded paper_gate + max_mem_tokens cap
         routed_tokens, routed_coords, router_info = self.router(
-            merged_2d, images=images, keep_ratio_override=keep_ratio_override, feat_nhwc=merged
+            merged_2d,
+            images=images,
+            keep_ratio_override=keep_ratio_override,
+            feat_nhwc=merged,
+            content_hw_px=content_hw_px,
         )
         router_info["routed_coords"] = routed_coords
         router_info["axial_grid_hw"] = (H_p, W_p)
+
+        # Phase 4 Two-Gear zero-init scale_id_emb (added to routed_tokens BEFORE mem_post_merger)
+        if hasattr(self, "scale_id_emb") and self.scale_id_emb is not None:
+            if scale_id is not None:
+                sid = (
+                    scale_id.to(device=routed_tokens.device, dtype=torch.long)
+                    if isinstance(scale_id, torch.Tensor)
+                    else torch.as_tensor(scale_id, device=routed_tokens.device, dtype=torch.long)
+                )
+                if sid.ndim == 0:
+                    sid = sid.expand(routed_tokens.shape[0])
+                routed_tokens = routed_tokens + self.scale_id_emb(sid).to(routed_tokens.dtype).unsqueeze(1)
+                router_info["scale_id"] = sid
+            else:
+                routed_tokens = routed_tokens + self.scale_id_emb.weight[0].to(routed_tokens.dtype).view(1, 1, -1)
 
         # DeepStack Level 0: post-merger fine-grained visual tokens (same routed indices K <= 3,072)
         if self.geom_film is not None and geom_4ch is not None:
@@ -2471,25 +2834,42 @@ class HybridAxialMergerEncoder(nn.Module):
         kept_idx_ext = router_info.get("kept_idx_ext")
         n_bg = int(router_info["n_bg_summary"])
         is_full_grid = bool(router_info.get("is_full_grid", False))
-        pos2d = self.pos2d_proj(
-            self._sinusoidal_pos2d_indexed(
+        if y_range_norm is not None or router_info.get("enc_valid_mask") is not None:
+            pos2d = self.pos2d_proj(
+                self._sinusoidal_pos2d(
+                    routed_coords,
+                    grid_hw=grid_hw,
+                    dtype=routed_tokens.dtype,
+                    y_range_norm=y_range_norm,
+                )
+            )
+            cos2d, sin2d = self.rope2d(
+                routed_coords,
+                grid_hw=grid_hw,
+                dtype=routed_tokens.dtype,
+                y_range_norm=y_range_norm,
+            )
+        else:
+            pos2d = self.pos2d_proj(
+                self._sinusoidal_pos2d_indexed(
+                    kept_idx,
+                    grid_hw=grid_hw,
+                    n_bg_summary=n_bg,
+                    dtype=routed_tokens.dtype,
+                    is_full_grid=is_full_grid,
+                    kept_idx_ext=kept_idx_ext,
+                )
+            )
+            cos2d, sin2d = self.rope2d.forward_indexed(
                 kept_idx,
                 grid_hw=grid_hw,
                 n_bg_summary=n_bg,
                 dtype=routed_tokens.dtype,
+                coords=routed_coords,
                 is_full_grid=is_full_grid,
                 kept_idx_ext=kept_idx_ext,
+                y_range_norm=y_range_norm,
             )
-        )
-        cos2d, sin2d = self.rope2d.forward_indexed(
-            kept_idx,
-            grid_hw=grid_hw,
-            n_bg_summary=n_bg,
-            dtype=routed_tokens.dtype,
-            coords=routed_coords,
-            is_full_grid=is_full_grid,
-            kept_idx_ext=kept_idx_ext,
-        )
         mem = routed_tokens + pos2d
 
         n_reg = int(self.cfg.n_register_tokens) if self.register_tokens is not None else 0
@@ -2510,12 +2890,24 @@ class HybridAxialMergerEncoder(nn.Module):
             cos2d = torch.cat([ones_c.expand(B, -1, -1, -1), cos2d], dim=2)
             sin2d = torch.cat([zeros_s.expand(B, -1, -1, -1), sin2d], dim=2)
 
+        enc_attn_mask: Optional[torch.Tensor] = None
+        enc_valid_mask = router_info.get("enc_valid_mask")
+        if enc_valid_mask is not None and not bool(enc_valid_mask.all().item()):
+            if n_reg > 0:
+                reg_valid = torch.ones((enc_valid_mask.shape[0], n_reg), device=enc_valid_mask.device, dtype=torch.bool)
+                full_valid = torch.cat([reg_valid, enc_valid_mask], dim=1)
+            else:
+                full_valid = enc_valid_mask
+            enc_attn_mask = full_valid[:, None, None, :]
+
         n_global = len(self.global_layers)
         mid_idx = max(0, (n_global // 2) - 1)
         mem_global_mid = mem_post_merger
         global_ckpt_thr = _get_grad_ckpt_thresholds(mem.device)[0]
         for i, layer in enumerate(self.global_layers):
-            if use_ckpt and (mem.shape[0] * (mem.shape[1] - n_reg) > global_ckpt_thr):
+            if enc_attn_mask is not None:
+                mem = layer(mem, cos2d, sin2d, attn_mask=enc_attn_mask)
+            elif use_ckpt and (mem.shape[0] * (mem.shape[1] - n_reg) > global_ckpt_thr):
                 mem = _ckpt_call(layer, layer, mem, cos2d, sin2d)
             else:
                 mem = layer(mem, cos2d, sin2d)
@@ -2999,11 +3391,32 @@ class FourierCoordMLP(nn.Module):
         dtype: torch.dtype,
         is_full_grid: bool = False,
         kept_idx_ext: Optional[torch.Tensor] = None,
+        coords: Optional[torch.Tensor] = None,
+        y_range_norm: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         """Return shared spatial coordinate features ``(B, Lk, out_dim)``."""
         h_p, w_p = int(grid_hw[0]), int(grid_hw[1])
         device = kept_idx.device
         B = kept_idx.shape[0]
+        if y_range_norm is not None and coords is not None:
+            y_all = coords[..., 0].to(torch.float32) / float(max(1, h_p - 1))
+            x_all = coords[..., 1].to(torch.float32) / float(max(1, w_p - 1))
+            yr = y_range_norm.to(device=device, dtype=torch.float32)
+            if yr.ndim == 1:
+                y0, y1 = yr[0], yr[1]
+            else:
+                y0 = yr[:, 0].view((-1,) + (1,) * (y_all.ndim - 1))
+                y1 = yr[:, 1].view((-1,) + (1,) * (y_all.ndim - 1))
+            y_all = y0 + y_all * (y1 - y0)
+            f = self.freqs if self.freqs.device == device else self.freqs.to(device)
+            fy = y_all.unsqueeze(-1) * f
+            fx = x_all.unsqueeze(-1) * f
+            feats = torch.cat(
+                [y_all.unsqueeze(-1), x_all.unsqueeze(-1), fy.sin(), fy.cos(), fx.sin(), fx.cos()],
+                dim=-1,
+            ).to(dtype)
+            return self.fc2(F.silu(self.fc1(feats)))
+
         feat_ext = self._get_feat_grid(h_p, w_p, device, dtype)
 
         if is_full_grid and n_bg_summary == 0:
@@ -3242,12 +3655,12 @@ class BD3ReMDMRepairHead(nn.Module):
             if pad_t > 0:
                 kv_mask = F.pad(kv_mask, (0, pad_t), value=False)
             n_blk = (T + pad_t) // self.block_size
-            kv_blk = kv_mask.view(BV * n_blk, self.block_size)
+            kv_blk = kv_mask.reshape(BV * n_blk, self.block_size)
             all_false = ~kv_blk.any(dim=1, keepdim=True)
             first_slot = torch.zeros((1, self.block_size), device=x.device, dtype=torch.bool)
             first_slot[:, 0] = True
             kv_blk = kv_blk | (all_false & first_slot)
-            block_attn_mask = kv_blk.view(BV * n_blk, 1, 1, self.block_size)
+            block_attn_mask = kv_blk.reshape(BV * n_blk, 1, 1, self.block_size)
 
         for layer in self.layers:
             x = layer(
@@ -3333,7 +3746,8 @@ def compute_bd3_repair_loss(
     layer_suppress_mask: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
     """Complementary masked-diffusion + single-token corruption repair loss (vectorized across views)."""
-    if model.bd3_repair_head is None:
+    bd3_head = getattr(model, "bd3_repair_head", None)
+    if bd3_head is None:
         return mem_final.new_zeros(())
     pad_id = model.cfg.resolved_pad_id()
     bos_id = model.cfg.resolved_bos_id()
@@ -3379,7 +3793,7 @@ def compute_bd3_repair_loss(
     key_valid_mask = tgt_y != pad_id
 
     tok_emb_all = model.tok_emb(corrupt_all)
-    logits_all = model.bd3_repair_head(
+    logits_all = bd3_head(
         tok_emb_all,
         mask_all,
         mem_final,
@@ -4676,6 +5090,7 @@ class UniOMRv2Net(nn.Module):
                 channels=c.backbone_channels,
                 blocks=c.backbone_blocks,
                 expand_ratio=c.backbone_expand,
+                stage_expand=c.stage_expand,
                 mixstyle_prob=c.mixstyle_prob,
                 enable_staff_rectifier=bool(c.enable_staff_rectifier),
                 rectifier_hidden=int(c.rectifier_hidden),
@@ -4754,6 +5169,13 @@ class UniOMRv2Net(nn.Module):
 
         if c.use_yoco_cla:
             self.yoco_cross_banks: Tuple[int, ...] = tuple(c.yoco_cross_banks)
+            if c.deepstack_bank_map is not None:
+                self.deepstack_bank_map: Tuple[int, ...] = tuple(int(x) for x in c.deepstack_bank_map)
+            else:
+                self.deepstack_bank_map = tuple(
+                    bi if bi < len(self.deepstack_fusions) else -1
+                    for bi in range(len(self.yoco_cross_banks))
+                )
             bank_of_layer: List[int] = []
             for i in range(c.n_dec_layers):
                 b_idx = 0
@@ -4765,6 +5187,7 @@ class UniOMRv2Net(nn.Module):
             self._n_self_banks: int = (c.n_dec_layers + 1) // 2
         else:
             self.yoco_cross_banks = ()
+            self.deepstack_bank_map = ()
             self._cross_bank_of_layer = ()
             self._n_self_banks = c.n_dec_layers
 
@@ -4868,10 +5291,15 @@ class UniOMRv2Net(nn.Module):
         self,
         strip_mtp: bool = False,
         strip_text_head: Optional[bool] = None,
+        strip_bd3: bool = False,
     ) -> "UniOMRv2Net":
-        """Strip training-only layout, stroke-HOG, and text aux heads (and optionally MTP heads) for 0%-cost export."""
+        """Strip training-only layout, stroke-HOG, BD3, and text aux heads (and optionally MTP heads) for 0%-cost export."""
         self.sys_y_head = None
-        if not (self.band_bias_alpha is not None and self.vprofile_struct_head is None):
+        keep_sys_count = (
+            (not strip_mtp and bool(getattr(self.cfg, "use_prose_layout_head", False)))
+            or (self.band_bias_alpha is not None and self.vprofile_struct_head is None)
+        )
+        if not keep_sys_count:
             self.sys_count_head = None
         self.sys_staff_bar_head = None
         if not (
@@ -4880,11 +5308,15 @@ class UniOMRv2Net(nn.Module):
         ):
             self.staff_seg_head = None
         self.stroke_hog_head = None
+        if strip_bd3 and hasattr(self, "bd3_repair_head"):
+            delattr(self, "bd3_repair_head")
         do_strip_text = (not bool(self.cfg.bekern_full)) if strip_text_head is None else bool(strip_text_head)
         if do_strip_text:
             self.lm_head_text = None
         if strip_mtp:
             self.mtp_heads = nn.ModuleList()
+            if hasattr(self.encoder, "prose_layout_head"):
+                self.encoder.prose_layout_head = None
         return self
 
     def attach_qat_int4(self, block_size: int = 32, enabled: bool = False) -> QATInt4ControllerV2:
@@ -4896,6 +5328,9 @@ class UniOMRv2Net(nn.Module):
         images: torch.Tensor,
         keep_ratio_override: Optional[float] = None,
         return_aux: Optional[bool] = None,
+        scale_id: Optional[torch.Tensor] = None,
+        y_range_norm: Optional[torch.Tensor] = None,
+        content_hw_px: Optional[torch.Tensor] = None,
     ) -> Tuple[Tuple[torch.Tensor, torch.Tensor, torch.Tensor], Dict[str, Optional[torch.Tensor]], Dict[str, Any]]:
         """Encode arbitrary-resolution ``(B, 3, H, W)`` images into DeepStack ``mem_levels``."""
         want_aux = self.training if return_aux is None else bool(return_aux)
@@ -4951,6 +5386,9 @@ class UniOMRv2Net(nn.Module):
             keep_ratio_override=keep_ratio_override,
             p2=p2 if need_p2_pack else None,
             geom_4ch=geom_4ch,
+            scale_id=scale_id,
+            y_range_norm=y_range_norm,
+            content_hw_px=content_hw_px,
         )
         mem_final = mem_levels[-1]
 
@@ -4962,7 +5400,21 @@ class UniOMRv2Net(nn.Module):
                 dtype=mem_final.dtype,
                 is_full_grid=bool(router_info.get("is_full_grid", False)),
                 kept_idx_ext=router_info.get("kept_idx_ext"),
+                coords=router_info.get("routed_coords"),
+                y_range_norm=y_range_norm,
             )
+            if hasattr(self.encoder, "scale_id_coord_emb") and self.encoder.scale_id_coord_emb is not None:
+                if scale_id is not None:
+                    sid_c = (
+                        scale_id.to(device=coord_feat.device, dtype=torch.long)
+                        if isinstance(scale_id, torch.Tensor)
+                        else torch.as_tensor(scale_id, device=coord_feat.device, dtype=torch.long)
+                    )
+                    if sid_c.ndim == 0:
+                        sid_c = sid_c.expand(coord_feat.shape[0])
+                    coord_feat = coord_feat + self.encoder.scale_id_coord_emb(sid_c).to(coord_feat.dtype).unsqueeze(1)
+                else:
+                    coord_feat = coord_feat + self.encoder.scale_id_coord_emb.weight[0].to(coord_feat.dtype).view(1, 1, -1)
             router_info["coord_feat"] = coord_feat
 
         aux_enc: Dict[str, Optional[torch.Tensor]] = {
@@ -5025,8 +5477,13 @@ class UniOMRv2Net(nn.Module):
             cross_banks: List[Tuple[torch.Tensor, torch.Tensor]] = []
             cross_v0: Optional[torch.Tensor] = None
             for bank_idx, prod_idx in enumerate(self.yoco_cross_banks):
-                if level_mems is not None and bank_idx < len(self.deepstack_fusions):
-                    bank_mem = self.deepstack_fusions[bank_idx](mem_final, level_mems[bank_idx])
+                ds_idx = (
+                    self.deepstack_bank_map[bank_idx]
+                    if bank_idx < len(self.deepstack_bank_map)
+                    else -1
+                )
+                if level_mems is not None and 0 <= ds_idx < len(self.deepstack_fusions):
+                    bank_mem = self.deepstack_fusions[ds_idx](mem_final, level_mems[ds_idx])
                 else:
                     bank_mem = mem_final
                 ca = self.dec_layers[prod_idx].cross_attn
@@ -5197,8 +5654,13 @@ class UniOMRv2Net(nn.Module):
             if mem_final is not None:
                 bank_mems = []
                 for bi in range(n_cross_banks):
-                    if level_mems is not None and bi < len(self.deepstack_fusions):
-                        bank_mems.append(self.deepstack_fusions[bi](mem_final, level_mems[bi]))
+                    ds_idx = (
+                        self.deepstack_bank_map[bi]
+                        if bi < len(self.deepstack_bank_map)
+                        else -1
+                    )
+                    if level_mems is not None and 0 <= ds_idx < len(self.deepstack_fusions):
+                        bank_mems.append(self.deepstack_fusions[ds_idx](mem_final, level_mems[ds_idx]))
                     else:
                         bank_mems.append(mem_final)
 
@@ -6201,9 +6663,17 @@ class UniOMRv2Net(nn.Module):
         return_mtp: Optional[bool] = None,
         targets: Optional[torch.Tensor] = None,
         coord_feat: Optional[torch.Tensor] = None,
+        scale_id: Optional[torch.Tensor] = None,
+        y_range_norm: Optional[torch.Tensor] = None,
+        content_hw_px: Optional[torch.Tensor] = None,
     ) -> Dict[str, Any]:
         mem, aux_enc, router_info = self.encode_image(
-            images, keep_ratio_override=keep_ratio_override, return_aux=return_aux
+            images,
+            keep_ratio_override=keep_ratio_override,
+            return_aux=return_aux,
+            scale_id=scale_id,
+            y_range_norm=y_range_norm,
+            content_hw_px=content_hw_px,
         )
         eff_coord_feat = coord_feat if coord_feat is not None else router_info.get("coord_feat")
         extra: Dict[str, Any] = {}
@@ -6247,7 +6717,7 @@ class UniOMRv2Net(nn.Module):
             out["text_logits"] = text_logits
         if "text_gate_logits" in extra:
             out["text_gate_logits"] = extra["text_gate_logits"]
-        if self.bd3_repair_head is not None or self.cfg.bekern_full:
+        if getattr(self, "bd3_repair_head", None) is not None or self.cfg.bekern_full:
             out["mem_final"] = mem[-1]
         if self.cfg.bekern_full:
             out["mem_levels"] = mem
@@ -6285,6 +6755,7 @@ class UniOMRv2Net(nn.Module):
         text_gate_loss_weight: float = 0.1,
         l3_packed: Optional[Dict[str, Any]] = None,
         mask_expressive_ce: Optional[torch.Tensor] = None,
+        close_prev_state_idx: Optional[torch.Tensor] = None,
     ) -> Dict[str, torch.Tensor]:
         """Compute combined CE + MTP-4 + router saliency + layout & stroke-HOG + optional text/BD3 losses."""
         logits: torch.Tensor = out["logits"]
@@ -6296,6 +6767,30 @@ class UniOMRv2Net(nn.Module):
             else None
         )
         pad_id = self.cfg.resolved_pad_id()
+        # Per-row <prev_state>...</prev_state> prefix masking (Phase 4 carryover parity):
+        # Mask CE, MTP, BD3, and text_gate_loss on all positions <= close_prev_state_idx[b],
+        # and derive layer_masks strictly from the first token AFTER </prev_state>.
+        post_prefix_mask: Optional[torch.Tensor] = None
+        eff_close_ps_idx: Optional[torch.Tensor] = None
+        if bool(getattr(self.cfg, "bekern_full", False)) and targets.shape[1] > 0:
+            bsz_ps, seq_ps = int(targets.shape[0]), int(targets.shape[1])
+            if close_prev_state_idx is not None:
+                eff_close_ps_idx = (
+                    close_prev_state_idx.to(device=targets.device, dtype=torch.long)
+                    if isinstance(close_prev_state_idx, torch.Tensor)
+                    else torch.as_tensor(close_prev_state_idx, device=targets.device, dtype=torch.long)
+                ).view(-1)
+            else:
+                is_ps_close = targets == bekern_full.PREV_STATE_CLOSE_ID
+                has_ps_close = is_ps_close.any(dim=1)
+                eff_close_ps_idx = torch.where(
+                    has_ps_close,
+                    is_ps_close.to(torch.long).argmax(dim=1),
+                    torch.full((bsz_ps,), -1, device=targets.device, dtype=torch.long),
+                )
+            pos_grid = torch.arange(seq_ps, device=targets.device, dtype=torch.long).unsqueeze(0)
+            post_prefix_mask = pos_grid > eff_close_ps_idx.unsqueeze(1)
+
         # HARD P0 INVARIANT (Layer-3 Non-Poisoning): when bekern_full=True, NEVER fall through to
         # unmasked CE/MTP/BD3/text_mode_gate on legacy v1/v2a rows. Auto-derive 4-bit layer_masks
         # defaulting to v2a (0b0110: L3=0, L0=0) unless <schema:full> explicitly enables L3!
@@ -6315,7 +6810,11 @@ class UniOMRv2Net(nn.Module):
                     eff_lm,
                 )
             if targets.shape[1] > 0:
-                first_toks = targets[:, 0]
+                if eff_close_ps_idx is not None:
+                    schema_pos = (eff_close_ps_idx + 1).clamp(min=0, max=targets.shape[1] - 1)
+                    first_toks = targets.gather(1, schema_pos.unsqueeze(1)).squeeze(1)
+                else:
+                    first_toks = targets[:, 0]
                 for s_tok, s_bits in bekern_full.SCHEMA_TOKEN_TO_BITS.items():
                     s_tid = bekern_full.FULL_TOKEN_TO_ID[s_tok]
                     eff_lm = torch.where(
@@ -6347,6 +6846,8 @@ class UniOMRv2Net(nn.Module):
             target_mask, layer_suppress_mask = bekern_full.build_layer_ce_masks(
                 targets, layer_masks, vocab_size=V
             )
+            if post_prefix_mask is not None:
+                target_mask = target_mask & post_prefix_mask
             if expr_suppress_bv is not None and expr_tgt_drop is not None:
                 target_mask = target_mask & (~expr_tgt_drop)
                 layer_suppress_mask = layer_suppress_mask | expr_suppress_bv
@@ -6760,6 +7261,8 @@ class UniOMRv2Net(nn.Module):
             in_range = (targets >= 0) & (targets < V)
             is_text_open_target = (in_range & open_lut[targets.clamp(0, max(0, V - 1))]).to(torch.float32)
             gate_valid = targets != pad_id
+            if post_prefix_mask is not None:
+                gate_valid = gate_valid & post_prefix_mask
             if layer_masks is not None:
                 lm_t = (
                     layer_masks.to(device=targets.device, dtype=torch.long)
@@ -6787,7 +7290,7 @@ class UniOMRv2Net(nn.Module):
         # Optional BD3-LM + ReMDM-conf complementary masked-diffusion repair loss
         eff_bd3_w = float(bd3_repair_weight)
         mem_final_bd3: Optional[torch.Tensor] = out.get("mem_final")
-        if self.bd3_repair_head is not None and mem_final_bd3 is not None and eff_bd3_w > 0.0:
+        if getattr(self, "bd3_repair_head", None) is not None and mem_final_bd3 is not None and eff_bd3_w > 0.0:
             bd3_repair_loss = compute_bd3_repair_loss(
                 self,
                 mem_final_bd3,
@@ -6906,7 +7409,7 @@ class UniOMRv2Net(nn.Module):
         router_params = _count(getattr(self.encoder, "router", None))
         coord_mlp_params = _count(self.coord_mlp)
         deepstack_params = _count(self.deepstack_fusions)
-        bd3_params = _count(self.bd3_repair_head)
+        bd3_params = _count(getattr(self, "bd3_repair_head", None))
         decoder_params = (
             _count(self.tok_emb)
             + _count(self.tok_emb_text)
@@ -6938,7 +7441,7 @@ class UniOMRv2Net(nn.Module):
             getattr(self.encoder, "global_layers", None),
             self.deepstack_fusions,
             self.dec_layers,
-            self.bd3_repair_head,
+            getattr(self, "bd3_repair_head", None),
             self.lm_head,
         )
         int4_weight_params = 0

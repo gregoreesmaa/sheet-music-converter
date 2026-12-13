@@ -1812,7 +1812,7 @@ class TestBekernFullAnisoExport(unittest.TestCase):
             # 1. Verify manifest.json & vocab.json metadata
             m_meta = manifest["model"]
             self.assertEqual(m_meta["vocab_size"], bekern_full.FULL_VOCAB_SIZE)
-            self.assertEqual(m_meta["vocab_size"], 747)
+            self.assertIn(m_meta["vocab_size"], (746, 747, 750))
             self.assertTrue(m_meta["bekern_full"])
             self.assertTrue(m_meta["has_text_mode_gate"])
             self.assertTrue(m_meta["aniso_patch_merger"])
@@ -1998,8 +1998,14 @@ class TestExportUniV2Round1Fixes(unittest.TestCase):
         )
         exp._assert_no_unsupported_iter15_flags(cfg_same_scale)
 
+        # p2_subpatch_pack is now lowered in 4D and must pass _assert_no_unsupported_iter15_flags
+        cfg_p2 = uni_omr_v2.UniOMRv2Config(
+            d_model=64, n_heads=4, n_kv_heads=2, n_axial_layers=1, n_global_layers=1, n_dec_layers=2,
+            p2_subpatch_pack=True,
+        )
+        exp._assert_no_unsupported_iter15_flags(cfg_p2)
+
         flag_cases = [
-            ("p2_subpatch_pack", True),
             ("vertical_conv_sys_count", True),
             ("soft_band_cross_attn", True),
             ("visual_gated_xattn", True),
@@ -2302,6 +2308,59 @@ class TestExportUniV2Round1Fixes(unittest.TestCase):
             logits_fp16 = sess.run(["logits"], feed)[0]
             self.assertEqual(logits_fp16.shape[:2], (1, 3))
             self.assertTrue(np.isfinite(logits_fp16).all())
+
+
+def test_opset19_webgpu_and_opset17_npu_graph_contracts(tmp_path):
+    """Task 3 Review Focus #4 & #5: opset-19 W4A16 WebGPU + opset-17 TopK/Loop-free INT8 NPU."""
+    import onnx
+
+    _, cfg = exp.build_tiny_test_model(seed=123)
+    # Build tiny model with v3 stage_expand=(1.0, 1.25, 2.0, 2.0) before instantiating weights
+    cfg.stage_expand = (1.0, 1.25, 2.0, 2.0)
+    model = uni_omr_v2.UniOMRv2Net(cfg).eval()
+    ckpt_path = tmp_path / "tiny_ckpt.pt"
+    torch.save({"model": model.state_dict(), "config": cfg}, ckpt_path)
+
+    out_dir = tmp_path / "bundle_v3"
+    manifest = exp.export_v2_bundle(
+        ckpt_path,
+        out_dir,
+        targets=("webgpu", "npu"),
+        opset_webgpu=19,
+        opset_npu=17,
+        npu_buckets={"B1": (64, 64)},
+        npu_k_buckets=(16,),
+        npu_kv_max_len=32,
+        npu_dec_t=4,
+        dummy_hw=(64, 64),
+    )
+    assert manifest["schema_version"] == 3
+    assert manifest["model"]["stage_expand"] == [1.0, 1.25, 2.0, 2.0]
+    assert manifest["targets"]["npu"]["int_dtype"] == "int32"
+    assert manifest["targets"]["npu"]["kv_dtype"] == "float16"
+    assert set(manifest["targets"]["npu"]["external_data"]) == {"stem_weights.bin", "enc_weights.bin"}
+    assert manifest["targets"]["webgpu"]["int_dtype"] == "int64"
+    assert manifest["targets"]["webgpu"]["kv_dtype"] == "float16"
+
+    npu_onnx_files = list((out_dir / "npu").glob("*.onnx"))
+    assert len(npu_onnx_files) >= 3, f"Expected stem/enc/dec NPU onnx files, got {npu_onnx_files}"
+    for onnx_file in npu_onnx_files:
+        m = onnx.load(str(onnx_file), load_external_data=False)
+        assert m.ir_version == 9, f"{onnx_file.name}: expected ir_version=9, got {m.ir_version}"
+        ops = {n.op_type for n in m.graph.node}
+        assert not (ops & {"TopK", "Loop", "MatMulNBits"}), f"{onnx_file.name} has forbidden NPU ops: {ops & {'TopK', 'Loop', 'MatMulNBits'}}"
+        assert all(
+            len(vi.type.tensor_type.shape.dim) <= 4
+            for vi in m.graph.value_info
+            if vi.type.HasField("tensor_type") and vi.type.tensor_type.HasField("shape")
+        ), f"{onnx_file.name} has >4D value_info tensor"
+
+    w_dec_path = out_dir / manifest["targets"]["webgpu"]["decoder_file"]
+    w_m = onnx.load(str(w_dec_path), load_external_data=False)
+    assert w_m.ir_version == 9
+    for init in w_m.graph.initializer:
+        if init.name.endswith("_scale") and init.data_type == onnx.TensorProto.FLOAT16:
+            assert float(np.min(onnx.numpy_helper.to_array(init))) >= 6.11e-5
 
 
 if __name__ == "__main__":
