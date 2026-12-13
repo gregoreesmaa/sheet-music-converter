@@ -1,3 +1,6 @@
+> [!IMPORTANT]
+> **[STATUS: SUPERSEDED BY 2026-12-13 PM HANDOFF]** — Retained solely as an immutable historical record. Do **not** execute tasks or use thresholds from this file. For the active project charter, architecture specification, and task-by-task plan, start from [`../../../goal.md`](../../../goal.md), [`../../../docs/superpowers/specs/2026-12-13-practical-edge-omr-library-design.md`](../../../docs/superpowers/specs/2026-12-13-practical-edge-omr-library-design.md), and [`../../../docs/superpowers/plans/2026-12-13-practical-edge-omr-library-plan.md`](../../../docs/superpowers/plans/2026-12-13-practical-edge-omr-library-plan.md).
+
 # hw-synth v2 — legible handwriting-style synthesis probe
 
 Source crop (all routes): `ds0002-1.png` 768x768 band, `left=(w-768)/2`,

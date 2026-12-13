@@ -1,5 +1,11 @@
 # eval-harness suite drivers
 
+> [!NOTE]
+> **Active `UniOMR` Targets ([`goal.md`](../../../goal.md)):** `suite31_hw` Handwritten `HW11v >= 0.85` (clean & photo), Printed `>= 0.96`, and `OMR-NorthStar v0.3 NS >= 80`. For active neural `UniOMR` `suite31_hw` evaluations (replacing the retired classical `run-31.sh` / 2-stage `eval_sys_gate.py --staff-unet-ckpt` pipeline), run:
+> ```powershell
+> .\.venv\Scripts\python.exe -u tmp-train/mvd/eval_uni_suite31.py --ckpt <CKPT.pt> --manifest data-gen/score-corpus/suite31/suite31_hw_manifest.json --use-grammar --use-mtp-spec --suppress-early-eos --no-cudnn --bf16 --out <REPORT.json>
+> ```
+
 Hardened evaluation drivers for the 31-piece (clean/photo) and OLiMPiC-60
 suites. Every run carries the same triple:
 

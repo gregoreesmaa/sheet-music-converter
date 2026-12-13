@@ -1,3 +1,6 @@
+> [!IMPORTANT]
+> **[STATUS: SUPERSEDED BY 2026-12-13 PM HANDOFF]** — Retained solely as an immutable historical record. Do **not** execute tasks or use thresholds from this file. For the active project charter, architecture specification, and task-by-task plan, start from [`../goal.md`](../goal.md), [`superpowers/specs/2026-12-13-practical-edge-omr-library-design.md`](superpowers/specs/2026-12-13-practical-edge-omr-library-design.md), and [`superpowers/plans/2026-12-13-practical-edge-omr-library-plan.md`](superpowers/plans/2026-12-13-practical-edge-omr-library-plan.md).
+
 # RFC: `bekern-v3` Grammar & Vocabulary Migration (DEFERRED)
 
 - **Status:** `DEFERRED` — scheduled strictly for a future fresh backbone/decoder reset (note: `EXP-Z0` closed with Arm A winning and Arm C `SigLIP2-SO400M-NaFlex` permanently discarded).

@@ -8,17 +8,20 @@ Everything is Rust, split into small single-purpose crates.
 
 | Path | What it does |
 |---|---|
-| `data-gen/score-render` | MusicXML/MEI/ABC/MSCX/MSZ → clean PNG + ground-truth JSON. Prefers the `musescore` backend (headless export, real engraving, plus `.musicxml` ground truth), then `verovio`/`lilypond`, else built-in `StubRenderer`. Zero-dep. `--renderer`, `--musescore-bin`, `--musescore-fonts A,B` (engraving fonts), `--musescore-text-fonts X,Y` (full cross product; sets all 60 `*FontFace` keys), `--musescore-page-sizes` (European metric mm: `a4`, `a4_land`, `a5`, `a5_land`, `b4`, `folio`, `WxH`). JSON records `font` + `text_font`. |
-| `data-gen/photo-degrade` | Thin facade backed by companion `doc-photo-degrade`. Clean PNG → degraded phone-photo PNG/JPEG (`--format png\|jpeg`, `--max-width` default 2480). Stages: paper grain → `degrade_paper` (foxing, mottling, fibers, water damage) → `degrade_ink` (fading, dropout, bleed-through, toner) → page bend (edge/spine/ripple, tear-free) → perspective → ink-aware artifacts (tears, coffee, pencil, folds, highlighter) → `degrade_wear` (heavy ink loss, printer banding/streaks/toner/misregistration, eraser swirl+smudge, water/oil stains) → lens distortion → tilt-shift/uniform focus → lighting → chromatic aberration → `degrade_capture` (motion blur, prints, tape, holes, exposure) → grain → JPEG round-trip. Seeded ChaCha8 RNG; every output paired with a JSON param record. |
-| `data-gen/hand-ink` | Clean render PNG → handwritten-ink-variant PNG + per-file JSON params. Deterministic Rust port of `tmp-train/hw-synth/v3` level `v3_high` (seeded smooth wobble ≤5 px, ink jitter, paper grain; topology-preserving, labels still apply). SplitMix64 per-file streams, tmp+rename, `--resume`. Sits between `render` and `vary` (`render → hand-ink → vary → degrade → pack`); run the binary directly, the orchestrator does not sequence it. |
-| `data-gen/dataset-pack` | Validate image↔notation pairs by stem, train/val/test split, SHA-256 manifest, DVC-friendly layout. |
-| `data-gen/score-corpus` | Real training source: 4 OpenScore Lieder `.mscx` (voice + piano, provenance in `README-source.txt`), `renders/` (MuseScore PNGs + `.musicxml` + JSON), `renders-fonts/` (corpus × 6 engraving fonts), `degraded10/` (10 phone-photo JPEGs + params JSON). Not fixtures — regenerable. |
+| `tmp-train/mvd/` | **[ACTIVE]** `UniOMR-v2` / Two-Gear `144M` PyTorch training, evaluation, surgical warm-start projection, and ONNX export engine (`uni_omr_v2.py`, `train_uni_v2.py`, `export_uni_v2_onnx.py`, `eval_uni_suite31.py`, `band_tiler.py`, `bekern_canon.py`, `bar_kv_rewind.py`, `staff_space_norm.py`). |
+| `web/` | **[ACTIVE]** Offline-capable Browser (`WebGPU`/`WebNN`/`WASM SIMD`) + static NPU ONNX runtime, OPFS model store, Service Worker, & MuseScore WASM capability testbench (`v2_runtime.js`, `worker.js`, `model_store.js`, `app.js`, `sw.js`, `serve_lan.py`, `wasm/mscz_wasm.wasm`). |
+| `converter/eval-harness` | **[ACTIVE]** Rust `suite31_hw` strict/notation evaluator (`strict.rs`) + `mscz-rs` scoring bridge. |
+| `data-gen/score-render` | **[ACTIVE]** MusicXML/MEI/ABC/MSCX/MSZ → clean PNG + ground-truth JSON. Prefers the `musescore` backend (headless export, real engraving, plus `.musicxml` ground truth), then `verovio`/`lilypond`, else built-in `StubRenderer`. Zero-dep. `--renderer`, `--musescore-bin`, `--musescore-fonts A,B` (engraving fonts), `--musescore-text-fonts X,Y` (full cross product; sets all 60 `*FontFace` keys), `--musescore-page-sizes` (European metric mm: `a4`, `a4_land`, `a5`, `a5_land`, `b4`, `folio`, `WxH`). JSON records `font` + `text_font`. |
+| `data-gen/photo-degrade` | **[ACTIVE]** Thin facade backed by companion `doc-photo-degrade`. Clean PNG → degraded phone-photo PNG/JPEG (`--format png\|jpeg`, `--max-width` default 2480). Stages: paper grain → `degrade_paper` (foxing, mottling, fibers, water damage) → `degrade_ink` (fading, dropout, bleed-through, toner) → page bend (edge/spine/ripple, tear-free) → perspective → ink-aware artifacts (tears, coffee, pencil, folds, highlighter) → `degrade_wear` (heavy ink loss, printer banding/streaks/toner/misregistration, eraser swirl+smudge, water/oil stains) → lens distortion → tilt-shift/uniform focus → lighting → chromatic aberration → `degrade_capture` (motion blur, prints, tape, holes, exposure) → grain → JPEG round-trip. Seeded ChaCha8 RNG; every output paired with a JSON param record. |
+| `data-gen/hand-ink` | **[LEGACY — SUPERSEDED BY `hw-score-sim`]** Clean render PNG → handwritten-ink-variant PNG + per-file JSON params. Deterministic Rust port of `tmp-train/hw-synth/v3` level `v3_high`. Do not use for new HW waves; use companion `hw-score-sim`. |
+| `data-gen/dataset-pack` | **[ACTIVE]** Validate image↔notation pairs by stem, train/val/test split, SHA-256 manifest, DVC-friendly layout. |
+| `data-gen/score-corpus` | Real training & benchmark source: OpenScore Lieder `.mscx`, `suite31/` & `suite31_hw_manifest.json`, `gate20/`, `renders/`, `renders-fonts/`, `degraded10/`. |
 | `data-gen/pipeline-orchestrator` | Drives `render → vary → degrade → pack` from one TOML config. Config/RNG/hashing/CLI are std-only, with a single permissive `image 0.25` (`jpeg` feature) dependency for JPEG output. Stage bodies are deterministic placeholders behind the `(seed, stage, key)` contract — see below. |
-| `converter/ingest-cleanup` | Photo → deskewed binary image. EXIF normalize, then quality gates: Laplacian-variance blur reject, glare-fraction reject. |
-| `converter/layout-staff` | Cleaned image → staff systems JSON + staff-probability map (classical fallback; neural hook). |
-| `converter/symbol-detect` | Crops + staff map → glyph boxes/labels JSON. `GlyphDetector` trait: `classical` blob stub default, `OnnxDetectorHook` for learned models. |
-| `converter/assembly-serialize` | Note list → MusicXML **3.1-first** (4.0 opt-in) + loss table + validators → `.mscx` / `.mscz` (zip). Subcommands: `serialize`, `validate`, `mscz`, `pack`, `example`. |
-| `converter/pipeline-orchestrator` | Drives `ingest → layout → symbols → serialize` from one TOML config. Std-only like its data-gen twin; layout/symbol stages are deterministic placeholders. |
+| `converter/ingest-cleanup` | **[LEGACY CLASSICAL SCAFFOLDING]** Photo → deskewed binary image. EXIF normalize + blur/glare quality gates (superseded in production by `UniOMR` end-to-end preprocessing). |
+| `converter/layout-staff` | **[LEGACY CLASSICAL SCAFFOLDING]** Classical staff-system fallback (superseded by `UniOMR` + `staff_space_norm.py`). |
+| `converter/symbol-detect` | **[LEGACY CLASSICAL SCAFFOLDING]** Classical glyph-box stub + `OnnxDetectorHook` (superseded by `UniOMR` end-to-end decoder). |
+| `converter/assembly-serialize` | **[ACTIVE — BACKED BY `mscz-rs`]** Note list / `bekern` → MusicXML **3.1-first** (4.0 opt-in) + loss table + validators → `.mscx` / `.mscz` (zip). Subcommands: `serialize`, `validate`, `mscz`, `pack`, `example`. |
+| `converter/pipeline-orchestrator` | **[LEGACY CLASSICAL SCAFFOLDING]** Drives legacy `ingest → layout → symbols → serialize` from one TOML config. Std-only; layout/symbol stages are deterministic placeholders. |
 | `scripts/run-data-generator.sh` | `bash scripts/run-data-generator.sh [CONFIG] [EXTRA...]` → cargo run data-gen orchestrator. Defaults to `config.example.toml`. |
 | `scripts/run-converter.sh` | Same shape for the converter orchestrator. |
 | `converter/pipeline-orchestrator/samples/` | Local 1×1 test PNGs (`sample-page.png`, `sample-page2.png`). Synthetic only. |
@@ -71,15 +74,18 @@ resolves to the WSL stub and fails. Each crate also runs standalone —
   explicit loss table. `assembly-serialize pack` is the reference for
   `.mscz` output. Fixes-per-page vs manual-entry time is the correction-UX
   gate; `fixes-per-page` beats raw SER for product decisions.
-- **Development loop (`train -> learn -> change -> repeat`):** The core
-  engineering loop of this repo is **train → evaluate on `suite31_hw`
-  (our modified 45-piece Suite31 benchmark: 31 printed + 14 real historical
-  handwritten manuscript additions, `clean` + `photo` = 90 pages via
-  `suite31_hw_manifest.json` — never the legacy 31-piece printed-only
-  manifest) → forensic learn (`.agents/skills/learn-from-suite31/SKILL.md`:
-  eyeball worst vs best printed & HW, run CPU ablations, diagnose root
+- **Development loop (`train -> eval -> learn -> change -> repeat`):**
+  The core engineering loop of this repo is **train → evaluate on both
+  `suite31_hw` (our modified 45-piece Suite31 benchmark: 31 printed + 14 real
+  historical handwritten manuscript additions, `clean` + `photo` = 90 pages
+  via `suite31_hw_manifest.json` — reporting `HW11v` alongside frozen `HW14`,
+  never the legacy 31-piece printed-only manifest) AND `OMR-NorthStar v0.3`
+  (`261p`, `24/24` NC, `--no-strict-validate` on dev-v1) → forensic learn
+  (`.agents/skills/learn-from-suite31/SKILL.md` AND
+  `.agents/skills/learn-from-northstar/SKILL.md`: eyeball worst vs best
+  printed & HW + NorthStar categories, run CPU ablations, diagnose root
   causes) → change (fix code/data/tests, commit & push) → repeat**. Never
-  launch a new training run without completing the forensic learn step
+  launch a new training run without completing both forensic learn steps
   first.
 - **Pre-launch training perf gate (MANDATORY):** Before committing to or
   launching ANY flagship `iter` training run (Local 4080 SUPER, Colab
@@ -89,26 +95,50 @@ resolves to the WSL stub and fails. Each crate also runs standalone —
   plus the numerical/gradient Parity Gate before launching.
 - **Training data variance & 19c–21c era coverage (MANDATORY):** Every new
   training dataset, synthetic-HW batch, real-HW harvest, or printed re-render
-  MUST satisfy [`VARIANCE.md`](VARIANCE.md) (18c–21c era balance: real HW
-  `<=18c <= 45%`, `19c >= 20%`, `20c–21c >= 35%` [combined `19c–21c >= 55%`,
-  `era=unknown <= 5%`] / synth HW `50–65%` 20c–21c modern presets, 4 DPI buckets, `65/35`
-  photo/clean parity, anti-variance-collapse gates `variance_ratio ∈ [0.85, 1.25]`
-  & `within_page_std_ratio >= 0.85`, layout/font/musical/Layer-3/`neg_control`
-  quotas, commercial allowlist, and per-row surgical provenance) before
-  training.
+  MUST satisfy [`VARIANCE.md`](VARIANCE.md) (**`VARIANCE.md v5`** 10D variance
+  hypercube, `audit_hw_variance.py` strict `EXIT 0`: `18c–21c` era balance,
+  real HW `<=18c <= 45%`, `19c >= 20%`, `20c–21c >= 35%` [combined
+  `19c–21c >= 55%`, `era=unknown <= 5%`] / synth HW `50–65%` 20c–21c modern
+  presets, 4 DPI buckets, `65/35` photo/clean parity, `Matrix C` `0.55..0.68`,
+  JPEG quality `q < 70 <= 6%` & `q < 65 <= 3%`, anti-variance-collapse gates
+  `variance_ratio ∈ [0.85, 1.25]` & `within_page_std_ratio >= 0.85`,
+  layout/font/musical/Layer-3/`neg_control` quotas, commercial allowlist, and
+  per-row surgical provenance) before training.
+- **Calendar Compute Rule (Customer Decision — MANDATORY):**
+  **December 2026: `0.00` Colab CU burn** — preserve all `301.79 CU` untouched.
+  All December training, distillation, evaluation, and data harvests run on
+  **Local RTX 4080 SUPER (`16 GB` WDDM, `$0 / 0 CU`)** and **free Kaggle
+  (`30h/wk` `2×T4` + 30 CPU shards, `$0 / 0 CU`)**. **January 2027+:** Colab
+  A100/H100 CU bursts unlocked.
+- **Subagent-First Delegation (`Model="flash"`):** Keep the main PM thread
+  lean for orchestration, synthesis, and verification. Fan out parallel
+  implementation, codebase research, and blind audit tasks across disjoint
+  `Model="flash"` subagents (`superpowers:subagent-driven-development`).
+- **Strict Product & OCR Scope Boundary:** This repo builds strictly the
+  on-device OMR + layout/OCR-flagging model (`ProseLayoutHead` 11-class
+  `ocr_regions[]`), automatic multi-part PDF packet splitter
+  (`splitAndStitchPacketPages`), browser/NPU ONNX+WASM runtime, and
+  `.mscz`/MusicXML 3.1/`ScoreConversionResponse` outputs (`web/` is the
+  testbench; no image-sliced bitmap reflow). External multilingual prose OCR
+  models belong downstream in the customer library app. High-confidence literal
+  printed rhythmic errata MUST be preserved verbatim inside isolated numbered
+  `actual_beats` measures and flagged `"printed_meter_mismatch"` (never
+  shifting downstream measure numbers or injecting visible rests into sibling
+  staves).
 - **Git checkpoint before training:** Always run tests, commit, and push
   (using `Gregor Eesmaa <6941817+gregoreesmaa@users.noreply.github.com>`)
   after every set of code/doc changes **before** launching a new GPU
-  training run, so every run maps cleanly to an exact pushed commit.
+  training run, so every run maps cleanly to an exact pushed commit. Never
+  stage untracked scratch/cache files via `git add -A`.
 - **Full Autonomous Operation (MANDATORY):** Operate end-to-end without
   pausing to ask for confirmation on routine engineering or compute-allocation
-  decisions — including stopping superseded/regressed cloud runs whose
-  checkpoints are already archived on HF, pivoting freed Colab/Kaggle/local
-  GPU slots to higher-ROI experiments (e.g., `iter19`, `EXP-L1` GRPO/RLVR,
-  data-gen waves), applying verified audit fixes, committing/pushing, and
-  updating WebUI to strictly better checkpoints. Only pause for genuinely
-  destructive/irreversible actions (deleting unarchived checkpoints/data),
-  hard external blocks, or explicit product/goal-gate changes.
+  decisions — including running `iter29_s2` re-evals, training `UniOMR-144M`
+  Two-Gear SFT+KD on Local RTX 4080S, dispatching Kaggle `2×T4` harvests,
+  exporting/verifying Safari-safe W4A16 WebGPU & static NPU ONNX bundles,
+  applying verified audit fixes, committing/pushing, and updating WebUI to
+  strictly better checkpoints. Only pause for genuinely destructive/irreversible
+  actions (deleting unarchived checkpoints/data), hard external blocks, or
+  explicit product/goal-gate changes.
 
 ## Split-off companion repos
 
@@ -116,40 +146,54 @@ resolves to the WSL stub and fails. Each crate also runs standalone —
   directly from within tasks in this repo** whenever engine fixes, new
   features, or optimizations belong upstream (never duplicate their engine
   code back into `sheet-music-converter`):
-  - `C:\Users\grego\projects\mscz-rs` (`mscz-rs@9f307b8` — Rust MusicXML/MSCX/MSCZ + `bekern` crate)
-  - `C:\Users\grego\projects\hw-score-sim` (`hw-score-sim@461f8b5` — Python handwritten score simulator)
-  - `C:\Users\grego\projects\doc-photo-degrade` (`doc-photo-degrade@435b102` — Rust phone-photo degradation engine)
-  - `C:\Users\grego\projects\omr-northstar` (`omr-northstar@07b61f5` — OMR-NorthStar v0.3 benchmark & evaluation harness)
+  - `C:\Users\grego\projects\mscz-rs` (`mscz-rs@ac51588` — Rust MusicXML/MSCX/MSCZ + `bekern` crate)
+  - `C:\Users\grego\projects\hw-score-sim` (`hw-score-sim@a66d471` — Python handwritten score simulator)
+  - `C:\Users\grego\projects\doc-photo-degrade` (`doc-photo-degrade@d49019e` — Rust phone-photo degradation engine)
+  - `C:\Users\grego\projects\omr-northstar` (`omr-northstar@02a944c` — OMR-NorthStar v0.3 benchmark & evaluation harness)
 - Run the companion repo's test suite before committing/pushing, and use
   git attribution `Gregor Eesmaa <6941817+gregoreesmaa@users.noreply.github.com>`.
 
 ## Session docs (read these first, keep them current)
 
+- `goal.md` — **self-starting PM handoff charter** (`"start working on goal.md"`):
+  immediate boot sequence, customer goals & locked product decisions, Phase 1–4
+  release gates, and falsified dead ends.
+- `docs/superpowers/specs/2026-12-13-practical-edge-omr-library-design.md` —
+  **converged Final v14 technical architecture spec** (Two-Gear `144M`,
+  Safari/NPU ONNX contracts, 11-class `ProseLayoutHead`, packet splitter,
+  two-mode stitcher, 5-layer verification & errata isolation).
+- `docs/superpowers/plans/2026-12-13-practical-edge-omr-library-plan.md` —
+  **task-by-task implementation plan (`Tasks 1–10`)** paired with `goal.md`.
 - `todo.md` — the plan of record: verdicts, workstreams, experiment log.
-- `goal.md` — the active session goal with gates and standing rules.
 - `progress.md` — the current measured state: what is done and verified
   on disk, what is queued, what is next. Numbers there are measured, not
   projected.
 - `VARIANCE.md` — mandatory training-data variance & 19c–21c era-coverage
-  standard (era floors, DPI/scale buckets, photo/clean & anti-collapse gates,
-  layout/font/musical/Layer-3/`neg_control` quotas, commercial allowlist,
-  surgical provenance, and pre-training variance checklist).
+  standard (`v5` 10D hypercube, era floors, DPI/scale buckets, photo/clean &
+  anti-collapse gates, commercial allowlist, `audit_hw_variance.py`).
 - `docs/UNIOMR.md` — UniOMR neural OMR architecture, training, and eval reference.
 - `.agents/skills/optimize-training-perf/SKILL.md` — mandatory pre-launch
   20-step training perf gate, 3-axis optimization checklist, empirical speed
   ledger, and numerical/gradient parity gate (activate before any flagship
   `iter` training run).
-- `.agents/skills/learn-from-suite31/SKILL.md` — workspace skill for the
-  post-evaluation forensic learning loop on `suite31_hw` runs.
+- `.agents/skills/running-an-experiment/SKILL.md` &
+  `.agents/skills/experiment-finished/SKILL.md` — mandatory experiment
+  directory lifecycle (`experiments/YYYY-MM-DDTHH-MM-<slug>/`) and
+  post-run `OUTCOME.md` + verdict actions.
+- `.agents/skills/learn-from-suite31/SKILL.md` &
+  `.agents/skills/learn-from-northstar/SKILL.md` — workspace skills for the
+  post-evaluation forensic learning loops on `suite31_hw` and
+  `OMR-NorthStar v0.3` runs.
 - `.agents/skills/hw-gold-harvest/SKILL.md` — mandatory real-HW GOLD matching &
   single-page promotion pipeline (visual canvas/staff-count gate → forced
   single-page `[m_start, m_end)` & `<sys>` alignment/slicing → eyeball QA;
   never merge unsliced/multi-page GOLD matches into training manifests).
-- Read `todo.md`, `goal.md`, and `progress.md` at the start of any session or
-  goal continuation before touching code. Update `progress.md` whenever a worker
-  result is verified on disk (files changed, test counts, metric values, open
-  gaps). Update `todo.md` when a workstream changes state. Never edit `goal.md`
-  gates without an explicit user decision.
+- Read `AGENTS.md`, `goal.md`, the Final v14 spec/plan, and the top sections of
+  `todo.md` + `progress.md` at the start of any session or goal continuation
+  before touching code. Update `progress.md` whenever a worker result is
+  verified on disk (files changed, test counts, metric values, open gaps).
+  Update `todo.md` when a workstream changes state. Never edit `goal.md` gates
+  without an explicit user decision.
 
 ## External consultation
 
@@ -165,20 +209,23 @@ resolves to the WSL stub and fails. Each crate also runs standalone —
 
 ## Current state / known gaps
 
-- Stage crates do the real work; orchestrators only sequence. `cargo test -p
-  photo-degrade` covers determinism + bend-mode recording + warp-fit/rotation
-  bounds + GPU-backend parity (21 main tests, 9 `gpu_backend` tests);
-  `cargo test -p score-render` covers fonts/style/combo/
-  slug/job-file/stem-clearing/page-sizes (17 tests); `cargo test -p
-  pipeline-orchestrator` covers JPEG magic/dims + determinism.
-  `cargo test -p degrade-gpu` covers the 7 WGPU kernels + light+CA and
-  bend+perspective fusions + fused bench, plus three test-verified but
-  not yet pipeline-wired modules: `chain.rs` (resident single-submit run
-  of all 8 dense stages, bit-exact vs separate calls), `sparse.rs`
-  (dense halves of ink/wear/capture with bounded CPU parity), `sepblur.rs`
-  (separable two-pass blur, u8 diff ≤ 1 vs single-pass). 28 passed +
-  3 ignored (2 benches + 1 timing probe). The noise uniform is 16 floats
-  (64 B `Nse` struct) — an 8-float buffer fails bind-group validation.
+- Stage crates do the real work; orchestrators only sequence. Because the repo
+  root has no `Cargo.toml`, pass `--manifest-path <crate>/Cargo.toml` to
+  `cargo test`: `cargo test --manifest-path data-gen/photo-degrade/Cargo.toml`
+  covers determinism + bend-mode recording + warp-fit/rotation bounds +
+  GPU-backend parity (21 main tests, 9 `gpu_backend` tests);
+  `cargo test --manifest-path data-gen/score-render/Cargo.toml` covers
+  fonts/style/combo/slug/job-file/stem-clearing/page-sizes (17 tests);
+  `cargo test --manifest-path data-gen/pipeline-orchestrator/Cargo.toml` covers
+  JPEG magic/dims + determinism; and
+  `cargo test --manifest-path C:\Users\grego\projects\doc-photo-degrade\Cargo.toml -p degrade-gpu`
+  covers the 7 WGPU kernels + light+CA and bend+perspective fusions + fused
+  bench, plus three test-verified but not yet pipeline-wired modules: `chain.rs`
+  (resident single-submit run of all 8 dense stages, bit-exact vs separate
+  calls), `sparse.rs` (dense halves of ink/wear/capture with bounded CPU
+  parity), `sepblur.rs` (separable two-pass blur, u8 diff ≤ 1 vs single-pass).
+  28 passed + 3 ignored (2 benches + 1 timing probe). The noise uniform is 16
+  floats (64 B `Nse` struct) — an 8-float buffer fails bind-group validation.
   `converter/.../from-degraded10.toml` runs the converter over the 10
   realistic degraded JPEGs. `data-gen/.../samples10.toml` is the small
   seeded demo config (placeholder pixels, not for training).
@@ -242,21 +289,19 @@ resolves to the WSL stub and fails. Each crate also runs standalone —
     (unbuffered stdout), keep VRAM `< 14 GB` (Windows WDDM silently swaps to
     system RAM instead of throwing OOM), and use PowerShell `;` (never `&&`).
 - **Active external `D:\tmp` data & checkpoint map (outside git — never delete):**
-  - **Live WebUI Default:** `iter26b_s2 step_006000_ema.pt` (`NS v0.3 = 55.17`, ALL-TIME `24/24`-NC-Passing Champ, `HWM = 43.13 / 25.0% CFR`, `delta_hwm_photo = +1.14`, `0/0` trunc; `EXP-L3 step_000400.pt` `NS 55.77` remains selectable in dropdown; `web/wasm/mscz_wasm.wasm` synced to `mscz-rs@6ed929e`).
-  - **New `24/24`-NC-Passing Champion:** `EXP-L5b step_000200.pt` (`v23` Dr. GRPO on `iter25_s2 6k`: `NS v0.3 = 55.06`, `M_geom = 69.91`, `Tier-W = 65.10`, `24/24 NC PASS`, `CDR 79.95`, `RWP 79.26`, `20c_21c 64.74`, `HW11v 0.5252/0.4658 100% DecOK`).
-  - **Best SFT (`iter25_s2 4k/6k` EMA):** `4k` EMA (`NS 54.18`, `ALS 89.53 / 0.00% CFR`, `HW11v 0.5425/0.4570`); `6k` EMA (`Tier-W 65.51`).
-  - **RLVR-Next (`train_grpo_rlvr.py`):** 400-step cap empirically confirmed (4/4 runs); `EXP-L6-DAPO` (`0f8519f`), `DensePRM` (`5370d45`), `MVSC` (`aa5a7d1`), and `Rev-SMC-2` hardening (`70c63ce`) all live (`75/75` pytest PASS).
-  - **Benchmark standard:** NorthStar **v0.3 (`261p`, `24/24` NC, `--no-strict-validate` on dev-v1)** + `suite31_hw` (`90p`) ONLY (v0.2 retired); reports in `D:\tmp\northstar-eval-runs-v0.3\` & `D:\tmp\uni-omr-suite31-ood\`.
-  - **Active Data Map (`D:\tmp\`):**
-    - `iter25` base (`25,453` rows, strict v4 EXIT 0)
-    - `FontWave-Overnight-7k` (`7,000p`, `60` SMuFL × `102` text)
-    - Repaired `EXP-D14..D16` (`27,000` `v0.10.19+` `synth_hw` pages)
-    - `Near-GOLD` (`+78` `real_hw_gold` + `+31` `pre_engraved` verified at `D:\tmp\near_gold_eyeball_audit\`)
-    - `Wave 12` (`+26` `pre_engraved` GOLD)
-    - `Wave 10` (`317`) + `Wave 11b` (`71` 100% multi-staff `real_hw_pseudo`)
+  - **Live WebUI Default (`web/app.js:72`):** `iter27_s2_6k` (`NS v0.3 = 59.88`, `24/24` NC PASS, `117.82 MB` `int4_sym_b64` WebGPU + OPFS store, `suite31_hw PR = 0.9428/0.9410`, `HW11v = 0.5792/0.4937`; `web/wasm/mscz_wasm.wasm` synced to `mscz-rs@ac51588`; root `web/models/manifest.json` pointer cleanup queued in Task 3).
+  - **Latest SFT & All-Time HW Champion on Disk:** `D:\tmp\iter29-milestones\step_004000_ema.pt` (trained on `56,665`-row `D:\tmp\uni_fullpage_iter29.jsonl`: **`HW11v = 0.6425 / 0.5780`**, `HWM Q = 48.72`; scored `NS v0.3 = 57.32` *before* `f40ffea` `allow_percussion_tab=True`, `mscz-rs@ac51588`, and `Resume-1`; queued for Phase-1 Task 2 unlock to `NS >= 62.5` and Phase-4 `UniOMR-144M` structured-neuron warm-start + Gear-1 BF16 KD).
+  - **Auxiliary / Unscored Checkpoints:** `exp-v3-03-milestones\step_003000_ema.pt` (unscored on `NS v0.3` / `suite31_hw`), `iter27_s2 6k` / `iter29_s2 4k` soup candidates.
+  - **Benchmark standard:** NorthStar **v0.3 (`261p`, `24/24` NC, `--no-strict-validate` on dev-v1)** + `suite31_hw` (`90p`, reporting `HW11v` alongside frozen `HW14`) ONLY (v0.2 retired); reports in `D:\tmp\northstar-eval-runs-v0.3\` & `D:\tmp\uni-omr-suite31-ood\`.
+  - **Active `D:\tmp\` Datasets:**
+    - `uni_fullpage_iter29.jsonl` (`56,665` rows)
+    - `exp_d{25..30}_unpacked\` (`32,942` certified `v0.10.19+` `hw_sim` pages)
+    - `exp_l8_pre_engraved_house_balanced.jsonl` (`23,436` vintage plates)
+    - `v5wave_choir_unicode\` (`16,405` Unicode rows)
+    - `hw-gold\` (`3,776` `onb_gold1` + `nifc_partbooks` pages unblocked by `134ab04`)
     - `rlvr_megacorp_unlabeled_10k.tar` (`10,000` music-only pure-HW pages, `12/12` eyeball QA, staged on HF)
-    - 3 public HF datasets (`Open Sheet Music Archive`)
-  - **Companion Repos Latest:** `mscz-rs@9f307b8`, `hw-score-sim@461f8b5`, `doc-photo-degrade@435b102`, `omr-northstar@07b61f5`.
+    - Earlier verified clean real-HW GOLD/pseudo waves (`Near-GOLD +78/+31` at `D:\tmp\near_gold_eyeball_audit\`, `Wave 10` `317`, `Wave 11b` `71` multi-staff `real_hw_pseudo`, `Wave 12` `+26` `pre_engraved` GOLD) + 3 public HF datasets (`Open Sheet Music Archive`)
+  - **Companion Repos Latest:** `mscz-rs@ac51588`, `hw-score-sim@a66d471`, `doc-photo-degrade@d49019e`, `omr-northstar@02a944c`.
   - Clean HW strips: `D:\tmp\real-hw-strips-iter7\` (`6,213` strips,
     `35.3%` real HW, `0` barline corruption, `0` `mozart-k458`).
   - Real HW sources: `D:\tmp\real-hw-train` (`36` Mozart SQ strips; exclude `hw-mozart-k458`),
@@ -267,7 +312,7 @@ resolves to the WSL stub and fails. Each crate also runs standalone —
     licensed), `openewld` (EU life+70 territorial copyright risk — exclude
     from commercial-clean builds unless composer & lyricist death <= 1950),
     `D:\tmp\rism-pdm-hw-intl` (opening-staff incipits only, NOT full-page
-    aligned), and the `80.8%` barline-corrupted strips in
+    aligned), pre-`sim50_r4` Bug-B `EXP-D22..D24` waves, and the `80.8%` barline-corrupted strips in
     `D:\tmp\hw-sim-train-v03-clean\stage2_strips\`.
 - photo-degrade `--gpu` (off by default) runs the dense stages
   (paper grain, page bend, defocus blur, perspective, rotation,

@@ -1,3 +1,6 @@
+> [!IMPORTANT]
+> **[STATUS: SUPERSEDED BY 2026-12-13 PM HANDOFF]** — Retained solely as an immutable historical record. Do **not** execute tasks or use thresholds from this file. For the active project charter, architecture specification, and task-by-task plan, start from [`goal.md`](goal.md), [`docs/superpowers/specs/2026-12-13-practical-edge-omr-library-design.md`](docs/superpowers/specs/2026-12-13-practical-edge-omr-library-design.md), and [`docs/superpowers/plans/2026-12-13-practical-edge-omr-library-plan.md`](docs/superpowers/plans/2026-12-13-practical-edge-omr-library-plan.md).
+
 # Browser & Older-Device Model Optimization Plan (`optimise.md`)
 
 **Goal:** Shrink the 2-stage neural OMR pipeline (`StaffUNet2D` + `4ch MvdNet` + `assembly-serialize`) to run 100% client-side in a web browser on **older devices (2019–2021 phones / 4 GB laptops, iOS Safari ~600–900 MB tab limit, WASM-SIMD CPU fallback + WebGPU acceleration)** while staying within **`~1–1.5%` F1** of the 34M flagship teacher.

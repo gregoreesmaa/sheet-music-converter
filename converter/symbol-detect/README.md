@@ -1,5 +1,8 @@
 # symbol-detect
 
+> [!NOTE]
+> **Standalone Rust Crate Status:** Maintained as a standalone classical blob/hook CLI (`cargo test` supported); **superseded on the flagship neural OMR path** by end-to-end [`UniOMR`](../../docs/UNIOMR.md) + `mscz-rs` (see [`goal.md`](../../goal.md)).
+
 Rust CLI that maps staff crops plus a staff map to glyph boxes/labels JSON.
 Each crop image is decoded, run through a `GlyphDetector` backend
 ([`src/main.rs`](src/main.rs)), and reported with its glyph detections:
@@ -62,8 +65,8 @@ cargo run -- --crops-dir crops --staff-map staff-map.json --out glyphs.json \
 ```
 
 `--threshold` has no effect on two-valued ingest-binarized input (pixels are
-already 0/255); `--min-area 16` is big500-calibrated
-(see `../TRAINING_BIG500.md`).
+already 0/255); `--min-area 16` is legacy `big500`-calibrated
+(see [`goal.md`](../../goal.md) and [`docs/UNIOMR.md`](../../docs/UNIOMR.md)).
 ```
 
 ## Backends

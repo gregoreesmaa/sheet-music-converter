@@ -1,5 +1,8 @@
 # hand-ink
 
+> [!NOTE]
+> **Standalone Rust Crate Status:** Legacy pixel-wobble Rust port retained as a standalone CLI; **superseded for neural OMR training** by procedural [`hw-score-sim`](../../docs/SIM_REALISM_STRATEGY.md) + [`UniOMR`](../../docs/UNIOMR.md) (see active charter in [`goal.md`](../../goal.md)).
+
 Rust stage that turns a **clean render PNG** into a **handwritten-ink variant**,
 for synthetic training-data generation.
 

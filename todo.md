@@ -1,12 +1,47 @@
-# Master Task Checklist — `todo.md`
+# Master Plan of Record — `todo.md`
 
-Target: [goal.md](goal.md) | Measured State: [progress.md](progress.md) | **48-Hour Master Execution Plan:** [PLAN_48H.md](PLAN_48H.md)
-
-Detailed task specifications are broken down by phase in the [`todo/`](todo/) folder so each task is **small, self-contained, unambiguous, and verifiable with a single command**—designed so any coding agent can execute one task at a time without guesswork.
+**Active Charter:** [goal.md](goal.md) | **Measured State:** [progress.md](progress.md) | **Design Spec (Final v14):** [2026-12-13-practical-edge-omr-library-design.md](docs/superpowers/specs/2026-12-13-practical-edge-omr-library-design.md) | **Execution Plan:** [2026-12-13-practical-edge-omr-library-plan.md](docs/superpowers/plans/2026-12-13-practical-edge-omr-library-plan.md)
 
 ---
 
-## Mandatory Execution Rules for the Agent (Read Before Doing Anything)
+## Active Plan of Record (`2026-12-13 PM Handoff — Practical On-Device Universal OMR & Score-Intelligence Engine`)
+
+### Standing Handoff Rules
+1. **Compute Calendar Rule (Customer Decision #5):** **`0.00` Colab CU burn in December 2026** (preserve `301.79 CU` untouched). Run all December GPU/data work on **Local RTX 4080 SUPER** (`16 GB` WDDM, `--no-cudnn`, CUTLASS SDPA, `--grad-checkpoint`, `VRAM <= 13.5 GiB`) and **Kaggle (`30h/wk` free `2×T4` + CPU shards)**. Jan 2027+ Colab A100/H100 bursts unlock `2027-01-01`.
+2. **Python & Verification Discipline:** Always run Python via `.\.venv\Scripts\python.exe -u`. Never mark `[x]` before running tests/evals cleanly; update [progress.md](progress.md), commit, and push after every verified task.
+3. **Zero-Regressions & Strict Quarantine:** Never train on `suite31_hw`, `OMR-NorthStar v0.2/v0.3`, `Vault-60`, `gate20`, `cvc-muscima`, or BnF Gallica (`debussy-omr`) scans. Maintain `VARIANCE.md v5` commercial allowlist (`audit_hw_variance.py --strict`).
+
+### Active Workstream Checklist (`Tasks 1–10` across Phases 1–4)
+
+#### `ACT-NOW` (Ready Day-1 Parallel Fan-Out, `0.00` Dec Colab CU)
+- [ ] **Task 1 (`Phase 1.1`):** `eval-harness` `strict.rs` `measure_windows()` onset lookup + `mscz-rs` compiler fixes (`Resume-1` mid-system voice-split, cutaway `K_cut` & `align_cutaway_staves`, `8_168_160` `actual_beats` errata isolation & `bar-rest` underfill exclusion, disambiguated W3C `<multirest>`, alternating dual meters, cross-page `<partial_bar>` `@i` remap) + `mscz_wasm.wasm` rebuild.
+- [ ] **Task 2 (`Phase 1.2`):** Python/JS grammar, `<staff>`-delimited `<prev_state>`, `<multirest>`-safe decode guards, `MTP-4` `bar_kv_rewind` (`in_leading_bar_header` `BarAnchor` + `"printed_meter_mismatch"`), and Local 4080S re-eval of `iter29_s2 4k` (`D:\tmp\iter29-milestones\step_004000_ema.pt` → target `NS v0.3 >= 62.5`).
+- [ ] **Task 3 (`Phase 1.3`):** Fused `1006`/`1009`-token opset-19 W4A16 WebGPU (`<= 72.0 MiB` Safari buffer, `schema_version: 3`, split `_patch_merger_4d_onnx`, 4D `p2_subpatch_pack`, 4D GQA, `Q_pad=4352` chunked SDPA, `x_scale >= 6.11e-5`, FP32 `ca_xy_stats`) + opset-17 `FLOAT16`-internal static `T=4` `kv_buf_len=4224` `INT32` NPU export (`stem_weights.bin`, `enc_weights.bin`) + chunk-streamed OPFS `model_store.js`, vendored `./vendor/...` PDF.js/ORT, `web/sw.js`.
+- [ ] **Task 4 (`Phase 2.1`):** Detached 11-class + `orientation_deg` `ProseLayoutHead` (`<0.4M` params on `p3.detach()`) GT boxes, `<1h` 4080S training, & ONNX wiring (`Recall >= 0.96`).
+- [ ] **Task 5 (`Phase 2.2–2.3`):** `ocr_regions[]` emitter + `extractCleanOcrCrop` + post-stitch `flagged_measures[]` + `splitAndStitchPacketPages` (`Packet Split F1 >= 0.98`).
+- [ ] **Task 6 (`Phase 3.1`):** `@i`-safe `<schema:full>` `bekern_canon.py` + gutter-partitioned `band_tiler.py` (`gap > 2.5 * sp_px`) + Mode-A monotonic-DP `<staff>` zipper & Mode-B `ca_xy_stats`-bounded `<sys>` stitcher (Python + JS).
+- [ ] **Task 7 (`Phase 3.2–3.3`):** `VARIANCE.md v5` camera aug (`95/3/2` JPEG `q`, `do_archival=0`), leak-free `soft_mplm_weights` (`c_idxs == []` trailer fix), Kaggle `2×T4` FP16 parallel harvests (`hw-gold` `3,776p` `--tf-refine` + `EXP-D21` `23,436p`), CPU `V5Wave-Choir-Unicode` + `EXP-D23`, and `EXP-D25..D30` manifest assembly (`audit_hw_variance.py <manifest> --strict --v5-10d` `EXIT 0`).
+- [ ] **Task 8 (`Phase 4.1`):** `UniOMR-144M` (`v3_rebalanced_140m`) Two-Gear model, `750+259=1009` vocab (`LAYER_PROMPT_ONLY=-2`, `PARTIAL_BAR_ID=749`), per-row `close_prev_state_idx[b]` masking, batched `B > 1` router parity, and `strip_aux_heads(strip_bd3=True)`.
+- [ ] **Task 9 (`Phase 4.2`):** Surgical `project_iter29_to_v3_140m.py` (`topk` channel/neuron selection + `GroupNorm(16)` + Orthogonal Procrustes cross-KV head rotation + `S[1].v_res_alpha=-20.0`, `cos_sim >= 0.81–0.99`) + Windows `--no-cudnn` `Gate 0c` SSL check.
+
+#### `DEFER-BLOCKED` (Sequenced Immediately Behind Tasks 6–9 & Jan 2027 Calendar Gate)
+- [ ] **Task 10 (`Phase 4.3`):** Mandatory 20-step RTX 4080S perf gate (`optimize-training-perf`, `<= 2.24 MP`, `VRAM <= 13.8 GB`) → `12k–18k`-step Two-Gear `144M` Pure SFT + WSD + Gear-1 `iter29_s2` BF16 KD on Local RTX 4080S (`0.00` Dec CU) → `suite31_hw` + `OMR-NorthStar v0.3` forensic loops → `<= 90 MB` WebGPU INT4 & `<= 155 MB` static NPU INT8 promotion *(blocked only on Tasks 6–9 landing)*.
+- [ ] **Jan-2027 Colab A100/H100 Burst:** `DEFER-BLOCKED` until `2027-01-01` per Customer Decision #5 preserving `301.79 CU` in Dec 2026.
+
+#### `DROP` (Explicit Evidence-Backed Rejections)
+- **`DROP`:** `bekern-v3` `1024..4095` subword BPE cold-reset (`docs/BEKERN_V3_RFC.md`) and `2026-12-07` `UniOMR-v3 DEFERRED` freeze — superseded by unified `750+259=1009` `bekern-full` non-shifting append + surgical `iter29_s2 -> 144M` warm-start (`cos_sim 0.81–0.99`).
+- **`DROP`:** Separate external `export_text_decoder_onnx.py` / `hydrateLayer3TextSpans` ONNX graph (replaced by fused `1006`/`1009` transient-KV decoder) & bundled multilingual prose OCR (deferred downstream per Customer Decision #4).
+- **`DROP`:** Bitmap/image-sliced reflow, 2D `AnyRes` grid tiling, generic natural-image ViTs, `MixStyle2d` (`ov-24`), `SoftBandCrossAttn` (`EXP-V3-04`), SVD across nonlinear `SwiGLU`/`GELU`, and post-WSD proxy RLVR (`EXP-L6c`/`EXP-L5d`).
+
+---
+
+## Historical Archive Ledger (2026-11 – 2026-12-08, Superseded — Kept for Audit Trail)
+
+> [!NOTE]
+> The sections below preserve the historical `2026-11` 2-stage `MvdNet` rules/tasks (`T0..T4`, `S1..S18`), early `UniOMR` iterations (`Iter 1..29`), and `2026-12-07` pre-handoff queues strictly for audit provenance. Do **not** execute tasks from the archive below; follow the **Active Plan of Record (`2026-12-13 PM Handoff`)** above.
+
+<details>
+<summary>Legacy 2026-11 2-Stage MvdNet Execution Rules (Retired)</summary>
 
 1. **Strict Sequential Order:** Complete one `[ ]` task at a time in exact order (`T1.6a` → `T1.6b` → `T1.6c` → `T1.6d` → `T2.0` → `T2.1` → ... → `T4.3`). Never start a later task before all earlier tasks are marked `[x]`.
 2. **Read the Linked Spec First:** Before starting any task `TX.Y`, open its specification file in [`todo/`](todo/) and read the **Files to Read First**, **Exact Changes to Make**, **Verification Command**, and **Pass Criteria** sections. Follow the spec verbatim.
@@ -23,7 +58,7 @@ Detailed task specifications are broken down by phase in the [`todo/`](todo/) fo
    - **Domain-Separated Metrics Only:** Never average `clean` and `degraded` accuracy together when evaluating checkpoints; always report `clean` and `degraded` separately.
    - **Python Interpreter:** Always use `.\.venv\Scripts\python.exe` (which has PyTorch + CUDA active). Never use system `python`.
 
----
+</details>
 
 ## Ordered Task List (`[ ]` = Pending, `[x]` = Verified & Committed)
 
@@ -462,18 +497,17 @@ High-leverage architectural & cognitive upgrades for arbitrary-size scores (1–
 - [ ] **`EXP-L8-Engraving-RLVR-100k` — Custom-Engraving Unlabeled RLVR Scale-Up:** **FORMALIZED & QUEUED (`experiments/2026-12-06T13-37-exp-l8-engraving-rlvr-100k/`, `depends_on: ["EXP-L6b"]`)** — verified `44,496` `pre_engraved` seed pool on `D:\tmp\`, scaling house-balanced to `<= 100k` (`0` eval overlap, `>= 5%` NC) with `RLVR-Next` at `5f5ba4d`.
 - [ ] **`V5Wave-Choir-Unicode-Lyrics` — Multi-Verse Commercial-Clean Choir Unicode Lyrics Wave:** **BUILDER SHIPPED + FORMALIZED (2026-12-06)** — `tmp-train/mvd/build_v5wave_choir_unicode.py` (`56/56` pytest PASS) + formal wave `experiments/2026-12-06T13-38-v5wave-choir-unicode-lyrics/` targeting `choral_melisma_multiverse: 0 -> >= 150p` & `lyr F1 >= 0.25`.
 
-### Exact Next-Session Resume Checklist (Post-`iter29_s2 4k` + Stage 3 Sweep — Ready to Run on Resume)
+### Historical 2026-12-08 Wrap-Up Checklist (Superseded by 2026-12-13 PM Handoff — Mapped to Tasks 1–3)
 - [x] **Stage-3-Sweep — 10-Hunter → 5-Adversarial-Confirmer → 4-Fixer Deep Bug Sweep (`388/388` tests PASS):** Refuted `8` false alarms and fixed & verified all `13` confirmed bugs across `mscz-rs@ac51588` (`283/283` cargo test + rebuilt `assembly-serialize.exe`: `<other-direction>` for `inst-change`, mid-bar `<transpose number>`, multi-staff `<figured-bass>`) and `sheet-music-converter` (`105/105` pytest: `<pickup>`/`<inst-change>` `DecodeGuardState` fix, `header_staff_cap_margin` Measure-1 inline-clef protection, `_round_mult16` upscale, router/dewarp/sampler/manifest hardening).
-- [ ] **Resume-1 — Fix `mscz-rs` mid-system voice-split (`*^` at `m5`) → phantom 4th `<part>` promotion:** Eliminates the `berceuse-heroique` (clean + photo) part-count mismatch (`+3.65 NS` alone → `NS ~61+`). Rebuild `assembly-serialize.exe` and `web/wasm/mscz_wasm.wasm` after `cargo test` passes.
-- [ ] **Resume-2 — Re-eval `iter29_s2 step_004000_ema.pt` & test `iter27_6k + iter29_4k` weight soup:** Now includes `f40ffea` (`allow_percussion_tab=True`) + `mscz-rs@ac51588` (`<other-direction>` `inst-change`, mid-bar `<transpose number>`, multi-staff `<figured-bass>`) + Stage 3 fixes (`<pickup>`/`<inst-change>` `DecodeGuardState`, `header_staff_cap_margin` Measure-1 inline-clef protection, `_round_mult16` upscale) + `Resume-1` voice-split fix; expected **`NS ~62–63+`** (new undisputed `#1` champ → promote to live WebUI default!) + evaluate `iter27_6k + iter29_4k` weight soup (Oracle `63.82`).
-- [ ] **Resume-3 (Optional) — `iter30_s2` with zero-init `p2_subpatch_pack=True` + `area_budget=True`:** Launch if needed after `Resume-2` forensics (`UniOMR-v3` blueprint updated & ready when `v2` flattens).
+- [~] **Resume-1 *(Rolled into Task 1 above)* — Fix `mscz-rs` mid-system voice-split (`*^` at `m5`) → phantom 4th `<part>` promotion:** Eliminates the `berceuse-heroique` (clean + photo) part-count mismatch (`+3.65 NS` alone → `NS ~61+`); now tracked in `Task 1` alongside `strict.rs`, cutaway `K_cut`, `actual_beats`, `<multirest>`, and `<partial_bar>` fixes.
+- [~] **Resume-2 *(Rolled into Task 2 above)* — Re-eval `iter29_s2 step_004000_ema.pt`:** Tracked in `Task 2` (`target NS v0.3 >= 62.5`) after `Task 1` & `Task 2` grammar/guard/rewind fixes land.
+- [~] **Resume-3 *(Superseded by Tasks 8–10 above)* — `iter30_s2`:** Superseded by the unified `UniOMR-144M` (`v3_rebalanced_140m`) Two-Gear warm-start + KD program in `Tasks 8–10`.
 - [ ] **`omr-northstar v0.4` Deferred Backlog (DO NOT touch frozen v0.3):** (1) Ignore `print-object="no"` on `<words>` & `<rest>` in `cer.py`, (2) BSVR tuplet tolerance.
 
 ---
 
-### `UniOMR-v3` From-Scratch Track — **`TODO / DEFERRED (POST-V2-GOAL)`** (User Directive 2026-12-07)
-- **Status:** **`TODO / DEFERRED (POST-V2-GOAL)`** per User Directive (`2026-12-07`): **100% of our `407.77 CU` is committed to refining `UniOMR-v2` (`pro200m`)** (`iter28_s2 → iter29+`) to hit `goal.md` (`NS >= 80`, `HW >= 0.85`), paired with `v2`-compatible **WebUI v2.5** upgrades (`Q4-sym` `~110 MB`, `schema_version: 3` bank-only FP16 KV `66.4 MiB`, OPFS caching `9a233f3`, self-hosted ORT, Verovio SVG + progressive `<sys>` + entropy highlights).
-- **Parked Blueprint & Audit Reference (resume post-`UniOMR-v2` goal):** Completed 20-agent blueprint (`uniomr_v3_web_first_blueprint.md`: `v3_web_140m` `c1=64, stage_expand=(1.0,2.0,2.0,2.0)` `72 MiB` Safari-safe Stage-1, `bekern-v3`, Split-Encoder WebNN-NPU `1792×1280`/`1280×1792`, `schema_version: 3` 4+4 YOCO FP16 KV-cache, mandatory `16k` converged gate before `64k`) + 5-agent cons audit (`V3Cons-1..5`). Zero-CU `v2`-compatible fixes already landed: `0eded2c` (`1,522`-row legacy `hw_sim` pruner), `1bf6d11` (`train_joint_sft_rlvr.py` `v12_iter28` + `web/` P0 parity), `9313f50` (Stage-1 guard + strict WebNN NPU probe), `9a233f3` (`int4_sym_b64` WebGPU + OPFS store), `a26a9e4` (visual `SysYHead` centroids).
+### Historical `2026-12-07` `UniOMR-v3` Freeze Record (**SUPERSEDED BY 2026-12-13 PM HANDOFF**)
+- **Status:** **SUPERSEDED (`2026-12-13`):** The `2026-12-07` `UniOMR-v3 DEFERRED (POST-V2-GOAL)` freeze and `bekern-v3` cold reset (`EXP-V3-09`) are **replaced** by the `2026-12-13` PM Handoff (`Tasks 8–10`: unified `UniOMR-144M` `v3_rebalanced_140m` Two-Gear architecture, `750+259=1009` `bekern-full` append, surgical `iter29_s2 -> 144M` warm-start, `0.00` Dec Colab CU rule). Historical `EXP-V3-01..10` / `EXP-D21..D23` lines below are preserved for provenance only.
 - [x] **`EXP-V3-01` (`2026-12-06T13-25-exp-v3-01-rebalanced-vision-backbone`):** **CLOSED — SLAM-DUNK `PROMOTE` (`OUTCOME.md`, 2026-12-07):** `v3_rebalanced_140m` (`144.28M`) beat `iter16_pro200m` (`198.53M`) in matched 4k from-scratch A/B on `fullpage_val` (`F1 0.4320 vs 0.4259`, `SER 0.9675 vs 0.9716`, `~10–14%` faster train) AND **EVERY SINGLE `suite31_hw` `90p` slice** (`hw_clean +12.18 pp / +14.3 pp DecOK / +58.4% speed`, `hw11_valid_clean +8.12 pp`, `printed_photo +7.45 pp / +19.4 pp DecOK`, `hw_photo +4.19 pp / +14.3 pp DecOK`, `printed_clean +1.62 pp`) while **`27.3%` smaller** and **`+50–61%` faster at inference** -> locked as `UniOMRv3` base backbone.
 - [ ] **`EXP-V3-02` (`2026-12-06T13-26-exp-v3-02-staff-space-norm-band-tiling`):** Staff-space norm (`14–16 px/sp`) + global thumbnail & overlapping 4–6-staff native-DPI band tiling (Phase A 0-CU + 4k A100 proxy, `depends_on: []`).
 - [ ] **`EXP-V3-03` (`2026-12-06T13-27-exp-v3-03-staff-relative-geometry-rope`):** Inference-active `0.5M` Staff Geometry Field (`StaffRelativeRoPE`) + `coord_scale_y=256` + `V-bekern` visual-gauge aux (4k from-scratch A100 proxy, `depends_on: []`).

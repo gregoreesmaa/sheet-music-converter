@@ -1,3 +1,6 @@
+> [!IMPORTANT]
+> **[STATUS: SUPERSEDED BY 2026-12-13 PM HANDOFF]** — Retained solely as an immutable historical record. Do **not** execute tasks or use thresholds from this file. For the active project charter, architecture specification, and task-by-task plan, start from [`../../../goal.md`](../../../goal.md), [`2026-12-13-practical-edge-omr-library-design.md`](2026-12-13-practical-edge-omr-library-design.md), and [`../plans/2026-12-13-practical-edge-omr-library-plan.md`](../plans/2026-12-13-practical-edge-omr-library-plan.md).
+
 # Corpus 10x Design — breadth over depth, flat training budget
 
 Date: 2026-11-18. Status: DRAFT, awaiting user approval (hard gate — no

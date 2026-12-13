@@ -1,3 +1,6 @@
+> [!IMPORTANT]
+> **[STATUS: SUPERSEDED BY 2026-12-13 PM HANDOFF]** — Retained solely as an immutable historical record. Do **not** execute tasks or use thresholds from this file. For the active project charter, architecture specification, and task-by-task plan, start from [`../goal.md`](../goal.md), [`../docs/superpowers/specs/2026-12-13-practical-edge-omr-library-design.md`](../docs/superpowers/specs/2026-12-13-practical-edge-omr-library-design.md), and [`../docs/superpowers/plans/2026-12-13-practical-edge-omr-library-plan.md`](../docs/superpowers/plans/2026-12-13-practical-edge-omr-library-plan.md).
+
 # Unlabeled & Handwritten Corpora — Master Usage Guide (`data-gen/UNLABELED_AND_HW_USAGE.md`)
 
 This guide documents every real handwritten and unlabeled sheet-music corpus staged on disk, its verified license, and **how to use each one cleanly without corrupting our `>= 0.9973` accuracy ceiling**.

@@ -1,10 +1,10 @@
 # photo-degrade
 
-> **Upstream engine repo:** Core phone-photo degradation engine code has been
-> extracted into the standalone companion repository **`doc-photo-degrade`**
-> (`C:\Users\grego\projects\doc-photo-degrade`). Engine fixes, new degradation
-> stages, and optimizations belong upstream there rather than being duplicated
-> here.
+> **Upstream engine repo:** Core phone-photo degradation engine code lives in
+> the standalone companion repository **`doc-photo-degrade`**
+> (`C:\Users\grego\projects\doc-photo-degrade`, currently **`doc-photo-degrade@d49019e`**).
+> Engine fixes, new degradation stages, and optimizations belong upstream there
+> rather than being duplicated here.
 
 Rust CLI that turns a **clean PNG** (e.g. rendered sheet music) into a
 realistic degraded **"phone photo" PNG**, for training data generation.
@@ -58,6 +58,10 @@ Options:
 | `--strength` | `0.5` | Global effect strength, clamped to [0, 1] |
 | `--jpeg-quality` | sampled 30–95 | JPEG quality override, 1–100 |
 | `--suffix` | `_degraded` | Degraded-image filename suffix |
+| `--gpu` | off | Enable WGPU dense-stage backend (`degrade-gpu`) |
+| `--format` | `png` | Output image format (`png` or `jpeg`) |
+| `--max-width` | `2480` | Maximum output width in pixels |
+| `--profile-mix` | engine default | Degradation profile preset mix (e.g. `variance_v4`) |
 
 ## Output (paired)
 

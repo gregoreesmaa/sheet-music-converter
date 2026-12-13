@@ -1,5 +1,8 @@
 # layout-staff
 
+> [!NOTE]
+> **Standalone Rust Crate Status:** Maintained as a standalone classical staff-line projection CLI (`cargo test` supported); **superseded on the flagship neural OMR path** by end-to-end [`UniOMR`](../../docs/UNIOMR.md) + `mscz-rs` (see [`goal.md`](../../goal.md)).
+
 Rust CLI that maps staff layout in a **cleaned sheet-music image**
 (dark ink on light paper, e.g. deskewed/denoised output): it detects
 staff-line rows, groups them into 5-line staves, groups nearby staves into
@@ -48,7 +51,7 @@ Options:
 | `--input` | (required) | Cleaned image file or directory of images |
 | `--out-dir` | `out` | Output directory (created if missing) |
 | `--threshold` | `140` | Binarization threshold; pixels darker than this count as ink (no effect on two-valued ingest-binarized input) |
-| `--min-fill` | `0.10` | Minimum row ink-fill fraction for a line candidate, in (0, 1] (big500-calibrated; see `../TRAINING_BIG500.md`) |
+| `--min-fill` | `0.10` | Minimum row ink-fill fraction for a line candidate, in (0, 1] (legacy `big500`-calibrated; see [`goal.md`](../../goal.md) / [`docs/UNIOMR.md`](../../docs/UNIOMR.md)) |
 | `--merge-px` | `3` | Merge peak rows at most this far apart into one staff line |
 | `--system-gap-spaces` | `4.0` | Max inter-staff gap, in staff spaces, before a new system starts |
 | `--model` | `classical` | Detector backend (only `classical` is compiled in) |

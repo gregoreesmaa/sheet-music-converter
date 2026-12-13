@@ -1,10 +1,35 @@
-# Progress — UniOMR Climb to HW `>= 0.85` & NorthStar `>= 80` (updated 2026-12-06)
+# Progress — UniOMR Climb to HW `>= 0.85` & NorthStar `>= 80` (updated 2026-12-13)
 
-Target: [goal.md](goal.md) | Plan: [todo.md](todo.md).
+Target: [goal.md](goal.md) | Plan: [todo.md](todo.md) | Design Spec: [2026-12-13-practical-edge-omr-library-design.md](docs/superpowers/specs/2026-12-13-practical-edge-omr-library-design.md) | Execution Plan: [2026-12-13-practical-edge-omr-library-plan.md](docs/superpowers/plans/2026-12-13-practical-edge-omr-library-plan.md).
 All numbers below are measured on disk, never projected.
 
 > [!NOTE]
-> **Current Active Status (2026-12-08 — Session Wrap-Up after `iter29_s2 4k` Forensics & P0 Grammar Fix):**
+> **Active Baseline & Handoff Status (2026-12-13 PM Takeover):**
+> - **Active Architecture & Plan (`Tasks 1–10`):** Converged in [`docs/superpowers/specs/2026-12-13-practical-edge-omr-library-design.md`](docs/superpowers/specs/2026-12-13-practical-edge-omr-library-design.md) (Final v14) and [`docs/superpowers/plans/2026-12-13-practical-edge-omr-library-plan.md`](docs/superpowers/plans/2026-12-13-practical-edge-omr-library-plan.md) — unifying browser/app inference around **Two-Gear `UniOMR-144M` (`v3_rebalanced_140m`, `~141M` deployed)**, `750+259=1009` fused `bekern-full`, detached 11-class + `orientation_deg` `ProseLayoutHead`, OCR-free `splitAndStitchPacketPages`, gutter-partitioned Mode-A/Mode-B stitching, and surgical `iter29_s2 -> 144M` warm-start + KD.
+> - **Immediate Phase-1 Bridge Checkpoint:** `D:\tmp\iter29-milestones\step_004000_ema.pt` (`pro200m` `198.8M`, ATH `suite31_hw HW11v = 0.6425 / 0.5780`, `HWM Q = 48.72`; re-eval queued in `Task 2` post-`Task 1` `mscz-rs` fixes → target `NS v0.3 >= 62.5`).
+> - **December 2026 Compute Rule:** **`0.00` Colab CU burn in Dec 2026** (preserve `301.79 CU` until Jan 2027); execute December GPU/CPU work on **Local RTX 4080 SUPER** (`--no-cudnn`, `7.36–8.65 GiB <= 13.5 GiB` WDDM) and **Kaggle `2×T4`/CPU**.
+
+## 2026-12-13 — PM Takeover, 11-Round Blind Adversarial Architecture Convergence & Handoff
+
+- **Verified Repo & Companion SHAs at Handoff:**
+  - `sheet-music-converter`: `master @ 134ab04` (+ 2026-12-13 handoff doc synchronization commits; `134ab04` unblocked `--tf-refine` `coord_feat` for `hw-gold` `3,776p`)
+  - Companion engines: `mscz-rs@ac51588`, `hw-score-sim@a66d471`, `doc-photo-degrade@d49019e`, `omr-northstar@02a944c`
+- **Research & Convergence Provenance:**
+  - Synthesized from **13** deep-recon / competitor / academic / `experiments/` subagent audits plus **11 rounds** of 3-agent cold-eyes blind adversarial verification (`44+` subagents) converging [`2026-12-13-practical-edge-omr-library-design.md`](docs/superpowers/specs/2026-12-13-practical-edge-omr-library-design.md) (Final v14) and [`2026-12-13-practical-edge-omr-library-plan.md`](docs/superpowers/plans/2026-12-13-practical-edge-omr-library-plan.md) (`Tasks 1–10`).
+- **Measured Architecture, Warm-Start & Memory Verification Probes:**
+  - **`v3_rebalanced_140m` Parameter Audit:** `144.43M` total → **`140.77M` (`~141M`) deployed** after `stage_expand = (1.0, 1.25, 2.0, 2.0)` and `strip_aux_heads(strip_bd3=True)` (moving `2.43M` `bd3_repair_head` to train-only).
+  - **Real-Weight `iter29_s2 -> 144M` Step-0 Projector Probes:** Structured `topk` channel/neuron selection (`cos_sim = 0.81–0.99` vs `0.21–0.36` dense SVD across nonlinear `SwiGLU`/`GELU`) + per-pair **Orthogonal Procrustes** cross-KV head rotation (`ca_out cos_sim = 0.85+` vs `0.41` naive pair-averaging, measured because `iter29_s2` MHA head pairs have `K_cos ≈ 0.002`, `V_cos ≈ -0.001`).
+  - **iOS Safari `<= 72.0 MiB` Single-Buffer & RTX 4080S WDDM VRAM Verification:**
+    - WebGPU peak conv/norm/SDPA single-buffer measurements across all buckets: `B1 (1408×1024): 44.00 MiB`, `B2/B3 (1664×1152 / 1152×1664): 58.50 MiB`, `B4p (896×2496): 68.25 MiB`, `B4l (704×3072): 66.00 MiB`; split even/odd `_patch_merger_4d_onnx` RMSNorm halves FP32 `Pow`/`ReduceMean` from `102.38 MiB` to `51.19 MiB` (`B4p`), `49.50 MiB` (`B4l`), `43.88 MiB` (`B2/B3`); 4D `p2_subpatch_pack` `12.80 MiB`; `Q_pad = 4352` `chunk_q = 256` SDPA `48.10 MiB` peak Softmax.
+    - Local RTX 4080 SUPER Two-Gear SFT + online `iter29_s2` BF16 KD VRAM probe (`--no-cudnn` + CUTLASS SDPA + `--grad-checkpoint`): **`7.36–8.65 GiB <= 13.5 GiB`** WDDM safe cap.
+  - **Live WebUI vs. On-Disk Checkpoint Audit:**
+    - `web/app.js:72` currently defaults to `iter27_s2_6k` (`NS v0.3 = 59.88`, `web/models/iter27_s2_6k/` present on disk, while root `web/models/manifest.json` still held an older `schema_version: 2`, `vocab_size: 237` manifest — unified promotion to `schema_version: 3` queued in `Task 3`).
+    - `D:\tmp\iter29-milestones\step_004000_ema.pt` holds ATH `suite31_hw HW11v = 0.6425 / 0.5780` (`HWM Q = 48.72`) and serves as the Phase 1–2 bridge and Phase 4 teacher/warm-start source.
+
+---
+
+> [!NOTE]
+> **Historical Status Archive (`2026-12-08` Session Wrap-Up — Superseded by `2026-12-13` PM Handoff above; Measured Numbers Preserved):**
 > - **`iter29_s2 step_004000_ema.pt` COMPLETE (`experiments/2026-12-08T09-25-iter29-s2-uniomr2-v13-pure-sft-wsd/OUTCOME.md`, `ITERATE / RE-EVAL PENDING`):**
 >   - **`suite31_hw` (`90p`, `100%` DecOK):** **`HW11v_clean = 0.6425` (`+6.33 pp` NEW ATH!)**, **`HW11v_photo = 0.5780` (`+8.43 pp` NEW ATH, `10W/1T/0L` ZERO LOSSES!)**, **`HW14 = 0.5238 / 0.4726`**, `PR = 0.9413 / 0.9398`, MTP **`99.3%` PR (`89 tok/s`) / `91–93%` HW (`125 tok/s`)**.
 >   - **`NorthStar v0.3` (`261p`, `24/24` NC PASS, `0` py-fallback — evaluated BEFORE P0 `allow_percussion_tab=True` fix):** `NS = 57.32` (`88W/84T/65L` vs `iter27_6k`), `M_geom = 71.10`, **`HWM Q = 48.72` (RECORD)** / `25% CFR`, `ALS = 88.74 / 0.00% CFR`, `RWP = 77.33 / 10.13% CFR` (LOW), **`delta_engraver = +27.02` (BEST EVER)**, **`delta_photo = +0.91` (RECORD)**, **`S_play = 0.7474` (RECORD)**, **`P90 wFPP = 496.7` (FIRST `< 500`!)**.
@@ -12,7 +37,7 @@ All numbers below are measured on disk, never projected.
 >   - **P0 Inference Grammar Fix Shipped (`f40ffea`):** Passed `allow_percussion_tab=True` in `eval_uni_suite31.py:_make_grammar_state()` and `bar_kv_rewind.py:149` (fixing the `6e1895d` regression that masked `unpitched`, `nh-x`, `nh-slash`, `TAB_STRINGS`, `TAB_FRETS` to `-inf` and explained `>100%` of the `20c_21c` drop on `iter28`/`iter29`: `percussion-02 -62.6×2`, `percussion-03 -62.1×2`, `jazz-slash-02 -40.7/-36.5`; `27 passed, 1 skipped`).
 >   - **10-Hunter → 5-Adversarial-Confirmer → 4-Fixer Deep Bug Sweep COMPLETE (`388/388` tests PASS):** Refuted `8` false alarms and fixed & unit-tested all `13` confirmed bugs across **`mscz-rs@ac51588`** (`283/283` cargo test PASS + fresh `assembly-serialize.exe`: `<other-direction>` for `inst-change`, mid-bar `<transpose number>`, multi-staff `<figured-bass>`) and **`sheet-music-converter`** (`105/105` pytest PASS across `Stage3-Fix-1..3`: `<pickup>`/`<inst-change>` `DecodeGuardState` fix, `header_staff_cap_margin` Measure-1 inline-clef protection, `_round_mult16` upscale, router/dewarp/sampler/manifest hardening).
 >   - **Next-Session Resume Checklist (logged in `todo.md`):** (1) Fix `mscz-rs` mid-system voice-split (`*^` at `m5`) → phantom 4th `<part>` promotion (`berceuse-heroique` clean+photo: `+3.65 NS` alone → `NS ~61+`), (2) Re-eval `iter29_s2 4k` — now armed with `f40ffea` (`allow_percussion_tab=True`) + `mscz-rs@ac51588` + Stage 3 decode/preprocess fixes + `mscz-rs` voice-split fix (expected **`NS ~62–63+`**, new undisputed `#1` champ & WebUI promotion!) + test `iter27_6k + iter29_4k` weight soup (Oracle `63.82`), (3) Optional `iter30_s2` with zero-init `p2_subpatch_pack=True` + `area_budget=True` (and `UniOMR-v3` blueprint ready when v2 flattens).
-> - **USER DIRECTIVE (2026-12-07) — `UniOMR-v3` Marked `TODO / DEFERRED (POST-V2-GOAL)`; 100% Focus on Refining `UniOMR-v2` (`pro200m`):**
+> - **Historical 2026-12-07 Directive *(SUPERSEDED 2026-12-13 by Unified `UniOMR-144M` Two-Gear Handoff above)* — `UniOMR-v3` Marked `TODO / DEFERRED (POST-V2-GOAL)`:**
 >   - **Active Track (`407.77 CU` committed 100% to `UniOMR-v2`):** Refine **`UniOMR-v2` (`pro200m`)** (`iter28_s2 → iter29+`) to hit `goal.md` (`NS >= 80`, `HW >= 0.85`), paired with `v2`-compatible **WebUI v2.5** upgrades (`Q4-sym` `~110 MB`, `schema_version: 3` bank-only FP16 KV `66.4 MiB`, OPFS caching `9a233f3`, self-hosted ORT, Verovio SVG + progressive `<sys>` + entropy highlights).
 >   - **`UniOMR-v3` (`TODO / DEFERRED — POST-V2-GOAL`):** Completed 20-agent blueprint (`uniomr_v3_web_first_blueprint.md`: `v3_web_140m` `c1=64, stage_expand=(1.0,2.0,2.0,2.0)` `72 MiB` Safari-safe, `bekern-v3`, Split-Encoder WebNN-NPU `1792×1280`/`1280×1792`, `schema_version: 3` 4+4 YOCO FP16 KV, `16k` converged gate before `64k`) + 5-agent cons audit (`V3Cons-1..5`) parked cleanly as `TODO` until after `UniOMR-v2` reaches `goal.md`.
 >   - **`EXP-V3-05` REVOKED (`PROMOTE` → `DISCARD`, `experiments/2026-12-06T13-29-exp-v3-05-visual-gated-xattn-counterfactual/OUTCOME.md`):** Forensic audit proved the `+2.07 NS` headline was a 1-page HWM CFR step-function artifact masking broad regressions (`M_geom 70.58 -> 69.23 [-1.35]`, `CDR -1.51`, `RWP -2.75`, `HWM Q -0.91`, `HW11v_clean 0.5504 -> 0.5045 [-4.59 pp]`, `HW11v_photo -2.06 pp`, norm-crest hack without matched 3k control or counterfactual data).

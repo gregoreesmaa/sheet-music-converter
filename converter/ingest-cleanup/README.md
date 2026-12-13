@@ -1,5 +1,8 @@
 # ingest-cleanup
 
+> [!NOTE]
+> **Standalone Rust Crate Status:** Maintained as a standalone classical photo deskew/binarization CLI (`cargo test` supported); **superseded on the flagship neural OMR path** by end-to-end [`UniOMR`](../../docs/UNIOMR.md) + `mscz-rs` (see [`goal.md`](../../goal.md)).
+
 First `converter/` stage for sheet-music photos: turns one photographed (or
 scanned) page into a **deskewed binary (black-on-white) image** ready for
 staff detection, with **quality gates** that reject unusable shots.
@@ -77,8 +80,9 @@ when rotated, same as any deskew).
 ## Notes
 
 - Thresholds depend on camera and lighting: calibrate `--blur-threshold`
-  on a few known-good/known-bad shots before batch use (defaults are
-  calibrated on 398 fresh big500 phone photos — see `../TRAINING_BIG500.md`).
+  on a few known-good/known-bad shots before batch use (calibrated on
+  legacy `big500` phone-photo thresholds; see [`goal.md`](../../goal.md) and
+  [`docs/UNIOMR.md`](../../docs/UNIOMR.md) for the active neural pipeline).
 - Skew estimation assumes the page carries roughly horizontal structure
   (staff lines, text); on a blank page the angle is meaningless and snaps
   to `0`.

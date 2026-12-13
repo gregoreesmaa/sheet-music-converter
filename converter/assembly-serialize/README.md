@@ -1,15 +1,17 @@
 # assembly-serialize
 
 > **Upstream engine repo:** Core MusicXML/MSCX/MSCZ serialization and `bekern`
-> engine code has been extracted into the standalone companion repository
-> **`mscz-rs`** (`C:\Users\grego\projects\mscz-rs`). Engine fixes, new notation
-> features, and optimizations belong upstream there rather than being
-> duplicated here.
+> engine code lives in the standalone companion repository **`mscz-rs`**
+> (`C:\Users\grego\projects\mscz-rs`, currently **`mscz-rs@ac51588`** — MuseScore 4
+> `.mscz`/`.mscx` + `<schema:full>` ties, Unicode lyrics, tuplets, multi-staff
+> `<figured-bass>`, mid-bar `<transpose>`, and `<other-direction>` support).
+> Engine fixes, new notation features, and optimizations belong upstream there
+> rather than being duplicated here.
 >
 > **Release binary freshness:** Whenever `mscz-rs` `HEAD` advances, rebuild
-> `target/release/assembly-serialize.exe` (`cargo build --release`) before
-> running `eval_northstar_runner.py` or `eval_uni_suite31.py` so evals never
-> silently execute against a stale binary.
+> `converter/assembly-serialize/target/release/assembly-serialize.exe` (`cargo build --release`) and
+> `web/wasm/mscz_wasm.wasm` before running `eval_northstar_runner.py` or
+> `eval_uni_suite31.py` so evals never silently execute against a stale binary.
 
 Rust lib + CLI that turns a flat note list into **MusicXML 3.1-first**
 notation plus a **loss table**, stage **validators**, and a **`.mscz`**

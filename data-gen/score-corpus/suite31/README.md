@@ -3,7 +3,7 @@
 This directory holds the **frozen 31-piece head-to-head printed OMR benchmark** (`suite31_manifest.json`) and its **modified 45-piece handwritten-expanded benchmark** (`suite31_hw_manifest.json`, adding 14 real historical handwritten manuscripts; `suite31_hw_only_manifest.json` for the 14 HW pieces alone).
 
 > [!IMPORTANT]
-> **Active `UniOMR` Goal:** Reach **`Strict Note F1 >= 0.90` across ALL 45 pieces in `suite31_hw`** (`printed_clean`, `printed_photo`, `hw_clean`, and `hw_photo` via `suite31_hw_manifest.json`).
+> **Active `UniOMR` Goal ([`goal.md`](../../../goal.md)):** Reach **`HW11v` Handwritten Strict Note F1 `>= 0.85`** (clean & photo), **Printed `>= 0.96`**, and **`OMR-NorthStar v0.3 NS >= 80`** (`24/24` Negative Controls `0.0% NMHR`, `Prose/OCR Recall >= 0.96`) via [`eval_uni_suite31.py`](../../../tmp-train/mvd/eval_uni_suite31.py) on `suite31_hw_manifest.json` (`90` pages).
 
 ---
 
@@ -17,13 +17,13 @@ This directory holds the **frozen 31-piece head-to-head printed OMR benchmark** 
 
 - **Pinned Frozen SHA-256 (`suite31_manifest.json`):**
   `b58b4a36b70ddf553cc2bbb63396868971a6284a21d5813d6b11891fc8a7b3ac`
-- Every evaluation report written by `tmp-train/mvd/eval_sys_gate.py` records `suite31_manifest_sha256` (top-level and in `summary`) and `test_pages_touched: 0` (confirming sealed `gate20/test-8` was untouched).
+- Every evaluation report written by `tmp-train/mvd/eval_uni_suite31.py` (or legacy `eval_sys_gate.py`) records `suite31_manifest_sha256` and `test_pages_touched: 0` (confirming sealed `gate20/test-8` was untouched).
 
 ---
 
 ## 2. Exact Stratum Breakdown (45 Pieces)
 
-Never pool `clean + photo` or `typeset + hw` into a single headline metric. `eval_sys_gate.py` tags every piece with `stratum` and emits `summary.suite31_strata` with clean and photo metrics strictly separated:
+Never pool `clean + photo` or `typeset + hw` into a single headline metric. `eval_uni_suite31.py` tags every piece with `stratum` and emits clean and photo metrics strictly separated:
 
 | Stratum Key | Count | Source & License | Notes |
 | :--- | :---: | :--- | :--- |
@@ -40,7 +40,7 @@ All 14 handwritten pieces have non-NC annotations (`Public Domain` / `PDM 1.0` /
 ## 3. Scoring Contract & Comparability Rules
 
 1. **Strict-F1 (`eval-harness strict-f1` vs. `strict-xml`):**
-   - `eval_sys_gate.py` scores full-page Strict-F1 via `eval-harness strict-f1` on note-list JSON (`assembly-serialize import` for GT vs. `assembly-serialize bekern-decode` for hypothesis): a note matches iff MIDI pitch is exact, onset-in-bar matches within ±1/16 beat, and duration matches within ±1/16 beat (LCS alignment, rests unscored).
+   - `eval_uni_suite31.py` scores full-page Strict-F1 via `eval-harness strict-f1` on note-list JSON (`assembly-serialize import` for GT vs. `assembly-serialize bekern-decode` for hypothesis): a note matches iff MIDI pitch is exact, onset-in-bar matches within ±1/16 beat, and duration matches within ±1/16 beat (LCS alignment, rests unscored).
    - **Comparability caveat (documented honestly):** `eval-harness strict-xml` is the exact MusicXML-vs-MusicXML port of the Sheetly reference scorer (including measure-local onset handling for pickup/anacrusis bars), whereas `strict-f1` computes onset-in-bar modulo a uniform bar grid. On pickup pieces (`fiddle-strathspey`, `oneills-tune`, `mozart-k458-1`, `schumann-dichterliebe-2`, `aloha-oe`), `strict-f1` can be slightly harsher than `strict-xml` if an anacrusis shifts bar phase; for final head-to-head publication tables vs. Sheetly/Audiveris, confirm MusicXML pairs with `eval-harness strict-xml` and `eval-harness suite-summary`.
 2. **Notation-F1 (`eval-harness notation-f1` — Replacement Ruler):**
    - Spelling-exact (`B# != C`), pricing staff, voice, rests, tuplets, grace notes, dynamics/hairpins, and mid-stream clef/key/time changes.
@@ -59,7 +59,7 @@ All 14 handwritten pieces have non-NC annotations (`Public Domain` / `PDM 1.0` /
 
 ## 4. Anti-Overfitting & Eval Hygiene Discipline
 
-- **Strict Blind-Photo Mode:** Always evaluate with `--blind-photo --staff-unet-ckpt <stage1_ckpt>`. Never use GT `s_ref`, scaled-clean box fallbacks, or `--use-manifest-boxes` for headline scores.
+- **Full-Page End-to-End Inference:** Always evaluate end-to-end `UniOMR` (`eval_uni_suite31.py`) without GT `s_ref`, scaled-clean box fallbacks, or `--use-manifest-boxes`. (Legacy 2-stage `eval_sys_gate.py --staff-unet-ckpt` is retired.)
 - **Zero Piece-Specific Heuristics:** Never add printed-score image heuristics (e.g., left-barline rules, comb-snaps tuned on Suite31) or post-decode grammar patches.
 - **Uncapped Decode Length:** Pass `--max-len 768` for 768-token checkpoints (e.g., `exp2B` and later). Both `measure_decode` (`beam_search`) and `trim_max_len_repeat_loop` honor `--max-len` without silently clamping at 564.
 - **Cross-Check `gate20/sys-dev`:** For milestone evaluations, run without `--suite31-only` so `gate20/sys-dev` (clean + degraded) is scored alongside `suite31`, while keeping `gate20/test-8` strictly sealed (`test_pages_touched == 0`).
@@ -69,33 +69,31 @@ All 14 handwritten pieces have non-NC annotations (`Public Domain` / `PDM 1.0` /
 
 ## 5. Exact Evaluation Commands (PowerShell, Repo Root)
 
-### Full 45-Piece `suite31+hw` + `gate20/sys-dev` (Blind, Heuristic-Free)
+### Full 45-Piece `suite31_hw` (`90` Pages, Active `UniOMR` Evaluator)
 ```powershell
-.\.venv\Scripts\python.exe tmp-train/mvd/eval_sys_gate.py `
-    --ckpt <STAGE2_CKPT.pt> `
-    --staff-unet-ckpt <STAGE1_STAFF_UNET2D.pt> `
-    --suite31 --suite31-manifest data-gen/score-corpus/suite31/suite31_hw_manifest.json `
-    --blind-photo --stride 4x8 --max-len 768 --beam 3 `
-    --out data-gen/score-corpus/gate20/probe_report_<RUN_NAME>.json
+.\.venv\Scripts\python.exe -u tmp-train/mvd/eval_uni_suite31.py `
+    --ckpt <UNIOMR_CKPT.pt> `
+    --manifest data-gen/score-corpus/suite31/suite31_hw_manifest.json `
+    --use-grammar --use-mtp-spec --suppress-early-eos --no-cudnn --bf16 `
+    --out D:\tmp\uni-omr-suite31-ood\<RUN_NAME>\report.json
 ```
 
 ### Frozen 31-Piece Printed `suite31` Only (Fast Check)
 ```powershell
-.\.venv\Scripts\python.exe tmp-train/mvd/eval_sys_gate.py `
-    --ckpt <STAGE2_CKPT.pt> `
-    --staff-unet-ckpt <STAGE1_STAFF_UNET2D.pt> `
-    --suite31-only --blind-photo --stride 4x8 --max-len 768 --beam 3 `
-    --out data-gen/score-corpus/gate20/probe_report_<RUN_NAME>_s31.json
+.\.venv\Scripts\python.exe -u tmp-train/mvd/eval_uni_suite31.py `
+    --ckpt <UNIOMR_CKPT.pt> `
+    --manifest data-gen/score-corpus/suite31/suite31_manifest.json `
+    --use-grammar --use-mtp-spec --suppress-early-eos --no-cudnn --bf16 `
+    --out D:\tmp\uni-omr-suite31-ood\<RUN_NAME>_s31\report.json
 ```
 
 ### 14-Piece Real Handwritten Slice Only (`suite31_hw_only_manifest.json`)
 ```powershell
-.\.venv\Scripts\python.exe tmp-train/mvd/eval_sys_gate.py `
-    --ckpt <STAGE2_CKPT.pt> `
-    --staff-unet-ckpt <STAGE1_STAFF_UNET2D.pt> `
-    --suite31-only --suite31-manifest data-gen/score-corpus/suite31/suite31_hw_only_manifest.json `
-    --blind-photo --stride 4x8 --max-len 768 --beam 3 `
-    --out data-gen/score-corpus/gate20/probe_report_<RUN_NAME>_hw14.json
+.\.venv\Scripts\python.exe -u tmp-train/mvd/eval_uni_suite31.py `
+    --ckpt <UNIOMR_CKPT.pt> `
+    --manifest data-gen/score-corpus/suite31/suite31_hw_only_manifest.json `
+    --use-grammar --use-mtp-spec --suppress-early-eos --no-cudnn --bf16 `
+    --out D:\tmp\uni-omr-suite31-ood\<RUN_NAME>_hw14\report.json
 ```
 
 ### Protocol Hygiene Verification (CPU-Only)

@@ -1,7 +1,7 @@
 # Co-Evolutionary Simulator ↔ Classifier Realism Strategy
 
-**Status:** Active Grand Strategy (Iter 16+; `VARIANCE.md v4` impl synced 2026-12-05)  
-**Simulator:** `hw-score-sim@461f8b5` + `photo-degrade` (`doc-photo-degrade@435b102`)  
+**Status:** Active Grand Strategy (Iter 16+; `VARIANCE.md v5` / `hw-score-sim v0.10.19+` `EXP-D25..D30` active 2026-12-13)  
+**Simulator:** `hw-score-sim@a66d471` + `photo-degrade` (`doc-photo-degrade@d49019e`)  
 **Benchmark Harness:** `hw_score_sim.realism_bench` (`python -m hw_score_sim.realism_bench`)  
 **Reference Real Corpus:** `D:\tmp\unlabeled-10k-real\rism_hw` (5,707 historical manuscripts) + internal eval-only archival Debussy/NIFC/PDM pages
 
@@ -83,4 +83,4 @@ Every classifier tier MUST pass the **5-repeat Real-vs-Real Null Control** (`|me
 
 Next priorities (v0.10+): flatbed/archival-scan degradation preset (matching `rism_hw` scanner MTF instead of phone-photo tilt-blur/desk-pad), full-page framing/margin diversity (`fullpage=0.999`), and running full 200-page Tier-2 (`dinov2`) + Tier-3 (`512×128` strip) baseline once GPU training lock clears.
 
-> **2026-12-05 Implementation Update:** `hw-score-sim@461f8b5` landed strict [`VARIANCE.md`](../VARIANCE.md) v4 compliance (`non_periodic_tile=True` default eliminating 256 px periodic tiling, `scratch_out_prob <= 0.06`, `max_parts=24`, 6-line TAB & positive `<frame>` chord-box diagrams, true `clef-p-2`/1–4-line percussion, 12-key `hw_meta`, and bundled zero-tofu SIL-OFL-1.1 multilingual fonts), and `doc-photo-degrade@435b102` landed `--profile-mix variance_v4` (`65% SheetMusic` / `15% PhonePhoto` / `10%` flat-geometry `PhotocopyXerox` / `10%` edge-gutter `BookGutterBend`).
+> **2026-12-13 Sync Note:** Updated to `hw-score-sim@a66d471` (`v0.10.19+`, driving certified `EXP-D25..D30` waves) and `doc-photo-degrade@d49019e` (`--profile-mix variance_v4`, `65% SheetMusic` / `15% PhonePhoto` / `10%` flat-geometry `PhotocopyXerox` / `10%` edge-gutter `BookGutterBend`). Historical `2026-12-05` milestone (`461f8b5` / `435b102`) landed `VARIANCE.md v4` compliance (`non_periodic_tile=True`, `scratch_out_prob <= 0.06`, `max_parts=24`, 6-line TAB, chord-box `<frame>`, `clef-p-2`, 12-key `hw_meta`, SIL-OFL-1.1 multilingual fonts).

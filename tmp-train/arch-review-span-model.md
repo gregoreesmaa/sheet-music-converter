@@ -1,3 +1,6 @@
+> [!IMPORTANT]
+> **[STATUS: SUPERSEDED BY 2026-12-13 PM HANDOFF]** — Retained solely as an immutable historical record. Do **not** execute tasks or use thresholds from this file. For the active project charter, architecture specification, and task-by-task plan, start from [`../goal.md`](../goal.md), [`../docs/superpowers/specs/2026-12-13-practical-edge-omr-library-design.md`](../docs/superpowers/specs/2026-12-13-practical-edge-omr-library-design.md), and [`../docs/superpowers/plans/2026-12-13-practical-edge-omr-library-plan.md`](../docs/superpowers/plans/2026-12-13-practical-edge-omr-library-plan.md).
+
 # Arch review: bekern tuplet-span model vs per-note time-modification
 
 Read-only review of `converter/assembly-serialize` (`src/bekern.rs`,

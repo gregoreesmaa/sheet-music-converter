@@ -1,3 +1,6 @@
+> [!IMPORTANT]
+> **[STATUS: SUPERSEDED BY 2026-12-13 PM HANDOFF]** — Retained solely as an immutable historical record. Do **not** execute tasks or use thresholds from this file. For the active project charter, architecture specification, and task-by-task plan, start from [`../../../goal.md`](../../../goal.md), [`../specs/2026-12-13-practical-edge-omr-library-design.md`](../specs/2026-12-13-practical-edge-omr-library-design.md), and [`2026-12-13-practical-edge-omr-library-plan.md`](2026-12-13-practical-edge-omr-library-plan.md).
+
 # System-level learned decoder Implementation Plan
 
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.

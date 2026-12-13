@@ -1,8 +1,11 @@
 # symbox-extract
 
+> [!NOTE]
+> **Standalone Rust Crate Status:** Maintained as a standalone MuseScore SVG glyph/staff box extractor (`cargo test` supported); active end-to-end neural OMR training and targets are documented in [`goal.md`](../../goal.md) and [`docs/UNIOMR.md`](../../docs/UNIOMR.md).
+
 Rust lib + CLI that turns a MuseScore SVG page into glyph/staff boxes
-JSON aligned to the sister PNG (the pilot label source for
-`DETECTOR_DESIGN.md` §5).
+JSON aligned to the sister PNG (originally built for classical/2-stage
+box alignment; see [`docs/UNIOMR.md`](../../docs/UNIOMR.md) for the active end-to-end neural pipeline).
 
 MuseScore SVG exports carry semantic classes (`Note`, `Stem`, `Clef`,
 `Rest`, `StaffLines`, ...) plus per-glyph `transform` matrices, but no
