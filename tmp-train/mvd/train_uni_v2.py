@@ -6207,10 +6207,12 @@ def load_fullpage_manifest_rows(
                     continue
             row_lm = int(rec["layer_mask"]) if rec.get("layer_mask") is not None else None
             row_mask_expr = bool(rec.get("mask_expressive_ce", False))
+            row_prose_boxes = rec.get("prose_gt_boxes")
             has_extra_meta = (
                 (rec.get("trust_mask") is not None)
                 or (rec.get("trusted_measures") is not None)
                 or row_mask_expr
+                or (row_prose_boxes is not None)
             )
             if has_extra_meta:
                 row_meta: Dict[str, Any] = {}
@@ -6220,6 +6222,8 @@ def load_fullpage_manifest_rows(
                     row_meta["trusted_measures"] = rec["trusted_measures"]
                 if row_mask_expr:
                     row_meta["mask_expressive_ce"] = True
+                if row_prose_boxes is not None:
+                    row_meta["prose_gt_boxes"] = row_prose_boxes
                 rows.append((img_p, beks, domain, bekern_version, row_lm, row_meta))
             elif row_lm is not None:
                 rows.append((img_p, beks, domain, bekern_version, row_lm))
