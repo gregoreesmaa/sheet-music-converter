@@ -1072,11 +1072,16 @@ def generate_with_bar_kv_rewind(
     decode_guard_cfg: Optional[decode_flags.DecodeGuardConfig] = None,
     disable_cycle_guard: bool = False,
     mem_blank: Optional[Tuple[torch.Tensor, Optional[torch.Tensor]]] = None,
+    use_mtp_spec: bool = True,
 ) -> Tuple[torch.Tensor, Dict[str, Any]]:
     """KV-cached greedy decoding with bar-level verifier-triggered ``past_kvs`` rewind.
 
-    Supports ``B == 1`` full-page decoding on ``UniOMRv2``. When no bar triggers
-    (or ``cfg.enabled`` is False), follows the exact greedy KV-cached trajectory.
+    Supports ``B == 1`` full-page decoding on ``UniOMRv2``. When ``use_mtp_spec=True``
+    and ``model`` exposes non-empty ``mtp_heads``, uses intra-batch MTP self-speculative
+    drafting (verifying ``1 + m`` tokens in one batched decoder forward pass and
+    stepping grammar/guard/bar-anchor monitors sequentially across the accepted prefix,
+    breaking immediately to rewind ``past_kvs`` on any bar-close failure) while
+    preserving 100% exact equivalence with 1-token stepping.
     """
     if images.shape[0] != 1:
         raise ValueError(f"generate_with_bar_kv_rewind requires batch size 1, got {images.shape[0]}")
@@ -1159,247 +1164,332 @@ def generate_with_bar_kv_rewind(
     past_ref: Any = None
     ref_synced_len: int = 0
 
+    _mtp_heads = getattr(model, "mtp_heads", None)
+    n_mtp = len(_mtp_heads) if (use_mtp_spec and _mtp_heads is not None) else 0
+
     n_triggered = 0
     n_accepted = 0
     bars_checked = 0
     visual_kl_checks = 0
+    verify_passes = 0
+    draft_proposed = 0
+    draft_accepted = 0
     trigger_reasons: Dict[str, int] = {"meter": 0, "staff": 0, "register": 0, "visual_kl": 0}
     flagged_measures: List[Dict[str, Any]] = []
     rewind_ms = 0.0
 
+    def _extract_drafts(mtp_logits_list: Any, pos_idx: int) -> List[int]:
+        if n_mtp <= 0 or not mtp_logits_list or pending_close or monitor.in_text_span():
+            return []
+        drafts_out: List[int] = []
+        for m_logits in mtp_logits_list:
+            tid = int(m_logits[0, pos_idx, :].argmax(dim=-1).item())
+            if tid == eos_id:
+                drafts_out.append(tid)
+                break
+            if monitor.is_full and bekern_full.is_mode_switch_token(tid):
+                break
+            drafts_out.append(tid)
+        return drafts_out
+
     cur_id = int(bos_id)
+    drafts: List[int] = []
     steps_taken = 0
-    while (len(out_ids) - 1) < int(max_len) and steps_taken < int(max_len) * 2:
-        cur_t = torch.tensor([[cur_id]], dtype=torch.long, device=device)
-        logits, _, _, _, past_kvs = model._decode_tokens_impl(
-            cur_t,
+    done = False
+    while (len(out_ids) - 1) < int(max_len) and steps_taken < int(max_len) * 2 and not done:
+        rem_toks = min(int(max_len) - (len(out_ids) - 1), int(max_len) * 2 - steps_taken)
+        can_spec = (n_mtp > 0) and (not pending_close) and (not monitor.in_text_span())
+        m = min(len(drafts), rem_toks - 1) if can_spec else 0
+        past_len = kv_len
+
+        if m > 0:
+            verify_ids = torch.tensor([[cur_id] + drafts[:m]], dtype=torch.long, device=device)
+        else:
+            verify_ids = torch.tensor([[cur_id]], dtype=torch.long, device=device)
+
+        v_logits, v_mtp, _, _, new_past_kvs = model._decode_tokens_impl(
+            verify_ids,
             memory=None,
-            return_mtp=False,
+            return_mtp=(n_mtp > 0),
             return_aux=False,
             past_kvs=past_kvs,
             use_cache=True,
             apply_tok_dropout=False,
             out_extra=None,
         )
-        kv_len += 1
-        step_logits = logits[0, -1, :].float()
+        verify_passes += 1
+        draft_proposed += m
 
-        # Layer-3 text mode gate
-        if text_open_ids is not None and getattr(model, "_last_text_gate_prob", None) is not None:
-            if float(model._last_text_gate_prob[0].item()) < float(model.cfg.mode_gate_conf_thresh):
-                step_logits = step_logits.clone()
-                step_logits[text_open_ids] = float("-inf")
+        v_gate_seq = getattr(model, "_last_text_gate_probs_seq", None) if text_open_ids is not None else None
+        v_gate_last = getattr(model, "_last_text_gate_prob", None) if text_open_ids is not None else None
 
-        if can_decode_text and pending_close:
-            next_id = int(bekern_full.TEXT_SPAN_CLOSE_TOKEN_ID)
-            pending_close = False
-            tok_prob = 1.0
-            tok_lp = 0.0
-        else:
-            if use_grammar:
-                allowed = _allowed_id_set(monitor.grammar_state, eos_id=eos_id)
-                if allowed:
-                    mask = _build_allowed_mask(allowed, vocab_size, device)
-                    cand_logits = step_logits + mask
-                    if torch.isfinite(cand_logits).any():
-                        step_logits = cand_logits
-            if guard_state is not None:
-                _allow_sys = (
-                    monitor.grammar_state.can_emit_sys()
-                    if (use_grammar and monitor.grammar_state is not None)
-                    else True
-                )
-                _pens = guard_state.logit_penalties(
-                    eos_id=eos_id,
-                    rest_ids=_guard_rest_ids,
-                    bar_rest_id=_guard_bar_rest_id,
-                    sys_id=_guard_sys_id,
-                    staff_id=_guard_staff_id,
-                    allow_sys=_allow_sys,
-                )
-                if _pens:
+        for j in range(m + 1):
+            step_kv_len = past_len + 1 + j
+            step_logits = v_logits[0, j, :].float()
+
+            # Layer-3 text mode gate
+            if text_open_ids is not None:
+                gate_prob_j: Optional[float] = None
+                if isinstance(v_gate_seq, torch.Tensor) and v_gate_seq.ndim == 2 and j < int(v_gate_seq.shape[1]):
+                    gate_prob_j = float(v_gate_seq[0, j].item())
+                elif j == m and isinstance(v_gate_last, torch.Tensor):
+                    gate_prob_j = float(v_gate_last[0].item())
+                if gate_prob_j is not None and gate_prob_j < float(model.cfg.mode_gate_conf_thresh):
                     step_logits = step_logits.clone()
-                    for _pid, _pen in _pens.items():
-                        if 0 <= _pid < vocab_size:
-                            step_logits[_pid] = step_logits[_pid] - float(_pen)
-            log_probs = F.log_softmax(step_logits, dim=-1)
-            next_id = int(step_logits.argmax(dim=-1).item())
-            tok_lp = float(log_probs[next_id].item())
-            tok_prob = float(math.exp(tok_lp)) if math.isfinite(tok_lp) else 0.0
+                    step_logits[text_open_ids] = float("-inf")
 
-        out_ids.append(next_id)
-        steps_taken += 1
+            if can_decode_text and pending_close:
+                next_id = int(bekern_full.TEXT_SPAN_CLOSE_TOKEN_ID)
+                pending_close = False
+                tok_prob = 1.0
+                tok_lp = 0.0
+            else:
+                if use_grammar:
+                    allowed = _allowed_id_set(monitor.grammar_state, eos_id=eos_id)
+                    if allowed:
+                        mask = _build_allowed_mask(allowed, vocab_size, device)
+                        cand_logits = step_logits + mask
+                        if torch.isfinite(cand_logits).any():
+                            step_logits = cand_logits
+                if guard_state is not None:
+                    _allow_sys = (
+                        monitor.grammar_state.can_emit_sys()
+                        if (use_grammar and monitor.grammar_state is not None)
+                        else True
+                    )
+                    _pens = guard_state.logit_penalties(
+                        eos_id=eos_id,
+                        rest_ids=_guard_rest_ids,
+                        bar_rest_id=_guard_bar_rest_id,
+                        sys_id=_guard_sys_id,
+                        staff_id=_guard_staff_id,
+                        allow_sys=_allow_sys,
+                    )
+                    if _pens:
+                        step_logits = step_logits.clone()
+                        for _pid, _pen in _pens.items():
+                            if 0 <= _pid < vocab_size:
+                                step_logits[_pid] = step_logits[_pid] - float(_pen)
+                log_probs = F.log_softmax(step_logits, dim=-1)
+                next_id = int(step_logits.argmax(dim=-1).item())
+                tok_lp = float(log_probs[next_id].item())
+                tok_prob = float(math.exp(tok_lp)) if math.isfinite(tok_lp) else 0.0
 
-        # Dual-head UTF-8 text span decoding
-        if can_decode_text and next_id in bekern_full.TEXT_SPAN_OPEN_TOKEN_IDS:
-            mem_b = model._slice_mem_batch(mem, 0)
-            coord_b = coord_feat[0:1] if coord_feat is not None else None
-            past_kvs_b = model._slice_past_kvs_batch(past_kvs, 0)
-            span_bytes = model._decode_utf8_text_span(
-                mem_b,
-                coord_b,
-                past_kvs_b=past_kvs_b,
-                open_tok_id=next_id,
-                disable_cycle_guard=disable_cycle_guard,
+            out_ids.append(next_id)
+            steps_taken += 1
+
+            is_draft_pos = j < m
+            matched_draft = is_draft_pos and (next_id == drafts[j])
+            if matched_draft:
+                draft_accepted += 1
+
+            # Dual-head UTF-8 text span decoding
+            opened_text_span = False
+            kv_for_text: Any = None
+            if can_decode_text and next_id in bekern_full.TEXT_SPAN_OPEN_TOKEN_IDS:
+                kv_for_text = (
+                    model._slice_music_prefix_kvs(new_past_kvs, 0, step_kv_len)
+                    if j < m
+                    else new_past_kvs
+                )
+                mem_b = model._slice_mem_batch(mem, 0)
+                coord_b = coord_feat[0:1] if coord_feat is not None else None
+                past_kvs_b = model._slice_past_kvs_batch(kv_for_text, 0)
+                span_bytes = model._decode_utf8_text_span(
+                    mem_b,
+                    coord_b,
+                    past_kvs_b=past_kvs_b,
+                    open_tok_id=next_id,
+                    disable_cycle_guard=disable_cycle_guard,
+                )
+                text_spans.append(span_bytes)
+                pending_close = True
+                opened_text_span = True
+
+            if next_id == eos_id:
+                kv_len = step_kv_len
+                past_kvs = new_past_kvs
+                done = True
+                break
+
+            ev = monitor.observe_token(
+                next_id,
+                prob=tok_prob,
+                logprob=tok_lp,
+                step_logits=step_logits if rw_cfg.visual_kl_enabled else None,
             )
-            text_spans.append(span_bytes)
-            pending_close = True
+            if guard_state is not None:
+                guard_state.update(monitor.tok_str(next_id))
 
-        if next_id == eos_id:
-            break
+            if ev == "sys":
+                anchor = monitor.snapshot_anchor(
+                    kv_len=step_kv_len,
+                    out_len=len(out_ids),
+                    trigger_id=next_id,
+                    guard_state=guard_state,
+                    text_span_count=len(text_spans),
+                    pending_close=pending_close,
+                )
+            elif ev == "bar_close":
+                bar_tok = monitor.tok_str(next_id)
+                bars_checked += 1
+                trig_reason: Optional[str] = None
+                failed_errs: Dict[str, float] = {"meter_err": 0.0, "voice_err": 0.0, "staff_err": 0.0, "max_reg_jump": 0.0}
+                if rw_cfg.enabled and n_triggered < int(rw_cfg.max_rewinds_per_page) and anchor is not None:
+                    trig_reason, failed_errs = monitor.evaluate_trigger_a(bar_tok=bar_tok)
+                    if trig_reason is None and monitor.should_check_visual_kl():
+                        visual_kl_checks += 1
+                        if cached_mem_blank is None:
+                            blank_img = torch.ones_like(images)
+                            cached_mem_blank, _, b_rinfo = model.encode_image(blank_img, return_aux=False)
+                            cached_coord_blank = b_rinfo.get("coord_feat")
+                        mean_kl, past_ref, ref_synced_len = _compute_bar_visual_kl(
+                            model=model,
+                            mem_blank=cached_mem_blank,
+                            coord_blank=cached_coord_blank,
+                            past_ref=past_ref,
+                            ref_synced_len=ref_synced_len,
+                            out_ids=out_ids,
+                            bar_start_out_idx=anchor.out_len,
+                            note_rel_positions=monitor.cur_bar_note_positions,
+                            bar_step_logits=monitor.cur_bar_step_logits,
+                            device=device,
+                        )
+                        if mean_kl < float(rw_cfg.visual_kl_thr):
+                            trig_reason = "visual_kl"
 
-        ev = monitor.observe_token(
-            next_id,
-            prob=tok_prob,
-            logprob=tok_lp,
-            step_logits=step_logits if rw_cfg.visual_kl_enabled else None,
-        )
-        if guard_state is not None:
-            guard_state.update(monitor.tok_str(next_id))
+                if trig_reason is not None and anchor is not None:
+                    t_rw = time.perf_counter()
+                    n_triggered += 1
+                    trigger_reasons[trig_reason] = trigger_reasons.get(trig_reason, 0) + 1
+                    failed_bar_ids = list(monitor.cur_bar_ids)
+                    failed_raw_lp = float(sum(monitor.cur_bar_logprobs))
 
-        if ev == "sys":
-            anchor = monitor.snapshot_anchor(
-                kv_len=kv_len,
-                out_len=len(out_ids),
-                trigger_id=next_id,
-                guard_state=guard_state,
-                text_span_count=len(text_spans),
-                pending_close=pending_close,
-            )
-            cur_id = next_id
-            continue
-
-        if ev == "bar_close":
-            bar_tok = monitor.tok_str(next_id)
-            bars_checked += 1
-            trig_reason: Optional[str] = None
-            failed_errs: Dict[str, float] = {"meter_err": 0.0, "voice_err": 0.0, "staff_err": 0.0, "max_reg_jump": 0.0}
-            if rw_cfg.enabled and n_triggered < int(rw_cfg.max_rewinds_per_page) and anchor is not None:
-                trig_reason, failed_errs = monitor.evaluate_trigger_a(bar_tok=bar_tok)
-                if trig_reason is None and monitor.should_check_visual_kl():
-                    visual_kl_checks += 1
-                    if cached_mem_blank is None:
-                        blank_img = torch.ones_like(images)
-                        cached_mem_blank, _, b_rinfo = model.encode_image(blank_img, return_aux=False)
-                        cached_coord_blank = b_rinfo.get("coord_feat")
-                    mean_kl, past_ref, ref_synced_len = _compute_bar_visual_kl(
+                    sliced_kv = model._slice_music_prefix_kvs(new_past_kvs, 0, anchor.kv_len)
+                    win = _beam_redecode_bar(
                         model=model,
-                        mem_blank=cached_mem_blank,
-                        coord_blank=cached_coord_blank,
-                        past_ref=past_ref,
-                        ref_synced_len=ref_synced_len,
-                        out_ids=out_ids,
-                        bar_start_out_idx=anchor.out_len,
-                        note_rel_positions=monitor.cur_bar_note_positions,
-                        bar_step_logits=monitor.cur_bar_step_logits,
+                        past_kvs_anchor=sliced_kv,
+                        anchor=anchor,
+                        monitor=monitor,
+                        failed_bar_ids=failed_bar_ids,
+                        failed_raw_lp=failed_raw_lp,
+                        eos_id=eos_id,
+                        cfg=rw_cfg,
                         device=device,
                     )
-                    if mean_kl < float(rw_cfg.visual_kl_thr):
-                        trig_reason = "visual_kl"
+                    if win is not None:
+                        win_ids, _win_lp, _win_errs = win
+                        rem_budget = int(max_len) - (anchor.out_len - 1)
+                        if len(win_ids) > rem_budget:
+                            win = None
+                    if win is not None:
+                        win_ids, _win_lp, _win_errs = win
+                        # Accept: restore anchor, replay winning bar in one chunk forward
+                        guard_state = monitor.restore_anchor(anchor)
+                        out_ids = out_ids[: anchor.out_len]
+                        text_spans = text_spans[: anchor.text_span_count]
+                        pending_close = anchor.pending_close
+                        past_kvs = model._slice_music_prefix_kvs(new_past_kvs, 0, anchor.kv_len)
+                        kv_len = anchor.kv_len
+                        # Reset blank KV cache if it synced past anchor.kv_len
+                        if past_ref is not None and ref_synced_len > anchor.kv_len:
+                            past_ref = model._slice_music_prefix_kvs(past_ref, 0, anchor.kv_len)
+                            ref_synced_len = anchor.kv_len
 
-            if trig_reason is not None and anchor is not None:
-                t_rw = time.perf_counter()
-                n_triggered += 1
-                trigger_reasons[trig_reason] = trigger_reasons.get(trig_reason, 0) + 1
-                failed_bar_ids = list(monitor.cur_bar_ids)
-                failed_raw_lp = float(sum(monitor.cur_bar_logprobs))
+                        # Feed [anchor.trigger_id, *win_ids[:-1]] in one chunk so kv_len advances cleanly
+                        replay_in = [anchor.trigger_id] + win_ids[:-1]
+                        if replay_in:
+                            rep_t = torch.tensor([replay_in], dtype=torch.long, device=device)
+                            _, _, _, _, past_kvs = model._decode_tokens_impl(
+                                rep_t,
+                                memory=None,
+                                return_mtp=False,
+                                return_aux=False,
+                                past_kvs=past_kvs,
+                                use_cache=True,
+                                apply_tok_dropout=False,
+                                out_extra=None,
+                            )
+                            kv_len += len(replay_in)
 
-                sliced_kv = model._slice_music_prefix_kvs(past_kvs, 0, anchor.kv_len)
-                win = _beam_redecode_bar(
-                    model=model,
-                    past_kvs_anchor=sliced_kv,
-                    anchor=anchor,
-                    monitor=monitor,
-                    failed_bar_ids=failed_bar_ids,
-                    failed_raw_lp=failed_raw_lp,
-                    eos_id=eos_id,
-                    cfg=rw_cfg,
-                    device=device,
-                )
-                if win is not None:
-                    win_ids, _win_lp, _win_errs = win
-                    rem_budget = int(max_len) - (anchor.out_len - 1)
-                    if len(win_ids) > rem_budget:
-                        win = None
-                if win is not None:
-                    win_ids, _win_lp, _win_errs = win
-                    # Accept: restore anchor, replay winning bar in one chunk forward
-                    guard_state = monitor.restore_anchor(anchor)
-                    out_ids = out_ids[: anchor.out_len]
-                    text_spans = text_spans[: anchor.text_span_count]
-                    pending_close = anchor.pending_close
-                    past_kvs = model._slice_music_prefix_kvs(past_kvs, 0, anchor.kv_len)
-                    kv_len = anchor.kv_len
-                    # Reset blank KV cache if it synced past anchor.kv_len
-                    if past_ref is not None and ref_synced_len > anchor.kv_len:
-                        past_ref = model._slice_music_prefix_kvs(past_ref, 0, anchor.kv_len)
-                        ref_synced_len = anchor.kv_len
-
-                    # Feed [anchor.trigger_id, *win_ids[:-1]] in one chunk so kv_len advances cleanly
-                    replay_in = [anchor.trigger_id] + win_ids[:-1]
-                    if replay_in:
-                        rep_t = torch.tensor([replay_in], dtype=torch.long, device=device)
-                        _, _, _, _, past_kvs = model._decode_tokens_impl(
-                            rep_t,
-                            memory=None,
-                            return_mtp=False,
-                            return_aux=False,
-                            past_kvs=past_kvs,
-                            use_cache=True,
-                            apply_tok_dropout=False,
-                            out_extra=None,
-                        )
-                        kv_len += len(replay_in)
-
-                    out_ids.extend(win_ids)
-                    for wid in win_ids[:-1]:
-                        monitor.observe_token(wid)
+                        out_ids.extend(win_ids)
+                        for wid in win_ids[:-1]:
+                            monitor.observe_token(wid)
+                            if guard_state is not None:
+                                guard_state.update(monitor.tok_str(wid))
+                        last_win_id = win_ids[-1]
+                        last_win_tok = monitor.tok_str(last_win_id)
+                        n_accepted += 1
+                        rewind_ms += (time.perf_counter() - t_rw) * 1000.0
+                        if last_win_id == eos_id:
+                            done = True
+                            break
+                        monitor.commit_bar_close(last_win_tok if last_win_tok in _BAR_CLOSE_TOKENS else "bar")
                         if guard_state is not None:
-                            guard_state.update(monitor.tok_str(wid))
-                    last_win_id = win_ids[-1]
-                    last_win_tok = monitor.tok_str(last_win_id)
-                    n_accepted += 1
-                    rewind_ms += (time.perf_counter() - t_rw) * 1000.0
-                    if last_win_id == eos_id:
+                            guard_state.update(last_win_tok)
+                        anchor = monitor.snapshot_anchor(
+                            kv_len=kv_len,
+                            out_len=len(out_ids),
+                            trigger_id=last_win_id,
+                            guard_state=guard_state,
+                            text_span_count=len(text_spans),
+                            pending_close=pending_close,
+                        )
+                        cur_id = last_win_id
+                        drafts = []
                         break
-                    monitor.commit_bar_close(last_win_tok if last_win_tok in _BAR_CLOSE_TOKENS else "bar")
-                    if guard_state is not None:
-                        guard_state.update(last_win_tok)
-                    anchor = monitor.snapshot_anchor(
-                        kv_len=kv_len,
-                        out_len=len(out_ids),
-                        trigger_id=last_win_id,
-                        guard_state=guard_state,
-                        text_span_count=len(text_spans),
-                        pending_close=pending_close,
-                    )
-                    cur_id = last_win_id
+                    # Rejected rewind: preserve literal failed_bar_ids and flag "printed_meter_mismatch"
+                    # iff failed_errs["meter_err"] > 1e-3.
+                    if float(failed_errs.get("meter_err", 0.0)) > 1e-3:
+                        flagged_measures.append(
+                            {
+                                "system_index": int(monitor.sys_idx),
+                                "bar_in_system": int(monitor.bar_idx),
+                                "measure": int(monitor.total_bars + 1),
+                                "meter_err": round(float(failed_errs["meter_err"]), 4),
+                                "flags": ["printed_meter_mismatch"],
+                            }
+                        )
+                    rewind_ms += (time.perf_counter() - t_rw) * 1000.0
+
+                monitor.commit_bar_close(bar_tok)
+                anchor = monitor.snapshot_anchor(
+                    kv_len=step_kv_len,
+                    out_len=len(out_ids),
+                    trigger_id=next_id,
+                    guard_state=guard_state,
+                    text_span_count=len(text_spans),
+                    pending_close=pending_close,
+                )
+
+            if opened_text_span or pending_close or monitor.in_text_span():
+                past_kvs = (
+                    kv_for_text
+                    if kv_for_text is not None
+                    else (model._slice_music_prefix_kvs(new_past_kvs, 0, step_kv_len) if j < m else new_past_kvs)
+                )
+                kv_len = step_kv_len
+                cur_id = next_id
+                drafts = []
+                break
+
+            if is_draft_pos:
+                if matched_draft:
                     continue
-                # Rejected rewind: preserve literal failed_bar_ids and flag "printed_meter_mismatch"
-                # iff failed_errs["meter_err"] > 1e-3.
-                if float(failed_errs.get("meter_err", 0.0)) > 1e-3:
-                    flagged_measures.append(
-                        {
-                            "system_index": int(monitor.sys_idx),
-                            "bar_in_system": int(monitor.bar_idx),
-                            "measure": int(monitor.total_bars + 1),
-                            "meter_err": round(float(failed_errs["meter_err"]), 4),
-                            "flags": ["printed_meter_mismatch"],
-                        }
-                    )
-                rewind_ms += (time.perf_counter() - t_rw) * 1000.0
+                # First draft mismatch at j: truncate KV to step_kv_len and draft from position j
+                past_kvs = model._slice_music_prefix_kvs(new_past_kvs, 0, step_kv_len)
+                kv_len = step_kv_len
+                cur_id = next_id
+                _is_msw = monitor.is_full and bekern_full.is_mode_switch_token(next_id)
+                drafts = _extract_drafts(v_mtp, j) if (n_mtp > 0 and not _is_msw) else []
+                break
 
-            monitor.commit_bar_close(bar_tok)
-            anchor = monitor.snapshot_anchor(
-                kv_len=kv_len,
-                out_len=len(out_ids),
-                trigger_id=next_id,
-                guard_state=guard_state,
-                text_span_count=len(text_spans),
-                pending_close=pending_close,
-            )
-
-        cur_id = next_id
+            # Bonus token (j == m, all m drafts matched) or 1-token step (m == 0)
+            past_kvs = new_past_kvs
+            kv_len = step_kv_len
+            cur_id = next_id
+            _is_msw = monitor.is_full and bekern_full.is_mode_switch_token(next_id)
+            drafts = _extract_drafts(v_mtp, m) if (n_mtp > 0 and not _is_msw) else []
 
     total_ms = (time.perf_counter() - t_start) * 1000.0
     seq = torch.tensor([out_ids], dtype=torch.long, device=device)
@@ -1415,6 +1505,11 @@ def generate_with_bar_kv_rewind(
             "visual_kl_checks": int(visual_kl_checks),
             "rewind_ms": round(float(rewind_ms), 2),
             "latency_ms": round(float(total_ms), 2),
+            "mtp_k": int(1 + n_mtp),
+            "verify_passes": int(verify_passes),
+            "draft_proposed": int(draft_proposed),
+            "draft_accepted": int(draft_accepted),
+            "acceptance_rate": round(draft_accepted / draft_proposed, 6) if draft_proposed > 0 else None,
         },
     }
     return seq, stats

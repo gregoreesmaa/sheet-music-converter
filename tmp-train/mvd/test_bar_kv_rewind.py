@@ -508,3 +508,170 @@ def test_alt_meter_and_prev_state_staff_delimiter():
     s31_args = s31_ap.parse_args(["--ckpt", "x.pt", "--gated-no-dewarp"])
     assert s31_args.gated_no_dewarp is True
 
+
+class _ScriptedMtpFakeModel(_ScriptedFakeModel):
+    """Deterministic mock with 3 MTP lookahead heads (MTP-4) and forward-call counting."""
+
+    def __init__(self, *, mode: str = "meter_overflow") -> None:
+        super().__init__(mode=mode)
+        self.mtp_heads = [object(), object(), object()]
+        self.decode_calls = 0
+
+    def _greedy_next_id(self, hist: List[int]) -> int:
+        t2i = self.t2i
+        hdr = [
+            self.cfg.resolved_bos_id(),
+            t2i["<schema:full>"],
+            t2i["clef-G-2"],
+            t2i["time-4-4"],
+            t2i["whole"],
+            t2i["C"],
+            t2i["4"],
+            t2i["bar"],
+        ]
+        if len(hist) < len(hdr) and hist == hdr[: len(hist)]:
+            return hdr[len(hist)]
+        bar1 = hist[len(hdr) :]
+        if self.mode in ("meter_overflow", "meter_overflow_flagged"):
+            if bar1 == []:
+                return t2i["half"]
+            if bar1 == [t2i["half"]]:
+                return t2i["C"]
+            if bar1 == [t2i["half"], t2i["C"]]:
+                return t2i["4"]
+            if bar1 == [t2i["half"], t2i["C"], t2i["4"]]:
+                return t2i["bar"]
+            if bar1 == [t2i["whole"]]:
+                return t2i["D"]
+            if bar1 == [t2i["whole"], t2i["D"]]:
+                return t2i["4"]
+            if bar1 == [t2i["whole"], t2i["D"], t2i["4"]]:
+                return t2i["bar"]
+            # Second valid bar after bar 1 so MTP-4 drafts across bar close too
+            if len(bar1) >= 4 and bar1[:4] in (
+                [t2i["whole"], t2i["D"], t2i["4"], t2i["bar"]],
+                [t2i["half"], t2i["C"], t2i["4"], t2i["bar"]],
+            ):
+                bar2_seq = [t2i["whole"], t2i["E"], t2i["4"], t2i["bar"]]
+                bar2 = bar1[4:]
+                if len(bar2) < len(bar2_seq) and bar2 == bar2_seq[: len(bar2)]:
+                    return bar2_seq[len(bar2)]
+            return self.cfg.resolved_eos_id()
+        return self.cfg.resolved_eos_id()
+
+    def _decode_tokens_impl(
+        self,
+        cur_ids: torch.Tensor,
+        memory: Any = None,
+        return_mtp: bool = False,
+        return_aux: bool = False,
+        past_kvs: Any = None,
+        use_cache: bool = True,
+        apply_tok_dropout: bool = False,
+        out_extra: Any = None,
+    ):
+        self.decode_calls += 1
+        sk, sv = past_kvs["self_banks"][0]
+        new_toks = cur_ids.to(sk.dtype).view(1, 1, -1, 1)
+        sk_new = torch.cat([sk, new_toks], dim=2)
+        sv_new = torch.cat([sv, new_toks], dim=2)
+        new_kv = {"self_banks": [(sk_new, sv_new)], "cross_banks": past_kvs["cross_banks"]}
+
+        seq_hist = [int(x) for x in sk_new[0, 0, :, 0].tolist()]
+        T_in = cur_ids.shape[1]
+        logits = torch.full((1, T_in, self.vocab_size), -20.0, device=cur_ids.device)
+        mtp_list = (
+            [torch.full((1, T_in, self.vocab_size), -20.0, device=cur_ids.device) for _ in self.mtp_heads]
+            if return_mtp
+            else None
+        )
+
+        t2i = self.t2i
+        hdr_len = 8
+        base_len = len(seq_hist) - T_in
+        for step_i in range(T_in):
+            hist = seq_hist[: base_len + step_i + 1]
+            nxt = self._greedy_next_id(hist)
+            logits[0, step_i, nxt] = 10.0
+            # In meter_overflow mode, offer a valid runner-up (`whole D 4 bar`) at bar1 start;
+            # in meter_overflow_flagged mode, omit the runner-up so rewind is rejected and flagged.
+            if self.mode == "meter_overflow" and len(hist) == hdr_len:
+                logits[0, step_i, t2i["whole"]] = 9.6
+            if mtp_list is not None:
+                sim_hist = list(hist) + [nxt]
+                for k_idx in range(len(self.mtp_heads)):
+                    pred_k = self._greedy_next_id(sim_hist)
+                    mtp_list[k_idx][0, step_i, pred_k] = 10.0
+                    sim_hist.append(pred_k)
+
+        return logits, mtp_list, None, None, new_kv
+
+
+def test_mtp4_speculative_bar_kv_rewind_bit_identical_and_fewer_forwards():
+    img = torch.zeros((1, 3, 32, 32), dtype=torch.float32)
+    rw_cfg = bar_kv_rewind.BarRewindConfig(enabled=True, beam_k=4, max_rewinds_per_page=3)
+
+    # 1. Accepted rewind triggered mid-MTP-batch: bit-identical tokens & flagged_measures, fewer forward calls
+    m_single = _ScriptedMtpFakeModel(mode="meter_overflow")
+    m_mtp = _ScriptedMtpFakeModel(mode="meter_overflow")
+    seq_single, st_single = bar_kv_rewind.generate_with_bar_kv_rewind(
+        m_single, img, max_len=40, cfg=rw_cfg, use_grammar=True, use_mtp_spec=False
+    )
+    seq_mtp, st_mtp = bar_kv_rewind.generate_with_bar_kv_rewind(
+        m_mtp, img, max_len=40, cfg=rw_cfg, use_grammar=True, use_mtp_spec=True
+    )
+    assert torch.equal(seq_mtp, seq_single)
+    assert st_mtp["flagged_measures"] == st_single["flagged_measures"] == []
+    assert st_mtp["rewind_telemetry"]["n_triggered"] == st_single["rewind_telemetry"]["n_triggered"] == 1
+    assert st_mtp["rewind_telemetry"]["n_accepted"] == st_single["rewind_telemetry"]["n_accepted"] == 1
+    assert st_mtp["rewind_telemetry"]["mtp_k"] == 4
+    assert st_single["rewind_telemetry"]["mtp_k"] == 1
+    assert st_mtp["rewind_telemetry"]["draft_accepted"] > 0
+    assert st_mtp["rewind_telemetry"]["verify_passes"] < st_single["rewind_telemetry"]["verify_passes"]
+    assert m_mtp.decode_calls < m_single.decode_calls
+
+    # 2. Rejected rewind mid-MTP-batch: preserves exact flagged_measures ("printed_meter_mismatch") & tokens
+    f_single = _ScriptedMtpFakeModel(mode="meter_overflow_flagged")
+    f_mtp = _ScriptedMtpFakeModel(mode="meter_overflow_flagged")
+    seq_fs, st_fs = bar_kv_rewind.generate_with_bar_kv_rewind(
+        f_single, img, max_len=40, cfg=rw_cfg, use_grammar=True, use_mtp_spec=False
+    )
+    seq_fm, st_fm = bar_kv_rewind.generate_with_bar_kv_rewind(
+        f_mtp, img, max_len=40, cfg=rw_cfg, use_grammar=True, use_mtp_spec=True
+    )
+    assert torch.equal(seq_fm, seq_fs)
+    assert st_fm["flagged_measures"] == st_fs["flagged_measures"]
+    assert len(st_fm["flagged_measures"]) == 1
+    assert st_fm["flagged_measures"][0]["flags"] == ["printed_meter_mismatch"]
+    assert st_fm["rewind_telemetry"]["verify_passes"] < st_fs["rewind_telemetry"]["verify_passes"]
+    assert f_mtp.decode_calls < f_single.decode_calls
+
+    # 3. Real UniOMRv2Net with mtp_k=4 on CPU: bit-identical parity between use_mtp_spec=True vs False
+    torch.manual_seed(11)
+    real_cfg = uni_omr_v2.UniOMRv2Config(
+        backbone_channels=(16, 32, 48, 64),
+        d_model=64,
+        n_dec_layers=1,
+        n_heads=4,
+        n_kv_heads=2,
+        vocab_size=bekern_full.FULL_VOCAB_SIZE,
+        bekern_full=True,
+        max_mem_tokens=128,
+        mtp_k=4,
+    )
+    real_model = uni_omr_v2.UniOMRv2Net(real_cfg).eval()
+    real_img = torch.rand((1, 3, 64, 64), dtype=torch.float32)
+    with torch.no_grad():
+        r_single, rst_single = bar_kv_rewind.generate_with_bar_kv_rewind(
+            real_model, real_img, max_len=20, cfg=rw_cfg, use_grammar=True, use_mtp_spec=False
+        )
+        r_mtp, rst_mtp = bar_kv_rewind.generate_with_bar_kv_rewind(
+            real_model, real_img, max_len=20, cfg=rw_cfg, use_grammar=True, use_mtp_spec=True
+        )
+    assert torch.equal(r_mtp, r_single)
+    assert rst_mtp["flagged_measures"] == rst_single["flagged_measures"]
+    assert rst_mtp["rewind_telemetry"]["mtp_k"] == 4
+    assert rst_mtp["rewind_telemetry"]["draft_proposed"] > 0
+    assert rst_mtp["rewind_telemetry"]["verify_passes"] <= rst_single["rewind_telemetry"]["verify_passes"]
+
+
