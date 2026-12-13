@@ -422,8 +422,13 @@ def _run_teacher_worker(args: argparse.Namespace) -> int:
                         ev.compute_sequence_mean_logprob(model, img_t, seq, pad_id=pad_id)
                     )
 
-            bekern_text = ev.decode_uni_compat(
+            bekern_raw = ev.decode_uni_compat(
                 seq_ids, vocab_size=int(model_cfg.vocab_size), skip_special=True
+            )
+            bekern_text = (
+                " ".join(str(t) for t in bekern_raw)
+                if isinstance(bekern_raw, (list, tuple))
+                else str(bekern_raw)
             )
             rec: Dict[str, Any] = {
                 "page_id": page_id,
