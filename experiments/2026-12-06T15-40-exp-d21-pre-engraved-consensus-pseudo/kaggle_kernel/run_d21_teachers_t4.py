@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """EXP-D21 Dual-Teacher Consensus Inference on Kaggle 2x Tesla T4 (FP16 ONLY).
 
-Pins Teacher A (EXP-L5c 200) to cuda:0 and Teacher B (EXP-L6b 400 EMA) to cuda:1,
+Pins Teacher A (iter29_s2 4k EMA) to cuda:0 and Teacher B (iter27_s2 6k EMA) to cuda:1,
 decoding house-balanced pre_engraved archival shards from HF Private Hub into
 resumable per-shard JSONL prediction files compatible with
 `tmp-train/mvd/pseudo_consensus_filter.py`.
@@ -39,20 +39,20 @@ os.environ.setdefault("PYTHONUNBUFFERED", "1")
 EXP_ID = "2026-12-06T15-40-exp-d21-pre-engraved-consensus-pseudo"
 KERNEL_SLUG = os.environ.get("D21_KERNEL_SLUG", "gregoreesmaa/omr-exp-d21-preeng-s0")
 HF_REPO_ID = os.environ.get("D21_HF_REPO_ID", "gregoreesmaa/sheet-music-converter-omr")
-HF_INPUT_PREFIX = os.environ.get("D21_HF_INPUT_PREFIX", "datasets/rlvr/rlvr_engraving_100k")
+HF_INPUT_PREFIX = os.environ.get("D21_HF_INPUT_PREFIX", "datasets/rlvr")
 HF_OUT_PREFIX = os.environ.get(
     "D21_HF_OUT_PREFIX", "datasets/exp_d21_pre_engraved_consensus/preds"
 )
 HF_RUN_LEDGER = f"runs/{EXP_ID}.json"
 
-TEACHER_A_ID = os.environ.get("D21_TEACHER_A_ID", "exp_l5c_200")
+TEACHER_A_ID = os.environ.get("D21_TEACHER_A_ID", "iter29_s2_4k_ema")
 TEACHER_A_HF_CKPT = os.environ.get(
-    "D21_TEACHER_A_CKPT", "checkpoints/exp_l5c_grpo_v23_iter26b_4k/step_000200.pt"
+    "D21_TEACHER_A_CKPT", "checkpoints/iter29_s2/milestones/step_004000_ema.pt"
 )
-TEACHER_B_ID = os.environ.get("D21_TEACHER_B_ID", "exp_l6b_400_ema")
+TEACHER_B_ID = os.environ.get("D21_TEACHER_B_ID", "iter27_s2_6k_ema")
 TEACHER_B_HF_CKPT = os.environ.get(
     "D21_TEACHER_B_CKPT",
-    "checkpoints/exp_l6b_unified_10k_iter26b_4k/milestones/step_000400_ema.pt",
+    "checkpoints/iter27_s2/milestones/step_006000_ema.pt",
 )
 
 # Shard range assigned to this kernel invocation (override via env for s0, s1, ...)
@@ -435,10 +435,10 @@ def _run_teacher_worker(args: argparse.Namespace) -> int:
                 "truncated": bool(truncated),
                 "token_count": int(tok_count),
                 "mean_logprob": round(mean_lp, 5) if mean_lp is not None else None,
-                "domain": "pre_engraved",
-                "license": str(row.get("license") or "PDM-1.0"),
+                "domain": str(row.get("domain") or "pre_engraved"),
+                "license": str(row.get("license") or row.get("license_spdx") or "PDM-1.0"),
                 "era": str(row.get("era") or "19c"),
-                "archive": str(row.get("archive") or row.get("source") or ""),
+                "archive": str(row.get("archive") or row.get("source_repo") or row.get("source") or ""),
                 "composer": str(row.get("composer") or ""),
                 "title": str(row.get("title") or ""),
             }
