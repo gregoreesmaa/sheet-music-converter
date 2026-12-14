@@ -22,8 +22,9 @@ import {
   shouldSuppressEarlyEos,
 } from './decode_guards.js';
 import { computeTokenEntropy } from './confidence_overlay.js';
+import { decodeProseLayoutOutputs, emitOcrRegions } from './ocr_regions.js';
 
-export { shouldEnterTextMode };
+export { shouldEnterTextMode, decodeProseLayoutOutputs, emitOcrRegions };
 
 // ---------------------------------------------------------------------------
 // 1. Multi-Target Auto-Selector
@@ -679,6 +680,84 @@ async function readLogitsData(tensor) {
   return tensor.data;
 }
 
+const PROSE_TENSOR_KEYS = [
+  'prose_heatmap',
+  'heatmap',
+  'prose_boxes_norm',
+  'boxes_norm',
+  'prose_boxes',
+  'prose_size',
+  'size',
+  'prose_offset',
+  'offset',
+  'prose_orient',
+  'prose_orient_logits',
+  'orient_logits',
+];
+
+/**
+ * Decode optional ProseLayoutHead tensors from encoder/stem ONNX outputs and
+ * merge them with decoded Layer-3 `bekern` tokens into `ocr_regions[]`.
+ *
+ * Gracefully returns `{ prose_boxes: [], ocr_regions: [] }` (or Layer-3-only
+ * regions if L3 tags are present) for older checkpoints (e.g. `iter27`) that
+ * do not emit prose tensors.
+ */
+export async function extractProseAndOcrRegions(
+  encOutputs,
+  {
+    tokens = [],
+    contentHwPx = null,
+    caXyStats = null,
+    scoreThresh = 0.35,
+    topk = 64,
+    decodeOpts = {},
+    emitOpts = {},
+  } = {},
+) {
+  let proseBoxes = [];
+  if (encOutputs && typeof encOutputs === 'object' && (encOutputs.prose_heatmap || encOutputs.heatmap)) {
+    const presentKeys = [];
+    const readPromises = [];
+    for (const key of PROSE_TENSOR_KEYS) {
+      const t = encOutputs[key];
+      if (t && (Array.isArray(t.dims) || Array.isArray(t.shape))) {
+        presentKeys.push(key);
+        readPromises.push(readLogitsData(t));
+      }
+    }
+    if (presentKeys.length > 0) {
+      const dataList = await Promise.all(readPromises);
+      const cpuOutputs = {};
+      for (let i = 0; i < presentKeys.length; i++) {
+        const key = presentKeys[i];
+        const orig = encOutputs[key];
+        cpuOutputs[key] = {
+          data: dataList[i],
+          dims: orig.dims ?? orig.shape,
+        };
+      }
+      proseBoxes = decodeProseLayoutOutputs(cpuOutputs, {
+        scoreThresh,
+        topk,
+        contentHwPx,
+        ...decodeOpts,
+      });
+    }
+  }
+
+  const tokList = Array.isArray(tokens) ? tokens : [];
+  const ocrRegions =
+    proseBoxes.length > 0 || tokList.length > 0
+      ? emitOcrRegions(proseBoxes, tokList, caXyStats, contentHwPx, emitOpts)
+      : [];
+
+  return {
+    prose_boxes: proseBoxes,
+    ocr_regions: ocrRegions,
+  };
+}
+
 function argmaxSlice(data, vocabSize, offset) {
   let bestIdx = 0;
   let bestVal = -Infinity;
@@ -939,6 +1018,10 @@ export async function runV2DynamicDecodeLoop({
   vocabSize: optVocabSize,
   idToToken = null,
   detectLoop = true,
+  contentHwPx = null,
+  caXyStats = null,
+  proseScoreThresh = 0.35,
+  proseTopk = 64,
   onProgress = null,
   shouldCancel = null,
 }) {
@@ -1211,6 +1294,16 @@ export async function runV2DynamicDecodeLoop({
     }
   }
 
+  const { prose_boxes, ocr_regions } = cancelled
+    ? { prose_boxes: [], ocr_regions: [] }
+    : await extractProseAndOcrRegions(crossKv, {
+      tokens: emittedTokens,
+      contentHwPx,
+      caXyStats,
+      scoreThresh: proseScoreThresh,
+      topk: proseTopk,
+    });
+
   return {
     tokenIds,
     tokenEntropies,
@@ -1227,6 +1320,8 @@ export async function runV2DynamicDecodeLoop({
     totalDrafted,
     totalDraftAccepted,
     meanAcceptRate: totalDrafted > 0 ? totalDraftAccepted / totalDrafted : 0,
+    prose_boxes,
+    ocr_regions,
   };
 }
 
@@ -1290,6 +1385,10 @@ export async function runV2NpuStaticDecodeLoop({
   vocabSize: optVocabSize,
   idToToken = null,
   detectLoop = true,
+  contentHwPx = null,
+  caXyStats = null,
+  proseScoreThresh = 0.35,
+  proseTopk = 64,
   onProgress = null,
   shouldCancel = null,
 }) {
@@ -1522,6 +1621,16 @@ export async function runV2NpuStaticDecodeLoop({
     }
   }
 
+  const { prose_boxes, ocr_regions } = cancelled
+    ? { prose_boxes: [], ocr_regions: [] }
+    : await extractProseAndOcrRegions(crossKv, {
+      tokens: emittedTokens,
+      contentHwPx,
+      caXyStats,
+      scoreThresh: proseScoreThresh,
+      topk: proseTopk,
+    });
+
   return {
     tokenIds,
     tokenEntropies,
@@ -1534,5 +1643,7 @@ export async function runV2NpuStaticDecodeLoop({
     loopCutAt,
     steps,
     stepPos,
+    prose_boxes,
+    ocr_regions,
   };
 }

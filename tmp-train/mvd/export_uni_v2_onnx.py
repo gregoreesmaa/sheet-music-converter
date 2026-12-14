@@ -153,6 +153,146 @@ def _sys_count_head_onnx(
     return F.softplus(lin2(h).squeeze(-1))
 
 
+PROSE_LAYOUT_OUTPUT_NAMES: Tuple[str, str, str] = (
+    "prose_heatmap",
+    "prose_boxes_norm",
+    "prose_orient_logits",
+)
+
+
+def _prose_layout_head_meta(enabled: bool) -> Dict[str, Any]:
+    """Manifest metadata describing exported ``ProseLayoutHead`` outputs & classes."""
+    if not enabled:
+        return {
+            "prose_layout_head": False,
+            "prose_layout_outputs": [],
+            "prose_layout_classes": [],
+            "prose_layout_orientations": [],
+        }
+    from prose_layout_head import ORIENTATION_CLASSES, PROSE_CLASSES
+
+    return {
+        "prose_layout_head": True,
+        "prose_layout_outputs": list(PROSE_LAYOUT_OUTPUT_NAMES),
+        "prose_layout_classes": list(PROSE_CLASSES),
+        "prose_layout_orientations": [int(o) for o in ORIENTATION_CLASSES],
+    }
+
+
+def _prose_layout_head_onnx(
+    head: nn.Module,
+    p3: torch.Tensor,
+    static_hw: Optional[Tuple[int, int]] = None,
+    content_hw_px: Optional[torch.Tensor] = None,
+) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Opset-17/19 ONNX-safe mirror of ``ProseLayoutHead.forward_onnx_tuple`` (strictly <= 4D).
+
+    Avoids TorchScript constant-baking of dynamic ``(H8, W8)`` dimensions when
+    ``static_hw is None``, and applies exact ``ceil(content_hw_px / 8)`` masking
+    with INT32 grid indices when ``content_hw_px`` is provided (static NPU stem).
+    """
+    x = p3.detach() if bool(getattr(head, "detach_input", True)) else p3
+    device = x.device
+    dtype = x.dtype
+
+    feat = head.stem(x)
+    feat = head.block1(feat)
+    feat = head.block2(feat)
+    feat = head.block3(feat)
+    block4 = getattr(head, "block4", None)
+    if block4 is not None:
+        feat = block4(feat)
+
+    hm_tower = getattr(head, "hm_tower", None)
+    reg_tower = getattr(head, "reg_tower", None)
+    hm_feat = hm_tower(feat) if hm_tower is not None else feat
+    reg_feat = reg_tower(feat) if reg_tower is not None else feat
+
+    raw_heatmap = head.heatmap_head(hm_feat)  # [1, 11, H8, W8]
+    if hm_tower is not None or block4 is not None:
+        raw_ltrb = torch.exp(head.box_head(reg_feat).float().clamp(-4.0, 4.5)) * 8.0  # [1, 4, H8, W8]
+    else:
+        raw_ltrb = F.softplus(head.box_head(reg_feat).float()) * 8.0  # [1, 4, H8, W8]
+    orient_logits = head.orient_head(reg_feat).permute(0, 2, 3, 1).contiguous()  # [1, H8, W8, 3]
+
+    if static_hw is not None:
+        h8 = int(static_hw[0]) // 8
+        w8 = int(static_hw[1]) // 8
+        cx_px = (torch.arange(w8, device=device, dtype=torch.float32).view(1, 1, w8) + 0.5) * 8.0
+        cy_px = (torch.arange(h8, device=device, dtype=torch.float32).view(1, h8, 1) + 0.5) * 8.0
+        if content_hw_px is not None:
+            content_hw = content_hw_px.to(device=device, dtype=torch.float32)
+            h_content_px = content_hw[:, 0].clamp(min=1.0)
+            w_content_px = content_hw[:, 1].clamp(min=1.0)
+            h_denom = h_content_px.view(1, 1, 1)
+            w_denom = w_content_px.view(1, 1, 1)
+            h_valid = (
+                torch.ceil(h_content_px / 8.0)
+                .clamp(min=1.0, max=float(h8))
+                .to(torch.int32)
+                .view(1, 1, 1, 1)
+            )
+            w_valid = (
+                torch.ceil(w_content_px / 8.0)
+                .clamp(min=1.0, max=float(w8))
+                .to(torch.int32)
+                .view(1, 1, 1, 1)
+            )
+            y_idx = torch.arange(h8, device=device, dtype=torch.int32).view(1, 1, h8, 1)
+            x_idx = torch.arange(w8, device=device, dtype=torch.int32).view(1, 1, 1, w8)
+            valid_f: Optional[torch.Tensor] = ((y_idx < h_valid) & (x_idx < w_valid)).to(torch.float32)
+        else:
+            h_denom = torch.tensor(float(max(1, h8 * 8)), device=device, dtype=torch.float32).view(1, 1, 1)
+            w_denom = torch.tensor(float(max(1, w8 * 8)), device=device, dtype=torch.float32).view(1, 1, 1)
+            valid_f = None
+    else:
+        p3_shape = torch._shape_as_tensor(x)
+        h8_dyn = x.shape[2]
+        w8_dyn = x.shape[3]
+        cx_px = (torch.arange(w8_dyn, device=device, dtype=torch.float32).view(1, 1, -1) + 0.5) * 8.0
+        cy_px = (torch.arange(h8_dyn, device=device, dtype=torch.float32).view(1, -1, 1) + 0.5) * 8.0
+        if content_hw_px is not None:
+            content_hw = content_hw_px.to(device=device, dtype=torch.float32)
+            h_content_px = content_hw[:, 0].clamp(min=1.0)
+            w_content_px = content_hw[:, 1].clamp(min=1.0)
+            h_denom = h_content_px.view(1, 1, 1)
+            w_denom = w_content_px.view(1, 1, 1)
+            h8_f = p3_shape[2].to(torch.float32)
+            w8_f = p3_shape[3].to(torch.float32)
+            h_valid = (
+                torch.minimum(torch.ceil(h_content_px / 8.0).clamp(min=1.0), h8_f)
+                .to(torch.int64)
+                .view(1, 1, 1, 1)
+            )
+            w_valid = (
+                torch.minimum(torch.ceil(w_content_px / 8.0).clamp(min=1.0), w8_f)
+                .to(torch.int64)
+                .view(1, 1, 1, 1)
+            )
+            y_idx = torch.arange(h8_dyn, device=device, dtype=torch.int64).view(1, 1, -1, 1)
+            x_idx = torch.arange(w8_dyn, device=device, dtype=torch.int64).view(1, 1, 1, -1)
+            valid_f = ((y_idx < h_valid) & (x_idx < w_valid)).to(torch.float32)
+        else:
+            h_denom = (p3_shape[2].to(torch.float32) * 8.0).clamp(min=1.0).view(1, 1, 1)
+            w_denom = (p3_shape[3].to(torch.float32) * 8.0).clamp(min=1.0).view(1, 1, 1)
+            valid_f = None
+
+    x0 = ((cx_px - raw_ltrb[:, 0, :, :]) / w_denom).clamp(0.0, 1.0)
+    y0 = ((cy_px - raw_ltrb[:, 1, :, :]) / h_denom).clamp(0.0, 1.0)
+    x1 = ((cx_px + raw_ltrb[:, 2, :, :]) / w_denom).clamp(0.0, 1.0)
+    y1 = ((cy_px + raw_ltrb[:, 3, :, :]) / h_denom).clamp(0.0, 1.0)
+    boxes_norm = torch.stack((x0, y0, x1, y1), dim=-1).to(dtype=dtype)  # [1, H8, W8, 4]
+
+    if valid_f is not None:
+        vf_hm = valid_f.to(raw_heatmap.dtype)
+        heatmap = raw_heatmap * vf_hm + (1.0 - vf_hm) * (-1e4)
+        boxes_norm = boxes_norm * valid_f.squeeze(1).unsqueeze(-1).to(boxes_norm.dtype)
+    else:
+        heatmap = raw_heatmap
+
+    return heatmap, boxes_norm, orient_logits
+
+
 def _rotate_half(x: torch.Tensor) -> torch.Tensor:
     half = x.shape[-1] // 2
     return torch.cat((-x[..., half:], x[..., :half]), dim=-1)
@@ -483,6 +623,7 @@ class UniOMRv2EncoderONNX(nn.Module):
         static_hw: Optional[Tuple[int, int]] = None,
         static_k_mem: Optional[int] = None,
         export_sys_count_head: Optional[bool] = None,
+        export_prose_head: Optional[bool] = None,
     ) -> None:
         super().__init__()
         _assert_no_unsupported_iter15_flags(model.cfg, model=model)
@@ -501,6 +642,11 @@ class UniOMRv2EncoderONNX(nn.Module):
             bool(export_sys_count_head) and (raw_sys_count_head is not None)
         )
         self.sys_count_head: Optional[nn.Module] = raw_sys_count_head if want_sys_count else None
+        raw_prose_head = getattr(getattr(model, "encoder", None), "prose_layout_head", None)
+        want_prose = (raw_prose_head is not None) if export_prose_head is None else (
+            bool(export_prose_head) and (raw_prose_head is not None)
+        )
+        self.prose_layout_head: Optional[nn.Module] = raw_prose_head if want_prose else None
 
         # Backbone submodules
         bb = model.backbone
@@ -591,7 +737,7 @@ class UniOMRv2EncoderONNX(nn.Module):
         )
         self.register_buffer("pos2d_freqs", pos2d_freqs, persistent=False)
 
-    def _backbone_onnx(self, images: torch.Tensor) -> torch.Tensor:
+    def _backbone_onnx(self, images: torch.Tensor, return_p3: bool = False) -> Any:
         h1 = self.stage1(images)
         p2 = self.stage2(h1)  # (1, c2, H/4, W/4)
         p3 = self.stage3(p2)  # (1, c3, H/8, W/8)
@@ -608,7 +754,10 @@ class UniOMRv2EncoderONNX(nn.Module):
         p3 = p3 + F.silu(self.p2_to_p3.norm(self.p2_to_p3.proj(p2_unshuffled)))
         p4 = self.stage4(p3)
         p4 = p4 + F.silu(self.p2_to_p4.norm(self.p2_to_p4.proj(p2_unshuffled)))
-        return self.bb_out_norm(self.bb_proj(p4))
+        out = self.bb_out_norm(self.bb_proj(p4))
+        if return_p3:
+            return out, p3
+        return out
 
     def _axial_rope_onnx(self, seq_len: Any, seq_len_t: Optional[torch.Tensor]) -> Tuple[torch.Tensor, torch.Tensor]:
         if seq_len_t is None:
@@ -968,7 +1117,14 @@ class UniOMRv2EncoderONNX(nn.Module):
         return x
 
     def forward(self, image: torch.Tensor) -> Tuple[torch.Tensor, ...]:
-        feat_2d = self._backbone_onnx(image)  # (1, D, H/8, W/8)
+        if self.prose_layout_head is not None:
+            feat_2d, p3 = self._backbone_onnx(image, return_p3=True)  # (1, D, H/8, W/8), (1, C3, H/8, W/8)
+            prose_outs: List[torch.Tensor] = list(
+                _prose_layout_head_onnx(self.prose_layout_head, p3, static_hw=self.static_hw, content_hw_px=None)
+            )
+        else:
+            feat_2d = self._backbone_onnx(image)  # (1, D, H/8, W/8)
+            prose_outs = []
 
         if self.static_hw is not None:
             h_p = self.static_hw[0] // 8
@@ -1069,6 +1225,8 @@ class UniOMRv2EncoderONNX(nn.Module):
             if self.sys_count_head is not None
             else []
         )
+        if prose_outs:
+            extra_outs.extend(prose_outs)
 
         # Encoder-side DeepStackFusion + pre-projected Cross-K/V (compact n_kv_heads).
         level_mems = (mem_post_merger, mem_global_mid)
@@ -1839,17 +1997,20 @@ def _compress_weights_int8_dequant(
     model_proto: Any,
     op_types: Sequence[str] = ("Conv",),
     min_elems: int = 256,
+    exclude_name_substrings: Sequence[str] = ("prose_layout_head",),
 ) -> int:
     """Compress FP32 weight initializers of ``op_types`` to per-channel INT8 + opset-17 DequantizeLinear.
 
     Produces 100% standard ONNX opset-17 nodes (zero ``com.microsoft`` contrib ops)
     so every NPU compiler (WebNN, CoreML ANE, QNN, OpenVINO, XDNA) and WebGPU EP
-    can ingest it cleanly.
+    can ingest it cleanly. Nodes or initializers matching ``exclude_name_substrings``
+    (default: ``("prose_layout_head",)``) remain unquantized in FP16/FP32.
     """
     import onnx
     from onnx import helper, numpy_helper
 
     op_set = set(op_types)
+    exclude_tags = tuple(s.lower() for s in exclude_name_substrings if s)
     init_map = {init.name: idx for idx, init in enumerate(model_proto.graph.initializer)}
     compressed = 0
     new_inits: List[Any] = []
@@ -1860,6 +2021,11 @@ def _compress_weights_int8_dequant(
     for node in model_proto.graph.node:
         if node.op_type in op_set and len(node.input) >= 2:
             w_name = node.input[1]
+            node_l = (node.name or "").lower()
+            w_l = (w_name or "").lower()
+            if exclude_tags and any(tag in node_l or tag in w_l for tag in exclude_tags):
+                new_nodes.append(node)
+                continue
             if w_name in dq_cache:
                 node.input[1] = dq_cache[w_name]
             elif w_name in init_map and w_name not in replaced_init_names:
@@ -2669,14 +2835,22 @@ def _quantize_webgpu_int4(
     is_symmetric: bool = False,
     compress_conv_int8: bool = False,
 ) -> None:
+    import onnx
     from onnxruntime.quantization.matmul_nbits_quantizer import MatMulNBitsQuantizer
 
+    proto = onnx.load(str(fp32_path))
+    nodes_to_exclude = [
+        n.name
+        for n in proto.graph.node
+        if n.name and "prose_layout_head" in n.name.lower()
+    ]
     quantizer = MatMulNBitsQuantizer(
         model=str(fp32_path),
         bits=4,
         block_size=block_size,
         is_symmetric=is_symmetric,
         accuracy_level=4,
+        nodes_to_exclude=nodes_to_exclude or None,
     )
     quantizer.process()
     if compress_conv_int8:
@@ -2699,13 +2873,21 @@ def _quantize_cpu_dynamic_int8(
     out_path: Path,
     op_types: Sequence[str],
 ) -> None:
+    import onnx
     from onnxruntime.quantization import QuantType, quantize_dynamic
 
+    proto = onnx.load(str(fp32_path))
+    nodes_to_exclude = [
+        n.name
+        for n in proto.graph.node
+        if n.name and "prose_layout_head" in n.name.lower()
+    ]
     quantize_dynamic(
         model_input=str(fp32_path),
         model_output=str(out_path),
         weight_type=QuantType.QUInt8,
         op_types_to_quantize=list(op_types),
+        nodes_to_exclude=nodes_to_exclude or None,
     )
 
 
@@ -2766,9 +2948,12 @@ def load_v2_model(
     preset: Optional[str] = None,
     tiny_test: bool = False,
     keep_sys_count_head: bool = True,
+    keep_prose_head: bool = True,
 ) -> Tuple[uni_omr_v2.UniOMRv2Net, uni_omr_v2.UniOMRv2Config, Dict[str, Any]]:
     if tiny_test:
         model, cfg = build_tiny_test_model()
+        if not keep_prose_head and hasattr(model.encoder, "prose_layout_head"):
+            model.encoder.prose_layout_head = None
         return model, cfg, {"source": "tiny_test", "vocab": None}
 
     if ckpt_path is not None:
@@ -2812,6 +2997,9 @@ def load_v2_model(
             pm_w = sd.get("encoder.patch_merger.fc1.weight")
             if isinstance(pm_w, torch.Tensor) and pm_w.ndim == 2 and pm_w.shape[1] == 2 * pm_w.shape[0]:
                 filtered["aniso_patch_merger"] = True
+        if "use_prose_layout_head" not in filtered and isinstance(sd, dict):
+            if any(k.startswith("encoder.prose_layout_head.") for k in sd.keys()):
+                filtered["use_prose_layout_head"] = True
         # Auto-detect bekern-full (746/747-vocab + Layer 3 UTF-8 text head) from config or tok_emb shape.
         _tok_w = sd.get("tok_emb.weight") if isinstance(sd, dict) else None
         _sd_vocab = int(_tok_w.shape[0]) if isinstance(_tok_w, torch.Tensor) and _tok_w.ndim == 2 else 0
@@ -2856,6 +3044,8 @@ def load_v2_model(
         model.strip_aux_heads(strip_mtp=False)
         if saved_sys_count_head is not None:
             model.sys_count_head = saved_sys_count_head
+        if not keep_prose_head and hasattr(model.encoder, "prose_layout_head"):
+            model.encoder.prose_layout_head = None
         model.eval()
         return model, cfg, {
             "source": str(ckpt_path),
@@ -2959,6 +3149,7 @@ def _export_dynamic_target(
     is_symmetric: bool = False,
     dummy_hw: Tuple[int, int] = (128, 128),
     export_sys_count_head: bool = True,
+    export_prose_head: bool = True,
     exclude_encoder_conv_from_int8: bool = False,
 ) -> Dict[str, Any]:
     target_dir.mkdir(parents=True, exist_ok=True)
@@ -2988,6 +3179,7 @@ def _export_dynamic_target(
         static_hw=None,
         static_k_mem=None,
         export_sys_count_head=export_sys_count_head,
+        export_prose_head=export_prose_head,
     ).eval()
     dec_wrapper = UniOMRv2DecoderDynamicONNX(model).eval()
 
@@ -2999,16 +3191,25 @@ def _export_dynamic_target(
     dec_tmp_path = target_dir / "uni_omr_v2_decoder.onnx.tmp"
 
     has_sys_count_head = enc_wrapper.sys_count_head is not None
+    has_prose_layout_head = enc_wrapper.prose_layout_head is not None
     has_text_mode_gate = dec_wrapper.text_mode_gate is not None
     quant_format = "fp32"
     try:
         # 1. Export Encoder
         dummy_img = torch.rand(1, 3, dummy_hw[0], dummy_hw[1], dtype=torch.float32)
         enc_kv_out_names = [f"cross_k_{i}" for i in range(n_dec)] + [f"cross_v_{i}" for i in range(n_dec)]
-        enc_out_names = enc_kv_out_names + (["sys_count_pred"] if has_sys_count_head else [])
+        enc_out_names = (
+            enc_kv_out_names
+            + (["sys_count_pred"] if has_sys_count_head else [])
+            + (list(PROSE_LAYOUT_OUTPUT_NAMES) if has_prose_layout_head else [])
+        )
         enc_dyn_axes: Dict[str, Dict[int, str]] = {"image": {2: "height", 3: "width"}}
         for name in enc_kv_out_names:
             enc_dyn_axes[name] = {2: "n_mem"}
+        if has_prose_layout_head:
+            enc_dyn_axes["prose_heatmap"] = {2: "h8", 3: "w8"}
+            enc_dyn_axes["prose_boxes_norm"] = {1: "h8", 2: "w8"}
+            enc_dyn_axes["prose_orient_logits"] = {1: "h8", 2: "w8"}
 
         with torch.no_grad():
             torch.onnx.export(
@@ -3160,6 +3361,8 @@ def _export_dynamic_target(
         "has_text_mode_gate": has_text_mode_gate,
         "has_text_span_decoder": False,
         "has_sys_count_head": has_sys_count_head,
+        "has_prose_layout_head": has_prose_layout_head,
+        "prose_layout_outputs": list(PROSE_LAYOUT_OUTPUT_NAMES) if has_prose_layout_head else [],
         "exclude_encoder_conv_from_int8": bool(exclude_encoder_conv_from_int8),
     }
 
@@ -3175,6 +3378,7 @@ def _export_npu_target(
     npu_dec_t: int = 1,
     quantize: bool = True,
     export_sys_count_head: bool = True,
+    export_prose_head: bool = True,
 ) -> Dict[str, Any]:
     target_dir.mkdir(parents=True, exist_ok=True)
     h_st, w_st = int(npu_hw[0]), int(npu_hw[1])
@@ -3204,6 +3408,7 @@ def _export_npu_target(
         static_hw=(h_st, w_st),
         static_k_mem=eff_k_mem,
         export_sys_count_head=export_sys_count_head,
+        export_prose_head=export_prose_head,
     ).eval()
     dec_wrapper = UniOMRv2DecoderNPUONNX(
         model,
@@ -3219,6 +3424,7 @@ def _export_npu_target(
     dec_tmp_path = target_dir / "uni_omr_v2_decoder.onnx.tmp"
 
     has_sys_count_head = enc_wrapper.sys_count_head is not None
+    has_prose_layout_head = enc_wrapper.prose_layout_head is not None
     has_text_mode_gate = dec_wrapper.text_mode_gate is not None
     quant_format = "fp32"
     try:
@@ -3228,6 +3434,7 @@ def _export_npu_target(
             [f"cross_k_{i}" for i in range(n_dec)]
             + [f"cross_v_{i}" for i in range(n_dec)]
             + (["sys_count_pred"] if has_sys_count_head else [])
+            + (list(PROSE_LAYOUT_OUTPUT_NAMES) if has_prose_layout_head else [])
         )
         with torch.no_grad():
             torch.onnx.export(
@@ -3327,6 +3534,8 @@ def _export_npu_target(
         "has_text_mode_gate": has_text_mode_gate,
         "has_text_span_decoder": False,
         "has_sys_count_head": has_sys_count_head,
+        "has_prose_layout_head": has_prose_layout_head,
+        "prose_layout_outputs": list(PROSE_LAYOUT_OUTPUT_NAMES) if has_prose_layout_head else [],
     }
 
 
@@ -3381,6 +3590,7 @@ def export_all_targets(
     ckpt_vocab: Optional[List[str]] = None,
     webgpu_chunked_sdpa_q: int = 256,
     export_sys_count_head: bool = True,
+    export_prose_head: bool = True,
     exclude_encoder_conv_from_int8: bool = False,
 ) -> Dict[str, Any]:
     _assert_no_unsupported_iter15_flags(cfg, model=model)
@@ -3407,6 +3617,7 @@ def export_all_targets(
                 is_symmetric=is_symmetric,
                 dummy_hw=dummy_hw,
                 export_sys_count_head=export_sys_count_head,
+                export_prose_head=export_prose_head,
                 exclude_encoder_conv_from_int8=exclude_encoder_conv_from_int8,
             )
         elif target == "npu":
@@ -3421,6 +3632,7 @@ def export_all_targets(
                 npu_dec_t=npu_dec_t,
                 quantize=quantize,
                 export_sys_count_head=export_sys_count_head,
+                export_prose_head=export_prose_head,
             )
         elif target == "cpu":
             entry = _export_dynamic_target(
@@ -3437,6 +3649,7 @@ def export_all_targets(
                 is_symmetric=is_symmetric,
                 dummy_hw=dummy_hw,
                 export_sys_count_head=export_sys_count_head,
+                export_prose_head=export_prose_head,
                 exclude_encoder_conv_from_int8=exclude_encoder_conv_from_int8,
             )
         else:
@@ -3460,6 +3673,9 @@ def export_all_targets(
     _write_json_atomic(vocab_path, vocab_meta)
 
     has_sys_count_head = bool(export_sys_count_head) and (getattr(model, "sys_count_head", None) is not None)
+    has_prose_layout_head = bool(export_prose_head) and (
+        getattr(getattr(model, "encoder", None), "prose_layout_head", None) is not None
+    )
     cross_k_pack_heads, cross_k_pack_width = _cross_k_pack_dims(cfg)
     manifest: Dict[str, Any] = {
         "schema_version": 2,
@@ -3488,6 +3704,7 @@ def export_all_targets(
             and (getattr(model, "text_mode_gate", None) is not None),
             "has_text_span_decoder": bool(text_decoder_exported),
             "has_sys_count_head": has_sys_count_head,
+            **_prose_layout_head_meta(has_prose_layout_head),
             "mode_gate_conf_thresh": float(getattr(cfg, "mode_gate_conf_thresh", 0.75)),
             "music_vocab_end": int(cfg.resolved_music_vocab_end()),
             "text_vocab_size": int(getattr(cfg, "text_vocab_size", 0))
@@ -3528,7 +3745,7 @@ class UniOMRv2NpuStemRouterONNX(nn.Module):
         image: torch.Tensor,
         p90_luma: torch.Tensor,
         content_hw_px: torch.Tensor,
-    ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    ) -> Tuple[torch.Tensor, ...]:
         enc = self.enc
         h_st, w_st = self.static_hw
         h_p = h_st // 8
@@ -3536,7 +3753,17 @@ class UniOMRv2NpuStemRouterONNX(nn.Module):
         h_m = h_st // enc.patch_stride_h
         w_m = w_st // enc.patch_stride_w
 
-        feat_2d = enc._backbone_onnx(image)
+        if enc.prose_layout_head is not None:
+            feat_2d, p3 = enc._backbone_onnx(image, return_p3=True)
+            prose_outs: Tuple[torch.Tensor, ...] = _prose_layout_head_onnx(
+                enc.prose_layout_head,
+                p3,
+                static_hw=self.static_hw,
+                content_hw_px=content_hw_px,
+            )
+        else:
+            feat_2d = enc._backbone_onnx(image)
+            prose_outs = ()
         row_cos, row_sin = enc._axial_rope_onnx(w_p, None)
         col_cos, col_sin = enc._axial_rope_onnx(h_p, None)
         x = feat_2d.permute(0, 2, 3, 1).contiguous()
@@ -3619,6 +3846,8 @@ class UniOMRv2NpuStemRouterONNX(nn.Module):
         bg_q_proj = F.linear(r.bg_queries, r.bg_key_proj.weight.t())  # (1, M, D)
         bg_logits_all = torch.bmm(bg_q_proj, tokens_flat.transpose(1, 2)) / math.sqrt(enc.d_model)
         bg_logits_all = bg_logits_all - score_flat.unsqueeze(1)
+        if prose_outs:
+            return (tokens_flat, score_flat, bg_logits_all, effective_paper_f.flatten(1), *prose_outs)
         return tokens_flat, score_flat, bg_logits_all, effective_paper_f.flatten(1)
 
 
@@ -3961,6 +4190,7 @@ def export_v2_bundle(
     npu_dec_t: int = 4,
     dummy_hw: Tuple[int, int] = (128, 128),
     export_sys_count_head: bool = True,
+    export_prose_head: bool = True,
 ) -> Dict[str, Any]:
     """Export schema_version=3 unified bundle (opset-19 W4A16 WebGPU + opset-17 TopK/Loop-free INT8 NPU)."""
     import onnx
@@ -3971,6 +4201,7 @@ def export_v2_bundle(
         ckpt_path=Path(ckpt_path) if ckpt_path is not None else None,
         tiny_test=(ckpt_path is None),
         keep_sys_count_head=export_sys_count_head,
+        keep_prose_head=export_prose_head,
     )
     if strip_bd3 and hasattr(model, "bd3_repair_head"):
         model.bd3_repair_head = None
@@ -4018,9 +4249,11 @@ def export_v2_bundle(
                 static_hw=None,
                 static_k_mem=None,
                 export_sys_count_head=export_sys_count_head,
+                export_prose_head=export_prose_head,
             ).eval()
             dec_wrapper = UniOMRv2DecoderDynamicONNX(model).eval()
             has_sys_count_head = enc_wrapper.sys_count_head is not None
+            has_prose_layout_head_wg = enc_wrapper.prose_layout_head is not None
             has_text_mode_gate = dec_wrapper.text_mode_gate is not None
 
             enc_fp32 = wg_dir / "encoder_fp32.onnx"
@@ -4030,8 +4263,19 @@ def export_v2_bundle(
             try:
                 dummy_img = torch.rand(1, 3, dummy_hw[0], dummy_hw[1], dtype=torch.float32)
                 enc_kv_out = [f"cross_k_{i}" for i in range(n_dec)] + [f"cross_v_{i}" for i in range(n_dec)]
-                enc_out_names = enc_kv_out + (["sys_count_pred"] if has_sys_count_head else [])
-                enc_dyn = {"image": {2: "height", 3: "width"}, **{k: {2: "n_mem"} for k in enc_kv_out}}
+                enc_out_names = (
+                    enc_kv_out
+                    + (["sys_count_pred"] if has_sys_count_head else [])
+                    + (list(PROSE_LAYOUT_OUTPUT_NAMES) if has_prose_layout_head_wg else [])
+                )
+                enc_dyn: Dict[str, Dict[int, str]] = {
+                    "image": {2: "height", 3: "width"},
+                    **{k: {2: "n_mem"} for k in enc_kv_out},
+                }
+                if has_prose_layout_head_wg:
+                    enc_dyn["prose_heatmap"] = {2: "h8", 3: "w8"}
+                    enc_dyn["prose_boxes_norm"] = {1: "h8", 2: "w8"}
+                    enc_dyn["prose_orient_logits"] = {1: "h8", 2: "w8"}
                 with torch.no_grad():
                     torch.onnx.export(
                         enc_wrapper, (dummy_img,), str(enc_fp32),
@@ -4118,6 +4362,8 @@ def export_v2_bundle(
                 "head_dim": head_dim,
                 "has_text_mode_gate": has_text_mode_gate,
                 "has_sys_count_head": has_sys_count_head,
+                "has_prose_layout_head": has_prose_layout_head_wg,
+                "prose_layout_outputs": list(PROSE_LAYOUT_OUTPUT_NAMES) if has_prose_layout_head_wg else [],
             }
 
         elif target == "npu":
@@ -4133,12 +4379,19 @@ def export_v2_bundle(
             }
             stem_routers_map: Dict[str, str] = {}
             stem_paths: List[Path] = []
+            has_prose_layout_head_npu = False
             for bname, (bh, bw) in buckets.items():
                 enc_base = UniOMRv2EncoderONNX(
                     model, use_chunked_sdpa=True, static_hw=(bh, bw),
                     static_k_mem=max(npu_k_buckets), export_sys_count_head=export_sys_count_head,
+                    export_prose_head=export_prose_head,
                 ).eval()
+                has_prose_layout_head_npu = enc_base.prose_layout_head is not None
                 stem_mod = UniOMRv2NpuStemRouterONNX(enc_base, static_hw=(bh, bw)).eval()
+                stem_out_names = (
+                    ["tokens_flat", "score_flat", "bg_logits_all", "effective_paper"]
+                    + (list(PROSE_LAYOUT_OUTPUT_NAMES) if has_prose_layout_head_npu else [])
+                )
                 raw_p = npu_dir / f"npu_stem_router_{bname}_fp32.onnx"
                 q_p = npu_dir / f"npu_stem_router_{bname}_q.onnx"
                 out_p = npu_dir / f"npu_stem_router_{bname}.onnx"
@@ -4153,7 +4406,7 @@ def export_v2_bundle(
                             ),
                             str(raw_p),
                             input_names=["image", "p90_luma", "content_hw_px"],
-                            output_names=["tokens_flat", "score_flat", "bg_logits_all", "effective_paper"],
+                            output_names=stem_out_names,
                             dynamic_axes=None,
                             opset_version=int(opset_npu),
                             do_constant_folding=True,
@@ -4304,11 +4557,16 @@ def export_v2_bundle(
                 "head_dim": head_dim,
                 "has_text_mode_gate": has_text_mode_gate,
                 "has_sys_count_head": has_sys_count_head,
+                "has_prose_layout_head": has_prose_layout_head_npu,
+                "prose_layout_outputs": list(PROSE_LAYOUT_OUTPUT_NAMES) if has_prose_layout_head_npu else [],
             }
 
     vocab_meta = build_vocab_json_v2(cfg, ckpt_vocab=meta.get("vocab"), text_decoder_exported=False)
     _write_json_atomic(out_dir / "vocab.json", vocab_meta)
 
+    has_prose_layout_head = bool(export_prose_head) and (
+        getattr(getattr(model, "encoder", None), "prose_layout_head", None) is not None
+    )
     manifest: Dict[str, Any] = {
         "schema_version": 3,
         "arch": "uni_omr_v2",
@@ -4336,6 +4594,7 @@ def export_v2_bundle(
             "mtp_k": mtp_k,
             "max_mem_tokens": int(cfg.max_mem_tokens),
             "aniso_patch_merger": bool(getattr(cfg, "aniso_patch_merger", False)),
+            **_prose_layout_head_meta(has_prose_layout_head),
         },
         "targets": target_entries,
     }
@@ -4364,6 +4623,12 @@ def main() -> None:
         action=argparse.BooleanOptionalAction,
         default=True,
         help="Emit scalar sys_count_pred from UniOMRv2EncoderONNX when model.sys_count_head exists (default: True).",
+    )
+    parser.add_argument(
+        "--export-prose-head",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Emit ProseLayoutHead outputs (prose_heatmap, prose_boxes_norm, prose_orient_logits) when model.encoder.prose_layout_head exists (default: True).",
     )
     parser.add_argument(
         "--exclude-encoder-conv-from-int8",
@@ -4398,6 +4663,7 @@ def main() -> None:
         preset=args.preset,
         tiny_test=args.tiny_test,
         keep_sys_count_head=args.export_sys_count_head,
+        keep_prose_head=args.export_prose_head,
     )
     if args.strip_bd3 and hasattr(model, "bd3_repair_head"):
         model.bd3_repair_head = None
@@ -4428,6 +4694,7 @@ def main() -> None:
         ckpt_vocab=meta.get("vocab"),
         webgpu_chunked_sdpa_q=args.webgpu_chunked_sdpa_q,
         export_sys_count_head=args.export_sys_count_head,
+        export_prose_head=args.export_prose_head,
         exclude_encoder_conv_from_int8=args.exclude_encoder_conv_from_int8,
     )
 

@@ -75,17 +75,54 @@ class _DWResBlock(nn.Module):
         return x + self.act(self.norm(self.pw(self.dw(x))))
 
 
+class _AnisoStripResBlock(nn.Module):
+    """Anisotropic horizontal + vertical strip residual block (rank <= 4 ONNX-safe).
+
+    Captures wide horizontal text banners (title, subtitle, copyright_footer, tempo_prose)
+    and tall 90/270-deg rotated vertical text regions (part_label, rotated pages) in a
+    single lightweight depthwise-separable block.
+    """
+
+    def __init__(self, channels: int, kernel_size: int = 9, dilation: int = 2) -> None:
+        super().__init__()
+        pad = ((kernel_size - 1) // 2) * dilation
+        self.dw_h = nn.Conv2d(
+            channels,
+            channels,
+            kernel_size=(1, kernel_size),
+            padding=(0, pad),
+            dilation=(1, dilation),
+            groups=channels,
+            bias=False,
+        )
+        self.dw_v = nn.Conv2d(
+            channels,
+            channels,
+            kernel_size=(kernel_size, 1),
+            padding=(pad, 0),
+            dilation=(dilation, 1),
+            groups=channels,
+            bias=False,
+        )
+        self.pw = nn.Conv2d(channels, channels, kernel_size=1, bias=False)
+        self.norm = _ChannelLayerNorm2d(channels)
+        self.act = nn.SiLU(inplace=True)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return x + self.act(self.norm(self.pw(self.dw_h(x) + self.dw_v(x))))
+
+
 class ProseLayoutHead(nn.Module):
     """Detached 11-class oriented CenterNet-style layout head (<0.4M params).
 
-    Parameter budget (default `in_channels=320, hidden_channels=128`):
-      ~99k parameters (< 0.4M cap, < 0.4 MB FP32 / < 0.2 MB FP16 ONNX).
+    Parameter budget (default `in_channels=320, hidden_channels=160`):
+      ~221k parameters (< 0.4M cap, < 0.9 MB FP32 / < 0.45 MB FP16 ONNX).
     """
 
     def __init__(
         self,
         in_channels: int = 320,
-        hidden_channels: int = 128,
+        hidden_channels: int = 160,
         num_classes: int = len(PROSE_CLASSES),
         num_orientations: int = len(ORIENTATION_CLASSES),
         detach_input: bool = True,
@@ -109,14 +146,19 @@ class ProseLayoutHead(nn.Module):
         )
         self.block1 = _DWResBlock(self.hidden_channels, kernel_size=3, dilation=1)
         self.block2 = _DWResBlock(self.hidden_channels, kernel_size=5, dilation=1)
-        self.block3 = _DWResBlock(self.hidden_channels, kernel_size=3, dilation=2)
+        self.block3 = _AnisoStripResBlock(self.hidden_channels, kernel_size=9, dilation=2)
+        self.block4 = _DWResBlock(self.hidden_channels, kernel_size=3, dilation=4)
+
+        # Decoupled classification vs regression towers (prevents cls/box gradient conflict)
+        self.hm_tower = _DWResBlock(self.hidden_channels, kernel_size=3, dilation=1)
+        self.reg_tower = _DWResBlock(self.hidden_channels, kernel_size=3, dilation=1)
 
         self.heatmap_head = nn.Conv2d(self.hidden_channels, self.num_classes, kernel_size=1)
         self.box_head = nn.Conv2d(self.hidden_channels, 4, kernel_size=1)
         self.orient_head = nn.Conv2d(self.hidden_channels, self.num_orientations, kernel_size=1)
 
-        # Focal-loss prior bias (~0.1 foreground probability at init)
-        nn.init.constant_(self.heatmap_head.bias, -2.19)
+        # Focal-loss prior bias (~0.018 foreground probability at init; avoids step-1 neg_loss shock)
+        nn.init.constant_(self.heatmap_head.bias, -4.0)
         nn.init.zeros_(self.box_head.bias)
         nn.init.zeros_(self.orient_head.bias)
 
@@ -152,13 +194,18 @@ class ProseLayoutHead(nn.Module):
         feat = self.block1(feat)
         feat = self.block2(feat)
         feat = self.block3(feat)
+        feat = self.block4(feat)
 
-        raw_heatmap = self.heatmap_head(feat)  # [B, 11, H3, W3]
+        hm_feat = self.hm_tower(feat)
+        reg_feat = self.reg_tower(feat)
+
+        raw_heatmap = self.heatmap_head(hm_feat)  # [B, 11, H3, W3]
         neg_fill = torch.full_like(raw_heatmap, -1e4)
         heatmap = torch.where(valid_mask, raw_heatmap, neg_fill)
 
-        # Decode anchor-free (dl, dt, dr, db) in /8 cells -> pixel coords -> normalize strictly by (w_content_px, h_content_px)
-        raw_ltrb = F.softplus(self.box_head(feat).float()) * 8.0  # [B, 4, H3, W3] in px
+        # Log-space anchor-free (dl, dt, dr, db) in /8 cells -> pixel coords -> normalize strictly by (w_content_px, h_content_px)
+        # exp(clamp(z, -4.0, 4.5)) * 8.0 spans ~0.15 px to ~720 px per side with scale-invariant relative gradients.
+        raw_ltrb = torch.exp(self.box_head(reg_feat).float().clamp(-4.0, 4.5)) * 8.0  # [B, 4, H3, W3] in px
         cx_px = (torch.arange(w3, device=device, dtype=torch.float32).view(1, 1, w3) + 0.5) * 8.0
         cy_px = (torch.arange(h3, device=device, dtype=torch.float32).view(1, h3, 1) + 0.5) * 8.0
 
@@ -174,7 +221,7 @@ class ProseLayoutHead(nn.Module):
         valid_hw1 = valid_mask.squeeze(1).unsqueeze(-1)  # [B, H3, W3, 1]
         boxes_norm = torch.where(valid_hw1, boxes_norm, torch.zeros_like(boxes_norm))
 
-        orient_logits = self.orient_head(feat).permute(0, 2, 3, 1).contiguous()  # [B, H3, W3, 3]
+        orient_logits = self.orient_head(reg_feat).permute(0, 2, 3, 1).contiguous()  # [B, H3, W3, 3]
         return heatmap, boxes_norm, orient_logits, valid_mask
 
     def forward(
@@ -245,13 +292,40 @@ def decode_prose_boxes(
     return results
 
 
+def _generalized_box_iou_loss(pred: torch.Tensor, target: torch.Tensor) -> torch.Tensor:
+    """Elementwise Generalized IoU loss ``1 - GIoU`` for `[N, 4]` `(x0, y0, x1, y1)` boxes."""
+    px0, py0, px1, py1 = pred.unbind(dim=-1)
+    tx0, ty0, tx1, ty1 = target.unbind(dim=-1)
+
+    p_area = (px1 - px0).clamp(min=0.0) * (py1 - py0).clamp(min=0.0)
+    t_area = (tx1 - tx0).clamp(min=0.0) * (ty1 - ty0).clamp(min=0.0)
+
+    ix0 = torch.maximum(px0, tx0)
+    iy0 = torch.maximum(py0, ty0)
+    ix1 = torch.minimum(px1, tx1)
+    iy1 = torch.minimum(py1, ty1)
+    inter = (ix1 - ix0).clamp(min=0.0) * (iy1 - iy0).clamp(min=0.0)
+    union = (p_area + t_area - inter).clamp(min=1e-7)
+    iou = inter / union
+
+    cx0 = torch.minimum(px0, tx0)
+    cy0 = torch.minimum(py0, ty0)
+    cx1 = torch.maximum(px1, tx1)
+    cy1 = torch.maximum(py1, ty1)
+    c_area = ((cx1 - cx0).clamp(min=0.0) * (cy1 - cy0).clamp(min=0.0)).clamp(min=1e-7)
+    giou = iou - (c_area - union) / c_area
+    return (1.0 - giou).clamp(min=0.0, max=2.0)
+
+
 def compute_prose_layout_loss(
     out: Dict[str, torch.Tensor],
     targets: Dict[str, torch.Tensor],
     box_weight: float = 2.0,
     orient_weight: float = 0.5,
+    giou_weight: float = 1.0,
+    l1_weight: float = 2.0,
 ) -> Dict[str, torch.Tensor]:
-    """CenterNet penalty-reduced focal loss + L1 box loss + orientation CE loss."""
+    """CenterNet penalty-reduced focal loss + scale-invariant GIoU/L1 box loss + orientation CE loss."""
     heatmap = out["heatmap"].float()
     boxes_norm = out["boxes_norm"].float()
     orient_logits = out["orient_logits"].float()
@@ -261,6 +335,8 @@ def compute_prose_layout_loss(
     gt_boxes = targets["boxes_norm"].to(device=heatmap.device, dtype=torch.float32)
     gt_orient = targets["orient_idx"].to(device=heatmap.device, dtype=torch.long)
     pos_mask = targets["pos_mask"].to(device=heatmap.device, dtype=torch.bool)  # [B, H3, W3]
+    reg_mask = targets.get("reg_mask", pos_mask).to(device=heatmap.device, dtype=torch.bool)
+    reg_weights_raw = targets.get("reg_weights")
 
     probs = torch.sigmoid(heatmap).clamp(1e-6, 1.0 - 1e-6)
     pos_inds = gt_hm.eq(1.0).float() * valid_mask
@@ -272,17 +348,132 @@ def compute_prose_layout_loss(
     num_pos = pos_inds.sum().clamp(min=1.0)
     hm_loss = (pos_loss.sum() + neg_loss.sum()) / num_pos
 
-    if pos_mask.any():
-        box_loss = F.l1_loss(boxes_norm[pos_mask], gt_boxes[pos_mask], reduction="mean")
-        orient_loss = F.cross_entropy(orient_logits[pos_mask], gt_orient[pos_mask], reduction="mean")
+    if reg_mask.any():
+        pred_b = boxes_norm[reg_mask]
+        targ_b = gt_boxes[reg_mask]
+        per_box_l1 = F.l1_loss(pred_b, targ_b, reduction="none").mean(dim=-1)
+        per_box_giou = _generalized_box_iou_loss(pred_b, targ_b)
+        per_box_orient = F.cross_entropy(orient_logits[reg_mask], gt_orient[reg_mask], reduction="none")
+        if reg_weights_raw is not None:
+            w = reg_weights_raw.to(device=heatmap.device, dtype=torch.float32)[reg_mask].clamp(min=1e-4)
+            w_sum = w.sum().clamp(min=1e-4)
+            l1_loss = (per_box_l1 * w).sum() / w_sum
+            giou_loss = (per_box_giou * w).sum() / w_sum
+            orient_loss = (per_box_orient * w).sum() / w_sum
+        else:
+            l1_loss = per_box_l1.mean()
+            giou_loss = per_box_giou.mean()
+            orient_loss = per_box_orient.mean()
+        box_loss = float(giou_weight) * giou_loss + float(l1_weight) * l1_loss
     else:
+        giou_loss = boxes_norm.sum() * 0.0
+        l1_loss = boxes_norm.sum() * 0.0
         box_loss = boxes_norm.sum() * 0.0
         orient_loss = orient_logits.sum() * 0.0
 
-    total_loss = hm_loss + box_weight * box_loss + orient_weight * orient_loss
+    total_loss = hm_loss + float(box_weight) * box_loss + float(orient_weight) * orient_loss
     return {
         "total_loss": total_loss,
         "heatmap_loss": hm_loss,
         "box_loss": box_loss,
+        "giou_loss": giou_loss,
+        "l1_loss": l1_loss,
         "orient_loss": orient_loss,
+    }
+
+
+def _box_iou_py(a: List[float], b: List[float]) -> float:
+    x0 = max(float(a[0]), float(b[0]))
+    y0 = max(float(a[1]), float(b[1]))
+    x1 = min(float(a[2]), float(b[2]))
+    y1 = min(float(a[3]), float(b[3]))
+    inter = max(0.0, x1 - x0) * max(0.0, y1 - y0)
+    if inter <= 0.0:
+        return 0.0
+    area_a = max(0.0, float(a[2]) - float(a[0])) * max(0.0, float(a[3]) - float(a[1]))
+    area_b = max(0.0, float(b[2]) - float(b[0])) * max(0.0, float(b[3]) - float(b[1]))
+    return inter / max(area_a + area_b - inter, 1e-9)
+
+
+def compute_prose_recall_metrics(
+    preds_batch: List[List[Dict[str, object]]],
+    gt_batch: List[List[Dict[str, object]]],
+    iou_thresh: float = 0.5,
+) -> Dict[str, object]:
+    """Compute overall and per-class Recall@IoU, Precision@IoU, orientation accuracy, and pn->comp confusions."""
+    per_cls_gt: Dict[str, int] = {c: 0 for c in PROSE_CLASSES}
+    per_cls_hit: Dict[str, int] = {c: 0 for c in PROSE_CLASSES}
+    per_cls_agn_hit: Dict[str, int] = {c: 0 for c in PROSE_CLASSES}
+
+    tot_gt = 0
+    tot_pred = 0
+    tot_cls_hit = 0
+    tot_agn_hit = 0
+    tot_pred_matched = 0
+    orient_tot = 0
+    orient_ok = 0
+    pn_gt = 0
+    pn_to_comp = 0
+
+    for preds, gts in zip(preds_batch, gt_batch):
+        tot_pred += len(preds)
+        used_pred_agn = set()
+        for gt in gts:
+            cls_name = str(gt["cls"])
+            gb = [float(v) for v in gt["bbox"]]  # type: ignore[index]
+            gt_orient = int(gt.get("orientation_deg", 0))
+            tot_gt += 1
+            if cls_name in per_cls_gt:
+                per_cls_gt[cls_name] += 1
+            if cls_name == "page_number":
+                pn_gt += 1
+
+            best_same_iou = 0.0
+            best_agn_iou = 0.0
+            best_agn_idx = -1
+            for pi, p in enumerate(preds):
+                pb = [float(v) for v in p["bbox"]]  # type: ignore[index]
+                iv = _box_iou_py(gb, pb)
+                if str(p["cls"]) == cls_name and iv > best_same_iou:
+                    best_same_iou = iv
+                if iv > best_agn_iou:
+                    best_agn_iou = iv
+                    best_agn_idx = pi
+
+            if best_same_iou >= iou_thresh:
+                tot_cls_hit += 1
+                if cls_name in per_cls_hit:
+                    per_cls_hit[cls_name] += 1
+            if best_agn_iou >= iou_thresh and best_agn_idx >= 0:
+                tot_agn_hit += 1
+                if cls_name in per_cls_agn_hit:
+                    per_cls_agn_hit[cls_name] += 1
+                used_pred_agn.add(best_agn_idx)
+                mp = preds[best_agn_idx]
+                orient_tot += 1
+                if int(mp.get("orientation_deg", 0)) == gt_orient:
+                    orient_ok += 1
+                if cls_name == "page_number" and str(mp["cls"]) == "composer":
+                    pn_to_comp += 1
+        tot_pred_matched += len(used_pred_agn)
+
+    per_class_recall: Dict[str, float] = {}
+    per_class_agn_recall: Dict[str, float] = {}
+    for c in PROSE_CLASSES:
+        if per_cls_gt[c] > 0:
+            per_class_recall[c] = round(per_cls_hit[c] / per_cls_gt[c], 4)
+            per_class_agn_recall[c] = round(per_cls_agn_hit[c] / per_cls_gt[c], 4)
+
+    return {
+        "n_gt": tot_gt,
+        "n_pred": tot_pred,
+        "class_aware_recall": round(tot_cls_hit / max(1, tot_gt), 4),
+        "class_agnostic_recall": round(tot_agn_hit / max(1, tot_gt), 4),
+        "precision": round(tot_pred_matched / max(1, tot_pred), 4),
+        "orient_acc": round(orient_ok / max(1, orient_tot), 4) if orient_tot > 0 else 1.0,
+        "pn_gt": pn_gt,
+        "pn_to_comp": pn_to_comp,
+        "per_class_gt": {c: per_cls_gt[c] for c in PROSE_CLASSES if per_cls_gt[c] > 0},
+        "per_class_recall": per_class_recall,
+        "per_class_agn_recall": per_class_agn_recall,
     }

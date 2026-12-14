@@ -136,8 +136,10 @@ const els = {
   statElapsed: document.getElementById('stat-elapsed'),
   btnDownloadMscz: document.getElementById('btn-download-mscz'),
   btnDownloadXml: document.getElementById('btn-download-xml'),
+  btnDownloadOcrJson: document.getElementById('btn-download-ocr-json'),
   msczSize: document.getElementById('mscz-size'),
   xmlSize: document.getElementById('xml-size'),
+  ocrJsonSize: document.getElementById('ocr-json-size'),
   bekernDetails: document.getElementById('bekern-details'),
   bekernSummaryMeta: document.getElementById('bekern-summary-meta'),
   bekernText: document.getElementById('bekern-text'),
@@ -187,6 +189,9 @@ const state = {
   lastMsczBytes: null,
   lastMusicXml: null,
   lastConfidence: null,
+  lastOcrRegions: [],
+  lastProseBoxes: [],
+  lastPacketDocuments: null,
   pdfjsLib: null,
   pdfjsPromise: null,
 };
@@ -207,6 +212,11 @@ window.__smcGetResult = () => ({
   musicXmlLength: state.lastMusicXml ? state.lastMusicXml.length : 0,
   musicXmlHead: state.lastMusicXml ? state.lastMusicXml.slice(0, 120) : '',
   bekern: els.bekernText.value,
+  ocrRegionsCount: Array.isArray(state.lastOcrRegions) ? state.lastOcrRegions.length : 0,
+  ocrRegions: state.lastOcrRegions || [],
+  proseBoxesCount: Array.isArray(state.lastProseBoxes) ? state.lastProseBoxes.length : 0,
+  packetDocumentsCount: Array.isArray(state.lastPacketDocuments) ? state.lastPacketDocuments.length : 0,
+  packetDocuments: state.lastPacketDocuments || null,
 });
 
 function setBadge(el, text, kind = 'muted') {
@@ -436,7 +446,10 @@ function initWorker() {
       }
 
       case 'page-done':
-      case 'compile-done': {
+      case 'compile-done':
+      case 'ocr-regions-done':
+      case 'ocr-crop-done':
+      case 'split-packet-done': {
         const req = state.pendingRequests.get(msg.requestId);
         if (req) {
           state.pendingRequests.delete(msg.requestId);
@@ -571,6 +584,65 @@ function workerCompileMusicXml(musicXml, title) {
       title,
     });
   });
+}
+
+function workerSplitPacketPages(pages, opts = {}) {
+  const requestId = state.nextRequestId++;
+  return new Promise((resolve, reject) => {
+    state.pendingRequests.set(requestId, { resolve, reject });
+    state.worker.postMessage({
+      type: 'split-packet-pages',
+      requestId,
+      pages,
+      opts,
+    });
+  });
+}
+
+function buildPacketPageDescriptor(pageRes, pageIdx, pageHeightPx) {
+  const bekernStr = String(pageRes?.bekern || '').trim();
+  const tokens = bekernStr ? bekernStr.split(/\s+/) : [];
+  let measureCount = 0;
+  let lastBar = null;
+  for (const tok of tokens) {
+    if (tok.startsWith('bar') && tok !== 'bar-rest') {
+      measureCount += 1;
+      lastBar = tok;
+    }
+  }
+  const systems = Number(pageRes?.systems || 0);
+  return {
+    page_index: pageIdx - 1,
+    staff_count: systems > 0 ? systems : (tokens.length > 0 ? 1 : 0),
+    tokens,
+    bekern: bekernStr,
+    prose_boxes: Array.isArray(pageRes?.prose_boxes) ? pageRes.prose_boxes : [],
+    ocr_regions: Array.isArray(pageRes?.ocr_regions) ? pageRes.ocr_regions : [],
+    page_height_px: Number(pageHeightPx || 1000),
+    measure_count: measureCount,
+    last_bar: lastBar,
+  };
+}
+
+function updateOcrRegionsUi(ocrRegions, proseBoxes = [], packetDocuments = null) {
+  state.lastOcrRegions = Array.isArray(ocrRegions) ? ocrRegions : [];
+  state.lastProseBoxes = Array.isArray(proseBoxes) ? proseBoxes : [];
+  state.lastPacketDocuments = Array.isArray(packetDocuments) ? packetDocuments : null;
+  if (!els.btnDownloadOcrJson) return;
+
+  const nRegions = state.lastOcrRegions.length;
+  const nDocs = state.lastPacketDocuments ? state.lastPacketDocuments.length : 0;
+  const shouldShow = nRegions > 0 || nDocs > 1;
+  els.btnDownloadOcrJson.classList.toggle('hidden', !shouldShow);
+  els.btnDownloadOcrJson.disabled = !shouldShow;
+  if (shouldShow && els.ocrJsonSize) {
+    const docTag = nDocs > 1 ? ` · ${nDocs} split documents` : '';
+    const payload = state.lastPacketDocuments
+      ? { ocr_regions: state.lastOcrRegions, documents: state.lastPacketDocuments }
+      : { ocr_regions: state.lastOcrRegions };
+    const bytes = new TextEncoder().encode(JSON.stringify(payload)).length;
+    els.ocrJsonSize.textContent = `${nRegions} OCR region${nRegions === 1 ? '' : 's'}${docTag} · ${formatBytes(bytes)}`;
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -994,6 +1066,9 @@ async function runConversion() {
 
   try {
     const pageBekerns = [];
+    const packetPages = [];
+    const allOcrRegions = [];
+    const allProseBoxes = [];
     const allMeasures = [];
     const allFlagged = [];
     let prevTailState = null;
@@ -1002,6 +1077,7 @@ async function runConversion() {
     let totalDecodeMs = 0;
     let anyLoopStopped = false;
     renderConfidenceOverlay(null);
+    updateOcrRegionsUi([], [], null);
 
     for (let pageIdx = 1; pageIdx <= pageCount; pageIdx++) {
       if (state.cancelRequested) break;
@@ -1094,6 +1170,11 @@ async function runConversion() {
       if (pageRes.bekern && pageRes.bekern.trim()) {
         pageBekerns.push(pageRes.bekern.trim());
       }
+      const pageProse = Array.isArray(pageRes.prose_boxes) ? pageRes.prose_boxes : [];
+      const pageOcr = Array.isArray(pageRes.ocr_regions) ? pageRes.ocr_regions : [];
+      for (const b of pageProse) allProseBoxes.push({ ...b, page_index: pageIdx - 1 });
+      for (const r of pageOcr) allOcrRegions.push({ ...r, page_index: pageIdx - 1 });
+      packetPages.push(buildPacketPageDescriptor(pageRes, pageIdx, targetH));
       if (pageRes.confidence && Array.isArray(pageRes.confidence.measures)) {
         for (const m of pageRes.confidence.measures) allMeasures.push(m);
         for (const f of pageRes.confidence.flagged || []) allFlagged.push(f);
@@ -1115,6 +1196,23 @@ async function runConversion() {
       setProgress(0, 'Cancelled by user.', 'Cancelled');
       return;
     }
+
+    // Multi-page PDF packet splitting (OCR-free boundary detection + ocr_regions aggregation)
+    let packetDocuments = null;
+    let finalOcrRegions = allOcrRegions;
+    if (pageCount > 1 && packetPages.length > 1) {
+      try {
+        const splitMsg = await workerSplitPacketPages(packetPages);
+        const docs = splitMsg?.result?.documents;
+        if (Array.isArray(docs) && docs.length > 0) {
+          packetDocuments = docs;
+          finalOcrRegions = docs.flatMap((d) => (Array.isArray(d.ocr_regions) ? d.ocr_regions : []));
+        }
+      } catch (splitErr) {
+        console.warn('[packet-splitter] skipped:', splitErr?.message || splitErr);
+      }
+    }
+    updateOcrRegionsUi(finalOcrRegions, allProseBoxes, packetDocuments);
 
     // Stitch multi-page bekern+ / bekern-full outputs cleanly (stripping duplicate
     // <schema:full> / <score_meta> headers on pages 2..N to match PyTorch parity).
@@ -1967,6 +2065,21 @@ els.btnDownloadXml.addEventListener('click', () => {
   const stem = (state.loadedFileStem || 'score').replace(/[^a-zA-Z0-9._-]+/g, '_');
   triggerDownload(state.lastMusicXml, `${stem}.musicxml`, 'application/vnd.recordare.musicxml+xml');
 });
+
+if (els.btnDownloadOcrJson) {
+  els.btnDownloadOcrJson.addEventListener('click', () => {
+    const hasRegions = Array.isArray(state.lastOcrRegions) && state.lastOcrRegions.length > 0;
+    const hasDocs = Array.isArray(state.lastPacketDocuments) && state.lastPacketDocuments.length > 1;
+    if (!hasRegions && !hasDocs) return;
+    const stem = (state.loadedFileStem || 'score').replace(/[^a-zA-Z0-9._-]+/g, '_');
+    const payload = {
+      ocr_regions: state.lastOcrRegions || [],
+      prose_boxes: state.lastProseBoxes || [],
+      ...(state.lastPacketDocuments ? { documents: state.lastPacketDocuments } : {}),
+    };
+    triggerDownload(JSON.stringify(payload, null, 2), `${stem}_ocr_regions.json`, 'application/json');
+  });
+}
 
 els.btnRecompile.addEventListener('click', async () => {
   if (state.running) return;

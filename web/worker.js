@@ -46,7 +46,7 @@ import {
 } from './model_store.js';
 import { aggregateMeasureConfidence, computeTokenEntropy } from './confidence_overlay.js';
 import { BarAnchorMonitor, runBarKvRewind, remainingBeatForbiddenIds } from './bar_kv_rewind.js';
-import { emitOcrRegions, extractCleanOcrCrop } from './ocr_regions.js';
+import { decodeProseLayoutOutputs, emitOcrRegions, extractCleanOcrCrop } from './ocr_regions.js';
 import { splitAndStitchPacketPages } from './packet_splitter.js';
 import {
   planTwoModeBands,
@@ -56,6 +56,7 @@ import {
 } from './band_tiler.js';
 
 export {
+  decodeProseLayoutOutputs,
   emitOcrRegions,
   extractCleanOcrCrop,
   splitAndStitchPacketPages,
@@ -4255,6 +4256,7 @@ async function handleRecognizePage(msg, queuedCancelEpoch = state.cancelEpoch) {
     let rawDecodeTokens = 0;
     let decodeSteps = 0;
     let expectedSysCount = null;
+    let decodedProseBoxes = [];
     const decodeStart = performance.now();
 
     self.postMessage({
@@ -4362,6 +4364,7 @@ async function handleRecognizePage(msg, queuedCancelEpoch = state.cancelEpoch) {
           ort,
           vocabSize,
           idToToken,
+          contentHwPx: [height, width],
           onProgress: v2Progress,
           shouldCancel: isCancelled,
         })
@@ -4382,6 +4385,7 @@ async function handleRecognizePage(msg, queuedCancelEpoch = state.cancelEpoch) {
           headDim,
           vocabSize,
           idToToken,
+          contentHwPx: [height, width],
           onProgress: v2Progress,
           shouldCancel: isCancelled,
         });
@@ -4391,6 +4395,7 @@ async function handleRecognizePage(msg, queuedCancelEpoch = state.cancelEpoch) {
         return;
       }
 
+      decodedProseBoxes = Array.isArray(v2Res.prose_boxes) ? v2Res.prose_boxes : [];
       decodeSteps = Number(v2Res.steps || 0);
       rawDecodeTokens = Number(v2Res.rawTokens || v2Res.tokenIds.length || 0);
       const v2Entropies = Array.isArray(v2Res.tokenEntropies) ? v2Res.tokenEntropies : [];
@@ -4435,6 +4440,10 @@ async function handleRecognizePage(msg, queuedCancelEpoch = state.cancelEpoch) {
     const tailState = extractPageTailState(sanitizedBekern);
     const finalTokenCount = sanitizedBekern ? sanitizedBekern.split(/\s+/).length : 0;
     const finalSystemCount = finalTokenCount > 0 ? sanitizedBekern.split('<sys>').length : 0;
+    const ocrRegions =
+      decodedProseBoxes.length > 0 || guardedFinalTokens.length > 0
+        ? emitOcrRegions(decodedProseBoxes, guardedFinalTokens, null, [height, width])
+        : [];
     const effectiveGenTokens = Math.max(rawDecodeTokens, finalTokenCount);
     const decodeMs = performance.now() - decodeStart;
     const tokPerSec = effectiveGenTokens / Math.max(0.001, decodeMs / 1000);
@@ -4468,6 +4477,8 @@ async function handleRecognizePage(msg, queuedCancelEpoch = state.cancelEpoch) {
       tokens: finalTokenCount,
       systems: finalSystemCount,
       confidence,
+      prose_boxes: decodedProseBoxes,
+      ocr_regions: ocrRegions,
       stoppedByLoop,
       tokPerSec,
       encodeMs,
@@ -4663,6 +4674,13 @@ if (typeof self !== 'undefined') {
       .catch((err) => {
         console.error('Worker message handler error:', err);
         sendWorkerLog('error', err?.message || String(err), { msgType: msg.type, stack: err?.stack });
+        if (msg.requestId !== undefined) {
+          self.postMessage({
+            type: 'error',
+            requestId: msg.requestId,
+            message: err?.message || String(err),
+          });
+        }
       });
   };
 }

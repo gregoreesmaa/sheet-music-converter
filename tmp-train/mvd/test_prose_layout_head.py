@@ -17,6 +17,7 @@ from prose_layout_head import (  # noqa: E402
     PROSE_CLASSES,
     ProseLayoutHead,
     compute_prose_layout_loss,
+    compute_prose_recall_metrics,
     decode_prose_boxes,
 )
 from prose_layout_gt import (  # noqa: E402
@@ -174,4 +175,74 @@ def test_prose_layout_gt_schema_and_targets():
     out = head(p3, content_hw_px=torch.tensor([[800, 640]]))
     losses = compute_prose_layout_loss(out, targets)
     assert torch.isfinite(losses["total_loss"])
+    assert torch.isfinite(losses["giou_loss"])
+    assert targets["reg_mask"].sum().item() >= targets["pos_mask"].sum().item()
     losses["total_loss"].backward()
+
+
+def test_prose_layout_head_onnx_tuple_and_param_budget():
+    head = ProseLayoutHead(in_channels=320)
+    param_count = sum(p.numel() for p in head.parameters())
+    assert 100_000 < param_count < 400_000, f"Unexpected param_count={param_count}"
+    p3 = torch.randn(2, 320, 48, 36)
+    chw = torch.tensor([[360.0, 280.0], [384.0, 288.0]])
+    out_dict = head(p3, content_hw_px=chw)
+    assert set(out_dict.keys()) == {"heatmap", "boxes_norm", "orient_logits", "valid_mask"}
+    hm, boxes, orient = head.forward_onnx_tuple(p3, content_hw_px=chw)
+    assert hm.shape == (2, 11, 48, 36)
+    assert boxes.shape == (2, 48, 36, 4)
+    assert orient.shape == (2, 48, 36, 3)
+    assert torch.equal(hm, out_dict["heatmap"])
+    assert torch.equal(boxes, out_dict["boxes_norm"])
+    assert torch.equal(orient, out_dict["orient_logits"])
+
+
+def test_prose_layout_head_tiny_synthetic_batch_converges_to_recall_1():
+    """Verify forward/backward convergence on a synthetic batch with wide title, tiny page_number, and 90-deg part_label."""
+    torch.manual_seed(7)
+    head = ProseLayoutHead(in_channels=64, hidden_channels=64)
+    assert sum(p.numel() for p in head.parameters()) < 400_000
+
+    # Fixed synthetic /8 feature map (256x256 px -> 32x32 grid) with distinct localized signals
+    h_px, w_px = 256.0, 256.0
+    content_hw = torch.tensor([[h_px, w_px]], dtype=torch.float32)
+    raw_items = [
+        {"tag": "Title", "bbox_px": [32, 16, 224, 48], "orientation_deg": 0},         # wide 192x32 banner
+        {"tag": "PartName", "bbox_px": [8, 96, 32, 200], "orientation_deg": 90},      # tall rotated 24x104
+        {"tag": "PageNumber", "bbox_px": [224, 16, 244, 34], "orientation_deg": 0},   # tiny 20x18 box
+    ]
+    gt_boxes = extract_prose_gt_boxes(raw_items, content_hw_px=(h_px, w_px))
+    targets = build_centernet_targets([gt_boxes], h3=32, w3=32, content_hw_px=content_hw)
+
+    p3 = torch.randn(1, 64, 32, 32) * 0.1
+    # Inject weak spatial cues at box regions so a conv head can distinguish them cleanly
+    p3[0, 0:8, 2:6, 4:28] += 1.5     # title region
+    p3[0, 8:16, 12:25, 1:4] += 1.5   # part_label region
+    p3[0, 16:24, 2:5, 28:31] += 1.5  # page_number region
+
+    opt = torch.optim.AdamW(head.parameters(), lr=5e-3, weight_decay=0.0)
+    init_loss = None
+    final_loss = None
+    for _ in range(120):
+        opt.zero_grad()
+        out = head(p3, content_hw_px=content_hw)
+        losses = compute_prose_layout_loss(out, targets)
+        if init_loss is None:
+            init_loss = float(losses["total_loss"].item())
+        losses["total_loss"].backward()
+        opt.step()
+        final_loss = float(losses["total_loss"].item())
+
+    assert init_loss is not None and final_loss is not None
+    assert final_loss < init_loss * 0.1, f"Loss did not converge: init={init_loss:.4f}, final={final_loss:.4f}"
+
+    head.eval()
+    with torch.no_grad():
+        out = head(p3, content_hw_px=content_hw)
+    dets = decode_prose_boxes(out["heatmap"], out["boxes_norm"], out["orient_logits"], score_thresh=0.35, topk=16)
+    metrics = compute_prose_recall_metrics(dets, [gt_boxes], iou_thresh=0.5)
+    assert metrics["class_aware_recall"] == 1.0, f"Expected Recall@0.5=1.0, got {metrics}"
+    assert metrics["class_agnostic_recall"] == 1.0
+    assert metrics["orient_acc"] == 1.0
+    assert metrics["pn_to_comp"] == 0
+    assert metrics["per_class_recall"] == {"title": 1.0, "part_label": 1.0, "page_number": 1.0}

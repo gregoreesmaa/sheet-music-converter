@@ -3524,6 +3524,8 @@ def forward_and_loss_v2(
     prose_gt_boxes: Optional[Sequence[Sequence[Dict[str, Any]]]] = None,
     prose_layout_loss_weight: float = 1.0,
     train_prose_head_only: bool = False,
+    prose_photometric_aug: bool = False,
+    amp_dtype: Optional[torch.dtype] = None,
     use_bf16: bool = False,
     device: Optional[torch.device] = None,
 ) -> Tuple[Dict[str, torch.Tensor], Dict[str, Any]]:
@@ -3543,20 +3545,37 @@ def forward_and_loss_v2(
     # Detached ProseLayoutHead-only training fast-path (--train-prose-head-only):
     # Backbone runs under torch.no_grad(), optimizing ONLY model.encoder.prose_layout_head.
     if train_prose_head_only:
+        from amp_utils import resolve_cuda_amp_dtype  # type: ignore
         from prose_layout_head import compute_prose_layout_loss  # type: ignore
         from prose_layout_gt import build_centernet_targets  # type: ignore
 
         prose_head = getattr(getattr(model, "encoder", None), "prose_layout_head", None)
         if prose_head is None:
             raise RuntimeError("--train-prose-head-only requires model.encoder.prose_layout_head to be initialized")
+        eff_amp_dtype = (
+            amp_dtype
+            if amp_dtype is not None
+            else (resolve_cuda_amp_dtype(dev) if (use_bf16 and dev.type == "cuda") else None)
+        )
         amp_ctx_pl = (
-            torch.autocast(device_type=dev.type, dtype=torch.bfloat16)
-            if (use_bf16 and dev.type == "cuda")
+            torch.autocast(device_type=dev.type, dtype=eff_amp_dtype)
+            if (eff_amp_dtype is not None and dev.type == "cuda")
             else contextlib.nullcontext()
         )
+        in_imgs = images
+        if prose_photometric_aug and model.training:
+            # Geometry-preserving photometric jitter (zero pixel shift -> exact prose_gt_boxes alignment)
+            with torch.no_grad():
+                x_aug = in_imgs.float()
+                bsz_a = int(x_aug.shape[0])
+                contrast = torch.empty((bsz_a, 1, 1, 1), device=x_aug.device).uniform_(0.80, 1.20)
+                bright = torch.empty((bsz_a, 1, 1, 1), device=x_aug.device).uniform_(-0.10, 0.10)
+                noise_std = torch.empty((bsz_a, 1, 1, 1), device=x_aug.device).uniform_(0.0, 0.03)
+                x_aug = ((x_aug - 0.5) * contrast + 0.5 + bright + torch.randn_like(x_aug) * noise_std).clamp(0.0, 1.0)
+                in_imgs = x_aug.to(dtype=in_imgs.dtype)
         with amp_ctx_pl:
             with torch.no_grad():
-                _, _, p3 = model.backbone(images, return_pyramid=True)
+                _, _, p3 = model.backbone(in_imgs, return_pyramid=True)
             bsz_pl = int(images.shape[0])
             if eff_content_hw_px is None:
                 eff_content_hw_px = torch.tensor(
@@ -3582,6 +3601,7 @@ def forward_and_loss_v2(
             "prose_layout_loss": pl_losses["total_loss"],
             "prose_heatmap_loss": pl_losses["heatmap_loss"],
             "prose_box_loss": pl_losses["box_loss"],
+            "prose_giou_loss": pl_losses["giou_loss"],
             "prose_orient_loss": pl_losses["orient_loss"],
             "ce_loss": zero_s,
             "mtp_loss": zero_s,
@@ -7147,11 +7167,19 @@ def _build_datasets_and_iters(
         else:
             fp_strat_sampler = None
         use_bekern_full_ds = bool(getattr(cfg, "bekern_full", False))
+        _prose_only_ds = bool(getattr(args, "train_prose_head_only", False))
+        _fp_ds_augment = False if _prose_only_ds else bool(args.augment)
+        if _prose_only_ds and bool(args.augment):
+            print(
+                f"[UniOMRv2 prose-head-only] disabled geometric image warps on fp_train_ds "
+                f"(multi_scale={bool(args.multi_scale)}, photometric_aug=True) to preserve exact prose_gt_boxes alignment",
+                flush=True,
+            )
         fp_train_ds = UniFullPageDataset(
             fp_tr,
             fullpage_max_dim=init_fp_max_dim,
             max_seq_len=args.max_seq_len,
-            augment=args.augment,
+            augment=_fp_ds_augment,
             aug_prob=args.aug_prob,
             multi_scale=args.multi_scale,
             return_uint8=True,
@@ -7613,7 +7641,11 @@ def run_train_v2(args: argparse.Namespace) -> Dict[str, Any]:
             flush=True,
         )
     train_prose_head_only = bool(getattr(args, "train_prose_head_only", False))
+    prose_amp_dtype: Optional[torch.dtype] = None
+    prose_grad_scaler: Optional[torch.amp.GradScaler] = None
     if train_prose_head_only:
+        from amp_utils import resolve_cuda_amp_dtype  # type: ignore
+
         prose_head = getattr(getattr(model, "encoder", None), "prose_layout_head", None)
         if prose_head is None:
             from prose_layout_head import ProseLayoutHead  # type: ignore
@@ -7623,11 +7655,18 @@ def run_train_v2(args: argparse.Namespace) -> Dict[str, Any]:
             p.requires_grad_(False)
         for p in prose_head.parameters():
             p.requires_grad_(True)
+        if args.bf16 and device.type == "cuda":
+            prose_amp_dtype = resolve_cuda_amp_dtype(device)
+        prose_grad_scaler = torch.amp.GradScaler(
+            "cuda",
+            enabled=bool(prose_amp_dtype == torch.float16 and device.type == "cuda"),
+        )
         n_pl_train = sum(p.numel() for p in prose_head.parameters() if p.requires_grad)
         n_pl_frozen = sum(p.numel() for p in model.parameters() if not p.requires_grad)
         print(
             f"[UniOMRv2 prose-head-only] frozen backbone/encoder/decoder ({n_pl_frozen:,} params); "
-            f"optimizing ONLY prose_layout_head ({n_pl_train:,} params)",
+            f"optimizing ONLY prose_layout_head ({n_pl_train:,} params) | "
+            f"amp_dtype={prose_amp_dtype} grad_scaler={prose_grad_scaler.is_enabled()}",
             flush=True,
         )
     if args.channels_last:
@@ -8078,7 +8117,11 @@ def run_train_v2(args: argparse.Namespace) -> Dict[str, Any]:
                 l3_packed,
             )
 
-        img_dtype = torch.bfloat16 if use_bf16 else torch.float32
+        img_dtype = (
+            torch.float32
+            if (train_prose_head_only and prose_amp_dtype == torch.float16)
+            else (torch.bfloat16 if use_bf16 else torch.float32)
+        )
         if want_fp and fullpage_train_iter is not None:
             b = next(fullpage_train_iter)
             imgs = _images_to_device_float(
@@ -8218,8 +8261,104 @@ def run_train_v2(args: argparse.Namespace) -> Dict[str, Any]:
             _extract_paired_images(b),
         )
 
+    def _eval_prose_head_val(val_ds: Dataset, bs: int, step_label: Any) -> Dict[str, Any]:
+        from prose_layout_head import (  # type: ignore
+            compute_prose_layout_loss,
+            compute_prose_recall_metrics,
+            decode_prose_boxes,
+        )
+        from prose_layout_gt import build_centernet_targets  # type: ignore
+
+        prose_head = getattr(getattr(model, "encoder", None), "prose_layout_head", None)
+        if prose_head is None:
+            raise RuntimeError("prose_layout_head is None during prose validation")
+        was_training = model.training
+        model.eval()
+        loader = DataLoader(val_ds, batch_size=max(1, int(bs)), shuffle=False, num_workers=0, collate_fn=collate_uni_batch)
+        all_preds: List[List[Dict[str, Any]]] = []
+        all_gts: List[List[Dict[str, Any]]] = []
+        loss_sums = {"total": 0.0, "hm": 0.0, "box": 0.0, "giou": 0.0, "orient": 0.0}
+        n_batches = 0
+        eval_img_dtype = (
+            torch.float32
+            if prose_amp_dtype == torch.float16
+            else (torch.bfloat16 if (prose_amp_dtype == torch.bfloat16) else torch.float32)
+        )
+        amp_ctx_ev = (
+            torch.autocast(device_type=device.type, dtype=prose_amp_dtype)
+            if (prose_amp_dtype is not None and device.type == "cuda")
+            else contextlib.nullcontext()
+        )
+        try:
+            with torch.no_grad():
+                for batch in loader:
+                    imgs = _images_to_device_float(
+                        batch["images"], device, non_blocking=(device.type == "cuda"), dtype=eval_img_dtype
+                    )
+                    chw = batch.get("content_hw_px")
+                    if not isinstance(chw, torch.Tensor):
+                        chw = torch.tensor(
+                            [[float(imgs.shape[-2]), float(imgs.shape[-1])]], dtype=torch.float32
+                        ).expand(int(imgs.shape[0]), 2)
+                    elif chw.device.type != "cpu":
+                        chw = chw.detach().cpu()
+                    gt_boxes = batch.get("prose_gt_boxes") or [[] for _ in range(int(imgs.shape[0]))]
+                    with amp_ctx_ev:
+                        _, _, p3 = model.backbone(imgs, return_pyramid=True)
+                        p_out = prose_head(p3.detach(), content_hw_px=chw)
+                        p_tgt = build_centernet_targets(
+                            gt_boxes, h3=int(p3.shape[2]), w3=int(p3.shape[3]), content_hw_px=chw
+                        )
+                        p_loss = compute_prose_layout_loss(p_out, p_tgt)
+                    loss_sums["total"] += float(p_loss["total_loss"].item())
+                    loss_sums["hm"] += float(p_loss["heatmap_loss"].item())
+                    loss_sums["box"] += float(p_loss["box_loss"].item())
+                    loss_sums["giou"] += float(p_loss["giou_loss"].item())
+                    loss_sums["orient"] += float(p_loss["orient_loss"].item())
+                    n_batches += 1
+                    decoded = decode_prose_boxes(
+                        p_out["heatmap"], p_out["boxes_norm"], p_out["orient_logits"], score_thresh=0.35, topk=64
+                    )
+                    all_preds.extend(decoded)
+                    all_gts.extend(list(gt_boxes))
+        finally:
+            if was_training:
+                model.train()
+        metrics = compute_prose_recall_metrics(all_preds, all_gts, iou_thresh=0.5)
+        nb = max(1, n_batches)
+        metrics["val_loss"] = round(loss_sums["total"] / nb, 4)
+        metrics["val_hm_loss"] = round(loss_sums["hm"] / nb, 4)
+        metrics["val_box_loss"] = round(loss_sums["box"] / nb, 4)
+        metrics["val_giou_loss"] = round(loss_sums["giou"] / nb, 4)
+        metrics["val_orient_loss"] = round(loss_sums["orient"] / nb, 4)
+        per_cls_str = " ".join(
+            f"{k}:{v:.2f}" for k, v in sorted(metrics["per_class_recall"].items())  # type: ignore[union-attr]
+        )
+        print(
+            f"  [eval prose @ {step_label}] loss={metrics['val_loss']:.4f} "
+            f"(hm={metrics['val_hm_loss']:.3f} giou={metrics['val_giou_loss']:.3f} orient={metrics['val_orient_loss']:.3f}) | "
+            f"clsR@0.5={metrics['class_aware_recall']:.4f} agnR@0.5={metrics['class_agnostic_recall']:.4f} "
+            f"P@0.5={metrics['precision']:.4f} orient={metrics['orient_acc']:.4f} "
+            f"pn->comp={metrics['pn_to_comp']}/{metrics['pn_gt']}",
+            flush=True,
+        )
+        if per_cls_str:
+            print(f"  [eval prose per-class R@0.5 @ {step_label}] {per_cls_str}", flush=True)
+        return metrics
+
     def _run_eval_suite(step_label: Any) -> Dict[str, Any]:
         eval_rec: Dict[str, Any] = {"step": step_label}
+        if train_prose_head_only and fullpage_val_ds is not None:
+            fp_eval_bs = _fullpage_eval_batch_cap(device, eval_batch_size)
+            pm = _eval_prose_head_val(fullpage_val_ds, fp_eval_bs, step_label)
+            miss_rate = round(1.0 - float(pm["class_agnostic_recall"]), 6)
+            eval_rec["prose_val"] = pm
+            eval_rec["mean_val_ser"] = miss_rate
+            eval_rec["mean_val_f1"] = float(pm["class_aware_recall"])
+            eval_rec["composite_val_ser"] = miss_rate
+            eval_rec["fullpage_val_ser"] = miss_rate
+            eval_rec["fullpage_hw_val_ser"] = None
+            return eval_rec
         val_sers: List[float] = []
         val_f1s: List[float] = []
         strip_sers: List[float] = []
@@ -8689,10 +8828,15 @@ def run_train_v2(args: argparse.Namespace) -> Dict[str, Any]:
                         pseudo_rkl_damp_struct_ce=pseudo_rkl_damp_struct_ce,
                         prose_layout_loss_weight=float(getattr(args, "prose_layout_loss_weight", 1.0)),
                         train_prose_head_only=train_prose_head_only,
+                        prose_photometric_aug=bool(train_prose_head_only and args.augment),
+                        amp_dtype=prose_amp_dtype,
                         use_bf16=use_bf16,
                         device=device,
                     )
-                    (losses["loss"] * micro_w).backward()
+                    if prose_grad_scaler is not None and prose_grad_scaler.is_enabled():
+                        prose_grad_scaler.scale(losses["loss"] * micro_w).backward()
+                    else:
+                        (losses["loss"] * micro_w).backward()
                     with torch.no_grad():
                         zero_s = losses["loss"].new_zeros((), dtype=torch.float32)
                         acc_t.add_(
@@ -8743,6 +8887,9 @@ def run_train_v2(args: argparse.Namespace) -> Dict[str, Any]:
             skipped_step = oom_hit
             gn_step_t = zero_gn_pair_t
             if not skipped_step:
+                if prose_grad_scaler is not None and prose_grad_scaler.is_enabled():
+                    for _sub_opt, _ in opt._opts:
+                        prose_grad_scaler.unscale_(_sub_opt)
                 if grad_clip > 0.0 or muon_grad_clip > 0.0:
                     gn_tensors = opt.clip_grad_norm_tensors_(grad_clip, muon_max_norm=muon_grad_clip)
                     gn_step_t = torch.stack(
@@ -8771,10 +8918,17 @@ def run_train_v2(args: argparse.Namespace) -> Dict[str, Any]:
                         flush=True,
                     )
                     opt.zero_grad(set_to_none=True)
+                    if prose_grad_scaler is not None and prose_grad_scaler.is_enabled():
+                        prose_grad_scaler.update()
                     skipped_step = True
 
             if not skipped_step:
-                opt.step()
+                if prose_grad_scaler is not None and prose_grad_scaler.is_enabled():
+                    for _sub_opt, _ in opt._opts:
+                        prose_grad_scaler.step(_sub_opt)
+                    prose_grad_scaler.update()
+                else:
+                    opt.step()
                 opt.zero_grad(set_to_none=True)
                 if bekern_stage == 1:
                     restore_bekern_full_stage1_frozen_slices(model)

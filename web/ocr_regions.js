@@ -5,6 +5,268 @@
 
 const BOILERPLATE_CLASSES = new Set(['page_number']);
 
+export const PROSE_CLASSES = [
+  'title',
+  'subtitle',
+  'composer',
+  'lyricist_arranger',
+  'part_label',
+  'section_header',
+  'tempo_prose',
+  'verbal_directive_comment',
+  'copyright_footer',
+  'lyric_block',
+  'page_number',
+];
+
+export const ORIENTATION_CLASSES = [0, 90, 270];
+
+function sigmoid(x) {
+  if (x <= -80) return 0;
+  if (x >= 80) return 1;
+  return 1 / (1 + Math.exp(-x));
+}
+
+function unwrapTensor(t) {
+  if (!t || typeof t !== 'object') return null;
+  const data = t.data;
+  const dims = Array.isArray(t.dims) ? t.dims : Array.isArray(t.shape) ? t.shape : null;
+  if (!data || !dims || dims.length === 0) return null;
+  return { data, dims };
+}
+
+/**
+ * Read a channel value at (batchIdx, ch, cy, cx) from either NCHW
+ * ([B, C, H, W] / [C, H, W]) or NHWC ([B, H, W, C] / [H, W, C]) layout.
+ */
+function readSpatialChannel(tensor, batchIdx, ch, cy, cx, h, w, expectedC) {
+  const { data, dims } = tensor;
+  const hw = h * w;
+  if (dims.length === 4) {
+    const [, d1, d2, d3] = dims;
+    if (d1 === expectedC && d2 === h && d3 === w) {
+      // NCHW: [B, C, H, W]
+      const base = batchIdx * expectedC * hw;
+      return Number(data[base + ch * hw + cy * w + cx]);
+    }
+    if (d1 === h && d2 === w && d3 === expectedC) {
+      // NHWC: [B, H, W, C]
+      const base = batchIdx * hw * expectedC;
+      return Number(data[base + (cy * w + cx) * expectedC + ch]);
+    }
+  } else if (dims.length === 3) {
+    const [d0, d1, d2] = dims;
+    if (d0 === expectedC && d1 === h && d2 === w) {
+      return Number(data[ch * hw + cy * w + cx]);
+    }
+    if (d0 === h && d1 === w && d2 === expectedC) {
+      return Number(data[(cy * w + cx) * expectedC + ch]);
+    }
+  }
+  return 0;
+}
+
+/**
+ * Decode ProseLayoutHead ONNX outputs via CenterNet 3x3 max-pool peak detection,
+ * sigmoid scoring, top-k filtering, and box + orientation decoding.
+ *
+ * Exact JS parity with `tmp-train/mvd/prose_layout_head.py:decode_prose_boxes()`.
+ * Supports both native `ProseLayoutHead` outputs (`prose_heatmap` + `prose_boxes_norm`
+ * + `prose_orient`) and CenterNet `size`/`offset` outputs (`prose_heatmap` +
+ * `prose_size` + `prose_offset` + `prose_orient`), in either NCHW or NHWC layout.
+ *
+ * @param {Record<string, { data: ArrayLike<number>, dims?: number[], shape?: number[] }>} outputs
+ * @param {object} [opts]
+ * @param {number} [opts.scoreThresh=0.35]
+ * @param {number} [opts.topk=64]
+ * @param {number} [opts.batchIndex=0]
+ * @param {[number, number]|null} [opts.contentHwPx=null] - [h_content_px, w_content_px]
+ * @param {number} [opts.stride=8]
+ * @param {'grid'|'px'|'norm'} [opts.sizeSpace='grid']
+ * @returns {Array<{ cls: string, class_name: string, cls_idx: number, orientation_deg: number, bbox: [number, number, number, number], conf: number, score: number, is_boilerplate: boolean }>}
+ */
+export function decodeProseLayoutOutputs(outputs, opts = {}) {
+  if (!outputs || typeof outputs !== 'object') return [];
+  const hmTensor = unwrapTensor(outputs.prose_heatmap ?? outputs.heatmap ?? null);
+  if (!hmTensor) return [];
+
+  const scoreThresh = Number(opts.scoreThresh ?? 0.35);
+  const topk = Math.max(1, Number(opts.topk ?? 64) | 0);
+  const batchIdx = Math.max(0, Number(opts.batchIndex ?? 0) | 0);
+  const stride = Number(opts.stride ?? 8);
+  const sizeSpace = opts.sizeSpace ?? 'grid';
+
+  let numCls;
+  let h8;
+  let w8;
+  let hmBase = 0;
+  if (hmTensor.dims.length === 4) {
+    const bsz = hmTensor.dims[0];
+    if (batchIdx >= bsz) return [];
+    numCls = hmTensor.dims[1];
+    h8 = hmTensor.dims[2];
+    w8 = hmTensor.dims[3];
+    hmBase = batchIdx * numCls * h8 * w8;
+  } else if (hmTensor.dims.length === 3) {
+    numCls = hmTensor.dims[0];
+    h8 = hmTensor.dims[1];
+    w8 = hmTensor.dims[2];
+  } else {
+    return [];
+  }
+
+  const hw = h8 * w8;
+  const totalCells = numCls * hw;
+  if (totalCells <= 0) return [];
+
+  // Sigmoid probabilities for the selected batch item
+  const probs = new Float32Array(totalCells);
+  const hmData = hmTensor.data;
+  for (let i = 0; i < totalCells; i++) {
+    probs[i] = sigmoid(Number(hmData[hmBase + i]));
+  }
+
+  // 3x3 max-pool peak detection (stride=1, padding=1 with 0-padding; ties kept)
+  const peaks = [];
+  for (let c = 0; c < numCls; c++) {
+    const cOff = c * hw;
+    for (let y = 0; y < h8; y++) {
+      const yMin = y > 0 ? y - 1 : 0;
+      const yMax = y + 1 < h8 ? y + 1 : h8 - 1;
+      const rowOff = cOff + y * w8;
+      for (let x = 0; x < w8; x++) {
+        const p = probs[rowOff + x];
+        if (p < scoreThresh) continue;
+        const xMin = x > 0 ? x - 1 : 0;
+        const xMax = x + 1 < w8 ? x + 1 : w8 - 1;
+        let isPeak = true;
+        for (let ny = yMin; ny <= yMax && isPeak; ny++) {
+          const nRow = cOff + ny * w8;
+          for (let nx = xMin; nx <= xMax; nx++) {
+            if (probs[nRow + nx] > p) {
+              isPeak = false;
+              break;
+            }
+          }
+        }
+        if (isPeak) {
+          peaks.push({
+            sc: p,
+            clsIdx: c,
+            cy: y,
+            cx: x,
+            flatIdx: rowOff + x,
+          });
+        }
+      }
+    }
+  }
+
+  if (peaks.length === 0) return [];
+  peaks.sort((a, b) => (b.sc - a.sc) || (a.flatIdx - b.flatIdx));
+  const keepCount = Math.min(topk, peaks.length);
+
+  const boxesNormTensor = unwrapTensor(
+    outputs.prose_boxes_norm ?? outputs.boxes_norm ?? outputs.prose_boxes ?? null,
+  );
+  const sizeTensor = unwrapTensor(outputs.prose_size ?? outputs.size ?? null);
+  const offsetTensor = unwrapTensor(outputs.prose_offset ?? outputs.offset ?? null);
+  const orientTensor = unwrapTensor(
+    outputs.prose_orient ?? outputs.prose_orient_logits ?? outputs.orient_logits ?? null,
+  );
+
+  const hContentPx = Math.max(1, Number(opts.contentHwPx?.[0] ?? h8 * stride));
+  const wContentPx = Math.max(1, Number(opts.contentHwPx?.[1] ?? w8 * stride));
+
+  const dets = [];
+  for (let i = 0; i < keepCount; i++) {
+    const pk = peaks[i];
+    const clsName = PROSE_CLASSES[pk.clsIdx] ?? `class_${pk.clsIdx}`;
+
+    // Orientation decoding ({0, 90, 270})
+    let orientIdx = 0;
+    if (orientTensor) {
+      let bestVal = -Infinity;
+      for (let k = 0; k < ORIENTATION_CLASSES.length; k++) {
+        const v = readSpatialChannel(
+          orientTensor,
+          batchIdx,
+          k,
+          pk.cy,
+          pk.cx,
+          h8,
+          w8,
+          ORIENTATION_CLASSES.length,
+        );
+        if (v > bestVal) {
+          bestVal = v;
+          orientIdx = k;
+        }
+      }
+    }
+    const orientationDeg = ORIENTATION_CLASSES[orientIdx] ?? 0;
+
+    // Box decoding -> content-normalized [x0, y0, x1, y1]
+    let bbox;
+    if (boxesNormTensor) {
+      const x0 = readSpatialChannel(boxesNormTensor, batchIdx, 0, pk.cy, pk.cx, h8, w8, 4);
+      const y0 = readSpatialChannel(boxesNormTensor, batchIdx, 1, pk.cy, pk.cx, h8, w8, 4);
+      const x1 = readSpatialChannel(boxesNormTensor, batchIdx, 2, pk.cy, pk.cx, h8, w8, 4);
+      const y1 = readSpatialChannel(boxesNormTensor, batchIdx, 3, pk.cy, pk.cx, h8, w8, 4);
+      bbox = [clamp01(x0), clamp01(y0), clamp01(x1), clamp01(y1)];
+    } else if (sizeTensor) {
+      const dx = offsetTensor
+        ? readSpatialChannel(offsetTensor, batchIdx, 0, pk.cy, pk.cx, h8, w8, 2)
+        : 0;
+      const dy = offsetTensor
+        ? readSpatialChannel(offsetTensor, batchIdx, 1, pk.cy, pk.cx, h8, w8, 2)
+        : 0;
+      const bw = Math.max(0, readSpatialChannel(sizeTensor, batchIdx, 0, pk.cy, pk.cx, h8, w8, 2));
+      const bh = Math.max(0, readSpatialChannel(sizeTensor, batchIdx, 1, pk.cy, pk.cx, h8, w8, 2));
+      const cxPx = (pk.cx + 0.5 + dx) * stride;
+      const cyPx = (pk.cy + 0.5 + dy) * stride;
+      if (sizeSpace === 'norm') {
+        const cxN = cxPx / wContentPx;
+        const cyN = cyPx / hContentPx;
+        bbox = [
+          clamp01(cxN - bw * 0.5),
+          clamp01(cyN - bh * 0.5),
+          clamp01(cxN + bw * 0.5),
+          clamp01(cyN + bh * 0.5),
+        ];
+      } else {
+        const bwPx = sizeSpace === 'px' ? bw : bw * stride;
+        const bhPx = sizeSpace === 'px' ? bh : bh * stride;
+        bbox = [
+          clamp01((cxPx - bwPx * 0.5) / wContentPx),
+          clamp01((cyPx - bhPx * 0.5) / hContentPx),
+          clamp01((cxPx + bwPx * 0.5) / wContentPx),
+          clamp01((cyPx + bhPx * 0.5) / hContentPx),
+        ];
+      }
+    } else {
+      bbox = [
+        clamp01((pk.cx * stride) / wContentPx),
+        clamp01((pk.cy * stride) / hContentPx),
+        clamp01(((pk.cx + 1) * stride) / wContentPx),
+        clamp01(((pk.cy + 1) * stride) / hContentPx),
+      ];
+    }
+
+    dets.push({
+      cls: clsName,
+      class_name: clsName,
+      cls_idx: pk.clsIdx,
+      orientation_deg: orientationDeg,
+      bbox,
+      conf: pk.sc,
+      score: pk.sc,
+      is_boilerplate: BOILERPLATE_CLASSES.has(clsName),
+    });
+  }
+  return dets;
+}
+
 const L3_TAG_TO_CLS = {
   '<tempo>': 'tempo_prose',
   '<dir>': 'verbal_directive_comment',

@@ -45,6 +45,12 @@
   - `EXP-U05` (**Idea 16**): Hard-example curriculum *(deferred to `iter32`)*.
   - `EXP-U06b` (**Idea 17**): Gear-2 `B4p`/`B4l` band co-train *(deferred to `iter32` / Jan H100)*.
   - `EXP-D31` (**Idea 11 Part B**): Dense / percussion / TAB / jazz data expansion.
+- **`EXPERIMENTS` — Differentiable Params & High-Opportunity HPO (`2026-12-14`, `0.00` Dec Colab CU, Local 4080S + Kaggle `2×T4`):**
+  - [ ] `EXP-DIFF-01` ([`experiments/2026-12-14T04-25-exp-diff-01-homoscedastic-aux-losses/PLAN.md`](experiments/2026-12-14T04-25-exp-diff-01-homoscedastic-aux-losses/PLAN.md)): Kendall homoscedastic uncertainty weighting (`s_i in [-4, 4]`) for 5 aux losses (`sys_y`, `sys_count`, `saliency`, `mtp`, `text_aux`), keeping semantic CE multipliers fixed (`4k` 4080S A/B).
+  - [ ] `EXP-DIFF-02` ([`experiments/2026-12-14T04-26-exp-diff-02-learnable-router-budget/PLAN.md`](experiments/2026-12-14T04-26-exp-diff-02-learnable-router-budget/PLAN.md)): Learnable `sigmoid(nn.Parameter)` `vrfm_band_alpha` & `router_ink_max_weight` + STE soft-gating & Lagrangian token-budget penalty (preserving hard Top-K ONNX export, `ink_recall >= 98.5%` gate).
+  - [ ] `EXP-DIFF-03` ([`experiments/2026-12-14T04-27-exp-diff-03-layerscale-headtemp-rope/PLAN.md`](experiments/2026-12-14T04-27-exp-diff-03-layerscale-headtemp-rope/PLAN.md)): Warm-start-safe `LayerScale` (`gamma=1.0` bit-exact step-0 init) + learnable `QuantVLA head_temp` + learnable `AspectNormalizedRoPE2D` frequency scales (`4k` 4080S A/B).
+  - [ ] `EXP-HPO-01` ([`experiments/2026-12-14T04-28-exp-hpo-01-decode-guard-sweep/PLAN.md`](experiments/2026-12-14T04-28-exp-hpo-01-decode-guard-sweep/PLAN.md)): Zero-training post-hoc inference decode-guard sweep (`7` guards) on `iter30_s2` & `iter31` (`Kaggle 2×T4` FP16 + Local 4080S anti-overfit `tune`/`holdout` split, full `261p` `24/24` NC verification).
+  - [ ] `EXP-HPO-02` ([`experiments/2026-12-14T04-29-exp-hpo-02-training-hpo-and-doremi/PLAN.md`](experiments/2026-12-14T04-29-exp-hpo-02-training-hpo-and-doremi/PLAN.md)): Targeted training HPO (`muon_lr`, `kd_alpha × kd_rel_adv_margin`, router `bg_percentile`/`ink_max_weight`) + outer-loop validation-loss DoReMi/EXP3 bucket-weight updates on `v14_iter30` (`0.00` Dec CU).
 - **`DROP` / `DISCARD` (Verified Dead Ends):**
   - **Idea 14:** Scoped 4-bucket cuDNN (`<3.4%` upside + autograd/grad-ckpt hazard) & `CUDAGraph` Muon NS-5 (`<0.08%` upside).
   - **Idea 08 sub-item 5:** Split-linear `ChainedMTPHead` (`3.287` vs `3.257 ms` = `0` gain, breaks checkpoint compatibility).
