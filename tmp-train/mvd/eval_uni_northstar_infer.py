@@ -35,7 +35,9 @@ import bekern_full
 import decode_flags
 import eval_northstar_runner as ns_runner
 import eval_uni_suite31 as E
+import ocr_regions
 import preprocess_dewarp
+import prose_layout_head
 import struct_mbr
 import uni_omr
 from dual_verifier import (
@@ -95,6 +97,122 @@ def flags_json_path(pred_dir: Path, shard_idx: int = 0, num_shards: int = 1) -> 
     if int(num_shards) <= 1:
         return pred_dir / "ns_infer_flags.json"
     return pred_dir / f"ns_infer_flags.shard{int(shard_idx)}_of_{int(num_shards)}.json"
+
+
+def ocr_summary_json_path(pred_dir: Path, shard_idx: int = 0, num_shards: int = 1) -> Path:
+    """Return the per-run or per-shard ``ocr_regions_summary`` JSON path inside ``pred_dir``."""
+    if int(num_shards) <= 1:
+        return pred_dir / "ocr_regions_summary.json"
+    return pred_dir / f"ocr_regions_summary.shard{int(shard_idx)}_of_{int(num_shards)}.json"
+
+
+def ocr_page_json_path(pred_dir: Path, page_id: str) -> Path:
+    """Return the per-page OCR regions JSON sidecar path inside ``pred_dir/ocr_regions/``."""
+    return pred_dir / "ocr_regions" / f"{page_id}.ocr.json"
+
+
+def has_prose_layout_head(model: Any) -> bool:
+    """Return True when ``model.encoder.prose_layout_head`` is instantiated."""
+    return getattr(getattr(model, "encoder", None), "prose_layout_head", None) is not None
+
+
+def extract_page_ocr_regions(
+    cand: Mapping[str, Any],
+    *,
+    tokens: Sequence[str],
+    score_thresh: float = 0.35,
+    topk: int = 64,
+) -> list[Dict[str, Any]]:
+    """Decode ``ProseLayoutHead`` outputs captured during encoding into ``ocr_regions[]``.
+
+    Supports both Gear-1 single-pass (``cand["prose_layout_out"]``) and Gear-2
+    multi-band (``cand["prose_bands"]``) outputs with zero extra backbone passes.
+    """
+    prose_bands = cand.get("prose_bands")
+    if isinstance(prose_bands, list) and prose_bands:
+        band_entries: list[Dict[str, Any]] = []
+        for entry in prose_bands:
+            p_out = entry.get("prose_layout_out")
+            y_rng = entry.get("y_range_norm")
+            if not isinstance(p_out, Mapping) or y_rng is None:
+                continue
+            dets = prose_layout_head.decode_prose_boxes(
+                p_out["heatmap"],
+                p_out["boxes_norm"],
+                p_out["orient_logits"],
+                score_thresh=float(score_thresh),
+                topk=int(topk),
+            )[0]
+            band_entries.append({"y_range_norm": list(y_rng), "boxes": dets})
+        return ocr_regions.emit_ocr_regions(band_entries, tokens=tokens)
+
+    prose_out = cand.get("prose_layout_out")
+    if isinstance(prose_out, Mapping):
+        dets = prose_layout_head.decode_prose_boxes(
+            prose_out["heatmap"],
+            prose_out["boxes_norm"],
+            prose_out["orient_logits"],
+            score_thresh=float(score_thresh),
+            topk=int(topk),
+        )[0]
+        return ocr_regions.emit_ocr_regions(
+            dets,
+            tokens=tokens,
+            content_hw_px=prose_out.get("content_hw_px"),
+        )
+    return []
+
+
+def summarize_ocr_regions(
+    page_ocr_regions: Mapping[str, Sequence[Mapping[str, Any]]],
+) -> Dict[str, Any]:
+    """Compute aggregate ``ocr_regions`` telemetry across evaluated pages."""
+    n_pages = len(page_ocr_regions)
+    n_pages_with_regions = 0
+    total_regions = 0
+    rotated_count = 0
+    boilerplate_count = 0
+    anchored_count = 0
+    per_class_counts: Dict[str, int] = {}
+    for regions in page_ocr_regions.values():
+        if regions:
+            n_pages_with_regions += 1
+        total_regions += len(regions)
+        for r in regions:
+            cls_name = str(r.get("cls", "unknown"))
+            per_class_counts[cls_name] = per_class_counts.get(cls_name, 0) + 1
+            if int(r.get("orientation_deg", 0) or 0) in (90, 270):
+                rotated_count += 1
+            if bool(r.get("is_boilerplate", False)):
+                boilerplate_count += 1
+            if r.get("musical_anchor") is not None:
+                anchored_count += 1
+    return {
+        "n_pages": int(n_pages),
+        "n_pages_with_regions": int(n_pages_with_regions),
+        "total_regions": int(total_regions),
+        "mean_regions_per_page": round(float(total_regions) / float(max(1, n_pages)), 4),
+        "rotated_region_count": int(rotated_count),
+        "boilerplate_region_count": int(boilerplate_count),
+        "anchored_region_count": int(anchored_count),
+        "per_class_counts": {k: per_class_counts[k] for k in sorted(per_class_counts)},
+    }
+
+
+def write_page_ocr_regions(
+    pred_dir: Path,
+    page_id: str,
+    regions: Sequence[Mapping[str, Any]],
+) -> Path:
+    """Atomically write a per-page ``<pred_dir>/ocr_regions/<page_id>.ocr.json`` sidecar."""
+    out_path = ocr_page_json_path(pred_dir, page_id)
+    payload = {
+        "page_id": str(page_id),
+        "n_regions": len(regions),
+        "ocr_regions": [dict(r) for r in regions],
+    }
+    _atomic_write_text(out_path, json.dumps(payload, indent=2))
+    return out_path
 
 
 def _count_export_tags(
@@ -411,6 +529,8 @@ def build_ns_flags_summary(
     header_staff_cap_margin: Optional[int] = None,
     max_mem_tokens: Optional[int] = None,
     mode_gate_thresh: Optional[float] = None,
+    ocr_regions_enabled: bool = False,
+    ocr_regions_telemetry: Optional[Mapping[str, Any]] = None,
 ) -> Dict[str, Any]:
     """Build ``ns_infer_flags.json`` payload with explicit unreferenced rest-bar note."""
     summ = decode_flags.summarize_flags(
@@ -462,6 +582,12 @@ def build_ns_flags_summary(
             "struct_mbr_enabled": bool(mbr_enabled),
             "mbr_triggered_count": int(mbr_triggered_count),
             "mbr_swapped_count": int(mbr_swapped_count),
+            "ocr_regions_enabled": bool(ocr_regions_enabled),
+            **(
+                {"ocr_regions_telemetry": dict(ocr_regions_telemetry)}
+                if ocr_regions_telemetry is not None
+                else {}
+            ),
             # NorthStar has no beKern GT reference; rest_bar_excess == raw rest_bar_hyp.
             "rest_bar_hyp_unreferenced": rest_bar_hyp_total,
             "rest_bar_hyp_total": rest_bar_hyp_total,
@@ -739,6 +865,28 @@ def build_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
         help="Allow Python MusicXML fallback exporter (default: False; fails fast if Rust binary is missing and exits 3 if py_fallback > 0).",
     )
     ap.add_argument(
+        "--emit-ocr-regions",
+        dest="emit_ocr_regions",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help=(
+            "Emit per-page ProseLayoutHead ocr_regions[] JSON sidecars and aggregate telemetry "
+            "when model.encoder.prose_layout_head is present (default: True; gracefully skipped if head is absent)."
+        ),
+    )
+    ap.add_argument(
+        "--prose-score-thresh",
+        type=float,
+        default=0.35,
+        help="Heatmap peak score threshold for decode_prose_boxes (default: 0.35).",
+    )
+    ap.add_argument(
+        "--prose-topk",
+        type=int,
+        default=64,
+        help="Maximum top-k peaks per page for decode_prose_boxes (default: 64).",
+    )
+    ap.add_argument(
         "--device",
         default="cuda" if torch.cuda.is_available() else "cpu",
         choices=("cuda", "cpu"),
@@ -829,6 +977,7 @@ def _decode_view_candidate(
         "mtp_acc": mtp_acc,
         "sys_count_pred": aux_out.get("sys_count_pred"),
         "rewind_telemetry": aux_out.get("rewind_telemetry"),
+        "prose_layout_out": aux_out.get("prose_layout_out"),
         "emitted_sys": struct_mbr.count_emitted_systems(toks_clean),
         "rest_bar_excess": int(pf.get("rest_bar_excess", 0) or 0),
         "rest_bar_excess_unreferenced": True,
@@ -899,6 +1048,7 @@ def main() -> int:
         if args.mbr_views
         else struct_mbr.DEFAULT_MBR_VIEWS
     )
+    emit_ocr_active = bool(getattr(args, "emit_ocr_regions", True)) and has_prose_layout_head(model)
     print(
         f"[ns-infer] arch={meta['arch']} step={meta.get('step')} "
         f"vocab_size={int(cfg.vocab_size)} bekern_full={is_bekern_full} "
@@ -907,6 +1057,7 @@ def main() -> int:
         f"max_mem_tokens={max_mem_tokens_override if max_mem_tokens_override is not None else getattr(cfg, 'max_mem_tokens', None)} "
         f"mode_gate_thresh={mode_gate_thresh_override if mode_gate_thresh_override is not None else getattr(cfg, 'mode_gate_conf_thresh', None)} "
         f"router_eval_thr={_active_rthr} raw_decode={bool(getattr(args, 'raw_decode', False))} "
+        f"prose_head={has_prose_layout_head(model)} emit_ocr_regions={emit_ocr_active} "
         f"amp_dtype={amp_dtype} shard={shard_idx}/{num_shards}",
         flush=True,
     )
@@ -953,6 +1104,18 @@ def main() -> int:
     _flags_path = flags_json_path(pred_dir, shard_idx, num_shards)
     if _flags_path.is_file():  # resumed run: keep flags of already-decoded pages
         page_flags.update(json.loads(_flags_path.read_text(encoding="utf-8")).get("pages", {}))
+    page_ocr_regions: Dict[str, list[Dict[str, Any]]] = {}
+    _ocr_summary_path = ocr_summary_json_path(pred_dir, shard_idx, num_shards)
+    if emit_ocr_active:
+        for pid in page_ids:
+            p_ocr = ocr_page_json_path(pred_dir, pid)
+            if p_ocr.is_file():
+                try:
+                    page_ocr_regions[pid] = list(
+                        json.loads(p_ocr.read_text(encoding="utf-8")).get("ocr_regions", [])
+                    )
+                except Exception:
+                    pass
     n_ok_rust, n_ok_empty, n_ok_py, n_fail = _count_export_tags(page_flags, page_ids)
     print(f"[ns-infer] rust bin: {rust_bin if rust_avail else 'absent (python fallback)'}", flush=True)
     use_struct_mbr = bool(args.struct_mbr)
@@ -1065,6 +1228,8 @@ def main() -> int:
                     ),
                     "sys_count_pred": tg_aux.get("sys_count_pred"),
                     "rewind_telemetry": tg_aux.get("rewind_telemetry"),
+                    "prose_layout_out": tg_aux.get("prose_layout_out"),
+                    "prose_bands": tg_aux.get("prose_bands"),
                     "emitted_sys": struct_mbr.count_emitted_systems(tg_toks_clean),
                     "rest_bar_excess": int(tg_pf.get("rest_bar_excess", 0) or 0),
                     "rest_bar_excess_unreferenced": True,
@@ -1252,6 +1417,23 @@ def main() -> int:
             pf["rust_empty_after_lenient"] = bool(
                 exp_info.get("rust_empty_after_lenient", False)
             )
+            _ocr_telem: Optional[Dict[str, Any]] = None
+            if emit_ocr_active:
+                _page_regions = extract_page_ocr_regions(
+                    selected_cand,
+                    tokens=toks_clean,
+                    score_thresh=float(getattr(args, "prose_score_thresh", 0.35)),
+                    topk=int(getattr(args, "prose_topk", 64)),
+                )
+                write_page_ocr_regions(pred_dir, pid, _page_regions)
+                page_ocr_regions[pid] = _page_regions
+                pf["ocr_region_count"] = len(_page_regions)
+                pf["ocr_rotated_count"] = sum(
+                    1 for r in _page_regions if int(r.get("orientation_deg", 0) or 0) in (90, 270)
+                )
+                _scoped_ocr = {k: page_ocr_regions[k] for k in page_ids if k in page_ocr_regions}
+                _ocr_telem = summarize_ocr_regions(_scoped_ocr)
+                _atomic_write_text(_ocr_summary_path, json.dumps(_ocr_telem, indent=2))
             page_flags[pid] = pf
             newly_decoded += 1
             n_ok_rust, n_ok_empty, n_ok_py, n_fail = _count_export_tags(page_flags, page_ids)
@@ -1269,6 +1451,8 @@ def main() -> int:
                 header_staff_cap_margin=header_staff_cap_margin,
                 max_mem_tokens=max_mem_tokens_override,
                 mode_gate_thresh=mode_gate_thresh_override,
+                ocr_regions_enabled=emit_ocr_active,
+                ocr_regions_telemetry=_ocr_telem,
             )
             _atomic_write_text(_flags_path, json.dumps(_flush_summ, indent=2))
             if device.type == "cuda" and (use_struct_mbr or newly_decoded % 5 == 0):
@@ -1280,6 +1464,11 @@ def main() -> int:
     dt = time.perf_counter() - t0
     n_ok_rust, n_ok_empty, n_ok_py, n_fail = _count_export_tags(page_flags, page_ids)
     _scoped_flags = {k: page_flags[k] for k in page_ids if k in page_flags}
+    _final_ocr_telem: Optional[Dict[str, Any]] = None
+    if emit_ocr_active:
+        _scoped_ocr = {k: page_ocr_regions[k] for k in page_ids if k in page_ocr_regions}
+        _final_ocr_telem = summarize_ocr_regions(_scoped_ocr)
+        _atomic_write_text(_ocr_summary_path, json.dumps(_final_ocr_telem, indent=2))
     summ = build_ns_flags_summary(
         _scoped_flags,
         n_pages=len(pages),
@@ -1293,6 +1482,8 @@ def main() -> int:
         header_staff_cap_margin=header_staff_cap_margin,
         max_mem_tokens=max_mem_tokens_override,
         mode_gate_thresh=mode_gate_thresh_override,
+        ocr_regions_enabled=emit_ocr_active,
+        ocr_regions_telemetry=_final_ocr_telem,
     )
     _atomic_write_text(_flags_path, json.dumps(summ, indent=2))
     mbr_msg = (
@@ -1300,9 +1491,15 @@ def main() -> int:
         if use_struct_mbr
         else ""
     )
+    ocr_msg = (
+        f" ocr_regions={_final_ocr_telem['total_regions']} "
+        f"(mean={_final_ocr_telem['mean_regions_per_page']}/p, rot={_final_ocr_telem['rotated_region_count']})"
+        if _final_ocr_telem is not None
+        else ""
+    )
     print(
         f"[ns-infer] decode flags: truncated={summ['truncated_count']} no_eos={summ['no_eos_count']} "
-        f"rest_bar_hyp_unreferenced={summ['rest_bar_hyp_unreferenced']}{mbr_msg}",
+        f"rest_bar_hyp_unreferenced={summ['rest_bar_hyp_unreferenced']}{mbr_msg}{ocr_msg}",
         flush=True,
     )
     if n_ok_py:

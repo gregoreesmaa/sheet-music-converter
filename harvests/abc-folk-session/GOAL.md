@@ -1,0 +1,7 @@
+# Goal — `abc-folk-session`
+
+- **Source:** **ABC / Traditional Folk Tune & TheSession Ecosystem**, split into two legally distinct lanes:
+  1. **Commercial-Clean Zenodo Mirror (`zenodo_thesession`):** *Clean-MusicXML-CRE-TheSession* (Zenodo `7792125`, `CC-BY-4.0`, `39,290` traditional folk tunes converted to clean MusicXML) + `zenodo_hymnody` (Zenodo `23798336`, `CC-BY-4.0`, `688` `.abc` hymnody works).
+  2. **Quarantined Direct ABC Folk Archives (`corpus10x` audit, `2026-11-18`):** `session-org` (`github.com/adactio/thesession-data`, `23,309` tunes), `nottingham` (Nottingham Music Database, `~1,200` tunes), and `norbeck` (Henrik Norbeck ABC collection, `72` `.abc` files / `3,473` tunes) — all **hard-blocked** from commercial training (`docs/DATA_PROVENANCE_AND_LEGALITY.md` L59).
+- **Objective:** Close the folk/traditional coverage gap (compound meters `6/8`/`9/8`/`12/8`, mid-piece pickups `<pickup>`, repeat/volta brackets, grace notes/cuts/rolls, Scotch snaps, single-staff dance tunes) under `VARIANCE.md v5` using strictly commercial-clean sources.
+- **Current Target:** Keep direct `session-org`, `nottingham`, and `norbeck` permanently quarantined (`0` training rows), and render the **`2,752`** already-balanced `zenodo_thesession` works queued in `D:\tmp\mega_corpus_200gb\digital_sources\render_balanced_manifest.jsonl` (plus `688` `zenodo_hymnody` `.abc` works) if additional `19c` folk/hymnal diversity is needed.

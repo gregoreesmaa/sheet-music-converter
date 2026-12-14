@@ -5428,6 +5428,7 @@ class UniOMRv2Net(nn.Module):
         scale_id: Optional[torch.Tensor] = None,
         y_range_norm: Optional[torch.Tensor] = None,
         content_hw_px: Optional[torch.Tensor] = None,
+        return_prose: Optional[bool] = None,
     ) -> Tuple[Tuple[torch.Tensor, torch.Tensor, torch.Tensor], Dict[str, Optional[torch.Tensor]], Dict[str, Any]]:
         """Encode arbitrary-resolution ``(B, 3, H, W)`` images into DeepStack ``mem_levels``."""
         want_aux = self.training if return_aux is None else bool(return_aux)
@@ -5462,7 +5463,10 @@ class UniOMRv2Net(nn.Module):
         need_geom_field = bool(getattr(self.cfg, "staff_geometry_field", False)) and isinstance(
             self.staff_seg_head, StaffGeometryField
         )
-        need_pyramid = need_vprofile or need_p2_pack or need_geom_field or (
+        prose_head = getattr(self.encoder, "prose_layout_head", None)
+        want_prose = (not self.training) if return_prose is None else bool(return_prose)
+        need_prose = (prose_head is not None) and want_prose
+        need_pyramid = need_vprofile or need_p2_pack or need_geom_field or need_prose or (
             want_aux and ((self.staff_seg_head is not None) or (self.stroke_hog_head is not None))
         )
 
@@ -5554,6 +5558,24 @@ class UniOMRv2Net(nn.Module):
         if want_aux:
             if self.stroke_hog_head is not None and p2 is not None:
                 aux_enc["stroke_hog_pred"] = self.stroke_hog_head(p2)
+        if need_prose and p3 is not None and prose_head is not None:
+            eff_content_hw_px = content_hw_px
+            if eff_content_hw_px is None:
+                eff_content_hw_px = torch.tensor(
+                    [[float(images.shape[2]), float(images.shape[3])]],
+                    device=p3.device,
+                    dtype=torch.float32,
+                ).expand(p3.shape[0], 2)
+            prose_out = prose_head(p3, content_hw_px=eff_content_hw_px)
+            if not self.training:
+                router_info["prose_layout_out"] = {
+                    "heatmap": prose_out["heatmap"].detach().cpu(),
+                    "boxes_norm": prose_out["boxes_norm"].detach().cpu(),
+                    "orient_logits": prose_out["orient_logits"].detach().cpu(),
+                    "content_hw_px": (int(images.shape[2]), int(images.shape[3])),
+                }
+            else:
+                router_info["prose_layout_out"] = prose_out
 
         return mem_levels, aux_enc, router_info
 

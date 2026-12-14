@@ -70,6 +70,43 @@ _BARLINE_TOKS = frozenset({
     "bar-repeat-right",
     "bar-repeat-both",
 })
+_CLOSING_BARLINE_TOKS = frozenset({
+    "bar",
+    "bar-double",
+    "bar-light-heavy",
+    "bar-heavy-light",
+    "bar-repeat-right",
+    "bar-repeat-both",
+})
+_DUR_BEATS: Dict[str, float] = {
+    "breve": 8.0,
+    "whole": 4.0,
+    "half": 2.0,
+    "quarter": 1.0,
+    "eighth": 0.5,
+    "16th": 0.25,
+    "32nd": 0.125,
+    "64th": 0.0625,
+    "128th": 0.03125,
+}
+_PITCH_STEPS = frozenset({"A", "B", "C", "D", "E", "F", "G"})
+_TUP_PARAM_RE = re.compile(r"^tup-open-(\d+)-(\d+)$")
+_PARTIAL_BAR_TOK = "<partial_bar>"
+_PICKUP_TOK = "<pickup>"
+_PREV_STATE_OPEN = "<prev_state>"
+_PREV_STATE_CLOSE = "</prev_state>"
+_BOUNDARY_SLUR_OPENS = frozenset({"slur-start", "slur-1-open", "slur-2-open", "slur-3-open", "slur-4-open"})
+_BOUNDARY_SLUR_CLOSES = frozenset({"slur-stop", "slur-1-close", "slur-2-close", "slur-3-close", "slur-4-close"})
+_SLUR_OPEN_TO_CLOSE: Dict[str, str] = {
+    "slur-start": "slur-stop",
+    "slur-1-open": "slur-1-close",
+    "slur-2-open": "slur-2-close",
+    "slur-3-open": "slur-3-close",
+    "slur-4-open": "slur-4-close",
+}
+_SLUR_CLOSE_TO_OPEN: Dict[str, str] = {v: k for k, v in _SLUR_OPEN_TO_CLOSE.items()}
+_HAIRPIN_OPENS = frozenset({"hairpin-cresc-start", "hairpin-dim-start"})
+_HAIRPIN_CLOSE = "hairpin-stop"
 
 
 @dataclass
@@ -108,6 +145,8 @@ class ConsensusConfig:
     generator: str = "multi-teacher-consensus@v1"
     capture: str = "clean"
     preferred_teacher: str = "higher_r_meter"  # "a" | "b" | "higher_r_meter"
+    boundary_tolerant_meter: bool = True
+    meter_tol: float = 0.05
 
 
 @dataclass
@@ -129,6 +168,570 @@ class ConsensusResult:
 
 def tokenize_bekern(text: str) -> List[str]:
     return [t for t in str(text or "").strip().split() if t]
+
+
+def strip_prev_state_tokens(toks: Sequence[str]) -> List[str]:
+    """Strip any `<prev_state>...</prev_state>` cross-page prefix (Item #10: standalone pages only)."""
+    out: List[str] = []
+    in_ps = False
+    for t in toks:
+        if t == _PREV_STATE_OPEN:
+            in_ps = True
+            continue
+        if t == _PREV_STATE_CLOSE:
+            in_ps = False
+            continue
+        if not in_ps:
+            out.append(t)
+    return out
+
+
+def _parse_time_beats(tok: str) -> Optional[float]:
+    if not tok.startswith("time-"):
+        return None
+    body = tok[5:]
+    if body in ("C", "C-cut", "cut"):
+        return 4.0
+    parts = body.replace("/", "-").split("-")
+    if len(parts) == 2 and parts[0].isdigit() and parts[1].isdigit():
+        num, den = int(parts[0]), int(parts[1])
+        if num > 0 and den > 0:
+            return float(num) * (4.0 / float(den))
+    return None
+
+
+def _is_octave_tok(tok: str) -> bool:
+    if not tok:
+        return False
+    if tok[0] == "-":
+        return len(tok) > 1 and tok[1:].isdigit()
+    return tok.isdigit()
+
+
+def _is_note_or_rest_boundary(tok: str) -> bool:
+    """Return True if `tok` cannot belong to the modifier tail of a preceding note/rest."""
+    if (
+        tok in _DUR_BEATS
+        or tok in _BARLINE_TOKS
+        or tok in ("<sys>", "<staff>", "rest", "bar-rest", "grace", "grace-slash", "chord", "<chord>", "unpitched")
+        or tok in (_PARTIAL_BAR_TOK, _PICKUP_TOK, "<multirest>", "<transpose>", "<part>", "<staff-def>", "<group>", "</group>")
+        or tok.startswith(("voice-", "clef-", "key", "time-", "tup-", "dyn-", "hairpin-", "ottava-", "volta-", "pedal-", "mrep-", "<"))
+    ):
+        return True
+    return False
+
+
+def _dot_multiplier(n_dots: int) -> float:
+    if n_dots <= 0:
+        return 1.0
+    return 2.0 - (0.5 ** n_dots)
+
+
+@dataclass
+class _ParsedMeasureMeter:
+    voice_durs: Dict[Tuple[int, int], float] = field(default_factory=dict)
+    bar_rest_svs: Set[Tuple[int, int]] = field(default_factory=set)
+    explicit_tsigs: Set[float] = field(default_factory=set)
+    is_pickup: bool = False
+    is_partial_bar: bool = False
+    has_content: bool = False
+
+
+def compute_boundary_tolerant_r_meter(
+    music_toks: Sequence[str],
+    *,
+    tol: float = 0.05,
+) -> Dict[str, Any]:
+    """Compute standalone, page-split-ignorant interior meter conservation (`r_meter_interior`).
+
+    Designed for mid-piece / unsplit standalone pages WITHOUT `<prev_state>`:
+      1. Boundary exemption: when `M >= 3`, evaluates interior measures `1..M-2` only,
+         exempting `m=0` (pickup / split-start) and `m=M-1` (split-end / `<partial_bar>`)
+         from strict full-measure duration rejection. When `M < 3`, relaxes boundary bars
+         marked `<pickup>`/`<partial_bar>` or valid split-underfills (`0 < dur <= expected + tol`).
+      2. Implicit-meter tolerance: when printed `time-*` is absent on system 1 (mid-piece
+         page), infers the modal interior measure beat duration and verifies every interior
+         bar's per-(staff, voice) beat sum against it (so genuine interior rhythmic corruption
+         is still strictly rejected).
+      3. Supports `<partial_bar>`, `<pickup>` (with `<= 25%` interior spam guard), tuplets,
+         dotted notes/rests, chords, grace notes, `bar-rest`/`<multirest>`, and alternating
+         dual meters (`time-3-4 time-2-4`).
+    """
+    toks = strip_prev_state_tokens(music_toks)
+    toks = rcv._strip_layer3_and_schema(toks)
+    n = len(toks)
+    if n == 0:
+        return {
+            "r_meter_interior": 0.0,
+            "n_measures": 0,
+            "n_interior_checked": 0,
+            "n_interior_valid": 0,
+            "has_explicit_time_sys1": False,
+            "implicit_meter": False,
+            "inferred_bar_beats": None,
+            "active_tsigs_sys1": [],
+            "boundary_partial_start": False,
+            "boundary_partial_end": False,
+        }
+
+    measures: List[_ParsedMeasureMeter] = []
+    cur = _ParsedMeasureMeter()
+    active_tsigs: Set[float] = set()
+    active_tsigs_sys1: List[float] = []
+    has_explicit_time_sys1 = False
+    sys_idx = 0
+    cur_staff = 1
+    cur_voice = 1
+    tup_stack: List[float] = []
+    next_grace = False
+    next_chord = False
+
+    def _tup_mult() -> float:
+        m = 1.0
+        for f in tup_stack:
+            m *= f
+        return m
+
+    def _flush_measure() -> None:
+        nonlocal cur, cur_staff, cur_voice, next_grace, next_chord
+        if cur.has_content:
+            cur.explicit_tsigs = set(active_tsigs)
+            measures.append(cur)
+        cur = _ParsedMeasureMeter()
+        cur_staff = 1
+        cur_voice = 1
+        tup_stack.clear()
+        next_grace = False
+        next_chord = False
+
+    i = 0
+    while i < n:
+        tok = toks[i]
+
+        if tok == "<sys>":
+            _flush_measure()
+            sys_idx += 1
+            i += 1
+            continue
+
+        if tok in _CLOSING_BARLINE_TOKS:
+            _flush_measure()
+            i += 1
+            continue
+
+        if tok == "bar-repeat-left":
+            if cur.has_content and (cur.voice_durs or cur.bar_rest_svs):
+                _flush_measure()
+            i += 1
+            continue
+
+        if tok == _PARTIAL_BAR_TOK:
+            cur.is_partial_bar = True
+            cur.has_content = True
+            i += 1
+            continue
+
+        if tok == _PICKUP_TOK:
+            cur.is_pickup = True
+            cur.has_content = True
+            i += 1
+            continue
+
+        if tok.startswith("time-"):
+            run_tsigs: Set[float] = set()
+            while i < n and toks[i].startswith("time-"):
+                tb = _parse_time_beats(toks[i])
+                if tb is not None:
+                    run_tsigs.add(tb)
+                i += 1
+            if run_tsigs:
+                active_tsigs = run_tsigs
+                if sys_idx == 0 and len(measures) == 0:
+                    has_explicit_time_sys1 = True
+                    active_tsigs_sys1 = sorted(run_tsigs)
+            continue
+
+        if tok == "<staff>":
+            cur_staff += 1
+            cur_voice = 1
+            tup_stack.clear()
+            next_grace = False
+            next_chord = False
+            i += 1
+            continue
+
+        if tok.startswith("voice-"):
+            suf = tok[6:]
+            if suf.isdigit():
+                cur_voice = int(suf)
+                tup_stack.clear()
+                next_grace = False
+                next_chord = False
+            i += 1
+            continue
+
+        if tok == "tup-open":
+            if i + 3 < n and toks[i + 1].isdigit() and toks[i + 2] == ":" and toks[i + 3].isdigit():
+                actual, normal = int(toks[i + 1]), int(toks[i + 3])
+                if actual > 0 and normal > 0:
+                    tup_stack.append(float(normal) / float(actual))
+                i += 4
+                continue
+            i += 1
+            continue
+
+        m_tup = _TUP_PARAM_RE.match(tok)
+        if m_tup is not None:
+            actual, normal = int(m_tup.group(1)), int(m_tup.group(2))
+            if actual > 0 and normal > 0:
+                tup_stack.append(float(normal) / float(actual))
+            i += 1
+            continue
+
+        if tok == "tup-close":
+            if tup_stack:
+                tup_stack.pop()
+            i += 1
+            continue
+
+        if tok in ("grace", "grace-slash"):
+            next_grace = True
+            i += 1
+            continue
+
+        if tok in ("chord", "<chord>"):
+            next_chord = True
+            i += 1
+            continue
+
+        if tok == "bar-rest":
+            cur.bar_rest_svs.add((cur_staff, cur_voice))
+            cur.has_content = True
+            next_grace = False
+            next_chord = False
+            i += 1
+            continue
+
+        if tok == "<multirest>":
+            cur.bar_rest_svs.add((cur_staff, cur_voice))
+            cur.has_content = True
+            next_grace = False
+            next_chord = False
+            i += 1
+            if i < n and (toks[i].startswith("multirest-") or toks[i].isdigit()):
+                i += 1
+            continue
+
+        if tok == "<transpose>":
+            i += 3 if (i + 2 < n) else 1
+            continue
+
+        if tok == "rest":
+            if i + 1 < n and toks[i + 1] in _DUR_BEATS:
+                base = _DUR_BEATS[toks[i + 1]]
+                j = i + 2
+                n_dots = 0
+                while j < n and not _is_note_or_rest_boundary(toks[j]):
+                    if toks[j] == "dot":
+                        n_dots += 1
+                    j += 1
+                sv = (cur_staff, cur_voice)
+                cur.voice_durs[sv] = cur.voice_durs.get(sv, 0.0) + base * _dot_multiplier(n_dots) * _tup_mult()
+                cur.has_content = True
+                next_grace = False
+                next_chord = False
+                i = j
+                continue
+            i += 1
+            continue
+
+        # Pitched or unpitched note: [unpitched] <dur> <step> <oct> [tail...]
+        j = i
+        if toks[j] == "unpitched":
+            j += 1
+        if (
+            j + 2 < n
+            and toks[j] in _DUR_BEATS
+            and toks[j + 1] in _PITCH_STEPS
+            and _is_octave_tok(toks[j + 2])
+        ):
+            base = _DUR_BEATS[toks[j]]
+            k = j + 3
+            n_dots = 0
+            while k < n and not _is_note_or_rest_boundary(toks[k]):
+                if toks[k] == "dot":
+                    n_dots += 1
+                k += 1
+            if not next_grace and not next_chord:
+                sv = (cur_staff, cur_voice)
+                cur.voice_durs[sv] = cur.voice_durs.get(sv, 0.0) + base * _dot_multiplier(n_dots) * _tup_mult()
+            cur.has_content = True
+            next_chord = False
+            if not (k < n and toks[k] in ("chord", "<chord>")):
+                next_grace = False
+            i = k
+            continue
+
+        i += 1
+
+    _flush_measure()
+
+    m_count = len(measures)
+    if m_count == 0:
+        return {
+            "r_meter_interior": 0.0,
+            "n_measures": 0,
+            "n_interior_checked": 0,
+            "n_interior_valid": 0,
+            "has_explicit_time_sys1": has_explicit_time_sys1,
+            "implicit_meter": False,
+            "inferred_bar_beats": None,
+            "active_tsigs_sys1": active_tsigs_sys1,
+            "boundary_partial_start": False,
+            "boundary_partial_end": False,
+        }
+
+    interior_indices = list(range(1, m_count - 1)) if m_count >= 3 else list(range(m_count))
+
+    # Infer modal interior bar duration (used for implicit-meter mid-piece pages & diagnostics)
+    dur_counts: Counter[float] = Counter()
+    for idx in interior_indices:
+        for d in measures[idx].voice_durs.values():
+            if d > 1e-6:
+                dur_counts[round(d, 3)] += 1
+    if not dur_counts:
+        for b in measures:
+            for d in b.voice_durs.values():
+                if d > 1e-6:
+                    dur_counts[round(d, 3)] += 1
+    inferred_bar_beats: Optional[float] = None
+    if dur_counts:
+        inferred_bar_beats = max(dur_counts.items(), key=lambda kv: (kv[1], kv[0]))[0]
+
+    # Anti-hacking <pickup> spam guard on interior measures
+    n_int_pickup = sum(1 for idx in interior_indices if measures[idx].is_pickup)
+    pickup_spam = (len(interior_indices) >= 4) and (
+        float(n_int_pickup) / float(len(interior_indices)) > 0.25
+    )
+
+    n_checked = 0
+    n_valid = 0
+    for idx in interior_indices:
+        b = measures[idx]
+        durs = [d for d in b.voice_durs.values() if d > 1e-6]
+        if not durs:
+            if b.bar_rest_svs:
+                n_checked += 1
+                n_valid += 1
+            continue
+        expected_set = b.explicit_tsigs if b.explicit_tsigs else (
+            {inferred_bar_beats} if inferred_bar_beats is not None else set()
+        )
+        if not expected_set:
+            continue
+        n_checked += 1
+        voices_agree = all(abs(d - durs[0]) <= tol for d in durs[1:])
+        max_exp = max(expected_set)
+        is_boundary_in_short_page = (m_count < 3) and (idx == 0 or idx == m_count - 1)
+        relax_underfill = (
+            (b.is_pickup and not pickup_spam)
+            or b.is_partial_bar
+            or (is_boundary_in_short_page and (b.is_pickup or b.is_partial_bar))
+        )
+        # For a 2-bar page without explicit <pickup>/<partial_bar>, allow a single boundary
+        # split bar (0 < dur <= max_exp + tol) if the sibling bar is a full measure.
+        if is_boundary_in_short_page and not relax_underfill and m_count == 2:
+            other = measures[1 - idx]
+            other_durs = [d for d in other.voice_durs.values() if d > 1e-6]
+            other_full = bool(other.bar_rest_svs and not other_durs) or (
+                bool(other_durs)
+                and any(all(abs(d - exp) <= tol for d in other_durs) for exp in expected_set)
+            )
+            if other_full:
+                relax_underfill = True
+
+        if relax_underfill:
+            ok = voices_agree and all(1e-6 < d <= max_exp + tol for d in durs)
+        else:
+            ok = voices_agree and any(
+                all(abs(d - exp) <= tol for d in durs) for exp in expected_set
+            )
+        if ok:
+            n_valid += 1
+
+    r_meter_interior = (float(n_valid) / float(n_checked)) if n_checked > 0 else 1.0
+
+    def _is_partial_boundary(b: _ParsedMeasureMeter) -> bool:
+        if b.is_pickup or b.is_partial_bar:
+            return True
+        exp_set = b.explicit_tsigs if b.explicit_tsigs else (
+            {inferred_bar_beats} if inferred_bar_beats is not None else set()
+        )
+        durs = [d for d in b.voice_durs.values() if d > 1e-6]
+        if not exp_set or not durs:
+            return False
+        min_exp = min(exp_set)
+        return any(d < min_exp - tol for d in durs)
+
+    return {
+        "r_meter_interior": float(r_meter_interior),
+        "n_measures": m_count,
+        "n_interior_checked": n_checked,
+        "n_interior_valid": n_valid,
+        "has_explicit_time_sys1": has_explicit_time_sys1,
+        "implicit_meter": (not has_explicit_time_sys1) and (inferred_bar_beats is not None),
+        "inferred_bar_beats": inferred_bar_beats,
+        "active_tsigs_sys1": active_tsigs_sys1,
+        "boundary_partial_start": _is_partial_boundary(measures[0]),
+        "boundary_partial_end": _is_partial_boundary(measures[-1]),
+    }
+
+
+def normalize_boundary_artifacts_for_consensus(
+    music_toks: Sequence[str],
+    *,
+    strip_leading_time: bool = False,
+) -> List[str]:
+    """Strip ONLY page-boundary continuation artifacts for cross-teacher `tok_lcs`.
+
+    Removes:
+      1. Any `<prev_state>...</prev_state>` prefix (Item #10: standalone pages only).
+      2. Unmatched dangling closers in measure `0` (`tie-stop`, `slur-stop`,
+         `slur-*-close`, `hairpin-stop`) and boundary `<partial_bar>` — while keeping
+         matched pairs inside measure `0` and all interior measures untouched.
+      3. Unmatched dangling openers in measure `M-1` (`tie-start`, `slur-start`,
+         `slur-*-open`, `hairpin-cresc-start`, `hairpin-dim-start`) and boundary
+         `<partial_bar>` — while keeping matched pairs inside measure `M-1` untouched.
+      4. Optionally leading system-header `time-*` tokens when `strip_leading_time=True`
+         (used on implicit-meter mid-piece pages when interior bar durations agree).
+    """
+    toks = strip_prev_state_tokens(music_toks)
+    if not toks:
+        return []
+
+    if strip_leading_time:
+        stripped: List[str] = []
+        in_sys_hdr = True
+        for t in toks:
+            if t == "<sys>":
+                in_sys_hdr = True
+                stripped.append(t)
+                continue
+            if in_sys_hdr:
+                if t.startswith("time-"):
+                    continue
+                if not (
+                    t.startswith(("clef-", "key", "lines-", "<schema:"))
+                    or t in ("<part>", "<staff-def>", "<group>", "</group>", "brace", "bracket", "barline", "<transpose>")
+                    or (t.lstrip("+-").isdigit() and len(t) <= 3)
+                ):
+                    in_sys_hdr = False
+            stripped.append(t)
+        toks = stripped
+
+    # Partition into (tokens, is_measure_with_content) chunks delimited by barlines / <sys>
+    chunks: List[Tuple[List[str], bool]] = []
+    cur: List[str] = []
+    cur_has_music = False
+    for t in toks:
+        if t in _CLOSING_BARLINE_TOKS or t == "<sys>":
+            cur.append(t)
+            chunks.append((cur, cur_has_music))
+            cur = []
+            cur_has_music = False
+        elif t == "bar-repeat-left" and cur_has_music:
+            cur.append(t)
+            chunks.append((cur, True))
+            cur = []
+            cur_has_music = False
+        else:
+            cur.append(t)
+            if t in _DUR_BEATS or t in ("rest", "bar-rest", "<multirest>", _PARTIAL_BAR_TOK):
+                cur_has_music = True
+    if cur:
+        chunks.append((cur, cur_has_music))
+
+    music_chunk_idxs = [idx for idx, (_, hm) in enumerate(chunks) if hm]
+    if not music_chunk_idxs:
+        return list(toks)
+
+    first_idx = music_chunk_idxs[0]
+    last_idx = music_chunk_idxs[-1]
+
+    # Measure 0: strip unmatched dangling closers & boundary <partial_bar>
+    first_toks = chunks[first_idx][0]
+    cleaned_first: List[str] = []
+    tie_open = 0
+    slur_open: Counter[str] = Counter()
+    hairpin_open = 0
+    for t in first_toks:
+        if t == _PARTIAL_BAR_TOK:
+            continue
+        if t == "tie-start":
+            tie_open += 1
+            cleaned_first.append(t)
+        elif t == "tie-stop":
+            if tie_open > 0:
+                tie_open -= 1
+                cleaned_first.append(t)
+            # else: dangling continuation from previous page -> strip
+        elif t in _BOUNDARY_SLUR_OPENS:
+            slur_open[t] += 1
+            cleaned_first.append(t)
+        elif t in _BOUNDARY_SLUR_CLOSES:
+            opener = _SLUR_CLOSE_TO_OPEN[t]
+            if slur_open[opener] > 0:
+                slur_open[opener] -= 1
+                cleaned_first.append(t)
+        elif t in _HAIRPIN_OPENS:
+            hairpin_open += 1
+            cleaned_first.append(t)
+        elif t == _HAIRPIN_CLOSE:
+            if hairpin_open > 0:
+                hairpin_open -= 1
+                cleaned_first.append(t)
+        else:
+            cleaned_first.append(t)
+    chunks[first_idx] = (cleaned_first, True)
+
+    # Measure M-1: strip unmatched dangling openers & boundary <partial_bar>
+    last_toks = chunks[last_idx][0]
+    keep_mask = [True] * len(last_toks)
+    tie_close = 0
+    slur_close: Counter[str] = Counter()
+    hairpin_close = 0
+    for pos in range(len(last_toks) - 1, -1, -1):
+        t = last_toks[pos]
+        if t == _PARTIAL_BAR_TOK:
+            keep_mask[pos] = False
+        elif t == "tie-stop":
+            tie_close += 1
+        elif t == "tie-start":
+            if tie_close > 0:
+                tie_close -= 1
+            else:
+                keep_mask[pos] = False
+        elif t in _BOUNDARY_SLUR_CLOSES:
+            slur_close[t] += 1
+        elif t in _BOUNDARY_SLUR_OPENS:
+            closer = _SLUR_OPEN_TO_CLOSE[t]
+            if slur_close[closer] > 0:
+                slur_close[closer] -= 1
+            else:
+                keep_mask[pos] = False
+        elif t == _HAIRPIN_CLOSE:
+            hairpin_close += 1
+        elif t in _HAIRPIN_OPENS:
+            if hairpin_close > 0:
+                hairpin_close -= 1
+            else:
+                keep_mask[pos] = False
+    chunks[last_idx] = ([t for t, keep in zip(last_toks, keep_mask) if keep], True)
+
+    out: List[str] = []
+    for c_toks, _ in chunks:
+        out.extend(c_toks)
+    return out
 
 
 def split_systems(text: str) -> List[str]:
@@ -255,7 +858,7 @@ def has_repetition_loop(
     bars: List[Tuple[str, ...]] = []
     cur: List[str] = []
     for t in music_toks:
-        if t in _BARLINE_TOKS or t == "<sys>":
+        if t in _BARLINE_TOKS or t in ("<sys>", _PARTIAL_BAR_TOK):
             if cur:
                 bars.append(tuple(cur))
                 cur = []
@@ -506,14 +1109,21 @@ def evaluate_consensus_pair(
         return ConsensusResult(accepted=False, reasons=[leak_reason], metrics=metrics)
 
     # ── Gate 1: Clean Decode + OOV + Token Budget + Rust Compile ──
-    toks_a = tokenize_bekern(pred_a.bekern_text)
-    toks_b = tokenize_bekern(pred_b.bekern_text)
+    # Enforce Item #10: every page decodes & filters standalone (strip any <prev_state> prefix).
+    toks_a = strip_prev_state_tokens(tokenize_bekern(pred_a.bekern_text))
+    toks_b = strip_prev_state_tokens(tokenize_bekern(pred_b.bekern_text))
+    standalone_text_a = " ".join(toks_a)
+    standalone_text_b = " ".join(toks_b)
     n_tok_a = pred_a.token_count if pred_a.token_count is not None else len(toks_a)
     n_tok_b = pred_b.token_count if pred_b.token_count is not None else len(toks_b)
     metrics["n_tok_a"] = int(n_tok_a)
     metrics["n_tok_b"] = int(n_tok_b)
+    metrics["standalone_page_only"] = True
 
-    for tag, pred, toks, n_tok in (("a", pred_a, toks_a, n_tok_a), ("b", pred_b, toks_b, n_tok_b)):
+    for tag, pred, toks, n_tok, s_txt in (
+        ("a", pred_a, toks_a, n_tok_a, standalone_text_a),
+        ("b", pred_b, toks_b, n_tok_b, standalone_text_b),
+    ):
         if not pred.hit_eos:
             reasons.append(f"gate1_no_eos_{tag}")
         if pred.truncated:
@@ -522,7 +1132,7 @@ def evaluate_consensus_pair(
             reasons.append(f"gate1_empty_{tag}")
         if n_tok > c.max_tokens:
             reasons.append(f"gate1_too_long_{tag}:{n_tok}>{c.max_tokens}")
-        oov_issues = check_oov_and_warn(pred.bekern_text, toks, valid_vocab=valid_vocab)
+        oov_issues = check_oov_and_warn(s_txt, toks, valid_vocab=valid_vocab)
         for oi in oov_issues:
             reasons.append(f"gate1_{oi}_{tag}")
 
@@ -533,8 +1143,8 @@ def evaluate_consensus_pair(
         vfn = rust_verifier if rust_verifier is not None else (
             lambda txt: default_rust_bekern_verifier(txt, rust_bin=c.rust_bin)
         )
-        ok_a, msg_a = vfn(pred_a.bekern_text)
-        ok_b, msg_b = vfn(pred_b.bekern_text)
+        ok_a, msg_a = vfn(standalone_text_a)
+        ok_b, msg_b = vfn(standalone_text_b)
         metrics["rust_ok_a"] = bool(ok_a)
         metrics["rust_ok_b"] = bool(ok_b)
         if not ok_a:
@@ -547,7 +1157,32 @@ def evaluate_consensus_pair(
     # ── Gate 2: Cross-Teacher Agreement (tok_lcs >= 0.90 AND note_f1 >= 0.92) ──
     music_a = rcv._strip_layer3_and_schema(toks_a)
     music_b = rcv._strip_layer3_and_schema(toks_b)
-    tok_lcs = float(rcv._fast_tok_lcs_f1(music_a, music_b))
+
+    # Compute standalone boundary-tolerant interior meter early so implicit-meter
+    # mid-piece pages can also ignore unprinted `time-*` header disagreements.
+    meter_info_a = compute_boundary_tolerant_r_meter(music_a, tol=c.meter_tol)
+    meter_info_b = compute_boundary_tolerant_r_meter(music_b, tol=c.meter_tol)
+
+    raw_tok_lcs = float(rcv._fast_tok_lcs_f1(music_a, music_b))
+    if c.boundary_tolerant_meter:
+        ib_a = meter_info_a["inferred_bar_beats"]
+        ib_b = meter_info_b["inferred_bar_beats"]
+        beats_compatible = (
+            ib_a is not None
+            and ib_b is not None
+            and abs(float(ib_a) - float(ib_b)) <= c.meter_tol
+        )
+        strip_time_for_lcs = (
+            (not meter_info_a["has_explicit_time_sys1"] or not meter_info_b["has_explicit_time_sys1"])
+            and beats_compatible
+        )
+        norm_a = normalize_boundary_artifacts_for_consensus(music_a, strip_leading_time=strip_time_for_lcs)
+        norm_b = normalize_boundary_artifacts_for_consensus(music_b, strip_leading_time=strip_time_for_lcs)
+        boundary_tok_lcs = float(rcv._fast_tok_lcs_f1(norm_a, norm_b))
+        tok_lcs = max(raw_tok_lcs, boundary_tok_lcs)
+    else:
+        tok_lcs = raw_tok_lcs
+
     meas_a = rcv.parse_measure_notes(music_a)
     meas_b = rcv.parse_measure_notes(music_b)
     n_notes_a = count_pitched_notes(meas_a)
@@ -555,6 +1190,7 @@ def evaluate_consensus_pair(
     note_f1 = float(rcv.compute_dp_note_f1(meas_a, meas_b)) if (n_notes_a > 0 and n_notes_b > 0) else 0.0
 
     metrics["tok_lcs"] = round(tok_lcs, 5)
+    metrics["tok_lcs_raw"] = round(raw_tok_lcs, 5)
     metrics["note_f1"] = round(note_f1, 5)
     metrics["n_notes_a"] = n_notes_a
     metrics["n_notes_b"] = n_notes_b
@@ -570,9 +1206,13 @@ def evaluate_consensus_pair(
     if min(len(meas_a), len(meas_b)) < c.min_measures:
         reasons.append(f"gate2_too_few_measures:{min(len(meas_a), len(meas_b))}<{c.min_measures}")
 
-    # ── Gate 3: Structural Integrity (r_meter >= 0.95, 0 loops, n_staves >= min_staves) ──
-    _, r_meter_a = rcv._compute_r_meter(music_a)
-    _, r_meter_b = rcv._compute_r_meter(music_b)
+    # ── Gate 3: Structural Integrity (r_meter_interior >= 0.95, 0 loops, n_staves >= min_staves) ──
+    if c.boundary_tolerant_meter:
+        r_meter_a = float(meter_info_a["r_meter_interior"])
+        r_meter_b = float(meter_info_b["r_meter_interior"])
+    else:
+        _, r_meter_a = rcv._compute_r_meter(music_a)
+        _, r_meter_b = rcv._compute_r_meter(music_b)
     n_staves_a = int(rcv._count_declared_or_modal_staves(toks_a))
     n_staves_b = int(rcv._count_declared_or_modal_staves(toks_b))
     loop_a, loop_msg_a = has_repetition_loop(
@@ -586,6 +1226,16 @@ def evaluate_consensus_pair(
 
     metrics["r_meter_a"] = round(float(r_meter_a), 5)
     metrics["r_meter_b"] = round(float(r_meter_b), 5)
+    metrics["r_meter_interior_a"] = round(float(meter_info_a["r_meter_interior"]), 5)
+    metrics["r_meter_interior_b"] = round(float(meter_info_b["r_meter_interior"]), 5)
+    metrics["implicit_meter_a"] = bool(meter_info_a["implicit_meter"])
+    metrics["implicit_meter_b"] = bool(meter_info_b["implicit_meter"])
+    metrics["inferred_bar_beats_a"] = meter_info_a["inferred_bar_beats"]
+    metrics["inferred_bar_beats_b"] = meter_info_b["inferred_bar_beats"]
+    metrics["boundary_partial_start_a"] = bool(meter_info_a["boundary_partial_start"])
+    metrics["boundary_partial_end_a"] = bool(meter_info_a["boundary_partial_end"])
+    metrics["boundary_partial_start_b"] = bool(meter_info_b["boundary_partial_start"])
+    metrics["boundary_partial_end_b"] = bool(meter_info_b["boundary_partial_end"])
     metrics["n_staves_a"] = n_staves_a
     metrics["n_staves_b"] = n_staves_b
 
@@ -606,18 +1256,18 @@ def evaluate_consensus_pair(
     if n_staves_a != n_staves_b:
         reasons.append(f"gate3_stave_mismatch:{n_staves_a}!={n_staves_b}")
 
-    # Pick winning teacher target
+    # Pick winning teacher target (always standalone text with no <prev_state>)
     if c.preferred_teacher == "a":
-        chosen_tag, chosen_pred, chosen_staves = "a", pred_a, n_staves_a
+        chosen_tag, chosen_text, chosen_staves = "a", standalone_text_a, n_staves_a
     elif c.preferred_teacher == "b":
-        chosen_tag, chosen_pred, chosen_staves = "b", pred_b, n_staves_b
+        chosen_tag, chosen_text, chosen_staves = "b", standalone_text_b, n_staves_b
     else:
         if r_meter_b > r_meter_a:
-            chosen_tag, chosen_pred, chosen_staves = "b", pred_b, n_staves_b
+            chosen_tag, chosen_text, chosen_staves = "b", standalone_text_b, n_staves_b
         else:
-            chosen_tag, chosen_pred, chosen_staves = "a", pred_a, n_staves_a
+            chosen_tag, chosen_text, chosen_staves = "a", standalone_text_a, n_staves_a
 
-    systems = split_systems(chosen_pred.bekern_text)
+    systems = split_systems(chosen_text)
     metrics["n_systems"] = len(systems)
     if len(systems) < c.min_systems:
         reasons.append(f"gate3_too_few_systems:{len(systems)}<{c.min_systems}")
@@ -627,13 +1277,13 @@ def evaluate_consensus_pair(
 
     # ── Gate 4: Optional Harmonic Outlier Gate (EXP-RM-01 / EXP-RM-02) ──
     if c.max_bar_nll_cap is not None and music_lm_scorer is not None:
-        max_bar_nll = float(music_lm_scorer(chosen_pred.bekern_text))
+        max_bar_nll = float(music_lm_scorer(chosen_text))
         metrics["max_bar_nll"] = round(max_bar_nll, 5)
         if max_bar_nll > c.max_bar_nll_cap:
             reasons.append(f"gate4_high_max_bar_nll:{max_bar_nll:.4f}>{c.max_bar_nll_cap:.4f}")
 
     if c.rm_score_min is not None and disc_rm_scorer is not None:
-        rm_score = float(disc_rm_scorer(chosen_pred.bekern_text))
+        rm_score = float(disc_rm_scorer(chosen_text))
         metrics["rm_score"] = round(rm_score, 5)
         if rm_score < c.rm_score_min:
             reasons.append(f"gate4_low_rm_score:{rm_score:.4f}<{c.rm_score_min:.4f}")
@@ -646,7 +1296,7 @@ def evaluate_consensus_pair(
     if bekern_out_dir is not None:
         bekern_out_dir.mkdir(parents=True, exist_ok=True)
         stem = page_stem or Path(str(meta.get("image") or "page")).stem
-        h8 = hashlib.sha1(f"{stem}:{chosen_pred.bekern_text}".encode("utf-8")).hexdigest()[:8]
+        h8 = hashlib.sha1(f"{stem}:{chosen_text}".encode("utf-8")).hexdigest()[:8]
         for s_idx, sys_txt in enumerate(systems):
             p = bekern_out_dir / f"{stem}_{h8}_s{s_idx:02d}.txt"
             p.write_text(sys_txt + "\n", encoding="utf-8")
@@ -667,7 +1317,7 @@ def evaluate_consensus_pair(
         reasons=[],
         metrics=metrics,
         chosen_teacher=chosen_tag,
-        chosen_bekern=chosen_pred.bekern_text,
+        chosen_bekern=chosen_text,
         chosen_systems=systems,
         row=row,
     )

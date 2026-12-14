@@ -1,0 +1,5 @@
+# Goal — `bnf-gallica`
+
+- **Source:** Bibliothèque nationale de France (`BnF`) **Gallica** digitized music manuscripts (`gallica.bnf.fr`, ARK prefix `12148/btv1b*`), specifically accessed via the Hugging Face wrapper datasets `HugoSchtr/debussy-omr-fullpage-lvl` and `HugoSchtr/debussy-omr-system-lvl` (37 Claude Debussy autograph/manuscript works).
+- **Original Objective:** Harvest real 20th-century portrait multi-system handwritten piano/vocal scores with human-transcribed ground truth to bridge the sim-to-real handwritten OMR gap (`iter14–iter16` era) and provide real handwritten holdout pieces for evaluation.
+- **Current Policy & Target:** **Strictly quarantined from all commercial training (`0` rows permitted in `iter19–iter29+` and Phase-4 `UniOMR-144M`).** Only `4` held-out portrait works (`8` pages) remain strictly internal-eval-only inside `OMR-NorthStar` / legacy `suite31_hw` (never redistributed) while commercial-safe `PDM 1.0 × CC0` archives (SBB Berlin, SLUB Dresden, BSB Munich, ÖNB Vienna, Polona, e-manuscripta, NIFC) supply all active real-HW training and evaluation data.

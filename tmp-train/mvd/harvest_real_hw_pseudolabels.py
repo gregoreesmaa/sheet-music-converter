@@ -34,6 +34,7 @@ from __future__ import annotations
 
 import argparse
 from collections import Counter
+import contextlib
 from dataclasses import asdict, dataclass
 import gc
 import hashlib
@@ -772,10 +773,23 @@ def check_pre_decode_gates(
 
 
 def split_systems(raw_tokens: Sequence[str]) -> List[List[str]]:
-    """Split a full-page UniOMR token list on ``<sys>`` into non-empty systems."""
+    """Split a full-page UniOMR token list on ``<sys>`` into non-empty standalone systems.
+
+    Strips any leading ``<prev_state>...</prev_state>`` cross-page prefix so every
+    harvested pseudo-label page is 100% standalone.
+    """
     systems: List[List[str]] = []
     cur: List[str] = []
+    in_prev_state = False
     for tok in raw_tokens:
+        if tok == "<prev_state>":
+            in_prev_state = True
+            continue
+        if tok == "</prev_state>":
+            in_prev_state = False
+            continue
+        if in_prev_state:
+            continue
         if tok == uni_omr.SYS_TOKEN:
             if cur:
                 systems.append(cur)
@@ -879,7 +893,7 @@ def compute_music_stats(systems: Sequence[Sequence[str]]) -> Dict[str, Any]:
         n_tokens += len(sys_toks)
         n_notes += _count_notes_in_tokens(sys_toks)
 
-        # Split system into closed measures on closing barlines.
+        # Split system into closed measures on closing barlines (and count trailing <partial_bar> split bars).
         measures: List[List[str]] = []
         cur_m: List[str] = []
         for tok in sys_toks:
@@ -888,6 +902,8 @@ def compute_music_stats(systems: Sequence[Sequence[str]]) -> Dict[str, Any]:
                 cur_m = []
             else:
                 cur_m.append(tok)
+        if cur_m and ("<partial_bar>" in cur_m or _count_notes_in_tokens(cur_m) > 0):
+            measures.append(cur_m)
 
         n_measures += len(measures)
         sys_staff_counts: List[int] = []
@@ -1694,7 +1710,7 @@ def decode_page_model(
             elif device.type == "cuda" and use_bf16:
                 ctx = torch.autocast(device_type="cuda", dtype=torch.bfloat16)
             else:
-                ctx = ev._nullcontext()
+                ctx = contextlib.nullcontext()
             with torch.inference_mode(), ctx:
                 if use_mtp_spec:
                     seq, mtp_stats = ev.generate_mtp_spec(

@@ -16,6 +16,7 @@ Everything is Rust, split into small single-purpose crates.
 | `data-gen/hand-ink` | **[LEGACY — SUPERSEDED BY `hw-score-sim`]** Clean render PNG → handwritten-ink-variant PNG + per-file JSON params. Deterministic Rust port of `tmp-train/hw-synth/v3` level `v3_high`. Do not use for new HW waves; use companion `hw-score-sim`. |
 | `data-gen/dataset-pack` | **[ACTIVE]** Validate image↔notation pairs by stem, train/val/test split, SHA-256 manifest, DVC-friendly layout. |
 | `data-gen/score-corpus` | Real training & benchmark source: OpenScore Lieder `.mscx`, `suite31/` & `suite31_hw_manifest.json`, `gate20/`, `renders/`, `renders-fonts/`, `degraded10/`. |
+| `harvests/` | **[ACTIVE]** Strictly flat, self-contained data-source registry (`harvests/<source-slug>/` with 6 files: `GOAL.md`, `PROGRESS.md`, `RESULT.md`, `QUALITY.md`, `LICENSE.md`, `POINTERS.md`). Check FIRST before probing any archive; governed by `.agents/skills/data-harvests/SKILL.md`. |
 | `data-gen/pipeline-orchestrator` | Drives `render → vary → degrade → pack` from one TOML config. Config/RNG/hashing/CLI are std-only, with a single permissive `image 0.25` (`jpeg` feature) dependency for JPEG output. Stage bodies are deterministic placeholders behind the `(seed, stage, key)` contract — see below. |
 | `converter/ingest-cleanup` | **[LEGACY CLASSICAL SCAFFOLDING]** Photo → deskewed binary image. EXIF normalize + blur/glare quality gates (superseded in production by `UniOMR` end-to-end preprocessing). |
 | `converter/layout-staff` | **[LEGACY CLASSICAL SCAFFOLDING]** Classical staff-system fallback (superseded by `UniOMR` + `staff_space_norm.py`). |
@@ -103,6 +104,20 @@ resolves to the WSL stub and fails. Each crate also runs standalone —
   `variance_ratio ∈ [0.85, 1.25]` & `within_page_std_ratio >= 0.85`,
   layout/font/musical/Layer-3/`neg_control` quotas, commercial allowlist, and
   per-row surgical provenance) before training.
+- **Mandatory HPO in Every Training Cycle:** Every training iteration
+  (`iter32+`) MUST incorporate targeted HPO (`EXP-HPO-01..04`: post-hoc
+  decode-guard/inference sweep + staged training HPO + outer-loop DoReMi bucket
+  updates) and/or promoted differentiable parameterizations (`EXP-DIFF-01..04`)
+  — never leave HPO unused.
+- **Mandatory RLVR in Current Training Process:** Post-SFT `RLVR`
+  (`--rlvr-grpo` on `rlvr_megacorp_unlabeled_10k.tar` + `OMR-NorthStar v0.3`
+  gating) MUST be integrated as a standard stage of every flagship training
+  cycle (`iter31` post-SFT / `iter32+`), not deferred indefinitely.
+- **Strictly Standalone Single-Page Decoding (No Cross-Sheet `<prev_state>` Dependency):**
+  Per explicit user decision (2026-12-14), a proper OMR solution MUST decode
+  every single page completely standalone without relying on multiple sheets or
+  prior-page `<prev_state>` carryover. Always use boundary-tolerant single-page
+  decoding and `pseudo_consensus_filter.py` (`standalone_page_only=True`).
 - **Calendar Compute Rule (Customer Decision — MANDATORY):**
   **December 2026: `0.00` Colab CU burn** — preserve all `301.79 CU` untouched.
   All December training, distillation, evaluation, and data harvests run on
@@ -187,6 +202,10 @@ resolves to the WSL stub and fails. Each crate also runs standalone —
   single-page promotion pipeline (visual canvas/staff-count gate → forced
   single-page `[m_start, m_end)` & `<sys>` alignment/slicing → eyeball QA;
   never merge unsliced/multi-page GOLD matches into training manifests).
+- `.agents/skills/data-harvests/SKILL.md` — mandatory flat data-source registry
+  playbook (`harvests/<source-slug>/` with 6 files + Outcome/Quality enums;
+  check `harvests/` FIRST before probing any archive and update immediately on
+  every probe, harvest, alignment, pseudo-label, promotion, or quarantine).
 - Read `AGENTS.md`, `goal.md`, the Final v14 spec/plan, and the top sections of
   `todo.md` + `progress.md` at the start of any session or goal continuation
   before touching code. Update `progress.md` whenever a worker result is

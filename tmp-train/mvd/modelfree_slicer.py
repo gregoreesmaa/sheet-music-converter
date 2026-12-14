@@ -87,6 +87,7 @@ import neg_control_gate as ncg  # noqa: E402
 
 GOLD_JSONL = Path(r"D:\tmp\hw-align\rism_pae_100k_gold_matches.jsonl")
 DEFAULT_OUT_DIR = Path(r"D:\tmp\rism-gold-modelfree-iter16")
+DEFAULT_ROWNET_WEIGHTS = REPO_ROOT / "tmp-train" / "row-retrain" / "rownet_v2.onnx"
 ASER_BIN = (
     REPO_ROOT
     / "converter"
@@ -1392,6 +1393,653 @@ def recover_majority_systems(
                     out_vis["all_systems_uniform"] = True
                     out_vis["system_staff_counts"] = [target_staves] * len(maj_crops)
                     return out_vis, "majority_edge_outlier_drop"
+
+    return vis, ""
+
+
+# ---------------------------------------------------------------------------
+# 1c. Classical-CV & Neural Staff/System Count Rescue (v2.5)
+# ---------------------------------------------------------------------------
+
+_ROWNET_ORT_SESSIONS: Dict[str, Any] = {}
+
+
+def _build_uniform_system_crops(
+    flat_staves: Sequence[Dict[str, Any]],
+    target_staves: int,
+    h_page: int,
+    med_sh: float,
+) -> List[Dict[str, Any]]:
+    """Build midpoint-clamped uniform system_crops from an ordered list of staves."""
+    pad_y = max(4, int(round(0.45 * max(4.0, float(med_sh)))))
+    crops: List[Dict[str, Any]] = []
+    for off in range(0, len(flat_staves), target_staves):
+        sub_st = list(flat_staves[off : off + target_staves])
+        y_top = max(0, int(sub_st[0]["y_top"]) - pad_y)
+        y_bot = min(h_page, int(sub_st[-1]["y_bot"]) + pad_y)
+        x_left = max(0, min(int(s["x_left"]) for s in sub_st))
+        x_right = max(int(s["x_right"]) for s in sub_st)
+        crops.append(
+            {
+                "y_top": int(y_top),
+                "y_bot": int(y_bot),
+                "x_left": int(x_left),
+                "x_right": int(x_right),
+                "staves": sub_st,
+            }
+        )
+    _clamp_system_crops_to_midpoints(crops, h_page)
+    return crops
+
+
+def _compute_deskewed_ink_vert(
+    pil_im: Image.Image,
+    *,
+    max_angle: float = 10.0,
+    coarse_step: float = 0.5,
+    fine_step: float = 0.1,
+) -> Tuple[np.ndarray, np.ndarray, float]:
+    """Normalize working width (~1200 px), trim borders, deskew, and extract ink_vert."""
+    gray_pil = pil_im.convert("L")
+    orig_w, orig_h = gray_pil.size
+    work_w = 1200 if (orig_w > 1200 or orig_w < 900) else orig_w
+    work_h = max(1, int(round(orig_h * (work_w / float(max(1, orig_w))))))
+    gray = np.asarray(
+        gray_pil.resize((work_w, work_h), Image.Resampling.BILINEAR), dtype=np.uint8
+    )
+    gray = _trim_dark_scanner_borders(gray)
+    deskewed, angle_deg = _deskew_gray(
+        gray, max_angle=max_angle, coarse_step=coarse_step, fine_step=fine_step
+    )
+    h, w = deskewed.shape
+    k_bg_x = max(15, int(round(w * 0.025)) | 1)
+    bg_x = cv2.GaussianBlur(deskewed.astype(np.float32), (k_bg_x, 1), 0)
+    diff_v = np.clip(bg_x - deskewed.astype(np.float32), 0.0, 255.0)
+    pos_v = diff_v[diff_v > 4.0]
+    thr_vert = (
+        max(8.0, min(28.0, 0.30 * float(np.percentile(pos_v, 85))))
+        if pos_v.size >= 100
+        else 14.0
+    )
+    ink_vert = diff_v > thr_vert
+    bx = max(4, int(0.02 * w))
+    by = max(4, int(0.02 * h))
+    ink_vert[:by, :] = False
+    ink_vert[h - by :, :] = False
+    ink_vert[:, :bx] = False
+    ink_vert[:, w - bx :] = False
+    return deskewed, ink_vert, float(angle_deg)
+
+
+def _tolerant_brace_gap_group(
+    vis: Dict[str, Any],
+    target_staves: int,
+    *,
+    min_gap_ratio: float = 1.12,
+) -> Tuple[Dict[str, Any], str]:
+    """Regroup detected staves into target_staves systems when left braces are faded/broken.
+
+    Triggered only when target_staves >= 2 evenly divides len(flat_staves). Guards against
+    falsely grouping genuine 1-staff partbooks by requiring either:
+      - a single-system page (len == target_staves) with plausible intra-system gaps, OR
+      - clear inter-system > intra-system gap preference (median(g_out)/median(g_in) >= min_gap_ratio), OR
+      - at least one system in the original detection already having target_staves connected staves
+        while intra-system gaps do not exceed inter-system gaps.
+    """
+    if target_staves < 2:
+        return vis, ""
+    crops: List[Dict[str, Any]] = vis.get("system_crops") or []
+    flat_staves = sorted(
+        [st for c in crops for st in (c.get("staves") or [])],
+        key=lambda s: int(s["y_top"]),
+    )
+    n_st = len(flat_staves)
+    if n_st < target_staves or (n_st % target_staves) != 0:
+        return vis, ""
+
+    n_sys = n_st // target_staves
+    med_sh = float(vis.get("med_staff_h") or np.median([max(1, int(s["h"])) for s in flat_staves]))
+    deskewed = vis.get("deskewed")
+    h_page = (
+        int(deskewed.shape[0])
+        if isinstance(deskewed, np.ndarray)
+        else max(int(s["y_bot"]) for s in flat_staves) + int(round(med_sh))
+    )
+
+    # Check horizontal overlap within every candidate target_staves group
+    for off in range(0, n_st, target_staves):
+        grp = flat_staves[off : off + target_staves]
+        for j in range(len(grp) - 1):
+            s0, s1 = grp[j], grp[j + 1]
+            ov = min(int(s0["x_right"]), int(s1["x_right"])) - max(int(s0["x_left"]), int(s1["x_left"]))
+            min_span = max(
+                1,
+                min(int(s0["x_right"]) - int(s0["x_left"]), int(s1["x_right"]) - int(s1["x_left"])),
+            )
+            if (float(max(0, ov)) / float(min_span)) < 0.70:
+                return vis, ""
+
+    gaps = [
+        max(1, int(flat_staves[i + 1]["y_top"]) - int(flat_staves[i]["y_bot"]))
+        for i in range(n_st - 1)
+    ]
+    g_in = [gaps[i] for i in range(n_st - 1) if (i + 1) % target_staves != 0]
+    g_out = [gaps[i] for i in range(n_st - 1) if (i + 1) % target_staves == 0]
+    orig_counts = [int(c) for c in (vis.get("system_staff_counts") or [])]
+
+    accepted_reason = ""
+    if n_sys == 1:
+        if g_in and max(g_in) <= max(3.5 * med_sh, 24.0):
+            accepted_reason = "classical_single_system_group"
+    elif g_in and g_out:
+        med_in = float(np.median(g_in))
+        med_out = float(np.median(g_out))
+        ratio = med_out / max(1.0, med_in)
+        if ratio >= min_gap_ratio and float(min(g_out)) >= 0.85 * med_in:
+            accepted_reason = "classical_tolerant_brace_group"
+        elif any(c == target_staves for c in orig_counts) and float(max(g_in)) <= 1.25 * max(1.0, med_out):
+            accepted_reason = "classical_partial_brace_group"
+
+    if not accepted_reason:
+        return vis, ""
+
+    new_crops = _build_uniform_system_crops(flat_staves, target_staves, h_page, med_sh)
+    out_vis = dict(vis)
+    out_vis["system_crops"] = new_crops
+    out_vis["n_staves_total"] = n_st
+    out_vis["visual_n_systems"] = len(new_crops)
+    out_vis["visual_n_staves"] = target_staves
+    out_vis["all_systems_uniform"] = True
+    out_vis["system_staff_counts"] = [target_staves] * len(new_crops)
+    out_vis["rescue_source"] = accepted_reason
+    return out_vis, accepted_reason
+
+
+def rescue_staves_classical(
+    pil_im: Image.Image,
+    vis: Dict[str, Any],
+    target_staves: int,
+    *,
+    max_angle: float = 12.0,
+) -> Tuple[Dict[str, Any], str]:
+    """Smarter classical-CV rescue fallback: tolerant brace-gap grouping + wider multi-angle deskew."""
+    if target_staves < 1:
+        return vis, ""
+
+    # Step 1: Tolerant brace-gap grouping on already-detected staves
+    vis_grp, tag_grp = _tolerant_brace_gap_group(vis, target_staves)
+    if tag_grp:
+        return vis_grp, tag_grp
+
+    # Step 2: Wider multi-angle deskew (±12°) when initial ±6° pass missed staves or saturated
+    n_tot = int(vis.get("n_staves_total") or 0)
+    prev_angle = abs(float(vis.get("angle_deg") or 0.0))
+    still_failing = (
+        int(vis.get("visual_n_systems") or 0) < 1
+        or not bool(vis.get("all_systems_uniform", False))
+        or int(vis.get("visual_n_staves") or 0) != target_staves
+    )
+    if still_failing and (
+        n_tot < target_staves
+        or prev_angle >= 4.0
+        or int(vis.get("visual_n_systems") or 0) < 1
+    ):
+        gray_pil = pil_im.convert("L")
+        orig_w, orig_h = gray_pil.size
+        if orig_w >= 32 and orig_h >= 32:
+            work_w = 1200 if (orig_w > 1200 or orig_w < 900) else orig_w
+            work_h = max(1, int(round(orig_h * (work_w / float(orig_w)))))
+            gray = np.asarray(
+                gray_pil.resize((work_w, work_h), Image.Resampling.BILINEAR), dtype=np.uint8
+            )
+            gray = _trim_dark_scanner_borders(gray)
+            deskewed, angle_deg = _deskew_gray(
+                gray, max_angle=max_angle, coarse_step=1.0, fine_step=0.2
+            )
+            if abs(angle_deg) >= 1.5:
+                rot_pil = Image.fromarray(deskewed, mode="L")
+                vis_rot = detect_staves_and_systems(
+                    rot_pil, force_single_staff=(target_staves == 1)
+                )
+                if not vis_rot.get("all_systems_uniform", False):
+                    vis_rot, _ = recover_majority_systems(vis_rot, target_staves)
+                if (
+                    int(vis_rot.get("visual_n_systems") or 0) >= 1
+                    and bool(vis_rot.get("all_systems_uniform", False))
+                    and int(vis_rot.get("visual_n_staves") or 0) == target_staves
+                ):
+                    vis_rot["angle_deg"] = round(float(angle_deg) + float(vis_rot.get("angle_deg") or 0.0), 2)
+                    vis_rot["rescue_source"] = "classical_multi_angle_deskew"
+                    return vis_rot, "classical_multi_angle_deskew"
+                vis_rot_grp, tag_rot = _tolerant_brace_gap_group(vis_rot, target_staves)
+                if tag_rot:
+                    vis_rot_grp["angle_deg"] = round(
+                        float(angle_deg) + float(vis_rot_grp.get("angle_deg") or 0.0), 2
+                    )
+                    vis_rot_grp["rescue_source"] = f"classical_multi_angle+{tag_rot}"
+                    return vis_rot_grp, f"classical_multi_angle+{tag_rot}"
+
+    return vis, ""
+
+
+def _get_rownet_session(weights_path: Path) -> Optional[Any]:
+    """Lazily load rownet_v2.onnx on CPUExecutionProvider (cached per process)."""
+    key = str(weights_path.resolve())
+    if key in _ROWNET_ORT_SESSIONS:
+        return _ROWNET_ORT_SESSIONS[key]
+    if not weights_path.is_file():
+        return None
+    try:
+        import onnxruntime as ort
+
+        sess = ort.InferenceSession(str(weights_path), providers=["CPUExecutionProvider"])
+        _ROWNET_ORT_SESSIONS[key] = sess
+        return sess
+    except Exception:
+        return None
+
+
+def rownet_detect_staves_and_systems(
+    pil_im: Image.Image,
+    target_staves: int,
+    *,
+    weights_path: Path = DEFAULT_ROWNET_WEIGHTS,
+    threshold: float = 0.50,
+    bin_threshold: int = 180,
+) -> Optional[Dict[str, Any]]:
+    """Detect physical staves via RowNet (rownet_v2.onnx, CPU-only) and group into systems.
+
+    Returns a vis-compatible dict, or None if weights/onnxruntime are unavailable or no staves
+    are found. Preserves genuine staff-count mismatches (e.g. 1-staff page vs target_staves=4)
+    so Stage 2 rejects them cleanly.
+    """
+    sess = _get_rownet_session(weights_path)
+    if sess is None:
+        return None
+
+    deskewed, ink_vert, angle_deg = _compute_deskewed_ink_vert(pil_im, max_angle=10.0)
+    h, w = deskewed.shape
+    if h < 64 or w < 64:
+        return None
+
+    small = np.asarray(
+        Image.fromarray(deskewed, mode="L").resize((248, h), Image.Resampling.BILINEAR),
+        dtype=np.float32,
+    )
+    bina = (small < float(bin_threshold)).astype(np.float32)
+    pad = np.concatenate(
+        [np.repeat(bina[:1], 16, axis=0), bina, np.repeat(bina[-1:], 16, axis=0)], axis=0
+    )
+    probs = np.zeros(h, dtype=np.float32)
+    for s in range(0, h, 512):
+        e = min(s + 512, h)
+        inp = np.stack([pad[s + i : s + i + 33] for i in range(e - s)])[:, None, :, :].astype(
+            np.float32
+        )
+        (logit,) = sess.run(["logit"], {"patch": inp})
+        probs[s:e] = 1.0 / (1.0 + np.exp(-np.clip(logit, -40.0, 40.0)))
+
+    merge_px = max(2, int(round(0.0022 * h)))
+    raw_peaks = [
+        r
+        for r in range(1, h - 1)
+        if probs[r] > threshold and probs[r] >= probs[r - 1] and probs[r] >= probs[r + 1]
+    ]
+    peaks: List[int] = []
+    for p in raw_peaks:
+        if peaks and (p - peaks[-1]) <= merge_px:
+            if probs[p] > probs[peaks[-1]]:
+                peaks[-1] = p
+        else:
+            peaks.append(p)
+    if len(peaks) < 3:
+        return None
+
+    g_arr = np.diff(peaks)
+    sg_arr = g_arr[(g_arr >= 3) & (g_arr <= max(20, int(0.03 * h)))]
+    if sg_arr.size == 0:
+        return None
+    d_line = max(3.5, float(np.median(sg_arr)))
+    max_intra = max(d_line * 1.9, d_line + 4.0)
+    clusters: List[List[int]] = [[peaks[0]]]
+    for p in peaks[1:]:
+        if (p - clusters[-1][-1]) <= max_intra:
+            clusters[-1].append(p)
+        else:
+            clusters.append([p])
+    split_clusters = _split_merged_staff_clusters(clusters, d_line)
+
+    staves: List[Dict[str, Any]] = []
+    ink_dark = deskewed < int(bin_threshold)
+    for cl in split_clusters:
+        if len(cl) < 3:
+            continue
+        y_top, y_bot = int(cl[0]), int(cl[-1])
+        sh_px = y_bot - y_top
+        if sh_px < 1.8 * d_line or sh_px > 8.5 * d_line:
+            continue
+        band = ink_dark[max(0, y_top - 2) : min(h, y_bot + 3), :]
+        col_has = band.any(axis=0)
+        xs = np.flatnonzero(col_has)
+        if xs.size == 0:
+            continue
+        x_left, x_right = int(xs[0]), int(xs[-1])
+        if float(x_right - x_left + 1) / float(w) < 0.25:
+            continue
+        staves.append(
+            {
+                "y_top": y_top,
+                "y_bot": y_bot,
+                "h": sh_px,
+                "n_lines": len(cl),
+                "x_left": x_left,
+                "x_right": x_right,
+                "cov_frac": round(float(col_has.sum()) / float(w), 4),
+                "regular_dline": len(cl) in (4, 5, 6),
+                "v_density": round(float(ink_vert[y_top : y_bot + 1, x_left:x_right].mean()), 5),
+            }
+        )
+    if not staves:
+        return None
+
+    med_sh = float(np.median([s["h"] for s in staves]))
+    n_st = len(staves)
+    base_crops = _build_uniform_system_crops(staves, 1, h, med_sh)
+    base_vis: Dict[str, Any] = {
+        "n_staves_total": n_st,
+        "n_staves_raw": n_st,
+        "visual_n_systems": n_st,
+        "visual_n_staves": 1,
+        "all_systems_uniform": True,
+        "system_staff_counts": [1] * n_st,
+        "system_crops": base_crops,
+        "angle_deg": round(angle_deg, 2),
+        "d_line": round(d_line, 2),
+        "med_staff_h": round(med_sh, 1),
+        "deskewed": deskewed,
+        "ink_vert": ink_vert,
+        "rescue_source": "rownet_v2",
+        "reason": "ok",
+    }
+    if target_staves == 1:
+        return base_vis
+    grouped_vis, grp_tag = _tolerant_brace_gap_group(base_vis, target_staves)
+    if grp_tag:
+        grouped_vis["rescue_source"] = f"rownet_v2+{grp_tag}"
+        return grouped_vis
+    return base_vis
+
+
+def parse_bekern_staff_system_counts(bekern_text: str) -> Optional[Dict[str, Any]]:
+    """Parse <sys> and <staff> counts from a UniOMR bekern prediction string."""
+    if not bekern_text or not bekern_text.strip():
+        return None
+    text = bekern_text.strip()
+    if "<sys>" in text:
+        blocks = [b.strip() for b in text.split("<sys>")[1:] if b.strip()]
+    else:
+        blocks = [text]
+    if not blocks:
+        return None
+
+    sys_counts: List[int] = []
+    for blk in blocks:
+        n_staff_tags = blk.count("<staff>")
+        if n_staff_tags >= 1:
+            sys_counts.append(n_staff_tags)
+            continue
+        # Fallback: count **kern / **ekern spines in the header line
+        first_line = next((ln.strip() for ln in blk.splitlines() if ln.strip()), "")
+        spines = [tok for tok in first_line.split("\t") if tok.startswith("**")]
+        if spines:
+            sys_counts.append(len(spines))
+    if not sys_counts:
+        return None
+
+    cnt = Counter(sys_counts)
+    modal_staves = sorted(cnt.items(), key=lambda kv: (kv[1], kv[0]), reverse=True)[0][0]
+    return {
+        "n_systems": int(len(sys_counts)),
+        "n_staves_per_sys": int(modal_staves),
+        "system_staff_counts": sys_counts,
+        "all_uniform": len(set(sys_counts)) == 1,
+        "source": "uniomr_bekern",
+    }
+
+
+def uniomr_predict_staff_system_counts(
+    pil_im: Image.Image,
+    *,
+    page_stem: Optional[str] = None,
+    image_path: Optional[Path] = None,
+    bekern_cache: Optional[Dict[str, str]] = None,
+    uniomr_decode_fn: Optional[Callable[[Image.Image], Any]] = None,
+) -> Optional[Dict[str, Any]]:
+    """Predict (n_systems, n_staves_per_sys) from cached UniOMR bekern or a live decode hook.
+
+    ``uniomr_decode_fn(pil_im)`` may return either a raw bekern string or a dict containing
+    ``{"n_systems": int, "n_staves_per_sys": int, ...}`` (e.g., from ``SysCountHead`` + mode of
+    decoded ``<staff>`` per ``<sys>``).
+    """
+    if bekern_cache:
+        for key in (
+            page_stem,
+            str(image_path) if image_path else None,
+            image_path.name if image_path else None,
+            image_path.stem if image_path else None,
+        ):
+            if key and key in bekern_cache:
+                parsed = parse_bekern_staff_system_counts(bekern_cache[key])
+                if parsed is not None:
+                    return parsed
+
+    if uniomr_decode_fn is not None:
+        raw = uniomr_decode_fn(pil_im)
+        if isinstance(raw, str):
+            return parse_bekern_staff_system_counts(raw)
+        if isinstance(raw, dict):
+            n_sys = int(raw.get("n_systems") or raw.get("sys_count") or 0)
+            n_st = int(raw.get("n_staves_per_sys") or raw.get("n_staves") or 0)
+            if n_sys >= 1 and n_st >= 1:
+                return {
+                    "n_systems": n_sys,
+                    "n_staves_per_sys": n_st,
+                    "system_staff_counts": list(raw.get("system_staff_counts") or [n_st] * n_sys),
+                    "all_uniform": bool(raw.get("all_uniform", True)),
+                    "source": str(raw.get("source") or "uniomr_live"),
+                }
+    return None
+
+
+def apply_neural_staff_override(
+    pil_im: Image.Image,
+    vis: Dict[str, Any],
+    neural_pred: Optional[Dict[str, Any]],
+    target_staves: int,
+) -> Tuple[Optional[Dict[str, Any]], str]:
+    """Validate a neural (n_systems, n_staves_per_sys) prediction and build rescued system_crops.
+
+    Strict mismatch guard: if the neural model predicts n_staves_per_sys != target_staves
+    (e.g., genuine 1-staff partbook vs 4-staff quartet), returns (None, "") so the page
+    stays rejected!
+    """
+    if not neural_pred or target_staves < 1:
+        return None, ""
+    pred_sys = int(neural_pred.get("n_systems") or neural_pred.get("visual_n_systems") or 0)
+    pred_st = int(
+        neural_pred.get("n_staves_per_sys")
+        or neural_pred.get("visual_n_staves")
+        or neural_pred.get("n_staves")
+        or 0
+    )
+    pred_uniform = bool(neural_pred.get("all_uniform", neural_pred.get("all_systems_uniform", True)))
+    source = str(neural_pred.get("source") or neural_pred.get("rescue_source") or "neural")
+
+    # Reject genuine staff-count mismatches!
+    if pred_sys < 1 or not pred_uniform or pred_st != target_staves:
+        return None, ""
+
+    # If the neural provider already returned valid vis-style system_crops with deskewed & ink_vert
+    if (
+        isinstance(neural_pred.get("system_crops"), list)
+        and len(neural_pred["system_crops"]) == pred_sys
+        and isinstance(neural_pred.get("deskewed"), np.ndarray)
+        and isinstance(neural_pred.get("ink_vert"), np.ndarray)
+        and all(len(c.get("staves") or []) == target_staves for c in neural_pred["system_crops"])
+    ):
+        out_vis = dict(neural_pred)
+        out_vis["visual_n_systems"] = pred_sys
+        out_vis["visual_n_staves"] = target_staves
+        out_vis["all_systems_uniform"] = True
+        out_vis["system_staff_counts"] = [target_staves] * pred_sys
+        out_vis["rescue_source"] = source
+        return out_vis, f"neural_override:{source}"
+
+    # Ensure deskewed + ink_vert are available for downstream Verovio DP alignment
+    if isinstance(vis.get("deskewed"), np.ndarray) and isinstance(vis.get("ink_vert"), np.ndarray):
+        deskewed = vis["deskewed"]
+        ink_vert = vis["ink_vert"]
+        angle_deg = float(vis.get("angle_deg") or 0.0)
+    else:
+        deskewed, ink_vert, angle_deg = _compute_deskewed_ink_vert(pil_im, max_angle=10.0)
+    h, w = deskewed.shape
+
+    # Prefer regrouping physical detected staves when total count matches pred_sys * target_staves
+    crops_in: List[Dict[str, Any]] = vis.get("system_crops") or []
+    flat_staves = sorted(
+        [st for c in crops_in for st in (c.get("staves") or [])],
+        key=lambda s: int(s["y_top"]),
+    )
+    if len(flat_staves) == pred_sys * target_staves:
+        med_sh = float(vis.get("med_staff_h") or np.median([max(1, int(s["h"])) for s in flat_staves]))
+        new_crops = _build_uniform_system_crops(flat_staves, target_staves, h, med_sh)
+    else:
+        # Synthesize uniform vertical system bands over the inked content region
+        row_ink = ink_vert.mean(axis=1)
+        ys_ink = np.flatnonzero(row_ink > 0.005)
+        col_ink = ink_vert.mean(axis=0)
+        xs_ink = np.flatnonzero(col_ink > 0.005)
+        y0_all = int(ys_ink[0]) if ys_ink.size > 0 else int(0.05 * h)
+        y1_all = int(ys_ink[-1]) if ys_ink.size > 0 else int(0.95 * h)
+        x0_all = int(xs_ink[0]) if xs_ink.size > 0 else int(0.05 * w)
+        x1_all = int(xs_ink[-1]) if xs_ink.size > 0 else int(0.95 * w)
+        if y1_all - y0_all < max(32, pred_sys * target_staves * 6):
+            y0_all, y1_all = int(0.05 * h), int(0.95 * h)
+        if x1_all - x0_all < int(0.25 * w):
+            x0_all, x1_all = int(0.05 * w), int(0.95 * w)
+
+        sys_h = float(y1_all - y0_all) / float(pred_sys)
+        new_crops = []
+        synth_staff_hs: List[int] = []
+        for si in range(pred_sys):
+            sy0 = int(round(y0_all + si * sys_h))
+            sy1 = int(round(y0_all + (si + 1) * sys_h))
+            sy1 = max(sy0 + target_staves * 4, min(h, sy1))
+            sub_h = float(sy1 - sy0) / float(target_staves)
+            s_list: List[Dict[str, Any]] = []
+            for ki in range(target_staves):
+                st_y0 = int(round(sy0 + (ki + 0.15) * sub_h))
+                st_y1 = max(st_y0 + 4, int(round(sy0 + (ki + 0.85) * sub_h)))
+                st_y1 = min(h - 1, st_y1)
+                sh_i = max(4, st_y1 - st_y0)
+                synth_staff_hs.append(sh_i)
+                s_list.append(
+                    {
+                        "y_top": st_y0,
+                        "y_bot": st_y1,
+                        "h": sh_i,
+                        "n_lines": 5,
+                        "x_left": x0_all,
+                        "x_right": x1_all,
+                        "cov_frac": 0.8,
+                        "regular_dline": True,
+                        "v_density": 0.05,
+                    }
+                )
+            new_crops.append(
+                {
+                    "y_top": sy0,
+                    "y_bot": sy1,
+                    "x_left": x0_all,
+                    "x_right": x1_all,
+                    "staves": s_list,
+                }
+            )
+        _clamp_system_crops_to_midpoints(new_crops, h)
+        med_sh = float(np.median(synth_staff_hs)) if synth_staff_hs else 24.0
+
+    out_vis = dict(vis)
+    out_vis["deskewed"] = deskewed
+    out_vis["ink_vert"] = ink_vert
+    out_vis["angle_deg"] = round(angle_deg, 2)
+    out_vis["med_staff_h"] = round(med_sh, 1)
+    out_vis["d_line"] = float(vis.get("d_line") or round(med_sh / 4.0, 2))
+    out_vis["n_staves_total"] = pred_sys * target_staves
+    out_vis["visual_n_systems"] = pred_sys
+    out_vis["visual_n_staves"] = target_staves
+    out_vis["all_systems_uniform"] = True
+    out_vis["system_staff_counts"] = [target_staves] * pred_sys
+    out_vis["system_crops"] = new_crops
+    out_vis["rescue_source"] = source
+    out_vis["reason"] = "ok"
+    return out_vis, f"neural_override:{source}"
+
+
+def rescue_staves_and_systems(
+    pil_im: Image.Image,
+    vis: Dict[str, Any],
+    target_staves: int,
+    *,
+    enable_classical_rescue: bool = True,
+    neural_staff_fn: Optional[Callable[[Image.Image, int, Dict[str, Any]], Optional[Dict[str, Any]]]] = None,
+    neural_mode: str = "none",
+    rownet_weights: Optional[Path] = None,
+    uniomr_bekern_cache: Optional[Dict[str, str]] = None,
+    uniomr_decode_fn: Optional[Callable[[Image.Image], Any]] = None,
+    page_stem: Optional[str] = None,
+    image_path: Optional[Path] = None,
+) -> Tuple[Dict[str, Any], str]:
+    """Cascade of classical-CV and optional neural rescues when Stage 2 staff detection fails.
+
+    Order:
+      1. Smarter classical CV (tolerant brace-gap grouping + ±12° multi-angle deskew).
+      2. Explicit ``neural_staff_fn(pil_im, target_staves, vis)`` hook (if supplied).
+      3. ``RowNet`` (``rownet_v2.onnx`` on CPU) when ``neural_mode in ("auto", "rownet")``.
+      4. ``UniOMR`` (cached bekern or ``uniomr_decode_fn``) when ``neural_mode in ("auto", "uniomr")``.
+    """
+    if target_staves < 1:
+        return vis, ""
+
+    if enable_classical_rescue:
+        vis_cl, tag_cl = rescue_staves_classical(pil_im, vis, target_staves)
+        if tag_cl:
+            return vis_cl, tag_cl
+
+    if neural_staff_fn is not None:
+        pred = neural_staff_fn(pil_im, target_staves, vis)
+        rescued, tag = apply_neural_staff_override(pil_im, vis, pred, target_staves)
+        if rescued is not None:
+            return rescued, tag
+
+    mode = (neural_mode or "none").strip().lower()
+    if mode in ("auto", "rownet"):
+        w_path = rownet_weights or DEFAULT_ROWNET_WEIGHTS
+        rn_vis = rownet_detect_staves_and_systems(pil_im, target_staves, weights_path=w_path)
+        rescued, tag = apply_neural_staff_override(pil_im, vis, rn_vis, target_staves)
+        if rescued is not None:
+            return rescued, tag
+
+    if mode in ("auto", "uniomr"):
+        u_pred = uniomr_predict_staff_system_counts(
+            pil_im,
+            page_stem=page_stem,
+            image_path=image_path,
+            bekern_cache=uniomr_bekern_cache,
+            uniomr_decode_fn=uniomr_decode_fn,
+        )
+        rescued, tag = apply_neural_staff_override(pil_im, vis, u_pred, target_staves)
+        if rescued is not None:
+            return rescued, tag
 
     return vis, ""
 
@@ -3497,6 +4145,11 @@ def _process_work_group(
     spread_cache_dir: Optional[Path] = None,
     done_m_end: Optional[Dict[str, int]] = None,
     done_status: Optional[Dict[str, str]] = None,
+    enable_classical_rescue: bool = True,
+    neural_rescue: str = "none",
+    rownet_weights: Optional[Path] = None,
+    uniomr_bekern_cache: Optional[Dict[str, str]] = None,
+    neural_staff_fn: Optional[Callable[[Image.Image, int, Dict[str, Any]], Optional[Dict[str, Any]]]] = None,
 ) -> List[Dict[str, Any]]:
     """Process all pages belonging to one work (with double-spread _L->_R & multi-page c->c+1..N chaining)."""
     tk, xml_cache, guards = _get_worker_resources()
@@ -3692,16 +4345,39 @@ def _process_work_group(
                         vis_systems = int(vis["visual_n_systems"])
                         all_uniform = bool(vis.get("all_systems_uniform", False))
 
-                target_staves = 1 if is_partbook_1staff else work_n_staves
+                    target_staves = 1 if is_partbook_1staff else work_n_staves
 
-                # v2.4: Majority-system outlier drop / lossless merged-system split
-                recovery_tag = ""
-                if not all_uniform and target_staves >= 1:
-                    vis, recovery_tag = recover_majority_systems(vis, target_staves)
-                    if recovery_tag:
-                        vis_staves = int(vis["visual_n_staves"])
-                        vis_systems = int(vis["visual_n_systems"])
-                        all_uniform = bool(vis.get("all_systems_uniform", False))
+                    # v2.4: Majority-system outlier drop / lossless merged-system split
+                    recovery_tag = ""
+                    if not all_uniform and target_staves >= 1:
+                        vis, recovery_tag = recover_majority_systems(vis, target_staves)
+                        if recovery_tag:
+                            vis_staves = int(vis["visual_n_staves"])
+                            vis_systems = int(vis["visual_n_systems"])
+                            all_uniform = bool(vis.get("all_systems_uniform", False))
+
+                    # v2.5: Classical-CV (tolerant brace-gap / multi-angle deskew) + optional neural rescue
+                    if (
+                        (vis_systems < 1 or not all_uniform or vis_staves != target_staves)
+                        and target_staves >= 1
+                    ):
+                        vis, rescue_tag = rescue_staves_and_systems(
+                            im,
+                            vis,
+                            target_staves,
+                            enable_classical_rescue=enable_classical_rescue,
+                            neural_staff_fn=neural_staff_fn,
+                            neural_mode=neural_rescue,
+                            rownet_weights=rownet_weights,
+                            uniomr_bekern_cache=uniomr_bekern_cache,
+                            page_stem=page_stem,
+                            image_path=img_path,
+                        )
+                        if rescue_tag:
+                            recovery_tag = rescue_tag
+                            vis_staves = int(vis["visual_n_staves"])
+                            vis_systems = int(vis["visual_n_systems"])
+                            all_uniform = bool(vis.get("all_systems_uniform", False))
 
                 if vis_systems < 1 or not all_uniform or vis_staves != target_staves:
                     sys_counts_diag = vis.get("system_staff_counts")
@@ -3909,6 +4585,21 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
     ap.add_argument("--min-sys-score", type=float, default=0.25)
     ap.add_argument("--workers", type=int, default=1)
     ap.add_argument("--resume", action="store_true")
+    ap.add_argument("--no-classical-rescue", action="store_true")
+    ap.add_argument(
+        "--neural-rescue",
+        type=str,
+        default="none",
+        choices=("none", "auto", "rownet", "uniomr"),
+        help="Optional neural staff/system rescue when classical CV triggers rej_staff_mismatch.",
+    )
+    ap.add_argument("--rownet-weights", type=Path, default=DEFAULT_ROWNET_WEIGHTS)
+    ap.add_argument(
+        "--uniomr-bekern-cache",
+        type=Path,
+        default=None,
+        help="Optional JSONL of cached UniOMR bekern predictions ({page_stem/image_path, bekern}).",
+    )
     args = ap.parse_args(argv)
 
     if not args.aser_bin.is_file():
@@ -4025,6 +4716,23 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
                     flush=True,
                 )
 
+    uniomr_cache: Optional[Dict[str, str]] = None
+    if args.uniomr_bekern_cache and args.uniomr_bekern_cache.is_file():
+        uniomr_cache = {}
+        for line in args.uniomr_bekern_cache.read_text(encoding="utf-8", errors="replace").splitlines():
+            if not line.strip():
+                continue
+            try:
+                rec = json.loads(line)
+                bk = rec.get("bekern") or rec.get("pred_bekern") or ""
+                if not bk:
+                    continue
+                for k_field in ("page_stem", "image_path", "image", "stem"):
+                    if rec.get(k_field):
+                        uniomr_cache[str(rec[k_field])] = str(bk)
+            except Exception:
+                continue
+
     worker_kwargs = dict(
         xml_cache_dir=xml_cache_dir,
         bekerns_dir=bekerns_dir,
@@ -4035,6 +4743,10 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
         done_stems=tuple(done_stems),
         done_m_end=done_m_end,
         done_status=done_status,
+        enable_classical_rescue=(not args.no_classical_rescue),
+        neural_rescue=args.neural_rescue,
+        rownet_weights=args.rownet_weights,
+        uniomr_bekern_cache=uniomr_cache,
     )
 
     if args.workers <= 1:

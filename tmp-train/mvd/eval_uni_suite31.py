@@ -3324,6 +3324,10 @@ def load_uni_checkpoint(
             filtered_cfg.setdefault("text_aux_vocab_size", bekern_full.TEXT_VOCAB_SIZE)
             if "lm_head_text.weight" in sd or "tok_emb_text.weight" in sd:
                 filtered_cfg["use_text_aux_head"] = True
+        if not filtered_cfg.get("use_prose_layout_head") and any(
+            isinstance(k, str) and k.startswith("encoder.prose_layout_head.") for k in sd
+        ):
+            filtered_cfg["use_prose_layout_head"] = True
         cfg: Any = uni_omr_v2.UniOMRv2Config(**filtered_cfg)
         model: Any = uni_omr_v2.UniOMRv2Net(cfg)
         arch_name = "uni_omr_v2"
@@ -3975,6 +3979,8 @@ def _decode_single_view(
             aux_out["sys_count_pred"] = float(router_info_out["sys_count_pred"])
         if router_info_out.get("text_spans") is not None:
             aux_out["text_spans"] = router_info_out["text_spans"]
+        if router_info_out.get("prose_layout_out") is not None:
+            aux_out["prose_layout_out"] = router_info_out["prose_layout_out"]
     if device.type == "cuda":
         torch.cuda.synchronize()
     elapsed = max(1e-6, time.perf_counter() - t0)
@@ -4130,6 +4136,8 @@ def decode_two_gear_page(
         }
 
     band_records: List[Dict[str, Any]] = []
+    prose_bands: List[Dict[str, Any]] = []
+    page_h_px = max(1, int(work_rgb.height))
     total_elapsed = 0.0
     all_hit_eos = True
     last_mtp_stats: Optional[Dict[str, Any]] = None
@@ -4188,6 +4196,13 @@ def decode_two_gear_page(
         total_elapsed += float(elapsed)
         last_mtp_stats = mtp_stats
         last_aux_out = b_aux
+        if b_aux.get("prose_layout_out") is not None:
+            prose_bands.append(
+                {
+                    "y_range_norm": [float(b.y0) / float(page_h_px), float(b.y1) / float(page_h_px)],
+                    "prose_layout_out": b_aux["prose_layout_out"],
+                }
+            )
         if mean_lp is not None:
             lps.append(float(mean_lp))
         band_records.append(
@@ -4231,6 +4246,9 @@ def decode_two_gear_page(
 
     stitched_page = band_tiler.stitch_mode_b_bands(mode_b_inputs)
     stitched_toks = stitched_page.split() if stitched_page else []
+    if prose_bands:
+        last_aux_out = dict(last_aux_out)
+        last_aux_out["prose_bands"] = prose_bands
     return {
         "tokens": stitched_toks,
         "hit_eos": all_hit_eos,

@@ -1339,3 +1339,21 @@ def test_build_manifest_row_bekern_full_metadata() -> None:
     assert row_v2a["layer_mask"] == 14
 
 
+def test_split_systems_strips_prev_state_and_counts_trailing_partial_bar() -> None:
+    """Item #10 + #3: split_systems drops <prev_state>, compute_music_stats counts trailing <partial_bar>."""
+    raw = [
+        "<prev_state>", "clef-G-2", "key-0", "time-4-4", "</prev_state>",
+        "<schema:full>", "clef-G-2", "key-0",
+        "voice-1", "quarter", "C", "4", "quarter", "D", "4", "bar",
+        "voice-1", "half", "E", "4", "<partial_bar>",
+    ]
+    systems = h.split_systems(raw)
+    assert len(systems) == 1
+    assert "<prev_state>" not in systems[0]
+    assert "</prev_state>" not in systems[0]
+    stats = h.compute_music_stats(systems)
+    assert stats["n_measures"] == 2
+    assert stats["n_notes"] == 3
+
+
+

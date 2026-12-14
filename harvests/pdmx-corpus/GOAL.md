@@ -1,0 +1,5 @@
+# Goal — `pdmx-corpus`
+
+- **Source:** **PDMX (Public Domain MusicXML)** — Zenodo v8 record `14984509` (arXiv `2409.10831`), comprising `254,077` indexed entries (`254,035` valid `.mxl` engraved MusicXML files in `mxl.tar.gz`, `1.89 GB`; `102,635` deduplicated; `13,187` `rated_deduplicated`).
+- **Objective:** Serve as the primary high-volume, commercial-clean (`CC0-1.0` / Public Domain) symbolic score backbone for `corpus100k` quota sampling and multi-engraver (`MuseScore 4.7.7`, `Verovio 6.4.1`, `GNU LilyPond 2.24.4`, `OSMD 1.8.x`) full-page OMR training renders under `VARIANCE.md v5`.
+- **Policy & Quota Target:** Enforce strict flat-budget stratum caps (`quota_recipe.json` & `pull_corpus100k.py`: single-staff cap, compound/odd meter floors, volta upsampling, 12-key coverage, zero eval-blocklist leakage) so PDMX supplies broad `20c_21c`/modern repertoire, `Font10x` font diversity (`60` SMuFL × `102+` text fonts), and long-tail layouts (big-band, jazz, TAB, percussion) without drowning curated classical/archival corpora.

@@ -483,6 +483,139 @@ def recipe_iter20() -> Recipe:
     )
 
 
+def _make_rlvr_stage(
+    preset: str = "v3_rebalanced_140m",
+    steps: int = 400,
+) -> StageSpec:
+    """Post-SFT RLVR-GRPO stage (interleaved verifiable-reward GRPO with SFT + frozen pi_ref KL anchor)."""
+    return StageSpec(
+        name="rlvr",
+        steps=int(steps),
+        milestones=(100, 200, int(steps)),
+        notes=(
+            "Mandatory post-SFT RLVR-GRPO stage (--rlvr-grpo): verifiable-reward GRPO (Rust compile + "
+            "interior rhythmic consistency + zero-loop + NC abstention) with frozen pi_ref KL anchor "
+            "(kl_beta=0.04, group_size=4, rlvr_every=2), gated on OMR-NorthStar v0.3."
+        ),
+        flags={
+            "--preset": str(preset),
+            "--bekern-full": True,
+            "--bekern-full-stage": 2,
+            "--require-bekern-full-gt": True,
+            "--rlvr-grpo": True,
+            "--rlvr-group-size": 4,
+            "--rlvr-temp": 0.70,
+            "--rlvr-top-p": 0.92,
+            "--rlvr-kl-beta": 0.04,
+            "--rlvr-clip-eps": 0.20,
+            "--rlvr-every": 2,
+            "--curriculum": "fullpage",
+            "--fullpage-frac": 1.0,
+            "--fullpage-max-dim": 1280,
+            "--multi-scale": True,
+            "--fixed-hw-buckets": True,
+            "--max-seq-len": 4096,
+            "--optimizer": "muon",
+            "--lr": 5.0e-5,
+            "--muon-lr": 5.0e-5,
+            "--weight-decay": 0.01,
+            "--no-decay-1d": True,
+            "--grad-clip": 1.0,
+            "--lr-schedule": "wsd",
+            "--warmup-steps": 25,
+            "--wsd-decay-frac": 0.25,
+            "--min-lr-ratio": 0.10,
+            "--steps": int(steps),
+            "--val-count": 16,
+            "--eval-every": 200,
+            "--best-min-step": 100,
+            "--save-every-minutes": 5.0,
+            "--log-every": 10,
+            "--seed": 42,
+            "--bf16": True,
+            "--grad-checkpoint": True,
+        },
+    )
+
+
+def recipe_iter31_rlvr() -> Recipe:
+    """Iter 31 post-SFT RLVR-GRPO stage recipe."""
+    st = _make_rlvr_stage(preset="v3_rebalanced_140m", steps=400)
+    return Recipe(
+        tag="iter31_rlvr",
+        preset="v3_rebalanced_140m",
+        description=(
+            "Mandatory post-SFT RLVR-GRPO stage for UniOMR-144M (iter31+): "
+            "--rlvr-grpo with verifiable Rust/meter/loop/NC rewards and frozen pi_ref KL anchor."
+        ),
+        stages=[st],
+        gates="iter16b",
+    )
+
+
+def _make_prose_refresh_stage(
+    preset: str = "v3_rebalanced_140m",
+    steps: int = 2000,
+) -> StageSpec:
+    """Post-SFT detached 11-class ProseLayoutHead refresh stage (222k params, GIoU + photometric aug + FP16/BF16)."""
+    return StageSpec(
+        name="prose_refresh",
+        steps=int(steps),
+        milestones=(500, 1000, 1500, int(steps)),
+        notes=(
+            "Post-SFT ProseLayoutHead-only refresh (--train-prose-head-only): freezes backbone/encoder/decoder "
+            "and trains the upgraded 222k-param detached 11-class oriented ProseLayoutHead with CenterNet focal + "
+            "scale-invariant GIoU/L1 + orientation CE loss, geometry-preserving photometric aug, and auto FP16/BF16."
+        ),
+        flags={
+            "--preset": str(preset),
+            "--bekern-full": True,
+            "--bekern-full-stage": 2,
+            "--train-prose-head-only": True,
+            "--prose-layout-loss-weight": 1.0,
+            "--curriculum": "fullpage",
+            "--fullpage-frac": 1.0,
+            "--fullpage-max-dim": 1280,
+            "--multi-scale": True,
+            "--fixed-hw-buckets": True,
+            "--max-seq-len": 4096,
+            "--optimizer": "adamw",
+            "--lr": 5.0e-4,
+            "--weight-decay": 0.01,
+            "--no-decay-1d": True,
+            "--grad-clip": 1.0,
+            "--lr-schedule": "wsd",
+            "--warmup-steps": 100,
+            "--wsd-decay-frac": 0.20,
+            "--min-lr-ratio": 0.05,
+            "--steps": int(steps),
+            "--val-count": 32,
+            "--eval-every": 500,
+            "--best-min-step": 500,
+            "--save-every-minutes": 5.0,
+            "--log-every": 10,
+            "--seed": 42,
+            "--bf16": True,
+        },
+    )
+
+
+def recipe_iter31_prose_refresh() -> Recipe:
+    """Iter 31 post-SFT ProseLayoutHead refresh recipe (222k-param head, GIoU + photometric aug + FP16/BF16)."""
+    st = _make_prose_refresh_stage(preset="v3_rebalanced_140m", steps=2000)
+    return Recipe(
+        tag="iter31_prose_refresh",
+        preset="v3_rebalanced_140m",
+        description=(
+            "Post-SFT 11-class ProseLayoutHead refresh for UniOMR-144M (iter31+): "
+            "--train-prose-head-only, 222k-param anisotropic-strip head, GIoU+L1+Focal+Orient loss, "
+            "geometry-preserving photometric aug, auto FP16/BF16."
+        ),
+        stages=[st],
+        gates="iter16b",
+    )
+
+
 def recipe_iter31() -> Recipe:
     """Iter 31: Two-Gear UniOMR-144M (v3_rebalanced_140m) with restored proven iter29 loss weights."""
     steps = 12000
@@ -575,7 +708,11 @@ def recipe_iter31() -> Recipe:
             "(SysY 0.25, SysCount 0.25, struct 3.0, state 2.5, expr 1.5, logit_z 1e-4, label_smoothing 0.0, "
             "mtp 0.05, text_aux 0.10, stroke_hog 0.0, bd3 0.0, mixstyle 0.0), v13_iter29, 12k WSD SFT+KD."
         ),
-        stages=[s2],
+        stages=[
+            s2,
+            _make_rlvr_stage(preset="v3_rebalanced_140m", steps=400),
+            _make_prose_refresh_stage(preset="v3_rebalanced_140m", steps=2000),
+        ],
         gates="iter16b",
     )
 
@@ -587,6 +724,8 @@ RECIPES = {
     "iter19": recipe_iter19,
     "iter20": recipe_iter20,
     "iter31": recipe_iter31,
+    "iter31_rlvr": recipe_iter31_rlvr,
+    "iter31_prose_refresh": recipe_iter31_prose_refresh,
 }
 
 

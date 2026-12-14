@@ -1,0 +1,6 @@
+# Goal — `kernscores-humdrum`
+
+- **Source:** **KernScores** (`kern.ccarh.org`, Center for Computer Assisted Research in the Humanities / Craig Sapp Humdrum `**kern` archive) and non-NIFC Humdrum `.krn` symbolic collections (`zenodo_haydn_op20` — Zenodo `1095630`).
+- **Objective:** Provide clean symbolic Humdrum `**kern` scores convertible via `music21` (`format="humdrum"`) → MusicXML → MuseScore/Verovio/LilyPond/`hw-score-sim` for multi-font printed and synthetic handwritten `(image, bekern-full)` training pages under `VARIANCE.md v5`.
+- **Scope Boundary:** The two Polish NIFC Humdrum repositories (`pl-wnifc/humdrum-polish-scores`: `8,910` `.krn` works; `pl-wnifc/humdrum-chopin-first-editions`: `512` `.krn` works) are tracked separately in `harvests/nifc-polish-hw/` (`PARTIAL_ACTIVE`, `3,935` active rows in `uni_fullpage_v3_140m_v5.jsonl`), and the `1,100` `.krn` works bundled inside `music21` are tracked in `harvests/music21-corpus/`.
+- **Current Target:** Keep direct `kern.ccarh.org` KernScores on hold as a stretch reserve (demoted after `PDMX` supplied `254,035` CC0/PD MusicXMLs), and render the `48` already-staged `zenodo_haydn_op20` `.krn` works (`46` in `render_balanced_manifest.jsonl`) if additional `<=18c` string-quartet diversity is needed without violating the `<=18c` era cap.
