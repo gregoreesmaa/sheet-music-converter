@@ -1,0 +1,17 @@
+{
+  "id": "gregoreesmaa/omr-eval-iter31-6k-ns-t4",
+  "title": "omr-eval-iter31-6k-ns-t4",
+  "code_file": "run_eval_iter31_6k_ns_t4.py",
+  "language": "python",
+  "kernel_type": "script",
+  "is_private": true,
+  "enable_gpu": true,
+  "enable_tpu": false,
+  "enable_internet": true,
+  "dataset_sources": [
+    "gregoreesmaa/omr-hf-auth"
+  ],
+  "competition_sources": [],
+  "kernel_sources": [],
+  "model_sources": []
+}
