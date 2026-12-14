@@ -6576,6 +6576,8 @@ class UniFullPageDataset(Dataset):
         real_sheet_jit_mode: str = "camera_only",
         real_sheet_jit_strength: float = 0.40,
         dedup_offline_photos: bool = False,
+        online_jit_render_pool: Optional[Any] = None,
+        online_jit_render_prob: float = 0.50,
     ) -> None:
         self.require_bekern_full_gt = bool(require_bekern_full_gt)
         self.dropped_non_bekern_full_counts: Dict[str, int] = {}
@@ -6647,6 +6649,8 @@ class UniFullPageDataset(Dataset):
         self._rust_draw_lock = threading.Lock()
         self._rust_degrade_pool: Optional[Any] = online_rust_degrade_pool
         self._owns_rust_degrade_pool: bool = online_rust_degrade_pool is None
+        self.online_jit_render_pool: Optional[Any] = online_jit_render_pool
+        self.online_jit_render_prob: float = float(max(0.0, min(1.0, online_jit_render_prob)))
         # Measure offline pre-degraded (*_photo.jpg) share globally and per domain so online
         # augmentation preserves VARIANCE.md v5 65/35 parity instead of starving clean rows (91/9 bug).
         _dom_tot: Dict[str, int] = {}
@@ -6802,192 +6806,263 @@ class UniFullPageDataset(Dataset):
             classify_fullpage_bucket(img_path, domain) in ("real_hw", "synth_hw")
         )
 
+        jit_item: Optional[Dict[str, Any]] = None
+        jit_bekern_text: Optional[str] = None
+        if (
+            self.online_jit_render_pool is not None
+            and self.online_jit_render_prob > 0.0
+            and domain in ("printed", "hw_sim")
+            and not _is_neg_control_fullpage_entry(img_path, domain)
+            and random.random() < self.online_jit_render_prob
+        ):
+            _cand_jit = self.online_jit_render_pool.try_pop(domain)
+            if _cand_jit is not None:
+                jit_item = _cand_jit
+                img_path = Path(jit_item["image_path"])
+                clean_img_path = img_path
+                jit_bekern_text = str(jit_item["bekern"])
+                bekern_version = str(jit_item.get("bekern_version", "full")).strip().lower()
+                row_layer_mask = int(jit_item.get("layer_mask", 15))
+                row_trust_meta = None
+                row_soft_meta = None
+                row_mask_expr = False
+                row_prose_gt_boxes = (
+                    list(jit_item["prose_gt_boxes"])
+                    if jit_item.get("prose_gt_boxes") is not None
+                    else None
+                )
+                _jit_meta = dict(jit_item.get("meta") or {})
+                _jit_meta["is_already_aged"] = False
+                _jit_meta["jit_eligible"] = True
+                if domain == "hw_sim":
+                    _jit_meta.setdefault("substrate_mode", "clean_for_degrade")
+                entry = {
+                    "image": img_path,
+                    "clean_image": img_path,
+                    "domain": domain,
+                    "bekern_version": bekern_version,
+                    "layer_mask": row_layer_mask,
+                    **_jit_meta,
+                }
+                is_hw = domain == "hw_sim"
+
         rust_degrade_handled = False
         entry_meta = _entry_meta_dict(entry)
         explicit_jit_eligible = entry_meta.get("jit_eligible")
-        if (
-            self.online_rust_degrade
-            and self.augment
-            and not _is_neg_control_fullpage_entry(img_path, domain)
-            and explicit_jit_eligible is not False
-        ):
-            clean_source: Optional[Path] = None
-            if clean_img_path:
-                cand = Path(clean_img_path)
-                if cand.is_file():
-                    clean_source = cand
-            if clean_source is None and entry_meta.get("orig_path"):
-                cand_orig = Path(str(entry_meta["orig_path"]))
-                if not _is_pre_degraded_path(cand_orig) and cand_orig.is_file():
-                    clean_source = cand_orig
-            if clean_source is None and not _is_pre_degraded_path(img_path):
-                clean_source = Path(img_path)
+        try:
+            if (
+                self.online_rust_degrade
+                and self.augment
+                and not _is_neg_control_fullpage_entry(img_path, domain)
+                and explicit_jit_eligible is not False
+            ):
+                clean_source: Optional[Path] = None
+                if clean_img_path:
+                    cand = Path(clean_img_path)
+                    if cand.is_file():
+                        clean_source = cand
+                if clean_source is None and entry_meta.get("orig_path"):
+                    cand_orig = Path(str(entry_meta["orig_path"]))
+                    if not _is_pre_degraded_path(cand_orig) and cand_orig.is_file():
+                        clean_source = cand_orig
+                if clean_source is None and not _is_pre_degraded_path(img_path):
+                    clean_source = Path(img_path)
 
-            if clean_source is not None:
-                from rust_degrade_worker import (  # type: ignore
-                    derive_draw_decision_u01,
-                    derive_draw_seed,
-                )
+                if clean_source is not None:
+                    from rust_degrade_worker import (  # type: ignore
+                        derive_draw_decision_u01,
+                        derive_draw_seed,
+                    )
 
-                is_already_aged = _classify_entry_is_already_aged(entry, img_path, domain)
-                if is_already_aged:
-                    if self.real_sheet_jit_mode == "off":
-                        eff_prob = 0.0
-                        degrade_kwargs: Dict[str, Any] = {}
-                    elif self.real_sheet_jit_mode == "camera_only":
-                        eff_prob = self.online_rust_degrade_real_prob
-                        degrade_kwargs = {
-                            "profile": "camera-only",
-                            "fast_banks": True,
-                            "strength": self.real_sheet_jit_strength,
-                        }
+                    is_already_aged = _classify_entry_is_already_aged(entry, img_path, domain)
+                    if is_already_aged:
+                        if self.real_sheet_jit_mode == "off":
+                            eff_prob = 0.0
+                            degrade_kwargs: Dict[str, Any] = {}
+                        elif self.real_sheet_jit_mode == "camera_only":
+                            eff_prob = self.online_rust_degrade_real_prob
+                            degrade_kwargs = {
+                                "profile": "camera-only",
+                                "fast_banks": True,
+                                "strength": self.real_sheet_jit_strength,
+                            }
+                        else:
+                            eff_prob = self.online_rust_degrade_real_prob
+                            degrade_kwargs = {
+                                "profile_mix": self.online_rust_degrade_profile_mix or None,
+                                "fast_banks": True,
+                            }
                     else:
-                        eff_prob = self.online_rust_degrade_real_prob
+                        eff_prob = self.online_rust_degrade_prob
                         degrade_kwargs = {
                             "profile_mix": self.online_rust_degrade_profile_mix or None,
                             "fast_banks": True,
                         }
-                else:
-                    eff_prob = self.online_rust_degrade_prob
-                    degrade_kwargs = {
-                        "profile_mix": self.online_rust_degrade_profile_mix or None,
-                        "fast_banks": True,
-                    }
 
-                with self._rust_draw_lock:
-                    dc = self._rust_draw_counts[sample_idx]
-                    self._rust_draw_counts[sample_idx] = dc + 1
-                u_draw = derive_draw_decision_u01(self.online_rust_degrade_seed, sample_idx, dc)
-                draw_seed = derive_draw_seed(self.online_rust_degrade_seed, sample_idx, dc)
-                if u_draw < eff_prob:
-                    pool = self._get_rust_degrade_pool()
-                    degraded_arr = pool.degrade(
-                        clean_source,
-                        seed=draw_seed,
-                        max_width=target_dim,
-                        **degrade_kwargs,
-                    )
-                    arr = _resize_fullpage_rgb_array(degraded_arr, target_dim)
-                else:
-                    arr = _load_and_resize_fullpage_array(clean_source, target_dim)
-                    clean_rng = random.Random(draw_seed)
-                    if clean_rng.random() < 0.25:
-                        arr = apply_clean_scale_jitter(arr, rng=clean_rng)  # type: ignore[assignment]
-                rust_degrade_handled = True
-
-        if not rust_degrade_handled:
-            arr = _load_and_resize_fullpage_array(img_path, target_dim)
-            # EXP-U02: opt-in online real-archival Beer-Lambert substrate transplanting on clean synth_hw
-            if (
-                self.real_substrate_prob > 0.0
-                and self._real_substrate_paths
-                and self._blend_ink_on_real_substrate is not None
-                and domain in _SYNTH_HW_DOMAINS
-                and not _is_pre_degraded_path(img_path)
-                and random.random() < self.real_substrate_prob
-            ):
-                sub_path = self._real_substrate_paths[random.randrange(len(self._real_substrate_paths))]
-                with Image.open(sub_path) as sub_im:
-                    sub_rgb = np.asarray(sub_im.convert("RGB"), dtype=np.uint8)
-                blended, _ = self._blend_ink_on_real_substrate(
-                    arr,
-                    sub_rgb,
-                    alpha=random.uniform(0.75, 1.0),
-                    gamma=random.uniform(0.85, 1.25),
-                    rng=random,
-                    bg_flatten=True,
-                )
-                arr = blended
-            dom_off_frac = (
-                float(self.domain_offline_photo_frac.get(domain, self.offline_photo_frac))
-                if self.auto_photo_balance
-                else 0.0
-            )
-            if self.aug_curriculum_ramp and self._aug_step_frac_shared is not None:
-                cur_st = compute_aug_curriculum_state(
-                    float(self._aug_step_frac_shared[0].item()),
-                    self._base_aug_prob,
-                    stage="fullpage",
-                    offline_photo_frac=dom_off_frac,
-                )
-                eff_aug_prob = float(cur_st["aug_prob"])
-                eff_aug_sev: Optional[float] = float(cur_st["severity"])
-                max_photo_p = float(cur_st["max_photo_prob"])
-            else:
-                if dom_off_frac > 0.0:
-                    eff_aug_prob = max(0.0, min(1.0, (self.aug_prob - dom_off_frac) / max(1e-6, 1.0 - dom_off_frac)))
-                else:
-                    eff_aug_prob = self.aug_prob
-                eff_aug_sev = None
-                max_photo_p = 1.0
-
-            # Enforce a 0.20 floor on clean rows when augment=True (respecting explicitly lower aug_prob < 0.20)
-            # so high offline_photo_frac domains never collapse clean online augmentation to 0.
-            if self.augment:
-                clean_aug_floor = min(float(self._base_aug_prob if self.aug_curriculum_ramp else self.aug_prob), 0.20)
-                if eff_aug_prob < clean_aug_floor:
-                    eff_aug_prob = clean_aug_floor
-
-            if self.augment:
-                if not _is_pre_degraded_path(img_path):
-                    if domain in _ARCHIVAL_PHOTO_AUG_DOMAINS:
-                        # Respect eff_aug_prob directly (no hard 0.60 floor that overrides low --aug-prob
-                        # or starves clean rows); explicit real_hw_photo_aug_prob still takes precedence.
-                        hw_photo_p = (
-                            self.real_hw_photo_aug_prob
-                            if self.real_hw_photo_aug_prob is not None
-                            else eff_aug_prob
+                    with self._rust_draw_lock:
+                        dc = self._rust_draw_counts[sample_idx]
+                        self._rust_draw_counts[sample_idx] = dc + 1
+                    u_draw = derive_draw_decision_u01(self.online_rust_degrade_seed, sample_idx, dc)
+                    draw_seed = derive_draw_seed(self.online_rust_degrade_seed, sample_idx, dc)
+                    if u_draw < eff_prob:
+                        pool = self._get_rust_degrade_pool()
+                        degraded_arr = pool.degrade(
+                            clean_source,
+                            seed=draw_seed,
+                            max_width=target_dim,
+                            **degrade_kwargs,
                         )
-                        if self.aug_curriculum_ramp:
-                            hw_photo_p = min(hw_photo_p, max_photo_p)
-                        if hw_photo_p > 0.0 and random.random() < hw_photo_p:
-                            arr = (
-                                apply_real_hw_phone_photo_augment(arr, aug_severity=eff_aug_sev)
-                                if eff_aug_sev is not None
-                                else apply_real_hw_phone_photo_augment(arr)
-                            )  # type: ignore[assignment]
-                        elif random.random() < 0.25:
-                            arr = apply_clean_scale_jitter(arr)  # type: ignore[assignment]
-                    elif _is_neg_control_fullpage_entry(img_path, domain):
-                        if self.neg_control_aug_prob > 0.0 and random.random() < self.neg_control_aug_prob:
-                            arr = (
-                                apply_neg_control_photo_augment(arr, aug_severity=eff_aug_sev)
-                                if eff_aug_sev is not None
-                                else apply_neg_control_photo_augment(arr)
-                            )  # type: ignore[assignment]
-                        elif random.random() < 0.25:
-                            arr = apply_clean_scale_jitter(arr)  # type: ignore[assignment]
-                    elif eff_aug_prob > 0.0 and random.random() < eff_aug_prob:
-                        arr = apply_online_augment(
-                            arr,
-                            is_hw=is_hw,
-                            hw_archival_prob=(0.0 if is_hw else None),
-                            is_strip=False,
-                            rism_style_pool=self.rism_style_pool,
-                            rism_fda_prob=self.rism_fda_prob,
-                            rism_adain_prob=self.rism_adain_prob,
-                            rism_fda_beta=self.rism_fda_beta,
-                            aug_severity=eff_aug_sev,
-                        )  # type: ignore[assignment]
-                    elif random.random() < 0.25:
-                        arr = apply_clean_scale_jitter(arr)  # type: ignore[assignment]
+                        arr = _resize_fullpage_rgb_array(degraded_arr, target_dim)
+                    else:
+                        arr = _load_and_resize_fullpage_array(clean_source, target_dim)
+                        clean_rng = random.Random(draw_seed)
+                        if clean_rng.random() < 0.25:
+                            arr = apply_clean_scale_jitter(arr, rng=clean_rng)  # type: ignore[assignment]
+                    rust_degrade_handled = True
+
+            if not rust_degrade_handled:
+                arr = _load_and_resize_fullpage_array(img_path, target_dim)
+                # EXP-U02: opt-in online real-archival Beer-Lambert substrate transplanting on clean synth_hw
+                if (
+                    self.real_substrate_prob > 0.0
+                    and self._real_substrate_paths
+                    and self._blend_ink_on_real_substrate is not None
+                    and domain in _SYNTH_HW_DOMAINS
+                    and not _is_pre_degraded_path(img_path)
+                    and random.random() < self.real_substrate_prob
+                ):
+                    sub_path = self._real_substrate_paths[random.randrange(len(self._real_substrate_paths))]
+                    with Image.open(sub_path) as sub_im:
+                        sub_rgb = np.asarray(sub_im.convert("RGB"), dtype=np.uint8)
+                    blended, _ = self._blend_ink_on_real_substrate(
+                        arr,
+                        sub_rgb,
+                        alpha=random.uniform(0.75, 1.0),
+                        gamma=random.uniform(0.85, 1.25),
+                        rng=random,
+                        bg_flatten=True,
+                    )
+                    arr = blended
+                dom_off_frac = (
+                    float(self.domain_offline_photo_frac.get(domain, self.offline_photo_frac))
+                    if self.auto_photo_balance
+                    else 0.0
+                )
+                if self.aug_curriculum_ramp and self._aug_step_frac_shared is not None:
+                    cur_st = compute_aug_curriculum_state(
+                        float(self._aug_step_frac_shared[0].item()),
+                        self._base_aug_prob,
+                        stage="fullpage",
+                        offline_photo_frac=dom_off_frac,
+                    )
+                    eff_aug_prob = float(cur_st["aug_prob"])
+                    eff_aug_sev: Optional[float] = float(cur_st["severity"])
+                    max_photo_p = float(cur_st["max_photo_prob"])
                 else:
-                    if self.offline_photo_rejit_prob > 0.0 and random.random() < self.offline_photo_rejit_prob:
-                        arr = apply_offline_photo_rejit(arr)  # type: ignore[assignment]
-                    elif random.random() < 0.25:
-                        arr = apply_clean_scale_jitter(arr)  # type: ignore[assignment]
+                    if dom_off_frac > 0.0:
+                        eff_aug_prob = max(0.0, min(1.0, (self.aug_prob - dom_off_frac) / max(1e-6, 1.0 - dom_off_frac)))
+                    else:
+                        eff_aug_prob = self.aug_prob
+                    eff_aug_sev = None
+                    max_photo_p = 1.0
+
+                # Enforce a 0.20 floor on clean rows when augment=True (respecting explicitly lower aug_prob < 0.20)
+                # so high offline_photo_frac domains never collapse clean online augmentation to 0.
+                if self.augment:
+                    clean_aug_floor = min(float(self._base_aug_prob if self.aug_curriculum_ramp else self.aug_prob), 0.20)
+                    if eff_aug_prob < clean_aug_floor:
+                        eff_aug_prob = clean_aug_floor
+
+                if self.augment:
+                    if not _is_pre_degraded_path(img_path):
+                        if domain in _ARCHIVAL_PHOTO_AUG_DOMAINS:
+                            # Respect eff_aug_prob directly (no hard 0.60 floor that overrides low --aug-prob
+                            # or starves clean rows); explicit real_hw_photo_aug_prob still takes precedence.
+                            hw_photo_p = (
+                                self.real_hw_photo_aug_prob
+                                if self.real_hw_photo_aug_prob is not None
+                                else eff_aug_prob
+                            )
+                            if self.aug_curriculum_ramp:
+                                hw_photo_p = min(hw_photo_p, max_photo_p)
+                            if hw_photo_p > 0.0 and random.random() < hw_photo_p:
+                                arr = (
+                                    apply_real_hw_phone_photo_augment(arr, aug_severity=eff_aug_sev)
+                                    if eff_aug_sev is not None
+                                    else apply_real_hw_phone_photo_augment(arr)
+                                )  # type: ignore[assignment]
+                            elif random.random() < 0.25:
+                                arr = apply_clean_scale_jitter(arr)  # type: ignore[assignment]
+                        elif _is_neg_control_fullpage_entry(img_path, domain):
+                            if self.neg_control_aug_prob > 0.0 and random.random() < self.neg_control_aug_prob:
+                                arr = (
+                                    apply_neg_control_photo_augment(arr, aug_severity=eff_aug_sev)
+                                    if eff_aug_sev is not None
+                                    else apply_neg_control_photo_augment(arr)
+                                )  # type: ignore[assignment]
+                            elif random.random() < 0.25:
+                                arr = apply_clean_scale_jitter(arr)  # type: ignore[assignment]
+                        elif eff_aug_prob > 0.0 and random.random() < eff_aug_prob:
+                            arr = apply_online_augment(
+                                arr,
+                                is_hw=is_hw,
+                                hw_archival_prob=(0.0 if is_hw else None),
+                                is_strip=False,
+                                rism_style_pool=self.rism_style_pool,
+                                rism_fda_prob=self.rism_fda_prob,
+                                rism_adain_prob=self.rism_adain_prob,
+                                rism_fda_beta=self.rism_fda_beta,
+                                aug_severity=eff_aug_sev,
+                            )  # type: ignore[assignment]
+                        elif random.random() < 0.25:
+                            arr = apply_clean_scale_jitter(arr)  # type: ignore[assignment]
+                    else:
+                        if self.offline_photo_rejit_prob > 0.0 and random.random() < self.offline_photo_rejit_prob:
+                            arr = apply_offline_photo_rejit(arr)  # type: ignore[assignment]
+                        elif random.random() < 0.25:
+                            arr = apply_clean_scale_jitter(arr)  # type: ignore[assignment]
+        finally:
+            if jit_item is not None and self.online_jit_render_pool is not None:
+                _rel = getattr(self.online_jit_render_pool, "release_item", None)
+                if callable(_rel):
+                    _rel(jit_item)
         img_t = _hwc_u8_to_chw_tensor(arr, self.return_uint8)
-        sample_id = self._sample_id_cache.get(sample_idx)
-        if sample_id is None:
-            sample_id = make_sample_id(img_path)
-            self._sample_id_cache[sample_idx] = sample_id
+        if jit_item is not None:
+            sample_id = f"jit_{jit_item.get('renderer', domain)}_{jit_item.get('work_id', sample_idx)}"
+        else:
+            sample_id = self._sample_id_cache.get(sample_idx)
+            if sample_id is None:
+                sample_id = make_sample_id(img_path)
+                self._sample_id_cache[sample_idx] = sample_id
 
         if self.bekern_full:
             import bekern_full as _bf
 
-            cached_seq = self._seq_cache.get(sample_idx)
-            cached_extra = self._bf_extra_cache.get(sample_idx)
-            if cached_seq is None or cached_extra is None:
+            if jit_bekern_text is not None:
+                _jit_txt = jit_bekern_text.strip()
+                if _jit_txt and not _jit_txt.startswith("<schema:"):
+                    _jit_txt = f"<schema:full> {_jit_txt}"
+                enc = _bf.encode_bekern_full_sequence(_jit_txt, add_bos_eos=True)
+                ids = _cap_token_ids(enc["music_ids"], self.max_seq_len)
+                max_open_pos = max(0, len(ids) - 1)
+                tb_in_list: List[int] = []
+                tb_tgt_list: List[int] = []
+                for span, meta in zip(enc["text_spans"], enc["text_span_meta"]):
+                    if int(meta.get("music_open_idx", -1)) >= max_open_pos:
+                        continue
+                    if len(span) >= 2:
+                        tb_in_list.extend(span[:-1])
+                        tb_tgt_list.extend(span[1:])
+                cached_seq = np.asarray(ids, dtype=_SEQ_CACHE_DTYPE)
+                cached_extra = (
+                    int(row_layer_mask if row_layer_mask is not None else 15) & 0b1111,
+                    np.asarray(tb_in_list, dtype=_SEQ_CACHE_DTYPE),
+                    np.asarray(tb_tgt_list, dtype=_SEQ_CACHE_DTYPE),
+                )
+            else:
+                cached_seq = self._seq_cache.get(sample_idx)
+                cached_extra = self._bf_extra_cache.get(sample_idx)
+            if jit_bekern_text is None and (cached_seq is None or cached_extra is None):
                 _schema_prefixes = frozenset(
                     ("<schema:v1>", "<schema:v2>", "<schema:v2a>", "<schema:full>")
                 )
@@ -7111,17 +7186,23 @@ class UniFullPageDataset(Dataset):
                 out_sample["prose_gt_boxes"] = row_prose_gt_boxes
             return out_sample
 
-        cached_seq = self._seq_cache.get(sample_idx)
-        if cached_seq is None:
-            stitched: List[str] = []
-            for s_idx, b_path in enumerate(bekern_paths):
-                if s_idx > 0:
-                    stitched.append(SYS_TOKEN)
-                stitched.extend(data.load_bekern(b_path))
-            stitched = _maybe_canonicalize_voices(stitched, self.canonicalize_voices)
-            ids = _cap_token_ids(encode_uni(stitched, add_bos_eos=True), self.max_seq_len)
+        if jit_bekern_text is not None:
+            _toks = [t for t in jit_bekern_text.split() if not t.startswith("<schema:")]
+            _toks = _maybe_canonicalize_voices(_toks, self.canonicalize_voices)
+            ids = _cap_token_ids(encode_uni(_toks, add_bos_eos=True), self.max_seq_len)
             cached_seq = np.asarray(ids, dtype=_SEQ_CACHE_DTYPE)
-            self._seq_cache[sample_idx] = cached_seq
+        else:
+            cached_seq = self._seq_cache.get(sample_idx)
+            if cached_seq is None:
+                stitched: List[str] = []
+                for s_idx, b_path in enumerate(bekern_paths):
+                    if s_idx > 0:
+                        stitched.append(SYS_TOKEN)
+                    stitched.extend(data.load_bekern(b_path))
+                stitched = _maybe_canonicalize_voices(stitched, self.canonicalize_voices)
+                ids = _cap_token_ids(encode_uni(stitched, add_bos_eos=True), self.max_seq_len)
+                cached_seq = np.asarray(ids, dtype=_SEQ_CACHE_DTYPE)
+                self._seq_cache[sample_idx] = cached_seq
         out_sample = {
             "image": img_t,
             "seq": torch.from_numpy(cached_seq).to(torch.long),

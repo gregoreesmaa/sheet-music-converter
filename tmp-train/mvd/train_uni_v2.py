@@ -7577,6 +7577,7 @@ def _build_datasets_and_iters(
     fp_train_ds: Optional[UniFullPageDataset] = None
     fp_batch_sampler: Optional[MultiScaleBatchSampler] = None
     fp_strat_sampler: Optional[StratifiedFullPageSampler] = None
+    jit_render_pool: Optional[Any] = None
     if fp_tr or fp_va or fp_hw_va:
         if bool(getattr(args, "dedup_offline_photos", False)) and len(fp_tr) > 0:
             fp_tr, _, _dedup_st = dedup_offline_photo_pairs(fp_tr)
@@ -7673,6 +7674,24 @@ def _build_datasets_and_iters(
                 f"(multi_scale={bool(args.multi_scale)}, photometric_aug=True) to preserve exact prose_gt_boxes alignment",
                 flush=True,
             )
+        if bool(getattr(args, "online_jit_render", False)) and len(fp_tr) > 0 and not _prose_only_ds:
+            from async_jit_renderer import AsyncJitRenderPool  # type: ignore
+
+            _jit_cat = str(getattr(args, "online_jit_render_catalog", r"D:\tmp\symbolic_score_catalog_iter33.jsonl") or "")
+            _jit_workers = int(getattr(args, "online_jit_render_workers", 2))
+            _jit_qsize = int(getattr(args, "online_jit_render_queue_size", 48))
+            _jit_prob = float(getattr(args, "online_jit_render_prob", 0.50))
+            jit_render_pool = AsyncJitRenderPool(
+                catalog_path=_jit_cat,
+                n_workers=_jit_workers,
+                max_queue_size=_jit_qsize,
+                seed=int(args.seed),
+            ).start()
+            print(
+                f"[UniOMRv2 online-jit-render] enabled: workers={_jit_workers} queue_size={_jit_qsize} "
+                f"prob={_jit_prob:.2f} catalog={_jit_cat}",
+                flush=True,
+            )
         fp_train_ds = UniFullPageDataset(
             fp_tr,
             fullpage_max_dim=init_fp_max_dim,
@@ -7702,6 +7721,8 @@ def _build_datasets_and_iters(
             real_sheet_jit_mode=str(getattr(args, "real_sheet_jit_mode", "camera_only") or "camera_only"),
             real_sheet_jit_strength=float(getattr(args, "real_sheet_jit_strength", 0.40)),
             dedup_offline_photos=bool(getattr(args, "dedup_offline_photos", False)),
+            online_jit_render_pool=jit_render_pool,
+            online_jit_render_prob=float(getattr(args, "online_jit_render_prob", 0.50)),
         )
         if fp_train_ds.online_rust_degrade:
             print(
@@ -7852,6 +7873,7 @@ def _build_datasets_and_iters(
         "fullpage_val_ds": fullpage_val_ds,
         "fullpage_hw_val_ds": fullpage_hw_val_ds,
         "prefetchers": prefetchers,
+        "jit_render_pool": jit_render_pool,
         "clean_datasets_for_cache": clean_datasets_for_cache,
     }
 
@@ -8236,6 +8258,8 @@ def run_train_v2(args: argparse.Namespace) -> Dict[str, Any]:
         finally:
             for pf in ds_bundle["prefetchers"]:
                 pf.close()
+            if ds_bundle.get("jit_render_pool") is not None:
+                ds_bundle["jit_render_pool"].close()
         return {"precomputed_samples": n_cached, "cache_dir": str(args.teacher_cache_dir)}
 
     model = UniOMRv2Net(cfg).to(device)
@@ -8633,6 +8657,7 @@ def run_train_v2(args: argparse.Namespace) -> Dict[str, Any]:
         "fullpage_val_ds": None,
         "fullpage_hw_val_ds": None,
         "prefetchers": [],
+        "jit_render_pool": None,
     }
     if use_real_data:
         init_step_frac = float(start_step) / float(max(1, steps))
@@ -8664,6 +8689,7 @@ def run_train_v2(args: argparse.Namespace) -> Dict[str, Any]:
     fullpage_val_ds = ds_bundle["fullpage_val_ds"]
     fullpage_hw_val_ds = ds_bundle.get("fullpage_hw_val_ds")
     prefetchers: List[AsyncThreadPrefetcher] = ds_bundle["prefetchers"]
+    jit_render_pool: Optional[Any] = ds_bundle.get("jit_render_pool")
     prog_res_sched = parse_prog_res_schedule(getattr(args, "prog_res_schedule", ""))
     cass_start_frac = float(getattr(args, "cass_start_frac", 0.0))
     eval_ema_only = bool(getattr(args, "eval_ema_only", True))
@@ -10235,6 +10261,12 @@ def run_train_v2(args: argparse.Namespace) -> Dict[str, Any]:
             _flush_pending_history()
             for pf in prefetchers:
                 pf.close()
+            if jit_render_pool is not None:
+                try:
+                    print(f"[UniOMRv2 online-jit-render] final stats: {jit_render_pool.stats()}", flush=True)
+                except Exception:
+                    pass
+                jit_render_pool.close()
             if teacher_cache is not None:
                 teacher_cache.close()
         if ckpt_err is not None:
@@ -11095,6 +11127,36 @@ def build_arg_parser() -> argparse.ArgumentParser:
         type=str,
         default=_default_rust_degrade_bin,
         help=f"Path to photo-degrade release binary supporting --stdin-worker (default: {_default_rust_degrade_bin})",
+    )
+    p.add_argument(
+        "--online-jit-render",
+        action="store_true",
+        default=False,
+        help="Opt-in (iter33+) non-blocking async JIT renderer for printed & hw_sim training slots (default: False)",
+    )
+    p.add_argument(
+        "--online-jit-render-catalog",
+        type=str,
+        default=r"D:\tmp\symbolic_score_catalog_iter33.jsonl",
+        help="Path to commercial-clean symbolic score catalog JSONL for --online-jit-render",
+    )
+    p.add_argument(
+        "--online-jit-render-workers",
+        type=int,
+        default=2,
+        help="Number of low-priority background CPU worker processes for --online-jit-render (default: 2)",
+    )
+    p.add_argument(
+        "--online-jit-render-prob",
+        type=float,
+        default=0.50,
+        help="Probability of popping a fresh async JIT render for printed/hw_sim slots (default: 0.50)",
+    )
+    p.add_argument(
+        "--online-jit-render-queue-size",
+        type=int,
+        default=48,
+        help="Total bounded async ring-buffer queue capacity across printed & hw_sim buckets (default: 48)",
     )
     p.add_argument(
         "--real-hw-photo-aug-prob",
