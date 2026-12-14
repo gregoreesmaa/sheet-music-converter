@@ -12,6 +12,7 @@ import argparse
 import contextlib
 import inspect
 import json
+import math
 import os
 import sys
 import tempfile
@@ -135,6 +136,110 @@ def is_empty_abstention(tokens: Sequence[str]) -> bool:
             continue
         if t in _ABSTENTION_SPECIAL_TOKENS:
             continue
+        return False
+    return True
+
+
+def count_note_tokens(tokens: Sequence[str]) -> int:
+    """Count pitched/unpitched notehead tokens (excludes rests, bar-rests, and structural tags)."""
+    return sum(1 for t in tokens if t in decode_flags.NOTEHEAD_TOKENS)
+
+
+def should_trigger_eos_retry(
+    cand: Mapping[str, Any],
+    *,
+    min_frac: float = 0.15,
+) -> bool:
+    """Return True when a clean-EOS musical decode dropped >=1 final system vs ``sys_count_pred``.
+
+    Strict NC safety invariants (24/24 NC MUST stay 0.0% NMHR):
+      - Requires ``hit_eos is True`` (never retry max_len-truncated runs).
+      - Requires ``emitted_sys >= 1``, ``not is_empty_abstention(toks)``, and
+        ``count_note_tokens(toks) > 0`` (clean NC abstentions or rest-only pages
+        NEVER trigger retry).
+      - Requires ``sys_count_pred >= 2.0``.
+      - Fires iff:
+          (a) ``emitted_sys < round(sys_count_pred) - 1`` (severe drop, e.g.
+              ``percussion-03`` 2 vs 5.0), OR
+          (b) ``emitted_sys == floor(sys_count_pred) - 1`` with high
+              ``sys_count_pred`` confidence ``(sys_count_pred - floor(sys_count_pred)) >= min_frac``
+              and ``floor(sys_count_pred) >= 2`` (dropped final system, e.g.
+              ``joplin-maple-leaf`` 2 vs 3.26).
+    """
+    if not bool(cand.get("hit_eos", False)):
+        return False
+    toks = cand.get("toks") or ()
+    if is_empty_abstention(toks):
+        return False
+    if count_note_tokens(toks) <= 0:
+        return False
+    p_raw = cand.get("sys_count_pred")
+    if p_raw is None:
+        pf = cand.get("pf")
+        if isinstance(pf, Mapping):
+            p_raw = pf.get("sys_count_pred")
+    if p_raw is None:
+        return False
+    p_sys = float(p_raw)
+    if not math.isfinite(p_sys) or p_sys < 2.0:
+        return False
+    e_sys = int(cand.get("emitted_sys", 0) or 0)
+    if e_sys < 1:
+        return False
+    if e_sys < int(round(p_sys)) - 1:
+        return True
+    fl = int(math.floor(p_sys))
+    if fl >= 2 and e_sys == fl - 1 and (p_sys - float(fl)) >= float(min_frac):
+        return True
+    return False
+
+
+def build_eos_retry_dec_args(
+    dec_args: Any,
+    *,
+    retry_eos_penalty: float = 20.0,
+) -> SimpleNamespace:
+    """Clone ``dec_args`` with stronger early-EOS penalty for a single sys-recovery retry."""
+    cloned = SimpleNamespace(**vars(dec_args))
+    cloned.suppress_early_eos = True
+    cloned.eos_penalty = max(
+        float(getattr(dec_args, "eos_penalty", 8.0)) * 2.5,
+        float(retry_eos_penalty),
+    )
+    cloned.eos_min_sys_gap = 1
+    cloned.eos_min_tokens_per_sys = 0
+    return cloned
+
+
+def should_adopt_eos_retry(
+    orig_cand: Mapping[str, Any],
+    retry_cand: Mapping[str, Any],
+) -> bool:
+    """Adopt an ``<eos>``-penalized retry only when it cleanly recovers musical system(s).
+
+    Rejects retries that:
+      - fail to hit ``<eos>`` (max_len truncation),
+      - abstain or fail to increase ``emitted_sys``,
+      - overshoot ``ceil(sys_count_pred) + 1`` systems, or
+      - fail to add strictly more pitched/unpitched notes (blocks rest-only hallucinations).
+    """
+    if not bool(retry_cand.get("hit_eos", False)):
+        return False
+    retry_toks = retry_cand.get("toks") or ()
+    if is_empty_abstention(retry_toks):
+        return False
+    orig_sys = int(orig_cand.get("emitted_sys", 0) or 0)
+    retry_sys = int(retry_cand.get("emitted_sys", 0) or 0)
+    if retry_sys <= orig_sys:
+        return False
+    p_raw = orig_cand.get("sys_count_pred")
+    if p_raw is not None:
+        p_sys = float(p_raw)
+        if math.isfinite(p_sys) and p_sys > 0.0:
+            if retry_sys > int(math.ceil(p_sys)) + 1:
+                return False
+    orig_toks = orig_cand.get("toks") or ()
+    if count_note_tokens(retry_toks) <= count_note_tokens(orig_toks):
         return False
     return True
 
@@ -518,6 +623,30 @@ def build_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
         help="Layer-4 1-retry rescue without dewarp when emitted_sys < predicted_sys_count (default: False).",
     )
     ap.add_argument(
+        "--eos-retry",
+        dest="eos_retry",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help=(
+            "sys_count_pred-guided <eos>-penalized 1-retry rescue when a clean-EOS musical decode "
+            "drops >=1 final system (default: True; disabled automatically under --raw-decode)."
+        ),
+    )
+    ap.add_argument(
+        "--eos-retry-penalty",
+        dest="eos_retry_penalty",
+        type=float,
+        default=20.0,
+        help="Early-EOS logit penalty used during --eos-retry (default: 20.0).",
+    )
+    ap.add_argument(
+        "--eos-retry-min-frac",
+        dest="eos_retry_min_frac",
+        type=float,
+        default=0.15,
+        help="Minimum fractional confidence above floor(sys_count_pred) for 1-system-drop --eos-retry (default: 0.15).",
+    )
+    ap.add_argument(
         "--no-cudnn",
         dest="no_cudnn",
         action="store_true",
@@ -831,6 +960,7 @@ def main() -> int:
     use_auto_bg_flat = bool(getattr(args, "auto_bg_flat", False))
     use_dewarp_2d_3band = bool(getattr(args, "dewarp_2d_3band", False))
     use_gated_no_dewarp = bool(getattr(args, "gated_no_dewarp", False))
+    use_eos_retry = bool(getattr(args, "eos_retry", True)) and not bool(getattr(args, "raw_decode", False))
     use_router_pbt = bool(getattr(args, "router_percentile_border_thr", False))
     t0 = time.perf_counter()
     newly_decoded = 0
@@ -964,6 +1094,7 @@ def main() -> int:
             selected_cand = pass1_cand
             toks_clean = pass1_cand["toks"]
             pf = dict(pass1_cand["pf"])
+            active_pil = None if bool(getattr(args, "two_gear", False)) else pil_im
             if pre_dewarp_rgb is not None:
                 _p_sys = pass1_cand.get("sys_count_pred")
                 if _p_sys is None:
@@ -1002,6 +1133,44 @@ def main() -> int:
                         selected_cand = _retry_cand
                         toks_clean = _retry_cand["toks"]
                         pf = dict(_retry_cand["pf"])
+                        active_pil = _retry_pil
+            if use_eos_retry and active_pil is not None:
+                if should_trigger_eos_retry(
+                    selected_cand,
+                    min_frac=float(getattr(args, "eos_retry_min_frac", 0.15)),
+                ):
+                    _eos_retry_args = build_eos_retry_dec_args(
+                        dec_args,
+                        retry_eos_penalty=float(getattr(args, "eos_retry_penalty", 20.0)),
+                    )
+                    _eos_retry_cand = _decode_view_candidate(
+                        view_name="eos_retry",
+                        pil_im=active_pil,
+                        model=model,
+                        cfg=cfg,
+                        dec_args=_eos_retry_args,
+                        device=device,
+                        eos_id=eos_id,
+                        all_rest_gate=bool(args.all_rest_gate),
+                        compute_logprob=use_struct_mbr,
+                        mem_blank=mem_blank_cached,
+                        amp_dtype=amp_dtype,
+                    )
+                    _eos_adopted = should_adopt_eos_retry(selected_cand, _eos_retry_cand)
+                    pre_meta["eos_retry"] = {
+                        "triggered": True,
+                        "orig_sys": int(selected_cand.get("emitted_sys", 0) or 0),
+                        "retry_sys": int(_eos_retry_cand.get("emitted_sys", 0) or 0),
+                        "pred_sys": round(float(selected_cand["sys_count_pred"]), 2),
+                        "orig_notes": count_note_tokens(selected_cand.get("toks") or ()),
+                        "retry_notes": count_note_tokens(_eos_retry_cand.get("toks") or ()),
+                        "retry_hit_eos": bool(_eos_retry_cand.get("hit_eos", False)),
+                        "adopted": bool(_eos_adopted),
+                    }
+                    if _eos_adopted:
+                        selected_cand = _eos_retry_cand
+                        toks_clean = _eos_retry_cand["toks"]
+                        pf = dict(_eos_retry_cand["pf"])
             if use_struct_mbr:
                 if struct_mbr.should_trigger_struct_mbr(
                     pass1_cand, rest_bar_excess_unreferenced=True
