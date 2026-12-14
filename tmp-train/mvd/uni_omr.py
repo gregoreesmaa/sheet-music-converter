@@ -5834,6 +5834,30 @@ def _resize_fullpage_pil(
     return img if img.mode == "RGB" else img.convert("RGB")
 
 
+def _open_rgb_white_bg(path_or_img: Union[str, Path, Image.Image]) -> Image.Image:
+    """Convert any PIL image (or file path) to RGB, compositing transparency onto pure white.
+
+    Prevents transparent-background RGBA/LA/PA/P+tRNS PNGs (e.g. MuseScore/Verovio renders)
+    from turning pitch black ``(0, 0, 0)`` under raw ``.convert("RGB")`` or ``cv2.COLOR_RGBA2RGB``.
+    """
+    if isinstance(path_or_img, (str, Path)):
+        with Image.open(path_or_img) as opened:
+            out = _open_rgb_white_bg(opened)
+            return out.copy() if out is opened else out
+    img = path_or_img
+    if img.mode == "RGB":
+        return img
+    has_transparency = img.mode in ("RGBA", "LA", "PA") or (
+        img.mode == "P" and "transparency" in img.info
+    )
+    if has_transparency:
+        rgba = img if img.mode == "RGBA" else img.convert("RGBA")
+        bg = Image.new("RGB", rgba.size, (255, 255, 255))
+        bg.paste(rgba, mask=rgba.getchannel("A"))
+        return bg
+    return img.convert("RGB")
+
+
 def _load_and_resize_rgb_array(
     img_path: Path,
     target_w: int,
@@ -5848,10 +5872,8 @@ def _load_and_resize_rgb_array(
         is_gray = raw.mode == "L"
         if is_gray or raw.mode == "RGB":
             arr = np.asarray(raw, dtype=np.uint8)
-        elif raw.mode == "RGBA":
-            arr = _cv2.cvtColor(np.asarray(raw, dtype=np.uint8), _cv2.COLOR_RGBA2RGB)
         else:
-            arr = np.asarray(raw.convert("RGB"), dtype=np.uint8)
+            arr = np.asarray(_open_rgb_white_bg(raw), dtype=np.uint8)
         h, w = arr.shape[:2]
         if (w, h) != (target_w, target_h):
             # Single-shot INTER_AREA on all downscales (matching eval _fast_resize_rgb);
@@ -5867,7 +5889,7 @@ def _load_and_resize_rgb_array(
         elif not arr.flags.writeable:
             arr = arr.copy()
         return arr
-    rgb = raw if raw.mode == "RGB" else raw.convert("RGB")
+    rgb = _open_rgb_white_bg(raw)
     if rgb.size != (target_w, target_h):
         pil_resamp = (
             Image.Resampling.LANCZOS
@@ -5967,13 +5989,13 @@ def _hwc_u8_to_chw_tensor(arr: np.ndarray, return_uint8: bool) -> torch.Tensor:
 
 
 def _pil_to_chw_tensor(img: Image.Image) -> torch.Tensor:
-    rgb = img if img.mode == "RGB" else img.convert("RGB")
+    rgb = _open_rgb_white_bg(img)
     arr = np.array(rgb, dtype=np.uint8, copy=True)
     return torch.from_numpy(arr).permute(2, 0, 1).to(torch.float32).mul_(1.0 / 255.0)
 
 
 def _pil_to_chw_uint8(img: Image.Image) -> torch.Tensor:
-    rgb = img if img.mode == "RGB" else img.convert("RGB")
+    rgb = _open_rgb_white_bg(img)
     arr = np.array(rgb, dtype=np.uint8, copy=True)
     return torch.from_numpy(arr).permute(2, 0, 1)
 
@@ -6932,8 +6954,7 @@ class UniFullPageDataset(Dataset):
                     and random.random() < self.real_substrate_prob
                 ):
                     sub_path = self._real_substrate_paths[random.randrange(len(self._real_substrate_paths))]
-                    with Image.open(sub_path) as sub_im:
-                        sub_rgb = np.asarray(sub_im.convert("RGB"), dtype=np.uint8)
+                    sub_rgb = np.asarray(_open_rgb_white_bg(sub_path), dtype=np.uint8)
                     blended, _ = self._blend_ink_on_real_substrate(
                         arr,
                         sub_rgb,
@@ -9323,12 +9344,11 @@ def run_unsup_ema_round(
         student.train()
         for _ in range(int(unsup_steps)):
             img_path = unlabeled_paths[r.randrange(len(unlabeled_paths))]
-            with Image.open(img_path) as raw:
-                raw_rgb = raw.convert("RGB")
-                if curriculum == "strip":
-                    base_img = _resize_strip_pil(raw_rgb, strip_height, max_strip_width)
-                else:
-                    base_img = _resize_fullpage_pil(raw_rgb, fullpage_max_dim)
+            raw_rgb = _open_rgb_white_bg(img_path)
+            if curriculum == "strip":
+                base_img = _resize_strip_pil(raw_rgb, strip_height, max_strip_width)
+            else:
+                base_img = _resize_fullpage_pil(raw_rgb, fullpage_max_dim)
 
             weak_img = apply_weak_augment(base_img, rng=r)
             weak_t = _pil_to_chw_tensor(weak_img).unsqueeze(0).to(device, non_blocking=True)

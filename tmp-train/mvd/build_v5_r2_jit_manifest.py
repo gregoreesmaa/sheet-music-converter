@@ -55,6 +55,7 @@ DEFAULT_NORTHSTAR_MANIFEST = Path(r"D:\tmp\northstar-eval-pack-v0.3\manifest.jso
 DEFAULT_VAULT60_BLOCKLIST = Path(__file__).resolve().parent / "vault60_blocklist.json"
 DEFAULT_OUTPUT_MANIFEST = Path(r"D:\tmp\uni_fullpage_v3_140m_v5_r2_jit.jsonl")
 DEFAULT_SUMMARY_JSON = Path(r"D:\tmp\uni_fullpage_v3_140m_v5_r2_jit.summary.json")
+DEFAULT_RGB_SIDECAR_DIR = Path(r"D:\tmp\v5_r2_jit_rgb_clean")
 MAX_WIDTH_PX = 2480
 
 
@@ -414,6 +415,142 @@ def _canonicalize_verovio_rows(
     return kept, stats
 
 
+def _to_rgb_white_bg(im: "Image.Image") -> "Image.Image":
+    if im.mode == "RGB":
+        return im
+    has_alpha = im.mode in ("RGBA", "LA", "PA") or (
+        im.mode == "P" and "transparency" in im.info
+    )
+    if has_alpha:
+        rgba = im if im.mode == "RGBA" else im.convert("RGBA")
+        bg = Image.new("RGB", rgba.size, (255, 255, 255))
+        bg.paste(rgba, mask=rgba.getchannel("A"))
+        return bg
+    return im.convert("RGB")
+
+
+def _flatten_rgba_and_cap_width_rows(
+    rows: List[Dict[str, Any]],
+    *,
+    sidecar_dir: Path = DEFAULT_RGB_SIDECAR_DIR,
+    max_width: int = MAX_WIDTH_PX,
+    workers: int = 16,
+) -> Dict[str, int]:
+    """Flatten any RGBA/LA/PA/P+tRNS PNG onto pure white RGB sidecars and cap width <= max_width."""
+    stats = {
+        "unique_images_checked": 0,
+        "rgba_images_flattened": 0,
+        "width_gt_max_capped": 0,
+        "sidecars_reused": 0,
+        "sidecars_written": 0,
+        "rows_rewritten": 0,
+        "rows_dims_refreshed": 0,
+    }
+    if Image is None:
+        return stats
+
+    unique_paths = sorted({
+        str(r.get("image", "") or "").strip()
+        for r in rows
+        if str(r.get("image", "") or "").strip() and os.path.isfile(str(r.get("image", "") or "").strip())
+    })
+    stats["unique_images_checked"] = len(unique_paths)
+    sidecar_dir.mkdir(parents=True, exist_ok=True)
+
+    def _inspect_and_fix(img_path: str) -> Tuple[str, str, int, int, bool, bool, bool, bool]:
+        # Returns (orig_path, final_path, w, h, was_rgba, was_wide, reused, written)
+        try:
+            with Image.open(img_path) as im:
+                mode = im.mode
+                w, h = im.size
+                has_alpha = mode in ("RGBA", "LA", "PA") or (
+                    mode == "P" and "transparency" in im.info
+                )
+                too_wide = w > max_width
+                if not has_alpha and not too_wide:
+                    return img_path, img_path, int(w), int(h), False, False, False, False
+
+                key_hash = hashlib.sha1(_norm_path_key(img_path).encode("utf-8")).hexdigest()[:12]
+                safe_stem = "".join(c if c.isalnum() or c in "-_" else "_" for c in Path(img_path).stem)[:64]
+                sidecar_path = sidecar_dir / f"{safe_stem}_{key_hash}_rgb.png"
+
+                if sidecar_path.is_file():
+                    try:
+                        with Image.open(sidecar_path) as ex_im:
+                            ew, eh = ex_im.size
+                            if ex_im.mode == "RGB" and 0 < ew <= max_width and eh > 0:
+                                return img_path, str(sidecar_path), int(ew), int(eh), has_alpha, too_wide, True, False
+                    except Exception:
+                        pass
+
+                rgb = _to_rgb_white_bg(im)
+                nw, nh = rgb.size
+                if nw > max_width:
+                    scale = float(max_width) / float(nw)
+                    nw = int(max_width)
+                    nh = max(16, int(round(nh * scale)))
+                    rgb = rgb.resize((nw, nh), Image.Resampling.LANCZOS)
+                tmp_sc = sidecar_path.with_suffix(".png.tmp")
+                rgb.save(tmp_sc, format="PNG", compress_level=1)
+                tmp_sc.replace(sidecar_path)
+                return img_path, str(sidecar_path), int(nw), int(nh), has_alpha, too_wide, False, True
+        except Exception:
+            return img_path, img_path, 0, 0, False, False, False, False
+
+    remap: Dict[str, Tuple[str, int, int]] = {}
+    with ThreadPoolExecutor(max_workers=max(1, workers)) as ex:
+        for orig_p, final_p, w, h, was_rgba, was_wide, reused, written in ex.map(_inspect_and_fix, unique_paths):
+            if w > 0 and h > 0:
+                remap[orig_p] = (final_p, w, h)
+            if was_rgba:
+                stats["rgba_images_flattened"] += 1
+            if was_wide:
+                stats["width_gt_max_capped"] += 1
+            if reused:
+                stats["sidecars_reused"] += 1
+            if written:
+                stats["sidecars_written"] += 1
+
+    for rec in rows:
+        img = str(rec.get("image", "") or "").strip()
+        info = remap.get(img)
+        if info is None:
+            continue
+        final_p, w, h = info
+        if final_p != img:
+            rec.setdefault("orig_rgba_or_wide_image", img)
+            rec["image"] = final_p
+            if str(rec.get("clean_image", "") or "").strip() == img:
+                rec["clean_image"] = final_p
+            stats["rows_rewritten"] += 1
+        if int(rec.get("width") or 0) != w or int(rec.get("height") or 0) != h:
+            rec["width"] = w
+            rec["height"] = h
+            rec["orientation"] = "landscape" if w > h else "portrait"
+            stats["rows_dims_refreshed"] += 1
+
+    return stats
+
+
+def _has_harm_regex_leak(rec: Mapping[str, Any]) -> bool:
+    if cmj.is_neg_control_row(rec):
+        return False
+    for bp in rec.get("bekerns") or []:
+        bp_str = str(bp)
+        if not os.path.isfile(bp_str):
+            continue
+        try:
+            txt = Path(bp_str).read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        if "<harm>" not in txt:
+            continue
+        for m in ahv._HARM_TAG_SPAN_RE.finditer(txt):
+            if ahv.validate_harm_span(m.group(1).strip()) is not None:
+                return True
+    return False
+
+
 def _is_bekern_full_row(rec: Mapping[str, Any]) -> bool:
     if cmj.is_neg_control_row(rec):
         return True
@@ -522,6 +659,7 @@ def build_v5_r2_jit_manifest(
     post_dedup_dropped = 0
     eval_blocklist_dropped: List[str] = []
     pre_bekern_full_dropped = 0
+    global_harm_leak_dropped = 0
     for rec in normalized:
         hit_ev = ahv.check_eval_blocklist(rec, eval_re)
         hit_v60 = ahv.check_vault60_blocklist(rec, vault_bl)
@@ -531,6 +669,9 @@ def build_v5_r2_jit_manifest(
         if not _is_bekern_full_row(rec):
             pre_bekern_full_dropped += 1
             continue
+        if _has_harm_regex_leak(rec):
+            global_harm_leak_dropped += 1
+            continue
         k = (_norm_path_key(rec.get("image", "")), str(rec.get("bekern_sha256", "") or "").lower())
         if k[0] and k in seen_keys:
             post_dedup_dropped += 1
@@ -538,6 +679,14 @@ def build_v5_r2_jit_manifest(
         if k[0]:
             seen_keys.add(k)
         deduped.append(rec)
+
+    # 4b. Flatten any RGBA/LA/PA/P+tRNS PNGs onto pure white RGB sidecars & cap width <= 2480
+    pixel_hygiene = _flatten_rgba_and_cap_width_rows(
+        deduped,
+        sidecar_dir=DEFAULT_RGB_SIDECAR_DIR,
+        max_width=MAX_WIDTH_PX,
+        workers=workers,
+    ) if check_disk else {"skipped": True}
 
     # 5. Check NorthStar v0.3 overlap
     ns_overlap = _check_northstar_overlap(deduped, northstar_manifest)
@@ -617,6 +766,8 @@ def build_v5_r2_jit_manifest(
             "eval_blocklist_dropped_count": len(eval_blocklist_dropped),
             "eval_blocklist_dropped": eval_blocklist_dropped,
             "pre_bekern_full_dropped": pre_bekern_full_dropped,
+            "global_harm_regex_leak_dropped": global_harm_leak_dropped,
+            "pixel_rgba_and_width_hygiene": pixel_hygiene,
         },
         "unique_work_ids": len(unique_works),
         "unique_work_ids_by_domain": {k: len(v) for k, v in sorted(unique_works_by_domain.items())},

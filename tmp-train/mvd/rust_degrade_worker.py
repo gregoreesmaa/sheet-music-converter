@@ -81,6 +81,26 @@ def binary_supports_stdin_worker(bin_path: Optional[Union[str, Path]] = None) ->
         return False
 
 
+def _open_rgb_white_bg(path_or_img: Union[str, Path, Image.Image]) -> Image.Image:
+    """Convert any PIL image (or file path) to RGB, compositing transparency onto pure white."""
+    if isinstance(path_or_img, (str, Path)):
+        with Image.open(path_or_img) as opened:
+            out = _open_rgb_white_bg(opened)
+            return out.copy() if out is opened else out
+    img = path_or_img
+    if img.mode == "RGB":
+        return img
+    has_transparency = img.mode in ("RGBA", "LA", "PA") or (
+        img.mode == "P" and "transparency" in img.info
+    )
+    if has_transparency:
+        rgba = img if img.mode == "RGBA" else img.convert("RGBA")
+        bg = Image.new("RGB", rgba.size, (255, 255, 255))
+        bg.paste(rgba, mask=rgba.getchannel("A"))
+        return bg
+    return img.convert("RGB")
+
+
 def _ext_for_format(fmt: str) -> str:
     f = str(fmt).strip().lower()
     if f in ("jpg", "jpeg"):
@@ -331,8 +351,7 @@ class RustPhotoDegradeWorkerPool:
                 if not isinstance(resp, dict) or not resp.get("ok"):
                     raise RuntimeError(f"photo-degrade --stdin-worker returned error: {resp!r}")
                 actual_out = Path(resp.get("out") or out_path)
-                with Image.open(actual_out) as im:
-                    return np.array(im.convert("RGB"), dtype=np.uint8, copy=True)
+                return np.array(_open_rgb_white_bg(actual_out), dtype=np.uint8, copy=True)
             except (BrokenPipeError, EOFError, OSError, json.JSONDecodeError) as exc:
                 last_err = exc
                 if attempt == 0:

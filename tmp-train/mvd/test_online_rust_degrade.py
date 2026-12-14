@@ -805,3 +805,75 @@ def test_real_rust_binary_stdin_worker_smoke(tmp_path: Path):
         assert arr1.dtype == np.uint8 and arr1.ndim == 3 and arr1.shape[2] == 3
         assert arr_cam.dtype == np.uint8 and arr_cam.ndim == 3 and arr_cam.shape[2] == 3
         assert not np.array_equal(arr0, arr1)
+
+
+def _make_transparent_rgba_sheet(width: int = 256, height: int = 320) -> Image.Image:
+    """Synthetic RGBA sheet with transparent black (0,0,0,0) background and opaque black staff/notehead."""
+    rgba = np.zeros((height, width, 4), dtype=np.uint8)  # (0, 0, 0, 0) -> turns pitch black if uncomposited!
+    for line_i in range(5):
+        y = int(height * 0.40) + line_i * 6
+        rgba[y : y + 2, 24 : width - 24] = (0, 0, 0, 255)
+    # Opaque black notehead in the center
+    rgba[int(height * 0.40) + 4 : int(height * 0.40) + 18, width // 2 - 8 : width // 2 + 8] = (0, 0, 0, 255)
+    return Image.fromarray(rgba, mode="RGBA")
+
+
+def test_transparent_rgba_png_white_bg_clean_and_rust_degrade(tmp_path: Path):
+    rgba_p = tmp_path / "musescore_transparent_rgba.png"
+    _make_transparent_rgba_sheet(256, 320).save(rgba_p, format="PNG")
+    bek = _write_dummy_bekern(tmp_path / "s00.txt")
+
+    # 1. Direct helper checks (RGBA, LA, P-with-transparency)
+    rgb_from_uni = uni_omr._open_rgb_white_bg(rgba_p)
+    rgb_from_rdw = rdw._open_rgb_white_bg(rgba_p)
+    assert rgb_from_uni.mode == "RGB"
+    assert rgb_from_rdw.mode == "RGB"
+    assert float(np.asarray(rgb_from_uni, dtype=np.float32).mean()) > 220.0
+    assert float(np.asarray(rgb_from_rdw, dtype=np.float32).mean()) > 220.0
+
+    # LA mode (transparent black background)
+    la_arr = np.zeros((64, 64, 2), dtype=np.uint8)
+    la_arr[20:28, 20:28] = (0, 255)
+    la_p = tmp_path / "transparent_la.png"
+    Image.fromarray(la_arr, mode="LA").save(la_p, format="PNG")
+    assert float(np.asarray(uni_omr._open_rgb_white_bg(la_p), dtype=np.float32).mean()) > 220.0
+
+    # Paletted P mode with transparency
+    p_im = Image.new("P", (64, 64), 0)
+    p_im.putpalette([0, 0, 0, 10, 10, 10] + [0] * (256 * 3 - 6))
+    for y in range(20, 28):
+        for x in range(20, 28):
+            p_im.putpixel((x, y), 1)
+    p_path = tmp_path / "transparent_p.png"
+    p_im.save(p_path, format="PNG", transparency=0)
+    assert float(np.asarray(uni_omr._open_rgb_white_bg(p_path), dtype=np.float32).mean()) > 220.0
+
+    # 2. UniFullPageDataset clean load (must composite onto white, NOT pitch black)
+    ds_clean = uni_omr.UniFullPageDataset(
+        [{"image": rgba_p, "bekerns": [bek], "domain": "printed"}],
+        fullpage_max_dim=256,
+        augment=False,
+        online_rust_degrade=False,
+    )
+    sample_clean = ds_clean[0]["image"].numpy()  # float32 in [0, 1]
+    clean_mean_255 = float(sample_clean.mean()) * 255.0
+    assert clean_mean_255 > 200.0, f"Transparent RGBA clean load turned dark! mean={clean_mean_255:.1f}"
+    # Verify dark ink survived (notehead/staff is not wiped out to pure white)
+    assert float(sample_clean.min()) < 0.25
+
+    # 3. Real Rust photo-degrade.exe --stdin-worker (must composite RGBA onto white/light paper)
+    if rdw.binary_supports_stdin_worker():
+        with rdw.RustPhotoDegradeWorkerPool(scratch_dir=tmp_path / "rgba_rust_scratch") as pool:
+            degraded = pool.degrade(
+                rgba_p,
+                seed=rdw.derive_draw_seed(42, 0, 0),
+                max_width=256,
+                profile="sheet-music",
+                fast_banks=True,
+                strength=0.45,
+            )
+            assert degraded.dtype == np.uint8 and degraded.ndim == 3 and degraded.shape[2] == 3
+            deg_mean = float(degraded.mean())
+            assert deg_mean > 150.0, (
+                f"Real photo-degrade.exe turned transparent RGBA background dark! mean={deg_mean:.1f}"
+            )
