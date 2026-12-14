@@ -324,6 +324,13 @@ def _build_cfg_from_args(
         cfg_overrides["rope_coord_scale_y"] = float(args.rope_coord_scale_y)
     if bool(getattr(args, "staff_geometry_field", False)):
         cfg_overrides["staff_geometry_field"] = True
+    # EXP-DIFF-01..03: Live differentiable hyperparameters (all default False; preserve on --resume if saved in ckpt cfg)
+    _rcfg_diff = (resume_ckpt.get("cfg") or resume_ckpt.get("config")) if isinstance(resume_ckpt, Mapping) else None
+    for _diff_flag in ("learnable_task_weights", "learnable_coordkey_scale", "learnable_router_temp"):
+        _on_cli = bool(getattr(args, _diff_flag, False))
+        _on_res = bool(isinstance(_rcfg_diff, Mapping) and _rcfg_diff.get(_diff_flag, False))
+        if _on_cli or _on_res:
+            cfg_overrides[_diff_flag] = True
     vision_backbone = str(getattr(args, "vision_backbone", "aniso_hybrid") or "aniso_hybrid").strip().lower()
     if vision_backbone != "aniso_hybrid":
         cfg_overrides["vision_backbone"] = vision_backbone
@@ -409,6 +416,92 @@ _VOCAB_EXPAND_KEY_MARKERS: Tuple[str, ...] = (
     "mtp_heads",
 )
 
+DIFF_HPARAM_KEY_SUFFIXES: Tuple[str, ...] = (
+    "task_log_vars",
+    "coordkey_log_scale",
+    "router_log_tau",
+    "router_thresh_bias",
+)
+
+
+def is_diff_hparam_key(key: str) -> bool:
+    """Return True iff ``key`` is one of the EXP-DIFF-01..03 learnable scalar hparams."""
+    leaf = str(key).rsplit(".", 1)[-1]
+    return leaf in DIFF_HPARAM_KEY_SUFFIXES
+
+
+def load_state_dict_strict_with_diff_hparam_tolerance(
+    model: nn.Module,
+    state_dict: Mapping[str, torch.Tensor],
+) -> Dict[str, List[str]]:
+    """Load ``state_dict`` with ``strict=True`` on all backbone/decoder/head weights,
+    tolerating missing keys ONLY for ``DIFF_HPARAM_KEY_SUFFIXES``
+    (``task_log_vars``, ``coordkey_log_scale``, ``router_log_tau``, ``router_thresh_bias``).
+
+    Validates key sets BEFORE mutating ``model`` so a failing load never partially
+    overwrites weights. Raises ``RuntimeError`` on any missing non-diff-hparam key,
+    any unexpected key, or any tensor shape mismatch.
+    """
+    model_sd = model.state_dict()
+    sd_keys = set(state_dict.keys())
+    model_keys = set(model_sd.keys())
+
+    unexpected = sorted(sd_keys - model_keys)
+    missing = sorted(model_keys - sd_keys)
+    bad_missing = [k for k in missing if not is_diff_hparam_key(k)]
+    missing_diff = [k for k in missing if is_diff_hparam_key(k)]
+
+    if bad_missing or unexpected:
+        parts: List[str] = []
+        if bad_missing:
+            parts.append(f"Missing non-diff-hparam key(s): {bad_missing[:8]}")
+        if unexpected:
+            parts.append(f"Unexpected key(s): {unexpected[:8]}")
+        raise RuntimeError(f"Error(s) in loading state_dict for {type(model).__name__}: {'; '.join(parts)}")
+
+    shape_mismatches = [
+        f"{k}: ckpt={tuple(state_dict[k].shape)} vs model={tuple(model_sd[k].shape)}"
+        for k in sorted(sd_keys & model_keys)
+        if tuple(state_dict[k].shape) != tuple(model_sd[k].shape)
+    ]
+    if shape_mismatches:
+        raise RuntimeError(
+            f"Size mismatch(es) in loading state_dict for {type(model).__name__}: {shape_mismatches[:8]}"
+        )
+
+    if not missing_diff:
+        model.load_state_dict(state_dict, strict=True)
+    else:
+        model.load_state_dict(state_dict, strict=False)
+    return {"missing_diff_hparam_keys": missing_diff}
+
+
+def _format_diff_hparams_log(model: nn.Module) -> str:
+    """Format active EXP-DIFF-01..03 learnable hparams (exp(-s_i), ck_scale, r_tau/r_bias) for --log-every."""
+    raw = model._orig_mod if hasattr(model, "_orig_mod") else model
+    parts: List[str] = []
+    tw = getattr(raw, "task_weights", None)
+    if tw is not None and hasattr(tw, "multipliers"):
+        mults = tw.multipliers()
+        core_keys = ("mtp", "router_sal", "sys_y", "sys_count", "mode_gate", "text_aux")
+        shown = [f"{k}={mults[k]:.2f}" for k in core_keys if k in mults]
+        if shown:
+            parts.append("tw(" + ",".join(shown) + ")")
+    dec_layers = getattr(raw, "dec_layers", None)
+    if dec_layers is not None:
+        ck_scales: List[float] = []
+        for layer in dec_layers:
+            ca = getattr(layer, "cross_attn", None)
+            if ca is not None and getattr(ca, "coordkey_log_scale", None) is not None:
+                ck_scales.append(float(ca.effective_coordkey_scale()))
+        if ck_scales:
+            mean_ck = sum(ck_scales) / len(ck_scales)
+            parts.append(f"ck_scale={mean_ck:.2f}[{min(ck_scales):.2f}..{max(ck_scales):.2f}]")
+    router = getattr(getattr(raw, "encoder", None), "router", None)
+    if router is not None and getattr(router, "router_log_tau", None) is not None:
+        parts.append(f"r_tau={router.effective_tau():.2f}/r_bias={router.effective_thresh_bias():+.2f}")
+    return (" | " + " ".join(parts)) if parts else ""
+
 
 def _expand_vocab_tensor(
     old_t: torch.Tensor,
@@ -438,6 +531,7 @@ def load_v2_checkpoint(
     model: UniOMRv2Net,
     ckpt_path: Path | str,
     encoder_only: bool = False,
+    strict_diff_hparams: bool = False,
 ) -> Dict[str, Any]:
     """Load full v2 or I-JEPA encoder-only weights with ``strict=False`` and shape safety.
 
@@ -569,13 +663,24 @@ def load_v2_checkpoint(
             continue
         filtered_sd[k] = v
 
-    inc = model.load_state_dict(filtered_sd, strict=False)
+    if strict_diff_hparams and not encoder_only:
+        if shape_skipped:
+            raise RuntimeError(
+                f"Strict diff-hparam warm-start refused shape_skipped tensors from {ckpt_path}: {shape_skipped[:6]}"
+            )
+        diff_res = load_state_dict_strict_with_diff_hparam_tolerance(model, filtered_sd)
+        missing_keys_out = list(diff_res["missing_diff_hparam_keys"])
+        unexpected_keys_out: List[str] = []
+    else:
+        inc = model.load_state_dict(filtered_sd, strict=False)
+        missing_keys_out = list(inc.missing_keys)
+        unexpected_keys_out = list(inc.unexpected_keys)
     tag = "init-encoder-from" if encoder_only else "init-from"
     print(
         f"[UniOMRv2 {tag}] loaded {ckpt_path} "
         f"(loaded={len(filtered_sd)}, vocab_expanded={len(vocab_expanded)}, "
         f"patch_merger_projected={len(patch_merger_projected)}, "
-        f"missing={len(inc.missing_keys)}, unexpected={len(inc.unexpected_keys)}, "
+        f"missing={len(missing_keys_out)}, unexpected={len(unexpected_keys_out)}, "
         f"shape_skipped={len(shape_skipped)})",
         flush=True,
     )
@@ -595,13 +700,13 @@ def load_v2_checkpoint(
             f"fresh-init {old_base}..{new_base - 1})",
             flush=True,
         )
-    if inc.missing_keys:
-        preview = ", ".join(inc.missing_keys[:6])
-        suffix = f", ... (+{len(inc.missing_keys) - 6} more)" if len(inc.missing_keys) > 6 else ""
+    if missing_keys_out:
+        preview = ", ".join(missing_keys_out[:6])
+        suffix = f", ... (+{len(missing_keys_out) - 6} more)" if len(missing_keys_out) > 6 else ""
         print(f"  [UniOMRv2 {tag}] missing keys: {preview}{suffix}", flush=True)
-    if inc.unexpected_keys:
-        preview = ", ".join(inc.unexpected_keys[:6])
-        suffix = f", ... (+{len(inc.unexpected_keys) - 6} more)" if len(inc.unexpected_keys) > 6 else ""
+    if unexpected_keys_out:
+        preview = ", ".join(unexpected_keys_out[:6])
+        suffix = f", ... (+{len(unexpected_keys_out) - 6} more)" if len(unexpected_keys_out) > 6 else ""
         print(f"  [UniOMRv2 {tag}] unexpected keys: {preview}{suffix}", flush=True)
     if shape_skipped:
         print(f"  [UniOMRv2 {tag}] shape_skipped: {shape_skipped[:6]}", flush=True)
@@ -613,8 +718,8 @@ def load_v2_checkpoint(
         siglip2_summary = summarize_siglip2_warm_start(
             model_keys=list(model_sd.keys()),
             loaded_keys=list(filtered_sd.keys()),
-            missing_keys=list(inc.missing_keys),
-            unexpected_keys=list(inc.unexpected_keys),
+            missing_keys=missing_keys_out,
+            unexpected_keys=unexpected_keys_out,
         )
         print(
             f"  [UniOMRv2 {tag} siglip2_naflex] decoder_loaded={siglip2_summary['decoder_loaded_count']} | "
@@ -629,8 +734,8 @@ def load_v2_checkpoint(
         "loaded_count": len(filtered_sd),
         "vocab_expanded": vocab_expanded,
         "patch_merger_projected": patch_merger_projected,
-        "missing_keys": list(inc.missing_keys),
-        "unexpected_keys": list(inc.unexpected_keys),
+        "missing_keys": missing_keys_out,
+        "unexpected_keys": unexpected_keys_out,
         "shape_skipped": shape_skipped,
         "src_iteration": _ckpt_iteration(ck),
     }
@@ -1588,6 +1693,8 @@ def partition_muon_adamw_params(
 
 def _is_no_decay_param(name: str, p: nn.Parameter) -> bool:
     """Return True for 1D/0D (including squeezed) params (norms, biases, scalar gates) and special embeddings."""
+    if is_diff_hparam_key(name):
+        return True
     if p.squeeze().ndim < 2:
         return True
     low = name.lower()
@@ -2206,7 +2313,8 @@ def build_optimizer_v2(
         has_custom_wd = (eff_lm_head_wd is not None and eff_lm_head_wd != float(weight_decay)) or (
             eff_bb_wd is not None and eff_bb_wd != float(weight_decay)
         )
-        if (not no_decay_1d) and (not stage1_frozen) and (not has_lr_scaling) and (not has_custom_wd):
+        has_diff_hparams = any(is_diff_hparam_key(n) for n, _ in named_params)
+        if (not no_decay_1d) and (not stage1_frozen) and (not has_lr_scaling) and (not has_custom_wd) and (not has_diff_hparams):
             return [p for _, p in named_params], []
         buckets: Dict[Tuple[float, float], List[nn.Parameter]] = {}
         nodecay_names: List[str] = []
@@ -2216,7 +2324,7 @@ def build_optimizer_v2(
                 clean in ("tok_emb.weight", "lm_head.weight", "lm_head.bias")
                 or clean.endswith("register_tokens")
             )
-            is_nd = (no_decay_1d and _is_no_decay_param(n, p)) or is_stage1_exempt
+            is_nd = is_diff_hparam_key(n) or (no_decay_1d and _is_no_decay_param(n, p)) or is_stage1_exempt
             if is_nd:
                 nodecay_names.append(n)
                 p_wd = 0.0
@@ -8284,13 +8392,17 @@ def run_train_v2(args: argparse.Namespace) -> Dict[str, Any]:
                         continue
                     _filt_sd[_k] = _v
                 _incomp = model.load_state_dict(_filt_sd, strict=False)
-                _bad_missing = [k for k in _incomp.missing_keys if not k.startswith("encoder.prose_layout_head.")]
+                _bad_missing = [
+                    k for k in _incomp.missing_keys
+                    if (not k.startswith("encoder.prose_layout_head.")) and (not is_diff_hparam_key(k))
+                ]
                 _bad_unexp = [k for k in _incomp.unexpected_keys if not k.startswith("encoder.prose_layout_head.")]
                 if _bad_missing or _bad_unexp:
                     raise _res_exc
+                _diff_missing = [k for k in _incomp.missing_keys if is_diff_hparam_key(k)]
                 print(
-                    f"[UniOMRv2 resume] upgraded detached ProseLayoutHead "
-                    f"(skipped {len(_skipped_prose)} legacy prose_layout_head tensors; all OMR weights strict-matched)",
+                    f"[UniOMRv2 resume] strict-matched all OMR weights "
+                    f"(skipped_prose={len(_skipped_prose)}, fresh_diff_hparams={len(_diff_missing)})",
                     flush=True,
                 )
             else:
@@ -9886,13 +9998,14 @@ def run_train_v2(args: argparse.Namespace) -> Dict[str, Any]:
                         if opt.mode == "muon+adamw"
                         else f" | gn_a={last_row['grad_norm_adamw']:.2f}"
                     )
+                    diff_note = _format_diff_hparams_log(model)
                     print(
                         f"[UniOMRv2 {'dry-run' if args.dry_run else 'train'} | {last_kind}] "
                         f"step {step}/{steps} | lr={cur_lr:.2e} | loss={last_row['loss']:.4f} "
                         f"(ce={last_row['ce_loss']:.4f}, mtp={last_row['mtp_loss']:.4f}, "
                         f"hog={last_row['stroke_hog_loss']:.4f}{sys_y_note}{txt_note}{bd3_note}, "
                         f"kd={last_row['kd_loss']:.4f}{kd_gate_note})"
-                        f"{gn_note}{strip_note} | tokens {last_n_in}->{last_n_out} "
+                        f"{gn_note}{diff_note}{strip_note} | tokens {last_n_in}->{last_n_out} "
                         f"(ink_rec={last_row['train_ink_recall']:.3f})",
                         flush=True,
                     )
@@ -11339,6 +11452,25 @@ def build_arg_parser() -> argparse.ArgumentParser:
         type=str,
         default="buckets,kd_alpha,aug_prob,tok_dropout,lr_mult",
         help="Comma-separated Online HPO arms to enable (default: buckets,kd_alpha,aug_prob,tok_dropout,lr_mult)",
+    )
+    # EXP-DIFF-01..03: Live differentiable hyperparameters (100% opt-in, default False)
+    p.add_argument(
+        "--learnable-task-weights",
+        action="store_true",
+        default=False,
+        help="EXP-DIFF-01: Clamped Kendall homoscedastic aux task-loss weights (log_var in [-1, 3], step-0 identical)",
+    )
+    p.add_argument(
+        "--learnable-coordkey-scale",
+        action="store_true",
+        default=False,
+        help="EXP-DIFF-02: Per-layer learnable CoordKey spatial cross-attention scale (exp(log_scale) in [0.1, 4.0])",
+    )
+    p.add_argument(
+        "--learnable-router-temp",
+        action="store_true",
+        default=False,
+        help="EXP-DIFF-03: Learnable InkTokenRouterV2 temperature tau in [0.25, 4.0] and thresh_bias in [-0.5, 0.5]",
     )
     return p
 

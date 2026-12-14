@@ -147,6 +147,7 @@ __all__ = [
     "GroupedQueryAttention",
     "DeepStackFusion",
     "GQADecoderLayer",
+    "LearnableTaskWeights",
     "QATInt4ControllerV2",
     "UniOMRv2Net",
     "compute_sys_y_loss",
@@ -664,6 +665,11 @@ class UniOMRv2Config:
     sa_attn_dropout: float = 0.10
     detach_text_aux_kvs: bool = True
 
+    # EXP-DIFF-01..03: Live differentiable hyperparameters (ALL default False for 100% backward parity)
+    learnable_task_weights: bool = False
+    learnable_coordkey_scale: bool = False
+    learnable_router_temp: bool = False
+
     # Model iteration number: bump on EVERY model change. Stamped into every
     # checkpoint; --resume refuses cross-iteration continuation (warm-start
     # across iterations via --init-from instead). Legacy presets leave 0.
@@ -767,6 +773,9 @@ class UniOMRv2Config:
         self.p2_lateral_drop_prob = float(max(0.0, min(1.0, self.p2_lateral_drop_prob)))
         self.sa_attn_dropout = float(max(0.0, min(1.0, self.sa_attn_dropout)))
         self.detach_text_aux_kvs = bool(self.detach_text_aux_kvs)
+        self.learnable_task_weights = bool(self.learnable_task_weights)
+        self.learnable_coordkey_scale = bool(self.learnable_coordkey_scale)
+        self.learnable_router_temp = bool(self.learnable_router_temp)
 
     def resolved_pad_id(self) -> int:
         """Return explicit ``pad_id`` if set, else bekern-full/legacy fallback."""
@@ -1949,6 +1958,7 @@ class InkTokenRouterV2(nn.Module):
         bg_percentile: float = 0.10,
         adaptive_k_train: bool = False,
         adaptive_k_train_jitter: Tuple[float, float] = (0.85, 1.25),
+        learnable_router_temp: bool = False,
     ) -> None:
         super().__init__()
         if not (0.0 < keep_ratio <= 1.0):
@@ -1990,6 +2000,15 @@ class InkTokenRouterV2(nn.Module):
         )
         self.ink_prior_scale = nn.Parameter(torch.tensor(1.0))
 
+        # EXP-DIFF-03: Optional learnable router temperature & threshold bias (default None -> 0 legacy params)
+        self.learnable_router_temp: bool = bool(learnable_router_temp)
+        if self.learnable_router_temp:
+            self.router_log_tau: Optional[nn.Parameter] = nn.Parameter(torch.zeros((), dtype=torch.float32))
+            self.router_thresh_bias: Optional[nn.Parameter] = nn.Parameter(torch.zeros((), dtype=torch.float32))
+        else:
+            self.router_log_tau = None
+            self.router_thresh_bias = None
+
         self.bg_queries = nn.Parameter(torch.randn(1, n_bg_summary, d_model) * 0.02)
         self.bg_key_proj = nn.Linear(d_model, d_model, bias=False)
         self.bg_val_proj = nn.Linear(d_model, d_model, bias=False)
@@ -2004,6 +2023,20 @@ class InkTokenRouterV2(nn.Module):
         if self.eval_saliency_thr is not None:
             return float(self.eval_saliency_thr)
         return float(self.saliency_thr)
+
+    def effective_tau(self) -> float:
+        """Return clamped router temperature ``tau = exp(clamp(log_tau, -1.386, 1.386)) in [0.25, 4.0]``."""
+        if self.router_log_tau is None:
+            return 1.0
+        with torch.no_grad():
+            return float(torch.exp(self.router_log_tau.clamp(-1.386, 1.386)).item())
+
+    def effective_thresh_bias(self) -> float:
+        """Return clamped router threshold bias in ``[-0.5, 0.5]``."""
+        if self.router_thresh_bias is None:
+            return 0.0
+        with torch.no_grad():
+            return float(self.router_thresh_bias.clamp(-0.5, 0.5).item())
 
     @staticmethod
     @torch.no_grad()
@@ -2280,6 +2313,10 @@ class InkTokenRouterV2(nn.Module):
                     count_include_pad=False,
                 )
                 saliency_logits = saliency_logits + self.vrfm_band_alpha * row_smooth
+        if self.router_log_tau is not None and self.router_thresh_bias is not None:
+            _r_tau = torch.exp(self.router_log_tau.clamp(-1.386, 1.386)).to(saliency_logits.dtype)
+            _r_bias = self.router_thresh_bias.clamp(-0.5, 0.5).to(saliency_logits.dtype)
+            saliency_logits = (saliency_logits + _r_bias) / _r_tau
         saliency_prob = torch.sigmoid(saliency_logits)
 
         ink_target: Optional[torch.Tensor] = None
@@ -2821,6 +2858,7 @@ class HybridAxialMergerEncoder(nn.Module):
             bg_percentile=float(getattr(cfg, "router_bg_percentile", 0.10)),
             adaptive_k_train=bool(getattr(cfg, "adaptive_k_train", False)),
             adaptive_k_train_jitter=tuple(getattr(cfg, "adaptive_k_train_jitter", (0.85, 1.25))),
+            learnable_router_temp=bool(getattr(cfg, "learnable_router_temp", False)),
         )
 
         self.rope2d = AspectNormalizedRoPE2D(
@@ -4135,6 +4173,7 @@ class GroupedQueryAttention(nn.Module):
         use_coordkey: bool = False,
         coord_in_dim: int = 128,
         coord_dim: int = 16,
+        learnable_coordkey_scale: bool = False,
         use_mode_gate: bool = False,
         mode_gate_rank: int = 32,
         use_head_temp: bool = False,
@@ -4235,6 +4274,15 @@ class GroupedQueryAttention(nn.Module):
             else:
                 self.q_coord_norm: Optional[RMSNorm] = RMSNorm(self.coord_dim)
                 self.k_coord_norm: Optional[RMSNorm] = RMSNorm(self.coord_dim) if self.owns_kv else None
+            # EXP-DIFF-02: Per-layer learnable spatial CoordKey scale (default None -> 0 legacy params)
+            self.learnable_coordkey_scale: bool = bool(learnable_coordkey_scale)
+            if self.learnable_coordkey_scale:
+                self.coordkey_log_scale: Optional[nn.Parameter] = nn.Parameter(torch.zeros((), dtype=torch.float32))
+            else:
+                self.coordkey_log_scale = None
+        else:
+            self.learnable_coordkey_scale = False
+            self.coordkey_log_scale = None
 
         # ModeGate (FiLM + low-rank Q modulation BEFORE q_proj and q_coord_proj)
         if self.use_mode_gate:
@@ -4254,6 +4302,34 @@ class GroupedQueryAttention(nn.Module):
             self.head_temp: Optional[torch.Tensor] = None
         self._ht_ver: Optional[Tuple[int, int]] = None
         self._ht_is_unit: bool = True
+
+    _COORDKEY_LOG_SCALE_MIN: float = math.log(0.1)
+    _COORDKEY_LOG_SCALE_MAX: float = math.log(4.0)
+
+    def _get_coordkey_scale(self, dtype: torch.dtype) -> Optional[torch.Tensor]:
+        """Return clamped per-layer CoordKey spatial multiplier in ``[0.1, 4.0]`` (or None if disabled)."""
+        if self.coordkey_log_scale is None:
+            return None
+        return torch.exp(
+            self.coordkey_log_scale.clamp(
+                min=self._COORDKEY_LOG_SCALE_MIN,
+                max=self._COORDKEY_LOG_SCALE_MAX,
+            )
+        ).to(dtype)
+
+    def effective_coordkey_scale(self) -> float:
+        """Return Python float value of the clamped CoordKey spatial multiplier in ``[0.1, 4.0]``."""
+        if self.coordkey_log_scale is None:
+            return 1.0
+        with torch.no_grad():
+            return float(
+                torch.exp(
+                    self.coordkey_log_scale.clamp(
+                        min=self._COORDKEY_LOG_SCALE_MIN,
+                        max=self._COORDKEY_LOG_SCALE_MAX,
+                    )
+                ).item()
+            )
 
     def _head_temp_is_unit(self) -> bool:
         """Return True if ``head_temp`` is absent or all-ones (cached by tensor id + ``_version``)."""
@@ -4508,6 +4584,9 @@ class GroupedQueryAttention(nn.Module):
                     w_qs = torch.stack((self.q_s1_norm.weight, self.q_s2_norm.weight), dim=0).to(q_s_raw.dtype)
                     q_c_norm = _fused_unit_rms_norm(q_c_raw, self.half_dim, self.q1_norm.eps) * w_qc
                     q_s_norm = _fused_unit_rms_norm(q_s_raw, self.half_coord_dim, self.q_s1_norm.eps) * w_qs
+                    ck_scale = self._get_coordkey_scale(q_s_norm.dtype)
+                    if ck_scale is not None:
+                        q_s_norm = q_s_norm * ck_scale
                     q_both = torch.cat((q_c_norm, q_s_norm), dim=-1)
                     q12 = q_both.permute(0, 3, 2, 1, 4).reshape(B, 2 * self.n_heads, Lq, -1)
                 else:
@@ -4515,6 +4594,10 @@ class GroupedQueryAttention(nn.Module):
                     q2 = self.q2_norm(q_c_raw[:, :, :, 1, :]).transpose(1, 2)
                     q_s1 = self.q_s1_norm(q_s_raw[:, :, :, 0, :]).transpose(1, 2)
                     q_s2 = self.q_s2_norm(q_s_raw[:, :, :, 1, :]).transpose(1, 2)
+                    ck_scale = self._get_coordkey_scale(q_s1.dtype)
+                    if ck_scale is not None:
+                        q_s1 = q_s1 * ck_scale
+                        q_s2 = q_s2 * ck_scale
                     q1 = torch.cat([q1, q_s1], dim=-1)  # (B, H, Lq, 40)
                     q2 = torch.cat([q2, q_s2], dim=-1)  # (B, H, Lq, 40)
                     q12 = torch.cat([q1, q2], dim=1)
@@ -4669,6 +4752,9 @@ class GroupedQueryAttention(nn.Module):
                     q_s = self.q_coord_norm(
                         self.q_coord_proj(q_mod).view(B, Lq, self.n_heads, self.coord_dim)
                     ).transpose(1, 2)
+                ck_scale = self._get_coordkey_scale(q_s.dtype)
+                if ck_scale is not None:
+                    q_s = q_s * ck_scale
                 q = torch.cat([q, q_s], dim=-1)
             else:
                 q = self.q_norm(self.q_proj(q_mod).view(B, Lq, self.n_heads, self.head_dim)).transpose(1, 2)
@@ -4808,6 +4894,7 @@ class GQADecoderLayer(nn.Module):
         use_coordkey: bool = False,
         coord_in_dim: int = 128,
         coord_dim: int = 16,
+        learnable_coordkey_scale: bool = False,
         use_mode_gate: bool = False,
         mode_gate_rank: int = 32,
         use_head_temp: bool = False,
@@ -4844,6 +4931,7 @@ class GQADecoderLayer(nn.Module):
             use_coordkey=use_coordkey,
             coord_in_dim=coord_in_dim,
             coord_dim=coord_dim,
+            learnable_coordkey_scale=learnable_coordkey_scale,
             use_mode_gate=use_mode_gate,
             mode_gate_rank=mode_gate_rank,
             use_head_temp=use_head_temp,
@@ -5357,6 +5445,71 @@ def _active_class_label_smoothed_ce(
     )
 
 
+class LearnableTaskWeights(nn.Module):
+    """EXP-DIFF-01: Clamped Kendall homoscedastic task-loss weights.
+
+    Stores a 1D ``task_log_vars`` parameter vector (initialized to ``0.0``) over
+    all auxiliary loss terms. Each ``s_i = clamp(task_log_vars[i], min=-1.0, max=3.0)``
+    guarantees ``exp(-s_i) <= e^1 ≈ 2.718`` so no aux head can ever blow up and
+    hijack the primary CE objective.
+
+    Contribution for an active aux loss ``L_i`` with fixed ``base_weight_i``:
+        ``exp(-s_i) * base_weight_i * L_i + 0.5 * base_weight_i * s_i``
+    At step 0 (``task_log_vars == 0.0``), ``s_i == 0.0`` and ``exp(-s_i) == 1.0``,
+    so this is bit-identical to fixed ``base_weight_i * L_i``.
+    """
+
+    TASK_NAMES: Tuple[str, ...] = (
+        "mtp",
+        "router_sal",
+        "sys_y",
+        "sys_count",
+        "staff_seg",
+        "stroke_hog",
+        "text_aux",
+        "mode_gate",
+        "bd3_repair",
+        "rect_smooth",
+        "vprofile_struct",
+    )
+
+    def __init__(
+        self,
+        task_names: Sequence[str] = TASK_NAMES,
+        log_var_min: float = -1.0,
+        log_var_max: float = 3.0,
+    ) -> None:
+        super().__init__()
+        self.task_names: Tuple[str, ...] = tuple(str(n) for n in task_names)
+        self._name_to_idx: Dict[str, int] = {n: i for i, n in enumerate(self.task_names)}
+        self.log_var_min: float = float(log_var_min)
+        self.log_var_max: float = float(log_var_max)
+        self.task_log_vars = nn.Parameter(torch.zeros(len(self.task_names), dtype=torch.float32))
+
+    def clamped_log_vars(self) -> torch.Tensor:
+        return self.task_log_vars.clamp(min=self.log_var_min, max=self.log_var_max)
+
+    def multipliers(self) -> Dict[str, float]:
+        """Return ``{task_name: exp(-clamp(log_var_i, -1.0, 3.0))}`` as Python floats."""
+        with torch.no_grad():
+            vals = torch.exp(-self.clamped_log_vars()).detach().cpu().tolist()
+        return {name: float(v) for name, v in zip(self.task_names, vals)}
+
+    def weight_loss(
+        self,
+        name: str,
+        loss: torch.Tensor,
+        base_weight: float,
+        active: bool = True,
+    ) -> torch.Tensor:
+        bw = float(base_weight)
+        if (not active) or bw <= 0.0:
+            return loss.new_zeros(())
+        idx = self._name_to_idx[name]
+        s_i = self.task_log_vars[idx].clamp(min=self.log_var_min, max=self.log_var_max).to(dtype=loss.dtype)
+        return torch.exp(-s_i) * (bw * loss) + (0.5 * bw) * s_i
+
+
 class UniOMRv2Net(nn.Module):
     """UniOMR v2: Anisotropic FPN + Hybrid Axial/Merger/2D-RoPE Encoder + GQA MTP-4 Decoder."""
 
@@ -5527,6 +5680,7 @@ class UniOMRv2Net(nn.Module):
                     use_coordkey=c.use_coordkey_ca,
                     coord_in_dim=c.coord_mlp_hidden,
                     coord_dim=c.coord_dim,
+                    learnable_coordkey_scale=c.learnable_coordkey_scale,
                     use_mode_gate=(i < c.mode_gate_layers),
                     mode_gate_rank=c.mode_gate_rank,
                     use_head_temp=c.use_quantvla_head_temp,
@@ -5593,6 +5747,11 @@ class UniOMRv2Net(nn.Module):
             else None
         )
 
+        # 6. EXP-DIFF-01: Optional clamped Kendall homoscedastic task-loss weights (training-only, 0% infer cost)
+        self.task_weights: Optional[LearnableTaskWeights] = (
+            LearnableTaskWeights() if c.learnable_task_weights else None
+        )
+
     def strip_aux_heads(
         self,
         strip_mtp: bool = False,
@@ -5614,6 +5773,8 @@ class UniOMRv2Net(nn.Module):
         ):
             self.staff_seg_head = None
         self.stroke_hog_head = None
+        if hasattr(self, "task_weights"):
+            self.task_weights = None
         if strip_bd3 and hasattr(self, "bd3_repair_head"):
             delattr(self, "bd3_repair_head")
         do_strip_text = (not bool(self.cfg.bekern_full)) if strip_text_head is None else bool(strip_text_head)
@@ -7307,6 +7468,7 @@ class UniOMRv2Net(nn.Module):
         mtp_logits: List[torch.Tensor] = out.get("mtp_logits", [])
         mtp_stacked_opt: Optional[torch.Tensor] = out.get("mtp_logits_stacked")
         T = targets.shape[1]
+        mtp_active = bool((mtp_stacked_opt is not None or mtp_logits) and T > 1 and mtp_loss_weight > 0.0)
         if (mtp_stacked_opt is not None or mtp_logits) and T > 1:
             if mtp_stacked_opt is not None and not any(ml.retains_grad for ml in mtp_logits):
                 mtp_stacked = mtp_stacked_opt
@@ -7363,7 +7525,8 @@ class UniOMRv2Net(nn.Module):
         sal_logits: Optional[torch.Tensor] = rinfo.get("saliency_logits")
         ink_target: Optional[torch.Tensor] = rinfo.get("ink_target")
         sal_valid: Optional[torch.Tensor] = rinfo.get("valid_grid")
-        if sal_logits is not None and ink_target is not None and saliency_loss_weight > 0.0:
+        saliency_active = bool(sal_logits is not None and ink_target is not None and saliency_loss_weight > 0.0)
+        if saliency_active:
             sal_target = ink_target.float() * 0.90 + 0.05
             if sal_valid is not None:
                 per_px = F.binary_cross_entropy_with_logits(
@@ -7386,25 +7549,29 @@ class UniOMRv2Net(nn.Module):
 
         # Training-only layout & stroke-HOG auxiliary losses
         sys_y_pred: Optional[torch.Tensor] = out.get("sys_y_pred")
-        if sys_y_pred is not None and sys_y_target is not None and sys_y_loss_weight > 0.0:
+        sys_y_active = bool(sys_y_pred is not None and sys_y_target is not None and sys_y_loss_weight > 0.0)
+        if sys_y_active:
             sys_y_loss = compute_sys_y_loss(sys_y_pred, sys_y_target, sys_y_mask=sys_y_mask)
         else:
             sys_y_loss = logits.new_zeros(())
 
         sys_count_pred: Optional[torch.Tensor] = out.get("sys_count_pred")
-        if sys_count_pred is not None and sys_count_target is not None and sys_count_loss_weight > 0.0:
+        sys_count_active = bool(sys_count_pred is not None and sys_count_target is not None and sys_count_loss_weight > 0.0)
+        if sys_count_active:
             sys_count_loss = compute_sys_count_loss(sys_count_pred, sys_count_target)
         else:
             sys_count_loss = logits.new_zeros(())
 
         staff_seg_logits: Optional[torch.Tensor] = out.get("staff_seg_logits")
-        if staff_seg_logits is not None and staff_seg_target is not None and staff_seg_loss_weight > 0.0:
+        staff_seg_active = bool(staff_seg_logits is not None and staff_seg_target is not None and staff_seg_loss_weight > 0.0)
+        if staff_seg_active:
             staff_seg_loss = compute_staff_seg_loss(staff_seg_logits, staff_seg_target)
         else:
             staff_seg_loss = logits.new_zeros(())
 
         stroke_hog_pred: Optional[torch.Tensor] = out.get("stroke_hog_pred")
-        if stroke_hog_pred is not None and images is not None and stroke_hog_loss_weight > 0.0:
+        stroke_hog_active = bool(stroke_hog_pred is not None and images is not None and stroke_hog_loss_weight > 0.0)
+        if stroke_hog_active:
             stroke_hog_loss = compute_stroke_hog_loss(stroke_hog_pred, images)
         else:
             stroke_hog_loss = logits.new_zeros(())
@@ -7678,7 +7845,8 @@ class UniOMRv2Net(nn.Module):
         # bekern-full Layer 3 text_mode_gate BCE supervision (predicts text-span open tokens on L3-annotated rows)
         text_gate_logits: Optional[torch.Tensor] = out.get("text_gate_logits")
         eff_text_gate_w = float(text_gate_loss_weight) if self.cfg.bekern_full else 0.0
-        if self.cfg.bekern_full and text_gate_logits is not None and eff_text_gate_w > 0.0:
+        text_gate_active = bool(self.cfg.bekern_full and text_gate_logits is not None and eff_text_gate_w > 0.0)
+        if text_gate_active:
             open_lut = _get_text_open_lut(V, targets.device)
             in_range = (targets >= 0) & (targets < V)
             is_text_open_target = (in_range & open_lut[targets.clamp(0, max(0, V - 1))]).to(torch.float32)
@@ -7712,7 +7880,8 @@ class UniOMRv2Net(nn.Module):
         # Optional BD3-LM + ReMDM-conf complementary masked-diffusion repair loss
         eff_bd3_w = float(bd3_repair_weight)
         mem_final_bd3: Optional[torch.Tensor] = out.get("mem_final")
-        if getattr(self, "bd3_repair_head", None) is not None and mem_final_bd3 is not None and eff_bd3_w > 0.0:
+        bd3_active = bool(getattr(self, "bd3_repair_head", None) is not None and mem_final_bd3 is not None and eff_bd3_w > 0.0)
+        if bd3_active:
             bd3_repair_loss = compute_bd3_repair_loss(
                 self,
                 mem_final_bd3,
@@ -7731,7 +7900,8 @@ class UniOMRv2Net(nn.Module):
         # Wave-A EXP-A01: smooth columnar staff-rectifier regularization
         rect_dy_t: Optional[torch.Tensor] = out.get("rect_dy")
         eff_rect_w = float(self.cfg.rectifier_smooth_weight) if self.cfg.enable_staff_rectifier else 0.0
-        if rect_dy_t is not None and eff_rect_w > 0.0:
+        rect_active = bool(rect_dy_t is not None and eff_rect_w > 0.0)
+        if rect_active:
             rect_smooth_loss = ColumnarStaffRectifier.smoothness_loss(rect_dy_t).to(logits.dtype)
         else:
             rect_smooth_loss = logits.new_zeros(())
@@ -7740,7 +7910,8 @@ class UniOMRv2Net(nn.Module):
         vp_sys_pred: Optional[torch.Tensor] = out.get("vprofile_sys_pred")
         vp_staves_pred: Optional[torch.Tensor] = out.get("vprofile_staves_pred")
         eff_vp_w = float(self.cfg.vprofile_struct_loss_weight) if self.cfg.enable_vprofile_struct_head else 0.0
-        if vp_sys_pred is not None and eff_vp_w > 0.0:
+        vp_active = bool(vp_sys_pred is not None and eff_vp_w > 0.0)
+        if vp_active:
             non_content = (
                 (targets == pad_id)
                 | (targets == self.cfg.resolved_eos_id())
@@ -7790,20 +7961,38 @@ class UniOMRv2Net(nn.Module):
         else:
             vprofile_struct_loss = logits.new_zeros(())
 
-        total_loss = (
-            ce_loss
-            + mtp_loss_weight * mtp_loss
-            + saliency_loss_weight * saliency_loss
-            + sys_y_loss_weight * sys_y_loss
-            + sys_count_loss_weight * sys_count_loss
-            + staff_seg_loss_weight * staff_seg_loss
-            + stroke_hog_loss_weight * stroke_hog_loss
-            + eff_text_aux_w * text_aux_loss
-            + eff_text_gate_w * text_gate_loss
-            + eff_bd3_w * bd3_repair_loss
-            + eff_rect_w * rect_smooth_loss
-            + eff_vp_w * vprofile_struct_loss
-        )
+        tw = getattr(self, "task_weights", None)
+        if tw is not None:
+            text_aux_active = bool(eff_text_aux_w > 0.0 and text_aux_loss.requires_grad)
+            total_loss = (
+                ce_loss
+                + tw.weight_loss("mtp", mtp_loss, mtp_loss_weight, active=mtp_active)
+                + tw.weight_loss("router_sal", saliency_loss, saliency_loss_weight, active=saliency_active)
+                + tw.weight_loss("sys_y", sys_y_loss, sys_y_loss_weight, active=sys_y_active)
+                + tw.weight_loss("sys_count", sys_count_loss, sys_count_loss_weight, active=sys_count_active)
+                + tw.weight_loss("staff_seg", staff_seg_loss, staff_seg_loss_weight, active=staff_seg_active)
+                + tw.weight_loss("stroke_hog", stroke_hog_loss, stroke_hog_loss_weight, active=stroke_hog_active)
+                + tw.weight_loss("text_aux", text_aux_loss, eff_text_aux_w, active=text_aux_active)
+                + tw.weight_loss("mode_gate", text_gate_loss, eff_text_gate_w, active=text_gate_active)
+                + tw.weight_loss("bd3_repair", bd3_repair_loss, eff_bd3_w, active=bd3_active)
+                + tw.weight_loss("rect_smooth", rect_smooth_loss, eff_rect_w, active=rect_active)
+                + tw.weight_loss("vprofile_struct", vprofile_struct_loss, eff_vp_w, active=vp_active)
+            )
+        else:
+            total_loss = (
+                ce_loss
+                + mtp_loss_weight * mtp_loss
+                + saliency_loss_weight * saliency_loss
+                + sys_y_loss_weight * sys_y_loss
+                + sys_count_loss_weight * sys_count_loss
+                + staff_seg_loss_weight * staff_seg_loss
+                + stroke_hog_loss_weight * stroke_hog_loss
+                + eff_text_aux_w * text_aux_loss
+                + eff_text_gate_w * text_gate_loss
+                + eff_bd3_w * bd3_repair_loss
+                + eff_rect_w * rect_smooth_loss
+                + eff_vp_w * vprofile_struct_loss
+            )
         return {
             "loss": total_loss,
             "ce_loss": ce_loss,
@@ -7853,6 +8042,7 @@ class UniOMRv2Net(nn.Module):
             + _count(self.sys_staff_bar_head)
             + (0 if keep_staff_seg else _count(self.staff_seg_head))
             + _count(self.stroke_hog_head)
+            + _count(getattr(self, "task_weights", None))
             + (0 if self.cfg.bekern_full else _count(self.lm_head_text))
         )
         infer_params = total_params - aux_params - mtp_params
