@@ -1,0 +1,8 @@
+# PROGRESS — `ub-frankfurt` (UB Frankfurt)
+
+- **2026-12-14 (Probe & Wave 1 Live Harvest — `harvest_high_roi_pd_iiif.py`):**
+  - Probed `https://sammlungen.ub.uni-frankfurt.de/search/quick` + `content/titleinfo/{vid}` + `i3f/v20/{vid}/manifest`.
+  - Enforced strict commercial-clean gate: required explicit `https://creativecommons.org/publicdomain/mark/1.0` (`PDM-1.0`) on `titleinfo/{vid}` and rejected all `InC/1.0` or unlicensed records.
+  - Discovered `9` verified `PDM-1.0` works in 50s discovery cap; harvested **`43` verified music-only pages** (`22.45 MB`) across `7` works into `D:\tmp\mega_corpus_200gb\unlabeled_hw\high_roi_2026_12_14\images\ub_frankfurt\`.
+  - Resumable state saved in `completed_works.json` and `manifest.jsonl`.
+- **Next Action:** Enrich publication/manuscript dates from `titleinfo` HTML (currently `era=unknown` because Visual Library IIIF manifests omit date metadata on some items) before supervised manifest promotion, or run Wave 2 via `--resume`.

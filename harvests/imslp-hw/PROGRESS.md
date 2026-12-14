@@ -18,5 +18,6 @@
    - Follow-up Wienbibliothek Winterreise alignment promoted **`18` pages** (`Wienbibliothek_MHc-5391_vlid435712/c010..c044.jpg`) into training (`21` total `real_hw_gold` pages from Wave 1 in `v5`).
 5. **Wave 2 Download (`D:\tmp\imslp_mss_gold_w2\`):**
    - Downloaded **`10` new `19c` works / `91` canvases** (`9` ÖNB, `1` SBB; `1` skipped on IIIF `HTTPError`) paired with `10` `.mxl` files in `paired_manifest.jsonl`, awaiting single-page forced alignment.
+   - **2026-12-14 CPU Model-Free + RowNet Probe (`D:\tmp\gold_rescue_2026_12_14\out_imslp_mss_gold_w2\`):** `0/10` accepted (`12` `rej_staff_mismatch` — mostly 1-staff choral/string partbooks vs 4–7 staff full scores; needs partbook-aware Kaggle `2×T4` symbolic DP).
 6. **Current Training Inclusion (`D:\tmp\uni_fullpage_v3_140m_v5.jsonl`):**
    - **`22` rows total**: `21` `real_hw_gold` (`18` Wienbibliothek Winterreise + `2` BSB + `1` SBB) + `1` `pre_engraved` (`ia_imslp_imslp-romances-op94-schumann-robert_p0000.jpg`).

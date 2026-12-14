@@ -4102,7 +4102,7 @@ def save_page_jpeg(
 # 7. Per-Work Worker & Main Orchestrator (with --resume & ProcessPoolExecutor)
 # ---------------------------------------------------------------------------
 
-_CANVAS_NUM_RE = re.compile(r"^(.*(?:_c|_p|page_))(\d+)(.*)$")
+_CANVAS_NUM_RE = re.compile(r"^(.*(?:_c|_p|page_)|c)(\d+)(.*)$")
 _WORKER_TK: Any = None
 _WORKER_XML_CACHE: Optional[IndexedMusicXMLCache] = None
 _WORKER_GUARDS: Optional[List[Tuple[str, fh.EvalLeakageGuard]]] = None

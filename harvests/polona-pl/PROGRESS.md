@@ -18,6 +18,8 @@
    - Aligned **`28`** snapshot pages → eyeball-verified **`24`** pages → **`23`** `65/35` photo/clean GOLD+pre-engraved pages (`13` `real_hw_gold`, `10` `pre_engraved`).
 6. **Active Training Manifest Integration:**
    - **`67`** Polona real-scan rows live in `D:\tmp\uni_fullpage_v3_140m_v5.jsonl` (`68` in `D:\tmp\uni_fullpage_iter29.jsonl`).
+7. **2026-12-14 CPU Model-Free + RowNet Rescue (`D:\tmp\gold_rescue_2026_12_14\out_polona_paired_gold\`):**
+   - Ran upgraded `tmp-train/mvd/modelfree_slicer.py --neural-rescue rownet` (`rownet_v2.onnx`, CPU-only) on all `82` works in `D:\tmp\polona_paired_gold\jobs.jsonl`: rescued **`+1` strict single-page GOLD page** (`rism_polona_polona_MTA5ODIzMzE3_polona_MTA5ODIzMzE3_c0004_4b1f3819`, `5` systems, `m=[0,24)`, `5/5` Rust `bekern2musicxml` compile pass). Rejections: `rej_verovio=40` (`30` `tier1_decoy_fail_s0` — interior pages starting past `m=0`), `rej_staff_mismatch=28`, `rej_part_measure_mismatch=12`, `rej_no_xml=1`. Remaining `81` works remain prime candidates for free Kaggle `2×T4` teacher-guided symbolic DP (`align_cached_hw_symbolic.py`).
 
 ## Remaining / Active Backlog
 - Run GPU/DP symbolic alignment on the remaining queued works in `D:\tmp\polona_paired_gold\jobs.jsonl` (`82` works / `512` pages) and expand cross-archive matching to the `6,566` `fleet_09_central_eu` pages (`1,134` works).

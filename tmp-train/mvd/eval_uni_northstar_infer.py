@@ -698,6 +698,12 @@ def build_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
         help="In-system 1-bar/2-bar identical measure-loop breaker threshold (default: 3; 0 = disabled).",
     )
     ap.add_argument(
+        "--cross-sys-loop-min-sim",
+        type=float,
+        default=0.85,
+        help="Cross-system near-duplicate measure Dice similarity threshold (default: 0.85).",
+    )
+    ap.add_argument(
         "--struct-mbr",
         action="store_true",
         default=False,
@@ -1083,6 +1089,7 @@ def main() -> int:
         max_staves_per_measure=args.max_staves_per_measure,
         header_staff_cap_margin=header_staff_cap_margin,
         max_in_sys_measure_repeat=int(args.max_in_sys_measure_repeat),
+        cross_sys_loop_min_sim=float(getattr(args, "cross_sys_loop_min_sim", 0.85)),
         raw_decode=bool(getattr(args, "raw_decode", False)),
         bar_kv_rewind=bool(getattr(args, "bar_kv_rewind", False)),
         bar_kv_rewind_max_per_page=int(getattr(args, "bar_kv_rewind_max_per_page", 3) or 3),

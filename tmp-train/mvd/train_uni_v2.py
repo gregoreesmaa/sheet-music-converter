@@ -7603,7 +7603,33 @@ def run_train_v2(args: argparse.Namespace) -> Dict[str, Any]:
         check_preset_compatible(
             resume_ckpt, str(getattr(args, "preset", "") or ""), context="--resume"
         )
-        model.load_state_dict(_extract_state_dict(resume_ckpt), strict=True)
+        _res_sd = _extract_state_dict(resume_ckpt)
+        try:
+            model.load_state_dict(_res_sd, strict=True)
+        except RuntimeError as _res_exc:
+            if not bool(getattr(args, "train_prose_head_only", False)):
+                _cur_sd = model.state_dict()
+                _filt_sd = {}
+                _skipped_prose = []
+                for _k, _v in _res_sd.items():
+                    if _k.startswith("encoder.prose_layout_head.") and (
+                        _k not in _cur_sd or tuple(_v.shape) != tuple(_cur_sd[_k].shape)
+                    ):
+                        _skipped_prose.append(_k)
+                        continue
+                    _filt_sd[_k] = _v
+                _incomp = model.load_state_dict(_filt_sd, strict=False)
+                _bad_missing = [k for k in _incomp.missing_keys if not k.startswith("encoder.prose_layout_head.")]
+                _bad_unexp = [k for k in _incomp.unexpected_keys if not k.startswith("encoder.prose_layout_head.")]
+                if _bad_missing or _bad_unexp:
+                    raise _res_exc
+                print(
+                    f"[UniOMRv2 resume] upgraded detached ProseLayoutHead "
+                    f"(skipped {len(_skipped_prose)} legacy prose_layout_head tensors; all OMR weights strict-matched)",
+                    flush=True,
+                )
+            else:
+                raise
         if isinstance(resume_ckpt, dict) and resume_ckpt.get("warm_start_old_registers") is not None:
             model._warm_start_old_registers = int(resume_ckpt["warm_start_old_registers"])
         print(
@@ -7868,8 +7894,14 @@ def run_train_v2(args: argparse.Namespace) -> Dict[str, Any]:
                 ema_sd = resume_ckpt["ema_model"]
                 print("[UniOMRv2 resume] restored GPUEmaShadow from checkpoint ema_model", flush=True)
             if ema_sd is not None:
-                gpu_ema.load_state_dict(ema_sd, step=start_step)
-                del ema_sd
+                _cur_ema_sd = model.state_dict()
+                _filt_ema_sd = {
+                    k: v for k, v in ema_sd.items()
+                    if (not k.startswith("encoder.prose_layout_head."))
+                    or (k in _cur_ema_sd and tuple(v.shape) == tuple(_cur_ema_sd[k].shape))
+                }
+                gpu_ema.load_state_dict(_filt_ema_sd, step=start_step)
+                del ema_sd, _filt_ema_sd
         saved_opt_states = resume_ckpt.get("optimizer_states")
         if isinstance(saved_opt_states, list) and len(saved_opt_states) == len(opt.optimizers):
             try:
