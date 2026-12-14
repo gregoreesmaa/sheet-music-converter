@@ -7640,7 +7640,17 @@ def _build_datasets_and_iters(
             real_substrate_dir=str(getattr(args, "real_substrate_dir", "") or "") or None,
             real_substrate_prob=float(getattr(args, "real_substrate_prob", 0.0) or 0.0),
             auto_photo_balance=bool(getattr(args, "auto_photo_balance", True)),
+            online_rust_degrade=bool(getattr(args, "online_rust_degrade", False)),
+            online_rust_degrade_prob=float(getattr(args, "online_rust_degrade_prob", 0.65)),
+            online_rust_degrade_bin=str(getattr(args, "online_rust_degrade_bin", "") or "") or None,
+            online_rust_degrade_seed=int(getattr(args, "seed", 42)),
         )
+        if fp_train_ds.online_rust_degrade:
+            print(
+                f"[UniOMRv2 online-rust-degrade] enabled: prob={fp_train_ds.online_rust_degrade_prob:.2f} "
+                f"seed={fp_train_ds.online_rust_degrade_seed} bin={fp_train_ds.online_rust_degrade_bin}",
+                flush=True,
+            )
         print(
             f"[UniOMRv2 photo-balance] auto={fp_train_ds.auto_photo_balance} "
             f"target_aug_prob={args.aug_prob:.3f} offline_photo_frac={fp_train_ds.offline_photo_frac:.3f} "
@@ -10966,6 +10976,32 @@ def build_arg_parser() -> argparse.ArgumentParser:
         action="store_false",
         default=True,
         help="Disable per-domain offline *_photo.jpg compensation (legacy raw conditional aug_prob)",
+    )
+    _default_rust_degrade_bin = str(
+        Path(__file__).resolve().parents[2]
+        / "data-gen"
+        / "photo-degrade"
+        / "target"
+        / "release"
+        / ("photo-degrade.exe" if os.name == "nt" else "photo-degrade")
+    )
+    p.add_argument(
+        "--online-rust-degrade",
+        action="store_true",
+        default=False,
+        help="Enable live per-draw Rust photo-degrade --stdin-worker on clean source sheets (fresh deterministic seed every draw)",
+    )
+    p.add_argument(
+        "--online-rust-degrade-prob",
+        type=float,
+        default=0.65,
+        help="Probability of applying live Rust photo-degrade per draw (default: 0.65; remaining ~35%% untouched clean scan/render)",
+    )
+    p.add_argument(
+        "--online-rust-degrade-bin",
+        type=str,
+        default=_default_rust_degrade_bin,
+        help=f"Path to photo-degrade release binary supporting --stdin-worker (default: {_default_rust_degrade_bin})",
     )
     p.add_argument(
         "--real-hw-photo-aug-prob",
