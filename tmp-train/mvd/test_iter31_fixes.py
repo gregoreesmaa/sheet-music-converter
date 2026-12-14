@@ -52,8 +52,8 @@ def test_idea01_help_formatting_iter29_defaults_and_bd3_gate() -> None:
     assert args.struct_token_loss_weight == pytest.approx(3.0)
     assert args.state_token_loss_weight == pytest.approx(2.5)
     assert args.expr_token_loss_weight == pytest.approx(1.5)
-    assert args.logit_z_loss_weight == pytest.approx(1e-4)
-    assert args.label_smoothing == pytest.approx(0.0)
+    assert args.logit_z_loss_weight == pytest.approx(1e-5)
+    assert args.label_smoothing == pytest.approx(0.03)
     assert args.mtp_loss_weight == pytest.approx(0.05)
     assert args.text_aux_loss_weight == pytest.approx(0.10)
     assert args.stroke_hog_weight == pytest.approx(0.0)
@@ -128,7 +128,7 @@ def test_idea03_optimizer_defaults_and_decoupled_clip() -> None:
     assert defaults.muon_grad_clip == pytest.approx(1.0)
     assert defaults.adamw_beta2 == pytest.approx(0.98)
     assert defaults.muon_weight_decay == pytest.approx(0.03)
-    assert defaults.weight_decay == pytest.approx(0.01)
+    assert defaults.weight_decay == pytest.approx(0.04)
     assert defaults.muon_lr is None
 
     assert parser.parse_args(["--no-decay-1d"]).no_decay_1d is True
@@ -179,7 +179,7 @@ def test_idea04_ema_cooldown_anneal_and_pre_cooldown_snapshot(tmp_path: Path) ->
     defaults = parser.parse_args([])
     assert defaults.wsd_decay_shape == "1-sqrt"
     assert defaults.gpu_ema_warmup is True
-    assert defaults.gpu_ema_cooldown_decay == pytest.approx(0.990)
+    assert defaults.gpu_ema_cooldown_decay == pytest.approx(0.0)
     assert defaults.save_pre_cooldown is True
     assert parser.parse_args(["--no-gpu-ema-warmup"]).gpu_ema_warmup is False
     assert parser.parse_args(["--no-save-pre-cooldown"]).save_pre_cooldown is False

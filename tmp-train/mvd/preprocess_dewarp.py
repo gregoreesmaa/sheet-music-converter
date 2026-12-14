@@ -198,20 +198,42 @@ def crop_dark_borders(
     }
 
 
-def rigid_deskew_page(
+def _paper_median_rgb(rgb: Any) -> Tuple[int, int, int]:
+    """Estimate bright paper background median RGB ``(r, g, b)`` for ``BORDER_CONSTANT`` fill."""
+    import numpy as np
+
+    arr = np.asarray(rgb)
+    if arr.ndim != 3 or arr.shape[2] < 3 or arr.size == 0:
+        return (245, 245, 245)
+    sub = arr[::4, ::4, :3]
+    if sub.size == 0:
+        sub = arr[:, :, :3]
+    flat = sub.reshape(-1, 3)
+    luma = (
+        0.299 * flat[:, 0].astype(np.float32)
+        + 0.587 * flat[:, 1].astype(np.float32)
+        + 0.114 * flat[:, 2].astype(np.float32)
+    )
+    thr = float(np.percentile(luma, 60.0))
+    paper_px = flat[luma >= thr]
+    if paper_px.shape[0] == 0:
+        paper_px = flat
+    med = np.median(paper_px, axis=0)
+    return (
+        int(np.clip(round(float(med[0])), 0, 255)),
+        int(np.clip(round(float(med[1])), 0, 255)),
+        int(np.clip(round(float(med[2])), 0, 255)),
+    )
+
+
+def _estimate_rigid_deskew_angle(
     img_pil: Any,
     max_angle_deg: float = DEFAULT_DESKEW_MAX_ANGLE_DEG,
     min_angle_deg: float = DEFAULT_DESKEW_MIN_ANGLE_DEG,
     proxy_max_dim: int = DEFAULT_DESKEW_PROXY_MAX_DIM,
     min_gain: float = DEFAULT_DESKEW_MIN_GAIN,
-) -> Tuple[Any, Dict[str, Any]]:
-    """Fast deterministic global rigid deskew (``[-8 deg, +8 deg]``) via horizontal projection profile.
-
-    Runs a coarse-to-fine search (`0.5 deg` -> `0.1 deg`) on a ``<= 512px`` grayscale
-    vertical-gradient proxy (masked against exterior dark borders), maximizing horizontal
-    staffline projection sharpness. Auto-skips and returns ``img_pil`` untouched
-    (bit-identical) when ``|angle| < min_angle_deg`` or projection gain is below ``min_gain``.
-    """
+) -> Tuple[bool, float, float]:
+    """Estimate rigid deskew angle on a ``<= 512px`` proxy without touching full-res RGB."""
     import cv2
     import numpy as np
     from PIL import Image
@@ -219,11 +241,7 @@ def rigid_deskew_page(
     t0 = time.perf_counter()
     w, h = img_pil.size
     if h < 128 or w < 128 or float(max_angle_deg) <= 0.0:
-        return img_pil, {
-            "deskew_applied": False,
-            "deskew_angle_deg": 0.0,
-            "deskew_ms": round((time.perf_counter() - t0) * 1000.0, 2),
-        }
+        return False, 0.0, round((time.perf_counter() - t0) * 1000.0, 2)
 
     max_side = max(w, h)
     if proxy_max_dim > 0 and max_side > proxy_max_dim:
@@ -244,11 +262,7 @@ def rigid_deskew_page(
     grad_y = np.abs(cv2.Sobel(inv, cv2.CV_32F, 0, 1, ksize=3)) * paper_mask
     max_g = float(grad_y.max())
     if max_g < 1e-3:
-        return img_pil, {
-            "deskew_applied": False,
-            "deskew_angle_deg": 0.0,
-            "deskew_ms": round((time.perf_counter() - t0) * 1000.0, 2),
-        }
+        return False, 0.0, round((time.perf_counter() - t0) * 1000.0, 2)
     edge_u8 = np.clip(grad_y * (255.0 / max_g), 0.0, 255.0).astype(np.uint8)
     center = (pw * 0.5, ph * 0.5)
 
@@ -271,11 +285,7 @@ def rigid_deskew_page(
 
     score_0 = _proj_score(0.0)
     if score_0 <= 1e-6:
-        return img_pil, {
-            "deskew_applied": False,
-            "deskew_angle_deg": 0.0,
-            "deskew_ms": round((time.perf_counter() - t0) * 1000.0, 2),
-        }
+        return False, 0.0, round((time.perf_counter() - t0) * 1000.0, 2)
 
     # Coarse search at 0.5 deg steps across [-max_angle_deg, +max_angle_deg].
     lim = float(max_angle_deg)
@@ -303,21 +313,56 @@ def rigid_deskew_page(
             best_score = sc
             best_angle = ang
 
+    deskew_ms = round((time.perf_counter() - t0) * 1000.0, 2)
     if abs(best_angle) < float(min_angle_deg) or best_score < score_0 * float(min_gain):
+        return False, 0.0, deskew_ms
+    return True, round(float(best_angle), 2), deskew_ms
+
+
+def rigid_deskew_page(
+    img_pil: Any,
+    max_angle_deg: float = DEFAULT_DESKEW_MAX_ANGLE_DEG,
+    min_angle_deg: float = DEFAULT_DESKEW_MIN_ANGLE_DEG,
+    proxy_max_dim: int = DEFAULT_DESKEW_PROXY_MAX_DIM,
+    min_gain: float = DEFAULT_DESKEW_MIN_GAIN,
+) -> Tuple[Any, Dict[str, Any]]:
+    """Fast deterministic global rigid deskew (``[-8 deg, +8 deg]``) via horizontal projection profile.
+
+    Runs a coarse-to-fine search (`0.5 deg` -> `0.1 deg`) on a ``<= 512px`` grayscale
+    vertical-gradient proxy (masked against exterior dark borders), maximizing horizontal
+    staffline projection sharpness. Auto-skips and returns ``img_pil`` untouched
+    (bit-identical) when ``|angle| < min_angle_deg`` or projection gain is below ``min_gain``.
+    """
+    import cv2
+    import numpy as np
+    from PIL import Image
+
+    t0 = time.perf_counter()
+    deskew_applied, best_angle, _ = _estimate_rigid_deskew_angle(
+        img_pil,
+        max_angle_deg=max_angle_deg,
+        min_angle_deg=min_angle_deg,
+        proxy_max_dim=proxy_max_dim,
+        min_gain=min_gain,
+    )
+    if not deskew_applied:
         return img_pil, {
             "deskew_applied": False,
             "deskew_angle_deg": 0.0,
             "deskew_ms": round((time.perf_counter() - t0) * 1000.0, 2),
         }
 
+    w, h = img_pil.size
     rgb = np.asarray(img_pil.convert("RGB"))
+    paper_fill = _paper_median_rgb(rgb)
     mat_full = cv2.getRotationMatrix2D((w * 0.5, h * 0.5), float(best_angle), 1.0)
     rotated = cv2.warpAffine(
         rgb,
         mat_full,
         (w, h),
         flags=cv2.INTER_LINEAR,
-        borderMode=cv2.BORDER_REPLICATE,
+        borderMode=cv2.BORDER_CONSTANT,
+        borderValue=paper_fill,
     )
     return Image.fromarray(rotated), {
         "deskew_applied": True,
@@ -367,13 +412,16 @@ def oemer_staffline_vertical_dewarp(
         }
 
     if rigid_deskew:
-        work_pil, deskew_meta = rigid_deskew_page(
+        deskew_applied, deskew_angle_deg, deskew_ms = _estimate_rigid_deskew_angle(
             img_pil, min_angle_deg=float(deskew_min_angle_deg)
         )
     else:
-        work_pil = img_pil
-        deskew_meta = {"deskew_applied": False, "deskew_angle_deg": 0.0, "deskew_ms": 0.0}
-    deskew_applied = bool(deskew_meta["deskew_applied"])
+        deskew_applied, deskew_angle_deg, deskew_ms = False, 0.0, 0.0
+    deskew_meta = {
+        "deskew_applied": deskew_applied,
+        "deskew_angle_deg": deskew_angle_deg,
+        "deskew_ms": deskew_ms,
+    }
 
     # Estimate the 24-stripe shift curve at <= proxy_max_dim for <80ms CPU speed.
     max_side = max(w, h)
@@ -382,16 +430,30 @@ def oemer_staffline_vertical_dewarp(
         pw = max(64, int(round(w * scale)))
         ph = max(64, int(round(h * scale)))
         gray = np.asarray(
-            work_pil.convert("L").resize((pw, ph), Image.Resampling.BILINEAR),
+            img_pil.convert("L").resize((pw, ph), Image.Resampling.BILINEAR),
             dtype=np.float32,
         )
         x_scale_back = float(w) / float(pw)
         y_scale_back = float(h) / float(ph)
     else:
         pw, ph = w, h
-        gray = np.asarray(work_pil.convert("L"), dtype=np.float32)
+        gray = np.asarray(img_pil.convert("L"), dtype=np.float32)
         x_scale_back = 1.0
         y_scale_back = 1.0
+
+    # Rotate ONLY the grayscale proxy before measuring residual curvature (full-res RGB
+    # is resampled at most ONCE via the fused remap below, eliminating 2x bilinear blur).
+    if deskew_applied:
+        p60_gray = float(np.percentile(gray, 60.0))
+        mat_proxy = cv2.getRotationMatrix2D((pw * 0.5, ph * 0.5), float(deskew_angle_deg), 1.0)
+        gray = cv2.warpAffine(
+            gray,
+            mat_proxy,
+            (pw, ph),
+            flags=cv2.INTER_LINEAR,
+            borderMode=cv2.BORDER_CONSTANT,
+            borderValue=p60_gray,
+        )
 
     # Mask exterior dark desk/scanner borders before inverting so solid black
     # photo borders never generate false horizontal ridges or tilt overshoots.
@@ -464,13 +526,30 @@ def oemer_staffline_vertical_dewarp(
         else:
             eff_guard_px = float(max_dy_guard_px)
 
-    if peak_to_peak < float(auto_skip_px):
+    eff_auto_skip_px = max(float(auto_skip_px), 2.0 * float(y_scale_back), 0.0025 * float(h))
+
+    def _apply_deskew_only_rgb() -> Any:
+        rgb_in = np.asarray(img_pil.convert("RGB"))
+        paper_fill = _paper_median_rgb(rgb_in)
+        mat_full = cv2.getRotationMatrix2D((w * 0.5, h * 0.5), float(deskew_angle_deg), 1.0)
+        rotated = cv2.warpAffine(
+            rgb_in,
+            mat_full,
+            (w, h),
+            flags=cv2.INTER_LINEAR,
+            borderMode=cv2.BORDER_CONSTANT,
+            borderValue=paper_fill,
+        )
+        return Image.fromarray(rotated)
+
+    if peak_to_peak < eff_auto_skip_px:
         ms = (time.perf_counter() - t0) * 1000.0
         # Never blur crisp pages with sub-1 deg bilinear deskew when vertical dewarp is skipped.
         if deskew_applied and abs(float(deskew_meta["deskew_angle_deg"])) < 1.0:
             return img_pil, {
                 "dewarp_ms": round(ms, 2),
                 "max_dy_px": round(peak_to_peak, 2),
+                "eff_auto_skip_px": round(eff_auto_skip_px, 2),
                 "skipped": True,
                 "vertical_dewarp_skipped": True,
                 "deskew_applied": False,
@@ -478,9 +557,11 @@ def oemer_staffline_vertical_dewarp(
                 "deskew_ms": deskew_meta["deskew_ms"],
                 "guard_triggered": False,
             }
-        return work_pil, {
+        out_pil = _apply_deskew_only_rgb() if deskew_applied else img_pil
+        return out_pil, {
             "dewarp_ms": round(ms, 2),
             "max_dy_px": round(peak_to_peak, 2),
+            "eff_auto_skip_px": round(eff_auto_skip_px, 2),
             "skipped": not deskew_applied,
             "vertical_dewarp_skipped": True,
             "deskew_applied": deskew_applied,
@@ -500,6 +581,7 @@ def oemer_staffline_vertical_dewarp(
             return img_pil, {
                 "dewarp_ms": round(ms, 2),
                 "max_dy_px": round(peak_to_peak, 2),
+                "eff_auto_skip_px": round(eff_auto_skip_px, 2),
                 "skipped": True,
                 "vertical_dewarp_skipped": True,
                 "deskew_applied": False,
@@ -508,9 +590,11 @@ def oemer_staffline_vertical_dewarp(
                 "guard_triggered": True,
                 "skip_reason": "max_dy_guard",
             }
-        return work_pil, {
+        out_pil = _apply_deskew_only_rgb() if deskew_applied else img_pil
+        return out_pil, {
             "dewarp_ms": round(ms, 2),
             "max_dy_px": round(peak_to_peak, 2),
+            "eff_auto_skip_px": round(eff_auto_skip_px, 2),
             "skipped": not deskew_applied,
             "vertical_dewarp_skipped": True,
             "deskew_applied": deskew_applied,
@@ -520,22 +604,35 @@ def oemer_staffline_vertical_dewarp(
             "skip_reason": "max_dy_guard",
         }
 
-    map_x = np.broadcast_to(col_x[None, :], (h, w)).astype(np.float32)
     row_y = np.arange(h, dtype=np.float32)[:, None]
-    map_y = (row_y + col_dy[None, :]).astype(np.float32)
+    y_prime = (row_y + col_dy[None, :]).astype(np.float32)
+    if deskew_applied:
+        # Fuse rigid deskew inverse affine + vertical col_dy shift into ONE single cv2.remap
+        mat_full = cv2.getRotationMatrix2D((w * 0.5, h * 0.5), float(deskew_angle_deg), 1.0)
+        mat_inv = cv2.invertAffineTransform(mat_full)
+        x_prime = col_x[None, :]
+        map_x = (mat_inv[0, 0] * x_prime + mat_inv[0, 1] * y_prime + mat_inv[0, 2]).astype(np.float32)
+        map_y = (mat_inv[1, 0] * x_prime + mat_inv[1, 1] * y_prime + mat_inv[1, 2]).astype(np.float32)
+    else:
+        map_x = np.broadcast_to(col_x[None, :], (h, w)).astype(np.float32)
+        map_y = y_prime
 
-    rgb = np.asarray(work_pil.convert("RGB"))
+    rgb = np.asarray(img_pil.convert("RGB"))
+    paper_fill = _paper_median_rgb(rgb)
     remapped = cv2.remap(
         rgb,
         map_x,
         map_y,
         interpolation=cv2.INTER_LINEAR,
-        borderMode=cv2.BORDER_REPLICATE,
+        borderMode=cv2.BORDER_CONSTANT,
+        borderValue=paper_fill,
     )
     ms = (time.perf_counter() - t0) * 1000.0
     return Image.fromarray(remapped), {
         "dewarp_ms": round(ms, 2),
         "max_dy_px": round(peak_to_peak, 2),
+        "eff_auto_skip_px": round(eff_auto_skip_px, 2),
+        "fused_single_remap": True,
         "skipped": False,
         "vertical_dewarp_skipped": False,
         "deskew_applied": deskew_applied,
@@ -593,13 +690,16 @@ def oemer_staffline_2d_bilinear_dewarp(
         }
 
     if rigid_deskew:
-        work_pil, deskew_meta = rigid_deskew_page(
+        deskew_applied, deskew_angle_deg, deskew_ms = _estimate_rigid_deskew_angle(
             img_pil, min_angle_deg=float(deskew_min_angle_deg)
         )
     else:
-        work_pil = img_pil
-        deskew_meta = {"deskew_applied": False, "deskew_angle_deg": 0.0, "deskew_ms": 0.0}
-    deskew_applied = bool(deskew_meta["deskew_applied"])
+        deskew_applied, deskew_angle_deg, deskew_ms = False, 0.0, 0.0
+    deskew_meta = {
+        "deskew_applied": deskew_applied,
+        "deskew_angle_deg": deskew_angle_deg,
+        "deskew_ms": deskew_ms,
+    }
 
     max_side = max(w, h)
     if proxy_max_dim > 0 and max_side > proxy_max_dim:
@@ -607,16 +707,28 @@ def oemer_staffline_2d_bilinear_dewarp(
         pw = max(64, int(round(w * scale)))
         ph = max(64, int(round(h * scale)))
         gray = np.asarray(
-            work_pil.convert("L").resize((pw, ph), Image.Resampling.BILINEAR),
+            img_pil.convert("L").resize((pw, ph), Image.Resampling.BILINEAR),
             dtype=np.float32,
         )
         x_scale_back = float(w) / float(pw)
         y_scale_back = float(h) / float(ph)
     else:
         pw, ph = w, h
-        gray = np.asarray(work_pil.convert("L"), dtype=np.float32)
+        gray = np.asarray(img_pil.convert("L"), dtype=np.float32)
         x_scale_back = 1.0
         y_scale_back = 1.0
+
+    if deskew_applied:
+        p60_gray = float(np.percentile(gray, 60.0))
+        mat_proxy = cv2.getRotationMatrix2D((pw * 0.5, ph * 0.5), float(deskew_angle_deg), 1.0)
+        gray = cv2.warpAffine(
+            gray,
+            mat_proxy,
+            (pw, ph),
+            flags=cv2.INTER_LINEAR,
+            borderMode=cv2.BORDER_CONSTANT,
+            borderValue=p60_gray,
+        )
 
     border_mask = _edge_dark_border_mask(gray, dilate_px=6)
     paper_mask = 1.0 - border_mask
@@ -776,12 +888,30 @@ def oemer_staffline_2d_bilinear_dewarp(
         else:
             eff_guard_px = float(max_dy_guard_px)
 
-    if peak_to_peak < float(auto_skip_px):
+    eff_auto_skip_px = max(float(auto_skip_px), 2.0 * float(y_scale_back), 0.0025 * float(h))
+
+    def _apply_deskew_only_rgb_2d() -> Any:
+        rgb_in = np.asarray(img_pil.convert("RGB"))
+        paper_fill = _paper_median_rgb(rgb_in)
+        mat_full = cv2.getRotationMatrix2D((w * 0.5, h * 0.5), float(deskew_angle_deg), 1.0)
+        rotated = cv2.warpAffine(
+            rgb_in,
+            mat_full,
+            (w, h),
+            flags=cv2.INTER_LINEAR,
+            borderMode=cv2.BORDER_CONSTANT,
+            borderValue=paper_fill,
+        )
+        return Image.fromarray(rotated)
+
+    if peak_to_peak < eff_auto_skip_px:
         ms = (time.perf_counter() - t0) * 1000.0
-        return work_pil, {
+        out_pil = _apply_deskew_only_rgb_2d() if deskew_applied else img_pil
+        return out_pil, {
             "dewarp_2d_ms": round(ms, 2),
             "max_dy_px": round(peak_to_peak_y, 2),
             "max_dx_px": round(peak_to_peak_x, 2),
+            "eff_auto_skip_px": round(eff_auto_skip_px, 2),
             "keystone_applied": False,
             "skipped": not deskew_applied,
             "dewarp_2d_skipped": True,
@@ -798,10 +928,12 @@ def oemer_staffline_2d_bilinear_dewarp(
             peak_to_peak_y,
             eff_guard_px,
         )
-        return work_pil, {
+        out_pil = _apply_deskew_only_rgb_2d() if deskew_applied else img_pil
+        return out_pil, {
             "dewarp_2d_ms": round(ms, 2),
             "max_dy_px": round(peak_to_peak_y, 2),
             "max_dx_px": round(peak_to_peak_x, 2),
+            "eff_auto_skip_px": round(eff_auto_skip_px, 2),
             "keystone_applied": False,
             "skipped": not deskew_applied,
             "dewarp_2d_skipped": True,
@@ -812,21 +944,33 @@ def oemer_staffline_2d_bilinear_dewarp(
             "skip_reason": "max_dy_guard",
         }
 
-    map_x = (col_x[None, :] + dx_field).astype(np.float32)
-    map_y = (row_y[:, None] + dy_field).astype(np.float32)
-    rgb = np.asarray(work_pil.convert("RGB"))
+    x_prime = (col_x[None, :] + dx_field).astype(np.float32)
+    y_prime = (row_y[:, None] + dy_field).astype(np.float32)
+    if deskew_applied:
+        mat_full = cv2.getRotationMatrix2D((w * 0.5, h * 0.5), float(deskew_angle_deg), 1.0)
+        mat_inv = cv2.invertAffineTransform(mat_full)
+        map_x = (mat_inv[0, 0] * x_prime + mat_inv[0, 1] * y_prime + mat_inv[0, 2]).astype(np.float32)
+        map_y = (mat_inv[1, 0] * x_prime + mat_inv[1, 1] * y_prime + mat_inv[1, 2]).astype(np.float32)
+    else:
+        map_x = x_prime
+        map_y = y_prime
+    rgb = np.asarray(img_pil.convert("RGB"))
+    paper_fill = _paper_median_rgb(rgb)
     remapped = cv2.remap(
         rgb,
         map_x,
         map_y,
         interpolation=cv2.INTER_LINEAR,
-        borderMode=cv2.BORDER_REPLICATE,
+        borderMode=cv2.BORDER_CONSTANT,
+        borderValue=paper_fill,
     )
     ms = (time.perf_counter() - t0) * 1000.0
     return Image.fromarray(remapped), {
         "dewarp_2d_ms": round(ms, 2),
         "max_dy_px": round(peak_to_peak_y, 2),
         "max_dx_px": round(peak_to_peak_x, 2),
+        "eff_auto_skip_px": round(eff_auto_skip_px, 2),
+        "fused_single_remap": True,
         "keystone_applied": keystone_applied,
         "skipped": False,
         "dewarp_2d_skipped": False,

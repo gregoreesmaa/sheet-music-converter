@@ -437,6 +437,99 @@ def _extract_layer3_spans(sys_tokens: list[str]) -> tuple[list[str], list[list[s
     return music, spans
 
 
+def _transpose_unit_len(tokens: list[str], pos: int) -> int:
+    """Return token span length of a `<transpose> dia chr [oct]` unit at `pos`, or 0."""
+    n = len(tokens)
+    if (
+        pos + 2 < n
+        and tokens[pos] == "<transpose>"
+        and _is_signed_int(tokens[pos + 1])
+        and _is_signed_int(tokens[pos + 2])
+    ):
+        if pos + 3 < n and _is_signed_int(tokens[pos + 3]):
+            return 4
+        return 3
+    return 0
+
+
+def strip_redundant_octave_clef_transpose(toks: list[str]) -> list[str]:
+    """Strip spurious octave-only `<transpose>` redundant with an octave clef (`clef-*-8vb` / `clef-*-8va`).
+
+    An octave-down treble clef (`clef-G-2-8vb`) already encodes a -1 octave shift;
+    emitting `<transpose> 0 0 -1` (or `-7 -12` / `0 -12`) double-transposes by a second
+    octave. Genuine transposing instruments (e.g., Bb Clarinet `<transpose> -1 -2`) and
+    transposes on non-octave clefs are preserved verbatim.
+    """
+    if not toks or "<transpose>" not in toks:
+        return list(toks)
+
+    out: list[str] = []
+    n = len(toks)
+    i = 0
+    active_clef: Optional[str] = None
+
+    while i < n:
+        tok = toks[i]
+        if tok in ("<sys>", "<part>", "<staff-def>", "<staff>", "<group>"):
+            active_clef = None
+            out.append(tok)
+            i += 1
+            continue
+        if tok == "<part_name>":
+            active_clef = None
+            out.append(tok)
+            i += 1
+            while i < n:
+                out.append(toks[i])
+                if toks[i] == _TEXT_SPAN_CLOSE:
+                    i += 1
+                    break
+                i += 1
+            continue
+        if tok in _LAYER3_SPAN_OPENS:
+            out.append(tok)
+            i += 1
+            while i < n:
+                out.append(toks[i])
+                if toks[i] == _TEXT_SPAN_CLOSE:
+                    i += 1
+                    break
+                i += 1
+            continue
+        if tok.startswith("clef-"):
+            active_clef = tok
+            out.append(tok)
+            i += 1
+            continue
+        if tok == "<transpose>":
+            tlen = _transpose_unit_len(toks, i)
+            if tlen > 0 and active_clef is not None:
+                dia = int(toks[i + 1])
+                chm = int(toks[i + 2])
+                oct_chg = int(toks[i + 3]) if tlen == 4 else 0
+                if active_clef.endswith("-8vb"):
+                    if (
+                        (tlen == 4 and ((dia, chm, oct_chg) == (0, 0, -1) or (dia, chm, oct_chg) == (-7, -12, 0)))
+                        or (tlen == 3 and (dia, chm) in ((0, -12), (-7, -12)))
+                    ):
+                        i += tlen
+                        continue
+                elif active_clef.endswith("-8va"):
+                    if (
+                        (tlen == 4 and ((dia, chm, oct_chg) == (0, 0, 1) or (dia, chm, oct_chg) == (7, 12, 0)))
+                        or (tlen == 3 and (dia, chm) in ((0, 12), (7, 12)))
+                    ):
+                        i += tlen
+                        continue
+            if tlen > 0:
+                out.extend(toks[i : i + tlen])
+                i += tlen
+                continue
+        out.append(tok)
+        i += 1
+    return out
+
+
 def _split_leading_headers(tokens: list[str]) -> tuple[list[str], list[str]]:
     """Split leading Layer-0 per-staff headers from the system musical body."""
     n = len(tokens)
@@ -466,8 +559,9 @@ def _split_leading_headers(tokens: list[str]) -> tuple[list[str], list[str]]:
         if _is_header_token(tok):
             i += 1
             continue
-        if tok == "<transpose>" and i + 2 < n and _is_signed_int(tokens[i + 1]) and _is_signed_int(tokens[i + 2]):
-            i += 3
+        tlen = _transpose_unit_len(tokens, i)
+        if tlen > 0:
+            i += tlen
             continue
         break
     return tokens[:i], tokens[i:]
@@ -566,9 +660,10 @@ def _canonicalize_leading_headers(header_tokens: list[str]) -> list[str]:
             cur.times.append(tok)
             i += 1
             continue
-        if tok == "<transpose>" and i + 2 < n and _is_signed_int(header_tokens[i + 1]) and _is_signed_int(header_tokens[i + 2]):
-            cur.transposes.append([tok, header_tokens[i + 1], header_tokens[i + 2]])
-            i += 3
+        tlen = _transpose_unit_len(header_tokens, i)
+        if tlen > 0:
+            cur.transposes.append(header_tokens[i : i + tlen])
+            i += tlen
             continue
         # Fallback: preserve unknown token in current prefix
         cur.prefix.append(tok)
@@ -608,14 +703,15 @@ def _canonicalize_mid_headers_and_dups(tokens: list[str]) -> list[str]:
     while i < n:
         tok = tokens[i]
 
-        # Atomic 3-token `<transpose> dia chr`
-        if tok == "<transpose>" and i + 2 < n and _is_signed_int(tokens[i + 1]) and _is_signed_int(tokens[i + 2]):
-            unit = [tok, tokens[i + 1], tokens[i + 2]]
-            if len(out) >= 3 and out[-3:] == unit:
-                i += 3
+        # Atomic 3/4-token `<transpose> dia chr [oct]`
+        tlen = _transpose_unit_len(tokens, i)
+        if tlen > 0:
+            unit = tokens[i : i + tlen]
+            if len(out) >= tlen and out[-tlen:] == unit:
+                i += tlen
                 continue
             out.extend(unit)
-            i += 3
+            i += tlen
             continue
 
         # Atomic 2-token `<multirest> multirest-N` or `<multirest> <digits>`
@@ -673,8 +769,9 @@ def _count_noteheads_in_tokens(tokens: list[str]) -> int:
     while i < n:
         tok = tokens[i]
         # Skip multi-token attributes so their args are never misread
-        if tok == "<transpose>" and i + 2 < n:
-            i += 3
+        tlen = _transpose_unit_len(tokens, i)
+        if tlen > 0:
+            i += tlen
             continue
         if tok == "<multirest>" and i + 1 < n:
             i += 2
@@ -740,7 +837,10 @@ def _canonicalize_voice_order_segment_with_perm(seg_tokens: list[str]) -> tuple[
     def peel_trailing_attrs(buf: list[str]) -> tuple[list[str], list[str]]:
         cut = len(buf)
         while cut > 0:
-            # Atomic 3-token `<transpose> dia chr`
+            # Atomic 3/4-token `<transpose> dia chr [oct]`
+            if cut >= 4 and buf[cut - 4] == "<transpose>" and _is_signed_int(buf[cut - 3]) and _is_signed_int(buf[cut - 2]) and _is_signed_int(buf[cut - 1]):
+                cut -= 4
+                continue
             if cut >= 3 and buf[cut - 3] == "<transpose>" and _is_signed_int(buf[cut - 2]) and _is_signed_int(buf[cut - 1]):
                 cut -= 3
                 continue
@@ -877,9 +977,10 @@ def _canonicalize_notes_and_chords_with_perm(
         tok = seg_tokens[i]
 
         # Atomic multi-token attrs passed through untouched
-        if tok == "<transpose>" and i + 2 < n:
-            out.extend(seg_tokens[i : i + 3])
-            i += 3
+        tlen = _transpose_unit_len(seg_tokens, i)
+        if tlen > 0:
+            out.extend(seg_tokens[i : i + tlen])
+            i += tlen
             continue
         if tok == "<multirest>" and i + 1 < n:
             out.extend(seg_tokens[i : i + 2])
@@ -1044,8 +1145,10 @@ def _canonicalize_single_system(
         return [], initial_barlen
 
     # 1. Isolate Layer-3 `<open_tok>...</text_span>` blocks BEFORE barline splitting
-    #    (never pre-stripping `<part_name>...</text_span>`).
+    #    (never pre-stripping `<part_name>...</text_span>`), and strip redundant
+    #    octave-clef `<transpose>` (e.g. `clef-G-2-8vb <transpose> 0 0 -1`).
     music_tokens, layer3_spans = _extract_layer3_spans(cleaned)
+    music_tokens = strip_redundant_octave_clef_transpose(music_tokens)
 
     # 2. Split & canonicalize leading Layer-0 headers
     hdr_raw, body = _split_leading_headers(music_tokens)

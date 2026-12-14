@@ -2166,6 +2166,123 @@ def apply_clean_scale_jitter(
     return canvas_pil if is_pil else np.asarray(canvas_pil, dtype=np.uint8)
 
 
+def apply_offline_photo_rejit(
+    img: Union[Image.Image, np.ndarray],
+    rng: Optional[random.Random] = None,
+) -> Union[Image.Image, np.ndarray]:
+    """Light online photometric, micro-geometric, and border re-jitter for offline ``*_photo.jpg`` rows.
+
+    Prevents static pixel memorization across epochs WITHOUT double heavy warping or aging:
+      - Mild +/-15% brightness/contrast/gamma jitter via fast 256-entry LUT.
+      - Micro-rotation (+/-2 deg), mild scale/shift, and diverse random border fill/crop
+        (breaking the static ``DESK_BG=[25, 25, 30]`` border shortcut).
+      - Light anisotropic blur or mild JPEG round-trip (``q in [75, 92]``).
+    Preserves exact ``(H, W)`` dimensions and input type (PIL or uint8 ndarray).
+    """
+    r = rng if rng is not None else random
+    is_pil = isinstance(img, Image.Image)
+    if is_pil:
+        pil_rgb = img if img.mode == "RGB" else img.convert("RGB")
+        arr = np.array(pil_rgb, dtype=np.uint8, copy=True)
+    else:
+        arr = np.array(img, dtype=np.uint8, copy=True)
+    orig_h, orig_w = arr.shape[:2]
+    if orig_w < 32 or orig_h < 32:
+        return Image.fromarray(arr, mode="RGB") if is_pil else arr
+
+    # 1. Mild +/-15% brightness/contrast/gamma via 256-entry LUT
+    contrast = r.uniform(0.85, 1.15)
+    gain = r.uniform(0.88, 1.12)
+    gamma = r.uniform(0.85, 1.15)
+    beta = r.uniform(-14.0, 14.0)
+    lut_x = np.arange(256, dtype=np.float32) / 255.0
+    lut_y = np.power(np.clip(lut_x, 0.0, 1.0), gamma) * 255.0
+    lut_y = (lut_y - 127.5) * contrast + 127.5
+    lut_y = lut_y * gain + beta
+    lut = np.clip(np.rint(lut_y), 0, 255).astype(np.uint8)
+    if _cv2 is not None:
+        arr = _cv2.LUT(arr, lut)
+    else:
+        arr = lut[arr]
+
+    # 2. +/-2 deg micro-rotation + mild scale/shift + diverse non-DESK_BG border fill
+    tone_kind = r.randrange(3)
+    if tone_kind == 0:
+        # Bright paper / off-white
+        v = r.randint(220, 252)
+        border_fill = (v, max(210, v - r.randint(0, 8)), max(200, v - r.randint(0, 16)))
+    elif tone_kind == 1:
+        # Warm wood / desk / table
+        br = r.randint(95, 195)
+        bg = r.randint(75, min(br, 175))
+        bb = r.randint(50, min(bg, 150))
+        border_fill = (br, bg, bb)
+    else:
+        # Neutral mid-gray / cool surface (avoids static [25, 25, 30])
+        v = r.randint(60, 205)
+        border_fill = (
+            max(45, min(225, v + r.randint(-10, 10))),
+            max(45, min(225, v + r.randint(-10, 10))),
+            max(45, min(225, v + r.randint(-10, 10))),
+        )
+
+    angle_deg = r.uniform(-2.0, 2.0)
+    if abs(angle_deg) < 0.2:
+        angle_deg = 0.4 if angle_deg >= 0.0 else -0.4
+    scale = r.uniform(0.96, 1.03)
+    tx = r.uniform(-0.015, 0.015) * orig_w
+    ty = r.uniform(-0.015, 0.015) * orig_h
+
+    if _cv2 is not None:
+        mat = _cv2.getRotationMatrix2D((orig_w * 0.5, orig_h * 0.5), angle_deg, scale)
+        mat[0, 2] += tx
+        mat[1, 2] += ty
+        arr = _cv2.warpAffine(
+            arr,
+            mat,
+            (orig_w, orig_h),
+            flags=_cv2.INTER_LINEAR,
+            borderMode=_cv2.BORDER_CONSTANT,
+            borderValue=border_fill,
+        )
+    else:
+        pil_rot = Image.fromarray(arr, mode="RGB").rotate(
+            angle_deg,
+            resample=Image.Resampling.BILINEAR,
+            expand=False,
+            fillcolor=border_fill,
+        )
+        arr = np.array(pil_rot, dtype=np.uint8, copy=True)
+
+    # Optional light border strip replacement/pad (1-2.5% on 1-2 random edges) to break DESK_BG shortcut
+    if r.random() < 0.50:
+        for _ in range(r.randint(1, 2)):
+            side = r.randrange(4)
+            bw = max(1, int(round(orig_w * r.uniform(0.008, 0.025))))
+            bh = max(1, int(round(orig_h * r.uniform(0.008, 0.025))))
+            if side == 0:
+                arr[:bh, :, :] = border_fill
+            elif side == 1:
+                arr[orig_h - bh :, :, :] = border_fill
+            elif side == 2:
+                arr[:, :bw, :] = border_fill
+            else:
+                arr[:, orig_w - bw :, :] = border_fill
+
+    # 3. Light anisotropic blur OR mild JPEG round-trip (q in [75, 92])
+    if r.random() < 0.50:
+        if _cv2 is not None:
+            sx = r.uniform(0.25, 0.85)
+            sy = r.uniform(0.25, 0.85)
+            arr = _cv2.GaussianBlur(arr, (3, 3), sigmaX=sx, sigmaY=sy)
+        else:
+            arr = _fast_jpeg_roundtrip(arr, quality=r.randint(75, 92))  # type: ignore[assignment]
+    else:
+        arr = _fast_jpeg_roundtrip(arr, quality=r.randint(75, 92))  # type: ignore[assignment]
+
+    return Image.fromarray(arr, mode="RGB") if is_pil else arr
+
+
 def _add_archival_empty_staves(arr: np.ndarray, r: Any) -> None:
     """Draw 1-2 faint empty pre-ruled 5-line staves in quiet top/bottom margins or inter-system gaps (in-place)."""
     h, w = arr.shape[:2]
@@ -5723,8 +5840,9 @@ def _load_and_resize_rgb_array(
     target_h: int,
     raw: Image.Image,
 ) -> np.ndarray:
-    """Fast JPEG draft + RGB/L decode + iterative 2x INTER_AREA + final resize to uint8 (H, W, 3)."""
-    if raw.format == "JPEG":
+    """Train-vs-eval parity RGB/L decode + single-shot INTER_AREA downscale / INTER_CUBIC upscale to uint8 (H, W, 3)."""
+    orig_w, orig_h = raw.size
+    if raw.format == "JPEG" and target_w < orig_w and target_h < orig_h:
         raw.draft("RGB", (target_w, target_h))
     if _cv2 is not None:
         is_gray = raw.mode == "L"
@@ -5736,22 +5854,14 @@ def _load_and_resize_rgb_array(
             arr = np.asarray(raw.convert("RGB"), dtype=np.uint8)
         h, w = arr.shape[:2]
         if (w, h) != (target_w, target_h):
-            # Iterative exact 2x integer INTER_AREA decimation for high-res (>=2x) inputs:
-            # uses OpenCV's fast SIMD box-filter path while preserving anti-aliased staff lines.
-            if target_w > 0 and target_h > 0:
-                while w >= 2 * target_w and h >= 2 * target_h:
-                    w //= 2
-                    h //= 2
-                    arr = _cv2.resize(arr, (w, h), interpolation=_cv2.INTER_AREA)
-            if (w, h) != (target_w, target_h):
-                # Use INTER_AREA for strong remaining downscales (<0.75x) to prevent staff-line aliasing;
-                # use INTER_LINEAR for mild downscales (>=0.75x) or upscales (~5.7x faster than non-integer INTER_AREA).
-                interp = (
-                    _cv2.INTER_AREA
-                    if (target_w * 4 < w * 3 or target_h * 4 < h * 3)
-                    else _cv2.INTER_LINEAR
-                )
-                arr = _cv2.resize(arr, (target_w, target_h), interpolation=interp)
+            # Single-shot INTER_AREA on all downscales (matching eval _fast_resize_rgb);
+            # INTER_CUBIC on upscales (matching eval LANCZOS/CUBIC parity).
+            interp = (
+                _cv2.INTER_AREA
+                if (target_w < w or target_h < h)
+                else _cv2.INTER_CUBIC
+            )
+            arr = _cv2.resize(arr, (target_w, target_h), interpolation=interp)
         if is_gray:
             arr = _cv2.cvtColor(arr, _cv2.COLOR_GRAY2RGB)
         elif not arr.flags.writeable:
@@ -5759,14 +5869,33 @@ def _load_and_resize_rgb_array(
         return arr
     rgb = raw if raw.mode == "RGB" else raw.convert("RGB")
     if rgb.size != (target_w, target_h):
-        rgb = rgb.resize((target_w, target_h), Image.Resampling.BILINEAR)
+        pil_resamp = (
+            Image.Resampling.LANCZOS
+            if (target_w > orig_w or target_h > orig_h)
+            else Image.Resampling.BOX
+        )
+        rgb = rgb.resize((target_w, target_h), pil_resamp)
     return np.array(rgb, dtype=np.uint8, copy=True)
 
 
-def _load_and_resize_fullpage_array(img_path: Path, fullpage_max_dim: int = 768) -> np.ndarray:
+def _load_and_resize_fullpage_array(
+    img_path: Path,
+    fullpage_max_dim: int = 768,
+    min_max_dim: int = 1280,
+) -> np.ndarray:
     with Image.open(img_path) as raw:
         orig_w, orig_h = raw.size
         max_side = max(orig_w, orig_h, 1)
+        if (
+            int(min_max_dim) > 0
+            and int(fullpage_max_dim) >= int(min_max_dim)
+            and max_side < int(min_max_dim)
+        ):
+            target_max = min(int(min_max_dim), int(fullpage_max_dim))
+            scale = float(target_max) / float(max_side)
+            target_w = _round_mult16(int(round(orig_w * scale)), min_val=16, max_val=int(fullpage_max_dim))
+            target_h = _round_mult16(int(round(orig_h * scale)), min_val=16, max_val=int(fullpage_max_dim))
+            return _load_and_resize_rgb_array(img_path, target_w, target_h, raw)
         scale = min(1.0, float(fullpage_max_dim) / float(max_side))
         target_w = _round_mult16(orig_w * scale, min_val=16, max_val=fullpage_max_dim)
         target_h = _round_mult16(orig_h * scale, min_val=16, max_val=fullpage_max_dim)
@@ -6213,6 +6342,7 @@ class UniFullPageDataset(Dataset):
         real_substrate_dir: Optional[Union[str, Path]] = None,
         real_substrate_prob: float = 0.0,
         auto_photo_balance: bool = True,
+        offline_photo_rejit_prob: float = 0.50,
     ) -> None:
         self.require_bekern_full_gt = bool(require_bekern_full_gt)
         self.dropped_non_bekern_full_counts: Dict[str, int] = {}
@@ -6260,6 +6390,7 @@ class UniFullPageDataset(Dataset):
         self.neg_control_aug_prob = float(max(0.0, min(1.0, neg_control_aug_prob)))
         self.real_substrate_prob = float(max(0.0, min(1.0, real_substrate_prob)))
         self.auto_photo_balance = bool(auto_photo_balance)
+        self.offline_photo_rejit_prob = float(max(0.0, min(1.0, offline_photo_rejit_prob)))
         # Measure offline pre-degraded (*_photo.jpg) share globally and per domain so online
         # augmentation preserves VARIANCE.md v5 65/35 parity instead of starving clean rows (91/9 bug).
         _dom_tot: Dict[str, int] = {}
@@ -6436,7 +6567,14 @@ class UniFullPageDataset(Dataset):
             eff_aug_sev = None
             max_photo_p = 1.0
 
-        if self.augment and eff_aug_prob > 0.0:
+        # Enforce a 0.20 floor on clean rows when augment=True (respecting explicitly lower aug_prob < 0.20)
+        # so high offline_photo_frac domains never collapse clean online augmentation to 0.
+        if self.augment:
+            clean_aug_floor = min(float(self._base_aug_prob if self.aug_curriculum_ramp else self.aug_prob), 0.20)
+            if eff_aug_prob < clean_aug_floor:
+                eff_aug_prob = clean_aug_floor
+
+        if self.augment:
             if not _is_pre_degraded_path(img_path):
                 if domain in _ARCHIVAL_PHOTO_AUG_DOMAINS:
                     # Respect eff_aug_prob directly (no hard 0.60 floor that overrides low --aug-prob
@@ -6448,7 +6586,7 @@ class UniFullPageDataset(Dataset):
                     )
                     if self.aug_curriculum_ramp:
                         hw_photo_p = min(hw_photo_p, max_photo_p)
-                    if random.random() < hw_photo_p:
+                    if hw_photo_p > 0.0 and random.random() < hw_photo_p:
                         arr = (
                             apply_real_hw_phone_photo_augment(arr, aug_severity=eff_aug_sev)
                             if eff_aug_sev is not None
@@ -6457,7 +6595,7 @@ class UniFullPageDataset(Dataset):
                     elif random.random() < 0.25:
                         arr = apply_clean_scale_jitter(arr)  # type: ignore[assignment]
                 elif _is_neg_control_fullpage_entry(img_path, domain):
-                    if random.random() < self.neg_control_aug_prob:
+                    if self.neg_control_aug_prob > 0.0 and random.random() < self.neg_control_aug_prob:
                         arr = (
                             apply_neg_control_photo_augment(arr, aug_severity=eff_aug_sev)
                             if eff_aug_sev is not None
@@ -6465,7 +6603,7 @@ class UniFullPageDataset(Dataset):
                         )  # type: ignore[assignment]
                     elif random.random() < 0.25:
                         arr = apply_clean_scale_jitter(arr)  # type: ignore[assignment]
-                elif random.random() < eff_aug_prob:
+                elif eff_aug_prob > 0.0 and random.random() < eff_aug_prob:
                     arr = apply_online_augment(
                         arr,
                         is_hw=is_hw,
@@ -6479,8 +6617,11 @@ class UniFullPageDataset(Dataset):
                     )  # type: ignore[assignment]
                 elif random.random() < 0.25:
                     arr = apply_clean_scale_jitter(arr)  # type: ignore[assignment]
-            elif random.random() < 0.25:
-                arr = apply_clean_scale_jitter(arr)  # type: ignore[assignment]
+            else:
+                if self.offline_photo_rejit_prob > 0.0 and random.random() < self.offline_photo_rejit_prob:
+                    arr = apply_offline_photo_rejit(arr)  # type: ignore[assignment]
+                elif random.random() < 0.25:
+                    arr = apply_clean_scale_jitter(arr)  # type: ignore[assignment]
         img_t = _hwc_u8_to_chw_tensor(arr, self.return_uint8)
         sample_id = self._sample_id_cache.get(sample_idx)
         if sample_id is None:
@@ -6728,6 +6869,34 @@ def compute_epoch_repeat_stats(indices: Sequence[int]) -> Dict[str, Any]:
     }
 
 
+def _extract_work_key(entry: Any) -> str:
+    """Extract canonical work key for inverse-frequency sampling.
+
+    Priority: ``xml_ref.sha256`` || ``source_sha256`` || ``piece_key`` || image stem.
+    """
+    meta: Optional[Dict[str, Any]] = None
+    img_p: Any = ""
+    if isinstance(entry, dict):
+        meta = entry
+        img_p = entry.get("image", "")
+    elif isinstance(entry, (tuple, list)) and len(entry) > 0:
+        img_p = entry[0]
+        if len(entry) > 5 and isinstance(entry[5], dict):
+            meta = entry[5]
+    if meta is not None:
+        xml_ref = meta.get("xml_ref")
+        if isinstance(xml_ref, dict):
+            sha = str(xml_ref.get("sha256") or "").strip()
+            if sha:
+                return f"xml_sha256:{sha}"
+        for k in ("source_sha256", "piece_key"):
+            val = str(meta.get(k) or "").strip()
+            if val:
+                return f"{k}:{val}"
+    stem = Path(str(img_p)).stem if img_p else ""
+    return f"stem:{stem}"
+
+
 class StratifiedFullPageSampler:
     """5-bucket domain/renderer-stratified epoch index sampler for ``UniFullPageDataset``."""
 
@@ -6738,15 +6907,19 @@ class StratifiedFullPageSampler:
         epoch_size: Optional[int] = None,
         max_image_repeats: int = 0,
         repeat_cap_exempt_buckets: Optional[Sequence[str]] = None,
+        work_freq_alpha: float = 0.5,
     ) -> None:
         self.num_samples = len(pairs)
         self.raw_epoch_size = int(epoch_size) if epoch_size is not None else self.num_samples
         self.max_image_repeats = max(0, int(max_image_repeats))
         self.repeat_cap_exempt_buckets: frozenset[str] = frozenset(repeat_cap_exempt_buckets or ())
+        self.work_freq_alpha: float = max(0.0, float(work_freq_alpha))
         self._bucket_decks: Dict[str, List[int]] = {}
         self._bucket_cursors: Dict[str, int] = {}
         raw_weights = dict(STRATIFIED_FULLPAGE_WEIGHTS if weights is None else weights)
         self.buckets: Dict[str, List[int]] = {k: [] for k in raw_weights}
+        self._row_work_keys: List[str] = []
+        work_counts: Dict[str, int] = {}
         for idx, entry in enumerate(pairs):
             if isinstance(entry, dict):
                 img_p = entry["image"]
@@ -6756,6 +6929,16 @@ class StratifiedFullPageSampler:
                 dom = str(entry[2]) if len(entry) > 2 else ""
             bname = classify_fullpage_bucket(img_p, dom)
             self.buckets.setdefault(bname, []).append(idx)
+            wkey = _extract_work_key(entry)
+            self._row_work_keys.append(wkey)
+            work_counts[wkey] = work_counts.get(wkey, 0) + 1
+        if self.work_freq_alpha > 0.0:
+            self._row_weights: List[float] = [
+                float(work_counts[wkey]) ** (-self.work_freq_alpha)
+                for wkey in self._row_work_keys
+            ]
+        else:
+            self._row_weights = [1.0] * len(pairs)
         active = {k: raw_weights.get(k, 0.0) for k, idxs in self.buckets.items() if idxs and raw_weights.get(k, 0.0) > 0.0}
         w_sum = sum(active.values())
         if w_sum <= 0.0:
@@ -6854,16 +7037,65 @@ class StratifiedFullPageSampler:
         self._bucket_cursors = {}
 
     def _draw_from_deck(self, bucket_name: str, q: int, rng: random.Random) -> List[int]:
-        """Draw ``q`` indices from ``bucket_name`` using a persistent shuffled cyclic deck.
+        """Draw ``q`` indices from ``bucket_name``.
 
-        Across any sequence of calls totaling ``N`` draws from a pool of size ``P``,
-        every item is drawn either ``floor(N / P)`` or ``ceil(N / P)`` times
-        (``max - min <= 1``), and once ``N >= P``, zero rows remain unseen.
+        When ``work_freq_alpha > 0`` and rows in the bucket have non-uniform work
+        frequencies (``w_row = n_work ** (-work_freq_alpha)``), uses low-variance
+        systematic weighted resampling (water-fill capped at ``max_image_repeats``
+        when active) to lift Kish ESS without discarding multi-style renders.
+        Otherwise uses a persistent shuffled cyclic deck (``max - min <= 1``).
         """
         pool = self.buckets.get(bucket_name, ())
         n_pool = len(pool)
         if q <= 0 or n_pool == 0:
             return []
+
+        alpha = float(getattr(self, "work_freq_alpha", 0.0))
+        row_weights = getattr(self, "_row_weights", None)
+        if alpha > 0.0 and row_weights is not None and len(row_weights) > 0:
+            pool_w = [float(row_weights[idx]) if idx < len(row_weights) else 1.0 for idx in pool]
+            w_min = min(pool_w)
+            w_max = max(pool_w)
+            if w_max > w_min * (1.0 + 1e-9):
+                order = list(range(n_pool))
+                rng.shuffle(order)
+                ordered_idx = [pool[i] for i in order]
+                ordered_w = [pool_w[i] for i in order]
+                w_total = sum(ordered_w)
+                if w_total > 0.0:
+                    targets = [float(q) * (w / w_total) for w in ordered_w]
+                    cap = int(getattr(self, "max_image_repeats", 0))
+                    exempt = getattr(self, "repeat_cap_exempt_buckets", ()) or ()
+                    if cap > 0 and bucket_name not in exempt:
+                        cap_f = float(cap)
+                        # Water-filling redistribution so every target_i <= cap while sum(targets) == q.
+                        for _ in range(8):
+                            excess = 0.0
+                            free_w = 0.0
+                            for i, t in enumerate(targets):
+                                if t > cap_f:
+                                    excess += t - cap_f
+                                    targets[i] = cap_f
+                                elif t < cap_f - 1e-9:
+                                    free_w += ordered_w[i]
+                            if excess <= 1e-9 or free_w <= 0.0:
+                                break
+                            for i, t in enumerate(targets):
+                                if t < cap_f - 1e-9:
+                                    targets[i] = t + excess * (ordered_w[i] / free_w)
+                    # Low-variance 1D systematic resampling
+                    u = rng.random()
+                    out: List[int] = []
+                    cum = targets[0]
+                    cursor = 0
+                    for step in range(int(q)):
+                        pos_val = float(step) + u
+                        while cursor + 1 < n_pool and cum <= pos_val:
+                            cursor += 1
+                            cum += targets[cursor]
+                        out.append(ordered_idx[cursor])
+                    return out
+
         decks = getattr(self, "_bucket_decks", None)
         if decks is None:
             decks = {}
@@ -6873,7 +7105,7 @@ class StratifiedFullPageSampler:
             cursors = {}
             self._bucket_cursors = cursors
 
-        out: List[int] = []
+        out = []
         need = int(q)
         deck = decks.get(bucket_name)
         pos = cursors.get(bucket_name, 0)

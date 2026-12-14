@@ -1575,6 +1575,7 @@ def partition_muon_adamw_params(
             and (".q_down." not in clean_name)
             and (".q_up." not in clean_name)
             and (".visual_gate." not in clean_name)
+            and (".p2_proj." not in clean_name)
         )
         if is_transformer_2d:
             muon_named.append((name, p))
@@ -1608,12 +1609,15 @@ def _is_pos2d_proj_param(name: str) -> bool:
 
 
 def _muon_adjust_lr(lr: float, adjust_lr_fn: Optional[str], param_shape: torch.Size) -> float:
-    """Exact learning rate adjustment matching ``torch.optim.Muon``."""
+    """Learning rate adjustment matching ``torch.optim.Muon`` with fused-projection cap."""
     a_dim, b_dim = int(param_shape[0]), int(param_shape[1])
     if adjust_lr_fn is None or adjust_lr_fn == "original":
         ratio = math.sqrt(max(1.0, float(a_dim) / float(b_dim)))
     elif adjust_lr_fn == "match_rms_adamw":
-        ratio = 0.2 * math.sqrt(float(max(a_dim, b_dim)))
+        # Cap aspect ratio at 2:1 so fused projections (qkv_proj 3D, w_gate_up 5.33D)
+        # do not suffer sqrt(3)..sqrt(5.33) LR inflation relative to unfused projections.
+        eff_max = min(max(a_dim, b_dim), 2 * min(a_dim, b_dim))
+        ratio = 0.2 * math.sqrt(float(eff_max))
     elif adjust_lr_fn == "spectral_unclamped":
         ratio = math.sqrt(float(a_dim) / float(b_dim))
     else:
@@ -1659,6 +1663,7 @@ class BatchedMuon(torch.optim.Optimizer):
         ns_steps: int = 5,
         adjust_lr_fn: Optional[str] = "match_rms_adamw",
         compile_ns: bool = False,
+        cautious: bool = True,
     ) -> None:
         if lr < 0.0:
             raise ValueError(f"Invalid lr: {lr}")
@@ -1681,6 +1686,7 @@ class BatchedMuon(torch.optim.Optimizer):
             eps=float(eps),
             ns_steps=int(ns_steps),
             adjust_lr_fn=adjust_lr_fn,
+            cautious=bool(cautious),
         )
         super().__init__(params, defaults)
         for group in self.param_groups:
@@ -1715,6 +1721,7 @@ class BatchedMuon(torch.optim.Optimizer):
             eps = float(group["eps"])
             ns_steps = int(group["ns_steps"])
             adjust_lr_fn = group["adjust_lr_fn"]
+            cautious = bool(group.get("cautious", False))
             g_params = group["params"]
 
             # Fast path: reuse cached static (ps, bufs, shape_buckets) when every param has a grad.
@@ -1772,8 +1779,11 @@ class BatchedMuon(torch.optim.Optimizer):
                     for h, w, ps, bufs in shape_buckets_plan:
                         if nesterov:
                             gs = [p.grad for p in ps]
-                            torch._foreach_lerp_(gs, bufs, momentum)
-                            updates = gs
+                            if cautious:
+                                updates = torch._foreach_lerp(gs, bufs, momentum)
+                            else:
+                                torch._foreach_lerp_(gs, bufs, momentum)
+                                updates = gs
                         else:
                             updates = bufs
                         x = torch.empty((len(updates), h, w), dtype=torch.bfloat16, device=ps[0].device)
@@ -1784,6 +1794,11 @@ class BatchedMuon(torch.optim.Optimizer):
                         x = self._ns_fn(x, a, b, c, eps, ns_steps)
                         if transposed:
                             x = x.transpose(1, 2)
+                        if cautious:
+                            raw_g = torch.stack([p.grad for p in ps], dim=0).to(dtype=x.dtype)
+                            c_mask = (x * raw_g > 0).to(dtype=x.dtype)
+                            c_scale = c_mask.mean(dim=(-2, -1), keepdim=True).clamp(min=0.1)
+                            x = x * (c_mask / c_scale)
                         ortho_list = list(x.unbind(0))
                         adj_lr = _muon_adjust_lr(lr, adjust_lr_fn, ps[0].shape)
                         torch._foreach_add_(ps, ortho_list, alpha=-adj_lr)
@@ -1836,8 +1851,11 @@ class BatchedMuon(torch.optim.Optimizer):
 
                 for (h, w), (ps, gs, bufs) in shape_buckets.items():
                     if nesterov:
-                        torch._foreach_lerp_(gs, bufs, momentum)
-                        updates = gs
+                        if cautious:
+                            updates = torch._foreach_lerp(gs, bufs, momentum)
+                        else:
+                            torch._foreach_lerp_(gs, bufs, momentum)
+                            updates = gs
                     else:
                         updates = bufs
                     x = torch.empty((len(updates), h, w), dtype=torch.bfloat16, device=ps[0].device)
@@ -1848,6 +1866,11 @@ class BatchedMuon(torch.optim.Optimizer):
                     x = self._ns_fn(x, a, b, c, eps, ns_steps)
                     if transposed:
                         x = x.transpose(1, 2)
+                    if cautious:
+                        raw_g = torch.stack([p.grad for p in ps], dim=0).to(dtype=x.dtype)
+                        c_mask = (x * raw_g > 0).to(dtype=x.dtype)
+                        c_scale = c_mask.mean(dim=(-2, -1), keepdim=True).clamp(min=0.1)
+                        x = x * (c_mask / c_scale)
                     ortho_list = list(x.unbind(0))
                     adj_lr = _muon_adjust_lr(lr, adjust_lr_fn, ps[0].shape)
                     torch._foreach_add_(ps, ortho_list, alpha=-adj_lr)
@@ -1886,6 +1909,14 @@ class HybridOptimizerV2:
         for opt, base_lr in self._opts:
             for pg in opt.param_groups:
                 pg["lr"] = base_lr * s * float(pg.get("lr_scale", 1.0))
+
+    def set_muon_weight_decay(self, wd: float) -> None:
+        """Update decoupled weight decay on any Muon sub-optimizer param groups."""
+        w = float(wd)
+        for idx, (opt, _) in enumerate(self._opts):
+            if self._opt_norm_key(idx, opt) == "grad_norm_muon":
+                for pg in opt.param_groups:
+                    pg["weight_decay"] = w
 
     def _opt_norm_key(self, idx: int, opt: torch.optim.Optimizer) -> str:
         if isinstance(opt, BatchedMuon) or type(opt).__name__ == "Muon":
@@ -1978,12 +2009,134 @@ def _restore_optimizer_states_preserving_lr_scale(
             pg["lr_scale"] = sc
 
 
+def _clean_param_name(name: str) -> str:
+    clean_name = name
+    changed = True
+    while changed:
+        changed = False
+        for _pfx in ("_orig_mod.", "module.", "base."):
+            if clean_name.startswith(_pfx):
+                clean_name = clean_name[len(_pfx):]
+                changed = True
+    return clean_name
+
+
+def _param_layer_lr_scale(
+    name: str,
+    *,
+    pos2d_lr_scale: float = 1.0,
+    backbone_lr_scale: float = 1.0,
+    encoder_lr_scale: float = 1.0,
+    early_dec_lr_scale: float = 1.0,
+    n_dec_layers: int = 0,
+) -> float:
+    """Resolve discriminative layer-wise LR multiplier for a parameter name."""
+    clean = _clean_param_name(name)
+    if pos2d_lr_scale != 1.0 and _is_pos2d_proj_param(clean):
+        return float(pos2d_lr_scale)
+    if backbone_lr_scale != 1.0 and clean.startswith("backbone."):
+        return float(backbone_lr_scale)
+    if encoder_lr_scale != 1.0 and clean.startswith(("encoder.", "deepstack_fusions.")):
+        return float(encoder_lr_scale)
+    if early_dec_lr_scale != 1.0 and clean.startswith("dec_layers."):
+        parts = clean.split(".")
+        if len(parts) >= 2 and parts[1].isdigit():
+            layer_idx = int(parts[1])
+            half = max(1, int(n_dec_layers) // 2) if n_dec_layers > 0 else 1
+            if layer_idx < half:
+                return float(early_dec_lr_scale)
+    return 1.0
+
+
+@torch.no_grad()
+def clamp_lm_head_spectral_norm_(
+    model: nn.Module,
+    max_sigma: float = 25.0,
+    n_iters: int = 1,
+) -> Optional[torch.Tensor]:
+    """1-step power-iteration spectral-norm clamp on ``lm_head.weight`` (<0.05ms, zero GPU->CPU sync)."""
+    cap = float(max_sigma)
+    if cap <= 0.0:
+        return None
+    raw_m = model._orig_mod if hasattr(model, "_orig_mod") else model
+    raw_m = raw_m.module if hasattr(raw_m, "module") else raw_m
+    lm_head = getattr(raw_m, "lm_head", None)
+    if lm_head is None or not hasattr(lm_head, "weight") or lm_head.weight is None:
+        return None
+    w = lm_head.weight
+    if w.ndim != 2 or w.numel() == 0:
+        return None
+    w_f = w.detach().float()
+    u = getattr(lm_head, "_spec_norm_u", None)
+    if (
+        not isinstance(u, torch.Tensor)
+        or u.shape != (w_f.shape[0],)
+        or u.device != w_f.device
+    ):
+        u = F.normalize(w_f.norm(dim=1).clamp(min=1e-6), dim=0, eps=1e-12)
+    v = torch.empty(w_f.shape[1], device=w_f.device, dtype=torch.float32)
+    for _ in range(max(1, int(n_iters))):
+        v = F.normalize(torch.mv(w_f.t(), u), dim=0, eps=1e-12)
+        u = F.normalize(torch.mv(w_f, v), dim=0, eps=1e-12)
+    lm_head._spec_norm_u = u
+    sigma_t = torch.dot(u, torch.mv(w_f, v))
+    scale_t = torch.clamp(cap / sigma_t.clamp(min=1e-12), max=1.0).to(dtype=w.dtype)
+    w.mul_(scale_t)
+    return sigma_t
+
+
+def compute_muon_wd_for_step(
+    step: int,
+    total_steps: int,
+    warmup_steps: int,
+    base_wd: float,
+    cooldown_wd: float = 0.005,
+    schedule: str = "wsd",
+    wsd_decay_frac: float = 0.25,
+) -> float:
+    """Linearly anneal Muon decoupled weight decay during WSD cooldown (e.g. 0.03 -> 0.005)."""
+    bw = float(base_wd)
+    cw = float(cooldown_wd)
+    if cw < 0.0 or str(schedule).lower() != "wsd":
+        return bw
+    decay_start, decay_steps = wsd_decay_bounds(total_steps, warmup_steps, wsd_decay_frac)
+    if decay_steps <= 0 or int(step) <= decay_start:
+        return bw
+    frac = min(1.0, max(0.0, float(int(step) - decay_start) / float(decay_steps)))
+    return bw + frac * (cw - bw)
+
+
+def compute_aux_cooldown_scales(
+    step: int,
+    total_steps: int,
+    warmup_steps: int,
+    *,
+    schedule: str = "wsd",
+    wsd_decay_frac: float = 0.25,
+    enabled: bool = True,
+) -> Tuple[float, float]:
+    """Return ``(sys_aux_scale, text_aux_scale)`` for WSD cooldown decay.
+
+    Linearly decays ``sys_y`` / ``sys_count`` to ``0.1x`` and ``text_aux`` / ``text_gate``
+    to ``0.2x`` across the WSD cooldown window so late steps focus on primary notation CE.
+    """
+    if (not enabled) or str(schedule).lower() != "wsd":
+        return 1.0, 1.0
+    decay_start, decay_steps = wsd_decay_bounds(total_steps, warmup_steps, wsd_decay_frac)
+    if decay_steps <= 0 or int(step) <= decay_start:
+        return 1.0, 1.0
+    frac = min(1.0, max(0.0, float(int(step) - decay_start) / float(decay_steps)))
+    sys_scale = 1.0 + frac * (0.1 - 1.0)
+    text_scale = 1.0 + frac * (0.2 - 1.0)
+    return sys_scale, text_scale
+
+
 def build_optimizer_v2(
     model: nn.Module,
     optimizer_name: str = "muon",
     lr: float = 3e-4,
     muon_lr: Optional[float] = None,
-    weight_decay: float = 0.01,
+    weight_decay: float = 0.04,
     muon_weight_decay: Optional[float] = 0.03,
     adamw_beta2: float = 0.98,
     device_type: str = "cpu",
@@ -1991,31 +2144,53 @@ def build_optimizer_v2(
     no_decay_1d: bool = True,
     compile_muon_ns: bool = False,
     pos2d_lr_scale: float = 1.0,
+    cautious_muon: bool = True,
+    lm_head_weight_decay: Optional[float] = None,
+    backbone_lr_scale: float = 1.0,
+    encoder_lr_scale: float = 1.0,
+    early_dec_lr_scale: float = 1.0,
+    backbone_weight_decay: Optional[float] = None,
 ) -> HybridOptimizerV2:
     """Build ``BatchedMuon`` (2D Transformer matrices) + ``AdamW`` (rest).
 
     On CUDA with ``optimizer_name="muon"``, uses ``BatchedMuon(
     adjust_lr_fn="match_rms_adamw", momentum=0.95, nesterov=True, ns_steps=5,
-    weight_decay=muon_weight_decay)`` plus ``AdamW(betas=(0.9, adamw_beta2),
-    fused=True)``. Cleanly falls back to ``AdamW`` on CPU (unless
-    ``allow_cpu_muon=True``) or when ``optimizer_name="adamw"``.
-    When ``no_decay_1d=True`` (default), routes all ``ndim < 2`` params (norms,
-    biases, scalar gates) and embedding params into a ``weight_decay=0.0`` AdamW
-    param group.
-    When ``pos2d_lr_scale != 1.0``, routes ``encoder.pos2d_proj.*`` parameters into
-    dedicated AdamW param group(s) with ``lr = lr * pos2d_lr_scale`` (preserved across
-    all ``HybridOptimizerV2.set_lr`` schedule steps).
+    weight_decay=muon_weight_decay, cautious=cautious_muon)`` plus ``AdamW(
+    betas=(0.9, adamw_beta2), fused=True)``. Cleanly falls back to ``AdamW`` on
+    CPU (unless ``allow_cpu_muon=True``) or when ``optimizer_name="adamw"``.
+    Supports discriminative layer-wise LR scales (``pos2d_lr_scale``,
+    ``backbone_lr_scale``, ``encoder_lr_scale``, ``early_dec_lr_scale``) and
+    targeted weight decays (``lm_head_weight_decay``, ``backbone_weight_decay``).
     """
     pos2d_scale = float(pos2d_lr_scale)
-    if pos2d_scale < 0.0:
-        raise ValueError(f"pos2d_lr_scale must be >= 0.0, got {pos2d_scale}")
+    bb_scale = float(backbone_lr_scale)
+    enc_scale = float(encoder_lr_scale)
+    edec_scale = float(early_dec_lr_scale)
+    for _lbl, _val in (
+        ("pos2d_lr_scale", pos2d_scale),
+        ("backbone_lr_scale", bb_scale),
+        ("encoder_lr_scale", enc_scale),
+        ("early_dec_lr_scale", edec_scale),
+    ):
+        if _val < 0.0:
+            raise ValueError(f"{_lbl} must be >= 0.0, got {_val}")
     eff_adamw_beta2 = float(adamw_beta2)
     if not (0.0 <= eff_adamw_beta2 < 1.0):
         raise ValueError(f"adamw_beta2 must be in [0.0, 1.0), got {eff_adamw_beta2}")
     eff_muon_wd = float(weight_decay) if muon_weight_decay is None else float(muon_weight_decay)
     if eff_muon_wd < 0.0:
         raise ValueError(f"muon_weight_decay must be >= 0.0, got {eff_muon_wd}")
-    scale_pos2d = pos2d_scale != 1.0
+    eff_lm_head_wd: Optional[float] = None if lm_head_weight_decay is None else float(lm_head_weight_decay)
+    if eff_lm_head_wd is not None and eff_lm_head_wd < 0.0:
+        raise ValueError(f"lm_head_weight_decay must be >= 0.0, got {eff_lm_head_wd}")
+    eff_bb_wd: Optional[float] = None if backbone_weight_decay is None else float(backbone_weight_decay)
+    if eff_bb_wd is not None and eff_bb_wd < 0.0:
+        raise ValueError(f"backbone_weight_decay must be >= 0.0, got {eff_bb_wd}")
+
+    raw_m = model._orig_mod if hasattr(model, "_orig_mod") else model
+    dec_layers_attr = getattr(raw_m, "dec_layers", None)
+    n_dec_layers = len(dec_layers_attr) if dec_layers_attr is not None else 0
+    has_lr_scaling = any(s != 1.0 for s in (pos2d_scale, bb_scale, enc_scale, edec_scale))
 
     muon_named, adamw_named = partition_muon_adamw_params(model)
     muon_params = [p for _, p in muon_named]
@@ -2027,63 +2202,72 @@ def build_optimizer_v2(
         cur_lr: float,
     ) -> Tuple[Any, List[str]]:
         stage1_frozen = bool(getattr(model, "_stage1_frozen_slices", None))
-        if (not no_decay_1d) and (not stage1_frozen) and (not scale_pos2d):
+        has_custom_wd = (eff_lm_head_wd is not None and eff_lm_head_wd != float(weight_decay)) or (
+            eff_bb_wd is not None and eff_bb_wd != float(weight_decay)
+        )
+        if (not no_decay_1d) and (not stage1_frozen) and (not has_lr_scaling) and (not has_custom_wd):
             return [p for _, p in named_params], []
-        decay_p: List[nn.Parameter] = []
-        nodecay_p: List[nn.Parameter] = []
-        pos2d_decay_p: List[nn.Parameter] = []
-        pos2d_nodecay_p: List[nn.Parameter] = []
+        buckets: Dict[Tuple[float, float], List[nn.Parameter]] = {}
         nodecay_names: List[str] = []
         for n, p in named_params:
+            clean = _clean_param_name(n)
             is_stage1_exempt = stage1_frozen and (
-                n in ("tok_emb.weight", "lm_head.weight", "lm_head.bias")
-                or n.endswith("register_tokens")
+                clean in ("tok_emb.weight", "lm_head.weight", "lm_head.bias")
+                or clean.endswith("register_tokens")
             )
             is_nd = (no_decay_1d and _is_no_decay_param(n, p)) or is_stage1_exempt
-            is_p2d = scale_pos2d and _is_pos2d_proj_param(n)
             if is_nd:
                 nodecay_names.append(n)
-                if is_p2d:
-                    pos2d_nodecay_p.append(p)
-                else:
-                    nodecay_p.append(p)
+                p_wd = 0.0
+            elif eff_lm_head_wd is not None and clean == "lm_head.weight":
+                p_wd = eff_lm_head_wd
+            elif eff_bb_wd is not None and clean.startswith("backbone."):
+                p_wd = eff_bb_wd
             else:
-                if is_p2d:
-                    pos2d_decay_p.append(p)
-                else:
-                    decay_p.append(p)
+                p_wd = float(weight_decay)
+            p_lrs = _param_layer_lr_scale(
+                n,
+                pos2d_lr_scale=pos2d_scale,
+                backbone_lr_scale=bb_scale,
+                encoder_lr_scale=enc_scale,
+                early_dec_lr_scale=edec_scale,
+                n_dec_layers=n_dec_layers,
+            )
+            buckets.setdefault((p_lrs, p_wd), []).append(p)
         groups: List[Dict[str, Any]] = []
-        if decay_p:
-            g: Dict[str, Any] = {"params": decay_p, "weight_decay": float(weight_decay)}
-            if scale_pos2d:
-                g["lr"] = float(cur_lr)
-                g["lr_scale"] = 1.0
+        for (p_lrs, p_wd), plist in buckets.items():
+            g: Dict[str, Any] = {"params": plist, "weight_decay": float(p_wd)}
+            if has_lr_scaling:
+                g["lr"] = float(cur_lr) * float(p_lrs)
+                g["lr_scale"] = float(p_lrs)
             groups.append(g)
-        if nodecay_p:
-            g = {"params": nodecay_p, "weight_decay": 0.0}
-            if scale_pos2d:
-                g["lr"] = float(cur_lr)
-                g["lr_scale"] = 1.0
-            groups.append(g)
-        if pos2d_decay_p:
-            groups.append(
-                {
-                    "params": pos2d_decay_p,
-                    "lr": float(cur_lr) * pos2d_scale,
-                    "weight_decay": float(weight_decay),
-                    "lr_scale": pos2d_scale,
-                }
-            )
-        if pos2d_nodecay_p:
-            groups.append(
-                {
-                    "params": pos2d_nodecay_p,
-                    "lr": float(cur_lr) * pos2d_scale,
-                    "weight_decay": 0.0,
-                    "lr_scale": pos2d_scale,
-                }
-            )
         return groups, nodecay_names
+
+    def _build_muon_groups(
+        named_params: Sequence[Tuple[str, nn.Parameter]],
+        cur_lr: float,
+    ) -> Any:
+        if not has_lr_scaling:
+            return [p for _, p in named_params]
+        buckets: Dict[float, List[nn.Parameter]] = {}
+        for n, p in named_params:
+            p_lrs = _param_layer_lr_scale(
+                n,
+                pos2d_lr_scale=pos2d_scale,
+                backbone_lr_scale=bb_scale,
+                encoder_lr_scale=enc_scale,
+                early_dec_lr_scale=edec_scale,
+                n_dec_layers=n_dec_layers,
+            )
+            buckets.setdefault(p_lrs, []).append(p)
+        return [
+            {
+                "params": plist,
+                "lr": float(cur_lr) * float(p_lrs),
+                "lr_scale": float(p_lrs),
+            }
+            for p_lrs, plist in buckets.items()
+        ]
 
     def _make_adamw(param_or_groups: Any, cur_lr: float) -> torch.optim.Optimizer:
         adamw_betas = (0.9, eff_adamw_beta2)
@@ -2113,8 +2297,9 @@ def build_optimizer_v2(
     if want_muon:
         eff_muon_lr = float(muon_lr) if muon_lr is not None else float(lr)
         try:
+            muon_param_groups = _build_muon_groups(muon_named, eff_muon_lr)
             opt_muon = BatchedMuon(
-                muon_params,
+                muon_param_groups,
                 lr=eff_muon_lr,
                 weight_decay=eff_muon_wd,
                 momentum=0.95,
@@ -2122,6 +2307,7 @@ def build_optimizer_v2(
                 ns_steps=5,
                 adjust_lr_fn="match_rms_adamw",
                 compile_ns=bool(compile_muon_ns and device_type == "cuda"),
+                cautious=bool(cautious_muon),
             )
             opts: List[Tuple[torch.optim.Optimizer, float]] = [(opt_muon, eff_muon_lr)]
             nodecay_names: List[str] = []
@@ -2826,7 +3012,6 @@ _STATE_TOKEN_PREFIXES: Tuple[str, ...] = (
     "tup-close",
     "grace",
     "grace-slash",
-    "<transpose>",
     "a0",
 )
 
@@ -3041,6 +3226,35 @@ def build_ce_token_weights(
             weights[struct_ids] *= sr_w
     _CE_TOKEN_WEIGHT_CACHE[key] = weights
     return weights
+
+
+def build_inv_freq_token_weights(
+    token_counts: Sequence[int] | torch.Tensor,
+    *,
+    gamma: float = 0.25,
+    max_weight: float = 3.5,
+    min_weight: float = 1.0,
+    device: torch.device = torch.device("cpu"),
+    dtype: torch.dtype = torch.float32,
+) -> torch.Tensor:
+    """Build power-law inverse-frequency CE token weights ``clamp((p_ref / p_tok)^gamma, min_weight, max_weight)``.
+
+    Zero-count (unseen/dead) tokens stay at ``1.0`` so they are never inflated.
+    """
+    counts = torch.as_tensor(token_counts, dtype=torch.float64)
+    v = int(counts.numel())
+    g = float(gamma)
+    if v == 0 or g <= 0.0:
+        return torch.ones((v,), device=device, dtype=dtype)
+    pos = counts > 0
+    if not bool(pos.any()):
+        return torch.ones((v,), device=device, dtype=dtype)
+    probs = counts / counts[pos].sum().clamp(min=1.0)
+    p_ref = torch.median(probs[pos]).clamp(min=1e-12)
+    raw = torch.pow((p_ref / probs.clamp(min=1e-12)), g)
+    raw = raw.clamp(min=float(min_weight), max=float(max_weight))
+    weights = torch.where(pos, raw, torch.ones_like(raw))
+    return weights.to(device=device, dtype=dtype)
 
 
 def _estimate_visual_sys_y_centroids(
@@ -3453,17 +3667,50 @@ def compute_cross_style_logit_kl(
     return sym_kl.mean()
 
 
+def _get_dead_token_ids(
+    vocab_size: int,
+    pad_id: int,
+    *,
+    is_bekern_full: bool = False,
+) -> Tuple[int, ...]:
+    """Return dead/unemittable token IDs (``pad_id`` plus ``747``/``748`` for bekern-full)."""
+    v = int(vocab_size)
+    ids: List[int] = []
+    if 0 <= int(pad_id) < v:
+        ids.append(int(pad_id))
+    if is_bekern_full or bekern_full.is_bekern_full_vocab_size(v):
+        for tid in (bekern_full.PREV_STATE_OPEN_ID, bekern_full.PREV_STATE_CLOSE_ID):
+            if 0 <= int(tid) < v and int(tid) not in ids:
+                ids.append(int(tid))
+    return tuple(ids)
+
+
 def compute_logit_z_loss(
     logits: torch.Tensor,
     labels: torch.Tensor,
     ignore_index: int = -100,
+    dead_token_ids: Optional[Sequence[int]] = None,
 ) -> torch.Tensor:
     """Compute PaLM/ST-MoE logit z-loss ``mean(logsumexp(logits, dim=-1) ** 2)`` over valid positions.
 
     Computed in FP32 for BF16 autocast stability with zero GPU->CPU syncs.
+    Masks dead tokens (``ignore_index`` plus ``747`` ``<prev_state>`` and ``748``
+    ``</prev_state>`` for ``bekern_full`` vocabs) to ``-1e30`` before ``logsumexp`` so
+    zero-initialized dead logits cannot create a ``ln(2)`` z-loss floor.
     Masks out positions where ``labels == ignore_index`` or ``labels == -100``.
     """
-    lse = torch.logsumexp(logits.float(), dim=-1)
+    v_sz = int(logits.shape[-1])
+    dead_ids = (
+        tuple(int(i) for i in dead_token_ids if 0 <= int(i) < v_sz)
+        if dead_token_ids is not None
+        else _get_dead_token_ids(v_sz, int(ignore_index))
+    )
+    logits_f = logits.float()
+    if dead_ids:
+        dead_col = torch.zeros(v_sz, dtype=torch.bool, device=logits_f.device)
+        dead_col[list(dead_ids)] = True
+        logits_f = logits_f.masked_fill(dead_col, -1e30)
+    lse = torch.logsumexp(logits_f, dim=-1)
     z_sq = lse * lse
     valid = (labels != int(ignore_index)) & (labels != -100)
     mask_f = valid.to(dtype=z_sq.dtype, device=z_sq.device)
@@ -3507,6 +3754,8 @@ def forward_and_loss_v2(
     struct_token_loss_weight: float = 1.0,
     logit_z_loss_weight: float = 0.0,
     text_aux_loss_weight: Optional[float] = None,
+    text_gate_loss_weight: float = 0.1,
+    ce_inv_freq_weights: Optional[torch.Tensor] = None,
     bd3_repair_weight: float = 0.0,
     bd3_n_views: int = 2,
     is_v1_schema: Optional[torch.Tensor] = None,
@@ -3974,6 +4223,10 @@ def forward_and_loss_v2(
                 dtype=s_logits.dtype,
                 struct_weight=sr_w,
             )
+        if ce_inv_freq_weights is not None:
+            inv_w = ce_inv_freq_weights.to(device=out["logits"].device, dtype=out["logits"].dtype)
+            if int(inv_w.numel()) == int(out["logits"].shape[-1]):
+                ce_token_weights = inv_w if ce_token_weights is None else (ce_token_weights * inv_w)
 
         # Derive 4-bit layer_masks for bekern-full models from batch layer_masks or <schema:*> prefix tokens.
         eff_layer_masks: Optional[torch.Tensor] = layer_masks
@@ -4097,15 +4350,19 @@ def forward_and_loss_v2(
         if eff_mask_expr is not None:
             extra_loss_kwargs["mask_expressive_ce"] = eff_mask_expr
 
-        # When soft M-PLM weights (sw_out) are active, detach logits and omit MTP logits from
-        # model.compute_loss so CE/MTP are NOT computed twice in the autograd graph (prevents
-        # 2x CE/MTP backward VRAM and +old/-old cancellation noise), while keeping all aux losses
-        # (saliency, sys_y, sys_count, staff_seg, stroke_hog, text_aux, text_gate, BD3) intact.
+        # When soft M-PLM weights (sw_out) or bekern_full dead-token CE masking are active,
+        # detach logits in model.compute_loss so CE is NOT computed twice in the autograd graph
+        # (prevents 2x CE backward VRAM and +old/-old cancellation noise), while keeping all aux
+        # losses (saliency, sys_y, sys_count, staff_seg, stroke_hog, text_aux, text_gate, BD3) intact.
+        _is_bf_dead_ce = bool(getattr(model.cfg, "bekern_full", False))
         if sw_out is not None:
             out_for_compute_loss: Dict[str, Any] = dict(out)
             out_for_compute_loss["logits"] = out["logits"].detach()
             out_for_compute_loss["mtp_logits"] = []
             out_for_compute_loss.pop("mtp_logits_stacked", None)
+        elif _is_bf_dead_ce:
+            out_for_compute_loss = dict(out)
+            out_for_compute_loss["logits"] = out["logits"].detach()
         else:
             out_for_compute_loss = out
 
@@ -4126,12 +4383,63 @@ def forward_and_loss_v2(
             label_smoothing=label_smoothing,
             ce_token_weights=ce_token_weights,
             text_aux_loss_weight=eff_text_aux_w_call,
+            text_gate_loss_weight=float(text_gate_loss_weight),
             bd3_repair_weight=eff_bd3_w_call,
             bd3_n_views=bd3_n_views,
             **extra_loss_kwargs,
         )
         if sw_out is not None:
             out.pop("music_past_kvs", None)
+
+        # P0 dead-token CE masking for bekern_full (pad_id, 747 <prev_state>, 748 </prev_state> -> -1e30)
+        # with active-class-only label smoothing so label_smoothing > 0 never leaks onto dead classes.
+        if (sw_out is None) and _is_bf_dead_ce and "ce_loss" in losses:
+            pad_id_bf = model.cfg.resolved_pad_id()
+            v_bf = int(out["logits"].shape[-1])
+            ls_bf = float(max(0.0, min(0.5, label_smoothing)))
+            bf_tgt = tgt_out_for_loss.to(dtype=torch.long)
+            safe_t_bf = bf_tgt.clamp(min=0, max=max(0, v_bf - 1))
+            dead_ids_bf = _get_dead_token_ids(v_bf, pad_id_bf, is_bekern_full=True)
+            dead_col_bf = torch.zeros(v_bf, dtype=torch.bool, device=out["logits"].device)
+            if dead_ids_bf:
+                dead_col_bf[list(dead_ids_bf)] = True
+            bf_sup_bv: torch.Tensor = dead_col_bf.unsqueeze(0).expand(int(bf_tgt.shape[0]), v_bf)
+            if eff_layer_masks is not None:
+                bf_valid_bt, bf_l_sup = bekern_full.build_layer_ce_masks(
+                    bf_tgt, eff_layer_masks, vocab_size=v_bf
+                )
+                if post_ps_out is not None:
+                    bf_valid_bt = bf_valid_bt & post_ps_out
+                bf_sup_bv = bf_sup_bv | bf_l_sup
+            else:
+                bf_valid_bt = (bf_tgt != pad_id_bf) & (bf_tgt >= 0) & (bf_tgt < v_bf)
+                if post_ps_out is not None:
+                    bf_valid_bt = bf_valid_bt & post_ps_out
+            if eff_mask_expr is not None:
+                m_expr_bf = (
+                    eff_mask_expr.to(device=out["logits"].device, dtype=torch.bool)
+                    if isinstance(eff_mask_expr, torch.Tensor)
+                    else torch.as_tensor(eff_mask_expr, device=out["logits"].device, dtype=torch.bool)
+                ).view(-1)
+                expr_col_bf = _get_expr_ce_mask_col(v_bf, out["logits"].device)
+                bf_valid_bt = bf_valid_bt & ~(m_expr_bf.unsqueeze(1) & expr_col_bf[safe_t_bf])
+                bf_sup_bv = bf_sup_bv | (m_expr_bf.unsqueeze(1) & expr_col_bf.unsqueeze(0))
+            bf_sup_btv = bf_sup_bv.unsqueeze(1).expand_as(out["logits"])
+            m_logits_bf = out["logits"].float().masked_fill(bf_sup_btv, -1e30)
+            lp_bf = F.log_softmax(m_logits_bf, dim=-1).masked_fill(bf_sup_btv, 0.0)
+            nll_bf = -lp_bf.gather(-1, safe_t_bf.unsqueeze(-1)).squeeze(-1)
+            if ls_bf > 0.0:
+                n_act_bf = (~bf_sup_btv).sum(dim=-1).clamp(min=1).float()
+                per_tok_bf = (1.0 - ls_bf) * nll_bf + ls_bf * (-lp_bf.sum(dim=-1) / n_act_bf)
+            else:
+                per_tok_bf = nll_bf
+            if ce_token_weights is not None:
+                w_bf = ce_token_weights.detach().float()[safe_t_bf] * bf_valid_bt.float()
+            else:
+                w_bf = bf_valid_bt.float()
+            ce_bf = ((per_tok_bf * w_bf).sum() / w_bf.sum().clamp(min=1e-8)).to(dtype=losses["ce_loss"].dtype)
+            losses["loss"] = (losses["loss"] - losses["ce_loss"].detach()) + ce_bf
+            losses["ce_loss"] = ce_bf
 
         # Sub-Shift 3C: continuous [0, 1] soft M-PLM post-denominator unweighted-N_valid CE & MTP-4.
         # Computed ONCE here with zero duplicate CE/MTP autograd nodes.
@@ -4174,6 +4482,16 @@ def forward_and_loss_v2(
                 sw_suppress_btv = (
                     (sw_suppress_btv | expr_sup_sw) if sw_suppress_btv is not None else expr_sup_sw
                 )
+            sw_mtp_suppress_btv = sw_suppress_btv
+            if _is_bf_dead_ce:
+                dead_ids_sw = _get_dead_token_ids(v_sw, pad_id_sw, is_bekern_full=True)
+                if dead_ids_sw:
+                    dead_col_sw = torch.zeros(v_sw, dtype=torch.bool, device=out["logits"].device)
+                    dead_col_sw[list(dead_ids_sw)] = True
+                    dead_sup_sw = dead_col_sw.view(1, 1, v_sw)
+                    sw_suppress_btv = (
+                        (sw_suppress_btv | dead_sup_sw) if sw_suppress_btv is not None else dead_sup_sw
+                    )
             sw_masked_tgt = torch.where(
                 sw_valid_bt, sw_tgt, torch.full_like(sw_tgt, pad_id_sw)
             )
@@ -4257,8 +4575,8 @@ def forward_and_loss_v2(
                     h_tgt = sw_masked_tgt[:, sh:]
                     h_valid = h_tgt != pad_id_sw
                     h_w = sw_out[:, sh:]
-                    if sw_suppress_btv is not None:
-                        h_sup = sw_suppress_btv.expand(h_logits.shape[0], h_logits.shape[1], v_sw)
+                    if sw_mtp_suppress_btv is not None:
+                        h_sup = sw_mtp_suppress_btv.expand(h_logits.shape[0], h_logits.shape[1], v_sw)
                         h_logits = h_logits.masked_fill(h_sup, -1e30)
                         h_lp = F.log_softmax(h_logits, dim=-1).masked_fill(h_sup, 0.0)
                         h_nll = -h_lp.gather(-1, h_tgt.clamp(0, v_sw - 1).unsqueeze(-1)).squeeze(-1)
@@ -4500,7 +4818,8 @@ def forward_and_loss_v2(
             eff_kd_alpha = 0.0
 
         kd_loss = out["logits"].new_zeros(())
-        kd_gate_frac = out["logits"].new_ones((), dtype=torch.float32)
+        kd_gate_frac = out["logits"].new_zeros((), dtype=torch.float32)
+        kd_ran = False
         kd_t_logits_reuse: Optional[torch.Tensor] = None
         ref_m = pseudo_ref_model if pseudo_ref_model is not None else teacher_v1
         use_ema_ref = (pseudo_ref_model is None) and (pseudo_ref_ema is not None)
@@ -4534,6 +4853,7 @@ def forward_and_loss_v2(
                         rel_adv_margin=kd_rel_adv_margin,
                     )
                     used_cache = True
+                    kd_ran = True
                 del c_vals, c_idx, c_mask
             if (not used_cache) and teacher_v1 is not None:
                 active_idx: Optional[torch.Tensor] = None
@@ -4544,7 +4864,7 @@ def forward_and_loss_v2(
                         active_idx = torch.tensor(active_idx_cpu, device=dev, dtype=torch.long)
                 if n_active == 0:
                     kd_loss = out["logits"].new_zeros(())
-                    kd_gate_frac = out["logits"].new_ones((), dtype=torch.float32)
+                    kd_gate_frac = out["logits"].new_zeros((), dtype=torch.float32)
                 else:
                     slice_active = active_idx is not None
                     t_first_param = next(teacher_v1.parameters(), None)
@@ -4678,6 +4998,7 @@ def forward_and_loss_v2(
                         sample_weights=sw_kd,
                         rel_adv_margin=kd_rel_adv_margin,
                     )
+                    kd_ran = True
                     if can_reuse_kd_for_rkl and (not slice_active) and (not t_vocab_smaller):
                         kd_t_logits_reuse = t_logits_inf
                     else:
@@ -4687,6 +5008,7 @@ def forward_and_loss_v2(
 
         losses["kd_loss"] = kd_loss
         losses["kd_gate_frac"] = kd_gate_frac
+        losses["kd_active"] = out["logits"].new_tensor(1.0 if kd_ran else 0.0, dtype=torch.float32)
 
         # EXP-U05 KL-Lock: opt-in Reverse-KL (beta=0.0) against frozen ref (or zero-VRAM EMA shadow)
         # on structural tokens of `real_hw_pseudo` rows so pseudo-label updates cannot drift syntax
@@ -5058,6 +5380,12 @@ def rlvr_grpo_step(
                 step_logits = logits_step[:, -1, :].float()
                 step_logits[:, pad_id] = float("-inf")
                 step_logits[:, bos_id] = float("-inf")
+                if bool(getattr(model.cfg, "bekern_full", False)) or bekern_full.is_bekern_full_vocab_size(
+                    int(step_logits.shape[-1])
+                ):
+                    for _dead_tid in (bekern_full.PREV_STATE_OPEN_ID, bekern_full.PREV_STATE_CLOSE_ID):
+                        if 0 <= _dead_tid < int(step_logits.shape[-1]):
+                            step_logits[:, _dead_tid] = float("-inf")
 
                 raw_log_probs = F.log_softmax(step_logits, dim=-1)
                 scaled_logits = _apply_top_p_filtering(step_logits / temp, float(top_p))
@@ -5727,6 +6055,7 @@ _NON_MUSESCORE_ENGRAVED_MARKERS: Tuple[str, ...] = (
     "dorico",
     "sibelius",
     "finale",
+    "osmd",
 )
 
 
@@ -5910,6 +6239,8 @@ def classify_fullpage_bucket_v2(
         if _is_pseudo_hw_row(img_path, domain):
             return "real_hw_pseudo"
     if split_iter28_buckets:
+        if dom == "pre_engraved" and (eng == "lilypond" or "lilypond" in eng or "lilypond" in p_str):
+            return "non_musescore_engraved"
         if dom == "pre_engraved" or "pre_engraved" in p_str or "nifc_engraved" in p_str:
             return "pre_engraved"
     base = classify_fullpage_bucket(img_path, domain)
@@ -5995,6 +6326,41 @@ def classify_fullpage_bucket_v2(
     return base
 
 
+def parse_max_run_epochs_per_bucket(spec: Any) -> Dict[str, float]:
+    """Parse ``--max-run-epochs-per-bucket`` spec into ``{bucket_name: max_epochs}``.
+
+    Accepts ``""`` / ``"0"`` / ``"0.0"`` (disabled -> ``{}``), a single positive float
+    (``"4.0"`` -> ``{"default": 4.0}``), or comma-separated ``bucket:cap`` pairs
+    (e.g. ``"real_hw_archival:6.0,real_hw_pseudo:2.0,default:4.0"``).
+    """
+    if spec is None:
+        return {}
+    if isinstance(spec, dict):
+        return {str(k).strip().lower(): float(v) for k, v in spec.items() if float(v) > 0.0}
+    raw = str(spec).strip()
+    if not raw or raw in ("0", "0.0", "none", "off", "false"):
+        return {}
+    if ":" not in raw and "," not in raw:
+        val = float(raw)
+        return {"default": val} if val > 0.0 else {}
+    out: Dict[str, float] = {}
+    for item in raw.split(","):
+        item = item.strip()
+        if not item:
+            continue
+        if ":" not in item:
+            val = float(item)
+            if val > 0.0:
+                out["default"] = val
+            continue
+        k_str, v_str = item.split(":", 1)
+        k_norm = k_str.strip().lower()
+        v_f = float(v_str.strip())
+        if k_norm and v_f > 0.0:
+            out[k_norm] = v_f
+    return out
+
+
 class ArchivalStratifiedFullPageSampler(StratifiedFullPageSampler):
     """Stratified full-page sampler supporting v2..v14_iter30 presets."""
 
@@ -6006,6 +6372,8 @@ class ArchivalStratifiedFullPageSampler(StratifiedFullPageSampler):
         preset: str = "v2",
         max_image_repeats: int = 0,
         repeat_cap_exempt_buckets: Optional[Sequence[str]] = None,
+        max_run_epochs_per_bucket: Optional[Any] = None,
+        planned_total_samples: int = 0,
     ) -> None:
         self.num_samples = len(pairs)
         preset_norm = str(preset or "v2").strip().lower()
@@ -6018,10 +6386,13 @@ class ArchivalStratifiedFullPageSampler(StratifiedFullPageSampler):
         self.max_image_repeats = max(0, int(max_image_repeats))
         if repeat_cap_exempt_buckets is not None:
             self.repeat_cap_exempt_buckets = frozenset(repeat_cap_exempt_buckets)
-        elif preset_norm == "v14_iter30":
-            self.repeat_cap_exempt_buckets = frozenset(("real_hw_archival",))
         else:
             self.repeat_cap_exempt_buckets = frozenset()
+        self.max_run_epochs_per_bucket: Dict[str, float] = parse_max_run_epochs_per_bucket(
+            max_run_epochs_per_bucket
+        )
+        self.planned_total_samples: int = max(0, int(planned_total_samples))
+        self.run_epoch_capped_buckets: Dict[str, Tuple[float, float]] = {}
         self._bucket_decks: Dict[str, List[int]] = {}
         self._bucket_cursors: Dict[str, int] = {}
         if weights is not None:
@@ -6141,7 +6512,56 @@ class ArchivalStratifiedFullPageSampler(StratifiedFullPageSampler):
             self.active_weights: Dict[str, float] = {k: 1.0 / max(1, len(non_empty)) for k in non_empty}
         else:
             self.active_weights = {k: v / w_sum for k, v in active.items()}
+        if self.max_run_epochs_per_bucket and self.planned_total_samples > 0 and self.active_weights:
+            self._apply_run_epoch_caps()
         self._finalize_epoch_size()
+
+    def _apply_run_epoch_caps(self) -> None:
+        """Water-fill cap bucket weights so no bucket exceeds its run-level epoch budget."""
+        total_draws = float(self.planned_total_samples)
+        if total_draws <= 0.0:
+            return
+        caps: Dict[str, float] = {}
+        for k in self.active_weights:
+            ep_cap = self.max_run_epochs_per_bucket.get(
+                k, self.max_run_epochs_per_bucket.get("default", 0.0)
+            )
+            if ep_cap > 0.0:
+                n_pool = len(self.buckets.get(k, ()))
+                if n_pool > 0:
+                    caps[k] = min(1.0, (float(ep_cap) * float(n_pool)) / total_draws)
+        if not caps:
+            return
+        orig_w = dict(self.active_weights)
+        cur_w = dict(self.active_weights)
+        locked: set[str] = set()
+        for _ in range(len(cur_w) + 2):
+            excess = 0.0
+            newly_locked = False
+            for k, w in list(cur_w.items()):
+                if k in locked:
+                    continue
+                c = caps.get(k)
+                if c is not None and w > c + 1e-12:
+                    excess += w - c
+                    cur_w[k] = c
+                    locked.add(k)
+                    newly_locked = True
+            if not newly_locked or excess <= 1e-12:
+                break
+            free_keys = [k for k in cur_w if k not in locked]
+            free_sum = sum(cur_w[k] for k in free_keys)
+            if free_sum <= 1e-12:
+                break
+            for k in free_keys:
+                cur_w[k] += excess * (cur_w[k] / free_sum)
+        tot = sum(cur_w.values())
+        if tot > 0.0 and abs(tot - 1.0) > 1e-9:
+            cur_w = {k: v / tot for k, v in cur_w.items()}
+        for k, new_v in cur_w.items():
+            if new_v < orig_w[k] - 1e-9:
+                self.run_epoch_capped_buckets[k] = (orig_w[k], new_v)
+        self.active_weights = cur_w
 
 
 def split_fullpage_train_val_with_hw(
@@ -7123,9 +7543,24 @@ def _build_datasets_and_iters(
                 strat_preset = "v2" if bool(getattr(args, "split_archival_hw", False)) else "v1"
             strat_preset = str(strat_preset).strip().lower()
             if strat_preset in ("v2", "v3", "v4_hw70", "v5_iter16_24k", "v5_iter16b_24k", "v6_hw85", "v7_hw85_full", "v8_iter20_pure", "v9_iter23", "v10_iter24", "v11_iter26", "v12_iter28", "v13_iter29", "v14_iter30"):
+                _planned_total_fp = int(getattr(args, "steps", 0)) * max(1, int(getattr(args, "batch_size", 1))) * max(1, int(getattr(args, "grad_accum", 1)))
                 fp_strat_sampler: Optional[StratifiedFullPageSampler] = ArchivalStratifiedFullPageSampler(
-                    fp_tr, preset=strat_preset, max_image_repeats=max_image_repeats
+                    fp_tr,
+                    preset=strat_preset,
+                    max_image_repeats=max_image_repeats,
+                    max_run_epochs_per_bucket=getattr(args, "max_run_epochs_per_bucket", "0.0"),
+                    planned_total_samples=_planned_total_fp,
                 )
+                if getattr(fp_strat_sampler, "run_epoch_capped_buckets", None):
+                    _rec_str = {
+                        k: f"{v[0]:.3f}->{v[1]:.3f}"
+                        for k, v in fp_strat_sampler.run_epoch_capped_buckets.items()
+                    }
+                    print(
+                        f"[UniOMRv2 data] max_run_epochs_per_bucket applied "
+                        f"(planned_samples={_planned_total_fp}): {_rec_str}",
+                        flush=True,
+                    )
             else:
                 fp_strat_sampler = StratifiedFullPageSampler(fp_tr, max_image_repeats=max_image_repeats)
             b_counts = fp_strat_sampler.bucket_counts()
@@ -7905,6 +8340,10 @@ def run_train_v2(args: argparse.Namespace) -> Dict[str, Any]:
         )
 
     muon_weight_decay = getattr(args, "muon_weight_decay", 0.03)
+    muon_cooldown_wd = float(getattr(args, "muon_cooldown_weight_decay", 0.005))
+    lm_head_weight_decay = getattr(args, "lm_head_weight_decay", 0.05)
+    lm_head_max_sigma = float(getattr(args, "lm_head_max_sigma", 25.0))
+    cautious_muon = bool(getattr(args, "cautious_muon", True))
     adamw_beta2 = float(getattr(args, "adamw_beta2", 0.98))
     opt = build_optimizer_v2(
         model,
@@ -7922,6 +8361,12 @@ def run_train_v2(args: argparse.Namespace) -> Dict[str, Any]:
             and (not sys.platform.startswith("win"))
         ),
         pos2d_lr_scale=float(getattr(args, "pos2d_lr_scale", 1.0)),
+        cautious_muon=cautious_muon,
+        lm_head_weight_decay=lm_head_weight_decay,
+        backbone_lr_scale=float(getattr(args, "backbone_lr_scale", 1.0)),
+        encoder_lr_scale=float(getattr(args, "encoder_lr_scale", 1.0)),
+        early_dec_lr_scale=float(getattr(args, "early_dec_lr_scale", 1.0)),
+        backbone_weight_decay=getattr(args, "backbone_weight_decay", None),
     )
 
     steps = min(args.steps, 2) if args.dry_run else int(args.steps)
@@ -8634,8 +9079,10 @@ def run_train_v2(args: argparse.Namespace) -> Dict[str, Any]:
         "saliency_loss",
         "train_ink_recall",
         "sys_y_loss",
+        "sys_count_loss",
         "stroke_hog_loss",
         "text_aux_loss",
+        "text_gate_loss",
         "bd3_repair_loss",
         "kd_loss",
         "kd_gate_frac",
@@ -8644,6 +9091,51 @@ def run_train_v2(args: argparse.Namespace) -> Dict[str, Any]:
         "cross_style_kl_loss",
         "logit_z_loss",
     )
+    _kd_gate_acc_idx = _acc_keys.index("kd_gate_frac")
+    aux_cooldown_decay = bool(getattr(args, "aux_cooldown_decay", True))
+    ce_inv_freq_gamma = float(getattr(args, "ce_inv_freq_gamma", 0.0) or 0.0)
+    ce_inv_freq_weights: Optional[torch.Tensor] = None
+    if ce_inv_freq_gamma > 0.0 and fp_train_ds is not None and len(fp_train_ds) > 0:
+        _v_if = int(getattr(cfg, "vocab_size", VOCAB_SIZE))
+        _tok_counts = torch.zeros(_v_if, dtype=torch.long)
+        _is_bf_if = bool(getattr(cfg, "bekern_full", False))
+        _tok2id_if = bekern_full.FULL_TOKEN_TO_ID if _is_bf_if else data.TOKEN_TO_ID
+        _pairs_if = getattr(fp_train_ds, "pairs", ()) or ()
+        _n_scan = min(len(_pairs_if), 4000)
+        _step_scan = max(1, len(_pairs_if) // max(1, _n_scan))
+        for _pi in range(0, len(_pairs_if), _step_scan):
+            _ent = _pairs_if[_pi]
+            _bks = _ent.get("bekerns") if isinstance(_ent, dict) else (_ent[1] if len(_ent) > 1 else None)
+            if not _bks:
+                continue
+            for _bk_item in (_bks if isinstance(_bks, (list, tuple)) else [_bks]):
+                _txt = ""
+                if isinstance(_bk_item, Path) and _bk_item.is_file():
+                    try:
+                        _txt = _bk_item.read_text(encoding="utf-8", errors="replace")
+                    except Exception:
+                        _txt = ""
+                elif isinstance(_bk_item, str):
+                    if os.path.isfile(_bk_item):
+                        try:
+                            _txt = Path(_bk_item).read_text(encoding="utf-8", errors="replace")
+                        except Exception:
+                            _txt = ""
+                    else:
+                        _txt = _bk_item
+                for _t in _txt.split():
+                    _tid = _tok2id_if.get(_t)
+                    if _tid is not None and 0 <= int(_tid) < _v_if:
+                        _tok_counts[int(_tid)] += 1
+        ce_inv_freq_weights = build_inv_freq_token_weights(
+            _tok_counts, gamma=ce_inv_freq_gamma, max_weight=3.5, device=device, dtype=torch.float32
+        )
+        print(
+            f"[UniOMRv2 data] ce_inv_freq_weights enabled (gamma={ce_inv_freq_gamma:.2f}, "
+            f"active_vocab={int((_tok_counts > 0).sum().item())}/{_v_if}, "
+            f"min={float(ce_inv_freq_weights.min().item()):.2f}, max={float(ce_inv_freq_weights.max().item()):.2f})",
+            flush=True,
+        )
     pending_history_meta: List[Tuple[int, str, float, float, int, int]] = []
     pending_history_vals: List[torch.Tensor] = []
     pending_history_gn: List[torch.Tensor] = []
@@ -8879,6 +9371,25 @@ def run_train_v2(args: argparse.Namespace) -> Dict[str, Any]:
                 cur_lr = cur_lr * float(online_hpo.knobs["lr_mult"])
             lr_scale = cur_lr / max(1e-12, float(args.lr))
             opt.set_lr(lr_scale)
+            if opt.mode == "muon+adamw" and muon_cooldown_wd >= 0.0:
+                cur_muon_wd = compute_muon_wd_for_step(
+                    step=step,
+                    total_steps=steps,
+                    warmup_steps=int(args.warmup_steps),
+                    base_wd=_eff_muon_wd,
+                    cooldown_wd=muon_cooldown_wd,
+                    schedule=str(args.lr_schedule),
+                    wsd_decay_frac=float(args.wsd_decay_frac),
+                )
+                opt.set_muon_weight_decay(cur_muon_wd)
+            cur_sys_aux_scale, cur_text_aux_scale = compute_aux_cooldown_scales(
+                step=step,
+                total_steps=steps,
+                warmup_steps=int(args.warmup_steps),
+                schedule=str(args.lr_schedule),
+                wsd_decay_frac=float(args.wsd_decay_frac),
+                enabled=aux_cooldown_decay,
+            )
 
             kd_stop_frac = float(getattr(args, "kd_stop_frac", 1.0))
             stop_frac_step = (
@@ -8927,6 +9438,8 @@ def run_train_v2(args: argparse.Namespace) -> Dict[str, Any]:
             opt.zero_grad(set_to_none=True)
             # Accumulate loss scalars on-device to avoid per-micro-batch GPU-CPU sync stalls.
             acc_t = torch.zeros(len(_acc_keys), device=device, dtype=torch.float32)
+            kd_gate_num = torch.zeros((), device=device, dtype=torch.float32)
+            kd_gate_den = torch.zeros((), device=device, dtype=torch.float32)
             last_n_in = 0
             last_n_out = 0
             last_kind = args.curriculum
@@ -9042,9 +9555,9 @@ def run_train_v2(args: argparse.Namespace) -> Dict[str, Any]:
                         kind=kind,
                         mtp_loss_weight=float(args.mtp_loss_weight),
                         saliency_loss_weight=float(args.saliency_loss_weight),
-                        sys_y_loss_weight=float(args.sys_y_loss_weight),
+                        sys_y_loss_weight=float(args.sys_y_loss_weight) * cur_sys_aux_scale,
                         use_sys_y_aux=bool(args.use_sys_y_aux),
-                        sys_count_loss_weight=float(args.sys_count_loss_weight),
+                        sys_count_loss_weight=float(args.sys_count_loss_weight) * cur_sys_aux_scale,
                         sys_staff_bar_loss_weight=float(getattr(args, "sys_staff_bar_weight", 0.15)),
                         staff_seg_loss_weight=float(args.staff_seg_loss_weight),
                         stroke_hog_weight=float(args.stroke_hog_weight),
@@ -9053,7 +9566,13 @@ def run_train_v2(args: argparse.Namespace) -> Dict[str, Any]:
                         expr_token_loss_weight=expr_token_loss_weight,
                         struct_token_loss_weight=struct_token_loss_weight,
                         logit_z_loss_weight=float(getattr(args, "logit_z_loss_weight", 0.0)),
-                        text_aux_loss_weight=text_aux_loss_weight,
+                        text_aux_loss_weight=(
+                            float(text_aux_loss_weight) * cur_text_aux_scale
+                            if text_aux_loss_weight is not None
+                            else None
+                        ),
+                        text_gate_loss_weight=0.1 * cur_text_aux_scale,
+                        ce_inv_freq_weights=ce_inv_freq_weights,
                         bd3_repair_weight=float(getattr(args, "bd3_repair_weight", 0.0)),
                         bd3_n_views=int(getattr(args, "bd3_n_views", 2)),
                         layer_masks=batch_layer_masks,
@@ -9090,6 +9609,9 @@ def run_train_v2(args: argparse.Namespace) -> Dict[str, Any]:
                             ),
                             alpha=micro_w,
                         )
+                        kd_act_t = losses.get("kd_active", zero_s).detach().float()
+                        kd_gate_num.add_(losses.get("kd_gate_frac", zero_s).detach().float() * kd_act_t, alpha=micro_w)
+                        kd_gate_den.add_(kd_act_t, alpha=micro_w)
                     rinfo = out["router_info"]
                     last_n_in = int(rinfo["n_in"])
                     last_n_out = int(rinfo["n_out"])
@@ -9125,6 +9647,12 @@ def run_train_v2(args: argparse.Namespace) -> Dict[str, Any]:
                 if _g_list:
                     torch._foreach_mul_(_g_list, _renorm)
                 acc_t.mul_(_renorm)
+            with torch.no_grad():
+                acc_t[_kd_gate_acc_idx] = torch.where(
+                    kd_gate_den > 0.0,
+                    kd_gate_num / kd_gate_den.clamp(min=1e-8),
+                    zero_gn_scalar_t,
+                )
 
             skipped_step = oom_hit
             gn_step_t = zero_gn_pair_t
@@ -9171,6 +9699,8 @@ def run_train_v2(args: argparse.Namespace) -> Dict[str, Any]:
                     prose_grad_scaler.update()
                 else:
                     opt.step()
+                if lm_head_max_sigma > 0.0:
+                    clamp_lm_head_spectral_norm_(model, max_sigma=lm_head_max_sigma, n_iters=1)
                 opt.zero_grad(set_to_none=True)
                 if bekern_stage == 1:
                     restore_bekern_full_stage1_frozen_slices(model)
@@ -9806,8 +10336,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--channels-last", action="store_true", help="Use channels_last on backbone")
     p.add_argument("--no-cudnn", action="store_true", help="Disable cuDNN (avoids cuDNN 9.10 33x conv plan recompilation stall on variable HxW shapes on Windows)")
     p.add_argument("--dropout", type=float, default=0.1)
-    p.add_argument("--mixstyle-prob", type=float, default=0.3)
-    p.add_argument("--tok-dropout", type=float, default=0.05)
+    p.add_argument("--mixstyle-prob", type=float, default=0.30)
+    p.add_argument("--tok-dropout", type=float, default=0.12)
     p.add_argument(
         "--reg-cooldown-decay",
         action="store_true",
@@ -10015,12 +10545,66 @@ def build_arg_parser() -> argparse.ArgumentParser:
         default=1.0,
         help="LR multiplier for encoder.pos2d_proj parameters (default 1.0 = unchanged; e.g. 0.25)",
     )
-    p.add_argument("--weight-decay", type=float, default=0.01)
+    p.add_argument(
+        "--backbone-lr-scale",
+        type=float,
+        default=1.0,
+        help="Discriminative LR multiplier for backbone.* parameters (default 1.0; recommended 0.25 for warm-start SFT)",
+    )
+    p.add_argument(
+        "--encoder-lr-scale",
+        type=float,
+        default=1.0,
+        help="Discriminative LR multiplier for encoder.* / deepstack_fusions.* parameters (default 1.0; recommended 0.35 for warm-start SFT)",
+    )
+    p.add_argument(
+        "--early-dec-lr-scale",
+        type=float,
+        default=1.0,
+        help="Discriminative LR multiplier for early half of dec_layers.* parameters (default 1.0; recommended 0.60 for warm-start SFT)",
+    )
+    p.add_argument("--weight-decay", type=float, default=0.04)
+    p.add_argument(
+        "--lm-head-weight-decay",
+        type=float,
+        default=0.05,
+        help="Dedicated AdamW weight decay for lm_head.weight (default 0.05)",
+    )
+    p.add_argument(
+        "--lm-head-max-sigma",
+        type=float,
+        default=25.0,
+        help="1-step power-iteration spectral-norm clamp on lm_head.weight after opt.step() (default 25.0; <= 0 disables)",
+    )
+    p.add_argument(
+        "--backbone-weight-decay",
+        type=float,
+        default=None,
+        help="Optional dedicated AdamW weight decay for backbone.* parameters (default None = use --weight-decay; recommended 0.03)",
+    )
     p.add_argument(
         "--muon-weight-decay",
         type=float,
         default=0.03,
         help="Decoupled weight decay for Muon 2D Transformer matrices (default 0.03)",
+    )
+    p.add_argument(
+        "--muon-cooldown-weight-decay",
+        type=float,
+        default=0.005,
+        help="Target Muon weight decay at end of WSD cooldown (linear anneal from --muon-weight-decay; < 0 disables; default 0.005)",
+    )
+    p.add_argument(
+        "--cautious-muon",
+        action="store_true",
+        default=True,
+        help="Enable Cautious Muon sign-agreement update masking (default: True)",
+    )
+    p.add_argument(
+        "--no-cautious-muon",
+        dest="cautious_muon",
+        action="store_false",
+        help="Disable Cautious Muon masking (use raw Newton-Schulz orthogonalized updates)",
     )
     p.add_argument(
         "--adamw-beta2",
@@ -10148,7 +10732,25 @@ def build_arg_parser() -> argparse.ArgumentParser:
         default=2,
         help="Number of complementary masked views per step for BD3 repair loss (default: 2)",
     )
-    p.add_argument("--label-smoothing", type=float, default=0.0)
+    p.add_argument("--label-smoothing", type=float, default=0.03)
+    p.add_argument(
+        "--ce-inv-freq-gamma",
+        type=float,
+        default=0.0,
+        help="Opt-in power-law inverse-frequency CE token weights (p_ref/p_tok)^gamma capped at 3.5x (default 0.0 = off; recommended 0.25 for iter32)",
+    )
+    p.add_argument(
+        "--aux-cooldown-decay",
+        action="store_true",
+        default=True,
+        help="Linearly decay sys_y/sys_count to 0.1x and text_aux/text_gate to 0.2x during WSD cooldown (default: True)",
+    )
+    p.add_argument(
+        "--no-aux-cooldown-decay",
+        dest="aux_cooldown_decay",
+        action="store_false",
+        help="Disable WSD cooldown decay of auxiliary loss weights",
+    )
     p.add_argument(
         "--state-token-loss-weight",
         type=float,
@@ -10170,8 +10772,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument(
         "--logit-z-loss-weight",
         type=float,
-        default=1e-4,
-        help="PaLM/ST-MoE logit z-loss weight over valid LM target positions (default 1e-4; 0.0 = disabled)",
+        default=1e-5,
+        help="PaLM/ST-MoE logit z-loss weight over valid LM target positions (default 1e-5; 0.0 = disabled)",
     )
     p.add_argument("--cass-prob", "--cass-prob-start", dest="cass_prob", type=float, default=0.0)
     p.add_argument(
@@ -10214,12 +10816,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
     )
     p.add_argument("--qat-int4-last-frac", type=float, default=0.15)
     p.add_argument("--qat-int4-block-size", type=int, default=32)
-    p.add_argument("--gpu-ema-decay", type=float, default=0.997)
+    p.add_argument("--gpu-ema-decay", type=float, default=0.9985)
     p.add_argument(
         "--gpu-ema-cooldown-decay",
         type=float,
-        default=0.990,
-        help="Target EMA decay at end of WSD cooldown (linear anneal from --gpu-ema-decay; <= 0 disables)",
+        default=0.0,
+        help="Target EMA decay at end of WSD cooldown (linear anneal from --gpu-ema-decay; <= 0 disables; default 0.0)",
     )
     p.add_argument(
         "--gpu-ema-warmup",
@@ -10382,6 +10984,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
         type=int,
         default=0,
         help="Opt-in VARIANCE.md §5.1 post-sampler per-epoch unique-image repeat cap (0 = off; 4 for VARIANCE.md v3)",
+    )
+    p.add_argument(
+        "--max-run-epochs-per-bucket",
+        type=str,
+        default="0.0",
+        help="Opt-in run-level epoch cap per bucket scaling bucket quotas (default '0.0' = off; e.g. 'real_hw_archival:6.0,real_hw_pseudo:2.0,default:4.0')",
     )
     p.add_argument(
         "--rism-style-dir",

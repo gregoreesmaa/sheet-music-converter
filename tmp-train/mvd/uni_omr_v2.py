@@ -324,6 +324,68 @@ _DEVICE_VRAM_GB_CACHE: Dict[int, float] = {}
 _VALID_MUSIC_BODY_CACHE: Dict[Tuple[torch.device, torch.dtype], torch.Tensor] = {}
 _TEXT_OPEN_LUT_CACHE: Dict[Tuple[int, torch.device], torch.Tensor] = {}
 _POS_WEIGHT_CACHE: Dict[Tuple[float, torch.device], torch.Tensor] = {}
+_PLAUSIBLE_TOK_LUT_CACHE: Dict[
+    Tuple[int, torch.device],
+    Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor],
+] = {}
+
+
+def _drop_path(x: torch.Tensor, drop_prob: float, training: bool) -> torch.Tensor:
+    """Per-sample stochastic depth (DropPath) with zero parameters and zero eval overhead."""
+    if (not training) or drop_prob <= 0.0:
+        return x
+    keep_prob = 1.0 - float(drop_prob)
+    shape = (x.shape[0],) + (1,) * (x.ndim - 1)
+    mask = x.new_empty(shape).bernoulli_(keep_prob)
+    if keep_prob > 0.0:
+        mask.div_(keep_prob)
+    return x * mask
+
+
+def _get_plausible_tok_luts(
+    vocab_size: int, device: torch.device
+) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Return device-cached LUTs for class-preserving plausible pitch/duration perturbations."""
+    key = (int(vocab_size), device)
+    cached = _PLAUSIBLE_TOK_LUT_CACHE.get(key)
+    if cached is not None:
+        return cached
+    v = int(vocab_size)
+    ident = torch.arange(v, device=device, dtype=torch.long)
+    is_pitch = torch.zeros(v, device=device, dtype=torch.bool)
+    pitch_prev = ident.clone()
+    pitch_next = ident.clone()
+    is_dur = torch.zeros(v, device=device, dtype=torch.bool)
+    dur_prev = ident.clone()
+    dur_next = ident.clone()
+
+    t2i = bekern_full.FULL_TOKEN_TO_ID
+    step_ids = [t2i[s] for s in ("A", "B", "C", "D", "E", "F", "G") if s in t2i and t2i[s] < v]
+    if len(step_ids) >= 2:
+        n_s = len(step_ids)
+        for i, tid in enumerate(step_ids):
+            is_pitch[tid] = True
+            pitch_prev[tid] = step_ids[(i - 1) % n_s]
+            pitch_next[tid] = step_ids[(i + 1) % n_s]
+    oct_ids = [t2i[str(o)] for o in range(9) if str(o) in t2i and t2i[str(o)] < v]
+    if len(oct_ids) >= 2:
+        n_o = len(oct_ids)
+        for i, tid in enumerate(oct_ids):
+            is_pitch[tid] = True
+            pitch_prev[tid] = oct_ids[i - 1] if i > 0 else oct_ids[1]
+            pitch_next[tid] = oct_ids[i + 1] if i + 1 < n_o else oct_ids[n_o - 2]
+    dur_names = ("breve", "whole", "half", "quarter", "eighth", "16th", "32nd", "64th")
+    dur_ids = [t2i[d] for d in dur_names if d in t2i and t2i[d] < v]
+    if len(dur_ids) >= 2:
+        n_d = len(dur_ids)
+        for i, tid in enumerate(dur_ids):
+            is_dur[tid] = True
+            dur_prev[tid] = dur_ids[i - 1] if i > 0 else dur_ids[1]
+            dur_next[tid] = dur_ids[i + 1] if i + 1 < n_d else dur_ids[n_d - 2]
+
+    val = (is_pitch, pitch_prev, pitch_next, is_dur, dur_prev, dur_next)
+    _PLAUSIBLE_TOK_LUT_CACHE[key] = val
+    return val
 
 
 def _get_valid_music_body_pool(device: torch.device, dtype: torch.dtype) -> torch.Tensor:
@@ -435,9 +497,10 @@ def _sdpa(
     is_causal: bool = False,
     enable_gqa: bool = False,
     scale: Optional[float] = None,
+    dropout_p: float = 0.0,
 ) -> torch.Tensor:
     """SDPA wrapper: cuDNN (Hopper+) -> FlashAttention-2 -> CUTLASS on Linux, CUTLASS on Windows."""
-    sdpa_kwargs: Dict[str, Any] = dict(attn_mask=attn_mask, dropout_p=0.0, is_causal=is_causal)
+    sdpa_kwargs: Dict[str, Any] = dict(attn_mask=attn_mask, dropout_p=float(dropout_p), is_causal=is_causal)
     if enable_gqa:
         sdpa_kwargs["enable_gqa"] = True
     if scale is not None:
@@ -546,7 +609,7 @@ class UniOMRv2Config:
     use_text_aux_head: bool = False
     text_vocab_size: int = 0
     mode_gate_conf_thresh: float = 0.75
-    text_mode_gate_pos_weight: float = 32.0
+    text_mode_gate_pos_weight: float = 8.0
 
     # Iter 17 EXP-ARCH-02: opt-in anisotropic 1x2 patch merger (/8 vertical x /16 horizontal)
     aniso_patch_merger: bool = False
@@ -592,6 +655,14 @@ class UniOMRv2Config:
     # Phase 4: opt-in 11-class ProseLayoutHead on encoder p3.detach() + Two-Gear scale embeddings (default False for parity)
     use_prose_layout_head: bool = False
     use_scale_id_emb: bool = False
+
+    # Anti-overfitting training-only regularizers (zero state_dict change, zero eval/ONNX overhead)
+    coord_dropout: float = 0.10
+    backbone_drop_path: float = 0.10
+    p2_pack_drop_prob: float = 0.20
+    p2_lateral_drop_prob: float = 0.10
+    sa_attn_dropout: float = 0.10
+    detach_text_aux_kvs: bool = True
 
     # Model iteration number: bump on EVERY model change. Stamped into every
     # checkpoint; --resume refuses cross-iteration continuation (warm-start
@@ -690,6 +761,12 @@ class UniOMRv2Config:
         if _j_lo <= 0.0 or _j_hi < _j_lo:
             raise ValueError(f"adaptive_k_train_jitter must satisfy 0 < lo <= hi, got {self.adaptive_k_train_jitter}")
         self.adaptive_k_train_jitter = (_j_lo, _j_hi)
+        self.coord_dropout = float(max(0.0, min(1.0, self.coord_dropout)))
+        self.backbone_drop_path = float(max(0.0, min(1.0, self.backbone_drop_path)))
+        self.p2_pack_drop_prob = float(max(0.0, min(1.0, self.p2_pack_drop_prob)))
+        self.p2_lateral_drop_prob = float(max(0.0, min(1.0, self.p2_lateral_drop_prob)))
+        self.sa_attn_dropout = float(max(0.0, min(1.0, self.sa_attn_dropout)))
+        self.detach_text_aux_kvs = bool(self.detach_text_aux_kvs)
 
     def resolved_pad_id(self) -> int:
         """Return explicit ``pad_id`` if set, else bekern-full/legacy fallback."""
@@ -1060,7 +1137,13 @@ class AnisotropicMusicBlock(nn.Module):
     Concatenated before GroupNorm + pointwise ``pw1 -> GELU -> pw2`` inverted bottleneck.
     """
 
-    def __init__(self, channels: int, expand_ratio: float = 2.0, max_groups: int = 16) -> None:
+    def __init__(
+        self,
+        channels: int,
+        expand_ratio: float = 2.0,
+        max_groups: int = 16,
+        drop_path: float = 0.0,
+    ) -> None:
         super().__init__()
         if channels < 4:
             raise ValueError(f"AnisotropicMusicBlock requires channels >= 4, got {channels}")
@@ -1068,6 +1151,7 @@ class AnisotropicMusicBlock(nn.Module):
         hidden = max(channels, int(round(channels * expand_ratio)))
         c4 = channels // 4
         self.split_sizes: Tuple[int, int, int, int] = (c4, c4, c4, channels - 3 * c4)
+        self.drop_path: float = float(max(0.0, min(1.0, drop_path)))
 
         self.dw_horiz = nn.Conv2d(c4, c4, kernel_size=(1, 9), padding=(0, 4), groups=c4, bias=False)
         self.dw_vert = nn.Conv2d(c4, c4, kernel_size=(9, 1), padding=(4, 0), groups=c4, bias=False)
@@ -1084,6 +1168,8 @@ class AnisotropicMusicBlock(nn.Module):
         h = self.gn1(h)
         h = self.pw2(F.gelu(self.pw1(h)))
         h = self.gn2(h)
+        if self.training and self.drop_path > 0.0:
+            h = _drop_path(h, self.drop_path, True)
         return F.silu(x + h, inplace=True)
 
 
@@ -1095,6 +1181,7 @@ class _AnisoStage(nn.Module):
         n_blocks: int,
         stride: int = 2,
         expand_ratio: float = 2.0,
+        drop_path_rates: Optional[Sequence[float]] = None,
     ) -> None:
         super().__init__()
         g = _group_count(out_ch, 16)
@@ -1103,8 +1190,12 @@ class _AnisoStage(nn.Module):
             GroupNorm(g, out_ch),
             nn.SiLU(inplace=True),
         )
+        rates = list(drop_path_rates) if drop_path_rates is not None else [0.0] * n_blocks
         self.blocks = nn.Sequential(
-            *[AnisotropicMusicBlock(out_ch, expand_ratio=expand_ratio) for _ in range(n_blocks)]
+            *[
+                AnisotropicMusicBlock(out_ch, expand_ratio=expand_ratio, drop_path=rates[i])
+                for i in range(n_blocks)
+            ]
         )
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
@@ -1347,6 +1438,8 @@ class AnisotropicMusicBackbone(nn.Module):
         rectifier_hidden: int = 64,
         rectifier_max_disp: float = 0.06,
         grad_checkpoint: bool = False,
+        drop_path_rate: float = 0.0,
+        p2_lateral_drop_prob: float = 0.0,
     ) -> None:
         super().__init__()
         c1, c2, c3, c4 = channels
@@ -1359,11 +1452,27 @@ class AnisotropicMusicBackbone(nn.Module):
         self.p2_ch = c2
         self.p3_ch = c3
         self.grad_checkpoint = bool(grad_checkpoint)
+        self.p2_lateral_drop_prob: float = float(max(0.0, min(1.0, p2_lateral_drop_prob)))
 
-        self.stage1 = _AnisoStage(3, c1, n_blocks=n1, stride=2, expand_ratio=se[0])
-        self.stage2 = _AnisoStage(c1, c2, n_blocks=n2, stride=2, expand_ratio=se[1])
-        self.stage3 = _AnisoStage(c2, c3, n_blocks=n3, stride=2, expand_ratio=se[2])
-        self.stage4 = _AnisoStage(c3, c4, n_blocks=n4, stride=1, expand_ratio=se[3])
+        dp_max = float(max(0.0, min(1.0, drop_path_rate)))
+        n_deep = n2 + n3 + n4
+        if dp_max > 0.0 and n_deep > 0:
+            dp_start = min(0.02, dp_max)
+            if n_deep == 1:
+                deep_rates = [dp_max]
+            else:
+                deep_rates = [dp_start + (dp_max - dp_start) * (i / (n_deep - 1)) for i in range(n_deep)]
+        else:
+            deep_rates = [0.0] * n_deep
+
+        self.stage1 = _AnisoStage(3, c1, n_blocks=n1, stride=2, expand_ratio=se[0], drop_path_rates=[0.0] * n1)
+        self.stage2 = _AnisoStage(c1, c2, n_blocks=n2, stride=2, expand_ratio=se[1], drop_path_rates=deep_rates[:n2])
+        self.stage3 = _AnisoStage(
+            c2, c3, n_blocks=n3, stride=2, expand_ratio=se[2], drop_path_rates=deep_rates[n2 : n2 + n3]
+        )
+        self.stage4 = _AnisoStage(
+            c3, c4, n_blocks=n4, stride=1, expand_ratio=se[3], drop_path_rates=deep_rates[n2 + n3 :]
+        )
 
         self.p2_unshuffle = nn.PixelUnshuffle(2)
         self.p2_to_p3 = _P2LateralFuse(c2, c3)
@@ -1398,9 +1507,15 @@ class AnisotropicMusicBackbone(nn.Module):
             self._last_rect_dy = rect_dy
         else:
             self._last_rect_dy = None
-        p3 = p3 + self.p2_to_p3(p2_unshuffled, (p3.shape[2], p3.shape[3]))
+        lat_p3 = self.p2_to_p3(p2_unshuffled, (p3.shape[2], p3.shape[3]))
+        if self.training and self.p2_lateral_drop_prob > 0.0:
+            lat_p3 = _drop_path(lat_p3, self.p2_lateral_drop_prob, True)
+        p3 = p3 + lat_p3
         p4 = _ckpt_call(self.stage4, self.stage4, p3) if use_ckpt else self.stage4(p3)                 # /8
-        p4 = p4 + self.p2_to_p4(p2_unshuffled, (p4.shape[2], p4.shape[3]))
+        lat_p4 = self.p2_to_p4(p2_unshuffled, (p4.shape[2], p4.shape[3]))
+        if self.training and self.p2_lateral_drop_prob > 0.0:
+            lat_p4 = _drop_path(lat_p4, self.p2_lateral_drop_prob, True)
+        p4 = p4 + lat_p4
         out = self.out_norm(self.proj(p4))
         if return_pyramid:
             return out, p2, p3
@@ -1556,12 +1671,15 @@ class AspectNormalizedRoPE2D(nn.Module):
         is_full_grid: bool = False,
         kept_idx_ext: Optional[torch.Tensor] = None,
         y_range_norm: Optional[torch.Tensor] = None,
+        coord_jitter: Optional[Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]] = None,
     ) -> Tuple[torch.Tensor, torch.Tensor]:
         """Fast cached 2D-RoPE lookup for router-indexed grid tokens (exact parity with ``forward``)."""
-        if (self.training and self.rope_jitter > 0.0) or (y_range_norm is not None):
+        if (self.training and self.rope_jitter > 0.0) or (y_range_norm is not None) or (coord_jitter is not None):
             if coords is None:
-                raise ValueError("coords must be provided when rope_jitter > 0 or y_range_norm is set")
-            return self.forward(coords, grid_hw=grid_hw, dtype=dtype, y_range_norm=y_range_norm)
+                raise ValueError("coords must be provided when rope_jitter > 0, y_range_norm, or coord_jitter is set")
+            return self.forward(
+                coords, grid_hw=grid_hw, dtype=dtype, y_range_norm=y_range_norm, coord_jitter=coord_jitter
+            )
         h_p, w_p = int(grid_hw[0]), int(grid_hw[1])
         cos_ext, sin_ext = self._get_grid_cos_sin(h_p, w_p, kept_idx.device, dtype)
         B = kept_idx.shape[0]
@@ -1588,6 +1706,7 @@ class AspectNormalizedRoPE2D(nn.Module):
         grid_hw: Tuple[int, int],
         dtype: torch.dtype,
         y_range_norm: Optional[torch.Tensor] = None,
+        coord_jitter: Optional[Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]] = None,
     ) -> Tuple[torch.Tensor, torch.Tensor]:
         h_p, w_p = int(grid_hw[0]), int(grid_hw[1])
         inv_f = (
@@ -1607,7 +1726,11 @@ class AspectNormalizedRoPE2D(nn.Module):
                 y0 = yr[:, 0].view((-1,) + (1,) * (y_norm.ndim - 1))
                 y1 = yr[:, 1].view((-1,) + (1,) * (y_norm.ndim - 1))
             y_norm = y0 + y_norm * (y1 - y0)
-        if self.training and self.rope_jitter > 0.0:
+        if coord_jitter is not None:
+            scale_y, scale_x, shift_y, shift_x = coord_jitter
+            y_norm = y_norm * scale_y + shift_y
+            x_norm = x_norm * scale_x + shift_x
+        elif self.training and self.rope_jitter > 0.0:
             j = self.rope_jitter
             if y_norm.ndim >= 2:
                 bcast_shape = (y_norm.shape[0],) + (1,) * (y_norm.ndim - 1)
@@ -1734,12 +1857,13 @@ class PatchMerger1x2(nn.Module):
     fuses them into the merged ``/8 x /16`` tokens with **0 extra memory tokens**.
     """
 
-    def __init__(self, d_model: int, p2_channels: int = 0) -> None:
+    def __init__(self, d_model: int, p2_channels: int = 0, p2_pack_drop_prob: float = 0.0) -> None:
         super().__init__()
         self.norm = RMSNorm(d_model)
         self.fc1 = nn.Linear(d_model * 2, d_model, bias=False)
         self.fc2 = nn.Linear(d_model, d_model, bias=False)
         self.p2_channels = int(p2_channels)
+        self.p2_pack_drop_prob: float = float(max(0.0, min(1.0, p2_pack_drop_prob)))
         if self.p2_channels > 0:
             self.p2_norm: Optional[RMSNorm] = RMSNorm(self.p2_channels * 2)
             self.p2_proj: Optional[nn.Linear] = nn.Linear(self.p2_channels * 2, d_model, bias=False)
@@ -1778,7 +1902,10 @@ class PatchMerger1x2(nn.Module):
             p2_packed = torch.cat(
                 [p2_aligned[:, :, 0::2, :], p2_aligned[:, :, 1::2, :]], dim=1
             ).permute(0, 2, 3, 1)
-            out = out + self.p2_proj(self.p2_norm(p2_packed))
+            p2_delta = self.p2_proj(self.p2_norm(p2_packed))
+            if self.training and self.p2_pack_drop_prob > 0.0:
+                p2_delta = _drop_path(p2_delta, self.p2_pack_drop_prob, True)
+            out = out + p2_delta
         return out
 
 
@@ -2664,8 +2791,15 @@ class HybridAxialMergerEncoder(nn.Module):
         aniso_merger = bool(getattr(cfg, "aniso_patch_merger", False))
         p2_pack = bool(getattr(cfg, "p2_subpatch_pack", False))
         p2_ch = int(cfg.backbone_channels[1]) if (aniso_merger and p2_pack) else 0
+        self.coord_dropout: float = float(max(0.0, min(1.0, getattr(cfg, "coord_dropout", 0.0))))
         self.patch_merger: nn.Module = (
-            PatchMerger1x2(d_model, p2_channels=p2_ch) if aniso_merger else PatchMerger2x2(d_model)
+            PatchMerger1x2(
+                d_model,
+                p2_channels=p2_ch,
+                p2_pack_drop_prob=float(getattr(cfg, "p2_pack_drop_prob", 0.0)),
+            )
+            if aniso_merger
+            else PatchMerger2x2(d_model)
         )
         self.router = InkTokenRouterV2(
             d_model=d_model,
@@ -2815,6 +2949,7 @@ class HybridAxialMergerEncoder(nn.Module):
         grid_hw: Tuple[int, int],
         dtype: torch.dtype,
         y_range_norm: Optional[torch.Tensor] = None,
+        coord_jitter: Optional[Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]] = None,
     ) -> torch.Tensor:
         d = self.cfg.d_model
         q = d // 4
@@ -2833,6 +2968,10 @@ class HybridAxialMergerEncoder(nn.Module):
                 y0 = yr[:, 0].view((-1,) + (1,) * (y_norm.ndim - 1))
                 y1 = yr[:, 1].view((-1,) + (1,) * (y_norm.ndim - 1))
             y_norm = y0 + y_norm * (y1 - y0)
+        if coord_jitter is not None:
+            scale_y, scale_x, shift_y, shift_x = coord_jitter
+            y_norm = y_norm * scale_y + shift_y
+            x_norm = x_norm * scale_x + shift_x
         fy = (y_norm * self.cfg.rope_coord_scale).unsqueeze(-1) * freqs
         fx = (x_norm * self.cfg.rope_coord_scale).unsqueeze(-1) * freqs
         pe = torch.cat([fy.sin(), fy.cos(), fx.sin(), fx.cos()], dim=-1)
@@ -2929,13 +3068,24 @@ class HybridAxialMergerEncoder(nn.Module):
         kept_idx_ext = router_info.get("kept_idx_ext")
         n_bg = int(router_info["n_bg_summary"])
         is_full_grid = bool(router_info.get("is_full_grid", False))
-        if y_range_norm is not None or router_info.get("enc_valid_mask") is not None:
+        coord_jitter: Optional[Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]] = None
+        if self.training and self.rope2d.rope_jitter > 0.0:
+            j = self.rope2d.rope_jitter
+            bcast_shape = (routed_coords.shape[0],) + (1,) * max(0, routed_coords.ndim - 2)
+            scale_y = 1.0 + (torch.rand(bcast_shape, device=routed_coords.device, dtype=torch.float32) * 2.0 - 1.0) * j
+            scale_x = 1.0 + (torch.rand(bcast_shape, device=routed_coords.device, dtype=torch.float32) * 2.0 - 1.0) * j
+            shift_y = (torch.rand(bcast_shape, device=routed_coords.device, dtype=torch.float32) * 2.0 - 1.0) * (0.5 * j)
+            shift_x = (torch.rand(bcast_shape, device=routed_coords.device, dtype=torch.float32) * 2.0 - 1.0) * (0.5 * j)
+            coord_jitter = (scale_y, scale_x, shift_y, shift_x)
+            router_info["coord_jitter"] = coord_jitter
+        if y_range_norm is not None or router_info.get("enc_valid_mask") is not None or coord_jitter is not None:
             pos2d = self.pos2d_proj(
                 self._sinusoidal_pos2d(
                     routed_coords,
                     grid_hw=grid_hw,
                     dtype=routed_tokens.dtype,
                     y_range_norm=y_range_norm,
+                    coord_jitter=coord_jitter,
                 )
             )
             cos2d, sin2d = self.rope2d(
@@ -2943,6 +3093,7 @@ class HybridAxialMergerEncoder(nn.Module):
                 grid_hw=grid_hw,
                 dtype=routed_tokens.dtype,
                 y_range_norm=y_range_norm,
+                coord_jitter=coord_jitter,
             )
         else:
             pos2d = self.pos2d_proj(
@@ -2964,7 +3115,10 @@ class HybridAxialMergerEncoder(nn.Module):
                 is_full_grid=is_full_grid,
                 kept_idx_ext=kept_idx_ext,
                 y_range_norm=y_range_norm,
+                coord_jitter=coord_jitter,
             )
+        if self.training and self.coord_dropout > 0.0:
+            pos2d = F.dropout(pos2d, p=self.coord_dropout, training=True)
         mem = routed_tokens + pos2d
 
         n_reg = int(self.cfg.n_register_tokens) if self.register_tokens is not None else 0
@@ -3439,9 +3593,16 @@ def compute_staff_seg_loss(
 class FourierCoordMLP(nn.Module):
     """Shared 2D Fourier coordinate encoder: (y_norm, x_norm) -> (2 + 4*n_freqs) -> hidden -> out."""
 
-    def __init__(self, n_freqs: int = 16, hidden_dim: int = 128, out_dim: int = 128) -> None:
+    def __init__(
+        self,
+        n_freqs: int = 16,
+        hidden_dim: int = 128,
+        out_dim: int = 128,
+        coord_dropout: float = 0.0,
+    ) -> None:
         super().__init__()
         self.n_freqs = int(n_freqs)
+        self.coord_dropout: float = float(max(0.0, min(1.0, coord_dropout)))
         in_dim = 2 + 4 * self.n_freqs
         freqs = (2.0 ** torch.linspace(0.0, 6.0, self.n_freqs, dtype=torch.float32)) * math.pi
         self.register_buffer("freqs", freqs, persistent=False)
@@ -3488,21 +3649,27 @@ class FourierCoordMLP(nn.Module):
         kept_idx_ext: Optional[torch.Tensor] = None,
         coords: Optional[torch.Tensor] = None,
         y_range_norm: Optional[torch.Tensor] = None,
+        coord_jitter: Optional[Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]] = None,
     ) -> torch.Tensor:
         """Return shared spatial coordinate features ``(B, Lk, out_dim)``."""
         h_p, w_p = int(grid_hw[0]), int(grid_hw[1])
         device = kept_idx.device
         B = kept_idx.shape[0]
-        if y_range_norm is not None and coords is not None:
+        if (y_range_norm is not None or coord_jitter is not None) and coords is not None:
             y_all = coords[..., 0].to(torch.float32) / float(max(1, h_p - 1))
             x_all = coords[..., 1].to(torch.float32) / float(max(1, w_p - 1))
-            yr = y_range_norm.to(device=device, dtype=torch.float32)
-            if yr.ndim == 1:
-                y0, y1 = yr[0], yr[1]
-            else:
-                y0 = yr[:, 0].view((-1,) + (1,) * (y_all.ndim - 1))
-                y1 = yr[:, 1].view((-1,) + (1,) * (y_all.ndim - 1))
-            y_all = y0 + y_all * (y1 - y0)
+            if y_range_norm is not None:
+                yr = y_range_norm.to(device=device, dtype=torch.float32)
+                if yr.ndim == 1:
+                    y0, y1 = yr[0], yr[1]
+                else:
+                    y0 = yr[:, 0].view((-1,) + (1,) * (y_all.ndim - 1))
+                    y1 = yr[:, 1].view((-1,) + (1,) * (y_all.ndim - 1))
+                y_all = y0 + y_all * (y1 - y0)
+            if coord_jitter is not None:
+                scale_y, scale_x, shift_y, shift_x = coord_jitter
+                y_all = y_all * scale_y + shift_y
+                x_all = x_all * scale_x + shift_x
             f = self.freqs if self.freqs.device == device else self.freqs.to(device)
             fy = y_all.unsqueeze(-1) * f
             fx = x_all.unsqueeze(-1) * f
@@ -3510,7 +3677,10 @@ class FourierCoordMLP(nn.Module):
                 [y_all.unsqueeze(-1), x_all.unsqueeze(-1), fy.sin(), fy.cos(), fx.sin(), fx.cos()],
                 dim=-1,
             ).to(dtype)
-            return self.fc2(F.silu(self.fc1(feats)))
+            out = self.fc2(F.silu(self.fc1(feats)))
+            if self.training and self.coord_dropout > 0.0:
+                out = F.dropout(out, p=self.coord_dropout, training=True)
+            return out
 
         feat_ext = self._get_feat_grid(h_p, w_p, device, dtype)
 
@@ -3526,7 +3696,10 @@ class FourierCoordMLP(nn.Module):
                 else:
                     kept_idx_ext = kept_idx
             feats = F.embedding(kept_idx_ext, feat_ext)
-        return self.fc2(F.silu(self.fc1(feats)))
+        out = self.fc2(F.silu(self.fc1(feats)))
+        if self.training and self.coord_dropout > 0.0:
+            out = F.dropout(out, p=self.coord_dropout, training=True)
+        return out
 
 
 class ChainedMTPHead(nn.Module):
@@ -3965,6 +4138,8 @@ class GroupedQueryAttention(nn.Module):
         use_mode_gate: bool = False,
         mode_gate_rank: int = 32,
         use_head_temp: bool = False,
+        attn_dropout: float = 0.0,
+        v_res_scale: float = 1.0,
     ) -> None:
         super().__init__()
         if d_model % n_heads != 0:
@@ -3981,6 +4156,8 @@ class GroupedQueryAttention(nn.Module):
         self.use_rope = bool(use_rope)
         self.owns_kv = bool(owns_kv)
         self.use_v_res = bool(use_v_res and owns_kv)
+        self.v_res_scale: float = float(v_res_scale)
+        self.attn_dropout: float = float(max(0.0, min(1.0, attn_dropout)))
         self.use_diff_attn = bool(use_diff_attn)
         self.layer_idx = int(layer_idx)
         self.use_coordkey = bool(use_coordkey)
@@ -4208,6 +4385,8 @@ class GroupedQueryAttention(nn.Module):
         v = v_raw_flat.view(B, Lk, self.n_kv_heads, self.head_dim).transpose(1, 2)
         if self.use_v_res and v0 is not None and self.v_res_alpha is not None:
             g = torch.sigmoid(self.v_res_alpha).to(v.dtype)
+            if self.v_res_scale != 1.0:
+                g = g * self.v_res_scale
             v = (1.0 - g) * v + g * v0
 
         if self.use_diff_attn:
@@ -4457,6 +4636,8 @@ class GroupedQueryAttention(nn.Module):
             v = v_raw.view(B, Lq, self.n_kv_heads, self.head_dim).transpose(1, 2)
             if self.use_v_res and v0 is not None and self.v_res_alpha is not None:
                 g = torch.sigmoid(self.v_res_alpha).to(v.dtype)
+                if self.v_res_scale != 1.0:
+                    g = g * self.v_res_scale
                 v = (1.0 - g) * v + g * v0
             if return_v_cur:
                 v_raw_cur = v
@@ -4545,12 +4726,33 @@ class GroupedQueryAttention(nn.Module):
                 eff_mask = _get_causal_offset_mask(Lq, past_len, q.device)
                 use_causal_flag = False
 
+        eff_drop_p = (
+            self.attn_dropout
+            if (self.training and (not is_cross) and self.attn_dropout > 0.0 and not in_onnx)
+            else 0.0
+        )
         if self.use_native_gqa and self.n_rep > 1 and (not self.use_coordkey):
-            out = _sdpa(q, k, v, attn_mask=eff_mask, is_causal=use_causal_flag, enable_gqa=True)
+            out = _sdpa(
+                q,
+                k,
+                v,
+                attn_mask=eff_mask,
+                is_causal=use_causal_flag,
+                enable_gqa=True,
+                dropout_p=eff_drop_p,
+            )
         else:
             k_exp = self._expand_kv(k)
             v_exp = self._expand_kv(v)
-            out = _sdpa(q, k_exp, v_exp, attn_mask=eff_mask, is_causal=use_causal_flag, enable_gqa=False)
+            out = _sdpa(
+                q,
+                k_exp,
+                v_exp,
+                attn_mask=eff_mask,
+                is_causal=use_causal_flag,
+                enable_gqa=False,
+                dropout_p=eff_drop_p,
+            )
         out = out.transpose(1, 2).reshape(B, Lq, self.d_model)
         out = self.o_proj(out)
         if return_v_cur:
@@ -4610,6 +4812,7 @@ class GQADecoderLayer(nn.Module):
         mode_gate_rank: int = 32,
         use_head_temp: bool = False,
         visual_gated_xattn: bool = False,
+        sa_attn_dropout: float = 0.0,
     ) -> None:
         super().__init__()
         self.use_rope = bool(use_rope)
@@ -4625,6 +4828,8 @@ class GQADecoderLayer(nn.Module):
             owns_kv=self.owns_self_kv,
             use_v_res=use_self_v_res,
             use_head_temp=use_head_temp,
+            attn_dropout=sa_attn_dropout,
+            v_res_scale=0.25,
         )
         self.norm2 = RMSNorm(d_model)
         self.cross_attn = GroupedQueryAttention(
@@ -5193,6 +5398,8 @@ class UniOMRv2Net(nn.Module):
                 rectifier_hidden=int(c.rectifier_hidden),
                 rectifier_max_disp=float(c.rectifier_max_disp),
                 grad_checkpoint=bool(c.grad_checkpoint),
+                drop_path_rate=float(c.backbone_drop_path),
+                p2_lateral_drop_prob=float(c.p2_lateral_drop_prob),
             )
 
             # 2. DeepSeek-OCR / Qwen2.5-VL Hybrid Encoder (Axial -> 2x2 Merger + Router -> Global 2D-RoPE)
@@ -5204,6 +5411,7 @@ class UniOMRv2Net(nn.Module):
                 n_freqs=c.coord_n_freqs,
                 hidden_dim=c.coord_mlp_hidden,
                 out_dim=c.coord_mlp_hidden,
+                coord_dropout=float(c.coord_dropout),
             )
             if c.use_coordkey_ca
             else None
@@ -5323,6 +5531,7 @@ class UniOMRv2Net(nn.Module):
                     mode_gate_rank=c.mode_gate_rank,
                     use_head_temp=c.use_quantvla_head_temp,
                     visual_gated_xattn=c.visual_gated_xattn,
+                    sa_attn_dropout=float(c.sa_attn_dropout),
                 )
             )
         self.dec_layers = nn.ModuleList(dec_layers)
@@ -5503,6 +5712,7 @@ class UniOMRv2Net(nn.Module):
                 kept_idx_ext=router_info.get("kept_idx_ext"),
                 coords=router_info.get("routed_coords"),
                 y_range_norm=y_range_norm,
+                coord_jitter=router_info.get("coord_jitter"),
             )
             if hasattr(self.encoder, "scale_id_coord_emb") and self.encoder.scale_id_coord_emb is not None:
                 if scale_id is not None:
@@ -5665,14 +5875,49 @@ class UniOMRv2Net(nn.Module):
             eos_id = self.cfg.resolved_eos_id()
             sys_id = self.cfg.resolved_sys_id()
             if self.cfg.bekern_full:
-                body_pool = _get_valid_music_body_pool(inp_ids.device, inp_ids.dtype)
-                rand_toks = body_pool[
-                    torch.randint(0, int(body_pool.numel()), inp_ids.shape, device=inp_ids.device)
-                ]
+                B_td, T_td = inp_ids.shape
+                dev_td = inp_ids.device
+                p_td = float(self.cfg.tok_dropout)
                 body_mask = bekern_full.compute_is_music_body_mask(inp_ids).to(
-                    device=inp_ids.device, dtype=torch.bool
+                    device=dev_td, dtype=torch.bool
                 )
-                drop_mask = (torch.rand_like(inp_ids, dtype=torch.float32) < self.cfg.tok_dropout) & body_mask
+                is_pitch_lut, pitch_prev_lut, pitch_next_lut, is_dur_lut, dur_prev_lut, dur_next_lut = (
+                    _get_plausible_tok_luts(int(self.cfg.vocab_size), dev_td)
+                )
+                clamped_ids = inp_ids.clamp(0, int(self.cfg.vocab_size) - 1)
+                is_pitch = is_pitch_lut[clamped_ids]
+                is_dur = is_dur_lut[clamped_ids]
+                coin_dir = torch.rand((B_td, T_td), device=dev_td) < 0.5
+                pitch_repl = torch.where(coin_dir, pitch_next_lut[clamped_ids], pitch_prev_lut[clamped_ids])
+                dur_repl = torch.where(coin_dir, dur_next_lut[clamped_ids], dur_prev_lut[clamped_ids])
+                u_tok = torch.rand((B_td, T_td), device=dev_td)
+                pitch_drop = (u_tok < p_td) & body_mask & is_pitch
+                dur_drop = (u_tok < p_td) & body_mask & is_dur
+                perturbed = torch.where(pitch_drop, pitch_repl, inp_ids)
+                perturbed = torch.where(dur_drop, dur_repl, perturbed)
+                # 25% budget: vectorized 2..6 token contiguous span copy from earlier in same sequence (0 CPU sync)
+                if T_td >= 4:
+                    min_shift = min(6, max(2, T_td // 2))
+                    max_shift = max(min_shift + 1, min(T_td, 49))
+                    span_len = torch.randint(2, min(7, min_shift + 1), (B_td, 1), device=dev_td)
+                    span_shift = torch.randint(min_shift, max_shift, (B_td, 1), device=dev_td)
+                    pos = torch.arange(T_td, device=dev_td).unsqueeze(0)
+                    p_start = min(0.5, (0.25 * p_td) / 4.0)
+                    starts = (torch.rand((B_td, T_td), device=dev_td) < p_start) & (pos >= span_shift) & body_mask
+                    span_mask = torch.zeros((B_td, T_td), device=dev_td, dtype=torch.bool)
+                    for off in range(min(6, T_td)):
+                        active_off = span_len > off
+                        if off == 0:
+                            span_mask = span_mask | (starts & active_off)
+                        else:
+                            shifted = F.pad(starts[:, :-off], (off, 0), value=False)
+                            span_mask = span_mask | (shifted & active_off)
+                    src_pos = (pos - span_shift).clamp(min=0)
+                    src_toks = inp_ids.gather(1, src_pos)
+                    src_body = body_mask.gather(1, src_pos)
+                    span_mask = span_mask & body_mask & src_body
+                    perturbed = torch.where(span_mask, src_toks, perturbed)
+                inp_ids = perturbed
             else:
                 music_end = self.cfg.resolved_music_vocab_end()
                 rand_toks = torch.randint(0, music_end, inp_ids.shape, device=inp_ids.device, dtype=inp_ids.dtype)
@@ -5687,7 +5932,7 @@ class UniOMRv2Net(nn.Module):
                     & (rand_toks != eos_id)
                     & (rand_toks != sys_id)
                 )
-            inp_ids = torch.where(drop_mask, rand_toks, inp_ids)
+                inp_ids = torch.where(drop_mask, rand_toks, inp_ids)
 
         if use_text_emb and self.tok_emb_text is not None:
             x = self.tok_emb_text(inp_ids)
@@ -6172,11 +6417,11 @@ class UniOMRv2Net(nn.Module):
         if self.cfg.bekern_full and self.text_mode_gate is not None and not use_text_emb:
             if use_cache:
                 with torch.no_grad():
-                    _gate_seq = torch.sigmoid(self.text_mode_gate(h)).squeeze(-1)
+                    _gate_seq = torch.sigmoid(self.text_mode_gate(h.detach())).squeeze(-1)
                     self._last_text_gate_probs_seq = _gate_seq
                     self._last_text_gate_prob = _gate_seq[:, -1]
             elif out_extra is not None:
-                out_extra["text_gate_logits"] = self.text_mode_gate(h).squeeze(-1)
+                out_extra["text_gate_logits"] = self.text_mode_gate(h.detach()).squeeze(-1)
         if out_extra is not None:
             out_extra["h_last"] = h[:, -1:, :]
         if use_text_emb and self.lm_head_text is not None:
@@ -6251,7 +6496,7 @@ class UniOMRv2Net(nn.Module):
     def should_emit_text(self, h: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
         """Return ``(emit_mask, p_text)`` using ``text_mode_gate`` and ``mode_gate_conf_thresh`` (Mitigation #5)."""
         if self.text_mode_gate is not None:
-            p_text = torch.sigmoid(self.text_mode_gate(h)).squeeze(-1)
+            p_text = torch.sigmoid(self.text_mode_gate(h.detach())).squeeze(-1)
         else:
             p_text = torch.ones(h.shape[:-1], device=h.device, dtype=h.dtype)
         emit_mask = p_text >= float(self.cfg.mode_gate_conf_thresh)
@@ -6362,6 +6607,32 @@ class UniOMRv2Net(nn.Module):
                 c_out = (ckv[0][b : b + 1], ckv[1][b : b + 1]) if ckv is not None else None
                 sliced.append((s_out, c_out))
         return sliced, t_music
+
+    @staticmethod
+    def _detach_past_kvs(past_kvs: Any) -> Any:
+        """Detach all tensor leaves in YOCO-dict or per-layer-list ``past_kvs``."""
+        if past_kvs is None:
+            return None
+        if isinstance(past_kvs, dict):
+            return {
+                k: [
+                    tuple(t.detach() if isinstance(t, torch.Tensor) else t for t in kv)
+                    if kv is not None
+                    else None
+                    for kv in v
+                ]
+                for k, v in past_kvs.items()
+            }
+        out: List[Any] = []
+        for entry in past_kvs:
+            if entry is None:
+                out.append(None)
+            else:
+                skv, ckv = entry
+                s_det = tuple(t.detach() if isinstance(t, torch.Tensor) else t for t in skv) if skv is not None else None
+                c_det = tuple(t.detach() if isinstance(t, torch.Tensor) else t for t in ckv) if ckv is not None else None
+                out.append((s_det, c_det))
+        return out
 
     def _select_music_kvs_batch(
         self,
@@ -6660,6 +6931,16 @@ class UniOMRv2Net(nn.Module):
             if _valid_text_open_ids
             else None
         )
+        _dead_gen_ids_list: List[int] = []
+        if self.cfg.bekern_full:
+            for _tid in (pad_id, bekern_full.PREV_STATE_OPEN_ID, bekern_full.PREV_STATE_CLOSE_ID):
+                if 0 <= int(_tid) < int(self.cfg.vocab_size) and int(_tid) not in _dead_gen_ids_list:
+                    _dead_gen_ids_list.append(int(_tid))
+        dead_gen_ids: Optional[torch.Tensor] = (
+            torch.tensor(_dead_gen_ids_list, dtype=torch.long, device=device)
+            if _dead_gen_ids_list
+            else None
+        )
         text_spans_per_batch: List[List[List[int]]] = [[] for _ in range(B)]
         pending_close = torch.zeros(B, dtype=torch.bool, device=device)
         can_decode_text = (
@@ -6718,6 +6999,9 @@ class UniOMRv2Net(nn.Module):
                     staves_emitted_offset = staves_emitted_offset + (cur_1d == int(staff_def_id)).to(torch.float32)
                     gen_extra["staves_emitted_offset"] = staves_emitted_offset
             step_logits = logits[:, -1, :]
+            if dead_gen_ids is not None:
+                step_logits = step_logits.clone()
+                step_logits.index_fill_(1, dead_gen_ids, float("-inf"))
             # Mitigation #5: confidence-gated Layer 3 text span entry (p_text >= mode_gate_conf_thresh)
             if text_open_ids is not None and self._last_text_gate_prob is not None:
                 gate_block = self._last_text_gate_prob < float(self.cfg.mode_gate_conf_thresh)
@@ -7080,15 +7364,16 @@ class UniOMRv2Net(nn.Module):
         ink_target: Optional[torch.Tensor] = rinfo.get("ink_target")
         sal_valid: Optional[torch.Tensor] = rinfo.get("valid_grid")
         if sal_logits is not None and ink_target is not None and saliency_loss_weight > 0.0:
+            sal_target = ink_target.float() * 0.90 + 0.05
             if sal_valid is not None:
                 per_px = F.binary_cross_entropy_with_logits(
-                    sal_logits.float(), ink_target.float(), reduction="none"
+                    sal_logits.float(), sal_target, reduction="none"
                 )
                 vf = sal_valid.to(dtype=torch.float32, device=per_px.device)
                 saliency_loss = ((per_px * vf).sum() / vf.sum().clamp(min=1.0)).to(logits.dtype)
             else:
                 saliency_loss = F.binary_cross_entropy_with_logits(
-                    sal_logits.float(), ink_target.float()
+                    sal_logits.float(), sal_target
                 ).to(logits.dtype)
         else:
             saliency_loss = logits.new_zeros(())
@@ -7274,6 +7559,8 @@ class UniOMRv2Net(nn.Module):
                         batch_kvs, t_music = self._select_music_kvs_batch(
                             music_past_kvs, l3_indices, idx_t=l3_idx_t
                         )
+                        if bool(getattr(self.cfg, "detach_text_aux_kvs", True)):
+                            batch_kvs = self._detach_past_kvs(batch_kvs)
                         if coord_feat_out is None:
                             coord_l3 = None
                         elif b_l3 == int(coord_feat_out.shape[0]) and l3_indices == list(
@@ -7286,6 +7573,8 @@ class UniOMRv2Net(nn.Module):
                         else:
                             assert l3_idx_t is not None
                             coord_l3 = coord_feat_out.index_select(0, l3_idx_t)
+                        if coord_l3 is not None and bool(getattr(self.cfg, "detach_text_aux_kvs", True)):
+                            coord_l3 = coord_l3.detach()
 
                         valid_q = span_id_t >= 0
                         music_cols = torch.arange(t_music, device=dev, dtype=torch.long).view(1, 1, t_music)
