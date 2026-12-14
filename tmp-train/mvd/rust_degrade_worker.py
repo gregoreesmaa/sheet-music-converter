@@ -30,7 +30,7 @@ MASK64: int = (1 << 64) - 1
 
 REAL_SHEET_JIT_MODES: tuple[str, ...] = ("camera_only", "full", "off")
 DEFAULT_FULL_PROFILE_MIX: str = "variance_v4"
-DEFAULT_CAMERA_ONLY_PROFILE: str = "phone-photo"
+DEFAULT_CAMERA_ONLY_PROFILE: str = "camera-only"
 DEFAULT_CAMERA_ONLY_STRENGTH: float = 0.40
 
 
@@ -233,7 +233,7 @@ class RustPhotoDegradeWorkerPool:
         # In unit-test mock mode (worker_factory provided), reuse a single mock worker per thread
         # so tests inspecting worker spawn counts see 1 worker per thread while still receiving
         # all per-request NDJSON override fields. In real subprocess mode, key by CLI profile
-        # tuple so both full variance_v4 and camera-only phone-photo execute with exact Rust flags.
+        # tuple so both full variance_v4/variance_v5 and camera-only execute with exact Rust flags.
         eff_key = (None, None, None, None) if self._worker_factory is not None else worker_key
         workers_by_key: Optional[dict[Any, _ThreadWorkerHandle]] = getattr(self._local, "workers_by_key", None)
         if workers_by_key is None:

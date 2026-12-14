@@ -6837,8 +6837,7 @@ class UniFullPageDataset(Dataset):
                     elif self.real_sheet_jit_mode == "camera_only":
                         eff_prob = self.online_rust_degrade_real_prob
                         degrade_kwargs = {
-                            "profile": "phone-photo",
-                            "reduced": True,
+                            "profile": "camera-only",
                             "fast_banks": True,
                             "strength": self.real_sheet_jit_strength,
                         }

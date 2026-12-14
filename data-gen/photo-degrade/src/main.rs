@@ -32,13 +32,16 @@ struct Args {
 
     /// Domain document profile: `phone-photo`, `archival-manuscript`,
     /// `thermal-receipt`, `office-scan`, `photocopy-xerox`, `book-gutter-bend`,
-    /// or `sheet-music`. Explicit CLI flags override profile defaults.
+    /// `sheet-music`, `archival-flatbed-scan`, `library-overhead`, or
+    /// `camera-only` (alias: `real-scan-phone-photo`). Explicit CLI flags
+    /// override profile defaults.
     #[arg(long)]
     profile: Option<String>,
 
     /// Multi-profile capture distribution sampled deterministically per file seed:
-    /// `single` (default) or `variance_v4` (40% phone-photo, 25% office-scan,
-    /// 15% photocopy-xerox, 12% book-gutter-bend, 8% archival-manuscript + ~12% spiral binding).
+    /// `single` (default), `variance_v4`, or `variance_v5` (includes
+    /// `sheet-music`, `phone-photo`, `archival-flatbed-scan`, `library-overhead`,
+    /// `book-gutter-bend`, `photocopy-xerox`, `office-scan`, `archival-manuscript`).
     #[arg(long, conflicts_with = "profile")]
     profile_mix: Option<String>,
 
@@ -190,6 +193,97 @@ fn stream_seed(master: u64, stage: &str, key: &str) -> u64 {
     z ^ (z >> 31)
 }
 
+/// CLI-level profile mix supporting upstream `ProfileMix` variants plus
+/// `variance_v5` (adds `ArchivalFlatbedScan` and `LibraryOverhead`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum CliProfileMix {
+    #[default]
+    Single,
+    VarianceV4,
+    VarianceV5,
+}
+
+impl CliProfileMix {
+    fn from_str_name(name: &str) -> Option<Self> {
+        match name.trim().to_ascii_lowercase().as_str() {
+            "single" | "none" | "fixed" => Some(CliProfileMix::Single),
+            "variance_v4" | "variance-v4" | "variancev4" | "v4" => Some(CliProfileMix::VarianceV4),
+            "variance_v5" | "variance-v5" | "variancev5" | "v5" => Some(CliProfileMix::VarianceV5),
+            _ => None,
+        }
+    }
+
+    fn as_str(&self) -> &'static str {
+        match self {
+            CliProfileMix::Single => "single",
+            CliProfileMix::VarianceV4 => "variance_v4",
+            CliProfileMix::VarianceV5 => "variance_v5",
+        }
+    }
+
+    fn sample_v5_profile(file_seed: u64) -> DocumentProfile {
+        let h = stream_seed(file_seed, "profile-mix", "variance_v5");
+        let r = ((h >> 40) as f32) / ((1u32 << 24) as f32);
+        if r < 0.35 {
+            DocumentProfile::SheetMusic
+        } else if r < 0.50 {
+            DocumentProfile::PhonePhoto
+        } else if r < 0.62 {
+            DocumentProfile::ArchivalFlatbedScan
+        } else if r < 0.72 {
+            DocumentProfile::LibraryOverhead
+        } else if r < 0.82 {
+            DocumentProfile::BookGutterBend
+        } else if r < 0.90 {
+            DocumentProfile::PhotocopyXerox
+        } else if r < 0.95 {
+            DocumentProfile::OfficeScan
+        } else {
+            DocumentProfile::ArchivalManuscript
+        }
+    }
+
+    fn apply_for_seed(&self, cfg: &mut DegradeConfig, file_seed: u64) -> Option<DocumentProfile> {
+        match self {
+            CliProfileMix::Single => None,
+            CliProfileMix::VarianceV4 => ProfileMix::VarianceV4.apply_for_seed(cfg, file_seed),
+            CliProfileMix::VarianceV5 => {
+                let profile = Self::sample_v5_profile(file_seed);
+                profile.apply_to_config(cfg);
+                cfg.realism.pencil_prob_cap = Some(0.12);
+                cfg.realism.highlighter_prob_cap = Some(0.10);
+                if cfg.realism.min_base_jpeg_quality.is_none() {
+                    cfg.realism.min_base_jpeg_quality = Some(75);
+                }
+                cfg.realism.whatsapp_jpeg_tail_prob = 0.04;
+                cfg.realism.binding_sliver_stamp_prob =
+                    doc_photo_degrade::variance_v3::TARGET_BINDING_SLIVER_STAMP;
+                cfg.realism.mobile_scanner_prob =
+                    doc_photo_degrade::variance_v3::TARGET_MOBILE_SCANNER;
+                cfg.realism.archival_pdf_jbig2_prob =
+                    doc_photo_degrade::variance_v3::TARGET_ARCHIVAL_PDF_JBIG2;
+                cfg.realism.pwm_banding_prob = doc_photo_degrade::variance_v3::TARGET_PWM_BANDING;
+                cfg.realism.spiral_prob = if matches!(
+                    profile,
+                    DocumentProfile::BookGutterBend | DocumentProfile::LibraryOverhead
+                ) {
+                    0.0
+                } else {
+                    0.22
+                };
+                if !cfg.realism.flat_geometry
+                    && !matches!(profile, DocumentProfile::LibraryOverhead)
+                {
+                    cfg.realism.oblique_keystone_prob = 0.12;
+                    cfg.realism.screen_moire_prob = 0.03;
+                    cfg.realism.max_rotation_deg = 15.0;
+                }
+                Some(profile)
+            }
+        }
+    }
+}
+
 /// Apply all explicit CLI flag overrides onto `cfg` (idempotent, so it can be
 /// called both on `base_cfg` and again after `profile_mix.apply_for_seed`).
 fn apply_cli_overrides(cfg: &mut DegradeConfig, args: &Args) -> Result<(), String> {
@@ -324,11 +418,11 @@ fn run(args: &Args) -> Result<(), String> {
     };
 
     let profile_mix = if let Some(ref mix_name) = args.profile_mix {
-        ProfileMix::from_str_name(mix_name).ok_or_else(|| {
-            format!("--profile-mix must be single|variance_v4, got `{mix_name}`")
+        CliProfileMix::from_str_name(mix_name).ok_or_else(|| {
+            format!("--profile-mix must be single|variance_v4|variance_v5, got `{mix_name}`")
         })?
     } else {
-        ProfileMix::Single
+        CliProfileMix::Single
     };
 
     let mask_fmt = MaskFormat::from_str_name(&args.mask_format).ok_or_else(|| {
@@ -392,7 +486,7 @@ fn run(args: &Args) -> Result<(), String> {
     if let Some(p) = selected_profile {
         println!("document profile: {}", p.as_str());
     }
-    if profile_mix != ProfileMix::Single {
+    if profile_mix != CliProfileMix::Single {
         println!("profile mix: {}", profile_mix.as_str());
     }
     if base_cfg.toggles.preset_name() != "full" {
@@ -422,7 +516,7 @@ fn run(args: &Args) -> Result<(), String> {
                     let file_seed = stream_seed(args.seed, "photo-degrade", stem);
                     let mut cfg = base_cfg_r.clone();
                     cfg.seed = file_seed;
-                    if profile_mix != ProfileMix::Single {
+                    if profile_mix != CliProfileMix::Single {
                         profile_mix.apply_for_seed(&mut cfg, file_seed);
                         if let Err(e) = apply_cli_overrides(&mut cfg, args) {
                             stop_r.store(true, std::sync::atomic::Ordering::Relaxed);
@@ -534,7 +628,7 @@ fn process_worker_line(
     line: &str,
     args: &Args,
     base_cfg: &DegradeConfig,
-    profile_mix: ProfileMix,
+    profile_mix: CliProfileMix,
     default_fmt: OutputFormat,
     gpu: Option<&Gpu>,
 ) -> serde_json::Value {
@@ -574,11 +668,51 @@ fn process_worker_line(
 
     let mut cfg = base_cfg.clone();
     cfg.seed = file_seed;
-    if profile_mix != ProfileMix::Single {
+    let req_profile_name = val.get("profile").and_then(|v| v.as_str());
+    let req_mix_name = val.get("profile_mix").and_then(|v| v.as_str());
+    if let Some(pname) = req_profile_name {
+        let p = match DocumentProfile::from_str_name(pname) {
+            Some(parsed) => parsed,
+            None => {
+                return serde_json::json!({
+                    "ok": false,
+                    "err": format!("unknown profile `{pname}`")
+                });
+            }
+        };
+        p.apply_to_config(&mut cfg);
+        if let Err(e) = apply_cli_overrides(&mut cfg, args) {
+            return serde_json::json!({ "ok": false, "err": e });
+        }
+    } else if let Some(mname) = req_mix_name {
+        let pm = match CliProfileMix::from_str_name(mname) {
+            Some(parsed) => parsed,
+            None => {
+                return serde_json::json!({
+                    "ok": false,
+                    "err": format!("unknown profile_mix `{mname}`")
+                });
+            }
+        };
+        if pm != CliProfileMix::Single {
+            pm.apply_for_seed(&mut cfg, file_seed);
+            if let Err(e) = apply_cli_overrides(&mut cfg, args) {
+                return serde_json::json!({ "ok": false, "err": e });
+            }
+        }
+    } else if profile_mix != CliProfileMix::Single {
         profile_mix.apply_for_seed(&mut cfg, file_seed);
         if let Err(e) = apply_cli_overrides(&mut cfg, args) {
             return serde_json::json!({ "ok": false, "err": e });
         }
+    }
+    if let Some(fb) = val.get("fast_banks").and_then(|v| v.as_bool()) {
+        cfg.toggles.fast_banks = fb;
+    }
+    if val.get("reduced").and_then(|v| v.as_bool()) == Some(true) {
+        let fb = cfg.toggles.fast_banks;
+        cfg.toggles = StageToggles::reduced();
+        cfg.toggles.fast_banks = fb;
     }
     if let Some(mw) = val.get("max_width").and_then(|v| v.as_u64()) {
         cfg.max_width = mw as u32;
@@ -637,7 +771,7 @@ fn process_worker_line(
 fn run_stdin_worker<R: BufRead, W: Write>(
     args: &Args,
     base_cfg: &DegradeConfig,
-    profile_mix: ProfileMix,
+    profile_mix: CliProfileMix,
     default_fmt: OutputFormat,
     gpu: Option<&Gpu>,
     reader: R,
@@ -983,7 +1117,7 @@ mod tests {
         run_stdin_worker(
             &args,
             &base_cfg,
-            ProfileMix::Single,
+            CliProfileMix::Single,
             OutputFormat::Jpeg,
             None,
             std::io::Cursor::new(reqs.into_bytes()),
@@ -1009,6 +1143,149 @@ mod tests {
         let bytes_b = std::fs::read(&out_b).unwrap();
         assert_eq!(bytes_a, bytes_b, "same seed in stdin-worker must be bit-identical");
         assert!(out_c.exists());
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn cli_supports_new_v03_profiles_and_variance_v5_mix() {
+        let tmp = std::env::temp_dir().join(format!(
+            "photo_degrade_cli_v5_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+
+        let in_path = tmp.join("clean.png");
+        let mut img = RgbImage::from_pixel(64, 64, Rgb([250, 248, 242]));
+        for x in 8..56 {
+            img.put_pixel(x, 32, Rgb([20, 20, 20]));
+        }
+        img.save(&in_path).unwrap();
+
+        for (prof, expected_canonical) in [
+            ("archival-flatbed-scan", "archival-flatbed-scan"),
+            ("library-overhead", "library-overhead"),
+            ("camera-only", "camera-only"),
+            ("real-scan-phone-photo", "camera-only"),
+        ] {
+            let out_dir = tmp.join(format!("out_{prof}"));
+            let args = Args::try_parse_from([
+                "photo-degrade",
+                "--input",
+                in_path.to_str().unwrap(),
+                "--out-dir",
+                out_dir.to_str().unwrap(),
+                "--format",
+                "jpeg",
+                "--seed",
+                "19",
+                "--cpu",
+                "--fast-banks",
+                "--profile",
+                prof,
+                "--suffix",
+                "_p",
+            ])
+            .unwrap();
+            run(&args).unwrap_or_else(|e| panic!("profile `{prof}` failed: {e}"));
+            let params_text =
+                std::fs::read_to_string(out_dir.join("clean_p_params.json")).unwrap();
+            let params: serde_json::Value = serde_json::from_str(&params_text).unwrap();
+            assert_eq!(
+                params.get("capture_profile").and_then(|v| v.as_str()),
+                Some(expected_canonical),
+                "unexpected capture_profile for `{prof}`: {params_text}"
+            );
+        }
+
+        // Verify variance_v5 samples all 8 expected profiles deterministically.
+        let mut seen = std::collections::HashSet::new();
+        for seed in 0..500u64 {
+            seen.insert(CliProfileMix::sample_v5_profile(seed).as_str());
+        }
+        for expected in [
+            "sheet-music",
+            "phone-photo",
+            "archival-flatbed-scan",
+            "library-overhead",
+            "book-gutter-bend",
+            "photocopy-xerox",
+            "office-scan",
+            "archival-manuscript",
+        ] {
+            assert!(
+                seen.contains(expected),
+                "variance_v5 missing profile `{expected}` in 500 seeds: {seen:?}"
+            );
+        }
+
+        let out_v5 = tmp.join("out_v5");
+        let args_v5 = Args::try_parse_from([
+            "photo-degrade",
+            "--input",
+            in_path.to_str().unwrap(),
+            "--out-dir",
+            out_v5.to_str().unwrap(),
+            "--format",
+            "jpeg",
+            "--seed",
+            "42",
+            "--cpu",
+            "--profile-mix",
+            "variance_v5",
+            "--suffix",
+            "_v5",
+        ])
+        .unwrap();
+        run(&args_v5).expect("run with --profile-mix variance_v5 should succeed");
+        assert!(out_v5.join("clean_v5.jpg").exists());
+
+        // Verify stdin_worker honors per-request profile/reduced/strength/fast_banks.
+        let out_cam = tmp.join("cam.jpg");
+        let args_w = Args::try_parse_from(["photo-degrade", "--stdin-worker", "--cpu"]).unwrap();
+        let base_cfg = DegradeConfig::default();
+        let reqs = [
+            serde_json::json!({
+                "in": in_path.to_str().unwrap(),
+                "out": out_cam.to_str().unwrap(),
+                "seed": 77u64,
+                "profile": "camera-only",
+                "strength": 0.40,
+                "fast_banks": true,
+                "format": "jpeg"
+            })
+            .to_string(),
+            serde_json::json!({
+                "in": in_path.to_str().unwrap(),
+                "out": out_cam.to_str().unwrap(),
+                "seed": 77u64,
+                "profile": "no-such-profile"
+            })
+            .to_string(),
+        ]
+        .join("\n")
+            + "\n";
+        let mut out_buf = Vec::new();
+        run_stdin_worker(
+            &args_w,
+            &base_cfg,
+            CliProfileMix::Single,
+            OutputFormat::Jpeg,
+            None,
+            std::io::Cursor::new(reqs.into_bytes()),
+            &mut out_buf,
+        )
+        .unwrap();
+        let lines: Vec<serde_json::Value> = String::from_utf8(out_buf)
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(lines.len(), 2);
+        assert_eq!(lines[0]["ok"], true);
+        assert_eq!(lines[1]["ok"], false);
+        assert!(out_cam.exists());
 
         let _ = std::fs::remove_dir_all(&tmp);
     }
