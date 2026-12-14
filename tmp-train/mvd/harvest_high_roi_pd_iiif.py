@@ -473,6 +473,14 @@ NB_QUERIES: Tuple[str, ...] = (
     "piano",
     "sonate",
     "sange",
+    "symfoni",
+    "kvartett",
+    "kor",
+    "marsj",
+    "vals",
+    "orgel",
+    "fiolin",
+    "koral",
 )
 
 
@@ -480,75 +488,89 @@ def discover_nb_no(
     session: requests.Session,
     limiter: PoliteRateLimiter,
     blocklist: EvalBlocklist,
-    max_works: int = 55,
-    max_discover_sec: float = 50.0,
+    max_works: int = 120,
+    max_discover_sec: float = 90.0,
+    completed_works: Optional[Set[str]] = None,
 ) -> List[WorkCandidate]:
     works: List[WorkCandidate] = []
     seen_ids: Set[str] = set()
+    done = completed_works or set()
     t0 = time.monotonic()
     for q in NB_QUERIES:
         if len(works) >= max_works or (time.monotonic() - t0) >= max_discover_sec:
             break
-        data = http_get_json(
-            session,
-            limiter,
-            "https://api.nb.no/catalog/v1/items",
-            params={
-                "q": q,
-                "filter": ["mediatype:noter", "contentClasses:public"],
-                "size": 50,
-            },
-        )
-        if not data:
-            continue
-        items = (data.get("_embedded") or {}).get("items") or []
-        for it in items:
+        for page_num in (0, 1):
             if len(works) >= max_works or (time.monotonic() - t0) >= max_discover_sec:
                 break
-            iid = str(it.get("id") or "").strip()
-            if not iid or iid in seen_ids:
-                continue
-            ai = it.get("accessInfo") or {}
-            # STRICT gate: ONLY explicit Public Domain + ALL viewability
-            if not ai.get("isPublicDomain") or ai.get("viewability") != "ALL":
-                continue
-            md = it.get("metadata") or {}
-            title = str(md.get("title") or "").strip()
-            creators = md.get("creators") or []
-            composer = ", ".join(str(c) for c in creators[:2])
-            year = parse_year((md.get("originInfo") or {}).get("issued", ""))
-            if year is not None and year > 1930:
-                continue
-            if blocklist.is_blocked_work(composer, title):
-                continue
-            pres = ((it.get("_links") or {}).get("presentation") or {}).get("href", "")
-            if not pres:
-                continue
-            manifest = http_get_json(session, limiter, pres)
-            if not manifest:
-                continue
-            lic_raw = str(manifest.get("license") or "")
-            ok_lic, lic_norm = verify_commercial_license(lic_raw)
-            if not ok_lic:
-                continue
-            canvas_urls = extract_iiif_v2_image_urls(manifest, target_width=1600)
-            if len(canvas_urls) < 2:
-                continue
-            seen_ids.add(iid)
-            works.append(
-                WorkCandidate(
-                    archive="nb_no",
-                    work_id=f"nb_{iid[:16]}",
-                    title=title,
-                    composer=composer,
-                    year=year,
-                    license_norm=lic_norm,
-                    license_raw=lic_raw,
-                    manifest_url=pres,
-                    source_url=f"https://www.nb.no/items/{iid}",
-                    canvas_urls=canvas_urls,
-                )
+            data = http_get_json(
+                session,
+                limiter,
+                "https://api.nb.no/catalog/v1/items",
+                params={
+                    "q": q,
+                    "filter": ["mediatype:noter", "contentClasses:public"],
+                    "size": 50,
+                    "page": page_num,
+                },
             )
+            if not data:
+                break
+            items = (data.get("_embedded") or {}).get("items") or []
+            if not items:
+                break
+            for it in items:
+                if len(works) >= max_works or (time.monotonic() - t0) >= max_discover_sec:
+                    break
+                iid = str(it.get("id") or "").strip()
+                if not iid or iid in seen_ids:
+                    continue
+                wid = f"nb_{iid[:16]}"
+                if wid in done:
+                    seen_ids.add(iid)
+                    continue
+                ai = it.get("accessInfo") or {}
+                # STRICT gate: ONLY explicit Public Domain + ALL viewability
+                if not ai.get("isPublicDomain") or ai.get("viewability") != "ALL":
+                    continue
+                md = it.get("metadata") or {}
+                title = str(md.get("title") or "").strip()
+                creators = md.get("creators") or []
+                composer = ", ".join(str(c) for c in creators[:2])
+                year = parse_year((md.get("originInfo") or {}).get("issued", ""))
+                if year is not None and year > 1930:
+                    continue
+                if blocklist.is_blocked_work(composer, title):
+                    continue
+                pres = ((it.get("_links") or {}).get("presentation") or {}).get("href", "")
+                if not pres:
+                    continue
+                manifest = http_get_json(session, limiter, pres)
+                if not manifest:
+                    continue
+                lic_raw = str(manifest.get("license") or "")
+                ok_lic, lic_norm = verify_commercial_license(lic_raw)
+                if not ok_lic:
+                    continue
+                canvas_urls = extract_iiif_v2_image_urls(manifest, target_width=1600)
+                if len(canvas_urls) < 2:
+                    continue
+                seen_ids.add(iid)
+                works.append(
+                    WorkCandidate(
+                        archive="nb_no",
+                        work_id=wid,
+                        title=title,
+                        composer=composer,
+                        year=year,
+                        license_norm=lic_norm,
+                        license_raw=lic_raw,
+                        manifest_url=pres,
+                        source_url=f"https://www.nb.no/items/{iid}",
+                        canvas_urls=canvas_urls,
+                    )
+                )
+            if len(items) < 50:
+                break
     return works
 
 
@@ -569,6 +591,17 @@ UBF_QUERIES: Tuple[str, ...] = (
     "Spohr",
     "Humperdinck",
     "Raff",
+    "Quartett",
+    "Trio",
+    "Klavier",
+    "Orchester",
+    "Oper",
+    "Motette",
+    "Präludium",
+    "Konzert",
+    "Choral",
+    "Ouvertüre",
+    "Messe",
 )
 
 
@@ -576,12 +609,14 @@ def discover_ub_frankfurt(
     session: requests.Session,
     limiter: PoliteRateLimiter,
     blocklist: EvalBlocklist,
-    max_works: int = 40,
-    max_discover_sec: float = 50.0,
+    max_works: int = 80,
+    max_discover_sec: float = 90.0,
+    completed_works: Optional[Set[str]] = None,
 ) -> List[WorkCandidate]:
     base = "https://sammlungen.ub.uni-frankfurt.de"
     works: List[WorkCandidate] = []
     seen_ids: Set[str] = set()
+    done = completed_works or set()
     t0 = time.monotonic()
     for q in UBF_QUERIES:
         if len(works) >= max_works or (time.monotonic() - t0) >= max_discover_sec:
@@ -600,6 +635,8 @@ def discover_ub_frankfurt(
             if vid in seen_ids:
                 continue
             seen_ids.add(vid)
+            if f"ubf_{vid}" in done:
+                continue
             # Check explicit PDM-1.0 / CC0 / CC-BY on titleinfo page FIRST
             turl = f"{base}/content/titleinfo/{vid}"
             limiter.wait(turl)
@@ -663,6 +700,15 @@ ULBM_QUERIES: Tuple[str, ...] = (
     "Lieder Klavier",
     "Kirchenmusik",
     "Musik",
+    "Messe",
+    "Motette",
+    "Kantate",
+    "Sonate",
+    "Konzert",
+    "Oratorium",
+    "Requiem",
+    "Psalm",
+    "Magnificat",
 )
 
 
@@ -670,12 +716,14 @@ def discover_ulb_muenster(
     session: requests.Session,
     limiter: PoliteRateLimiter,
     blocklist: EvalBlocklist,
-    max_works: int = 15,
-    max_discover_sec: float = 35.0,
+    max_works: int = 60,
+    max_discover_sec: float = 75.0,
+    completed_works: Optional[Set[str]] = None,
 ) -> List[WorkCandidate]:
     base = "https://sammlungen.ulb.uni-muenster.de"
     works: List[WorkCandidate] = []
     seen_ids: Set[str] = set()
+    done = completed_works or set()
     t0 = time.monotonic()
     for q in ULBM_QUERIES:
         if len(works) >= max_works or (time.monotonic() - t0) >= max_discover_sec:
@@ -694,6 +742,8 @@ def discover_ulb_muenster(
             if vid in seen_ids:
                 continue
             seen_ids.add(vid)
+            if f"ulbm_{vid}" in done:
+                continue
             murl = f"{base}/i3f/v20/{vid}/manifest"
             manifest = http_get_json(session, limiter, murl)
             if not manifest:
@@ -884,24 +934,24 @@ def main() -> int:
 
     if "nb_no" in enabled:
         print("[DISCOVER] nb_no (Nasjonalbiblioteket Norway PD)...", flush=True)
-        w = discover_nb_no(session, limiter, blocklist, max_works=55)
+        w = discover_nb_no(session, limiter, blocklist, max_works=120, completed_works=completed_works)
         discovered_per_archive["nb_no"] = len(w)
         all_works.extend(w)
-        print(f"  -> nb_no verified PD works: {len(w)}", flush=True)
+        print(f"  -> nb_no verified NEW PD works: {len(w)}", flush=True)
 
     if "ub_frankfurt" in enabled:
         print("[DISCOVER] ub_frankfurt (UB Frankfurt PDM-1.0)...", flush=True)
-        w = discover_ub_frankfurt(session, limiter, blocklist, max_works=40)
+        w = discover_ub_frankfurt(session, limiter, blocklist, max_works=80, completed_works=completed_works)
         discovered_per_archive["ub_frankfurt"] = len(w)
         all_works.extend(w)
-        print(f"  -> ub_frankfurt verified PDM-1.0 works: {len(w)}", flush=True)
+        print(f"  -> ub_frankfurt verified NEW PDM-1.0 works: {len(w)}", flush=True)
 
     if "ulb_muenster" in enabled:
         print("[DISCOVER] ulb_muenster (ULB Muenster PDM-1.0)...", flush=True)
-        w = discover_ulb_muenster(session, limiter, blocklist, max_works=30)
+        w = discover_ulb_muenster(session, limiter, blocklist, max_works=60, completed_works=completed_works)
         discovered_per_archive["ulb_muenster"] = len(w)
         all_works.extend(w)
-        print(f"  -> ulb_muenster verified PDM-1.0 works: {len(w)}", flush=True)
+        print(f"  -> ulb_muenster verified NEW PDM-1.0 works: {len(w)}", flush=True)
 
     # Interleave works across archives so every working archive gets represented early
     by_arc: Dict[str, List[WorkCandidate]] = {}

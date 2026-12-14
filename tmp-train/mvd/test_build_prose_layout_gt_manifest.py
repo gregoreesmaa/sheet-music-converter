@@ -21,6 +21,9 @@ from build_prose_layout_gt_manifest import (  # noqa: E402
     _discover_fonts,
     composite_prose_on_score_page,
     extract_musicxml_credit_boxes,
+    ingest_hwsim_prose_boxes,
+    load_hwsim_gt_dir_rows,
+    map_hwsim_prose_class,
     transform_boxes_rotate_cw,
 )
 from prose_layout_gt import build_centernet_targets, extract_prose_gt_boxes  # noqa: E402
@@ -191,6 +194,88 @@ def test_composite_prose_on_score_page_and_loader_e2e(tmp_path: Path) -> None:
         w3=w3,
         content_hw_px=batch["content_hw_px"],
     )
+    losses = compute_prose_layout_loss(out, targets)
+    assert torch.isfinite(losses["total_loss"])
+    assert float(losses["total_loss"].item()) > 0.0
+
+
+def test_ingest_hwsim_prose_boxes_mapping_normalization_and_orientation() -> None:
+    """Verify exact hw-score-sim@ccdec64 class mapping, (W, H) normalization, orientation, and skips."""
+    W, H = 1600.0, 2000.0
+    raw_prose_boxes = [
+        {"x0": 400.0, "y0": 100.0, "x1": 1200.0, "y1": 180.0, "class_name": "title_header", "orientation_deg": -1.35, "text": "AUTUMN LEAVES"},
+        {"x0": 1120.0, "y0": 200.0, "x1": 1440.0, "y1": 250.0, "class_name": "tempo_marking", "orientation_deg": 0.4, "text": "MEDIUM SWING"},
+        {"x0": 160.0, "y0": 800.0, "x1": 640.0, "y1": 860.0, "class_name": "lyric_line", "orientation_deg": 0.0, "text": "The falling leaves"},
+        {"x0": 1440.0, "y0": 80.0, "x1": 1520.0, "y1": 140.0, "class_name": "page_number", "orientation_deg": 0.0, "text": "- 4 -"},
+        {"x0": 80.0, "y0": 400.0, "x1": 140.0, "y1": 700.0, "class_name": "part_label", "orientation_deg": 90.0, "text": "Violin I"},
+        {"x0": 200.0, "y0": 320.0, "x1": 280.0, "y1": 380.0, "class_name": "rehearsal_mark", "orientation_deg": 0.0, "text": "A"},
+        {"x0": 1200.0, "y0": 160.0, "x1": 1520.0, "y1": 210.0, "class_name": "composer_credit", "orientation_deg": 0.0, "text": "Op. 14"},
+        {"x0": 320.0, "y0": 1000.0, "x1": 400.0, "y1": 1400.0, "class_name": "expression_text", "orientation_deg": -90.0, "text": "espressivo"},
+        # Must be skipped: non-prose chord_symbol, unknown class, empty text, degenerate box
+        {"x0": 300.0, "y0": 500.0, "x1": 360.0, "y1": 540.0, "class_name": "chord_symbol", "orientation_deg": 0.0, "text": "Cm7"},
+        {"x0": 300.0, "y0": 500.0, "x1": 360.0, "y1": 540.0, "class_name": "unknown_widget", "orientation_deg": 0.0, "text": "???"},
+        {"x0": 300.0, "y0": 500.0, "x1": 360.0, "y1": 540.0, "class_name": "title_header", "orientation_deg": 0.0, "text": "   "},
+        {"x0": 500.0, "y0": 500.0, "x1": 500.0, "y1": 540.0, "class_name": "title_header", "orientation_deg": 0.0, "text": "ZeroW"},
+    ]
+
+    assert map_hwsim_prose_class("chord_symbol") is None
+    boxes = ingest_hwsim_prose_boxes(raw_prose_boxes, image_wh=(W, H))
+    assert len(boxes) == 8
+
+    expected = [
+        ("title", [0.25, 0.05, 0.75, 0.09], 0),
+        ("tempo_prose", [0.70, 0.10, 0.90, 0.125], 0),
+        ("lyric_block", [0.10, 0.40, 0.40, 0.43], 0),
+        ("page_number", [0.90, 0.04, 0.95, 0.07], 0),
+        ("part_label", [0.05, 0.20, 0.0875, 0.35], 90),
+        ("section_header", [0.125, 0.16, 0.175, 0.19], 0),
+        ("composer", [0.75, 0.08, 0.95, 0.105], 0),
+        ("verbal_directive_comment", [0.20, 0.50, 0.25, 0.70], 270),
+    ]
+    for got, (exp_cls, exp_bbox, exp_orient) in zip(boxes, expected):
+        assert got["cls"] == exp_cls
+        assert got["cls"] in PROSE_CLASSES
+        assert got["orientation_deg"] == exp_orient
+        assert got["orientation_deg"] in ORIENTATION_CLASSES
+        for gv, ev in zip(got["bbox"], exp_bbox):
+            assert abs(float(gv) - float(ev)) < 1e-6
+
+
+def test_load_hwsim_gt_dir_rows_and_centernet_targets(tmp_path: Path) -> None:
+    """Verify --hwsim-gt-dir ingestion produces valid ProseLayoutHead CenterNet targets on CPU."""
+    W, H = 800, 1024
+    img_p = tmp_path / "hwsim_page_001.png"
+    Image.new("RGB", (W, H), (245, 240, 230)).save(img_p)
+
+    gt_payload = {
+        "score_title": "Test HW Score",
+        "source_path": "synthetic/test_hw.musicxml",
+        "page_w": W,
+        "page_h": H,
+        "clean_paper": True,
+        "prose_boxes": [
+            {"x0": 200.0, "y0": 40.0, "x1": 600.0, "y1": 96.0, "class_name": "title_header", "orientation_deg": 0.5, "text": "Nocturne"},
+            {"x0": 640.0, "y0": 40.0, "x1": 740.0, "y1": 80.0, "class_name": "page_number", "orientation_deg": 0.0, "text": "fol. 3r"},
+            {"x0": 100.0, "y0": 200.0, "x1": 240.0, "y1": 240.0, "class_name": "chord_symbol", "orientation_deg": 0.0, "text": "G7"},
+        ],
+    }
+    (tmp_path / "hwsim_page_001.json").write_text(json.dumps(gt_payload), encoding="utf-8")
+
+    rows = load_hwsim_gt_dir_rows(tmp_path, max_hwsim=10)
+    assert len(rows) == 1
+    row = rows[0]
+    assert row["domain"] == "hw_sim"
+    assert row["capture"] == "clean"
+    assert row["prose_stratum"] == "hwsim_pixel_exact"
+    assert len(row["prose_gt_boxes"]) == 2
+    assert {b["cls"] for b in row["prose_gt_boxes"]} == {"title", "page_number"}
+
+    h3, w3 = H // 8, W // 8
+    content_hw = torch.tensor([[float(H), float(W)]], dtype=torch.float32)
+    targets = build_centernet_targets([row["prose_gt_boxes"]], h3=h3, w3=w3, content_hw_px=content_hw)
+    assert int(targets["pos_mask"].sum().item()) == 2
+    head = ProseLayoutHead(in_channels=320)
+    out = head(torch.randn(1, 320, h3, w3), content_hw_px=content_hw)
     losses = compute_prose_layout_loss(out, targets)
     assert torch.isfinite(losses["total_loss"])
     assert float(losses["total_loss"].item()) > 0.0

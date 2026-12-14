@@ -135,6 +135,10 @@ from rlvr_verifier import (  # noqa: E402
     compute_grpo_advantages,
     score_bekern_rollout,
 )
+from online_hpo import (  # noqa: E402
+    OnlineHPOController,
+    apply_bucket_weights_to_sampler,
+)
 
 
 def _model_vocab_list(cfg: UniOMRv2Config) -> List[str]:
@@ -2415,6 +2419,7 @@ def prepare_v2_latest_payloads(
     include_rng_state: bool = True,
     copy_cpu_tensors: bool = False,
     preset: str = "",
+    online_hpo_state: Optional[Dict[str, Any]] = None,
 ) -> Tuple[Path, Dict[str, Any], Optional[Path], Optional[Dict[str, Any]]]:
     """Build CPU-resident payloads for ``uni_omr_v2_latest.pt`` and optional ``uni_omr_v2_ema_latest.pt``.
 
@@ -2451,6 +2456,8 @@ def prepare_v2_latest_payloads(
     if include_rng_state:
         raw_rng = _capture_rng_state()
         latest_payload["rng_state"] = _snapshot_to_cpu(raw_rng) if copy_cpu_tensors else raw_rng
+    if online_hpo_state is not None:
+        latest_payload["online_hpo_state"] = dict(online_hpo_state)
 
     ema_path: Optional[Path] = None
     ema_payload: Optional[Dict[str, Any]] = None
@@ -2501,6 +2508,7 @@ def atomic_save_v2_latest(
     opt: Optional[HybridOptimizerV2] = None,
     include_rng_state: bool = True,
     preset: str = "",
+    online_hpo_state: Optional[Dict[str, Any]] = None,
 ) -> Tuple[Path, Optional[Path]]:
     """Atomically save BOTH ``uni_omr_v2_latest.pt`` (with resume state) and ``uni_omr_v2_ema_latest.pt``."""
     latest_path, latest_payload, ema_path, ema_payload = prepare_v2_latest_payloads(
@@ -2515,6 +2523,7 @@ def atomic_save_v2_latest(
         include_rng_state=include_rng_state,
         copy_cpu_tensors=False,
         preset=preset,
+        online_hpo_state=online_hpo_state,
     )
     return _write_v2_latest_payloads(latest_path, latest_payload, ema_path, ema_payload)
 
@@ -7104,6 +7113,7 @@ def _build_datasets_and_iters(
 
     fp_train_ds: Optional[UniFullPageDataset] = None
     fp_batch_sampler: Optional[MultiScaleBatchSampler] = None
+    fp_strat_sampler: Optional[StratifiedFullPageSampler] = None
     if fp_tr or fp_va or fp_hw_va:
         prog_res_sched = parse_prog_res_schedule(getattr(args, "prog_res_schedule", ""))
         init_fp_max_dim = resolve_prog_res_dim(prog_res_sched, float(init_step_frac)) or int(args.fullpage_max_dim)
@@ -7329,6 +7339,7 @@ def _build_datasets_and_iters(
         "hw_train_ds": hw_train_ds,
         "fp_train_ds": fp_train_ds,
         "fp_batch_sampler": fp_batch_sampler,
+        "fp_strat_sampler": fp_strat_sampler,
         "strip_val_ds": strip_val_ds,
         "hw_strip_val_ds": hw_strip_val_ds,
         "fullpage_val_ds": fullpage_val_ds,
@@ -7478,6 +7489,129 @@ def _configure_cuda_sdp_backends(
         "is_linux_ampere_plus": _is_linux_ampere_plus,
         "priority_order": new_order,
     }
+
+
+def _build_online_hpo_val_slice(
+    fullpage_val_ds: Optional[UniFullPageDataset],
+    fullpage_hw_val_ds: Optional[UniFullPageDataset] = None,
+    max_pages: int = 32,
+) -> List[Tuple[UniFullPageDataset, int, str]]:
+    """Build a deterministic fixed stratified quarantined val slice (<= 32 pages, zero NorthStar leakage)."""
+    cap = max(1, int(max_pages))
+    by_bucket: Dict[str, List[Tuple[UniFullPageDataset, int, str]]] = {}
+    for ds in (fullpage_val_ds, fullpage_hw_val_ds):
+        if ds is None:
+            continue
+        pairs = getattr(ds, "pairs", None) or []
+        for idx, entry in enumerate(pairs):
+            if isinstance(entry, dict):
+                img_p = entry.get("image", "")
+                dom = str(entry.get("domain") or "")
+                beks = entry.get("bekerns")
+                eng = str(entry.get("engraver") or "")
+                tier = str(entry.get("tier") or "")
+            else:
+                img_p = entry[0]
+                dom = str(entry[2]) if len(entry) > 2 else ""
+                beks = entry[1] if len(entry) > 1 else None
+                eng = ""
+                tier = ""
+            bname = classify_fullpage_bucket_v2(
+                img_p,
+                dom,
+                split_archival_hw=True,
+                support_v3_buckets=True,
+                split_synth_hw_staves=True,
+                fold_printed_to_legacy=True,
+                fold_stitched_to_archival=True,
+                beks=beks,
+                split_iter24_buckets=True,
+                split_iter28_buckets=True,
+                split_iter29_buckets=True,
+                split_iter30_buckets=True,
+                engraver=eng,
+                tier=tier,
+            )
+            by_bucket.setdefault(bname, []).append((ds, idx, bname))
+
+    selected: List[Tuple[UniFullPageDataset, int, str]] = []
+    bucket_order = sorted(by_bucket.keys())
+    cursors = {b: 0 for b in bucket_order}
+    while len(selected) < cap and bucket_order:
+        progressed = False
+        for b in bucket_order:
+            items = by_bucket[b]
+            c = cursors[b]
+            if c < len(items):
+                selected.append(items[c])
+                cursors[b] = c + 1
+                progressed = True
+                if len(selected) >= cap:
+                    break
+        if not progressed:
+            break
+    return selected
+
+
+def _eval_online_hpo_val_losses(
+    model: UniOMRv2Net,
+    val_slice: Sequence[Tuple[UniFullPageDataset, int, str]],
+    *,
+    device: torch.device,
+    use_bf16: bool = False,
+) -> Tuple[float, Dict[str, float]]:
+    """Compute fast teacher-forced CE val loss overall and per bucket on a fixed <=32p val slice."""
+    if not val_slice:
+        return float("nan"), {}
+    was_training = model.training
+    pad_id = int(model.cfg.resolved_pad_id())
+    bucket_sums: Dict[str, float] = {}
+    bucket_counts: Dict[str, int] = {}
+    total_loss = 0.0
+    total_n = 0
+    amp_ctx = (
+        torch.autocast(device_type="cuda", dtype=torch.bfloat16)
+        if (use_bf16 and device.type == "cuda")
+        else contextlib.nullcontext()
+    )
+    try:
+        model.eval()
+        with torch.no_grad():
+            for ds, idx, bname in val_slice:
+                item = ds[idx]
+                img_t = item["image"]
+                seq_t = item["seq"]
+                if not isinstance(img_t, torch.Tensor) or not isinstance(seq_t, torch.Tensor):
+                    continue
+                if int(seq_t.numel()) < 2:
+                    continue
+                images = _images_to_device_float(img_t.unsqueeze(0), device)
+                seq = seq_t.unsqueeze(0).to(device=device, dtype=torch.long)
+                tgt_in = seq[:, :-1]
+                tgt_out = seq[:, 1:]
+                with amp_ctx:
+                    out = model(images, tgt_in, return_aux=False, return_mtp=False)
+                    logits = out["logits"]
+                    ce = F.cross_entropy(
+                        logits.float().reshape(-1, int(logits.shape[-1])),
+                        tgt_out.reshape(-1),
+                        ignore_index=pad_id,
+                    )
+                ce_val = float(ce.item())
+                if math.isfinite(ce_val):
+                    total_loss += ce_val
+                    total_n += 1
+                    bucket_sums[bname] = bucket_sums.get(bname, 0.0) + ce_val
+                    bucket_counts[bname] = bucket_counts.get(bname, 0) + 1
+    finally:
+        model.train(was_training)
+    if total_n <= 0:
+        return float("nan"), {}
+    per_bucket = {
+        b: float(bucket_sums[b] / max(1, bucket_counts[b]))
+        for b in bucket_sums
+    }
+    return float(total_loss / total_n), per_bucket
 
 
 def run_train_v2(args: argparse.Namespace) -> Dict[str, Any]:
@@ -7865,6 +7999,7 @@ def run_train_v2(args: argparse.Namespace) -> Dict[str, Any]:
     resumed_best_ema_ser = float("inf")
     had_resume = resume_ckpt is not None
     saved_rng_state: Any = None
+    saved_online_hpo_state: Optional[Dict[str, Any]] = None
     if resume_ckpt is not None and resume_path is not None:
         start_step = int(resume_ckpt.get("step", 0))
         resumed_best_val_ser = float(resume_ckpt.get("best_val_ser", float("inf")))
@@ -7924,6 +8059,9 @@ def run_train_v2(args: argparse.Namespace) -> Dict[str, Any]:
                 flush=True,
             )
         saved_rng_state = resume_ckpt.get("rng_state")
+        _raw_hpo_st = resume_ckpt.get("online_hpo_state")
+        if isinstance(_raw_hpo_st, Mapping):
+            saved_online_hpo_state = dict(_raw_hpo_st)
         print(
             f"[UniOMRv2 resume] resuming from global step {start_step}/{steps} "
             f"(best_val_ser={resumed_best_val_ser:.4f}, best_ema_ser={resumed_best_ema_ser:.4f})",
@@ -8001,6 +8139,7 @@ def run_train_v2(args: argparse.Namespace) -> Dict[str, Any]:
     hw_train_ds = ds_bundle.get("hw_train_ds")
     fp_train_ds = ds_bundle.get("fp_train_ds")
     fp_batch_sampler = ds_bundle.get("fp_batch_sampler")
+    fp_strat_sampler = ds_bundle.get("fp_strat_sampler")
     aug_curriculum_ramp = bool(getattr(args, "aug_curriculum_ramp", False))
     _aug_ramp_last_phase: Optional[str] = None
     strip_val_ds = ds_bundle["strip_val_ds"]
@@ -8598,6 +8737,65 @@ def run_train_v2(args: argparse.Namespace) -> Dict[str, Any]:
         else []
     )
     _reg_base_rope_jitter = float(getattr(cfg, "rope_jitter", 0.0))
+
+    # Opt-in Online HPO Controller (--online-hpo-every N, default 0 = off -> bit-identical)
+    online_hpo_every = max(0, int(getattr(args, "online_hpo_every", 0) or 0))
+    online_hpo: Optional[OnlineHPOController] = None
+    online_hpo_val_slice: List[Tuple[UniFullPageDataset, int, str]] = []
+
+    def _apply_online_hpo_state(ctrl: OnlineHPOController) -> None:
+        if ctrl.enable_buckets and fp_strat_sampler is not None:
+            apply_bucket_weights_to_sampler(fp_strat_sampler, ctrl.bucket_weights)
+        if "aug_prob" in ctrl.continuous_arms:
+            new_ap = float(ctrl.knobs["aug_prob"])
+            for _ds_a in (fp_train_ds, st_train_ds, hw_train_ds):
+                if _ds_a is not None:
+                    _ds_a.aug_prob = new_ap
+                    if hasattr(_ds_a, "_base_aug_prob"):
+                        _ds_a._base_aug_prob = new_ap
+        if "tok_dropout" in ctrl.continuous_arms and hasattr(_raw_m_reg, "cfg"):
+            _raw_m_reg.cfg.tok_dropout = float(ctrl.knobs["tok_dropout"])
+
+    if online_hpo_every > 0:
+        _init_hpo_weights = (
+            dict(getattr(fp_strat_sampler, "raw_weights", {}) or fp_strat_sampler.active_weights)
+            if fp_strat_sampler is not None
+            else dict(STRATIFIED_FULLPAGE_WEIGHTS_V14_ITER30)
+        )
+        _hpo_log_path = (
+            (out_dir / "online_hpo_log.jsonl")
+            if (out_dir is not None and not args.dry_run)
+            else None
+        )
+        online_hpo = OnlineHPOController(
+            bucket_weights=_init_hpo_weights,
+            initial_knobs={
+                "kd_alpha": float(args.kd_alpha),
+                "aug_prob": float(args.aug_prob),
+                "tok_dropout": float(args.tok_dropout),
+                "lr_mult": 1.0,
+            },
+            arms=str(getattr(args, "online_hpo_arms", "buckets,kd_alpha,aug_prob,tok_dropout,lr_mult")),
+            eta=float(getattr(args, "online_hpo_eta", 0.35)),
+            log_path=_hpo_log_path,
+        )
+        if saved_online_hpo_state is not None:
+            online_hpo.load_state_dict(saved_online_hpo_state)
+            _apply_online_hpo_state(online_hpo)
+            print(
+                f"[UniOMRv2 online-hpo] restored state from resume ckpt "
+                f"(step_count={online_hpo.step_count}, knobs={online_hpo.knobs})",
+                flush=True,
+            )
+        online_hpo_val_slice = _build_online_hpo_val_slice(
+            fullpage_val_ds, fullpage_hw_val_ds, max_pages=32
+        )
+        print(
+            f"[UniOMRv2 online-hpo] enabled every={online_hpo_every} eta={online_hpo.eta:.2f} "
+            f"arms={','.join(online_hpo.arms)} val_slice={len(online_hpo_val_slice)}p",
+            flush=True,
+        )
+
     try:
         for step in range(start_step + 1, steps + 1):
             t_step_start = time.perf_counter()
@@ -8630,7 +8828,12 @@ def run_train_v2(args: argparse.Namespace) -> Dict[str, Any]:
                 for _mod, _orig_p in _reg_dropout_modules:
                     _mod.p = _orig_p * _reg_scale
                 if hasattr(_raw_m_reg, "cfg"):
-                    _raw_m_reg.cfg.tok_dropout = float(args.tok_dropout) * _reg_scale
+                    _base_td = (
+                        float(online_hpo.knobs["tok_dropout"])
+                        if (online_hpo is not None and "tok_dropout" in online_hpo.continuous_arms)
+                        else float(args.tok_dropout)
+                    )
+                    _raw_m_reg.cfg.tok_dropout = _base_td * _reg_scale
                 if hasattr(_raw_m_reg, "encoder"):
                     if hasattr(_raw_m_reg.encoder, "axial_rope"):
                         _raw_m_reg.encoder.axial_rope.rope_jitter = _reg_base_rope_jitter * _reg_scale
@@ -8672,6 +8875,8 @@ def run_train_v2(args: argparse.Namespace) -> Dict[str, Any]:
                 wsd_decay_frac=float(args.wsd_decay_frac),
                 wsd_decay_shape=wsd_decay_shape,
             )
+            if online_hpo is not None and "lr_mult" in online_hpo.continuous_arms:
+                cur_lr = cur_lr * float(online_hpo.knobs["lr_mult"])
             lr_scale = cur_lr / max(1e-12, float(args.lr))
             opt.set_lr(lr_scale)
 
@@ -8701,10 +8906,15 @@ def run_train_v2(args: argparse.Namespace) -> Dict[str, Any]:
                     )
                 cur_kd_alpha = 0.0
             else:
+                _base_kd_alpha = (
+                    float(online_hpo.knobs["kd_alpha"])
+                    if (online_hpo is not None and "kd_alpha" in online_hpo.continuous_arms)
+                    else float(args.kd_alpha)
+                )
                 cur_kd_alpha = kd_alpha_for_step(
                     step,
                     steps,
-                    float(args.kd_alpha),
+                    _base_kd_alpha,
                     anneal_last_frac=0.25,
                     teacher_drop_step=eff_kd_drop_step,
                 ) if (teacher_v1 is not None or teacher_cache is not None) else 0.0
@@ -9059,6 +9269,46 @@ def run_train_v2(args: argparse.Namespace) -> Dict[str, Any]:
                         flush=True,
                     )
 
+            # Online HPO step (--online-hpo-every N, default 0 = off)
+            if (
+                online_hpo is not None
+                and online_hpo_every > 0
+                and (step % online_hpo_every == 0)
+            ):
+                if online_hpo_val_slice:
+                    hpo_val_loss, hpo_bucket_losses = _eval_online_hpo_val_losses(
+                        model,
+                        online_hpo_val_slice,
+                        device=device,
+                        use_bf16=use_bf16,
+                    )
+                else:
+                    hpo_val_loss = float(acc_t[0].item())
+                    hpo_bucket_losses = {}
+                if math.isfinite(hpo_val_loss):
+                    _hpo_in_cooldown = bool(wsd_decay_steps > 0 and step >= wsd_decay_start)
+                    _hpo_kd_active = bool(teacher_v1 is not None or teacher_cache is not None)
+                    hpo_res = online_hpo.step(
+                        step=step,
+                        val_loss=hpo_val_loss,
+                        bucket_val_losses=hpo_bucket_losses,
+                        in_cooldown=_hpo_in_cooldown,
+                        kd_active=_hpo_kd_active,
+                    )
+                    _apply_online_hpo_state(online_hpo)
+                    _nt = hpo_res.get("next_trial")
+                    _nt_str = (
+                        f"{_nt['arm']}:{_nt['pre_value']:.4f}->{_nt['trial_value']:.4f}"
+                        if isinstance(_nt, Mapping)
+                        else "none"
+                    )
+                    print(
+                        f"  [UniOMRv2 online-hpo @ step {step}] val_loss={hpo_val_loss:.4f} "
+                        f"verdict={hpo_res['prev_trial_verdict']} next={_nt_str} "
+                        f"cooldown={_hpo_in_cooldown} compliant={hpo_res['bucket_compliance']}",
+                        flush=True,
+                    )
+
             # Time-based atomic rolling checkpoint save (default every 20.0 min, async background write)
             if (
                 out_dir is not None
@@ -9081,6 +9331,7 @@ def run_train_v2(args: argparse.Namespace) -> Dict[str, Any]:
                         opt=opt,
                         copy_cpu_tensors=True,
                         preset=str(getattr(args, "preset", "") or ""),
+                        online_hpo_state=(online_hpo.state_dict() if online_hpo is not None else None),
                     )
                     pending_ckpt_future = ckpt_executor.submit(
                         _write_v2_latest_payloads,
@@ -9104,6 +9355,7 @@ def run_train_v2(args: argparse.Namespace) -> Dict[str, Any]:
                         best_ema_ser=best_ema_ser,
                         opt=opt,
                         preset=str(getattr(args, "preset", "") or ""),
+                        online_hpo_state=(online_hpo.state_dict() if online_hpo is not None else None),
                     )
                     ema_note = f" + {ep.name}" if ep is not None else ""
                     print(f"  [autosave @ step {step}] saved {lp.name}{ema_note} (train_log.jsonl)", flush=True)
@@ -9399,6 +9651,7 @@ def run_train_v2(args: argparse.Namespace) -> Dict[str, Any]:
             best_ema_ser=best_ema_ser,
             opt=opt,
             preset=str(getattr(args, "preset", "") or ""),
+            online_hpo_state=(online_hpo.state_dict() if online_hpo is not None else None),
         )
         ensure_v2_best_checkpoints(
             out_dir,
@@ -10268,6 +10521,25 @@ def build_arg_parser() -> argparse.ArgumentParser:
         type=str,
         default=None,
         help="Frozen reference checkpoint path for RLVR-GRPO KL anchor (defaults to --init-from; required with --rlvr-grpo --resume)",
+    )
+    # Online HPO Controller (100% opt-in, default 0 = off -> bit-identical)
+    p.add_argument(
+        "--online-hpo-every",
+        type=int,
+        default=0,
+        help="Opt-in Online HPO step interval inside training loop (0 = off; e.g. 1000)",
+    )
+    p.add_argument(
+        "--online-hpo-eta",
+        type=float,
+        default=0.35,
+        help="Online HPO DoReMi/EXP3 bucket-reweighting step size eta (default: 0.35)",
+    )
+    p.add_argument(
+        "--online-hpo-arms",
+        type=str,
+        default="buckets,kd_alpha,aug_prob,tok_dropout,lr_mult",
+        help="Comma-separated Online HPO arms to enable (default: buckets,kd_alpha,aug_prob,tok_dropout,lr_mult)",
     )
     return p
 

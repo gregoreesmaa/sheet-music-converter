@@ -883,6 +883,182 @@ def composite_prose_on_score_page(
     return all_boxes, (H, W)
 
 
+# Canonical mapping from hw-score-sim@ccdec64 `prose_boxes[*].class_name` -> 11 PROSE_CLASSES.
+# Values explicitly set to None are non-prose musical notation symbols decoded by OMR.
+HWSIM_PROSE_CLASS_MAP: Dict[str, Optional[str]] = {
+    "title_header": "title",
+    "subtitle": "subtitle",
+    "composer_credit": "composer",
+    "lyricist_arranger": "lyricist_arranger",
+    "part_label": "part_label",
+    "rehearsal_mark": "section_header",
+    "section_header": "section_header",
+    "tempo_marking": "tempo_prose",
+    "expression_text": "verbal_directive_comment",
+    "copyright_footer": "copyright_footer",
+    "lyric_line": "lyric_block",
+    "page_number": "page_number",
+    "chord_symbol": None,
+}
+
+
+def map_hwsim_prose_class(class_name: str) -> Optional[str]:
+    """Map a hw-score-sim `prose_boxes[*].class_name` onto one of the 11 `PROSE_CLASSES`."""
+    if not class_name:
+        return None
+    key = class_name.strip().lower().replace("-", "_").replace(" ", "_")
+    if key in HWSIM_PROSE_CLASS_MAP:
+        return HWSIM_PROSE_CLASS_MAP[key]
+    return map_raw_tag_to_prose_class(key)
+
+
+def ingest_hwsim_prose_boxes(
+    prose_boxes: Sequence[Dict[str, Any]],
+    *,
+    image_wh: Tuple[float, float],
+) -> List[Dict[str, object]]:
+    """Convert pixel-exact hw-score-sim `gt_payload['prose_boxes']` into ProseLayoutHead GT boxes.
+
+    Normalizes `(x0, y0, x1, y1)` by image `(W, H)`, preserves `orientation_deg` (snapped to
+    `{0, 90, 270}`), and skips unmapped (`chord_symbol`, unknown) or empty/degenerate boxes.
+    """
+    w_px, h_px = float(image_wh[0]), float(image_wh[1])
+    if w_px <= 0.0 or h_px <= 0.0:
+        raise ValueError(f"image_wh must be positive (W, H), got {image_wh}")
+
+    raw_items: List[Dict[str, object]] = []
+    for box in prose_boxes:
+        if not isinstance(box, dict):
+            continue
+        raw_cls = str(box.get("class_name") or box.get("cls") or box.get("tag") or "").strip()
+        cls_name = map_hwsim_prose_class(raw_cls)
+        if cls_name is None:
+            continue
+        if "text" in box and box["text"] is not None and not str(box["text"]).strip():
+            continue
+        try:
+            x0 = float(box["x0"])
+            y0 = float(box["y0"])
+            x1 = float(box["x1"])
+            y1 = float(box["y1"])
+        except (KeyError, TypeError, ValueError):
+            continue
+        if not all(math.isfinite(v) for v in (x0, y0, x1, y1)):
+            continue
+        if x1 <= x0 or y1 <= y0:
+            continue
+        try:
+            orient = float(box.get("orientation_deg", 0.0) or 0.0)
+            if not math.isfinite(orient):
+                orient = 0.0
+        except (TypeError, ValueError):
+            orient = 0.0
+        raw_items.append(
+            {
+                "cls": cls_name,
+                "bbox_px": [x0, y0, x1, y1],
+                "orientation_deg": orient,
+            }
+        )
+    return extract_prose_gt_boxes(raw_items, content_hw_px=(h_px, w_px))
+
+
+def load_hwsim_gt_dir_rows(
+    hwsim_gt_dir: Path,
+    *,
+    max_hwsim: int = 1000,
+    eval_stems: Optional[Set[str]] = None,
+    eval_shas: Optional[Set[str]] = None,
+    eval_source_ids: Optional[Set[str]] = None,
+    rng: Optional[random.Random] = None,
+) -> List[Dict[str, Any]]:
+    """Scan a `hw-score-sim` GT directory (`*.json` + sibling image) and emit manifest rows."""
+    if not hwsim_gt_dir.is_dir() or max_hwsim <= 0:
+        return []
+    json_paths = sorted(hwsim_gt_dir.rglob("*.json"))
+    if rng is not None:
+        rng.shuffle(json_paths)
+
+    estems = eval_stems or set()
+    eshas = eval_shas or set()
+    esids = eval_source_ids or set()
+
+    rows: List[Dict[str, Any]] = []
+    for jp in json_paths:
+        if len(rows) >= max_hwsim:
+            break
+        try:
+            payload = json.loads(jp.read_text(encoding="utf-8"))
+        except Exception:
+            continue
+        if not isinstance(payload, dict):
+            continue
+        raw_boxes = payload.get("prose_boxes")
+        if not isinstance(raw_boxes, list) or not raw_boxes:
+            continue
+
+        # Locate sibling image
+        img_p: Optional[Path] = None
+        if isinstance(payload.get("image"), str) and Path(payload["image"]).is_file():
+            img_p = Path(payload["image"])
+        else:
+            for ext in (".png", ".jpg", ".jpeg", ".webp"):
+                cand = jp.with_suffix(ext)
+                if cand.is_file():
+                    img_p = cand
+                    break
+        if img_p is None:
+            continue
+
+        probe_row: Dict[str, Any] = {
+            "image": str(img_p),
+            "source_id": str(payload.get("source_path") or jp.stem),
+        }
+        if is_eval_leaked(probe_row, estems, eshas, esids):
+            continue
+
+        w_px = float(payload.get("page_w") or 0.0)
+        h_px = float(payload.get("page_h") or 0.0)
+        if w_px <= 0.0 or h_px <= 0.0:
+            try:
+                with Image.open(img_p) as im:
+                    w_px, h_px = float(im.width), float(im.height)
+            except Exception:
+                continue
+        if w_px <= 0.0 or h_px <= 0.0:
+            continue
+
+        boxes = ingest_hwsim_prose_boxes(raw_boxes, image_wh=(w_px, h_px))
+        if not boxes:
+            continue
+
+        beks: List[str] = []
+        if isinstance(payload.get("bekerns"), list):
+            beks = [str(b) for b in payload["bekerns"] if b]
+        elif isinstance(payload.get("train_exports"), list):
+            for te in payload["train_exports"]:
+                if isinstance(te, dict) and te.get("bekern_path"):
+                    beks.append(str(te["bekern_path"]))
+
+        rows.append(
+            {
+                "image": str(img_p),
+                "bekerns": beks,
+                "domain": "hw_sim",
+                "capture": "clean" if payload.get("clean_paper") else "photo",
+                "bekern_version": "full",
+                "layer_mask": 15,
+                "prose_gt_boxes": boxes,
+                "prose_stratum": "hwsim_pixel_exact",
+                "prose_piece_key": _normalize_piece_key(probe_row),
+                "width": int(round(w_px)),
+                "height": int(round(h_px)),
+                "hwsim_gt_json": str(jp),
+            }
+        )
+    return rows
+
+
 def build_manifest(
     *,
     source_manifest: Path,
@@ -893,6 +1069,8 @@ def build_manifest(
     max_composited: int = 2600,
     max_rotated: int = 900,
     max_neg_controls: int = 400,
+    hwsim_gt_dir: Optional[Path] = None,
+    max_hwsim: int = 1000,
     val_frac: float = 0.09,
     seed: int = 42,
     workers: int = 8,
@@ -1121,7 +1299,19 @@ def build_manifest(
         out_row["prose_piece_key"] = _normalize_piece_key(row)
         stratum4_rows.append(out_row)
 
-    all_rows = stratum1_rows + stratum2_rows + stratum3_rows + stratum4_rows
+    # --- Stratum 5: Pixel-exact hw-score-sim handwritten prose boxes ---
+    stratum5_rows: List[Dict[str, Any]] = []
+    if hwsim_gt_dir is not None and max_hwsim > 0:
+        stratum5_rows = load_hwsim_gt_dir_rows(
+            hwsim_gt_dir,
+            max_hwsim=max_hwsim,
+            eval_stems=eval_stems,
+            eval_shas=eval_shas,
+            eval_source_ids=eval_sids,
+            rng=rng,
+        )
+
+    all_rows = stratum1_rows + stratum2_rows + stratum3_rows + stratum4_rows + stratum5_rows
 
     # Normalize bekern_version="full" for any row whose bekern actually starts with <schema:full>
     for r in all_rows:
@@ -1210,6 +1400,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     ap.add_argument("--max-composited", type=int, default=2600)
     ap.add_argument("--max-rotated", type=int, default=900)
     ap.add_argument("--max-neg-controls", type=int, default=400)
+    ap.add_argument("--hwsim-gt-dir", type=Path, default=None, help="Optional hw-score-sim@ccdec64 GT dir with prose_boxes JSONs")
+    ap.add_argument("--max-hwsim", type=int, default=1000, help="Max hw-score-sim GT pages to ingest when --hwsim-gt-dir is set")
     ap.add_argument("--val-frac", type=float, default=0.09)
     ap.add_argument("--seed", type=int, default=42)
     ap.add_argument("--workers", type=int, default=8)
@@ -1224,6 +1416,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         max_composited=args.max_composited,
         max_rotated=args.max_rotated,
         max_neg_controls=args.max_neg_controls,
+        hwsim_gt_dir=args.hwsim_gt_dir,
+        max_hwsim=args.max_hwsim,
         val_frac=args.val_frac,
         seed=args.seed,
         workers=args.workers,

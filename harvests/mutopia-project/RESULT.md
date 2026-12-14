@@ -9,8 +9,9 @@
 | **Full Mutopia `.ly` Catalog Scanned** | **`2,305`** dirs | `1,115` PD + `262` CC-BY (`1,377` clean); rejected `822` CC-BY-SA, `9` unk, `97` other | Audited (`pilot_summary.json`) |
 | **Eval-Filtered Wave 1 Target Pool** | **`1,348`** pieces | `1,377` clean minus `29` eval-blocklist overlaps (`excluded_eval_leaks.json`) | Cataloged (`mutopia_catalog_1377.json`) |
 | **Wave 1 Verified Native PDFs (`mutopia_wave1_engraved.jsonl`)** | **`1,095`** pages | `571` pieces (`42.36%` pass); `702` photo (`64.11%`) / `393` clean (`35.89%`); `2,334` PDFs cached | On disk (`D:\tmp\mutopia_wave1\`) |
+| **Wave 2 CPU `.ly` Exhaustion (`D:\tmp\mined_2026_12_14\mined\mutopia_project\`)** | **`393`** pages | **`122 / 584` remaining `.ly` pieces** mined via `ly.musicxml` + Verovio (`462` failed `ly.musicxml`); `100%` within `<= 3,950` tok, `0` missing files (`194` `T3_keyboard`, `98` `T4_quartet_satb`, `53` `T1_solo`, `40` `T6_large_band_orch`, `8` `T5_ensemble`) | Ready for `doc-photo-degrade` (`65/35`) + `iter32` |
 | **Certified `v5` SFT Slice (`uni_fullpage_v3_140m_v5.jsonl`)** | **`945`** rows | `100%` `domain=pre_engraved`, `engraver=lilypond` (`1,034` rows in `iter29`) | **ACTIVE IN `v5` SFT** |
-| **Unrecovered Commercial-Clean `.ly` Reserve** | **`777`** pieces | `161` PDF HTTP 404 + `~616` `.ly`→MusicXML/span failures (queued for `EXP-D22`) | Recoverable locally |
+| **Unrecovered Commercial-Clean `.ly` Reserve (`EXP-D22`)** | **`462`** pieces | Failed `ly.musicxml` converter (`455` `convert_failed:ly`, `7` `no_valid_pages`); requires local LilyPond 2.24.4 / `ly-to-musicxml` fallback | Queued for `EXP-D22` |
 
 ## Certified `v5` Slice Breakdown (`945` rows)
 - **Era Breakdown:** `<=18c`: **`596`** (`63.07%`) · `19c`: **`315`** (`33.33%`) · `20c_21c`: **`34`** (`3.60%`) · `unknown`: **`0`**.
