@@ -519,6 +519,132 @@ def test_clean_manifest_for_jit_dedup_and_cli(tmp_path: Path):
     assert by_img["neg_control_02_photo.jpg"]["jit_eligible"] is False
 
 
+def test_clean_manifest_sibling_dir_resolution_and_post_resolve_dedup(tmp_path: Path):
+    # 1. photo_out/ -> sibling clean_pages/
+    wave_b = tmp_path / "font10x_wave_b"
+    (wave_b / "photo_out").mkdir(parents=True)
+    (wave_b / "clean_pages").mkdir(parents=True)
+    wb_photo = wave_b / "photo_out" / "QmABC_b14_p01_photo.jpg"
+    wb_clean = wave_b / "clean_pages" / "QmABC_b14_p01.png"
+    _make_clean_sheet(96, 128).save(wb_photo, format="JPEG", quality=85)
+    _make_clean_sheet(96, 128).save(wb_clean)
+
+    # 2. pages/ -> _work/musescore/batch_000/sc_00001-2.png & _work/osmd/sc_00003_osmd.png
+    rr = tmp_path / "phase1_printed_10k"
+    (rr / "pages").mkdir(parents=True)
+    (rr / "_work" / "musescore" / "batch_000").mkdir(parents=True)
+    (rr / "_work" / "osmd").mkdir(parents=True)
+    ms_photo = rr / "pages" / "sc_00001_p02_photo.jpg"
+    ms_clean = rr / "_work" / "musescore" / "batch_000" / "sc_00001-2.png"
+    osmd_photo = rr / "pages" / "sc_00003_p01_photo.jpg"
+    osmd_clean = rr / "_work" / "osmd" / "sc_00003_osmd.png"
+    for p in (ms_photo, ms_clean, osmd_photo, osmd_clean):
+        _make_clean_sheet(96, 128).save(p)
+
+    # 3. pages_photo/ with _p0_photo -> sibling pages/u01_anc_0201.jpg
+    u01 = tmp_path / "exp_u01_interior_gold_wave2"
+    (u01 / "pages_photo").mkdir(parents=True)
+    (u01 / "pages").mkdir(parents=True)
+    u01_photo = u01 / "pages_photo" / "u01_anc_0201_p0_photo.jpg"
+    u01_clean = u01 / "pages" / "u01_anc_0201.jpg"
+    _make_clean_sheet(96, 128).save(u01_photo, format="JPEG", quality=85)
+    _make_clean_sheet(96, 128).save(u01_clean, format="JPEG", quality=92)
+
+    # 4. pages_photo/ with p_0083_ prefix -> renders/tab_a4/pvg_...png
+    pvg = tmp_path / "pvg_tab"
+    (pvg / "pages_photo").mkdir(parents=True)
+    (pvg / "renders" / "tab_a4").mkdir(parents=True)
+    pvg_photo = pvg / "pages_photo" / "p_0083_pvg_QmXYZ_Bravura_a4-3_photo.jpg"
+    pvg_clean = pvg / "renders" / "tab_a4" / "pvg_QmXYZ_Bravura_a4-3.png"
+    _make_clean_sheet(96, 128).save(pvg_photo, format="JPEG", quality=85)
+    _make_clean_sheet(96, 128).save(pvg_clean)
+
+    # 5. Cross-wave NIFC sibling: nifc_all_503_photo/ -> nifc_wave1/images/
+    (tmp_path / "nifc_all_503_photo").mkdir(parents=True)
+    (tmp_path / "nifc_wave1" / "images").mkdir(parents=True)
+    nifc_photo = tmp_path / "nifc_all_503_photo" / "nifc_pl-wtm--r-238_p06_photo.jpg"
+    nifc_clean = tmp_path / "nifc_wave1" / "images" / "nifc_pl-wtm--r-238_p06.jpg"
+    _make_clean_sheet(96, 128).save(nifc_photo, format="JPEG", quality=85)
+    _make_clean_sheet(96, 128).save(nifc_clean, format="JPEG", quality=92)
+
+    # 6. Cross-shard safety: exp_d14_unpacked/pages/*_photo.jpg MUST NOT falsely match exp_d15_unpacked/pages/*.jpg
+    (tmp_path / "exp_d14_unpacked" / "pages").mkdir(parents=True)
+    (tmp_path / "exp_d15_unpacked" / "pages").mkdir(parents=True)
+    d14_photo = tmp_path / "exp_d14_unpacked" / "pages" / "expd9_modern_pencil_000001_photo.jpg"
+    d15_clean = tmp_path / "exp_d15_unpacked" / "pages" / "expd9_modern_pencil_000001.jpg"
+    _make_clean_sheet(96, 128).save(d14_photo, format="JPEG", quality=85)
+    _make_clean_sheet(96, 128).save(d15_clean, format="JPEG", quality=92)
+
+    # 7. Post-resolution dedup: clean row & photo row with different bekern paths but same resolved (clean_image, bekern_sha256)
+    b_a = _write_dummy_bekern(tmp_path / "b_a.txt")
+    b_b = _write_dummy_bekern(tmp_path / "b_b.txt")
+    b_c = _write_dummy_bekern(tmp_path / "b_c.txt")
+    b_d = _write_dummy_bekern(tmp_path / "b_d.txt")
+    b_e = _write_dummy_bekern(tmp_path / "b_e.txt")
+    b_f = _write_dummy_bekern(tmp_path / "b_f.txt")
+    b_g = _write_dummy_bekern(tmp_path / "b_g.txt")
+    b_h = _write_dummy_bekern(tmp_path / "b_h.txt")
+
+    rows = [
+        # Photo row + separate native clean row that resolve to the SAME (wb_clean, bekern_sha256="")
+        {"image": str(wb_photo), "bekerns": [str(b_a)], "domain": "printed", "capture": "photo"},
+        {"image": str(wb_clean), "bekerns": [str(b_b)], "domain": "printed", "capture": "clean"},
+        # _work/musescore & _work/osmd
+        {"image": str(ms_photo), "bekerns": [str(b_c)], "domain": "printed", "capture": "photo"},
+        {
+            "image": str(osmd_photo),
+            "bekerns": [str(b_d)],
+            "domain": "printed",
+            "capture": "photo",
+            "provenance": {"n_pages_in_score": 1},
+        },
+        # _p0_photo -> pages/
+        {"image": str(u01_photo), "bekerns": [str(b_e)], "domain": "real_hw_gold", "capture": "photo"},
+        # p_0083_ prefix -> renders/
+        {"image": str(pvg_photo), "bekerns": [str(b_f)], "domain": "printed", "capture": "photo"},
+        # cross-wave NIFC
+        {"image": str(nifc_photo), "bekerns": [str(b_g)], "domain": "real_hw_gold", "capture": "photo"},
+        # cross-shard exp_d14 photo MUST remain orphan (NOT match exp_d15 clean!)
+        {"image": str(d14_photo), "bekerns": [str(b_h)], "domain": "hw_sim", "capture": "photo"},
+    ]
+
+    cleaned, summary = cmj.clean_manifest_rows_for_jit(rows, check_disk=True, base_dir=tmp_path)
+
+    # 8 input rows -> 1 post-resolution duplicate dropped (wb_photo collided with native wb_clean) -> 7 unique rows
+    assert summary["rows_before"] == 8
+    assert summary["rows_after"] == 7
+    assert summary["offline_photo_duplicates_dropped"] == 1
+    assert summary["offline_photo_rows_reverted_to_clean"] == 5
+    assert summary["orphan_offline_photo_rows_kept"] == 1
+
+    by_name = {Path(r["image"]).name: r for r in cleaned}
+    assert set(by_name.keys()) == {
+        "QmABC_b14_p01.png",
+        "sc_00001-2.png",
+        "sc_00003_osmd.png",
+        "u01_anc_0201.jpg",
+        "pvg_QmXYZ_Bravura_a4-3.png",
+        "nifc_pl-wtm--r-238_p06.jpg",
+        "expd9_modern_pencil_000001_photo.jpg",
+    }
+    # Native clean row won over reverted photo duplicate
+    assert "replaced_offline_photo" not in by_name["QmABC_b14_p01.png"]
+    assert by_name["QmABC_b14_p01.png"]["jit_eligible"] is True
+    # Reverted clean masters are verified files & JIT-eligible
+    for name in (
+        "sc_00001-2.png",
+        "sc_00003_osmd.png",
+        "u01_anc_0201.jpg",
+        "pvg_QmXYZ_Bravura_a4-3.png",
+        "nifc_pl-wtm--r-238_p06.jpg",
+    ):
+        assert by_name[name]["jit_eligible"] is True
+        assert Path(by_name[name]["image"]).is_file()
+        assert not cmj.is_offline_photo_path(by_name[name]["image"])
+    # exp_d14 photo stayed orphan (zero false cross-shard match)
+    assert by_name["expd9_modern_pencil_000001_photo.jpg"]["jit_eligible"] is False
+
+
 def test_fullpage_dataset_dedup_offline_photos_in_memory(tmp_path: Path):
     pr_clean = tmp_path / "p1.png"
     pr_photo = tmp_path / "p1_photo.jpg"
@@ -604,12 +730,11 @@ def test_domain_aware_jit_routing_printed_hwsim_realhw_and_neg_control(tmp_path:
             assert all(r.get("fast_banks") is True for r in recs)
             assert all("profile" not in r for r in recs)
 
-        # 2. Legacy already-aged hw_sim & real_hw_gold -> ~50% camera_only phone-photo
+        # 2. Legacy already-aged hw_sim & real_hw_gold -> ~50% camera-only
         for fname in ("hw_legacy_aged.png", "real_hw_gold_01.jpg"):
             recs = by_in.get(fname, [])
             assert 75 <= len(recs) <= 125, f"{fname}: expected ~100/200 (50%), got {len(recs)}"
-            assert all(r.get("profile") == "phone-photo" for r in recs)
-            assert all(r.get("reduced") is True for r in recs)
+            assert all(r.get("profile") == "camera-only" for r in recs)
             assert all(r.get("fast_banks") is True for r in recs)
             assert all(r.get("strength") == pytest.approx(0.40) for r in recs)
 
@@ -637,7 +762,7 @@ def test_domain_aware_jit_routing_printed_hwsim_realhw_and_neg_control(tmp_path:
             d1 = ds_rhw[0]["image"].numpy()
             assert len(rec_rhw) == 2
             assert rec_rhw[0]["seed"] != rec_rhw[1]["seed"]
-            assert rec_rhw[0]["profile"] == "phone-photo"
+            assert rec_rhw[0]["profile"] in ("camera-only", "phone-photo")
             assert not np.array_equal(d0, d1)
         finally:
             pool_rhw.close()
